@@ -73,7 +73,7 @@ source sets.
 | `l1_cluster.f` | `l1_cluster` | the union of `lsu_l1.f`, the four L1 leaf lists, `l1_fill_skid.f` and `lsu_mem_cluster.f`, deduped, in dependency order -- the whole cache |
 | `lsu_agen.f` | `lsu_agen` | `lsu_pkg` then the unit -- the AGU instantiates nothing |
 | `lsu_addr_fifo.f` | `lsu_addr_fifo` | `lsu_pkg`, then `prim_ram_sdp` and `common/fifo_ram` (the beat queue's storage) and `common/fifo_reg` (the meta sideband), then the unit |
-| `lsu_coalescer.f` | `lsu_coalescer` | `lsu_pkg` then the unit -- like `lsu_l1`, it instantiates nothing and every state element is fabric |
+| `lsu_coalescer.f` | `lsu_coalescer` | `lsu_pkg`, `prim_ram_mlab` (the store-word bank behind the payload beat bus), then the unit -- every other state element is fabric |
 | `lsu_gather_file.f` | `lsu_gather_file` | `lsu_pkg`, then `prim_ram_sdp_be` (the values RAM), then the unit |
 | `lsu_cluster.f` | `lsu_cluster` | the union of `l1_cluster.f`, `lsu_agen.f`, `lsu_addr_fifo.f`, `lsu_coalescer.f` and `lsu_gather_file.f`, deduped, in dependency order -- the whole load/store unit |
 | `synth_probe_*.f` (18) | the probe tops | the design's list verbatim plus the probe top appended. `synth_probe_ram_mlab.f` is the newest (P28, the MLAB wrapper's standalone fit assertion: the wrapper file plus the probe top). `synth_probe_l1_mshr.f` is the one that merges TWO independent designs' lists (`l1_mshr` and `l1_pin_file` share no wire -- see its probe row). The four LSU front-end probes carry their file sets in `setup.tcl` alone and ship no `.f` |
@@ -252,8 +252,9 @@ Simple-dual-port **LUTRAM** (1 synchronous write port + 1 **asynchronous** read 
 read enable), `WIDTH` x `DEPTH`, mapped to Cyclone V MLABs. It exists for the shape the M10K wrappers
 price badly -- a handful of very wide rows -- and it is the tree's named ALM-recovery lever: the SM's
 largest recoverable line items were wide-shallow flop files behind wide read muxes, and this wrapper
-is what they convert into. Consumers: `l1_mshr`'s metadata plane (two replicated banks) and
-`lsu_mem_if`'s WRITE_Q payload ring.
+is what they convert into. Consumers: `l1_mshr`'s metadata plane (two replicated
+control banks plus four payload columns), `lsu_coalescer`'s store-word bank behind the payload beat
+bus, and `lsu_mem_if`'s WRITE_Q payload ring.
 
 - **The asynchronous read is the whole reason it is a separate wrapper**, not a `prim_ram_sdp`
   parameterization. `rdata` is a continuous function of `raddr` and the array contents -- a
@@ -1498,8 +1499,11 @@ as three operations on one command port:
   constant-indexed source, because `LANES == LINE_WORDS` and phase `p` owns lanes AND words
   `p*BEAT_LANES .. +BEAT_LANES-1` -- what the phased walk adds is a per-lane write ENABLE, not a
   second source), the
-  **operand record** (whose 1,024-bit payload is per-lane store words and nothing else -- a
-  SCATTER's field, since a fill's data comes off the skid and a gather's off the array), the
+  **operand record** (whose payload is per-lane store words and nothing else -- a
+  SCATTER's field, since a fill's data comes off the skid and a gather's off the array -- and which
+  is the ONE part of the record the grant does not latch whole: it fills a 256-bit ROW PER CYCLE from
+  `cmd_payload_beat_q` under an internal burst counter started at the grant, row `p` taken from the
+  pin during `G+p`, which the fixed walk cannot read before `G+1+p`), the
   **sequencer** (presence matrix, walk state and their per-beat isolate/encode), the
   **select stage and its beat-group rank** (which also carries the operation controls, the write row,
   the result metadata and the walk's per-beat products -- the early-regrant staging above), the
@@ -1776,37 +1780,68 @@ in RTL yet. It answers two questions ("which MSHR does this miss join or take?" 
 entry is drainable next?") and owns one piece of state, the entry. **There is no data plane here at
 all** -- a fetched line never enters this unit; the beats in flight live in `l1_fill_skid`.
 
-- **The entry, and what `META_W` is.** §5.3.1's `valid` / `cache_line_addr` / `is_store` /
-  `next_in_chain` / `is_secondary` are ARCHITECTURE the unit interprets; everything else in the
-  entry -- lane mask, per-lane byte offsets, size/signedness, per-lane store words, the destination
-  tag -- is REQUEST PAYLOAD it only has to return unchanged, and travels as one opaque `META_W`-wide
-  field (the `l1_data_array` `cmd_tag_q` idiom, at width). The default 1,299 is `l1_data_array`'s
-  command record minus the two fields this unit already owns (the operation, implied by `is_store`;
-  the row, derived from the line address): size 2 + signed 1 + mask 32 + offsets 32x7 + payload
-  32x32 + tag 16. The field LAYOUT is the controller's and is deliberately not restated.
-- **The metadata plane is TWO REPLICATED `prim_ram_mlab` BANKS; everything else stays in flops.**
-  `META_W x NUM_MSHRS` is 97% of the file's bits and the only part the unit never DECODES, so it is
-  the one field that can leave the fabric. It was `NUM_MSHRS x META_W` registers behind two wide
-  one-hot AND-OR read muxes -- the worst shape fabric has and the worst shape an M10K has (33 blocks
-  to hold four records). TWO banks because an MLAB is simple-dual-port only and this unit has two
+- **The entry, and what the metadata columns are.** §5.3.1's `valid` / `cache_line_addr` /
+  `is_store` / `next_in_chain` / `is_secondary` are ARCHITECTURE the unit interprets; everything else
+  in the entry -- lane mask, per-lane byte offsets, size/signedness, per-lane store words, the
+  destination tag -- is REQUEST PAYLOAD it only has to return unchanged (the `l1_data_array`
+  `cmd_tag_q` idiom, at width). It is stored as COLUMNS, because its two halves move on different
+  schedules. The **control column** (`META_CTL_W`, default **275**) is `l1_data_array`'s command
+  record minus the two fields this unit already owns (the operation, implied by `is_store`; the row,
+  derived from the line address) and minus the store words: size 2 + signed 1 + mask 32 + offsets
+  32x7 + tag 16; it is written whole at the allocate and read whole by both read ports. The
+  **payload columns** (`PAY_COLS` x `PAY_BEAT_W`, default 4 x 256) are the per-lane store words, one
+  eight-lane beat group each, written one column per cycle on their own narrow face over the four
+  cycles after a STORE secondary's allocate and read one column per cycle by that entry's drain. A
+  load allocation writes them not at all. The field LAYOUT inside the control column is the
+  controller's and is deliberately not restated.
+- **The metadata plane is `prim_ram_mlab` COLUMNS; everything else stays in flops.** The metadata is
+  97% of the file's bits and the only part the unit never DECODES, so it is the one part that can
+  leave the fabric. It was `NUM_MSHRS x 1,299` registers behind two wide one-hot AND-OR read muxes --
+  the worst shape fabric has and the worst shape an M10K has (33 blocks to hold four records). The
+  CONTROL column is REPLICATED into two banks because an MLAB is simple-dual-port only and it has two
   independent readers that must both be served every cycle (the entry-read port and the
   always-published drain candidate); replication is LUTRAM's standard answer and is cheap here
-  because the cost is linear in LABs. Both banks take the SAME allocate write, so their contents are
-  identical at every instant and neither is authoritative. **No schedule moves**: each bank's `rdata`
-  stands exactly where the combinational mux stood, the flop that publishes the record is the same
-  flop with the same enable on the same cycle, and the lookup is a combinational element INSIDE one
-  cycle rather than a boundary. The valid/chain/candidate/receipt/line-address state stays in flops,
-  where the scan logic needs it in parallel.
-- **The wrapper's same-address input contract is discharged structurally, and only for CAPTURED
-  reads.** The only write is an allocate, which targets the free slot `~valid_q` picked; every read
+  because the cost is linear in LABs. Both control banks take the SAME allocate write, so their
+  contents are identical at every instant and neither is authoritative. The PAYLOAD columns are NOT
+  replicated -- their one reader is the drain replay, because the entry-read port serves the fill FSM
+  and the PRIMARY drain replay and a chain primary is always a LOAD (§5.3), so what that port returns
+  is replayed as a GATHER with no payload to consume. **No schedule moves**: each control bank's
+  `rdata` stands exactly where the combinational mux stood, the flop that publishes the record is the
+  same flop with the same enable on the same cycle, and the lookup is a combinational element INSIDE
+  one cycle rather than a boundary. The payload columns' read goes one step further and leaves the
+  unit UNREGISTERED on `pay_rd_data` -- the class `prim_ram_mlab` exists to sell, captured in the
+  array's operand-record row the same cycle. **The payload read face is the unit's only
+  not-registered-forward boundary, and it is unregistered on BOTH sides**: `pay_rd_data` out, and
+  `pay_rd_idx` / `pay_rd_beat` in, which the controller drives as a COMBINATIONAL SELECT OF FLOPS
+  rather than as flop outputs (hence no `_q` on any of the three). The window over which the address
+  is meaningful is the replay, not the cycle. The valid/chain/candidate/receipt/line-address state
+  stays in flops, where the scan logic needs it in parallel.
+- **The payload read address is the DRAIN's, not the candidate's, and it binds only inside a replay
+  window.** `pay_rd_idx` is presented by the controller from the index its array command rank
+  captured at the drain's load, held for the `PAY_COLS` cycles grant .. grant+`PAY_COLS`-1 that the
+  replay consumes. The always-published candidate names the LOWEST-INDEX chain head, which can move
+  to another chain the moment some other entry is released, so a payload streamed off it would mix
+  two entries' store words; reading at the index the drain OWNS makes the stream's stability a
+  property of the rank rather than of the pick. OUTSIDE a window the input contract says nothing:
+  the address parks on whatever index the last window left, and `pay_rd_data` is uncaptured and
+  undefined -- exactly the presented-but-unused read `prim_ram_mlab`'s artifact-4 obligation excuses
+  (it "binds only reads whose value is CAPTURED"), so a parked address colliding with a column write
+  is not a violation.
+- **The wrapper's same-address input contract is discharged structurally, per column kind.**
+  CONTROL: the only write is an allocate, which targets the free slot `~valid_q` picked; every read
   whose value is CAPTURED targets a VALID row (the entry-read register loads only under
   `erd_req_valid_q`, the candidate register only under `drain_hit`, whose index comes from `sec_head`
   = `valid_q` ANDed with the head test). Free and live are disjoint, so a captured read is never a
   collision. On a cycle a bank's result is NOT captured its address is a don't-care and may name the
   row being written -- `rdata` is undefined for that cycle and nothing consumes it, which is the same
-  allowance the write ring takes for an empty-queue head read. Power-up needs no allowance either:
-  both readers capture only at indices whose valid bit is set, and an entry's valid bit and its
-  metadata are written on the same edge.
+  allowance the write ring takes for an empty-queue head read. PAYLOAD: here the write DOES target a
+  live row (the store secondary that just allocated), so disjointness does not carry and the argument
+  is a SCHEDULE one -- a column write happens only in the `PAY_COLS` cycles after an allocate, and
+  the entry cannot be drained inside that window because a freshly chained secondary is not a chain
+  head until its predecessor is released, the candidate that would offer it lags the file by a cycle,
+  and the controller's rank costs another. Power-up needs no allowance either: the control banks
+  capture only at indices whose valid bit is set, and an entry's valid bit and its control column are
+  written on the same edge.
 - **The cycle contract**, pinned in the header and by the TB. Everything a cycle presents resolves
   against the file state at the START of that cycle and commits at its end. An allocate presented at
   N publishes `alloc_done_q` / `alloc_idx_q` / `alloc_secondary_q` at N+1, and for a PRIMARY the
@@ -1814,9 +1849,16 @@ all** -- a fetched line never enters this unit; the beats in flight live in `l1_
   request slot delivers it**, so the miss->fetch path carries no divergence. A release presented at
   N frees the entry from N+1, and EVERY entry -- primary and secondary alike -- is released at ITS
   OWN DRAIN, because a primary's metadata is what its drain replays with; the controller presents
-  that release one cycle after the drain's GRANT, where the lane<->line port latches the operand
-  record and therefore the last cycle the entry is read. An entry
-  read presented at N publishes the record (metadata only) at N+1. The LAST fill beat of a matching
+  that release one cycle after EVERY drain's GRANT, load and store alike, where the lane<->line port
+  latches the operand record and therefore the last cycle the entry's CONTROL column is read. A
+  store secondary's payload columns are still streaming out of the plane through grant+3, which
+  outlives the release, but they are column-banked per entry and the two walks are offset: the
+  replay reads column t-grant at cycle t, an allocate at cycle A writes column t-A-1, so a
+  same-{entry, column} coincidence needs A = grant-1 -- an allocate into an entry still valid at its
+  own drain's grant. An entry
+  read presented at N publishes the record (control column only) at N+1. A payload column write
+  presented at N lands in the LAST-ALLOCATED entry's column `pay_wr_beat_q` at the end of N; a
+  payload read address presented at N is answered combinationally during N. The LAST fill beat of a matching
   in-range id, presented at N, sets that entry's receipt (`fill_ready_q[id]`) from N+1, and it stands
   until the entry is released.
 - **Three combinational interrogation outputs, in the same idiom**: `alloc_full` (§5.3.1's
@@ -2208,16 +2250,19 @@ reads is a pipelined sub-unit here.
 
 | Contract point | Value |
 |---|---|
-| Client command in | REGISTERED forward, ONE registered slot (§5.3.3): `{is_store, line addr, size, signed, lane mask, 32 byte offsets, 32 store words, tag}`. The controller keeps **no copy** -- it reads the producer's slot at the cycles it needs it (the tag lookup at C, `alloc_meta_q` at the allocate cycle, the array's operand record at the grant), which is what makes §5.3.3's "memoryless command consumer" literal |
+| Client command in | REGISTERED forward, ONE registered slot (§5.3.3): `{is_store, line addr, size, signed, lane mask, 32 byte offsets, tag}`, plus `cmd_wbeat_q` -- the store payload's EIGHT-LANE BEAT BUS, an asynchronous LUTRAM read of the producer's registered {slot, beat} address. The controller keeps **no copy** -- it reads the producer's slot at the cycles it needs it (the tag lookup at C, `alloc_meta_q` at the allocate cycle, the array's operand record at the grant), which is what makes §5.3.3's "memoryless command consumer" literal |
+| Payload beat bus | `cmd_wbeat_q` in, `cmd_dtake` out (COMBINATIONAL backward, one pulse per store attempt that consumes its payload: `grant_hit && SCATTER`, or `ms_alloc_valid && store` for a chained miss). Beat 0 stands with the presented command; after a `dtake` at cycle D the producer stands beat `p` during `D+p`. A bounced attempt takes no `dtake`, so beat 0 is still standing for the re-presentation. THE PAYLOAD NEVER ENTERS THE RANK |
 | Client backward | `cmd_stall` (COMBINATIONAL) = `busy_q \|\| tg_cmd_stall`. Held for the whole attempt, so the slot is stable for the reads above |
 | Client outcome out | REGISTERED forward `cmd_done_q` / `cmd_retry_q` / `cmd_reason_q`. A retry has exactly TWO causes, both needing a fresh tag verdict: `LINE_PINNED`, and a stale verdict (a fill installed into the command's set mid-attempt). `PORT_BUSY` / `MSHR_FULL` / `WRITE_BUFFER_FULL` wait in place instead |
 | Writeback | `gb_valid_q` = the array's `out_valid_q` qualified by `out_op_q == GATHER`; the data, mask and tag go from the array to the gather buffers WITHOUT entering this unit |
 | Lookup pipeline | C present (tag + pin MISS query, both off the client slot) -> C+2 verdict (the LINE_PINNED conjunction meets: valid AND different tag AND pinned; the store fork is registered here too) -> C+3.. act -> C+4.. the array command rank's presentation. ONE command in flight. (C, not N: N is reserved for §5.3's phased beat count throughout this unit) |
-| **Array command rank** | The one registered rank between every requester and `l1_data_array`'s command port: the whole operand record (op, compose-only, size, signed, mask, row, 32 offsets, 32 payload words, tag) plus the presentation valid and the drain bookkeeping the grant needs — **1,342 flops** (1,311 + 31). **Loaded** on the arbitration's decision, **held** while the array refuses, **freed** by the grant; reloadable on any cycle it is empty or is being granted, so the port's cadence is unchanged. It exists because without it the client slot, the MSHR's same-line comparator bank, this controller's steering and the array's grant rule stack into one period — P23 round 1 measured that path at 8 levels / 10.8 ns |
+| **Array command rank** | The one registered rank between every requester and `l1_data_array`'s command port: op, compose-only, size, signed, mask, row, 32 offsets and tag, plus the presentation valid and the drain bookkeeping the grant needs — **318 flops**, the record's PAYLOAD HALF having moved onto the beat pin below. **Loaded** on the arbitration's decision, **held** while the array refuses, **freed** by the grant; reloadable on any cycle it is empty or is being granted, so the port's cadence is unchanged. It exists because without it the client slot, the MSHR's same-line comparator bank, this controller's steering and the array's grant rule stack into one period — P23 round 1 measured that path at 8 levels / 10.8 ns |
+| Array payload pin | `ar_payload_beat_q`, 256 b, NOT a rank field: a 2:1 between `cmd_wbeat_q` (client scatter) and the MSHR's payload column read (store-secondary drain), with beat `p` standing during grant+`p` off a burst counter registered on the array grant. The SOURCE and the drained entry's INDEX are captured AT the grant and read live only on the grant cycle itself — the rank is reloadable on that cycle, so from grant+1 `ar_src_q`/`ar_rel_idx_q` describe the successor and a live read would switch the stream mid-payload. The counter needs no arbitration: the array's earliest regrant is grant+N with N >= BEATS, so a walk always retires before the next grant restarts it |
+| MSHR payload write | `ms_pay_wr_valid_q` / `_beat_q` / `_data_q` (REGISTERED forward): a chained store secondary's four beats captured off `cmd_wbeat_q` and presented one column per cycle over the four cycles after the allocate. No index on the face — the file addresses them with its own last-allocate index, and the client cadence (allocates no closer than five cycles) keeps a burst inside one allocate's window |
 | Fill FSM | `F_IDLE` (skid head is a line's first beat -> one entry read) -> `F_DESC` (capture the line's set and tag, 26 flops) -> `F_PIN` (the §5.3.3 defer query every cycle; a pinned set PARKS the fill at the skid head) -> grant -> `F_INSTALL` (re-read the entry every cycle so `erd_meta_q` is live for the replay) -> completion (tag install + the primary's GATHER replay) -> `F_PDRAIN` only if that grant was refused |
 | Port arbitration | FILL > PDRAIN > SDRAIN > HIT, one priority select per cycle at the **rank's load point**, on flop-only terms (the store fork rides `act_merge_q`, not the MSHR's live comparators). Never preempts and never re-decides: an operation in the rank is committed, so a fill that becomes ready behind a waiting hit follows it onto the network. At most one operation is pending between the decision and the port, so the §5.3.1 priority still names which operation the network serves next |
 | Write-through record | `mem_wr_req_data_q` / `_be_q` ARE the accumulator: the array's compose tap is merged in place across a scatter's tap run under the taps' own byte enables -- a later beat's byte REPLACES an earlier one's, matching the bank write port. The reason is **AGREEMENT, not a value rule** (§5.3.2): two beats of one store may name the same byte, and while §5.2 leaves that byte's VALUE undefined it does not license L1 and external memory holding DIFFERENT bytes there; the record and the line the same pass installed are two views of one store, so the record replays what the port actually did. A bitwise OR across beats would fabricate a byte the port never wrote and split the two views apart. The per-byte AND-OR WITHIN a beat is the merge itself and arrives already resolved in the tap's products. **The run is delimited by the ARRAY, not counted here:** `tap_seen_q` is a single first-beat-detect flop (cleared at `grant_scatter`, the cycle the run is anchored to; set by any tap) selecting the first beat's clear-what-it-does-not-name init, and the slot goes valid on `ar_tap_valid_q && ar_tap_last_q`. The controller holds **no** beat arithmetic for the tap run, so the accumulate is correct for every walk length the port can run. The §5.3.2 record exists exactly ONCE in the design. `WRITE_BUFFER_FULL` is the transport's `wr_req_stall` read the cycle it would be staged. One write-through in flight |
-| MSHR release | Presented one cycle after the drain's GRANT, not its completion -- the array latched the operand record at the grant, so the metadata is already consumed. Everything the release needs (index, last-member bit, line address) was captured into the command rank at its load. The candidate is blocked for THREE cycles after the rank takes it (rank holds it / release presented / candidate rank still pre-release), or the registered command would let the same entry drain twice. The chain pin rides the same release, suppressed by a chain-growth verdict that is an INDEX EQUALITY -- `l1_mshr`'s `alloc_tail_idx` (which entry a merging allocate would link onto) against the entry the rank is about to release, `$clog2(NUM_MSHRS)` bits off two registers. Three terms cover three cycle groups (this cycle, and the two the last-member bit was blind to), so the clear is qualified on the grant cycle itself as well as across the rank's wait |
+| MSHR release | Presented one cycle after EVERY drain's GRANT, not its completion, load and store alike -- the array latched the operand record at the grant, so the metadata is already consumed. A STORE secondary's drain is still reading its payload columns out of the MSHR through grant+3, which outlives the release, but that read cannot collide with a reallocation's write: the payload plane is column-banked per entry and the two walks are offset, the replay reading column t-grant at cycle t while an allocate at cycle A writes column t-A-1, so a same-{entry, column} coincidence would need A = grant-1 -- an allocate into an entry still valid at its own drain's grant, which the file never offers. Everything the release needs (index, last-member bit, line address) was captured into the command rank at its load. The candidate is blocked for three cycles after the rank takes it (rank holds it / release presented / candidate rank still pre-release), or the registered command would let the same entry drain twice. The chain pin rides the same release, because it protects the line's residency for the drain's ARRAY access, which the grant already committed. Its clear is suppressed by a chain-growth verdict that is an INDEX EQUALITY -- `l1_mshr`'s `alloc_tail_idx` (which entry a merging allocate would link onto) against the entry the rank is about to release, `$clog2(NUM_MSHRS)` bits off two registers. Three terms cover three cycle groups (this cycle, and the two the last-member bit was blind to), so the clear is qualified on the grant cycle itself as well as across the rank's wait |
 | Status out | `st_idle_q` (§5.6.1's kernel-completion condition, CACHE SIDE only -- see the flag below) and `st_stall_q[3:0]` (PORT_BUSY / MSHR_FULL / WRITE_BUFFER_FULL / fill-conflict, for the §5.3 counters) |
 
 - **Every presented value is a REGISTERED value.** Each sub-unit input is one of this module's flops,
@@ -2424,12 +2469,13 @@ cycle with a published schedule.
 
 | Contract point | Value |
 |---|---|
-| Working registers | TWO, one per slot: one warp's 32 addresses and 32 store words each, unloaded from the FIFO `BEAT_LANES` at a time over a SHARED unload path (one slot fills at a time). A slot's register is the sim's `current_entry_` and the **ONLY copy of that warp's operand vectors in this unit** -- the per-lane byte offsets and per-lane store words on the command face are pure bit-slices of the PRESENTING slot's register, WARP-CONSTANT for the whole entry, so the ~2 K flops a per-request packing register would cost do not exist. The cache reads only the lanes `cmd_mask_q` names, so the other groups' lanes are ignored rather than wrong |
+| Working registers | TWO, one per slot: one warp's 32 addresses each, unloaded from the FIFO `BEAT_LANES` at a time over a SHARED unload path (one slot fills at a time). A slot's register is the sim's `current_entry_` and the **ONLY copy of that warp's address vector in this unit** -- the per-lane byte offsets on the command face are pure bit-slices of the PRESENTING slot's register, WARP-CONSTANT for the whole entry, so the ~1 K flops a per-request packing register would cost do not exist. The cache reads only the lanes `cmd_mask_q` names, so the other groups' lanes are ignored rather than wrong. The matching STORE WORDS are not in either register: they are the shared LUTRAM bank below, warp-constant in the same sense but delivered a row at a time |
 | Slot roles | **SENIOR** = the slot holding the older entry, and the sole owner of the cache face: PRESENT/WAIT, the valid/retry/outcome protocol, and the re-elections of a multi-group entry all run on the senior's own registers. **JUNIOR** = the slot preparing the next entry: it owns the unload path and its own early election and then parks at READY. A junior NEVER presents before the senior's final retire, which is what keeps line requests in FIFO ENTRY ORDER |
 | Start gate | A new entry starts only when a slot is EMPTY (or frees on this cycle's final retire), the unload path is idle, the §5.2.1 gather hazard is clear for a load, AND the head's warp matches NO occupied slot's warp. The same-warp term is load-bearing twice: it is §5.2's per-warp blocking, now an explicit gate rather than a consequence of the serial FSM, and it closes the `gb_busy_q` registered-lag race -- only a warp's own just-fired claim can race its gate read, and that warp is same-warp-blocked anyway |
 | Residual | Per slot: the lanes not yet serviced, seeded from the entry's §2.6 ACTIVE mask at unload and cleared per retired line request. It moves ONLY at the unload's seeding edge and at a retire's outcome edge -- never inside the election -- so no outcome pin appears in the election cone |
 | Election | Per slot, cut in two at the leader's line address, with the leader ONE-HOT pre-encoded at the seed edges. **SEED**: `leader_oh_q` is priority-encoded from `residual_d` at the very edge that loads the residual (the two edges that move it are exactly the two that enter ELECT, so `leader_oh_q == priority_encode(residual_q)` holds for the whole ELECT cycle by construction -- 32 flops and no cycle). **ELECT**: the leader's line address AND-ORed out of the address columns against the registered one-hot -- `LINE_ADDR_W` one-bit reductions, not a 25-bit 32:1 mux -- registered into the slot's line-address register, so the presentation's own line pin doubles as the leader-line register. **MATCH**: 32 parallel equality compares against that registered line, ANDed with the residual into the slot's mask register -- a 1-to-N broadcast, never the associative matching §5.2 forbids |
-| Cache-face select | A registered SENIOR-SELECT bit steers a 2:1 mux from the two slots' presentation registers and meta onto `cmd_off_q` / `cmd_data_q` / `cmd_line_addr_q` / `cmd_mask_q` / meta. It is the ONLY logic now behind the command pins, and it lands on the flop -> rank-load path where slack exists |
+| Cache-face select | A registered SENIOR-SELECT bit steers a 2:1 mux from the two slots' presentation registers and meta onto `cmd_off_q` / `cmd_line_addr_q` / `cmd_mask_q` / meta. It is the ONLY logic now behind the command pins, and it lands on the flop -> rank-load path where slack exists. The PAYLOAD pin does not cross it: its slot bit is the low bit of a LUTRAM address, so the selection happens inside the bank's own decode |
+| Store-word bank | One `prim_ram_mlab` of `{slot, beat}` = 8 rows x 256 b (13 MLABs), replacing both slots' 1,024-bit `lane_data_q` halves and the 1,024-ALUT seat select over them. An unload beat writes row `{filling slot, beat_cnt_q}`; the pin `cmd_wbeat_q` is the bank's ASYNCHRONOUS read of the registered address `{slot, dptr_q}`. `dptr_q` is 0 while a command is presented, so **beat 0 stands with the command**; `cmd_dtake` (COMBINATIONAL backward from the cache) starts the walk 1, 2, 3 and back to 0, so beat `p` stands during dtake+`p`. The address's slot bit is a 2:1 between the SEAT (no walk running) and `dsel_q`, the seat CAPTURED at the dtake edge — the entry-ending retire hands the seat over two cycles into the walk, and a live seat would switch the stream to the other slot. Same-address discharge: steady state reads the senior while the unload writes the junior (different slot bit), and in the freed-slot refill window the read runs TWO rows ahead of the refill's writes throughout -- the outcome that frees the seat lands one cycle after the dtake, so the earliest refill beat writes row 0 while the burst is already reading row 2 |
 | Client face out | `cmd_*_q`, REGISTERED forward -- **this unit's flops ARE §5.3.3's command slot** and the cache keeps no copy. `cmd_stall` COMBINATIONAL backward; ACCEPTANCE is `cmd_valid_q && !cmd_stall`, which is exactly the cache's internal `lu_accept` and so cannot disagree. `cmd_tag_q` carries the PRESENTING (senior) slot's warp |
 | Outcome in | `cmd_done_q` / `cmd_retry_q` / `cmd_reason_q`, REGISTERED forward, one pulse per resolved attempt, consumed by the senior slot |
 | Claim out | `gcl_*_q`, a one-cycle REGISTERED pulse carrying warp, destination and active mask, GUARANTEED-ACCEPT; it fires at the FILLING slot's `unload_last` and its fields come from that slot's own warp/dest registers, which is why the claim's warp register is separate from `cmd_tag_q`'s. The backward wire is `gb_busy_q`, read a cycle earlier at the start gate |

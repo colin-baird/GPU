@@ -60,9 +60,16 @@
 //     the word decode, the gather cone, the compose and the byte shaping at
 //     once — every structure this probe exists to measure. The row field must
 //     also move, or the fitter sees a constant address on all 32 banks. The
-//     FILL BEAT is a second, differently-aligned window of the same register
-//     (the P15 idiom): it and the store payload both reach the bank write port,
+//     STORE PAYLOAD BEAT and the FILL BEAT are two differently-aligned windows
+//     of the same register (the P15 idiom): both reach the bank write port,
 //     through the two arms of its mux, so they must not be the same bits.
+//   - THE LOW 1,024-BIT WINDOW IS A POOL, NOT A PIN. The payload pin is one
+//     256-bit beat now, but the stimulus register keeps the line-sized low
+//     window it always had: the two 256-bit beat pins take differently-aligned
+//     slices of it, and every bit of it stays live because the register is a
+//     shift chain terminating in the request level. Freezing the harness
+//     geometry across the reshape is deliberate — it keeps the whole of this
+//     probe's register delta attributable to the DUT.
 //   - THERE IS NO STALL STORM, and its absence is structural. l1_data_array has
 //     no `stall` / clock-enable port: the fixed beat sequencer runs to
 //     completion once granted (spec §5.3.1 — no early exit, no
@@ -110,9 +117,10 @@ module synth_probe_l1_data_array #(
     localparam int unsigned DATA_BITS  = LANES * WORD_W;              // 1024
     localparam int unsigned ROW_W      = $clog2(LINES);               // 8
 
-    // Field placement inside the stimulus register. The 1,024-bit command
-    // payload occupies the low window; offsets, mask, tag, row and the six
-    // control bits follow (the sixth is the compose-only flag).
+    // Field placement inside the stimulus register. A line-sized pool occupies
+    // the low window and the two 256-bit beat pins take slices of it; offsets,
+    // mask, tag, row and the six control bits follow (the sixth is the
+    // compose-only flag).
     localparam int unsigned OFF_LSB  = DATA_BITS;                     // 1024
     localparam int unsigned MASK_LSB = OFF_LSB + OFF_BITS;            // 1248
     localparam int unsigned TAG_LSB  = MASK_LSB + LANES;              // 1280
@@ -120,9 +128,13 @@ module synth_probe_l1_data_array #(
     localparam int unsigned CTL_LSB  = ROW_LSB + ROW_W;               // 1304
     localparam int unsigned STIM_W   = CTL_LSB + 6;                   // 1310
 
-    // The fill beat: one quarter line, taken as a differently-aligned window of
-    // the same register (see the header). BEAT_LANES * WORD_W by construction —
-    // the width the unit's own beat schedule fixes.
+    // The two beat pins, each one phase group wide — BEAT_LANES * WORD_W by
+    // construction, the width the unit's own beat schedule fixes. The store
+    // payload beat sits at the bottom of the pool and the fill beat at an
+    // offset inside it, so the two arms of the bank write port's mux are
+    // driven by different flops (see the header).
+    localparam int unsigned PAY_BEAT_W    = BEAT_LANES * WORD_W;
+    localparam int unsigned PAY_BEAT_LSB  = 0;
     localparam int unsigned FILL_BEAT_W   = BEAT_LANES * WORD_W;
     localparam int unsigned FILL_BEAT_LSB = 137;
 
@@ -184,7 +196,7 @@ module synth_probe_l1_data_array #(
         .cmd_mask_q   (stim_q[MASK_LSB +: LANES]),
         .cmd_row_q    (stim_q[ROW_LSB +: ROW_W]),
         .cmd_off_q    (stim_q[OFF_LSB +: OFF_BITS]),
-        .cmd_payload_q(stim_q[0 +: DATA_BITS]),
+        .cmd_payload_beat_q(stim_q[PAY_BEAT_LSB +: PAY_BEAT_W]),
         .cmd_tag_q    (stim_q[TAG_LSB +: TAG_W]),
         .fill_beat_data_q(stim_q[FILL_BEAT_LSB +: FILL_BEAT_W]),
         .out_valid_q  (out_valid_q),

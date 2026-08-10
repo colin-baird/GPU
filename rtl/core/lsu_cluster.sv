@@ -78,8 +78,12 @@
 //
 //   COALESCER -> L1 (§5.3.3's client face)
 //     REGISTERED forward: the command slot — the coalescer's flops ARE the
-//     slot, and the cache keeps no copy of it.
-//     COMBINATIONAL backward: `cmd_stall`.
+//     slot, and the cache keeps no copy of it — plus `cmd_wbeat_q`, the store
+//     payload's eight-lane beat bus. That pin is an asynchronous LUTRAM read of
+//     a registered address rather than a bare flop output: settled for the whole
+//     cycle, captured in the consumer's flop, no cycle of its own.
+//     COMBINATIONAL backward: `cmd_stall`, and `cmd_dtake` — the pulse that
+//     starts the payload walk, one per store attempt that consumes it.
 //     REGISTERED forward (return leg): `cmd_done_q` / `cmd_retry_q` /
 //     `cmd_reason_q`, one pulse per resolved attempt.
 //
@@ -105,15 +109,20 @@
 // `BEAT_LANES` is §5.3's `line_port_beat_lanes` — the width of the cache's
 // lane<->line datapath. The spec sets them EQUAL at 8 ("matching the 8-lane
 // address-generation cadence"), and the shipped defaults do, but they are two
-// architectural parameters and this node keeps them separable: nothing here
-// requires a FIFO beat and a line-port beat to be the same quantity of lanes.
-// `BEAT_LANES` is pinned to 8 anyway by `l1_cluster`'s own transport guard;
-// `AGEN_BEAT_LANES` is free.
+// architectural parameters and this node keeps them separable in every place
+// but one. THE STORE PAYLOAD BEAT BUS IS THAT ONE PLACE: the coalescer stores a
+// warp's store words as one row per FIFO beat and presents them a row at a time
+// on `cmd_wbeat_q`, and the cache consumes them a LINE-PORT beat at a time — so
+// the two quantities have to be the same row, and the guard below says so
+// rather than letting a mismatched build produce a width-truncated payload.
+// `BEAT_LANES` is pinned to 8 anyway by `l1_cluster`'s own transport guard, so
+// the guard binds `AGEN_BEAT_LANES` to 8 with it; separating them again is a
+// width converter in the coalescer's bank, not a parameter change here.
 //
 // ---------------------------------------------------------------------
 // GEOMETRY IS ONE SET OF NUMBERS, GUARDED HERE
 //
-// Five parameterizations meet at this node and three relations between them are
+// Five parameterizations meet at this node and four relations between them are
 // load-bearing enough to fail elaboration rather than mis-elaborate:
 //
 //   - `WARP_W == $clog2(NUM_WARPS)`: the gather file's row index, the
@@ -124,6 +133,8 @@
 //   - `DEST_W == 5`: RV32's architectural rd width (§2.1). The coalescer's and
 //     the gather file's destination pins are fixed at five bits, so a node that
 //     let the AGEN's meta field disagree would mis-wire silently.
+//   - `AGEN_BEAT_LANES == BEAT_LANES`: the store payload beat bus is one row on
+//     both sides of the client face (see TWO BEAT WIDTHS MEET HERE).
 module lsu_cluster #(
     // Lanes per warp (spec WARP_SIZE).
     parameter int unsigned LANES           = 32,
@@ -274,6 +285,9 @@ module lsu_cluster #(
     localparam int BAD_DEST_W     = (DEST_W != 5) ? 1 : 0;
     localparam int BAD_BEAT_REC_W = (BEAT_REC_W != (2 * AGEN_BEAT_LANES * WORD_W))
                                     ? 1 : 0;
+    // The store payload beat bus: the coalescer's row and the cache's line-port
+    // beat are the same eight lanes (see TWO BEAT WIDTHS MEET HERE).
+    localparam int BAD_BEAT_MATCH = (AGEN_BEAT_LANES != BEAT_LANES) ? 1 : 0;
     localparam int BAD_META_W     = (META_W != (LANES + 1 + 2 + 1 + DEST_W + WARP_W))
                                     ? 1 : 0;
     generate
@@ -288,6 +302,9 @@ module lsu_cluster #(
     end
     if (BAD_BEAT_REC_W != 0) begin : g_beat_rec_w_guard
         lsu_cluster_beat_record_must_be_an_address_half_and_a_store_half u_static_assert ();
+    end
+    if (BAD_BEAT_MATCH != 0) begin : g_beat_match_guard
+        lsu_cluster_payload_beat_lanes_must_match_the_line_port_beat u_static_assert ();
     end
     if (BAD_META_W != 0) begin : g_meta_w_guard
         lsu_cluster_meta_width_must_equal_the_sum_of_its_fields u_static_assert ();
@@ -329,9 +346,10 @@ module lsu_cluster #(
     logic                        co_cmd_signed_q;
     logic [LANES-1:0]            co_cmd_mask_q;
     logic [LANES*OFF_W-1:0]      co_cmd_off_q;
-    logic [LANES*WORD_W-1:0]     co_cmd_data_q;
+    logic [AGEN_BEAT_LANES*WORD_W-1:0] co_cmd_wbeat_q;
     logic [CLIENT_TAG_W-1:0]     co_cmd_tag_q;
     logic                        l1_cmd_stall;
+    logic                        l1_cmd_dtake;
     logic                        l1_cmd_done_q;
     logic                        l1_cmd_retry_q;
     logic [1:0]                  l1_cmd_reason_q;
@@ -458,9 +476,10 @@ module lsu_cluster #(
         .cmd_signed_q   (co_cmd_signed_q),
         .cmd_mask_q     (co_cmd_mask_q),
         .cmd_off_q      (co_cmd_off_q),
-        .cmd_data_q     (co_cmd_data_q),
         .cmd_tag_q      (co_cmd_tag_q),
+        .cmd_wbeat_q    (co_cmd_wbeat_q),
         .cmd_stall      (l1_cmd_stall),
+        .cmd_dtake      (l1_cmd_dtake),
         .cmd_done_q     (l1_cmd_done_q),
         .cmd_retry_q    (l1_cmd_retry_q),
         .cmd_reason_q   (l1_cmd_reason_q),
@@ -488,9 +507,10 @@ module lsu_cluster #(
         .cmd_signed_q      (co_cmd_signed_q),
         .cmd_mask_q        (co_cmd_mask_q),
         .cmd_off_q         (co_cmd_off_q),
-        .cmd_data_q        (co_cmd_data_q),
         .cmd_tag_q         (co_cmd_tag_q),
+        .cmd_wbeat_q       (co_cmd_wbeat_q),
         .cmd_stall         (l1_cmd_stall),
+        .cmd_dtake         (l1_cmd_dtake),
         .cmd_done_q        (l1_cmd_done_q),
         .cmd_retry_q       (l1_cmd_retry_q),
         .cmd_reason_q      (l1_cmd_reason_q),

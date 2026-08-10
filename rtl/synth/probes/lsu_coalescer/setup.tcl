@@ -1,9 +1,10 @@
 # Quartus project setup for the COALESCING UNIT fit probe (P25 —
 # `lsu_coalescer` standalone at LANES 32 / BEAT_LANES 8 / 128-byte lines /
 # 8 warps / a 16-bit client tag, with every sibling replaced by registered
-# stimulus). The unit instantiates nothing and is deliberately all-fabric; the
-# headline resource assertion is m10k == 0 and the live question is whether the
-# one-cycle election cone closes 150 MHz.
+# stimulus). Everything in the unit is deliberately fabric except the store
+# words, which live in one `prim_ram_mlab`; the headline resource assertions are
+# therefore mlab == 13 and m10k == 0, and the live question is whether the
+# election cone and the new LUTRAM read leg both hold 150 MHz.
 # Usage (on the worker, inside the job dir): quartus_sh -t setup.tcl
 # Sources are rsync'd flat into the job dir; the file set is hand-synced to
 # rtl/lsu_coalescer.f (packages first) until the generator lands.
@@ -23,6 +24,7 @@ set_global_assignment -name TOP_LEVEL_ENTITY synth_probe_lsu_coalescer
 # its own logic depth rather than under an effort knob.
 set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
 set_global_assignment -name SYSTEMVERILOG_FILE lsu_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_mlab.sv
 set_global_assignment -name SYSTEMVERILOG_FILE lsu_coalescer.sv
 set_global_assignment -name SYSTEMVERILOG_FILE synth_probe_lsu_coalescer.sv
 set_global_assignment -name SDC_FILE clocks.sdc

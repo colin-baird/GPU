@@ -18,6 +18,20 @@
 // beat early is invisible to any test that only drives a whole line and looks
 // at the end state.
 //
+// THE METADATA IS TWO KINDS, ON TWO FACES, and the reference carries them
+// separately because the hardware writes them on different schedules:
+//   THE CONTROL COLUMN, `META_CTL_W` bits, written WHOLE at the allocate and
+//   read whole by both read ports (`erd_meta_q`, `drain_meta_q`).
+//   THE PAYLOAD COLUMNS, four eight-lane store-word groups, written ONE PER
+//   CYCLE on their own narrow face over the cycles FOLLOWING an allocate — the
+//   face carries no index, so the write lands wherever `alloc_idx_q` is
+//   pointing — and read one per cycle on a face whose {index, column} is the
+//   DRAIN's, published combinationally as `pay_rd_data`. A load allocate writes
+//   the payload columns not at all, and the reference tracks WHICH columns have
+//   ever been written so an unwritten one is never compared (under
+//   `--x-assign unique` it is X, and the wrapper forbids depending on its
+//   power-up contents in either mode).
+//
 // THE REFERENCE is written from the module header and the spec alone, never
 // from observed DUT behavior. It carries its own file and its own copies of
 // every registered output, and it advances by the same rule the hardware does:
@@ -54,11 +68,14 @@ namespace {
 // ---------------------------------------------------------------------------
 // Geometry, restated from the module header / shipped defaults rather than
 // read from the DUT: NUM_MSHRS 4, ADDR_W 32, LINE_BYTES 128 (a 25-bit line
-// address), MEM_ID_W 4, LINE_BEATS 4, META_W 1,299.
+// address), MEM_ID_W 4, LINE_BEATS 4, META_CTL_W 275, PAY_BEAT_W 256,
+// PAY_COLS 4.
 // ---------------------------------------------------------------------------
 constexpr int kEntries = 4;
-constexpr int kMetaBits = 1299;
+constexpr int kMetaBits = 275;
 constexpr int kMetaWords = (kMetaBits + 31) / 32;
+constexpr int kPayCols = 4;
+constexpr int kPayWords = 8;  // 256 b per column
 constexpr int kOffBits = 7;
 // §5.6.1: a 128-byte line moves as a 4-beat burst of the 256-bit port.
 constexpr int kLineBeats = 4;
@@ -68,6 +85,7 @@ constexpr uint32_t kLineAddrMask = (1u << 25) - 1u;
 constexpr uint32_t kCopyIdBase = kEntries;
 
 using Meta = std::array<uint32_t, kMetaWords>;
+using PayBeat = std::array<uint32_t, kPayWords>;
 
 // One Catch2 assertion per call: a scenario body that checked nothing is then
 // visibly different from one that passed, which a bare FAIL-on-failure macro
@@ -111,6 +129,15 @@ Meta fill_meta(uint32_t word) {
     return m;
 }
 
+PayBeat make_pay(uint32_t seed) {
+    PayBeat p{};
+    for (int w = 0; w < kPayWords; w++) {
+        p[static_cast<size_t>(w)] =
+            seed * 0x85EBCA6Bu + static_cast<uint32_t>(w) * 0xC2B2AE35u + 7u;
+    }
+    return p;
+}
+
 // ---------------------------------------------------------------------------
 // What one cycle presents on the DUT's input groups.
 // ---------------------------------------------------------------------------
@@ -130,6 +157,17 @@ struct In {
     bool beat = false;
     uint32_t beat_id = 0;
     int beat_idx = 0;
+
+    // One payload COLUMN write. The face has no index: the column lands in the
+    // entry `alloc_idx_q` is pointing at, which is the last allocate's.
+    bool pay_wr = false;
+    int pay_wr_beat = 0;
+    PayBeat pay_wr_data{};
+
+    // The payload read address, presented every cycle (the read is
+    // unconditional and its result is combinational).
+    int pay_rd_idx = 0;
+    int pay_rd_beat = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -145,6 +183,9 @@ struct Ref {
     std::array<bool, kEntries> next_valid{};
     std::array<int, kEntries> next_idx{};
     std::array<Meta, kEntries> meta{};
+    // The payload plane, and which of its columns have ever been written.
+    std::array<std::array<PayBeat, kPayCols>, kEntries> pay{};
+    std::array<std::array<bool, kPayCols>, kEntries> pay_written{};
     std::array<bool, kEntries> fill_ready{};
     // Which entries' payload registers have ever been written. Everything in
     // the file except `valid` and `fill_ready` is no-reset state qualified by
@@ -283,6 +324,17 @@ struct Ref {
         if (in.beat && in.beat_id < kCopyIdBase && in.beat_idx == kLastBeat) {
             nx.fill_ready[static_cast<size_t>(in.beat_id)] = true;
         }
+        // A payload column write targets the LAST allocate's index — the
+        // registered `alloc_idx_q` standing during THIS cycle, not the pick the
+        // same cycle's allocate would make. A burst is spaced so the two never
+        // coincide, and the reference uses the same address the hardware does
+        // so a face that quietly indexed the pick instead would show up.
+        if (in.pay_wr) {
+            const size_t e = static_cast<size_t>(alloc_idx);
+            const size_t c = static_cast<size_t>(in.pay_wr_beat);
+            nx.pay[e][c] = in.pay_wr_data;
+            nx.pay_written[e][c] = true;
+        }
 
         *this = nx;
     }
@@ -295,6 +347,7 @@ class Unit {
 public:
     Vl1_mshr dut;
     Ref ref;
+    In cur{};  // what THIS cycle is presenting, for the combinational read
     int64_t cycle = 0;
 
     Unit() { apply_reset(false); }
@@ -345,10 +398,16 @@ public:
         dut.fill_beat_valid_q = 0;
         dut.fill_beat_id_q = 0;
         dut.fill_beat_idx_q = 0;
+        dut.pay_wr_valid_q = 0;
+        dut.pay_wr_beat_q = 0;
+        for (int w = 0; w < kPayWords; w++) dut.pay_wr_data_q[w] = 0;
+        dut.pay_rd_idx = 0;
+        dut.pay_rd_beat = 0;
     }
 
     void drive(const In& in) {
         idle_inputs();
+        cur = in;
         if (in.alloc) {
             dut.alloc_valid_q = 1;
             dut.alloc_line_addr_q = in.alloc_line & kLineAddrMask;
@@ -370,6 +429,15 @@ public:
             dut.fill_beat_id_q = static_cast<uint8_t>(in.beat_id);
             dut.fill_beat_idx_q = static_cast<uint8_t>(in.beat_idx);
         }
+        if (in.pay_wr) {
+            dut.pay_wr_valid_q = 1;
+            dut.pay_wr_beat_q = static_cast<uint8_t>(in.pay_wr_beat);
+            for (int w = 0; w < kPayWords; w++) {
+                dut.pay_wr_data_q[w] = in.pay_wr_data[static_cast<size_t>(w)];
+            }
+        }
+        dut.pay_rd_idx = static_cast<uint8_t>(in.pay_rd_idx);
+        dut.pay_rd_beat = static_cast<uint8_t>(in.pay_rd_beat);
     }
 
     void present() {
@@ -475,6 +543,26 @@ public:
                            label << ": drain_meta_q word " << w << " mismatch");
             }
         }
+        // THE PAYLOAD READ IS COMBINATIONAL — the addressed column of the
+        // addressed entry, this cycle, with no register of its own. It is
+        // compared only where the reference knows the column was written: an
+        // untouched column is X under `--x-assign unique` and the wrapper
+        // forbids depending on its power-up contents in either mode.
+        {
+            const size_t e = static_cast<size_t>(cur.pay_rd_idx);
+            const size_t c = static_cast<size_t>(cur.pay_rd_beat);
+            if (ref.pay_written[e][c]) {
+                for (int w = 0; w < kPayWords; w++) {
+                    MSHR_CHECK(dut.pay_rd_data[w] ==
+                                   ref.pay[e][c][static_cast<size_t>(w)],
+                               label << ": pay_rd_data word " << w
+                                     << " for entry " << cur.pay_rd_idx
+                                     << " column " << cur.pay_rd_beat
+                                     << " mismatch");
+                }
+            }
+        }
+
         uint32_t want_ready = 0;
         uint32_t want_active = 0;
         for (int i = 0; i < kEntries; i++) {
@@ -510,6 +598,19 @@ In erd_in(int idx) {
     In in;
     in.erd = true;
     in.erd_idx = idx;
+    return in;
+}
+In pay_wr_in(int col, uint32_t seed) {
+    In in;
+    in.pay_wr = true;
+    in.pay_wr_beat = col;
+    in.pay_wr_data = make_pay(seed);
+    return in;
+}
+In pay_rd_in(int idx, int col) {
+    In in;
+    in.pay_rd_idx = idx;
+    in.pay_rd_beat = col;
     return in;
 }
 In beat_in(uint32_t id, int idx) {
@@ -1100,6 +1201,159 @@ TEST_CASE("l1_mshr: a released slot re-allocated to a new line starts a fresh "
     u.commit(In{}, "record");
 }
 
+// ---------------------------------------------------------------------------
+// THE PAYLOAD COLUMNS
+//
+// Control at the allocate, payload over the cycles after it, and a read face
+// whose {index, column} the drain owns. The write face carries NO index — it
+// lands wherever `alloc_idx_q` points — so every case below is as much about
+// WHICH entry a column reached as about the bits in it.
+// ---------------------------------------------------------------------------
+TEST_CASE("l1_mshr: a store's payload columns are written one per cycle and "
+          "read back at {index, column}", "[rtl][l1_mshr]") {
+    Unit u;
+    u.tick(alloc_in(0xD00u, true, 60u), "store allocate into slot 0");
+
+    // The burst: one column per cycle over the four cycles AFTER the allocate,
+    // which is the window `alloc_idx_q` stands on this entry.
+    std::array<PayBeat, kPayCols> want{};
+    for (int c = 0; c < kPayCols; c++) {
+        want[static_cast<size_t>(c)] = make_pay(200u + static_cast<uint32_t>(c));
+        In in = pay_wr_in(c, 200u + static_cast<uint32_t>(c));
+        u.tick(in, "payload column " + std::to_string(c));
+    }
+
+    // THE READ IS COMBINATIONAL: the addressed column stands during the very
+    // cycle its address is presented, with no register of its own. A read port
+    // that cost a cycle would show the PREVIOUS address's column here.
+    for (int c = 0; c < kPayCols; c++) {
+        In in = pay_rd_in(0, c);
+        u.begin(in);
+        for (int w = 0; w < kPayWords; w++) {
+            MSHR_CHECK(u.dut.pay_rd_data[w] ==
+                           want[static_cast<size_t>(c)][static_cast<size_t>(w)],
+                       "column " << c << " word " << w
+                                 << " did not read back in the cycle its "
+                                    "address was presented");
+        }
+        u.commit(in, "read column " + std::to_string(c));
+    }
+
+    // AND THE CONTROL COLUMN IS UNTOUCHED BY THE BURST — the two planes are
+    // separate storage, so a burst that had spilled into the control bank
+    // would corrupt the record the drain replays with.
+    u.tick(erd_in(0), "read the record");
+    In quiet;
+    u.begin(quiet);
+    MSHR_CHECK(u.dut.erd_valid_q != 0, "the entry read produced no record");
+    const Meta ctl = make_meta(60u);
+    for (int w = 0; w < kMetaWords; w++) {
+        MSHR_CHECK(u.dut.erd_meta_q[w] == ctl[static_cast<size_t>(w)],
+                   "erd_meta_q word " << w
+                                      << " moved while the payload columns "
+                                         "were being written");
+    }
+    u.commit(quiet, "record after the burst");
+}
+
+TEST_CASE("l1_mshr: a payload column write lands on the LAST allocate's index",
+          "[rtl][l1_mshr]") {
+    Unit u;
+    // Two entries, two bursts, distinct patterns. The write face has no index
+    // of its own, so a decode that used the free-slot PICK instead of the
+    // registered allocate index would put the second burst in the wrong entry
+    // — and, on the allocate cycle itself, would write an entry that does not
+    // exist yet.
+    u.tick(alloc_in(0xE00u, true, 61u), "store allocate into slot 0");
+    for (int c = 0; c < kPayCols; c++) {
+        u.tick(pay_wr_in(c, 300u + static_cast<uint32_t>(c)),
+               "slot 0 column " + std::to_string(c));
+    }
+    u.tick(alloc_in(0xE01u, true, 62u), "store allocate into slot 1");
+    for (int c = 0; c < kPayCols; c++) {
+        u.tick(pay_wr_in(c, 400u + static_cast<uint32_t>(c)),
+               "slot 1 column " + std::to_string(c));
+    }
+
+    for (int e = 0; e < 2; e++) {
+        const uint32_t base = (e == 0) ? 300u : 400u;
+        for (int c = 0; c < kPayCols; c++) {
+            In in = pay_rd_in(e, c);
+            u.begin(in);
+            const PayBeat want = make_pay(base + static_cast<uint32_t>(c));
+            for (int w = 0; w < kPayWords; w++) {
+                MSHR_CHECK(u.dut.pay_rd_data[w] == want[static_cast<size_t>(w)],
+                           "entry " << e << " column " << c << " word " << w
+                                    << " holds another entry's burst");
+            }
+            u.commit(in, "readback");
+        }
+    }
+}
+
+TEST_CASE("l1_mshr: a column write disturbs no other column of its entry",
+          "[rtl][l1_mshr]") {
+    Unit u;
+    u.tick(alloc_in(0xE10u, true, 63u), "store allocate into slot 0");
+    for (int c = 0; c < kPayCols; c++) {
+        u.tick(pay_wr_in(c, 500u + static_cast<uint32_t>(c)),
+               "first burst column " + std::to_string(c));
+    }
+    // Release and re-allocate the same slot, then write ONE column. The other
+    // three must still hold the first burst: the write decode is a one-hot
+    // shift of the beat index, and nothing clears a column at allocation.
+    u.tick(rel_in(0), "release slot 0");
+    u.tick_idle("commit");
+    u.tick(alloc_in(0xE11u, true, 64u), "re-allocate slot 0");
+    u.tick(pay_wr_in(1, 999u), "rewrite only column 1");
+
+    for (int c = 0; c < kPayCols; c++) {
+        In in = pay_rd_in(0, c);
+        u.begin(in);
+        const PayBeat want =
+            (c == 1) ? make_pay(999u) : make_pay(500u + static_cast<uint32_t>(c));
+        for (int w = 0; w < kPayWords; w++) {
+            MSHR_CHECK(u.dut.pay_rd_data[w] == want[static_cast<size_t>(w)],
+                       "column " << c << " word " << w
+                                 << " moved when a different column was "
+                                    "written");
+        }
+        u.commit(in, "selective readback");
+    }
+}
+
+TEST_CASE("l1_mshr: the payload read follows its own index while another "
+          "entry's burst is in flight", "[rtl][l1_mshr]") {
+    Unit u;
+    // The read face is the DRAIN's, presented by the controller from the index
+    // its array command rank captured — deliberately not the always-published
+    // candidate, which can move mid-replay. From this unit's side that is one
+    // property: the read is addressed by `pay_rd_idx` and by nothing else,
+    // including the entry a write burst is filling on the very same cycles.
+    u.tick(alloc_in(0xE20u, true, 65u), "store allocate into slot 0");
+    for (int c = 0; c < kPayCols; c++) {
+        u.tick(pay_wr_in(c, 600u + static_cast<uint32_t>(c)),
+               "slot 0 column " + std::to_string(c));
+    }
+    u.tick(alloc_in(0xE21u, true, 66u), "store allocate into slot 1");
+
+    // Slot 1's burst runs while slot 0's columns are read, one per cycle, in
+    // the order a replay would take them.
+    for (int c = 0; c < kPayCols; c++) {
+        In in = pay_wr_in(c, 700u + static_cast<uint32_t>(c));
+        in.pay_rd_idx = 0;
+        in.pay_rd_beat = c;
+        u.begin(in);
+        const PayBeat want = make_pay(600u + static_cast<uint32_t>(c));
+        for (int w = 0; w < kPayWords; w++) {
+            MSHR_CHECK(u.dut.pay_rd_data[w] == want[static_cast<size_t>(w)],
+                       "the replay of entry 0 column " << c << " word " << w
+                           << " picked up the burst filling entry 1");
+        }
+        u.commit(in, "concurrent read/write");
+    }
+}
+
 TEST_CASE("l1_mshr: randomized command sweep", "[rtl][l1_mshr]") {
     Unit u;
     std::mt19937 rng(0xB0FFEDu);
@@ -1114,7 +1368,17 @@ TEST_CASE("l1_mshr: randomized command sweep", "[rtl][l1_mshr]") {
     std::array<bool, kEntries> fetching{};
     std::array<int, kEntries> next_beat{};
 
+    // The payload burst in flight, if any. A burst belongs to the LAST
+    // allocate and the face carries no index, so the sweep holds allocates off
+    // for its duration — the same spacing §5.3's client cadence gives the real
+    // controller for free.
+    int pay_left = 0;
+    int pay_col = 0;
+    uint32_t pay_seed = 0;
+
     constexpr int64_t kCycles = 1200;
+    int64_t pay_writes = 0;
+    int64_t pay_reads_checked = 0;
     int64_t allocs = 0;
     int64_t merges = 0;
     int64_t releases = 0;
@@ -1128,9 +1392,27 @@ TEST_CASE("l1_mshr: randomized command sweep", "[rtl][l1_mshr]") {
         In in;
         int new_primary = -1;
 
+        // A PAYLOAD COLUMN, if a burst is running. It is presented BEFORE the
+        // allocate decision so the allocate can be held off for the window.
+        if (pay_left > 0) {
+            in.pay_wr = true;
+            in.pay_wr_beat = pay_col;
+            in.pay_wr_data = make_pay(pay_seed + static_cast<uint32_t>(pay_col));
+            pay_writes++;
+        }
+
+        // The payload READ address, presented unconditionally over the whole
+        // {entry, column} space — the read is combinational and has no valid.
+        in.pay_rd_idx = static_cast<int>(rng() % kEntries);
+        in.pay_rd_beat = static_cast<int>(rng() % kPayCols);
+        if (u.ref.pay_written[static_cast<size_t>(in.pay_rd_idx)]
+                             [static_cast<size_t>(in.pay_rd_beat)]) {
+            pay_reads_checked++;
+        }
+
         // ALLOCATE, only when a slot is free (the unit's input contract). The
         // line is drawn from the pool so the same-line scan fires often.
-        if (!u.ref.full() && (rng() % 3u) != 0u) {
+        if (pay_left == 0 && !u.ref.full() && (rng() % 3u) != 0u) {
             const uint32_t l = line_pool[rng() % line_pool.size()];
             // The `find_chain_tail` invariant: an allocate and a release never
             // name the same LINE on one cycle. The sweep honors it rather than
@@ -1220,7 +1502,20 @@ TEST_CASE("l1_mshr: randomized command sweep", "[rtl][l1_mshr]") {
 
         if (u.ref.full()) full_cycles++;
         if (u.ref.drain_valid) cand_cycles++;
+        const bool started_store = in.alloc && in.alloc_is_store;
         u.tick(in, "sweep cycle " + std::to_string(t));
+
+        // The burst walks its columns; a STORE allocate arms the next one, to
+        // run over the four cycles this allocate's index stands on.
+        if (pay_left > 0) {
+            pay_left--;
+            pay_col++;
+        }
+        if (started_store) {
+            pay_left = kPayCols;
+            pay_col = 0;
+            pay_seed = 800u + static_cast<uint32_t>(t);
+        }
 
         // Bookkeeping that follows the commit: a release retires its id's
         // fetch state, and a new primary starts one.
@@ -1254,4 +1549,9 @@ TEST_CASE("l1_mshr: randomized command sweep", "[rtl][l1_mshr]") {
     MSHR_CHECK(cand_cycles > 50,
                "the sweep rarely had a drain candidate outstanding: "
                    << cand_cycles);
+    MSHR_CHECK(pay_writes > 100,
+               "the sweep wrote too few payload columns: " << pay_writes);
+    MSHR_CHECK(pay_reads_checked > 300,
+               "the sweep compared too few payload reads: "
+                   << pay_reads_checked);
 }

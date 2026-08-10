@@ -26,7 +26,8 @@
 //   outcome arrives later as a one-cycle registered `cmd_done_q` pulse whose
 //   `cmd_retry_q` means "re-present the SAME command". The attempt window is
 //   randomized 2–10 cycles by default and pinned by the directed cases, which
-//   is the only property of it this unit can see.
+//   is the only property of it this unit can see. The stub also owns
+//   `cmd_dtake` — see THE PAYLOAD IS A BEAT BUS below.
 //
 //   THE GATHER FILE is a busy vector the harness scripts directly, plus the
 //   registered busy the DUT's own claim sets.
@@ -38,6 +39,38 @@
 // is checked against the reference's next expected request, and the expectation
 // advances ONLY on a non-retry outcome — which is the residual-advance rule
 // stated as a test rather than as prose.
+//
+// ---------------------------------------------------------------------------
+// THE PAYLOAD IS A BEAT BUS, AND THE STUB DRIVES ITS TRIGGER
+//
+// A store's 32 lane words do not stand on a wide pin. `cmd_wbeat_q` carries ONE
+// eight-lane group, and the schedule is the cache's to start: beat 0 stands
+// while the command is presented, `cmd_dtake` marks the cycle the payload
+// becomes consumable, and beat p then stands during cycle dtake+p. So the stub
+// is a PRODUCER on this face and owns the input contract the module header
+// states — at most one pulse per attempt, stores only, never inside an active
+// walk — which the harness asserts against itself as well as driving.
+//
+// WHERE THE STUB PUTS THE PULSE. `lsu_l1` publishes its outcome one cycle after
+// the grant that consumes the payload (`attempt_retire` -> `cmd_done_q`), so
+// the faithful offset is OUTCOME − 1: the walk then outlives the attempt by two
+// cycles and straddles both the seat handover and the freed slot's refill,
+// which are the two windows the bank's read-during-write argument rests on. The
+// randomized sweeps roll the offset anywhere inside the attempt instead, since
+// every position in it is legal by the contract. Acceptance is refused while a
+// walk is in flight, which is how the stub honors the spacing the real cache's
+// six-cycle client cadence gives for free.
+//
+// WHAT THE PER-CYCLE PAYLOAD CHECK PINS, everywhere, not just in the directed
+// cases below:
+//   - during a walk, beat p is the DTAKE-LATCHED entry's lanes p*8 .. p*8+7 —
+//     not the entry the seat has since moved to, and not the entry that has
+//     since refilled the freed slot's rows;
+//   - outside a walk, whenever a command is presented or its attempt is in
+//     flight, the pin carries the SENIOR entry's beat 0 (the payload's form of
+//     the fields-held rule);
+//   - a bounced attempt takes no pulse at all, so its re-presentation finds
+//     beat 0 still standing.
 //
 // ---------------------------------------------------------------------------
 // THE SCOREBOARD IS TWO-SLOT, AND FIFO-ORDERED
@@ -74,9 +107,11 @@
 //     to, in line address, lane mask, direction, size, signedness and tag;
 //   - `cmd_tag_q` names the PRESENTING (senior) entry's warp whenever a command
 //     stands — the junior's warp appearing there is a FIFO-order violation;
-//   - the WIDE PINS carry all 32 lanes of the senior entry's operand vectors —
-//     not just the masked ones — and are identical across every request of one
-//     warp (the warp-constancy claim that buys the second copy's absence);
+//   - the WIDE OFFSET PIN carries all 32 lanes of the senior entry's byte
+//     offsets — not just the masked ones — and is identical across every
+//     request of one warp (the warp-constancy claim that buys the second copy's
+//     absence); the store words carry the same claim one beat at a time, since
+//     a multi-group entry restreams rows 0..3 at every group's pulse;
 //   - VALID FALLS AT ACCEPTANCE + 1, with no exception anywhere;
 //   - NO cmd_* FIELD MOVES between an acceptance and its outcome, whether or
 //     not valid is standing. That is the §5.3.3 window the cache snapshots
@@ -89,7 +124,8 @@
 //   - the FIFO is consumed four beats to the meta, in step;
 //   - A RETRY DOES NOT RE-ELECT. Every retry outcome in every scenario is
 //     followed by a re-presentation on the VERY NEXT CYCLE carrying a
-//     BIT-IDENTICAL command record — line, mask, offsets, data, tag and meta.
+//     BIT-IDENTICAL command record — line, mask, offsets, tag and meta, with
+//     the payload pointer still standing on beat 0.
 //     That is the whole content of "the presentation registers are deliberately
 //     untouched", and it is what makes the retry path cost one cycle where a
 //     retire costs three.
@@ -127,7 +163,8 @@ constexpr uint32_t kNumWarps = 8;
 constexpr uint32_t kOffW = 7;
 constexpr uint32_t kLineBytes = 1u << kOffW;
 constexpr uint32_t kLineAddrMask = (1u << (32 - kOffW)) - 1u;
-constexpr int kBeatWords = 16;  // 512 b beat record
+constexpr int kBeatWords = 16;   // 512 b addr-FIFO beat record
+constexpr int kWBeatWords = 8;   // 256 b store-payload beat (BEAT_LANES words)
 
 // One Catch2 assertion per call: a scenario body that checked nothing is then
 // visibly different from one that passed.
@@ -342,12 +379,10 @@ struct HeldCmd {
     uint32_t mask = 0;
     uint32_t tag = 0;
     std::array<uint32_t, kLanes> off{};
-    std::array<uint32_t, kLanes> data{};
 
     bool operator==(const HeldCmd& o) const {
         return is_store == o.is_store && line == o.line && size == o.size &&
-               sgn == o.sgn && mask == o.mask && tag == o.tag && off == o.off &&
-               data == o.data;
+               sgn == o.sgn && mask == o.mask && tag == o.tag && off == o.off;
     }
 };
 
@@ -356,6 +391,11 @@ struct Knobs {
     int idle_refuse_pct = 0;  // chance an idle cycle refuses (tg_cmd_stall)
     int min_attempt = 2;      // attempt window, in cycles
     int max_attempt = 10;
+    // Where inside the attempt the payload pulse lands. The default is the
+    // shape `lsu_l1` actually produces (its outcome is the grant's next cycle,
+    // and the grant is what pulses), so the walk straddles the outcome by two
+    // cycles; the sweeps roll it anywhere in [0, span-1] instead.
+    bool dtake_rand = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -371,7 +411,6 @@ struct InFlight {
     bool saw_accept = false;
     bool have_pins = false;
     std::array<uint32_t, kLanes> pin_off{};
-    std::array<uint32_t, kLanes> pin_data{};
     int64_t meta_pop_cycle = -1;
     int64_t claim_cycle = -1;
     int64_t done_cycle = -1;  // the final retire's outcome cycle
@@ -410,6 +449,26 @@ public:
     bool pending_retry = false;
     HeldCmd held;
     bool holding = false;
+
+    // --- the payload beat bus (this stub is the PRODUCER of `cmd_dtake`) ----
+    // `dtake_at` is the cycle the pulse is scheduled for, rolled at acceptance
+    // because the pulse may land on that very cycle. `walk_from` names the
+    // cycle a walk started and `walk_data` is a COPY of the entry that was the
+    // senior when it started — a copy, so a scoreboard entry that has since
+    // retired, or a slot that has since been refilled, cannot launder a wrong
+    // stream into the expectation.
+    int64_t dtake_at = -1;
+    int64_t walk_from = -1;
+    std::array<uint32_t, kLanes> walk_data{};
+    // Acceptance is refused for the walk's duration, which is the stub's way of
+    // honoring "never inside an active walk" — the real cache gets the spacing
+    // from its own six-cycle client cadence.
+    int64_t walk_busy_until = -1;
+    int dtakes = 0;
+    std::vector<int64_t> dtake_cycles;
+    // The attempt's shape, rolled at acceptance rather than at the edge.
+    int attempt_span = 0;
+    bool attempt_is_store = false;
 
     // --- the two-slot scoreboard --------------------------------------------
     // `live` is the unit's in-flight entries in FIFO order: front = SENIOR,
@@ -476,6 +535,7 @@ public:
         }
         dut.gb_busy_q = 0;
         dut.cmd_stall = 0;
+        dut.cmd_dtake = 0;
         dut.cmd_done_q = 0;
         dut.cmd_retry_q = 0;
         dut.cmd_reason_q = 0;
@@ -519,13 +579,79 @@ public:
         dut.cmd_reason_q = static_cast<uint8_t>(retry_q ? 1 : 0);
     }
 
-    // Resolve the DUT's outputs, then the one combinational-backward wire.
+    // Resolve the DUT's outputs, then the two combinational-backward wires.
+    // The attempt's shape is rolled HERE rather than at the edge: the payload
+    // pulse may land on the acceptance cycle itself, and whether the attempt
+    // bounces decides whether it lands at all.
     void settle() {
         dut.clk = 0;
+        dut.cmd_dtake = 0;
         dut.eval();
         idle_refuse = !l1_busy && (pct() < knobs.idle_refuse_pct);
-        dut.cmd_stall = (l1_busy || idle_refuse) ? 1 : 0;
+        const bool walking = cycle <= walk_busy_until;
+        dut.cmd_stall = (l1_busy || idle_refuse || walking) ? 1 : 0;
         dut.eval();
+
+        if (dut.cmd_valid_q != 0 && dut.cmd_stall == 0) {
+            roll_attempt();
+        }
+        dut.cmd_dtake = (dtake_at >= 0 && cycle == dtake_at) ? 1 : 0;
+        if (dut.cmd_dtake != 0) {
+            start_walk();
+        }
+        dut.eval();
+    }
+
+    // The attempt window and its disposition, plus where the payload pulse goes.
+    void roll_attempt() {
+        attempt_span =
+            knobs.min_attempt +
+            static_cast<int>(rng() % static_cast<uint32_t>(
+                                 knobs.max_attempt - knobs.min_attempt + 1));
+        if (forced_retries > 0) {
+            forced_retries--;
+            forced_retries_used++;
+            pending_retry = true;
+        } else {
+            pending_retry = (pct() < knobs.retry_pct);
+        }
+        attempt_is_store = dut.cmd_is_store_q != 0;
+        dtake_at = -1;
+        // A BOUNCED ATTEMPT TAKES NO PULSE — that is what leaves beat 0
+        // standing for its re-presentation — and a LOAD has no payload at all.
+        if (attempt_is_store && !pending_retry) {
+            int off = attempt_span - 1;
+            if (knobs.dtake_rand) {
+                off = static_cast<int>(rng() %
+                                       static_cast<uint32_t>(attempt_span));
+            }
+            dtake_at = cycle + off;
+        }
+    }
+
+    // Latch what the walk must stream, and assert the contract this stub owns.
+    void start_walk() {
+        if (cycle <= walk_busy_until) {
+            fail("the harness pulsed cmd_dtake inside an active walk — the "
+                 "pulse's input contract forbids re-arming the pointer "
+                 "mid-walk");
+            return;
+        }
+        if (live.empty()) {
+            fail("the harness pulsed cmd_dtake with no entry in flight");
+            return;
+        }
+        dtakes++;
+        dtake_cycles.push_back(cycle);
+        walk_from = cycle;
+        walk_data = live.front().e.data;
+        walk_busy_until = cycle + kBeats - 1;
+        dtake_at = -1;
+    }
+
+    bool walking() const {
+        return walk_from >= 0 && cycle >= walk_from &&
+               cycle < walk_from + static_cast<int64_t>(kBeats);
     }
 
     bool accepted() const { return dut.cmd_valid_q != 0 && dut.cmd_stall == 0; }
@@ -540,14 +666,66 @@ public:
         c.tag = dut.cmd_tag_q;
         for (uint32_t i = 0; i < kLanes; i++) {
             c.off[i] = read_field(&dut.cmd_off_q[0], i * kOffW, kOffW);
-            c.data[i] = dut.cmd_data_q[i];
         }
         return c;
+    }
+
+    // The eight lanes standing on the payload pin this cycle.
+    std::array<uint32_t, kBeatLanes> sample_wbeat() {
+        std::array<uint32_t, kBeatLanes> b{};
+        for (int w = 0; w < kWBeatWords; w++) {
+            b[static_cast<size_t>(w)] = dut.cmd_wbeat_q[w];
+        }
+        return b;
     }
 
     void fail(const std::string& m) {
         if (err.empty()) {
             err = m + " @cycle " + std::to_string(cycle);
+        }
+    }
+
+    // --- the payload pin, every cycle --------------------------------------
+    // DURING A WALK the pin is the DTAKE-LATCHED entry's beat p, p counted from
+    // the pulse. That is the whole content of "`dsel_q` is latched at the
+    // dtake, not read live" and of the freed-slot refill's sequential-lead
+    // argument: the seat may have moved to the other slot and the walk's own
+    // slot may already be taking a new entry's unload beats into rows 0, 1, ...
+    // while these rows are read, and neither may reach the stream.
+    //
+    // OUTSIDE A WALK, whenever the senior is presenting or its attempt is in
+    // flight, the pin stands on that entry's BEAT 0 — the payload's form of the
+    // fields-held rule, and what makes a bounced attempt's re-presentation find
+    // its payload where it left it.
+    void check_payload_beat() {
+        const std::array<uint32_t, kBeatLanes> got = sample_wbeat();
+        if (walking()) {
+            const size_t p = static_cast<size_t>(cycle - walk_from);
+            for (size_t j = 0; j < kBeatLanes; j++) {
+                const uint32_t want = walk_data[p * kBeatLanes + j];
+                if (got[j] != want) {
+                    fail("cmd_wbeat_q beat " + std::to_string(p) + " lane " +
+                         std::to_string(j) + " was " + hex(got[j]) + ", want " +
+                         hex(want) + " — a walk streams the entry the DTAKE "
+                         "latched, whatever the seat and the bank's rows have "
+                         "done since");
+                    return;
+                }
+            }
+            return;
+        }
+        if (live.empty() || (dut.cmd_valid_q == 0 && !holding)) {
+            return;
+        }
+        const InFlight& f = live.front();
+        for (size_t j = 0; j < kBeatLanes; j++) {
+            if (got[j] != f.e.data[j]) {
+                fail("cmd_wbeat_q lane " + std::to_string(j) + " was " +
+                     hex(got[j]) + ", want the presented entry's BEAT 0 value " +
+                     hex(f.e.data[j]) +
+                     " — with no walk in flight the pointer stands at 0");
+                return;
+            }
         }
     }
 
@@ -698,20 +876,21 @@ public:
                          hex(f.e.addr[i] & (kLineBytes - 1u)));
                     return;
                 }
-                if (c.data[i] != f.e.data[i]) {
-                    fail("cmd_data_q lane " + std::to_string(i) + " was " +
-                         hex(c.data[i]) + ", want " + hex(f.e.data[i]));
-                    return;
-                }
             }
-            if (f.have_pins && (c.off != f.pin_off || c.data != f.pin_data)) {
-                fail("the warp-constant pins moved between two line requests "
-                     "of one warp");
+            if (f.have_pins && c.off != f.pin_off) {
+                fail("the warp-constant offset pin moved between two line "
+                     "requests of one warp");
                 return;
             }
             f.pin_off = c.off;
-            f.pin_data = c.data;
             f.have_pins = true;
+        }
+
+        // THE PAYLOAD BEAT BUS. Two rules, and the walk's wins where they
+        // overlap, because a walk deliberately outlives its own attempt.
+        check_payload_beat();
+        if (!err.empty()) {
+            return;
         }
 
         // An acceptance must be the SENIOR's next expected request.
@@ -890,18 +1069,9 @@ public:
             held = sampled;
             holding = true;
             l1_busy = true;
-            const int span =
-                knobs.min_attempt +
-                static_cast<int>(rng() % static_cast<uint32_t>(
-                                     knobs.max_attempt - knobs.min_attempt + 1));
-            resolve_at = cycle - 1 + span;
-            if (forced_retries > 0) {
-                forced_retries--;
-                forced_retries_used++;
-                pending_retry = true;
-            } else {
-                pending_retry = (pct() < knobs.retry_pct);
-            }
+            // The window and the disposition were rolled at acceptance, in
+            // `settle()`, because the payload pulse may share that cycle.
+            resolve_at = cycle - 1 + attempt_span;
         }
         done_q = false;
         retry_q = false;
@@ -994,6 +1164,10 @@ TEST_CASE("lsu_coalescer: an entry interrupted by reset leaves no residue",
     u.prev_valid = false;
     u.entries_done = 0;
     u.pushed_count = 0;
+    u.dtake_at = -1;
+    u.walk_from = -1;
+    u.walk_busy_until = -1;
+    u.dtakes = 0;
     u.err.clear();
 
     u.drive();
@@ -1202,6 +1376,35 @@ TEST_CASE("lsu_coalescer: a retry re-presents in one cycle and elects nothing",
     COAL_CHECK(u.retire_cycles.size() == 1,
                "the retried group retired " << u.retire_cycles.size()
                                             << " times, expected once");
+}
+
+TEST_CASE("lsu_coalescer: a bounced store takes no payload pulse and finds "
+          "beat 0 still standing", "[rtl][lsu_coal]") {
+    Unit u;
+    u.knobs.min_attempt = 3;
+    u.knobs.max_attempt = 3;
+    u.forced_retries = 3;  // three bounces before the group is allowed to land
+    Entry e = coalesced_entry_at(5, true, 70);
+    for (uint32_t i = 0; i < kLanes; i++) {
+        e.data[i] = 0xB0000000u + i * 3u;
+    }
+    u.push(e);
+    u.run_until_drained(400, "bounced store");
+
+    COAL_CHECK(u.forced_retries_used == 3,
+               "the scenario forced " << u.forced_retries_used
+                                      << " retries, expected 3");
+    // FOUR presentations, ONE pulse. A bounce takes no pulse, so the pointer
+    // never moves and beat 0 stands for every re-presentation — which the
+    // per-cycle payload checker verified on each of those cycles, against the
+    // entry's own row 0 rather than against whatever the pin last carried.
+    COAL_CHECK(u.valid_rise_cycles.size() == 4,
+               "the group presented " << u.valid_rise_cycles.size()
+                                      << " times, expected 4");
+    COAL_CHECK(u.dtakes == 1,
+               "the run pulsed " << u.dtakes
+                                 << " payload takes, expected exactly one — "
+                                    "three bounced attempts must take none");
 }
 
 TEST_CASE("lsu_coalescer: the slot holds under a refusal before acceptance",
@@ -1534,6 +1737,141 @@ TEST_CASE("lsu_coalescer: a parked junior never presents before the senior's "
                    << u.completed[0].done_cycle);
 }
 
+// ---------------------------------------------------------------------------
+// THE PAYLOAD WALK'S TWO OVERLAP WINDOWS
+//
+// Both rest on the same fact — the walk outlives the attempt that started it by
+// two cycles — and each takes a different consequence of it. Neither survives a
+// unit that read the seat live instead of latching it, and neither survives a
+// bank whose refill overwrote a row the walk had not passed yet.
+// ---------------------------------------------------------------------------
+TEST_CASE("lsu_coalescer: a walk keeps streaming the freed slot's OLD entry "
+          "while its successor refills the same rows", "[rtl][lsu_coal]") {
+    Unit u;
+    // A five-cycle window puts the pulse at acceptance+4 and the outcome at
+    // acceptance+5, so the walk runs across the senior's final retire and into
+    // the two cycles the refill's first beats occupy.
+    u.knobs.min_attempt = 5;
+    u.knobs.max_attempt = 5;
+
+    // THREE entries, three warps: the senior STORE whose payload walks, a
+    // junior that inherits the seat, and a third that the freeing cycle's start
+    // gate admits into the senior's just-vacated slot. Distinct data patterns,
+    // so a stream that picked up the refill's rows reads as a wrong value
+    // rather than as a coincidence.
+    Entry senior = coalesced_entry_at(1, true, 50);
+    Entry junior = coalesced_entry_at(2, true, 51);
+    Entry refill = coalesced_entry_at(4, true, 52);
+    for (uint32_t i = 0; i < kLanes; i++) {
+        senior.data[i] = 0x5E000000u + i;
+        junior.data[i] = 0x10000000u + i;
+        refill.data[i] = 0xEF000000u + i;
+    }
+    u.push(senior);
+    u.push(junior);
+    u.push(refill);
+    u.run_until_drained(600, "freed-slot refill under a live walk");
+
+    COAL_CHECK(u.completed.size() == 3,
+               "the run completed " << u.completed.size()
+                                    << " entries, expected 3");
+    COAL_CHECK(u.dtakes == 3,
+               "the run pulsed " << u.dtakes
+                                 << " payload takes, expected one per store");
+    // THE OVERLAP ACTUALLY HAPPENED. The third entry's unload begins on the
+    // cycle after the senior's final retire — which is one cycle INTO the
+    // senior's walk — so its first two beat writes land on rows the walk has
+    // not read yet while it reads the two it has.
+    COAL_CHECK(u.unload_start_cycles.size() == 3,
+               "the run began " << u.unload_start_cycles.size()
+                                << " unloads, expected 3");
+    const int64_t refill_start = u.unload_start_cycles[2];
+    const int64_t senior_done = u.completed[0].done_cycle;
+    COAL_CHECK(refill_start == senior_done + 1,
+               "the third entry began unloading at cycle "
+                   << refill_start << ", expected the cycle after the senior's "
+                                      "final retire at "
+                   << senior_done
+                   << " — without that the refill never overlaps the walk");
+    // The walk started one cycle before the retire, so it is still streaming
+    // rows 2 and 3 across the refill's first two row writes. The per-cycle
+    // payload checker is what compared them; this states the window existed.
+    COAL_CHECK(!u.dtake_cycles.empty() &&
+                   u.dtake_cycles[0] == senior_done - 1,
+               "the senior's payload take landed at cycle "
+                   << (u.dtake_cycles.empty() ? -1 : u.dtake_cycles[0])
+                   << ", expected one cycle before its retire at "
+                   << senior_done);
+    const int64_t walk_last = u.dtake_cycles[0] + kBeats - 1;
+    COAL_CHECK(walk_last >= refill_start + 1,
+               "the walk ended at cycle " << walk_last
+                   << ", before the refill's second beat at "
+                   << (refill_start + 1)
+                   << " — the scenario did not overlap the bank's read and "
+                      "write");
+}
+
+TEST_CASE("lsu_coalescer: the seat hands over mid-walk and the walk does not "
+          "follow it", "[rtl][lsu_coal]") {
+    Unit u;
+    u.knobs.min_attempt = 5;
+    u.knobs.max_attempt = 5;
+    // A single-group STORE senior with a junior already parked in READY: the
+    // final retire hands the seat over on its own edge, two cycles into the
+    // walk, and the junior presents on the very next cycle. Beats 2 and 3 must
+    // still come out of the slot the pulse latched. Distinct payload patterns
+    // make a live-seat read show up as the junior's words on the pin.
+    Entry senior = coalesced_entry_at(6, true, 60);
+    Entry junior = coalesced_entry_at(7, true, 61);
+    for (uint32_t i = 0; i < kLanes; i++) {
+        senior.data[i] = 0xA5A50000u + i;
+        junior.data[i] = 0x5A5A0000u + i;
+    }
+    u.push(senior);
+    u.push(junior);
+    u.run_until_drained(600, "seat handover under a live walk");
+
+    COAL_CHECK(u.completed.size() == 2,
+               "the run completed " << u.completed.size()
+                                    << " entries, expected 2");
+    COAL_CHECK(u.dtakes == 2, "the run pulsed " << u.dtakes
+                                                << " payload takes, expected 2");
+    // The junior was parked before the senior's outcome, so the handover was a
+    // real one rather than an empty machine picking up a new entry later.
+    COAL_CHECK(u.completed[1].meta_pop_cycle < u.completed[0].done_cycle,
+               "the junior was pulled at cycle "
+                   << u.completed[1].meta_pop_cycle
+                   << ", not before the senior's final retire at "
+                   << u.completed[0].done_cycle
+                   << " — no seat handover was in flight");
+    // THE HANDOVER LANDS INSIDE THE WALK: the seat moves on the outcome edge,
+    // and the walk that began one cycle earlier still owes beats 2 and 3. The
+    // per-cycle payload checker compared them against the senior's rows; what
+    // is pinned here is that the two events genuinely coincided.
+    const int64_t senior_done = u.completed[0].done_cycle;
+    COAL_CHECK(u.valid_rise_cycles.size() == 2 &&
+                   u.valid_rise_cycles[1] == senior_done + 1,
+               "the junior presented at cycle "
+                   << (u.valid_rise_cycles.size() > 1 ? u.valid_rise_cycles[1]
+                                                      : -1)
+                   << ", expected the cycle after the senior's retire at "
+                   << senior_done);
+    COAL_CHECK(!u.dtake_cycles.empty() &&
+                   u.dtake_cycles[0] == senior_done - 1,
+               "the senior's payload take landed at cycle "
+                   << (u.dtake_cycles.empty() ? -1 : u.dtake_cycles[0])
+                   << ", expected one cycle before its retire at "
+                   << senior_done);
+    // Beats 2 and 3 stand at the retire + 1 and + 2, i.e. strictly after the
+    // seat has moved: the walk is still owed two rows when the junior takes the
+    // face.
+    COAL_CHECK(u.dtake_cycles[0] + kBeats - 1 == senior_done + 2,
+               "the walk's last beat landed at cycle "
+                   << (u.dtake_cycles[0] + kBeats - 1)
+                   << ", expected two cycles past the handover at "
+                   << senior_done);
+}
+
 TEST_CASE("lsu_coalescer: the claim face shows the filling slot while the tag "
           "shows the presenting one", "[rtl][lsu_coal]") {
     Unit u;
@@ -1589,6 +1927,10 @@ TEST_CASE("lsu_coalescer: randomized mixed sweep", "[rtl][lsu_coal]") {
         Unit u(0xC0A10000u + seed);
         u.knobs.retry_pct = 20;
         u.knobs.idle_refuse_pct = 25;
+        // Every position inside the attempt is a legal place for the payload
+        // pulse, so the sweep rolls it rather than sitting on the one shape
+        // `lsu_l1` happens to produce.
+        u.knobs.dtake_rand = true;
         std::mt19937 gen(0xBEE50000u + seed);
 
         int loads = 0;
@@ -1665,6 +2007,7 @@ TEST_CASE("lsu_coalescer: randomized sweep with the gather hazard live",
     // (§5.2.1's one-buffer-per-warp consequence).
     Unit u(0xC0A1BEEFu);
     u.knobs.retry_pct = 15;
+    u.knobs.dtake_rand = true;
     std::mt19937 gen(0x51DE5EEDu);
 
     for (int n = 0; n < 8; n++) {

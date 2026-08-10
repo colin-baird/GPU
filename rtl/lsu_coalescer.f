@@ -3,4 +3,5 @@
 # 5.2.1 / 5.3.3) - canonical file list (single source of truth for tool file
 # lists; packages first, then prim -> common -> core).
 core/lsu_pkg.sv
+prim/prim_ram_mlab.sv
 core/lsu_coalescer.sv

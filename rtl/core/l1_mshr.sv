@@ -24,76 +24,127 @@
 // that the timing model does not.
 //
 // ---------------------------------------------------------------------
-// THE ENTRY, AND WHAT `META_W` IS
+// THE ENTRY, AND WHAT THE METADATA COLUMNS ARE
 //
 // §5.3.1's entry table is `valid`, `cache_line_addr`, `is_store`, `warp_id`,
 // `lane_mask`, `next_in_chain`, `is_secondary`. The first three and the last
 // two are ARCHITECTURE this unit interprets: they decide allocation, merging,
 // chain order and drain eligibility. Everything else is REQUEST PAYLOAD the
-// unit only has to give back unchanged when the request is finally served —
-// the lane mask, the per-lane byte offsets, the access size and signedness,
-// the per-lane store words, and whatever tag names the destination gather
-// buffer. Those travel as one opaque `META_W`-wide field, stored and read and
-// never decoded here, exactly as `l1_data_array` carries `cmd_tag_q`. It is
-// also the only field of the entry that does not live in flops — see THE
-// METADATA PLANE below.
+// unit only has to give back unchanged when the request is finally served, and
+// it is stored and read and never decoded here, exactly as `l1_data_array`
+// carries `cmd_tag_q`. It is also the only part of the entry that does not live
+// in flops — see THE METADATA PLANE below.
 //
-// The DEFAULT width is not arbitrary: it is `l1_data_array`'s command record
-// minus the two fields this unit already owns (the operation, implied by
-// `is_store`; the row, derived from the line address) — size 2 + signed 1 +
-// mask 32 + per-lane byte offset 32x7 + payload 32x32 + tag 16 = **1,299 bits
-// at the shipped L1 shape**. That is what a chain entry has to be able to
-// replay into the array's port, and §5.3.1's *Simulator note* names the same
-// set (`byte_offsets[32]`, `store_data[32]`, `store_byte_en[32]`). The exact
-// field layout is the CONTROLLER's and is deliberately not restated here — a
+// The payload splits into TWO KINDS, on different faces and different widths,
+// because the two are produced and consumed on different schedules:
+//
+//   THE CONTROL COLUMN, `META_CTL_W` bits, written whole at the allocate and
+//   read whole by both read ports. Its DEFAULT width is not arbitrary: it is
+//   `l1_data_array`'s command record minus the two fields this unit already
+//   owns (the operation, implied by `is_store`; the row, derived from the line
+//   address) and minus the store words — size 2 + signed 1 + mask 32 + per-lane
+//   byte offset 32x7 + tag 16 = **275 bits at the shipped L1 shape**.
+//
+//   THE PAYLOAD COLUMNS, `PAY_COLS` of `PAY_BEAT_W` bits — the per-lane store
+//   words, one eight-lane beat group per column, 4 x 256 = 1,024 bits at the
+//   shipped shape. They are written ONE COLUMN PER CYCLE on their own narrow
+//   face after a STORE secondary's allocate, and read ONE COLUMN PER CYCLE by
+//   the drain that replays them; nothing ever needs all four at once, so
+//   nothing here is ever 1,024 bits wide. A LOAD allocation writes them not at
+//   all: its drain is a GATHER and its payload is don't-care.
+//
+// §5.3.1's *Simulator note* names the same set (`byte_offsets[32]`,
+// `store_data[32]`, `store_byte_en[32]`). The exact field layout INSIDE the
+// control column is the CONTROLLER's and is deliberately not restated here — a
 // second home for it would be a second thing to keep in sync.
 //
 // ---------------------------------------------------------------------
-// THE METADATA PLANE — two replicated LUTRAM banks, and why that is free
+// THE METADATA PLANE — LUTRAM columns, and why that is free
 //
-// `META_W` x NUM_MSHRS is 97% of the file's bits and the only part of it this
-// unit never DECODES. In flops it was NUM_MSHRS x META_W registers behind two
-// wide read muxes — the worst shape fabric has (a 4-deep, 1,299-bit file), and
-// the worst shape an M10K has too, since that block prices a word by its WIDTH
-// and would spend ceil(1299/40) = 33 blocks to hold four records. It is the
-// natural MLAB shape: ceil(META_W/20) LUTRAM blocks, with the read mux replaced
-// by the array's own address decode. So the plane lives in two
-// `prim_ram_mlab` instances and every other field stays in flops, where the
-// scan logic needs it.
+// The metadata is 97% of the file's bits and the only part of it this unit
+// never DECODES. In flops it was NUM_MSHRS x (control + payload) registers
+// behind two wide read muxes — the worst shape fabric has (a 4-deep,
+// 1,299-bit file), and the worst shape an M10K has too, since that block
+// prices a word by its WIDTH and would spend ceil(1299/40) = 33 blocks to hold
+// four records. It is the natural MLAB shape: ceil(WIDTH/20) LUTRAM blocks per
+// column, with the read mux replaced by the array's own address decode. So the
+// plane lives in `prim_ram_mlab` instances and every other field stays in
+// flops, where the scan logic needs it.
 //
-// TWO BANKS, ONE WRITE. An MLAB is simple-dual-port only (no true dual port on
-// this block — prim_ram_mlab artifact 4), and this unit has TWO independent
-// readers that must both be served every cycle: the entry-read port and the
-// always-published drain candidate. Replication is LUTRAM's standard answer
-// and is cheap here in a way it never is on an M10K, because the cost is
-// linear in LABs rather than quantized to a block. Both banks take the SAME
-// allocate write, so their contents are identical at every instant and neither
-// is authoritative.
+// THE CONTROL COLUMN IS REPLICATED; THE PAYLOAD COLUMNS ARE NOT. An MLAB is
+// simple-dual-port only (no true dual port on this block — prim_ram_mlab
+// artifact 4), and the control column has TWO independent readers that must
+// both be served every cycle: the entry-read port and the always-published
+// drain candidate. Replication is LUTRAM's standard answer and is cheap here in
+// a way it never is on an M10K, because the cost is linear in LABs rather than
+// quantized to a block. Both control banks take the SAME allocate write, so
+// their contents are identical at every instant and neither is authoritative.
+// THE INVARIANT IS POSITIONAL, CHECKED BY NOTHING: it holds because the two
+// port maps name the SAME three write signals, and a one-sided edit would
+// diverge the drain record from the entry-read record silently.
+//   The payload columns have ONE reader — the drain replay — so they are not
+// replicated. The entry-read port is the FILL FSM's and the PRIMARY drain
+// replay's, and a chain primary is always a LOAD (§5.3: a store miss either
+// writes around, allocating nothing, or chains as a secondary), so the record
+// that port returns is replayed as a GATHER and its payload is don't-care. That
+// is the whole reason the entry-read side costs a control column and nothing
+// else.
 //
-// THE READS ARE ASYNCHRONOUS, AND THAT IS WHY NO SCHEDULE MOVES. Each bank's
-// `rdata` stands exactly where the combinational AND-OR mux stood: the flop
-// that publishes the record is the same flop, with the same enable, on the same
-// cycle. The lookup is a COMBINATIONAL ELEMENT INSIDE one cycle and not a
-// boundary (timing_discipline.md) — every wire leaving this unit is still
-// registered, and the cycle contract below is unchanged in every line.
+// THE READS ARE ASYNCHRONOUS. The control banks' `rdata` stands exactly where
+// the combinational AND-OR mux stood: the flop that publishes the record is the
+// same flop, with the same enable, on the same cycle, so the lookup is a
+// COMBINATIONAL ELEMENT INSIDE one cycle and not a boundary. The payload
+// columns' read goes one step further and leaves the unit UNREGISTERED, on
+// `pay_rd_data` — the class prim_ram_mlab exists to sell (a settled index in, a
+// combinational lookup, the consumer's flop out). It adds no cycle and is not a
+// stage.
+//   THE PAYLOAD READ FACE IS THE UNIT'S ONLY NOT-REGISTERED-FORWARD BOUNDARY,
+// and it is not registered on EITHER side: `pay_rd_data` out, and `pay_rd_idx` /
+// `pay_rd_beat` in, which the controller drives as a COMBINATIONAL SELECT OF
+// FLOPS rather than as a flop output (the live command rank on the grant cycle,
+// the register that grant loaded afterwards). Neither carries a `_q` suffix, and
+// both port comments carry the classification. The window over which the address
+// is meaningful is the replay, not the cycle — see the input contract.
 //
-// SAME-ADDRESS READ-DURING-WRITE — the wrapper's input contract, discharged.
-// The only write is an allocate, and it targets the FREE slot the pick chose:
-// `free_oh` is `~valid_q` isolated, so the row written is not valid at the
-// start of the cycle. Every read whose value is CAPTURED targets a VALID row —
-// the entry-read register loads only under `erd_req_valid_q`, whose index names
-// a live entry by input contract, and the candidate register loads only under
-// `drain_hit`, whose index comes from `sec_head` = `valid_q` ANDed with the
-// head test. Valid and free are disjoint, so a CAPTURED read is never a
-// collision. On a cycle a bank's result is NOT captured its address is a
-// don't-care and may name the row being written; `rdata` is undefined for that
-// cycle and nothing consumes it, which is precisely the allowance the wrapper's
-// other consumer takes for an empty write queue's head read.
+// THE PAYLOAD READ ADDRESS IS THE DRAIN'S, NOT THE CANDIDATE'S. `pay_rd_idx`
+// is presented by the controller from the index its ARRAY COMMAND RANK captured
+// at the drain's load, held for the four cycles the replay consumes. That is
+// deliberate and load-bearing: the always-published candidate names the
+// LOWEST-INDEX chain head, which can move to another chain the moment some
+// other entry is released, and a payload streamed off a moving index would mix
+// two entries' store words. Reading it at the index the drain OWNS makes the
+// stream's stability a property of the rank rather than of the pick.
+//
+// SAME-ADDRESS READ-DURING-WRITE — the wrapper's input contract, discharged,
+// per column kind:
+//   CONTROL. The only write is an allocate, and it targets the FREE slot the
+//   pick chose: `free_oh` is `~valid_q` isolated, so the row written is not
+//   valid at the start of the cycle. Every read whose value is CAPTURED targets
+//   a VALID row — the entry-read register loads only under `erd_req_valid_q`,
+//   whose index names a live entry by input contract, and the candidate
+//   register loads only under `drain_hit`, whose index comes from `sec_head` =
+//   `valid_q` ANDed with the head test. Valid and free are disjoint, so a
+//   CAPTURED read is never a collision. On a cycle a bank's result is NOT
+//   captured its address is a don't-care and may name the row being written;
+//   `rdata` is undefined for that cycle and nothing consumes it, which is
+//   precisely the allowance the wrapper's other consumer takes for an empty
+//   write queue's head read.
+//   PAYLOAD. Here the write DOES target a live row — the store secondary that
+//   just allocated — so the disjointness above does not carry, and the argument
+//   is a SCHEDULE one instead. A column write happens only in the PAY_COLS
+//   cycles following an allocate; the entry it fills cannot be drained inside
+//   that window, because a freshly chained secondary is not even a chain head
+//   until its predecessor is released, the candidate that would offer it is
+//   published a cycle behind the file, and the controller's rank costs another.
+//   The read is therefore always of an entry whose burst finished cycles ago.
 //
 // POWER-UP. `prim_ram_mlab` models an all-zero array but forbids depending on
-// it (its AMBIGUITY 2). Neither reader needs the allowance: both capture only
-// at indices whose valid bit is set, and an entry's valid bit and its metadata
-// are written on the same edge, so a captured read is always of a written row.
+// it (its AMBIGUITY 2). No reader needs the allowance. The control banks
+// capture only at indices whose valid bit is set, and an entry's valid bit and
+// its control column are written on the same edge. The payload columns are read
+// only for a STORE secondary's replay, whose four columns its own allocate
+// burst wrote; a LOAD secondary's replay reads them too, because the read is
+// unconditional, but its GATHER consumes nothing from the pin.
 //
 // ---------------------------------------------------------------------
 // THE CYCLE CONTRACT — the schedule this unit is pinned to
@@ -277,6 +328,26 @@
 //   - At most one allocate, one release and one entry read are presented per
 //     cycle. §5.3's one-command-per-cycle cache face is what makes that true;
 //     the sim's `MSHRFile::allocate` carries the identical invariant.
+//   - A payload column write belongs to the MOST RECENT allocate: this unit
+//     addresses it with `alloc_idx_q` and takes no index on the face. The
+//     controller therefore starts a burst on the cycle after an allocate and
+//     finishes it before the next one; §5.3's client cadence — no two allocates
+//     closer than PAY_COLS + 1 cycles — is what makes that possible, and a
+//     burst that spanned two allocates would write the second entry's rows.
+//   - Each column of a burst is written at most once, under a beat index in
+//     [0, PAY_COLS).
+//   - `pay_rd_idx` BINDS ONLY INSIDE A REPLAY WINDOW — the PAY_COLS cycles
+//     grant .. grant+PAY_COLS-1 of a store secondary's drain. Across those
+//     cycles it names a VALID entry whose payload columns are complete and holds
+//     still, so the four values the consumer captures come from one entry; the
+//     controller's array command rank is what owns the index (see THE PAYLOAD
+//     READ ADDRESS IS THE DRAIN'S). OUTSIDE a window the contract says nothing:
+//     the address parks on whatever index the last window left, which may name a
+//     released or reallocated entry, and `pay_rd_data` is uncaptured and
+//     undefined. That is exactly the presented-but-unused read
+//     `prim_ram_mlab`'s artifact-4 obligation excuses — it "binds only reads
+//     whose value is CAPTURED" — so a parked address colliding with a column
+//     write is not a violation.
 //   - `fill_beat_*_q` presents at most one beat per cycle, delivers exactly
 //     LINE_BEATS beats in ascending index order per outstanding read, and
 //     never starts a second line for an id whose first is unreleased
@@ -297,8 +368,12 @@ module l1_mshr #(
     // least two; the LAST beat is what sets the receipt.
     parameter int unsigned LINE_BEATS = lsu_pkg::LINE_BEATS,
     // Opaque per-request metadata, stored and returned untouched. See THE
-    // ENTRY, AND WHAT `META_W` IS for the default's derivation.
-    parameter int unsigned META_W     = 1299
+    // ENTRY, AND WHAT THE METADATA COLUMNS ARE for the defaults' derivation:
+    // one control column written whole at the allocate, and PAY_COLS store-word
+    // columns written and read one beat at a time.
+    parameter int unsigned META_CTL_W = 275,
+    parameter int unsigned PAY_BEAT_W = 256,
+    parameter int unsigned PAY_COLS   = 4
 ) (
     input  logic                                    clk,
     input  logic                                    rst_n,
@@ -308,7 +383,15 @@ module l1_mshr #(
     input  logic                                    alloc_valid_q,
     input  logic [ADDR_W-$clog2(LINE_BYTES)-1:0]    alloc_line_addr_q,
     input  logic                                    alloc_is_store_q,
-    input  logic [META_W-1:0]                       alloc_meta_q,
+    input  logic [META_CTL_W-1:0]                   alloc_meta_q,
+
+    // Payload column write in (REGISTERED forward). One store-word beat group
+    // per cycle for the entry the LAST allocate took — a STORE secondary's four
+    // columns, over the four cycles after its allocate. A load allocation never
+    // presents this face and its payload columns stay don't-care.
+    input  logic                                    pay_wr_valid_q,
+    input  logic [$clog2(PAY_COLS)-1:0]             pay_wr_beat_q,
+    input  logic [PAY_BEAT_W-1:0]                   pay_wr_data_q,
 
     // Allocate result out (REGISTERED forward). One cycle after an accepted
     // allocate. `alloc_secondary_q` is §5.3.1's merge outcome — the
@@ -341,7 +424,10 @@ module l1_mshr #(
     // cleared later, by the last secondary. 0 = this entry is alone on its
     // chain, so its own drain is what clears the pin.
     output logic                                    erd_chained_q,
-    output logic [META_W-1:0]                       erd_meta_q,
+    // CONTROL COLUMN ONLY. This port serves the fill FSM and the PRIMARY drain
+    // replay, and a primary is always a LOAD, so the record it returns is
+    // replayed as a GATHER that consumes no payload (see THE METADATA PLANE).
+    output logic [META_CTL_W-1:0]                   erd_meta_q,
 
     // Secondary-drain candidate out (REGISTERED forward, recomputed every
     // cycle). The lowest-index secondary that heads its chain, with the whole
@@ -354,7 +440,26 @@ module l1_mshr #(
     // 1 = this candidate is the LAST entry of its chain, so draining it must
     // CLEAR the chain pin (§5.3.1).
     output logic                                    drain_last_q,
-    output logic [META_W-1:0]                       drain_meta_q,
+    // CONTROL COLUMN ONLY, for the same reason the rank that consumes it holds
+    // no payload: the store words follow one beat at a time on the payload read
+    // face below, addressed by the drain rather than by the candidate.
+    output logic [META_CTL_W-1:0]                   drain_meta_q,
+
+    // Payload column read in. NOT REGISTERED FORWARD — the second documented
+    // exception on this unit's face, beside `pay_rd_data`. The controller drives
+    // a COMBINATIONAL SELECT OF FLOPS here (the live command rank on the grant
+    // cycle, the register that grant loaded afterwards), so the address is
+    // settled early but is not one flop's output. The window it is captured over
+    // is the replay: the entry whose replay is in flight, and the column that
+    // replay wants this cycle. See the payload read's input contract.
+    input  logic [$clog2(NUM_MSHRS)-1:0]            pay_rd_idx,
+    input  logic [$clog2(PAY_COLS)-1:0]             pay_rd_beat,
+
+    // Payload column read out. COMBINATIONAL forward — the asynchronous LUTRAM
+    // lookup of a registered address that `prim_ram_mlab` exists to sell, so it
+    // carries no `_q` suffix (artifact 4's convention). It is not a stage and
+    // costs no cycle: the consumer captures it in its own flop the same cycle.
+    output logic [PAY_BEAT_W-1:0]                   pay_rd_data,
 
     // Status out (REGISTERED forward). `fill_ready_q[i]` = entry i's fetch has
     // been captured; `active_q` is the valid vector (the controller's
@@ -416,6 +521,7 @@ module l1_mshr #(
     localparam int unsigned OFF_W  = $clog2(LINE_BYTES);
     localparam int unsigned LADR_W = ADDR_W - OFF_W;
     localparam int unsigned BEAT_W = $clog2(LINE_BEATS);
+    localparam int unsigned PCOL_W = $clog2(PAY_COLS);
 
     // The last beat index, part-selected rather than cast (apostrophe casts
     // are outside the frontend-intersection subset).
@@ -431,6 +537,10 @@ module l1_mshr #(
     localparam int BAD_LINE_ADDR  = (ADDR_W <= OFF_W) ? 1 : 0;
     localparam int BAD_LINE_BEATS = (((1 << BEAT_W) != LINE_BEATS)
                                      || (LINE_BEATS < 2)) ? 1 : 0;
+    // The payload column decode is a shift of a single set bit, so the column
+    // count is a power of two for the same reason the entry count is.
+    localparam int BAD_PAY_COLS   = (((1 << PCOL_W) != PAY_COLS)
+                                     || (PAY_COLS < 2)) ? 1 : 0;
     generate
     if (BAD_MSHR_COUNT != 0) begin : g_mshr_count_guard
         l1_mshr_entry_count_must_be_a_power_of_two u_static_assert ();
@@ -447,11 +557,16 @@ module l1_mshr #(
     if (BAD_LINE_BEATS != 0) begin : g_line_beats_guard
         l1_mshr_line_beats_must_be_a_power_of_two_of_at_least_two u_static_assert ();
     end
+    if (BAD_PAY_COLS != 0) begin : g_pay_cols_guard
+        l1_mshr_payload_columns_must_be_a_power_of_two_of_at_least_two u_static_assert ();
+    end
     endgenerate
 
     // A one-hot with a single set bit, used to isolate the lowest set bit of a
     // mask (`m & (~m + ONE)`) — the free-slot and drain-candidate picks.
     localparam logic [NUM_MSHRS-1:0] ONE_M = {{(NUM_MSHRS-1){1'b0}}, 1'b1};
+    // The same, over the payload column space — the column decoders' seed.
+    localparam logic [PAY_COLS-1:0]  ONE_C = {{(PAY_COLS-1){1'b0}}, 1'b1};
 
     // ---- the file -----------------------------------------------------------
     // The narrow, DECODED fields — everything the allocation scan, the chain
@@ -654,61 +769,101 @@ module l1_mshr #(
     end
     endgenerate
 
-    // ---- the metadata plane: two replicated LUTRAM banks --------------------
-    // The wide opaque field, out of flops and into MLABs (see THE METADATA
-    // PLANE in the header for the shape argument, the read-during-write
-    // discharge and the power-up discharge). Both banks take the same write and
-    // hold identical contents; they differ only in which reader owns the
-    // address port, because an MLAB has one read port and this unit has two
-    // readers. THE INVARIANT IS POSITIONAL, CHECKED BY NOTHING: it holds
-    // because the two port maps below name the SAME three write signals, and
-    // a one-sided edit would diverge the drain record from the entry-read
-    // record silently. Keep both instantiations adjacent so any edit sees
-    // both; the bank-equality SVA is an owed item at settle with the rest of
-    // this unit's ladder.
+    // ---- the metadata plane: LUTRAM columns ---------------------------------
+    // The opaque record, out of flops and into MLABs (see THE METADATA PLANE in
+    // the header for the shape argument, the read-during-write discharge and
+    // the power-up discharge). Two REPLICATED control banks, because an MLAB has
+    // one read port and the control column has two readers; PAY_COLS payload
+    // columns with one reader each, addressed by the drain that is replaying
+    // them.
     //
-    // The write enable is the allocate that actually TAKES a slot — the `take`
-    // term of the per-entry blocks with the entry decode factored out. Gating
-    // it on `!alloc_full` costs one AND and makes the write EXACTLY as
+    // The control write enable is the allocate that actually TAKES a slot — the
+    // `take` term of the per-entry blocks with the entry decode factored out.
+    // Gating it on `!alloc_full` costs one AND and makes the write EXACTLY as
     // conditional as the flop array's was, so the read-during-write argument
     // does not have to lean on the `alloc_full` input contract being honored.
-    logic              meta_wen;
-    logic [META_W-1:0] erd_meta_rd;
-    logic [META_W-1:0] drain_meta_rd;
+    logic                  meta_wen;
+    logic [META_CTL_W-1:0] erd_ctl_rd;
+    logic [META_CTL_W-1:0] drain_ctl_rd;
 
     assign meta_wen = alloc_valid_q && !alloc_full;
 
-    // Bank 0 — the entry-read port's. `erd_req_idx_q` is the presented request
-    // index (a flop output of the controller), so the lookup sits between that
-    // register and this unit's own entry-read rank: same cycle in, same rank
-    // out, N -> N+1 exactly as the AND-OR mux it replaces.
+    // Control bank 0 — the entry-read port's. `erd_req_idx_q` is the presented
+    // request index (a flop output of the controller), so the lookup sits
+    // between that register and this unit's own entry-read rank: same cycle in,
+    // same rank out, N -> N+1 exactly as the AND-OR mux it replaces.
+    // KEEP THE TWO CONTROL BANKS ADJACENT: their write ports must name the same
+    // three signals, and nothing checks it (the bank-equality SVA is an owed
+    // item at settle with the rest of this unit's ladder).
     prim_ram_mlab #(
-        .WIDTH (META_W),
+        .WIDTH (META_CTL_W),
         .DEPTH (NUM_MSHRS)
-    ) u_meta_erd (
+    ) u_meta_ctl_erd (
         .clk   (clk),
         .wen   (meta_wen),
         .waddr (free_idx),
         .wdata (alloc_meta_q),
         .raddr (erd_req_idx_q),
-        .rdata (erd_meta_rd)
+        .rdata (erd_ctl_rd)
     );
 
-    // Bank 1 — the drain candidate's. `drain_idx` is the combinational pick off
-    // the committed file, which is what the candidate rank has always latched
-    // its record from; the lookup joins that same cone one element deeper and
-    // terminates at the same rank on the same cycle.
+    // Control bank 1 — the drain candidate's. `drain_idx` is the combinational
+    // pick off the committed file, which is what the candidate rank has always
+    // latched its record from; the lookup joins that same cone one element
+    // deeper and terminates at the same rank on the same cycle.
     prim_ram_mlab #(
-        .WIDTH (META_W),
+        .WIDTH (META_CTL_W),
         .DEPTH (NUM_MSHRS)
-    ) u_meta_drain (
+    ) u_meta_ctl_drain (
         .clk   (clk),
         .wen   (meta_wen),
         .waddr (free_idx),
         .wdata (alloc_meta_q),
         .raddr (drain_idx),
-        .rdata (drain_meta_rd)
+        .rdata (drain_ctl_rd)
     );
+
+    // The payload columns. Each holds one eight-lane store-word group for every
+    // entry; the write decode picks the column a burst beat names, and the read
+    // decode picks the column the replay wants this cycle. Both decodes are a
+    // shift of a single set bit, not a magnitude compare (the `rel_oh` idiom).
+    logic [PAY_COLS-1:0]            pay_wr_col_oh;
+    logic [PAY_COLS-1:0]            pay_rd_col_oh;
+    logic [PAY_COLS*PAY_BEAT_W-1:0] pay_col_rd;
+
+    assign pay_wr_col_oh = (ONE_C << pay_wr_beat_q) & {PAY_COLS{pay_wr_valid_q}};
+    assign pay_rd_col_oh = ONE_C << pay_rd_beat;
+
+    genvar c;
+    generate
+    for (c = 0; c < PAY_COLS; c++) begin : g_pay_col
+        prim_ram_mlab #(
+            .WIDTH (PAY_BEAT_W),
+            .DEPTH (NUM_MSHRS)
+        ) u_meta_pay (
+            .clk   (clk),
+            .wen   (pay_wr_col_oh[c]),
+            // The burst belongs to the LAST allocate, which is the index this
+            // unit already registered for its own result port — so the face
+            // carries no index of its own (see INPUT CONTRACTS).
+            .waddr (alloc_idx_q),
+            .wdata (pay_wr_data_q),
+            .raddr (pay_rd_idx),
+            .rdata (pay_col_rd[c*PAY_BEAT_W +: PAY_BEAT_W])
+        );
+    end
+    endgenerate
+
+    // The column select, defaulted rather than left don't-care: the read is
+    // unconditional and the X policy forbids an undriven cone leaving the unit.
+    always_comb begin
+        pay_rd_data = '0;
+        for (int unsigned k = 0; k < PAY_COLS; k++) begin
+            if (pay_rd_col_oh[k]) begin
+                pay_rd_data = pay_col_rd[k*PAY_BEAT_W +: PAY_BEAT_W];
+            end
+        end
+    end
 
     // ---- allocate result and the external read request ----------------------
     always_ff @(posedge clk) begin
@@ -781,7 +936,7 @@ module l1_mshr #(
             erd_is_store_q  <= erd_is_store_mux;
             erd_secondary_q <= erd_secondary_mux;
             erd_chained_q   <= erd_chained_mux;
-            erd_meta_q      <= erd_meta_rd;
+            erd_meta_q      <= erd_ctl_rd;
         end
     end
 
@@ -828,7 +983,7 @@ module l1_mshr #(
             drain_line_addr_q <= drain_line_addr_mux;
             drain_is_store_q  <= drain_is_store_mux;
             drain_last_q      <= drain_last_mux;
-            drain_meta_q      <= drain_meta_rd;
+            drain_meta_q      <= drain_ctl_rd;
         end
     end
 

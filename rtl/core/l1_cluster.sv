@@ -114,11 +114,16 @@ module l1_cluster #(
     input  logic                                 cmd_signed_q,
     input  logic [LANES-1:0]                     cmd_mask_q,
     input  logic [LANES*$clog2(LINE_WORDS*WORD_W/8)-1:0] cmd_off_q,
-    input  logic [LANES*WORD_W-1:0]              cmd_data_q,
     input  logic [CLIENT_TAG_W-1:0]              cmd_tag_q,
+    // The store payload, one eight-lane beat group per cycle (§5.3.3's beat
+    // bus): beat 0 stands with the command, `cmd_dtake` starts the walk.
+    input  logic [BEAT_LANES*WORD_W-1:0]         cmd_wbeat_q,
 
     // COMBINATIONAL backward (asserted = blocking; hold the slot).
     output logic                                 cmd_stall,
+    // COMBINATIONAL backward: the presented store's payload is being consumed
+    // from this cycle on.
+    output logic                                 cmd_dtake,
 
     // -----------------------------------------------------------------
     // Coalescer face — attempt outcome and the gather-buffer writeback
@@ -175,8 +180,13 @@ module l1_cluster #(
     localparam int unsigned LADR_W = ADDR_W - $clog2(LINE_BYTES);
     localparam int unsigned TAG_W  = ADDR_W - SET_W - $clog2(LINE_BYTES);
     localparam int unsigned IDX_W  = $clog2(NUM_MSHRS);
-    localparam int unsigned META_W = 2 + 1 + LANES + LANES*OFF_W
-                                     + LANES*WORD_W + CLIENT_TAG_W;
+    // §5.3.1's request record, split the way the metadata plane stores it: one
+    // CONTROL column written whole at the allocate, and PAY_COLS store-word
+    // columns written and read one eight-lane beat at a time.
+    localparam int unsigned META_CTL_W = 2 + 1 + LANES + LANES*OFF_W
+                                         + CLIENT_TAG_W;
+    localparam int unsigned PAY_BEAT_W = BEAT_LANES * WORD_W;
+    localparam int unsigned PAY_COLS   = LANES / BEAT_LANES;
 
     // Elaboration guards, in the house static-assert idiom (see the header for
     // why each of the three relations is load-bearing).
@@ -226,7 +236,10 @@ module l1_cluster #(
     logic              ms_alloc_valid;
     logic [LADR_W-1:0] ms_alloc_line_addr;
     logic              ms_alloc_is_store;
-    logic [META_W-1:0] ms_alloc_meta;
+    logic [META_CTL_W-1:0] ms_alloc_meta;
+    logic                  ms_pay_wr_valid_q;
+    logic [$clog2(PAY_COLS)-1:0] ms_pay_wr_beat_q;
+    logic [PAY_BEAT_W-1:0] ms_pay_wr_data_q;
     logic              ms_alloc_done_q;
     logic [IDX_W-1:0]  ms_alloc_idx_q;
     logic              ms_alloc_secondary_q;
@@ -239,13 +252,16 @@ module l1_cluster #(
     logic              ms_erd_is_store_q;
     logic              ms_erd_secondary_q;
     logic              ms_erd_chained_q;
-    logic [META_W-1:0] ms_erd_meta_q;
+    logic [META_CTL_W-1:0] ms_erd_meta_q;
     logic              ms_drain_valid_q;
     logic [IDX_W-1:0]  ms_drain_idx_q;
     logic [LADR_W-1:0] ms_drain_line_addr_q;
     logic              ms_drain_is_store_q;
     logic              ms_drain_last_q;
-    logic [META_W-1:0] ms_drain_meta_q;
+    logic [META_CTL_W-1:0] ms_drain_meta_q;
+    logic [IDX_W-1:0]  ms_pay_rd_idx;
+    logic [$clog2(PAY_COLS)-1:0] ms_pay_rd_beat;
+    logic [PAY_BEAT_W-1:0] ms_pay_rd_data;
     logic [NUM_MSHRS-1:0] ms_fill_ready_q;
     logic [NUM_MSHRS-1:0] ms_active_q;
     logic              ms_alloc_full;
@@ -261,7 +277,7 @@ module l1_cluster #(
     logic [LANES-1:0]                     ar_mask_q;
     logic [SET_W-1:0]                     ar_row_q;
     logic [LANES*OFF_W-1:0]               ar_off_q;
-    logic [LANES*WORD_W-1:0]              ar_payload_q;
+    logic [PAY_BEAT_W-1:0]                ar_payload_beat_q;
     logic [CLIENT_TAG_W-1:0]              ar_tag_q;
     logic                                 ar_out_valid_q;
     logic [1:0]                           ar_out_op_q;
@@ -321,9 +337,10 @@ module l1_cluster #(
         .cmd_signed_q        (cmd_signed_q),
         .cmd_mask_q          (cmd_mask_q),
         .cmd_off_q           (cmd_off_q),
-        .cmd_data_q          (cmd_data_q),
         .cmd_tag_q           (cmd_tag_q),
+        .cmd_wbeat_q         (cmd_wbeat_q),
         .cmd_stall           (cmd_stall),
+        .cmd_dtake           (cmd_dtake),
         .cmd_done_q          (cmd_done_q),
         .cmd_retry_q         (cmd_retry_q),
         .cmd_reason_q        (cmd_reason_q),
@@ -355,6 +372,9 @@ module l1_cluster #(
         .ms_alloc_line_addr  (ms_alloc_line_addr),
         .ms_alloc_is_store   (ms_alloc_is_store),
         .ms_alloc_meta       (ms_alloc_meta),
+        .ms_pay_wr_valid_q   (ms_pay_wr_valid_q),
+        .ms_pay_wr_beat_q    (ms_pay_wr_beat_q),
+        .ms_pay_wr_data_q    (ms_pay_wr_data_q),
         .ms_alloc_done_q     (ms_alloc_done_q),
         .ms_alloc_idx_q      (ms_alloc_idx_q),
         .ms_alloc_secondary_q(ms_alloc_secondary_q),
@@ -374,6 +394,9 @@ module l1_cluster #(
         .ms_drain_is_store_q (ms_drain_is_store_q),
         .ms_drain_last_q     (ms_drain_last_q),
         .ms_drain_meta_q     (ms_drain_meta_q),
+        .ms_pay_rd_idx       (ms_pay_rd_idx),
+        .ms_pay_rd_beat      (ms_pay_rd_beat),
+        .ms_pay_rd_data      (ms_pay_rd_data),
         .ms_fill_ready_q     (ms_fill_ready_q),
         .ms_active_q         (ms_active_q),
         .ms_alloc_full       (ms_alloc_full),
@@ -387,7 +410,7 @@ module l1_cluster #(
         .ar_mask_q           (ar_mask_q),
         .ar_row_q            (ar_row_q),
         .ar_off_q            (ar_off_q),
-        .ar_payload_q        (ar_payload_q),
+        .ar_payload_beat_q   (ar_payload_beat_q),
         .ar_tag_q            (ar_tag_q),
         .ar_out_valid_q      (ar_out_valid_q),
         .ar_out_op_q         (ar_out_op_q),
@@ -460,7 +483,9 @@ module l1_cluster #(
         .LINE_BYTES(LINE_BYTES),
         .MEM_ID_W  (MEM_ID_W),
         .LINE_BEATS(LINE_BEATS),
-        .META_W    (META_W)
+        .META_CTL_W(META_CTL_W),
+        .PAY_BEAT_W(PAY_BEAT_W),
+        .PAY_COLS  (PAY_COLS)
     ) u_mshr (
         .clk               (clk),
         .rst_n             (rst_n),
@@ -468,6 +493,9 @@ module l1_cluster #(
         .alloc_line_addr_q (ms_alloc_line_addr),
         .alloc_is_store_q  (ms_alloc_is_store),
         .alloc_meta_q      (ms_alloc_meta),
+        .pay_wr_valid_q    (ms_pay_wr_valid_q),
+        .pay_wr_beat_q     (ms_pay_wr_beat_q),
+        .pay_wr_data_q     (ms_pay_wr_data_q),
         .alloc_done_q      (ms_alloc_done_q),
         .alloc_idx_q       (ms_alloc_idx_q),
         .alloc_secondary_q (ms_alloc_secondary_q),
@@ -487,6 +515,9 @@ module l1_cluster #(
         .drain_is_store_q  (ms_drain_is_store_q),
         .drain_last_q      (ms_drain_last_q),
         .drain_meta_q      (ms_drain_meta_q),
+        .pay_rd_idx        (ms_pay_rd_idx),
+        .pay_rd_beat       (ms_pay_rd_beat),
+        .pay_rd_data       (ms_pay_rd_data),
         .fill_ready_q      (ms_fill_ready_q),
         .active_q          (ms_active_q),
         .alloc_full        (ms_alloc_full),
@@ -522,7 +553,7 @@ module l1_cluster #(
         .cmd_mask_q        (ar_mask_q),
         .cmd_row_q         (ar_row_q),
         .cmd_off_q         (ar_off_q),
-        .cmd_payload_q     (ar_payload_q),
+        .cmd_payload_beat_q(ar_payload_beat_q),
         .cmd_tag_q         (ar_tag_q),
         // The beat path: the skid's head data straight in, its pop straight
         // back out. Neither crosses the controller.

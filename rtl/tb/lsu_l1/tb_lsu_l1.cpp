@@ -111,8 +111,9 @@ constexpr uint32_t kLineAddrMask = (1u << 25) - 1u;
 constexpr uint32_t kTagMask = (1u << 17) - 1u;
 
 constexpr int kOffWords = 7;           // 32 lanes x 7 bits = 224
-constexpr int kDataWords = 32;         // 32 lanes x 32 bits = 1024
-constexpr int kMetaWords = 41;         // 1299 bits
+constexpr int kDataWords = 32;         // the whole payload, 32 lane words
+constexpr int kWBeatWords = kBeatLanes;  // one payload BEAT: 8 lane words
+constexpr int kMetaWords = 9;          // META_CTL_W = 275 bits
 constexpr int kLineDataWords = 32;     // LINE_WORDS * WORD_W = 1024
 constexpr int kLineBeWords = 4;        // LINE_WORDS * WORD_W / 8 = 128
 
@@ -200,7 +201,17 @@ constexpr int kWthruFreeLag = 1;                        // free the cycle after
 // and then the rank costs its cycle.
 constexpr int kStoreCadence =
     kStoreRecordValid + kWthruFreeLag + kRankLat;
+// EVERY drain releases at grant + 1, load and store alike. A STORE drain's
+// payload columns are read out of the metadata plane over grant .. grant + 3,
+// so the read OUTLIVES the release — which is safe because the plane is
+// column-banked per entry and a reallocation's write column strictly trails
+// the replay's read column. The uniformity is asserted rather than assumed:
+// the chain case below pins the store drain's release against this constant
+// alongside both load drains'.
 constexpr int kDrainReleaseLag = 1;                     // release at grant + 1
+// The replay's payload read window, relative to its own grant: BEATS columns,
+// one per cycle, starting on the grant itself.
+constexpr int kPayReadWindow = kBeats;                  // grant .. grant+BEATS-1
 constexpr int kChainDrainPeriod = kBeats;               // one member per BEATS
 // A drained entry's slot is reusable this many cycles after ITS drain's grant.
 constexpr int kMshrFreeAfterDrain = kDrainReleaseLag + kMshrFreeLat;
@@ -269,6 +280,9 @@ struct Cmd {
     bool sgn = false;
     uint32_t mask = 0xFFFFFFFFu;
     std::array<uint32_t, kOffWords> off{};
+    // The store payload, as the producer holds it. It reaches this module ONE
+    // EIGHT-LANE BEAT AT A TIME on `cmd_wbeat_q`, so `data` is what the
+    // coalescer stub streams rather than anything that stands on a pin whole.
     std::array<uint32_t, kDataWords> data{};
     uint16_t tag = 0;
 
@@ -460,6 +474,10 @@ struct MshrEntry {
     Meta meta{};
 };
 
+// One eight-lane group of store words — the quantity the payload columns are
+// written and read in.
+using PayBeat = std::array<uint32_t, kWBeatWords>;
+
 class MshrStub {
 public:
     std::array<MshrEntry, kNumMshrs> e{};
@@ -488,6 +506,19 @@ public:
     bool rd_req_valid = false;
     uint32_t rd_req_addr = 0;
     uint8_t rd_req_id = 0;
+
+    // THE PAYLOAD COLUMNS. Four eight-lane groups per entry, written one per
+    // cycle on the narrow face (whose only address is this stub's own
+    // registered `alloc_idx`, so a burst belongs to the LAST allocate) and read
+    // one per cycle, combinationally, at whatever {index, column} the
+    // controller presents. `written` is tracked so a column nothing ever wrote
+    // is never compared.
+    std::array<std::array<PayBeat, kBeats>, kNumMshrs> pay{};
+    std::array<std::array<bool, kBeats>, kNumMshrs> pay_written{};
+
+    PayBeat pay_read(int idx, int col) const {
+        return pay[static_cast<size_t>(idx)][static_cast<size_t>(col)];
+    }
 
     bool full() const {
         for (const auto& x : e) {
@@ -532,7 +563,15 @@ public:
 
     void edge(bool a, uint32_t aline, bool astore, const Meta& ameta, bool rel,
               int relidx, bool erdreq, int erdidx, bool beat, int beatid,
-              int beatidx) {
+              int beatidx, bool paywr, int paycol, const PayBeat& paydata) {
+        // The payload write face carries no index: it lands wherever
+        // `alloc_idx` is pointing at the START of this cycle.
+        if (paywr) {
+            const size_t e = static_cast<size_t>(alloc_idx);
+            const size_t c = static_cast<size_t>(paycol);
+            pay[e][c] = paydata;
+            pay_written[e][c] = true;
+        }
         // Everything a consumer reads next cycle resolves against the file as
         // it stands at the START of this cycle.
         const int cand = candidate();
@@ -874,6 +913,40 @@ public:
     bool last_grant = false;
     uint8_t last_grant_op = 0;
 
+    // ---- THE CLIENT PAYLOAD BEAT BUS, from the producer's side -------------
+    // `cmd_wbeat_q` carries beat 0 while a command is presented; the DUT's
+    // `cmd_dtake` pulse starts the walk, and beat p then stands during
+    // dtake + p. The walk deliberately outlives the attempt, so it is held
+    // independently of whether a command is still being driven.
+    // THE PIN OUTLIVES `cmd_valid_q`. §5.3.3's producer drops valid at
+    // acceptance + 1 but HOLDS every data field until the outcome, and a store
+    // hit's grant — the cycle this module reads the pin — is inside that
+    // window. So the harness holds the last driven command's beat 0 standing
+    // until a walk consumes it or a new command replaces it, exactly as the
+    // coalescer's own registers do; only the cycles before any command has
+    // ever been driven carry the poison pattern.
+    bool cmd_pay_valid = false;
+    std::array<uint32_t, kDataWords> cmd_data{};
+    std::array<uint32_t, kDataWords> cwalk_data{};
+    int cwalk_beat = -1;                 // -1 = no walk in flight
+    std::vector<int64_t> dtake_cycles;
+
+    // ---- per-cycle logs, indexed by cycle ----------------------------------
+    // The array's payload beat pin and the MSHR's payload read address, both
+    // recorded every settled cycle so a scenario can pin a whole four-cycle
+    // stream after the fact instead of interleaving checks with the run.
+    std::vector<std::array<uint32_t, kWBeatWords>> ar_pay_log;
+    std::vector<int> pay_rd_idx_log;
+    // The MSHR payload column write face, per cycle.
+    struct PayWrRec {
+        bool valid = false;
+        int col = 0;
+        std::array<uint32_t, kWBeatWords> data{};
+    };
+    std::vector<PayWrRec> pay_wr_log;
+    // Every cycle the DUT presented an MSHR release, with the index.
+    std::vector<std::pair<int64_t, int>> rel_log;
+
     Unit() {
         clear_cmd();
         drive_stub_outputs();
@@ -901,10 +974,8 @@ public:
         for (int w = 0; w < kOffWords; w++) {
             dut.cmd_off_q[w] = 0;
         }
-        for (int w = 0; w < kDataWords; w++) {
-            dut.cmd_data_q[w] = 0;
-        }
         dut.cmd_tag_q = 0;
+        drive_cmd_wbeat();
     }
 
     void drive_cmd(const Cmd& c) {
@@ -917,10 +988,30 @@ public:
         for (int w = 0; w < kOffWords; w++) {
             dut.cmd_off_q[w] = c.off[static_cast<size_t>(w)];
         }
-        for (int w = 0; w < kDataWords; w++) {
-            dut.cmd_data_q[w] = c.data[static_cast<size_t>(w)];
-        }
+        cmd_data = c.data;
+        cmd_pay_valid = true;
         dut.cmd_tag_q = c.tag;
+        drive_cmd_wbeat();
+    }
+
+    // The pin, as a pure function of the walk's state and the DUT's pulse.
+    // Before any command has been driven it carries a POISON pattern, so a
+    // controller that sampled it out of nowhere moves something recognizably
+    // wrong rather than a plausible zero.
+    void drive_cmd_wbeat() {
+        int b = cwalk_beat;
+        if (dut.cmd_dtake != 0 && b < 0) {
+            b = 0;
+        }
+        for (int i = 0; i < kWBeatWords; i++) {
+            uint32_t word = 0xB0A70000u ^ static_cast<uint32_t>(i);
+            if (b >= 1) {
+                word = cwalk_data[static_cast<size_t>(b * kBeatLanes + i)];
+            } else if (cmd_pay_valid) {
+                word = cmd_data[static_cast<size_t>(i)];
+            }
+            dut.cmd_wbeat_q[i] = word;
+        }
     }
 
     // Schedules a line's LINE_BEATS beats on the next LINE_BEATS cycles the
@@ -1003,6 +1094,20 @@ public:
             dut.ar_cmd_stall =
                 array.cmd_stall(cycle, dut.ar_op_q, dut.ar_row_q) ? 1 : 0;
             dut.mem_wr_req_stall = wr_stall ? 1 : 0;
+            // The MSHR's payload read: COMBINATIONAL forward off a registered
+            // address, exactly as `prim_ram_mlab` publishes it.
+            {
+                const PayBeat r =
+                    mshr.pay_read(static_cast<int>(dut.ms_pay_rd_idx),
+                                  static_cast<int>(dut.ms_pay_rd_beat));
+                for (int w = 0; w < kWBeatWords; w++) {
+                    dut.ms_pay_rd_data[w] = r[static_cast<size_t>(w)];
+                }
+            }
+            // The client's payload pin depends on `cmd_dtake`, which the DUT
+            // drives combinationally backward — so it resolves in this same
+            // fixpoint rather than a cycle later.
+            drive_cmd_wbeat();
             dut.eval();
         }
     }
@@ -1040,6 +1145,39 @@ public:
         }
         const bool rel = dut.ms_rel_valid_q != 0;
         const int rel_idx = static_cast<int>(dut.ms_rel_idx_q);
+        if (rel) {
+            rel_log.emplace_back(cycle, rel_idx);
+        }
+        // The MSHR's payload column write face.
+        const bool pay_wr = dut.ms_pay_wr_valid_q != 0;
+        const int pay_wr_col = static_cast<int>(dut.ms_pay_wr_beat_q);
+        PayBeat pay_wr_data{};
+        for (int w = 0; w < kWBeatWords; w++) {
+            pay_wr_data[static_cast<size_t>(w)] = dut.ms_pay_wr_data_q[w];
+        }
+        // The array's payload beat pin and the payload read address, logged
+        // per cycle so a whole four-beat stream can be pinned after the run.
+        {
+            std::array<uint32_t, kWBeatWords> beat{};
+            for (int w = 0; w < kWBeatWords; w++) {
+                beat[static_cast<size_t>(w)] = dut.ar_payload_beat_q[w];
+            }
+            while (static_cast<int64_t>(ar_pay_log.size()) < cycle) {
+                ar_pay_log.push_back({});
+                pay_rd_idx_log.push_back(-1);
+                pay_wr_log.push_back(PayWrRec{});
+            }
+            ar_pay_log.push_back(beat);
+            pay_rd_idx_log.push_back(static_cast<int>(dut.ms_pay_rd_idx));
+            PayWrRec rec;
+            rec.valid = pay_wr;
+            rec.col = pay_wr_col;
+            rec.data = pay_wr_data;
+            pay_wr_log.push_back(rec);
+        }
+        if (dut.cmd_dtake != 0) {
+            dtake_cycles.push_back(cycle);
+        }
         const bool erd = dut.ms_erd_req_valid != 0;
         const int erd_idx = static_cast<int>(dut.ms_erd_req_idx);
 
@@ -1066,6 +1204,7 @@ public:
 
         last_grant = grant;
         last_grant_op = grant_op;
+        const bool dtake_now = dut.cmd_dtake != 0;
 
         dut.clk = 1;
         dut.eval();
@@ -1075,13 +1214,38 @@ public:
         pin.edge(pin_lu_q, pin_lu_set, pin_fl_q, pin_fl_set, pin_set, pin_set_set,
                  pin_clr, pin_clr_set);
         mshr.edge(alloc, alloc_line, alloc_store, alloc_meta, rel, rel_idx, erd,
-                  erd_idx, beat, beat_id, beat_idx);
+                  erd_idx, beat, beat_id, beat_idx, pay_wr, pay_wr_col,
+                  pay_wr_data);
+        // THE CLIENT WALK. A pulse arms it and beat p then stands during
+        // pulse + p; nothing re-arms it mid-walk (the producer's own input
+        // contract, asserted here rather than assumed).
+        if (dtake_now) {
+            L1C_CHECK(cwalk_beat < 0,
+                      "cmd_dtake pulsed inside an active payload walk (cycle "
+                          << (cycle - 1) << ")");
+            cwalk_data = cmd_data;
+            cwalk_beat = 1;
+        } else if (cwalk_beat >= 1) {
+            cwalk_beat++;
+            if (cwalk_beat >= kBeats) {
+                cwalk_beat = -1;
+            }
+        }
         skid.edge(beat, static_cast<uint8_t>(beat_id),
                   static_cast<uint8_t>(beat_idx), skid_pop);
         array.edge(cycle - 1, grant, grant_op, grant_row, grant_n);
         resp.edge(pop);
 
         drive_stub_outputs();
+        drive_cmd_wbeat();
+    }
+
+    // The array's payload beat pin as it stood on cycle `c`.
+    std::array<uint32_t, kWBeatWords> ar_pay_at(int64_t c) const {
+        if (c < 0 || c >= static_cast<int64_t>(ar_pay_log.size())) {
+            return {};
+        }
+        return ar_pay_log[static_cast<size_t>(c)];
     }
 };
 
@@ -1127,11 +1291,74 @@ void check_replay_operands(Unit& u, const Cmd& c, const std::string& label) {
         off_ok = off_ok && (u.dut.ar_off_q[w] == c.off[static_cast<size_t>(w)]);
     }
     L1C_CHECK(off_ok, label << ": ar_off mismatch");
-    bool pay_ok = true;
-    for (int w = 0; w < kDataWords; w++) {
-        pay_ok = pay_ok && (u.dut.ar_payload_q[w] == c.data[static_cast<size_t>(w)]);
+}
+
+// THE PAYLOAD DOES NOT CROSS THE RANK, so it is not a field to compare at the
+// grant: it is a four-cycle STREAM, beat p standing on `ar_payload_beat_q`
+// during grant + p. This is the check for it, run after the scenario's loop
+// has advanced past the whole window.
+//
+// It is the load-bearing half of the reshape. A controller that presented the
+// four beats in the wrong order, one cycle late, or from the wrong source
+// (the client pin for a drain, or a stale MSHR column for a client store)
+// fails here, and nothing else in this file would notice — the array stub has
+// no payload model, and the functional result never passes through this
+// module at all.
+void check_payload_stream(Unit& u, const Cmd& c, int64_t g,
+                          const std::string& label) {
+    L1C_CHECK(static_cast<int64_t>(u.ar_pay_log.size()) > g + kBeats - 1,
+              label << ": the scenario ended before the payload stream for the "
+                       "grant at cycle "
+                    << g << " could be observed");
+    for (int p = 0; p < kBeats; p++) {
+        const auto got = u.ar_pay_at(g + p);
+        for (int i = 0; i < kWBeatWords; i++) {
+            const uint32_t want =
+                c.data[static_cast<size_t>(p * kBeatLanes + i)];
+            L1C_CHECK(got[static_cast<size_t>(i)] == want,
+                      label << ": payload beat " << p << " lane " << i
+                            << " stood as " << got[static_cast<size_t>(i)]
+                            << " on cycle " << (g + p) << ", want " << want
+                            << " — beat p must stand during grant + p");
+        }
     }
-    L1C_CHECK(pay_ok, label << ": ar_payload mismatch");
+}
+
+// The payload columns of a chained store secondary, as the controller must
+// present them: one column per cycle over the four cycles AFTER the allocate,
+// in ascending order, and nowhere else.
+void check_pay_write_burst(Unit& u, const Cmd& c, int64_t alloc_cycle,
+                           const std::string& label) {
+    for (int p = 0; p < kBeats; p++) {
+        const int64_t at_cycle = alloc_cycle + 1 + p;
+        L1C_CHECK(static_cast<size_t>(at_cycle) < u.pay_wr_log.size(),
+                  label << ": the scenario ended before column " << p
+                        << " could be observed");
+        const auto& rec = u.pay_wr_log[static_cast<size_t>(at_cycle)];
+        L1C_CHECK(rec.valid,
+                  label << ": no payload column was presented on cycle "
+                        << at_cycle << " (allocate + " << (p + 1) << ")");
+        L1C_CHECK(rec.col == p,
+                  label << ": the column presented on cycle " << at_cycle
+                        << " was " << rec.col << ", want " << p
+                        << " — the burst runs in ascending order");
+        for (int i = 0; i < kWBeatWords; i++) {
+            const uint32_t want =
+                c.data[static_cast<size_t>(p * kBeatLanes + i)];
+            L1C_CHECK(rec.data[static_cast<size_t>(i)] == want,
+                      label << ": payload column " << p << " lane " << i
+                            << " was " << rec.data[static_cast<size_t>(i)]
+                            << ", want " << want);
+        }
+    }
+    // NEGATIVE SPACE: the burst is exactly four columns. A fifth would land in
+    // whatever entry the next allocate takes.
+    const int64_t after = alloc_cycle + 1 + kBeats;
+    if (static_cast<size_t>(after) < u.pay_wr_log.size()) {
+        L1C_CHECK(!u.pay_wr_log[static_cast<size_t>(after)].valid,
+                  label << ": a fifth payload column was presented on cycle "
+                        << after);
+    }
 }
 
 // The record must be the byte-enable-qualified merge of the WHOLE tap run,
@@ -1478,6 +1705,38 @@ TEST_CASE("lsu_l1: same-line misses chain as secondaries and take no port",
               "the load secondary was not reported as a secondary");
     L1C_CHECK(reported_secondary[2],
               "the chaining store miss was not reported as a secondary");
+
+    // A CHAINING STORE'S PAYLOAD FOLLOWS ITS ALLOCATE, one column per cycle
+    // over the four cycles after it (flow 6's C+4 .. C+7). The columns come off
+    // the client's beat bus, which the allocate's own `cmd_dtake` started, so
+    // this is the check that both halves of that handoff line up: a burst that
+    // began a cycle early would carry beat 0 twice, and one that read the pin
+    // without the pulse would carry it four times.
+    const int64_t store_alloc = slots[2].start + kMissAlloc;
+    check_pay_write_burst(u, sec_store, store_alloc,
+                          "the chaining store's payload columns");
+    L1C_CHECK(u.dtake_cycles.size() == 1u,
+              "the run pulsed " << u.dtake_cycles.size()
+                                << " payload takes, expected exactly one — the "
+                                   "chaining STORE's allocate, and neither "
+                                   "load's");
+    L1C_CHECK(u.dtake_cycles[0] == store_alloc,
+              "the payload take landed at cycle " << u.dtake_cycles[0]
+                  << ", want the chaining store's allocate at " << store_alloc);
+
+    // A LOAD ALLOCATE WRITES NO COLUMN AT ALL: its drain is a GATHER and its
+    // payload is don't-care, so a face driven off the allocate alone rather
+    // than off the allocate AND the direction shows up here.
+    for (size_t s = 0; s < 2; s++) {
+        for (int p = 0; p < kBeats; p++) {
+            const size_t c = static_cast<size_t>(slots[s].start + kMissAlloc + 1 + p);
+            if (c < u.pay_wr_log.size()) {
+                L1C_CHECK(!u.pay_wr_log[c].valid,
+                          "a LOAD's allocate presented a payload column on "
+                          "cycle " << c);
+            }
+        }
+    }
 }
 
 // ===========================================================================
@@ -1537,6 +1796,14 @@ TEST_CASE("lsu_l1: a written-around store miss composes only and allocates "
               "the write record went valid at " << rec_cycle
                                                 << ", want G+kStoreRecordValid = "
                                                 << (grant_cycle + kStoreRecordValid));
+    // A WRITE-AROUND IS A CLIENT SCATTER LIKE ANY OTHER on the payload face:
+    // it takes its pulse at its array grant and streams the same four beats,
+    // even though the array write is suppressed and the tap is its whole
+    // effect.
+    L1C_CHECK(u.dtake_cycles.size() >= 1u && u.dtake_cycles[0] == grant_cycle,
+              "the written-around store's payload take did not land on its "
+              "array grant");
+    check_payload_stream(u, c, grant_cycle, "the written-around store");
 }
 
 // ===========================================================================
@@ -1609,6 +1876,21 @@ TEST_CASE("lsu_l1: a store hit's record is valid at G+8 and the next store "
               "the second store granted at " << g2
                                              << ", want G+kStoreCadence = "
                                              << (g1 + kStoreCadence));
+
+    // THE PAYLOAD BEAT BUS, CLIENT SIDE. A store hit's pulse IS its array
+    // grant, so beat p reaches the array during grant + p straight off the
+    // client pin — the 2:1's client leg, on the array's own schedule, with no
+    // handshake between them. Two stores with distinct payloads, so a mux that
+    // latched the first one's stream would fail on the second.
+    L1C_CHECK(u.dtake_cycles.size() >= 2u,
+              "the run pulsed " << u.dtake_cycles.size()
+                                << " payload takes, expected at least one per "
+                                   "store hit (the scenario holds s2 presented, "
+                                   "so a third store may follow)");
+    L1C_CHECK(u.dtake_cycles[0] == g1 && u.dtake_cycles[1] == g2,
+              "a store hit's payload take did not land on its array grant");
+    check_payload_stream(u, s1, g1, "the first store hit");
+    check_payload_stream(u, s2, g2, "the second store hit");
 }
 
 // ===========================================================================
@@ -1714,6 +1996,15 @@ TEST_CASE("lsu_l1: an eight-beat store's record launches on the run's own "
     L1C_CHECK(rec_cycle != grant_cycle + kStoreRecordValid,
               "the eight-beat store's record landed on the FLOOR's schedule, "
               "so the controller is not following the tap run at all");
+    // THE PAYLOAD BURST IS BEATS LONG, NOT N LONG. The record has one row per
+    // PHASE and the walk revisits a phase for every quarter it spreads over,
+    // so an eight-beat operation still takes exactly four payload beats. A
+    // burst counter that had been tied to the walk instead of to the phase
+    // count would run past the record's rows here and nowhere else in the file.
+    check_payload_stream(u, s, grant_cycle, "the eight-beat store");
+    L1C_CHECK(u.dtake_cycles.size() >= 1u &&
+                  u.dtake_cycles[0] == grant_cycle,
+              "the eight-beat store's payload take did not land on its grant");
 }
 
 // ===========================================================================
@@ -1952,7 +2243,9 @@ TEST_CASE("lsu_l1: a three-member chain drains at one member per BEATS cycles",
     int64_t pin_clr_cycle = -1;
     int64_t store_rec_cycle = -1;
 
-    for (int64_t k = u.cycle; k < deliver_at + 46; k++) {
+    std::vector<int64_t> sdrain_idx2_grants;
+
+    for (int64_t k = u.cycle; k < deliver_at + 54; k++) {
         if (!scheduled && k == deliver_at) {
             u.deliver_line(0);
             scheduled = true;
@@ -1974,6 +2267,9 @@ TEST_CASE("lsu_l1: a three-member chain drains at one member per BEATS cycles",
             if (grants.size() == 3u) {
                 check_replay_operands(u, sec_store,
                                       "the store secondary's drain");
+            }
+            if (u.dut.ar_op_q == kOpScatter) {
+                sdrain_idx2_grants.push_back(k);
             }
         }
         // Only the chain's LAST member clears the pin.
@@ -2020,6 +2316,95 @@ TEST_CASE("lsu_l1: a three-member chain drains at one member per BEATS cycles",
                   "the store secondary's record went valid at "
                       << store_rec_cycle << ", want its G+kStoreRecordValid = "
                       << (grants[2] + kStoreRecordValid));
+
+        // ---------------------------------------------------------------
+        // THE RELEASE SCHEDULE IS UNIFORM: grant + 1, LOAD AND STORE ALIKE
+        //
+        // The array latched the operand record at the grant, so nothing the
+        // release could disturb is still owed — and a store drain is no
+        // exception even though its payload columns are read out of the
+        // metadata plane for three more cycles. That read simply OUTLIVES the
+        // release: the plane is column-banked per entry, the replay reads
+        // column t - grant at cycle t, and a reallocating allocate at cycle A
+        // writes column t - A - 1, so a same-{index, column} coincidence would
+        // need an allocate into an entry still valid at its own drain's grant.
+        //
+        // All three are pinned as EQUALITIES against the SAME constant, and
+        // the store's is pinned explicitly rather than inherited: uniformity
+        // is the claim, so a store path that drifted to its own lag has to
+        // fail here rather than pass by not being looked at.
+        // ---------------------------------------------------------------
+        auto release_of = [&](int idx) -> int64_t {
+            for (const auto& r : u.rel_log) {
+                if (r.second == idx) return r.first;
+            }
+            return -1;
+        };
+        L1C_CHECK(u.rel_log.size() == 3u,
+                  "the chain presented " << u.rel_log.size()
+                                         << " MSHR releases, want exactly 3 — "
+                                            "every entry is released at its "
+                                            "own drain, once");
+        L1C_CHECK(release_of(0) == grants[0] + kDrainReleaseLag,
+                  "the primary's entry released at " << release_of(0)
+                      << ", want its LOAD drain's grant + kDrainReleaseLag = "
+                      << (grants[0] + kDrainReleaseLag));
+        L1C_CHECK(release_of(1) == grants[1] + kDrainReleaseLag,
+                  "the load secondary released at " << release_of(1)
+                      << ", want its grant + kDrainReleaseLag = "
+                      << (grants[1] + kDrainReleaseLag));
+        L1C_CHECK(release_of(2) == grants[2] + kDrainReleaseLag,
+                  "the STORE secondary released at " << release_of(2)
+                      << ", want its grant + kDrainReleaseLag = "
+                      << (grants[2] + kDrainReleaseLag)
+                      << " — a store drain releases on the same cycle a load "
+                         "drain does; its payload read outlives the release "
+                         "rather than deferring it");
+        // The pin rides the release for the LAST member, which is this store —
+        // pinned above at grants[2] + kDrainReleaseLag. With one lag for both
+        // kinds that is the same cycle, and the two claims stay separate
+        // statements because the reasons differ: the pin protects the LINE for
+        // the drain's array access, the release frees the ENTRY.
+
+        // AND THE ENTRY IS DRAINED ONCE. `l1_mshr` keeps offering an entry
+        // until its release is VISIBLE, and with the array command registered
+        // the rank can free and reload in consecutive cycles, so the three
+        // suppression terms have to cover the rank's hold, the presented
+        // release and the candidate rank's one-cycle lag with no gap between
+        // them. The loop ran well past grant + 3, where the offer names the
+        // promoted successor, and the file drained empty — a second drain of
+        // the released entry had every chance to appear.
+        L1C_CHECK(sdrain_idx2_grants.size() == 1u,
+                  "MSHR entry 2 was drained " << sdrain_idx2_grants.size()
+                      << " times, want exactly once — the candidate-suppression "
+                         "terms must leave no gap between the rank's hold and "
+                         "the promoted offer");
+
+        // THE STORE SECONDARY'S PAYLOAD comes back out of the MSHR's columns,
+        // on the array's own grant-relative schedule, and is addressed by the
+        // index the RANK captured rather than by the always-published
+        // candidate. THAT IS NOW THE INTERESTING HALF: the read window runs
+        // grant .. grant + BEATS - 1 and the entry is released and
+        // reallocatable in the middle of it, so an address that tracked the
+        // live candidate — which moves the moment the release commits — would
+        // stream another chain's store words into this one's replay.
+        check_payload_stream(u, sec_store, grants[2],
+                             "the store secondary's drain replay");
+        for (int p = 0; p < kPayReadWindow; p++) {
+            const int64_t c = grants[2] + p;
+            L1C_CHECK(u.pay_rd_idx_log[static_cast<size_t>(c)] == 2,
+                      "the payload read address on cycle " << c << " named entry "
+                          << u.pay_rd_idx_log[static_cast<size_t>(c)]
+                          << ", want the DRAINED entry 2 — the replay holds the "
+                             "rank's captured index across the whole window, "
+                             "including the cycles after its own release");
+        }
+        L1C_CHECK(release_of(2) < grants[2] + kPayReadWindow,
+                  "the store secondary's release landed at " << release_of(2)
+                      << ", at or past the end of its own payload read window ("
+                      << (grants[2] + kPayReadWindow)
+                      << ") — the scenario no longer exercises a read that "
+                         "outlives its release");
     }
     L1C_CHECK(u.mshr.active == 0, "the chain did not drain the file empty");
 }

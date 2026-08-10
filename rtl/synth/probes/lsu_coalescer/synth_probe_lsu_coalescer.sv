@@ -7,34 +7,44 @@
 // WHAT THIS PROBE EXISTS TO ANSWER. Two things, and the second is the reason
 // the probe is worth running before the composition.
 //
-//   1. THE STORAGE, as a rule-2 assertion. **M10K == 0** and **DSP == 0**.
-//      This unit instantiates no module at all: every state element in it is
-//      DELIBERATELY fabric, so any block is the inference class rule 2 exists
-//      to catch. The at-risk shape is named and it is not a marginal one — see
-//      expected.json for the tell-apart register losses.
+//   1. THE STORAGE, as a rule-2 assertion in BOTH directions. **MLAB == 13**,
+//      **M10K == 0** and **DSP == 0**. The unit instantiates exactly one
+//      module — a `prim_ram_mlab` of SLOTS*BEATS = 8 rows x BEAT_LANES*WORD_W =
+//      256 bits for the store words, ceil(256/20) = 13 blocks — and every other
+//      state element in it is DELIBERATELY fabric. So the equality is the
+//      asked-for storage, exactly, and both a surplus and a shortfall are
+//      findings; see expected.json for the tell-apart register movements.
 //
-//        THE WORKING REGISTER, `lane_addr_q` + `lane_data_q`: two unpacked
-//        arrays of 32 x 32 bits, 2,048 bits together, written under a VARIABLE
-//        INDEX (`lane_addr_q[beat_cnt_q * BEAT_LANES + j]`). That write pattern
+//        THE WORKING REGISTER, `lane_addr_q`: an unpacked array of SLOTS x 32
+//        x 32 = 2,048 bits, written under a VARIABLE INDEX
+//        (`lane_addr_q[slot][beat_cnt_q * BEAT_LANES + j]`). That write pattern
 //        is exactly the P13 verdict-sidecar failure class, where Quartus
 //        inferred a block RAM behind the design's back and the cone that was
 //        supposed to terminate in placeable flops terminated at RAM data-in
 //        registers instead. What should keep it in fabric here is the READ
-//        pattern rather than the write one: all 32 lanes are read
+//        pattern rather than the write one: all 32 lanes of a slot are read
 //        combinationally EVERY cycle by the election (the line-column AND-OR
-//        and the 32 parallel compares), and a block RAM has no such port. The
-//        assertion is the check, not the argument.
+//        and the 32 parallel compares), and no memory has such a port. The
+//        assertion is the check, not the argument — and an escape shows up as a
+//        SURPLUS over 13 MLABs, or on `m10k`, rather than as a shortfall.
 //
-//        THE PRESENTATION FACE, `{cmd_off_q, cmd_data_q}`: 1,248 bits of the
-//        cache's client slot. These are PURE BIT-SLICES of the working register
-//        and have no flops of their own by design — that is precisely the
-//        second wide copy the unit was shaped to avoid — so they are not an
-//        independent inference risk; they are the SECOND, larger symptom of the
-//        first. A block inferred for the working register takes this face
-//        behind a RAM read port with it, and the unit stops being able to drive
-//        it at all. The only presentation state that IS flopped is the elected
-//        group itself (`cmd_line_addr_q` 25 + `cmd_mask_q` 32 + the latched
-//        meta), and it is far too narrow to interest the fitter.
+//        THE STORE WORDS ARE NOT IN THAT REGISTER. They live in the wrapper
+//        instance above and reach the client face one eight-lane beat per cycle
+//        on `cmd_wbeat_q`, an asynchronous LUTRAM read of the registered
+//        address {slot, beat pointer}. That read leg — LUTRAM out, across the
+//        module boundary, into the cache's record row — is a pin this harness
+//        must terminate in a flop rather than in a fold tree (below), because
+//        it is the new longest data leg the reshape creates.
+//
+//        THE PRESENTATION FACE, `cmd_off_q`: 224 bits of the cache's client
+//        slot. These are PURE BIT-SLICES of the working register and have no
+//        flops of their own by design, so they are not an independent
+//        inference risk; they are the second symptom of the first. A block
+//        inferred for the working register takes this face behind a RAM read
+//        port with it, and the unit stops being able to drive it at all. The
+//        only presentation state that IS flopped is the elected group itself
+//        (`cmd_line_addr_q` 25 + `cmd_mask_q` 32 + the latched meta), and it is
+//        far too narrow to interest the fitter.
 //
 //   2. THE TIMING, as a **gate** — `worst_setup_slack_ns >= 0` at the shared
 //      150 MHz constraint, the zero-floor form. THE INTERESTING CONE IS
@@ -68,9 +78,12 @@
 //   - THE STIMULUS DECODE IS REGISTERED. Every DUT input is a bare slice of a
 //     shift register with ZERO logic between the flop and the pin; the level
 //     inputs come off separate taps so the groups assert independently of the
-//     fields they qualify. `cmd_stall`, `cmd_done_q` and `cmd_retry_q` are
-//     stimulus bits and toggle with everything else, so there is no stall storm
-//     to build.
+//     fields they qualify. `cmd_stall`, `cmd_dtake`, `cmd_done_q` and
+//     `cmd_retry_q` are stimulus bits and toggle with everything else, so there
+//     is no stall storm to build. `cmd_dtake` is the cache's payload-consume
+//     pulse, and driving it from its own tap is what exercises the beat walk:
+//     the read pointer moves off it, so a tied-low dtake would leave the LUTRAM
+//     read address constant and delete the walk's decode from the measurement.
 //   - THE STIMULUS MUST BE DISTINCT BITS, and here it is load-bearing twice.
 //     The beat payload is one 512-bit shift register, so the four beats written
 //     into the working register are four different shift states and every one
@@ -81,14 +94,17 @@
 //   - THE COMBINATIONAL OUTPUTS GET ZERO-LOGIC CAPTURE FLOPS. `bh_pop` and
 //     `mh_pop` leave this unit combinationally and land in the FIFO's flops in
 //     the real design, so they are captured that way here and the fold hangs
-//     off the CAPTURE, never off the path. Everything else the unit exposes is
-//     a flop output (or a pure slice of one) and folds directly, which is what
-//     keeps the measured election path the one that TERMINATES in the
-//     presentation registers.
+//     off the CAPTURE, never off the path. `cmd_wbeat_q` is captured the same
+//     way and for a stronger reason: it is an asynchronous LUTRAM read that the
+//     cache latches in its own record row, so a 256-bit zero-logic capture is
+//     BOTH the faithful consumer shape and the only way the read leg is
+//     measured as a path instead of disappearing into a fold tree. Everything
+//     else the unit exposes is a flop output (or a pure slice of one) and folds
+//     directly, which is what keeps the measured election path the one that
+//     TERMINATES in the presentation registers.
 //   - THE OUTPUT FOLD IS PIPELINED, in eight partials plus one combine. The
-//     folded width is ~1.4 K bits — dominated by the 1,248-bit warp-constant
-//     face — and a single-stage XOR would BE the worst path (the P9 lesson,
-//     re-learned at P20).
+//     folded width is ~0.6 K bits and a single-stage XOR would BE the worst
+//     path (the P9 lesson, re-learned at P20).
 //
 // Synthesis-only: never simulated, never part of the SM. Probe assertions live
 // in expected.json, checked by ../common/parse_fit.py. Written to the
@@ -117,7 +133,7 @@ module synth_probe_lsu_coalescer (
     localparam int unsigned BEAT_W       = BEAT_LANES * (ADDR_W + WORD_W);
                                                                     // 512
     localparam int unsigned OFFV_W       = LANES * OFF_W;           // 224
-    localparam int unsigned DATAV_W      = LANES * WORD_W;          // 1024
+    localparam int unsigned WBEAT_W      = BEAT_LANES * WORD_W;     // 256
 
     // ---- narrow stimulus ----------------------------------------------------
     // Field placement. Every field comes from its OWN window so no comparator
@@ -147,6 +163,7 @@ module synth_probe_lsu_coalescer (
     logic mh_sg_q;
     logic bh_v_q;
     logic stall_q;
+    logic dtake_q;
     logic done_q;
     logic retry_q;
 
@@ -158,6 +175,7 @@ module synth_probe_lsu_coalescer (
             mh_sg_q <= 1'b0;
             bh_v_q  <= 1'b0;
             stall_q <= 1'b0;
+            dtake_q <= 1'b0;
             done_q  <= 1'b0;
             retry_q <= 1'b0;
         end else begin
@@ -169,6 +187,13 @@ module synth_probe_lsu_coalescer (
             stall_q <= ctrl_q[17] ^ din;
             done_q  <= ctrl_q[21] ^ din;
             retry_q <= ctrl_q[25] ^ din;
+            // The payload-consume pulse, on its OWN tap. No `dont_merge` is
+            // needed on it: like every other level tap here it is an XOR of two
+            // different delays of `din`, so it is not equivalent to any bit of
+            // either shift register and there is nothing for the fitter to
+            // merge it into. The two registers below carry the attribute
+            // because THEY are the equivalent-shift-bit pair.
+            dtake_q <= ctrl_q[29] ^ din;
         end
     end
 
@@ -204,7 +229,7 @@ module synth_probe_lsu_coalescer (
     logic                   cmd_signed_q;
     logic [LANES-1:0]       cmd_mask_q;
     logic [OFFV_W-1:0]      cmd_off_q;
-    logic [DATAV_W-1:0]     cmd_data_q;
+    logic [WBEAT_W-1:0]     cmd_wbeat_q;
     logic [CLIENT_TAG_W-1:0] cmd_tag_q;
     logic                   idle_q;
 
@@ -243,9 +268,10 @@ module synth_probe_lsu_coalescer (
         .cmd_signed_q   (cmd_signed_q),
         .cmd_mask_q     (cmd_mask_q),
         .cmd_off_q      (cmd_off_q),
-        .cmd_data_q     (cmd_data_q),
         .cmd_tag_q      (cmd_tag_q),
+        .cmd_wbeat_q    (cmd_wbeat_q),
         .cmd_stall      (stall_q),
+        .cmd_dtake      (dtake_q),
         .cmd_done_q     (done_q),
         .cmd_retry_q    (retry_q),
         .cmd_reason_q   (ctrl_q[F_RSN +: 2]),
@@ -253,15 +279,18 @@ module synth_probe_lsu_coalescer (
     );
 
     // ---- output capture + fold ----------------------------------------------
-    // Stage 1: zero-logic capture of the two COMBINATIONAL outputs — the pops,
-    // which land in the address FIFO's flops in the real design. Everything
-    // else is a flop output or a pure slice of one and folds directly.
-    logic [1:0] cap_pop_q;
+    // Stage 1: zero-logic capture of the COMBINATIONAL outputs — the two pops,
+    // which land in the address FIFO's flops in the real design, and the
+    // payload beat, which the cache latches in its record row. Everything else
+    // is a flop output or a pure slice of one and folds directly.
+    logic [1:0]         cap_pop_q;
+    logic [WBEAT_W-1:0] cap_wbeat_q;
 
     localparam int unsigned FOLD_SRC_W  = 2                            // pops
+                                          + WBEAT_W                    // beat
                                           + 1 + WARP_W + DEST_W + LANES// claim
                                           + 1 + 1 + LINE_ADDR_W + 2 + 1
-                                          + LANES + OFFV_W + DATAV_W
+                                          + LANES + OFFV_W
                                           + CLIENT_TAG_W               // slot
                                           + 1;                         // idle
     localparam int unsigned FOLD_PARTS  = 8;
@@ -271,11 +300,11 @@ module synth_probe_lsu_coalescer (
 
     logic [FOLD_PAD_W-1:0] fold_src;
     assign fold_src = {{(FOLD_PAD_W - FOLD_SRC_W){1'b0}},
-                       cap_pop_q,
+                       cap_pop_q, cap_wbeat_q,
                        gcl_valid_q, gcl_warp_q, gcl_dest_q, gcl_mask_q,
                        cmd_valid_q, cmd_is_store_q, cmd_line_addr_q,
                        cmd_size_q, cmd_signed_q, cmd_mask_q,
-                       cmd_off_q, cmd_data_q, cmd_tag_q,
+                       cmd_off_q, cmd_tag_q,
                        idle_q};
 
     logic [FOLD_PARTS-1:0] fold_p_q;
@@ -283,11 +312,13 @@ module synth_probe_lsu_coalescer (
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            cap_pop_q <= '0;
-            fold_p_q  <= '0;
-            fold_q    <= 1'b0;
+            cap_pop_q   <= '0;
+            cap_wbeat_q <= '0;
+            fold_p_q    <= '0;
+            fold_q      <= 1'b0;
         end else begin
-            cap_pop_q <= {bh_pop, mh_pop};
+            cap_pop_q   <= {bh_pop, mh_pop};
+            cap_wbeat_q <= cmd_wbeat_q;
             for (int unsigned k = 0; k < FOLD_PARTS; k++) begin
                 fold_p_q[k] <= ^fold_src[k*FOLD_PART_W +: FOLD_PART_W];
             end

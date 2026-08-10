@@ -139,6 +139,15 @@ mux/flops, the rank's deleted payload half, plus a discovered MSHR MLAB recovery
   register + compare in the allocate's free-pick) — recorded as the named remedy if
   K5's cost ever shows in a measurement.
 
+**Post-review disposition: K5 was REVERTED before commit, and the divergence list is
+empty.** The consolidation review proved the same-{index, column} coincidence D2 feared
+cannot occur, because the payload plane is per-entry-indexed COLUMN banks rather than one
+row per entry: a replay at cycle *t* reads column *t*−G, while any reallocation's write at
+allocate cycle *A* targets column *t*−*A*−1, so the write column strictly trails the read
+column for every *A* ≥ G+1. Equality would require *A* = G−1 — an allocate into an entry
+still valid at its own drain's grant, which the file never offers — so the entry release
+stays UNIFORM at grant+1 for loads and stores alike, cycle-identical to the timing model.
+
 ### Pre-registered timing watch items (for the probe harvests)
 
 1. The new longest data leg: coalescer MLAB async read → `lsu_l1` 2:1 →

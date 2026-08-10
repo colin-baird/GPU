@@ -7,10 +7,14 @@
 // It holds TWO SYMMETRIC ENTRY SLOTS, A and B. A slot owns everything one FIFO
 // entry needs and nothing else:
 //
-//   THE WORKING REGISTER   one warp's 32 addresses and 32 store words, unloaded
-//                          from the FIFO eight lanes per beat over four beats.
-//                          This is the sim's `current_entry_`, and it is the
-//                          ONLY copy of that warp's operand vectors.
+//   THE WORKING REGISTER   one warp's 32 addresses, in flops, unloaded from the
+//                          FIFO eight lanes per beat over four beats. This is
+//                          the sim's `current_entry_`, and it is the ONLY copy
+//                          of that warp's address vector. The matching 32 STORE
+//                          WORDS are not flops at all: they live as four
+//                          eight-lane rows of one LUTRAM bank shared by the two
+//                          slots (THE STORE WORDS ARE A BEAT BUS below), written
+//                          by the same unload beats.
 //   THE RESIDUAL MASK      the lanes of that warp not yet serviced, seeded from
 //                          the entry's ACTIVE mask (§2.6) at unload and cleared
 //                          per retired line request.
@@ -145,12 +149,63 @@
 // level.
 //
 // Only {line address, lane mask, valid} change between one warp's line
-// requests. The PER-LANE BYTE OFFSETS and the PER-LANE STORE WORDS are driven
-// for ALL 32 lanes straight out of the SENIOR slot's working register and are
-// WARP-CONSTANT for the whole entry: the cache reads only the lanes named by
-// `cmd_mask_q`, so the lanes belonging to some other group of the same warp are
-// ignored rather than wrong. That is what keeps a per-request packing register —
-// ~2 K flops per slot — out of this design entirely.
+// requests. The PER-LANE BYTE OFFSETS are driven for ALL 32 lanes straight out
+// of the SENIOR slot's working register and are WARP-CONSTANT for the whole
+// entry: the cache reads only the lanes named by `cmd_mask_q`, so the lanes
+// belonging to some other group of the same warp are ignored rather than wrong.
+// The STORE WORDS are warp-constant in exactly the same sense but travel one
+// eight-lane beat at a time (below). Together that is what keeps a per-request
+// packing register — ~1 K flops per slot — out of this design entirely.
+//
+// ---------------------------------------------------------------------
+// THE STORE WORDS ARE A BEAT BUS, NOT A WIDE PIN
+//
+// Every consumer of a store's payload is beat-cadenced: the cache's lane<->line
+// port reads one eight-lane PHASE GROUP per beat, in ascending phase order, at
+// least one beat per phase (§5.3's normative walk). So the payload does not need
+// a 1,024-bit pin, a 1,024-bit flop half per slot, or the 1,024-ALUT seat select
+// that would sit between them. It needs one 256-bit row per cycle, on time.
+//
+// THE STORAGE. One `prim_ram_mlab` of {slot, beat} = SLOTS*BEATS rows x
+// BEAT_LANES*WORD_W bits. An unload beat writes row {filling slot,
+// `beat_cnt_q`} — the same edge, the same enable and the same source slice that
+// used to load the flop half. Nothing else writes it.
+//
+// THE PIN. `cmd_wbeat_q` is the bank's ASYNCHRONOUS read at the REGISTERED
+// address {slot, `dptr_q`}: a combinational LUTRAM lookup of a registered index,
+// captured in the consumer's flops, adding no cycle (prim_ram_mlab artifact 4).
+// While a command is presented and until its grant `dptr_q` is 0, so BEAT 0
+// STANDS ON THE PIN WITH THE COMMAND — the payload's form of the fields-held
+// rule above.
+//
+// THE WALK. `cmd_dtake` is the cache's one-cycle pulse marking the cycle a
+// store's payload becomes consumable: its array grant, or its chained-miss
+// allocate. On the edge that ends that cycle `dptr_q` starts walking 1, 2, 3 and
+// then returns to 0, so payload beat p stands during cycle dtake+p and the
+// cache's record fills one row per cycle with no per-beat handshake. A command
+// that BOUNCES takes no dtake, the pointer never moves, and beat 0 is still
+// standing for the re-presentation. A multi-group entry restreams rows 0..BEATS-1
+// at each group's grant; the rows are warp-constant, so every group sees the
+// same four.
+//
+// `dsel_q` IS LATCHED AT THE DTAKE, NOT READ LIVE. The attempt that ends the
+// entry hands the seat over two cycles into the burst, so a live `senior_sel_q`
+// in the read address would switch the stream to the other slot mid-payload. The
+// address's slot bit is therefore a 2:1 between the SEAT (while no burst runs,
+// which is what puts the presented command's beat 0 on the pin) and `dsel_q`,
+// the seat captured at the dtake edge (for the burst's duration).
+//
+// THE WRAPPER'S SAME-ADDRESS PROHIBITION IS DISCHARGED STRUCTURALLY, in the two
+// windows where a read and a write coexist:
+//   - STEADY STATE. The standing read is the SENIOR slot's while the unload
+//     writes the JUNIOR's — the slot bit differs, so the addresses cannot
+//     collide whatever the rows are.
+//   - THE FREED-SLOT REFILL. A senior that retires its last group frees its slot
+//     on the outcome cycle, one cycle INTO the burst, and the same cycle's start
+//     gate may refill it. The outcome lands one cycle after the dtake, so the
+//     earliest refill beat writes row 0 while the burst is already reading row
+//     2 — the read runs two rows ahead of the write for the cycles the two
+//     windows overlap, so no cycle names one row twice.
 //
 // ---------------------------------------------------------------------
 // THE CLIENT-FACE PROTOCOL, AS A REGISTERED PRODUCER CAN ACTUALLY DRIVE IT
@@ -332,9 +387,11 @@
 // selection between two registers, steered by `senior_sel_q` — itself a flop,
 // stable for the whole cycle. It lands on the flop -> cache-rank-load path,
 // which is where the slack is: the election cones above launch from and land in
-// the slots' OWN registers and never cross the select. The wide pins
-// (`cmd_off_q`, `cmd_data_q`) pay the same one level over what were plain flop
-// bit-slices.
+// the slots' OWN registers and never cross the select. `cmd_off_q`, the one wide
+// pin left, pays the same one level over what were plain flop bit-slices. The
+// payload pin does not cross the select at all: its slot bit is the low bit of a
+// LUTRAM address, so the selection happens inside the bank's own decode and the
+// leg is a lookup rather than a 1,024-bit mux.
 //
 // ---------------------------------------------------------------------
 // REGISTERED DIVERGENCES FROM THE TIMING MODEL (small-divergence policy)
@@ -393,6 +450,13 @@
 //     bare flop output, but no logic that is unstable within a cycle, which is
 //     what the classification asks. cmd_stall: COMBINATIONAL backward from the
 //     cache.
+//   - cmd_wbeat_q: REGISTERED forward of the same class, one step further out —
+//     an ASYNCHRONOUS LUTRAM read of a registered address, which is settled for
+//     the whole cycle and captured in the consumer's flops. It is not a pipeline
+//     stage and costs no cycle (prim_ram_mlab artifact 4).
+//   - cmd_dtake: COMBINATIONAL backward (producer = the cache, consumer = this
+//     unit). One cycle per store attempt that consumes its payload; it advances
+//     the payload pointer and nothing else.
 //   - cmd_done_q / cmd_retry_q / cmd_reason_q: REGISTERED forward, the outcome.
 //     They are routed to the one slot in WAIT, which is always the senior.
 //
@@ -415,6 +479,13 @@
 //   - `gb_busy_q` reflects a claim by the cycle after `gcl_valid_q`. The start
 //     gate may be evaluated inside that one-cycle lag; its same-warp term is
 //     what closes the race, as THE START GATE above sets out.
+//   - `cmd_dtake` pulses AT MOST ONCE PER ATTEMPT, only for a STORE, and never
+//     while a burst is already walking. The cache's own client cadence — 6
+//     cycles for a port-consuming command, 5 for one that only allocates —
+//     spaces two dtakes by more than the BEATS-cycle walk, and the
+//     one-write-through-in-flight rule keeps two stores' grants apart; this unit
+//     states the spacing rather than re-deriving it, and re-arming the pointer
+//     mid-walk is the failure it excludes.
 //
 // Package references are fully qualified in the port list and aliased via
 // localparam in the body — no import statement survives the yosys default
@@ -477,9 +548,9 @@ module lsu_coalescer #(
     // L1 client face — the command slot out (§5.3.3's registered forward edge)
     // -----------------------------------------------------------------
     // The presenting slot's flops ARE the slot; these pins select between the
-    // two slots' halves. `cmd_off_q` and `cmd_data_q` are warp-constant slices
-    // of the presenting slot's working register and do not change between one
-    // warp's line requests.
+    // two slots' halves. `cmd_off_q` is a warp-constant slice of the presenting
+    // slot's working register and does not change between one warp's line
+    // requests.
     output logic                                 cmd_valid_q,
     output logic                                 cmd_is_store_q,
     output logic [ADDR_W-$clog2(LINE_BYTES)-1:0] cmd_line_addr_q,
@@ -487,12 +558,21 @@ module lsu_coalescer #(
     output logic                                 cmd_signed_q,
     output logic [LANES-1:0]                     cmd_mask_q,
     output logic [LANES*$clog2(LINE_BYTES)-1:0]  cmd_off_q,
-    output logic [LANES*WORD_W-1:0]              cmd_data_q,
     output logic [CLIENT_TAG_W-1:0]              cmd_tag_q,
+
+    // The store payload, ONE eight-lane beat per cycle (THE STORE WORDS ARE A
+    // BEAT BUS). Beat 0 stands while the command is presented; `cmd_dtake`
+    // starts the walk that puts beat p on the pin during dtake+p.
+    output logic [BEAT_LANES*WORD_W-1:0]         cmd_wbeat_q,
 
     // COMBINATIONAL backward from the cache (asserted = blocking). Acceptance
     // is `cmd_valid_q && !cmd_stall`.
     input  logic                                 cmd_stall,
+
+    // COMBINATIONAL backward from the cache: the presented STORE's payload is
+    // being consumed from this cycle on. One pulse per attempt, stores only,
+    // never inside an active walk (see INPUT CONTRACTS).
+    input  logic                                 cmd_dtake,
 
     // -----------------------------------------------------------------
     // L1 client face — the attempt outcome in (REGISTERED forward)
@@ -518,6 +598,11 @@ module lsu_coalescer #(
     // rather than a knob: the roles are SENIOR and JUNIOR, one of each, and
     // every slot pointer below is the single bit that names one of two.
     localparam int unsigned SLOTS = 2;
+
+    // The store-word bank: one row per {slot, beat}, one eight-lane group wide.
+    localparam int unsigned WBEAT_W   = BEAT_LANES * WORD_W;
+    localparam int unsigned SW_DEPTH  = SLOTS * BEATS;
+    localparam int unsigned SW_ADDR_W = 1 + BCNT_W;
 
     // The beat counter's increment, part-selected rather than cast (apostrophe
     // casts are outside the frontend-intersection subset).
@@ -577,9 +662,9 @@ module lsu_coalescer #(
     logic [LANES-1:0]       leader_oh_q  [SLOTS];
 
     // THE WORKING REGISTERS — one per slot, the sim's `current_entry_`, and the
-    // only copy of each warp's operand vectors anywhere in the unit.
+    // only copy of each warp's address vector anywhere in the unit. The store
+    // words are the LUTRAM bank below, not flops.
     logic [ADDR_W-1:0]      lane_addr_q  [SLOTS][LANES];
-    logic [WORD_W-1:0]      lane_data_q  [SLOTS][LANES];
 
     // The per-slot presentation halves the cache face selects between.
     logic [LINE_ADDR_W-1:0] line_addr_q  [SLOTS];
@@ -606,6 +691,14 @@ module lsu_coalescer #(
     logic                   fill_sel_q;
     logic                   senior_sel_q;
     logic                   claim_sel_q;
+
+    // The payload walk (THE STORE WORDS ARE A BEAT BUS). `dptr_q` names the row
+    // on the pin, `dburst_q` says a walk is in progress, and `dsel_q` is the
+    // seat captured at the dtake edge — the slot the walk belongs to, held
+    // across the handover the ending entry's retire performs mid-walk.
+    logic                   dsel_q;
+    logic [BCNT_W-1:0]      dptr_q;
+    logic                   dburst_q;
 
     // ---- per-slot combinational -----------------------------------------------
     logic [SLOTS-1:0]       unload_beat_s;
@@ -896,19 +989,72 @@ module lsu_coalescer #(
     end
 
     // ---- the working registers ------------------------------------------------
-    // no-reset: lane_addr_q / lane_data_q are read only through their own slot's
-    // election (gated by that slot's residual_q, reset) and through the
-    // warp-constant pins (gated by cmd_valid_q, reset), neither of which can be
-    // set before that slot has taken a full unload.
+    // no-reset: lane_addr_q is read only through its own slot's election (gated
+    // by that slot's residual_q, reset) and through the warp-constant offset pin
+    // (gated by cmd_valid_q, reset), neither of which can be set before that
+    // slot has taken a full unload.
     always_ff @(posedge clk) begin
         for (int unsigned s = 0; s < SLOTS; s++) begin
             if (unload_beat_s[s]) begin
                 for (int unsigned j = 0; j < BEAT_LANES; j++) begin
                     lane_addr_q[s][beat_cnt_q * BEAT_LANES + j] <=
                         bh_data_q[j * ADDR_W +: ADDR_W];
-                    lane_data_q[s][beat_cnt_q * BEAT_LANES + j] <=
-                        bh_data_q[BEAT_LANES * ADDR_W + j * WORD_W +: WORD_W];
                 end
+            end
+        end
+    end
+
+    // ---- the store-word bank and its beat pin ---------------------------------
+    // The unload's beat writes one row; the pin reads one row. Both addresses
+    // are {slot, beat}, and the header's THE STORE WORDS ARE A BEAT BUS carries
+    // the schedule, the latching rule and the same-address discharge.
+    logic [SW_ADDR_W-1:0] sw_waddr;
+    logic [SW_ADDR_W-1:0] sw_raddr;
+    logic                 wbeat_sel;
+
+    // THE SLOT BIT IS READ OFF THE UNLOAD VECTOR because that vector is one-hot:
+    // only one slot ever unloads at a time, since the FIFO heads are one resource
+    // and the start gate stays closed for the whole of a slot's unload (see the
+    // unload block above). With SLOTS = 2 that makes `unload_beat_s[1]` the
+    // filling slot's index outright — no priority encode, and the write enable
+    // below is the same vector ORed.
+    assign sw_waddr  = {unload_beat_s[1], beat_cnt_q};
+    // The seat while nothing is walking — which is what stands beat 0 of the
+    // PRESENTED command on the pin — and the walk's own captured slot otherwise.
+    assign wbeat_sel = dburst_q ? dsel_q : senior_sel_q;
+    assign sw_raddr  = {wbeat_sel, dptr_q};
+
+    prim_ram_mlab #(
+        .WIDTH (WBEAT_W),
+        .DEPTH (SW_DEPTH)
+    ) u_store_words (
+        .clk   (clk),
+        .wen   (|unload_beat_s),
+        .waddr (sw_waddr),
+        .wdata (bh_data_q[BEAT_LANES*ADDR_W +: WBEAT_W]),
+        .raddr (sw_raddr),
+        .rdata (cmd_wbeat_q)
+    );
+
+    // The walk. A dtake arms it and the pointer returns to 0 after the last row,
+    // so a command with no dtake — a bounce, or any load — leaves beat 0
+    // standing. BEATS is a power of two (guarded), so "every pointer bit set" IS
+    // the last row.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            dsel_q   <= 1'b0;
+            dptr_q   <= '0;
+            dburst_q <= 1'b0;
+        end else if (cmd_dtake) begin
+            dsel_q   <= senior_sel_q;
+            dptr_q   <= BCNT_ONE;
+            dburst_q <= 1'b1;
+        end else if (dburst_q) begin
+            if (&dptr_q) begin
+                dptr_q   <= '0;
+                dburst_q <= 1'b0;
+            end else begin
+                dptr_q <= dptr_q + BCNT_ONE;
             end
         end
     end
@@ -989,17 +1135,14 @@ module lsu_coalescer #(
     assign cmd_tag_q       = {{(CLIENT_TAG_W-WARP_W){1'b0}},
                               senior_sel_q ? meta_warp_q[1] : meta_warp_q[0]};
 
-    // The warp-constant pins: bit-slices of the presenting slot's working
+    // The warp-constant offset pin: bit-slices of the presenting slot's working
     // register behind the same seat select, holding still across every line
     // request of one warp.
     generate
     for (gi = 0; gi < LANES; gi++) begin : g_wide_pins
-        assign cmd_off_q[gi*OFF_W +: OFF_W]    = senior_sel_q
-                                               ? lane_addr_q[1][gi][OFF_W-1:0]
-                                               : lane_addr_q[0][gi][OFF_W-1:0];
-        assign cmd_data_q[gi*WORD_W +: WORD_W] = senior_sel_q
-                                               ? lane_data_q[1][gi]
-                                               : lane_data_q[0][gi];
+        assign cmd_off_q[gi*OFF_W +: OFF_W] = senior_sel_q
+                                            ? lane_addr_q[1][gi][OFF_W-1:0]
+                                            : lane_addr_q[0][gi][OFF_W-1:0];
     end
     endgenerate
 

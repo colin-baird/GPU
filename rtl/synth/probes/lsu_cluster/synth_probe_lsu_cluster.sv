@@ -8,7 +8,8 @@
 //
 // WHAT ONLY THIS COMPOSITION CAN ANSWER. Every member has its own probe — P23
 // the whole L1 (40 M10K, informational slack), P24 the AGU and its decoupling
-// FIFO (13 M10K), P25 the coalescer (0 M10K), P26 the gather file (32 M10K).
+// FIFO (13 M10K), P25 the coalescer (0 M10K, 13 MLAB), P26 the gather file
+// (32 M10K).
 // What NONE of them measures is the cones reaching ACROSS the four front-end
 // boundaries, and that is this probe's subject:
 //
@@ -18,8 +19,9 @@
 //      P23) + 13 (`lsu_addr_fifo`'s beat queue, one `fifo_ram` of 16 x 512
 //      width-sliced at x40, P24) + 32 (`lsu_gather_file`'s value RAM, one
 //      `prim_ram_sdp_be` of 8 x 1,024 sliced at the byte-enabled x32, P26)
-//      + 0 (`lsu_agen`, `lsu_coalescer`, `lsu_cluster` itself — none of them
-//      instantiates storage). ABOVE 85 is a rule-2 inference in one of the
+//      + 0 (`lsu_agen` and `lsu_cluster` itself instantiate no storage at all;
+//      `lsu_coalescer`'s store-word bank is LUTRAM, counted on the `mlab` row
+//      and not here). ABOVE 85 is a rule-2 inference in one of the
 //      all-fabric members, the P13 verdict-sidecar class: the candidates here
 //      are the coalescer's 2,048-bit working register (a VARIABLE-INDEX write,
 //      the exact failing pattern) and the AGU's select rank. BELOW 85 is a
@@ -37,10 +39,16 @@
 //            variable-index unload write, two module boundaries and the one
 //            place a wide FIFO read meets a decoded 2,048-flop enable network.
 //        (b) THE ELECTION CONE INTO THE CACHE'S CLIENT SLOT — measured
-//            standalone at P25 as two registered halves, but the wide pins
-//            (`cmd_off_q` 224 b, `cmd_data_q` 1,024 b) are bit-slices of the
-//            coalescer's working register that now fan out into
-//            `l1_data_array`'s operand record across a hierarchy boundary.
+//            standalone at P25 as two registered halves, but `cmd_off_q`
+//            (224 b) is a bit-slice of the coalescer's working register that
+//            fans out into `l1_data_array`'s operand record across a hierarchy
+//            boundary. Beside it runs the STORE PAYLOAD BEAT, the one cone
+//            that exists ONLY in this composition: the coalescer's
+//            asynchronous LUTRAM read, `lsu_l1`'s 2:1 against the MSHR's own
+//            column read, and the array's record row, three module boundaries
+//            with no intervening flop — with `cmd_dtake` running back the
+//            other way, from the array's `cmd_stall` to the coalescer's
+//            payload pointer enable.
 //        (c) THE EXTRACTION PORT INTO THE GATHER RAM'S BYTE ENABLES — the
 //            cache's `wb_mask_q` widened to 128 byte lanes and `wb_data_q`'s
 //            1,024 bits crossing into the value RAM's write port.

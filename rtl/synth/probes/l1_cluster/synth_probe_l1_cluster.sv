@@ -37,10 +37,15 @@
 //
 //      Candidate cones, pre-registered in expected order:
 //        (a) THE CONTROLLER'S OPERAND MUX into `l1_data_array`'s command port
-//            — a 3-way select over 1,280 bits terminating in the array's
-//            operand record, with the array's own `cmd_stall` (three ROW_W
-//            comparators) qualifying the grant on the same cycle. This is the
-//            one path that is longer in the composition than in either half.
+//            — a 3-way select over the control columns terminating in the
+//            array's operand record, with the array's own `cmd_stall` (three
+//            ROW_W comparators) qualifying the grant on the same cycle. This
+//            is the one path that is longer in the composition than in either
+//            half. Its store-payload half is now a separate and longer cone:
+//            the client's LUTRAM read reaching `lsu_l1`'s 2:1 and on to the
+//            array's record row, THREE module boundaries with no flop in
+//            between, and the drain's column read taking the same 2:1 from the
+//            MSHR side.
 //        (b) THE ARRAY'S OWN WORST FAMILY, unchanged from P18 — the gather
 //            AND-OR and the store merge. If the composition lands here, the
 //            cluster is exactly as fast as the array and the controller costs
@@ -60,13 +65,20 @@
 //
 //   - THE STIMULUS DECODE IS REGISTERED, every DUT input a bare slice of one
 //     shift register with zero logic between flop and pin.
-//   - THE STIMULUS MUST BE DISTINCT BITS. The client payload (1,024 b) and the
-//     per-lane byte offsets (224 b) are what the array's crossbar and the
+//   - THE STIMULUS MUST BE DISTINCT BITS. The client payload beat (256 b) and
+//     the per-lane byte offsets (224 b) are what the array's crossbar and the
 //     controller's mux are made of; a replicated payload would collapse both
 //     at once. The Avalon read word takes a second, differently-aligned window
 //     (the P15 idiom) — it feeds the fill skid, a disjoint cone.
-//   - THE COMBINATIONAL OUTPUTS GET ZERO-LOGIC CAPTURE FLOPS: `cmd_stall` and
-//     the whole Avalon command group.
+//   - THE TOP 1,024-BIT WINDOW IS A POOL, NOT A PIN. The client payload is one
+//     256-bit beat now and takes the top slice of the line-sized window the
+//     register always had. Every bit below it stays live because the register
+//     is a shift chain, and freezing the harness geometry across the reshape
+//     keeps the whole of this probe's register delta attributable to the DUT.
+//   - THE COMBINATIONAL OUTPUTS GET ZERO-LOGIC CAPTURE FLOPS: `cmd_stall`,
+//     `cmd_dtake` — the payload-consume pulse the coalescer's pointer enable
+//     reads, so it must terminate in a flop rather than a fold — and the whole
+//     Avalon command group.
 //   - THE OUTPUT FOLD IS PIPELINED in 128-bit partials over the writeback line
 //     and the Avalon write word (the P9 lesson).
 //
@@ -98,12 +110,13 @@ module synth_probe_l1_cluster (
     localparam int unsigned OFF_W  = $clog2(LINE_WORDS*WORD_W/8);     // 7
     localparam int unsigned OFFV_W = LANES * OFF_W;                   // 224
     localparam int unsigned PAYV_W = LANES * WORD_W;                  // 1024
+    localparam int unsigned WBEAT_W = BEAT_LANES * WORD_W;            // 256
 
     // ---- stimulus -----------------------------------------------------------
     // Field placement: the command's narrow fields in the low window, the
-    // per-lane offsets above them, the 1,024-bit store payload as the TOP
-    // window, and the Avalon read word as a second window overlapping neither
-    // cone the other two feed.
+    // per-lane offsets above them, a line-sized pool as the TOP window with the
+    // 256-bit store payload beat taking its top slice, and the Avalon read word
+    // as a second window overlapping neither cone the other two feed.
     localparam int unsigned F_LADR = 0;
     localparam int unsigned F_SIZE = F_LADR + LADR_W;                 // 25
     localparam int unsigned F_CTAG = F_SIZE + 2;                      // 27
@@ -126,6 +139,7 @@ module synth_probe_l1_cluster (
 
     // ---- DUT ----------------------------------------------------------------
     logic                    cmd_stall;
+    logic                    cmd_dtake;
     logic                    cmd_done_q;
     logic                    cmd_retry_q;
     logic [1:0]              cmd_reason_q;
@@ -161,9 +175,10 @@ module synth_probe_l1_cluster (
         .cmd_signed_q      (stim_q[F_CTL+2]),
         .cmd_mask_q        (stim_q[F_MASK +: LANES]),
         .cmd_off_q         (stim_q[F_OFF +: OFFV_W]),
-        .cmd_data_q        (stim_q[STIM_W-1 -: PAYV_W]),
         .cmd_tag_q         (stim_q[F_CTAG +: CLIENT_TAG_W]),
+        .cmd_wbeat_q       (stim_q[STIM_W-1 -: WBEAT_W]),
         .cmd_stall         (cmd_stall),
+        .cmd_dtake         (cmd_dtake),
         .cmd_done_q        (cmd_done_q),
         .cmd_retry_q       (cmd_retry_q),
         .cmd_reason_q      (cmd_reason_q),
@@ -194,7 +209,7 @@ module synth_probe_l1_cluster (
     // Stage 1a: zero-logic capture of the combinational outputs.
     logic [CMD_CAP_W-1:0] cap_cmd_q;
     logic [AVL_W-1:0]     cap_wdata_q;
-    logic [1:0]           cap_bwd_q;
+    logic [2:0]           cap_bwd_q;
 
     // Stage 1b: partial folds over the registered outputs.
     logic [WB_PARTS-1:0] fold_wb_q;
@@ -219,7 +234,7 @@ module synth_probe_l1_cluster (
             cap_cmd_q   <= {avl_read, avl_write, avl_address, avl_burstcount,
                             avl_byteenable};
             cap_wdata_q <= avl_writedata;
-            cap_bwd_q   <= {cmd_stall, mem_rd_slot_staged};
+            cap_bwd_q   <= {cmd_stall, cmd_dtake, mem_rd_slot_staged};
             for (int unsigned k = 0; k < WB_PARTS; k++) begin
                 fold_wb_q[k] <= ^wb_data_q[k*PART_W +: PART_W];
             end

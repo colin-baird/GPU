@@ -89,6 +89,11 @@ constexpr int kLineWords = 32;
 constexpr int kLines = 256;                // direct-mapped sets
 constexpr int kOffW = 7;                   // $clog2(LINE_BYTES)
 constexpr int kOffWords = 7;               // ceil(32 * 7 / 32)
+// The store payload's beat bus: one eight-lane group per cycle, four of them
+// to a warp. Deliberately NOT the transport's `kBeats` — the two are equal at
+// the shipped shape and mean different things.
+constexpr int kBeatLanes = 8;              // BEAT_LANES
+constexpr int kPayBeats = kLanes / kBeatLanes;
 constexpr uint32_t kSetMask = kLines - 1;
 
 // The reference memory window: 256 KB = 2,048 lines = 8 aliases per set, which
@@ -321,13 +326,20 @@ public:
         client_pre();
         slave.drive();
         dut.eval();
+        // `cmd_dtake` is COMBINATIONAL backward, so the pin it steers resolves
+        // in the same cycle: drive it off the settled outputs and re-evaluate.
+        drive_wbeat();
+        dut.eval();
         observe();
+        const bool dtake_now = dut.cmd_dtake != 0;
         dut.clk = 1;
         dut.eval();
+        step_walk(dtake_now);
         slave.post_edge();
         dut.clk = 0;
         dut.eval();
         cycle_++;
+        drive_wbeat();
     }
 
     void run(int cycles) {
@@ -386,6 +398,12 @@ public:
     }
 
 private:
+    // The payload beat bus's producer state.
+    std::array<uint32_t, kLanes> pay_data_{};
+    std::array<uint32_t, kLanes> walk_data_{};
+    bool pay_valid_ = false;
+    int walk_beat_ = -1;
+
     // ---- the §5.3.3 client face -------------------------------------------
     // Runs before the cycle's eval, off registered outputs the previous edge
     // published: a resolved attempt is either re-presented (retry) or retired,
@@ -430,8 +448,48 @@ private:
         dut.cmd_signed_q = 0;
         dut.cmd_mask_q = 0;
         for (int i = 0; i < kOffWords; i++) dut.cmd_off_q[i] = 0;
-        for (int i = 0; i < kLineWords; i++) dut.cmd_data_q[i] = 0;
         dut.cmd_tag_q = 0;
+    }
+
+    // ---- the store payload's beat bus (§5.3.3) ------------------------------
+    // The client face carries ONE eight-lane group of store words, not all 32.
+    // Beat 0 stands with the presented command — and keeps standing past
+    // `cmd_valid_q`, since the producer holds every data field to the outcome —
+    // and the cache's `cmd_dtake` pulse starts the walk that puts beat p on the
+    // pin during dtake + p. The walk deliberately outlives the attempt, so it
+    // is held independently of what is being presented and its data is a COPY
+    // taken at the pulse: a walk must not follow a command the producer has
+    // since replaced.
+    void drive_wbeat() {
+        int b = walk_beat_;
+        if (dut.cmd_dtake != 0 && b < 0) {
+            b = 0;
+        }
+        for (int i = 0; i < kBeatLanes; i++) {
+            uint32_t word = 0xB0A70000u ^ static_cast<uint32_t>(i);
+            if (b >= 1) {
+                word = walk_data_[static_cast<size_t>(b * kBeatLanes + i)];
+            } else if (pay_valid_) {
+                word = pay_data_[static_cast<size_t>(i)];
+            }
+            dut.cmd_wbeat_q[i] = word;
+        }
+    }
+
+    void step_walk(bool dtake_now) {
+        if (dtake_now) {
+            L1_CHECK(walk_beat_ < 0,
+                     "cycle " << cycle_ << ": cmd_dtake pulsed inside an active "
+                     "payload walk — the producer's pointer would re-arm "
+                     "mid-stream");
+            walk_data_ = pay_data_;
+            walk_beat_ = 1;
+        } else if (walk_beat_ >= 1) {
+            walk_beat_++;
+            if (walk_beat_ >= kPayBeats) {
+                walk_beat_ = -1;
+            }
+        }
     }
 
     static void pack_off(uint32_t* words, int lane, uint8_t off) {
@@ -461,8 +519,9 @@ private:
         for (int i = 0; i < kOffWords; i++) dut.cmd_off_q[i] = 0;
         for (int l = 0; l < kLanes; l++) {
             pack_off(&dut.cmd_off_q[0], l, cur_.off[static_cast<size_t>(l)]);
-            dut.cmd_data_q[l] = cur_.data[static_cast<size_t>(l)];
         }
+        pay_data_ = cur_.data;
+        pay_valid_ = true;
         dut.cmd_tag_q = cur_.tag;
     }
 

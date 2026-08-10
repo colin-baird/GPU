@@ -316,6 +316,33 @@
 // The operand record itself is read ONLY by the select stage and by the grant
 // rule, both of which run combinationally before the edge that reloads it.
 //
+// ---------------------------------------------------------------------
+// THE PAYLOAD FILLS BY ROWS, AND THE WALK IS WHAT MAKES THAT FREE
+//
+// A store's payload does not arrive as a line. `cmd_payload_beat_q` carries ONE
+// eight-lane phase group per cycle, and an internal burst counter started at the
+// grant writes row p of the record at the edge ending cycle G+p — so the pin
+// carries row p during G+p and the record's phase-p slot is loaded from cycle
+// G+p+1 onward. The producer owns the schedule; nothing here handshakes.
+//
+// WHY THAT IS ALWAYS IN TIME. The select stage reads the LIVE PHASE's group,
+// phases run in ascending order, and every phase costs at least one beat
+// (§5.3's normative walk has no early exit), so phase p's first select cycle is
+// no earlier than G+1+p — exactly the cycle its row becomes readable, and later
+// whenever an earlier phase spans several quarters. The row-fill is therefore
+// just-in-time by construction rather than by a schedule this unit enforces,
+// which is why it needs no per-beat valid and no stall.
+//
+// A REGRANT NEVER OVERLAPS A FILL. The earliest legal regrant is the retiring
+// operation's cycle G+N, and N is at least BEATS, so the burst has retired its
+// last row before a successor's grant restarts it. The counter is one shift
+// register with no arbitration.
+//
+// GATHER AND FILL ROWS ARE WRITTEN TOO, and are meaningless: their pin is
+// don't-care by the input contract, so the record simply takes whatever stood
+// there. One uniform row-fill is worth more than an operation-dependent enable,
+// and nothing reads a non-SCATTER's payload.
+//
 // TIMING RELATIVE TO THE SIM. The walk is the SAME walk the timing model
 // charges — `l1_fixed_phase_beat_count` in sim/src/timing/coalescing_unit.cpp
 // computes this unit's N from the same lane mask and the same quarter bits, so
@@ -363,9 +390,11 @@
 //     writes its slots across k beats, each of its active lanes exactly once
 //     (its quarter is served exactly once), so the enable is the beat's serve
 //     mask and the slot's source is unchanged.
-//   - THE OPERAND RECORD — the 32 byte offsets, the 1,024-bit command payload,
-//     the lane mask, the row, the tag and the operation controls — latched once
-//     at grant. The payload is per-lane store words and NOTHING ELSE: it is a
+//   - THE OPERAND RECORD — the 32 byte offsets, the per-lane store words, the
+//     lane mask, the row, the tag and the operation controls. Everything but the
+//     store words is latched once at grant; the store words arrive one PHASE ROW
+//     per cycle over the BEATS cycles from the grant (THE PAYLOAD FILLS BY ROWS
+//     below). The payload is per-lane store words and NOTHING ELSE: it is a
 //     SCATTER's field, read by no other operation, since a fill's data comes
 //     off the skid and a gather's comes off the array.
 //   - THE SELECT STAGE and THE BEAT-GROUP RANK: one mux and one narrow register
@@ -527,8 +556,10 @@
 //     offset has bits 1:0 clear.
 //   - `cmd_row_q` is the direct-mapped set index of the line the operation
 //     addresses; residency and tag matching are the cache controller's.
-//   - `cmd_payload_q` carries per-lane store words for a SCATTER; it is ignored
-//     for a GATHER and for a FILL.
+//   - `cmd_payload_beat_q` carries a SCATTER's store words one eight-lane phase
+//     group at a time: BEAT p's group stands on the pin during cycle G+p, where
+//     G is the grant cycle. It is don't-care for a GATHER and for a FILL, and
+//     don't-care on every cycle outside a scatter's own BEATS-cycle window.
 //   - `cmd_compose_only_q` is meaningful for a SCATTER and ignored otherwise.
 //   - A FILL is presented only when the fill skid's head is the FIRST beat of
 //     the line being installed and that line's every beat is already staged
@@ -594,10 +625,12 @@ module l1_data_array #(
     // Per-lane byte offset within the line: high bits select the word, low
     // bits the byte inside it.
     input  logic [LANES*$clog2(LINE_WORDS*WORD_W/8)-1:0]     cmd_off_q,
-    // Command payload: per-lane store words, SCATTER only (word l is lane l's
-    // store word). Ignored by a GATHER, which reads the array, and by a FILL,
-    // whose data comes off the fill skid one beat at a time.
-    input  logic [LANES*WORD_W-1:0]                          cmd_payload_q,
+    // Command payload: one PHASE GROUP of per-lane store words, SCATTER only.
+    // Beat p — lanes p*BEAT_LANES .. +BEAT_LANES-1 — stands on this pin during
+    // cycle G+p, where G is the grant cycle; the record fills a row per cycle
+    // from it (THE PAYLOAD FILLS BY ROWS). Ignored by a GATHER, which reads the
+    // array, and by a FILL, whose data comes off the fill skid.
+    input  logic [BEAT_LANES*WORD_W-1:0]                     cmd_payload_beat_q,
     input  logic [TAG_W-1:0]                                 cmd_tag_q,
 
     // Fill beat in (REGISTERED forward: the fill skid's show-ahead head). Read
@@ -933,10 +966,11 @@ module l1_data_array #(
     end
 
     // ---- operand record ----------------------------------------------------
-    // Loaded once at grant; read by the SELECT stage and by the grant rule,
-    // both of which run before the edge that reloads it on an overlapping
-    // regrant. Nothing in either fabric stage reads it — see the header's
-    // early-regrant section.
+    // Everything but the payload is loaded once at grant; the payload fills a
+    // row per cycle from the beat pin (see below). Read by the SELECT stage and
+    // by the grant rule, both of which run before the edge that reloads them on
+    // an overlapping regrant. Nothing in either fabric stage reads the record —
+    // see the header's early-regrant section.
     logic [LANES*OFF_W-1:0]  off_q;
     logic [LANES*WORD_W-1:0] payload_q;
     logic [LANES-1:0]        mask_q;
@@ -952,7 +986,6 @@ module l1_data_array #(
     always_ff @(posedge clk) begin
         if (grant) begin
             off_q     <= cmd_off_q;
-            payload_q <= cmd_payload_q;
             mask_q    <= cmd_mask_q;
             row_q     <= cmd_row_q;
             tag_q     <= cmd_tag_q;
@@ -960,6 +993,38 @@ module l1_data_array #(
             size_q    <= cmd_size_q;
             sgn_q     <= cmd_signed_q;
             nowr_q    <= cmd_compose_only_q;
+        end
+    end
+
+    // ---- the payload row burst ----------------------------------------------
+    // One row per cycle off the pin, starting on the grant cycle itself (THE
+    // PAYLOAD FILLS BY ROWS in the header carries the just-in-time argument).
+    // `pay_row_q` names the row the NEXT cycle writes; the grant cycle's own row
+    // is row 0, taken combinationally so the burst needs no start state.
+    logic [BEATS-1:0] pay_row_q;
+    logic [BEATS-1:0] pay_row_wr;
+
+    assign pay_row_wr = grant ? BEAT0_OH : pay_row_q;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            pay_row_q <= '0;
+        end else begin
+            // The shift runs the one-hot off the top after the last row, and a
+            // regrant cannot land inside the burst (N >= BEATS), so the two arms
+            // never contend.
+            pay_row_q <= pay_row_wr << 1;
+        end
+    end
+
+    // no-reset: payload_q is read only through the select mux under
+    // sel_valid_q (reset), and each row is written before the earliest select
+    // cycle that can reach its phase.
+    always_ff @(posedge clk) begin
+        for (int unsigned p = 0; p < BEATS; p++) begin
+            if (pay_row_wr[p]) begin
+                payload_q[p*GRP_DATA_W +: GRP_DATA_W] <= cmd_payload_beat_q;
+            end
         end
     end
 

@@ -87,7 +87,7 @@
 // command and clears the slot regardless of outcome; producer-side retry lives
 // entirely in the coalescing unit". Here that is literal: THIS MODULE HOLDS NO
 // COMMAND IT MIGHT STILL HAVE TO RE-DECIDE. The wide fields (32 byte offsets,
-// 32 store words, the lane mask) are read straight out of the producer's slot
+// the lane mask) are read straight out of the producer's slot
 // on the cycles they are needed — the tag lookup at N, the MSHR's
 // `alloc_meta_q` at the allocate cycle, the ARRAY COMMAND RANK's load — and
 // `cmd_stall` (COMBINATIONAL backward) holds the slot's FIELDS stable for the
@@ -140,6 +140,33 @@
 // waiting is strictly cheaper, because a bounce costs a fresh three-cycle
 // lookup. `st_stall_q` publishes which resource is being waited on, one bit
 // per §5.3 stall reason, for the counters those reasons name.
+//
+// ---------------------------------------------------------------------
+// THE PAYLOAD DOES NOT CROSS THE RANK (§5.3.3, §5.3.1)
+//
+// A store's 32 lane words are the widest thing the §5.3 flows move, and this
+// module holds none of them. Every consumer takes them EIGHT LANES AT A TIME —
+// the array's select stage reads the operand record one phase group per beat in
+// ascending order, with at least one beat per phase and no early exit (§5.3's
+// normative walk) — so the payload travels as a BEAT BUS whose schedule is fixed
+// relative to the array grant, and the array command rank keeps offsets, mask,
+// row, tag and controls but no payload half at all.
+//
+//   IN from the client, on `cmd_wbeat_q`: beat 0 stands with the presented
+//   command, and `cmd_dtake` (this module's backward pulse, at the store's array
+//   grant or at its chained-miss allocate) starts the producer's walk, so beat p
+//   stands during dtake+p.
+//   THROUGH to the array, on `ar_payload_beat_q`: a 2:1 between that pin and the
+//   MSHR's payload column read, on the array's own grant-relative schedule —
+//   beat p during grant+p, which is exactly one row per cycle into the operand
+//   record and exactly one cycle ahead of the select stage that reads it.
+//   ASIDE into the MSHR, for a chained store secondary: the same four beats
+//   registered onto a narrow column write face over the four cycles after the
+//   allocate, replayed out of those columns at that entry's own drain.
+//
+// The body's THE PAYLOAD IS A BEAT BUS carries the capture rules; §5.3.1's
+// entry record splits along the same seam, into a control column and four
+// payload columns.
 //
 // ---------------------------------------------------------------------
 // THE LOOKUP PIPELINE, AND WHY ONE COMMAND IS IN FLIGHT
@@ -243,12 +270,22 @@
 // ONE MEMBER PER ITS OWN N CYCLES, matching the timing model's cadence, where
 // releasing at completion would cost a further N+1 cycles per member.
 //
-// It is safe because a GATHER's array read happens at its grant edge and a
-// SCATTER's writes are serialized behind it by the port itself — nothing a
-// drain still needs from the line survives past the grant. The same argument
-// carries the PIN CLEAR, which rides the release. Everything the release needs
-// — the index, the chain's last-member bit and the line address — is captured
-// into the rank at the LOAD, so the release re-reads nothing.
+// It is safe for a LOAD drain because a GATHER's array read happens at its
+// grant edge and nothing it still needs from the entry survives past the grant.
+// IT IS EQUALLY SAFE FOR A STORE DRAIN, whose store words are not in the rank
+// at all — they stream out of the MSHR's payload columns over grant..grant+3
+// (THE PAYLOAD DOES NOT CROSS THE RANK below), which outlives the release. The
+// read cannot collide with a reallocation's write because THE PAYLOAD PLANE IS
+// COLUMN-BANKED PER ENTRY and the two walks are offset: the replay reads column
+// t-GRANT during cycle t, while any reallocation of that same index allocates at
+// some cycle A and writes column t-A-1, so an equality would need A = GRANT-1 —
+// an allocate into an entry still valid at its own drain's grant, which the file
+// never offers. Even at the earliest possible release the write column strictly
+// trails the read column. THE PIN CLEAR RIDES THE RELEASE on the same argument:
+// the pin protects the LINE's residency for the drain's array access, which is
+// committed at the grant. Everything either path needs — the index, the chain's
+// last-member bit and the line address — is captured into the rank at the LOAD,
+// so nothing re-reads the file.
 //
 // THE CANDIDATE IS BLOCKED FOR THREE CYCLES after the rank takes it, because
 // `l1_mshr` keeps offering an entry until its release is visible and the
@@ -375,10 +412,12 @@
 //                            C+N+8 (C+10 / C+8..C+11 / C+12 at the floor).
 //   5. WRITTEN-AROUND STORE  identical to 4, with the array write suppressed:
 //                            the tap is the store's whole effect.
-//   6. CHAINED STORE MISS    accepted C+3 (the secondary allocation); drained
-//                            as a SCATTER at its chain turn — granted its
+//   6. CHAINED STORE MISS    accepted C+3 (the secondary allocation), its four
+//                            payload columns written C+4..C+7; drained as a
+//                            SCATTER at its chain turn — granted its
 //                            predecessor's N cycles after that predecessor's
-//                            grant, array updated by grant+N+2, record staged
+//                            grant, payload columns replayed grant..grant+3,
+//                            array updated by grant+N+2, record staged
 //                            grant+N+4, entry released grant+1.
 //
 // Sustained rates: one client command per 6 cycles when it consumes the port at
@@ -456,6 +495,13 @@
 //     `cmd_size_q`; inactive lanes are don't-care.
 //   - A command is re-presented after a `cmd_done_q` carrying `cmd_retry_q`,
 //     and retired otherwise.
+//   - `cmd_wbeat_q` carries the presented store's payload beat 0 until this
+//     module pulses `cmd_dtake`, and beat p during dtake+p for the BEATS cycles
+//     after it. The producer holds that schedule across the attempt's outcome —
+//     the walk outlives the retire by two cycles — and a bounced attempt, which
+//     takes no dtake, leaves beat 0 standing for the re-presentation.
+//   - `ms_pay_rd_data` is the addressed payload column of the entry named on
+//     `ms_pay_rd_idx`, combinationally, with no cycle of its own.
 module lsu_l1 #(
     // Lanes per warp (spec WARP_SIZE).
     parameter int unsigned LANES        = 32,
@@ -495,12 +541,21 @@ module lsu_l1 #(
     input  logic                                 cmd_signed_q,
     input  logic [LANES-1:0]                     cmd_mask_q,
     input  logic [LANES*$clog2(LINE_WORDS*WORD_W/8)-1:0] cmd_off_q,
-    input  logic [LANES*WORD_W-1:0]              cmd_data_q,
     input  logic [CLIENT_TAG_W-1:0]              cmd_tag_q,
+
+    // The store payload, one eight-lane beat group per cycle. Beat 0 stands
+    // while the command is presented; `cmd_dtake` starts the producer's walk, so
+    // beat p stands during cycle dtake+p (see THE PAYLOAD IS A BEAT BUS).
+    input  logic [BEAT_LANES*WORD_W-1:0]         cmd_wbeat_q,
 
     // COMBINATIONAL backward (producer = this module, consumer = the
     // coalescer; asserted = blocking, so the slot must be held).
     output logic                                 cmd_stall,
+
+    // COMBINATIONAL backward (producer = this module, consumer = the
+    // coalescer). One pulse on the cycle a presented STORE's payload starts
+    // being consumed — its array grant, or its chained-miss allocate.
+    output logic                                 cmd_dtake,
 
     // -----------------------------------------------------------------
     // Client face — attempt outcome out
@@ -558,8 +613,14 @@ module lsu_l1 #(
     output logic                                 ms_alloc_valid,
     output logic [ADDR_W-$clog2(LINE_BYTES)-1:0] ms_alloc_line_addr,
     output logic                                 ms_alloc_is_store,
+    // The CONTROL column only (§5.3.1's request record minus the store words).
     output logic [2+1+LANES+LANES*$clog2(LINE_WORDS*WORD_W/8)
-                  +LANES*WORD_W+CLIENT_TAG_W-1:0] ms_alloc_meta,
+                  +CLIENT_TAG_W-1:0]             ms_alloc_meta,
+    // The payload columns, one beat group per cycle over the four cycles after
+    // a chained STORE secondary's allocate. A load allocate never drives it.
+    output logic                                 ms_pay_wr_valid_q,
+    output logic [$clog2(LANES/BEAT_LANES)-1:0]  ms_pay_wr_beat_q,
+    output logic [BEAT_LANES*WORD_W-1:0]         ms_pay_wr_data_q,
     input  logic                                 ms_alloc_done_q,
     input  logic [$clog2(NUM_MSHRS)-1:0]         ms_alloc_idx_q,
     input  logic                                 ms_alloc_secondary_q,
@@ -573,14 +634,28 @@ module lsu_l1 #(
     input  logic                                 ms_erd_secondary_q,
     input  logic                                 ms_erd_chained_q,
     input  logic [2+1+LANES+LANES*$clog2(LINE_WORDS*WORD_W/8)
-                  +LANES*WORD_W+CLIENT_TAG_W-1:0] ms_erd_meta_q,
+                  +CLIENT_TAG_W-1:0]             ms_erd_meta_q,
     input  logic                                 ms_drain_valid_q,
     input  logic [$clog2(NUM_MSHRS)-1:0]         ms_drain_idx_q,
     input  logic [ADDR_W-$clog2(LINE_BYTES)-1:0] ms_drain_line_addr_q,
     input  logic                                 ms_drain_is_store_q,
     input  logic                                 ms_drain_last_q,
     input  logic [2+1+LANES+LANES*$clog2(LINE_WORDS*WORD_W/8)
-                  +LANES*WORD_W+CLIENT_TAG_W-1:0] ms_drain_meta_q,
+                  +CLIENT_TAG_W-1:0]             ms_drain_meta_q,
+    // The drained entry's payload columns, one beat group per cycle. THE WHOLE
+    // FACE IS NOT REGISTERED FORWARD — the second documented exception on this
+    // boundary, beside `ms_pay_rd_data` itself. The address pair is a
+    // COMBINATIONAL SELECT OF FLOPS, not a flop output (hence no `_q`): the
+    // index is the one the ARRAY COMMAND RANK captured at the drain's load, read
+    // live on the grant cycle and out of the payload register afterwards — never
+    // the always-published candidate, which can move to another chain
+    // mid-replay. `ms_pay_rd_data` is the asynchronous LUTRAM read
+    // `prim_ram_mlab` sells, captured in the array's record row the same cycle,
+    // adding no cycle and no stage. The captured window is the replay, not the
+    // cycle: outside it the address parks and nothing reads the data.
+    output logic [$clog2(NUM_MSHRS)-1:0]         ms_pay_rd_idx,
+    output logic [$clog2(LANES/BEAT_LANES)-1:0]  ms_pay_rd_beat,
+    input  logic [BEAT_LANES*WORD_W-1:0]         ms_pay_rd_data,
     input  logic [NUM_MSHRS-1:0]                 ms_fill_ready_q,
     input  logic [NUM_MSHRS-1:0]                 ms_active_q,
     input  logic                                 ms_alloc_full,
@@ -611,8 +686,13 @@ module lsu_l1 #(
     output logic [LANES-1:0]                     ar_mask_q,
     output logic [$clog2(LINES)-1:0]             ar_row_q,
     output logic [LANES*$clog2(LINE_WORDS*WORD_W/8)-1:0] ar_off_q,
-    output logic [LANES*WORD_W-1:0]              ar_payload_q,
     output logic [CLIENT_TAG_W-1:0]              ar_tag_q,
+    // The payload beat pin. Not a rank field: a 2:1 between the client's beat
+    // bus and the drained entry's payload column, steered by the source the
+    // GRANT captured, with beat p standing during grant+p (see THE PAYLOAD IS A
+    // BEAT BUS). Both sources are settled for the whole cycle, so the array's
+    // registered-command contract stands.
+    output logic [BEAT_LANES*WORD_W-1:0]         ar_payload_beat_q,
     input  logic                                 ar_out_valid_q,
     input  logic [1:0]                           ar_out_op_q,
     input  logic                                 ar_tap_valid_q,
@@ -671,13 +751,26 @@ module lsu_l1 #(
     // The opaque MSHR request record. The layout is THIS module's — §5.3.1's
     // *Simulator note* names the same set of fields and `l1_mshr` stores them
     // untouched. Offsets ascend from bit 0.
-    localparam int unsigned M_TAG  = 0;
-    localparam int unsigned M_PAY  = M_TAG  + CLIENT_TAG_W;
-    localparam int unsigned M_OFF  = M_PAY  + LANES*WORD_W;
-    localparam int unsigned M_MASK = M_OFF  + LANES*OFF_W;
-    localparam int unsigned M_SGN  = M_MASK + LANES;
-    localparam int unsigned M_SIZE = M_SGN  + 1;
-    localparam int unsigned META_W = M_SIZE + 2;
+    //
+    // The record is in TWO PIECES, because the two travel on different faces:
+    // the CONTROL column, written whole at the allocate and read whole at the
+    // drain's rank load, and the PAYLOAD columns, written and read one
+    // eight-lane beat group at a time. Only the control column is a field
+    // layout; a payload column is just a beat.
+    localparam int unsigned M_TAG      = 0;
+    localparam int unsigned M_OFF      = M_TAG  + CLIENT_TAG_W;
+    localparam int unsigned M_MASK     = M_OFF  + LANES*OFF_W;
+    localparam int unsigned M_SGN      = M_MASK + LANES;
+    localparam int unsigned M_SIZE     = M_SGN  + 1;
+    localparam int unsigned META_CTL_W = M_SIZE + 2;
+
+    // The payload beat pointer. One phase group of store words — BEAT_LANES *
+    // WORD_W bits, the quantity every consumer of a store's payload takes per
+    // cycle — is named by PCOL_W bits of column index.
+    localparam int unsigned PCOL_W     = $clog2(BEATS);
+    localparam logic [PCOL_W-1:0] PCOL_ONE  = {{(PCOL_W-1){1'b0}}, 1'b1};
+    localparam int unsigned BEATS_M1       = BEATS - 1;
+    localparam logic [PCOL_W-1:0] PCOL_LAST = BEATS_M1[PCOL_W-1:0];
 
     // `l1_data_array`'s operation encoding, restated (it is a localparam
     // there, and the package layer is a forest — a third home for a 2-bit
@@ -704,6 +797,11 @@ module lsu_l1 #(
     localparam int BAD_FILL_RUN   = (BEATS != LINE_BEATS) ? 1 : 0;
     localparam int BAD_MSHR_COUNT = ((1 << IDX_W) != NUM_MSHRS) ? 1 : 0;
     localparam int BAD_ID_WIDTH   = (MEM_ID_W < IDX_W + 1) ? 1 : 0;
+    // The payload beat pointer is a counter over the PHASE count, so the phases
+    // must number a power of two of at least two — the same clause the payload
+    // columns carry in `l1_mshr` and the beat walk carries in `lsu_coalescer`.
+    localparam int BAD_BEAT_COUNT = (((1 << PCOL_W) != BEATS)
+                                     || (BEATS < 2)) ? 1 : 0;
     generate
     if (BAD_LINES != 0) begin : g_lines_guard
         lsu_l1_lines_must_be_a_power_of_two u_static_assert ();
@@ -732,20 +830,23 @@ module lsu_l1 #(
     if (BAD_ID_WIDTH != 0) begin : g_id_width_guard
         lsu_l1_transport_id_must_be_wider_than_the_mshr_index u_static_assert ();
     end
+    if (BAD_BEAT_COUNT != 0) begin : g_beat_count_guard
+        lsu_l1_phase_count_must_be_a_power_of_two_of_at_least_two u_static_assert ();
+    end
     endgenerate
 
     // ---- the client slot, as pure slices ------------------------------------
     // Nothing here is stored. These are the producer's flop outputs, split the
     // way each sub-unit wants them (the split is the controller's job — every
     // sibling takes a set index, a tag or a line address, never an address).
-    logic [SET_W-1:0]  cmd_set;
-    logic [TAG_W-1:0]  cmd_tag_field;
-    logic [META_W-1:0] cmd_meta;
+    logic [SET_W-1:0]      cmd_set;
+    logic [TAG_W-1:0]      cmd_tag_field;
+    logic [META_CTL_W-1:0] cmd_meta;
 
     assign cmd_set       = cmd_line_addr_q[SET_W-1:0];
     assign cmd_tag_field = cmd_line_addr_q[LADR_W-1:SET_W];
     assign cmd_meta      = {cmd_size_q, cmd_signed_q, cmd_mask_q, cmd_off_q,
-                            cmd_data_q, cmd_tag_q};
+                            cmd_tag_q};
 
     // ---- the attempt rank ---------------------------------------------------
     // Four bits of disposition and one staleness flag. This is the ONLY state
@@ -967,14 +1068,19 @@ module lsu_l1 #(
     // from `ms_drain_meta_q`, the primary's replay from `ms_erd_meta_q`, and a
     // FILL needs none of them — its data comes off the skid, so its operand
     // fields are driven to zero rather than to a don't-care.
-    logic [META_W-1:0] drain_meta_sel;
+    //
+    // ONLY THE CONTROL COLUMN CROSSES THIS MUX. The store words never enter the
+    // rank at all; they reach the array a beat at a time on `ar_payload_beat_q`
+    // (see THE PAYLOAD IS A BEAT BUS), which is why a 275-bit select is the
+    // whole of it.
+    logic [META_CTL_W-1:0] drain_ctl_sel;
 
     always_comb begin
-        drain_meta_sel = '0;
+        drain_ctl_sel = '0;
         if (ld_pdrain) begin
-            drain_meta_sel = ms_erd_meta_q;
+            drain_ctl_sel = ms_erd_meta_q;
         end else if (ld_sdrain) begin
-            drain_meta_sel = ms_drain_meta_q;
+            drain_ctl_sel = ms_drain_meta_q;
         end
     end
 
@@ -985,7 +1091,6 @@ module lsu_l1 #(
     logic [LANES-1:0]        ld_mask;
     logic [SET_W-1:0]        ld_row;
     logic [LANES*OFF_W-1:0]  ld_off;
-    logic [LANES*WORD_W-1:0] ld_payload;
     logic [CLIENT_TAG_W-1:0] ld_tag;
     logic [1:0]              ld_src;
     logic [IDX_W-1:0]        ld_rel_idx;
@@ -1000,7 +1105,6 @@ module lsu_l1 #(
         ld_mask         = '0;
         ld_row          = '0;
         ld_off          = '0;
-        ld_payload      = '0;
         ld_tag          = '0;
         ld_src          = SRC_HIT;
         ld_rel_idx      = '0;
@@ -1018,12 +1122,11 @@ module lsu_l1 #(
                                                             : OP_GATHER;
             ld_line    = ld_pdrain ? ms_erd_line_addr_q : ms_drain_line_addr_q;
             ld_row     = ld_line[SET_W-1:0];
-            ld_size    = drain_meta_sel[M_SIZE +: 2];
-            ld_signed  = drain_meta_sel[M_SGN];
-            ld_mask    = drain_meta_sel[M_MASK +: LANES];
-            ld_off     = drain_meta_sel[M_OFF  +: LANES*OFF_W];
-            ld_payload = drain_meta_sel[M_PAY  +: LANES*WORD_W];
-            ld_tag     = drain_meta_sel[M_TAG  +: CLIENT_TAG_W];
+            ld_size    = drain_ctl_sel[M_SIZE +: 2];
+            ld_signed  = drain_ctl_sel[M_SGN];
+            ld_mask    = drain_ctl_sel[M_MASK +: LANES];
+            ld_off     = drain_ctl_sel[M_OFF  +: LANES*OFF_W];
+            ld_tag     = drain_ctl_sel[M_TAG  +: CLIENT_TAG_W];
             ld_src     = ld_pdrain ? SRC_PDRAIN : SRC_SDRAIN;
             ld_rel_idx = ld_pdrain ? fill_idx_q : ms_drain_idx_q;
             ld_last    = ld_pdrain ? !ms_erd_chained_q : ms_drain_last_q;
@@ -1035,7 +1138,6 @@ module lsu_l1 #(
             ld_signed       = cmd_signed_q;
             ld_mask         = cmd_mask_q;
             ld_off          = cmd_off_q;
-            ld_payload      = cmd_data_q;
             ld_tag          = cmd_tag_q;
             ld_src          = SRC_HIT;
             ld_line         = cmd_line_addr_q;
@@ -1070,6 +1172,171 @@ module lsu_l1 #(
     assign ms_alloc_line_addr = cmd_line_addr_q;
     assign ms_alloc_is_store  = cmd_is_store_q;
     assign ms_alloc_meta      = cmd_meta;
+
+    // ---- THE PAYLOAD IS A BEAT BUS -------------------------------------------
+    // A store's 32 lane words never exist as one bus anywhere in this module.
+    // They travel 8 lanes at a time, because every consumer takes them 8 lanes
+    // at a time: the array's select stage reads the operand record one PHASE
+    // GROUP per beat in ascending order (§5.3's normative walk), and the MSHR's
+    // payload columns are written and read at that same granularity.
+    //
+    // THREE CONSUMERS, ONE PRODUCER SCHEDULE. `cmd_dtake` marks the cycle a
+    // presented store's payload starts being consumed, and the coalescer then
+    // stands beat p on `cmd_wbeat_q` during dtake+p:
+    //   STORE HIT / WRITE-AROUND   dtake is the array GRANT, and the array's own
+    //     row burst takes beat p at the edge ending grant+p — exactly the pin's
+    //     schedule, with no handshake between them.
+    //   CHAINED STORE SECONDARY    dtake is the ALLOCATE, and the four beats are
+    //     registered onto the MSHR's payload write face over the four cycles
+    //     after it.
+    //   STORE-SECONDARY DRAIN      not a client attempt at all: the payload comes
+    //     back out of the MSHR's columns, addressed by the drain, on the same
+    //     grant-relative schedule the array expects.
+    //
+    // THE SOURCE AND THE INDEX ARE CAPTURED AT THE GRANT, NOT READ LIVE. The
+    // rank is reloadable on the grant cycle itself, so from grant+1 `ar_src_q`
+    // and `ar_rel_idx_q` describe the SUCCESSOR — a live read of either would
+    // switch the stream mid-payload. Both are therefore a 2:1 between the live
+    // rank and a register the grant loaded, which is the same shape the
+    // producer's own `dsel_q` takes for the same reason. THE 2:1 IS STEERED BY
+    // `pay_run_q`, NOT BY THE GRANT: both selects are equivalent to a
+    // grant-steered one over every cycle whose value is captured, because
+    // `pay_run_q` is 0 on every grant cycle (it is set at a grant, cleared at
+    // grant+BEATS-1, and the earliest regrant is grant+N with N >= BEATS) and 1
+    // on exactly grant+1 .. grant+BEATS-1, the rest of the capture window. The
+    // remaining cycles are idle ones nothing captures — the array takes the pin
+    // only on grant .. grant+BEATS-1, and the MSHR's payload read contract binds
+    // only inside that same window. Steering on the counter is what keeps the
+    // array's backward `cmd_stall`, which `ar_grant` carries, out of the payload
+    // read-address cone.
+    //
+    // THE COUNTER IS FREE OF ARBITRATION. Every grant restarts it and the
+    // array's earliest regrant is the retiring operation's cycle grant+N with
+    // N >= BEATS, so the walk always retires before the next grant reloads it —
+    // one counter serves all three scatter variants and stands at 0 on every
+    // grant cycle, which is what puts beat 0 on the pin combinationally.
+    localparam logic [1:0] PSRC_NONE   = 2'd0;
+    localparam logic [1:0] PSRC_CLIENT = 2'd1;
+    localparam logic [1:0] PSRC_DRAIN  = 2'd2;
+
+    logic [1:0]        pay_src_now;
+    logic [1:0]        pay_src_q;
+    logic [1:0]        pay_src;
+    logic [PCOL_W-1:0] pay_beat_q;
+    logic              pay_run_q;
+    logic [IDX_W-1:0]  pay_idx_q;
+
+    // A FILL and a GATHER have no payload, and a PRIMARY drain is always a load
+    // (§5.3), so PSRC_DRAIN can only be a secondary's — which is why the MSHR's
+    // entry-read port carries no payload columns at all.
+    always_comb begin
+        pay_src_now = PSRC_NONE;
+        if (ar_op_q == OP_SCATTER) begin
+            pay_src_now = (ar_src_q == SRC_HIT) ? PSRC_CLIENT : PSRC_DRAIN;
+        end
+    end
+
+    // Live rank while the burst is not running (the grant cycle is one of
+    // those), the grant-loaded register while it is — see THE 2:1 IS STEERED BY
+    // `pay_run_q` above for why that is the grant-steered select on every cycle
+    // that matters.
+    assign pay_src = pay_run_q ? pay_src_q : pay_src_now;
+
+    always_comb begin
+        case (pay_src)
+            PSRC_CLIENT: ar_payload_beat_q = cmd_wbeat_q;
+            PSRC_DRAIN:  ar_payload_beat_q = ms_pay_rd_data;
+            default:     ar_payload_beat_q = '0;
+        endcase
+    end
+
+    // Same steering, same equivalence, and here it is load-bearing for TIMING:
+    // the read address leaves the module into a LUTRAM, so keeping `ar_grant`
+    // (and with it the array's combinational `cmd_stall`) out of this cone is
+    // the point.
+    assign ms_pay_rd_idx  = pay_run_q ? pay_idx_q : ar_rel_idx_q;
+    assign ms_pay_rd_beat = pay_beat_q;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            pay_beat_q <= '0;
+            pay_run_q  <= 1'b0;
+            pay_src_q  <= PSRC_NONE;
+            pay_idx_q  <= '0;
+        end else begin
+            if (ar_grant) begin
+                pay_src_q  <= pay_src_now;
+                pay_idx_q  <= ar_rel_idx_q;
+                pay_beat_q <= PCOL_ONE;
+                pay_run_q  <= 1'b1;
+            end else if (pay_run_q) begin
+                if (pay_beat_q == PCOL_LAST) begin
+                    pay_beat_q <= '0;
+                    pay_run_q  <= 1'b0;
+                end else begin
+                    pay_beat_q <= pay_beat_q + PCOL_ONE;
+                end
+            end
+        end
+    end
+
+    // ---- the MSHR payload column burst ---------------------------------------
+    // A chained store secondary's four beats, captured off the client pin and
+    // presented to the MSHR one column per cycle. The MSHR addresses them with
+    // its own last-allocate index, so nothing here carries an entry index; the
+    // client cadence (no two allocates closer than five cycles) is what keeps a
+    // burst inside one allocate's window.
+    logic              mpay_start;
+    logic              mpay_run_q;
+    logic [PCOL_W-1:0] mpay_beat_q;
+    logic              mpay_cap;
+    logic [PCOL_W-1:0] mpay_cap_beat;
+
+    assign mpay_start    = ms_alloc_valid && cmd_is_store_q;
+    assign mpay_cap      = mpay_start || mpay_run_q;
+    assign mpay_cap_beat = mpay_start ? {PCOL_W{1'b0}} : mpay_beat_q;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            mpay_run_q  <= 1'b0;
+            mpay_beat_q <= '0;
+        end else if (mpay_start) begin
+            mpay_run_q  <= 1'b1;
+            mpay_beat_q <= PCOL_ONE;
+        end else if (mpay_run_q) begin
+            if (mpay_beat_q == PCOL_LAST) begin
+                mpay_run_q  <= 1'b0;
+                mpay_beat_q <= '0;
+            end else begin
+                mpay_beat_q <= mpay_beat_q + PCOL_ONE;
+            end
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            ms_pay_wr_valid_q <= 1'b0;
+        end else begin
+            ms_pay_wr_valid_q <= mpay_cap;
+        end
+    end
+
+    // no-reset: the write face's beat and data are read only while
+    // ms_pay_wr_valid_q (reset) is set, and both are loaded by every capture.
+    always_ff @(posedge clk) begin
+        if (mpay_cap) begin
+            ms_pay_wr_beat_q <= mpay_cap_beat;
+            ms_pay_wr_data_q <= cmd_wbeat_q;
+        end
+    end
+
+    // The producer's trigger. Exactly one pulse per store attempt that consumes
+    // its payload: a store hit or write-around at its array grant, a chained
+    // store miss at its allocate. The two are mutually exclusive per command —
+    // a chaining store miss never enters the rank, and a store that does never
+    // allocates — and a bounced attempt takes neither, which is what leaves
+    // beat 0 standing for its re-presentation.
+    assign cmd_dtake = (grant_hit && (ar_op_q == OP_SCATTER)) || mpay_start;
 
     // ---- the drain release and the pin clear --------------------------------
     // An entry is released one cycle after ITS drain's GRANT (the array latched
@@ -1321,7 +1588,6 @@ module lsu_l1 #(
             ar_mask_q         <= ld_mask;
             ar_row_q          <= ld_row;
             ar_off_q          <= ld_off;
-            ar_payload_q      <= ld_payload;
             ar_tag_q          <= ld_tag;
             ar_src_q          <= ld_src;
             ar_rel_idx_q      <= ld_rel_idx;
@@ -1411,6 +1677,14 @@ module lsu_l1 #(
     end
 
     // ---- the MSHR release and the candidate-lag suppression -----------------
+    // EVERY drain releases at grant+1, load and store alike. A store drain's
+    // payload columns are still being read out of the metadata plane through
+    // grant+3, and that outlives the release, but it cannot collide with a
+    // reallocation's column write: the plane is column-banked per entry, the
+    // replay reads column t-GRANT at cycle t, and a reallocating allocate at
+    // cycle A writes column t-A-1, so a same-{index, column} coincidence needs
+    // A = GRANT-1 — an allocate into an entry still valid at its own drain's
+    // grant. See THE DRAINS in the header.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             ms_rel_valid_q   <= 1'b0;

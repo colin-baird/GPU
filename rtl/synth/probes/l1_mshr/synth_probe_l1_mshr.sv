@@ -1,8 +1,9 @@
 // synth_probe_l1_mshr — standalone fit-assertion top for the L1 data cache's
 // MISS BOOKKEEPING at its default shape: `l1_mshr` (4 entries, a 25-bit line
-// address, 1,299-bit opaque request metadata, and NO data plane — the fetched
-// line never enters this unit) beside `l1_pin_file` (256 sets, one chain-pin
-// bit each, two query ports).
+// address, a COLUMNED metadata plane of one 275-bit control column and four
+// 256-bit store-word columns, and NO data plane — the fetched line never
+// enters this unit) beside `l1_pin_file` (256 sets, one chain-pin bit each,
+// two query ports).
 //
 // WHY THE TWO ARE ONE PROBE. They share no wire — both talk only to the cache
 // controller, which does not exist yet — so this is not a cluster node and no
@@ -15,9 +16,11 @@
 //
 // WHAT THIS PROBE EXISTS TO ANSWER. Two things.
 //
-//   1. THE STORAGE, as a rule-2 assertion. **M10K == 0** and DSP == 0.
-//      EVERYTHING here is deliberately fabric, and there are two independent
-//      inference candidates, either of which would be a rule-2 violation:
+//   1. THE STORAGE, as a rule-2 assertion in BOTH directions. **MLAB == 80**,
+//      **M10K == 0** and DSP == 0. The metadata plane is asked-for LUTRAM and
+//      everything else here is deliberately fabric, so the MLAB equality is an
+//      exact geometry check and any block is an inference class rule 2 exists
+//      to catch:
 //        - THE PIN LEDGER, `l1_pin_file`'s 256-bit chain-pin vector. It is
 //          flat packed with a whole-vector synchronous reset, and the reset is
 //          the argument for why inference is impossible (block RAM has no
@@ -26,28 +29,33 @@
 //          the ledger must clear in one cycle, and it must serve two
 //          single-bit writes and two queries in the same cycle, which no
 //          single-port block can do.
-//        - THE MSHR FILE, `l1_mshr`'s 4 x 1,299-bit records. 5,196 bits in a
-//          4-deep structure with one-hot AND-OR reads is a shallow-and-wide
-//          shape a fitter may try to pack into MLABs or a block; either would
-//          break the two reads plus one write per cycle the ports need.
-//      ANY non-zero block count is therefore a finding, and the two candidates
-//      are told apart by the register composition (below): a missing ~800
-//      points at the ledger, a missing ~5,000 at the file.
+//        - THE METADATA COLUMNS, `l1_mshr`'s `prim_ram_mlab` instances: the
+//          control column replicated once per independent reader (the
+//          entry-read port and the always-published drain candidate, since an
+//          MLAB is simple-dual-port only) at ceil(275/20) = 14 blocks each,
+//          plus four payload columns at ceil(256/20) = 13 each, all 4 deep.
+//          2 x 14 + 4 x 13 = 80. A shortfall is the P16 fragmentation class —
+//          the `ramstyle` request refused and the array back in flops, which
+//          shows as `registers` jumping by the same bits — and a displacement
+//          into blocks shows as a shortfall here AND a surplus on `m10k`.
 //
 //   2. THE TIMING, as a **gate**. `worst_setup_slack_ns >= 0` at the shared
-//      150 MHz constraint. Nothing here is deep: the widest cones are a 4:1
-//      one-hot AND-OR over 1,299 bits and a 256:1 read mux of two bits, both
-//      two or three logic levels by construction. If it cannot close 150 MHz
+//      150 MHz constraint. Nothing here is deep: the widest cones are LUTRAM
+//      read legs of a 4-deep array and a 256:1 read mux of two bits, both two
+//      or three logic levels by construction. If it cannot close 150 MHz
 //      STANDALONE that is a **finding to ESCALATE**, not a campaign to open —
 //      report the failing cone and the candidate remedies rather than
 //      iterating. In expected order, with what each would mean:
-//        (1) THE TWO METADATA READ PATHS — `l1_mshr`'s 4:1 one-hot AND-OR over
-//            1,299 bits into each of the entry-read and drain-candidate ranks.
-//            Wide but shallow, so a violation is fan-out on `erd_oh` /
-//            `drain_oh` and the remedy is replication (the `fifo_reg`
-//            `EN_REPL` precedent) at no schedule cost. These are the widest
-//            cones in the probe: nothing else here is more than a decoded
-//            single-bit write or a read mux.
+//        (1) THE THREE METADATA READ LEGS — the two control banks'
+//            asynchronous reads at a registered index, terminating in the
+//            entry-read and drain-candidate ranks, and the PAYLOAD COLUMN
+//            READ, which is a 4:1 one-hot select over the four columns'
+//            `rdata` leaving the unit UNREGISTERED on `pay_rd_data`. The
+//            payload leg is the new one and the only one whose terminus is
+//            outside this DUT, so this harness gives it a zero-logic capture
+//            flop; a violation on it is a LUTRAM-plus-select depth finding,
+//            and the remedy shape (registering the leg) is only admissible if
+//            a schedule-free form exists.
 //        (2) THE QUERY READ MUXES — two 256:1 selects of one bit each, the
 //            same shape P19 pre-registered as its own leading candidate and
 //            then measured comfortably inside the period (252 ALM, +1.176 ns
@@ -73,26 +81,38 @@
 //     decoders and its two query read muxes. Every one of those comes from a
 //     DIFFERENT window of the shift register, so no comparator collapses to a
 //     constant and no two decoders share a driver.
-//   - THE WIDE PAYLOAD IS NOT REPLICATED. `alloc_meta_q` (1,299 b) is driven
-//     from a second, wide shift register rather than by fanning one bit out,
-//     so the write fan-out the fitter sees is the real one. Replication would
-//     understate the register file's cost and hide any packing the fitter
-//     attempts.
+//   - THE WIDE WRITE DATA IS NOT REPLICATED. `alloc_meta_q` (275 b, the
+//     control column) and `pay_wr_data_q` (256 b, one store-word column) are
+//     driven from two DISJOINT windows of a second, wide shift register rather
+//     than by fanning one bit out, so each column's write fan-out is the real
+//     one and the two write ports share no driver.
+//   - THE TWO STIMULUS REGISTERS CARRY `dont_merge`. Both shift `din`, so
+//     `wide_q[k]` and `ctrl_q[k]` are the same function of the input and the
+//     fitter is free to collapse them into one launch node — placed for the
+//     wide register's data fan-out, which then owns the measured launch of
+//     every control cone. That is the P25 round-4 artifact exactly (a control
+//     tap merged into a data shifter cost that probe a spurious 15 ps miss),
+//     and composed reality keeps the launches separate, so suppressing the
+//     merge is what makes this probe faithful rather than what makes it pass.
 //   - THERE IS NO STALL STORM, and its absence is structural: neither unit has
 //     a stall or clock-enable port, so the CE-network artifact that cost P10
 //     its first pass cannot arise.
-//   - THE THREE COMBINATIONAL OUTPUTS GET ZERO-LOGIC CAPTURE FLOPS.
-//     `alloc_full`, `alloc_merge` and `alloc_tail_idx` each terminate in one
-//     register — their real consumer shape (the controller's stall term, its
-//     store-miss fork and its chain-growth verdict) — which keeps them
+//   - THE COMBINATIONAL OUTPUTS GET ZERO-LOGIC CAPTURE FLOPS. `alloc_full`,
+//     `alloc_merge` and `alloc_tail_idx` each terminate in one register —
+//     their real consumer shape (the controller's stall term, its store-miss
+//     fork and its chain-growth verdict) — which keeps them
 //     register-terminated for STA without hanging a fold tree off any of them.
 //     `alloc_merge` and `alloc_tail_idx` share the same-line comparator bank,
 //     so this is the path that measures it and its one-hot encode.
-//   - THE OUTPUT FOLD IS PIPELINED. The registered outputs are ~2,650 bits
-//     across the two units, so a single-stage XOR would BE the worst path (the
-//     P9 lesson). The fold is three partial groups — the two metadata ports,
-//     the narrow MSHR control, the pin control — and one combine, each in its
-//     own rank.
+//     `pay_rd_data` is captured the same way and for a stronger reason: it is
+//     the payload column read leaving the unit unregistered, and the
+//     controller latches it in the array's record row, so a 256-bit zero-logic
+//     capture is both the faithful consumer shape and the only way that leg is
+//     measured as a path instead of disappearing into a fold tree.
+//   - THE OUTPUT FOLD IS PIPELINED. A single-stage XOR would BE the worst path
+//     (the P9 lesson). The fold is four partial groups — the two control
+//     metadata ports, the captured payload column, the narrow MSHR control,
+//     the pin control — and two combines, each in its own rank.
 //
 // Synthesis-only: never simulated, never part of the SM. Probe assertions live
 // in expected.json, checked by ../common/parse_fit.py. Written to the
@@ -109,10 +129,13 @@ module synth_probe_l1_mshr (
     localparam int unsigned ADDR_W     = 32;
     localparam int unsigned LINE_BYTES = 128;
     localparam int unsigned MEM_ID_W   = 4;
-    localparam int unsigned META_W     = 1299;
+    localparam int unsigned META_CTL_W = 275;
+    localparam int unsigned PAY_BEAT_W = 256;
+    localparam int unsigned PAY_COLS   = 4;
     localparam int unsigned LINES      = 256;
 
     localparam int unsigned IDX_W  = $clog2(NUM_MSHRS);            // 2
+    localparam int unsigned PCOL_W = $clog2(PAY_COLS);             // 2
     localparam int unsigned OFF_W  = $clog2(LINE_BYTES);           // 7
     localparam int unsigned LADR_W = ADDR_W - OFF_W;               // 25
     localparam int unsigned SET_W  = $clog2(LINES);                // 8
@@ -120,8 +143,9 @@ module synth_probe_l1_mshr (
     localparam int unsigned BEAT_W = $clog2(LINE_BEATS);           // 2
 
     // ---- narrow stimulus ----------------------------------------------------
-    // Field placement inside the control shift register: one line address, two
-    // MSHR indices, one transport id, and four independent set indices.
+    // Field placement inside the control shift register: one line address, four
+    // MSHR indices, one transport id, two payload column indices, and four
+    // independent set indices.
     localparam int unsigned F_LADR    = 0;
     localparam int unsigned F_RELIDX  = F_LADR   + LADR_W;         // 25
     localparam int unsigned F_ERDIDX  = F_RELIDX + IDX_W;          // 27
@@ -131,14 +155,21 @@ module synth_probe_l1_mshr (
     localparam int unsigned F_SETB    = F_SETA   + SET_W;          // 43
     localparam int unsigned F_SETC    = F_SETB   + SET_W;          // 51
     localparam int unsigned F_SETD    = F_SETC   + SET_W;          // 59
-    localparam int unsigned CTRL_W    = F_SETD   + SET_W;          // 67
+    localparam int unsigned F_PWBT    = F_SETD   + SET_W;          // 67
+    localparam int unsigned F_PRIDX   = F_PWBT   + PCOL_W;         // 69
+    localparam int unsigned F_PRBT    = F_PRIDX  + IDX_W;          // 71
+    localparam int unsigned CTRL_W    = F_PRBT   + PCOL_W;         // 73
 
-    logic [CTRL_W-1:0] ctrl_q;
+    // dont_merge: `ctrl_q` and `wide_q` both shift `din`, so their equivalent
+    // bits are one function and the fitter may collapse them onto a launch node
+    // placed for the wide register's data fan-out — the P25 round-4 artifact.
+    (* dont_merge *) logic [CTRL_W-1:0] ctrl_q;
     logic              alloc_req_q;
     logic              alloc_store_q;
     logic              rel_req_q;
     logic              erd_req_q;
     logic              fill_req_q;
+    logic              pwr_req_q;
     logic              cset_req_q;
     logic              cclr_req_q;
     logic              luq_req_q;
@@ -152,6 +183,7 @@ module synth_probe_l1_mshr (
             rel_req_q     <= 1'b0;
             erd_req_q     <= 1'b0;
             fill_req_q    <= 1'b0;
+            pwr_req_q     <= 1'b0;
             cset_req_q    <= 1'b0;
             cclr_req_q    <= 1'b0;
             luq_req_q     <= 1'b0;
@@ -167,15 +199,24 @@ module synth_probe_l1_mshr (
             cclr_req_q    <= ctrl_q[23] ^ din;
             luq_req_q     <= ctrl_q[35] ^ din;
             flq_req_q     <= ctrl_q[39] ^ din;
+            // The payload column write enable, on its own tap: it is what
+            // decodes to the four columns' write ports, so it must assert
+            // independently of the allocate that fills the control column.
+            pwr_req_q     <= ctrl_q[27] ^ din;
         end
     end
 
     // ---- wide stimulus ------------------------------------------------------
-    // A separate wide shift register supplies the one wide payload from
-    // DISTINCT bits, so the metadata write fan-out is the real one.
-    localparam int unsigned WIDE_W = META_W;                        // 1299
+    // A separate wide shift register supplies the two wide write ports from
+    // DISJOINT windows, so each column's write fan-out is the real one and the
+    // control and payload writes share no driver.
+    localparam int unsigned W_META  = 0;
+    localparam int unsigned W_PAY   = W_META + META_CTL_W;          // 275
+    localparam int unsigned WIDE_W  = W_PAY  + PAY_BEAT_W;          // 531
 
-    logic [WIDE_W-1:0] wide_q;
+    // dont_merge: the pair of the attribute on `ctrl_q` — either register left
+    // mergeable lets the fitter re-create the shared launch node.
+    (* dont_merge *) logic [WIDE_W-1:0] wide_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -194,13 +235,14 @@ module synth_probe_l1_mshr (
     logic                erd_is_store_q;
     logic                erd_secondary_q;
     logic                erd_chained_q;
-    logic [META_W-1:0]   erd_meta_q;
+    logic [META_CTL_W-1:0] erd_meta_q;
     logic                drain_valid_q;
     logic [IDX_W-1:0]    drain_idx_q;
     logic [LADR_W-1:0]   drain_line_addr_q;
     logic                drain_is_store_q;
     logic                drain_last_q;
-    logic [META_W-1:0]   drain_meta_q;
+    logic [META_CTL_W-1:0] drain_meta_q;
+    logic [PAY_BEAT_W-1:0] pay_rd_data;
     logic [NUM_MSHRS-1:0] fill_ready_q;
     logic [NUM_MSHRS-1:0] active_q;
     logic                alloc_full;
@@ -216,14 +258,19 @@ module synth_probe_l1_mshr (
         .LINE_BYTES(LINE_BYTES),
         .MEM_ID_W  (MEM_ID_W),
         .LINE_BEATS(LINE_BEATS),
-        .META_W    (META_W)
+        .META_CTL_W(META_CTL_W),
+        .PAY_BEAT_W(PAY_BEAT_W),
+        .PAY_COLS  (PAY_COLS)
     ) u_mshr (
         .clk               (clk),
         .rst_n             (rst_n),
         .alloc_valid_q     (alloc_req_q),
         .alloc_line_addr_q (ctrl_q[F_LADR +: LADR_W]),
         .alloc_is_store_q  (alloc_store_q),
-        .alloc_meta_q      (wide_q[0 +: META_W]),
+        .alloc_meta_q      (wide_q[W_META +: META_CTL_W]),
+        .pay_wr_valid_q    (pwr_req_q),
+        .pay_wr_beat_q     (ctrl_q[F_PWBT +: PCOL_W]),
+        .pay_wr_data_q     (wide_q[W_PAY +: PAY_BEAT_W]),
         .alloc_done_q      (alloc_done_q),
         .alloc_idx_q       (alloc_idx_q),
         .alloc_secondary_q (alloc_secondary_q),
@@ -243,6 +290,9 @@ module synth_probe_l1_mshr (
         .drain_is_store_q  (drain_is_store_q),
         .drain_last_q      (drain_last_q),
         .drain_meta_q      (drain_meta_q),
+        .pay_rd_idx        (ctrl_q[F_PRIDX +: IDX_W]),
+        .pay_rd_beat       (ctrl_q[F_PRBT +: PCOL_W]),
+        .pay_rd_data       (pay_rd_data),
         .fill_ready_q      (fill_ready_q),
         .active_q          (active_q),
         .alloc_full        (alloc_full),
@@ -282,13 +332,13 @@ module synth_probe_l1_mshr (
     );
 
     // ---- output capture + fold ---------------------------------------------
-    // Stage 1: zero-logic capture of the combinational output, plus partial
-    // folds of the registered ports. The two 1,299-bit metadata ports fold
-    // through eight ~325-bit partials rather than one tree — a single fold's inputs are
+    // Stage 1: zero-logic capture of the combinational outputs, plus partial
+    // folds of the registered ports. The two control metadata ports fold
+    // through eight partials rather than one tree — a single fold's inputs are
     // flops the fitter has spread across the whole placement, so the wide form
     // is routing-bound (the P9 lesson, re-learned here at −0.078 ns: the DUT
     // closed and the monolithic meta fold carried every violating path).
-    localparam int unsigned MFOLD_SRC_W  = 2 * META_W;
+    localparam int unsigned MFOLD_SRC_W  = 2 * META_CTL_W;
     localparam int unsigned MFOLD_PARTS  = 8;
     localparam int unsigned MFOLD_PART_W = (MFOLD_SRC_W + MFOLD_PARTS - 1)
                                            / MFOLD_PARTS;
@@ -298,10 +348,17 @@ module synth_probe_l1_mshr (
     assign meta_fold_src = {{(MFOLD_PAD_W - MFOLD_SRC_W){1'b0}},
                             drain_meta_q, erd_meta_q};
 
+    // The captured payload column folds in its own partials for the same
+    // reason: 256 bits in one XOR would be the probe's worst path.
+    localparam int unsigned PFOLD_PARTS  = 4;
+    localparam int unsigned PFOLD_PART_W = PAY_BEAT_W / PFOLD_PARTS;  // 64
+
     logic full_cap_q;
     logic merge_cap_q;
     logic [IDX_W-1:0] tail_cap_q;
+    logic [PAY_BEAT_W-1:0] pay_cap_q;
     logic [MFOLD_PARTS-1:0] fold_meta_q;
+    logic [PFOLD_PARTS-1:0] fold_pay_q;
     logic fold_mshr_q;
     logic fold_pin_q;
 
@@ -317,7 +374,9 @@ module synth_probe_l1_mshr (
             full_cap_q  <= 1'b0;
             merge_cap_q <= 1'b0;
             tail_cap_q  <= '0;
+            pay_cap_q   <= '0;
             fold_meta_q <= '0;
+            fold_pay_q  <= '0;
             fold_mshr_q <= 1'b0;
             fold_pin_q  <= 1'b0;
             fold_a_q    <= 1'b0;
@@ -327,8 +386,12 @@ module synth_probe_l1_mshr (
             full_cap_q  <= alloc_full;
             merge_cap_q <= alloc_merge;
             tail_cap_q  <= alloc_tail_idx;
+            pay_cap_q   <= pay_rd_data;
             for (int unsigned k = 0; k < MFOLD_PARTS; k++) begin
                 fold_meta_q[k] <= ^meta_fold_src[k*MFOLD_PART_W +: MFOLD_PART_W];
+            end
+            for (int unsigned k = 0; k < PFOLD_PARTS; k++) begin
+                fold_pay_q[k] <= ^pay_cap_q[k*PFOLD_PART_W +: PFOLD_PART_W];
             end
             fold_mshr_q <= ^{alloc_done_q, alloc_idx_q, alloc_secondary_q,
                              erd_valid_q, erd_line_addr_q, erd_is_store_q,
@@ -339,7 +402,7 @@ module synth_probe_l1_mshr (
                              rd_req_valid_q, rd_req_addr_q, rd_req_id_q};
             fold_pin_q  <= ^{lu_pin_valid_q, lu_pinned_q,
                              fl_pin_valid_q, fl_pinned_q};
-            fold_a_q    <= ^fold_meta_q;
+            fold_a_q    <= (^fold_meta_q) ^ (^fold_pay_q);
             fold_b_q    <= fold_mshr_q ^ fold_pin_q ^ full_cap_q ^ merge_cap_q
                            ^ (^tail_cap_q);
             fold_q      <= fold_a_q ^ fold_b_q;

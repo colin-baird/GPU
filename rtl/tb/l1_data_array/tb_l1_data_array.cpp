@@ -52,7 +52,7 @@
 //   FILL    installs a line one beat at a time from the fill skid's head,
 //           which this harness models: it presents a head beat and advances it
 //           when the DUT asserts `fill_beat_taken`. A fill extracts nothing,
-//           taps nothing, and never reads `cmd_payload_q` — which is why every
+//           taps nothing, and never reads `cmd_payload_beat_q` — which is why every
 //           fill here drives that port with the bitwise complement of the line
 //           it is installing.
 //
@@ -144,7 +144,8 @@ constexpr int kLineBytes = kLineWords * 4;             // 128
 constexpr int kLines = 256;
 constexpr int kOffW = 7;                               // clog2(kLineBytes)
 constexpr int kOffWords = (kLanes * kOffW + 31) / 32;  // 7
-constexpr int kPayloadWords = kLanes;                  // 1024 b as 32 words
+constexpr int kPayloadWords = kLanes;                  // the record, 32 words
+constexpr int kWBeatWords = kBeatLanes;                // the beat pin's width
 
 constexpr uint8_t kOpGather = 0;
 constexpr uint8_t kOpScatter = 1;
@@ -253,9 +254,10 @@ struct Op {
     uint32_t mask = 0xFFFFFFFFu;
     uint32_t row = 0;
     std::array<uint32_t, kLanes> off{};             // byte offset in the line
-    // SCATTER: per-lane store words, driven onto cmd_payload_q. FILL: the line
+    // SCATTER: per-lane store words, driven onto the beat pin one eight-lane
+    // group per cycle from the grant. FILL: the line
     // being installed, driven onto the modelled skid one beat at a time while
-    // cmd_payload_q carries its complement.
+    // the beat pin carries its complement.
     std::array<uint32_t, kPayloadWords> payload{};
     uint16_t tag = 0;
 };
@@ -573,15 +575,17 @@ public:
         dut.cmd_row_q = 0;
         dut.cmd_tag_q = 0;
         for (int i = 0; i < kOffWords; i++) dut.cmd_off_q[i] = 0;
-        for (int i = 0; i < kPayloadWords; i++) dut.cmd_payload_q[i] = 0;
+        pending_valid_ = false;
+        drive_payload();
         drive_fill();
     }
 
     // Drives every command port from `op`, leaving cmd_valid_q asserted. Does
     // not advance the clock — callers decide whether the presentation is a
-    // grant (port free) or a refused probe. A FILL's cmd_payload_q carries the
-    // COMPLEMENT of the line it installs: the port is SCATTER-only, so a DUT
-    // that sourced an install from it would install a bitwise-inverted line.
+    // grant (port free) or a refused probe. A non-SCATTER's payload beats carry
+    // the COMPLEMENT of its line: the pin is SCATTER-only, so a DUT that
+    // sourced an install or a gather from it would produce bitwise-inverted
+    // data rather than quietly agreeing.
     void present_op(const Op& op) {
         dut.cmd_valid_q = 1;
         dut.cmd_op_q = op.op;
@@ -598,12 +602,16 @@ public:
         }
         for (int w = 0; w < kPayloadWords; w++) {
             const uint32_t word = op.payload[static_cast<size_t>(w)];
-            dut.cmd_payload_q[w] = (op.op == kOpFill) ? ~word : word;
+            pending_[static_cast<size_t>(w)] =
+                (op.op == kOpScatter) ? word : ~word;
         }
+        pending_valid_ = true;
+        drive_payload();
         drive_fill();
     }
 
     void present() {
+        drive_payload();
         drive_fill();
         dut.clk = 0;
         dut.eval();
@@ -614,9 +622,22 @@ public:
         // edge consumes the beat, so it is sampled BEFORE the edge and the
         // head advances only after it.
         const bool taken = fill_taken();
+        // THE PAYLOAD WALK. A grant restarts it, so beat 0 is the one standing
+        // on the pin at the grant itself and beat p stands during grant + p.
+        // The earliest legal regrant is grant + N with N >= BEATS, so a walk
+        // always retires before the next one arms it and the two arms below
+        // cannot contend — which is exactly the argument the record's row-fill
+        // rests on.
+        const bool granted = (dut.cmd_valid_q != 0) && (dut.cmd_stall == 0);
         dut.clk = 1;
         dut.eval();
         cycle++;
+        if (granted) {
+            walk_ = pending_;
+            pay_beat_ = 1;
+        } else if (pay_beat_ >= 1 && pay_beat_ < kBeats) {
+            pay_beat_++;
+        }
         if (taken) {
             L1_CHECK(!fill_q_.empty(),
                      "fill_beat_taken asserted with no fill beat staged: the "
@@ -708,6 +729,31 @@ public:
 
 private:
     std::deque<FillBeat> fill_q_;
+
+    // THE PAYLOAD IS A BEAT PIN, and the producer owns its schedule: beat p
+    // stands during cycle grant + p, and NOTHING outside a grant's own BEATS
+    // cycles is meaningful. So the harness stands the presented command's beat
+    // 0 while the command waits for its grant (the DUT captures row 0 on the
+    // grant cycle itself), walks beats 1 .. BEATS-1 behind the grant, and
+    // drives a POISON pattern on every other cycle — a DUT that sampled the pin
+    // outside the window would then write recognizable garbage into a record
+    // rather than picking up a stale but plausible value.
+    std::array<uint32_t, kPayloadWords> pending_{};
+    std::array<uint32_t, kPayloadWords> walk_{};
+    bool pending_valid_ = false;
+    int pay_beat_ = kBeats;
+
+    void drive_payload() {
+        for (int i = 0; i < kWBeatWords; i++) {
+            uint32_t word = 0xDEAD0000u ^ static_cast<uint32_t>(i);
+            if (pay_beat_ >= 1 && pay_beat_ < kBeats) {
+                word = walk_[static_cast<size_t>(pay_beat_ * kBeatLanes + i)];
+            } else if (pending_valid_) {
+                word = pending_[static_cast<size_t>(i)];
+            }
+            dut.cmd_payload_beat_q[i] = word;
+        }
+    }
 
     // The skid's show-ahead head. With nothing staged the port carries a
     // distinctive pattern, so a spurious pop installs something visibly wrong
@@ -1150,7 +1196,7 @@ TEST_CASE("L1DataArray: an untouched line reads back as the wrapper's "
 // FILL: install only, one beat per compose cycle, sourced from the skid
 // ===========================================================================
 TEST_CASE("L1DataArray: a fill installs the line one beat at a time from the "
-          "skid head, taps nothing, and never reads cmd_payload_q",
+          "skid head, taps nothing, and never reads cmd_payload_beat_q",
           "[rtl][l1_data_array][fill]") {
     Unit u;
     OpGen gen(0xF111u);
@@ -1169,7 +1215,7 @@ TEST_CASE("L1DataArray: a fill installs the line one beat at a time from the "
         run_and_check(u, op, label);
         // The install is only observable through the array: read it back. The
         // reference holds op.payload; the DUT was driven with its complement on
-        // cmd_payload_q, so a payload-sourced install fails here loudly.
+        // the payload beat pin, so a payload-sourced install fails here loudly.
         check_line(u, op.row, label + " readback");
     }
 

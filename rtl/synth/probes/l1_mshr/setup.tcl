@@ -1,8 +1,9 @@
 # Quartus project setup for the L1 miss/write-bookkeeping fit probe (P20 —
-# l1_mshr at 4 entries with 1,299-bit request metadata and 1,024-bit fill
-# buffers, beside l1_pin_file at 256 sets with a 6-bit per-set
-# outstanding-write count). Both units are deliberately all-fabric; the probe's
-# headline assertion is m10k == 0.
+# l1_mshr at 4 entries with a columned metadata plane (one 275-bit control
+# column, replicated per reader, and four 256-bit store-word columns) and no
+# data plane, beside l1_pin_file at 256 sets with one chain-pin bit each). The
+# metadata columns are the only asked-for storage; everything else is
+# deliberately fabric, so the headline assertions are mlab == 80 and m10k == 0.
 # Usage (on the worker, inside the job dir): quartus_sh -t setup.tcl
 # Sources are rsync'd flat into the job dir; the file set is hand-synced to
 # rtl/synth_probe_l1_mshr.f (packages first) until the generator lands.

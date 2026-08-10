@@ -1,7 +1,8 @@
 // synth_probe_lsu_l1 — standalone fit-assertion top for the L1 data cache
 // CONTROLLER at its shipped shape: `lsu_l1` with LANES 32, BEAT_LANES 8 (so
-// BEATS 4), 256 direct-mapped sets of 128 bytes, 4 MSHRs, and the 1,299-bit
-// request record it packs for them. The controller alone, with every sibling
+// BEATS 4), 256 direct-mapped sets of 128 bytes, 4 MSHRs, and the 275-bit
+// control record it packs for them (a store's words never enter the record —
+// they cross on a 256-bit beat bus). The controller alone, with every sibling
 // replaced by registered stimulus — the composed measurement is P23.
 //
 // WHAT THIS PROBE EXISTS TO ANSWER. Two things.
@@ -11,15 +12,15 @@
 //      module at all. TWO wide single-entry registers are at risk, both of the
 //      shallow-and-wide family that produced the P13 verdict-sidecar failure,
 //      and in each case the assertion is the check rather than the argument:
-//        - THE ARRAY COMMAND RANK, ~1,342 b under one load enable. A block
-//          here would break it outright, not merely cost budget:
-//          `l1_data_array`'s grant rule reads the rank combinationally on
-//          every cycle it holds.
+//        - THE ARRAY COMMAND RANK, ~318 b under one load enable now that the
+//          payload half is deleted. A block here would break it outright, not
+//          merely cost budget: `l1_data_array`'s grant rule reads the rank
+//          combinationally on every cycle it holds.
 //        - THE WRITE-THROUGH RECORD, 1,024 b of line data + 128 b of enables
 //          + a 32 b line-aligned address — the §5.3.2 record, merged in place
 //          per byte from the array's compose tap and read the same cycle by
 //          the transport's stall path.
-//      The register composition tells them apart: a loss of ~1,342 names the
+//      The register composition tells them apart: a loss of ~318 names the
 //      rank, ~1,185 the record.
 //
 //   2. THE TIMING, as a **gate** — `worst_setup_slack_ns >= 0` at the shared
@@ -30,22 +31,33 @@
 //      cones are re-registered for that shape, in the order they are expected
 //      to matter:
 //
-//        (a) THE RANK'S LOAD-ENABLE FAN-OUT — the new wide net, and the one
-//            thing the remedy created. One enable drives ~1,350 flops (the
-//            operand record, the row, the controls and the drain bookkeeping),
-//            and it is computed from `rank_free` (the array's `cmd_stall`, the
-//            only backward term in the cone) ANDed with the four-way priority.
-//            Three or four levels of logic into a very wide net: a fan-out and
+//        (a) THE RANK'S LOAD-ENABLE FAN-OUT — one enable driving the operand
+//            record, the row, the controls and the drain bookkeeping, computed
+//            from `rank_free` (the array's `cmd_stall`, the only backward term
+//            in the cone) ANDed with the four-way priority. A fan-out and
 //            routing shape, not a depth shape, so the remedy if it fires is
 //            enable replication in bands (the `fifo_reg` `EN_REPL` precedent),
 //            flop-neutral and schedule-invariant.
-//        (b) THE OPERAND MUX INTO THE RANK. `ld_off` / `ld_payload` / `ld_mask`
-//            are a 3-way select over 1,280 bits (the client slot,
+//        (b) THE OPERAND MUX INTO THE RANK. `ld_off` / `ld_mask` are a 3-way
+//            select over the CONTROL columns (the client slot,
 //            `ms_erd_meta_q`, `ms_drain_meta_q`) steered by the same priority.
-//            It is the widest cone by bit count, but it now TERMINATES in this
-//            unit's rank instead of crossing into `l1_data_array`'s command
-//            pins and its grant rule — which is precisely what the remedy was
-//            for. A decoded one-hot select is the remedy here too.
+//            It TERMINATES in this unit's rank instead of crossing into
+//            `l1_data_array`'s command pins and its grant rule. A decoded
+//            one-hot select is the remedy here too.
+//        (b') THE PAYLOAD BEAT PATH, the cone this shape creates and the
+//            widest thing left on the store side: `cmd_wbeat_q` (the
+//            coalescer's asynchronous LUTRAM read) and `ms_pay_rd_data` (the
+//            MSHR's, through its own 4:1 column select) meeting a 2:1 steered
+//            by the rank's op source and the scatter burst counter, then
+//            leaving on `ar_payload_beat_q` for the array's record row. Three
+//            LUTRAM-fed module boundaries with no flop of this unit's own in
+//            between, which is why this harness terminates that pin in a
+//            zero-logic capture: the leg must be MEASURED, not folded away.
+//        (b'') THE `cmd_dtake` BACKWARD CONE — the array's `cmd_stall` into
+//            `grant_hit` into this unit's dtake pulse and on to the
+//            coalescer's payload pointer enable. A narrow endpoint across
+//            three boundaries; here only the middle segment is in the DUT, and
+//            it is captured like every other combinational output.
 //        (c) THE VERDICT CONJUNCTION into the disposition rank — the tag hit,
 //            line-valid and pin bits ANDed with `ms_alloc_merge` (the MSHR's
 //            same-line comparator bank, OUTSIDE this DUT and an input pin
@@ -63,23 +75,34 @@
 //     shift register with ZERO logic between the flop and the DUT pin; the
 //     level inputs come off separate taps so the groups assert independently.
 //   - THE STIMULUS MUST BE DISTINCT BITS, and here that is load-bearing rather
-//     than hygienic: the whole unit under measurement is a MUX over three wide
-//     sources, so a shared or replicated source would collapse exactly the
-//     cone (a) the probe exists to price. Three independent wide registers
-//     therefore feed the three operand sources, and a fourth window inside the
-//     third feeds the compose tap (which reaches a different cone — the write
-//     record — so sharing a register with the client payload collapses
-//     nothing).
+//     than hygienic: the widest structures under measurement are MUXES over
+//     several wide sources, so a shared or replicated source would collapse
+//     exactly the cones (b) and (b') the probe exists to price. Three
+//     independent wide registers therefore feed the operand sources; the drain
+//     register carries the drain's PAYLOAD beat in a second window (control
+//     and payload of the same entry, and distinct from the client's beat,
+//     which is what keeps the payload 2:1 real); and the client register
+//     additionally carries the compose tap, which reaches a different cone —
+//     the write record — so sharing collapses nothing.
+//   - THE STIMULUS REGISTERS CARRY `dont_merge`. All four shift the same input
+//     at different delays, so their equivalent bits are one function and the
+//     fitter is free to collapse a control tap onto a launch node placed for a
+//     wide register's data fan-out. That is the P25 round-4 artifact exactly
+//     (it cost that probe a spurious 15 ps miss), and it would land on this
+//     probe's own gate: the `cmd_dtake` cone and the rank's load enable both
+//     launch from control taps. Composed reality keeps the launches separate,
+//     so suppressing the merge is what makes the probe faithful.
 //   - THE WIDE COMBINATIONAL OUTPUTS GET ZERO-LOGIC CAPTURE FLOPS.
-//     `ms_alloc_meta` and the narrow control/backward wires leave this unit
-//     combinationally and land in a sibling's flops in the real design, so
-//     they are captured that way here — the fold hangs off the CAPTURE, never
-//     off the path. The ARRAY COMMAND GROUP is deliberately NOT captured: it
-//     is the DUT's own registered rank, so folding it directly is what keeps
-//     the measured path the one that TERMINATES in the rank.
+//     `ms_alloc_meta`, `ar_payload_beat_q` and the narrow control/backward
+//     wires leave this unit combinationally and land in a sibling's flops in
+//     the real design, so they are captured that way here — the fold hangs off
+//     the CAPTURE, never off the path. The ARRAY COMMAND RANK and the MSHR
+//     PAYLOAD WRITE GROUP are deliberately NOT captured: they are the DUT's
+//     own registered outputs, so folding them directly is what keeps the
+//     measured path the one that TERMINATES in them.
 //   - THE OUTPUT FOLD IS PIPELINED, in two eight-partial groups plus one
-//     combine. The folded width is ~3.9 K bits and a single-stage XOR would BE
-//     the worst path (the P9 lesson, re-learned at P20).
+//     combine. A single-stage XOR would BE the worst path (the P9 lesson,
+//     re-learned at P20).
 //   - THERE IS NO STALL STORM to build: the three backward inputs
 //     (`tg_cmd_stall`, `ar_cmd_stall`, `mem_wr_req_stall`) are stimulus bits
 //     and toggle with everything else.
@@ -118,9 +141,10 @@ module synth_probe_lsu_l1 (
     localparam int unsigned LINE_W  = LINE_WORDS * WORD_W;           // 1024
     localparam int unsigned LBE_W   = LINE_W / 8;                    // 128
     localparam int unsigned OFFV_W  = LANES * OFF_W;                 // 224
-    localparam int unsigned PAYV_W  = LANES * WORD_W;                // 1024
-    localparam int unsigned META_W  = 2 + 1 + LANES + OFFV_W + PAYV_W
-                                      + CLIENT_TAG_W;                // 1299
+    localparam int unsigned WBEAT_W = BEAT_LANES * WORD_W;           // 256
+    localparam int unsigned PCOL_W  = $clog2(LANES / BEAT_LANES);    // 2
+    localparam int unsigned META_CTL_W = 2 + 1 + LANES + OFFV_W
+                                         + CLIENT_TAG_W;             // 275
 
     // ---- narrow stimulus ----------------------------------------------------
     // Field placement. Every address, index and tag comes from its OWN window
@@ -145,7 +169,10 @@ module synth_probe_lsu_l1 (
     localparam int unsigned F_ATIDX = F_OUOP  + 2;           // 196
     localparam int unsigned CTRL_W  = F_ATIDX + IDX_W;       // 198
 
-    logic [CTRL_W-1:0] ctrl_q;
+    // dont_merge: see the harness header. The four stimulus registers are
+    // delayed copies of one input, so without it the fitter may place a
+    // control tap's launch for a wide register's data fan-out.
+    (* dont_merge *) logic [CTRL_W-1:0] ctrl_q;
 
     // The level inputs, each off its own tap of the control register so the
     // groups assert independently of the fields they qualify.
@@ -246,21 +273,32 @@ module synth_probe_lsu_l1 (
     end
 
     // ---- wide stimulus ------------------------------------------------------
-    // THREE independent registers, because the DUT's widest structure is a
-    // three-source mux (see the header): the two MSHR metadata ports and the
-    // client payload must come from distinct bits or the select collapses.
-    // WIDE_C additionally carries the compose tap, which feeds the write-record
-    // accumulate rather than the mux, so it shares a register with the client
-    // payload without collapsing either.
-    localparam int unsigned WC_PAY  = 0;
-    localparam int unsigned WC_OFF  = WC_PAY + PAYV_W;      // 1024
-    localparam int unsigned WC_TAPD = WC_OFF + OFFV_W;      // 1248
-    localparam int unsigned WC_TAPB = WC_TAPD + LINE_W;     // 2272
-    localparam int unsigned WIDE_C_W = WC_TAPB + LBE_W;     // 2400
+    // THREE independent registers, because the DUT's widest structures are
+    // muxes over several wide sources (see the header): the two MSHR control
+    // columns and the client's operand fields must come from distinct bits or
+    // the operand select collapses, and the two payload beat sources must come
+    // from distinct bits or the payload 2:1 does.
+    //   WIDE_A: the entry-read control column.
+    //   WIDE_B: the drain control column, plus the drain's PAYLOAD beat — same
+    //           entry, second window, and distinct from the client's beat.
+    //   WIDE_C: the client's payload beat and offsets, plus the compose tap,
+    //           which feeds the write-record accumulate rather than either mux
+    //           and so shares this register without collapsing anything.
+    localparam int unsigned WB_META = 0;
+    localparam int unsigned WB_PAY  = WB_META + META_CTL_W;  // 275
+    localparam int unsigned WIDE_B_W = WB_PAY + WBEAT_W;     // 531
 
-    logic [META_W-1:0]   wide_a_q;
-    logic [META_W-1:0]   wide_b_q;
-    logic [WIDE_C_W-1:0] wide_c_q;
+    localparam int unsigned WC_WBT  = 0;
+    localparam int unsigned WC_OFF  = WC_WBT + WBEAT_W;      // 256
+    localparam int unsigned WC_TAPD = WC_OFF + OFFV_W;       // 480
+    localparam int unsigned WC_TAPB = WC_TAPD + LINE_W;      // 1504
+    localparam int unsigned WIDE_C_W = WC_TAPB + LBE_W;      // 1632
+
+    // dont_merge: the companions of the attribute on `ctrl_q` — any register
+    // left mergeable lets the fitter re-create the shared launch node.
+    (* dont_merge *) logic [META_CTL_W-1:0] wide_a_q;
+    (* dont_merge *) logic [WIDE_B_W-1:0]   wide_b_q;
+    (* dont_merge *) logic [WIDE_C_W-1:0]   wide_c_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -268,14 +306,15 @@ module synth_probe_lsu_l1 (
             wide_b_q <= '0;
             wide_c_q <= '0;
         end else begin
-            wide_a_q <= {wide_a_q[META_W-2:0],   din};
-            wide_b_q <= {wide_b_q[META_W-2:0],   ctrl_q[2]};
-            wide_c_q <= {wide_c_q[WIDE_C_W-2:0], ctrl_q[4]};
+            wide_a_q <= {wide_a_q[META_CTL_W-2:0], din};
+            wide_b_q <= {wide_b_q[WIDE_B_W-2:0],   ctrl_q[2]};
+            wide_c_q <= {wide_c_q[WIDE_C_W-2:0],   ctrl_q[4]};
         end
     end
 
     // ---- DUT ----------------------------------------------------------------
     logic                cmd_stall;
+    logic                cmd_dtake;
     logic                cmd_done_q;
     logic                cmd_retry_q;
     logic [1:0]          cmd_reason_q;
@@ -297,11 +336,16 @@ module synth_probe_lsu_l1 (
     logic                ms_alloc_valid;
     logic [LADR_W-1:0]   ms_alloc_line_addr;
     logic                ms_alloc_is_store;
-    logic [META_W-1:0]   ms_alloc_meta;
+    logic [META_CTL_W-1:0] ms_alloc_meta;
+    logic                ms_pay_wr_valid_q;
+    logic [PCOL_W-1:0]   ms_pay_wr_beat_q;
+    logic [WBEAT_W-1:0]  ms_pay_wr_data_q;
     logic                ms_rel_valid_q;
     logic [IDX_W-1:0]    ms_rel_idx_q;
     logic                ms_erd_req_valid;
     logic [IDX_W-1:0]    ms_erd_req_idx;
+    logic [IDX_W-1:0]    ms_pay_rd_idx;
+    logic [PCOL_W-1:0]   ms_pay_rd_beat;
     logic                ar_valid_q;
     logic [1:0]          ar_op_q;
     logic                ar_compose_only_q;
@@ -310,7 +354,7 @@ module synth_probe_lsu_l1 (
     logic [LANES-1:0]    ar_mask_q;
     logic [SET_W-1:0]    ar_row_q;
     logic [OFFV_W-1:0]   ar_off_q;
-    logic [PAYV_W-1:0]   ar_payload_q;
+    logic [WBEAT_W-1:0]  ar_payload_beat_q;
     logic [CLIENT_TAG_W-1:0] ar_tag_q;
     logic                mem_rd_resp_pop;
     logic                mem_wr_req_valid_q;
@@ -342,9 +386,10 @@ module synth_probe_lsu_l1 (
         .cmd_signed_q        (cmd_sg_q),
         .cmd_mask_q          (ctrl_q[F_MASK +: LANES]),
         .cmd_off_q           (wide_c_q[WC_OFF +: OFFV_W]),
-        .cmd_data_q          (wide_c_q[WC_PAY +: PAYV_W]),
         .cmd_tag_q           (ctrl_q[F_CTAG +: CLIENT_TAG_W]),
+        .cmd_wbeat_q         (wide_c_q[WC_WBT +: WBEAT_W]),
         .cmd_stall           (cmd_stall),
+        .cmd_dtake           (cmd_dtake),
         .cmd_done_q          (cmd_done_q),
         .cmd_retry_q         (cmd_retry_q),
         .cmd_reason_q        (cmd_reason_q),
@@ -376,6 +421,9 @@ module synth_probe_lsu_l1 (
         .ms_alloc_line_addr  (ms_alloc_line_addr),
         .ms_alloc_is_store   (ms_alloc_is_store),
         .ms_alloc_meta       (ms_alloc_meta),
+        .ms_pay_wr_valid_q   (ms_pay_wr_valid_q),
+        .ms_pay_wr_beat_q    (ms_pay_wr_beat_q),
+        .ms_pay_wr_data_q    (ms_pay_wr_data_q),
         .ms_alloc_done_q     (al_done_q),
         .ms_alloc_idx_q      (ctrl_q[F_AIDX +: IDX_W]),
         .ms_alloc_secondary_q(al_sec_q),
@@ -388,13 +436,16 @@ module synth_probe_lsu_l1 (
         .ms_erd_is_store_q   (erd_st_q),
         .ms_erd_secondary_q  (erd_sec_q),
         .ms_erd_chained_q    (erd_ch_q),
-        .ms_erd_meta_q       (wide_a_q),
+        .ms_erd_meta_q       (wide_a_q[0 +: META_CTL_W]),
         .ms_drain_valid_q    (dr_v_q),
         .ms_drain_idx_q      (ctrl_q[F_DIDX +: IDX_W]),
         .ms_drain_line_addr_q(ctrl_q[F_DLAD +: LADR_W]),
         .ms_drain_is_store_q (dr_st_q),
         .ms_drain_last_q     (dr_last_q),
-        .ms_drain_meta_q     (wide_b_q),
+        .ms_drain_meta_q     (wide_b_q[WB_META +: META_CTL_W]),
+        .ms_pay_rd_idx       (ms_pay_rd_idx),
+        .ms_pay_rd_beat      (ms_pay_rd_beat),
+        .ms_pay_rd_data      (wide_b_q[WB_PAY +: WBEAT_W]),
         .ms_fill_ready_q     (ctrl_q[F_FRDY +: NUM_MSHRS]),
         .ms_active_q         (ctrl_q[F_ACTV +: NUM_MSHRS]),
         .ms_alloc_full       (al_full_q),
@@ -408,8 +459,8 @@ module synth_probe_lsu_l1 (
         .ar_mask_q             (ar_mask_q),
         .ar_row_q              (ar_row_q),
         .ar_off_q              (ar_off_q),
-        .ar_payload_q          (ar_payload_q),
         .ar_tag_q              (ar_tag_q),
+        .ar_payload_beat_q     (ar_payload_beat_q),
         .ar_out_valid_q      (out_v_q),
         .ar_out_op_q         (ctrl_q[F_OUOP +: 2]),
         .ar_tap_valid_q      (tap_v_q),
@@ -435,25 +486,29 @@ module synth_probe_lsu_l1 (
 
     // ---- output capture + fold ---------------------------------------------
     // Stage 1a: zero-logic capture of everything that leaves the DUT
-    // COMBINATIONALLY — the MSHR allocate group (the widest of them, at
-    // `META_W`) and the narrow backward/valid wires. This is the real consumer
-    // shape: each lands in a sibling's flops. THE ARRAY COMMAND GROUP IS NOT
-    // HERE any more: it is the DUT's own registered rank, so it folds with the
-    // other registered outputs below and the probe measures the cone that
-    // TERMINATES in it rather than one that leaves through it.
+    // COMBINATIONALLY — the MSHR allocate control column, the PAYLOAD BEAT the
+    // array's record row latches, and the narrow backward/valid wires
+    // (`cmd_dtake` and the payload read index among them). This is the real
+    // consumer shape: each lands in a sibling's flops. THE ARRAY COMMAND RANK
+    // and THE MSHR PAYLOAD WRITE GROUP ARE NOT HERE: they are the DUT's own
+    // registered outputs, so they fold below and the probe measures the cones
+    // that TERMINATE in them rather than ones that leave through them.
     localparam int unsigned ARFOLD_SRC_W = 1 + 2 + 1 + 2 + 1 + LANES + SET_W
-                                           + OFFV_W + PAYV_W + CLIENT_TAG_W;
-    localparam int unsigned NBCAP_W = 1 + 1 + SET_W + TAG_W + 1 + SET_W + TAG_W
+                                           + OFFV_W + CLIENT_TAG_W;
+    localparam int unsigned MPFOLD_SRC_W = 1 + PCOL_W + WBEAT_W;
+    localparam int unsigned NBCAP_W = 1 + 1 + 1 + SET_W + TAG_W
+                                      + 1 + SET_W + TAG_W
                                       + 1 + SET_W + 1 + SET_W
-                                      + 1 + LADR_W + 1 + 1 + IDX_W + 1;
+                                      + 1 + LADR_W + 1 + 1 + IDX_W + IDX_W + 1;
 
-    logic [META_W-1:0]  cap_meta_q;
-    logic [NBCAP_W-1:0] cap_nb_q;
+    logic [META_CTL_W-1:0] cap_meta_q;
+    logic [WBEAT_W-1:0]    cap_pbeat_q;
+    logic [NBCAP_W-1:0]    cap_nb_q;
 
-    // Stage 1b: partial folds over the registered outputs (the write record and
-    // the array command rank).
+    // Stage 1b: partial folds over the registered outputs (the write record,
+    // the array command rank and the MSHR payload write group).
     localparam int unsigned WFOLD_SRC_W  = LINE_W + LBE_W + ADDR_W
-                                           + ARFOLD_SRC_W;
+                                           + ARFOLD_SRC_W + MPFOLD_SRC_W;
     localparam int unsigned WFOLD_PARTS  = 8;
     localparam int unsigned WFOLD_PART_W = (WFOLD_SRC_W + WFOLD_PARTS - 1)
                                            / WFOLD_PARTS;
@@ -463,14 +518,15 @@ module synth_probe_lsu_l1 (
     assign wfold_src = {{(WFOLD_PAD_W - WFOLD_SRC_W){1'b0}},
                         ar_valid_q, ar_op_q, ar_compose_only_q, ar_size_q,
                         ar_signed_q, ar_mask_q, ar_row_q, ar_off_q,
-                        ar_payload_q, ar_tag_q,
+                        ar_tag_q,
+                        ms_pay_wr_valid_q, ms_pay_wr_beat_q, ms_pay_wr_data_q,
                         mem_wr_req_addr_q, mem_wr_req_be_q, mem_wr_req_data_q};
 
     logic [WFOLD_PARTS-1:0] fold_wr_q;
     logic                   fold_narrow_q;
 
     // Stage 2: partial folds over the captures.
-    localparam int unsigned CFOLD_SRC_W  = META_W + NBCAP_W;
+    localparam int unsigned CFOLD_SRC_W  = META_CTL_W + WBEAT_W + NBCAP_W;
     localparam int unsigned CFOLD_PARTS  = 8;
     localparam int unsigned CFOLD_PART_W = (CFOLD_SRC_W + CFOLD_PARTS - 1)
                                            / CFOLD_PARTS;
@@ -478,7 +534,7 @@ module synth_probe_lsu_l1 (
 
     logic [CFOLD_PAD_W-1:0] cfold_src;
     assign cfold_src = {{(CFOLD_PAD_W - CFOLD_SRC_W){1'b0}},
-                        cap_nb_q, cap_meta_q};
+                        cap_nb_q, cap_pbeat_q, cap_meta_q};
 
     logic [CFOLD_PARTS-1:0] fold_cap_q;
 
@@ -490,6 +546,7 @@ module synth_probe_lsu_l1 (
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             cap_meta_q    <= '0;
+            cap_pbeat_q   <= '0;
             cap_nb_q      <= '0;
             fold_wr_q     <= '0;
             fold_narrow_q <= 1'b0;
@@ -498,13 +555,16 @@ module synth_probe_lsu_l1 (
             fold_b_q      <= 1'b0;
             fold_q        <= 1'b0;
         end else begin
-            cap_meta_q <= ms_alloc_meta;
-            cap_nb_q   <= {cmd_stall, tg_cmd_valid, tg_cmd_set, tg_cmd_tag,
+            cap_meta_q  <= ms_alloc_meta;
+            cap_pbeat_q <= ar_payload_beat_q;
+            cap_nb_q   <= {cmd_stall, cmd_dtake,
+                           tg_cmd_valid, tg_cmd_set, tg_cmd_tag,
                            tg_ins_valid, tg_ins_set, tg_ins_tag,
                            pin_lu_q_valid, pin_lu_q_set,
                            pin_fl_q_valid, pin_fl_q_set,
                            ms_alloc_valid, ms_alloc_line_addr,
                            ms_alloc_is_store, ms_erd_req_valid, ms_erd_req_idx,
+                           ms_pay_rd_idx,
                            mem_rd_resp_pop};
             for (int unsigned k = 0; k < WFOLD_PARTS; k++) begin
                 fold_wr_q[k] <= ^wfold_src[k*WFOLD_PART_W +: WFOLD_PART_W];
@@ -513,6 +573,7 @@ module synth_probe_lsu_l1 (
                                gb_valid_q, pin_set_valid_q, pin_set_set_q,
                                pin_clr_valid_q, pin_clr_set_q,
                                ms_rel_valid_q, ms_rel_idx_q,
+                               ms_pay_rd_beat,
                                mem_wr_req_valid_q, st_idle_q, st_stall_q};
             for (int unsigned k = 0; k < CFOLD_PARTS; k++) begin
                 fold_cap_q[k] <= ^cfold_src[k*CFOLD_PART_W +: CFOLD_PART_W];
