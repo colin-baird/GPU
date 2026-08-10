@@ -375,3 +375,37 @@ generation; SMEM ops share the same AGU and move with it). New env seed
 4. The ~2.5% flagship headroom at 1–2 cycles is a real (if modest) lever: a warp-wide or
    16-lane AGEN would buy it, at the cost of a wider adder bank in `lsu_agen` (current
    RTL is the 8-lane two-stage walk, occupancy BEATS+1).
+
+### Fine sweep: every blocking-cycle value 4–8 (n = 8, 7, 6, 5, 4)
+
+| bench | 5 cyc | 6 cyc | 7 cyc | 8 cyc |
+|---|---|---|---|---|
+| `gpt2_prefill_cc` | −1.9% | +1.2% | +8.5% | +13.1% |
+| `gpt2_decode_gen_cc` | −1.1% | +0.2% | +7.4% | +12.8% |
+| `gpt2_decode_batch_cc` | −1.2% | +0.4% | +7.8% | +12.8% |
+| `gemv_cc` | +19.2% | +40.1% | +60.5% | +83.1% |
+| `fused_linear_activation_cc` | +14.3% | +34.3% | +50.1% | +74.1% |
+| `softmax_cc` / `rmsnorm_cc` | **−10.6 / −11.2%** | +0.1 / +1.8% | +25.8 / +29.5% | +38.9 / +43.1% |
+| `layernorm_full_cc` / `softmax_causal_cc` | −2.5 / −2.9% | +2.2 / −0.3% | +8.5 / +10.7% | +14.8 / +15.5% |
+| `embedding_gather_cc` | −0.3% | +0.4% | −0.7% | −0.7% |
+
+Two findings the coarse {1,2,4,8,16} sweep hid:
+
+1. **The flagship knee is between 6 and 7 cycles, not at 4.** Through 6 blocking cycles
+   the flagships hold within ±1.2% of baseline; the cost only materializes at 7 (+7–8%)
+   and 8 (+13%). At the whole-model level there are ~2 cycles of free per-request
+   blocking margin above the current cadence.
+2. **A 5-cycle cadence is faster than 4 on several kernels — a resonance effect.**
+   `softmax_cc` −10.6% and `rmsnorm_cc` −11.2% at 5 cycles (essentially their 1-cycle
+   values), prefill −1.9%, `layernorm_full` −2.5%. At 4 cycles the AGEN cadence sits in
+   lockstep with the 4-beat line port (and the AGEN⇄port alignment the config comment
+   calls deliberate), and on these kernels the lockstep is destructive — warps arrive at
+   the port in phase and collide systematically; +1 cycle de-synchronizes them.
+   `matmul` (.S) shows the mirror image (7 cyc +4.3% but 8 cyc +1.8%). The
+   genuinely bandwidth-bound kernels (`gemv`, `fused_linear_activation`) are monotone
+   ~linear (+14–19% per added cycle) with no resonance.
+
+Implication for the banking work: even a banked scheme that pushed the TYPICAL request
+to 5–6 blocking cycles would cost the flagships ≤ ~1% (though gemv-class kernels pay
+double digits per cycle); and cadence-alignment between AGEN and the port is a live
+second-order effect worth checking in any future front-end/port retiming.
