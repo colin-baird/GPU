@@ -183,6 +183,15 @@ struct Stats {
     uint64_t total_loads_completed = 0;
     uint64_t gather_buffer_stall_cycles = 0;
     uint64_t gather_buffer_port_conflict_cycles = 0;
+    // Idealized global load/store path (SimConfig::ideal_ldst_latency_cycles;
+    // zero on any run using the real memory system). ideal_ldst_ops counts
+    // warp memory ops the black box retired; ideal_ldst_latency_total sums
+    // their achieved agen-entry-to-result latency, which is the configured
+    // latency plus whatever the per-warp outstanding-load limit and the
+    // single gather-buffer deposit port added. Their quotient is what the
+    // sweep actually delivered, as opposed to what it requested.
+    uint64_t ideal_ldst_ops = 0;
+    uint64_t ideal_ldst_latency_total = 0;
     // Completed loads whose destination register is x0. The load executed in
     // full (claimed a gather buffer, accessed the cache/memory, and assembled
     // every active lane, §2.6), but writing x0 is a nop, so the completed

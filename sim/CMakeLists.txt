@@ -35,6 +35,7 @@ add_library(gpu_sim_lib
     src/timing/mshr.cpp
     src/timing/cache.cpp
     src/timing/coalescing_unit.cpp
+    src/timing/ideal_ldst_path.cpp
     src/timing/load_gather_buffer.cpp
     src/timing/memory_boundary_trace.cpp
     src/timing/memory_interface.cpp

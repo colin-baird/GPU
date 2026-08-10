@@ -99,6 +99,35 @@ uint32_t num_ldst_units_env_default() {
     return static_cast<uint32_t>(parsed);
 }
 
+uint32_t ideal_ldst_latency_env_default() {
+    // Environment seed for SimConfig::ideal_ldst_latency_cycles. Unset,
+    // unparsable, or above the sanity rail => 0, which leaves the real
+    // memory system (coalescer + L1 + MSHRs + backend) in place. The rail is
+    // a typo guard, not an architectural bound -- the knob models a black box.
+    const char* value = std::getenv("GPU_SIM_IDEAL_LDST_LATENCY");
+    if (value == nullptr || value[0] == '\0') return 0;
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(value, &end, 10);
+    if (end == value || *end != '\0' || parsed > 4096) {
+        return 0;
+    }
+    return static_cast<uint32_t>(parsed);
+}
+
+uint32_t ideal_ldst_interval_env_default() {
+    // Environment seed for SimConfig::ideal_ldst_interval_cycles. Unset,
+    // unparsable, or out of range => 6 cycles between accepted warp memory
+    // ops. Only consulted when ideal_ldst_latency_cycles is non-zero.
+    const char* value = std::getenv("GPU_SIM_IDEAL_LDST_INTERVAL");
+    if (value == nullptr || value[0] == '\0') return 6;
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(value, &end, 10);
+    if (end == value || *end != '\0' || parsed == 0 || parsed > 4096) {
+        return 6;
+    }
+    return static_cast<uint32_t>(parsed);
+}
+
 std::string l1_bank_packing_env_default() {
     // Environment seed for SimConfig::l1_bank_packing. Unset or
     // unrecognized => "phased" (the architectural fixed-lane-phase walk with
@@ -144,6 +173,9 @@ void SimConfig::validate() const {
     }
     if (addr_gen_fifo_depth < 1) {
         throw std::invalid_argument("addr_gen_fifo_depth must be >= 1");
+    }
+    if (ideal_ldst_interval_cycles < 1) {
+        throw std::invalid_argument("ideal_ldst_interval_cycles must be >= 1");
     }
     if (!is_power_of_two(l1_cache_size_bytes) || l1_cache_size_bytes < cache_line_size_bytes) {
         throw std::invalid_argument("l1_cache_size_bytes must be a power of 2 >= cache_line_size_bytes");
@@ -410,6 +442,8 @@ SimConfig SimConfig::from_json(const std::string& path) {
         else if (key == "num_sfu_lanes") config.num_sfu_lanes = num;
         else if (key == "num_ldst_units") config.num_ldst_units = num;
         else if (key == "addr_gen_fifo_depth") config.addr_gen_fifo_depth = num;
+        else if (key == "ideal_ldst_latency_cycles") config.ideal_ldst_latency_cycles = num;
+        else if (key == "ideal_ldst_interval_cycles") config.ideal_ldst_interval_cycles = num;
         else if (key == "l1_cache_size_bytes") config.l1_cache_size_bytes = num;
         else if (key == "cache_line_size_bytes") config.cache_line_size_bytes = num;
         else if (key == "num_mshrs") config.num_mshrs = num;
@@ -511,6 +545,8 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
             {"num_sfu_lanes", &num_sfu_lanes},
             {"num_ldst_units", &num_ldst_units},
             {"addr_gen_fifo_depth", &addr_gen_fifo_depth},
+            {"ideal_ldst_latency_cycles", &ideal_ldst_latency_cycles},
+            {"ideal_ldst_interval_cycles", &ideal_ldst_interval_cycles},
             {"l1_cache_size_bytes", &l1_cache_size_bytes},
             {"num_mshrs", &num_mshrs},
             {"write_buffer_depth", &write_buffer_depth},

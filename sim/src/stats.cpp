@@ -201,6 +201,12 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     }
     out << "Gather buffer stall:       " << gather_buffer_stall_cycles << "\n";
     out << "Gather buffer port conf.:  " << gather_buffer_port_conflict_cycles << "\n";
+    if (ideal_ldst_ops > 0) {
+        out << "Ideal LSU achieved lat.:   "
+            << static_cast<double>(ideal_ldst_latency_total) /
+                   static_cast<double>(ideal_ldst_ops)
+            << " cycles (" << ideal_ldst_ops << " ops)\n";
+    }
     out << "Loads dropped (x0 dest):   " << loads_dropped_x0 << "\n";
     out << "MSHR merged loads:         " << mshr_merged_loads << "\n";
     out << "MSHR merged stores:        " << mshr_merged_stores << "\n";
@@ -452,6 +458,8 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     out << "  \"total_loads_completed\": " << total_loads_completed << ",\n";
     out << "  \"gather_buffer_stall_cycles\": " << gather_buffer_stall_cycles << ",\n";
     out << "  \"gather_buffer_port_conflict_cycles\": " << gather_buffer_port_conflict_cycles << ",\n";
+    out << "  \"ideal_ldst_ops\": " << ideal_ldst_ops << ",\n";
+    out << "  \"ideal_ldst_latency_total\": " << ideal_ldst_latency_total << ",\n";
     out << "  \"loads_dropped_x0\": " << loads_dropped_x0 << ",\n";
     out << "  \"mshr_merged_loads\": " << mshr_merged_loads << ",\n";
     out << "  \"mshr_merged_stores\": " << mshr_merged_stores << ",\n";

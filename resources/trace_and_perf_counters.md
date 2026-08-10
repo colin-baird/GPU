@@ -1086,7 +1086,9 @@ Same unset-environment convention.
 | `external_memory_reads` / `external_memory_writes` | Requests submitted to the external memory interface. |
 | `external_read_latency_total` / `external_read_latency_count` | Sum and count of submit→response cycles for completed external reads. Both backends populate these (FixedLatencyMemory adds `latency_` per completion; DRAMSim3Memory measures actual fabric-clock delta). The text report emits the derived average; used to calibrate the fixed-backend default against the DRAMSim3 backend. |
 | `total_load_latency` / `total_loads_completed` | Used to derive average load latency (`total_load_latency / total_loads_completed`), emitted in the text report. |
-| `gather_buffer_stall_cycles` | Cycles the coalescer stalled because the target warp's gather buffer was busy. |
+| `gather_buffer_stall_cycles` | Cycles the coalescer stalled because the target warp's gather buffer was busy. Under the idealized load/store path (`SimConfig::ideal_ldst_latency_cycles`) it counts that stage's equivalent stall instead. |
+| `ideal_ldst_ops` | Warp memory ops retired by the idealized load/store path. Always 0 on a run using the real memory system. |
+| `ideal_ldst_latency_total` | Sum of those ops' *achieved* agen-entry-to-result latency. The quotient with `ideal_ldst_ops` (printed as `Ideal LSU achieved lat.`) is what the sweep delivered, which is the configured latency plus whatever the one-outstanding-load-per-warp limit and the single gather-buffer deposit port added. |
 | `gather_buffer_port_conflict_cycles` | Cycles a HIT lost the gather-buffer write port to a same-cycle FILL. |
 | `loads_dropped_x0` | Completed loads whose destination is `x0`. The load executed in full (claimed a gather buffer, accessed cache/memory, assembled every active lane, spec §2.6), but writing `x0` is a nop, so the completed buffer is dropped without occupying a writeback-port cycle (never presented to the writeback arbiter). One per dropped load. |
 | `mshr_merged_loads` / `mshr_merged_stores` | Secondary-MSHR allocations (same-line merges). |

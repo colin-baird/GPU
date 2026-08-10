@@ -15,6 +15,14 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### Idealized global load/store path (`IdealLdstPath`) — the load-latency sensitivity instrument
+- **Date:** 2026-08-10
+- **Commit:** (this change)
+- **What changed:** A new simulator-only timing stage (`sim/include/gpu_sim/timing/ideal_ldst_path.h`, `sim/src/timing/ideal_ldst_path.cpp`) that substitutes a fixed-acceptance-interval / fixed-latency black box for the whole global memory pipeline behind address generation — coalescer, L1, MSHRs, external-memory backend. Selected by `SimConfig::ideal_ldst_latency_cycles` (0 = off, the default; env seed `GPU_SIM_IDEAL_LDST_LATENCY`) with `ideal_ldst_interval_cycles` (default 6, `GPU_SIM_IDEAL_LDST_INTERVAL`). When present it takes `CoalescingUnit`'s exact sweep position and the coalescer never evaluates. Two `Stats` fields (`ideal_ldst_ops`, `ideal_ldst_latency_total`) record the achieved latency.
+- **Why untested:** deferred — it is a measurement instrument, not a design point, and it is inert on every default-configuration run (the full 633-test regression and the 25-bench workload sweep are byte-identical with the knob unset). No behavior of the shipped machine depends on it.
+- **What a targeted test would pin, if the knob outlives the study:** the acceptance interval as an equality (exactly one op per `interval_cycles` under a saturating stream), the one-outstanding-load-per-warp gate (a second load for the same warp waits for the gather buffer, `gather_buffer_stall_cycles` increments), the `max(cycle + 1, issue_cycle + latency)` ready rule at a latency below the pipeline floor, and single-deposit-per-cycle serialization when two ops fall due together.
+- **Test priority:** low
+
 ### RTL LSU front end (`lsu_agen`, `lsu_addr_fifo`, `lsu_coalescer`, `lsu_gather_file`) and the composed `lsu_cluster`: L0 + smoke, exploration window OPEN — P24 / P25 / P26 all CLOSED at 150 MHz standalone (P25 re-closed at round 5 on the two-slot shape, 2026-08-10), P27 resources CLOSED
 - **Date:** 2026-08-09; `lsu_coalescer` reshaped to the two-slot entry overlap 2026-08-10
 - **Commit:** (this change)

@@ -255,6 +255,19 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
                                                    config.l1_bank_packing == "phased"
                                                        ? L1BankPacking::PHASED
                                                        : L1BankPacking::DYNAMIC);
+    // Sensitivity-study instrument: a non-zero ideal_ldst_latency_cycles
+    // substitutes a fixed-interval / fixed-latency black box for the whole
+    // global memory pipeline behind address generation. When it is present it
+    // takes CoalescingUnit's place in the tick sweep and CoalescingUnit never
+    // evaluates, so the coalescer, L1, MSHRs, and the backend see no LSU
+    // traffic (the copy engine still drives the backend directly). Both
+    // objects are constructed either way so the trace/snapshot readers keep a
+    // valid coalescer to query; an unevaluated CoalescingUnit reports idle.
+    if (config.ideal_ldst_latency_cycles > 0) {
+        ideal_ldst_ = std::make_unique<IdealLdstPath>(
+            *ldst_, *gather_file_, config.ideal_ldst_latency_cycles,
+            config.ideal_ldst_interval_cycles, stats);
+    }
 
     wb_arbiter_ = std::make_unique<WritebackArbiter>(scoreboard_, stats);
     wb_arbiter_->add_source(alu_.get());
@@ -316,6 +329,10 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     // per-stage commit_all() calls.
     ldst_->set_addr_gen_fifo(&addr_gen_fifo_);
     coalescing_->set_addr_gen_fifo(&addr_gen_fifo_);
+    if (ideal_ldst_) {
+        ideal_ldst_->set_addr_gen_fifo(&addr_gen_fifo_);
+        ideal_ldst_->set_sim_cycle(&cycle_);
+    }
     // Wire the shared-memory FIFO into the AGU (producer; selected by trace
     // flag at the end of address generation) and into SharedMemoryUnit
     // (consumer). Same ownership/commit convention as addr_gen_fifo_;
@@ -510,6 +527,7 @@ bool TimingModel::pipeline_drained() const {
            !shared_mem_unit_->current_has_result() &&
            shared_mem_fifo_.current_empty() &&
            coalescing_->is_idle() &&
+           (!ideal_ldst_ || ideal_ldst_->is_idle()) &&
            cache_->is_idle() &&
            mem_if_->is_idle() &&
            !wb_arbiter_->next_busy();
@@ -655,6 +673,7 @@ bool TimingModel::tick() {
         gather_file_->seed_next();
         // Seed coalescing's durable Reg state.
         coalescing_->seed_next();
+        if (ideal_ldst_) ideal_ldst_->seed_next();
         // Seed per-warp pc_ / active_ Regs. panic_->evaluate()'s step 3
         // will set_next(false) for every warp; absent that write, seed
         // copies current_ forward unchanged.
@@ -699,7 +718,9 @@ bool TimingModel::tick() {
         sfu_->evaluate();
         ldst_->evaluate();
         shared_mem_unit_->evaluate();
-        coalescing_->evaluate();
+        // The idealized path stands in CoalescingUnit's exact sweep
+        // position when it is present; the real coalescer never evaluates.
+        if (ideal_ldst_) ideal_ldst_->evaluate(); else coalescing_->evaluate();
         // Stage split for the DRAMSim3 backend — fabric-clock half first
         // (drains the request PulseRegs, stages chunk pushes on the
         // cross-stage request_fifo_), then DRAM-clock half (ClockTick loop;
@@ -721,7 +742,7 @@ bool TimingModel::tick() {
         sfu_->commit();
         ldst_->commit();
         shared_mem_unit_->commit();
-        coalescing_->commit();
+        if (ideal_ldst_) ideal_ldst_->commit(); else coalescing_->commit();
         cache_->commit();
         mem_if_->commit();
         gather_file_->commit();
@@ -841,6 +862,7 @@ bool TimingModel::tick() {
     // unconditionally writes next_ (set_next(nullopt) at the top), so the
     // post-commit equality suffices and it needs no explicit seed_next.
     coalescing_->seed_next();
+    if (ideal_ldst_) ideal_ldst_->seed_next();
 
     // Seed the panic FSM's Regs even on the non-panic branch, so the
     // subsequent trigger() call (below) stages onto a freshly-seeded next_
@@ -973,7 +995,12 @@ bool TimingModel::tick() {
     // cycle. Producer-side retry on !next_cmd_ready lives entirely in
     // coalescing's own (current_entry_, residual_mask_, processing_,
     // cmd_in_flight_) state.
-    coalescing_->evaluate();
+    //
+    // The idealized global load/store path, when configured, stands in this
+    // exact sweep position and the real coalescer never evaluates — so it
+    // inherits the same relationship to the gather buffer's claim-apply
+    // (position #2) and to the writeback arbiter that the coalescer has.
+    if (ideal_ldst_) ideal_ldst_->evaluate(); else coalescing_->evaluate();
 
     // The copy engine evaluates AFTER the cache / memory-interface carve-out
     // above -- so it observes the cache's claim on the shared read-request
@@ -1077,7 +1104,7 @@ bool TimingModel::tick() {
     sfu_->commit();
     ldst_->commit();
     shared_mem_unit_->commit();
-    coalescing_->commit();
+    if (ideal_ldst_) ideal_ldst_->commit(); else coalescing_->commit();
     cache_->commit();
     mem_if_->commit();
     wb_arbiter_->commit();

@@ -24,6 +24,7 @@
 #include "gpu_sim/timing/dramsim3_memory.h"
 #include "gpu_sim/timing/cache.h"
 #include "gpu_sim/timing/coalescing_unit.h"
+#include "gpu_sim/timing/ideal_ldst_path.h"
 #include "gpu_sim/timing/load_gather_buffer.h"
 #include "gpu_sim/timing/memory_boundary_trace.h"
 #include "gpu_sim/timing/panic_controller.h"
@@ -155,6 +156,12 @@ private:
     std::unique_ptr<LoadGatherBufferFile> gather_file_;
     std::unique_ptr<L1Cache> cache_;
     std::unique_ptr<CoalescingUnit> coalescing_;
+    // Idealized global load/store path — a sensitivity-study instrument, null
+    // unless SimConfig::ideal_ldst_latency_cycles is non-zero. When present it
+    // occupies CoalescingUnit's sweep position and the coalescer, L1, MSHRs,
+    // and the external-memory backend see no LSU traffic. See
+    // ideal_ldst_path.h.
+    std::unique_ptr<IdealLdstPath> ideal_ldst_;
 
     // Writeback
     std::unique_ptr<WritebackArbiter> wb_arbiter_;

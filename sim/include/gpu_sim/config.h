@@ -72,6 +72,18 @@ std::string l1_bank_packing_env_default();
 // per-bench wiring.
 uint32_t num_ldst_units_env_default();
 
+// Environment seeds for the idealized global load/store path
+// (SimConfig::ideal_ldst_latency_cycles / ideal_ldst_interval_cycles), read
+// from the fields' default initializers by the same mechanism as the flags
+// above so a latency sweep reaches every bench -- including the
+// self-contained multi-launch ones -- with no per-bench wiring.
+// GPU_SIM_IDEAL_LDST_LATENCY is the agen-entry-to-writeback latency in
+// cycles; 0 (unset, unparsable, or out of range) leaves the real memory
+// system in place. GPU_SIM_IDEAL_LDST_INTERVAL is the black box's
+// acceptance interval in cycles, defaulting to 6.
+uint32_t ideal_ldst_latency_env_default();
+uint32_t ideal_ldst_interval_env_default();
+
 struct SimConfig {
     // Default DRAM burst size in bytes (BL8 x 32-bit). Named so the
     // dramsim3_request_fifo_depth default below can restate validate()'s
@@ -107,6 +119,21 @@ struct SimConfig {
     // Load/Store
     uint32_t num_ldst_units = num_ldst_units_env_default();
     uint32_t addr_gen_fifo_depth = 4;
+
+    // Idealized global load/store path (a sensitivity-study knob, not a
+    // buildable design point). When ideal_ldst_latency_cycles is non-zero the
+    // whole global memory pipeline behind address generation — coalescer, L1,
+    // MSHRs, and the external-memory backend — is replaced by a black box
+    // that accepts one warp memory op every ideal_ldst_interval_cycles cycles
+    // and presents each load's writeback ideal_ldst_latency_cycles cycles
+    // after the op entered address generation. Everything upstream (AGEN
+    // occupancy, the addr-gen FIFO and its issue gate) and everything
+    // downstream (gather buffers, writeback arbiter, scoreboard) is unchanged,
+    // as is the shared-memory scratchpad path and the copy engine, so a sweep
+    // isolates the machine's tolerance of load latency at a fixed memory
+    // throughput. Zero (the default) selects the real memory system.
+    uint32_t ideal_ldst_latency_cycles = ideal_ldst_latency_env_default();
+    uint32_t ideal_ldst_interval_cycles = ideal_ldst_interval_env_default();
 
     // Cache
     uint32_t l1_cache_size_bytes = 32768;
