@@ -17,6 +17,7 @@ struct IdealLdstInFlight {
     uint64_t ready_cycle = 0;
     uint64_t issue_cycle = 0;
     uint32_t warp_id = 0;
+    uint8_t dest_reg = 0;
     uint32_t active_mask = 0xFFFFFFFFu;
     bool is_load = false;
     std::array<uint32_t, WARP_SIZE> values{};

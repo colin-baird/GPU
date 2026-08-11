@@ -1,4 +1,5 @@
 #include "gpu_sim/timing/coalescing_unit.h"
+#include <cstdlib>
 #include <algorithm>
 #include <cassert>
 
@@ -14,6 +15,8 @@ CoalescingUnit::CoalescingUnit(LdStUnit& ldst, L1Cache& cache,
       l1_banked_line_port_(l1_banked_line_port), l1_bank_map_(l1_bank_map),
       l1_bank_packing_(l1_bank_packing),
       unload_beats_(ldst.current_addr_gen_beats()) {
+    { const char* e = std::getenv("GPU_SIM_COMBO");
+      combo_shadow_election_ = (e != nullptr && e[0] == '1'); }
     register_state(&slots_, &senior_sel_, &cmd_in_flight_);
 }
 
@@ -173,7 +176,7 @@ void CoalescingUnit::stage_command(const CoalSlot& slot) {
         cache_.set_next_load_cmd(leader_addr, entry.warp_id, slot.lane_mask,
                                  entry.trace.results, entry.issue_cycle,
                                  entry.trace.pc, entry.trace.decoded.raw,
-                                 slot.port_beat_cost);
+                                 slot.port_beat_cost, entry.dest_reg);
     } else {
         cache_.set_next_store_cmd(leader_addr / line_size_, entry.warp_id,
                                   entry.issue_cycle, entry.trace.pc,
@@ -261,6 +264,12 @@ void CoalescingUnit::evaluate() {
         if (slots[sen].residual == 0) {
             slots[sen] = CoalSlot{};
             freeing[sen] = true;
+        } else if (combo_shadow_election_) {
+            // The next leader was pre-encoded during the attempt: the group
+            // stands elected on the outcome edge and presents next cycle,
+            // pacing intra-entry requests at the client face's own cadence.
+            elect_group(slots[sen]);
+            slots[sen].state = CoalSlotState::READY;
         } else {
             slots[sen].state = CoalSlotState::ELECT;
         }
@@ -368,7 +377,11 @@ void CoalescingUnit::evaluate() {
         // §5.2.1's structural hazard, tested on the FIFO's meta head BEFORE
         // the entry is pulled -- a blocked load keeps occupying the FIFO.
         const bool gather_blocked =
-            head.is_load && gather_file_.current_busy(head.warp_id);
+            head.is_load &&
+            (combo_shadow_election_
+                 ? gather_file_.current_claim_blocked(head.warp_id,
+                                                      head.dest_reg)
+                 : gather_file_.current_busy(head.warp_id));
         if (gather_blocked) {
             stats_.gather_buffer_stall_cycles++;
         } else if (!warp_blocked) {

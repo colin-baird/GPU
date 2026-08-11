@@ -25,7 +25,7 @@ void IdealLdstPath::evaluate() {
             bool retired = true;
             if (head.is_load) {
                 retired = gather_file_.try_write(
-                    head.warp_id, head.active_mask, head.values,
+                    head.warp_id, head.dest_reg, head.active_mask, head.values,
                     LoadGatherBufferFile::GatherWriteSource::FILL);
             }
             if (retired) {
@@ -69,6 +69,7 @@ void IdealLdstPath::evaluate() {
         std::max(cycle + 1, entry.issue_cycle + latency_cycles_);
     in_flight.issue_cycle = entry.issue_cycle;
     in_flight.warp_id = entry.warp_id;
+    in_flight.dest_reg = entry.dest_reg;
     in_flight.active_mask = entry.trace.active_mask;
     in_flight.is_load = entry.is_load;
     if (entry.is_load) {

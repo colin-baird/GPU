@@ -15,6 +15,14 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### Env-gated proposed-uarch memory-path variant (`GPU_SIM_COMBO` / `GPU_SIM_ISSUE_BLOCK`)
+- **Date:** 2026-08-11
+- **Commit:** (this change)
+- **What changed:** An experimental, environment-gated variant of the global-memory path modeling a proposed post-realignment uarch recovery set (plan: `project-plans/promptly-unwedging-plover.md`): (1) a scheduler-side per-warp memory issue gate — a warp whose global-memory op would be refused at the coalescer's FIFO head is held at issue instead of head-of-line blocking the shared addr FIFO (probes on `LdStUnit`/`CoalescingUnit`/`LoadGatherBufferFile`, wired in `TimingModel`); (2) store client-face hold trail 6 → 1 (store recurrence 10 → 5); (3) intra-entry shadow election — a retired line request's successor stands elected on the outcome edge and presents at OUTCOME+1, pacing intra-entry requests at the client face's own cadence (6 port / 5 alloc); (4) the gather file at 4 entries per resident warp, routed by `(warp, dest_reg)` (unique under the scoreboard's WAW gate, assert-enforced), with `dest_reg` plumbed through `LoadCommand`/`ClientAct`/`LinePortApply` and the load-miss MSHR allocation. `GPU_SIM_COMBO=1` enables all four; `GPU_SIM_ISSUE_BLOCK=1` the gate alone; both default off.
+- **Why untested:** pending user decision — the variant is a measured design experiment (A/B/C in the plan doc: batch decode step +36.2% → +4.2% vs the pre-realignment tree), not an adopted design point. With the flags unset the machine is bit-identical to the RTL-true schedules and the full regression suite plus the schedule-pinning suites cover that path; the RTL plausibility investigation decides whether the variant is adopted (config knobs, spec amendments, retargeted schedule pins) or reverted.
+- **What a targeted test would pin, if adopted:** the issue gate's refusal condition against each probe term (front-end presence, slot presence, gather-set full, same-`rd` outstanding — x0 included); store accept-to-accept 5 at the face; intra-entry successor accept at face-free (6 port / 5 alloc) with retry unaffected; 4-entry claim/route/writeback including the flat-index round-robin fairness and the `(warp, dest)` write-routing assert; and the dest_reg fidelity of hit, primary-drain, and secondary-drain gather writes.
+- **Test priority:** medium (high immediately upon adoption)
+
 ### Idealized global load/store path (`IdealLdstPath`) — the load-latency sensitivity instrument
 - **Date:** 2026-08-10
 - **Commit:** (this change)

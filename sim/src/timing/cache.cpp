@@ -1,4 +1,5 @@
 #include "gpu_sim/timing/cache.h"
+#include <cstdlib>
 #include <algorithm>
 #include <cassert>
 
@@ -15,6 +16,8 @@ L1Cache::L1Cache(uint32_t cache_size, uint32_t line_size, uint32_t num_mshrs,
       write_buffer_depth_(write_buffer_depth),
       mem_if_(mem_if), gather_file_(gather_file), stats_(stats),
       line_port_beats_per_op_(WARP_SIZE / line_port_beat_lanes) {
+    { const char* e = std::getenv("GPU_SIM_COMBO");
+      if (e != nullptr && e[0] == '1') store_cadence_trail_c_ = 1; }
     // A warp's lanes must partition evenly into beats — the sequencer is a
     // fixed beat counter, not a residue-aware one. SimConfig::validate()
     // enforces this too. The countdown is a uint8_t, which WARP_SIZE beats
@@ -173,7 +176,8 @@ void L1Cache::apply_line_port_results() {
         }
         if (apply.direction == LinePortDirection::GATHER) {
             const bool applied = gather_file_.try_write(
-                apply.warp_id, apply.lane_mask, apply.values, apply.source);
+                apply.warp_id, apply.dest_reg, apply.lane_mask, apply.values,
+                apply.source);
             if (!applied) break;  // gather port lost this cycle; land next
             queue.pop_front();
             continue;
@@ -279,7 +283,7 @@ uint32_t L1Cache::client_post_grant_hold(uint32_t beats, bool is_store) const {
     // one-beat network the pipeline is already longer than the cadence, and
     // the face frees the cycle after the grant.
     const uint32_t cadence =
-        beats + (is_store ? L1_CLIENT_STORE_CADENCE_TRAIL_CYCLES
+        beats + (is_store ? store_cadence_trail_c_
                           : L1_CLIENT_PORT_CADENCE_TRAIL_CYCLES);
     const uint32_t consumed = L1_CLIENT_GRANT_LATENCY_CYCLES + 1;
     return cadence > consumed ? cadence - consumed : 0u;
@@ -417,6 +421,7 @@ void L1Cache::grant_client_act() {
     apply.direction = act.direction;
     if (act.direction == LinePortDirection::GATHER) {
         apply.warp_id = act.warp_id;
+        apply.dest_reg = act.dest_reg;
         apply.lane_mask = act.lane_mask;
         apply.values = act.values;
         apply.source = LoadGatherBufferFile::GatherWriteSource::HIT;
@@ -437,7 +442,7 @@ void L1Cache::grant_client_act() {
 bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
                            const std::array<uint32_t, WARP_SIZE>& results,
                            uint64_t issue_cycle, uint32_t pc, uint32_t raw_instruction,
-                           uint8_t port_beat_cost) {
+                           uint8_t port_beat_cost, uint8_t dest_reg) {
     uint32_t set = get_set(addr);
     uint32_t tag = get_tag(addr);
     uint32_t line_addr = get_line_addr(addr);
@@ -476,6 +481,7 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
         act.beats = resolve_port_beats(port_beat_cost);
         act.set = set;
         act.warp_id = warp_id;
+        act.dest_reg = dest_reg;
         act.lane_mask = lane_mask;
         act.values = results;
         act.post_grant_hold = client_post_grant_hold(act.beats, /*is_store=*/false);
@@ -525,7 +531,7 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
     entry.cache_line_addr = line_addr;
     entry.is_store = false;
     entry.warp_id = warp_id;
-    entry.dest_reg = 0;
+    entry.dest_reg = dest_reg;
     entry.pc = pc;
     entry.raw_instruction = raw_instruction;
     entry.issue_cycle = issue_cycle;
@@ -886,6 +892,7 @@ void L1Cache::drain_chain_head() {
             }
             apply.direction = LinePortDirection::GATHER;
             apply.warp_id = cand.warp_id;
+            apply.dest_reg = cand.dest_reg;
             apply.lane_mask = cand.lane_mask;
             apply.values = cand.results;
             // Drains are tagged as FILL-source so a HIT-vs-drain collision
@@ -1072,7 +1079,7 @@ void L1Cache::evaluate() {
         const auto& lc = load_cmd_.current();
         bool ok = process_load(lc.addr, lc.warp_id, lc.lane_mask, lc.results,
                                lc.issue_cycle, lc.pc, lc.raw_instruction,
-                               lc.port_beat_cost);
+                               lc.port_beat_cost, lc.dest_reg);
         // No mid-cycle Q write — the PulseReg<LoadCommand> slot's seed-to-T{}
         // at the top of the next tick defaults the slot to invalid, so
         // coalescing must explicitly re-stage to keep the slot live.
@@ -1104,7 +1111,8 @@ void L1Cache::evaluate() {
 void L1Cache::set_next_load_cmd(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
                                 const std::array<uint32_t, WARP_SIZE>& results,
                                 uint64_t issue_cycle, uint32_t pc,
-                                uint32_t raw_instruction, uint8_t port_beat_cost) {
+                                uint32_t raw_instruction, uint8_t port_beat_cost,
+                               uint8_t dest_reg) {
     // The slot is memoryless — cleared every evaluate. Coalescing may stage
     // every cycle (re-stage on hold) and overwriting an empty slot is
     // harmless. Asserting that the prior value was empty is unnecessary now.
@@ -1112,6 +1120,7 @@ void L1Cache::set_next_load_cmd(uint32_t addr, uint32_t warp_id, uint32_t lane_m
     lc.valid = true;
     lc.addr = addr;
     lc.warp_id = warp_id;
+    lc.dest_reg = dest_reg;
     lc.lane_mask = lane_mask;
     lc.results = results;
     lc.issue_cycle = issue_cycle;

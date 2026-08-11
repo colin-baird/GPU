@@ -370,6 +370,17 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     // DIVIDE is variable-latency: the scheduler polls the divide unit's
     // backward busy wire to gate DIV issue (plus a travel-window countdown).
     scheduler_->set_divide_unit(div_.get());
+    scheduler_->set_lsu_outstanding_probe(
+        [this](uint32_t w, const DecodedInstruction& d) {
+            if (ldst_->current_holds_global_warp(w) ||
+                coalescing_->current_holds_warp(w)) {
+                return true;
+            }
+            if (d.type == InstructionType::LOAD) {
+                return gather_file_->current_claim_blocked(w, d.rd);
+            }
+            return false;
+        });
     // TENSOR-FIFO occupancy gate: the scheduler reads the tensor
     // orchestrator's REGISTERED committed FIFO accessors, a direct clone of
     // the LDST FIFO-occupancy gate (spec sec 4.3).
@@ -1512,15 +1523,16 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
     }
     for (uint32_t w = 0; w < gather_file_->num_buffers(); ++w) {
         const auto& buf = gather_file_->buffer(w);
+        const uint32_t buf_warp = gather_file_->warp_of(w);
         // Mirrors LoadGatherBufferFile's own completion predicate (§2.6):
         // filled_count == popcount(expected_mask), not WARP_SIZE, so a
         // divergent load's WRITEBACK_WAIT snapshot is reported once its
         // active lanes are filled rather than never.
         if (buf.busy &&
             buf.filled_count == static_cast<uint32_t>(__builtin_popcount(buf.expected_mask))) {
-            set_warp(w, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
+            set_warp(buf_warp, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
                      buf.pc, buf.raw_instruction, ExecUnit::LDST, buf.dest_reg);
-            set_divergence(w, buf.expected_mask);
+            set_divergence(buf_warp, buf.expected_mask);
         }
     }
 

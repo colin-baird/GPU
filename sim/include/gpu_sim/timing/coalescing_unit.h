@@ -204,6 +204,15 @@ public:
         return slots_.current()[index];
     }
     uint32_t current_senior_slot() const { return senior_sel_.current(); }
+    // True when any occupied slot holds this warp's entry. Read by the
+    // scheduler's experimental per-warp memory issue gate (GPU_SIM_ISSUE_BLOCK
+    // / GPU_SIM_COMBO).
+    bool current_holds_warp(uint32_t w) const {
+        for (const auto& s : slots_.current()) {
+            if (s.state != CoalSlotState::EMPTY && s.entry.warp_id == w) return true;
+        }
+        return false;
+    }
 
     // Cross-stage addr-gen FIFO back-pointer. The FIFO is declared as a
     // direct member of TimingModel (a peer of CoalescingUnit and the
@@ -246,6 +255,11 @@ private:
     // next-state array from it, and commit_all() flips at the cycle boundary.
     // Public accessors read .current() so cross-module readers (tests, trace)
     // see committed state.
+    // Experimental variant (GPU_SIM_COMBO=1, default off = RTL-true): the
+    // retired successor's election runs in the shadow of the predecessor's
+    // attempt, so the next group presents at OUTCOME+1 and the client face's
+    // own cadence is the only intra-entry pacer.
+    bool combo_shadow_election_ = false;  // config
     Reg<std::array<CoalSlot, kCoalSlots>> slots_;
     // The seat: which slot owns the cache's client face. It hands over on the
     // senior's free and is re-pointed at an admitted slot whenever that slot

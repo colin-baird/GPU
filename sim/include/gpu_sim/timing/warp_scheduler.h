@@ -10,6 +10,7 @@
 #include "gpu_sim/stats.h"
 #include <optional>
 #include <array>
+#include <functional>
 #include <vector>
 
 namespace gpu_sim {
@@ -120,6 +121,14 @@ public:
     // READY/STALL wire: a const read of the unit's committed state, stable
     // across the evaluate sweep.
     void set_divide_unit(DivideUnit* divide) { divide_unit_ = divide; }
+    // Experimental per-warp memory issue gate's probe (GPU_SIM_ISSUE_BLOCK=1
+    // or GPU_SIM_COMBO=1, default off): true when the warp's next global-
+    // memory op would be refused at the coalescer's FIFO head, so it is held
+    // at issue instead of wedging the head.
+    void set_lsu_outstanding_probe(
+        std::function<bool(uint32_t, const DecodedInstruction&)> probe) {
+        lsu_outstanding_probe_ = std::move(probe);
+    }
 
     // Wire the TensorUnit so the tensor-FIFO occupancy gate can read its
     // REGISTERED committed FIFO accessors (current_fifo_size /
@@ -286,6 +295,8 @@ private:
     // Wired via set_writeback_arbiter(). Null in unit tests => no writeback
     // stall ever (evaluate() never early-returns, commit() never gates).
     WritebackArbiter* wb_arbiter_ = nullptr;        // back-pointer
+    std::function<bool(uint32_t, const DecodedInstruction&)> lsu_outstanding_probe_;
+    bool issue_block_same_warp_ = false;  // config
     // Wired via set_divide_unit(). Null in unit tests => the DIV busy term is
     // false (the travel-window countdown alone gates DIV issue).
     DivideUnit* divide_unit_ = nullptr;             // back-pointer

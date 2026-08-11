@@ -1,10 +1,15 @@
 #include "gpu_sim/timing/load_gather_buffer.h"
 #include <cassert>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
 
 namespace gpu_sim {
 
 LoadGatherBufferFile::LoadGatherBufferFile(uint32_t num_warps, Stats& stats)
     : num_warps_(num_warps), stats_(stats) {
+    { const char* e = std::getenv("GPU_SIM_COMBO");
+      if (e != nullptr && e[0] == '1') entries_per_warp_ = 4; }
     // Enroll every Reg so commit_all() / reset_all() drive them uniformly.
     // The constructor sizes the buffers_ vector to num_warps_ entries (Reg's
     // default value-initialization leaves it empty); set_next + commit()
@@ -12,7 +17,26 @@ LoadGatherBufferFile::LoadGatherBufferFile(uint32_t num_warps, Stats& stats)
     // Reg::initialize() sizes both slots in one step.
     register_state(&buffers_, &rr_pointer_, &claim_request_, &has_result_,
                    &wb_request_);
-    buffers_.initialize(std::vector<LoadGatherBuffer>(num_warps));
+    buffers_.initialize(
+        std::vector<LoadGatherBuffer>(num_warps * entries_per_warp_));
+}
+
+// Fallback resolution for a lookup that matched no entry: at one entry per
+// warp the warp's sole buffer is the target whether or not a claim preceded
+// it (unit fixtures drive the client face without a coalescer claim, and a
+// re-claim overwrites in place). At more than one entry the target is
+// ambiguous — a routing violation — and the check must survive NDEBUG, since
+// Release builds (bench_compare) are exactly where the multi-entry variant
+// runs.
+uint32_t LoadGatherBufferFile::base_entry_or_fatal(uint32_t warp_id,
+                                                   const char* context) const {
+    if (entries_per_warp_ != 1) {
+        throw std::logic_error(std::string("LoadGatherBufferFile: ") + context +
+                               " with no unique target entry at " +
+                               std::to_string(entries_per_warp_) +
+                               " entries per warp");
+    }
+    return warp_id * entries_per_warp_;
 }
 
 bool LoadGatherBufferFile::current_busy(uint32_t warp_id) const {
@@ -22,7 +46,23 @@ bool LoadGatherBufferFile::current_busy(uint32_t warp_id) const {
     // start gate carries an explicit same-warp term, which is what keeps a
     // warp from racing a claim it fired one cycle earlier — the only claim
     // that can sit inside the lag belongs to a slot that unit still occupies.
-    return buffers_.current()[warp_id].busy;
+    const uint32_t base = warp_id * entries_per_warp_;
+    for (uint32_t e = 0; e < entries_per_warp_; ++e) {
+        if (!buffers_.current()[base + e].busy) return false;
+    }
+    return true;
+}
+
+bool LoadGatherBufferFile::current_claim_blocked(uint32_t warp_id,
+                                                 uint8_t dest_reg) const {
+    const uint32_t base = warp_id * entries_per_warp_;
+    bool any_free = false;
+    for (uint32_t e = 0; e < entries_per_warp_; ++e) {
+        const auto& buf = buffers_.current()[base + e];
+        if (!buf.busy) { any_free = true; continue; }
+        if (buf.dest_reg == dest_reg) return true;
+    }
+    return !any_free;
 }
 
 bool LoadGatherBufferFile::current_file_busy() const {
@@ -58,9 +98,45 @@ void LoadGatherBufferFile::claim(uint32_t warp_id, uint8_t dest_reg, uint32_t pc
     // subsequent try_write does.
 }
 
+bool LoadGatherBufferFile::try_write(uint32_t warp_id, uint8_t dest_reg,
+                                     uint32_t lane_mask,
+                                     const std::array<uint32_t, WARP_SIZE>& values,
+                                     GatherWriteSource source) {
+    uint32_t write_idx = num_warps_ * entries_per_warp_;
+    const uint32_t base = warp_id * entries_per_warp_;
+    for (uint32_t e = 0; e < entries_per_warp_; ++e) {
+        const auto& b = buffers_.next()[base + e];
+        if (b.busy && b.dest_reg == dest_reg) { write_idx = base + e; break; }
+    }
+    if (write_idx == num_warps_ * entries_per_warp_) {
+        write_idx = base_entry_or_fatal(warp_id, "dest-keyed gather write");
+    }
+    return write_at(write_idx, lane_mask, values, source);
+}
+
 bool LoadGatherBufferFile::try_write(uint32_t warp_id, uint32_t lane_mask,
                                      const std::array<uint32_t, WARP_SIZE>& values,
                                      GatherWriteSource source) {
+    uint32_t write_idx = num_warps_ * entries_per_warp_;
+    uint32_t busy_count = 0;
+    const uint32_t base = warp_id * entries_per_warp_;
+    for (uint32_t e = 0; e < entries_per_warp_; ++e) {
+        if (buffers_.next()[base + e].busy) {
+            write_idx = base + e;
+            busy_count++;
+        }
+    }
+    if (busy_count != 1) {
+        write_idx = base_entry_or_fatal(warp_id, busy_count == 0
+                                                     ? "warp-keyed gather write"
+                                                     : "ambiguous warp-keyed gather write");
+    }
+    return write_at(write_idx, lane_mask, values, source);
+}
+
+bool LoadGatherBufferFile::write_at(uint32_t entry_index, uint32_t lane_mask,
+                                    const std::array<uint32_t, WARP_SIZE>& values,
+                                    GatherWriteSource source) {
     // The atomic apply-point for a line-to-gather-buffer extraction: the
     // cache calls this when the extraction completes, whether that is the
     // cycle it was granted the lane<->line network or a later beat of a
@@ -88,7 +164,7 @@ bool LoadGatherBufferFile::try_write(uint32_t warp_id, uint32_t lane_mask,
     // The fill lands in the staged buffers. seed_next() at the top of the
     // tick seeded next from current, so the accumulation below extends
     // committed state; commit() flips next -> current.
-    auto& buf = buffers_.next_mut()[warp_id];
+    auto& buf = buffers_.next_mut()[entry_index];
     for (uint32_t i = 0; i < WARP_SIZE; ++i) {
         if ((lane_mask >> i) & 1u) {
             if (!buf.slot_valid[i]) {
@@ -127,10 +203,16 @@ void LoadGatherBufferFile::evaluate() {
     // them) and need no touch here.
     if (claim_request_.current().valid) {
         const auto& req = claim_request_.current();
-        assert(!buffers_.current()[req.warp_id].busy &&
-               "deferred claim landing on a busy gather buffer");
+        uint32_t claim_idx = num_warps_ * entries_per_warp_;
+        const uint32_t base = req.warp_id * entries_per_warp_;
+        for (uint32_t e = 0; e < entries_per_warp_; ++e) {
+            if (!buffers_.current()[base + e].busy) { claim_idx = base + e; break; }
+        }
+        if (claim_idx == num_warps_ * entries_per_warp_) {
+            claim_idx = base_entry_or_fatal(req.warp_id, "deferred gather claim");
+        }
 
-        auto& buf = buffers_.next_mut()[req.warp_id];
+        auto& buf = buffers_.next_mut()[claim_idx];
         buf.busy = true;
         buf.dest_reg = req.dest_reg;
         buf.pc = req.pc;
@@ -158,7 +240,7 @@ void LoadGatherBufferFile::evaluate() {
     // and drove the cache/memory access); only the dead register write is
     // elided. LDST reserves no writeback-bitmap slot, so no scheduler-side
     // reservation has to be reconciled.
-    for (uint32_t w = 0; w < num_warps_; ++w) {
+    for (uint32_t w = 0; w < num_warps_ * entries_per_warp_; ++w) {
         const auto& committed = buffers_.current()[w];
         if (!committed.busy || !committed.complete || committed.dest_reg != 0) {
             continue;
@@ -177,8 +259,9 @@ void LoadGatherBufferFile::evaluate() {
     // writeback (§5.2.1's fairness rule).
     if (!wb_request_.current().valid) {
         const uint32_t rr = rr_pointer_.current();
-        for (uint32_t i = 0; i < num_warps_; ++i) {
-            const uint32_t idx = (rr + i) % num_warps_;
+        const uint32_t total = num_warps_ * entries_per_warp_;
+        for (uint32_t i = 0; i < total; ++i) {
+            const uint32_t idx = (rr + i) % total;
             const auto& buf = buffers_.current()[idx];
             if (!buf.busy || !buf.complete || buf.dest_reg == 0) continue;
             GatherWritebackRequest req;
@@ -213,7 +296,8 @@ void LoadGatherBufferFile::commit() {
         buf.complete = false;
         buf.slot_valid.fill(false);
         buf.filled_count = 0;
-        rr_pointer_.set_next((release.warp_id + 1) % num_warps_);
+        rr_pointer_.set_next((release.warp_id + 1) %
+                             (num_warps_ * entries_per_warp_));
         // The request face frees with the accept; the next pick fires on the
         // cycle after, reading the pointer this accept just advanced.
         wb_request_.set_next(GatherWritebackRequest{});
@@ -275,7 +359,8 @@ void LoadGatherBufferFile::reset() {
     // become T{}. Re-establish the num_warps_ sizing via Reg::initialize.
     // Then clear the plain scratch / staging slots by hand.
     reset_all();
-    buffers_.initialize(std::vector<LoadGatherBuffer>(num_warps_));
+    buffers_.initialize(
+        std::vector<LoadGatherBuffer>(num_warps_ * entries_per_warp_));
     next_port_claimed_.reset();
     next_release_.reset();
 }
@@ -298,7 +383,7 @@ WritebackEntry LoadGatherBufferFile::consume_result() {
     const auto& buf = buffers_.current()[req.warp_id];
     WritebackEntry wb;
     wb.valid = true;
-    wb.warp_id = req.warp_id;
+    wb.warp_id = warp_of(req.warp_id);
     wb.dest_reg = buf.dest_reg;
     wb.values = buf.values;
     wb.source_unit = ExecUnit::LDST;

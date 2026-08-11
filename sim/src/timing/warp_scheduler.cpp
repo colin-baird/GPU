@@ -1,4 +1,5 @@
 #include "gpu_sim/timing/warp_scheduler.h"
+#include <cstdlib>
 
 #include "gpu_sim/timing/ldst_unit.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
@@ -79,6 +80,10 @@ WarpScheduler::WarpScheduler(uint32_t num_warps, WarpState* warps,
       num_multiply_lanes_(num_multiply_lanes),
       num_sfu_lanes_(num_sfu_lanes),
       tmemrd_hazard_fatal_(tmemrd_hazard_fatal) {
+    { const char* e = std::getenv("GPU_SIM_ISSUE_BLOCK");
+      const char* c = std::getenv("GPU_SIM_COMBO");
+      issue_block_same_warp_ = (e != nullptr && e[0] == '1') ||
+                               (c != nullptr && c[0] == '1'); }
     if (multiply_pipeline_stages_ == 0) {
         throw std::invalid_argument("multiply_pipeline_stages must be >= 1");
     }
@@ -419,6 +424,21 @@ void WarpScheduler::evaluate() {
             // addr-gen latency or the second clobbers an in-flight op. The
             // unit_busy_[LDST] countdown enforces that spacing.
             if (unit_busy_.next()[exec_unit_index(ExecUnit::LDST)] > 0) {
+                stats_.warp_stall_unit_busy[w]++;
+                stats_.scheduler_unit_busy_stall_cycles[
+                    exec_unit_index(ExecUnit::LDST)]++;
+                diagnostics_.next_mut()[w] = SchedulerIssueOutcome::UNIT_BUSY_LDST;
+                continue;
+            }
+            // (1b) Experimental per-warp memory issue gate (default off): a
+            // warp whose global-memory op would be refused at the coalescer's
+            // FIFO head may not issue it, so the successor waits in its own
+            // ibuffer instead of head-of-line blocking every other warp's
+            // entries behind the shared addr-FIFO head.
+            if (issue_block_same_warp_ && lsu_outstanding_probe_ &&
+                decoded.type != InstructionType::SHARED_LOAD &&
+                decoded.type != InstructionType::SHARED_STORE &&
+                lsu_outstanding_probe_(w, decoded)) {
                 stats_.warp_stall_unit_busy[w]++;
                 stats_.scheduler_unit_busy_stall_cycles[
                     exec_unit_index(ExecUnit::LDST)]++;

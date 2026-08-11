@@ -139,6 +139,7 @@ struct LinePortApply {
     LinePortDirection direction = LinePortDirection::GATHER;
     // GATHER payload: the target warp's gather buffer and the lane values.
     uint32_t warp_id = 0;
+    uint8_t dest_reg = 0;
     uint32_t lane_mask = 0;
     std::array<uint32_t, WARP_SIZE> values{};
     LoadGatherBufferFile::GatherWriteSource source =
@@ -161,6 +162,7 @@ struct LinePortApply {
 // one is ever in flight: the rank's load reads the producer's slot and a
 // bounce is still possible after it, so no second command is admitted behind.
 struct ClientAct {
+    uint8_t dest_reg = 0;
     bool valid = false;
     // Cycles still owed before the act may bid for the network.
     uint32_t delay = 0;
@@ -280,6 +282,7 @@ struct LoadCommand {
     bool valid = false;
     uint32_t addr = 0;
     uint32_t warp_id = 0;
+    uint8_t dest_reg = 0;
     uint32_t lane_mask = 0;
     std::array<uint32_t, WARP_SIZE> results{};
     uint64_t issue_cycle = 0;
@@ -328,7 +331,7 @@ public:
     bool process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
                       const std::array<uint32_t, WARP_SIZE>& results,
                       uint64_t issue_cycle, uint32_t pc, uint32_t raw_instruction,
-                      uint8_t port_beat_cost = 0);
+                      uint8_t port_beat_cost = 0, uint8_t dest_reg = 0);
     bool process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue_cycle,
                        uint32_t pc, uint32_t raw_instruction,
                        uint8_t port_beat_cost = 0);
@@ -344,7 +347,7 @@ public:
     void set_next_load_cmd(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
                            const std::array<uint32_t, WARP_SIZE>& results,
                            uint64_t issue_cycle, uint32_t pc, uint32_t raw_instruction,
-                           uint8_t port_beat_cost = 0);
+                           uint8_t port_beat_cost = 0, uint8_t dest_reg = 0);
     void set_next_store_cmd(uint32_t line_addr, uint32_t warp_id, uint64_t issue_cycle,
                             uint32_t pc, uint32_t raw_instruction,
                             uint8_t port_beat_cost = 0);
@@ -647,6 +650,10 @@ private:
     // REGISTERED act slot for the one client command in flight, and the
     // cadence hold that outlives its grant.
     Reg<ClientAct> client_act_;
+    // Store client-face hold trail. L1_CLIENT_STORE_CADENCE_TRAIL_CYCLES
+    // (RTL-true default); 1 under the experimental GPU_SIM_COMBO=1 variant
+    // (store recurrence 10 -> 5).
+    uint8_t store_cadence_trail_c_ = L1_CLIENT_STORE_CADENCE_TRAIL_CYCLES;  // config
     Reg<uint8_t> client_hold_left_;
     // REGISTERED release slot: the MSHR index a drain retired one cycle ago,
     // presented now.

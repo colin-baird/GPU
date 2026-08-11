@@ -139,6 +139,22 @@ public:
     // entry yet, so the drain checks have to ask for this separately or an
     // operation would count as retired one cycle before it exists anywhere.
     bool current_push_pending() const { return push_slot_.current().valid; }
+    // True when any GLOBAL-memory op of this warp sits in the AGU walk, the
+    // push slot, or the global addr FIFO. Read by the scheduler's experimental
+    // per-warp memory issue gate (GPU_SIM_ISSUE_BLOCK / GPU_SIM_COMBO).
+    bool current_holds_global_warp(uint32_t w) const {
+        auto is_global = [](const AddrGenFIFOEntry& e) {
+            return e.valid && !e.trace.is_shared_load && !e.trace.is_shared_store;
+        };
+        const AddrGenFIFOEntry& pend = pending_entry_.current();
+        if (busy_.current() && is_global(pend) && pend.warp_id == w) return true;
+        const AddrGenFIFOEntry& ps = push_slot_.current();
+        if (is_global(ps) && ps.warp_id == w) return true;
+        for (const auto& e : current_fifo_entries()) {
+            if (e.warp_id == w) return true;
+        }
+        return false;
+    }
     std::optional<uint32_t> active_warp() const {
         if (!busy_.current()) return std::nullopt;
         return pending_entry_.current().warp_id;
