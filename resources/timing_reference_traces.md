@@ -39,7 +39,7 @@ Unless a scenario overrides it:
 | `external_memory_latency_cycles` (backend `fixed`) | 17 | §5.6 |
 | cache line / policy | 128 B, direct-mapped, write-through + **no-write-allocate (write-around)**; read misses allocate, store misses allocate only as secondaries onto an in-flight same-line fill | §5.3 |
 | MSHRs | 4 | §5.3.1 |
-| `line_port_beat_lanes` | 32 with `l1_banked_line_port = false` — the degenerate one-beat configuration on the unconditional whole-line port (the shipped default is the banked quarter port at 8 lanes/beat; see the pin note below) | §5.3, §5.3.1 |
+| `line_port_beat_lanes` | Group C: 32 with `l1_banked_line_port = false` — the degenerate one-beat anchor. Group D: the shipped banked quarter port, 8 lanes/beat. See the pin note below | §5.3, §5.3.1 |
 | `num_ldst_units` | 8 → addr-gen latency `ceil(32/8)=4` | §4.3, §5.1 |
 | instruction-buffer depth | 3 | §4.2 |
 | warp size | 32 lanes | §3 |
@@ -47,33 +47,34 @@ Unless a scenario overrides it:
 Registers `x1`–`x6` are preloaded kernel arguments and `x7`–`x31 = 0` at launch
 (§6.3); none are scoreboard-pending at launch.
 
-**Line-port pin.** Every trace here is derived at the degenerate one-beat
-`line_port_beat_lanes = 32` against the unconditional whole-line port
-(`l1_banked_line_port = false`), where each lane↔line crossing completes the
-cycle it is granted — the single-cycle extraction the cache rows assume. That
-pin is the *derivation basis*, and it remains so; it is no longer the shipped
-configuration.
+**Line-port pin.** The lane↔line network's phased beat count `N` is the one
+configuration term the memory schedules carry, and the two memory groups are
+derived at the two pins their subjects run:
 
-The shipped default is the **banked quarter port**: 8 lanes/beat against one
-of the line's four 32-byte quarters, beats formed by §5.3's fixed phased walk,
-so a crossing occupies the shared network for
-`N = Σ_p max(1, quarters touched by phase p)` beats with `N ∈ [4, 16]`, its
-effect landing on the final beat (a fill is always exactly 4). Against the
-one-beat pin that shifts the affected primitives by `+(N−1)`: coalesced-hit
-cmd→gather-raises becomes `N` cycles instead of 1 — 4 for the unit-stride
-warps these traces use, more only when a lane phase straddles a quarter
-boundary; a fill's extracted data (and the gather raise) lands 3 cycles after
-the grant beat, while the tag install / MSHR release / pin clear stay at the
-grant beat; a store hit's line compose delays its L1 update and write-buffer
-push to the final beat; and the fully-scattered C3 shape serializes at one
-grant per single-lane extraction, each costing the 4-beat floor. Because `N`
-is request-dependent, those shifts are no longer a constant that could be
-folded into a hand-derived table at all: the variable-`N` schedule is pinned
-at unit level by `sim/tests/test_line_port_beats.cpp` (the charge, the grant
-cadence, and the FILL > secondary drain > HIT regrant priority) and
-`sim/tests/test_l1_bank_cost.cpp` (the walk's beat count itself) rather than
-re-derived per trace. The traces stay at the one-beat pin so their hand
-calculations remain exact.
+- **Group C** (subsystem-direct) is derived at the degenerate **one-beat
+  anchor** — the unconditional whole-line port at `line_port_beat_lanes = 32`
+  (`l1_banked_line_port = false`), where every operation's `N` is **1**
+  (§5.3.1 *Port model*) and a crossing's effect lands on the single beat it is
+  granted.
+- **Group D** (through the full pipe) is derived at the shipped **banked
+  quarter port** — 8 lanes/beat against one of the line's four 32-byte
+  quarters, beats formed by §5.3's fixed phased walk, so a crossing costs
+  `N = Σ_p max(1, quarters touched by phase p)` with `N ∈ [4, 16]`. Every trace
+  here uses a quarter-aligned unit-stride warp, which puts each lane phase
+  inside exactly one quarter and therefore costs the walk's **four-beat floor,
+  `N = 4`**. A fill is always exactly four beats at this pin, one at the other.
+
+Converting a trace between the pins is substitution, not re-derivation. `N`
+enters §5.3's schedule in exactly three places — a crossing's result lands at
+`grant + N + 3`, a store's write record is staged at `grant + N + 4`, and a
+fill's install completes at `grant + N_fill + 3` — plus the client-face
+cadences (`N + 2` for a port-consuming load, `N + 6` for a store). Every other
+constant in P5 is `N`-independent. A request whose lanes straddle a quarter
+within one phase costs more, up to the 16-beat dense worst case; no trace here
+uses one, and the per-shape charge is pinned at unit level by
+`sim/tests/test_l1_bank_cost.cpp` (the walk's own beat count) and
+`sim/tests/test_line_port_beats.cpp` (the charge, the grant cadence, and the
+FILL > secondary drain > HIT regrant priority) rather than re-derived per trace.
 
 ---
 
@@ -169,29 +170,155 @@ Static policy (§4.2): backward conditional = taken; forward conditional =
 not-taken; `JAL` = taken to `PC+imm` (always correct); `JALR` = predicted
 fall-through `PC+4` (always mispredicted).
 
-### P5 — Memory edge accounting, `fixed` backend (§5.2–§5.3.3; rows 9/10/11/15)
+### P5 — Memory edge accounting, `fixed` backend (§5.1–§5.6.1; rows 9/10/11/15)
 
-> **Corrected against the simulator** by the subsystem-direct harness
-> (`sim/tests/test_reference_memory_traces.cpp`). The originally-hand-derived
-> table over-counted the fill region by **one cycle**; the measured table is
-> below, and the correction is explained under
-> [Ambiguities — resolution](#ambiguities--resolution-against-the-simulator).
+The memory path's cycle schedule is stated normatively — §5.1's walk occupancy,
+§5.2's slot schedule, §5.3's controller schedule table — so most of P5 is those
+tables re-expressed as edges, with two hops that live outside them (§5.2.1's
+writeback request pipeline and §5.6.1's screen warm-up) added at the ends.
 
-For a command staged by the coalescing unit at cycle `C` (`MEM_LATENCY = 17`):
+**Symbols.** `A` = the cycle the LD/ST unit accepts the op; `X` = the cycle the
+entry's meta head becomes visible to a free coalescer slot; `C` = the cycle the
+cache accepts a line request; `B` = the cycle the fill FSM takes a fetched line;
+`N` = the operation's own phased beat count (`N_fill` for an install);
+`W` = the cycle a crossing writes its lanes; `BEATS = ceil(WARP_SIZE /
+num_ldst_units) = 4`. **A cycle name is the cycle the event's logic runs; its
+committed result is readable the cycle after** (§11 Principle 7).
 
-| Cycle | Event | Measured |
-|---|---|---|
-| `C` | coalescing stages load/store cmd into the registered cmd slot (`next_cmd_ready` ack) | `t_cmd` |
-| `C+1` | cache consumes cmd. **Hit:** extract lanes into the gather buffer **and** the gather raises `current_has_result` *this same cycle*. **Load miss:** allocate primary MSHR, **submit** external read — unless the §5.3.2 read-ordering screen holds the submission (C5c). A **store** miss is not on this row at all: under no-write-allocate it allocates nothing and submits nothing (C5b), except when it chains onto an in-flight same-line fill (C4b) | `t_miss`/`t_extread` |
-| `C+2` | memory interface admits the request (the single registered submit→admit wrapper) | — |
-| `C+19` | cache consumes the returned line and **fill-extracts** the 32 lanes into the gather buffer; `filled_count → 32` and the gather **raises its writeback request the same cycle** (`miss→fill = MEM_LATENCY + 1`; `fill→raise = 0`) | `t_fill = t_wb` |
-| `C+20` | (full pipeline only) the writeback **arbiter** consumes the gather's request → 32-lane writeback commits; scoreboard clears (visible `C+21`). This `+1` is the gather→arbiter edge, absent from the isolation harness | — |
+**P5.1 — Front end (§5.1, §5.2).**
 
-Net coalesced-**miss** subsystem latency, cmd→gather-raises-writeback =
-**`MEM_LATENCY + 2`** (= 19 at 17); the full-pipeline register writeback is one
-further cycle (arbiter). Coalesced-**hit**: cmd→gather-raises = **1** cycle
-(`C` stage, `C+1` consume+extract+raise — all in one cache cycle). These replace
-the earlier `C+20`/`C+21` hand estimates, which were each 1 cycle high.
+| Cycle | Event |
+|---|---|
+| `A` | the LD/ST unit accepts the op (`A = T + 2` for an op issued at `T`, P2) |
+| `A .. A+BEATS-1` | the beat selects, one lane slice per cycle |
+| `A+BEATS` | the drain cycle — the walk's occupancy is `BEATS + 1` |
+| `A+BEATS+1` | the final beat record, carrying the entry's meta, reaches the decoupling FIFO |
+| `X = A+BEATS+2` | the FIFO is show-ahead, so the meta head is visible to a free slot here; the coalescer's start decision rides the same cycle |
+| `X+1 .. X+BEATS` | the unload beats; the last pops the meta, seeds the residual mask and arms a load's gather claim (`busy` visible `X+BEATS+1`) |
+| `X+BEATS+1` / `X+BEATS+2` | ELECT (the leader's line address registers) / MATCH (the 32 parallel compares register the group) |
+| `C = X+BEATS+3` | the line request stands at the cache's client face, which is where the cache accepts it |
+
+Cold start `A → C` = **13** cycles at `BEATS = 4`; `X → C` = **7**.
+
+**P5.2 — What the cache does with an accepted command (§5.3, controller schedule).**
+
+| Flow | Hops |
+|---|---|
+| Load hit | lookup `C`, verdict `C+2`, act `C+3`, **grant `C+4`**, lanes written **`C+N+7`**; outcome published `C+5` |
+| Load miss (primary) | verdict `C+2`, **MSHR allocated `C+3`**, the primary's read published to the transport `C+4` — its screen warm-up cycle — and the read takes the wrapper face `C+5`; outcome published `C+4` |
+| Store, hit or written around | **grant `C+4`**, compose taps `C+8 .. C+N+7`, **write record staged `C+N+8`**; outcome published `C+5` |
+| Chained store miss | secondary allocated `C+3`, its payload columns filled over the four cycles after; drained at its chain turn; outcome published `C+4` |
+
+The outcome channel carries **two** cycles, not one: a port-consuming command's
+outcome is registered off its grant and lands at `C+5`, an allocate-only
+command's off its allocate and lands at `C+4`. Nothing is allocated on the
+accept cycle — a store that allocated before its verdict could not be recalled.
+
+> **Flagged (sub-cycle).** §5.3's miss row reads "the MSHR publishes its read at
+> `C+4`, which then spends the transport screen's warm-up cycle", which admits
+> two placements of that cycle: the published cycle **is** the head's one
+> ineligible cycle (taken here — the read takes the face at `C+5`), or the
+> warm-up follows publication (the face at `C+6`, `+1` on every miss-side cycle
+> in this document). The reading taken here is the one that needs no unexplained
+> extra register: §5.6 stages a read slot "in one cycle and admits it to internal
+> queuing the next", and the act cycle `C+3` is where the MSHR file issues, so
+> `C+4` is exactly the transport-side visibility of a request staged at `C+3`.
+
+**P5.3 — Fill and chain (§5.3, §5.3.1).** The read takes the wrapper face at
+`C+5` and the `fixed` backend returns the line `MEM_LATENCY` cycles later, so
+
+```
+B = C + MEM_LATENCY + 5
+```
+
+| Cycle | Event |
+|---|---|
+| `B` | the fill FSM takes the line (descriptor read) |
+| `B+4` | pin-defer verdict |
+| `B+5` | **install granted** |
+| `B+6` | the chain pin is set (early, so no competing fill is decided against a set whose install is in flight) |
+| `B+8 .. B+N_fill+7` | the install's array writes, beat *b* installing quarter *b* |
+| `B+N_fill+8` | the install completes and **the tag installs** |
+| `B+N_fill+9` | **the primary's own GATHER replay is granted** — the install extracted nothing |
+| `B+N_fill+10` | the primary's MSHR entry release is **presented** (a release rides its drain's *grant*); the file is registered, so the slot is first reusable the cycle after that |
+| `B+N_fill+N+12` | the primary's **lanes are written** |
+
+Each subsequent chain member is granted its predecessor's `N` cycles after that
+predecessor's grant, lands its lanes at `grant+N+3` (load secondary) or stages
+its write record at `grant+N+4` (store secondary), and has its entry's release
+presented at `grant+1` and its slot reusable at `grant+2`. The chain pin rides
+the last member's release. So the MSHR and pin occupancy
+counters are **leading indicators of data arrival**: a set
+reads pinned before it holds the tag the pin protects, and an entry reads free
+while the data its drain is delivering is still inside the array's pipeline.
+
+**P5.4 — Gather buffer → writeback (§5.2.1, §4.7).** For lanes written at `W`:
+
+| Cycle | Event |
+|---|---|
+| `W` | the crossing's final beat writes the slots; completion is evaluated here |
+| `W+1` | the registered completion level is **first readable**; the round-robin pick occupies this cycle |
+| `W+2`, `W+3` | the value store's two-cycle read |
+| `W+4` | the **writeback request stands** with its data face already stable, and the writeback arbiter — sequenced first in the cycle (§4.7) — consumes it the same cycle |
+| `W+5` | the scoreboard clear is visible (P3) |
+
+There is no further registered edge between the buffer and the arbiter: the
+three-cycle request pipeline already contains it. **Only one request is in
+flight**, so a second buffer completing meanwhile has its pick fire the cycle
+after the previous request is accepted, and its own request stands three cycles
+after that pick. An `x0`-destined load pays none of this — it is dropped at
+`W+1`, asserting no request and consuming no writeback-port cycle.
+
+**P5.5 — Write-through to the port (§5.3.2, §5.6).** For a record staged at `R`
+(= `C+N+8` for a client store, `grant+N+4` for a store secondary):
+
+| Cycle | Event |
+|---|---|
+| `R` | the compose tap stages the masked store record into the write buffer |
+| `R+1` | the entry is **committed** — resident, and visible to the read-ordering screen — and its drain is staged into the transport's registered write slot (the screen's scan includes an entry whose drain was already staged this cycle) |
+| `R+2` | the memory interface admits the write |
+
+On the `fixed` backend `next_request_stall` is hardwired clear and the buffer
+drains one entry per cycle, so **an entry's residency window is exactly the one
+cycle `R+1`** and the buffer's occupancy never exceeds 1.
+
+**P5.6 — Client-face cadences (§5.2, §5.3).**
+
+- **Within one entry**, the next group's request stands three cycles after the
+  outcome — the residual commits on the outcome edge, then ELECT, then MATCH:
+  **`C+8`** after a hit, **`C+7`** after an allocate-only miss. A scattered load
+  whose groups all miss therefore turns over one cycle faster per group than one
+  whose groups all hit.
+- **Across entries, distinct warps**, the successor's unload and first election
+  already ran underneath the incumbent, so it is accepted the cycle after the
+  incumbent's retire (`grant+1 = C+5`, or `allocate+1 = C+4`) or at the client
+  face's own cadence — `N+2` port-consuming, `N+6` store, `5` allocate-only —
+  whichever is later. Banked pin: **6 / 10 / 5**. One-beat anchor: **5 / 7 / 5**.
+- **Consecutive entries of the same warp** serialize at **12**: the whole
+  turnaround stacks on the attempt window (outcome `C+5`, then `BEATS` unload
+  beats, ELECT, MATCH and the command edge).
+
+> **Flagged (rate formula below the design point).** §5.3's sustained rates are
+> stated as `N`-linear formulas calibrated at the shipped four-beat geometry. At
+> the one-beat anchor `N+2 = 3` falls under the attempt pipeline itself
+> (accept → grant is 4, outcome is grant + 1), and the spec does not say which
+> binds. This reference takes the pipeline as the floor, as tabled above.
+
+**Composites** (`MEM_LATENCY = 17`), measured from the cache's accept cycle `C`:
+
+| Quantity | General | one-beat (`N=1`) | banked (`N=4`) |
+|---|---|---|---|
+| coalesced hit, cmd → lanes written | `N+7` | 8 | 11 |
+| coalesced hit, cmd → writeback request | `N+11` | 12 | 15 |
+| coalesced miss, cmd → `B` | `MEM_LATENCY+5` | 22 | 22 |
+| coalesced miss, cmd → lanes written | `MEM_LATENCY+17+N_fill+N` | 36 | 42 |
+| coalesced miss, cmd → writeback request | `MEM_LATENCY+21+N_fill+N` | 40 | 46 |
+| store, cmd → write-through staged at the port | `N+9` | 10 | 13 |
+
+The miss's `MEM_LATENCY`-independent overhead is **`21 + N_fill + N`** cycles,
+of which 5 are ahead of the backend (allocate, publish, warm-up) and the rest
+are the install/replay split: a fill installs the line and **extracts nothing**,
+so every waiting lane is served by a second, ordinary read of the installed row.
 
 ---
 
@@ -508,8 +635,13 @@ value is the invariant, not the absolute cycle.
 
 These bypass fetch/decode/issue: the driver seeds an address-generation FIFO
 entry (32 addresses, warp id, dest reg, op type) plus the relevant L1 residency
-state, then ticks the memory subsystem. Let `C=1` be the cycle coalescing first
-stages the cmd.
+state, then ticks the memory subsystem. Group C is derived at the **one-beat
+anchor** (`N = 1`, see the line-port pin), and its cycle origin is `X = 1` — the
+cycle the seeded entry's meta head is first visible to a free coalescer slot.
+The first line request therefore stands at the cache's client face, and is
+accepted, at **`C = 8`** (P5.1), and every scenario below inherits that front
+end. Where a scenario's own edges are what matters, read the `C`-relative
+offsets rather than the absolute cycles.
 
 ### C1 — Coalesced load hit *(exact)*
 
@@ -518,80 +650,123 @@ target warp's gather buffer free.
 
 | Cycle | Event |
 |---|---|
-| 1 | coalescing claims gather buffer, elects a leader, finds all 32 lanes alias one line (residual mask fully matched in one request), stages one line load cmd with lane mask `0xFFFFFFFF` (§5.2) |
-| 2 | cache read **hit**: extracts all 32 lanes into the gather buffer in one write (§5.3, §5.2.1) **and** the gather raises `current_has_result` the same cycle |
-| 3 | (full pipeline) arbiter consumes the gather request → 32-lane writeback commits; scoreboard clears (vis 4) |
+| 1 | the meta head is visible; the start decision claims a slot (§5.2) |
+| 2–5 | the unload beats; the last (5) pops the meta, seeds the residual to all 32 lanes and arms the gather claim (visible 6) |
+| 6 / 7 | ELECT / MATCH — one line request for the whole warp, lane mask `0xFFFFFFFF` |
+| 8 | the request stands at the client face and is accepted: `C = 8`, tag lookup |
+| 10 | the tag verdict: **hit** |
+| 11 | the disposition is registered — the act stands |
+| 12 | the act wins the array command rank and is **granted** the lane↔line network |
+| 13 | the attempt's outcome is published (registered off the grant); the residual is empty, so the entry is complete and its slot frees |
+| 16 | the array answers the GATHER: all 32 slots written and **visible atomically** (`C+N+7`) |
+| 17 | the registered completion level is readable; the gather file's round-robin pick fires |
+| 20 | the **writeback request stands** (`W+4`), and the writeback arbiter consumes it the same cycle in the full pipeline |
+| 21 | scoreboard clear visible (full pipeline) |
 
-**Observables (corrected by measurement):** the gather raises its writeback @2
-(`cmd→gather-raises = 1`; the original `cmd+2` was 1 high); the arbiter commit is
-@3 in the full pipeline. External reads = 0; cache hits = 1; exactly one gather
-extraction; `unique_lines_histogram[0]` += 1 (one unique line).
+**Observables:** cmd → lanes = `N+7` = 8; cmd → writeback request = `N+11` = 12;
+external reads = 0; cache hits = 1; exactly one gather extraction;
+`unique_lines_histogram[0]` += 1 (one unique line). The same shape run at the
+banked pin also records `l1_fixed_phase_histogram_quarter[0]` += 1 — the phased
+walk's four-beat floor — and moves the two cmd-relative numbers to 11 and 15.
 
 ### C2 — Coalesced load miss → fill *(exact)*
 
 Driver: as C1 but line L **absent**.
 
-Measured (P5, `MEM_LATENCY=17`, `C=1`): miss @2 (primary MSHR + external read
-submitted); admit @3 (internal); fill-extract @20 with the gather **raising its
-writeback the same cycle**; arbiter commit @21 (full pipeline); scoreboard clear
-vis @22.
+| Cycle | Event |
+|---|---|
+| 8 | `C`: the request is accepted, tag lookup |
+| 10 | verdict: **miss** |
+| 11 | the MSHR file acts: **primary allocated** (`is_store = 0`), the same-line scan having found no match; the primary's read is issued |
+| 12 | the read is **published** at the transport and spends the screen's warm-up cycle; the attempt's outcome (allocate-only) is published, so the entry is complete |
+| 13 | the read takes the **wrapper face** |
+| 30 | `B = C + MEM_LATENCY + 5`: the fill FSM takes the returned line |
+| 34 | pin-defer verdict |
+| 35 | the **install is granted** |
+| 36 | the chain pin is set |
+| 38 | the install's array write (one beat at this pin) |
+| 39 | the install completes and **the tag installs**; the line is resident |
+| 40 | the primary's own **GATHER replay is granted** — the install extracted nothing |
+| 41 | the primary's MSHR release is presented (slot reusable @42); the chain being empty, the pin clears with it |
+| 44 | the replay's **lanes are written** (`grant+N+3`) |
+| 45 | completion readable; pick |
+| 48 | the **writeback request stands**; arbiter consumes (full pipeline) |
+| 49 | scoreboard clear visible (full pipeline) |
 
-**Observables:** `cmd→miss = 1`; `miss→fill = MEM_LATENCY+1 = 18`;
-`fill→gather-raises = 0`; external reads = 1; cache misses = 1; MSHR primary
-allocated @2, freed at fill. The original hand estimate (fill @21, writeback @22)
-was 1 cycle high — see [Ambiguities — resolution](#ambiguities--resolution-against-the-simulator).
+**Observables:** `cmd→allocate = 3`; `cmd→B = MEM_LATENCY + 5 = 22`;
+`B→install-grant = 5`; `install-grant→lanes = N_fill + N + 7 = 9`;
+`lanes→writeback-request = 4`; net `cmd→writeback-request = MEM_LATENCY + 23 = 40`.
+External reads = 1; cache misses = 1; the MSHR is occupied from 11 to its **own
+drain** at 40 — an install does not free it, because its metadata is what the
+replay replays.
 
 ### C3 — Fully scattered load → 32 line requests *(exact)*
 
 Driver: 32 addresses spread across **32 distinct** resident lines (one lane per
 line). Leader-election coalescing (§5.2) issues one line request per unique line
-— here every leader election matches only its own lane, so 32 single-lane
-requests drain one per cycle. Each is a hit extracting **one** gather slot one
-cycle later.
+— here every election matches only its own lane, so 32 single-lane requests
+drain one at a time, each a hit extracting **one** gather slot.
 
-- request k cmd @ `1+k` (lane k is the sole leader of its line); request k
-  hit-extract @ `2+k`; last request (k=31) extract @33; `filled_count = 32` end
-  of @33; writeback @**34**.
+All 32 groups belong to **one entry**, so the two-slot overlap cannot help them:
+each successor is elected from the residual mask the previous request's outcome
+commits, and stands three cycles after it (P5.6). Every group here is a granted
+hit, outcome `C+5`, so the cadence is **8 cycles per group**:
 
-**Observables:** writeback @34 vs. @3 for the fully-coalesced hit (C1) — a
-~31-cycle penalty that *is* the cost of fully scattered access (§5.2); cache
-hits = 32; one gather extraction per cycle (no port contention, 1/cycle ≤ 1-port
-limit); `unique_lines_histogram[31]` += 1 (32 unique lines).
+- group *k* accepted at `8 + 8k`; its single slot written at `16 + 8k`.
+- last group (*k* = 31) accepted @256, its slot written @264 — `filled_count`
+  reaches 32 there; completion readable @265; writeback request stands @**268**.
 
-A partially-coalesced load — say 32 lanes across **two** lines — drains in
-exactly **2** cycles (one request per line), not 32: leader election groups all
-lanes aliasing each line into a single masked request. Its writeback lands ~2
-cycles after the cmd rather than ~32, and it records `unique_lines_histogram[1]`
-+= 1.
+**Observables:** writeback request @268 vs @20 for the fully-coalesced hit (C1)
+— a **248-cycle** penalty, 8 per extra unique line, which *is* the cost of fully
+scattered access (§5.2); cache hits = 32; one extraction per group, each holding
+the network for its own `N`; `unique_lines_histogram[31]` += 1.
+
+The cadence is **disposition-sensitive**, and this is the cheapest place to see
+it: the same scatter over 32 **missing** lines turns over at **7** cycles per
+group, because an allocate-only command's outcome lands one cycle earlier than a
+granted one's (§5.3). A partially-coalesced load — 32 lanes across **two** lines
+— costs exactly 2 requests (accepted @8 and @16), not 32, and records
+`unique_lines_histogram[1]` += 1.
 
 ### C4a — Same-line MSHR merging, load secondaries *(spot)*
 
 Driver: two **separate** load accesses to the same **missing** line L while the
-first is outstanding — e.g. warp A and warp B each issue a load whose lanes alias
-L. (Note: lanes *within a single access* that alias L are grouped by leader
-election into one request and thus one MSHR — they do **not** produce a secondary.
-The merge path is exercised across distinct accesses, not across lanes of one
-access.)
+first is outstanding — warps W0 and W1 each issue a load whose lanes alias L.
+(The two must be distinct warps: one gather buffer per warp, §5.2.1, serializes
+a single warp's loads long before the merge path could be reached. Lanes *within
+one* access that alias L are grouped by leader election into one request and one
+MSHR — they do **not** produce a secondary.)
 
-- access A's request misses L → **primary** MSHR (issues the single external read).
-- access B's request misses L → scan finds matching `cache_line_addr` →
-  **secondary**, chained to the primary, **no external read** (§5.3.1 same-line
-  merging).
-- Primary fill (~17 cyc later): install + pin L (chain non-empty), extract access
-  A's lanes into its gather buffer, free primary, promote secondary to chain head.
-- Next cycle: secondary drains — extract access B's lanes from the resident line
-  (same path as a hit), free, clear pin.
+- W0's request is accepted @8 and misses; **primary** MSHR allocated @11, which
+  issues the single external read; allocate-only outcome @12.
+- W1's request is accepted @13 — the across-entry handoff after an allocate-only
+  incumbent (P5.6) — misses, and the same-line scan finds the matching
+  `cache_line_addr`, so it allocates a **secondary** @16 chained to the primary,
+  **with no external read**.
+- the primary's fill lands at `B` = 30 (P5.3): install granted @35, pin set @36,
+  tag installs @39, and the **primary's own replay** is granted @40, writing W0's
+  lanes @44.
+- the secondary is granted the chain's next turn — its predecessor's `N` after
+  that predecessor's grant, so @41 — and writes W1's lanes @45. Its release,
+  presented @42, empties the chain and clears the pin.
+- W0's completion is readable @45 and its request stands @48; W1's completion is
+  readable @46 but the gather file holds one request at a time, so its pick
+  fires @49 (the cycle after W0's request is accepted) and its request stands @52.
 
-**Observables (spot):** external reads for L = **1** (not 2); access B (secondary)
-extracted exactly one cycle after access A's primary fill; chain order = allocation
-= program order (§5.3.1); `pinned` set across the chain and cleared when the last
-secondary retires.
+**Observables (spot):** external reads for L = **1** (not 2); the secondary's
+lanes land exactly one lane↔line period after the primary's; chain order =
+allocation order = the order the two accesses were accepted (§5.3.1); the pin is
+set at the install's grant and cleared when the last member's release is
+presented — both *ahead* of the data they protect (§5.3).
 
 ### C4b — Store secondary on a load primary's chain: RAW across a miss *(spot)*
 
-Driver: a load to line L (miss, **no** MSHR outstanding for L), then a store
-whose lanes alias L, then a second load to L — the latter two arriving while the
-first load's fill is still outstanding.
+Driver: a load `L0` to line L (miss, **no** MSHR outstanding for L), then a store
+`S` whose lanes alias L, then a second load `L1` to L — the latter two arriving
+while `L0`'s fill is still outstanding. Three distinct warps, so neither the
+gather-buffer hazard nor §5.2's same-warp start gate perturbs the spacing; the
+chain's order is then allocation order, which §5.3.1 makes observationally
+consistent.
 
 Under write-through + no-write-allocate a store never owns an external fetch, so
 the chain can only be built load-first: **chain primaries are always loads**
@@ -600,42 +775,44 @@ write-around (§5.3) — writing around an in-flight fill would let the fill ins
 a copy of the line that external memory produced *before* the store, leaving the
 resident line stale.
 
-- Load A's request misses L → **primary** MSHR (`is_store=0`), submits the single
-  external read.
-- Store B's request to L misses; the same-line scan (§5.3.1) finds the matching
-  `cache_line_addr`, so B does **not** write around: it allocates a **secondary**
-  (`is_store=1`) chained after the primary, and issues no external read.
-- Load C's request to L → **secondary** (`is_store=0`), chained after B. Chain
-  order = allocation order = program order (§5.3.1).
-- Primary fill: the fetched line installs (one array write, every byte enable
-  asserted), A's lanes extract into A's gather buffer, the set is **pinned**
-  (chain non-empty — the chain pin is the only pin the design has, §5.3.1), the
-  primary is freed and B is promoted to chain head.
-- Next cycle: **store secondary** B drains — merges its bytes into the resident
-  line and pushes the **whole line** (all byte enables asserted, §5.3.2) to the
-  write buffer. If the write buffer is full the drain stalls, B stays allocated,
-  and L stays pinned (§5.3.2).
-- Next cycle: **load secondary** C drains — extracts from the **post-store**
-  resident line, so C observes B's value (§5.4 same-line RAW-across-miss
-  guarantee). C is freed, the chain empties, the pin clears.
+| Cycle | Event |
+|---|---|
+| 8 | `L0` accepted; **primary** allocated @11 (`is_store=0`), read issued; outcome @12 |
+| 13 | `S` accepted; its miss finds the matching `cache_line_addr` @16, so it does **not** write around: a **secondary** (`is_store=1`) is allocated there and its payload columns fill over the next four cycles. No external read; outcome @17 |
+| 18 | `L1` accepted; **secondary** (`is_store=0`) allocated @21, chained after `S`; outcome @22 |
+| 30 | the fetched line reaches the fill FSM (`B` = 30) |
+| 35 / 36 / 39 | install granted / pin set / tag installs — one array write, every byte enable asserted |
+| 40 | the primary's **GATHER replay** granted; `L0`'s lanes written @44; its release presented @41 |
+| 41 | the **store secondary** is granted — a SCATTER replaying its recorded lanes — merging into the resident line; its masked write record is staged @46 and its release is presented @42 |
+| 42 | the **load secondary** `L1` is granted, extracting from the **post-store** resident line, so it observes `S`'s value (§5.4 same-line RAW-across-miss); its lanes are written @46, its release presented @43, and the chain pin clears with it |
+| 47 / 48 | `S`'s write-buffer entry is committed and its drain staged / admitted at the port (P5.5) |
 
-Cycles, with `C = 1` for A's cmd and B/C staged on the two following cycles
-(P5, `MEM_LATENCY = 17`): A miss + external read @2, fill/install + A's extraction
-+ pin set @20, B's merge + write-buffer push @21, C's extraction (and its gather
-raising the writeback) @22, pin cleared @22.
+> **Flagged (spec silence — the row-qualified turnaround).** The two drain
+> cycles above take §5.3.1's chain rule literally: each member is granted its
+> predecessor's `N` after that predecessor's grant. The spec states a
+> reader-waits-for-writer rule only for the **install** case, where the primary's
+> replay is granted the cycle after the install completes rather than at the
+> install's own regrant. If the same qualification covers a *store compose* —
+> the row `L1` reads is the row `S` is composing into — `L1`'s grant moves to
+> `S_grant + N + 3` (@45 here) and its lanes to @49, while every other cycle in
+> the table stands. Nothing about the RAW guarantee moves either way: both
+> readings put `L1`'s array read strictly after `S`'s array write, which is what
+> §5.4 promises. The observable that separates them is the trailing secondary's
+> grant cycle, and `line_port_wait_drain_cycles` on the same construction.
 
-**Observables (spot):** external reads for L = **1** (A's primary; B and C
-inherit it — a store contributes no external read on this path); load C returns
-post-store data; chain order = load→store→load (program order); `pinned` set at
-the primary's install and cleared when the last secondary retires; the store
-produces no gather-buffer use, no writeback and no scoreboard clear.
+**Observables (spot):** external reads for L = **1** (`L0`'s primary; `S` and
+`L1` inherit it — a store contributes no external read on this path); `L1`
+returns post-store data; chain order = load→store→load = allocation order; the
+chain pin is set at the install's grant and cleared when the last secondary's
+release is presented; the store produces no gather-buffer use, no writeback and
+no scoreboard clear.
 
-**Insertion-order corollary (§5.4, "Not guaranteed").** B's write-buffer entry is
-inserted at its *drain* cycle (@21), not at its cache cycle (@3), so a younger
-store to a **different** line — which inserts immediately whether it hits or
-writes around — reaches external memory ahead of it. Cross-line store→store order is not
-preserved; same-line order is (a same-line successor either hits the installed
-line or chains behind B).
+**Insertion-order corollary (§5.4, "Not guaranteed").** `S`'s write-buffer entry
+is inserted at its *drain* (@46), not at its cache cycle (@16), so a younger
+store to a **different** line — which inserts at its own `C+N+8`, whether it hit
+or wrote around — reaches external memory ahead of it. Cross-line store→store
+order is not preserved; same-line order is (a same-line successor either hits the
+installed line or chains behind `S`).
 
 ### C5 — Store hit, write-through *(exact cmd path; spot completion)*
 
@@ -643,40 +820,47 @@ Driver: store hitting a resident line L.
 
 | Cycle | Event |
 |---|---|
-| 1 | coalescing stages store cmd (§5.2; stores are sequenced in place, no gather buffer) |
-| 2 | cache store **hit**: the lane→line compose lands in the data array under its byte enables (§5.3 *Write hit*) **and** the full line — every byte enable asserted (§5.3.2) — is staged into the write buffer; the push latches at the cycle boundary (registered FIFO, not fall-through) |
-| 3 | the entry is committed and submittable: the cache stages a write request into the memory interface's registered write-request slot, gated on the COMBINATIONAL-backward `next_request_stall()` (hardwired clear on the `fixed` backend, §5.6) |
-| 4 | memory interface admits the write |
+| 8 | `C`: the store cmd is accepted (§5.2; stores are sequenced in place, no gather buffer) |
+| 10 / 11 | verdict **hit** / the disposition is registered |
+| 12 | **granted** the lane↔line network; the store's payload beat bus starts here (`dtake`), beat *p* standing at `grant+p` |
+| 13 | the attempt's outcome is published |
+| 16 | the compose tap: the per-byte AND-OR merge lands in the data array under its byte enables, and publishes the same products to the write path (`C+8 .. C+N+7`) |
+| 17 | one **masked** write record — the bytes this store's lanes named, every other enable clear (§5.3.2) — is staged into the write buffer (`C+N+8`) |
+| 18 | the entry is committed, and its drain is staged into the memory interface's registered write slot, gated on the COMBINATIONAL-backward `next_request_stall()` (hardwired clear on the `fixed` backend, §5.6) |
+| 19 | the memory interface admits the write |
 | ~ | the **write completion** returns on the separate write-completion channel and is drained unconditionally, ≤ 1/cycle (§5.3.3), carrying **no cache-side accounting** — it retires the write from the backend's outstanding set, which is what kernel completion waits on (§5.6.1). Timing per backend — flagged |
 
 **Observables:** the store produces **no register writeback and no scoreboard
-clear** (§5.2, §8); write-buffer occupancy 1 then drains; **nothing is pinned** —
-under write-through + no-write-allocate a queued write-through pins nothing
-(§5.3.1 *Line pinning*), and the §5.4 store→load ordering a residency lock would
-have bought is provided at the external port instead (C5c). The fixed-backend
-write-completion latency is not pinned by the spec — flagged.
+clear** (§5.2, §8); write-buffer occupancy 1 for exactly one cycle (18) then
+drains; **nothing is pinned** — under write-through + no-write-allocate a queued
+write-through pins nothing (§5.3.1 *Line pinning*), and the §5.4 store→load
+ordering a residency lock would have bought is provided at the external port
+instead (C5c). The fixed-backend write-completion latency is not pinned by the
+spec — flagged.
 
 ### C5b — Store miss, write-around: the compose-only pass *(exact cmd path)*
 
 Driver: store whose line L is **absent** from L1, with **no** MSHR outstanding
-for L. This is the design's dominant store form (§5.6.1), and the path the
-retired write-allocate policy did not have.
+for L. This is the design's dominant store form (§5.6.1).
 
-| Cycle | Event |
-|---|---|
-| 1 | coalescing stages store cmd — a leader-elected line request carrying its lane mask, exactly as for a store hit (§5.2) |
-| 2 | cache store **miss**; the same-line MSHR scan (§5.3.1) finds no match → **write-around**. The request occupies the lane↔line network for its own phased charge (§5.3 — one beat here at the one-beat pin) as a **compose-only pass**: the per-byte lane merge still resolves, but the array write is suppressed because the line is not resident (§5.3.1 *RTL note*). One **masked** write-buffer entry is staged — line address + the named bytes + their byte enables, the rest of the enables clear (§5.3.2) — latching at the cycle boundary. **No MSHR, no external read, no tag install, no pin** (§5.3) |
-| 3 | entry committed and submittable; cache stages the write request (gated on `next_request_stall`, as C5) |
-| 4 | memory interface admits the masked write; its bytes reach memory under the port's per-beat byte enables (§5.6.1) |
+Every cycle is C5's, unchanged: accepted @8, verdict @10, act @11, granted @12,
+outcome @13, tap @16, record staged @17, drain staged @18, admitted @19. The
+three differences are all off the cycle axis:
+
+- at @11 the same-line MSHR scan (§5.3.1) finds no match, so the fork taken is
+  **write-around**: no MSHR, no external read, no tag install, no pin;
+- the @12 grant runs a **compose-only pass** — the per-byte lane merge still
+  resolves and still feeds the tap, but the array write is suppressed because
+  the line is not resident (§5.3.1 *RTL note*);
+- the staged record's byte enables are a strict subset of the line rather than
+  all 128 — the one externally visible difference from C5's entry.
 
 The compose-only pass costs a store hit's occupancy **exactly**: §5.3's beat
 sequencer has no population-dependent early exit and no residency term, so the
-same lane group costs the same whether or not the line is resident — the single
-cycle above at the degenerate one-beat pin, and the phased charge
-`N = Σ_p max(1, quarters touched by phase p)` ∈ [4, 16] at the shipped banked
-default (4 for the unit-stride store this trace uses). Write-around is a
-*policy* saving on allocation and external reads, not a cycle saving on the
-line port.
+same lane group costs the same whether or not the line is resident — one beat at
+this anchor, and the phased charge `N ∈ [4, 16]` at the shipped banked pin (4 for
+the unit-stride store this trace uses). Write-around is a *policy* saving on
+allocation and external reads, not a cycle saving on the line port.
 
 **Observables:** external **reads = 0** and MSHRs allocated = **0** — the store
 touches neither gate that could stall it on cache state: `MSHR_FULL` is
@@ -684,9 +868,7 @@ unreachable (it consumes no MSHR) and `LINE_PINNED` is unreachable (it installs
 no tag), so it is admitted on write-buffer depth and lane↔line availability alone
 (§5.3.1 *Allocation*). `WRITE_BUFFER_FULL` backpressure and the coalescer retry
 path are identical to a store hit's (§5.3). L1 residency for L is **unchanged**:
-a subsequent load to L misses and fetches. The write-buffer entry's byte enables
-are a strict subset of the line rather than all 128 — the one externally visible
-difference from C5's entry.
+a subsequent load to L misses and fetches.
 
 > **Flagged (counter attribution).** The spec does not say whether a
 > written-around store increments the cache **miss** counter. It is a miss by the
@@ -698,84 +880,63 @@ difference from C5's entry.
 > `external_reads += 0`) and flags it; a simulator divergence here is a counter
 > definition to settle, not a timing finding.
 
-### C5c — Store miss then same-line load: the read-ordering screen *(exact, two flagged hops)*
+### C5c — Store miss then same-line load: the read-ordering screen *(exact)*
 
 Driver: the write-around store of C5b to line L, followed by a load whose lanes
-alias L, arriving while the store's write-buffer entry is still resident. This is
-the store→load ordering scenario in its post-write-allocate form: with nothing
-allocated, nothing installed and nothing pinned, the ordering is carried entirely
-by §5.3.2's **read-ordering screen** plus the external port's same-address rule
-(§5.4, §5.6.1).
+alias L. This is the §5.4 store→load scenario in its post-write-allocate form:
+with nothing allocated, nothing installed and nothing pinned, the ordering rests
+entirely on **submission order at the external port** — §5.3.2's read-ordering
+screen plus §5.6.1's same-port rule.
 
-Store cmd staged at `C = 1` (C5b); the load is a separate FIFO entry, so the
-coalescer stages its cmd at 2 (one line request per cycle, §5.2) and the cache
-consumes it at 3.
+§5.4's guarantee is *within a warp*, so the load is the store's same-warp
+successor and §5.2's same-warp serialization sets its acceptance: `C' = C + 12`.
 
 | Cycle | Event |
 |---|---|
-| 1 | store cmd staged |
-| 2 | store **miss** → write-around; masked write-buffer entry staged (C5b). Load cmd staged |
-| 3 | write-buffer entry **committed** (occupancy 1) and its drain staged into the interface's write slot. The load's cmd is consumed: L is absent (the write-around installed nothing) → **load miss**, primary MSHR allocated. Its external read's line address matches the resident write-buffer entry → **ineligible this cycle** (§5.3.2). The screen's scan *includes* an entry whose drain was already staged this cycle, so the hold fires even though the write is leaving; `read_screen_hold_cycles += 1` |
-| 4 | write admitted by the memory interface. The write buffer's committed occupancy is now empty, so the read is eligible: the cache stages the external read |
-| 5 | memory interface admits the read — a whole cycle behind the write, which is precisely what §5.4's invariant asks for |
-| 22 | fill-extract (`extread + 18`, P5) and the gather raises its writeback the same cycle |
-| 23 | (full pipeline) arbiter commits the 32-lane writeback; scoreboard clear visible @24 |
+| 8 | store cmd accepted (`C`) |
+| 12 | store granted; compose-only pass |
+| 17 | the store's masked record is staged into the write buffer |
+| 18 | the record is committed (occupancy 1 — its **whole residency window**) and its drain is staged into the transport's write slot |
+| 19 | the memory interface **admits the write** |
+| 20 | the load's cmd is accepted (`C' = C+12`, the same-warp cadence) |
+| 22 | verdict: L is absent — the write-around installed nothing — so **load miss** |
+| 23 | primary MSHR allocated; its read is issued |
+| 24 | the read is published at the transport and spends its warm-up cycle. The screen scans the **committed** write buffer, which has been empty since 19: **no match**, `read_screen_hold_cycles += 0` |
+| 25 | the read takes the wrapper face — six cycles behind the write, which is what §5.4's invariant asks for |
+| 42 | `B` (`C'+MEM_LATENCY+5`); the rest of the fill follows P5.3, the writeback request standing @60 |
 
-**The screen costs exactly one cycle here.** The same load with no matching write
-in the buffer would submit its read @3 and fill @21 (P5 verbatim); the screen
-pushes both out by 1. The cost is bounded by the number of matching entries ahead
-of it in FIFO order, not by memory latency — the screen waits on *drain*
-(submission), never on completion.
+**The screen is slack on this shape, and the schedule is what orders the two.**
+A store's record reaches the write slot at `C+N+9`, while the earliest same-line
+read that could race it is published at `C'+4`. Even for a *cross-warp* load —
+accepted at the store's `N+6` client cadence, the tightest legal spacing — that
+is `C+N+10`, exactly **one cycle after** the record's single resident cycle
+closes. So on the `fixed` backend, where the buffer drains every cycle and holds
+at most one entry, no two-entry store→load pair can land inside the screen's
+window at either line-port pin; the write is always already at the port.
 
-**Why the screen cannot be beaten by a same-cycle race.** The cache accepts one
-command per cycle (§5.3.3), so an earlier same-line store's cache cycle is always
-strictly before the later load's. Its write-buffer push therefore latches at a
-boundary the load's miss evaluation has already passed, and the screen — which
-reads *committed* occupancy — can never look at an empty buffer that is about to
-contain the store. No additional interlock is needed to close that window.
+**What the screen is for, then.** It covers the window a write *sits* in the
+buffer, which on this backend is one cycle and in general is however long the
+drain is blocked — `next_request_stall` asserted (DRAMSim3's write region
+saturated), or several entries queued ahead. Widening that window is the only
+way to exercise the hold, and it is what the unit suites do
+(`test_cache_write_around.cpp` blocks the drain outright). Past submission the
+ordering is the port's job (§5.6.1). The two mechanisms tile the whole window
+with no hole and no overlap — which is why the design needs neither a residency
+lock nor a write-completion wait to close store→load.
 
-**The screen's window is exactly complementary to the port's guarantee.** An
-entry is visible to the screen from the cycle its push commits (here 3) through
-the cycle its drain is staged **inclusive** — §5.3.2 says the scan includes an
-entry whose drain was already staged this cycle. And an entry leaves the buffer
-*by being staged into the write slot*, i.e. by being presented to the port. So a
-read that the screen lets through is, by construction, a read whose same-line
-predecessors have all already been presented, which is precisely §5.4's
-invariant; past that point ordering is the port's job (§5.6.1). The two
-mechanisms tile the whole window with no hole and no overlap — which is why the
-design needs neither a residency lock nor a write-completion wait to close
-store→load.
+**Why no same-cycle race is left.** The cache accepts one command per cycle
+(§5.3.3), so an earlier same-line store's cache cycle is always strictly before a
+later load's, and every hop downstream of it — grant, tap, record, drain — is a
+fixed offset from that cycle. The screen reads *committed* occupancy, so it can
+never look at an empty buffer that is about to contain the store; and when the
+buffer is empty for real, the record is already at the port.
 
-> **Flagged (shape sensitivity, not a cycle).** With a single store and a
-> single-entry drain, that window is **one cycle wide**, so whether this minimal
-> shape exercises the screen at all depends on a hop the spec does not pin: the
-> coalescer's *entry-to-entry turnaround*. §5.2 says the unit pulls the next FIFO
-> entry once the residual mask empties, and this document's C1/C3 convention has
-> the pull, the gather-buffer claim and the first line request land in one cycle —
-> extending that across entries gives the load cmd @2 and the miss @3, on the
-> screen's one live cycle, as tabled above. A one-cycle-slower turnaround puts the
-> miss at 4, by which time the entry has been staged out, and the screen **does
-> not fire**: `read_screen_hold_cycles == 0` and the read submits at 4
-> unencumbered. Note what does *not* change under either reading — the write is
-> still presented to the port strictly before the read (that is the
-> complementary-window argument above), so §5.4's guarantee holds either way.
-> Only the counter and the +1 cycle move. A measured
-> `read_screen_hold_cycles == 0` on this shape
-> is therefore evidence about the turnaround hop, not about the screen; widening
-> the window (a `next_request_stall` backpressure arm, unavailable on the `fixed`
-> backend) is what would test the screen independently of it.
-
-**Observables (robust to both flags):** external reads = 1, external writes = 1,
-with the **write admitted first**; MSHRs allocated = 1 (the load's primary only —
-the store allocated none, so this is *not* a chain and nothing is pinned); the
-load's returned value reflects the store (§5.4 same-address store→load, closed by
-submission order plus §5.6.1's same-port ordering rather than by residency).
-
-**Observables (conditional on the turnaround reading taken above):**
-`read_screen_hold_cycles == 1` and the load's writeback lands 1 cycle later than
-the unscreened C2 shape. Under the slower-turnaround reading both become 0 while
-every observable in the previous paragraph is unchanged — which is what makes the
-first list the contracted one.
+**Observables:** external reads = 1, external writes = 1, with the **write
+admitted first** (@19 against the read's @25); MSHRs allocated = 1 (the load's
+primary only — the store allocated none, so this is *not* a chain and nothing is
+pinned); `read_screen_hold_cycles == 0`; the load's returned value reflects the
+store (§5.4 same-address store→load, closed by submission order plus §5.6.1's
+same-port ordering rather than by residency).
 
 > **Flagged (sub-cycle).** The spec does not say whether the screen defers only
 > the *read submission* or the whole miss command. §5.3.2 words it as an external
@@ -783,11 +944,11 @@ first list the contracted one.
 > combinational-backward qualification of a forward edge "with no extra cycle when
 > it does not fire" — which reads as gating the staging of the read request, not
 > the command. This reference therefore fixes the choice that the **MSHR is
-> allocated on the miss cycle (3) and only its external read slips to 4**. The
-> alternative reading — the command is refused and re-staged by the coalescer,
-> allocating at 4 — produces the identical read/fill cycles for this scenario but
-> differs observably in two places: MSHR occupancy over cycle 3, and what a
-> *second* same-line access presented at cycle 4 finds (a merge target under the
+> allocated on the act cycle (`C'+3`) and only its external read slips**. The
+> alternative reading — the command is refused and re-staged by the coalescer —
+> produces the identical read/fill cycles for this scenario but differs
+> observably in two places: MSHR occupancy over the held cycle, and what a
+> *second* same-line access presented meanwhile finds (a merge target under the
 > chosen reading, no MSHR at all under the alternative). A divergence at those two
 > observables is a finding to triage against this flag, not automatically a
 > reference error.
@@ -797,33 +958,59 @@ first list the contracted one.
 Driver: scattered load whose lanes address **> 4** distinct missing lines (4
 MSHRs), one lane per line so each leader election produces a single-lane request.
 
-- lines 0–3 allocate the 4 primaries (misses @2,@3,@4,@5; each issues a read).
-- line 4's miss @6 finds no free MSHR → **`MSHR_FULL`** stall (§5.3.1);
-  coalescing holds until a fill frees a slot.
-- The first read (lane 0) admitted @3, response @20, fill @21, MSHR freed in
-  `next_` @21 → **reusable @22** (registered MSHR file, §5.3.1 — no same-cycle
-  free→reuse). lane 4 allocates ≈ @22.
+- the groups are paced by the coalescer's within-entry miss cadence of 7
+  (C3): accepted @8, @15, @22, @29, @36; the four primaries allocate @11, @18,
+  @25, @32 and each issues a read.
+- the 5th group's act @39 finds **no free MSHR** → **`MSHR_FULL`** (§5.3.1). The
+  attempt **waits in place**, re-tested each cycle against the verdict already in
+  hand (§5.3) — the coalescer is held by `cmd_stall` and re-elects nothing.
+- an entry is freed by its **own drain**, not by its install: the first
+  primary's fill lands `B` = 30, its replay is granted @40, the release is
+  presented @41, and the registered file makes the slot reusable @42. The held
+  command allocates ≈@42.
 
-**Observables (spot):** stall reason `MSHR_FULL` for ≈ cycles 6–21; the 5th
-request waits until the first fill (~16 cycles); per-cycle stall counter
-attributes the bubble to MSHR exhaustion, not the frontend.
+**Observables (spot):** stall reason `MSHR_FULL` over ≈ cycles 39–41, and
+`mshr_stall_cycles` accordingly; external reads = one per unique line, never
+more (address layout permitting — see the aliasing note in the resolutions); the
+per-cycle stall counter attributes the bubble to MSHR exhaustion, not the
+frontend. Note what makes this window *narrow* on this shape: the file is now
+occupied from allocate to drain, which is much longer than a fill-freed file, but
+the coalescer's 7-cycle group cadence has already spread the four allocations
+over 24 cycles, so the fifth request arrives most of a fill later than the first.
 
-### C7 — Gather-port contention, FILL > HIT *(spot, optional)*
+### C7 — Gather-port contention, FILL > secondary > HIT *(spot, optional)*
 
-When a fill (FILL) and a hit-path extraction (HIT) target the single gather
-line-extraction port on the same cycle, FILL wins and HIT retries the next cycle
-(§5.2.1, §5.3.1 *Port model*, priority FILL > secondary > HIT).
+When more than one of {fill install, secondary drain, hit-path extraction} is
+ready at a regrant of the single lane↔line network, priority is
+**FILL > secondary drain > HIT** and the losers retry (§5.2.1, §5.3.1 *Port
+model*). Two properties of the shipped arbitration matter more than the cycle:
 
-**Observables (spot):** on a constructed collision, the hit path stalls exactly
-1 cycle; `fill_conflict_retry_cycles` (or the port-contention counter) ≥ 1.
-Deterministic construction in isolation requires landing a fill on the exact
-cycle a serialized hit wants the port — flagged as hard to reproduce by hand.
+- the priority is evaluated at the **command rank's load** and **never
+  re-decided**, so an operation already in the rank is committed — a fill that
+  becomes ready behind a waiting hit takes the network *after* it rather than
+  displacing it;
+- a loser waits for the next **regrant**, which is the occupant's own `N` beats,
+  not a fixed cycle: one at this anchor, four at the banked pin's floor.
+
+**Observables (spot):** on a constructed collision the hit path is refused
+(`PORT_BUSY`, re-staged by the coalescer) for the occupant's `N`, and the
+per-loser port counters move — `line_port_wait_cmd_cycles` for a refused client
+command, `line_port_wait_fill_cycles` / `line_port_wait_drain_cycles` for a
+deferred fill or chain drain — against `line_port_busy_cycles`. (The distinct
+`fill_conflict_retry_cycles` counts the *tag array's* same-cycle fill/lookup
+retry, §5.3, not this network's contention.) Deterministic
+construction in isolation requires landing a fill on the exact cycle a serialized
+hit wants the port — flagged as hard to reproduce by hand.
 
 ---
 
 ## Group D — Memory through the full pipe
 
-### D1 — Load-use: scoreboard clears via gather writeback *(exact, soft edges flagged)*
+Group D is derived at the shipped **banked quarter port** (`N = 4` for the
+quarter-aligned unit-stride warps used here — see the line-port pin), which is
+the configuration the full timing model runs.
+
+### D1 — Load-use: scoreboard clears via gather writeback *(exact)*
 
 ```
 I0: LW  x5, 0(x1)     # x1 preloaded base; all 32 lanes in one resident line (coalesced hit)
@@ -831,27 +1018,43 @@ I1: ADD x6, x5, x3    # RAW load-use on x5
 ```
 
 LW issues @3; `set x5` visible @4. The load is **variable-latency** — its
-scoreboard clear is driven by the gather-buffer writeback (§5.2.1, §8), **not**
-by a fixed P2 offset. Chain (stated edges; addr-gen→FIFO→coalescing edges
-flagged):
+scoreboard clear is driven by the gather buffer's writeback (§5.2.1, §8), **not**
+by a fixed P2 offset. Every hop is now pinned by P5, front end included:
 
 | Phase | Cycle | Note |
 |---|---|---|
 | issue | 3 | set x5 pending |
-| operand-collect | 4 | reads base register |
-| LDST addr-gen | 5–8 | `ceil(32/8)=4` cycles (§4.3, §5.1) |
-| addr-gen FIFO entry visible | 9 | decoupling FIFO (§5.1) |
-| coalescing cmd (= P5 `C=9`) | 9 | claim gather, coalesced cmd |
-| cache hit extract | 10 | all 32 lanes (C1 shape) |
-| gather writeback | 11 | arbiter commits; clear x5 visible @12 |
-| dependent I1 issues | **12** | RAW released |
+| operand-collect | 4 | reads the base register |
+| LD/ST accept (`A`) | 5 | P2's issue → unit-input offset |
+| addr-gen walk | 5–8 | the four beat selects, `BEATS = ceil(32/8)` (§5.1) |
+| addr-gen drain | 9 | occupancy is `BEATS + 1` |
+| meta reaches the FIFO | 10 | the final beat record carries it |
+| meta head visible (`X`) | 11 | show-ahead FIFO; the coalescer's start decision rides it |
+| unload beats | 12–15 | the last pops the meta and arms the gather claim (visible 16) |
+| ELECT / MATCH | 16 / 17 | one line request for the whole warp |
+| cache accepts (`C`) | 18 | `C = A + 13` |
+| verdict / act / grant | 20 / 21 / 22 | tag hit, disposition registered, network granted |
+| lanes written | 29 | `C+N+7`, all 32 slots visible atomically |
+| completion readable; pick | 30 | registered per-buffer level |
+| **writeback request stands; arbiter commits** | 33 | `W+4`; clear x5 visible @34 |
+| dependent I1 issues | **34** | RAW released |
 
-**Observables:** I1 issue cycle ≈ 12; the load's scoreboard clear is tied to the
-gather writeback (a *miss* would push this out by ~17, demonstrating the variable
-latency); committed snapshot shows the warp resting on a load-use RAW reason
-through the load window. The addr-gen→FIFO→coalescing handoff carries ±1 edge
-ambiguities (flagged) — the *invariant* (clear via gather, dependent stalls until
-then) is exact.
+**Observables:** issue → dependent-issue = **31** cycles for a hit; the load's
+scoreboard clear is tied to the gather writeback, not to any fixed offset;
+committed snapshot shows the warp resting on a load-use RAW reason through the
+whole window. The front end is **13 of those cycles before the cache is even
+addressed** (`A → C`), which is the single largest term at a hit and the reason a
+hit's issue-to-use latency is dominated by address generation and election
+rather than by the array.
+
+**The same trace on a cold line** — the shape the full-pipeline harness actually
+runs, since a first touch cannot hit — replaces the `C+N+7` row with P5.3's fill
+chain: allocate @21, read on the face @23, `B` @40, install granted @45, tag
+installs @52, the primary's replay granted @53, its lanes written @60, request
+stands and the arbiter commits @**64**, clear visible @65, dependent issues @65.
+A miss therefore costs `MEM_LATENCY + 14` = 31 cycles more than the hit, of which
+`MEM_LATENCY` is the backend and 14 is the install/replay split plus the read's
+publish and warm-up.
 
 ### D2 — Load preempts fixed-latency writeback: writeback stall *(2W, spot)*
 
@@ -864,11 +1067,12 @@ register flip; the scheduler early-returns and freezes its bitmap/countdowns/RR
 pointer). The next cycle re-evaluates identically and the now-uncontested fixed
 unit writes back.
 
-**Construction sketch.** Choose issue cycles so that, for some load issued at
-`Tload` (writeback at `Tload + load_latency`) and some fixed op issued at `Tfix`,
-`arbiter_consume(Tfix) == ` the load's gather writeback cycle. The load latency
-is variable (gather), so align using a coalesced **hit** (predictable ~cmd+2 from
-its FIFO arrival) against, e.g., an ALU op (`arbiter_consume = Tfix+3`).
+**Construction sketch.** The load's writeback cycle is no longer soft: a
+coalesced **hit** issued at `Tload` stands its request — and is consumed by the
+arbiter — at `Tload + 30` (D1), so aligning it against an ALU op
+(`arbiter_consume = Tfix + 3`) means issuing the ALU op at `Tfix = Tload + 27`.
+Aligning against a **miss** additionally needs `MEM_LATENCY` in the arithmetic
+and is not worth the fragility; the hit form is the deterministic one.
 
 **Observables (spot):** `fixed_writeback_preempted_cycles ≥ 1`; `total_cycles`
 is exactly 1 greater than the same workload with the collision removed; on the
@@ -1813,10 +2017,14 @@ Wired up in two test files on the default `fixed` backend:
 `sim/tests/test_reference_traces.cpp` (full-pipeline groups A, B, D, E) and
 `sim/tests/test_reference_memory_traces.cpp` (subsystem-direct group C,
 ticking coalescing→cache→memory-interface→gather one cycle at a time in the
-exact `TimingModel::tick()` order). Groups A, B, D matched the reference with
-**no divergence**. The memory harness **corrected the reference's P5 fill-region
-edge accounting by one cycle** (and surfaced one test-only address-aliasing
-artifact) — see [Ambiguities — resolution](#ambiguities--resolution-against-the-simulator).
+exact `TimingModel::tick()` order), with the memory groups additionally checked
+against `sim/tests/test_memory_path_composed_timing.cpp`, whose four composed
+pins run the same chain at the shipped banked port. Groups A and B matched the
+reference with **no divergence**. The memory groups (P5, C, D) are derived from
+§5.1–§5.6.1's normative schedules and match on every edge, at both line-port
+pins; two hops in P5 were **fixed by reading rather than derived free** and are
+recorded as flags, not as measurements — see
+[Ambiguities — resolution](#ambiguities--resolution-against-the-simulator).
 Group E's three absolute-cycle cases (E1/E4/E5) match, including the two
 flagged sub-cycle hops (the FIFO-accept/SMEM-request intra-unit timing and
 the accept→grant→fill-decision two-hop reading). Their absolute numbers have
@@ -1845,37 +2053,64 @@ cycle alone. Highlights, with measured actuals:
 | B2 forward-taken redirect (issue diff) | 6 (`T+5`) | 6 | ✅ exact |
 | B4 JALR always-mispredict redirect | 5 (`T+5`) | 5 | ✅ exact |
 | B-loop predictions / mispred / flush | 5 / 1 / 1 | 5 / 1 / 1 | ✅ |
-| D1 load-use latency; dep after gather wb | ≥17; yes | 24; yes | ✅ |
-| C1 coalesced-**hit** cmd→gather-raises wb | 2 | **1** | ⚠️ ref −1 (corrected) |
-| C2 coalesced-**miss** cmd→miss (cmd edge) | 1 | 1 | ✅ |
-| C2 miss→fill | `MEM_LATENCY+2` | **`MEM_LATENCY+1`** (18) | ⚠️ ref −1 (corrected) |
-| C2 fill→gather-raises wb | 1 | **0** (same cycle) | ⚠️ ref −1 (corrected) |
-| C3 fully-scattered cadence (first→last line) | 31 (1 cmd/cyc) | 31 | ✅ |
-| C5 store hit: write-through, no gather wb | yes | yes | ✅ |
-| C6 5th miss stalls `MSHR_FULL`; reads | yes; 5 | yes; 5 | ✅ |
+| P5.1 front end, LD/ST accept → cache accepts | 13 | 13 | ✅ exact |
+| C1 coalesced-**hit** cmd → writeback request (`N+11`) | 12 | 12 | ✅ exact |
+| C2 coalesced-**miss** cmd → MSHR allocate | 3 | 3 | ✅ |
+| C2 allocate → read on the wrapper face (publish + warm-up) | 2 | 2 | ✅ (flagged hop) |
+| C2 cmd → `B` (`MEM_LATENCY+5`) | 22 | 22 | ✅ exact |
+| C2 `B` → install grant | 5 | 5 | ✅ |
+| C2 install grant → the primary's lanes (`N_fill+N+7`) | 9 | 9 | ✅ |
+| C2 lanes → writeback request stands (`W+4`) | 4 | 4 | ✅ |
+| C2 net cmd → writeback request (`MEM_LATENCY+23`) | 40 | 40 | ✅ exact |
+| C3 within-entry group cadence, all-**miss** form | 7 | 7 | ✅ exact |
+| C3 within-entry group cadence, all-**hit** form | 8 | — | derived (harness runs the miss form) |
+| Across-entry accept cadence, distinct warps / same warp (banked) | 6 / 12 | 6 / 12 | ✅ exact |
+| C5/C5b store cmd → write-through staged at the port (`N+9`) | 13 (banked) | 13 | ✅ exact |
+| C5b written-around store: external reads; MSHRs allocated | 0; 0 | 0; 0 | ✅ |
+| C5c `read_screen_hold_cycles`, minimal store→load pair | 0 | 0 | ✅ |
+| C6 5th distinct miss stalls `MSHR_FULL`; one read per unique line | yes; yes | yes; yes | ✅ |
+| D1 cold miss, LD/ST accept → arbiter commit (banked) | 59 | 59 | ✅ exact |
+| D1 dependent issue after the gather writeback | commit+1 | commit+1 | ✅ |
 | E1 single-TMMA completion from idle (`T=3`) | 67 | 67 | ✅ exact (re-derived post-staging-buffer, then after the `L`, accumulate-RMW, input-stage and decide/act changes — see resolution 8) |
 | E4(b) `TMEMRD` unit-accept after the `TWAIT` drain / commit-issue offset | `C+4`; 1 | `C+4`=71; 1 | ✅ |
 | E5 first post-`TWAIT` dependent issue | `C+4` | `C+4`=71 | ✅ |
 
-**Store-path scenarios are unmeasured after the write-policy change.** The L1
-policy moved from write-through + write-allocate to write-through +
-no-write-allocate, which deleted the store-primary MSHR, the write-allocate line
-fetch and the write-ack pin outright. C4b was re-derived onto the surviving
-mechanism (a store secondary on a **load** primary's chain), C5's pin rows were
-removed, and C5b/C5c were added for the two paths the new policy creates
-(write-around, and the read-ordering screen that replaces the pin as the
-store→load ordering mechanism). **None of the four carries a measured actual
-yet** — the table above is unchanged from the pre-change comparison, and the
-first re-measurement of Group C is the event that either confirms these
-derivations or produces findings to triage against the flags in C5b/C5c.
+**Where the memory numbers come from.** The Group C rows are the subsystem
+harness's milestones at the one-beat anchor; its cycle origin coincides with this
+document's `X = 1`, so its absolute cycles *are* the ones tabled in Group C:
+`t_cmd` 5 (the meta pop), `t_miss` 8 (`C`), `t_extread` 12, `t_fill` 35 (the
+install's grant), `t_wb` 47 — the last being the cycle whose commit makes the
+request readable at 48. Each milestone is "the cycle whose commit made the
+signal visible", which is this document's event cycle for anything registered
+that cycle and one less for anything read the cycle after. The banked rows are
+`test_memory_path_composed_timing.cpp`'s composed pins, whose tick 1 is the AGU
+accept: client face 14, external read 18, write-through 27, hit writeback request
+28, miss writeback request 50 — the last two under the same
+one-less-than-readable convention. The cadence rows are
+`test_coalescer_two_slot.cpp`'s. D1 is the full-pipeline run: the load's stamped
+`issue_cycle` (its unit accept) 5, its arbiter commit 64, the dependent's stamped
+`issue_cycle` 67.
 
-Group-C structural facts and D2 are asserted by the pre-existing suite (all
-green as of the pre-change run): `test_cache` (coalesced-hit 32-slot fill, MSHR
-exhaustion; its write-ack-pin assertion covered a mechanism the design no longer
-has), `test_cache_mshr_merging` (same-line
-`external_reads == 1`, secondary drain ordering, MSHRFile freed-this-cycle not
-reusable until next), `test_coalescing` (32-way serialization), and
-`test_instruction_latency` (load preempts fixed-latency writeback →
+**What is still derivation-only.** C4a and C4b are not measured as whole traces
+— their structural facts (one external read per line, chain order, the
+freed-this-cycle-not-reusable rule) are asserted by `test_cache_mshr_merging`,
+but no test pins their drain cycles, and C4b's trailing-secondary grant carries
+the row-turnaround flag. C5c's **positive** screen case is likewise unmeasured on
+this shape by construction: the derivation says a free-draining write buffer
+cannot produce a hold, and `test_cache_write_around.cpp` corroborates it from the
+other side — it has to block the drain outright to open the window. C3's all-hit
+cadence is derived; the harness runs the all-miss form.
+
+D2 and the remaining Group-C structural facts are asserted by the standing
+suite: `test_cache` (coalesced-hit 32-slot fill, MSHR exhaustion),
+`test_cache_mshr_merging` (same-line `external_reads == 1`, secondary drain
+ordering, the registered MSHR file's free→reuse gap), `test_cache_write_around`
+(the write-around fork, the screen, no pin on a write-through),
+`test_l1_client_face` (the two outcome cycles, the read warm-up, the row-qualified
+store turnaround, the drain-anchored MSHR window), `test_line_port_beats` and
+`test_l1_bank_cost` (the phased walk's charge and priority), `test_coalescing`
+and `test_coalescer_two_slot` (32-way serialization and the two entry cadences),
+and `test_instruction_latency` (load preempts fixed-latency writeback →
 `fixed_writeback_preempted_cycles == 1`, latency slips exactly 1/preemption).
 
 ---
@@ -1895,17 +2130,17 @@ counters are cited only where a scenario calls them out.
 | B1, B3 | `branch_flushes=0`; `branch_predictions`; shadow-window snapshot |
 | B2, B4 | `branch_flushes=1`; `branch_mispredictions=1`; first redirected issue cycle |
 | B5 | `branch_flushes=1` & `branch_mispredictions=1` (not 2); `fixed_writeback_preempted_cycles≥1` |
-| C1 | writeback cycle; external reads=0; cache hits=1 |
-| C2 | writeback cycle; external reads=1; cache misses=1 |
-| C3 | writeback cycle (~+31 vs C1); cache hits=32 |
-| C4a | external reads=1 for the shared line; secondary drain ordering |
-| C4b | external reads=1 for the shared line (the store contributes none); chain order load→store→load; post-store value at the trailing load secondary; chain-pin lifetime (install → last secondary retires) |
-| C5 | no writeback / no scoreboard clear; write-buffer occupancy; nothing pinned |
-| C5b | external reads=0; MSHRs allocated=0; masked (partial-byte-enable) write-buffer entry; L residency unchanged; neither `MSHR_FULL` nor `LINE_PINNED` reachable |
-| C5c | external write admitted before the external read; MSHRs allocated=1 with nothing pinned; post-store load value. Conditional on the flagged coalescer turnaround: `read_screen_hold_cycles`=1 and load writeback +1 cycle vs the unscreened C2 shape |
-| C6 | `MSHR_FULL` stall window; 5th-request wait ≈ first-fill latency |
-| C7 | hit-path 1-cycle stall; `fill_conflict_retry_cycles≥1` |
-| D1 | dependent issue cycle; clear-via-gather (not fixed offset) |
+| C1 | writeback-request cycle (`C+N+11`); external reads=0; cache hits=1 |
+| C2 | the five P5 edges (allocate, `B`, install grant, lanes, request); external reads=1; cache misses=1; MSHR occupied to its own drain |
+| C3 | writeback-request cycle (+248 vs C1); per-group cadence 8 hit / 7 miss; cache hits=32 |
+| C4a | external reads=1 for the shared line; the secondary's lanes one port period behind the primary's; serialized writeback requests |
+| C4b | external reads=1 for the shared line (the store contributes none); chain order load→store→load; post-store value at the trailing load secondary; chain-pin lifetime (install grant → last release); the trailing secondary's grant cycle (row-turnaround flag) |
+| C5 | no writeback / no scoreboard clear; write-buffer occupancy 1 for one cycle; nothing pinned |
+| C5b | identical cycles to C5; external reads=0; MSHRs allocated=0; masked (partial-byte-enable) write-buffer entry; L residency unchanged; neither `MSHR_FULL` nor `LINE_PINNED` reachable |
+| C5c | external write admitted before the external read (`C+N+10` vs `C'+5`); MSHRs allocated=1 with nothing pinned; `read_screen_hold_cycles`=0 on this shape; post-store load value |
+| C6 | `MSHR_FULL` stall window (act → the first drain's release + 1); one external read per unique line |
+| C7 | the hit path refused for the occupant's `N`; the `line_port_wait_*` counter of whichever path lost ≥ 1; priority not re-decided after the rank's load |
+| D1 | dependent issue cycle = arbiter commit + 1; clear-via-gather (not a fixed offset); front end = 13 of the total |
 | D2 | `fixed_writeback_preempted_cycles≥1`; `total_cycles` +1; frozen-cycle issue gap |
 | E1 | absolute `TMMA` completion cycle from idle (`tensor_mma_count` delta) |
 | E2, E3 | relative completion spacing/identity — covered by the dedicated tensor suite, not re-added here |
@@ -1950,88 +2185,114 @@ reference **fixed a choice**. Status after running the comparison:
    cycle-by-cycle and cross-checked at both endpoints (k=1 → 31 slots of
    opportunistic window; k=32 → due at push). The measured A3/A4 cycles match
    the hand-derivation exactly.
-2, 3. **Memory miss latency (P5 submit-vs-admit, response-read).** **RESOLVED —
-   reference was 1 cycle high; corrected.** The subsystem-direct harness
-   (`test_reference_memory_traces.cpp`, C2) measured, for a coalesced miss with
-   `MEM_LATENCY = 17`: `t_cmd = 1`, `t_miss = t_extread = 2`, `t_fill = t_wb = 20`.
-   Decomposed:
-   - **cmd→miss = 1.** The registered coalescing→cache command edge — as the
-     reference assumed. ✅
-   - **miss→fill = 18 = `MEM_LATENCY + 1`, not `+2`.** The reference modelled the
-     cache↔memory boundary as *two* registered wrapper cycles (a submit→admit
-     edge **and** a response-read edge). Only **one** wrapper cycle is actually
-     present. **Judgment call / residual ambiguity:** this harness measures the
-     *net* (one wrapper cycle); it cannot, by itself, attribute that single
-     cycle to the submit→admit edge vs. the response-read edge — both hypotheses
-     ("17 counted from admit, response consumed same cycle" and "17 counted from
-     submit, response read one cycle late") produce the identical net of
-     `MEM_LATENCY + 1`. Distinguishing them would require instrumenting the
-     memory interface's `in_flight_` admission cycle directly. The **net is
-     firm**; the sub-edge attribution is the one memory boundary that remains
-     genuinely unobservable from outside the interface.
-   - **fill→gather-raises-writeback = 0.** The reference inserted a registered
-     edge between "fill fills the 32nd slot" and "gather raises its writeback."
-     There is none: the cache's fill extraction and the gather buffer's
-     `current_has_result` assertion land in the **same cache cycle** (both
-     committed at that cycle's boundary). The `+1` the reference attributed here
-     actually belongs to the **gather→writeback-arbiter** edge, which lives in
-     the full pipeline (and is absent from this arbiter-less harness). C1 shows
-     the same fact from the hit side: cmd→gather-raises = 1, not the
-     hand-estimated 2.
-   Net effect: a coalesced miss's `cmd → gather-raises-writeback` is
-   `MEM_LATENCY + 2` (measured 19), and the reference's original `C+20`/`C+21`
-   fill/writeback rows were each 1 cycle high. P5 is corrected accordingly.
-5. **Addr-gen → FIFO → coalescing handoff (D1).** **NOT separately isolated.**
-   The harness starts its cycle clock at the coalescing command (it injects via
-   the addr-gen FIFO and counts from `t_cmd`), so it does not pin the
-   issue→cmd front transit. The full-pipeline D1 latency (24) is consistent with
-   the corrected subsystem latency; the issue→cmd portion (~5 cycles: opcoll +
-   addr-gen + FIFO + coalescing pickup) is not individually contracted here.
+2, 3. **Memory miss latency (P5's cache↔memory edges).** **RESOLVED — the
+   schedule is normative now, and it matches.** §5.3's controller schedule and
+   §5.6.1's screen warm-up pin what used to be estimated: the MSHR file acts at
+   `C+3`, the read is published at `C+4` and takes the wrapper face at `C+5`, and
+   the fill FSM takes the returned line at `B = C + MEM_LATENCY + 5`. From `B` the
+   install/replay split is fully stated (P5.3), and the harness measures every
+   one of those edges exactly (`t_extread` 12, `t_fill` 35, `t_wb` 47 at `C = 8`).
+   Two residues, both narrower than the original item:
+   - **Where the warm-up cycle sits** is a reading, not a measurement (the P5.2
+     flag). The reference places it on the publication cycle, so the read takes
+     the face at `C+5`; a reading that puts the warm-up *after* publication moves
+     every miss-side cycle in this document by +1. The reading taken here needs
+     no register the spec does not describe, and it agrees with the simulator —
+     but it was **fixed after the comparison, not derived free**, so it is
+     recorded as consistent, not resolved.
+   - **The attribution of the single wrapper cycle** between the face and the
+     backend's in-flight set — submit→admit versus response-read — remains
+     unobservable from outside the interface. The *net* is firm.
+
+   The old form of this item (the reference over-counting the fill region by one
+   cycle because it inserted a registered edge between the fill and the gather's
+   request) no longer applies at all: the spec now states the gather file's
+   request pipeline explicitly — completion readable at `W+1`, pick, two-cycle
+   value read, request standing at `W+4` — and the arbiter consumes the standing
+   request in that same cycle, so there is exactly one place for that `+1`-shaped
+   cost to live and it is inside the stated three.
+5. **Addr-gen → FIFO → coalescing handoff (D1).** **RESOLVED — pinned and
+   measured.** What was a soft edge is now a stated schedule: §5.1's `BEATS+1`
+   walk plus its meta-push row, the FIFO's show-ahead cycle, and §5.2's
+   X-relative slot table give `A → C = 13` cycles with no estimate anywhere in
+   it (P5.1). The composed harness measures exactly 13 from the AGU accept, and
+   the full-pipeline D1 chains off it. This front end is now the largest single
+   term in a hit's load-use latency, so it is contracted rather than parenthetical.
 6. **Fixed-backend write-completion latency (C5).** **PARTLY COVERED; the
-   pin half is RETIRED.** The harness confirms the store-hit write-through path
-   (write-buffer entry queued, no gather use, external write drained) — that part
-   stands. The other half of this item used to be the write-ack **pin**'s release
-   cycle, and under write-through + no-write-allocate that mechanism no longer
-   exists: a write-through pins nothing (§5.3.1), the only pin is the chain pin
-   (C4a/C4b), and the write-completion channel carries no cache-side accounting
-   at all (§5.3.3). The residual ambiguity is narrower than before and purely
-   backend-side: the spec fixes no write-completion latency for the `fixed`
-   backend (§5.6 pins `external_memory_latency_cycles` for *reads*; §5.6.1's
-   simulator note gives DRAMSim3 an explicit `dramsim3_write_commit_latency_tck`
-   and gives the `fixed` backend nothing). Since nothing in the cache observes the
-   completion, this is unobservable except through kernel-completion timing (G2)
-   — where it is already tagged spot. **Flagged, not resolved.**
+   pin half is RETIRED.** The harness confirms the store write-through path
+   (record staged, no gather use, external write drained) and the composed pin
+   fixes its cycle at `C+N+9` — that part stands. The other half of this item used
+   to be the write-ack **pin**'s release cycle, and under write-through +
+   no-write-allocate that mechanism no longer exists: a write-through pins nothing
+   (§5.3.1), the only pin is the chain pin (C4a/C4b), and the write-completion
+   channel carries no cache-side accounting at all (§5.3.3). The residual
+   ambiguity is narrower than before and purely backend-side: the spec fixes no
+   write-completion latency for the `fixed` backend (§5.6 pins
+   `external_memory_latency_cycles` for *reads*; §5.6.1's simulator note gives
+   DRAMSim3 an explicit `dramsim3_write_commit_latency_tck` and gives the `fixed`
+   backend nothing). Since nothing in the cache observes the completion, this is
+   unobservable except through kernel-completion timing (G2) — where it is already
+   tagged spot. **Flagged, not resolved.**
 
-   **New in the same area: the read-ordering screen's granularity (C5c).** Whether
-   §5.3.2's screen defers the read *submission* alone or the whole miss command is
-   not stated; the reference fixes the submission-only reading and records the two
+   **The coalescer's entry-to-entry turnaround (C5c).** **RESOLVED — stated.**
+   §5.2's slot schedule and §5.3's outcome channel pin all three turnarounds
+   (within-entry `outcome+3`, across-entry `retire+1` bounded below by the client
+   cadence, same-warp 12), so the shape sensitivity this item used to carry is
+   gone. Its consequence flipped sign in the process: with the turnarounds pinned,
+   **no minimal store→load pair can land inside the screen's residency window on
+   the `fixed` backend at either line-port pin**, so `read_screen_hold_cycles`
+   reads 0 rather than 1 and the ordering is carried by the store record's head
+   start at the port. The screen still covers the general case (a blocked or
+   backlogged drain); it is simply slack on the minimal shape.
+
+   **Still open: the read-ordering screen's granularity (C5c).** Whether §5.3.2's
+   screen defers the read *submission* alone or the whole miss command is not
+   stated; the reference fixes the submission-only reading and records the two
    observables that distinguish them (MSHR occupancy on the held cycle, and what a
-   second same-line access finds the next cycle). **Open.**
+   second same-line access finds meanwhile). **Open**, and unexercised by any
+   trace here since the screen does not fire on them.
 
-   **And: the coalescer's entry-to-entry turnaround (C5c).** §5.2 does not say
-   whether the first line request of the next FIFO entry can be staged on the cycle
-   after the previous entry's last request was accepted. It decides whether a
-   minimal store→load pair lands inside the screen's one-cycle window at all —
-   i.e. whether `read_screen_hold_cycles` reads 1 or 0 — without touching the
-   §5.4 ordering guarantee either way. **Open**, and the reason C5c splits its
-   observables into a flag-robust list and a flag-conditional one.
+   **Still open: written-around-store counter attribution (C5b).** Whether a store
+   miss that allocates and fetches nothing increments the cache miss counter is not
+   stated; the reference takes the tag-verdict reading. The simulator agrees —
+   `write_around_store_misses` is documented as a subset of `store_misses` — but
+   that is a counter definition in the model, not a sentence in the spec. **Open.**
 
-   **And: written-around-store counter attribution (C5b).** Whether a store miss
-   that allocates and fetches nothing increments the cache miss counter is not
-   stated; the reference takes the tag-verdict reading. **Open.**
-7. **MSHR free → reuse +1 (C6).** **COVERED + a test-only judgment call
-   surfaced.** Exhaustion behavior (5 distinct lines, 4 MSHRs → 5th miss stalls
-   `MSHR_FULL`) matched, with exactly 5 external reads. **Judgment call:** the
-   *address layout* is itself a memory-subsystem variable — a first attempt used
-   a `(i % 5) * LINE_SIZE * 1000` stride, which aliases line 0 (`addr 0`) and
-   line 4 (`addr 512000`) into the **same direct-mapped set** (set =
-   `(addr/128) mod 32`; both land in set 0). Line 4 then conflict-evicts line 0
-   and a later same-line lane re-fetches, yielding **6** external reads — a real
-   cache behavior, but an artifact of the chosen addresses rather than a sim
-   divergence. Using `(i % 5) * LINE_SIZE` (sets 0–4, no aliasing) isolates pure
-   exhaustion and gives the expected 5. The pre-existing
-   `test_cache_mshr_merging` ("MSHRFile slot freed this cycle not reusable until
-   next") pins the registered free→reuse `+1`.
+   **New: the row-qualified store turnaround (C4b).** The spec states a
+   reader-waits-for-the-writer rule only for an **install** (the primary's replay
+   is granted after the install completes, not at the install's own regrant) and,
+   for the command path, an interlock that keeps a command off the port while an
+   install into its row is pending. It does not say whether an ordinary **store
+   compose** qualifies a same-row reader the same way. The timing model applies
+   one (a same-row read grant lands at `G+N+3`); the reference derives C4b without
+   it and flags the difference in place. The observable is the trailing chain
+   member's grant cycle plus `line_port_wait_drain_cycles`. **Open.**
+
+   **New: the sustained-rate formulas below the design point (P5.6).** §5.3's
+   client-face rates are `N`-linear (`N+2`, `N+6`) and calibrated at the shipped
+   four-beat geometry; at the one-beat anchor they fall under the attempt pipeline
+   itself, and the spec does not state the clamp. The reference takes the pipeline
+   as the floor. Only the regression anchor is affected — at `N = 4` the two
+   readings coincide. **Open (anchor-only).**
+7. **MSHR free → reuse (C6).** **COVERED + a test-only judgment call
+   surfaced.** Exhaustion behavior (distinct missing lines against 4 MSHRs → a
+   later miss stalls `MSHR_FULL`) matched, with exactly one external read per
+   unique line. **Judgment call:** the *address layout* is itself a
+   memory-subsystem variable — a stride of the `(i % k) * LINE_SIZE * 1000` shape
+   aliases lines into the **same direct-mapped set** (set = `(addr/128) mod
+   num_sets`), so one line conflict-evicts another and a later same-line lane
+   re-fetches, inflating the read count — a real cache behavior, but an artifact
+   of the chosen addresses rather than a sim divergence. A `(i % k) * LINE_SIZE`
+   layout keeps the lines in distinct sets and isolates pure exhaustion. `test_cache_mshr_merging` ("MSHRFile slot
+   freed this cycle not reusable until next") pins the registered free→reuse `+1`.
+
+   **Widened by the drain-anchored window.** An entry's occupancy now runs to its
+   **own drain**, not to its install (§5.3.1): the release is presented at the
+   drain's grant + 1 and the registered file makes the slot reusable one cycle
+   after that. The exhaustion *window* is correspondingly wider than a
+   free-at-install file's, while the *stall* on this shape is short, because the
+   coalescer's 7-cycle within-entry cadence has already spread the four
+   allocations across most of a fill (C6).
 8. **Tensor orchestrator: FIFO-accept/SMEM-request intra-unit timing, and the
    accept→grant→fill-decision hop count (E1/E6).** **MATCHED — but re-derived
    after the fact once, so held at "consistent" rather than "resolved by
@@ -2089,20 +2350,27 @@ reference **fixed a choice**. Status after running the comparison:
 
 ### Residual open items
 
-1. **Attribution of the single `miss→fill` wrapper cycle** to submit-vs-admit vs.
-   response-read (item 2/3 above). The net is pinned; splitting it needs memory-
-   interface `in_flight_` instrumentation, which neither the public accessors nor
-   the contract currently expose. This one is a *measurement* limit, not a spec
-   silence.
-2. **Read-ordering screen granularity** — submission-only vs. whole-command defer
+1. **Attribution of the single wrapper cycle** between the port and the backend's
+   in-flight set — submit-vs-admit vs. response-read (item 2/3 above). The net is
+   pinned; splitting it needs memory-interface `in_flight_` instrumentation, which
+   neither the public accessors nor the contract currently expose. This one is a
+   *measurement* limit, not a spec silence.
+2. **Placement of the read's screen warm-up cycle** (P5.2). A spec silence worth
+   ±1 on every miss-side cycle here; the reading taken agrees with the simulator
+   but was fixed after the comparison.
+3. **Read-ordering screen granularity** — submission-only vs. whole-command defer
    (C5c). A spec silence, distinguishable by MSHR occupancy on the held cycle.
-3. **Coalescer entry-to-entry turnaround** (C5c). A spec silence that decides
-   whether a minimal store→load pair falls inside the screen's one-cycle window;
-   it moves the counter, never the ordering guarantee.
-4. **Written-around-store counter attribution** (C5b). A spec silence about
+   Unexercised by any trace here, since no minimal shape fires the screen.
+4. **The row-qualified store turnaround** (C4b). A spec silence: the
+   reader-waits-for-writer rule is stated for an install, not for a store compose.
+   Worth 3 cycles on a trailing chain member's grant.
+5. **Written-around-store counter attribution** (C5b). A spec silence about
    counter definitions, not about timing.
-5. **`fixed`-backend write-completion latency** (C5/G2). A spec silence with no
+6. **`fixed`-backend write-completion latency** (C5/G2). A spec silence with no
    cache-side observable, reachable only through kernel-completion timing.
+7. **`N`-linear client-face rates below the design point** (P5.6). A spec silence
+   that affects only the one-beat regression anchor; at `N = 4` the readings agree.
 
-Items 2–5 arrived with the no-write-allocate policy change; the load-side
-scenarios (C1/C2/C3/C6) are unaffected by it and remain measured.
+None of the seven moves a §5.4 ordering guarantee, and none is load-bearing for
+the composites in P5: items 1, 2 and 7 are ±1-shaped, items 3–6 are about
+counters, silences and one grant cycle in a spot scenario.

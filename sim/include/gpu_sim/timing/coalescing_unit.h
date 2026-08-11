@@ -5,6 +5,7 @@
 #include "gpu_sim/timing/execution_unit.h"
 #include "gpu_sim/timing/load_gather_buffer.h"
 #include "gpu_sim/stats.h"
+#include <array>
 #include <optional>
 
 namespace gpu_sim {
@@ -78,6 +79,80 @@ enum class L1BankPacking : uint8_t { DYNAMIC, PHASED };
 uint32_t l1_fixed_phase_beat_count(const std::array<uint32_t, WARP_SIZE>& addresses,
                                    uint32_t lane_mask, L1BankMap bank_map);
 
+// ── Coalescing-unit pipeline depths (spec §5.2) ─────────────────────────────
+// One entry's progress through a slot, with X the cycle its meta head becomes
+// visible at the decoupling FIFO and the slot free to take it:
+//
+//   X                the start decision (the gate below)
+//   X+1 .. X+BEATS   the unload beats; the last carries the FIFO's meta pop,
+//                    seeds the residual from the entry's active mask and arms
+//                    the gather claim
+//   X+BEATS+1        ELECT — the leader's line address is registered
+//   X+BEATS+2        MATCH — the 32 parallel line compares register the group
+//   X+BEATS+3        the line request stands at the cache's client face
+//
+// so a cold start or a lone entry stands its first request BEATS+3 cycles
+// after the head appears, and every later group of the same entry follows its
+// predecessor's outcome by the same ELECT/MATCH pair.
+constexpr uint32_t LSU_COAL_START_DECISION_CYCLES = 1;
+constexpr uint32_t LSU_COAL_ELECTION_CYCLES = 2;
+
+// Cycles from a line request's acceptance to its outcome at the client face.
+// The unit does NOT count these: it consumes the cache's registered outcome
+// channel, so an attempt that waits in place — an allocate held MSHR_FULL, a
+// grant that loses the lane<->line network — retires exactly when the cache
+// resolved it rather than on a nominal schedule. The two constants below are
+// the UNOBSTRUCTED schedules, derived from the cache's own pipeline depths so
+// they cannot drift from it, and they are what the front-end cadences below
+// are read off:
+//
+//   GRANTED    the disposition wins the array command rank
+//              L1_CLIENT_GRANT_LATENCY_CYCLES after the accept, and the
+//              response is registered off that grant.
+//   ALLOCATED  a command that only allocates never reaches the array rank: the
+//              file allocates L1_ACT_LATENCY_CYCLES after the accept and the
+//              response is registered off the allocate — one cycle earlier.
+//
+// The residual advances on the outcome, so a retired request's successor
+// stands LSU_COAL_ELECTION_CYCLES + 1 cycles later still.
+constexpr uint32_t LSU_COAL_GRANTED_OUTCOME_CYCLES =
+    L1_CLIENT_GRANT_LATENCY_CYCLES + 1;
+constexpr uint32_t LSU_COAL_ALLOC_OUTCOME_CYCLES = L1_ACT_LATENCY_CYCLES + 1;
+
+// The two symmetric entry slots of §5.2's RTL note. The senior slot owns the
+// cache's client face; the junior unloads and elects the next FIFO entry
+// underneath the senior's attempt and parks until the seat frees.
+inline constexpr uint32_t kCoalSlots = 2;
+
+// A slot's position in the flow of §5.2. EMPTY slots are available to the
+// start gate; only the senior ever reaches PRESENT or WAIT.
+enum class CoalSlotState : uint8_t {
+    EMPTY,
+    UNLOAD,
+    ELECT,
+    MATCH,
+    READY,
+    PRESENT,
+    WAIT
+};
+
+// One entry slot: the warp's addresses, the lanes it has left, and the elected
+// group standing on (or waiting for) the client face.
+struct CoalSlot {
+    CoalSlotState state = CoalSlotState::EMPTY;
+    AddrGenFIFOEntry entry{};
+    // Lanes of `entry` not yet serviced. Seeded from the warp's active mask
+    // (§2.6) on the last unload beat and cleared per retired line request.
+    uint32_t residual = 0;
+    // Unload beats still owed.
+    uint32_t unload_left = 0;
+    // The elected group: the leader lane and the lanes aliasing its line.
+    uint32_t leader_lane = 0;
+    uint32_t lane_mask = 0;
+    // The banked lane<->line packing of `lane_mask`, staged with the command.
+    uint8_t port_beat_cost = 0;
+};
+
 class CoalescingUnit : public RegisteredStage {
 public:
     // The three trailing parameters select the banked lane<->line charge
@@ -97,20 +172,38 @@ public:
     void evaluate();
     void commit();
     void reset();
-    bool is_idle() const { return !processing_.current(); }
+    // Idle means neither slot holds an entry.
+    bool is_idle() const {
+        for (const auto& s : slots_.current()) {
+            if (s.state != CoalSlotState::EMPTY) return false;
+        }
+        return true;
+    }
     std::optional<uint32_t> active_warp() const {
-        if (!processing_.current()) return std::nullopt;
-        return current_entry_.current().warp_id;
+        const CoalSlot& s = slots_.current()[senior_sel_.current()];
+        if (s.state == CoalSlotState::EMPTY) return std::nullopt;
+        return s.entry.warp_id;
     }
-    // Residual lane mask: lanes of the current warp not yet serviced. Seeded
-    // from the warp's active mask (trace.active_mask, §2.6) on pull -- an
-    // inactive lane carries a stale address and must generate no line
-    // request -- and cleared per leader-elected line request as the cache
-    // accepts them; empty (0) means the warp is fully serviced.
-    uint32_t residual_mask() const { return residual_mask_.current(); }
+    // Residual lane mask of the SENIOR slot: lanes of the warp holding the
+    // cache's client face that are not yet serviced. Seeded from the warp's
+    // active mask (trace.active_mask, §2.6) on the entry's last unload beat --
+    // an inactive lane carries a stale address and must generate no line
+    // request -- and cleared at each accepted request's outcome; empty (0)
+    // means the warp is fully serviced.
+    uint32_t residual_mask() const {
+        return slots_.current()[senior_sel_.current()].residual;
+    }
+    // The SENIOR slot's entry -- the one whose line requests are on the cache's
+    // client face -- or nullptr when the senior slot is empty.
     const AddrGenFIFOEntry* current_entry() const {
-        return processing_.current() ? &current_entry_.current() : nullptr;
+        const CoalSlot& s = slots_.current()[senior_sel_.current()];
+        return s.state == CoalSlotState::EMPTY ? nullptr : &s.entry;
     }
+    // Slot view for tests and trace: the committed slot state.
+    const CoalSlot& current_slot(uint32_t index) const {
+        return slots_.current()[index];
+    }
+    uint32_t current_senior_slot() const { return senior_sel_.current(); }
 
     // Cross-stage addr-gen FIFO back-pointer. The FIFO is declared as a
     // direct member of TimingModel (a peer of CoalescingUnit and the
@@ -125,6 +218,15 @@ public:
     }
 
 private:
+    // One iteration of §5.2's leader election over a slot's working register,
+    // registered into that slot's presentation pair.
+    void elect_group(CoalSlot& slot) const;
+    // Stage the slot's elected group on the cache's client face.
+    void stage_command(const CoalSlot& slot);
+    // The banked lane<->line would-cost counters, charged once per accepted
+    // line request.
+    void record_accepted_request(const CoalSlot& slot);
+
     LdStUnit& ldst_;                     // back-pointer
     L1Cache& cache_;                     // back-pointer
     LoadGatherBufferFile& gather_file_;  // back-pointer
@@ -134,25 +236,26 @@ private:
     L1BankMap l1_bank_map_;              // config
     L1BankPacking l1_bank_packing_;      // config
 
+    // Unload beats per entry -- the decoupling FIFO is beat-shaped to the
+    // AGU's adder-bank width, so an entry arrives BEAT_LANES lanes at a time.
+    uint32_t unload_beats_;              // config
+
     // Durable cross-cycle coalescing state, wrapped as Reg<T> for
     // type-system enforcement of the staged-write / latched-read discipline.
-    // evaluate() reads .next() (the seeded staged value), mutates in place
-    // via next_mut() / set_next, and commit_all() flips at the cycle
-    // boundary. Public accessors read .current() so cross-module readers
-    // (tests, trace) see committed state.
-    Reg<bool> processing_;
-    Reg<AddrGenFIFOEntry> current_entry_;
-    // Leader-election coalescing state. residual_mask_ holds the lanes of
-    // current_entry_ not yet serviced; it is initialized to all 32 lanes on
-    // pull and has its leader-matched lanes cleared each cycle the cache
-    // accepts a line request (lanes advance only on an accepted request, the
-    // same advance-on-ready discipline a per-lane drain would use). When it
-    // reaches 0 the warp is fully serviced.
-    Reg<uint32_t> residual_mask_;
+    // evaluate() reads .next() (the seeded staged value), computes the whole
+    // next-state array from it, and commit_all() flips at the cycle boundary.
+    // Public accessors read .current() so cross-module readers (tests, trace)
+    // see committed state.
+    Reg<std::array<CoalSlot, kCoalSlots>> slots_;
+    // The seat: which slot owns the cache's client face. It hands over on the
+    // senior's free and is re-pointed at an admitted slot whenever that slot
+    // becomes the sole occupant, so it names an occupied slot whenever either
+    // slot is occupied, and the OLDER one whenever both are.
+    Reg<uint32_t> senior_sel_;
 
     // cmd_in_flight_ tracks whether a cmd was staged into cache last cycle
     // (so this cycle's cache.next_cmd_ready() is meaningful). Set at the
-    // bottom of evaluate when we stage; reset at the top of evaluate after
+    // bottom of evaluate when we stage; cleared at the top of evaluate after
     // we read the ack. Cross-cycle durable — read at top of next evaluate.
     Reg<bool> cmd_in_flight_;
 

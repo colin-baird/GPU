@@ -1081,12 +1081,52 @@ TEST_CASE("SfuUnit: get_type returns ExecUnit::SFU", "[timing][sfu]") {
     REQUIRE(tlookup.get_type() == ExecUnit::SFU);
 }
 
-TEST_CASE("LdStUnit: full address FIFO backpressures completion until a pop", "[timing]") {
+TEST_CASE("LdStUnit: a walk occupies BEATS + 1 cycles and pushes on the cycle after",
+          "[timing]") {
     Stats stats;
-    LdStUnit ldst(32, 1, stats);
+    // 32 AGUs over WARP_SIZE lanes: BEATS = 1, so occupancy is 2 cycles and
+    // the entry reaches the FIFO on the third.
+    LdStUnit ldst(32, 4, stats);
     // The addr-gen FIFO is a cross-stage RegFifo owned by TimingModel in
     // production; here we provide a local one and drive its commit explicitly
     // per fixture-pattern.
+    RegFifo<AddrGenFIFOEntry> addr_gen_fifo;
+    ldst.set_addr_gen_fifo(&addr_gen_fifo);
+    REQUIRE(ldst.current_addr_gen_beats() == 1u);
+    REQUIRE(ldst.current_addr_gen_latency() == 2u);
+
+    auto op = make_issue_output(i_type(0, 1, isa::FUNCT3_LW, 5, isa::OP_LOAD));
+    op.trace.is_load = true;
+
+    auto step = [&]() {
+        ldst.evaluate();
+        ldst.commit();
+        addr_gen_fifo.commit();
+    };
+
+    // Cycle A: the gate passes and the walk's only select rides this cycle.
+    ldst.accept(DispatchInput{op.decoded, op.trace, op.warp_id, op.pc}, 1);
+    step();
+    REQUIRE(ldst.current_busy());
+    REQUIRE(ldst.current_fifo_empty());
+
+    // Cycle A+1 is the drain: the add rank finishes alone, the unit frees, and
+    // the entry stands on the push face — but has not been pushed yet.
+    step();
+    REQUIRE_FALSE(ldst.current_busy());
+    REQUIRE(ldst.current_fifo_empty());
+
+    // Cycle A+2: the push lands. A unit that pushed on its last busy cycle
+    // would have shown the entry one cycle early above.
+    step();
+    REQUIRE_FALSE(ldst.current_fifo_empty());
+}
+
+TEST_CASE("LdStUnit: a full address FIFO holds the walk unstarted until a pop",
+          "[timing]") {
+    Stats stats;
+    // Depth 1, so the second operation finds the queue full. BEATS = 1.
+    LdStUnit ldst(32, 1, stats);
     RegFifo<AddrGenFIFOEntry> addr_gen_fifo;
     ldst.set_addr_gen_fifo(&addr_gen_fifo);
     auto first = make_issue_output(i_type(0, 1, isa::FUNCT3_LW, 5, isa::OP_LOAD));
@@ -1094,41 +1134,52 @@ TEST_CASE("LdStUnit: full address FIFO backpressures completion until a pop", "[
     auto second = make_issue_output(i_type(4, 1, isa::FUNCT3_LW, 6, isa::OP_LOAD));
     second.trace.is_load = true;
 
-    // current_busy() reads committed state, so commit between cycles.
+    auto step = [&]() {
+        ldst.evaluate();
+        ldst.commit();
+        addr_gen_fifo.commit();
+    };
+
+    // The first operation walks, frees the unit, and pushes a cycle later.
     ldst.accept(DispatchInput{first.decoded, first.trace, first.warp_id, first.pc}, 1);
-    ldst.evaluate();
-    ldst.commit();
-    addr_gen_fifo.commit();
-    REQUIRE_FALSE(ldst.current_fifo_empty());
+    step();
+    step();
     REQUIRE_FALSE(ldst.current_busy());
+    step();
+    REQUIRE_FALSE(ldst.current_fifo_empty());
 
+    // The second operation is accepted with the queue already full, so the
+    // admission gate holds it with its walk UNSTARTED — the property that
+    // makes the push face guaranteed-accept. A gate placed after the walk
+    // instead would show the countdown running here.
     ldst.accept(DispatchInput{second.decoded, second.trace, second.warp_id, second.pc}, 2);
-    ldst.evaluate();
-    ldst.commit();
-    addr_gen_fifo.commit();
+    step();
     REQUIRE(ldst.current_busy());
+    REQUIRE(ldst.current_gate_held());
+    REQUIRE(ldst.current_cycles_remaining() == 0u);
 
-    // The consumer (coalescing) would stage_pop on the cross-stage FIFO. The
+    // The consumer (coalescing) stages a pop on the cross-stage FIFO. The
     // staged pop does not apply to the committed deque until addr_gen_fifo.
     // commit() at the end of this tick; ldst.evaluate() therefore still sees
-    // current_size() == fifo_depth_ this cycle and cannot push (the
-    // documented one-cycle bubble when the FIFO is full and the consumer
-    // pops same-tick — mirrors the cross-stage hardware semantics of the
-    // production sweep).
+    // current_size() == fifo_depth_ this cycle and cannot start (the
+    // documented one-cycle bubble when the FIFO is full and the consumer pops
+    // same-tick — mirrors the cross-stage hardware semantics of the production
+    // sweep).
     addr_gen_fifo.stage_pop();
-    ldst.evaluate();
-    ldst.commit();
-    addr_gen_fifo.commit();
+    step();
     REQUIRE(ldst.current_fifo_empty());
-    REQUIRE(ldst.current_busy());
+    REQUIRE(ldst.current_gate_held());
 
-    // Next tick: ldst.evaluate sees an empty committed FIFO and can stage
-    // its held push; the cross-stage FIFO commit applies it.
-    ldst.evaluate();
-    ldst.commit();
-    addr_gen_fifo.commit();
-    REQUIRE_FALSE(ldst.current_fifo_empty());
+    // Next tick: the gate sees an empty committed FIFO and the walk starts.
+    step();
+    REQUIRE(ldst.current_busy());
+    REQUIRE_FALSE(ldst.current_gate_held());
+    // Drain cycle, then the push.
+    step();
     REQUIRE_FALSE(ldst.current_busy());
+    REQUIRE(ldst.current_fifo_empty());
+    step();
+    REQUIRE_FALSE(ldst.current_fifo_empty());
 }
 
 TEST_CASE("MemoryInterface: fixed latency responses preserve submission order", "[timing]") {

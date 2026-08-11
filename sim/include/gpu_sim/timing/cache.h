@@ -27,6 +27,14 @@ struct CacheTag {
 struct PendingCacheFill {
     bool valid = false;
     MemoryResponse response{};
+    // Cycles still owed before the install may bid for the network: the fill
+    // FSM's descriptor read, line-address rank and pin-defer verdict
+    // (L1_FILL_ARBITRATION_CYCLES) plus the array command rank.
+    uint32_t delay = 0;
+    // Set once the install has been granted. The fill FSM holds the line
+    // through the install, so a second response is not taken until this one's
+    // install completes and clears the slot.
+    bool granted = false;
 };
 
 // Structural reasons a cache command cannot make progress. Ordering rule
@@ -35,35 +43,99 @@ struct PendingCacheFill {
 // three are multi-cycle exhaustion of a queue or a residency lock and are
 // what an operator needs to see; PORT_BUSY is the transient
 // at-most-`WARP_SIZE / line_port_beat_lanes`-cycle occupancy of the
-// lane<->line network and is reported only when nothing deeper is blocking.
-// READ_SCREENED is per-address (a load miss held behind an overlapping
-// buffered write-through, §5.3.2's read-ordering screen), so it is never
-// returned by the pure-state accessor — it surfaces only through the
-// in-evaluate stall wire when process_load refuses the command.
+// lane<->line network plus the client face's own one-command-in-flight hold,
+// and is reported only when nothing deeper is blocking. The read-ordering
+// screen is not a command stall at all: it sits in the transport and holds a
+// queued read, never the command that allocated it (§5.3.2, §5.6.1).
 enum class CacheStallReason : uint8_t {
     NONE,
     MSHR_FULL,
     WRITE_BUFFER_FULL,
     LINE_PINNED,
-    READ_SCREENED,
     PORT_BUSY
 };
 
 // Which way data crosses the lane/line boundary on the shared network.
 enum class LinePortDirection : uint8_t {
-    // line -> lane: hit extraction, fill extraction, secondary-load drain.
+    // line -> lane: hit extraction, primary/secondary drain replay.
     GATHER,
-    // lane -> line: store compose on a hit, on a write-around store miss, and
-    // on a secondary-store drain.
+    // lane -> line: store compose on a hit, on a write-around store miss, on a
+    // secondary-store drain, and the fill's install (a store whose data comes
+    // from memory).
     SCATTER
 };
 
-// The operation the lane<->line network is serving, latched at grant and
-// applied at its final beat. Only carried when an operation spans more than
-// one cycle; a single-beat grant applies straight from the caller's operands
-// and never latches a record.
-struct LinePortOperation {
-    bool valid = false;
+// ── L1 controller pipeline depths (spec §5.3, §5.3.1) ───────────────────────
+// Writing C for the cycle the cache accepts a client command, B for the cycle
+// a fetched line becomes available to the fill FSM, G for a lane<->line grant,
+// and N for the operation's own phased beat count (`resolve_port_beats`):
+//
+//   C   the tag lookup and the pin query are presented together
+//   C+2 their verdicts publish and conjoin
+//   C+3 the disposition is REGISTERED — the act stands
+//   C+4 the act, having won the array command rank at C+3, stands on the
+//       network's pins and is granted there if the network accepts
+//
+// Everything after a grant is the data array's own published schedule.
+
+// The act stands three cycles after the command is accepted: query at C,
+// verdict at C+2, disposition registered.
+constexpr uint32_t L1_ACT_LATENCY_CYCLES = 3;
+// The array command rank sits between the disposition and the network, so an
+// act that wins its resource reaches the pins one cycle later. This is the one
+// rank; it appears at a client act, at the fill's defer verdict, and at a
+// drain's candidate alike.
+constexpr uint32_t L1_RANK_LATENCY_CYCLES = 1;
+// A grant's earliest cycle for a client command: C + 3 + 1.
+constexpr uint32_t L1_CLIENT_GRANT_LATENCY_CYCLES =
+    L1_ACT_LATENCY_CYCLES + L1_RANK_LATENCY_CYCLES;
+// The array answers a grant at G+N+3 for every operation — the select stage,
+// the bank output register, and the two fabric cuts between the banks and the
+// lane-side pins. A GATHER's lanes land there and an install completes there.
+constexpr uint32_t L1_ARRAY_RESULT_TRAIL_CYCLES = 3;
+// The write-through record is the compose tap one rank behind that result, so
+// a SCATTER's write-buffer entry is staged at G+N+4.
+constexpr uint32_t L1_STORE_RECORD_TRAIL_CYCLES =
+    L1_ARRAY_RESULT_TRAIL_CYCLES + 1;
+// The fill FSM reads the MSHR descriptor at B, has the line address at B+1
+// (the entry read costs a cycle), presents the pin-defer query at B+2, and its
+// verdict lands on the tag array's own two-cycle schedule at B+4 — the cycle
+// the fill wins arbitration. The rank then puts the install on the pins at B+5.
+constexpr uint32_t L1_FILL_ARBITRATION_CYCLES = 4;
+// A drain replay is rank-loaded on the cycle its line's install completes and
+// granted the cycle after — the array's any-writer window opens on the
+// completion cycle, so the replay lands one cycle inside it.
+constexpr uint32_t L1_REPLAY_RANK_CYCLES = L1_RANK_LATENCY_CYCLES;
+// A reader of the row a writer is composing into is refused for the writer's
+// whole pipeline residence: its last array write is accepted at G+N+2, and the
+// first same-row read grant lands the cycle after. Writer -> writer in either
+// direction, writer -> different-row reader, and everything with no writer in
+// flight keep the full one-operation-per-N cadence.
+constexpr uint32_t L1_ROW_TURNAROUND_TRAIL_CYCLES = 3;
+// An MSHR entry's release is presented one cycle after its drain's GRANT —
+// the grant is where the array latches the operand record, so the metadata the
+// release destroys has already been consumed. The chain pin rides the same
+// release.
+constexpr uint32_t L1_MSHR_RELEASE_LAG_CYCLES = 1;
+// A command that only allocates never reaches the array rank: its response is
+// registered off the C+3 allocate and the producer re-presents at C+4, so the
+// client face retires one such command every five cycles.
+constexpr uint32_t L1_CLIENT_ALLOC_CADENCE_CYCLES = 5;
+// A port-consuming command retires one per N+2 cycles — one command is in
+// flight, and a bounce is still possible after the rank's load, so a second
+// cannot be admitted behind it.
+constexpr uint32_t L1_CLIENT_PORT_CADENCE_TRAIL_CYCLES = 2;
+// A store holds the client face four cycles longer than a load: the compose
+// tap's record path (G+N+4) plus the cycle that frees the write record, plus
+// the rank behind it.
+constexpr uint32_t L1_CLIENT_STORE_CADENCE_TRAIL_CYCLES = 6;
+
+// A lane<->line operation that has been granted and is waiting out the data
+// array's pipeline before its architectural effect lands. `delay` counts the
+// cycles still owed; the effect is applied on the cycle it reaches zero, and
+// the slots it populates become visible atomically there (§5.2.1).
+struct LinePortApply {
+    uint32_t delay = 0;
     LinePortDirection direction = LinePortDirection::GATHER;
     // GATHER payload: the target warp's gather buffer and the lane values.
     uint32_t warp_id = 0;
@@ -71,8 +143,93 @@ struct LinePortOperation {
     std::array<uint32_t, WARP_SIZE> values{};
     LoadGatherBufferFile::GatherWriteSource source =
         LoadGatherBufferFile::GatherWriteSource::HIT;
-    // SCATTER payload: the composed line pushed into the write buffer.
+    // SCATTER payload: the composed line staged into the write buffer. A fill
+    // install and a write-around store both suppress this (an install writes
+    // memory's own data back nowhere; a written-around store's tap IS its
+    // whole effect, so it does push).
+    bool push_write_through = false;
     uint32_t line_addr = 0;
+    // A fill install carries no lane data: on completion it installs the tag
+    // and makes its primary drain-eligible.
+    bool tag_install = false;
+    uint32_t set = 0;
+    uint32_t tag = 0;
+    uint32_t primary_index = 0;
+};
+
+// A client command between its registered disposition and its grant. Exactly
+// one is ever in flight: the rank's load reads the producer's slot and a
+// bounce is still possible after it, so no second command is admitted behind.
+struct ClientAct {
+    bool valid = false;
+    // Cycles still owed before the act may bid for the network.
+    uint32_t delay = 0;
+    LinePortDirection direction = LinePortDirection::GATHER;
+    uint32_t beats = 0;
+    uint32_t set = 0;
+    uint32_t warp_id = 0;
+    uint32_t lane_mask = 0;
+    std::array<uint32_t, WARP_SIZE> values{};
+    uint32_t line_addr = 0;
+    // Cycles the client face stays busy AFTER this act's grant.
+    uint32_t post_grant_hold = 0;
+    // Carried for the outcome publication only.
+    bool is_store = false;
+    uint64_t issue_cycle = 0;
+};
+
+// An MSHR release presented one cycle after its drain's grant, carrying the
+// chain pin's clear when the drain retired the chain's last member.
+struct PendingMSHRRelease {
+    bool valid = false;
+    uint32_t index = 0;
+    bool clear_pin = false;
+    uint32_t set = 0;
+    uint32_t line_addr = 0;
+};
+
+// A miss disposition between its registered verdict and the cycle the MSHR
+// file acts on it. The verdict at C decides the outcome class -- primary,
+// secondary, or written around -- and the file allocates at C+3, on the same
+// rank a hit's act rides, publishing the entry's read one cycle later.
+struct PendingMissAlloc {
+    bool valid = false;
+    uint32_t delay = 0;
+    MSHREntry entry{};
+    // The fork the verdict took, and the chain tail it latched with it.
+    bool merged_secondary = false;
+    uint32_t tail_index = 0;
+};
+
+// What the cache did with an accepted attempt. Published on the RTL-true
+// outcome cycle so a producer can retire the attempt then rather than on a
+// uniform conservative constant: an allocate-only outcome lands one cycle
+// before a granted one, because a grant's response is registered off the
+// grant while an allocate's is registered off the allocate.
+enum class CacheAttemptDisposition : uint8_t {
+    NONE,
+    // The MSHR file allocated for this command (a load miss, or a store
+    // chaining onto an in-flight fill). It consumed no lane<->line grant.
+    ALLOCATED,
+    // The command won the lane<->line network: a hit's gather, a store hit's
+    // compose, or a written-around store miss's compose-only pass.
+    GRANTED
+};
+
+struct CacheAttemptOutcome {
+    bool valid = false;
+    CacheAttemptDisposition disposition = CacheAttemptDisposition::NONE;
+    uint32_t warp_id = 0;
+    bool is_store = false;
+    // The command's own issue cycle, carried through untouched so a consumer
+    // can match the outcome to the attempt it presented.
+    uint64_t issue_cycle = 0;
+};
+
+// A queued external read waiting on the transport's read-ordering screen.
+struct PendingExternalRead {
+    uint32_t line_addr = 0;
+    uint32_t mshr_index = 0;
 };
 
 struct CacheMissTraceEvent {
@@ -95,8 +252,9 @@ struct CacheFillTraceEvent {
     uint32_t raw_instruction = 0;
     // Length of the dependent chain (primary + secondaries) at fill time.
     uint32_t chain_length_at_fill = 0;
-    // True when complete_fill deferred because the target set was pinned by a
-    // different line. The fill stays in pending_fill_ and is retried next cycle.
+    // True when grant_fill_install deferred because the target set was pinned
+    // by a different line. The fill stays in pending_fill_ and is retried next
+    // cycle.
     bool deferred = false;
 };
 
@@ -181,7 +339,8 @@ public:
     // no retry state). Whether processing succeeded is exposed via
     // next_cmd_ready(); on failure (port lost to FILL/secondary, MSHR
     // full, pin/wb conflict) the cmd is dropped and coalescing must
-    // re-stage from its own retry state (current_entry_/residual_mask_).
+    // re-stage from its own retry state (the senior CoalSlot named by
+    // slots_/senior_sel_).
     void set_next_load_cmd(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
                            const std::array<uint32_t, WARP_SIZE>& results,
                            uint64_t issue_cycle, uint32_t pc, uint32_t raw_instruction,
@@ -197,6 +356,17 @@ public:
     // guarantee "1 cmd/cycle when ready" is enforced by an assert in
     // evaluate. Backed by Wire<bool> — one-line forwarder.
     bool next_cmd_ready() const { return next_cmd_ready_.value(); }
+
+    // REGISTERED forward publication of what the cache did with an accepted
+    // attempt, on the cycle its outcome retires (spec §5.3, the controller's
+    // registered response channel). A producer that holds a command for the
+    // length of its attempt reads this to retire it: an ALLOCATED outcome
+    // lands one cycle before a GRANTED one, because a grant's response is
+    // registered off the array grant while an allocate's is registered off
+    // the allocate. Valid for exactly one cycle per accepted attempt.
+    const CacheAttemptOutcome& current_attempt_outcome() const {
+        return attempt_outcome_.current();
+    }
 
     // Generic resource-exhaustion accessor for trace classification only.
     // Returns the structural reason the LDST FIFO head warp is waiting on
@@ -250,8 +420,10 @@ public:
     uint32_t secondary_mshr_count() const;
 
 private:
-    bool complete_fill(const MemoryResponse& resp);
-    void drain_secondary_chain_head();
+    // Bid the deferred fill for the network. On failure to install this
+    // cycle, the fill stays in `pending_fill_` and retries next cycle.
+    void grant_fill_install();
+    void drain_chain_head();
     uint32_t get_set(uint32_t addr) const;
     uint32_t get_tag(uint32_t addr) const;
     uint32_t get_line_addr(uint32_t addr) const;
@@ -271,27 +443,73 @@ private:
     // invoking it, and must perform any tag install / MSHR free / pin clear
     // only on a true return.
     bool queue_write_through(uint32_t line_addr);
+    // Write-buffer depth admission for a store, reserving a slot for every
+    // enqueue already in flight (the pending compose taps and an accepted but
+    // ungranted client act), so the record always finds room when the tap
+    // stages it.
+    bool write_buffer_admits() const;
+    // Latch an accepted command's disposition into the one act slot.
+    void accept_client_act(const ClientAct& act);
+    // Cycles the client face stays busy after this command's grant, from its
+    // accept-to-accept cadence.
+    uint32_t client_post_grant_hold(uint32_t beats, bool is_store) const;
+    // Bid the in-flight act for the network; it re-bids every cycle until its
+    // resource is won.
+    void grant_client_act();
+    // Act on the registered miss disposition: allocate the entry, link it onto
+    // its chain, and publish a primary's external read.
+    void commit_miss_alloc();
+    // True while a miss disposition naming `line_addr` has not yet allocated.
+    // The chain pin's clear is suppressed inside that shadow: the entry about
+    // to join the chain would otherwise be orphaned behind the release of the
+    // member that closes it.
+    bool miss_alloc_shadows_line(uint32_t line_addr) const;
+    // True when anything still holds `line_addr`'s chain open at the cycle a
+    // release would clear its pin — another valid entry, or a registered miss
+    // disposition that has not allocated yet.
+    bool chain_survives_release(uint32_t line_addr, uint32_t released) const;
+    // Publish an accepted attempt's outcome on its own RTL-true cycle.
+    void publish_outcome(CacheAttemptDisposition disposition, uint32_t warp_id,
+                         bool is_store, uint64_t issue_cycle);
 
     // ── Shared lane<->line network (spec §5.3.1 *Port model*) ──────────────
     // One beat-serialized resource shared by both directions. An operation
     // holds it for its granted beat count — `line_port_beats_per_op_`
     // consecutive cycles under the unconditional charge, or the same count
-    // floored plus the request's bank-packing excess under the banked
-    // charge — and the architectural
-    // application — the gather-buffer write for a GATHER, the write-buffer
-    // enqueue for a SCATTER — lands on the final beat, keeping §5.2.1's
-    // atomic-at-extraction-completion contract.
+    // floored plus the request's bank-packing excess under the banked charge —
+    // and the array answers it `L1_ARRAY_RESULT_TRAIL_CYCLES` past its last
+    // beat. The architectural application — the gather-buffer write for a
+    // GATHER, the write-buffer enqueue for a SCATTER — lands there, still
+    // atomically, keeping §5.2.1's atomic-at-extraction-completion contract.
     //
     // True when the network can accept a new operation: it owes no beats
     // from an earlier grant (committed countdown) and no operation has
-    // already been granted this cycle (staged countdown). At one beat per
-    // operation the staged countdown is never armed and this is a constant
-    // true — every grant site then behaves as a plain single-cycle port whose
-    // only arbitration is the per-direction claim inside try_write() /
-    // queue_write_through(). (A banked charge cannot produce a 1-beat grant:
-    // resolve_port_beats() floors every charge at `line_port_beats_per_op_`,
-    // which the banked validate clause pins to 4.)
+    // already been granted this cycle (staged countdown).
     bool line_port_free() const;
+    // The data array's row-qualified store turnaround (§5.3.1 *Port model*):
+    // a reader of the row a writer is still composing into is refused until
+    // that writer's last array write has been accepted. Writer -> writer and
+    // writer -> different-row reader pay nothing.
+    bool reader_blocked_by_writer(uint32_t set) const;
+    // True while the controller's single command slot is occupied — the act of
+    // an accepted command has not been granted yet, or its cadence hold has
+    // not expired. A command presented against a busy face is refused and
+    // re-presented by the coalescer.
+    bool client_face_busy() const;
+    // Enqueue a granted operation's deferred effect. `beats` is the grant's own
+    // charge; the trail is the array's for a GATHER and the compose tap's for a
+    // SCATTER.
+    void schedule_apply(LinePortApply apply, uint32_t beats);
+    // Land every deferred effect whose delay has expired. Runs ahead of every
+    // grant site and ahead of this cycle's command processing, so a command
+    // racing a tag install sees it.
+    void apply_line_port_results();
+    // Present the release a drain staged one cycle ago: free the entry and,
+    // when it retired the chain's last member, clear the set's chain pin.
+    void retire_pending_release();
+    // Step the transport's read-ordering screen: one warm-up cycle per read
+    // head, then submit if the registered any-match verdict is clear.
+    void step_external_reads();
     // Resolve a command-carried beat cost to the count a grant charges:
     // max(`line_port_beats_per_op_`, cost). A cost of 0 (the unbanked
     // staging value) charges the unconditional default, and a banked cost
@@ -303,22 +521,13 @@ private:
         return std::max(line_port_beats_per_op_,
                         static_cast<uint32_t>(port_beat_cost));
     }
-    // Grant the network to a line->lane extraction for `beats` cycles (every
-    // site passes resolve_port_beats(...) or, for a fill, the fixed
-    // whole-line `line_port_beats_per_op_`). Returns the gather-buffer
-    // write's own result when the final beat is this cycle, true otherwise
-    // (a multi-beat grant cannot fail: no other operation can reach an apply
-    // port while the network is occupied). Callers must have confirmed
-    // line_port_free().
-    bool grant_line_port_gather(uint32_t warp_id, uint32_t lane_mask,
-                                const std::array<uint32_t, WARP_SIZE>& values,
-                                LoadGatherBufferFile::GatherWriteSource source,
-                                uint32_t beats);
-    // Grant the network to a lane->line compose. Same contract as the gather
-    // form; the caller must have confirmed write-buffer admission first.
-    bool grant_line_port_scatter(uint32_t line_addr, uint32_t beats);
-    // Serve this cycle's beat of an in-flight operation, applying it when
-    // this cycle is its final beat. Runs ahead of every grant site.
+    // Claim the network for `beats` cycles on behalf of an operation crossing
+    // in `direction` into cache set `set`. Callers must have confirmed
+    // line_port_free() (and, for a reader, reader_blocked_by_writer()).
+    void claim_line_port(LinePortDirection direction, uint32_t set,
+                         uint32_t beats);
+    // Serve this cycle's beat of an in-flight operation and age the writer's
+    // row-turnaround window. Runs ahead of every grant site.
     void advance_line_port();
 
     uint32_t cache_size_;        // config
@@ -344,7 +553,7 @@ private:
     LoadGatherBufferFile& gather_file_;  // config (back-pointer)
     Stats& stats_;                    // config (back-pointer)
     // COMBINATIONAL same-tick scratch: reset at top of evaluate(), written
-    // by handle_responses / process_load / process_store / complete_fill,
+    // by process_load / process_store / commit_miss_alloc,
     // observed mid-tick by CoalescingUnit::evaluate. No next/current pair —
     // coalescing reads this cycle's value to make a same-cycle bail
     // decision (single-cycle backpressure path; tags_/write_buffer_/
@@ -353,10 +562,10 @@ private:
     // register_state (Wire is not a RegBase).
     Wire<bool> stalled_;
     Wire<CacheStallReason> stall_reason_;
-    // COMBINATIONAL same-tick scratch: the set a successful (non-deferred)
-    // complete_fill installed into this cycle, or -1 if none. Produced by
-    // complete_fill, consumed later in the same tick by process_load /
-    // process_store to reject a command racing the fill to the same set
+    // COMBINATIONAL same-tick scratch: the set an install completed into this
+    // cycle, or -1 if none. Produced by apply_line_port_results (the install's
+    // tag write), consumed later in the same tick by process_load /
+    // process_store to reject a command racing the install to the same set
     // (fill-conflict retry). Reset to -1 at the top of evaluate() and again
     // at commit(): its lifetime is exactly one tick, so it must not leak
     // past the tick boundary. The commit() reset is redundant in production
@@ -366,6 +575,22 @@ private:
     // -1 default). Intra-class signal — no public accessor; readers
     // (process_load/process_store) read wire_.value() directly.
     Wire<int32_t> fill_installed_set_{-1};
+    // COMBINATIONAL same-tick scratch: the line address of the write-through
+    // record staged into the write buffer this cycle, or -1 if none. The
+    // read-ordering screen's equality covers it as well as the committed
+    // entries, because the enqueue and the entry's appearance in the buffer
+    // are one event architecturally (§5.3.2's RTL note).
+    Wire<int64_t> staged_write_line_{-1};
+    // COMBINATIONAL same-tick scratch: asserted by step_external_reads on a
+    // cycle a read head owns the wrapper face — because it submitted, or
+    // because its verdict has not been computed yet — and read the same tick
+    // by drain_write_buffer, which runs later in the sweep (§5.6, *reads
+    // strictly over writes*).
+    Wire<bool> read_holds_port_;
+    // COMBINATIONAL same-tick scratch: asserted on the cycle handle_responses
+    // takes a fill off the response queue. That cycle IS B — the fill FSM's
+    // descriptor read — so the arbitration countdown starts the cycle after.
+    Wire<bool> fill_taken_;
     // REGISTERED deferred-fill carrier.
     Reg<PendingCacheFill> pending_fill_;
     // REGISTERED trace event slots — written next_mut() during evaluate,
@@ -378,17 +603,14 @@ private:
     // extraction per cycle) is arbitrated by `LoadGatherBufferFile` via a
     // single REGISTERED `next_port_claimed_` / `current_port_claimed_`
     // pair; the cache observes claim outcomes through `try_write()`'s bool
-    // return. The FILL > secondary > HIT priority is encoded in tick order:
-    // cache_->evaluate() runs at the top of the non-panic tick (FILL first
-    // via handle_responses, secondary second via
-    // drain_secondary_chain_head); coalescing_->evaluate() runs later in
-    // the tick (HIT third).
+    // return. The FILL > secondary drain > HIT priority is applied at the
+    // array command rank's load and never re-decided: grant_fill_install()
+    // bids first, drain_chain_head() second, and the client act last.
 
     // REGISTERED forward command slots. Coalescing writes the staged slot
     // via set_next_load_cmd / set_next_store_cmd; commit() flips next →
-    // current; evaluate() consumes the committed slot after
-    // handle_responses + drain_secondary_chain_head (HIT slot in the
-    // FILL > secondary > HIT priority ladder).
+    // current; evaluate() consumes the committed slot after the fill and
+    // drain bids have taken their turn at the rank.
     //
     // Wrapped as PulseReg<T>. PulseReg::commit() resets next_ to T{} after
     // the flip, so a cycle on which coalescing does not stage a fresh
@@ -413,10 +635,42 @@ private:
     // a final beat, so a stream of k-beat operations sustains exactly one
     // per k cycles with no bubble.
     Reg<uint8_t> line_port_beats_left_;
-    // REGISTERED in-flight operation record, latched at a multi-beat grant
-    // and consumed at that operation's final beat. A single-beat grant
-    // applies in place and leaves this slot untouched.
-    Reg<LinePortOperation> line_port_op_;
+    // REGISTERED deferred-effect queue: the operations the network has granted
+    // whose results are still inside the data array's pipeline. Grants are at
+    // least `line_port_beats_per_op_` cycles apart and the trail is fixed, so
+    // the effects land in grant order and never on the same cycle.
+    Reg<std::deque<LinePortApply>> pending_applies_;
+    // REGISTERED row-turnaround window: the row the in-flight writer is
+    // composing into, and the cycles a reader of that row is still refused.
+    Reg<uint32_t> writer_row_;
+    Reg<uint8_t> writer_block_left_;
+    // REGISTERED act slot for the one client command in flight, and the
+    // cadence hold that outlives its grant.
+    Reg<ClientAct> client_act_;
+    Reg<uint8_t> client_hold_left_;
+    // REGISTERED release slot: the MSHR index a drain retired one cycle ago,
+    // presented now.
+    Reg<PendingMSHRRelease> pending_release_;
+    // REGISTERED miss disposition: the outcome the verdict registered, waiting
+    // out the act latency before the MSHR file allocates for it. Exactly one is
+    // ever in flight — the client face holds the next command until this one's
+    // outcome retires — which is also what makes the free-slot answer the
+    // verdict read still true at the allocate.
+    Reg<PendingMissAlloc> miss_act_;
+    // REGISTERED external-read queue and the transport's read-ordering screen
+    // (§5.3.2, §5.6.1). A primary miss pushes its read here at the allocate;
+    // the head spends one warm-up cycle while its any-match verdict against
+    // the write buffer is computed, then submits if the verdict is clear.
+    // `read_screen_valid_` clears on every pop, so a verdict is never applied
+    // to a head it was not computed for.
+    Reg<std::deque<PendingExternalRead>> read_queue_;
+    Reg<bool> read_screen_valid_;
+    Reg<bool> read_screen_match_;
+    // REGISTERED forward publication of an accepted attempt's outcome, on the
+    // cycle the RTL's response channel carries it: an allocate-only outcome at
+    // the allocate + 1, a granted one at the grant + 1. Wrapped as a PulseReg
+    // so it self-clears — the outcome is an event, not a level.
+    PulseReg<CacheAttemptOutcome> attempt_outcome_;
     // Beats one lane<->line operation occupies the network under the
     // unconditional charge (and the cost a command-carried 0 resolves to):
     // WARP_SIZE / SimConfig::line_port_beat_lanes, asserted to divide

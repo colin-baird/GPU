@@ -11,6 +11,27 @@ namespace gpu_sim {
 
 class WritebackArbiter;
 
+// ── Address-generation pipeline depths (spec §5.1) ──────────────────────────
+// The AGU is a two-rank select→add beat walk: a lane slice is selected into the
+// operand rank on one cycle and meets the adder bank on the next, so the walk's
+// last select is followed by a drain cycle in which the add rank finishes
+// alone. Writing A for the cycle an operation is accepted and BEATS for its
+// beat count (`ceil(WARP_SIZE / num_ldst_units)`):
+//
+//   A .. A+BEATS-1   the beat selects, one lane slice per cycle
+//   A+BEATS          the drain cycle
+//   A+BEATS+1        the final beat record — and with it the entry's meta —
+//                    reaches the decoupling FIFO
+//
+// The unit is therefore occupied for BEATS+1 cycles and accepts its next
+// operation on the very cycle the previous entry's meta is pushed; the FIFO's
+// occupancy accounting runs from an entry's first beat push, which is what
+// keeps the admission gate exact across that overlap.
+constexpr uint32_t LSU_AGEN_DRAIN_CYCLES = 1;
+// The meta record reaches the FIFO one cycle after the unit frees: the last
+// beat's sum is registered on the edge that ends the drain cycle.
+constexpr uint32_t LSU_AGEN_META_PUSH_LAG_CYCLES = 1;
+
 struct AddrGenFIFOEntry {
     bool valid = false;
     uint32_t warp_id = 0;
@@ -34,8 +55,8 @@ public:
     bool current_busy() const override { return busy_.current(); }
     // LdSt is a full seed_next participant. Address generation is multi-cycle
     // — while an addr-gen op is in flight evaluate() consumes
-    // busy_/cycles_remaining_/pending_entry_ from the prior cycle — so these
-    // are genuine carry-forward. seed_all() re-establishes them at tick top.
+    // busy_/walk_left_/pending_entry_/push_slot_ from the prior cycle — so
+    // these are genuine carry-forward. seed_all() re-establishes them at tick top.
     // The addr-gen FIFO itself lives on TimingModel (a cross-stage RegFifo
     // peer of LdStUnit / CoalescingUnit) and is committed in TimingModel's
     // dedicated ungated cross-stage FIFO commit pass, so it is not part of
@@ -102,7 +123,22 @@ public:
         return addr_gen_fifo_->current_front();
     }
     bool busy() const { return busy_.current(); }
-    uint32_t current_cycles_remaining() const { return cycles_remaining_.current(); }
+    // Cycles of walk (plus its drain) still owed by the in-flight operation.
+    // Zero while an accepted operation is held at the admission gate with its
+    // walk not yet started, and zero again once the walk has handed its entry
+    // to the push slot.
+    uint32_t current_cycles_remaining() const { return walk_left_.current(); }
+    // True while an accepted operation is waiting for a free FIFO entry with
+    // its walk not yet started. The gate is checked once, before the walk,
+    // which is what makes the walk itself unstallable.
+    bool current_gate_held() const {
+        return busy_.current() && walk_left_.current() == 0;
+    }
+    // True while a finished entry stands on the push face waiting for its push
+    // cycle. The unit is already free by then and the FIFO does not hold the
+    // entry yet, so the drain checks have to ask for this separately or an
+    // operation would count as retired one cycle before it exists anywhere.
+    bool current_push_pending() const { return push_slot_.current().valid; }
     std::optional<uint32_t> active_warp() const {
         if (!busy_.current()) return std::nullopt;
         return pending_entry_.current().warp_id;
@@ -151,7 +187,15 @@ public:
         return shared_mem_fifo_->current_front();
     }
 
-    // Address-generation latency, ceil(WARP_SIZE / num_ldst_units) cycles.
+    // Beats in one operation's walk: the lane slices the adder bank is wide
+    // enough to serve per cycle. The decoupling FIFO is beat-shaped to match,
+    // so this is also the number of beats the coalescing unit unloads per
+    // entry. Static after construction.
+    uint32_t current_addr_gen_beats() const {
+        return (WARP_SIZE + num_ldst_units_ - 1) / num_ldst_units_;
+    }
+
+    // Address-generation occupancy, BEATS + LSU_AGEN_DRAIN_CYCLES cycles.
     // The addr-gen stage holds exactly one op at a time (a single busy_ flag
     // — accept() unconditionally overwrites it), so it is an iterative
     // structural hazard distinct from the addr-gen FIFO. The scheduler arms
@@ -159,7 +203,7 @@ public:
     // never issued closely enough for the second to clobber the first
     // mid-address-generation. Static after construction.
     uint32_t current_addr_gen_latency() const {
-        return (WARP_SIZE + num_ldst_units_ - 1) / num_ldst_units_;
+        return current_addr_gen_beats() + LSU_AGEN_DRAIN_CYCLES;
     }
 
     // REGISTERED monotonic count of ops ever pushed into the addr-gen FIFO,
@@ -182,8 +226,15 @@ private:
     // back-pointer below (cross-stage ownership pattern — see public-section
     // comment above).
     Reg<bool> busy_;
-    Reg<uint32_t> cycles_remaining_;
+    // Cycles of walk + drain still owed. Armed only once the admission gate
+    // passes, so a zero value under busy_ means "held at the gate".
+    Reg<uint32_t> walk_left_;
     Reg<AddrGenFIFOEntry> pending_entry_;
+    // The finished entry between the drain cycle and its push. It holds the
+    // final beat record, so it already occupies a FIFO entry as far as the
+    // admission gate is concerned — the accounting the RTL FIFO runs from an
+    // entry's first beat push.
+    Reg<AddrGenFIFOEntry> push_slot_;
     // Back-pointer to the cross-stage addr-gen FIFO. The actual RegFifo
     // lives on TimingModel as a peer of LdStUnit / CoalescingUnit and is
     // committed in TimingModel's dedicated ungated cross-stage FIFO commit

@@ -399,7 +399,9 @@ void print_json(const char* mode, uint32_t batch, uint32_t steps, uint64_t prefi
        << "\",\n  \"prefill_cycles\": " << prefill_cycles
        << ",\n  \"step_cycles\": " << step_total.cycles
        << ",\n  \"cycles\": " << (prefill_cycles + step_total.cycles)
+       << ",\n  \"total_cycles\": " << (prefill_cycles + step_total.cycles)
        << ",\n  \"issued_instructions\": " << step_total.issued
+       << ",\n  \"total_instructions_issued\": " << step_total.issued
        << ",\n  \"cycles_per_step\": " << std::fixed << std::setprecision(1) << per_step
        << ",\n  \"cycles_per_token\": " << (per_step / batch)
        << ",\n  \"class_cycles\": {";

@@ -36,6 +36,17 @@ struct MSHREntry {
     // inherit the primary's external fetch (no own submit_read).
     uint32_t next_in_chain = INVALID_MSHR;
     bool is_secondary = false;
+    // Set when this primary's fetched line has finished installing into the
+    // data array. A primary is the first member of its own chain and replays
+    // through the ordinary drain path afterwards, so it is not drain-eligible
+    // until its own install completes. Always false on a secondary, whose
+    // eligibility is inherited from its predecessor's release.
+    bool fill_installed = false;
+    // Set on the cycle a drain of this entry is granted the lane<->line
+    // network. The release is presented one cycle later, so the file keeps
+    // offering the entry for one more cycle; this bit is what stops the same
+    // entry draining twice inside that window.
+    bool draining = false;
     // Bank-group packing of this request's own drain pass, captured at
     // allocation from the staging-time command (0 = unbanked; nonzero = the
     // raw packing of this entry's lane group). Charged — floored at the

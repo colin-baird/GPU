@@ -284,11 +284,6 @@ private:
     //     bounded same-cycle multi-release overshoot.
     uint32_t read_response_queue_capacity_;  // config
     uint32_t write_ack_queue_capacity_;      // config
-    // Synthetic write-ack durability latency: DRAM cycles from a write being
-    // issued to DRAM until its ack is released to the cache (SimConfig
-    // dramsim3_write_commit_latency_tck). Models the DDR write-commit window
-    // (~CWL + BL/2 + tWR, plus column spacing for a multi-chunk line).
-    uint32_t write_commit_latency_tck_;      // config
 
     // DRAM ticks per fabric tick. Fractional ratios accumulate in `phase_`.
     double ticks_per_fabric_;          // config
@@ -302,8 +297,8 @@ private:
     // Total DRAMSim3 ClockTicks issued since construction or last reset.
     // The DRAM cycle counter that gates write-ack release timing: the
     // chunk-issue loop stamps a graduating ack's release tick as
-    // `dram_ticks_.next() + write_commit_latency_tck_` when the line's last
-    // chunk is accepted, and the release-tick gate (`release_dram_tick <=
+    // `dram_ticks_.next()` when the line's last chunk is accepted, and the
+    // release-tick gate (`release_dram_tick <=
     // dram_ticks_`) reads the just-incremented staged value via `.next()`
     // — both intra-evaluate staged self-reads (the DRAM half is the sole
     // producer). Lives here (with phase_, not under the "Simulator
@@ -369,12 +364,12 @@ private:
     // interleave but never reorder writes), so a simple count suffices.
     Reg<uint32_t> head_write_chunks_issued_;
 
-    // Synthetic write acks awaiting their commit latency: entries graduate
-    // here from unscheduled_write_acks_ when their line's last chunk is
-    // accepted by DRAM, stamped release_dram_tick = issue tick +
-    // write_commit_latency_tck_. Sorted by release tick by construction
-    // (graduation order is chunk-issue order; the latency is a constant),
-    // so the release drain's front-pop is correct. Both producer (the
+    // Synthetic write acks awaiting release: entries graduate here from
+    // unscheduled_write_acks_ when their line's last chunk is accepted,
+    // stamped release_dram_tick = that acceptance tick — the cycle §5.6.1
+    // calls a posted write complete. Sorted by release tick by construction
+    // (graduation order is chunk-issue order), so the release drain's
+    // front-pop is correct. Both producer (the
     // chunk-issue loop) and consumer (the release-tick drain) live in the
     // DRAM half; staged pushes commit at the fabric-cycle boundary, so a
     // graduation is visible to the release drain one fabric cycle later —

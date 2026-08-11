@@ -25,7 +25,6 @@ DRAMSim3Memory::DRAMSim3Memory(const SimConfig& cfg, Stats& stats)
                                 cfg.dramsim3_write_commit_latency_tck +
                                 (cfg.cache_line_size_bytes /
                                  cfg.dramsim3_bytes_per_burst)),
-      write_commit_latency_tck_(cfg.dramsim3_write_commit_latency_tck),
       ticks_per_fabric_(cfg.dram_clock_mhz / cfg.fpga_clock_mhz) {
     if (cfg.dramsim3_config_path.empty()) {
         throw std::invalid_argument(
@@ -208,19 +207,16 @@ bool DRAMSim3Memory::submit_write(uint32_t line_addr) {
     // Register exactly one synthetic write ack for this write-through — 1:1
     // with submit_write, with no same-line folding: two write-throughs of one
     // line are two independent outstanding writes.
-    // The ack's release timer does NOT start here: spec §5.6 releases the
-    // ack write_commit_latency_tck_ DRAM cycles after the write is ISSUED
-    // to DRAM, and under WillAcceptTransaction backpressure (or a request-
-    // FIFO backlog deeper than the commit latency) issuance can lag this
-    // submit by arbitrarily many cycles — a submit-anchored timer would
-    // report the write durable, and release the same-address read hold,
-    // before it existed in DRAM. The entry therefore waits, unstamped, in
-    // submit order; the
-    // DRAM half stamps its release tick when the line's last chunk is
-    // accepted by AddTransaction (see evaluate_dram). stage_push commits at
-    // the fabric-cycle boundary — the entry becomes visible to the DRAM
-    // half in lockstep with its chunks in the request FIFO (same CDC
-    // traversal latency).
+    // The ack is NOT released here. Spec §5.6.1 completes a write, from the
+    // SM's point of view, once its burst's FINAL BEAT has been accepted —
+    // Avalon posts writes and the design synthesizes no durability signal —
+    // and under WillAcceptTransaction backpressure (or a request-FIFO backlog)
+    // that acceptance can lag this submit by arbitrarily many cycles. The
+    // entry therefore waits, unreleased, in submit order; the DRAM half
+    // releases it when the line's last chunk is accepted (see evaluate_dram).
+    // stage_push commits at the fabric-cycle boundary — the entry becomes
+    // visible to the DRAM half in lockstep with its chunks in the request FIFO
+    // (same CDC traversal latency).
     unscheduled_write_acks_.stage_push(line_addr);
     return true;
 }
@@ -405,9 +401,12 @@ void DRAMSim3Memory::evaluate_dram() {
                         write_chunks_outstanding_.next_mut() -= 1u;
                         // Count this chunk toward the head unscheduled
                         // write ack; when the line's last chunk is
-                        // accepted, stamp the ack's release tick (issue
-                        // tick + commit latency) and graduate it into
-                        // pending_write_acks_. Write chunks issue strictly
+                        // ACCEPTED the write is complete for the SM
+                        // (§5.6.1: a posted write completes at its final
+                        // accepted beat, and the design synthesizes no
+                        // durability signal on top), so the ack graduates
+                        // into pending_write_acks_ for release on this same
+                        // tick. Write chunks issue strictly
                         // in FIFO order, so the head entry is always this
                         // chunk's owning write. Intra-evaluate staged
                         // self-reads (this evaluate is the sole producer
@@ -425,8 +424,7 @@ void DRAMSim3Memory::evaluate_dram() {
                                    "DRAMSim3Memory: unscheduled write-ack order "
                                    "diverged from write-chunk issue order");
                             pending_write_acks_.stage_push(
-                                {ack_line,
-                                 dram_ticks_.next() + write_commit_latency_tck_});
+                                {ack_line, dram_ticks_.next()});
                             unscheduled_write_acks_.stage_pop();
                             head_write_chunks_issued_.set_next(0);
                         }
@@ -460,7 +458,7 @@ void DRAMSim3Memory::evaluate_dram() {
         phase_.next_mut() -= 1.0;
     }
 
-    // Release synthetic write acks whose commit latency has elapsed.
+    // Release synthetic write acks whose final beat has been accepted.
     // pending_write_acks_ is sorted by release tick; a front-drain is correct.
     // Writes to mem_write_acks_ go through stage_push (multi-push safe).
     // pending_write_acks_ is a RegFifo<PendingWriteAck>; peek the

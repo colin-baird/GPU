@@ -187,15 +187,18 @@ TEST_CASE("TensorStallCoincidence: a writeback-stall cycle never carries a tenso
     constexpr int32_t kTmmaIters = 150;     // ~33 + 149*16 ~= 2417 cycles alone: a long window
     constexpr int32_t kMemIters = 400;      // dense LDST/ALU/MUL traffic spanning that window
     constexpr int32_t kTmemRow = 5;
-    // One filler instruction ahead of the tensor block shifts the TMMA
-    // chain's completion cadence relative to the mem warps' stall pattern.
-    // The 4-lane multiply unit's 8-cycle issue spacing (spec sec 4.3/4.4)
-    // re-phased the locked stall/completion interleave and the unshifted
-    // program stopped producing the engineered stall->completion adjacency;
-    // any prologue shift of 1..14 restores it (measured plateau — only the
-    // boundary phases 0 and 15 miss), so 1 is a robust choice, not a knife
-    // edge.
-    constexpr int32_t kTensorPhasePrologue = 1;
+    // Filler instructions ahead of the tensor block shift the TMMA chain's
+    // completion cadence relative to the mem warps' stall pattern. The
+    // interleave is a property of the whole machine's periods — the 4-lane
+    // multiply unit's 8-cycle issue spacing (spec sec 4.3/4.4) and the L1's
+    // own client cadence and miss schedule (sec 5.3) both set it — so the
+    // phase that puts a completion next to a stall is chosen against a
+    // measurement rather than derived, and it has to be re-measured whenever
+    // either period moves. Measured coincidence counts across the sweep: 3
+    // yields 1, 7 yields 21, 11 yields 19, and 5 and 9 yield none. 7 is taken
+    // because it is the peak rather than a knife edge — the claim needs only
+    // one coincidence, and twenty-one of them is margin against phase drift.
+    constexpr int32_t kTensorPhasePrologue = 7;
 
     SimConfig config;
     config.num_warps = 4;

@@ -7,15 +7,16 @@ LdStUnit::LdStUnit(uint32_t num_ldst_units, uint32_t fifo_depth,
                    uint32_t shared_fifo_depth, Stats& stats)
     : num_ldst_units_(num_ldst_units), fifo_depth_(fifo_depth),
       shared_fifo_depth_(shared_fifo_depth), stats_(stats) {
-    register_state(&busy_, &cycles_remaining_, &pending_entry_,
+    register_state(&busy_, &walk_left_, &pending_entry_, &push_slot_,
                    &fifo_total_pushes_);
 }
 
 void LdStUnit::accept(const DispatchInput& input, uint64_t cycle) {
-    // Writes only into the staged slot. ceil(32 / num_ldst_units) cycles for
-    // address generation.
+    // Writes only into the staged slot. The walk is not armed here: the
+    // admission gate below runs first, and only a passing gate starts the
+    // BEATS + LSU_AGEN_DRAIN_CYCLES countdown.
     busy_.set_next(true);
-    cycles_remaining_.set_next((WARP_SIZE + num_ldst_units_ - 1) / num_ldst_units_);
+    walk_left_.set_next(0);
 
     AddrGenFIFOEntry& pe = pending_entry_.next_mut();
     pe.valid = true;
@@ -45,63 +46,99 @@ void LdStUnit::evaluate() {
     // Capture the per-cycle busy flag before the body may clear next_busy_;
     // ldst_stats.busy_cycles is incremented at commit().
     busy_this_cycle_.drive(busy_.next());
-    if (busy_.next()) {
-        if (cycles_remaining_.next() > 0) {
-            cycles_remaining_.next_mut()--;
+
+    // The push slot as it stands at the top of the cycle. The walk below may
+    // refill it; reading it here keeps the two events one cycle apart, which
+    // is exactly the pipeline shape (the entry the drain cycle completes is
+    // pushed on the following cycle).
+    const AddrGenFIFOEntry push_now = push_slot_.next();
+    const bool wb_stall =
+        wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall();
+
+    // Cross-stage push target selection. The AGU is shared between global
+    // LD/ST and shared-memory SHLD/SHST -- it does the same rs1+imm address
+    // math for both -- and the push target FIFO is selected by the trace flag:
+    //   is_shared_load / is_shared_store -> shared_mem_fifo_
+    //   is_load        / is_store        -> addr_gen_fifo_
+    // The two flag families are mutually exclusive by construction (the
+    // functional model sets exactly one in evt). Because the single
+    // pending_entry_ holds at most one op at a time, a global and a shared op
+    // can never be mid-address-generation simultaneously -- unit_busy_[LDST]
+    // spacing is inherited for free across both paths.
+    auto target_is_shared = [](const AddrGenFIFOEntry& e) {
+        return e.trace.is_shared_load || e.trace.is_shared_store;
+    };
+
+    bool push_consumed = false;
+    if (push_now.valid) {
+        const bool is_shared = target_is_shared(push_now);
+        RegFifo<AddrGenFIFOEntry>* target_fifo =
+            is_shared ? shared_mem_fifo_ : addr_gen_fifo_;
+        // Stage the push on the selected TimingModel-owned RegFifo
+        // conditioned on !writeback_stall -- the literal simulator translation
+        // of the RTL wr_en && !stall AND-gate. On a stalled cycle stage_push
+        // is skipped, this stage's commit_all() also early-returns, and the
+        // producer's pipeline registers (busy_/walk_left_/pending_entry_/
+        // push_slot_) hold; the next-cycle evaluate() re-stages the push
+        // identically. The push itself is GUARANTEED-ACCEPT otherwise: the
+        // admission gate below reserved this entry's slot before its walk
+        // started and this stage is the FIFO's only producer, so the queue can
+        // only have shrunk since.
+        if (!wb_stall) {
+            if (target_fifo != nullptr) {
+                target_fifo->stage_push(push_now);
+            }
+            // push_staged_this_cycle_ counts pushes onto EITHER FIFO --
+            // fifo_total_pushes_ is the combined monotonic push count the
+            // scheduler's LDST FIFO-occupancy gate reads to derive the
+            // in-transit population (issued - pushed). Combined accounting
+            // keeps the gate conservative for both FIFOs (the scheduler
+            // decides per-FIFO depth gating using the per-FIFO size accessors
+            // separately).
+            push_staged_this_cycle_.drive(true);
+            push_consumed = true;
         }
-        if (cycles_remaining_.next() == 0) {
-            // Cross-stage push target selection. The AGU is shared between
-            // global LD/ST and shared-memory SHLD/SHST -- it does the same
-            // rs1+imm address math for both -- and the push target FIFO is
-            // selected at the END of address generation by the trace flag:
-            //   is_shared_load / is_shared_store -> shared_mem_fifo_
-            //   is_load        / is_store        -> addr_gen_fifo_
-            // The two flag families are mutually exclusive by construction
-            // (the functional model sets exactly one in evt). Because the
-            // single pending_entry_ holds at most one op at a time, a global
-            // and a shared op can never be mid-address-generation
-            // simultaneously -- unit_busy_[LDST] spacing is inherited for
-            // free across both paths.
-            const auto& trace = pending_entry_.next().trace;
-            const bool is_shared =
-                trace.is_shared_load || trace.is_shared_store;
+    }
+
+    if (busy_.next()) {
+        if (walk_left_.next() == 0) {
+            // ADMISSION GATE, BEFORE THE WALK. An operation presented while
+            // its target FIFO has no free entry is held with its walk not yet
+            // started; a walk, once started, runs to completion with no
+            // backpressure. The occupancy read counts the entry standing in
+            // the push slot, which already holds a FIFO entry (an entry is
+            // outstanding from its first beat push, not from its meta push) --
+            // without that term the operation accepted on the cycle its
+            // predecessor's meta lands would be admitted one entry too many.
+            const bool is_shared = target_is_shared(pending_entry_.next());
             RegFifo<AddrGenFIFOEntry>* target_fifo =
                 is_shared ? shared_mem_fifo_ : addr_gen_fifo_;
             const uint32_t target_depth =
                 is_shared ? shared_fifo_depth_ : fifo_depth_;
-            // Stage the push on the selected TimingModel-owned RegFifo
-            // conditioned on !writeback_stall -- the literal simulator
-            // translation of the RTL wr_en && !stall AND-gate. On a stalled
-            // cycle stage_push is skipped, this stage's commit_all() also
-            // early-returns, and the producer's pipeline registers
-            // (busy_/cycles_remaining_/pending_entry_) hold; the next-cycle
-            // evaluate() re-stages the push identically. The eligibility
-            // check reads current_size() (the stable committed-cycle FIFO
-            // depth) and ignores the consumer's same-cycle stage_pop -- a
-            // one-cycle bubble when the FIFO is full and the consumer pops
-            // in the same tick is documented parity.
-            const bool wb_stall =
-                wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall();
-            const std::size_t fifo_size =
+            const std::size_t queued =
                 target_fifo != nullptr ? target_fifo->current_size() : 0;
-            if (!wb_stall && fifo_size < target_depth) {
-                if (target_fifo != nullptr) {
-                    target_fifo->stage_push(pending_entry_.next());
-                }
-                // push_staged_this_cycle_ counts pushes onto EITHER FIFO --
-                // fifo_total_pushes_ is the combined monotonic push count
-                // the scheduler's LDST FIFO-occupancy gate reads to derive
-                // the in-transit population (issued - pushed). Combined
-                // accounting keeps the gate conservative for both FIFOs
-                // (the scheduler decides per-FIFO depth gating using the
-                // per-FIFO size accessors separately).
-                push_staged_this_cycle_.drive(true);
+            const std::size_t in_push_slot =
+                (push_now.valid && target_is_shared(push_now) == is_shared) ? 1
+                                                                            : 0;
+            if (queued + in_push_slot < target_depth) {
+                walk_left_.set_next(current_addr_gen_latency());
+            }
+        }
+        if (walk_left_.next() > 0) {
+            walk_left_.next_mut()--;
+            if (walk_left_.next() == 0) {
+                // The drain cycle has ended: the final beat record and the
+                // entry's meta stand on the push face, and the unit is free
+                // for the next operation on the very next cycle.
+                push_slot_.set_next(pending_entry_.next());
                 pending_entry_.next_mut().valid = false;
                 busy_.set_next(false);
+                return;
             }
-            // If the chosen FIFO is full or the writeback stalled, stay busy
-            // (stall) until a slot opens or the stall releases.
         }
+    }
+    if (push_consumed) {
+        push_slot_.next_mut().valid = false;
     }
 }
 

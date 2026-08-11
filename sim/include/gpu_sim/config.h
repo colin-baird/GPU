@@ -390,16 +390,18 @@ struct SimConfig {
         (num_mshrs + copy_engine_max_inflight + write_buffer_depth) *
         (cache_line_size_bytes / kDefaultDramBytesPerBurst);
     uint32_t    dramsim3_bytes_per_burst = 32;      // BL8 x 32-bit = 32 B
-    // Synthetic write-commit latency, in DRAM cycles (tCK): how long after a
-    // write-through is issued to DRAM its write ack is released to the cache.
-    // The ack is what retires the write from the backend's outstanding-write
-    // list, so it gates both kernel-completion durability (spec sec 6) and the
-    // external port's same-address read hold (sec 5.6.1). DRAMSim3's own write
-    // callback models a posted write at submit+1 and folds same-line writes, so
-    // it is neither 1:1 with write-throughs nor durability-faithful;
-    // DRAMSim3Memory synthesizes the ack instead. The default ~= CWL + 3*tCCD_S + BL/2 + tWR
-    // for a 4-chunk line under the DDR3-800 DE-10 Nano timings. Device-anchored
-    // (tCK), so it is stable under fabric/DRAM clock-ratio changes.
+    // Synthetic write-commit latency, in DRAM cycles (tCK). NO-OP against the
+    // current ack anchor, retained as a configuration key: spec sec 5.6.1
+    // posts writes and synthesizes no durability signal, so DRAMSim3Memory
+    // releases a write's ack when that write's FINAL BEAT has been accepted
+    // and counts no commit window on top. The ack still retires the write from
+    // the backend's outstanding-write list, which gates kernel completion
+    // (sec 6) and the external port's same-address read hold (sec 5.6.1);
+    // what changed is where it is anchored. DRAMSim3's own write callback is
+    // still unusable for it -- it models a posted write at submit+1 and folds
+    // same-line writes, so it is neither 1:1 with write-throughs nor
+    // acceptance-faithful. The value still sizes the write-ack queue's
+    // capacity bound, where it stays a safe over-estimate.
     uint32_t    dramsim3_write_commit_latency_tck = 30;
 
     // Kernel arguments — loaded into x1..x6 of every lane at kernel launch.

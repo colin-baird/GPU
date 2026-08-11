@@ -522,12 +522,19 @@ bool TimingModel::pipeline_drained() const {
            !copy_engine_->current_busy() && copy_counters_drained() &&
            !div_->current_busy() && !div_->current_has_result() &&
            !sfu_->current_busy() && !sfu_->current_has_result() &&
-           !ldst_->current_busy() && ldst_->current_fifo_empty() &&
+           !ldst_->current_busy() && !ldst_->current_push_pending() &&
+           ldst_->current_fifo_empty() &&
            !shared_mem_unit_->current_busy() &&
            !shared_mem_unit_->current_has_result() &&
            shared_mem_fifo_.current_empty() &&
            coalescing_->is_idle() &&
            (!ideal_ldst_ || ideal_ldst_->is_idle()) &&
+           // A gather writeback request trails its buffer's completion by
+           // LSU_GATHER_WB_REQUEST_CYCLES (§5.2.1), and the cache and the
+           // coalescing unit can both read idle inside that window — so the
+           // gather file has to be asked directly or a load still in flight
+           // would count as drained.
+           !gather_file_->current_file_busy() &&
            cache_->is_idle() &&
            mem_if_->is_idle() &&
            !wb_arbiter_->next_busy();
@@ -541,7 +548,8 @@ bool TimingModel::execution_units_drained() const {
            !copy_engine_->current_busy() && copy_counters_drained() &&
            !div_->current_busy() && !div_->current_has_result() &&
            !sfu_->current_busy() && !sfu_->current_has_result() &&
-           !ldst_->current_busy() && ldst_->current_fifo_empty() &&
+           !ldst_->current_busy() && !ldst_->current_push_pending() &&
+           ldst_->current_fifo_empty() &&
            !shared_mem_unit_->current_busy() &&
            !shared_mem_unit_->current_has_result() &&
            shared_mem_fifo_.current_empty() &&
@@ -855,10 +863,9 @@ bool TimingModel::tick() {
     for (auto& warp : warps_) {
         warp.seed_next();
     }
-    // CoalescingUnit's durable fields (processing_, current_entry_,
-    // residual_mask_, cmd_in_flight_) are Reg<T>;
-    // seed_next() copies current_ -> next_ for evaluate()'s in-place
-    // mutation. WritebackArbiter::entry_ is also Reg<T> but evaluate()
+    // CoalescingUnit's durable fields (slots_, senior_sel_, cmd_in_flight_)
+    // are Reg<T>; seed_next() copies current_ -> next_ for evaluate()'s
+    // in-place mutation. WritebackArbiter::entry_ is also Reg<T> but evaluate()
     // unconditionally writes next_ (set_next(nullopt) at the top), so the
     // post-commit equality suffices and it needs no explicit seed_next.
     coalescing_->seed_next();
@@ -993,8 +1000,7 @@ bool TimingModel::tick() {
     // any FILL into the gather buffer (FILL has port priority); HIT
     // writes staged here stall one cycle if FILL won the port this
     // cycle. Producer-side retry on !next_cmd_ready lives entirely in
-    // coalescing's own (current_entry_, residual_mask_, processing_,
-    // cmd_in_flight_) state.
+    // coalescing's own (slots_, senior_sel_, cmd_in_flight_) state.
     //
     // The idealized global load/store path, when configured, stands in this
     // exact sweep position and the real coalescer never evaluates — so it
@@ -1387,10 +1393,9 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
     }
 
     // Classify the FIFO head warp as AT_REST with the cmd-stall reason when
-    // cmd_stall fires. Coalescing bails early on cmd_stall and never sets
-    // processing_=true, so WAIT_L1_MSHR / WAIT_L1_WRITE_BUFFER must be
-    // surfaced from the FIFO front instead of from coalescing's
-    // current_entry.
+    // cmd_stall fires. Coalescing bails early on cmd_stall and never admits
+    // the FIFO head into a slot, so WAIT_L1_MSHR / WAIT_L1_WRITE_BUFFER must
+    // be surfaced from the FIFO front instead of from the senior CoalSlot.
     bool first_fifo_entry = true;
     for (const auto& entry : ldst_->current_fifo_entries()) {
         WarpTraceState state = WarpTraceState::LDST_FIFO;
@@ -1436,10 +1441,7 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
         if (r == CacheStallReason::MSHR_FULL) {
             state = WarpTraceState::AT_REST;
             reason = WarpRestReason::WAIT_L1_MSHR;
-        } else if (r == CacheStallReason::WRITE_BUFFER_FULL ||
-                   r == CacheStallReason::READ_SCREENED) {
-            // A screened read is waiting for buffered write-throughs to
-            // drain, so it shares the write-buffer rest reason.
+        } else if (r == CacheStallReason::WRITE_BUFFER_FULL) {
             state = WarpTraceState::AT_REST;
             reason = WarpRestReason::WAIT_L1_WRITE_BUFFER;
         } else if (r == CacheStallReason::PORT_BUSY) {

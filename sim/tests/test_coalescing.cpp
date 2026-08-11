@@ -64,6 +64,21 @@ struct CoalFixture {
     // TimingModel::commit_cross_stage_fifos(). The cross-stage memory
     // response/write-ack FIFOs are committed in the same pass; the fixture
     // mirrors the production pass here.
+    // ── The §5.2 front-end schedule, in ticks from the entry becoming
+    // visible at the FIFO head ────────────────────────────────────────────
+    // The fixture's AGU has 8 units, so an entry unloads over
+    // ceil(WARP_SIZE / 8) beats.
+    static constexpr uint32_t UNLOAD_BEATS = (WARP_SIZE + 8u - 1u) / 8u;
+    // The start decision plus the unload beats. The last beat carries the
+    // FIFO's meta pop, the residual seed, the gather claim and the
+    // unique-lines accounting.
+    static constexpr uint32_t PULL_TICKS =
+        LSU_COAL_START_DECISION_CYCLES + UNLOAD_BEATS;
+    // Then ELECT, MATCH, and the registered edge that puts the command on the
+    // client face — where the cache accepts it.
+    static constexpr uint32_t ACCEPT_TICKS =
+        PULL_TICKS + LSU_COAL_ELECTION_CYCLES + 1;
+
     void tick() {
         gather_file.evaluate();
         cache.evaluate();
@@ -78,6 +93,15 @@ struct CoalFixture {
         mem_responses.commit();
         mem_write_acks.commit();
     }
+
+    void settle(uint32_t cycles) {
+        for (uint32_t i = 0; i < cycles; ++i) tick();
+    }
+    // Run to the entry's meta pop: the cycle the residual is seeded, the
+    // gather claim is armed and the unique-lines accounting is recorded.
+    void run_to_pull() { settle(PULL_TICKS); }
+    // Run to the cycle the cache accepts the entry's FIRST line request.
+    void run_to_first_accept() { settle(ACCEPT_TICKS); }
 };
 
 } // namespace
@@ -95,11 +119,11 @@ TEST_CASE("Coalescing: coalesced load issues one cache request and fills all 32 
     settle_ldst(f.ldst, f.addr_gen_fifo);
     REQUIRE_FALSE(f.ldst.current_fifo_empty());
 
-    // Tick 1: coalescing pops the FIFO, claims the gather buffer, and
-    // stages the REGISTERED load cmd. The unique-lines histogram is recorded
-    // at pull: all 32 lanes alias one 128-byte line, so bucket[0] (1 line)
-    // increments and total_line_requests advances by 1.
-    f.tick();
+    // The entry is unloaded over its beats; its last beat arms the gather
+    // claim and records the unique-lines histogram: all 32 lanes alias one
+    // 128-byte line, so bucket[0] (1 line) increments and total_line_requests
+    // advances by 1.
+    f.run_to_pull();
     REQUIRE(f.stats.unique_lines_histogram[0] == 1);
     REQUIRE(f.stats.total_line_requests == 1);
     // No other bucket touched.
@@ -107,16 +131,21 @@ TEST_CASE("Coalescing: coalesced load issues one cache request and fills all 32 
         REQUIRE(f.stats.unique_lines_histogram[n] == 0);
     }
 
-    // Tick 2: gather_file applies the claim (buf.busy=true); cache processes
-    // the REGISTERED cmd, takes a miss, allocates an MSHR. load_misses
-    // increments here.
-    f.tick();
+    // ELECT, MATCH, and the registered command edge: the cache takes the miss
+    // on the accept cycle. The claim is a registered level too, so the buffer
+    // reads busy by then. The MSHR file does not act on the miss until its
+    // disposition's own act, L1_ACT_LATENCY_CYCLES later, and the allocation
+    // reaches committed state one cycle after that.
+    f.settle(CoalFixture::ACCEPT_TICKS - CoalFixture::PULL_TICKS);
     REQUIRE(f.stats.load_misses == 1);
-    REQUIRE(f.cache.active_mshr_count() == 1);
     REQUIRE(f.gather_file.current_busy(0));
+    f.settle(L1_ACT_LATENCY_CYCLES + 1);
+    REQUIRE(f.cache.active_mshr_count() == 1);
 
-    // Pump until the fill arrives and lands in the gather buffer.
-    for (uint32_t i = 0; i < MEM_LATENCY + 4 && !f.gather_file.current_has_result(); ++i) {
+    // Pump until the fill arrives and lands in the gather buffer. The budget
+    // covers the read's screen warm-up, the backend latency, the install's
+    // arbitration and array pipeline, and the primary's own replay.
+    for (uint32_t i = 0; i < 4 * MEM_LATENCY + 64 && !f.gather_file.current_has_result(); ++i) {
         f.tick();
     }
     REQUIRE(f.gather_file.current_has_result());
@@ -141,10 +170,9 @@ TEST_CASE("Coalescing: scattered addresses issue 32 single-lane cache requests",
     settle_ldst(f.ldst, f.addr_gen_fifo);
     REQUIRE_FALSE(f.ldst.current_fifo_empty());
 
-    // Tick 1: coalescing pops FIFO, claims buffer, stages the first leader's
-    // (single-lane) cmd. The histogram is recorded at pull: 32 unique lines →
-    // bucket[31] (32 lines) increments; total_line_requests advances by 32.
-    f.tick();
+    // The histogram is recorded at the pull: 32 unique lines → bucket[31]
+    // (32 lines) increments; total_line_requests advances by 32.
+    f.run_to_pull();
     REQUIRE(f.stats.unique_lines_histogram[WARP_SIZE - 1] == 1);
     REQUIRE(f.stats.total_line_requests == WARP_SIZE);
     REQUIRE(f.stats.unique_lines_histogram[0] == 0);
@@ -153,8 +181,10 @@ TEST_CASE("Coalescing: scattered addresses issue 32 single-lane cache requests",
     // all 32 cache cmds have been processed (load_misses == WARP_SIZE).
     // Each cmd takes one cycle to traverse coalescing → cache (REGISTERED),
     // so 32 cmds take ~33 ticks plus settling.
+    // Each accepted allocate holds the client face for its own cadence, so 32
+    // scattered misses take several hundred cycles to be admitted.
     for (uint32_t step = 0;
-         step < 256 && (f.stats.load_misses < WARP_SIZE || !f.coal.is_idle());
+         step < 2048 && (f.stats.load_misses < WARP_SIZE || !f.coal.is_idle());
          ++step) {
         f.tick();
     }
@@ -166,11 +196,14 @@ TEST_CASE("Coalescing: scattered addresses issue 32 single-lane cache requests",
     REQUIRE(f.stats.total_line_requests == f.stats.load_misses);
 
     // Continue ticking to let fills come back and populate the gather buffer.
-    for (uint32_t i = 0; i < 8 * MEM_LATENCY + WARP_SIZE; ++i) {
+    for (uint32_t i = 0; i < 64 * MEM_LATENCY + 64 * WARP_SIZE; ++i) {
         f.tick();
         if (f.gather_file.buffer(0).filled_count == WARP_SIZE) break;
     }
     REQUIRE(f.gather_file.buffer(0).filled_count == WARP_SIZE);
+    // The writeback request trails the completion by the pick and the value
+    // store's read (§5.2.1).
+    f.settle(LSU_GATHER_WB_REQUEST_CYCLES + 1);
     REQUIRE(f.gather_file.current_has_result());
 
     WritebackEntry wb = f.gather_file.consume_result();
@@ -193,8 +226,8 @@ TEST_CASE("Coalescing: boundary case — one lane in a different line splits int
 
     // Leader-election groups the 31 line-0 lanes into one request and lane 31's
     // line-1 lane into a second: exactly 2 unique lines, not a 32-cycle
-    // fallback. Recorded at pull into bucket[1] (2 lines), total += 2.
-    f.tick();
+    // fallback. Recorded at the pull into bucket[1] (2 lines), total += 2.
+    f.run_to_pull();
     REQUIRE(f.stats.unique_lines_histogram[1] == 1);
     REQUIRE(f.stats.total_line_requests == 2);
     REQUIRE(f.stats.unique_lines_histogram[0] == 0);
@@ -275,8 +308,8 @@ TEST_CASE("Coalescing: even/odd interleave drains line 0 then line 1 with split 
     settle_ldst(f.ldst, f.addr_gen_fifo);
     REQUIRE_FALSE(f.ldst.current_fifo_empty());
 
-    // Pull (tick 1): two unique lines recorded into bucket[1].
-    f.tick();
+    // The pull: two unique lines recorded into bucket[1].
+    f.run_to_pull();
     REQUIRE(f.stats.unique_lines_histogram[1] == 1);
     REQUIRE(f.stats.total_line_requests == 2);
 
@@ -329,7 +362,7 @@ TEST_CASE("Coalescing: fully-coalesced load carries full-lane mask on one MSHR",
     f.ldst.accept(input, 1);
     settle_ldst(f.ldst, f.addr_gen_fifo);
 
-    f.tick(); // pull + stage cmd
+    f.run_to_pull();
     REQUIRE(f.stats.unique_lines_histogram[0] == 1);
 
     for (uint32_t step = 0; step < 16 && f.cache.active_mshr_count() < 1; ++step) {
@@ -363,7 +396,7 @@ TEST_CASE("Coalescing: a lone scattered lane carries a single-bit mask",
     f.ldst.accept(input, 1);
     settle_ldst(f.ldst, f.addr_gen_fifo);
 
-    f.tick();
+    f.run_to_pull();
     REQUIRE(f.stats.unique_lines_histogram[1] == 1);
 
     for (uint32_t step = 0; step < 64 && f.cache.active_mshr_count() < 2; ++step) {
@@ -461,7 +494,7 @@ TEST_CASE("Coalescing: two-line store issues two store transactions, holds the F
     settle_ldst(f.ldst, f.addr_gen_fifo);
 
     // Pull: two unique lines into bucket[1].
-    f.tick();
+    f.run_to_pull();
     REQUIRE(f.stats.unique_lines_histogram[1] == 1);
     REQUIRE(f.stats.total_line_requests == 2);
 
@@ -500,7 +533,7 @@ TEST_CASE("Coalescing: a multi-lane same-line access allocates exactly one MSHR"
     f.ldst.accept(input, 1);
     settle_ldst(f.ldst, f.addr_gen_fifo);
 
-    f.tick();
+    f.run_to_pull();
     REQUIRE(f.stats.unique_lines_histogram[0] == 1); // one unique line
 
     for (uint32_t step = 0; step < 16 && f.cache.active_mshr_count() < 1; ++step) {
@@ -508,6 +541,11 @@ TEST_CASE("Coalescing: a multi-lane same-line access allocates exactly one MSHR"
     }
     REQUIRE(f.cache.active_mshr_count() == 1);
     REQUIRE(f.cache.secondary_mshr_count() == 0); // no intra-access secondary
+    // The MSHR publishes the primary's read one cycle behind the allocate, and
+    // the transport's screen spends one warm-up cycle on it.
+    for (uint32_t step = 0; step < 8 && f.stats.external_memory_reads == 0; ++step) {
+        f.tick();
+    }
     REQUIRE(f.stats.external_memory_reads == 1);
     REQUIRE(f.stats.mshr_merged_loads == 0);
     REQUIRE(f.stats.total_line_requests == 1);
@@ -545,7 +583,7 @@ TEST_CASE("Coalescing: two distinct same-line load accesses merge into one exter
     // Drive until both accesses have reached the cache and the merge resolved.
     // We watch for a secondary MSHR before the primary fill returns.
     bool saw_secondary = false;
-    for (uint32_t step = 0; step < MEM_LATENCY; ++step) {
+    for (uint32_t step = 0; step < 16 * MEM_LATENCY; ++step) {
         f.tick();
         if (f.cache.secondary_mshr_count() >= 1) saw_secondary = true;
     }
@@ -554,7 +592,7 @@ TEST_CASE("Coalescing: two distinct same-line load accesses merge into one exter
 
     // Drain to completion: exactly one external read for the shared line.
     for (uint32_t step = 0;
-         step < 8 * MEM_LATENCY &&
+         step < 64 * MEM_LATENCY &&
          (!f.coal.is_idle() || !f.cache.is_idle() || f.cache.active_mshr_count() > 0);
          ++step) {
         f.tick();
@@ -587,23 +625,23 @@ TEST_CASE("Coalescing: two-line load assembles gather buffer incrementally, "
     f.ldst.accept(input, 1);
     settle_ldst(f.ldst, f.addr_gen_fifo);
 
-    f.tick();
+    f.run_to_pull();
     REQUIRE(f.stats.unique_lines_histogram[1] == 1); // two lines
 
     // Drive to completion, asserting on every cycle that the gather buffer
     // never raises a writeback while it is only partially filled.
     bool completed = false;
-    for (uint32_t step = 0; step < 8 * MEM_LATENCY; ++step) {
+    for (uint32_t step = 0; step < 16 * MEM_LATENCY + 64; ++step) {
         f.tick();
         const uint32_t filled = f.gather_file.buffer(0).filled_count;
+        // The binding invariant: no writeback request may stand while the
+        // buffer is only partially filled. A buffer that fills and has not yet
+        // reached the request pipeline's end is legal and expected — the
+        // request follows the completion by LSU_GATHER_WB_REQUEST_CYCLES.
         if (f.gather_file.current_has_result()) {
-            // Writeback only at full population.
             REQUIRE(filled == WARP_SIZE);
             completed = true;
             break;
-        } else {
-            // No premature writeback while partially filled.
-            REQUIRE(filled < WARP_SIZE);
         }
     }
     REQUIRE(completed);
@@ -635,7 +673,8 @@ TEST_CASE("Coalescing: occupancy equals unique-line count for an all-hit two-lin
         f.ldst.accept(pre, 1);
         settle_ldst(f.ldst, f.addr_gen_fifo);
         for (uint32_t step = 0;
-             step < 8 * MEM_LATENCY && !f.gather_file.current_has_result(); ++step) {
+             step < 16 * MEM_LATENCY + 64 && !f.gather_file.current_has_result();
+             ++step) {
             f.tick();
         }
         REQUIRE(f.gather_file.current_has_result());
@@ -661,7 +700,8 @@ TEST_CASE("Coalescing: occupancy equals unique-line count for an all-hit two-lin
     // coalescer is busy for exactly 2 cmd-issue cycles (one per line).
     uint32_t busy_cycles_with_work = 0;
     for (uint32_t step = 0;
-         step < 8 * MEM_LATENCY && !f.gather_file.current_has_result(); ++step) {
+         step < 16 * MEM_LATENCY + 64 && !f.gather_file.current_has_result();
+         ++step) {
         const bool was_idle = f.coal.is_idle();
         f.tick();
         if (!was_idle) ++busy_cycles_with_work;
@@ -707,7 +747,7 @@ TEST_CASE("Coalescing: half-mask load generates a line request only for the "
 
     // Pull: masked unique-line count is 1 (only line 0, from the 16 active
     // lanes) -- the odd lanes' line-1 addresses are excluded at the source.
-    f.tick();
+    f.run_to_pull();
     REQUIRE(f.stats.unique_lines_histogram[0] == 1);
     REQUIRE(f.stats.total_line_requests == 1);
     for (uint32_t n = 1; n < WARP_SIZE; ++n) {
@@ -758,7 +798,7 @@ TEST_CASE("Coalescing: the same addresses under a full mask issue the larger "
     f.ldst.accept(input, 1);
     settle_ldst(f.ldst, f.addr_gen_fifo);
 
-    f.tick();
+    f.run_to_pull();
     REQUIRE(f.stats.unique_lines_histogram[1] == 1); // 2 lines
     REQUIRE(f.stats.total_line_requests == 2);
 
@@ -785,7 +825,7 @@ TEST_CASE("Coalescing: masked store never issues a line request for the "
     f.ldst.accept(input, 1);
     settle_ldst(f.ldst, f.addr_gen_fifo);
 
-    f.tick();
+    f.run_to_pull();
     REQUIRE(f.stats.unique_lines_histogram[0] == 1); // only line 0
     REQUIRE(f.stats.total_line_requests == 1);
 

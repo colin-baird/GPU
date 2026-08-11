@@ -33,7 +33,11 @@ L1Cache::L1Cache(uint32_t cache_size, uint32_t line_size, uint32_t num_mshrs,
                    &last_miss_event_, &last_fill_event_,
                    &last_drain_event_, &last_pin_stall_event_,
                    &load_cmd_, &store_cmd_,
-                   &line_port_beats_left_, &line_port_op_);
+                   &line_port_beats_left_, &pending_applies_,
+                   &writer_row_, &writer_block_left_,
+                   &client_act_, &client_hold_left_, &pending_release_,
+                   &read_queue_, &read_screen_valid_, &read_screen_match_,
+                   &miss_act_, &attempt_outcome_);
     // Initial tag vector sizing. reset() applies the same sizing through
     // reset_all() + explicit re-sizing, but the constructor needs the vector
     // initialized to num_sets_ elements before any evaluate()/process_load can
@@ -56,12 +60,12 @@ uint32_t L1Cache::get_line_addr(uint32_t addr) const {
 bool L1Cache::write_buffer_holds_line(uint32_t line_addr) const {
     // Scans the whole committed FIFO, including an entry whose drain was
     // already staged this cycle. That inclusion is load-bearing, not
-    // conservatism for its own sake: cache.evaluate() (where reads submit)
-    // runs BEFORE drain_write_buffer() in the tick, so both requests would
-    // otherwise commit into their registered slots on the same cycle boundary
-    // and reach the port with read-before-write priority (§5.3.2) — the read
-    // would overtake the very write it must follow. Holding the read one more
-    // cycle puts the write a whole cycle ahead of it at the port.
+    // conservatism for its own sake: the write reaches the port a whole cycle
+    // ahead of the read rather than alongside it. The record staged this cycle
+    // counts too — the enqueue and the entry's appearance in the buffer are one
+    // event architecturally, and only the registered forward edge separates
+    // them (§5.3.2's RTL note).
+    if (staged_write_line_.value() == static_cast<int64_t>(line_addr)) return true;
     for (uint32_t queued : write_buffer_.current()) {
         if (queued == line_addr) return true;
     }
@@ -82,6 +86,7 @@ bool L1Cache::queue_write_through(uint32_t line_addr) {
     // submission and by the external port past it.
     write_buffer_.claim_port();
     write_buffer_.stage_push(line_addr);
+    staged_write_line_.drive(static_cast<int64_t>(line_addr));
     return true;
 }
 
@@ -98,82 +103,335 @@ bool L1Cache::line_port_free() const {
     return line_port_beats_left_.current() == 0 && line_port_beats_left_.next() == 0;
 }
 
-bool L1Cache::grant_line_port_gather(uint32_t warp_id, uint32_t lane_mask,
-                                     const std::array<uint32_t, WARP_SIZE>& values,
-                                     LoadGatherBufferFile::GatherWriteSource source,
-                                     uint32_t beats) {
-    const uint32_t beats_after_this_cycle = beats - 1;
-    if (beats_after_this_cycle == 0) {
-        // Grant and application coincide: the network carries every lane in
-        // one beat, so the values are written straight from the caller and
-        // the gather-buffer port's own arbitration decides the outcome.
-        // Reachable only at the degenerate one-beat configuration —
-        // resolve_port_beats() floors every charge at
-        // `line_port_beats_per_op_`, so a beat-serialized network never
-        // grants a single-beat operation.
-        const bool applied = gather_file_.try_write(warp_id, lane_mask, values, source);
-        if (applied) {
-            stats_.line_port_busy_cycles++;
-        }
-        return applied;
-    }
-    stats_.line_port_busy_cycles++;
-    line_port_beats_left_.set_next(static_cast<uint8_t>(beats_after_this_cycle));
-    LinePortOperation op;
-    op.valid = true;
-    op.direction = LinePortDirection::GATHER;
-    op.warp_id = warp_id;
-    op.lane_mask = lane_mask;
-    op.values = values;
-    op.source = source;
-    line_port_op_.set_next(op);
-    return true;
+bool L1Cache::reader_blocked_by_writer(uint32_t set) const {
+    return writer_block_left_.current() > 0 && writer_row_.current() == set;
 }
 
-bool L1Cache::grant_line_port_scatter(uint32_t line_addr, uint32_t beats) {
-    const uint32_t beats_after_this_cycle = beats - 1;
-    if (beats_after_this_cycle == 0) {
-        // Same single-beat contract as the gather form (reachable only at
-        // the degenerate one-beat configuration).
-        const bool applied = queue_write_through(line_addr);
-        if (applied) {
-            stats_.line_port_busy_cycles++;
-        }
-        return applied;
-    }
+bool L1Cache::client_face_busy() const {
+    // One command is in flight, whichever kind: a port-consuming act bidding
+    // for the network, a miss disposition waiting on the MSHR file, or the
+    // cadence hold that outlives either. `cmd_stall` stays asserted for the
+    // whole attempt (§5.3), so a second command is never admitted behind one.
+    return client_act_.current().valid || client_act_.next().valid ||
+           miss_act_.current().valid || miss_act_.next().valid ||
+           client_hold_left_.current() > 0;
+}
+
+void L1Cache::claim_line_port(LinePortDirection direction, uint32_t set,
+                              uint32_t beats) {
     stats_.line_port_busy_cycles++;
-    line_port_beats_left_.set_next(static_cast<uint8_t>(beats_after_this_cycle));
-    LinePortOperation op;
-    op.valid = true;
-    op.direction = LinePortDirection::SCATTER;
-    op.line_addr = line_addr;
-    line_port_op_.set_next(op);
-    return true;
+    line_port_beats_left_.set_next(static_cast<uint8_t>(beats - 1));
+    if (direction == LinePortDirection::SCATTER) {
+        // A writer occupies the array's write window from grant+3 through its
+        // last compose write at grant+beats+2, and a reader of that same row
+        // is refused for the whole of it. The count is read before this
+        // cycle's decrement, so it is one shorter than the span.
+        writer_row_.set_next(set);
+        writer_block_left_.set_next(
+            static_cast<uint8_t>(beats + L1_ROW_TURNAROUND_TRAIL_CYCLES - 1));
+    }
+}
+
+void L1Cache::schedule_apply(LinePortApply apply, uint32_t beats) {
+    // A store's write-through record is the compose tap one rank behind the
+    // array's own result; everything else — a GATHER's lanes, and an install's
+    // completion — lands on the array's published G+N+3 schedule.
+    apply.delay = beats + (apply.push_write_through
+                               ? L1_STORE_RECORD_TRAIL_CYCLES
+                               : L1_ARRAY_RESULT_TRAIL_CYCLES);
+    pending_applies_.next_mut().push_back(apply);
+}
+
+void L1Cache::apply_line_port_results() {
+    auto& queue = pending_applies_.next_mut();
+    if (queue.empty()) return;
+    // Grants are at least one operation's beats apart and every trail is the
+    // same fixed length, so the queue is in delay order and at most its head
+    // can be due. Decrement in place and land the head when it expires.
+    for (auto& entry : queue) {
+        if (entry.delay > 0) entry.delay--;
+    }
+    while (!queue.empty() && queue.front().delay == 0) {
+        const LinePortApply& apply = queue.front();
+        if (apply.tag_install) {
+            // The install completes: the tag flips now and not before, so a
+            // command that hit a partially installed line cannot exist. A
+            // command presented on this cycle is refused and retried against
+            // the post-fill tags.
+            auto& tag_slot = tags_.next_mut()[apply.set];
+            tag_slot.valid = true;
+            tag_slot.tag = apply.tag;
+            fill_installed_set_.drive(static_cast<int32_t>(apply.set));
+            // The primary replays out of the installed row through the
+            // ordinary GATHER path; it becomes drain-eligible from the next
+            // cycle, which is where its replay is granted.
+            mshrs_.next_at(apply.primary_index).fill_installed = true;
+            // The fill FSM is free again: the next response may be taken.
+            pending_fill_.next_mut().valid = false;
+            queue.pop_front();
+            continue;
+        }
+        if (apply.direction == LinePortDirection::GATHER) {
+            const bool applied = gather_file_.try_write(
+                apply.warp_id, apply.lane_mask, apply.values, apply.source);
+            if (!applied) break;  // gather port lost this cycle; land next
+            queue.pop_front();
+            continue;
+        }
+        if (!apply.push_write_through) {
+            queue.pop_front();
+            continue;
+        }
+        if (!queue_write_through(apply.line_addr)) break;
+        queue.pop_front();
+    }
 }
 
 void L1Cache::advance_line_port() {
+    if (writer_block_left_.current() > 0) {
+        writer_block_left_.set_next(
+            static_cast<uint8_t>(writer_block_left_.current() - 1));
+    }
     const uint8_t owed = line_port_beats_left_.current();
     if (owed == 0) {
         return;
     }
     stats_.line_port_busy_cycles++;
     line_port_beats_left_.set_next(static_cast<uint8_t>(owed - 1));
-    if (owed > 1) {
+}
+
+void L1Cache::retire_pending_release() {
+    const auto& rel = pending_release_.current();
+    if (!rel.valid) return;
+    mshrs_.free(rel.index);
+    // A suppressed clear is never a leaked pin: whatever kept the chain alive
+    // becomes its tail and clears the pin at its own drain.
+    if (rel.clear_pin && !chain_survives_release(rel.line_addr, rel.index)) {
+        tags_.next_mut()[rel.set].pinned = false;
+    }
+    pending_release_.next_mut().valid = false;
+}
+
+void L1Cache::step_external_reads() {
+    // The read queue is read as the staged view: a primary's allocate pushes
+    // its read earlier in this same evaluate, and the MSHR publishes it on the
+    // cycle it allocates. Only the SCREEN's verdict is registered.
+    auto& queue = read_queue_.next_mut();
+    if (queue.empty()) {
+        read_screen_valid_.set_next(false);
+        read_screen_match_.set_next(false);
         return;
     }
-    // Final beat: the architectural application lands now, atomically
-    // (§5.2.1). No other operation can have claimed an apply port this cycle
-    // — line_port_free() is false for the whole of it — so the write always
-    // lands. The write-buffer admission a SCATTER was granted against still
-    // holds: nothing but a lane<->line grant enqueues, and the network is
-    // occupied for the whole span between the grant and this beat.
-    const auto& op = line_port_op_.current();
-    bool applied = (op.direction == LinePortDirection::GATHER)
-                       ? gather_file_.try_write(op.warp_id, op.lane_mask, op.values, op.source)
-                       : queue_write_through(op.line_addr);
-    assert(applied && "lane<->line application refused at its final beat");
-    (void)applied;
-    line_port_op_.next_mut().valid = false;
+    // A head yields the wrapper face to a pending write only on a verdict that
+    // is both valid and a MATCH; a warming-up head holds it (§5.6).
+    const bool yields = read_screen_valid_.current() && read_screen_match_.current();
+    read_holds_port_.drive(!yields);
+    bool popped = false;
+    if (read_screen_valid_.current()) {
+        if (read_screen_match_.current()) {
+            // Held: the matching write drains first, and the port's own
+            // same-address ordering covers everything past submission.
+            stats_.read_screen_hold_cycles++;
+        } else {
+            mem_if_.set_next_read_request(queue.front().line_addr,
+                                          queue.front().mshr_index);
+            queue.pop_front();
+            popped = true;
+        }
+    }
+    // The verdict is a property of the live set of buffered writes and of the
+    // head it was computed for: it clears on every pop and becomes available
+    // one cycle after a head is present, so every read head spends exactly one
+    // cycle ineligible while its any-match bit is computed.
+    read_screen_valid_.set_next(!queue.empty() && !popped);
+    read_screen_match_.set_next(!queue.empty() &&
+                                write_buffer_holds_line(queue.front().line_addr));
+}
+
+bool L1Cache::write_buffer_admits() const {
+    // Depth admission for a store, checked at the decision cycle and honored
+    // by the record the compose tap stages many cycles later. Every operation
+    // that will still enqueue counts against the depth: the pending compose
+    // taps, and a client act that has been accepted but not yet granted.
+    // With at most one enqueue per cycle and every enqueue reserved here, the
+    // record always finds room when it arrives.
+    size_t reserved = 0;
+    for (const auto& apply : pending_applies_.next()) {
+        if (apply.push_write_through) ++reserved;
+    }
+    const auto& act = client_act_.next();
+    if (act.valid && act.direction == LinePortDirection::SCATTER) ++reserved;
+    return write_buffer_.current_size() + reserved < write_buffer_depth_;
+}
+
+void L1Cache::accept_client_act(const ClientAct& act) {
+    ClientAct staged = act;
+    staged.valid = true;
+    staged.delay = L1_CLIENT_GRANT_LATENCY_CYCLES;
+    client_act_.set_next(staged);
+}
+
+uint32_t L1Cache::client_post_grant_hold(uint32_t beats, bool is_store) const {
+    // Accept-to-accept cadence: N+2 for a port-consuming load, N+6 for a
+    // store. The act's own grant sits L1_CLIENT_GRANT_LATENCY_CYCLES past the
+    // accept and the face is still busy on the grant cycle itself, so what is
+    // left to hold is the cadence minus those five cycles. At the degenerate
+    // one-beat network the pipeline is already longer than the cadence, and
+    // the face frees the cycle after the grant.
+    const uint32_t cadence =
+        beats + (is_store ? L1_CLIENT_STORE_CADENCE_TRAIL_CYCLES
+                          : L1_CLIENT_PORT_CADENCE_TRAIL_CYCLES);
+    const uint32_t consumed = L1_CLIENT_GRANT_LATENCY_CYCLES + 1;
+    return cadence > consumed ? cadence - consumed : 0u;
+}
+
+void L1Cache::publish_outcome(CacheAttemptDisposition disposition,
+                             uint32_t warp_id, bool is_store,
+                             uint64_t issue_cycle) {
+    CacheAttemptOutcome outcome;
+    outcome.valid = true;
+    outcome.disposition = disposition;
+    outcome.warp_id = warp_id;
+    outcome.is_store = is_store;
+    outcome.issue_cycle = issue_cycle;
+    attempt_outcome_.set_next(outcome);
+}
+
+bool L1Cache::miss_alloc_shadows_line(uint32_t line_addr) const {
+    const auto& committed = miss_act_.current();
+    if (committed.valid && committed.entry.cache_line_addr == line_addr) return true;
+    const auto& staged = miss_act_.next();
+    return staged.valid && staged.entry.cache_line_addr == line_addr;
+}
+
+bool L1Cache::chain_survives_release(uint32_t line_addr, uint32_t released) const {
+    // The chain pin's clear is decided HERE, at the release, and not carried
+    // from the drain's grant: a chain can grow between the two. The file
+    // offers the drain candidate before an allocate for the same line has
+    // acted, so the entry that would be orphaned may not exist yet when the
+    // grant reads `next_in_chain` — the RTL's chain-growth pin-clear
+    // suppression, evaluated over the file's live contents rather than over a
+    // pointer sampled a cycle earlier. Both halves matter: an entry already in
+    // the file, and a disposition that has been registered but has not
+    // allocated yet.
+    if (miss_alloc_shadows_line(line_addr)) return true;
+    for (uint32_t i = 0; i < mshrs_.num_entries(); ++i) {
+        if (i == released) continue;
+        const auto& e = mshrs_.current_at(i);
+        if (e.valid && e.cache_line_addr == line_addr) return true;
+    }
+    return false;
+}
+
+void L1Cache::commit_miss_alloc() {
+    auto& act = miss_act_.next_mut();
+    if (!act.valid) return;
+    if (act.delay > 0) {
+        act.delay--;
+        if (act.delay > 0) return;
+    }
+    // MSHR_FULL is re-tested here, against the verdict already in hand, and
+    // the attempt waits in place until the file has room — the same
+    // wait-in-place stall the port and the write buffer use (§5.3, and the
+    // RTL's `alloc_valid = act_needs_alloc && !alloc_full`). Nothing about the
+    // command is committed before this point, so waiting costs nothing but the
+    // cycle, and the client face stays held for the whole of it.
+    // With only one command in flight and this the sole allocator between
+    // accept and act, the file cannot fill between them, so this branch is
+    // structurally unreachable; it stays to mirror the RTL's alloc_valid gate.
+    if (!mshrs_.has_free()) {
+        stats_.mshr_stall_cycles++;
+        stalled_.drive(true);
+        stall_reason_.drive(CacheStallReason::MSHR_FULL);
+        return;
+    }
+    // Nothing is committed before the registered disposition: a store that
+    // allocated early could not be recalled, and a load that allocated early
+    // would fetch a line the verdict might still bounce.
+    const int mshr_idx = mshrs_.allocate(act.entry);
+
+    auto& miss_ev = last_miss_event_.next_mut();
+    miss_ev.valid = true;
+    miss_ev.warp_id = act.entry.warp_id;
+    miss_ev.line_addr = act.entry.cache_line_addr;
+    miss_ev.is_store = act.entry.is_store;
+    miss_ev.pc = act.entry.pc;
+    miss_ev.raw_instruction = act.entry.raw_instruction;
+    miss_ev.merged_secondary = act.merged_secondary;
+
+    if (act.merged_secondary) {
+        // The tail the verdict latched. It cannot have drained inside the act's
+        // shadow: a verdict only takes the secondary fork while the line's tag
+        // is not installed, and a drain only runs on an installed, pinned line
+        // — so the chain this entry joins has not started draining. The guard
+        // is kept because the bit it protects is the one whose failure mode is
+        // an orphaned entry.
+        const auto& tail = mshrs_.current_at(act.tail_index);
+        if (tail.valid && tail.cache_line_addr == act.entry.cache_line_addr) {
+            mshrs_.next_at(act.tail_index).next_in_chain =
+                static_cast<uint32_t>(mshr_idx);
+        }
+        if (act.entry.is_store) {
+            stats_.mshr_merged_stores++;
+        } else {
+            stats_.mshr_merged_loads++;
+        }
+    } else {
+        // The MSHR publishes the primary's read one cycle behind the allocate;
+        // the transport then screens it against the buffered write-throughs
+        // (step_external_reads).
+        PendingExternalRead read;
+        read.line_addr = act.entry.cache_line_addr;
+        read.mshr_index = static_cast<uint32_t>(mshr_idx);
+        read_queue_.next_mut().push_back(read);
+    }
+
+    // A miss retires on its ALLOCATE, not on an array grant: the response is
+    // registered off this cycle, so it lands one cycle before a granted
+    // attempt's would.
+    publish_outcome(CacheAttemptDisposition::ALLOCATED, act.entry.warp_id,
+                    act.entry.is_store, act.entry.issue_cycle);
+    act.valid = false;
+}
+
+void L1Cache::grant_client_act() {
+    auto& act = client_act_.next_mut();
+    if (!act.valid) return;
+    if (act.delay > 0) {
+        act.delay--;
+        if (act.delay > 0) return;
+    }
+    // The act re-bids every cycle until its resource is won; the producer,
+    // held by the busy client face, cannot tell a wait from a bounce.
+    if (!line_port_free()) {
+        stats_.line_port_wait_cmd_cycles++;
+        return;
+    }
+    if (act.direction == LinePortDirection::GATHER &&
+        reader_blocked_by_writer(act.set)) {
+        stats_.line_port_wait_cmd_cycles++;
+        return;
+    }
+    claim_line_port(act.direction, act.set, act.beats);
+    LinePortApply apply;
+    apply.direction = act.direction;
+    if (act.direction == LinePortDirection::GATHER) {
+        apply.warp_id = act.warp_id;
+        apply.lane_mask = act.lane_mask;
+        apply.values = act.values;
+        apply.source = LoadGatherBufferFile::GatherWriteSource::HIT;
+    } else {
+        apply.push_write_through = true;
+        apply.line_addr = act.line_addr;
+    }
+    schedule_apply(apply, act.beats);
+    client_hold_left_.set_next(static_cast<uint8_t>(act.post_grant_hold));
+    // A port-consuming attempt retires at the array GRANT: the rank's
+    // operation is committed but a bounce is still possible after the load,
+    // and only the client slot can be re-presented.
+    publish_outcome(CacheAttemptDisposition::GRANTED, act.warp_id, act.is_store,
+                    act.issue_cycle);
+    act.valid = false;
 }
 
 bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
@@ -184,43 +442,45 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
     uint32_t tag = get_tag(addr);
     uint32_t line_addr = get_line_addr(addr);
 
-    // Fill-conflict retry: a load racing a fill that installs into this set
-    // this cycle is rejected and re-staged by coalescing's valid/ready
+    // Fill-conflict retry: a load racing an install that completes into this
+    // set this cycle is rejected and re-staged by coalescing's valid/ready
     // handshake. This precedes every tag read, MSHR access, side effect, and
     // trace event so a retried command leaves no partial state. Retrying
     // loads (not just stores) closes the orphaned-secondary hang — a load
-    // miss in the fill cycle would chain onto the line's just-freed lone
-    // primary.
+    // miss in the install cycle would chain onto a chain that is about to
+    // start draining.
     if (fill_installed_set_.value() == static_cast<int32_t>(set)) {
         stats_.fill_conflict_retry_cycles++;
         return false;
     }
 
+    // One command is in flight. The client face refuses while the previous
+    // command's act is still bidding for the network or its cadence hold has
+    // not expired (§5.3, *The command slot is held for the length of an
+    // attempt*). That hold is the lane<->line subsystem refusing the command
+    // just as a lost grant is, so it charges the same counter: with the
+    // client cadence longer than the network's own regrant, the hold is in
+    // fact the usual reason a client command waits.
+    if (client_face_busy()) {
+        stats_.line_port_wait_cmd_cycles++;
+        return false;
+    }
+
     const auto& tags = tags_.current();
     if (tags[set].valid && tags[set].tag == tag) {
-        // Cache hit: deposit lane values into the gather buffer.
-        // Arbitration is owned by LoadGatherBufferFile via a single shared
-        // REGISTERED next_port_claimed flag (models spec §5.3 — one
-        // line-to-gather-buffer extraction per cycle). A same-tick FILL or
-        // secondary drain (which ran earlier from cache.handle_responses /
-        // cache.drain_secondary_chain_head) will have claimed the port, so
-        // try_write() returns false and the caller retries next cycle.
-        // Tick ordering preserves FILL > secondary > HIT priority without a
-        // cache-side scratch flag.
-        //
-        // The extraction crosses the shared lane<->line network, so it needs
-        // the network free before it can be granted. A busy network refuses
-        // the cmd outright: next_cmd_ready() stays false and the coalescer
-        // re-stages from its own retry state.
-        if (!line_port_free()) {
-            stats_.line_port_wait_cmd_cycles++;
-            return false;
-        }
-        if (!grant_line_port_gather(warp_id, lane_mask, results,
-                                    LoadGatherBufferFile::GatherWriteSource::HIT,
-                                    resolve_port_beats(port_beat_cost))) {
-            return false;
-        }
+        // Cache hit. The disposition is registered and the array command rank
+        // presents it to the lane<->line network four cycles from here; the
+        // lanes reach the gather buffer a further N+3 cycles after that grant.
+        ClientAct act;
+        act.direction = LinePortDirection::GATHER;
+        act.beats = resolve_port_beats(port_beat_cost);
+        act.set = set;
+        act.warp_id = warp_id;
+        act.lane_mask = lane_mask;
+        act.values = results;
+        act.post_grant_hold = client_post_grant_hold(act.beats, /*is_store=*/false);
+        act.issue_cycle = issue_cycle;
+        accept_client_act(act);
         stats_.cache_hits++;
         stats_.load_hits++;
         return true;
@@ -249,22 +509,14 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
         return false;
     }
 
-    int tail_idx = mshrs_.find_chain_tail(line_addr);
-
-    // Read-ordering screen (§5.3.2; §5.4's store->load hole, closed at the
-    // port instead of by residency). A primary miss is about to submit an
-    // external read; if a write-through to the same line is still queued, that
-    // read would fetch pre-store memory. Hold it — the write drains first and
-    // the port's same-address ordering covers everything past submission. A
-    // secondary inherits the primary's fetch and submits nothing, so it is not
-    // screened. The check precedes every counter bump, MSHR access and trace
-    // event so a held command leaves no partial state and simply re-stages.
-    if (tail_idx < 0 && write_buffer_holds_line(line_addr)) {
-        stats_.read_screen_hold_cycles++;
-        stalled_.drive(true);
-        stall_reason_.drive(CacheStallReason::READ_SCREENED);
-        return false;
-    }
+    // The same-line scan is taken here, with the verdict, and registered with
+    // it (spec §5.3, *The store-miss fork is taken at the verdict cycle*). It
+    // cannot go stale in the unsafe direction: a same-line allocation would
+    // need a second command in flight and only one ever is, so the answer can
+    // only fall from match to no-match, and it falls only when the chain
+    // drains — which happens strictly after the install that bounces the
+    // attempt.
+    const int tail_idx = mshrs_.find_chain_tail(line_addr);
 
     stats_.cache_misses++;
     stats_.load_misses++;
@@ -280,32 +532,26 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
     entry.results = results;
     entry.lane_mask = lane_mask;
     entry.is_secondary = (tail_idx >= 0);
-    // Captured at allocation, charged at the secondary drain: the drain's
+    // Captured at allocation, charged at this entry's own drain: the drain's
     // lane group is exactly this request's, so its staging-time cost holds.
-    // (A primary's extraction rides the fixed whole-line fill instead.)
     entry.port_beat_cost = port_beat_cost;
 
-    int mshr_idx = mshrs_.allocate(entry);
-    assert(mshr_idx >= 0);
+    // A miss is not an array operation, so it never reaches the lane<->line
+    // rank — but its disposition still rides the lookup pipeline: the file
+    // allocates L1_ACT_LATENCY_CYCLES after the accept, and publishes the
+    // primary's read one cycle later.
+    PendingMissAlloc act;
+    act.valid = true;
+    act.delay = L1_ACT_LATENCY_CYCLES;
+    act.entry = entry;
+    act.merged_secondary = (tail_idx >= 0);
+    act.tail_index = tail_idx >= 0 ? static_cast<uint32_t>(tail_idx) : 0u;
+    miss_act_.set_next(act);
 
-    auto& miss_ev = last_miss_event_.next_mut();
-    miss_ev.valid = true;
-    miss_ev.warp_id = warp_id;
-    miss_ev.line_addr = line_addr;
-    miss_ev.is_store = false;
-    miss_ev.pc = pc;
-    miss_ev.raw_instruction = raw_instruction;
-    miss_ev.merged_secondary = (tail_idx >= 0);
-
-    if (tail_idx >= 0) {
-        // Secondary: inherit the primary's external fetch. Link to the tail.
-        mshrs_.next_at(static_cast<uint32_t>(tail_idx)).next_in_chain =
-            static_cast<uint32_t>(mshr_idx);
-        stats_.mshr_merged_loads++;
-    } else {
-        mem_if_.set_next_read_request(line_addr, static_cast<uint32_t>(mshr_idx));
-    }
-
+    // A command that only allocates never reaches the array rank, so the face
+    // frees five cycles after the accept rather than on the port's cadence.
+    client_hold_left_.set_next(
+        static_cast<uint8_t>(L1_CLIENT_ALLOC_CADENCE_CYCLES - 1));
     return true;  // Request accepted (but result will come later)
 }
 
@@ -316,78 +562,60 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
     uint32_t set = get_set(addr);
     uint32_t tag = get_tag(addr);
 
-    // Fill-conflict retry: a store racing a fill that installs into this set
-    // this cycle is rejected and re-staged. Precedes every tag read, MSHR
+    // Fill-conflict retry: a store racing an install that completes into this
+    // set this cycle is rejected and re-staged. Precedes every tag read, MSHR
     // access, side effect, and trace event.
     if (fill_installed_set_.value() == static_cast<int32_t>(set)) {
         stats_.fill_conflict_retry_cycles++;
         return false;
     }
 
-    const auto& tags = tags_.current();
-    if (tags[set].valid && tags[set].tag == tag) {
-        // Store hit: write-through to write buffer (timing model tracks tags only, not data).
-        // Admission needs a free write-buffer slot.
-        if (write_buffer_.current_size() >= write_buffer_depth_) {
-            stats_.write_buffer_stall_cycles++;
-            stalled_.drive(true);
-            stall_reason_.drive(CacheStallReason::WRITE_BUFFER_FULL);
-            return false;
-        }
-        // The lane data crosses the shared lane<->line network on its way
-        // into the composed line, so the compose needs the network free.
-        // Checked after write-buffer admission so this counter means "refused
-        // solely because the network was busy".
-        if (!line_port_free()) {
-            stats_.line_port_wait_cmd_cycles++;
-            return false;
-        }
-        if (!grant_line_port_scatter(line_addr, resolve_port_beats(port_beat_cost))) {
-            // Write-buffer enqueue port already claimed this cycle by an
-            // earlier secondary drain. Retry next cycle — no
-            // stalled_/stall_reason_, consistent with the fill-conflict retry.
-            return false;
-        }
-        stats_.cache_hits++;
-        stats_.store_hits++;
-        return true;
+    if (client_face_busy()) {
+        stats_.line_port_wait_cmd_cycles++;
+        return false;
     }
 
-    // Store miss (spec §5.3 *Write miss*). With no same-line fill in flight the
-    // store is written around: it never touches the tag array or the MSHR file
-    // and fetches nothing — its masked bytes go straight to the write buffer
-    // under the external port's per-byte write masks. Neither the pin gate nor
-    // the MSHR gate applies, because nothing is installed and no MSHR is
-    // consumed. The line request still occupies the shared lane<->line network
-    // for its normal beats (a compose-only pass, the same charge as a store
-    // hit) and WRITE_BUFFER_FULL backpressure applies exactly as for a store
-    // hit.
+    const auto& tags = tags_.current();
+    const bool resident = tags[set].valid && tags[set].tag == tag;
+    const int tail_idx = resident ? -1 : mshrs_.find_chain_tail(line_addr);
+
+    // Store hit and written-around store miss are the same act: a compose pass
+    // over the lane<->line network whose tap becomes the write-through record.
+    // The written-around form suppresses the array write, which the timing
+    // model — carrying no line data — does not distinguish; what it shares
+    // with the hit is the charge, the admission gate and the retry path
+    // (spec §5.3 *Write miss*).
     //
     // A miss that DOES find a same-line MSHR takes the secondary path below:
     // writing around an in-flight fill would let the fill install data read
     // from memory before this store, leaving the resident line stale.
-    const int tail_idx = mshrs_.find_chain_tail(line_addr);
-    if (tail_idx < 0) {
-        if (write_buffer_.current_size() >= write_buffer_depth_) {
+    if (resident || tail_idx < 0) {
+        if (!write_buffer_admits()) {
             stats_.write_buffer_stall_cycles++;
             stalled_.drive(true);
             stall_reason_.drive(CacheStallReason::WRITE_BUFFER_FULL);
             return false;
         }
-        if (!line_port_free()) {
-            stats_.line_port_wait_cmd_cycles++;
-            return false;
+        ClientAct act;
+        act.direction = LinePortDirection::SCATTER;
+        act.beats = resolve_port_beats(port_beat_cost);
+        act.set = set;
+        act.line_addr = line_addr;
+        act.warp_id = warp_id;
+        act.is_store = true;
+        act.issue_cycle = issue_cycle;
+        act.post_grant_hold = client_post_grant_hold(act.beats, /*is_store=*/true);
+        accept_client_act(act);
+        if (resident) {
+            stats_.cache_hits++;
+            stats_.store_hits++;
+        } else {
+            stats_.cache_misses++;
+            stats_.store_misses++;
+            stats_.write_around_store_misses++;
+            // No cache_miss_alloc trace event: that event marks an MSHR
+            // allocation, and this miss allocates nothing.
         }
-        if (!grant_line_port_scatter(line_addr, resolve_port_beats(port_beat_cost))) {
-            // Write-buffer enqueue port already claimed this cycle; retry,
-            // exactly as on the store-hit path.
-            return false;
-        }
-        stats_.cache_misses++;
-        stats_.store_misses++;
-        stats_.write_around_store_misses++;
-        // No cache_miss_alloc trace event: that event marks an MSHR
-        // allocation, and this miss allocates nothing.
         return true;
     }
 
@@ -428,41 +656,46 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
     // Captured at allocation, charged at the secondary drain's compose pass.
     entry.port_beat_cost = port_beat_cost;
 
-    int mshr_idx = mshrs_.allocate(entry);
-    assert(mshr_idx >= 0);
-
-    auto& miss_ev = last_miss_event_.next_mut();
-    miss_ev.valid = true;
-    miss_ev.warp_id = warp_id;
-    miss_ev.line_addr = line_addr;
-    miss_ev.is_store = true;
-    miss_ev.pc = pc;
-    miss_ev.raw_instruction = raw_instruction;
-    miss_ev.merged_secondary = true;
-
     // Chained onto the in-flight fill: the secondary inherits the primary's
     // external read and merges at drain. A store never allocates a primary, so
-    // it never issues an external read of its own.
-    mshrs_.next_at(static_cast<uint32_t>(tail_idx)).next_in_chain =
-        static_cast<uint32_t>(mshr_idx);
-    stats_.mshr_merged_stores++;
+    // it never issues an external read of its own. Like a load miss, its
+    // disposition is registered with the verdict and the file acts on it
+    // L1_ACT_LATENCY_CYCLES later.
+    PendingMissAlloc act;
+    act.valid = true;
+    act.delay = L1_ACT_LATENCY_CYCLES;
+    act.entry = entry;
+    act.merged_secondary = true;
+    act.tail_index = static_cast<uint32_t>(tail_idx);
+    miss_act_.set_next(act);
 
+    client_hold_left_.set_next(
+        static_cast<uint8_t>(L1_CLIENT_ALLOC_CADENCE_CYCLES - 1));
     return true;
 }
 
-bool L1Cache::complete_fill(const MemoryResponse& resp) {
-    const auto& mshr = mshrs_.current_at(resp.mshr_id);
+void L1Cache::grant_fill_install() {
+    auto& pf = pending_fill_.next_mut();
+    if (!pf.valid || pf.granted) return;
+    // B — the cycle the fill FSM takes the line — is the cycle the descriptor
+    // read is presented, so the countdown starts on the cycle AFTER it.
+    if (fill_taken_.value()) return;
+    if (pf.delay > 0) {
+        pf.delay--;
+        if (pf.delay > 0) return;
+    }
+
+    const auto& mshr = mshrs_.current_at(pf.response.mshr_id);
     assert(!mshr.is_secondary && "fill response must complete a primary MSHR");
 
-    // Install line in cache
     uint32_t addr = mshr.cache_line_addr * line_size_;
     uint32_t set = get_set(addr);
     uint32_t new_tag = get_tag(addr);
 
-    // If the target set is currently pinned for a different tag (another
-    // line's secondaries are still draining), we cannot evict it. Defer this
-    // fill until the pin is released. The fill stays in `pending_fill_` and
-    // will be retried next cycle.
+    // If the target set is currently pinned for a different line (another
+    // line's chain is still draining), we cannot evict it. Defer this install
+    // until the pin is released. The fill stays in `pending_fill_` and is
+    // retried each cycle, so deferred fills install in chain-arrival order.
     const auto& tags = tags_.current();
     if (tags[set].valid && tags[set].pinned && tags[set].tag != new_tag) {
         stats_.line_pin_stall_cycles++;
@@ -475,49 +708,42 @@ bool L1Cache::complete_fill(const MemoryResponse& resp) {
         fill_ev.raw_instruction = mshr.raw_instruction;
         fill_ev.chain_length_at_fill = 0;
         fill_ev.deferred = true;
-        return false;
+        return;
     }
 
-    // Count the full chain length at fill time for tracing.
+    // The install is an ordinary port operation writing one beat per cycle
+    // into the same window a store compose uses, so it is a WRITER and always
+    // costs the fixed whole-line charge. The install extracts nothing: the
+    // lanes waiting on the line are served afterwards by the primary's own
+    // GATHER replay out of the installed row.
+    if (!line_port_free()) {
+        stats_.line_port_wait_fill_cycles++;
+        return;
+    }
+
+    // Count the full chain length at install time for tracing.
     uint32_t chain_length = 1;
     for (uint32_t nxt = mshr.next_in_chain; nxt != MSHREntry::INVALID_MSHR;
          nxt = mshrs_.current_at(nxt).next_in_chain) {
         chain_length++;
     }
 
-    // Every primary is a load: a store miss with no same-line fill in flight
-    // is written around, and one that finds a fill in flight allocates a
-    // secondary. The fill deposits lane values into the owning warp's gather
-    // buffer. The extraction crosses the shared lane<->line network, so it
-    // needs the network free; a busy network defers the fill exactly like a
-    // pinned set (held in pending_fill_, retried next cycle, MSHR chain order
-    // preserved). The gate precedes the tag install so a deferral leaves no
-    // partial state.
-    if (!line_port_free()) {
-        stats_.line_port_wait_fill_cycles++;
-        return false;
-    }
-    // FILL runs first in the tick (cache.handle_responses is invoked at the top
-    // of cache.evaluate()), so the grant lands and the gather-buffer write sets
-    // the buffer's `next_port_claimed`. Any same-tick HIT to the same buffer
-    // (later via coalescing_->evaluate -> process_load) sees the live
-    // `next_port_claimed` and bails.
-    auto& tag_slot = tags_.next_mut()[set];
-    tag_slot.valid = true;
-    tag_slot.tag = get_tag(addr);
-    tag_slot.pinned = (mshr.next_in_chain != MSHREntry::INVALID_MSHR);
-    // A fill installs the whole 128-byte line, so its charge is the fixed
-    // whole-line crossing (`line_port_beats_per_op_`) in every mode — the
-    // banked datapath streams a fill at one bank-width group per beat
-    // regardless of the primary's lane population.
-    grant_line_port_gather(mshr.warp_id, mshr.lane_mask, mshr.results,
-                           LoadGatherBufferFile::GatherWriteSource::FILL,
-                           line_port_beats_per_op_);
+    claim_line_port(LinePortDirection::SCATTER, set, line_port_beats_per_op_);
+    // EVERY install sets the chain pin, off the registered grant: the
+    // installed line is the only copy of the fetched data and the primary's
+    // own drain has yet to read it (§5.3.1 *Line pinning*).
+    tags_.next_mut()[set].pinned = true;
 
-    // Successful (non-deferred) install: record the set so a command racing
-    // this fill to the same set is rejected and retried (fill-conflict
-    // retry). The deferral early-returns above do not reach here.
-    fill_installed_set_.drive(static_cast<int32_t>(set));
+    LinePortApply apply;
+    apply.direction = LinePortDirection::SCATTER;
+    apply.tag_install = true;
+    apply.set = set;
+    apply.tag = new_tag;
+    apply.primary_index = pf.response.mshr_id;
+    schedule_apply(apply, line_port_beats_per_op_);
+    // The fill FSM holds the line until its install completes, so the next
+    // response is not consumed before then.
+    pf.granted = true;
 
     auto& fill_ev = last_fill_event_.next_mut();
     fill_ev.valid = true;
@@ -527,8 +753,6 @@ bool L1Cache::complete_fill(const MemoryResponse& resp) {
     fill_ev.pc = mshr.pc;
     fill_ev.raw_instruction = mshr.raw_instruction;
     fill_ev.chain_length_at_fill = chain_length;
-    mshrs_.free(resp.mshr_id);
-    return true;
 }
 
 void L1Cache::handle_responses() {
@@ -545,85 +769,77 @@ void L1Cache::handle_responses() {
     }
 
     // pending_fill_ is REGISTERED: read from current_, write next_. The
-    // top-of-evaluate seed (pending_fill_.seed(), i.e. next_ = current_)
-    // carries a deferred fill forward unless this cycle's complete_fill
-    // succeeds.
-    if (pending_fill_.current().valid) {
-        if (complete_fill(pending_fill_.current().response)) {
-            pending_fill_.next_mut().valid = false;
-        }
-        return;
-    }
+    // top-of-evaluate seed carries an in-flight fill forward. The fill FSM
+    // holds one line from the cycle it takes the response through the cycle
+    // its install completes, so responses are consumed — and lines installed —
+    // in arrival order.
+    if (pending_fill_.current().valid) return;
 
     // Read fills only — write completions arrive on the separate channel
     // drained above, never on responses_.
     //
-    // At most one response is consumed per cycle (the while-then-return is a
-    // hardware single-read-port pattern). The peek reads the cross-stage
-    // RegFifo's current_front — last cycle's committed completion; the
-    // stage_pop applies at the cross-stage commit pass, atomic with mem_if's
-    // same-cycle stage_push.
-    if (mem_if_.current_has_response()) {
-        auto resp = mem_if_.current_response_front();
-        // Shared response FIFO, disjoint head ownership by id range (spec
-        // §5.3.4). Ids in [num_mshrs, num_mshrs + copy_engine_max_inflight)
-        // belong to the copy engine's line buffers, not to this MSHR file:
-        // leave the head UN-POPPED and consume nothing this cycle. The
-        // engine, evaluating later in the same sweep, pops it. The two pops
-        // are mutually exclusive by the range check, and this skip adds no
-        // early return ahead of the unconditional write-ack drain above, so
-        // the §5.3.3 deadlock invariant is untouched. Never true with an
-        // idle engine: no instruction can produce a copy-range id.
-        if (resp.mshr_id >= mshrs_.num_entries()) {
-            return;
-        }
-        mem_if_.stage_response_pop();
+    // At most one response is consumed per cycle. The peek reads the
+    // cross-stage RegFifo's current_front — last cycle's committed completion;
+    // the stage_pop applies at the cross-stage commit pass, atomic with
+    // mem_if's same-cycle stage_push.
+    if (!mem_if_.current_has_response()) return;
+    auto resp = mem_if_.current_response_front();
+    // Shared response FIFO, disjoint head ownership by id range (spec
+    // §5.3.4). Ids in [num_mshrs, num_mshrs + copy_engine_max_inflight)
+    // belong to the copy engine's line buffers, not to this MSHR file:
+    // leave the head UN-POPPED and consume nothing this cycle. The
+    // engine, evaluating later in the same sweep, pops it. The two pops
+    // are mutually exclusive by the range check, and this skip adds no
+    // early return ahead of the unconditional write-ack drain above, so
+    // the §5.3.3 deadlock invariant is untouched. Never true with an
+    // idle engine: no instruction can produce a copy-range id.
+    if (resp.mshr_id >= mshrs_.num_entries()) return;
+    mem_if_.stage_response_pop();
 
-        auto& pf = pending_fill_.next_mut();
-        pf.valid = true;
-        pf.response = resp;
-
-        if (complete_fill(resp)) {
-            pending_fill_.next_mut().valid = false;
-        }
-        return;
-    }
+    auto& pf = pending_fill_.next_mut();
+    pf.valid = true;
+    pf.granted = false;
+    pf.response = resp;
+    fill_taken_.drive(true);
+    // The fill FSM reads the MSHR descriptor now, has the line address one
+    // cycle later, presents the pin-defer query at +2, resolves it on the tag
+    // array's own schedule at +4, and the array command rank puts the install
+    // on the network's pins at +5.
+    pf.delay = L1_FILL_ARBITRATION_CYCLES + L1_RANK_LATENCY_CYCLES;
 }
 
-void L1Cache::drain_secondary_chain_head() {
-    // Find the first valid secondary MSHR that is the chain head for its line
-    // (i.e., no other valid same-line MSHR points to it via `next_in_chain`).
-    // The head resides on a pinned, matching tag (the primary installed it).
+void L1Cache::drain_chain_head() {
+    // Find the first valid MSHR that is the chain head for its line (i.e., no
+    // other valid same-line MSHR points to it via `next_in_chain`) and whose
+    // line is resident and pinned. A primary is the first member of its own
+    // chain and replays through this same path once its install completes.
     const uint32_t n = mshrs_.num_entries();
     for (uint32_t i = 0; i < n; ++i) {
         const auto& cand = mshrs_.current_at(i);
-        if (!cand.valid || !cand.is_secondary) continue;
+        if (!cand.valid) continue;
+        // The file keeps offering an entry until its release is visible; the
+        // draining bit is what stops the same entry draining twice inside
+        // that window.
+        if (cand.draining) continue;
+        // A primary replays out of its own installed row, so it is eligible
+        // only from the cycle after its install completes.
+        if (!cand.is_secondary && !cand.fill_installed) continue;
 
         uint32_t line_addr = cand.cache_line_addr;
         uint32_t addr = line_addr * line_size_;
         uint32_t set = get_set(addr);
         uint32_t tag = get_tag(addr);
         // Registered tag array: read tags_.current(), like every other tag
-        // reader. The pin-clear further down is the write side and targets
-        // tags_.next_mut().
-        //
-        // A secondary of the line whose primary fills THIS cycle cannot
-        // drain in the fill cycle regardless of which slot is read: the
-        // registered MSHR file keeps the primary valid in current_entries_
-        // until commit, so the head-detection scan below never sees a
-        // secondary become the chain head until the primary is
-        // committed-free (T+1). next_tags here would therefore observe
-        // complete_fill's same-cycle install but the drain is gated anyway —
-        // reading current is observationally identical and is the
-        // discipline-correct choice (no same-cycle read of a registered
-        // next_ write).
+        // reader. The pin-clear is the write side and rides the release.
         const auto& tags = tags_.current();
         if (!tags[set].valid || tags[set].tag != tag || !tags[set].pinned) {
             continue;
         }
 
-        // Confirm this secondary is the chain head: no other valid same-line
-        // MSHR references `i` in `next_in_chain`.
+        // Confirm this entry is the chain head: no other valid same-line
+        // MSHR references `i` in `next_in_chain`. A predecessor whose release
+        // has not yet committed still points here, which is exactly what
+        // paces a chain at one member per lane<->line port period.
         bool is_head = true;
         for (uint32_t j = 0; j < n; ++j) {
             if (j == i) continue;
@@ -638,81 +854,69 @@ void L1Cache::drain_secondary_chain_head() {
         if (!is_head) continue;
 
         // Drain exactly one per cycle.
+        const uint32_t beats = resolve_port_beats(cand.port_beat_cost);
+        LinePortApply apply;
         if (cand.is_store) {
-            if (write_buffer_.current_size() >= write_buffer_depth_) {
+            if (!write_buffer_admits()) {
                 // Normal write-buffer backpressure; leave pinned, retry next
                 // cycle. No stall-counter bump.
                 return;
             }
             // The store data crosses the shared lane<->line network to
-            // compose the line, so this drain needs the network free.
-            // Checked after write-buffer admission so the counter means
-            // "held solely because the network was busy". Each chain entry
-            // pays its own grant.
+            // compose the line, so this drain needs the network free. Each
+            // chain entry pays its own grant.
             if (!line_port_free()) {
                 stats_.line_port_wait_drain_cycles++;
                 return;
             }
-            // Probe the fallible enqueue before any side effect (MSHR free,
-            // pin clear). If the write-buffer port was already claimed this
-            // cycle, leave the secondary pinned and retry next cycle.
-            if (!grant_line_port_scatter(line_addr,
-                                         resolve_port_beats(cand.port_beat_cost))) {
-                return;
-            }
-            stats_.secondary_drain_cycles++;
-            auto& drain_ev = last_drain_event_.next_mut();
-            drain_ev.valid = true;
-            drain_ev.warp_id = cand.warp_id;
-            drain_ev.line_addr = line_addr;
-            drain_ev.is_store = true;
-            drain_ev.pc = cand.pc;
-            drain_ev.raw_instruction = cand.raw_instruction;
-            uint32_t next = cand.next_in_chain;
-            mshrs_.free(i);
-            if (next == MSHREntry::INVALID_MSHR) {
-                tags_.next_mut()[set].pinned = false;
-            }
-            return;
+            apply.direction = LinePortDirection::SCATTER;
+            apply.push_write_through = true;
+            apply.line_addr = line_addr;
         } else {
-            // Load secondary: arbitration via the gather buffer's per-buffer
-            // next_port_claimed flag. If a same-tick FILL to this same warp's
-            // buffer already ran (handle_responses ran earlier in
-            // cache.evaluate), try_write() returns false and we defer.
-            // Secondary drains tagged as FILL-source so a HIT-vs-secondary
-            // collision counts as a HIT loss in stats (HIT loses to FILL
-            // and secondary).
-            //
-            // The extraction crosses the shared lane<->line network, so this
-            // drain needs the network free. Each chain entry pays its own
-            // grant: a chain of N secondaries costs N grants, whatever their
-            // lane populations.
+            // Load drain: replays the recorded lanes out of the resident row
+            // through the ordinary GATHER path. It is a reader, so it also
+            // waits out any writer still composing into the same row.
             if (!line_port_free()) {
                 stats_.line_port_wait_drain_cycles++;
                 return;
             }
-            bool ok = grant_line_port_gather(cand.warp_id, cand.lane_mask, cand.results,
-                                             LoadGatherBufferFile::GatherWriteSource::FILL,
-                                             resolve_port_beats(cand.port_beat_cost));
-            if (!ok) {
-                // Per-buffer port already used; defer.
+            if (reader_blocked_by_writer(set)) {
+                stats_.line_port_wait_drain_cycles++;
                 return;
             }
+            apply.direction = LinePortDirection::GATHER;
+            apply.warp_id = cand.warp_id;
+            apply.lane_mask = cand.lane_mask;
+            apply.values = cand.results;
+            // Drains are tagged as FILL-source so a HIT-vs-drain collision
+            // counts as a HIT loss in stats (HIT loses to FILL and drain).
+            apply.source = LoadGatherBufferFile::GatherWriteSource::FILL;
+        }
+        claim_line_port(apply.direction, set, beats);
+        schedule_apply(apply, beats);
+
+        if (cand.is_secondary) {
             stats_.secondary_drain_cycles++;
             auto& drain_ev = last_drain_event_.next_mut();
             drain_ev.valid = true;
             drain_ev.warp_id = cand.warp_id;
             drain_ev.line_addr = line_addr;
-            drain_ev.is_store = false;
+            drain_ev.is_store = cand.is_store;
             drain_ev.pc = cand.pc;
             drain_ev.raw_instruction = cand.raw_instruction;
-            uint32_t next = cand.next_in_chain;
-            mshrs_.free(i);
-            if (next == MSHREntry::INVALID_MSHR) {
-                tags_.next_mut()[set].pinned = false;
-            }
-            return;
         }
+        // The entry is released at its drain's GRANT — presented one cycle
+        // later, and free from the cycle after that. The chain pin, cleared by
+        // the chain's last member, rides the same release.
+        mshrs_.next_at(i).draining = true;
+        PendingMSHRRelease release;
+        release.valid = true;
+        release.index = i;
+        release.clear_pin = (cand.next_in_chain == MSHREntry::INVALID_MSHR);
+        release.set = set;
+        release.line_addr = line_addr;
+        pending_release_.set_next(release);
+        return;
     }
 }
 
@@ -727,6 +931,12 @@ void L1Cache::drain_write_buffer() {
     // here and applied by commit(), so the entry submitted this cycle is not
     // removed from write_buffer_ until the cycle boundary.
     if (write_buffer_.current_empty()) return;
+    // Wrapper-face arbitration: reads strictly over writes, qualified by the
+    // read-ordering screen (§5.6). A write starts only when there is no read
+    // head at all, or the head present carries a valid verdict that says
+    // MATCH. Letting a write in during a head's warm-up would grant the
+    // channel on the strength of a verdict that has not been computed.
+    if (read_holds_port_.value()) return;
     if (mem_if_.next_request_stall()) {
         // The boundary capture records the stall where it bites -- a pending
         // drain held by the backward wire -- not merely where it is asserted.
@@ -740,9 +950,9 @@ void L1Cache::drain_write_buffer() {
 void L1Cache::evaluate() {
     // seed_next: scratch fields (stall flags, trace events) clear to false
     // so an unwritten cycle commits a quiescent observable state. The
-    // pending_fill_ slot is a multi-cycle deferred-fill carrier, so it
-    // copies forward; complete_fill clears pending_fill_.next_mut().valid on
-    // success, leaving pending_fill_.current() set across the cycle.
+    // pending_fill_ slot is a multi-cycle carrier — it holds one line from
+    // the cycle the response is taken through the cycle its install completes
+    // — so it copies forward; the install's apply clears it.
     //
     // In-place seeding is used here rather than seed_all() because the
     // trace-event Regs need both a seed AND an immediate clear of .valid
@@ -756,6 +966,9 @@ void L1Cache::evaluate() {
     stalled_.reset();
     stall_reason_.reset();
     fill_installed_set_.reset();
+    staged_write_line_.reset();
+    read_holds_port_.reset();
+    fill_taken_.reset();
     // Trace events: only the .valid flag matters when un-asserted. Seed the
     // whole struct from current (faithful to a Reg<T>'s auto-seed semantics)
     // then clear .valid. Faithful to pre-migration: only .valid was assigned;
@@ -794,39 +1007,65 @@ void L1Cache::evaluate() {
     }
     pending_fill_.seed();
     // REGISTERED tag array: seed next from current so an un-touched set
-    // carries forward; complete_fill / drain_secondary_chain_head write
-    // tags_.next_mut(), commit() flips into tags_.current().
+    // carries forward; grant_fill_install / apply_line_port_results /
+    // retire_pending_release write tags_.next_mut(), commit() flips into
+    // tags_.current().
     tags_.seed();
     // REGISTERED MSHR file: seed its next-state from committed state.
     mshrs_.seed_next();
-    // REGISTERED lane<->line network occupancy and its in-flight operation
-    // record: seed next from current so a multi-beat operation carries
-    // across cycles.
+    // REGISTERED lane<->line network occupancy, its deferred-effect queue and
+    // the row-turnaround window: seed next from current so a multi-beat
+    // operation and its trailing pipeline carry across cycles.
     line_port_beats_left_.seed();
-    line_port_op_.seed();
+    pending_applies_.seed();
+    writer_row_.seed();
+    writer_block_left_.seed();
+    client_act_.seed();
+    client_hold_left_.seed();
+    pending_release_.seed();
+    read_queue_.seed();
+    read_screen_valid_.seed();
+    read_screen_match_.seed();
+    miss_act_.seed();
+
+    // Age the client face's cadence hold before anything reads it.
+    if (client_hold_left_.current() > 0) {
+        client_hold_left_.set_next(
+            static_cast<uint8_t>(client_hold_left_.current() - 1));
+    }
 
     // Serve this cycle's beat of any operation the network is already
-    // carrying, applying it if this is its final beat. This runs ahead of
-    // every grant site because a busy network refuses all of them, and the
-    // final beat's application must own the apply ports for the cycle.
+    // carrying and age the writer's row-turnaround window. This runs ahead of
+    // every grant site because a busy network refuses all of them.
     advance_line_port();
 
-    // FILL > secondary > HIT priority encoded by tick order.
-    // handle_responses() (FILL) runs first; drain_secondary_chain_head()
-    // (secondary) runs second; the HIT slot processes the REGISTERED
-    // committed load/store cmd that coalescing submitted at the prior cycle.
-    // The shared gather-extract port is arbitrated by
-    // LoadGatherBufferFile's REGISTERED next_port_claimed_ flag.
+    // Land the effects whose array pipeline has run out. This precedes this
+    // cycle's command processing so a command racing an install's tag write
+    // sees it and bounces.
+    apply_line_port_results();
+
+    // Present the release a drain staged one cycle ago.
+    retire_pending_release();
+
+    // FILL > secondary drain > HIT priority, applied at the array command
+    // rank's load and never re-decided: an operation that has won the rank is
+    // committed, so a fill that becomes ready behind a waiting hit takes the
+    // network after it rather than displacing it.
     handle_responses();
-    drain_secondary_chain_head();
+    grant_fill_install();
+    drain_chain_head();
+    grant_client_act();
+    // The miss disposition acts on the same rank the client act rides, and it
+    // never contends for the network — a miss is not an array operation.
+    commit_miss_alloc();
 
     // Process the cmd staged by coalescing at the previous cycle. Cache is
     // memoryless — the slot is unconditionally cleared after the attempt.
     // Whether the attempt succeeded is exposed to coalescing combinationally
     // via next_cmd_ready_ (which coalescing reads later in the same tick to
-    // decide advance vs re-stage). On failure, the cmd is dropped;
-    // coalescing's processing_/current_entry_ state holds the source data
-    // and re-stages next cycle.
+    // decide advance vs re-stage). On failure, the cmd is dropped; the
+    // senior CoalSlot named by coalescing's slots_/senior_sel_ holds the
+    // source data and re-stages next cycle.
     next_cmd_ready_.reset();
     int processed_count = 0;
     if (load_cmd_.current().valid) {
@@ -856,6 +1095,10 @@ void L1Cache::evaluate() {
     // was processed.
     assert(processed_count <= 1 &&
            "valid/ready handshake: cache processed >1 cmd in a single cycle");
+
+    // The transport's read-ordering screen runs last, so its any-match verdict
+    // covers the write-through record this cycle staged.
+    step_external_reads();
 }
 
 void L1Cache::set_next_load_cmd(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
@@ -908,7 +1151,12 @@ CacheStallReason L1Cache::next_cmd_stall_reason() const {
     if (!mshrs_.has_free()) return CacheStallReason::MSHR_FULL;
     if (write_buffer_.current_size() >= write_buffer_depth_) return CacheStallReason::WRITE_BUFFER_FULL;
     if (any_pinned_tag()) return CacheStallReason::LINE_PINNED;
-    if (line_port_beats_left_.current() > 0) return CacheStallReason::PORT_BUSY;
+    // PORT_BUSY covers both halves of the one-command-in-flight rule: the
+    // network itself carrying an operation, and the client face held for the
+    // length of the previous command's attempt.
+    if (line_port_beats_left_.current() > 0 || client_face_busy()) {
+        return CacheStallReason::PORT_BUSY;
+    }
     return CacheStallReason::NONE;
 }
 
@@ -946,11 +1194,18 @@ bool L1Cache::is_idle() const {
     // load_cmd_.next() / store_cmd_.next() are intra-class staged reads of
     // the same Reg; they observe a cmd that has been set_next'd by
     // coalescing this cycle but not yet committed.
-    // An operation still owing beats on the lane<->line network is live work
-    // whose architectural effect has not landed yet, so it keeps the cache
-    // non-idle.
+    // An operation still owing beats on the lane<->line network, an effect
+    // still inside the array's pipeline, an act still bidding for the network,
+    // a release still to be presented, or a read still waiting on the screen
+    // is all live work whose architectural effect has not landed yet, so each
+    // keeps the cache non-idle.
     return !pending_fill_.current().valid && !mshrs_.has_active() && write_buffer_.current_empty()
            && line_port_beats_left_.current() == 0
+           && pending_applies_.current().empty()
+           && !client_act_.current().valid && client_hold_left_.current() == 0
+           && !pending_release_.current().valid
+           && !miss_act_.current().valid
+           && read_queue_.current().empty()
            && !load_cmd_.current().valid && !load_cmd_.next().valid
            && !store_cmd_.current().valid && !store_cmd_.next().valid;
 }
@@ -987,6 +1242,9 @@ void L1Cache::reset() {
     stall_reason_.reset();
     next_cmd_ready_.reset();
     fill_installed_set_.reset();
+    staged_write_line_.reset();
+    read_holds_port_.reset();
+    fill_taken_.reset();
 }
 
 uint32_t L1Cache::pinned_line_count() const {

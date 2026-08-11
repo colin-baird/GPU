@@ -10,6 +10,16 @@
 
 namespace gpu_sim {
 
+// ── Gather-file writeback pipeline depth (spec §5.2.1) ──────────────────────
+// The values are block RAM and the round-robin selection is a pipeline stage,
+// so a completed buffer's writeback request follows its completion by three
+// cycles: the pick, the read issue from the registered winner, and the RAM's
+// own output register. Writing T for the first cycle a buffer's completion is
+// visible, the request stands at T+3 with its data face already stable. The
+// x0 drop pays none of it — it reads the completion directly, touches no
+// shared resource and traverses no selection.
+constexpr uint32_t LSU_GATHER_WB_REQUEST_CYCLES = 3;
+
 // Per-resident-warp load gather buffer. Holds the per-lane values for an
 // in-flight load; the single writeback is emitted once all 32 slots are filled.
 // See §5.2.1 of the architectural spec.
@@ -28,6 +38,24 @@ struct LoadGatherBuffer {
     // block retirement. Defaults to all-ones so a uniform load's completion
     // check reduces to filled_count == WARP_SIZE.
     uint32_t expected_mask = 0xFFFFFFFFu;
+    // Registered completion. Set at the commit that latches the fill bringing
+    // filled_count up to popcount(expected_mask), so it is first readable the
+    // cycle AFTER that fill lands, and cleared by the release or the x0 drop.
+    // The pick and the drop both read this level rather than re-deriving the
+    // equality every cycle for every buffer.
+    bool complete = false;
+};
+
+// The writeback request between the round-robin pick and the arbiter's accept.
+// `cycles_left` counts the pick's own registered cycle plus the value RAM's
+// two-cycle read; at zero the request stands with its data face stable. Only
+// one is ever in flight — there is one RAM read port and one writeback face,
+// so completions are serialized and no second read is issued until the present
+// one is accepted.
+struct GatherWritebackRequest {
+    bool valid = false;
+    uint32_t warp_id = 0;
+    uint32_t cycles_left = 0;
 };
 
 // REGISTERED claim-request slot. Coalescing's claim() writes the staged
@@ -56,8 +84,8 @@ struct GatherClaimRequest {
 // Backed by Wire<GatherReleaseRequest> — see next_release_ in
 // LoadGatherBufferFile. The wire is driven inside consume_result() (a
 // same-cycle backward-going staging signal) and consumed + reset inside
-// commit() at the cycle boundary. Same shape as just_claimed_ — intra-class
-// signal whose role spans one tick.
+// commit() at the cycle boundary — an intra-class signal whose role spans one
+// tick.
 struct GatherReleaseRequest {
     bool valid = false;
     uint32_t warp_id = 0;
@@ -73,18 +101,17 @@ struct GatherReleaseRequest {
 // pure read of committed state. This makes the cache -> gather -> wb_arbiter
 // forward edge a REGISTERED edge whose result is independent of where
 // wb_arbiter sits in the evaluate sweep relative to the cache. The claim's
-// busy/metadata mutation (evaluate()) is written into BOTH copies so that
-// coalescing's same-cycle current_busy() gate still observes a
-// freshly-applied claim.
+// busy/metadata mutation (evaluate()) lands in the staged copy alone, so the
+// busy level a claim raises is visible to the coalescing unit only on the
+// following cycle — the registered publication §5.2.1 states.
 //
-// buffers_, claim_request_, has_result_, and rr_pointer_ are all Reg<T>.
-// next_release_ is a Wire<GatherReleaseRequest> — the intra-class staging
-// slot consume_result() drives and commit() consumes + resets at the cycle
-// boundary, matching the just_claimed_ pattern. next_port_claimed_ is also
-// a Wire<bool> — intra-class port arbitration written and read inside the
-// class via try_write()/commit(); reset point is the OWNER'S commit()
-// rather than the top of evaluate because the claim must persist across
-// the whole tick.
+// buffers_, claim_request_, has_result_, rr_pointer_ and wb_request_ are all
+// Reg<T>. next_release_ is a Wire<GatherReleaseRequest> — the intra-class
+// staging slot consume_result() drives and commit() consumes + resets at the
+// cycle boundary. next_port_claimed_ is also a Wire<bool> — intra-class port
+// arbitration written and read inside the class via try_write()/commit();
+// reset point is the OWNER'S commit() rather than the top of evaluate because
+// the claim must persist across the whole tick.
 class LoadGatherBufferFile : public ExecutionUnit, public RegisteredStage {
 public:
     enum class GatherWriteSource : uint8_t { HIT, FILL };
@@ -146,6 +173,12 @@ public:
     // that the scheduler never queries.
     bool current_busy() const override { return false; }
 
+    // True while any buffer is claimed or a writeback request is in flight.
+    // The pipeline-drain check needs it because the request trails a
+    // completion by LSU_GATHER_WB_REQUEST_CYCLES, a window in which the cache
+    // and the coalescing unit can both already read idle.
+    bool current_file_busy() const;
+
     uint32_t num_buffers() const { return num_warps_; }
     // Returns the committed buffer state. A try_write() this cycle is
     // visible only after the next commit().
@@ -166,31 +199,20 @@ private:
     // Auto-seed (next_=current_) at the top of each tick is identical to
     // "value just carries forward" semantics.
     Reg<uint32_t> rr_pointer_;
-    // Single-port arbitration flag for the cache's line-to-gather-buffer
-    // extraction port (§5.3 Port model: FILL > secondary > HIT). Writers
-    // (cache.handle_responses, cache.drain_secondary_chain_head,
-    // cache.process_load HIT path) all funnel through try_write(); the
-    // first writer in a tick wins by reading next_port_claimed_.value(),
-    // and the others bail. commit() resets it at end-of-cycle so the next
-    // tick starts unclaimed. Intra-class signal — not cross-stage, so no
-    // public next_*() accessor; readers (try_write) read wire_.value()
-    // directly. Reset point is the OWNER'S commit() (not the top of
-    // evaluate as the cross-stage Wire pattern dictates) because the claim
-    // must persist across the whole tick (FILL/secondary/HIT all run
-    // within one tick), only clearing at the cycle boundary.
+    // Single-port invariant guard for the cache's line-to-gather-buffer
+    // extraction port (§5.3 Port model: FILL > secondary > HIT). A fill
+    // install carries no lane data and never calls try_write(); the single
+    // caller today is the cache's deferred-apply pass
+    // (L1Cache::apply_line_port_results), which grants at most one apply per
+    // cycle, so try_write() reading next_port_claimed_.value() true would mean
+    // two applies landed on the port in one cycle — an invariant violation,
+    // not a live arbitration outcome. commit() resets the wire at end-of-cycle
+    // so the next tick starts unclaimed. Intra-class signal — not cross-stage,
+    // so no public next_*() accessor; readers (try_write) read wire_.value()
+    // directly. Reset point is the OWNER'S commit() (not the top of evaluate
+    // as the cross-stage Wire pattern dictates) because the claim must persist
+    // across the whole tick, only clearing at the cycle boundary.
     Wire<bool> next_port_claimed_;
-
-    // Per-warp "claim applied this cycle" signal. Driven by evaluate() when
-    // a deferred claim is applied (the warp_id's bit is set; the rest stay
-    // false). Read by current_busy(warp_id), combinationally OR'd with the
-    // committed busy flag — synthesis-faithful encoding of "coalescing sees
-    // the fresh claim the same cycle." Reset point is the OWNER'S commit()
-    // (the same convention as next_port_claimed_ above, not the cross-stage
-    // Wire's top-of-evaluate reset) because the wire's role is one full
-    // tick: producer (gather) runs at sweep position #2, consumer
-    // (coalescing) at #6, both within the same tick, and the wire should
-    // de-assert at the cycle boundary.
-    Wire<std::array<bool, MAX_WARPS>> just_claimed_;
 
     // PulseReg<GatherClaimRequest>. claim() writes claim_request_.next_mut();
     // commit() flips next -> current; evaluate() consumes the committed
@@ -206,24 +228,27 @@ private:
     // rr_pointer_ advanced). At most one buffer retires per cycle (single
     // writeback arbiter port), so a single-slot signal is sufficient.
     //
-    // Wire<GatherReleaseRequest>. The role is the same as just_claimed_
-    // above: an intra-class signal whose producer (consume_result()) and
-    // consumer (commit()) both run within one tick. consume_result() drives
-    // the wire; commit() reads .value(), applies the release, then reset()s
-    // the wire at the cycle boundary — matching the convention of
-    // next_port_claimed_ / just_claimed_ (reset point is the OWNER'S
-    // commit()). Not a Reg because it has no committed twin: consume_result()
+    // Wire<GatherReleaseRequest>. An intra-class signal whose producer
+    // (consume_result()) and consumer (commit()) both run within one tick.
+    // consume_result() drives the wire; commit() reads .value(), applies the
+    // release, then reset()s the wire at the cycle boundary — matching the
+    // convention of next_port_claimed_ (reset point is the OWNER'S commit()). Not a Reg because it has no committed twin: consume_result()
     // and commit() both run inside the same tick, so the wire only needs to
     // live for the span of one evaluate-commit pair. Not enrolled via
     // register_state() (Wire is not a RegBase).
     Wire<GatherReleaseRequest> next_release_;
 
-    // REGISTERED has-result flag. commit() recomputes it from the
-    // about-to-be-committed buffer state (true iff any buffer has busy &&
-    // filled_count==popcount(expected_mask), §2.6), stages it via set_next,
-    // then commit_all() flips. The writeback arbiter reads it via
-    // current_has_result() -> has_result_.current().
+    // REGISTERED has-result flag. commit() stages it true exactly when the
+    // in-flight request's countdown has reached zero, then commit_all()
+    // flips. The writeback arbiter reads it via current_has_result() ->
+    // has_result_.current().
     Reg<bool> has_result_;
+
+    // The in-flight writeback request. evaluate() picks a winner into it
+    // round-robin from rr_pointer_ over the buffers whose registered
+    // completion is set and whose destination is not x0; commit() walks the
+    // countdown and clears the slot when the arbiter accepts.
+    Reg<GatherWritebackRequest> wb_request_;
 };
 
 } // namespace gpu_sim

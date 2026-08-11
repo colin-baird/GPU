@@ -635,6 +635,10 @@ TEST_CASE("DRAMSim3Memory + L1Cache: write-region saturation propagates to cache
         // cache.evaluate() calls handle_responses internally; do NOT
         // double-call it (would double-stage pops on the cross-stage RegFifos
         // and double-decrement outstanding_writes_total_).
+        // The gather file evaluates ahead of the cache, as in the production
+        // sweep: its round-robin pick runs there, so a completed buffer never
+        // reaches the arbiter without it.
+        gather_file.evaluate();
         cache.evaluate();              // clears prior-cycle stall flag; drains memory responses
         // Drive both DRAMSim3 halves in sweep order.
         mem.evaluate_fabric();
@@ -703,7 +707,10 @@ TEST_CASE("DRAMSim3Memory + L1Cache: write-region saturation propagates to cache
                                                 /*issue_cycle=*/cycle, 0, 0);
             if (ok) {
                 ++stores_accepted;
-            } else {
+            } else if (cache.next_stall_reason() == CacheStallReason::WRITE_BUFFER_FULL) {
+                // A refusal is either write-buffer backpressure or the
+                // one-command-in-flight hold on the client face (§5.3); only
+                // the former is what this chain is measuring.
                 ++stores_rejected_by_cache;
                 rejected_this_cycle = true;
             }
@@ -732,7 +739,7 @@ TEST_CASE("DRAMSim3Memory + L1Cache: write-region saturation propagates to cache
     }
 
     // Drain remaining writes to confirm nothing was lost.
-    for (uint32_t i = 0; i < kCycleCap && (!mem.is_idle() ||
+    for (uint32_t i = 0; i < kCycleCap && (!mem.is_idle() || !cache.is_idle() ||
                                             cache.write_buffer_size() > 0); ++i) {
         pump_one_cycle();
     }
@@ -807,27 +814,26 @@ TEST_CASE("DRAMSim3Memory: same-line writes each get their own write ack",
     CHECK_FALSE(mem2.current_has_write_ack());  // not yet — commit latency pending
 }
 
-TEST_CASE("DRAMSim3Memory: write acks anchor to DRAM issuance, not submit "
-          "(backlog regression)",
+TEST_CASE("DRAMSim3Memory: write acks anchor to the final accepted beat, not "
+          "to submit (backlog regression)",
           "[dramsim3_memory]") {
-    // Spec sec 5.6: the synthetic write ack releases
-    // dramsim3_write_commit_latency_tck DRAM cycles after the write is
-    // ISSUED to DRAM -- counted from the line's last chunk being accepted by
-    // AddTransaction, not from submit_write. If the timer instead started
-    // when chunks entered the request FIFO, a FIFO backlog deeper than the
-    // commit latency would release every ack on a submit-anchored schedule
-    // while its chunks were still queued -- the ack, the durability signal
-    // completion waits on, would precede the write reaching DRAM.
+    // Spec sec 5.6.1: Avalon posts writes, so a write is complete from the
+    // SM's point of view once its burst's FINAL BEAT has been accepted -- and
+    // the design synthesizes no durability signal on top of that. The ack
+    // therefore releases when the line's last chunk is accepted, not when its
+    // chunks entered the request FIFO. If it released on submit, a FIFO
+    // backlog would report every write complete while its chunks were still
+    // queued, and the same-address read hold would let a read past a write
+    // that had not reached memory.
     //
     // Construct the backlog deterministically by making the DRAM clock 4x
     // SLOWER than the fabric clock (ticks_per_fabric = 0.25 -> at most one
     // chunk issues every 4 fabric cycles) and submitting 6 lines' worth of
-    // chunks (24) up front. Issuance alone then needs >= 24 DRAM ticks
-    // (~96 fabric cycles); the last write's ack cannot release before
-    // ~(24 + 30) ticks (~216 fabric cycles). A submit-anchored timer would
-    // instead release all 6 acks at ~30 ticks (~120-130 fabric cycles),
-    // well under the lower bound below -- catching the regression with a
-    // wide margin.
+    // chunks (24) up front. The 24th chunk cannot be accepted before 24 DRAM
+    // ticks, i.e. 4 * 24 = 96 fabric cycles, so the last ack cannot land
+    // before then; DRAM-side refresh and bank stalls only push it later. A
+    // submit-anchored release would fire all 6 acks within a couple of cycles
+    // of the submits, far below the bound.
     Stats stats;
     SimConfig cfg = make_dramsim3_config(4, "ackissuance");
     cfg.fpga_clock_mhz = 400.0;
@@ -865,12 +871,11 @@ TEST_CASE("DRAMSim3Memory: write acks anchor to DRAM issuance, not submit "
     }
     REQUIRE(acks == kWrites);   // still exactly 1:1 with submits
 
-    // Issuance-anchored lower bound: 24 chunks at <= 1 chunk / 4 fabric
-    // cycles, then a 30-DRAM-tick (~120-fabric-cycle) commit window for the
-    // last line. DRAM-side refresh/bank stalls only push this later, so
-    // the bound is safe; a submit-anchored release (~130 fabric cycles)
-    // would sit far below it.
-    CHECK(last_ack_cycle >= 160);
+    // Acceptance-anchored lower bound: 24 chunks at <= 1 chunk / 4 fabric
+    // cycles puts the last accepted beat at >= 96 fabric cycles. The margin
+    // below covers the phase accumulator's rounding only; a submit-anchored
+    // release would sit two orders of magnitude under it.
+    CHECK(last_ack_cycle >= 88);
 
     CHECK(mem.in_flight_count() == 0);
     CHECK(mem.is_idle());
@@ -1343,13 +1348,16 @@ TEST_CASE("DRAMSim3Memory: a read never overtakes an outstanding write to its li
     // The overlapping read was held, and only the overlapping one.
     REQUIRE(overlapping.hold_cycles > 0);
     REQUIRE(disjoint.hold_cycles == 0);
-    // It was held until the write was durable, not merely until the write's
-    // burst left the port.
+    // It was held until the write completed -- its final beat accepted -- and
+    // only then presented to the DRAM model.
     REQUIRE(overlapping.cycles_to_write_ack > 0);
     REQUIRE(overlapping.cycles_to_response > overlapping.cycles_to_write_ack);
-    // And the hold is what costs it the time: the disjoint read of the same
-    // backend, behind the same write, completes earlier.
-    REQUIRE(overlapping.cycles_to_response > disjoint.cycles_to_response);
+    // Total latency is NOT a cross-arm proxy for the hold: the overlapping
+    // read addresses the row the write just opened and collects the row-buffer
+    // hit the disjoint control cannot, so it can finish sooner despite being
+    // held. The ordering property is the per-arm one above plus the hold
+    // counters -- a read released early would show hold_cycles == 0 and a
+    // response ahead of its own write's completion.
 }
 
 TEST_CASE("DRAMSim3Memory: a held read yields the port to the write it waits on",

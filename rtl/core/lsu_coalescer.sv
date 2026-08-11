@@ -378,10 +378,11 @@
 // cycles they were already in, for the same 32 flops and no cycle at all.
 //
 // The first cut cost one cycle before the first line request and two between
-// consecutive ones (the retire no longer elects on the outcome edge), all of it
-// inside the cache's own acceptance cadence — see divergence K1/K3 below. The
-// second cut is SCHEDULE-FREE: it moves an encode onto an edge the residual was
-// already taking, so ELECT and MATCH stay one cycle each.
+// consecutive ones (a retire commits the residual on the outcome edge; ELECT
+// runs the cycle after) — the intra-entry cadence stated in the schedule
+// section below. The second cut is
+// SCHEDULE-FREE: it moves an encode onto an edge the residual was already
+// taking, so ELECT and MATCH stay one cycle each.
 //
 // THE SEAT SELECT IS THE ONE MUX THE SLOTS ADD. Every cache-face pin is a 2:1
 // selection between two registers, steered by `senior_sel_q` — itself a flop,
@@ -394,45 +395,45 @@
 // leg is a lookup rather than a 1,024-bit mux.
 //
 // ---------------------------------------------------------------------
-// REGISTERED DIVERGENCES FROM THE TIMING MODEL (small-divergence policy)
+// SCHEDULE, SHARED WITH THE TIMING MODEL
 //
-//   K1  WARP PULL -> FIRST LINE REQUEST. Sim: the entry is pulled and its first
-//       command staged in one tick. Here the pull spans the unload — BEATS
-//       cycles, the meta pop riding the last — and the first command stands
-//       THREE cycles after the meta pop (ELECT, MATCH, the registered rise):
-//       BEATS+2 cycles measured from the unload's first cycle, which is the
-//       form the composed pins use. The GATHER-BUSY WAIT IS NOT PART OF THIS
-//       NUMBER on either side: both implementations hold the entry in the FIFO
-//       until the buffer frees and only then pull, so the divergence is the
-//       fixed BEATS+2, not a hazard-dependent one. Hidden under the cache's
-//       acceptance cadence for every warp after the first.
-//   K2  LINE-REQUEST CADENCE. Sim: one accepted request per cycle. Here: the
-//       cache's own client cadence of six, which the two slots reach in steady
-//       state for successive single-group entries from distinct warps — the
-//       successor's unload and first election run underneath the incumbent's
-//       attempt, so the seat is the only serialization left. That cadence is
-//       already a registered divergence of `lsu_l1` and is not re-litigated
-//       here.
-//   K3  ELECTION PIPELINING, WITHIN ONE ENTRY. A RETIRED line request's
-//       successor stands at OUTCOME+3 rather than OUTCOME+1: the retire commits
-//       the residual on the outcome edge and the ELECT/MATCH pair follows. A
-//       RETRIED one is unaffected at OUTCOME+1 — it re-presents registers that
-//       were never disturbed. Both are inside the ~6-cycle cadence the cache
-//       imposes on the same client face, so neither is observable in throughput.
-//   K4  CROSS-WARP ENTRY OVERLAP. Sim: an entry is pulled from the addr FIFO
-//       only once its predecessor is fully serviced. Here a DIFFERENT warp's
-//       entry is unloaded — meta pop and all BEATS beat pops — while the
-//       incumbent's line requests are still in flight, so addr-FIFO occupancy
-//       drains up to one whole entry earlier than the sim's blocking pull. That
-//       occupancy is what §4.3's issue gate reads, so the divergence is visible
-//       upstream rather than local to this unit. §5.2's per-warp blocking is
-//       preserved exactly: it is the start gate's same-warp term here, and the
-//       overlap only ever admits a different warp.
+// The timing model implements this same schedule (its coalescer carries the
+// two-slot structure and reads the cache's registered outcome channel), so
+// the facts below are the unit's contract on both sides of the cosim:
 //
-// NOT A DIVERGENCE: FIFO OCCUPANCY UNDER THE CLAIM HAZARD. The gather-buffer
-// gate sits before the entry is touched, so a load blocked on a busy gather
-// buffer leaves its entry queued exactly as the sim's claim-before-pop does —
-// the hazard itself adds nothing to K4.
+//   - WARP PULL -> FIRST LINE REQUEST. The pull spans the unload — BEATS
+//     cycles, the meta pop riding the last — and the first command stands
+//     THREE cycles after the meta pop (ELECT, MATCH, the registered rise):
+//     BEATS+2 cycles measured from the unload's first cycle, which is the
+//     form the composed pins use. The gather-busy wait is not part of this
+//     number: the entry is held in the FIFO until the buffer frees and only
+//     then pulled, so the count is fixed, not hazard-dependent. Hidden under
+//     the cache's acceptance cadence for every warp after the first.
+//   - LINE-REQUEST CADENCE. The cache's own client cadence of six, which the
+//     two slots reach in steady state for successive single-group entries
+//     from distinct warps — the successor's unload and first election run
+//     underneath the incumbent's attempt, so the seat is the only
+//     serialization left.
+//   - ELECTION PIPELINING, WITHIN ONE ENTRY. A RETIRED line request's
+//     successor stands at OUTCOME+3: the retire commits the residual on the
+//     outcome edge and the ELECT/MATCH pair follows — an intra-entry group
+//     cadence of eight for granted attempts and seven for alloc-only ones
+//     (whose outcome lands a cycle earlier), above the cache's six, so a
+//     multi-group entry is election-paced rather than face-paced. A RETRIED
+//     request is unaffected at OUTCOME+1 — it re-presents registers that
+//     were never disturbed.
+//   - CROSS-WARP ENTRY OVERLAP. A DIFFERENT warp's entry is unloaded — meta
+//     pop and all BEATS beat pops — while the incumbent's line requests are
+//     still in flight, so addr-FIFO occupancy drains up to one whole entry
+//     ahead of the incumbent's outcome. That occupancy is what §4.3's issue
+//     gate reads, so the effect is visible upstream rather than local to
+//     this unit. §5.2's per-warp blocking is preserved exactly: it is the
+//     start gate's same-warp term, and the overlap only ever admits a
+//     different warp.
+//
+// FIFO OCCUPANCY UNDER THE CLAIM HAZARD: the gather-buffer gate sits before
+// the entry is touched, so a load blocked on a busy gather buffer leaves its
+// entry queued — the hazard adds nothing to the overlap rule above.
 //
 // ---------------------------------------------------------------------
 // CHANNEL CONTRACTS (timing_discipline.md classification, per port group)
@@ -465,8 +466,8 @@
 //   - A VISIBLE META HEAD IMPLIES ITS BEATS ARE QUEUED. `lsu_agen` pushes an
 //     entry's meta record on the same cycle as its LAST beat, so `mh_valid_q`
 //     cannot rise before all BEATS beats are in the FIFO ahead of any later
-//     entry's. The unload's BEATS-cycle occupancy — and therefore K1 — rests on
-//     that. The beat advance is still qualified by `bh_valid_q`, so a violation
+//     entry's. The unload's BEATS-cycle occupancy — and therefore the
+//     pull-to-first-request count above — rests on that. The beat advance is still qualified by `bh_valid_q`, so a violation
 //     stalls the unload instead of latching a phantom beat into the working
 //     register; that qualification cannot change behavior under a conforming
 //     producer, and silent operand corruption is the one failure mode worth

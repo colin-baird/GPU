@@ -400,12 +400,13 @@ TEST_CASE("Instruction latency: the load pipeline is variable and exceeds the me
 TEST_CASE("Instruction latency: consecutive LDST issues are spaced by the addr-gen countdown",
           "[timing][latency][ldst]") {
     // Spec §4.3 ("Per-unit structural-hazard countdown"): "LDST uses this
-    // countdown for the runtime addr-gen latency ceil(WARP_SIZE /
-    // num_ldst_units): its address-generation stage holds exactly one op and
-    // LdStUnit::accept() overwrites it unconditionally, so consecutive LDST
-    // issues must be spaced." With the default num_ldst_units = 8 and
-    // WARP_SIZE = 32 the spacing is ceil(32/8) = 4 cycles; §5.1 describes the
-    // 8 AGUs computing 32 lanes' addresses over multiple cycles.
+    // countdown for the runtime addr-gen occupancy": its address-generation
+    // stage holds exactly one op and LdStUnit::accept() overwrites it
+    // unconditionally, so consecutive LDST issues must be spaced. §5.1 sets
+    // that occupancy at BEATS + 1, where BEATS = ceil(WARP_SIZE /
+    // num_ldst_units) is the beat walk and the extra cycle is the select->add
+    // rank's drain. With the default num_ldst_units = 8 and WARP_SIZE = 32 the
+    // spacing is ceil(32/8) + 1 = 5 cycles.
     //
     // This runs two INDEPENDENT loads back-to-back (distinct destination
     // registers, no RAW/WAW, both sourced from the always-ready x0, distinct
@@ -478,7 +479,7 @@ TEST_CASE("Instruction latency: consecutive LDST issues are spaced by the addr-g
         return out;
     };
 
-    SECTION("default num_ldst_units = 8 -> spacing 4") {
+    SECTION("default num_ldst_units = 8 -> spacing 5") {
         const TwoLoad d = run_two_loads(8);
 
         // (d) Both loads must actually retire. A clobbered addr-gen slot (the
@@ -490,38 +491,40 @@ TEST_CASE("Instruction latency: consecutive LDST issues are spaced by the addr-g
         REQUIRE(d.e5.source_unit == ExecUnit::LDST);
         REQUIRE(d.e6.source_unit == ExecUnit::LDST);
 
-        // (a) The second load issues exactly ceil(32/8) = 4 cycles after the
-        //     first — the addr-gen spacing, expressed as the difference of the
-        //     two stamped accept cycles (equal to the scheduler-issue spacing;
-        //     see the block comment).
+        // (a) The second load issues exactly ceil(32/8) + 1 = 5 cycles after
+        //     the first — the addr-gen occupancy, expressed as the difference
+        //     of the two stamped accept cycles (equal to the scheduler-issue
+        //     spacing; see the block comment).
         const uint64_t spacing = d.e6.issue_cycle - d.e5.issue_cycle;
-        REQUIRE(spacing == 4u);
-        REQUIRE(spacing == (WARP_SIZE + 8u - 1u) / 8u);  // formula, not literal
+        REQUIRE(spacing == 5u);
+        // Formula, not literal: BEATS + the drain rank.
+        REQUIRE(spacing == (WARP_SIZE + 8u - 1u) / 8u + LSU_AGEN_DRAIN_CYCLES);
 
-        // (b) Stall attribution: the second load is blocked on cycles T+1..T+3
-        //     (spacing - 1 = 3 cycles) and is charged to the LDST unit-busy
+        // (b) Stall attribution: the second load is blocked on cycles T+1..T+4
+        //     (spacing - 1 = 4 cycles) and is charged to the LDST unit-busy
         //     counter each of those cycles. Nothing else stalls on unit-busy
         //     here, so the two counters agree exactly.
-        REQUIRE(d.ldst_unit_busy_stall == 3u);
-        REQUIRE(d.warp_stall_unit_busy == 3u);
+        REQUIRE(d.ldst_unit_busy_stall == 4u);
+        REQUIRE(d.warp_stall_unit_busy == 4u);
     }
 
-    SECTION("adversarial: num_ldst_units = 16 -> spacing shrinks to 2") {
-        // (c) The spacing follows ceil(WARP_SIZE / num_ldst_units), not a
-        //     hardcoded 4. Doubling the AGU count halves the addr-gen latency
-        //     to ceil(32/16) = 2, so the spacing and the stall window shrink in
-        //     lockstep. This section fails if the countdown were pinned to a
-        //     constant 4.
+    SECTION("adversarial: num_ldst_units = 16 -> spacing shrinks to 3") {
+        // (c) The spacing follows ceil(WARP_SIZE / num_ldst_units) + 1, not a
+        //     hardcoded 5. Doubling the AGU count halves the walk to
+        //     ceil(32/16) = 2 beats; the drain rank is one cycle whatever the
+        //     width, so the spacing and the stall window shrink to 3 and 2.
+        //     This section fails if the countdown were pinned to a constant, or
+        //     if the drain cycle were folded into the beat count.
         const TwoLoad w = run_two_loads(16);
 
         REQUIRE(w.seen5);
         REQUIRE(w.seen6);
 
         const uint64_t spacing = w.e6.issue_cycle - w.e5.issue_cycle;
-        REQUIRE(spacing == 2u);
-        REQUIRE(spacing == (WARP_SIZE + 16u - 1u) / 16u);
-        REQUIRE(w.ldst_unit_busy_stall == 1u);  // spacing - 1
-        REQUIRE(w.warp_stall_unit_busy == 1u);
+        REQUIRE(spacing == 3u);
+        REQUIRE(spacing == (WARP_SIZE + 16u - 1u) / 16u + LSU_AGEN_DRAIN_CYCLES);
+        REQUIRE(w.ldst_unit_busy_stall == 2u);  // spacing - 1
+        REQUIRE(w.warp_stall_unit_busy == 2u);
     }
 }
 

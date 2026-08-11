@@ -122,19 +122,23 @@ struct SharedTransportFixture {
     // process_load() path during this tick's cache phase -- which stages a
     // read into the shared request slot on a miss, exactly as the cache's
     // own evaluate() would.
-    void tick(const DispatchInput* copy_in = nullptr,
+    // Returns whether the presented cache command was accepted this cycle.
+    // The cache holds its client face for the length of an attempt (sec 5.3),
+    // so a caller presenting a command re-presents until it is taken.
+    bool tick(const DispatchInput* copy_in = nullptr,
               const uint32_t* cache_load_addr = nullptr,
               const uint32_t* cache_store_line = nullptr) {
+        bool accepted = false;
         engine.seed_next();
         gather_file.seed_next();
         cache.evaluate();
         if (cache_load_addr != nullptr) {
-            claim(/*warp_id=*/0);
-            cache.process_load(*cache_load_addr, 0, kFullMask,
-                               make_results(0x1000), cycle, 0, 0);
+            if (!gather_file.current_busy(0)) claim(/*warp_id=*/0);
+            accepted = cache.process_load(*cache_load_addr, 0, kFullMask,
+                                          make_results(0x1000), cycle, 0, 0);
         }
         if (cache_store_line != nullptr) {
-            cache.process_store(*cache_store_line, 1, cycle, 0, 0);
+            accepted = cache.process_store(*cache_store_line, 1, cycle, 0, 0);
         }
         mem.evaluate_fabric();
         if (drain_writes) cache.drain_write_buffer();
@@ -147,6 +151,21 @@ struct SharedTransportFixture {
         responses.commit();
         write_acks.commit();
         ++cycle;
+        return accepted;
+    }
+
+    // Present a load / store until the cache accepts it.
+    bool tick_load(uint32_t addr, uint32_t budget = 64) {
+        for (uint32_t i = 0; i < budget; ++i) {
+            if (tick(nullptr, &addr, nullptr)) return true;
+        }
+        return false;
+    }
+    bool tick_store(uint32_t line, uint32_t budget = 64) {
+        for (uint32_t i = 0; i < budget; ++i) {
+            if (tick(nullptr, nullptr, &line)) return true;
+        }
+        return false;
     }
 };
 
@@ -166,24 +185,44 @@ TEST_CASE("CopyMemoryPath: the cache wins the request slot and the engine "
           "defers exactly one cycle",
           "[copy][memory]") {
     SharedTransportFixture f;
-    const DispatchInput d = SharedTransportFixture::make_desc(0, 0x8000, 1, kLine);
+    // Four rows, so the engine still has reads to issue when the cache's own
+    // read reaches the shared slot.
+    const DispatchInput d = SharedTransportFixture::make_desc(0, 0x8000, 4, kLine);
 
     f.tick(&d);   // cycle 1: descriptor accepted (commits at end of cycle)
     REQUIRE(f.stats.copy_line_reads == 0);
 
-    // Cycle 2: the engine is ready to issue its first line read AND the cache
-    // takes a compulsory miss on the same cycle. The cache must win.
+    // The engine is ready to issue its first line read; the cache stages its
+    // own read as soon as the miss's queued read clears the transport screen.
+    // On the cycle the cache takes the slot the engine must NOT also stage --
+    // and it must take it on the very next cycle rather than dropping the line.
     const uint32_t load_addr = 0x0000;
-    f.tick(nullptr, &load_addr);
+    REQUIRE(f.tick_load(load_addr));
     CHECK(f.stats.load_misses == 1);
-    CHECK(f.stats.copy_line_reads == 0);   // engine deferred
-
-    // Cycle 3: the slot is free again, so the engine takes it immediately.
-    f.tick();
-    CHECK(f.stats.copy_line_reads == 1);
+    bool saw_cache_read = false;
+    for (uint64_t i = 0; i < 64 && !saw_cache_read; ++i) {
+        const uint64_t copy_before = f.stats.copy_line_reads;
+        f.tick();
+        // Both requesters bump external_memory_reads; the cache's share is
+        // whatever is not the engine's.
+        if (f.stats.external_memory_reads - f.stats.copy_line_reads == 1) {
+            saw_cache_read = true;
+            // The cache claimed the slot this cycle, so the engine deferred:
+            // an engine that ignored next_read_request_staged() would have
+            // overwritten the cache's entry and its count would have moved.
+            CHECK(f.stats.copy_line_reads == copy_before);
+        }
+    }
+    REQUIRE(saw_cache_read);
+    // The deferred line is retried, not dropped: every row's read still issues.
+    for (uint64_t i = 0; i < 64 && f.stats.copy_line_reads < 4; ++i) f.tick();
+    CHECK(f.stats.copy_line_reads == 4);
 
     // Both requests are genuinely in flight and both complete.
-    for (uint64_t i = 0; i < 200 && f.stats.copy_descriptors_completed == 0; ++i) {
+    for (uint64_t i = 0; i < 400 &&
+                         (f.stats.copy_descriptors_completed == 0 ||
+                          f.gather_file.buffer(0).filled_count < WARP_SIZE);
+         ++i) {
         f.tick();
     }
     CHECK(f.stats.copy_descriptors_completed == 1);
@@ -208,9 +247,12 @@ TEST_CASE("CopyMemoryPath: cache fills and copy lines interleave on one "
     const DispatchInput d = SharedTransportFixture::make_desc(0, 0x8000, 4, kLine);
     f.tick(&d);
     const uint32_t load_addr = 0x0000;
-    f.tick(nullptr, &load_addr);
+    REQUIRE(f.tick_load(load_addr));
 
-    for (uint64_t i = 0; i < 400 && f.stats.copy_descriptors_completed == 0; ++i) {
+    for (uint64_t i = 0; i < 800 &&
+                         (f.stats.copy_descriptors_completed == 0 ||
+                          f.gather_file.buffer(0).filled_count < WARP_SIZE);
+         ++i) {
         f.tick();
     }
     CHECK(f.stats.copy_descriptors_completed == 1);
@@ -257,46 +299,56 @@ TEST_CASE("CopyMemoryPath: a copy line behind a deferred cache fill is "
     // 1. Saturate the write buffer with write-around store misses on lines no
     //    other step touches. These allocate nothing and fetch nothing.
     for (uint32_t i = 0; i < kWbDepth; ++i) {
-        const uint32_t filler_line = 2 + i;
-        f.tick(nullptr, nullptr, &filler_line);
+        REQUIRE(f.tick_store(2 + i));
     }
     REQUIRE(f.stats.write_around_store_misses == kWbDepth);
+    // The compose tap stages each record several cycles after its accept.
+    for (uint32_t i = 0; i < 32 && f.cache.write_buffer_size() < kWbDepth; ++i) {
+        f.tick();
+    }
     REQUIRE(f.cache.write_buffer_size() == kWbDepth);
     REQUIRE(f.cache.active_mshr_count() == 0);
 
     // 2. Load miss on line 0 (set 0) opens a chain; a store to the same line
     //    chains onto it as a secondary rather than writing around (sec 5.3).
     const uint32_t chain_addr = 0x0000;
-    f.tick(nullptr, &chain_addr);
+    REQUIRE(f.tick_load(chain_addr));
     REQUIRE(f.stats.load_misses == 1);
-    const uint32_t chain_line = 0;
-    f.tick(nullptr, nullptr, &chain_line);
+    REQUIRE(f.tick_store(0));
+    // The store's disposition allocates L1_ACT_LATENCY_CYCLES after its
+    // verdict; the merge counter marks the allocation.
+    for (uint32_t i = 0; i < L1_ACT_LATENCY_CYCLES + 1; ++i) f.tick();
     REQUIRE(f.stats.mshr_merged_stores == 1);
 
     // 3. Load a different tag in the SAME set: line kNumSets (set 0, tag 1).
     //    Admitted now, while the set is still invalid and therefore unpinned;
     //    its fill will arrive after the chain's fill has pinned the set.
     const uint32_t conflicting_addr = kNumSets * kLine;
-    f.tick(nullptr, &conflicting_addr);
+    REQUIRE(f.tick_load(conflicting_addr));
     REQUIRE(f.stats.load_misses == 2);
 
     // 4. A second, unrelated cache miss in another set (line 1, set 1).
     const uint32_t second_addr = 1 * kLine;
-    f.tick(nullptr, &second_addr);
+    REQUIRE(f.tick_load(second_addr));
     REQUIRE(f.stats.load_misses == 3);
+    // Each miss publishes its read only once its disposition has allocated,
+    // so let the last one reach the shared request slot before the engine is
+    // given anything to ask for -- the premise of step 5 is that every cache
+    // read is already ahead of the copy line in the shared FIFO.
+    for (uint32_t i = 0; i < L1_ACT_LATENCY_CYCLES + 2; ++i) f.tick();
 
     // 5. The copy descriptor -- its line read is issued after every cache
     //    read, so its response sits BEHIND them in the shared FIFO.
     const DispatchInput d = SharedTransportFixture::make_desc(0, 0x8000, 1, kLine);
     f.tick(&d);
-    for (int i = 0; i < 3 && f.stats.copy_line_reads == 0; ++i) f.tick();
+    for (int i = 0; i < 16 && f.stats.copy_line_reads == 0; ++i) f.tick();
     REQUIRE(f.stats.copy_line_reads == 1);
 
     // 6. Run well past the memory latency with the write buffer held. The
     //    chain's store secondary cannot drain, so the pin never clears, the
     //    conflicting fill cannot install, and the copy line behind it is never
     //    seen by the engine.
-    for (int i = 0; i < 60; ++i) f.tick();
+    for (int i = 0; i < 120; ++i) f.tick();
     REQUIRE(f.cache.pinned_line_count() == 1);       // the chain pin still holds
     CHECK(f.stats.copy_descriptors_completed == 0);  // (a) genuinely delayed
     CHECK(f.engine.current_inflight_lines() == 1);   // its response is stuck
@@ -305,7 +357,7 @@ TEST_CASE("CopyMemoryPath: a copy line behind a deferred cache fill is "
     //    clears the chain pin. The write-completion drain is unconditional --
     //    it runs even while the fill is deferred.
     f.drain_writes = true;
-    for (int i = 0; i < 200 && f.stats.copy_descriptors_completed == 0; ++i) {
+    for (int i = 0; i < 800 && f.stats.copy_descriptors_completed == 0; ++i) {
         f.tick();
     }
     CHECK(f.stats.copy_descriptors_completed == 1);  // (b) never wedged

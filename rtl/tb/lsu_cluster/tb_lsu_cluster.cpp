@@ -117,7 +117,10 @@ constexpr uint32_t kBaseLine = kMemBase / kLineBytes;
 constexpr int kReadDelay = 8;
 
 // ---------------------------------------------------------------------------
-// THE PINNED END-TO-END LATENCIES (the realignment table's candidate rows).
+// THE PINNED END-TO-END LATENCIES (the timing model pins the same schedules
+// in sim/tests/test_memory_path_composed_timing.cpp; the deltas at the Avalon
+// face are the fixed-backend transport divergences the verdict register
+// accepts).
 //
 // Each is measured from the cycle the AGU ACCEPTED an operation (which, out of
 // quiescence, is the cycle it was presented) to the cycle the named event is
@@ -130,8 +133,8 @@ constexpr int kReadDelay = 8;
 // All four are taken on a fully coalesced operation (one line request) with the
 // FIXED-latency slave, so nothing in them is arbitration- or jitter-dependent.
 //
-// The front end's own share is the same THIRTEEN cycles in all four, and it is
-// exactly the plan's K1 made concrete:
+// The front end's own share is the same THIRTEEN cycles in all four — the
+// coalescer header's pull-to-first-request count made concrete:
 //
 //     5   the walk — four beats one cycle apart, plus the AGU's select->add
 //         rank, the last beat's push sharing its cycle with the meta push
@@ -1770,7 +1773,8 @@ TEST_CASE("LsuCluster: the composed end-to-end latencies are what they are",
 
     // 1. A cold coalesced load miss: accept -> the fetch at the Avalon face.
     //    This is the whole front end (walk, FIFO, unload, election) plus the
-    //    cache's miss path, and it is the composed form of the plan's K1.
+    //    cache's miss path — the composed form of the pull-to-first-request
+    //    count in lsu_coalescer's header.
     b.arm_events();
     b.push(mk_op(false, 0, 2, 2, false, 0xFFFF'FFFFu,
                  addr_coalesced(miss_line, 2, 0), 0, "the timed miss"));
