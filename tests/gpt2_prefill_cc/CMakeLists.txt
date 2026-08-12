@@ -279,19 +279,21 @@ if(_gpt2_prefill_ok)
     # very ids, and requires the simulator to reproduce both bit-exactly.
     # Opt-in (numpy + weights + a built bench; SKIP 77 otherwise). Each runs a
     # multi-minute Python reference forward pass plus a >64-token prefill
-    # simulation, so both carry the real_long label: the default `check` sweep
-    # excludes them (-LE real_long); run them via the `check-long` target or
-    # `ctest -L real_long` when the arbitrary-length real-prefill gate is needed.
+    # simulation, so both carry the real_long label and sit behind the
+    # long_test_guard.sh opt-in gate: every ctest invocation skips them
+    # instantly unless GPU_RUN_LONG_TESTS=1 is set. Run them via the
+    # `check-long` target (which sets it) when the arbitrary-length
+    # real-prefill gate is needed.
     #   t200 — a NON-multiple of 64 and of 128: T_padM 256, T_padN 256.
     #   t288 — beyond 256 with a T_padN that differs from T_padM (320 vs 384).
     add_test(NAME gpt2_prefill_real_ref_t200
-             COMMAND ${CMAKE_COMMAND} -E env python3
-                     ${CMAKE_SOURCE_DIR}/tools/gpt2_prefill_ref.py
+             COMMAND bash ${CMAKE_SOURCE_DIR}/tests/common/long_test_guard.sh
+                     python3 ${CMAKE_SOURCE_DIR}/tools/gpt2_prefill_ref.py
                      --prompt-len 200 --build-dir ${CMAKE_BINARY_DIR}
                      --model-dir ${CMAKE_SOURCE_DIR}/models/gpt2)
     add_test(NAME gpt2_prefill_real_ref_t288
-             COMMAND ${CMAKE_COMMAND} -E env python3
-                     ${CMAKE_SOURCE_DIR}/tools/gpt2_prefill_ref.py
+             COMMAND bash ${CMAKE_SOURCE_DIR}/tests/common/long_test_guard.sh
+                     python3 ${CMAKE_SOURCE_DIR}/tools/gpt2_prefill_ref.py
                      --prompt-len 288 --build-dir ${CMAKE_BINARY_DIR}
                      --model-dir ${CMAKE_SOURCE_DIR}/models/gpt2)
     set_tests_properties(gpt2_prefill_real_ref_t200 gpt2_prefill_real_ref_t288

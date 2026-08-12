@@ -227,8 +227,12 @@ if(BUILD_TESTS)
     # sweeps: gpt2_generate_real_long, gpt2_prefill_real_ref_t200/t288) are
     # excluded from `check` — they multiply the sweep's wall clock by an order
     # of magnitude and one of them is RUN_SERIAL. They are NOT part of the
-    # regression gate: `check-long` runs that label set only on explicit
-    # request, never as a default step of any validation flow.
+    # regression gate, and label filtering alone is not the enforcement:
+    # each is wrapped in tests/common/long_test_guard.sh, which turns any
+    # ctest invocation lacking GPU_RUN_LONG_TESTS=1 (bare `ctest`, `ctest -j`,
+    # `ctest -R gpt2`, even `ctest -L real_long`) into an instant SKIP.
+    # `check-long` is the one flow that sets the opt-in, and runs only on
+    # explicit request — never as a default step of any validation flow.
     include(ProcessorCount)
     ProcessorCount(GPU_HOST_CPUS)
     if(GPU_HOST_CPUS EQUAL 0)
@@ -247,10 +251,11 @@ if(BUILD_TESTS)
                       COMMENT "Running ctest -j${GPU_TEST_PARALLEL_LEVEL} -LE real_long"
                       USES_TERMINAL)
     add_custom_target(check-long
-                      COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
+                      COMMAND ${CMAKE_COMMAND} -E env GPU_RUN_LONG_TESTS=1
+                              ${CMAKE_CTEST_COMMAND} --output-on-failure
                               -j ${GPU_TEST_PARALLEL_LEVEL}
                               -L real_long
                       WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-                      COMMENT "Running ctest -j${GPU_TEST_PARALLEL_LEVEL} -L real_long"
+                      COMMENT "Running GPU_RUN_LONG_TESTS=1 ctest -j${GPU_TEST_PARALLEL_LEVEL} -L real_long"
                       USES_TERMINAL)
 endif()

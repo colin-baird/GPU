@@ -469,11 +469,13 @@ if(_gpt2_generate_ok)
     # must not co-schedule this with the other real gates, both because it would
     # multiply their wall clock and because two of these would not fit in RAM.
     # This is the slowest test in the suite by an order of magnitude, so it
-    # carries the real_long label: the default `check` sweep excludes it
-    # (-LE real_long); run it via the `check-long` target or
-    # `ctest -L real_long` when the deep-KV logits gate is actually needed.
+    # carries the real_long label and sits behind the long_test_guard.sh
+    # opt-in gate: every ctest invocation skips it instantly unless
+    # GPU_RUN_LONG_TESTS=1 is set. Run it via the `check-long` target (which
+    # sets it) when the deep-KV logits gate is actually needed.
     add_test(NAME gpt2_generate_real_long
              COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
+                     bash ${CMAKE_SOURCE_DIR}/tests/common/long_test_guard.sh
                      python3 ${CMAKE_SOURCE_DIR}/tools/gpt2_generate.py
                      --text-file ${CMAKE_SOURCE_DIR}/tests/common/gpt2_long_prompt.txt
                      --prompt-len 200 --steps 100 --verify-logits
