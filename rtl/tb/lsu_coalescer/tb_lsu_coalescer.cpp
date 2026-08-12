@@ -133,10 +133,19 @@
 // THE ELECTION'S AND THE UNIT'S CYCLE COUNTS are pinned as equalities in their
 // own directed scenarios below: meta pop -> first presentation is +3 (four
 // unload beats having already run, then ELECT, then MATCH, then the registered
-// rise — divergence K1); a retired request's successor stands +3 cycles after
-// its outcome while a retried one stands +1 (K3); successive single-group
-// entries from DISTINCT warps are accepted one every 6 cycles (K2), and
-// successive entries from the SAME warp serialize at 12.
+// rise — divergence K1); a retired request's successor stands +1 cycle after
+// its outcome, the same as a retried one, because the shadow election ran its
+// ELECT/MATCH pair under the predecessor's attempt and the outcome edge only
+// promotes it (K3); successive single-group entries from DISTINCT warps are
+// accepted one every 6 cycles (K2), and successive entries from the SAME warp
+// serialize at 12.
+//
+// THE SHADOW'S FALLBACK is what an attempt window shorter than the pair costs:
+// a retire that lands before the pair stands walks the committed ELECT/MATCH
+// pair and its successor stands at +3 instead. The stub's default 2-cycle
+// minimum window is well under `lsu_l1`'s real 4-cycle floor, so the sweeps
+// exercise that path continuously while the directed cases below pin the
+// promoted one.
 #include "catch.hpp"
 
 #include "Vlsu_coalescer.h"
@@ -154,12 +163,34 @@ namespace {
 // ---------------------------------------------------------------------------
 // Geometry, restated from the DUT's shipped defaults rather than read from it:
 // LANES 32, BEAT_LANES 8 (so BEATS 4), WORD_W 32, ADDR_W 32, LINE_BYTES 128
-// (so OFF_W 7 and LINE_ADDR_W 25), NUM_WARPS 8 (WARP_W 3), CLIENT_TAG_W 16.
+// (so OFF_W 7 and LINE_ADDR_W 25), NUM_WARPS 8 (WARP_W 3), ENTRIES 4
+// (ENTRY_W 2), CLIENT_TAG_W 16.
+//
+// THE GATHER FILE IS INDEXED BY ROW = {warp, entry} = warp * ENTRIES + entry:
+// `gb_busy_q` carries one bit per row, the claim names both fields, and the
+// command tag carries `{entry, warp}` in its low five bits (THE TAG
+// CONVENTION). The stub gather file below models the whole row space, because
+// the DUT's start gate reads a warp's ENTRIES-bit slice and its claim takes
+// the LOWEST FREE bit of it.
 // ---------------------------------------------------------------------------
 constexpr uint32_t kLanes = 32;
 constexpr uint32_t kBeatLanes = 8;
 constexpr uint32_t kBeats = 4;
 constexpr uint32_t kNumWarps = 8;
+constexpr uint32_t kEntries = 4;
+constexpr uint32_t kRows = kNumWarps * kEntries;
+
+// The flat row index and the busy-vector bit that names it.
+constexpr uint32_t row_of(uint32_t warp, uint32_t entry) {
+    return warp * kEntries + entry;
+}
+constexpr uint32_t warp_slice(uint32_t warp) {
+    return ((1u << kEntries) - 1u) << (warp * kEntries);
+}
+// The tag `lsu_coalescer` must build for a (warp, entry) claim.
+constexpr uint32_t tag_of(uint32_t warp, uint32_t entry) {
+    return warp | (entry << 3);
+}
 constexpr uint32_t kOffW = 7;
 constexpr uint32_t kLineBytes = 1u << kOffW;
 constexpr uint32_t kLineAddrMask = (1u << (32 - kOffW)) - 1u;
@@ -410,6 +441,10 @@ struct InFlight {
     bool saw_claim = false;
     bool saw_accept = false;
     bool have_pins = false;
+    // The gather entry the DUT chose for this load, latched at its claim: every
+    // one of this entry's command tags must carry the same one.
+    uint32_t entry = 0;
+    bool have_entry = false;
     std::array<uint32_t, kLanes> pin_off{};
     int64_t meta_pop_cycle = -1;
     int64_t claim_cycle = -1;
@@ -436,6 +471,8 @@ public:
     std::string err;
 
     // --- gather-file model ---
+    // One bit per ROW = {warp, entry}; the DUT reads a warp's contiguous
+    // kEntries-bit slice and claims the LOWEST FREE bit of it.
     uint32_t gb_busy = 0;      // the registered busy vector the DUT reads
     uint32_t forced_busy = 0;  // scripted, released by the scenario
     int claims = 0;
@@ -573,7 +610,7 @@ public:
         } else {
             dut.bh_valid_q = 0;
         }
-        dut.gb_busy_q = static_cast<uint8_t>((gb_busy | forced_busy) & 0xFFu);
+        dut.gb_busy_q = gb_busy | forced_busy;
         dut.cmd_done_q = done_q ? 1 : 0;
         dut.cmd_retry_q = retry_q ? 1 : 0;
         dut.cmd_reason_q = static_cast<uint8_t>(retry_q ? 1 : 0);
@@ -825,9 +862,10 @@ public:
                      "— the buffer must be armed before data can arrive");
                 return;
             }
-            if (((dut.gb_busy_q >> f.e.warp) & 1u) != 0u) {
-                fail("a gather claim was pulsed while that warp's buffer was "
-                     "busy (§5.2.1's structural hazard)");
+            const uint32_t slice = warp_slice(f.e.warp);
+            if ((dut.gb_busy_q & slice) == slice) {
+                fail("a gather claim was pulsed while that warp's whole ENTRY "
+                     "SET was busy (§5.2.1's structural hazard)");
                 return;
             }
             if (dut.gcl_warp_q != f.e.warp) {
@@ -836,6 +874,23 @@ public:
                      std::to_string(f.e.warp));
                 return;
             }
+            // §5.2.1's allocation: the LOWEST FREE entry of that warp's set,
+            // and never one already claimed.
+            uint32_t want_entry = 0;
+            while (want_entry < kEntries &&
+                   ((dut.gb_busy_q >> row_of(f.e.warp, want_entry)) & 1u) != 0u) {
+                want_entry++;
+            }
+            if (dut.gcl_entry_q != want_entry) {
+                fail("gcl_entry_q was " + std::to_string(dut.gcl_entry_q) +
+                     ", want the LOWEST FREE entry " +
+                     std::to_string(want_entry) + " of warp " +
+                     std::to_string(f.e.warp) + " (busy vector " +
+                     hex(dut.gb_busy_q) + ")");
+                return;
+            }
+            f.entry = dut.gcl_entry_q;
+            f.have_entry = true;
             if (dut.gcl_dest_q != f.e.dest) {
                 fail("gcl_dest_q was " + std::to_string(dut.gcl_dest_q) +
                      ", want the FILLING slot's " + std::to_string(f.e.dest));
@@ -861,12 +916,27 @@ public:
             }
             InFlight& f = live.front();
             const HeldCmd c = sample_cmd();
-            if (c.tag != (f.e.warp & 0xFFFFu)) {
+            // THE TAG CONVENTION: the WARP field always, and the ENTRY field
+            // once this load's claim has named one. A store's entry field is a
+            // don't-care (it claims nothing), so it is not pinned.
+            if ((c.tag & 0x7u) != f.e.warp) {
                 fail("cmd_tag_q was " + hex(c.tag) + " while the SENIOR entry's "
                      "warp is " + std::to_string(f.e.warp) +
                      " — line requests must issue in FIFO entry order, so a "
                      "parked junior may not present before the senior's final "
                      "retire");
+                return;
+            }
+            if (f.have_entry && c.tag != tag_of(f.e.warp, f.entry)) {
+                fail("cmd_tag_q was " + hex(c.tag) + ", want " +
+                     hex(tag_of(f.e.warp, f.entry)) +
+                     " — every line request of one entry must carry the SAME "
+                     "gather entry its claim announced");
+                return;
+            }
+            if (c.tag >= (1u << 5)) {
+                fail("cmd_tag_q was " + hex(c.tag) +
+                     " — the bits above the warp and entry fields must be zero");
                 return;
             }
             for (uint32_t i = 0; i < kLanes; i++) {
@@ -960,9 +1030,11 @@ public:
                 return;
             }
         }
-        if (!n.is_store && ((dut.gb_busy_q >> n.warp) & 1u) != 0u) {
+        const uint32_t slice = warp_slice(n.warp);
+        if (!n.is_store && (dut.gb_busy_q & slice) == slice) {
             fail("a LOAD began unloading while warp " + std::to_string(n.warp) +
-                 "'s gather buffer was busy (§5.2.1's structural hazard)");
+                 "'s whole gather ENTRY SET was busy (§5.2.1's structural "
+                 "hazard)");
             return;
         }
     }
@@ -974,7 +1046,7 @@ public:
         const bool acc = accepted();
         const HeldCmd sampled = sample_cmd();
         const bool claim = dut.gcl_valid_q != 0;
-        const uint32_t claim_warp = dut.gcl_warp_q;
+        const uint32_t claim_row = row_of(dut.gcl_warp_q, dut.gcl_entry_q);
         // The outcome the cache is publishing on THIS cycle. Its bookkeeping is
         // applied at the end of it, so the scoreboard's view of who owns the
         // cache face matches the DUT's for the whole outcome cycle.
@@ -1059,9 +1131,10 @@ public:
             }
         }
 
-        // The gather file latches a claim on this edge.
+        // The gather file latches a claim on this edge, into the ROW the
+        // claim named.
         if (claim) {
-            gb_busy |= (1u << claim_warp);
+            gb_busy |= (1u << claim_row);
         }
 
         // The L1 stub: accept, then resolve after a randomized window.
@@ -1321,11 +1394,15 @@ TEST_CASE("lsu_coalescer: the meta pop stands its first line request three "
                       "and the registered rise");
 }
 
-TEST_CASE("lsu_coalescer: a retired request's successor stands three cycles "
+TEST_CASE("lsu_coalescer: a retired request's successor stands one cycle "
           "after the outcome", "[rtl][lsu_coal]") {
     Unit u;
     // A fixed attempt window keeps every outcome on a known cycle; the entry
-    // forms four groups, so three retires are each followed by a successor.
+    // forms four groups, so three retires are each followed by a successor. The
+    // window is four cycles — `lsu_l1`'s own floor for a retiring attempt — so
+    // every shadow pair is standing when its outcome lands and every successor
+    // takes the promoted path. A window shorter than that is the fallback's
+    // territory and belongs to the sweeps.
     u.knobs.min_attempt = 4;
     u.knobs.max_attempt = 4;
     const Entry e = grouped_entry(3, false);
@@ -1343,11 +1420,13 @@ TEST_CASE("lsu_coalescer: a retired request's successor stands three cycles "
                                          "means something retried");
     for (size_t k = 1; k < u.valid_rise_cycles.size(); k++) {
         const int64_t d = u.valid_rise_cycles[k] - u.retire_cycles[k - 1];
-        COAL_CHECK(d == 3,
+        COAL_CHECK(d == 1,
                    "request " << k << " stood " << d
                               << " cycles after its predecessor's outcome, "
-                                 "expected 3: the residual commits on the "
-                                 "outcome edge, then ELECT, then MATCH");
+                                 "expected 1: the outcome edge commits the "
+                                 "residual AND promotes the pair the shadow "
+                                 "election already stood, so no election cycle "
+                                 "sits between the two requests");
     }
 }
 
@@ -1436,22 +1515,24 @@ TEST_CASE("lsu_coalescer: no command is accepted twice", "[rtl][lsu_coal]") {
 // ---------------------------------------------------------------------------
 // THE CLAIM GATE (§5.2.1)
 // ---------------------------------------------------------------------------
-TEST_CASE("lsu_coalescer: a load stalls while its warp's gather buffer is busy",
-          "[rtl][lsu_coal]") {
+TEST_CASE("lsu_coalescer: a load stalls while its warp's gather entry set is "
+          "full", "[rtl][lsu_coal]") {
     Unit u;
     const uint32_t warp = 5;
-    u.forced_busy = (1u << warp);
+    // The WHOLE set: at ENTRIES buffers per warp nothing short of a full set
+    // may block a load, and the partial-set case below is what says so.
+    u.forced_busy = warp_slice(warp);
     u.push(coalesced_entry(warp, false));
 
     // Under the forced hazard the entry is not touched at all: §5.2.1's gate is
     // tested on the meta head BEFORE the pull, so the entry stays queued (the
     // sim's claim-before-pop), the unit stays parked in idle, and neither head
-    // is popped for as long as the buffer is busy.
+    // is popped for as long as the set is full.
     for (int i = 0; i < 40; i++) {
         u.step();
         COAL_CHECK(u.err.empty(), "gather-busy stall: " << u.err);
         COAL_CHECK(u.dut.gcl_valid_q == 0,
-                   "a claim was pulsed while the buffer was busy @cycle "
+                   "a claim was pulsed while the entry set was full @cycle "
                        << u.cycle);
         COAL_CHECK(u.dut.cmd_valid_q == 0,
                    "a line request stood while the claim was blocked @cycle "
@@ -1459,7 +1540,7 @@ TEST_CASE("lsu_coalescer: a load stalls while its warp's gather buffer is busy",
         COAL_CHECK(u.dut.mh_pop == 0,
                    "the blocked entry's meta was popped @cycle " << u.cycle
                        << " — a load must hold its FIFO entry while its "
-                          "gather buffer is busy");
+                          "gather entry set is full");
         COAL_CHECK(u.dut.bh_pop == 0,
                    "the blocked entry's beats were popped @cycle " << u.cycle
                        << " — the unload must not start behind the gate");
@@ -1481,11 +1562,28 @@ TEST_CASE("lsu_coalescer: a load stalls while its warp's gather buffer is busy",
     COAL_CHECK(u.claims == 1, "claim count after release was " << u.claims);
 }
 
+TEST_CASE("lsu_coalescer: a load proceeds while its warp's entry set is only "
+          "partly claimed", "[rtl][lsu_coal]") {
+    // The counterpart of the full-set stall: with three of four entries held,
+    // the load must run and must claim the one free entry — a gate that still
+    // read a single busy bit would deadlock here.
+    for (uint32_t free_entry = 0; free_entry < kEntries; free_entry++) {
+        Unit u;
+        const uint32_t warp = 3;
+        u.forced_busy = warp_slice(warp) & ~(1u << row_of(warp, free_entry));
+        u.push(coalesced_entry(warp, false));
+        u.run_until_drained(200, "partial entry set");
+        COAL_CHECK(u.claims == 1,
+                   "the load claimed " << u.claims << " times with entry "
+                                       << free_entry << " free");
+    }
+}
+
 TEST_CASE("lsu_coalescer: a store is never gated by the gather busy vector",
           "[rtl][lsu_coal]") {
     Unit u;
     const uint32_t warp = 6;
-    u.forced_busy = (1u << warp);  // held for the whole scenario
+    u.forced_busy = warp_slice(warp);  // held for the whole scenario
     u.push(coalesced_entry(warp, true));
     u.run_until_drained(200, "store under a busy gather buffer");
     COAL_CHECK(u.claims == 0, "a store claimed a gather buffer");
@@ -2002,15 +2100,16 @@ TEST_CASE("lsu_coalescer: randomized mixed sweep", "[rtl][lsu_coal]") {
 
 TEST_CASE("lsu_coalescer: randomized sweep with the gather hazard live",
           "[rtl][lsu_coal]") {
-    // Buffers are released on a randomized delay after the claim, so the claim
-    // gate genuinely blocks: consecutive entries for the same warp serialize
-    // (§5.2.1's one-buffer-per-warp consequence).
+    // Buffers are released on a randomized delay long enough that a warp's
+    // whole ENTRY SET fills, so the claim gate genuinely blocks: at ENTRIES
+    // buffers per warp it takes ENTRIES outstanding loads of one warp to do it,
+    // which is what this sweep's two-warp entry stream and slow releases build.
     Unit u(0xC0A1BEEFu);
     u.knobs.retry_pct = 15;
     u.knobs.dtake_rand = true;
     std::mt19937 gen(0x51DE5EEDu);
 
-    for (int n = 0; n < 8; n++) {
+    for (int n = 0; n < 16; n++) {
         Entry e = grouped_entry(n % 2u, false);  // only two warps: forced reuse
         for (uint32_t i = 0; i < kLanes; i++) {
             e.data[i] = gen();
@@ -2022,7 +2121,9 @@ TEST_CASE("lsu_coalescer: randomized sweep with the gather hazard live",
     int64_t t = 0;
     const int want = u.pushed_count;
     int blocked_cycles = 0;
-    while (t < 20000 && u.err.empty()) {
+    int full_set_cycles = 0;
+    int multi_entry_cycles = 0;
+    while (t < 40000 && u.err.empty()) {
         const uint32_t before = u.gb_busy;
         while (!release.empty() && release.front().first <= u.cycle) {
             u.gb_busy &= ~(1u << release.front().second);
@@ -2031,12 +2132,24 @@ TEST_CASE("lsu_coalescer: randomized sweep with the gather hazard live",
         if (u.gb_busy != 0 && u.dut.cmd_valid_q == 0) {
             blocked_cycles++;
         }
-        u.step();
-        // A claim just latched: schedule its release a while later.
-        const uint32_t newly = u.gb_busy & ~before;
         for (uint32_t w = 0; w < kNumWarps; w++) {
-            if (((newly >> w) & 1u) != 0u) {
-                release.emplace_back(u.cycle + 20 + (gen() % 30u), w);
+            const uint32_t slice = warp_slice(w);
+            const uint32_t held = u.gb_busy & slice;
+            if (held == slice) {
+                full_set_cycles++;
+            }
+            if (held != 0u && (held & (held - 1u)) != 0u) {
+                multi_entry_cycles++;
+            }
+        }
+        u.step();
+        // A claim just latched: schedule that ROW's release a while later. The
+        // delay outlasts an entry's whole service, which is what lets a warp's
+        // set fill rather than recycling one entry forever.
+        const uint32_t newly = u.gb_busy & ~before;
+        for (uint32_t r = 0; r < kRows; r++) {
+            if (((newly >> r) & 1u) != 0u) {
+                release.emplace_back(u.cycle + 260 + (gen() % 60u), r);
             }
         }
         t++;
@@ -2054,4 +2167,11 @@ TEST_CASE("lsu_coalescer: randomized sweep with the gather hazard live",
     COAL_CHECK(blocked_cycles > 20,
                "the gather hazard never actually blocked: " << blocked_cycles
                                                             << " cycles");
+    COAL_CHECK(multi_entry_cycles > 100,
+               "no warp ever held two gather ENTRIES at once, so the geometry "
+               "this sweep exists to exercise went untouched: "
+                   << multi_entry_cycles);
+    COAL_CHECK(full_set_cycles > 0,
+               "no warp's entry set ever filled, so the start gate's set-full "
+               "term was never the thing that blocked: " << full_set_cycles);
 }

@@ -56,6 +56,18 @@
 // unchanged while `cmd_stall` is asserted, and a command answered with
 // `cmd_done_q && cmd_retry_q` is RE-PRESENTED, because the cache is a
 // memoryless consumer and producer-side retry lives in the coalescer.
+//
+// THE MIXED SWEEP'S SEED IS OVERRIDABLE, AND THAT IS A FEATURE OF THE HARNESS.
+// Scenario (h) draws its command stream from one `std::mt19937`, seeded by
+// default with the constant the registered CTest gates run at — so `ctest` is
+// byte-for-byte reproducible and nothing about it depends on the environment.
+// Setting `L1_CLUSTER_SWEEP_SEED` (decimal or `0x`-prefixed) replaces that seed,
+// which turns the one shipped stream into a family of them. A single stream is
+// one sample of the ordering, arbitration and eviction interleavings this pool
+// can produce; an ordering defect that the shipped stream happens to miss shows
+// up in a handful of cycles of a different one, so a many-seed sweep is the
+// cheapest evidence available at this rung that a §5.3/§5.4 fix generalizes.
+// The seed actually used is printed at the head of the scenario.
 #include "catch.hpp"
 
 #include "Vl1_cluster.h"
@@ -66,6 +78,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <iostream>
@@ -125,6 +138,22 @@ uint64_t g_checks = 0;
         INFO(msg);                                      \
         REQUIRE(l1_ok_);                                \
     } while (0)
+
+// The mixed sweep's command-stream seed. `dflt` is what the registered gates
+// run at; `L1_CLUSTER_SWEEP_SEED` replaces it for a multi-seed sweep. A value
+// that does not parse is a hard failure rather than a silent fall-back, because
+// a sweep that quietly ran the default seed twenty times would look green.
+uint32_t sweep_seed(uint32_t dflt) {
+    const char* env = std::getenv("L1_CLUSTER_SWEEP_SEED");
+    if (env == nullptr || *env == '\0') return dflt;
+    std::string text(env);
+    size_t used = 0;
+    const unsigned long value = std::stoul(text, &used, 0);
+    L1_CHECK(used == text.size() && value <= 0xFFFF'FFFFul,
+             "L1_CLUSTER_SWEEP_SEED=\"" << text
+             << "\" is not a 32-bit integer");
+    return static_cast<uint32_t>(value);
+}
 
 uint32_t seed_byte(uint32_t addr) {
     uint32_t x = addr * 0x9E37'79B1u;
@@ -1310,7 +1339,10 @@ TEST_CASE("L1Cluster: a mixed sweep over conflicting sets stays byte-exact",
                  && (pool[1] & kSetMask) == (pool[2] & kSetMask),
              "the pool's first three lines do not alias one set");
 
-    std::mt19937 rng(0x5EED'0F1Cu);
+    const uint32_t seed = sweep_seed(0x5EED'0F1Cu);
+    std::cout << "[tb_l1_cluster] mixed sweep seed: " << seed
+              << " (override with L1_CLUSTER_SWEEP_SEED)" << std::endl;
+    std::mt19937 rng(seed);
     constexpr int kCommands = 90;
     for (int i = 0; i < kCommands; i++) {
         const uint32_t line = pool[rng() % kPoolSize];

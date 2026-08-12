@@ -1,8 +1,8 @@
-// lsu_gather_file — the per-warp LOAD GATHER BUFFER FILE (spec §5.2.1): the
-// one and only assembly point for load data on its way to the register file.
-// One buffer per resident warp; each buffer collects the per-lane values of a
-// single in-flight load as the L1 extracts them, one cache line at a time, and
-// emits ONE writeback packet when the load's active lanes are all present.
+// lsu_gather_file — the LOAD GATHER BUFFER FILE (spec §5.2.1): the one and
+// only assembly point for load data on its way to the register file. Each
+// resident warp owns ENTRIES buffers; each buffer collects the per-lane values
+// of a single in-flight load as the L1 extracts them, one cache line at a time,
+// and emits ONE writeback packet when the load's active lanes are all present.
 //
 // Sim mirror: `LoadGatherBufferFile` (sim/include/gpu_sim/timing/
 // load_gather_buffer.h). The architectural state is the same set of fields
@@ -10,20 +10,44 @@
 // timing model are named under DIVERGENCES below.
 //
 // ---------------------------------------------------------------------
+// A BUFFER IS A (WARP, ENTRY) PAIR, AND THE ENTRY IS THE ONLY ROUTING KEY
+//
+// §5.2.1 gives a warp ENTRIES buffers, so every structure below — the values
+// RAM's rows, the control flops, the busy vector, the completion bits and the
+// round-robin pick — is indexed by the FLAT ROW
+//
+//     row = {warp, entry} = warp * ENTRIES + entry,   ROW_W = WARP_W + ENTRY_W
+//
+// and nothing anywhere in this unit disambiguates by `dest_reg`. The timing
+// model's variant routes a fill by (warp, dest_reg), which is unique only
+// because the scoreboard's WAW gate forbids two in-flight writes to one
+// register; hardware does not need that argument, because the entry index rides
+// the tag (THE TAG CONVENTION below) and names the row outright. Per-warp
+// write-after-write safety stays where §8 and §4.3 put it — the scoreboard's
+// pending-write gate, and later the issue stage's per-warp LSU-outstanding
+// gate — and is no part of this unit's routing.
+//
+// ---------------------------------------------------------------------
 // THE VALUES LIVE IN BLOCK RAM, THE VALID BITS IN FLOPS
 //
-// §5.2.1's `values` field is 32 lanes x 32 bits per warp — 8,192 bits at the
-// shipped eight-warp geometry. As flops that is most of an ALM budget row
-// spent on a structure that is written at most once per cycle and read at most
-// once per load, which is the wrong side of the ledger: the tree's binding
+// §5.2.1's `values` field is 32 lanes x 32 bits per buffer — 32,768 bits at the
+// shipped eight-warp, four-entry geometry. As flops that is several ALM budget
+// rows spent on a structure that is written at most once per cycle and read at
+// most once per load, which is the wrong side of the ledger: the tree's binding
 // constraint is ALM, not M10K. So the values are ONE `prim_ram_sdp_be`
-// instance — NUM_WARPS rows of LANES*WORD_W bits, row = warp — and the write
-// port's PER-BYTE ENABLES are what make a partial extraction possible without
-// a read-modify-write. Byte enables push the merge into the M10K's own write
-// path (contract rule 2 — the wrapper is the only legal home for the storage).
+// instance — NUM_WARPS*ENTRIES rows of LANES*WORD_W bits, row = {warp, entry} —
+// and the write port's PER-BYTE ENABLES are what make a partial extraction
+// possible without a read-modify-write. Byte enables push the merge into the
+// M10K's own write path (contract rule 2 — the wrapper is the only legal home
+// for the storage). THE DEPTH IS EXPECTED TO BE FREE: the byte-enabled packing
+// rule prices WIDTH, not depth (a x32 byte-enabled slice is one block whatever
+// the row count up to 256), so 32 rows are expected to cost the same 32 blocks
+// 8 rows did — an expectation the L4 fit owns, recorded as such in
+// `fpga_resource_budget.md`.
 //
 // The CONTROL state stays in flops, because it is narrow and read every cycle:
-// `busy`, `dest_reg`, `expected_mask`, `slot_valid`.
+// `busy`, `dest_reg`, `expected_mask`, `slot_valid` — now ENTRIES copies per
+// warp.
 //
 // ---------------------------------------------------------------------
 // THE FILL ARRIVES AS TWO FACES: BEATS OF DATA, ONE PULSE OF CONTROL
@@ -38,7 +62,8 @@
 //   - `wbb_*` — THE DATA FACE, one record per beat, REGISTERED forward and
 //     GUARANTEED-ACCEPT. Each beat is one RAM write: `wbb_valid_q` is the write
 //     enable (already qualified as a GATHER at its source, so no scatter or
-//     fill beat can reach the port), `wbb_tag_q` names the row, `wbb_data_q`
+//     fill beat can reach the port), `wbb_tag_q` names the row (warp AND
+//     entry), `wbb_data_q`
 //     replicates across the row and `wbb_srv_q` placed at `wbb_ph_oh_q`'s
 //     quarter selects which lanes of it land. The replicate-and-enable shape is
 //     the same one the L1's own line write port uses; what it buys here is a
@@ -72,26 +97,48 @@
 // compare. The containment the equivalence rests on is a producer obligation,
 // asserted in the testbench rather than gated here.
 //
-// The equality is evaluated ON THE FILL, for the ONE warp the fill targets —
-// `(slot_valid[w] | wb_mask) == expected[w]`, which is what `slot_valid[w]`
-// becomes at that same edge — and its answer is kept in a per-warp
-// `complete_q` bit. A bank of NUM_WARPS comparators re-deciding the same fact
-// every cycle would put LANES bits of equality in front of the selection
-// network, which is where P26's round-1 fit failed.
+// The equality is evaluated ON THE FILL, for the ONE row the fill targets —
+// `(slot_valid[r] | wb_mask) == expected[r]`, which is what `slot_valid[r]`
+// becomes at that same edge — and its answer is kept in a per-row
+// `complete_q` bit. A bank of comparators re-deciding the same fact every
+// cycle would put LANES bits of equality in front of the selection network,
+// which is where P26's round-1 fit failed.
+//
+// THE FILL'S ROW IS SELECTED BY DECODED ENABLES, NOT BY A MUX. The obvious way
+// to write that one equality is to mux `slot_valid_q` and `expected_q` down to
+// the fill's row first and compare once — which at NUM_WARPS rows was an 8:1 in
+// front of a 32-bit compare and at NUM_WARPS*ENTRIES rows is a 32:1 in front of
+// it: three added levels of select ahead of the three the equality already
+// costs, on the `complete_q` capture family P27 already measures at zero
+// margin. So the shape is inverted: EVERY ROW computes `slot_valid_q[r] |
+// wb_mask_q` and its own equality against `expected_q[r]` unconditionally, and
+// the fill's decoded one-hot is only the CAPTURE ENABLE on `complete_q[r]` —
+// the same decode `slot_valid_q`'s own per-row update already uses. The cone is
+// then flop -> OR -> equality -> flop with no select in it at all, at the cost
+// of a comparator per row instead of one, and — the point of choosing this over
+// registering the fill select — IT ADDS NO CYCLE, so the completion ->
+// writeback schedule below is unchanged at +3.
 //
 // ---------------------------------------------------------------------
 // THE TAG CONVENTION (§5.2's "tags each with the claiming warp's
 // gather-buffer ID")
 //
-// A fill's target buffer is decoded from the LOW `WARP_W` BITS of the L1's
-// opaque client tag. The L1 never interprets the tag — it echoes on the
-// writeback whatever the coalescer presented on the command — so the
-// convention is owned jointly by `lsu_coalescer` (which builds the tag) and
-// this unit (which decodes it); a change to one is a change to both. The bits
-// above `WARP_W` are not this unit's and are ignored. BOTH faces carry the
-// tag and both decode it the same way: the beats need it because they write
-// the row, and they run AHEAD of the control pulse that would otherwise be the
-// only place a row index appeared.
+// The L1's opaque client tag carries the buffer's identity in its low bits:
+//
+//     tag[WARP_W-1:0]          the claiming WARP
+//     tag[WARP_W +: ENTRY_W]   the claimed ENTRY within that warp
+//     tag[CLIENT_TAG_W-1 : WARP_W+ENTRY_W]   not this unit's; ignored
+//
+// and the row it names is `{warp, entry}`. The L1 never interprets the tag — it
+// echoes on the writeback whatever the coalescer presented on the command — so
+// the convention is owned jointly by `lsu_coalescer` (which builds the tag) and
+// this unit (which decodes it); a change to one is a change to both, and the
+// same three lines appear in that unit's header. THE CACHE STAYS OPAQUE: adding
+// the entry field cost the L1 and its MSHR file nothing, because the tag
+// already rides the request's meta from client face to writeback. BOTH faces
+// carry the tag and both decode it the same way: the beats need it because they
+// write the row, and they run AHEAD of the control pulse that would otherwise
+// be the only place a row index appeared.
 //
 // ---------------------------------------------------------------------
 // READ-DURING-WRITE: WHY THE UNDEFINED CORNER IS UNREACHABLE
@@ -113,7 +160,9 @@
 //     complete buffer — which now reads as "no beat of any further run", since
 //     a further run's beats are inseparable from the control pulse that would
 //     violate the contract outright. The L1's own port makes the two runs
-//     disjoint in time besides: it carries one operation at a time.
+//     disjoint in time besides: it carries one operation at a time. A warp's
+//     OTHER entries are other ROWS, so their fills are mixed-address traffic
+//     like any other warp's.
 //   - THE HELD PRESENTATION IS IMMUNE. `wbr_data_q` IS the wrapper's output
 //     register, which moves only on an accepted read (`ren` low holds it), so
 //     beats landing in other rows while a request waits cannot disturb it.
@@ -127,25 +176,36 @@
 //
 // Several buffers can be complete at once and there is one RAM read port and
 // one writeback face, so completions are serialized. The pick is ROUND-ROBIN
-// from a pointer that advances ONLY on a real writeback's accept, to
-// `winner + 1` — the fairness rule of §5.2.1's release. It occupies A CYCLE OF
-// ITS OWN: the winner is registered before the read address and the winner's
-// metadata mux read it (see divergence 1).
+// OVER THE FLAT (WARP, ENTRY) SPACE from a pointer that advances ONLY on a real
+// writeback's accept, to `winner + 1` — the fairness rule of §5.2.1's release,
+// which names rows and not warps, so a warp with several completions queued
+// takes its turns interleaved with everyone else's rather than in a block. It
+// occupies A CYCLE OF ITS OWN: the winner is registered before the read address
+// and the winner's metadata mux read it (see divergence 1).
 //
 // The pick is written as a FLAT MASKED-PRIORITY select: thin the candidates to
-// the warps at or after the pointer and take the lowest set bit, or, if that
+// the rows at or after the pointer and take the lowest set bit, or, if that
 // set is empty, take the lowest set bit of the whole vector. Two thinned-then-
-// OR ranks over eight bits, no adder and no barrel shift. The rotate/isolate/
-// rotate idiom it replaces cost 7.295 ns for the same eight bits (P26 round 2);
-// the section at the pick itself carries the measurement.
+// OR ranks over ROWS bits, no adder and no barrel shift. The rotate/isolate/
+// rotate idiom it replaces cost 7.295 ns for eight bits (P26 round 2); the
+// section at the pick itself carries the measurement.
+//
+// WIDENING THE VECTOR CHANGED THE STRUCTURE NOWHERE. At 32 candidates the flat
+// form is bit-for-bit the shape `lsu_coalescer` runs as its 32-lane leader
+// encode — a constant-operand shift for the pointer decode, one AND, and a
+// prefix-zero rank — so the depth it adds over eight bits is the prefix
+// reduction's, one LUT rank, and the metadata mux behind it STILL RUNS IN THE
+// FOLLOWING CYCLE against a settled registered winner. Collapsing the two into
+// one cycle is what P26 round 1 measured at 11.06 ns and is not reachable at
+// any candidate count.
 //
 // A completed buffer whose `dest_reg` is `x0` writes no register (§8), so
 // §5.2.1 DROPS it the cycle it completes: released without ever presenting,
 // consuming no writeback-port cycle, and — the clause that makes the rule
 // load-bearing rather than cosmetic — WITHOUT ADVANCING THE POINTER. An `x0`
 // load never competed for the port, so it must not reorder the loads that do.
-// The drop is therefore a pure per-warp flop reset: it touches no shared
-// resource, needs no RAM read, and can fire on any number of warps in the same
+// The drop is therefore a pure per-ROW flop reset: it touches no shared
+// resource, needs no RAM read, and can fire on any number of rows in the same
 // cycle, including the cycle another buffer's writeback is accepted.
 //
 // ---------------------------------------------------------------------
@@ -176,8 +236,18 @@
 //   2. THE CLAIM IS NOT FORWARDED COMBINATIONALLY. `gb_busy_q` is a flop
 //      output, so a claim is visible to the coalescer the cycle AFTER it is
 //      taken; the sim forwards it within the tick. The producer contract
-//      ("a claim never targets a busy warp") is what makes the difference
-//      unobservable: the coalescer issues one claim and then waits.
+//      ("a claim never targets a busy (warp, entry)") is what makes the
+//      difference unobservable: the coalescer issues one claim and then waits.
+//
+//   WHAT IS NOT A DIVERGENCE: WRITEBACKS ACROSS ONE WARP'S ENTRIES MAY COMPLETE
+//   OUT OF ORDER. §5.2.1 retains ordering WITHIN an entry — every fill of a
+//   buffer lands before its writeback — and imposes none ACROSS a warp's
+//   entries: a warp's second load can retire before its first if the first
+//   missed and the second hit. That is architecturally sound because the
+//   scoreboard's WAW gate makes concurrent entries of one warp name distinct
+//   destination registers, so two writebacks can never race for the same
+//   register file target. The round-robin pick over the flat row space is the
+//   mechanism, and it is the spec's rule rather than this unit's choice.
 //
 // ---------------------------------------------------------------------
 // THE WRITEBACK FACE IS PROVISIONAL
@@ -194,11 +264,15 @@
 // ---------------------------------------------------------------------
 // CHANNEL CONTRACTS (timing_discipline.md classification in the port list)
 //
-//   - gcl_*_q: REGISTERED forward from the coalescer, GUARANTEED-ACCEPT. There
-//     is no backward wire and none is needed: the coalescer's own gate is
+//   - gcl_*_q: REGISTERED forward from the coalescer, GUARANTEED-ACCEPT,
+//     carrying the ENTRY the coalescer chose as well as the warp. There is no
+//     backward wire and none is needed: the coalescer's own gate is
 //     `gb_busy_q`, read a cycle earlier.
 //   - gb_busy_q: REGISTERED forward (the structural-hazard gate §5.2.1 makes
-//     the coalescer stall on).
+//     the coalescer stall on), one bit PER ROW, packed `{warp, entry}` — bit
+//     `w*ENTRIES + e`. The coalescer reads a warp's whole ENTRIES-bit slice:
+//     the gate is "the set is full", and the free entry it claims is the lowest
+//     clear bit of that slice.
 //   - wb_*_q: REGISTERED forward from `l1_cluster`, GUARANTEED-ACCEPT. The
 //     extraction's completion pulse; the cache has already committed the line.
 //   - wbb_*_q: REGISTERED forward from `l1_cluster`, GUARANTEED-ACCEPT. The
@@ -210,16 +284,16 @@
 //     this unit). ILLEGAL while `!wbr_valid_q`.
 //
 // INPUT CONTRACTS (unguarded — the producer owns them)
-//   - At most one claim per cycle, and never to a warp whose `gb_busy_q` bit
-//     is set.
+//   - At most one claim per cycle, and never to a (warp, entry) whose
+//     `gb_busy_q` bit is set.
 //   - `gcl_mask_q` is NON-EMPTY. `lsu_coalescer` completes a fully inactive
 //     load at the unload with no claim (§5.2's residual seed), so a claim
 //     always expects at least one fill. A zero mask would complete the buffer
 //     at claim and present a zero-mask writeback — a shape nothing downstream
 //     defines, kept unreachable by contract rather than guarded.
-//   - A fill targets a busy warp's claimed load; its mask is a SUBSET of that
-//     load's `expected_mask`; no lane is filled twice; and no fill arrives for
-//     a buffer that is already complete.
+//   - A fill targets a busy (warp, entry)'s claimed load; its mask is a SUBSET
+//     of that load's `expected_mask`; no lane is filled twice; and no fill
+//     arrives for a buffer that is already complete.
 //   - A fill's BEATS carry the same tag as its control pulse, run at most one
 //     per cycle, end on the pulse's own cycle with `wbb_last_q` set, and
 //     between them serve exactly the lanes of `wb_mask_q` — each once. Beats of
@@ -234,10 +308,15 @@ module lsu_gather_file #(
     // the L1's lane<->line datapath. Must divide LANES; LANES / BEAT_LANES is
     // the phase count the beat face's one-hot names.
     parameter int unsigned BEAT_LANES   = 8,
-    // Resident warps = buffers (§5.2.1: one per warp slot). Power of two.
+    // Resident warps (§5.2.1). Power of two.
     parameter int unsigned NUM_WARPS    = lsu_pkg::NUM_WARPS,
     parameter int unsigned WARP_W       = lsu_pkg::WARP_W,
-    // The L1's opaque client tag; its low WARP_W bits name the buffer.
+    // Gather buffers PER RESIDENT WARP (§5.2.1). Power of two, at least two —
+    // a one-entry file has no entry field for the tag to carry, which is a
+    // different unit rather than a corner of this one.
+    parameter int unsigned ENTRIES      = 4,
+    // The L1's opaque client tag; its low WARP_W + ENTRY_W bits name the
+    // buffer (THE TAG CONVENTION).
     parameter int unsigned CLIENT_TAG_W = 16
 ) (
     input  logic                    clk,
@@ -245,17 +324,21 @@ module lsu_gather_file #(
 
     // -----------------------------------------------------------------
     // Claim face — the coalescer claiming a buffer for a load (§5.2.1
-    // *Allocation*). REGISTERED forward; a one-cycle pulse.
+    // *Allocation*). REGISTERED forward; a one-cycle pulse. The claim names
+    // the ROW: the warp AND the entry the coalescer picked out of that warp's
+    // free set.
     // -----------------------------------------------------------------
-    input  logic                    gcl_valid_q,
-    input  logic [WARP_W-1:0]       gcl_warp_q,
-    input  logic [4:0]              gcl_dest_q,
+    input  logic                        gcl_valid_q,
+    input  logic [WARP_W-1:0]           gcl_warp_q,
+    input  logic [$clog2(ENTRIES)-1:0]  gcl_entry_q,
+    input  logic [4:0]                  gcl_dest_q,
     // The load's active mask (§2.6), latched as expected_mask and never
     // re-sampled.
-    input  logic [LANES-1:0]        gcl_mask_q,
+    input  logic [LANES-1:0]            gcl_mask_q,
 
-    // The coalescer's structural-hazard gate (REGISTERED forward).
-    output logic [NUM_WARPS-1:0]    gb_busy_q,
+    // The coalescer's structural-hazard gate (REGISTERED forward), one bit per
+    // row, packed {warp, entry} — bit `w*ENTRIES + e`.
+    output logic [NUM_WARPS*ENTRIES-1:0] gb_busy_q,
 
     // -----------------------------------------------------------------
     // Fill face, CONTROL half — the L1's line-extraction completion (§5.2.1
@@ -308,32 +391,43 @@ module lsu_gather_file #(
     // across the row, and how many placements its one-hot chooses between.
     localparam int unsigned BEATS      = LANES / BEAT_LANES;
 
+    // The flat buffer space: row = {warp, entry}, so a warp's entries occupy
+    // one contiguous ENTRIES-bit slice of every per-row vector.
+    localparam int unsigned ENTRY_W = $clog2(ENTRIES);
+    localparam int unsigned ROWS    = NUM_WARPS * ENTRIES;
+    localparam int unsigned ROW_W   = WARP_W + ENTRY_W;
+
     // Increment constants, written as replication-concat literals so no
     // integer-width comparison or apostrophe cast appears (both are outside
     // the frontend-intersection subset — rtl_coding_standard.md).
-    localparam logic [NUM_WARPS-1:0] ONE_OH  = {{(NUM_WARPS-1){1'b0}}, 1'b1};
-    localparam logic [NUM_WARPS-1:0] ALL_OH  = {NUM_WARPS{1'b1}};
-    localparam logic [WARP_W-1:0]    ONE_PTR = {{(WARP_W-1){1'b0}}, 1'b1};
+    localparam logic [ROWS-1:0]   ONE_OH  = {{(ROWS-1){1'b0}}, 1'b1};
+    localparam logic [ROWS-1:0]   ALL_OH  = {ROWS{1'b1}};
+    localparam logic [ROW_W-1:0]  ONE_PTR = {{(ROW_W-1){1'b0}}, 1'b1};
 
     // Elaboration guards, in the house static-assert idiom (an instance of a
     // module that does not exist, so a violation fails elaboration under the
     // assertion's NAME and costs nothing when it holds).
     localparam int BAD_WARP_COUNT = (((1 << WARP_W) != NUM_WARPS)
                                      || (NUM_WARPS < 2)) ? 1 : 0;
+    localparam int BAD_ENTRY_COUNT = (((1 << ENTRY_W) != ENTRIES)
+                                      || (ENTRIES < 2)) ? 1 : 0;
     localparam int BAD_WORD_WIDTH = ((WORD_W % 8 != 0)
                                      || (RAM_W % 8 != 0)) ? 1 : 0;
-    localparam int BAD_TAG_WIDTH  = (CLIENT_TAG_W < WARP_W) ? 1 : 0;
+    localparam int BAD_TAG_WIDTH  = (CLIENT_TAG_W < ROW_W) ? 1 : 0;
     localparam int BAD_BEAT_SPLIT = ((BEAT_LANES == 0)
                                      || ((LANES % BEAT_LANES) != 0)) ? 1 : 0;
     generate
     if (BAD_WARP_COUNT != 0) begin : g_warp_count_guard
         lsu_gather_file_warp_count_must_be_a_power_of_two_of_at_least_two u_static_assert ();
     end
+    if (BAD_ENTRY_COUNT != 0) begin : g_entry_count_guard
+        lsu_gather_file_entries_must_be_a_power_of_two_of_at_least_two u_static_assert ();
+    end
     if (BAD_WORD_WIDTH != 0) begin : g_word_width_guard
         lsu_gather_file_value_width_must_be_a_whole_number_of_bytes u_static_assert ();
     end
     if (BAD_TAG_WIDTH != 0) begin : g_tag_width_guard
-        lsu_gather_file_client_tag_must_carry_the_warp_index u_static_assert ();
+        lsu_gather_file_client_tag_must_carry_the_warp_and_entry_index u_static_assert ();
     end
     if (BAD_BEAT_SPLIT != 0) begin : g_beat_split_guard
         lsu_gather_file_beat_lanes_must_divide_lanes u_static_assert ();
@@ -341,11 +435,12 @@ module lsu_gather_file #(
     endgenerate
 
     // ---- per-buffer control state (§5.2.1's structure table) ---------------
-    // `values` is not here — it is the RAM below. `filled_count` is not here
-    // either: completion is mask equality (see the header).
-    logic [4:0]       dest_q       [NUM_WARPS];
-    logic [LANES-1:0] expected_q   [NUM_WARPS];
-    logic [LANES-1:0] slot_valid_q [NUM_WARPS];
+    // One set per ROW = {warp, entry}. `values` is not here — it is the RAM
+    // below. `filled_count` is not here either: completion is mask equality
+    // (see the header).
+    logic [4:0]       dest_q       [ROWS];
+    logic [LANES-1:0] expected_q   [ROWS];
+    logic [LANES-1:0] slot_valid_q [ROWS];
 
     // ---- the presentation sequencer ----------------------------------------
     // GB_IDLE   nothing presenting; a completion may be picked.
@@ -359,59 +454,59 @@ module lsu_gather_file #(
         GB_PRESENT = 2'd3
     } gb_state_e;
 
-    gb_state_e         state_q;
-    gb_state_e         state_d;
-    logic [WARP_W-1:0] rr_ptr_q;
-    logic              pick_go;
-    logic              rd_go;
-    logic              accept_fire;
+    gb_state_e        state_q;
+    gb_state_e        state_d;
+    // The pick register: the winning ROW. `wbr_warp_q` is its warp half.
+    logic [ROW_W-1:0] wbr_row_q;
+    logic [ROW_W-1:0] rr_ptr_q;
+    logic             pick_go;
+    logic             rd_go;
+    logic             accept_fire;
 
     // ---- completion, and the two dispositions §5.2.1 gives it ---------------
-    // `complete_q` is a REGISTERED per-warp bit, written at the FILL that
+    // `complete_q` is a REGISTERED per-row bit, written at the FILL that
     // finishes the buffer rather than re-derived every cycle from a bank of
     // comparators. The two are the same fact on the same cycle — a fill's
     // `slot_valid_q | wb_mask_q` is exactly what `slot_valid_q` becomes — but
-    // the registered form takes NUM_WARPS x LANES bits of comparison out of the
-    // selection cone and replaces it with ONE LANES-bit equality on the fill
-    // path (P26 round 1 measured the parallel form at -5.022, `expected_q ->
-    // wbr_mask_q`, with the compare bank at its head).
+    // the registered form takes the comparison out of the SELECTION cone
+    // entirely (P26 round 1 measured the parallel form at -5.022, `expected_q
+    // -> wbr_mask_q`, with the compare bank at its head).
     //
     // No `gb_busy_q` qualification is needed or wanted: the bit is set only by
     // a fill (which by contract targets a busy, claimed, incomplete buffer) and
     // cleared by reset, by the claim that re-arms the buffer, and by the
-    // release or drop that frees it — so `complete_q[w]` implies `gb_busy_q[w]`
+    // release or drop that frees it — so `complete_q[r]` implies `gb_busy_q[r]`
     // by construction.
-    logic [NUM_WARPS-1:0] complete_q;
-    logic [NUM_WARPS-1:0] cand;      // completed, real destination: presents
-    logic [NUM_WARPS-1:0] drop_oh;   // completed, x0 destination: released
+    logic [ROWS-1:0] complete_q;
+    logic [ROWS-1:0] cand;      // completed, real destination: presents
+    logic [ROWS-1:0] drop_oh;   // completed, x0 destination: released
 
     always_comb begin
         cand    = '0;
         drop_oh = '0;
-        for (int unsigned w = 0; w < NUM_WARPS; w++) begin
-            cand[w]    = complete_q[w] && (dest_q[w] != 5'd0);
-            drop_oh[w] = complete_q[w] && (dest_q[w] == 5'd0);
+        for (int unsigned r = 0; r < ROWS; r++) begin
+            cand[r]    = complete_q[r] && (dest_q[r] != 5'd0);
+            drop_oh[r] = complete_q[r] && (dest_q[r] == 5'd0);
         end
     end
 
-    // The fill's own completion test: the target row's slot bits and expected
-    // mask, selected by the fill's warp, against the mask arriving with it.
-    logic [WARP_W-1:0] fill_warp;
-    logic [LANES-1:0]  fill_slot;
-    logic [LANES-1:0]  fill_expected;
-    logic              fill_completes;
-
-    assign fill_slot      = slot_valid_q[fill_warp];
-    assign fill_expected  = expected_q[fill_warp];
-    assign fill_completes = ((fill_slot | wb_mask_q) == fill_expected);
+    // The fill's completion test, PER ROW rather than behind a select of the
+    // fill's row (see THE FILL'S ROW IS SELECTED BY DECODED ENABLES): every row
+    // computes what its slot bits would become and whether that completes it,
+    // and the fill's decoded one-hot below is the capture enable. A ROWS:1 mux
+    // in front of the equality is what this replaces.
+    logic [ROW_W-1:0] fill_row;
+    logic [LANES-1:0] row_filled    [ROWS];
+    logic [ROWS-1:0]  row_completes;
 
     // ---- the round-robin pick ----------------------------------------------
     // A FLAT MASKED-PRIORITY SELECT, in two thinned-then-OR ranks. Thin the
-    // candidate vector to the warps at or after the pointer (`above`), take its
+    // candidate vector to the rows at or after the pointer (`above`), take its
     // lowest set bit; if there is none, the scan wrapped, so take the lowest
     // set bit of the unthinned vector instead. That is exactly the round-robin
-    // order §5.2.1 asks for — scan rr_ptr..NUM_WARPS-1, then 0..rr_ptr-1 — and
-    // every term in it is an 8-bit function of flops.
+    // order §5.2.1 asks for over the FLAT (warp, entry) space — scan
+    // rr_ptr..ROWS-1, then 0..rr_ptr-1 — and every term in it is a ROWS-bit
+    // function of flops.
     //
     // THE ROTATE/ISOLATE/ROTATE IDIOM IT REPLACES was measured and rejected.
     // `{cand, cand} >> rr_ptr_q` -> `x & (~x + 1)` -> `{oh, oh} << rr_ptr_q`
@@ -420,22 +515,26 @@ module lsu_gather_file #(
     // across four columns, because the three stages have nothing in common to
     // place together. The flat form has no adder and no data shift at all — the
     // one shift left is `ALL_OH << rr_ptr_q`, a CONSTANT operand, which is a
-    // pointer decoder rather than a shifter: one LUT rank of WARP_W inputs.
+    // pointer decoder rather than a shifter: one LUT rank of ROW_W inputs.
+    // Widening it from NUM_WARPS to ROWS candidates leaves that structure
+    // untouched — it is the same shape `lsu_coalescer`'s 32-lane leader encode
+    // runs — and adds one LUT rank to the prefix-zero reduction.
     //
     // THE PICK IS STILL ITS OWN CYCLE, for the reason it always was: putting
     // the winner's metadata mux behind any selection network in the same cycle
     // does not close 150 MHz (P26 round 1: the pick and the mux together are
-    // ~8.4 ns of an 11.06 ns path). GB_PICK registers the winner into
-    // `wbr_warp_q` — both the RAM's read address and the index the metadata mux
-    // reads — and the mux runs the cycle after, against a settled index.
-    logic [NUM_WARPS-1:0] at_or_above;   // warps at or after the pointer
-    logic [NUM_WARPS-1:0] above;         // candidates among them
-    logic [NUM_WARPS-1:0] above_oh;      // lowest set bit of `above`
-    logic [NUM_WARPS-1:0] wrap_oh;       // lowest set bit of `cand`
-    logic                 any_above;
-    logic [NUM_WARPS-1:0] pick_oh;
-    logic [WARP_W-1:0]    pick_warp;
-    logic                 pick_valid;
+    // ~8.4 ns of an 11.06 ns path), and the mux is a ROWS:1 now. GB_PICK
+    // registers the winner into `wbr_row_q` — both the RAM's read address and
+    // the index the metadata mux reads — and the mux runs the cycle after,
+    // against a settled index.
+    logic [ROWS-1:0]  at_or_above;   // rows at or after the pointer
+    logic [ROWS-1:0]  above;         // candidates among them
+    logic [ROWS-1:0]  above_oh;      // lowest set bit of `above`
+    logic [ROWS-1:0]  wrap_oh;       // lowest set bit of `cand`
+    logic             any_above;
+    logic [ROWS-1:0]  pick_oh;
+    logic [ROW_W-1:0] pick_row;
+    logic             pick_valid;
 
     // Bit k is set for k >= rr_ptr_q. Shifting a constant all-ones vector is
     // the pointer decode written in the file's established `ONE_OH << idx`
@@ -451,7 +550,7 @@ module lsu_gather_file #(
     genvar gk;
 
     generate
-    for (gk = 0; gk < NUM_WARPS; gk++) begin : g_pick
+    for (gk = 0; gk < ROWS; gk++) begin : g_pick
         if (gk == 0) begin : g_first
             assign above_oh[gk] = above[0];
             assign wrap_oh[gk]  = cand[0];
@@ -459,6 +558,10 @@ module lsu_gather_file #(
             assign above_oh[gk] = above[gk] && (above[gk-1:0] == '0);
             assign wrap_oh[gk]  = cand[gk]  && (cand[gk-1:0]  == '0);
         end
+        // The fill's per-row completion test (see the header): unconditional,
+        // selected by nothing, captured only under the fill's decoded enable.
+        assign row_filled[gk]    = slot_valid_q[gk] | wb_mask_q;
+        assign row_completes[gk] = (row_filled[gk] == expected_q[gk]);
     end
     endgenerate
 
@@ -471,11 +574,11 @@ module lsu_gather_file #(
     // position whose ordinal has that bit set. The ordinal test folds at
     // elaboration, so no width-mixed comparison appears.
     always_comb begin
-        pick_warp = '0;
-        for (int unsigned b = 0; b < WARP_W; b++) begin
-            for (int unsigned k = 0; k < NUM_WARPS; k++) begin
+        pick_row = '0;
+        for (int unsigned b = 0; b < ROW_W; b++) begin
+            for (int unsigned k = 0; k < ROWS; k++) begin
                 if (((k >> b) & 32'd1) != 32'd0) begin
-                    pick_warp[b] = pick_warp[b] | pick_oh[k];
+                    pick_row[b] = pick_row[b] | pick_oh[k];
                 end
             end
         end
@@ -516,40 +619,44 @@ module lsu_gather_file #(
     assign accept_fire = (state_q == GB_PRESENT) && wbr_accept;
 
     // ---- the three per-buffer events ---------------------------------------
-    // Decoded to one-hot so the per-warp update below never compares a loop
-    // ordinal against a signal (the MSHR file's `ONE_M << idx` idiom).
-    logic [NUM_WARPS-1:0] claim_oh;
-    logic [NUM_WARPS-1:0] fill_oh;
-    logic [NUM_WARPS-1:0] release_oh;
+    // Decoded to one-hot so the per-row update below never compares a loop
+    // ordinal against a signal (the MSHR file's `ONE_M << idx` idiom). Every
+    // index here is a ROW: the claim's is built from the face's two fields, the
+    // fill's is unpacked from the tag (THE TAG CONVENTION).
+    logic [ROW_W-1:0] claim_row;
+    logic [ROWS-1:0]  claim_oh;
+    logic [ROWS-1:0]  fill_oh;
+    logic [ROWS-1:0]  release_oh;
 
-    assign fill_warp  = wb_tag_q[WARP_W-1:0];
-    assign claim_oh   = (ONE_OH << gcl_warp_q) & {NUM_WARPS{gcl_valid_q}};
-    assign fill_oh    = (ONE_OH << fill_warp)  & {NUM_WARPS{wb_valid_q}};
-    assign release_oh = (ONE_OH << wbr_warp_q) & {NUM_WARPS{accept_fire}};
+    assign claim_row  = {gcl_warp_q, gcl_entry_q};
+    assign fill_row   = {wb_tag_q[WARP_W-1:0], wb_tag_q[WARP_W +: ENTRY_W]};
+    assign claim_oh   = (ONE_OH << claim_row) & {ROWS{gcl_valid_q}};
+    assign fill_oh    = (ONE_OH << fill_row)  & {ROWS{wb_valid_q}};
+    assign release_oh = (ONE_OH << wbr_row_q) & {ROWS{accept_fire}};
 
-    // The three are mutually exclusive per warp by the input contracts — a
+    // The three are mutually exclusive per row by the input contracts — a
     // fill cannot reach a complete buffer, and a claim cannot reach a busy
     // one, so nothing can claim on the cycle its predecessor is released or
     // DROPPED (`gb_busy_q` is still high on both of those cycles, and the
     // coalescer's gate reads it a cycle before it pulses). The priority below
     // is a deterministic tie-break, not a mechanism anything relies on: a claim
     // arriving on a drop cycle would leave the buffer freshly armed and
-    // `complete_q[w]` clear, which is the same state the drop alone produces
+    // `complete_q[r]` clear, which is the same state the drop alone produces
     // plus the new load — no ordering hazard either way.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             gb_busy_q  <= '0;
             complete_q <= '0;
         end else begin
-            for (int unsigned w = 0; w < NUM_WARPS; w++) begin
-                if (claim_oh[w]) begin
-                    gb_busy_q[w]  <= 1'b1;
-                    complete_q[w] <= 1'b0;
-                end else if (release_oh[w] || drop_oh[w]) begin
-                    gb_busy_q[w]  <= 1'b0;
-                    complete_q[w] <= 1'b0;
-                end else if (fill_oh[w]) begin
-                    complete_q[w] <= fill_completes;
+            for (int unsigned r = 0; r < ROWS; r++) begin
+                if (claim_oh[r]) begin
+                    gb_busy_q[r]  <= 1'b1;
+                    complete_q[r] <= 1'b0;
+                end else if (release_oh[r] || drop_oh[r]) begin
+                    gb_busy_q[r]  <= 1'b0;
+                    complete_q[r] <= 1'b0;
+                end else if (fill_oh[r]) begin
+                    complete_q[r] <= row_completes[r];
                 end
             end
         end
@@ -560,15 +667,15 @@ module lsu_gather_file #(
     // all gated by `complete_q` or by a fill's own valid (both reset), and
     // every claim writes all three before its buffer becomes readable.
     always_ff @(posedge clk) begin
-        for (int unsigned w = 0; w < NUM_WARPS; w++) begin
-            if (claim_oh[w]) begin
-                dest_q[w]       <= gcl_dest_q;
-                expected_q[w]   <= gcl_mask_q;
-                slot_valid_q[w] <= '0;
-            end else if (release_oh[w] || drop_oh[w]) begin
-                slot_valid_q[w] <= '0;
-            end else if (fill_oh[w]) begin
-                slot_valid_q[w] <= slot_valid_q[w] | wb_mask_q;
+        for (int unsigned r = 0; r < ROWS; r++) begin
+            if (claim_oh[r]) begin
+                dest_q[r]       <= gcl_dest_q;
+                expected_q[r]   <= gcl_mask_q;
+                slot_valid_q[r] <= '0;
+            end else if (release_oh[r] || drop_oh[r]) begin
+                slot_valid_q[r] <= '0;
+            end else if (fill_oh[r]) begin
+                slot_valid_q[r] <= row_filled[r];
             end
         end
     end
@@ -588,31 +695,37 @@ module lsu_gather_file #(
             // §5.2.1: the pointer advances on a real writeback's accept, and
             // on nothing else — an x0 drop must not perturb the ordering.
             if (accept_fire) begin
-                rr_ptr_q <= wbr_warp_q + ONE_PTR;
+                rr_ptr_q <= wbr_row_q + ONE_PTR;
             end
         end
     end
 
-    // `wbr_warp_q` IS the pick register: loaded at GB_PICK's entry, it names the
+    // `wbr_row_q` IS the pick register: loaded at GB_PICK's entry, it names the
     // RAM row to read and the buffer whose metadata the next cycle muxes out.
-    // Nothing can move that buffer's state underneath it — a busy warp takes no
+    // Nothing can move that buffer's state underneath it — a busy row takes no
     // claim, a complete one takes no fill, a candidate is by definition not an
     // x0 drop, and a release needs an accept the sequencer is not yet offering.
     //
-    // no-reset: wbr_warp_q / wbr_dest_q / wbr_mask_q are consumed only while
-    // wbr_valid_q (reset) is set, plus wbr_warp_q as the read address under
-    // `rd_go` (a state, reset) one cycle after its own load. wbr_warp_q
+    // `wbr_warp_q` is the register-file target the §4.7 arbiter needs, and it is
+    // the row's high field rather than a second register — the ENTRY half stays
+    // internal, because the only consumer of it is this unit's own release.
+    //
+    // no-reset: wbr_row_q / wbr_dest_q / wbr_mask_q are consumed only while
+    // wbr_valid_q (reset) is set, plus wbr_row_q as the read address under
+    // `rd_go` (a state, reset) one cycle after its own load. wbr_row_q
     // additionally gates `release_oh` through `accept_fire`, which is qualified
     // by the same valid.
     always_ff @(posedge clk) begin
         if (pick_go) begin
-            wbr_warp_q <= pick_warp;
+            wbr_row_q <= pick_row;
         end
         if (rd_go) begin
-            wbr_dest_q <= dest_q[wbr_warp_q];
-            wbr_mask_q <= expected_q[wbr_warp_q];
+            wbr_dest_q <= dest_q[wbr_row_q];
+            wbr_mask_q <= expected_q[wbr_row_q];
         end
     end
+
+    assign wbr_warp_q = wbr_row_q[ROW_W-1:ENTRY_W];
 
     // ---- the values ---------------------------------------------------------
     // Row = warp, ONE WRITE PER FILL BEAT. The beat is a quarter of a row, so
@@ -643,10 +756,10 @@ module lsu_gather_file #(
         end
     end
 
-    // The beat's target row. Same convention as the control face's, on the same
-    // low tag bits (THE TAG CONVENTION).
-    logic [WARP_W-1:0] beat_warp;
-    assign beat_warp = wbb_tag_q[WARP_W-1:0];
+    // The beat's target row. Same convention as the control face's, unpacked
+    // from the same low tag fields (THE TAG CONVENTION).
+    logic [ROW_W-1:0] beat_row;
+    assign beat_row = {wbb_tag_q[WARP_W-1:0], wbb_tag_q[WARP_W +: ENTRY_W]};
 
     // `wbr_data_q` IS the wrapper's output register — not a copy of it. Legal
     // because `rdata_q` holds while `ren` is low (the wrapper's artifact 4)
@@ -654,16 +767,16 @@ module lsu_gather_file #(
     // the face is stable for the whole hold.
     prim_ram_sdp_be #(
         .WIDTH      (RAM_W),
-        .DEPTH      (NUM_WARPS),
+        .DEPTH      (ROWS),
         .OUTPUT_REG (1)
     ) u_values (
         .clk    (clk),
         .wen    (wbb_valid_q),
         .wben   (ram_wben),
-        .waddr  (beat_warp),
+        .waddr  (beat_row),
         .wdata  (ram_wdata),
         .ren    (rd_go),
-        .raddr  (wbr_warp_q),
+        .raddr  (wbr_row_q),
         .rdata_q(wbr_data_q)
     );
 
@@ -671,8 +784,8 @@ module lsu_gather_file #(
     // Two of them, sunk rather than left dangling so the lint gate keeps its
     // teeth everywhere else — the `l1_fill_skid` idiom.
     //
-    //   - EVERY TAG BIT ABOVE WARP_W, on both faces: the coalescer's to carry
-    //     and nobody's to read here (see THE TAG CONVENTION).
+    //   - EVERY TAG BIT ABOVE THE ROW FIELDS, on both faces: the coalescer's to
+    //     carry and nobody's to read here (see THE TAG CONVENTION).
     //   - `wbb_last_q`, the data face's in-band run delimiter. It is part of
     //     that face's contract — a consumer with no completion channel of its
     //     own would need it to know a run ended — but THIS consumer takes its
@@ -682,10 +795,10 @@ module lsu_gather_file #(
     //     face over with a narrower mask.
     logic unused_fill_sink;
     generate
-    if (CLIENT_TAG_W > WARP_W) begin : g_tag_sink
+    if (CLIENT_TAG_W > ROW_W) begin : g_tag_sink
         assign unused_fill_sink = wbb_last_q
-                                  | (|wb_tag_q[CLIENT_TAG_W-1:WARP_W])
-                                  | (|wbb_tag_q[CLIENT_TAG_W-1:WARP_W]);
+                                  | (|wb_tag_q[CLIENT_TAG_W-1:ROW_W])
+                                  | (|wbb_tag_q[CLIENT_TAG_W-1:ROW_W]);
     end else begin : g_no_tag_sink
         assign unused_fill_sink = wbb_last_q;
     end

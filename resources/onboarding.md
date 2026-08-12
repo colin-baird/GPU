@@ -239,11 +239,11 @@ specific check trigger.
 
 ```bash
 cmake --build build --target check       # ctest -j -LE real_long (the standing regression)
-cmake --build build --target check-long  # ctest -j -L real_long (the excluded long sweeps)
-ctest --test-dir build --output-on-failure   # serial, everything
+cmake --build build --target check-long  # the excluded long sweeps (sets the GPU_RUN_LONG_TESTS=1 opt-in)
+ctest --test-dir build --output-on-failure   # serial; real_long tests SKIP without the opt-in
 ```
 
-The `check` target is the regression gate: it runs the suite concurrently (CPU count, capped at 8) and excludes the `real_long` label — the multi-minute Python-validated inference sweeps (`gpt2_generate_real_long`, `gpt2_prefill_real_ref_t200`/`_t288`). Those sweeps are not part of the gate; `check-long` (or `ctest -L real_long`) runs them on explicit request only. Every test is a single-threaded simulator process reporting simulated cycles, so parallelism changes wall time only. Bare `ctest` stays serial (CTest has no configure-time default); export `CTEST_PARALLEL_LEVEL=8` to parallelize direct invocations.
+The `check` target is the regression gate: it runs the suite concurrently (CPU count, capped at 8) and excludes the `real_long` label — the multi-minute Python-validated inference sweeps (`gpt2_generate_real_long`, `gpt2_prefill_real_ref_t200`/`_t288`). Those sweeps are not part of the gate and are hard-gated behind an explicit opt-in: each is wrapped in `tests/common/long_test_guard.sh`, so any ctest invocation without `GPU_RUN_LONG_TESTS=1` in the environment (bare `ctest`, `ctest -R gpt2`, even `ctest -L real_long`) skips them instantly. `check-long` sets the opt-in and runs them on explicit request only. Every test is a single-threaded simulator process reporting simulated cycles, so parallelism changes wall time only. Bare `ctest` stays serial (CTest has no configure-time default); export `CTEST_PARALLEL_LEVEL=8` to parallelize direct invocations.
 
 Tests live in `sim/tests/`. Each `test_*.cpp` covers a specific subsystem (cache, decoder, scoreboard, branch predictor, timing components, etc.). Top-level CTest also runs Python tooling checks: `timing_naming_lint` and `signal_diagram_ast_snapshot` for timing discipline, and `no_plan_refs_lint` (source comments must not reference `project-plans/` documents — state rationale in place or cite the spec).
 

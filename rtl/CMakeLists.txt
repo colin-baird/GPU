@@ -208,12 +208,14 @@ if(BUILD_TESTS)
     # --- LSU front end (spec 5.2.1): lsu_gather_file L0 gates ---
     add_rtl_unit(NAME lsu_gather_file TOP lsu_gather_file
                  FLIST lsu_gather_file.f)
-    # A narrower file moves the round-robin rotation width, the one-hot encode
-    # and the value RAM's address width together, so that elaboration path must
-    # stay lint-clean on its own. NUM_WARPS and WARP_W move together -- the
-    # unit's elaboration guard requires WARP_W to be exactly log2(NUM_WARPS).
+    # A narrower file moves the round-robin pick width, the one-hot encode, the
+    # tag's field placement and the value RAM's address width together, so that
+    # elaboration path must stay lint-clean on its own. NUM_WARPS and WARP_W
+    # move together -- the unit's elaboration guard requires WARP_W to be
+    # exactly log2(NUM_WARPS) -- and ENTRIES moves independently of both.
     add_rtl_unit(NAME lsu_gather_file_four TOP lsu_gather_file
-                 FLIST lsu_gather_file.f VFLAGS -GNUM_WARPS=4 -GWARP_W=2)
+                 FLIST lsu_gather_file.f
+                 VFLAGS -GNUM_WARPS=4 -GWARP_W=2 -GENTRIES=2)
 endif()
 
 # ---- Mutant-copy drift guards ---------------------------------------------

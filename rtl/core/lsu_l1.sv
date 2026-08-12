@@ -181,8 +181,10 @@
 //   C+2   VERDICT. `tg_lu_*` and `lu_pinned_q` publish together, by
 //         construction: `l1_pin_file`'s query ports were built to land on
 //         `l1_tag_array`'s schedule precisely so the LINE_PINNED conjunction
-//         ("valid AND different tag AND pinned") meets on ONE cycle. The
-//         disposition — and the store fork — are computed here and REGISTERED
+//         ("valid AND different tag AND pinned") meets on ONE cycle. The MSHR's
+//         same-line answer (`ms_alloc_merge`) is read on this cycle too — the
+//         disposition takes it and the tag verdict TOGETHER, see RESIDENCY IS
+//         NOT THE HIT CONDITION below — and the whole disposition is REGISTERED
 //         into the act rank.
 //   C+3.. ACT. The disposition drives one of: an MSHR allocate (which retires
 //         the attempt on the spot), a bounce, or a request for the ARRAY
@@ -198,6 +200,50 @@
 // until the array grant retires it (see MEMORYLESS above). The cost is a
 // client acceptance cadence of 6 cycles for a port-consuming command against
 // the port's own 4-cycle regrant — one of the registered divergences below.
+//
+// ---------------------------------------------------------------------
+// RESIDENCY IS NOT THE HIT CONDITION (§5.4 *Guaranteed*)
+//
+// §5.4: same-line MSHR merging "serializes accesses to one cache line behind
+// the fill in flight for it: a load miss allocates the primary and fetches, and
+// every later same-line access — load or store — chains behind it as a
+// secondary and drains against the installed line in allocation order ... This
+// holds whether the load finds the line already resident, finds a tag becoming
+// valid during a fill, or arrives during an in-flight miss."
+//
+// THE TAG ANSWERS HIT BEFORE THE CHAIN IS DONE. The install completes and the
+// tag flips at B+12, but the members that install was fetched FOR drain
+// afterwards, one per port period. Between those two moments the line is
+// resident and the chain is live at the same time, and an access served on
+// residency alone would jump the queue — a younger load reading the line before
+// an older store secondary composed into it, or a younger store's record
+// reaching memory before an older secondary's. So the disposition is a
+// conjunction of two answers, both read at the verdict cycle:
+//
+//   SERVED DIRECTLY   the tag HITS and `ms_alloc_merge` is low — resident, and
+//                     no same-line entry still un-drained.
+//   CHAINS            anything else. A miss chains or writes around exactly as
+//                     before; a RESIDENT access with a live chain allocates a
+//                     SECONDARY on that chain and drains against the installed
+//                     line at its turn, which is the same secondary machinery,
+//                     the same drain, and the same record path.
+//
+// NOTHING DOWNSTREAM CHANGES, AND THAT IS THE POINT. A resident secondary is
+// not a new flow: the allocate is the one the store fork already used, the
+// drain replays out of the same metadata columns, the pin already protects the
+// line (the chain it joins is the chain whose install made the line resident,
+// so the pin has been set since that install's grant), and §5.3's drain screen
+// still cannot fail. The three things that ARE new are stated where they live:
+// the disposition's conjunction (the verdict block), the allocate's hold on a
+// chain-closing pin clear, and the bounce when the chain drains out from under
+// a latched chaining disposition (both at the allocate).
+//
+// MSHR PRESSURE IS BOUNDED AND CANNOT WEDGE. A run of same-line accesses over a
+// live chain consumes one entry each, so a chain is bounded by NUM_MSHRS and
+// the (NUM_MSHRS+1)-th access waits on `MSHR_FULL` exactly as a miss does. That
+// wait always ends: a waiting attempt holds no entry, no rank slot and no
+// record slot, and the chain's drains need only the pinned line and the port,
+// neither of which the waiting attempt can take.
 //
 // ---------------------------------------------------------------------
 // THE FILL SEQUENCE (§5.3.1's RTL note, §5.3.3's deferral, §5.3.4's receipt)
@@ -324,12 +370,23 @@
 // A write-through record is assembled from the ARRAY'S COMPOSE TAP and from
 // nowhere else — no second port operation, no read-back of the line the store
 // just composed. The tap publishes one {line data, byte enables} pair per
-// SCATTER beat at G+4..G+N+3, and this module OR-merges them in place into
-// the transport's registered write slot: `wr_req_data_q` / `wr_req_be_q` ARE
-// the accumulator, so the record exists exactly once in the whole design.
-// `WRITE_BUFFER_FULL` is the transport's combinational `wr_req_stall`, read
-// the cycle the record would be staged — §5.3.2's RTL note verbatim, and not a
-// second occupancy counter.
+// SCATTER beat at G+4..G+N+3, and this module merges them in place, under their
+// own byte enables, into ONE OF TWO RECORD SLOTS.
+//
+// TWO SLOTS, AND ONE OF THEM IS THE TRANSPORT'S. The HEAD slot IS the
+// transport's registered write slot — `mem_wr_req_data_q` / `mem_wr_req_be_q` /
+// `mem_wr_req_addr_q` are the accumulator, exactly as they were when there was
+// only one — so a run that finds the face clear accumulates straight into it
+// and is staged at G+N+4 with nothing between it and the bus. The SHADOW slot
+// (`sh_data_q` / `sh_be_q` / `sh_addr_q`) takes the run whose face is still
+// occupied by an older record, and is handed over WHOLESALE the first cycle the
+// face clears. THE HAND-OFF IS A LOAD ENABLE, NOT A MULTIPLEXER: the head's
+// flops take the shadow's flops on one enabled edge, so nothing combinational
+// is ever inserted between a record and the transport's pins, and the write
+// face's REGISTERED-forward contract is the same one `lsu_mem_cluster` was
+// built against. `WRITE_BUFFER_FULL` is still the transport's combinational
+// `wr_req_stall`, read the cycle the record would be staged — §5.3.2's RTL note
+// verbatim, and not a second occupancy counter.
 //
 // THE RECORD IS MASKED FOR ALL THREE ARMS. §5.3.2's RTL note is what governs:
 // the record is the tap's products, "whether or not the array write was
@@ -339,19 +396,66 @@
 // byte of the line already equals memory — and it is what makes the store cost
 // one lane<->line grant and no more.
 //
-// ONE WRITE-THROUGH IN FLIGHT. A SCATTER may not even be REQUESTED while the
-// write-record path is busy — nothing accumulating and nothing awaiting the
-// transport. The alternative is a second record buffer, which would let the tap
-// runs of two stores overlap; with one buffer the sustained store cadence is
-// N+6 cycles rather than the port's N (the array command rank's cycle
-// sits inside that figure). It is a registered divergence with a named remedy,
-// taken because one record buffer is the simple hardware and the bus drains a
-// masked line burst every LINE_BEATS+1 cycles anyway.
+// WHY TWO SLOTS AND NOT ONE. A record occupies its slot from its ATTEMPT'S RANK
+// LOAD (the reservation cycle, below) to the transport's accept at G+N+4, which
+// is N+5 cycles — longer than the client face's own acceptance cadence of 6.
+// With one slot that occupancy IS the store's period: a second SCATTER could
+// not be requested until the first record had been taken, so stores paced at
+// N+6 while every other command paced at 6. With two, the store's period is the
+// CLIENT FACE's, and the record path sustains one record per ceil((N+5)/2)
+// cycles — 5 at the beat floor, below the face's 6 at every N in [4, 16], so it
+// is never the binding term for a client store. The one place it still binds is
+// a chain of STORE secondaries, which is drain-paced rather than face-paced:
+// at the floor those drain one member per 5 cycles instead of the port's 4.
+//
+// ONE ACCUMULATION AT A TIME, WHICH IS WHY THE MERGE STATE IS SINGULAR. Two
+// SCATTER grants are at least the earlier operation's N cycles apart (the
+// array's regrant rule), and a run's taps are G+4..G+N+3, so the successor's
+// first tap is at G+N+4 at the earliest — one cycle past its predecessor's
+// last. Tap runs are therefore disjoint, and the first-beat detect, the beat
+// pointer's absence, the run's captured line address and the target-slot latch
+// are all single, whatever is queued behind them. The SLOTS are what double;
+// the accumulator's control is not.
+//
+// THE ADMISSION GATE IS AN OCCUPANCY, AND IT IS TESTED AT THE RANK'S
+// LOAD. The RECORD LEDGER (`wrec_v_q` / `wrec_line_q`) holds one line address
+// per record reserved-but-not-yet-accepted, in order: an entry is pushed at a
+// SCATTER's rank load and popped at the transport's accept, and a SCATTER may
+// not be REQUESTED while both entries stand. Reserving at the load rather than
+// at the grant is load-bearing for the same reason it always was — the two are
+// different cycles, and a reservation taken at the grant would leave the cycle
+// between open for a third SCATTER to enter the freed rank. The valid pair is
+// the whole gate (`wthru_free`), it is a flop, and it never reads the
+// transport's stall, so the rank's load cone is unchanged. The LINE ADDRESSES
+// the same entries carry are what close §5.4's read-behind-write blind spot —
+// see THE RECORD LEDGER'S OTHER JOB at the ledger itself.
+//
+// A FREE SLOT AT EVERY RUN'S FIRST TAP, WHICH IS THE OBLIGATION THE GATE
+// DISCHARGES. At most one OTHER record can exist when a run reaches its first
+// tap: the run's own reservation took the ledger to two entries at its rank
+// load, no further load is admitted then, and it only empties in between. One
+// record occupies one slot, so a slot is always free — and the target rule
+// picks it correctly, because the only state in which the shadow holds while
+// the head is clear lasts exactly the one cycle before the hand-off fires, and
+// a first tap landing on that cycle rides the hand-off out of the shadow on the
+// same edge it writes beat 0 into it. Two full slots at a first tap is the
+// unreachable state the gate excludes; it is an SVA obligation at settle.
+//
+// IN ORDER, AND TWO STORES TO ONE LINE ARE WHY IT MATTERS. Records reach the
+// transport strictly in SCATTER-grant order: a run accumulates into the head
+// only when NOTHING is pending anywhere (head clear and shadow empty), and the
+// ORDER IS ALSO WHY THE LEDGER'S OLDEST ENTRY IS THE ONE IN THE HEAD SLOT, which
+// is what lets the §5.4 read hold stop covering an entry the transport's screen
+// has taken over. The
+// only other path into the head is the shadow's hand-off, which waits for the
+// head to drain. A younger record can therefore never overtake an older one,
+// so two stores to the SAME LINE reach memory in grant order and §5.4's
+// same-line store ordering survives the second slot untouched.
 //
 // A pleasant consequence: §5.3.2's single-enqueue-port arbitration among
 // {store hit, store write-around, store-secondary drain} needs no logic here.
-// Every enqueue is one SCATTER's tap run, only one SCATTER is in flight, and
-// the port grants one command per cycle — the three can never collide.
+// Every enqueue is one SCATTER's tap run, only one tap run is ever accumulating,
+// and the port grants one command per cycle — the three can never collide.
 //
 // ---------------------------------------------------------------------
 // PORT ARBITRATION: FILL > DRAIN > HIT, AT THE RANK'S LOAD POINT
@@ -395,6 +499,10 @@
 //
 //   1. LOAD HIT              lookup C, verdict C+2, rank load C+3, array grant
 //                            C+4, WRITEBACK PRESENTED C+N+7 (C+11 at the floor).
+//                            "Hit" here is the DIRECT disposition — resident AND
+//                            no live same-line chain (RESIDENCY IS NOT THE HIT
+//                            CONDITION). A resident access with a live chain is
+//                            timeline 3 or 6 instead, on its chain's schedule.
 //   2. LOAD MISS (primary)   accepted C+3 (the allocate), read request stands
 //                            C+4. Install: rank load B+4, GRANT B+5, array
 //                            writes B+8..B+11, INSTALL COMPLETE B+12 (the tag
@@ -402,27 +510,38 @@
 //                            a fixed four beats), primary GATHER rank-loaded
 //                            B+12 and granted B+13, LANES WRITTEN B+N+16
 //                            (B+20 at the floor).
-//   3. LOAD MISS (secondary) accepted C+3; drained at its chain turn, granted
+//   3. LOAD SECONDARY        accepted C+3; drained at its chain turn, granted
 //                            exactly its PREDECESSOR's N cycles after that
 //                            predecessor's grant (B+17 for the first behind a
 //                            primary granted at B+13 whose walk was the floor),
-//                            LANES WRITTEN grant+N+3.
+//                            LANES WRITTEN grant+N+3. Identical whether the
+//                            lookup MISSED or found the line already resident
+//                            with the chain still draining — the disposition
+//                            differs, the schedule does not.
 //   4. STORE HIT             rank load C+3, grant C+4, array updated by
 //                            C+N+6, taps C+8..C+N+7, WRITE RECORD STAGED
-//                            C+N+8 (C+10 / C+8..C+11 / C+12 at the floor).
+//                            C+N+8 (C+10 / C+8..C+11 / C+12 at the floor) —
+//                            or C+N+9 when the run took the SHADOW slot, the
+//                            hand-off's one cycle, which is only reachable
+//                            while an older record still holds the face.
 //   5. WRITTEN-AROUND STORE  identical to 4, with the array write suppressed:
 //                            the tap is the store's whole effect.
-//   6. CHAINED STORE MISS    accepted C+3 (the secondary allocation), its four
+//   6. STORE SECONDARY       accepted C+3 (the secondary allocation), its four
 //                            payload columns written C+4..C+7; drained as a
 //                            SCATTER at its chain turn — granted its
 //                            predecessor's N cycles after that predecessor's
-//                            grant, payload columns replayed grant..grant+3,
-//                            array updated by grant+N+2, record staged
-//                            grant+N+4, entry released grant+1.
+//                            grant (5 cycles rather than 4 at the beat floor,
+//                            the record path's own rate), payload columns
+//                            replayed grant..grant+3, array updated by
+//                            grant+N+2, record staged grant+N+4 (grant+N+5 via
+//                            the shadow), entry released grant+1.
 //
 // Sustained rates: one client command per 6 cycles when it consumes the port at
-// the floor (per 5 when it only allocates), one store per N+6 cycles, one chain
-// member per ITS OWN N cycles, one fill install per line.
+// the floor (per 5 when it only allocates), one STORE at that same 6 — the two
+// record slots sustain one record per ceil((N+5)/2) cycles, which is under the
+// face's rate at every N, so the write path no longer sets the store's period —
+// one chain member per ITS OWN N cycles (a STORE chain per 5 at the floor,
+// where the record path's rate is above the port's), one fill install per line.
 //
 // ---------------------------------------------------------------------
 // REGISTERED DIVERGENCES vs THE TIMING MODEL (the standing small-divergence
@@ -445,19 +564,29 @@
 //        rank does not lengthen this path — an allocate never enters it. The
 //        miss->fetch path itself carries no divergence past that point:
 //        `l1_mshr` issues the request off its own allocate.
-//   D-D  STORE CADENCE. One store per N+6 cycles (the single write
-//        record path above, plus the rank's cycle), against the model's N.
+//   D-D  STORE CADENCE. One store per 6 cycles at the beat floor — the SAME
+//        figure as any other port-consuming command, so the store's period is
+//        D-B's and the write path no longer carries a divergence of its own.
+//        The two record slots (THE WRITE-THROUGH PATH above) are what removed
+//        it: they sustain one record per ceil((N+5)/2) cycles, under the client
+//        face's rate at every N. The model still prices a store at N+6, the
+//        realignment of the single-slot shape, and its variant arm measures
+//        N+1; the RTL's remaining cycle against that arm is the client face's
+//        outcome-at-grant (D-B), not the record path.
 //   D-E  FILL DELIVERY. Install granted B+5, install complete B+12, primary
 //        GATHER granted B+13, lanes written B+N+16 — the install-then-replay
 //        shape `l1_data_array`'s entry registered, here with its exact
 //        constants (the install's own four are exact; the replay's N is the
 //        primary's lanes). The model delivers the line in the fill's own port
 //        operation.
-//   D-F  CHAIN DRAIN. Unchanged at one member per ITS OWN N cycles: the rank
-//        adds a cycle of LATENCY to each drain, not a cycle of PERIOD, because
-//        the candidate's promotion (3 cycles behind a grant) and the port's
-//        regrant (N cycles) still gate the successor, and the rank's load
-//        overlaps both.
+//   D-F  CHAIN DRAIN. One member per ITS OWN N cycles: the rank adds a cycle of
+//        LATENCY to each drain, not a cycle of PERIOD, because the candidate's
+//        promotion (3 cycles behind a grant) and the port's regrant (N cycles)
+//        still gate the successor, and the rank's load overlaps both. A chain of
+//        STORE secondaries is the one exception, and only at the beat floor:
+//        it is drain-paced rather than face-paced, so the record path's
+//        ceil((N+5)/2) becomes the binding term and members drain one per 5
+//        cycles instead of 4. From N = 5 upward the port's own N binds again.
 //   D-G  EVERY INSTALL PINS. §5.3.1's narrowed rule; the sim still pins only a
 //        CHAINED fill (`complete_fill`: `pinned = next_in_chain != INVALID`).
 //        The spec is the contract (rule 1) and the pin is load-bearing for
@@ -468,6 +597,25 @@
 //        presented on the install cycle, TAG_STALE for one already in flight,
 //        and the same-row fill interlock for one waiting on the port. The
 //        window is wider by the attempt's length.
+//   D-I  RESIDENT SECONDARIES. §5.4 *Guaranteed* requires every later same-line
+//        access to chain behind the fill "whether the load finds the line
+//        already resident"; this module implements that (RESIDENCY IS NOT THE
+//        HIT CONDITION above), and the model serves a resident access on
+//        residency alone (`L1Cache::process_load` / `process_store` take the hit
+//        path off the tag verdict with no chain test). The spec is the contract
+//        (rule 1), so the divergence is the MODEL's and is realigned there; the
+//        cycle consequence is that an access the model prices as a hit is priced
+//        here at its chain turn. It costs entries, not just cycles — a run of
+//        same-line accesses over a live chain occupies one MSHR each.
+//   D-J  THE READ HOLD BEHIND AN IN-CACHE RECORD. §5.3.2's read-ordering screen
+//        lives in the transport and can only see a record the head slot has
+//        published, so this module holds a miss's ALLOCATE — and with it the
+//        external read it issues — while a record the screen cannot yet see
+//        names the same line (THE RECORD LEDGER'S OTHER JOB). The model needs no
+//        such hold: its screen sits inside `L1Cache`, on the same side of the
+//        boundary as the record, so nothing is ever invisible to it. The
+//        divergence is a hold of at most the record's compose run, on a
+//        same-line miss behind a store only.
 //
 // ---------------------------------------------------------------------
 // SPEC-SILENT / FLAGGED, NOT DECIDED HERE
@@ -660,11 +808,15 @@ module lsu_l1 #(
     input  logic [NUM_MSHRS-1:0]                 ms_active_q,
     input  logic                                 ms_alloc_full,
     // COMBINATIONAL interrogation (the `alloc_full` idiom): the line address
-    // presented on `ms_alloc_line_addr` matches a valid entry, so a miss on it
-    // would MERGE as a secondary rather than start a new chain (§5.3.1). It is
-    // what forks a store miss between chaining and writing around (§5.3); the
-    // fork's answer is REGISTERED with the verdict (see THE FORK IS REGISTERED
-    // HERE), so this wire is read at the verdict cycle and not at the action.
+    // presented on `ms_alloc_line_addr` matches a valid entry, so an access to
+    // it would MERGE as a secondary rather than start a new chain (§5.3.1).
+    // Read as "a same-line chain still holds un-drained members", it is the
+    // whole of §5.4's chaining condition: it forks a store miss between chaining
+    // and writing around (§5.3), AND it is what keeps a RESIDENT same-line
+    // access off the direct path (RESIDENCY IS NOT THE HIT CONDITION). The
+    // disposition's copy is REGISTERED with the verdict (see THE FORK IS
+    // REGISTERED HERE), so the rank's load never reads this wire; the act reads
+    // it live only to refuse a disposition the chain has outlived.
     input  logic                                 ms_alloc_merge,
     // COMBINATIONAL companion of `ms_alloc_merge`: WHICH entry that allocate
     // would link onto. It is what makes the chain-growth verdict below an
@@ -851,10 +1003,13 @@ module lsu_l1 #(
     // ---- the attempt rank ---------------------------------------------------
     // Four bits of disposition and one staleness flag. This is the ONLY state
     // an in-flight client command has here (see MEMORYLESS in the header).
-    localparam logic [1:0] A_GATHER = 2'd0;   // load hit
-    localparam logic [1:0] A_SCATTER= 2'd1;   // store hit
-    localparam logic [1:0] A_STMISS = 2'd2;   // store miss: fork at present
-    localparam logic [1:0] A_LDMISS = 2'd3;   // load miss: allocate
+    // The four dispositions. "DIRECT" is a resident line with no chain still
+    // draining against it; anything else joins the chain, which is why the two
+    // allocating kinds are named for the disposition and not for the tag answer.
+    localparam logic [1:0] A_GATHER = 2'd0;   // load served directly
+    localparam logic [1:0] A_SCATTER= 2'd1;   // store served directly
+    localparam logic [1:0] A_STMISS = 2'd2;   // store chains or writes around
+    localparam logic [1:0] A_LDMISS = 2'd3;   // load allocates
 
     logic       busy_q;
     logic       act_valid_q;
@@ -898,6 +1053,8 @@ module lsu_l1 #(
     // registered into `act_merge_q`, whose safety argument is at that register.
     logic verdict_now;
     logic dz_miss;
+    logic dz_chain;
+    logic dz_direct;
     logic dz_pin_block;
     logic dz_stale;
     logic [1:0] dz_kind;
@@ -909,14 +1066,29 @@ module lsu_l1 #(
     // that belongs to another cycle.
     assign verdict_now  = busy_q && tg_lu_valid_q && pin_lu_valid_q;
     assign dz_miss      = !tg_lu_hit_q;
+    // RESIDENCY IS NOT ENOUGH TO BE SERVED IN PLACE (§5.4 *Guaranteed*). The tag
+    // answers HIT from the install onward, but the chain that install completed
+    // keeps draining afterwards, and "every later same-line access — load or
+    // store — chains behind it as a secondary and drains against the installed
+    // line in allocation order ... whether the load finds the line already
+    // resident". So the disposition takes BOTH answers: an access is served
+    // directly only when the line is resident AND no same-line chain still holds
+    // an un-drained member. The chain answer is the MSHR's own same-line scan,
+    // the very output the store-miss fork already reads — one wire, read at the
+    // verdict cycle, registered into `act_merge_q` with everything else.
+    assign dz_chain     = ms_alloc_merge;
+    assign dz_direct    = !dz_miss && !dz_chain;
     // A written-around store miss reaches neither gate (§5.3.1); a chaining
-    // store miss and every load miss reach both.
+    // store miss and every load miss reach both. A RESIDENT chaining access
+    // reaches neither either, and must not: it installs no tag, so it cannot
+    // evict the pinned line — which is its OWN line, since the chain it joins is
+    // the chain whose install made the line resident.
     assign dz_pin_block = dz_miss && tg_lu_line_valid_q && pin_lu_pinned_q
                           && (!cmd_is_store_q || ms_alloc_merge);
     assign dz_stale     = stale_q;
 
     always_comb begin
-        if (!dz_miss) begin
+        if (dz_direct) begin
             dz_kind = cmd_is_store_q ? A_SCATTER : A_GATHER;
         end else begin
             dz_kind = cmd_is_store_q ? A_STMISS : A_LDMISS;
@@ -986,14 +1158,66 @@ module lsu_l1 #(
                        && !(rel_prev_valid_q && (ms_drain_idx_q == rel_prev_idx_q));
 
     // ---- the write-through record path --------------------------------------
-    logic              wthru_busy_q;
-    logic [LADR_W-1:0] wthru_addr_q;
-    logic              tap_seen_q;
-    logic              wthru_free;
-    logic              wr_accept;
+    // Two record slots (THE WRITE-THROUGH PATH in the header): the transport's
+    // own write slot is the head, `sh_*_q` is the shadow. What lives up here is
+    // the RECORD LEDGER — one line address per record reserved but not yet
+    // accepted by the transport, two deep, in order. It is both halves of the
+    // admission gate and of the read hold, and it is all flops, so the rank's
+    // load cone never reaches the transport.
+    logic [1:0]                   wrec_v_q;
+    logic [2*LADR_W-1:0]          wrec_line_q;
+    logic [LADR_W-1:0]            wthru_addr_q;
+    logic                         tap_run_q;
+    logic                         acc_shadow_q;
+    logic                         sh_hold_q;
+    logic [LINE_WORDS*WORD_W-1:0] sh_data_q;
+    logic [LINE_BE_W-1:0]         sh_be_q;
+    logic [ADDR_W-1:0]            sh_addr_q;
+    logic                         wthru_free;
+    logic                         wr_accept;
+    logic                         wrec_blind_alias;
 
-    assign wthru_free = !wthru_busy_q;
+    assign wthru_free = !(&wrec_v_q);
     assign wr_accept  = mem_wr_req_valid_q && !mem_wr_req_stall;
+
+    // THE RECORD LEDGER'S OTHER JOB: §5.4's READ-BEHIND-WRITE SCREEN HAS A BLIND
+    // SPOT INSIDE THIS MODULE, AND THIS IS WHERE IT IS CLOSED.
+    //
+    // §5.4 promises that a read is never presented to the external port before
+    // every earlier overlapping write has been presented, and §5.3.2's screen is
+    // the cache half of it. That screen scans the transport's write slot and its
+    // queue — which is to say it scans a record only from the cycle the HEAD slot
+    // publishes it. A record that is still being composed, or parked in the
+    // SHADOW slot, or merely reserved by a SCATTER in the array command rank, is
+    // inside this module and invisible there. A same-line load miss allocating in
+    // that window issues its external read past a write it must follow.
+    //
+    // So the allocate — which is where the external read is issued (§5.3.1) —
+    // WAITS while any record the screen cannot yet see names the command's line.
+    // The ledger holds exactly those records: an entry is pushed at the SCATTER's
+    // rank load, the same reservation cycle the admission gate counts, and popped
+    // at the transport's accept. Entry 0 is the oldest, and records reach the
+    // transport strictly in order (IN ORDER, in the header), so entry 0 is the
+    // one in the head slot whenever the head slot is valid — which is precisely
+    // when the screen has taken over responsibility for it. That is the whole
+    // qualifier: the hold covers the blind window and not one cycle more.
+    //
+    // Releasing at head-valid rather than at the accept is exact, not a
+    // near-miss. A read released on the cycle the record stands in the head slot
+    // reaches the transport's read queue the cycle after, is screened against a
+    // slot that still holds the record, and waits there — §5.3.2's own mechanism,
+    // now with nothing ahead of it that the screen cannot see.
+    //
+    // It holds the MISS COMMAND where §5.3.2's screen holds a QUEUED READ, and
+    // that is strictly the more conservative of the two: inside the cache the
+    // read has no existence separate from the allocate that issues it, so the
+    // allocate is the only thing there is to hold. Progress is unconditional —
+    // records drain to the transport with no dependence on the client face, so
+    // the hold always clears.
+    assign wrec_blind_alias =
+        (wrec_v_q[0] && !mem_wr_req_valid_q
+         && (wrec_line_q[0 +: LADR_W] == cmd_line_addr_q))
+        || (wrec_v_q[1] && (wrec_line_q[LADR_W +: LADR_W] == cmd_line_addr_q));
 
     // ---- port requests, resolved at the RANK'S LOAD POINT -------------------
     // EVERY TERM IS A FUNCTION OF FLOPS ALONE. None reads `ar_cmd_stall` and
@@ -1162,9 +1386,41 @@ module lsu_l1 #(
     // Presented from the act rank; `ms_alloc_full` is interrogated the same
     // cycle (§5.3.1's `MSHR_FULL` as a one-cycle stall, not a round trip). A
     // written-around store miss never reaches here.
+    //
+    // AN ALLOCATE IS HELD FOR THE CYCLE A CHAIN-CLOSING PIN CLEAR IS PRESENTED,
+    // and that one cycle is the whole of the rule. The clear rides the LAST
+    // member's release, and a release is PRESENTED for one cycle before the
+    // file's valid bit falls — so on exactly that cycle the same-line scan still
+    // matches the departing tail and a merging allocate would link onto a chain
+    // whose pin is already committed to drop, orphaning itself behind it. The
+    // growth suppression cannot reach that cycle: `chain_grew` is evaluated at
+    // the drain's GRANT, one cycle earlier, and the clear pulse is a flop from
+    // then on. Holding the allocate lands the attempt one cycle later, where the
+    // tail's valid bit has fallen and the scan gives the honest answer — a fresh
+    // primary if the chain is gone, the surviving tail if it is not.
+    // `pin_clr_valid_q` is a register, so this reaches no combinational cone at
+    // all, and least of all the array command rank's load.
+    //
+    // AND A CHAINING DISPOSITION WHOSE CHAIN IS GONE IS BOUNCED, NOT ALLOCATED.
+    // `act_merge_q` is the verdict cycle's answer and can only fall 1 -> 0 (THE
+    // FORK IS REGISTERED). For a MISS the fall is unreachable — it needs the
+    // chain's last drain, which follows the install whose tag write sets
+    // `stale_q` and bounces the attempt first. A RESIDENT chaining access has no
+    // such install ahead of it, so for it the fall IS reachable, and acting on
+    // the stale answer would allocate a STORE PRIMARY — the one entry §5.3.1
+    // says cannot exist ("chain primaries are always loads"). The attempt is
+    // therefore bounced and re-presented against a fresh verdict, which finds
+    // the line resident with no chain and serves it in place. The live answer is
+    // read here only to REFUSE; the rank's load still sees `act_merge_q` alone,
+    // and the file's comparator bank is already a live read on this cycle for
+    // the chain-growth verdict, so this consumer adds no cone the act did not
+    // have.
     logic act_needs_alloc;
+    logic act_chain_gone;
 
-    assign act_needs_alloc = act_valid_q && !stale_q
+    assign act_chain_gone  = act_valid_q && act_merge_q && !ms_alloc_merge;
+    assign act_needs_alloc = act_valid_q && !stale_q && !pin_clr_valid_q
+                             && !act_chain_gone && !wrec_blind_alias
                              && ((act_kind_q == A_LDMISS)
                                  || ((act_kind_q == A_STMISS) && act_merge_q));
 
@@ -1421,8 +1677,10 @@ module lsu_l1 #(
     // fire on a rank-held HIT — the same-row fill interlock refuses the LOAD
     // while an install to that row is pending, and a fill for that row cannot
     // be granted afterwards because the rank is holding the port request — so
-    // the bounce needs no rank-abort arm.
-    assign attempt_bounce = act_valid_q && stale_q;
+    // the bounce needs no rank-abort arm. `act_chain_gone` cannot fire on one
+    // either: it needs `act_merge_q`, and a disposition carrying it never asks
+    // for the port.
+    assign attempt_bounce = act_valid_q && (stale_q || act_chain_gone);
     assign attempt_retire = grant_hit || ms_alloc_valid;
 
     always_ff @(posedge clk) begin
@@ -1480,13 +1738,18 @@ module lsu_l1 #(
     // no-reset: the disposition and the response reason are read only while
     // act_valid_q / cmd_done_q (both reset) are set. THE FORK IS REGISTERED
     // HERE, with the verdict: `act_merge_q` takes the MSHR's same-line answer
-    // at the verdict cycle and the act uses it thereafter, which lifts the
-    // file's comparator bank out of the rank's load cone. It is safe because
-    // the answer cannot go stale in the unsafe direction — a same-line
-    // allocation would need a second client command, and only one is ever in
-    // flight, so `merge` can only fall 1 -> 0; and it falls only when the chain
-    // drains, which happens strictly after the install whose tag write sets
-    // `stale_q` and bounces the attempt before it can allocate.
+    // at the verdict cycle — the same answer `dz_kind` conjoined with the tag
+    // verdict — and the act uses it thereafter, which lifts the file's
+    // comparator bank out of the rank's load cone.
+    //
+    // THE ANSWER CAN ONLY FALL 1 -> 0. A same-line allocation would need a
+    // second client command and only one is ever in flight, so `merge` never
+    // rises under a latched disposition; it falls when the chain's last member
+    // drains. For a MISS disposition that fall is unreachable — it follows the
+    // install whose tag write sets `stale_q` and bounces the attempt first — but
+    // for a RESIDENT chaining disposition there is no install ahead of it and
+    // the fall IS reachable, which is why the act tests the live answer and
+    // BOUNCES rather than acting on a stale one (see the allocate).
     always_ff @(posedge clk) begin
         if (verdict_now) begin
             act_kind_q  <= dz_kind;
@@ -1635,26 +1898,26 @@ module lsu_l1 #(
     // discharged structurally, not by a comparator). Both key off the RANK's
     // grant, and both read the bookkeeping the rank captured at its load.
     //
-    // THE CLEAR IS QUALIFIED ON BOTH CYCLES. `ar_grew_q` carries a growth seen
-    // on any cycle the rank was waiting, and the live `chain_grew` carries one
-    // arriving on the grant cycle itself — which nothing could have registered
-    // in time. That second term is argued UNREACHABLE and kept anyway:
+    // THE CLEAR IS QUALIFIED ON BOTH CYCLES, AND THE LIVE TERM IS LOAD-BEARING.
+    // `ar_grew_q` carries a growth seen on any cycle the rank was waiting, and
+    // the live `chain_grew` carries one arriving on the grant cycle itself,
+    // which nothing could have registered in time. A merging allocate is no
+    // longer confined to the window before the chain's install — a RESIDENT
+    // access with a live chain merges too (RESIDENCY IS NOT THE HIT CONDITION),
+    // and its lookup runs entirely after the install, so it can land its
+    // allocate on any cycle of the chain's life, the last member's drain GRANT
+    // included. The live term is what covers that cycle. It costs one IDX_W
+    // equality off two registers, for a bit whose failure mode is the data loss
+    // the pin exists to prevent.
     //
-    //   A merging allocate needs a client command that MISSES on a line whose
-    //   chain still exists, so its lookup must precede that chain's tag
-    //   install at I. `stale_q` bounces any attempt whose window contains I,
-    //   which leaves exactly one last cycle at which a merging allocate can be
-    //   presented: I itself, where `stale_q` is set at the edge and the act
-    //   still reads it clear. The earliest drain grant for that chain is the
-    //   primary's replay at I+1 — its rank load is at I and its presentation
-    //   the cycle after — so an allocate and a drain grant for ONE chain are
-    //   always at least a cycle apart, and the only reachable overlap is the
-    //   allocate at I with the replay's LOAD at I, which the registered terms
-    //   cover.
-    //
-    // The term costs one IDX_W equality off two registers, and it makes the
-    // clear's guarantee independent of that argument — which is worth having
-    // for a bit whose failure mode is the data loss the pin exists to prevent.
+    // THE CYCLE AFTER THE GRANT IS COVERED AT THE ALLOCATE INSTEAD. A release is
+    // presented for one cycle before the file's valid bit falls, so at grant+1
+    // the same-line scan still matches the departing tail while this clear is
+    // already committed. No qualifier here can reach that cycle — the pulse is a
+    // flop by then — so the allocate is held for it (AN ALLOCATE IS HELD FOR THE
+    // CYCLE A CHAIN-CLOSING PIN CLEAR IS PRESENTED, at the allocate). The two
+    // rules tile the whole window: every cycle up to and including the grant is
+    // covered by a growth term, and the one cycle after it by the hold.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             pin_set_valid_q <= 1'b0;
@@ -1706,44 +1969,124 @@ module lsu_l1 #(
     end
 
     // ---- the write-through record ------------------------------------------
-    // The transport's registered write slot IS the accumulator: the tap's
-    // beats are merged in place under their own byte enables (a later
-    // beat's byte REPLACES an earlier one's — see the merge below) and the slot
-    // goes valid on the last one. One record exists in the whole design
-    // (§5.3.2's RTL note).
-    // THE RUN IS DELIMITED BY THE ARRAY, NOT COUNTED HERE. `tap_seen_q` is a
-    // first-beat detect — cleared at the grant the run is anchored to, set by
-    // any tap — and `ar_tap_last_q` closes the record. Neither term knows how
-    // many beats the array's walk takes, so the accumulate is correct for every
-    // walk length the port can run.
+    // Two slots, the transport's own write slot being the head; the tap's beats
+    // are merged in place under their own byte enables (a later beat's byte
+    // REPLACES an earlier one's — see the merge below) and the slot the run
+    // targeted closes on the last one. See THE WRITE-THROUGH PATH in the header
+    // for why there are two, why one accumulation is enough for both, and why
+    // the gate cannot admit a run with no free slot.
+    // THE RUN IS DELIMITED BY THE ARRAY, NOT COUNTED HERE. `tap_run_q` is a
+    // first-beat detect — set by a run's first tap, cleared by its `tap_last`
+    // — so no term here knows how many beats the array's walk takes and the
+    // accumulate is correct for every walk length the port can run. It is the
+    // RUN and not the GRANT that arms it, because with two records in flight a
+    // successor's grant can land inside its predecessor's tap window (the
+    // grants are N apart, the taps run to G+N+3) and would otherwise re-arm the
+    // detect mid-run.
     // THE WRITE PATH IS RESERVED AT THE RANK'S LOAD, NOT AT THE GRANT. The two
     // are different cycles, and `wthru_free` is tested at the load — so a
-    // reservation taken at the grant would leave the cycle in between open, a
-    // second SCATTER would be loaded into the freed rank, and its grant would
-    // re-arm the first-beat detect in the middle of the first store's tap run:
-    // the first record would lose beats and the second would inherit the
-    // first's bytes.
+    // reservation taken at the grant would leave the cycle in between open and
+    // a third SCATTER would be loaded into the freed rank against a count that
+    // had not yet risen.
+    logic scat_load;
+    logic tap_first;
+    logic acc_shadow;
+    logic shift_now;
+
+    assign scat_load  = ld_any && (ld_op == OP_SCATTER);
+    assign tap_first  = ar_tap_valid_q && !tap_run_q;
+    // THE TARGET IS CHOSEN AT THE RUN'S FIRST TAP AND HELD FOR THE RUN. The head
+    // takes the run only when nothing is pending anywhere — that is what keeps
+    // the hand-off in order — and the choice is latched because the head can
+    // drain mid-run.
+    assign acc_shadow = tap_first ? (mem_wr_req_valid_q || sh_hold_q)
+                                  : acc_shadow_q;
+    // The hand-off. It is a load enable on the head's flops and nothing else,
+    // and it may fire on the very cycle a new run writes beat 0 into the shadow:
+    // that edge moves the older record out and the younger record's first beat
+    // in, which is the one cycle the "shadow holds, head clear" state exists.
+    assign shift_now  = sh_hold_q && !mem_wr_req_valid_q;
+
+    // THE RECORD LEDGER. A two-deep in-order queue of reserved records' line
+    // addresses: pushed at the SCATTER's rank load (the reservation cycle the
+    // admission gate is tested at — see THE WRITE PATH IS RESERVED AT THE RANK'S
+    // LOAD above), popped at the transport's accept, and read by nothing but the
+    // gate itself and the §5.4 read hold. The pop shifts before the push, so a
+    // simultaneous accept and reservation is the ordinary one-in-one-out case
+    // rather than a special one. `ld_line` is the same wire the rank's own load
+    // takes, so the ledger's write adds no level the rank did not already have.
+    logic [1:0]          wrec_v_d;
+    logic [2*LADR_W-1:0] wrec_line_d;
+
+    always_comb begin
+        wrec_v_d    = wrec_v_q;
+        wrec_line_d = wrec_line_q;
+        if (wr_accept) begin
+            wrec_v_d    = {1'b0, wrec_v_q[1]};
+            wrec_line_d = {{LADR_W{1'b0}}, wrec_line_q[LADR_W +: LADR_W]};
+        end
+        if (scat_load) begin
+            if (!wrec_v_d[0]) begin
+                wrec_v_d[0]                   = 1'b1;
+                wrec_line_d[0 +: LADR_W]      = ld_line;
+            end else begin
+                wrec_v_d[1]                   = 1'b1;
+                wrec_line_d[LADR_W +: LADR_W] = ld_line;
+            end
+        end
+    end
+
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            wthru_busy_q       <= 1'b0;
-            tap_seen_q         <= 1'b0;
+            wrec_v_q <= 2'b00;
+        end else begin
+            wrec_v_q <= wrec_v_d;
+        end
+    end
+
+    // no-reset: each ledger line address is read only while its own valid bit
+    // (reset) is set, and every push writes its slot in full.
+    always_ff @(posedge clk) begin
+        wrec_line_q <= wrec_line_d;
+    end
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            tap_run_q          <= 1'b0;
+            sh_hold_q          <= 1'b0;
             mem_wr_req_valid_q <= 1'b0;
         end else begin
+            if (ar_tap_valid_q) begin
+                tap_run_q <= !ar_tap_last_q;
+            end
             if (wr_accept) begin
                 mem_wr_req_valid_q <= 1'b0;
-                wthru_busy_q       <= 1'b0;
             end
-            if (ld_any && (ld_op == OP_SCATTER)) begin
-                wthru_busy_q <= 1'b1;
+            if (shift_now) begin
+                sh_hold_q          <= 1'b0;
+                mem_wr_req_valid_q <= 1'b1;
             end
-            if (grant_scatter) begin
-                tap_seen_q <= 1'b0;
-            end else if (ar_tap_valid_q) begin
-                tap_seen_q <= 1'b1;
-                if (ar_tap_last_q) begin
+            // The run's close. A close into the head cannot coincide with a
+            // hand-off (a run reaches the head only when the shadow is empty,
+            // and only a close fills it), and a close into the shadow cannot
+            // coincide with one either (the shadow was empty when the run took
+            // it); the ordering below is what makes the record survive if
+            // either ever did.
+            if (ar_tap_valid_q && ar_tap_last_q) begin
+                if (acc_shadow) begin
+                    sh_hold_q          <= 1'b1;
+                end else begin
                     mem_wr_req_valid_q <= 1'b1;
                 end
             end
+        end
+    end
+
+    // no-reset: the target latch is read only while tap_run_q (reset) is set,
+    // and every run's first tap loads it.
+    always_ff @(posedge clk) begin
+        if (tap_first) begin
+            acc_shadow_q <= acc_shadow;
         end
     end
 
@@ -1765,29 +2108,71 @@ module lsu_l1 #(
     // (§5.3 *Write hit*) and arrives already resolved in the tap's products.
     // The ENABLES do OR: which bytes the store named is a union.
     //
-    // no-reset: the record is read only while mem_wr_req_valid_q (reset) is
-    // set, and every beat of a run writes the slice its byte enables name.
+    // THE LINE ADDRESS IS CAPTURED AT THE GRANT AND SPENT AT THE FIRST TAP.
+    // With two records in flight a successor's SCATTER grant can land inside
+    // its predecessor's tap window, so `wthru_addr_q` belongs to the run that
+    // has not started rather than to the one accumulating: the address is
+    // written into the target slot on the FIRST tap only, and by then the run
+    // that owns it has taken it (the successor's grant is at least N >= 4
+    // cycles behind, which is the first tap's own offset, and the flop still
+    // reads the older value on the cycle the two coincide).
+    //
+    // no-reset: each record is read only while its own valid (head) or hold
+    // (shadow) flag — both reset — is set, and every beat of a run writes the
+    // slice its byte enables name.
     always_ff @(posedge clk) begin
         if (grant_scatter) begin
             wthru_addr_q <= ar_line_q;
         end
-        if (ar_tap_valid_q) begin
+    end
+
+    always_ff @(posedge clk) begin
+        if (ar_tap_valid_q && !acc_shadow) begin
             for (int unsigned by = 0; by < LINE_BE_W; by++) begin
                 if (ar_tap_be_q[by]) begin
                     mem_wr_req_data_q[by*8 +: 8] <= ar_tap_data_q[by*8 +: 8];
-                end else if (!tap_seen_q) begin
+                end else if (!tap_run_q) begin
                     // A run's first beat clears what it does not name, so an
                     // unnamed byte is a defined zero under a clear enable
                     // rather than the previous record's residue.
                     mem_wr_req_data_q[by*8 +: 8] <= 8'h00;
                 end
             end
-            if (!tap_seen_q) begin
-                mem_wr_req_be_q <= ar_tap_be_q;
+            if (!tap_run_q) begin
+                mem_wr_req_be_q   <= ar_tap_be_q;
+                mem_wr_req_addr_q <= {wthru_addr_q, {BOFF_W{1'b0}}};
             end else begin
-                mem_wr_req_be_q <= mem_wr_req_be_q | ar_tap_be_q;
+                mem_wr_req_be_q   <= mem_wr_req_be_q | ar_tap_be_q;
             end
-            mem_wr_req_addr_q <= {wthru_addr_q, {BOFF_W{1'b0}}};
+        end else if (shift_now) begin
+            // The hand-off, wholesale and combinational-free. It cannot collide
+            // with the branch above: a run reaches the head only when the
+            // shadow was empty at its first tap, and only a close fills the
+            // shadow, so no cycle both accumulates into the head and hands one
+            // over.
+            mem_wr_req_data_q <= sh_data_q;
+            mem_wr_req_be_q   <= sh_be_q;
+            mem_wr_req_addr_q <= sh_addr_q;
+        end
+    end
+
+    // The shadow, merged by exactly the same rule. Its record is read only by
+    // the hand-off above.
+    always_ff @(posedge clk) begin
+        if (ar_tap_valid_q && acc_shadow) begin
+            for (int unsigned by = 0; by < LINE_BE_W; by++) begin
+                if (ar_tap_be_q[by]) begin
+                    sh_data_q[by*8 +: 8] <= ar_tap_data_q[by*8 +: 8];
+                end else if (!tap_run_q) begin
+                    sh_data_q[by*8 +: 8] <= 8'h00;
+                end
+            end
+            if (!tap_run_q) begin
+                sh_be_q   <= ar_tap_be_q;
+                sh_addr_q <= {wthru_addr_q, {BOFF_W{1'b0}}};
+            end else begin
+                sh_be_q   <= sh_be_q | ar_tap_be_q;
+            end
         end
     end
 
@@ -1799,8 +2184,8 @@ module lsu_l1 #(
     assign idle_now = !busy_q && !act_valid_q && !ar_valid_q
                       && (fill_q == F_IDLE)
                       && !sk_head_valid_q && (ms_active_q == '0)
-                      && !wthru_busy_q && !mem_wr_req_valid_q
-                      && !ms_drain_valid_q;
+                      && (wrec_v_q == 2'b00) && !mem_wr_req_valid_q
+                      && !sh_hold_q && !ms_drain_valid_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin

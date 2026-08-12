@@ -77,7 +77,14 @@ namespace {
 
 // ---------------------------------------------------------------------------
 // Geometry, restated from the shipped defaults rather than read from the DUT:
-// LANES 32, WORD_W 32, NUM_WARPS 8 (lsu_pkg), CLIENT_TAG_W 16.
+// LANES 32, WORD_W 32, NUM_WARPS 8 (lsu_pkg), ENTRIES 4, CLIENT_TAG_W 16.
+//
+// A BUFFER IS A ROW = {warp, entry} = warp * ENTRIES + entry. Every per-buffer
+// structure in the DUT — the busy vector, the control state, the value RAM's
+// rows and the round-robin pick — is indexed that way, and the tag carries both
+// fields (THE TAG CONVENTION). The scenarios below name a warp and an entry;
+// most of them use entry 0 because what they pin is not entry-dependent, and
+// the randomized sweep is what drives the whole row space.
 // ---------------------------------------------------------------------------
 constexpr uint32_t kLanes = 32;
 constexpr uint32_t kBeatLanes = 8;
@@ -85,7 +92,19 @@ constexpr uint32_t kBeats = kLanes / kBeatLanes;
 constexpr uint32_t kBeatLaneMask = (1u << kBeatLanes) - 1u;
 constexpr uint32_t kWarps = 8;
 constexpr uint32_t kWarpMask = kWarps - 1u;
+constexpr uint32_t kEntries = 4;
+constexpr uint32_t kEntryMask = kEntries - 1u;
+constexpr uint32_t kRows = kWarps * kEntries;
+constexpr uint32_t kRowMask = kRows - 1u;
 constexpr uint32_t kFullMask = 0xFFFFFFFFu;
+
+// The flat row index, and the busy-vector bit that names it.
+constexpr uint32_t row_of(uint32_t warp, uint32_t entry) {
+    return warp * kEntries + entry;
+}
+constexpr uint32_t row_bit(uint32_t warp, uint32_t entry) {
+    return 1u << row_of(warp, entry);
+}
 
 using Row = std::array<uint32_t, kLanes>;
 using BeatWords = std::array<uint32_t, kBeatLanes>;
@@ -102,18 +121,19 @@ using BeatWords = std::array<uint32_t, kBeatLanes>;
         REQUIRE(gb_ok);                \
     } while (0)
 
-// A distinctive word per (warp, lane, generation), so a value that landed in
-// the wrong row, the wrong lane, or came from a previous load is not
-// mistakable for the right one.
-uint32_t make_word(uint32_t warp, uint32_t lane, uint32_t gen) {
-    return (warp * 0x01000000u) ^ (lane * 0x00010000u) ^ (gen * 0x9E3779B9u) ^
+// A distinctive word per (row, lane, generation), so a value that landed in
+// the wrong row — a neighbouring warp's OR a neighbouring entry of the same
+// warp's — the wrong lane, or came from a previous load is not mistakable for
+// the right one.
+uint32_t make_word(uint32_t row, uint32_t lane, uint32_t gen) {
+    return (row * 0x01000000u) ^ (lane * 0x00010000u) ^ (gen * 0x9E3779B9u) ^
            0xA5A50000u ^ (lane + 1u);
 }
 
-Row make_row(uint32_t warp, uint32_t gen) {
+Row make_row(uint32_t row, uint32_t gen) {
     Row r{};
     for (uint32_t l = 0; l < kLanes; l++) {
-        r[l] = make_word(warp, l, gen);
+        r[l] = make_word(row, l, gen);
     }
     return r;
 }
@@ -133,17 +153,20 @@ std::string hex(uint32_t v) {
 struct Stim {
     bool claim = false;
     uint32_t claim_warp = 0;
+    uint32_t claim_entry = 0;
     uint32_t claim_dest = 0;
     uint32_t claim_mask = kFullMask;
 
     // The fill's CONTROL pulse: the completion event, on the run's last beat.
     bool fill = false;
     uint32_t fill_warp = 0;
+    uint32_t fill_entry = 0;
     uint32_t fill_mask = 0;
 
     // The fill's DATA beat: one byte-enabled RAM write.
     bool beat = false;
     uint32_t beat_warp = 0;
+    uint32_t beat_entry = 0;
     uint32_t beat_phase = 0;
     uint32_t beat_srv = 0;         // beat-local, kBeatLanes bits
     bool beat_last = false;
@@ -188,49 +211,53 @@ enum RefState { REF_IDLE = 0, REF_PICK = 1, REF_READ = 2, REF_PRESENT = 3 };
 // DUT.
 // ---------------------------------------------------------------------------
 struct Ref {
-    // §5.2.1's per-buffer control state.
-    std::array<bool, kWarps> busy{};
-    std::array<uint32_t, kWarps> dest{};
-    std::array<uint32_t, kWarps> expected{};
-    std::array<uint32_t, kWarps> slot_valid{};
+    // §5.2.1's per-buffer control state, one set per ROW = {warp, entry}.
+    std::array<bool, kRows> busy{};
+    std::array<uint32_t, kRows> dest{};
+    std::array<uint32_t, kRows> expected{};
+    std::array<uint32_t, kRows> slot_valid{};
 
     // The value RAM: power-up zeros, no reset (BRAM has none).
-    std::array<Row, kWarps> row{};
+    std::array<Row, kRows> row{};
 
     // The wrapper's read path, modeled clause by clause (artifact 4).
     Row rd_s1{};
     Row rd_s2{};
     bool ren_s1 = false;
 
-    // The presentation sequencer.
+    // The presentation sequencer. `wbr_row` is the pick register; the DUT's
+    // `wbr_warp_q` is its warp half.
     int state = REF_IDLE;
     uint32_t rr = 0;
     bool wbr_valid = false;
-    uint32_t wbr_warp = 0;
+    uint32_t wbr_row = 0;
     uint32_t wbr_dest = 0;
     uint32_t wbr_mask = 0;
 
-    bool complete(uint32_t w) const {
-        return busy[w] && (slot_valid[w] == expected[w]);
+    uint32_t wbr_warp() const { return wbr_row / kEntries; }
+
+    bool complete(uint32_t r) const {
+        return busy[r] && (slot_valid[r] == expected[r]);
     }
-    bool candidate(uint32_t w) const { return complete(w) && dest[w] != 0u; }
-    bool dropping(uint32_t w) const { return complete(w) && dest[w] == 0u; }
+    bool candidate(uint32_t r) const { return complete(r) && dest[r] != 0u; }
+    bool dropping(uint32_t r) const { return complete(r) && dest[r] == 0u; }
 
     bool any_candidate() const {
-        for (uint32_t w = 0; w < kWarps; w++) {
-            if (candidate(w)) {
+        for (uint32_t r = 0; r < kRows; r++) {
+            if (candidate(r)) {
                 return true;
             }
         }
         return false;
     }
 
-    // The round-robin pick: the first candidate at or after the pointer.
+    // The round-robin pick: the first candidate at or after the pointer, over
+    // the FLAT (warp, entry) row space.
     uint32_t pick() const {
-        for (uint32_t k = 0; k < kWarps; k++) {
-            const uint32_t w = (rr + k) & kWarpMask;
-            if (candidate(w)) {
-                return w;
+        for (uint32_t k = 0; k < kRows; k++) {
+            const uint32_t r = (rr + k) & kRowMask;
+            if (candidate(r)) {
+                return r;
             }
         }
         return rr;
@@ -241,9 +268,9 @@ struct Ref {
     bool pick_go() const { return state == REF_IDLE && any_candidate(); }
     bool rd_go() const { return state == REF_PICK; }
 
-    // The lanes a legal fill may still target for this warp.
-    uint32_t remaining(uint32_t w) const {
-        return expected[w] & ~slot_valid[w];
+    // The lanes a legal fill may still target for this row.
+    uint32_t remaining(uint32_t r) const {
+        return expected[r] & ~slot_valid[r];
     }
 
     // One clock edge. Everything is computed from the pre-edge state first,
@@ -268,9 +295,9 @@ struct Ref {
         // The RAM's read path sees the row as it was BEFORE this edge's write,
         // addressed by the winner registered on the previous edge. The winner's
         // metadata is read from the same index and on the same cycle.
-        const Row pre = row[wbr_warp];
-        const uint32_t sel_dest = dest[wbr_warp];
-        const uint32_t sel_exp = expected[wbr_warp];
+        const Row pre = row[wbr_row];
+        const uint32_t sel_dest = dest[wbr_row];
+        const uint32_t sel_exp = expected[wbr_row];
         if (ren_s1) {
             rd_s2 = rd_s1;
         }
@@ -283,47 +310,49 @@ struct Ref {
         // row, its serve bits placed at its phase selecting which lanes land.
         // A beat with no served lane writes nothing, which the wrapper defines.
         if (s.beat) {
+            const uint32_t br = row_of(s.beat_warp, s.beat_entry);
             for (uint32_t l = 0; l < kBeatLanes; l++) {
                 if ((s.beat_srv >> l) & 1u) {
-                    row[s.beat_warp][s.beat_phase * kBeatLanes + l] =
-                        s.beat_data[l];
+                    row[br][s.beat_phase * kBeatLanes + l] = s.beat_data[l];
                 }
             }
         }
 
         // Per-buffer control state. Claim > release/drop > fill, the DUT's
         // tie-break; the three are mutually exclusive per warp by contract.
-        std::array<bool, kWarps> drop{};
-        for (uint32_t w = 0; w < kWarps; w++) {
-            drop[w] = dropping(w);
+        std::array<bool, kRows> drop{};
+        for (uint32_t r = 0; r < kRows; r++) {
+            drop[r] = dropping(r);
         }
-        for (uint32_t w = 0; w < kWarps; w++) {
-            const bool claim_w = s.claim && s.claim_warp == w;
-            const bool rel_w = (accept_fire && wbr_warp == w) || drop[w];
-            const bool fill_w = s.fill && s.fill_warp == w;
-            if (claim_w) {
-                busy[w] = true;
-                dest[w] = s.claim_dest;
-                expected[w] = s.claim_mask;
-                slot_valid[w] = 0u;
-            } else if (rel_w) {
-                busy[w] = false;
-                slot_valid[w] = 0u;
-            } else if (fill_w) {
-                slot_valid[w] |= s.fill_mask;
+        const uint32_t claim_row = row_of(s.claim_warp, s.claim_entry);
+        const uint32_t fill_row = row_of(s.fill_warp, s.fill_entry);
+        for (uint32_t r = 0; r < kRows; r++) {
+            const bool claim_r = s.claim && claim_row == r;
+            const bool rel_r = (accept_fire && wbr_row == r) || drop[r];
+            const bool fill_r = s.fill && fill_row == r;
+            if (claim_r) {
+                busy[r] = true;
+                dest[r] = s.claim_dest;
+                expected[r] = s.claim_mask;
+                slot_valid[r] = 0u;
+            } else if (rel_r) {
+                busy[r] = false;
+                slot_valid[r] = 0u;
+            } else if (fill_r) {
+                slot_valid[r] |= s.fill_mask;
             }
         }
 
         // The sequencer.
         if (go_pick) {
-            wbr_warp = sel;
+            wbr_row = sel;
         }
         if (go_read) {
             wbr_dest = sel_dest;
             wbr_mask = sel_exp;
         }
         if (accept_fire) {
-            rr = (wbr_warp + 1u) & kWarpMask;
+            rr = (wbr_row + 1u) & kRowMask;
         }
         state = state_d;
         wbr_valid = (state_d == REF_PRESENT);
@@ -341,9 +370,9 @@ struct Ref {
 
     uint32_t busy_bits() const {
         uint32_t b = 0;
-        for (uint32_t w = 0; w < kWarps; w++) {
-            if (busy[w]) {
-                b |= (1u << w);
+        for (uint32_t r = 0; r < kRows; r++) {
+            if (busy[r]) {
+                b |= (1u << r);
             }
         }
         return b;
@@ -365,7 +394,7 @@ public:
     // Legality-guard state for the beat face's run-shape contract: whether a
     // fill run is open, whose it is, and which lanes its beats have served.
     bool run_open_ = false;
-    uint32_t run_warp_ = 0;
+    uint32_t run_row_ = 0;
     uint32_t run_srv_ = 0;
 
     Unit() {
@@ -389,6 +418,7 @@ public:
     void idle_inputs() {
         dut.gcl_valid_q = 0;
         dut.gcl_warp_q = 0;
+        dut.gcl_entry_q = 0;
         dut.gcl_dest_q = 0;
         dut.gcl_mask_q = 0;
         dut.wb_valid_q = 0;
@@ -413,15 +443,18 @@ public:
         if (s.claim) {
             dut.gcl_valid_q = 1;
             dut.gcl_warp_q = static_cast<uint8_t>(s.claim_warp & kWarpMask);
+            dut.gcl_entry_q = static_cast<uint8_t>(s.claim_entry & kEntryMask);
             dut.gcl_dest_q = static_cast<uint8_t>(s.claim_dest & 0x1Fu);
             dut.gcl_mask_q = s.claim_mask;
         }
         if (s.fill) {
             dut.wb_valid_q = 1;
             dut.wb_mask_q = s.fill_mask;
+            // THE TAG CONVENTION: warp in the low WARP_W bits, entry above it.
             // The tag's upper bits carry a pattern this unit must ignore.
-            dut.wb_tag_q = static_cast<uint16_t>((s.fill_warp & kWarpMask) |
-                                                 0xBE00u);
+            dut.wb_tag_q = static_cast<uint16_t>(
+                (s.fill_warp & kWarpMask) |
+                ((s.fill_entry & kEntryMask) << 3) | 0xBE00u);
         }
         if (s.beat) {
             dut.wbb_valid_q = 1;
@@ -431,8 +464,9 @@ public:
             // A DIFFERENT upper-bit pattern from the control face's, so a DUT
             // that crossed the two tags is caught rather than agreeing by
             // accident.
-            dut.wbb_tag_q = static_cast<uint16_t>((s.beat_warp & kWarpMask) |
-                                                  0x4700u);
+            dut.wbb_tag_q = static_cast<uint16_t>(
+                (s.beat_warp & kWarpMask) |
+                ((s.beat_entry & kEntryMask) << 3) | 0x4700u);
             for (uint32_t l = 0; l < kBeatLanes; l++) {
                 dut.wbb_data_q[l] = s.beat_data[l];
             }
@@ -476,10 +510,10 @@ public:
         if (!ref.wbr_valid) {
             return;
         }
-        GB_CHECK(dut.wbr_warp_q == ref.wbr_warp,
+        GB_CHECK(dut.wbr_warp_q == ref.wbr_warp(),
                  label << " @cycle " << cycle << ": wbr_warp_q was "
                        << static_cast<unsigned>(dut.wbr_warp_q) << ", want "
-                       << ref.wbr_warp);
+                       << ref.wbr_warp());
         GB_CHECK(dut.wbr_dest_q == ref.wbr_dest,
                  label << " @cycle " << cycle << ": wbr_dest_q was "
                        << static_cast<unsigned>(dut.wbr_dest_q) << ", want "
@@ -504,39 +538,42 @@ public:
     // The producer obligations the unguarded faces put on this TB. A scenario
     // that would violate one is a broken test.
     void assert_legal(const Stim& s, const std::string& label) {
+        const uint32_t claim_row = row_of(s.claim_warp, s.claim_entry);
+        const uint32_t fill_row = row_of(s.fill_warp, s.fill_entry);
+        const uint32_t beat_row = row_of(s.beat_warp, s.beat_entry);
         if (s.claim) {
-            GB_CHECK(!ref.busy[s.claim_warp],
+            GB_CHECK(!ref.busy[claim_row],
                      label << " @cycle " << cycle
-                           << ": the scenario would claim busy warp "
-                           << s.claim_warp << " — ILLEGAL at this face");
+                           << ": the scenario would claim busy row "
+                           << claim_row << " — ILLEGAL at this face");
         }
         if (s.fill) {
-            GB_CHECK(ref.busy[s.fill_warp],
+            GB_CHECK(ref.busy[fill_row],
                      label << " @cycle " << cycle
-                           << ": the scenario would fill idle warp "
-                           << s.fill_warp << " — ILLEGAL at this face");
-            GB_CHECK(!ref.complete(s.fill_warp),
+                           << ": the scenario would fill idle row "
+                           << fill_row << " — ILLEGAL at this face");
+            GB_CHECK(!ref.complete(fill_row),
                      label << " @cycle " << cycle
                            << ": the scenario would fill the COMPLETE buffer of "
-                              "warp " << s.fill_warp << " — ILLEGAL at this face");
-            GB_CHECK((s.fill_mask & ~ref.remaining(s.fill_warp)) == 0u,
+                              "row " << fill_row << " — ILLEGAL at this face");
+            GB_CHECK((s.fill_mask & ~ref.remaining(fill_row)) == 0u,
                      label << " @cycle " << cycle
                            << ": the scenario would refill a lane or reach "
-                              "outside expected_mask on warp " << s.fill_warp);
+                              "outside expected_mask on row " << fill_row);
             GB_CHECK(s.fill_mask != 0u,
                      label << " @cycle " << cycle
                            << ": a fill with an empty mask is not a fill");
         }
         if (s.beat) {
-            GB_CHECK(ref.busy[s.beat_warp],
+            GB_CHECK(ref.busy[beat_row],
                      label << " @cycle " << cycle
                            << ": the scenario would write a fill beat into "
-                              "idle warp " << s.beat_warp
+                              "idle row " << beat_row
                            << " — ILLEGAL at this face");
-            GB_CHECK(!ref.complete(s.beat_warp),
+            GB_CHECK(!ref.complete(beat_row),
                      label << " @cycle " << cycle
                            << ": the scenario would write a fill beat into the "
-                              "COMPLETE buffer of warp " << s.beat_warp
+                              "COMPLETE buffer of row " << beat_row
                            << " — ILLEGAL, and the clause the unit's "
                               "RDW-unreachability argument rests on");
             GB_CHECK(s.beat_phase < kBeats,
@@ -546,14 +583,14 @@ public:
             // never interleave, and a run serves each lane at most once,
             // inside the target's remaining (unfilled, expected) lanes.
             if (run_open_) {
-                GB_CHECK(s.beat_warp == run_warp_,
+                GB_CHECK(beat_row == run_row_,
                          label << " @cycle " << cycle
-                               << ": a beat for warp " << s.beat_warp
-                               << " interleaved into warp " << run_warp_
+                               << ": a beat for row " << beat_row
+                               << " interleaved into row " << run_row_
                                << "'s open run — ILLEGAL at this face");
             } else {
                 run_open_ = true;
-                run_warp_ = s.beat_warp;
+                run_row_  = beat_row;
                 run_srv_  = 0u;
             }
             const uint32_t placed = s.beat_srv << (s.beat_phase * kBeatLanes);
@@ -561,21 +598,21 @@ public:
                      label << " @cycle " << cycle
                            << ": the run re-served a lane (accum "
                            << hex(run_srv_) << ", beat " << hex(placed) << ")");
-            GB_CHECK((placed & ~ref.remaining(s.beat_warp)) == 0u,
+            GB_CHECK((placed & ~ref.remaining(beat_row)) == 0u,
                      label << " @cycle " << cycle
-                           << ": a beat served a lane outside warp "
-                           << s.beat_warp << "'s remaining expected lanes");
+                           << ": a beat served a lane outside row "
+                           << beat_row << "'s remaining expected lanes");
             run_srv_ |= placed;
         }
-        // The control pulse closes its run: same warp (the tag), and the
+        // The control pulse closes its run: same ROW (both tag fields), and the
         // run's beats served exactly the pulse's lanes, each once. Checked
         // AFTER the beat block because the last beat shares the pulse's cycle
         // and must be accumulated before the closure compares.
         if (s.fill && run_open_) {
-            GB_CHECK(s.fill_warp == run_warp_,
+            GB_CHECK(fill_row == run_row_,
                      label << " @cycle " << cycle
-                           << ": the control pulse named warp " << s.fill_warp
-                           << " over warp " << run_warp_
+                           << ": the control pulse named row " << fill_row
+                           << " over row " << run_row_
                            << "'s open run — ILLEGAL at this face");
             GB_CHECK(run_srv_ == s.fill_mask,
                      label << " @cycle " << cycle
@@ -620,12 +657,14 @@ public:
         present();
     }
 
-    // Claim, checking the face is free first.
+    // Claim, checking the face is free first. The entry defaults to 0: a
+    // scenario names one only when what it pins is entry-dependent.
     void claim(uint32_t warp, uint32_t dest, uint32_t mask,
-               const std::string& label) {
+               const std::string& label, uint32_t entry = 0) {
         Stim s;
         s.claim = true;
         s.claim_warp = warp;
+        s.claim_entry = entry;
         s.claim_dest = dest;
         s.claim_mask = mask;
         step(s, label);
@@ -636,13 +675,15 @@ public:
     // so a scenario times an accept or any other event against the fill's
     // COMPLETION — the one event the control machinery keys on.
     void fill_tail(uint32_t warp, uint32_t mask, const Row& data, bool split,
-                   const Stim& tail, const std::string& label) {
+                   const Stim& tail, const std::string& label,
+                   uint32_t entry = 0) {
         const std::vector<Beat> bs = beats_of(mask, split);
         for (size_t i = 0; i < bs.size(); i++) {
             const bool last = (i + 1 == bs.size());
             Stim s = last ? tail : Stim{};
             s.beat = true;
             s.beat_warp = warp;
+            s.beat_entry = entry;
             s.beat_phase = bs[i].phase;
             s.beat_srv = bs[i].srv;
             s.beat_last = last;
@@ -652,6 +693,7 @@ public:
             if (last) {
                 s.fill = true;
                 s.fill_warp = warp;
+                s.fill_entry = entry;
                 s.fill_mask = mask;
             }
             step(s, label);
@@ -659,8 +701,8 @@ public:
     }
 
     void fill(uint32_t warp, uint32_t mask, const Row& data,
-              const std::string& label) {
-        fill_tail(warp, mask, data, false, Stim{}, label);
+              const std::string& label, uint32_t entry = 0) {
+        fill_tail(warp, mask, data, false, Stim{}, label, entry);
     }
 
     // Runs idle cycles until a request is up (bounded), then returns the cycle
@@ -731,7 +773,7 @@ TEST_CASE("lsu_gather_file: reset clears an in-flight load and the file is "
     u.claim(3u, 7u, kFullMask, "pre-reset claim");
     u.fill(3u, 0x0000FFFFu, d, "pre-reset partial fill");
     u.idle("pre-reset settle");
-    GB_CHECK(u.dut.gb_busy_q == 0x08u,
+    GB_CHECK(u.dut.gb_busy_q == row_bit(3u, 0u),
              "the pre-reset claim never took: " << hex(u.dut.gb_busy_q));
 
     u.pulse_reset(3);
@@ -925,7 +967,8 @@ TEST_CASE("lsu_gather_file: buffers of different warps assemble independently "
         groups[i] = split_mask(kFullMask, 4u);
         u.claim(warps[i], dests[i], kFullMask, "concurrent claim");
     }
-    GB_CHECK(u.dut.gb_busy_q == 0xA5u,
+    GB_CHECK(u.dut.gb_busy_q == (row_bit(0u, 0u) | row_bit(2u, 0u) |
+                                 row_bit(5u, 0u) | row_bit(7u, 0u)),
              "the four claims did not land on warps 0, 2, 5 and 7: "
                  << hex(u.dut.gb_busy_q));
 
@@ -1063,13 +1106,13 @@ TEST_CASE("lsu_gather_file: an x0 load is dropped and does not perturb the "
     // — which is the cycle the accept is driven.
     u.fill(4u, 0x0000FFFFu, make_row(4u, 73u), "x0 order: partial fill w4");
     u.fill(4u, 0xFFFF0000u, make_row(4u, 73u), "x0 order: last fill w4");
-    GB_CHECK((u.dut.gb_busy_q & 0x10u) != 0u,
+    GB_CHECK((u.dut.gb_busy_q & row_bit(4u, 0u)) != 0u,
              "warp 4 released before its load was complete");
 
     u.accept("x0 order: accept w0 on the cycle w4 drops");
 
     u.present();
-    GB_CHECK((u.dut.gb_busy_q & 0x10u) == 0u,
+    GB_CHECK((u.dut.gb_busy_q & row_bit(4u, 0u)) == 0u,
              "the x0 buffer did not release on the cycle it completed");
     u.check("x0 order: after the coincident accept and drop");
     u.take_edge(Stim{});
@@ -1107,7 +1150,7 @@ TEST_CASE("lsu_gather_file: an x0 load releases the cycle it completes and "
     for (uint32_t w = 0; w < kWarps; w++) {
         u.claim(w, 0u, kFullMask, "x0 run claim");
     }
-    GB_CHECK(u.dut.gb_busy_q == 0xFFu,
+    GB_CHECK(u.dut.gb_busy_q == u.ref.busy_bits(),
              "not every buffer took its x0 claim: " << hex(u.dut.gb_busy_q));
 
     for (uint32_t w = 0; w < kWarps; w++) {
@@ -1115,7 +1158,7 @@ TEST_CASE("lsu_gather_file: an x0 load releases the cycle it completes and "
         // next cycle and released at the end of it.
         u.fill(w, kFullMask, make_row(w, 80u + w), "x0 run fill");
         u.present();
-        GB_CHECK((u.dut.gb_busy_q & (1u << w)) != 0u,
+        GB_CHECK((u.dut.gb_busy_q & row_bit(w, 0u)) != 0u,
                  "warp " << w << " released on its COMPLETION cycle rather "
                                  "than at the end of it");
         GB_CHECK(u.dut.wbr_valid_q == 0,
@@ -1123,7 +1166,7 @@ TEST_CASE("lsu_gather_file: an x0 load releases the cycle it completes and "
         u.check("x0 run: completion cycle");
         u.take_edge(Stim{});
         u.present();
-        GB_CHECK((u.dut.gb_busy_q & (1u << w)) == 0u,
+        GB_CHECK((u.dut.gb_busy_q & row_bit(w, 0u)) == 0u,
                  "warp " << w << "'s x0 buffer was still busy one cycle after "
                                  "completion — the drop is not immediate");
         u.check("x0 run: release cycle");
@@ -1167,14 +1210,14 @@ TEST_CASE("lsu_gather_file: a warp re-claimed the cycle after an x0 drop "
     // The completion cycle: the drop fires on this edge and the busy bit is
     // still up, so a claim here would be illegal.
     u.present();
-    GB_CHECK((u.dut.gb_busy_q & 0x40u) != 0u,
+    GB_CHECK((u.dut.gb_busy_q & row_bit(6u, 0u)) != 0u,
              "warp 6 released before its drop edge");
     u.check("drop-reclaim: the drop cycle");
     u.take_edge(Stim{});
 
     // The first legal cycle: busy is down, and the re-claim lands here.
     u.present();
-    GB_CHECK((u.dut.gb_busy_q & 0x40u) == 0u,
+    GB_CHECK((u.dut.gb_busy_q & row_bit(6u, 0u)) == 0u,
              "warp 6's x0 buffer was still busy the cycle after its drop");
     u.take_edge(Stim{});
     u.claim(6u, 24u, 0x0000'00FFu, "drop-reclaim: the re-claim");
@@ -1332,7 +1375,7 @@ TEST_CASE("lsu_gather_file: a warp re-claims on the first cycle its busy bit "
         u.accept("back-to-back accept");
         // The very next cycle: the busy bit is down and the re-claim is legal.
         u.present();
-        GB_CHECK((u.dut.gb_busy_q & 0x80u) == 0u,
+        GB_CHECK((u.dut.gb_busy_q & row_bit(7u, 0u)) == 0u,
                  "warp 7's busy bit did not clear on the cycle after accept");
         u.take_edge(Stim{});
     }
@@ -1421,17 +1464,20 @@ TEST_CASE("lsu_gather_file: randomized claim/fill/accept sweep",
     int64_t accepts = 0;
     int64_t same_cycle_fill_accept = 0;
     int64_t multi_candidate_cycles = 0;
+    int64_t multi_entry_cycles = 0;
     int64_t all_busy_cycles = 0;
     uint32_t gen = 200;
 
     // What each busy buffer was claimed with, so the checker can prove the
-    // retired data is the load's own.
-    std::array<Row, kWarps> expect_row{};
+    // retired data is the load's own — indexed by ROW, so a value that landed
+    // in a neighbouring ENTRY of the same warp is as visible as one that landed
+    // in a neighbouring warp.
+    std::array<Row, kRows> expect_row{};
 
     // The fill run currently streaming (see below): at most one exists, so its
     // beats can never interleave with another fill's.
     bool run_live = false;
-    uint32_t run_warp = 0;
+    uint32_t run_row = 0;
     uint32_t run_mask = 0;
     std::vector<Beat> run_beats;
     size_t run_next = 0;
@@ -1439,17 +1485,20 @@ TEST_CASE("lsu_gather_file: randomized claim/fill/accept sweep",
     for (int64_t t = 0; t < kCycles; t++) {
         Stim s;
 
-        // At most one claim per cycle, never onto a busy warp.
-        std::vector<uint32_t> free_warps;
-        for (uint32_t w = 0; w < kWarps; w++) {
-            if (!u.ref.busy[w]) {
-                free_warps.push_back(w);
+        // At most one claim per cycle, never onto a busy ROW. The sweep claims
+        // across the whole (warp, entry) space, which is what exercises several
+        // entries of one warp in flight at once.
+        std::vector<uint32_t> free_rows;
+        for (uint32_t r = 0; r < kRows; r++) {
+            if (!u.ref.busy[r]) {
+                free_rows.push_back(r);
             }
         }
-        if (!free_warps.empty() && (rng() % 100u) < 45u) {
-            const uint32_t w = free_warps[rng() % free_warps.size()];
+        if (!free_rows.empty() && (rng() % 100u) < 45u) {
+            const uint32_t r = free_rows[rng() % free_rows.size()];
             s.claim = true;
-            s.claim_warp = w;
+            s.claim_warp = r / kEntries;
+            s.claim_entry = r % kEntries;
             // One claim in five is an x0 destination (the drop path).
             s.claim_dest = ((rng() % 5u) == 0u) ? 0u : (1u + (rng() % 31u));
             // A spread of active masks, including the fully-converged one.
@@ -1461,7 +1510,7 @@ TEST_CASE("lsu_gather_file: randomized claim/fill/accept sweep",
                 mask = rng() | (1u << (rng() % kLanes));
             }
             s.claim_mask = mask;
-            expect_row[w] = make_row(w, gen++);
+            expect_row[r] = make_row(r, gen++);
         }
 
         // ONE FILL RUN AT A TIME (the L1's single extraction port), streaming
@@ -1470,15 +1519,15 @@ TEST_CASE("lsu_gather_file: randomized claim/fill/accept sweep",
         // control pulse has gone by, which is what makes beats non-interleaved.
         if (!run_live) {
             std::vector<uint32_t> fillable;
-            for (uint32_t w = 0; w < kWarps; w++) {
-                if (u.ref.busy[w] && !u.ref.complete(w) &&
-                    u.ref.remaining(w) != 0u) {
-                    fillable.push_back(w);
+            for (uint32_t r = 0; r < kRows; r++) {
+                if (u.ref.busy[r] && !u.ref.complete(r) &&
+                    u.ref.remaining(r) != 0u) {
+                    fillable.push_back(r);
                 }
             }
             if (!fillable.empty() && (rng() % 100u) < 60u) {
-                const uint32_t w = fillable[rng() % fillable.size()];
-                const uint32_t rem = u.ref.remaining(w);
+                const uint32_t r = fillable[rng() % fillable.size()];
+                const uint32_t rem = u.ref.remaining(r);
                 // A "line request" grouping: a random subset of the remaining
                 // lanes, and sometimes all of them.
                 uint32_t sub = ((rng() % 100u) < 35u) ? rem : (rem & rng());
@@ -1488,7 +1537,7 @@ TEST_CASE("lsu_gather_file: randomized claim/fill/accept sweep",
                     sub = rem & (~rem + 1u);
                 }
                 run_live = true;
-                run_warp = w;
+                run_row = r;
                 run_mask = sub;
                 // One run in three straddles quarters, so a phase's lanes
                 // arrive across two beats rather than one.
@@ -1500,17 +1549,19 @@ TEST_CASE("lsu_gather_file: randomized claim/fill/accept sweep",
             const Beat& b = run_beats[run_next];
             const bool last = (run_next + 1u == run_beats.size());
             s.beat = true;
-            s.beat_warp = run_warp;
+            s.beat_warp = run_row / kEntries;
+            s.beat_entry = run_row % kEntries;
             s.beat_phase = b.phase;
             s.beat_srv = b.srv;
             s.beat_last = last;
             for (uint32_t l = 0; l < kBeatLanes; l++) {
                 s.beat_data[l] =
-                    expect_row[run_warp][b.phase * kBeatLanes + l];
+                    expect_row[run_row][b.phase * kBeatLanes + l];
             }
             if (last) {
                 s.fill = true;
-                s.fill_warp = run_warp;
+                s.fill_warp = s.beat_warp;
+                s.fill_entry = s.beat_entry;
                 s.fill_mask = run_mask;
             }
         }
@@ -1528,16 +1579,16 @@ TEST_CASE("lsu_gather_file: randomized claim/fill/accept sweep",
             u.assert_legal(s, "sweep");
             u.check("sweep");
             const Row got = u.wbr_data();
-            const uint32_t w = u.ref.wbr_warp;
+            const uint32_t r = u.ref.wbr_row;
             for (uint32_t l = 0; l < kLanes; l++) {
                 if (((u.ref.wbr_mask >> l) & 1u) == 0u) {
                     continue;
                 }
-                GB_CHECK(got[l] == expect_row[w][l],
-                         "sweep @cycle " << u.cycle << ": warp " << w
+                GB_CHECK(got[l] == expect_row[r][l],
+                         "sweep @cycle " << u.cycle << ": row " << r
                                          << " lane " << l << " was "
                                          << hex(got[l]) << ", want "
-                                         << hex(expect_row[w][l]));
+                                         << hex(expect_row[r][l]));
             }
             u.take_edge(s);
         } else {
@@ -1572,15 +1623,29 @@ TEST_CASE("lsu_gather_file: randomized claim/fill/accept sweep",
             }
         }
         uint32_t cands = 0;
+        uint32_t warps_multi = 0;
         for (uint32_t w = 0; w < kWarps; w++) {
-            if (u.ref.candidate(w)) {
-                cands++;
+            uint32_t busy_here = 0;
+            for (uint32_t e = 0; e < kEntries; e++) {
+                const uint32_t r = row_of(w, e);
+                if (u.ref.candidate(r)) {
+                    cands++;
+                }
+                if (u.ref.busy[r]) {
+                    busy_here++;
+                }
+            }
+            if (busy_here >= 2u) {
+                warps_multi++;
             }
         }
         if (cands >= 2u) {
             multi_candidate_cycles++;
         }
-        if (u.ref.busy_bits() == ((1u << kWarps) - 1u)) {
+        if (warps_multi > 0u) {
+            multi_entry_cycles++;
+        }
+        if (u.ref.busy_bits() == kFullMask) {
             all_busy_cycles++;
         }
     }
@@ -1608,4 +1673,8 @@ TEST_CASE("lsu_gather_file: randomized claim/fill/accept sweep",
     GB_CHECK(all_busy_cycles > 20,
              "the sweep never filled every buffer, so the structural-hazard "
              "state went unexercised: " << all_busy_cycles);
+    GB_CHECK(multi_entry_cycles > 500,
+             "the sweep never held two ENTRIES of one warp in flight at once, "
+             "so the file's whole reason for having more than one went "
+             "unexercised: " << multi_entry_cycles);
 }

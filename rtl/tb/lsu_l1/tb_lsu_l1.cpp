@@ -46,8 +46,11 @@
 //               B+5, install completes B+12, tag install presented B+12,
 //               primary GATHER granted B+13, lanes written B+20.
 //   STORE HIT   grant G, taps G+4..G+7, record valid G+8, the next store's
-//               grant no earlier than G+10 (BEATS+6, one write-record path
-//               plus the rank).
+//               grant no earlier than G+5 — the client face's own count, two
+//               record slots having taken the write path out of the store's
+//               period. The path's backstop is a THIRD store: with both slots
+//               held it waits, and a third store is what the WRITE_BUFFER_FULL
+//               scenario parks.
 //   CHAIN DRAIN one member per BEATS = 4 cycles (the rank adds latency to each
 //               drain, not period).
 //
@@ -56,7 +59,7 @@
 // face is `ar_*_q`, the rank's flop outputs, so the arbitration and the operand
 // mux run one cycle earlier and `ar_valid_q` stands on the pins the cycle after
 // the arbitration resolves. Its D-A..D-H divergence list states LOAD HIT N+11,
-// client cadence 6, miss N+3/N+4, store cadence BEATS+6 = 10, install grant
+// client cadence 6, miss N+3/N+4, store cadence the client face's own, install grant
 // B+5, install complete B+12, primary GATHER B+13, lanes B+20, chain drain
 // unchanged at one member per BEATS. Every constant below reproduces one of
 // those from its parts; none is a measured value.
@@ -192,15 +195,20 @@ constexpr int kMissRepresent = kMissAlloc + 1;
 // GROUP 3 — THE STORE AND DRAIN CADENCES, relative to an OBSERVED array grant
 // G. From lsu_l1.sv's write-through and drain sections: the tap run ends on the
 // array's result pulse and the record goes valid the cycle after the last tap;
-// with ONE record path the next SCATTER waits for the transport to take it; an
-// entry is released one cycle after ITS drain's grant, which is what buys the
-// one-member-per-BEATS chain cadence.
+// TWO record slots hold records from a SCATTER's rank load to the transport's
+// accept, so a store's period is the client face's and the write path only
+// asserts itself when BOTH slots are held; an entry is released one cycle after
+// ITS drain's grant, which is what buys the one-member-per-BEATS chain cadence.
 constexpr int kStoreRecordValid = kTapLast + 1;         // record valid at G+8
-constexpr int kWthruFreeLag = 1;                        // free the cycle after
-// The next SCATTER's arbitration cannot resolve until the record path is free,
-// and then the rank costs its cycle.
+constexpr int kWthruFreeLag = 1;                        // a slot frees at accept+1
+// THE STORE'S CADENCE IS THE CLIENT FACE'S, grant to grant. The successor is
+// presented on the earliest cycle `cmd_stall` allows — `kHitRepresent` is
+// measured off the SAME presentation as the grant, so it is that many cycles
+// past the grant — and then spends the lookup pipeline and the rank, the
+// identical count a LOAD hit re-presented on the same cycle would pay. Nothing
+// of the record path appears in it.
 constexpr int kStoreCadence =
-    kStoreRecordValid + kWthruFreeLag + kRankLat;
+    (kHitRepresent - kLoadHitGrant) + kActLat + kRankLat;
 // EVERY drain releases at grant + 1, load and store alike. A STORE drain's
 // payload columns are read out of the metadata plane over grant .. grant + 3,
 // so the read OUTLIVES the release — which is safe because the plane is
@@ -1807,10 +1815,10 @@ TEST_CASE("lsu_l1: a written-around store miss composes only and allocates "
 }
 
 // ===========================================================================
-// (a)+(b) STORE HIT: grant G, taps G+4..G+7, record G+8, next grant G+9
+// (a)+(b) STORE HIT: grant G, taps G+4..G+7, record G+8, next grant G+5
 // ===========================================================================
 TEST_CASE("lsu_l1: a store hit's record is valid at G+8 and the next store "
-          "grants at G+9",
+          "grants at the client face's own cadence",
           "[lsu_l1][rtl]") {
     Unit u;
     const Cmd s1 = make_cmd(0x05100u, true, 51u);
@@ -1845,9 +1853,12 @@ TEST_CASE("lsu_l1: a store hit's record is valid at G+8 and the next store "
                 g2 = k;
             }
         }
-        // NEGATIVE SPACE, the store cadence: with one write-record path the
-        // second store cannot even be PRESENTED to the port until the first
-        // record has been accepted.
+        // NEGATIVE SPACE, the store cadence: the second store's SCATTER cannot
+        // stand on the port before the client face and the rank allow it. The
+        // second record slot is what makes this window the face's own — a
+        // controller that still serialized stores on the write path would leave
+        // the port idle for the first record's whole accumulate-and-accept span
+        // and grant here far later, not earlier.
         if (g1 >= 0 && g2 < 0 && k > g1 && k < g1 + kStoreCadence) {
             L1C_CHECK(u.dut.ar_valid_q == 0,
                       "a second SCATTER was presented while the write record "
@@ -2907,29 +2918,42 @@ TEST_CASE("lsu_l1: MSHR_FULL holds the attempt until an entry frees",
 // ===========================================================================
 // (c) WAIT IN PLACE: WRITE_BUFFER_FULL
 // ===========================================================================
-TEST_CASE("lsu_l1: WRITE_BUFFER_FULL holds a store until the transport takes "
-          "the record",
+// THE BACKSTOP IS THE THIRD STORE, and that is the whole content of the second
+// record slot: with the transport refusing, store 1's record accumulates into
+// the head slot and store 2's into the shadow, so neither is held by
+// WRITE_BUFFER_FULL. Store 3 finds both slots held and waits in place — the
+// §5.3 wait-rather-than-bounce shape, with the count as the gate. A controller
+// with one slot would park store 2 here instead.
+TEST_CASE("lsu_l1: WRITE_BUFFER_FULL holds a store once BOTH record slots are "
+          "held",
           "[lsu_l1][rtl]") {
     Unit u;
     const Cmd s1 = make_cmd(0x0C120u, true, 121u);
     const Cmd s2 = make_cmd(0x0C120u, true, 122u);
+    const Cmd s3 = make_cmd(0x0C120u, true, 123u);
     u.tag.seed_resident(s1.line);
     u.wr_stall = true;
 
     const int64_t kN1 = 2;
     const int64_t kN2 = kN1 + kHitRepresent;
+    // The third store is presented on the earliest cycle its predecessor's
+    // retirement allows, which is one store cadence past the second's.
+    const int64_t kN3 = kN2 + kStoreCadence;
     const int64_t kRelease = 26;
 
     int64_t g1 = -1;
     int64_t g2 = -1;
+    int64_t g3 = -1;
     int64_t rec_cycle = -1;
     int64_t stall2_first = -1;
-    int64_t done2 = -1;
+    int64_t done3 = -1;
 
     for (int64_t k = 0; k < kRelease + 16; k++) {
         const int64_t r1 = k - kN1;
         if (r1 >= 0 && r1 <= kActLat) {
             u.drive_cmd(s1);
+        } else if (k >= kN3) {
+            u.drive_cmd(s3);
         } else if (k >= kN2) {
             u.drive_cmd(s2);
         } else {
@@ -2945,6 +2969,8 @@ TEST_CASE("lsu_l1: WRITE_BUFFER_FULL holds a store until the transport takes "
                 g1 = k;
             } else if (g2 < 0) {
                 g2 = k;
+            } else if (g3 < 0) {
+                g3 = k;
             }
         }
         if (u.dut.mem_wr_req_valid_q != 0 && rec_cycle < 0) {
@@ -2957,40 +2983,48 @@ TEST_CASE("lsu_l1: WRITE_BUFFER_FULL holds a store until the transport takes "
             L1C_CHECK(u.dut.cmd_stall != 0,
                       "WRITE_BUFFER_FULL released cmd_stall" << at(k));
         }
-        // The parked second store must not be granted, and must produce no
-        // response, for as long as the record path is occupied. The first
-        // store's own retirement pulse is at g1+1, so the window starts after
+        // NEGATIVE SPACE. The parked THIRD store must not be granted, and must
+        // produce no response, for as long as both slots are held. The second
+        // store's own retirement pulse is at g2+1, so the window starts after
         // it.
-        if (g1 >= 0 && k > g1 + 1 && k < kRelease + 1) {
-            L1C_CHECK(g2 < 0 || g2 >= kRelease,
-                      "the second store was granted while the record path was "
+        if (g2 >= 0 && k > g2 + 1 && k < kRelease + 1) {
+            L1C_CHECK(g3 < 0 || g3 >= kRelease,
+                      "the third store was granted while both record slots were "
                       "held"
                           << at(k));
             L1C_CHECK(u.dut.cmd_done_q == 0,
                       "the parked store produced a response" << at(k));
         }
-        if (g2 >= 0 && u.dut.cmd_done_q != 0 && done2 < 0) {
-            done2 = k;
+        if (g3 >= 0 && u.dut.cmd_done_q != 0 && done3 < 0) {
+            done3 = k;
         }
         u.commit();
     }
 
     L1C_CHECK(g1 == kN1 + kLoadHitGrant,
               "the first store granted at " << g1 << ", want N+kLoadHitGrant");
+    // THE SECOND STORE IS NOT HELD. Its record goes to the shadow slot, which
+    // the refusing transport does not reach.
+    L1C_CHECK(g2 == g1 + kStoreCadence,
+              "the second store granted at " << g2
+                                             << ", want G+kStoreCadence = "
+                                             << (g1 + kStoreCadence)
+                                             << " — the shadow slot took its "
+                                                "record with the face refusing");
     L1C_CHECK(rec_cycle == g1 + kStoreRecordValid,
               "the record went valid at " << rec_cycle
                                           << ", want G+kStoreRecordValid");
-    L1C_CHECK(stall2_first == kN2 + kActLat + kStallReportLag,
+    L1C_CHECK(stall2_first == kN3 + kActLat + kStallReportLag,
               "st_stall_q[2] (WRITE_BUFFER_FULL) first stood at "
                   << stall2_first << ", want the parked act's first cycle + 1 = "
-                  << (kN2 + kActLat + kStallReportLag));
-    L1C_CHECK(g2 == kRelease + kWthruFreeLag + kRankLat,
-              "the second store granted at " << g2
-                                             << ", want the cycle after the "
-                                                "transport took the record, "
-                                             << (kRelease + kWthruFreeLag + kRankLat));
-    L1C_CHECK(done2 == g2 + kResponseLag,
-              "the second store retired at " << done2 << ", want its grant + 1");
+                  << (kN3 + kActLat + kStallReportLag));
+    L1C_CHECK(g3 == kRelease + kWthruFreeLag + kRankLat,
+              "the third store granted at " << g3
+                                            << ", want the cycle after the "
+                                               "transport took the head record, "
+                                            << (kRelease + kWthruFreeLag + kRankLat));
+    L1C_CHECK(done3 == g3 + kResponseLag,
+              "the third store retired at " << done3 << ", want its grant + 1");
 }
 
 // ===========================================================================

@@ -322,6 +322,9 @@ public:
     uint64_t fifo_held_cycles_ = 0;
     uint64_t wbr_hold_cycles_ = 0;
     std::array<uint64_t, kWarps> wb_by_warp_{};
+    // Writebacks that retired ahead of an older load of the same warp — legal
+    // across a warp's gather entries (§5.2.1), impossible within one.
+    uint64_t wb_out_of_order_ = 0;
 
     // First-event trackers, armed per measurement.
     int64_t ev_first_read_ = -1;
@@ -410,8 +413,37 @@ public:
     // Executes the operation architecturally at its PROGRAM POINT and queues it
     // for the driver. A shared-memory operation leaves the global path entirely
     // (§2.4) and touches neither memory nor the cache.
+    // §8's WAW gate, honored on the ISSUE side. A warp may not have two
+    // in-flight writes to one register, and at ENTRIES gather buffers per warp
+    // (§5.2.1) that is no longer enforced for free by a one-load-at-a-time
+    // structure: it is what makes a writeback packet attributable to a load at
+    // all, since a warp's entries may retire out of order. Rather than reject
+    // a scenario that names one destination twice, the bench does what the
+    // scoreboard would have made the program do — give the second load a
+    // different register — leaving every scenario's shapes and every
+    // diagnostic's label untouched. `x0` is exempt: it is dropped and never
+    // reaches the writeback face at all (§5.2.1).
+    uint32_t legal_dest(uint32_t warp, uint32_t dest) const {
+        bool taken = false;
+        for (const ExpectWb& e : await_wb_[warp]) {
+            if (e.dest == dest) taken = true;
+        }
+        if (!taken) return dest;
+        for (uint32_t d = 1; d < 32; d++) {
+            bool used = false;
+            for (const ExpectWb& e : await_wb_[warp]) {
+                if (e.dest == d) used = true;
+            }
+            if (!used) return d;
+        }
+        return dest;   // unreachable: 31 registers, at most ENTRIES in flight
+    }
+
     void push(Op op) {
         op.seq = next_seq_++;
+        if (!op.is_store && !op.is_shared && op.dest != 0u && op.mask != 0u) {
+            op.dest = legal_dest(op.warp, op.dest);
+        }
         if (!op.is_shared) {
             // The producer's own obligations, checked on the TB side rather
             // than assumed: §2.1's natural alignment and — a property of this
@@ -785,6 +817,35 @@ private:
     // hold unchanged for the whole request, which is what the gather file's use
     // of the value RAM's output register as the data face depends on — and is
     // consumed on the cycle the stand-in arbiter accepts it.
+    //
+    // WHICH OUTSTANDING LOAD A PACKET BELONGS TO IS ITS DESTINATION REGISTER,
+    // not its position in the warp's queue. §5.2.1 gives a warp several gather
+    // entries and retains ordering only WITHIN one: a warp's second load may
+    // retire before its first if the first missed and the second hit, and the
+    // round-robin pick runs over the flat (warp, entry) space. What makes the
+    // destination a sound key is the architectural precondition the geometry
+    // rests on — §8's WAW gate forbids two in-flight writes to one register, so
+    // a warp's concurrently-outstanding loads name distinct `rd`. This bench
+    // owns that obligation on its issue side (see the soak's destination
+    // walk), and `expect_for` FAILS rather than guesses if it is ever violated.
+    std::deque<ExpectWb>::iterator expect_for(uint32_t warp, uint32_t dest) {
+        std::deque<ExpectWb>& q = await_wb_[warp];
+        std::deque<ExpectWb>::iterator hit = q.end();
+        for (std::deque<ExpectWb>::iterator it = q.begin(); it != q.end(); ++it) {
+            if (it->dest != dest) continue;
+            if (hit != q.end()) {
+                LSU_CHECK(false,
+                          "cycle " << cycle_ << ": warp " << warp << " has two "
+                          "outstanding loads to x" << dest << ", which §8's WAW "
+                          "gate forbids — the bench issued an illegal pair and "
+                          "no writeback can be attributed");
+                return q.end();
+            }
+            hit = it;
+        }
+        return hit;
+    }
+
     void check_writeback() {
         const uint32_t warp = dut.wbr_warp_q;
         LSU_CHECK(warp < kWarps,
@@ -795,10 +856,17 @@ private:
                   "writeback with no load outstanding for it");
         if (await_wb_[warp].empty()) return;
 
-        const ExpectWb& e = await_wb_[warp].front();
-        LSU_CHECK(dut.wbr_dest_q == e.dest,
-                  "cycle " << cycle_ << ": " << e.what << " wrote back to x"
-                  << int(dut.wbr_dest_q) << ", not the load's x" << e.dest);
+        std::deque<ExpectWb>::iterator slot =
+            expect_for(warp, dut.wbr_dest_q);
+        LSU_CHECK(slot != await_wb_[warp].end(),
+                  "cycle " << cycle_ << ": warp " << warp << " wrote back to x"
+                  << int(dut.wbr_dest_q) << ", which names none of its "
+                  << await_wb_[warp].size() << " outstanding loads (the oldest "
+                  "is " << await_wb_[warp].front().what << " to x"
+                  << await_wb_[warp].front().dest << ")");
+        if (slot == await_wb_[warp].end()) return;
+
+        const ExpectWb& e = *slot;
         LSU_CHECK(dut.wbr_mask_q == e.mask,
                   "cycle " << cycle_ << ": " << e.what << " wrote back mask "
                   << hex(dut.wbr_mask_q) << ", not the load's active mask "
@@ -827,7 +895,10 @@ private:
         if (dut.wbr_accept) {
             wb_count_++;
             wb_by_warp_[warp]++;
-            await_wb_[warp].pop_front();
+            if (slot != await_wb_[warp].begin()) {
+                wb_out_of_order_++;
+            }
+            await_wb_[warp].erase(slot);
         }
     }
 
@@ -1480,20 +1551,27 @@ TEST_CASE("LsuCluster: an x0 load executes in full and writes back nothing",
 }
 
 // ===========================================================================
-// (h) The same-warp gather hazard (§5.2.1's structural stall)
+// (h) The same-warp gather hazard (§5.2.1's structural stall), at ENTRIES
+// buffers per warp: it takes MORE THAN ENTRIES outstanding loads of one warp
+// to reach it, which is the whole point of the geometry.
 // ===========================================================================
-TEST_CASE("LsuCluster: same-warp back-to-back loads serialize at the gather "
-          "buffer", "[rtl][lsu_cluster]") {
+TEST_CASE("LsuCluster: same-warp loads past the entry set stall at the gather "
+          "file", "[rtl][lsu_cluster]") {
     Bench b(0x15'000Du);
-    b.wb_accept_delay_ = 12;   // hold each request, widening the hazard window
+    // Long holds on the writeback face keep claimed entries claimed: an entry
+    // frees only when its packet is accepted (§5.2.1), so this is what lets a
+    // warp's set fill rather than recycling one entry.
+    b.wb_accept_delay_ = 24;
 
     const uint32_t l0 = kBaseLine + 0x800u;
-    // Four loads from ONE warp, interleaved with stores from the same warp, all
-    // issued at the AGU's maximum rate. One buffer per warp serializes the
-    // loads; the second load's entry cannot be pulled while the first's buffer
-    // is busy, so it stays in the decoupling FIFO — which is what makes the
-    // FIFO occupancy observable.
-    for (int i = 0; i < 4; i++) {
+    // TWICE the entry count of loads from ONE warp, interleaved with stores
+    // from the same warp, all issued at the AGU's maximum rate. The first four
+    // claim the warp's four buffers; every one after that waits for a release,
+    // and — because §5.2.1's gate is tested on the FIFO's meta head before the
+    // pull — waits IN THE DECOUPLING FIFO, which is the one part of the hazard
+    // observable at this node's ports.
+    constexpr int kSameWarpLoads = 8;
+    for (int i = 0; i < kSameWarpLoads; i++) {
         b.push(mk_op(false, 1, static_cast<uint32_t>(10 + i), 2, false,
                      0xFFFF'FFFFu, addr_coalesced(l0 + static_cast<uint32_t>(i),
                                                   2, i),
@@ -1505,20 +1583,20 @@ TEST_CASE("LsuCluster: same-warp back-to-back loads serialize at the gather "
     }
     b.settle_and_compare("the same-warp load/store train", 40000);
 
-    // The four loads arrived in PROGRAM ORDER, which is what the per-warp
-    // expectation queue enforces: each packet is matched against that warp's
-    // oldest outstanding load, so a pair delivered out of order fails on its
-    // destination register and its data. §5.2.1's one buffer per warp is what
-    // makes that order structural.
-    LSU_CHECK(b.wb_count_ == 4,
-              "the four same-warp loads produced " << b.wb_count_
-              << " writeback packets");
-    LSU_CHECK(b.wb_by_warp_[1] == 4,
-              "warp 1 received " << b.wb_by_warp_[1] << " of its four "
-              "writeback packets");
-    // The claim gate sits BEFORE the pull (§5.2), so a load blocked on a busy
-    // buffer leaves its entry sitting in the decoupling FIFO — the one part of
-    // the hazard that IS observable at this node's ports.
+    // Every load's packet arrived and carried its own load's data. What is NOT
+    // asserted here is the ORDER between them: §5.2.1 retains ordering within
+    // one gather entry and imposes none across a warp's entries, so a later
+    // load may retire first — which is why the writeback checker attributes a
+    // packet by its destination register (§8's WAW gate) rather than by
+    // position in a queue.
+    LSU_CHECK(b.wb_count_ == kSameWarpLoads,
+              "the " << kSameWarpLoads << " same-warp loads produced "
+              << b.wb_count_ << " writeback packets");
+    LSU_CHECK(b.wb_by_warp_[1] == static_cast<uint64_t>(kSameWarpLoads),
+              "warp 1 received " << b.wb_by_warp_[1] << " of its "
+              << kSameWarpLoads << " writeback packets");
+    // The claim gate sits BEFORE the pull (§5.2), so a load blocked on a full
+    // entry set leaves its entry sitting in the decoupling FIFO.
     LSU_CHECK(b.max_fifo_ >= 2,
               "the decoupling FIFO peaked at " << b.max_fifo_ << " entries, so "
               "the gather hazard never left a backlog queued behind it");
@@ -1903,6 +1981,16 @@ TEST_CASE("LsuCluster: a long mixed soak stays byte-exact",
                   "warp " << w << " produced no writeback packet over the "
                   "soak, so its buffer was never exercised");
     }
+    // The geometry's observable consequence, and the reason this bench
+    // attributes a packet by destination rather than by queue position: with
+    // ENTRIES buffers per warp a later load retires ahead of an earlier one
+    // whenever the earlier one missed (§5.2.1 retains ordering only within an
+    // entry). A soak that never reordered would mean the entry set was never
+    // more than one deep, and the retarget would be untested.
+    LSU_CHECK(b.wb_out_of_order_ > 0,
+              "the soak never retired a warp's load ahead of an older one, so "
+              "the multi-entry gather file behaved as a single buffer "
+              "throughout");
 }
 
 TEST_CASE("LsuCluster: assertion count", "[rtl][lsu_cluster]") {

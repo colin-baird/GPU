@@ -1,6 +1,7 @@
 // synth_probe_lsu_coalescer — standalone fit-assertion top for the COALESCING
 // UNIT at its shipped shape: LANES 32, BEAT_LANES 8 (so BEATS 4), WORD_W 32,
-// ADDR_W 32, LINE_BYTES 128 (OFF_W 7, LINE_ADDR_W 25), NUM_WARPS 8, CLIENT_TAG_W
+// ADDR_W 32, LINE_BYTES 128 (OFF_W 7, LINE_ADDR_W 25), NUM_WARPS 8, ENTRIES 4
+// (so a 32-bit busy vector and a 2-bit entry field in the tag), CLIENT_TAG_W
 // 16. Every sibling — the address FIFO's two heads, the gather file's busy
 // vector, the cache's client face — is replaced by registered stimulus.
 //
@@ -127,6 +128,9 @@ module synth_probe_lsu_coalescer (
     localparam int unsigned LINE_BYTES   = lsu_pkg::LINE_BYTES;     // 128
     localparam int unsigned NUM_WARPS    = lsu_pkg::NUM_WARPS;      // 8
     localparam int unsigned WARP_W       = lsu_pkg::WARP_W;         // 3
+    localparam int unsigned ENTRIES      = 4;
+    localparam int unsigned ENTRY_W      = $clog2(ENTRIES);         // 2
+    localparam int unsigned BUSY_W       = NUM_WARPS * ENTRIES;     // 32
 
     localparam int unsigned OFF_W        = $clog2(LINE_BYTES);      // 7
     localparam int unsigned LINE_ADDR_W  = ADDR_W - OFF_W;          // 25
@@ -144,8 +148,8 @@ module synth_probe_lsu_coalescer (
     localparam int unsigned F_SIZE = F_DEST + DEST_W;      // 8
     localparam int unsigned F_MASK = F_SIZE + 2;           // 10
     localparam int unsigned F_BUSY = F_MASK + LANES;       // 42
-    localparam int unsigned F_RSN  = F_BUSY + NUM_WARPS;   // 50
-    localparam int unsigned CTRL_W = F_RSN  + 2;           // 52
+    localparam int unsigned F_RSN  = F_BUSY + BUSY_W;      // 74
+    localparam int unsigned CTRL_W = F_RSN  + 2;           // 76
 
     // dont_merge: the control taps drive the DUT's start-gate and state cones,
     // and without it the fitter merges equivalent shift bits of this register
@@ -220,6 +224,7 @@ module synth_probe_lsu_coalescer (
     logic                   mh_pop;
     logic                   gcl_valid_q;
     logic [WARP_W-1:0]      gcl_warp_q;
+    logic [ENTRY_W-1:0]     gcl_entry_q;
     logic [DEST_W-1:0]      gcl_dest_q;
     logic [LANES-1:0]       gcl_mask_q;
     logic                   cmd_valid_q;
@@ -231,6 +236,8 @@ module synth_probe_lsu_coalescer (
     logic [OFFV_W-1:0]      cmd_off_q;
     logic [WBEAT_W-1:0]     cmd_wbeat_q;
     logic [CLIENT_TAG_W-1:0] cmd_tag_q;
+    logic                   ser_valid_q;
+    logic [WARP_W-1:0]      ser_warp_q;
     logic                   idle_q;
 
     lsu_coalescer #(
@@ -241,6 +248,7 @@ module synth_probe_lsu_coalescer (
         .LINE_BYTES  (LINE_BYTES),
         .NUM_WARPS   (NUM_WARPS),
         .WARP_W      (WARP_W),
+        .ENTRIES     (ENTRIES),
         .CLIENT_TAG_W(CLIENT_TAG_W)
     ) u_coal (
         .clk            (clk),
@@ -258,9 +266,10 @@ module synth_probe_lsu_coalescer (
         .mh_pop         (mh_pop),
         .gcl_valid_q    (gcl_valid_q),
         .gcl_warp_q     (gcl_warp_q),
+        .gcl_entry_q    (gcl_entry_q),
         .gcl_dest_q     (gcl_dest_q),
         .gcl_mask_q     (gcl_mask_q),
-        .gb_busy_q      (ctrl_q[F_BUSY +: NUM_WARPS]),
+        .gb_busy_q      (ctrl_q[F_BUSY +: BUSY_W]),
         .cmd_valid_q    (cmd_valid_q),
         .cmd_is_store_q (cmd_is_store_q),
         .cmd_line_addr_q(cmd_line_addr_q),
@@ -275,6 +284,8 @@ module synth_probe_lsu_coalescer (
         .cmd_done_q     (done_q),
         .cmd_retry_q    (retry_q),
         .cmd_reason_q   (ctrl_q[F_RSN +: 2]),
+        .ser_valid_q    (ser_valid_q),
+        .ser_warp_q     (ser_warp_q),
         .idle_q         (idle_q)
     );
 
@@ -288,10 +299,12 @@ module synth_probe_lsu_coalescer (
 
     localparam int unsigned FOLD_SRC_W  = 2                            // pops
                                           + WBEAT_W                    // beat
-                                          + 1 + WARP_W + DEST_W + LANES// claim
+                                          + 1 + WARP_W + ENTRY_W
+                                          + DEST_W + LANES           // claim
                                           + 1 + 1 + LINE_ADDR_W + 2 + 1
                                           + LANES + OFFV_W
                                           + CLIENT_TAG_W               // slot
+                                          + 1 + WARP_W                 // store retire
                                           + 1;                         // idle
     localparam int unsigned FOLD_PARTS  = 8;
     localparam int unsigned FOLD_PART_W = (FOLD_SRC_W + FOLD_PARTS - 1)
@@ -301,10 +314,12 @@ module synth_probe_lsu_coalescer (
     logic [FOLD_PAD_W-1:0] fold_src;
     assign fold_src = {{(FOLD_PAD_W - FOLD_SRC_W){1'b0}},
                        cap_pop_q, cap_wbeat_q,
-                       gcl_valid_q, gcl_warp_q, gcl_dest_q, gcl_mask_q,
+                       gcl_valid_q, gcl_warp_q, gcl_entry_q, gcl_dest_q,
+                       gcl_mask_q,
                        cmd_valid_q, cmd_is_store_q, cmd_line_addr_q,
                        cmd_size_q, cmd_signed_q, cmd_mask_q,
                        cmd_off_q, cmd_tag_q,
+                       ser_valid_q, ser_warp_q,
                        idle_q};
 
     logic [FOLD_PARTS-1:0] fold_p_q;

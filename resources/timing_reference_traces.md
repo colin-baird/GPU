@@ -292,8 +292,11 @@ cycle `R+1`** and the buffer's occupancy never exceeds 1.
 - **Across entries, distinct warps**, the successor's unload and first election
   already ran underneath the incumbent, so it is accepted the cycle after the
   incumbent's retire (`grant+1 = C+5`, or `allocate+1 = C+4`) or at the client
-  face's own cadence — `N+2` port-consuming, `N+6` store, `5` allocate-only —
-  whichever is later. Banked pin: **6 / 10 / 5**. One-beat anchor: **5 / 7 / 5**.
+  face's own cadence — `N+2` port-consuming, `N+2` store (the two-record store
+  path adopted 2026-08-12; the timing model still carries the superseded `N+6`
+  until the registered realignment lands — `project-plans/surely-shadowing-snipe.md`),
+  `5` allocate-only — whichever is later. Banked pin: **6 / 6 / 5** (was 6 / 10 / 5).
+  One-beat anchor: **5 / 5 / 5** (was 5 / 7 / 5).
 - **Consecutive entries of the same warp** serialize at **12**: the whole
   turnaround stacks on the attempt window (outcome `C+5`, then `BEATS` unload
   beats, ELECT, MATCH and the command edge).
@@ -905,14 +908,40 @@ successor and §5.2's same-warp serialization sets its acceptance: `C' = C + 12`
 | 25 | the read takes the wrapper face — six cycles behind the write, which is what §5.4's invariant asks for |
 | 42 | `B` (`C'+MEM_LATENCY+5`); the rest of the fill follows P5.3, the writeback request standing @60 |
 
-**The screen is slack on this shape, and the schedule is what orders the two.**
-A store's record reaches the write slot at `C+N+9`, while the earliest same-line
-read that could race it is published at `C'+4`. Even for a *cross-warp* load —
-accepted at the store's `N+6` client cadence, the tightest legal spacing — that
-is `C+N+10`, exactly **one cycle after** the record's single resident cycle
-closes. So on the `fixed` backend, where the buffer drains every cycle and holds
-at most one entry, no two-entry store→load pair can land inside the screen's
-window at either line-port pin; the write is always already at the port.
+**The screen is slack on this shape, and on this shape only.** The store's record
+is admitted at the port @19, five cycles before the load's read is published @24,
+so the screen has nothing to match and holds nothing. That slack belongs to the
+*same-warp* spacing this scenario is derived at (`C' = C + 12`), not to the
+ordering guarantee, and it must not be read as the guarantee — a tighter spacing
+removes the slack without removing the ordering.
+
+**What orders the two at every spacing.** Two mechanisms tile the window, and
+neither is a schedule coincidence:
+
+- **While the record is still inside the cache** — being composed from the array
+  tap, parked in the second record slot, or merely reserved by a scatter in the
+  command rank — a same-line miss's *allocate* is held, and with it the external
+  read that allocate issues (§5.4's RTL note). This is the half a schedule
+  argument used to stand in for: at the store cadence this block was first
+  derived against (`N+6`), a cross-warp load's read landed one cycle behind the
+  record's departure and nothing had to hold it; at the two-record cadence
+  (`N+2`) the same load lands its allocate *inside* the compose run, and the hold
+  is what orders it. The margin moved; the guarantee did not, because it no
+  longer rests on the margin.
+- **From the cycle the record reaches the write slot**, where the transport can
+  see it, §5.3.2's read-ordering screen takes over — the mechanism this scenario
+  exercises — and past submission the port's same-address rule (§5.6.1) finishes.
+
+The hold releases on the cycle the screen becomes responsible for the same
+record, so a read is never outside both at once.
+
+> **Sim-vs-RTL note.** The hold is an RTL mechanism with no counterpart in the
+> timing model, and it needs none: the model's screen sits inside `L1Cache`, on
+> the same side of the boundary as the record, so no record is ever invisible to
+> it. The trace above is unchanged by the hold at this spacing — nothing is held
+> — and a tighter-spaced variant would show the RTL's allocate deferred by up to
+> the record's compose run where the model's is not (`lsu_l1.sv`, divergence
+> D-J).
 
 **What the screen is for, then.** It covers the window a write *sits* in the
 buffer, which on this backend is one cycle and in general is however long the
@@ -920,16 +949,20 @@ drain is blocked — `next_request_stall` asserted (DRAMSim3's write region
 saturated), or several entries queued ahead. Widening that window is the only
 way to exercise the hold, and it is what the unit suites do
 (`test_cache_write_around.cpp` blocks the drain outright). Past submission the
-ordering is the port's job (§5.6.1). The two mechanisms tile the whole window
-with no hole and no overlap — which is why the design needs neither a residency
-lock nor a write-completion wait to close store→load.
+ordering is the port's job (§5.6.1). Screen and port tile the whole window from
+the record's arrival in the buffer onward, with no hole and no overlap — which is
+why the design needs neither a residency lock nor a write-completion wait to
+close store→load. In RTL, where the record spends a run of cycles inside the
+cache before it arrives, the allocate hold prefixes the pair.
 
 **Why no same-cycle race is left.** The cache accepts one command per cycle
 (§5.3.3), so an earlier same-line store's cache cycle is always strictly before a
 later load's, and every hop downstream of it — grant, tap, record, drain — is a
 fixed offset from that cycle. The screen reads *committed* occupancy, so it can
-never look at an empty buffer that is about to contain the store; and when the
-buffer is empty for real, the record is already at the port.
+never look at an empty buffer that is about to contain the store. What it CAN do
+is look at an empty buffer while the record is still upstream of it: in the
+timing model that window does not exist (the screen and the record are on the
+same side of the boundary), and in RTL it is the window the allocate hold covers.
 
 **Observables:** external reads = 1, external writes = 1, with the **write
 admitted first** (@19 against the read's @25); MSHRs allocated = 1 (the load's
@@ -952,6 +985,13 @@ same-port ordering rather than by residency).
 > chosen reading, no MSHR at all under the alternative). A divergence at those two
 > observables is a finding to triage against this flag, not automatically a
 > reference error.
+>
+> The flag is about the **transport's** screen and stands. §5.4's RTL note adds a
+> second, cache-side hold covering the window before the record is visible to the
+> screen at all, and that one *does* defer the allocate — not as a reading of
+> §5.3.2 but because inside the cache the read has no existence apart from the
+> allocate that issues it. The two are distinguishable: the cache-side hold ends
+> when the record reaches the write slot, and neither one bounces the command.
 
 ### C6 — MSHR exhaustion stall *(spot)*
 
@@ -2269,11 +2309,13 @@ reference **fixed a choice**. Status after running the comparison:
    member's grant cycle plus `line_port_wait_drain_cycles`. **Open.**
 
    **New: the sustained-rate formulas below the design point (P5.6).** §5.3's
-   client-face rates are `N`-linear (`N+2`, `N+6`) and calibrated at the shipped
-   four-beat geometry; at the one-beat anchor they fall under the attempt pipeline
-   itself, and the spec does not state the clamp. The reference takes the pipeline
-   as the floor. Only the regression anchor is affected — at `N = 4` the two
-   readings coincide. **Open (anchor-only).**
+   client-face rates are `N`-linear (`N+2` for port-consuming commands, stores
+   included since the two-record store path — the superseded store rate was
+   `N+6`) and calibrated at the shipped four-beat geometry; at the one-beat
+   anchor they fall under the attempt pipeline itself, and the spec does not
+   state the clamp. The reference takes the pipeline as the floor. Only the
+   regression anchor is affected — at `N = 4` the two readings coincide.
+   **Open (anchor-only).**
 7. **MSHR free → reuse (C6).** **COVERED + a test-only judgment call
    surfaced.** Exhaustion behavior (distinct missing lines against 4 MSHRs → a
    later miss stalls `MSHR_FULL`) matched, with exactly one external read per

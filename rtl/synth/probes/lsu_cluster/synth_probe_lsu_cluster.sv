@@ -155,6 +155,8 @@ module synth_probe_lsu_cluster (
     logic                st_idle;
     logic [FCNT_W-1:0]   st_fifo_count_q;
     logic [3:0]          st_l1_stall_q;
+    logic                ser_valid_q;
+    logic [WARP_W-1:0]   ser_warp_q;
     logic                mem_rd_slot_staged;
 
     lsu_cluster #(
@@ -208,6 +210,8 @@ module synth_probe_lsu_cluster (
         .st_idle           (st_idle),
         .st_fifo_count_q   (st_fifo_count_q),
         .st_l1_stall_q     (st_l1_stall_q),
+        .ser_valid_q       (ser_valid_q),
+        .ser_warp_q        (ser_warp_q),
         .mem_rd_slot_staged(mem_rd_slot_staged)
     );
 
@@ -258,7 +262,7 @@ module synth_probe_lsu_cluster (
             fold_narrow_q <= ^{busy_q, s_beat_push_q, s_meta_push_q,
                                s_meta_data_q, wbr_valid_q, wbr_warp_q,
                                wbr_dest_q, wbr_mask_q, st_fifo_count_q,
-                               st_l1_stall_q};
+                               st_l1_stall_q, ser_valid_q, ser_warp_q};
             for (int unsigned k = 0; k < WD_PARTS; k++) begin
                 fold_wdata_q[k] <= ^cap_wdata_q[k*PART_W +: PART_W];
             end

@@ -1,12 +1,19 @@
-// synth_probe_lsu_gather_file — standalone fit-assertion top for the per-warp
-// LOAD GATHER BUFFER FILE at its shipped shape: NUM_WARPS 8 buffers, LANES 32
-// lanes of WORD_W 32 bits, CLIENT_TAG_W 16. One `prim_ram_sdp_be` of
-// 8 rows x 1,024 bits at OUTPUT_REG 1 holds the values; the control state
-// (busy, dest, expected mask, slot valids) is fabric flops.
+// synth_probe_lsu_gather_file — standalone fit-assertion top for the LOAD
+// GATHER BUFFER FILE at its shipped shape: NUM_WARPS 8 warps x ENTRIES 4
+// buffers = 32 rows, LANES 32 lanes of WORD_W 32 bits, CLIENT_TAG_W 16 (whose
+// low 5 bits carry {entry, warp}). One `prim_ram_sdp_be` of 32 rows x 1,024
+// bits at OUTPUT_REG 1 holds the values; the control state (busy, dest,
+// expected mask, slot valids) is fabric flops, four sets per warp.
 //
 // WHAT THIS PROBE EXISTS TO ANSWER. Three things.
 //
-//   1. THE STORAGE, as the budget row. **M10K == 32**, and the derivation is
+//   1. THE STORAGE, as the budget row. **M10K == 32 STILL**, and the depth is
+//      the question this round adds: the rows went 8 -> 32 while the width did
+//      not move, and the byte-enabled packing rule prices WIDTH, so the
+//      expectation is that four times the depth is free (32 rows sit far inside
+//      the 256 a x32 slice holds). A count above 32 refutes that and is a
+//      finding to bring back, not to absorb. The width derivation is
+//      unchanged and is
 //      the whole point of the assertion rather than a formality — the plan's
 //      geometry estimate for this structure was 26, and 26 is the arithmetic of
 //      a packing this wrapper cannot reach. `prim_ram_sdp_be` PINS byte size 8
@@ -24,22 +31,23 @@
 //      packing, so a miss is diagnosable on sight.
 //
 //   2. THE VALUES MUST NOT BE IN FABRIC. This is the ONE thing the RAM exists
-//      to prevent: 8 warps x 1,024 bits is 8,192 flops, most of an ALM budget
-//      row spent on a structure written at most once per cycle and read at most
-//      once per load. The register count is the tell and it is unmissable — see
-//      expected.json for the control-only composition it must match.
+//      to prevent: 32 rows x 1,024 bits is 32,768 flops, several ALM budget
+//      rows spent on a structure written at most once per cycle and read at
+//      most once per load. The register count is the tell and it is unmissable
+//      — see expected.json for the control-only composition it must match.
 //
 //   3. THE TIMING, as a **gate** — `worst_setup_slack_ns >= 0` at the shared
 //      150 MHz constraint, the zero-floor form. The exposed cones are the
-//      completion detect (NUM_WARPS parallel 32-bit equalities of
-//      `slot_valid_q` against `expected_q`, qualified by busy) feeding the
-//      round-robin pick (rotate by `rr_ptr_q`, lowest-set-bit isolate, rotate
-//      back, one-hot encode) and on into the RAM's read address in the same
-//      cycle — plus, on the write side, the BEAT_LANES serve bits placed at the
-//      beat's phase and widened into 128 byte enables, which is a decode plus
-//      pure fan-out into the block's own write path. Nothing here is wide or
-//      deep; a failure would be a placement finding about the 32-block read
-//      group, not a logic one.
+//      FILL path (a 32-bit OR and a 32-bit equality per ROW, captured under the
+//      fill's decoded one-hot — the remedy that keeps a 32:1 select out of the
+//      `complete_q` cone), the 32-candidate round-robin pick in its own cycle,
+//      and the 32:1 metadata mux behind the registered winner in the cycle
+//      after it — plus, on the write side, the BEAT_LANES serve bits placed at
+//      the beat's phase and widened into 128 byte enables, which is a decode
+//      plus pure fan-out into the block's own write path. The two select-heavy
+//      families each own a cycle by construction, so a failure would be a
+//      placement finding about the 32-block read group or the widened compare
+//      bank's fanout, not a depth one.
 //
 // `dsp` is asserted at 0: this unit contains no arithmetic wider than a
 // WARP_W-bit pointer increment.
@@ -90,6 +98,9 @@ module synth_probe_lsu_gather_file (
 
     localparam int unsigned NUM_WARPS    = lsu_pkg::NUM_WARPS;   // 8
     localparam int unsigned WARP_W       = lsu_pkg::WARP_W;      // 3
+    localparam int unsigned ENTRIES      = 4;
+    localparam int unsigned ENTRY_W      = $clog2(ENTRIES);      // 2
+    localparam int unsigned ROWS         = NUM_WARPS * ENTRIES;  // 32
     localparam int unsigned VAL_W        = LANES * WORD_W;       // 1024
     localparam int unsigned BEATS        = LANES / BEAT_LANES;   // 4
     localparam int unsigned BEAT_W       = BEAT_LANES * WORD_W;  // 256
@@ -99,14 +110,15 @@ module synth_probe_lsu_gather_file (
     // its phase are the fields whose independence is load-bearing (see the
     // header), so each has its own window and none of them overlaps.
     localparam int unsigned F_CWARP = 0;
-    localparam int unsigned F_CDEST = F_CWARP + WARP_W;         // 3
-    localparam int unsigned F_CMASK = F_CDEST + DEST_W;         // 8
-    localparam int unsigned F_WMASK = F_CMASK + LANES;          // 40
-    localparam int unsigned F_WTAG  = F_WMASK + LANES;          // 72
-    localparam int unsigned F_BSRV  = F_WTAG  + CLIENT_TAG_W;   // 88
-    localparam int unsigned F_BPH   = F_BSRV  + BEAT_LANES;     // 96
-    localparam int unsigned F_BTAG  = F_BPH   + BEATS;          // 100
-    localparam int unsigned CTRL_W  = F_BTAG  + CLIENT_TAG_W;   // 116
+    localparam int unsigned F_CENT  = F_CWARP + WARP_W;         // 3
+    localparam int unsigned F_CDEST = F_CENT  + ENTRY_W;        // 5
+    localparam int unsigned F_CMASK = F_CDEST + DEST_W;         // 10
+    localparam int unsigned F_WMASK = F_CMASK + LANES;          // 42
+    localparam int unsigned F_WTAG  = F_WMASK + LANES;          // 74
+    localparam int unsigned F_BSRV  = F_WTAG  + CLIENT_TAG_W;   // 90
+    localparam int unsigned F_BPH   = F_BSRV  + BEAT_LANES;     // 98
+    localparam int unsigned F_BTAG  = F_BPH   + BEATS;          // 102
+    localparam int unsigned CTRL_W  = F_BTAG  + CLIENT_TAG_W;   // 118
 
     logic [CTRL_W-1:0] ctrl_q;
 
@@ -150,7 +162,7 @@ module synth_probe_lsu_gather_file (
     end
 
     // ---- DUT ----------------------------------------------------------------
-    logic [NUM_WARPS-1:0] gb_busy_q;
+    logic [ROWS-1:0]      gb_busy_q;
     logic                 wbr_valid_q;
     logic [WARP_W-1:0]    wbr_warp_q;
     logic [DEST_W-1:0]    wbr_dest_q;
@@ -168,12 +180,14 @@ module synth_probe_lsu_gather_file (
         .BEAT_LANES  (BEAT_LANES),
         .NUM_WARPS   (NUM_WARPS),
         .WARP_W      (WARP_W),
+        .ENTRIES     (ENTRIES),
         .CLIENT_TAG_W(CLIENT_TAG_W)
     ) u_gather (
         .clk        (clk),
         .rst_n      (rst_n),
         .gcl_valid_q(gcl_v_q),
         .gcl_warp_q (ctrl_q[F_CWARP +: WARP_W]),
+        .gcl_entry_q(ctrl_q[F_CENT  +: ENTRY_W]),
         .gcl_dest_q (ctrl_q[F_CDEST +: DEST_W]),
         .gcl_mask_q (ctrl_q[F_CMASK +: LANES]),
         .gb_busy_q  (gb_busy_q),
@@ -198,7 +212,7 @@ module synth_probe_lsu_gather_file (
     // All flop outputs, `wbr_data_q` included — it is the M10K's own output
     // register, so folding it directly is what keeps the measured read path the
     // real one.
-    localparam int unsigned FOLD_SRC_W  = NUM_WARPS
+    localparam int unsigned FOLD_SRC_W  = ROWS
                                           + 1 + WARP_W + DEST_W + LANES
                                           + VAL_W;
     localparam int unsigned FOLD_PARTS  = 8;

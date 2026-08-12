@@ -41,9 +41,11 @@
 //   - WRITEBACK REQUEST out (`wbr_*_q`, `wbr_accept` in). PROVISIONAL in the
 //     same sense: §4.7's writeback arbiter does not exist in RTL, so this is
 //     `lsu_gather_file`'s half of that boundary as §5.2.1 states it.
-//   - STATUS out. The composed quiescence condition plus two observables the
-//     absent neighbours will read (§4.3's issue gate reads the FIFO occupancy;
-//     the cache's stall vector is its own diagnosis).
+//   - STATUS out. The composed quiescence condition plus three observables the
+//     absent neighbours will read (§4.3's issue gate reads the FIFO occupancy
+//     and the coalescer's store-entry-retire pulse — the store side of the
+//     per-warp outstanding accounting the gather writeback already carries for
+//     loads; the cache's stall vector is its own diagnosis).
 //
 // ---------------------------------------------------------------------
 // WHAT CROSSES EACH INTERNAL BOUNDARY, AND ITS CLASSIFICATION
@@ -71,10 +73,12 @@
 //
 //   COALESCER -> GATHER FILE (the claim)
 //     REGISTERED forward: a one-cycle `gcl_valid_q` pulse carrying the warp,
-//     the destination register and the load's active mask. GUARANTEED-ACCEPT;
-//     the backward wire is `gb_busy_q`, read a cycle earlier at the
-//     coalescer's IDLE gate (§5.2.1's structural hazard).
-//     REGISTERED backward: `gb_busy_q`, the whole vector.
+//     the ENTRY within that warp's set, the destination register and the load's
+//     active mask. GUARANTEED-ACCEPT; the backward wire is `gb_busy_q`, read a
+//     cycle earlier at the coalescer's IDLE gate (§5.2.1's structural hazard,
+//     which at ENTRIES buffers per warp reads "the warp's entry set is full").
+//     REGISTERED backward: `gb_busy_q`, the whole NUM_WARPS*ENTRIES vector,
+//     packed {warp, entry}.
 //
 //   COALESCER -> L1 (§5.3.3's client face)
 //     REGISTERED forward: the command slot — the coalescer's flops ARE the
@@ -99,11 +103,15 @@
 //
 // THE TAG CONVENTION IS THE ONE THING TWO NON-ADJACENT LEAVES SHARE. The
 // coalescer builds `cmd_tag_q` as the claiming warp's id in the low `WARP_W`
-// bits; the cache treats it as opaque and echoes it on `wb_tag_q`; the gather
-// file decodes the same low bits to pick the buffer. Everything else the
-// writeback needs — destination register, expected mask — travels on the CLAIM
-// instead, which is what keeps the tag this narrow and this node's wiring a
-// straight `cmd_tag_q -> wb_tag_q` pass-through through the cache.
+// bits and the claimed ENTRY in the `ENTRY_W` bits above them; the cache treats
+// the whole field as opaque and echoes it on `wb_tag_q`; the gather file
+// unpacks both to name the buffer ROW. THAT THE CACHE STAYS OPAQUE IS THE POINT
+// — widening the routing key from a warp to a (warp, entry) pair cost `lsu_l1`
+// and its MSHR file nothing, because the tag already rides the request's meta.
+// Everything else the writeback needs — destination register, expected mask —
+// travels on the CLAIM instead, which is what keeps the tag this narrow and
+// this node's wiring a straight `cmd_tag_q -> wb_tag_q` pass-through through
+// the cache.
 //
 // ---------------------------------------------------------------------
 // TWO BEAT WIDTHS MEET HERE, AND THEY ARE NOT THE SAME KNOB
@@ -132,8 +140,8 @@
 //   - `WARP_W == $clog2(NUM_WARPS)`: the gather file's row index, the
 //     coalescer's busy-vector index and the AGEN's meta warp field are one
 //     quantity, and the tag convention above rests on it.
-//   - `CLIENT_TAG_W >= WARP_W`: the tag has to hold what the gather file
-//     decodes out of it.
+//   - `CLIENT_TAG_W >= WARP_W + $clog2(ENTRIES)`: the tag has to hold both
+//     fields the gather file unpacks out of it.
 //   - `DEST_W == 5`: RV32's architectural rd width (§2.1). The coalescer's and
 //     the gather file's destination pins are fixed at five bits, so a node that
 //     let the AGEN's meta field disagree would mis-wire silently.
@@ -155,9 +163,10 @@ module lsu_cluster #(
     parameter int unsigned NUM_MSHRS       = lsu_pkg::NUM_MSHRS,
     // §5.1's decoupling-FIFO depth (the sim's `addr_gen_fifo_depth`).
     parameter int unsigned FIFO_ENTRIES    = 4,
-    // Resident warps = gather buffers (§5.2.1, one per warp slot).
+    // Resident warps (§5.2.1), and the gather buffers each of them owns.
     parameter int unsigned NUM_WARPS       = lsu_pkg::NUM_WARPS,
     parameter int unsigned WARP_W          = lsu_pkg::WARP_W,
+    parameter int unsigned ENTRIES         = 4,
     // Architectural rd width (RV32, spec §2.1).
     parameter int unsigned DEST_W          = 5,
     // Opaque per-command tag on the cache's client face.
@@ -268,6 +277,13 @@ module lsu_cluster #(
     // `st_l1_stall_q` is the cache's own stall vector.
     output logic [$clog2(FIFO_ENTRIES+1)-1:0] st_fifo_count_q,
     output logic [3:0]                       st_l1_stall_q,
+    // The coalescer's store-entry-retire event, exported verbatim (REGISTERED
+    // forward, one cycle per completed STORE entry, naming its warp). §4.3's
+    // per-warp LSU-outstanding issue gate is its consumer and does not exist
+    // yet; a load's counterpart is the gather writeback on `wbr_*_q`, so this
+    // is the store side of the same accounting rather than a second mechanism.
+    output logic                             ser_valid_q,
+    output logic [WARP_W-1:0]                ser_warp_q,
 
     // COMBINATIONAL backward from the transport, exported through the cache:
     // the shared read slot carries a claim this cycle (§5.3.4's peek), for the
@@ -275,9 +291,10 @@ module lsu_cluster #(
     output logic                             mem_rd_slot_staged
 );
 
-    localparam int unsigned ADDR_W = lsu_pkg::ADDR_W;
-    localparam int unsigned OFF_W  = $clog2(lsu_pkg::LINE_BYTES);
-    localparam int unsigned LADR_W = ADDR_W - OFF_W;
+    localparam int unsigned ADDR_W  = lsu_pkg::ADDR_W;
+    localparam int unsigned OFF_W   = $clog2(lsu_pkg::LINE_BYTES);
+    localparam int unsigned LADR_W  = ADDR_W - OFF_W;
+    localparam int unsigned ENTRY_W = $clog2(ENTRIES);
 
     // Elaboration guards, in the house static-assert idiom (an instance of a
     // module that does not exist, so a violation fails elaboration under the
@@ -285,7 +302,7 @@ module lsu_cluster #(
     // leaf owns are guarded inside that leaf; what is guarded HERE is only what
     // the MEETING of two leaves requires — see the header.
     localparam int BAD_WARPS      = ((1 << WARP_W) != NUM_WARPS) ? 1 : 0;
-    localparam int BAD_TAG_WIDTH  = (CLIENT_TAG_W < WARP_W) ? 1 : 0;
+    localparam int BAD_TAG_WIDTH  = (CLIENT_TAG_W < (WARP_W + ENTRY_W)) ? 1 : 0;
     localparam int BAD_DEST_W     = (DEST_W != 5) ? 1 : 0;
     localparam int BAD_BEAT_REC_W = (BEAT_REC_W != (2 * AGEN_BEAT_LANES * WORD_W))
                                     ? 1 : 0;
@@ -299,7 +316,7 @@ module lsu_cluster #(
         lsu_cluster_num_warps_must_be_a_power_of_two_named_by_warp_w u_static_assert ();
     end
     if (BAD_TAG_WIDTH != 0) begin : g_tag_guard
-        lsu_cluster_client_tag_must_hold_a_warp_id u_static_assert ();
+        lsu_cluster_client_tag_must_hold_a_warp_and_entry_id u_static_assert ();
     end
     if (BAD_DEST_W != 0) begin : g_dest_guard
         lsu_cluster_dest_width_must_be_the_architectural_rd_width u_static_assert ();
@@ -336,11 +353,12 @@ module lsu_cluster #(
     logic                  co_mh_pop;
 
     // ---- coalescer <-> gather file (the claim) ------------------------------
-    logic                  co_gcl_valid_q;
-    logic [WARP_W-1:0]     co_gcl_warp_q;
-    logic [DEST_W-1:0]     co_gcl_dest_q;
-    logic [LANES-1:0]      co_gcl_mask_q;
-    logic [NUM_WARPS-1:0]  gf_busy_q;
+    logic                        co_gcl_valid_q;
+    logic [WARP_W-1:0]           co_gcl_warp_q;
+    logic [ENTRY_W-1:0]          co_gcl_entry_q;
+    logic [DEST_W-1:0]           co_gcl_dest_q;
+    logic [LANES-1:0]            co_gcl_mask_q;
+    logic [NUM_WARPS*ENTRIES-1:0] gf_busy_q;
 
     // ---- coalescer <-> L1 (§5.3.3's client face) ----------------------------
     logic                        co_cmd_valid_q;
@@ -458,6 +476,7 @@ module lsu_cluster #(
         .LINE_BYTES  (lsu_pkg::LINE_BYTES),
         .NUM_WARPS   (NUM_WARPS),
         .WARP_W      (WARP_W),
+        .ENTRIES     (ENTRIES),
         .CLIENT_TAG_W(CLIENT_TAG_W)
     ) u_coalescer (
         .clk            (clk),
@@ -475,6 +494,7 @@ module lsu_cluster #(
         .mh_pop         (co_mh_pop),
         .gcl_valid_q    (co_gcl_valid_q),
         .gcl_warp_q     (co_gcl_warp_q),
+        .gcl_entry_q    (co_gcl_entry_q),
         .gcl_dest_q     (co_gcl_dest_q),
         .gcl_mask_q     (co_gcl_mask_q),
         .gb_busy_q      (gf_busy_q),
@@ -492,6 +512,8 @@ module lsu_cluster #(
         .cmd_done_q     (l1_cmd_done_q),
         .cmd_retry_q    (l1_cmd_retry_q),
         .cmd_reason_q   (l1_cmd_reason_q),
+        .ser_valid_q    (ser_valid_q),
+        .ser_warp_q     (ser_warp_q),
         .idle_q         (co_idle_q)
     );
 
@@ -558,12 +580,14 @@ module lsu_cluster #(
         .BEAT_LANES  (BEAT_LANES),
         .NUM_WARPS   (NUM_WARPS),
         .WARP_W      (WARP_W),
+        .ENTRIES     (ENTRIES),
         .CLIENT_TAG_W(CLIENT_TAG_W)
     ) u_gather (
         .clk        (clk),
         .rst_n      (rst_n),
         .gcl_valid_q(co_gcl_valid_q),
         .gcl_warp_q (co_gcl_warp_q),
+        .gcl_entry_q(co_gcl_entry_q),
         .gcl_dest_q (co_gcl_dest_q),
         .gcl_mask_q (co_gcl_mask_q),
         .gb_busy_q  (gf_busy_q),
