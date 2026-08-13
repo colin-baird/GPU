@@ -1,16 +1,37 @@
 # surely-shadowing-snipe — RTL adoption of the plover recovery set, fit-gated
 
-**Status:** OPEN — phases 1–2 (implementation) COMPLETE 2026-08-12, tier-1 green; phase 3
-(fit gates) round 1 harvested (P22 pass; P25/P26 timing red; P27 resources pass with one
-forbidden family) → schedule-free remediation committed (`a0a60a6`) → round 2 in flight;
-**phase 4 (sim realignment + default flip) COMPLETE 2026-08-12** — 638/638 green, schedule
-pins retargeted with RTL-header derivations, plover closed as ADOPTED. Realignment findings:
-the D-J "sim needs no counterpart" register was REFUTED (the old store cadence, not the
-screen, ordered the store→read pair — `record_blinds_read` added); the RTL's `ser_valid_q`
-pulse is store-only and would leak a scheduler counter slot per fully-inactive LOAD entry
-(RTL obligation logged in UNTESTED + spec §5.2 RTL note; widen at the next coalescer touch);
-merge-fell and pin-clear-window are modeled as mechanism divergences (live-tail re-read /
-one-cycle refusal). Remaining: the round-2 fit verdicts, the A/B re-measure, closeout. **The campaign additionally surfaced and fixed two pre-existing §5.4
+**Status:** CLOSED 2026-08-13 — ALL FOUR CHANGES ACCEPTED BY THEIR FIT GATES; the sim
+default flipped; the regression recovered to ≈noise. Campaign record:
+
+- **Phases 1–2** (implementation) complete 2026-08-12, tier-1 green (`89cee08`).
+- **Phase 3** (fit gates): round 1 — P22 pass (+0.435); P25 −0.945 (seed cone, plus two
+  unnamed red families the path report surfaced); P26 −1.404 (the 32-candidate pick alone;
+  32 M10K exact — depth ×4 fit-confirmed free); P27 resources exact, one forbidden family
+  (the ledger's composed face). Schedule-free remediation (`a0a60a6`: tail-select encode,
+  banded pick + registered candidates, one-edge-late ledger push with `wrec_pend_q`) →
+  round 2 ALL GREEN: P22 +0.601 / P25 +0.416 / P26 +0.347 / P27 resources exact,
+  `wrec_line_q` family gone, informational −2.045. The forbidden-launches rule was ruled
+  FAMILY-SCOPED (precedent: quarter-walk, post-bus); the `ms_pay_wr_data_q` volume is the
+  documented payload-MLAB class, remedy pre-named. Two-round record:
+  `rtl/synth/probes/README.md` § Snipe-campaign rounds.
+- **Phase 4** (sim realignment + default flip) complete 2026-08-12 (`d156ccf`) — 638/638
+  green, pins retargeted with RTL-header derivations, plover CLOSED as adopted.
+- **Re-measure** (DDR3, vs `b1ba2d1`): prefill −7.2%, decode-gen −16.0%, batch total
+  −11.0%, **batch decode step −26.7%** — every flagship beats the plover C-arm target and
+  the net-vs-`145b893` position is ≈noise (+0.5 / +2.9 / +0.4 / −0.1%). Numbers table:
+  `project_status.md` § Flagship Measured Numbers.
+- **Surfaced and fixed en route** (both sides): the two §5.4 same-line ordering defects
+  (residency-only disposition; the record→read screen blind spot) — verdict-register rows;
+  the D-J "sim needs no counterpart" register REFUTED and remedied (`record_blinds_read`).
+- **Handed to the cleanup round** (successor work item): widen the RTL `ser_*` pulse to
+  seed-empty LOAD entries (scheduler-counter leak obligation, UNTESTED + spec §5.2 note);
+  the P26 −114-register ledger question; `report_paths.tcl` binding-corner fix (100C flip);
+  `harvest.sh` paths-report rsync + prior-round preservation; the 7×-duplicated 32-lane
+  prefix-zero encode as an `rtl/common/` candidate; consolidation-review findings.
+- **Owed since before the campaign, now against settled shapes:** the full LSU ladder
+  rebuild (L1 directed + SVA + mutation + L2 replay + L3 lockstep), with the adopted-set
+  coverage gaps (UNTESTED entry: counter-decrement leak class, record-ledger occupancy,
+  the two new hold counters) folded into its timing-claims enumeration. **The campaign additionally surfaced and fixed two pre-existing §5.4
 same-line ordering defects in `lsu_l1`** (residency-only hit disposition; the transport
 screen's blind spot to cache-side records) — records in the verdict register and the
 Test-Yield Log; the timing model still carries both plus the four adopted schedules

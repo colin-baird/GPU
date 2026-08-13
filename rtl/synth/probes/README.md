@@ -174,3 +174,57 @@ pipeline was then **adopted into the shipped `tensor_pe.sv`/`tensor_array.sv`
 mainline** the same day: the probe copy is retired (it is now a literal
 duplicate of the real unit) and P4 above carries the timing assertion
 going forward. **ROUND 2 (rank) HARVESTED 2026-08-08: -2.295** -- the presentation cone gone (+2.8 ns in one step), residuals = `l1_data_array`'s own settled families plus one `ar_grew_q` pair. **ROUND 3 (chain-grew fix) HARVESTED 2026-08-08: -2.988 on a strictly smaller design (-142 ALM)** -- every top violator inside the data array (compose-rank write path -2.6, gather AND-OR -1.8..-2.1), the top family ROTATING between rounds: the P14/P18 placement-noise signature at cluster scale, no controller-originated violator remaining. **GATE DECISION (user, 2026-08-08): cluster timing is INFORMATIONAL, deferred to full-SM floorplanning/integration -- the composed-cluster precedent; the resource equalities (40 M10K / 0 DSP) remain the hard gate and pass exactly.** A future violator family originating in `lsu_l1` is a regression, not noise. |
+
+## Snipe-campaign rounds — P22 / P25 / P26 / P27 (2026-08-12/13)
+
+The plover-adoption campaign (`project-plans/surely-shadowing-snipe.md`; RTL commits
+`89cee08` + remediation `a0a60a6`) ran all four LSU probes twice, concurrently per round,
+pre-registrations committed before each submission (`08193af`, then the round-2 paragraphs
+in `a0a60a6`).
+
+**Round 1** (against `89cee08`): P22 ALL PASS (+0.435; binding family the §5.4 record
+ledger's write side, `pin_flv_q`/`fill_*_q` → `wrec_line_q`). P25 resources pass /
+**slack FAILS −0.945** — the committed SEED cone (`mask_q`/`residual_q` → `leader_oh_q`,
+8 levels: the shadow election's 3-way head select plus the retire's residual reduction in
+series before the prefix encode), with the committed MATCH cone absent from the report and
+every shadow structure positive. P26 headline **32 M10K EXACT — depth ×4 fit-confirmed
+free** / **slack FAILS −1.404** — the 32-candidate pick alone (9 levels with the x0
+`dest != 0` qualifier ahead of the masked-priority chains), refuting the unit's
+"widening leaves that structure unchanged" claim; fill path and metadata mux both healthy.
+P27 resources ALL EXACT (85 M10K / 164 MLAB / 0 DSP), ALM 14,637 in band, informational
+−2.833 — **one forbidden-family violation**: a NEW `lsu_l1`-originated launch family
+(`ar_line_q` → `wrec_line_q`, 121 pairs), the composed face of the P22 ledger family.
+Both standalone failures reproduce composed.
+
+**Remediation** (`a0a60a6`, schedule-free, zero TB expectation changes): P25 — seed select
+moved from the encode's head to its tail (per-arm folds + per-arm 32-lane prefix-zero
+encodes, 2:1 of encoded one-hots at the D), `last_group_q`, `slot_open`, admission tail
+override, `idle_q` re-expression. P26 — `cand_q`/`drop_q` registered at the fill edge with
+the disposition on the ENABLE, the pick banded 4×8 with the index as {band, within-band},
+`missing_q` replacing `slot_valid_q`. P22/P27 — the record-ledger push moved one edge later
+(sourced from settled `ar_line_q`) with `wrec_pend_q` keeping the §5.4 alias hold
+coverage-identical cycle-for-cycle.
+
+**Round 2** (against `a0a60a6` + `d156ccf` tree, RTL identical to `a0a60a6`): **ALL HARD
+GATES PASS ON ALL FOUR.** P22 +0.601 (regs 6,387 — the +22 over the +1 prediction is 34
+router duplicates, `ar_line_q` ×18; the "dedicated line copy" tell did NOT trigger).
+P25 **+0.416** (swing +1.361; `→ leader_oh_q`/`→ slot_state_q`/`→ idle_q` all left the
+violator list; committed MATCH cone still absent both rounds; router duplication grew
+379 → 485, fully explaining the register overshoot — source count 3,327 vs 3,326
+pre-registered). P26 **+0.347** (swing +1.751; pick and completion families both positive;
+the pre-named schedule-question escalation did NOT materialize; **−114 registers
+unattributed** — declaration diff exact, zero duplicates; open ledger item). P27
+resources exact again, informational −2.045 (improved), **`wrec_line_q` family GONE
+(121 → 0)**, both remediated standalone families gone composed (130 → 0, 57 → 0), zero
+`lsu_agen` launches, MATCH/metadata/outcome rules clean. `lsu_l1` launches overall
+121 → 765 (worst improved −2.833 → −1.611), captured overwhelmingly at
+`ms_pay_wr_data_q` — **ruled 2026-08-13: the forbidden-launches rule is FAMILY-SCOPED**
+(consistent with the quarter-walk and post-bus precedents), and these are the documented
+payload-MLAB write class broadened under placement rotation, remedy still pre-named
+(register the MSHR payload-column read one cycle ahead). Two tooling gaps recorded for
+the cleanup round: `report_paths.tcl` hard-codes the −40C corner while P22/P26 now bind
+at 100C (family attribution one corner off the gate; verdicts unaffected — corner-spanning
+`sta.summary`), and `harvest.sh` neither rsyncs the paths reports nor preserves the prior
+round's artifacts (round-1 reports overwritten in place; the numbers above are the record).
+Slack predictions were accurate on magnitude in all three remediated units and wrong on
+leader identity in all three — pre-register slack bands as tells, not leader names.

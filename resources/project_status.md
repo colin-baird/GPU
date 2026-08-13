@@ -2,7 +2,7 @@
 
 > **What this document is.** The current-state synthesis of the project: shipped capabilities, flagship measured numbers, bottleneck rankings, standing caveats, and the register of verdicts (measured negatives, superseded findings, retired mechanisms). It is **rewritten in place** whenever a plan closes out or a flagship number moves — it describes *now*, never a history. Design history and the full argument behind every verdict live in the plan docs under `/project-plans/` (`archived/` once closed) and in git; architecture truth lives in [`gpu_architectural_spec.md`](gpu_architectural_spec.md).
 >
-> **As of:** 2026-08-10, the one-time LSU sim realignment — the timing model's whole global-memory path (AGEN, addr FIFO, coalescer, L1 controller, MSHRs, data array, gather file, transport) now matches the RTL schedules at every modeled boundary, with the surviving residual decomposed and attributed to the flatly-accepted fixed-backend transport divergences. The earlier tensor-cluster realignment (oriole, 2026-08-01) stands; D1 remains the sole latent registered tensor divergence.
+> **As of:** 2026-08-13, the snipe campaign (`surely-shadowing-snipe`) — the plover memory-path recovery set is ADOPTED in RTL (fit-accepted, two rounds) and in the timing model (default, env gates deleted); two pre-existing §5.4 same-line ordering defects were found and fixed on BOTH sides during the campaign; the footnote-⁹ perf regression is recovered to ≈noise on every short-sequence flagship. The timing model matches the adopted RTL at every modeled boundary, with the surviving residuals being D-B (outcome-at-grant), the flatly-accepted fixed-backend transport divergences, and three registered mechanism-not-schedule divergences (merge-fell, pin-clear-window, D-J's hold placement). The earlier tensor-cluster realignment (oriole, 2026-08-01) stands; D1 remains the sole latent registered tensor divergence.
 
 ## Shipped Capabilities
 
@@ -11,7 +11,7 @@
 - **kernel_cc frontend.** All benchmark kernels are CUDA-flavored C compiled via `add_gpu_kernel()`, with the spill-interleave and divergence assembly passes run automatically. Hand-written `.S` kernels survive only as A/B parity references.
 - **End-to-end GPT-2 124M inference, bit-exact.** Real-weights prefill at **any prompt length T ∈ [1, 1024]** (fused single-launch attention at T=64, decomposed four-launch arm elsewhere); autoregressive greedy decode through a pinned, tile-major KV cache at **runtime depth up to 1024**; **batched lockstep decode** of up to 16 independent streams; tensor-core decode attention (`AD_TENSOR`) as the batched-path default. Every configuration is gated bit-exact against the Phase-0 fixed-point model (`tools/gpt2_model.py`), including a 200-token-prompt + 100-step free-running generation gate.
 - **RTL tensor cluster landed.** The full tensor orchestrator — command front-end, operand stager, stream sequencer, drain tracker, systolic array, TMEM, composed as `tensor_core_cluster` — is landed in `/rtl/` through the L0–L4 ladder, gated at 133 MHz on the Cyclone V target (150 MHz campaign open on the global-stall broadcast). Its sim realignment is closed: four of the five registered divergences are adopted into the timing model and D1 is latent — see § RTL Bring-Up Status.
-- **RTL load/store unit landed and the simulator realigned to it.** The whole global-memory datapath — `lsu_agen`, `lsu_addr_fifo`, the two-slot `lsu_coalescer`, `lsu_gather_file`, the `l1_cluster` cache (controller, tags, MSHRs, pin file, fill skid, banked data array) and the external-memory transport — is composed as `lsu_cluster` and fit-complete at ~29% of the device. The one-time sim realignment landed 2026-08-10: the timing model matches the RTL at every modeled boundary, with the surviving residual confined to the flatly-accepted fixed-backend transport divergences. The RTL ladder rebuild is what remains.
+- **RTL load/store unit landed, the plover recovery set ADOPTED on both sides, and §5.4 ordering fixed on both sides (snipe campaign, 2026-08-12/13).** The whole global-memory datapath — `lsu_agen`, `lsu_addr_fifo`, the two-slot shadow-electing `lsu_coalescer`, the 4-entry-per-warp `lsu_gather_file`, the `l1_cluster` cache (controller with the two-slot record ledger and §5.4 resident-secondary chaining, tags, MSHRs, pin file, fill skid, banked data array) and the external-memory transport — is composed as `lsu_cluster`, **fit-accepted through two snipe rounds (every resource equality exact: 85 M10K / 164 MLAB / 0 DSP; all three standalone units 150 MHz-closed)** at ~36% of the device (15,244 ALM composed). The timing model matches the adopted RTL at every modeled boundary; the footnote-⁹ perf regression is recovered to ≈noise (see the flagship table). The RTL ladder rebuild — now against the settled adopted shapes — is what remains, plus the named cleanup round (`ser_*` pulse widening, the P26 register ledger question, the corner/harvest tooling fixes).
 
 ## Flagship Measured Numbers
 
@@ -26,15 +26,16 @@ All numbers: 8 warps, 150 MHz fabric clock assumption, bit-exact gates passing. 
 | Attention class within the B=16 step | **4,585,798 cyc/step** (26.6% of the ⁴-era step)⁴ | — | was 11.19M scalar; owes a re-measure on the current defaults |
 | Long-run generation gate | ~1.32B cyc total | — | 200-token prompt + 100 steps, KV depth 304 |
 
-**Short-sequence flagships — CURRENT, on the realigned memory path** (`tests/gpt2_prefill_cc/`, `tests/gpt2_decode_cc/`; DDR3 columns are the A/B against `145b893`, the pre-realignment tree). These are the rows the realignment was measured on, and they are the drift-sensitive pins to quote today.⁹
+**Short-sequence flagships — CURRENT, on the ADOPTED memory path** (`tests/gpt2_prefill_cc/`, `tests/gpt2_decode_cc/`; DDR3, measured at `d156ccf` — the snipe adoption: plover recovery set + §5.4 conformance, `bench_compare` vs `b1ba2d1`). The recovery columns show the adopted machine against the RTL-true-but-unrecovered tree (`b1ba2d1`, footnote ⁹'s "now" column) and the net position vs the pre-realignment tree (`145b893`). **The footnote-⁹ regression is recovered to ≈noise on every flagship — and these numbers describe a machine whose §5.4 memory ordering is actually correct on both sides of the cosim.**⁹
 
-| Bench | DDR3 before | **DDR3 now** | Δ | IPC | Fixed (current tree) |
+| Bench | DDR3 pre-realign (`145b893`) | DDR3 RTL-true (`b1ba2d1`) | **DDR3 adopted (now)** | vs RTL-true | net vs pre-realign |
 |---|---|---|---|---|---|
-| `gpt2_prefill_cc` | 1,006,783 | **1,089,878** | **+8.3%** | 0.748 | 1,080,327 |
-| `gpt2_decode_gen_cc` | 1,956,454 | **2,397,190** | **+22.5%** | 0.528 | 2,367,776 |
-| `gpt2_decode_batch_cc`, prefill + step | 2,399,581 | **2,708,654** | **+12.9%** | — | — |
-| `gpt2_decode_batch_cc`, decode step only | 354,209 | **482,405** | **+36.2%** | — | — |
-| `gpt2_decode_batch_cc`, whole run | — | 4,210,545 | — | 0.560 | 4,163,573 |
+| `gpt2_prefill_cc` | 1,006,783 | 1,089,878 | **1,011,821** | **−7.2%** | **+0.5%** |
+| `gpt2_decode_gen_cc` | 1,956,454 | 2,397,190 | **2,012,451** | **−16.0%** | **+2.9%** |
+| `gpt2_decode_batch_cc`, prefill + step | 2,399,581 | 2,708,654 | **2,409,804** | **−11.0%** | **+0.4%** |
+| `gpt2_decode_batch_cc`, decode step only | 354,209 | 482,405 | **353,764** | **−26.7%** | **−0.1%** |
+
+The adopted machine beats the plover C-arm targets on every flagship (C was −6.9 / −14.1 / −10.2 / −23.5 vs B) despite the honest adoption deltas — store recurrence 6 not 5, the one-cycle issue-gate lag, and the §5.4 resident-secondary chaining now priced in. Kernel-class deltas vs `b1ba2d1`: `embedding_gather` −28.3%, `softmax_row` −21.2%, `layernorm_lite` −18.7%, `matmul_shared` −18.1%, `requant_epilog` in the same class; `gemv` / `fused_linear_activation` flat (distance-0 dependent chains — the residual is hit latency, not scheduling, exactly as plover attributed).
 
 The fixed column is the current tree's own value, not a delta: **the fixed baseline was not re-measured and the doc's prior fixed pins are superseded**, so no fixed-arm percentage is quoted. Quote fixed and DDR3 together as always — the realignment did not change which backend is the optimization target.
 
