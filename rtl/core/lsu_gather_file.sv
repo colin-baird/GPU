@@ -632,28 +632,42 @@ module lsu_gather_file #(
         assign abv_gnz[gg] = |abv_g;
         assign cnd_gnz[gg] = |cnd_g;
 
-        // The band's own lowest set bit, and the band-level prefix that names
-        // the lowest occupied band — the same thinned-then-OR idiom the flat
-        // form ran over all ROWS bits, now over GROUP_ROWS and PGROUPS.
-        for (gk = 0; gk < GROUP_ROWS; gk++) begin : g_loh
-            if (gk == 0) begin : g_first
-                assign abv_loh[gg][gk] = abv_g[0];
-                assign cnd_loh[gg][gk] = cnd_g[0];
-            end else begin : g_rest
-                assign abv_loh[gg][gk] = abv_g[gk] && (abv_g[gk-1:0] == '0);
-                assign cnd_loh[gg][gk] = cnd_g[gk] && (cnd_g[gk-1:0] == '0);
-            end
-        end
+        // The band's own lowest set bit, one `prio_lowest_oh` per band per leg
+        // — the same encoder the flat form ran over all ROWS bits, now over
+        // GROUP_ROWS. The bands are separate INSTANCES rather than one encoder
+        // behind a select for the reason the banding exists at all: depth.
+        prio_lowest_oh #(
+            .WIDTH  (GROUP_ROWS)
+        ) u_abv_loh (
+            .in_vec (abv_g),
+            .out_oh (abv_loh[gg])
+        );
 
-        if (gg == 0) begin : g_band_first
-            assign abv_goh[gg] = abv_gnz[0];
-            assign cnd_goh[gg] = cnd_gnz[0];
-        end else begin : g_band_rest
-            assign abv_goh[gg] = abv_gnz[gg] && (abv_gnz[gg-1:0] == '0);
-            assign cnd_goh[gg] = cnd_gnz[gg] && (cnd_gnz[gg-1:0] == '0);
-        end
+        prio_lowest_oh #(
+            .WIDTH  (GROUP_ROWS)
+        ) u_cnd_loh (
+            .in_vec (cnd_g),
+            .out_oh (cnd_loh[gg])
+        );
     end
     endgenerate
+
+    // The band-level prefix that names the lowest occupied band — the same
+    // encoder over the PGROUPS occupancy bits, run in parallel with the
+    // band-wide chains above rather than behind them.
+    prio_lowest_oh #(
+        .WIDTH  (PGROUPS)
+    ) u_abv_goh (
+        .in_vec (abv_gnz),
+        .out_oh (abv_goh)
+    );
+
+    prio_lowest_oh #(
+        .WIDTH  (PGROUPS)
+    ) u_cnd_goh (
+        .in_vec (cnd_gnz),
+        .out_oh (cnd_goh)
+    );
 
     // One-hot to binary, twice per leg: within a band, and over the bands. Bit
     // b of an index is the OR of every one-hot position whose ordinal has that

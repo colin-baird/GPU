@@ -30,6 +30,7 @@ set_global_assignment -name VERILOG_MACRO "PRIM_RAM_SDP_BE_ALTSYNCRAM=1"
 set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
 set_global_assignment -name SYSTEMVERILOG_FILE lsu_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_sdp_be.sv
+set_global_assignment -name SYSTEMVERILOG_FILE prio_lowest_oh.sv
 set_global_assignment -name SYSTEMVERILOG_FILE lsu_gather_file.sv
 set_global_assignment -name SYSTEMVERILOG_FILE synth_probe_lsu_gather_file.sv
 set_global_assignment -name SDC_FILE clocks.sdc

@@ -294,8 +294,8 @@
 // "Does this retire end the entry?" is `residual_q & ~mask_q == 0`, a 32-input
 // reduction over two of the slot's registers — two LUT ranks — and it is the
 // HEAD of the widest fan-out in the unit: the seat handover, the start gate's
-// vacancy, the promote decision, the state decode and the store-entry-retire
-// pulse all hang off it. Left combinational it puts those two ranks in front of
+// vacancy, the promote decision, the state decode and the entry-retire pulse
+// all hang off it. Left combinational it puts those two ranks in front of
 // every one of them.
 //
 // It is registered instead, in `last_group_q`, and the invariant is
@@ -450,8 +450,11 @@
 //            entry, which is why the claim hangs off it rather than off an
 //            election cycle. A FULLY INACTIVE entry (seed == 0, a divergent op
 //            with no live lane) completes right here: no line request, no gather
-//            claim, the slot frees. §5.2's residual seed is what makes that fall
-//            out rather than needing a special case downstream. Only one slot
+//            claim, the slot frees, and the entry-retire pulse below publishes
+//            it — WHATEVER ITS DIRECTION, since a load that armed no claim has
+//            no writeback to be retired by either. §5.2's residual seed is what
+//            makes that fall out rather than needing a special case downstream
+//            (the pulse aside). Only one slot
 //            unloads at a time — the FIFO heads are one resource — so the start
 //            gate is closed for the whole of this state.
 //   ELECT    AND-OR this slot's leader line out of its working register, against
@@ -475,8 +478,9 @@
 //            for what remains. Retry re-presents the identical group with no
 //            election at all and leaves the shadow chain alone. An empty
 //            residual ends the entry: the slot frees, the seat hands over, a
-//            STORE publishes its entry-retire pulse, and the same cycle's start
-//            gate may refill this slot.
+//            STORE publishes its entry-retire pulse (a load's writeback is its
+//            own observable), and the same cycle's start gate may refill this
+//            slot.
 //
 // THE SEAT, AS A REGISTER. `senior_sel_q` names the slot that owns the cache
 // face. It hands over on the senior's free — a retire with an empty residual,
@@ -532,33 +536,64 @@
 // latched register, so a fill can never reach a row the claim did not arm.
 //
 // ---------------------------------------------------------------------
-// THE STORE-ENTRY-RETIRE PULSE — THE COMPLETION A STORE OTHERWISE HAS NONE OF
+// THE ENTRY-RETIRE PULSE — THE COMPLETION AN ENTRY WITH NO GATHER OBSERVABLE
+// OTHERWISE HAS NONE OF
 //
-// A LOAD's entry announces itself twice: the §5.2.1 claim on the way in, and the
-// gather file's writeback on the way out. A STORE claims nothing and writes back
-// nothing, so nothing downstream can observe that its entry is done — and §4.3's
-// per-warp LSU-outstanding issue gate needs exactly that observation to release
-// the warp. `ser_valid_q` / `ser_warp_q` are it: one REGISTERED cycle naming the
-// warp whose STORE entry has just completed, published on the edge the entry
-// completes. Two edges complete a store entry, and both are already computed:
+// A LOAD WITH LIVE LANES announces itself twice: the §5.2.1 claim on the way in,
+// and the gather file's writeback on the way out. The entries that do NEITHER
+// are the ones this face exists for, and there are two kinds:
 //
-//   THE FINAL RETIRE   the slot's last group retires with an empty residual, so
-//                      the slot frees. The direction and the warp come from that
-//                      slot's LATCHED meta.
-//   THE SEED-EMPTY UNLOAD  a fully inactive store completes at its last unload
-//                      beat, before any meta has been latched — so this case
-//                      reads the FIFO's meta HEAD, which is still the entry's
-//                      own on that cycle.
+//   EVERY STORE          it claims nothing and writes back nothing, so no other
+//                        structure ever names it again.
+//   A SEED-EMPTY LOAD    a divergent load with no live lane (§2.6) completes at
+//                        its unload with no claim armed at all, so it has no
+//                        writeback either — and a counter waiting for one would
+//                        leak a budget slot per such entry, permanently.
 //
-// THE TWO CAN SHARE AN EDGE (one slot retiring while the other's inactive entry
-// closes its unload), and one pulse cannot name two warps, so the seed-empty
-// half is held one cycle in a single pending register. That register cannot be
-// overrun: after a shared edge T, the next final retire is at T+5 at the
-// earliest (the seat handed over at T, its successor presents at T+1 and its own
-// outcome is four or five cycles past acceptance) and the next unload's last
-// beat is at T+4 at the earliest (the unload path was busy through T and the
-// next unload is BEATS cycles long), so T+1 carries no new event and the pending
-// slot always drains into it.
+// `eret_valid_q` / `eret_warp_q` are the observable: one REGISTERED cycle naming
+// the warp whose entry has just completed WITH NO GATHER-FILE OBSERVABLE,
+// published on the edge the entry completes. §4.3's per-warp LSU-outstanding
+// issue gate counts these pulses against its own issues; the gather writeback
+// (and the §5.2.1 `x0` drop) retires everything else, and the two partition the
+// entries exactly once each. The timing model publishes the identical event set
+// (`CoalescingUnit::retire_entry`), so the counters cannot disagree.
+//
+// Three edges publish it, and all three are already computed here:
+//
+//   THE STORE FINAL RETIRE the slot's last group retires with an empty residual,
+//                      so the slot frees. The direction and the warp come from
+//                      that slot's LATCHED meta. A LOAD's final retire publishes
+//                      NOTHING — its writeback is the observable.
+//   THE SEED-EMPTY UNLOAD, EITHER DIRECTION  a fully inactive entry completes at
+//                      its last unload beat, before any meta has been latched —
+//                      so this case reads the FIFO's meta HEAD, which is still
+//                      the entry's own on that cycle. The direction does not
+//                      enter: a seed-empty load claimed nothing either.
+//
+// THE RETIRE AND THE UNLOAD EDGES CAN COINCIDE (one slot retiring while the
+// other's inactive entry closes its unload), and one pulse cannot name two
+// warps, so the seed-empty half is held one cycle in a single pending register.
+//
+// THAT REGISTER CANNOT BE OVERRUN, and the argument is a SCHEDULE one that the
+// widened event set leaves untouched — widening removed a direction test from
+// the seed arm and added no edge, since `seed_free` was always computed for both
+// directions. A pending warp is lost only if the cycle AFTER a shared edge T
+// carries another event of either kind (a retire hit would overwrite the pending
+// register, a seed hit would clear it). Both slots are free at T — one retired,
+// one closed its unload — so:
+//
+//   THE NEXT SEED HIT IS AT T+BEATS AT THE EARLIEST. The unload path is busy
+//   through T (the closing slot is still in SL_UNLOAD on that cycle, which is
+//   what `unload_idle` reads), so the next unload starts at T+1 at the earliest
+//   and its last beat is at T+BEATS. Four, at the shipped beat count.
+//   THE NEXT FINAL RETIRE IS AT T+5 AT THE EARLIEST, and that bound holds even
+//   ignoring that both slots are empty: the seat handed over at T, its successor
+//   can present no earlier than T+1, and `lsu_l1` publishes an outcome four or
+//   five cycles past acceptance.
+//
+// So T+1 carries no new event of either kind and the pending slot always drains
+// into it. The bound is BEATS >= 2 for the seed arm, which the elaboration guard
+// already requires.
 //
 // ---------------------------------------------------------------------
 // TIMING POSTURE OF THE ELECTION CONE
@@ -734,11 +769,12 @@
 //     the payload pointer and nothing else.
 //   - cmd_done_q / cmd_retry_q / cmd_reason_q: REGISTERED forward, the outcome.
 //     They are routed to the one slot in WAIT, which is always the senior.
-//   - ser_valid_q / ser_warp_q: REGISTERED forward, a one-cycle pulse per
-//     completed STORE entry (producer = this unit, consumer = §4.3's warp
-//     scheduler and its per-warp LSU-outstanding counters, which do not exist
-//     yet). It is an EVENT, not a level: the consumer counts pulses against its
-//     own issues, and no pulse is ever dropped or repeated.
+//   - eret_valid_q / eret_warp_q: REGISTERED forward, a one-cycle pulse per
+//     completed entry THAT HAS NO GATHER-FILE OBSERVABLE — every store, and a
+//     seed-empty load (producer = this unit, consumer = §4.3's warp scheduler
+//     and its per-warp LSU-outstanding counters, which do not exist yet). It is
+//     an EVENT, not a level: the consumer counts pulses against its own issues,
+//     and no pulse is ever dropped or repeated.
 //
 // INPUT CONTRACTS (the producer owns them)
 //
@@ -872,17 +908,18 @@ module lsu_coalescer #(
     input  logic [1:0]                           cmd_reason_q,
 
     // -----------------------------------------------------------------
-    // Store-entry-retire event out (REGISTERED forward)
+    // Entry-retire event out (REGISTERED forward)
     // -----------------------------------------------------------------
-    // One cycle per completed STORE entry, naming its warp. Producer = this
-    // unit; consumer = §4.3's warp scheduler, whose per-warp LSU-outstanding
-    // counters release a warp's next global-memory issue on it (that consumer
-    // is not built yet). Loads reach the scheduler through the gather file's
-    // writeback; a store has no other observable completion, which is why this
-    // face exists. It is an EVENT — every completed store entry pulses exactly
-    // once, and a pulse is never dropped.
-    output logic                                 ser_valid_q,
-    output logic [WARP_W-1:0]                    ser_warp_q,
+    // One cycle per completed entry that has NO GATHER-FILE OBSERVABLE — every
+    // store, and a seed-empty load — naming its warp. Producer = this unit;
+    // consumer = §4.3's warp scheduler, whose per-warp LSU-outstanding counters
+    // release a warp's next global-memory issue on it (that consumer is not
+    // built yet). A load with live lanes reaches the scheduler through the
+    // gather file's writeback instead and pulses nothing here, so the two
+    // observables partition the entries exactly once each. It is an EVENT —
+    // every such entry pulses exactly once, and a pulse is never dropped.
+    output logic                                 eret_valid_q,
+    output logic [WARP_W-1:0]                    eret_warp_q,
 
     // -----------------------------------------------------------------
     // Status out (REGISTERED forward, observability)
@@ -1143,23 +1180,19 @@ module lsu_coalescer #(
     assign admit_oh = start_fire ? {fill_sel_q, ~fill_sel_q} : {SLOTS{1'b0}};
 
     // ---- the free-entry choice (§5.2.1's allocation) --------------------------
-    // The LOWEST FREE entry of the claiming warp's set, in the same flat
-    // priority-encode idiom the leader election uses — ENTRIES bits instead of
-    // LANES, off registered state (`gb_busy_q`, `mh_warp_q`), landing in a flop
-    // at the unload's last beat. An all-busy slice encodes to entry 0, which no
-    // load can reach (the start gate refused it) and no store reads.
-    genvar ge;
-
-    generate
-    for (ge = 0; ge < ENTRIES; ge++) begin : g_free_entry
-        if (ge == 0) begin : g_first
-            assign free_oh[ge] = mh_entry_free[0];
-        end else begin : g_rest
-            assign free_oh[ge] = mh_entry_free[ge]
-                              && (mh_entry_free[ge-1:0] == '0);
-        end
-    end
-    endgenerate
+    // The LOWEST FREE entry of the claiming warp's set, through the same
+    // `prio_lowest_oh` encoder the leader election uses — ENTRIES bits instead
+    // of LANES, off registered state (`gb_busy_q`, `mh_warp_q`), landing in a
+    // flop at the unload's last beat. An all-busy slice encodes to ALL ZERO
+    // (the module's zero-in/zero-out clause) and the binary fold below then
+    // reads entry 0, which no load can reach (the start gate refused it) and no
+    // store reads.
+    prio_lowest_oh #(
+        .WIDTH  (ENTRIES)
+    ) u_free_entry_oh (
+        .in_vec (mh_entry_free),
+        .out_oh (free_oh)
+    );
 
     always_comb begin
         free_entry = '0;
@@ -1203,15 +1236,12 @@ module lsu_coalescer #(
     // one FIFO resource and only one slot unloads at a time, so one encode of
     // `mh_mask_q` serves whichever slot is filling. No fold stands in front of
     // it — an entry's seed IS the head's active mask.
-    generate
-    for (gi = 0; gi < LANES; gi++) begin : g_head_oh
-        if (gi == 0) begin : g_first
-            assign head_oh[gi] = mh_mask_q[0];
-        end else begin : g_rest
-            assign head_oh[gi] = mh_mask_q[gi] && (mh_mask_q[gi-1:0] == '0);
-        end
-    end
-    endgenerate
+    prio_lowest_oh #(
+        .WIDTH  (LANES)
+    ) u_head_oh (
+        .in_vec (mh_mask_q),
+        .out_oh (head_oh)
+    );
 
     generate
     for (gs = 0; gs < SLOTS; gs++) begin : g_slot
@@ -1283,24 +1313,23 @@ module lsu_coalescer #(
         // 2:1s on ENCODED one-hots at `leader_oh_q`'s D input. Same area
         // argument as the duplicated ELECT/MATCH banks above: area for depth.
         // The unload arm needs no fold at all and is SHARED between the slots —
-        // `mh_mask_q` is one FIFO head, not per-slot state (`head_oh`, below).
-        for (gi = 0; gi < LANES; gi++) begin : g_next_oh
-            if (gi == 0) begin : g_first
-                assign next_oh[gs][gi] = next_residual[gs][0];
-            end else begin : g_rest
-                assign next_oh[gs][gi] = next_residual[gs][gi]
-                                      && (next_residual[gs][gi-1:0] == '0);
-            end
-        end
+        // `mh_mask_q` is one FIFO head, not per-slot state (`head_oh`, above).
+        // Each arm's encode is its OWN `prio_lowest_oh` instance: folding them
+        // into one behind a mask select is exactly the shape the P25 snipe
+        // round measured and refuted.
+        prio_lowest_oh #(
+            .WIDTH  (LANES)
+        ) u_next_oh (
+            .in_vec (next_residual[gs]),
+            .out_oh (next_oh[gs])
+        );
 
-        for (gi = 0; gi < LANES; gi++) begin : g_shadow_oh
-            if (gi == 0) begin : g_first
-                assign shadow_oh[gs][gi] = shadow_residual[gs][0];
-            end else begin : g_rest
-                assign shadow_oh[gs][gi] = shadow_residual[gs][gi]
-                                        && (shadow_residual[gs][gi-1:0] == '0);
-            end
-        end
+        prio_lowest_oh #(
+            .WIDTH  (LANES)
+        ) u_shadow_oh (
+            .in_vec (shadow_residual[gs]),
+            .out_oh (shadow_oh[gs])
+        );
 
         // The three edges are mutually exclusive by state (SL_UNLOAD, SL_WAIT
         // with a standing shadow pair, and everything else — a shadow seed or a
@@ -1733,49 +1762,53 @@ module lsu_coalescer #(
     assign gcl_dest_q  = claim_sel_q ? meta_dest_q[1]  : meta_dest_q[0];
     assign gcl_mask_q  = claim_sel_q ? residual_q[1]   : residual_q[0];
 
-    // ---- the store-entry-retire event -----------------------------------------
-    // The one observable a STORE entry has: it claims no gather buffer and
-    // produces no writeback, so §4.3's per-warp LSU-outstanding gate has nothing
-    // else to clear on. Both completing edges are already computed above — a
-    // final retire (the slot's own latched meta names the entry) and a
-    // seed-empty unload (no meta is latched yet, so the FIFO's meta HEAD, still
-    // this entry's on that cycle, names it). The header's THE STORE-ENTRY-RETIRE
-    // PULSE carries why the two can share an edge, why one pending register is
-    // enough to hold the second, and why that register cannot be overrun.
-    logic              ser_retire_hit;
-    logic              ser_seed_hit;
-    logic [WARP_W-1:0] ser_retire_warp;
-    logic              ser_pend_q;
-    logic [WARP_W-1:0] ser_pend_warp_q;
+    // ---- the entry-retire event -----------------------------------------------
+    // The only observable an entry has when the gather file never sees it: every
+    // STORE (it claims no buffer and produces no writeback) and a SEED-EMPTY
+    // LOAD (it arms no claim, so no writeback can retire it either). §4.3's
+    // per-warp LSU-outstanding gate has nothing else to clear on for those, and
+    // a gate waiting on a writeback that never comes would leak a budget slot
+    // per entry. Every completing edge is already computed above — a final
+    // retire, where the slot's own latched meta names the entry and its
+    // direction, and a seed-empty unload, where no meta is latched yet so the
+    // FIFO's meta HEAD (still this entry's on that cycle) names the warp and the
+    // direction does not enter at all. The header's THE ENTRY-RETIRE PULSE
+    // carries why the two can share an edge, why one pending register is enough
+    // to hold the second, and why that register cannot be overrun.
+    logic              eret_retire_hit;
+    logic              eret_seed_hit;
+    logic [WARP_W-1:0] eret_retire_warp;
+    logic              eret_pend_q;
+    logic [WARP_W-1:0] eret_pend_warp_q;
 
-    assign ser_retire_hit  = |(retire_free & meta_is_store_q);
-    assign ser_seed_hit    = (|seed_free) && mh_is_store_q;
-    assign ser_retire_warp = retire_free[1] ? meta_warp_q[1] : meta_warp_q[0];
+    assign eret_retire_hit  = |(retire_free & meta_is_store_q);
+    assign eret_seed_hit    = |seed_free;
+    assign eret_retire_warp = retire_free[1] ? meta_warp_q[1] : meta_warp_q[0];
 
     // Reset rather than qualified, for `meta_warp_q`'s reason: this warp id
     // routes a scheduler-side counter decrement, and an X there costs more than
     // the flops save.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            ser_valid_q     <= 1'b0;
-            ser_warp_q      <= '0;
-            ser_pend_q      <= 1'b0;
-            ser_pend_warp_q <= '0;
-        end else if (ser_retire_hit) begin
-            ser_valid_q     <= 1'b1;
-            ser_warp_q      <= ser_retire_warp;
-            ser_pend_q      <= ser_seed_hit;
-            ser_pend_warp_q <= mh_warp_q;
-        end else if (ser_seed_hit) begin
-            ser_valid_q     <= 1'b1;
-            ser_warp_q      <= mh_warp_q;
-            ser_pend_q      <= 1'b0;
-        end else if (ser_pend_q) begin
-            ser_valid_q     <= 1'b1;
-            ser_warp_q      <= ser_pend_warp_q;
-            ser_pend_q      <= 1'b0;
+            eret_valid_q     <= 1'b0;
+            eret_warp_q      <= '0;
+            eret_pend_q      <= 1'b0;
+            eret_pend_warp_q <= '0;
+        end else if (eret_retire_hit) begin
+            eret_valid_q     <= 1'b1;
+            eret_warp_q      <= eret_retire_warp;
+            eret_pend_q      <= eret_seed_hit;
+            eret_pend_warp_q <= mh_warp_q;
+        end else if (eret_seed_hit) begin
+            eret_valid_q     <= 1'b1;
+            eret_warp_q      <= mh_warp_q;
+            eret_pend_q      <= 1'b0;
+        end else if (eret_pend_q) begin
+            eret_valid_q     <= 1'b1;
+            eret_warp_q      <= eret_pend_warp_q;
+            eret_pend_q      <= 1'b0;
         end else begin
-            ser_valid_q     <= 1'b0;
+            eret_valid_q     <= 1'b0;
         end
     end
 

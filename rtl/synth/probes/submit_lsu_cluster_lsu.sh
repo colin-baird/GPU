@@ -47,6 +47,7 @@ rsync -a "${RTL_DIR}/core/lsu_pkg.sv" \
          "${RTL_DIR}/prim/prim_ram_sdp.sv" \
          "${RTL_DIR}/prim/prim_ram_mlab.sv" \
          "${RTL_DIR}/prim/prim_ram_sdp_be.sv" \
+         "${RTL_DIR}/common/prio_lowest_oh.sv" \
          "${RTL_DIR}/common/fifo_reg.sv" \
          "${RTL_DIR}/common/fifo_ram.sv" \
          "${RTL_DIR}/core/l1_bank_array.sv" \

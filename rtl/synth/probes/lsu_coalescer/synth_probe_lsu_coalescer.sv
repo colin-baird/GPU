@@ -236,8 +236,8 @@ module synth_probe_lsu_coalescer (
     logic [OFFV_W-1:0]      cmd_off_q;
     logic [WBEAT_W-1:0]     cmd_wbeat_q;
     logic [CLIENT_TAG_W-1:0] cmd_tag_q;
-    logic                   ser_valid_q;
-    logic [WARP_W-1:0]      ser_warp_q;
+    logic                   eret_valid_q;
+    logic [WARP_W-1:0]      eret_warp_q;
     logic                   idle_q;
 
     lsu_coalescer #(
@@ -284,8 +284,8 @@ module synth_probe_lsu_coalescer (
         .cmd_done_q     (done_q),
         .cmd_retry_q    (retry_q),
         .cmd_reason_q   (ctrl_q[F_RSN +: 2]),
-        .ser_valid_q    (ser_valid_q),
-        .ser_warp_q     (ser_warp_q),
+        .eret_valid_q   (eret_valid_q),
+        .eret_warp_q    (eret_warp_q),
         .idle_q         (idle_q)
     );
 
@@ -319,7 +319,7 @@ module synth_probe_lsu_coalescer (
                        cmd_valid_q, cmd_is_store_q, cmd_line_addr_q,
                        cmd_size_q, cmd_signed_q, cmd_mask_q,
                        cmd_off_q, cmd_tag_q,
-                       ser_valid_q, ser_warp_q,
+                       eret_valid_q, eret_warp_q,
                        idle_q};
 
     logic [FOLD_PARTS-1:0] fold_p_q;

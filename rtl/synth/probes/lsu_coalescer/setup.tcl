@@ -25,6 +25,7 @@ set_global_assignment -name TOP_LEVEL_ENTITY synth_probe_lsu_coalescer
 set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
 set_global_assignment -name SYSTEMVERILOG_FILE lsu_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_mlab.sv
+set_global_assignment -name SYSTEMVERILOG_FILE prio_lowest_oh.sv
 set_global_assignment -name SYSTEMVERILOG_FILE lsu_coalescer.sv
 set_global_assignment -name SYSTEMVERILOG_FILE synth_probe_lsu_coalescer.sv
 set_global_assignment -name SDC_FILE clocks.sdc

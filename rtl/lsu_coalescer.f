@@ -4,4 +4,5 @@
 # lists; packages first, then prim -> common -> core).
 core/lsu_pkg.sv
 prim/prim_ram_mlab.sv
+common/prio_lowest_oh.sv
 core/lsu_coalescer.sv

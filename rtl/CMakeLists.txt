@@ -1909,3 +1909,46 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
         add_test(NAME rtl_tb_lsu_cluster_x${xmode} COMMAND ${_tb_lsuc})
     endforeach()
 endif()
+
+# --- rtl/common: prio_lowest_oh --------------------------------------------
+# Registered as one self-contained appended block (L0 gates at the widths the
+# tree instantiates + the TB in both X modes) so parallel unit work merges
+# without touching a shared list.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME prio_lowest_oh TOP prio_lowest_oh FLIST prio_lowest_oh.f)
+    # The instantiated widths, each its own elaboration of the prefix chain:
+    # 32 (the default, the coalescer's three seed encodes and the meta head's),
+    # 8 (the gather pick's band width at the shipped row count), 4 (its band
+    # COUNT, and the coalescer's free-entry slice), 2 (the narrow gather
+    # configuration's band count) and 1 (the degenerate chain: the g_first arm
+    # alone, with no g_rest generated at all).
+    foreach(_w IN ITEMS 8 4 2 1)
+        add_rtl_unit(NAME prio_lowest_oh_w${_w} TOP prio_lowest_oh
+                     FLIST prio_lowest_oh.f VFLAGS -GWIDTH=${_w})
+    endforeach()
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # prio_lowest_oh: the mechanical per-new-module smoke gate. The reference is
+    # the module's own contract as arithmetic (`v & -v`), which shares no
+    # structure with the prefix-zero form under test; WIDTH 8 is exhaustive and
+    # WIDTH 32 -- the widest instantiation in the tree -- takes every single-bit
+    # and adjacent-pair vector plus a randomized sweep. Both widths in one
+    # binary, since they are separate elaborations. Both X modes (rule 5): the
+    # module holds no state, so the pair agreeing is a check rather than an
+    # assumption.
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_ploh tb_rtl_prio_lowest_oh_x${xmode})
+        add_executable(${_tb_ploh} tb/prio_lowest_oh/tb_prio_lowest_oh.cpp)
+        target_link_libraries(${_tb_ploh} PRIVATE catch_main)
+        foreach(_w IN ITEMS 8 32)
+            verilate(${_tb_ploh}
+                     SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/common/prio_lowest_oh.sv
+                     TOP_MODULE prio_lowest_oh
+                     PREFIX Vprio_lowest_oh_w${_w}
+                     VERILATOR_ARGS -Wall -GWIDTH=${_w}
+                                    --x-assign ${xmode} --x-initial ${xmode})
+        endforeach()
+        add_test(NAME rtl_tb_prio_lowest_oh_x${xmode} COMMAND ${_tb_ploh})
+    endforeach()
+endif()

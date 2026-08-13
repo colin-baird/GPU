@@ -98,16 +98,23 @@ ssh quartus-vm 'tail -2 builds/rtl-mult-pack-n3/run.log'   # poll
 ./harvest.sh rtl-avalon-attach avalon_attach avalon_attach/expected.json
 ```
 
-The tensor_array job also runs `common/report_paths.tcl` after the summary
-STA: `<rev>.paths_full.rpt` (top 100 worst setup paths, node-by-node) and
-`<rev>.paths_pairs.rpt` (worst path per register pair, 5000 pairs) at the
-slow −40C corner, for hot-spot analysis. Harvest them with an extra rsync —
-`harvest.sh` copies only the summary reports.
+Every probe except the `--no-paths` ones also runs `common/report_paths.tcl`
+after the summary STA, at BOTH slow corners: `<rev>.paths_full_<corner>.rpt`
+(top 100 worst setup paths, node-by-node) and
+`<rev>.paths_pairs_<corner>.rpt` (worst path per register pair, 5000 pairs),
+with `<corner>` = `m40c` or `100c`. Both corners, because neither is always
+the worst — P22 and P26 both bound at slow 1100 mV **100 C**, refuting the
+cold-corner premise the script used to carry. `<rev>.sta.summary` remains the
+authority on which corner binds; these say where.
 
-`harvest.sh` copies the reports into `results/<job>/` (gitignored), deletes
-the remote `db/`, and runs `common/parse_fit.py` against the expected file
-(exit nonzero = assertion violated). Harvested numbers replace the
-geometry estimates in `/resources/fpga_resource_budget.md`
+`harvest.sh` copies all of it — summary reports, `run.log` and the path
+reports — into `results/<job>/` (gitignored), deletes the remote `db/`, and
+runs `common/parse_fit.py` against the expected file (exit nonzero = assertion
+violated). A re-fit writes the same file names, so the harvest first moves any
+existing result set to `results/<job>/prev-<stamp>/` (stamped with that round's
+own fit-summary time) and deletes any older one: exactly one prior round is
+kept, which is what a round-over-round comparison needs. Harvested numbers
+replace the geometry estimates in `/resources/fpga_resource_budget.md`
 (estimate -> fit-confirmed) in the same change that records them.
 
 Escalation: a P1/P2 result of 2-per-block means the 256-MAC array needs

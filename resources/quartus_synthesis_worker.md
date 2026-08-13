@@ -76,7 +76,20 @@ ssh quartus-vm 'cd builds/<job> && timeout -k 30 3600 sh -c "\
 
 # 3. Pull reports back (never parse over the wire; keep local copies)
 rsync -a quartus-vm:builds/<job>/<rev>.{fit.summary,fit.rpt,sta.rpt,map.rpt} <local-dir>/
+# ... plus the per-corner setup-path reports, when the flow ran report_paths.tcl
+rsync -a 'quartus-vm:builds/<job>/<rev>.paths_*.rpt' <local-dir>/
 ```
+
+**The artifact set is: the four summary/full reports above, `run.log`, and the
+path reports** — `<rev>.paths_full_{m40c,100c}.rpt` and
+`<rev>.paths_pairs_{m40c,100c}.rpt`, one pair per slow corner (see
+`rtl/synth/probes/common/report_paths.tcl`; a probe launched `--no-paths` ships
+none). The path reports are what a RED gate is diagnosed from, so they are part
+of the harvest rather than an afterthought: `rtl/synth/probes/harvest.sh` pulls
+all of it, and sets the previous round aside under
+`results/<job>/prev-<stamp>/` before writing — a re-fit reuses every file name,
+and the round being compared against is exactly the one an in-place harvest
+would destroy. Exactly one prior round is kept.
 
 Full fits take minutes to tens of minutes under emulation, so they still run
 **asynchronously** per the tier-2 submit-and-poll discipline — but the asynchrony

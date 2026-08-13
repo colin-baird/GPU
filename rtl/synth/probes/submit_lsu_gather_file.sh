@@ -34,6 +34,7 @@ probe_refuse_if_locked "${JOB}"
 ssh quartus-vm "mkdir -p builds/${JOB}"
 rsync -a "${RTL_DIR}/core/lsu_pkg.sv" \
          "${RTL_DIR}/prim/prim_ram_sdp_be.sv" \
+         "${RTL_DIR}/common/prio_lowest_oh.sv" \
          "${RTL_DIR}/core/lsu_gather_file.sv" \
          "${RTL_DIR}/synth/probes/lsu_gather_file/synth_probe_lsu_gather_file.sv" \
          "${RTL_DIR}/synth/probes/lsu_gather_file/setup.tcl" \

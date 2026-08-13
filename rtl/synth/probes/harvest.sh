@@ -5,12 +5,39 @@
 # Reports land in results/<job>/ (gitignored); numbers go into
 # resources/fpga_resource_budget.md by hand (estimate -> fit-confirmed).
 # Deletes the remote db/ after harvesting (worker disk is tight).
+#
+# EXACTLY ONE PRIOR ROUND IS KEPT. A re-fit of the same job writes the same
+# file names, so an in-place harvest used to destroy the round it is being
+# compared against -- and a red gate's whole diagnostic value is in comparing
+# the two. Any result set already in results/<job>/ is therefore moved aside to
+# results/<job>/prev-<stamp>/ before the new one lands, and any OLDER prev-*
+# set is deleted: one round of history, not an unbounded pile.
+#
+# THE PATH REPORTS ARE PART OF THE SET. common/report_paths.tcl emits the
+# per-corner setup-path reports that say WHERE a failing design fails; they were
+# pulled by hand every time a gate went red. They are copied here when the job
+# has them (a probe launched with --no-paths ships none, which is not an error).
 set -euo pipefail
 JOB=${1:?usage: harvest.sh <job> <rev> <expected.json>}
 REV=${2:?}
 EXPECTED=${3:?}
 HERE=$(cd "$(dirname "$0")" && pwd)
 DEST=${HERE}/results/${JOB}
+
+# Rotate the previous round out of the way, stamped with ITS OWN time (the fit
+# summary's mtime) rather than this harvest's, so the directory name names the
+# round it holds.
+if [ -d "${DEST}" ] && [ -n "$(find "${DEST}" -maxdepth 1 -type f -print -quit)" ]; then
+    if [ -f "${DEST}/${REV}.fit.summary" ]; then
+        STAMP=$(date -u -r "${DEST}/${REV}.fit.summary" +%Y%m%dT%H%M%SZ)
+    else
+        STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+    fi
+    rm -rf "${DEST}"/prev-*
+    mkdir -p "${DEST}/prev-${STAMP}"
+    find "${DEST}" -maxdepth 1 -type f -exec mv -t "${DEST}/prev-${STAMP}/" {} +
+    echo "previous round set aside in results/${JOB}/prev-${STAMP}/"
+fi
 mkdir -p "${DEST}"
 
 rsync -a "quartus-vm:builds/${JOB}/${REV}.fit.summary" \
@@ -19,6 +46,16 @@ rsync -a "quartus-vm:builds/${JOB}/${REV}.fit.summary" \
          "quartus-vm:builds/${JOB}/${REV}.sta.rpt" \
          "quartus-vm:builds/${JOB}/run.log" \
          "${DEST}/"
+
+# The per-corner path reports, when the flow ran report_paths.tcl. The glob is
+# expanded by the REMOTE shell, so it is tested there too: rsync would fail the
+# whole harvest on a job that has none.
+if ssh quartus-vm "ls builds/${JOB}/${REV}.paths_*.rpt" >/dev/null 2>&1; then
+    rsync -a "quartus-vm:builds/${JOB}/${REV}.paths_*.rpt" "${DEST}/"
+else
+    echo "note: no path reports in builds/${JOB} (probe launched --no-paths?)"
+fi
+
 ssh quartus-vm "rm -rf builds/${JOB}/db builds/${JOB}/incremental_db"
 
 # --fit-rpt adds the LUTRAM figures (memory LABs / memory ALMs / MLAB bits),

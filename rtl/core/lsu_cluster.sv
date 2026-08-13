@@ -43,9 +43,9 @@
 //     `lsu_gather_file`'s half of that boundary as §5.2.1 states it.
 //   - STATUS out. The composed quiescence condition plus three observables the
 //     absent neighbours will read (§4.3's issue gate reads the FIFO occupancy
-//     and the coalescer's store-entry-retire pulse — the store side of the
-//     per-warp outstanding accounting the gather writeback already carries for
-//     loads; the cache's stall vector is its own diagnosis).
+//     and the coalescer's entry-retire pulse — the half of the per-warp
+//     outstanding accounting the gather writeback does not carry: every store,
+//     and a seed-empty load; the cache's stall vector is its own diagnosis).
 //
 // ---------------------------------------------------------------------
 // WHAT CROSSES EACH INTERNAL BOUNDARY, AND ITS CLASSIFICATION
@@ -277,13 +277,15 @@ module lsu_cluster #(
     // `st_l1_stall_q` is the cache's own stall vector.
     output logic [$clog2(FIFO_ENTRIES+1)-1:0] st_fifo_count_q,
     output logic [3:0]                       st_l1_stall_q,
-    // The coalescer's store-entry-retire event, exported verbatim (REGISTERED
-    // forward, one cycle per completed STORE entry, naming its warp). §4.3's
-    // per-warp LSU-outstanding issue gate is its consumer and does not exist
-    // yet; a load's counterpart is the gather writeback on `wbr_*_q`, so this
-    // is the store side of the same accounting rather than a second mechanism.
-    output logic                             ser_valid_q,
-    output logic [WARP_W-1:0]                ser_warp_q,
+    // The coalescer's entry-retire event, exported verbatim (REGISTERED
+    // forward, one cycle per completed entry that has NO GATHER-FILE
+    // OBSERVABLE — every store, and a seed-empty load — naming its warp).
+    // §4.3's per-warp LSU-outstanding issue gate is its consumer and does not
+    // exist yet; every OTHER entry is retired by the gather writeback on
+    // `wbr_*_q`, so the two faces partition the entries rather than being two
+    // mechanisms for the same ones.
+    output logic                             eret_valid_q,
+    output logic [WARP_W-1:0]                eret_warp_q,
 
     // COMBINATIONAL backward from the transport, exported through the cache:
     // the shared read slot carries a claim this cycle (§5.3.4's peek), for the
@@ -512,8 +514,8 @@ module lsu_cluster #(
         .cmd_done_q     (l1_cmd_done_q),
         .cmd_retry_q    (l1_cmd_retry_q),
         .cmd_reason_q   (l1_cmd_reason_q),
-        .ser_valid_q    (ser_valid_q),
-        .ser_warp_q     (ser_warp_q),
+        .eret_valid_q   (eret_valid_q),
+        .eret_warp_q    (eret_warp_q),
         .idle_q         (co_idle_q)
     );
 

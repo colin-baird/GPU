@@ -4,4 +4,5 @@
 # for tool file lists; packages first, then prim -> common -> core).
 core/lsu_pkg.sv
 prim/prim_ram_sdp_be.sv
+common/prio_lowest_oh.sv
 core/lsu_gather_file.sv

@@ -5,6 +5,7 @@ core/lsu_pkg.sv
 prim/prim_ram_mlab.sv
 prim/prim_ram_sdp.sv
 prim/prim_ram_sdp_be.sv
+common/prio_lowest_oh.sv
 common/fifo_reg.sv
 common/fifo_ram.sv
 core/l1_bank_array.sv
