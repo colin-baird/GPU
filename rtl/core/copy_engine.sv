@@ -96,16 +96,17 @@
 // settle rather than a comment.
 //
 // ---------------------------------------------------------------------
-// THE SOURCE EXTRACTION — ONE LOOKAHEAD ENTRY AND A WORD ROTATE
+// THE SOURCE EXTRACTION — ONE LOOKAHEAD ENTRY AND A WORD SELECT
 //
 // Group g of a row covers the row's source words [16g, 16g+16). The row starts
 // at word offset `rot = (G + r*S)/4 mod BANKS` inside an entry, so a group's
 // BANKS words straddle TWO consecutive entries whenever rot != 0. Entries are
 // therefore read ONE PER CYCLE in ascending order with the previous one held
-// (`hold_q`), and the group is the WORD ROTATE of {this entry, held entry} by
-// `rot` — a per-ROW constant, because 16g never touches the low four bits of
-// the word index. Consecutive groups need consecutive entries, so the steady
-// state is one entry read and one group presentation per cycle.
+// (`hold_q`), and the group's k-th word stands `rot + k` words into the pair
+// {this entry, held entry} — `rot` is a per-ROW constant, because 16g never
+// touches the low four bits of the word index. Consecutive groups need
+// consecutive entries, so the steady state is one entry read and one group
+// presentation per cycle.
 //
 // ROW ENTRY, AND THE WHOLE OF THE ROW-TO-ROW CONTRACT. The formatter loads on
 // the first cycle it is IDLE and the front row is COMMITTED-ready. `fmt_active`
@@ -134,7 +135,7 @@
 // PLACING each word in the source slot equal to its DESTINATION BANK. Natural
 // source order is not in the network's XOR/force family for most groups, so
 // placement is mandatory rather than an optimization — and it costs nothing
-// extra, because the rotate above already exists.
+// extra, because the source select above already exists.
 //
 // Per record: `slot` = dest bank = word address bits [3:0]; `row` = word
 // address bits [12:4]; `valid` is CLEARED for a destination outside the
@@ -153,6 +154,54 @@
 // words every 16 rows (the group band) and by 256 words per group, with §2.2's
 // self-keyed swizzle applied as the word-address XOR `dw ^= (dw >> 4) & 0x1C`
 // — the byte-address form `d ^= (d >> 4) & 0x70` divided through by four.
+//
+// ---------------------------------------------------------------------
+// THE FORMATTER'S TWO CYCLES — STAGE, THEN PRESENT
+//
+// A record's {destination bank, row, valid} depends only on the descriptor and
+// the (row, group) indices — NEVER on line data. All of it is therefore
+// computed ONE CYCLE AHEAD of the group it belongs to and held in a staging
+// rank, so the presentation cycle carries nothing but the line data's own path.
+//
+//   STAGE (the cycle before a group presents). `fmt_dstw_q` / `fmt_words_q`
+//   describe the PENDING group — they lead the presented group by one, and
+//   they advance on `fmt_stage`, which is the last priming cycle plus every
+//   presentation. From them the stage computes, for each of the group's BANKS
+//   source words, its destination bank, its BANK_ROW_W row, its valid bit, and
+//   its source word index `rot + k`; the one-hot match by destination bank then
+//   PLACES those three fields, and the placed triple is what lands in
+//   `pl_valid_q` / `pl_row_q` / `pl_src_q` (plus `pl_last_q`, the presented
+//   group's end-of-row bit, which `row_pop` reads).
+//
+//   PRESENT. Line-buffer read bus + held entry -> ONE word select per position
+//   at the REGISTERED index -> the record. The row and valid fields come
+//   straight off the staging rank with no logic at all, and the whole
+//   presentation cone is that single select plus the valid gate.
+//
+// THE SELECT IS ONE MUX, NOT TWO. The source rotate and the destination
+// placement are both permutations of the same 16 words, and both of their
+// controls are known a cycle early, so they COMPOSE into a single index:
+// position p takes word `rot + k(p)` of the entry pair, where k(p) is the
+// source word whose destination bank is p. `pl_src_q` stages that composed
+// index — one 31:1 word select per position instead of a 16-word rotate
+// feeding a 16:1 placement.
+//
+// THE ARITHMETIC IS NARROW, WHICH IS THE OTHER HALF OF THE SPLIT. A
+// destination word address matters only through 14 bits of significance —
+// bank 4, row 9, out-of-range 1 — so the WIDE base is resolved ONCE per group
+// into a LO_W-bit low field, a UP_W-bit upper and two zero tests of the bits
+// above the scratchpad, and each of the 16 records then steps the low field by
+// an ELABORATION CONSTANT below 2^LO_W. No record carries a full-width carry
+// chain, and the §2.2 swizzle survives untouched because both its operands
+// (word-address bits [4:2] and [8:6]) are inside the low field.
+//
+// THE OUT-OF-RANGE VERDICT IS THE ONE PLACE THE WIDE BASE STILL SHOWS. A
+// record is out of range when the address bits ABOVE the scratchpad are
+// non-zero, and those bits are the base's high field plus the low field's
+// carry-out, so both zero tests are carried: `!pend_hi_zero` when the record
+// does not carry, `!pend_hi_ones` when it does. Keeping the second is what
+// preserves the full-width form's behaviour at the WRAP of the 30-bit word
+// address, where an all-ones high field plus a carry lands back at zero.
 //
 // ---------------------------------------------------------------------
 // INPUT CONTRACTS, UNGUARDED (each an SVA obligation on the driver)
@@ -410,6 +459,21 @@ module copy_engine #(
     localparam int unsigned WORDS_W    = L_W - 2;                     // 14
     localparam int unsigned HALVES_W   = $clog2(2*SLOTS + 1);         // 5
 
+    // The formatter's staging geometry. A destination word address matters
+    // only through SM_WORD_W bits (bank + row) plus an out-of-range verdict, so
+    // the per-record arithmetic runs on a LO_W-bit low field and a UP_W-bit
+    // upper. LO_W must cover every per-record offset (TILE's largest is 195)
+    // AND both operands of the §2.2 swizzle, whose XOR maps word-address bits
+    // [8:6] onto [4:2].
+    localparam int unsigned LO_W        = 9;
+    localparam int unsigned UP_W        = SM_WORD_W - LO_W;           // 4
+    localparam int unsigned TILE_OFF_HI = (((BANKS-1) >> 2) << 6) + 3; // 195
+
+    // A source word index into {this entry, held entry}: rot + k, at most
+    // 2*BANKS - 2, and the bit offset that selects it out of the pair.
+    localparam int unsigned SRC_IDX_W = $clog2(2*BANKS);               // 5
+    localparam int unsigned SRC_OFF_W = $clog2(2*BANKS*WORD_W);        // 10
+
     // Command-FIFO record, packed low to high.
     localparam int unsigned REC_WARP_LSB = 0;
     localparam int unsigned REC_G_LSB    = REC_WARP_LSB + WARP_W;     // 3
@@ -440,9 +504,25 @@ module copy_engine #(
     genvar gi;
     genvar gp;
     genvar gk;
+    genvar gr;
     generate
     if (LINE_WORDS != 2*BANKS) begin : g_line_guard
         copy_engine_line_must_be_two_bank_rows_wide u_static_assert ();
+    end
+    // The narrow destination arithmetic and the swizzle's bit positions are
+    // written at this geometry: bank = word address [3:0], row = [12:4], and
+    // the swizzle's XOR maps [8:6] onto [4:2] — all inside the low field.
+    if ((SEL_W + ROW_W) != SM_WORD_W) begin : g_word_field_guard
+        copy_engine_bank_and_row_must_partition_the_scratchpad_word_index
+            u_static_assert ();
+    end
+    if ((SEL_W != 4) || (ROW_W != 9) || (LO_W != 9)) begin : g_swizzle_guard
+        copy_engine_swizzle_bit_positions_are_written_at_bank_four_row_nine
+            u_static_assert ();
+    end
+    if (TILE_OFF_HI >= (1 << LO_W)) begin : g_tile_off_guard
+        copy_engine_tile_word_offsets_must_fit_the_narrow_low_field
+            u_static_assert ();
     end
     if (2*BEAT_WORDS != BANKS) begin : g_beat_guard
         copy_engine_beat_must_be_half_a_bank_row u_static_assert ();
@@ -750,16 +830,27 @@ module copy_engine #(
     end
 
     // =====================================================================
-    // The formatter — entry prefetch, word rotate, record build
+    // The formatter — entry prefetch, field staging, record presentation
     // =====================================================================
+    // `fmt_dstw_q` and `fmt_words_q` describe the PENDING group: they lead the
+    // presented group by one and advance on `fmt_stage`, so the whole
+    // destination computation stands a cycle ahead of the line data it is
+    // paired with. See THE FORMATTER'S TWO CYCLES.
     logic                    fmt_active_q;
     logic [1:0]              fmt_pre_q;     // 2 = primed
     logic [ENT_AW-1:0]       fmt_addr_q;    // next entry to read
     logic [HALVES_W-1:0]     fmt_halves_q;  // entries of this row still unread
     logic [SEL_W-1:0]        fmt_rot_q;     // per-ROW word rotate
-    logic [WADDR_W-1:0]      fmt_dstw_q;    // this group's destination base
-    logic [WORDS_W-1:0]      fmt_words_q;   // source words left in the row
+    logic [WADDR_W-1:0]      fmt_dstw_q;    // the PENDING group's dest base
+    logic [WORDS_W-1:0]      fmt_words_q;   // source words left AT the pending group
     logic [BANKS*WORD_W-1:0] hold_q;        // the lookahead's held entry
+
+    // The staging rank: everything the group PRESENTED THIS CYCLE needs that
+    // the line data does not carry, already PLACED at its destination bank.
+    logic [BANKS-1:0]           pl_valid_q;
+    logic [BANKS*ROW_W-1:0]     pl_row_q;
+    logic [BANKS*SRC_IDX_W-1:0] pl_src_q;
+    logic                       pl_last_q;
 
     // The priming loads off the COMMITTED readiness, not off this cycle's next
     // state: the pop that makes a row ready shares its cycle with the last
@@ -780,11 +871,12 @@ module copy_engine #(
     logic fmt_primed;
     logic present;
     logic fmt_step;
-    logic last_group;
+    logic fmt_stage;
+    logic pend_last;
 
     assign fmt_primed = fmt_active_q && (fmt_pre_q == 2'd2);
     assign present    = fmt_primed && eng_owned_q && !stall;
-    assign last_group = (fmt_words_q <= GROUP_WORDS);
+    assign pend_last  = (fmt_words_q <= GROUP_WORDS);
 
     // One entry read per priming cycle and per presented group, CLAMPED to the
     // front row's own half-lines so the read never wanders into a slot a later
@@ -794,18 +886,19 @@ module copy_engine #(
     assign ram_ren   = fmt_load ? 1'b1 : (fmt_step && (fmt_halves_q != '0));
     assign ram_raddr = fmt_load ? fmt_addr0 : fmt_addr_q;
 
-    // The rotate: the group is BANKS words starting `rot` words into the held
-    // entry, so it is the low bank row of {this entry, held entry} shifted by
-    // whole words. A per-row constant shift over 2*BANKS words.
-    logic [2*BANKS*WORD_W-1:0]         rot_src;
-    logic [$clog2(2*BANKS*WORD_W)-1:0] rot_off;
-    logic [BANKS*WORD_W-1:0]           grp_words;
+    // The staging advance: the LAST priming cycle stages the row's first group,
+    // and every presentation stages the next one. The two arms are disjoint by
+    // `fmt_pre_q`, and this is also the cycle the lookahead hold captures on —
+    // the pair {read bus, hold} and the staged fields describe the same group.
+    // Every consumer is inside a `!stall`-guarded process, so the freeze is not
+    // repeated here.
+    assign fmt_stage = fmt_active_q && ((fmt_pre_q == 2'd1) || present);
 
-    assign rot_src   = {ram_rdata, hold_q};
-    assign rot_off   = {1'b0, fmt_rot_q, {($clog2(WORD_W)){1'b0}}};
-    assign grp_words = rot_src[rot_off +: BANKS*WORD_W];
+    // The entry pair the presented group's words are selected out of.
+    logic [2*BANKS*WORD_W-1:0] rot_src;
+    assign rot_src = {ram_rdata, hold_q};
 
-    // How many of the group's BANKS words are still inside the row.
+    // How many of the PENDING group's BANKS words are still inside the row.
     logic [BANKS-1:0] word_mask;
     always_comb begin
         if (fmt_words_q >= GROUP_WORDS) begin
@@ -815,11 +908,32 @@ module copy_engine #(
         end
     end
 
-    // Per-word destination, valid bit and record. `k` is the word's index
-    // INSIDE the group, so every offset below is an elaboration constant and
-    // the arithmetic is BANKS constant adds — no multiplier, no barrel shift.
-    logic [BANKS*SEL_W-1:0]   dst_bank;
-    logic [BANKS*WREC_W-1:0]  word_rec;
+    // ---- the stage cycle: the pending group's base, resolved once ----------
+    // The wide base is read HERE and nowhere per-record: a low field the records
+    // step, a UP_W-bit upper with its incremented twin, and the two zero tests
+    // of the bits above the scratchpad that the out-of-range verdict needs.
+    logic [LO_W-1:0] pend_lo;
+    logic [UP_W-1:0] pend_up;
+    logic [UP_W-1:0] pend_up_p1;
+    logic            pend_up_ones;
+    logic            pend_hi_zero;
+    logic            pend_hi_ones;
+
+    assign pend_lo      = fmt_dstw_q[LO_W-1:0];
+    assign pend_up      = fmt_dstw_q[SM_WORD_W-1:LO_W];
+    assign pend_up_p1   = pend_up + {{(UP_W-1){1'b0}}, 1'b1};
+    assign pend_up_ones = &pend_up;
+    assign pend_hi_zero = ~(|fmt_dstw_q[WADDR_W-1:SM_WORD_W]);
+    assign pend_hi_ones = &fmt_dstw_q[WADDR_W-1:SM_WORD_W];
+
+    // Per-word destination bank, row, validity and source index. `k` is the
+    // word's index INSIDE the group, so every offset is an elaboration constant
+    // and the arithmetic is BANKS constant adds of LO_W bits — no multiplier,
+    // no barrel shift, and no full-width carry chain.
+    logic [BANKS*SEL_W-1:0]     rec_bank;
+    logic [BANKS*ROW_W-1:0]     rec_row;
+    logic [BANKS-1:0]           rec_valid;
+    logic [BANKS*SRC_IDX_W-1:0] rec_src;
 
     generate
     for (gk = 0; gk < BANKS; gk++) begin : g_word
@@ -830,57 +944,100 @@ module copy_engine #(
         localparam int unsigned LIN_OFF  = K;
         localparam int unsigned TILE_OFF = ((K >> 2) << 6) + (K & 3);
 
-        logic [WADDR_W-1:0] d_lin;
-        logic [WADDR_W-1:0] d_tile_pre;
-        logic [WADDR_W-1:0] d_tile;
-        logic [WADDR_W-1:0] d_word;
-        logic               d_oob;
-        logic               d_valid;
+        logic [LO_W-1:0] off;
+        logic [LO_W:0]   lo_sum;
+        logic [LO_W-1:0] lo;
+        logic [UP_W-1:0] up;
+        logic            up_carry;
+        logic            oob;
+        logic [2:0]      swz;
 
-        assign d_lin      = fmt_dstw_q + LIN_OFF[WADDR_W-1:0];
-        assign d_tile_pre = fmt_dstw_q + TILE_OFF[WADDR_W-1:0];
-        // The §2.2 self-keyed intra-tile XOR row swizzle, on the WORD address:
-        // the byte-address form d ^= (d >> 4) & 0x70 divided through by four.
-        assign d_tile     = d_tile_pre
-                          ^ {{(WADDR_W-5){1'b0}}, d_tile_pre[8:6], 2'b00};
-        assign d_word     = hd_tile ? d_tile : d_lin;
+        assign off      = hd_tile ? TILE_OFF[LO_W-1:0] : LIN_OFF[LO_W-1:0];
+        assign lo_sum   = {1'b0, pend_lo} + {1'b0, off};
+        assign lo       = lo_sum[LO_W-1:0];
+        assign up       = lo_sum[LO_W] ? pend_up_p1 : pend_up;
+        assign up_carry = lo_sum[LO_W] && pend_up_ones;
 
         // Clamp-tolerant drop (spec §5.7): a destination outside the
         // scratchpad is silently dropped. Dropping it is MANDATORY, not
         // cosmetic — the record's row field is ROW_W bits and would truncate
-        // an out-of-range address into a live row.
-        assign d_oob   = (d_word[WADDR_W-1:SM_WORD_W] != '0);
-        assign d_valid = word_mask[gk] && !d_oob;
+        // an out-of-range address into a live row. The bits above the
+        // scratchpad are the base's high field plus this record's carry, so
+        // the verdict is one of two zero tests of that field.
+        assign oob      = up_carry ? !pend_hi_ones : !pend_hi_zero;
 
-        assign dst_bank[gk*SEL_W +: SEL_W] = d_word[SEL_W-1:0];
-        // An invalid record is ALL ZERO — row and data included — so the two
-        // --x-assign modes cannot disagree about what a dropped word carries.
-        assign word_rec[gk*WREC_W  +: WREC_W]  =
-            d_valid ? {1'b1, d_word[SEL_W +: ROW_W],
-                       grp_words[gk*WORD_W +: WORD_W]}
-                    : {WREC_W{1'b0}};
+        // The §2.2 self-keyed intra-tile XOR row swizzle, on the WORD address:
+        // the byte-address form d ^= (d >> 4) & 0x70 divided through by four,
+        // which XORs word-address bits [4:2] with bits [8:6] — both inside the
+        // low field, so the narrowing leaves it untouched.
+        assign swz = hd_tile ? lo[8:6] : 3'd0;
+
+        assign rec_bank[gk*SEL_W +: SEL_W] =
+            {lo[3] ^ swz[1], lo[2] ^ swz[0], lo[1:0]};
+        assign rec_row[gk*ROW_W +: ROW_W] = {up, lo[8:5], lo[4] ^ swz[2]};
+        assign rec_valid[gk]              = word_mask[gk] && !oob;
+        // Where this word stands in {this entry, held entry}: the group's k-th
+        // word is `rot + k` words in, and rot + k never wraps the pair.
+        assign rec_src[gk*SRC_IDX_W +: SRC_IDX_W] =
+            {1'b0, fmt_rot_q} + K[SRC_IDX_W-1:0];
     end
     endgenerate
 
-    // Placement: each word's record enters the network at the SOURCE SLOT
-    // equal to its destination bank, and the network runs at identity. The
-    // destination banks of one group are distinct by descriptor legality, so
-    // this AND-OR carries one record per position and the OR never merges.
+    // Placement: each word's fields move to the SOURCE SLOT equal to its
+    // destination bank, and the network runs at identity. The destination banks
+    // of one group are distinct by descriptor legality, so this one-hot AND-OR
+    // carries one word per position and the OR never merges.
+    logic [BANKS-1:0]           pl_valid_d;
+    logic [BANKS*ROW_W-1:0]     pl_row_d;
+    logic [BANKS*SRC_IDX_W-1:0] pl_src_d;
+
     generate
     for (gp = 0; gp < BANKS; gp++) begin : g_pos
         localparam int unsigned P = gp;
-        logic [WREC_W-1:0] pos_rec;
+        logic                     pos_valid;
+        logic [ROW_W-1:0]         pos_row;
+        logic [SRC_IDX_W-1:0]     pos_src;
 
         always_comb begin
-            pos_rec = '0;
+            pos_valid = 1'b0;
+            pos_row   = '0;
+            pos_src   = '0;
             for (int k = 0; k < BANKS; k++) begin
-                if (dst_bank[k*SEL_W +: SEL_W] == P[SEL_W-1:0]) begin
-                    pos_rec = pos_rec | word_rec[k*WREC_W +: WREC_W];
+                if (rec_valid[k]
+                    && (rec_bank[k*SEL_W +: SEL_W] == P[SEL_W-1:0])) begin
+                    pos_valid = 1'b1;
+                    pos_row   = pos_row | rec_row[k*ROW_W +: ROW_W];
+                    pos_src   = pos_src | rec_src[k*SRC_IDX_W +: SRC_IDX_W];
                 end
             end
         end
 
-        assign eng_cl_rec[gp*WREC_W +: WREC_W] = pos_rec;
+        assign pl_valid_d[gp]                      = pos_valid;
+        assign pl_row_d[gp*ROW_W +: ROW_W]         = pos_row;
+        assign pl_src_d[gp*SRC_IDX_W +: SRC_IDX_W] = pos_src;
+    end
+    endgenerate
+
+    // ---- the presentation cycle: one word select and nothing else ----------
+    // The rotate and the placement composed into a SINGLE index a cycle ago, so
+    // a position's whole path is the entry pair -> one word select -> the
+    // record. Row and valid leave the staging rank with no logic at all.
+    generate
+    for (gr = 0; gr < BANKS; gr++) begin : g_rec
+        logic [SRC_OFF_W-1:0] src_off;
+        logic [WORD_W-1:0]    src_word;
+
+        assign src_off  = {pl_src_q[gr*SRC_IDX_W +: SRC_IDX_W],
+                           {($clog2(WORD_W)){1'b0}}};
+        assign src_word = rot_src[src_off +: WORD_W];
+
+        // An invalid record is ALL ZERO — row and data included — so the two
+        // --x-assign modes cannot disagree about what a dropped word carries.
+        // The staged row is already zero at a position that took no word, so
+        // only the data half needs the gate.
+        assign eng_cl_rec[gr*WREC_W +: WREC_W] =
+            {pl_valid_q[gr], pl_row_q[gr*ROW_W +: ROW_W],
+             pl_valid_q[gr] ? src_word : {WORD_W{1'b0}}};
     end
     endgenerate
 
@@ -902,7 +1059,7 @@ module copy_engine #(
     logic row_pop;
     logic desc_done;
 
-    assign row_pop   = present && last_group;
+    assign row_pop   = present && pl_last_q;
     assign desc_done = row_pop && front_last;
     assign fifo_pop  = desc_done;
 
@@ -1128,11 +1285,11 @@ module copy_engine #(
                 if (fmt_step) begin
                     fmt_addr_q <= fmt_addr_q + {{(ENT_AW-1){1'b0}}, 1'b1};
                 end
-                if (present) begin
+                if (fmt_stage) begin
                     fmt_dstw_q  <= fmt_dstw_q
                                  + (hd_tile ? {{(WADDR_W-9){1'b0}}, 9'd256}
                                             : {{(WADDR_W-5){1'b0}}, 5'd16});
-                    fmt_words_q <= last_group ? '0 : (fmt_words_q - GROUP_WORDS);
+                    fmt_words_q <= pend_last ? '0 : (fmt_words_q - GROUP_WORDS);
                 end
             end
         end
@@ -1144,8 +1301,22 @@ module copy_engine #(
     // no-reset: hold_q is read only under fmt_primed, whose enabling counter
     // is reset.
     always_ff @(posedge clk) begin
-        if (!stall && fmt_active_q && ((fmt_pre_q == 2'd1) || present)) begin
+        if (!stall && fmt_stage) begin
             hold_q <= ram_rdata;
+        end
+    end
+
+    // The staging rank, loaded on the SAME event as the hold and off the SAME
+    // pending-group state the hold's entry pair belongs to.
+    // no-reset: the staged fields are read only under `present`, whose
+    // `fmt_pre_q` / `fmt_active_q` enabling state is reset, and the staging
+    // load writes every one of them.
+    always_ff @(posedge clk) begin
+        if (!stall && fmt_stage) begin
+            pl_valid_q <= pl_valid_d;
+            pl_row_q   <= pl_row_d;
+            pl_src_q   <= pl_src_d;
+            pl_last_q  <= pend_last;
         end
     end
 

@@ -5,16 +5,31 @@
 // transitively pins its two wrappers — the 16 `prim_ram_sdp` line-buffer word
 // lanes and the command `fifo_ram` — so this one fit prices the whole unit.
 //
-// This is the unit's FIRST fit and the prerequisite of P31: until the engine's
-// blocks and ALM are measured here, the composed copy path's `m10k == 137`
-// rests on a geometry estimate for one of its three terms and a miss there
-// cannot be attributed to a member.
+// The prerequisite of P31, discharged on resources by round 1: the engine's
+// blocks are measured, so the composed copy path's `m10k == 135` rests on three
+// fit-measured terms and a miss there CAN be attributed to a member.
+//
+// ROUND 1 (2026-08-12): 18 M10K / 0 DSP / 0 Memory LABs / 8,808 ALM / 2,309
+// registers, setup slack -5.943 — resources PASS as a budget finding, timing
+// FAILS. Round 2 is the timing round; both questions below carry its verdict.
 //
 // ---------------------------------------------------------------------
 // THE QUESTIONS THIS FIT EXISTS TO ANSWER
 //
-//   1. **THE RESOURCES — M10K == 20 EXACT, DSP == 0 HARD.** The 20 is the sum
-//      of the unit's two wrapper instantiations and nothing else: **16** line
+//   1. **THE RESOURCES — M10K == 18 EXACT, DSP == 0 HARD.** The 18 was
+//      RE-PINNED from a pre-fit geometry of 20 by round 1, which is the
+//      BUDGET-FINDING deviation the pre-fit prose named rather than a miss: the
+//      fitter WIDTH-PACKED the line-buffer file into **14** blocks and not 16,
+//      because all 16 lanes share one write address and one read address and
+//      differ only in their enables. The harvested grouping is lanes 0-7 into 7
+//      blocks, lanes 8-14 into 6, and lane 15 alone in 1 with its output
+//      register ABSORBED into the block — the same same-control class that
+//      packed TMEM 64 → 52 (P6) and the tensor command queue into one block
+//      (P12). 14 + 4 (the command FIFO) = 18. A later fit at 19-20 is the
+//      packing REGROUPING under a changed formatter — a re-pin decision to
+//      bring back, not a rule-2 call; above 20 still is one. The GEOMETRY the
+//      fitter packed is the sum of the unit's two wrapper instantiations and
+//      nothing else: **16** line
 //      buffers' worth of word lanes as `prim_ram_sdp #(WIDTH 32, DEPTH 16,
 //      OUTPUT_REG 0)`, one block per lane (the `l1_bank_array` pattern — an
 //      ENTRY is a half line addressed `{slot, half}`, a beat writes 8 lanes and
@@ -52,33 +67,55 @@
 //   2. **THE TIMING — 150 MHz AS A HARD GATE** (slack >= 0 at the 6.667 ns
 //      constraint), the leaf-unit policy: a standalone unit closes on its own
 //      before anything composes against its schedule, and this one has two
-//      pre-registered watch cones, in expected order:
+//      pre-registered watch cones, in expected order — AND ROUND 1'S VERDICT
+//      ON BOTH, which is that neither bound in the shape it was sketched:
 //        (a) THE ROW-OFFSET WORD ROTATE. A row starts at word offset
 //            `rot = (G + r*S)/4 mod 16` inside a buffer entry, so a group's 16
-//            words straddle TWO consecutive entries whenever `rot != 0`. The
-//            formatter therefore reads one entry per cycle with the previous
-//            one held and produces the group as the 0-15-word ROTATE of
-//            {this entry, held entry} — a 32:1-per-lane select over 2 × 512
-//            bits, standing between the buffer file's read port and the record
-//            bus, and intrinsic to the extraction under ANY storage geometry.
-//            It is the widest select in the unit and the first candidate for
-//            the binding path.
+//            words straddle TWO consecutive entries whenever `rot != 0`. It was
+//            named the first candidate as the widest select in the unit.
+//            **ROUND 1 REFUTED THAT ORDERING**: not one of the 100 worst paths
+//            launches from the buffer file's read bus or from `hold_q`.
 //        (b) THE 672-BIT RECORD-BUS ENABLE CONE. The per-word destination
 //            arithmetic, the clamp-tolerant out-of-range drop, and the AND-OR
 //            that PLACES each record at the source slot equal to its
-//            destination bank, all folding into `eng_cl_rec` and gated by the
-//            single `eng_cl_en` — one enable against 672 record bits plus the
-//            network's two 4-bit controls. Here that cone terminates in this
-//            probe's capture rank; at P31 it crosses a real module boundary
-//            into `smem_unit`'s write-network input register.
-//      PRE-SKETCHED REMEDY IF EITHER MISSES, chosen before the number arrives
-//      so a red gate is a decision and not a search: register the formatter's
-//      OUTPUT RANK. That costs one cycle of engine-internal latency and is
-//      invisible to the grant protocol — the engine self-serializes by grant,
-//      so the presentation cadence is unchanged — but the presentation-to-bank
-//      accounting becomes `WNET_LAT + 1`, which is a registered-divergence
-//      entry (the plan's C4 / the unit header's D4 bookkeeping) rather than a
-//      probe iteration.
+//            destination bank, all folding into `eng_cl_rec`. **ROUND 1's
+//            VIOLATOR FAMILY IS THE ARITHMETIC HALF OF THIS CONE, AND ONLY
+//            THAT HALF**: 97 of the 100 worst launch from `fmt_dstw_q[*]` (and
+//            its fitter DUPLICATEs), 3 more from `fmt_words_q`, 8 levels and
+//            ~11.9 ns — of which the first ~2.0 ns is a SINGLE 30-BIT CARRY
+//            CHAIN (`Add30~*`), the per-record FULL-WIDTH destination add,
+//            followed by ~2.9 ns of out-of-range compare, ~1.9 ns of record
+//            gating and ~2.2 ns of placement AND-OR. The enable's fan-out was
+//            not the binding term. Here the cone terminates in this probe's
+//            capture rank; at P31 it crosses a real module boundary into
+//            `smem_unit`'s write-network input register.
+//      **THE PRE-SKETCHED REMEDY WAS REFUTED BY THAT SHAPE AND NOT TAKEN.**
+//      Registering the formatter's OUTPUT RANK shortens nothing when the cone
+//      already TERMINATES at the record bus — a rank there cuts the path after
+//      its last gate — and it would have bought the `WNET_LAT + 1` accounting
+//      (a registered-divergence decision against the timing model's D4) for no
+//      timing gain.
+//      **WHAT ROUND 2 SHIPS INSTEAD IS SCHEDULE-INVARIANT.** A record's
+//      {destination bank, row, valid} depends only on the descriptor and the
+//      (row, group) indices and NEVER on line data, so the whole computation
+//      moves into a STAGING RANK one cycle ahead, computed while the previous
+//      group presents; and the wide add is replaced by a once-per-group
+//      resolve into a 9-bit low field plus a 4-bit upper that each record steps
+//      by an elaboration constant, so no record carries a full-width carry
+//      chain. The source rotate and the destination placement COMPOSE into one
+//      staged index, leaving the presentation cycle as: entry pair → ONE 31:1
+//      word select at the registered index → the record, with row and valid
+//      coming straight off flops. Presentation cadence, grant protocol,
+//      `WNET_LAT` and completion timing are ALL UNCHANGED — the standalone TB's
+//      port trace is bit-identical cycle by cycle — so this is a probe
+//      iteration and NOT a divergence entry. It adds 241 staging flops and
+//      touches neither wrapper instantiation, so question 1's 18 should hold.
+//      **WHAT TO READ ON THE ROUND-2 HARVEST**: the residual should launch
+//      from the line-buffer read bus or `pl_src_q` (the word select), and the
+//      staging cone `fmt_dstw_q` → `pl_*_q` should be ~5 narrow levels. A
+//      family launching from `fmt_dstw_q` into the capture rank again means the
+//      narrowing did not take. Anything else that binds is a finding to bring
+//      back before remediating.
 //
 // ---------------------------------------------------------------------
 // HARNESS SHAPE (the P9/P14/P26/P27 lessons, applied together)

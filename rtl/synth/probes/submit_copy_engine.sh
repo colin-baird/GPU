@@ -5,24 +5,42 @@
 # 32 x 16) on the Quartus worker.
 # Usage: submit_copy_engine.sh [timeout-secs]   (default 3600)
 #
-# THE UNIT'S FIRST FIT, and the PREREQUISITE OF P31: until the engine's 20 M10K
-# and its ALM are measured here, the composed copy path's `m10k == 137` rests
-# on a geometry estimate for one of its three terms and a miss there cannot be
-# attributed to a member. Harvest this one first.
+# THE PREREQUISITE OF P31, NOW DISCHARGED ON RESOURCES: round 1 measured the
+# engine's blocks, so the composed copy path's `m10k == 135` rests on three
+# fit-measured terms and a miss there CAN be attributed to a member.
+#
+# ROUND 1 HARVESTED 2026-08-12: 18 M10K / 0 DSP / 0 Memory LABs / 8,808 ALM /
+# 2,309 regs, `worst_setup_slack_ns` -5.943 -- RESOURCES PASS (as a budget
+# finding), TIMING FAILS. The line-buffer file WIDTH-PACKED into 14 blocks
+# rather than 16 (lanes 0-7 into 7, 8-14 into 6, lane 15 alone in 1 with its
+# output register absorbed), the P6/P12 same-control class, so the equality is
+# re-pinned at 14 + 4 = 18. ROUND 2 is the timing round.
 #
 # ASSERTION POSTURE: everything in copy_engine/expected.json is a GATE except
-# the ALM/register/MLAB rows. `m10k == 20` (16 line-buffer word lanes + 4 for
-# the 131-bit command FIFO) -- FEWER is a cross-instance packing finding worth
-# recording, MORE is a rule-2 inference. `dsp == 0` is a HARD DESIGN RULE for
-# this unit (all 112 blocks belong to the tensor array; every address step here
-# is an incremental add or a shift). `worst_setup_slack_ns >= 0` is a HARD GATE
-# under the leaf-unit policy -- 150 MHz standalone, unlike the composed-cluster
-# probes. The two pre-registered watch cones are the formatter's 0-15-word row
-# rotate over 2 x 512 b and the 672-bit record-bus enable cone; the pre-sketched
-# remedy for either is the registered formatter output rank (+1 engine-internal
-# cycle, a registered-divergence decision rather than a probe iteration).
-# The ALM and register numbers are FIRST MEASUREMENTS -- they become the
-# fit-confirmed values of the fpga_resource_budget.md copy-engine row.
+# the ALM/register/MLAB rows. `m10k == 18` -- FEWER is more packing (a finding
+# to record and re-pin), 19-20 is the packing regrouping (a re-pin DECISION to
+# bring back, not a rule-2 call), ABOVE 20 is a rule-2 inference. `dsp == 0` is
+# a HARD DESIGN RULE for this unit (all 112 blocks belong to the tensor array;
+# every address step here is an incremental add or a shift).
+# `worst_setup_slack_ns >= 0` is a HARD GATE under the leaf-unit policy -- 150
+# MHz standalone, unlike the composed-cluster probes.
+#
+# WHAT ROUND 2 CHANGED, AND WHAT TO READ. Round 1's violators were NOT the
+# pre-registered rotate cone: 97 of the 100 worst launched from `fmt_dstw_q`
+# into the capture rank, opening on a 30-bit per-record carry chain -- the
+# destination arithmetic done 16 times over in the presentation cycle. The
+# pre-sketched output-rank remedy was REFUTED by that shape (the cone already
+# terminates at the record bus) and was not taken. Round 2 STAGES the per-record
+# {bank, row, valid} one cycle ahead and NARROWS the arithmetic to a 9-bit low
+# field plus a 4-bit upper, leaving the presentation cone as one 31:1 word
+# select at a registered index. It is schedule-invariant -- cadence, grant
+# protocol, WNET_LAT and completion timing all unchanged, no divergence entry --
+# and touches neither wrapper instantiation, so the 18 should hold. Expect the
+# residual to launch from the line-buffer read bus or `pl_src_q`; a family
+# launching from `fmt_dstw_q` again means the narrowing did not take.
+# The ALM and register numbers are MEASUREMENTS -- the round-2 harvest is what
+# fixes the fpga_resource_budget.md copy-engine row (round 1's 8,808 / 2,309
+# were taken on the shape that failed the gate).
 #
 # NAMING: the job is `rtl-copy-engine`, distinct from `rtl-copy-cluster` (P31).
 # Separate job dirs, separate result dirs; do not conflate them.

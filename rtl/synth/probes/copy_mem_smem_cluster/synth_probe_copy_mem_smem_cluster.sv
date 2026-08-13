@@ -11,22 +11,27 @@
 // the engine's records from one. What NONE of them measures is the cones
 // crossing those boundaries, and that is this probe's entire subject:
 //
-//   1. **M10K == 137, DSP == 0 — THE HARD GATE.** The composition's block
+//   1. **M10K == 135, DSP == 0 — THE HARD GATE.** The composition's block
 //      budget is the sum of its separately priced parts and nothing else:
-//      **20** (`copy_engine` — 16 line-buffer word lanes as
-//      `prim_ram_sdp #(32, 16)` + 4 for the 131-bit command `fifo_ram`; the
-//      `fpga_resource_budget.md` copy-engine row — an ESTIMATE until P30
-//      lands; see the prerequisite below)
+//      **18** (`copy_engine` — 14 for the line-buffer file plus 4 for the
+//      131-bit command `fifo_ram`. The file is 16 `prim_ram_sdp #(32, 16)`
+//      word lanes but costs 14 blocks: P30 round 1 fit-measured the fitter
+//      WIDTH-PACKING the same-control lanes — 0-7 into 7 blocks, 8-14 into 6,
+//      lane 15 alone in 1 with its output register absorbed — the P6/P12
+//      packing class, which the `fpga_resource_budget.md` copy-engine row now
+//      carries as fit-measured rather than as the pre-fit 20)
 //      + **85** (`lsu_cluster` — 40 `l1_cluster` + 13 `lsu_addr_fifo` beat
 //      queue + 32 `lsu_gather_file` values, fit-confirmed at P23/P24/P26 and
 //      re-confirmed at P27) + **32** (`smem_unit`'s 16 banks depth-cascaded
-//      across two blocks each, fit-confirmed at P14) = **137**. ABOVE 137 is a
+//      across two blocks each, fit-confirmed at P14) = **135**. ABOVE 135 is a
 //      rule-2 inference in one of the all-fabric members (the P13
-//      verdict-sidecar failure class); BELOW 137 is a cross-instance packing
+//      verdict-sidecar failure class); BELOW 135 is a cross-instance packing
 //      finding worth recording rather than a failure (P6 and P12 both landed
-//      there). **P30 IS A PREREQUISITE**: until the engine's 20 is
-//      fit-confirmed the equality carries an estimate on one term, and a miss
-//      cannot be attributed.
+//      there). **THE P30 PREREQUISITE IS DISCHARGED**: all three terms are
+//      fit-measured, so a miss CAN be attributed to a member. What would still
+//      move the engine's term legitimately is its packing REGROUPING under the
+//      round-2 formatter — 19 or 20 from that member is a re-pin decision to
+//      bring back, not a rule-2 call; above 20 is.
 //
 //   2. **THE TIMING, INFORMATIONAL.** No slack gate is asserted; the
 //      composed-cluster posture established at P10/P12 and re-applied at

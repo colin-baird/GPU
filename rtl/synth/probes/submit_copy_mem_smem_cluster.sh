@@ -5,26 +5,33 @@
 # Usage: submit_copy_mem_smem_cluster.sh [timeout-secs]   (default 12000)
 # The longest default in the family, and the largest composition probed to
 # date: it is a strict superset of P27's design (85 M10K) plus the scratchpad
-# (32) and the copy engine (20).
+# (32) and the copy engine (18).
 #
-# PREREQUISITE: harvest P30 (`copy_engine` standalone) FIRST. Until the
-# engine's 20 M10K is fit-confirmed, this probe's `m10k == 137` equality rests
-# on a geometry estimate for one of its three terms and a miss cannot be
-# attributed to a member.
+# PREREQUISITE, DISCHARGED 2026-08-12: P30 (`copy_engine` standalone) round 1
+# is harvested, so all three terms of this probe's `m10k == 135` equality are
+# fit-measured and a miss CAN be attributed to a member. The engine came back
+# at 18, not the geometry's 20 -- its line-buffer file width-packs into 14
+# blocks (lanes 0-7 / 8-14 / 15 in 7 / 6 / 1), the P6/P12 same-control class.
+# Note P30 round 1 FAILED its own timing gate and round 2 reshapes the
+# formatter; the reshape touches neither wrapper, so 18 should hold here.
 #
 # NAMING: the job is `rtl-copy-cluster`, distinct from `rtl-lsu-cluster` (P27)
 # and `rtl-smem` (P14). Separate job dirs, separate result dirs; do not
 # conflate them.
 #
 # ASSERTION CAVEAT: the RESOURCE assertions are the HARD GATE here -- m10k ==
-# 137 (20 copy engine + 85 LSU + 32 scratchpad), dsp == 0, fitter Successful.
+# 135 (18 copy engine + 85 LSU + 32 scratchpad), dsp == 0, fitter Successful.
 # `worst_setup_slack_ns` is INFORMATIONAL, no gate: cluster-scale timing defers
 # to full-SM integration under the P10/P12/P23/P27 composed-fit posture. Read
 # the number against the violator families in
 # copy_mem_smem_cluster/expected.json -- the two CROSS-BOUNDARY cones this
-# probe exists for (the formatter's rotator/record bus into the write network's
-# input rank, and the record-bus enable cone) are the findings; the members'
-# own known bands are not.
+# probe exists for (the formatter's record bus into the write network's input
+# rank, and the record-bus enable cone) are the findings; the members' own
+# known bands are not. Read the first against P30 ROUND 2's shape: the
+# destination arithmetic now stands a cycle earlier in a staging rank and the
+# presentation cone is one 31:1 word select at a registered index, so a family
+# launching from `fmt_dstw_q` would mean the narrowing did not survive
+# composition.
 #
 # EFFORT BASIS: this probe inherits P27's routability divergence (placement
 # effort 4.0, aggressive routability ALWAYS), because its design is a strict
