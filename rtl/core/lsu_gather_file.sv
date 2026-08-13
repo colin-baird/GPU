@@ -18,14 +18,13 @@
 //
 //     row = {warp, entry} = warp * ENTRIES + entry,   ROW_W = WARP_W + ENTRY_W
 //
-// and nothing anywhere in this unit disambiguates by `dest_reg`. The timing
-// model's variant routes a fill by (warp, dest_reg), which is unique only
-// because the scoreboard's WAW gate forbids two in-flight writes to one
-// register; hardware does not need that argument, because the entry index rides
-// the tag (THE TAG CONVENTION below) and names the row outright. Per-warp
-// write-after-write safety stays where §8 and §4.3 put it — the scoreboard's
-// pending-write gate, and later the issue stage's per-warp LSU-outstanding
-// gate — and is no part of this unit's routing.
+// and nothing anywhere in this unit disambiguates by `dest_reg`. The entry
+// index rides the tag (THE TAG CONVENTION below) and names the row outright,
+// which is the whole of the routing argument — no appeal to the scoreboard's
+// WAW uniqueness is needed, and the timing model's mirror routes the same way.
+// Per-warp write-after-write safety stays where §8 and §4.3 put it — the
+// scoreboard's pending-write gate, and later the issue stage's per-warp
+// LSU-outstanding gate — and is no part of this unit's routing.
 //
 // ---------------------------------------------------------------------
 // THE VALUES LIVE IN BLOCK RAM, THE VALID BITS IN FLOPS
@@ -138,7 +137,7 @@
 //
 //     tag[WARP_W-1:0]          the claiming WARP
 //     tag[WARP_W +: ENTRY_W]   the claimed ENTRY within that warp
-//     tag[CLIENT_TAG_W-1 : WARP_W+ENTRY_W]   not this unit's; ignored
+//     tag[CLIENT_TAG_W-1 : WARP_W+ENTRY_W]   zero; read by neither unit
 //
 // and the row it names is `{warp, entry}`. The L1 never interprets the tag — it
 // echoes on the writeback whatever the coalescer presented on the command — so
@@ -541,7 +540,8 @@ module lsu_gather_file #(
     logic [ROWS-1:0]  row_completes;
 
     // ---- the round-robin pick ----------------------------------------------
-    // A FLAT MASKED-PRIORITY SELECT, in two thinned-then-OR ranks. Thin the
+    // A MASKED-PRIORITY SELECT over two legs, each leg's lowest set bit
+    // resolved by BANDED prefix chains (THE SELECT IS GROUPED, below). Thin the
     // candidate vector to the rows at or after the pointer (`above`), take its
     // lowest set bit; if there is none, the scan wrapped, so take the lowest
     // set bit of the unthinned vector instead. That is exactly the round-robin
@@ -760,8 +760,9 @@ module lsu_gather_file #(
     // §5.2.1 gives a completed buffer two dispositions and the split is decided
     // by `dest_q`, which has been settled since the claim — so the fill edge
     // can write the disposition directly instead of the pick cone re-deriving
-    // it from a completion bit every cycle (P26's snipe round measured that
-    // `complete_q -> cand` AND at the HEAD of the 32-candidate select). The
+    // it from a completion bit every cycle (P26's snipe round measured that AND
+    // at the HEAD of the 32-candidate select, on the shape that kept ONE
+    // completion bit per row and derived `cand` from it in the pick cone). The
     // disposition steers the ENABLE and never the D input: `row_completes` goes
     // to both flops unmodified, so the completion test's own cone gains
     // nothing. The unwritten bit of the pair is provably already clear — a fill
@@ -860,7 +861,7 @@ module lsu_gather_file #(
     assign wbr_warp_q = wbr_row_q[ROW_W-1:ENTRY_W];
 
     // ---- the values ---------------------------------------------------------
-    // Row = warp, ONE WRITE PER FILL BEAT. The beat is a quarter of a row, so
+    // Row = {warp, entry}, ONE WRITE PER FILL BEAT. The beat is a quarter of a row, so
     // it reaches the row the way the L1's own quarter beats reach a cache line:
     // REPLICATED across all BEATS placements, with byte enables set only inside
     // the one this beat's PHASE names. The replication is wires; the enables

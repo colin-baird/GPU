@@ -521,7 +521,7 @@
 //
 //     tag[WARP_W-1:0]          the claiming WARP
 //     tag[WARP_W +: ENTRY_W]   the claimed ENTRY within that warp
-//     tag[CLIENT_TAG_W-1 : WARP_W+ENTRY_W]   zero
+//     tag[CLIENT_TAG_W-1 : WARP_W+ENTRY_W]   zero; read by neither unit
 //
 // The cache treats the tag as opaque and echoes it on the gather writeback
 // (`wb_tag_q`), where the gather file unpacks both fields to name the buffer

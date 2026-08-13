@@ -945,13 +945,18 @@ neither is a schedule coincidence:
 The hold releases on the cycle the screen becomes responsible for the same
 record, so a read is never outside both at once.
 
-> **Sim-vs-RTL note.** The hold is an RTL mechanism with no counterpart in the
-> timing model, and it needs none: the model's screen sits inside `L1Cache`, on
-> the same side of the boundary as the record, so no record is ever invisible to
-> it. The trace above is unchanged by the hold at this spacing — nothing is held
-> — and a tighter-spaced variant would show the RTL's allocate deferred by up to
-> the record's compose run where the model's is not (`lsu_l1.sv`, divergence
-> D-J).
+> **Sim-vs-RTL note.** Both sides carry the hold. The earlier reading — that the
+> model needs none, because its screen sits inside `L1Cache` on the same side of
+> the boundary as the record — does not survive: the model's screen scans the
+> *write buffer*, not the compose pipeline that feeds it, so a record still
+> reserved by an accepted scatter or accumulating over its tap is invisible to
+> it there too, exactly as it is in RTL. What used to order the pair in the model
+> was the old store cadence alone, and shortening it opened the same window.
+> `L1Cache::record_blinds_read()` is the analogue of `lsu_l1.sv`'s record
+> ledger, holding the allocate on the same terms and counting
+> `record_read_hold_cycles`. The trace above is unchanged by the hold at this
+> spacing — nothing is held on either side — and a tighter-spaced variant shows
+> the allocate deferred by up to the record's compose run in both.
 
 **What the screen is for, then.** It covers the window a write *sits* in the
 buffer, which on this backend is one cycle and in general is however long the
@@ -970,9 +975,10 @@ cache before it arrives, the allocate hold prefixes the pair.
 later load's, and every hop downstream of it — grant, tap, record, drain — is a
 fixed offset from that cycle. The screen reads *committed* occupancy, so it can
 never look at an empty buffer that is about to contain the store. What it CAN do
-is look at an empty buffer while the record is still upstream of it: in the
-timing model that window does not exist (the screen and the record are on the
-same side of the boundary), and in RTL it is the window the allocate hold covers.
+is look at an empty buffer while the record is still upstream of it — reserved by
+an accepted scatter, or accumulating over its compose tap. That window exists on
+both sides, because a screen that scans the write buffer does not cover the
+pipeline feeding it, and on both sides it is the window the allocate hold covers.
 
 **Observables:** external reads = 1, external writes = 1, with the **write
 admitted first** (@19 against the read's @25); MSHRs allocated = 1 (the load's
