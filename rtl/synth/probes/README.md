@@ -235,3 +235,29 @@ at 100C (family attribution one corner off the gate; verdicts unaffected — cor
 round's artifacts (round-1 reports overwritten in place; the numbers above are the record).
 Slack predictions were accurate on magnitude in all three remediated units and wrong on
 leader identity in all three — pre-register slack bands as tells, not leader names.
+
+**Round 3 (the cleanup round, against `d149abe` — eret widening + `prio_lowest_oh`
+extraction): ALL GATES PASS ON ALL THREE; the netlist-identity pin HELD.** P25 +0.620
+(m40c binds again — the corner flips round to round, vindicating the two-corner
+reporting): ALM 2,946 in band, source registers 3,327 = +0 exactly (the raw +2 is router
+duplication 485 → 487; the tell is restated against the source count), the CSE failure
+mode refuted (−8 ALM WITH slack improving). **P26 BIT-IDENTICAL to round 2** — every
+count, both corner slacks, zero violating pairs, on a from-scratch recompile: the
+strongest available proof the ten-instance extraction changed no logic, and the closure
+of round 2's −114-register ledger item (deterministic, not noise; one attribution pass
+owed at leisure). P27: resources exact again (85 / 164 / 0), registers 17,725 in band,
+setup informational −1.997 as predicted, **all five forbidden-family rules pass**, no
+`prio_lowest_oh` path in the report, and the composed-only exposure (a merged
+elaboration of the two units' same-named instances) tested directly and refuted — the
+fit hierarchy keeps them distinct with separate resource lines. ALM 15,079 landed 45
+below the band with no corroborating signature (registers in band, slack unchanged, no
+new families, zero duplicates) — ruled composed-placement variance. **One NEW finding:
+hold slack −0.001 / TNS −0.001 at slow-1100mV-100C (round 2: +0.134), one path, 1 ps —
+outside the setup-informational posture by kind (hold does not fix by slowing the
+clock), no path detail available (the reporting flow is setup-only). Standing watch
+item + a `-hold` reporting pass owed at the next composed refit.** The round also
+exercised the fixed tooling live: rotation and per-corner auto-pull both correct,
+round-2 sets preserved in `prev-*/`; two tooling bugs found and fixed same-day (stale
+prior-round reports re-pulled by the remote glob — now mtime-filtered against the run's
+own `fit.summary` and cleaned with the databases; the rotation sweeping unrelated files
+— now scoped to the probe's own artifact set).

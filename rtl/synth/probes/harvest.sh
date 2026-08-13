@@ -26,8 +26,11 @@ DEST=${HERE}/results/${JOB}
 
 # Rotate the previous round out of the way, stamped with ITS OWN time (the fit
 # summary's mtime) rather than this harvest's, so the directory name names the
-# round it holds.
-if [ -d "${DEST}" ] && [ -n "$(find "${DEST}" -maxdepth 1 -type f -print -quit)" ]; then
+# round it holds. Only THIS probe's artifact set rotates — the harvested
+# ${REV}.* reports and run.log — so unrelated files parked in the results dir
+# (older campaigns' archives, hand-written notes) stay where they are instead
+# of being swept into a prev- directory whose stamp misdescribes them.
+if [ -d "${DEST}" ] && [ -n "$(find "${DEST}" -maxdepth 1 -type f \( -name "${REV}.*" -o -name run.log \) -print -quit)" ]; then
     if [ -f "${DEST}/${REV}.fit.summary" ]; then
         STAMP=$(date -u -r "${DEST}/${REV}.fit.summary" +%Y%m%dT%H%M%SZ)
     else
@@ -35,7 +38,8 @@ if [ -d "${DEST}" ] && [ -n "$(find "${DEST}" -maxdepth 1 -type f -print -quit)"
     fi
     rm -rf "${DEST}"/prev-*
     mkdir -p "${DEST}/prev-${STAMP}"
-    find "${DEST}" -maxdepth 1 -type f -exec mv -t "${DEST}/prev-${STAMP}/" {} +
+    find "${DEST}" -maxdepth 1 -type f \( -name "${REV}.*" -o -name run.log \) \
+        -exec mv -t "${DEST}/prev-${STAMP}/" {} +
     echo "previous round set aside in results/${JOB}/prev-${STAMP}/"
 fi
 mkdir -p "${DEST}"
@@ -49,14 +53,26 @@ rsync -a "quartus-vm:builds/${JOB}/${REV}.fit.summary" \
 
 # The per-corner path reports, when the flow ran report_paths.tcl. The glob is
 # expanded by the REMOTE shell, so it is tested there too: rsync would fail the
-# whole harvest on a job that has none.
+# whole harvest on a job that has none. Only reports NEWER than this run's
+# fit.summary are pulled: the remote job dir keeps prior rounds' reports (only
+# db/ is cleaned below), so an unqualified glob re-harvests stale reports from
+# an earlier round as if they were this one's — mixing two rounds' path data
+# in one results dir.
 if ssh quartus-vm "ls builds/${JOB}/${REV}.paths_*.rpt" >/dev/null 2>&1; then
-    rsync -a "quartus-vm:builds/${JOB}/${REV}.paths_*.rpt" "${DEST}/"
+    ssh quartus-vm "find builds/${JOB} -maxdepth 1 -name '${REV}.paths_*.rpt' \
+        ! -newer builds/${JOB}/${REV}.fit.summary -delete" 2>/dev/null || true
+    if ssh quartus-vm "ls builds/${JOB}/${REV}.paths_*.rpt" >/dev/null 2>&1; then
+        rsync -a "quartus-vm:builds/${JOB}/${REV}.paths_*.rpt" "${DEST}/"
+    else
+        echo "note: only stale prior-round path reports found in builds/${JOB}; none pulled"
+    fi
 else
     echo "note: no path reports in builds/${JOB} (probe launched --no-paths?)"
 fi
 
-ssh quartus-vm "rm -rf builds/${JOB}/db builds/${JOB}/incremental_db"
+# Prior rounds' path reports are removed with the databases so the next
+# harvest's glob can only ever match reports this run produced.
+ssh quartus-vm "rm -rf builds/${JOB}/db builds/${JOB}/incremental_db && rm -f builds/${JOB}/${REV}.paths_*.rpt"
 
 # --fit-rpt adds the LUTRAM figures (memory LABs / memory ALMs / MLAB bits),
 # which have no fit-summary line; it is a no-op for designs with no LUTRAM.
