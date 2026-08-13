@@ -1,6 +1,117 @@
 # Copy-engine RTL bring-up: the global→SMEM mover as second transport client and second scratchpad writer (`calmly-copying-cormorant`)
 
-**Status: RATIFIED 2026-08-12.** D1: spec defaults kept (squeeze later, parameterized). D2: M10K-first — per-lane line-buffer array + `fifo_ram` command FIFO, ~20 M10K total (user call: the device is ALM-starved and M10K-rich; the budget's ~2 M10K row was capacity arithmetic that ignored port width). D3: second-client face grown on `l1_cluster`. D4: bounded row window at `COPY_MAX_INFLIGHT + 1`, sim realigned at Phase 4. D5: butterfly-expressibility check pulled forward into Phase 0.
+**Status: EXECUTED 2026-08-12/13 — the copy engine is landed, composed, fit-gated and
+realigned; sim == RTL as built, the divergence ledger is empty, the exploration window is
+CLOSED at convergence, and the full ladder rebuild is the logged next work item.**
+
+Ratified 2026-08-12 and every decision point held through execution. D1: spec defaults kept
+(squeeze later, parameterized). D2: M10K-first — per-lane line-buffer array + `fifo_ram`
+command FIFO, ~20 M10K total (user call: the device is ALM-starved and M10K-rich; the budget's
+~2 M10K row was capacity arithmetic that ignored port width). D3: second-client face grown on
+`l1_cluster`. D4: bounded row window at `COPY_MAX_INFLIGHT + 1`, sim realigned at Phase 4. D5:
+butterfly-expressibility check pulled forward into Phase 0. Campaign record:
+
+- **Phase 0 — capture + hygiene** (`e7cdba1`): `--copy-boundary-trace` shipped as the third
+  capture stream (`OP_ACCEPT` / `LINE_ISSUE` / `SMEM_ACQUIRE` / `SMEM_RELEASE` / `SMEM_WRITE` /
+  `COMPLETION` on the engine's logical clock plus real-cycle `STALL`), schema normative in
+  `trace_and_perf_counters.md` §4.7, golden committed. **D5 verdict: CONFIRMED, client write
+  form** — exhaustive sweep, 81,722 groups over both modes and every legal alignment, zero bank
+  collisions; placement turned out to be *mandatory* rather than an optimization (natural source
+  order is outside the butterfly's XOR/force family for 12.5% of LINEAR and 50% of TILE groups),
+  so the engine drives the network at identity and the formatter does all the permuting. The
+  P14a/P14b harvest-status drift was resolved against the probes README.
+- **Phase 1 — unit RTL, window OPENS** (`baa46d1`): `copy_engine.sv` at the D2 geometry with the
+  smoke TB in both `--x-assign` modes; `UNTESTED.md` window + `SYNTH-PENDING` entries and the
+  Test-Yield row landed with it. Consolidation review of the changeset caught two defects
+  pre-commit — the documented row-length input-contract bound was off by 3, and
+  `row_ready_next` tested the newest row's unissued count where the front row's was meant
+  (pessimism only, now pinned by a TB case).
+- **Phase 2 — composition** (`063d9ec`): the `l1_cluster` copy-client face (strict-cache-priority
+  slot mux, id-range-disjoint response pops, fill-beat broadcast), the `lsu_cluster`
+  pass-through, and `copy_mem_smem_cluster`; the end-to-end flat-memory smoke (5 scenarios,
+  seed-swept, both modes, 12,715 assertions per mode) **caught a real data-corruption bug
+  pre-commit** — the same-cycle metadata/last-beat read-during-write, fixed by priming the
+  formatter off the committed row-ready (C7/D6). Full `rtl_` suite 447/447 in both modes.
+- **Phase 3 — fit gates** (`5b51896` … `60cb238`): **P30 GATE CLOSED at the user-signed −0.65 ns
+  floor** (~140 MHz standalone; raised-effort basis from round 6) — six schedule-invariant
+  rounds, **−5.943 → −0.602, ALM −32%**, final **18 M10K / 0 DSP / 0 MLAB / 5,979 ALM / 3,270
+  regs**, every round's port trace bit-identical to round 1's; the residual at the floor is the
+  SM-level `stall`-broadcast family already deferred at the tensor cluster. **P31 harvested
+  ACCEPTED** — 135 M10K exact (18 + 85 + 32, every term fit-measured) / 0 DSP / 164 MLAB /
+  29,386 ALM / 36,199 regs, timing informational at −3.687 with the worst family recorded as a
+  finding: pre-registered cone (c), the two-client read slot, i.e. §5.3.4's combinational-yield
+  contract itself — an integration-phase item beside the stall class. **P23/P27 re-fits
+  ACCEPTED**, every hard gate exact (40 M10K / 151 MLAB and 85 M10K / 164 MLAB): the face cost
+  no storage, as pre-registered.
+- **Phase 4 — one-time sim realignment, window CLOSES** (`0e22216`): every ledger entry
+  dispositioned from the RTL as built (table below) — C1/C2/C4 confirmed zero-content, C3/C5/C6/C7
+  realigned. Spec: §2.7.2 gained the **row-length legality rule** (a row's covering-line count
+  ≤ `copy_engine_max_inflight`, `L ≤ 900` at the defaults, `PANIC_COPY_DESC` at issue; closed
+  form = a worst-row probe over `min(R, period)` rows, hoisted to `isa::copy_row_lines`), §4.6.2
+  the write-cadence floor and its exceptions, and §5.3.4/§5.6 were reconciled to the same-cycle
+  metadata/last-beat contract; `copy_engine_max_inflight` is now required to be a power of two
+  (the ring allocator made the radix load-bearing). The rule's **first catch was the shipped
+  attention-decode kernel** (2,048 B rows = 16 covering lines against a budget of 8), reshaped
+  to R rows of 256 B — byte-for-byte the same copy, outputs bit-exact. The pass also found and
+  fixed a **pre-existing panicked-`CPASYNC` dispatch leak** (a faulting descriptor was still
+  dispatched and counted after the panic latched — alignment and OOB faults hit the same path —
+  wedging the panic drain into its timeout; now issue-consumed per the `EBREAK` idiom).
+  Gates: `check` 661/661, workload sweep 25/25, all lints green. Measured cost:
+  `matmul_shared_cc` **+1.6%**, GPT-2 flagships **+0.0…+0.2%**, all 14 non-copy benches
+  **exactly 0**.
+- **Phase 5 — closeout**: this banner plus the `project_status.md` rewrite (bring-up narrative,
+  probe rows P30/P31 and the P23/P27 re-fits, flagship re-pins, resource position) and the docs
+  sweep across both trigger tables. The **ladder rebuild** is the logged next work item, its
+  enumeration in `UNTESTED.md` and § Test posture below.
+
+**Registered divergences — FINAL dispositions.** *Legend, because the labels collide:* this
+plan's `C1`–`C7` are divergences and its `D1`–`D5` are decision points, while the shipped RTL
+header and `rtl_arch.md` speak a **different** `D1`–`D6` — those are the settled artifact a
+reader of the RTL will find, and the map is **not** the identity.
+
+| # | Divergence as registered | Final disposition (Phase 4, `0e22216`) |
+|---|---|---|
+| **C1 → D1** | `rd_slot_staged` peek pre-flop (sim) vs post-flop (RTL) | **Confirmed zero-content.** The cluster taps the cache's own combinational staging term, so the RTL yield carries the sim's pre-flop information on the same cycle. `lsu_mem_if` AMBIGUITY 1 settled; no sim change |
+| **C2 → (no D)** | Line arrives whole at the response pop vs four 256-bit beats | **Confirmed zero-content** — the sim's receipt *is* the last beat. Retired before the RTL header's ledger was written, which is why it has no D number |
+| **C3 → D5** | Unbounded row deque vs a bounded row window | **Realigned**: the sim carries the `COPY_MAX_INFLIGHT + 1` window (D4's bound). It binds on neither side, because C5's residency rule keeps every live row holding a buffer. Spec §4.6.2 *Row window* |
+| **C4 → D4** | Write presentation reaches the banks `WNET_LAT = 2` behind the client edge | **Confirmed zero-content.** Both `comp_valid_q` and the §6.5 drain predicate fire at the PRESENTATION on both sides, so each calls a descriptor done at the same edge; moving either to the landing would change what `CPWAIT` means, not what the model measures |
+| **C5 → D2** | Slot freed at the response pop vs held until its row is WRITTEN | **Realigned**: the budget bounds **resident** lines, not outstanding reads. Spec §4.6.2 *Line buffers* — and the origin of the §2.7.2 row-length legality rule |
+| **C6 → D3** | Back-to-back ready rows write with no gap vs a 2-cycle formatter re-prime bubble | **Realigned** (the bubble is modeled; spec §4.6.2 *Write cadence*). The pre-named remedy — prime the next row on the current row's last presentation — was not taken |
+| **C7 → D6** | First buffer read primes at the pop vs at the COMMITTED row-ready | **Realigned**, acquire path only: +1 cycle per row (pop+3, not pop+2), free between back-to-back ready rows where C6's bubble already covers it. Found as a real corruption by the composed smoke rather than by reasoning; remedy if a workload ever needs the cycle back is a lane-wise write-to-read bypass on the buffer file |
+
+**What the plan got wrong.** Five things, worth the record because four of them were only
+settled by a fit or a gate.
+
+1. **The M10K budget row was capacity arithmetic** — ~2 blocks for 1 KB of line buffers,
+   ignoring that an M10K SDP tops out at ×40 and the read face is 512 bits wide. Ratification
+   re-priced it at ~20 (16 lanes + 4 FIFO) and the fit landed **18**, the fitter width-packing
+   the same-control lanes into 14 blocks. Two width errors in sequence, in opposite directions,
+   neither predictable from capacity: the storage estimate class this project keeps re-learning.
+2. **"Real kernels stage rows ≤ ~512 B" was false, and it was load-bearing** — it is the
+   sentence that made the legality bound (option (a)) look free. The shipped attention-decode
+   kernel staged **2,048 B** rows, so the new rule faulted a kernel already in the tree and
+   forced a descriptor reshape. The rule survives, and the reshape is byte-for-byte the same
+   copy with bit-exact outputs, but the claim that made the choice cheap was simply not checked
+   against the corpus before it was made.
+3. **The pre-sketched formatter output-rank remedy was refuted by the actual path shape** —
+   the binding cone already *terminated* at the record bus, so a rank there would have cut after
+   the last gate and bought a `WNET_LAT + 1` divergence for no timing gain. What bound instead
+   was the per-record **full-width destination arithmetic**, which the plan never named; the row
+   rotate, which it did name and pre-register, never appeared in a violator list.
+4. **The timing campaign needed six rounds against the plan's implicit one** ("remedies named
+   now, built only if a fit round demands them"). Each round taught something different and none
+   of it was in the plan: staging the formatter exposed the staging cycle; splitting the
+   datapath exposed the control chain steering into it; registering the predicate exposed the
+   predicate's own recurrence; ending the recurrence left fan-out and launch. It closed on a
+   signed floor, not at 150 MHz.
+5. **The "one-cycle margin" claim adopted mid-campaign was wrong, and it cost a real corruption
+   bug.** The transport presents a read's metadata head and its last fill beat on the *same*
+   cycle; the unit header claimed a cycle of margin, and the unit TB's transport model was
+   written to match the header rather than the transport — so the golden model shared the DUT's
+   error and the unit smoke was structurally blind to it. The composed flat-memory smoke under
+   seed sweep caught it (3 of 9 seeds), which is the second time that pattern has paid in this
+   tree after the L1 campaign, and the second instance of the rule-2 bug class: **a model built
+   from the same assumption as the design tests nothing.**
 
 > Terminology: this plan deliberately says **copy engine**, not "streamer". The repo
 > reserves "streamer" for the tensor SMEM *read* streamer inside `tensor_stage`
@@ -177,19 +288,13 @@ a measured negative. Neither changes the spec defaults this plan implements
 
 ## Registered-divergence candidates (small-divergence policy)
 
-| # | Sim | RTL | Disposition |
-|---|-----|-----|-------------|
-| C1 | `rd_slot_staged` peek is pre-flop (blocks same evaluate) | Post-flop; engine yields combinationally one cycle earlier at the mux | Expected benign; verify in Phase 4 realignment; spec AMBIGUITY 1 note updated. Phase 2 wiring note: the cluster taps the cache's combinational STAGING term (`ms_alloc_valid && !ms_alloc_merge`) as the yield, giving the RTL peek the same information at the same time as the sim's pre-flop peek — likely a zero-content divergence; confirm (don't assume) at Phase 4 |
-| C2 | Line arrives whole at response pop (no beats modeled) | Four 256-bit beats; row-complete = last beat of last line | Should be cycle-equivalent (sim's receipt *is* the last beat); confirm, else register |
-| C3 | Row window is an unbounded deque | Bounded circular window (walker stalls when full) | Bound chosen in D4; sim realigned to the same bound at convergence |
-| C4 | Write presentation reaches banks same evaluate | `WNET_LAT = 2` (+1 if the formatter rank is added) behind the client edge | Engine self-serializes by grant, so cadence is unchanged; completion timing shift, if any, registered. Covers BOTH consumers of the last-presentation event: `comp_valid_q` and `busy_q` (the §6.5 drain predicate) — each falls 2 cycles before the row is physically in the banks |
-
-| C5 | Line-buffer slot freed at the response pop (buffers carry no data, so 8 outstanding *reads* sustain) | Slot held until its row is WRITTEN (buffers carry real bytes), so 8 *resident* lines sustain | Registered at Phase 1 landing; physically forced; realign the sim's slot lifetime at Phase 4 |
-| C7 | A row's first buffer read primes the cycle the row becomes ready (buffers carry no data) | Prime keys off the COMMITTED row-ready, one cycle later — the transport presents a read's metadata head and its LAST fill beat on the same cycle, so the beat's write must commit before the first entry read (else same-address RDW returns stale data) | +1 cycle per row on the acquire path. Found by the composed flat-memory smoke as a real corruption (see Test-Yield Log 2026-08-12); remedy if a workload ever needs the cycle back: lane-wise write-to-read bypass. Realign at Phase 4 |
-| C6 | Back-to-back ready rows write with no gap | A row following a ready row inside one grant window pays a 2-cycle formatter re-prime bubble (free on a cold acquire) | Registered at Phase 1; remedy pre-named (prime the next row on the current row's last presentation); DRAM-bound in practice — realign or remedy at Phase 4 |
-
-Every divergence lands in this ledger when found; the sim realigns **once**, at
-Phase 4, never incrementally.
+The ledger ran to **C1–C7**, and its **final dispositions — with the C→D map onto the
+shipped RTL header's own `D1`–`D6` — are the table in the closeout banner at the top of this
+file.** Four entries were registered here at ratification (C1–C4), C5 and C6 at the Phase-1
+landing, and C7 when the composed flat-memory smoke turned a suspected margin into a measured
+corruption. Every divergence landed in the ledger when found; the sim realigned **once**, at
+Phase 4, never incrementally — which is what the small-divergence policy asks for, and it held:
+three of the seven turned out to be zero-content and were confirmed rather than assumed.
 
 **Spec gap — RESOLVED 2026-08-12 (user decision): option (a), the legality
 bound.** Spec §2.7.2 gains the rule "a row's covering-line count must not
@@ -255,9 +360,9 @@ resources pinned unchanged (the face is wires + one mux). Budget rows →
 fit-confirmed; timing rounds fix-or-revert against the pre-sketched remedies
 only. *Gate: all harvests ACCEPTED; SYNTH-PENDING cleared.*
 
-**Phase 4 — one-time sim realignment.** Resolve C1–C4 (+ anything the ledger
-accrued): confirm or realign, spec RTL-note blocks updated, reference traces
-checked, regression green. This is the convergence event that **closes the
+**Phase 4 — one-time sim realignment.** Resolve the whole ledger as it stands at
+convergence (C1–C4 as registered here, plus C5–C7 as accrued): confirm or realign, spec
+RTL-note blocks updated, reference traces checked, regression green. This is the convergence event that **closes the
 exploration window.**
 
 **Phase 5 — closeout.** Docs sweep per both trigger tables (spec §2.7/§4.6.2/

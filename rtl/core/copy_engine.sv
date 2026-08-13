@@ -230,10 +230,11 @@
 //
 // NOTHING IN THE FIELD PIPELINE READS THE COMMAND FIFO'S HEAD. The descriptor's
 // mode and row length are snapshotted into the front-row walker at `fr_load`,
-// beside the bases it already snapshots there. Read live, `hd_tile` is an
+// beside the bases it already snapshots there. Read live, `hd_tile` would be an
 // equality over the show-ahead head's mode field, launched from the queue's
-// output bank and fanning out to every record's offset and swizzle mux — and it
-// launched the majority of the single-rank stage's worst paths.
+// output bank and fanning out to every record's offset and swizzle mux — a
+// queue-placed launch driving a wide cone, which the snapshot keeps off every
+// staging path.
 //
 // THE SELECT IS ONE MUX, NOT TWO. The source rotate and the destination
 // placement are both permutations of the same 16 words, and both of their
@@ -918,10 +919,10 @@ module copy_engine #(
     // FIFO head. `hd_tile` and `hd_words` are constant for a descriptor's whole
     // lifetime, so the formatter has no reason to re-derive them from the
     // show-ahead head every cycle — and every reason not to: the head is a
-    // `fifo_ram` output bank placed with the queue, `hd_tile` is an equality
-    // over the mode field fanning out to all BANKS records, and that pair
-    // launched the majority of the staging cone's worst paths. Snapshotting
-    // them HERE costs nothing extra, because this walker already snapshots the
+    // `fifo_ram` output bank placed with the queue, and a live `hd_tile` would
+    // be an equality over the mode field fanning out to all BANKS records — a
+    // queue-launched wide cone on every staging path. Snapshotting them HERE
+    // costs nothing extra, because this walker already snapshots the
     // descriptor's bases at the same event.
     //
     // `fr_load` IS THE CORRECT EVENT, and the argument has two halves because
