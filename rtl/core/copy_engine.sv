@@ -193,6 +193,19 @@
 // advance PLUS the load cycle, while the lookahead hold — which has no entry on
 // the read bus yet at load — stays on the advance alone.
 //
+// THE RECURRENCES CARRY THEIR PREDICATES, NOT THEIR COUNTERS. Once the
+// readiness predicate is registered, its own D-input cone becomes the thing to
+// keep short, and that cone is nothing but comparisons of counters this unit
+// owns: "are there rows left to start", "is the front entry's outstanding count
+// zero", "is the window deeper than one", "is every line issued". Re-deriving
+// each from its counter every cycle stacked a magnitude compare against the
+// FIFO head, an adder and a LN_W-wide RWIN:1 mux in series. Each is instead
+// carried as a FLAG BESIDE ITS COUNTER, updated on the same event by the same
+// increment: `iw_first_q` / `iw_more_q` for the row counter, `rw_z0_q` /
+// `rw_z1_q` per window entry, `rw_cnt_ge1/2/3_q` for the window depth, and
+// `iw_un_z0_q` / `iw_un_z1_q` for the unissued count. The compares survive
+// only where they feed flops.
+//
 // THE STEERING IS REGISTERED TOO, NOT JUST THE DATA. Splitting a datapath is
 // wasted if the control that selects into it is still being derived when the
 // data arrives. `row_ready` — the predicate `fmt_load` steers on — is a RWIN:1
@@ -657,6 +670,16 @@ module copy_engine #(
     logic [RW_PTR_W-1:0]  rw_head_d;
     logic [RW_CNT_W-1:0]  rw_cnt_d;
 
+    // Threshold flags carried beside the counters they describe, so the
+    // readiness recurrence tests them instead of re-deriving a compare each
+    // cycle. Per entry: is its outstanding count zero, or one (the decrement
+    // threshold). Per window: the three depths the count predicates need.
+    logic [RWIN-1:0] rw_z0_q;
+    logic [RWIN-1:0] rw_z1_q;
+    logic            rw_cnt_ge1_q;
+    logic            rw_cnt_ge2_q;
+    logic            rw_cnt_ge3_q;
+
     logic [LN_W-1:0] front_nlines;
     logic            front_last;
 
@@ -713,15 +736,45 @@ module copy_engine #(
     logic [WADDR_W-1:0] iw_srcw_q;     // its source WORD base (steps by S)
     logic [LADR_W-1:0]  iw_line_q;     // next covering line of the newest row
     logic [LN_W-1:0]    iw_unissued_q; // its covering lines not yet requested
+    logic               iw_un_z0_q;    // == '0, carried beside the counter
+    logic               iw_un_z1_q;    // == 1,  ditto
 
-    // Row 0 reads the descriptor directly, so a descriptor costs no load
-    // cycle before its first line issues; every later row reads the walker's
-    // own incremental base.
-    logic               iw_first_row;
+    // TWO FLAGS CARRIED BESIDE THE ROW COUNTER, because both of the questions
+    // the walker asks about it are on the readiness recurrence and both were
+    // being re-derived from the counter every cycle.
+    //
+    //   `iw_first_q` = `iw_row_q == '0` — no row of the current descriptor has
+    //   started. A R_W-bit zero test, replaced by a bit set at `desc_done` and
+    //   cleared by the push that starts a row.
+    //
+    //   `iw_more_q` = `iw_row_q < hd_r` — rows remain to start. This was the
+    //   EXPENSIVE one: a R_W-bit MAGNITUDE COMPARE against the command FIFO's
+    //   head, three levels launched from the queue's output bank, and it sat at
+    //   the head of the whole readiness cone (`can_start_row` -> `line_issue`
+    //   -> the window's next state -> `row_ready_d`). It is now the negation of
+    //   the term the row window ALREADY computes to mark a descriptor's last
+    //   row, registered at the push that consumes it — so the compare survives
+    //   only where it always was, feeding flops.
+    //
+    // WHY THE PAIR IS EXACT. `hd_r` cannot change while `iw_row_q != 0` (the
+    // head pops only at `desc_done`, which zeroes the counter), and the walker
+    // never starts more rows than the descriptor has, so `iw_row_q <= hd_r`
+    // throughout. For `iw_row_q > 0`, `iw_more_q` was written by the push that
+    // produced the current count as `!(iw_row_q == hd_r)`, which under that
+    // bound is exactly `iw_row_q < hd_r`. For `iw_row_q == 0` the predicate is
+    // `hd_r != 0`, TRUE by the descriptor-legality contract (`R >= 1`, rejected
+    // at issue by PANIC_COPY_DESC), which is why `iw_first_q` may short it.
+    // THAT IS THE ONE PLACE THIS ROUND LEANS ON A CONTRACT RATHER THAN ON
+    // STATE: an illegal `R == 0` descriptor used to wedge the walker (no row
+    // ever startable) and would now start a row and wrap the count. Both are
+    // undefined; neither is reachable through the issue gate.
+    logic               iw_first_q;
+    logic               iw_more_q;
+    logic               iw_last_start;   // the push starting the LAST row
     logic [WADDR_W-1:0] row_srcw;
 
-    assign iw_first_row = (iw_row_q == '0);
-    assign row_srcw     = iw_first_row ? hd_gw : iw_srcw_q;
+    assign row_srcw      = iw_first_q ? hd_gw : iw_srcw_q;
+    assign iw_last_start = (iw_row_q + {{(R_W-1){1'b0}}, 1'b1}) == hd_r;
 
     // Covering aligned line reads for the row: ceil((offset_in_line + L) /
     // LINE_BYTES) in words, which is a 5-bit offset, a 14-bit length and a
@@ -755,7 +808,7 @@ module copy_engine #(
 
     assign have_line     = (rw_cnt_q != '0) && (iw_unissued_q != '0);
     assign can_start_row = (iw_unissued_q == '0) && (rw_cnt_q != RW_CNT_MAX)
-                           && (iw_row_q < hd_r);
+                           && (iw_first_q || iw_more_q);
     assign row_start     = !have_line && can_start_row;
 
     assign line_issue = fifo_head_valid_q && !stall && !mem_rd_slot_staged
@@ -920,26 +973,76 @@ module copy_engine #(
     // false. What this must NOT be read as is a one-cycle-earlier readiness:
     // consumers see the same value on the same cycles, and the read-during-write
     // margin of divergence D6 is untouched.
-    logic            front_all_issued_d;
-    logic            row_ready_d;
-    logic            row_ready_q;
-    logic [LN_W-1:0] front_out_d;
+    logic front_all_issued_d;
+    logic row_ready_d;
+    logic row_ready_q;
+    logic front_zero_d;
+    logic rw_cnt_nz_d;
+    logic rw_cnt_gt1_d;
+    logic iw_un_zero_d;
 
-    // The front entry's next outstanding count — the same explicit read mux as
-    // `front_out`, one cycle early: next-state counts at the next-state head.
+    // THE FRONT ENTRY'S NEXT COUNT IS TESTED, NEVER FORMED. Muxing the whole
+    // next-state count at the next-state head and then comparing it to zero put
+    // an adder, a LN_W-wide RWIN:1 mux and a compare in series behind
+    // `line_issue`. Each entry instead carries its own zero and one flags
+    // beside its counter, so the mux carries ONE BIT and the arithmetic is
+    // gone. Two window invariants make the algebra exact:
+    //
+    //   A push implies an increment (a row's first line is what admits it) and
+    //   excludes a decrement (a fresh row has nothing outstanding); and a
+    //   decrement implies the entry was non-zero (a response answers an
+    //   outstanding line). So an INCREMENTED entry is never zero next cycle --
+    //   `out + 1 - dec` is at least one either way -- and an entry that is not
+    //   incremented is zero next cycle exactly when it is at the decrement's
+    //   threshold: 1 if a response is landing, 0 if not.
+    //
+    // THAT FACTORS `sel_inc` AND `sel_dec` OUT OF THE MUX ENTIRELY. Both are an
+    // index equality against the entry number, so at the head they are a direct
+    // compare against `rw_head_d` rather than a select over RWIN of them -- and
+    // the increment term, the only one carrying `line_issue`, lands as a single
+    // AND at the end of the predicate instead of at the front of a chain.
+    logic front_z0_d;
+    logic front_z1_d;
+    logic sel_inc_head;
+    logic sel_dec_head;
+
     always_comb begin
-        front_out_d = rw_out_d[0 +: LN_W];
+        front_z0_d = rw_z0_q[0];
+        front_z1_d = rw_z1_q[0];
         for (int i = 1; i < RWIN; i++) begin
             if (rw_head_d == i[RW_PTR_W-1:0]) begin
-                front_out_d = rw_out_d[i*LN_W +: LN_W];
+                front_z0_d = rw_z0_q[i];
+                front_z1_d = rw_z1_q[i];
             end
         end
     end
 
-    assign front_all_issued_d = (rw_cnt_d > {{(RW_CNT_W-1){1'b0}}, 1'b1})
-                                || (iw_unissued_next == '0);
-    assign row_ready_d = (rw_cnt_d != '0) && (front_out_d == '0)
-                         && front_all_issued_d;
+    assign sel_inc_head = line_issue && (issue_row_idx == rw_head_d);
+    assign sel_dec_head = resp_fire  && (resp_row_idx  == rw_head_d);
+    assign front_zero_d = !sel_inc_head
+                          && (sel_dec_head ? front_z1_d : front_z0_d);
+
+    // The two window-count questions, likewise carried rather than re-derived:
+    // a push and a pop move the count by one, so each next-state predicate is a
+    // choice among three registered thresholds.
+    assign rw_cnt_nz_d  = (rw_push && !row_pop) ? 1'b1
+                        : (row_pop && !rw_push) ? rw_cnt_ge2_q
+                                                : rw_cnt_ge1_q;
+    assign rw_cnt_gt1_d = (rw_push && !row_pop) ? rw_cnt_ge1_q
+                        : (row_pop && !rw_push) ? rw_cnt_ge3_q
+                                                : rw_cnt_ge2_q;
+
+    // "Every line the front row needs has been issued." Only the NEWEST row can
+    // have unissued lines, so a window deeper than one answers it outright; the
+    // count itself is tested through its own carried flags, with the fresh-row
+    // arm the one place a live descriptor field still reaches this predicate.
+    assign iw_un_zero_d = line_issue
+                          ? (row_start ? (row_nlines == {{(LN_W-1){1'b0}}, 1'b1})
+                                       : iw_un_z1_q)
+                          : iw_un_z0_q;
+
+    assign front_all_issued_d = rw_cnt_gt1_d || iw_un_zero_d;
+    assign row_ready_d = rw_cnt_nz_d && front_zero_d && front_all_issued_d;
 
     // =====================================================================
     // The formatter — entry prefetch, field staging, record presentation
@@ -1270,24 +1373,35 @@ module copy_engine #(
     end
 
     // ---- the issue walker --------------------------------------------------
+    // `iw_unissued_q` is assigned unconditionally because `iw_unissued_next`
+    // already defaults to it, which keeps the two zero flags beside it on the
+    // same single next-state expression.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             iw_row_q      <= '0;
             iw_srcw_q     <= '0;
             iw_unissued_q <= '0;
+            iw_un_z0_q    <= 1'b1;
+            iw_un_z1_q    <= 1'b0;
+            iw_first_q    <= 1'b1;
+            iw_more_q     <= 1'b1;
         end else if (!stall) begin
-            if (line_issue) begin
-                iw_unissued_q <= iw_unissued_next;
-                if (row_start) begin
-                    iw_row_q  <= iw_row_q + {{(R_W-1){1'b0}}, 1'b1};
-                    iw_srcw_q <= row_srcw + hd_sw;
-                end
+            iw_unissued_q <= iw_unissued_next;
+            iw_un_z0_q    <= (iw_unissued_next == '0);
+            iw_un_z1_q    <= (iw_unissued_next == {{(LN_W-1){1'b0}}, 1'b1});
+            if (line_issue && row_start) begin
+                iw_row_q   <= iw_row_q + {{(R_W-1){1'b0}}, 1'b1};
+                iw_srcw_q  <= row_srcw + hd_sw;
+                iw_first_q <= 1'b0;
+                iw_more_q  <= !iw_last_start;
             end
             // The descriptor retires: whichever descriptor becomes the head
             // starts at its own row 0. Its rows cannot have been started —
-            // the walker only ever runs the committed FIFO front.
+            // the walker only ever runs the committed FIFO front. This arm is
+            // written LAST so it wins a same-cycle race with a row start.
             if (desc_done) begin
-                iw_row_q <= '0;
+                iw_row_q   <= '0;
+                iw_first_q <= 1'b1;
             end
         end
     end
@@ -1315,6 +1429,9 @@ module copy_engine #(
             rw_tail_q    <= '0;
             rw_back_q    <= '0;
             rw_cnt_q     <= '0;
+            rw_cnt_ge1_q <= 1'b0;
+            rw_cnt_ge2_q <= 1'b0;
+            rw_cnt_ge3_q <= 1'b0;
             slot_alloc_q <= '0;
             slot_free_q  <= '0;
             slot_cnt_q   <= '0;
@@ -1329,7 +1446,10 @@ module copy_engine #(
             if (row_pop) begin
                 slot_free_q <= slot_free_q + front_nlines[SLOT_W-1:0];
             end
-            rw_cnt_q <= rw_cnt_d;
+            rw_cnt_q     <= rw_cnt_d;
+            rw_cnt_ge1_q <= (rw_cnt_d >= {{(RW_CNT_W-1){1'b0}}, 1'b1});
+            rw_cnt_ge2_q <= (rw_cnt_d >= {{(RW_CNT_W-2){1'b0}}, 2'd2});
+            rw_cnt_ge3_q <= (rw_cnt_d >= {{(RW_CNT_W-2){1'b0}}, 2'd3});
             if (line_issue) begin
                 slot_alloc_q <= slot_alloc_q + {{(SLOT_W-1){1'b0}}, 1'b1};
             end
@@ -1376,8 +1496,13 @@ module copy_engine #(
         always_ff @(posedge clk) begin
             if (!rst_n) begin
                 rw_out_q[gi*LN_W +: LN_W] <= '0;
+                rw_z0_q[gi]               <= 1'b1;
+                rw_z1_q[gi]               <= 1'b0;
             end else if (!stall) begin
                 rw_out_q[gi*LN_W +: LN_W] <= rw_out_d[gi*LN_W +: LN_W];
+                rw_z0_q[gi] <= (rw_out_d[gi*LN_W +: LN_W] == '0);
+                rw_z1_q[gi] <= (rw_out_d[gi*LN_W +: LN_W]
+                                == {{(LN_W-1){1'b0}}, 1'b1});
             end
         end
 
@@ -1386,7 +1511,7 @@ module copy_engine #(
         always_ff @(posedge clk) begin
             if (!stall && sel_push) begin
                 rw_nlines_q[gi*LN_W +: LN_W] <= row_nlines;
-                rw_last_q[gi] <= (iw_row_q + {{(R_W-1){1'b0}}, 1'b1}) == hd_r;
+                rw_last_q[gi] <= iw_last_start;
             end
         end
     end
@@ -1422,7 +1547,7 @@ module copy_engine #(
     // Loaded from the descriptor on its FIRST row's start (so a descriptor
     // costs no separate load cycle) and stepped as each row retires.
     logic fr_load;
-    assign fr_load = rw_push && iw_first_row;
+    assign fr_load = rw_push && iw_first_q;
 
     // The destination base's next state, factored out so its out-of-scratchpad
     // verdicts are computed from the SAME expression the register takes rather
