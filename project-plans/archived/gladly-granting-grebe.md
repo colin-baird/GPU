@@ -14,13 +14,14 @@ cross-replica packing; D5 (`OUTPUT_REG = 0`) held. Campaign record, one bullet p
   full `check` green; ZERO RTL bugs surfaced by any smoke.
 - **Phase 3** (closeout commit): P32 +1.138 / P33 +1.738 CLOSED; P34 resources exact with
   composed timing −0.258 at standard effort (the honest-harness round-5 number; round 4's
-  +0.000 carried an artifact fold), its gate disposition left to the user. Round histories in
+  +0.000 carried an artifact fold), its gate DISPOSITIONED by the user 2026-08-13: composed timing
+  INFORMATIONAL (the composed posture), 150 MHz re-opening at integration. Round histories in
   `rtl/synth/probes/README.md`. Two findings,
   neither visible to any Verilator-tier gate: the Quartus inline-`genvar` frontend gap (→ coding
   standard), and the composed serial x0-compare cone (→ the per-client dest-nonzero reshape; the
   expected-empty divergence ledger stayed empty because the fix is cycle-identical).
-- **Phase 4**: NIL by measurement — the ledger is empty; no sim change. The window closes on
-  the P34 timing disposition.
+- **Phase 4**: NIL by measurement — the ledger is empty; no sim change. Window CLOSED at
+  convergence with the P34 disposition.
 - **Phase 5**: doc sweep per both trigger tables, consolidation review, archive.
 
 What the plan got wrong, kept for the record: (1) the probe fold shape — hanging the XOR
