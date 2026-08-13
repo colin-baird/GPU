@@ -16,7 +16,10 @@ struct MSHREntry {
     uint32_t cache_line_addr = 0;
     bool is_store = false;
     uint32_t warp_id = 0;
-    uint8_t dest_reg = 0;
+    // The gather-buffer entry this load's line request tagged (§5.2.1). It is
+    // the ONLY routing key for the drain's extraction — the destination
+    // register lives in the buffer itself and never disambiguates one.
+    uint32_t gather_entry = 0;
     uint32_t pc = 0;
     uint32_t raw_instruction = 0;
     uint64_t issue_cycle = 0;
@@ -27,8 +30,8 @@ struct MSHREntry {
     // Loaded data result (filled by functional model already in trace)
     std::array<uint32_t, WARP_SIZE> results{};
     // For load misses: lanes of the owning warp waiting on this fill. The
-    // load's destination register lives in the warp's gather buffer; on fill
-    // the cache deposits these lanes into the gather buffer.
+    // load's destination register lives in the (warp, entry) gather buffer; on
+    // fill the cache deposits these lanes into that buffer.
     uint32_t lane_mask = 0;
     // Same-line merging: singly-linked dependent chain in program order.
     // `next_in_chain` points to the next MSHR for the same line, or

@@ -1,7 +1,16 @@
 # surely-shadowing-snipe — RTL adoption of the plover recovery set, fit-gated
 
 **Status:** OPEN — phases 1–2 (implementation) COMPLETE 2026-08-12, tier-1 green; phase 3
-(fit gates) submitting. **The campaign additionally surfaced and fixed two pre-existing §5.4
+(fit gates) round 1 harvested (P22 pass; P25/P26 timing red; P27 resources pass with one
+forbidden family) → schedule-free remediation committed (`a0a60a6`) → round 2 in flight;
+**phase 4 (sim realignment + default flip) COMPLETE 2026-08-12** — 638/638 green, schedule
+pins retargeted with RTL-header derivations, plover closed as ADOPTED. Realignment findings:
+the D-J "sim needs no counterpart" register was REFUTED (the old store cadence, not the
+screen, ordered the store→read pair — `record_blinds_read` added); the RTL's `ser_valid_q`
+pulse is store-only and would leak a scheduler counter slot per fully-inactive LOAD entry
+(RTL obligation logged in UNTESTED + spec §5.2 RTL note; widen at the next coalescer touch);
+merge-fell and pin-clear-window are modeled as mechanism divergences (live-tail re-read /
+one-cycle refusal). Remaining: the round-2 fit verdicts, the A/B re-measure, closeout. **The campaign additionally surfaced and fixed two pre-existing §5.4
 same-line ordering defects in `lsu_l1`** (residency-only hit disposition; the transport
 screen's blind spot to cache-side records) — records in the verdict register and the
 Test-Yield Log; the timing model still carries both plus the four adopted schedules

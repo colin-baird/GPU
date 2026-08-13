@@ -284,19 +284,23 @@ cycle `R+1`** and the buffer's occupancy never exceeds 1.
 
 **P5.6 — Client-face cadences (§5.2, §5.3).**
 
-- **Within one entry**, the next group's request stands three cycles after the
-  outcome — the residual commits on the outcome edge, then ELECT, then MATCH:
-  **`C+8`** after a hit, **`C+7`** after an allocate-only miss. A scattered load
-  whose groups all miss therefore turns over one cycle faster per group than one
-  whose groups all hit.
+- **Within one entry**, the next group's request stands **one** cycle after the
+  outcome: its ELECT/MATCH pair already ran in the SHADOW of the predecessor's
+  attempt — the residual it is elected from, `residual & ~mask`, is settled from
+  that attempt's MATCH edge through its outcome — so the outcome edge only
+  PROMOTES the standing pair. The intra-entry cadence is therefore the cache's
+  own client recurrence: **`C+6`** after a hit, **`C+5`** after an allocate-only
+  miss. A scattered load whose groups all miss still turns over one cycle faster
+  per group than one whose groups all hit; what changed is that the election is
+  no longer the pacer at all.
 - **Across entries, distinct warps**, the successor's unload and first election
   already ran underneath the incumbent, so it is accepted the cycle after the
   incumbent's retire (`grant+1 = C+5`, or `allocate+1 = C+4`) or at the client
-  face's own cadence — `N+2` port-consuming, `N+2` store (the two-record store
-  path adopted 2026-08-12; the timing model still carries the superseded `N+6`
-  until the registered realignment lands — `project-plans/surely-shadowing-snipe.md`),
-  `5` allocate-only — whichever is later. Banked pin: **6 / 6 / 5** (was 6 / 10 / 5).
-  One-beat anchor: **5 / 5 / 5** (was 5 / 7 / 5).
+  face's own cadence — `N+2` port-consuming, `N+2` store (the two-record write
+  path: a record occupies a slot for `N+5` cycles and the two slots sustain one
+  per `ceil((N+5)/2)`, under `N+2` at every `N`, so the record path no longer
+  sets a store's period), `5` allocate-only — whichever is later. Banked pin:
+  **6 / 6 / 5**. One-beat anchor: **5 / 5 / 5**.
 - **Consecutive entries of the same warp** serialize at **12**: the whole
   turnaround stacks on the attempt window (outcome `C+5`, then `BEATS` unload
   beats, ELECT, MATCH and the command edge).
@@ -710,35 +714,41 @@ line). Leader-election coalescing (§5.2) issues one line request per unique lin
 — here every election matches only its own lane, so 32 single-lane requests
 drain one at a time, each a hit extracting **one** gather slot.
 
-All 32 groups belong to **one entry**, so the two-slot overlap cannot help them:
-each successor is elected from the residual mask the previous request's outcome
-commits, and stands three cycles after it (P5.6). Every group here is a granted
-hit, outcome `C+5`, so the cadence is **8 cycles per group**:
+All 32 groups belong to **one entry**, so the two-slot overlap cannot help
+them — but the **shadow election** does: each successor's ELECT/MATCH pair runs
+under its predecessor's attempt, off `residual & ~mask`, which is settled from
+that attempt's MATCH edge to its outcome, so the outcome edge only *promotes* a
+pair that is already standing and the successor presents at `OUTCOME+1` (P5.6).
+The group cadence is therefore the cache's **client recurrence**, not the
+election's: every group here is a granted hit with outcome `C+5`, so it is
+**6 cycles per group**:
 
-- group *k* accepted at `8 + 8k`; its single slot written at `16 + 8k`.
-- last group (*k* = 31) accepted @256, its slot written @264 — `filled_count`
-  reaches 32 there; completion readable @265; writeback request stands @**268**.
+- group *k* accepted at `8 + 6k`; its single slot written at `16 + 6k`.
+- last group (*k* = 31) accepted @194, its slot written @202 — `filled_count`
+  reaches 32 there; completion readable @203; writeback request stands @**206**.
 
-**Observables:** writeback request @268 vs @20 for the fully-coalesced hit (C1)
-— a **248-cycle** penalty, 8 per extra unique line, which *is* the cost of fully
+**Observables:** writeback request @206 vs @20 for the fully-coalesced hit (C1)
+— a **186-cycle** penalty, 6 per extra unique line, which *is* the cost of fully
 scattered access (§5.2); cache hits = 32; one extraction per group, each holding
 the network for its own `N`; `unique_lines_histogram[31]` += 1.
 
 The cadence is **disposition-sensitive**, and this is the cheapest place to see
-it: the same scatter over 32 **missing** lines turns over at **7** cycles per
+it: the same scatter over 32 **missing** lines turns over at **5** cycles per
 group, because an allocate-only command's outcome lands one cycle earlier than a
 granted one's (§5.3). A partially-coalesced load — 32 lanes across **two** lines
-— costs exactly 2 requests (accepted @8 and @16), not 32, and records
+— costs exactly 2 requests (accepted @8 and @14), not 32, and records
 `unique_lines_histogram[1]` += 1.
 
 ### C4a — Same-line MSHR merging, load secondaries *(spot)*
 
 Driver: two **separate** load accesses to the same **missing** line L while the
 first is outstanding — warps W0 and W1 each issue a load whose lanes alias L.
-(The two must be distinct warps: one gather buffer per warp, §5.2.1, serializes
-a single warp's loads long before the merge path could be reached. Lanes *within
-one* access that alias L are grouped by leader election into one request and one
-MSHR — they do **not** produce a secondary.)
+(Distinct warps are used so the two accesses are unambiguously separate entries;
+**one warp reaches the same shape** now that §5.2.1 gives it `gather_entries`
+buffers — its second load claims a free entry and issues while the first's fill
+is in flight, so it merges as a secondary rather than waiting for the install.
+Lanes *within one* access that alias L are grouped by leader election into one
+request and one MSHR — they do **not** produce a secondary.)
 
 - W0's request is accepted @8 and misses; **primary** MSHR allocated @11, which
   issues the single external read; allocate-only outcome @12.
@@ -2102,8 +2112,8 @@ cycle alone. Highlights, with measured actuals:
 | C2 install grant → the primary's lanes (`N_fill+N+7`) | 9 | 9 | ✅ |
 | C2 lanes → writeback request stands (`W+4`) | 4 | 4 | ✅ |
 | C2 net cmd → writeback request (`MEM_LATENCY+23`) | 40 | 40 | ✅ exact |
-| C3 within-entry group cadence, all-**miss** form | 7 | 7 | ✅ exact |
-| C3 within-entry group cadence, all-**hit** form | 8 | — | derived (harness runs the miss form) |
+| C3 within-entry group cadence, all-**miss** form | 5 | 5 | ✅ exact |
+| C3 within-entry group cadence, all-**hit** form | 6 | 6 | ✅ exact (`test_coalescer_two_slot`, `test_line_port_beats`) |
 | Across-entry accept cadence, distinct warps / same warp (banked) | 6 / 12 | 6 / 12 | ✅ exact |
 | C5/C5b store cmd → write-through staged at the port (`N+9`) | 13 (banked) | 13 | ✅ exact |
 | C5b written-around store: external reads; MSHRs allocated | 0; 0 | 0; 0 | ✅ |
@@ -2139,7 +2149,9 @@ the row-turnaround flag. C5c's **positive** screen case is likewise unmeasured o
 this shape by construction: the derivation says a free-draining write buffer
 cannot produce a hold, and `test_cache_write_around.cpp` corroborates it from the
 other side — it has to block the drain outright to open the window. C3's all-hit
-cadence is derived; the harness runs the all-miss form.
+cadence is now measured too: `test_coalescer_two_slot`'s two-group entry and
+`test_line_port_beats`'s residual case both pin the promoted group at the client
+face's own six.
 
 D2 and the remaining Group-C structural facts are asserted by the standing
 suite: `test_cache` (coalesced-hit 32-slot fill, MSHR exhaustion),
@@ -2172,7 +2184,7 @@ counters are cited only where a scenario calls them out.
 | B5 | `branch_flushes=1` & `branch_mispredictions=1` (not 2); `fixed_writeback_preempted_cycles≥1` |
 | C1 | writeback-request cycle (`C+N+11`); external reads=0; cache hits=1 |
 | C2 | the five P5 edges (allocate, `B`, install grant, lanes, request); external reads=1; cache misses=1; MSHR occupied to its own drain |
-| C3 | writeback-request cycle (+248 vs C1); per-group cadence 8 hit / 7 miss; cache hits=32 |
+| C3 | writeback-request cycle (+186 vs C1); per-group cadence 6 hit / 5 miss; cache hits=32 |
 | C4a | external reads=1 for the shared line; the secondary's lanes one port period behind the primary's; serialized writeback requests |
 | C4b | external reads=1 for the shared line (the store contributes none); chain order load→store→load; post-store value at the trailing load secondary; chain-pin lifetime (install grant → last release); the trailing secondary's grant cycle (row-turnaround flag) |
 | C5 | no writeback / no scoreboard clear; write-buffer occupancy 1 for one cycle; nothing pinned |

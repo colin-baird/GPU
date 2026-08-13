@@ -36,6 +36,7 @@ const char* to_string(WarpRestReason reason) {
         case WarpRestReason::WAIT_UNIT_DIVIDE:     return "wait_unit_divide";
         case WarpRestReason::WAIT_UNIT_SFU:    return "wait_unit_sfu";
         case WarpRestReason::WAIT_UNIT_LDST:       return "wait_unit_ldst";
+        case WarpRestReason::WAIT_LSU_OUTSTANDING: return "wait_lsu_outstanding";
         case WarpRestReason::WAIT_TENSOR_FIFO_FULL:return "wait_tensor_fifo_full";
         case WarpRestReason::WAIT_COPY_FIFO_FULL:  return "wait_copy_fifo_full";
         case WarpRestReason::WAIT_ROUND_ROBIN:     return "wait_round_robin";

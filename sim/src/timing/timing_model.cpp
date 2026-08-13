@@ -49,6 +49,7 @@ WarpRestReason scheduler_rest_reason(SchedulerIssueOutcome outcome) {
         case SchedulerIssueOutcome::UNIT_BUSY_DIVIDE:  return WarpRestReason::WAIT_UNIT_DIVIDE;
         case SchedulerIssueOutcome::UNIT_BUSY_SFU: return WarpRestReason::WAIT_UNIT_SFU;
         case SchedulerIssueOutcome::UNIT_BUSY_LDST:    return WarpRestReason::WAIT_UNIT_LDST;
+        case SchedulerIssueOutcome::LSU_OUTSTANDING:   return WarpRestReason::WAIT_LSU_OUTSTANDING;
         case SchedulerIssueOutcome::UNIT_BUSY_TENSOR:  return WarpRestReason::WAIT_TENSOR_FIFO_FULL;
         case SchedulerIssueOutcome::UNIT_BUSY_COPY:    return WarpRestReason::WAIT_COPY_FIFO_FULL;
         case SchedulerIssueOutcome::BRANCH_SHADOW:     return WarpRestReason::WAIT_BRANCH_SHADOW;
@@ -241,7 +242,8 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     // RegFifos (DRAMSim3 uses the same slots, surfacing CDC traversal
     // latency).
     mem_if_->set_response_queues(&mem_responses_, &mem_write_acks_);
-    gather_file_ = std::make_unique<LoadGatherBufferFile>(config.num_warps, stats);
+    gather_file_ = std::make_unique<LoadGatherBufferFile>(
+        config.num_warps, stats, config.gather_entries);
     cache_ = std::make_unique<L1Cache>(config.l1_cache_size_bytes, config.cache_line_size_bytes,
                                        config.num_mshrs, config.write_buffer_depth,
                                        *mem_if_, *gather_file_, stats,
@@ -370,17 +372,14 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     // DIVIDE is variable-latency: the scheduler polls the divide unit's
     // backward busy wire to gate DIV issue (plus a travel-window countdown).
     scheduler_->set_divide_unit(div_.get());
-    scheduler_->set_lsu_outstanding_probe(
-        [this](uint32_t w, const DecodedInstruction& d) {
-            if (ldst_->current_holds_global_warp(w) ||
-                coalescing_->current_holds_warp(w)) {
-                return true;
-            }
-            if (d.type == InstructionType::LOAD) {
-                return gather_file_->current_claim_blocked(w, d.rd);
-            }
-            return false;
-        });
+    // Per-warp LSU-outstanding issue gate (spec sec 4.3): the budget is
+    // SimConfig::gather_entries, the size of a warp's gather-buffer set. The
+    // counter itself lives in the scoreboard beside the tensor and copy
+    // counters; the gather file and the coalescing unit publish its two
+    // registered decrements.
+    scheduler_->set_gather_entries(config.gather_entries);
+    gather_file_->set_scoreboard(&scoreboard_);
+    coalescing_->set_scoreboard(&scoreboard_);
     // TENSOR-FIFO occupancy gate: the scheduler reads the tensor
     // orchestrator's REGISTERED committed FIFO accessors, a direct clone of
     // the LDST FIFO-occupancy gate (spec sec 4.3).
@@ -1476,14 +1475,22 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
         set_divergence(entry->warp_id, entry->trace.active_mask);
     }
 
+    const auto mshr_dest_reg = [this](const MSHREntry& e) -> uint8_t {
+        if (e.is_store) return 0;
+        return gather_file_->buffer(e.warp_id, e.gather_entry).dest_reg;
+    };
     for (uint32_t i = 0; i < cache_->mshrs().num_entries(); ++i) {
         const auto& entry = cache_->mshrs().current_at(i);
         if (!entry.valid) {
             continue;
         }
+        // The destination register lives in the (warp, entry) gather buffer,
+        // not in the MSHR: the entry carries only the buffer's identity
+        // (§5.2.1). A store MSHR names no register and reads back x0.
         set_warp(entry.warp_id, WarpTraceState::MEMORY_WAIT, WarpRestReason::WAIT_MEMORY_RESPONSE,
-                 entry.pc, entry.raw_instruction, ExecUnit::LDST, entry.dest_reg,
-                 true, entry.cache_line_addr * config_.cache_line_size_bytes, true);
+                 entry.pc, entry.raw_instruction, ExecUnit::LDST,
+                 mshr_dest_reg(entry), true,
+                 entry.cache_line_addr * config_.cache_line_size_bytes, true);
     }
 
     if (cache_->current_pending_fill().valid) {
@@ -1493,7 +1500,7 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
         WarpTraceState state = entry.is_store ? WarpTraceState::AT_REST
                                               : WarpTraceState::MEMORY_WAIT;
         set_warp(entry.warp_id, state, reason, entry.pc, entry.raw_instruction,
-                 ExecUnit::LDST, entry.dest_reg, true,
+                 ExecUnit::LDST, mshr_dest_reg(entry), true,
                  entry.cache_line_addr * config_.cache_line_size_bytes, true);
     }
 
@@ -1521,9 +1528,9 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
                  wb->pc, wb->raw_instruction, wb->source_unit, wb->dest_reg);
         set_divergence(wb->warp_id, wb->active_mask);
     }
-    for (uint32_t w = 0; w < gather_file_->num_buffers(); ++w) {
-        const auto& buf = gather_file_->buffer(w);
-        const uint32_t buf_warp = gather_file_->warp_of(w);
+    for (uint32_t row = 0; row < gather_file_->num_buffers(); ++row) {
+        const auto& buf = gather_file_->buffer_at_row(row);
+        const uint32_t buf_warp = gather_file_->warp_of(row);
         // Mirrors LoadGatherBufferFile's own completion predicate (§2.6):
         // filled_count == popcount(expected_mask), not WARP_SIZE, so a
         // divergent load's WRITEBACK_WAIT snapshot is reported once its

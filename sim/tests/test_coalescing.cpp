@@ -138,7 +138,10 @@ TEST_CASE("Coalescing: coalesced load issues one cache request and fills all 32 
     // reaches committed state one cycle after that.
     f.settle(CoalFixture::ACCEPT_TICKS - CoalFixture::PULL_TICKS);
     REQUIRE(f.stats.load_misses == 1);
-    REQUIRE(f.gather_file.current_busy(0));
+    // The claim's own buffer, not the set-full hazard: current_busy() is
+    // §5.2.1's "no free entry" answer and one claim into a four-entry set does
+    // not raise it.
+    REQUIRE(f.gather_file.buffer(0).busy);
     f.settle(L1_ACT_LATENCY_CYCLES + 1);
     REQUIRE(f.cache.active_mshr_count() == 1);
 
@@ -189,7 +192,7 @@ TEST_CASE("Coalescing: scattered addresses issue 32 single-lane cache requests",
         f.tick();
     }
     REQUIRE(f.stats.load_misses == WARP_SIZE);
-    REQUIRE(f.gather_file.current_busy(0));
+    REQUIRE(f.gather_file.buffer(0).busy);
     // Consistency check: the pre-counted total_line_requests (recorded at
     // pull) must equal the actual number of distinct-line requests the cache
     // consumed — every scattered lane is its own line miss.

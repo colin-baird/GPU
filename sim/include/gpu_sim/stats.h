@@ -75,6 +75,12 @@ struct Stats {
     std::array<uint64_t, NUM_REAL_EXEC_UNITS> scheduler_unit_busy_stall_cycles{};
     std::array<uint64_t, NUM_REAL_EXEC_UNITS> scheduler_writeback_contention_stall_cycles{};
     uint64_t scheduler_ldst_fifo_full_stall_cycles = 0;
+    // Scheduler scans where a GLOBAL memory op was refused because its warp
+    // already had gather_entries entries outstanding in the LSU (spec sec 4.3's
+    // per-warp LSU-outstanding gate). The successor waits in its own
+    // instruction buffer instead of at the shared addr-FIFO head, so it blocks
+    // only its own warp. Surfaced as WAIT_LSU_OUTSTANDING.
+    uint64_t scheduler_lsu_outstanding_stall_cycles = 0;
     // Cycles a TMMA/TMEMLD/TMEMZ issue was refused because the tensor
     // orchestrator's FIFO-occupancy accounting (§4.3, the LDST-gate clone)
     // predicted an overflow. Distinct from scheduler_unit_busy_stall_cycles
@@ -201,6 +207,25 @@ struct Stats {
     uint64_t loads_dropped_x0 = 0;
     uint64_t mshr_merged_loads = 0;
     uint64_t mshr_merged_stores = 0;
+    // Accesses the tag answered HIT for that were nonetheless dispositioned as
+    // secondaries, because a same-line chain still held an un-drained member
+    // (spec sec 5.4 *Guaranteed*: residency is not the hit condition). They are
+    // counted as hits above -- the tag's answer is what hit/miss means -- so
+    // this is the population that pays a chain turn instead of a hit's
+    // schedule, and it consumes one MSHR each. A subset of cache_hits.
+    uint64_t resident_chained_accesses = 0;
+    // Cycles a miss disposition's ALLOCATE was held because a write-through
+    // record for the same line was still inside the cache, where sec 5.3.2's
+    // read-ordering screen cannot see it (spec sec 5.4). The allocate is where
+    // the external read is issued, so holding it is what keeps the read behind
+    // the write. The complement of read_screen_hold_cycles, one stage earlier.
+    uint64_t record_read_hold_cycles = 0;
+    // Cycles a client command was refused because a chain-closing pin clear
+    // for its own line was presented on that cycle. The tag array and the MSHR
+    // file are registered, so a verdict taken on that one cycle reads a
+    // departing tail and a pin already committed to drop; the producer
+    // re-presents against the honest answer next cycle.
+    uint64_t chain_close_retry_cycles = 0;
     uint64_t line_pin_stall_cycles = 0;
     uint64_t secondary_drain_cycles = 0;
     // Cycles a load or store command was rejected because a fill installed

@@ -323,18 +323,19 @@ TEST_CASE("RefMem C3: scattered load serializes one cache cmd per client cadence
     for (uint32_t i = 0; i < WARP_SIZE; ++i) addrs[i] = i * LINE_SIZE * 100;  // distinct lines
     f.inject_load(0, 6, addrs);
 
-    // Successive groups of ONE entry are paced by the coalescing unit, not by
-    // the client face: the residual commits on the accepted request's outcome,
-    // which the cache publishes, and the ELECT/MATCH pair follows. Every group
-    // here is a distinct-line MISS, so each retires on its ALLOCATE — one
-    // cycle ahead of a granted attempt — and the next request stands
-    // LSU_COAL_ALLOC_OUTCOME_CYCLES + LSU_COAL_ELECTION_CYCLES + 1 cycles after
-    // its predecessor's acceptance. A unit that charged the granted latency to
-    // every attempt would read one cycle wider per group here and identical
-    // everywhere else, which is what makes this the row that pins the
-    // disposition-sensitive path. Take the cadence over the first few misses,
-    // before the MSHR file — whose entries now live to their own drains —
-    // becomes the binding resource.
+    // Successive groups of ONE entry are paced by the CLIENT FACE, not by the
+    // election: the successor's ELECT/MATCH pair ran in the shadow of the
+    // predecessor's attempt, so the outcome edge only promotes it and the
+    // group stands at OUTCOME+1 (rtl/core/lsu_coalescer.sv, THE SHADOW
+    // ELECTION). Every group here is a distinct-line MISS, so each retires on
+    // its ALLOCATE — one cycle ahead of a granted attempt — and the next
+    // request stands LSU_COAL_ALLOC_OUTCOME_CYCLES + 1 cycles after its
+    // predecessor's acceptance: five, against a granted group's six. A unit
+    // that charged the granted latency to every attempt would read one cycle
+    // wider per group here and identical everywhere else, which is what makes
+    // this the row that pins the disposition-sensitive path. Take the cadence
+    // over the first few misses, before the MSHR file — whose entries now live
+    // to their own drains — becomes the binding resource.
     constexpr uint32_t kUnconstrainedMisses = 4;
     int64_t t_first_miss = -1, t_nth_miss = -1, t_all_miss = -1;
     for (uint32_t i = 0; i < 4000; ++i) {
@@ -351,8 +352,10 @@ TEST_CASE("RefMem C3: scattered load serializes one cache cmd per client cadence
     CHECK(f.stats.unique_lines_histogram[WARP_SIZE - 1] == 1);  // one 32-line access
     CHECK(f.stats.total_line_requests == WARP_SIZE);            // 32 line requests
     CHECK(f.stats.load_misses == WARP_SIZE);    // 32 individual misses
-    constexpr int64_t kGroupCadence =
-        LSU_COAL_ALLOC_OUTCOME_CYCLES + LSU_COAL_ELECTION_CYCLES + 1;
+    constexpr int64_t kGroupCadence = LSU_COAL_ALLOC_OUTCOME_CYCLES + 1;
+    static_assert(kGroupCadence == 5,
+                  "an alloc-only group turns over at five, the cache's own "
+                  "allocate recurrence");
     CHECK(t_nth_miss - t_first_miss ==
           static_cast<int64_t>(kUnconstrainedMisses - 1) * kGroupCadence);
     // Past that the file fills and MSHR_FULL, not the coalescing unit, paces

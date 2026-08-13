@@ -119,6 +119,16 @@ struct SimConfig {
     // Load/Store
     uint32_t num_ldst_units = num_ldst_units_env_default();
     uint32_t addr_gen_fifo_depth = 4;
+    // Load gather buffers per resident warp (spec sec 5.2.1). The file holds
+    // num_warps * gather_entries buffers, indexed by the flat row
+    // (warp_id, entry) = warp_id * gather_entries + entry, and the entry index
+    // rides the claim and every line request's tag. It is a warp's load
+    // parallelism budget in both places it is read: the coalescing unit
+    // refuses to pull a load whose warp's entry set is full, and the
+    // scheduler's per-warp LSU-outstanding gate refuses to issue a global
+    // memory op at `outstanding == gather_entries` (sec 4.3). Legal range
+    // [1, 255] -- the per-warp outstanding counter is 8-bit.
+    uint32_t gather_entries = 4;
 
     // Idealized global load/store path (a sensitivity-study knob, not a
     // buildable design point). When ideal_ldst_latency_cycles is non-zero the

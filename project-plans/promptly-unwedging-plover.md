@@ -1,7 +1,16 @@
 # promptly-unwedging-plover — LSU post-realignment recovery set (sim experiment → RTL plausibility)
 
-**Status:** sim experiment COMPLETE; the env-gated variant is IN THE MAIN SIM TREE as of 2026-08-11 (`GPU_SIM_COMBO=1`; default off = RTL-true, full regression green with the flags unset).
-**Next step:** investigate RTL implementability of the four changes below; the variant does not become the sim's default until each has an RTL story, a spec amendment, and a registered divergence entry (or adoption) per the small-divergence policy.
+**Status:** CLOSED 2026-08-12 — ADOPTED. All four changes were implemented in RTL and the
+timing model was realigned to the as-built shapes under the successor plan
+`surely-shadowing-snipe.md` (which carries the fit gates, the §5.4 conformance fixes the
+campaign surfaced, and the adoption deltas: change 1 landed as a counter-form gate with
+registered clears and no same-`rd` term; change 2 landed at store recurrence 6, not 5 — the
+last cycle is the client face's outcome-at-grant divergence D-B, and moving it was refused on
+a payload-corruption argument; change 4 routes by entry id in the opaque tag, not
+`(warp, dest_reg)`). The env-gated variant described below no longer exists: the adopted
+machine is the default and the env vars are deleted. This document is the design-history
+record of the experiment that motivated the adoption; the measured A/B/C table below is
+against the pre-adoption schedules and is superseded by the snipe closeout's re-measure.
 
 ## Context
 

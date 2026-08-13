@@ -116,7 +116,9 @@ struct CacheFixture {
     // commit + evaluate phases that move the staged request from next_ →
     // current_ and apply the buffer mutation in-place.
     void claim(uint32_t warp_id, uint8_t dest_reg = 1) {
-        gather_file.claim(warp_id, dest_reg, /*pc=*/0, /*issue_cycle=*/0,
+        gather_file.claim(warp_id,
+                          gather_file.current_free_entry(warp_id).value_or(0),
+                          dest_reg, /*pc=*/0, /*issue_cycle=*/0,
                           /*raw_instruction=*/0);
         gather_file.commit();
         gather_file.evaluate();
@@ -500,63 +502,76 @@ TEST_CASE("Cache: direct-mapped conflict eviction", "[cache]") {
     REQUIRE(f.stats.load_hits == 1);
 }
 
-TEST_CASE("Cache: write buffer full stalls store hits", "[cache]") {
+// Spec sec 5.3.2's record ledger: the write path's admission is tested where
+// the SCATTER is requested -- at its own grant -- and not at the client face.
+// A store whose record has nowhere to go is therefore ACCEPTED and waits in
+// place, exactly as one that loses the lane<->line network does, charging
+// write_buffer_stall_cycles for every cycle it waits.
+// (rtl/core/lsu_l1.sv, THE WRITE-THROUGH PATH: "`WRITE_BUFFER_FULL` is still
+// the transport's combinational `wr_req_stall`, read the cycle the record
+// would be staged".)
+TEST_CASE("Cache: a store whose record path is full waits in place at its grant",
+          "[cache]") {
     CacheFixture f;
     f.drain_writes = false;
 
     REQUIRE(f.install_line(0));
 
-    // Saturate the write buffer with hits to line 0. Admission reserves a slot
-    // for every record still inside the compose tap's pipeline, so the depth
-    // bound holds even though the records land many cycles after their accept.
+    // Saturate the transport's write queue with hits to line 0.
     for (uint32_t i = 0; i < WB_DEPTH; ++i) {
         REQUIRE(f.accept([&] { return f.cache.process_store(0, 0, 1, 0, 0); }));
+        f.settle(CacheFixture::STORE_EFFECT_CYCLES);
     }
-    f.settle(CacheFixture::STORE_EFFECT_CYCLES);
     REQUIRE(f.cache.write_buffer_size() == WB_DEPTH);
 
+    // The next store is admitted at the face and then waits: its scatter is
+    // never granted, so no record is ever composed and the buffer does not
+    // grow past its depth.
     const uint64_t stalls_before = f.stats.write_buffer_stall_cycles;
-    REQUIRE_FALSE(f.cache.process_store(0, 0, 1, 0, 0));
-    REQUIRE(f.stats.write_buffer_stall_cycles == stalls_before + 1);
+    REQUIRE(f.accept([&] { return f.cache.process_store(0, 0, 1, 0, 0); }));
+    f.settle(CacheFixture::STORE_EFFECT_CYCLES);
+    REQUIRE(f.stats.write_buffer_stall_cycles > stalls_before);
     REQUIRE(f.cache.next_stall_reason() == CacheStallReason::WRITE_BUFFER_FULL);
+    REQUIRE(f.cache.write_buffer_size() == WB_DEPTH);
 }
 
-TEST_CASE("Cache: a store miss refused on a full write buffer retries after a drain",
+TEST_CASE("Cache: a written-around store held on a full record path drains after a pop",
           "[cache]") {
     CacheFixture f;
     f.drain_writes = false;
 
-    // Spec sec 5.3 *Write miss*: WRITE_BUFFER_FULL backpressure applies to a
-    // written-around store exactly as to a store hit, and the retry path is
-    // the same. Saturate the buffer with write-around stores on distinct
-    // lines -- no MSHR is consumed, so MSHR_FULL cannot be what refuses.
+    // Spec sec 5.3 *Write miss*: the write path's backpressure applies to a
+    // written-around store exactly as to a store hit. Saturate the transport's
+    // queue with write-around stores on distinct lines -- no MSHR is consumed,
+    // so MSHR_FULL cannot be what holds anything.
     for (uint32_t i = 0; i < WB_DEPTH; ++i) {
         REQUIRE(f.accept([&] { return f.cache.process_store(i + 1, 0, i + 1, 0, 0); }));
+        f.settle(CacheFixture::STORE_EFFECT_CYCLES);
     }
-    f.settle(CacheFixture::STORE_EFFECT_CYCLES);
     REQUIRE(f.cache.write_buffer_size() == WB_DEPTH);
     REQUIRE(f.cache.active_mshr_count() == 0);
 
     const uint64_t stalls_before = f.stats.write_buffer_stall_cycles;
-    REQUIRE_FALSE(f.cache.process_store(99, 0, 99, 0, 0));
+    REQUIRE(f.accept([&] { return f.cache.process_store(99, 0, 99, 0, 0); }));
+    f.settle(CacheFixture::STORE_EFFECT_CYCLES);
     REQUIRE(f.cache.next_stall_reason() == CacheStallReason::WRITE_BUFFER_FULL);
-    REQUIRE(f.stats.write_buffer_stall_cycles == stalls_before + 1);
-    // A refused store leaves no partial state: nothing entered the buffer and
-    // the write-around counter did not move.
+    REQUIRE(f.stats.write_buffer_stall_cycles > stalls_before);
+    // The held store composed nothing: the buffer did not grow and the
+    // write-around counter counts only the stores that were dispositioned.
     f.cache.commit();
     REQUIRE(f.cache.write_buffer_size() == WB_DEPTH);
-    REQUIRE(f.stats.write_around_store_misses == WB_DEPTH);
+    REQUIRE(f.stats.write_around_store_misses == WB_DEPTH + 1);
 
     // drain_write_buffer() only STAGES the pop; commit() applies it, and only
-    // then does the retry see room.
+    // then does the held scatter see room. It then composes its record and
+    // refills the queue with no further command at the face.
     f.cache.drain_write_buffer();
     f.cache.commit();
     REQUIRE(f.cache.write_buffer_size() == WB_DEPTH - 1);
 
-    REQUIRE(f.accept([&] { return f.cache.process_store(99, 0, 100, 0, 0); }));
-    REQUIRE(f.stats.write_around_store_misses == WB_DEPTH + 1);
     f.settle(CacheFixture::STORE_EFFECT_CYCLES);
     REQUIRE(f.cache.write_buffer_size() == WB_DEPTH);
+    REQUIRE(f.stats.write_around_store_misses == WB_DEPTH + 1);
     REQUIRE(f.cache.active_mshr_count() == 0);
 }
 

@@ -3,9 +3,11 @@
 #include "gpu_sim/types.h"
 #include "gpu_sim/timing/execution_unit.h"
 #include "gpu_sim/timing/reg.h"
+#include "gpu_sim/timing/scoreboard.h"
 #include "gpu_sim/stats.h"
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace gpu_sim {
@@ -20,9 +22,14 @@ namespace gpu_sim {
 // shared resource and traverses no selection.
 constexpr uint32_t LSU_GATHER_WB_REQUEST_CYCLES = 3;
 
-// Per-resident-warp load gather buffer. Holds the per-lane values for an
-// in-flight load; the single writeback is emitted once all 32 slots are filled.
-// See §5.2.1 of the architectural spec.
+// Gather buffers per resident warp (spec §5.2.1), matching SimConfig's
+// gather_entries default. Named so the unit fixtures that build the file
+// directly get the architectural geometry without restating the number.
+constexpr uint32_t kDefaultGatherEntries = 4;
+
+// One load gather buffer — the (warp, entry) pair of §5.2.1. Holds the
+// per-lane values for one in-flight load; the single writeback is emitted once
+// every lane of its expected mask is filled.
 struct LoadGatherBuffer {
     bool busy = false;
     uint8_t dest_reg = 0;
@@ -54,7 +61,10 @@ struct LoadGatherBuffer {
 // one is accepted.
 struct GatherWritebackRequest {
     bool valid = false;
-    uint32_t warp_id = 0;
+    // The flat buffer row (warp, entry) the pick selected, not a warp id: the
+    // round-robin runs over the whole file, so a warp with several completions
+    // queued takes its turns interleaved with everyone else's (§5.2.1).
+    uint32_t row = 0;
     uint32_t cycles_left = 0;
 };
 
@@ -65,6 +75,11 @@ struct GatherWritebackRequest {
 struct GatherClaimRequest {
     bool valid = false;
     uint32_t warp_id = 0;
+    // The entry the coalescing unit chose at the claim — the lowest free entry
+    // of the warp's set (§5.2.1). It is latched per coalescer slot and rides
+    // every one of that entry's line-request tags, so a fill can never reach a
+    // row the claim did not arm.
+    uint32_t entry = 0;
     uint8_t dest_reg = 0;
     uint32_t pc = 0;
     uint64_t issue_cycle = 0;
@@ -88,12 +103,22 @@ struct GatherClaimRequest {
 // tick.
 struct GatherReleaseRequest {
     bool valid = false;
-    uint32_t warp_id = 0;
+    // The flat buffer row, as in GatherWritebackRequest.
+    uint32_t row = 0;
 };
 
-// One gather buffer per resident warp, registered with the writeback arbiter
-// as an ExecutionUnit source so its full-32-lane writebacks arbitrate alongside
-// ALU/MUL/DIV/TLOOKUP results.
+// The file of `num_warps × entries_per_warp` gather buffers (§5.2.1),
+// registered with the writeback arbiter as an ExecutionUnit source so its
+// full-32-lane writebacks arbitrate alongside ALU/MUL/DIV/TLOOKUP results.
+//
+// A buffer's identity is the (warp, entry) pair and nothing else. The entry is
+// chosen at the claim — the lowest free entry of the warp's set — and rides
+// every one of that load's line-request tags, so a fill names its row outright
+// and the destination register never disambiguates one. Ordering is per entry:
+// every fill of a load lands before that load's writeback, and across a warp's
+// entries there is no ordering at all — the round-robin pick runs over the
+// whole file, and §8's WAW gate is what makes concurrent entries of one warp
+// name distinct destination registers.
 //
 // The fill presentation is genuinely double-buffered. The cache's
 // FILL/secondary/HIT writes land in the staged buffers; commit() flips
@@ -116,17 +141,32 @@ class LoadGatherBufferFile : public ExecutionUnit, public RegisteredStage {
 public:
     enum class GatherWriteSource : uint8_t { HIT, FILL };
 
-    LoadGatherBufferFile(uint32_t num_warps, Stats& stats);
+    LoadGatherBufferFile(uint32_t num_warps, Stats& stats,
+                         uint32_t entries_per_warp = kDefaultGatherEntries);
 
+    // Wires the per-warp outstanding-LSU counter §4.3's issue gate reads. A
+    // completed load decrements it at the two points its entry can end: the
+    // writeback's release, and the x0 drop. Null in unit fixtures that build
+    // the file without a scoreboard => no decrement is published.
+    void set_scoreboard(Scoreboard* scoreboard) { scoreboard_ = scoreboard; }
+
+    // §5.2.1's structural hazard as the coalescing unit reads it: TRUE when
+    // the warp's whole entry set is busy, so no claim can be armed. It is a
+    // REGISTERED read — a claim is visible here the cycle AFTER it is taken.
     bool current_busy(uint32_t warp_id) const;
-    // True when this warp cannot claim a buffer for a load with destination
-    // `dest_reg` — no free entry, or an entry with the same destination is
-    // already outstanding (x0 included). With one entry per warp this reduces
-    // to current_busy().
-    bool current_claim_blocked(uint32_t warp_id, uint8_t dest_reg) const;
-    uint32_t warp_of(uint32_t entry_index) const {  // timing-naming-allow: pure config-derived index geometry, reads no clocked state
-        return entry_index / entries_per_warp_;
+    // The entry a claim would take: the LOWEST FREE entry of the warp's set,
+    // or nullopt when the set is full. Read by the coalescing unit at an
+    // entry's last unload beat, which is where the entry is chosen and
+    // latched (§5.2, §5.2.1).
+    std::optional<uint32_t> current_free_entry(uint32_t warp_id) const;
+    // Flat row <-> (warp, entry) geometry. Pure index arithmetic over config.
+    uint32_t row_of(uint32_t warp_id, uint32_t entry) const {  // timing-naming-allow: pure config-derived index geometry, reads no clocked state
+        return warp_id * entries_per_warp_ + entry;
     }
+    uint32_t warp_of(uint32_t row) const {  // timing-naming-allow: pure config-derived index geometry, reads no clocked state
+        return row / entries_per_warp_;
+    }
+    uint32_t entries_per_warp() const { return entries_per_warp_; }  // timing-naming-allow: pure config accessor, reads no clocked state
 
     // Stages a REGISTERED claim into the staged claim_request_. The buffer's
     // busy flag and metadata are applied at the next tick by evaluate()
@@ -136,22 +176,19 @@ public:
     // (§2.6) is latched into the claimed buffer's expected_mask, defining
     // completion as filled_count == popcount(active_mask); defaults to
     // all-ones for uniform (non-divergent) callers.
-    void claim(uint32_t warp_id, uint8_t dest_reg, uint32_t pc,
+    void claim(uint32_t warp_id, uint32_t entry, uint8_t dest_reg, uint32_t pc,
                uint64_t issue_cycle, uint32_t raw_instruction,
                uint32_t active_mask = 0xFFFFFFFFu);
 
-    // Attempts to write `values` for the lanes selected by `lane_mask` into the
-    // gather buffer for `warp_id`. Returns false iff another source already
-    // used this buffer's port this cycle (HIT path can collide with FILL).
-    // The write lands in the staged buffers; it becomes visible via
-    // buffer() / current_has_result() after the next commit().
-    bool try_write(uint32_t warp_id, uint8_t dest_reg, uint32_t lane_mask,
-                   const std::array<uint32_t, WARP_SIZE>& values,
-                   GatherWriteSource source);
-    // Warp-keyed form: routes to the warp's single outstanding entry. Legal
-    // only while the warp has exactly one entry busy — always true at one
-    // entry per warp — and asserted otherwise.
-    bool try_write(uint32_t warp_id, uint32_t lane_mask,
+    // Attempts to write `values` for the lanes selected by `lane_mask` into
+    // the (warp, entry) buffer. THE ENTRY IS THE ONLY ROUTING KEY: it was
+    // chosen at the claim and echoed on the line request's tag, so nothing
+    // here disambiguates by destination register (§5.2.1). Returns false iff
+    // another source already used the file's single extraction port this cycle
+    // (a HIT can collide with a FILL). The write lands in the staged buffers;
+    // it becomes visible via buffer() / current_has_result() after the next
+    // commit().
+    bool try_write(uint32_t warp_id, uint32_t entry, uint32_t lane_mask,
                    const std::array<uint32_t, WARP_SIZE>& values,
                    GatherWriteSource source);
 
@@ -194,31 +231,30 @@ public:
     bool current_file_busy() const;
 
     uint32_t num_buffers() const { return num_warps_ * entries_per_warp_; }
-    // Returns the committed buffer state. A try_write() this cycle is
-    // visible only after the next commit().
-    const LoadGatherBuffer& buffer(uint32_t warp_id) const {
-        return buffers_.current()[warp_id];
+    // Committed state of one buffer, named the way §5.2.1 names it. A
+    // try_write() this cycle is visible only after the next commit().
+    const LoadGatherBuffer& buffer(uint32_t warp_id, uint32_t entry = 0) const {
+        return buffers_.current()[row_of(warp_id, entry)];
+    }
+    // The same read by flat row, for the sweeps that walk the whole file.
+    const LoadGatherBuffer& buffer_at_row(uint32_t row) const {  // timing-naming-allow: the committed read `buffer()` names, by flat row instead of (warp, entry)
+        return buffers_.current()[row];
     }
 
 private:
-    // Shared indexed writer behind both try_write forms: the port-claim
-    // check, the lane fill, and the port-claim drive.
-    bool write_at(uint32_t entry_index, uint32_t lane_mask,
-                  const std::array<uint32_t, WARP_SIZE>& values,
-                  GatherWriteSource source);
-    // Fallback target for a lookup matching no entry: the warp's base entry
-    // at one entry per warp; throws (NDEBUG-proof) at more than one, where
-    // the target would be ambiguous.
-    uint32_t base_entry_or_fatal(uint32_t warp_id, const char* context) const;
+    // Publishes a completed entry to §4.3's per-warp outstanding-LSU counter.
+    // Called from the writeback release and from the x0 drop — the two ways a
+    // load entry ends.
+    void release_outstanding(uint32_t row);
 
     uint32_t num_warps_;  // config
-    // Entries per warp: 1 (RTL-true default), 4 under the experimental
-    // GPU_SIM_COMBO=1 variant. Buffers are indexed warp * entries_per_warp_ +
-    // e; the writeback request/release carry the flat entry index in their
-    // warp_id field. Entry routing keys on (warp, dest_reg), unique because
-    // the scoreboard's WAW gate forbids a second in-flight write to one rd.
-    uint32_t entries_per_warp_ = 1;  // config
+    // Buffers per warp (SimConfig::gather_entries). Rows are indexed
+    // warp * entries_per_warp_ + entry, and the writeback request/release
+    // carry that flat row. The entry rides the claim and every line request's
+    // tag, so routing needs no destination-register argument anywhere.
+    uint32_t entries_per_warp_;  // config
     Stats& stats_;        // config (back-pointer)
+    Scoreboard* scoreboard_ = nullptr;  // back-pointer
     // Double-buffered fill presentation. buffers_.current() is the committed
     // state read by consume_result() / buffer() / current_busy();
     // buffers_.next_mut() accumulates this cycle's try_write() fills and

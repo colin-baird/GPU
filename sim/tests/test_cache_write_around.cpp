@@ -79,7 +79,9 @@ struct WriteAroundFixture {
     }
 
     void claim(uint32_t warp_id, uint8_t dest_reg = 1) {
-        gather_file.claim(warp_id, dest_reg, /*pc=*/0, /*issue_cycle=*/0,
+        gather_file.claim(warp_id,
+                          gather_file.current_free_entry(warp_id).value_or(0),
+                          dest_reg, /*pc=*/0, /*issue_cycle=*/0,
                           /*raw_instruction=*/0);
         gather_file.commit();
         gather_file.evaluate();
@@ -193,7 +195,7 @@ TEST_CASE("Write-around: store miss charges exactly one write-buffer entry per l
     REQUIRE(f.stats.external_memory_reads == 0);
 }
 
-TEST_CASE("Write-around: a full write buffer backpressures a store miss",
+TEST_CASE("Write-around: a full record path holds a store miss at its grant",
           "[cache][write_around]") {
     WriteAroundFixture f;
     f.drain_writes = false;
@@ -203,13 +205,16 @@ TEST_CASE("Write-around: a full write buffer backpressures a store miss",
     }
     REQUIRE(f.cache.write_buffer_size() == WB_DEPTH);
 
-    // The next store miss is refused with WRITE_BUFFER_FULL and leaves no
-    // partial state — exactly the store-hit backpressure path.
-    REQUIRE_FALSE(f.cache.process_store(99, 0, 99, 0, 0));
-    REQUIRE(f.cache.next_stalled());
+    // Spec §5.3.2's record ledger is tested where the SCATTER is requested —
+    // at its own grant — so the next store miss is admitted at the face and
+    // then waits in place, charging WRITE_BUFFER_FULL for every cycle it
+    // waits. It composes nothing meanwhile: the buffer does not grow.
+    const uint64_t stalls_before = f.stats.write_buffer_stall_cycles;
+    REQUIRE(f.accept([&] { return f.cache.process_store(99, 0, 99, 0, 0); }));
+    f.settle(WriteAroundFixture::STORE_EFFECT_CYCLES);
     REQUIRE(f.cache.next_stall_reason() == CacheStallReason::WRITE_BUFFER_FULL);
-    REQUIRE(f.stats.write_buffer_stall_cycles >= 1);
-    REQUIRE(f.stats.write_around_store_misses == WB_DEPTH);
+    REQUIRE(f.stats.write_buffer_stall_cycles > stalls_before);
+    REQUIRE(f.cache.write_buffer_size() == WB_DEPTH);
     REQUIRE(f.cache.active_mshr_count() == 0);
 }
 

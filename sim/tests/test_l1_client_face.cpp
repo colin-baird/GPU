@@ -150,7 +150,7 @@ struct FaceFixture {
     // Bring `line` in and retire the load that fetched it, leaving the cache
     // idle, the line resident and its chain pin cleared.
     void install_line(uint32_t line, uint32_t warp) {
-        gather_file.claim(warp, /*dest_reg=*/1, 0, 0, 0);
+        gather_file.claim(warp, /*entry=*/0, /*dest_reg=*/1, 0, 0, 0);
         (void)present_until_accepted([&] { stage_load(line, warp, 0); });
         run(4 * MEM_LATENCY + 16 * WARP_SIZE);
         REQUIRE(cache.is_idle());
@@ -177,7 +177,7 @@ struct FaceFixture {
 TEST_CASE("L1 client face: a second command cannot displace a pending miss disposition",
           "[cache][client_face]") {
     FaceFixture f;
-    f.gather_file.claim(/*warp=*/0, /*dest_reg=*/1, 0, 0, 0);
+    f.gather_file.claim(/*warp=*/0, /*entry=*/0, /*dest_reg=*/1, 0, 0, 0);
 
     const uint64_t accept_a =
         f.present_until_accepted([&] { f.stage_load(LINE_A, /*warp=*/0, 11); });
@@ -187,7 +187,7 @@ TEST_CASE("L1 client face: a second command cannot displace a pending miss dispo
     // The disposition acts at accept + L1_ACT_LATENCY_CYCLES; the face stays
     // held until the allocate-only cadence expires at accept + 5. Present a
     // DIFFERENT line the whole way and require every cycle to be refused.
-    f.gather_file.claim(/*warp=*/1, /*dest_reg=*/2, 0, 0, 0);
+    f.gather_file.claim(/*warp=*/1, /*entry=*/0, /*dest_reg=*/2, 0, 0, 0);
     for (uint32_t step = 1; step < L1_CLIENT_ALLOC_CADENCE_CYCLES; ++step) {
         f.evaluate_phase();
         CHECK_FALSE(f.cache.next_cmd_ready());
@@ -254,7 +254,7 @@ TEST_CASE("L1 client face: a second command cannot displace a pending miss dispo
 TEST_CASE("L1 client face: a secondary allocating on the release cycle keeps its line pinned",
           "[cache][client_face][mshr]") {
     FaceFixture f;
-    f.gather_file.claim(/*warp=*/0, /*dest_reg=*/1, 0, 0, 0);
+    f.gather_file.claim(/*warp=*/0, /*entry=*/0, /*dest_reg=*/1, 0, 0, 0);
     (void)f.present_until_accepted([&] { f.stage_load(LINE_A, /*warp=*/0, 1); });
 
     // The install's grant is the cycle the fill event is published.
@@ -269,7 +269,7 @@ TEST_CASE("L1 client face: a secondary allocating on the release cycle keeps its
     // Present the same-line load so the cache accepts it at G + N + 2.
     constexpr uint32_t kAcceptOffset = PORT_BEATS + 2;
     f.run(kAcceptOffset - 2);
-    f.gather_file.claim(/*warp=*/1, /*dest_reg=*/2, 0, 0, 0);
+    f.gather_file.claim(/*warp=*/1, /*entry=*/0, /*dest_reg=*/2, 0, 0, 0);
     f.evaluate_phase();
     f.stage_load(LINE_A, /*warp=*/1, 2);
     f.commit_phase();
@@ -312,7 +312,7 @@ TEST_CASE("L1 client face: the outcome channel carries populated metadata on bot
     SECTION("a granted load hit publishes GRANTED at its grant, with its own warp") {
         FaceFixture f;
         f.install_line(LINE_A, /*warp=*/0);
-        f.gather_file.claim(/*warp=*/2, /*dest_reg=*/7, 0, 0, 0);
+        f.gather_file.claim(/*warp=*/2, /*entry=*/0, /*dest_reg=*/7, 0, 0, 0);
 
         const uint64_t accept = f.present_until_accepted(
             [&] { f.stage_load(LINE_A, /*warp=*/2, /*issue_cycle=*/4242); });
@@ -356,7 +356,7 @@ TEST_CASE("L1 client face: the outcome channel carries populated metadata on bot
 
     SECTION("an allocate-only miss publishes ALLOCATED one cycle earlier") {
         FaceFixture f;
-        f.gather_file.claim(/*warp=*/1, /*dest_reg=*/4, 0, 0, 0);
+        f.gather_file.claim(/*warp=*/1, /*entry=*/0, /*dest_reg=*/4, 0, 0, 0);
 
         const uint64_t accept = f.present_until_accepted(
             [&] { f.stage_load(LINE_A, /*warp=*/1, /*issue_cycle=*/99); });
@@ -397,7 +397,7 @@ TEST_CASE("L1 client face: an attempt that loses the network publishes no outcom
     f.consume_gather = false;
 
     // Start a miss on a different set; its fill will contend with the hit.
-    f.gather_file.claim(/*warp=*/1, /*dest_reg=*/3, 0, 0, 0);
+    f.gather_file.claim(/*warp=*/1, /*entry=*/0, /*dest_reg=*/3, 0, 0, 0);
     (void)f.present_until_accepted([&] { f.stage_load(LINE_B, /*warp=*/1, 5); });
 
     // The cycle after the response becomes visible is B, the fill FSM's
@@ -411,7 +411,7 @@ TEST_CASE("L1 client face: an attempt that loses the network publishes no outcom
 
     // Present the hit so it is accepted at B+3 — nominal grant B+7, the
     // install's second beat.
-    f.gather_file.claim(/*warp=*/2, /*dest_reg=*/8, 0, 0, 0);
+    f.gather_file.claim(/*warp=*/2, /*entry=*/0, /*dest_reg=*/8, 0, 0, 0);
     f.run(2);
     f.evaluate_phase();
     f.stage_load(LINE_A, /*warp=*/2, /*issue_cycle=*/31);
@@ -463,14 +463,27 @@ TEST_CASE("L1 client face: an attempt that loses the network publishes no outcom
 TEST_CASE("L1 client face: a pending write does not overtake a warming-up read",
           "[cache][client_face][read_screen]") {
     FaceFixture f;
-    f.gather_file.claim(/*warp=*/0, /*dest_reg=*/1, 0, 0, 0);
+    f.gather_file.claim(/*warp=*/0, /*entry=*/0, /*dest_reg=*/1, 0, 0, 0);
 
     // A written-around store first: its compose tap stages the record at
-    // grant + N + 4, and the store holds the client face for its own cadence,
-    // so the load that follows is accepted well before the record lands.
-    (void)f.present_until_accepted([&] { f.stage_store(LINE_B, /*warp=*/0, 1); });
+    // grant + N + 4 and the buffer publishes it the cycle after, while the
+    // client face frees at the ordinary N+2 (rtl/core/lsu_l1.sv Sustained
+    // rates — the two record slots keep the record path out of a store's
+    // period), so the load is held back deliberately until its own allocate
+    // lands on the record's commit cycle. That is the cycle a pending write and a
+    // warming-up read actually contend, and it is what this case is about.
+    const uint64_t store_accept =
+        f.present_until_accepted([&] { f.stage_store(LINE_B, /*warp=*/0, 1); });
+    const uint64_t record_commit = store_accept + L1_CLIENT_GRANT_LATENCY_CYCLES +
+                                   PORT_BEATS + L1_STORE_RECORD_TRAIL_CYCLES + 1;
+    const uint64_t load_present = record_commit - L1_ACT_LATENCY_CYCLES;
+    // present_until_accepted stages on the cycle it finds the face free and
+    // the cache takes the command the cycle after (the registered command
+    // slot), so stop two cycles short of the intended accept.
+    while (f.tick_index + 2 < load_present) f.tick();
     const uint64_t load_accept =
         f.present_until_accepted([&] { f.stage_load(LINE_A, /*warp=*/0, 2); });
+    REQUIRE(load_accept == load_present);
     REQUIRE(f.stats.write_around_store_misses == 1);
     REQUIRE(f.stats.load_misses == 1);
 
@@ -518,7 +531,7 @@ TEST_CASE("L1 client face: a pending write does not overtake a warming-up read",
 TEST_CASE("L1 client face: every external read submission pays one warm-up cycle",
           "[cache][client_face][read_screen]") {
     FaceFixture f;
-    f.gather_file.claim(/*warp=*/0, /*dest_reg=*/1, 0, 0, 0);
+    f.gather_file.claim(/*warp=*/0, /*entry=*/0, /*dest_reg=*/1, 0, 0, 0);
     f.gather_file.commit();
 
     std::vector<uint64_t> allocate_ticks;
@@ -539,7 +552,7 @@ TEST_CASE("L1 client face: every external read submission pays one warm-up cycle
 
     (void)f.present_until_accepted([&] { f.stage_load(LINE_A, /*warp=*/0, 1); });
     observe();
-    f.gather_file.claim(/*warp=*/1, /*dest_reg=*/2, 0, 0, 0);
+    f.gather_file.claim(/*warp=*/1, /*entry=*/0, /*dest_reg=*/2, 0, 0, 0);
     for (uint32_t i = 0; i < 4; ++i) { f.tick(); observe(); }
     (void)f.present_until_accepted([&] { f.stage_load(LINE_B, /*warp=*/1, 2); });
     observe();
@@ -582,7 +595,7 @@ TEST_CASE("L1 client face: the store turnaround blocks a same-row reader and fre
         FaceFixture f;
         f.drain_writes = false;
         f.consume_gather = false;
-        f.gather_file.claim(/*warp=*/0, /*dest_reg=*/1, 0, 0, 0);
+        f.gather_file.claim(/*warp=*/0, /*entry=*/0, /*dest_reg=*/1, 0, 0, 0);
         (void)f.present_until_accepted([&] { f.stage_load(LINE_A, /*warp=*/0, 1); });
 
         // B is the cycle after the response becomes visible; the install is
@@ -653,7 +666,7 @@ TEST_CASE("L1 client face: an MSHR slot is reusable two cycles after its own dra
           "[cache][client_face][mshr]") {
     FaceFixture f(/*num_mshrs=*/1);
     f.consume_gather = false;
-    f.gather_file.claim(/*warp=*/0, /*dest_reg=*/1, 0, 0, 0);
+    f.gather_file.claim(/*warp=*/0, /*entry=*/0, /*dest_reg=*/1, 0, 0, 0);
 
     (void)f.present_until_accepted([&] { f.stage_load(LINE_A, /*warp=*/0, 1); });
     const uint64_t install_grant = f.run_until(
@@ -667,7 +680,7 @@ TEST_CASE("L1 client face: an MSHR slot is reusable two cycles after its own dra
     // A second miss to a different set has nowhere to go until the primary's
     // own drain releases the one slot. Present it every cycle, exactly as the
     // coalescer's producer-side retry does.
-    f.gather_file.claim(/*warp=*/1, /*dest_reg=*/2, 0, 0, 0);
+    f.gather_file.claim(/*warp=*/1, /*entry=*/0, /*dest_reg=*/2, 0, 0, 0);
     const uint64_t mshr_stalls_before = f.stats.mshr_stall_cycles;
     const uint64_t accept_b =
         f.present_until_accepted([&] { f.stage_load(LINE_B, /*warp=*/1, 2); });

@@ -35,6 +35,17 @@ struct ScoreboardBits {
     // this uint8_t -- the identical coupling outstanding_tensor has. Rides
     // the same single Reg<ScoreboardBits> double-buffer with no extra enroll.
     uint8_t outstanding_copy[MAX_WARPS] = {};
+    // Per-warp outstanding-LSU counter (spec sec 4.3, 5.2, 5.2.1): the number
+    // of GLOBAL memory ops this warp has issued to LDST whose entry has not
+    // yet completed. Incremented at issue by the scheduler; decremented by the
+    // two completion events the memory path publishes -- a load's gather
+    // writeback or x0 drop (sec 5.2.1), and the coalescing unit's entry-retire
+    // event (sec 5.2). Both are REGISTERED, so a warp becomes re-eligible the
+    // cycle AFTER its op completes. Shared-memory ops never count: they take
+    // the scratchpad FIFO and touch neither structure. Width is bounded by
+    // gather_entries, which the issue gate refuses at and SimConfig::validate()
+    // holds well inside a uint8_t.
+    uint8_t outstanding_lsu[MAX_WARPS] = {};
 };
 
 class Scoreboard : public RegisteredStage {
@@ -103,6 +114,27 @@ public:
         assert(bits_.next().outstanding_copy[warp] > 0 &&
                "decrement_outstanding_copy: counter underflow");
         --bits_.next_mut().outstanding_copy[warp];
+    }
+
+    // Outstanding-LSU counter — the third member of the same family (spec sec
+    // 4.3). current_* is read by the scheduler's per-warp memory issue gate;
+    // increment fires at the issue of a global load or store, and the two
+    // decrements arrive from the gather file (writeback or x0 drop) and the
+    // coalescing unit (entry retire). Both decrement sites run before
+    // Scoreboard::commit() in the tick sweep, so the counter the scheduler
+    // reads next cycle already carries them.
+    uint8_t current_outstanding_lsu(WarpId warp) const {
+        return bits_.current().outstanding_lsu[warp];
+    }
+
+    void increment_outstanding_lsu(WarpId warp) {
+        ++bits_.next_mut().outstanding_lsu[warp];
+    }
+
+    void decrement_outstanding_lsu(WarpId warp) {
+        assert(bits_.next().outstanding_lsu[warp] > 0 &&
+               "decrement_outstanding_lsu: counter underflow");
+        --bits_.next_mut().outstanding_lsu[warp];
     }
 
     // Flip double-buffered state.

@@ -136,10 +136,13 @@ struct PortFixture {
         return std::max(beats + L1_CLIENT_PORT_CADENCE_TRAIL_CYCLES,
                         L1_CLIENT_GRANT_LATENCY_CYCLES + 1);
     }
-    uint32_t store_cadence() const {
-        return std::max(beats + L1_CLIENT_STORE_CADENCE_TRAIL_CYCLES,
-                        L1_CLIENT_GRANT_LATENCY_CYCLES + 1);
-    }
+    // A store paces at the SAME N+2 as any other port-consuming command
+    // (rtl/core/lsu_l1.sv, THE SIX TIMELINES / Sustained rates: "one client
+    // command per 6 cycles when it consumes the port at the floor ... one
+    // STORE at that same 6"). The two write-through record slots sustain one
+    // record per ceil((N+5)/2) cycles, which is under N+2 at every N, so the
+    // record path does not set a store's period.
+    uint32_t store_cadence() const { return load_cadence(); }
 
     explicit PortFixture(uint32_t beat_lanes = NARROW_LANES,
                          uint32_t num_mshrs = NUM_MSHRS,
@@ -212,7 +215,7 @@ struct PortFixture {
     // consumed. Leaves the cache idle and the network free.
     void install_line(uint32_t line, uint32_t warp) {
         evaluate_phase();
-        gather_file.claim(warp, /*dest_reg=*/1, 0, 0, 0);
+        gather_file.claim(warp, /*entry=*/0, /*dest_reg=*/1, 0, 0, 0);
         stage_load(line, warp, FULL_MASK, make_values(0));
         commit_phase();
         for (uint32_t i = 0; i < 8 * MEM_LATENCY + 16 * WARP_SIZE; ++i) {
@@ -350,7 +353,7 @@ TEST_CASE("Cache line port: a hit extraction occupies the network for exactly B 
 
     // Present the first hit load and drive it to its accept.
     f.evaluate_phase();
-    f.gather_file.claim(/*warp_id=*/1, /*dest_reg=*/3, 0, 0, 0);
+    f.gather_file.claim(/*warp_id=*/1, /*entry=*/0, /*dest_reg=*/3, 0, 0, 0);
     f.commit_phase();
     REQUIRE(f.present([&] {
         f.stage_load(LINE_A, 1, FULL_MASK, make_values(1000));
@@ -363,7 +366,7 @@ TEST_CASE("Cache line port: a hit extraction occupies the network for exactly B 
     // Re-stage a second hit every cycle, as the coalescer's hold-and-retry
     // does. Nothing is charged before the grant, one beat is charged on each
     // of the grant's own BEATS cycles, and the face refuses throughout.
-    f.gather_file.claim(/*warp_id=*/2, /*dest_reg=*/4, 0, 0, 0);
+    f.gather_file.claim(/*warp_id=*/2, /*entry=*/0, /*dest_reg=*/4, 0, 0, 0);
     for (uint32_t step = 1; step < f.load_cadence(); ++step) {
         REQUIRE(f.cache.next_cmd_stall_reason() == CacheStallReason::PORT_BUSY);
         f.evaluate_phase();
@@ -406,14 +409,14 @@ TEST_CASE("Cache line port: a one-lane hit costs the same beats as a 32-lane hit
         f.install_line(LINE_A, /*warp=*/0);
 
         f.evaluate_phase();
-        f.gather_file.claim(/*warp_id=*/1, /*dest_reg=*/3, 0, 0, 0);
+        f.gather_file.claim(/*warp_id=*/1, /*entry=*/0, /*dest_reg=*/3, 0, 0, 0);
         f.commit_phase();
         REQUIRE(f.present([&] {
             f.stage_load(LINE_A, 1, mask, make_values(1000));
         }));
 
         REQUIRE(f.present([&] {
-            f.gather_file.claim(/*warp_id=*/2, /*dest_reg=*/4, 0, 0, 0);
+            f.gather_file.claim(/*warp_id=*/2, /*entry=*/0, /*dest_reg=*/4, 0, 0, 0);
             f.stage_load(LINE_A, 2, FULL_MASK, make_values(2000));
         }));
 
@@ -449,14 +452,14 @@ TEST_CASE("Cache line port: a one-lane secondary drain costs a full grant",
         // Primary load miss on line A (warp 0), then a same-line secondary
         // (warp 1) carrying `secondary_mask`.
         f.evaluate_phase();
-        f.gather_file.claim(0, 1, 0, 0, 0);
+        f.gather_file.claim(0, /*entry=*/0, 1, 0, 0, 0);
         f.commit_phase();
         REQUIRE(f.present([&] {
             f.stage_load(LINE_A, 0, FULL_MASK, make_values(10));
         }));
 
         REQUIRE(f.present([&] {
-            f.gather_file.claim(1, 2, 0, 0, 0);
+            f.gather_file.claim(1, /*entry=*/0, 2, 0, 0, 0);
             f.stage_load(LINE_A, 1, secondary_mask, make_values(20));
         }));
         f.settle_alloc();
@@ -579,7 +582,7 @@ TEST_CASE("Cache line port: gather slots land at the array's result, not at the 
         REQUIRE_FALSE(f.gather_file.current_has_result());
 
         f.evaluate_phase();
-        f.gather_file.claim(/*warp_id=*/1, /*dest_reg=*/3, 0, 0, 0);
+        f.gather_file.claim(/*warp_id=*/1, /*entry=*/0, /*dest_reg=*/3, 0, 0, 0);
         f.commit_phase();
         REQUIRE(f.present([&] {
             f.stage_load(LINE_A, 1, FULL_MASK, make_values(7000));
@@ -647,15 +650,17 @@ TEST_CASE("Cache line port: a store's write-buffer record lands at the compose t
     REQUIRE(f.stats.line_port_busy_cycles >= NARROW_BEATS);
 }
 
-// Write-buffer backpressure begins at the push, which is the final beat. While
-// a compose is in flight the buffer is still empty, so a following store is
-// held by the network and not by the buffer -- the attribution flips only once
-// the entry has actually landed. A push at the grant beat would attribute the
-// intervening cycles to WRITE_BUFFER_FULL instead.
-TEST_CASE("Cache line port: write-buffer backpressure starts at the record, not the grant",
+// The write path's backpressure is the RECORD LEDGER's, and it is tested where
+// the scatter is REQUESTED -- at its own grant -- not at the client face
+// (spec sec 5.3.2's RTL note; rtl/core/lsu_l1.sv THE ADMISSION GATE IS AN
+// OCCUPANCY). A store whose record has nowhere to go is therefore admitted at
+// the face and waits in place, so the committed buffer's depth alone never
+// refuses a command; what refuses the SCATTER is the ledger, and the cycles it
+// waits are charged to write_buffer_stall_cycles.
+TEST_CASE("Cache line port: the record ledger backpressures at the grant, not at the face",
           "[cache][line_port]") {
     PortFixture f(NARROW_LANES, NUM_MSHRS, /*wb_depth=*/1);
-    f.drain_writes = false;   // hold the entry so the buffer stays full
+    f.drain_writes = false;   // hold the entry so the transport queue stays full
     f.install_line(LINE_A, /*warp=*/0);
 
     f.evaluate_phase();
@@ -665,25 +670,27 @@ TEST_CASE("Cache line port: write-buffer backpressure starts at the record, not 
     }));
 
     // The record is still inside the compose tap's pipeline, so the committed
-    // buffer reads empty for the whole of it -- what keeps the depth bound
-    // honest meanwhile is the admission reservation, which is why a following
-    // store is refused before its predecessor's record has landed.
-    for (uint32_t step = 1; step < f.accept_to_record(); ++step) {
+    // buffer reads empty for the whole of it, and the face frees on the
+    // ordinary store cadence rather than waiting for the record: the second
+    // store is refused only for that cadence, by the one-command-in-flight
+    // face and not by the buffer's depth.
+    for (uint32_t step = 1; step < f.store_cadence(); ++step) {
         REQUIRE(f.cache.write_buffer_size() == 0);
         f.evaluate_phase();
         REQUIRE_FALSE(f.cache.next_cmd_ready());
         f.stage_store(LINE_A, /*warp=*/0);
         f.commit_phase();
     }
-    f.tick();
-    REQUIRE(f.cache.write_buffer_size() == 1);
-    REQUIRE(f.stats.write_buffer_stall_cycles > 0);
+    f.evaluate_phase();
+    REQUIRE(f.cache.next_cmd_ready());   // admitted at the face
+    f.commit_phase();
 
-    // With the entry held, every further store is refused for the buffer and
-    // for nothing else: the reservation plus the committed depth are what
-    // refuse, and the network is idle throughout.
+    // ... and then it waits at its GRANT, because the ledger's second term —
+    // room in the transport's write queue for the record when it arrives —
+    // never clears with the one entry held. Its predecessor's record lands
+    // normally; nothing else does, and the network is idle throughout.
     bool saw_wb_full = false;
-    for (uint32_t step = 0; step < 4 * WARP_SIZE && !saw_wb_full; ++step) {
+    for (uint32_t step = 0; step < 4 * WARP_SIZE; ++step) {
         f.evaluate_phase();
         if (f.cache.next_stall_reason() == CacheStallReason::WRITE_BUFFER_FULL) {
             saw_wb_full = true;
@@ -693,6 +700,7 @@ TEST_CASE("Cache line port: write-buffer backpressure starts at the record, not 
         f.commit_phase();
     }
     REQUIRE(saw_wb_full);
+    REQUIRE(f.stats.write_buffer_stall_cycles > 0);
     REQUIRE(f.cache.write_buffer_size() == 1);
 }
 
@@ -760,7 +768,7 @@ TEST_CASE("Cache line port: install, primary replay and secondary drain each pay
     // (spec sec 5.3) -- then a same-line store chains onto it as a secondary
     // rather than writing around.
     f.evaluate_phase();
-    f.gather_file.claim(/*warp=*/0, /*dest_reg=*/1, 0, 0, 0);
+    f.gather_file.claim(/*warp=*/0, /*entry=*/0, /*dest_reg=*/1, 0, 0, 0);
     f.commit_phase();
     REQUIRE(f.present([&] {
         f.stage_load(LINE_A, /*warp=*/0, FULL_MASK, make_values(10));
@@ -848,20 +856,20 @@ TEST_CASE("Cache line port: contended regrant goes FILL > secondary drain > cmd"
     // chain's drains own the network across the window line B's install
     // arbitrates in.
     f.evaluate_phase();
-    f.gather_file.claim(0, 1, 0, 0, 0);
+    f.gather_file.claim(0, /*entry=*/0, 1, 0, 0, 0);
     f.commit_phase();
     REQUIRE(f.present([&] {
         f.stage_load(LINE_A, 0, FULL_MASK, make_values(10));
     }));
     REQUIRE(f.present([&] {
-        f.gather_file.claim(1, 2, 0, 0, 0);
+        f.gather_file.claim(1, /*entry=*/0, 2, 0, 0, 0);
         f.stage_load(LINE_A, 1, FULL_MASK, make_values(20));
     }));
     // Primary miss on line B (warp 2). Its read is queued behind A's, so its
     // response -- and therefore its install's arbitration -- lands while A's
     // chain is draining.
     REQUIRE(f.present([&] {
-        f.gather_file.claim(2, 3, 0, 0, 0);
+        f.gather_file.claim(2, /*entry=*/0, 3, 0, 0, 0);
         f.stage_load(LINE_B, 2, FULL_MASK, make_values(30));
     }));
 
@@ -937,7 +945,7 @@ TEST_CASE("Cache line port: PORT_BUSY never masks a deeper stall reason",
         f.install_line(LINE_A, /*warp=*/0);
 
         f.evaluate_phase();
-        f.gather_file.claim(/*warp_id=*/1, /*dest_reg=*/3, 0, 0, 0);
+        f.gather_file.claim(/*warp_id=*/1, /*entry=*/0, /*dest_reg=*/3, 0, 0, 0);
         f.commit_phase();
         REQUIRE(f.present([&] {
             f.stage_load(LINE_A, 1, FULL_MASK, make_values(1000));
@@ -963,13 +971,13 @@ TEST_CASE("Cache line port: PORT_BUSY never masks a deeper stall reason",
         // holds until the whole chain -- primary replay first, then the
         // secondary -- has drained.
         f.evaluate_phase();
-        f.gather_file.claim(0, 1, 0, 0, 0);
+        f.gather_file.claim(0, /*entry=*/0, 1, 0, 0, 0);
         f.commit_phase();
         REQUIRE(f.present([&] {
             f.stage_load(LINE_A, 0, FULL_MASK, make_values(10));
         }));
         REQUIRE(f.present([&] {
-            f.gather_file.claim(1, 2, 0, 0, 0);
+            f.gather_file.claim(1, /*entry=*/0, 2, 0, 0, 0);
             f.stage_load(LINE_A, 1, FULL_MASK, make_values(20));
         }));
 
@@ -1048,9 +1056,14 @@ TEST_CASE("Coalescing: the residual commits on an accepted request's outcome, "
 
     REQUIRE_FALSE(residual_moved_off_outcome);
     REQUIRE(accept_cycles.size() == 2);
-    // One group per outcome plus the ELECT/MATCH pair and the registered edge.
+    // One group per outcome, and the successor stands at OUTCOME+1: its
+    // ELECT/MATCH pair ran in the SHADOW of the predecessor's attempt and the
+    // outcome edge only promotes it, so the intra-entry group cadence is the
+    // cache's own client recurrence (rtl/core/lsu_coalescer.sv, SCHEDULE /
+    // ELECTION PIPELINING, WITHIN ONE ENTRY: "six for granted attempts, five
+    // for alloc-only ones"). Both groups here are hits, so both are granted.
     REQUIRE(accept_cycles[1] - accept_cycles[0] ==
-            LSU_COAL_GRANTED_OUTCOME_CYCLES + LSU_COAL_ELECTION_CYCLES + 1);
+            NARROW_BEATS + L1_CLIENT_PORT_CADENCE_TRAIL_CYCLES);
     // Across the first group's whole attempt window the residual holds exactly
     // the un-serviced half — a unit that cleared it at the acceptance would
     // show it shrinking LSU_COAL_GRANTED_OUTCOME_CYCLES too early.
@@ -1090,7 +1103,7 @@ TEST_CASE("Cache line port: fills install in arrival order, one per FSM period",
     const uint32_t lines[3] = {LINE_A, LINE_B, LINE_C};
     for (uint32_t i = 0; i < 3; ++i) {
         f.evaluate_phase();
-        f.gather_file.claim(i, static_cast<uint8_t>(i + 1), 0, 0, 0);
+        f.gather_file.claim(i, /*entry=*/0, static_cast<uint8_t>(i + 1), 0, 0, 0);
         f.commit_phase();
         REQUIRE(f.present([&] {
             f.stage_load(lines[i], i, FULL_MASK, make_values(100 * (i + 1)));
@@ -1160,7 +1173,7 @@ TEST_CASE("Cache line port: a secondary chain drains in order, one entry per gra
     // Primary (warp 0) plus two secondaries (warps 1, 2) on line A.
     for (uint32_t i = 0; i < 3; ++i) {
         f.evaluate_phase();
-        f.gather_file.claim(i, static_cast<uint8_t>(i + 1), 0, 0, 0);
+        f.gather_file.claim(i, /*entry=*/0, static_cast<uint8_t>(i + 1), 0, 0, 0);
         f.commit_phase();
         REQUIRE(f.present([&] {
             f.stage_load(LINE_A, i, FULL_MASK, make_values(100 * (i + 1)));
@@ -1221,7 +1234,7 @@ TEST_CASE("Cache line port: one beat per operation makes the network non-exclusi
         f.install_line(LINE_C, /*warp=*/3);
 
         f.evaluate_phase();
-        f.gather_file.claim(0, 1, 0, 0, 0);
+        f.gather_file.claim(0, /*entry=*/0, 1, 0, 0, 0);
         f.commit_phase();
         REQUIRE(f.present([&] {
             f.stage_load(LINE_A, 0, FULL_MASK, make_values(500));
@@ -1230,7 +1243,7 @@ TEST_CASE("Cache line port: one beat per operation makes the network non-exclusi
         // the install: at four beats those hold the network across the store's
         // own bids, at one beat they cannot.
         REQUIRE(f.present([&] {
-            f.gather_file.claim(1, 2, 0, 0, 0);
+            f.gather_file.claim(1, /*entry=*/0, 2, 0, 0, 0);
             f.stage_load(LINE_A, 1, FULL_MASK, make_values(600));
         }));
 
@@ -1285,7 +1298,7 @@ TEST_CASE("Cache line port: one beat per operation never refuses for network occ
         if (step % 8 == 0) {
             f.stage_store(LINE_A, /*warp=*/0);
         } else if (step % 8 == 4 && !f.gather_file.buffer(2).busy) {
-            f.gather_file.claim(2, /*dest_reg=*/6, 0, 0, 0);
+            f.gather_file.claim(2, /*entry=*/0, /*dest_reg=*/6, 0, 0, 0);
             f.stage_load(LINE_B, 2, FULL_MASK, make_values(step));
         }
         f.commit_phase();
@@ -1313,7 +1326,7 @@ TEST_CASE("Cache line port: line_port_busy_cycles charges exactly B beats per op
     REQUIRE(f.stats.line_port_busy_cycles == idle_baseline);   // idle cycles are free
 
     f.evaluate_phase();
-    f.gather_file.claim(/*warp_id=*/1, /*dest_reg=*/3, 0, 0, 0);
+    f.gather_file.claim(/*warp_id=*/1, /*entry=*/0, /*dest_reg=*/3, 0, 0, 0);
     f.commit_phase();
     REQUIRE(f.present([&] {
         f.stage_load(LINE_A, 1, FULL_MASK, make_values(4242));
@@ -1494,9 +1507,10 @@ TEST_CASE("Cache line port: a banked command charges its packing floored at the 
     };
 
     // A store's accept-to-accept cadence is its own charged beats plus the
-    // client face's store trail, so the charge is what the spacing measures.
+    // client face's port trail — the same N+2 a load pays (lsu_l1.sv
+    // Sustained rates) — so the charge is what the spacing measures.
     auto store_cadence_for = [](uint32_t charged_beats) {
-        return charged_beats + L1_CLIENT_STORE_CADENCE_TRAIL_CYCLES;
+        return charged_beats + L1_CLIENT_PORT_CADENCE_TRAIL_CYCLES;
     };
     SECTION("a sub-floor packing charges the unconditional four beats") {
         const auto accepts = accept_gaps(/*cost=*/1, 64);
@@ -1537,14 +1551,14 @@ TEST_CASE("Cache line port: banked fills stay whole-line while secondary drains 
     // same-line secondary carrying a fragmented packing of 5, staged while
     // the primary is in flight.
     f.evaluate_phase();
-    f.gather_file.claim(0, 1, 0, 0, 0);
+    f.gather_file.claim(0, /*entry=*/0, 1, 0, 0, 0);
     f.commit_phase();
     REQUIRE(f.present([&] {
         f.stage_load(LINE_A, 0, 0x1u, make_values(10), /*port_beat_cost=*/1);
     }));
 
     REQUIRE(f.present([&] {
-        f.gather_file.claim(1, 2, 0, 0, 0);
+        f.gather_file.claim(1, /*entry=*/0, 2, 0, 0, 0);
         f.stage_load(LINE_A, 1, 0xFFFu, make_values(20), /*port_beat_cost=*/5);
     }));
     f.settle_alloc();
@@ -1786,7 +1800,7 @@ MixedPriorityRun run_mixed_priority(uint8_t head_drain_cost,
         static_cast<uint8_t>(NARROW_BEATS), head_drain_cost, tail_drain_cost};
     for (uint32_t i = 0; i < 3; ++i) {
         f.evaluate_phase();
-        f.gather_file.claim(i, static_cast<uint8_t>(i + 1), 0, 0, 0);
+        f.gather_file.claim(i, /*entry=*/0, static_cast<uint8_t>(i + 1), 0, 0, 0);
         f.commit_phase();
         REQUIRE(f.present([&] {
             f.stage_load(LINE_A, i, FULL_MASK, make_values(100 * (i + 1)), chain_costs[i]);
@@ -1824,7 +1838,7 @@ MixedPriorityRun run_mixed_priority(uint8_t head_drain_cost,
                 fill_primary_accept = run.log.size() + 1;
             } else {
                 if (!f.gather_file.buffer(3).busy) {
-                    f.gather_file.claim(3, /*dest_reg=*/4, 0, 0, 0);
+                    f.gather_file.claim(3, /*entry=*/0, /*dest_reg=*/4, 0, 0, 0);
                 }
                 f.stage_load(LINE_B, 3, FULL_MASK, make_values(900), fill_primary_cost);
             }

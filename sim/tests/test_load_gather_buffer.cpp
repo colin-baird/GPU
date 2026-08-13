@@ -30,7 +30,8 @@ void step(LoadGatherBufferFile& file) {
 // cycle the claim is applied still sees the buffer free.
 void apply_claim(LoadGatherBufferFile& file, uint32_t warp_id, uint8_t dest_reg,
                  uint32_t active_mask = FULL_MASK) {
-    file.claim(warp_id, dest_reg, /*pc=*/0, /*issue_cycle=*/0,
+    file.claim(warp_id, file.current_free_entry(warp_id).value_or(0), dest_reg,
+               /*pc=*/0, /*issue_cycle=*/0,
                /*raw_instruction=*/0, active_mask);
     file.commit();
     file.evaluate();
@@ -82,11 +83,11 @@ TEST_CASE("LoadGatherBuffer: coalesced write fills all 32 slots in one cycle",
     LoadGatherBufferFile file(NUM_WARPS, stats);
 
     apply_claim(file, 0, /*dest_reg=*/7);
-    REQUIRE(file.current_busy(0));
+    REQUIRE(file.buffer(0).busy);
     REQUIRE(file.buffer(0).filled_count == 0);
 
     auto values = make_values(42);
-    REQUIRE(file.try_write(0, FULL_MASK, values,
+    REQUIRE(file.try_write(0, /*entry=*/0, FULL_MASK, values,
                            LoadGatherBufferFile::GatherWriteSource::FILL));
 
     // The fill lands in next_buffers_; commit() flips it into the committed
@@ -114,12 +115,12 @@ TEST_CASE("LoadGatherBuffer: a completed load to x0 is dropped without a writeba
 
     // Claim a buffer for a load whose architectural destination is x0.
     apply_claim(file, 0, /*dest_reg=*/0);
-    REQUIRE(file.current_busy(0));  // the load is genuinely in flight
+    REQUIRE(file.buffer(0).busy);  // the load is genuinely in flight
 
     // The load executes in full — all 32 lanes assemble exactly as for any
     // other load (the memory access already happened to produce these values).
     auto values = make_values(42);
-    REQUIRE(file.try_write(0, FULL_MASK, values,
+    REQUIRE(file.try_write(0, /*entry=*/0, FULL_MASK, values,
                            LoadGatherBufferFile::GatherWriteSource::FILL));
 
     // The completion registers at this commit and is readable on the next
@@ -138,8 +139,8 @@ TEST_CASE("LoadGatherBuffer: a completed load to x0 is dropped without a writeba
     // The freed slot is immediately reclaimable by a subsequent (real) load,
     // which still retires a writeback normally.
     apply_claim(file, 0, /*dest_reg=*/5);
-    REQUIRE(file.current_busy(0));
-    REQUIRE(file.try_write(0, FULL_MASK, make_values(7),
+    REQUIRE(file.buffer(0).busy);
+    REQUIRE(file.try_write(0, /*entry=*/0, FULL_MASK, make_values(7),
                            LoadGatherBufferFile::GatherWriteSource::FILL));
     file.commit();
     settle_request(file);
@@ -158,7 +159,7 @@ TEST_CASE("LoadGatherBuffer: partial write populates only selected slots",
     const uint32_t mask = (1u << 0) | (1u << 4) | (1u << 7) | (1u << 12) |
                           (1u << 17) | (1u << 20) | (1u << 25) | (1u << 31);
     auto values = make_values(1000);
-    REQUIRE(file.try_write(0, mask, values,
+    REQUIRE(file.try_write(0, /*entry=*/0, mask, values,
                            LoadGatherBufferFile::GatherWriteSource::FILL));
 
     // commit() flips the partial fill into the committed buffer.
@@ -306,8 +307,12 @@ TEST_CASE("LoadGatherBuffer: gather_buffer_stall_cycles increments when warp is 
     ldst.set_addr_gen_fifo(&addr_gen_fifo);
     coal.set_addr_gen_fifo(&addr_gen_fifo);
 
-    // Mark warp 0's gather buffer busy without issuing a load.
-    apply_claim(gather_file, 0, 1);
+    // Exhaust warp 0's whole gather-entry SET without issuing a load: §5.2.1's
+    // structural hazard is "no free entry", so one busy buffer out of
+    // gather_entries does not stall anything.
+    for (uint32_t e = 0; e < gather_file.entries_per_warp(); ++e) {
+        apply_claim(gather_file, 0, static_cast<uint8_t>(1 + e));
+    }
     REQUIRE(gather_file.current_busy(0));
 
     std::array<uint32_t, WARP_SIZE> addrs;
@@ -343,7 +348,7 @@ TEST_CASE("LoadGatherBuffer: consume_result releases buffer and re-claim succeed
 
     apply_claim(file, 2, 11);
     auto values = make_values(1);
-    REQUIRE(file.try_write(2, FULL_MASK, values,
+    REQUIRE(file.try_write(2, /*entry=*/0, FULL_MASK, values,
                            LoadGatherBufferFile::GatherWriteSource::FILL));
     // Latch the completion, then walk the request pipeline.
     file.commit();
@@ -362,11 +367,11 @@ TEST_CASE("LoadGatherBuffer: consume_result releases buffer and re-claim succeed
     for (uint32_t i = 0; i < WARP_SIZE; ++i) {
         REQUIRE_FALSE(buf.slot_valid[i]);
     }
-    REQUIRE_FALSE(file.current_busy(2));
+    REQUIRE_FALSE(file.buffer(2).busy);
 
     // Re-claim must succeed (no assert, buffer clean).
     apply_claim(file, 2, 13);
-    REQUIRE(file.current_busy(2));
+    REQUIRE(file.buffer(2).busy);
 }
 
 TEST_CASE("LoadGatherBuffer: round-robin emission across two completed buffers",
@@ -385,10 +390,10 @@ TEST_CASE("LoadGatherBuffer: round-robin emission across two completed buffers",
     apply_claim(file, 3, 7);
     auto v1 = make_values(100);
     auto v3 = make_values(200);
-    REQUIRE(file.try_write(1, FULL_MASK, v1,
+    REQUIRE(file.try_write(1, /*entry=*/0, FULL_MASK, v1,
                            LoadGatherBufferFile::GatherWriteSource::FILL));
     file.commit();
-    REQUIRE(file.try_write(3, FULL_MASK, v3,
+    REQUIRE(file.try_write(3, /*entry=*/0, FULL_MASK, v3,
                            LoadGatherBufferFile::GatherWriteSource::FILL));
     file.commit();
 
@@ -418,10 +423,10 @@ TEST_CASE("LoadGatherBuffer: round-robin emission across two completed buffers",
     apply_claim(file, 2, 11);
     auto v0 = make_values(300);
     auto v2 = make_values(400);
-    REQUIRE(file.try_write(0, FULL_MASK, v0,
+    REQUIRE(file.try_write(0, /*entry=*/0, FULL_MASK, v0,
                            LoadGatherBufferFile::GatherWriteSource::FILL));
     file.commit();
-    REQUIRE(file.try_write(2, FULL_MASK, v2,
+    REQUIRE(file.try_write(2, /*entry=*/0, FULL_MASK, v2,
                            LoadGatherBufferFile::GatherWriteSource::FILL));
     file.commit();
 
@@ -450,11 +455,11 @@ TEST_CASE("LoadGatherBuffer: FILL wins port over same-cycle HIT", "[gather_buffe
     // writes), so the port is consumed by the FILL. A same-cycle HIT must
     // return false and bump the port-conflict counter.
     auto fill_vals = make_values(10);
-    REQUIRE(file.try_write(0, 0x1u, fill_vals,
+    REQUIRE(file.try_write(0, /*entry=*/0, 0x1u, fill_vals,
                            LoadGatherBufferFile::GatherWriteSource::FILL));
 
     auto hit_vals = make_values(999);
-    REQUIRE_FALSE(file.try_write(0, 0x2u, hit_vals,
+    REQUIRE_FALSE(file.try_write(0, /*entry=*/0, 0x2u, hit_vals,
                                  LoadGatherBufferFile::GatherWriteSource::HIT));
     REQUIRE(stats.gather_buffer_port_conflict_cycles == 1);
 
@@ -469,7 +474,7 @@ TEST_CASE("LoadGatherBuffer: FILL wins port over same-cycle HIT", "[gather_buffe
     REQUIRE(buf.filled_count == 1);
 
     // Next cycle the HIT should succeed.
-    REQUIRE(file.try_write(0, 0x2u, hit_vals,
+    REQUIRE(file.try_write(0, /*entry=*/0, 0x2u, hit_vals,
                            LoadGatherBufferFile::GatherWriteSource::HIT));
     // commit() to observe the HIT fill.
     file.commit();
@@ -502,14 +507,14 @@ TEST_CASE("LoadGatherBuffer: a load claimed under a partial mask retires at "
     // The claim latches expected_mask; its busy level is published by the
     // flip that follows evaluate().
     apply_claim(file, 0, /*dest_reg=*/9, /*active_mask=*/mask);
-    REQUIRE(file.current_busy(0));
+    REQUIRE(file.buffer(0).busy);
 
     auto values = make_values(500);
     // Write exactly the masked lanes -- exactly what the coalescer's
     // residual-mask-seeded drain (spec §5.2) would produce for a divergent
     // load: inactive lanes never generate a line request, so they never
     // reach try_write() at all.
-    REQUIRE(file.try_write(0, mask, values,
+    REQUIRE(file.try_write(0, /*entry=*/0, mask, values,
                            LoadGatherBufferFile::GatherWriteSource::FILL));
     file.commit();  // flips BOTH the claim's expected_mask and the fill into current
 
@@ -534,7 +539,7 @@ TEST_CASE("LoadGatherBuffer: a load claimed under a partial mask retires at "
     REQUIRE(wb.warp_id == 0);
     REQUIRE(wb.dest_reg == 9);
     file.commit();
-    REQUIRE_FALSE(file.current_busy(0)); // buffer released normally
+    REQUIRE_FALSE(file.buffer(0).busy); // buffer released normally
 }
 
 TEST_CASE("LoadGatherBuffer: a full-mask (uniform) load still requires all "
@@ -545,13 +550,13 @@ TEST_CASE("LoadGatherBuffer: a full-mask (uniform) load still requires all "
     // Default active_mask == 0xFFFFFFFFu (uniform / non-divergent caller) --
     // bit-identical to the pre-divergence WARP_SIZE check.
     apply_claim(file, 0, /*dest_reg=*/9);
-    REQUIRE(file.current_busy(0));
+    REQUIRE(file.buffer(0).busy);
 
     // Write the SAME 8-lane subset as the partial-mask test above.
     const uint32_t mask = (1u << 0) | (1u << 4) | (1u << 7) | (1u << 12) |
                           (1u << 17) | (1u << 20) | (1u << 25) | (1u << 31);
     auto values = make_values(500);
-    REQUIRE(file.try_write(0, mask, values,
+    REQUIRE(file.try_write(0, /*entry=*/0, mask, values,
                            LoadGatherBufferFile::GatherWriteSource::FILL));
     file.commit();  // flips both the claim's expected_mask and the fill into current
 
@@ -563,7 +568,7 @@ TEST_CASE("LoadGatherBuffer: a full-mask (uniform) load still requires all "
 
     // Fill the remaining 24 lanes; only now does completion fire.
     const uint32_t remaining = ~mask;
-    REQUIRE(file.try_write(0, remaining, values,
+    REQUIRE(file.try_write(0, /*entry=*/0, remaining, values,
                            LoadGatherBufferFile::GatherWriteSource::FILL));
     file.commit();
     REQUIRE(file.buffer(0).filled_count == WARP_SIZE);
@@ -587,29 +592,29 @@ TEST_CASE("LoadGatherBuffer: a claim's busy level publishes one cycle after it i
     Stats stats;
     LoadGatherBufferFile file(NUM_WARPS, stats);
 
-    REQUIRE_FALSE(file.current_busy(1));
-    file.claim(/*warp_id=*/1, /*dest_reg=*/5, /*pc=*/0, /*issue_cycle=*/0,
+    REQUIRE_FALSE(file.buffer(1).busy);
+    file.claim(/*warp_id=*/1, /*entry=*/0, /*dest_reg=*/5, /*pc=*/0, /*issue_cycle=*/0,
                /*raw_instruction=*/0);
     // The claim request itself is registered: staging it changes nothing a
     // reader can see.
-    REQUIRE_FALSE(file.current_busy(1));
+    REQUIRE_FALSE(file.buffer(1).busy);
     file.commit();
     // The request is committed; the buffer has still not been touched.
-    REQUIRE_FALSE(file.current_busy(1));
+    REQUIRE_FALSE(file.buffer(1).busy);
 
     file.evaluate();
     // The deferred claim has been applied — into the STAGED buffer. Nothing
     // outside the file may observe it yet.
-    REQUIRE_FALSE(file.current_busy(1));
+    REQUIRE_FALSE(file.buffer(1).busy);
     REQUIRE_FALSE(file.current_file_busy());
 
     file.commit();
-    REQUIRE(file.current_busy(1));
+    REQUIRE(file.buffer(1).busy);
     REQUIRE(file.current_file_busy());
     // The claim landed on the buffer it named and no other.
     REQUIRE(file.buffer(1).dest_reg == 5);
     for (uint32_t w = 0; w < NUM_WARPS; ++w) {
-        if (w != 1) REQUIRE_FALSE(file.current_busy(w));
+        if (w != 1) REQUIRE_FALSE(file.buffer(w).busy);
     }
 }
 
@@ -635,7 +640,7 @@ TEST_CASE("LoadGatherBuffer: an x0 drop leaves the round-robin pointer untouched
     // Complete the x0 buffer first and let its drop run, so the pointer has
     // every opportunity to move before a real candidate exists.
     auto v = make_values(100);
-    REQUIRE(file.try_write(1, FULL_MASK, v,
+    REQUIRE(file.try_write(1, /*entry=*/0, FULL_MASK, v,
                            LoadGatherBufferFile::GatherWriteSource::FILL));
     file.commit();
     step(file);
@@ -645,10 +650,10 @@ TEST_CASE("LoadGatherBuffer: an x0 drop leaves the round-robin pointer untouched
 
     // Now complete both real buffers. The port is single, so they land on
     // consecutive cycles.
-    REQUIRE(file.try_write(0, FULL_MASK, v,
+    REQUIRE(file.try_write(0, /*entry=*/0, FULL_MASK, v,
                            LoadGatherBufferFile::GatherWriteSource::FILL));
     file.commit();
-    REQUIRE(file.try_write(2, FULL_MASK, v,
+    REQUIRE(file.try_write(2, /*entry=*/0, FULL_MASK, v,
                            LoadGatherBufferFile::GatherWriteSource::FILL));
     file.commit();
 

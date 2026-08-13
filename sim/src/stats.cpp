@@ -80,6 +80,7 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
         out << "  Unit-busy stall:         " << unit_busy_total << "\n";
         out << "  Writeback-contention:    " << wb_contention_total << "\n";
         out << "  LDST FIFO-full stall:    " << scheduler_ldst_fifo_full_stall_cycles << "\n";
+        out << "  LSU-outstanding stall:   " << scheduler_lsu_outstanding_stall_cycles << "\n";
         out << "  Tensor FIFO-full stall:  " << tensor_fifo_full_stall_cycles << "\n";
         out << "  TWAIT stall:             " << twait_stall_cycles << "\n";
         out << "  Copy FIFO-full stall:    " << copy_fifo_full_stall_cycles << "\n";
@@ -215,6 +216,9 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     out << "Fill conflict retry cycles:" << fill_conflict_retry_cycles << "\n";
     out << "Write buffer port conflict cycles:" << write_buffer_port_conflict_cycles << "\n";
     out << "Write-around store misses: " << write_around_store_misses << "\n";
+    out << "Resident chained accesses: " << resident_chained_accesses << "\n";
+    out << "Record read hold cycles:   " << record_read_hold_cycles << "\n";
+    out << "Chain close retry cycles:  " << chain_close_retry_cycles << "\n";
     out << "Read screen hold cycles:   " << read_screen_hold_cycles << "\n";
     out << "Port order hold cycles:    " << external_read_order_hold_cycles << "\n";
     out << "Line port busy cycles:     " << line_port_busy_cycles << "\n";
@@ -406,6 +410,8 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
                         scheduler_writeback_contention_stall_cycles);
         out << "  \"scheduler_ldst_fifo_full_stall_cycles\": "
             << scheduler_ldst_fifo_full_stall_cycles << ",\n";
+        out << "  \"scheduler_lsu_outstanding_stall_cycles\": "
+            << scheduler_lsu_outstanding_stall_cycles << ",\n";
         out << "  \"tensor_fifo_full_stall_cycles\": "
             << tensor_fifo_full_stall_cycles << ",\n";
         out << "  \"twait_stall_cycles\": " << twait_stall_cycles << ",\n";
@@ -468,6 +474,9 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     out << "  \"fill_conflict_retry_cycles\": " << fill_conflict_retry_cycles << ",\n";
     out << "  \"write_buffer_port_conflict_cycles\": " << write_buffer_port_conflict_cycles << ",\n";
     out << "  \"write_around_store_misses\": " << write_around_store_misses << ",\n";
+    out << "  \"resident_chained_accesses\": " << resident_chained_accesses << ",\n";
+    out << "  \"record_read_hold_cycles\": " << record_read_hold_cycles << ",\n";
+    out << "  \"chain_close_retry_cycles\": " << chain_close_retry_cycles << ",\n";
     out << "  \"read_screen_hold_cycles\": " << read_screen_hold_cycles << ",\n";
     out << "  \"external_read_order_hold_cycles\": " << external_read_order_hold_cycles << ",\n";
     out << "  \"line_port_busy_cycles\": " << line_port_busy_cycles << ",\n";

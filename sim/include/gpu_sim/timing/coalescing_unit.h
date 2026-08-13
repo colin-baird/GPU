@@ -4,6 +4,7 @@
 #include "gpu_sim/timing/cache.h"
 #include "gpu_sim/timing/execution_unit.h"
 #include "gpu_sim/timing/load_gather_buffer.h"
+#include "gpu_sim/timing/scoreboard.h"
 #include "gpu_sim/stats.h"
 #include <array>
 #include <optional>
@@ -92,8 +93,13 @@ uint32_t l1_fixed_phase_beat_count(const std::array<uint32_t, WARP_SIZE>& addres
 //   X+BEATS+3        the line request stands at the cache's client face
 //
 // so a cold start or a lone entry stands its first request BEATS+3 cycles
-// after the head appears, and every later group of the same entry follows its
-// predecessor's outcome by the same ELECT/MATCH pair.
+// after the head appears. Every LATER group of the same entry stands at
+// OUTCOME+1 instead: its ELECT/MATCH pair ran in the SHADOW of the
+// predecessor's attempt — the residual it is elected from is settled from that
+// attempt's MATCH edge to its outcome — so the outcome edge only PROMOTES the
+// standing pair. The intra-entry group cadence is therefore the cache's own
+// client recurrence (six for a granted attempt, five for an allocate-only
+// one), not the election's eight.
 constexpr uint32_t LSU_COAL_START_DECISION_CYCLES = 1;
 constexpr uint32_t LSU_COAL_ELECTION_CYCLES = 2;
 
@@ -113,8 +119,9 @@ constexpr uint32_t LSU_COAL_ELECTION_CYCLES = 2;
 //              file allocates L1_ACT_LATENCY_CYCLES after the accept and the
 //              response is registered off the allocate — one cycle earlier.
 //
-// The residual advances on the outcome, so a retired request's successor
-// stands LSU_COAL_ELECTION_CYCLES + 1 cycles later still.
+// The residual advances on the outcome, and the successor the shadow election
+// already stood is presented on the next cycle, so a retired request's
+// successor stands exactly one cycle after its predecessor's outcome.
 constexpr uint32_t LSU_COAL_GRANTED_OUTCOME_CYCLES =
     L1_CLIENT_GRANT_LATENCY_CYCLES + 1;
 constexpr uint32_t LSU_COAL_ALLOC_OUTCOME_CYCLES = L1_ACT_LATENCY_CYCLES + 1;
@@ -146,6 +153,12 @@ struct CoalSlot {
     uint32_t residual = 0;
     // Unload beats still owed.
     uint32_t unload_left = 0;
+    // The gather entry this load claimed, chosen at the last unload beat as
+    // the lowest free entry of the warp's set and latched here for the whole
+    // entry (§5.2.1). It rides the claim and every one of this entry's line
+    // request tags, so a fill can never reach a row the claim did not arm. A
+    // store latches it and never uses it — it claims nothing.
+    uint32_t gather_entry = 0;
     // The elected group: the leader lane and the lanes aliasing its line.
     uint32_t leader_lane = 0;
     uint32_t lane_mask = 0;
@@ -204,15 +217,12 @@ public:
         return slots_.current()[index];
     }
     uint32_t current_senior_slot() const { return senior_sel_.current(); }
-    // True when any occupied slot holds this warp's entry. Read by the
-    // scheduler's experimental per-warp memory issue gate (GPU_SIM_ISSUE_BLOCK
-    // / GPU_SIM_COMBO).
-    bool current_holds_warp(uint32_t w) const {
-        for (const auto& s : slots_.current()) {
-            if (s.state != CoalSlotState::EMPTY && s.entry.warp_id == w) return true;
-        }
-        return false;
-    }
+
+    // Wires the per-warp outstanding-LSU counter §4.3's issue gate reads. This
+    // unit publishes the ENTRY-RETIRE event — the only completion a store
+    // entry has, and the only one a fully inactive load has either (§5.2).
+    // Null in unit fixtures => no event is published.
+    void set_scoreboard(Scoreboard* scoreboard) { scoreboard_ = scoreboard; }
 
     // Cross-stage addr-gen FIFO back-pointer. The FIFO is declared as a
     // direct member of TimingModel (a peer of CoalescingUnit and the
@@ -232,6 +242,9 @@ private:
     void elect_group(CoalSlot& slot) const;
     // Stage the slot's elected group on the cache's client face.
     void stage_command(const CoalSlot& slot);
+    // Publish §5.2's entry-retire event for an entry that will produce no
+    // gather writeback — every store, and a fully inactive load.
+    void retire_entry(const AddrGenFIFOEntry& entry);
     // The banked lane<->line would-cost counters, charged once per accepted
     // line request.
     void record_accepted_request(const CoalSlot& slot);
@@ -239,6 +252,7 @@ private:
     LdStUnit& ldst_;                     // back-pointer
     L1Cache& cache_;                     // back-pointer
     LoadGatherBufferFile& gather_file_;  // back-pointer
+    Scoreboard* scoreboard_ = nullptr;   // back-pointer
     uint32_t line_size_;                 // config
     Stats& stats_;                       // back-pointer
     bool l1_banked_line_port_;           // config
@@ -255,11 +269,6 @@ private:
     // next-state array from it, and commit_all() flips at the cycle boundary.
     // Public accessors read .current() so cross-module readers (tests, trace)
     // see committed state.
-    // Experimental variant (GPU_SIM_COMBO=1, default off = RTL-true): the
-    // retired successor's election runs in the shadow of the predecessor's
-    // attempt, so the next group presents at OUTCOME+1 and the client face's
-    // own cadence is the only intra-entry pacer.
-    bool combo_shadow_election_ = false;  // config
     Reg<std::array<CoalSlot, kCoalSlots>> slots_;
     // The seat: which slot owns the cache's client face. It hands over on the
     // senior's free and is re-pointed at an admitted slot whenever that slot

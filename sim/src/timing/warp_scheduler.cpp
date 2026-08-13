@@ -1,5 +1,4 @@
 #include "gpu_sim/timing/warp_scheduler.h"
-#include <cstdlib>
 
 #include "gpu_sim/timing/ldst_unit.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
@@ -80,10 +79,6 @@ WarpScheduler::WarpScheduler(uint32_t num_warps, WarpState* warps,
       num_multiply_lanes_(num_multiply_lanes),
       num_sfu_lanes_(num_sfu_lanes),
       tmemrd_hazard_fatal_(tmemrd_hazard_fatal) {
-    { const char* e = std::getenv("GPU_SIM_ISSUE_BLOCK");
-      const char* c = std::getenv("GPU_SIM_COMBO");
-      issue_block_same_warp_ = (e != nullptr && e[0] == '1') ||
-                               (c != nullptr && c[0] == '1'); }
     if (multiply_pipeline_stages_ == 0) {
         throw std::invalid_argument("multiply_pipeline_stages must be >= 1");
     }
@@ -430,19 +425,32 @@ void WarpScheduler::evaluate() {
                 diagnostics_.next_mut()[w] = SchedulerIssueOutcome::UNIT_BUSY_LDST;
                 continue;
             }
-            // (1b) Experimental per-warp memory issue gate (default off): a
-            // warp whose global-memory op would be refused at the coalescer's
-            // FIFO head may not issue it, so the successor waits in its own
-            // ibuffer instead of head-of-line blocking every other warp's
-            // entries behind the shared addr-FIFO head.
-            if (issue_block_same_warp_ && lsu_outstanding_probe_ &&
+            // (1b) Per-warp LSU-outstanding gate (spec sec 4.3). A warp may
+            // not issue a GLOBAL memory op while it already has
+            // gather_entries entries outstanding in the LSU: the gather file
+            // gives it exactly that many buffers (sec 5.2.1), so the
+            // (gather_entries+1)-th op has nowhere to land. Held HERE, the
+            // successor waits in its own instruction buffer and blocks only
+            // its own warp; held at the coalescer's FIFO head instead, it
+            // would wedge every other warp's entries queued behind it.
+            //
+            // This is event-driven scheduler-side accounting of the same shape
+            // as the FIFO-occupancy gate below: the counter is incremented at
+            // issue and decremented by two REGISTERED completion events -- a
+            // load's gather writeback or x0 drop (sec 5.2.1), and the
+            // coalescing unit's entry-retire event (sec 5.2), which is the
+            // only completion a store or a fully inactive load has. Because
+            // both clears are registered, a warp becomes re-eligible the cycle
+            // AFTER its op completes.
+            const bool issue_is_global =
                 decoded.type != InstructionType::SHARED_LOAD &&
-                decoded.type != InstructionType::SHARED_STORE &&
-                lsu_outstanding_probe_(w, decoded)) {
+                decoded.type != InstructionType::SHARED_STORE;
+            if (issue_is_global && gather_entries_ > 0 &&
+                scoreboard_ != nullptr &&
+                scoreboard_->current_outstanding_lsu(w) >= gather_entries_) {
                 stats_.warp_stall_unit_busy[w]++;
-                stats_.scheduler_unit_busy_stall_cycles[
-                    exec_unit_index(ExecUnit::LDST)]++;
-                diagnostics_.next_mut()[w] = SchedulerIssueOutcome::UNIT_BUSY_LDST;
+                stats_.scheduler_lsu_outstanding_stall_cycles++;
+                diagnostics_.next_mut()[w] = SchedulerIssueOutcome::LSU_OUTSTANDING;
                 continue;
             }
             // (2) FIFO-occupancy accounting: the in-transit population is the
@@ -814,6 +822,15 @@ void WarpScheduler::evaluate() {
             // Staged self-write — intra-stage producer pattern matching the
             // .next() read at the gate above.
             ldst_issued_total_.set_next(ldst_issued_total_.next() + 1);
+            // The per-warp LSU-outstanding counter (spec sec 4.3) counts only
+            // GLOBAL ops: a shared-memory op takes the scratchpad FIFO and
+            // reaches neither the coalescing unit nor the gather file, so it
+            // has no completion event to decrement against.
+            if (scoreboard_ != nullptr &&
+                d.type != InstructionType::SHARED_LOAD &&
+                d.type != InstructionType::SHARED_STORE) {
+                scoreboard_->increment_outstanding_lsu(selected_warp);
+            }
             if (ldst_iteration_latency_ > 0) {
                 unit_busy_.next_mut()[exec_unit_index(ExecUnit::LDST)] =
                     ldst_iteration_latency_;

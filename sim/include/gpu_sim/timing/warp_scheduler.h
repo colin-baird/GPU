@@ -10,7 +10,6 @@
 #include "gpu_sim/stats.h"
 #include <optional>
 #include <array>
-#include <functional>
 #include <vector>
 
 namespace gpu_sim {
@@ -49,6 +48,11 @@ enum class SchedulerIssueOutcome {
     UNIT_BUSY_DIVIDE,
     UNIT_BUSY_SFU,
     UNIT_BUSY_LDST,
+    // A GLOBAL memory op held at issue because its warp already has
+    // gather_entries entries outstanding in the LSU (spec sec 4.3). Distinct
+    // from UNIT_BUSY_LDST: the unit is not busy, the WARP's own memory
+    // parallelism budget is spent.
+    LSU_OUTSTANDING,
     UNIT_BUSY_TENSOR,
     UNIT_BUSY_COPY,
     AT_BARRIER,
@@ -121,14 +125,13 @@ public:
     // READY/STALL wire: a const read of the unit's committed state, stable
     // across the evaluate sweep.
     void set_divide_unit(DivideUnit* divide) { divide_unit_ = divide; }
-    // Experimental per-warp memory issue gate's probe (GPU_SIM_ISSUE_BLOCK=1
-    // or GPU_SIM_COMBO=1, default off): true when the warp's next global-
-    // memory op would be refused at the coalescer's FIFO head, so it is held
-    // at issue instead of wedging the head.
-    void set_lsu_outstanding_probe(
-        std::function<bool(uint32_t, const DecodedInstruction&)> probe) {
-        lsu_outstanding_probe_ = std::move(probe);
-    }
+    // Per-warp LSU-outstanding budget (spec sec 4.3): a global memory op is
+    // ineligible while its warp already has `entries` entries outstanding in
+    // the LSU. The bound is SimConfig::gather_entries, because the gather file
+    // is the structure that runs out (sec 5.2.1) -- so the gate is a warp's
+    // load-parallelism budget rather than a unit-busy signal. Left at zero in
+    // unit fixtures => the gate never fires.
+    void set_gather_entries(uint32_t entries) { gather_entries_ = entries; }
 
     // Wire the TensorUnit so the tensor-FIFO occupancy gate can read its
     // REGISTERED committed FIFO accessors (current_fifo_size /
@@ -295,8 +298,11 @@ private:
     // Wired via set_writeback_arbiter(). Null in unit tests => no writeback
     // stall ever (evaluate() never early-returns, commit() never gates).
     WritebackArbiter* wb_arbiter_ = nullptr;        // back-pointer
-    std::function<bool(uint32_t, const DecodedInstruction&)> lsu_outstanding_probe_;
-    bool issue_block_same_warp_ = false;  // config
+    // Per-warp LSU-outstanding budget (SimConfig::gather_entries, spec sec
+    // 4.3): a warp may not issue a global memory op while it already has this
+    // many entries outstanding in the LSU. Zero disables the gate; TimingModel
+    // always wires the configured value.
+    uint32_t gather_entries_ = 0;  // config
     // Wired via set_divide_unit(). Null in unit tests => the DIV busy term is
     // false (the travel-window countdown alone gates DIV issue).
     DivideUnit* divide_unit_ = nullptr;             // back-pointer

@@ -17,7 +17,9 @@ struct IdealLdstInFlight {
     uint64_t ready_cycle = 0;
     uint64_t issue_cycle = 0;
     uint32_t warp_id = 0;
-    uint8_t dest_reg = 0;
+    // The gather-buffer entry claimed for this op (§5.2.1), carried so the
+    // deposit names the same row the claim armed.
+    uint32_t gather_entry = 0;
     uint32_t active_mask = 0xFFFFFFFFu;
     bool is_load = false;
     std::array<uint32_t, WARP_SIZE> values{};
@@ -46,8 +48,9 @@ struct IdealLdstInFlight {
 // talks to the external-memory backend directly.
 //
 // Two constraints of the real machine deliberately survive:
-//   - one outstanding load per warp (the gather buffer's busy gate), which is
-//     what makes the number of resident warps the latency-hiding budget;
+//   - a warp's gather-entry set as its load-parallelism budget (the gather
+//     file's set-full gate), which is what makes the resident-warp count and
+//     gather_entries together the latency-hiding budget;
 //   - a single gather-buffer deposit port, so two results falling due on the
 //     same cycle serialize.
 // Both mean the achieved latency is a floor, not an identity; the achieved

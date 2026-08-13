@@ -65,6 +65,10 @@ enum class WarpRestReason : uint8_t {
     WAIT_UNIT_DIVIDE,
     WAIT_UNIT_SFU,
     WAIT_UNIT_LDST,
+    // Per-warp LSU-outstanding gate (spec sec 4.3, 5.2.1): the warp already
+    // has gather_entries global memory entries in flight, so its next one is
+    // held at issue rather than at the shared addr-FIFO head.
+    WAIT_LSU_OUTSTANDING,
     WAIT_TENSOR_FIFO_FULL,
     // Copy engine (spec sec 2.7, 4.3, 4.6.2): issue blocked by the
     // copy-FIFO occupancy gate, and the CPWAIT wait_group hold.

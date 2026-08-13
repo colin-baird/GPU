@@ -1,5 +1,4 @@
 #include "gpu_sim/timing/cache.h"
-#include <cstdlib>
 #include <algorithm>
 #include <cassert>
 
@@ -16,8 +15,6 @@ L1Cache::L1Cache(uint32_t cache_size, uint32_t line_size, uint32_t num_mshrs,
       write_buffer_depth_(write_buffer_depth),
       mem_if_(mem_if), gather_file_(gather_file), stats_(stats),
       line_port_beats_per_op_(WARP_SIZE / line_port_beat_lanes) {
-    { const char* e = std::getenv("GPU_SIM_COMBO");
-      if (e != nullptr && e[0] == '1') store_cadence_trail_c_ = 1; }
     // A warp's lanes must partition evenly into beats — the sequencer is a
     // fixed beat counter, not a residue-aware one. SimConfig::validate()
     // enforces this too. The countdown is a uint8_t, which WARP_SIZE beats
@@ -176,8 +173,8 @@ void L1Cache::apply_line_port_results() {
         }
         if (apply.direction == LinePortDirection::GATHER) {
             const bool applied = gather_file_.try_write(
-                apply.warp_id, apply.dest_reg, apply.lane_mask, apply.values,
-                apply.source);
+                apply.warp_id, apply.gather_entry, apply.lane_mask,
+                apply.values, apply.source);
             if (!applied) break;  // gather port lost this cycle; land next
             queue.pop_front();
             continue;
@@ -212,6 +209,7 @@ void L1Cache::retire_pending_release() {
     // becomes its tail and clears the pin at its own drain.
     if (rel.clear_pin && !chain_survives_release(rel.line_addr, rel.index)) {
         tags_.next_mut()[rel.set].pinned = false;
+        pin_cleared_line_.drive(static_cast<int64_t>(rel.line_addr));
     }
     pending_release_.next_mut().valid = false;
 }
@@ -252,20 +250,51 @@ void L1Cache::step_external_reads() {
                                 write_buffer_holds_line(queue.front().line_addr));
 }
 
-bool L1Cache::write_buffer_admits() const {
-    // Depth admission for a store, checked at the decision cycle and honored
-    // by the record the compose tap stages many cycles later. Every operation
-    // that will still enqueue counts against the depth: the pending compose
-    // taps, and a client act that has been accepted but not yet granted.
-    // With at most one enqueue per cycle and every enqueue reserved here, the
-    // record always finds room when it arrives.
-    size_t reserved = 0;
+uint32_t L1Cache::records_in_flight() const {
+    // §5.3.2's RECORD LEDGER, as an occupancy: every record reserved but not
+    // yet accepted by the transport. A record takes its slot at its scatter's
+    // GRANT, accumulates over the compose tap's run, and is handed to the
+    // transport at G+N+4 — so the slot is held for N+5 cycles counting the
+    // cycle of the hand-off itself, which is why a record staged this cycle
+    // still counts.
+    uint32_t reserved = 0;
     for (const auto& apply : pending_applies_.next()) {
         if (apply.push_write_through) ++reserved;
     }
-    const auto& act = client_act_.next();
-    if (act.valid && act.direction == LinePortDirection::SCATTER) ++reserved;
+    if (staged_write_line_.value() >= 0) ++reserved;
+    return reserved;
+}
+
+bool L1Cache::write_record_admits() const {
+    // Two terms, and both are §5.3.2's. The SLOT count is the cache-side gate:
+    // at L1_WRITE_RECORD_SLOTS occupied the scatter is not requested and
+    // WRITE_BUFFER_FULL is reported. The DEPTH term is how the transport's own
+    // backpressure reaches a store: a record cannot leave its slot while the
+    // write queue is full, so the slots fill and the gate above closes. With
+    // at most one enqueue per cycle and every enqueue reserved here, a record
+    // always finds room when it arrives.
+    const uint32_t reserved = records_in_flight();
+    if (reserved >= L1_WRITE_RECORD_SLOTS) return false;
     return write_buffer_.current_size() + reserved < write_buffer_depth_;
+}
+
+bool L1Cache::record_blinds_read(uint32_t line_addr) const {
+    // §5.4's READ HOLD. §5.3.2's read-ordering screen scans the write buffer,
+    // so it sees a record only from the cycle the cache stages it there. A
+    // record still INSIDE the cache — reserved by an accepted scatter, or
+    // accumulating over its compose tap's run — is invisible to it, and a
+    // same-line load miss allocating in that window would issue its external
+    // read past a write it must follow. The allocate waits instead, which is
+    // where the read is issued (§5.3.1). A record already staged is NOT
+    // covered here: the screen has taken over responsibility for it on the
+    // same cycle (write_buffer_holds_line includes the staged push), so the
+    // hold covers the blind window and not one cycle more.
+    for (const auto& apply : pending_applies_.next()) {
+        if (apply.push_write_through && apply.line_addr == line_addr) return true;
+    }
+    const auto& act = client_act_.next();
+    return act.valid && act.direction == LinePortDirection::SCATTER &&
+           act.line_addr == line_addr;
 }
 
 void L1Cache::accept_client_act(const ClientAct& act) {
@@ -275,16 +304,16 @@ void L1Cache::accept_client_act(const ClientAct& act) {
     client_act_.set_next(staged);
 }
 
-uint32_t L1Cache::client_post_grant_hold(uint32_t beats, bool is_store) const {
-    // Accept-to-accept cadence: N+2 for a port-consuming load, N+6 for a
-    // store. The act's own grant sits L1_CLIENT_GRANT_LATENCY_CYCLES past the
-    // accept and the face is still busy on the grant cycle itself, so what is
-    // left to hold is the cadence minus those five cycles. At the degenerate
-    // one-beat network the pipeline is already longer than the cadence, and
-    // the face frees the cycle after the grant.
-    const uint32_t cadence =
-        beats + (is_store ? store_cadence_trail_c_
-                          : L1_CLIENT_PORT_CADENCE_TRAIL_CYCLES);
+uint32_t L1Cache::client_post_grant_hold(uint32_t beats) const {
+    // Accept-to-accept cadence: N+2 for EVERY port-consuming command, store
+    // and load alike. The store's record path does not set its period: the two
+    // record slots sustain one record per ceil((N+5)/2) cycles, under N+2 at
+    // every N, so the face's cadence is the only term (§5.3.2's RTL note). The act's own grant sits L1_CLIENT_GRANT_LATENCY_CYCLES past
+    // the accept and the face is still busy on the grant cycle itself, so what
+    // is left to hold is the cadence minus those five cycles. At the
+    // degenerate one-beat network the pipeline is already longer than the
+    // cadence, and the face frees the cycle after the grant.
+    const uint32_t cadence = beats + L1_CLIENT_PORT_CADENCE_TRAIL_CYCLES;
     const uint32_t consumed = L1_CLIENT_GRANT_LATENCY_CYCLES + 1;
     return cadence > consumed ? cadence - consumed : 0u;
 }
@@ -349,6 +378,15 @@ void L1Cache::commit_miss_alloc() {
         stall_reason_.drive(CacheStallReason::MSHR_FULL);
         return;
     }
+    // §5.4's READ HOLD (record_blinds_read). The allocate is where a primary
+    // issues its external read, so it waits while a write-through record the
+    // §5.3.2 screen cannot yet see names this line. Progress is unconditional:
+    // records reach the transport with no dependence on the client face, so
+    // the hold always clears.
+    if (record_blinds_read(act.entry.cache_line_addr)) {
+        stats_.record_read_hold_cycles++;
+        return;
+    }
     // Nothing is committed before the registered disposition: a store that
     // allocated early could not be recalled, and a load that allocated early
     // would fetch a line the verdict might still bounce.
@@ -364,15 +402,21 @@ void L1Cache::commit_miss_alloc() {
     miss_ev.merged_secondary = act.merged_secondary;
 
     if (act.merged_secondary) {
-        // The tail the verdict latched. It cannot have drained inside the act's
-        // shadow: a verdict only takes the secondary fork while the line's tag
-        // is not installed, and a drain only runs on an installed, pinned line
-        // — so the chain this entry joins has not started draining. The guard
-        // is kept because the bit it protects is the one whose failure mode is
-        // an orphaned entry.
-        const auto& tail = mshrs_.current_at(act.tail_index);
-        if (tail.valid && tail.cache_line_addr == act.entry.cache_line_addr) {
-            mshrs_.next_at(act.tail_index).next_in_chain =
+        // THE CHAIN IS RE-READ HERE, NOT TRUSTED FROM THE VERDICT. A RESIDENT
+        // chaining access (§5.4, RESIDENCY IS NOT THE HIT CONDITION) has no
+        // install ahead of it to bounce it, so its chain CAN drain out from
+        // under a disposition already registered — the fall the RTL answers by
+        // bouncing the attempt and re-presenting it against a fresh verdict.
+        // The model reaches the same end state a cycle sooner: the entry
+        // simply stands as its own chain head on a line that is resident and
+        // still pinned (the pin survives, because chain_survives_release
+        // covers a registered-but-unallocated disposition and then this entry
+        // itself), so it drains in place instead of being linked behind a
+        // member that no longer exists.
+        const int tail_idx =
+            mshrs_.find_chain_tail(act.entry.cache_line_addr);
+        if (tail_idx >= 0) {
+            mshrs_.next_at(static_cast<uint32_t>(tail_idx)).next_in_chain =
                 static_cast<uint32_t>(mshr_idx);
         }
         if (act.entry.is_store) {
@@ -416,12 +460,23 @@ void L1Cache::grant_client_act() {
         stats_.line_port_wait_cmd_cycles++;
         return;
     }
+    // §5.3.2's record-slot admission, tested where the scatter is requested:
+    // at two records reserved-but-not-yet-accepted the scatter is not granted
+    // and the attempt waits in place, exactly as it does for the network or
+    // the MSHR file. This is the only condition under which the write path
+    // paces a store at all.
+    if (act.direction == LinePortDirection::SCATTER && !write_record_admits()) {
+        stats_.write_buffer_stall_cycles++;
+        stalled_.drive(true);
+        stall_reason_.drive(CacheStallReason::WRITE_BUFFER_FULL);
+        return;
+    }
     claim_line_port(act.direction, act.set, act.beats);
     LinePortApply apply;
     apply.direction = act.direction;
     if (act.direction == LinePortDirection::GATHER) {
         apply.warp_id = act.warp_id;
-        apply.dest_reg = act.dest_reg;
+        apply.gather_entry = act.gather_entry;
         apply.lane_mask = act.lane_mask;
         apply.values = act.values;
         apply.source = LoadGatherBufferFile::GatherWriteSource::HIT;
@@ -442,7 +497,7 @@ void L1Cache::grant_client_act() {
 bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
                            const std::array<uint32_t, WARP_SIZE>& results,
                            uint64_t issue_cycle, uint32_t pc, uint32_t raw_instruction,
-                           uint8_t port_beat_cost, uint8_t dest_reg) {
+                           uint8_t port_beat_cost, uint32_t gather_entry) {
     uint32_t set = get_set(addr);
     uint32_t tag = get_tag(addr);
     uint32_t line_addr = get_line_addr(addr);
@@ -459,6 +514,16 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
         return false;
     }
 
+    // A chain-closing pin clear is presented for this line this cycle: the
+    // committed tag and MSHR file both still show the departing state, so a
+    // verdict taken here would chain onto a tail that is already leaving and
+    // a pin already committed to drop. Refuse and let the producer
+    // re-present against the honest answer one cycle later.
+    if (pin_cleared_line_.value() == static_cast<int64_t>(get_line_addr(addr))) {
+        stats_.chain_close_retry_cycles++;
+        return false;
+    }
+
     // One command is in flight. The client face refuses while the previous
     // command's act is still bidding for the network or its cadence hold has
     // not expired (§5.3, *The command slot is held for the length of an
@@ -471,8 +536,21 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
         return false;
     }
 
+    // RESIDENCY IS NOT THE HIT CONDITION (§5.4 *Guaranteed*). The tag answers
+    // HIT from the cycle a fill's install completes, but the chain that
+    // install was fetched for keeps draining afterwards, one member per port
+    // period — so a resident access served on residency alone would jump the
+    // queue ahead of an older same-line secondary. The disposition is the
+    // conjunction of two answers: served DIRECTLY only when the line is
+    // resident AND no same-line chain still holds an un-drained member;
+    // anything else chains. A resident secondary is not a new flow — same
+    // allocate, same drain, same record path — and the pin already protects
+    // the line, because the chain it joins is the chain whose install made the
+    // line resident.
     const auto& tags = tags_.current();
-    if (tags[set].valid && tags[set].tag == tag) {
+    const bool resident = tags[set].valid && tags[set].tag == tag;
+    const int tail_idx = mshrs_.find_chain_tail(line_addr);
+    if (resident && tail_idx < 0) {
         // Cache hit. The disposition is registered and the array command rank
         // presents it to the lane<->line network four cycles from here; the
         // lanes reach the gather buffer a further N+3 cycles after that grant.
@@ -481,10 +559,10 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
         act.beats = resolve_port_beats(port_beat_cost);
         act.set = set;
         act.warp_id = warp_id;
-        act.dest_reg = dest_reg;
+        act.gather_entry = gather_entry;
         act.lane_mask = lane_mask;
         act.values = results;
-        act.post_grant_hold = client_post_grant_hold(act.beats, /*is_store=*/false);
+        act.post_grant_hold = client_post_grant_hold(act.beats);
         act.issue_cycle = issue_cycle;
         accept_client_act(act);
         stats_.cache_hits++;
@@ -492,9 +570,11 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
         return true;
     }
 
-    // Cache miss: check for line-pin stall before accepting the request. A
-    // pin stall means this request has not been accepted, so the miss/load-miss
-    // counters must not be incremented here.
+    // Line-pin stall, checked before accepting the request. A pin stall means
+    // this request has not been accepted, so the miss/load-miss counters must
+    // not be incremented here. A RESIDENT chaining access never reaches it:
+    // its own line is the pinned one, and it installs no tag, so it can evict
+    // nothing.
     if (tags[set].valid && tags[set].tag != tag && tags[set].pinned) {
         stats_.line_pin_stall_cycles++;
         stalled_.drive(true);
@@ -515,23 +595,24 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
         return false;
     }
 
-    // The same-line scan is taken here, with the verdict, and registered with
-    // it (spec §5.3, *The store-miss fork is taken at the verdict cycle*). It
-    // cannot go stale in the unsafe direction: a same-line allocation would
-    // need a second command in flight and only one ever is, so the answer can
-    // only fall from match to no-match, and it falls only when the chain
-    // drains — which happens strictly after the install that bounces the
-    // attempt.
-    const int tail_idx = mshrs_.find_chain_tail(line_addr);
-
-    stats_.cache_misses++;
-    stats_.load_misses++;
+    // Hit/miss is the TAG's answer and nothing else, so a resident access that
+    // chains counts as a hit here even though it is dispositioned as a
+    // secondary; resident_chained_accesses is what makes that population
+    // visible on its own.
+    if (resident) {
+        stats_.cache_hits++;
+        stats_.load_hits++;
+        stats_.resident_chained_accesses++;
+    } else {
+        stats_.cache_misses++;
+        stats_.load_misses++;
+    }
 
     MSHREntry entry;
     entry.cache_line_addr = line_addr;
     entry.is_store = false;
     entry.warp_id = warp_id;
-    entry.dest_reg = dest_reg;
+    entry.gather_entry = gather_entry;
     entry.pc = pc;
     entry.raw_instruction = raw_instruction;
     entry.issue_cycle = issue_cycle;
@@ -551,7 +632,6 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
     act.delay = L1_ACT_LATENCY_CYCLES;
     act.entry = entry;
     act.merged_secondary = (tail_idx >= 0);
-    act.tail_index = tail_idx >= 0 ? static_cast<uint32_t>(tail_idx) : 0u;
     miss_act_.set_next(act);
 
     // A command that only allocates never reaches the array rank, so the face
@@ -576,32 +656,38 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
         return false;
     }
 
+    // The chain-close hold, exactly as on the load path.
+    if (pin_cleared_line_.value() == static_cast<int64_t>(line_addr)) {
+        stats_.chain_close_retry_cycles++;
+        return false;
+    }
+
     if (client_face_busy()) {
         stats_.line_port_wait_cmd_cycles++;
         return false;
     }
 
+    // The store's disposition takes the same conjunction the load's does
+    // (RESIDENCY IS NOT THE HIT CONDITION, at process_load): a same-line chain
+    // sends the store down the secondary path whether or not the line is
+    // resident, because a store served in place over a live chain would reach
+    // memory ahead of an older secondary's record (§5.4).
     const auto& tags = tags_.current();
     const bool resident = tags[set].valid && tags[set].tag == tag;
-    const int tail_idx = resident ? -1 : mshrs_.find_chain_tail(line_addr);
+    const int tail_idx = mshrs_.find_chain_tail(line_addr);
 
     // Store hit and written-around store miss are the same act: a compose pass
     // over the lane<->line network whose tap becomes the write-through record.
     // The written-around form suppresses the array write, which the timing
     // model — carrying no line data — does not distinguish; what it shares
-    // with the hit is the charge, the admission gate and the retry path
-    // (spec §5.3 *Write miss*).
+    // with the hit is the charge and the retry path (spec §5.3 *Write miss*).
+    // The record-slot admission is not tested here: it is §5.3.2's gate at the
+    // scatter's own grant, where the attempt waits in place.
     //
-    // A miss that DOES find a same-line MSHR takes the secondary path below:
+    // A store that DOES find a same-line MSHR takes the secondary path below:
     // writing around an in-flight fill would let the fill install data read
     // from memory before this store, leaving the resident line stale.
-    if (resident || tail_idx < 0) {
-        if (!write_buffer_admits()) {
-            stats_.write_buffer_stall_cycles++;
-            stalled_.drive(true);
-            stall_reason_.drive(CacheStallReason::WRITE_BUFFER_FULL);
-            return false;
-        }
+    if (tail_idx < 0) {
         ClientAct act;
         act.direction = LinePortDirection::SCATTER;
         act.beats = resolve_port_beats(port_beat_cost);
@@ -610,7 +696,7 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
         act.warp_id = warp_id;
         act.is_store = true;
         act.issue_cycle = issue_cycle;
-        act.post_grant_hold = client_post_grant_hold(act.beats, /*is_store=*/true);
+        act.post_grant_hold = client_post_grant_hold(act.beats);
         accept_client_act(act);
         if (resident) {
             stats_.cache_hits++;
@@ -625,8 +711,9 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
         return true;
     }
 
-    // Store-miss secondary: pin check first. Non-acceptance path must not bump
-    // the miss counters.
+    // Store secondary: pin check first. Non-acceptance path must not bump the
+    // miss counters. A RESIDENT chaining store never reaches it, for the same
+    // reason a resident chaining load does not.
     if (tags[set].valid && tags[set].tag != tag && tags[set].pinned) {
         stats_.line_pin_stall_cycles++;
         stalled_.drive(true);
@@ -647,14 +734,20 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
         return false;
     }
 
-    stats_.cache_misses++;
-    stats_.store_misses++;
+    // Hit/miss is the TAG's answer, as on the load path.
+    if (resident) {
+        stats_.cache_hits++;
+        stats_.store_hits++;
+        stats_.resident_chained_accesses++;
+    } else {
+        stats_.cache_misses++;
+        stats_.store_misses++;
+    }
 
     MSHREntry entry;
     entry.cache_line_addr = line_addr;
     entry.is_store = true;
     entry.warp_id = warp_id;
-    entry.dest_reg = 0;
     entry.pc = pc;
     entry.raw_instruction = raw_instruction;
     entry.issue_cycle = issue_cycle;
@@ -672,7 +765,6 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
     act.delay = L1_ACT_LATENCY_CYCLES;
     act.entry = entry;
     act.merged_secondary = true;
-    act.tail_index = static_cast<uint32_t>(tail_idx);
     miss_act_.set_next(act);
 
     client_hold_left_.set_next(
@@ -863,7 +955,7 @@ void L1Cache::drain_chain_head() {
         const uint32_t beats = resolve_port_beats(cand.port_beat_cost);
         LinePortApply apply;
         if (cand.is_store) {
-            if (!write_buffer_admits()) {
+            if (!write_record_admits()) {
                 // Normal write-buffer backpressure; leave pinned, retry next
                 // cycle. No stall-counter bump.
                 return;
@@ -892,7 +984,7 @@ void L1Cache::drain_chain_head() {
             }
             apply.direction = LinePortDirection::GATHER;
             apply.warp_id = cand.warp_id;
-            apply.dest_reg = cand.dest_reg;
+            apply.gather_entry = cand.gather_entry;
             apply.lane_mask = cand.lane_mask;
             apply.values = cand.results;
             // Drains are tagged as FILL-source so a HIT-vs-drain collision
@@ -974,6 +1066,7 @@ void L1Cache::evaluate() {
     stall_reason_.reset();
     fill_installed_set_.reset();
     staged_write_line_.reset();
+    pin_cleared_line_.reset();
     read_holds_port_.reset();
     fill_taken_.reset();
     // Trace events: only the .valid flag matters when un-asserted. Seed the
@@ -1079,7 +1172,7 @@ void L1Cache::evaluate() {
         const auto& lc = load_cmd_.current();
         bool ok = process_load(lc.addr, lc.warp_id, lc.lane_mask, lc.results,
                                lc.issue_cycle, lc.pc, lc.raw_instruction,
-                               lc.port_beat_cost, lc.dest_reg);
+                               lc.port_beat_cost, lc.gather_entry);
         // No mid-cycle Q write — the PulseReg<LoadCommand> slot's seed-to-T{}
         // at the top of the next tick defaults the slot to invalid, so
         // coalescing must explicitly re-stage to keep the slot live.
@@ -1112,7 +1205,7 @@ void L1Cache::set_next_load_cmd(uint32_t addr, uint32_t warp_id, uint32_t lane_m
                                 const std::array<uint32_t, WARP_SIZE>& results,
                                 uint64_t issue_cycle, uint32_t pc,
                                 uint32_t raw_instruction, uint8_t port_beat_cost,
-                               uint8_t dest_reg) {
+                                uint32_t gather_entry) {
     // The slot is memoryless — cleared every evaluate. Coalescing may stage
     // every cycle (re-stage on hold) and overwriting an empty slot is
     // harmless. Asserting that the prior value was empty is unnecessary now.
@@ -1120,7 +1213,7 @@ void L1Cache::set_next_load_cmd(uint32_t addr, uint32_t warp_id, uint32_t lane_m
     lc.valid = true;
     lc.addr = addr;
     lc.warp_id = warp_id;
-    lc.dest_reg = dest_reg;
+    lc.gather_entry = gather_entry;
     lc.lane_mask = lane_mask;
     lc.results = results;
     lc.issue_cycle = issue_cycle;
@@ -1252,6 +1345,7 @@ void L1Cache::reset() {
     next_cmd_ready_.reset();
     fill_installed_set_.reset();
     staged_write_line_.reset();
+    pin_cleared_line_.reset();
     read_holds_port_.reset();
     fill_taken_.reset();
 }

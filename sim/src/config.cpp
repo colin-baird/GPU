@@ -174,6 +174,9 @@ void SimConfig::validate() const {
     if (addr_gen_fifo_depth < 1) {
         throw std::invalid_argument("addr_gen_fifo_depth must be >= 1");
     }
+    if (gather_entries < 1 || gather_entries > 255) {
+        throw std::invalid_argument("gather_entries must be in [1, 255]");
+    }
     if (ideal_ldst_interval_cycles < 1) {
         throw std::invalid_argument("ideal_ldst_interval_cycles must be >= 1");
     }
@@ -442,6 +445,7 @@ SimConfig SimConfig::from_json(const std::string& path) {
         else if (key == "num_sfu_lanes") config.num_sfu_lanes = num;
         else if (key == "num_ldst_units") config.num_ldst_units = num;
         else if (key == "addr_gen_fifo_depth") config.addr_gen_fifo_depth = num;
+        else if (key == "gather_entries") config.gather_entries = num;
         else if (key == "ideal_ldst_latency_cycles") config.ideal_ldst_latency_cycles = num;
         else if (key == "ideal_ldst_interval_cycles") config.ideal_ldst_interval_cycles = num;
         else if (key == "l1_cache_size_bytes") config.l1_cache_size_bytes = num;
@@ -545,6 +549,7 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
             {"num_sfu_lanes", &num_sfu_lanes},
             {"num_ldst_units", &num_ldst_units},
             {"addr_gen_fifo_depth", &addr_gen_fifo_depth},
+            {"gather_entries", &gather_entries},
             {"ideal_ldst_latency_cycles", &ideal_ldst_latency_cycles},
             {"ideal_ldst_interval_cycles", &ideal_ldst_interval_cycles},
             {"l1_cache_size_bytes", &l1_cache_size_bytes},

@@ -1,5 +1,4 @@
 #include "gpu_sim/timing/coalescing_unit.h"
-#include <cstdlib>
 #include <algorithm>
 #include <cassert>
 
@@ -15,8 +14,6 @@ CoalescingUnit::CoalescingUnit(LdStUnit& ldst, L1Cache& cache,
       l1_banked_line_port_(l1_banked_line_port), l1_bank_map_(l1_bank_map),
       l1_bank_packing_(l1_bank_packing),
       unload_beats_(ldst.current_addr_gen_beats()) {
-    { const char* e = std::getenv("GPU_SIM_COMBO");
-      combo_shadow_election_ = (e != nullptr && e[0] == '1'); }
     register_state(&slots_, &senior_sel_, &cmd_in_flight_);
 }
 
@@ -169,14 +166,29 @@ void CoalescingUnit::elect_group(CoalSlot& slot) const {
     }
 }
 
+void CoalescingUnit::retire_entry(const AddrGenFIFOEntry& entry) {
+    // §5.2's ENTRY-RETIRE event, the completion an entry has when it produces
+    // no gather writeback: every STORE (a store claims nothing and writes back
+    // nothing), and a fully inactive LOAD (§2.6 — no live lane, so no claim is
+    // ever armed and no writeback can retire it). §4.3's per-warp
+    // LSU-outstanding counter is the consumer; a load with live lanes is
+    // retired by its gather writeback instead.
+    if (scoreboard_ != nullptr) {
+        scoreboard_->decrement_outstanding_lsu(entry.warp_id);
+    }
+}
+
 void CoalescingUnit::stage_command(const CoalSlot& slot) {
     const auto& entry = slot.entry;
     const uint32_t leader_addr = entry.trace.mem_addresses[slot.leader_lane];
     if (entry.is_load) {
+        // The tag carries the claiming warp AND the entry it claimed — the
+        // cache echoes both on the gather writeback, which is what names the
+        // buffer row (§5.2's tag convention, §5.2.1).
         cache_.set_next_load_cmd(leader_addr, entry.warp_id, slot.lane_mask,
                                  entry.trace.results, entry.issue_cycle,
                                  entry.trace.pc, entry.trace.decoded.raw,
-                                 slot.port_beat_cost, entry.dest_reg);
+                                 slot.port_beat_cost, slot.gather_entry);
     } else {
         cache_.set_next_store_cmd(leader_addr / line_size_, entry.warp_id,
                                   entry.issue_cycle, entry.trace.pc,
@@ -262,16 +274,21 @@ void CoalescingUnit::evaluate() {
                "a cache outcome named an entry the senior slot is not holding");
         slots[sen].residual &= ~slots[sen].lane_mask;
         if (slots[sen].residual == 0) {
+            // The entry ends here. A STORE has no other completion, so this is
+            // where its entry-retire event is published (§5.2).
+            if (!slots[sen].entry.is_load) retire_entry(slots[sen].entry);
             slots[sen] = CoalSlot{};
             freeing[sen] = true;
-        } else if (combo_shadow_election_) {
-            // The next leader was pre-encoded during the attempt: the group
-            // stands elected on the outcome edge and presents next cycle,
-            // pacing intra-entry requests at the client face's own cadence.
+        } else {
+            // THE PROMOTE. The successor's ELECT/MATCH pair already ran in the
+            // shadow of this attempt — `residual & ~lane_mask` is settled from
+            // the MATCH edge through the outcome, so the pair cannot move
+            // under it however long the attempt runs — and the outcome edge
+            // only promotes it into the presentation registers. The group
+            // stands at OUTCOME+1, so the intra-entry cadence is the client
+            // face's own recurrence rather than the election's.
             elect_group(slots[sen]);
             slots[sen].state = CoalSlotState::READY;
-        } else {
-            slots[sen].state = CoalSlotState::ELECT;
         }
     }
 
@@ -309,7 +326,10 @@ void CoalescingUnit::evaluate() {
                 // A fully inactive entry -- a divergent op with no live lane --
                 // completes right here: no line request, no gather claim, the
                 // slot frees. §5.2's residual seed is what makes that fall out
-                // rather than needing a special case downstream.
+                // rather than needing a special case downstream. It is also
+                // the one load that never reaches a gather buffer, so its
+                // entry-retire event is published here alongside a store's.
+                retire_entry(entry);
                 slots[s] = CoalSlot{};
                 freeing[s] = true;
                 break;
@@ -325,11 +345,23 @@ void CoalescingUnit::evaluate() {
             stats_.unique_lines_histogram[unique_lines - 1]++;
             stats_.total_line_requests += unique_lines;
             if (entry.is_load) {
+                // THE ENTRY IS CHOSEN ONCE, HERE. The last unload beat is the
+                // one event that happens exactly once per entry, and at this
+                // edge the warp's busy slice is settled: the start gate's
+                // same-warp term means no claim of this warp's can be inside
+                // the gather file's one-cycle publication lag. The lowest free
+                // entry is latched per slot and rides both the claim and every
+                // line request's tag (§5.2, §5.2.1).
+                const std::optional<uint32_t> free_entry =
+                    gather_file_.current_free_entry(entry.warp_id);
+                assert(free_entry.has_value() &&
+                       "a load reached its claim with its gather entry set full");
+                slots[s].gather_entry = free_entry.value_or(0);
                 // An x0-destination load still claims: §5.2.1's drop rule
                 // executes at the gather file, on completion, not here.
-                gather_file_.claim(entry.warp_id, entry.dest_reg,
-                                   entry.trace.pc, entry.issue_cycle,
-                                   entry.trace.decoded.raw,
+                gather_file_.claim(entry.warp_id, slots[s].gather_entry,
+                                   entry.dest_reg, entry.trace.pc,
+                                   entry.issue_cycle, entry.trace.decoded.raw,
                                    entry.trace.active_mask);
             }
             slots[s].state = CoalSlotState::ELECT;
@@ -375,13 +407,11 @@ void CoalescingUnit::evaluate() {
             if (warp_at_start[s] == head.warp_id) warp_blocked = true;
         }
         // §5.2.1's structural hazard, tested on the FIFO's meta head BEFORE
-        // the entry is pulled -- a blocked load keeps occupying the FIFO.
+        // the entry is pulled -- a blocked load keeps occupying the FIFO. The
+        // hazard is "the warp's ENTRY SET is full", not one busy bit: a warp
+        // owns gather_entries buffers and only an exhausted set blocks a load.
         const bool gather_blocked =
-            head.is_load &&
-            (combo_shadow_election_
-                 ? gather_file_.current_claim_blocked(head.warp_id,
-                                                      head.dest_reg)
-                 : gather_file_.current_busy(head.warp_id));
+            head.is_load && gather_file_.current_busy(head.warp_id);
         if (gather_blocked) {
             stats_.gather_buffer_stall_cycles++;
         } else if (!warp_blocked) {

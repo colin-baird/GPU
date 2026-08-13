@@ -125,10 +125,17 @@ constexpr uint32_t L1_CLIENT_ALLOC_CADENCE_CYCLES = 5;
 // flight, and a bounce is still possible after the rank's load, so a second
 // cannot be admitted behind it.
 constexpr uint32_t L1_CLIENT_PORT_CADENCE_TRAIL_CYCLES = 2;
-// A store holds the client face four cycles longer than a load: the compose
-// tap's record path (G+N+4) plus the cycle that frees the write record, plus
-// the rank behind it.
-constexpr uint32_t L1_CLIENT_STORE_CADENCE_TRAIL_CYCLES = 6;
+// Write-through record slots (§5.3.2's RTL note). A record occupies a slot
+// from its scatter's grant to the cycle the transport accepts it — N+5 cycles,
+// longer than the client face's own acceptance cadence, so a single slot would
+// make that span the store's period. Two slots sustain one record per
+// ceil((N+5)/2) cycles, under the face's own rate at every N, so a store paces
+// at exactly the same N+2 as any other port-consuming command. The one place
+// the record path binds is a chain of STORE secondaries, which is drain-paced:
+// at the beat floor those drain one member per 5 cycles against the port's 4.
+// At two occupied slots a scatter is not granted and the cache reports
+// WRITE_BUFFER_FULL.
+constexpr uint32_t L1_WRITE_RECORD_SLOTS = 2;
 
 // A lane<->line operation that has been granted and is waiting out the data
 // array's pipeline before its architectural effect lands. `delay` counts the
@@ -137,9 +144,10 @@ constexpr uint32_t L1_CLIENT_STORE_CADENCE_TRAIL_CYCLES = 6;
 struct LinePortApply {
     uint32_t delay = 0;
     LinePortDirection direction = LinePortDirection::GATHER;
-    // GATHER payload: the target warp's gather buffer and the lane values.
+    // GATHER payload: the target gather buffer — the (warp, entry) pair the
+    // request's tag carried (§5.2.1) — and the lane values.
     uint32_t warp_id = 0;
-    uint8_t dest_reg = 0;
+    uint32_t gather_entry = 0;
     uint32_t lane_mask = 0;
     std::array<uint32_t, WARP_SIZE> values{};
     LoadGatherBufferFile::GatherWriteSource source =
@@ -162,7 +170,6 @@ struct LinePortApply {
 // one is ever in flight: the rank's load reads the producer's slot and a
 // bounce is still possible after it, so no second command is admitted behind.
 struct ClientAct {
-    uint8_t dest_reg = 0;
     bool valid = false;
     // Cycles still owed before the act may bid for the network.
     uint32_t delay = 0;
@@ -170,6 +177,8 @@ struct ClientAct {
     uint32_t beats = 0;
     uint32_t set = 0;
     uint32_t warp_id = 0;
+    // GATHER only: the gather-buffer entry the command's tag named.
+    uint32_t gather_entry = 0;
     uint32_t lane_mask = 0;
     std::array<uint32_t, WARP_SIZE> values{};
     uint32_t line_addr = 0;
@@ -198,9 +207,11 @@ struct PendingMissAlloc {
     bool valid = false;
     uint32_t delay = 0;
     MSHREntry entry{};
-    // The fork the verdict took, and the chain tail it latched with it.
+    // The fork the verdict took. The chain TAIL is not latched with it: a
+    // resident chaining access has no install ahead of it, so its chain can
+    // drain between the verdict and the allocate, and the link target is
+    // re-read from the live file there (see commit_miss_alloc).
     bool merged_secondary = false;
-    uint32_t tail_index = 0;
 };
 
 // What the cache did with an accepted attempt. Published on the RTL-true
@@ -282,7 +293,11 @@ struct LoadCommand {
     bool valid = false;
     uint32_t addr = 0;
     uint32_t warp_id = 0;
-    uint8_t dest_reg = 0;
+    // The gather-buffer entry the coalescing unit claimed for this load. It
+    // rides every one of the entry's line requests as the low half of §5.2's
+    // opaque tag; the cache never interprets it and echoes it on the gather
+    // writeback (§5.2.1).
+    uint32_t gather_entry = 0;
     uint32_t lane_mask = 0;
     std::array<uint32_t, WARP_SIZE> results{};
     uint64_t issue_cycle = 0;
@@ -331,7 +346,7 @@ public:
     bool process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
                       const std::array<uint32_t, WARP_SIZE>& results,
                       uint64_t issue_cycle, uint32_t pc, uint32_t raw_instruction,
-                      uint8_t port_beat_cost = 0, uint8_t dest_reg = 0);
+                      uint8_t port_beat_cost = 0, uint32_t gather_entry = 0);
     bool process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue_cycle,
                        uint32_t pc, uint32_t raw_instruction,
                        uint8_t port_beat_cost = 0);
@@ -347,7 +362,7 @@ public:
     void set_next_load_cmd(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
                            const std::array<uint32_t, WARP_SIZE>& results,
                            uint64_t issue_cycle, uint32_t pc, uint32_t raw_instruction,
-                           uint8_t port_beat_cost = 0, uint8_t dest_reg = 0);
+                           uint8_t port_beat_cost = 0, uint32_t gather_entry = 0);
     void set_next_store_cmd(uint32_t line_addr, uint32_t warp_id, uint64_t issue_cycle,
                             uint32_t pc, uint32_t raw_instruction,
                             uint8_t port_beat_cost = 0);
@@ -446,16 +461,23 @@ private:
     // invoking it, and must perform any tag install / MSHR free / pin clear
     // only on a true return.
     bool queue_write_through(uint32_t line_addr);
-    // Write-buffer depth admission for a store, reserving a slot for every
-    // enqueue already in flight (the pending compose taps and an accepted but
-    // ungranted client act), so the record always finds room when the tap
-    // stages it.
-    bool write_buffer_admits() const;
+    // Records reserved but not yet accepted by the transport: the compose taps
+    // still walking, plus one for a record staged into the write buffer THIS
+    // cycle (the slot is held through the cycle the transport takes it). This
+    // is §5.3.2's record ledger, and it is what a scatter's grant is admitted
+    // against.
+    uint32_t records_in_flight() const;
+    // The admission gate a SCATTER's grant is tested against: a free record
+    // slot (L1_WRITE_RECORD_SLOTS), and room in the transport's write queue
+    // for the record when it arrives. The second term is how transport
+    // backpressure reaches the store: a full queue keeps records in their
+    // slots, both slots fill, and the next scatter waits.
+    bool write_record_admits() const;
     // Latch an accepted command's disposition into the one act slot.
     void accept_client_act(const ClientAct& act);
     // Cycles the client face stays busy after this command's grant, from its
     // accept-to-accept cadence.
-    uint32_t client_post_grant_hold(uint32_t beats, bool is_store) const;
+    uint32_t client_post_grant_hold(uint32_t beats) const;
     // Bid the in-flight act for the network; it re-bids every cycle until its
     // resource is won.
     void grant_client_act();
@@ -471,6 +493,12 @@ private:
     // release would clear its pin — another valid entry, or a registered miss
     // disposition that has not allocated yet.
     bool chain_survives_release(uint32_t line_addr, uint32_t released) const;
+    // §5.4's read hold. True while a write-through record for `line_addr` is
+    // still INSIDE the cache — reserved, composing, or held in a record slot —
+    // and therefore invisible to §5.3.2's read-ordering screen, which scans
+    // the write buffer. An allocate (and with it the external read it issues)
+    // waits while this stands.
+    bool record_blinds_read(uint32_t line_addr) const;
     // Publish an accepted attempt's outcome on its own RTL-true cycle.
     void publish_outcome(CacheAttemptDisposition disposition, uint32_t warp_id,
                          bool is_store, uint64_t issue_cycle);
@@ -584,6 +612,15 @@ private:
     // entries, because the enqueue and the entry's appearance in the buffer
     // are one event architecturally (§5.3.2's RTL note).
     Wire<int64_t> staged_write_line_{-1};
+    // The line whose chain-closing pin clear is PRESENTED this cycle, or -1.
+    // A command for that line is refused and re-presented: the tag array and
+    // the MSHR file are both registered, so a verdict taken on this cycle
+    // would read a tail that is already departing and a pin already committed
+    // to drop, and would chain onto a chain that no longer exists. One cycle
+    // later both answers are honest. This is the model's form of the RTL's
+    // allocate hold over the same window (`rtl/core/lsu_l1.sv`, AN ALLOCATE IS
+    // HELD FOR THE CYCLE A CHAIN-CLOSING PIN CLEAR IS PRESENTED).
+    Wire<int64_t> pin_cleared_line_{-1};
     // COMBINATIONAL same-tick scratch: asserted by step_external_reads on a
     // cycle a read head owns the wrapper face — because it submitted, or
     // because its verdict has not been computed yet — and read the same tick
@@ -650,10 +687,6 @@ private:
     // REGISTERED act slot for the one client command in flight, and the
     // cadence hold that outlives its grant.
     Reg<ClientAct> client_act_;
-    // Store client-face hold trail. L1_CLIENT_STORE_CADENCE_TRAIL_CYCLES
-    // (RTL-true default); 1 under the experimental GPU_SIM_COMBO=1 variant
-    // (store recurrence 10 -> 5).
-    uint8_t store_cadence_trail_c_ = L1_CLIENT_STORE_CADENCE_TRAIL_CYCLES;  // config
     Reg<uint8_t> client_hold_left_;
     // REGISTERED release slot: the MSHR index a drain retired one cycle ago,
     // presented now.

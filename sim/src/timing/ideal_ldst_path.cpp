@@ -25,8 +25,8 @@ void IdealLdstPath::evaluate() {
             bool retired = true;
             if (head.is_load) {
                 retired = gather_file_.try_write(
-                    head.warp_id, head.dest_reg, head.active_mask, head.values,
-                    LoadGatherBufferFile::GatherWriteSource::FILL);
+                    head.warp_id, head.gather_entry, head.active_mask,
+                    head.values, LoadGatherBufferFile::GatherWriteSource::FILL);
             }
             if (retired) {
                 stats_.ideal_ldst_ops++;
@@ -43,13 +43,35 @@ void IdealLdstPath::evaluate() {
     if (ldst_.current_fifo_empty()) return;
     const AddrGenFIFOEntry& entry = ldst_.current_fifo_front();
 
-    // One outstanding load per warp, exactly as the real path: the gather
-    // buffer is the per-warp landing slot and a second load for the same warp
-    // waits for it. This is what makes resident-warp count the latency-hiding
-    // budget, so the sweep must keep it.
-    if (entry.is_load && gather_file_.current_busy(entry.warp_id)) {
-        stats_.gather_buffer_stall_cycles++;
-        return;
+    // The gather-entry set is the per-warp landing budget, exactly as on the
+    // real path: a load whose warp's set is full waits for one to free. This
+    // is what makes the resident-warp count (times gather_entries) the
+    // latency-hiding budget, so the sweep must keep it.
+    //
+    // The committed busy vector is a cycle behind a claim this box fired last
+    // cycle (§5.2.1's registered publication), and unlike the coalescing unit
+    // this box has no same-warp start term to cover that lag — so the entries
+    // its own in-flight loads hold are excluded alongside the busy ones. That
+    // makes the free-entry answer here both the gate and the choice.
+    uint32_t free_entry = gather_file_.entries_per_warp();
+    if (entry.is_load) {
+        uint32_t taken = 0;
+        for (const auto& op : in_flight_.next()) {
+            if (op.is_load && op.warp_id == entry.warp_id) {
+                taken |= 1u << op.gather_entry;
+            }
+        }
+        for (uint32_t e = 0; e < gather_file_.entries_per_warp(); ++e) {
+            if (((taken >> e) & 1u) == 0 &&
+                !gather_file_.buffer(entry.warp_id, e).busy) {
+                free_entry = e;
+                break;
+            }
+        }
+        if (free_entry == gather_file_.entries_per_warp()) {
+            stats_.gather_buffer_stall_cycles++;
+            return;
+        }
     }
 
     if (addr_gen_fifo_ != nullptr) {
@@ -69,14 +91,16 @@ void IdealLdstPath::evaluate() {
         std::max(cycle + 1, entry.issue_cycle + latency_cycles_);
     in_flight.issue_cycle = entry.issue_cycle;
     in_flight.warp_id = entry.warp_id;
-    in_flight.dest_reg = entry.dest_reg;
     in_flight.active_mask = entry.trace.active_mask;
     in_flight.is_load = entry.is_load;
     if (entry.is_load) {
         in_flight.values = entry.trace.results;
-        gather_file_.claim(entry.warp_id, entry.dest_reg, entry.trace.pc,
-                           entry.issue_cycle, entry.trace.decoded.raw,
-                           entry.trace.active_mask);
+        // The entry chosen by the gate above — the lowest one neither busy nor
+        // already held by one of this warp's in-flight loads.
+        in_flight.gather_entry = free_entry;
+        gather_file_.claim(entry.warp_id, in_flight.gather_entry,
+                           entry.dest_reg, entry.trace.pc, entry.issue_cycle,
+                           entry.trace.decoded.raw, entry.trace.active_mask);
     }
     in_flight_.next_mut().push_back(in_flight);
 }

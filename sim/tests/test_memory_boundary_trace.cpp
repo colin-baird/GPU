@@ -340,7 +340,7 @@ struct DirectedFixture {
     // pair moves it from the staged slot into the buffer so the claim has
     // taken effect by the time this returns.
     void claim(uint32_t warp_id) {
-        gather_file.claim(warp_id, /*dest_reg=*/1, /*pc=*/0, /*issue_cycle=*/0,
+        gather_file.claim(warp_id, /*entry=*/0, /*dest_reg=*/1, /*pc=*/0, /*issue_cycle=*/0,
                           /*raw_instruction=*/0);
         gather_file.commit();
         gather_file.evaluate();

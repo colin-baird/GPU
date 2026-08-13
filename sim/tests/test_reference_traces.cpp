@@ -563,15 +563,20 @@ TEST_CASE("RefTrace D1: load-use; dependent stalls until gather writeback", "[re
     CHECK(r.stats.external_memory_reads >= 1);
 }
 
-TEST_CASE("RefTrace C-hit-vs-miss: 2nd same-line load hits; one external read", "[reftrace][memory]") {
+TEST_CASE("RefTrace C-same-line: the 2nd same-line load chains; one external read",
+          "[reftrace][memory]") {
     PipeRun r(1);
     r.config.kernel_args[0] = 0;
-    // Two loads to the same line from one warp; the single gather buffer
-    // serializes them, and the 2nd hits the line the 1st installed.
+    // Two loads to the same line from one warp. The warp's gather-entry set
+    // (§5.2.1, gather_entries = 4) lets the second issue while the first's
+    // fill is still in flight, so it does NOT wait for the line to install:
+    // it misses, finds the in-flight fill, and chains as a SECONDARY that
+    // inherits the primary's fetch (§5.4). One external read serves both.
     r.run({LW(5, 1, 0), LW(7, 1, 0), ECALL()});
     CAPTURE(r.stats.load_hits, r.stats.load_misses, r.stats.external_memory_reads);
-    CHECK(r.stats.load_misses == 1);
-    CHECK(r.stats.load_hits == 1);
+    CHECK(r.stats.load_misses == 2);
+    CHECK(r.stats.load_hits == 0);
+    CHECK(r.stats.mshr_merged_loads == 1);
     CHECK(r.stats.external_memory_reads == 1);
     // Two fully-coalesced loads (each one line) → two single-line accesses and
     // two total line requests.

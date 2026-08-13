@@ -56,12 +56,26 @@ constexpr uint32_t UNLOAD_BEATS = (WARP_SIZE + AGU_LANES - 1) / AGU_LANES;   // 
 //   C + 5, the start decision rides that same edge, then BEATS unload beats,
 //   ELECT, MATCH and the registered command edge:
 //     5 + BEATS + LSU_COAL_ELECTION_CYCLES + 1 = 5 + 4 + 2 + 1 = 12.
+//
+//   WITHIN one entry: the retired request's successor was already elected in
+//   the SHADOW of the predecessor's attempt and the outcome edge only promotes
+//   it, so it stands at OUTCOME+1 and the group cadence is the cache's own
+//   client recurrence — not the election's. `rtl/core/lsu_coalescer.sv`,
+//   SCHEDULE / ELECTION PIPELINING, WITHIN ONE ENTRY: "The intra-entry group
+//   cadence is therefore the cache's own client recurrence — six for granted
+//   attempts, five for alloc-only ones — the same number the cross-entry
+//   cadence reaches, so a multi-group entry is face-paced rather than
+//   election-paced." Both groups below are hits, so both attempts are granted
+//   and the cadence is the six.
 constexpr uint32_t OUTCOME_SPAN = L1_CLIENT_GRANT_LATENCY_CYCLES + 1;      // 5
 constexpr uint32_t CROSS_WARP_CADENCE =
     PORT_BEATS + L1_CLIENT_PORT_CADENCE_TRAIL_CYCLES;                      // 6
+constexpr uint32_t INTRA_ENTRY_GRANTED_CADENCE = CROSS_WARP_CADENCE;       // 6
 constexpr uint32_t SAME_WARP_CADENCE =
     OUTCOME_SPAN + UNLOAD_BEATS + LSU_COAL_ELECTION_CYCLES + 1;            // 12
 static_assert(CROSS_WARP_CADENCE == 6, "cross-warp steady cadence is six");
+static_assert(INTRA_ENTRY_GRANTED_CADENCE == 6,
+              "a promoted group is face-paced at six, not election-paced at eight");
 static_assert(SAME_WARP_CADENCE == 12, "same-warp serialization is twelve");
 
 // A whole warp inside one 128-byte line, quarter-aligned so the §5.3 phased
@@ -253,7 +267,7 @@ TEST_CASE("Coalescer two-slot: distinct-warp single-group entries sustain a six-
 // Stores are used because they are the clean isolation: a same-warp LOAD is
 // held by §5.2.1's gather-buffer hazard as well, which is a different (and
 // much longer) stall, so it would mask the term under test. A store touches no
-// gather buffer, and its own client cadence of N+6 = 10 is shorter than the
+// gather buffer, and its own client cadence of N+2 = 6 is shorter than the
 // twelve, so what is measured is the slot serialization alone.
 TEST_CASE("Coalescer two-slot: same-warp entries serialize at twelve cycles",
           "[coalescing][two_slot]") {
@@ -312,7 +326,7 @@ TEST_CASE("Coalescer two-slot: a prepared junior never presents before the senio
     uint32_t accepts = 0;
     for (uint32_t i = 0; i < 96; ++i) {
         f.tick_recording();
-        if (junior_claim_tick == 0 && f.gather_file.current_busy(2)) {
+        if (junior_claim_tick == 0 && f.gather_file.buffer(2).busy) {
             junior_claim_tick = f.tick_index;
         }
         if (f.cache.next_cmd_ready()) {
@@ -331,10 +345,11 @@ TEST_CASE("Coalescer two-slot: a prepared junior never presents before the senio
     // The junior was fully prepared — its entry pulled, its buffer claimed —
     // while the senior still owed a line request.
     CHECK(junior_claim_tick < senior_second_accept);
-    // Within one entry a retired request's successor stands three cycles after
-    // the outcome: the residual commits on that edge, then ELECT, then MATCH.
-    CHECK(f.outcomes[1].tick - f.outcomes[0].tick ==
-          OUTCOME_SPAN + LSU_COAL_ELECTION_CYCLES + 1);
+    // Within one entry a retired request's successor stands ONE cycle after
+    // the outcome — its ELECT/MATCH pair ran in the shadow of the predecessor's
+    // attempt and the outcome edge only promotes it — so the group cadence is
+    // the client face's own six, not the election's eight.
+    CHECK(f.outcomes[1].tick - f.outcomes[0].tick == INTRA_ENTRY_GRANTED_CADENCE);
     // And the seat handed over on the senior's final retire, at the cross-warp
     // cadence rather than at a fresh cold start.
     CHECK(f.outcomes[2].tick - f.outcomes[1].tick == CROSS_WARP_CADENCE);
@@ -362,15 +377,17 @@ TEST_CASE("Coalescer two-slot: the gather claim and the command tag name differe
         const auto& outcome = f.cache.current_attempt_outcome();
         // The junior's buffer is claimed and the senior's command is the one
         // the cache just retired: two faces, two slots, one cycle.
-        if (f.gather_file.current_busy(2) && outcome.valid &&
+        if (f.gather_file.buffer(2).busy && outcome.valid &&
             outcome.warp_id == 1u) {
             saw_split = true;
         }
     }
     CHECK(saw_split);
     // Both buffers are live at once — the claim did not land on the senior.
-    CHECK(f.gather_file.current_busy(1));
-    CHECK(f.gather_file.current_busy(2));
+    // Read per (warp, entry): current_busy() is §5.2.1's SET-FULL hazard, and
+    // one claim into a four-entry set does not raise it.
+    CHECK(f.gather_file.buffer(1).busy);
+    CHECK(f.gather_file.buffer(2).busy);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -85,7 +85,9 @@ struct MergeFixture {
     // claim is REGISTERED. Drive commit + evaluate so the claim is visible
     // to subsequent operations in the same test step.
     void claim(uint32_t warp_id, uint8_t dest_reg = 1) {
-        gather_file.claim(warp_id, dest_reg, /*pc=*/0, /*issue_cycle=*/0,
+        gather_file.claim(warp_id,
+                          gather_file.current_free_entry(warp_id).value_or(0),
+                          dest_reg, /*pc=*/0, /*issue_cycle=*/0,
                           /*raw_instruction=*/0);
         gather_file.commit();
         gather_file.evaluate();
