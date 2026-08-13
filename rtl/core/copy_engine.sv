@@ -193,6 +193,16 @@
 // advance PLUS the load cycle, while the lookahead hold — which has no entry on
 // the read bus yet at load — stays on the advance alone.
 //
+// AND WHAT IS LEFT IS FAN-OUT, WHICH IS BANDED. With the depth gone, the
+// rank-1 select's own load count is what remains: `fmt_load` picks between the
+// two arms at every per-record input, and the fitter folds each 2:1 into that
+// record's adder LUT rather than building a shared mux, so ONE net reaches
+// LO_W x BANKS adder inputs. That is a routing family with almost no logic in
+// it, and the fix is a replicated driver rather than another cut: LOAD_REPL
+// bands, each with its own `keep`-held copy of the select and of the narrow
+// per-group values it steers. See LOAD_REPL for the band arithmetic; the knob
+// costs no flops and is invisible to every cycle of behaviour.
+//
 // THE RECURRENCES CARRY THEIR PREDICATES, NOT THEIR COUNTERS. Once the
 // readiness predicate is registered, its own D-input cone becomes the thing to
 // keep short, and that cone is nothing but comparisons of counters this unit
@@ -553,6 +563,7 @@ module copy_engine #(
     genvar gp;
     genvar gk;
     genvar gk2;
+    genvar gb;
     genvar gj;
     genvar gr;
     generate
@@ -1141,50 +1152,88 @@ module copy_engine #(
     logic [WORDS_W-1:0] stg_words;
     logic [SEL_W-1:0]   stg_rot;
 
-    assign stg_dstw  = fmt_load ? fr_dstw_q : fmt_dstw_q;
+    // LOAD_REPL: the source-select fan-out knob, `fifo_reg`'s EN_REPL applied
+    // to a datapath rather than an entry array, and PHYSICAL ONLY.
+    //
+    // The arithmetic that picks it. `fmt_load` selects between the two arms at
+    // every per-record input of rank 1, and the fitter folds each 2:1 into the
+    // record's own adder LUT rather than building a shared mux — so ONE net
+    // reaches LO_W x BANKS = 144 adder inputs plus the shaping terms, measured
+    // at fan-out 160. The family that produces is ~2.8 ns of pure INTERCONNECT
+    // with almost no logic depth in it: the shape a replicated driver fixes and
+    // a pipeline cut cannot. Four bands of four records cut it to ~40 loads
+    // each — the same step `smem_unit`'s queue took at EN_REPL 4, and the range
+    // the fitter routes locally. Sixteen bands, one per record, would reach ~10
+    // at four times the replica count, which a sub-nanosecond family does not
+    // ask for.
+    //
+    // COST IS ZERO FLOPS. The replicas are the DERIVED select, not the state
+    // behind it: `row_ready_q` and `fmt_active_q` keep one copy each and drive
+    // LOAD_REPL small cones instead of one wide one. `keep` is what stops
+    // synthesis common-subexpressioning the copies back into a single net.
+    // Every band is bit-for-bit the same logic on the same cycle, so the knob
+    // is invisible to the contract, to every TB and to the port trace.
+    localparam int unsigned LOAD_REPL = 4;
+    localparam int unsigned BAND_RECS = BANKS / LOAD_REPL;   // 4
+
+    (* keep = 1 *) logic [LOAD_REPL-1:0] fmt_load_x;
+
+    // Band 0 also serves the consumers that are not per-record — the register
+    // updates and `pend_last` — exactly as `fifo_reg`'s band 0 serves its
+    // occupancy counters, so at LOAD_REPL = 1 the netlist is one cone again.
+    assign stg_dstw  = fmt_load_x[0] ? fr_dstw_q : fmt_dstw_q;
     // One group on: what `fmt_dstw_q` takes, and what its verdicts are read off.
     assign fmt_dstw_d = stg_dstw
                       + (fr_tile_q ? {{(WADDR_W-9){1'b0}}, 9'd256}
                                    : {{(WADDR_W-5){1'b0}}, 5'd16});
-    assign stg_words = fmt_load ? fr_words_q : fmt_words_q;
-    assign stg_rot   = fmt_load ? fr_srcw_q[SEL_W-1:0] : fmt_rot_q;
+    assign stg_words = fmt_load_x[0] ? fr_words_q : fmt_words_q;
+    assign stg_rot   = fmt_load_x[0] ? fr_srcw_q[SEL_W-1:0] : fmt_rot_q;
 
     assign pend_last = (stg_words <= GROUP_WORDS);
 
-    // How many of the entering group's BANKS words are still inside the row.
-    logic [BANKS-1:0] word_mask;
-    always_comb begin
-        if (stg_words >= GROUP_WORDS) begin
-            word_mask = {BANKS{1'b1}};
-        end else begin
-            word_mask = (16'd1 << stg_words[SEL_W-1:0]) - 16'd1;
-        end
-    end
-
-    // ---- rank 1: the entering group's base, resolved once -------------------
+    // ---- rank 1: the entering group's base, resolved once PER BAND ----------
     // The wide base is read HERE and nowhere per-record: a low field the records
     // step, a UP_W-bit upper with its incremented twin, and the two zero tests
     // of the bits above the scratchpad that the out-of-range verdict needs.
-    logic [LO_W-1:0] pend_lo;
-    logic [UP_W-1:0] pend_up;
-    logic [UP_W-1:0] pend_up_p1;
-    logic            pend_up_ones;
-    logic            pend_hi_zero;
-    logic            pend_hi_ones;
+    // Each band resolves its own copy off its own select.
+    logic [LOAD_REPL*LO_W-1:0]    pend_lo_x;
+    logic [LOAD_REPL*UP_W-1:0]    pend_up_x;
+    logic [LOAD_REPL*UP_W-1:0]    pend_up_p1_x;
+    logic [LOAD_REPL-1:0]         pend_up_ones_x;
+    logic [LOAD_REPL-1:0]         pend_hi_zero_x;
+    logic [LOAD_REPL-1:0]         pend_hi_ones_x;
+    logic [LOAD_REPL*WORDS_W-1:0] pend_words_x;
 
-    assign pend_lo      = stg_dstw[LO_W-1:0];
-    assign pend_up      = stg_dstw[SM_WORD_W-1:LO_W];
-    assign pend_up_p1   = pend_up + {{(UP_W-1){1'b0}}, 1'b1};
-    assign pend_up_ones = &pend_up;
-    // THE HIGH-FIELD ZERO TESTS ARE REGISTERED PER ARM, NOT REDUCED HERE. Run
-    // on `stg_dstw` these are a 17-input reduction — two levels — sitting
-    // BEHIND the rank-1 source select, so the steering that picks the arm and
-    // the reduction that reads it stacked into one serial control-then-data
-    // chain. Both arms are registers whose next state is already computed, so
-    // each carries its own verdict and only a 1-BIT select survives here, which
-    // folds into the out-of-range LUT below.
-    assign pend_hi_zero = fmt_load ? fr_hi_zero_q : fmt_hi_zero_q;
-    assign pend_hi_ones = fmt_load ? fr_hi_ones_q : fmt_hi_ones_q;
+    generate
+    for (gb = 0; gb < LOAD_REPL; gb++) begin : g_band
+        // Only the scratchpad-indexing bits are banded: the high field never
+        // reaches a record, its whole contribution being the two registered
+        // verdicts below.
+        logic [SM_WORD_W-1:0] band_dstw;
+
+        assign fmt_load_x[gb] = fmt_load;
+        assign band_dstw      = fmt_load_x[gb] ? fr_dstw_q[SM_WORD_W-1:0]
+                                               : fmt_dstw_q[SM_WORD_W-1:0];
+
+        assign pend_lo_x[gb*LO_W +: LO_W]    = band_dstw[LO_W-1:0];
+        assign pend_up_x[gb*UP_W +: UP_W]    = band_dstw[SM_WORD_W-1:LO_W];
+        assign pend_up_p1_x[gb*UP_W +: UP_W] = band_dstw[SM_WORD_W-1:LO_W]
+                                             + {{(UP_W-1){1'b0}}, 1'b1};
+        assign pend_up_ones_x[gb]            = &band_dstw[SM_WORD_W-1:LO_W];
+        // THE HIGH-FIELD ZERO TESTS ARE REGISTERED PER ARM, NOT REDUCED HERE.
+        // Run on the selected base these are a 17-input reduction — two levels
+        // — sitting BEHIND the source select, so the steering that picks the arm
+        // and the reduction that reads it stacked into one serial
+        // control-then-data chain. Both arms are registers whose next state is
+        // already computed, so each carries its own verdict and only a 1-BIT
+        // select survives here, which folds into the out-of-range LUT below.
+        assign pend_hi_zero_x[gb] = fmt_load_x[gb] ? fr_hi_zero_q : fmt_hi_zero_q;
+        assign pend_hi_ones_x[gb] = fmt_load_x[gb] ? fr_hi_ones_q : fmt_hi_ones_q;
+
+        assign pend_words_x[gb*WORDS_W +: WORDS_W] =
+            fmt_load_x[gb] ? fr_words_q : fmt_words_q;
+    end
+    endgenerate
 
     // Per-word destination bank, row and validity. `k` is the word's index
     // INSIDE the group, so every offset is an elaboration constant and the
@@ -1204,25 +1253,30 @@ module copy_engine #(
         localparam int unsigned LIN_OFF  = K;
         localparam int unsigned TILE_OFF = ((K >> 2) << 6) + (K & 3);
 
-        logic [LO_W-1:0] off;
-        logic [LO_W:0]   lo_sum;
-        logic [LO_W-1:0] lo;
-        logic [UP_W-1:0] up;
-        logic            up_carry;
-        logic            oob;
-        logic            rec_valid;
+        // The band whose select copy this record's inputs come off.
+        localparam int unsigned BAND = K / BAND_RECS;
+
+        logic [LO_W-1:0]  off;
+        logic [LO_W:0]    lo_sum;
+        logic [LO_W-1:0]  lo;
+        logic [UP_W-1:0]  up;
+        logic             up_carry;
+        logic             oob;
+        logic             rec_valid;
+        logic             in_row;
         logic [SEL_W-1:0] rec_bank;
-        logic [2:0]      swz;
+        logic [2:0]       swz;
 
         // The descriptor's mode arrives from the front-row walker's snapshot,
         // never from the command FIFO's head: an equality over the head's mode
         // field, fanning out to every record's offset and swizzle mux, launched
         // the majority of this cone's worst paths when it was read live.
         assign off      = fr_tile_q ? TILE_OFF[LO_W-1:0] : LIN_OFF[LO_W-1:0];
-        assign lo_sum   = {1'b0, pend_lo} + {1'b0, off};
+        assign lo_sum   = {1'b0, pend_lo_x[BAND*LO_W +: LO_W]} + {1'b0, off};
         assign lo       = lo_sum[LO_W-1:0];
-        assign up       = lo_sum[LO_W] ? pend_up_p1 : pend_up;
-        assign up_carry = lo_sum[LO_W] && pend_up_ones;
+        assign up       = lo_sum[LO_W] ? pend_up_p1_x[BAND*UP_W +: UP_W]
+                                       : pend_up_x[BAND*UP_W +: UP_W];
+        assign up_carry = lo_sum[LO_W] && pend_up_ones_x[BAND];
 
         // Clamp-tolerant drop (spec §5.7): a destination outside the
         // scratchpad is silently dropped. Dropping it is MANDATORY, not
@@ -1230,7 +1284,7 @@ module copy_engine #(
         // an out-of-range address into a live row. The bits above the
         // scratchpad are the base's high field plus this record's carry, so
         // the verdict is one of two zero tests of that field.
-        assign oob      = up_carry ? !pend_hi_ones : !pend_hi_zero;
+        assign oob      = up_carry ? !pend_hi_ones_x[BAND] : !pend_hi_zero_x[BAND];
 
         // The §2.2 self-keyed intra-tile XOR row swizzle, on the WORD address:
         // the byte-address form d ^= (d >> 4) & 0x70 divided through by four,
@@ -1239,7 +1293,13 @@ module copy_engine #(
         assign swz = fr_tile_q ? lo[8:6] : 3'd0;
 
         assign rec_bank  = {lo[3] ^ swz[1], lo[2] ^ swz[0], lo[1:0]};
-        assign rec_valid = word_mask[gk] && !oob;
+        // Is this word still inside the row? The shared BANKS-wide shift-and-
+        // decrement decode is gone: word k is in the row exactly when the
+        // group's remaining word count exceeds k, and k is an elaboration
+        // constant, so each record's test is one compare off its own band.
+        assign in_row    = pend_words_x[BAND*WORDS_W +: WORDS_W]
+                           > K[WORDS_W-1:0];
+        assign rec_valid = in_row && !oob;
 
         assign st_row_d[gk*ROW_W +: ROW_W] = {up, lo[8:5], lo[4] ^ swz[2]};
 
