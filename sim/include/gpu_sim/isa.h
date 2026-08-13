@@ -296,6 +296,24 @@ inline uint32_t copy_tile_dest_addr(uint32_t dest_base, uint32_t row_bytes,
     return d ^ ((d >> 4) & 0x70u);
 }
 
+// Aligned cache lines one copy-descriptor ROW spans (spec sec 4.6.2):
+// ceil((offset_in_line + row_bytes) / line_size), where
+// offset_in_line = row_src mod line_size. An unaligned row start is what makes
+// an extent of one line's worth cost two reads.
+//
+// The SINGLE definition, for the same reason copy_tile_dest_addr() above is
+// one: the timing model's row walker sizes a row's covering reads with it, and
+// the issue-stage legality gate bounds a row against the line-buffer file with
+// it (spec sec 2.7.2, "a row fits the line-buffer file"), so the two cannot
+// disagree about what a row costs. Zero-length inputs span nothing -- an
+// illegal descriptor the gate rejects before any walker sees it.
+inline uint32_t copy_row_lines(uint32_t row_src, uint32_t row_bytes,
+                               uint32_t line_size_bytes) {
+    if (line_size_bytes == 0 || row_bytes == 0) return 0;
+    const uint32_t offset = row_src % line_size_bytes;
+    return (offset + row_bytes + line_size_bytes - 1u) / line_size_bytes;
+}
+
 // CSR addresses for GPU thread identity
 static constexpr uint16_t CSR_WARP_ID   = 0xC00;
 static constexpr uint16_t CSR_LANE_ID   = 0xC01;

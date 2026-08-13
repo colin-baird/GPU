@@ -9,10 +9,19 @@
 //     [G + r*S, G + r*S + L); the walker issues the covering aligned line
 //     reads, ceil((offset_in_line + L) / cache_line_size_bytes) of them.
 //   * Reads are pipelined ACROSS rows, bounded by copy_engine_max_inflight
-//     outstanding line reads (one line buffer each).
+//     RESIDENT line buffers -- one per issued line, held from the read's
+//     issue until the row it covers has been WRITTEN, not until its response
+//     returns.
 //   * A row becomes writable when ALL its covering lines have responded;
 //     rows are written IN ORDER, one conflict-free bank-row group per
 //     port-owned cycle (ceil(L / (4 * shared_mem_banks)) groups per row).
+//   * Getting a row TO that first group costs three cycles: readiness is a
+//     registered predicate over the row window, so it stands the cycle AFTER
+//     the response pop that completed the row, and the row formatter then
+//     primes for two cycles (the grant's own acquire cycle hides inside the
+//     priming). Every row pays it -- back-to-back ready rows inside one grant
+//     window included, where it reads as a two-cycle bubble between the last
+//     group of one row and the first of the next.
 //   * A descriptor completes when its LAST scratchpad write commits -- not
 //     when its last line returns. That is what makes CPWAIT a visibility
 //     gate rather than a memory-latency gate.
@@ -22,10 +31,13 @@
 //   * The unit is a canonical FROZEN unit: on a writeback-stall cycle no row
 //     advances and no completion fires.
 //
-// Driven at the unit level (CopyEngine + a FixedLatencyMemory, no
+// Driven at the unit level (CopyEngine + a FixedLatencyMemory, with no
 // SharedMemoryUnit wired, so the write-port grant always sees the ports
 // free) -- every cycle number below is therefore derivable in closed form.
-// The arbitration and end-to-end counterparts live in
+// The one exception is the line-buffer RESIDENCY case, which needs the write
+// port to be genuinely unavailable to separate residency from outstanding
+// reads; it runs on its own DeniedPortFixture (CopyEngine +
+// SharedMemoryUnit). The arbitration and end-to-end counterparts live in
 // test_copy_write_arbitration.cpp / test_copy_backpressure_wait.cpp /
 // test_copy_memory_path.cpp.
 
@@ -33,8 +45,10 @@
 #include "gpu_sim/isa.h"
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/copy_engine.h"
+#include "gpu_sim/timing/ldst_unit.h"
 #include "gpu_sim/timing/memory_interface.h"
 #include "gpu_sim/timing/scoreboard.h"
+#include "gpu_sim/timing/shared_memory_unit.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
 
 #include <algorithm>
@@ -51,6 +65,7 @@ constexpr uint32_t kNumMshrs = 4;      // response-id range base (spec sec 5.3.4
 constexpr uint32_t kLatency = 4;       // external_memory_latency_cycles
 constexpr uint32_t kInflight = 4;      // copy_engine_max_inflight
 constexpr uint32_t kFifoDepth = 8;     // copy_fifo_depth
+constexpr uint32_t kBramLatency = 1;   // scratchpad BRAM latency (spec sec 5.7)
 
 // One conflict-free bank-row write covers 4 bytes per bank (spec sec 4.6.2).
 constexpr uint32_t kWriteGroupBytes = kBanks * 4;  // 128
@@ -67,14 +82,23 @@ constexpr uint32_t kWriteGroupBytes = kBanks * 4;  // 128
 //                        immediately decrements it.
 //   cycle 2 + kLatency   cycles_remaining hits 0 -> the response is staged and
 //                        committed at end of that cycle.
-//   cycle 3 + kLatency   the engine pops the response; row 0 is complete, so
-//                        it REQUESTS the write-port grant (a REGISTERED
-//                        Reg<bool>: one cycle to acquire).
-//   cycle 4 + kLatency   grant committed -> the row's single write group
-//                        commits -> the descriptor completes.
+//   cycle 3 + kLatency   the engine pops the response; row 0's last line has
+//                        landed, so the REGISTERED readiness predicate is
+//                        evaluated true at the end of this cycle.
+//   cycle 4 + kLatency   readiness stands: the formatter loads row 0 and the
+//                        engine REQUESTS the write-port grant (a REGISTERED
+//                        Reg<bool>: one cycle to acquire, which the priming
+//                        below covers).
+//   cycle 5 + kLatency   the formatter's second priming cycle; the grant is
+//                        committed from here on.
+//   cycle 6 + kLatency   the row's first (here only) write group is
+//                        presented -> the descriptor completes.
 constexpr uint64_t kFirstIssueCycle = 2;
 constexpr uint64_t kFirstResponseCycle = kFirstIssueCycle + kLatency + 1;
-constexpr uint64_t kOneRowOneGroupCompletion = kFirstResponseCycle + 1;
+// Response pop -> +1 registered readiness -> +2 formatter priming.
+constexpr uint64_t kRowAcquireCycles = 3;
+constexpr uint64_t kOneRowOneGroupCompletion =
+    kFirstResponseCycle + kRowAcquireCycles;
 
 // One CopyEngine driven directly against a FixedLatencyMemory, plus an
 // optional writeback-stall source pair. One logical cycle per tick().
@@ -179,20 +203,95 @@ struct CopyFixture {
     }
 };
 
+// A SIMT store whose 32 lanes address `degree` distinct words on ONE bank:
+// under the fixed bank mapping that is not butterfly-routable, so the drain
+// costs kBramLatency + degree cycles of write-port ownership (spec sec 5.7).
+// At degree 32 that is a 33-cycle window in which the copy engine cannot be
+// granted the write ports.
+AddrGenFIFOEntry make_conflicting_store(uint32_t warp_id, uint32_t degree) {
+    AddrGenFIFOEntry e;
+    e.valid = true;
+    e.warp_id = warp_id;
+    e.dest_reg = 0;
+    e.issue_cycle = 0;
+    e.trace.warp_id = warp_id;
+    e.trace.pc = 0x100;
+    e.trace.is_shared_store = true;
+    e.trace.active_mask = 0xFFFFFFFFu;
+    e.trace.decoded.rd = 0;
+    e.trace.decoded.has_rd = false;
+    for (uint32_t i = 0; i < WARP_SIZE; ++i) {
+        e.trace.mem_addresses[i] =
+            static_cast<uint32_t>((i % degree) * kBanks * 4u);
+        e.trace.results[i] = 0xA000 + i;
+        e.trace.mem_size[i] = 4;
+    }
+    return e;
+}
+
+// CopyEngine + SharedMemoryUnit over a local cross-stage scratchpad RegFifo,
+// ticked in the production sweep order (copy_engine -> shared_mem_unit, the
+// backward write-port acquire wire's producer before its consumer). The only
+// thing this fixture adds over CopyFixture is a real occupant for the
+// scratchpad write ports; no writeback arbiter is wired, so the engine never
+// freezes and every cycle below is the engine's own.
+struct DeniedPortFixture {
+    Stats stats;
+    RegFifo<MemoryResponse> responses;
+    RegFifo<MemoryResponse> write_acks;
+    RegFifo<AddrGenFIFOEntry> smem_fifo;
+    FixedLatencyMemory mem;
+    SharedMemoryUnit smem;
+    CopyEngine engine;
+    uint64_t cycle = 0;
+
+    DeniedPortFixture()
+        : mem(kLatency, stats),
+          smem(kBanks, kBramLatency, stats),
+          engine(kFifoDepth, kInflight, kNumMshrs, kLine, kBanks, stats) {
+        mem.set_response_queues(&responses, &write_acks);
+        smem.set_shared_mem_fifo(&smem_fifo);
+        smem.set_copy_engine(&engine);
+        engine.set_memory_interface(&mem);
+        engine.set_shared_memory_unit(&smem);
+    }
+
+    void push_smem(const AddrGenFIFOEntry& e) { smem_fifo.stage_push(e); }
+
+    void tick(const DispatchInput* accept_input = nullptr) {
+        engine.seed_next();
+        smem.seed_next();
+        mem.evaluate_fabric();
+        if (accept_input != nullptr) engine.accept(*accept_input, cycle);
+        engine.evaluate();
+        smem.evaluate();
+        engine.commit();
+        smem.commit();
+        mem.commit();
+        // The ungated cross-stage FIFO commit pass.
+        smem_fifo.commit();
+        responses.commit();
+        write_acks.commit();
+        ++cycle;
+    }
+};
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
 // Claim: a one-row, one-line, one-write-group descriptor completes exactly
-// kLatency + 4 cycles after accept, and completion means "the scratchpad
+// kLatency + 6 cycles after accept, and completion means "the scratchpad
 // write committed", not "the line returned" (spec sec 4.6.2 Completion).
 //
-// The falsifier is the +1 between the response and the completion: a model
+// The falsifier is the gap between the response and the completion: a model
 // that retired the descriptor when its last DRAM response arrived would
-// complete at kFirstResponseCycle, one cycle early -- and CPWAIT would then
-// release before the data was in the scratchpad.
+// complete at kFirstResponseCycle, three cycles early -- and CPWAIT would then
+// release before the data was in the scratchpad. The gap's own three cycles
+// are the acquire path of spec sec 4.6.2's write cadence (registered
+// readiness, then two priming cycles).
 // ---------------------------------------------------------------------------
-TEST_CASE("CopyEngine: a single-row descriptor completes one cycle after its "
-          "row write, not when its line returns",
+TEST_CASE("CopyEngine: a single-row descriptor completes on its row write, "
+          "three cycles after its line returns",
           "[copy][engine]") {
     CopyFixture f;
     const DispatchInput d =
@@ -200,7 +299,7 @@ TEST_CASE("CopyEngine: a single-row descriptor completes one cycle after its "
     const auto completions = f.run_until_completions({d}, 1);
     REQUIRE(completions.size() == 1);
     CHECK(completions[0] == kOneRowOneGroupCompletion);
-    CHECK(kOneRowOneGroupCompletion == kLatency + 4);
+    CHECK(kOneRowOneGroupCompletion == kLatency + 6);
 
     CHECK(f.stats.copy_line_reads == 1);
     CHECK(f.stats.copy_rows_written == 1);
@@ -270,8 +369,8 @@ TEST_CASE("CopyEngine: a row costs one port-owned cycle per bank-row group",
     // A single row whose lines all return before the first write can start,
     // so the completion cycle isolates the write-group count. With L bytes
     // the row needs ceil(L/128) line reads issued one per cycle from cycle 2,
-    // the last returning at (2 + lines - 1) + kLatency + 1, then one acquire
-    // cycle, then `groups` write cycles.
+    // the last returning at (2 + lines - 1) + kLatency + 1, then the
+    // kRowAcquireCycles acquire path, then one cycle per REMAINING group.
     struct Case { uint32_t row_bytes; uint32_t lines; uint32_t groups; };
     const Case cases[] = {
         {kWriteGroupBytes,     1, 1},
@@ -288,22 +387,28 @@ TEST_CASE("CopyEngine: a row costs one port-owned cycle per bank-row group",
         const uint64_t last_response =
             kFirstIssueCycle + (c.lines - 1) + kLatency + 1;
         CHECK(f.stats.copy_line_reads == c.lines);
-        CHECK(completions[0] == last_response + c.groups);
+        CHECK(completions[0] ==
+              last_response + kRowAcquireCycles + (c.groups - 1));
         CHECK(f.stats.copy_rows_written == 1);
     }
 }
 
 // ---------------------------------------------------------------------------
-// Claim: outstanding line reads never exceed copy_engine_max_inflight (spec
-// sec 4.6.2) -- each holds a line buffer, and the id range
-// [num_mshrs, num_mshrs + max_inflight) is exactly that wide. A walker that
-// ignored the budget would run the whole descriptor's reads ahead and index
-// outside its slot file.
+// Claim: RESIDENT line buffers never exceed copy_engine_max_inflight (spec
+// sec 4.6.2, Line buffers). A buffer is claimed when its line read issues and
+// released when the ROW it covers has been WRITTEN -- not when its response
+// returns -- so current_inflight_lines() is a residency count and the budget
+// bounds resident lines, not outstanding reads. The response-id range
+// [num_mshrs, num_mshrs + max_inflight) is exactly that wide, so a walker that
+// ignored the budget would index outside its own slot file.
 //
 // The bound must also be TIGHT: the peak reaches the configured value, so
 // this is a real constraint rather than a vacuous one.
+//
+// Here the two readings coincide -- a freely granted write port retires rows
+// as fast as their lines land. The case below pulls them apart.
 // ---------------------------------------------------------------------------
-TEST_CASE("CopyEngine: in-flight line reads are capped by "
+TEST_CASE("CopyEngine: resident line buffers are capped by "
           "copy_engine_max_inflight",
           "[copy][engine]") {
     for (uint32_t inflight : {1u, 2u, 4u, 8u}) {
@@ -327,7 +432,102 @@ TEST_CASE("CopyEngine: in-flight line reads are capped by "
         CHECK(f.stats.copy_descriptors_completed == 1);
         CHECK(f.stats.copy_line_reads == 16);
         CHECK(peak == inflight);
+        // Fully released only the row-write path can achieve: every buffer is
+        // free and no row is left half-written.
+        CHECK(f.engine.current_inflight_lines() == 0);
+        CHECK(f.engine.current_pending_rows() == 0);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Claim: the budget is RESIDENCY, not outstanding reads (spec sec 4.6.2, Line
+// buffers) -- a buffer is released when the row it covers has been written,
+// not when its response returns, and "a row's whole covering set is held
+// simultaneously".
+//
+// The two readings are indistinguishable while rows retire promptly, so this
+// case pulls them apart: an unrelated SIMT store holds the scratchpad write
+// ports through a long bank-conflict serialization (spec sec 5.7), the engine
+// cannot take the write-port grant, and no row can be written. Every buffer
+// whose response has already come back therefore STAYS claimed, residency
+// saturates at max_inflight, and the walker stops issuing -- with the
+// descriptor's remaining rows untouched and nothing outstanding in memory.
+//
+// Under the outstanding-reads reading the engine would free each buffer as its
+// response landed and walk the rest of the descriptor's reads out during the
+// same window (copy_line_reads would climb to kRows and residency would fall
+// to zero) -- which is precisely the behavior sec 2.7.2's row-capacity rule
+// assumes to be impossible when it faults a row that spans more lines than the
+// file holds.
+// ---------------------------------------------------------------------------
+TEST_CASE("CopyEngine: a denied write port pins residency at the budget and "
+          "stops the walker",
+          "[copy][engine][smem]") {
+    constexpr uint32_t kRows = 16;        // far more rows than the budget
+    constexpr uint32_t kDenyDegree = 32;  // the store's bank-conflict degree
+    DeniedPortFixture f;
+
+    // Cycle 1: the store enters the scratchpad FIFO and the copy descriptor is
+    // accepted. Cycle 2: the store pops -- long before the engine's first row
+    // is ready -- and owns the write ports for kBramLatency + kDenyDegree
+    // cycles, while the engine issues its first line read.
+    f.push_smem(make_conflicting_store(/*warp_id=*/1, kDenyDegree));
+    const DispatchInput d =
+        CopyFixture::make_desc(0, 0x1000, 0x0000, kLine, kRows, kLine);
+    f.tick(&d);
+    f.tick();
+    REQUIRE(f.smem.current_write_port_busy());
+
+    // Run until the buffer file is full: one read issues per cycle, so this is
+    // kInflight cycles. The loop bound is generous.
+    for (uint64_t i = 0; i < 50 && f.engine.current_inflight_lines() < kInflight;
+         ++i) {
+        f.tick();
+    }
+    REQUIRE(f.engine.current_inflight_lines() == kInflight);
+    REQUIRE(f.smem.current_write_port_busy());
+
+    // Let every issued response come back. copy_mem_wait_cycles counts "has
+    // work, wrote no row this cycle, and a line read is still outstanding", so
+    // its going quiet is the direct evidence that the row window is fully
+    // returned and only the write port is missing.
+    for (uint64_t i = 0; i < 2 * kLatency + 4; ++i) f.tick();
+    const uint64_t mem_wait_before = f.stats.copy_mem_wait_cycles;
+    const uint64_t reads_before = f.stats.copy_line_reads;
+    REQUIRE(reads_before == kInflight);
+    REQUIRE(f.smem.current_write_port_busy());
+
+    // The denial window: residency pinned at the budget, not one further read
+    // issued, no row written, no grant taken, nothing outstanding.
+    uint64_t denied_cycles = 0;
+    const uint64_t hist_before = f.stats.copy_inflight_histogram[kInflight];
+    while (f.smem.current_write_port_busy() && denied_cycles < 60) {
+        f.tick();
+        ++denied_cycles;
+        CHECK(f.engine.current_inflight_lines() == kInflight);
+        CHECK(f.engine.current_pending_rows() == kInflight);
+        CHECK(f.stats.copy_line_reads == reads_before);
+        CHECK(f.stats.copy_rows_written == 0);
+        CHECK_FALSE(f.engine.current_smem_write_owned());
+    }
+    CHECK(denied_cycles > 0);
+    CHECK(f.stats.copy_mem_wait_cycles == mem_wait_before);
+    // The same claim read off the counter track: every denied cycle was spent
+    // at full occupancy.
+    CHECK(f.stats.copy_inflight_histogram[kInflight] - hist_before
+          == denied_cycles);
+
+    // Once the port frees, the held buffers are released row by row and the
+    // walker resumes -- no line lost, none issued twice.
+    for (uint64_t i = 0; i < 2000 && f.stats.copy_descriptors_completed == 0;
+         ++i) {
+        f.tick();
+        CHECK(f.engine.current_inflight_lines() <= kInflight);
+    }
+    CHECK(f.stats.copy_descriptors_completed == 1);
+    CHECK(f.stats.copy_line_reads == kRows);
+    CHECK(f.stats.copy_rows_written == kRows);
+    CHECK(f.engine.current_inflight_lines() == 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -401,7 +601,8 @@ TEST_CASE("CopyEngine: a writeback stall freezes the completion for exactly "
     f.tick(&d);
     while (f.cycle < kOneRowOneGroupCompletion - 1) f.tick();
     REQUIRE(f.stats.copy_descriptors_completed == 0);
-    // The grant was acquired on the response cycle and is committed now.
+    // The grant was staged the cycle after the response pop and is committed
+    // now -- the formatter is still priming, so nothing has been written.
     REQUIRE(f.engine.current_smem_write_owned());
 
     // The due cycle, stalled: nothing advances.

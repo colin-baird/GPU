@@ -57,10 +57,11 @@
  * transposed.
  *
  * Kt keeps the SAME tile ORDERING as K and V ([t_tile][d_tile], so a t-tile
- * range is a contiguous run of 256-B tiles staged by one flat copy-engine
- * descriptor, and the §2.2 swizzle-key alignment argument carries over
- * verbatim); only the INTRA-tile element mapping is transposed, [16 d][16 t]
- * instead of [16 t][16 d]. That makes tile (t_tile, d_tile) exactly the
+ * range is a contiguous run of 256-B tiles staged by one copy-engine descriptor
+ * of 256-B rows — one row per tile, the widest a row may be — and the §2.2
+ * swizzle-key alignment argument carries over verbatim); only the INTRA-tile
+ * element mapping is transposed, [16 d][16 t] instead of [16 t][16 d]. That
+ * makes tile (t_tile, d_tile) exactly the
  * B-operand tile B[k = d_local][j = t_local] the S matmul wants, with k-tile
  * index d_tile and column-tile index t_tile.
  *

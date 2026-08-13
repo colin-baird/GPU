@@ -100,8 +100,9 @@ struct Options {
     bool json_output = false;
     std::string memory_backend = "fixed";
     std::string dramsim3_config_path = "";
-    // Concurrent 128-B global line reads the copy engine (the operand-tile
-    // fetcher) may have outstanding. 0 = leave the SimConfig default. The
+    // The copy engine's 128-B line buffers (the operand-tile fetcher's
+    // residency budget: a buffer is held from its read's issue until its row
+    // is written). 0 = leave the SimConfig default. The
     // DRAMSim3 request FIFO is re-sized to match, since its validated minimum
     // is (num_mshrs + copy_engine_max_inflight + write_buffer_depth) *
     // chunks_per_line.

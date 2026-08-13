@@ -287,6 +287,18 @@ void SimConfig::validate() const {
         // no descriptor could ever complete (spec sec 4.6.2).
         throw std::invalid_argument("copy_engine_max_inflight must be >= 1");
     }
+    if ((copy_engine_max_inflight & (copy_engine_max_inflight - 1u)) != 0) {
+        // The engine allocates its line buffers from a RING (spec sec 4.6.2),
+        // and in RTL that ring pointer is clog2(copy_engine_max_inflight) bits
+        // wide and wraps on its own carry. At a non-power-of-two budget the
+        // hardware would wrap at the next power of two while this model wrapped
+        // at the budget: the same buffers, a different response id per line --
+        // and the id is what routes a returning line to its row (spec sec
+        // 5.3.4).
+        throw std::invalid_argument(
+            "copy_engine_max_inflight must be a power of two (the copy "
+            "engine's line-buffer ring pointer wraps on its own carry in RTL)");
+    }
     if (shared_mem_size_words < 1) {
         throw std::invalid_argument("shared_mem_size_words must be >= 1");
     }

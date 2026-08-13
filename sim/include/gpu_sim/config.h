@@ -320,13 +320,17 @@ struct SimConfig {
     // bound on one warp's outstanding-copy count and the per-warp counter is
     // 8-bit -- the identical coupling tensor_fifo_depth has.
     uint32_t copy_fifo_depth = 16;
-    // Concurrent 128-B global line reads the copy engine may have
-    // outstanding, one line buffer each (spec sec 4.6.2). Deliberately above
-    // num_mshrs (default 4) -- staging concurrency is deliberately decoupled
-    // from the cache's miss parallelism. It is also the WIDTH of the engine's
-    // response-id range [num_mshrs, num_mshrs + copy_engine_max_inflight)
-    // (spec sec 5.3.4) and a term in the DRAMSim3 request-FIFO capacity bound
-    // (spec sec 5.6). validate() enforces >= 1.
+    // The copy engine's 128-B line buffers (spec sec 4.6.2). A buffer is
+    // claimed when its line read issues and released only when the row it
+    // covers has been WRITTEN, so this bounds RESIDENT lines rather than
+    // outstanding reads -- and, through that, the longest legal descriptor row
+    // (spec sec 2.7.2). Deliberately above num_mshrs (default 4): staging
+    // concurrency is decoupled from the cache's miss parallelism. It is also
+    // the WIDTH of the engine's response-id range
+    // [num_mshrs, num_mshrs + copy_engine_max_inflight) (spec sec 5.3.4) and a
+    // term in the DRAMSim3 request-FIFO capacity bound (spec sec 5.6).
+    // validate() enforces >= 1 and a power of two (the buffers are allocated
+    // from a ring whose RTL pointer wraps on its own carry).
     uint32_t copy_engine_max_inflight = 8;
 
     // Shared memory (scratchpad)

@@ -85,7 +85,21 @@ struct CopyOp {
 //
 // In the timing model no data moves: the "line buffers" are occupancy
 // bookkeeping (a busy flag plus the row the slot belongs to), and a row write
-// is a cycle of write-port ownership, not a memcpy.
+// is a cycle of write-port ownership, not a memcpy. Their OCCUPANCY is
+// nevertheless modelled exactly as the hardware's: a buffer is claimed when
+// its line read issues and freed only when the row it belongs to has been
+// WRITTEN, so `copy_engine_max_inflight` bounds RESIDENT lines, not
+// outstanding reads (spec sec 4.6.2, Line buffers). That lifetime is what
+// bounds a legal row's covering-line count (spec sec 2.7.2) and what lets the
+// engine present a row's groups straight out of the buffers with no
+// read-during-write hazard.
+//
+// The write path is a three-cycle affair, not a one-cycle one (spec sec
+// 4.6.2, Write cadence): readiness is a REGISTERED predicate over the row
+// window, so it stands one cycle after the response pop that completes a row,
+// and the row formatter then primes for two cycles before its first group is
+// presented. Groups of one row stream one per port-owned cycle after that,
+// and the next row -- ready or not -- re-primes.
 class CopyEngine : public ExecutionUnit, public RegisteredStage {
 public:
     // `num_mshrs` is the base of the engine's response-id range (spec sec
@@ -98,10 +112,9 @@ public:
                bool dual_port = true);
 
     // Pipeline-drain query (spec sec 4.6.2 Drain / sec 6.5): any queued
-    // descriptor or any line read still in flight. Every in-flight line
-    // belongs to the head descriptor, so the FIFO term alone would suffice;
-    // the in-flight term is spelled out because the spec's drain condition
-    // names both.
+    // descriptor or any line buffer still held. Every held buffer belongs to
+    // the head descriptor, so the FIFO term alone would suffice; the buffer
+    // term is spelled out because the spec's drain condition names both.
     bool current_busy() const override {
         return !fifo_.current_empty() || inflight_lines_.current() != 0;
     }
@@ -182,8 +195,9 @@ public:
     bool next_smem_write_acquire() const { return smem_write_acquire_.value(); }
 
     // REGISTERED observability accessors (tests + the hardware trace track).
-    // Committed count of line reads outstanding on the shared transport, and
-    // committed count of started-but-unwritten descriptor rows.
+    // Committed count of line buffers in flight -- claimed at their read's
+    // issue, freed when their row is written (spec sec 4.6.2) -- and committed
+    // count of started-but-unwritten descriptor rows.
     uint32_t current_inflight_lines() const { return inflight_lines_.current(); }
     uint32_t current_pending_rows() const {
         return static_cast<uint32_t>(rows_.current().size());
@@ -194,11 +208,13 @@ private:
     // row walker). Rows are pushed in descriptor order as their first line
     // read issues and popped in the same order as their last scratchpad
     // write commits, so the deque is always a contiguous window of the head
-    // descriptor's rows.
+    // descriptor's rows, at most `max_inflight_ + 1` entries deep (spec sec
+    // 4.6.2, Row window).
     struct RowState {
         // Line address (in cache_line_size_bytes units) of the next covering
         // line still to be requested for this row.
         uint32_t next_line_addr = 0;
+        uint32_t lines_total = 0;       // covering lines, the whole row
         uint32_t lines_unissued = 0;    // covering lines not yet requested
         uint32_t lines_outstanding = 0; // requested, response not yet returned
         uint32_t write_groups_left = 0; // conflict-free bank-row writes left
@@ -208,7 +224,9 @@ private:
     // One line buffer / response-id slot. `row_seq` is the ABSOLUTE row index
     // (rows_popped_total_ + deque position at issue time), which stays valid
     // as the deque's front advances -- the deque index is
-    // row_seq - rows_popped_total_.
+    // row_seq - rows_popped_total_. `busy` spans the buffer's whole
+    // RESIDENCY: set when the line read is staged, cleared when the row it
+    // covers is written, not when its response returns.
     struct LineSlot {
         bool busy = false;
         uint64_t row_seq = 0;
@@ -222,6 +240,13 @@ private:
         bool valid = false;
         uint32_t warp_id = 0;
     };
+
+    // Cycles the row formatter spends priming before it can present a row's
+    // first group (spec sec 4.6.2, Write cadence): it reads the row's first
+    // two source entries out of the line buffers while the destination fields
+    // of its first group are computed. Fixed by the engine's datapath, not by
+    // any configured parameter.
+    static constexpr uint32_t kFormatterPrimeCycles = 2;
 
     // Covering aligned line reads for a row starting at `row_src` of
     // `row_bytes` bytes: ceil((offset_in_line + L) / line_size) (spec sec
@@ -261,12 +286,38 @@ private:
     Reg<uint64_t> rows_popped_total_;
     // Line-buffer / response-id slots, sized max_inflight_ at construction.
     Reg<std::vector<LineSlot>> slots_;
-    // Committed count of busy slots (== outstanding line reads).
+    // Slots are allocated from a RING, not a free list: lines are issued in
+    // (row, line) order and released in the same order (a row's buffers go
+    // together, when the row is written), so the busy set is always the
+    // contiguous cyclic block [slot_free_, slot_alloc_) and the pointer pair
+    // is the whole allocator -- a row's k-th line sits at first_slot + k. The
+    // response id a line carries is num_mshrs_ + its slot, so the allocation
+    // pointer also fixes the id sequence an RTL replay compares against, which
+    // is why copy_engine_max_inflight must be a power of two
+    // (SimConfig::validate(): the RTL pointer wraps on its own carry).
+    Reg<uint32_t> slot_alloc_;
+    Reg<uint32_t> slot_free_;
+    // Committed count of busy slots (== RESIDENT lines, see LineSlot::busy).
     Reg<uint32_t> inflight_lines_;
     // Scratchpad WRITE-port ownership grant (spec sec 5.7; covers the whole
     // port under single-port banks). One cycle to acquire, one to release --
     // the same double-buffered Reg shape as the streamer's read-port grant.
     Reg<bool> smem_write_owned_;
+    // REGISTERED front-row readiness (spec sec 4.6.2, Write cadence): "the
+    // front row's lines have all been issued and have all returned", evaluated
+    // at the END of evaluate() over the row window's NEXT state and read on
+    // the following cycle. The response pop that completes a row therefore
+    // makes readiness stand one cycle later -- which is what keeps a row's
+    // first buffer read behind the commit of the last fill it needs.
+    Reg<bool> row_ready_;
+    // The row formatter's session state (spec sec 4.6.2, Write cadence). It
+    // loads the front row on the first cycle it is idle and readiness stands,
+    // spends kFormatterPrimeCycles priming, and presents one group per
+    // port-owned cycle from then until the row's last group, which ends the
+    // session. `formatter_primed_` counts the priming cycles elapsed and
+    // saturates at kFormatterPrimeCycles.
+    Reg<bool> formatter_active_;
+    Reg<uint32_t> formatter_primed_;
 
     // Per-cycle scratch flags / requests, consumed and reset at commit().
     Wire<bool> accepted_this_cycle_;

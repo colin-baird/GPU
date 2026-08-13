@@ -519,9 +519,18 @@ struct Stats {
     //                               issued onto the shared transport.
     //   copy_engine_busy_cycles     cycles the command FIFO held work.
     //   copy_mem_wait_cycles        busy cycles on which no row was written
-    //                               while a line read was outstanding -- the
-    //                               memory-latency exposure the in-flight
-    //                               budget exists to hide.
+    //                               while a line read was UNRETURNED (counted
+    //                               off the row window, not off buffer
+    //                               residency, which outlives the read) -- the
+    //                               memory-latency exposure the line-buffer
+    //                               budget exists to hide. It also absorbs the
+    //                               write path's own idle cycles, the row
+    //                               formatter's re-prime among them, whenever
+    //                               a LATER row still has a read outstanding:
+    //                               the two are indistinguishable from this
+    //                               counter alone, so read it beside
+    //                               copy_rows_written rather than as a pure
+    //                               memory-stall measure.
     //   copy_write_port_blocked_shst_cycles  cycles a SHST at the shared-mem
     //                               FIFO head was withheld because the engine
     //                               owned (or was acquiring) the write ports
@@ -532,12 +541,14 @@ struct Stats {
     uint64_t copy_rows_written = 0;
     uint64_t copy_line_reads = 0;
     uint64_t copy_engine_busy_cycles = 0;
-    // Copy-engine outstanding-line-read occupancy histogram. Index N counts
-    // cycles on which exactly N of the engine's line buffers held an
-    // unreturned external read; index 0 therefore counts every cycle the
-    // engine had nothing in flight. Sized for the largest budget worth
-    // sweeping — an occupancy at or above kCopyInflightHistBins - 1 saturates
-    // into the last bin. This is the burstiness instrument: aggregate
+    // Copy-engine line-buffer occupancy histogram. Index N counts cycles on
+    // which exactly N of the engine's line buffers were RESIDENT -- claimed
+    // when their read issued, released only when the row they cover was
+    // written (spec sec 4.6.2) -- so it is buffer occupancy rather than an
+    // outstanding-read count, and index 0 counts every cycle the engine held
+    // no line at all. Sized for the largest budget worth sweeping -- an
+    // occupancy at or above kCopyInflightHistBins - 1 saturates into the last
+    // bin. This is the burstiness instrument: aggregate
     // bandwidth cannot distinguish an engine that sustains a moderate rate
     // from one that alternates between saturated and idle, and the two want
     // opposite fixes.

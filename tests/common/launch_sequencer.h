@@ -176,9 +176,11 @@ inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
                      static_cast<unsigned long long>(sum_warp_buffer_empty),
                      static_cast<unsigned long long>(sum_warp_stall_barrier),
                      static_cast<unsigned long long>(s.copy_engine_busy_cycles));
-        // Copy-engine outstanding-read occupancy histogram: cih<N>=<cycles>.
-        // Bin 0 is cycles with nothing in flight, so it is the direct read on
-        // whether the fetcher runs steadily or in bursts.
+        // Copy-engine line-buffer occupancy histogram: cih<N>=<cycles>. A
+        // buffer counts from its read's issue until its row is written, so
+        // this is residency, not outstanding reads. Bin 0 is cycles with no
+        // line held at all, the direct read on whether the fetcher runs
+        // steadily or in bursts.
         for (size_t b = 0; b < Stats::kCopyInflightHistBins; ++b) {
             if (s.copy_inflight_histogram[b] == 0) continue;
             std::fprintf(stderr, " cih%zu=%llu", b,

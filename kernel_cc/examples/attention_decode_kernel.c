@@ -65,7 +65,8 @@
  * TILE-MAJOR KV CACHE. K and V are stored as
  * [head][t_tile][d_tile][16 t][16 d] int8 under the spec §2.2 intra-tile XOR
  * row swizzle, so a head's cache is a dense run of 256-byte TMMA tiles that a
- * future tensor arm can stage with ONE flat copy-engine descriptor
+ * tensor arm stages with ONE copy-engine descriptor of 256-byte rows at stride
+ * 256 — one row per tile, the widest row the engine's line buffers hold
  * (a row-major layout would force an L=16 stride-64 descriptor — the known 8x
  * line-read amplification case). For THIS scalar arm the change is
  * pure ADDRESSING — the load count is identical and the extra math is
@@ -457,14 +458,22 @@ GPU_NOINLINE void adt_set_base(uint32_t warp) {
 #define ADT_TMEMZ_CTX() do { gpu_tmemz(ADT_TMEM_CTX_LO); gpu_tmemz(ADT_TMEM_CTX_HI); } while (0)
 
 /* Stage one column group's 2-t-tile run of an ALREADY-SWIZZLED tile-major cache
- * block into this warp's slot: ONE flat LINEAR descriptor, no amplification.
+ * block into this warp's slot: ONE LINEAR descriptor, no amplification.
  * `nt` is 1 on a ragged tail; the slot's upper half then holds the previous
  * group's bytes, which is harmless — every product that reads it is multiplied
- * by a masked-to-zero p, or lands in a t >= t_cur column that phase A masks. */
+ * by a masked-to-zero p, or lands in a t >= t_cur column that phase A masks.
+ *
+ * ONE 256-B TILE SLOT PER DESCRIPTOR ROW, rather than the whole run as a single
+ * flat row. Source and LINEAR destination are both contiguous, so R rows of
+ * 256 B at stride 256 name byte-for-byte the same copy — but a ROW is what the
+ * engine must hold whole in its line buffers, and a row's covering-line count
+ * may not exceed copy_engine_max_inflight (spec 2.7.2, cause 0xB). The flat
+ * form spans 16 lines at head_dim 64, twice the budget; a per-tile-slot row
+ * spans two and lets the walker pipeline across them. */
 GPU_INLINE void adt_stage_group(uint32_t block_head, uint32_t g, uint32_t nt,
                                 uint32_t slot) {
-    const uint32_t bytes = nt * AD_D_TILES * 256u;
-    gpu_cp_shape(bytes, GPU_CP_SHAPE_PACK(1u, 0u, GPU_CP_MODE_LINEAR) | bytes);
+    const uint32_t tiles = nt * AD_D_TILES;
+    gpu_cp_shape(256u, GPU_CP_SHAPE_PACK(tiles, 256u, GPU_CP_MODE_LINEAR));
     gpu_cp_async(block_head + g * ADT_SMEM_STAGE_PER_WARP, slot);
     gpu_cp_wait();
 }

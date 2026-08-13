@@ -598,6 +598,14 @@ a runtime panic (cause `0xB`) at the `gpu_cp_async` and copies nothing:
 - `GPU_CP_MODE_TILE`: `L % 16 == 0` **and** `sdst % 256 == 0` (tile-slot aligned
   — this is what makes the XOR a per-tile row permutation and every engine SMEM
   write conflict-free)
+- **a row must fit the engine's line buffers**: the cache lines covering one row,
+  `⌈((gsrc + r·S) mod 128 + L) / 128⌉`, may not exceed `copy_engine_max_inflight`
+  (8) for any row `r`. The engine holds *all* of a row's line buffers until the
+  row has landed whole and been written, so a longer row could never assemble.
+  At the defaults that is **`L ≤ 900`** for any alignment (`L ≤ 1024` when `gsrc`
+  and `S` are line multiples). Stage more than that as **more rows**, not a
+  longer one: `R` contiguous 256 B rows at `S = L = 256` copy byte-for-byte what
+  one `R·256` row would, and pipeline across rows besides
 - the mode field must be `LINEAR` or `TILE`; other values are reserved
 - a `gpu_cp_async` **before this warp's first `gpu_cp_shape`** panics: the reset
   shape is `R = 0`, deliberately illegal.
@@ -705,13 +713,17 @@ width**, on two independent axes (spec §4.6.2):
   across rows**. If consecutive rows share a cache line — which is exactly what
   `S == L` with small `L` means — that line is re-fetched once per row. At
   `L = 16, S = 16` that is **8× the DRAM traffic** of the equivalent SIMT loop.
-- **Writes.** A row costs one port-owned scratchpad cycle *regardless of its
-  width*. `L = 128` (one bank row at the default 32 banks) fills every bank;
-  `L = 16` fills four of thirty-two.
+- **Writes.** A row costs `⌈L / (4·banks)⌉` port-owned scratchpad cycles **plus
+  a fixed two-cycle re-prime before its first group** (spec §4.6.2 *Write
+  cadence*) — so the fixed cost is per *row*, not per byte, and narrow rows pay
+  it over and over. At the default 16 banks a bank row is 64 B: `L = 64` fills
+  every bank in one group (3 cycles a row), `L = 128` is two full groups
+  (4 cycles), and `L = 16` fills four banks of sixteen and still costs 3.
 
-So: **aim for `L ≥ 128` and `S > L`.** `matmul_shared` stages a plain row-major
-matrix and naturally lands on `{R = 16, L = 128, S = lda}` — full bank-row
-writes, one line read per row, no line shared between rows. That is the shape
+So: **aim for `L` at a whole number of bank rows (≥ 64 B, and 128 B is the
+common one) and `S > L`.** `matmul_shared` stages a plain row-major matrix and
+naturally lands on `{R = 16, L = 128, S = lda}` — two full bank-row writes per
+row, one line read per row, no line shared between rows. That is the shape
 the format is built for.
 
 The anti-pattern is a source that is **already pre-tiled into 256 B TMMA
@@ -736,9 +748,11 @@ layout so the descriptor is flat. Concretely, store a matrix that will be a TMMA
 operand as a dense run of 256 B tiles, `[…][row_tile][col_tile][16 r][16 c]`
 int8, with the spec §2.2 intra-tile XOR row swizzle (`gpu_tile_swz`) already
 applied to the *offset within the tile run*. Then any whole number of tiles is
-one `GPU_CP_MODE_LINEAR` descriptor with `L` as wide as you like: no
-amplification, no per-row line re-fetch, and the bytes land in SMEM ready for
-`gpu_tmma_lo`/`gpu_tmma_hi` with no address math at all.
+one `GPU_CP_MODE_LINEAR` descriptor of **256 B rows at `S = 256`** — one row per
+tile, because a row may not span more than `copy_engine_max_inflight` cache
+lines and the rows are contiguous anyway: no amplification, no per-row line
+re-fetch, and the bytes land in SMEM ready for `gpu_tmma_lo`/`gpu_tmma_hi` with
+no address math at all.
 
 The worked example is the decode **KV cache**
 (`tests/gpt2_decode_cc/gpt2_decode_layout.h`): it holds K and V as
@@ -1562,9 +1576,12 @@ Two rules make a mirror cheap to consume:
 
 - **Keep the tile ORDERING identical to the original** and transpose only the
   intra-tile element mapping. `[t_tile][d_tile][16d][16t]` keeps a t-tile range
-  a contiguous run of 256-B tiles — one flat `CPASYNC`, no line amplification —
-  while `[d_tile][t_tile][...]` would have forced a strided descriptor and, worse,
-  broken the swizzle-key match below.
+  a contiguous run of 256-B tiles — one `CPASYNC` of `{L = 256, S = 256}` rows,
+  no line amplification — while `[d_tile][t_tile][...]` would have forced a
+  strided descriptor and, worse, broken the swizzle-key match below. (One row
+  per tile rather than one flat row over the run: a row may not span more than
+  `copy_engine_max_inflight` cache lines, and the two forms copy identical
+  bytes.)
 - **Match the §2.2 tile key.** A copy-engine `LINEAR` copy of an
   already-swizzled cache lands bytes verbatim, and `TMMA` re-derives each tile's
   key from its SMEM address — so destination tile slot `i` must carry the same

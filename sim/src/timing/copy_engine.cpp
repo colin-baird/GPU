@@ -22,8 +22,9 @@ CopyEngine::CopyEngine(uint32_t fifo_depth, uint32_t max_inflight,
       dual_port_(dual_port),
       stats_(stats) {
     register_state(&fifo_, &fifo_pushes_total_, &rows_,
-                   &next_row_, &rows_popped_total_, &slots_, &inflight_lines_,
-                   &smem_write_owned_);
+                   &next_row_, &rows_popped_total_, &slots_, &slot_alloc_,
+                   &slot_free_, &inflight_lines_, &smem_write_owned_,
+                   &row_ready_, &formatter_active_, &formatter_primed_);
     // Size the line-buffer / response-id slot file once. reset() re-sizes it
     // for the same reason DRAMSim3Memory re-sizes read_assembly_: reset_all()
     // default-constructs the vector empty.
@@ -32,12 +33,11 @@ CopyEngine::CopyEngine(uint32_t fifo_depth, uint32_t max_inflight,
 
 uint32_t CopyEngine::compute_row_lines(uint32_t row_src,
                                        uint32_t row_bytes) const {
-    // Spec sec 4.6.2: ceil((offset_in_line + L) / cache_line_size_bytes),
-    // where offset_in_line = (G + r*S) mod cache_line_size_bytes. An
-    // unaligned row start is what makes a <=128 B extent cost two reads.
-    if (line_size_bytes_ == 0 || row_bytes == 0) return 0;
-    const uint32_t offset = row_src % line_size_bytes_;
-    return (offset + row_bytes + line_size_bytes_ - 1u) / line_size_bytes_;
+    // The shared closed form (isa.h): the walker's covering-read count and the
+    // issue-stage bound that keeps a row inside the line-buffer file (spec sec
+    // 2.7.2) are one function, so a row cannot cost one thing at issue and
+    // another here.
+    return isa::copy_row_lines(row_src, row_bytes, line_size_bytes_);
 }
 
 uint32_t CopyEngine::compute_write_groups(uint32_t row_bytes) const {
@@ -147,7 +147,7 @@ void CopyEngine::evaluate() {
             const uint32_t slot = resp.mshr_id - num_mshrs_;
             assert(slot < slots_.next().size() &&
                    "copy response id outside the engine's line-buffer range");
-            LineSlot& s = slots_.next_mut()[slot];
+            const LineSlot& s = slots_.next()[slot];
             assert(s.busy && "copy response for an unallocated line buffer");
             mem_if_->stage_response_pop();
             auto& rows = rows_.next_mut();
@@ -158,12 +158,14 @@ void CopyEngine::evaluate() {
             assert(row.lines_outstanding > 0 &&
                    "copy row line-outstanding underflow");
             --row.lines_outstanding;
-            s.busy = false;
-            inflight_lines_.set_next(inflight_lines_.next() - 1u);
+            // The BUFFER IS NOT FREED HERE. It holds the returned line until
+            // the row it covers has been written (spec sec 4.6.2, Line
+            // buffers) -- the engine sustains max_inflight_ RESIDENT lines,
+            // not max_inflight_ outstanding reads.
         }
     }
 
-    // ---- (b) Scratchpad write-port grant + one row-group write -----------
+    // ---- (b) Write-port grant, row formatter, one group presentation -----
     // Mirror of the tensor streamer's read-port grant with the roles swapped
     // (spec sec 5.7). The engine requests the grant only when it has at
     // least one COMPLETE row to write, holds it across back-to-back ready
@@ -171,11 +173,16 @@ void CopyEngine::evaluate() {
     // reads the SharedMemoryUnit's COMMITTED write-port-busy predicate, so an
     // in-flight SHST bank-conflict serialization finishes draining first --
     // the engine never truncates one.
+    //
+    // Readiness is READ REGISTERED (spec sec 4.6.2, Write cadence): this is
+    // the predicate the END of the previous evaluate() computed over the row
+    // window's next state, so the response pop that completes a row is a
+    // cycle behind everything below. The grant and the formatter both steer
+    // on it, which is why a cold acquire's priming and its one-cycle grant
+    // latency overlap instead of adding up.
     {
         auto& rows = rows_.next_mut();
-        const bool row_ready = !rows.empty() &&
-                               rows.front().lines_outstanding == 0 &&
-                               rows.front().lines_unissued == 0;
+        const bool row_ready = row_ready_.current();
         const bool write_port_busy =
             shared_mem_unit_ != nullptr &&
             shared_mem_unit_->current_write_port_busy();
@@ -198,10 +205,25 @@ void CopyEngine::evaluate() {
             if (boundary_trace_ != nullptr) boundary_trace_->stage_smem_release();
         }
 
-        // A row group is written only under the COMMITTED grant (a REGISTERED
-        // read: one cycle to acquire, exactly as the streamer's fill start
-        // gates on smem_owned_.current()).
-        if (smem_write_owned_.current() && row_ready) {
+        // The FORMATTER SESSION (spec sec 4.6.2, Write cadence). It loads the
+        // front row on the first cycle it is idle and readiness stands -- one
+        // cycle behind the pop that made the row ready, and one behind the
+        // presentation that ended the previous row's session -- then primes
+        // for kFormatterPrimeCycles before any group can be presented. The
+        // load waits on neither the grant nor the write ports, so a cold
+        // acquire's grant latency disappears inside the priming and only a
+        // port already busy with a draining SHST can hold the first group
+        // back.
+        const bool formatter_load = !formatter_active_.current() && row_ready;
+        const bool present = formatter_active_.current() &&
+                             formatter_primed_.current() == kFormatterPrimeCycles &&
+                             smem_write_owned_.current();
+
+        // A row group is presented only under the COMMITTED grant (a
+        // REGISTERED read: one cycle to acquire, exactly as the streamer's
+        // fill start gates on smem_owned_.current()).
+        bool row_popped = false;
+        if (present) {
             RowState& front = rows.front();
             assert(front.write_groups_left > 0);
             if (boundary_trace_ != nullptr) {
@@ -221,8 +243,30 @@ void CopyEngine::evaluate() {
             --front.write_groups_left;
             if (front.write_groups_left == 0) {
                 const bool last = front.last_of_descriptor;
+                const uint64_t row_seq = rows_popped_total_.next();
+                // The row is written, so its line buffers are released -- all
+                // of them, together, which is the whole of the buffers'
+                // lifetime (spec sec 4.6.2, Line buffers). They are the ring's
+                // oldest `lines_total` slots by construction (rows retire in
+                // issue order and a row's lines are contiguous in the ring), so
+                // the free pointer advances by that count rather than the file
+                // being searched.
+                auto& slot_file = slots_.next_mut();
+                const uint32_t lines = front.lines_total;
+                assert(inflight_lines_.next() >= lines);
+                for (uint32_t k = 0; k < lines; ++k) {
+                    LineSlot& s =
+                        slot_file[(slot_free_.next() + k) % max_inflight_];
+                    assert(s.busy && s.row_seq == row_seq &&
+                           "the ring's oldest slots must be this row's lines");
+                    s.busy = false;
+                }
+                slot_free_.set_next((slot_free_.next() + lines) %
+                                    max_inflight_);
+                inflight_lines_.set_next(inflight_lines_.next() - lines);
                 rows.pop_front();
-                rows_popped_total_.set_next(rows_popped_total_.next() + 1u);
+                rows_popped_total_.set_next(row_seq + 1u);
+                row_popped = true;
                 row_written_this_cycle_.drive(true);
                 if (last) {
                     // Completion: the descriptor's LAST scratchpad write
@@ -237,6 +281,24 @@ void CopyEngine::evaluate() {
                 }
             }
         }
+
+        // The formatter's next state. A load starts the priming count; the
+        // count then saturates; the presentation of a row's last group ends
+        // the session, so the NEXT row -- ready or not -- re-primes from
+        // scratch and back-to-back rows are separated by the priming, never
+        // by a residency check.
+        if (formatter_load) {
+            formatter_active_.set_next(true);
+            formatter_primed_.set_next(1);
+        } else if (formatter_active_.current()) {
+            if (formatter_primed_.current() < kFormatterPrimeCycles) {
+                formatter_primed_.set_next(formatter_primed_.current() + 1u);
+            }
+            if (row_popped) {
+                formatter_active_.set_next(false);
+                formatter_primed_.set_next(0);
+            }
+        }
     }
 
     // ---- (c) Row walker: issue at most one covering line read ------------
@@ -244,13 +306,27 @@ void CopyEngine::evaluate() {
     // stages a read only on cycles the cache left the slot unstaged. The
     // cache/mem_if carve-out and drain_write_buffer() have already run this
     // sweep, so the slot's state is final when read here.
+    //
+    // The free-buffer gate is a COMMITTED read: buffers released by this
+    // cycle's row write are reusable from the NEXT cycle, not this one. The
+    // difference only shows with the file saturated, which is where it is
+    // worth being exact.
     if (mem_if_ != nullptr && !fifo_.current_empty() &&
-        inflight_lines_.next() < max_inflight_ &&
+        inflight_lines_.current() < max_inflight_ &&
         !mem_if_->next_read_request_staged()) {
         const CopyOp& head = fifo_.current_front();
         auto& rows = rows_.next_mut();
         bool have_line = !rows.empty() && rows.back().lines_unissued > 0;
-        if (!have_line && next_row_.next() < head.rows) {
+        // The row window is BOUNDED (spec sec 4.6.2, Row window): the walker
+        // stalls rather than starting a row it has no window entry for. The
+        // bound is UNREACHABLE and mirrored anyway -- a row enters the window
+        // only on the line issue that claims its first buffer, so the window
+        // can never hold more rows than the buffer file holds lines and the
+        // free-buffer gate above stops the walker one entry sooner. The
+        // hardware carries the same term for the same reason.
+        const bool window_has_room =
+            rows.size() < static_cast<size_t>(max_inflight_) + 1u;
+        if (!have_line && window_has_room && next_row_.next() < head.rows) {
             // Start the next row: reads are pipelined ACROSS rows, so the
             // walker runs ahead into later rows while earlier ones are still
             // in flight, bounded only by the in-flight budget.
@@ -259,7 +335,8 @@ void CopyEngine::evaluate() {
             RowState rs;
             rs.next_line_addr = (row_src - (row_src % line_size_bytes_)) /
                                 line_size_bytes_;
-            rs.lines_unissued = compute_row_lines(row_src, head.row_bytes);
+            rs.lines_total = compute_row_lines(row_src, head.row_bytes);
+            rs.lines_unissued = rs.lines_total;
             rs.write_groups_left = compute_write_groups(head.row_bytes);
             rs.last_of_descriptor = (r + 1u == head.rows);
             rows.push_back(rs);
@@ -268,12 +345,11 @@ void CopyEngine::evaluate() {
         }
         if (have_line) {
             auto& slot_file = slots_.next_mut();
-            uint32_t slot = max_inflight_;
-            for (uint32_t i = 0; i < max_inflight_; ++i) {
-                if (!slot_file[i].busy) { slot = i; break; }
-            }
-            assert(slot < max_inflight_ &&
-                   "inflight_lines_ < max_inflight_ implies a free slot");
+            const uint32_t slot = slot_alloc_.next();
+            assert(slot < max_inflight_ && !slot_file[slot].busy &&
+                   "a committed free buffer implies the ring's next slot is "
+                   "free -- buffers are claimed and released in ring order");
+            slot_alloc_.set_next((slot + 1u) % max_inflight_);
             RowState& row = rows.back();
             const uint64_t row_seq =
                 rows_popped_total_.next() + rows.size() - 1u;
@@ -298,15 +374,36 @@ void CopyEngine::evaluate() {
         }
     }
 
+    // ---- The registered readiness look-ahead ------------------------------
+    // "The front row's covering lines have all been issued and have all
+    // returned", evaluated over the row window's NEXT state -- every mutation
+    // of this cycle is already in it -- and read by (b) next cycle (spec sec
+    // 4.6.2, Write cadence). Only the newest row can hold unissued lines, so
+    // the front entry answers both halves on its own.
+    {
+        const std::deque<RowState>& rows = rows_.next();
+        row_ready_.set_next(!rows.empty() &&
+                            rows.front().lines_outstanding == 0 &&
+                            rows.front().lines_unissued == 0);
+    }
+
     // Utilization scratch flags, folded into Stats by commit() so a
     // re-evaluated stalled cycle cannot double-count. `mem_wait` is "the
     // engine has work but wrote no row this cycle while a line read is
     // outstanding" -- the memory-latency exposure the deeper in-flight budget
-    // exists to hide.
+    // exists to hide. The outstanding-READ count is the row window's, not the
+    // buffer occupancy: a buffer stays claimed after its line has landed, so
+    // counting busy buffers here would charge memory for the write path's
+    // cycles too.
+    const std::deque<RowState>& window = rows_.next();
+    const bool read_outstanding =
+        std::any_of(window.begin(), window.end(), [](const RowState& row) {
+            return row.lines_outstanding != 0;
+        });
     const bool has_work = !fifo_.current_empty() || accepted_this_cycle_.value();
     engine_busy_this_cycle_.drive(has_work);
     mem_wait_this_cycle_.drive(has_work && !row_written_this_cycle_.value() &&
-                               inflight_lines_.next() != 0);
+                               read_outstanding);
 }
 
 void CopyEngine::commit() {

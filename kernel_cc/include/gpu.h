@@ -356,7 +356,13 @@ GPU_INLINE void gpu_twait_group(int n) {
  * Descriptor LEGALITY (violation = runtime panic, cause 0xB, no partial copy):
  *   R >= 1;  L >= 4 and L % 4 == 0;  S % 4 == 0;  gsrc % 4 == 0;
  *   LINEAR: sdst % 4 == 0;  TILE: L % 16 == 0 and sdst % 256 == 0;
- *   mode must be LINEAR or TILE (other values are reserved).
+ *   mode must be LINEAR or TILE (other values are reserved);
+ *   a ROW must fit the engine's line buffers -- the cache lines it covers,
+ *   ceil(((gsrc + r*S) mod 128 + L) / 128), may not exceed
+ *   copy_engine_max_inflight (8) for any row r, i.e. L <= 900 at any alignment.
+ *   The engine holds every one of a row's buffers until the row has landed
+ *   whole, so stage a longer run as MORE ROWS: R rows of 256 B at S = L = 256
+ *   copy byte-for-byte what one R*256 row would.
  * A gpu_cp_async() issued before this warp's first gpu_cp_shape() panics (the
  * reset shape is R = 0, deliberately illegal). Global reads out of bounds raise
  * the ordinary memory fault (cause 0x7); SMEM writes are clamp-tolerant like

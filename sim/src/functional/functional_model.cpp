@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 
@@ -679,6 +680,43 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                 if (legal && shape.mode == isa::COPY_MODE_TILE) {
                     legal = (shape.row_bytes % 16u) == 0 &&
                             (dest_base % 256u) == 0;
+                }
+                // A row must FIT THE LINE-BUFFER FILE (spec sec 2.7.2): its
+                // covering-line count may not exceed copy_engine_max_inflight.
+                // The engine holds every one of a row's line buffers until the
+                // whole row has landed and been written (spec sec 4.6.2), so a
+                // longer row could never assemble -- it would wedge the walker
+                // rather than run slowly, which is why this is a legality rule
+                // and not a throughput property.
+                //
+                // THE WORST ROW IS NOT ALWAYS ROW 0. The count depends on r
+                // only through the intra-line offset (G + r*S) mod line, so a
+                // word-aligned G with a small S walks the offset up as r grows
+                // (S = 4 puts row 31 at offset 124 where row 0 sits at 0). That
+                // sequence is periodic in r with period line / gcd(S mod line,
+                // line) -- gcd(0, line) is line, so a stride of whole lines
+                // falls out of the same expression as period 1 -- and the
+                // alignment rules above already force S % 4 == 0, so the period
+                // is at most line/4 (32 at the default geometry) and probing
+                // min(R, period) rows is exact.
+                if (legal && config_.cache_line_size_bytes != 0) {
+                    const uint32_t line = config_.cache_line_size_bytes;
+                    const uint32_t period =
+                        line / std::gcd(shape.stride % line, line);
+                    const uint32_t probes = std::min(shape.rows, period);
+                    uint32_t worst_lines = 0;
+                    for (uint32_t r = 0; r < probes; ++r) {
+                        // The row base wraps at 32 bits exactly as the engine's
+                        // address generator computes it, and the covering-line
+                        // count is the timing model's own closed form (isa.h),
+                        // so the bound cannot measure a row differently from
+                        // the walker that has to hold it.
+                        worst_lines = std::max(
+                            worst_lines,
+                            isa::copy_row_lines(src_base + r * shape.stride,
+                                                shape.row_bytes, line));
+                    }
+                    legal = worst_lines <= config_.copy_engine_max_inflight;
                 }
                 if (!legal) {
                     latch_panic(warp_id, pc, isa::PANIC_COPY_DESC);

@@ -2806,7 +2806,7 @@ nothing at the writeback arbiter and writing no GPRF.
 
 | Contract point | Value |
 |---|---|
-| Descriptor accept in | `acc_*_q`, REGISTERED forward -- **PROVISIONAL**: operand collect does not exist in RTL, so the group is the sim's `accept(DispatchInput)` shape as wires. `acc_valid_q` is a one-cycle presentation of the FUNCTIONAL MODEL'S RESOLVED descriptor `{warp, G, D, S, L, R, mode}`, snapshotted at issue (§2.7.1). Descriptors are assumed LEGAL -- the issue-stage `PANIC_COPY_DESC` gate has already rejected `R < 1`, `L < 4` and every misalignment |
+| Descriptor accept in | `acc_*_q`, REGISTERED forward -- **PROVISIONAL**: operand collect does not exist in RTL, so the group is the sim's `accept(DispatchInput)` shape as wires. `acc_valid_q` is a one-cycle presentation of the FUNCTIONAL MODEL'S RESOLVED descriptor `{warp, G, D, S, L, R, mode}`, snapshotted at issue (§2.7.1). Descriptors are assumed LEGAL -- the issue-stage `PANIC_COPY_DESC` gate has already rejected `R < 1`, `L < 4`, every misalignment, and every row whose covering-line count exceeds `COPY_MAX_INFLIGHT` (§2.7.2) |
 | Occupancy out | `fifo_full_q` / `fifo_size_q` / `fifo_pushes_q`, REGISTERED -- the scheduler's copy-FIFO gate (row 25c). Pushing while full is illegal (the `fifo_ram` contract, carried up); `fifo_pushes_q` is a free-running committed count that WRAPS |
 | Transport request out | `mem_rd_req_valid_q` / `_addr_q` / `_id_q`, REGISTERED forward, one-cycle presentation, LINE_BYTES-aligned. **The unit exports the FULL transport id**, not a bare slot index: §5.3.4's id partition is one contract and this unit owns both halves of it -- it screens incoming ids against the same range it emits into -- so the cluster mux stays wires plus one select rather than becoming a second place the id space is known |
 | Read-slot peek in | `mem_rd_slot_staged`, COMBINATIONAL backward (asserted = the cache claims the slot = blocking). Produced by the cluster that muxes the two clients (`lsu_mem_if`'s AMBIGUITY 1) as the cache's SAME-CYCLE STAGING decision, so a request staged here can never collide with the cache's at the slot -- which is what makes the strict-priority mux unable to drop one. It therefore carries the same information as the sim's pre-flop peek, one boundary earlier in the RTL's own terms. An idle engine perturbs nothing, which is what makes §5.3.4's inertness property checkable |
@@ -2947,25 +2947,31 @@ nothing at the writeback arbiter and writing no GPRF.
   CAPTURE IS EXEMPT: the beat is a single-cycle guaranteed-accept presentation with no backward wire,
   so a frozen cycle refusing one would lose line data; it is safe because the write's address and
   lane enables are pure functions of the beat's own id and index.
-- **Registered divergences vs the timing model** (header sections `D1`-`D5`): the read-slot yield is
-  one boundary earlier (D1); **a line buffer is held until its row is WRITTEN, not until its response
-  returns** (D2 -- the sim frees a slot at the response pop and so sustains `COPY_MAX_INFLIGHT`
-  outstanding READS at all times, where this unit sustains that many RESIDENT lines, the physically
-  necessary reading once the buffers hold real bytes); a row following a ready row inside one grant
-  window costs a two-cycle formatter bubble (D3); the presentation reaches the banks two cycles behind
-  the client edge while BOTH `comp_valid_q` and `busy_q` (the §6.5 drain predicate) fire at the
-  PRESENTATION, the sim's commit cadence, and so lead the bytes being in the banks by `WNET_LAT` (D4); the
-  row window is bounded at `COPY_MAX_INFLIGHT + 1` (D5); and **on the ACQUIRE PATH ONLY** a row's
-  first group stands one cycle later than it otherwise would, the read-during-write margin above
-  (D6 -- P+3 rather than P+2 from the completing pop; **nothing** between back-to-back ready rows,
-  where D3's 2-cycle bubble is unchanged, with a lane-wise write-to-read bypass on the buffer file
-  as the pre-named remedy if a workload ever needs it back).
-- **Input contract beyond descriptor legality:** a row's covering line count must not exceed
-  `COPY_MAX_INFLIGHT`, because a row is written only once it has landed WHOLE and its buffers are
-  held until it does. The worst word-aligned offset is `LINE_BYTES - 4`, so the bound is
-  `L <= COPY_MAX_INFLIGHT * LINE_BYTES - (LINE_BYTES - 4)` = **900 bytes** at the shipped geometry
-  (`ceil((124 + 900) / 128) = 8` exactly). Spec §4.6.2 bounds neither `L` nor
-  buffer residency, and the timing model never hits the bound because its line buffers carry no data.
+- **Where this unit and the timing model agree, and what agreement cost** (header sections `D1`-`D6`).
+  They agree cycle for cycle; a difference is a bug in one of them. Six points carry a note because
+  the sim's shape follows this unit's rather than the other way round: the read-slot yield is taken
+  off the cache's combinational staging term, one boundary earlier than the transport's registered
+  slot but carrying the same information on the same cycle (D1); **a line buffer is held until its
+  row is WRITTEN, not until its response returns** — `COPY_MAX_INFLIGHT` RESIDENT lines, the only
+  reading that survives the buffers holding real bytes, and the origin of spec §4.6.2's *Line
+  buffers* and the §2.7.2 row-length legality rule (D2); a row following an already-ready row inside
+  one grant window costs a two-cycle formatter bubble (D3, spec §4.6.2 *Write cadence*); the
+  presentation reaches the banks two cycles behind the client edge while BOTH `comp_valid_q` and
+  `busy_q` (the §6.5 drain predicate) fire at the PRESENTATION, so both sides call a descriptor done
+  at the same edge and moving either to the landing would change what `CPWAIT` means, not what the
+  model measures (D4); the row window is bounded at `COPY_MAX_INFLIGHT + 1`, which binds on neither
+  side because D2 keeps every live row holding a buffer (D5); and **on the ACQUIRE PATH ONLY** a
+  row's first group stands one cycle later than a formatter priming off the pop would put it — the
+  read-during-write margin above, P+3 rather than P+2 from the completing pop, and free between
+  back-to-back ready rows where D3's bubble already covers it (D6; a lane-wise write-to-read bypass
+  on the buffer file is the pre-named remedy if a workload ever needs the cycle).
+- **The row-length bound is a DESCRIPTOR-LEGALITY rule, enforced at issue:** a row's covering line
+  count must not exceed `COPY_MAX_INFLIGHT`, because a row is written only once it has landed WHOLE
+  and its buffers are held until it does. The worst word-aligned offset is `LINE_BYTES - 4`, so the
+  bound is `L <= COPY_MAX_INFLIGHT * LINE_BYTES - (LINE_BYTES - 4)` = **900 bytes** at the shipped
+  geometry (`ceil((124 + 900) / 128) = 8` exactly). Spec §2.7.2 carries it as a legality row and the
+  functional model rejects a violating descriptor with `PANIC_COPY_DESC` over the worst row, so this
+  unit assumes it exactly as it assumes the alignment rules.
 - **Status / ladder:** L0 (`rtl_lint_copy_engine`, `rtl_lint_copy_engine_single_port`,
   `rtl_lint_copy_engine_shallow_fifo`, `rtl_yosys_smoke_copy_engine`, plus the probe top's own
   `rtl_lint_synth_probe_copy_engine` / `rtl_yosys_smoke_synth_probe_copy_engine`); L1 **SMOKE only** --

@@ -18,6 +18,9 @@
 //                          "... init_kernel()/reset() clears the copy shape"
 //   Legality (0xB)      -> "CopyEngine ISA: illegal descriptors panic ..." (+
 //                          the no-CPSHAPE and effect-suppression cases)
+//   Row fits the file   -> the covering-line rows of both legality tables, and
+//                          "CopyEngine ISA: the row-length rule faults at the
+//                          CPASYNC ..."
 //   Global OOB (0x7)    -> "CopyEngine ISA: out-of-bounds source ..."
 //   Warp uniformity     -> "CopyEngine ISA: partial active mask panics ..."
 //   CPWAIT no-op        -> "CopyEngine ISA: CPWAIT is an architectural no-op"
@@ -84,6 +87,31 @@ uint32_t ref_tile_dest(uint32_t dest_base, uint32_t row_bytes, uint32_t r,
     uint32_t d = dest_base + (r / 16u) * (row_bytes / 16u) * 256u +
                  (j / 16u) * 256u + (r % 16u) * 16u + (j % 16u);
     return d ^ ((d >> 4) & 0x70u);
+}
+
+// --- covering-line geometry -------------------------------------------------
+// The "a row fits the line-buffer file" rule (spec sec 2.7.2) is evaluated
+// against the DEFAULT geometry these fixtures run at: cache_line_size_bytes =
+// 128 and copy_engine_max_inflight = 8. A row is legal iff
+//   ceil((offset_in_line + L) / 128) <= 8   <=>   offset_in_line + L <= 1024,
+// where offset_in_line = (G + r*S) mod 128 for EVERY row r. The worst
+// word-aligned offset is 124 (S % 4 == 0 and G % 4 == 0 make 125..127
+// unreachable), which caps L at 900 there and at 1024 at a line-aligned G.
+// Every table row below is derived from that inequality alone -- the spec's
+// arithmetic, not the model's.
+constexpr uint32_t kLineBytes = 128;
+constexpr uint32_t kInflightBudget = 8;
+constexpr uint32_t kWorstOffset = kLineBytes - 4;              // 124
+constexpr uint32_t kGLineAligned = 0x1000;                     // offset 0
+constexpr uint32_t kGWorstOffset = kGLineAligned + kWorstOffset;  // offset 124
+// L bounds that follow, at the two offsets the tables pin.
+constexpr uint32_t kMaxLAtWorstOffset = 900;   // 124 + 900 == 1024
+constexpr uint32_t kMaxLAtLineAligned = 1024;  //   0 + 1024 == 1024
+
+// The tables are only meaningful at the geometry they were derived for.
+void require_default_geometry(const SimConfig& c) {
+    REQUIRE(c.cache_line_size_bytes == kLineBytes);
+    REQUIRE(c.copy_engine_max_inflight == kInflightBudget);
 }
 
 // A one-instruction program: CPASYNC with G in x1 and D in x2.
@@ -413,7 +441,47 @@ TEST_CASE("CopyEngine ISA: illegal descriptors panic with cause 0xB",
         {"TILE D % 256 != 0",  64, 16, 64, isa::COPY_MODE_TILE,   0x1000, 0x110},
         {"reserved mode 2",    64, 4,  64, 2,                     0x1000, 0x100},
         {"reserved mode 15",   64, 4,  64, 15,                    0x1000, 0x100},
+
+        // ---- "a row fits the line-buffer file" (spec sec 2.7.2) -----------
+        // Every row here needs NINE 128-B line buffers where the file holds
+        // eight, and violates nothing else. The engine holds a row's whole
+        // covering set until the row is written, so these could not assemble
+        // at all -- they fault at issue rather than running slowly.
+        //
+        // The bound is a function of the intra-line OFFSET, not of L alone:
+        // at the worst word-aligned offset (124) the cap is 900, and L % 4 == 0
+        // makes 901..903 unencodable, so 904 is the first illegal length there.
+        {"L = 904 at the worst word-aligned offset (124)",
+         1024, 1, kMaxLAtWorstOffset + 4, isa::COPY_MODE_LINEAR,
+         kGWorstOffset, 0x100},
+        // ... while at a line-aligned G the cap is 1024, so only 1028 fails.
+        {"L = 1028 at a line-aligned G",
+         1024, 1, kMaxLAtLineAligned + 4, isa::COPY_MODE_LINEAR,
+         kGLineAligned, 0x100},
+        // THE WORST ROW IS NOT ROW 0. S = 4 off a line-aligned G walks the
+        // offset up by 4 per row: row 0 sits at 0 (904 fits in eight lines)
+        // and row 31 at 124 (it does not). A check that probed only row 0 --
+        // or only the first few rows -- would wrongly admit this.
+        {"S = 4, R = 32: row 31 (offset 124) overflows though row 0 fits",
+         4, 32, kMaxLAtWorstOffset + 4, isa::COPY_MODE_LINEAR,
+         kGLineAligned, 0x100},
+        // The same claim at the minimum row count that can express it: S = 64
+        // gives period 2, so row 1 sits at offset 64 and is the only offender.
+        {"S = 64, R = 2: row 1 (offset 64) overflows though row 0 fits",
+         64, 2, 964, isa::COPY_MODE_LINEAR, kGLineAligned, 0x100},
+        // S = 0 pins every row at row 0's offset (period 1), so the row-0
+        // bound is the whole descriptor's bound.
+        {"S = 0, L = 904 with every row at offset 124",
+         0, 8, kMaxLAtWorstOffset + 4, isa::COPY_MODE_LINEAR,
+         kGWorstOffset, 0x100},
+        // TILE mode obeys the same capacity rule, but its own L % 16 == 0 rule
+        // moves the boundary: 912 is the first 16-B multiple past 900. D is
+        // 256-B aligned and L is a 16-B multiple, so the covering-line rule is
+        // the only violation.
+        {"TILE L = 912 at offset 124",
+         1024, 16, 912, isa::COPY_MODE_TILE, kGWorstOffset, 0x1000},
     };
+    require_default_geometry(make_config());
     for (const Case& c : cases) {
         INFO("descriptor violation: " << c.name);
         CopyFixture f(c.gsrc, c.sdst, c.stride, c.rows, c.row_bytes, c.mode,
@@ -439,26 +507,188 @@ TEST_CASE("CopyEngine ISA: a panicking descriptor writes nothing",
     }
 }
 
+TEST_CASE("CopyEngine ISA: the row-length rule faults at the CPASYNC with no "
+          "prefix row written",
+          "[functional][copy][panic]") {
+    // WHEN the capacity rule is evaluated, and WHAT it may leave behind (spec
+    // sec 2.7.2: "checked at issue ... the fault registers at issue on the
+    // committed path with the descriptor's own writes suppressed -- no byte is
+    // copied").
+    //
+    // Two separate claims, and the descriptor is chosen so both have teeth:
+    //
+    //   1. The check belongs to the CPASYNC, not to the CPSHAPE that latched
+    //      the shape. CPSHAPE validates nothing (a shape is only illegal in
+    //      combination with a base), so it must execute cleanly and the fault
+    //      must land on the CPASYNC's PC.
+    //   2. NOTHING is copied -- not even the rows that would have fitted. With
+    //      S = 4 off a line-aligned G, rows 0..30 each fit the eight-buffer
+    //      file on their own and only row 31 (offset 124) does not, so a model
+    //      that validated each row as the walker reached it would have written
+    //      31 rows x 904 B into the scratchpad before faulting. Zero bytes may
+    //      appear anywhere.
+    auto config = make_config();
+    require_default_geometry(config);
+    config.kernel_args[0] = 4;                       // x1 = S
+    config.kernel_args[1] = isa::pack_copy_shape(32, kMaxLAtWorstOffset + 4,
+                                                 isa::COPY_MODE_LINEAR);  // x2
+    config.kernel_args[2] = kGLineAligned;           // x3 = G (offset 0)
+    config.kernel_args[3] = 0x100;                   // x4 = D
+    FunctionalModel model(config);
+    model.init_kernel(config);
+    fill_global(model.memory(), kGLineAligned, 8192);
+    model.instruction_memory().write(0, CPSHAPE(1, 2));
+    model.instruction_memory().write(1, CPASYNC(3, 4));
+
+    // Claim 1: the CPSHAPE is clean, and the CPASYNC is what faults.
+    model.execute(0, 0);
+    REQUIRE_FALSE(model.is_panicked());
+    const auto evt = model.execute(0, 4);
+    REQUIRE(model.is_panicked());
+    CHECK(model.panic_cause() == isa::PANIC_COPY_DESC);
+    CHECK(model.panic_pc() == 4);
+    CHECK(model.panic_warp() == 0);
+    // The resolved descriptor still rides the trace event -- that capture is
+    // pure observation, deliberately taken ahead of the legality gate so a
+    // faulting descriptor stays visible to a trace consumer.
+    CHECK(evt.decoded.type == InstructionType::COPY_ASYNC);
+    CHECK(evt.copy_src_base == kGLineAligned);
+    CHECK(evt.copy_row_stride == 4);
+
+    // Claim 2: the WHOLE scratchpad is still at its launch value -- no prefix
+    // row, no partial row, no first word.
+    for (uint32_t w = 0; w < model.shared_memory().num_words(); ++w) {
+        REQUIRE(model.shared_memory().read32(w * 4) == 0);
+    }
+    // And no architectural side effect anywhere else: CPASYNC has no rd, so
+    // every register still holds its launch argument (x1..x4) or zero.
+    for (uint32_t r = 1; r < NUM_REGS; ++r) {
+        const uint32_t expect = r <= 4 ? config.kernel_args[r - 1] : 0u;
+        REQUIRE(model.register_file().read(0, 0, static_cast<uint8_t>(r))
+                == expect);
+    }
+}
+
 TEST_CASE("CopyEngine ISA: legal boundary descriptors do NOT panic",
           "[functional][copy]") {
     // The mirror of the table above: the exact boundary values that the rules
     // ALLOW must still copy (an over-strict check is as wrong as a missing one).
     struct Case {
         const char* name;
-        uint32_t stride, rows, row_bytes, mode, sdst;
+        uint32_t stride, rows, row_bytes, mode, gsrc, sdst;
     };
     const Case cases[] = {
-        {"LINEAR minimum L = 4",      4,  1, 4,  isa::COPY_MODE_LINEAR, 0x104},
-        {"LINEAR S = 0 (broadcast)",  0,  4, 16, isa::COPY_MODE_LINEAR, 0x100},
-        {"TILE minimum L = 16",       16, 16, 16, isa::COPY_MODE_TILE,  0x100},
-        {"TILE R not a multiple of 16", 64, 8, 64, isa::COPY_MODE_TILE, 0x100},
+        {"LINEAR minimum L = 4",      4,  1, 4,  isa::COPY_MODE_LINEAR,
+         0x1000, 0x104},
+        {"LINEAR S = 0 (broadcast)",  0,  4, 16, isa::COPY_MODE_LINEAR,
+         0x1000, 0x100},
+        {"TILE minimum L = 16",       16, 16, 16, isa::COPY_MODE_TILE,
+         0x1000, 0x100},
+        {"TILE R not a multiple of 16", 64, 8, 64, isa::COPY_MODE_TILE,
+         0x1000, 0x100},
+
+        // ---- "a row fits the line-buffer file", the ALLOWED side ----------
+        // The exact mirrors of the illegal rows above. An over-strict capacity
+        // check -- one that ignored the offset, or that probed rows the
+        // descriptor does not have -- would reject these, and rejecting a
+        // legal descriptor is as wrong as admitting an illegal one.
+        //
+        // 124 + 900 == 1024 == eight whole lines: the largest row the file can
+        // hold at the worst word-aligned offset.
+        {"L = 900 exactly fills the file at offset 124",
+         1024, 1, kMaxLAtWorstOffset, isa::COPY_MODE_LINEAR,
+         kGWorstOffset, 0x100},
+        // The SAME L that overflows at offset 124 fits at a line-aligned G --
+        // the bound is a property of the offset, not of L.
+        {"L = 904 fits at a line-aligned G",
+         1024, 1, kMaxLAtWorstOffset + 4, isa::COPY_MODE_LINEAR,
+         kGLineAligned, 0x100},
+        {"L = 1024 fills all eight buffers at a line-aligned G",
+         1024, 2, kMaxLAtLineAligned, isa::COPY_MODE_LINEAR,
+         kGLineAligned, 0x100},
+        // S = 4, one row short of the offender: row 30 sits at offset 120 and
+        // 120 + 904 == 1024 still fits. The R = 32 twin above must fault and
+        // this one must not, which is what makes the probe count exact rather
+        // than merely conservative.
+        {"S = 4, R = 31: the worst row (offset 120) still fits",
+         4, 31, kMaxLAtWorstOffset + 4, isa::COPY_MODE_LINEAR,
+         kGLineAligned, 0x100},
+        // R below the offset sequence's period: only the rows that EXIST are
+        // probed (min(R, period)), so rows 0..7 (offsets 0..28) are the whole
+        // question and the row-31 offset never arises.
+        {"S = 4, R = 8: only the rows that exist are probed",
+         4, 8, kMaxLAtWorstOffset + 4, isa::COPY_MODE_LINEAR,
+         kGLineAligned, 0x100},
+        // R far beyond the period, at the largest encodable R (12-bit field):
+        // the offset sequence has repeated 128 times, and L = 900 clears the
+        // worst offset it ever reaches, so the descriptor is legal however
+        // long it runs.
+        {"S = 4, R = 4095: the offset sequence never leaves its period",
+         4, 4095, kMaxLAtWorstOffset, isa::COPY_MODE_LINEAR,
+         kGLineAligned, 0x100},
+        {"S = 64, R = 2: both offsets (0, 64) fit at L = 960",
+         64, 2, 960, isa::COPY_MODE_LINEAR, kGLineAligned, 0x100},
+        {"S = 0, L = 900 with every row at offset 124",
+         0, 8, kMaxLAtWorstOffset, isa::COPY_MODE_LINEAR,
+         kGWorstOffset, 0x100},
+        // TILE's largest 16-B multiple that fits at offset 124 (124 + 896 ==
+        // 1020, eight lines); its 912 twin above must fault.
+        {"TILE L = 896 at offset 124",
+         1024, 16, 896, isa::COPY_MODE_TILE, kGWorstOffset, 0x1000},
     };
+    require_default_geometry(make_config());
     for (const Case& c : cases) {
         INFO("legal descriptor: " << c.name);
-        CopyFixture f(0x1000, c.sdst, c.stride, c.rows, c.row_bytes, c.mode,
+        CopyFixture f(c.gsrc, c.sdst, c.stride, c.rows, c.row_bytes, c.mode,
                       /*src_bytes=*/4096);
         f.run();
         REQUIRE_FALSE(f.model.is_panicked());
+    }
+}
+
+TEST_CASE("CopyEngine ISA: the row-length bound scales with the geometry",
+          "[functional][copy][panic]") {
+    // "It scales with both parameters" (spec sec 2.7.2). The rule is
+    // ceil((offset + L) / cache_line_size_bytes) <= copy_engine_max_inflight,
+    // not a hard-coded 900/1024 -- so a build with a SMALLER buffer file
+    // rejects rows the default geometry admits, at exactly the shrunken bound.
+    // A check written against the default numbers would pass every case above
+    // and fail every one here.
+    struct Case { uint32_t inflight, row_bytes; bool legal; };
+    const Case cases[] = {
+        // Two 128-B buffers: a line-aligned row may be 256 B, no more.
+        {2, 256, true},
+        {2, 260, false},
+        // The length the DEFAULT eight-buffer file accepts is far past it.
+        {2, kMaxLAtLineAligned, false},
+        // Four buffers: the bound doubles again, and 260 becomes legal.
+        {4, 260, true},
+        {4, 512, true},
+        {4, 516, false},
+    };
+    for (const Case& c : cases) {
+        INFO("copy_engine_max_inflight = " << c.inflight
+             << ", L = " << c.row_bytes << (c.legal ? " (legal)" : " (illegal)"));
+        auto config = make_config();
+        config.copy_engine_max_inflight = c.inflight;
+        config.kernel_args[0] = 1024;                          // x1 = S
+        config.kernel_args[1] = isa::pack_copy_shape(2, c.row_bytes,
+                                                     isa::COPY_MODE_LINEAR);
+        config.kernel_args[2] = kGLineAligned;                 // x3 = G
+        config.kernel_args[3] = 0x100;                         // x4 = D
+        FunctionalModel model(config);
+        model.init_kernel(config);
+        model.instruction_memory().write(0, CPSHAPE(1, 2));
+        model.instruction_memory().write(1, CPASYNC(3, 4));
+        model.execute(0, 0);
+        model.execute(0, 4);
+        if (c.legal) {
+            REQUIRE_FALSE(model.is_panicked());
+        } else {
+            REQUIRE(model.is_panicked());
+            REQUIRE(model.panic_cause() == isa::PANIC_COPY_DESC);
+            REQUIRE(model.panic_pc() == 4);
+        }
     }
 }
 

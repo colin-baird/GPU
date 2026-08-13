@@ -795,7 +795,35 @@ void WarpScheduler::evaluate() {
         // binary never pushes, so this stays 0.
         stats_.divergence_stack_peak = func_model_.divergence_stack_peak();
         out.prediction = selected_entry.prediction;
-        output_.set_next(out);
+
+        // A FAULTING CPASYNC IS NEITHER COUNTED NOR DISPATCHED (spec sec
+        // 2.7.2, sec 4.8.4). Its execute() above is the fault-registration
+        // point for an illegal descriptor (cause 0xB) and for an out-of-bounds
+        // global source (0x7), and the spec is explicit that such a CPASYNC
+        // moves no byte and increments no counter. Its two issue-side effects
+        // -- the hand-off to the engine and the outstanding-copy increment --
+        // are therefore suppressed together, which is EBREAK's issue-consumed
+        // shape applied to one faulting op rather than to a whole opcode.
+        //
+        // SUPPRESSING BOTH IS THE POINT, and suppressing only one would be
+        // worse than suppressing neither: the counter is decremented by the
+        // engine's completion alone, so a descriptor that is counted but never
+        // handed over leaves the count permanently non-zero and the panic
+        // drain's quiescence check (spec sec 6.5) can never see zero -- the
+        // halt then waits out the drain's escape hatch instead of retiring on
+        // its own cause. The flush cascade cannot compensate this one: it
+        // repairs descriptors caught in the issue->accept travel window, and
+        // this descriptor never enters that window.
+        //
+        // `is_panicked()` here means THIS instruction faulted: issue is
+        // inhibited from the tick the panic is observed onward, so no later
+        // instruction can reach this point behind an already-latched fault.
+        const bool copy_desc_faulted =
+            selected_entry.decoded.type == InstructionType::COPY_ASYNC &&
+            func_model_.is_panicked();
+        if (!copy_desc_faulted) {
+            output_.set_next(out);
+        }
 
         // Stage the pop. Staging the pop keeps the buffer's committed state
         // stable across the rest of this cycle's reads. The per-warp
@@ -858,8 +886,14 @@ void WarpScheduler::evaluate() {
         } else if (target == ExecUnit::COPY) {
             // COPY reserves no writeback-bitmap slot (off-arbiter, spec sec
             // 4.6.2/4.7) and arms no unit_busy_ countdown -- backpressure is
-            // the copy-FIFO occupancy gate above. Advance its issued-total.
-            copy_issued_total_.set_next(copy_issued_total_.next() + 1);
+            // the copy-FIFO occupancy gate above. Advance its issued-total,
+            // unless the descriptor faulted and so was never handed over: the
+            // gate reads this total minus the engine's committed pushes, and
+            // a descriptor the engine never receives would otherwise hold a
+            // FIFO slot open for the rest of the run.
+            if (!copy_desc_faulted) {
+                copy_issued_total_.set_next(copy_issued_total_.next() + 1);
+            }
         } else if (target != ExecUnit::NONE) {
             // Arm the structural-hazard countdown for iterative units.
             // MULTIPLY's spacing is the runtime drain-group count (its lane
@@ -916,7 +950,8 @@ void WarpScheduler::evaluate() {
         // completion wire (CopyEngine::commit()) decrements it asynchronously
         // when that descriptor's LAST scratchpad write commits. CPSHAPE (ALU)
         // and CPWAIT (issue-consumed) touch no counter.
-        if (scoreboard_ != nullptr && d.type == InstructionType::COPY_ASYNC) {
+        if (scoreboard_ != nullptr && d.type == InstructionType::COPY_ASYNC &&
+            !copy_desc_faulted) {
             scoreboard_->increment_outstanding_copy(selected_warp);
         }
 

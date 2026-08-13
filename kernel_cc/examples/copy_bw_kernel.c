@@ -4,8 +4,9 @@
  * Warp 0 streams global memory into the scratchpad through the async copy
  * engine and does nothing else: no tensor-array work, no epilog. The only
  * consumer of the fetched bytes is the scratchpad itself, so the achieved read
- * bandwidth is bounded by the engine's outstanding-read budget
- * (`copy_engine_max_inflight`) and the external memory, never by a downstream
+ * bandwidth is bounded by the engine's line-buffer budget
+ * (`copy_engine_max_inflight`, which bounds RESIDENT lines -- a buffer is held
+ * until its row is written) and the external memory, never by a downstream
  * unit's ability to drain. That is what separates a supply-side bandwidth
  * measurement from a demand-limited one: in a real matmul the systolic array
  * paces the fetcher, and the bandwidth observed there says more about the array

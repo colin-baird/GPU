@@ -275,9 +275,11 @@
 //     WHOLE and its buffers are held until it does. The worst word-aligned
 //     offset is LINE_BYTES - 4, so the bound is L <= COPY_MAX_INFLIGHT *
 //     LINE_BYTES - (LINE_BYTES - 4) = 900 bytes at the shipped geometry
-//     (ceil((124 + 900) / 128) = 8 exactly). Spec §4.6.2 bounds neither L nor the buffer residency,
-//     and the timing model does not hit the bound because its line buffers
-//     carry no data — see DIVERGENCES, D2.
+//     (ceil((124 + 900) / 128) = 8 exactly). This is a DESCRIPTOR-LEGALITY
+//     rule, spec §2.7.2: the issue-stage PANIC_COPY_DESC gate rejects a
+//     violating descriptor over the worst row offset, so no such descriptor
+//     reaches this unit and the bound is unguarded here for the same reason
+//     the alignment rules are.
 //   - `acc_valid_q` while `fifo_full_q` is illegal (the `fifo_ram` push
 //     contract, carried up); the scheduler's copy-FIFO occupancy gate (spec
 //     §4.3) is what makes it so, off `fifo_size_q` / `fifo_pushes_q`.
@@ -286,37 +288,55 @@
 //     never refused.
 //
 // ---------------------------------------------------------------------
-// REGISTERED DIVERGENCES vs the timing model (resolved at convergence, not
-// incrementally — the small-divergence policy)
+// DIVERGENCES vs the timing model — ALL RESOLVED AT CONVERGENCE. The sim was
+// realigned to this unit ONCE, and the architectural notes each divergence
+// forced now live in the spec (§2.7.2's row-length legality rule, §4.6.2's
+// line-buffer lifetime, row window and write cadence). What follows is the
+// record of what moved and why, not a list of open items: this unit and
+// `CopyEngine` now agree cycle for cycle, and any future difference is a bug
+// in one of them.
 //
 //   D1  The engine yields the shared read slot on a COMBINATIONAL peek that
 //       reports the cache's SAME-CYCLE staging decision, where the sim peeks
-//       the pre-flop request slot. Same meaning, one boundary earlier; the
-//       cluster mux is where the peek is produced (`lsu_mem_if`'s AMBIGUITY 1).
+//       the pre-flop request slot. ZERO-CONTENT: the cluster taps the term the
+//       cache registers into its request, so both forms carry the same
+//       information on the same cycle relative to the deciding client
+//       (`lsu_mem_if`'s AMBIGUITY 1, resolved). Nothing changed in the sim.
 //   D2  A LINE BUFFER IS HELD UNTIL ITS ROW IS WRITTEN, not until its response
-//       returns. The sim frees a slot at the response pop, so it sustains
-//       COPY_MAX_INFLIGHT outstanding READS at all times; this unit sustains
-//       COPY_MAX_INFLIGHT RESIDENT lines, which is the physically necessary
-//       reading of "each outstanding read holds one line buffer" (spec
-//       §4.6.2) once the buffers hold real bytes.
+//       returns — COPY_MAX_INFLIGHT RESIDENT lines rather than
+//       COPY_MAX_INFLIGHT outstanding READS, which is the physically necessary
+//       reading of "each outstanding read holds one line buffer" once the
+//       buffers hold real bytes. SIM REALIGNED: `CopyEngine` frees a slot at
+//       the row write, and the lifetime is now spec text (§4.6.2, Line
+//       buffers) together with the row-length legality rule it forces
+//       (§2.7.2), which the functional model checks at issue.
 //   D3  A row that follows an ALREADY-READY row inside one grant window costs
 //       TWO BUBBLE CYCLES for the formatter's entry priming (last group at Q,
 //       next row's first group at Q+3); the sim writes back-to-back ready rows
 //       with no gap. UNCHANGED by D6 — see ROW ENTRY for why the margin is free
-//       on this path. The remedy, if a workload ever needs it, is to start the
-//       next row's priming on the current row's last presentation (the read
-//       port is already idle there).
+//       on this path. SIM REALIGNED: the bubble is the formatter's, modelled
+//       as such, and spec §4.6.2's Write cadence carries it. The remedy, if a
+//       workload ever needs it, is to start the next row's priming on the
+//       current row's last presentation (the read port is already idle there).
 //   D4  The presented records reach the bank ports WNET_LAT = 2 cycles later
 //       (the write network's pipeline). The engine self-serializes by grant so
 //       nothing here tracks the landing, and BOTH outward-facing "it is done"
 //       signals are fired at the PRESENTATION — the sim's commit cadence:
 //       `comp_valid_q` (the §8 counter decrement `CPWAIT` releases on) and
 //       `busy_q` (the §6.5 drain predicate). Each therefore leads the bytes
-//       actually being in the banks by WNET_LAT. Whether either should instead
-//       track the landing is the open question at convergence; the drain
-//       predicate is the sharper half of it, since end-of-kernel reads it.
+//       actually being in the banks by WNET_LAT. RESOLVED AT CONVERGENCE AS
+//       ZERO-CONTENT, both halves KEPT AT THE PRESENTATION: the sim fires the
+//       same two events on the same cycle, so nothing diverges to realign.
+//       Tracking the landing instead would be a spec change to what `CPWAIT`
+//       and the §6.5 drain predicate mean, not a fidelity fix — and it would
+//       be the wrong one: the write network cannot drop or reorder a presented
+//       group, so the two cycles are transport, exactly as a store retiring
+//       into a posted write is done when it is handed over.
 //   D5  The row window is BOUNDED at COPY_MAX_INFLIGHT + 1 entries and the
-//       walker stalls when it is full; the sim's row deque is unbounded.
+//       walker stalls when it is full; the sim's row deque was unbounded. SIM
+//       REALIGNED to the same bound (spec §4.6.2, Row window). It binds on
+//       neither side: D2's lifetime keeps every live row holding a buffer, so
+//       the free-slot gate stops the walker one entry sooner.
 //   D6  ON THE ACQUIRE PATH ONLY, a row's first group stands one cycle later
 //       than it otherwise would: the formatter primes off the COMMITTED
 //       `row_ready` rather than the pop that makes it true, which is the
@@ -324,9 +344,11 @@
 //       the pop at P presents at P+3 instead of P+2 and the first owned cycle
 //       goes to priming. It costs NOTHING between back-to-back ready rows
 //       inside one grant window (D3's two-cycle bubble is unchanged), because
-//       the formatter could not have loaded any earlier there. The sim's line
-//       buffers carry no data, so it has no counterpart to charge; the path is
-//       DRAM-bound in practice. The remedy, if a workload ever needs it, is a
+//       the formatter could not have loaded any earlier there. SIM REALIGNED:
+//       readiness is a registered look-ahead there too, so the acquire path
+//       costs the same three cycles in both, and spec §4.6.2's Write cadence
+//       states the transport contract the margin rests on. The path is
+//       DRAM-bound in practice; the remedy, if a workload ever needs it, is a
 //       lane-wise write-to-read bypass on the buffer file, not a shorter
 //       margin.
 //

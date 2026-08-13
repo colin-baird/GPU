@@ -7,8 +7,10 @@
 // array, no SIMT loads, no epilog. That is the point. In a matmul the systolic
 // array paces the fetcher, so the bandwidth measured there is demand-limited
 // and reveals little about memory; here the only constraints are the engine's
-// outstanding-read budget (--copy-engine-inflight) and the external memory
-// model, which is what makes a concurrency-vs-bandwidth sweep meaningful.
+// line-buffer budget (--copy-engine-inflight, which bounds resident lines --
+// a buffer is held until its row is written, spec sec 4.6.2) and the external
+// memory model, which is what makes a concurrency-vs-bandwidth sweep
+// meaningful.
 //
 // Reports achieved read bandwidth, mean external read latency, and the implied
 // average line reads in flight (Little's law: reads/cycle x latency) so a
@@ -17,11 +19,14 @@
 #include "gpu_sim/config.h"
 #include "gpu_sim/elf_loader.h"
 #include "gpu_sim/functional/functional_model.h"
+#include "gpu_sim/isa.h"
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <numeric>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
@@ -61,7 +66,12 @@ Options parse_options(int argc, char* argv[]) {
             std::cerr
                 << "Usage: " << argv[0]
                 << " [--descriptors=N] [--rows=R] [--row-bytes=L] [--stride=S]\n"
+                   "         (a row must fit the engine's line buffers: the cache lines it\n"
+                   "          covers may not exceed --copy-engine-inflight, spec 2.7.2 --\n"
+                   "          L <= 900 at the 8-buffer default, and the sweep must raise the\n"
+                   "          budget before it raises L)\n"
                    "         [--num-warps=N] [--copy-engine-inflight=N] [--num-mshrs=N]\n"
+                   "                            (inflight must be a power of two)\n"
                    "         [--store-words=N]   (per-lane stores on warps 1.., 0 = none)\n"
                    "         [--memory-backend=<fixed|dramsim3>] [--dramsim3-config-path=<f.ini>]\n"
                    "         [--fpga-clock-mhz=<MHz>] [--max-cycles=N] [--json]\n";
@@ -133,6 +143,35 @@ int main(int argc, char* argv[]) {
         config.kernel_args[4] = o.stride;
         config.kernel_args[5] = o.store_words;
         config.validate();
+
+        // A ROW MUST FIT THE LINE-BUFFER FILE (spec 2.7.2). This bench is the
+        // one place the shape and the budget are BOTH swept from the command
+        // line, so an out-of-bound pair is a plausible typo rather than a
+        // kernel bug -- and its symptom would otherwise be a PANIC_COPY_DESC
+        // from a kernel that reads as correct. The check is the functional
+        // model's own, over the worst row: the sweep uses a uniform stride, so
+        // the row offset is periodic and probing the first period is exact.
+        {
+            const uint32_t line = config.cache_line_size_bytes;
+            const uint32_t period = line / std::gcd(o.stride % line, line);
+            uint32_t worst_lines = 0;
+            for (uint32_t r = 0; r < std::min(o.rows, period); ++r) {
+                worst_lines = std::max(
+                    worst_lines,
+                    isa::copy_row_lines(kGlobalSrcBase + r * o.stride,
+                                        o.row_bytes, line));
+            }
+            if (worst_lines > config.copy_engine_max_inflight) {
+                std::cerr << "copy_bw_cc_bench: --row-bytes=" << o.row_bytes
+                          << " at --stride=" << o.stride << " spans "
+                          << worst_lines << " cache lines in its worst row, "
+                             "over the engine's --copy-engine-inflight="
+                          << config.copy_engine_max_inflight
+                          << " line buffers (spec 2.7.2). Raise the budget or "
+                             "shorten the row.\n";
+                return 1;
+            }
+        }
 
         FunctionalModel model(config);
         config.start_pc = load_program(model, COPY_BW_CC_KERNEL_ELF);

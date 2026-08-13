@@ -217,7 +217,7 @@ internal identifiers; the names are what Perfetto displays.
 | Hardware Blocks (200) | 9 | Writeback | Writeback arbiter activity. |
 | Hardware Blocks (200) | 10 | Panic | Panic drain state. |
 | Hardware Blocks (200) | 11 | Shared Memory | `SharedMemoryUnit` activity slices (per-warp scratchpad access, bank-conflict drain). |
-| Hardware Blocks (200) | 12 | Copy Engine | `CopyEngine` activity slices (command-FIFO depth, outstanding line reads, pending rows, write-port ownership). |
+| Hardware Blocks (200) | 12 | Copy Engine | `CopyEngine` activity slices (command-FIFO depth, resident line buffers, pending rows, write-port ownership). |
 | Counters (300) | 1 | Timing Counters | Host track for all per-cycle counter samples (§3.6). |
 
 ### 3.4 Warp state track
@@ -367,7 +367,7 @@ Slices on the hardware tracks describe per-block occupancy. Each has a track-spe
 | Writeback | `commit` if arbiter committed, `pending` if ≥1 source ready but not committed, empty otherwise | `cycle`, `warp`, `dest_reg` (on commit) or `cycle`, `ready_sources` (on pending) |
 | Panic | `panic_drain` while active | `cycle`, `panic_warp`, `step` |
 | Shared Memory | `busy` while a SHLD/SHST access is in flight in the `SharedMemoryUnit` | `cycle`, `warp` (optional, active warp), `cycles_remaining` (BRAM-latency + bank-conflict drain countdown), `shared_fifo_depth` (current `shared_mem_fifo_` size) |
-| Copy Engine | `busy` while the `CopyEngine`'s command FIFO holds work or a line read is outstanding | `cycle`, `fifo_depth` (committed command-FIFO size), `inflight_lines` (outstanding global line reads, ≤ `copy_engine_max_inflight`), `pending_rows` (started-but-unwritten descriptor rows), `write_port_owned` (bool — the engine holds the scratchpad write-port grant, §5.7) |
+| Copy Engine | `busy` while the `CopyEngine`'s command FIFO holds work or a line buffer is held | `cycle`, `fifo_depth` (committed command-FIFO size), `inflight_lines` (**resident** line buffers — claimed at their read's issue, released when their row is written, ≤ `copy_engine_max_inflight`), `pending_rows` (started-but-unwritten descriptor rows), `write_port_owned` (bool — the engine holds the scratchpad write-port grant, §5.7) |
 
 Empty hardware slices (key = `""`) flush the currently open slice and produce
 no new one — this is how the tracks become dashed/empty in Perfetto.
@@ -980,9 +980,12 @@ address) — the same units the MEMORY stream's `line_addr` uses.
 
 **`id`** is `num_mshrs + slot`, the engine's line-buffer index offset into the
 shared transport's id space. It is the join key to the MEMORY stream. Slots
-are reused as soon as a line lands, so an id is unique only among
-*concurrently outstanding* reads — the pairing rule is
-first-unmatched-issue-with-this-id, not id-as-key-over-the-file.
+come from a **ring** and a slot is not reusable until the row it covers has
+been WRITTEN, not when its line lands (spec §4.6.2), so an id is unique across
+every read whose row is still in flight — a longer window than
+"concurrently outstanding", and the issue order of ids is the ring's order.
+The pairing rule is still first-unmatched-issue-with-this-id rather than
+id-as-key-over-the-file, because the ring wraps.
 
 **`group_idx`** is 0-based within its row and counts up; a row costs
 `ceil(L / (4 × shared_mem_banks))` groups (spec §4.6.2), which is `1` for
@@ -1434,14 +1437,14 @@ inertness property the engine's introduction was gated on.
 | Field | Meaning |
 |-------|---------|
 | `copy_descriptors_completed` | Descriptors whose **last scratchpad write committed** — the `CPWAIT` release event (§4.6.2). Incremented in `CopyEngine::commit()`; completions are strictly serialized through the command-FIFO head, at most one per cycle, in arrival order. Equals the number of `CPASYNC`s issued on a completed run. |
-| `copy_rows_written` | Descriptor rows fully written to the scratchpad under the write-port grant. A row costs `ceil(row_bytes / (4 · shared_mem_banks))` port-owned cycles (one per conflict-free bank-row group), so this counts *rows*, not cycles. Sums to `Σ rows` over all completed descriptors. |
+| `copy_rows_written` | Descriptor rows fully written to the scratchpad under the write-port grant. A row costs `ceil(row_bytes / (4 · shared_mem_banks))` port-owned cycles (one per conflict-free bank-row group) plus the two formatter re-prime cycles every row pays before its first group (§4.6.2 *Write cadence*), so this counts *rows*, not cycles. Sums to `Σ rows` over all completed descriptors. |
 | `copy_line_reads` | Covering global line reads the row walker issued onto the shared transport: `ceil((offset_in_line + L) / cache_line_size_bytes)` per row, where `offset_in_line = (G + r·S) mod cache_line_size_bytes`. An **unaligned** source base costs an extra read per row — the direct diagnostic for a descriptor whose `G`/`S` are not line-friendly. |
 | `copy_engine_busy_cycles` | Cycles the command FIFO held work (or a descriptor was accepted this cycle) — the engine's occupancy/utilization measure, the peer of `tensor_tile_cycles`. Gated on a this-cycle scratch flag so a writeback-stall-frozen cycle is not double-counted. |
-| `copy_inflight_histogram[N]` | Cycles on which exactly `N` of the engine's line buffers held an unreturned external read, sampled at `commit()` after the cycle's claims and releases (33 bins; occupancy ≥ 32 saturates into the last). **Index 0 is the burstiness reading**: aggregate bandwidth cannot tell a fetcher that sustains a moderate rate from one alternating between saturated and idle, and the two want opposite fixes. A steady engine is unimodal near its budget; a bimodal 0-and-budget split means the consumer, not memory, is setting the rate. |
-| `copy_mem_wait_cycles` | Busy cycles on which **no row was written while at least one line read was outstanding** — the memory-latency exposure the in-flight budget exists to hide. Raising `copy_engine_max_inflight` should shrink this with the row/line/descriptor totals unchanged; if it does not, the bottleneck is the write port or the request slot, not memory concurrency. |
+| `copy_inflight_histogram[N]` | Cycles on which exactly `N` of the engine's line buffers were **resident** — claimed when their read issued, released only when the row they cover was written (§4.6.2) — sampled at `commit()` after the cycle's claims and releases (33 bins; occupancy ≥ 32 saturates into the last). It is buffer occupancy, not outstanding-read count: a landed line still holds its buffer while its row waits to be written, so the two differ whenever the write path, not memory, is the constraint. **Index 0 is the burstiness reading**: aggregate bandwidth cannot tell a fetcher that sustains a moderate rate from one alternating between saturated and idle, and the two want opposite fixes. A steady engine is unimodal near its budget; a bimodal 0-and-budget split means the consumer, not memory, is setting the rate. |
+| `copy_mem_wait_cycles` | Busy cycles on which **no row was written while at least one line read was outstanding** (an unreturned read, counted off the row window — *not* off buffer residency, which outlives it) — the memory-latency exposure the in-flight budget exists to hide. Raising `copy_engine_max_inflight` should shrink this with the row/line/descriptor totals unchanged; if it does not, the bottleneck is the write port or the request slot, not memory concurrency. |
 | `copy_fifo_full_stall_cycles` | Scheduler scans where a `CPASYNC` could not issue because the copy engine's command FIFO was full by in-flight occupancy accounting (`copy_issued_total_` minus committed FIFO pushes; §4.3). Surfaced to warp tracks as `WAIT_COPY_FIFO_FULL`. The exact clone of `tensor_fifo_full_stall_cycles`. |
 | `cpwait_stall_cycles` | Scheduler scans where a `CPWAIT imm` warp was held because its own outstanding-**copy** counter was still `> imm` (the unsigned 12-bit wait threshold; `imm = 0` is a full drain). Surfaced as `WAIT_CPWAIT`. |
-| `copy_write_port_blocked_shst_cycles` | Cycles a `SHST` at the head of `shared_mem_fifo_` was withheld because the engine owned — or was acquiring — the scratchpad write ports (§5.7). The **priority-inversion watch counter**: the engine has absolute priority on the write side, and this is the residual cost to the SIMT store path. Structurally bounded (one cycle per bank-row group, DRAM-paced), so a large value means an engine-heavy kernel is also doing heavy `SHST` staging — the case to re-examine. Counted by `SharedMemoryUnit::evaluate()`, not by the engine. Always 0 when no descriptor is in flight; loads are never counted here (under dual-port banks they pop regardless; under single-port banks the grant blocks them but this counter stays store-only). |
+| `copy_write_port_blocked_shst_cycles` | Cycles a `SHST` at the head of `shared_mem_fifo_` was withheld because the engine owned — or was acquiring — the scratchpad write ports (§5.7). The **priority-inversion watch counter**: the engine has absolute priority on the write side, and this is the residual cost to the SIMT store path. Structurally bounded (one cycle per bank-row group plus the two-cycle inter-row re-prime the engine spends holding the grant, DRAM-paced), so a large value means an engine-heavy kernel is also doing heavy `SHST` staging — the case to re-examine. Counted by `SharedMemoryUnit::evaluate()`, not by the engine. Always 0 when no descriptor is in flight; loads are never counted here (under dual-port banks they pop regardless; under single-port banks the grant blocks them but this counter stays store-only). |
 
 ### 6.4 Report formats
 

@@ -324,20 +324,29 @@
 // preempted by a read that arrives afterward.
 //
 // ---------------------------------------------------------------------
-// AMBIGUITY 1 — `rd_slot_staged` is post-flop here, pre-flop in the sim.
+// AMBIGUITY 1, RESOLVED — `rd_slot_staged` is post-flop here, and that is NOT
+// where a second client's yield is taken.
 //
 // The sim's `next_read_request_staged()` peeks at the PulseReg's `next_` half:
 // the copy engine, evaluating later in the same sweep, sees the claim the cache
 // staged THIS cycle and yields the slot before staging its own. In RTL the slot
 // arrives already registered (REGISTERED forward is the tree's law), so the
-// earliest this module can report a claim is the cycle the claim is presented —
+// earliest THIS module can report a claim is the cycle the claim is presented —
 // one cycle later than the sim's peek relative to the deciding client. This
-// output therefore means "the read slot carries a claim THIS cycle"; a second
-// client's yield decision is combinational and happens one cycle earlier, in
-// the cluster that muxes the two clients onto these wires. The wire is exported
-// here so that arbitration term has one home and the sim surface has a
-// one-to-one RTL counterpart; it is UNEXERCISED until the copy engine exists,
-// and the exact cluster-level wiring is a stage-2 decision.
+// output therefore means "the read slot carries a claim THIS cycle", and it is
+// NOT what a second client yields on.
+//
+// THE YIELD WIRE IS PRODUCED ONE BOUNDARY EARLIER, in `l1_cluster`, where the
+// two clients are muxed onto these wires: `copy_rd_slot_staged` is the cache's
+// COMBINATIONAL staging decision (`ms_alloc_valid && !ms_alloc_merge`), the
+// very term the cache registers into `rd_req_valid_q`. A client that stages
+// only on cycles it reads that term low therefore yields on exactly the
+// information the sim's pre-flop peek carries, on the same cycle relative to
+// the deciding client — the two forms are EQUIVALENT, not merely close, and
+// there is no sim-vs-RTL divergence on this boundary (spec §5.3.4, §5.6). This
+// output survives as the transport's own honest report of its slot, which is
+// what `l1_cluster` re-exports for observation and what the equality
+// `cache_rd_req_valid_q == $past(copy_rd_slot_staged)` is checked against.
 module lsu_mem_if (
     input  logic                          clk,
     input  logic                          rst_n,
