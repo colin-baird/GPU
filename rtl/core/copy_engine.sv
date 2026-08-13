@@ -193,6 +193,18 @@
 // advance PLUS the load cycle, while the lookahead hold — which has no entry on
 // the read bus yet at load — stays on the advance alone.
 //
+// THE STEERING IS REGISTERED TOO, NOT JUST THE DATA. Splitting a datapath is
+// wasted if the control that selects into it is still being derived when the
+// data arrives. `row_ready` — the predicate `fmt_load` steers on — is a RWIN:1
+// mux of the row window's outstanding counts at the head pointer plus a
+// zero-compare, three levels standing in FRONT of rank 1 rather than beside it.
+// It is therefore evaluated on the window's NEXT state and flopped (see
+// Readiness), so rank 1's source select reads ONE FLOP. The same applies to the
+// out-of-scratchpad verdicts: reduced from `stg_dstw` they are a 17-input OR
+// sitting BEHIND the select, so each arm carries its own registered verdict and
+// only a 1-bit mux survives. Both are look-aheads over committed state, not
+// pipeline stages: the values and the cycles they appear on are unchanged.
+//
 // NOTHING IN THE FIELD PIPELINE READS THE COMMAND FIFO'S HEAD. The descriptor's
 // mode and row length are snapshotted into the front-row walker at `fr_load`,
 // beside the bases it already snapshots there. Read live, `hd_tile` is an
@@ -637,20 +649,27 @@ module copy_engine #(
     logic [RW_PTR_W-1:0]  rw_back_q;   // index of the newest entry
     logic [RW_CNT_W-1:0]  rw_cnt_q;
 
+    // The window's NEXT state, factored out as wires because the readiness
+    // predicate is evaluated on it a cycle early (see Readiness). The registers
+    // below assign these and nothing else, so there is ONE next-state
+    // expression per element rather than a look-ahead copy of it.
+    logic [RWIN*LN_W-1:0] rw_out_d;
+    logic [RW_PTR_W-1:0]  rw_head_d;
+    logic [RW_CNT_W-1:0]  rw_cnt_d;
+
     logic [LN_W-1:0] front_nlines;
-    logic [LN_W-1:0] front_out;
     logic            front_last;
 
     // The explicit read mux: entry 0 is the default arm, every other entry one
-    // equality against the head pointer.
+    // equality against the head pointer. The outstanding count is NOT read here
+    // — readiness is the only consumer it ever had, and readiness reads the
+    // next-state counts instead.
     always_comb begin
         front_nlines = rw_nlines_q[0 +: LN_W];
-        front_out    = rw_out_q[0 +: LN_W];
         front_last   = rw_last_q[0];
         for (int i = 1; i < RWIN; i++) begin
             if (rw_head_q == i[RW_PTR_W-1:0]) begin
                 front_nlines = rw_nlines_q[i*LN_W +: LN_W];
-                front_out    = rw_out_q[i*LN_W +: LN_W];
                 front_last   = rw_last_q[i];
             end
         end
@@ -839,6 +858,11 @@ module copy_engine #(
     logic               fr_tile_q;
     logic [WORDS_W-1:0] fr_words_q;  // the descriptor's row length, in words
 
+    // `fr_dstw_q`'s out-of-scratchpad verdicts, carried beside it so the
+    // formatter never reduces its high field in the steering cycle.
+    logic               fr_hi_zero_q;
+    logic               fr_hi_ones_q;
+
     // The next row's destination base. LINEAR packs rows contiguously; TILE
     // steps four words per row inside a band and rebases to the next band
     // every sixteenth row (spec §2.7.2). L*4 words is the band stride, a
@@ -862,18 +886,6 @@ module copy_engine #(
         end
     end
 
-    // =====================================================================
-    // Readiness — the front row has landed WHOLE (spec §4.6.2)
-    // =====================================================================
-    // Only the NEWEST row can have unissued lines (the walker finishes a row
-    // before starting the next), so "front fully issued" is a count compare.
-    logic front_all_issued;
-    logic row_ready;
-
-    assign front_all_issued = (rw_cnt_q > {{(RW_CNT_W-1){1'b0}}, 1'b1})
-                              || (iw_unissued_q == '0);
-    assign row_ready = (rw_cnt_q != '0) && (front_out == '0) && front_all_issued;
-
     logic [LN_W-1:0] iw_unissued_next;
 
     always_comb begin
@@ -883,6 +895,51 @@ module copy_engine #(
                                          : (iw_unissued_q - {{(LN_W-1){1'b0}}, 1'b1});
         end
     end
+
+    // =====================================================================
+    // Readiness — the front row has landed WHOLE (spec §4.6.2)
+    // =====================================================================
+    // "The front row's outstanding-line count is zero, and every line it needs
+    // has been issued." Only the NEWEST row can have unissued lines (the walker
+    // finishes a row before starting the next), so "front fully issued" is a
+    // count compare rather than a scan.
+    //
+    // THE PREDICATE IS REGISTERED, AND IT IS COMPUTED FROM THE WINDOW'S NEXT
+    // STATE — a LOOK-AHEAD, not a pipeline stage. Derived from COMMITTED state
+    // it is a RWIN:1 mux of the outstanding counts at the head pointer, a
+    // zero-compare and an AND: three levels of logic standing in FRONT of every
+    // consumer that steers on it, and the formatter's rank-1 source select is
+    // one of those. Evaluating the same function one cycle early on `rw_*_d`
+    // and flopping it makes the steering read a single flop instead.
+    //
+    // THE VALUE IS IDENTICAL AND NO CYCLE IS ADDED ANYWHERE. `row_ready_q` at
+    // T is the predicate applied to the state that BECOMES current at T, which
+    // is the state the committed form would have read at T. Under `stall` the
+    // register holds and so does the window, so the two stay equal there too;
+    // the induction bottoms out at reset, where an empty window makes both
+    // false. What this must NOT be read as is a one-cycle-earlier readiness:
+    // consumers see the same value on the same cycles, and the read-during-write
+    // margin of divergence D6 is untouched.
+    logic            front_all_issued_d;
+    logic            row_ready_d;
+    logic            row_ready_q;
+    logic [LN_W-1:0] front_out_d;
+
+    // The front entry's next outstanding count — the same explicit read mux as
+    // `front_out`, one cycle early: next-state counts at the next-state head.
+    always_comb begin
+        front_out_d = rw_out_d[0 +: LN_W];
+        for (int i = 1; i < RWIN; i++) begin
+            if (rw_head_d == i[RW_PTR_W-1:0]) begin
+                front_out_d = rw_out_d[i*LN_W +: LN_W];
+            end
+        end
+    end
+
+    assign front_all_issued_d = (rw_cnt_d > {{(RW_CNT_W-1){1'b0}}, 1'b1})
+                                || (iw_unissued_next == '0);
+    assign row_ready_d = (rw_cnt_d != '0) && (front_out_d == '0)
+                         && front_all_issued_d;
 
     // =====================================================================
     // The formatter — entry prefetch, field staging, record presentation
@@ -897,6 +954,8 @@ module copy_engine #(
     logic [SEL_W-1:0]        fmt_rot_q;     // per-ROW word rotate
     logic [WADDR_W-1:0]      fmt_dstw_q;    // the ENTERING group's dest base
     logic [WORDS_W-1:0]      fmt_words_q;   // source words left AT that group
+    logic                    fmt_hi_zero_q; // its out-of-scratchpad verdicts,
+    logic                    fmt_hi_ones_q; //   carried, not re-reduced
     logic [BANKS*WORD_W-1:0] hold_q;        // the lookahead's held entry
 
     // RANK 1 — the per-record fields, computed but NOT yet placed. The bank is
@@ -921,7 +980,7 @@ module copy_engine #(
     // writing. One cycle behind the pop, the write has committed. See STORAGE's
     // read-during-write argument and divergence D6.
     logic fmt_load;
-    assign fmt_load = !fmt_active_q && row_ready && !stall;
+    assign fmt_load = !fmt_active_q && row_ready_q && !stall;
 
     // Load values, read straight off the front-row walker.
     logic [ENT_AW-1:0]   fmt_addr0;
@@ -975,10 +1034,15 @@ module copy_engine #(
     // are then just this source stepped by one group. Both arms of every mux are
     // LOCAL FLOPS: nothing in the field pipeline reads the command FIFO's head.
     logic [WADDR_W-1:0] stg_dstw;
+    logic [WADDR_W-1:0] fmt_dstw_d;
     logic [WORDS_W-1:0] stg_words;
     logic [SEL_W-1:0]   stg_rot;
 
     assign stg_dstw  = fmt_load ? fr_dstw_q : fmt_dstw_q;
+    // One group on: what `fmt_dstw_q` takes, and what its verdicts are read off.
+    assign fmt_dstw_d = stg_dstw
+                      + (fr_tile_q ? {{(WADDR_W-9){1'b0}}, 9'd256}
+                                   : {{(WADDR_W-5){1'b0}}, 5'd16});
     assign stg_words = fmt_load ? fr_words_q : fmt_words_q;
     assign stg_rot   = fmt_load ? fr_srcw_q[SEL_W-1:0] : fmt_rot_q;
 
@@ -1009,8 +1073,15 @@ module copy_engine #(
     assign pend_up      = stg_dstw[SM_WORD_W-1:LO_W];
     assign pend_up_p1   = pend_up + {{(UP_W-1){1'b0}}, 1'b1};
     assign pend_up_ones = &pend_up;
-    assign pend_hi_zero = ~(|stg_dstw[WADDR_W-1:SM_WORD_W]);
-    assign pend_hi_ones = &stg_dstw[WADDR_W-1:SM_WORD_W];
+    // THE HIGH-FIELD ZERO TESTS ARE REGISTERED PER ARM, NOT REDUCED HERE. Run
+    // on `stg_dstw` these are a 17-input reduction — two levels — sitting
+    // BEHIND the rank-1 source select, so the steering that picks the arm and
+    // the reduction that reads it stacked into one serial control-then-data
+    // chain. Both arms are registers whose next state is already computed, so
+    // each carries its own verdict and only a 1-BIT select survives here, which
+    // folds into the out-of-range LUT below.
+    assign pend_hi_zero = fmt_load ? fr_hi_zero_q : fmt_hi_zero_q;
+    assign pend_hi_ones = fmt_load ? fr_hi_ones_q : fmt_hi_ones_q;
 
     // Per-word destination bank, row and validity. `k` is the word's index
     // INSIDE the group, so every offset is an elaboration constant and the
@@ -1163,7 +1234,7 @@ module copy_engine #(
     logic strm_blocks;
     assign strm_blocks = SINGLE_PORT && strm_owned_q;
 
-    assign eng_acquire = !eng_owned_q && row_ready && !eng_wr_port_busy_q
+    assign eng_acquire = !eng_owned_q && row_ready_q && !eng_wr_port_busy_q
                          && !strm_blocks && !stall;
 
     logic row_pop;
@@ -1230,6 +1301,14 @@ module copy_engine #(
     end
 
     // ---- row-window control and the slot ring ------------------------------
+    assign rw_head_d = row_pop ? ((rw_head_q == RW_PTR_LAST)
+                                  ? {RW_PTR_W{1'b0}}
+                                  : (rw_head_q + {{(RW_PTR_W-1){1'b0}}, 1'b1}))
+                               : rw_head_q;
+    assign rw_cnt_d  = rw_cnt_q
+                     + (rw_push ? {{(RW_CNT_W-1){1'b0}}, 1'b1} : '0)
+                     - (row_pop ? {{(RW_CNT_W-1){1'b0}}, 1'b1} : '0);
+
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             rw_head_q    <= '0;
@@ -1246,21 +1325,27 @@ module copy_engine #(
                              ? {RW_PTR_W{1'b0}}
                              : (rw_tail_q + {{(RW_PTR_W-1){1'b0}}, 1'b1});
             end
+            rw_head_q <= rw_head_d;
             if (row_pop) begin
-                rw_head_q   <= (rw_head_q == RW_PTR_LAST)
-                               ? {RW_PTR_W{1'b0}}
-                               : (rw_head_q + {{(RW_PTR_W-1){1'b0}}, 1'b1});
                 slot_free_q <= slot_free_q + front_nlines[SLOT_W-1:0];
             end
-            rw_cnt_q <= rw_cnt_q
-                      + (rw_push  ? {{(RW_CNT_W-1){1'b0}}, 1'b1} : '0)
-                      - (row_pop  ? {{(RW_CNT_W-1){1'b0}}, 1'b1} : '0);
+            rw_cnt_q <= rw_cnt_d;
             if (line_issue) begin
                 slot_alloc_q <= slot_alloc_q + {{(SLOT_W-1){1'b0}}, 1'b1};
             end
             slot_cnt_q <= slot_cnt_q
                         + (line_issue ? {{(SLOT_CNT_W-1){1'b0}}, 1'b1} : '0)
                         - (row_pop    ? front_nlines : '0);
+        end
+    end
+
+    // The look-ahead readiness flop, updated on the same edge and under the
+    // same freeze as the window it summarises.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            row_ready_q <= 1'b0;
+        end else if (!stall) begin
+            row_ready_q <= row_ready_d;
         end
     end
 
@@ -1281,14 +1366,18 @@ module copy_engine #(
         assign sel_inc  = line_issue && (issue_row_idx == IDX[RW_PTR_W-1:0]);
         assign sel_dec  = resp_fire  && (resp_row_idx  == IDX[RW_PTR_W-1:0]);
 
+        // The entry's NEXT outstanding count, as a wire: the register below
+        // assigns it, and the look-ahead readiness predicate reads it.
+        assign rw_out_d[gi*LN_W +: LN_W] =
+              (sel_push ? {LN_W{1'b0}} : rw_out_q[gi*LN_W +: LN_W])
+            + (sel_inc  ? {{(LN_W-1){1'b0}}, 1'b1} : {LN_W{1'b0}})
+            - (sel_dec  ? {{(LN_W-1){1'b0}}, 1'b1} : {LN_W{1'b0}});
+
         always_ff @(posedge clk) begin
             if (!rst_n) begin
                 rw_out_q[gi*LN_W +: LN_W] <= '0;
             end else if (!stall) begin
-                rw_out_q[gi*LN_W +: LN_W] <=
-                      (sel_push ? {LN_W{1'b0}} : rw_out_q[gi*LN_W +: LN_W])
-                    + (sel_inc  ? {{(LN_W-1){1'b0}}, 1'b1} : {LN_W{1'b0}})
-                    - (sel_dec  ? {{(LN_W-1){1'b0}}, 1'b1} : {LN_W{1'b0}});
+                rw_out_q[gi*LN_W +: LN_W] <= rw_out_d[gi*LN_W +: LN_W];
             end
         end
 
@@ -1335,25 +1424,35 @@ module copy_engine #(
     logic fr_load;
     assign fr_load = rw_push && iw_first_row;
 
+    // The destination base's next state, factored out so its out-of-scratchpad
+    // verdicts are computed from the SAME expression the register takes rather
+    // than from a second copy of it.
+    logic [WADDR_W-1:0] fr_dstw_d;
+    assign fr_dstw_d = fr_load ? hd_dw
+                               : (row_pop ? fr_dstw_next : fr_dstw_q);
+
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            fr_srcw_q  <= '0;
-            fr_dstw_q  <= '0;
-            fr_grpw_q  <= '0;
-            fr_row_q   <= '0;
-            fr_tile_q  <= 1'b0;
-            fr_words_q <= '0;
+            fr_srcw_q    <= '0;
+            fr_dstw_q    <= '0;
+            fr_grpw_q    <= '0;
+            fr_row_q     <= '0;
+            fr_tile_q    <= 1'b0;
+            fr_words_q   <= '0;
+            fr_hi_zero_q <= 1'b1;
+            fr_hi_ones_q <= 1'b0;
         end else if (!stall) begin
+            fr_dstw_q    <= fr_dstw_d;
+            fr_hi_zero_q <= ~(|fr_dstw_d[WADDR_W-1:SM_WORD_W]);
+            fr_hi_ones_q <= &fr_dstw_d[WADDR_W-1:SM_WORD_W];
             if (fr_load) begin
                 fr_srcw_q  <= hd_gw;
-                fr_dstw_q  <= hd_dw;
                 fr_grpw_q  <= hd_dw;
                 fr_row_q   <= '0;
                 fr_tile_q  <= hd_tile;
                 fr_words_q <= hd_words;
             end else if (row_pop) begin
                 fr_srcw_q <= fr_srcw_q + hd_sw;
-                fr_dstw_q <= fr_dstw_next;
                 fr_grpw_q <= fr_grpw_next;
                 fr_row_q  <= fr_row_q + {{(R_W-1){1'b0}}, 1'b1};
             end
@@ -1400,11 +1499,11 @@ module copy_engine #(
                 fmt_addr_q <= fmt_addr_q + {{(ENT_AW-1){1'b0}}, 1'b1};
             end
             if (fmt_pipe) begin
-                fmt_rot_q   <= stg_rot;
-                fmt_dstw_q  <= stg_dstw
-                             + (fr_tile_q ? {{(WADDR_W-9){1'b0}}, 9'd256}
-                                          : {{(WADDR_W-5){1'b0}}, 5'd16});
-                fmt_words_q <= pend_last ? '0 : (stg_words - GROUP_WORDS);
+                fmt_rot_q     <= stg_rot;
+                fmt_dstw_q    <= fmt_dstw_d;
+                fmt_hi_zero_q <= ~(|fmt_dstw_d[WADDR_W-1:SM_WORD_W]);
+                fmt_hi_ones_q <= &fmt_dstw_d[WADDR_W-1:SM_WORD_W];
+                fmt_words_q   <= pend_last ? '0 : (stg_words - GROUP_WORDS);
             end
         end
     end
@@ -1453,7 +1552,7 @@ module copy_engine #(
         end else if (!stall) begin
             if (eng_acquire) begin
                 eng_owned_q <= 1'b1;
-            end else if (eng_owned_q && !row_ready) begin
+            end else if (eng_owned_q && !row_ready_q) begin
                 eng_owned_q <= 1'b0;
             end
         end
