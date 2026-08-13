@@ -1969,6 +1969,8 @@ if(BUILD_TESTS)
     # must stay clean too.
     add_rtl_unit(NAME copy_engine_shallow_fifo TOP copy_engine
                  FLIST copy_engine.f VFLAGS -GFIFO_DEPTH=4)
+    add_rtl_unit(NAME synth_probe_copy_engine TOP synth_probe_copy_engine
+                 FLIST synth_probe_copy_engine.f)
 endif()
 
 if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)

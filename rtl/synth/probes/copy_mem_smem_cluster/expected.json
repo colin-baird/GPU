@@ -1,10 +1,10 @@
 {
   "m10k": {
-    "eq": "137",
+    "eq": 137,
     "expect": "THE COMPOSITION'S BLOCK BUDGET, and the HARD GATE of this probe, as the sum of its separately priced parts and nothing else: 20 (`copy_engine` -- 16 line-buffer word lanes as `prim_ram_sdp #(WIDTH 32, DEPTH 16, OUTPUT_REG 0)` plus 4 for the 131-bit command `fifo_ram` sliced at x40; the fpga_resource_budget.md copy-engine row, an ESTIMATE until P30 lands) + 85 (`lsu_cluster` -- 40 `l1_cluster` (32 `l1_data_array` byte-enabled banks + 1 `l1_tag_array` store + 7 `l1_fill_skid` beat rows) + 13 `lsu_addr_fifo` beat queue + 32 `lsu_gather_file` values, fit-confirmed at P23/P24/P26 and re-confirmed exact at P27) + 32 (`smem_unit`'s 16 banks, each depth-cascaded across two blocks at the M10K's x20 ceiling for depth 512, fit-confirmed at P14) = 137. ABOVE 137 is a rule-2 inference in one of the all-fabric members -- the P13 verdict-sidecar failure class; the standing candidates are the scratchpad's 4 x 2,089 b decoupling FIFO (which would land the count near 190) and the coalescer's 2,048-bit working register. BELOW 137 is a cross-instance packing finding worth recording rather than a failure (P6 landed 52 not 64; P12 packed a command queue into one block). PREREQUISITE: P30 (`copy_engine` standalone) must be harvested first -- until it is, the 20 is a geometry estimate and a miss on this equality cannot be attributed to a member."
   },
   "dsp": {
-    "eq": "0",
+    "eq": 0,
     "expect": "A GATE, NOT A FORMALITY, and it is one for THREE independent reasons at this node. (1) The AGU's adder bank is 8 parallel 32-bit adds and Cyclone V variable-precision DSP blocks CAN absorb adders (P24's reason). (2) The copy engine's row walker and its per-word destination arithmetic are incremental adds and shifts by construction -- `copy_engine`'s header states 0 DSP as a HARD DESIGN RULE for that unit, because all 112 blocks on this device are committed to the tensor array. (3) The scratchpad's word-serial election is comparators, not multiplies. Any non-zero count here names which of the three leaked."
   },
   "fitter_status": {
