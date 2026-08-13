@@ -156,31 +156,54 @@
 // — the byte-address form `d ^= (d >> 4) & 0x70` divided through by four.
 //
 // ---------------------------------------------------------------------
-// THE FORMATTER'S TWO CYCLES — STAGE, THEN PRESENT
+// THE FORMATTER'S THREE CYCLES — COMPUTE, PLACE, PRESENT
 //
 // A record's {destination bank, row, valid} depends only on the descriptor and
-// the (row, group) indices — NEVER on line data. All of it is therefore
-// computed ONE CYCLE AHEAD of the group it belongs to and held in a staging
-// rank, so the presentation cycle carries nothing but the line data's own path.
+// the (row, group) indices — NEVER on line data. All of it is therefore lifted
+// OUT of the presentation cycle into a two-rank pipeline running ahead of it,
+// so the presentation carries nothing but the line data's own path. The
+// pipeline accepts ONE GROUP PER CYCLE, which is what the mid-window cadence
+// needs: `present` is asserted every cycle there, so a group must enter the
+// pipeline every cycle. Depth buys latency, never throughput.
 //
-//   STAGE (the cycle before a group presents). `fmt_dstw_q` / `fmt_words_q`
-//   describe the PENDING group — they lead the presented group by one, and
-//   they advance on `fmt_stage`, which is the last priming cycle plus every
-//   presentation. From them the stage computes, for each of the group's BANKS
-//   source words, its destination bank, its BANK_ROW_W row, its valid bit, and
-//   its source word index `rot + k`; the one-hot match by destination bank then
-//   PLACES those three fields, and the placed triple is what lands in
-//   `pl_valid_q` / `pl_row_q` / `pl_src_q` (plus `pl_last_q`, the presented
-//   group's end-of-row bit, which `row_pop` reads).
+//   RANK 1 — COMPUTE (two cycles before the group presents). `fmt_dstw_q` /
+//   `fmt_words_q` describe the group ENTERING the pipeline; they lead the
+//   PRESENTED group by two and advance on `fmt_pipe`. From them each of the
+//   group's BANKS source words gets its BANK_ROW_W row and its destination bank
+//   AS A VALID-ANDED ONE-HOT — `st_row_q` / `st_oh_q` — plus `st_last_q`, the
+//   group's end-of-row bit.
+//
+//   RANK 2 — PLACE (the cycle before). "Which word lands at position p" is the
+//   TRANSPOSE of `st_oh_q`, so placement is a BANKS:1 one-hot select and not a
+//   search: the BANKS x BANKS destination-bank equality bank that a single-rank
+//   stage needed does not exist. Out come `pl_valid_q` / `pl_row_q` /
+//   `pl_src_q` and `pl_last_q`, which `row_pop` reads.
 //
 //   PRESENT. Line-buffer read bus + held entry -> ONE word select per position
 //   at the REGISTERED index -> the record. The row and valid fields come
-//   straight off the staging rank with no logic at all, and the whole
-//   presentation cone is that single select plus the valid gate.
+//   straight off rank 2 with no logic at all, and the whole presentation cone
+//   is that single select plus the valid gate.
+//
+// THE LOAD CYCLE IS THE PIPELINE'S EXTRA BEAT. A row's first group must occupy
+// rank 1 at the load cycle to stand PLACED in rank 2 by its first presentation
+// two cycles later — but the formatter's own registers are written at the END of
+// that cycle. So rank 1's source is a mux: the FRONT-ROW WALKER on the load
+// cycle, the formatter's registers afterwards, with the registers being nothing
+// more than that source stepped by one group. `fmt_pipe` is therefore the group
+// advance PLUS the load cycle, while the lookahead hold — which has no entry on
+// the read bus yet at load — stays on the advance alone.
+//
+// NOTHING IN THE FIELD PIPELINE READS THE COMMAND FIFO'S HEAD. The descriptor's
+// mode and row length are snapshotted into the front-row walker at `fr_load`,
+// beside the bases it already snapshots there. Read live, `hd_tile` is an
+// equality over the show-ahead head's mode field, launched from the queue's
+// output bank and fanning out to every record's offset and swizzle mux — and it
+// launched the majority of the single-rank stage's worst paths.
 //
 // THE SELECT IS ONE MUX, NOT TWO. The source rotate and the destination
 // placement are both permutations of the same 16 words, and both of their
-// controls are known a cycle early, so they COMPOSE into a single index:
+// controls are known ahead of the presentation, so they COMPOSE into a single
+// index:
 // position p takes word `rot + k(p)` of the entry pair, where k(p) is the
 // source word whose destination bank is p. `pl_src_q` stages that composed
 // index — one 31:1 word select per position instead of a 16-word rotate
@@ -504,6 +527,8 @@ module copy_engine #(
     genvar gi;
     genvar gp;
     genvar gk;
+    genvar gk2;
+    genvar gj;
     genvar gr;
     generate
     if (LINE_WORDS != 2*BANKS) begin : g_line_guard
@@ -784,6 +809,36 @@ module copy_engine #(
     logic [WADDR_W-1:0] fr_grpw_q;   // TILE: the 16-row band's base
     logic [R_W-1:0]     fr_row_q;
 
+    // THE DESCRIPTOR SNAPSHOT, and why the formatter reads it instead of the
+    // FIFO head. `hd_tile` and `hd_words` are constant for a descriptor's whole
+    // lifetime, so the formatter has no reason to re-derive them from the
+    // show-ahead head every cycle — and every reason not to: the head is a
+    // `fifo_ram` output bank placed with the queue, `hd_tile` is an equality
+    // over the mode field fanning out to all BANKS records, and that pair
+    // launched the majority of the staging cone's worst paths. Snapshotting
+    // them HERE costs nothing extra, because this walker already snapshots the
+    // descriptor's bases at the same event.
+    //
+    // `fr_load` IS THE CORRECT EVENT, and the argument has two halves because
+    // the formatter reads the snapshot both mid-row and at its load cycle.
+    //   MID-ROW. `fr_load` fires on the row-window push that starts a
+    //   descriptor's row 0, which needs `iw_row_q == 0`. That holds only after
+    //   `desc_done`, and `desc_done` is the presentation that clears
+    //   `fmt_active_q` — so a later descriptor's snapshot can never land while
+    //   the formatter is walking an earlier one's row.
+    //   AT THE LOAD CYCLE, where `stg_*` reads `fr_*_q` directly, the sharper
+    //   question is whether `fmt_load` can fire on the SAME cycle as the next
+    //   descriptor's `fr_load` — which would read the snapshot one cycle stale.
+    //   It cannot. `fr_load` for descriptor N+1 is no earlier than
+    //   `desc_done` + 1, and at `desc_done` the row window empties: no row past
+    //   N's last can have started (`can_start_row` needs `iw_row_q < hd_r`, and
+    //   starting N's last row made them equal), so `rw_cnt_q` is 1 there and 0
+    //   after. `row_ready` is therefore false at `desc_done` + 1, and stays
+    //   false until a row of N+1 has been issued AND its lines have returned
+    //   from the transport — many cycles after N+1's snapshot committed.
+    logic               fr_tile_q;
+    logic [WORDS_W-1:0] fr_words_q;  // the descriptor's row length, in words
+
     // The next row's destination base. LINEAR packs rows contiguously; TILE
     // steps four words per row inside a band and rebases to the next band
     // every sixteenth row (spec §2.7.2). L*4 words is the band stride, a
@@ -832,21 +887,29 @@ module copy_engine #(
     // =====================================================================
     // The formatter — entry prefetch, field staging, record presentation
     // =====================================================================
-    // `fmt_dstw_q` and `fmt_words_q` describe the PENDING group: they lead the
-    // presented group by one and advance on `fmt_stage`, so the whole
-    // destination computation stands a cycle ahead of the line data it is
-    // paired with. See THE FORMATTER'S TWO CYCLES.
+    // `fmt_dstw_q` and `fmt_words_q` describe the group ENTERING the field
+    // pipeline: they lead the PRESENTED group by two, because the destination
+    // computation is a two-rank pipeline. See THE FORMATTER'S THREE CYCLES.
     logic                    fmt_active_q;
     logic [1:0]              fmt_pre_q;     // 2 = primed
     logic [ENT_AW-1:0]       fmt_addr_q;    // next entry to read
     logic [HALVES_W-1:0]     fmt_halves_q;  // entries of this row still unread
     logic [SEL_W-1:0]        fmt_rot_q;     // per-ROW word rotate
-    logic [WADDR_W-1:0]      fmt_dstw_q;    // the PENDING group's dest base
-    logic [WORDS_W-1:0]      fmt_words_q;   // source words left AT the pending group
+    logic [WADDR_W-1:0]      fmt_dstw_q;    // the ENTERING group's dest base
+    logic [WORDS_W-1:0]      fmt_words_q;   // source words left AT that group
     logic [BANKS*WORD_W-1:0] hold_q;        // the lookahead's held entry
 
-    // The staging rank: everything the group PRESENTED THIS CYCLE needs that
-    // the line data does not carry, already PLACED at its destination bank.
+    // RANK 1 — the per-record fields, computed but NOT yet placed. The bank is
+    // held DECODED (a valid-ANDed one-hot over destination banks) rather than
+    // as a 4-bit index, which is what makes rank 2 a pure select: the
+    // destination-bank match degenerates into a transpose of this vector, and
+    // the 256-way equality bank that dominated the single-rank cone is gone.
+    logic [BANKS*BANKS-1:0] st_oh_q;
+    logic [BANKS*ROW_W-1:0] st_row_q;
+    logic                   st_last_q;
+
+    // RANK 2 — the same fields PLACED at their destination bank: what the group
+    // presented THIS CYCLE needs and the line data does not carry.
     logic [BANKS-1:0]           pl_valid_q;
     logic [BANKS*ROW_W-1:0]     pl_row_q;
     logic [BANKS*SRC_IDX_W-1:0] pl_src_q;
@@ -871,12 +934,12 @@ module copy_engine #(
     logic fmt_primed;
     logic present;
     logic fmt_step;
-    logic fmt_stage;
+    logic fmt_adv;
+    logic fmt_pipe;
     logic pend_last;
 
     assign fmt_primed = fmt_active_q && (fmt_pre_q == 2'd2);
     assign present    = fmt_primed && eng_owned_q && !stall;
-    assign pend_last  = (fmt_words_q <= GROUP_WORDS);
 
     // One entry read per priming cycle and per presented group, CLAMPED to the
     // front row's own half-lines so the read never wanders into a slot a later
@@ -886,29 +949,52 @@ module copy_engine #(
     assign ram_ren   = fmt_load ? 1'b1 : (fmt_step && (fmt_halves_q != '0));
     assign ram_raddr = fmt_load ? fmt_addr0 : fmt_addr_q;
 
-    // The staging advance: the LAST priming cycle stages the row's first group,
-    // and every presentation stages the next one. The two arms are disjoint by
-    // `fmt_pre_q`, and this is also the cycle the lookahead hold captures on —
-    // the pair {read bus, hold} and the staged fields describe the same group.
-    // Every consumer is inside a `!stall`-guarded process, so the freeze is not
-    // repeated here.
-    assign fmt_stage = fmt_active_q && ((fmt_pre_q == 2'd1) || present);
+    // THE GROUP ADVANCE — the last priming cycle plus every presentation. This
+    // is the row's group cadence: the cycle the lookahead hold captures on, and
+    // the cycle rank 2 hands the next group to the record bus. The two arms are
+    // disjoint by `fmt_pre_q`. Every consumer sits inside a `!stall`-guarded
+    // process, so the freeze is not repeated here.
+    assign fmt_adv = fmt_active_q && ((fmt_pre_q == 2'd1) || present);
+
+    // THE FIELD PIPELINE SHIFT — the group advance PLUS the load cycle. The one
+    // extra beat is what a two-rank pipeline needs and a one-rank stage did not:
+    // group 0 must occupy rank 1 at the load cycle to stand PLACED in rank 2 by
+    // its first presentation two cycles later. Mid-window the two coincide, so
+    // the pipeline still accepts exactly one group per cycle.
+    assign fmt_pipe = fmt_load || fmt_adv;
 
     // The entry pair the presented group's words are selected out of.
     logic [2*BANKS*WORD_W-1:0] rot_src;
     assign rot_src = {ram_rdata, hold_q};
 
-    // How many of the PENDING group's BANKS words are still inside the row.
+    // ---- rank 1's source: the group ENTERING the pipeline -------------------
+    // On the load cycle rank 1 must take the row's FIRST group, whose state the
+    // formatter's own registers do not hold yet — they are written at the end of
+    // that very cycle. So the source is the front-row walker on the load cycle
+    // and the formatter's registers afterwards, and the formatter's registers
+    // are then just this source stepped by one group. Both arms of every mux are
+    // LOCAL FLOPS: nothing in the field pipeline reads the command FIFO's head.
+    logic [WADDR_W-1:0] stg_dstw;
+    logic [WORDS_W-1:0] stg_words;
+    logic [SEL_W-1:0]   stg_rot;
+
+    assign stg_dstw  = fmt_load ? fr_dstw_q : fmt_dstw_q;
+    assign stg_words = fmt_load ? fr_words_q : fmt_words_q;
+    assign stg_rot   = fmt_load ? fr_srcw_q[SEL_W-1:0] : fmt_rot_q;
+
+    assign pend_last = (stg_words <= GROUP_WORDS);
+
+    // How many of the entering group's BANKS words are still inside the row.
     logic [BANKS-1:0] word_mask;
     always_comb begin
-        if (fmt_words_q >= GROUP_WORDS) begin
+        if (stg_words >= GROUP_WORDS) begin
             word_mask = {BANKS{1'b1}};
         end else begin
-            word_mask = (16'd1 << fmt_words_q[SEL_W-1:0]) - 16'd1;
+            word_mask = (16'd1 << stg_words[SEL_W-1:0]) - 16'd1;
         end
     end
 
-    // ---- the stage cycle: the pending group's base, resolved once ----------
+    // ---- rank 1: the entering group's base, resolved once -------------------
     // The wide base is read HERE and nowhere per-record: a low field the records
     // step, a UP_W-bit upper with its incremented twin, and the two zero tests
     // of the bits above the scratchpad that the out-of-range verdict needs.
@@ -919,21 +1005,21 @@ module copy_engine #(
     logic            pend_hi_zero;
     logic            pend_hi_ones;
 
-    assign pend_lo      = fmt_dstw_q[LO_W-1:0];
-    assign pend_up      = fmt_dstw_q[SM_WORD_W-1:LO_W];
+    assign pend_lo      = stg_dstw[LO_W-1:0];
+    assign pend_up      = stg_dstw[SM_WORD_W-1:LO_W];
     assign pend_up_p1   = pend_up + {{(UP_W-1){1'b0}}, 1'b1};
     assign pend_up_ones = &pend_up;
-    assign pend_hi_zero = ~(|fmt_dstw_q[WADDR_W-1:SM_WORD_W]);
-    assign pend_hi_ones = &fmt_dstw_q[WADDR_W-1:SM_WORD_W];
+    assign pend_hi_zero = ~(|stg_dstw[WADDR_W-1:SM_WORD_W]);
+    assign pend_hi_ones = &stg_dstw[WADDR_W-1:SM_WORD_W];
 
-    // Per-word destination bank, row, validity and source index. `k` is the
-    // word's index INSIDE the group, so every offset is an elaboration constant
-    // and the arithmetic is BANKS constant adds of LO_W bits — no multiplier,
-    // no barrel shift, and no full-width carry chain.
-    logic [BANKS*SEL_W-1:0]     rec_bank;
-    logic [BANKS*ROW_W-1:0]     rec_row;
-    logic [BANKS-1:0]           rec_valid;
-    logic [BANKS*SRC_IDX_W-1:0] rec_src;
+    // Per-word destination bank, row and validity. `k` is the word's index
+    // INSIDE the group, so every offset is an elaboration constant and the
+    // arithmetic is BANKS constant adds of LO_W bits — no multiplier, no barrel
+    // shift, and no full-width carry chain. The bank leaves DECODED: rank 2's
+    // placement is then a select rather than a search, so the BANKS x BANKS
+    // equality bank never exists.
+    logic [BANKS*BANKS-1:0] st_oh_d;
+    logic [BANKS*ROW_W-1:0] st_row_d;
 
     generate
     for (gk = 0; gk < BANKS; gk++) begin : g_word
@@ -950,9 +1036,15 @@ module copy_engine #(
         logic [UP_W-1:0] up;
         logic            up_carry;
         logic            oob;
+        logic            rec_valid;
+        logic [SEL_W-1:0] rec_bank;
         logic [2:0]      swz;
 
-        assign off      = hd_tile ? TILE_OFF[LO_W-1:0] : LIN_OFF[LO_W-1:0];
+        // The descriptor's mode arrives from the front-row walker's snapshot,
+        // never from the command FIFO's head: an equality over the head's mode
+        // field, fanning out to every record's offset and swizzle mux, launched
+        // the majority of this cone's worst paths when it was read live.
+        assign off      = fr_tile_q ? TILE_OFF[LO_W-1:0] : LIN_OFF[LO_W-1:0];
         assign lo_sum   = {1'b0, pend_lo} + {1'b0, off};
         assign lo       = lo_sum[LO_W-1:0];
         assign up       = lo_sum[LO_W] ? pend_up_p1 : pend_up;
@@ -970,30 +1062,49 @@ module copy_engine #(
         // the byte-address form d ^= (d >> 4) & 0x70 divided through by four,
         // which XORs word-address bits [4:2] with bits [8:6] — both inside the
         // low field, so the narrowing leaves it untouched.
-        assign swz = hd_tile ? lo[8:6] : 3'd0;
+        assign swz = fr_tile_q ? lo[8:6] : 3'd0;
 
-        assign rec_bank[gk*SEL_W +: SEL_W] =
-            {lo[3] ^ swz[1], lo[2] ^ swz[0], lo[1:0]};
-        assign rec_row[gk*ROW_W +: ROW_W] = {up, lo[8:5], lo[4] ^ swz[2]};
-        assign rec_valid[gk]              = word_mask[gk] && !oob;
-        // Where this word stands in {this entry, held entry}: the group's k-th
-        // word is `rot + k` words in, and rot + k never wraps the pair.
-        assign rec_src[gk*SRC_IDX_W +: SRC_IDX_W] =
-            {1'b0, fmt_rot_q} + K[SRC_IDX_W-1:0];
+        assign rec_bank  = {lo[3] ^ swz[1], lo[2] ^ swz[0], lo[1:0]};
+        assign rec_valid = word_mask[gk] && !oob;
+
+        assign st_row_d[gk*ROW_W +: ROW_W] = {up, lo[8:5], lo[4] ^ swz[2]};
+
+        // The valid-ANDed destination-bank one-hot. A dropped word decodes to
+        // all zeroes, so validity needs no separate rank.
+        for (gj = 0; gj < BANKS; gj++) begin : g_oh
+            localparam int unsigned J = gj;
+            assign st_oh_d[gk*BANKS + gj] =
+                rec_valid && (rec_bank == J[SEL_W-1:0]);
+        end
     end
     endgenerate
 
-    // Placement: each word's fields move to the SOURCE SLOT equal to its
-    // destination bank, and the network runs at identity. The destination banks
-    // of one group are distinct by descriptor legality, so this one-hot AND-OR
-    // carries one word per position and the OR never merges.
+    // ---- rank 2: placement, a pure select --------------------------------
+    // Each word's fields move to the SOURCE SLOT equal to its destination bank.
+    // Because rank 1 already decoded the bank, "which word lands at position p"
+    // is the TRANSPOSE of `st_oh_q` — a wire — and the placement collapses to
+    // one BANKS:1 one-hot select per position. The destination banks of a group
+    // are distinct by descriptor legality, so exactly one term is live per
+    // position and the OR never merges.
     logic [BANKS-1:0]           pl_valid_d;
     logic [BANKS*ROW_W-1:0]     pl_row_d;
     logic [BANKS*SRC_IDX_W-1:0] pl_src_d;
 
+    // Where the group's k-th word stands in {this entry, held entry}: `rot + k`
+    // words in, which never wraps the pair. `rot` is a per-ROW constant, so this
+    // is a row-invariant side input to the select rather than group state.
+    logic [BANKS*SRC_IDX_W-1:0] rec_src;
+
+    generate
+    for (gk2 = 0; gk2 < BANKS; gk2++) begin : g_src
+        localparam int unsigned K2 = gk2;
+        assign rec_src[gk2*SRC_IDX_W +: SRC_IDX_W] =
+            {1'b0, fmt_rot_q} + K2[SRC_IDX_W-1:0];
+    end
+    endgenerate
+
     generate
     for (gp = 0; gp < BANKS; gp++) begin : g_pos
-        localparam int unsigned P = gp;
         logic                     pos_valid;
         logic [ROW_W-1:0]         pos_row;
         logic [SRC_IDX_W-1:0]     pos_src;
@@ -1003,10 +1114,9 @@ module copy_engine #(
             pos_row   = '0;
             pos_src   = '0;
             for (int k = 0; k < BANKS; k++) begin
-                if (rec_valid[k]
-                    && (rec_bank[k*SEL_W +: SEL_W] == P[SEL_W-1:0])) begin
+                if (st_oh_q[k*BANKS + gp]) begin
                     pos_valid = 1'b1;
-                    pos_row   = pos_row | rec_row[k*ROW_W +: ROW_W];
+                    pos_row   = pos_row | st_row_q[k*ROW_W +: ROW_W];
                     pos_src   = pos_src | rec_src[k*SRC_IDX_W +: SRC_IDX_W];
                 end
             end
@@ -1227,16 +1337,20 @@ module copy_engine #(
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            fr_srcw_q <= '0;
-            fr_dstw_q <= '0;
-            fr_grpw_q <= '0;
-            fr_row_q  <= '0;
+            fr_srcw_q  <= '0;
+            fr_dstw_q  <= '0;
+            fr_grpw_q  <= '0;
+            fr_row_q   <= '0;
+            fr_tile_q  <= 1'b0;
+            fr_words_q <= '0;
         end else if (!stall) begin
             if (fr_load) begin
-                fr_srcw_q <= hd_gw;
-                fr_dstw_q <= hd_dw;
-                fr_grpw_q <= hd_dw;
-                fr_row_q  <= '0;
+                fr_srcw_q  <= hd_gw;
+                fr_dstw_q  <= hd_dw;
+                fr_grpw_q  <= hd_dw;
+                fr_row_q   <= '0;
+                fr_tile_q  <= hd_tile;
+                fr_words_q <= hd_words;
             end else if (row_pop) begin
                 fr_srcw_q <= fr_srcw_q + hd_sw;
                 fr_dstw_q <= fr_dstw_next;
@@ -1274,23 +1388,23 @@ module copy_engine #(
 
     // no-reset: the formatter's datapath registers are read only while
     // fmt_active_q (reset) is set, and the load writes every one of them.
+    //
+    // `fmt_addr_q` tracks the ENTRY cadence (`fmt_step`); the rest track the
+    // FIELD PIPELINE (`fmt_pipe`) and are simply `stg_*` stepped by one group,
+    // which is why the load arm and the steady arm share one expression.
     always_ff @(posedge clk) begin
         if (!stall) begin
             if (fmt_load) begin
-                fmt_addr_q  <= fmt_addr0 + {{(ENT_AW-1){1'b0}}, 1'b1};
-                fmt_rot_q   <= fr_srcw_q[SEL_W-1:0];
-                fmt_dstw_q  <= fr_dstw_q;
-                fmt_words_q <= hd_words;
-            end else if (fmt_active_q) begin
-                if (fmt_step) begin
-                    fmt_addr_q <= fmt_addr_q + {{(ENT_AW-1){1'b0}}, 1'b1};
-                end
-                if (fmt_stage) begin
-                    fmt_dstw_q  <= fmt_dstw_q
-                                 + (hd_tile ? {{(WADDR_W-9){1'b0}}, 9'd256}
-                                            : {{(WADDR_W-5){1'b0}}, 5'd16});
-                    fmt_words_q <= pend_last ? '0 : (fmt_words_q - GROUP_WORDS);
-                end
+                fmt_addr_q <= fmt_addr0 + {{(ENT_AW-1){1'b0}}, 1'b1};
+            end else if (fmt_active_q && fmt_step) begin
+                fmt_addr_q <= fmt_addr_q + {{(ENT_AW-1){1'b0}}, 1'b1};
+            end
+            if (fmt_pipe) begin
+                fmt_rot_q   <= stg_rot;
+                fmt_dstw_q  <= stg_dstw
+                             + (fr_tile_q ? {{(WADDR_W-9){1'b0}}, 9'd256}
+                                          : {{(WADDR_W-5){1'b0}}, 5'd16});
+                fmt_words_q <= pend_last ? '0 : (stg_words - GROUP_WORDS);
             end
         end
     end
@@ -1298,25 +1412,37 @@ module copy_engine #(
     // The lookahead hold. Written on the second priming cycle (where the first
     // entry lands on the RAM's read bus) and on every presentation, so the
     // pair {read bus, hold} always names the two entries the NEXT group needs.
+    // It tracks the GROUP ADVANCE and not the field pipeline: the load cycle's
+    // extra pipeline beat has no entry on the read bus yet.
     // no-reset: hold_q is read only under fmt_primed, whose enabling counter
     // is reset.
     always_ff @(posedge clk) begin
-        if (!stall && fmt_stage) begin
+        if (!stall && fmt_adv) begin
             hold_q <= ram_rdata;
         end
     end
 
-    // The staging rank, loaded on the SAME event as the hold and off the SAME
-    // pending-group state the hold's entry pair belongs to.
-    // no-reset: the staged fields are read only under `present`, whose
-    // `fmt_pre_q` / `fmt_active_q` enabling state is reset, and the staging
-    // load writes every one of them.
+    // RANK 1 — the entering group's per-record fields.
+    // no-reset: rank 1 is read only by rank 2, which is read only under
+    // `present`, whose `fmt_pre_q` / `fmt_active_q` enabling state is reset;
+    // the load cycle's pipeline beat writes every bit of it before then.
     always_ff @(posedge clk) begin
-        if (!stall && fmt_stage) begin
+        if (!stall && fmt_pipe) begin
+            st_oh_q   <= st_oh_d;
+            st_row_q  <= st_row_d;
+            st_last_q <= pend_last;
+        end
+    end
+
+    // RANK 2 — the same fields placed, one group behind rank 1 and one cycle
+    // ahead of the presentation that consumes them.
+    // no-reset: same argument as rank 1.
+    always_ff @(posedge clk) begin
+        if (!stall && fmt_pipe) begin
             pl_valid_q <= pl_valid_d;
             pl_row_q   <= pl_row_d;
             pl_src_q   <= pl_src_d;
-            pl_last_q  <= pend_last;
+            pl_last_q  <= st_last_q;
         end
     end
 
