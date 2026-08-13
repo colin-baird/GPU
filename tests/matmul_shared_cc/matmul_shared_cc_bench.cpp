@@ -23,6 +23,7 @@
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
 
+#include "../common/copy_boundary_capture.h"
 #include "../common/memory_boundary_capture.h"
 #include "../common/tensor_boundary_capture.h"
 
@@ -553,6 +554,7 @@ int main(int argc, char* argv[]) {
         // run_launch(), so it hooks the boundary captures itself.
         apply_tensor_boundary_capture(trace_options);
         apply_memory_boundary_capture(trace_options);
+        apply_copy_boundary_capture(trace_options);
         TimingModel timing(config, model, stats, trace_options);
         timing.run(options.max_cycles);
 

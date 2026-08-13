@@ -35,6 +35,8 @@
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/timing_model.h"
 
+#include "../../common/copy_boundary_capture.h"
+
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
@@ -234,6 +236,11 @@ int main(int argc, char* argv[]) {
 
         Stats stats;
         TimingTraceOptions trace_options{opts.trace_file_path};
+        // This bench builds its own TimingModel rather than going through
+        // run_launch(), so the COPY boundary capture reaches it here. It is the
+        // capture's reference workload: one LINEAR and one TILE descriptor per
+        // warp, the whole record vocabulary in one short dump.
+        apply_copy_boundary_capture(trace_options);
         TimingModel timing(config, model, stats, trace_options);
         timing.run(opts.max_cycles);
 

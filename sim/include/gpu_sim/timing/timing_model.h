@@ -24,6 +24,7 @@
 #include "gpu_sim/timing/dramsim3_memory.h"
 #include "gpu_sim/timing/cache.h"
 #include "gpu_sim/timing/coalescing_unit.h"
+#include "gpu_sim/timing/copy_boundary_trace.h"
 #include "gpu_sim/timing/ideal_ldst_path.h"
 #include "gpu_sim/timing/load_gather_buffer.h"
 #include "gpu_sim/timing/memory_boundary_trace.h"
@@ -189,6 +190,12 @@ private:
     // tick() so the file's intra-cycle stream order is fixed independently of
     // where each producer sits in the sweep.
     std::unique_ptr<MemoryBoundaryTraceWriter> memory_boundary_trace_;
+    // COPY boundary-capture trace sink (--copy-boundary-trace). Owned here and
+    // back-pointed into CopyEngine, the sole producer. Same null-when-unflagged
+    // shape as the two sinks above; the per-cycle staging lifecycle is driven
+    // from the unit, whose top-of-evaluate freeze gate is what keeps the
+    // capture freeze-idempotent.
+    std::unique_ptr<CopyBoundaryTraceWriter> copy_boundary_trace_;
 
     // The simulator's notion of elapsed time, not a hardware register. In a
     // real GPU there would be a clocked cycle counter; this field is the

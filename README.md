@@ -45,7 +45,7 @@ rtl/                        Synthesizable SystemVerilog SM (rtl/CLAUDE.md is the
                             (formal/), and remote Quartus fit probes (synth/probes/). tb/replay/
                             replays sim-captured tensor boundary traces into the RTL (see
                             resources/trace_and_perf_counters.md section 4; benches dump captures
-                            via GPU_SIM_TENSOR_BOUNDARY_TRACE[_LAUNCH] env vars) and tb/lockstep/
+                            via GPU_SIM_{TENSOR,MEM,COPY}_BOUNDARY_TRACE[_LAUNCH] env vars) and tb/lockstep/
                             runs constrained-random lockstep cosim. Tier-1 gates run in ctest as
                             rtl_lint_* / rtl_yosys_smoke_* / rtl_tb_* / rtl_replay_* / rtl_lockstep_*
 
@@ -406,6 +406,7 @@ The simulator configuration lives in `SimConfig` and can be supplied from JSON p
 - `--trace-file=<path>`
 - `--tensor-boundary-trace=<path>` (TENSOR boundary-capture record file for RTL replay/lockstep harnesses)
 - `--memory-boundary-trace=<path>` (MEMORY boundary-capture record file — the L1 ↔ external-memory boundary, same purpose)
+- `--copy-boundary-trace=<path>` (COPY boundary-capture record file — the async global→SMEM copy engine's accept / line-issue / write-port / completion boundary, same purpose)
 - `--json`
 - `--arg0=<N>` through `--arg5=<N>`
 - `--start-pc=<N>`
@@ -417,7 +418,7 @@ The simulator configuration lives in `SimConfig` and can be supplied from JSON p
 - `--shared-mem-banks=<N>` (default 32; must be a power of two and ≤ `WARP_SIZE`)
 - `--shared-mem-bram-latency-cycles=<N>` (default 1; fixed BRAM latency added on top of bank-conflict serialization)
 
-Structured trace output written via `--trace-file` is suitable for Chrome trace viewers and Perfetto; `--tensor-boundary-trace` and `--memory-boundary-trace` write separate machine-oriented records of the tensor orchestrator's and the L1↔external-memory boundary events. For a complete reference — track layout, slice coalescing, instant-event schema, counter track catalog, and the `Stats` performance-counter fields — see [`resources/trace_and_perf_counters.md`](resources/trace_and_perf_counters.md).
+Structured trace output written via `--trace-file` is suitable for Chrome trace viewers and Perfetto; `--tensor-boundary-trace`, `--memory-boundary-trace`, and `--copy-boundary-trace` write separate machine-oriented records of the tensor orchestrator's, the L1↔external-memory, and the copy engine's boundary events. For a complete reference — track layout, slice coalescing, instant-event schema, counter track catalog, and the `Stats` performance-counter fields — see [`resources/trace_and_perf_counters.md`](resources/trace_and_perf_counters.md).
 
 ## Documentation
 

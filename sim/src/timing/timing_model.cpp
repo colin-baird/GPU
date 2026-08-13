@@ -444,6 +444,28 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
         mem_if_->set_boundary_trace(memory_boundary_trace_.get());
     }
 
+    // COPY boundary-capture trace (copy_boundary_trace.h). The third
+    // independent stream, observation-only on the same terms as the two above.
+    // The engine's share of the external-memory transport is captured by the
+    // MEMORY stream under ids >= num_mshrs and is not duplicated here; what
+    // this stream adds is the row-7 accept, the AGU's line issues (which carry
+    // those same ids, and so join the two streams), the row-25 write-port
+    // handshake, and the row-26 completion.
+    if (trace_options_.copy_boundary_enabled()) {
+        CopyBoundaryTraceConfig boundary_config;
+        boundary_config.copy_fifo_depth = config.copy_fifo_depth;
+        boundary_config.copy_engine_max_inflight =
+            config.copy_engine_max_inflight;
+        boundary_config.num_mshrs = config.num_mshrs;
+        boundary_config.cache_line_size_bytes = config.cache_line_size_bytes;
+        boundary_config.shared_mem_banks = config.shared_mem_banks;
+        boundary_config.shared_mem_dual_port = config.shared_mem_dual_port;
+        boundary_config.num_warps = config.num_warps;
+        copy_boundary_trace_ = std::make_unique<CopyBoundaryTraceWriter>(
+            trace_options_.copy_boundary_path, boundary_config);
+        copy_engine_->set_boundary_trace(copy_boundary_trace_.get());
+    }
+
     panic_ = std::make_unique<PanicController>(config.num_warps, warps_.data(),
                                                func_model, stats_);
     // Wire the drained-query callable into the panic controller. The

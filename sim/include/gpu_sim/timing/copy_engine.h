@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu_sim/timing/copy_boundary_trace.h"
 #include "gpu_sim/timing/execution_unit.h"
 #include "gpu_sim/timing/memory_interface.h"
 #include "gpu_sim/timing/operand_collector.h"
@@ -144,6 +145,13 @@ public:
     void set_tensor_unit(const TensorUnit* tensor_unit) {
         tensor_unit_ = tensor_unit;
     }
+    // Wire the boundary-capture trace writer (copy_boundary_trace.h). PURE
+    // INSTRUMENTATION: the writer is on no modelled edge and no decision below
+    // reads it, so a null pointer (the unflagged run) leaves every hook a
+    // single null test and the unit bit-identical.
+    void set_boundary_trace(CopyBoundaryTraceWriter* trace) {
+        boundary_trace_ = trace;
+    }
 
     // REGISTERED accessors for the scheduler's copy-FIFO occupancy gate (the
     // tensor-gate clone, spec sec 4.3). current_fifo_size() is the committed
@@ -271,7 +279,17 @@ private:
     // Reset at the top of evaluate(), driven when the grant is staged.
     Wire<bool> smem_write_acquire_;
 
+    // Boundary-capture time base: the count of cycles this unit has actually
+    // evaluated. evaluate() applies the writeback-stall freeze at its top and
+    // returns before the increment, so this advances exactly once per
+    // non-frozen cycle -- the unit's own clock, which is what the capture's
+    // logical-time records carry. A plain counter rather than a Reg because it
+    // is instrumentation on no modelled edge: nothing reads it, a frozen cycle
+    // never reaches it, and a non-frozen cycle evaluates exactly once.
+    uint64_t logical_cycle_ = 0;  // sim-instrumentation
+
     // Nullptr-tolerant back-pointers.
+    CopyBoundaryTraceWriter* boundary_trace_ = nullptr;  // back-pointer
     OperandCollector* opcoll_ = nullptr;                 // back-pointer
     WritebackArbiter* wb_arbiter_ = nullptr;             // back-pointer
     const uint64_t* sim_cycle_ = nullptr;                // back-pointer

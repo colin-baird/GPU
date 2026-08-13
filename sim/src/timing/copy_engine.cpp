@@ -82,6 +82,13 @@ void CopyEngine::accept(const DispatchInput& input, uint64_t cycle) {
            "PANIC_COPY_DESC check must prevent this");
     fifo_.stage_push(op);
     accepted_this_cycle_.drive(true);
+    // Boundary capture (observation-only): the row-7 dispatch pull, snapshot
+    // as the FIFO entry latches it.
+    if (boundary_trace_ != nullptr) {
+        boundary_trace_->stage_op_accept(op.warp_id, op.src_base, op.dest_base,
+                                         op.row_stride, op.row_bytes, op.rows,
+                                         op.mode);
+    }
 }
 
 void CopyEngine::evaluate() {
@@ -103,6 +110,19 @@ void CopyEngine::evaluate() {
     // cycle re-evaluates identically once the stall clears.
     if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
         return;
+    }
+
+    // Boundary-capture time base. The freeze gate above IS the hook point the
+    // capture's freeze-idempotency rests on: a frozen cycle returns before the
+    // logical clock advances and before any record is staged, so commit()
+    // records that real cycle as a STALL and the logical stream is untouched.
+    // The header's ANCHOR pins the logical-to-real correspondence at the first
+    // evaluated cycle.
+    ++logical_cycle_;
+    if (boundary_trace_ != nullptr) {
+        boundary_trace_->begin(sim_cycle_ != nullptr ? *sim_cycle_ : 0,
+                               logical_cycle_);
+        boundary_trace_->begin_cycle(logical_cycle_);
     }
 
     // REGISTERED opcoll->unit edge via the pull model (the TENSOR precedent).
@@ -172,8 +192,10 @@ void CopyEngine::evaluate() {
             !streamer_holds_port) {
             smem_write_owned_.set_next(true);
             smem_write_acquire_.drive(true);
+            if (boundary_trace_ != nullptr) boundary_trace_->stage_smem_acquire();
         } else if (smem_write_owned_.current() && !row_ready) {
             smem_write_owned_.set_next(false);
+            if (boundary_trace_ != nullptr) boundary_trace_->stage_smem_release();
         }
 
         // A row group is written only under the COMMITTED grant (a REGISTERED
@@ -182,6 +204,20 @@ void CopyEngine::evaluate() {
         if (smem_write_owned_.current() && row_ready) {
             RowState& front = rows.front();
             assert(front.write_groups_left > 0);
+            if (boundary_trace_ != nullptr) {
+                // The front row is always a row of the committed FIFO head, so
+                // its total group count is a pure function of that
+                // descriptor's L (spec sec 4.6.2) -- the walker carries no
+                // per-row total, and the capture does not make it carry one.
+                // The front row's absolute index is the pop count so far.
+                assert(!fifo_.current_empty());
+                const uint32_t groups_total =
+                    compute_write_groups(fifo_.current_front().row_bytes);
+                boundary_trace_->stage_smem_write(
+                    rows_popped_total_.next(),
+                    groups_total - front.write_groups_left,
+                    front.last_of_descriptor);
+            }
             --front.write_groups_left;
             if (front.write_groups_left == 0) {
                 const bool last = front.last_of_descriptor;
@@ -239,11 +275,21 @@ void CopyEngine::evaluate() {
             assert(slot < max_inflight_ &&
                    "inflight_lines_ < max_inflight_ implies a free slot");
             RowState& row = rows.back();
+            const uint64_t row_seq =
+                rows_popped_total_.next() + rows.size() - 1u;
             mem_if_->set_next_read_request(row.next_line_addr,
                                            num_mshrs_ + slot);
             slot_file[slot].busy = true;
-            slot_file[slot].row_seq =
-                rows_popped_total_.next() + rows.size() - 1u;
+            slot_file[slot].row_seq = row_seq;
+            // Boundary capture: the AGU's output, and the join back to the
+            // MEMORY stream -- the same id travels on that stream's
+            // MEM_RD_REQ, so a replay recovers (descriptor, row, line) for
+            // every copy-range transport record without either stream growing
+            // a record kind.
+            if (boundary_trace_ != nullptr) {
+                boundary_trace_->stage_line_issue(row_seq, row.next_line_addr,
+                                                  num_mshrs_ + slot);
+            }
             ++row.next_line_addr;
             --row.lines_unissued;
             ++row.lines_outstanding;
@@ -270,6 +316,14 @@ void CopyEngine::commit() {
     // and request slot), so this gate only has to skip the flip and the
     // per-cycle counters.
     if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
+        // The frozen cycle is the boundary capture's logical->real map: this
+        // unit staged nothing (evaluate() early-returned at its top) and its
+        // logical clock did not advance, so only the frozen REAL cycle is
+        // recorded.
+        if (boundary_trace_ != nullptr) {
+            boundary_trace_->record_stall(sim_cycle_ != nullptr ? *sim_cycle_
+                                                               : 0);
+        }
         return;
     }
 
@@ -282,6 +336,11 @@ void CopyEngine::commit() {
         if (scoreboard_ != nullptr) {
             scoreboard_->decrement_outstanding_copy(
                 next_completion_.value().warp_id);
+        }
+        // Boundary capture: the row-26 backward per-warp decrement, recorded
+        // at the commit that drives it.
+        if (boundary_trace_ != nullptr) {
+            boundary_trace_->stage_completion(next_completion_.value().warp_id);
         }
         stats_.copy_descriptors_completed++;
     }
@@ -309,6 +368,12 @@ void CopyEngine::commit() {
     row_written_this_cycle_.reset();
     line_read_this_cycle_.reset();
 
+    // This cycle committed, so its staged boundary records are real: flush
+    // them in the schema's fixed stream order.
+    if (boundary_trace_ != nullptr) {
+        boundary_trace_->commit_cycle();
+    }
+
     commit_all();
 }
 
@@ -324,6 +389,7 @@ void CopyEngine::reset() {
     line_read_this_cycle_.reset();
     next_completion_.reset();
     smem_write_acquire_.reset();
+    logical_cycle_ = 0;
 }
 
 WritebackEntry CopyEngine::consume_result() {

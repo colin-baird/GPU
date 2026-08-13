@@ -15,6 +15,13 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### Copy-engine boundary-trace capture (`--copy-boundary-trace`) — emitter and committed golden with no comparing test
+- **Date:** 2026-08-12
+- **Commit:** (this change)
+- **What changed:** The third boundary-capture stream (`CopyBoundaryTraceWriter`, schema `trace_and_perf_counters.md` §4.7): `OP_ACCEPT` / `LINE_ISSUE` / `SMEM_ACQUIRE` / `SMEM_RELEASE` / `SMEM_WRITE` / `COMPLETION` on the `CopyEngine`'s logical clock plus `STALL` real-cycle records, CLI flag + `GPU_SIM_COPY_BOUNDARY_TRACE` env hook, and a committed golden from `copy_engine_smoke_bench` (both copy modes).
+- **Why untested:** deferred — the emitter is observation-only instrumentation (capture on vs. off is stats-identical; two runs are byte-identical), and its real consumer is the copy-engine RTL replay harness, which is where a comparing test naturally lands. Known gaps for that pass: (1) no test diffs the committed golden, and its cycle numbers are toolchain-sensitive (they come from a compiled kernel, unlike the raw-encoding tensor fixture); (2) the golden contains no `STALL` records — the bench never writeback-stalls — so the logical/real join path needs a stall-injection case; (3) the fixed intra-cycle flush order and one-record-per-stream-per-cycle invariants are asserted nowhere.
+- **Test priority:** medium — rises to high when the L2 replay collateral for the copy engine is authored (the settle pass), which consumes this stream and must not inherit a silently drifted golden.
+
 ### Adopted memory-path recovery set — four new sim mechanisms carried by regression + schedule pins alone
 - **Date:** 2026-08-12 (supersedes the env-gated `GPU_SIM_COMBO`/`GPU_SIM_ISSUE_BLOCK` variant entry: the variant is now THE default machine, the env vars are deleted, and the snipe phase-4 realignment retargeted the schedule-pin suites with RTL-header-derived expectations — see `project-plans/surely-shadowing-snipe.md`)
 - **Commit:** (this change)

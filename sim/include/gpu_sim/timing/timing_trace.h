@@ -26,6 +26,12 @@ struct TimingTraceOptions {
     // bases, and the tensor replay fixtures are pinned files read by a strict
     // parser. Enabling either capture never perturbs the other's output.
     std::string memory_boundary_path;
+    // COPY boundary-capture trace destination (--copy-boundary-trace). The
+    // third stream, on the same terms as the second: the copy engine's own
+    // CONFIG geometry and its own logical time base. Its share of the external
+    // memory transport already rides the MEMORY stream under ids >=
+    // num_mshrs and is not duplicated here.
+    std::string copy_boundary_path;
 
     bool enabled() const { return !output_path.empty(); }
     bool tensor_boundary_enabled() const {
@@ -34,6 +40,7 @@ struct TimingTraceOptions {
     bool memory_boundary_enabled() const {
         return !memory_boundary_path.empty();
     }
+    bool copy_boundary_enabled() const { return !copy_boundary_path.empty(); }
 };
 
 enum class WarpTraceState : uint8_t {
