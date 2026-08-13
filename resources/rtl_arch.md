@@ -771,11 +771,13 @@ the start gate, and the array-facing read-out. The largest unit in the tree.
   32-bank / `FILL_READS = 4` geometry** -- 0 M10K / 0 DSP, 4,598 ALM / 10,191 regs, **+0.067 ns --
   thin**, flagged for re-check under cluster placement. Fit 1 (-0.341 ns) exposed the single-cycle
   read mux, fixed by the SELECT/MUX split; fit 2 (-0.121 ns) was the probe harness itself, fixed by
-  registering the stimulus decode and pipelining the fold. **STALE -- RE-FIT OWED**: the streamer is
-  now the narrowed 16-bank geometry (512-b fill port, 8-read fills, the 2-beat TMEMLD burst plus
-  assembly register, `ADMIT_DEPTH` 12), which this harvest predates. The decide/act split and the
-  crossbar-key replication are aimed at the CLUSTER fit, whose violating families they target; all
-  are `SYNTH-PENDING`.
+  registering the stimulus decode and pipelining the fold. **RE-HARVESTED 2026-08-02 at the narrowed
+  16-bank geometry** (512-b fill port, 8-read fills, the 2-beat TMEMLD burst plus assembly register,
+  `ADMIT_DEPTH` 12): **all assertions pass -- 0 M10K / 0 DSP, 5,848 ALM / 10,378 regs, +0.339 ns**;
+  the halved fill fan-out relaxed the prior thin margin, and the ALM growth is the `ADMIT_DEPTH` 12
+  queue, the burst assembly register and the group-remap muxes. The decide/act split and the
+  crossbar-key replication are aimed at the CLUSTER fit (P10), whose timing is deferred to
+  integration-phase fit-effort work.
 
 ### `core/tensor_seq.sv`
 
@@ -821,9 +823,9 @@ register and a take pipe.
   descriptors in one cycle).
 - Sim mirror: `compute_pipeline_earliest()`, `compute_completion()`, and the schedule-commit block.
 - **Fit:** no standalone probe **by design** -- the unit instantiates no storage and its only physical
-  question is the cross-module index leg, which a lone fit cannot measure. Folded into P10, which is
-  itself **STALE -- RE-FIT OWED** at the narrowed 16-bank geometry (the streamer it measures alongside
-  changed; see `tensor_stage.sv`'s Fit note); `SYNTH-PENDING` in `/UNTESTED.md` until that harvest.
+  question is the cross-module index leg, which a lone fit cannot measure. Folded into P10, whose
+  2026-08-02 re-fit at the narrowed geometry passed resources exactly, with timing deferred to
+  integration-phase fit-effort work by user decision (see `tensor_core_cluster.sv`'s Fit note).
 
 ### `core/tensor_drain.sv`
 
@@ -865,7 +867,8 @@ addressing and valids.
   completes before a registered head could present it.
 - Sim mirror: `compute_tmem_write()`, `accumulate_read_parity()`,
   `current_tmemrd_port_conflict(p, 2)`, `commit()`'s completion pop.
-- **Fit:** no probe of its own -- flops and muxes only; covered by P10. `SYNTH-PENDING`.
+- **Fit:** no probe of its own -- flops and muxes only; covered by P10 (re-fit 2026-08-02:
+  resources exact, timing deferred to integration-phase fit-effort work).
 
 ### `core/tensor_core_cluster.sv`
 
@@ -901,9 +904,11 @@ dispatch in, FIFO occupancy out (§4.3 gate), SMEM port + ownership (§5.7 / row
   `inflight_full_q` is an admit gate and a depth that merely *bound* the population would silently
   delay fills the timing model runs early.
 - Sim mirror: the whole of `TensorUnit` plus `FunctionalTensorMemory`.
-- **Fit:** P10 (`rtl-tensor-cluster`) -- **STALE -- RE-FIT OWED**: it contains the narrowed streamer
-  and the 2-beat TMEMLD overwrite composition, and `ADMIT_DEPTH` 12 / `INFLIGHT_DEPTH` 20 postdate the
-  harvested history in `rtl/synth/probes/README.md`. `SYNTH-PENDING`.
+- **Fit:** P10 (`rtl-tensor-cluster`) -- **RE-FIT 2026-08-02 at the narrowed geometry** (the
+  narrowed streamer, the 2-beat TMEMLD overwrite composition, `ADMIT_DEPTH` 12 / `INFLIGHT_DEPTH`
+  20): **resources exact, 15,052 ALM (−545); the 133 MHz gate FAILS on placement/fan-out families --
+  timing DEFERRED to integration-phase fit-effort work by user decision** (logic paths judged
+  reasonable). Round record: `rtl/synth/probes/README.md`.
 
 ### `core/smem_pkg.sv`
 
@@ -1000,7 +1005,7 @@ requester. Ports are flat vectors (bank *b* owns `[b*W +: W]`), the subset forbi
   `m10k == 32` equality is exactly this module's claim: 16 banks x 2 depth-cascaded blocks at 100%
   fill, no width-pairing and no same-control packing across banks (the same total block count the
   predecessor 32-bank/1-block-each geometry pinned, now reached by depth rather than by bank count).
-  Submitted, unharvested -- `SYNTH-PENDING`.
+  **Harvested 2026-08-02 (P14 round 1, held through the round-4 close): `m10k == 32` exact.**
 
 ### `core/smem_route_detect.sv`
 
@@ -1370,9 +1375,11 @@ copy engine's write port.
   behind the flat-packed-vector sidecar shape now shipped (above) -- at 11,888 ALM / 17,755 regs / 0
   DSP / **−1.114 ns**. **P13 is RETIRED**: the geometry it measured is superseded by the 16-bank
   phased scratchpad this module now implements. **P14a / P14b** (`rtl-smem-n16{a,b}`, one run per
-  `ENG_WRITE_CLIENT` value, the same GO/NO-GO structure) is the live gate --
-  `smem/expected.json`: `m10k == 32` (16 banks x 2 depth-cascaded blocks), DSP == 0, fitter
-  Successful, setup slack >= 0. **Submitted, unharvested -- `SYNTH-PENDING`.** See
+  `ENG_WRITE_CLIENT` value, the same GO/NO-GO structure) ran four harvested rounds on 2026-08-02 and
+  **GATE CLOSED at a user-set −1.2 ns slack floor under the 150 MHz overconstraint** (~127 MHz
+  achieved; round 4: **8,936 ALM (−24.8% vs the 32-bank endpoint) / 16,037 regs / 32 M10K exact /
+  0 DSP, slack −1.137** -- every targeted logic cone cleared, the residual in the fitter's
+  placement-noise band; 150 MHz closure re-opens at full-SM integration per the two-tier policy). See
   `fpga_resource_budget.md` for the resource ledger, `rtl/synth/probes/README.md` for the
   round-by-round record, and `project_status.md` § RTL Bring-Up for the P13 campaign's closing
   verdict.
@@ -1421,13 +1428,13 @@ the tree's cluster ladder.
   all three captures, with both mutation gates) are green. **No L3 for the composition** -- the two
   halves each have their own lockstep against the sim object that mirrors them, and a composed
   lockstep would need a fixture wiring `TensorUnit` to `SharedMemoryUnit` on the sim side.
-- **Fit:** P12 (`synth_probe_tensor_smem_cluster` -- `rtl-tensor-smem-cluster`) -- **STALE -- RE-FIT
-  OWED** at the 16-bank geometry, pending the P14 scratchpad gate and the P9/P10 re-fits. Cost is
-  exactly the sum of its two children (P10's 54 M10K / 112 DSP plus the scratchpad's 32 M10K, unchanged
-  in total by the narrowing since 16 banks x 2 depth-cascaded blocks still costs 32 M10K), pinned as
-  equalities because the node adds nothing; gated at 133 MHz under the 150 MHz overconstraint, the P10
-  mechanism carried over. It is the first fit in which the §5.7 streamer edge is a real cross-module
-  route rather than a top-level pin on both halves. `SYNTH-PENDING`.
+- **Fit:** P12 (`synth_probe_tensor_smem_cluster` -- `rtl-tensor-smem-cluster`) -- **HARVESTED
+  2026-08-02 at the 16-bank geometry: composition resources PASS after one re-pin -- 85 M10K / 112
+  DSP exact** (the 128×48 command queue packs into one block in composition, a packing finding with
+  ports unchanged; the equality re-pinned 86 → 85), **23,226 ALM (762 less than the two halves
+  standalone) / 51,556 regs, fitter Successful; timing informational per the P10 integration
+  deferral.** It is the first fit in which the §5.7 streamer edge is a real cross-module route
+  rather than a top-level pin on both halves.
 
 ### `core/l1_bank_array.sv`
 
@@ -2986,11 +2993,11 @@ out, I/O kept to a handful of pins under `VIRTUAL_PIN`.
 | P6 | `tensor_mem` -- `rtl-tensor-mem` | harvested 2026-07-30: **52** M10K / 0 DSP, **+0.534 ns** |
 | P7 | `synth_probe_fifo_ram` (128 x 48) -- `rtl-fifo-ram` | harvested 2026-07-31: 2 M10K / 0 DSP, 106 ALM / 191 regs, **+0.968 ns** |
 | P8 | `synth_probe_tensor_cmd_fe` -- `rtl-tensor-cmd-fe` | harvested 2026-07-31: 2 M10K / 0 DSP, 293 ALM / 557 regs, **+0.734 ns**; packed struct on a port accepted |
-| P9 (**STALE -- RE-FIT OWED**: the streamer was narrowed to the 16-bank geometry -- 512-b fill port, 8-read fills, 2-beat TMEMLD burst + assembly register, `ADMIT_DEPTH` 12) | `synth_probe_tensor_stage` -- `rtl-tensor-stage` | harvested 2026-07-31 (third fit), **at the predecessor 32-bank geometry**: 0 M10K / 0 DSP, 4,598 ALM / 10,191 regs, **+0.067 ns -- thin**, re-check at cluster |
-| P10 (**STALE -- RE-FIT OWED**: contains the narrowed streamer and the 2-beat TMEMLD overwrite composition; `ADMIT_DEPTH` 12 -> `INFLIGHT_DEPTH` 20) | `synth_probe_tensor_cluster` -- `rtl-tensor-cluster` | Resources pinned as equalities (54 M10K = 52 + 2, 112 DSP) because every part has been fit alone -- any other number means storage was inferred behind the design's back. **Timing is the question**: the sequencer -> stage combinational index leg, and P9's thin margin under cluster placement pressure. `SYNTH-PENDING` at the narrowed geometry |
+| P9 (**RE-HARVESTED 2026-08-02 at the narrowed 16-bank geometry: all assertions pass -- 0 M10K / 0 DSP, 5,848 ALM / 10,378 regs, +0.339 ns**) | `synth_probe_tensor_stage` -- `rtl-tensor-stage` | harvested 2026-07-31 (third fit), **at the predecessor 32-bank geometry**: 0 M10K / 0 DSP, 4,598 ALM / 10,191 regs, **+0.067 ns -- thin**, re-check at cluster |
+| P10 (**RE-FIT 2026-08-02 at the narrowed geometry: resources exact, 15,052 ALM; the 133 MHz gate fails on placement/fan-out families -- timing DEFERRED to integration-phase fit-effort work by user decision**) | `synth_probe_tensor_cluster` -- `rtl-tensor-cluster` | Resources pinned as equalities (54 M10K = 52 + 2, 112 DSP) because every part has been fit alone -- any other number means storage was inferred behind the design's back. **Timing is the question**: the sequencer -> stage combinational index leg, and P9's thin margin under cluster placement pressure. `SYNTH-PENDING` at the narrowed geometry |
 | P11 | `synth_probe_smem` -- `rtl-smem` | **FAILED, and the datapath it measured is retired.** The full-width single-cycle scatter came back at 42,701 / 41,910 ALM (102%, unplaceable) and the relation-matrix redesign placed at 27.1 K ALM (65%) but was UNROUTABLE at placement effort 2. Storage was free in both (32 M10K, 0 DSP). Its successor was the 32-bank fixed-mapping datapath, gated by P13 |
 | P13a / P13b (**RETIRED at round 5 -- the 32-bank scratchpad is superseded by the 16-bank phased geometry; P14 is the live campaign**) | `synth_probe_smem` -- one run per `ENG_WRITE_CLIENT` value | **Five rounds ran against the 32-bank fixed-mapping datapath.** Rounds 2-4 placed and routed cleanly with `m10k == 32` holding -- round 4 (P13b): 11,947 ALM / 17,768 regs / 0 DSP, slack **−1.634 ns**. **Round 5 (the campaign endpoint, 2026-08-02)** closed the round-4 residual (the detector's verdict cone into the FIFO record's verdict field) with a verdict sidecar, but the sidecar's unpacked `sc_ctrl_q[4]` array was itself inferred into a block RAM -- 33 M10K, failing `m10k == 32`, at 11,888 ALM / 17,755 regs / 0 DSP / **−1.114 ns**. That finding -- an unpacked array at a variable index is the memory-inference pattern -- is why the shipped scratchpad's sidecar is a flat packed vector with per-slot decoded-enable writes instead (`core/smem_unit.sv`). See the round-by-round record in `rtl/synth/probes/README.md` and the closing verdict in `project_status.md` § RTL Bring-Up |
-| P14a / P14b | `synth_probe_smem` at the 16-bank phased `smem_unit` -- one run per `ENG_WRITE_CLIENT` value, same GO/NO-GO structure as P13 | `rtl-smem-n16{a,b}`. `smem/expected.json`: `m10k == 32` (16 banks x 2 depth-cascaded blocks), DSP == 0, fitter Successful, setup slack >= 0. **THE GO/NO-GO GATE for the narrowed scratchpad -- submitted, unharvested (`SYNTH-PENDING`).** Questions: does the halved network width close 150 MHz with the retained pipeline structure (the 32-bank shape ended at −1.114 ns); does the flattened sidecar stay in fabric flops (the P13 endpoint failed exactly there); does the depth-cascaded bank pair hold `m10k == 32`; the ALM delta against the 32-bank endpoint's 11,888 |
+| P14a / P14b | `synth_probe_smem` at the 16-bank phased `smem_unit` -- one run per `ENG_WRITE_CLIENT` value, same GO/NO-GO structure as P13 | `rtl-smem-n16{a,b}`. `smem/expected.json`: `m10k == 32` (16 banks x 2 depth-cascaded blocks), DSP == 0, fitter Successful, setup slack >= 0. **GATE CLOSED 2026-08-02 at a user-set −1.2 ns slack floor under the 150 MHz overconstraint (~127 MHz): round 4 -- 8,936 ALM (−24.8% vs the 32-bank endpoint's 11,888) / 16,037 regs / 32 M10K exact / 0 DSP, slack −1.137, all assertions pass at the floor.** The round-1 questions all answered: the halved width did not close 150 MHz outright (four rounds cleared every targeted cone; the residual is placement noise, closure re-opens at full-SM integration), the flattened sidecar stayed in fabric flops, and the depth-cascaded bank pair held `m10k == 32`. Round-by-round record: `rtl/synth/probes/README.md` |
 | P12 (**STALE -- RE-FIT OWED** at the 16-bank geometry, after P14 and the P9/P10 re-fits land) | `synth_probe_tensor_smem_cluster` -- `rtl-tensor-smem-cluster` | Resources pinned as equalities: M10K == **86** (54 tensor + 32 scratchpad, unchanged in total by the narrowing), DSP == 112. Gated at **133 MHz** under the 150 MHz overconstraint (slack floor -0.833 in `expected.json`, local `clocks.sdc`), the P10 mechanism carried over. **Timing question**: the §5.7 streamer edge, a real cross-module route for the first time -- the fill address out into the banks' row decode, the 512-bit registered bank output back into the staging buffer's write fan-out, and the acquire/busy round trip -- plus whether 86 M10K + 112 DSP + ~48 K registers of placement pressure moves either half's critical path. `SYNTH-PENDING` |
 | P15 (**SUPERSEDED by P18** -- the datapath it measured is rebuilt as `l1_data_array`; its numbers stand as the compose-in-fabric baseline) | `synth_probe_line_port` (`line_port_net` at `BEAT_LANES = 8`) -- `rtl-line-port` | **ROUND 1 HARVESTED 2026-08-02: resources PASS, timing FAILS** -- 0 M10K / 0 DSP (rule 2 held), 9,553 ALM / 5,034 regs, slack **-6.18 ns** / TNS -14,958. The worst family launched entirely from the beat counter's two bits into `out_data_q`/`line_q` at ~11.8-12.2 ns: the `BEATS`:1 select over the wide operand record in series with the decode, the routing and the byte shaping. **ROUND 2 HARVESTED 2026-08-02:** the beat-group rank split (latency- and throughput-invariant) measured **9,739 ALM / 5,349 regs / 0 M10K / 0 DSP, slack -4.68 ns**; the rank cost exactly its register floor and the beat-counter family cleared, leaving the **gather read cone** as the worst (~10.6 ns as built). The campaign paused there pending the store-side architecture decision, which landed as compose-in-array (P16); the gather cone survives that rebuild unchanged and P18 is the resumed round 1 |
 | P18 | `synth_probe_l1_data_array` (`l1_data_array` at `BEAT_LANES = 8`, 256 lines x 128 B as 32 byte-enabled banks, with the compose tap loaded) -- `rtl-l1-data-array` | `l1_data_array/expected.json`: **M10K == 32**, DSP == 0, fitter Successful. **ROUND 1 HARVESTED 2026-08-05 -- ALL ASSERTIONS PASS: 32 M10K / 0 DSP / 8,638 ALM / 4,196 regs, slack -5.764 ns.** Both authored questions answered. (a) The storage, as a rule-2 assertion AND the wrapper's open AMBIGUITY 2: 32 x `prim_ram_sdp_be` 256x32 cost exactly 1 M10K each **with the output register bypassed** -- `byteena_a` survives it, no per-byte decomposition (P16 round 1's failure would have been 128 blocks at this scale) and no cross-block packing. (b) The logic, as the resumed lane<->line campaign: 8,638 vs P15's 9,739 ALM, register delta -1,153 -- the line register and its feedback loop were only ~1.1 K, so the byte-priority select, which compose-in-array keeps at full width, is the store compose's dominant cost. Timing is the campaign's open half: every top pair launched from the banks' flow-through read path into `out_data_q[*]` at ~9.4-9.7 ns data delay plus ~2.5 ns adverse block->fabric skew. **ROUND 2 SHIPPED 2026-08-05, RE-PROBE PENDING** (user call between the two +1-cycle remedies): banks to `OUTPUT_REG = 1` -- P16's fit-confirmed shape -- with the beat schedule shifted a cycle, so the result lands at `BEATS + 2` and the regrant moves to the penultimate fabric beat, leaving sustained throughput at one operation per `BEATS` cycles. It takes the flow-through Tco and its skew off the path at the source, and costs ~ +1,090 fabric registers of beat-pipeline staging (a fill's line source, the scatter write row, the operation controls and the result metadata) plus two `ROW_W` comparators in the `cmd_stall` cone. **ROUND 2 HARVESTED 2026-08-05 -- ALL ASSERTIONS PASS: 32 M10K / 0 DSP / 8,876 ALM / 5,359 regs, slack -4.192 ns**; the flow-through family cleared and the worst became the pure fabric gather cone. **ROUND 3 SHIPPED 2026-08-05, RE-PROBE PENDING** (user decision: take P15's rotate/extend rank): the fabric splits into FABRIC-A (word decode + one-hot AND-OR extraction + the whole store compose) and FABRIC-B (byte rotate + size/sign extend) across a narrow 330-flop mid-rank, at a further +1 cycle -- result at `BEATS + 3` -- with the regrant point, the cadence, the array-read lifetimes and the store turnaround unchanged. **ROUND 3 HARVESTED 2026-08-05 -- ALL PASS: 8,707 ALM / 5,647 regs, slack -2.540 ns; the gather cone CLEARED**, the store compose left as the worst family. **ROUND 4 (compose rank, user decision) HARVESTED 2026-08-05 -- ALL PASS: 8,890 ALM / 6,438 regs, slack -1.314 ns; the compose family CLEARED**, the rank held in fabric flops, the same-row/fill turnaround grown 2 -> 3 cycles as accepted. **ROUND 5 (the `SEL_TERM_LIVE` elaboration gate) HARVESTED 2026-08-05 -- ALL PASS: 8,910 ALM / 6,414 regs, slack -1.711 ns -- the closure evidence** (a smaller design 0.4 ns worse, violators rotated across unrelated shallow families: the placement-noise band). **GATE CLOSED 2026-08-05 (user decision): slack floor -2.0, asserted by `expected.json`; ~119 MHz achieved at the worst fit; 150 MHz closure re-opens at full-SM integration** Superseded by three later rounds, all harvested: the write-around narrowing 2026-08-08 (9,108 ALM / -1.712), the collision-contract AND-OR merge 2026-08-09 (9,608 / -1.204, area REFUTED at +519 entity ALM) and the **banked quarter walk 2026-08-09 -- 32 M10K / 0 MLAB / 0 DSP exact, probe 3,689 ALM / 5,106 regs, ENTITY 3,273.7 ALM / 4,372 comb ALUT (-5,791, -64%), slack -0.01 with ~2 ns of cushion over the floor and no violating path in the -40C report** (unit-section Fit block above for the full reading) |
