@@ -46,8 +46,9 @@
 // `fpga_resource_budget.md`.
 //
 // The CONTROL state stays in flops, because it is narrow and read every cycle:
-// `busy`, `dest_reg`, `expected_mask`, `slot_valid` — now ENTRIES copies per
-// warp.
+// `busy`, `dest_reg`, `expected_mask`, and §5.2.1's `slot_valid` held as its
+// complement inside the expected mask (`missing_q`, below) — now ENTRIES copies
+// per warp.
 //
 // ---------------------------------------------------------------------
 // THE FILL ARRIVES AS TWO FACES: BEATS OF DATA, ONE PULSE OF CONTROL
@@ -71,9 +72,9 @@
 //   - `wb_*` — THE CONTROL FACE, one pulse on the run's LAST beat, carrying the
 //     operation's whole lane mask and its tag. This is the only event the
 //     completion machinery below reacts to, and it is unchanged by the beats
-//     underneath it: `slot_valid |= wb_mask_q`, the equality, `complete_q`, and
-//     the x0 drop all key on this one pulse, exactly as they would if the
-//     values had arrived in a single write.
+//     underneath it: the outstanding set's `&= ~wb_mask_q`, its zero test, the
+//     disposition bits and the x0 drop all key on this one pulse, exactly as
+//     they would if the values had arrived in a single write.
 //
 // THERE IS NO BACKWARD WIRE ON EITHER FACE, and none is needed (design
 // principle 6, sketched rather than assumed). §5.2.1 gives the machine ONE
@@ -88,36 +89,46 @@
 // WRITE ENABLE vs BYTE ENABLE). Keeping the walk uniform is worth more than a
 // population-dependent valid.
 //
-// COMPLETION IS MASK EQUALITY, NOT A POPCOUNT, AND IT IS TESTED ONCE PER FILL.
-// §5.2.1 states completion as `filled_count == popcount(expected_mask)`; this
-// unit tests `slot_valid == expected_mask` instead. The two agree because a
-// slot bit is only ever set inside the expected mask (a fill's mask is a subset
-// of the claimed active mask — see the input contract below), and the equality
-// is a 32-bit compare where the popcount form is a 32-input adder tree plus a
-// compare. The containment the equivalence rests on is a producer obligation,
-// asserted in the testbench rather than gated here.
+// COMPLETION IS THE OUTSTANDING SET EMPTYING, NOT A POPCOUNT, AND IT IS TESTED
+// ONCE PER FILL. §5.2.1 states completion as
+// `filled_count == popcount(expected_mask)`; this unit holds the lanes still
+// OWED — `missing_q[r] == expected_mask[r] & ~slot_valid[r]` — and tests that
+// the fill empties them. All three forms agree because a slot bit is only ever
+// set inside the expected mask (a fill's mask is a subset of the claimed active
+// mask — see the input contract below), so `slot_valid | wb_mask == expected`
+// is exactly `missing & ~wb_mask == '0'`. The containment the equivalence rests
+// on is a producer obligation, asserted in the testbench rather than gated
+// here.
 //
-// The equality is evaluated ON THE FILL, for the ONE row the fill targets —
-// `(slot_valid[r] | wb_mask) == expected[r]`, which is what `slot_valid[r]`
-// becomes at that same edge — and its answer is kept in a per-row
-// `complete_q` bit. A bank of comparators re-deciding the same fact every
-// cycle would put LANES bits of equality in front of the selection network,
-// which is where P26's round-1 fit failed.
+// HOLDING THE COMPLEMENT IS A TIMING DECISION, and it is the one the shape of
+// this cone allows. Written as an equality the test reads THREE 32-bit
+// operands per row — the row's slot bits, the row's expected mask and the
+// broadcast fill mask — and P27 measured that family at 6.465 ns over four
+// ranks, interconnect-dominated. The complement carries the same information in
+// TWO, and `expected_q` leaves the completion cone entirely: its only remaining
+// reader is the writeback's mask latch, a cycle later and behind a settled
+// index. Same rank count, a third fewer nets crossing into the compare bank.
+//
+// The test is evaluated ON THE FILL, for the ONE row the fill targets —
+// `(missing[r] & ~wb_mask) == '0'`, which is what `missing[r]` becomes at that
+// same edge — and its answer is kept in the per-row disposition bits
+// (`cand_q` / `drop_q`). A bank of comparators re-deciding the same fact every
+// cycle would put LANES bits of test in front of the selection network, which
+// is where P26's round-1 fit failed.
 //
 // THE FILL'S ROW IS SELECTED BY DECODED ENABLES, NOT BY A MUX. The obvious way
-// to write that one equality is to mux `slot_valid_q` and `expected_q` down to
-// the fill's row first and compare once — which at NUM_WARPS rows was an 8:1 in
-// front of a 32-bit compare and at NUM_WARPS*ENTRIES rows is a 32:1 in front of
-// it: three added levels of select ahead of the three the equality already
-// costs, on the `complete_q` capture family P27 already measures at zero
-// margin. So the shape is inverted: EVERY ROW computes `slot_valid_q[r] |
-// wb_mask_q` and its own equality against `expected_q[r]` unconditionally, and
-// the fill's decoded one-hot is only the CAPTURE ENABLE on `complete_q[r]` —
-// the same decode `slot_valid_q`'s own per-row update already uses. The cone is
-// then flop -> OR -> equality -> flop with no select in it at all, at the cost
-// of a comparator per row instead of one, and — the point of choosing this over
-// registering the fill select — IT ADDS NO CYCLE, so the completion ->
-// writeback schedule below is unchanged at +3.
+// to write that one test is to mux `missing_q` down to the fill's row first and
+// test once — which at NUM_WARPS rows was an 8:1 in front of a 32-bit reduction
+// and at NUM_WARPS*ENTRIES rows is a 32:1 in front of it: three added levels of
+// select ahead of the three the reduction already costs, on the capture family
+// P27 measures at negative margin. So the shape is inverted: EVERY ROW computes
+// `missing_q[r] & ~wb_mask_q` and its own zero test unconditionally, and the
+// fill's decoded one-hot is only the CAPTURE ENABLE on that row's disposition
+// bit — the same decode `missing_q`'s own per-row update already uses. The cone
+// is then flop -> AND-NOT -> zero test -> flop with no select in it at all, at
+// the cost of a reduction per row instead of one, and — the point of choosing
+// this over registering the fill select — IT ADDS NO CYCLE, so the completion
+// -> writeback schedule below is unchanged at +3.
 //
 // ---------------------------------------------------------------------
 // THE TAG CONVENTION (§5.2's "tags each with the claiming warp's
@@ -151,7 +162,8 @@
 //
 //   - EVERY BEAT OF A RUN LANDS AT OR BEFORE THE COMPLETING EDGE. A run's last
 //     beat shares its cycle with the control pulse, so both are accepted at the
-//     same edge — the edge that also sets `complete_q`. Earlier beats land
+//     same edge — the edge that also sets the row's disposition bit. Earlier
+//     beats land
 //     earlier still. The pick then costs a cycle and the read is issued the
 //     cycle after that, so the read is accepted two edges after the last write
 //     to the row it reads: strictly later, never coincident.
@@ -183,21 +195,26 @@
 // occupies A CYCLE OF ITS OWN: the winner is registered before the read address
 // and the winner's metadata mux read it (see divergence 1).
 //
-// The pick is written as a FLAT MASKED-PRIORITY select: thin the candidates to
-// the rows at or after the pointer and take the lowest set bit, or, if that
-// set is empty, take the lowest set bit of the whole vector. Two thinned-then-
-// OR ranks over ROWS bits, no adder and no barrel shift. The rotate/isolate/
-// rotate idiom it replaces cost 7.295 ns for eight bits (P26 round 2); the
-// section at the pick itself carries the measurement.
+// The pick is written as a MASKED-PRIORITY select: thin the candidates to the
+// rows at or after the pointer and take the lowest set bit, or, if that set is
+// empty, take the lowest set bit of the whole vector. No adder and no barrel
+// shift. The rotate/isolate/rotate idiom it replaces cost 7.295 ns for eight
+// bits (P26 round 2); the section at the pick itself carries the measurement.
 //
-// WIDENING THE VECTOR CHANGED THE STRUCTURE NOWHERE. At 32 candidates the flat
-// form is bit-for-bit the shape `lsu_coalescer` runs as its 32-lane leader
-// encode — a constant-operand shift for the pointer decode, one AND, and a
-// prefix-zero rank — so the depth it adds over eight bits is the prefix
-// reduction's, one LUT rank, and the metadata mux behind it STILL RUNS IN THE
-// FOLLOWING CYCLE against a settled registered winner. Collapsing the two into
-// one cycle is what P26 round 1 measured at 11.06 ns and is not reachable at
-// any candidate count.
+// WIDENING THE VECTOR DID NOT LEAVE THE STRUCTURE ALONE — P27 REFUTED THAT.
+// At eight candidates the FLAT form (one prefix-zero chain per leg over the
+// whole vector, a 2:1, then a one-hot-to-binary encode) closed with margin. At
+// 32 it did not: the chain and the encode behind it measured NINE levels and
+// 7.267 ns, 885 violating pairs, the worst launching at the very `dest_q` the
+// candidate split then read. Widening a prefix-zero network is not one added
+// rank — the encode behind it widens too, and both are pure depth. So the
+// select is GROUPED at 32: PGROUPS bands, a band-wide chain and a band-wide
+// occupancy chain in parallel, and the index taken as {band, within-band}
+// rather than from a separate encode (THE SELECT IS GROUPED, at the pick). The
+// ORDER is bit-identical — the lowest set bit is in the lowest occupied band —
+// and the metadata mux behind it STILL RUNS IN THE FOLLOWING CYCLE against a
+// settled registered winner. Collapsing the two into one cycle is what P26
+// round 1 measured at 11.06 ns and is not reachable at any candidate count.
 //
 // A completed buffer whose `dest_reg` is `x0` writes no register (§8), so
 // §5.2.1 DROPS it the cycle it completes: released without ever presenting,
@@ -208,6 +225,13 @@
 // resource, needs no RAM read, and can fire on any number of rows in the same
 // cycle, including the cycle another buffer's writeback is accepted.
 //
+// WHICH DISPOSITION A COMPLETION TAKES IS DECIDED AT THE FILL, not read out of
+// a completion bit afterwards. `dest_reg` is settled from the claim, so the
+// completing fill can write `cand_q` or `drop_q` directly and the pick cone
+// starts at a flop instead of at `complete & (dest != 0)`. Both bits still rise
+// on exactly the edge the single completion bit did and fall on exactly the
+// edges it did, so the drop still fires at T and the pick still runs at T.
+//
 // ---------------------------------------------------------------------
 // DIVERGENCES FROM THE TIMING MODEL (registered, not silent)
 //
@@ -215,7 +239,7 @@
 //      writeback the same tick a buffer fills, because its values are a plain
 //      array and its selection is free. Here the values are in block RAM at
 //      OUTPUT_REG=1 and the round-robin selection is a pipeline stage, so the
-//      sequence is: cycle T the completion is visible in `complete_q` and the
+//      sequence is: cycle T the completion is visible in `cand_q` and the
 //      WINNER IS PICKED; T+1 the read is issued from the registered winner;
 //      T+2 the read is in flight; T+3 `wbr_valid_q` rises with `wbr_data_q`
 //      already stable. The valid is sequenced behind the read deliberately —
@@ -228,9 +252,10 @@
 //      not a structural one: the selection network plus the winner's metadata
 //      mux is ~8.4 ns of the 11.06 ns path P26 round 1 measured, and no amount
 //      of narrowing at the front of that cone reaches 150 MHz with the mux
-//      still behind it. The cycle survives the flat-select rewrite, which
-//      shortened the network without changing what stands behind it. The x0
-//      DROP DOES NOT PAY THIS CYCLE: it reads `complete_q` directly and still
+//      still behind it. The cycle survives both selection rewrites — the flat
+//      one and P27's grouping of it — which shortened the network without
+//      changing what stands behind it. The x0
+//      DROP DOES NOT PAY THIS CYCLE: it fires off its own registered bit and still
 //      fires at T, because it touches no shared resource and traverses no
 //      selection.
 //   2. THE CLAIM IS NOT FORWARDED COMBINATIONALLY. `gb_busy_q` is a flop
@@ -397,6 +422,14 @@ module lsu_gather_file #(
     localparam int unsigned ROWS    = NUM_WARPS * ENTRIES;
     localparam int unsigned ROW_W   = WARP_W + ENTRY_W;
 
+    // The pick's band split (THE SELECT IS GROUPED, at the pick). Four bands
+    // once there are enough rows to be worth two prefix ranks, two below that,
+    // so every configuration keeps both index fields at least one bit wide.
+    localparam int unsigned PGROUPS    = (ROWS >= 16) ? 4 : 2;
+    localparam int unsigned GROUP_ROWS = ROWS / PGROUPS;
+    localparam int unsigned GIDX_W     = $clog2(PGROUPS);
+    localparam int unsigned WIDX_W     = $clog2(GROUP_ROWS);
+
     // Increment constants, written as replication-concat literals so no
     // integer-width comparison or apostrophe cast appears (both are outside
     // the frontend-intersection subset — rtl_coding_standard.md).
@@ -416,6 +449,14 @@ module lsu_gather_file #(
     localparam int BAD_TAG_WIDTH  = (CLIENT_TAG_W < ROW_W) ? 1 : 0;
     localparam int BAD_BEAT_SPLIT = ((BEAT_LANES == 0)
                                      || ((LANES % BEAT_LANES) != 0)) ? 1 : 0;
+    // The pick's band split must tile the row space exactly and both index
+    // fields must reconstruct the row ordinal — the whole equivalence of the
+    // grouped select to the flat one rests on {band, within-band} BEING the
+    // row index.
+    localparam int BAD_BAND_SPLIT = (((GROUP_ROWS * PGROUPS) != ROWS)
+                                     || ((1 << WIDX_W) != GROUP_ROWS)
+                                     || ((1 << GIDX_W) != PGROUPS)
+                                     || ((GIDX_W + WIDX_W) != ROW_W)) ? 1 : 0;
     generate
     if (BAD_WARP_COUNT != 0) begin : g_warp_count_guard
         lsu_gather_file_warp_count_must_be_a_power_of_two_of_at_least_two u_static_assert ();
@@ -432,6 +473,9 @@ module lsu_gather_file #(
     if (BAD_BEAT_SPLIT != 0) begin : g_beat_split_guard
         lsu_gather_file_beat_lanes_must_divide_lanes u_static_assert ();
     end
+    if (BAD_BAND_SPLIT != 0) begin : g_band_split_guard
+        lsu_gather_file_pick_bands_must_tile_the_row_index u_static_assert ();
+    end
     endgenerate
 
     // ---- per-buffer control state (§5.2.1's structure table) ---------------
@@ -440,7 +484,12 @@ module lsu_gather_file #(
     // (see the header).
     logic [4:0]       dest_q       [ROWS];
     logic [LANES-1:0] expected_q   [ROWS];
-    logic [LANES-1:0] slot_valid_q [ROWS];
+    // THE OUTSTANDING HALF OF THE SLOT VECTOR, NOT THE ARRIVED HALF. §5.2.1's
+    // `slot_valid` and this are the same fact complemented inside the expected
+    // mask (`missing_q[r] == expected_q[r] & ~slot_valid[r]`), and holding the
+    // complement is what takes `expected_q` OUT of the completion cone — see
+    // COMPLETION IS THE OUTSTANDING SET EMPTYING in the header.
+    logic [LANES-1:0] missing_q    [ROWS];
 
     // ---- the presentation sequencer ----------------------------------------
     // GB_IDLE   nothing presenting; a completion may be picked.
@@ -464,39 +513,31 @@ module lsu_gather_file #(
     logic             accept_fire;
 
     // ---- completion, and the two dispositions §5.2.1 gives it ---------------
-    // `complete_q` is a REGISTERED per-row bit, written at the FILL that
-    // finishes the buffer rather than re-derived every cycle from a bank of
-    // comparators. The two are the same fact on the same cycle — a fill's
-    // `slot_valid_q | wb_mask_q` is exactly what `slot_valid_q` becomes — but
-    // the registered form takes the comparison out of the SELECTION cone
-    // entirely (P26 round 1 measured the parallel form at -5.022, `expected_q
-    // -> wbr_mask_q`, with the compare bank at its head).
+    // The pair is REGISTERED per row, written at the FILL that finishes the
+    // buffer rather than re-derived every cycle from a bank of comparators. The
+    // two are the same fact on the same cycle — a fill's `missing_q & ~wb_mask`
+    // is exactly what `missing_q` becomes — but the registered form takes the
+    // test out of the SELECTION cone entirely (P26 round 1 measured the
+    // parallel form at -5.022, `expected_q -> wbr_mask_q`, with the compare
+    // bank at its head), and splitting it by disposition takes the `dest_reg`
+    // test out too (P27 measured that AND at the head of the pick).
     //
-    // No `gb_busy_q` qualification is needed or wanted: the bit is set only by
-    // a fill (which by contract targets a busy, claimed, incomplete buffer) and
+    // At most one of the pair is ever set for a row: they are written on the
+    // same edge under complementary enables and cleared together. No
+    // `gb_busy_q` qualification is needed or wanted: a bit is set only by a
+    // fill (which by contract targets a busy, claimed, incomplete buffer) and
     // cleared by reset, by the claim that re-arms the buffer, and by the
-    // release or drop that frees it — so `complete_q[r]` implies `gb_busy_q[r]`
+    // release or drop that frees it — so either bit implies `gb_busy_q[r]`
     // by construction.
-    logic [ROWS-1:0] complete_q;
-    logic [ROWS-1:0] cand;      // completed, real destination: presents
-    logic [ROWS-1:0] drop_oh;   // completed, x0 destination: released
-
-    always_comb begin
-        cand    = '0;
-        drop_oh = '0;
-        for (int unsigned r = 0; r < ROWS; r++) begin
-            cand[r]    = complete_q[r] && (dest_q[r] != 5'd0);
-            drop_oh[r] = complete_q[r] && (dest_q[r] == 5'd0);
-        end
-    end
+    logic [ROWS-1:0] cand_q;     // completed, real destination: presents
+    logic [ROWS-1:0] drop_q;     // completed, x0 destination: released
 
     // The fill's completion test, PER ROW rather than behind a select of the
     // fill's row (see THE FILL'S ROW IS SELECTED BY DECODED ENABLES): every row
-    // computes what its slot bits would become and whether that completes it,
-    // and the fill's decoded one-hot below is the capture enable. A ROWS:1 mux
-    // in front of the equality is what this replaces.
+    // computes whether this fill empties its outstanding set, and the fill's
+    // decoded one-hot below is the capture enable. A ROWS:1 mux in front of the
+    // test is what this replaces.
     logic [ROW_W-1:0] fill_row;
-    logic [LANES-1:0] row_filled    [ROWS];
     logic [ROWS-1:0]  row_completes;
 
     // ---- the round-robin pick ----------------------------------------------
@@ -513,12 +554,13 @@ module lsu_gather_file #(
     // puts a carry chain between two BARREL shifts of live data: 7.295 ns for
     // eight bits of logic (P26 round 2), interconnect-dominated and spread
     // across four columns, because the three stages have nothing in common to
-    // place together. The flat form has no adder and no data shift at all — the
+    // place together. This form has no adder and no data shift at all — the
     // one shift left is `ALL_OH << rr_ptr_q`, a CONSTANT operand, which is a
     // pointer decoder rather than a shifter: one LUT rank of ROW_W inputs.
-    // Widening it from NUM_WARPS to ROWS candidates leaves that structure
-    // untouched — it is the same shape `lsu_coalescer`'s 32-lane leader encode
-    // runs — and adds one LUT rank to the prefix-zero reduction.
+    // WHAT WIDENING TO ROWS CANDIDATES DID COST is the depth of the prefix
+    // network and of the encode behind it, which is why the chains are banded
+    // rather than flat (WIDENING THE VECTOR DID NOT LEAVE THE STRUCTURE ALONE,
+    // in the header).
     //
     // THE PICK IS STILL ITS OWN CYCLE, for the reason it always was: putting
     // the winner's metadata mux behind any selection network in the same cycle
@@ -529,10 +571,7 @@ module lsu_gather_file #(
     // against a settled index.
     logic [ROWS-1:0]  at_or_above;   // rows at or after the pointer
     logic [ROWS-1:0]  above;         // candidates among them
-    logic [ROWS-1:0]  above_oh;      // lowest set bit of `above`
-    logic [ROWS-1:0]  wrap_oh;       // lowest set bit of `cand`
     logic             any_above;
-    logic [ROWS-1:0]  pick_oh;
     logic [ROW_W-1:0] pick_row;
     logic             pick_valid;
 
@@ -540,49 +579,123 @@ module lsu_gather_file #(
     // the pointer decode written in the file's established `ONE_OH << idx`
     // idiom; no ordinal is ever compared against a signal.
     assign at_or_above = ALL_OH << rr_ptr_q;
-    assign above       = cand & at_or_above;
-    assign any_above   = |above;
-    assign pick_valid  = |cand;
+    assign above       = cand_q & at_or_above;
+    assign pick_valid  = |cand_q;
 
-    // genvar declared outside the loop header, inside an explicit generate
+    // THE SELECT IS GROUPED, AND THE INDEX FALLS OUT OF THE GROUPING. Each leg
+    // is split into PGROUPS contiguous bands of GROUP_ROWS rows. The lowest set
+    // bit of a vector lies in its LOWEST NON-EMPTY BAND, at that band's own
+    // lowest set position — and because GROUP_ROWS is a power of two, the row
+    // ordinal IS the concatenation {band index, within-band index}. So the flat
+    // prefix-zero chain and the one-hot-to-binary encode behind it become a
+    // band-wide chain, a PGROUPS-wide chain over the band-occupancy bits, and a
+    // mux of the bands' own indices — bit-identical order, half the prefix
+    // depth, and no separate encode rank at all. The two legs and the 2:1
+    // between them are unchanged (below).
+    logic [GROUP_ROWS-1:0] abv_loh    [PGROUPS];
+    logic [GROUP_ROWS-1:0] cnd_loh    [PGROUPS];
+    logic [PGROUPS-1:0]    abv_gnz;
+    logic [PGROUPS-1:0]    cnd_gnz;
+    logic [PGROUPS-1:0]    abv_goh;
+    logic [PGROUPS-1:0]    cnd_goh;
+    logic [WIDX_W-1:0]     abv_widx_g [PGROUPS];
+    logic [WIDX_W-1:0]     cnd_widx_g [PGROUPS];
+    logic [GIDX_W-1:0]     abv_gidx;
+    logic [GIDX_W-1:0]     cnd_gidx;
+    logic [ROW_W-1:0]      abv_row;
+    logic [ROW_W-1:0]      cnd_row;
+
+    assign any_above = |abv_gnz;
+
+    // genvars declared outside the loop headers, inside an explicit generate
     // region: Quartus Lite rejects both inline forms (rtl_coding_standard.md
     // § The subset is pinned empirically).
     genvar gk;
+    genvar gg;
 
     generate
-    for (gk = 0; gk < ROWS; gk++) begin : g_pick
-        if (gk == 0) begin : g_first
-            assign above_oh[gk] = above[0];
-            assign wrap_oh[gk]  = cand[0];
-        end else begin : g_rest
-            assign above_oh[gk] = above[gk] && (above[gk-1:0] == '0);
-            assign wrap_oh[gk]  = cand[gk]  && (cand[gk-1:0]  == '0);
-        end
+    for (gk = 0; gk < ROWS; gk++) begin : g_row
         // The fill's per-row completion test (see the header): unconditional,
         // selected by nothing, captured only under the fill's decoded enable.
-        assign row_filled[gk]    = slot_valid_q[gk] | wb_mask_q;
-        assign row_completes[gk] = (row_filled[gk] == expected_q[gk]);
+        // Two operands, both this row's own flops plus the broadcast mask —
+        // `expected_q` is not among them.
+        assign row_completes[gk] = ((missing_q[gk] & ~wb_mask_q) == '0);
+    end
+
+    for (gg = 0; gg < PGROUPS; gg++) begin : g_band
+        logic [GROUP_ROWS-1:0] abv_g;
+        logic [GROUP_ROWS-1:0] cnd_g;
+
+        assign abv_g = above[gg*GROUP_ROWS +: GROUP_ROWS];
+        assign cnd_g = cand_q[gg*GROUP_ROWS +: GROUP_ROWS];
+
+        assign abv_gnz[gg] = |abv_g;
+        assign cnd_gnz[gg] = |cnd_g;
+
+        // The band's own lowest set bit, and the band-level prefix that names
+        // the lowest occupied band — the same thinned-then-OR idiom the flat
+        // form ran over all ROWS bits, now over GROUP_ROWS and PGROUPS.
+        for (gk = 0; gk < GROUP_ROWS; gk++) begin : g_loh
+            if (gk == 0) begin : g_first
+                assign abv_loh[gg][gk] = abv_g[0];
+                assign cnd_loh[gg][gk] = cnd_g[0];
+            end else begin : g_rest
+                assign abv_loh[gg][gk] = abv_g[gk] && (abv_g[gk-1:0] == '0);
+                assign cnd_loh[gg][gk] = cnd_g[gk] && (cnd_g[gk-1:0] == '0);
+            end
+        end
+
+        if (gg == 0) begin : g_band_first
+            assign abv_goh[gg] = abv_gnz[0];
+            assign cnd_goh[gg] = cnd_gnz[0];
+        end else begin : g_band_rest
+            assign abv_goh[gg] = abv_gnz[gg] && (abv_gnz[gg-1:0] == '0);
+            assign cnd_goh[gg] = cnd_gnz[gg] && (cnd_gnz[gg-1:0] == '0);
+        end
     end
     endgenerate
 
-    // The wrap leg is reached only when no candidate sits at or after the
-    // pointer, in which case every candidate is strictly below it — so the two
-    // legs never both contribute and the select is a plain 2:1.
-    assign pick_oh = any_above ? above_oh : wrap_oh;
-
-    // One-hot to binary: bit b of the index is the OR of every one-hot
-    // position whose ordinal has that bit set. The ordinal test folds at
-    // elaboration, so no width-mixed comparison appears.
+    // One-hot to binary, twice per leg: within a band, and over the bands. Bit
+    // b of an index is the OR of every one-hot position whose ordinal has that
+    // bit set; the ordinal test folds at elaboration, so no width-mixed
+    // comparison appears. The within-band indices are computed for EVERY band
+    // in parallel and the band index selects between them, which is what keeps
+    // the band prefix and the band contents off each other's path.
     always_comb begin
-        pick_row = '0;
-        for (int unsigned b = 0; b < ROW_W; b++) begin
-            for (int unsigned k = 0; k < ROWS; k++) begin
-                if (((k >> b) & 32'd1) != 32'd0) begin
-                    pick_row[b] = pick_row[b] | pick_oh[k];
+        for (int unsigned g = 0; g < PGROUPS; g++) begin
+            abv_widx_g[g] = '0;
+            cnd_widx_g[g] = '0;
+            for (int unsigned b = 0; b < WIDX_W; b++) begin
+                for (int unsigned k = 0; k < GROUP_ROWS; k++) begin
+                    if (((k >> b) & 32'd1) != 32'd0) begin
+                        abv_widx_g[g][b] = abv_widx_g[g][b] | abv_loh[g][k];
+                        cnd_widx_g[g][b] = cnd_widx_g[g][b] | cnd_loh[g][k];
+                    end
                 end
             end
         end
+
+        abv_gidx = '0;
+        cnd_gidx = '0;
+        for (int unsigned b = 0; b < GIDX_W; b++) begin
+            for (int unsigned g = 0; g < PGROUPS; g++) begin
+                if (((g >> b) & 32'd1) != 32'd0) begin
+                    abv_gidx[b] = abv_gidx[b] | abv_goh[g];
+                    cnd_gidx[b] = cnd_gidx[b] | cnd_goh[g];
+                end
+            end
+        end
+
+        abv_row = {abv_gidx, abv_widx_g[abv_gidx]};
+        cnd_row = {cnd_gidx, cnd_widx_g[cnd_gidx]};
     end
+
+    // The wrap leg is reached only when no candidate sits at or after the
+    // pointer, in which case every candidate is strictly below it — so the two
+    // legs never both contribute and the select is a plain 2:1. An all-zero
+    // vector encodes to row 0 on either leg, the same answer the flat form
+    // gave, and `pick_valid` is what keeps it uncaptured.
+    assign pick_row = any_above ? abv_row : cnd_row;
 
     always_comb begin
         state_d = state_q;
@@ -640,42 +753,61 @@ module lsu_gather_file #(
     // DROPPED (`gb_busy_q` is still high on both of those cycles, and the
     // coalescer's gate reads it a cycle before it pulses). The priority below
     // is a deterministic tie-break, not a mechanism anything relies on: a claim
-    // arriving on a drop cycle would leave the buffer freshly armed and
-    // `complete_q[r]` clear, which is the same state the drop alone produces
+    // arriving on a drop cycle would leave the buffer freshly armed and both
+    // disposition bits clear, which is the same state the drop alone produces
     // plus the new load — no ordering hazard either way.
+    // THE COMPLETION BIT IS SPLIT BY DISPOSITION AT THE FILL, NOT AFTER IT.
+    // §5.2.1 gives a completed buffer two dispositions and the split is decided
+    // by `dest_q`, which has been settled since the claim — so the fill edge
+    // can write the disposition directly instead of the pick cone re-deriving
+    // it from a completion bit every cycle (P26's snipe round measured that
+    // `complete_q -> cand` AND at the HEAD of the 32-candidate select). The
+    // disposition steers the ENABLE and never the D input: `row_completes` goes
+    // to both flops unmodified, so the completion test's own cone gains
+    // nothing. The unwritten bit of the pair is provably already clear — a fill
+    // may not reach a complete buffer (input contract), and both bits fall
+    // together on the claim, the release and the drop.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            gb_busy_q  <= '0;
-            complete_q <= '0;
+            gb_busy_q <= '0;
+            cand_q    <= '0;
+            drop_q    <= '0;
         end else begin
             for (int unsigned r = 0; r < ROWS; r++) begin
                 if (claim_oh[r]) begin
-                    gb_busy_q[r]  <= 1'b1;
-                    complete_q[r] <= 1'b0;
-                end else if (release_oh[r] || drop_oh[r]) begin
-                    gb_busy_q[r]  <= 1'b0;
-                    complete_q[r] <= 1'b0;
+                    gb_busy_q[r] <= 1'b1;
+                    cand_q[r]    <= 1'b0;
+                    drop_q[r]    <= 1'b0;
+                end else if (release_oh[r] || drop_q[r]) begin
+                    gb_busy_q[r] <= 1'b0;
+                    cand_q[r]    <= 1'b0;
+                    drop_q[r]    <= 1'b0;
                 end else if (fill_oh[r]) begin
-                    complete_q[r] <= row_completes[r];
+                    if (dest_q[r] != 5'd0) begin
+                        cand_q[r] <= row_completes[r];
+                    end else begin
+                        drop_q[r] <= row_completes[r];
+                    end
                 end
             end
         end
     end
 
-    // no-reset: dest_q / expected_q / slot_valid_q are read only through the
-    // fill's completion test, the candidate split and the presentation latch,
-    // all gated by `complete_q` or by a fill's own valid (both reset), and
-    // every claim writes all three before its buffer becomes readable.
+    // no-reset: dest_q / expected_q / missing_q are read only through the
+    // fill's completion test, the fill's disposition split and the presentation
+    // latch, all gated by `cand_q` / `drop_q` or by a fill's own valid (all
+    // reset), and every claim writes all three before its buffer becomes
+    // readable.
     always_ff @(posedge clk) begin
         for (int unsigned r = 0; r < ROWS; r++) begin
             if (claim_oh[r]) begin
-                dest_q[r]       <= gcl_dest_q;
-                expected_q[r]   <= gcl_mask_q;
-                slot_valid_q[r] <= '0;
-            end else if (release_oh[r] || drop_oh[r]) begin
-                slot_valid_q[r] <= '0;
+                dest_q[r]     <= gcl_dest_q;
+                expected_q[r] <= gcl_mask_q;
+                missing_q[r]  <= gcl_mask_q;
+            end else if (release_oh[r] || drop_q[r]) begin
+                missing_q[r]  <= '0;
             end else if (fill_oh[r]) begin
-                slot_valid_q[r] <= row_filled[r];
+                missing_q[r]  <= missing_q[r] & ~wb_mask_q;
             end
         end
     end

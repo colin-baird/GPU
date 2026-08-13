@@ -419,16 +419,20 @@
 //
 // THE ADMISSION GATE IS AN OCCUPANCY, AND IT IS TESTED AT THE RANK'S
 // LOAD. The RECORD LEDGER (`wrec_v_q` / `wrec_line_q`) holds one line address
-// per record reserved-but-not-yet-accepted, in order: an entry is pushed at a
-// SCATTER's rank load and popped at the transport's accept, and a SCATTER may
-// not be REQUESTED while both entries stand. Reserving at the load rather than
-// at the grant is load-bearing for the same reason it always was — the two are
-// different cycles, and a reservation taken at the grant would leave the cycle
-// between open for a third SCATTER to enter the freed rank. The valid pair is
-// the whole gate (`wthru_free`), it is a flop, and it never reads the
-// transport's stall, so the rank's load cone is unchanged. The LINE ADDRESSES
-// the same entries carry are what close §5.4's read-behind-write blind spot —
-// see THE RECORD LEDGER'S OTHER JOB at the ledger itself.
+// per record reserved-but-not-yet-accepted, in order, and `wrec_pend_q` holds
+// the one reservation that is younger than the ledger: a SCATTER's rank load
+// sets the pending bit, the next edge pushes it into the ledger, the
+// transport's accept pops it, and a SCATTER may not be REQUESTED while two
+// reservations stand anywhere in that pair of structures. Reserving AT THE LOAD
+// rather than at the grant is load-bearing for the same reason it always was —
+// the two are different cycles, and a reservation taken at the grant would
+// leave the cycle between open for a third SCATTER to enter the freed rank; the
+// pending bit is what keeps the reservation cycle the LOAD cycle even though
+// the ledger entry is one edge behind it. The occupancy is the whole gate
+// (`wthru_free`), it is flops, and it never reads the transport's stall, so the
+// rank's load cone is unchanged. The LINE ADDRESSES the same reservations carry
+// are what close §5.4's read-behind-write blind spot — see THE RECORD LEDGER'S
+// OTHER JOB at the ledger itself.
 //
 // A FREE SLOT AT EVERY RUN'S FIRST TAP, WHICH IS THE OBLIGATION THE GATE
 // DISCHARGES. At most one OTHER record can exist when a run reaches its first
@@ -1166,6 +1170,18 @@ module lsu_l1 #(
     // load cone never reaches the transport.
     logic [1:0]                   wrec_v_q;
     logic [2*LADR_W-1:0]          wrec_line_q;
+    // THE RESERVATION'S FIRST CYCLE, HELD SEPARATELY FROM THE LEDGER. A push
+    // taken on the rank's load edge would have to take its line address from
+    // `ld_line` — the arbitration mux's own output, which the array's
+    // combinational `cmd_stall` reaches through the load decision — and land it
+    // in a ledger the fitter places by the alias comparators rather than by
+    // that mux. P27 measured exactly that leg at 9.201 ns composed. So the push
+    // is taken ONE EDGE LATER, off `ar_line_q`, and this bit is what the
+    // reservation IS for its first cycle: it counts in the admission gate and
+    // it is compared in the read hold, so the reservation is visible on the
+    // same cycles it always was. See THE RESERVATION IS A CYCLE AHEAD OF THE
+    // LEDGER at the ledger itself.
+    logic                         wrec_pend_q;
     logic [LADR_W-1:0]            wthru_addr_q;
     logic                         tap_run_q;
     logic                         acc_shadow_q;
@@ -1177,7 +1193,11 @@ module lsu_l1 #(
     logic                         wr_accept;
     logic                         wrec_blind_alias;
 
-    assign wthru_free = !(&wrec_v_q);
+    // The occupancy the gate reads is the ledger PLUS the reservation that has
+    // not reached it yet — two records may be outstanding, wherever they are
+    // being held. `wrec_v_q` fills slot 0 first and the pop shifts, so
+    // `wrec_v_q[0]` is "at least one" and `&wrec_v_q` is "two".
+    assign wthru_free = !(wrec_v_q[0] && (wrec_v_q[1] || wrec_pend_q));
     assign wr_accept  = mem_wr_req_valid_q && !mem_wr_req_stall;
 
     // THE RECORD LEDGER'S OTHER JOB: §5.4's READ-BEHIND-WRITE SCREEN HAS A BLIND
@@ -1194,9 +1214,10 @@ module lsu_l1 #(
     //
     // So the allocate — which is where the external read is issued (§5.3.1) —
     // WAITS while any record the screen cannot yet see names the command's line.
-    // The ledger holds exactly those records: an entry is pushed at the SCATTER's
-    // rank load, the same reservation cycle the admission gate counts, and popped
-    // at the transport's accept. Entry 0 is the oldest, and records reach the
+    // The ledger and the pending bit beside it hold exactly those records: a
+    // reservation is marked at the SCATTER's rank load, the same cycle the
+    // admission gate counts it, enters the ledger on the next edge, and is
+    // popped at the transport's accept. Entry 0 is the oldest, and records reach the
     // transport strictly in order (IN ORDER, in the header), so entry 0 is the
     // one in the head slot whenever the head slot is valid — which is precisely
     // when the screen has taken over responsibility for it. That is the whole
@@ -1214,10 +1235,22 @@ module lsu_l1 #(
     // allocate is the only thing there is to hold. Progress is unconditional —
     // records drain to the transport with no dependence on the client face, so
     // the hold always clears.
+    // THE PENDING RESERVATION IS THE THIRD ENTRY SCANNED, and it is what makes
+    // the one-edge-late push invisible here. During the cycle a reservation is
+    // pending, its line stands in `ar_line_q` — the rank holds the command that
+    // reserved it for the whole of that cycle, and a successor's load lands only
+    // on the edge that ends it — so the compare is against a settled flop, on
+    // exactly the cycle the ledger's own entry would otherwise have been
+    // matched. It carries no head-slot exemption and needs none: a record one
+    // edge old cannot be in the transport, and whenever the push that follows
+    // lands in slot 0 the exemption's own term is low anyway (a push reaches
+    // slot 0 only after an accept, which clears `mem_wr_req_valid_q` on the same
+    // edge).
     assign wrec_blind_alias =
         (wrec_v_q[0] && !mem_wr_req_valid_q
          && (wrec_line_q[0 +: LADR_W] == cmd_line_addr_q))
-        || (wrec_v_q[1] && (wrec_line_q[LADR_W +: LADR_W] == cmd_line_addr_q));
+        || (wrec_v_q[1] && (wrec_line_q[LADR_W +: LADR_W] == cmd_line_addr_q))
+        || (wrec_pend_q && (ar_line_q == cmd_line_addr_q));
 
     // ---- port requests, resolved at the RANK'S LOAD POINT -------------------
     // EVERY TERM IS A FUNCTION OF FLOPS ALONE. None reads `ar_cmd_stall` and
@@ -1987,7 +2020,9 @@ module lsu_l1 #(
     // are different cycles, and `wthru_free` is tested at the load — so a
     // reservation taken at the grant would leave the cycle in between open and
     // a third SCATTER would be loaded into the freed rank against a count that
-    // had not yet risen.
+    // had not yet risen. `scat_load` is that reservation; where it is HELD for
+    // its first cycle is THE RESERVATION IS A CYCLE AHEAD OF THE LEDGER, below,
+    // and both readers scan it there.
     logic scat_load;
     logic tap_first;
     logic acc_shadow;
@@ -2008,13 +2043,33 @@ module lsu_l1 #(
     assign shift_now  = sh_hold_q && !mem_wr_req_valid_q;
 
     // THE RECORD LEDGER. A two-deep in-order queue of reserved records' line
-    // addresses: pushed at the SCATTER's rank load (the reservation cycle the
-    // admission gate is tested at — see THE WRITE PATH IS RESERVED AT THE RANK'S
-    // LOAD above), popped at the transport's accept, and read by nothing but the
-    // gate itself and the §5.4 read hold. The pop shifts before the push, so a
-    // simultaneous accept and reservation is the ordinary one-in-one-out case
-    // rather than a special one. `ld_line` is the same wire the rank's own load
-    // takes, so the ledger's write adds no level the rank did not already have.
+    // addresses: pushed one edge after the SCATTER's rank load, popped at the
+    // transport's accept, and read by nothing but the admission gate and the
+    // §5.4 read hold. The pop shifts before the push, so a simultaneous accept
+    // and reservation is the ordinary one-in-one-out case rather than a special
+    // one.
+    //
+    // THE RESERVATION IS A CYCLE AHEAD OF THE LEDGER, AND NOTHING OBSERVES THE
+    // GAP. The reservation is still TAKEN at the rank's load — that is the cycle
+    // `wthru_free` is tested at, and moving it would re-open the hole the header
+    // names — but what marks it for its first cycle is `wrec_pend_q`, not a
+    // ledger entry. Both readers are extended to scan it: the gate counts it as
+    // occupancy, and the read hold compares it against `ar_line_q`, which holds
+    // the reserving command's line for exactly that cycle. So on every cycle,
+    // the set of reservations the gate counts and the set of lines the hold
+    // covers are the same sets they were when the push rode the load edge.
+    //
+    // WHAT IT BUYS is the ledger's D path: `ld_line` is the arbitration mux's
+    // output and the array's combinational `cmd_stall` reaches it through the
+    // load decision, so a push from it carried that whole leg into a register
+    // bank the fitter places beside the alias comparators — P27's 9.201 ns
+    // family. Pushing from `ar_line_q` makes the write flop-to-flop.
+    //
+    // THE PENDING BIT CANNOT BACK UP. Every cycle it is set, that cycle's edge
+    // pushes it into the ledger, so a reservation on the very next load edge
+    // finds it clear again — and the gate has already refused any load that
+    // would make a third reservation outstanding, so the push always finds a
+    // free slot.
     logic [1:0]          wrec_v_d;
     logic [2*LADR_W-1:0] wrec_line_d;
 
@@ -2025,22 +2080,24 @@ module lsu_l1 #(
             wrec_v_d    = {1'b0, wrec_v_q[1]};
             wrec_line_d = {{LADR_W{1'b0}}, wrec_line_q[LADR_W +: LADR_W]};
         end
-        if (scat_load) begin
+        if (wrec_pend_q) begin
             if (!wrec_v_d[0]) begin
                 wrec_v_d[0]                   = 1'b1;
-                wrec_line_d[0 +: LADR_W]      = ld_line;
+                wrec_line_d[0 +: LADR_W]      = ar_line_q;
             end else begin
                 wrec_v_d[1]                   = 1'b1;
-                wrec_line_d[LADR_W +: LADR_W] = ld_line;
+                wrec_line_d[LADR_W +: LADR_W] = ar_line_q;
             end
         end
     end
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            wrec_v_q <= 2'b00;
+            wrec_v_q    <= 2'b00;
+            wrec_pend_q <= 1'b0;
         end else begin
-            wrec_v_q <= wrec_v_d;
+            wrec_v_q    <= wrec_v_d;
+            wrec_pend_q <= scat_load;
         end
     end
 
@@ -2181,6 +2238,9 @@ module lsu_l1 #(
 
     // ---- status -------------------------------------------------------------
     logic idle_now;
+    // `wrec_pend_q` needs no term of its own here: it is set only on the edge
+    // that loads the array command rank, so it can never stand while
+    // `ar_valid_q` is clear.
     assign idle_now = !busy_q && !act_valid_q && !ar_valid_q
                       && (fill_q == F_IDLE)
                       && !sk_head_valid_q && (ms_active_q == '0)

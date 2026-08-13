@@ -120,6 +120,16 @@
 // retired on this very cycle, so §5.2's "completes all transactions" is
 // satisfied and its successor — same warp or not — may start here.
 //
+// THE VACANCY THIS GATE READS IS `slot_open`, NOT `slot_vacant`: EMPTY, or
+// freeing on THIS CYCLE'S FINAL RETIRE, and deliberately not the other freeing
+// case (a seed-empty unload). The two differ only while a slot is in SL_UNLOAD,
+// and every term above is ANDed with `unload_idle`, which is false exactly
+// then — so the omission cannot admit or refuse anything the full vacancy
+// would not. What it buys is the meta head's 32-input `seed_empty` reduction,
+// which is where that arm comes from: out of the gate's cone and off the
+// admission's path to the state register. `slot_vacant` survives for the one
+// consumer that must see both arms, the idle status flop.
+//
 // ---------------------------------------------------------------------
 // THE ELECTION, AND WHY THE WIDE PINS DO NOT MOVE WITH IT
 //
@@ -139,6 +149,17 @@
 //                  that reads it belongs to)`, and THE SHADOW ELECTION below is
 //                  the second producer of that value. 32 flops and no cycle at
 //                  all.
+//                  THE ARMS ARE ENCODED IN PARALLEL AND SELECTED AT THE TAIL.
+//                  Three mutually exclusive masks reach this register — an
+//                  unload's seed (`mh_mask_q`, no fold), a shadow seed or
+//                  fallback retire (`residual_q & ~mask_q`), and a promote's
+//                  re-seed (that value less the promoted group) — and each owns
+//                  its OWN fold and its OWN 32-lane encode, with a single rank
+//                  of 2:1s selecting between the encoded one-hots at the D
+//                  input. Selecting the MASK instead would put a select rank,
+//                  and the promote's own deep control term, in series ahead of
+//                  the prefix-zero network; see TIMING POSTURE for the
+//                  measurement that settled it.
 //   ELECT CYCLE
 //   2. LEADER LINE the leader's line address (`addr[ADDR_W-1:OFF_W]`), selected
 //                  by AND-ORing that slot's address columns against its
@@ -203,13 +224,15 @@
 //
 //   SH_SEED   armed at the slot's MATCH edge, run on the cycle after it. The
 //             edge that ends it writes `leader_oh_q` with the priority encode of
-//             `residual_q & ~mask_q` — the SAME cone, the same two registered
-//             operands and the same one AND-NOT the retire seed already uses.
+//             `residual_q & ~mask_q` — the SAME arm the fallback retire elects
+//             from, the same two registered operands and the same one AND-NOT.
 //             It is a cycle later than the MATCH edge on purpose: seeding ON
 //             that edge would have to encode the MATCH cone's combinational
 //             output, putting a 32-bit priority encode in series with the
 //             binding 5.55 ns compare bank (TIMING POSTURE below). One cycle of
 //             a window that has four to spare is the cheaper side of that trade.
+//             THE SAME EDGE WRITES THE LAST-GROUP BIT, for the same reason and
+//             off the same two registers — see THE LAST-GROUP BIT below.
 //   SH_ELECT  the committed ELECT cone — `leader_oh_q` AND-ORed against this
 //             slot's address columns — run on a cycle it is idle, its result
 //             REGISTERED into `shadow_line_q` instead of `line_addr_q`.
@@ -231,8 +254,10 @@
 // `leader_oh_q` is re-seeded for the group AFTER next — the encode of
 // `residual_q & ~mask_q & ~shadow_mask_q`, since the group being promoted is
 // `shadow_mask_q`. The presentation loads are a 2:1 on the registers' D inputs,
-// off both measured cones; the re-seed is the same AND-NOT-and-encode with one
-// more registered term folded into its first LUT rank. The slot goes straight
+// off both measured cones; the re-seed is that arm's OWN parallel encode (THE
+// ARMS ARE ENCODED IN PARALLEL above), so its extra AND-NOT lengthens nothing
+// but its own fold. The same edge restates the last-group bit for the promoted
+// group, whose successor residual is exactly that arm's mask. The slot goes straight
 // from WAIT to PRESENT and `cmd_valid_q` rises at OUTCOME+1 — the same face
 // shape the retry path already exercises, so the client protocol gains no new
 // form. The chain restarts at SH_ELECT rather than SH_SEED, because that outcome
@@ -262,6 +287,42 @@
 // cycle reads. SEAT HANDOVER is likewise untouched — the shadows are per-slot
 // state elected from per-slot registers, and the junior's chain runs under the
 // senior's attempt on the junior's own copy.
+//
+// ---------------------------------------------------------------------
+// THE LAST-GROUP BIT — THE RETIRE'S RESIDUAL TEST, READ OFF A FLOP
+//
+// "Does this retire end the entry?" is `residual_q & ~mask_q == 0`, a 32-input
+// reduction over two of the slot's registers — two LUT ranks — and it is the
+// HEAD of the widest fan-out in the unit: the seat handover, the start gate's
+// vacancy, the promote decision, the state decode and the store-entry-retire
+// pulse all hang off it. Left combinational it puts those two ranks in front of
+// every one of them.
+//
+// It is registered instead, in `last_group_q`, and the invariant is
+//
+//     last_group_q[s] == ((residual_q[s] & ~mask_q[s]) == 0)
+//
+// on every cycle `retire_now_s[s]` can be asserted. Two edges maintain it, and
+// both are edges the shadow chain already runs:
+//
+//   THE SHADOW SEED (the cycle after this slot's MATCH). `residual_q` and
+//   `mask_q` are settled from that MATCH edge through the group's outcome (THE
+//   ELECTION), so the test taken there is the test the outcome would take. It
+//   reads the same two registers the shadow seed's own encode reads, so it adds
+//   a reduction beside that cone rather than inside any other.
+//   THE PROMOTE. That edge installs a new pair — `residual_q` takes
+//   `residual_q & ~mask_q` and `mask_q` takes `shadow_mask_q` — so the test
+//   restates as `shadow_residual == 0`, the same registered expression the
+//   promote's own seed arm folds.
+//
+// SETTLED BEFORE EVERY RETIRE, by the schedule rather than by luck. A slot
+// reaches SL_WAIT only through SL_MATCH (its shadow seed runs at MATCH+1, and
+// the earliest acceptance puts SL_WAIT at MATCH+2), through a RETRY (which
+// disturbs neither register, so the bit stands), or through a PROMOTE (which
+// writes it on the outcome edge itself, one cycle before the slot can present
+// again). A fallback retire re-walks ELECT/MATCH and gets a fresh shadow seed at
+// OUTCOME+3, two cycles before the earliest next outcome. Every path writes the
+// bit at least one edge before the first cycle that can read it.
 //
 // ---------------------------------------------------------------------
 // THE STORE WORDS ARE A BEAT BUS, NOT A WIDE PIN
@@ -514,10 +575,13 @@
 // ONE-HOT, is what the shipped shape does, and the three cones — per slot, and
 // identical between them — are:
 //
-//   SEED   `residual_q` & ~`mask_q` (or `mh_mask_q`) -> priority encode ->
-//          `leader_oh_q`. The fold is one AND-NOT between two flops, absorbed
-//          into the encode's first LUT rank. No outcome pin launches into it —
-//          `cmd_done_q` reaches only the register's enable.
+//   SEED   three parallel arms, each `<its own fold of flops> -> priority
+//          encode`, and one 2:1 rank selecting between the ENCODED one-hots
+//          into `leader_oh_q`. Each fold is one LUT rank of registered terms
+//          (none for the unload arm, one AND-NOT for the shadow-seed/fallback
+//          arm, one more for the promote arm), absorbed into its own encode's
+//          first rank. No outcome pin launches into the encodes — `cmd_done_q`
+//          reaches only the select rank and the register's enable.
 //   ELECT  `leader_oh_q` + `lane_addr_q` -> 25 one-bit AND-OR column
 //          reductions -> `line_addr_q`. Four levels, and the widest of the
 //          three: measured at 4.54 ns of the one-cut form's 6.62.
@@ -547,12 +611,13 @@
 // NOT. The 4.54 and 5.55 ns above describe the COMMITTED cones and remain the
 // contract; the shadow is built so that neither number can move:
 //
-//   - THE SEED CONE IS THE SAME CONE. The shadow's seed is the priority encode
-//     of `residual_q & ~mask_q` — two flops, one AND-NOT, the identical
-//     expression the retire seed already encodes. What changed is the enable
-//     edge and a wider one-hot select in front of the encode's first LUT rank
-//     (three mutually exclusive masks where there were two). Running it a cycle
-//     after the MATCH edge rather than ON it is precisely what keeps it there:
+//   - THE SEED CONE IS THE SAME CONE, AND THE SELECT IS BEHIND IT. The shadow's
+//     seed is the priority encode of `residual_q & ~mask_q` — two flops, one
+//     AND-NOT, the identical expression the fallback retire elects from, and
+//     the SAME encode instance. The promote's deeper fold is a third arm beside
+//     it, not a mask muxed into it: a select at the encode's HEAD is what P25's
+//     snipe round measured and refuted (below). Running the seed a cycle
+//     after the MATCH edge rather than ON it is what keeps the arm there:
 //     the on-the-edge form would encode the compare bank's COMBINATIONAL output,
 //     i.e. the 5.55 ns MATCH cone in series with the ~2.1 ns encode (the one-cut
 //     ELECT half's 6.62 less the 4.54 the column select owns) — ~7.6 ns against
@@ -569,8 +634,22 @@
 //     levels off its own registered 25-bit broadcast.
 //   - THE PROMOTE IS OFF BOTH. `line_addr_q` and `mask_q` take a 2:1 on their D
 //     inputs (elected value or shadow register), which lands on a flop-to-flop
-//     leg, and the re-seed folds one more registered AND-NOT into the encode's
-//     first rank.
+//     leg, and the re-seed is its own arm's encode.
+//
+// WHAT THE P25 SNIPE ROUND MEASURED, AND WHAT IT COST. The first shipped shape
+// of the shadow election put all three seed masks behind ONE encode, selecting
+// the MASK. That select rank — and, through `promote`, the retire's 32-input
+// residual reduction feeding it — sat IN SERIES ahead of the prefix-zero
+// network: 8 levels and 6.957 ns from `mask_q` to `leader_oh_q`, against
+// nothing else in the unit worse than 5.55. 726 of 844 violating pairs captured
+// at `leader_oh_q`; every shadow structure of its own (`shadow_line_q` +0.476,
+// `sh_state_q` +0.344) was comfortably positive, so the regression was the seed
+// cone alone. The shipped answer is the two above — one encode PER ARM with the
+// select at the tail, and the residual reduction registered as the last-group
+// bit — which between them leave the cone at fold -> encode -> one mux rank ->
+// register and take the retire's reduction off the promote's control path as
+// well. Duplicating the encode is the same area-for-depth trade the ELECT and
+// MATCH banks already make, at a third of their width.
 //
 // THE SEAT SELECT IS THE ONE MUX THE SLOTS ADD. Every cache-face pin is a 2:1
 // selection between two registers, steered by `senior_sel_q` — itself a flop,
@@ -910,6 +989,12 @@ module lsu_coalescer #(
     logic [LINE_ADDR_W-1:0] shadow_line_q [SLOTS];
     logic [LANES-1:0]       shadow_mask_q [SLOTS];
 
+    // THE LAST-GROUP BIT: "the residual this slot is presenting from empties
+    // with the group standing in `mask_q`", registered rather than reduced on
+    // the retire. See THE LAST-GROUP BIT in the header for the two writing
+    // edges and why the bit is settled before every outcome that reads it.
+    logic [SLOTS-1:0]       last_group_q;
+
     // THE WORKING REGISTERS — one per slot, the sim's `current_entry_`, and the
     // only copy of each warp's address vector anywhere in the unit. The store
     // words are the LUTRAM bank below, not flops.
@@ -962,6 +1047,7 @@ module lsu_coalescer #(
     logic [SLOTS-1:0]       seed_free;       // a fully inactive entry, at unload
     logic [SLOTS-1:0]       slot_frees;      // goes EMPTY at this edge
     logic [SLOTS-1:0]       slot_vacant;     // EMPTY now, or freeing at this edge
+    logic [SLOTS-1:0]       slot_open;       // the START GATE's vacancy (below)
     logic [SLOTS-1:0]       admit_oh;        // takes the meta head at this edge
     logic [SLOTS-1:0]       raise_oh;        // raises cmd_valid_q at this edge
     logic [SLOTS-1:0]       promote;         // retire takes the shadow pair
@@ -971,8 +1057,10 @@ module lsu_coalescer #(
     logic [LANES-1:0]       next_residual   [SLOTS];
     logic [LANES-1:0]       shadow_residual [SLOTS];
     logic [LANES-1:0]       residual_d      [SLOTS];
-    logic [LANES-1:0]       elect_mask      [SLOTS];
     logic [LANES-1:0]       leader_oh_d     [SLOTS];
+    logic [LANES-1:0]       head_oh;                    // encode(mh_mask_q)
+    logic [LANES-1:0]       next_oh         [SLOTS];    // encode(next_residual)
+    logic [LANES-1:0]       shadow_oh       [SLOTS];    // encode(shadow_residual)
     logic [LINE_ADDR_W-1:0] leader_line     [SLOTS];
     logic [LANES-1:0]       match           [SLOTS];
     logic [LANES-1:0]       shadow_match    [SLOTS];
@@ -1007,8 +1095,8 @@ module lsu_coalescer #(
     logic senior_frees;
     logic senior_hand_sel;
     logic senior_sel_d;
-    logic fill_slot_vacant;
-    logic other_slot_vacant;
+    logic fill_slot_open;
+    logic other_slot_open;
     logic start_fire;
 
     assign senior_oh_q     = {senior_sel_q, ~senior_sel_q};
@@ -1016,10 +1104,10 @@ module lsu_coalescer #(
     assign senior_hand_sel = senior_frees ? ~senior_sel_q : senior_sel_q;
     assign senior_hand_oh  = {senior_hand_sel, ~senior_hand_sel};
 
-    assign fill_slot_vacant  = fill_sel_q ? slot_vacant[1] : slot_vacant[0];
-    assign other_slot_vacant = fill_sel_q ? slot_vacant[0] : slot_vacant[1];
+    assign fill_slot_open  = fill_sel_q ? slot_open[1] : slot_open[0];
+    assign other_slot_open = fill_sel_q ? slot_open[0] : slot_open[1];
 
-    assign senior_sel_d = (start_fire && other_slot_vacant) ? fill_sel_q : senior_hand_sel;
+    assign senior_sel_d = (start_fire && other_slot_open) ? fill_sel_q : senior_hand_sel;
 
     // ---- the start gate -------------------------------------------------------
     // Tested on the meta head BEFORE the entry is pulled, which is what holds a
@@ -1047,10 +1135,10 @@ module lsu_coalescer #(
     // when the warp's WHOLE SET is claimed. See THE GATHER TERM in the header
     // for why this is exact rather than belt-and-braces today.
     assign gather_block  = mh_valid_q && !mh_is_store_q && (&mh_entry_busy);
-    assign warp_conflict = (!slot_vacant[0] && (meta_warp_q[0] == mh_warp_q))
-                        || (!slot_vacant[1] && (meta_warp_q[1] == mh_warp_q));
+    assign warp_conflict = (!slot_open[0] && (meta_warp_q[0] == mh_warp_q))
+                        || (!slot_open[1] && (meta_warp_q[1] == mh_warp_q));
     assign start_fire    = mh_valid_q && !gather_block && !warp_conflict
-                        && unload_idle && fill_slot_vacant;
+                        && unload_idle && fill_slot_open;
 
     assign admit_oh = start_fire ? {fill_sel_q, ~fill_sel_q} : {SLOTS{1'b0}};
 
@@ -1111,6 +1199,20 @@ module lsu_coalescer #(
     genvar gi;
     genvar gb;
 
+    // The unload arm of the seed select, shared by both slots: the meta head is
+    // one FIFO resource and only one slot unloads at a time, so one encode of
+    // `mh_mask_q` serves whichever slot is filling. No fold stands in front of
+    // it — an entry's seed IS the head's active mask.
+    generate
+    for (gi = 0; gi < LANES; gi++) begin : g_head_oh
+        if (gi == 0) begin : g_first
+            assign head_oh[gi] = mh_mask_q[0];
+        end else begin : g_rest
+            assign head_oh[gi] = mh_mask_q[gi] && (mh_mask_q[gi-1:0] == '0);
+        end
+    end
+    endgenerate
+
     generate
     for (gs = 0; gs < SLOTS; gs++) begin : g_slot
         assign unload_beat_s[gs] = (slot_state_q[gs] == SL_UNLOAD) && bh_valid_q;
@@ -1135,18 +1237,28 @@ module lsu_coalescer #(
         // state (`unload_last_s` is SL_UNLOAD, `retire_now_s` is SL_WAIT), so
         // the select is a formality that keeps one expression on one wire.
         assign residual_d[gs] = unload_last_s[gs] ? mh_mask_q : next_residual[gs];
-        // The one mask the leader encode reads, over three mutually exclusive
-        // edges: an unload's seed, a shadow seed, and a retire's — which takes
-        // the shadow residual when it is promoting a pair and the plain one
-        // when it is falling back to a committed election.
-        assign elect_mask[gs] = unload_last_s[gs] ? mh_mask_q
-                              : (promote[gs] ? shadow_residual[gs]
-                                             : next_residual[gs]);
 
-        assign retire_free[gs] = retire_now_s[gs] && (next_residual[gs] == '0);
+        // THE LAST-GROUP BIT IS THE RESIDUAL-EMPTY TEST, READ OFF A FLOP. The
+        // retire's `next_residual == '0` is a 32-input reduction, and every
+        // consumer of it — the seat handover, the start gate's vacancy, the
+        // promote, the state decode — sat behind those two LUT ranks. The test
+        // is instead REGISTERED one cycle after the slot's MATCH edge, off the
+        // very registers the shadow seed reads on that same edge (THE LAST-GROUP
+        // BIT in the header carries the settled-by-every-retire argument), so
+        // the retire itself is one AND of two flops.
+        assign retire_free[gs] = retire_now_s[gs] && last_group_q[gs];
         assign seed_free[gs]   = unload_last_s[gs] && seed_empty;
         assign slot_frees[gs]  = seed_free[gs] || retire_free[gs];
         assign slot_vacant[gs] = (slot_state_q[gs] == SL_EMPTY) || slot_frees[gs];
+        // THE START GATE'S VACANCY OMITS THE SEED-FREE ARM, and that is exact
+        // rather than an approximation: `seed_free[gs]` holds only while this
+        // slot is in SL_UNLOAD, and every consumer of `slot_open` is ANDed with
+        // `unload_idle`, which is false on exactly those cycles. Dropping the
+        // arm therefore cannot change an admission — and it keeps the meta
+        // head's 32-input `seed_empty` reduction out of the start gate's cone
+        // entirely, leaving it on the one-cycle UNLOAD state decode it also
+        // feeds.
+        assign slot_open[gs]   = (slot_state_q[gs] == SL_EMPTY) || retire_free[gs];
 
         // The retire takes the shadow pair when one stands and lanes are left;
         // otherwise it walks this slot's committed ELECT/MATCH pair, which is
@@ -1163,14 +1275,39 @@ module lsu_coalescer #(
                            && ((slot_state_q[gs] == SL_MATCH)
                                || (slot_state_q[gs] == SL_READY));
 
-        for (gi = 0; gi < LANES; gi++) begin : g_leader
+        // THE THREE SEED ARMS ARE ENCODED IN PARALLEL AND SELECTED AT THE TAIL.
+        // One encode behind a 3:1 select put a select rank — and, through
+        // `promote`, the retire's residual test — IN SERIES BEFORE a 32-lane
+        // prefix-zero network. Each arm instead folds only as deep as it needs
+        // and runs its own encode off flops, and the select is a single rank of
+        // 2:1s on ENCODED one-hots at `leader_oh_q`'s D input. Same area
+        // argument as the duplicated ELECT/MATCH banks above: area for depth.
+        // The unload arm needs no fold at all and is SHARED between the slots —
+        // `mh_mask_q` is one FIFO head, not per-slot state (`head_oh`, below).
+        for (gi = 0; gi < LANES; gi++) begin : g_next_oh
             if (gi == 0) begin : g_first
-                assign leader_oh_d[gs][gi] = elect_mask[gs][0];
+                assign next_oh[gs][gi] = next_residual[gs][0];
             end else begin : g_rest
-                assign leader_oh_d[gs][gi] = elect_mask[gs][gi]
-                                          && (elect_mask[gs][gi-1:0] == '0);
+                assign next_oh[gs][gi] = next_residual[gs][gi]
+                                      && (next_residual[gs][gi-1:0] == '0);
             end
         end
+
+        for (gi = 0; gi < LANES; gi++) begin : g_shadow_oh
+            if (gi == 0) begin : g_first
+                assign shadow_oh[gs][gi] = shadow_residual[gs][0];
+            end else begin : g_rest
+                assign shadow_oh[gs][gi] = shadow_residual[gs][gi]
+                                        && (shadow_residual[gs][gi-1:0] == '0);
+            end
+        end
+
+        // The three edges are mutually exclusive by state (SL_UNLOAD, SL_WAIT
+        // with a standing shadow pair, and everything else — a shadow seed or a
+        // retire falling back to a committed election, both of which elect from
+        // the plain residual).
+        assign leader_oh_d[gs] = unload_last_s[gs] ? head_oh
+                               : (promote[gs] ? shadow_oh[gs] : next_oh[gs]);
 
         for (gb = 0; gb < LINE_ADDR_W; gb++) begin : g_leader_line
             logic [LANES-1:0] line_col;
@@ -1204,9 +1341,7 @@ module lsu_coalescer #(
             slot_state_d[s] = slot_state_q[s];
             case (slot_state_q[s])
                 SL_EMPTY: begin
-                    if (admit_oh[s]) begin
-                        slot_state_d[s] = SL_UNLOAD;
-                    end
+                    slot_state_d[s] = SL_EMPTY;
                 end
                 SL_UNLOAD: begin
                     if (unload_last_s[s]) begin
@@ -1247,12 +1382,23 @@ module lsu_coalescer #(
                         end else if (!retire_free[s]) begin
                             slot_state_d[s] = SL_ELECT;
                         end else begin
-                            slot_state_d[s] = admit_oh[s] ? SL_UNLOAD : SL_EMPTY;
+                            slot_state_d[s] = SL_EMPTY;
                         end
                     end
                 end
                 default: slot_state_d[s] = SL_EMPTY;
             endcase
+
+            // THE ADMISSION IS APPLIED LAST, not inside the two branches that
+            // can take it, and that is exact rather than a restructuring: an
+            // admission needs `slot_open[s]`, which holds only in SL_EMPTY or
+            // on this slot's own final retire, and the case above lands
+            // SL_EMPTY in both. Applying it here leaves `admit_oh` — and with
+            // it the whole start-gate cone — ONE LUT rank from the state
+            // register instead of behind the case's own two.
+            if (admit_oh[s]) begin
+                slot_state_d[s] = SL_UNLOAD;
+            end
         end
     end
 
@@ -1288,6 +1434,7 @@ module lsu_coalescer #(
                 sh_state_q[s]   <= SH_IDLE;
                 residual_q[s]   <= '0;
                 leader_oh_q[s]  <= '0;
+                last_group_q[s] <= 1'b0;
             end
             beat_cnt_q   <= '0;
             fill_sel_q   <= 1'b0;
@@ -1321,12 +1468,29 @@ module lsu_coalescer #(
                 if (unload_last_s[s] || retire_now_s[s] || sh_seed_now[s]) begin
                     leader_oh_q[s] <= leader_oh_d[s];
                 end
+
+                // The last-group bit rides the SHADOW SEED edge — the cycle
+                // after this slot's MATCH, where `residual_q` and `mask_q` are
+                // both settled and the shadow's own encode already reads them —
+                // and the PROMOTE edge, which installs a new pair and so must
+                // restate the test for it: the promoted group leaves exactly
+                // `shadow_residual` behind. The two edges are mutually
+                // exclusive by shadow state (SH_SEED vs SH_VALID).
+                if (sh_seed_now[s]) begin
+                    last_group_q[s] <= (next_residual[s] == '0);
+                end else if (promote[s]) begin
+                    last_group_q[s] <= (shadow_residual[s] == '0);
+                end
             end
 
-            // Both slots are EMPTY next cycle exactly when nothing is presented
-            // and no attempt is outstanding: PRESENT and WAIT are slot states,
-            // and `cmd_valid_q` can only be set for a slot entering PRESENT.
-            idle_q <= (slot_state_d[0] == SL_EMPTY) && (slot_state_d[1] == SL_EMPTY);
+            // Both slots are EMPTY next cycle exactly when each is vacant now
+            // and takes no admission — and since an admission implies
+            // `start_fire`, and `start_fire` implies the filling slot takes
+            // one, that is "both vacant and no start". Written that way rather
+            // than as a decode of `slot_state_d` so the status flop sits one
+            // rank behind the start gate instead of behind the state decode
+            // the gate itself feeds.
+            idle_q <= slot_vacant[0] && slot_vacant[1] && !start_fire;
 
             if (|unload_beat_s) begin
                 beat_cnt_q <= beat_cnt_q + BCNT_ONE;
