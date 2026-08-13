@@ -44,6 +44,7 @@ All tracing flags are parsed by the runner. Source of truth:
 | `--tensor-boundary-trace=<path>` | boundary capture | Writes the TENSOR boundary-capture record file to `<path>` (schema: §4). Consumed by `PerfSimBackend::run` into `TimingTraceOptions::tensor_boundary_path`, which the `TimingModel` constructor uses to instantiate a `TensorBoundaryTraceWriter` and back-point it into `TensorUnit`. Absent the flag no writer is constructed and the unit's hooks are null checks — behavior, counters, and cycle counts are bit-identical to an unflagged run. |
 | `--memory-boundary-trace=<path>` | boundary capture | Writes the MEMORY boundary-capture record file to `<path>` (schema: §4.6). Consumed by `PerfSimBackend::run` into `TimingTraceOptions::memory_boundary_path`, which the `TimingModel` constructor uses to instantiate a `MemoryBoundaryTraceWriter` and back-point it into the `ExternalMemoryInterface`. Absent the flag no writer is constructed and every hook is a null check — behavior, counters, and cycle counts are bit-identical to an unflagged run. Independent of `--tensor-boundary-trace`: either, both, or neither. |
 | `--copy-boundary-trace=<path>` | boundary capture | Writes the COPY boundary-capture record file to `<path>` (schema: §4.7). Consumed by `PerfSimBackend::run` into `TimingTraceOptions::copy_boundary_path`, which the `TimingModel` constructor uses to instantiate a `CopyBoundaryTraceWriter` and back-point it into the `CopyEngine`. Absent the flag no writer is constructed and every hook is a null check — behavior, counters, and cycle counts are bit-identical to an unflagged run. Independent of the other two boundary flags: any subset. |
+| `--issue-boundary-trace=<path>` | boundary capture | Writes the ISSUE/WRITEBACK boundary-capture record file to `<path>` (schema: §4.8). Consumed by `PerfSimBackend::run` into `TimingTraceOptions::issue_boundary_path`, which the `TimingModel` constructor uses to instantiate an `IssueBoundaryTraceWriter` and back-point it into BOTH producers — `OperandCollector` (ISSUE records) and `WritebackArbiter` (WB / WB_STALL records). Absent the flag no writer is constructed and every hook is a null check — behavior, counters, and cycle counts are bit-identical to an unflagged run. Independent of the other three boundary flags: any subset. |
 | `--json` | perf counters | Switches end-of-run stats from the human-readable text format to machine-parseable JSON (written to `stdout`). |
 | `--max-cycles=<N>` | (lifecycle) | Bounds simulation; any partially written trace file is still finalized on shutdown. |
 | `--functional-only` | (lifecycle) | Skips the timing model entirely. Disables both the text trace and structured trace (neither is produced without a `TimingModel`). |
@@ -64,17 +65,20 @@ environment instead of a flag. Source of truth:
 | `GPU_SIM_TENSOR_BOUNDARY_TRACE_LAUNCH=<n>` | Narrows the capture to launch index `n`. Numbering is unaffected by the selector, so the index a full capture reports is the index to pin. A bench that sweeps a verification matrix runs hundreds of launches; the selector keeps a capture fixture's output to the single launch its replay consumes. |
 | `GPU_SIM_COPY_BOUNDARY_TRACE=<prefix>` | The same, for the COPY capture (§4.7): writes `<prefix>.<n>.trace` per launch. An independent switch, on the same terms as the MEMORY one. Source of truth: [`tests/common/copy_boundary_capture.h`](../tests/common/copy_boundary_capture.h). |
 | `GPU_SIM_COPY_BOUNDARY_TRACE_LAUNCH=<n>` | Narrows the COPY capture to launch index `n`, with the same numbering semantics as the tensor selector. |
+| `GPU_SIM_ISSUE_BOUNDARY_TRACE=<prefix>` | The same, for the ISSUE/WRITEBACK capture (§4.8): writes `<prefix>.<n>.trace` per launch. An independent switch, on the same terms as the others. Source of truth: [`tests/common/issue_boundary_capture.h`](../tests/common/issue_boundary_capture.h). |
+| `GPU_SIM_ISSUE_BOUNDARY_TRACE_LAUNCH=<n>` | Narrows the ISSUE/WRITEBACK capture to launch index `n`, with the same numbering semantics as the tensor selector. |
 
 The hooks are `apply_tensor_boundary_capture(TimingTraceOptions&)`,
-`apply_memory_boundary_capture(TimingTraceOptions&)`, and
-`apply_copy_boundary_capture(TimingTraceOptions&)`, all called once
+`apply_memory_boundary_capture(TimingTraceOptions&)`,
+`apply_copy_boundary_capture(TimingTraceOptions&)`, and
+`apply_issue_boundary_capture(TimingTraceOptions&)`, all called once
 per launch by `run_launch()`
 ([`tests/common/launch_sequencer.h`](../tests/common/launch_sequencer.h)) —
 which covers every launch-sequencer bench, including the multi-launch GPT-2
 chains — and directly by `matmul_shared_cc_bench`, which constructs its
 `TimingModel` itself. `copy_engine_smoke_bench` likewise constructs its own
-`TimingModel` and calls the COPY hook; it is the reference workload for the
-§4.7 golden.
+`TimingModel` and calls the COPY and ISSUE hooks; it is the reference
+workload for the §4.7 and §4.8 goldens.
 
 The text and structured channels are independent: you can pass both, one, or
 neither. Example invocation producing all three outputs at once:
@@ -1059,6 +1063,129 @@ The golden lives next to the bench that produces it rather than in
 producing fixtures). It is toolchain-sensitive in a way those two are not: its
 cycle numbers come from a compiled RISC-V kernel, so a different assembler or
 linker can shift them without any simulator change.
+
+### 4.8 ISSUE/WRITEBACK boundary-capture trace (`--issue-boundary-trace=<path>`)
+
+#### 4.8.1 What it is
+
+The fourth boundary-capture stream: the issue→operand-collect edge (spec §4.3/
+§4.4) and the writeback arbiter's GPRF-port decisions (spec §4.7), captured for
+the RTL replay and lockstep harnesses of the GPRF / operand-collect / writeback
+spine. Like the other three it is an independent channel — its own writer
+(`IssueBoundaryTraceWriter`,
+[`sim/include/gpu_sim/timing/issue_boundary_trace.h`](../sim/include/gpu_sim/timing/issue_boundary_trace.h)),
+its own destination, its own CONFIG header, its own record kinds — and enabling
+it never perturbs any other output.
+
+Two properties distinguish it from the earlier streams:
+
+- **Real-cycle time base.** The arbiter's half of this boundary does not freeze
+  with the front end: on a writeback-stall cycle the port keeps working (the
+  LDST winner drains, spec §4.7) while the scheduler/opcoll/unit registers
+  hold. A frozen logical clock therefore cannot serve both producers, so every
+  record is keyed to the REAL cycle and `WB_STALL` marks the front-end-frozen
+  cycles explicitly. A consumer needing the front-end's logical time discounts
+  the `WB_STALL` cycles; the arbiter-side records need no join.
+- **Control only, no data.** The timing model is data-free on this path —
+  operand values live in the functional model's `TraceEvent`, and the model
+  has no register file at all (spec §7 simulator note). The stream therefore
+  carries the *schedule* (who issued, who won the port, when), and the RTL
+  data plane (GPRF contents, operand vectors, writeback values) is verified by
+  testbench-side functional references, not by replay.
+
+#### 4.8.2 Wiring
+
+`--issue-boundary-trace=<path>` →
+`TimingTraceOptions::issue_boundary_path` → the `TimingModel` constructor
+instantiates the writer and back-points it into BOTH producers. The staging
+lifecycle is owned by the `WritebackArbiter` because it is sequenced FIRST in
+the evaluate sweep: its `evaluate()` opens the per-cycle window
+(`begin_cycle(real)`) and stages the `WB` / `WB_STALL` records; its **ungated**
+`commit()` flushes the window — ungated deliberately, matching the port's own
+never-frozen behavior. The `OperandCollector` stages its `ISSUE` record inside
+its **stall-gated** `commit()` (sequenced before the arbiter's in the commit
+sweep), so a frozen cycle contributes no `ISSUE` record and a re-evaluated
+held op is never double-recorded — the same idempotence argument as its
+`operand_collector_busy_cycles` counter.
+
+During a panic drain neither producer runs its normal path (the arbiter does
+not evaluate in the panic branch), so panic cycles emit nothing and the
+real-cycle sequence simply gaps; replay corpora exclude panicking runs.
+
+Workload benches reach the capture through
+`GPU_SIM_ISSUE_BOUNDARY_TRACE=<prefix>` (§1.0.1,
+[`tests/common/issue_boundary_capture.h`](../tests/common/issue_boundary_capture.h)).
+
+#### 4.8.3 File format
+
+Line-oriented text, space-separated fields, deterministic: two runs of the
+same workload produce byte-identical files. Header:
+
+```
+# issue-boundary-trace v1
+CONFIG num_warps=<n> warp_size=<n> multiply_pipeline_stages=<n> num_multiply_lanes=<n> num_sfu_lanes=<n> writeback_bitmap_len=<n>
+ANCHOR real=<cycle>
+```
+
+`CONFIG` echoes the geometry a replay needs to size its DUT and re-derive the
+scheduler's §4.3 writeback-bitmap arithmetic from the file alone. `ANCHOR`
+pins the real cycle at which instrumentation began. There is no logical field:
+this stream has no logical clock (§4.8.1).
+
+Record cycles are non-decreasing. Intra-cycle stream order is fixed —
+`ISSUE`, then `WB`, then `WB_STALL` — and each stream carries at most one
+record per cycle (single-issue scheduler; single-winner port), asserted at the
+staging site.
+
+#### 4.8.4 Record schema
+
+| Record | Fields | Meaning |
+|--------|--------|---------|
+| `ISSUE <cycle> <warp> <pc> <unit> <has_rd> <rd> <rs1> <rs2> <mask>` | unit ∈ ALU/MULTIPLY/DIVIDE/LDST/SFU/SYSTEM/TENSOR/COPY; `has_rd` 0/1; `rd`/`rs1`/`rs2` architectural register indices; `mask` the 32-bit active mask in decimal | The op the operand collector **latched** this cycle — i.e. the scheduler-face presentation cycle, one cycle after the scheduler's issue decision (`N+1` for an issue at `N`). `rs1`/`rs2` are the two resolved GPRF read addresses the §4.4 uniform single-cycle gather reads: for `TMMA` the `rs2` field carries the rd-field source (§4.4's decode-side field mux), and 0-/1-operand ops carry `0` in the unused slots. |
+| `WB <cycle> <src_idx> <unit> <tier> <warp> <rd> <mask>` | `src_idx` the arbiter registration index (0 ALU, 1 MULTIPLY, 2 DIVIDE, 3 SFU, 4 gather file, 5 SharedMemoryUnit — `TimingModel`'s `add_source` order); `tier` ∈ LDST/FIXED/DIV_DUE/DIV_OPP | The port winner **consumed** this cycle (spec §4.7 priority lattice). `rd != 0` implies the scoreboard pending bit for `(warp, rd)` clears visibly on the next cycle (§8). `tier` names the winning lattice tier: `LDST` for either LDST-typed source (disambiguated by `src_idx`), `FIXED` for a ready fixed unit, `DIV_DUE` for a reserved-slot divide drain, `DIV_OPP` for an opportunistic one. |
+| `WB_STALL <cycle>` | — | The global writeback stall asserted this cycle: an LDST-typed source took the port while a due reserved-slot writeback holds (spec §4.7 — never asserted on LDST-vs-LDST contention). Doubles as the frozen-front-end marker: these are exactly the cycles on which no `ISSUE` can land and every front-end register holds. |
+
+#### 4.8.5 What a replay derives from the capture
+
+- **Stimulus** for the spine's provisional issue face: each `ISSUE` record is
+  one face presentation (warp, read addresses, bundle fields) at its recorded
+  cycle.
+- **Expected outputs**: the arbiter's client-take schedule and GPRF write
+  schedule (`WB` — cycle, client index, warp, `rd`, mask), the registered
+  scoreboard-clear pulses (`WB` with `rd != 0`, visible `+1`), and the stall
+  wire's assertion schedule (`WB_STALL`).
+- **Schedule equalities**: for an `ALU`-unit `ISSUE` at cycle `c` with
+  `has_rd` and `rd != 0`, the matching `WB FIXED` appears at `c + 2`
+  (opcol-latch to arbiter-consume — the §4.7 issue→consume offset 3 minus the
+  scheduler edge the `ISSUE` record already sits past), displaced only by
+  intervening `WB_STALL` cycles. The MULTIPLY/SFU/DIVIDE offsets follow the
+  §4.7 table the same way.
+
+What the schema does **not** carry: operand or result values (§4.8.1 — the
+timing model is data-free here), the identity of a losing presenter (the
+loser-holds mechanic is invisible until the loser wins), and divide
+completion-FIFO occupancy.
+
+#### 4.8.6 Golden dump
+
+[`tests/synthetic/copy_engine_smoke/issue_boundary_golden.trace`](../tests/synthetic/copy_engine_smoke/issue_boundary_golden.trace)
+is the committed reference dump, produced by the same
+`copy_engine_smoke_bench` that produces the §4.7.6 COPY golden (1 warp, one
+`LINEAR` + one `TILE` descriptor around ALU and global/shared memory work).
+It covers `ISSUE` for the ALU/LDST/COPY/SYSTEM units and the `FIXED` and
+`LDST` writeback tiers. Not covered — and owed to the settle-pass fixture
+work, tracked in `UNTESTED.md`: MULTIPLY/SFU/DIVIDE issue, the `DIV_DUE` /
+`DIV_OPP` tiers, `WB_STALL` (the bench never writeback-stalls), and partial
+active masks. Regenerate with:
+
+```sh
+GPU_SIM_ISSUE_BOUNDARY_TRACE=<prefix> \
+    ./build/tests/synthetic/copy_engine_smoke/copy_engine_smoke_bench
+# writes <prefix>.0.trace
+```
+
+Like the COPY golden it lives next to the bench that produces it and is
+toolchain-sensitive: its cycle numbers come from a compiled RISC-V kernel.
 
 ---
 

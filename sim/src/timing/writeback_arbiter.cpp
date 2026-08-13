@@ -1,5 +1,7 @@
 #include "gpu_sim/timing/writeback_arbiter.h"
 
+#include "gpu_sim/timing/issue_boundary_trace.h"
+
 #include <cassert>
 
 namespace gpu_sim {
@@ -67,6 +69,17 @@ void WritebackArbiter::evaluate() {
     // Top-of-evaluate reset convention for the wires.
     writeback_stall_.reset();
     busy_.reset();
+
+    // ISSUE/WRITEBACK boundary capture: the arbiter owns the shared writer's
+    // per-cycle window (schema sec 4.8). Opened here at sweep position #1 so
+    // every producer -- this stage's own WB/WB_STALL records below and the
+    // OperandCollector's ISSUE record at its commit -- stages into the same
+    // real cycle; flushed by this stage's ungated commit().
+    if (boundary_trace_ != nullptr) {
+        const uint64_t now = sim_cycle_ != nullptr ? *sim_cycle_ : 0;
+        boundary_trace_->begin(now);
+        boundary_trace_->begin_cycle(now);
+    }
 
     // ---- GPRF port classification -------------------------------------------
     // Two LDST-typed sources can present GPRF-destined results: the
@@ -159,6 +172,37 @@ void WritebackArbiter::evaluate() {
         } else if (opportunistic_divide_drain) {
             stats_.divide_opportunistic_drain_count++;
         }
+        // WB boundary record (schema sec 4.8): the port winner, its
+        // registration index (the replay DUT's client-port map), and the
+        // priority tier that won.
+        if (boundary_trace_ != nullptr) {
+            uint32_t src_idx = 0;
+            for (uint32_t i = 0; i < sources_.size(); ++i) {
+                if (sources_[i] == winner) {
+                    src_idx = i;
+                    break;
+                }
+            }
+            IssueBoundaryTraceWriter::WbTier tier =
+                IssueBoundaryTraceWriter::WbTier::FIXED;
+            if (winner == ldst) {
+                tier = IssueBoundaryTraceWriter::WbTier::LDST;
+            } else if (reserved_divide_drain) {
+                tier = IssueBoundaryTraceWriter::WbTier::DIV_DUE;
+            } else if (opportunistic_divide_drain) {
+                tier = IssueBoundaryTraceWriter::WbTier::DIV_OPP;
+            }
+            boundary_trace_->stage_wb(src_idx, winner->get_type(), tier,
+                                      entry.warp_id, entry.dest_reg,
+                                      entry.active_mask);
+        }
+    }
+
+    // WB_STALL boundary record: the one front-end freeze source, recorded on
+    // the real cycle it asserted (schema sec 4.8 -- this stream runs on real
+    // cycles precisely because the port does not freeze with the front end).
+    if (boundary_trace_ != nullptr && writeback_stall_.value()) {
+        boundary_trace_->stage_wb_stall();
     }
 
     // Capture this cycle's stall state for next cycle's
@@ -170,6 +214,14 @@ void WritebackArbiter::evaluate() {
 void WritebackArbiter::commit() {
     // Latch the staged "about-to-commit" slot via the Reg<T> flip.
     commit_all();
+    // Flush the shared ISSUE/WRITEBACK capture window (opened in evaluate).
+    // This commit is ungated, so the flush is once per real cycle
+    // unconditionally; the OperandCollector's stall-gated commit has already
+    // run (it is sequenced earlier in the commit sweep), so its ISSUE record
+    // -- if this cycle produced one -- is staged by now.
+    if (boundary_trace_ != nullptr) {
+        boundary_trace_->commit_cycle();
+    }
 }
 
 bool WritebackArbiter::next_busy() const {

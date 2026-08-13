@@ -27,6 +27,7 @@ add_library(gpu_sim_lib
     src/timing/tensor_unit.cpp
     src/timing/tmem_hazard_tracker.cpp
     src/timing/copy_boundary_trace.cpp
+    src/timing/issue_boundary_trace.cpp
     src/timing/copy_engine.cpp
     src/timing/divide_unit.cpp
     src/timing/sfu_unit.cpp

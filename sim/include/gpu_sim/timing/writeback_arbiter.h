@@ -10,6 +10,8 @@
 
 namespace gpu_sim {
 
+class IssueBoundaryTraceWriter;
+
 class WritebackArbiter : public PipelineStage, public RegisteredStage {
 public:
     WritebackArbiter(Scoreboard& scoreboard, Stats& stats);
@@ -103,6 +105,18 @@ public:
         return was_stalled_last_cycle_.current();
     }
 
+    // ISSUE/WRITEBACK boundary capture (issue_boundary_trace.h). OBSERVATION
+    // ONLY: null in ordinary runs. The arbiter OWNS the shared writer's
+    // per-cycle staging window: evaluate() (sweep position #1) opens it and
+    // stages the WB / WB_STALL records; the ungated commit() flushes it --
+    // ungated deliberately, because the port itself keeps working on a
+    // stalled cycle (the LDST winner drains) and the stream's schema records
+    // that fact rather than freezing with the front end.
+    void set_boundary_trace(IssueBoundaryTraceWriter* trace) {
+        boundary_trace_ = trace;
+    }
+    void set_sim_cycle(const uint64_t* cycle) { sim_cycle_ = cycle; }
+
 private:
     // Counts fixed-latency sources (ALU/MULTIPLY/TLOOKUP) presenting a result
     // this cycle. The DivideUnit is excluded here (its reserved-slot drain is
@@ -119,6 +133,8 @@ private:
     Scoreboard& scoreboard_;                  // back-pointer
     Stats& stats_;                            // back-pointer
     std::vector<ExecutionUnit*> sources_;     // back-pointer (vector of wired execution-unit pointers)
+    IssueBoundaryTraceWriter* boundary_trace_ = nullptr; // sim-instrumentation
+    const uint64_t* sim_cycle_ = nullptr;     // back-pointer
 
     // Single Reg<std::optional<WritebackEntry>> for the writeback decision:
     //   - evaluate() sets entry_.next_ (the staged "about-to-commit" slot).

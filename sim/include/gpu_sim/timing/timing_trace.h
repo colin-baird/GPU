@@ -32,6 +32,13 @@ struct TimingTraceOptions {
     // memory transport already rides the MEMORY stream under ids >=
     // num_mshrs and is not duplicated here.
     std::string copy_boundary_path;
+    // ISSUE/WRITEBACK boundary-capture trace destination
+    // (--issue-boundary-trace). The fourth stream: the issue->operand-collect
+    // edge plus the writeback arbiter's port decisions, on a REAL-cycle time
+    // base with explicit WB_STALL freeze markers (the arbiter's half of the
+    // boundary does not freeze with the front end, so this stream cannot ride
+    // a frozen logical clock the way the other three do).
+    std::string issue_boundary_path;
 
     bool enabled() const { return !output_path.empty(); }
     bool tensor_boundary_enabled() const {
@@ -41,6 +48,9 @@ struct TimingTraceOptions {
         return !memory_boundary_path.empty();
     }
     bool copy_boundary_enabled() const { return !copy_boundary_path.empty(); }
+    bool issue_boundary_enabled() const {
+        return !issue_boundary_path.empty();
+    }
 };
 
 enum class WarpTraceState : uint8_t {

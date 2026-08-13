@@ -25,6 +25,7 @@
 #include "gpu_sim/timing/cache.h"
 #include "gpu_sim/timing/coalescing_unit.h"
 #include "gpu_sim/timing/copy_boundary_trace.h"
+#include "gpu_sim/timing/issue_boundary_trace.h"
 #include "gpu_sim/timing/ideal_ldst_path.h"
 #include "gpu_sim/timing/load_gather_buffer.h"
 #include "gpu_sim/timing/memory_boundary_trace.h"
@@ -196,6 +197,13 @@ private:
     // from the unit, whose top-of-evaluate freeze gate is what keeps the
     // capture freeze-idempotent.
     std::unique_ptr<CopyBoundaryTraceWriter> copy_boundary_trace_;
+    // ISSUE/WRITEBACK boundary-capture trace sink (--issue-boundary-trace).
+    // Owned here and back-pointed into BOTH producers -- OperandCollector
+    // (ISSUE records, staged inside its stall-gated commit) and
+    // WritebackArbiter (WB / WB_STALL records; it owns the per-cycle staging
+    // window from sweep position #1 and flushes in its ungated commit). Same
+    // null-when-unflagged shape as the three sinks above.
+    std::unique_ptr<IssueBoundaryTraceWriter> issue_boundary_trace_;
 
     // The simulator's notion of elapsed time, not a hardware register. In a
     // real GPU there would be a clocked cycle counter; this field is the

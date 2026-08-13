@@ -1,4 +1,5 @@
 #include "gpu_sim/timing/operand_collector.h"
+#include "gpu_sim/timing/issue_boundary_trace.h"
 #include "gpu_sim/timing/writeback_arbiter.h"
 
 namespace gpu_sim {
@@ -74,6 +75,18 @@ void OperandCollector::commit() {
     // cycle is not double-counted.
     if (busy_this_cycle_.value()) {
         stats_.operand_collector_busy_cycles++;
+        // ISSUE boundary record (schema sec 4.8): the scheduler-face op this
+        // stage latched this cycle, with the two resolved GPRF read
+        // addresses. Staged here -- past the stall gate, alongside the
+        // busy-cycle count -- for the same reason the count is: a frozen
+        // cycle re-evaluates the identical accept and must not double-record.
+        if (boundary_trace_ != nullptr) {
+            const IssueOutput& issue = instr_.next();
+            boundary_trace_->stage_issue(
+                issue.warp_id, issue.pc, issue.decoded.target_unit,
+                issue.decoded.has_rd, issue.decoded.rd, issue.decoded.rs1,
+                issue.decoded.rs2, issue.trace.active_mask);
+        }
     }
 
     commit_all();

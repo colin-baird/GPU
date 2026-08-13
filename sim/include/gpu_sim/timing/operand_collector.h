@@ -10,6 +10,7 @@
 namespace gpu_sim {
 
 class WritebackArbiter;
+class IssueBoundaryTraceWriter;
 
 struct DispatchInput {
     DecodedInstruction decoded;
@@ -64,6 +65,15 @@ public:
         wb_arbiter_ = arbiter;
     }
 
+    // ISSUE/WRITEBACK boundary capture (issue_boundary_trace.h). OBSERVATION
+    // ONLY: null in ordinary runs; when wired, commit() stages one ISSUE
+    // record for the op latched this cycle, past the stall gate so a frozen
+    // cycle stages nothing. The staging window itself is owned by the
+    // WritebackArbiter (sweep position #1), which shares the writer.
+    void set_boundary_trace(IssueBoundaryTraceWriter* trace) {
+        boundary_trace_ = trace;
+    }
+
     // REGISTERED opcoll->unit output. current_output() returns the committed
     // slot; each execution unit pulls it at the top of its own evaluate()
     // and self-selects by decoded.target_unit. evaluate() continues to
@@ -103,6 +113,7 @@ private:
     // Nullptr-tolerant back-pointers for unit tests.
     WarpScheduler* scheduler_ = nullptr;     // back-pointer
     WritebackArbiter* wb_arbiter_ = nullptr; // back-pointer
+    IssueBoundaryTraceWriter* boundary_trace_ = nullptr; // sim-instrumentation
 };
 
 } // namespace gpu_sim

@@ -466,6 +466,30 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
         copy_engine_->set_boundary_trace(copy_boundary_trace_.get());
     }
 
+    // ISSUE/WRITEBACK boundary-capture trace (issue_boundary_trace.h). The
+    // fourth independent stream, observation-only on the same terms as the
+    // three above. Two producers share one writer: the OperandCollector
+    // stages the ISSUE record inside its stall-gated commit, and the
+    // WritebackArbiter -- which owns the per-cycle staging window from sweep
+    // position #1 -- stages WB / WB_STALL and flushes in its ungated commit.
+    if (trace_options_.issue_boundary_enabled()) {
+        IssueBoundaryTraceConfig boundary_config;
+        boundary_config.num_warps = config.num_warps;
+        boundary_config.warp_size = WARP_SIZE;
+        boundary_config.multiply_pipeline_stages =
+            config.multiply_pipeline_stages;
+        boundary_config.num_multiply_lanes = config.num_multiply_lanes;
+        boundary_config.num_sfu_lanes = config.num_sfu_lanes;
+        boundary_config.writeback_bitmap_len = compute_writeback_bitmap_len(
+            config.multiply_pipeline_stages, config.num_multiply_lanes,
+            config.num_sfu_lanes);
+        issue_boundary_trace_ = std::make_unique<IssueBoundaryTraceWriter>(
+            trace_options_.issue_boundary_path, boundary_config);
+        opcoll_->set_boundary_trace(issue_boundary_trace_.get());
+        wb_arbiter_->set_boundary_trace(issue_boundary_trace_.get());
+        wb_arbiter_->set_sim_cycle(&cycle_);
+    }
+
     panic_ = std::make_unique<PanicController>(config.num_warps, warps_.data(),
                                                func_model, stats_);
     // Wire the drained-query callable into the panic controller. The

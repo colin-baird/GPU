@@ -36,6 +36,7 @@
 #include "gpu_sim/timing/timing_model.h"
 
 #include "../../common/copy_boundary_capture.h"
+#include "../../common/issue_boundary_capture.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -241,6 +242,12 @@ int main(int argc, char* argv[]) {
         // capture's reference workload: one LINEAR and one TILE descriptor per
         // warp, the whole record vocabulary in one short dump.
         apply_copy_boundary_capture(trace_options);
+        // The ISSUE/WRITEBACK capture reaches this bench the same way. The
+        // kernel mixes ALU, LDST (global + shared), and COPY issue with real
+        // gather-buffer writebacks, so one short dump covers the ISSUE record
+        // and the LDST writeback tier alongside the COPY stream's reference
+        // role.
+        apply_issue_boundary_capture(trace_options);
         TimingModel timing(config, model, stats, trace_options);
         timing.run(opts.max_cycles);
 
