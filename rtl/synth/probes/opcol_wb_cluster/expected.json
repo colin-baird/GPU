@@ -1,0 +1,15 @@
+{
+  "m10k": {
+    "eq": 64,
+    "expect": "Exact member sum: the GPRF's 64 (P32); opcol and wb_arbiter contribute zero blocks. Any deviation from the standalone counts is a composition finding."
+  },
+  "mlab": { "eq": 0 },
+  "dsp": { "eq": 0 },
+  "fitter_status": { "eq": "Successful" },
+  "worst_setup_slack_ns": {
+    "ge": 0.0,
+    "expect": "150 MHz HARD -- the composed-informational posture of the large cluster probes (P10/P23/P27/P31) is NOT claimed up front for this three-unit node; any signed floor is a user decision (the P30 precedent). The composed-only cones: the winner mux into the banks' REAL write pins, the stall wire from the arbiter's registered client valids into opcol's rank enable and read-enable gates, the issue-face address broadcast."
+  },
+  "alm": { "expect": "Measured: the spine's whole fabric cost in one number, against the P32+P33 standalone sum. The harness contributes ~6.5K stimulus flops (the P33 chain + the 129-bit issue face)." },
+  "registers": { "expect": "Harness-dominated (~6.5K); DUT contribution is opcol's rank + the arbiter's 44 bits. The operand plane must remain in the blocks (P32's clause)." }
+}

@@ -3074,6 +3074,86 @@ members, including the whole L1 and its transport) + `smem_unit` at `ENG_WRITE_C
 
 ---
 
+### `core/dispatch_pkg.sv`
+
+The issue→dispatch spine's shared package (spec §4.3–§4.5, §4.7, §7): the decoded dispatch bundle
+(`dispatch_bundle_t`, 128 b — the SIDEBAND of one issued instruction; the two 1,024-bit operand
+vectors travel beside it on the GPRF's read-data ports, never inside it), the `exec_unit_e` encoding
+(mirrors the sim's `ExecUnit` enum by value), the GPRF geometry ({warp, reg} bank addressing,
+`GPRF_DEPTH` 256, `OPERAND_W` 1024), and the arbiter's fixed-client indices. The `op` field is the
+unit-local operation select, width-capped now (`OP_W` 10) with per-unit encodings fixed at each
+unit's bring-up. TMMA's rd-field-as-source is a DECODE-side field mux: `rs2` already carries the
+rd-field register, so the operand collector has no TMMA special case. Geometry constants restate
+smem_pkg/tensor_pkg copies (package-forest rule).
+
+### `core/gprf_file.sv`
+
+The **general-purpose register file** (spec §7): 32 per-lane banks at bank address
+`{warp, register_index}` — warp selection is RAM ADDRESSING, never a mux, and lane N maps to bank N
+in both directions, so the spine is crossbar-free. Per lane, TWO `prim/prim_ram_sdp` 256×32 /
+`OUTPUT_REG=0` instances (2R+1W via replication, spec §7): **64 M10K total, 100% filled**, and the
+module holds NO flops — the operand data registers ARE the M10Ks' read-data registers. x0 reads
+return zero structurally: rows `{warp, 0}` are never written (the one gate in the unit discards
+`wr_reg == 0`) and an M10K powers up cleared (wrapper artifact 4), so no read-side x0 cone exists.
+Sim mirror: **none** — the timing model has no GPRF (`FunctionalRegisterFile` is functional-only,
+spec §7 simulator note), so the data plane is verified by TB reference, not cosim.
+
+| Contract point | Value |
+|---|---|
+| Read ports A/B in | `rd_en_*`/`rd_warp_*`/`rd_reg_*`, COMBINATIONAL forward (synchronous-RAM address-port shape); one shared address per port broadcast to all 32 banks |
+| Operand data out | `rd_data_*_q` (1,024 b), REGISTERED forward — 1-cycle read; updates ONLY on an accepted read, holds indefinitely otherwise (the wrapper hold clause carries the §4.7 freeze) |
+| Write port in | `wr_en`/`wr_warp`/`wr_reg`/`wr_mask`/`wr_data`, COMBINATIONAL forward (address-port shape, driven by `wb_arbiter`'s winner mux); per-lane enables = the active mask (§2.6 divergence), whole-warp single-cycle commit (§7) |
+| Input contract | no same-address read+write in one cycle — the §8 scoreboard pending discipline (mixed-port RDW is UNDEFINED at the wrapper); TB-legality until the scheduler exists, first-class SVA target at settle |
+
+### `core/opcol.sv`
+
+The **operand-collect stage** (spec §4.4): the single-slot uniform 1-cycle gather between issue and
+dispatch — structurally one registered sideband rank riding beside the GPRF's own read pipeline.
+Drives the GPRF read addresses combinationally off the registered issue face (issue at N → face
+presented N+1 → dispatch face complete N+2 → a 1-cycle unit's result at the arbiter N+3, the §4.7
+ALU offset 3). The §4.7 `wb_stall` gates BOTH the sideband rank and the GPRF read enables, so a
+frozen cycle holds the dispatch presentation and the banks' read data alike. Sim mirror:
+`OperandCollector` (`sim/src/timing/operand_collector.{h,cpp}`).
+
+| Contract point | Value |
+|---|---|
+| Issue face in | `is_valid_q`/`is_bundle_q`, REGISTERED forward — **PROVISIONAL**: the warp scheduler does not exist in RTL, so the TB stands in (§4.3's `IssueOutput` shape); the producer holds the face frozen through a stall cycle |
+| GPRF read drive out | `gr_*`, COMBINATIONAL forward (address-port shape); both ports driven on every issue (§4.4 — unused operand slots read harmlessly) |
+| Dispatch face out | `dp_valid_q`/`dp_bundle_q`, REGISTERED forward; the cluster's full dispatch face is this pair PLUS `gprf_file`'s read-data registers, valid the same cycle. Consumers self-select on `dp_bundle_q.unit` (§4.5 pull model); no accept backpressure exists (§4.3 issue bookkeeping) |
+| Freeze in | `wb_stall`, COMBINATIONAL backward (producer `wb_arbiter`); panic-drain occupancy query = `dp_valid_q` (timing row 3 — never an issue gate) |
+
+### `core/wb_arbiter.sv`
+
+The **writeback arbiter** (spec §4.7): the single GPRF writeback port's fixed single-winner
+priority lattice — gather load > SMEM completion > reserved fixed writeback (a due divide counts
+as fixed) > opportunistic divide drain > idle — and the writeback stall. The pick is COMBINATIONAL
+over the clients' REGISTERED faces; the winner drives the GPRF write port the same cycle and the
+committed decision registers into the `cmt_*` pulse (visible +1 = §8's scoreboard-clear timing).
+The module's registers NEVER freeze (the port keeps working on a stall cycle — the sim arbiter's
+ungated commit). Central input contract: at most one due writeback (one fixed client valid, or the
+divide due) per cycle — the §4.3 bitmap guarantee; TB legality now, first-class SVA target at
+settle. The winner field mux is an order-free one-hot AND-OR (~6 × 1,024 b — the P33 watch cone).
+Sim mirror: `WritebackArbiter` (`sim/src/timing/writeback_arbiter.{h,cpp}`).
+
+| Contract point | Value |
+|---|---|
+| Gather client in | `wbr_*_q` + `wbr_accept` backward — pin-for-pin `lsu_gather_file`'s writeback face; TB-driven until integration |
+| SMEM client in | `swb_*_q` + `swb_take` backward — pin-for-pin `smem_unit`'s `wb_*` face (no mask: full 32-lane packet; the unit is structurally freeze-exempt, row 20) |
+| Fixed clients in | `fx_*_q` (packed client-major ×3: ALU/MUL/SFU single-entry buffers, §4.7) + `fx_take`; hold-until-take; an x0-target op presents NOTHING (§4.7) |
+| Divide client in | `dv_*_q` with `due` (§4.6 completion FIFO front) + `dv_take`; due ⇒ tier 3, buffered-not-due ⇒ tier 4 into an idle port only |
+| GPRF write drive out | `gw_*`, COMBINATIONAL forward (address-port shape into `gprf_file`) |
+| Committed pulse out | `cmt_valid_q`/`cmt_warp_q`/`cmt_dest_q`/`cmt_mask_q`, REGISTERED forward — the future scoreboard's clear input (§8: visible the cycle after selection) |
+| Stall out | `wb_stall`, COMBINATIONAL backward — asserted iff an LDST-typed source takes the port while a due reserved writeback holds; NEVER on LDST-vs-LDST (§4.7). `was_stalled_q` REGISTERED backward (row 17, the future ALU's dedup) |
+
+### `core/opcol_wb_cluster.sv`
+
+The composed issue→writeback spine: `opcol` + `gprf_file` + `wb_arbiter`, wires only — the GPRF is
+the shared resource (opcol owns the read faces, the arbiter's winner mux the write face), and the
+cluster's dispatch face is the pair of opcol's sideband rank and the GPRF's read-data registers.
+Spine-only composition (campaign decision D2): every client face and the issue face are exported to
+the TB; the two pin-for-pin real producers (`lsu_gather_file`, `smem_unit`) compose at integration
+as wiring.
+
 ## `rtl/formal/` -- SVA properties and their binds
 
 Never synthesized. Each unit contributes a **pair**: `<unit>_sva.sv` (the checker module) and

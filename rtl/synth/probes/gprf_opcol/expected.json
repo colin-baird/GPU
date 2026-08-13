@@ -1,0 +1,15 @@
+{
+  "m10k": {
+    "eq": 64,
+    "expect": "THE BUDGET ROW, HARD. 32 lanes x 2 read-port replicas x one prim_ram_sdp 256x32 (the fit-confirmed P5 1-block shape, 100% filled) = 64, the spec 7 2R+1W-by-replication structure. WHICH DEVIATING COUNT MEANS WHICH MECHANISM: BELOW 64 = the fitter packed the two replicas of one lane into shared blocks (they share every write control, the P6 same-control packing class; 32 would be full pairing) -- a finding to bring back, since it would halve the budget row and retire the port-doubling risk note; ABOVE 64 = RAM inference outside the wrapper, the rule-2 violation class."
+  },
+  "mlab": { "eq": 0, "expect": "Nothing in the pair is LUTRAM; a nonzero count is behind-the-back inference." },
+  "dsp": { "eq": 0 },
+  "fitter_status": { "eq": "Successful" },
+  "worst_setup_slack_ns": {
+    "ge": 0.0,
+    "expect": "150 MHz hard (leaf-unit policy). The exposed cones: the issue-face address broadcast into 3 x 32 bank address ports, the blocks' Tco into the fold capture, the sideband rank passthrough. None is select-heavy, so a miss here would be a placement finding about the 64-block spread, not a depth one."
+  },
+  "alm": { "expect": "Measured, no bracket (the standing select-network lesson). The DUT's fabric is opcol's 129-bit rank + the x0 write gate + address wiring; the harness adds ~1.2K flops of stimulus chain (40 ctrl + 128 bundle + 1024 wdata) and the fold tree." },
+  "registers": { "expect": "Harness-dominated: ~1.2K stimulus + ~130 DUT rank + fold. A count thousands above that says the operand plane leaked into fabric -- the one thing the RAM exists to prevent." }
+}

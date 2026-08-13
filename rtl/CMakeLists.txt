@@ -2099,3 +2099,57 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
         add_test(NAME rtl_tb_copy_mem_smem_cluster_x${xmode} COMMAND ${_tb_cc})
     endforeach()
 endif()
+
+# --- Issue->writeback spine (spec 4.4 / 4.7 / 7): dispatch_pkg, gprf_file,
+# --- opcol, wb_arbiter, opcol_wb_cluster ------------------------------------
+# Registered as one self-contained appended block (L0 gates + the TBs in both
+# X modes) so parallel unit work merges without touching a shared list.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME gprf_file TOP gprf_file FLIST gprf_file.f)
+    add_rtl_unit(NAME opcol TOP opcol FLIST opcol.f)
+    add_rtl_unit(NAME wb_arbiter TOP wb_arbiter FLIST wb_arbiter.f)
+    add_rtl_unit(NAME opcol_wb_cluster TOP opcol_wb_cluster
+                 FLIST opcol_wb_cluster.f)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # Spine units: SMOKE coverage only (rtl/CLAUDE.md's settle-first rule) --
+    # none has seen its fit probe, and the arbiter's winner mux is the shape a
+    # timing round would move, so these are the mechanical per-new-module
+    # gates rather than directed L1 suites. References are hand-derived from
+    # spec 4.4/4.7/7 and the prim_ram_sdp wrapper contract -- never the DUT
+    # and never the simulator. The full ladder (directed L1 + SVA on the
+    # enumerated contract points, L2 replay from the 4.8 issue/WB capture,
+    # L3 lockstep vs OperandCollector/WritebackArbiter) is owed at settle.
+    # Both X modes (rule 5).
+    foreach(_spine_unit gprf_file opcol wb_arbiter opcol_wb_cluster)
+        rtl_read_filelist(_SPINE_FILES_${_spine_unit} ${_spine_unit}.f)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb_spine tb_rtl_${_spine_unit}_x${xmode})
+            add_executable(${_tb_spine}
+                           tb/${_spine_unit}/tb_${_spine_unit}.cpp)
+            target_link_libraries(${_tb_spine} PRIVATE catch_main)
+            target_include_directories(${_tb_spine} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common)
+            verilate(${_tb_spine}
+                     SOURCES ${_SPINE_FILES_${_spine_unit}}
+                     TOP_MODULE ${_spine_unit}
+                     PREFIX V${_spine_unit}
+                     VERILATOR_ARGS -Wall --assert
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_${_spine_unit}_x${xmode}
+                     COMMAND ${_tb_spine})
+        endforeach()
+    endforeach()
+endif()
+
+# Spine fit-probe tops (P32/P33/P34): L0 lint + parse like every probe top.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME synth_probe_gprf_opcol TOP synth_probe_gprf_opcol
+                 FLIST synth_probe_gprf_opcol.f)
+    add_rtl_unit(NAME synth_probe_wb_arbiter TOP synth_probe_wb_arbiter
+                 FLIST synth_probe_wb_arbiter.f)
+    add_rtl_unit(NAME synth_probe_opcol_wb_cluster
+                 TOP synth_probe_opcol_wb_cluster
+                 FLIST synth_probe_opcol_wb_cluster.f)
+endif()
