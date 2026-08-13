@@ -782,10 +782,14 @@ the 16-bank geometry from day one. The
 scratchpad precedent cuts both ways: its geometry estimate ran ~50% light at first fit, and
 the narrowing then beat that fit by 25%. Registers are not binding (51.5K of ~167K).
 ALM is the second-tightest resource after DSP, and integration-phase fit effort /
-floorplanning is mandatory. **The measured state (2026-08-10, all composed fits):** tensor+SMEM
-(P12) 23,226 + the full LSU (P27, post-payload-bus + post-bus-narrowing) 12,285 + the Avalon
-attach (P29) ~111 = **35,622 ALM ≈ 85% of the device for the built clusters alone** — down
-from ~96% post-MLAB and ~106% before it. The remaining SM units (fetch/decode, scheduler, GPRF/operand collect,
+floorplanning is mandatory. **The measured state (2026-08-13, all composed fits):** tensor+SMEM
+(P12) 23,226 + the full LSU (P27, post-snipe round 3 — the adopted recovery set, §5.4 fixes,
+and remediation) 15,079 + the Avalon attach (P29) ~111 = **38,416 ALM ≈ 92% of the device for
+the built clusters alone** — the snipe campaign's +2,794 composed ALM bought the memory-path
+recovery (flagships −7…−27%) and the §5.4 correctness fixes at zero block cost, but it spent
+a third of the headroom the MLAB/narrowing campaigns had recovered (85% → 92%), and the
+remaining SM units still owe their ~10–15K on paper: **the recovery discipline is no longer
+merely standing — ALM recovery levers are now on the critical path to a full-SM fit.** The remaining SM units (fetch/decode, scheduler, GPRF/operand collect,
 ALU/mul/div/SFU, copy engine, host interface) still owe their ~10–15K on paper, so the recovery
 discipline continues as a standing rule; `l1_data_array` is no longer the named next target
 (3,273.7 ALM at its own P18 entity, against the 8,883 at which it was more than half the LSU),
