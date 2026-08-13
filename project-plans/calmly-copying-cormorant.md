@@ -296,6 +296,30 @@ All resolved at ratification (2026-08-12):
   parameter, already implemented and lint-clean in `smem_unit`): the
   dedicated `eng_wr_*` group.
 
+  **Verdict (checked 2026-08-12): CONFIRMED — client form.** The butterfly's
+  sole identity setting is `(mode, value) = (0, 0)`; slot order is a packing
+  convention, so the engine places each word into the slot equal to its
+  destination bank and drives the network at constant identity — all
+  permutation lives in the formatter's placement/rotate network, which the
+  source-offset extraction requires anyway. Natural-source-order routing is
+  NOT in the XOR family (12.5% of LINEAR / 50% of TILE groups covered), so
+  placement is mandatory, not an optimization. Exhaustive sweep: 81,722
+  groups across both modes and all legal alignments, zero bank collisions,
+  whole-descriptor bijectivity holds. Per-record rows are load-bearing
+  (LINEAR groups span up to 2 rows, TILE up to 4 — the dedicated form's
+  shared-row broadcast could not express this); partial-valid presentations
+  are legal and common (minima: 1 valid record LINEAR, 4 TILE). Formatter
+  obligations carried to Phase 1: `mode = value = 0` always; slot = dest
+  bank; per-word `row = (d >> 6) & 0x1FF`; **valid cleared for `d ≥ 32768`
+  (OOB) — the 9-bit row field truncates silently, so an undropped OOB record
+  aliases into a live row (highest-severity obligation)**; valid bits never
+  X; drive invalid records' row/data to zero for X-mode parity. Risk 1 does
+  not fire; `smem_unit_eng_dedicated` stays a lint-only arm. One wording fix
+  owed when Phase 1 touches `smem_unit`'s header: its "TILE rows are
+  in-family by descriptor legality" line is true only read as
+  *conflict-free*, false read as butterfly-*in-family* — reword to
+  "conflict-free".
+
 ## Non-goals
 
 No `CPWAIT`/scheduler RTL, no scoreboard RTL, no operand-collect face beyond
