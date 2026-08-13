@@ -2973,9 +2973,17 @@ nothing at the writeback arbiter and writing no GPRF.
   -- under the OPEN settle-first window, so directed L1
   scenarios, SVA (in-order completion, grant exclusivity, id-range disjointness, the no-RDW
   obligation) and mutation arms are owed at settle; L2 replays from the copy boundary-capture stream
-  and L3 lockstep against the sim `CopyEngine` are owed with them. **L4: P30 ROUND 1 HARVESTED
-  2026-08-12, ROUND 2 SUBMISSION PENDING** (`synth/probes/copy_engine/` +
-  `synth_probe_copy_engine.f` + `submit_copy_engine.sh`). Round 1: **18 M10K** (the line-buffer file
+  and L3 lockstep against the sim `CopyEngine` are owed with them. **L4: P30 GATE CLOSED 2026-08-13 (user
+  decision) at a SIGNED −0.65 ns SLACK FLOOR** (~140 MHz standalone, raised effort basis; round 6
+  −0.602 passes all assertions — final **18 M10K / 0 DSP / 0 MLAB / 5,979 ALM / 3,270 regs**). The
+  dominant residual (90/100 worst) is the `stall` freeze input's broadcast — the SM-level
+  stall-distribution family already deferred to full-SM floorplanning at the tensor cluster,
+  measured here from a harness stimulus flop; ten unit-internal stragglers (five on the M10K
+  flow-through launch, the OUTPUT_REG=1 cadence lever declined) ride the same floor. Six rounds,
+  −5.943 → −0.602, ALM −32%, every round schedule-invariant (bit-identical port traces). 150 MHz
+  re-opens at full-SM integration. Round-by-round record: the P30 row in
+  `rtl/synth/probes/README.md` (`synth/probes/copy_engine/` + `synth_probe_copy_engine.f` +
+  `submit_copy_engine.sh`). Round 1: **18 M10K** (the line-buffer file
   width-packs to 14, not 16 -- lanes 0-7 / 8-14 / 15 in 7 / 6 / 1 blocks, the P6/P12 same-control
   packing class -- plus the command FIFO's 4; the probe equality and the budget row are re-pinned
   there), **0 DSP**, 0 Memory LABs, 8,808 ALM / 2,309 regs, **timing RED at -5.943** against the
