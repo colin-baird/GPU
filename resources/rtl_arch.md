@@ -29,7 +29,8 @@ rtl/*.f                Canonical per-top file lists (membership + compile order)
 rtl/prim/              Primitive wrappers -- the ONLY place RAM/ROM/wide-multiply inference appears
 rtl/common/            Generic synthesizable blocks (pure logic; storage via rtl/prim/ wrappers)
 rtl/core/              SM logic -- the tensor cluster, the SMEM scratchpad, the external-memory
-                       path, the L1 data cache's parts, and the load/store front end
+                       path, the L1 data cache's parts, the load/store front end, and the
+                       global->SMEM copy engine with its composed node
 rtl/formal/            SVA property files + their bind files (never synthesized)
 rtl/tb/                Verilator testbenches and the two harness libraries (never synthesized)
 rtl/synth/             Quartus flow scripts, probe tops, fit assertions, harvested reports
@@ -77,6 +78,7 @@ source sets.
 | `lsu_gather_file.f` | `lsu_gather_file` | `lsu_pkg`, then `prim_ram_sdp_be` (the values RAM) and `common/prio_lowest_oh` (ten instances: a band chain per band per leg, plus a band-occupancy chain per leg), then the unit |
 | `lsu_cluster.f` | `lsu_cluster` | the union of `l1_cluster.f`, `lsu_agen.f`, `lsu_addr_fifo.f`, `lsu_coalescer.f` and `lsu_gather_file.f`, deduped, in dependency order -- the whole load/store unit |
 | `copy_engine.f` | `copy_engine` | `lsu_pkg` **and** `smem_pkg` (the transport's id space and the scratchpad's write record meet in this one module -- legal because a top is a module, the same argument `tensor_smem_cluster.f` makes), then `prim_ram_sdp` (the per-lane line-buffer array) and `common/fifo_ram` (the command queue), then the unit |
+| `copy_mem_smem_cluster.f` | `copy_mem_smem_cluster` | the union of `copy_engine.f`, `lsu_cluster.f` and `smem_unit.f`, deduped; carries **both** packages, on the same argument `copy_engine.f` and `tensor_smem_cluster.f` make |
 | `synth_probe_*.f` (18) | the probe tops | the design's list verbatim plus the probe top appended. `synth_probe_ram_mlab.f` is the newest (P28, the MLAB wrapper's standalone fit assertion: the wrapper file plus the probe top). `synth_probe_l1_mshr.f` is the one that merges TWO independent designs' lists (`l1_mshr` and `l1_pin_file` share no wire -- see its probe row) |
 
 ### CMake integration
@@ -2396,9 +2398,31 @@ reads is a pipelined sub-unit here.
 ### `core/l1_cluster.sv`
 
 The whole L1 data cache as one hierarchy node: `lsu_l1` + `l1_tag_array` + `l1_pin_file` + `l1_mshr` +
-`l1_data_array` (+ `l1_bank_array`) + `l1_fill_skid` + `lsu_mem_cluster`. **Wires only, no logic** --
-the `lsu_mem_cluster` / `tensor_core_cluster` posture. Three faces cross the boundary: the coalescer
-face (§5.3.3), the Avalon-MM face (§5.6.1, `lsu_mem_cluster`'s verbatim) and the status face.
+`l1_data_array` (+ `l1_bank_array`) + `l1_fill_skid` + `lsu_mem_cluster`. **Wires plus the §5.3.4
+two-client arbitration and nothing else** -- the `lsu_mem_cluster` / `tensor_core_cluster` posture.
+Four faces cross the boundary: the coalescer face (§5.3.3), the COPY-CLIENT face (§5.3.4), the
+Avalon-MM face (§5.6.1, `lsu_mem_cluster`'s verbatim) and the status face.
+
+- **The copy-client face is the node's only logic**, and the transport stays internal ("the L1 owns
+  the port"). Four groups: the REGISTERED request (`copy_rd_req_valid_q` / `_addr_q` / `_id_q`, the
+  client's FULL transport id), muxed onto the transport's read slot under STRICT CACHE PRIORITY; the
+  YIELD wire `copy_rd_slot_staged` (COMBINATIONAL backward); the response-metadata head
+  (`copy_resp_*_q`) with its pop ORed into the cache's; and the fill-beat channel exported
+  unmodified (already id-screened at every consumer). **Why the losing mux arm is unreachable, which
+  is load-bearing:** the read slot has no backward wire, so a dropped request would be LOST and its
+  line buffer would wait forever. What rules that out is
+  `copy_rd_slot_staged = ms_alloc_valid && !ms_alloc_merge` -- *exactly* the term `l1_mshr` flops
+  into `rd_req_valid_q`, i.e. the cache's STAGING decision -- so a client that stages only on cycles
+  it reads low presents only on cycles the cache does not. That is the same information the sim's
+  pre-flop `next_read_request_staged()` peek carries, which is what `lsu_mem_if`'s AMBIGUITY 1 asks
+  the muxing cluster to produce; `mem_rd_slot_staged` (post-flop, either client) survives beside it
+  as an observability pin. **That expression is a RE-DERIVATION and is pinned, not trusted**:
+  `l1_mshr` computes the same term privately from its own `alloc_valid_q` / `tail_hit`, nothing holds
+  the two equal, so the cache's own un-muxed claim is exported beside it as `cache_rd_req_valid_q`
+  and the equality `cache_rd_req_valid_q == $past(copy_rd_slot_staged)` runs on every cycle of every
+  composed scenario. The two response pops are DISJOINT BY ID RANGE, which is what lets them be ORed
+  with no arbiter. `copy_resp_addr_q` has **no consumer today** -- the client routes by id alone --
+  and is carried for the settle-time replay and SVA collateral at this face.
 
 - **Three edges bypass the controller deliberately**, each a datapath it has no business widening:
   the fill BEATS (skid head data straight into the array's install port, the array's
@@ -2407,7 +2431,8 @@ face (§5.3.3), the Avalon-MM face (§5.6.1, `lsu_mem_cluster`'s verbatim) and t
   data face, with `out_mask_q` / `out_tag_q` alongside on the control face; the controller
   publishes only the qualified control valid `gb_valid_q`); and the EXTERNAL READ REQUEST (`l1_mshr` drives the transport's read slot
   directly, because the id IS the index the file just picked -- the one edge on which RTL and the
-  timing model agree exactly).
+  timing model agree exactly; the copy client's request joins it at the slot mux above, not inside
+  the controller).
 - **Three elaboration guards pin the geometry** where four parameterizations meet:
   `BEAT_LANES * WORD_W == AVL_DATA_W` (a lane↔line beat and a transport beat are the same bytes),
   `LANES / BEAT_LANES == LINE_BEATS` (an install run pops exactly one line), and
@@ -2707,10 +2732,12 @@ spec §5.1--§5.3 / §5.6 describes -- a warp's operand vectors in at one edge, 
 other, a 32-lane writeback packet back. **Wires only**: its sole piece of logic is the `st_idle`
 reduction, in the `l1_cluster` / `lsu_mem_cluster` / `tensor_core_cluster` tradition.
 
-- **Five faces cross the boundary.** DISPATCH / OPERAND COLLECT in (`op_*_q`, `busy_q` out) --
+- **Six faces cross the boundary.** DISPATCH / OPERAND COLLECT in (`op_*_q`, `busy_q` out) --
   PROVISIONAL, `lsu_agen`'s port group verbatim with its two producer-owned contracts restated; the
   SHARED-MEMORY PUSH out (`s_*`), §2.4's SHLD/SHST fork exported because the SMEM cluster is not part
-  of this node; AVALON-MM (§5.6.1), `l1_cluster`'s verbatim; the WRITEBACK REQUEST out (`wbr_*_q` /
+  of this node; the COPY-CLIENT face (§5.3.4), `l1_cluster`'s verbatim and WIRES ONLY here -- the
+  slot mux, the pop OR and the yield AND all live one level down, where the transport is;
+  AVALON-MM (§5.6.1), `l1_cluster`'s verbatim; the WRITEBACK REQUEST out (`wbr_*_q` /
   `wbr_accept`), PROVISIONAL in the same sense; and STATUS out -- the composed quiescence condition
   plus the FIFO occupancy §4.3's issue gate will read, the coalescer's store-entry-retire pulse
   (`ser_*_q`, exported verbatim for the same absent gate -- the store side of the per-warp
@@ -2782,10 +2809,10 @@ nothing at the writeback arbiter and writing no GPRF.
 | Descriptor accept in | `acc_*_q`, REGISTERED forward -- **PROVISIONAL**: operand collect does not exist in RTL, so the group is the sim's `accept(DispatchInput)` shape as wires. `acc_valid_q` is a one-cycle presentation of the FUNCTIONAL MODEL'S RESOLVED descriptor `{warp, G, D, S, L, R, mode}`, snapshotted at issue (§2.7.1). Descriptors are assumed LEGAL -- the issue-stage `PANIC_COPY_DESC` gate has already rejected `R < 1`, `L < 4` and every misalignment |
 | Occupancy out | `fifo_full_q` / `fifo_size_q` / `fifo_pushes_q`, REGISTERED -- the scheduler's copy-FIFO gate (row 25c). Pushing while full is illegal (the `fifo_ram` contract, carried up); `fifo_pushes_q` is a free-running committed count that WRAPS |
 | Transport request out | `mem_rd_req_valid_q` / `_addr_q` / `_id_q`, REGISTERED forward, one-cycle presentation, LINE_BYTES-aligned. **The unit exports the FULL transport id**, not a bare slot index: §5.3.4's id partition is one contract and this unit owns both halves of it -- it screens incoming ids against the same range it emits into -- so the cluster mux stays wires plus one select rather than becoming a second place the id space is known |
-| Read-slot peek in | `mem_rd_slot_staged`, COMBINATIONAL backward (asserted = the cache claims the slot = blocking). Produced by the cluster that muxes the two clients (`lsu_mem_if`'s AMBIGUITY 1), so it reports the cache's SAME-CYCLE staging decision -- one boundary earlier than the sim's pre-flop peek. An idle engine perturbs nothing, which is what makes §5.3.4's inertness property checkable |
+| Read-slot peek in | `mem_rd_slot_staged`, COMBINATIONAL backward (asserted = the cache claims the slot = blocking). Produced by the cluster that muxes the two clients (`lsu_mem_if`'s AMBIGUITY 1) as the cache's SAME-CYCLE STAGING decision, so a request staged here can never collide with the cache's at the slot -- which is what makes the strict-priority mux unable to drop one. It therefore carries the same information as the sim's pre-flop peek, one boundary earlier in the RTL's own terms. An idle engine perturbs nothing, which is what makes §5.3.4's inertness property checkable |
 | Response head in / pop out | `mem_resp_valid_q` / `mem_resp_id_q` + `mem_resp_pop` (COMBINATIONAL backward). Disjoint head ownership by range: the L1 leaves a copy-range head un-popped and this unit pops exactly those |
 | Fill beats in | `fill_beat_*_q`, REGISTERED forward, SINGLE PRESENTATION per beat, guaranteed-accept -- captured into the line-buffer file by id and index. **Capture is the one thing `stall` does not gate** (there is no backward wire to hold a beat with), which is safe because the write's address and lane enables are pure functions of the beat's own id and index |
-| The ordering the no-RDW argument BORROWS | "the row has landed" is decided by the metadata pop, and that is safe only because `lsu_mem_if` pushes a read's metadata on that read's **LAST BEAT**: the beat writes this file at edge T and `mem_resp_valid_q` first presents the head during T+1 (its metadata queue is a show-ahead `fifo_reg`), so a line is never marked landed before its bytes are in the RAM, with one cycle of margin. A transport that pushed metadata on acceptance instead would break the line-buffer file silently -- **an SVA obligation on that boundary at settle**, not a comment |
+| The ordering the no-RDW argument BORROWS | "the row has landed" is decided by the metadata pop, and `lsu_mem_if` presents the metadata head and the read's LAST BEAT **on the same cycle** (it pushes into a show-ahead `fifo_reg` on the cycle the wrapper presents that beat, and forwards the beat through one register on the same edge). **There is no margin at the boundary; the margin is this unit's** -- the formatter primes off the COMMITTED `row_ready`, one cycle behind the pop, so the beat's write has committed before the first entry read is issued (divergence D6). What is still BORROWED is only "metadata is never pushed BEFORE a read's last beat": a transport that pushed on acceptance would break the line-buffer file silently -- **an SVA obligation on that boundary at settle**, not a comment |
 | Scratchpad write out | `eng_cl_en` / `eng_cl_rec` / `eng_cl_mode` / `eng_cl_value`, the ENG_WRITE_CLIENT group. The records leave COMBINATIONALLY off the formatter's flops and are captured by the write network's own input rank, so no pipeline depth is collapsed; a presented row lands on the bank ports `WNET_LAT = 2` cycles later. `mode` and `value` are CONSTANT ZERO -- the butterfly's identity setting |
 | Grant out / busy in | `eng_owned_q` (REGISTERED grant, owned HERE -- the requester holds the register on both of the scratchpad's handshakes) + `eng_acquire` (COMBINATIONAL backward, closing the one-cycle acquisition race in the engine's favour); `eng_wr_port_busy_q` read BEFORE acquiring so a draining `SHST` is never truncated. `strm_owned_q` joins the acquire term only under `SINGLE_PORT` (§5.7's streamer > engine > SIMT fallback) |
 | Completion out | `comp_valid_q` / `comp_warp_q`, REGISTERED one-cycle pulse, <=1/cycle, strictly in FIFO ARRIVAL ORDER -- §4.6.2's RTL obligation, which `CPWAIT imm > 0` infers and which has NO functional-simulator symptom. NOT gated by `stall`: its consumer, the scoreboard's outstanding-copy counter, is outside the writeback-stall freeze |
@@ -2798,16 +2825,28 @@ nothing at the writeback arbiter and writing no GPRF.
   `BANKS` words = a whole bank-row group in one cycle, which is what sustains §5.7's
   one-group-per-port-owned-cycle contract. M10K simple-dual-port tops out at x40, so ANY single-cycle
   512-bit read face costs >= 13 blocks under any organization; per-lane's 16 buys formatter
-  alignment for +3. **No cross-port read-during-write by construction**: a slot is group-read only
-  after its whole row has landed, is not freed until that row's last group is presented, and the
-  formatter's read-ahead is clamped to the front row's own half-lines.
+  alignment for +3. **No cross-port read-during-write, and the one cycle that buys it**: a slot is
+  group-read only after its whole row has landed, is not freed until that row's last group is
+  presented, and the formatter's read-ahead is clamped to the front row's own half-lines -- which
+  rules out every LATER row. That leaves one collision, with the row's OWN last beat, because the
+  transport presents the metadata head and that beat on the same cycle; a single-line row starting in
+  its line's UPPER half has its first entry read name exactly the entry that beat writes. The
+  formatter therefore primes off the COMMITTED `row_ready` rather than the pop, one cycle behind
+  (D6).
 - **The source extraction is a lookahead entry plus a word rotate.** A row starts `rot` words into an
   entry, so a group's `BANKS` words straddle two consecutive entries whenever `rot != 0`; entries are
   read one per cycle in ascending order with the previous one held, and the group is the word rotate
   of `{this entry, held entry}` by `rot` -- a per-ROW constant, because `16g` never touches the low
   four bits of the word index. Consecutive groups need consecutive entries, so the steady state is
-  one read and one presentation per cycle. A row costs TWO priming reads, free on a cold acquire
-  (they overlap the grant's own cycle) and a two-cycle bubble on a row that follows a ready row.
+  one read and one presentation per cycle. **The row-to-row contract, in one statement:** the
+  formatter loads on the first cycle it is IDLE and the front row is COMMITTED-ready, which is never
+  earlier than one cycle after the previous row's last presentation nor one cycle after the pop that
+  completed the row, and two priming entry reads follow. Between back-to-back ALREADY-READY rows
+  inside one grant window that is a **2-cycle bubble** (last group at Q, next first group at Q+3) and
+  the read-during-write margin is free, because `fmt_active` held the load to Q+1 anyway. On the
+  ACQUIRE path -- a cold acquire, or a row that becomes ready after the previous one retired -- a pop
+  at P presents at P+3 where it stood at P+2 before the margin, so D6 costs exactly one cycle there
+  and the grant's own acquire latency hides inside the priming.
 - **The formatter places, the network does not permute.** Natural source order is NOT in the
   butterfly's XOR/force family for most groups, so the engine drives the controls at identity and
   places each word at the SOURCE SLOT equal to its destination bank; per-record rows are load-bearing
@@ -2834,8 +2873,12 @@ nothing at the writeback arbiter and writing no GPRF.
   necessary reading once the buffers hold real bytes); a row following a ready row inside one grant
   window costs a two-cycle formatter bubble (D3); the presentation reaches the banks two cycles behind
   the client edge while BOTH `comp_valid_q` and `busy_q` (the §6.5 drain predicate) fire at the
-  PRESENTATION, the sim's commit cadence, and so lead the bytes being in the banks by `WNET_LAT` (D4); and the
-  row window is bounded at `COPY_MAX_INFLIGHT + 1` (D5).
+  PRESENTATION, the sim's commit cadence, and so lead the bytes being in the banks by `WNET_LAT` (D4); the
+  row window is bounded at `COPY_MAX_INFLIGHT + 1` (D5); and **on the ACQUIRE PATH ONLY** a row's
+  first group stands one cycle later than it otherwise would, the read-during-write margin above
+  (D6 -- P+3 rather than P+2 from the completing pop; **nothing** between back-to-back ready rows,
+  where D3's 2-cycle bubble is unchanged, with a lane-wise write-to-read bypass on the buffer file
+  as the pre-named remedy if a workload ever needs it back).
 - **Input contract beyond descriptor legality:** a row's covering line count must not exceed
   `COPY_MAX_INFLIGHT`, because a row is written only once it has landed WHOLE and its buffers are
   held until it does. The worst word-aligned offset is `LINE_BYTES - 4`, so the bound is
@@ -2844,13 +2887,62 @@ nothing at the writeback arbiter and writing no GPRF.
   buffer residency, and the timing model never hits the bound because its line buffers carry no data.
 - **Status / ladder:** L0 (`rtl_lint_copy_engine`, `rtl_lint_copy_engine_single_port`,
   `rtl_lint_copy_engine_shallow_fifo`, `rtl_yosys_smoke_copy_engine`); L1 **SMOKE only** --
-  `tb/copy_engine/`, both `--x-assign` modes -- under the OPEN settle-first window, so directed L1
+  `tb/copy_engine/` standalone plus `tb/copy_mem_smem_cluster/` end to end, both `--x-assign` modes
+  -- under the OPEN settle-first window, so directed L1
   scenarios, SVA (in-order completion, grant exclusivity, id-range disjointness, the no-RDW
   obligation) and mutation arms are owed at settle; L2 replays from the copy boundary-capture stream
   and L3 lockstep against the sim `CopyEngine` are owed with them. **L4: P30 PLANNED, NOT SUBMITTED**
   -- 20 M10K (16 line-buffer lanes + 4 command FIFO) / 0 DSP expected, 150 MHz hard (leaf-unit
   policy), with the row-offset word rotator and the 672-bit record bus enable cone as the named watch
   cones and the formatter output rank as the pre-sketched remedy.
+
+### `core/copy_mem_smem_cluster.sv`
+
+The **COPY PATH END TO END** as one hierarchy node: `copy_engine` + `lsu_cluster` (+ its nine
+members, including the whole L1 and its transport) + `smem_unit` at `ENG_WRITE_CLIENT = 1`.
+**Wires only, no logic** -- the one piece of arbitration the copy path needs lives one level down, in
+`l1_cluster`, where the transport is. Its two reasons to exist are the `lsu_mem_cluster` /
+`tensor_smem_cluster` pair's: it is the DUT for the composed testbench, and it is fit probe P31.
+
+- **Two edges are CLOSED here, and each was TB-driven on both sides until now.** The TRANSPORT
+  CLIENT (§5.3.4, timing_discipline row 24): the engine's registered request into
+  `lsu_cluster`'s `copy_rd_req_*_q`, the yield wire `copy_rd_slot_staged` back into the engine's
+  `mem_rd_slot_staged`, the show-ahead response head with the engine's pop, and the broadcast fill
+  beats. And the SCRATCHPAD WRITE PORT (§5.7, row 25): the engine's client presentation
+  (`eng_cl_*`), its own grant register `eng_owned_q` and combinational `eng_acquire` forward, with
+  `eng_wr_port_busy_q` back. The engine's two exclusivity obligations -- records only under the
+  committed grant, acquire only against an idle write port -- are **discharged** here rather than
+  assumed, because the engine is what drives them.
+- **The yield wire is the load-bearing connection.** `copy_rd_slot_staged` reports the cache's
+  STAGING decision, so an engine that stages only while it reads low can never present on the same
+  cycle the cache does and the strict-priority mux never actually drops a request -- which is what
+  makes a read slot with no backward wire safe. It also means the engine's registered divergence D1
+  has no cycle-level content at this composition: the peek is produced one boundary earlier, exactly
+  as `lsu_mem_if`'s AMBIGUITY 1 asks the muxing cluster to do, and means the same thing at the same
+  time.
+- **Everything else is exported**, because its producer or consumer is a unit that does not exist in
+  RTL yet: the engine's dispatch accept, occupancy, completion and `cp_stall` freeze; the LSU's
+  dispatch face, writeback request, Avalon-MM master, status group and §2.4 shared-memory push face
+  (which deliberately does NOT connect to the scratchpad's queue -- the AGU's beat/meta record and
+  `smem_fifo_entry_t` are different shapes, and the adapter is the absent shared-memory front end);
+  and the scratchpad's SIMT push edge, writeback edge and tensor-streamer read edge (the mirror of
+  `tensor_smem_cluster`, which exports the engine edge for the same reason).
+- **Eleven zero-logic OBSERVABLE taps** (`obs_*`) carry the two closed edges out, including
+  `obs_l1_rd_req_valid_q` (the cache's own un-muxed claim, which is what pins the yield term to
+  `l1_mshr`'s flop) -- the
+  `tensor_smem_cluster` `smem_req` precedent: an observable exported so the handshake it belongs to
+  is interpretable at this boundary, and what the arbitration SVAs are written on at settle. None is
+  read inside the design.
+- **Freeze asymmetry, inherited from both neighbours.** `cp_stall` reaches only the COPY ENGINE:
+  `smem_unit` is structurally exempt from the writeback-stall freeze (§4.7) and `lsu_cluster` has no
+  freeze port at all -- its producer spaces presentations instead.
+- **Status / ladder:** L0 (`rtl_lint_copy_mem_smem_cluster`,
+  `rtl_lint_copy_mem_smem_cluster_shallow`, `rtl_yosys_smoke_copy_mem_smem_cluster`); L1 **SMOKE
+  only**, but the composed kind -- `tb/copy_mem_smem_cluster/`, both `--x-assign` modes, the whole
+  copy path against a flat physical memory with the scratchpad read back through its own SIMT load
+  port. **L4: P31 SKELETON LANDED, NOT SUBMITTED** -- `m10k == 137` (20 engine + 85 LSU + 32
+  scratchpad) / `dsp == 0` as the hard gates, timing informational under the composed-cluster
+  posture, with P30 a prerequisite for attributing a miss.
 
 ---
 
@@ -2903,6 +2995,7 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/smem_common/smem_tb_common.h` | The shared helpers for the scratchpad TB family (`butterfly_net`, `smem_route_detect`, `smem_serial_drain`, `smem_unit`): the flat-vector `get_field`/`set_field` port convention, `smem_routed_bank()` restating the butterfly control encoding once (source/lane position, per-stage `{mode, value}` controls, over 4 stages by default -- the scratchpad's `BANK_SEL_W`), and `SmemTbRng`, the deterministic LCG-plus-xorshift-multiply PRNG the random sweeps share (per-suite seeds, so the sweeps still explore different corners). |
 | `tb/l1_common/l1_phased_walk.h` | The shared §5.3 fixed-phase-walk mirror for the L1 TB family (`l1_data_array`, `lsu_l1`, `l1_cluster`): `l1walk::phased_beats()` restates `l1_fixed_phase_beat_count`'s count and `l1walk::phased_walk()` enumerates the walk itself — per beat `{phase, quarter, served-lane set}`, phases ascending, quarters ascending within a phase, an empty phase as one idle beat, identity presence for fills and for every op at `BANKED = 0`. Written from the spec text and the sim classifier, never from DUT behavior. The served set is the single source for every expectation: a tap beat's byte enables are its served lanes' bytes (quarter confinement falls out by construction), a gather beat's result-rank writes are its served lanes' slots. |
 | `tb/mem_common/avalon_slave.h` | The shared Avalon-MM slave model for the external-memory path (`mem_bus_wrapper`, `lsu_mem_cluster`), templated on the Verilated model class -- the only coupling is that both DUTs name their port signals `avl_*`. Written from the §5.6.1 contract, never from observed DUT behavior, which is the whole posture on this path (the units have no sim counterpart at the bus face). **Two modes, one protocol and one monitor.** STORM (`AvalonSlave(dut, seed, wait_pct, gap_pct, latency)`) is the directed TBs' mode: seeded `waitrequest`, inter-beat gaps and latency jitter, so the master's hold-under-stall obligations are actually exercised. FIXED (`AvalonSlave(dut, FixedLatencyMode{delay})`) is the L2/L3 harnesses' mode: no `waitrequest`, no gaps, no jitter, beat 0 exactly `delay` cycles after command acceptance and the remaining beats back to back -- a memory with ONE latency constant, which is what makes the composed transport's latency comparable against `FixedLatencyMemory` or against a capture taken from it. FIXED schedules on an absolute cycle counter, so two reads accepted closer together than `LINE_BEATS` serialize on the return channel at exactly the port's bandwidth rather than at a per-job countdown. Both modes provide deterministic per-(addr, beat, word) data and run the same monitor of the master's two obligations every cycle: read and write never asserted together, and every command output held unchanged across a refused beat. |
+| `tb/copy_common/copy_ref.h` | The CPASYNC descriptor expanded from the SPEC, once, for the copy-engine TB family (`copy_engine`, `copy_mem_smem_cluster`) -- the peer of the two above. Restates §4.6.2's covering aligned line reads (rows in order, lines within a row in order, **no reuse across rows**, which is a spec-pinned property and therefore part of the expectation), §2.7.2's LINEAR and TILE destination addresses including the §2.2 self-keyed XOR row swizzle and §5.7's clamp-tolerant OOB drop, the descriptor's whole effect on the scratchpad as a word map, and the presented client records group by group. The group builder **refuses to overwrite on a bank collision**, returning the clash rather than silently producing an expectation the DUT's own OR would agree with by coincidence -- a group's destination banks are distinct by descriptor legality, and that is exactly what the client write form rests on. |
 | `tb/tensor_cmd_fe/expect_tb_failure.sh` | The mutation gate's assertion wrapper: requires both a nonzero exit AND a Catch2 assertion report. A filter matching no test is itself a failure. Reused by every mutation-gated unit. |
 | `tb/mutant_drift_guard.py` | The mutation gate's *staleness* wrapper: collapses a `mutants/*_mut.sv` copy's `ifdef MUT_*` constructs to their `else` arms, normalizes the module name, and diffs against `core/<unit>.sv`. Refuses any conditional it cannot collapse -- a construct the guard cannot read is a construct that could hide drift. Registered as `rtl_mutant_drift_<unit>`, one per mutation-gated unit. |
 
@@ -2946,7 +3039,8 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/lsu_addr_fifo/` | `tb_lsu_addr_fifo.cpp` | **SMOKE only**: verilates the REAL `lsu_agen` as the producer (so the meta packing is checked against its author, not a copy); meta-last invariant, first-beat-push→meta-pop entry accounting at the exact boundary, head/pop discipline, pop-while-pushing races. 10 cases, 60,323 assertions, both X modes |
 | `tb/lsu_coalescer/` | `tb_lsu_coalescer.cpp` | **SMOKE only**: FIFO-head driver + a scripted client-face stub (randomized stall windows, retry injection) + scripted `gb_busy_q`, vs a C++ grouping reference; the scoreboard is a FIFO-ordered two-slot queue — the cache face is checked against the SENIOR entry, the §5.2.1 claim against the FILLING entry, legal pulls against the start gate (≤2 in flight, same-warp block, gather-busy block). Election shapes from fully coalesced to fully scattered, divergent masks incl. all-inactive, retry re-presentation with nothing re-elected, gather-busy hold-in-FIFO, wide-pin warp-constancy, no-double-acceptance at the tightest window, plus the five overlap schedule cases (cadence 6 with a K4 non-vacuity check, same-warp serialization at 12, retry during junior overlap, junior-never-presents-early, claim/tag field split); the fields-held and valid-fall monitors are armed on every cycle of every case. The intra-entry schedule case pins the SHADOW-PROMOTED successor at OUTCOME+1 at `lsu_l1`'s own 4-cycle retire floor, while the sweeps' shorter windows keep the OUTCOME+3 fallback exercised. **NOT covered: the entry-retire pulse** (`eret_*`) — the suite has never observed that face, so the 2026-08-13 widening changed no expectation because none exists; logged in `UNTESTED.md` as part of the counter-decrement gap. 28 cases, 500 assertions per mode, both X modes |
 | `tb/lsu_gather_file/` | `tb_lsu_gather_file.cpp` | **SMOKE only**: C++ reference modeling the RAM wrapper's two read-path registers explicitly (the hold-while-`ren`-low clause checked, not assumed); scrambled multi-fill accumulation, concurrent warps, x0 drop with pointer-order proof, round-robin fairness under delayed accepts, mixed-address RDW, reset. 14 cases, 94,801 assertions, both X modes |
-| `tb/copy_engine/` | `tb_copy_engine.cpp` | **SMOKE only**: a transport model built from `lsu_mem_if`'s SM face (unconditional read acceptance, four id/index-tagged beats per line in issue order, metadata one cycle behind a read's last beat), a scratchpad write-port stub and the provisional dispatch/completion faces, against the DESCRIPTOR expanded by hand from spec §2.7.2/§4.6.2/§5.7 -- covering line reads per row with no reuse, `ceil(L/64)` groups per row, each word placed at the source slot equal to its destination bank with `row = (d >> 6) & 0x1FF`, out-of-range words dropped all-zero. 13 cases: a LINEAR descriptor whose rows straddle two covering lines (so every group straddles two buffer entries), a row spanning THREE covering lines whose entry walk crosses two slot boundaries, the row-start/front-row-landing OVERLAP cycle (a read-slot gate pins the walker so the window holds one entry when the last response pops, and the first group must be presented two cycles later -- the fix for a readiness predicate that read the newest row's unissued count there), a TILE descriptor whose group spans four swizzled tile rows, the clamp-tolerant OOB drop with a partially valid group, FIFO-order completion with warp tags across three descriptors from warps 1, 5 and 6, command-FIFO fill, the in-flight budget capping reads at `COPY_MAX_INFLIGHT`, cache priority on the shared read slot, never truncating a draining `SHST`, the top-of-unit freeze, §5.3.4's idle-engine inertness, and reset. **2,912 assertions per mode**, both X modes |
+| `tb/copy_engine/` | `tb_copy_engine.cpp` | **SMOKE only**: a transport model built from `lsu_mem_if`'s SM face (unconditional read acceptance, four id/index-tagged beats per line in issue order, **metadata head standing on the SAME cycle as a read's last beat**, which is what `lsu_mem_if` actually does and modelling it a cycle late is how a model hides a read-during-write bug in the unit it checks), a scratchpad write-port stub and the provisional dispatch/completion faces, against the DESCRIPTOR expanded by hand from spec §2.7.2/§4.6.2/§5.7 -- covering line reads per row with no reuse, `ceil(L/64)` groups per row, each word placed at the source slot equal to its destination bank with `row = (d >> 6) & 0x1FF`, out-of-range words dropped all-zero. 14 cases: a LINEAR descriptor whose rows straddle two covering lines (so every group straddles two buffer entries), a row spanning THREE covering lines whose entry walk crosses two slot boundaries, the row-start/front-row-landing OVERLAP cycle (a read-slot gate pins the walker so the window holds one entry when the last response pops, and the first group must be presented three cycles later -- the acquire path's P+3, one cycle of read-during-write margin plus the two priming reads -- the fix for a readiness predicate that read the newest row's unissued count there), a TILE descriptor whose group spans four swizzled tile rows, the clamp-tolerant OOB drop with a partially valid group, FIFO-order completion with warp tags across three descriptors from warps 1, 5 and 6, command-FIFO fill, the in-flight budget capping reads at `COPY_MAX_INFLIGHT`, cache priority on the shared read slot, never truncating a draining `SHST`, the top-of-unit freeze, §5.3.4's idle-engine inertness, a SINGLE-COVERING-LINE row starting in its line's UPPER half (the shape in which the formatter's first entry read names exactly the entry that line's last beat writes), and reset. **2,083 assertions per mode**, both X modes. (The count fell against the pre-composition 2,912 with no loss of coverage: the descriptor's spec expansion moved into `tb/copy_common/`, which reports a reference bank collision once rather than asserting bijectivity per kept word.) |
+| `tb/copy_mem_smem_cluster/` | `tb_copy_mem_smem_cluster.cpp` | **SMOKE only, and the composed kind**: the copy engine, the whole LSU (and the L1 and transport inside it) and the scratchpad in one simulation against `tb/mem_common/`'s Avalon slave -- the first rung at which the §5.3.4 two-client read slot and the §5.7 engine write grant have real producers on BOTH sides. The reference is `tb/copy_common/copy_ref.h` plus a flat byte array, and the scratchpad is read back THROUGH ITS OWN SIMT LOAD PORT, so a copy word in the wrong bank, the wrong row or nowhere is a wrong lane value. **Four disjoint address regions** (copy source / SIMT load / SIMT store in memory, copy dest / SHST dest in the scratchpad) keep every comparison independent of an ordering §5.4 declines to guarantee. 5 scenarios: LINEAR + TILE end to end with a mid-line source offset, a three-covering-line row, the single-line upper-half row and an OOB-clamped tail; copy traffic concurrent with sixteen cold SIMT load misses plus four SAME-LINE chaining pairs on the shared slot (the chained allocate is what makes the yield term's merge factor live, so the drift guard is not vacuous on half of what it pins); copy writes concurrent with a queued SHST stream; a seed-swept randomized soak (`COPY_CLUSTER_SWEEP_SEED`, the `tb/l1_cluster/` precedent) mixing both modes with SIMT and SHST traffic under a STORMING bus; and reset mid-traffic. **Five handshake invariants run on every cycle of every scenario**: the cache's request flop equalling last cycle's yield term (the drift guard on `l1_cluster`'s re-derivation of `l1_mshr`'s staging expression), no double-claim on the read slot (a copy request stands only if the cache did not stage one the cycle before), id-range disjointness on the response pops, records only under the committed grant, and acquire only against an idle write port. The copy-region read addresses are checked as an ORDERED list at the Avalon face, so a request the slot mux dropped is a missing entry as well as a descriptor that never completes. **12,715 assertions per mode**, both X modes |
 | `tb/lsu_cluster/` | `tb_lsu_cluster.cpp` | **SMOKE only**, the composed END-TO-END gate: the whole LSU from the dispatch face to the Avalon pins and back to the writeback request, against flat physical + architectural reference memories; eleven scenario families and the four end-to-end latency equalities (21/28/56/28, front-end share 13). It carries the same §5.2 apparatus as `tb/l1_cluster/`: an `undef_` byte map beside `ref_`, filled as each operation's lanes are applied in ascending order (one legal outcome, not the contract); undefined bytes skipped by the data comparisons and by nothing else, with byte enables and every neighbouring byte still exact; `make_lanes_agree()` for the carve-out arm; and `undef_bytes_` asserted zero wherever a scenario did not ask for a collision, so an operation builder that started colliding is caught rather than quietly masking its own checks. Its rotated coalesced builders already exercise N = 8 walks; the four pinned end-to-end latencies use rot = 0 exclusively (N = 4), a dependence the TB now records in place so a rotated stimulus cannot silently invalidate a pinned constant. 21 cases, 33,907 assertions, both X modes |
 
 Every reference model is written from the module header and the spec, **never from observed DUT
@@ -3102,6 +3196,7 @@ out, I/O kept to a handful of pins under `VIRTUAL_PIN`.
 | P25 | `synth_probe_lsu_coalescer` (`lsu_coalescer` standalone at LANES 32 / BEAT_LANES 8 / 128-byte lines / 8 warps / a 16-bit client tag, every sibling replaced by registered stimulus) -- `rtl-lsu-coalescer` | `lsu_coalescer/expected.json`: **M10K == 0**, DSP == 0, fitter Successful, **setup slack >= 0 as a GATE**. (a) THE STORAGE, as a rule-2 assertion: the unit instantiates nothing and the at-risk shape is the ~2 K-bit WORKING REGISTER, written under a VARIABLE INDEX -- the P13 verdict-sidecar class, and a block there would break the unit outright since the election reads all 32 lanes combinationally every cycle. (b) THE TIMING, with the cone pre-registered. **ROUND 1 HARVESTED 2026-08-09: resources PASS (0 M10K / 0 DSP, 1,428 ALM / 2,779 regs), TIMING FAILS HARD at -4.680** -- the one-cycle election, worst launch on the OUTCOME pin (`retry_q -> cmd_mask_q` at 10.638 ns). **ROUND 2 (the ELECT/MATCH split, plus moving the retire fold off the election entirely) HARVESTED 2026-08-09: -0.569**, both targets gone from the violator list, the surviving cone the ELECT half's AND-OR column select alone. **ROUND 3 (a second cut at the leader ONE-HOT, taken one edge EARLIER -- `leader_oh_q` encoded from `residual_d` at the edge that loads the residual, so the split is SCHEDULE-FREE) HARVESTED 2026-08-09 -- ALL ASSERTIONS PASS: 0 M10K / 0 DSP, 1,236 ALM / 2,834 regs, +1.272 ns -- 150 MHz CLOSED**, all 100 reported paths positive and ALM DOWN 143 against a flat-to-up prediction |
 | P26 | `synth_probe_lsu_gather_file` (`lsu_gather_file` at the shipped shape: 32 buffers -- 8 warps x 4 entries -- of 32 lanes x 32 b, values in one `prim_ram_sdp_be` 32 x 1,024 at `OUTPUT_REG=1` with 128 byte enables, control in fabric flops) -- `rtl-lsu-gather-file` | `lsu_gather_file/expected.json`: **M10K == 32**, DSP == 0, fitter Successful, **setup slack >= 0 as a GATE**. (a) THE STORAGE, **and a correction to the geometry estimate that preceded it**: the planning number was `ceil(1024/40)` = 26, but x40 is unreachable through this wrapper by construction -- byte size is pinned at 8 and x40/x20 are not multiples of it, so the widest legal byte-enabled slice is x32 and the claim is `ceil(1024/32)` = 32. 26 would mean the fitter DID find a byte-enabled x40 mapping (a finding to bring back, not absorb); 128 the refuted per-byte-lane inference route. (b) THE VALUES MUST NOT BE IN FABRIC -- the register count tells: ~2,354 is control only (dest 160 + expected 1,024 + missing 1,024 + busy 32 + cand 32 + drop 32 + sequencer 8 + presentation latch 42), ~35 K means the 32,768 value bits landed in flops. (c) THE TIMING, as a gate. **ROUND 1 HARVESTED 2026-08-09: resources PASS (32 M10K exact / 0 DSP, 838 ALM / 1,753 regs), TIMING FAILS HARD at -5.022** -- the completion compares plus the selection network plus the winner's metadata mux, 11.062 ns. **ROUND 2 (completion decided once on the fill into `complete_q`; the pick made its own stage, the registered winner doubling as the RAM address) HARVESTED 2026-08-09: -0.919**, both targets gone, the surviving cone the interconnect-dominated rotate/isolate/rotate selection at 7.295 ns. **ROUND 3 (that idiom deleted for a FLAT MASKED-PRIORITY select, order verified bit-exact over all 8 pointers x 256 candidate vectors) HARVESTED 2026-08-09 -- ALL ASSERTIONS PASS: 32 M10K / 0 DSP exact, 913 ALM / 1,706 regs, +0.144 ns -- 150 MHz CLOSED, by 0.144 ns.** The selection network left the report entirely, leaving round 2's other remedy — the fill completion test — as that round's binding family. **Superseded by the entry-set widening and the snipe campaign's two rounds (2026-08-12/13): round 1 red at -1.404 on the pick cone, the schedule-free remediation (disposition split into `cand_q`/`drop_q`, banded select, `missing_q` complement) closing round 2 at +0.347 with 32 M10K exact at both rounds — depth x4 fit-confirmed free. Full record: `rtl/synth/probes/README.md` § Snipe-campaign rounds** |
 | P27 | `synth_probe_lsu_cluster` (`lsu_cluster` = `lsu_agen` + `lsu_addr_fifo` + `lsu_coalescer` + `l1_cluster`(+ its seven members) + `lsu_gather_file` -- the WHOLE load/store unit at the shipped shape, driven from a registered dispatch face and terminating at the Avalon-MM pins and the writeback request) -- `rtl-lsu-cluster`, distinct from P23's `rtl-l1-cluster` and submitted by `submit_lsu_cluster_lsu.sh` | `lsu_cluster/expected.json`: **M10K == 85 (the HARD GATE)**, **DSP == 0**, fitter Successful; `worst_setup_slack_ns` **INFORMATIONAL, no slack gate** -- the composed-cluster posture of P10/P12/P23, resources the gate and timing a measurement. The 85 is the sum of separately fit-confirmed parts and nothing else: 40 (`l1_cluster`, P23) + 13 (`lsu_addr_fifo`'s beat queue, P24) + 32 (`lsu_gather_file`'s values RAM, P26) + 0 for the two all-fabric leaves and the node. Above 85 is a rule-2 inference, the coalescer's variable-index working register first suspect; below 85 is a cross-instance packing finding of the P6 / P12 kind. **RESOURCES CLOSED on the round-2 netlist, harvested 2026-08-09: 85 M10K exact / 0 DSP.** Timing is read against named families: the `l1_data_array` band is the known violator and is not news, while an `lsu_agen`-originated family, the coalescer's MATCH half, the gather file's metadata mux, or anything launching from an outcome pin is a REGRESSION -- each was specifically deleted in a round-2 remedy. Two observations stand against the refit's path report: a cross-unit `lsu_coalescer\|cmd_line_addr_q -> lsu_l1\|pin_clr_valid_q` cone at -1.658 (2 paths, invisible to both standalone probes) and one `lsu_l1\|ar_line_q` launch, against this row's own "`lsu_l1` contributes no violator" expectation. **THE ROUND-3 REFIT FAILED TO ROUTE at standard effort / default seed** -- congestion, not capacity (peak 62% interconnect in one region vs 31% average; 22,441 ALM = 54%, M10K 85 exact, DSP 0, so every hard gate above would still pass) -- dispositioned by USER DECISION 2026-08-09: this probe alone raises placement effort (multiplier 4.0) and enables aggressive routability optimization, recorded in `setup.tcl` and the probe prose, so its informational slack sits on a different effort basis than P17-P26 (artifacts of the failed default-config run in `results/rtl-lsu-cluster/round3-failed.*`). **THE ROUTABILITY REFIT HARVESTED 2026-08-09 -- ALL GATES PASS ON THE ROUND-3 NETLIST: 85 M10K exact / 0 DSP / 21,847 ALM / 30,642 regs, informational -2.023.** 91/100 launches inside `l1_data_array` (the settled band); both watch items CLEARED (zero `pin_clr_valid_q` captures, zero `lsu_l1` launches); the one new named family is 6 captures at the gather file's `complete_q`, P26's predicted zero-margin cone, remedy schedule-free and pre-named. **MLAB round harvested 2026-08-09 -- all hard gates pass including `mlab == 188`: 188 MLABs / 1,880 memory ALMs / 85 M10K exact / 0 DSP / 17,021 ALM / 18,410 regs, informational -2.064 on the same effort basis.** ALM -22% and registers -12,232; 97/100 launches still inside `l1_data_array`, all watch items clear, the `complete_q` family gone, and no cone from either conversion. Collision-contract round: 17,254 ALM / 18,349 regs / -2.154, resources exact, routed. **Banked quarter-walk round harvested 2026-08-09 -- all hard gates exact (85 M10K / 188 MLAB / 1,880 memory ALM / 0 DSP), routed on the unchanged raised-effort configuration: 12,499 ALM (-4,755, -28%, the whole LSU from ~41% to ~30% of the device) / 17,378 regs / informational -0.303.** The 97/100 data-array launch profile is GONE; the new lead is `lsu_coalescer|cmd_line_addr_q[18]~DUPLICATE -> lsu_l1|pin_clr_valid_q` at -0.271 -- untouched by that campaign, launching in the coalescer, so not the forbidden `lsu_l1`-originated family -- with `l1_cluster`-terminating paths below it at -0.186 |
+| P31 | `synth_probe_copy_mem_smem_cluster` (`copy_mem_smem_cluster` = `copy_engine` + `lsu_cluster`(+ its nine members) + `smem_unit` at `ENG_WRITE_CLIENT = 1` -- the whole copy path at the shipped shape, driven from a 4,369-bit registered stimulus shift register because three payload windows must hold distinct bits at once) -- `rtl-copy-cluster`, submitted by `submit_copy_mem_smem_cluster.sh` | `copy_mem_smem_cluster/expected.json`: **M10K == 137 (the HARD GATE)**, **DSP == 0**, fitter Successful; `worst_setup_slack_ns` **INFORMATIONAL** under the composed-cluster posture of P10/P12/P23/P27. The 137 is the sum of separately priced parts: 20 (`copy_engine`, P30) + 85 (`lsu_cluster`, P27) + 32 (`smem_unit`, P14). **P30 IS A PREREQUISITE** -- until the engine's 20 is fit-confirmed the equality rests on a geometry estimate for one term and a miss cannot be attributed. DSP == 0 is a gate for three independent reasons here (the AGU's adder bank, the engine's hard 0-DSP rule, the scratchpad's comparators), so a non-zero count names which one leaked. The two cones this probe exists for: **the formatter's rotator and 672-bit record bus into the write network's input rank** (P30 measures it up to the engine's pin; this is the first fit in which it crosses a real module boundary, remedy = the formatter output rank, +1 engine-internal cycle) and **the record-bus enable cone** (remedy = `fifo_reg`-style `EN_REPL` banding). Inherits P27's raised-effort routability configuration because its design is a strict superset, so its slack is comparable to P27's and not to P17-P26's. **SKELETON LANDED 2026-08-12, NOT SUBMITTED** |
 
 `pe_pack/` (`synth_probe_pe_pack.sv`) is a **bisection** probe rather than an assertion: it reproduces
 the PE operand structure flat with `MUX_B`/`ADD_OUT` knobs, and is what identified product->add fusion
@@ -3153,9 +3248,11 @@ Submit scripts exist for `mult_pack` (which also takes an optional DSP-balancing
 probes -- `submit_lsu_agen_fifo.sh`, `submit_lsu_coalescer.sh`, `submit_lsu_gather_file.sh` and
 `submit_lsu_cluster_lsu.sh`, whose job name (`rtl-lsu-cluster`) is deliberately distinct from
 `submit_l1_cluster.sh`'s (`rtl-l1-cluster`): separate job dirs, separate result dirs, never to be
-conflated. Each
+conflated. `submit_copy_mem_smem_cluster.sh` (P31, job `rtl-copy-cluster`) joins them. Each
 checks worker reachability first and exits 2 with a "log SYNTH-PENDING and move on" message if the VM
-is unavailable. Source sets are hand-synced to the matching `.f` file until a generator lands.
+is unavailable. Source sets are hand-synced to the matching `.f` file until a generator lands --
+except P31's, which reads its `.f` directly and so cannot drift from it; the `setup.tcl` hand-sync
+obligation is unchanged everywhere.
 
 ---
 

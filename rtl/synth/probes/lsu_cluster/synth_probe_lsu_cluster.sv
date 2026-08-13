@@ -57,6 +57,12 @@
 //            AGU's `face_free`/`start_now` decode, already measured inside P24
 //            and unchanged by the composition, listed so its absence is
 //            confirmed rather than assumed.
+//        (e) THE §5.3.4 COPY-CLIENT FACE, new at the copy-engine composition
+//            and PURE PASS-THROUGH at this level: the 2:1 read-slot select, the
+//            response-pop OR and the yield AND all live inside `l1_cluster`
+//            (P23 cone (e)), and this node adds only wires. Listed so the
+//            re-fit confirms that rather than assuming it — a resource or
+//            timing move here is a rule-3 inference finding, fix-or-revert.
 //
 // ---------------------------------------------------------------------
 // HARNESS SHAPE (the l1_cluster probe's, at this node's port list)
@@ -108,6 +114,8 @@ module synth_probe_lsu_cluster (
     localparam int unsigned BREC_W = 2 * AGEN_BEAT_LANES * WORD_W; // 512
     localparam int unsigned META_W = LANES + 1 + 2 + 1 + DEST_W + WARP_W;  // 44
     localparam int unsigned FCNT_W = $clog2(FIFO_ENTRIES + 1);     // 3
+    localparam int unsigned MEM_ID_W   = lsu_pkg::MEM_ID_W;        // 4
+    localparam int unsigned BEAT_IDX_W = $clog2(lsu_pkg::LINE_BEATS);  // 2
 
     // ---- stimulus -----------------------------------------------------------
     // Field placement: the operation's narrow fields in the low window, then the
@@ -119,11 +127,16 @@ module synth_probe_lsu_cluster (
     localparam int unsigned F_MASK = F_SIZE + 2;                   // 10
     localparam int unsigned F_IMM  = F_MASK + LANES;               // 42
     localparam int unsigned F_CTL  = F_IMM + WORD_W;               // 74
-    localparam int unsigned CTL_W  = 8;
-    localparam int unsigned F_BASE = F_CTL + CTL_W;                // 82
-    localparam int unsigned F_STD  = F_BASE + VEC_W;               // 1106
-    localparam int unsigned STIM_W = F_STD + VEC_W;                // 2130
+    localparam int unsigned CTL_W  = 10;
+    localparam int unsigned F_BASE = F_CTL + CTL_W;                // 84
+    localparam int unsigned F_STD  = F_BASE + VEC_W;               // 1108
+    localparam int unsigned STIM_W = F_STD + VEC_W;                // 2132
     localparam int unsigned F_RDAT = 300;   // the overlaid second window
+    // The §5.3.4 copy client's request, as two further overlaid windows (the
+    // same idiom as the Avalon read word above): the slot mux and the read
+    // queue's push are a cone disjoint from address generation.
+    localparam int unsigned F_CADR = 700;
+    localparam int unsigned F_CID  = 1300;
 
     logic [STIM_W-1:0] stim_q;
 
@@ -158,6 +171,15 @@ module synth_probe_lsu_cluster (
     logic                eret_valid_q;
     logic [WARP_W-1:0]   eret_warp_q;
     logic                mem_rd_slot_staged;
+    logic                copy_rd_slot_staged;
+    logic                cache_rd_req_valid_q;
+    logic                copy_resp_valid_q;
+    logic [MEM_ID_W-1:0] copy_resp_id_q;
+    logic [ADDR_W-1:0]   copy_resp_addr_q;
+    logic                copy_fill_beat_valid_q;
+    logic [MEM_ID_W-1:0] copy_fill_beat_id_q;
+    logic [BEAT_IDX_W-1:0] copy_fill_beat_idx_q;
+    logic [AVL_W-1:0]    copy_fill_beat_data_q;
 
     lsu_cluster #(
         .LANES          (LANES),
@@ -192,6 +214,19 @@ module synth_probe_lsu_cluster (
         .s_meta_push_q     (s_meta_push_q),
         .s_meta_data_q     (s_meta_data_q),
         .s_entry_free_q    (stim_q[F_CTL+4]),
+        .copy_rd_req_valid_q   (stim_q[F_CTL+8]),
+        .copy_rd_req_addr_q    (stim_q[F_CADR +: ADDR_W]),
+        .copy_rd_req_id_q      (stim_q[F_CID +: MEM_ID_W]),
+        .copy_rd_slot_staged   (copy_rd_slot_staged),
+        .cache_rd_req_valid_q  (cache_rd_req_valid_q),
+        .copy_resp_valid_q     (copy_resp_valid_q),
+        .copy_resp_id_q        (copy_resp_id_q),
+        .copy_resp_addr_q      (copy_resp_addr_q),
+        .copy_resp_pop         (stim_q[F_CTL+9]),
+        .copy_fill_beat_valid_q(copy_fill_beat_valid_q),
+        .copy_fill_beat_id_q   (copy_fill_beat_id_q),
+        .copy_fill_beat_idx_q  (copy_fill_beat_idx_q),
+        .copy_fill_beat_data_q (copy_fill_beat_data_q),
         .avl_read          (avl_read),
         .avl_write         (avl_write),
         .avl_address       (avl_address),
@@ -225,11 +260,12 @@ module synth_probe_lsu_cluster (
     // Stage 1a: zero-logic capture of the combinational outputs.
     logic [CMD_CAP_W-1:0] cap_cmd_q;
     logic [AVL_W-1:0]     cap_wdata_q;
-    logic [1:0]           cap_bwd_q;
+    logic [2:0]           cap_bwd_q;
 
     // Stage 1b: partial folds over the registered outputs.
     logic [WB_PARTS-1:0] fold_wb_q;
     logic [SB_PARTS-1:0] fold_sb_q;
+    logic [WD_PARTS-1:0] fold_fill_q;
     logic                fold_narrow_q;
 
     // Stage 2: folds over the captures, then one combine flop.
@@ -244,6 +280,7 @@ module synth_probe_lsu_cluster (
             cap_bwd_q     <= '0;
             fold_wb_q     <= '0;
             fold_sb_q     <= '0;
+            fold_fill_q   <= '0;
             fold_narrow_q <= 1'b0;
             fold_wdata_q  <= '0;
             fold_cmd_q    <= 1'b0;
@@ -252,23 +289,31 @@ module synth_probe_lsu_cluster (
             cap_cmd_q   <= {avl_read, avl_write, avl_address, avl_burstcount,
                             avl_byteenable};
             cap_wdata_q <= avl_writedata;
-            cap_bwd_q   <= {st_idle, mem_rd_slot_staged};
+            cap_bwd_q   <= {st_idle, mem_rd_slot_staged, copy_rd_slot_staged};
             for (int unsigned k = 0; k < WB_PARTS; k++) begin
                 fold_wb_q[k] <= ^wbr_data_q[k*PART_W +: PART_W];
             end
             for (int unsigned k = 0; k < SB_PARTS; k++) begin
                 fold_sb_q[k] <= ^s_beat_data_q[k*PART_W +: PART_W];
             end
+            for (int unsigned k = 0; k < WD_PARTS; k++) begin
+                fold_fill_q[k] <= ^copy_fill_beat_data_q[k*PART_W +: PART_W];
+            end
             fold_narrow_q <= ^{busy_q, s_beat_push_q, s_meta_push_q,
                                s_meta_data_q, wbr_valid_q, wbr_warp_q,
                                wbr_dest_q, wbr_mask_q, st_fifo_count_q,
-                               st_l1_stall_q, eret_valid_q, eret_warp_q};
+                               st_l1_stall_q, eret_valid_q, eret_warp_q,
+                               copy_resp_valid_q, copy_resp_id_q,
+                               copy_resp_addr_q, copy_fill_beat_valid_q,
+                               copy_fill_beat_id_q, copy_fill_beat_idx_q,
+                               cache_rd_req_valid_q};
             for (int unsigned k = 0; k < WD_PARTS; k++) begin
                 fold_wdata_q[k] <= ^cap_wdata_q[k*PART_W +: PART_W];
             end
             fold_cmd_q <= ^cap_cmd_q;
-            fold_q     <= (^fold_wb_q) ^ (^fold_sb_q) ^ fold_narrow_q
-                          ^ (^fold_wdata_q) ^ fold_cmd_q ^ (^cap_bwd_q);
+            fold_q     <= (^fold_wb_q) ^ (^fold_sb_q) ^ (^fold_fill_q)
+                          ^ fold_narrow_q ^ (^fold_wdata_q) ^ fold_cmd_q
+                          ^ (^cap_bwd_q);
         end
     end
 

@@ -1979,19 +1979,21 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
     # rather than a directed L1 suite. The DUT is standalone, so the TB stands
     # in for every neighbor: a transport model built from lsu_mem_if's SM face
     # (unconditional read acceptance, four id- and index-tagged beats per line
-    # in issue order, metadata visible one cycle after a read's last beat), a
+    # in issue order, the metadata head standing on the SAME cycle as a read's
+    # last beat -- what lsu_mem_if actually does), a
     # scratchpad write-port stub driving eng_wr_port_busy_q, and the provisional
     # dispatch/completion faces. The reference is the DESCRIPTOR expanded by
     # hand from spec 2.7.2 / 4.6.2 / 5.7 -- covering line reads per row with no
     # reuse, ceil(L/64) conflict-free groups per row, each word placed at the
     # source slot equal to its destination bank with row = (d >> 6) & 0x1FF,
     # out-of-range words dropped -- never the DUT and never the simulator.
-    # Covered, 13 cases: a LINEAR descriptor whose rows start mid-line and
+    # Covered, 14 cases: a LINEAR descriptor whose rows start mid-line and
     # straddle two covering lines (so every group straddles two buffer entries),
     # a row spanning THREE covering lines whose entry walk crosses two slot
     # boundaries, the row-start/front-row-landing overlap cycle (a read-slot
     # gate pins the walker so the window holds one entry when the last response
-    # pops; the first group must be presented two cycles later), a TILE
+    # pops; the first group must be presented three cycles later -- the acquire
+    # path's read-during-write margin plus the two priming reads), a TILE
     # descriptor whose single group spreads over four swizzled tile rows, the
     # clamp-tolerant OOB drop with a partially valid group, FIFO-order
     # completion with warp tags across three descriptors from warps 1, 5 and 6,
@@ -1999,7 +2001,10 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
     # COPY_MAX_INFLIGHT, cache priority on the shared read slot, never
     # truncating a draining SHST, the top-of-unit freeze (no pop, no issue, no
     # presentation, no completion, grant held), the idle-engine inertness
-    # property of spec 5.3.4, and reset. SVA, mutation arms and L2/L3 wait on
+    # property of spec 5.3.4, a SINGLE-COVERING-LINE row starting in its line's
+    # UPPER half (the shape in which the formatter's first entry read names
+    # exactly the entry that line's last beat writes), and reset. SVA, mutation
+    # arms and L2/L3 wait on
     # the settled shape and on a boundary capture at these edges. Both X modes
     # (rule 5).
     rtl_read_filelist(COPY_ENGINE_FILES copy_engine.f)
@@ -2008,6 +2013,7 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
         add_executable(${_tb_copy} tb/copy_engine/tb_copy_engine.cpp)
         target_link_libraries(${_tb_copy} PRIVATE catch_main)
         target_include_directories(${_tb_copy} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/copy_common
             ${CMAKE_CURRENT_SOURCE_DIR}/tb/smem_common)
         verilate(${_tb_copy}
                  SOURCES ${COPY_ENGINE_FILES}
@@ -2016,5 +2022,78 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
                  VERILATOR_ARGS -Wall --assert
                                 --x-assign ${xmode} --x-initial ${xmode})
         add_test(NAME rtl_tb_copy_engine_x${xmode} COMMAND ${_tb_copy})
+    endforeach()
+endif()
+
+# --- Copy path composed (spec 2.7 / 4.6.2 / 5.1-5.3 / 5.3.4 / 5.7):
+# --- copy_mem_smem_cluster --------------------------------------------------
+# Registered as one self-contained appended block (L0 gates + the TB in both X
+# modes) so parallel unit work merges without touching a shared list.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME copy_mem_smem_cluster TOP copy_mem_smem_cluster
+                 FLIST copy_mem_smem_cluster.f)
+    # A shallower copy command queue moves the occupancy widths this node
+    # re-exports for the scheduler's 4.3 gate, so that elaboration path must
+    # stay lint-clean at composed scope too.
+    add_rtl_unit(NAME copy_mem_smem_cluster_shallow TOP copy_mem_smem_cluster
+                 FLIST copy_mem_smem_cluster.f VFLAGS -GCOPY_FIFO_DEPTH=4)
+    add_rtl_unit(NAME synth_probe_copy_mem_smem_cluster
+                 TOP synth_probe_copy_mem_smem_cluster
+                 FLIST synth_probe_copy_mem_smem_cluster.f)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # copy_mem_smem_cluster: the END-TO-END COMPOSED SMOKE for the copy path --
+    # the copy engine, the whole LSU (and the L1 and its transport), and the
+    # scratchpad in one simulation, real units throughout, against the shared
+    # tb/mem_common/ Avalon slave model. This is the first rung at which the
+    # 5.3.4 two-client read slot and the 5.7 engine write grant have real
+    # producers on BOTH sides; every gate below this node drives one of them
+    # from a stub.
+    #
+    # The reference is spec text: tb/copy_common/copy_ref.h restates 2.7.2's
+    # address functions and 4.6.2's covering-line rule, external memory is a
+    # flat byte array the bench holds, and the scratchpad is read back THROUGH
+    # ITS OWN SIMT LOAD PORT -- so a copy word in the wrong bank, the wrong row
+    # or nowhere is a wrong lane value rather than a cycle count. Four disjoint
+    # address regions keep every comparison independent of an ordering 5.4
+    # declines to guarantee.
+    #
+    # Covered: LINEAR and TILE end to end including a mid-line source offset,
+    # a three-covering-line row and an OOB-clamped tail; copy traffic
+    # CONCURRENT with sixteen cold SIMT load misses plus four SAME-LINE chaining
+    # pairs on the shared read slot (the chained allocate is what makes the
+    # yield term's merge factor live);
+    # copy writes concurrent with a queued SHST stream (the engine takes the
+    # port, never truncates a drain, and the blocked stores complete after the
+    # release); a seed-swept randomized soak mixing both descriptor modes with
+    # SIMT loads/stores and SHSTs under a STORMING bus; and reset mid-traffic.
+    # Five handshake invariants run on EVERY cycle of every scenario: the
+    # cache's request flop equalling last cycle's yield term (the drift guard on
+    # l1_cluster's re-derivation of l1_mshr's staging expression), no
+    # double-claim on the read slot, id-range disjointness on the response
+    # pops, records only under the committed grant, and acquire only against an
+    # idle write port.
+    #
+    # The soak's seed is overridable via COPY_CLUSTER_SWEEP_SEED (the
+    # tb/l1_cluster/ precedent) so one shipped stream becomes a family. SVA,
+    # mutation arms and the L2/L3 collateral wait on the settled shape. Both X
+    # modes (rule 5).
+    rtl_read_filelist(COPY_CLUSTER_FILES copy_mem_smem_cluster.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_cc tb_rtl_copy_mem_smem_cluster_x${xmode})
+        add_executable(${_tb_cc}
+                       tb/copy_mem_smem_cluster/tb_copy_mem_smem_cluster.cpp)
+        target_link_libraries(${_tb_cc} PRIVATE catch_main)
+        target_include_directories(${_tb_cc} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/copy_common
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common)
+        verilate(${_tb_cc}
+                 SOURCES ${COPY_CLUSTER_FILES}
+                 TOP_MODULE copy_mem_smem_cluster
+                 PREFIX Vcopy_mem_smem_cluster
+                 VERILATOR_ARGS -Wall
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_copy_mem_smem_cluster_x${xmode} COMMAND ${_tb_cc})
     endforeach()
 endif()

@@ -27,7 +27,7 @@
 //      cache's extraction port into the gather RAM's byte enables.
 //
 // ---------------------------------------------------------------------
-// THE FIVE FACES THAT CROSS THIS BOUNDARY
+// THE SIX FACES THAT CROSS THIS BOUNDARY
 //
 //   - DISPATCH / OPERAND COLLECT in (`op_*_q`, `busy_q` out). PROVISIONAL:
 //     that boundary does not exist in RTL, so this is `lsu_agen`'s port group
@@ -37,6 +37,11 @@
 //   - SHARED-MEMORY PUSH out (`s_*`). §2.4 routes SHLD/SHST off the same AGU
 //     into the scratchpad's own queue (§5.7); the SMEM cluster is not part of
 //     this node, so the face is exported and terminated by its consumer.
+//   - THE COPY-CLIENT FACE (§5.3.4), `l1_cluster`'s verbatim: the second read
+//     client of the transport the L1 owns — request in, staged-claim yield
+//     wire out, response-metadata head and pop, and the broadcast fill beats.
+//     Wires only here; the arbitration and its contracts live one level down
+//     (`l1_cluster`'s THE SECOND TRANSPORT CLIENT), where the transport is.
 //   - AVALON-MM (§5.6.1), `l1_cluster`'s verbatim.
 //   - WRITEBACK REQUEST out (`wbr_*_q`, `wbr_accept` in). PROVISIONAL in the
 //     same sense: §4.7's writeback arbiter does not exist in RTL, so this is
@@ -229,6 +234,36 @@ module lsu_cluster #(
     input  logic                             s_entry_free_q,
 
     // -----------------------------------------------------------------
+    // Copy-engine client face (§5.3.4, `l1_cluster`'s face verbatim)
+    // -----------------------------------------------------------------
+    // Passed straight through: the transport, the priority mux and the pop OR
+    // are all inside `l1_cluster`, and every contract on this face is stated
+    // there. REGISTERED forward request in, COMBINATIONAL backward yield wire
+    // out, show-ahead response head out with its COMBINATIONAL backward pop,
+    // and the broadcast fill-beat channel out.
+    input  logic                             copy_rd_req_valid_q,
+    input  logic [lsu_pkg::ADDR_W-1:0]       copy_rd_req_addr_q,
+    input  logic [lsu_pkg::MEM_ID_W-1:0]     copy_rd_req_id_q,
+    output logic                             copy_rd_slot_staged,
+    // The cache's own claim on the slot (the un-muxed arm). No consumer in the
+    // design: it is what pins the yield term to `l1_mshr`'s staging expression
+    // (`l1_cluster`'s THE SECOND TRANSPORT CLIENT).
+    output logic                             cache_rd_req_valid_q,
+
+    // `copy_resp_addr_q` has NO CONSUMER TODAY -- the copy client routes a
+    // response by its id alone -- and is carried for the settle-time replay and
+    // SVA collateral at this face.
+    output logic                             copy_resp_valid_q,
+    output logic [lsu_pkg::MEM_ID_W-1:0]     copy_resp_id_q,
+    output logic [lsu_pkg::ADDR_W-1:0]       copy_resp_addr_q,
+    input  logic                             copy_resp_pop,
+
+    output logic                             copy_fill_beat_valid_q,
+    output logic [lsu_pkg::MEM_ID_W-1:0]     copy_fill_beat_id_q,
+    output logic [$clog2(lsu_pkg::LINE_BEATS)-1:0] copy_fill_beat_idx_q,
+    output logic [lsu_pkg::AVL_DATA_W-1:0]   copy_fill_beat_data_q,
+
+    // -----------------------------------------------------------------
     // Avalon-MM master (§5.6.1, `l1_cluster`'s face verbatim)
     // -----------------------------------------------------------------
     output logic                             avl_read,
@@ -288,8 +323,9 @@ module lsu_cluster #(
     output logic [WARP_W-1:0]                eret_warp_q,
 
     // COMBINATIONAL backward from the transport, exported through the cache:
-    // the shared read slot carries a claim this cycle (§5.3.4's peek), for the
-    // copy engine's yield decision. Unexercised until it exists.
+    // the shared read slot carries a claim this cycle, from either client
+    // (§5.3.4's peek). An observability pin — the copy client yields off
+    // `copy_rd_slot_staged` above.
     output logic                             mem_rd_slot_staged
 );
 
@@ -559,6 +595,21 @@ module lsu_cluster #(
         .wbb_ph_oh_q       (l1_wbb_ph_oh_q),
         .wbb_last_q        (l1_wbb_last_q),
         .wbb_tag_q         (l1_wbb_tag_q),
+        // The copy client's face is wires from this node's boundary to the
+        // cache's; the arbitration is inside `l1_cluster`.
+        .copy_rd_req_valid_q   (copy_rd_req_valid_q),
+        .copy_rd_req_addr_q    (copy_rd_req_addr_q),
+        .copy_rd_req_id_q      (copy_rd_req_id_q),
+        .copy_rd_slot_staged   (copy_rd_slot_staged),
+        .cache_rd_req_valid_q  (cache_rd_req_valid_q),
+        .copy_resp_valid_q     (copy_resp_valid_q),
+        .copy_resp_id_q        (copy_resp_id_q),
+        .copy_resp_addr_q      (copy_resp_addr_q),
+        .copy_resp_pop         (copy_resp_pop),
+        .copy_fill_beat_valid_q(copy_fill_beat_valid_q),
+        .copy_fill_beat_id_q   (copy_fill_beat_id_q),
+        .copy_fill_beat_idx_q  (copy_fill_beat_idx_q),
+        .copy_fill_beat_data_q (copy_fill_beat_data_q),
         .avl_read          (avl_read),
         .avl_write         (avl_write),
         .avl_address       (avl_address),

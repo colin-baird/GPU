@@ -15,6 +15,14 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### RTL copy-engine composition (`copy_mem_smem_cluster`, the l1_cluster/lsu_cluster copy-client face): L0 + smoke, exploration window OPEN — P31 unsubmitted (SYNTH-PENDING), P23/P27 re-fits owed at the widened faces
+- **Date:** 2026-08-12
+- **Commit:** (this change)
+- **What changed:** `l1_cluster` grew the copy-client face (combinational strict-cache-priority mux on the transport's read slot — the yield is the cache's own staging term, so the RTL peek carries the sim's pre-flop information; response-metadata fan-out with ORed id-range-disjoint pops; fill-beat broadcast), `lsu_cluster` passes it through, and `copy_mem_smem_cluster` composes `copy_engine` + `lsu_cluster` + `smem_unit` (`ENG_WRITE_CLIENT = 1`) — the scratchpad engine-write edge's first real driver. End-to-end flat-memory smoke (`tb/copy_mem_smem_cluster/`, 5 scenarios, both X modes, seed-swept STORM soak) against the shared host-side §2.7.2 reference `tb/copy_common/copy_ref.h`. The composed gate caught one real copy_engine data-corruption bug pre-commit (same-cycle metadata/last-beat RDW — see the Test-Yield Log); fixed, divergence C7 registered.
+- **Why untested:** **the settle-first window is open** — verification is L0 + the smoke suites; the composed node's settle collateral (SVA at the two closed edges, L2 replay at cluster edges from the copy capture, L3 lockstep) is owed with the unit's at window close.
+- **SYNTH-PENDING:** P31 (`synth_probe_copy_mem_smem_cluster`) created, unsubmitted — `m10k == 137` (20 copy + 85 lsu + 32 smem) as a sum-of-children equality with P30's unfit 20 stated as a prerequisite; timing informational per cluster policy. P23/P27 probe wrappers updated for the widened faces (file lists unchanged) — re-fits owed to confirm resources pinned unchanged.
+- **Test priority:** high at window close (the composed smoke is currently the only gate on the two closed edges).
+
 ### RTL `copy_engine` (the global→SMEM copy engine): L0 + smoke, exploration window OPEN — P30 fit unsubmitted (SYNTH-PENDING)
 - **Date:** 2026-08-12
 - **Commit:** (this change)

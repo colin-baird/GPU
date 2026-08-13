@@ -67,22 +67,33 @@
 //   contract. `prim_ram_sdp` at OUTPUT_REG = 0 is a 1-cycle read and the
 //   formatter's pipeline accounts for it.
 //
-// NO CROSS-PORT READ-DURING-WRITE, BY CONSTRUCTION — AND THE NEIGHBOUR CONTRACT
-// IT RESTS ON. A slot is group-read only after the whole front ROW has landed,
-// and a slot is not freed for reallocation until that row's last group is
-// presented, so no cycle both writes and reads one entry. The formatter's
-// read-ahead is additionally CLAMPED to the front row's own half-lines, so it
-// cannot wander into a slot a later row is filling.
+// NO CROSS-PORT READ-DURING-WRITE, BY CONSTRUCTION — AND THE ONE CYCLE THAT
+// BUYS IT. A slot is group-read only after the whole front ROW has landed, and
+// a slot is not freed for reallocation until that row's last group is
+// presented, so no LATER row can be filling an entry the formatter is walking.
+// The formatter's read-ahead is additionally CLAMPED to the front row's own
+// half-lines, so it cannot wander into a slot a later row is filling.
 //
-// "Has landed" is decided by the RESPONSE METADATA POP, and that is only safe
-// because of an ordering `lsu_mem_if` guarantees rather than anything visible
-// here: the transport pushes a read's metadata on that read's LAST BEAT, so the
-// beat wrote this file at edge T and `mem_resp_valid_q` first presents the head
-// during T+1 (its metadata queue is a show-ahead `fifo_reg`). The engine
-// therefore never marks a line landed before its bytes are in the RAM, with one
-// full cycle of margin. A transport that pushed metadata EARLY — on the read's
-// acceptance, say — would break this file silently, so the ordering is an SVA
-// obligation on that boundary at settle, not a comment.
+// THAT LEAVES EXACTLY ONE COLLISION, AND IT IS WITH THE ROW'S OWN LAST BEAT.
+// "Has landed" is decided by the RESPONSE METADATA POP, and `lsu_mem_if`
+// presents the metadata head and the read's LAST BEAT ON THE SAME CYCLE: the
+// transport pushes metadata into its show-ahead `fifo_reg` on the cycle the
+// wrapper presents the last beat, and forwards the beat to clients through one
+// register on the same edge, so both stand at T+1. A formatter that primed off
+// the pop would therefore issue its first entry read on the very cycle the last
+// beat is being captured, and if that read names the entry the beat writes —
+// which happens exactly when the row is covered by ONE line and starts in that
+// line's UPPER half — `prim_ram_sdp`'s same-address read-during-write returns
+// the PRE-WRITE entry and half the row is silently zero.
+//
+// So the formatter primes off the COMMITTED `row_ready`, one cycle behind the
+// pop: the beat's write commits at the edge that makes `row_ready` true, and
+// the first read is issued the cycle after that. The margin is one cycle and it
+// is bought deliberately (divergence D6). The neighbour contract this now rests
+// on is only "metadata is never pushed BEFORE the read's last beat" — a
+// transport that pushed on acceptance, say, would still break this file
+// silently, so that ordering remains an SVA obligation on that boundary at
+// settle rather than a comment.
 //
 // ---------------------------------------------------------------------
 // THE SOURCE EXTRACTION — ONE LOOKAHEAD ENTRY AND A WORD ROTATE
@@ -96,10 +107,24 @@
 // the word index. Consecutive groups need consecutive entries, so the steady
 // state is one entry read and one group presentation per cycle.
 //
-// ROW ENTRY. A row costs TWO priming reads before its first group can be
-// presented. They are free on a cold acquire — the grant itself costs a cycle
-// and the priming overlaps it — but a row that follows a ready row inside one
-// grant window pays them as a two-cycle BUBBLE (see DIVERGENCES, D3).
+// ROW ENTRY, AND THE WHOLE OF THE ROW-TO-ROW CONTRACT. The formatter loads on
+// the first cycle it is IDLE and the front row is COMMITTED-ready. `fmt_active`
+// clears the cycle after a row's last group is presented, and `row_ready`
+// commits the cycle after the pop that completed a row, so the load is never
+// earlier than one cycle after EITHER event. Two priming entry reads follow.
+// That yields exactly two cases, and only one of them pays for the margin:
+//
+//   BACK-TO-BACK READY ROWS INSIDE ONE GRANT WINDOW — the next row has already
+//   landed when the current one's last group is presented at Q. Load at Q+1,
+//   first group at Q+3: a TWO-CYCLE BUBBLE (divergence D3), and the
+//   read-during-write margin costs NOTHING here, because `fmt_active` held the
+//   load to Q+1 regardless.
+//
+//   COLD ACQUIRE, AND ANY ROW THAT BECOMES READY AFTER THE PREVIOUS ONE RETIRED
+//   — the grant has been released, and the pop that completes the row is at P.
+//   Load at P+1, first group at P+3, where it stood at P+2 before the margin:
+//   ONE CYCLE, which is the whole of divergence D6's cost. The grant's own
+//   acquire latency (acquire at P+1, owned at P+2) hides inside the priming.
 //
 // ---------------------------------------------------------------------
 // THE WRITE FORM (spec §5.7, the ENG_WRITE_CLIENT edge)
@@ -167,11 +192,13 @@
 //       COPY_MAX_INFLIGHT RESIDENT lines, which is the physically necessary
 //       reading of "each outstanding read holds one line buffer" (spec
 //       §4.6.2) once the buffers hold real bytes.
-//   D3  A row that follows a ready row inside one grant window costs TWO
-//       BUBBLE CYCLES for the formatter's entry priming; the sim writes
-//       back-to-back ready rows with no gap. The remedy, if a workload ever
-//       needs it, is to start the next row's priming on the current row's last
-//       presentation (the read port is already idle there).
+//   D3  A row that follows an ALREADY-READY row inside one grant window costs
+//       TWO BUBBLE CYCLES for the formatter's entry priming (last group at Q,
+//       next row's first group at Q+3); the sim writes back-to-back ready rows
+//       with no gap. UNCHANGED by D6 — see ROW ENTRY for why the margin is free
+//       on this path. The remedy, if a workload ever needs it, is to start the
+//       next row's priming on the current row's last presentation (the read
+//       port is already idle there).
 //   D4  The presented records reach the bank ports WNET_LAT = 2 cycles later
 //       (the write network's pipeline). The engine self-serializes by grant so
 //       nothing here tracks the landing, and BOTH outward-facing "it is done"
@@ -183,6 +210,18 @@
 //       predicate is the sharper half of it, since end-of-kernel reads it.
 //   D5  The row window is BOUNDED at COPY_MAX_INFLIGHT + 1 entries and the
 //       walker stalls when it is full; the sim's row deque is unbounded.
+//   D6  ON THE ACQUIRE PATH ONLY, a row's first group stands one cycle later
+//       than it otherwise would: the formatter primes off the COMMITTED
+//       `row_ready` rather than the pop that makes it true, which is the
+//       read-during-write margin the line-buffer file needs (see STORAGE), so
+//       the pop at P presents at P+3 instead of P+2 and the first owned cycle
+//       goes to priming. It costs NOTHING between back-to-back ready rows
+//       inside one grant window (D3's two-cycle bubble is unchanged), because
+//       the formatter could not have loaded any earlier there. The sim's line
+//       buffers carry no data, so it has no counterpart to charge; the path is
+//       DRAM-bound in practice. The remedy, if a workload ever needs it, is a
+//       lane-wise write-to-read bypass on the buffer file, not a shorter
+//       margin.
 //
 // Package references are fully qualified in the port list and aliased via
 // localparam in the body — no import statement survives the yosys default
@@ -700,24 +739,7 @@ module copy_engine #(
                               || (iw_unissued_q == '0);
     assign row_ready = (rw_cnt_q != '0) && (front_out == '0) && front_all_issued;
 
-    // The same predicate on this cycle's NEXT state. The formatter's entry
-    // priming starts here — one cycle before the grant is requested off the
-    // committed predicate — so the two priming cycles are spent inside the
-    // acquire latency and the first group is presented on the first owned
-    // cycle, which is the sim's cadence exactly.
-    logic            front_inc;
-    logic            front_dec;
-    logic [LN_W-1:0] front_out_base;
-    logic [LN_W-1:0] front_out_next;
     logic [LN_W-1:0] iw_unissued_next;
-    logic            row_ready_next;
-
-    assign front_inc = line_issue && (issue_row_idx == rw_head_q);
-    assign front_dec = resp_fire && (resp_row_idx == rw_head_q);
-    assign front_out_base = (rw_push && (rw_tail_q == rw_head_q)) ? '0 : front_out;
-    assign front_out_next = front_out_base
-                          + (front_inc ? {{(LN_W-1){1'b0}}, 1'b1} : '0)
-                          - (front_dec ? {{(LN_W-1){1'b0}}, 1'b1} : '0);
 
     always_comb begin
         iw_unissued_next = iw_unissued_q;
@@ -726,23 +748,6 @@ module copy_engine #(
                                          : (iw_unissued_q - {{(LN_W-1){1'b0}}, 1'b1});
         end
     end
-
-    // The window count this cycle's push leaves behind. A POP cannot coincide
-    // with the only consumer of this signal: `fmt_load` requires
-    // `!fmt_active_q`, and a pop requires a presentation, which requires the
-    // formatter to be active — so `+ rw_push` is the whole next state here.
-    logic [RW_CNT_W-1:0] rw_cnt_after_push;
-    assign rw_cnt_after_push = rw_cnt_q
-                             + (rw_push ? {{(RW_CNT_W-1){1'b0}}, 1'b1} : '0);
-
-    // `iw_unissued_next` describes the NEWEST row, which is the front row only
-    // while the window holds one entry — and a push this cycle makes it stop
-    // being the front. Testing the count AFTER the push is what keeps a row
-    // start from masking a front row that is ready in the same cycle.
-    assign row_ready_next = (rw_cnt_q != '0) && (front_out_next == '0)
-                            && ((rw_cnt_after_push
-                                 > {{(RW_CNT_W-1){1'b0}}, 1'b1})
-                                || (iw_unissued_next == '0));
 
     // =====================================================================
     // The formatter — entry prefetch, word rotate, record build
@@ -756,8 +761,13 @@ module copy_engine #(
     logic [WORDS_W-1:0]      fmt_words_q;   // source words left in the row
     logic [BANKS*WORD_W-1:0] hold_q;        // the lookahead's held entry
 
+    // The priming loads off the COMMITTED readiness, not off this cycle's next
+    // state: the pop that makes a row ready shares its cycle with the last
+    // beat's capture, and a read issued then can name the entry that beat is
+    // writing. One cycle behind the pop, the write has committed. See STORAGE's
+    // read-during-write argument and divergence D6.
     logic fmt_load;
-    assign fmt_load = !fmt_active_q && row_ready_next && !stall;
+    assign fmt_load = !fmt_active_q && row_ready && !stall;
 
     // Load values, read straight off the front-row walker.
     logic [ENT_AW-1:0]   fmt_addr0;

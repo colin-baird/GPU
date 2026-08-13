@@ -279,6 +279,18 @@ public:
         };
 
         idle_inputs();
+        // The §5.3.4 copy client is absent from this suite, and an ABSENT
+        // second client must be indistinguishable from no second client at all
+        // (`copy_engine`'s idle-inertness property): the request face is tied
+        // off and the response pop is never asserted, so the cache owns the
+        // whole transport exactly as it did before the face existed. The
+        // address and id carry values no cache request uses, so a mux that
+        // selected the wrong arm would produce traffic this suite's reference
+        // cannot match rather than traffic it silently accepts.
+        dut.copy_rd_req_valid_q = 0;
+        dut.copy_rd_req_addr_q = 0xDEAD'0000u;
+        dut.copy_rd_req_id_q = 0xF;
+        dut.copy_resp_pop = 0;
         slave.quiesce_inputs();
         dut.rst_n = 0;
         dut.clk = 0;

@@ -7,26 +7,13 @@
 // written from the SPEC. SVA, mutation arms and L2/L3 are authored once the
 // microarchitecture settles.
 //
-// THE REFERENCE IS THE DESCRIPTOR, EXPANDED BY HAND. Three independent
-// restatements of spec text, none of them read off the DUT and none of them
-// calling into the simulator:
+// THE REFERENCE IS THE DESCRIPTOR, EXPANDED BY HAND, in `tb/copy_common/`:
+// covering line reads (spec §4.6.2), destination addresses and write groups
+// (§2.7.2 + §5.7), all restated from spec text and shared with the composed
+// suite so the two cannot drift. Its third element is local to this suite:
 //
-//   1. COVERING LINE READS (spec §4.6.2). Row r reads the aligned lines
-//      covering [G + r*S, G + r*S + L): line0 = (G + r*S) / 128 and
-//      ceil(((G + r*S) mod 128 + L) / 128) of them, rows in order, lines
-//      within a row in order, with NO reuse across rows — a descriptor whose
-//      consecutive rows share a source line re-fetches it, which is a spec-
-//      pinned property and therefore part of the expectation.
-//   2. WRITE GROUPS (spec §2.7.2 + §5.7). Row r is written as ceil(L/64)
-//      conflict-free bank-row groups; group g carries the row's source words
-//      [16g, 16g+16). Word j of row r goes to destination byte
-//      D + r*L + 4j (LINEAR) or the §2.7.2 TILE closed form restated below,
-//      and is DROPPED when that lands outside the scratchpad. The presented
-//      record for a kept word sits at SOURCE SLOT = its destination bank, and
-//      carries row = (d >> 6) & 0x1FF and the source word — the client write
-//      form, with the butterfly at identity.
-//   3. COMPLETION (spec §4.6.2). One pulse per descriptor, at most one per
-//      cycle, strictly in FIFO ARRIVAL ORDER, carrying the issuing warp.
+//   COMPLETION (spec §4.6.2). One pulse per descriptor, at most one per cycle,
+//   strictly in FIFO ARRIVAL ORDER, carrying the issuing warp.
 //
 // WHAT IS AND IS NOT PINNED TO A CYCLE. The unit is mid-window and its
 // internal cadence is expected to move (its header's divergences D2/D3
@@ -39,6 +26,7 @@
 #include "Vcopy_engine.h"
 #include "verilated.h"
 
+#include "copy_ref.h"
 #include "smem_tb_common.h"
 
 #include <algorithm>
@@ -51,27 +39,24 @@
 
 namespace {
 
-// Geometry, restated from the shipped defaults rather than read from the DUT:
-// lsu_pkg (NUM_MSHRS 4, COPY_MAX_INFLIGHT 8, LINE_BYTES 128, LINE_BEATS 4,
-// AVL_DATA_W 256) and smem_pkg (BANKS 16, WREC_W 42, OOB_BYTES 32768).
-constexpr uint32_t kNumMshrs = 4;
-constexpr uint32_t kSlots = 8;
-constexpr uint32_t kLineBytes = 128;
-constexpr uint32_t kLineWords = kLineBytes / 4;
-constexpr uint32_t kBeats = 4;
-constexpr uint32_t kBeatWords = 8;
-constexpr uint32_t kBanks = 16;
-// The write-network record, in the packing smem_pkg declares — restated with
-// the same names tb/butterfly_net/ and tb/smem_unit/ use.
-constexpr int kRecW = 42;                  // {valid, row[8:0], data[31:0]}
-constexpr int kRecRowLsb = 32;
-constexpr int kRecRowW = 9;                // smem_pkg::BANK_ROW_W
-constexpr int kRecValidBit = 41;
-constexpr uint32_t kRecRowMask = (1u << kRecRowW) - 1u;
-constexpr uint32_t kOobBytes = 32768;
-constexpr uint32_t kFifoDepth = 16;
+// Geometry and the descriptor's spec expansion both live in tb/copy_common/,
+// shared with the composed suite.
+using copy_ref::Desc;
+using copy_ref::GroupRec;
+using copy_ref::kBanks;
+using copy_ref::kBeats;
+using copy_ref::kBeatWords;
+using copy_ref::kLineBytes;
+using copy_ref::kLineWords;
+using copy_ref::kNumMshrs;
+using copy_ref::kRecRowLsb;
+using copy_ref::kRecRowMask;
+using copy_ref::kRecRowW;
+using copy_ref::kRecValidBit;
+using copy_ref::kRecW;
+using copy_ref::kSlots;
 
-using GroupRec = std::array<uint64_t, kBanks>;
+constexpr uint32_t kFifoDepth = 16;
 
 // The tree's `INFO` + `REQUIRE` check shape (`tb/lsu_cluster/`'s): the message
 // is attached to the assertion rather than raised by a `FAIL` the following
@@ -102,83 +87,15 @@ uint32_t src_word(uint32_t word_addr) {
 }
 
 // ---------------------------------------------------------------------------
-// The descriptor, and the spec's expansion of it
+// The spec's expansion of the descriptor, bound to this suite's memory image
 // ---------------------------------------------------------------------------
-struct Desc {
-    uint32_t warp = 0;
-    uint32_t g = 0;     // global source base
-    uint32_t d = 0;     // scratchpad destination base
-    uint32_t s = 0;     // global row stride
-    uint32_t l = 0;     // row bytes
-    uint32_t r = 0;     // rows
-    uint32_t mode = 0;  // 0 LINEAR, 1 TILE
-};
+using copy_ref::expected_lines;
 
-// Spec §2.7.2's TILE closed form, restated: the plain row-major GROUPED
-// address followed by the §2.2 self-keyed intra-tile XOR row swizzle.
-uint32_t tile_dest(uint32_t base, uint32_t row_bytes, uint32_t row,
-                   uint32_t col) {
-    const uint32_t d = base + (row >> 4) * (row_bytes / 16u) * 256u +
-                       (col >> 4) * 256u + ((row & 15u) << 4) + (col & 15u);
-    return d ^ ((d >> 4) & 0x70u);
-}
-
-uint32_t dest_byte(const Desc& dd, uint32_t row, uint32_t col) {
-    if (dd.mode == 0) {
-        return dd.d + row * dd.l + col;
-    }
-    return tile_dest(dd.d, dd.l, row, col);
-}
-
-// Spec §4.6.2's covering aligned line reads, rows in order, no reuse.
-std::vector<uint32_t> expected_lines(const Desc& dd) {
-    std::vector<uint32_t> lines;
-    for (uint32_t row = 0; row < dd.r; row++) {
-        const uint32_t row_src = dd.g + row * dd.s;
-        const uint32_t off = row_src % kLineBytes;
-        const uint32_t n = (off + dd.l + kLineBytes - 1u) / kLineBytes;
-        for (uint32_t i = 0; i < n; i++) {
-            lines.push_back((row_src / kLineBytes) + i);
-        }
-    }
-    return lines;
-}
-
-// Spec §5.7 + §2.7.2: the presented client records, group by group, row by
-// row. A record is {valid, row[8:0], data[31:0]} at the source slot equal to
-// its destination bank; a word whose destination leaves the scratchpad is
-// dropped (valid cleared, row and data zero).
 std::vector<GroupRec> expected_groups(const Desc& dd) {
-    std::vector<GroupRec> out;
-    const uint32_t words = dd.l / 4u;
-    const uint32_t ngroups = (words + kBanks - 1u) / kBanks;
-    for (uint32_t row = 0; row < dd.r; row++) {
-        const uint32_t row_src_word = (dd.g + row * dd.s) / 4u;
-        for (uint32_t g = 0; g < ngroups; g++) {
-            GroupRec rec{};
-            rec.fill(0);
-            for (uint32_t k = 0; k < kBanks; k++) {
-                const uint32_t j = g * kBanks + k;
-                if (j >= words) continue;
-                const uint32_t db = dest_byte(dd, row, j * 4u);
-                if (db >= kOobBytes) continue;
-                const uint32_t pos = (db >> 2) & (kBanks - 1u);
-                const uint64_t bank_row = (db >> 6) & kRecRowMask;
-                const uint64_t data = src_word(row_src_word + j);
-                // A group's destination banks are DISTINCT by descriptor
-                // legality (spec §2.7.2), which is the whole reason the DUT may
-                // OR its records onto one position bus. If the reference ever
-                // overwrote here, both sides would agree by coincidence and the
-                // group check would be vacuous.
-                CE_CHECK(rec[pos] == 0,
-                         "reference: row " + dec(row) + " group " + dec(g) +
-                             " puts two words on bank " + dec(pos));
-                rec[pos] = (1ull << kRecValidBit) |
-                           (bank_row << kRecRowLsb) | data;
-            }
-            out.push_back(rec);
-        }
-    }
+    std::string err;
+    const std::vector<GroupRec> out = copy_ref::expected_groups(dd, src_word,
+                                                                &err);
+    CE_CHECK(err.empty(), err);
     return out;
 }
 
@@ -197,8 +114,17 @@ std::string show_rec(uint64_t r) {
 // The transport model is `lsu_mem_if`'s SM face restated: read acceptance is
 // unconditional, a line returns as LINE_BEATS id- and index-tagged beats in
 // ascending order under one id, returns are in ISSUE ORDER, and the response
-// metadata becomes visible one cycle after a read's LAST beat (the
-// show-ahead head the two clients share).
+// metadata head stands ON THE SAME CYCLE as the read's LAST BEAT.
+//
+// THAT LAST CLAUSE IS EXACT AND LOAD-BEARING, and modelling it a cycle late is
+// how a model hides a read-during-write bug in the unit it is checking.
+// `lsu_mem_if` pushes metadata into its show-ahead `fifo_reg` on the cycle the
+// bus wrapper presents a read's last beat, and forwards that beat to clients
+// through one register on the same edge — so the head and the beat stand
+// TOGETHER, and a client that primes a buffer read off the pop is reading the
+// entry that beat is writing. There is no margin at this boundary; the margin
+// is the engine's, and it is the reason its formatter primes off the committed
+// readiness (`copy_engine`'s STORAGE section, divergence D6).
 // ---------------------------------------------------------------------------
 class Eng {
 public:
@@ -290,7 +216,8 @@ public:
                 Beat{id, k, line};
         }
         const int64_t last = start + static_cast<int64_t>(kBeats - 1) * beat_gap;
-        meta_sched[last + 1].push_back(id);
+        // Same cycle as the last beat — see the class header.
+        meta_sched[last].push_back(id);
         next_beat_cycle = last + beat_gap + read_gap;
     }
 
@@ -539,6 +466,16 @@ const Desc kLinearSmall{/*warp*/ 1,   /*g*/ 0x2000u, /*d*/ 0x800u,
                         /*s*/ 128u,   /*l*/ 64u,     /*r*/ 2u,
                         /*mode*/ 0u};
 
+// LINEAR, ONE covering line per row, starting in that line's UPPER half: the
+// row's first buffer entry IS the entry the line's LAST beat writes, so the
+// formatter's first entry read and that beat's capture are one cycle apart and
+// no more. A formatter that primed off the response pop instead of the
+// committed readiness would read the entry PRE-WRITE and the row's upper eight
+// words would land as zeros.
+const Desc kLinearHighHalf{/*warp*/ 6,   /*g*/ 0x105Cu, /*d*/ 0xC00u,
+                           /*s*/ 128u,   /*l*/ 32u,     /*r*/ 3u,
+                           /*mode*/ 0u};
+
 // LINEAR straddling the top of the scratchpad: the row's first 24 words land,
 // the last 8 do not, so the second group is presented with a PARTIAL valid set
 // and the dropped records must be all-zero (spec §5.7's clamp-tolerant drop —
@@ -611,19 +548,26 @@ TEST_CASE("CopyEngine: a row start does not mask a front row landing the same "
 
     // On `last_meta` two things land together: the front row's LAST response is
     // popped, and the walker starts row 1 (the one cycle on which the window
-    // holds a single entry and a push arrives). The front row is ready, so the
-    // formatter must prime from that cycle and present its first group two
-    // cycles later -- the two entry reads, spent inside the grant's own acquire
-    // latency. A readiness predicate that consulted the NEWEST row's unissued
-    // count here would see row 1's two unissued lines and defer both by a cycle.
+    // holds a single entry and a push arrives). The row start must not mask the
+    // readiness: a predicate that consulted the NEWEST row's unissued count on
+    // the COMMITTED state would see row 1's two unissued lines, and the row
+    // would never become ready at all.
+    //
+    // The first group then stands three cycles later: one for the
+    // read-during-write margin (the formatter primes off the COMMITTED
+    // readiness, so its first entry read is issued the cycle AFTER the pop that
+    // shares its cycle with the last beat's capture -- divergence D6), then the
+    // two priming entry reads, of which the grant's own acquire latency covers
+    // one.
     e.run_until([&] { return !e.presents.empty(); }, 200, "the first group");
     CE_CHECK(e.issues.size() == 4,
              "the overlap cycle must produce exactly one further line read, got "
              + dec(static_cast<int64_t>(e.issues.size())) + " reads in total");
-    CE_CHECK(e.present_cycles[0] == last_meta + 2,
+    CE_CHECK(e.present_cycles[0] == last_meta + 3,
              "first group presented on cycle " + dec(e.present_cycles[0]) +
-                 ", want " + dec(last_meta + 2) + " (the response/row-start "
-                 "overlap cycle plus the formatter's two priming reads)");
+                 ", want " + dec(last_meta + 3) + " (the response/row-start "
+                 "overlap cycle, the read-during-write margin, and the "
+                 "formatter's two priming reads)");
 
     // And the descriptor still completes with the identical record stream.
     e.slot_gate = false;
@@ -926,4 +870,21 @@ TEST_CASE("CopyEngine: reset returns the unit to its idle state",
     e.run_until([&] { return e.comps.size() == 1; }, 400, "the fresh descriptor");
     check_lines(e, expected_lines(fresh));
     check_groups(e, expected_groups(fresh));
+}
+
+TEST_CASE("CopyEngine: a single-line row in a line's upper half reads its "
+          "buffer after the last beat, not with it", "[rtl][copy_engine]") {
+    Eng e;
+    const Desc dd = kLinearHighHalf;
+    const auto want_lines = expected_lines(dd);
+    const auto want_groups = expected_groups(dd);
+
+    CE_CHECK(want_lines.size() == dd.r,
+             "the scenario must cost exactly one covering line per row");
+
+    push_desc(e, dd);
+    e.run_until([&] { return e.comps.size() == 1; }, 600, "the descriptor");
+
+    check_lines(e, want_lines);
+    check_groups(e, want_groups);
 }

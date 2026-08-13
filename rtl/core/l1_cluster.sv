@@ -1,18 +1,22 @@
 // l1_cluster — the L1 data cache as one hierarchy node: the controller
 // (`lsu_l1`) wired to its six sibling units and, through `lsu_mem_cluster`, to
 // the Cyclone V f2h_sdram port. Everything spec §5.3 calls "the L1" is inside
-// this boundary, and what crosses it is exactly three faces:
+// this boundary, and what crosses it is exactly four faces:
 //
 //   - the COALESCER face (§5.3.3): one registered command slot in, a
 //     combinational-backward `cmd_stall`, a registered attempt outcome out,
 //     and the gather-buffer writeback the extraction produces;
+//   - the COPY-CLIENT face (§5.3.4): the second read client of the transport
+//     the L1 owns — see THE SECOND TRANSPORT CLIENT below;
 //   - the AVALON-MM face (§5.6.1), `lsu_mem_cluster`'s verbatim;
 //   - the STATUS face (§5.6.1's kernel-completion condition, cache side).
 //
-// THE NODE CONTAINS NO LOGIC — it is wires only, in the `lsu_mem_cluster` /
-// `tensor_core_cluster` tradition. Every arbitration, schedule and gate lives
-// in `lsu_l1`; every structure lives in a leaf. Its reasons to exist are the
-// two those nodes have:
+// THE NODE CONTAINS NO LOGIC BEYOND THE §5.3.4 TWO-CLIENT ARBITRATION — one
+// 2:1 select on the transport's read-request slot, one OR on the response pop,
+// and one AND that publishes the cache's staging decision. Everything else is
+// wires, in the `lsu_mem_cluster` / `tensor_core_cluster` tradition: every
+// schedule and gate lives in `lsu_l1`; every structure lives in a leaf. Its
+// reasons to exist are the two those nodes have:
 //
 //   1. It is the DUT for the composed testbench. Each L1 leaf's contract is
 //      only meaningful against the controller that paces it, and the
@@ -64,7 +68,64 @@
 //     directly, because the request's id IS the index the file just picked
 //     (§5.3.4) — routing it through the controller would add a cycle to the
 //     miss→fetch path for nothing. That is the one edge on which the RTL and
-//     the timing model agree exactly.
+//     the timing model agree exactly. (The copy client's request joins it at
+//     the slot itself, under the mux below, not inside the controller.)
+//
+// ---------------------------------------------------------------------
+// THE SECOND TRANSPORT CLIENT (spec §5.3.4, `lsu_mem_if`'s AMBIGUITY 1)
+//
+// The transport is INTERNAL to this node — "the L1 owns the port" — so the copy
+// engine reaches it through a client face grown here rather than through a
+// transport instance of its own. Four groups, and the whole of the arbitration
+// between them:
+//
+//   REQUEST, MUXED UNDER STRICT CACHE PRIORITY. Both clients present a
+//   REGISTERED request; the slot takes the cache's whenever it is valid and the
+//   copy client's otherwise. The mux is combinational at the slot wires and has
+//   no state, so it can neither delay nor reorder either client. The copy
+//   client exports the FULL transport id (`NUM_MSHRS + slot`), not a bare slot
+//   index, so this node never has to know where the §5.3.4 id partition falls.
+//
+//   WHY THE LOSING ARM IS UNREACHABLE, WHICH IS LOAD-BEARING. A request the mux
+//   dropped would be LOST — the read slot has no backward wire (read acceptance
+//   is unconditional, `lsu_mem_if`'s BY-CONSTRUCTION LEGALITIES), so a copy
+//   request the cache overrode would never be retried and its line buffer would
+//   wait forever. What makes the arm unreachable is the copy client's own YIELD
+//   DECISION, taken one cycle earlier off `copy_rd_slot_staged`: that output is
+//   the cache's STAGING decision — `ms_alloc_valid && !ms_alloc_merge`, exactly
+//   the term `l1_mshr` flops into `rd_req_valid_q` — so a client that stages
+//   only on cycles it reads low presents only on cycles the cache does not.
+//   That is the same information the sim's pre-flop `next_read_request_staged()`
+//   peek carries, one boundary earlier than the post-flop `mem_rd_slot_staged`
+//   below, which is what AMBIGUITY 1 asks the muxing cluster to produce. The
+//   input contract is therefore "a copy request is presented only on a cycle
+//   `copy_rd_slot_staged` was low the cycle before"; a driver that broke it
+//   would silently lose reads, so it is an SVA obligation on the driver at
+//   settle rather than an arbiter here.
+//
+//   THAT EXPRESSION IS A RE-DERIVATION, AND IT IS PINNED RATHER THAN TRUSTED.
+//   `l1_mshr` computes the same term privately, from its own `alloc_valid_q`
+//   and `tail_hit`; this node rebuilds it from two exported ports, and nothing
+//   in either module holds the two equal. So the cache's own claim is exported
+//   beside it as `cache_rd_req_valid_q`, and the equality
+//   `cache_rd_req_valid_q == $past(copy_rd_slot_staged)` — this cycle's request
+//   IS last cycle's staging decision — is checked on every cycle of every
+//   composed scenario (`tb/copy_mem_smem_cluster/`). ANY CHANGE TO `l1_mshr`'s
+//   staging expression must move the term below with it; the invariant is what
+//   makes that a red gate rather than a silent lost read.
+//
+//   RESPONSE METADATA, FANNED OUT WITH THE POPS ORed. Both clients see the same
+//   show-ahead head; each pops only heads in its own id range (`lsu_l1` skips a
+//   copy-range head, the engine pops exactly those), so the two pop wires are
+//   DISJOINT BY CONSTRUCTION and their OR is the transport's single pop. A
+//   client that popped outside its range would steal the other's completion —
+//   the disjointness is the contract, and it is the reason no arbiter is needed
+//   on this face either.
+//
+//   FILL BEATS, BROADCAST UNCHANGED. The beat channel is already
+//   id-screened at its consumers (`l1_fill_skid` and `l1_mshr` both drop ids
+//   outside [0, NUM_MSHRS)), so the copy client takes the same wires the skid
+//   takes, with no mask and no fan-out logic.
 //
 // ---------------------------------------------------------------------
 // GEOMETRY IS ONE SET OF NUMBERS, GUARDED HERE
@@ -122,6 +183,54 @@ module l1_cluster #(
     // The store payload, one eight-lane beat group per cycle (§5.3.3's beat
     // bus): beat 0 stands with the command, `cmd_dtake` starts the walk.
     input  logic [BEAT_LANES*WORD_W-1:0]         cmd_wbeat_q,
+
+    // -----------------------------------------------------------------
+    // Copy-engine client face — the second read client of §5.3.4
+    // -----------------------------------------------------------------
+    // REGISTERED forward request (the client's flop outputs), muxed onto the
+    // transport's read slot under STRICT CACHE PRIORITY. `copy_rd_req_id_q` is
+    // the FULL transport id, already in the client's range. INPUT CONTRACT,
+    // UNGUARDED: a request is presented only on a cycle `copy_rd_slot_staged`
+    // was low the cycle before — see THE SECOND TRANSPORT CLIENT for why a
+    // violation loses the read outright.
+    input  logic                                 copy_rd_req_valid_q,
+    input  logic [lsu_pkg::ADDR_W-1:0]           copy_rd_req_addr_q,
+    input  logic [lsu_pkg::MEM_ID_W-1:0]         copy_rd_req_id_q,
+
+    // COMBINATIONAL backward (producer = this node, consumer = the copy client;
+    // asserted = the cache has STAGED a read this cycle and will hold the slot
+    // NEXT cycle = blocking). This is the yield wire, one boundary earlier than
+    // `mem_rd_slot_staged` below and the RTL counterpart of the sim's pre-flop
+    // `next_read_request_staged()` peek.
+    output logic                                 copy_rd_slot_staged,
+
+    // The CACHE's own claim on the shared slot this cycle (the un-muxed arm),
+    // REGISTERED forward. NO CONSUMER IN THE DESIGN: it exists so the yield
+    // term above, which is a re-derivation of `l1_mshr`'s private staging
+    // expression, can be pinned to it mechanically — see THE SECOND TRANSPORT
+    // CLIENT.
+    output logic                                 cache_rd_req_valid_q,
+
+    // Response-metadata head out (REGISTERED forward, show-ahead — the
+    // transport's head verbatim) and its COMBINATIONAL backward pop, ORed with
+    // the cache's. Illegal while `!copy_resp_valid_q`, and illegal for a head
+    // whose id is outside the client's range. `copy_resp_addr_q` has NO
+    // CONSUMER TODAY — the copy client routes a response by its id alone, the
+    // id being the line-buffer slot — and is carried for the settle-time
+    // replay and SVA collateral at this face, which pairs completions with
+    // line addresses.
+    output logic                                 copy_resp_valid_q,
+    output logic [lsu_pkg::MEM_ID_W-1:0]         copy_resp_id_q,
+    output logic [lsu_pkg::ADDR_W-1:0]           copy_resp_addr_q,
+    input  logic                                 copy_resp_pop,
+
+    // Fill BEATS out (REGISTERED forward, SINGLE PRESENTATION per beat,
+    // guaranteed-accept — the transport's data channel verbatim, id-tagged and
+    // screened by each consumer for itself).
+    output logic                                 copy_fill_beat_valid_q,
+    output logic [lsu_pkg::MEM_ID_W-1:0]         copy_fill_beat_id_q,
+    output logic [$clog2(lsu_pkg::LINE_BEATS)-1:0] copy_fill_beat_idx_q,
+    output logic [lsu_pkg::AVL_DATA_W-1:0]       copy_fill_beat_data_q,
 
     // COMBINATIONAL backward (asserted = blocking; hold the slot).
     output logic                                 cmd_stall,
@@ -182,8 +291,9 @@ module l1_cluster #(
     output logic [3:0]                           st_stall_q,
 
     // COMBINATIONAL backward from the transport: the shared read slot carries
-    // a claim this cycle (§5.3.4's `next_read_request_staged` peek). Exported
-    // for the copy engine's yield decision; unexercised until it exists.
+    // a claim this cycle, from EITHER client (§5.3.4). An observability pin —
+    // the copy client's yield reads `copy_rd_slot_staged` above, which reports
+    // the cache's decision one cycle earlier.
     output logic                                 mem_rd_slot_staged
 );
 
@@ -314,9 +424,14 @@ module l1_cluster #(
     logic                        sk_head_pop;
 
     // ---- transport ----------------------------------------------------------
+    // The MSHR's own request, and the muxed slot the transport sees.
+    logic                          ms_rd_req_valid_q;
+    logic [ADDR_W-1:0]             ms_rd_req_addr_q;
+    logic [MEM_ID_W-1:0]           ms_rd_req_id_q;
     logic                          mem_rd_req_valid_q;
     logic [ADDR_W-1:0]             mem_rd_req_addr_q;
     logic [MEM_ID_W-1:0]           mem_rd_req_id_q;
+    logic                          l1_rd_resp_pop;
     logic                          mem_wr_req_valid_q;
     logic [ADDR_W-1:0]             mem_wr_req_addr_q;
     logic [lsu_pkg::LINE_W-1:0]    mem_wr_req_data_q;
@@ -444,7 +559,7 @@ module l1_cluster #(
         .mem_rd_resp_valid_q (mem_rd_resp_valid_q),
         .mem_rd_resp_id_q    (mem_rd_resp_id_q),
         .mem_rd_resp_addr_q  (mem_rd_resp_addr_q),
-        .mem_rd_resp_pop     (mem_rd_resp_pop),
+        .mem_rd_resp_pop     (l1_rd_resp_pop),
         .mem_wr_req_valid_q  (mem_wr_req_valid_q),
         .mem_wr_req_addr_q   (mem_wr_req_addr_q),
         .mem_wr_req_data_q   (mem_wr_req_data_q),
@@ -545,9 +660,9 @@ module l1_cluster #(
         // The read request goes STRAIGHT to the transport: the id is the index
         // this file just picked (§5.3.4), so routing it through the controller
         // would cost the miss->fetch path a cycle for nothing.
-        .rd_req_valid_q    (mem_rd_req_valid_q),
-        .rd_req_addr_q     (mem_rd_req_addr_q),
-        .rd_req_id_q       (mem_rd_req_id_q),
+        .rd_req_valid_q    (ms_rd_req_valid_q),
+        .rd_req_addr_q     (ms_rd_req_addr_q),
+        .rd_req_id_q       (ms_rd_req_id_q),
         .fill_beat_valid_q (mem_fill_beat_valid_q),
         .fill_beat_id_q    (mem_fill_beat_id_q),
         .fill_beat_idx_q   (mem_fill_beat_idx_q)
@@ -613,6 +728,40 @@ module l1_cluster #(
         .head_data_q      (sk_head_data_q),
         .head_pop         (sk_head_pop)
     );
+
+    // =====================================================================
+    // The §5.3.4 two-client arbitration (the node's only logic)
+    // =====================================================================
+    // Strict cache priority on the read slot. The losing arm is unreachable
+    // under the copy client's yield contract — see THE SECOND TRANSPORT CLIENT
+    // — so this select never actually drops a request; it is written as a
+    // priority mux rather than an OR so that a contract violation degrades to
+    // "the copy read is lost" rather than to a corrupted address.
+    assign mem_rd_req_valid_q = ms_rd_req_valid_q || copy_rd_req_valid_q;
+    assign mem_rd_req_addr_q  = ms_rd_req_valid_q ? ms_rd_req_addr_q
+                                                  : copy_rd_req_addr_q;
+    assign mem_rd_req_id_q    = ms_rd_req_valid_q ? ms_rd_req_id_q
+                                                  : copy_rd_req_id_q;
+
+    // The yield wire: `l1_mshr` flops exactly this term into its request slot
+    // (`rd_req_valid_q <= alloc_valid_q && !tail_hit`), so a client that reads
+    // it low this cycle owns the slot next cycle. The equality is a
+    // RE-DERIVATION and is pinned by exporting the flop beside it.
+    assign copy_rd_slot_staged  = ms_alloc_valid && !ms_alloc_merge;
+    assign cache_rd_req_valid_q = ms_rd_req_valid_q;
+
+    // The response head is broadcast; the two pops are disjoint by id range.
+    assign copy_resp_valid_q = mem_rd_resp_valid_q;
+    assign copy_resp_id_q    = mem_rd_resp_id_q;
+    assign copy_resp_addr_q  = mem_rd_resp_addr_q;
+    assign mem_rd_resp_pop   = l1_rd_resp_pop || copy_resp_pop;
+
+    // The beat channel is broadcast unchanged; every consumer screens its own
+    // ids (`l1_fill_skid`, `l1_mshr`, and the copy client).
+    assign copy_fill_beat_valid_q = mem_fill_beat_valid_q;
+    assign copy_fill_beat_id_q    = mem_fill_beat_id_q;
+    assign copy_fill_beat_idx_q   = mem_fill_beat_idx_q;
+    assign copy_fill_beat_data_q  = mem_fill_beat_data_q;
 
     lsu_mem_cluster u_mem (
         .clk               (clk),

@@ -179,12 +179,13 @@ a measured negative. Neither changes the spec defaults this plan implements
 
 | # | Sim | RTL | Disposition |
 |---|-----|-----|-------------|
-| C1 | `rd_slot_staged` peek is pre-flop (blocks same evaluate) | Post-flop; engine yields combinationally one cycle earlier at the mux | Expected benign; verify in Phase 4 realignment; spec AMBIGUITY 1 note updated |
+| C1 | `rd_slot_staged` peek is pre-flop (blocks same evaluate) | Post-flop; engine yields combinationally one cycle earlier at the mux | Expected benign; verify in Phase 4 realignment; spec AMBIGUITY 1 note updated. Phase 2 wiring note: the cluster taps the cache's combinational STAGING term (`ms_alloc_valid && !ms_alloc_merge`) as the yield, giving the RTL peek the same information at the same time as the sim's pre-flop peek — likely a zero-content divergence; confirm (don't assume) at Phase 4 |
 | C2 | Line arrives whole at response pop (no beats modeled) | Four 256-bit beats; row-complete = last beat of last line | Should be cycle-equivalent (sim's receipt *is* the last beat); confirm, else register |
 | C3 | Row window is an unbounded deque | Bounded circular window (walker stalls when full) | Bound chosen in D4; sim realigned to the same bound at convergence |
 | C4 | Write presentation reaches banks same evaluate | `WNET_LAT = 2` (+1 if the formatter rank is added) behind the client edge | Engine self-serializes by grant, so cadence is unchanged; completion timing shift, if any, registered. Covers BOTH consumers of the last-presentation event: `comp_valid_q` and `busy_q` (the §6.5 drain predicate) — each falls 2 cycles before the row is physically in the banks |
 
 | C5 | Line-buffer slot freed at the response pop (buffers carry no data, so 8 outstanding *reads* sustain) | Slot held until its row is WRITTEN (buffers carry real bytes), so 8 *resident* lines sustain | Registered at Phase 1 landing; physically forced; realign the sim's slot lifetime at Phase 4 |
+| C7 | A row's first buffer read primes the cycle the row becomes ready (buffers carry no data) | Prime keys off the COMMITTED row-ready, one cycle later — the transport presents a read's metadata head and its LAST fill beat on the same cycle, so the beat's write must commit before the first entry read (else same-address RDW returns stale data) | +1 cycle per row on the acquire path. Found by the composed flat-memory smoke as a real corruption (see Test-Yield Log 2026-08-12); remedy if a workload ever needs the cycle back: lane-wise write-to-read bypass. Realign at Phase 4 |
 | C6 | Back-to-back ready rows write with no gap | A row following a ready row inside one grant window pays a 2-cycle formatter re-prime bubble (free on a cold acquire) | Registered at Phase 1; remedy pre-named (prime the next row on the current row's last presentation); DRAM-bound in practice — realign or remedy at Phase 4 |
 
 Every divergence lands in this ledger when found; the sim realigns **once**, at
@@ -283,12 +284,20 @@ now so the authoring dispatch is written once against the final shape:
   an idle engine perturbs nothing (all-zero counters property).
 - **Grant protocol** — exclusivity SVA the `smem_unit` header demands of its
   driver; never-truncate-an-SHST; hold across ready rows; release timing.
-- **Neighbor-contract SVAs** (consolidation-review findings) — the line-buffer
-  no-RDW argument rests on `lsu_mem_if` pushing response metadata on a read's
-  LAST beat (one-cycle margin; assert it at the transport face), and every
+- **Neighbor-contract SVAs** (consolidation-review findings) — the transport
+  presents a read's metadata head and its LAST fill beat on the SAME cycle
+  (the Phase 2 corruption's root contract; assert the presentation timing at
+  the transport face so a transport change re-fires loudly), and every
   presentation's valid records must occupy distinct banks (reference model and
   DUT placement both currently overwrite/OR silently on a collision — assert
-  bijectivity on both sides).
+  bijectivity on both sides). Also from the Phase 2 review: an **SHST-throughput
+  ceiling pin** in the settle-time suite — the engine's grant hold has only
+  coverage FLOORS today (`grant_over_queue_ > 0`), so a regression that widened
+  the per-row idle hold (it blocks the SIMT store pop) would pass silently; and
+  the **`comp_valid_q`-during-stall** question — the pulse is deliberately not
+  stall-gated (its consumer sits outside the writeback freeze in the sim), but
+  a pulse raised the cycle before `stall` asserts presents one cycle into a
+  frozen consumer; adjudicate against the sim at L3 lockstep.
 - **No-line-reuse traffic** — dense descriptors re-fetch per row (property,
   not bug).
 - **AGU correctness** — LINEAR + TILE against `isa::copy_tile_dest_addr()`,
