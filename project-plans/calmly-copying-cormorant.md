@@ -190,7 +190,14 @@ a measured negative. Neither changes the spec defaults this plan implements
 Every divergence lands in this ledger when found; the sim realigns **once**, at
 Phase 4, never incrementally.
 
-**Open spec gap (user decision pending, raised at Phase 1 landing):** holding a
+**Spec gap — RESOLVED 2026-08-12 (user decision): option (a), the legality
+bound.** Spec §2.7.2 gains the rule "a row's covering-line count must not
+exceed `copy_engine_max_inflight`" (`L ≤ 900` at defaults; parameter-scaled),
+violation = `PANIC_COPY_DESC` at issue like the other shape rules. The spec
+text and the sim functional-model/issue-gate check land at Phase 4 alongside
+the realignment (one sim-change point); until then the unit header carries the
+bound as the documented input contract. Original statement of the gap, for the
+record: holding a
 row's covering-line buffers until the row is written whole (the C5 lifetime,
 which is also the no-RDW argument) bounds legal row length at
 `L ≤ 900` bytes — `⌈(offset + L)/128⌉ ≤ COPY_MAX_INFLIGHT`, worst word-aligned
