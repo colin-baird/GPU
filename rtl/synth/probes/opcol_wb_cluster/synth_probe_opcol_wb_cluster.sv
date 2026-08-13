@@ -160,22 +160,39 @@ module synth_probe_opcol_wb_cluster (
         .dv_take       (dv_take)
     );
 
+    // ---- output capture rank -----------------------------------------------
+    // EVERY DUT output captures DIRECTLY into a register rank, zero logic
+    // levels off the pins: the operand vectors' capture stands where an
+    // execution unit's accept register stands (sec 4.5), and the grant/stall
+    // wires' capture stands where the frozen units' enable gates stand — a
+    // reduction tree hung straight on any of them would add XOR levels no
+    // real consumer pays (the P32/P33 round-history lesson, applied
+    // uniformly). The fold below reduces the RANK a cycle later.
+    localparam int unsigned CAP_W = 1 + BUNDLE_W + 2 * OPERAND_W
+                                    + 1 + WARP_W + DEST_W + LANES
+                                    + 1 + 1 + 1 + 1 + NFIX + 1;
+    logic [CAP_W-1:0] out_cap_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            out_cap_q <= '0;
+        end else begin
+            out_cap_q <= {dp_valid_q, BUNDLE_W'(dp_bundle_q),
+                          dp_op_a_q, dp_op_b_q,
+                          cmt_valid_q, cmt_warp_q, cmt_dest_q, cmt_mask_q,
+                          was_stalled_q, wb_stall,
+                          wbr_accept, swb_take, fx_take, dv_take};
+        end
+    end
+
     // ---- output fold -------------------------------------------------------
-    localparam int unsigned FOLD_SRC_W = 1 + BUNDLE_W + 2 * OPERAND_W
-                                         + 1 + WARP_W + DEST_W + LANES
-                                         + 1 + 1 + 1 + 1 + NFIX + 1;
+    localparam int unsigned FOLD_SRC_W = CAP_W;
     localparam int unsigned FOLD_PARTS  = 8;
     localparam int unsigned FOLD_PART_W = (FOLD_SRC_W + FOLD_PARTS - 1)
                                           / FOLD_PARTS;
     localparam int unsigned FOLD_PAD_W  = FOLD_PARTS * FOLD_PART_W;
 
     logic [FOLD_PAD_W-1:0] fold_src;
-    assign fold_src = {{(FOLD_PAD_W - FOLD_SRC_W){1'b0}},
-                       dp_valid_q, BUNDLE_W'(dp_bundle_q),
-                       dp_op_a_q, dp_op_b_q,
-                       cmt_valid_q, cmt_warp_q, cmt_dest_q, cmt_mask_q,
-                       was_stalled_q, wb_stall,
-                       wbr_accept, swb_take, fx_take, dv_take};
+    assign fold_src = {{(FOLD_PAD_W - FOLD_SRC_W){1'b0}}, out_cap_q};
 
     logic [FOLD_PARTS-1:0] fold_p_q;
     logic                  fold_q;

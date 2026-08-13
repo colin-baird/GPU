@@ -155,26 +155,37 @@ module synth_probe_wb_arbiter (
         .dv_take       (dv_take)
     );
 
+    // ---- output capture rank -----------------------------------------------
+    // Every DUT output captures DIRECTLY into a register rank, zero logic
+    // levels off the pins: the write-drive capture stands exactly where the
+    // GPRF banks' write pins stand (a synchronous RAM data input is a flop
+    // capture), so the measured mux path is the real one — a reduction tree
+    // hung straight on the outputs would add XOR levels no real consumer
+    // pays. The fold below reduces the RANK a cycle later.
+    localparam int unsigned CAP_W = 1 + WARP_W + DEST_W + LANES + OPERAND_W
+                                    + 1 + WARP_W + DEST_W + LANES
+                                    + 1 + 1 + 1 + 1 + NFIX + 1;
+    logic [CAP_W-1:0] out_cap_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            out_cap_q <= '0;
+        end else begin
+            out_cap_q <= {gw_en, gw_warp, gw_reg, gw_mask, gw_data,
+                          cmt_valid_q, cmt_warp_q, cmt_dest_q, cmt_mask_q,
+                          was_stalled_q, wb_stall,
+                          wbr_accept, swb_take, fx_take, dv_take};
+        end
+    end
+
     // ---- output fold -------------------------------------------------------
-    // The combinational write drive folds into flops here — the capture
-    // stands exactly where the GPRF banks' write pins stand, so the measured
-    // mux path is the real one. The grants, the stall, and the registered
-    // cmt rank fold beside it.
-    localparam int unsigned FOLD_SRC_W = 1 + WARP_W + DEST_W + LANES
-                                         + OPERAND_W
-                                         + 1 + WARP_W + DEST_W + LANES
-                                         + 1 + 1 + 1 + 1 + NFIX + 1;
+    localparam int unsigned FOLD_SRC_W = CAP_W;
     localparam int unsigned FOLD_PARTS  = 8;
     localparam int unsigned FOLD_PART_W = (FOLD_SRC_W + FOLD_PARTS - 1)
                                           / FOLD_PARTS;
     localparam int unsigned FOLD_PAD_W  = FOLD_PARTS * FOLD_PART_W;
 
     logic [FOLD_PAD_W-1:0] fold_src;
-    assign fold_src = {{(FOLD_PAD_W - FOLD_SRC_W){1'b0}},
-                       gw_en, gw_warp, gw_reg, gw_mask, gw_data,
-                       cmt_valid_q, cmt_warp_q, cmt_dest_q, cmt_mask_q,
-                       was_stalled_q, wb_stall,
-                       wbr_accept, swb_take, fx_take, dv_take};
+    assign fold_src = {{(FOLD_PAD_W - FOLD_SRC_W){1'b0}}, out_cap_q};
 
     logic [FOLD_PARTS-1:0] fold_p_q;
     logic                  fold_q;

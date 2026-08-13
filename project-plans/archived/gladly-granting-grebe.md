@@ -1,5 +1,35 @@
 # GPRF / operand-collect / writeback spine RTL bring-up: the issue→writeback backbone (`gladly-granting-grebe`)
 
+**Status: EXECUTED 2026-08-13 — ratified and closed same-day; every decision point held through
+execution.** D1 (TB-driven issue face) held; D2 (spine-only composition) held — the gather/SMEM
+faces stayed pin-for-pin and uncomposed; D3 (real decoded bundle) held at 128 b; D4 (per-lane
+M10K banks, warp selection as addressing) held and fit-confirmed at exactly 64 blocks with no
+cross-replica packing; D5 (`OUTPUT_REG = 0`) held. Campaign record, one bullet per phase:
+
+- **Phase 0** (`ef2f6ab`): the §4.8 issue/WB boundary stream (real-cycle base, two producers,
+  `WB_STALL` freeze markers) + golden; the ratified doc-hygiene fixes (§4.5 stale busy bullet,
+  §4.7 gather-slot count, timing-discipline TLOOKUP→SFU + COPY freeze list).
+- **Phases 1–2** (`b41f664`): the five RTL files + four smoke TBs (both X modes) + the composed
+  closed-loop smoke (TB-modeled §4.3 bitmap + §4.7 offsets, continuous register-image equality);
+  full `check` green; ZERO RTL bugs surfaced by any smoke.
+- **Phase 3** (closeout commit): P32 +1.138 / P33 +1.738 CLOSED; P34 resources exact with
+  composed timing −0.258 at standard effort (the honest-harness round-5 number; round 4's
+  +0.000 carried an artifact fold), its gate disposition left to the user. Round histories in
+  `rtl/synth/probes/README.md`. Two findings,
+  neither visible to any Verilator-tier gate: the Quartus inline-`genvar` frontend gap (→ coding
+  standard), and the composed serial x0-compare cone (→ the per-client dest-nonzero reshape; the
+  expected-empty divergence ledger stayed empty because the fix is cycle-identical).
+- **Phase 4**: NIL by measurement — the ledger is empty; no sim change. The window closes on
+  the P34 timing disposition.
+- **Phase 5**: doc sweep per both trigger tables, consolidation review, archive.
+
+What the plan got wrong, kept for the record: (1) the probe fold shape — hanging the XOR
+reduction straight on the DUT outputs — manufactured two artifact rounds; the capture-rank
+harness (fold a rank standing where the real consumer stands) is the shape the next probe
+should start with. (2) The pre-sketched P33 remedies went unused: the watch cone closed with
+margin unaided, and the binding composed cone was one the plan had filed under "belt-and-braces"
+(the gprf-side x0 compare) rather than under timing. (3) "~120 b" for the bundle landed at 128.
+
 > **Terminology.** "The spine" in this document means the three new units together:
 > the banked general-purpose register file (`gprf_file`), the operand collector
 > (`opcol`), and the writeback arbiter (`wb_arbiter`). "Client" means a unit

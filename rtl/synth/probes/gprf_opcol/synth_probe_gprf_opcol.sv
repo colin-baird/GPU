@@ -139,10 +139,24 @@ module synth_probe_gprf_opcol (
         .wr_data     (wdata_q)
     );
 
+    // ---- operand capture rank ----------------------------------------------
+    // The operand vectors capture DIRECTLY into a register rank, zero logic
+    // levels off the blocks — standing exactly where an execution unit's
+    // accept register stands (sec 4.5: the dispatch face's real consumer).
+    // The known cost on this path is the bypassed output register's Tco plus
+    // the adverse block->fabric clock skew (the P18 family on this wrapper);
+    // a reduction tree hung straight on the block outputs would add ~2 ns of
+    // XOR gather no real consumer pays, so the fold below reduces the RANK.
+    logic [2*OPERAND_W-1:0] op_cap_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            op_cap_q <= '0;
+        end else begin
+            op_cap_q <= {dp_op_a_q, dp_op_b_q};
+        end
+    end
+
     // ---- output fold -------------------------------------------------------
-    // The dispatch face whole: the sideband rank AND both operand vectors —
-    // the vectors are the M10Ks' output registers, so folding them directly
-    // keeps the measured read path the real one.
     localparam int unsigned FOLD_SRC_W  = 1 + BUNDLE_W + 2 * OPERAND_W;
     localparam int unsigned FOLD_PARTS  = 8;
     localparam int unsigned FOLD_PART_W = (FOLD_SRC_W + FOLD_PARTS - 1)
@@ -152,7 +166,7 @@ module synth_probe_gprf_opcol (
     logic [FOLD_PAD_W-1:0] fold_src;
     assign fold_src = {{(FOLD_PAD_W - FOLD_SRC_W){1'b0}},
                        dp_valid_q, BUNDLE_W'(dp_bundle_q),
-                       dp_op_a_q, dp_op_b_q};
+                       op_cap_q};
 
     logic [FOLD_PARTS-1:0] fold_p_q;
     logic                  fold_q;

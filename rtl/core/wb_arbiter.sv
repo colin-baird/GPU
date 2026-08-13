@@ -43,7 +43,8 @@
 //   fx_*   the three fixed-latency single-entry buffers (§4.7), index by
 //          dispatch_pkg::FIXED_ALU/MUL/SFU. Hold-until-take. A unit whose
 //          op targets x0 presents NOTHING (§4.7) — dest 0 never legally
-//          appears on a valid face (belt-and-braces: gprf_file discards it).
+//          appears on a valid face (belt-and-braces: this module's gw_en
+//          discards it, the per-client x0 terms below).
 //   dv_*   the divide completion-FIFO front (§4.6): valid = front exists,
 //          due = its reserved bitmap slot is THIS cycle (due implies valid).
 //          Takes tier 3 when due, tier 4 (opportunistic, port otherwise
@@ -153,6 +154,28 @@ module wb_arbiter (
     assign fx_take    = w_fixed;
     assign dv_take    = w_div;
 
+    // ---- per-client x0 terms (§7's discard, computed where it is cheap) ----
+    // Each client's dest-nonzero is a 5-bit OR off its own REGISTERED face,
+    // in parallel with the lattice — so the write drive's x0 gate adds no
+    // level after the winner mux. A serial (muxed-dest != 0) compare instead
+    // would sit between the mux and all 64 bank write-enable pins. Producers
+    // never legally present an x0 result (§4.7); these terms are the
+    // structural belt-and-braces that keeps rows {warp, 0} never-written.
+    logic wbr_nz;
+    logic swb_nz;
+    logic [dispatch_pkg::NUM_FIXED-1:0] fx_nz;
+    logic dv_nz;
+    assign wbr_nz = |wbr_dest_q;
+    assign swb_nz = |swb_dest_q;
+    genvar gi;
+    generate
+        for (gi = 0; gi < dispatch_pkg::NUM_FIXED; gi++) begin : g_fx_nz
+            assign fx_nz[gi] =
+                |fx_dest_q[gi*dispatch_pkg::DEST_W +: dispatch_pkg::DEST_W];
+        end
+    endgenerate
+    assign dv_nz = |dv_dest_q;
+
     // ---- winner field mux: one-hot AND-OR over the six faces ---------------
     // (the P33 watch cone: ~6 × OPERAND_W into the write port).
     logic                               win_valid;
@@ -161,8 +184,14 @@ module wb_arbiter (
     logic [dispatch_pkg::LANES-1:0]     win_mask;
     logic [dispatch_pkg::OPERAND_W-1:0] win_data;
 
+    // The write drive's enable: the winner exists AND its destination is
+    // architectural — the one-hot AND of each winner term with its client's
+    // pre-computed nonzero bit, still a single AND-OR level.
+    logic win_arch;
     always_comb begin
         win_valid = w_gather || w_smem || (|w_fixed) || w_div;
+        win_arch  = (w_gather && wbr_nz) || (w_smem && swb_nz)
+                    || (|(w_fixed & fx_nz)) || (w_div && dv_nz);
         win_warp  = '0;
         win_dest  = '0;
         win_mask  = '0;
@@ -196,7 +225,7 @@ module wb_arbiter (
     end
 
     // ---- GPRF write drive (captured by the banks at this cycle's edge) -----
-    assign gw_en   = win_valid;
+    assign gw_en   = win_arch;
     assign gw_warp = win_warp;
     assign gw_reg  = win_dest;
     assign gw_mask = win_mask;

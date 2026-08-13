@@ -278,8 +278,11 @@ public:
         const Winner win = arbitrate(faces);
         const bool stall = compute_stall(faces);
         CHECK(dut.wb_stall == stall);
-        CHECK(dut.gw_en == win.valid);
-        if (win.valid) {
+        // The write drive carries the §7 x0 discard: a winner with dest 0
+        // (contract-violating traffic no producer legally presents) is still
+        // GRANTED and still commits its cmt pulse, but drives no GPRF write.
+        CHECK(dut.gw_en == (win.valid && win.dest != 0));
+        if (win.valid && win.dest != 0) {
             CHECK(dut.gw_warp == win.warp);
             CHECK(dut.gw_reg == win.dest);
             CHECK(dut.gw_mask == win.mask);
@@ -524,3 +527,35 @@ TEST_CASE("WbArbiter: randomized legal traffic matches the independent reference
         m.step();  // holds every unwon face, checks every output, ticks
     }
 }
+
+TEST_CASE("WbArbiter: an x0-dest winner is granted but drives no GPRF write",
+          "[rtl][wb_arbiter]") {
+    // Producers never legally present dest 0 (§4.7); the write drive's
+    // per-client dest-nonzero terms are the belt-and-braces that keeps rows
+    // {warp, 0} never-written even under contract-violating traffic. Each
+    // client in turn presents dest 0 on a valid face: the grant fires (the
+    // client is consumed), the cmt pulse commits, and gw_en stays low — a
+    // gate stuck at 1, or wired to the wrong client's nonzero bit, fails
+    // here and nowhere else.
+    Model m;
+    // Clients by index: 0 gather, 1 smem, 2..4 fixed, 5 divide.
+    for (int client = 0; client < 6; client++) {
+        INFO("client " << client);
+        Faces& f = m.faces;
+        f = Faces{};
+        LaneVec junk;
+        for (int i = 0; i < dispatch_tb::kLanes; i++) junk.lane[i] = 0xD00D + i;
+        switch (client) {
+            case 0: f.gather = {true, 2, 0, 0xFFFFFFFFu, junk}; break;
+            case 1: f.smem = {true, 3, 0, junk}; break;
+            case 2:
+            case 3:
+            case 4:
+                f.fixed[client - 2] = {true, 4, 0, 0xFFFFFFFFu, junk};
+                break;
+            case 5: f.div = {true, true, 5, 0, 0xFFFFFFFFu, junk}; break;
+        }
+        m.step();   // the step's checks assert gw_en == 0 with the grant up
+    }
+}
+

@@ -68,7 +68,8 @@ public:
     // Per-cycle staging lifecycle, owned by the WritebackArbiter (evaluate
     // sweep position #1 opens the window; its ungated commit flushes).
     // begin_cycle() names the real cycle every record staged until the next
-    // commit_cycle() belongs to and discards anything left over;
+    // commit_cycle() belongs to (and re-arms the buckets — with one flush per
+    // tick nothing is ever left over to discard);
     // commit_cycle() flushes the staged records in the schema's fixed stream
     // order (ISSUE, WB, WB_STALL).
     void begin_cycle(uint64_t real_cycle);

@@ -177,12 +177,19 @@ void WritebackArbiter::evaluate() {
         // priority tier that won.
         if (boundary_trace_ != nullptr) {
             uint32_t src_idx = 0;
+            bool src_found = false;
             for (uint32_t i = 0; i < sources_.size(); ++i) {
                 if (sources_[i] == winner) {
                     src_idx = i;
+                    src_found = true;
                     break;
                 }
             }
+            // A winner outside sources_ is a wiring error; recording index 0
+            // would name the ALU plausibly-but-wrongly, against the stream's
+            // no-silent-plausible-answer policy.
+            assert(src_found);
+            (void)src_found;
             IssueBoundaryTraceWriter::WbTier tier =
                 IssueBoundaryTraceWriter::WbTier::FIXED;
             if (winner == ldst) {

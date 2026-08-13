@@ -21,11 +21,14 @@
 // dispatch presentation keeps its operands without any fabric hold path.
 //
 // x0 READS RETURN ZERO WITH NO MASK LOGIC. Rows {warp, 0} are never written
-// (the write-enable gate below discards wr_reg == 0 per §7 — belt-and-braces:
-// §4.7 producers never present an x0 result at the arbiter) and an M10K
-// powers up all-zero with no reset (prim_ram_sdp artifact 4), so reading
-// address {warp, 0} returns 0 forever, structurally. No read-side x0 cone
-// exists.
+// — the §7 x0-write discard is the WRITE DRIVE'S obligation (wb_arbiter's
+// gw_en carries a per-client dest-nonzero term computed off the registered
+// faces, so no compare sits between the winner mux and the 64 write-enable
+// pins; §4.7 producers never present an x0 result in the first place) — and
+// an M10K powers up all-zero with no reset (prim_ram_sdp artifact 4), so
+// reading address {warp, 0} returns 0 forever, structurally. No read-side
+// x0 cone exists, and no write-side compare exists in this module: wr_en
+// asserted with wr_reg == 0 is an INPUT-CONTRACT violation.
 //
 // INPUT CONTRACT (the scoreboard guarantee, spec §7/§8). A read and a write
 // to the SAME {warp, reg} address must never land in the same cycle: the
@@ -63,7 +66,8 @@ module gprf_file #(
     // Write port in (COMBINATIONAL forward: same address-port shape; driven
     // by the writeback arbiter's winner mux, spec §4.7). One whole-warp
     // commit per cycle: lane i's bank writes iff wr_mask[i], under the
-    // shared {warp, reg} address. wr_reg == 0 writes nothing (§7).
+    // shared {warp, reg} address. INPUT CONTRACT: wr_en implies
+    // wr_reg != 0 — the §7 x0 discard lives in the driver (header note).
     input  logic                                      wr_en,
     input  logic [dispatch_pkg::WARP_W-1:0]           wr_warp,
     input  logic [dispatch_pkg::DEST_W-1:0]           wr_reg,
@@ -79,17 +83,16 @@ module gprf_file #(
     assign raddr_b = {rd_warp_b, rd_reg_b};
     assign waddr   = {wr_warp, wr_reg};
 
-    // The one gate in the unit: discard x0 writes (§7). Per-lane enables are
-    // the write mask under it.
-    logic wr_arch;
-    assign wr_arch = wr_en && (wr_reg != '0);
+    // Per-lane enables are the write mask under the drive's enable (the x0
+    // discard is the driver's, header note).
 
+    genvar lane;
     generate
-        for (genvar lane = 0; lane < int'(LANES); lane++) begin : g_lane
+        for (lane = 0; lane < int'(LANES); lane++) begin : g_lane
             logic [WORD_W-1:0] lane_wdata;
             logic              lane_wen;
             assign lane_wdata = wr_data[lane*WORD_W +: WORD_W];
-            assign lane_wen   = wr_arch && wr_mask[lane];
+            assign lane_wen   = wr_en && wr_mask[lane];
 
             // Read-port-A replica of this lane's bank.
             prim_ram_sdp #(

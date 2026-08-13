@@ -2114,9 +2114,8 @@ endif()
 
 if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
     # Spine units: SMOKE coverage only (rtl/CLAUDE.md's settle-first rule) --
-    # none has seen its fit probe, and the arbiter's winner mux is the shape a
-    # timing round would move, so these are the mechanical per-new-module
-    # gates rather than directed L1 suites. References are hand-derived from
+    # these are the mechanical per-new-module gates rather than directed L1
+    # suites. References are hand-derived from
     # spec 4.4/4.7/7 and the prim_ram_sdp wrapper contract -- never the DUT
     # and never the simulator. The full ladder (directed L1 + SVA on the
     # enumerated contract points, L2 replay from the 4.8 issue/WB capture,

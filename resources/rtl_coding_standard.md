@@ -361,6 +361,11 @@ ports carry their `timing_discipline.md` classification in their names:
 
 Style mechanics:
 
+- **Declare `genvar` outside the loop header.** Quartus 24.1std rejects the
+  inline `for (genvar i = ...)` form that Verilator and yosys both accept —
+  a three-frontend subset gap found twice at fit submission. Write
+  `genvar i;` (name it distinctly from any procedural loop variable in the
+  module — the shadowing warning is real) and `for (i = 0; ...)`.
 - **ANSI-style port declarations**, one port per line, direction and type
   on every port. Port order: `clk`, `rst_n`, then forward inputs, forward
   outputs, backward control — grouped with comments.

@@ -29,7 +29,6 @@
 
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <string>
 
 namespace gpu_sim {

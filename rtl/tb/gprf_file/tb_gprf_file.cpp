@@ -4,7 +4,7 @@
 // rtl/CLAUDE.md's L1 discipline.
 //
 // Contract under test: 1-cycle read latency, all-zero power-up, masked
-// whole-warp writes, x0 discard, port-A/port-B replica coherence, the
+// whole-warp writes, the never-written x0 rows, port-A/port-B replica coherence, the
 // rd_data_*_q hold rule while rd_en_* is low, and warp/register addressing
 // isolation under randomized 1R+1R+1W traffic.
 //
@@ -30,9 +30,9 @@ using dispatch_tb::set_wide;
 
 namespace {
 
-constexpr int kNumWarps = 8;
-constexpr int kNumRegs = 32;
-constexpr int kLanes = 32;
+constexpr int kNumWarps = dispatch_tb::kNumWarps;
+constexpr int kNumRegs = dispatch_tb::kNumRegs;
+constexpr int kLanes = dispatch_tb::kLanes;
 
 void tick(Vgprf_file& dut) {
     dut.clk = 0;
@@ -65,9 +65,10 @@ struct Reference {
         return v;
     }
 
-    // x0 discard happens here too, mirroring the DUT's write-enable gate --
-    // the reference must refuse the write, not merely never observe reg 0
-    // read back as nonzero by coincidence.
+    // reg 0 is an input-contract violation on the DUT's write port (the x0
+    // discard lives in the write driver, wb_arbiter's gw_en); the reference
+    // guards it anyway so a driver bug in this TB surfaces as a comparison
+    // failure rather than silently corrupting the image.
     void write(int warp, int reg, uint32_t mask, const LaneVec& data) {
         if (reg == 0) return;
         for (int lane = 0; lane < kLanes; lane++) {
@@ -202,14 +203,23 @@ TEST_CASE("GprfFile: masked whole-warp write touches only the set lanes",
     REQUIRE(got_b == expect);
 }
 
-TEST_CASE("GprfFile: x0 is never written and always reads zero", "[rtl][gprf]") {
+TEST_CASE("GprfFile: x0 rows are never written and always read zero",
+          "[rtl][gprf]") {
+    // The x0 discard is the write DRIVER's obligation (wr_en implies
+    // wr_reg != 0, the module's input contract), so this TB never drives a
+    // reg-0 write; what the FILE owes is that the never-written rows
+    // {warp, 0} read zero forever off the blocks' power-up state — even
+    // after heavy legal traffic to every other register.
     Vgprf_file dut{};
     idle(dut);
     Rng rng(seed() ^ 0x2222u);
 
-    for (int warp = 0; warp < kNumWarps; warp += 3) {
-        LaneVec junk = random_lane_vec(rng);
-        write_at(dut, warp, 0, 0xFFFFFFFFu, junk);
+    for (int i = 0; i < 64; i++) {
+        const int warp = static_cast<int>(rng.below(kNumWarps));
+        const int reg = 1 + static_cast<int>(rng.below(kNumRegs - 1));
+        write_at(dut, warp, reg, rng.next(), random_lane_vec(rng));
+    }
+    for (int warp = 0; warp < kNumWarps; warp++) {
         INFO("warp " << warp);
         LaneVec a = read_a(dut, warp, 0);
         LaneVec b = read_b(dut, warp, 0);
@@ -218,12 +228,6 @@ TEST_CASE("GprfFile: x0 is never written and always reads zero", "[rtl][gprf]") 
             REQUIRE(b.lane[lane] == 0u);
         }
     }
-
-    // A second write, sparse mask this time, must be equally discarded.
-    LaneVec junk2 = random_lane_vec(rng);
-    write_at(dut, 5, 0, 0x0000FFFFu, junk2);
-    LaneVec a = read_a(dut, 5, 0);
-    for (int lane = 0; lane < kLanes; lane++) REQUIRE(a.lane[lane] == 0u);
 }
 
 TEST_CASE("GprfFile: port A and port B agree on the same address in the same cycle",
@@ -312,7 +316,7 @@ TEST_CASE("GprfFile: randomized warp/register addressing isolation",
 
         const bool do_write = rng.below(4) != 0;  // writes common, not universal
         const int w_warp = static_cast<int>(rng.below(kNumWarps));
-        const int w_reg = static_cast<int>(rng.below(kNumRegs));
+        const int w_reg = 1 + static_cast<int>(rng.below(kNumRegs - 1));
         LaneVec w_data = random_lane_vec(rng);
         const uint32_t w_mask = rng.next();
 
