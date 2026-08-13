@@ -182,10 +182,27 @@ a measured negative. Neither changes the spec defaults this plan implements
 | C1 | `rd_slot_staged` peek is pre-flop (blocks same evaluate) | Post-flop; engine yields combinationally one cycle earlier at the mux | Expected benign; verify in Phase 4 realignment; spec AMBIGUITY 1 note updated |
 | C2 | Line arrives whole at response pop (no beats modeled) | Four 256-bit beats; row-complete = last beat of last line | Should be cycle-equivalent (sim's receipt *is* the last beat); confirm, else register |
 | C3 | Row window is an unbounded deque | Bounded circular window (walker stalls when full) | Bound chosen in D4; sim realigned to the same bound at convergence |
-| C4 | Write presentation reaches banks same evaluate | `WNET_LAT = 2` (+1 if the formatter rank is added) behind the client edge | Engine self-serializes by grant, so cadence is unchanged; completion timing shift, if any, registered |
+| C4 | Write presentation reaches banks same evaluate | `WNET_LAT = 2` (+1 if the formatter rank is added) behind the client edge | Engine self-serializes by grant, so cadence is unchanged; completion timing shift, if any, registered. Covers BOTH consumers of the last-presentation event: `comp_valid_q` and `busy_q` (the §6.5 drain predicate) — each falls 2 cycles before the row is physically in the banks |
+
+| C5 | Line-buffer slot freed at the response pop (buffers carry no data, so 8 outstanding *reads* sustain) | Slot held until its row is WRITTEN (buffers carry real bytes), so 8 *resident* lines sustain | Registered at Phase 1 landing; physically forced; realign the sim's slot lifetime at Phase 4 |
+| C6 | Back-to-back ready rows write with no gap | A row following a ready row inside one grant window pays a 2-cycle formatter re-prime bubble (free on a cold acquire) | Registered at Phase 1; remedy pre-named (prime the next row on the current row's last presentation); DRAM-bound in practice — realign or remedy at Phase 4 |
 
 Every divergence lands in this ledger when found; the sim realigns **once**, at
 Phase 4, never incrementally.
+
+**Open spec gap (user decision pending, raised at Phase 1 landing):** holding a
+row's covering-line buffers until the row is written whole (the C5 lifetime,
+which is also the no-RDW argument) bounds legal row length at
+`L ≤ 900` bytes — `⌈(offset + L)/128⌉ ≤ COPY_MAX_INFLIGHT`, worst word-aligned
+offset 124 — while spec §2.7.1
+allows `L` up to 65,535; a longer row wedges the walker (slots free only at
+row-write, the row writes only when fully landed). The timing model never hits
+this because its line buffers carry no data. Options: (a) spec legality bound
+(reject at issue with `PANIC_COPY_DESC`, the cheap and honest fix — real
+kernels stage rows ≤ ~512 B); (b) sub-row chunking in the walker (arbitrary
+`L`, bounded buffers, write-cadence divergence to realign); (c) group streaming
+before row-complete (weakens the no-RDW-by-construction argument). The unit
+header carries the bound as an unguarded input contract until the call lands.
 
 ## Phases
 
@@ -259,6 +276,12 @@ now so the authoring dispatch is written once against the final shape:
   an idle engine perturbs nothing (all-zero counters property).
 - **Grant protocol** — exclusivity SVA the `smem_unit` header demands of its
   driver; never-truncate-an-SHST; hold across ready rows; release timing.
+- **Neighbor-contract SVAs** (consolidation-review findings) — the line-buffer
+  no-RDW argument rests on `lsu_mem_if` pushing response metadata on a read's
+  LAST beat (one-cycle margin; assert it at the transport face), and every
+  presentation's valid records must occupy distinct banks (reference model and
+  DUT placement both currently overwrite/OR silently on a collision — assert
+  bijectivity on both sides).
 - **No-line-reuse traffic** — dense descriptors re-fetch per row (property,
   not bug).
 - **AGU correctness** — LINEAR + TILE against `isa::copy_tile_dest_addr()`,

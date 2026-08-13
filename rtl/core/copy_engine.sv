@@ -1,0 +1,1189 @@
+// copy_engine — the asynchronous global->SMEM copy engine (the COPY unit,
+// spec §2.7, §4.6.2). One command FIFO of CPASYNC descriptors drives a row
+// walker that reads whole cache lines over the SHARED external-memory
+// transport as an id-range client (spec §5.3.4), buffers them, and lands each
+// completed row in the scratchpad through the write-network client edge under
+// a port grant it wins by absolute priority (spec §5.7).
+//
+// Sim mirror: `CopyEngine` (sim timing/copy_engine.{h,cpp}) —
+// timing_discipline.md rows 7 (the descriptor accept), 16 (the top-of-evaluate
+// freeze), 24 (the transport client), 25 (the scratchpad write-port grant and
+// the scheduler occupancy gate) and 26 (the completion decrement). The unit is
+// OFF-ARBITER: it presents nothing at the writeback arbiter and writes no GPRF.
+//
+// The engine deliberately holds no line-residency check: a descriptor whose
+// consecutive rows fall in the same source line re-fetches that line once per
+// row (spec §4.6.2). That is a reproduced performance PROPERTY, not a defect.
+//
+// ---------------------------------------------------------------------
+// THE INTERNAL CADENCE, PER CYCLE
+//
+//   (a) RESPONSE DRAIN. At most one copy-range response-metadata head is
+//       popped and the owning row's outstanding-line count decremented.
+//   (b) GRANT + ONE GROUP. The grant is requested when the front row is fully
+//       landed, held across back-to-back ready rows, released when none is
+//       ready; exactly one conflict-free bank-row group is presented per
+//       port-owned cycle.
+//   (c) ROW WALKER. At most one covering line read is staged, only on a cycle
+//       the cache leaves the shared read slot free and a line buffer is free.
+//
+// The order is the sim's evaluate order and is what makes a response landing
+// this cycle visible to this cycle's readiness decision.
+//
+// ---------------------------------------------------------------------
+// THE FREEZE (spec §4.6.2, row 16) — AND ITS ONE CARVE-OUT
+//
+// `stall` is applied at the TOP of the unit: the literal `wr_en && !stall`
+// AND-gate on the FIFO push, the response pop, the read-request staging, the
+// grant, the presentation and the completion alike. The engine is the one unit
+// that touches UNGATED shared state (the transport's response queue and its
+// read-request slot), so a staged action on a frozen cycle would apply while
+// the matching bookkeeping was discarded.
+//
+// THE CARVE-OUT IS THE FILL BEAT. `fill_beat_valid_q` is a single-cycle,
+// guaranteed-accept presentation with no backward wire (`lsu_mem_if`'s
+// contract): a frozen cycle that refused a beat would LOSE line data with no
+// diagnostic. Beat capture is therefore exempt, and it is safe to be: the
+// write's address and lane enables are pure functions of the beat's own id and
+// index, it touches no frozen state, and the slot it writes is by construction
+// not the slot the (frozen) formatter is reading.
+//
+// ---------------------------------------------------------------------
+// STORAGE — THE LINE-BUFFER FILE
+//
+// COPY_MAX_INFLIGHT line buffers of LINE_BYTES, organized as BANKS per-word
+// LANES of `prim_ram_sdp`, one wrapper per lane, DEPTH = 2 * COPY_MAX_INFLIGHT.
+// An ENTRY is a HALF LINE — BANKS consecutive words — addressed
+// {slot[SLOT_W-1:0], half}. Line word w lives at lane (w & (BANKS-1)) of
+// entry half (w >> $clog2(BANKS)).
+//
+//   WRITE. A transport beat carries AVL_DATA_W / WORD_W = BANKS/2 words, so
+//   beat b writes half b[1] and, within it, lanes 0..BANKS/2-1 on an EVEN beat
+//   and the upper half on an ODD one — plain word writes, no byte enables.
+//   Lane l takes beat word l & (BANKS/2 - 1).
+//
+//   READ. One entry read presents BANKS words = one whole bank-row group in a
+//   single cycle, which is what sustains §5.7's one-group-per-port-owned-cycle
+//   contract. `prim_ram_sdp` at OUTPUT_REG = 0 is a 1-cycle read and the
+//   formatter's pipeline accounts for it.
+//
+// NO CROSS-PORT READ-DURING-WRITE, BY CONSTRUCTION — AND THE NEIGHBOUR CONTRACT
+// IT RESTS ON. A slot is group-read only after the whole front ROW has landed,
+// and a slot is not freed for reallocation until that row's last group is
+// presented, so no cycle both writes and reads one entry. The formatter's
+// read-ahead is additionally CLAMPED to the front row's own half-lines, so it
+// cannot wander into a slot a later row is filling.
+//
+// "Has landed" is decided by the RESPONSE METADATA POP, and that is only safe
+// because of an ordering `lsu_mem_if` guarantees rather than anything visible
+// here: the transport pushes a read's metadata on that read's LAST BEAT, so the
+// beat wrote this file at edge T and `mem_resp_valid_q` first presents the head
+// during T+1 (its metadata queue is a show-ahead `fifo_reg`). The engine
+// therefore never marks a line landed before its bytes are in the RAM, with one
+// full cycle of margin. A transport that pushed metadata EARLY — on the read's
+// acceptance, say — would break this file silently, so the ordering is an SVA
+// obligation on that boundary at settle, not a comment.
+//
+// ---------------------------------------------------------------------
+// THE SOURCE EXTRACTION — ONE LOOKAHEAD ENTRY AND A WORD ROTATE
+//
+// Group g of a row covers the row's source words [16g, 16g+16). The row starts
+// at word offset `rot = (G + r*S)/4 mod BANKS` inside an entry, so a group's
+// BANKS words straddle TWO consecutive entries whenever rot != 0. Entries are
+// therefore read ONE PER CYCLE in ascending order with the previous one held
+// (`hold_q`), and the group is the WORD ROTATE of {this entry, held entry} by
+// `rot` — a per-ROW constant, because 16g never touches the low four bits of
+// the word index. Consecutive groups need consecutive entries, so the steady
+// state is one entry read and one group presentation per cycle.
+//
+// ROW ENTRY. A row costs TWO priming reads before its first group can be
+// presented. They are free on a cold acquire — the grant itself costs a cycle
+// and the priming overlaps it — but a row that follows a ready row inside one
+// grant window pays them as a two-cycle BUBBLE (see DIVERGENCES, D3).
+//
+// ---------------------------------------------------------------------
+// THE WRITE FORM (spec §5.7, the ENG_WRITE_CLIENT edge)
+//
+// The engine drives the write network's CONTROLS AT IDENTITY
+// (`eng_cl_mode = eng_cl_value = 0`) and does all permutation itself, by
+// PLACING each word in the source slot equal to its DESTINATION BANK. Natural
+// source order is not in the network's XOR/force family for most groups, so
+// placement is mandatory rather than an optimization — and it costs nothing
+// extra, because the rotate above already exists.
+//
+// Per record: `slot` = dest bank = word address bits [3:0]; `row` = word
+// address bits [12:4]; `valid` is CLEARED for a destination outside the
+// scratchpad. THE OOB CLEAR IS LOAD-BEARING: the record's row field is
+// BANK_ROW_W bits, so an undropped out-of-range record would truncate SILENTLY
+// and alias into a live row — spec §5.7's clamp-tolerant drop is what forbids
+// that. An invalid record is driven ALL-ZERO (row and data included) so the two
+// `--x-assign` modes cannot disagree, and a group with only some of its words
+// valid is legal and common (a LINEAR group spans up to 2 destination rows, a
+// TILE group up to 4; the minimum valid count is 1 LINEAR / 4 TILE).
+//
+// ADDRESSES ARE COMPUTED IN WORDS, and every step is a shift or an incremental
+// add — THERE IS NO MULTIPLIER ANYWHERE IN THIS UNIT (0 DSP is a hard design
+// rule for it). The row base steps by S per row; LINEAR's destination steps by
+// L per row and 16 words per group; TILE's steps by 4 words per row, by L*4
+// words every 16 rows (the group band) and by 256 words per group, with §2.2's
+// self-keyed swizzle applied as the word-address XOR `dw ^= (dw >> 4) & 0x1C`
+// — the byte-address form `d ^= (d >> 4) & 0x70` divided through by four.
+//
+// ---------------------------------------------------------------------
+// INPUT CONTRACTS, UNGUARDED (each an SVA obligation on the driver)
+//
+//   - DESCRIPTORS ARE LEGAL. The issue-stage PANIC_COPY_DESC gate (spec
+//     §2.7.2) has already rejected R < 1, L < 4, and every misalignment, so
+//     this unit assumes R >= 1, L >= 4, and L, S, G, D word-aligned (D
+//     256-B-aligned and L a multiple of 16 in TILE mode). The architecturally
+//     zero low bits are not re-derived here; they are sunk.
+//   - A ROW FITS THE LINE-BUFFER FILE. A row's covering line count
+//     ceil((G + r*S mod LINE_BYTES + L) / LINE_BYTES) must not exceed
+//     COPY_MAX_INFLIGHT, because a row is written only once it has landed
+//     WHOLE and its buffers are held until it does. The worst word-aligned
+//     offset is LINE_BYTES - 4, so the bound is L <= COPY_MAX_INFLIGHT *
+//     LINE_BYTES - (LINE_BYTES - 4) = 900 bytes at the shipped geometry
+//     (ceil((124 + 900) / 128) = 8 exactly). Spec §4.6.2 bounds neither L nor the buffer residency,
+//     and the timing model does not hit the bound because its line buffers
+//     carry no data — see DIVERGENCES, D2.
+//   - `acc_valid_q` while `fifo_full_q` is illegal (the `fifo_ram` push
+//     contract, carried up); the scheduler's copy-FIFO occupancy gate (spec
+//     §4.3) is what makes it so, off `fifo_size_q` / `fifo_pushes_q`.
+//   - `mem_resp_pop` is asserted only for a head this unit owns, and the
+//     transport's read acceptance is unconditional, so a staged request is
+//     never refused.
+//
+// ---------------------------------------------------------------------
+// REGISTERED DIVERGENCES vs the timing model (resolved at convergence, not
+// incrementally — the small-divergence policy)
+//
+//   D1  The engine yields the shared read slot on a COMBINATIONAL peek that
+//       reports the cache's SAME-CYCLE staging decision, where the sim peeks
+//       the pre-flop request slot. Same meaning, one boundary earlier; the
+//       cluster mux is where the peek is produced (`lsu_mem_if`'s AMBIGUITY 1).
+//   D2  A LINE BUFFER IS HELD UNTIL ITS ROW IS WRITTEN, not until its response
+//       returns. The sim frees a slot at the response pop, so it sustains
+//       COPY_MAX_INFLIGHT outstanding READS at all times; this unit sustains
+//       COPY_MAX_INFLIGHT RESIDENT lines, which is the physically necessary
+//       reading of "each outstanding read holds one line buffer" (spec
+//       §4.6.2) once the buffers hold real bytes.
+//   D3  A row that follows a ready row inside one grant window costs TWO
+//       BUBBLE CYCLES for the formatter's entry priming; the sim writes
+//       back-to-back ready rows with no gap. The remedy, if a workload ever
+//       needs it, is to start the next row's priming on the current row's last
+//       presentation (the read port is already idle there).
+//   D4  The presented records reach the bank ports WNET_LAT = 2 cycles later
+//       (the write network's pipeline). The engine self-serializes by grant so
+//       nothing here tracks the landing, and BOTH outward-facing "it is done"
+//       signals are fired at the PRESENTATION — the sim's commit cadence:
+//       `comp_valid_q` (the §8 counter decrement `CPWAIT` releases on) and
+//       `busy_q` (the §6.5 drain predicate). Each therefore leads the bytes
+//       actually being in the banks by WNET_LAT. Whether either should instead
+//       track the landing is the open question at convergence; the drain
+//       predicate is the sharper half of it, since end-of-kernel reads it.
+//   D5  The row window is BOUNDED at COPY_MAX_INFLIGHT + 1 entries and the
+//       walker stalls when it is full; the sim's row deque is unbounded.
+//
+// Package references are fully qualified in the port list and aliased via
+// localparam in the body — no import statement survives the yosys default
+// frontend (rtl_coding_standard.md § Imports).
+module copy_engine #(
+    // Command-FIFO depth (spec §4.6.2's copy_fifo_depth). >= 4 (`fifo_ram`).
+    parameter int unsigned FIFO_DEPTH = 16,
+    // Single-port banks (spec §5.7's shared_mem_dual_port = false): one owner
+    // at a time, ordered streamer > engine > SIMT, so the engine may not
+    // acquire while the tensor streamer holds its read grant. At the default
+    // dual-port banks the two grants are independent and `strm_owned_q` is
+    // not read.
+    parameter bit SINGLE_PORT = 1'b0
+) (
+    input  logic                                       clk,
+    input  logic                                       rst_n,
+
+    // ---- writeback-stall freeze (row 16) ---------------------------------
+    // Backward control in (COMBINATIONAL: producer = the writeback arbiter,
+    // consumer = this unit; asserted = blocking). Applied at the top of the
+    // unit; see THE FREEZE above for the beat carve-out.
+    input  logic                                       stall,
+
+    // ---- descriptor accept (row 7) — PROVISIONAL -------------------------
+    // REGISTERED forward from operand collect / dispatch. That boundary does
+    // not exist in RTL yet, so this group is the sim's accept(DispatchInput)
+    // shape as wires and is revisited at operand-collect bring-up. The fields
+    // are the FUNCTIONAL MODEL'S RESOLVED descriptor, snapshotted at issue
+    // (spec §2.7.1): a later CPSHAPE cannot retro-apply to a queued entry.
+    input  logic                                       acc_valid_q,
+    input  logic [lsu_pkg::WARP_W-1:0]                 acc_warp_q,
+    input  logic [31:0]                                acc_g_q,      // source base
+    input  logic [31:0]                                acc_d_q,      // dest base
+    input  logic [31:0]                                acc_s_q,      // row stride
+    input  logic [15:0]                                acc_l_q,      // row bytes
+    input  logic [11:0]                                acc_r_q,      // rows
+    input  logic [3:0]                                 acc_mode_q,   // 0 LINEAR, 1 TILE
+
+    // Occupancy out (REGISTERED forward): the scheduler's copy-FIFO gate
+    // (row 25c). `fifo_pushes_q` is a free-running committed push count that
+    // WRAPS; a producer computing in-flight = its own issued total minus this
+    // must use modular arithmetic. Pushing while `fifo_full_q` is illegal.
+    output logic                                       fifo_full_q,
+    output logic [$clog2(FIFO_DEPTH+1)-1:0]            fifo_size_q,
+    output logic [$clog2(FIFO_DEPTH+1):0]              fifo_pushes_q,
+
+    // ---- external-memory transport client (row 24, spec §5.3.4) ----------
+    // REGISTERED forward request. THE UNIT EXPORTS THE FULL TRANSPORT ID, not
+    // a bare slot index: §5.3.4's id partition is one contract and this unit
+    // owns both of its halves — it screens incoming ids against the same range
+    // it emits into — so the cluster mux stays wires plus one select rather
+    // than becoming a second place the id space is known. Read acceptance is
+    // unconditional (no backward wire), so `mem_rd_req_valid_q` is a one-cycle
+    // presentation per line read.
+    output logic                                       mem_rd_req_valid_q,
+    output logic [lsu_pkg::ADDR_W-1:0]                 mem_rd_req_addr_q,
+    output logic [lsu_pkg::MEM_ID_W-1:0]               mem_rd_req_id_q,
+
+    // Backward control in (COMBINATIONAL: producer = the cluster that muxes
+    // the two read clients onto the shared slot, consumer = this unit;
+    // asserted = the cache claims the slot = blocking). The cache takes the
+    // slot whenever it wants it and this unit takes only what is left, so an
+    // IDLE ENGINE PERTURBS NOTHING. The peek reports the cache's SAME-CYCLE
+    // staging decision — one boundary earlier than the sim's pre-flop peek of
+    // the request slot, per `lsu_mem_if`'s AMBIGUITY 1 (divergence D1).
+    input  logic                                       mem_rd_slot_staged,
+
+    // Response-metadata head in (REGISTERED forward, show-ahead) and its
+    // COMBINATIONAL backward pop. Both clients read the same head; the cache
+    // LEAVES a copy-range head un-popped and this unit pops exactly those, so
+    // the two pops are mutually exclusive by the range check.
+    input  logic                                       mem_resp_valid_q,
+    input  logic [lsu_pkg::MEM_ID_W-1:0]               mem_resp_id_q,
+    output logic                                       mem_resp_pop,
+
+    // Fill BEATS in (REGISTERED forward, SINGLE PRESENTATION per beat,
+    // guaranteed-accept, no backward wire — `lsu_mem_if`'s data channel). The
+    // unit captures the beats whose id is in its range and ignores the rest.
+    input  logic                                       fill_beat_valid_q,
+    input  logic [lsu_pkg::MEM_ID_W-1:0]               fill_beat_id_q,
+    input  logic [$clog2(lsu_pkg::LINE_BEATS)-1:0]     fill_beat_idx_q,
+    input  logic [lsu_pkg::AVL_DATA_W-1:0]             fill_beat_data_q,
+
+    // ---- scratchpad write edge (row 25, spec §5.7) -----------------------
+    // The write-network CLIENT group `smem_unit` declares under
+    // ENG_WRITE_CLIENT = 1. `eng_cl_rec` is in SOURCE-SLOT order, slot s at
+    // [s*WREC_W +: WREC_W], each record {valid, row, data} as smem_pkg packs
+    // it. The records leave this unit COMBINATIONALLY off its formatter flops
+    // and are captured by the network's own input rank at the receiving edge,
+    // so no pipeline depth is collapsed; a presented row LANDS on the bank
+    // ports two cycles later (divergence D4). Driving the enable outside the
+    // committed grant is illegal — `smem_unit` does not re-gate it.
+    output logic                                       eng_cl_en,
+    output logic [smem_pkg::BANKS*smem_pkg::WREC_W-1:0] eng_cl_rec,
+    output logic [smem_pkg::BANK_SEL_W-1:0]            eng_cl_mode,
+    output logic [smem_pkg::BANK_SEL_W-1:0]            eng_cl_value,
+
+    // Grant out (REGISTERED forward: this unit owns the grant register, as the
+    // REQUESTER does on both of the scratchpad's handshakes) plus its
+    // COMBINATIONAL backward acquire wire, which closes the one-cycle
+    // acquisition race two committed reads alone would leave open. The tie
+    // resolves in the engine's favour — its absolute priority over SHST.
+    output logic                                       eng_owned_q,
+    output logic                                       eng_acquire,
+
+    // REGISTERED backward in (producer = `smem_unit`): a store mid-drain on
+    // the write ports. Read BEFORE acquiring, so an in-flight SHST bank-
+    // conflict serialization always finishes — the engine never truncates one.
+    input  logic                                       eng_wr_port_busy_q,
+
+    // REGISTERED backward in (producer = the tensor streamer). Consulted ONLY
+    // under SINGLE_PORT, where one shared port per bank makes the three
+    // requesters exclusive and ordered streamer > engine > SIMT.
+    // UNUSEDSIGNAL waiver: at the default dual-port banks the streamer owns
+    // only the READ ports, the term folds to a constant, and the port survives
+    // so one port list serves both parameter values.
+    /* verilator lint_off UNUSEDSIGNAL */
+    input  logic                                       strm_owned_q,
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    // ---- completion (row 26) — PROVISIONAL -------------------------------
+    // REGISTERED forward, a ONE-CYCLE pulse per retired descriptor, at most
+    // one per cycle and strictly in FIFO ARRIVAL ORDER — spec §4.6.2's RTL
+    // obligation, which `CPWAIT imm > 0` reads as "everything before my last N
+    // descriptors has landed" and which has no functional-simulator symptom.
+    // Fired when the descriptor's LAST scratchpad write is presented.
+    // NOT gated by `stall`: its consumer, the scoreboard's outstanding-copy
+    // counter (spec §8), is outside the writeback-stall freeze, so holding the
+    // pulse across a frozen cycle would double-count it.
+    output logic                                       comp_valid_q,
+    output logic [lsu_pkg::WARP_W-1:0]                 comp_warp_q,
+
+    // The drain predicate (spec §4.6.2 Drain / §6.5): a queued descriptor, a
+    // started row, or a resident line. REGISTERED in the sense that matters —
+    // a zero-logic function of this unit's committed state, stable for the
+    // whole cycle.
+    output logic                                       busy_q
+);
+
+    // ---- geometry, aliased once ------------------------------------------
+    localparam int unsigned WARP_W     = lsu_pkg::WARP_W;             // 3
+    localparam int unsigned ADDR_W     = lsu_pkg::ADDR_W;             // 32
+    localparam int unsigned ID_W       = lsu_pkg::MEM_ID_W;           // 4
+    localparam int unsigned NUM_MSHRS  = lsu_pkg::NUM_MSHRS;          // 4
+    localparam int unsigned SLOTS      = lsu_pkg::COPY_MAX_INFLIGHT;  // 8
+    localparam int unsigned LINE_BYTES = lsu_pkg::LINE_BYTES;         // 128
+    localparam int unsigned BEATS      = lsu_pkg::LINE_BEATS;         // 4
+    localparam int unsigned AVL_W      = lsu_pkg::AVL_DATA_W;         // 256
+
+    localparam int unsigned BANKS      = smem_pkg::BANKS;             // 16
+    localparam int unsigned WORD_W     = smem_pkg::WORD_W;            // 32
+    localparam int unsigned WREC_W     = smem_pkg::WREC_W;            // 42
+    localparam int unsigned SEL_W      = smem_pkg::BANK_SEL_W;        // 4
+    localparam int unsigned ROW_W      = smem_pkg::BANK_ROW_W;        // 9
+    localparam int unsigned SM_WORD_W  = smem_pkg::WORD_IN_W;         // 13
+
+    // Word-address geometry. Every destination and source address in this unit
+    // is a WORD index: the descriptor legality rules make all four bases and
+    // both strides word-aligned, so the low two bits carry nothing.
+    localparam int unsigned WADDR_W    = 30;                          // 32 - 2
+    localparam int unsigned LINE_WORDS = LINE_BYTES / 4;              // 32
+    localparam int unsigned LW_W       = $clog2(LINE_WORDS);          // 5
+    localparam int unsigned LADR_W     = ADDR_W - $clog2(LINE_BYTES); // 25
+    localparam int unsigned BEAT_WORDS = AVL_W / WORD_W;              // 8
+    localparam int unsigned BEAT_W     = $clog2(BEATS);               // 2
+    localparam int unsigned HALF_SEL_W = $clog2(BANKS);               // 4
+
+    // Line-buffer file: one entry per HALF LINE.
+    localparam int unsigned ENT_DEPTH  = SLOTS * 2;                   // 16
+    localparam int unsigned ENT_AW     = $clog2(ENT_DEPTH);           // 4
+    localparam int unsigned SLOT_W     = $clog2(SLOTS);               // 3
+    localparam int unsigned SLOT_CNT_W = $clog2(SLOTS + 1);           // 4
+
+    // Row window (divergence D5): COPY_MAX_INFLIGHT + 1 started-but-unwritten
+    // rows. One more than the line budget, so the walker is bounded by the
+    // buffers rather than by the window in every reachable state.
+    localparam int unsigned RWIN       = SLOTS + 1;                   // 9
+    localparam int unsigned RW_PTR_W   = $clog2(RWIN);                // 4
+    localparam int unsigned RW_CNT_W   = $clog2(RWIN + 1);            // 4
+    localparam int unsigned LN_W       = SLOT_CNT_W;                  // 4
+
+    // Descriptor field widths (spec §2.7.1's packed shape).
+    localparam int unsigned L_W        = 16;
+    localparam int unsigned R_W        = 12;
+    localparam int unsigned MODE_W     = 4;
+    localparam int unsigned WORDS_W    = L_W - 2;                     // 14
+    localparam int unsigned HALVES_W   = $clog2(2*SLOTS + 1);         // 5
+
+    // Command-FIFO record, packed low to high.
+    localparam int unsigned REC_WARP_LSB = 0;
+    localparam int unsigned REC_G_LSB    = REC_WARP_LSB + WARP_W;     // 3
+    localparam int unsigned REC_D_LSB    = REC_G_LSB + 32;            // 35
+    localparam int unsigned REC_S_LSB    = REC_D_LSB + 32;            // 67
+    localparam int unsigned REC_L_LSB    = REC_S_LSB + 32;            // 99
+    localparam int unsigned REC_R_LSB    = REC_L_LSB + L_W;           // 115
+    localparam int unsigned REC_MODE_LSB = REC_R_LSB + R_W;           // 127
+    localparam int unsigned REC_W        = REC_MODE_LSB + MODE_W;     // 131
+
+    // Constants in their port widths. Written through an intermediate
+    // `int unsigned` localparam because a part-select of a constant
+    // EXPRESSION is outside the frontend-intersection subset — only a plain
+    // identifier may be sliced (rtl_coding_standard.md § The subset).
+    localparam int unsigned RWIN_M1 = RWIN - 1;
+
+    localparam logic [ID_W-1:0]       ID_BASE      = NUM_MSHRS[ID_W-1:0];
+    localparam logic [RW_PTR_W-1:0]   RW_PTR_LAST  = RWIN_M1[RW_PTR_W-1:0];
+    localparam logic [RW_CNT_W-1:0]   RW_CNT_MAX   = RWIN[RW_CNT_W-1:0];
+    localparam logic [SLOT_CNT_W-1:0] SLOT_CNT_MAX = SLOTS[SLOT_CNT_W-1:0];
+    localparam logic [WORDS_W-1:0]    GROUP_WORDS  = BANKS[WORDS_W-1:0];
+
+    // Static assert idiom (the tree's): an instance of a module that does not
+    // exist, so a violated guard fails elaboration under the assertion's NAME
+    // and costs nothing when it holds.
+    genvar gl;
+    genvar gs;
+    genvar gi;
+    genvar gp;
+    genvar gk;
+    generate
+    if (LINE_WORDS != 2*BANKS) begin : g_line_guard
+        copy_engine_line_must_be_two_bank_rows_wide u_static_assert ();
+    end
+    if (2*BEAT_WORDS != BANKS) begin : g_beat_guard
+        copy_engine_beat_must_be_half_a_bank_row u_static_assert ();
+    end
+    if (SLOTS != (1 << SLOT_W)) begin : g_slot_guard
+        copy_engine_inflight_depth_must_be_a_power_of_two u_static_assert ();
+    end
+    if (FIFO_DEPTH < 4) begin : g_fifo_guard
+        copy_engine_command_fifo_needs_at_least_four_entries u_static_assert ();
+    end
+    endgenerate
+
+    // =====================================================================
+    // Command FIFO (spec §4.6.2)
+    // =====================================================================
+    // `fifo_ram` rather than `fifo_reg`: REC_W x FIFO_DEPTH is a block-RAM
+    // shape on a device whose fabric is the scarce resource, and the queue's
+    // whole traffic is one push and one pop per descriptor.
+    logic             fifo_pop;
+    logic             fifo_head_valid_q;
+    logic [REC_W-1:0] fifo_head_q;
+
+    fifo_ram #(
+        .WIDTH (REC_W),
+        .DEPTH (FIFO_DEPTH)
+    ) u_cmd_fifo (
+        .clk          (clk),
+        .rst_n        (rst_n),
+        .push         (acc_valid_q),
+        .push_data    ({acc_mode_q, acc_r_q, acc_l_q,
+                        acc_s_q, acc_d_q, acc_g_q, acc_warp_q}),
+        .head_valid_q (fifo_head_valid_q),
+        .head_data_q  (fifo_head_q),
+        .full_q       (fifo_full_q),
+        .size_q       (fifo_size_q),
+        .pushes_q     (fifo_pushes_q),
+        .pop          (fifo_pop),
+        .stall        (stall)
+    );
+
+    // The head descriptor. The walkers below read it and nothing else: rows of
+    // the head are the only rows in flight (spec §4.6.2).
+    logic [WARP_W-1:0]  hd_warp;
+    logic [31:0]        hd_g;
+    logic [31:0]        hd_d;
+    logic [31:0]        hd_s;
+    logic [L_W-1:0]     hd_l;
+    logic [R_W-1:0]     hd_r;
+    logic [MODE_W-1:0]  hd_mode;
+    logic               hd_tile;
+
+    assign hd_warp = fifo_head_q[REC_WARP_LSB +: WARP_W];
+    assign hd_g    = fifo_head_q[REC_G_LSB    +: 32];
+    assign hd_d    = fifo_head_q[REC_D_LSB    +: 32];
+    assign hd_s    = fifo_head_q[REC_S_LSB    +: 32];
+    assign hd_l    = fifo_head_q[REC_L_LSB    +: L_W];
+    assign hd_r    = fifo_head_q[REC_R_LSB    +: R_W];
+    assign hd_mode = fifo_head_q[REC_MODE_LSB +: MODE_W];
+    assign hd_tile = (hd_mode == 4'd1);
+
+    // Word views of the descriptor: the legality rules make the low two bits
+    // of every base and stride zero, so they are never read.
+    logic [WADDR_W-1:0] hd_gw;
+    logic [WADDR_W-1:0] hd_dw;
+    logic [WADDR_W-1:0] hd_sw;
+    logic [WORDS_W-1:0] hd_words;
+
+    assign hd_gw    = hd_g[31:2];
+    assign hd_dw    = hd_d[31:2];
+    assign hd_sw    = hd_s[31:2];
+    assign hd_words = hd_l[L_W-1:2];
+
+    // =====================================================================
+    // Row window — the bounded circular list of started rows (D5)
+    // =====================================================================
+    // Only three per-row facts survive between the walker and the formatter:
+    // how many lines the row spans (which advances both the slot free pointer
+    // and the formatter's first-slot as the row retires), how many of them are
+    // still outstanding, and whether the row ends the descriptor. Everything
+    // else is INCREMENTAL and lives in the two walkers, so the window costs
+    // RWIN x (2*LN_W + 1) flops instead of a row-descriptor file.
+    logic [RWIN*LN_W-1:0] rw_nlines_q;
+    logic [RWIN*LN_W-1:0] rw_out_q;
+    logic [RWIN-1:0]      rw_last_q;
+    logic [RW_PTR_W-1:0]  rw_head_q;
+    logic [RW_PTR_W-1:0]  rw_tail_q;
+    logic [RW_PTR_W-1:0]  rw_back_q;   // index of the newest entry
+    logic [RW_CNT_W-1:0]  rw_cnt_q;
+
+    logic [LN_W-1:0] front_nlines;
+    logic [LN_W-1:0] front_out;
+    logic            front_last;
+
+    // The explicit read mux: entry 0 is the default arm, every other entry one
+    // equality against the head pointer.
+    always_comb begin
+        front_nlines = rw_nlines_q[0 +: LN_W];
+        front_out    = rw_out_q[0 +: LN_W];
+        front_last   = rw_last_q[0];
+        for (int i = 1; i < RWIN; i++) begin
+            if (rw_head_q == i[RW_PTR_W-1:0]) begin
+                front_nlines = rw_nlines_q[i*LN_W +: LN_W];
+                front_out    = rw_out_q[i*LN_W +: LN_W];
+                front_last   = rw_last_q[i];
+            end
+        end
+    end
+
+    // =====================================================================
+    // (a) Response drain — one copy-range head per cycle (spec §5.3.4)
+    // =====================================================================
+    logic              resp_mine;
+    logic              resp_fire;
+    logic [SLOT_W-1:0] resp_slot;
+
+    assign resp_mine = mem_resp_valid_q && (mem_resp_id_q >= ID_BASE);
+    assign resp_fire = resp_mine && !stall;
+    assign mem_resp_pop = resp_fire;
+
+    // The id is the slot with the range base added, so the slot is the
+    // difference — not a low-bit slice, which would alias once NUM_MSHRS is
+    // not itself a multiple of SLOTS.
+    logic [ID_W-1:0] resp_slot_full;
+    assign resp_slot_full = mem_resp_id_q - ID_BASE;
+    assign resp_slot      = resp_slot_full[SLOT_W-1:0];
+
+    // Slot -> row-window index, written at the issue that claimed the slot.
+    logic [SLOTS*RW_PTR_W-1:0] slot_row_q;
+    logic [RW_PTR_W-1:0]       resp_row_idx;
+
+    always_comb begin
+        resp_row_idx = slot_row_q[0 +: RW_PTR_W];
+        for (int s = 1; s < SLOTS; s++) begin
+            if (resp_slot == s[SLOT_W-1:0]) begin
+                resp_row_idx = slot_row_q[s*RW_PTR_W +: RW_PTR_W];
+            end
+        end
+    end
+
+    // =====================================================================
+    // (c) Row walker — the AGU (spec §4.6.2)
+    // =====================================================================
+    logic [R_W-1:0]     iw_row_q;      // next row index to start
+    logic [WADDR_W-1:0] iw_srcw_q;     // its source WORD base (steps by S)
+    logic [LADR_W-1:0]  iw_line_q;     // next covering line of the newest row
+    logic [LN_W-1:0]    iw_unissued_q; // its covering lines not yet requested
+
+    // Row 0 reads the descriptor directly, so a descriptor costs no load
+    // cycle before its first line issues; every later row reads the walker's
+    // own incremental base.
+    logic               iw_first_row;
+    logic [WADDR_W-1:0] row_srcw;
+
+    assign iw_first_row = (iw_row_q == '0);
+    assign row_srcw     = iw_first_row ? hd_gw : iw_srcw_q;
+
+    // Covering aligned line reads for the row: ceil((offset_in_line + L) /
+    // LINE_BYTES) in words, which is a 5-bit offset, a 14-bit length and a
+    // shift. The result is CARRIED at LN_W bits; the bits above it are the
+    // input contract's "a row fits the line-buffer file" and are sunk.
+    logic [WORDS_W+LW_W:0] row_span;
+    logic [WORDS_W:0]      row_nlines_full;
+    logic [LN_W-1:0]       row_nlines;
+
+    assign row_span = {{(WORDS_W){1'b0}}, row_srcw[LW_W-1:0]}
+                    + {{(LW_W){1'b0}}, hd_words}
+                    + {{(WORDS_W+LW_W-4){1'b0}}, 5'd31};
+    assign row_nlines_full = row_span[WORDS_W+LW_W:LW_W];
+    assign row_nlines      = row_nlines_full[LN_W-1:0];
+
+    // Line-buffer occupancy. Slots are allocated in a RING rather than from a
+    // free list: lines are issued in (row, line) order and consumed in the
+    // same order, so a pair of pointers is the whole allocator and a row's
+    // k-th line is at slot first_slot + k. The free pointer advances by a
+    // row's line count when the row RETIRES, not when its responses return —
+    // divergence D2, and what makes the file's no-RDW argument hold.
+    logic [SLOT_W-1:0]     slot_alloc_q;
+    logic [SLOT_W-1:0]     slot_free_q;
+    logic [SLOT_CNT_W-1:0] slot_cnt_q;
+
+    logic have_line;
+    logic can_start_row;
+    logic row_start;
+    logic line_issue;
+    logic rw_push;
+
+    assign have_line     = (rw_cnt_q != '0) && (iw_unissued_q != '0);
+    assign can_start_row = (iw_unissued_q == '0) && (rw_cnt_q != RW_CNT_MAX)
+                           && (iw_row_q < hd_r);
+    assign row_start     = !have_line && can_start_row;
+
+    assign line_issue = fifo_head_valid_q && !stall && !mem_rd_slot_staged
+                        && (slot_cnt_q != SLOT_CNT_MAX)
+                        && (have_line || can_start_row);
+    assign rw_push    = line_issue && row_start;
+
+    logic [LADR_W-1:0]   issue_line;
+    logic [RW_PTR_W-1:0] issue_row_idx;
+
+    assign issue_line    = row_start ? row_srcw[WADDR_W-1:LW_W] : iw_line_q;
+    assign issue_row_idx = row_start ? rw_tail_q : rw_back_q;
+
+    // =====================================================================
+    // Line-buffer file — BANKS lanes of prim_ram_sdp, one per word position
+    // =====================================================================
+    logic [ENT_AW-1:0]        ram_waddr;
+    logic [BANKS-1:0]         ram_wen;
+    logic [BANKS*WORD_W-1:0]  ram_wdata;
+    logic                     ram_ren;
+    logic [ENT_AW-1:0]        ram_raddr;
+    logic [BANKS*WORD_W-1:0]  ram_rdata;
+
+    logic              beat_mine;
+    logic [ID_W-1:0]   beat_slot_full;
+    logic [SLOT_W-1:0] beat_slot;
+
+    assign beat_mine      = fill_beat_valid_q && (fill_beat_id_q >= ID_BASE);
+    assign beat_slot_full = fill_beat_id_q - ID_BASE;
+    assign beat_slot      = beat_slot_full[SLOT_W-1:0];
+    assign ram_waddr      = {beat_slot, fill_beat_idx_q[BEAT_W-1]};
+
+    generate
+    for (gl = 0; gl < BANKS; gl++) begin : g_lane
+        localparam int unsigned LANE_HI = (gl >= (BANKS/2)) ? 1 : 0;
+        localparam int unsigned BEAT_LANE = gl % (BANKS/2);
+
+        // Even beats carry the low half of a bank row, odd beats the high
+        // half; lane l always reads beat word l mod (BANKS/2).
+        assign ram_wen[gl] = beat_mine
+                             && (fill_beat_idx_q[0] == LANE_HI[0]);
+        assign ram_wdata[gl*WORD_W +: WORD_W] =
+            fill_beat_data_q[BEAT_LANE*WORD_W +: WORD_W];
+
+        prim_ram_sdp #(
+            .WIDTH      (WORD_W),
+            .DEPTH      (ENT_DEPTH),
+            .OUTPUT_REG (0)
+        ) u_buf (
+            .clk     (clk),
+            .wen     (ram_wen[gl]),
+            .waddr   (ram_waddr),
+            .wdata   (ram_wdata[gl*WORD_W +: WORD_W]),
+            .ren     (ram_ren),
+            .raddr   (ram_raddr),
+            .rdata_q (ram_rdata[gl*WORD_W +: WORD_W])
+        );
+    end
+    endgenerate
+
+    // =====================================================================
+    // Front-row walker — the incremental state the formatter loads from
+    // =====================================================================
+    // The front row's source and destination bases, stepped as rows RETIRE.
+    // `slot_free_q` doubles as the front row's first slot: it advances by the
+    // same line count on the same event, so a separate register would only be
+    // a second copy of it.
+    logic [WADDR_W-1:0] fr_srcw_q;
+    logic [WADDR_W-1:0] fr_dstw_q;
+    logic [WADDR_W-1:0] fr_grpw_q;   // TILE: the 16-row band's base
+    logic [R_W-1:0]     fr_row_q;
+
+    // The next row's destination base. LINEAR packs rows contiguously; TILE
+    // steps four words per row inside a band and rebases to the next band
+    // every sixteenth row (spec §2.7.2). L*4 words is the band stride, a
+    // shift — the whole reason the TILE layout costs no multiplier.
+    logic [WADDR_W-1:0] fr_grp_step;
+    logic [WADDR_W-1:0] fr_dstw_next;
+    logic [WADDR_W-1:0] fr_grpw_next;
+
+    assign fr_grp_step = fr_grpw_q + {{(WADDR_W-L_W-2){1'b0}}, hd_l, 2'b0};
+
+    always_comb begin
+        fr_grpw_next = fr_grpw_q;
+        fr_dstw_next = fr_dstw_q + {{(WADDR_W-WORDS_W){1'b0}}, hd_words};
+        if (hd_tile) begin
+            if (fr_row_q[3:0] == 4'hF) begin
+                fr_grpw_next = fr_grp_step;
+                fr_dstw_next = fr_grp_step;
+            end else begin
+                fr_dstw_next = fr_dstw_q + {{(WADDR_W-3){1'b0}}, 3'd4};
+            end
+        end
+    end
+
+    // =====================================================================
+    // Readiness — the front row has landed WHOLE (spec §4.6.2)
+    // =====================================================================
+    // Only the NEWEST row can have unissued lines (the walker finishes a row
+    // before starting the next), so "front fully issued" is a count compare.
+    logic front_all_issued;
+    logic row_ready;
+
+    assign front_all_issued = (rw_cnt_q > {{(RW_CNT_W-1){1'b0}}, 1'b1})
+                              || (iw_unissued_q == '0);
+    assign row_ready = (rw_cnt_q != '0) && (front_out == '0) && front_all_issued;
+
+    // The same predicate on this cycle's NEXT state. The formatter's entry
+    // priming starts here — one cycle before the grant is requested off the
+    // committed predicate — so the two priming cycles are spent inside the
+    // acquire latency and the first group is presented on the first owned
+    // cycle, which is the sim's cadence exactly.
+    logic            front_inc;
+    logic            front_dec;
+    logic [LN_W-1:0] front_out_base;
+    logic [LN_W-1:0] front_out_next;
+    logic [LN_W-1:0] iw_unissued_next;
+    logic            row_ready_next;
+
+    assign front_inc = line_issue && (issue_row_idx == rw_head_q);
+    assign front_dec = resp_fire && (resp_row_idx == rw_head_q);
+    assign front_out_base = (rw_push && (rw_tail_q == rw_head_q)) ? '0 : front_out;
+    assign front_out_next = front_out_base
+                          + (front_inc ? {{(LN_W-1){1'b0}}, 1'b1} : '0)
+                          - (front_dec ? {{(LN_W-1){1'b0}}, 1'b1} : '0);
+
+    always_comb begin
+        iw_unissued_next = iw_unissued_q;
+        if (line_issue) begin
+            iw_unissued_next = row_start ? (row_nlines - {{(LN_W-1){1'b0}}, 1'b1})
+                                         : (iw_unissued_q - {{(LN_W-1){1'b0}}, 1'b1});
+        end
+    end
+
+    // The window count this cycle's push leaves behind. A POP cannot coincide
+    // with the only consumer of this signal: `fmt_load` requires
+    // `!fmt_active_q`, and a pop requires a presentation, which requires the
+    // formatter to be active — so `+ rw_push` is the whole next state here.
+    logic [RW_CNT_W-1:0] rw_cnt_after_push;
+    assign rw_cnt_after_push = rw_cnt_q
+                             + (rw_push ? {{(RW_CNT_W-1){1'b0}}, 1'b1} : '0);
+
+    // `iw_unissued_next` describes the NEWEST row, which is the front row only
+    // while the window holds one entry — and a push this cycle makes it stop
+    // being the front. Testing the count AFTER the push is what keeps a row
+    // start from masking a front row that is ready in the same cycle.
+    assign row_ready_next = (rw_cnt_q != '0) && (front_out_next == '0)
+                            && ((rw_cnt_after_push
+                                 > {{(RW_CNT_W-1){1'b0}}, 1'b1})
+                                || (iw_unissued_next == '0));
+
+    // =====================================================================
+    // The formatter — entry prefetch, word rotate, record build
+    // =====================================================================
+    logic                    fmt_active_q;
+    logic [1:0]              fmt_pre_q;     // 2 = primed
+    logic [ENT_AW-1:0]       fmt_addr_q;    // next entry to read
+    logic [HALVES_W-1:0]     fmt_halves_q;  // entries of this row still unread
+    logic [SEL_W-1:0]        fmt_rot_q;     // per-ROW word rotate
+    logic [WADDR_W-1:0]      fmt_dstw_q;    // this group's destination base
+    logic [WORDS_W-1:0]      fmt_words_q;   // source words left in the row
+    logic [BANKS*WORD_W-1:0] hold_q;        // the lookahead's held entry
+
+    logic fmt_load;
+    assign fmt_load = !fmt_active_q && row_ready_next && !stall;
+
+    // Load values, read straight off the front-row walker.
+    logic [ENT_AW-1:0]   fmt_addr0;
+    logic [HALVES_W-1:0] fmt_halves0;
+
+    assign fmt_addr0   = {slot_free_q, fr_srcw_q[HALF_SEL_W]};
+    assign fmt_halves0 = {front_nlines, 1'b0}
+                       - {{(HALVES_W-1){1'b0}}, fr_srcw_q[HALF_SEL_W]};
+
+    logic fmt_primed;
+    logic present;
+    logic fmt_step;
+    logic last_group;
+
+    assign fmt_primed = fmt_active_q && (fmt_pre_q == 2'd2);
+    assign present    = fmt_primed && eng_owned_q && !stall;
+    assign last_group = (fmt_words_q <= GROUP_WORDS);
+
+    // One entry read per priming cycle and per presented group, CLAMPED to the
+    // front row's own half-lines so the read never wanders into a slot a later
+    // row is filling.
+    assign fmt_step = fmt_load
+                      || (fmt_active_q && ((fmt_pre_q != 2'd2) || present));
+    assign ram_ren   = fmt_load ? 1'b1 : (fmt_step && (fmt_halves_q != '0));
+    assign ram_raddr = fmt_load ? fmt_addr0 : fmt_addr_q;
+
+    // The rotate: the group is BANKS words starting `rot` words into the held
+    // entry, so it is the low bank row of {this entry, held entry} shifted by
+    // whole words. A per-row constant shift over 2*BANKS words.
+    logic [2*BANKS*WORD_W-1:0]         rot_src;
+    logic [$clog2(2*BANKS*WORD_W)-1:0] rot_off;
+    logic [BANKS*WORD_W-1:0]           grp_words;
+
+    assign rot_src   = {ram_rdata, hold_q};
+    assign rot_off   = {1'b0, fmt_rot_q, {($clog2(WORD_W)){1'b0}}};
+    assign grp_words = rot_src[rot_off +: BANKS*WORD_W];
+
+    // How many of the group's BANKS words are still inside the row.
+    logic [BANKS-1:0] word_mask;
+    always_comb begin
+        if (fmt_words_q >= GROUP_WORDS) begin
+            word_mask = {BANKS{1'b1}};
+        end else begin
+            word_mask = (16'd1 << fmt_words_q[SEL_W-1:0]) - 16'd1;
+        end
+    end
+
+    // Per-word destination, valid bit and record. `k` is the word's index
+    // INSIDE the group, so every offset below is an elaboration constant and
+    // the arithmetic is BANKS constant adds — no multiplier, no barrel shift.
+    logic [BANKS*SEL_W-1:0]   dst_bank;
+    logic [BANKS*WREC_W-1:0]  word_rec;
+
+    generate
+    for (gk = 0; gk < BANKS; gk++) begin : g_word
+        localparam int unsigned K       = gk;
+        // LINEAR: consecutive destination words. TILE: word k sits at 16-byte
+        // chunk k>>2 of the row, i.e. 64 words per chunk, and at word k&3
+        // inside it (spec §2.7.2's grouped address).
+        localparam int unsigned LIN_OFF  = K;
+        localparam int unsigned TILE_OFF = ((K >> 2) << 6) + (K & 3);
+
+        logic [WADDR_W-1:0] d_lin;
+        logic [WADDR_W-1:0] d_tile_pre;
+        logic [WADDR_W-1:0] d_tile;
+        logic [WADDR_W-1:0] d_word;
+        logic               d_oob;
+        logic               d_valid;
+
+        assign d_lin      = fmt_dstw_q + LIN_OFF[WADDR_W-1:0];
+        assign d_tile_pre = fmt_dstw_q + TILE_OFF[WADDR_W-1:0];
+        // The §2.2 self-keyed intra-tile XOR row swizzle, on the WORD address:
+        // the byte-address form d ^= (d >> 4) & 0x70 divided through by four.
+        assign d_tile     = d_tile_pre
+                          ^ {{(WADDR_W-5){1'b0}}, d_tile_pre[8:6], 2'b00};
+        assign d_word     = hd_tile ? d_tile : d_lin;
+
+        // Clamp-tolerant drop (spec §5.7): a destination outside the
+        // scratchpad is silently dropped. Dropping it is MANDATORY, not
+        // cosmetic — the record's row field is ROW_W bits and would truncate
+        // an out-of-range address into a live row.
+        assign d_oob   = (d_word[WADDR_W-1:SM_WORD_W] != '0);
+        assign d_valid = word_mask[gk] && !d_oob;
+
+        assign dst_bank[gk*SEL_W +: SEL_W] = d_word[SEL_W-1:0];
+        // An invalid record is ALL ZERO — row and data included — so the two
+        // --x-assign modes cannot disagree about what a dropped word carries.
+        assign word_rec[gk*WREC_W  +: WREC_W]  =
+            d_valid ? {1'b1, d_word[SEL_W +: ROW_W],
+                       grp_words[gk*WORD_W +: WORD_W]}
+                    : {WREC_W{1'b0}};
+    end
+    endgenerate
+
+    // Placement: each word's record enters the network at the SOURCE SLOT
+    // equal to its destination bank, and the network runs at identity. The
+    // destination banks of one group are distinct by descriptor legality, so
+    // this AND-OR carries one record per position and the OR never merges.
+    generate
+    for (gp = 0; gp < BANKS; gp++) begin : g_pos
+        localparam int unsigned P = gp;
+        logic [WREC_W-1:0] pos_rec;
+
+        always_comb begin
+            pos_rec = '0;
+            for (int k = 0; k < BANKS; k++) begin
+                if (dst_bank[k*SEL_W +: SEL_W] == P[SEL_W-1:0]) begin
+                    pos_rec = pos_rec | word_rec[k*WREC_W +: WREC_W];
+                end
+            end
+        end
+
+        assign eng_cl_rec[gp*WREC_W +: WREC_W] = pos_rec;
+    end
+    endgenerate
+
+    // Identity controls — the butterfly's only setting that permutes nothing,
+    // which is what lets the formatter own the whole permutation.
+    assign eng_cl_mode  = '0;
+    assign eng_cl_value = '0;
+    assign eng_cl_en    = present;
+
+    // =====================================================================
+    // (b) Write-port grant (spec §5.7) and completion (spec §4.6.2)
+    // =====================================================================
+    logic strm_blocks;
+    assign strm_blocks = SINGLE_PORT && strm_owned_q;
+
+    assign eng_acquire = !eng_owned_q && row_ready && !eng_wr_port_busy_q
+                         && !strm_blocks && !stall;
+
+    logic row_pop;
+    logic desc_done;
+
+    assign row_pop   = present && last_group;
+    assign desc_done = row_pop && front_last;
+    assign fifo_pop  = desc_done;
+
+    assign busy_q = (fifo_size_q != '0) || (rw_cnt_q != '0)
+                    || (slot_cnt_q != '0);
+
+    // =====================================================================
+    // Registered state
+    // =====================================================================
+
+    // ---- transport request slot -------------------------------------------
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            mem_rd_req_valid_q <= 1'b0;
+        end else begin
+            mem_rd_req_valid_q <= line_issue;
+        end
+    end
+
+    // no-reset: the request payload is only consumed while
+    // mem_rd_req_valid_q (reset) is set, and every issue loads it in full.
+    always_ff @(posedge clk) begin
+        if (line_issue) begin
+            mem_rd_req_addr_q <= {issue_line, {$clog2(LINE_BYTES){1'b0}}};
+            mem_rd_req_id_q   <= ID_BASE + {{(ID_W-SLOT_W){1'b0}}, slot_alloc_q};
+        end
+    end
+
+    // ---- the issue walker --------------------------------------------------
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            iw_row_q      <= '0;
+            iw_srcw_q     <= '0;
+            iw_unissued_q <= '0;
+        end else if (!stall) begin
+            if (line_issue) begin
+                iw_unissued_q <= iw_unissued_next;
+                if (row_start) begin
+                    iw_row_q  <= iw_row_q + {{(R_W-1){1'b0}}, 1'b1};
+                    iw_srcw_q <= row_srcw + hd_sw;
+                end
+            end
+            // The descriptor retires: whichever descriptor becomes the head
+            // starts at its own row 0. Its rows cannot have been started —
+            // the walker only ever runs the committed FIFO front.
+            if (desc_done) begin
+                iw_row_q <= '0;
+            end
+        end
+    end
+
+    // no-reset: iw_line_q is read only while iw_unissued_q (reset) is
+    // non-zero, and the row start that makes it non-zero loads it.
+    always_ff @(posedge clk) begin
+        if (!stall && line_issue) begin
+            iw_line_q <= issue_line + {{(LADR_W-1){1'b0}}, 1'b1};
+        end
+    end
+
+    // ---- row-window control and the slot ring ------------------------------
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            rw_head_q    <= '0;
+            rw_tail_q    <= '0;
+            rw_back_q    <= '0;
+            rw_cnt_q     <= '0;
+            slot_alloc_q <= '0;
+            slot_free_q  <= '0;
+            slot_cnt_q   <= '0;
+        end else if (!stall) begin
+            if (rw_push) begin
+                rw_back_q <= rw_tail_q;
+                rw_tail_q <= (rw_tail_q == RW_PTR_LAST)
+                             ? {RW_PTR_W{1'b0}}
+                             : (rw_tail_q + {{(RW_PTR_W-1){1'b0}}, 1'b1});
+            end
+            if (row_pop) begin
+                rw_head_q   <= (rw_head_q == RW_PTR_LAST)
+                               ? {RW_PTR_W{1'b0}}
+                               : (rw_head_q + {{(RW_PTR_W-1){1'b0}}, 1'b1});
+                slot_free_q <= slot_free_q + front_nlines[SLOT_W-1:0];
+            end
+            rw_cnt_q <= rw_cnt_q
+                      + (rw_push  ? {{(RW_CNT_W-1){1'b0}}, 1'b1} : '0)
+                      - (row_pop  ? {{(RW_CNT_W-1){1'b0}}, 1'b1} : '0);
+            if (line_issue) begin
+                slot_alloc_q <= slot_alloc_q + {{(SLOT_W-1){1'b0}}, 1'b1};
+            end
+            slot_cnt_q <= slot_cnt_q
+                        + (line_issue ? {{(SLOT_CNT_W-1){1'b0}}, 1'b1} : '0)
+                        - (row_pop    ? front_nlines : '0);
+        end
+    end
+
+    // ---- row-window entries ------------------------------------------------
+    // A decoded write per entry: an entry is created by the push that issues
+    // its first line, incremented by every later line of the same row, and
+    // decremented by each of that row's returning responses. The push and a
+    // decrement cannot name one entry (a fresh row has nothing outstanding),
+    // but an increment and a decrement can, so both terms apply together.
+    generate
+    for (gi = 0; gi < RWIN; gi++) begin : g_rwin
+        localparam int unsigned IDX = gi;
+        logic sel_push;
+        logic sel_inc;
+        logic sel_dec;
+
+        assign sel_push = rw_push    && (rw_tail_q     == IDX[RW_PTR_W-1:0]);
+        assign sel_inc  = line_issue && (issue_row_idx == IDX[RW_PTR_W-1:0]);
+        assign sel_dec  = resp_fire  && (resp_row_idx  == IDX[RW_PTR_W-1:0]);
+
+        always_ff @(posedge clk) begin
+            if (!rst_n) begin
+                rw_out_q[gi*LN_W +: LN_W] <= '0;
+            end else if (!stall) begin
+                rw_out_q[gi*LN_W +: LN_W] <=
+                      (sel_push ? {LN_W{1'b0}} : rw_out_q[gi*LN_W +: LN_W])
+                    + (sel_inc  ? {{(LN_W-1){1'b0}}, 1'b1} : {LN_W{1'b0}})
+                    - (sel_dec  ? {{(LN_W-1){1'b0}}, 1'b1} : {LN_W{1'b0}});
+            end
+        end
+
+        // no-reset: entry gi's shape is read only while it is inside the
+        // window (rw_cnt_q, reset), and the push that admits it loads both.
+        always_ff @(posedge clk) begin
+            if (!stall && sel_push) begin
+                rw_nlines_q[gi*LN_W +: LN_W] <= row_nlines;
+                rw_last_q[gi] <= (iw_row_q + {{(R_W-1){1'b0}}, 1'b1}) == hd_r;
+            end
+        end
+    end
+    endgenerate
+
+    // ---- slot -> row map ---------------------------------------------------
+    // no-reset: slot gs's entry is read only under `resp_fire` (whose
+    // `mem_resp_valid_q` term is reset at the transport), and only at the index
+    // `resp_fire` names.
+    //
+    // WHY THAT QUALIFIER IS ENOUGH, INCLUDING ACROSS RESET. `resp_fire` alone
+    // does not prove the slot was ever written — a response arriving after a
+    // mid-flight reset would index `rw_out_q` at whatever this array powered up
+    // holding. What rules that out is spec §6.6: reset is a WHOLE-SM event, so
+    // the transport and its in-flight reads are reset with this unit and no
+    // response can outlive one. The engine is otherwise the sole producer of
+    // its own id range, so every response it pops answers a request it issued,
+    // and that issue wrote this entry.  A reset that quiesced only this unit
+    // would break the argument, which is why the clause names §6.6 rather than
+    // asserting the causal chain on its own.
+    generate
+    for (gs = 0; gs < SLOTS; gs++) begin : g_slot_row
+        localparam int unsigned SID = gs;
+        always_ff @(posedge clk) begin
+            if (!stall && line_issue && (slot_alloc_q == SID[SLOT_W-1:0])) begin
+                slot_row_q[gs*RW_PTR_W +: RW_PTR_W] <= issue_row_idx;
+            end
+        end
+    end
+    endgenerate
+
+    // ---- the front-row walker ----------------------------------------------
+    // Loaded from the descriptor on its FIRST row's start (so a descriptor
+    // costs no separate load cycle) and stepped as each row retires.
+    logic fr_load;
+    assign fr_load = rw_push && iw_first_row;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            fr_srcw_q <= '0;
+            fr_dstw_q <= '0;
+            fr_grpw_q <= '0;
+            fr_row_q  <= '0;
+        end else if (!stall) begin
+            if (fr_load) begin
+                fr_srcw_q <= hd_gw;
+                fr_dstw_q <= hd_dw;
+                fr_grpw_q <= hd_dw;
+                fr_row_q  <= '0;
+            end else if (row_pop) begin
+                fr_srcw_q <= fr_srcw_q + hd_sw;
+                fr_dstw_q <= fr_dstw_next;
+                fr_grpw_q <= fr_grpw_next;
+                fr_row_q  <= fr_row_q + {{(R_W-1){1'b0}}, 1'b1};
+            end
+        end
+    end
+
+    // ---- the formatter -----------------------------------------------------
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            fmt_active_q <= 1'b0;
+            fmt_pre_q    <= 2'd0;
+            fmt_halves_q <= '0;
+        end else if (!stall) begin
+            if (fmt_load) begin
+                fmt_active_q <= 1'b1;
+                fmt_pre_q    <= 2'd1;
+                fmt_halves_q <= fmt_halves0 - {{(HALVES_W-1){1'b0}}, 1'b1};
+            end else if (fmt_active_q) begin
+                if (fmt_pre_q != 2'd2) begin
+                    fmt_pre_q <= fmt_pre_q + 2'd1;
+                end
+                if (fmt_step && (fmt_halves_q != '0)) begin
+                    fmt_halves_q <= fmt_halves_q - {{(HALVES_W-1){1'b0}}, 1'b1};
+                end
+                if (row_pop) begin
+                    fmt_active_q <= 1'b0;
+                    fmt_pre_q    <= 2'd0;
+                end
+            end
+        end
+    end
+
+    // no-reset: the formatter's datapath registers are read only while
+    // fmt_active_q (reset) is set, and the load writes every one of them.
+    always_ff @(posedge clk) begin
+        if (!stall) begin
+            if (fmt_load) begin
+                fmt_addr_q  <= fmt_addr0 + {{(ENT_AW-1){1'b0}}, 1'b1};
+                fmt_rot_q   <= fr_srcw_q[SEL_W-1:0];
+                fmt_dstw_q  <= fr_dstw_q;
+                fmt_words_q <= hd_words;
+            end else if (fmt_active_q) begin
+                if (fmt_step) begin
+                    fmt_addr_q <= fmt_addr_q + {{(ENT_AW-1){1'b0}}, 1'b1};
+                end
+                if (present) begin
+                    fmt_dstw_q  <= fmt_dstw_q
+                                 + (hd_tile ? {{(WADDR_W-9){1'b0}}, 9'd256}
+                                            : {{(WADDR_W-5){1'b0}}, 5'd16});
+                    fmt_words_q <= last_group ? '0 : (fmt_words_q - GROUP_WORDS);
+                end
+            end
+        end
+    end
+
+    // The lookahead hold. Written on the second priming cycle (where the first
+    // entry lands on the RAM's read bus) and on every presentation, so the
+    // pair {read bus, hold} always names the two entries the NEXT group needs.
+    // no-reset: hold_q is read only under fmt_primed, whose enabling counter
+    // is reset.
+    always_ff @(posedge clk) begin
+        if (!stall && fmt_active_q && ((fmt_pre_q == 2'd1) || present)) begin
+            hold_q <= ram_rdata;
+        end
+    end
+
+    // ---- the write-port grant ----------------------------------------------
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            eng_owned_q <= 1'b0;
+        end else if (!stall) begin
+            if (eng_acquire) begin
+                eng_owned_q <= 1'b1;
+            end else if (eng_owned_q && !row_ready) begin
+                eng_owned_q <= 1'b0;
+            end
+        end
+    end
+
+    // ---- completion --------------------------------------------------------
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            comp_valid_q <= 1'b0;
+        end else begin
+            comp_valid_q <= desc_done;
+        end
+    end
+
+    // no-reset: comp_warp_q is only consumed while comp_valid_q (reset) is
+    // set, and the completion that sets it loads the warp.
+    always_ff @(posedge clk) begin
+        if (desc_done) begin
+            comp_warp_q <= hd_warp;
+        end
+    end
+
+    // =====================================================================
+    // Signals the unit deliberately does not read
+    // =====================================================================
+    // The descriptor's low base/stride bits are architecturally ZERO (spec
+    // §2.7.2's legality rules, enforced at issue), so no address arithmetic
+    // here re-derives them; and the covering-line count above LN_W bits is the
+    // "a row fits the line-buffer file" input contract, whose violation is
+    // undefined rather than clamped. Sunk here rather than left dangling so
+    // the lint gate keeps its teeth everywhere else.
+    logic unused_sink;
+    assign unused_sink = (|hd_g[1:0]) && (|hd_d[1:0]) && (|hd_s[1:0])
+                      && (|hd_l[1:0])
+                      && (|row_nlines_full[WORDS_W:LN_W])
+                      && (|row_span[LW_W-1:0])
+                      && (|resp_slot_full[ID_W-1:SLOT_W])
+                      && (|beat_slot_full[ID_W-1:SLOT_W]);
+
+endmodule

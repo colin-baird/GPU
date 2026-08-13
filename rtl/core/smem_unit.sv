@@ -348,7 +348,12 @@ module smem_unit #(
     //   1: it is a CLIENT of the write network — it presents per-source-slot
     //      records and its own network controls, which enter through a 2:1
     //      input mux, and every bank write in the unit is then a delivered
-    //      record. Its TILE rows are in-family by descriptor legality.
+    //      record. Its rows are CONFLICT-FREE by descriptor legality (spec
+    //      §2.7.2's alignment rules put a row's words one per bank in both
+    //      modes), which is a different claim from being in the butterfly's
+    //      XOR/force family: natural source order is NOT in that family for
+    //      most groups, so the engine PLACES each word at the slot equal to
+    //      its destination bank and drives the controls at identity.
     //   0: it drives the bank write ports directly through a 2:1 port mux and
     //      the write network stays SIMT-only.
     // Exclusivity with a draining SHST is the grant protocol's either way — an

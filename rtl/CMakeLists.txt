@@ -1952,3 +1952,69 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
         add_test(NAME rtl_tb_prio_lowest_oh_x${xmode} COMMAND ${_tb_ploh})
     endforeach()
 endif()
+
+# --- Copy engine (spec 2.7 / 4.6.2 / 5.3.4 / 5.7): copy_engine -------------
+# Registered as one self-contained appended block (L0 gates + the TB in both X
+# modes) so parallel unit work merges without touching a shared list.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME copy_engine TOP copy_engine FLIST copy_engine.f)
+    # The single-port scratchpad fallback (spec 5.7's shared_mem_dual_port =
+    # false, streamer > engine > SIMT) takes a different elaboration path -- the
+    # streamer's grant joins the acquire term instead of folding away -- so it
+    # must stay lint-clean on its own.
+    add_rtl_unit(NAME copy_engine_single_port TOP copy_engine
+                 FLIST copy_engine.f VFLAGS -GSINGLE_PORT=1)
+    # A shallower command queue is the smallest legal `fifo_ram` depth and moves
+    # the occupancy widths the scheduler's gate reads, so that elaboration path
+    # must stay clean too.
+    add_rtl_unit(NAME copy_engine_shallow_fifo TOP copy_engine
+                 FLIST copy_engine.f VFLAGS -GFIFO_DEPTH=4)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # copy_engine: SMOKE coverage only (rtl/CLAUDE.md's settle-first
+    # test-authoring rule) -- the unit has not seen its fit probe and the
+    # formatter's rotate and record-placement cones are the shapes most likely
+    # to move on a timing round, so this is the mechanical per-new-module gate
+    # rather than a directed L1 suite. The DUT is standalone, so the TB stands
+    # in for every neighbor: a transport model built from lsu_mem_if's SM face
+    # (unconditional read acceptance, four id- and index-tagged beats per line
+    # in issue order, metadata visible one cycle after a read's last beat), a
+    # scratchpad write-port stub driving eng_wr_port_busy_q, and the provisional
+    # dispatch/completion faces. The reference is the DESCRIPTOR expanded by
+    # hand from spec 2.7.2 / 4.6.2 / 5.7 -- covering line reads per row with no
+    # reuse, ceil(L/64) conflict-free groups per row, each word placed at the
+    # source slot equal to its destination bank with row = (d >> 6) & 0x1FF,
+    # out-of-range words dropped -- never the DUT and never the simulator.
+    # Covered, 13 cases: a LINEAR descriptor whose rows start mid-line and
+    # straddle two covering lines (so every group straddles two buffer entries),
+    # a row spanning THREE covering lines whose entry walk crosses two slot
+    # boundaries, the row-start/front-row-landing overlap cycle (a read-slot
+    # gate pins the walker so the window holds one entry when the last response
+    # pops; the first group must be presented two cycles later), a TILE
+    # descriptor whose single group spreads over four swizzled tile rows, the
+    # clamp-tolerant OOB drop with a partially valid group, FIFO-order
+    # completion with warp tags across three descriptors from warps 1, 5 and 6,
+    # command FIFO fill/backpressure, the in-flight budget capping line reads at
+    # COPY_MAX_INFLIGHT, cache priority on the shared read slot, never
+    # truncating a draining SHST, the top-of-unit freeze (no pop, no issue, no
+    # presentation, no completion, grant held), the idle-engine inertness
+    # property of spec 5.3.4, and reset. SVA, mutation arms and L2/L3 wait on
+    # the settled shape and on a boundary capture at these edges. Both X modes
+    # (rule 5).
+    rtl_read_filelist(COPY_ENGINE_FILES copy_engine.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_copy tb_rtl_copy_engine_x${xmode})
+        add_executable(${_tb_copy} tb/copy_engine/tb_copy_engine.cpp)
+        target_link_libraries(${_tb_copy} PRIVATE catch_main)
+        target_include_directories(${_tb_copy} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/smem_common)
+        verilate(${_tb_copy}
+                 SOURCES ${COPY_ENGINE_FILES}
+                 TOP_MODULE copy_engine
+                 PREFIX Vcopy_engine
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_copy_engine_x${xmode} COMMAND ${_tb_copy})
+    endforeach()
+endif()
