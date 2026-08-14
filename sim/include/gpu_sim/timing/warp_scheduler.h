@@ -278,8 +278,9 @@ public:
     static constexpr uint32_t kDivideTravelWindow = 3;
 
     // Cycles from a TMEMRD's ISSUE to the cycle it actually reads TMEM: the
-    // two REGISTERED forward edges issue -> operand collect -> ALU execute
-    // (spec sec 7.1 pins the TMEM read to the execute stage). The lookahead
+    // two REGISTERED forward edges issue -> operand collect -> the ALU's
+    // first execute stage EX0 (spec sec 7.1 pins the TMEM read to the execute
+    // stage; the row must stand by the EX3 resolve). The lookahead
     // the parity issue gate projects onto the orchestrator's accumulate-read
     // schedule.
     static constexpr uint32_t kTmemrdExecuteLookahead = 2;

@@ -549,9 +549,9 @@ handled differently.
    the `commit()`-gate: a stalled stage skips the flip and the held
    value is retained. Recomputed by `evaluate()` from committed state.
    A pipe slot that `evaluate()` unconditionally re-stages every tick is
-   category 1, not category 2: the ALU's `ex0_*`/`ex1_*` slots restage
-   from the single-tick accept wire and the prior slot's committed value
-   on every `evaluate()`, so a stalled cycle's skipped commit leaves the
+   category 1, not category 2: the ALU's `ex0_*`/`ex1_*`/`ex2_*` slots
+   restage from the single-tick accept wire and the prior slot's committed
+   value on every `evaluate()`, so a stalled cycle's skipped commit leaves the
    committed values for an identical re-evaluation and nothing needs
    `seed_next()` — `ALUUnit::seed_next()` is an empty body.
    `PulseReg<T>`-backed command slots (cache `load_cmd_` / `store_cmd_`,

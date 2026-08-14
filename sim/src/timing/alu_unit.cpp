@@ -7,8 +7,8 @@ void ALUUnit::accept(const DispatchInput& input, uint64_t cycle) {
     // accept() stages the EX0 slot (the op's dispatch-face cycle) and marks
     // the tick via the accept wire; evaluate() folds the wire into
     // ex0_valid_'s staging so a tick with no accept stages EX0 empty. The
-    // op then advances ex0 -> ex1 -> EX2 resolve, one stage per non-stalled
-    // cycle.
+    // op then advances ex0 -> ex1 -> ex2 -> EX3 resolve, one stage per
+    // non-stalled cycle.
     accepted_this_tick_.drive(true);
     ex0_input_.set_next(input);
     ex0_cycle_.set_next(cycle);
@@ -31,19 +31,22 @@ void ALUUnit::evaluate() {
     // The result buffer is a plain double-buffered pipeline register — assign
     // it fresh every cycle. The fully pipelined ALU produces at most one
     // result per cycle, so the default is "no result"; the op resolving in
-    // EX2 (if any) overwrites it below.
+    // EX3 (if any) overwrites it below.
     result_buffer_.set_next(WritebackEntry{});
 
     // ---- pipe advance ------------------------------------------------------
     // EX0 stages from the accept wire (a no-accept tick stages it empty);
-    // EX1 stages from EX0's committed value. On a writeback-stall cycle the
-    // gated commit() drops these stagings and the committed slots hold, so
-    // the re-run evaluate() re-stages identically — the whole pipe freezes
-    // in lockstep, matching the RTL's !wb_stall rank gates.
+    // each deeper rank stages from the one ahead of it. On a writeback-stall
+    // cycle the gated commit() drops these stagings and the committed slots
+    // hold, so the re-run evaluate() re-stages identically — the whole pipe
+    // freezes in lockstep, matching the RTL's !wb_stall rank gates.
     ex0_valid_.set_next(accepted_this_tick_.value());
     ex1_valid_.set_next(ex0_valid_.current());
     ex1_input_.set_next(ex0_input_.current());
     ex1_cycle_.set_next(ex0_cycle_.current());
+    ex2_valid_.set_next(ex1_valid_.current());
+    ex2_input_.set_next(ex1_input_.current());
+    ex2_cycle_.set_next(ex1_cycle_.current());
 
     // The redirect is a COMBINATIONAL-backward transient. Reset it at the top
     // of every evaluate() so a stalled re-run, or a cycle with no mispredict,
@@ -54,9 +57,9 @@ void ALUUnit::evaluate() {
         next_redirect_.drive(*redirect_override_);
     }
 
-    // processed_this_cycle_ is driven unconditionally from the EX2 occupancy
+    // processed_this_cycle_ is driven unconditionally from the EX3 occupancy
     // (so reset would be redundant).
-    processed_this_cycle_.drive(ex1_valid_.current());
+    processed_this_cycle_.drive(ex2_valid_.current());
 
     // The combinational-backward writeback stall (arbiter runs first in the
     // sweep). It gates BOTH the ALU's own commit() and, here, the JOIN
@@ -87,11 +90,11 @@ void ALUUnit::evaluate() {
     join_drain_remaining_.set_next(drain_remaining);
     join_drain_warp_.set_next(drain_warp);
 
-    // EX2: resolve + writeback for the op that has traversed the pipe —
-    // committed state, two cycles behind its dispatch-face cycle (the RTL's
-    // EX2; ledger D1, adopted).
-    if (ex1_valid_.current()) {
-        const DispatchInput& in = ex1_input_.current();
+    // EX3: resolve + writeback for the op that has traversed the pipe —
+    // committed state, three cycles behind its dispatch-face cycle (the RTL's
+    // EX3).
+    if (ex2_valid_.current()) {
+        const DispatchInput& in = ex2_input_.current();
         // Only writeback ops present a result to the writeback arbiter. The
         // ALU is GPRF-only; a GPRF writeback is (has_rd && rd != 0). TMEMRD
         // (TMEM row -> GPR, spec §4.6) runs on the ALU as an ordinary
@@ -118,7 +121,7 @@ void ALUUnit::evaluate() {
         rb.source_unit = ExecUnit::ALU;
         rb.pc = in.pc;
         rb.raw_instruction = in.decoded.raw;
-        rb.issue_cycle = ex1_cycle_.current();
+        rb.issue_cycle = ex2_cycle_.current();
         // Carry the per-lane active mask this op executed under (spec sec
         // 2.6/4.7). Timing/observability-only — the functional model already
         // applied the masked GPRF write at execute. Full mask on uniform code.

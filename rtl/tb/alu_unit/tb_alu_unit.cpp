@@ -1,8 +1,8 @@
 // Smoke TB for alu_unit, the four-stage fully pipelined 32-lane integer
 // unit + local dispatch controller (spec §4.5/§4.6) and §4.7 FIXED_ALU
 // writeback client. The unit's schedule (its header ledger D2,
-// user-authorized and NOT yet realigned into the sim/spec, which still
-// carry offset 5): the dispatch face cycle is EX0 (decode + the broadcast
+// user-authorized and adopted into the sim, the spec and the reference
+// traces): the dispatch face cycle is EX0 (decode + the broadcast
 // rank), the next is EX1 (the lane candidates + raw compares), the next is
 // EX2 (select + reduce), the next is EX3 — side effects (redirect, shadow
 // clear, push, JOIN outcome consumption) appear during EX3, and the fx face

@@ -147,17 +147,17 @@ constexpr std::array<uint32_t, kExecUnitCount> kUnitIterationLatency = [] {
 // path is REGISTERED, contributing 3 cycles of pipeline depth across the
 // chain. The live scheduler uses compute_issue_to_writeback_offset(unit,
 // configured_mul_depth); this default table is retained for tests that
-// explicitly bind the default. TMEMRD runs on the ALU (offset 5, an ordinary
+// explicitly bind the default. TMEMRD runs on the ALU (offset 6, an ordinary
 // GPRF writeback); TMMA/TMEMLD/TMEMZ run on the TENSOR orchestrator, which is
 // entirely off-arbiter (spec sec 4.6.1, 4.7) and reserves NO GPRF bitmap slot
 // (offset 0) — its completion timing is governed by the orchestrator's own
 // stream/FIFO schedule, not a reserved-slot offset.
 constexpr std::array<uint32_t, kExecUnitCount> kIssueToWritebackOffset = [] {
     std::array<uint32_t, kExecUnitCount> t{};
-    t[exec_unit_index(ExecUnit::ALU)]      = 5;                      // 2 pipe stages + 3
+    t[exec_unit_index(ExecUnit::ALU)]      = 6;                      // 3 pipe stages + 3
                                                                      // REGISTERED edges
                                                                      // (the RTL EX0/EX1/
-                                                                     // EX2 shape)
+                                                                     // EX2/EX3 shape)
     t[exec_unit_index(ExecUnit::MULTIPLY)] =                         // (stages-1) + 3
         kMulPipelineStages + 2 +                                     //   + lane-drain tail:
         (compute_multiply_drain_groups(kNumMultiplyLanes) - 1);      //   last group enters
@@ -186,11 +186,12 @@ inline constexpr uint32_t compute_issue_to_writeback_offset(
     uint32_t offset = 0;
     switch (unit) {
         case ExecUnit::ALU:
-            // The ALU is a 3-stage pipeline (EX0 broadcast/decode, EX1 lane
-            // datapath, EX2 resolve/writeback — spec sec 4.6): 2 internal
-            // stage boundaries + the 3 REGISTERED edges of the issue path.
-            // Fully pipelined — the offset is depth, never spacing.
-            offset = 5;
+            // The ALU is a 4-stage pipeline (EX0 broadcast/decode, EX1 lane
+            // compute, EX2 select/reduce, EX3 resolve/writeback — spec sec
+            // 4.6): 3 internal stage boundaries + the 3 REGISTERED edges of
+            // the issue path. Fully pipelined — the offset is depth, never
+            // spacing.
+            offset = 6;
             break;
         case ExecUnit::MULTIPLY:
             // The last of the ceil(WARP_SIZE/lanes) lane-groups enters the

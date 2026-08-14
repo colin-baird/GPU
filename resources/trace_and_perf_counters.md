@@ -235,7 +235,7 @@ are exhaustively enumerated in
 | `FETCH` | Warp owns the committed fetch output this cycle. |
 | `DECODE_PENDING` | Decode is holding a staged instruction for this warp (either because the buffer is full or the staged entry has not yet committed). |
 | `OPERAND_COLLECT` | Warp is resident in the operand collector. |
-| `EXECUTE_ALU` | An ALU instruction for this warp occupies one of the ALU pipeline's registered stages (EX1 or EX2 — spec §4.6's 3-stage ALU). |
+| `EXECUTE_ALU` | An ALU instruction for this warp occupies one of the ALU pipeline's registered stages (EX1, EX2 or EX3 — spec §4.6's 4-stage ALU). |
 | `EXECUTE_MUL` | This warp has one or more entries in the multiplier pipeline snapshot. |
 | `EXECUTE_DIV` | Warp is the resident of the iterative divide unit. |
 | `EXECUTE_SFU` | Warp is the resident of the SFU unit (raw TLOOKUP or PWL function). |
@@ -1155,8 +1155,8 @@ staging site.
   scoreboard-clear pulses (`WB` with `rd != 0`, visible `+1`), and the stall
   wire's assertion schedule (`WB_STALL`).
 - **Schedule equalities**: for an `ALU`-unit `ISSUE` at cycle `c` with
-  `has_rd` and `rd != 0`, the matching `WB FIXED` appears at `c + 4`
-  (opcol-latch to arbiter-consume — the §4.7 issue→consume offset 5 minus the
+  `has_rd` and `rd != 0`, the matching `WB FIXED` appears at `c + 5`
+  (opcol-latch to arbiter-consume — the §4.7 issue→consume offset 6 minus the
   scheduler edge the `ISSUE` record already sits past), displaced only by
   intervening `WB_STALL` cycles. The MULTIPLY/SFU/DIVIDE offsets follow the
   §4.7 table the same way.

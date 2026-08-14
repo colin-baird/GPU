@@ -50,18 +50,18 @@
 //       resolve cones and the EX0 broadcast stage (round 7, user decision)
 //       bought the fan-out class after two schedule-free rounds and two
 //       harness rounds proved it real. Full pipelining is preserved.
-//   D2 (USER-AUTHORIZED 2026-08-13, **NOT yet realigned — OPEN**): §4.7
-//       issue→arbiter offset 5 → 6 — the EX2 SELECT/REDUCE rank, splitting
-//       the three P35 residual families that all ran compute-and-select in
-//       one cycle (the fn result-select chain behind the shifter, the branch
-//       compares in series with the cond select, and the reduce→flush→output
-//       cone). Full pipelining is preserved. The §4.2 redirect asserts
-//       during EX3 = N+5, the branch shadow spans the five issue→resolve
-//       edges, and the scheduler's writeback bitmap would reserve at offset
-//       6 (TMEMRD included). The sim's ALUUnit is still the 3-stage mirror
-//       and spec §4.6/§4.7 plus the reference traces still carry offset 5:
-//       they realign once, at this unit's convergence. Ledger state: D1
-//       ADOPTED, D2 OPEN.
+//   D2 (USER-AUTHORIZED 2026-08-13) — **ADOPTED into the sim, the spec and
+//       the reference traces at the convergence realignment (same day)**:
+//       §4.7 issue→arbiter offset 5 → 6 — the EX2 SELECT/REDUCE rank,
+//       splitting the three P35 residual families that all ran
+//       compute-and-select in one cycle (the fn result-select chain behind
+//       the shifter, the branch compares in series with the cond select, and
+//       the reduce→flush→output cone). Full pipelining is preserved. The
+//       §4.2 redirect asserts during EX3 = N+5, the branch shadow spans the
+//       five issue→resolve edges, and the scheduler's writeback bitmap
+//       reserves at offset 6 (TMEMRD included).
+// Ledger state: EMPTY — D1 and D2 both ADOPTED; sim, spec §4.6/§4.7 and the
+// reference traces all carry the four-stage offset-6 schedule.
 //
 // SELF-SELECT (§4.5 pull model). The unit acts iff dp_valid_q and
 // dp_bundle_q.unit == dispatch_pkg::UNIT_ALU. There is no accept

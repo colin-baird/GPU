@@ -267,7 +267,7 @@ TEST_CASE("Panic: no architectural commit after fault registration (boundary win
 
     const uint32_t kFirstReg = 8;
     const uint32_t kNumWrites = 22;  // worker writes x8..x29 (branch-free)
-    const uint32_t kBusywork = 4;    // warp0 delay before its EBREAK (distinct regs x2..x5)
+    const uint32_t kBusywork = 5;    // warp0 delay before its EBREAK (distinct regs x2..x6)
 
     // Index math for the byte-offset branch/JAL targets.
     const uint32_t worker_idx = 3;                       // 0x0c
@@ -285,7 +285,7 @@ TEST_CASE("Panic: no architectural commit after fault registration (boundary win
         r.model.instruction_memory().write(idx++, ADDI(kFirstReg + k, 0, 100 + k));
     }
     r.model.instruction_memory().write(idx++, ECALL());        // warp1 backstop
-    // W0PATH: independent busywork to DISTINCT regs x2..x5 (source x0 -> no RAW,
+    // W0PATH: independent busywork to DISTINCT regs x2..x6 (source x0 -> no RAW,
     // distinct dest -> no WAW, so warp0 runs at full RR cadence), then EBREAK.
     for (uint32_t k = 0; k < kBusywork; ++k) {
         r.model.instruction_memory().write(idx++, ADDI(2 + k, 0, static_cast<int32_t>(k + 1)));

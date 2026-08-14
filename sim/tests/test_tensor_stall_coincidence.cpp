@@ -194,11 +194,13 @@ TEST_CASE("TensorStallCoincidence: a writeback-stall cycle never carries a tenso
     // own client cadence and miss schedule (sec 5.3) both set it — so the
     // phase that puts a completion next to a stall is chosen against a
     // measurement rather than derived, and it has to be re-measured whenever
-    // either period moves. Measured coincidence counts across the sweep: 3
-    // yields 1, 7 yields 21, 11 yields 19, and 5 and 9 yield none. 7 is taken
-    // because it is the peak rather than a knife edge — the claim needs only
-    // one coincidence, and twenty-one of them is margin against phase drift.
-    constexpr int32_t kTensorPhasePrologue = 7;
+    // either period moves. Measured coincidence counts across the sweep: 19
+    // yields 6, 18 yields 4, 15 and 16 yield 4 each, 20 yields 1, and 14, 17
+    // and 22 yield none. 19 is taken because it is the peak and its
+    // neighbour at 18 is also non-zero, so it is not a knife edge — the
+    // claim needs only one coincidence, and six of them is margin against
+    // phase drift.
+    constexpr int32_t kTensorPhasePrologue = 19;
 
     SimConfig config;
     config.num_warps = 4;
@@ -266,9 +268,9 @@ TEST_CASE("TensorStallCoincidence: a writeback-stall cycle never carries a tenso
     }
 
     Stats stats;
-    // Budget sized for the 3-stage ALU schedule (spec sec 4.6): each mem-loop
-    // iteration carries a BNE resolve at issue+4 and two RAW ALU-chain links
-    // at +6, so the composed 4-warp run lands well past 20k cycles.
+    // Budget sized for the 4-stage ALU schedule (spec sec 4.6): each mem-loop
+    // iteration carries a BNE resolve at issue+5 and two RAW ALU-chain links
+    // at +7, so the composed 4-warp run lands well past 20k cycles.
     RunResult r = run_and_record(config, model, stats, 40000);
     REQUIRE(r.completed);
 

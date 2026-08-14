@@ -382,8 +382,8 @@ TEST_CASE("WritebackArbiter: a buffered divide does NOT preempt a fixed unit",
 
     // Advance the divide one evaluate/commit so its 1-iteration result lands in
     // the completion FIFO. (No arbiter commit, so it stays buffered.) The ALU
-    // is a 1-cycle unit; re-accept it on the contended cycle so its result is
-    // freshly present that cycle.
+    // holds a result for only one cycle; re-accept it so its result is freshly
+    // present on the contended cycle.
     div.seed_next();
     div.evaluate();
     div.commit();
@@ -391,11 +391,11 @@ TEST_CASE("WritebackArbiter: a buffered divide does NOT preempt a fixed unit",
     REQUIRE_FALSE(div.current_writeback_due());  // not yet at the reserved slot
 
     // Re-prime the ALU so it presents a committed result on the contended
-    // cycle: the accepted op traverses the 3-stage pipe (EX0/EX1/EX2, spec
-    // sec 4.6), producing its result on the third evaluate/commit.
+    // cycle: the accepted op traverses the 4-stage pipe (EX0/EX1/EX2/EX3,
+    // spec sec 4.6), producing its result on the fourth evaluate/commit.
     alu.seed_next();
     alu.accept(alu_in, 0);
-    for (int k = 0; k < 3; ++k) {
+    for (int k = 0; k < 4; ++k) {
         alu.evaluate();
         alu.commit();
     }

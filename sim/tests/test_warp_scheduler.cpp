@@ -411,12 +411,12 @@ TEST_CASE("WarpScheduler: stalls on writeback-bitmap contention", "[scheduler]")
 
     // test_reserve_writeback_slot stamps writeback_bitmap_[head + offset]
     // pre-evaluate. evaluate() first clears the old head and advances
-    // bitmap_head_ by 1, then the gate checks writeback_bitmap_[head + 5] for
-    // an ALU op (ALU issue->writeback offset is 5 — the 3-stage pipe plus
-    // three REGISTERED forward edges). Reserving at offset 6 here lands
-    // exactly on (post-advance head) + 5, so the gate sees the collision.
+    // bitmap_head_ by 1, then the gate checks writeback_bitmap_[head + 6] for
+    // an ALU op (ALU issue->writeback offset is 6 — the 4-stage pipe plus
+    // three REGISTERED forward edges). Reserving at offset 7 here lands
+    // exactly on (post-advance head) + 6, so the gate sees the collision.
     f.scheduler->seed_next();
-    f.scheduler->test_reserve_writeback_slot(ExecUnit::ALU, 6);
+    f.scheduler->test_reserve_writeback_slot(ExecUnit::ALU, 7);
 
     f.scoreboard.seed_next();
     f.scheduler->evaluate();

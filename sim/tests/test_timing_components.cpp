@@ -388,12 +388,13 @@ TEST_CASE("OperandCollector: TMMA gathers in one cycle like a standard op",
     REQUIRE(opcoll.current_output()->decoded.target_unit == ExecUnit::TENSOR);
 }
 
-TEST_CASE("ALUUnit: accepted work traverses the 3-stage pipe to writeback",
+TEST_CASE("ALUUnit: accepted work traverses the 4-stage pipe to writeback",
           "[timing]") {
-    // The ALU is a 3-stage pipeline (EX0/EX1/EX2, spec sec 4.6): an accepted
-    // op occupies EX0 after its accept tick, EX1 the next, and produces its
-    // result at the end of its EX2 tick. accept() presents the dispatch face
-    // for ONE tick; evaluate() captures it into the EX0 slot.
+    // The ALU is a 4-stage pipeline (EX0/EX1/EX2/EX3, spec sec 4.6): an
+    // accepted op occupies EX0 after its accept tick, EX1 the next, EX2 the
+    // next, and produces its result at the end of its EX3 tick. accept()
+    // presents the dispatch face for ONE tick; evaluate() captures it into
+    // the EX0 slot.
     Stats stats;
     ALUUnit alu(stats);
     auto issue = make_issue_output(i_type(1, 0, isa::FUNCT3_ADD_SUB, 5, isa::OP_ALU_I));
@@ -409,7 +410,12 @@ TEST_CASE("ALUUnit: accepted work traverses the 3-stage pipe to writeback",
     REQUIRE(alu.current_busy());                 // EX1 occupied
     REQUIRE_FALSE(alu.current_has_result());
 
-    // The unit->arbiter edge is REGISTERED: EX2's evaluate() writes
+    alu.evaluate();
+    alu.commit();
+    REQUIRE(alu.current_busy());                 // EX2 occupied
+    REQUIRE_FALSE(alu.current_has_result());
+
+    // The unit->arbiter edge is REGISTERED: EX3's evaluate() writes
     // next_result_buffer_; current_has_result()/consume_result() read the
     // committed slot, so commit() latches the result.
     alu.evaluate();

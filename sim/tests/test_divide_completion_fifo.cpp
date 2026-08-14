@@ -605,11 +605,11 @@ TEST_CASE("WritebackArbiter: a fixed writeback drains alongside a NON-due divide
     REQUIRE_FALSE(div.current_writeback_due());
 
     // Present an ALU result the same cycle: the accepted op traverses the
-    // 3-stage pipe (EX0/EX1/EX2, spec sec 4.6), producing its result on the
-    // third evaluate/commit.
+    // 4-stage pipe (EX0/EX1/EX2/EX3, spec sec 4.6), producing its result on
+    // the fourth evaluate/commit.
     alu.seed_next();
     alu.accept(make_addi(6), 0);
-    for (int k = 0; k < 3; ++k) {
+    for (int k = 0; k < 4; ++k) {
         alu.evaluate();
         alu.commit();
     }

@@ -12,25 +12,27 @@ namespace gpu_sim {
 
 class WritebackArbiter;
 
-// The ALU is a THREE-STAGE, fully pipelined unit (spec sec 4.6; the RTL
-// shape): EX0 (face decode + the broadcast rank), EX1 (the lane datapath),
-// EX2 (resolve + the result buffer). The model carries the accepted input
-// down a two-deep register pipe (ex0_* -> ex1_*) and runs the resolution /
-// writeback logic on the op that has reached EX2 — so a result reaches the
-// arbiter at issue + 5 (kIssueToWritebackOffset[ALU]), the redirect asserts
-// two cycles after the op's dispatch-face cycle, and the branch shadow is
-// correspondingly longer. Throughput is unchanged: one op may enter every
-// cycle, three in flight.
+// The ALU is a FOUR-STAGE, fully pipelined unit (spec sec 4.6; the RTL
+// shape): EX0 (face decode + the broadcast rank), EX1 (lane compute — every
+// result candidate and every raw compare), EX2 (select + reduce), EX3
+// (resolve + the result buffer). The model carries the accepted input down a
+// three-deep register pipe (ex0_* -> ex1_* -> ex2_*) and runs the resolution
+// / writeback logic on the op that has reached EX3 — so a result reaches the
+// arbiter at issue + 6 (kIssueToWritebackOffset[ALU]), the redirect asserts
+// three cycles after the op's dispatch-face cycle, and the branch shadow
+// spans the five registered issue->resolve edges. Throughput is unchanged:
+// one op may enter every cycle, four in flight.
 class ALUUnit : public ExecutionUnit, public RegisteredStage {
 public:
     explicit ALUUnit(Stats& stats) : stats_(stats) {
         register_state(&result_buffer_, &ex0_valid_, &ex0_input_, &ex0_cycle_,
-                       &ex1_valid_, &ex1_input_, &ex1_cycle_);
+                       &ex1_valid_, &ex1_input_, &ex1_cycle_,
+                       &ex2_valid_, &ex2_input_, &ex2_cycle_);
     }
 
     bool current_busy() const override {
         return result_buffer_.current().valid || ex0_valid_.current() ||
-               ex1_valid_.current();
+               ex1_valid_.current() || ex2_valid_.current();
     }
 
     // Nullptr-tolerant back-pointers. The ALU pulls opcoll's committed output
@@ -50,9 +52,9 @@ public:
     void set_sim_cycle(const uint64_t* cycle) { sim_cycle_ = cycle; }
 
     // The pipe slots are re-staged by evaluate() every tick (ex0 from the
-    // accept wire, ex1 from ex0's committed value), so there is nothing to
-    // re-establish in seed_next(); a stalled cycle's skipped commit leaves
-    // the committed slots for the identical re-evaluation.
+    // accept wire, ex1 from ex0's committed value, ex2 from ex1's), so there
+    // is nothing to re-establish in seed_next(); a stalled cycle's skipped
+    // commit leaves the committed slots for the identical re-evaluation.
     void seed_next() override {}
     void evaluate() override;
     void commit() override;
@@ -62,7 +64,7 @@ public:
     ExecUnit get_type() const override { return ExecUnit::ALU; }
 
     // Branch resolution happens in the ALU's own evaluate() — on the op in
-    // EX2 — it updates the branch predictor, and on misprediction asserts
+    // EX3 — it updates the branch predictor, and on misprediction asserts
     // the combinational-backward redirect (next_redirect_); on a correct
     // prediction it clears the branch-shadow tracker's in-flight bit. Wired
     // by TimingModel after construction (nullptr-tolerant for unit tests in
@@ -76,7 +78,7 @@ public:
 
     // COMBINATIONAL-backward redirect signal. evaluate() resets
     // next_redirect_ at its top, then asserts it on a mispredicted branch
-    // reaching EX2 (gated by the arbiter's `current_was_stalled_last_cycle()`
+    // reaching EX3 (gated by the arbiter's `current_was_stalled_last_cycle()`
     // so it fires exactly once across a multi-cycle writeback stall).
     // FetchStage and DecodeStage read next_redirect() at the top of their
     // own evaluate() — the back-to-front sweep runs the ALU before the
@@ -112,22 +114,28 @@ public:
 
     void accept(const DispatchInput& input, uint64_t cycle);
     bool busy() const {
-        return ex0_valid_.current() || ex1_valid_.current();
+        return ex0_valid_.current() || ex1_valid_.current() ||
+               ex2_valid_.current();
     }
-    // The op resolving in EX2 this cycle (else the EX1 occupant): the
-    // "executing" op the warp trace reports. With three ops in flight the
-    // trace path also reads ex1_input() so both registered occupants get
-    // EXECUTE_ALU state.
+    // The op resolving in EX3 this cycle (else the deepest occupant behind
+    // it): the "executing" op the warp trace reports. With four ops in flight
+    // the trace path also reads the EX2 and EX1 occupants so every registered
+    // occupant gets EXECUTE_ALU state.
     std::optional<uint32_t> active_warp() const {
+        if (ex2_valid_.current()) return ex2_input_.current().warp_id;
         if (ex1_valid_.current()) return ex1_input_.current().warp_id;
         if (ex0_valid_.current()) return ex0_input_.current().warp_id;
         return std::nullopt;
     }
-    // The EX2 occupant (resolving this cycle), post-commit view.
+    // The EX3 occupant (resolving this cycle), post-commit view.
     const DispatchInput* pending_input() const {
+        return ex2_valid_.current() ? &ex2_input_.current() : nullptr;
+    }
+    // The EX2 occupant (one stage behind resolve), post-commit view.
+    const DispatchInput* current_ex2_input() const {
         return ex1_valid_.current() ? &ex1_input_.current() : nullptr;
     }
-    // The EX1 occupant (one stage behind resolve), post-commit view.
+    // The EX1 occupant (two stages behind resolve), post-commit view.
     const DispatchInput* current_ex1_input() const {
         return ex0_valid_.current() ? &ex0_input_.current() : nullptr;
     }
@@ -141,7 +149,8 @@ private:
     Stats& stats_;
     // The ALU's pipeline registers. ex0_* holds the op accepted last cycle
     // (its EX1 stage runs this cycle); ex1_* holds the op one further along
-    // (its EX2 resolve runs this cycle); result_buffer_ presents EX2's
+    // (its EX2 stage runs this cycle); ex2_* holds the op at the head of the
+    // pipe (its EX3 resolve runs this cycle); result_buffer_ presents EX3's
     // output to the arbiter one cycle later. accept() / evaluate() /
     // consume_result() write only the staged slots via set_next() /
     // next_mut(); commit() latches. External readers (writeback arbiter,
@@ -153,6 +162,9 @@ private:
     Reg<bool> ex1_valid_;
     Reg<DispatchInput> ex1_input_;
     Reg<uint64_t> ex1_cycle_;
+    Reg<bool> ex2_valid_;
+    Reg<DispatchInput> ex2_input_;
+    Reg<uint64_t> ex2_cycle_;
     // Single-tick accept latch. accept() drives it (and stages the ex0
     // payload); evaluate() reads it into ex0_valid_'s staged slot, so a tick
     // with no accept correctly stages ex0 empty. Wire<T> encodes the
