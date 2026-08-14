@@ -9,8 +9,9 @@
 // **Port-compatible with fifo_reg and fifo_ram**: the three modules expose the
 // identical PORT list with identical semantics and share the WIDTH / DEPTH
 // parameters, so a queue may be re-pointed between them by changing the module
-// name alone (fifo_reg's EN_REPL knob is physical-only and has no counterpart
-// here — an instance that overrides it drops the override when it re-points).
+// name alone. Like fifo_reg, this sibling accepts a physical-only EN_REPL
+// parameter (below) with no behavioral effect at any legal value; an instance
+// that overrides it drops the override when it re-points to fifo_ram.
 // Any change to the contract below must land in all three files. This sibling
 // alone constrains DEPTH to a power of two of at most 32 (the ring pointers
 // wrap by truncation, and only DEPTH <= 32 — one MLAB row bank — is
@@ -62,9 +63,22 @@
 // tick_en = !stall, and the ring write is gated by push_fire (itself
 // tick_en-qualified), so a frozen cycle is a complete no-op that re-evaluates
 // identically once the stall clears.
+//
+// EN_REPL — the head-capture fan-out knob (PHYSICAL ONLY, the fifo_reg
+// precedent). The capture enable (the queue stays non-empty this cycle) and
+// the bypass select steer EVERY head bit — at a wide WIDTH that is two nets
+// into a thousand-plus loads, a routing tail with almost no logic depth in
+// it. EN_REPL splits the head register into that many equal-as-possible
+// BANDS, each with its own `keep`-held copy of the capture-enable/bypass
+// cone derived from identical inputs. Band 0's copies are what the SVA
+// observes; every band is bit-for-bit the same logic on the same cycle, so
+// the knob is invisible to the contract and to every TB. Default 1 is the
+// single net the module has always had.
 module fifo_mlab #(
     parameter int unsigned WIDTH = 32,
-    parameter int unsigned DEPTH = 16   // power of two, 2..32 (see header)
+    parameter int unsigned DEPTH = 16,  // power of two, 2..32 (see header)
+    // Head-capture-cone replicas. 1 <= EN_REPL <= WIDTH (elaboration-guarded).
+    parameter int unsigned EN_REPL = 1
 ) (
     input  logic                          clk,
     input  logic                          rst_n,
@@ -106,13 +120,20 @@ module fifo_mlab #(
     localparam logic [PTR_W-1:0]  PTR_ONE  = {{(PTR_W-1){1'b0}}, 1'b1};
     localparam logic [CNT_W-1:0]  CNT_FULL = DEPTH[CNT_W-1:0];
 
+    localparam int WIDTH_I = WIDTH;
+    localparam int REPL_I  = EN_REPL;
+
     // Static assert idiom (fifo_reg precedent): DEPTH must be a power of two
     // in 2..32 — the pointers wrap by truncation, and prim_ram_mlab is
-    // fit-confirmed only to one 32-row bank.
+    // fit-confirmed only to one 32-row bank. Every EN_REPL band owns at
+    // least one bit.
     generate
     if (DEPTH < 2 || DEPTH > 32 || (DEPTH & (DEPTH - 1)) != 0) begin : g_depth_guard
         fifo_mlab_depth_must_be_a_power_of_two_between_two_and_thirty_two
             u_static_assert ();
+    end
+    if ((REPL_I < 1) || (REPL_I > WIDTH_I)) begin : g_repl_guard
+        fifo_mlab_en_repl_must_be_between_one_and_width u_static_assert ();
     end
     endgenerate
 
@@ -167,7 +188,12 @@ module fifo_mlab #(
     logic [CNT_W-1:0] live_after_pop;
     assign live_after_pop = pop_fire ? (size_q - CNT_ONE) : size_q;
 
+    // The bypass verdict, as band 0 computes it — retained as a named net
+    // for the bound checker (fifo_mlab_sva observes it; nothing in the
+    // synthesized module reads it once the banded copies drive the head).
+    /* verilator lint_off UNUSEDSIGNAL */
     logic bypass;
+    /* verilator lint_on UNUSEDSIGNAL */
     assign bypass = push_fire && (live_after_pop == '0);
 
     // Next head's ring slot: the current head advances past a popped entry.
@@ -192,11 +218,30 @@ module fifo_mlab #(
     // capture enable admits every cycle the queue is non-empty after this
     // cycle resolves — re-capturing an unmoved head reloads the identical ring
     // word, and the bypass arm substitutes push_data exactly when the ring
-    // read would collide with the write (see STRUCTURE).
-    always_ff @(posedge clk) begin
-        if (tick_en && (size_d != '0)) begin
-            head_data_q <= bypass ? push_data : ring_rdata;
+    // read would collide with the write (see STRUCTURE). The enable/select
+    // cone is replicated per EN_REPL band (`keep` is what stops synthesis
+    // from merging the copies back into the one net the knob exists to
+    // avoid); band 0's copies mirror the `bypass` net the SVA observes.
+    (* keep = 1 *) logic [EN_REPL-1:0] cap_en_x;
+    (* keep = 1 *) logic [EN_REPL-1:0] bypass_x;
+
+    genvar gb;
+    generate
+    for (gb = 0; gb < REPL_I; gb++) begin : g_cap_band
+        localparam int B_LSB = (gb * WIDTH_I) / REPL_I;
+        localparam int B_W   = (((gb + 1) * WIDTH_I) / REPL_I) - B_LSB;
+
+        assign cap_en_x[gb] = tick_en && (size_d != '0);
+        assign bypass_x[gb] = push_fire && (live_after_pop == '0);
+
+        always_ff @(posedge clk) begin
+            if (cap_en_x[gb]) begin
+                head_data_q[B_LSB +: B_W] <= bypass_x[gb]
+                    ? push_data[B_LSB +: B_W]
+                    : ring_rdata[B_LSB +: B_W];
+            end
         end
     end
+    endgenerate
 
 endmodule

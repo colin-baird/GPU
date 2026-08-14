@@ -455,9 +455,10 @@ guard rejects `WIDTH < 1` (the missing-module static-assert idiom).
 Three synchronous FIFOs with a **show-ahead (first-word-fall-through) REGISTERED head**. They publish
 the **identical port list and semantics** and share the `WIDTH` / `DEPTH` parameters, so a queue is
 re-pointed between them by changing the module name alone; any change to the contract must land in
-all three files. `fifo_reg` accepts ONE further parameter, `EN_REPL`, which is a physical tuning
-knob with no behavioral effect at any legal value (below) and therefore has no counterpart in the
-siblings: a queue that overrides it drops the override when it re-points. Pick `fifo_reg` when
+all three files. `fifo_reg` and `fifo_mlab` each accept ONE further parameter, `EN_REPL`, a physical tuning
+knob with no behavioral effect at any legal value (below — fifo_reg bands its entry-enable
+cone, fifo_mlab its head-capture cone); `fifo_ram` has no counterpart, and a queue that
+overrides the knob drops the override when it re-points there. Pick `fifo_reg` when
 `DEPTH x WIDTH` fits comfortably in flops, `fifo_mlab` for a WIDE-SHALLOW record at a power-of-two
 `DEPTH` of at most 32 (its one added constraint — the ring pointers wrap by truncation and only one
 MLAB row bank is fit-confirmed; a queue that outgrows 32 rows re-points to `fifo_ram`), `fifo_ram`

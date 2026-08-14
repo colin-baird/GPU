@@ -592,9 +592,12 @@ module divide_unit (
     // Never full (§4.6 load-proof bound, header note), so the push needs no
     // occupancy gate; pop is the arbiter's grant, asserted only while
     // dv_valid_q.
+    // EN_REPL 4: the head-capture enable/bypass cone otherwise drives all
+    // 1,064 head bits from two nets — a P38-measured routing-tail family.
     fifo_mlab #(
-        .WIDTH (CQ_W),
-        .DEPTH (CQ_DEPTH)
+        .WIDTH   (CQ_W),
+        .DEPTH   (CQ_DEPTH),
+        .EN_REPL (4)
     ) u_cq (
         .clk          (clk),
         .rst_n        (rst_n),

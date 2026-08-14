@@ -10,7 +10,9 @@
 // fifo_reg when DEPTH x WIDTH is small enough to flop (the storage is a
 // register file plus a shift), fifo_mlab for a wide-shallow record at a
 // power-of-two DEPTH of at most 32 (the storage is one MLAB ring), fifo_ram
-// when the queue warrants a block RAM.
+// when the queue warrants a block RAM. The physical-only EN_REPL knob the
+// two flop-headed siblings carry has no counterpart here; an instance drops
+// the override when it re-points to this module.
 // Any change to the contract below must land in all three files.
 //
 // ---------------------------------------------------------------------

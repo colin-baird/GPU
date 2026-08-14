@@ -10,8 +10,9 @@
 // DEPTH parameters, so a queue may be re-pointed between them by changing the
 // module name alone. fifo_reg accepts ONE extra parameter, EN_REPL, which is
 // a physical tuning knob with no behavioral effect at any legal value (see
-// below) and therefore no counterpart in the siblings: a queue that overrides
-// it drops the override when it re-points. Pick fifo_reg when the storage
+// below); fifo_mlab carries its own EN_REPL for the same fan-out shape at
+// its head capture, while fifo_ram has none — a queue that overrides it
+// drops the override when it re-points to fifo_ram. Pick fifo_reg when the storage
 // fits comfortably in registers, fifo_mlab for a wide-shallow record at a
 // power-of-two DEPTH of at most 32 (one prim_ram_mlab ring), fifo_ram (which
 // backs its bulk with a prim_ram_sdp instance) when the queue warrants a
