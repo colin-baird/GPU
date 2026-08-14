@@ -243,37 +243,53 @@ module divide_unit (
         assign f_q1  = f_anz ? (f_dzero || f_done_mag) : f_dzero;
         assign f_r0  = f_anz && !f_done_mag;
 
+        // The lane finishes IN the face cycle iff |dividend| <= 1 (the k = 1
+        // early-out floor) or the lane is INACTIVE (§2.6: a stale lane's
+        // dividend must not lengthen the warp's count). Classified off the
+        // RAW operand — |s1| <= 1 iff s1 in {0, 1} or (signed) -1 — so the
+        // completion cone carries no negate and no cursor logic (the P38
+        // round-1 violator family: the k = 1 face path into the FIFO head
+        // and due registers must stay carry-free end to end).
+        logic f_mag_le1;
+        assign f_mag_le1 = (s1 == 32'd0) || (s1 == 32'd1)
+                        || (face_signed && (s1 == 32'hFFFF_FFFF));
+        assign face_lane_done[gl] = !dp_bundle_q.active_mask[gl] || f_mag_le1;
+
         // The bit cursor: one-hot at msb-1 over dividend bits [30:0] — the
-        // highest-set one-hot of f_amag[31:1], shifted down one. Empty when
-        // |dividend| <= 1 (the k = 1 early-out floor) or the lane is
-        // INACTIVE (§2.6: a stale lane's dividend must not lengthen the
-        // warp's count). no_higher[i] = no dividend bit strictly above i is
-        // set — a suffix chain, so the cursor select is one-hot by
-        // construction.
-        logic [WORD_W-1:0]  no_higher;
-        logic [WORD_W-2:0]  f_cursor;
-        always_comb begin
-            no_higher[WORD_W-1] = 1'b1;
-            for (int i = int'(WORD_W) - 2; i >= 0; i--) begin
-                no_higher[i] = no_higher[i+1] && !f_amag[i+1];
+        // highest-set one-hot of f_amag[31:1], shifted down one; empty in
+        // exactly the face_lane_done cases above. Each bit is its own
+        // constant-slice reduction (no suffix chain — every intermediate of
+        // a serial chain is consumed by a lower bit, so synthesis cannot
+        // tree it; independent reductions it can). The cursor only feeds
+        // the cursor_q register, never the completion cone.
+        logic [WORD_W-2:0] f_cursor;
+        for (gc = 1; gc < WORD_W; gc++) begin : g_cursor
+            if (gc == WORD_W - 1) begin : g_top
+                assign f_cursor[gc-1] = dp_bundle_q.active_mask[gl]
+                                     && f_amag[gc];
+            end else begin : g_mid
+                assign f_cursor[gc-1] = dp_bundle_q.active_mask[gl]
+                                     && f_amag[gc]
+                                     && (f_amag[WORD_W-1:gc+1] == '0);
             end
         end
-        for (gc = 1; gc < WORD_W; gc++) begin : g_cursor
-            assign f_cursor[gc-1] = dp_bundle_q.active_mask[gl]
-                                 && f_amag[gc]
-                                 && no_higher[gc];
-        end
-
-        assign face_lane_done[gl] = (f_cursor == '0);
 
         // ---- lane iteration state ------------------------------------------
         // no-reset: all lane state is take-initialized and consumed only
         // while busy_q (reset) selects the iterate/complete paths.
-        logic [WORD_W-1:0]  a_mag_q;
+        // a_mag_q holds dividend-magnitude bits [30:0] only: bit 31 is
+        // processed AT the face (iteration 1) and never re-read — the
+        // cursor walks [30:0].
+        logic [WORD_W-2:0]  a_mag_q;
         logic [WORD_W-1:0]  d_mag_q;
         logic [WORD_W-1:0]  r_q;
         logic [WORD_W-1:0]  quo_q;
         logic [WORD_W-2:0]  cursor_q;
+        logic [WORD_W-1:0]  dzres_q;    // the precomputed divide-by-zero
+                                        // RESULT (REM: the raw dividend;
+                                        // DIV: all ones) — carry-free at the
+                                        // face, so the completion fixup's
+                                        // dz arm is a register read
         logic               qneg_q;
         logic               rneg_q;
         logic               dz_q;
@@ -285,7 +301,7 @@ module divide_unit (
         logic        qb;
         logic [WORD_W-1:0] r_nxt;
         logic [WORD_W-1:0] quo_nxt;
-        assign abit    = |(a_mag_q[WORD_W-2:0] & cursor_q);
+        assign abit    = |(a_mag_q & cursor_q);
         assign rext    = {r_q, abit};
         assign sub     = {1'b0, rext} - {2'b00, d_mag_q};
         assign qb      = !sub[33];
@@ -295,6 +311,21 @@ module divide_unit (
         assign r_nxt   = qb ? sub[WORD_W-1:0] : rext[WORD_W-1:0];
         assign quo_nxt = {quo_q[WORD_W-2:0], qb};
 
+        // Pre-negated candidates for the finishing lane's sign restore, in
+        // PARALLEL with the trial subtract rather than in series after it
+        // (the pre-named P38 remedy: -(r_nxt) = qb ? D - rext : 0 - rext,
+        // and -(quo_nxt) is the negate of quo_q against either appended
+        // quotient bit — every chain launches from registers side by side,
+        // and qb only picks among finished sums).
+        logic [33:0]       subr;
+        logic [32:0]       negr;
+        logic [WORD_W-1:0] quo_n0;
+        logic [WORD_W-1:0] quo_n1;
+        assign subr   = {2'b00, d_mag_q} - {1'b0, rext};
+        assign negr   = 33'd0 - rext;
+        assign quo_n0 = 32'd0 - {quo_q[WORD_W-2:0], 1'b0};
+        assign quo_n1 = 32'd0 - {quo_q[WORD_W-2:0], 1'b1};
+
         logic lane_active;
         assign lane_active = (cursor_q != '0);
         assign iter_lane_done[gl] = !(|cursor_q[WORD_W-2:1]);
@@ -302,11 +333,12 @@ module divide_unit (
         always_ff @(posedge clk) begin
             if (!wb_stall) begin
                 if (take) begin
-                    a_mag_q  <= f_amag;
+                    a_mag_q  <= f_amag[WORD_W-2:0];
                     d_mag_q  <= f_dmag;
                     r_q      <= {31'd0, f_r0};
                     quo_q    <= {31'd0, f_q1};
                     cursor_q <= f_cursor;
+                    dzres_q  <= face_rem ? s1 : {WORD_W{1'b1}};
                     qneg_q   <= f_qneg;
                     rneg_q   <= f_s1n;
                     dz_q     <= f_dzero;
@@ -319,43 +351,49 @@ module divide_unit (
         end
 
         // ---- COMPLETE: the RV32M result fixup ------------------------------
-        // The completing value per lane: the face-cycle init for a k = 1
-        // warp, this cycle's step result for a lane finishing now, the held
-        // registers for a lane that finished earlier.
-        logic [WORD_W-1:0] quo_fin;
-        logic [WORD_W-1:0] r_fin;
-        logic [WORD_W-1:0] amag_fin;
-        logic              l_qneg;
-        logic              l_rneg;
-        logic              l_dz;
-        assign quo_fin  = take ? {31'd0, f_q1}
-                               : (lane_active ? quo_nxt : quo_q);
-        assign r_fin    = take ? {31'd0, f_r0}
-                               : (lane_active ? r_nxt : r_q);
-        assign amag_fin = take ? f_amag : a_mag_q;
-        assign l_qneg   = take ? f_qneg : qneg_q;
-        assign l_rneg   = take ? f_s1n : rneg_q;
-        assign l_dz     = take ? f_dzero : dz_q;
+        // Three completing shapes per lane, each with its own carry-free or
+        // parallel-launched path (RV32M: DIV/DIVU by zero -> all ones,
+        // REM/REMU by zero -> the dividend; quotient negative iff the
+        // operand signs differ, remainder takes the dividend's sign):
+        //
+        //   FACE (a k = 1 warp): every completing value is 0, +-1, all ones,
+        //     or the raw dividend — no carry chain anywhere in the arm.
+        //   FINISHING lane (bit 0 this cycle): the pre-negated parallel
+        //     candidates above, picked by qb/sign flags.
+        //   HELD lane (finished earlier): a single conditional negate off
+        //     the lane's own registers — launches beside the subtractors,
+        //     never after them.
+        logic [WORD_W-1:0] f_quo_res;
+        logic [WORD_W-1:0] f_rem_res;
+        assign f_quo_res = f_dzero ? {WORD_W{1'b1}}
+                         : (f_q1 ? (f_qneg ? {WORD_W{1'b1}} : 32'd1)
+                                 : 32'd0);
+        assign f_rem_res = f_dzero ? s1
+                         : (f_r0 ? (f_s1n ? {WORD_W{1'b1}} : 32'd1)
+                                 : 32'd0);
 
-        // RV32M: DIV/DIVU by zero -> all ones; REM/REMU by zero -> the
-        // dividend (reconstructed from magnitude and sign — no extra
-        // register). Signs: quotient negative iff operand signs differ,
-        // remainder takes the dividend's sign.
-        logic [WORD_W-1:0] quo_out;
-        logic [WORD_W-1:0] r_sel;
-        logic [WORD_W-1:0] rem_out;
-        assign quo_out = l_dz ? {WORD_W{1'b1}}
-                              : (l_qneg ? (32'd0 - quo_fin) : quo_fin);
-        assign r_sel   = l_dz ? amag_fin : r_fin;
-        assign rem_out = l_rneg ? (32'd0 - r_sel) : r_sel;
+        logic [WORD_W-1:0] it_rem;
+        logic [WORD_W-1:0] it_quo;
+        logic [WORD_W-1:0] held_rem;
+        logic [WORD_W-1:0] held_quo;
+        logic [WORD_W-1:0] lane_res_iter;
+        assign it_rem   = rneg_q ? (qb ? subr[WORD_W-1:0] : negr[WORD_W-1:0])
+                                 : r_nxt;
+        assign it_quo   = qneg_q ? (qb ? quo_n1 : quo_n0) : quo_nxt;
+        assign held_rem = rneg_q ? (32'd0 - r_q) : r_q;
+        assign held_quo = qneg_q ? (32'd0 - quo_q) : quo_q;
+        assign lane_res_iter =
+            dz_q ? dzres_q
+                 : (cap_rem_q ? (lane_active ? it_rem : held_rem)
+                              : (lane_active ? it_quo : held_quo));
 
         assign result_flat[gl*WORD_W +: WORD_W] =
-            (take ? face_rem : cap_rem_q) ? rem_out : quo_out;
+            take ? (face_rem ? f_rem_res : f_quo_res) : lane_res_iter;
 
-        // sub[32] never reaches a consumer (the keep/restore muxes read
-        // [31:0] and the sign reads [33]), and no_higher[0] falls below the
-        // cursor's lowest select; folded into the module-level unused fold.
-        assign lane_unused[gl] = sub[32] ^ no_higher[0];
+        // sub[32]/subr[33:32]/negr[32] never reach a consumer (the selects
+        // read [31:0] and the sign reads sub[33]); folded into the
+        // module-level unused fold.
+        assign lane_unused[gl] = sub[32] ^ subr[32] ^ subr[33] ^ negr[32];
     end
     endgenerate
 

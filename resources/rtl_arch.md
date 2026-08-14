@@ -3312,8 +3312,14 @@ and a one-hot **bit cursor** at msb−1 (empty for a finished — `|dividend| <=
 restoring step at its own cursor (cursor AND-OR bit select → 34-b trial subtract → keep/restore)
 and shifts the cursor right; finished lanes hold. **COMPLETE**: the cycle the last unfinished lane
 processes bit 0 — the warp's `clamp(max over active lanes of msb+1, 1, 32)`-th compute cycle, the
-§4.6 count — the per-lane RV32M fixup (sign restore, div-by-zero → −1 / dividend-reconstructed
-remainder, REM/DIV select) feeds the completion-FIFO push in the same cycle. Schedule: face =
+§4.6 count — the per-lane RV32M fixup feeds the completion-FIFO push in the same cycle, in three
+timing-shaped arms (the P38 round-1 lesson: the k = 1 face path must stay CARRY-FREE end to end):
+the FACE arm classifies completion off the RAW dividend (|s1| ≤ 1 as three compares — no negate,
+no cursor logic in the cone) and its results are all 0 / ±1 / all-ones / the raw dividend (the
+divide-by-zero result precomputed into a per-lane `dzres_q` at the face); a FINISHING lane picks
+among pre-negated parallel candidates (D−R′ / 0−R′ / −quo beside R′−D, the trial subtract's sign
+selecting among finished sums); a HELD lane conditionally negates off its own registers, beside
+the subtractors rather than after them. Schedule: face =
 issue+2 = compute cycle 1, push lands end of issue+k+1, `dv_valid_q` from issue+k+2; the reserved
 slot is issue+34 (`kIssueToWritebackOffset[DIVIDE]`), where the k = 32 worst case arrives already
 due — cycle-for-cycle the sim's schedule, **divergence ledger EMPTY**. The completion FIFO is a
