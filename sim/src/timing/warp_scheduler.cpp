@@ -5,6 +5,7 @@
 #include "gpu_sim/timing/divide_unit.h"
 #include "gpu_sim/timing/tensor_unit.h"
 #include "gpu_sim/timing/copy_engine.h"
+#include "gpu_sim/timing/shared_memory_unit.h"
 #include "gpu_sim/timing/tmem_hazard_tracker.h"
 
 #include <algorithm>
@@ -107,7 +108,34 @@ WarpScheduler::WarpScheduler(uint32_t num_warps, WarpState* warps,
     register_state(&rr_pointer_, &unit_busy_, &writeback_bitmap_,
                    &bitmap_head_, &output_,
                    &diagnostics_, &ldst_issued_total_, &tensor_issued_total_,
-                   &copy_issued_total_, &barrier_arrived_);
+                   &copy_issued_total_, &smem_issued_total_, &logical_cycle_,
+                   &smem_pred_free_, &smem_pred_valid_, &barrier_arrived_);
+}
+
+bool WarpScheduler::smem_reservable(const DecodedInstruction& d,
+                                    bool writes_back) const {
+    if (smem_wb_offset_ == 0 || !writes_back ||
+        d.type != InstructionType::SHARED_LOAD || smem_unit_ == nullptr ||
+        smem_wb_offset_ >=
+            static_cast<uint32_t>(writeback_bitmap_.next().size())) {
+        return false;
+    }
+    // Path empty: the fast-path distance holds trivially.
+    if (smem_issued_total_.next() == smem_unit_->current_completions_total()) {
+        return true;
+    }
+    // Pipelined case: every in-flight op is a reserved load on schedule
+    // (smem_pred_valid_), and the last one's writeback -- which releases the
+    // single-in-flight unit -- lands no later than the cycle before this
+    // load's pop wants the unit.
+    // The unit's release commits at the predecessor's writeback cycle
+    // (pred_free in this clock), so the successor can pop from pred_free + 1
+    // on; the deadline's one-cycle hold margin lets a pop one cycle past the
+    // nominal offset still populate before the slot. Boundary-exact: at the
+    // addr-gen-gated minimum issue spacing the successor's pop lands exactly
+    // at its latest on-time cycle and the fast path sustains back-to-back.
+    return smem_pred_valid_.next() &&
+           logical_cycle_.next() + smem_pop_offset_ >= smem_pred_free_.next();
 }
 
 void WarpScheduler::set_dependencies(Scoreboard* scoreboard,
@@ -241,6 +269,17 @@ void WarpScheduler::evaluate() {
     if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
         return;
     }
+
+    // Logical (non-frozen) cycle count for the SHLD reserved-writeback
+    // deadline stamp. Staged here -- past the stall early-return above -- and
+    // latched by the stall-gated commit(), so it advances exactly once per
+    // non-frozen cycle -- the one clock authority for every reserved-SHLD
+    // deadline (the SharedMemoryUnit reads it via current_logical_cycle()).
+    // A panic-inhibited cycle still counts; the panic cascade resets this
+    // counter and clears any in-flight deadline hold (the SharedMemoryUnit's
+    // flush), and no reservation can follow a panic (issue is inhibited
+    // through the halt).
+    logical_cycle_.next_mut()++;
 
     // Panic issue-inhibit (defect D2, contract §3). COMBINATIONAL-backward Wire
     // driven by TimingModel::tick() at top-of-tick on the cycle it observes a
@@ -494,6 +533,29 @@ void WarpScheduler::evaluate() {
             if (fifo_depth != 0 && fifo_size + in_flight + 1 > fifo_depth) {
                 stats_.warp_stall_unit_busy[w]++;
                 stats_.scheduler_ldst_fifo_full_stall_cycles++;
+                diagnostics_.next_mut()[w] = SchedulerIssueOutcome::UNIT_BUSY_LDST;
+                continue;
+            }
+            // (3) SHLD reserved-writeback slot gate (sec 4.7). A fast-path
+            // shared load completes one cycle before issue + smem_wb_offset_
+            // (the offset carries the one-cycle hold margin, sec 4.3) and is
+            // held to that slot, so the scheduler reserves the bitmap slot
+            // like a fixed unit and the completion never preempts a due
+            // fixed writeback (the global writeback-stall source). A load is
+            // reservable when the shared path is empty, OR when everything
+            // in flight is reserved loads whose schedule frees the unit
+            // before this load's pop arrives (the pipelined case -- see
+            // smem_reservable()). If a reservable load's slot is already
+            // claimed, DEFER it one cycle rather than issue it unreserved: a
+            // deferral costs this warp one issue slot, while an unreserved
+            // fast-path load would land on the claimed slot and freeze the
+            // whole machine for a cycle. A load issued with the path
+            // occupied and unpredictable is NOT deferred -- it issues
+            // unreserved and retires through the variable preempting drain.
+            if (smem_reservable(decoded, writes_back) &&
+                writeback_bitmap_.next()[bitmap_slot(smem_wb_offset_)]) {
+                stats_.warp_stall_unit_busy[w]++;
+                stats_.smem_wb_reserve_deferral_cycles++;
                 diagnostics_.next_mut()[w] = SchedulerIssueOutcome::UNIT_BUSY_LDST;
                 continue;
             }
@@ -843,12 +905,46 @@ void WarpScheduler::evaluate() {
         const uint32_t offset = issue_to_writeback_offset(target);
 
         if (target == ExecUnit::LDST) {
-            // LDST reserves no writeback-bitmap slot (variable latency: loads
-            // retire via the gather buffer). Advance the issued-total for the
-            // FIFO-occupancy gate, and arm the addr-gen structural countdown
-            // so the next LDST issue cannot clobber this op mid-addr-gen.
-            // Staged self-write — intra-stage producer pattern matching the
-            // .next() read at the gate above.
+            // A GLOBAL memory op reserves no writeback-bitmap slot (variable
+            // latency: loads retire via the gather buffer). A fast-path SHLD
+            // -- shared path empty, slot free, both re-checked here with the
+            // same staged reads that passed the scan gate above -- DOES
+            // reserve: it claims the bitmap slot at issue + smem_wb_offset_
+            // and stamps the deadline (in logical cycles) onto the issued op,
+            // which the SharedMemoryUnit uses to hold the completed result
+            // for exactly its reserved (collision-free) port slot. Advance
+            // the issued-totals for the occupancy gates, and arm the addr-gen
+            // structural countdown so the next LDST issue cannot clobber this
+            // op mid-addr-gen. Staged self-writes — intra-stage producer
+            // pattern matching the .next() reads at the gates above.
+            const bool is_shared_op =
+                d.type == InstructionType::SHARED_LOAD ||
+                d.type == InstructionType::SHARED_STORE;
+            if (smem_reservable(d, writes_back) &&
+                !writeback_bitmap_.next()[bitmap_slot(smem_wb_offset_)]) {
+                writeback_bitmap_.next_mut()[bitmap_slot(smem_wb_offset_)] =
+                    ExecUnit::LDST;
+                // Deadline = this logical cycle + the reserved offset (the
+                // fast-path completion distance plus the one-cycle hold
+                // margin, sec 4.3). An on-schedule load completes one cycle
+                // early and the SharedMemoryUnit's deadline hold aligns it
+                // into exactly the reserved bitmap slot.
+                out.smem_wb_deadline =
+                    logical_cycle_.next() + smem_wb_offset_;
+                if (!copy_desc_faulted) {
+                    output_.set_next(out);  // re-stage, deadline stamped
+                }
+                smem_pred_valid_.set_next(true);
+                smem_pred_free_.set_next(out.smem_wb_deadline);
+                stats_.smem_wb_reserved++;
+            } else if (is_shared_op) {
+                // An unreserved shared op makes the path's timing
+                // unpredictable until it fully drains.
+                smem_pred_valid_.set_next(false);
+            }
+            if (is_shared_op) {
+                smem_issued_total_.set_next(smem_issued_total_.next() + 1);
+            }
             ldst_issued_total_.set_next(ldst_issued_total_.next() + 1);
             // The per-warp LSU-outstanding counter (spec sec 4.3) counts only
             // GLOBAL ops: a shared-memory op takes the scratchpad FIFO and

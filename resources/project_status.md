@@ -2,7 +2,7 @@
 
 > **What this document is.** The current-state synthesis of the project: shipped capabilities, flagship measured numbers, bottleneck rankings, standing caveats, and the register of verdicts (measured negatives, superseded findings, retired mechanisms). It is **rewritten in place** whenever a plan closes out or a flagship number moves — it describes *now*, never a history. Design history and the full argument behind every verdict live in the plan docs under `/project-plans/` (`archived/` once closed) and in git; architecture truth lives in [`gpu_architectural_spec.md`](gpu_architectural_spec.md).
 >
-> **As of:** 2026-08-13, the ALU bring-up — `alu_unit`, the first execution unit: landed as a three-stage fully pipelined design (EX0 broadcast rank → EX1 lane datapath → EX2 resolve, §4.7 offset 5), P35 fit-gated through eight rounds (resources 0/0/0 exact; timing closed at a user-signed −1.9 ns floor on the wide-datapath placement class, the P18/P14 precedent), and CONVERGED same-day: the D1 divergence (offset 3 → 5, redirect at execute+2) is ADOPTED into the sim, spec, and reference traces, the ledger is empty, the window is CLOSED, and the ladder rebuild is owed. It follows same-day on the GPRF / operand-collect / writeback spine bring-up (`gladly-granting-grebe`) — the issue→writeback backbone is landed, fit-gated (P32/P33 CLOSED with margin — 64 M10K exact / +1.138 and 0/0/0 / +1.738 at 150 MHz standalone; P34 resources CLOSED exact with composed timing INFORMATIONAL at −0.258 standard effort — user decision 2026-08-13, the composed posture, 150 MHz re-opening at full-SM integration), and converged with a NIL sim realignment (the divergence ledger is empty — the RTL schedule mirrors the sim edge-for-edge by construction); its exploration window is CLOSED at convergence, with the ladder rebuild owed. It follows same-day on the copy-engine bring-up (`calmly-copying-cormorant`) — the asynchronous global→SMEM mover is landed, composed as `copy_mem_smem_cluster`, fit-gated (P30 closed at a signed −0.65 ns floor, P31 resources exact), and realigned: the timing model matches the engine as built, the divergence ledger is empty, and the exploration window is CLOSED at convergence with the ladder rebuild as the owed next work item. The campaign it follows stands unchanged — the snipe campaign (`surely-shadowing-snipe`), in which the plover memory-path recovery set is ADOPTED in RTL (fit-accepted, two rounds) and in the timing model (default, env gates deleted); two pre-existing §5.4 same-line ordering defects were found and fixed on BOTH sides during the campaign; the footnote-⁹ perf regression is recovered to ≈noise on every short-sequence flagship. The timing model matches the adopted RTL at every modeled boundary, with the surviving residuals being D-B (outcome-at-grant), the flatly-accepted fixed-backend transport divergences, and three registered mechanism-not-schedule divergences (merge-fell, pin-clear-window, D-J's hold placement). The earlier tensor-cluster realignment (oriole, 2026-08-01) stands; D1 remains the sole latent registered tensor divergence.
+> **As of:** 2026-08-13, the SHLD reserved-writeback gate (spec §4.3/§4.7/§5.7) is ADOPTED in the timing model — a fast-path shared load reserves its writeback-bitmap slot at issue and the SMEM unit holds the completion to that slot, deleting the writeback-port phase lock the D1 realignment had excited (rmsnorm/softmax −13.0/−11.5%, flagships −2.3 to −2.9%, every non-SHLD bench bit-identical; ALU-depth sweep 4–8 confirms robustness — details in § RTL Bring-Up Status). Same day, the ALU bring-up — `alu_unit`, the first execution unit: landed as a three-stage fully pipelined design (EX0 broadcast rank → EX1 lane datapath → EX2 resolve, §4.7 offset 5), P35 fit-gated through eight rounds (resources 0/0/0 exact; timing closed at a user-signed −1.9 ns floor on the wide-datapath placement class, the P18/P14 precedent), and CONVERGED same-day: the D1 divergence (offset 3 → 5, redirect at execute+2) is ADOPTED into the sim, spec, and reference traces, the ledger is empty, the window is CLOSED, and the ladder rebuild is owed. It follows same-day on the GPRF / operand-collect / writeback spine bring-up (`gladly-granting-grebe`) — the issue→writeback backbone is landed, fit-gated (P32/P33 CLOSED with margin — 64 M10K exact / +1.138 and 0/0/0 / +1.738 at 150 MHz standalone; P34 resources CLOSED exact with composed timing INFORMATIONAL at −0.258 standard effort — user decision 2026-08-13, the composed posture, 150 MHz re-opening at full-SM integration), and converged with a NIL sim realignment (the divergence ledger is empty — the RTL schedule mirrors the sim edge-for-edge by construction); its exploration window is CLOSED at convergence, with the ladder rebuild owed. It follows same-day on the copy-engine bring-up (`calmly-copying-cormorant`) — the asynchronous global→SMEM mover is landed, composed as `copy_mem_smem_cluster`, fit-gated (P30 closed at a signed −0.65 ns floor, P31 resources exact), and realigned: the timing model matches the engine as built, the divergence ledger is empty, and the exploration window is CLOSED at convergence with the ladder rebuild as the owed next work item. The campaign it follows stands unchanged — the snipe campaign (`surely-shadowing-snipe`), in which the plover memory-path recovery set is ADOPTED in RTL (fit-accepted, two rounds) and in the timing model (default, env gates deleted); two pre-existing §5.4 same-line ordering defects were found and fixed on BOTH sides during the campaign; the footnote-⁹ perf regression is recovered to ≈noise on every short-sequence flagship. The timing model matches the adopted RTL at every modeled boundary, with the surviving residuals being D-B (outcome-at-grant), the flatly-accepted fixed-backend transport divergences, and three registered mechanism-not-schedule divergences (merge-fell, pin-clear-window, D-J's hold placement). The earlier tensor-cluster realignment (oriole, 2026-08-01) stands; D1 remains the sole latent registered tensor divergence.
 
 ## Shipped Capabilities
 
@@ -1051,8 +1051,47 @@ realignment; its re-pin rides the next closeout. Scope decisions (user, 2026-08-
 OUTCOME face is provisional (the ALU computes taken_mask and resolves everything resolvable
 without the reconvergence stack; the stack/mask storage lands with the front end), and the
 TMEMRD row face is provisional pin-shaped for tensor composition (query at EX0, row data at
-EX2 — two full cycles for the future producer's read). The unit's exploration window is OPEN
-(`UNTESTED.md`) pending the realignment.
+EX2 — two full cycles for the future producer's read). The unit's exploration window is
+CLOSED at convergence (the header of this section); the ladder rebuild is the owed next
+work item.
+
+**The SHLD reserved-writeback gate: ADOPTED (2026-08-13, user decision) — recovering the
+resonance share of the D1 repricing.** A counter-and-boundary-trace decomposition of the D1
+regression found the reduction-class cost was NOT latency: ~92% of the rmsnorm/softmax
+regression was `fixed_writeback_preempted_cycles` exploding 34 → ~2,050 — a **writeback-port
+phase lock**, in which the deterministic SMEM-load writeback (issue+11 on the fast path) and
+the ALU's reserved slots (issue+5, moved +2 by D1) rotated into collision inside the
+period-6 steady-state loop, freezing the whole machine one cycle per loop iteration,
+self-sustainingly (95.7% of SHLD writebacks preempting, stall interval exactly 6). The
+adopted fix (spec §4.3/§4.7/§5.7): a fast-path `SHLD` **reserves a writeback-bitmap slot at
+issue** (fast-path distance + one hold-margin cycle = 12 at defaults) and the
+`SharedMemoryUnit` **withholds the completed result until that slot** (deadline stamped in
+the scheduler's logical clock — a single clock authority; the divide's reserved-slot
+pattern with the polarity inverted, late falling back to the preempting drain). Design
+findings worth keeping: a unit-local twin clock drifts by a miscounted stall and lands the
+writeback one cycle off its slot (read the stamping clock itself), and the reservation needs
+the **one-cycle hold margin** because the freeze-exempt drain skews arrival ±1 against the
+frozen slot schedule and a hold can absorb early but never late — without the margin the
+machine settles into a stable one-late equilibrium where every reservation "lands" and every
+writeback still preempts (measured before the margin was added). **Measured recovery
+(bench_compare A/B vs the D1 tree):** rmsnorm_cc −13.0% / softmax_cc −11.5% (≈91–94% of
+their D1 regression; preemptions 2,029→26 / 2,086→75, 2,048/2,048 reserved, zero late),
+flagships prefill −2.94% / decode-batch −2.74% / decode-gen −2.30% (≈63/55/39% of their D1
+regressions — the residual is the honest RAW/branch-shadow latency, layernorm-class, which
+no scheduling change can remove), every non-SHLD bench **bit-identical** (±0.00%).
+**Robustness (ALU-depth sweep, offsets 4–8, scratch study):** without the gate the
+preemption count is a phase lottery (1,048 / 2,021 / 2,047 / 30 / 30 — anti-phase offsets 7–8
+beat shallower resonant ones); with it, preemptions pin at ~12–74 and all 2,048 loads
+reserve with zero late at every depth (the SHLD path is ALU-independent), cycles rising only
+on the honest latency slope — the gate converts ±8% phase luck into deterministic behavior
+and never loses even where the lottery was lucky. Residual preemptors, by design: the gather
+file (global loads, genuinely variable) and unreserved/late SHLDs. **RTL follow-on:** the
+scheduler and `SharedMemoryUnit` RTL (not yet built) implement the gate from day one; the
+grebe §4.7 arbiter (settled) needs no tier change — a reserved completion presents as an
+ordinary LDST-tier source in a slot the bitmap guarantees uncontested — but the deadline
+hold and the completion counter land in the SMEM unit's RTL, and the two new REGISTERED
+scheduler↔SMEM edges are inventory row 30 in `timing_discipline.md`. Targeted-test coverage
+is owed (`UNTESTED.md`); the flagship-table re-pin still rides the next closeout.
 
 ## RTL Test-Yield Log
 

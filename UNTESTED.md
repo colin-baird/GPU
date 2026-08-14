@@ -15,6 +15,13 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### Sim SHLD reserved-writeback gate (scheduler + SharedMemoryUnit): adopted without targeted tests
+- **Date:** 2026-08-13
+- **Commit:** (this change)
+- **What changed:** The spec §4.3/§4.7/§5.7 SHLD reserved-writeback gate in the timing model: a fast-path shared load reserves a writeback-bitmap slot at issue (fast-path distance + 1 hold-margin cycle = 12 at defaults) and stamps a deadline in the scheduler's logical clock; the `SharedMemoryUnit` withholds the completed result until that slot (reading `WarpScheduler::current_logical_cycle()` — single clock authority) and counts completions for the scheduler's occupancy gate; a reservable load with a claimed slot defers one cycle; unreserved/late loads preempt as before. Deletes the writeback-port phase lock (rmsnorm/softmax −13.0/−11.5%, flagships −2.3 to −2.9%, non-SHLD benches bit-identical; robust across an ALU-depth 4–8 sweep).
+- **Why untested:** adopted on measurement (full regression green, A/B recovery + robustness sweep recorded in `project_status.md`); the targeted-test pass was deferred to keep the adoption changeset bounded. **Timing claims owed a directed pass** (each names the logic): (1) a fast-path SHLD writes back at exactly issue+12 and never asserts the writeback stall (`smem_reservable()` / `current_has_result()` deadline compare); (2) the pipelined chain sustains at the addr-gen minimum spacing (`smem_pred_free_` + pop-offset compare, boundary-exact); (3) a bank-conflicted reserved load lands LATE and falls back to the preempting drain with its slot expiring unused; (4) an unreserved shared op invalidates `smem_pred_valid_` until the path drains (`smem_issued_total_` vs `current_completions_total()`); (5) a reservable load whose slot is claimed defers exactly one warp-scan (`smem_wb_reserve_deferral_cycles`); (6) a global freeze between issue and writeback is absorbed by the hold margin (the result drains in its slot, `smem_wb_reserved_hold_cycles` accrues); (7) the deadline hold never delays an unreserved (deadline-0) result.
+- **Test priority:** medium (the mechanism is measurement-validated end-to-end and inert when no SHLD is in flight; the freeze-interaction claims (6) are the ones no workload systematically exercises).
+
 ### RTL `alu_unit` (the ALU + local dispatch controller): window CLOSED at convergence 2026-08-13 — P35 closed at the signed −1.9 floor, D1 realignment DONE; ladder rebuild owed
 - **Date:** 2026-08-13
 - **Commit:** (this change)

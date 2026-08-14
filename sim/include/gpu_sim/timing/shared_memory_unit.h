@@ -171,6 +171,16 @@ public:
     void commit() override;
     void reset() override;
 
+    // Panic-flush hook (spec sec 4.8): clears the reserved-SHLD deadline on
+    // any in-flight entry so its held result presents immediately during the
+    // drain. The scheduler's flush resets the logical clock the deadline was
+    // stamped in, so an uncleared deadline would hold the result (and the
+    // unit's busy_) against a restarted clock for ~deadline cycles, stalling
+    // the drain into its timeout. The entry itself is NOT dropped -- the
+    // unit's in-flight access completes naturally during the drain, like the
+    // tensor and copy engines' work (and unlike the flushed gather file).
+    void flush();
+
     // REGISTERED unit->arbiter edge. A completed SHLD result is held in
     // result_buffer_ until the arbiter consumes it; consume_result() is a
     // pure read for the held buffer (same shape as the ALU/MUL/TLOOKUP fixed
@@ -216,6 +226,25 @@ public:
     void set_tensor_unit(const class TensorUnit* tensor_unit) {
         tensor_unit_ = tensor_unit;
     }
+    // Back-pointer to the WarpScheduler, used ONLY to read its committed
+    // logical (non-frozen) cycle counter -- the clock every reserved-SHLD
+    // deadline is stamped in. Reading the stamping clock directly (rather
+    // than running a unit-local twin) makes the deadline compare drift-proof
+    // by construction. nullptr-tolerant for unit tests (no scheduler =>
+    // deadlines never hold; entries carry deadline 0 there anyway).
+    void set_scheduler(const class WarpScheduler* scheduler) {
+        scheduler_ = scheduler;
+    }
+
+    // REGISTERED monotonic count of completion events -- a consumed SHLD
+    // writeback, an x0-drop, a finished SHST. The scheduler's SHLD
+    // reserved-writeback gate computes the shared-path in-flight population
+    // as (smem_issued_total_ - this), the twin of the LDST/tensor FIFO
+    // occupancy accounting.
+    uint64_t current_completions_total() const {
+        return completions_total_.current();
+    }
+
     // Back-pointer to the asynchronous copy engine (spec sec 4.6.2, 5.7).
     // evaluate()'s idle-pop path reads current_smem_write_owned() (a
     // REGISTERED committed-state read) ORed with next_smem_write_acquire()
@@ -266,6 +295,11 @@ private:
     Reg<uint32_t> cycles_remaining_;
     Reg<AddrGenFIFOEntry> pending_entry_;
     Reg<WritebackEntry> result_buffer_;
+    // Monotonic completion-event count (see current_completions_total()).
+    // The reserved-SHLD deadline itself rides
+    // pending_entry_.smem_wb_deadline (0 = unreserved) and is compared
+    // against the scheduler's clock via scheduler_.
+    Reg<uint64_t> completions_total_;
 
     // Per-cycle staged release wire driven by consume_result() when the
     // arbiter takes the load result; commit() reads .value() and applies the
@@ -278,6 +312,7 @@ private:
     LdStUnit* ldst_ = nullptr;                              // back-pointer
     const class TensorUnit* tensor_unit_ = nullptr;         // back-pointer
     const class CopyEngine* copy_engine_ = nullptr;         // back-pointer
+    const class WarpScheduler* scheduler_ = nullptr;        // back-pointer
 };
 
 } // namespace gpu_sim

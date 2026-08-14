@@ -26,6 +26,7 @@ void LdStUnit::accept(const DispatchInput& input, uint64_t cycle) {
     pe.is_store = input.trace.is_store;
     pe.trace = input.trace;
     pe.issue_cycle = cycle;
+    pe.smem_wb_deadline = input.smem_wb_deadline;
     // ldst_stats.instructions is incremented in commit() (gated on
     // accepted_this_cycle_), not here.
     accepted_this_cycle_.drive(true);

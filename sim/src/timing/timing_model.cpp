@@ -388,6 +388,30 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     // REGISTERED committed FIFO accessors, a direct clone of the tensor gate
     // (spec sec 4.3).
     scheduler_->set_copy_engine(copy_engine_.get());
+    // SHLD reserved-writeback path (sec 4.7): the scheduler reads the shared
+    // unit's completion count for the path-empty precondition, and both
+    // sides' logical clocks gate on the arbiter's stall wire. The fast-path
+    // issue->writeback distance: issue->opcoll->accept (2) + the addr-gen
+    // walk to the shared-FIFO push (ceil(WARP_SIZE / num_ldst_units) beats)
+    // + the committed-FIFO pop (1) + the drain (BRAM latency +
+    // WARP_SIZE / num_banks lane phases) + the result-present edge (1).
+    scheduler_->set_shared_mem_unit(shared_mem_unit_.get());
+    shared_mem_unit_->set_scheduler(scheduler_.get());
+    {
+        const uint32_t agen_beats = ldst_->current_addr_gen_beats();
+        const uint32_t smem_pop_offset = 3 + agen_beats;
+        // +1 natural-path terms, +1 HOLD MARGIN: the reserved slot sits one
+        // cycle past the natural completion, so a result skewed by a global
+        // freeze elapsing in the freeze-exempt drain arrives early-or-on-time
+        // and the deadline hold aligns it INTO its protected slot. (The hold
+        // can absorb earliness but not lateness; without the margin a single
+        // freeze in the window lands the writeback one cycle past its slot,
+        // which re-preempts and self-sustains.)
+        scheduler_->set_smem_wb_offset(
+            smem_pop_offset + config.shared_mem_bram_latency_cycles +
+                WARP_SIZE / config.shared_mem_banks + 2,
+            smem_pop_offset);
+    }
     // Panic issue-inhibit (defect D2): the scheduler reads this
     // COMBINATIONAL-backward Wire at the top of evaluate() and issues nothing
     // on the cycle the top-of-tick panic observation drives it.
@@ -1263,6 +1287,10 @@ bool TimingModel::tick() {
         opcoll_->flush();
         gather_file_->flush();
         wb_arbiter_->flush();
+        // Clears any reserved-SHLD deadline hold (the scheduler flush just
+        // reset the clock it compares against); the unit's in-flight access
+        // itself still completes during the drain.
+        shared_mem_unit_->flush();
         branch_tracker_.reset();
         // The cross-stage AGU FIFOs (addr_gen_fifo_ and shared_mem_fifo_) are
         // intentionally NOT cleared here. The panic controller's step-2 drain

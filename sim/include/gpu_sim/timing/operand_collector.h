@@ -18,6 +18,9 @@ struct DispatchInput {
     uint32_t warp_id;
     uint32_t pc;
     BranchPrediction prediction;
+    // SHLD reserved-writeback deadline (logical cycles; 0 = unreserved),
+    // carried unchanged from IssueOutput to the LdSt unit's addr-gen entry.
+    uint64_t smem_wb_deadline = 0;
 };
 
 class OperandCollector : public PipelineStage, public RegisteredStage {

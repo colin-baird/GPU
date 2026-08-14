@@ -29,6 +29,7 @@ class DivideUnit;
 class TensorUnit;
 class CopyEngine;
 class TmemHazardTracker;
+class SharedMemoryUnit;
 
 struct IssueOutput {
     DecodedInstruction decoded;
@@ -36,6 +37,14 @@ struct IssueOutput {
     uint32_t warp_id;
     uint32_t pc;
     BranchPrediction prediction;
+    // SHLD reserved-writeback deadline in logical (non-frozen) cycles; 0 =
+    // unreserved. Stamped at issue when the scheduler claims a
+    // writeback-bitmap slot for a fast-path shared load (sec 4.7); carried
+    // through the operand collector and addr-gen into the SharedMemoryUnit,
+    // which holds the completed result until the deadline so it drains into
+    // its reserved (collision-free) port slot instead of preempting a due
+    // fixed writeback.
+    uint64_t smem_wb_deadline = 0;
 };
 
 enum class SchedulerIssueOutcome {
@@ -146,6 +155,40 @@ public:
     // direct clone of the tensor-FIFO gate. Null in unit tests => the FIFO is
     // treated as never full (the empty-FIFO default convention).
     void set_copy_engine(CopyEngine* copy_engine) { copy_engine_ = copy_engine; }
+
+    // Wire the SharedMemoryUnit for the SHLD reserved-writeback path (sec
+    // 4.7): the reservation gate reads its REGISTERED
+    // current_completions_total() for the shared-path-empty test
+    // (smem_issued_total_ == completions), the exact twin of the
+    // LDST/tensor FIFO occupancy accounting. Null in unit tests => the
+    // population reads as smem_issued_total_, so with the offset also unset
+    // (0) no reservation is ever attempted.
+    void set_shared_mem_unit(const SharedMemoryUnit* smem) { smem_unit_ = smem; }
+    // Fast-path SHLD schedule constants (0 disables the reserved-writeback
+    // path entirely, the unit-test default). TimingModel computes both from
+    // config. wb_offset is the reserved issue->writeback distance: the
+    // fast-path completion distance -- issue->accept (2) + addr-gen beats +
+    // FIFO pop (1) + drain (bram latency + WARP_SIZE/num_banks phases) +
+    // result present (1) -- PLUS the one-cycle hold margin (12 at the
+    // default geometry; spec sec 4.3). pop_offset is the issue->unit-pop
+    // distance (issue->accept (2) + beats + pop (1) = 7 at defaults), used
+    // by the pipelined-reservation predicate: a load whose pop lands after
+    // the previous reserved load frees the unit runs the fast path
+    // back-to-back without queueing, so the path being non-empty does NOT
+    // forfeit the reservation. A load that slips anyway (bank conflict,
+    // streamer ownership) misses its slot and falls back to the preempting
+    // drain.
+    void set_smem_wb_offset(uint32_t wb_offset, uint32_t pop_offset) {
+        smem_wb_offset_ = wb_offset;
+        smem_pop_offset_ = pop_offset;
+    }
+
+    // REGISTERED committed read of the scheduler's logical (non-frozen)
+    // cycle counter -- the clock every SHLD reserved-writeback deadline is
+    // stamped in. The SharedMemoryUnit compares held results against THIS
+    // clock (single source of truth; a unit-local twin counter can drift by
+    // a miscounted stall and land the writeback one cycle off its slot).
+    uint64_t current_logical_cycle() const { return logical_cycle_.current(); }
 
     // Wire the COMBINATIONAL-backward panic issue-inhibit Wire owned by
     // TimingModel (contract §3, defect D2). TimingModel drives it at
@@ -312,6 +355,21 @@ private:
     // Wired via set_copy_engine(). Null in unit tests => the copy FIFO gate
     // treats the FIFO as empty/never-full.
     CopyEngine* copy_engine_ = nullptr;              // back-pointer
+    // Wired via set_shared_mem_unit(). Null in unit tests => (with
+    // smem_wb_offset_ = 0) the reserved-writeback path is disabled.
+    const SharedMemoryUnit* smem_unit_ = nullptr;    // back-pointer
+    // Fast-path SHLD schedule constants (set_smem_wb_offset). 0 disables the
+    // reserved-writeback path.
+    uint32_t smem_wb_offset_ = 0;   // config
+    uint32_t smem_pop_offset_ = 0;  // config
+
+    // True iff this candidate is a shared load the scheduler can put on the
+    // reserved-writeback fast path this cycle: the path is empty, or every
+    // in-flight shared op is a reserved load whose schedule frees the unit
+    // by this load's pop cycle. Reads only staged (.next()) scheduler state
+    // and the unit's REGISTERED completion count, so the scan gate and the
+    // completion-side reservation agree within one evaluate().
+    bool smem_reservable(const DecodedInstruction& d, bool writes_back) const;
     // Wired via set_panic_issue_inhibit(). COMBINATIONAL-backward Wire owned by
     // TimingModel: driven at top-of-tick when a fault is observed and the panic
     // FSM is triggered, read at the top of evaluate() to suppress this cycle's
@@ -454,6 +512,39 @@ private:
     // against copy_fifo_depth. CPASYNC has no unit_busy_[COPY] slot and no
     // writeback-bitmap reservation -- the engine is off-arbiter.
     Reg<uint64_t> copy_issued_total_;
+
+    // Shared-memory path occupancy accounting for the SHLD reserved-writeback
+    // gate: the twin of the counters above against the SharedMemoryUnit's
+    // current_completions_total() (which counts every completion event -- a
+    // consumed SHLD writeback, an x0-drop, a finished SHST). The shared path
+    // is empty iff (smem_issued_total_ - completions) == 0, which is the
+    // precondition for the fast-path distance smem_wb_offset_ to be exact.
+    // Counts every SHLD/SHST issue (stores and x0 loads occupy the
+    // single-in-flight unit even though they never reserve).
+    Reg<uint64_t> smem_issued_total_;
+
+    // Logical (non-frozen) cycle counter for the SHLD reserved-writeback
+    // deadline stamp. Incremented once per evaluate() that passes the
+    // writeback-stall early-return; commit() is gated on the same stall, so
+    // the count advances exactly on non-frozen cycles -- in lockstep with the
+    // SharedMemoryUnit's own logical clock (which is freeze-exempt in its
+    // datapath but gates this counter on the same arbiter stall wire), so a
+    // deadline stamped here compares meaningfully there.
+    Reg<uint64_t> logical_cycle_;
+
+    // Pipelined-reservation predictor. smem_pred_free_ is the logical cycle
+    // the LAST reserved shared load releases the unit (its writeback-consume
+    // cycle); the unit can pop a successor from the next cycle on. Valid
+    // (smem_pred_valid_) only while every op in the shared path is a
+    // reserved load running on schedule -- issuing any unreserved shared op
+    // (an SHST, an occupied-path SHLD) invalidates it, and it re-arms when
+    // the path fully drains (issued == completions) or on the next
+    // successful reservation. A load reserved off a stale prediction (a
+    // predecessor slipped on a bank conflict) simply completes late and
+    // falls back to the preempting drain -- the predictor affects only
+    // whether a reservation is attempted, never correctness.
+    Reg<uint64_t> smem_pred_free_;
+    Reg<bool> smem_pred_valid_;
 
     Reg<std::optional<IssueOutput>> output_;
     Reg<std::array<SchedulerIssueOutcome, MAX_WARPS>> diagnostics_;

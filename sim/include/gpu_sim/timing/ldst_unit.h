@@ -40,6 +40,10 @@ struct AddrGenFIFOEntry {
     bool is_store = false;
     TraceEvent trace;  // Contains addresses, store data, etc.
     uint64_t issue_cycle = 0;
+    // SHLD reserved-writeback deadline (logical cycles; 0 = unreserved),
+    // read by the SharedMemoryUnit at pop to hold the completed result for
+    // its reserved port slot (sec 4.7).
+    uint64_t smem_wb_deadline = 0;
 };
 
 class LdStUnit : public ExecutionUnit, public RegisteredStage {

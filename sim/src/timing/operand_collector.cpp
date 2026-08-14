@@ -54,6 +54,7 @@ void OperandCollector::evaluate() {
     out.warp_id = instr_.next().warp_id;
     out.pc = instr_.next().pc;
     out.prediction = instr_.next().prediction;
+    out.smem_wb_deadline = instr_.next().smem_wb_deadline;
     output_.set_next(out);
     busy_.set_next(false);
 }

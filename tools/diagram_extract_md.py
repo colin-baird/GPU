@@ -402,6 +402,15 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
     26: [
         ("CopyEngine",       "Scoreboard",       "REGISTERED",    "copy counter"),
     ],
+    # Row 30: the SHLD reserved-writeback pair — two REGISTERED
+    # committed-state accessor reads between the scheduler and the shared
+    # memory unit (occupancy count one way, deadline clock the other).
+    # Hand-curated because the row's prose names both modules in both
+    # roles, which the generic cross-product would over-expand.
+    30: [
+        ("SharedMemoryUnit", "WarpScheduler",    "REGISTERED", "smem completions"),
+        ("WarpScheduler",    "SharedMemoryUnit", "REGISTERED", "logical clock"),
+    ],
 }
 
 

@@ -1,6 +1,7 @@
 #include "gpu_sim/timing/shared_memory_unit.h"
 #include "gpu_sim/timing/copy_engine.h"
 #include "gpu_sim/timing/tensor_unit.h"
+#include "gpu_sim/timing/warp_scheduler.h"
 
 #include <cassert>
 
@@ -262,7 +263,7 @@ SharedMemoryUnit::SharedMemoryUnit(uint32_t num_banks,
       fixed_mapping_(fixed_mapping),
       stats_(stats) {
     register_state(&busy_, &cycles_remaining_, &pending_entry_,
-                   &result_buffer_);
+                   &result_buffer_, &completions_total_);
 }
 
 void SharedMemoryUnit::evaluate() {
@@ -321,6 +322,30 @@ void SharedMemoryUnit::evaluate() {
                     wb.issue_cycle = entry.issue_cycle;
                     // busy_ stays true while result is held; commit() applies
                     // the release when next_release_ is driven by the arbiter.
+                    // Reserved-SHLD schedule instrumentation: the earliest
+                    // present cycle, in the scheduler's clock, is the
+                    // committed value read here + 2 (this cycle's commit,
+                    // then the committed-read present edge). At or before
+                    // the deadline = the result drains into exactly its
+                    // reserved slot, the hold in current_has_result()
+                    // absorbing any earliness (the hold-margin cycle, plus
+                    // any freeze that elapsed while the exempt datapath
+                    // kept going); past it = the reservation was missed
+                    // (bank conflict, streamer/queue delay) and the result
+                    // falls back to the preempting drain.
+                    if (entry.smem_wb_deadline != 0 && scheduler_ != nullptr) {
+                        const uint64_t earliest =
+                            scheduler_->current_logical_cycle() + 2;
+                        if (earliest == entry.smem_wb_deadline) {
+                            stats_.smem_wb_reserved_hits++;
+                        } else if (earliest > entry.smem_wb_deadline) {
+                            stats_.smem_wb_reserved_late++;
+                        } else {
+                            stats_.smem_wb_reserved_hits++;
+                            stats_.smem_wb_reserved_hold_cycles +=
+                                entry.smem_wb_deadline - earliest;
+                        }
+                    }
                 } else {
                     // x0-destined SHLD: dropped, no writeback. Free busy_ and
                     // count the drop immediately. The increment is
@@ -331,11 +356,13 @@ void SharedMemoryUnit::evaluate() {
                     // this branch. Mirrors the gather buffer's
                     // loads_dropped_x0 accounting.
                     stats_.loads_dropped_x0++;
+                    completions_total_.next_mut()++;
                     busy_.set_next(false);
                     pending_entry_.next_mut().valid = false;
                 }
             } else {
                 // SHST: no writeback. Free busy_ immediately.
+                completions_total_.next_mut()++;
                 busy_.set_next(false);
                 pending_entry_.next_mut().valid = false;
             }
@@ -525,10 +552,22 @@ void SharedMemoryUnit::commit() {
         result_buffer_.set_next(WritebackEntry{});
         busy_.set_next(false);
         pending_entry_.next_mut().valid = false;
+        completions_total_.next_mut()++;
     }
     next_release_.reset();
 
     commit_all();
+}
+
+void SharedMemoryUnit::flush() {
+    // Direct both-slot write (Reg::initialize): flush() runs at the panic
+    // cascade's commit boundary, outside the seed/evaluate/commit sequence,
+    // so a staged-only clear could be lost to the next seed_all().
+    AddrGenFIFOEntry entry = pending_entry_.current();
+    if (entry.smem_wb_deadline != 0) {
+        entry.smem_wb_deadline = 0;
+        pending_entry_.initialize(entry);
+    }
 }
 
 void SharedMemoryUnit::reset() {
@@ -540,8 +579,24 @@ void SharedMemoryUnit::reset() {
 
 bool SharedMemoryUnit::current_has_result() const {
     // REGISTERED unit->arbiter edge: returns true iff the committed result
-    // buffer holds a valid load result awaiting writeback.
-    return result_buffer_.current().valid;
+    // buffer holds a valid load result awaiting writeback -- AND, for a
+    // reserved SHLD (sec 4.7), its reserved slot has arrived: the result is
+    // withheld from the arbiter until the logical cycle it was scheduled to
+    // drain, so it lands in its collision-free bitmap slot instead of
+    // preempting a due fixed writeback. An unreserved (deadline 0) or late
+    // result presents immediately and preempts a due fixed writeback.
+    if (!result_buffer_.current().valid) {
+        return false;
+    }
+    const uint64_t deadline = pending_entry_.current().smem_wb_deadline;
+    if (deadline == 0 || scheduler_ == nullptr) {
+        return true;
+    }
+    // The scheduler's committed clock read during the arbiter's evaluate of
+    // wall cycle T carries the logical index of T-1; presenting when it
+    // reaches deadline-1 lands the writeback exactly on the deadline's
+    // logical cycle -- the bitmap slot the reservation protects.
+    return scheduler_->current_logical_cycle() + 1 >= deadline;
 }
 
 WritebackEntry SharedMemoryUnit::consume_result() {

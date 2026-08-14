@@ -565,6 +565,21 @@ struct Stats {
     // writeback-stall source — a divide finishing alongside a fixed retire
     // does not preempt; it buffers in its completion FIFO instead.
     uint64_t fixed_writeback_preempted_cycles = 0;
+    // SHLD reserved-writeback path (sec 4.3/4.7). reserved: fast-path shared
+    // loads that claimed a writeback-bitmap slot at issue. hits: reserved
+    // loads whose completion landed at (or was held to) exactly the reserved
+    // slot. late: reserved loads that missed the slot (bank conflict,
+    // streamer ownership, queue delay) and fell back to the preempting
+    // drain. hold_cycles: cycles completed-early results were withheld
+    // (global-freeze skew absorption). reserve_deferral_cycles: scheduler
+    // scans in which a reservable SHLD was deferred because its slot was
+    // already claimed -- the 1-cycle issue-side cost that replaces a global
+    // freeze.
+    uint64_t smem_wb_reserved = 0;
+    uint64_t smem_wb_reserved_hits = 0;
+    uint64_t smem_wb_reserved_late = 0;
+    uint64_t smem_wb_reserved_hold_cycles = 0;
+    uint64_t smem_wb_reserve_deferral_cycles = 0;
     // Divides that drained from the completion FIFO into an otherwise-idle
     // writeback cycle BEFORE their reserved slot (the early-exit latency win).
     uint64_t divide_opportunistic_drain_count = 0;
