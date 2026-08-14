@@ -154,7 +154,8 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
     // a single fixed offset here. Its latency is exercised separately below.
     const std::vector<Case> cases = {
         {"ALU/ADDI",  encode_addi(5, 0, 7),    ExecUnit::ALU,
-         /*1-cycle ALU + the REGISTERED unit->arbiter edge*/ 1},
+         /*3-stage ALU pipe (EX0/EX1/EX2, spec sec 4.6) + the REGISTERED
+           unit->arbiter edge*/ 3},
         {"MULTIPLY",  encode_mul(5, 1, 2),     ExecUnit::MULTIPLY,
          /*pipeline depth + the (groups-1) lane-drain tail (spec sec 4.4)*/
          defaults.multiply_pipeline_stages +
@@ -335,7 +336,7 @@ TEST_CASE("Instruction latency: issue and operand-collection cycles are accounte
     // latency and the reserved-slot drain are covered elsewhere.
     //
     // TMEMRD (spec §2.2.1/§4.6) retires as an ordinary ALU-path source with a
-    // normal writeback-bitmap reservation (offset 3, identical to ADDI) --
+    // normal writeback-bitmap reservation (offset 5, identical to ADDI) --
     // spent exactly ONE operand-collection cycle (it has no GPRF sources at
     // all, num_src_regs==0).
     const std::vector<Case> cases = {
@@ -394,7 +395,7 @@ TEST_CASE("Instruction latency: the load pipeline is variable and exceeds the me
 
     const uint64_t load_latency = load.commit_cycle - load.entry.issue_cycle;
     REQUIRE(load_latency >= kProbeMemoryLatency);
-    REQUIRE(load_latency > 1);  // strictly longer than the 1-cycle ALU pipeline
+    REQUIRE(load_latency > 1);  // strictly longer than the 3-stage ALU pipeline
 }
 
 TEST_CASE("Instruction latency: consecutive LDST issues are spaced by the addr-gen countdown",
@@ -542,9 +543,10 @@ TEST_CASE("Writeback contention: load preemption extends a fixed-latency op's la
     };
 
     // Build a fresh ALU+arbiter, accept one ADDI x5 at issue cycle 0, and
-    // inject `num_loads` contending loads on cycles 1..num_loads (once the ALU
-    // result is committed and visible to the arbiter). Returns the ALU op's
-    // measured issue->writeback latency and the preemption count.
+    // inject `num_loads` contending loads on cycles 3..(2+num_loads) — the
+    // first cycle the 3-stage pipe's committed result is visible to the
+    // arbiter. Returns the ALU op's measured issue->writeback latency and the
+    // preemption count.
     auto measure = [](int num_loads) -> Measurement {
         Stats stats;
         Scoreboard scoreboard;
@@ -577,8 +579,9 @@ TEST_CASE("Writeback contention: load preemption extends a fixed-latency op's la
         Measurement m;
         bool retired = false;
         for (uint64_t cycle = 0; cycle < 64 && !retired; ++cycle) {
-            // Inject one contending load per cycle for cycles 1..num_loads.
-            if (cycle >= 1 && cycle <= static_cast<uint64_t>(num_loads)) {
+            // Inject one contending load per cycle for cycles
+            // 3..(2+num_loads).
+            if (cycle >= 3 && cycle <= 2 + static_cast<uint64_t>(num_loads)) {
                 WritebackEntry le;
                 le.valid = true;
                 le.warp_id = 0;
@@ -607,10 +610,11 @@ TEST_CASE("Writeback contention: load preemption extends a fixed-latency op's la
         return m;
     };
 
-    // Baseline: no contention — the ALU op retires at its 1-cycle latency.
+    // Baseline: no contention — the ALU op retires at its 3-stage pipeline
+    // latency (EX0/EX1/EX2, spec sec 4.6).
     const Measurement baseline = measure(0);
     REQUIRE(baseline.preempted_cycles == 0);
-    REQUIRE(baseline.latency == 1);
+    REQUIRE(baseline.latency == 3);
 
     // One preempting load: the writeback slips exactly one cycle.
     const Measurement one = measure(1);
@@ -628,7 +632,7 @@ TEST_CASE("Writeback contention: load preemption extends a fixed-latency op's la
 // Writeback-stall freeze: carry-forward idempotence for the iterative /
 // pipelined units, and once-only branch side-effects.
 //
-// The "Writeback contention" case above pins the ALU corner (a held 1-cycle
+// The "Writeback contention" case above pins the ALU corner (a held pipelined
 // result slips by exactly the stall count). These cases extend that to the
 // units the ALU case cannot reach:
 //   (a) DIVIDE / TLOOKUP countdowns and the MULTIPLY pipeline deque — genuine
@@ -934,12 +938,16 @@ TEST_CASE("Writeback stall: a branch resolving across the stall fires side-effec
 
         bool trigger_armed = false;
         redirect_cycles = 0;
-        // Stall on cycles 0 and 1; drain on cycle 2. The branch is re-presented
-        // (re-accepted) every cycle it is held — exactly what a frozen operand
-        // collector does in the full machine.
-        for (uint64_t cycle = 0; cycle < 3; ++cycle) {
+        // Stall on cycles 0 and 1; the accept lands on cycle 2 (a frozen
+        // operand collector re-presents the op every held cycle, and the
+        // stalled ALU drops the staged EX0 entry — so exactly one committed
+        // entry results). The op then traverses the 3-stage pipe: EX0 on
+        // cycle 2, EX1 on 3, EX2 resolve (the redirect) on 4.
+        for (uint64_t cycle = 0; cycle < 5; ++cycle) {
             alu.seed_next();
-            alu.accept(branch, cycle);
+            if (cycle < 3) {
+                alu.accept(branch, cycle);
+            }
             tracker.seed_next();
             scoreboard.seed_next();
 

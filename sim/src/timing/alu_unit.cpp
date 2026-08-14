@@ -4,13 +4,14 @@
 namespace gpu_sim {
 
 void ALUUnit::accept(const DispatchInput& input, uint64_t cycle) {
-    // accept() writes only the staged slot. The unit's own evaluate() runs
-    // after accept() in the same tick and treats the freshly-accepted input
-    // as combinational ("in flight" through the unit this cycle, latched at
-    // commit).
-    has_pending_.set_next(true);
-    pending_input_.set_next(input);
-    pending_cycle_.drive(cycle);
+    // accept() stages the EX0 slot (the op's dispatch-face cycle) and marks
+    // the tick via the accept wire; evaluate() folds the wire into
+    // ex0_valid_'s staging so a tick with no accept stages EX0 empty. The
+    // op then advances ex0 -> ex1 -> EX2 resolve, one stage per non-stalled
+    // cycle.
+    accepted_this_tick_.drive(true);
+    ex0_input_.set_next(input);
+    ex0_cycle_.set_next(cycle);
 }
 
 void ALUUnit::evaluate() {
@@ -28,10 +29,21 @@ void ALUUnit::evaluate() {
     }
 
     // The result buffer is a plain double-buffered pipeline register — assign
-    // it fresh every cycle. A 1-cycle ALU produces at most one result per
-    // cycle, so the default is "no result"; the accepted op (if any)
-    // overwrites it below.
+    // it fresh every cycle. The fully pipelined ALU produces at most one
+    // result per cycle, so the default is "no result"; the op resolving in
+    // EX2 (if any) overwrites it below.
     result_buffer_.set_next(WritebackEntry{});
+
+    // ---- pipe advance ------------------------------------------------------
+    // EX0 stages from the accept wire (a no-accept tick stages it empty);
+    // EX1 stages from EX0's committed value. On a writeback-stall cycle the
+    // gated commit() drops these stagings and the committed slots hold, so
+    // the re-run evaluate() re-stages identically — the whole pipe freezes
+    // in lockstep, matching the RTL's !wb_stall rank gates.
+    ex0_valid_.set_next(accepted_this_tick_.value());
+    ex1_valid_.set_next(ex0_valid_.current());
+    ex1_input_.set_next(ex0_input_.current());
+    ex1_cycle_.set_next(ex0_cycle_.current());
 
     // The redirect is a COMBINATIONAL-backward transient. Reset it at the top
     // of every evaluate() so a stalled re-run, or a cycle with no mispredict,
@@ -42,10 +54,9 @@ void ALUUnit::evaluate() {
         next_redirect_.drive(*redirect_override_);
     }
 
-    // processed_this_cycle_ is driven unconditionally from has_pending_.next()
-    // (so reset would be redundant). pending_cycle_ was driven by accept()
-    // (this cycle or a prior one if has_pending_ carries).
-    processed_this_cycle_.drive(has_pending_.next());
+    // processed_this_cycle_ is driven unconditionally from the EX2 occupancy
+    // (so reset would be redundant).
+    processed_this_cycle_.drive(ex1_valid_.current());
 
     // The combinational-backward writeback stall (arbiter runs first in the
     // sweep). It gates BOTH the ALU's own commit() and, here, the JOIN
@@ -76,12 +87,11 @@ void ALUUnit::evaluate() {
     join_drain_remaining_.set_next(drain_remaining);
     join_drain_warp_.set_next(drain_warp);
 
-    // Read has_pending_.next() here: this is the input written THIS cycle by
-    // accept() (combinational forward inside the unit). Cross-cycle state
-    // would be read from current(); ALU has no committed pending input
-    // because it always drains its accept in a single cycle.
-    if (has_pending_.next()) {
-        const DispatchInput& in = pending_input_.next();
+    // EX2: resolve + writeback for the op that has traversed the pipe —
+    // committed state, two cycles behind its dispatch-face cycle (the RTL's
+    // EX2; ledger D1, adopted).
+    if (ex1_valid_.current()) {
+        const DispatchInput& in = ex1_input_.current();
         // Only writeback ops present a result to the writeback arbiter. The
         // ALU is GPRF-only; a GPRF writeback is (has_rd && rd != 0). TMEMRD
         // (TMEM row -> GPR, spec §4.6) runs on the ALU as an ordinary
@@ -108,7 +118,7 @@ void ALUUnit::evaluate() {
         rb.source_unit = ExecUnit::ALU;
         rb.pc = in.pc;
         rb.raw_instruction = in.decoded.raw;
-        rb.issue_cycle = pending_cycle_.value();
+        rb.issue_cycle = ex1_cycle_.current();
         // Carry the per-lane active mask this op executed under (spec sec
         // 2.6/4.7). Timing/observability-only — the functional model already
         // applied the masked GPRF write at execute. Full mask on uniform code.
@@ -280,9 +290,11 @@ void ALUUnit::evaluate() {
                 }
             }
         }
-
-        has_pending_.set_next(false);
     }
+
+    // The accept wire is single-tick: clear it so the next tick's staging
+    // reflects that tick's accept (or its absence).
+    accepted_this_tick_.reset();
 }
 
 void ALUUnit::commit() {
@@ -329,7 +341,7 @@ void ALUUnit::reset() {
     reset_all();
     next_redirect_.reset();
     redirect_override_.reset();
-    pending_cycle_.reset();
+    accepted_this_tick_.reset();
     processed_this_cycle_.reset();
     // Not enrolled in register_state, so reset explicitly (matches the
     // unconditional commit in commit()).

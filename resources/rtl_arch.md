@@ -3119,8 +3119,8 @@ spec §7 simulator note), so the data plane is verified by TB reference, not cos
 The **operand-collect stage** (spec §4.4): the single-slot uniform 1-cycle gather between issue and
 dispatch — structurally one registered sideband rank riding beside the GPRF's own read pipeline.
 Drives the GPRF read addresses combinationally off the registered issue face (issue at N → face
-presented N+1 → dispatch face complete N+2 → a 1-cycle unit's result at the arbiter N+3, the §4.7
-ALU offset 3). The §4.7 `wb_stall` gates BOTH the sideband rank and the GPRF read enables, so a
+presented N+1 → dispatch face complete N+2 → a unit's result after its pipeline depth (the ALU
+as landed: 3-stage, arbiter at N+5, the §4.7 offset 5). The §4.7 `wb_stall` gates BOTH the sideband rank and the GPRF read enables, so a
 frozen cycle holds the dispatch presentation and the banks' read data alike. Sim mirror:
 `OperandCollector` (`sim/src/timing/operand_collector.{h,cpp}`).
 
@@ -3181,16 +3181,16 @@ at issue) and its +imm target, into the `e1_*` rank. **EX2** (N+4): the taken-ma
 prediction qualified by `imm != 4`, so only JALR carries runtime equalities — evaluated here off
 three registered words), the §2.6 divergent forced-fall-through, the JOIN outcomes, and the
 redirect/shadow-clear/push side effects; the fx rank captures at end of N+4 and presents at N+5 —
-**the §4.7 offset 5, the unit's divergence-ledger entry D1** (user decisions 2026-08-13, rounds 3
-and 7; spec §4.7's offset-3 row and the sim `ALUUnit` realign at convergence; redirect at EX2 =
-execute+2, branch shadow +2 with it). Iteration latency 0 — 1 op/cycle, three in flight. Side
+**the §4.7 offset 5 — the unit's divergence-ledger entry D1, ADOPTED into the sim and spec at the
+2026-08-13 convergence realignment** (user decisions rounds 3 and 7; the ledger is now empty;
+redirect at EX2 = execute+2, the branch shadow spanning the four issue→resolve edges). Iteration latency 0 — 1 op/cycle, three in flight. Side
 effects dedup on the arbiter's `was_stalled_q` (row 17); `wb_stall` gates all three ranks and the
 JOIN drain's advance (the drain ARM is deliberately not stall-gated — the sim's
 unconditionally-committed Reg). An N≥2 `JOIN_MERGE` defers its shadow clear N−1 cycles through
 the drain counter; `bs_clear` is a per-warp vector because a drain's final pop can land beside
 another warp's same-cycle resolve. x0/no-rd ops (branches, `SETRPC`, `CPSHAPE`) present nothing
-(§4.7). Sim mirror: `ALUUnit` (`sim/src/timing/alu_unit.{h,cpp}`) — 1-cycle until the D1
-realignment.
+(§4.7). Sim mirror: `ALUUnit`
+(`sim/src/timing/alu_unit.{h,cpp}`) — the 3-stage pipe, cycle-for-cycle.
 
 | Contract point | Value |
 |---|---|

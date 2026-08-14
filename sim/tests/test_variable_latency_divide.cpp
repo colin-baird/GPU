@@ -390,11 +390,15 @@ TEST_CASE("WritebackArbiter: a buffered divide does NOT preempt a fixed unit",
     REQUIRE(div.current_has_result());      // buffered in the FIFO
     REQUIRE_FALSE(div.current_writeback_due());  // not yet at the reserved slot
 
-    // Re-prime the ALU so it presents a committed result on the contended cycle.
+    // Re-prime the ALU so it presents a committed result on the contended
+    // cycle: the accepted op traverses the 3-stage pipe (EX0/EX1/EX2, spec
+    // sec 4.6), producing its result on the third evaluate/commit.
     alu.seed_next();
     alu.accept(alu_in, 0);
-    alu.evaluate();
-    alu.commit();
+    for (int k = 0; k < 3; ++k) {
+        alu.evaluate();
+        alu.commit();
+    }
     REQUIRE(alu.current_has_result());
 
     // Contended cycle: ALU (a due reserved-slot writeback) and a buffered,

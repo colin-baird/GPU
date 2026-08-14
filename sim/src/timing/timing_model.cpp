@@ -1415,7 +1415,11 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
         set_divergence(issue->warp_id, issue->trace.active_mask, issue->trace.div_outcome);
     }
 
-    if (const auto* pending = alu_->pending_input()) {
+    // The ALU is a 3-stage pipeline (spec sec 4.6); both registered
+    // occupants — the op resolving in EX2 and the op behind it in EX1 —
+    // report EXECUTE_ALU.
+    for (const auto* pending : {alu_->pending_input(), alu_->current_ex1_input()}) {
+        if (pending == nullptr) continue;
         set_warp(pending->warp_id, WarpTraceState::EXECUTE_ALU, WarpRestReason::NONE,
                  pending->pc, pending->decoded.raw, ExecUnit::ALU, pending->decoded.rd,
                  pending->trace.is_load || pending->trace.is_store,

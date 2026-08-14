@@ -291,7 +291,7 @@ TEST_CASE("TmemParityGate: cycles_ahead shifts the query forward by exactly "
 // Claim (integration, spec sec 4.3): a TMEMRD candidate whose EXECUTE cycle
 // would collide with a same-parity accumulate read is held out of issue for
 // that cycle, another warp's work takes the slot, and the TMEMRD's own
-// pipeline behavior is otherwise untouched (fixed 1-cycle ALU execute; no
+// pipeline behavior is otherwise untouched (ALU's fixed 3-stage pipelined execute; no
 // writeback-slot or dispatch change).
 //
 // Structure: the same program is run at every padding length in a sweep, once
@@ -342,10 +342,10 @@ TEST_CASE("TmemParityGate: a TMEMRD inside a live accumulate window is deferred 
         REQUIRE(even.stats.tmemrd_hazard_violations == 0);
         REQUIRE(odd.stats.tmemrd_hazard_violations == 0);
 
-        // No ALU-side change: TMEMRD keeps its fixed 1-cycle execute latency
-        // whether or not the gate fired.
-        CHECK(*even.tmemrd_commit_cycle - *even.tmemrd_issue_cycle == 1);
-        CHECK(*odd.tmemrd_commit_cycle - *odd.tmemrd_issue_cycle == 1);
+        // No ALU-side change: TMEMRD keeps the ALU's fixed 3-stage pipeline
+        // latency (EX0/EX1/EX2, spec sec 4.6) whether or not the gate fired.
+        CHECK(*even.tmemrd_commit_cycle - *even.tmemrd_issue_cycle == 3);
+        CHECK(*odd.tmemrd_commit_cycle - *odd.tmemrd_issue_cycle == 3);
 
         // One TMMA blocks exactly one parity per cycle, so the two arms can
         // never both be gated at the same padding length.
@@ -405,8 +405,8 @@ TEST_CASE("TmemParityGate: with a competing warp the deferral stays inside the "
 
         REQUIRE(even.stats.tmemrd_hazard_violations == 0);
         REQUIRE(odd.stats.tmemrd_hazard_violations == 0);
-        CHECK(*even.tmemrd_commit_cycle - *even.tmemrd_issue_cycle == 1);
-        CHECK(*odd.tmemrd_commit_cycle - *odd.tmemrd_issue_cycle == 1);
+        CHECK(*even.tmemrd_commit_cycle - *even.tmemrd_issue_cycle == 3);
+        CHECK(*odd.tmemrd_commit_cycle - *odd.tmemrd_issue_cycle == 3);
         CHECK_FALSE((even.stats.tmemrd_parity_gate_cycles > 0 &&
                      odd.stats.tmemrd_parity_gate_cycles > 0));
 

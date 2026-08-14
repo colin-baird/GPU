@@ -23,17 +23,17 @@
 // Issue at N → the dispatch face stands during N+2 (opcol's dp_* rank plus
 // gprf_file's read-data registers) = EX0 → EX1 during N+3 → EX2 during
 // N+4 → fx_* presents during N+5, where the arbiter consumes it.
-//   D1 (P35 rounds 3+7, USER-AUTHORIZED 2026-08-13): §4.7 issue→arbiter
-//       offset 5, where the spec table and the sim ALUUnit carry 3 — the
-//       EX1/EX2 rank (round 3) bought the resolve cones and the EX0
-//       broadcast stage (round 7, user decision) bought the fan-out class
-//       after two schedule-free rounds and two harness rounds proved it
-//       real. Full pipelining is preserved. Consequences carried with it:
-//       the §4.2 redirect asserts during EX2 = N+4 (the sim resolves at
-//       N+2), the branch shadow is two cycles longer, and the scheduler's
-//       writeback bitmap reserves at offset 5 (TMEMRD included) once the
-//       scheduler lands. Spec §4.7's offset table and the sim realign at
-//       the unit's convergence.
+//   D1 (P35 rounds 3+7, USER-AUTHORIZED 2026-08-13) — **ADOPTED into the
+//       sim and the spec at the convergence realignment (same day)**: §4.7
+//       issue→arbiter offset 5 — the EX1/EX2 rank (round 3) bought the
+//       resolve cones and the EX0 broadcast stage (round 7, user decision)
+//       bought the fan-out class after two schedule-free rounds and two
+//       harness rounds proved it real. Full pipelining is preserved. The
+//       §4.2 redirect asserts during EX2 = N+4, the branch shadow spans
+//       the four issue→resolve edges, and the scheduler's writeback bitmap
+//       reserves at offset 5 (TMEMRD included). The sim ALUUnit is the
+//       3-stage mirror; spec §4.6/§4.7 carry the shape and the offset; the
+//       divergence ledger is EMPTY.
 //
 // SELF-SELECT (§4.5 pull model). The unit acts iff dp_valid_q and
 // dp_bundle_q.unit == dispatch_pkg::UNIT_ALU. There is no accept

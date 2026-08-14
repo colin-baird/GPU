@@ -548,11 +548,12 @@ handled differently.
    outputs — `current_output_`/`next_output_` and the like. Frozen by
    the `commit()`-gate: a stalled stage skips the flip and the held
    value is retained. Recomputed by `evaluate()` from committed state.
-   A *single-cycle* unit's execution slot is category 1, not category 2:
-   the ALU's `has_pending_` / `pending_input_` span no cycle boundary
-   (`accept()` writes them and `evaluate()` consumes them within the
-   same tick), so they are boundary I/O recomputed each `evaluate()` and
-   are **not** `seed_next()`'d — `ALUUnit::seed_next()` is an empty body.
+   A pipe slot that `evaluate()` unconditionally re-stages every tick is
+   category 1, not category 2: the ALU's `ex0_*`/`ex1_*` slots restage
+   from the single-tick accept wire and the prior slot's committed value
+   on every `evaluate()`, so a stalled cycle's skipped commit leaves the
+   committed values for an identical re-evaluation and nothing needs
+   `seed_next()` — `ALUUnit::seed_next()` is an empty body.
    `PulseReg<T>`-backed command slots (cache `load_cmd_` / `store_cmd_`,
    memory backend `read_request_` / `write_request_`, gather
    `claim_request_`) are also category 1: they are the consumer's

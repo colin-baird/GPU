@@ -12,14 +12,25 @@ namespace gpu_sim {
 
 class WritebackArbiter;
 
+// The ALU is a THREE-STAGE, fully pipelined unit (spec sec 4.6; the RTL
+// shape): EX0 (face decode + the broadcast rank), EX1 (the lane datapath),
+// EX2 (resolve + the result buffer). The model carries the accepted input
+// down a two-deep register pipe (ex0_* -> ex1_*) and runs the resolution /
+// writeback logic on the op that has reached EX2 — so a result reaches the
+// arbiter at issue + 5 (kIssueToWritebackOffset[ALU]), the redirect asserts
+// two cycles after the op's dispatch-face cycle, and the branch shadow is
+// correspondingly longer. Throughput is unchanged: one op may enter every
+// cycle, three in flight.
 class ALUUnit : public ExecutionUnit, public RegisteredStage {
 public:
     explicit ALUUnit(Stats& stats) : stats_(stats) {
-        register_state(&result_buffer_, &has_pending_, &pending_input_);
+        register_state(&result_buffer_, &ex0_valid_, &ex0_input_, &ex0_cycle_,
+                       &ex1_valid_, &ex1_input_, &ex1_cycle_);
     }
 
     bool current_busy() const override {
-        return result_buffer_.current().valid || has_pending_.current();
+        return result_buffer_.current().valid || ex0_valid_.current() ||
+               ex1_valid_.current();
     }
 
     // Nullptr-tolerant back-pointers. The ALU pulls opcoll's committed output
@@ -38,16 +49,10 @@ public:
     // tests, which call accept(input, cycle) directly with an explicit cycle.
     void set_sim_cycle(const uint64_t* cycle) { sim_cycle_ = cycle; }
 
-    // The ALU has 1-cycle latency, so its execution slot (has_pending_ /
-    // pending_input_) is a per-cycle latch of opcoll's output — not multi-
-    // cycle carry-forward state. evaluate() consumes the value written by
-    // accept() THIS tick, never a prior committed value, so there is nothing
-    // to re-establish in the staged slot. seed_next() is therefore empty (the
-    // ExecutionUnit interface still carries it for the iterative units). The
-    // Reg<T>s here are committed and reset but never seeded; this is faithful
-    // because evaluate() re-stages every cycle (result_buffer_ unconditionally
-    // at the top; has_pending_/pending_input_ via accept() then cleared by
-    // has_pending_.set_next(false) at the bottom of the dispatch branch).
+    // The pipe slots are re-staged by evaluate() every tick (ex0 from the
+    // accept wire, ex1 from ex0's committed value), so there is nothing to
+    // re-establish in seed_next(); a stalled cycle's skipped commit leaves
+    // the committed slots for the identical re-evaluation.
     void seed_next() override {}
     void evaluate() override;
     void commit() override;
@@ -56,11 +61,12 @@ public:
     WritebackEntry consume_result() override;
     ExecUnit get_type() const override { return ExecUnit::ALU; }
 
-    // Branch resolution happens in the ALU's own evaluate() — it updates the
-    // branch predictor, and on misprediction asserts the combinational-
-    // backward redirect (next_redirect_); on a correct prediction it clears
-    // the branch-shadow tracker's in-flight bit. Wired by TimingModel after
-    // construction (nullptr-tolerant for unit tests in isolation).
+    // Branch resolution happens in the ALU's own evaluate() — on the op in
+    // EX2 — it updates the branch predictor, and on misprediction asserts
+    // the combinational-backward redirect (next_redirect_); on a correct
+    // prediction it clears the branch-shadow tracker's in-flight bit. Wired
+    // by TimingModel after construction (nullptr-tolerant for unit tests in
+    // isolation).
     void set_branch_tracker(BranchShadowTracker* tracker) {
         branch_tracker_ = tracker;
     }
@@ -70,8 +76,8 @@ public:
 
     // COMBINATIONAL-backward redirect signal. evaluate() resets
     // next_redirect_ at its top, then asserts it on a mispredicted branch
-    // (gated by the arbiter's `current_was_stalled_last_cycle()` so it
-    // fires exactly once across a multi-cycle writeback stall).
+    // reaching EX2 (gated by the arbiter's `current_was_stalled_last_cycle()`
+    // so it fires exactly once across a multi-cycle writeback stall).
     // FetchStage and DecodeStage read next_redirect() at the top of their
     // own evaluate() — the back-to-front sweep runs the ALU before the
     // frontend, so the read sees this tick's fresh transient. The redirect
@@ -105,13 +111,25 @@ public:
     static bool branch_mispredicted(const DispatchInput& input);
 
     void accept(const DispatchInput& input, uint64_t cycle);
-    bool busy() const { return has_pending_.current(); }
-    std::optional<uint32_t> active_warp() const {
-        if (!has_pending_.current()) return std::nullopt;
-        return pending_input_.current().warp_id;
+    bool busy() const {
+        return ex0_valid_.current() || ex1_valid_.current();
     }
+    // The op resolving in EX2 this cycle (else the EX1 occupant): the
+    // "executing" op the warp trace reports. With three ops in flight the
+    // trace path also reads ex1_input() so both registered occupants get
+    // EXECUTE_ALU state.
+    std::optional<uint32_t> active_warp() const {
+        if (ex1_valid_.current()) return ex1_input_.current().warp_id;
+        if (ex0_valid_.current()) return ex0_input_.current().warp_id;
+        return std::nullopt;
+    }
+    // The EX2 occupant (resolving this cycle), post-commit view.
     const DispatchInput* pending_input() const {
-        return has_pending_.current() ? &pending_input_.current() : nullptr;
+        return ex1_valid_.current() ? &ex1_input_.current() : nullptr;
+    }
+    // The EX1 occupant (one stage behind resolve), post-commit view.
+    const DispatchInput* current_ex1_input() const {
+        return ex0_valid_.current() ? &ex0_input_.current() : nullptr;
     }
     const WritebackEntry* result_entry() const {
         // The result buffer is a plain double-buffered pipeline register. The
@@ -121,17 +139,25 @@ public:
 
 private:
     Stats& stats_;
-    // The ALU's per-cycle pipeline registers. accept() / evaluate() /
-    // consume_result() write only the staged slot via set_next() /
+    // The ALU's pipeline registers. ex0_* holds the op accepted last cycle
+    // (its EX1 stage runs this cycle); ex1_* holds the op one further along
+    // (its EX2 resolve runs this cycle); result_buffer_ presents EX2's
+    // output to the arbiter one cycle later. accept() / evaluate() /
+    // consume_result() write only the staged slots via set_next() /
     // next_mut(); commit() latches. External readers (writeback arbiter,
-    // scheduler, panic drain, snapshot) see the committed slot.
+    // scheduler, panic drain, snapshot) see the committed slots.
     Reg<WritebackEntry> result_buffer_;
-    Reg<bool> has_pending_;
-    Reg<DispatchInput> pending_input_;
-    // Single-tick latch. pending_cycle_ is written by accept() and read by
-    // evaluate() in the same tick into result_buffer_.next_mut().issue_cycle.
-    // Wire<uint64_t> encodes the intra-tick semantics.
-    Wire<uint64_t> pending_cycle_;
+    Reg<bool> ex0_valid_;
+    Reg<DispatchInput> ex0_input_;
+    Reg<uint64_t> ex0_cycle_;
+    Reg<bool> ex1_valid_;
+    Reg<DispatchInput> ex1_input_;
+    Reg<uint64_t> ex1_cycle_;
+    // Single-tick accept latch. accept() drives it (and stages the ex0
+    // payload); evaluate() reads it into ex0_valid_'s staged slot, so a tick
+    // with no accept correctly stages ex0 empty. Wire<T> encodes the
+    // intra-tick semantics.
+    Wire<bool> accepted_this_tick_;
 
     // Per-cycle scratch flag. evaluate() drives it; commit() reads .value()
     // to relocate alu_stats increments out of evaluate (so a stalled

@@ -266,7 +266,10 @@ TEST_CASE("TensorStallCoincidence: a writeback-stall cycle never carries a tenso
     }
 
     Stats stats;
-    RunResult r = run_and_record(config, model, stats, 20000);
+    // Budget sized for the 3-stage ALU schedule (spec sec 4.6): each mem-loop
+    // iteration carries a BNE resolve at issue+4 and two RAW ALU-chain links
+    // at +6, so the composed 4-warp run lands well past 20k cycles.
+    RunResult r = run_and_record(config, model, stats, 40000);
     REQUIRE(r.completed);
 
     // Sanity: this program actually produced real writeback-stall cycles and
