@@ -223,10 +223,11 @@ module divide_unit (
 
     // Cross-lane collections (assigned lane-wise inside the generate).
     logic [LANES-1:0]     face_lane_done;   // lane done, computed AT the face
-    logic [LANES-1:0]     lane_done_q_vec;  // ...and its per-lane REGISTER —
-                                            // the INIT-cycle completion
-                                            // reduce runs off these flags
-    logic [LANES-1:0]     iter_lane_done;   // lane finished at this iteration
+    logic [LANES-1:0]     iter_done_nxt;    // lane done NEXT cycle (pre-shift
+                                            // predicate) — the banded
+                                            // completion predictor's input
+    logic [LANES-1:0]     init_done_nxt;    // ...and its INIT-edge twin, off
+                                            // the loading cursor
     logic [OPERAND_W-1:0] fix_flat;         // per-lane fixed-up results
                                             // (the FIXUP-cycle values)
     logic [LANES-1:0]     lane_unused;      // per-lane fold-away bits
@@ -372,8 +373,16 @@ module divide_unit (
 
         logic lane_active;
         assign lane_active = (cursor_q != '0);
-        assign iter_lane_done[gl]  = !(|cursor_q[WORD_W-2:1]);
-        assign lane_done_q_vec[gl] = f_done_q;
+        // The lane's done state ONE CYCLE AHEAD: after the shift the cursor
+        // sits at-or-below bit 0 iff nothing stands above bit 1 now — true
+        // for a held (already-empty) cursor too, so no active qualifier is
+        // needed. Feeds the banded completion predictor, never a comb reduce.
+        assign iter_done_nxt[gl]   = !(|cursor_q[WORD_W-2:2]);
+        // ...and at the INIT edge, the prediction off the cursor being
+        // loaded (empty for a done lane). The loaded cursor is UNSHIFTED at
+        // the first iterate, so the predicate is at-or-below bit 0 — one
+        // position tighter than the iterate-edge form above.
+        assign init_done_nxt[gl]   = f_done_q || !(|init_cursor[WORD_W-2:1]);
 
         always_ff @(posedge clk) begin
             if (!wb_stall) begin
@@ -441,13 +450,36 @@ module divide_unit (
         end
     end
 
-    // Completion, both phases off REGISTERED lane state: at INIT the reduce
-    // over the face-registered done flags (the k = 1 arm), on an iterate
-    // cycle the reduce over the cursors (a stale cursor cannot misfire —
-    // the iterate arm is init_v_q-excluded).
+    // Completion, predicted ONE CYCLE AHEAD in banded partials so the
+    // 32-lane reduce never fans into busy_q/fx_v_q combinationally (the P38
+    // round-4 violator family — the ALU's band-partial pattern): each band
+    // registers the AND of its lanes' next-cycle done predicates (at the
+    // INIT edge off the loading cursors, each iterate edge off the pre-shift
+    // cursors), and `complete` is a flat AND of the four band flops. The k=1
+    // arm reduces the face-registered done flags the same banded way at the
+    // FACE edge, so the INIT-cycle completion is band flops too.
+    localparam int unsigned DONE_BANDS  = 4;
+    localparam int unsigned BAND_LANES  = LANES / DONE_BANDS;
+    logic [DONE_BANDS-1:0] done_nxt_b_q;
+    logic [DONE_BANDS-1:0] fdone_b_q;
+    genvar gb;
+    generate
+    for (gb = 0; gb < DONE_BANDS; gb++) begin : g_done_band
+        always_ff @(posedge clk) begin
+            if (!wb_stall) begin
+                fdone_b_q[gb] <=
+                    &face_lane_done[gb*BAND_LANES +: BAND_LANES];
+                done_nxt_b_q[gb] <= init_v_q
+                    ? (&init_done_nxt[gb*BAND_LANES +: BAND_LANES])
+                    : (&iter_done_nxt[gb*BAND_LANES +: BAND_LANES]);
+            end
+        end
+    end
+    endgenerate
+
     logic complete;
-    assign complete = init_v_q ? (&lane_done_q_vec)
-                               : (busy_q && (&iter_lane_done));
+    assign complete = init_v_q ? (&fdone_b_q)
+                               : (busy_q && (&done_nxt_b_q));
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
