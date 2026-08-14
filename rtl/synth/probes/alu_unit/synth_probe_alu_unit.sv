@@ -1,28 +1,32 @@
-// synth_probe_alu_unit — standalone fit probe (P35) for the ALU + local
-// dispatch controller (spec §4.5/§4.6): the three-stage 32-lane integer
-// datapath (EX0/EX1/EX2, the unit's divergence-ledger D1) off the dispatch
-// face into the §4.7 FIXED_ALU single-entry buffer, plus the EX2
-// branch/jump/JOIN resolution cones.
+// synth_probe_alu_unit — standalone fit probe for the ALU + local dispatch
+// controller (spec §4.5/§4.6): the four-stage 32-lane integer datapath
+// (EX0/EX1/EX2/EX3, the unit's divergence ledger D1 + D2) off the dispatch
+// face into the §4.7 FIXED_ALU single-entry buffer, plus the EX3
+// branch/jump/JOIN resolution cones. The harness itself is schedule-
+// agnostic — shift-chain stimulus, an input re-rank, a direct output
+// capture rank and a fold — so a change in the DUT's stage count needs no
+// change here beyond this description.
 //
 // WHAT THIS PROBE EXISTS TO ANSWER. Three things.
 //
 //   1. THE RESOURCES, as design rules: **M10K == 0, MLAB == 0, DSP == 0** —
 //      the unit is pure logic (adders and compares are carry chains,
-//      shifters are LUT networks; no multiply anywhere) plus the e1 rank,
-//      the 1,065-bit result rank, and the 8-bit JOIN drain state. Any
-//      storage block or DSP appearing is behind-the-back inference.
+//      shifters are LUT networks; no multiply anywhere) plus the e0/e1/e2
+//      ranks, the 1,065-bit result rank, and the 8-bit JOIN drain state.
+//      Any storage block or DSP appearing is behind-the-back inference.
 //
 //   2. THE ALM COST OF THE LANE DATAPATH, measured not bracketed: 32 x
-//      (src2 mux + adder/sub + 3 shifters + signed/unsigned compares + the
-//      12-way fn select) into the e1 rank, beside the EX2 resolve cones.
-//      The standing select-network lesson applies — only a fit prices
-//      width.
+//      (adder/sub + logic + 3 shifters + the pass select + signed/unsigned
+//      compares) into the e1 candidate rank, then 32 x the five-way AND-OR
+//      select into the e2 rank, beside the EX3 resolve cones. The standing
+//      select-network lesson applies — only a fit prices width.
 //
 //   3. THE TIMING, as a gate — worst_setup_slack_ns >= 0 at 150 MHz
 //      (leaf-unit policy, standard effort). The round history and per-round
 //      violator families live in expected.json and the probe-registry rows;
-//      the campaign's remaining watch classes are EX1's per-band datapath
-//      into the e1 rank and EX2's reduce->flush->bs_clear decode.
+//      the remaining watch classes are EX1's per-band candidate datapath
+//      into the e1 rank and EX2's select + taken-mask reduce into the e2
+//      rank.
 //
 // HARNESS SHAPE — the standing probe rules, with an INPUT RE-RANK. The
 // stimulus arrives on shift chains (the bundle its own chain, the three

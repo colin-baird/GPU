@@ -1,11 +1,13 @@
-// Smoke TB for alu_unit, the three-stage fully pipelined 32-lane integer
+// Smoke TB for alu_unit, the four-stage fully pipelined 32-lane integer
 // unit + local dispatch controller (spec §4.5/§4.6) and §4.7 FIXED_ALU
-// writeback client. The unit's schedule (its header ledger D1,
-// user-authorized): the dispatch face cycle is EX0 (decode + the broadcast
-// rank), the next is EX1 (the lane datapath), the next is EX2 — side
-// effects (redirect, shadow clear, push, JOIN outcome consumption) appear
-// during EX2, and the fx face presents one cycle after that
-// (issue→arbiter offset 5). The reference is hand-derived from the spec alone: RV32I lane
+// writeback client. The unit's schedule (its header ledger D2,
+// user-authorized and NOT yet realigned into the sim/spec, which still
+// carry offset 5): the dispatch face cycle is EX0 (decode + the broadcast
+// rank), the next is EX1 (the lane candidates + raw compares), the next is
+// EX2 (select + reduce), the next is EX3 — side effects (redirect, shadow
+// clear, push, JOIN outcome consumption) appear during EX3, and the fx face
+// presents one cycle after that (issue→arbiter offset 6). The reference is
+// hand-derived from the spec alone: RV32I lane
 // semantics (§2.1), the §4.5 op encoding, the §4.2 PC-compare flush rule,
 // the §2.6 divergence policy (forced fall-through, active-lanes-agree JALR
 // base per §4.8.3, N-entry JOIN merge = N-1 held cycles), and the §4.7
@@ -154,21 +156,21 @@ TEST_CASE("alu_unit: reset leaves every face quiet") {
 }
 
 TEST_CASE("alu_unit: R/I arithmetic sweep matches the RV32I reference at "
-          "1 op/cycle, results three cycles behind the face") {
+          "1 op/cycle, results four cycles behind the face") {
     Valu_unit dut;
     reset(dut);
     Rng rng(tb_seed());
 
     // Every fn, R-typed then I-typed, streamed back to back: op k's result
-    // stands at the fx face exactly three cycles after op k's EX0 face
-    // cycle (EX0 -> EX1 -> EX2 -> present, the offset-5 pipeline) — full
-    // pipelining, a new op at the face every cycle with three in flight.
+    // stands at the fx face exactly four cycles after op k's EX0 face
+    // cycle (EX0 -> EX1 -> EX2 -> EX3 -> present, the offset-6 pipeline) —
+    // full pipelining, a new op at the face every cycle with four in flight.
     struct Exp {
         bool valid = false;
         uint32_t warp = 0, rd = 0, mask = 0;
         uint32_t data[kLanes] = {};
     };
-    Exp pipe[3];   // pipe[0] = in EX2 this cycle; pipe[2] = in EX0
+    Exp pipe[4];   // pipe[0] = in EX3 this cycle; pipe[3] = in EX0
 
     for (int src2_imm = 0; src2_imm < 2; src2_imm++) {
         for (uint32_t fn = 0; fn <= 11; fn++) {
@@ -191,7 +193,7 @@ TEST_CASE("alu_unit: R/I arithmetic sweep matches the RV32I reference at "
             CHECK(dut.rdr_valid == 0);
             CHECK(dut.bs_clear == 0);
             CHECK(dut.dv_push == 0);
-            // The op two back presents at the fx face this cycle.
+            // The op three back presents at the fx face this cycle.
             CHECK(dut.fx_valid_q == (pipe[0].valid ? 1 : 0));
             if (pipe[0].valid) {
                 CHECK(dut.fx_warp_q == pipe[0].warp);
@@ -203,21 +205,22 @@ TEST_CASE("alu_unit: R/I arithmetic sweep matches the RV32I reference at "
             }
             pipe[0] = pipe[1];
             pipe[1] = pipe[2];
-            pipe[2].valid = true;
-            pipe[2].warp = b.warp;
-            pipe[2].rd = b.rd;
-            pipe[2].mask = b.active_mask;
+            pipe[2] = pipe[3];
+            pipe[3].valid = true;
+            pipe[3].warp = b.warp;
+            pipe[3].rd = b.rd;
+            pipe[3].mask = b.active_mask;
             for (int i = 0; i < kLanes; i++) {
-                pipe[2].data[i] = alu_ref(fn, rs1[i],
+                pipe[3].data[i] = alu_ref(fn, rs1[i],
                                           src2_imm != 0 ? b.imm : rs2[i],
                                           b.imm, b.pc);
             }
             tick(dut);
         }
     }
-    // Drain the three in-flight ops.
+    // Drain the four in-flight ops.
     dut.dp_valid_q = 0;
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < 4; k++) {
         dut.eval();
         CHECK(dut.fx_valid_q == 1);
         for (int i = 0; i < kLanes; i++) {
@@ -225,6 +228,7 @@ TEST_CASE("alu_unit: R/I arithmetic sweep matches the RV32I reference at "
         }
         pipe[0] = pipe[1];
         pipe[1] = pipe[2];
+        pipe[2] = pipe[3];
         tick(dut);
     }
     dut.eval();
@@ -244,6 +248,7 @@ TEST_CASE("alu_unit: x0 and no-rd ops present nothing (§4.7)") {
     dut.dp_valid_q = 0;
     tick(dut);
     tick(dut);
+    tick(dut);
     dut.eval();
     CHECK(dut.fx_valid_q == 0);
 
@@ -254,7 +259,8 @@ TEST_CASE("alu_unit: x0 and no-rd ops present nothing (§4.7)") {
     tick(dut);
     dut.dp_valid_q = 0;
     tick(dut);
-    dut.eval();   // the op's EX2 cycle
+    tick(dut);
+    dut.eval();   // the op's EX3 cycle
     CHECK(dut.rdr_valid == 0);
     CHECK(dut.bs_clear == 0);
     tick(dut);
@@ -263,7 +269,7 @@ TEST_CASE("alu_unit: x0 and no-rd ops present nothing (§4.7)") {
 }
 
 TEST_CASE("alu_unit: uniform branch resolution is a PC compare, visible at "
-          "EX2 (§4.2)") {
+          "EX3 (§4.2)") {
     Valu_unit dut;
     reset(dut);
 
@@ -271,8 +277,8 @@ TEST_CASE("alu_unit: uniform branch resolution is a PC compare, visible at "
     uint32_t eq[kLanes];
     for (int i = 0; i < kLanes; i++) eq[i] = 0x55u + (i << 8);
 
-    // Helper cadence per sub-case: face cycle (EX1, no effects), tick, EX2
-    // cycle (effects), tick.
+    // Helper cadence per sub-case: the face cycle (EX0) and the two compute
+    // cycles carry no effects; EX3 is the resolve cycle.
     auto resolve = [&](const Bundle& b) {
         drive_dp(dut, b, eq, eq);
         dut.eval();
@@ -284,7 +290,11 @@ TEST_CASE("alu_unit: uniform branch resolution is a PC compare, visible at "
         CHECK(dut.rdr_valid == 0);
         CHECK(dut.bs_clear == 0);
         tick(dut);
-        dut.eval();                  // EX2: the resolve cycle
+        dut.eval();                  // EX2: still nothing
+        CHECK(dut.rdr_valid == 0);
+        CHECK(dut.bs_clear == 0);
+        tick(dut);
+        dut.eval();                  // EX3: the resolve cycle
     };
 
     // Predicted taken (backward branch), actually taken: no flush, shadow
@@ -346,7 +356,8 @@ TEST_CASE("alu_unit: divergent branch forces the fall-through and pulses "
     tick(dut);
     dut.dp_valid_q = 0;
     tick(dut);
-    dut.eval();   // EX2
+    tick(dut);
+    dut.eval();   // EX3
     // Always a flush to pc+4, regardless of the (here satisfied-looking)
     // prediction; never a shadow clear (the redirect consumer owns it).
     CHECK(dut.rdr_valid == 1);
@@ -366,7 +377,8 @@ TEST_CASE("alu_unit: divergent branch forces the fall-through and pulses "
     tick(dut);
     dut.dp_valid_q = 0;
     tick(dut);
-    dut.eval();   // EX2
+    tick(dut);
+    dut.eval();   // EX3
     CHECK(dut.dv_push == 0);
     CHECK(dut.rdr_valid == 0);  // predicted taken, actually taken
     CHECK(dut.bs_clear == (1u << 2));
@@ -387,7 +399,8 @@ TEST_CASE("alu_unit: JAL links without flushing; JALR's base is the active "
     tick(dut);
     dut.dp_valid_q = 0;
     tick(dut);
-    dut.eval();   // EX2
+    tick(dut);
+    dut.eval();   // EX3
     CHECK(dut.rdr_valid == 0);
     CHECK(dut.bs_clear == (1u << 6));
     tick(dut);
@@ -415,7 +428,8 @@ TEST_CASE("alu_unit: JAL links without flushing; JALR's base is the active "
     tick(dut);
     dut.dp_valid_q = 0;
     tick(dut);
-    dut.eval();   // EX2
+    tick(dut);
+    dut.eval();   // EX3
     CHECK(dut.rdr_valid == 1);
     CHECK(dut.rdr_target == ((0x4000'0001u + 0x10u) & ~1u));
     CHECK(dut.bs_clear == 0);
@@ -427,13 +441,14 @@ TEST_CASE("alu_unit: JAL links without flushing; JALR's base is the active "
     tick(dut);
     dut.dp_valid_q = 0;
     tick(dut);
-    dut.eval();   // EX2
+    tick(dut);
+    dut.eval();   // EX3
     CHECK(dut.rdr_valid == 0);
     CHECK(dut.bs_clear == (1u << 3));
 }
 
 TEST_CASE("alu_unit: TMEMRD queries at EX0, reads the provisional row face "
-          "at EX2, writes back at offset 5 (§4.6)") {
+          "at EX3, writes back at offset 6 (§4.6)") {
     Valu_unit dut;
     reset(dut);
 
@@ -447,7 +462,8 @@ TEST_CASE("alu_unit: TMEMRD queries at EX0, reads the provisional row face "
     tick(dut);
     dut.dp_valid_q = 0;
     tick(dut);                       // EX1
-    // EX2: the row data stands now (the producer had two full cycles).
+    tick(dut);                       // EX2
+    // EX3: the row data stands now (the producer had three full cycles).
     for (int i = 0; i < kOperandWords; i++) {
         dut.tm_row[i] = 0x7000'0000u + static_cast<uint32_t>(i);
     }
@@ -471,11 +487,12 @@ TEST_CASE("alu_unit: TMEMRD queries at EX0, reads the provisional row face "
     dut.dp_valid_q = 0;
     tick(dut);
     tick(dut);
+    tick(dut);
     dut.eval();
     CHECK(dut.fx_valid_q == 0);
 }
 
-TEST_CASE("alu_unit: JOIN outcomes at EX2 — NOP/SWITCH/single MERGE in one "
+TEST_CASE("alu_unit: JOIN outcomes at EX3 — NOP/SWITCH/single MERGE in one "
           "cycle; an N-entry MERGE defers the clear N-1 cycles (§2.6)") {
     Valu_unit dut;
     reset(dut);
@@ -485,8 +502,8 @@ TEST_CASE("alu_unit: JOIN outcomes at EX2 — NOP/SWITCH/single MERGE in one "
     b.has_rd = false;
     b.warp = 4;
 
-    // The face cycle is EX1; the jn_* face stands during EX2 (the unit
-    // header's input contract).
+    // The jn_* face stands during EX3, two cycles after the dispatch face
+    // presented the JOIN (the unit header's input contract).
     auto join_resolve = [&](uint32_t outcome, uint32_t drain_n) {
         drive_dp(dut, b, z, z);
         dut.eval();
@@ -494,10 +511,11 @@ TEST_CASE("alu_unit: JOIN outcomes at EX2 — NOP/SWITCH/single MERGE in one "
         tick(dut);
         dut.dp_valid_q = 0;
         tick(dut);                  // EX1
+        tick(dut);                  // EX2
         dut.jn_valid = 1;
         dut.jn_outcome = outcome;
         dut.jn_drain_n = drain_n;
-        dut.eval();                 // EX2
+        dut.eval();                 // EX3
     };
 
     // JOIN_NOP: fall-through, immediate clear.
@@ -552,9 +570,9 @@ TEST_CASE("alu_unit: a MERGE colliding with an in-flight drain falls back "
     reset(dut);
     uint32_t z[kLanes] = {};
 
-    // Warp 7's 3-entry merge: face at T, resolve (arm) at T+1 — and warp
+    // Warp 7's 3-entry merge: face at T, resolve (arm) at T+3 — and warp
     // 0's 2-entry merge follows one cycle behind in the pipeline, so its
-    // resolve lands at T+2 while the drain runs.
+    // resolve lands at T+4 while the drain runs.
     Bundle b = alu_bundle(op_special(true));
     b.has_rd = false;
     b.warp = 7;
@@ -566,14 +584,16 @@ TEST_CASE("alu_unit: a MERGE colliding with an in-flight drain falls back "
     tick(dut);
 
     dut.dp_valid_q = 0;       // T+2: warp 7 EX2, warp 0 EX1
-    dut.jn_valid = 1;
+    tick(dut);
+
+    dut.jn_valid = 1;         // T+3: warp 7 EX3, warp 0 EX2
     dut.jn_outcome = kJnMerge;
     dut.jn_drain_n = 3;
     dut.eval();
     CHECK(dut.bs_clear == 0); // warp 7 arms: no immediate clear
     tick(dut);                // drain_q = 2
 
-    dut.jn_drain_n = 2;       // T+3: warp 0 EX2, drain in flight
+    dut.jn_drain_n = 2;       // T+4: warp 0 EX3, drain in flight
     dut.eval();
     CHECK(dut.bs_clear == (1u << 0));  // fallback clear; drain 2 -> 1
     tick(dut);
@@ -586,7 +606,7 @@ TEST_CASE("alu_unit: a MERGE colliding with an in-flight drain falls back "
     CHECK(dut.bs_clear == 0);
 }
 
-TEST_CASE("alu_unit: the writeback stall freezes both ranks and dedups "
+TEST_CASE("alu_unit: the writeback stall freezes every rank and dedups "
           "side effects (§4.7)") {
     Valu_unit dut;
     reset(dut);
@@ -613,7 +633,8 @@ TEST_CASE("alu_unit: the writeback stall freezes both ranks and dedups "
     drive_dp(dut, by, eq, eq);       // Y in EX0, X in EX1
     tick(dut);                       // e1 <- X, e0 <- Y
     dut.dp_valid_q = 0;
-    tick(dut);                       // fx <- X, e1 <- Y (X's EX2, no effects)
+    tick(dut);                       // X's EX3 (an arith op: no effects)
+    tick(dut);                       // fx <- X, and Y reaches EX3
 
     // Y's resolve cycle: X's result presents, and the arbiter stalls (an
     // LDST source preempted the due X). The TB stands in for opcol and the
@@ -660,7 +681,7 @@ TEST_CASE("alu_unit: a stall landing on a multi-merge resolve keeps the "
     reset(dut);
     uint32_t z[kLanes] = {};
 
-    // The 3-entry MERGE's resolve cycle (EX2) is STALLED: the arm must
+    // The 3-entry MERGE's resolve cycle (EX3) is STALLED: the arm must
     // commit anyway (a stall-gated arm would drop it and hang the warp's
     // shadow).
     Bundle b = alu_bundle(op_special(true));
@@ -669,7 +690,8 @@ TEST_CASE("alu_unit: a stall landing on a multi-merge resolve keeps the "
     drive_dp(dut, b, z, z);
     tick(dut);                       // -> e0 rank
     dut.dp_valid_q = 0;
-    tick(dut);                       // -> e1 rank (EX1)
+    tick(dut);                       // -> e1 rank
+    tick(dut);                       // -> e2 rank: the resolve cycle stands
     dut.jn_valid = 1;
     dut.jn_outcome = kJnMerge;
     dut.jn_drain_n = 3;
