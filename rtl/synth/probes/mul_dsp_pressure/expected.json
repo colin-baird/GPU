@@ -1,0 +1,11 @@
+{
+  "m10k": { "eq": 0, "expect": "Neither unit owns storage blocks (P4, P36); any block is behind-the-back inference in the composition." },
+  "mlab": { "eq": 0 },
+  "dsp": { "le": 112, "expect": "HARVESTED 2026-08-14, PASS at exactly 112: the fitter re-packed the array's 8x8s denser under the multiply unit's measured 12-block demand — the array implicitly fell 112 -> ~100 blocks (its proven floor is 86) — proving the pe_pack under-pressure packing IN CONTEXT and recording the measured precedent for the SFU's +2 lanes. No fabric spill: composed ALM 10,087 vs the 8,576 + 2,686 standalone-probe sum (each with its own harness) — deflation, not the inflation signature." },
+  "fitter_status": { "eq": "Successful" },
+  "worst_setup_slack_ns": {
+    "expect": "INFORMATIONAL (the composed-probe posture) — HARVESTED at -1.281: both worst families are KNOWN classes, nothing composed-new — the array's w_in_data_q beat-bus fan-out (the P10 class) and the multiply unit's P36 partial-combine family. Gate nothing on it; 150 MHz re-opens at full-SM floorplanning."
+  },
+  "alm": { "expect": "Measured: the array's ~8.6K + the multiply unit's P36 number + ~2.6K harness. A jump well beyond the P4+P36 sum with dsp == 112 is the fabric-multiply spill signature — treat as a packing FAILURE even though the dsp assertion reads green." },
+  "registers": { "expect": "The array's ~26K + the multiply unit's + harness chains. Check the wrapper register absorption columns for BOTH multiplier wrappers — re-packing must not evict the p2 wrappers' registers from the DSP banks (that would be a silent timing regression for the array's closed 150 MHz)." }
+}

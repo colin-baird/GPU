@@ -272,6 +272,19 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                  VERILATOR_ARGS -Wall)
         add_test(NAME rtl_tb_prim_mult8_s_p2 COMMAND tb_rtl_prim_mult8_s_p2)
 
+        # prim_mult33_s_p2: corner + randomized pipelined sweep + en-gating
+        # freeze (wrapper artifact 1 vs artifact 4).
+        add_executable(tb_rtl_prim_mult33_s_p2
+                       tb/prim_mult33_s_p2/tb_prim_mult33_s_p2.cpp)
+        target_link_libraries(tb_rtl_prim_mult33_s_p2 PRIVATE catch_main)
+        verilate(tb_rtl_prim_mult33_s_p2
+                 SOURCES prim/prim_mult33_s_p2.sv
+                 TOP_MODULE prim_mult33_s_p2
+                 PREFIX Vprim_mult33_s_p2
+                 VERILATOR_ARGS -Wall)
+        add_test(NAME rtl_tb_prim_mult33_s_p2
+                 COMMAND tb_rtl_prim_mult33_s_p2)
+
         # prim_ram_sdp: model-vs-documented-M10K-semantics TB, built four
         # ways -- both OUTPUT_REG variants (the read-latency table is a
         # parameter, so each arm needs its own build; the TB learns which
@@ -2189,4 +2202,47 @@ endif()
 if(BUILD_TESTS)
     add_rtl_unit(NAME synth_probe_alu_unit TOP synth_probe_alu_unit
                  FLIST synth_probe_alu_unit.f)
+endif()
+
+
+# --- Multiply unit (spec 4.5/4.6/4.7): prim_mult33_s_p2 + multiply_unit ------
+# Registered as one self-contained appended block (L0 gate + the smoke TB in
+# both X modes), the spine's convention.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME prim_mult33_s_p2 TOP prim_mult33_s_p2
+                 FLIST prim_mult33_s_p2.f)
+    add_rtl_unit(NAME multiply_unit TOP multiply_unit FLIST multiply_unit.f)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # SMOKE coverage only (rtl/CLAUDE.md's settle-first rule): the reference
+    # is hand-derived from spec 2.1/4.5/4.6/4.7 -- never the DUT and never
+    # the simulator. The full ladder (directed L1 + SVA on the enumerated
+    # contract points, L2 replay from the issue/WB capture, L3 lockstep vs
+    # the sim MultiplyUnit) is owed at settle. Both X modes (rule 5).
+    rtl_read_filelist(_MULTIPLY_UNIT_FILES multiply_unit.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_mul tb_rtl_multiply_unit_x${xmode})
+        add_executable(${_tb_mul} tb/multiply_unit/tb_multiply_unit.cpp)
+        target_link_libraries(${_tb_mul} PRIVATE catch_main)
+        target_include_directories(${_tb_mul} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common)
+        verilate(${_tb_mul}
+                 SOURCES ${_MULTIPLY_UNIT_FILES}
+                 TOP_MODULE multiply_unit
+                 PREFIX Vmultiply_unit
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_multiply_unit_x${xmode} COMMAND ${_tb_mul})
+    endforeach()
+endif()
+
+# Multiply fit-probe tops (P36 standalone, P37 DSP-pressure beside the
+# tensor array): L0 lint + parse like every probe top.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME synth_probe_multiply_unit TOP synth_probe_multiply_unit
+                 FLIST synth_probe_multiply_unit.f)
+    add_rtl_unit(NAME synth_probe_mul_dsp_pressure
+                 TOP synth_probe_mul_dsp_pressure
+                 FLIST synth_probe_mul_dsp_pressure.f)
 endif()

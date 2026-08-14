@@ -129,6 +129,20 @@ package dispatch_pkg;
     localparam logic [3:0] ALU_FN_LUI   = 4'd10;  // result = imm
     localparam logic [3:0] ALU_FN_AUIPC = 4'd11;  // result = pc + imm
 
+    // ---- MULTIPLY unit-local op encoding (spec §4.5) -----------------------
+    // The UNIT_MULTIPLY routing set is the four RV32M products (§2.1 —
+    // MULTIPLY is GPRF-MUL-only). Field map:
+    //   op[1:0]  product variant, RV32M funct3[1:0] encoding (and the sim's
+    //            MulDivOp enum by value): MUL 00 (low word, operand
+    //            signedness immaterial), MULH 01 (high, signed x signed),
+    //            MULHSU 10 (high, signed x unsigned), MULHU 11 (high,
+    //            unsigned x unsigned).
+    //   op[9:2]  unused (zero at issue).
+    localparam logic [1:0] MUL_V_MUL    = 2'd0;
+    localparam logic [1:0] MUL_V_MULH   = 2'd1;
+    localparam logic [1:0] MUL_V_MULHSU = 2'd2;
+    localparam logic [1:0] MUL_V_MULHU  = 2'd3;
+
     // JOIN outcome face (§2.6; the reconvergence-stack unit's resolve
     // answer — PROVISIONAL TB-driven until that unit lands).
     typedef enum logic [1:0] {

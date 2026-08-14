@@ -546,6 +546,10 @@ A pipeline stage between issue and functional unit dispatch. It reads source ope
   - `op[6:4]` — class-dependent: for a **branch**, the condition in RV32I funct3 encoding (`BEQ`/`BNE`/`BLT`/`BGE`/`BLTU`/`BGEU`); for **arithmetic**, `op[4]` selects the second source (0 = rs2, 1 = imm; shift-immediates carry the shamt in `imm[4:0]`); for a **jump**, `op[4]` = `JALR`; for **special**, `op[4]` = `JOIN` (0 = `TMEMRD`).
   - `op[3:0]` — the **arithmetic function**: codes 0–9 are ADD, SUB, XOR, OR, AND, SLL, SRL, SRA, SLT, SLTU (matching the simulator's `AluOp` enum by value); 10 = `LUI` (result = imm), 11 = `AUIPC` (result = pc + imm). `SETRPC` and `CPSHAPE` dispatch as arithmetic ADD with `has_rd = 0` — a single-pass pipeline occupancy with no writeback and no resolution (§2.6, §2.7.1).
 
+  The **MULTIPLY encoding** (the routing set is the four RV32M products — the unit is GPRF-MUL-only, §2.1):
+  - `op[1:0]` — the **product variant**, RV32M funct3[1:0] (matching the simulator's `MulDivOp` enum by value): `00` `MUL` (low product word; operand signedness immaterial to the low 32 bits), `01` `MULH` (high word, signed × signed), `10` `MULHSU` (high word, signed rs1 × unsigned rs2), `11` `MULHU` (high word, unsigned × unsigned). One signed 33×33 lane multiplier serves all four variants: each 32-bit operand extends into bit 32 per the variant (sign for a signed operand, zero for an unsigned one) and the result is the high or low word of the 66-bit product.
+  - `op[9:2]` — unused, zero at issue.
+
 ### 4.6 Execution Units
 
 All units use a **valid-in / valid-out interface**. Warp tag and destination register ID travel alongside data through the pipeline.

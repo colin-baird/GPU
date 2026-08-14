@@ -1,0 +1,12 @@
+{
+  "m10k": { "eq": 0, "expect": "The two 1,024-bit capture vectors, the 1,065-bit result rank and the cursor/shadow/sideband state are all flops; any block is behind-the-back inference." },
+  "mlab": { "eq": 0 },
+  "dsp": { "le": 16, "expect": "MEASURED 12 (round 1, 2026-08-14): the fitter decomposes a signed 33x33 as mult_ll + one sum-of-two add_lh_hl block + mult_hh — 3 variable-precision blocks per lane, refuting the 2-block 36-bit-mode expectation — with the partial COMBINE in fabric after the DSP pipeline registers. The le bound held; the extra block class is the correction-partial decomposition, not fabric spill (ALM stayed in family)." },
+  "fitter_status": { "eq": "Successful" },
+  "worst_setup_slack_ns": {
+    "ge": 0,
+    "expect": "150 MHz hard (leaf-unit policy, standard effort). ROUND 1 (-1.361, slow-m40C): the ENTIRE top-100 is one family — the DSP partial-product pipeline registers (Mult0~mult_ll_pl / add_lh_hlmac_pl / mult_hh_pl) -> the fabric 3-partial combine adder + high/low select -> fx_data_q, ~6.9 ns data delay with ~-0.94 clock skew (the fx rank scattered from the DSP columns). Quartus retimed the wrapper's product register INTO the DSP as partial registers, so the 64-bit combine lands in the COLLECT cycle — the 8x8 MAC lesson (prim_mult8_s_p2 + the tensor_pe fabric re-register) recurring at 33-bit width. No schedule-free cut plausibly clears a registered-partials carry chain; the pre-named remedy is a THIRD wrapper stage (fabric combined-product register, the tensor_pe pattern): multiply_pipeline_stages 3 -> 4, the sec 4.7 offset 12 -> 13 — a REGISTERED DIVERGENCE awaiting user authorization, never a silent landing. The drain AND-OR class did not appear in the top 100."
+  },
+  "alm": { "expect": "Measured, no bracket: the drain AND-OR (2 x 7-arm x 128 b), 8 x 33-bit extension muxes, the 32-lane high/low select into the result rank, plus ~2.3K harness flops. The standing lesson: only a fit prices width." },
+  "registers": { "expect": "DUT state: 2,048 capture + ~50 sideband/cursor/shadow + 1,065 result rank + 8 x 66 + 8 x 33 wrapper-stage bits (intended to absorb into the DSP register banks — check the absorption in the fit, the P20 capture-rank precedent). Harness: ~2.2K chain + ~2.2K dont_merge re-rank + ~1.1K capture/fold." }
+}
