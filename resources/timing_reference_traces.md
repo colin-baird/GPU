@@ -33,7 +33,7 @@ Unless a scenario overrides it:
 | Parameter | Value | Source |
 |---|---|---|
 | `num_warps` | 1 (primary); 2 where cross-warp interaction is the probe | §3 |
-| `multiply_pipeline_stages` (`STAGES`) | 3 | §4.6 |
+| `multiply_pipeline_stages` (`STAGES`) | 4 | §4.6 |
 | `DIVIDE_LATENCY` (max compute iterations; early-out; decoupled compute/writeback) | 32 | §4.6 |
 | `TLOOKUP_LATENCY` | 17 | §2.3, §4.6 |
 | `external_memory_latency_cycles` (backend `fixed`) | 17 | §5.6 |
@@ -108,7 +108,8 @@ arbiter_consume(T) = T + 2 + ExecLatency
         num_multiply_lanes wide (spec sec 4.4, default 4); a warp drains
         through its front end in ceil(32/LANES) groups, the last entering the
         STAGES-deep pipeline (groups - 1) cycles after accept. Default
-        STAGES=3, LANES=4 -> ExecLatency = 3 + 7 = 10. Consecutive MULs also
+        STAGES=4 (the lane multiplier's three registers plus the result
+        rank, sec 4.6), LANES=4 -> ExecLatency = 4 + 7 = 11. Consecutive MULs also
         issue at most once per ceil(32/LANES) = 8 cycles (spec sec 4.3).
     DIV is DECOUPLED compute/writeback (§4.6). Its COMPUTE count k (leading-
         zero-skip early-out) = clamp(max over lanes of (msb(|dividend|) + 1),
@@ -401,12 +402,12 @@ I0: MUL x5, x1, x2
 I1: ADD x6, x5, x3     # RAW
 ```
 
-`ExecLatency(MUL) = STAGES + (ceil(32/LANES) - 1) = 3 + 7 = 10`. I0 @3;
-`arbiter_consume=3+2+10=15`; `clear x5` visible @16. I1 issues @**16**. (The
+`ExecLatency(MUL) = STAGES + (ceil(32/LANES) - 1) = 4 + 7 = 11`. I0 @3;
+`arbiter_consume=3+2+11=16`; `clear x5` visible @17. I1 issues @**17**. (The
 4-lane front end drains the warp over unit cycles 5-12; the last group exits
-the 3-stage pipeline @14; result consumed @15.)
+the 4-stage pipeline @15; result consumed @16.)
 
-**Observables:** I1 issue cycle = 16; RAW stall = 12 cycles; per-unit MUL count = 1.
+**Observables:** I1 issue cycle = 17; RAW stall = 13 cycles; per-unit MUL count = 1.
 
 ### A3 — RAW, DIV → ALU *(exact)*
 
@@ -2182,7 +2183,7 @@ cycle alone. Highlights, with measured actuals:
 | Independent-issue spacing | 1/cycle | 1/cycle | ✅ |
 | ALU issue→writeback offset (P2) | 6 | 6 | ✅ |
 | A1 RAW ALU→ALU stall (issue diff) | 7 | 7 | ✅ |
-| A2 RAW MUL→ALU (4-lane drain tail, `3 + ExecLat(3+7)`) | 13 | 13 | ✅ |
+| A2 RAW MUL→ALU (4-lane drain tail, `3 + ExecLat(4+7)`) | 14 | 14 | ✅ |
 | A3 RAW DIV→ALU (`INT_MIN/1` → 32 iters, reserved-slot drain @issue+34) | 35 | 35 | ✅ |
 | A4 WAW hold; final `x5` (no reorder) (`10/2` → 4 iters, opportunistic drain @issue+6) | 7; 10 | 7; 10 | ✅ |
 | A5 WAR not tracked (issue diff) | 1 | 1 | ✅ |

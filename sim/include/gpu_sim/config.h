@@ -98,7 +98,10 @@ struct SimConfig {
 
     // Pipeline
     uint32_t instruction_buffer_depth = 3;
-    uint32_t multiply_pipeline_stages = 3;
+    // 4 = the RTL multiply_unit's shipped depth: the wrapper's operand,
+    // partial-product and fabric combined-product registers plus the result
+    // rank (spec §4.6 — the 3-stage form does not close 150 MHz).
+    uint32_t multiply_pipeline_stages = 4;
     // Physical multiply lanes (spec sec 4.4). Narrower than the warp: a warp
     // drains through in ceil(WARP_SIZE / num_multiply_lanes) groups, which
     // sets both the consecutive-MUL issue spacing and the lane-drain tail of

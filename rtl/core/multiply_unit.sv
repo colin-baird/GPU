@@ -38,17 +38,18 @@
 // consumes it. The four stages are the wrapper's three registers plus the
 // result rank.
 //
-// DIVERGENCE LEDGER (the standing small-divergence policy: registered
-// here, sim + spec realign once at convergence).
-//   D1 (USER-AUTHORIZED 2026-08-14, sim realignment OWED) — the fabric
-//       combined-product stage: multiply_pipeline_stages 3 → 4, §4.7
-//       issue→arbiter offset 12 → 13. The sim MultiplyUnit and spec §4.6
-//       still carry the 3-stage/offset-12 default; the P36 round-1 fit
-//       measured the 2-register wrapper red at −1.361 with the 3-block
-//       partial combine in the collect cycle, and the user authorized the
-//       stage with the realignment deferred. Group-drain cadence and the
-//       §4.3 iteration spacing (GROUPS) are unchanged — only the
-//       completion offset moves.
+// DIVERGENCE LEDGER (the standing small-divergence policy).
+//   D1 (USER-AUTHORIZED 2026-08-14) — the fabric combined-product stage:
+//       multiply_pipeline_stages 3 → 4, §4.7 issue→arbiter offset 12 → 13
+//       — **ADOPTED at the same-day realignment**: the sim's
+//       multiply_pipeline_stages default is 4, spec §4.6/§4.7 carry the
+//       4-stage offset-13 shape, and reference trace A2 is re-derived.
+//       The P36 round-1 fit had measured the 2-register wrapper red at
+//       −1.361 with the 3-block partial combine in the collect cycle.
+//       Group-drain cadence and the §4.3 iteration spacing (GROUPS) are
+//       unchanged — only the completion offset moved.
+// Ledger state: EMPTY — D1 ADOPTED; sim, spec §4.6/§4.7 and the reference
+// traces all carry the four-stage offset-13 schedule.
 //
 // SELF-SELECT (§4.5 pull model). The unit acts iff dp_valid_q and
 // dp_bundle_q.unit == dispatch_pkg::UNIT_MULTIPLY. No accept backpressure.

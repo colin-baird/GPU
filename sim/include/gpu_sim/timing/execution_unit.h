@@ -45,7 +45,7 @@ constexpr uint32_t kExecUnitCount = 8;  // ALU..COPY
 // (compute-only) plus a small travel-window countdown; the writeback-side
 // hazard is the reserved bitmap slot.
 constexpr uint32_t kDivideLatency = 32;
-constexpr uint32_t kMulPipelineStages = 3;
+constexpr uint32_t kMulPipelineStages = 4;
 // Default SFU lane count (SimConfig::num_sfu_lanes). The SFU is narrower than
 // the warp (one true-dual-port BRAM36 + two DSP48s at the default): a warp
 // drains through in ceil(WARP_SIZE / lanes) issue cycles, LDST-addr-gen style.
