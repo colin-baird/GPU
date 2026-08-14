@@ -7,13 +7,16 @@
 //
 // STRUCTURE — THREE STAGES, FULL PIPELINING (1 op/cycle, iteration latency
 // 0; no input-side structural gate — the writeback bitmap is the only
-// limiter, §4.3). EX0 decodes the face and lands the operands plus FOUR
-// dont_merge-banded register copies of the broadcast controls (imm, fn,
-// cond, the src2/jump selects, the pc adders' results) into the e0_* rank
-// — the stage exists to give the control/imm fan-out into 1,024 bits of
-// datapath its own cycle (P35 rounds 3–6: ~9.5 ns of route from any launch
-// topology). EX1 computes the lane datapath and per-lane branch compares
-// off BAND-LOCAL e0 flops, plus the JALR target, into the e1_* rank. EX2
+// limiter, §4.3). EX0 decodes the face and lands the operands — operand B
+// WITH THE SRC2 SELECT ALREADY RESOLVED, so what the rank holds is the
+// muxed operand, not rs2 beside a select — plus FOUR dont_merge-banded
+// register copies of the remaining broadcast controls (imm, fn, cond, the
+// jump select, the pc adders' results) into the e0_* rank — the stage
+// exists to give the control/imm fan-out into 1,024 bits of datapath its
+// own cycle (P35 rounds 3–6: ~9.5 ns of route from any launch topology).
+// EX1 computes the lane datapath and per-lane branch compares off
+// BAND-LOCAL e0 flops — its datapath therefore starts from a band-local
+// OPERAND, not from a mux — plus the JALR target, into the e1_* rank. EX2
 // computes the taken-mask reduction, the flush decision, the
 // redirect/shadow-clear/push side effects, and the JOIN outcome off the e1
 // rank — and captures the §4.7 result buffer.
@@ -232,6 +235,23 @@ module alu_unit (
     logic imm_ne_4;
     assign imm_ne_4 = (dp_bundle_q.imm != 32'd4);   // pci != pc4, exactly
 
+    // Operand B, src2 select resolved HERE so the EX1 datapath reads a plain
+    // band-local slice. src2_imm (op[4]) is meaningful ONLY for the arith
+    // class — a branch is never I-typed (there op[4] aliases cond[0]), and
+    // jumps/specials never read operand B from the datapath — so a branch
+    // registers rs2 unconditionally, exactly what the EX1 compares need.
+    logic                 opb_sel_imm;
+    logic [OPERAND_W-1:0] opb;
+    assign opb_sel_imm = (cls == dispatch_pkg::ALU_CLS_ARITH) && src2_imm;
+
+    always_comb begin
+        opb = '0;
+        for (int i = 0; i < LANES; i++) begin
+            opb[i*WORD_W +: WORD_W] = opb_sel_imm ? dp_bundle_q.imm
+                                                  : dp_rs2_q[i*WORD_W +: WORD_W];
+        end
+    end
+
     // TMEMRD row query (provisional; the raw row immediate, during EX0 —
     // header note: the producer has the full EX0→EX2 span for its read).
     assign tm_req     = exec && is_tmemrd;
@@ -255,7 +275,7 @@ module alu_unit (
     logic                                    e0_wb_q;
     logic [LANES-1:0]                        e0_mask_q;
     logic [OPERAND_W-1:0]                    e0_rs1_q;
-    logic [OPERAND_W-1:0]                    e0_rs2_q;
+    logic [OPERAND_W-1:0]                    e0_opb_q;
     logic                                    e0_branch_q;
     logic                                    e0_jump_q;
     logic                                    e0_jalr_q;
@@ -268,7 +288,6 @@ module alu_unit (
     (* dont_merge *) logic [LANE_REPL-1:0][31:0] e0_pc4_x_q;
     (* dont_merge *) logic [LANE_REPL-1:0][3:0]  e0_fn_x_q;
     (* dont_merge *) logic [LANE_REPL-1:0][2:0]  e0_cond_x_q;
-    (* dont_merge *) logic [LANE_REPL-1:0]       e0_s2i_x_q;
     (* dont_merge *) logic [LANE_REPL-1:0]       e0_jmp_x_q;
 
     always_ff @(posedge clk) begin
@@ -288,7 +307,7 @@ module alu_unit (
             e0_wb_q     <= dp_bundle_q.has_rd && (dp_bundle_q.rd != '0);
             e0_mask_q   <= dp_bundle_q.active_mask;
             e0_rs1_q    <= dp_rs1_q;
-            e0_rs2_q    <= dp_rs2_q;
+            e0_opb_q    <= opb;
             e0_branch_q <= is_branch;
             e0_jump_q   <= is_jump;
             e0_jalr_q   <= is_jalr;
@@ -302,7 +321,6 @@ module alu_unit (
                 e0_pc4_x_q[b]  <= pc4;
                 e0_fn_x_q[b]   <= fn;
                 e0_cond_x_q[b] <= cond;
-                e0_s2i_x_q[b]  <= src2_imm;
                 e0_jmp_x_q[b]  <= is_jump;
             end
         end
@@ -355,16 +373,14 @@ module alu_unit (
             logic signed [31:0] sra_l;
 
             assign a = e0_rs1_q[lane*WORD_W +: WORD_W];
-            assign b = e0_s2i_x_q[BAND] ? e0_imm_x_q[BAND]
-                                        : e0_rs2_q[lane*WORD_W +: WORD_W];
+            assign b = e0_opb_q[lane*WORD_W +: WORD_W];
 
-            // Branch compares run rs1 against rs2 ALWAYS (a branch is never
-            // I-typed; src2_imm aliases op[4] only for the arith class).
-            logic [31:0] br_b;
-            assign br_b = e0_rs2_q[lane*WORD_W +: WORD_W];
-            assign eq  = (a == br_b);
-            assign lts = ($signed(a) < $signed(br_b));
-            assign ltu = (a < br_b);
+            // The compares read b directly: for the branch class the EX0 rank
+            // captures rs2 unconditionally (src2_imm aliases op[4] only for
+            // the arith class), so b IS rs2 on every branch.
+            assign eq  = (a == b);
+            assign lts = ($signed(a) < $signed(b));
+            assign ltu = (a < b);
             assign sra_l = $signed(a) >>> b[4:0];
 
             always_comb begin

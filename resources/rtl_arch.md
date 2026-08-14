@@ -3170,11 +3170,15 @@ pipelined** 32-lane integer unit, the branch-resolver home (§4.2/§2.6), and th
 writeback client — one module, since the warp-wide ALU's "drain 32 threads" is a single pass down
 the pipeline and the controller reduces to the §4.5 self-select plus the single-entry result
 buffer. **EX0** (the dispatch-face cycle, N+2): face decode, the pc+4/pc+imm scalars, and the
-BROADCAST RANK — the operands plus four `dont_merge`-banded register copies of the narrow
-controls (imm/fn/cond/selects and the two scalar adders' results, the copy_engine LOAD_REPL idiom
+BROADCAST RANK — rs1 and the **already-muxed operand B** (the src2 imm-vs-rs2 select resolves
+here, warp-scalar off the face, so the rank holds the operand rather than rs2 beside a select;
+a branch registers rs2 unconditionally, since `op[4]` means "second source is imm" only for the
+arith class) plus four `dont_merge`-banded register copies of the remaining narrow controls
+(imm/fn/cond/jump-select and the two scalar adders' results, the copy_engine LOAD_REPL idiom
 promoted to a stage; P35 rounds 3–6 measured the control/imm fan-out into 1,024 bits of datapath
 at ~9.5 ns from ANY launch topology, so it owns a cycle). **EX1** (N+3): the per-lane RV32I
-datapath and branch compares off BAND-LOCAL e0 flops, plus the masked-OR JALR base over the
+datapath and branch compares off BAND-LOCAL e0 flops — the lane's operand B is a plain slice of
+the e0 rank, not a mux — plus the masked-OR JALR base over the
 active lanes (sound by §4.8.3's agreement-or-panic; UNDEFINED on a violating warp, which faulted
 at issue) and its +imm target, into the `e1_*` rank. **EX2** (N+4): the taken-mask reduce, the
 §4.2 PC-compare flush (never a direction compare; branch/JAL compares reduce to direction ^
