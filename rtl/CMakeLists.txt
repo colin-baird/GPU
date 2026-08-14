@@ -70,6 +70,12 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME pipe_delay TOP pipe_delay FLIST pipe_delay.f)
     add_rtl_unit(NAME fifo_reg TOP fifo_reg FLIST fifo_reg.f)
     add_rtl_unit(NAME fifo_ram TOP fifo_ram FLIST fifo_ram.f)
+    add_rtl_unit(NAME fifo_mlab TOP fifo_mlab FLIST fifo_mlab.f)
+    # The divide completion FIFO's shape (spec §4.6): the widest consumer, at
+    # the full 32-row MLAB bank — a distinct elaboration point for the
+    # pointer/capture widths.
+    add_rtl_unit(NAME fifo_mlab_wide TOP fifo_mlab FLIST fifo_mlab.f
+                 VFLAGS -GWIDTH=1064 -GDEPTH=32)
     add_rtl_unit(NAME butterfly_net TOP butterfly_net FLIST butterfly_net.f)
     add_rtl_unit(NAME tensor_array TOP tensor_array FLIST tensor_array.f)
     add_rtl_unit(NAME tensor_mem TOP tensor_mem FLIST tensor_mem.f)
@@ -400,9 +406,43 @@ if(BUILD_TESTS AND VERILATOR_BIN)
             endforeach()
         endforeach()
 
-        # fifo_ram vs fifo_reg: the port-compatibility claim both headers make,
-        # checked by driving one stimulus into both and comparing every output
-        # every cycle.
+        # fifo_mlab: the MLAB-ring sibling, same shared scenario suite + bound
+        # SVA, at its own four parameterizations (DEPTH constrained to a power
+        # of two of at most 32 — 4, 8, 16, and the divide completion FIFO's
+        # full-bank 32), crossed with the rule-5 X-discipline double-run.
+        set(FIFO_MLAB_SFX   d4w32 d8w20 d16w48 d32w48)
+        set(FIFO_MLAB_DEPTH 4     8     16     32)
+        set(FIFO_MLAB_WIDTH 32    20    48     48)
+        list(LENGTH FIFO_MLAB_SFX _fifo_mlab_n)
+        math(EXPR _fifo_mlab_last "${_fifo_mlab_n} - 1")
+        rtl_read_filelist(FIFO_MLAB_FILES fifo_mlab.f)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb tb_rtl_fifo_mlab_x${xmode})
+            add_executable(${_tb} tb/fifo_mlab/tb_fifo_mlab.cpp)
+            target_link_libraries(${_tb} PRIVATE catch_main)
+            target_include_directories(${_tb} PRIVATE
+                                       ${CMAKE_CURRENT_SOURCE_DIR}/tb/fifo_common)
+            set(_srcs ${FIFO_MLAB_FILES}
+                 ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_mlab_sva.sv
+                 ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_mlab_bind.sv)
+            foreach(_i RANGE ${_fifo_mlab_last})
+                list(GET FIFO_MLAB_SFX ${_i} _sfx)
+                list(GET FIFO_MLAB_DEPTH ${_i} _depth)
+                list(GET FIFO_MLAB_WIDTH ${_i} _width)
+                verilate(${_tb}
+                         SOURCES ${_srcs}
+                         TOP_MODULE fifo_mlab
+                         PREFIX Vfifo_mlab_${_sfx}
+                         VERILATOR_ARGS -Wall --assert
+                                        -GWIDTH=${_width} -GDEPTH=${_depth}
+                                        --x-assign ${xmode} --x-initial ${xmode})
+            endforeach()
+            add_test(NAME rtl_tb_fifo_mlab_x${xmode} COMMAND ${_tb})
+        endforeach()
+
+        # fifo_ram vs fifo_reg vs fifo_mlab: the port-compatibility claim all
+        # three headers make, checked by driving one stimulus into each and
+        # comparing every output every cycle.
         foreach(xmode IN ITEMS 0 unique)
             set(_tb tb_rtl_fifo_equiv_x${xmode})
             add_executable(${_tb} tb/fifo_equiv/tb_fifo_equiv.cpp)
@@ -423,6 +463,14 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                              ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_reg_bind.sv
                      TOP_MODULE fifo_reg
                      PREFIX Vfifo_reg_eq
+                     VERILATOR_ARGS -Wall --assert -GWIDTH=48 -GDEPTH=16
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            verilate(${_tb}
+                     SOURCES ${FIFO_MLAB_FILES}
+                             ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_mlab_sva.sv
+                             ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_mlab_bind.sv
+                     TOP_MODULE fifo_mlab
+                     PREFIX Vfifo_mlab_eq
                      VERILATOR_ARGS -Wall --assert -GWIDTH=48 -GDEPTH=16
                                     --x-assign ${xmode} --x-initial ${xmode})
             add_test(NAME rtl_tb_fifo_equiv_x${xmode} COMMAND ${_tb})
@@ -2245,4 +2293,43 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME synth_probe_mul_dsp_pressure
                  TOP synth_probe_mul_dsp_pressure
                  FLIST synth_probe_mul_dsp_pressure.f)
+endif()
+
+
+# --- Divide unit (spec 4.5/4.6/4.7): fifo_mlab-backed completion FIFO +
+# divide_unit ----------------------------------------------------------------
+# Registered as one self-contained appended block (L0 gate + the smoke TB in
+# both X modes), the spine's convention. fifo_mlab's own gates live in the
+# rtl/common/ section above.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME divide_unit TOP divide_unit FLIST divide_unit.f)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # SMOKE coverage only (rtl/CLAUDE.md's settle-first rule): the reference
+    # is hand-derived from spec 2.1/4.5/4.6/4.7 -- never the DUT and never
+    # the simulator. The full ladder (directed L1 + SVA on the enumerated
+    # contract points, L2 replay from the issue/WB capture, L3 lockstep vs
+    # the sim DivideUnit) is owed at settle. Both X modes (rule 5).
+    rtl_read_filelist(_DIVIDE_UNIT_FILES divide_unit.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_div tb_rtl_divide_unit_x${xmode})
+        add_executable(${_tb_div} tb/divide_unit/tb_divide_unit.cpp)
+        target_link_libraries(${_tb_div} PRIVATE catch_main)
+        target_include_directories(${_tb_div} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common)
+        verilate(${_tb_div}
+                 SOURCES ${_DIVIDE_UNIT_FILES}
+                 TOP_MODULE divide_unit
+                 PREFIX Vdivide_unit
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_divide_unit_x${xmode} COMMAND ${_tb_div})
+    endforeach()
+endif()
+
+# Divide fit-probe top (P38): L0 lint + parse like every probe top.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME synth_probe_divide_unit TOP synth_probe_divide_unit
+                 FLIST synth_probe_divide_unit.f)
 endif()

@@ -4,12 +4,14 @@
 // 128-entry command queue (spec §4.6.1), whose record is tensor_pkg's
 // tensor_cmd_t.
 //
-// **Port-compatible with fifo_reg**: the two modules expose the identical
-// parameter and port list with identical semantics, so a queue may be
-// re-pointed from one to the other by changing the module name alone. Pick
+// **Port-compatible with fifo_reg and fifo_mlab**: the three modules expose
+// the identical parameter and port list with identical semantics, so a queue
+// may be re-pointed between them by changing the module name alone. Pick
 // fifo_reg when DEPTH x WIDTH is small enough to flop (the storage is a
-// register file plus a shift), fifo_ram when it warrants a block RAM.
-// Any change to the contract below must land in both files.
+// register file plus a shift), fifo_mlab for a wide-shallow record at a
+// power-of-two DEPTH of at most 32 (the storage is one MLAB ring), fifo_ram
+// when the queue warrants a block RAM.
+// Any change to the contract below must land in all three files.
 //
 // ---------------------------------------------------------------------
 // The show-ahead contract

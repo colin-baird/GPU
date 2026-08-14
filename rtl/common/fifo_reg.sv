@@ -5,16 +5,17 @@
 // behind the design's back — rtl/CLAUDE.md rule 2 puts all storage inference
 // in rtl/prim/, so rtl/common/ either flops it or instantiates a wrapper).
 //
-// **Port-compatible with fifo_ram**: the two modules expose the identical PORT
-// list with identical semantics and share the WIDTH / DEPTH parameters, so a
-// queue may be re-pointed from one to the other by changing the module name
-// alone. fifo_reg accepts ONE extra parameter, EN_REPL, which is a physical
-// tuning knob with no behavioral effect at any legal value (see below) and
-// therefore no fifo_ram counterpart: a queue that overrides it drops the
-// override when it re-points. Pick fifo_reg when the storage fits comfortably
-// in registers, fifo_ram (which backs its bulk with a prim_ram_sdp instance)
-// when it warrants a block RAM. Any change to the contract below must land in
-// both files.
+// **Port-compatible with fifo_ram and fifo_mlab**: the three modules expose
+// the identical PORT list with identical semantics and share the WIDTH /
+// DEPTH parameters, so a queue may be re-pointed between them by changing the
+// module name alone. fifo_reg accepts ONE extra parameter, EN_REPL, which is
+// a physical tuning knob with no behavioral effect at any legal value (see
+// below) and therefore no counterpart in the siblings: a queue that overrides
+// it drops the override when it re-points. Pick fifo_reg when the storage
+// fits comfortably in registers, fifo_mlab for a wide-shallow record at a
+// power-of-two DEPTH of at most 32 (one prim_ram_mlab ring), fifo_ram (which
+// backs its bulk with a prim_ram_sdp instance) when the queue warrants a
+// block RAM. Any change to the contract below must land in all three files.
 //
 // ---------------------------------------------------------------------
 // The show-ahead contract (identical to fifo_ram's)

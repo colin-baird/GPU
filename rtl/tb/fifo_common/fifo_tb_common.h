@@ -1,13 +1,13 @@
-// Shared L1 harness for the two show-ahead FIFOs in rtl/common/. fifo_ram and
-// fifo_reg publish the identical parameter list, port list and contract, so
-// every scenario here is templated on the Verilated model class and runs
-// unchanged against either — which is itself part of the contract being
-// tested (a queue must be re-pointable from one module to the other by
+// Shared L1 harness for the three show-ahead FIFOs in rtl/common/. fifo_ram,
+// fifo_reg and fifo_mlab publish the identical parameter list, port list and
+// contract, so every scenario here is templated on the Verilated model class
+// and runs unchanged against any of them — which is itself part of the
+// contract being tested (a queue must be re-pointable between the modules by
 // changing the module name alone).
 //
 // REFERENCE MODEL. Ref below is the contract restated as a queue, written from
-// fifo_ram.sv / fifo_reg.sv's headers and nothing else: it has no skid slot, no
-// read bus, no register file. The two 1-cycle latency clauses are encoded in
+// the siblings' headers and nothing else: it has no skid slot, no read bus, no
+// register file, no ring. The two 1-cycle latency clauses are encoded in
 // the single fact that a step() applies the pop, then the push, then republishes
 // the new front as the registered head. So a DUT that took two cycles to expose
 // a pushed entry on an empty FIFO, or two cycles to promote entry #2 after a
@@ -228,7 +228,11 @@ class Tb {
         dut_.push = push ? 1 : 0;
         dut_.pop = pop ? 1 : 0;
         dut_.stall = stall ? 1 : 0;
-        assign_port(dut_.push_data, data);
+        // Verilator's input convention: the caller keeps values inside the
+        // declared port width. A DUT whose datapath is a whole-word register
+        // copy (fifo_mlab's bypass arm) would otherwise carry the
+        // out-of-range bits straight to the head.
+        assign_port(dut_.push_data, data & width_mask(width_));
 
         dut_.clk = 0;
         dut_.eval();
@@ -478,7 +482,8 @@ void scenario_push_to_head_one_cycle(unsigned width, unsigned depth) {
 // head during T+1, in EVERY case. The three sub-cases below are the three
 // places entry #2 can physically be in fifo_ram (skid slot / RAM read bus /
 // arriving with a same-cycle bypass); they are ordinary legal stimulus for
-// fifo_reg, which reaches the same head in the same cycle by shifting.
+// fifo_reg, which reaches the same head in the same cycle by shifting, and for
+// fifo_mlab, which reaches it through the ring's asynchronous read.
 template <class Dut>
 void scenario_pop_to_next_head_one_cycle(unsigned width, unsigned depth) {
     const uint64_t mask = width_mask(width);

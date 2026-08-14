@@ -143,6 +143,29 @@ package dispatch_pkg;
     localparam logic [1:0] MUL_V_MULHSU = 2'd2;
     localparam logic [1:0] MUL_V_MULHU  = 2'd3;
 
+    // ---- DIVIDE unit-local op encoding (spec §4.5) -------------------------
+    // The UNIT_DIVIDE routing set is the four RV32M division ops (§2.1).
+    // Field map:
+    //   op[1:0]  the division variant, RV32M funct3[1:0] encoding (and the
+    //            sim's MulDivOp enum low bits by value): DIV 00 (signed
+    //            quotient), DIVU 01 (unsigned quotient), REM 10 (signed
+    //            remainder), REMU 11 (unsigned remainder). So op[0] = the
+    //            operands are unsigned, op[1] = the result is the remainder.
+    //   op[9:2]  unused (zero at issue).
+    localparam logic [1:0] DIV_V_DIV  = 2'd0;
+    localparam logic [1:0] DIV_V_DIVU = 2'd1;
+    localparam logic [1:0] DIV_V_REM  = 2'd2;
+    localparam logic [1:0] DIV_V_REMU = 2'd3;
+
+    // Divide iteration geometry (spec §4.6): the radix-2 early-out's clamp
+    // bound (the sim's kDivideLatency), the issue->writeback reserved-slot
+    // offset it implies (kDivideLatency + 2 = 34), and the logical-clock
+    // width the completion-FIFO deadlines are expressed in. The deadline
+    // horizon is at most DIV_MAX_ITER + 2 logical cycles, so a
+    // 2*DIV_MAX_ITER wrap is comparison-safe (divide_unit's due rail).
+    localparam int DIV_MAX_ITER = 32;
+    localparam int DIV_LC_W     = 6;    // $clog2(2 * DIV_MAX_ITER)
+
     // JOIN outcome face (§2.6; the reconvergence-stack unit's resolve
     // answer — PROVISIONAL TB-driven until that unit lands).
     typedef enum logic [1:0] {

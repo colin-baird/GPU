@@ -550,6 +550,10 @@ A pipeline stage between issue and functional unit dispatch. It reads source ope
   - `op[1:0]` — the **product variant**, RV32M funct3[1:0] (matching the simulator's `MulDivOp` enum by value): `00` `MUL` (low product word; operand signedness immaterial to the low 32 bits), `01` `MULH` (high word, signed × signed), `10` `MULHSU` (high word, signed rs1 × unsigned rs2), `11` `MULHU` (high word, unsigned × unsigned). One signed 33×33 lane multiplier serves all four variants: each 32-bit operand extends into bit 32 per the variant (sign for a signed operand, zero for an unsigned one) and the result is the high or low word of the 66-bit product.
   - `op[9:2]` — unused, zero at issue.
 
+  The **DIVIDE encoding** (the routing set is the four RV32M division ops):
+  - `op[1:0]` — the **division variant**, RV32M funct3[1:0] (the low two bits of the simulator's `MulDivOp` enum values): `00` `DIV`, `01` `DIVU`, `10` `REM`, `11` `REMU` — so `op[0]` selects unsigned operands and `op[1]` selects the remainder result. One magnitude datapath serves all four variants: signed variants convert operands to sign/magnitude at dispatch and restore the RV32M result signs at completion (quotient negative iff the operand signs differ, remainder taking the dividend's sign; the §2.1 divide-by-zero and `INT_MIN` corners fold into the same fixup).
+  - `op[9:2]` — unused, zero at issue.
+
 ### 4.6 Execution Units
 
 All units use a **valid-in / valid-out interface**. Warp tag and destination register ID travel alongside data through the pipeline.
