@@ -381,16 +381,17 @@ TEST_CASE("RefTrace A2: RAW MUL->ALU stalls dependent by 14 issue cycles", "[ref
     CHECK(d->issue_cycle - p->issue_cycle == 14);
 }
 
-TEST_CASE("RefTrace A3: RAW DIV->ALU stalls dependent by 35 issue cycles", "[reftrace][scoreboard]") {
+TEST_CASE("RefTrace A3: RAW DIV->ALU stalls dependent by 37 issue cycles", "[reftrace][scoreboard]") {
     PipeRun r(1);
     // DECOUPLED-WRITEBACK DIVIDE (spec §4.6/§4.7). Make the 32-iteration case
     // EXPLICIT: signed DIV of INT_MIN / 1 -> iters = msb(|INT_MIN|) + 1 = 32
-    // (the clamp ceiling). For the WORST-CASE 32-iteration divide there is no
-    // opportunistic window — the result is pushed to the completion FIFO at
-    // L+33 and is DUE at its reserved slot L+34 the moment it appears, so it
-    // drains at L+34 exactly (same cycle as the original fixed-latency design).
-    // Scoreboard clears @L+34, visible @L+35, dependent issues @L+35:
-    // spacing = 3 + ExecLat(DIV=32 iters) = 35.
+    // (the clamp ceiling). The finished raw values traverse the completion
+    // pipe's fixup and push stages, so the push is committed at L+35. For the
+    // WORST-CASE 32-iteration divide there is no opportunistic window — the
+    // entry is DUE at its reserved slot L+36 the moment it appears, so it
+    // drains at L+36 exactly.
+    // Scoreboard clears @L+36, visible @L+37, dependent issues @L+37:
+    // spacing = 3 + ExecLat(DIV = 32 iters + 2 pipe) = 37.
     r.config.kernel_args[0] = 0x80000000u;  // x1 = INT_MIN
     r.config.kernel_args[1] = 1;            // x2 = 1
     r.run({DIV(5, 1, 2), ADD(6, 5, 3), ECALL()});
@@ -399,7 +400,7 @@ TEST_CASE("RefTrace A3: RAW DIV->ALU stalls dependent by 35 issue cycles", "[ref
     REQUIRE(p);
     REQUIRE(d);
     CAPTURE(p->issue_cycle, d->issue_cycle);
-    CHECK(d->issue_cycle - p->issue_cycle == 35);  // 3 + ExecLat(DIV=32 iters)
+    CHECK(d->issue_cycle - p->issue_cycle == 37);  // 3 + ExecLat(32 iters + 2 pipe)
 }
 
 TEST_CASE("RefTrace A4: WAW asymmetric latency holds second writer + no reorder", "[reftrace][scoreboard]") {
@@ -418,14 +419,14 @@ TEST_CASE("RefTrace A4: WAW asymmetric latency holds second writer + no reorder"
     CAPTURE(divw->issue_cycle, addw->issue_cycle);
     // DECOUPLED-WRITEBACK DIVIDE (spec §4.6/§4.7). DIV x5 = 10/2: signed DIV
     // uses the dividend magnitude. |10| = 0b1010 -> msb 3; iters = 3 + 1 = 4
-    // (divisor ignored). The 4-iteration result is pushed to the completion
-    // FIFO at L+5 and, with a SINGLE warp and an otherwise-idle writeback port
-    // (the dependent ADD is WAW-stalled), drains OPPORTUNISTICALLY at L+6 — the
-    // earliest the FIFO is non-empty, well before the reserved slot L+34. This
+    // (divisor ignored). The 4-iteration compute plus the completion pipe's
+    // fixup and push stages commit the FIFO push at L+7 and, with a SINGLE
+    // warp and an otherwise-idle writeback port (the dependent ADD is
+    // WAW-stalled), the front drains OPPORTUNISTICALLY at L+8 — the earliest
+    // the FIFO is non-empty, well before the reserved slot L+36. This
     // preserves the early-exit latency, so the WAW dependent-issue spacing is
-    // the established 3 + ExecLat(DIV=4 iters) = 3 + 4 = 7, identical to the
-    // earlier variable-latency model's observable drain.
-    CHECK(addw->issue_cycle - divw->issue_cycle == 7);     // WAW held to the clear
+    // 3 + ExecLat(DIV = 4 iters + 2 pipe) = 3 + 6 = 9.
+    CHECK(addw->issue_cycle - divw->issue_cycle == 9);     // WAW held to the clear
     CHECK(divw->commit_cycle < addw->commit_cycle);        // program order preserved
     CHECK(r.reg(0, 0, 5) == 10);                           // final value = ADD (last writer)
 }

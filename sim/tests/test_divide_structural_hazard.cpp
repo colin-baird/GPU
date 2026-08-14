@@ -211,10 +211,16 @@ TEST_CASE("WarpScheduler: a divide with a BUFFERED result is not compute-busy",
     // it lands in the completion FIFO and stays there (no arbiter wired).
     div.accept(make_div_input(/*rd=*/5, /*dvd=*/0, /*dvr=*/7), 0);
     div.commit();
-    // 1 iteration: one evaluate/commit pushes the result into the FIFO.
-    div.seed_next();
-    div.evaluate();
-    div.commit();
+    // 1 iteration, then the finished value traverses the two-cycle completion
+    // post pipe (the FIXUP and PUSH stages, spec §4.6) before the FIFO push is
+    // staged: 1 + 2 = 3 evaluate/commit pairs put the result in the FIFO. Only
+    // the first of the three is compute — the compute slot is already free
+    // across the other two, which is the point of the assertions below.
+    for (int k = 0; k < 3; ++k) {
+        div.seed_next();
+        div.evaluate();
+        div.commit();
+    }
     REQUIRE(div.current_has_result());      // result is buffered in the FIFO
     REQUIRE_FALSE(div.busy());              // the iterative state has drained...
     REQUIRE_FALSE(div.current_busy());      // ...and current_busy() is COMPUTE-ONLY,

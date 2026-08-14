@@ -149,9 +149,11 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
     // measured writeback latency data-dependent (the early-out drains its
     // completion FIFO opportunistically), so the latency+transit identity used
     // for the fixed units does NOT apply to it. The divide still RESERVES a
-    // worst-case bitmap slot at issue + (kDivideLatency + 2) — exercised in the
-    // divide-specific block below — but a data-dependent op cannot be pinned to
-    // a single fixed offset here. Its latency is exercised separately below.
+    // worst-case bitmap slot at issue + (kDivideLatency + 4) — the worst-case
+    // iteration count plus the two-cycle completion post pipe (the FIXUP and
+    // PUSH stages, spec §4.6), exercised in the divide-specific block below —
+    // but a data-dependent op cannot be pinned to a single fixed offset here.
+    // Its latency is exercised separately below.
     const std::vector<Case> cases = {
         {"ALU/ADDI",  encode_addi(5, 0, 7),    ExecUnit::ALU,
          /*4-stage ALU pipe (EX0/EX1/EX2/EX3, spec sec 4.6) + the REGISTERED
@@ -188,26 +190,30 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
     }
 
     // DIVIDE reserves a WORST-CASE writeback slot at issue + (kDivideLatency +
-    // 2) so it never preempts a fixed unit; the early-finished result drains
+    // 4) so it never preempts a fixed unit; the early-finished result drains
     // OPPORTUNISTICALLY from the completion FIFO into an idle writeback cycle.
     // In this single-warp/idle-port probe the opportunistic drain lands at the
-    // earliest cycle the FIFO is non-empty, so the MEASURED latency equals the
-    // iteration count k (the same observable as the earlier variable-latency
-    // drain). Under the divisor-independent formula (spec §4.6) k =
-    // msb(|dividend|)+1, so the latency depends ONLY on the dividend — the
+    // earliest cycle the FIFO is non-empty. That is k + 2, not k: after the k
+    // compute iterations the finished value still traverses the two-cycle
+    // completion post pipe (FIXUP, then PUSH — spec §4.6) before the FIFO push
+    // is staged, so the MEASURED latency is the iteration count plus the post
+    // pipe. Under the divisor-independent formula (spec §4.6) k =
+    // msb(|dividend|)+1, so the k term depends ONLY on the dividend — the
     // default 0/0 program would be a 1-iteration divide, not 32. We set the
     // dividend EXPLICITLY and pin two deterministic points. The reserved-slot
-    // offset is now the largest fixed offset (= kDivideLatency + 2):
+    // offset is the largest fixed offset (= kDivideLatency + 4, the worst-case
+    // k plus the post pipe on the reserved-slot schedule):
     REQUIRE(compute_issue_to_writeback_offset(
                 ExecUnit::DIVIDE, defaults.multiply_pipeline_stages,
                 defaults.num_multiply_lanes) ==
-            kDivideLatency + 2);
+            kDivideLatency + 4);
 
     // (a) Mid-value dividend pins the actual formula (not just the clamp
-    //     ceiling): ADDI x1, x0, 100 -> dividend 100, msb(100)=6 -> iters = 7.
-    //     The divisor (x2 = 0, default) is irrelevant. This case would fail if
-    //     latency depended on the divisor instead of the dividend's msb, and
-    //     fails under a 0-cycle stub.
+    //     ceiling): ADDI x1, x0, 100 -> dividend 100, msb(100)=6 -> iters = 7,
+    //     and the post pipe adds 2 -> a measured latency of 9. The divisor
+    //     (x2 = 0, default) is irrelevant. This case would fail if latency
+    //     depended on the divisor instead of the dividend's msb, and fails
+    //     under a 0-cycle stub.
     {
         const WbObservation div_obs = run_and_capture(
             {encode_addi(1, 0, 100), encode_div(5, 1, 2), encode_ecall()},
@@ -216,13 +222,19 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
         REQUIRE(div_obs.entry.source_unit == ExecUnit::DIVIDE);
         const uint64_t div_latency =
             div_obs.commit_cycle - div_obs.entry.issue_cycle;
-        REQUIRE(div_latency == 7);  // msb(100)=6 -> 6+1 = 7 iterations
+        // msb(100)=6 -> 6+1 = 7 iterations, + the FIXUP/PUSH post pipe.
+        REQUIRE(div_latency == 7 + 2);
         REQUIRE(div_latency != 0 + kFrontPipelineTransit);  // off the fixed schedule
     }
 
     // (b) A 32-significant-bit dividend hits the clamp ceiling: LUI x1, 0x80000
     //     -> x1 = 0x80000000. Signed DIV uses |dividend|; |0x80000000| msb=31 ->
-    //     iters = 32 = kDivideLatency. Divisor x2 = 0 ignored (no special case).
+    //     iters = 32 = kDivideLatency, and the post pipe adds 2. Divisor x2 = 0
+    //     ignored (no special case). At the ceiling the opportunistic drain and
+    //     the reserved slot coincide in the unit's own timeline: k=32 leaves no
+    //     slack, which is why this endpoint measures kDivideLatency + 2 while
+    //     the reserved-slot offset above (issue-relative, two front-pipeline
+    //     edges earlier) is kDivideLatency + 4.
     {
         const WbObservation div_obs = run_and_capture(
             {encode_lui(1, 0x80000u), encode_div(5, 1, 2), encode_ecall()},
@@ -231,7 +243,8 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
         REQUIRE(div_obs.entry.source_unit == ExecUnit::DIVIDE);
         const uint64_t div_latency =
             div_obs.commit_cycle - div_obs.entry.issue_cycle;
-        REQUIRE(div_latency == kDivideLatency);  // msb(0x80000000)=31 -> 32 iters
+        // msb(0x80000000)=31 -> 32 iters, + the FIXUP/PUSH post pipe.
+        REQUIRE(div_latency == kDivideLatency + 2);
         REQUIRE(div_latency != 0 + kFrontPipelineTransit);  // off the fixed schedule
     }
 }
@@ -775,9 +788,13 @@ TEST_CASE("Writeback stall: iterative-unit countdown is frozen, not advanced",
                 }
             });
 
-        // Retires exactly two cycles later than the un-stalled latency.
+        // Retires exactly two cycles later than the un-stalled latency. With no
+        // freeze the 32 compute iterations plus the two-cycle FIXUP/PUSH
+        // completion post pipe put the result in the FIFO at kDivideLatency + 2,
+        // where the idle port drains it; the two frozen cycles push that to
+        // kDivideLatency + 4.
         CHECK(out.preempted == 2u);
-        CHECK(out.retire_latency == kDivideLatency + 2);
+        CHECK(out.retire_latency == kDivideLatency + 4);
         // The countdown does not move across the two frozen cycles, then
         // resumes (decrements by one) on the first cycle after the freeze.
         CHECK(cyc_remaining[5] == cyc_remaining[4]);

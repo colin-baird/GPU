@@ -66,6 +66,11 @@ DispatchInput make_div_input(MulDivOp op, uint32_t dividend,
 // current_busy() is held across the whole window. Mirrors the established
 // harness pattern in test_timing_components.cpp (accept, then evaluate/commit
 // pairs with no interposed seed_next()).
+//
+// `expected` is k + 2, NOT k: the k compute iterations free the compute slot,
+// then the finished result traverses the two-cycle completion post pipe (the
+// FIXUP and PUSH stages, spec §4.6) before the FIFO push is staged. So every
+// caller below passes its hand-derived iteration count plus 2.
 uint32_t latency_to_result(DivideUnit& div, const DispatchInput& in,
                            uint32_t expected) {
     div.accept(in, /*cycle=*/0);
@@ -119,7 +124,9 @@ TEST_CASE("DivideUnit: div-by-zero is NOT special-cased, takes dividend-driven c
     REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/1000000, /*dvr=*/0) == 20);
     Stats stats;
     DivideUnit div(stats);
-    latency_to_result(div, make_div_input(MulDivOp::DIVU, 5, 0), 3);
+    // 5/0 computes in k=3, then the FIXUP and PUSH post-pipe stages carry the
+    // result to the FIFO: the result surfaces at 3 + 2 = 5.
+    latency_to_result(div, make_div_input(MulDivOp::DIVU, 5, 0), 5);
 }
 
 TEST_CASE("DivideUnit: dividend==0 takes exactly 1 iteration", "[divide][timing]") {
@@ -128,7 +135,8 @@ TEST_CASE("DivideUnit: dividend==0 takes exactly 1 iteration", "[divide][timing]
     REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/0, /*dvr=*/7) == 1);
     Stats stats;
     DivideUnit div(stats);
-    latency_to_result(div, make_div_input(MulDivOp::DIVU, 0, 7), 1);
+    // k=1 compute cycle, then the two-cycle FIXUP/PUSH post pipe: 1 + 2 = 3.
+    latency_to_result(div, make_div_input(MulDivOp::DIVU, 0, 7), 3);
 }
 
 TEST_CASE("DivideUnit: 3/7 takes 2 iterations (divisor magnitude is ignored)",
@@ -139,7 +147,8 @@ TEST_CASE("DivideUnit: 3/7 takes 2 iterations (divisor magnitude is ignored)",
     REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/3, /*dvr=*/7) == 2);
     Stats stats;
     DivideUnit div(stats);
-    latency_to_result(div, make_div_input(MulDivOp::DIVU, 3, 7), 2);
+    // k=2 compute cycles, then the two-cycle FIXUP/PUSH post pipe: 2 + 2 = 4.
+    latency_to_result(div, make_div_input(MulDivOp::DIVU, 3, 7), 4);
 }
 
 TEST_CASE("DivideUnit: iteration count is divisor-INDEPENDENT (adversarial)",
@@ -167,7 +176,9 @@ TEST_CASE("DivideUnit: wide unsigned dividend forces exactly 32 iterations", "[d
     REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/0x80000000u, /*dvr=*/1) == 32);
     Stats stats;
     DivideUnit div(stats);
-    latency_to_result(div, make_div_input(MulDivOp::DIVU, 0x80000000u, 1), 32);
+    // The clamp-ceiling k=32 compute cycles, then the two-cycle FIXUP/PUSH
+    // post pipe: 32 + 2 = 34.
+    latency_to_result(div, make_div_input(MulDivOp::DIVU, 0x80000000u, 1), 34);
 }
 
 TEST_CASE("DivideUnit: signed 10/2 takes 4 iterations", "[divide][timing]") {
@@ -176,7 +187,8 @@ TEST_CASE("DivideUnit: signed 10/2 takes 4 iterations", "[divide][timing]") {
     REQUIRE(iters_for(MulDivOp::DIV, /*dvd=*/10, /*dvr=*/2) == 4);
     Stats stats;
     DivideUnit div(stats);
-    latency_to_result(div, make_div_input(MulDivOp::DIV, 10, 2), 4);
+    // k=4 compute cycles, then the two-cycle FIXUP/PUSH post pipe: 4 + 2 = 6.
+    latency_to_result(div, make_div_input(MulDivOp::DIV, 10, 2), 6);
 }
 
 TEST_CASE("DivideUnit: signed 100/3 takes 7 iterations", "[divide][timing]") {
@@ -185,7 +197,8 @@ TEST_CASE("DivideUnit: signed 100/3 takes 7 iterations", "[divide][timing]") {
     REQUIRE(iters_for(MulDivOp::DIV, /*dvd=*/100, /*dvr=*/3) == 7);
     Stats stats;
     DivideUnit div(stats);
-    latency_to_result(div, make_div_input(MulDivOp::DIV, 100, 3), 7);
+    // k=7 compute cycles, then the two-cycle FIXUP/PUSH post pipe: 7 + 2 = 9.
+    latency_to_result(div, make_div_input(MulDivOp::DIV, 100, 3), 9);
 }
 
 TEST_CASE("DivideUnit: signed INT_MIN magnitude uses msb 31 (32 iterations)", "[divide][timing]") {
@@ -231,10 +244,12 @@ TEST_CASE("DivideUnit: mixed-lane warp latency is the per-lane maximum", "[divid
         div.commit();  // latch cycles_remaining_
         REQUIRE(div.current_cycles_remaining() == 32);
     }
-    // Cross-check the result genuinely takes 32 cycles to surface.
+    // Cross-check the result genuinely takes the full 32 compute cycles before
+    // it can even enter the completion post pipe: it surfaces at 32 + 2 = 34
+    // (the FIXUP and PUSH stages follow the last iteration).
     Stats stats;
     DivideUnit div(stats);
-    latency_to_result(div, mixed(), 32);
+    latency_to_result(div, mixed(), 34);
 }
 
 // ---------------------------------------------------------------------------
@@ -280,31 +295,37 @@ TEST_CASE("DivideUnit: compute_iterations skips INACTIVE lanes -- a worst-"
     }
 
     // Cross-check the surfaced-result timing for the masked (short) case:
-    // negative-space -- the result must appear at cycle 2, not 32 (and not
-    // hang, if the mask were leaked as an ineligibility flag rather than an
-    // iteration-count filter).
+    // negative-space -- the result must appear at cycle 4 (k=2 compute cycles
+    // plus the two-cycle FIXUP/PUSH post pipe), not 34 (and not hang, if the
+    // mask were leaked as an ineligibility flag rather than an iteration-count
+    // filter). The post pipe is a fixed +2 on every count, so the masked and
+    // unmasked cases still differ by exactly the 30 compute cycles the mask
+    // removes.
     Stats stats2;
     DivideUnit div2(stats2);
-    latency_to_result(div2, build(0x7FFFFFFFu), 2);
+    latency_to_result(div2, build(0x7FFFFFFFu), 4);
 }
 
 TEST_CASE("DivideUnit: short divide does NOT report a result before its cycle", "[divide][timing]") {
     // Strong negative-space test that fails if divide were stubbed to 0 cycles.
-    // 100/3 -> msb(100)+1 = 7 iterations. The result must be absent on cycles
-    // 1..6 and present on cycle 7.
+    // 100/3 -> msb(100)+1 = 7 iterations, and compute finishing is not the same
+    // as a result being available: the finished value still traverses the
+    // two-cycle completion post pipe (FIXUP, then PUSH -- spec §4.6) before the
+    // FIFO push is staged. So the result must be absent on cycles 1..8
+    // (7 compute + the first post-pipe cycle) and present on cycle 9.
     Stats stats;
     DivideUnit div(stats);
     auto in = make_div_input(MulDivOp::DIV, 100, 3);
     div.accept(in, 0);
-    for (uint32_t i = 0; i < 6; ++i) {
-        REQUIRE_FALSE(div.current_has_result());  // cycles 1..6: not ready
+    for (uint32_t i = 0; i < 8; ++i) {
+        REQUIRE_FALSE(div.current_has_result());  // cycles 1..8: not ready
         div.evaluate();
         div.commit();
     }
-    REQUIRE_FALSE(div.current_has_result());  // still not ready entering cycle 7
+    REQUIRE_FALSE(div.current_has_result());  // still not ready entering cycle 9
     div.evaluate();
     div.commit();
-    REQUIRE(div.current_has_result());  // cycle 7: ready
+    REQUIRE(div.current_has_result());  // cycle 9: ready
 }
 
 // ---------------------------------------------------------------------------
@@ -380,13 +401,17 @@ TEST_CASE("WritebackArbiter: a buffered divide does NOT preempt a fixed unit",
     alu.commit();
     div.commit();
 
-    // Advance the divide one evaluate/commit so its 1-iteration result lands in
-    // the completion FIFO. (No arbiter commit, so it stays buffered.) The ALU
-    // holds a result for only one cycle; re-accept it so its result is freshly
-    // present on the contended cycle.
-    div.seed_next();
-    div.evaluate();
-    div.commit();
+    // Advance the divide three evaluate/commit pairs so its 1-iteration result
+    // lands in the completion FIFO: one compute cycle, then the FIXUP and PUSH
+    // post-pipe stages that carry the finished value to the FIFO push. (No
+    // arbiter commit, so it stays buffered.) The ALU holds a result for only
+    // one cycle; re-accept it so its result is freshly present on the contended
+    // cycle.
+    for (int k = 0; k < 3; ++k) {
+        div.seed_next();
+        div.evaluate();
+        div.commit();
+    }
     REQUIRE(div.current_has_result());      // buffered in the FIFO
     REQUIRE_FALSE(div.current_writeback_due());  // not yet at the reserved slot
 
@@ -442,10 +467,13 @@ TEST_CASE("WritebackArbiter: an idle port opportunistically drains a buffered di
 
     div.accept(make_div_input(MulDivOp::DIVU, /*dvd=*/0, /*dvr=*/7, /*rd=*/5), 0);
     div.commit();
-    // One evaluate/commit lands the 1-iteration result in the FIFO.
-    div.seed_next();
-    div.evaluate();
-    div.commit();
+    // Three evaluate/commit pairs land the 1-iteration result in the FIFO: the
+    // single compute cycle plus the two-cycle FIXUP/PUSH completion post pipe.
+    for (int k = 0; k < 3; ++k) {
+        div.seed_next();
+        div.evaluate();
+        div.commit();
+    }
     REQUIRE(div.current_has_result());
     REQUIRE_FALSE(div.current_writeback_due());
 
@@ -489,10 +517,13 @@ TEST_CASE("WritebackArbiter: load preempts a DUE divide (the only remaining stal
 
     div.accept(make_div_input(MulDivOp::DIVU, 0, 7, /*rd=*/5), 0);
     div.commit();
-    // Land the result in the FIFO.
-    div.seed_next();
-    div.evaluate();
-    div.commit();
+    // Land the result in the FIFO: one compute cycle for the 1-iteration
+    // divide, then the two-cycle FIXUP/PUSH completion post pipe.
+    for (int k = 0; k < 3; ++k) {
+        div.seed_next();
+        div.evaluate();
+        div.commit();
+    }
     REQUIRE(div.current_has_result());
     // Advance the logical clock until the divide front is DUE (its reserved
     // slot has arrived). The helper does not run the arbiter, so it stays
@@ -544,21 +575,24 @@ TEST_CASE("WritebackArbiter: load preempts a DUE divide (the only remaining stal
 
 // ---------------------------------------------------------------------------
 // T7 — DIVIDE is back in the fixed-latency writeback-offset/bitmap helpers
-// (it reserves a worst-case slot at issue + kDivideLatency + 2).
+// (it reserves a worst-case slot at issue + kDivideLatency + 4).
 // ---------------------------------------------------------------------------
 
 TEST_CASE("Writeback offset: DIVIDE reserves a worst-case slot, included in bitmap",
           "[divide][timing]") {
-    // Spec §4.7 offset table: "Divide — kDivideLatency + 2 — reserved
-    // worst-case slot." So compute_issue_to_writeback_offset(DIVIDE) ==
-    // kDivideLatency + 2 (= 34), and the bitmap length is the max over
-    // ALU/MUL/TLOOKUP AND DIVIDE — the divide's 34 dominates.
+    // Spec §4.7 offset table: "Divide — kDivideLatency + 4 — reserved
+    // worst-case slot." The offset is the three REGISTERED issue-path edges
+    // plus the completion FIXUP and PUSH stages past the worst-case last
+    // iteration (minus the iteration-count off-by-one). So
+    // compute_issue_to_writeback_offset(DIVIDE) == kDivideLatency + 4 (= 36),
+    // and the bitmap length is the max over ALU/MUL/TLOOKUP AND DIVIDE — the
+    // divide's 36 dominates.
     REQUIRE(compute_issue_to_writeback_offset(ExecUnit::DIVIDE) ==
-            kDivideLatency + 2);
+            kDivideLatency + 4);
     REQUIRE(compute_issue_to_writeback_offset(ExecUnit::LDST) == 0);
 
-    // The bitmap is 1 + max over ALU/MUL/DIVIDE/TLOOKUP. DIVIDE's 34 dominates,
-    // so the length is 1 + 34 = 35. (The TENSOR orchestrator has offset 0 and
+    // The bitmap is 1 + max over ALU/MUL/DIVIDE/TLOOKUP. DIVIDE's 36 dominates,
+    // so the length is 1 + 36 = 37. (The TENSOR orchestrator has offset 0 and
     // is NOT part of the bitmap max(): TMMA/TMEMLD/TMEMZ are entirely
     // off-arbiter and reserve no GPRF slot at all.)
     const uint32_t alu_off = compute_issue_to_writeback_offset(ExecUnit::ALU, kMulPipelineStages, kNumMultiplyLanes);
@@ -567,5 +601,5 @@ TEST_CASE("Writeback offset: DIVIDE reserves a worst-case slot, included in bitm
     const uint32_t tlookup_off = compute_issue_to_writeback_offset(ExecUnit::SFU, kMulPipelineStages, kNumMultiplyLanes);
     const uint32_t expected_len = 1 + std::max({alu_off, mul_off, div_off, tlookup_off});
     REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes) == expected_len);
-    REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes) == 1 + kDivideLatency + 2);
+    REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes) == 1 + kDivideLatency + 4);
 }

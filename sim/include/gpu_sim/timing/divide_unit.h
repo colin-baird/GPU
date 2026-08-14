@@ -10,12 +10,14 @@ namespace gpu_sim {
 class WritebackArbiter;
 
 // One completed divide buffered in the divide unit's completion FIFO. The
-// compute slot frees early (radix-2 leading-zero-skip), but the result is not
-// written back until its RESERVED slot at issue + kIssueToWritebackOffset
-// [DIVIDE] (= kDivideLatency + 2), unless an idle writeback cycle lets it
-// drain opportunistically sooner. `deadline` is the absolute logical-clock
-// value (see logical_cycle_) at-or-after which the front is "due" — it MUST
-// drain on that cycle so it lands no later than its reserved slot.
+// compute slot frees early (radix-2 leading-zero-skip), the finished raw
+// values traverse the RTL's two completion stages (FIXUP, then PUSH — the
+// two-entry post pipe below), and the result is not written back until its
+// RESERVED slot at issue + kIssueToWritebackOffset[DIVIDE]
+// (= kDivideLatency + 4), unless an idle writeback cycle lets it drain
+// opportunistically sooner. `deadline` is the absolute logical-clock value
+// (see logical_cycle_) at-or-after which the front is "due" — it MUST drain
+// on that cycle so it lands no later than its reserved slot.
 struct CompletedDivide {
     WritebackEntry result;
     uint64_t deadline = 0;
@@ -35,7 +37,8 @@ class DivideUnit : public ExecutionUnit, public RegisteredStage {
 public:
     explicit DivideUnit(Stats& stats) : stats_(stats) {
         register_state(&busy_, &cycles_remaining_, &pending_result_,
-                       &pending_deadline_, &completion_fifo_, &logical_cycle_);
+                       &pending_deadline_, &post_cnt_, &post_result_,
+                       &post_deadline_, &completion_fifo_, &logical_cycle_);
     }
 
     // Compute-occupancy ONLY. The completion FIFO is bounded (provably never
@@ -70,6 +73,10 @@ public:
         next_drain_.reset();
     }
     bool current_has_result() const override;
+    // A finished result traversing the completion post pipe (the FIXUP/PUSH
+    // stages) — not yet a FIFO entry, but still in-flight work the
+    // pipeline-drain query must see. REGISTERED committed-state accessor.
+    bool current_post_pending() const { return post_cnt_.current() > 0; }
     // True when the FIFO front's reserved-slot deadline has arrived (it MUST
     // drain this cycle). REGISTERED read of committed FIFO + logical-clock
     // state, same shape as current_has_result().
@@ -101,33 +108,37 @@ private:
     // the clamp upper bound for the radix-2 early-out, NOT a fixed latency.
     static constexpr uint32_t kMaxDivideIterations = kDivideLatency;
 
-    // Completion-FIFO depth. Sized to the proven load-proof bound
-    // (kIssueToWritebackOffset[DIVIDE] = kDivideLatency + 2): at most ~31
-    // entries can ever be buffered (one per distinct in-flight issue cycle),
-    // so 34 never overflows. The scheduler does NOT gate issue on FIFO
-    // occupancy; accept() asserts !full() to document the invariant.
-    static constexpr uint32_t kCompletionFifoDepth = kDivideLatency + 2;
+    // Completion-FIFO depth. Sized to the load-proof bound
+    // (kIssueToWritebackOffset[DIVIDE] = kDivideLatency + 4): an entry is
+    // buffered only while its issue cycle is inside the 36-cycle
+    // reserved-slot horizon and pushes trail issues by at least k + 2
+    // cycles, so at most ~33 entries can ever be buffered (one per distinct
+    // in-flight issue cycle) and 36 never overflows. The scheduler does NOT
+    // gate issue on FIFO occupancy; accept() asserts !full() to document
+    // the invariant.
+    static constexpr uint32_t kCompletionFifoDepth = kDivideLatency + 4;
 
     // Logical-clock offset from accept to the FIFO entry's reserved-slot
     // deadline. Derivation (1-warp, no-stall trace, issue @L, k iterations):
     //   L   : scheduler issues          L+1 : opcoll pulls
     //   L+2 : accept() (logical index n) — sets cycles_remaining=k, same-cycle
     //         decrements to k-1
-    //   L+k+1 : result pushed (committed)
-    //   L+34 = L + (kDivideLatency + 2) : reserved writeback slot (the cycle
-    //         the arbiter consumes), matching the original fixed-latency
-    //         design.
+    //   L+k+1 : compute finishes; the post pipe (the RTL's FIXUP and PUSH
+    //         stages) is loaded
+    //   L+k+3 : result pushed (committed)
+    //   L+36 = L + (kDivideLatency + 4) : reserved writeback slot (the cycle
+    //         the arbiter consumes).
     // The arbiter reads current_writeback_due() at cycle D using
     // logical_cycle_.current() = n(D-1). For the worst case (k=32) the result
-    // is pushed at L+33 with logical index n(L+2)+31 and must be due
-    // immediately, draining at L+34. So deadline = (logical index at accept)
-    // + (kDivideLatency - 1). This is INDEPENDENT of k (the result always
+    // is pushed at L+35 with logical index n(L+2)+33 and must be due
+    // immediately, draining at L+36. So deadline = (logical index at accept)
+    // + (kDivideLatency + 1). This is INDEPENDENT of k (the result always
     // finishes at-or-before the deadline). Cross-check with the relative form
     // slots_until_due_at_push = kDivideLatency - k: at push (logical index
-    // n+(k-1)) the slack is (n + 31) - (n + k - 1) = 32 - k = kDivideLatency -
+    // n+(k+1)) the slack is (n + 33) - (n + k + 1) = 32 - k = kDivideLatency -
     // k. k=1 -> 31 (wide opportunistic window); k=32 -> 0 (due at push, no
     // window, drains exactly at the reserved slot). Both endpoints check out.
-    static constexpr uint32_t kDeadlineOffset = kDivideLatency - 1;
+    static constexpr uint32_t kDeadlineOffset = kDivideLatency + 1;
 
     // Radix-2 early-out iteration count for one warp. Reads the raw per-lane
     // operands captured by the functional model on the DIV path and selects
@@ -143,10 +154,20 @@ private:
     Reg<WritebackEntry> pending_result_;
     // The reserved-slot deadline (absolute logical time) of the in-flight
     // divide, computed at accept() so it is INDEPENDENT of the compute count
-    // k. Carried alongside the compute state and copied into the FIFO entry
+    // k. Carried alongside the compute state and copied into the post pipe
     // when compute finishes. (Computing it at push would make it k-dependent —
     // wrong; the reserved slot is fixed by the issue cycle alone.)
     Reg<uint64_t> pending_deadline_;
+    // The two-stage completion post pipe — the RTL's FIXUP (sign-restore off
+    // the lane registers) and PUSH (result rank -> FIFO) stages. Loaded the
+    // cycle compute finishes with count 2; decrements once per non-frozen
+    // cycle; stages the FIFO push when it reaches 0. Single-slot: the §4.3
+    // travel window keeps a successor's earliest completion at least three
+    // cycles behind, so the pipe is always free when loaded (asserted).
+    // busy_ is NOT held by the pipe — compute occupancy only (§4.6).
+    Reg<uint32_t> post_cnt_;
+    Reg<WritebackEntry> post_result_;
+    Reg<uint64_t> post_deadline_;
     // Completion FIFO of early-finished divides awaiting their reserved
     // writeback slot. Front is the oldest = earliest reserved deadline, so it
     // serves both the due-drain (reserved slot) and opportunistic-drain

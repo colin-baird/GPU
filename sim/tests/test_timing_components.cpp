@@ -581,14 +581,18 @@ TEST_CASE("DivideUnit: result appears after data-dependent latency", "[timing]")
     issue.trace.div_dividend.fill(0x80000000u);
 
     div.accept(DispatchInput{issue.decoded, issue.trace, issue.warp_id, issue.pc}, 3);
-    for (uint32_t i = 0; i < 31; ++i) {
+    // 32 compute iterations, then the finished value traverses the two-cycle
+    // completion post pipe (the FIXUP and PUSH stages, spec §4.6): the result
+    // surfaces after 32 + 2 = 34 evaluate/commit pairs, so it is absent across
+    // the first 33.
+    for (uint32_t i = 0; i < 33; ++i) {
         REQUIRE_FALSE(div.current_has_result());
         div.evaluate();
         div.commit();
     }
     REQUIRE_FALSE(div.current_has_result());
-    // The unit->arbiter edge is REGISTERED — the 32nd evaluate pushes the
-    // result into the completion FIFO; commit() latches the push so
+    // The unit->arbiter edge is REGISTERED — the 34th evaluate drains the PUSH
+    // stage, staging the completion-FIFO push; commit() latches the push so
     // current_has_result() (FIFO non-empty) reads it the next cycle.
     div.evaluate();
     div.commit();
@@ -600,9 +604,12 @@ TEST_CASE("DivideUnit: compute-busy across the iteration window; FIFO holds the 
     // Spec §4.6: divide is "iterative (radix-2) with early-out; busy until
     // complete". current_busy() is now COMPUTE-OCCUPANCY ONLY — it must stay
     // true for every cycle of the iteration window, then go FALSE once compute
-    // finishes (the early-finished result lands in the completion FIFO, which
-    // does NOT make the unit busy because it is bounded and never blocks a new
-    // accept). The result waits in the FIFO until its reserved writeback slot.
+    // finishes, even though the finished value is still traversing the
+    // completion post pipe (the FIXUP and PUSH stages) and has not yet reached
+    // the completion FIFO. Neither the post pipe nor the FIFO makes the unit
+    // busy: the FIFO is bounded and never blocks a new accept, and the post
+    // pipe is compute-independent. The result waits in the FIFO until its
+    // reserved writeback slot.
     Stats stats;
     DivideUnit div(stats);
     auto issue = make_issue_output(r_type(isa::FUNCT7_MULDIV, 2, 1, isa::FUNCT3_DIV, 5,
@@ -623,14 +630,30 @@ TEST_CASE("DivideUnit: compute-busy across the iteration window; FIFO holds the 
         div.evaluate();
         div.commit();
     }
-    // 32nd evaluate finishes compute and pushes the result into the FIFO;
-    // commit() latches the push.
+    // 32nd evaluate finishes compute and hands the result to the completion
+    // post pipe; commit() latches the freed compute slot.
     REQUIRE(div.current_busy());
     div.evaluate();
     div.commit();
 
     // Compute completed — the unit is no longer compute-busy (a new divide
-    // could be accepted), but the FIFO holds the result for its reserved slot.
+    // could be accepted) even though the result has not reached the FIFO: it
+    // is still in the FIXUP stage, one cycle short of the PUSH stage that
+    // stages the completion-FIFO push. busy_ covers exactly the 32 compute
+    // cycles and nothing beyond them.
+    REQUIRE_FALSE(div.current_busy());
+    REQUIRE_FALSE(div.current_has_result());
+
+    // The two post-pipe cycles: FIXUP drains on the first, PUSH on the second,
+    // and the second's commit() latches the FIFO push. Neither reasserts busy.
+    div.evaluate();
+    div.commit();
+    REQUIRE_FALSE(div.current_busy());
+    REQUIRE_FALSE(div.current_has_result());
+    div.evaluate();
+    div.commit();
+
+    // The FIFO now holds the result for its reserved slot.
     REQUIRE(div.current_has_result());
     REQUIRE_FALSE(div.current_busy());
 

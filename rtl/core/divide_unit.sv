@@ -7,7 +7,7 @@
 // is the per-lane iteration state plus the completion FIFO. Sim mirror:
 // timing/divide_unit.cpp (DivideUnit).
 //
-// STRUCTURE — FACE, ITERATE, COMPLETE.
+// STRUCTURE — FACE, ITERATE, FIXUP, PUSH.
 //   FACE — the face cycle converts each lane's operands to sign/magnitude
 //     form (DIV/REM negate per the RV32M rules; DIVU/REMU pass through),
 //     performs ITERATION 1 in reduced form — starting at the dividend's
@@ -21,31 +21,52 @@
 //     performs one restoring step at its own cursor position (trial
 //     subtract, keep-or-restore, quotient shift) and shifts the cursor
 //     right. A finished lane holds; lanes finish at their own msb+1 counts.
-//   COMPLETE — the cycle the LAST unfinished lane processes bit 0 (which is
-//     the warp's clamp(max over active lanes of msb(|dividend|)+1, 1, 32)-th
-//     compute cycle, the §4.6 iteration-count rule), the per-lane result
-//     fixup (quotient/remainder sign restore, the RV32M divide-by-zero and
-//     INT_MIN corners) feeds the completion-FIFO push directly — the push
-//     lands the same cycle the last bit resolves.
+//   FIXUP — the cycle AFTER the last unfinished lane processes bit 0 (that
+//     completing cycle is the warp's clamp(max over active lanes of
+//     msb(|dividend|)+1, 1, 32)-th compute cycle, the §4.6 iteration-count
+//     rule). Every lane's final raw remainder/quotient landed in its own
+//     registers at the completing edge — a k = 1 warp's face init included —
+//     so the RV32M fixup (quotient/remainder sign restore off the lane
+//     registers; the divide-by-zero result precomputed into dzres_q at the
+//     face; the INT_MIN corner falls out of the magnitude arithmetic) is one
+//     conditional negate per result with a full cycle to itself, and its
+//     output lands in the RESULT RANK beside the op's sideband.
+//   PUSH — the next cycle presents the result rank to the completion FIFO:
+//     a register-to-register hop that gives the 32-lane -> 1,064-bit head
+//     span a full cycle of routing (the P38 round-1/2 lesson: both the
+//     serial fixup-after-subtract and the completion fan-out are placement-
+//     bound at this width, and each needs its own cycle).
 //
 // SCHEDULE (§4.6/§4.7). Issue at N -> the dispatch face stands during N+2
 // (opcol's dp_* rank plus gprf_file's read-data registers) = the FACE cycle
-// = compute cycle 1 -> compute cycles 2..k during N+3..N+k+1 -> the
-// completion-FIFO push lands at the end of N+k+1, so dv_valid_q presents
-// from N+k+2. The reserved writeback slot is N + 34 (kIssueToWritebackOffset
-// [DIVIDE] = DIV_MAX_ITER + 2): for the worst case k = 32 the push lands at
-// the end of N+33 already DUE, and the arbiter consumes at exactly N+34; for
-// every smaller k the result waits in the FIFO — due at N+34, drained
-// opportunistically earlier whenever the arbiter's port is idle (§4.7 tier
-// 4). This is cycle-for-cycle the sim's schedule; the divergence ledger is
-// EMPTY.
+// = compute cycle 1 -> compute cycles 2..k during N+3..N+k+1 -> FIXUP during
+// N+k+2, PUSH during N+k+3 with the completion-FIFO push landing at its end,
+// so dv_valid_q presents from N+k+4. The reserved writeback slot is N + 36
+// (kIssueToWritebackOffset[DIVIDE] = DIV_MAX_ITER + 4): for the worst case
+// k = 32 the push lands at the end of N+35 already DUE, and the arbiter
+// consumes at exactly N+36; for every smaller k the result waits in the
+// FIFO — due at N+36, drained opportunistically earlier whenever the
+// arbiter's port is idle (§4.7 tier 4).
+//
+// DIVERGENCE LEDGER (the standing small-divergence policy).
+//   D1 (USER-AUTHORIZED 2026-08-14) — the FIXUP and PUSH stages:
+//       kIssueToWritebackOffset[DIVIDE] 34 -> 36, the writeback bitmap
+//       length 35 -> 37 — **ADOPTED at the same-day realignment**: the sim
+//       DivideUnit carries the two-stage completion pipe, spec
+//       §4.3/§4.6/§4.7 carry the offset-36 schedule. The P38 round-1/2
+//       fits had measured the single-cycle completion red (-11.0 / -5.989,
+//       the second at 66% interconnect on the fixup and fan-out cones).
+//       Compute cadence, the early-out count k, and busy_q are unchanged —
+//       only the completion offset moved.
+// Ledger state: EMPTY — D1 ADOPTED; sim, spec §4.3/§4.6/§4.7 and this unit
+// all carry the offset-36 schedule.
 //
 // THE DEADLINE RAIL AND dv_due_q (§4.6). Deadlines are absolute logical-clock
 // values: lc_q advances once per non-stalled cycle (the same gating as the
 // scheduler's writeback bitmap, so the two never drift — a §4.7 freeze holds
 // both), wrapping at 2*DIV_MAX_ITER, which is comparison-safe because every
-// in-flight deadline is at most DIV_MAX_ITER+2 logical cycles out. An op's
-// deadline is fixed at the FACE (lc_q + DIV_MAX_ITER + 2 - 2 = lc_q + 32,
+// in-flight deadline is at most DIV_MAX_ITER+4 logical cycles out. An op's
+// deadline is fixed at the FACE (lc_q + DIV_MAX_ITER + 4 - 2 = lc_q + 34,
 // k-independent — the reserved slot is a function of the issue cycle alone)
 // and rides beside the compute; at the push it enters the rail — a compacted
 // shift array that mirrors the completion FIFO's push/pop exactly, kept
@@ -59,7 +80,7 @@
 //
 // THE COMPLETION FIFO (§4.6). fifo_mlab at DEPTH 32 — the MLAB ring's
 // native full bank. Occupancy bound: an entry lives only while its issue
-// cycle is within the 34-cycle reserved-slot horizon (§4.6's load proof),
+// cycle is within the 36-cycle reserved-slot horizon (§4.6's load proof),
 // and §4.3 spaces DIVIDE issues at least kDivideTravelWindow (= 3) cycles
 // apart (the unit_busy_[DIVIDE] countdown armed at every divide issue — a
 // k = 1 divide's busy_q never rises, so the window is what spaces it), so
@@ -75,7 +96,8 @@
 // never coincides with wb_stall).
 //
 // BUSY (§4.3). busy_q is COMPUTE occupancy only — set while a warp iterates,
-// clear the cycle after the push, NEVER extended by buffered results — and
+// clear after the last iteration (the fixup/push pipe is NOT compute
+// occupancy), NEVER extended by buffered results — and
 // is one of the two surviving scheduler->unit backward reads (the sim's
 // DivideUnit::current_busy(), REGISTERED). A k = 1 divide completes in its
 // face cycle and busy_q never rises; the scheduler's §4.3 travel window
@@ -85,18 +107,19 @@
 // multiply_unit's unspaced-accept posture.
 //
 // FREEZE (§4.7 writeback stall). wb_stall gates every register — the lane
-// state, the capture rank, busy_q, lc_q, the FIFO (its stall pin), the rail
-// and dv_due_q — so a stalled cycle holds everything and re-evaluates
-// identically. The unit has no once-per-op side effects, so it needs no
-// was_stalled_q dedup.
+// state, the capture rank, busy_q, lc_q, the fixup/push pipe, the FIFO (its
+// stall pin), the rail and dv_due_q — so a stalled cycle holds everything
+// and re-evaluates identically. The unit has no once-per-op side effects,
+// so it needs no was_stalled_q dedup.
 //
 // x0 / NO-WRITEBACK (§4.7): an op with !has_rd or rd == x0 computes normally
 // (it consumed its issue slot and the compute occupancy) but pushes NOTHING
 // into the completion FIFO — it reserved no bitmap slot and must present no
 // writeback obligation.
 //
-// PANIC-DRAIN QUERY (§4.5): busy_q || dv_valid_q is the unit's occupancy —
-// an op in its FACE cycle is still opcol's dp_valid_q. No dedicated port.
+// PANIC-DRAIN QUERY (§4.5): busy_q || fx_v_q || push_v_q || dv_valid_q is
+// the unit's occupancy — an op in its FACE cycle is still opcol's
+// dp_valid_q. No dedicated port.
 //
 // SELF-SELECT (§4.5 pull model). The unit acts iff dp_valid_q and
 // dp_bundle_q.unit == dispatch_pkg::UNIT_DIVIDE. No accept backpressure.
@@ -153,9 +176,10 @@ module divide_unit (
     localparam int unsigned CQ_CNT_W = $clog2(CQ_DEPTH + 1);         // 6
 
     // The face-cycle deadline offset: lc value at the reserved slot minus lc
-    // value at the face = (issue + 34) - (issue + 2) = DIV_MAX_ITER (= 32).
+    // value at the face = (issue + 36) - (issue + 2) = DIV_MAX_ITER + 2 (the
+    // fixup and push stages).
     localparam logic [LC_W-1:0] DL_OFFSET =
-        dispatch_pkg::DIV_MAX_ITER[LC_W-1:0];
+        dispatch_pkg::DIV_MAX_ITER[LC_W-1:0] + 6'd2;
 
     // =========================================================================
     // Face decode
@@ -186,7 +210,8 @@ module divide_unit (
     // Cross-lane collections (assigned lane-wise inside the generate).
     logic [LANES-1:0]     face_lane_done;   // lane finishes IN the face cycle
     logic [LANES-1:0]     iter_lane_done;   // lane finished at this iteration
-    logic [OPERAND_W-1:0] result_flat;      // per-lane fixed-up results
+    logic [OPERAND_W-1:0] fix_flat;         // per-lane fixed-up results
+                                            // (the FIXUP-cycle values)
     logic [LANES-1:0]     lane_unused;      // per-lane fold-away bits
 
     // Warp-wide op capture (no-reset: consumed only while busy_q (reset) or
@@ -311,21 +336,6 @@ module divide_unit (
         assign r_nxt   = qb ? sub[WORD_W-1:0] : rext[WORD_W-1:0];
         assign quo_nxt = {quo_q[WORD_W-2:0], qb};
 
-        // Pre-negated candidates for the finishing lane's sign restore, in
-        // PARALLEL with the trial subtract rather than in series after it
-        // (the pre-named P38 remedy: -(r_nxt) = qb ? D - rext : 0 - rext,
-        // and -(quo_nxt) is the negate of quo_q against either appended
-        // quotient bit — every chain launches from registers side by side,
-        // and qb only picks among finished sums).
-        logic [33:0]       subr;
-        logic [32:0]       negr;
-        logic [WORD_W-1:0] quo_n0;
-        logic [WORD_W-1:0] quo_n1;
-        assign subr   = {2'b00, d_mag_q} - {1'b0, rext};
-        assign negr   = 33'd0 - rext;
-        assign quo_n0 = 32'd0 - {quo_q[WORD_W-2:0], 1'b0};
-        assign quo_n1 = 32'd0 - {quo_q[WORD_W-2:0], 1'b1};
-
         logic lane_active;
         assign lane_active = (cursor_q != '0);
         assign iter_lane_done[gl] = !(|cursor_q[WORD_W-2:1]);
@@ -350,50 +360,25 @@ module divide_unit (
             end
         end
 
-        // ---- COMPLETE: the RV32M result fixup ------------------------------
-        // Three completing shapes per lane, each with its own carry-free or
-        // parallel-launched path (RV32M: DIV/DIVU by zero -> all ones,
-        // REM/REMU by zero -> the dividend; quotient negative iff the
-        // operand signs differ, remainder takes the dividend's sign):
-        //
-        //   FACE (a k = 1 warp): every completing value is 0, +-1, all ones,
-        //     or the raw dividend — no carry chain anywhere in the arm.
-        //   FINISHING lane (bit 0 this cycle): the pre-negated parallel
-        //     candidates above, picked by qb/sign flags.
-        //   HELD lane (finished earlier): a single conditional negate off
-        //     the lane's own registers — launches beside the subtractors,
-        //     never after them.
-        logic [WORD_W-1:0] f_quo_res;
-        logic [WORD_W-1:0] f_rem_res;
-        assign f_quo_res = f_dzero ? {WORD_W{1'b1}}
-                         : (f_q1 ? (f_qneg ? {WORD_W{1'b1}} : 32'd1)
-                                 : 32'd0);
-        assign f_rem_res = f_dzero ? s1
-                         : (f_r0 ? (f_s1n ? {WORD_W{1'b1}} : 32'd1)
-                                 : 32'd0);
+        // ---- FIXUP (the cycle AFTER the last iteration): the RV32M result --
+        // Every lane is uniform here — the last iteration's keep/restore
+        // already landed in r_q/quo_q at the completing edge (a k = 1 warp's
+        // face init included), so the fixup is one conditional negate per
+        // result off the lane's own registers, with a full cycle to itself
+        // and no subtract in front of it (RV32M: quotient negative iff the
+        // operand signs differ, remainder takes the dividend's sign; the
+        // divide-by-zero result was precomputed into dzres_q at the face).
+        logic [WORD_W-1:0] fix_rem;
+        logic [WORD_W-1:0] fix_quo;
+        assign fix_rem = rneg_q ? (32'd0 - r_q) : r_q;
+        assign fix_quo = qneg_q ? (32'd0 - quo_q) : quo_q;
+        assign fix_flat[gl*WORD_W +: WORD_W] =
+            dz_q ? dzres_q : (cap_rem_q ? fix_rem : fix_quo);
 
-        logic [WORD_W-1:0] it_rem;
-        logic [WORD_W-1:0] it_quo;
-        logic [WORD_W-1:0] held_rem;
-        logic [WORD_W-1:0] held_quo;
-        logic [WORD_W-1:0] lane_res_iter;
-        assign it_rem   = rneg_q ? (qb ? subr[WORD_W-1:0] : negr[WORD_W-1:0])
-                                 : r_nxt;
-        assign it_quo   = qneg_q ? (qb ? quo_n1 : quo_n0) : quo_nxt;
-        assign held_rem = rneg_q ? (32'd0 - r_q) : r_q;
-        assign held_quo = qneg_q ? (32'd0 - quo_q) : quo_q;
-        assign lane_res_iter =
-            dz_q ? dzres_q
-                 : (cap_rem_q ? (lane_active ? it_rem : held_rem)
-                              : (lane_active ? it_quo : held_quo));
-
-        assign result_flat[gl*WORD_W +: WORD_W] =
-            take ? (face_rem ? f_rem_res : f_quo_res) : lane_res_iter;
-
-        // sub[32]/subr[33:32]/negr[32] never reach a consumer (the selects
-        // read [31:0] and the sign reads sub[33]); folded into the
-        // module-level unused fold.
-        assign lane_unused[gl] = sub[32] ^ subr[32] ^ subr[33] ^ negr[32];
+        // sub[32] never reaches a consumer (the keep/restore select reads
+        // [31:0] and the sign reads [33]); folded into the module-level
+        // unused fold.
+        assign lane_unused[gl] = sub[32];
     end
     endgenerate
 
@@ -410,6 +395,21 @@ module divide_unit (
             busy_q <= 1'b0;
         end else if (!wb_stall) begin
             busy_q <= (take || busy_q) && !complete;
+        end
+    end
+
+    // The FIXUP-stage valid: the warp completed its last iteration at the
+    // previous edge, so this cycle the lane registers hold the final raw
+    // values and the per-lane fixup runs. Single-slot by the §4.3 issue
+    // spacing: the next face cannot arrive before the completing warp's
+    // lane and capture registers are read (busy_q clears at the completing
+    // edge, so the earliest next face trails the fixup cycle by two).
+    logic fx_v_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            fx_v_q <= 1'b0;
+        end else if (!wb_stall) begin
+            fx_v_q <= complete;
         end
     end
 
@@ -448,22 +448,45 @@ module divide_unit (
     end
 
     // =========================================================================
-    // The completion FIFO + its deadline rail
+    // The result rank (PUSH stage) + the completion FIFO + its deadline rail
     // =========================================================================
 
-    logic cq_push;
-    assign cq_push = complete && (take ? face_wb : cap_wb_q);
+    // The fixed-up results and their sideband land in a rank at the end of
+    // the FIXUP cycle; the PUSH cycle presents the rank to the FIFO — a
+    // register-to-register hop that gives the 32-lane → 1,064-bit head span
+    // a full cycle of nothing but routing and the capture mux. A k = 1 warp
+    // takes the identical path: its face IS its completing edge, so every
+    // push field reads the capture rank, never the face.
+    logic                 push_v_q;
+    logic [WARP_W-1:0]    res_warp_q;
+    logic [DEST_W-1:0]    res_dest_q;
+    logic [LANES-1:0]     res_mask_q;
+    logic [LC_W-1:0]      res_dl_q;
+    logic [OPERAND_W-1:0] res_data_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            push_v_q <= 1'b0;
+        end else if (!wb_stall) begin
+            // An x0/no-rd op reaches the fixup like any other (it consumed
+            // its compute) but raises no push — §4.7's no-obligation rule.
+            push_v_q <= fx_v_q && cap_wb_q;
+        end
+    end
+    // no-reset: the rank is only consumed while push_v_q (reset) presents it.
+    always_ff @(posedge clk) begin
+        if (!wb_stall && fx_v_q) begin
+            res_warp_q <= cap_warp_q;
+            res_dest_q <= cap_dest_q;
+            res_mask_q <= cap_mask_q;
+            res_dl_q   <= cap_dl_q;
+            res_data_q <= fix_flat;
+        end
+    end
 
-    // The k = 1 warp pushes in its own face cycle, before the capture rank
-    // holds it — every push field muxes the face beside the rank.
-    logic [WARP_W-1:0] push_warp;
-    logic [DEST_W-1:0] push_dest;
-    logic [LANES-1:0]  push_mask;
-    logic [LC_W-1:0]   push_dl;
-    assign push_warp = take ? dp_bundle_q.warp        : cap_warp_q;
-    assign push_dest = take ? dp_bundle_q.rd          : cap_dest_q;
-    assign push_mask = take ? dp_bundle_q.active_mask : cap_mask_q;
-    assign push_dl   = take ? dl_face                 : cap_dl_q;
+    logic cq_push;
+    logic [LC_W-1:0] push_dl;
+    assign cq_push = push_v_q;
+    assign push_dl = res_dl_q;
 
     logic                cq_head_valid_q;
     logic [CQ_W-1:0]     cq_head_data_q;
@@ -481,7 +504,7 @@ module divide_unit (
         .clk          (clk),
         .rst_n        (rst_n),
         .push         (cq_push),
-        .push_data    ({push_warp, push_dest, push_mask, result_flat}),
+        .push_data    ({res_warp_q, res_dest_q, res_mask_q, res_data_q}),
         .head_valid_q (cq_head_valid_q),
         .head_data_q  (cq_head_data_q),
         .full_q       (cq_full_q),
@@ -556,15 +579,14 @@ module divide_unit (
             dv_due_q <= 1'b0;
         end else if (!wb_stall) begin
             // slack == 0 is the reachable due condition (exact equality at
-            // the reserved slot); the wrapped-negative window (33..63, i.e.
-            // -31..-1) mirrors the sim's `>=` and is purely DEFENSIVE — it
-            // is unreachable under the §4.3 bitmap contract. slack == 32 is
-            // excluded as a FUTURE deadline (itself unreachable too: even a
-            // face-cycle push evaluates against lc_q + 1 and presents
-            // slack 31), never a past one.
+            // the reserved slot); legitimate head slacks lie in [0, 31] (a
+            // push presents 32 - k against lc_q + 1). The wrapped-negative
+            // window mirrors the sim's `>=` and is purely DEFENSIVE — it is
+            // unreachable under the §4.3 bitmap contract; 32..DL_OFFSET are
+            // unreachable in either reading and excluded as future.
             dv_due_q <= rail_head_valid_d
                      && ((slack_d == '0)
-                         || (slack_d[LC_W-1] && (slack_d != DL_OFFSET)));
+                         || (slack_d[LC_W-1] && (slack_d > DL_OFFSET)));
         end
     end
 

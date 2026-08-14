@@ -109,6 +109,24 @@ void DivideUnit::evaluate() {
         }
     }
 
+    // The completion post pipe — the RTL's FIXUP and PUSH stages — advances
+    // ahead of the compute body so a same-tick compute finish loads a fresh
+    // count rather than decrementing it. When the pipe drains, stage the
+    // FIFO push with the reserved-slot deadline (absolute logical time).
+    if (post_cnt_.next() > 0) {
+        post_cnt_.next_mut()--;
+        if (post_cnt_.next() == 0) {
+            assert(completion_fifo_.current_size() + completion_fifo_.pushes_staged()
+                       < kCompletionFifoDepth &&
+                   "divide completion FIFO overflow — bound is load-proof "
+                   "(see spec §4.6, Completion-FIFO depth bound)");
+            CompletedDivide done;
+            done.result = post_result_.next();
+            done.deadline = post_deadline_.next();  // fixed at accept (k-independent)
+            completion_fifo_.stage_push(done);
+        }
+    }
+
     // Operates on the staged slots (seeded equal to current_* by seed_next()
     // at the top of the tick, possibly updated by accept() earlier this tick).
     // Capture the per-cycle busy flag before the body may clear next_busy_;
@@ -117,22 +135,20 @@ void DivideUnit::evaluate() {
     if (busy_.next()) {
         cycles_remaining_.next_mut()--;
         if (cycles_remaining_.next() == 0) {
-            // Compute finished: free the compute slot. Stage a push of the
-            // result into the completion FIFO with its reserved-slot deadline
-            // (absolute logical time) ONLY if it actually writes back — a
-            // DIV/REM to x0 produces no architectural write and reserved no
-            // bitmap slot, so it must not enqueue a writeback obligation. The
-            // deadline is k-independent: the result always finishes at-or-before
-            // it (see kDeadlineOffset).
+            // Compute finished: free the compute slot and hand the result to
+            // the post pipe ONLY if it actually writes back — a DIV/REM to
+            // x0 produces no architectural write and reserved no bitmap
+            // slot, so it must not enqueue a writeback obligation. The pipe
+            // is single-slot by the §4.3 travel-window spacing (a successor
+            // cannot complete within two cycles of this finish).
             if (pending_result_.next().valid) {
-                assert(completion_fifo_.current_size() + completion_fifo_.pushes_staged()
-                           < kCompletionFifoDepth &&
-                       "divide completion FIFO overflow — bound is load-proof "
-                       "(see spec §4.6, Completion-FIFO depth bound)");
-                CompletedDivide done;
-                done.result = pending_result_.next();
-                done.deadline = pending_deadline_.next();  // fixed at accept (k-independent)
-                completion_fifo_.stage_push(done);
+                assert(post_cnt_.next() == 0 &&
+                       "divide completion post pipe collision — the §4.3 "
+                       "issue spacing keeps successive completions >= 3 "
+                       "cycles apart");
+                post_cnt_.set_next(2);
+                post_result_.set_next(pending_result_.next());
+                post_deadline_.set_next(pending_deadline_.next());
             }
             busy_.set_next(false);
         }

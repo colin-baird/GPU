@@ -3310,24 +3310,27 @@ in parallel with the negates), and registers per-lane state: magnitudes, running
 and a one-hot **bit cursor** at msb−1 (empty for a finished — `|dividend| <= 1` — or INACTIVE lane,
 §2.6's stale-lane rule). **ITERATE**: each non-stalled cycle every unfinished lane does one
 restoring step at its own cursor (cursor AND-OR bit select → 34-b trial subtract → keep/restore)
-and shifts the cursor right; finished lanes hold. **COMPLETE**: the cycle the last unfinished lane
-processes bit 0 — the warp's `clamp(max over active lanes of msb+1, 1, 32)`-th compute cycle, the
-§4.6 count — the per-lane RV32M fixup feeds the completion-FIFO push in the same cycle, in three
-timing-shaped arms (the P38 round-1 lesson: the k = 1 face path must stay CARRY-FREE end to end):
-the FACE arm classifies completion off the RAW dividend (|s1| ≤ 1 as three compares — no negate,
-no cursor logic in the cone) and its results are all 0 / ±1 / all-ones / the raw dividend (the
-divide-by-zero result precomputed into a per-lane `dzres_q` at the face); a FINISHING lane picks
-among pre-negated parallel candidates (D−R′ / 0−R′ / −quo beside R′−D, the trial subtract's sign
-selecting among finished sums); a HELD lane conditionally negates off its own registers, beside
-the subtractors rather than after them. Schedule: face =
-issue+2 = compute cycle 1, push lands end of issue+k+1, `dv_valid_q` from issue+k+2; the reserved
-slot is issue+34 (`kIssueToWritebackOffset[DIVIDE]`), where the k = 32 worst case arrives already
-due — cycle-for-cycle the sim's schedule, **divergence ledger EMPTY**. The completion FIFO is a
+and shifts the cursor right; finished lanes hold. **FIXUP**: the cycle after the last unfinished lane
+processes bit 0 (that completing cycle is the warp's `clamp(max over active lanes of msb+1, 1,
+32)`-th compute cycle, the §4.6 count) every lane's final raw values stand in its own registers —
+a k = 1 warp's face init included — so the RV32M fixup is ONE conditional negate per result with
+a full cycle to itself (the divide-by-zero result precomputed into a per-lane `dzres_q` at the
+face; completion is detected off the RAW dividend — |s1| ≤ 1 as three compares — so the face
+cone stays carry-free), landing in the RESULT RANK beside the op's sideband. **PUSH**: the next
+cycle presents the rank to the FIFO — a register-to-register hop giving the 32-lane → 1,064-bit
+head span a full cycle of routing (the P38 rounds-1/2 lesson: the fixup-after-subtract and the
+completion fan-out are each placement-bound at this width and each needs its own cycle).
+Schedule: face = issue+2 = compute cycle 1, fixup at issue+k+2, push lands end of issue+k+3,
+`dv_valid_q` from issue+k+4; the reserved slot is issue+36 (`kIssueToWritebackOffset[DIVIDE]` =
+`DIV_MAX_ITER` + 4), where the k = 32 worst case arrives already due. **Divergence-ledger D1
+(USER-AUTHORIZED 2026-08-14) — ADOPTED at the same-day realignment**: the sim `DivideUnit`
+carries the two-stage completion post pipe, spec §4.3/§4.6/§4.7 carry offset 36 and bitmap
+length 37, reference traces A3/A4 re-derived. The ledger is EMPTY. The completion FIFO is a
 `fifo_mlab` at 1,064 × 32 (warp+dest+mask+data); occupancy is bounded ≤ ~11 by the §4.3
 `kDivideTravelWindow` (= 3) issue spacing — an INPUT CONTRACT, the multiply-unit unspaced-accept
 posture — so depth 32 never fills and no accept gates on occupancy. Deadlines are absolute values
 of a 6-bit logical clock (`lc_q`, advancing once per non-stalled cycle — the same gating as the
-scheduler's bitmap), fixed at the FACE (`lc_q + 32`, k-independent) and carried in the **deadline
+scheduler's bitmap), fixed at the FACE (`lc_q + 34`, k-independent) and carried in the **deadline
 rail** — a `fifo_reg`-shaped 32 × 6 compacted shift array mirroring the FIFO's push/pop, kept
 outside it because the registered `dv_due_q` pre-computation needs entry #2's deadline, which no
 generic FIFO face exports. `dv_due_q` is a true flop: each non-stalled edge captures "the head
@@ -3337,7 +3340,8 @@ buffered results; k = 1 never raises it) and is one of the two surviving schedul
 reads. x0/no-rd ops compute but push nothing; `wb_stall` gates every register; `dv_take` (the
 arbiter's grant) pops the front and never coincides with a stall by the §4.7 lattice. Sim mirror:
 `DivideUnit` (`sim/src/timing/divide_unit.cpp`) — the decoupled compute/writeback model with
-`next_drain_` and the depth-34 completion FIFO (any depth above the occupancy bound is equivalent).
+the two-stage completion post pipe, `next_drain_`, and the depth-36 completion FIFO (any depth
+above the occupancy bound is equivalent; the RTL's 32 covers the §4.3-spaced bound).
 
 | Contract point | Value |
 |---|---|
@@ -3346,7 +3350,7 @@ arbiter's grant) pops the front and never coincides with a stall by the §4.7 la
 | Backward busy out | `busy_q`, REGISTERED — the sim's `DivideUnit::current_busy()` (timing_discipline row 4), compute occupancy only |
 | Grant in | `dv_take` COMBINATIONAL backward (wb_arbiter's `w_div`; implies `dv_valid_q` and `!wb_stall`) — pops the completion-FIFO front |
 | Freeze in | `wb_stall` COMBINATIONAL backward (gates lane state, capture rank, `lc_q`, the FIFO, the rail and `dv_due_q`); panic-drain occupancy = `busy_q \|\| dv_valid_q` (in-FACE occupancy is opcol's `dp_valid_q`) |
-| Schedule | compute = face..face+k−1 (k = the §4.6 early-out count); push at end of face+k−1; `dv_valid_q` from face+k; due at face+32 = issue+34, the bitmap's reserved offset; opportunistic drain any earlier idle port cycle |
+| Schedule | compute = face..face+k−1 (k = the §4.6 early-out count); FIXUP at face+k, PUSH at face+k+1 with the push landing at its end; `dv_valid_q` from face+k+2; due at face+34 = issue+36, the bitmap's reserved offset; opportunistic drain any earlier idle port cycle |
 
 ## `rtl/formal/` -- SVA properties and their binds
 

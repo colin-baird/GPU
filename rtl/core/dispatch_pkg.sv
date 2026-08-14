@@ -159,10 +159,11 @@ package dispatch_pkg;
 
     // Divide iteration geometry (spec §4.6): the radix-2 early-out's clamp
     // bound (the sim's kDivideLatency), the issue->writeback reserved-slot
-    // offset it implies (kDivideLatency + 2 = 34), and the logical-clock
-    // width the completion-FIFO deadlines are expressed in. The deadline
-    // horizon is at most DIV_MAX_ITER + 2 logical cycles, so a
-    // 2*DIV_MAX_ITER wrap is comparison-safe (divide_unit's due rail).
+    // offset it implies (kDivideLatency + 4 = 36 — compute plus the fixup
+    // and push stages), and the logical-clock width the completion-FIFO
+    // deadlines are expressed in. The deadline horizon is at most
+    // DIV_MAX_ITER + 4 logical cycles, so a 2*DIV_MAX_ITER wrap is
+    // comparison-safe (divide_unit's due rail).
     localparam int DIV_MAX_ITER = 32;
     localparam int DIV_LC_W     = 6;    // $clog2(2 * DIV_MAX_ITER)
 

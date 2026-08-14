@@ -8,9 +8,10 @@
 // REM/0 -> dividend, INT_MIN/-1 -> {INT_MIN, 0}), the §4.6 iteration-count
 // rule (k = clamp(max over ACTIVE lanes of msb(|dividend|)+1, 1, 32),
 // divisor-independent), and the §4.6/§4.7 schedule (face at issue+2 = compute
-// cycle 1; the completion-FIFO front presents k ticks after the face; the
-// reserved slot is issue+34, i.e. dv_due_q rises exactly 32 ticks after the
-// face and the k = 32 worst case arrives already due).
+// cycle 1; the completion-FIFO front presents k + 2 ticks after the face —
+// the ledger-D1 fixup and push stages; the reserved slot is issue+36, i.e.
+// dv_due_q rises exactly 34 ticks after the face and the k = 32 worst case
+// arrives already due).
 //
 // Hazards guarded as counterfactuals:
 //   - a divisor-DEPENDENT iteration count (e.g. a divider iterating to the
@@ -52,6 +53,12 @@ constexpr uint32_t kOpRemu = 3;
 // the integrated scheduler can present. The FIFO-occupancy scenario issues at
 // exactly this spacing.
 constexpr int kIssueSpacing = 3;
+
+// The completion pipe depth past the last iteration (the unit's ledger-D1
+// FIXUP and PUSH stages): the FIFO front presents k + kCompletionPipe ticks
+// after the face, and the reserved slot is face + 34 (= issue + 36).
+constexpr int kCompletionPipe = 2;
+constexpr int kFaceToDue = 34;
 
 uint32_t tb_seed() {
     const char* env = std::getenv("RTL_TB_SEED");
@@ -147,16 +154,17 @@ int k_of(uint32_t op, const LaneVec& rs1, uint32_t mask) {
 }
 
 // Drives one op's face cycle, then ticks until dv_valid_q, requiring it to
-// rise after exactly k ticks; returns the presented lane data. `take_at_once`
-// pops the front the first presenting cycle (the §4.7 opportunistic drain).
+// rise after exactly k + kCompletionPipe ticks; returns the presented lane
+// data. `take_at_once` pops the front the first presenting cycle (the §4.7
+// opportunistic drain).
 LaneVec run_one(Vdivide_unit& dut, const Bundle& b, const LaneVec& rs1,
                 const LaneVec& rs2, bool take_at_once = true) {
     const int k = k_of(b.op, rs1, b.active_mask);
     drive_dp(dut, b, rs1, rs2);
     tick(dut);
     idle_dp(dut);
-    for (int t = 1; t < k; t++) {
-        INFO("tick " << t << " of k=" << k);
+    for (int t = 1; t < k + kCompletionPipe; t++) {
+        INFO("tick " << t << " of k=" << k << " (+pipe)");
         REQUIRE(dut.dv_valid_q == 0);
         tick(dut);
     }
@@ -323,10 +331,10 @@ TEST_CASE("DivideUnit: an inactive lane's stale dividend does not lengthen "
     REQUIRE(dut.dv_valid_q == 0);
 }
 
-TEST_CASE("DivideUnit: the reserved slot — dv_due_q rises exactly 32 ticks "
+TEST_CASE("DivideUnit: the reserved slot — dv_due_q rises exactly 34 ticks "
           "after the face", "[rtl][divide]") {
     // A k = 1 result buffers for the full window: due must stay low through
-    // tick 31 and rise at tick 32 (= issue+34 with the face at issue+2).
+    // tick 33 and rise at tick 34 (= issue+36 with the face at issue+2).
     Vdivide_unit dut;
     reset(dut);
 
@@ -340,15 +348,19 @@ TEST_CASE("DivideUnit: the reserved slot — dv_due_q rises exactly 32 ticks "
     drive_dp(dut, b, rs1, rs2);
     tick(dut);
     idle_dp(dut);
-    REQUIRE(dut.dv_valid_q == 1);            // k = 1: presents at tick 1
-    for (int t = 1; t < 32; t++) {
+    for (int t = 1; t < 1 + kCompletionPipe; t++) {
+        REQUIRE(dut.dv_valid_q == 0);        // the fixup/push pipe
+        tick(dut);
+    }
+    REQUIRE(dut.dv_valid_q == 1);            // k = 1: presents at tick 3
+    for (int t = 1 + kCompletionPipe; t < kFaceToDue; t++) {
         INFO("tick " << t);
         REQUIRE(dut.dv_valid_q == 1);
         REQUIRE(dut.dv_due_q == 0);
         REQUIRE(dut.busy_q == 0);            // compute-only busy (§4.6)
         tick(dut);
     }
-    REQUIRE(dut.dv_due_q == 1);              // tick 32: the reserved slot
+    REQUIRE(dut.dv_due_q == 1);              // tick 34: the reserved slot
     dut.dv_take = 1;
     tick(dut);
     dut.dv_take = 0;
@@ -378,7 +390,13 @@ TEST_CASE("DivideUnit: the k = 32 worst case arrives already due",
         REQUIRE(dut.busy_q == 1);            // compute occupies the full k
         tick(dut);
     }
-    REQUIRE(dut.dv_valid_q == 1);            // tick 32 = the reserved slot,
+    for (int t = 32; t < kFaceToDue; t++) {
+        INFO("tick " << t);
+        REQUIRE(dut.dv_valid_q == 0);        // the fixup/push pipe
+        REQUIRE(dut.busy_q == 0);            // ...is not compute occupancy
+        tick(dut);
+    }
+    REQUIRE(dut.dv_valid_q == 1);            // tick 34 = the reserved slot,
     REQUIRE(dut.dv_due_q == 1);              // presented due on arrival
     const LaneVec out = dispatch_tb::get_wide(dut.dv_data_q);
     check_lanes(b.op, rs1, rs2, b.active_mask, out);
@@ -514,12 +532,13 @@ TEST_CASE("DivideUnit: a freeze burst is invisible to the result and shifts "
     const int k = k_of(b.op, rs1, b.active_mask);
 
     // Mid-compute freeze: stall bursts must hold every register — the op
-    // still presents after exactly k NON-stalled ticks, with correct data.
+    // still presents after exactly k + kCompletionPipe NON-stalled ticks,
+    // with correct data.
     drive_dp(dut, b, rs1, rs2);
     int unstalled = 1;
     tick(dut);
     idle_dp(dut);
-    while (unstalled < k) {
+    while (unstalled < k + kCompletionPipe) {
         if (rng.below(3) == 0) {
             dut.wb_stall = 1;
             const int burst = 1 + static_cast<int>(rng.below(4));
@@ -538,10 +557,10 @@ TEST_CASE("DivideUnit: a freeze burst is invisible to the result and shifts "
     check_lanes(b.op, rs1, rs2, b.active_mask, out);
 
     // Post-compute freeze across the due window: the logical clock freezes
-    // with the bitmap (§4.7), so due arrives after 32 NON-stalled ticks from
+    // with the bitmap (§4.7), so due arrives after 34 NON-stalled ticks from
     // the face — the buffered result and its deadline hold through bursts.
-    int due_ticks = k;                    // non-stalled ticks elapsed so far
-    while (due_ticks < 32) {
+    int due_ticks = k + kCompletionPipe;  // non-stalled ticks elapsed so far
+    while (due_ticks < kFaceToDue) {
         if (rng.below(4) == 0) {
             dut.wb_stall = 1;
             const int burst = 1 + static_cast<int>(rng.below(5));

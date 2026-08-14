@@ -84,24 +84,34 @@ DispatchInput make_addi(uint8_t rd) {
 // Harness around a wired DivideUnit + WritebackArbiter. The divide's logical
 // clock advances once per evaluate(); accept() is called pre-loop (before the
 // first evaluate), so logical_cycle_ is 0 at accept and the FIFO entry's
-// deadline is kDeadlineOffset = kDivideLatency - 1 = 31.
+// deadline is kDeadlineOffset = kDivideLatency + 1 = 33.
 //
-// DERIVATION of the observable drain cycle in this harness (verified against
-// the implementation by an offline probe). With accept() pre-loop and one
-// evaluate()/commit() per loop iteration `c` (c starts at 1):
+// DERIVATION of the observable drain cycle in this harness. With accept()
+// pre-loop and one evaluate()/commit() per loop iteration `c` (c starts at 1):
 //   - logical_cycle_.current() == c after cycle c's commit.
 //   - current_writeback_due() at the TOP of cycle c reads
-//     logical_cycle_.current() == c-1, so the front is due iff c-1 >= 31, i.e.
-//     from cycle c == 32 onward (for an entry whose deadline is 31).
-//   - A k-iteration compute pushes the result (committed) at the end of
-//     cycle c == k, so the FIFO is non-empty from cycle k+1.
+//     logical_cycle_.current() == c-1, so the front is due iff c-1 >= 33, i.e.
+//     from cycle c == 34 onward (for an entry whose deadline is 33).
+//   - A k-iteration compute frees the compute slot at the end of cycle c == k
+//     and hands the result to the two-cycle completion post pipe (the FIXUP
+//     and PUSH stages, spec §4.6). The PUSH stage stages the FIFO push at the
+//     end of cycle c == k + 2, so the FIFO is non-empty from cycle k + 3.
 // Therefore:
 //   * idle port: an entry drains the first cycle it is non-empty AND wins a
-//     tier -> for k<=31 that is cycle k+1 (opportunistic, deadline not yet
-//     reached); for k==32 the entry appears already past its deadline, so it
-//     is DUE at cycle 33 and drains there (RESERVED, no opportunistic window).
+//     tier -> for k<=30 that is cycle k+3 (opportunistic, deadline not yet
+//     reached); for k==31 and k==32 the entry appears at-or-past its deadline,
+//     so it is DUE on the cycle it appears (34 and 35 respectively) and drains
+//     there (RESERVED, no opportunistic window).
 //   * saturated-then-idle port: the entry holds until the first idle cycle
-//     at-or-after its due cycle (32 for k<=31, 33 for k=32) and drains RESERVED.
+//     at-or-after its due cycle (34 for k<=31, 35 for k=32) and drains RESERVED.
+//
+// ISSUE SPACING. The post pipe is single-slot: §4.3's divide travel window
+// (kDivideTravelWindow = 3) keeps successive divide issues at least three
+// cycles apart, so a successor's compute can never finish while the pipe is
+// still occupied. Tests that stream divides therefore gate a fresh accept() on
+// "compute slot free AND post pipe free" (current_busy() and
+// current_post_pending() both clear) — the unit-level expression of that
+// spacing, and the worst case the architecture permits.
 struct DivArb {
     Stats stats;
     Scoreboard scoreboard;
@@ -150,21 +160,24 @@ struct DivArb {
 // Reserved-slot guarantee, latency upper bound. A worst-case k=32 divide
 // drains EXACTLY at its reserved slot with NO opportunistic window; a k=1
 // divide on a SATURATED port also drains at the reserved slot. These two
-// endpoints pin the deadline (slots_until_due == kDivideLatency - k) so a
-// +-1 seed error fails the test.
+// endpoints pin the deadline (slots_until_due_at_push == kDivideLatency - k)
+// so a +-1 seed error fails the test.
 // ===========================================================================
 
 TEST_CASE("DivideUnit: worst-case k=32 has no opportunistic window, drains reserved",
           "[divide][timing][seedpin]") {
-    // The degenerate case: dvd=0x80000000 -> msb 31 -> k=32. The result is
-    // pushed only at cycle 32 (committed), so the arbiter first sees it at
-    // cycle 33 — already at-or-past its deadline (31) -> DUE immediately ->
-    // RESERVED drain at cycle 33. There is NO cycle on which the FIFO is
-    // non-empty AND not-due, so an opportunistic drain can never fire.
+    // The degenerate case: dvd=0x80000000 -> msb 31 -> k=32. Compute finishes
+    // at cycle 32, the FIXUP and PUSH stages follow, and the push commits only
+    // at the end of cycle 34, so the arbiter first sees the entry at cycle 35 —
+    // already past its deadline (33) -> DUE immediately -> RESERVED drain at
+    // cycle 35. There is NO cycle on which the FIFO is non-empty AND not-due,
+    // so an opportunistic drain can never fire. This is the k=32 endpoint of
+    // the slack identity: at push (logical index 33) the remaining slack is
+    // 32 - k = 0.
     //
-    // FAILS if divide were 0-cycle (the result would appear at cycle 1 and
+    // FAILS if divide were 0-cycle (the result would appear at cycle 3 and
     // drain opportunistically, flipping the counters); FAILS on a +-1 seed
-    // (deadline 30 or 32 would make it due/late at a different cycle, but the
+    // (deadline 32 or 34 would make it due/late at a different cycle, but the
     // headline assertion here is the counter classification, robust to that
     // representation — see the next test for the cycle-exact pin).
     DivArb h;
@@ -190,7 +203,7 @@ TEST_CASE("DivideUnit: worst-case k=32 has no opportunistic window, drains reser
         const auto& wb = h.arbiter.current_committed_entry();
         if (wb.has_value() && wb->source_unit == ExecUnit::DIVIDE) drain_cycle = c;
     }
-    REQUIRE(drain_cycle == 33);                          // exact reserved-slot cycle
+    REQUIRE(drain_cycle == 35);                          // exact reserved-slot cycle
     REQUIRE_FALSE(ever_buffered_not_due);                // no opportunistic window
     REQUIRE(h.stats.divide_reserved_drain_count == 1);   // classified RESERVED
     REQUIRE(h.stats.divide_opportunistic_drain_count == 0);
@@ -198,20 +211,23 @@ TEST_CASE("DivideUnit: worst-case k=32 has no opportunistic window, drains reser
 
 TEST_CASE("DivideUnit: k=1 on a saturated port drains at the reserved slot, cycle-exact",
           "[divide][timing][seedpin]") {
-    // Seed pin, cycle-exact. dvd=0 -> k=1. The result is pushed at cycle 1
-    // (FIFO non-empty from cycle 2) but its deadline is 31, so it stays BUFFERED
-    // and NOT-due until logical_cycle_.current() reaches 31 — i.e. it first
-    // reports current_writeback_due() at the TOP of cycle 32.
+    // Seed pin, cycle-exact. dvd=0 -> k=1. Compute finishes at cycle 1, the
+    // FIXUP and PUSH stages carry the result, and the push commits at the end
+    // of cycle 3 (FIFO non-empty from cycle 4). Its deadline is 33, so it stays
+    // BUFFERED and NOT-due until logical_cycle_.current() reaches 33 — i.e. it
+    // first reports current_writeback_due() at the TOP of cycle 34. This is the
+    // k=1 endpoint of the slack identity: at push (logical index 3) the
+    // remaining slack is 32 - k = 31, the widest opportunistic window.
     //
-    // Hold the port busy with a load through cycle 35 (well past the due cycle),
+    // Hold the port busy with a load through cycle 35 (past the due cycle),
     // then idle: the now-due divide drains at the first idle cycle, 36. Crucial
-    // pin: the divide must report due for the FIRST time at exactly cycle 32. A
-    // deadline of 30 (seed too small) makes it due at 31; a deadline of 32 (seed
-    // too large) makes it due at 33. Either fails the `first_due == 32` REQUIRE.
+    // pin: the divide must report due for the FIRST time at exactly cycle 34. A
+    // deadline of 32 (seed too small) makes it due at 33; a deadline of 34 (seed
+    // too large) makes it due at 35. Either fails the `first_due == 34` REQUIRE.
     //
     // FAILS if divide were 0-cycle (result at cycle 1, due far earlier);
     // FAILS if the deadline gate were removed (it would drain the first idle
-    // cycle, cycle 2's successor, ignoring the reserved slot entirely).
+    // cycle after the push, ignoring the reserved slot entirely).
     DivArb h;
     h.mark_pending(0, 5);
     h.div.accept(make_div(0u, /*rd=*/5), /*cycle=*/0);
@@ -238,7 +254,7 @@ TEST_CASE("DivideUnit: k=1 on a saturated port drains at the reserved slot, cycl
         if (wb.has_value() && wb->source_unit == ExecUnit::DIVIDE) drain_cycle = c;
     }
     REQUIRE(buffered_before_due);          // the result sat in the FIFO not-due
-    REQUIRE(first_due == 32);              // SEED PIN: deadline 31 -> due at 32
+    REQUIRE(first_due == 34);              // SEED PIN: deadline 33 -> due at 34
     REQUIRE(drain_cycle == 36);            // first idle cycle after the due cycle
     REQUIRE(h.stats.divide_reserved_drain_count == 1);
     REQUIRE(h.stats.divide_opportunistic_drain_count == 0);
@@ -288,30 +304,39 @@ TEST_CASE("DivideUnit: a divide is never written back before it is due when the 
 }
 
 // ===========================================================================
-// Completion-FIFO depth bound (headline). Stream back-to-back 1-iteration
-// divides into the single compute slot with the writeback port SATURATED so
-// nothing drains. An entry is buffered only while its issue cycle falls
-// within a 31-cycle window before its reserved slot, so the high-water mark
-// must stay <= 34 AND match the tighter "<= 31 distinct in-flight issue
-// cycles" bound; the FIFO never reports full, and accept is NEVER refused on
-// FIFO occupancy.
+// Completion-FIFO depth bound (headline). Stream 1-iteration divides into the
+// single compute slot at the maximum rate §4.3 permits, with the writeback
+// port SATURATED so nothing drains. An entry is buffered only while its issue
+// cycle falls within the 33-cycle window before its reserved slot, so the
+// high-water mark must stay below the structural depth of 36 AND respect the
+// tighter "<= 33 distinct in-flight issue cycles" bound; the FIFO never
+// reports full, and accept is NEVER refused on FIFO occupancy.
 // ===========================================================================
 
 TEST_CASE("DivideUnit: completion FIFO depth stays within the load-proof bound",
           "[divide][timing][fifobound]") {
-    // k=1 divides accepted as fast as the single compute slot frees (one per
-    // cycle, since k=1 means busy for exactly one cycle), port saturated so no
-    // drain. An entry is buffered only while its issue cycle falls within a
-    // 31-cycle window before its reserved slot, so at most 31 distinct issue
-    // cycles can be buffered; the FIFO is sized 34 and the assert(!full()) on
-    // push documents it. We accept 40 divides — far more than 34 — and confirm
-    // the occupancy never exceeds 31, never hits the 34 depth, and accept() is
-    // never gated.
+    // k=1 divides accepted at the maximum rate the architecture permits: the
+    // compute slot frees after one cycle, but the single-slot completion post
+    // pipe (FIXUP then PUSH) holds the result for two more, and §4.3's divide
+    // travel window (kDivideTravelWindow = 3) is exactly what keeps successive
+    // issues from colliding in it. Gating accept() on "compute slot free AND
+    // post pipe free" reproduces that spacing at the unit level: one accept
+    // every 3 cycles, the worst case for FIFO pressure. Port saturated so no
+    // drain.
+    //
+    // DERIVATION of the peak. The divide accepted at loop cycle c has deadline
+    // (c-1) + kDeadlineOffset = c + 32 and pushes at the end of cycle c + 2.
+    // Accepts land at cycles 1, 4, 7, ...; pushes at 3, 6, 9, .... The FRONT
+    // (accepted at cycle 1, deadline 33) becomes due at the top of cycle 34,
+    // and from then on the saturating load preempts a DUE divide every cycle —
+    // the one writeback-stall source (§4.7) — which freezes the whole divide
+    // unit, so no further pushes land. The pushes at cycles 3, 6, ..., 33 are
+    // therefore all of them: 11 entries at the high-water mark.
     //
     // FAILS if divide were 0-cycle (results would be available and the
     // saturated port could not hold them, but more pointedly the FIFO model
     // would not exist); FAILS if the bound were wrong (the assert in
-    // DivideUnit::evaluate() would abort, OR the occupancy would exceed 31).
+    // DivideUnit::evaluate() would abort, OR the occupancy would exceed 33).
     DivArb h;
     int accepted = 0;
     uint8_t rd = 1;
@@ -320,10 +345,11 @@ TEST_CASE("DivideUnit: completion FIFO depth stays within the load-proof bound",
         h.inject_load();  // saturate the port: nothing ever drains
         h.div.seed_next();
         h.scoreboard.seed_next();
-        // Accept a fresh k=1 divide whenever the compute slot is free. The
-        // scheduler gates this in production; here we model "issue whenever the
-        // compute slot frees", the worst case for FIFO pressure.
-        if (!h.div.current_busy() && accepted < 40) {
+        // Accept a fresh k=1 divide whenever BOTH the compute slot and the
+        // completion post pipe are free. The scheduler gates this in production
+        // via the travel window; here we model the same spacing directly.
+        if (!h.div.current_busy() && !h.div.current_post_pending() &&
+            accepted < 40) {
             h.div.accept(make_div(0u, rd, warp), static_cast<uint64_t>(c));
             ++accepted;
             rd = static_cast<uint8_t>((rd % 30) + 1);
@@ -336,11 +362,14 @@ TEST_CASE("DivideUnit: completion FIFO depth stays within the load-proof bound",
         h.scoreboard.commit();
     }
     REQUIRE(accepted == 40);  // accept never gated on FIFO occupancy
-    // The proof's tighter bound: at most 31 distinct in-flight issue cycles can
+    // The derived peak: pushes at cycles 3, 6, ..., 33 before the due-front
+    // freeze, and nothing drains through the saturated port.
+    REQUIRE(h.stats.divide_completion_fifo_max_occupancy == 11);
+    // The proof's tighter bound: at most 33 distinct in-flight issue cycles can
     // be buffered. The implementation must respect it.
-    REQUIRE(h.stats.divide_completion_fifo_max_occupancy <= 31);
-    // And it must never reach the structural depth of 34 (never full).
-    REQUIRE(h.stats.divide_completion_fifo_max_occupancy < kDivideLatency + 2);
+    REQUIRE(h.stats.divide_completion_fifo_max_occupancy <= 33);
+    // And it must never reach the structural depth of 36 (never full).
+    REQUIRE(h.stats.divide_completion_fifo_max_occupancy < kDivideLatency + 4);
     // A buffered backlog actually built up (otherwise the test proves nothing).
     REQUIRE(h.stats.divide_completion_fifo_max_occupancy >= 2);
 }
@@ -370,12 +399,16 @@ TEST_CASE("DivideUnit: every buffered divide drains exactly once",
     std::array<int, 4> clears_seen{};
 
     // Step 1: feed the 4 divides into the single compute slot, idle port. The
-    // unit accepts one when free; each k=1 divide buffers and then drains.
+    // unit accepts one when the compute slot AND the single-slot completion
+    // post pipe are both free — §4.3's divide travel window keeps successive
+    // issues that far apart, so for k=1 that is one accept every 3 cycles. Each
+    // divide buffers (push at accept + 3) and then drains opportunistically.
     size_t next = 0;
     for (uint32_t c = 1; c <= 60; ++c) {
         h.div.seed_next();
         h.scoreboard.seed_next();
-        if (!h.div.current_busy() && next < dests.size()) {
+        if (!h.div.current_busy() && !h.div.current_post_pending() &&
+            next < dests.size()) {
             h.div.accept(make_div(0u, dests[next], /*warp=*/0), static_cast<uint64_t>(c));
             ++accepted;
             ++next;
@@ -419,11 +452,11 @@ TEST_CASE("DivideUnit: every buffered divide drains exactly once",
 
 TEST_CASE("DivideUnit: buffered divides drain in issue order (front first)",
           "[divide][timing][ordering]") {
-    // Accept divide A (dest x5) at issue cycle a, then divide B (dest x9) one
-    // compute-slot later. Both buffer (k=1). With an idle port the arbiter
-    // drains the FIFO FRONT first -> A's dest (x5) must retire on an earlier
-    // cycle than B's dest (x9). A LIFO or unordered structure would retire B
-    // first and fail.
+    // Accept divide A (dest x5), then divide B (dest x9) once the compute slot
+    // AND the single-slot completion post pipe are both free — the §4.3 divide
+    // issue spacing. Both buffer (k=1). With an idle port the arbiter drains the
+    // FIFO FRONT first -> A's dest (x5) must retire on an earlier cycle than B's
+    // dest (x9). A LIFO or unordered structure would retire B first and fail.
     //
     // FAILS if divide were 0-cycle (both would appear at once with no defined
     // order from the timing model); the ordering is a property of the FIFO, not
@@ -432,7 +465,8 @@ TEST_CASE("DivideUnit: buffered divides drain in issue order (front first)",
     h.mark_pending(0, 5);
     h.mark_pending(0, 9);
 
-    // Accept A. k=1 -> busy for one cycle, then the slot frees.
+    // Accept A. k=1 -> busy for one cycle, then the slot frees; A's result then
+    // spends two more cycles in the FIXUP/PUSH post pipe before it is buffered.
     h.div.accept(make_div(0u, /*rd=*/5, /*warp=*/0), /*cycle=*/0);
     h.div.commit();
 
@@ -442,8 +476,10 @@ TEST_CASE("DivideUnit: buffered divides drain in issue order (front first)",
     for (uint32_t c = 1; c <= 30 && (a_drain < 0 || b_drain < 0); ++c) {
         h.div.seed_next();
         h.scoreboard.seed_next();
-        // Accept B as soon as the compute slot frees (A buffered, slot free).
-        if (!accepted_b && !h.div.current_busy()) {
+        // Accept B as soon as the compute slot AND the post pipe are free
+        // (A already buffered in the FIFO by then).
+        if (!accepted_b && !h.div.current_busy() &&
+            !h.div.current_post_pending()) {
             h.div.accept(make_div(0u, /*rd=*/9, /*warp=*/0), static_cast<uint64_t>(c));
             accepted_b = true;
         }
@@ -595,12 +631,15 @@ TEST_CASE("WritebackArbiter: a fixed writeback drains alongside a NON-due divide
     scoreboard.set_pending(0, 5);   // DIV dest
     scoreboard.commit();
 
-    // Buffer a k=1 divide (not yet due — deadline far away).
+    // Buffer a k=1 divide (not yet due — deadline far away). One compute cycle
+    // plus the two-cycle FIXUP/PUSH completion post pipe puts it in the FIFO.
     div.accept(make_div(0u, /*rd=*/5), 0);
     div.commit();
-    div.seed_next();
-    div.evaluate();
-    div.commit();
+    for (int k = 0; k < 3; ++k) {
+        div.seed_next();
+        div.evaluate();
+        div.commit();
+    }
     REQUIRE(div.current_has_result());
     REQUIRE_FALSE(div.current_writeback_due());
 
@@ -667,7 +706,7 @@ TEST_CASE("DivideUnit: opportunistic-vs-reserved counters fire on exactly their 
             if (wb.has_value() && wb->source_unit == ExecUnit::DIVIDE) drain = c;
         }
         REQUIRE(drain > 0);
-        REQUIRE(drain < 32);  // drained BEFORE the reserved due cycle (32)
+        REQUIRE(drain < 34);  // drained BEFORE the reserved due cycle (34)
         REQUIRE(h.stats.divide_opportunistic_drain_count == 1);
         REQUIRE(h.stats.divide_reserved_drain_count == 0);
     }
@@ -678,11 +717,11 @@ TEST_CASE("DivideUnit: opportunistic-vs-reserved counters fire on exactly their 
         h.div.commit();
         int drain = -1;
         for (uint32_t c = 1; c <= 50 && drain < 0; ++c) {
-            if (c <= 33) h.inject_load();  // block until past the due cycle (32)
+            if (c <= 35) h.inject_load();  // block until past the due cycle (34)
             const auto wb = h.step();
             if (wb.has_value() && wb->source_unit == ExecUnit::DIVIDE) drain = c;
         }
-        REQUIRE(drain >= 32);  // drained AT/after the reserved due cycle
+        REQUIRE(drain >= 34);  // drained AT/after the reserved due cycle
         REQUIRE(h.stats.divide_reserved_drain_count == 1);
         REQUIRE(h.stats.divide_opportunistic_drain_count == 0);
     }

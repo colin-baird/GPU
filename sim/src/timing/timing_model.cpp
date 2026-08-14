@@ -600,7 +600,8 @@ bool TimingModel::pipeline_drained() const {
            !mul_->current_busy() && !mul_->current_has_result() &&
            !tensor_->current_busy() && tensor_counters_drained() &&
            !copy_engine_->current_busy() && copy_counters_drained() &&
-           !div_->current_busy() && !div_->current_has_result() &&
+           !div_->current_busy() && !div_->current_post_pending() &&
+           !div_->current_has_result() &&
            !sfu_->current_busy() && !sfu_->current_has_result() &&
            !ldst_->current_busy() && !ldst_->current_push_pending() &&
            ldst_->current_fifo_empty() &&
@@ -626,7 +627,8 @@ bool TimingModel::execution_units_drained() const {
            !mul_->current_busy() && !mul_->current_has_result() &&
            !tensor_->current_busy() && tensor_counters_drained() &&
            !copy_engine_->current_busy() && copy_counters_drained() &&
-           !div_->current_busy() && !div_->current_has_result() &&
+           !div_->current_busy() && !div_->current_post_pending() &&
+           !div_->current_has_result() &&
            !sfu_->current_busy() && !sfu_->current_has_result() &&
            !ldst_->current_busy() && !ldst_->current_push_pending() &&
            ldst_->current_fifo_empty() &&
