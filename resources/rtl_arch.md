@@ -3176,11 +3176,15 @@ a branch registers rs2 unconditionally, since `op[4]` means "second source is im
 arith class) plus four `dont_merge`-banded register copies of the remaining narrow controls
 (imm/fn/cond/jump-select and the two scalar adders' results, the copy_engine LOAD_REPL idiom
 promoted to a stage; P35 rounds 3–6 measured the control/imm fan-out into 1,024 bits of datapath
-at ~9.5 ns from ANY launch topology, so it owns a cycle). **EX1** (N+3): the per-lane RV32I
+at ~9.5 ns from ANY launch topology, so it owns a cycle), plus the four BAND-PARTIAL JALR base
+ORs (`e0_jbp_q`) — the masked OR of the active lanes' rs1 split eight lanes to a partial, so the
+32-source gather never crosses the datapath in one cycle; these four hold *different* values and
+so carry no `dont_merge`, unlike the control copies beside them. **EX1** (N+3): the per-lane RV32I
 datapath and branch compares off BAND-LOCAL e0 flops — the lane's operand B is a plain slice of
-the e0 rank, not a mux — plus the masked-OR JALR base over the
-active lanes (sound by §4.8.3's agreement-or-panic; UNDEFINED on a violating warp, which faulted
-at issue) and its +imm target, into the `e1_*` rank. **EX2** (N+4): the taken-mask reduce, the
+the e0 rank, not a mux — plus the JALR base as a 4-way OR of those registered partials (exact
+because OR is associative and an empty band's partial is zero; sound by §4.8.3's
+agreement-or-panic, UNDEFINED on a violating warp, which faulted at issue) and its +imm target,
+into the `e1_*` rank. **EX2** (N+4): the taken-mask reduce, the
 §4.2 PC-compare flush (never a direction compare; branch/JAL compares reduce to direction ^
 prediction qualified by `imm != 4`, so only JALR carries runtime equalities — evaluated here off
 three registered words), the §2.6 divergent forced-fall-through, the JOIN outcomes, and the

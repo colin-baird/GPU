@@ -14,6 +14,10 @@
 // jump select, the pc adders' results) into the e0_* rank — the stage
 // exists to give the control/imm fan-out into 1,024 bits of datapath its
 // own cycle (P35 rounds 3–6: ~9.5 ns of route from any launch topology).
+// The rank also lands the FOUR BAND-PARTIAL JALR base ORs — the masked OR
+// of the active lanes' rs1 is split across the rank, eight lanes per
+// partial, so EX1 reduces four registered words instead of gathering 32
+// rs1 slices across the datapath.
 // EX1 computes the lane datapath and per-lane branch compares off
 // BAND-LOCAL e0 flops — its datapath therefore starts from a band-local
 // OPERAND, not from a mux — plus the JALR target, into the e1_* rank. EX2
@@ -269,6 +273,30 @@ module alu_unit (
     localparam int unsigned LANE_REPL  = 4;
     localparam int unsigned BAND_LANES = LANES / LANE_REPL;   // 8
 
+    // JALR base, first half: FOUR BAND PARTIALS off the dispatch face, one
+    // per eight-lane band — the masked OR of that band's ACTIVE lanes' rs1
+    // words. EX1 finishes the reduce over the registered partials. The split
+    // is exact because OR is associative and an all-inactive band's partial
+    // is '0, which ORs harmlessly; the whole masked OR is sound because
+    // §4.8.3 makes a JALR whose active lanes disagree a fatal
+    // issue-registered panic (cause 0x4), so the active lanes provably carry
+    // ONE value and OR-ing equal values yields that value. On a
+    // contract-violating warp the base is UNDEFINED — the machine has
+    // already panicked and the redirect is moot.
+    logic [LANE_REPL-1:0][31:0] jbp;
+
+    always_comb begin
+        jbp = '0;
+        for (int unsigned b = 0; b < LANE_REPL; b++) begin
+            for (int unsigned i = 0; i < BAND_LANES; i++) begin
+                if (dp_bundle_q.active_mask[b*BAND_LANES + i]) begin
+                    jbp[b] = jbp[b]
+                           | dp_rs1_q[(b*BAND_LANES + i)*WORD_W +: WORD_W];
+                end
+            end
+        end
+    end
+
     logic                                    e0_valid_q;
     logic [WARP_W-1:0]                       e0_warp_q;
     logic [DEST_W-1:0]                       e0_rd_q;
@@ -289,6 +317,12 @@ module alu_unit (
     (* dont_merge *) logic [LANE_REPL-1:0][3:0]  e0_fn_x_q;
     (* dont_merge *) logic [LANE_REPL-1:0][2:0]  e0_cond_x_q;
     (* dont_merge *) logic [LANE_REPL-1:0]       e0_jmp_x_q;
+
+    // The four JALR base partials. Deliberately NOT dont_merge and NOT named
+    // with the _x_ infix: unlike the banded control copies above, these four
+    // hold DIFFERENT values (masked ORs of disjoint lane groups), so they
+    // share no D-input and there is nothing for the fitter to merge.
+    logic [LANE_REPL-1:0][31:0]              e0_jbp_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -315,6 +349,7 @@ module alu_unit (
             e0_join_q   <= is_join;
             e0_pred_q   <= pred_taken;
             e0_immne4_q <= imm_ne_4;
+            e0_jbp_q    <= jbp;
             for (int b = 0; b < int'(LANE_REPL); b++) begin
                 e0_imm_x_q[b]  <= dp_bundle_q.imm;
                 e0_pci_x_q[b]  <= pci;
@@ -331,21 +366,12 @@ module alu_unit (
     // control flops beside band-local operand slices)
     // =========================================================================
 
-    // JALR base: the OR of every ACTIVE lane's rs1 word — a flat masked
-    // AND-OR tree. Sound because §4.8.3 makes a JALR whose active lanes
-    // disagree a fatal issue-registered panic (cause 0x4): active lanes
-    // provably carry ONE value, and OR-ing equal values yields that value.
-    // On a contract-violating warp the base is UNDEFINED here — the machine
-    // has already panicked and the redirect is moot.
+    // JALR base, second half: a 4-way OR of the REGISTERED band partials the
+    // EX0 rank landed (see there for the associativity/empty-band/§4.8.3
+    // soundness argument). What stands here is four registered words, not a
+    // 32-source gather across the datapath.
     logic [31:0] jalr_base;
-    always_comb begin
-        jalr_base = '0;
-        for (int i = 0; i < LANES; i++) begin
-            if (e0_mask_q[i]) begin
-                jalr_base = jalr_base | e0_rs1_q[i*WORD_W +: WORD_W];
-            end
-        end
-    end
+    assign jalr_base = e0_jbp_q[0] | e0_jbp_q[1] | e0_jbp_q[2] | e0_jbp_q[3];
 
     logic [31:0] jalr_t;
     assign jalr_t = (jalr_base + e0_imm_x_q[0]) & 32'hFFFF_FFFE;  // §2.1 JALR bit-0 mask
