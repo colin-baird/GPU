@@ -272,18 +272,18 @@ if(BUILD_TESTS AND VERILATOR_BIN)
                  VERILATOR_ARGS -Wall)
         add_test(NAME rtl_tb_prim_mult8_s_p2 COMMAND tb_rtl_prim_mult8_s_p2)
 
-        # prim_mult33_s_p2: corner + randomized pipelined sweep + en-gating
+        # prim_mult33_s_p3: corner + randomized pipelined sweep + en-gating
         # freeze (wrapper artifact 1 vs artifact 4).
-        add_executable(tb_rtl_prim_mult33_s_p2
-                       tb/prim_mult33_s_p2/tb_prim_mult33_s_p2.cpp)
-        target_link_libraries(tb_rtl_prim_mult33_s_p2 PRIVATE catch_main)
-        verilate(tb_rtl_prim_mult33_s_p2
-                 SOURCES prim/prim_mult33_s_p2.sv
-                 TOP_MODULE prim_mult33_s_p2
-                 PREFIX Vprim_mult33_s_p2
+        add_executable(tb_rtl_prim_mult33_s_p3
+                       tb/prim_mult33_s_p3/tb_prim_mult33_s_p3.cpp)
+        target_link_libraries(tb_rtl_prim_mult33_s_p3 PRIVATE catch_main)
+        verilate(tb_rtl_prim_mult33_s_p3
+                 SOURCES prim/prim_mult33_s_p3.sv
+                 TOP_MODULE prim_mult33_s_p3
+                 PREFIX Vprim_mult33_s_p3
                  VERILATOR_ARGS -Wall)
-        add_test(NAME rtl_tb_prim_mult33_s_p2
-                 COMMAND tb_rtl_prim_mult33_s_p2)
+        add_test(NAME rtl_tb_prim_mult33_s_p3
+                 COMMAND tb_rtl_prim_mult33_s_p3)
 
         # prim_ram_sdp: model-vs-documented-M10K-semantics TB, built four
         # ways -- both OUTPUT_REG variants (the read-latency table is a
@@ -2205,12 +2205,12 @@ if(BUILD_TESTS)
 endif()
 
 
-# --- Multiply unit (spec 4.5/4.6/4.7): prim_mult33_s_p2 + multiply_unit ------
+# --- Multiply unit (spec 4.5/4.6/4.7): prim_mult33_s_p3 + multiply_unit ------
 # Registered as one self-contained appended block (L0 gate + the smoke TB in
 # both X modes), the spine's convention.
 if(BUILD_TESTS)
-    add_rtl_unit(NAME prim_mult33_s_p2 TOP prim_mult33_s_p2
-                 FLIST prim_mult33_s_p2.f)
+    add_rtl_unit(NAME prim_mult33_s_p3 TOP prim_mult33_s_p3
+                 FLIST prim_mult33_s_p3.f)
     add_rtl_unit(NAME multiply_unit TOP multiply_unit FLIST multiply_unit.f)
 endif()
 

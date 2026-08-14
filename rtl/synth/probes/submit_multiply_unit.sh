@@ -25,7 +25,7 @@ probe_refuse_if_locked "${JOB}"
 
 ssh quartus-vm "mkdir -p builds/${JOB}"
 rsync -a "${RTL_DIR}/core/dispatch_pkg.sv" \
-         "${RTL_DIR}/prim/prim_mult33_s_p2.sv" \
+         "${RTL_DIR}/prim/prim_mult33_s_p3.sv" \
          "${RTL_DIR}/core/multiply_unit.sv" \
          "${RTL_DIR}/synth/probes/multiply_unit/synth_probe_multiply_unit.sv" \
          "${RTL_DIR}/synth/probes/multiply_unit/setup.tcl" \

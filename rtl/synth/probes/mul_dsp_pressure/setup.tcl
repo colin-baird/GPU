@@ -17,7 +17,7 @@ set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
 set_global_assignment -name SYSTEMVERILOG_FILE dispatch_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE tensor_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_mult8_s_p2.sv
-set_global_assignment -name SYSTEMVERILOG_FILE prim_mult33_s_p2.sv
+set_global_assignment -name SYSTEMVERILOG_FILE prim_mult33_s_p3.sv
 set_global_assignment -name SYSTEMVERILOG_FILE pipe_delay.sv
 set_global_assignment -name SYSTEMVERILOG_FILE tensor_pe.sv
 set_global_assignment -name SYSTEMVERILOG_FILE tensor_array.sv

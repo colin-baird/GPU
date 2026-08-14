@@ -1,13 +1,15 @@
 // Smoke TB for multiply_unit, the NUM_LANES-lane (default 4) scalar
 // multiply unit + local dispatch controller (spec §4.5/§4.6) and §4.7
-// FIXED_MUL writeback client. The unit's schedule (spec §4.7: GPRF offset
-// STAGES + 2 + GROUPS - 1 = 12): the dispatch face cycle feeds lane-group
-// 0, groups 1..7 drain from the capture rank on the following cycles, and
-// the fx face presents the completed warp exactly 10 cycles after the face
+// FIXED_MUL writeback client. The unit's schedule (its header ledger D1,
+// user-authorized: the offset form STAGES + 2 + GROUPS - 1 at the shipped
+// 4-stage wrapper = 13): the dispatch face cycle feeds lane-group 0,
+// groups 1..7 drain from the capture rank on the following cycles, and
+// the fx face presents the completed warp exactly 11 cycles after the face
 // cycle, for exactly one non-stalled cycle. The reference is hand-derived
-// from the spec alone: RV32M product semantics (§2.1), the §4.5 MULTIPLY
-// op encoding, the §4.6 group-drain occupancy, and the §4.7
-// buffer/freeze/x0 rules — never the DUT and never the simulator.
+// from the spec + the registered ledger entry: RV32M product semantics
+// (§2.1), the §4.5 MULTIPLY op encoding, the §4.6 group-drain occupancy,
+// and the §4.7 buffer/freeze/x0 rules — never the DUT and never the
+// simulator.
 //
 // Hazards guarded as counterfactuals: a drain that re-read the dispatch
 // face after the face cycle would compute a later op's lanes 4..31; a
@@ -35,11 +37,11 @@ using dispatch_tb::Rng;
 using dispatch_tb::Unit;
 
 constexpr int kLanes = dispatch_tb::kLanes;
-// spec §4.6/§4.7 at the default 4-lane / 3-stage shape: the fx face
-// presents DURING face+10 (issue->arbiter offset 12). In tick terms: a
-// value standing during cycle X is readable after the posedge ending X-1,
-// so fx_valid_q is readable after the face tick plus this many more ticks.
-constexpr int kFaceToPresent = 9;
+// The shipped 4-lane / 4-stage shape (ledger D1): the fx face presents
+// DURING face+11 (issue->arbiter offset 13). In tick terms: a value
+// standing during cycle X is readable after the posedge ending X-1, so
+// fx_valid_q is readable after the face tick plus this many more ticks.
+constexpr int kFaceToPresent = 10;
 
 // §4.5 MULTIPLY op encoding: op[1:0] = variant (RV32M funct3[1:0]).
 enum Variant : uint32_t { kMul = 0, kMulh = 1, kMulhsu = 2, kMulhu = 3 };
@@ -327,7 +329,9 @@ TEST_CASE("MultiplyUnit: back-to-back ops at the §4.3 spacing overlap "
     tick(dut);  // face B (A's face + 8, the §4.3 spacing)
     idle_dp(dut);
     REQUIRE(dut.fx_valid_q == 0);
-    tick(dut);  // A presents during face A + 10
+    tick(dut);
+    REQUIRE(dut.fx_valid_q == 0);
+    tick(dut);  // A presents during face A + 11 (ledger D1)
     REQUIRE(dut.fx_valid_q == 1);
     REQUIRE(dut.fx_warp_q == opA.warp);
     REQUIRE(dut.fx_dest_q == opA.rd);
@@ -343,7 +347,7 @@ TEST_CASE("MultiplyUnit: back-to-back ops at the §4.3 spacing overlap "
         INFO("gap cycle " << c);
         REQUIRE(dut.fx_valid_q == 0);
     }
-    tick(dut);  // B presents during face B + 10
+    tick(dut);  // B presents during face B + 11 (ledger D1)
     REQUIRE(dut.fx_valid_q == 1);
     REQUIRE(dut.fx_warp_q == opB.warp);
     REQUIRE(dut.fx_dest_q == opB.rd);

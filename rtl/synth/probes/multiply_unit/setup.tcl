@@ -1,5 +1,5 @@
 # Quartus project setup for the multiply-unit fit probe (P36 —
-# `multiply_unit` at the spec 4.5/4.6 shape: 4 prim_mult33_s_p2 lanes, the
+# `multiply_unit` at the spec 4.5/4.6 shape: 4 prim_mult33_s_p3 lanes, the
 # group-drain front end, the sec 4.7 FIXED_MUL buffer).
 # Usage (on the worker, inside the job dir): quartus_sh -t setup.tcl
 # Sources are rsync'd flat; the file set is hand-synced to
@@ -14,7 +14,7 @@ set_global_assignment -name TOP_LEVEL_ENTITY synth_probe_multiply_unit
 # Standard effort: leaf-unit basis (P17-P26 comparability).
 set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
 set_global_assignment -name SYSTEMVERILOG_FILE dispatch_pkg.sv
-set_global_assignment -name SYSTEMVERILOG_FILE prim_mult33_s_p2.sv
+set_global_assignment -name SYSTEMVERILOG_FILE prim_mult33_s_p3.sv
 set_global_assignment -name SYSTEMVERILOG_FILE multiply_unit.sv
 set_global_assignment -name SYSTEMVERILOG_FILE synth_probe_multiply_unit.sv
 set_global_assignment -name SDC_FILE clocks.sdc

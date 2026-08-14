@@ -1,6 +1,6 @@
 // synth_probe_mul_dsp_pressure — the composed DSP-pressure fit probe: the
 // shipped tensor_array (256 prim_mult8_s_p2 lanes, fit-alone at 112/112
-// variable-precision DSP blocks) and the multiply_unit (4 prim_mult33_s_p2
+// variable-precision DSP blocks) and the multiply_unit (4 prim_mult33_s_p3
 // lanes) side by side on one device.
 //
 // WHAT THIS PROBE EXISTS TO ANSWER — the budget's standing headroom

@@ -7,7 +7,7 @@
 // drain cursor plus the single-entry result buffer. Sim mirror:
 // timing/multiply_unit.cpp (MultiplyUnit).
 //
-// STRUCTURE — GROUP DRAIN + THREE PIPELINE STAGES (iteration latency
+// STRUCTURE — GROUP DRAIN + FOUR PIPELINE STAGES (iteration latency
 // GROUPS: the scheduler's §4.3 unit-busy countdown spaces MULTIPLY issues
 // GROUPS cycles apart; there is no accept backpressure and accept is
 // unconditional — an unspaced accept, impossible from the integrated
@@ -19,23 +19,36 @@
 //     is extended into bit 32 per the op variant (§4.5 encoding: MUL/MULH
 //     signed, MULHSU rs1 signed x rs2 unsigned, MULHU unsigned) — one
 //     signed 33x33 multiply serves all four products.
-//   MULT — the two prim_mult33_s_p2 register stages (operand + product,
-//     intended for the DSP input/output register banks).
+//   MULT — the three prim_mult33_s_p3 register stages (operand registers
+//     into the DSP input banks, partial-product registers into the DSP
+//     pipeline banks, and the fabric combined-product register that gives
+//     the 3-block partial combine its own cycle — the P36 round-1
+//     violator family).
 //   COLLECT — the group's high-or-low product words land in the group's
 //     slice of the §4.7 result rank; the last group's landing marks the
 //     buffer valid and latches the warp/dest/mask sideband beside it.
 //
-// SCHEDULE (spec §4.7: GPRF offset = STAGES + 2 + (GROUPS - 1) = 12 at the
-// default 3-stage/4-lane shape). Issue at N → the dispatch face stands
-// during N+2 (opcol's dp_* rank plus gprf_file's read-data registers) =
-// the FEED cycle for group 0 → group g feeds during N+2+g → its products
-// land in the result rank at the end of N+4+g → the last group (g =
-// GROUPS-1) lands at the end of N+2+(GROUPS-1)+2 and fx_* presents during
-// N+STAGES+2+(GROUPS-1) = N+12, where the arbiter consumes it. The three
-// stages are the wrapper's operand and product registers plus the result
-// rank — the schedule is the sim's accept-to-completion occupancy
-// (pipeline_stages + drain_groups - 1 = 10 cycles after the face) exactly;
-// no divergence-ledger entry is open on this unit.
+// SCHEDULE (§4.7 offset form: STAGES + 2 + (GROUPS - 1) = 13 at the
+// 4-stage/4-lane shape this unit ships). Issue at N → the dispatch face
+// stands during N+2 (opcol's dp_* rank plus gprf_file's read-data
+// registers) = the FEED cycle for group 0 → group g feeds during N+2+g →
+// its products land in the result rank at the end of N+5+g → the last
+// group (g = GROUPS-1) lands at the end of N+2+(GROUPS-1)+3 and fx_*
+// presents during N+STAGES+2+(GROUPS-1) = N+13, where the arbiter
+// consumes it. The four stages are the wrapper's three registers plus the
+// result rank.
+//
+// DIVERGENCE LEDGER (the standing small-divergence policy: registered
+// here, sim + spec realign once at convergence).
+//   D1 (USER-AUTHORIZED 2026-08-14, sim realignment OWED) — the fabric
+//       combined-product stage: multiply_pipeline_stages 3 → 4, §4.7
+//       issue→arbiter offset 12 → 13. The sim MultiplyUnit and spec §4.6
+//       still carry the 3-stage/offset-12 default; the P36 round-1 fit
+//       measured the 2-register wrapper red at −1.361 with the 3-block
+//       partial combine in the collect cycle, and the user authorized the
+//       stage with the realignment deferred. Group-drain cadence and the
+//       §4.3 iteration spacing (GROUPS) are unchanged — only the
+//       completion offset moves.
 //
 // SELF-SELECT (§4.5 pull model). The unit acts iff dp_valid_q and
 // dp_bundle_q.unit == dispatch_pkg::UNIT_MULTIPLY. No accept backpressure.
@@ -54,8 +67,8 @@
 // port cycle.
 //
 // PANIC-DRAIN QUERY (§4.5, timing row 3): dr_act_q || s1_v_q || s2_v_q ||
-// fx_valid_q is the unit's occupancy — an op in its FEED face cycle is
-// still opcol's dp_valid_q. No dedicated busy port.
+// s3_v_q || fx_valid_q is the unit's occupancy — an op in its FEED face
+// cycle is still opcol's dp_valid_q. No dedicated busy port.
 //
 // GEOMETRY. NUM_LANES must divide LANES with GROUPS = LANES/NUM_LANES >= 2
 // (the warp-wide NUM_LANES = 32 shape is deliberately out of scope — the
@@ -234,7 +247,7 @@ module multiply_unit #(
         assign b_ext = {feed_b_sgn && b_w[WORD_W-1], b_w};
 
         logic signed [65:0] p_ext;
-        prim_mult33_s_p2 u_mult (
+        prim_mult33_s_p3 u_mult (
             .clk (clk),
             .en  (!wb_stall),
             .a   (a_ext),
@@ -245,27 +258,33 @@ module multiply_unit #(
     end
     endgenerate
 
-    // Shadow of the wrapper's two register stages: which group (if any) sits
-    // at each stage, and the op controls its landing needs.
+    // Shadow of the wrapper's three register stages: which group (if any)
+    // sits at each stage, and the op controls its landing needs.
     logic              s1_v_q;
     logic              s2_v_q;
+    logic              s3_v_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             s1_v_q <= 1'b0;
             s2_v_q <= 1'b0;
+            s3_v_q <= 1'b0;
         end else if (!wb_stall) begin
             s1_v_q <= feed_v;
             s2_v_q <= s1_v_q;
+            s3_v_q <= s2_v_q;
         end
     end
 
-    // no-reset: qualified by s1_v_q/s2_v_q (reset) at every consumer.
+    // no-reset: qualified by s1_v_q/s2_v_q/s3_v_q (reset) at every consumer.
     logic              s1_last_q;
     logic              s2_last_q;
+    logic              s3_last_q;
     logic              s1_high_q;
     logic              s2_high_q;
+    logic              s3_high_q;
     logic [GROUPS-1:0] s1_grp_oh_q;
     logic [GROUPS-1:0] s2_grp_oh_q;
+    logic [GROUPS-1:0] s3_grp_oh_q;
     always_ff @(posedge clk) begin
         if (!wb_stall) begin
             s1_last_q   <= feed_last;
@@ -274,16 +293,20 @@ module multiply_unit #(
             s2_last_q   <= s1_last_q;
             s2_high_q   <= s1_high_q;
             s2_grp_oh_q <= s1_grp_oh_q;
+            s3_last_q   <= s2_last_q;
+            s3_high_q   <= s2_high_q;
+            s3_grp_oh_q <= s2_grp_oh_q;
         end
     end
 
     // Completing-op sideband, delayed beside the last group so it arrives
     // with the last products. The last group always feeds from the cap rank
     // (GROUPS >= 2), and the cap rank may be overwritten by the next accept
-    // one cycle after the last feed — this two-rank delay is what keeps the
-    // completing warp's sideband alive to the landing.
+    // one cycle after the last feed — this three-rank delay is what keeps
+    // the completing warp's sideband alive to the landing.
     // no-reset: cs1 is qualified by s1_v_q && s1_last_q, cs2 by
-    // s2_v_q && s2_last_q (both reset-qualified shadows).
+    // s2_v_q && s2_last_q, cs3 by s3_v_q && s3_last_q (all reset-qualified
+    // shadows).
     logic [WARP_W-1:0] cs1_warp_q;
     logic [DEST_W-1:0] cs1_dest_q;
     logic [LANES-1:0]  cs1_mask_q;
@@ -292,6 +315,10 @@ module multiply_unit #(
     logic [DEST_W-1:0] cs2_dest_q;
     logic [LANES-1:0]  cs2_mask_q;
     logic              cs2_wb_q;
+    logic [WARP_W-1:0] cs3_warp_q;
+    logic [DEST_W-1:0] cs3_dest_q;
+    logic [LANES-1:0]  cs3_mask_q;
+    logic              cs3_wb_q;
     always_ff @(posedge clk) begin
         if (!wb_stall) begin
             if (feed_v && feed_last) begin
@@ -306,6 +333,12 @@ module multiply_unit #(
                 cs2_mask_q <= cs1_mask_q;
                 cs2_wb_q   <= cs1_wb_q;
             end
+            if (s2_v_q && s2_last_q) begin
+                cs3_warp_q <= cs2_warp_q;
+                cs3_dest_q <= cs2_dest_q;
+                cs3_mask_q <= cs2_mask_q;
+                cs3_wb_q   <= cs2_wb_q;
+            end
         end
     end
 
@@ -318,7 +351,7 @@ module multiply_unit #(
     always_comb begin
         for (int unsigned l = 0; l < NUM_LANES; l++) begin
             col_data[l*WORD_W +: WORD_W] =
-                s2_high_q ? lane_p[l*66 + 32 +: WORD_W]
+                s3_high_q ? lane_p[l*66 + 32 +: WORD_W]
                           : lane_p[l*66 +: WORD_W];
         end
     end
@@ -330,7 +363,7 @@ module multiply_unit #(
             // Valid for exactly one non-stalled cycle (the bitmap-scheduled
             // arbiter take); a stall holds it (§4.7 hold-until-take). An
             // x0-destined op lands its data but never raises valid.
-            fx_valid_q <= s2_v_q && s2_last_q && cs2_wb_q;
+            fx_valid_q <= s3_v_q && s3_last_q && cs3_wb_q;
         end
     end
 
@@ -339,17 +372,17 @@ module multiply_unit #(
     // valid rises.
     always_ff @(posedge clk) begin
         if (!wb_stall) begin
-            if (s2_v_q) begin
+            if (s3_v_q) begin
                 for (int unsigned g = 0; g < GROUPS; g++) begin
-                    if (s2_grp_oh_q[g]) begin
+                    if (s3_grp_oh_q[g]) begin
                         fx_data_q[g*GRP_DATA_W +: GRP_DATA_W] <= col_data;
                     end
                 end
             end
-            if (s2_v_q && s2_last_q) begin
-                fx_warp_q <= cs2_warp_q;
-                fx_dest_q <= cs2_dest_q;
-                fx_mask_q <= cs2_mask_q;
+            if (s3_v_q && s3_last_q) begin
+                fx_warp_q <= cs3_warp_q;
+                fx_dest_q <= cs3_dest_q;
+                fx_mask_q <= cs3_mask_q;
             end
         end
     end

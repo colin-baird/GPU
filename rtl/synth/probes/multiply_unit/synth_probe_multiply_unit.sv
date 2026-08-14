@@ -5,12 +5,12 @@
 //
 // WHAT THIS PROBE EXISTS TO ANSWER. Three things.
 //
-//   1. THE PER-LANE DSP COST OF A 33x33, measured not bracketed: the
-//      budget's Multiply row assumes ~4 DSP 18x18-equivalents per lane; the
-//      expected Cyclone V mapping is the two-block chained 36-bit mode, so
-//      4 lanes should land at 8 variable-precision blocks. Anything above
-//      the "le" bound means the decomposition spilled partial products into
-//      fabric multiplies (a rule-2 concern) — read the RAM/DSP summary.
+//   1. THE PER-LANE DSP COST OF A 33x33, measured not bracketed: round 1
+//      measured 3 variable-precision blocks per lane (mult_ll + one
+//      sum-of-two add_lh_hl + mult_hh — 12 for the 4-lane unit), with the
+//      partial combine in fabric. Anything above the "le" bound means the
+//      decomposition spilled partial products into fabric multiplies (a
+//      rule-2 concern) — read the RAM/DSP summary.
 //
 //   2. THE RESOURCES, as design rules: M10K == 0, MLAB == 0 — the unit is
 //      the two 1,024-bit capture vectors, the 1,065-bit result rank, the
@@ -18,11 +18,12 @@
 //      storage block appearing is behind-the-back inference.
 //
 //   3. THE TIMING, as a gate — worst_setup_slack_ns >= 0 at 150 MHz
-//      (leaf-unit policy, standard effort). Watch classes: the DSP-block
-//      operand-register launch (does the 33x33 close with only the
-//      input/output register banks between operand and product?), and the
-//      drain AND-OR off the 2,048-bit capture rank into the operand
-//      registers.
+//      (leaf-unit policy, standard effort). Round 1's single violator
+//      family (the DSP partial registers -> fabric 3-partial combine +
+//      select -> fx rank) is what the wrapper's third stage exists to
+//      clear; the residual watch classes are the s_q -> select -> fx
+//      routing and the drain AND-OR off the 2,048-bit capture rank into
+//      the operand registers.
 //
 // HARNESS SHAPE — the standing probe rules (the P35 idiom): shift-chain
 // stimulus, a dont_merge input re-rank (parallel, freely placeable
