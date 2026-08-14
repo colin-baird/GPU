@@ -223,6 +223,9 @@ module divide_unit (
 
     // Cross-lane collections (assigned lane-wise inside the generate).
     logic [LANES-1:0]     face_lane_done;   // lane done, computed AT the face
+    logic [LANES-1:0]     lane_done_q_vec;  // ...and its per-lane REGISTER —
+                                            // the INIT-cycle k = 1 reduce
+                                            // runs off these flags
     logic [LANES-1:0]     iter_done_nxt;    // lane done NEXT cycle (pre-shift
                                             // predicate) — the banded
                                             // completion predictor's input
@@ -378,11 +381,14 @@ module divide_unit (
         // for a held (already-empty) cursor too, so no active qualifier is
         // needed. Feeds the banded completion predictor, never a comb reduce.
         assign iter_done_nxt[gl]   = !(|cursor_q[WORD_W-2:2]);
-        // ...and at the INIT edge, the prediction off the cursor being
-        // loaded (empty for a done lane). The loaded cursor is UNSHIFTED at
-        // the first iterate, so the predicate is at-or-below bit 0 — one
-        // position tighter than the iterate-edge form above.
-        assign init_done_nxt[gl]   = f_done_q || !(|init_cursor[WORD_W-2:1]);
+        // ...and at the INIT edge, the prediction off the REGISTERS
+        // directly (never through the cursor cone): the loaded cursor is
+        // UNSHIFTED at the first iterate, so the lane finishes there iff the
+        // cursor loads at-or-below bit 0 — i.e. msb <= 1, i.e. the magnitude
+        // is below 4.
+        assign init_done_nxt[gl]   = f_done_q
+                                  || (!a31_q && (a_mag_q[WORD_W-2:2] == '0));
+        assign lane_done_q_vec[gl] = f_done_q;
 
         always_ff @(posedge clk) begin
             if (!wb_stall) begin
@@ -451,24 +457,22 @@ module divide_unit (
     end
 
     // Completion, predicted ONE CYCLE AHEAD in banded partials so the
-    // 32-lane reduce never fans into busy_q/fx_v_q combinationally (the P38
-    // round-4 violator family — the ALU's band-partial pattern): each band
+    // 32-lane cursor reduce never fans into busy_q/fx_v_q combinationally
+    // (a P38 violator family — the ALU's band-partial pattern): each band
     // registers the AND of its lanes' next-cycle done predicates (at the
-    // INIT edge off the loading cursors, each iterate edge off the pre-shift
-    // cursors), and `complete` is a flat AND of the four band flops. The k=1
-    // arm reduces the face-registered done flags the same banded way at the
-    // FACE edge, so the INIT-cycle completion is band flops too.
+    // INIT edge directly off the magnitude registers, each iterate edge off
+    // the pre-shift cursors), and the iterate arm of `complete` is a flat
+    // AND of the four band flops. The k = 1 arm reduces the per-lane
+    // face-registered done flags — a register-launched 32-AND, which never
+    // needs banding.
     localparam int unsigned DONE_BANDS  = 4;
     localparam int unsigned BAND_LANES  = LANES / DONE_BANDS;
     logic [DONE_BANDS-1:0] done_nxt_b_q;
-    logic [DONE_BANDS-1:0] fdone_b_q;
     genvar gb;
     generate
     for (gb = 0; gb < DONE_BANDS; gb++) begin : g_done_band
         always_ff @(posedge clk) begin
             if (!wb_stall) begin
-                fdone_b_q[gb] <=
-                    &face_lane_done[gb*BAND_LANES +: BAND_LANES];
                 done_nxt_b_q[gb] <= init_v_q
                     ? (&init_done_nxt[gb*BAND_LANES +: BAND_LANES])
                     : (&iter_done_nxt[gb*BAND_LANES +: BAND_LANES]);
@@ -478,7 +482,7 @@ module divide_unit (
     endgenerate
 
     logic complete;
-    assign complete = init_v_q ? (&fdone_b_q)
+    assign complete = init_v_q ? (&lane_done_q_vec)
                                : (busy_q && (&done_nxt_b_q));
 
     always_ff @(posedge clk) begin
