@@ -92,6 +92,54 @@ package dispatch_pkg;
     // condition (3) + prediction (1) + control-op class (2) = 10.
     localparam int OP_W = 10;
 
+    // ---- ALU unit-local op encoding (spec §4.5) ----------------------------
+    // The UNIT_ALU routing set: ALU_R/ALU_I, LUI, AUIPC, conditional
+    // branches, JAL/JALR, SETRPC, JOIN, CPSHAPE, TMEMRD. Field map:
+    //   op[9:8]  class (alu_cls_e below)
+    //   op[7]    static prediction, predicted_taken (§4.2): branches decode
+    //            imm < 0; JAL decodes 1; JALR decodes 0. The predicted
+    //            TARGET is always pc + imm, so this one bit reconstructs the
+    //            full §4.2 prediction at resolve.
+    //   op[6:4]  BRANCH: condition, RV32I funct3 encoding (BEQ 000, BNE 001,
+    //            BLT 100, BGE 101, BLTU 110, BGEU 111).
+    //            ARITH:  op[4] = second source is imm (I-type; shamt rides
+    //            imm[4:0] for shift-immediates). JUMP: op[4] = is JALR.
+    //            SPECIAL: op[4] = is JOIN (0 = TMEMRD).
+    //   op[3:0]  ARITH function (alu_fn codes below; other classes ignore it)
+    typedef enum logic [1:0] {
+        ALU_CLS_ARITH   = 2'd0,  // incl. LUI/AUIPC; SETRPC/CPSHAPE as ADD,
+                                 // has_rd = 0 (slot occupancy only, §4.6)
+        ALU_CLS_BRANCH  = 2'd1,
+        ALU_CLS_JUMP    = 2'd2,  // JAL/JALR: link pc+4 to rd
+        ALU_CLS_SPECIAL = 2'd3   // TMEMRD (row -> GPRF) / JOIN (§2.6)
+    } alu_cls_e;
+
+    // ARITH function codes 0-9 mirror the sim's AluOp enum by value
+    // (gpu_sim/types.h); 10/11 extend it with the two U-type producers.
+    localparam logic [3:0] ALU_FN_ADD   = 4'd0;
+    localparam logic [3:0] ALU_FN_SUB   = 4'd1;
+    localparam logic [3:0] ALU_FN_XOR   = 4'd2;
+    localparam logic [3:0] ALU_FN_OR    = 4'd3;
+    localparam logic [3:0] ALU_FN_AND   = 4'd4;
+    localparam logic [3:0] ALU_FN_SLL   = 4'd5;
+    localparam logic [3:0] ALU_FN_SRL   = 4'd6;
+    localparam logic [3:0] ALU_FN_SRA   = 4'd7;
+    localparam logic [3:0] ALU_FN_SLT   = 4'd8;
+    localparam logic [3:0] ALU_FN_SLTU  = 4'd9;
+    localparam logic [3:0] ALU_FN_LUI   = 4'd10;  // result = imm
+    localparam logic [3:0] ALU_FN_AUIPC = 4'd11;  // result = pc + imm
+
+    // JOIN outcome face (§2.6; the reconvergence-stack unit's resolve
+    // answer — PROVISIONAL TB-driven until that unit lands).
+    typedef enum logic [1:0] {
+        JN_SWITCH = 2'd0,   // redirect to the parked group's other_pc
+        JN_MERGE  = 2'd1,   // reconverged; N-entry drain holds N-1 cycles
+        JN_NOP    = 2'd2    // top-of-stack rpc mismatch: fall through
+    } alu_join_e;
+    // Drain-count width: <= 31 same-rpc entries can merge at one JOIN (§2.6's
+    // parked-lane disjointness bound at the default depth 32).
+    localparam int JOIN_N_W = 5;
+
     // ---- the decoded dispatch bundle (spec §4.4/§4.5) ----------------------
     typedef struct packed {
         logic [WARP_W-1:0] warp;

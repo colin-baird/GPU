@@ -81,7 +81,8 @@ source sets.
 | `copy_mem_smem_cluster.f` | `copy_mem_smem_cluster` | the union of `copy_engine.f`, `lsu_cluster.f` and `smem_unit.f`, deduped; carries **both** packages, on the same argument `copy_engine.f` and `tensor_smem_cluster.f` make |
 | `gprf_file.f` / `opcol.f` / `wb_arbiter.f` | the spine leaves | `dispatch_pkg` first in each; `gprf_file.f` adds `prim_ram_sdp` (the 64 bank replicas); the other two are package + unit only (pure logic) |
 | `opcol_wb_cluster.f` | `opcol_wb_cluster` | the union of the three spine leaves' lists, deduped, plus the node |
-| `synth_probe_*.f` (28) | the probe tops | the design's list verbatim plus the probe top appended. `synth_probe_gprf_opcol.f` is the one that merges two designs' lists by WIRING (the P24-style pair: `opcol` drives `gprf_file`'s read ports inside the probe top); `synth_probe_l1_mshr.f` merges two lists that share no wire (`l1_mshr` and `l1_pin_file` -- see its probe row) |
+| `alu_unit.f` | `alu_unit` | `dispatch_pkg` + the unit — pure logic, no prim, no common (the round-1 `prio_lowest_oh` JALR select was deleted for the masked-OR base at round 2) |
+| `synth_probe_*.f` (29) | the probe tops | the design's list verbatim plus the probe top appended. `synth_probe_gprf_opcol.f` is the one that merges two designs' lists by WIRING (the P24-style pair: `opcol` drives `gprf_file`'s read ports inside the probe top); `synth_probe_l1_mshr.f` merges two lists that share no wire (`l1_mshr` and `l1_pin_file` -- see its probe row) |
 
 ### CMake integration
 
@@ -3084,9 +3085,13 @@ vectors travel beside it on the GPRF's read-data ports, never inside it), the `e
 (mirrors the sim's `ExecUnit` enum by value), the GPRF geometry ({warp, reg} bank addressing,
 `GPRF_DEPTH` 256, `OPERAND_W` 1024), and the arbiter's fixed-client indices. The `op` field is the
 unit-local operation select, width-capped now (`OP_W` 10) with per-unit encodings fixed at each
-unit's bring-up. TMMA's rd-field-as-source is a DECODE-side field mux: `rs2` already carries the
-rd-field register, so the operand collector has no TMMA special case. Geometry constants restate
-smem_pkg/tensor_pkg copies (package-forest rule).
+unit's bring-up — the **ALU encoding is FIXED** (spec §4.5: `op[9:8]` class arith/branch/jump/special,
+`op[7]` the 1-bit static prediction whose target is always pc+imm, `op[6:4]` condition-or-selects,
+`op[3:0]` the arith fn matching the sim's `AluOp` by value + LUI/AUIPC), along with the `alu_cls_e`
+/ `alu_join_e` enums and `JOIN_N_W` (5 — the §2.6 31-live-entry bound). TMMA's rd-field-as-source
+is a DECODE-side field mux: `rs2` already carries the rd-field register, so the operand collector
+has no TMMA special case. Geometry constants restate smem_pkg/tensor_pkg copies
+(package-forest rule).
 
 ### `core/gprf_file.sv`
 
@@ -3158,6 +3163,46 @@ Spine-only composition (campaign decision D2): every client face and the issue f
 the TB; the two pin-for-pin real producers (`lsu_gather_file`, `smem_unit`) compose at integration
 as wiring.
 
+### `core/alu_unit.sv`
+
+The **ALU and its local dispatch controller** (spec §4.5/§4.6): the **three-stage, fully
+pipelined** 32-lane integer unit, the branch-resolver home (§4.2/§2.6), and the §4.7 `FIXED_ALU`
+writeback client — one module, since the warp-wide ALU's "drain 32 threads" is a single pass down
+the pipeline and the controller reduces to the §4.5 self-select plus the single-entry result
+buffer. **EX0** (the dispatch-face cycle, N+2): face decode, the pc+4/pc+imm scalars, and the
+BROADCAST RANK — the operands plus four `dont_merge`-banded register copies of the narrow
+controls (imm/fn/cond/selects and the two scalar adders' results, the copy_engine LOAD_REPL idiom
+promoted to a stage; P35 rounds 3–6 measured the control/imm fan-out into 1,024 bits of datapath
+at ~9.5 ns from ANY launch topology, so it owns a cycle). **EX1** (N+3): the per-lane RV32I
+datapath and branch compares off BAND-LOCAL e0 flops, plus the masked-OR JALR base over the
+active lanes (sound by §4.8.3's agreement-or-panic; UNDEFINED on a violating warp, which faulted
+at issue) and its +imm target, into the `e1_*` rank. **EX2** (N+4): the taken-mask reduce, the
+§4.2 PC-compare flush (never a direction compare; branch/JAL compares reduce to direction ^
+prediction qualified by `imm != 4`, so only JALR carries runtime equalities — evaluated here off
+three registered words), the §2.6 divergent forced-fall-through, the JOIN outcomes, and the
+redirect/shadow-clear/push side effects; the fx rank captures at end of N+4 and presents at N+5 —
+**the §4.7 offset 5, the unit's divergence-ledger entry D1** (user decisions 2026-08-13, rounds 3
+and 7; spec §4.7's offset-3 row and the sim `ALUUnit` realign at convergence; redirect at EX2 =
+execute+2, branch shadow +2 with it). Iteration latency 0 — 1 op/cycle, three in flight. Side
+effects dedup on the arbiter's `was_stalled_q` (row 17); `wb_stall` gates all three ranks and the
+JOIN drain's advance (the drain ARM is deliberately not stall-gated — the sim's
+unconditionally-committed Reg). An N≥2 `JOIN_MERGE` defers its shadow clear N−1 cycles through
+the drain counter; `bs_clear` is a per-warp vector because a drain's final pop can land beside
+another warp's same-cycle resolve. x0/no-rd ops (branches, `SETRPC`, `CPSHAPE`) present nothing
+(§4.7). Sim mirror: `ALUUnit` (`sim/src/timing/alu_unit.{h,cpp}`) — 1-cycle until the D1
+realignment.
+
+| Contract point | Value |
+|---|---|
+| Dispatch face in | `dp_valid_q`/`dp_bundle_q` + `dp_rs1_q`/`dp_rs2_q`, REGISTERED forward (opcol's rank + the GPRF read-data registers); self-select on `unit == UNIT_ALU`, no accept backpressure (§4.3) |
+| JOIN outcome face in | `jn_valid`/`jn_outcome`/`jn_next_pc`/`jn_drain_n` — **PROVISIONAL** (the reconvergence-stack unit does not exist; TB-driven). Input contract: stands during every JOIN's EX2 (resolve) cycle, held through a stall re-presentation |
+| TMEMRD row face | `tm_req`/`tm_req_row` out (COMBINATIONAL during EX0, the RAW row immediate — the TMEMBASE add and §4.3 parity schedule are the tensor front end's at composition), `tm_row` in (row data during EX2 — two full cycles for the producer's read) — **PROVISIONAL** until tensor composition |
+| Redirect out | `rdr_valid`/`rdr_warp`/`rdr_target`, COMBINATIONAL backward during EX2 (ledger D1; §4.2 same-cycle consumer = fetch/decode) — **PROVISIONAL** TB-observed |
+| Shadow clear out | `bs_clear[NUM_WARPS]`, COMBINATIONAL backward per-warp pulses; fires only on correct-prediction resolves (a flushed warp's clear rides the redirect consumer) — **PROVISIONAL** |
+| Divergence push out | `dv_push_*` ({warp, other_pc, other_mask, restore_mask}; the stack unit adds the armed rpc) — **PROVISIONAL** |
+| §4.7 client face out | `fx_*_q`, REGISTERED forward, pin-shaped to `wb_arbiter`'s `FIXED_ALU` slice; hold-until-take under the freeze (no `fx_take` pin — the take is a pure read, the overwrite is the clear) |
+| Freeze in | `wb_stall` COMBINATIONAL backward (gates all three ranks); `was_stalled_q` REGISTERED backward (the once-per-branch dedup); panic-drain occupancy = `e0_valid_q \|\| e1_valid_q \|\| fx_valid_q` (in-EX0 occupancy is opcol's `dp_valid_q`) |
+
 ## `rtl/formal/` -- SVA properties and their binds
 
 Never synthesized. Each unit contributes a **pair**: `<unit>_sva.sv` (the checker module) and
@@ -3220,6 +3265,7 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/opcol/` | `tb_opcol.cpp` | a two-register mirror of the §4.4 stage (rank + read drive): gather/dispatch timing, the §4.7 freeze holding both the sideband rank and the RAM enables, a randomized issue/stall stream |
 | `tb/wb_arbiter/` | `tb_wb_arbiter.cpp` | an independent restatement of the §4.7 lattice + stall over the driven faces: each tier alone, loser-holds re-presentation, stall/`was_stalled_q` timing, the x0 belt-and-braces (a dest-0 winner is granted but drives no GPRF write), randomized legal contention |
 | `tb/opcol_wb_cluster/` | `tb_opcol_wb_cluster.cpp` | the closed-loop composed smoke: a TB-modeled §4.3 bitmap ring + unit pipelines at the §4.7 offsets drive dispatched ops back around through the arbiter and the GPRF, with continuous register-image equality on every dispatch presentation, a freeze-coverage floor, and a final 256-address sweep through the real read path |
+| `tb/alu_unit/` | `tb_alu_unit.cpp` | hand-derived RV32I/§4.2/§2.6/§4.7 references (never the sim), on the three-stage (EX0/EX1/EX2, offset-5) schedule: the R/I fn sweep at 1 op/cycle with two ops in flight, the PC-compare flush rule at EX2 (incl. the imm==4 direction-vs-PC counterfactual), divergent forced-fall-through + push fields, the §4.8.3 agreed-base JALR (stale inactive-lane counterfactual), the TMEMRD EX0-query/EX2-row cadence, all four JOIN outcomes incl. the N−1 drain / collision fallback / stall-stretched drain, x0 suppression, the all-ranks freeze + `was_stalled_q` dedup |
 | `tb/prim_mult8_s/` | `tb_prim_mult8_s.cpp` | exhaustive 65,536-product sweep vs. C++ integer multiply (artifact 1 vs artifact 4) |
 | `tb/prim_mult8_s_p2/` | `tb_prim_mult8_s_p2.cpp` | the same sweep through the 2-stage pipe, plus `en`-gating freeze checks |
 | `tb/prim_ram_sdp/` | `tb_prim_ram_sdp.cpp` | the documented M10K semantics: power-up zeros, the `OUTPUT_REG` latency table, the "`rdata_q` only moves on an accepted read" hold rule. Same-address RDW is **deliberately not tested** -- the contract leaves it undefined |
@@ -3417,6 +3463,7 @@ out, I/O kept to a handful of pins under `VIRTUAL_PIN`.
 | P32 | `synth_probe_gprf_opcol` (the GPRF + operand-collector pair, wired as in `opcol_wb_cluster`; write port harness-driven) -- `rtl-gprf-opcol`, submitted by `submit_gprf_opcol.sh` | `gprf_opcol/expected.json`: **M10K == 64 HARD** (2 replicas x 32 lanes x the P5 1-block shape; below 64 = same-control replica packing, a budget re-pin decision; above = rule-2 inference), mlab == 0, dsp == 0, slack >= 0 at 150 MHz (leaf policy). **ALL GATES PASS at round 4 (2026-08-13): 64/0/0 exact, 1,039 ALM / 3,231 regs, +1.138.** Round 1 caught the Quartus inline-`genvar` frontend gap (now a coding-standard rule); round 2 proved resources exact with the -0.952 red entirely the harness fold's ~272-bit XOR parts; round 3's operand capture rank (fold a register rank standing where a unit's accept register stands) closed at +1.343; round 4 is the composed x0-gate reshape's netlist |
 | P33 | `synth_probe_wb_arbiter` (the §4.7 arbiter standalone; every client data face an independent slice of one 6,144-bit harness chain so the winner mux's sources cannot be collapsed) -- `rtl-wb-arbiter`, submitted by `submit_wb_arbiter.sh` | `wb_arbiter/expected.json`: m10k == 0, mlab == 0, dsp == 0, slack >= 0 at 150 MHz. **ALL GATES PASS at round 3 (2026-08-13): 0/0/0, 3,352 ALM / 7,326 regs, +1.738** -- the six-source x 1,024-b winner mux closed with margin, the pre-sketched banding remedy unused. Round 1's -0.962 was the fold-artifact class, cleared by the output capture rank (round 2, +1.526); round 3 is the per-client x0-nonzero netlist |
 | P34 | `synth_probe_opcol_wb_cluster` (the composed spine: winner mux on the REAL GPRF write port, `wb_stall` at its REAL consumer) -- `rtl-opcol-wb-cluster`, submitted by `submit_opcol_wb_cluster.sh` | `opcol_wb_cluster/expected.json`: **M10K == 64** exact member sum, mlab == 0, dsp == 0, **slack >= 0 at 150 MHz HARD at STANDARD effort** (comparable to P17-P26; the composed-informational posture never claimed). Round 3 (-0.543) was the campaign's one REAL timing round: client dests through the winner mux into a shared `(gw_reg != 0)` compare fanning to all 64 bank write-enable pins; fixed schedule-free by folding the §7 x0 discard into per-client dest-nonzero terms beside the lattice. **Round-4 close and the round-5 uniform-capture-rank re-measure: see the README row for the final numbers** |
+| P35 | `synth_probe_alu_unit` (`alu_unit` standalone at the shipped shape: the bundle on its own 128-b chain, the three 1,024-b data faces — rs1/rs2/tm_row — disjoint slices of one 3,072-b chain, every output into a direct capture rank) -- `rtl-alu-unit`, submitted by `submit_alu_unit.sh` | `alu_unit/expected.json`: **m10k == 0, mlab == 0, dsp == 0** (design rules — adders/compares are carry chains, shifters LUT networks, no multiply exists), fitter Successful, **slack >= 0 at 150 MHz HARD** (leaf-unit policy, standard effort, P17–P26 comparable). Pre-named cones: (a) operand regs → src2 mux → adder/shifter/fn select → result-class mux → fx capture; (b) the branch-resolve cone (expected lead); (c) the JALR base select. If red: schedule-free cuts first; the USER-AUTHORIZED fallback (2026-08-13) is a pipeline rank — §4.7 offset 3 → 4, full pipelining preserved — a registered divergence moving the offset table + scheduler bitmap, sim realignment owed at convergence. **ROUND 1 HARVESTED 2026-08-13 — RESOURCES PASS EXACTLY (0/0/0, 11,531 ALM / 5,357 regs), TIMING FAILS at −7.063**: all 100 worst paths capture at the `bs_clear` slice, 11 levels / 64% IC — cones (c) and (b) IN SERIES: `prio_lowest_oh` → 32:1 base select → the +imm adder → the muxed predicted-vs-actual 32-b equality → flush → clear decode. **ROUND 2 (schedule-free, smoke-proven: masked-OR JALR base over the active lanes — `prio_lowest_oh` deleted, sound by §4.8.3's agreement-or-panic — and the branch/JAL flush compares reduced to direction ^ prediction qualified by `imm != 4`, JALR's two equalities in parallel) HARVESTED 2026-08-13: −4.693** — the target cone cleared; the residual family is the irreducible operand-regs → 32 lane compares → mask reduce → flush → `bs_clear` chain (~10.6 ns, IC-dominated), with the arith-datapath cone bounded only at > −4.49 beneath it. **ROUND 3 (the USER-AUTHORIZED pipeline rank, ledger D1: the EX1/EX2 two-stage split, offset 4, full pipelining preserved) HARVESTED 2026-08-13: −3.52** — the resolve cones cleared; the new lead is the EX1 BROADCAST class (`op[4]`/imm/fn nets fanning to 32 lanes × 32 b of datapath into the `e1_res_q` capture — 6 levels, 66% IC, the P30 LOAD_REPL shape) beside the `e1_jflush_q` chain (masked-OR → adder → equality in series). **ROUND 4 (LANE_REPL=4 `keep`-banded comb copies + JALR equalities moved to EX2): −3.388, flat — the banding traded fan-out for a serial hop. ROUND 5 (input re-rank harness): −3.363 INVALIDATED — the fitter merged the rank back into the chain (shared D-inputs, the P25 `dont_merge` class). ROUND 6 (`dont_merge` on the re-rank): −3.751 with the launches genuinely the rank flops — the broadcast class is REAL, not harness. ROUND 7 (USER DECISION: the EX0 BROADCAST STAGE — a third rank landing the operands + four `dont_merge`-banded register copies of the controls; D1 grows to §4.7 offset 5, full pipelining kept, redirect at N+4, shadow +2): −1.832 — the residual is the EX1 wide-datapath placement class (band regs → b-mux/adder/fn-case → `e1_res_q`, 6 levels / 78% IC), the P18/P14 class. ROUND 8 (REPL=8 + the raised-effort basis) measured WORSE at −1.926 and was REVERTED. GATE CLOSED 2026-08-13 (user decision) at a SIGNED −1.9 ns FLOOR on the round-7 netlist (~117 MHz standalone, standard effort, P17–P26-comparable); the class defers to full-SM floorplanning where 150 MHz re-opens** |
 | P31 | `synth_probe_copy_mem_smem_cluster` (`copy_mem_smem_cluster` = `copy_engine` + `lsu_cluster`(+ its nine members) + `smem_unit` at `ENG_WRITE_CLIENT = 1` -- the whole copy path at the shipped shape, driven from a 4,369-bit registered stimulus shift register because three payload windows must hold distinct bits at once) -- `rtl-copy-cluster`, submitted by `submit_copy_mem_smem_cluster.sh` | `copy_mem_smem_cluster/expected.json`: **M10K == 135 (the HARD GATE)**, **DSP == 0**, fitter Successful; `worst_setup_slack_ns` **INFORMATIONAL** under the composed-cluster posture of P10/P12/P23/P27. The 135 is the sum of separately priced parts: **18** (`copy_engine`, fit-measured at P30 round 1 2026-08-12 -- the line-buffer file width-packs to 14 blocks, not 16) + 85 (`lsu_cluster`, P27) + 32 (`smem_unit`, P14). **THE P30 PREREQUISITE IS DISCHARGED**: all three terms are now fit-measured, so a miss CAN be attributed to a member. DSP == 0 is a gate for three independent reasons here (the AGU's adder bank, the engine's hard 0-DSP rule, the scratchpad's comparators), so a non-zero count names which one leaked. The two cones this probe exists for: **the formatter's record bus into the write network's input rank** (P30 measures it up to the engine's pin; this is the first fit in which it crosses a real module boundary) -- read it against P30's ROUND-2 shape, where the destination arithmetic has moved a cycle earlier into a staging rank and the presentation cone is one 31:1 word select at a registered index; the output-rank remedy this row used to name was refuted by round 1's path shape and is not the fallback and **the record-bus enable cone** (remedy = `fifo_reg`-style `EN_REPL` banding). Inherits P27's raised-effort routability configuration because its design is a strict superset, so its slack is comparable to P27's and not to P17-P26's. **HARVESTED 2026-08-13 (job `rtl-copy-cluster`), ACCEPTED: 135 M10K exact / 0 DSP / 164 MLAB / 29,386 ALM / 36,199 regs, fitter Successful; timing informational −3.687 with the worst family recorded as the pre-registered cone (c) — the two-client read slot's yield fan-out, the §5.3.4 contract itself — an integration-phase item; neither cone (a)/(b) nor any member-internal family appears above it** |
 
 `pe_pack/` (`synth_probe_pe_pack.sv`) is a **bisection** probe rather than an assertion: it reproduces

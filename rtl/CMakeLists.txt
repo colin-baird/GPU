@@ -2152,3 +2152,41 @@ if(BUILD_TESTS)
                  TOP synth_probe_opcol_wb_cluster
                  FLIST synth_probe_opcol_wb_cluster.f)
 endif()
+
+
+# --- ALU + local dispatch controller (spec 4.5/4.6/4.7): alu_unit ------------
+# Registered as one self-contained appended block (L0 gate + the smoke TB in
+# both X modes), the spine's convention.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME alu_unit TOP alu_unit FLIST alu_unit.f)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # SMOKE coverage only (rtl/CLAUDE.md's settle-first rule): the reference
+    # is hand-derived from spec 2.1/2.6/4.2/4.5/4.6/4.7 -- never the DUT and
+    # never the simulator. The full ladder (directed L1 + SVA on the
+    # enumerated contract points, L2 replay from the 4.8 issue/WB capture,
+    # L3 lockstep vs the sim ALUUnit) is owed at settle. Both X modes
+    # (rule 5).
+    rtl_read_filelist(_ALU_UNIT_FILES alu_unit.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_alu tb_rtl_alu_unit_x${xmode})
+        add_executable(${_tb_alu} tb/alu_unit/tb_alu_unit.cpp)
+        target_link_libraries(${_tb_alu} PRIVATE catch_main)
+        target_include_directories(${_tb_alu} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common)
+        verilate(${_tb_alu}
+                 SOURCES ${_ALU_UNIT_FILES}
+                 TOP_MODULE alu_unit
+                 PREFIX Valu_unit
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_alu_unit_x${xmode} COMMAND ${_tb_alu})
+    endforeach()
+endif()
+
+# ALU fit-probe top (P35): L0 lint + parse like every probe top.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME synth_probe_alu_unit TOP synth_probe_alu_unit
+                 FLIST synth_probe_alu_unit.f)
+endif()
