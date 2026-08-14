@@ -67,10 +67,12 @@ DispatchInput make_div_input(MulDivOp op, uint32_t dividend,
 // harness pattern in test_timing_components.cpp (accept, then evaluate/commit
 // pairs with no interposed seed_next()).
 //
-// `expected` is k + 2, NOT k: the k compute iterations free the compute slot,
-// then the finished result traverses the two-cycle completion post pipe (the
+// `expected` is k + 3, NOT k. The compute occupancy is k + 1: the cursor-INIT
+// cycle that loads the iteration cursor between the dispatch face and the
+// first quotient bit, plus the k iterations themselves. When the compute slot
+// frees, the finished result traverses the two-cycle completion post pipe (the
 // FIXUP and PUSH stages, spec §4.6) before the FIFO push is staged. So every
-// caller below passes its hand-derived iteration count plus 2.
+// caller below passes its hand-derived iteration count plus 3 (init + 2 post).
 uint32_t latency_to_result(DivideUnit& div, const DispatchInput& in,
                            uint32_t expected) {
     div.accept(in, /*cycle=*/0);
@@ -91,10 +93,13 @@ uint32_t latency_to_result(DivideUnit& div, const DispatchInput& in,
     return cycle;
 }
 
-// Compute the per-warp iteration count the way the unit does: accept then
-// commit so cycles_remaining_.current() reflects the staged value. Returns a
+// Compute the per-warp COMPUTE OCCUPANCY the way the unit does: accept then
+// commit so cycles_remaining_.current() reflects the staged value. The
+// occupancy is the §4.6 iteration count k plus the cursor-INIT cycle that
+// precedes the iterations (occupancy = iterations + the init cycle = k + 1),
+// so every expectation below is one more than its hand-derived k. Returns a
 // fresh value each call on a fresh unit.
-uint32_t iters_for(MulDivOp op, uint32_t dividend, uint32_t divisor) {
+uint32_t occupancy_for(MulDivOp op, uint32_t dividend, uint32_t divisor) {
     Stats stats;
     DivideUnit div(stats);
     div.accept(make_div_input(op, dividend, divisor), 0);
@@ -111,6 +116,8 @@ uint32_t iters_for(MulDivOp op, uint32_t dividend, uint32_t divisor) {
 //     dividend == 0 -> 1                     (msb_index(0)==0, so 0+1==1)
 //   Signed DIV/REM use the dividend MAGNITUDE; unsigned DIVU/REMU use the raw
 //   dividend. The divisor is NEVER inspected. Div-by-zero is NOT special-cased.
+//   The unit's compute occupancy is that iteration count plus the cursor-INIT
+//   cycle ahead of the iterations, so occupancy_for() returns k + 1.
 // ---------------------------------------------------------------------------
 
 TEST_CASE("DivideUnit: div-by-zero is NOT special-cased, takes dividend-driven count",
@@ -118,37 +125,44 @@ TEST_CASE("DivideUnit: div-by-zero is NOT special-cased, takes dividend-driven c
     // Spec §4.6: "Division by zero is not special-cased in the latency
     // model — the FSM iterates over the dividend regardless." A formula that
     // forced 32 cycles for any div-by-zero would be wrong here:
-    //   5 / 0   : msb(5) = msb(0b101) = 2 -> 2+1 = 3   (NOT 32)
-    REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/5, /*dvr=*/0) == 3);
+    //   5 / 0   : msb(5) = msb(0b101) = 2 -> 2+1 = 3 iterations (NOT 32),
+    //             so the occupancy is 3 + 1 (cursor-init) = 4.
+    REQUIRE(occupancy_for(MulDivOp::DIVU, /*dvd=*/5, /*dvr=*/0) == 4);
     //   1000000 / 0 : msb(1000000) = 19 (2^19=524288 <= 1000000 < 2^20) -> 20
-    REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/1000000, /*dvr=*/0) == 20);
+    //                 iterations -> occupancy 21.
+    REQUIRE(occupancy_for(MulDivOp::DIVU, /*dvd=*/1000000, /*dvr=*/0) == 21);
     Stats stats;
     DivideUnit div(stats);
-    // 5/0 computes in k=3, then the FIXUP and PUSH post-pipe stages carry the
-    // result to the FIFO: the result surfaces at 3 + 2 = 5.
-    latency_to_result(div, make_div_input(MulDivOp::DIVU, 5, 0), 5);
+    // 5/0 occupies compute for the cursor-init cycle plus k=3 iterations, then
+    // the FIXUP and PUSH post-pipe stages carry the result to the FIFO: the
+    // result surfaces at 3 + 1 + 2 = 6.
+    latency_to_result(div, make_div_input(MulDivOp::DIVU, 5, 0), 6);
 }
 
 TEST_CASE("DivideUnit: dividend==0 takes exactly 1 iteration", "[divide][timing]") {
     // Spec §4.6: "a zero dividend takes 1". The dvd==0 special case -> 1
-    // (msb_index(0)==0 path: 0+1 == 1). Divisor is irrelevant.
-    REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/0, /*dvr=*/7) == 1);
+    // (msb_index(0)==0 path: 0+1 == 1). Divisor is irrelevant. Occupancy is
+    // that single iteration plus the cursor-init cycle = 2.
+    REQUIRE(occupancy_for(MulDivOp::DIVU, /*dvd=*/0, /*dvr=*/7) == 2);
     Stats stats;
     DivideUnit div(stats);
-    // k=1 compute cycle, then the two-cycle FIXUP/PUSH post pipe: 1 + 2 = 3.
-    latency_to_result(div, make_div_input(MulDivOp::DIVU, 0, 7), 3);
+    // Cursor-init + k=1 iteration, then the two-cycle FIXUP/PUSH post pipe:
+    // 1 + 1 + 2 = 4.
+    latency_to_result(div, make_div_input(MulDivOp::DIVU, 0, 7), 4);
 }
 
 TEST_CASE("DivideUnit: 3/7 takes 2 iterations (divisor magnitude is ignored)",
           "[divide][timing]") {
     // A formula with an early-out on "|dividend| < |divisor|" would return 1
     // here. The actual divisor-independent formula: msb(3) = msb(0b11) = 1 ->
-    // 1+1 = 2. Whether |dividend| < |divisor| does not matter at all.
-    REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/3, /*dvr=*/7) == 2);
+    // 1+1 = 2. Whether |dividend| < |divisor| does not matter at all. Occupancy
+    // is 2 iterations + the cursor-init cycle = 3.
+    REQUIRE(occupancy_for(MulDivOp::DIVU, /*dvd=*/3, /*dvr=*/7) == 3);
     Stats stats;
     DivideUnit div(stats);
-    // k=2 compute cycles, then the two-cycle FIXUP/PUSH post pipe: 2 + 2 = 4.
-    latency_to_result(div, make_div_input(MulDivOp::DIVU, 3, 7), 4);
+    // Cursor-init + k=2 iterations, then the two-cycle FIXUP/PUSH post pipe:
+    // 2 + 1 + 2 = 5.
+    latency_to_result(div, make_div_input(MulDivOp::DIVU, 3, 7), 5);
 }
 
 TEST_CASE("DivideUnit: iteration count is divisor-INDEPENDENT (adversarial)",
@@ -159,67 +173,77 @@ TEST_CASE("DivideUnit: iteration count is divisor-INDEPENDENT (adversarial)",
     //   1000/2  : msb(1000)=9, msb(2)=1   -> 9-1+1 = 9
     //   1000/999: msb(1000)=9, msb(999)=9 -> 9-9+1 = 1
     // The actual formula depends only on the dividend.
-    //   msb(1000) = 9 (2^9=512 <= 1000 < 2^10=1024) -> 9+1 = 10
-    const uint32_t a = iters_for(MulDivOp::DIVU, /*dvd=*/1000, /*dvr=*/2);
-    const uint32_t b = iters_for(MulDivOp::DIVU, /*dvd=*/1000, /*dvr=*/999);
-    REQUIRE(a == 10);
-    REQUIRE(b == 10);
+    //   msb(1000) = 9 (2^9=512 <= 1000 < 2^10=1024) -> 9+1 = 10 iterations,
+    //   so the occupancy is 10 + 1 (cursor-init) = 11.
+    const uint32_t a = occupancy_for(MulDivOp::DIVU, /*dvd=*/1000, /*dvr=*/2);
+    const uint32_t b = occupancy_for(MulDivOp::DIVU, /*dvd=*/1000, /*dvr=*/999);
+    REQUIRE(a == 11);
+    REQUIRE(b == 11);
     REQUIRE(a == b);  // explicit divisor-independence
     // A third divisor at the extreme (0) must STILL match — div-by-zero is no
     // longer special-cased, so it is also dividend-driven.
-    REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/1000, /*dvr=*/0) == 10);
+    REQUIRE(occupancy_for(MulDivOp::DIVU, /*dvd=*/1000, /*dvr=*/0) == 11);
 }
 
 TEST_CASE("DivideUnit: wide unsigned dividend forces exactly 32 iterations", "[divide][timing]") {
     // DIVU 0x80000000 / 1: msb(0x80000000)=31 -> 31+1 = 32. Confirms the
     // early-out reaches the clamp ceiling for a 32-significant-bit dividend.
-    REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/0x80000000u, /*dvr=*/1) == 32);
+    // Occupancy = 32 iterations + the cursor-init cycle = 33.
+    REQUIRE(occupancy_for(MulDivOp::DIVU, /*dvd=*/0x80000000u, /*dvr=*/1) == 33);
     Stats stats;
     DivideUnit div(stats);
-    // The clamp-ceiling k=32 compute cycles, then the two-cycle FIXUP/PUSH
-    // post pipe: 32 + 2 = 34.
-    latency_to_result(div, make_div_input(MulDivOp::DIVU, 0x80000000u, 1), 34);
+    // Cursor-init + the clamp-ceiling k=32 iterations, then the two-cycle
+    // FIXUP/PUSH post pipe: 32 + 1 + 2 = 35.
+    latency_to_result(div, make_div_input(MulDivOp::DIVU, 0x80000000u, 1), 35);
 }
 
 TEST_CASE("DivideUnit: signed 10/2 takes 4 iterations", "[divide][timing]") {
     // Spec §4.6: signed DIV uses the dividend magnitude. |10| = 0b1010 -> msb=3
     // -> 3+1 = 4. (A divisor-dependent formula would give 3.) Divisor 2 ignored.
-    REQUIRE(iters_for(MulDivOp::DIV, /*dvd=*/10, /*dvr=*/2) == 4);
+    // Occupancy = 4 iterations + the cursor-init cycle = 5.
+    REQUIRE(occupancy_for(MulDivOp::DIV, /*dvd=*/10, /*dvr=*/2) == 5);
     Stats stats;
     DivideUnit div(stats);
-    // k=4 compute cycles, then the two-cycle FIXUP/PUSH post pipe: 4 + 2 = 6.
-    latency_to_result(div, make_div_input(MulDivOp::DIV, 10, 2), 6);
+    // Cursor-init + k=4 iterations, then the two-cycle FIXUP/PUSH post pipe:
+    // 4 + 1 + 2 = 7.
+    latency_to_result(div, make_div_input(MulDivOp::DIV, 10, 2), 7);
 }
 
 TEST_CASE("DivideUnit: signed 100/3 takes 7 iterations", "[divide][timing]") {
     // |100| = 0b1100100 -> msb=6 -> 6+1 = 7. (A divisor-dependent formula
-    // would give 6.) Divisor 3 ignored.
-    REQUIRE(iters_for(MulDivOp::DIV, /*dvd=*/100, /*dvr=*/3) == 7);
+    // would give 6.) Divisor 3 ignored. Occupancy = 7 iterations + the
+    // cursor-init cycle = 8.
+    REQUIRE(occupancy_for(MulDivOp::DIV, /*dvd=*/100, /*dvr=*/3) == 8);
     Stats stats;
     DivideUnit div(stats);
-    // k=7 compute cycles, then the two-cycle FIXUP/PUSH post pipe: 7 + 2 = 9.
-    latency_to_result(div, make_div_input(MulDivOp::DIV, 100, 3), 9);
+    // Cursor-init + k=7 iterations, then the two-cycle FIXUP/PUSH post pipe:
+    // 7 + 1 + 2 = 10.
+    latency_to_result(div, make_div_input(MulDivOp::DIV, 100, 3), 10);
 }
 
 TEST_CASE("DivideUnit: signed INT_MIN magnitude uses msb 31 (32 iterations)", "[divide][timing]") {
     // Spec §4.6: "signed ops use the dividend magnitude ... |INT_MIN| fits in 64
     // bits with msb = 31". |INT_MIN| = 0x80000000 -> msb=31 -> 31+1 = 32.
-    // Divisor-independent, so any divisor gives 32.
+    // Divisor-independent, so any divisor gives 32 iterations, i.e. an
+    // occupancy of 32 + 1 (cursor-init) = 33.
     // INT_MIN / -1.
-    REQUIRE(iters_for(MulDivOp::DIV, /*dvd=*/0x80000000u, /*dvr=*/0xFFFFFFFFu) == 32);
+    REQUIRE(occupancy_for(MulDivOp::DIV, /*dvd=*/0x80000000u, /*dvr=*/0xFFFFFFFFu) == 33);
     // INT_MIN / 1.
-    REQUIRE(iters_for(MulDivOp::DIV, /*dvd=*/0x80000000u, /*dvr=*/1) == 32);
+    REQUIRE(occupancy_for(MulDivOp::DIV, /*dvd=*/0x80000000u, /*dvr=*/1) == 33);
 }
 
 TEST_CASE("DivideUnit: unsigned vs signed interpretation differs on a sign-bit dividend",
           "[divide][timing]") {
     // The divisor does not matter; what distinguishes DIV from DIVU is how the
     // DIVIDEND is interpreted. Use dividend 0xC0000000:
-    //   DIVU (raw): msb(0xC0000000) = 31 -> 31+1 = 32.
+    //   DIVU (raw): msb(0xC0000000) = 31 -> 31+1 = 32 -> occupancy 33.
     //   DIV (signed magnitude): 0xC0000000 == -(2^30), |.| = 0x40000000 = 2^30
-    //       -> msb=30 -> 30+1 = 31.
-    REQUIRE(iters_for(MulDivOp::DIVU, /*dvd=*/0xC0000000u, /*dvr=*/123) == 32);
-    REQUIRE(iters_for(MulDivOp::DIV, /*dvd=*/0xC0000000u, /*dvr=*/123) == 31);
+    //       -> msb=30 -> 30+1 = 31 -> occupancy 32.
+    // (Both occupancies carry the same single cursor-init cycle, so the
+    // signed/unsigned gap is exactly the one iteration the interpretation
+    // removes.)
+    REQUIRE(occupancy_for(MulDivOp::DIVU, /*dvd=*/0xC0000000u, /*dvr=*/123) == 33);
+    REQUIRE(occupancy_for(MulDivOp::DIV, /*dvd=*/0xC0000000u, /*dvr=*/123) == 32);
 }
 
 TEST_CASE("DivideUnit: mixed-lane warp latency is the per-lane maximum", "[divide][timing]") {
@@ -228,8 +252,9 @@ TEST_CASE("DivideUnit: mixed-lane warp latency is the per-lane maximum", "[divid
     //   lane 0   = 100        -> msb=6  -> 7
     //   lane 1   = 0x80000000 -> msb=31 -> 32  (the max)
     //   lanes 2+ = 10         -> msb=3  -> 4
-    // Warp latency = max = 32. A bug that read only lane 0, or averaged, would
-    // give 7 (or some lower value) and trip the REQUIRE.
+    // Warp latency = max = 32 iterations, so the compute occupancy is 33 (the
+    // cursor-init cycle plus the iterations). A bug that read only lane 0, or
+    // averaged, would give 7 (or some lower value) and trip the REQUIRE.
     auto mixed = [] {
         auto in = make_div_input(MulDivOp::DIVU, /*dvd=*/10, /*dvr=*/0);
         in.trace.div_dividend[0] = 100;          // -> 7
@@ -242,14 +267,15 @@ TEST_CASE("DivideUnit: mixed-lane warp latency is the per-lane maximum", "[divid
         DivideUnit div(stats);
         div.accept(mixed(), 0);
         div.commit();  // latch cycles_remaining_
-        REQUIRE(div.current_cycles_remaining() == 32);
+        REQUIRE(div.current_cycles_remaining() == 33);
     }
-    // Cross-check the result genuinely takes the full 32 compute cycles before
-    // it can even enter the completion post pipe: it surfaces at 32 + 2 = 34
-    // (the FIXUP and PUSH stages follow the last iteration).
+    // Cross-check the result genuinely takes the full 32 iterations (plus the
+    // cursor-init cycle) before it can even enter the completion post pipe: it
+    // surfaces at 32 + 1 + 2 = 35 (the FIXUP and PUSH stages follow the last
+    // iteration).
     Stats stats;
     DivideUnit div(stats);
-    latency_to_result(div, mixed(), 34);
+    latency_to_result(div, mixed(), 35);
 }
 
 // ---------------------------------------------------------------------------
@@ -280,52 +306,54 @@ TEST_CASE("DivideUnit: compute_iterations skips INACTIVE lanes -- a worst-"
         DivideUnit div(stats);
         div.accept(build(0x7FFFFFFFu), 0); // lanes 0..30 active, lane 31 inactive
         div.commit();
-        REQUIRE(div.current_cycles_remaining() == 2);
+        // 2 iterations + the cursor-init cycle -> occupancy 3.
+        REQUIRE(div.current_cycles_remaining() == 3);
     }
 
-    // Contrast: full mask includes lane 31 -> max becomes 32. Proves the
-    // masked result above is genuinely mask-driven, not a property of the
-    // dividend array alone.
+    // Contrast: full mask includes lane 31 -> max becomes 32 iterations, i.e.
+    // occupancy 33. Proves the masked result above is genuinely mask-driven,
+    // not a property of the dividend array alone.
     {
         Stats stats;
         DivideUnit div(stats);
         div.accept(build(0xFFFFFFFFu), 0);
         div.commit();
-        REQUIRE(div.current_cycles_remaining() == 32);
+        REQUIRE(div.current_cycles_remaining() == 33);
     }
 
     // Cross-check the surfaced-result timing for the masked (short) case:
-    // negative-space -- the result must appear at cycle 4 (k=2 compute cycles
-    // plus the two-cycle FIXUP/PUSH post pipe), not 34 (and not hang, if the
-    // mask were leaked as an ineligibility flag rather than an iteration-count
-    // filter). The post pipe is a fixed +2 on every count, so the masked and
-    // unmasked cases still differ by exactly the 30 compute cycles the mask
-    // removes.
+    // negative-space -- the result must appear at cycle 5 (k=2 iterations, the
+    // cursor-init cycle, and the two-cycle FIXUP/PUSH post pipe), not 35 (and
+    // not hang, if the mask were leaked as an ineligibility flag rather than an
+    // iteration-count filter). The cursor-init cycle and the post pipe are a
+    // fixed +3 on every count, so the masked and unmasked cases still differ by
+    // exactly the 30 iterations the mask removes.
     Stats stats2;
     DivideUnit div2(stats2);
-    latency_to_result(div2, build(0x7FFFFFFFu), 4);
+    latency_to_result(div2, build(0x7FFFFFFFu), 5);
 }
 
 TEST_CASE("DivideUnit: short divide does NOT report a result before its cycle", "[divide][timing]") {
     // Strong negative-space test that fails if divide were stubbed to 0 cycles.
-    // 100/3 -> msb(100)+1 = 7 iterations, and compute finishing is not the same
-    // as a result being available: the finished value still traverses the
-    // two-cycle completion post pipe (FIXUP, then PUSH -- spec §4.6) before the
-    // FIFO push is staged. So the result must be absent on cycles 1..8
-    // (7 compute + the first post-pipe cycle) and present on cycle 9.
+    // 100/3 -> msb(100)+1 = 7 iterations, preceded by the cursor-init cycle for
+    // a compute occupancy of 8; and compute finishing is not the same as a
+    // result being available: the finished value still traverses the two-cycle
+    // completion post pipe (FIXUP, then PUSH -- spec §4.6) before the FIFO push
+    // is staged. So the result must be absent on cycles 1..9 (init + 7
+    // iterations + the first post-pipe cycle) and present on cycle 10.
     Stats stats;
     DivideUnit div(stats);
     auto in = make_div_input(MulDivOp::DIV, 100, 3);
     div.accept(in, 0);
-    for (uint32_t i = 0; i < 8; ++i) {
-        REQUIRE_FALSE(div.current_has_result());  // cycles 1..8: not ready
+    for (uint32_t i = 0; i < 9; ++i) {
+        REQUIRE_FALSE(div.current_has_result());  // cycles 1..9: not ready
         div.evaluate();
         div.commit();
     }
-    REQUIRE_FALSE(div.current_has_result());  // still not ready entering cycle 9
+    REQUIRE_FALSE(div.current_has_result());  // still not ready entering cycle 10
     div.evaluate();
     div.commit();
-    REQUIRE(div.current_has_result());  // cycle 9: ready
+    REQUIRE(div.current_has_result());  // cycle 10: ready
 }
 
 // ---------------------------------------------------------------------------
@@ -401,13 +429,13 @@ TEST_CASE("WritebackArbiter: a buffered divide does NOT preempt a fixed unit",
     alu.commit();
     div.commit();
 
-    // Advance the divide three evaluate/commit pairs so its 1-iteration result
-    // lands in the completion FIFO: one compute cycle, then the FIXUP and PUSH
-    // post-pipe stages that carry the finished value to the FIFO push. (No
-    // arbiter commit, so it stays buffered.) The ALU holds a result for only
-    // one cycle; re-accept it so its result is freshly present on the contended
-    // cycle.
-    for (int k = 0; k < 3; ++k) {
+    // Advance the divide four evaluate/commit pairs so its 1-iteration result
+    // lands in the completion FIFO: two compute cycles (the cursor-init cycle
+    // plus the single iteration), then the FIXUP and PUSH post-pipe stages that
+    // carry the finished value to the FIFO push. (No arbiter commit, so it
+    // stays buffered.) The ALU holds a result for only one cycle; re-accept it
+    // so its result is freshly present on the contended cycle.
+    for (int k = 0; k < 4; ++k) {
         div.seed_next();
         div.evaluate();
         div.commit();
@@ -467,9 +495,10 @@ TEST_CASE("WritebackArbiter: an idle port opportunistically drains a buffered di
 
     div.accept(make_div_input(MulDivOp::DIVU, /*dvd=*/0, /*dvr=*/7, /*rd=*/5), 0);
     div.commit();
-    // Three evaluate/commit pairs land the 1-iteration result in the FIFO: the
-    // single compute cycle plus the two-cycle FIXUP/PUSH completion post pipe.
-    for (int k = 0; k < 3; ++k) {
+    // Four evaluate/commit pairs land the 1-iteration result in the FIFO: the
+    // two compute cycles (cursor-init plus the single iteration) and the
+    // two-cycle FIXUP/PUSH completion post pipe.
+    for (int k = 0; k < 4; ++k) {
         div.seed_next();
         div.evaluate();
         div.commit();
@@ -517,9 +546,10 @@ TEST_CASE("WritebackArbiter: load preempts a DUE divide (the only remaining stal
 
     div.accept(make_div_input(MulDivOp::DIVU, 0, 7, /*rd=*/5), 0);
     div.commit();
-    // Land the result in the FIFO: one compute cycle for the 1-iteration
-    // divide, then the two-cycle FIXUP/PUSH completion post pipe.
-    for (int k = 0; k < 3; ++k) {
+    // Land the result in the FIFO: two compute cycles for the 1-iteration
+    // divide (cursor-init plus the iteration), then the two-cycle FIXUP/PUSH
+    // completion post pipe.
+    for (int k = 0; k < 4; ++k) {
         div.seed_next();
         div.evaluate();
         div.commit();
@@ -575,24 +605,25 @@ TEST_CASE("WritebackArbiter: load preempts a DUE divide (the only remaining stal
 
 // ---------------------------------------------------------------------------
 // T7 — DIVIDE is back in the fixed-latency writeback-offset/bitmap helpers
-// (it reserves a worst-case slot at issue + kDivideLatency + 4).
+// (it reserves a worst-case slot at issue + kDivideLatency + 5).
 // ---------------------------------------------------------------------------
 
 TEST_CASE("Writeback offset: DIVIDE reserves a worst-case slot, included in bitmap",
           "[divide][timing]") {
-    // Spec §4.7 offset table: "Divide — kDivideLatency + 4 — reserved
+    // Spec §4.7 offset table: "Divide — kDivideLatency + 5 — reserved
     // worst-case slot." The offset is the three REGISTERED issue-path edges
-    // plus the completion FIXUP and PUSH stages past the worst-case last
-    // iteration (minus the iteration-count off-by-one). So
-    // compute_issue_to_writeback_offset(DIVIDE) == kDivideLatency + 4 (= 36),
+    // plus the cursor-INIT cycle ahead of the iterations and the completion
+    // FIXUP and PUSH stages past the worst-case last iteration (minus the
+    // iteration-count off-by-one). So
+    // compute_issue_to_writeback_offset(DIVIDE) == kDivideLatency + 5 (= 37),
     // and the bitmap length is the max over ALU/MUL/TLOOKUP AND DIVIDE — the
-    // divide's 36 dominates.
+    // divide's 37 dominates.
     REQUIRE(compute_issue_to_writeback_offset(ExecUnit::DIVIDE) ==
-            kDivideLatency + 4);
+            kDivideLatency + 5);
     REQUIRE(compute_issue_to_writeback_offset(ExecUnit::LDST) == 0);
 
-    // The bitmap is 1 + max over ALU/MUL/DIVIDE/TLOOKUP. DIVIDE's 36 dominates,
-    // so the length is 1 + 36 = 37. (The TENSOR orchestrator has offset 0 and
+    // The bitmap is 1 + max over ALU/MUL/DIVIDE/TLOOKUP. DIVIDE's 37 dominates,
+    // so the length is 1 + 37 = 38. (The TENSOR orchestrator has offset 0 and
     // is NOT part of the bitmap max(): TMMA/TMEMLD/TMEMZ are entirely
     // off-arbiter and reserve no GPRF slot at all.)
     const uint32_t alu_off = compute_issue_to_writeback_offset(ExecUnit::ALU, kMulPipelineStages, kNumMultiplyLanes);
@@ -601,5 +632,5 @@ TEST_CASE("Writeback offset: DIVIDE reserves a worst-case slot, included in bitm
     const uint32_t tlookup_off = compute_issue_to_writeback_offset(ExecUnit::SFU, kMulPipelineStages, kNumMultiplyLanes);
     const uint32_t expected_len = 1 + std::max({alu_off, mul_off, div_off, tlookup_off});
     REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes) == expected_len);
-    REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes) == 1 + kDivideLatency + 4);
+    REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes) == 1 + kDivideLatency + 5);
 }

@@ -114,17 +114,18 @@ arbiter_consume(T) = T + 2 + ExecLatency
     DIV is DECOUPLED compute/writeback (§4.6). Its COMPUTE count k (leading-
         zero-skip early-out) = clamp(max over lanes of (msb(|dividend|) + 1),
         1, 32), divisor-independent; dividend==0 -> 1; worst case (any
-        32-significant-bit dividend, e.g. INT_MIN) = 32. The finished raw
-        values then traverse the divide's TWO completion-pipe stages (fixup,
-        push — §4.6) before the FIFO push. The divide reserves a worst-case
-        writeback slot at T + (DIVIDE_LATENCY + 4) = T + 36, but drains its
-        completion FIFO OPPORTUNISTICALLY into any idle writeback cycle. With
-        a SINGLE warp / idle port, the opportunistic drain lands at the first
-        cycle the FIFO is non-empty = T + 4 + k (the same observable as a
-        variable arbiter-consume), so for those traces ExecLatency = k + 2.
-        For the WORST case k=32 there is no opportunistic window: the result is
-        DUE at its reserved slot the moment it appears, draining at T + 36
-        (= T + 4 + 32), i.e. ExecLatency = 34 either way.
+        32-significant-bit dividend, e.g. INT_MIN) = 32. Compute occupancy is
+        k + 1 (a cursor-init cycle precedes the iterations), and the finished
+        raw values then traverse the divide's TWO completion-pipe stages
+        (fixup, push — §4.6) before the FIFO push. The divide reserves a
+        worst-case writeback slot at T + (DIVIDE_LATENCY + 5) = T + 37, but
+        drains its completion FIFO OPPORTUNISTICALLY into any idle writeback
+        cycle. With a SINGLE warp / idle port, the opportunistic drain lands
+        at the first cycle the FIFO is non-empty = T + 5 + k (the same
+        observable as a variable arbiter-consume), so for those traces
+        ExecLatency = k + 3. For the WORST case k=32 there is no opportunistic
+        window: the result is DUE at its reserved slot the moment it appears,
+        draining at T + 37 (= T + 5 + 32), i.e. ExecLatency = 35 either way.
 ```
 
 Cycle positions: issue @T → operand-collect @T+1 → unit input @T+2 → execute →
@@ -138,7 +139,7 @@ This reproduces the spec's offset table (§4.7) exactly:
 |---|---|---|
 | ALU / CSR (also `TMEMRD`) | 6 | 2+4 |
 | Multiply | STAGES + 2 + (groups−1) = 13 | 2+11 |
-| Divide (reserved slot at issue+36; opportunistic early drain) | 36 (reserved); actual = 4 + k | 2 + (k + 2) (worst 36) |
+| Divide (reserved slot at issue+37; opportunistic early drain) | 37 (reserved); actual = 5 + k | 2 + (k + 3) (worst 37) |
 | TLOOKUP | 19 | 2+17 |
 
 Three registered forward edges (`scheduler→opcoll→unit→arbiter`); the
@@ -423,22 +424,22 @@ x2=1` so the dividend has 32 significant bits and the divide computes its
 **worst case** of 32 iterations (`msb(|INT_MIN|)=31` → `31+1=32`,
 divisor-independent), `k=32`. Hand-derivation (I0 issued @3):
 
-- accept @5 (issue @3 → opcoll @4 → unit @5); the 32-iteration compute spans
-  @5–@36, the completion pipe's fixup and push stages follow @37–@38, and the
-  push is committed at end of @38 — the arbiter, reading committed state, sees
-  the FIFO non-empty @39.
+- accept @5 (issue @3 → opcoll @4 → unit @5); the cursor-init cycle and the
+  32 iterations span @5–@37, the completion pipe's fixup and push stages
+  follow @38–@39, and the push is committed at end of @39 — the arbiter,
+  reading committed state, sees the FIFO non-empty @40.
 - For `k=32` there is **no opportunistic window**: the FIFO entry's reserved
-  slot is `issue + 36 = 39`, and the entry's deadline has arrived the moment it
-  appears, so it is **due** @39 and drains at its reserved slot @39
-  (`arbiter_consume = 3 + 2 + 34 = 39`).
-- `clear x5` visible @40. I1 issues @**40**.
+  slot is `issue + 37 = 40`, and the entry's deadline has arrived the moment it
+  appears, so it is **due** @40 and drains at its reserved slot @40
+  (`arbiter_consume = 3 + 2 + 35 = 40`).
+- `clear x5` visible @41. I1 issues @**41**.
 
 With a smaller dividend the result finishes earlier and drains
 **opportunistically** into the idle port, so the RAW stall shrinks
 proportionally (see A4, where dividend `10` → `k=4` and the opportunistic drain
-lands at issue+4+4).
+lands at issue+5+4).
 
-**Observables:** I1 issue cycle = 40; RAW stall = 36 cycles; per-unit DIV count = 1.
+**Observables:** I1 issue cycle = 41; RAW stall = 37 cycles; per-unit DIV count = 1.
 
 ### A4 — WAW, asymmetric latency *(exact)*
 
@@ -450,31 +451,31 @@ I1: ADD x5, x3, x4     # independent sources, same destination x5  (WAW)
 `10/2`: `msb(|10|)=3` → `3+1=4` compute iterations (divisor-independent), `k=4`.
 Hand-derivation (I0 issued @3, decoupled compute/writeback §4.6):
 
-- accept @5; the 4-iteration compute spans @5–@8, the completion pipe's fixup
-  and push stages follow @9–@10, and the push is committed at end of @10, so
-  the arbiter sees the FIFO non-empty @11.
-- The reserved slot is `issue + 36 = 39`, far away, so the entry is NOT yet due
-  @11. But the writeback port is **idle** (single warp; the dependent ADD is
+- accept @5; the cursor-init cycle and the 4 iterations span @5–@9, the
+  completion pipe's fixup and push stages follow @10–@11, and the push is
+  committed at end of @11, so the arbiter sees the FIFO non-empty @12.
+- The reserved slot is `issue + 37 = 40`, far away, so the entry is NOT yet due
+  @12. But the writeback port is **idle** (single warp; the dependent ADD is
   WAW-stalled on x5, ECALL writes nothing), so the arbiter **opportunistically
-  drains** the FIFO front @11 — the earliest cycle it is non-empty. This is
-  `arbiter_consume = 3 + 2 + 6 = 11`.
-- `set x5` visible @4; `clear x5` visible @12. I1's sources `x3,x4` are not
+  drains** the FIFO front @12 — the earliest cycle it is non-empty. This is
+  `arbiter_consume = 3 + 2 + 7 = 12`.
+- `set x5` visible @4; `clear x5` visible @13. I1's sources `x3,x4` are not
   pending, **but its destination `x5` is pending** (WAW), so issue is held until
-  x5 clears: I1 issues @**12** (not @4).
+  x5 clears: I1 issues @**13** (not @4).
 
 **Why it matters (§4.6, §8):** without the WAW guard the ALU `ADD` would issue
 @4 and reserve `arbiter_consume(4)=10`, while the divide's opportunistic drain
-is first ready at `7+k`. For any dividend with **three or more significant
-bits** (`k ≥ 3`, i.e. `|dividend| ≥ 4` — this scenario's `10/2` included) that
+is first ready at `8+k`. For any dividend with **two or more significant
+bits** (`k ≥ 2`, i.e. `|dividend| ≥ 2` — this scenario's `10/2` included) that
 lands on or after @10, and §4.7's priority lattice gives the *reserved* fixed
 writeback the port — so the `ADD` writes x5 first and the `DIV` drains behind
 it, the two writes retiring **out of program order** and corrupting x5. The
 scoreboard's destination check prevents the second writer from issuing while
 the first is outstanding. (The opportunistic drain preserves the early-exit
-latency: the WAW dependent wakes at the divide's ACTUAL drain @11, not at its
-worst-case reserved slot @39.)
+latency: the WAW dependent wakes at the divide's ACTUAL drain @12, not at its
+worst-case reserved slot @40.)
 
-**Observables:** I1 issue cycle = 12; final architected `x5` = the `ADD`'s result
+**Observables:** I1 issue cycle = 13; final architected `x5` = the `ADD`'s result
 (program-order-last writer), confirming no reordering.
 
 ### A5 — WAR is not a hazard *(exact, negative control)*
@@ -547,16 +548,17 @@ NOT when the buffered result is later written back) plus a small issue→accept
 travel window (`kDivideTravelWindow=3`, §4.3). This trace pins `INT_MIN/1` so
 W0's divide runs the full 32 compute iterations. W0's divide occupies the
 compute slot from issue @3; W1's divide is therefore **structurally blocked**
-until the compute slot frees (~32 iters later, independent of when W0's buffered
-result drains), issuing at ≈ cycle **35** for these 32-iteration operands. The
+until the compute slot frees (the init cycle + 32 iterations later,
+independent of when W0's buffered result drains), issuing at ≈ cycle **36**
+for these 32-iteration operands. The
 two divides **serialize**; warp-switching cannot hide latency through a busy
 non-pipelined compute slot. (Because the latency is operand-dependent, the test
 asserts the serialization as a lower bound, `W1.issue - W0.issue ≥ 30`, rather
-than an exact cycle. Note the compute slot frees at ~issue+32, slightly sooner
-than the old model's "frees when the result is consumed at writeback" — but the
-lower bound is unchanged.)
+than an exact cycle. The compute slot frees at ~issue+33 — the k + 1
+occupancy — well before the buffered result is written back at its reserved
+slot, so the bound is set by compute, not by writeback.)
 
-**Observables (spot):** W1.`DIV` issue ≈ 35 (operand-dependent); two divides
+**Observables (spot):** W1.`DIV` issue ≈ 36 (operand-dependent); two divides
 serialized (not overlapped); per-unit DIV count = 2 over ≈ 2×32 cycles for these
 32-iteration operands.
 

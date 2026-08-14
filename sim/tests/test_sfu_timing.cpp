@@ -3,7 +3,7 @@
 // These bind the timing claims that the pre-rework TLookupUnit tests in
 // test_timing_components.cpp do NOT already cover:
 //   - lane-count scaling of the per-warp occupancy and writeback offset,
-//   - the writeback-bitmap length invariant (DIV's 36 still dominates -> 37),
+//   - the writeback-bitmap length invariant (DIV's 37 still dominates -> 38),
 //   - the per-function instruction-stat mapping (TLOOKUP -> [0], SFU -> [fid]),
 //   - stat accounting gated at commit() (once per accept / per busy cycle).
 //
@@ -91,15 +91,15 @@ TEST_CASE("SfuUnit: issue->writeback offset scales with lane count", "[timing][s
 
 // ---------------------------------------------------------------------------
 // Writeback-bitmap length invariant (spec §4.6/§4.7: DIV reserves at issue +
-// (kDivideLatency + 4) = 36 — its worst-case 32 iterations plus the two-cycle
-// completion post pipe (the FIXUP and PUSH stages) on the reserved-slot
-// schedule — so 36+1 dominates and the circular bitmap length is 37 even though
-// the SFU offset grew to 23). A regression that let the SFU offset set the
-// length would change this.
+// (kDivideLatency + 5) = 37 — the cursor-INIT cycle ahead of the iterations,
+// its worst-case 32 iterations, and the two-cycle completion post pipe (the
+// FIXUP and PUSH stages) on the reserved-slot schedule — so 37+1 dominates and
+// the circular bitmap length is 38 even though the SFU offset grew to 23). A
+// regression that let the SFU offset set the length would change this.
 // ---------------------------------------------------------------------------
-TEST_CASE("SfuUnit: writeback bitmap length stays 37 (DIV dominates)", "[timing][sfu]") {
-    REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes, 2) == 37u);
-    REQUIRE(kWritebackBitmapLen == 37u);
+TEST_CASE("SfuUnit: writeback bitmap length stays 38 (DIV dominates)", "[timing][sfu]") {
+    REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes, 2) == 38u);
+    REQUIRE(kWritebackBitmapLen == 38u);
     // SFU's reservation is strictly below the DIV reservation, so it cannot set
     // the length.
     REQUIRE(compute_issue_to_writeback_offset(

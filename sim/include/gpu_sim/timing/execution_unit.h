@@ -39,8 +39,9 @@ constexpr uint32_t kExecUnitCount = 8;  // ALU..COPY
 // and the early-finished result is buffered in the divide unit's completion
 // FIFO (see divide_unit.h). But the divide DOES reserve a WORST-CASE
 // writeback slot at issue + kIssueToWritebackOffset[DIVIDE] (= kDivideLatency
-// + 4 — the worst-case compute plus the completion FIXUP and PUSH stages),
-// exactly as the original fixed-latency design did: the reserved slot
+// + 5 — the worst-case k+1 compute occupancy incl. the cursor-INIT cycle,
+// plus the completion FIXUP and PUSH stages), exactly as the original
+// fixed-latency design did: the reserved slot
 // guarantees a drain time so the divide never preempts a fixed unit. The
 // compute-side structural hazard is enforced by a backward busy-wire gate
 // (compute-only) plus a small travel-window countdown; the writeback-side
@@ -163,11 +164,11 @@ constexpr std::array<uint32_t, kExecUnitCount> kIssueToWritebackOffset = [] {
         kMulPipelineStages + 2 +                                     //   + lane-drain tail:
         (compute_multiply_drain_groups(kNumMultiplyLanes) - 1);      //   last group enters
                                                                      //   (groups-1) late
-    t[exec_unit_index(ExecUnit::DIVIDE)]   = kDivideLatency + 4;     // worst-case
+    t[exec_unit_index(ExecUnit::DIVIDE)]   = kDivideLatency + 5;     // worst-case
                                                                      // reserved slot;
                                                                      // (LATENCY-1) + 3
-                                                                     //   + fixup + push
-                                                                     //   stages
+                                                                     //   + init + fixup
+                                                                     //   + push stages
     t[exec_unit_index(ExecUnit::LDST)]     = 0;                      // never reserves
     t[exec_unit_index(ExecUnit::SFU)]      =                         // occupancy + 2
         compute_sfu_occupancy(kNumSfuLanes) + 2;                     //   (= 21 + 2 = 23)
@@ -215,10 +216,11 @@ inline constexpr uint32_t compute_issue_to_writeback_offset(
             // The divide reserves a WORST-CASE writeback slot at issue so it
             // never preempts a fixed unit; an early-finished result drains
             // opportunistically (or here at the latest) from the completion
-            // FIFO. The +4 is the three registered issue-path edges plus the
-            // RTL's completion FIXUP and PUSH stages past the last iteration
-            // (minus the iteration-count off-by-one). See divide_unit.h.
-            offset = kDivideLatency + 4;
+            // FIFO. The +5 is the three registered issue-path edges plus the
+            // RTL's cursor-INIT stage before the iterations and the
+            // completion FIXUP and PUSH stages after them (minus the
+            // iteration-count off-by-one). See divide_unit.h.
+            offset = kDivideLatency + 5;
             break;
         case ExecUnit::TENSOR:
             // The TENSOR orchestrator (TMMA/TMEMLD/TMEMZ) is entirely
@@ -253,7 +255,7 @@ inline constexpr uint32_t compute_writeback_bitmap_len(
     uint32_t multiply_pipeline_stages, uint32_t num_multiply_lanes,
     uint32_t num_sfu_lanes = kNumSfuLanes) {
     // DIVIDE is included again: it reserves a worst-case writeback slot at
-    // issue + (kDivideLatency + 4), the largest offset, so the bitmap must be
+    // issue + (kDivideLatency + 5), the largest offset, so the bitmap must be
     // long enough to hold it (LDST loads retire variably via the gather
     // buffer and still reserve nothing).
     return 1 + std::max({

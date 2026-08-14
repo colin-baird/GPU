@@ -66,8 +66,11 @@ uint32_t DivideUnit::compute_iterations(const DispatchInput& input) {
 void DivideUnit::accept(const DispatchInput& input, uint64_t cycle) {
     // Writes only into the staged slot.
     busy_.set_next(true);
-    // Variable latency: the radix-2 early-out resolves when all lanes finish.
-    cycles_remaining_.set_next(compute_iterations(input));
+    // Variable latency: the radix-2 early-out resolves when all lanes
+    // finish; the +1 is the RTL's cursor-INIT cycle between the face and
+    // the iterations (compute occupancy k + 1 — the §4.6 count k itself is
+    // the iteration count).
+    cycles_remaining_.set_next(compute_iterations(input) + 1);
     WritebackEntry& pr = pending_result_.next_mut();
     // A DIV/REM to x0 (rd==0) reserves no writeback slot at issue. Marking the
     // result invalid here makes evaluate()'s completion path skip the

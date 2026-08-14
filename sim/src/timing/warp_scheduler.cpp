@@ -965,7 +965,7 @@ void WarpScheduler::evaluate() {
             // divide unit's backward busy wire. The compile-time
             // kUnitIterationLatency[DIVIDE] is 0 and is deliberately NOT used
             // here. Separately, reserve the WORST-CASE writeback slot at
-            // issue + (kDivideLatency + 4) so the divide never collides with a
+            // issue + (kDivideLatency + 5) so the divide never collides with a
             // fixed unit at the port (collision prevention only — the early
             // drain is opportunistic and does NOT release the reserved slot).
             unit_busy_.next_mut()[exec_unit_index(ExecUnit::DIVIDE)] =

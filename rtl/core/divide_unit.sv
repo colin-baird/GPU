@@ -7,20 +7,29 @@
 // is the per-lane iteration state plus the completion FIFO. Sim mirror:
 // timing/divide_unit.cpp (DivideUnit).
 //
-// STRUCTURE — FACE, ITERATE, FIXUP, PUSH.
+// STRUCTURE — FACE, INIT, ITERATE, FIXUP, PUSH.
 //   FACE — the face cycle converts each lane's operands to sign/magnitude
 //     form (DIV/REM negate per the RV32M rules; DIVU/REMU pass through),
 //     performs ITERATION 1 in reduced form — starting at the dividend's
 //     most-significant set bit the partial remainder after one step is a
 //     single bit, so the step is a handful of gates, not a subtract — and
-//     registers the per-lane iteration state: the magnitudes, the running
-//     remainder/quotient, and a one-hot BIT CURSOR at the next dividend bit
-//     (msb-1), empty for a lane already finished (|dividend| <= 1, or an
+//     registers the per-lane state: the magnitudes, the running
+//     remainder/quotient, and a per-lane DONE flag (|dividend| <= 1, or an
 //     inactive lane — §2.6: a stale lane must not lengthen the operation).
+//     Every face cone ends in a register within one negate's depth — the
+//     msb-select and completion-reduce cones deliberately do NOT run here
+//     (the P38 round-3 violator families).
+//   INIT — the next cycle derives, from the REGISTERED magnitude, the
+//     one-hot BIT CURSOR at the next dividend bit (msb-1, empty for a done
+//     lane) and the pre-selected first iteration bit (abit_q); a k = 1 warp
+//     (every lane's done flag set) completes here.
 //   ITERATE — each subsequent non-stalled cycle every unfinished lane
 //     performs one restoring step at its own cursor position (trial
-//     subtract, keep-or-restore, quotient shift) and shifts the cursor
-//     right. A finished lane holds; lanes finish at their own msb+1 counts.
+//     subtract on the PRE-REGISTERED dividend bit, keep-or-restore,
+//     quotient shift), shifts the cursor right, and pre-registers the NEXT
+//     bit — the cursor walk is deterministic, so selecting the bit a cycle
+//     early takes the whole select cone out of the loop-carried subtract
+//     path. A finished lane holds; lanes finish at their own msb+1 counts.
 //   FIXUP — the cycle AFTER the last unfinished lane processes bit 0 (that
 //     completing cycle is the warp's clamp(max over active lanes of
 //     msb(|dividend|)+1, 1, 32)-th compute cycle, the §4.6 iteration-count
@@ -39,34 +48,39 @@
 //
 // SCHEDULE (§4.6/§4.7). Issue at N -> the dispatch face stands during N+2
 // (opcol's dp_* rank plus gprf_file's read-data registers) = the FACE cycle
-// = compute cycle 1 -> compute cycles 2..k during N+3..N+k+1 -> FIXUP during
-// N+k+2, PUSH during N+k+3 with the completion-FIFO push landing at its end,
-// so dv_valid_q presents from N+k+4. The reserved writeback slot is N + 36
-// (kIssueToWritebackOffset[DIVIDE] = DIV_MAX_ITER + 4): for the worst case
-// k = 32 the push lands at the end of N+35 already DUE, and the arbiter
-// consumes at exactly N+36; for every smaller k the result waits in the
-// FIFO — due at N+36, drained opportunistically earlier whenever the
+// -> INIT during N+3 -> iterations 2..k during N+4..N+k+2 -> FIXUP during
+// N+k+3, PUSH during N+k+4 with the completion-FIFO push landing at its
+// end, so dv_valid_q presents from N+k+5. Compute occupancy (busy_q, the
+// §4.3 gate) is the face through the completing cycle = k + 1 cycles — the
+// §4.6 iteration count k itself is unchanged. The reserved writeback slot
+// is N + 37 (kIssueToWritebackOffset[DIVIDE] = DIV_MAX_ITER + 5): for the
+// worst case k = 32 the push lands at the end of N+36 already DUE, and the
+// arbiter consumes at exactly N+37; for every smaller k the result waits in
+// the FIFO — due at N+37, drained opportunistically earlier whenever the
 // arbiter's port is idle (§4.7 tier 4).
 //
 // DIVERGENCE LEDGER (the standing small-divergence policy).
-//   D1 (USER-AUTHORIZED 2026-08-14) — the FIXUP and PUSH stages:
-//       kIssueToWritebackOffset[DIVIDE] 34 -> 36, the writeback bitmap
-//       length 35 -> 37 — **ADOPTED at the same-day realignment**: the sim
-//       DivideUnit carries the two-stage completion pipe, spec
-//       §4.3/§4.6/§4.7 carry the offset-36 schedule. The P38 round-1/2
-//       fits had measured the single-cycle completion red (-11.0 / -5.989,
-//       the second at 66% interconnect on the fixup and fan-out cones).
-//       Compute cadence, the early-out count k, and busy_q are unchanged —
-//       only the completion offset moved.
+//   D1 (USER-AUTHORIZED 2026-08-14, extended the same day) — the staged
+//       completion and start-up: the FIXUP and PUSH stages past the last
+//       iteration, then the INIT stage (+ the abit_q loop-cut) between the
+//       face and the iterations. kIssueToWritebackOffset[DIVIDE] 34 -> 37,
+//       the writeback bitmap length 35 -> 38, compute occupancy k -> k + 1
+//       — **ADOPTED at the same-day realignment**: the sim DivideUnit
+//       carries the k+1 occupancy and the two-stage completion pipe, spec
+//       §4.3/§4.6/§4.7 carry the offset-37 schedule. The P38 round-1..3
+//       fits drove each step (-11.0 face completion cone; -5.989 fixup +
+//       fan-out at 66% interconnect; -2.527 the face->cursor init cone,
+//       the completion-detect fan-in, and the iterate recurrence's select
+//       + subtract chain). The early-out count k is unchanged throughout.
 // Ledger state: EMPTY — D1 ADOPTED; sim, spec §4.3/§4.6/§4.7 and this unit
-// all carry the offset-36 schedule.
+// all carry the offset-37 schedule.
 //
 // THE DEADLINE RAIL AND dv_due_q (§4.6). Deadlines are absolute logical-clock
 // values: lc_q advances once per non-stalled cycle (the same gating as the
 // scheduler's writeback bitmap, so the two never drift — a §4.7 freeze holds
 // both), wrapping at 2*DIV_MAX_ITER, which is comparison-safe because every
-// in-flight deadline is at most DIV_MAX_ITER+4 logical cycles out. An op's
-// deadline is fixed at the FACE (lc_q + DIV_MAX_ITER + 4 - 2 = lc_q + 34,
+// in-flight deadline is at most DIV_MAX_ITER+5 logical cycles out. An op's
+// deadline is fixed at the FACE (lc_q + DIV_MAX_ITER + 5 - 2 = lc_q + 35,
 // k-independent — the reserved slot is a function of the issue cycle alone)
 // and rides beside the compute; at the push it enters the rail — a compacted
 // shift array that mirrors the completion FIFO's push/pop exactly, kept
@@ -80,10 +94,10 @@
 //
 // THE COMPLETION FIFO (§4.6). fifo_mlab at DEPTH 32 — the MLAB ring's
 // native full bank. Occupancy bound: an entry lives only while its issue
-// cycle is within the 36-cycle reserved-slot horizon (§4.6's load proof),
+// cycle is within the 37-cycle reserved-slot horizon (§4.6's load proof),
 // and §4.3 spaces DIVIDE issues at least kDivideTravelWindow (= 3) cycles
-// apart (the unit_busy_[DIVIDE] countdown armed at every divide issue — a
-// k = 1 divide's busy_q never rises, so the window is what spaces it), so
+// apart (the unit_busy_[DIVIDE] countdown armed at every divide issue —
+// wider than even a k = 1 divide's single busy cycle), so
 // at most ceil(32/3) = 11 entries ever coexist and DEPTH 32 never fills;
 // the unit gates no accept on FIFO occupancy, exactly the sim's contract.
 // The §4.3 spacing is an INPUT CONTRACT here, the same posture as
@@ -95,13 +109,13 @@
 // divide wins the port (w_div implies no LDST source present, so a take
 // never coincides with wb_stall).
 //
-// BUSY (§4.3). busy_q is COMPUTE occupancy only — set while a warp iterates,
-// clear after the last iteration (the fixup/push pipe is NOT compute
+// BUSY (§4.3). busy_q is COMPUTE occupancy only — the face through the
+// completing cycle, k + 1 in all (the fixup/push pipe is NOT compute
 // occupancy), NEVER extended by buffered results — and
 // is one of the two surviving scheduler->unit backward reads (the sim's
 // DivideUnit::current_busy(), REGISTERED). A k = 1 divide completes in its
-// face cycle and busy_q never rises; the scheduler's §4.3 travel window
-// covers the cycles before busy_q is observable. Accept while busy is
+// INIT cycle, so busy_q spans exactly one cycle; the scheduler's §4.3
+// travel window covers the cycles before busy_q is observable. Accept while busy is
 // ILLEGAL from the integrated scheduler (the busy gate) and clobbers the
 // drain exactly as the sim's accept() would — no guard exists, matching
 // multiply_unit's unspaced-accept posture.
@@ -176,10 +190,10 @@ module divide_unit (
     localparam int unsigned CQ_CNT_W = $clog2(CQ_DEPTH + 1);         // 6
 
     // The face-cycle deadline offset: lc value at the reserved slot minus lc
-    // value at the face = (issue + 36) - (issue + 2) = DIV_MAX_ITER + 2 (the
-    // fixup and push stages).
+    // value at the face = (issue + 37) - (issue + 2) = DIV_MAX_ITER + 3 (the
+    // init, fixup and push stages).
     localparam logic [LC_W-1:0] DL_OFFSET =
-        dispatch_pkg::DIV_MAX_ITER[LC_W-1:0] + 6'd2;
+        dispatch_pkg::DIV_MAX_ITER[LC_W-1:0] + 6'd3;
 
     // =========================================================================
     // Face decode
@@ -208,7 +222,10 @@ module divide_unit (
     // =========================================================================
 
     // Cross-lane collections (assigned lane-wise inside the generate).
-    logic [LANES-1:0]     face_lane_done;   // lane finishes IN the face cycle
+    logic [LANES-1:0]     face_lane_done;   // lane done, computed AT the face
+    logic [LANES-1:0]     lane_done_q_vec;  // ...and its per-lane REGISTER —
+                                            // the INIT-cycle completion
+                                            // reduce runs off these flags
     logic [LANES-1:0]     iter_lane_done;   // lane finished at this iteration
     logic [OPERAND_W-1:0] fix_flat;         // per-lane fixed-up results
                                             // (the FIXUP-cycle values)
@@ -268,48 +285,39 @@ module divide_unit (
         assign f_q1  = f_anz ? (f_dzero || f_done_mag) : f_dzero;
         assign f_r0  = f_anz && !f_done_mag;
 
-        // The lane finishes IN the face cycle iff |dividend| <= 1 (the k = 1
+        // The lane is DONE at the face iff |dividend| <= 1 (the k = 1
         // early-out floor) or the lane is INACTIVE (§2.6: a stale lane's
         // dividend must not lengthen the warp's count). Classified off the
-        // RAW operand — |s1| <= 1 iff s1 in {0, 1} or (signed) -1 — so the
-        // completion cone carries no negate and no cursor logic (the P38
-        // round-1 violator family: the k = 1 face path into the FIFO head
-        // and due registers must stay carry-free end to end).
+        // RAW operand — |s1| <= 1 iff s1 in {0, 1} or (signed) -1 — and
+        // REGISTERED per lane: the warp-wide completion reduce runs a cycle
+        // later off these flags, so no face cone carries the 32-lane fan-in
+        // (a P38 round-3 violator family).
         logic f_mag_le1;
         assign f_mag_le1 = (s1 == 32'd0) || (s1 == 32'd1)
                         || (face_signed && (s1 == 32'hFFFF_FFFF));
         assign face_lane_done[gl] = !dp_bundle_q.active_mask[gl] || f_mag_le1;
 
-        // The bit cursor: one-hot at msb-1 over dividend bits [30:0] — the
-        // highest-set one-hot of f_amag[31:1], shifted down one; empty in
-        // exactly the face_lane_done cases above. Each bit is its own
-        // constant-slice reduction (no suffix chain — every intermediate of
-        // a serial chain is consumed by a lower bit, so synthesis cannot
-        // tree it; independent reductions it can). The cursor only feeds
-        // the cursor_q register, never the completion cone.
-        logic [WORD_W-2:0] f_cursor;
-        for (gc = 1; gc < WORD_W; gc++) begin : g_cursor
-            if (gc == WORD_W - 1) begin : g_top
-                assign f_cursor[gc-1] = dp_bundle_q.active_mask[gl]
-                                     && f_amag[gc];
-            end else begin : g_mid
-                assign f_cursor[gc-1] = dp_bundle_q.active_mask[gl]
-                                     && f_amag[gc]
-                                     && (f_amag[WORD_W-1:gc+1] == '0);
-            end
-        end
-
         // ---- lane iteration state ------------------------------------------
         // no-reset: all lane state is take-initialized and consumed only
         // while busy_q (reset) selects the iterate/complete paths.
-        // a_mag_q holds dividend-magnitude bits [30:0] only: bit 31 is
-        // processed AT the face (iteration 1) and never re-read — the
-        // cursor walks [30:0].
+        // a_mag_q holds dividend-magnitude bits [30:0]; bit 31 — processed
+        // AT the face as the reduced iteration 1 — survives only as the
+        // a31_q flag, which the INIT cursor derivation needs to place
+        // msb-1 at bit 30.
         logic [WORD_W-2:0]  a_mag_q;
+        logic               a31_q;
         logic [WORD_W-1:0]  d_mag_q;
         logic [WORD_W-1:0]  r_q;
         logic [WORD_W-1:0]  quo_q;
         logic [WORD_W-2:0]  cursor_q;
+        logic               f_done_q;   // the face-registered done flag —
+                                        // consumed only during INIT (the
+                                        // k = 1 completion reduce)
+        logic               abit_q;     // the NEXT iteration's dividend bit,
+                                        // selected one cycle early (the
+                                        // cursor walk is deterministic) so
+                                        // the loop-carried subtract starts
+                                        // at a flop, not a select cone
         logic [WORD_W-1:0]  dzres_q;    // the precomputed divide-by-zero
                                         // RESULT (REM: the raw dividend;
                                         // DIV: all ones) — carry-free at the
@@ -319,15 +327,35 @@ module divide_unit (
         logic               rneg_q;
         logic               dz_q;
 
-        // ---- ITERATE: one restoring step at the cursor ---------------------
-        logic        abit;
+        // ---- INIT: the cursor and first-bit select, off the REGISTERED
+        // magnitude {a31_q, a_mag_q}. One-hot at msb-1 over dividend bits
+        // [30:0]; each bit its own constant-slice reduction (no suffix
+        // chain — every intermediate of a serial chain is consumed by a
+        // lower bit, so synthesis cannot tree it; independent reductions it
+        // can). Runs register-launched during the INIT cycle only; a done
+        // lane's cursor load is zero-gated at the register by f_done_q
+        // (which also covers an inactive lane's stale magnitude, §2.6).
+        logic [WORD_W-2:0] init_cursor;
+        for (gc = 1; gc < WORD_W; gc++) begin : g_cursor
+            if (gc == WORD_W - 1) begin : g_top
+                assign init_cursor[gc-1] = a31_q;
+            end else if (gc == WORD_W - 2) begin : g_next
+                assign init_cursor[gc-1] = a_mag_q[gc] && !a31_q;
+            end else begin : g_mid
+                assign init_cursor[gc-1] = a_mag_q[gc] && !a31_q
+                                        && (a_mag_q[WORD_W-2:gc+1] == '0);
+            end
+        end
+        logic init_abit;
+        assign init_abit = |(a_mag_q & init_cursor);
+
+        // ---- ITERATE: one restoring step at the pre-registered bit ---------
         logic [32:0] rext;
         logic [33:0] sub;
         logic        qb;
         logic [WORD_W-1:0] r_nxt;
         logic [WORD_W-1:0] quo_nxt;
-        assign abit    = |(a_mag_q & cursor_q);
-        assign rext    = {r_q, abit};
+        assign rext    = {r_q, abit_q};
         assign sub     = {1'b0, rext} - {2'b00, d_mag_q};
         assign qb      = !sub[33];
         // qb: rext - d_mag < d_mag <= 2^32-1; !qb: rext < d_mag — either way
@@ -336,26 +364,42 @@ module divide_unit (
         assign r_nxt   = qb ? sub[WORD_W-1:0] : rext[WORD_W-1:0];
         assign quo_nxt = {quo_q[WORD_W-2:0], qb};
 
+        // The NEXT iteration's bit, selected against the shifted cursor —
+        // registered so the loop-carried path starts at abit_q, not at the
+        // select cone.
+        logic abit_nxt;
+        assign abit_nxt = |(a_mag_q & {1'b0, cursor_q[WORD_W-2:1]});
+
         logic lane_active;
         assign lane_active = (cursor_q != '0);
-        assign iter_lane_done[gl] = !(|cursor_q[WORD_W-2:1]);
+        assign iter_lane_done[gl]  = !(|cursor_q[WORD_W-2:1]);
+        assign lane_done_q_vec[gl] = f_done_q;
 
         always_ff @(posedge clk) begin
             if (!wb_stall) begin
                 if (take) begin
                     a_mag_q  <= f_amag[WORD_W-2:0];
+                    a31_q    <= f_amag[WORD_W-1];
                     d_mag_q  <= f_dmag;
                     r_q      <= {31'd0, f_r0};
                     quo_q    <= {31'd0, f_q1};
-                    cursor_q <= f_cursor;
+                    f_done_q <= face_lane_done[gl];
                     dzres_q  <= face_rem ? s1 : {WORD_W{1'b1}};
                     qneg_q   <= f_qneg;
                     rneg_q   <= f_s1n;
                     dz_q     <= f_dzero;
+                end else if (init_v_q) begin
+                    // The INIT cycle: load the cursor and the pre-selected
+                    // first bit off the registered magnitude; a done lane
+                    // (a stale inactive lane included) loads an empty
+                    // cursor and never iterates.
+                    cursor_q <= f_done_q ? '0 : init_cursor;
+                    abit_q   <= init_abit && !f_done_q;
                 end else if (busy_q && lane_active) begin
                     r_q      <= r_nxt;
                     quo_q    <= quo_nxt;
                     cursor_q <= {1'b0, cursor_q[WORD_W-2:1]};
+                    abit_q   <= abit_nxt;
                 end
             end
         end
@@ -386,9 +430,24 @@ module divide_unit (
     // Warp control: completion, busy, the op capture rank
     // =========================================================================
 
+    // The INIT-stage valid: the cycle after the face, when the cursors load
+    // and a k = 1 warp (every lane's registered done flag set) completes.
+    logic init_v_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            init_v_q <= 1'b0;
+        end else if (!wb_stall) begin
+            init_v_q <= take;
+        end
+    end
+
+    // Completion, both phases off REGISTERED lane state: at INIT the reduce
+    // over the face-registered done flags (the k = 1 arm), on an iterate
+    // cycle the reduce over the cursors (a stale cursor cannot misfire —
+    // the iterate arm is init_v_q-excluded).
     logic complete;
-    assign complete = take ? (&face_lane_done)
-                           : (busy_q && (&iter_lane_done));
+    assign complete = init_v_q ? (&lane_done_q_vec)
+                               : (busy_q && (&iter_lane_done));
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin

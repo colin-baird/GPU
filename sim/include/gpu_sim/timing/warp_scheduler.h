@@ -128,7 +128,7 @@ public:
     // early-out), so the scheduler cannot predict it with a compile-time
     // countdown; instead it polls this busy wire (after a small travel
     // window). The divide's WRITEBACK hazard is handled separately by the
-    // re-added bitmap reservation at issue + 36. Null in unit tests => the
+    // re-added bitmap reservation at issue + 37. Null in unit tests => the
     // busy term is treated as false (the travel-window countdown alone gates,
     // matching the LDST-FIFO empty-default convention). This is a backward
     // READY/STALL wire: a const read of the unit's committed state, stable

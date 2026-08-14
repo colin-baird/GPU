@@ -123,7 +123,8 @@ int main(int argc, char* argv[]) {
         // DIVIDE is variable-latency (spec §4.6): a divide's busy duration is
         // its data-dependent radix-2 early-out iteration count, NOT a fixed 32.
         // The divide unit serves one divide at a time, so div_stats.busy_cycles
-        // over the run is the SUM of each issued divide's iteration count.
+        // over the run is the SUM of each issued divide's compute occupancy
+        // (its iteration count plus the cursor-init cycle).
         // Source of truth for the per-divide formula: spec §4.6 and
         // DivideUnit::compute_iterations (sim/src/timing/divide_unit.cpp),
         // replicated for the scalar case in tests/synthetic/divide_iterations.h.
@@ -133,19 +134,20 @@ int main(int argc, char* argv[]) {
         // `iterations` times (signed RV32M DIV, truncation toward zero; all
         // values positive here), then one DIV-by-zero (x15 = x10 / 0). All
         // lanes share these immediate-initialized operands, so the per-warp
-        // busy count equals the scalar iteration sum. The iteration count is
+        // busy count equals the scalar occupancy sum. The iteration count is
         // divisor-independent (leading-zero-skip over the dividend), so the
-        // final DIV-by-zero costs msb(|final x10|)+1 — NOT a fixed 32.
+        // final DIV-by-zero costs msb(|final x10|)+1 plus the init cycle —
+        // NOT a fixed 32.
         uint64_t per_warp_busy = 0;
         int64_t dividend = 1000000;  // li x10, 1000000
         const int64_t divisor = 3;   // li x11, 3
         for (uint32_t i = 0; i < opts.iterations; ++i) {
-            per_warp_busy += gpu_sim_bench::divide_iterations(dividend, /*is_signed=*/true);
+            per_warp_busy += gpu_sim_bench::divide_compute_occupancy(dividend, /*is_signed=*/true);
             dividend = dividend / divisor;  // signed truncation toward zero
         }
         // Final DIV-by-zero (x15 = x10 / 0): divisor-independent count over the
         // post-chain dividend.
-        per_warp_busy += gpu_sim_bench::divide_iterations(dividend, /*is_signed=*/true);
+        per_warp_busy += gpu_sim_bench::divide_compute_occupancy(dividend, /*is_signed=*/true);
         const uint64_t expected_div_busy = per_warp_busy * static_cast<uint64_t>(opts.num_warps);
 
         const bool ok_div_count = stats.div_stats.instructions == expected_div_instructions;

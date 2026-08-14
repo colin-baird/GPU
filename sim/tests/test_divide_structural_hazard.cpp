@@ -5,7 +5,7 @@
 // compute latency ... the scheduler gates DIV COMPUTE issue on
 // DivideUnit::current_busy() [compute-only] OR the kDivideTravelWindow
 // countdown"). §4.7 establishes that the divide reserves a worst-case
-// writeback slot at issue + kDivideLatency + 2 (collision prevention), and
+// writeback slot at issue + kDivideLatency + 5 (collision prevention), and
 // that an early-finished result buffered in the completion FIFO does NOT make
 // the unit compute-busy — the freed compute slot can take a new divide.
 //
@@ -211,12 +211,13 @@ TEST_CASE("WarpScheduler: a divide with a BUFFERED result is not compute-busy",
     // it lands in the completion FIFO and stays there (no arbiter wired).
     div.accept(make_div_input(/*rd=*/5, /*dvd=*/0, /*dvr=*/7), 0);
     div.commit();
-    // 1 iteration, then the finished value traverses the two-cycle completion
-    // post pipe (the FIXUP and PUSH stages, spec §4.6) before the FIFO push is
-    // staged: 1 + 2 = 3 evaluate/commit pairs put the result in the FIFO. Only
-    // the first of the three is compute — the compute slot is already free
-    // across the other two, which is the point of the assertions below.
-    for (int k = 0; k < 3; ++k) {
+    // The cursor-INIT cycle plus 1 iteration, then the finished value traverses
+    // the two-cycle completion post pipe (the FIXUP and PUSH stages, spec §4.6)
+    // before the FIFO push is staged: 1 + 1 + 2 = 4 evaluate/commit pairs put
+    // the result in the FIFO. Only the first two of the four are compute — the
+    // compute slot is already free across the other two, which is the point of
+    // the assertions below.
+    for (int k = 0; k < 4; ++k) {
         div.seed_next();
         div.evaluate();
         div.commit();

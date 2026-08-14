@@ -4,11 +4,12 @@
 // Operand-faithful replica of DivideUnit::compute_iterations (the timing-model
 // source of truth in sim/src/timing/divide_unit.cpp) for the single-lane
 // scalar case used by synthetic divide benchmarks. DIVIDE is variable-latency
-// per spec §4.6: a warp's busy duration is
+// per spec §4.6: a warp's iteration count is
 //   clamp(max over 32 lanes of iters(lane), 1, 32)
-// and the single-slot divide unit serves one divide at a time, so a run's
-// div_stats.busy_cycles equals the SUM of every issued divide's iteration
-// count — NOT instructions × 32.
+// and its COMPUTE OCCUPANCY is that count plus the cursor-init cycle that
+// precedes the iterations (k + 1). The single-slot divide unit serves one
+// divide at a time, so a run's div_stats.busy_cycles equals the SUM of every
+// issued divide's occupancy — NOT instructions × 32.
 //
 // The early-out models a standard sequential FSM divider that skips the
 // dividend's leading zeros: iters = msb(|dividend|)+1, DIVISOR-INDEPENDENT.
@@ -57,6 +58,13 @@ inline uint32_t divide_iterations(int64_t dividend, bool is_signed) {
     const uint32_t iters =
         dividend_mag == 0 ? 1u : divide_msb_index(dividend_mag) + 1u;
     return std::clamp(iters, 1u, kMaxDivideIterations);
+}
+
+// Compute OCCUPANCY for one divide — what div_stats.busy_cycles accumulates:
+// the iteration count plus the cursor-init cycle between the dispatch face
+// and the iterations (spec §4.6; DivideUnit::accept charges k + 1).
+inline uint32_t divide_compute_occupancy(int64_t dividend, bool is_signed) {
+    return divide_iterations(dividend, is_signed) + 1u;
 }
 
 }  // namespace gpu_sim_bench
