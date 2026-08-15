@@ -197,11 +197,22 @@ module divide_unit (
     assign face_eff_act = (face_grp_act != '0) ? face_grp_act
                                                : {{(DGROUPS-1){1'b0}}, 1'b1};
 
-    // First active group as a ONE-HOT (isolate-lowest-set-bit — an 8-bit
-    // carry, far shallower than a priority encode feeding a binary-indexed
-    // select; every group consumer below is one-hot steered).
+    // First active group as a ONE-HOT, by per-bit prefix NOR (no carry, no
+    // fallback mux in front: bit g fires iff group g is active with nothing
+    // below it, and the no-active-group degenerate case folds into bit 0
+    // directly — each bit is one wide gate off face_grp_act). face_eff_act
+    // keeps the fallback for the sequencer's rem_act_q seed.
     logic [DGROUPS-1:0] face_oh;
-    assign face_oh = face_eff_act & (~face_eff_act + DGROUPS'(1));
+    generate
+    for (gg = 0; gg < DGROUPS; gg++) begin : g_face_oh
+        if (gg == 0) begin : g_low
+            assign face_oh[gg] = face_grp_act[0] || (face_grp_act == '0);
+        end else begin : g_hi
+            assign face_oh[gg] = face_grp_act[gg]
+                              && (face_grp_act[gg-1:0] == '0);
+        end
+    end
+    endgenerate
 
     // =========================================================================
     // The captured op: operand ranks, sideband, group sequencer state
@@ -246,9 +257,18 @@ module divide_unit (
     logic [DGROUPS-1:0]   grp_oh_q;
     logic [DGROUPS-1:0]   rem_act_q;
 
-    // The next remaining group, one-hot (isolate-lowest-set-bit).
+    // The next remaining group, one-hot (per-bit prefix NOR off the
+    // REGISTERED remaining-groups mask — same form as face_oh, no carry).
     logic [DGROUPS-1:0] next_oh;
-    assign next_oh = rem_act_q & (~rem_act_q + DGROUPS'(1));
+    generate
+    for (gg = 0; gg < DGROUPS; gg++) begin : g_next_oh
+        if (gg == 0) begin : g_low
+            assign next_oh[gg] = rem_act_q[0];
+        end else begin : g_hi
+            assign next_oh[gg] = rem_act_q[gg] && (rem_act_q[gg-1:0] == '0);
+        end
+    end
+    endgenerate
     logic last_group;
     assign last_group = (rem_act_q == '0);
 
@@ -309,21 +329,19 @@ module divide_unit (
     logic [DLANES-1:0]             sel_s1n_q;
     logic [DLANES-1:0]             sel_s2n_q;
 
-    logic [DGROUPS-1:0] sel_oh;
+    // The steer plane: `take` is absorbed into per-source one-hot terms —
+    // the face arm steers the dispatch inputs, the FIXUP arm the captured
+    // ranks — so no 2,048-bit 2:1 source mux ever stands under the select.
+    logic [DGROUPS-1:0] face_term;
+    logic [DGROUPS-1:0] rank_term;
     logic               sel_load;
     logic               sel_signed;
-    assign sel_oh     = take ? face_oh : next_oh;
+    assign face_term  = {DGROUPS{take}} & face_oh;
+    assign rank_term  = {DGROUPS{!take}} & next_oh;
     assign sel_load   = take || (fix_v_q && !last_group);
     assign sel_signed = take ? face_signed : cap_signed_q;
 
-    logic [OPERAND_W-1:0] sel_src1;
-    logic [OPERAND_W-1:0] sel_src2;
-    logic [LANES-1:0]     sel_src_mask;
-    assign sel_src1     = take ? dp_rs1_q : rs1_q;
-    assign sel_src2     = take ? dp_rs2_q : rs2_q;
-    assign sel_src_mask = take ? dp_bundle_q.active_mask : cap_mask_q;
-
-    // One-hot AND-OR select of the group's slice from each source.
+    // One-hot AND-OR select of the group's slice, both sources in one plane.
     logic [DLANES-1:0][WORD_W-1:0] sel_pick1;
     logic [DLANES-1:0][WORD_W-1:0] sel_pick2;
     logic [DLANES-1:0]             sel_pick_act;
@@ -333,12 +351,20 @@ module divide_unit (
         sel_pick_act = '0;
         for (int g = 0; g < int'(DGROUPS); g++) begin
             for (int j = 0; j < int'(DLANES); j++) begin
-                if (sel_oh[g]) begin
+                if (face_term[g]) begin
                     sel_pick1[j] |=
-                        sel_src1[(g*int'(DLANES)+j)*int'(WORD_W) +: WORD_W];
+                        dp_rs1_q[(g*int'(DLANES)+j)*int'(WORD_W) +: WORD_W];
                     sel_pick2[j] |=
-                        sel_src2[(g*int'(DLANES)+j)*int'(WORD_W) +: WORD_W];
-                    sel_pick_act[j] |= sel_src_mask[g*int'(DLANES)+j];
+                        dp_rs2_q[(g*int'(DLANES)+j)*int'(WORD_W) +: WORD_W];
+                    sel_pick_act[j] |=
+                        dp_bundle_q.active_mask[g*int'(DLANES)+j];
+                end
+                if (rank_term[g]) begin
+                    sel_pick1[j] |=
+                        rs1_q[(g*int'(DLANES)+j)*int'(WORD_W) +: WORD_W];
+                    sel_pick2[j] |=
+                        rs2_q[(g*int'(DLANES)+j)*int'(WORD_W) +: WORD_W];
+                    sel_pick_act[j] |= cap_mask_q[g*int'(DLANES)+j];
                 end
             end
         end
