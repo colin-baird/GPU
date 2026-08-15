@@ -411,9 +411,9 @@ public:
         // writeback-stall freeze, where a frozen unit early-returns from
         // commit() (spec sec 4.7). Without this, a push/pop staged in the
         // frozen cycle's evaluate() would survive uncommitted and re-stack on
-        // the next re-evaluated cycle (the DivideUnit completion FIFO and the
-        // TENSOR orchestrator FIFO both stage in evaluate() and freeze in
-        // commit(), so the leak would breach their load-proof depth bounds).
+        // the next re-evaluated cycle (the TENSOR orchestrator FIFO stages in
+        // evaluate() and freezes in commit(), so the leak would breach its
+        // load-proof depth bound).
         // Discarding it here makes a frozen cycle re-derive identically.
         staged_pushes_.clear();
         pops_ = 0;

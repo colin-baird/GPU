@@ -71,9 +71,9 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME fifo_reg TOP fifo_reg FLIST fifo_reg.f)
     add_rtl_unit(NAME fifo_ram TOP fifo_ram FLIST fifo_ram.f)
     add_rtl_unit(NAME fifo_mlab TOP fifo_mlab FLIST fifo_mlab.f)
-    # The divide completion FIFO's shape (spec §4.6): the widest consumer, at
-    # the full 32-row MLAB bank — a distinct elaboration point for the
-    # pointer/capture widths.
+    # The widest wide-shallow shape (the full 32-row MLAB bank, ~1 Kb
+    # records) — a distinct elaboration point for the pointer/capture widths.
+    # No current instantiation; the sibling stays gated for its next consumer.
     add_rtl_unit(NAME fifo_mlab_wide TOP fifo_mlab FLIST fifo_mlab.f
                  VFLAGS -GWIDTH=1064 -GDEPTH=32)
     add_rtl_unit(NAME butterfly_net TOP butterfly_net FLIST butterfly_net.f)
@@ -408,8 +408,8 @@ if(BUILD_TESTS AND VERILATOR_BIN)
 
         # fifo_mlab: the MLAB-ring sibling, same shared scenario suite + bound
         # SVA, at its own four parameterizations (DEPTH constrained to a power
-        # of two of at most 32 — 4, 8, 16, and the divide completion FIFO's
-        # full-bank 32), crossed with the rule-5 X-discipline double-run.
+        # of two of at most 32 — 4, 8, 16, and the full-bank 32), crossed
+        # with the rule-5 X-discipline double-run.
         set(FIFO_MLAB_SFX   d4w32 d8w20 d16w48 d32w48)
         set(FIFO_MLAB_DEPTH 4     8     16     32)
         set(FIFO_MLAB_WIDTH 32    20    48     48)
@@ -2296,7 +2296,7 @@ if(BUILD_TESTS)
 endif()
 
 
-# --- Divide unit (spec 4.5/4.6/4.7): fifo_mlab-backed completion FIFO +
+# --- Divide unit (spec 4.5/4.6/4.7): the narrow single-completion-slot
 # divide_unit ----------------------------------------------------------------
 # Registered as one self-contained appended block (L0 gate + the smoke TB in
 # both X modes), the spine's convention. fifo_mlab's own gates live in the
@@ -2328,7 +2328,7 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
     endforeach()
 endif()
 
-# Divide fit-probe top (P38): L0 lint + parse like every probe top.
+# Divide fit-probe top (P39): L0 lint + parse like every probe top.
 if(BUILD_TESTS)
     add_rtl_unit(NAME synth_probe_divide_unit TOP synth_probe_divide_unit
                  FLIST synth_probe_divide_unit.f)

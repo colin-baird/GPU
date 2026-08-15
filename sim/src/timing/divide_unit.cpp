@@ -32,51 +32,68 @@ uint64_t signed_magnitude(uint32_t raw) {
 }
 }  // namespace
 
-uint32_t DivideUnit::compute_iterations(const DispatchInput& input) {
-    // Radix-2 leading-zero-skip early-out, computed timing-side, modeling a
-    // standard sequential (restoring/non-restoring) FSM divider that starts at
-    // the dividend's most-significant set bit and emits one quotient bit per
-    // cycle down to bit 0. The iteration count is therefore the number of
-    // significant dividend bits and is DIVISOR-INDEPENDENT. Only ACTIVE lanes
-    // (§2.6) participate in the max-iterations reduction -- an inactive
-    // lane's dividend is stale and must not lengthen the operation. For each
-    // active lane:
-    //   iters = msb(|dividend|) + 1            (dividend's significant-bit count)
-    //   dividend == 0 -> 1                      (msb_index(0)==0, so 0+1==1)
-    // Div-by-zero is NOT special-cased here: a divisor-independent FSM iterates
-    // over the dividend regardless, and the architectural RV32M result (-1 /
-    // dividend) is produced by the functional model, not by this timing count.
-    // The per-warp count is clamp(max over active lanes, 1, kMaxDivideIterations).
+uint32_t DivideUnit::compute_cycles(const DispatchInput& input) {
+    // Narrow-datapath group schedule (spec §4.6): the warp's 32 lanes drain
+    // through kNumDivideLanes iterative lanes in kDivideLaneGroups sequential
+    // lane-groups. Each group with at least one ACTIVE lane (§2.6) charges
+    //   1 (INIT: lane select, magnitudes, cursor load)
+    // + k_g (radix-2 leading-zero-skip iterations)
+    // + 1 (FIXUP: sign restore into the result rank),
+    // where k_g models a sequential restoring FSM that starts at the group's
+    // deepest active dividend msb and emits one quotient bit per cycle down
+    // to bit 0 — so per lane iters = msb(|dividend|) + 1 (the significant-bit
+    // count, DIVISOR-INDEPENDENT; a zero dividend takes 1), and
+    // k_g = clamp(max over the group's active lanes, 1, kMaxGroupIterations).
+    // Groups with no active lane are skipped at zero cost — a stale
+    // masked-off dividend must not lengthen the operation. Signed ops
+    // (DIV/REM) use the dividend magnitude; unsigned ops (DIVU/REMU) the raw
+    // value. Div-by-zero is NOT special-cased: the FSM iterates over the
+    // dividend regardless, and the architectural RV32M result (-1 / dividend)
+    // is produced by the functional model, not by this timing count. A warp
+    // with no active lane degenerates to K = 3 (one idle group).
     const bool is_signed = (input.decoded.muldiv_op == MulDivOp::DIV ||
                             input.decoded.muldiv_op == MulDivOp::REM);
-    uint32_t warp_iters = 1;
-    for (uint32_t lane = 0; lane < WARP_SIZE; ++lane) {
-        if (!((input.trace.active_mask >> lane) & 1u)) continue;
-        const uint32_t raw_dividend = input.trace.div_dividend[lane];
-        const uint64_t dividend_mag =
-            is_signed ? signed_magnitude(raw_dividend) : raw_dividend;
-
-        const uint32_t lane_iters =
-            dividend_mag == 0 ? 1u : msb_index(dividend_mag) + 1u;
-        warp_iters = std::max(warp_iters, lane_iters);
+    uint32_t warp_cycles = 0;
+    for (uint32_t group = 0; group < kDivideLaneGroups; ++group) {
+        uint32_t group_iters = 0;
+        bool group_active = false;
+        for (uint32_t slot = 0; slot < kNumDivideLanes; ++slot) {
+            const uint32_t lane = group * kNumDivideLanes + slot;
+            if (lane >= WARP_SIZE) break;
+            if (!((input.trace.active_mask >> lane) & 1u)) continue;
+            group_active = true;
+            const uint32_t raw_dividend = input.trace.div_dividend[lane];
+            const uint64_t dividend_mag =
+                is_signed ? signed_magnitude(raw_dividend) : raw_dividend;
+            const uint32_t lane_iters =
+                dividend_mag == 0 ? 1u : msb_index(dividend_mag) + 1u;
+            group_iters = std::max(group_iters, lane_iters);
+        }
+        if (group_active) {
+            warp_cycles += std::clamp(group_iters, 1u, kMaxGroupIterations) + 2;
+        }
     }
-    return std::clamp(warp_iters, 1u, kMaxDivideIterations);
+    return warp_cycles == 0 ? 3u : warp_cycles;
 }
 
 void DivideUnit::accept(const DispatchInput& input, uint64_t cycle) {
-    // Writes only into the staged slot.
+    // Writes only into the staged slot. accept() is only reachable when the
+    // unit is idle end-to-end — the scheduler's issue gate reads
+    // current_busy(), which covers compute, the PUSH stage, and the buffered
+    // result (no completion overlap, spec §4.3/§4.6).
+    assert(!busy_.next() && post_cnt_.next() == 0 && !done_valid_.next() &&
+           "divide accepted while occupied — the scheduler's full-occupancy "
+           "busy gate must make this impossible");
     busy_.set_next(true);
-    // Variable latency: the radix-2 early-out resolves when all lanes
-    // finish; the +1 is the RTL's cursor-INIT cycle between the face and
-    // the iterations (compute occupancy k + 1 — the §4.6 count k itself is
-    // the iteration count).
-    cycles_remaining_.set_next(compute_iterations(input) + 1);
+    // Variable latency: the +1 on the per-warp group-schedule count K is the
+    // accept/face cycle itself (compute occupancy K + 1 — spec §4.6).
+    cycles_remaining_.set_next(compute_cycles(input) + 1);
     WritebackEntry& pr = pending_result_.next_mut();
     // A DIV/REM to x0 (rd==0) reserves no writeback slot at issue. Marking the
     // result invalid here makes evaluate()'s completion path skip the
-    // completion-FIFO push, so no spurious writeback obligation reaches the
+    // completion-slot load, so no spurious writeback obligation reaches the
     // arbiter (mirrors the ALU/MUL/TLOOKUP x0 guard). The divider is still
-    // occupied for its full iteration count.
+    // occupied for its full compute count.
     pr.valid = input.decoded.has_rd && input.decoded.rd != 0;
     pr.warp_id = input.warp_id;
     pr.dest_reg = input.decoded.rd;
@@ -86,12 +103,12 @@ void DivideUnit::accept(const DispatchInput& input, uint64_t cycle) {
     pr.raw_instruction = input.decoded.raw;
     pr.issue_cycle = cycle;
     // Compute the reserved-slot deadline NOW (at accept), so it is independent
-    // of the compute count k: the reserved writeback slot is fixed by the
-    // issue cycle alone (issue + kDivideLatency + 2). logical_cycle_.next() is
-    // this logical cycle's index (production calls accept() inside evaluate()
-    // after the top-of-evaluate increment; unit tests calling accept()
-    // directly read the seeded value, which is equally consistent). See
-    // kDeadlineOffset for the +31 derivation.
+    // of the compute count K: the reserved writeback slot is fixed by the
+    // issue cycle alone (issue + kDivideWorstCompute + 4). logical_cycle_.next()
+    // is this logical cycle's index (production calls accept() inside
+    // evaluate() after the top-of-evaluate increment; unit tests calling
+    // accept() directly read the seeded value, which is equally consistent).
+    // See kDeadlineOffset for the derivation.
     pending_deadline_.set_next(logical_cycle_.next() + kDeadlineOffset);
     // div_stats.instructions is incremented in commit() (gated on
     // accepted_this_cycle_), not here.
@@ -112,21 +129,22 @@ void DivideUnit::evaluate() {
         }
     }
 
-    // The completion post pipe — the RTL's FIXUP and PUSH stages — advances
-    // ahead of the compute body so a same-tick compute finish loads a fresh
-    // count rather than decrementing it. When the pipe drains, stage the
-    // FIFO push with the reserved-slot deadline (absolute logical time).
+    // The completion PUSH stage — the RTL's result rank -> completion-slot
+    // register move — advances ahead of the compute body so a same-tick
+    // compute finish loads a fresh count rather than decrementing it. When
+    // the stage drains, stage the completion-slot load with the
+    // reserved-slot deadline (absolute logical time).
     if (post_cnt_.next() > 0) {
         post_cnt_.next_mut()--;
         if (post_cnt_.next() == 0) {
-            assert(completion_fifo_.current_size() + completion_fifo_.pushes_staged()
-                       < kCompletionFifoDepth &&
-                   "divide completion FIFO overflow — bound is load-proof "
-                   "(see spec §4.6, Completion-FIFO depth bound)");
-            CompletedDivide done;
+            assert(!done_valid_.next() &&
+                   "divide completion slot occupied at load — the "
+                   "full-occupancy busy gate keeps a successor out until "
+                   "the previous result drains");
+            done_valid_.set_next(true);
+            CompletedDivide& done = done_.next_mut();
             done.result = post_result_.next();
-            done.deadline = post_deadline_.next();  // fixed at accept (k-independent)
-            completion_fifo_.stage_push(done);
+            done.deadline = post_deadline_.next();  // fixed at accept (K-independent)
         }
     }
 
@@ -139,17 +157,16 @@ void DivideUnit::evaluate() {
         cycles_remaining_.next_mut()--;
         if (cycles_remaining_.next() == 0) {
             // Compute finished: free the compute slot and hand the result to
-            // the post pipe ONLY if it actually writes back — a DIV/REM to
+            // the PUSH stage ONLY if it actually writes back — a DIV/REM to
             // x0 produces no architectural write and reserved no bitmap
-            // slot, so it must not enqueue a writeback obligation. The pipe
-            // is single-slot by the §4.3 travel-window spacing (a successor
-            // cannot complete within two cycles of this finish).
+            // slot, so it must not enqueue a writeback obligation. The stage
+            // is free by construction: the full-occupancy busy gate keeps a
+            // successor out until the previous result drains.
             if (pending_result_.next().valid) {
                 assert(post_cnt_.next() == 0 &&
-                       "divide completion post pipe collision — the §4.3 "
-                       "issue spacing keeps successive completions >= 3 "
-                       "cycles apart");
-                post_cnt_.set_next(2);
+                       "divide PUSH stage collision — the full-occupancy "
+                       "busy gate keeps successive completions apart");
+                post_cnt_.set_next(1);
                 post_result_.set_next(pending_result_.next());
                 post_deadline_.set_next(pending_deadline_.next());
             }
@@ -165,19 +182,18 @@ void DivideUnit::commit() {
     // (no loser), and it is the LOSER (holds) when a load preempts a due
     // divide. So the divide is NEVER consumed while a stall is asserted —
     // there is no winner-exemption case. On a stalled cycle hold: the
-    // completion FIFO + the staged pop and all iterative state are retained
+    // completion slot + the staged clear and all iterative state are retained
     // and re-derived identically next cycle (logical_cycle_ also holds, so
-    // deadlines stay aligned with the frozen bitmap).
+    // the deadline stays aligned with the frozen bitmap).
     if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
         return;
     }
 
-    // Apply the REGISTERED completion-FIFO pop driven by consume_result() this
-    // cycle (gather-buffer-style). The pop is staged on the RegFifo and
-    // commit_all() below applies it (pop-then-push). reset() the wire at the
-    // cycle boundary.
+    // Apply the REGISTERED completion-slot clear driven by consume_result()
+    // this cycle (gather-buffer-style). commit_all() below applies the staged
+    // value. reset() the wire at the cycle boundary.
     if (next_drain_.value().valid) {
-        completion_fifo_.stage_pop();
+        done_valid_.set_next(false);
     }
     next_drain_.reset();
 
@@ -193,39 +209,32 @@ void DivideUnit::commit() {
     accepted_this_cycle_.reset();
 
     commit_all();
-
-    // High-water mark of the committed completion-FIFO occupancy (validates
-    // the §3 bound at runtime). Read after commit_all() so the just-applied
-    // push/pop are reflected. sim-instrumentation.
-    if (completion_fifo_.current_size() >
-        stats_.divide_completion_fifo_max_occupancy) {
-        stats_.divide_completion_fifo_max_occupancy =
-            completion_fifo_.current_size();
-    }
 }
 
 bool DivideUnit::current_has_result() const {
-    // REGISTERED unit->arbiter edge — committed state. Non-empty FIFO means a
-    // result is available for an opportunistic (or due) drain.
-    return !completion_fifo_.current_empty();
+    // REGISTERED unit->arbiter edge — committed state. An occupied completion
+    // slot means a result is available for an opportunistic (or due) drain.
+    return done_valid_.current();
 }
 
 bool DivideUnit::current_writeback_due() const {
-    // REGISTERED unit->arbiter edge — committed state. The front MUST drain
-    // this cycle iff its reserved-slot deadline has arrived in logical time.
-    return !completion_fifo_.current_empty() &&
-           logical_cycle_.current() >= completion_fifo_.current_front().deadline;
+    // REGISTERED unit->arbiter edge — committed state. The buffered result
+    // MUST drain this cycle iff its reserved-slot deadline has arrived in
+    // logical time.
+    return done_valid_.current() &&
+           logical_cycle_.current() >= done_.current().deadline;
 }
 
 WritebackEntry DivideUnit::consume_result() {
-    // Pure read of the committed FIFO front; stages the pop via next_drain_,
-    // applied by commit() (mirrors LoadGatherBufferFile::consume_result
-    // driving next_release_). The arbiter runs at sweep position #1 and the
-    // divide unit commits later in the tick, so the staged pop lands at
-    // div_->commit(), which runs before wb_arbiter_->commit() in the commit
-    // sweep. Caller must check current_has_result() first.
+    // Pure read of the committed completion slot; stages the clear via
+    // next_drain_, applied by commit() (mirrors LoadGatherBufferFile::
+    // consume_result driving next_release_). The arbiter runs at sweep
+    // position #1 and the divide unit commits later in the tick, so the
+    // staged clear lands at div_->commit(), which runs before
+    // wb_arbiter_->commit() in the commit sweep. Caller must check
+    // current_has_result() first.
     next_drain_.drive(DivideDrainRequest{true});
-    return completion_fifo_.current_front().result;
+    return done_.current().result;
 }
 
 } // namespace gpu_sim

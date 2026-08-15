@@ -1,35 +1,32 @@
-// synth_probe_divide_unit — standalone fit probe for the iterative divide
-// unit + local dispatch controller (spec §4.5/§4.6): the 32-lane radix-2
-// early-out restoring divider, the fifo_mlab completion FIFO (1,064 x 32)
-// with its deadline rail, and the §4.6/§4.7 dv_* client face.
+// synth_probe_divide_unit — standalone fit probe for the narrow iterative
+// divide unit + local dispatch controller (spec §4.5/§4.6): the 4-lane /
+// 8-sequential-group radix-2 early-out divider with its single completion
+// slot, reserved-slot down-counter, and the §4.6/§4.7 dv_* client face.
 //
 // WHAT THIS PROBE EXISTS TO ANSWER. Three things.
 //
-//   1. THE MLAB RING COST, as a design rule: mlab == 54 — the completion
-//      FIFO's one prim_ram_mlab bank at ceil(1064/20), and NOTHING else.
-//      A 55th block means the deadline rail's 32 x 6 compacted shift array
-//      (constant-index reads — not a RAM shape) was inferred into memory
-//      behind the design's back (rule 2); m10k == 0 and dsp == 0 likewise —
-//      the divider is subtract/select fabric, no multiplier anywhere.
+//   1. STORAGE PURITY, as a design rule: m10k == 0, mlab == 0, dsp == 0.
+//      The narrow unit instantiates NO storage wrapper — the operand ranks,
+//      lane state, drain registers and the down-counter are all flops, and
+//      a restoring divider is subtract/select fabric. Any block anywhere is
+//      behind-the-back inference (rule 2).
 //
-//   2. THE FABRIC PRICE of a warp-wide serial divider, measured not
-//      bracketed: 32 lanes x (a 34-bit trial subtract, the cursor AND-OR
-//      bit select, two conditional-negate adders and ~162 state flops),
-//      plus the 1,064-bit FIFO head rank. This is the number the
-//      resource-pressure ledger needs.
+//   2. THE FABRIC PRICE of the narrow datapath, measured not bracketed:
+//      ~2 Kb of operand capture, 4 lanes x (a 34-bit trial subtract, the
+//      cursor select, two conditional negates, ~165 state flops), the 8:1
+//      group operand select, and the 1,064-bit drain rank. This is the
+//      number the resource-pressure ledger needs against the wide
+//      datapath's measured price.
 //
 //   3. THE TIMING, as a gate — worst_setup_slack_ns >= 0 at 150 MHz
-//      (leaf-unit policy, standard effort). The pre-registered watch
-//      classes: (a) the COMPLETION path — the last iteration's trial
-//      subtract -> keep/restore select -> sign-restore negate -> REM/DIV
-//      select -> FIFO din and the head-bypass capture (two carry chains in
-//      series; the pre-named schedule-free remedy computes D-R' and -R'
-//      beside R'-D and picks at the end, deleting the serial negate);
-//      (b) the FACE path — operand negate -> the no_higher suffix chain ->
-//      cursor init rank; (c) the ITERATION recurrence — cursor AND-OR bit
-//      select -> 34-bit subtract -> restore mux, which must close in one
-//      cycle by construction; (d) the MLAB asynchronous read into the head
-//      register capture.
+//      (leaf-unit policy, standard effort). Pre-registered watch classes:
+//      (a) the INIT cone — the registered group pointer's 8:1 operand
+//      select -> sign/magnitude negate -> per-bit msb reductions ->
+//      cursor_q (the deepest single-cycle cone by construction);
+//      (b) the ITERATION recurrence — the pre-registered abit_q into the
+//      34-bit subtract -> keep/restore mux -> r_q;
+//      (c) the FIXUP fan-out — 4 conditional negates steering the 8-way
+//      group demux into the 1,024-bit drain rank's enables.
 //
 // HARNESS SHAPE — the standing probe rules (the P35 idiom): shift-chain
 // stimulus, a dont_merge input re-rank (parallel, freely placeable

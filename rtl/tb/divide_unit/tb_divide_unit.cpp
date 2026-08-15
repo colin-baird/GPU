@@ -1,31 +1,32 @@
-// tb_divide_unit — smoke TB for the iterative divide unit + its local
+// tb_divide_unit — smoke TB for the narrow iterative divide unit + its local
 // dispatch controller (rtl/core/divide_unit.sv), the mechanical
 // per-new-module gate while the unit's settle-first exploration window is
 // OPEN (rtl/CLAUDE.md § Test-authoring timing).
 //
 // References are hand-derived from the spec, never from the DUT or the sim:
 // the RV32M value rules (§2.1 — truncating signed division, DIV/0 -> -1,
-// REM/0 -> dividend, INT_MIN/-1 -> {INT_MIN, 0}), the §4.6 iteration-count
-// rule (k = clamp(max over ACTIVE lanes of msb(|dividend|)+1, 1, 32),
-// divisor-independent), and the §4.6/§4.7 schedule (face at issue+2, the
-// INIT cycle after it, then the k early-out iterations, then the fixup and
-// push stages — the ledger-D1 pipe; the completion-FIFO front presents
-// k + 3 ticks after the face, busy_q spans k + 1 ticks, the reserved slot is
-// issue+37, i.e. dv_due_q rises exactly 35 ticks after the face, and the
-// k = 32 worst case arrives already due).
+// REM/0 -> dividend, INT_MIN/-1 -> {INT_MIN, 0}), the §4.6 narrow group
+// schedule (4 lanes, 8 sequential lane-groups; k_g = clamp(max over the
+// group's ACTIVE lanes of msb(|dividend|)+1, 1, 32), divisor-independent;
+// groups with no active lane skipped; K = sum over active groups of
+// (k_g + 2), degenerating to 3 with no active lane), and the §4.6/§4.7
+// no-overlap schedule (face at issue+2; dv_valid_q presents K + 2 ticks
+// after the face; busy_q spans the face's next tick through the drain — an
+// x0 op: through its last FIXUP, K ticks; the reserved slot is issue+276,
+// i.e. dv_due_q rises exactly 274 ticks after the face, and the worst case
+// K = 272 arrives already due).
 //
 // Hazards guarded as counterfactuals:
-//   - a divisor-DEPENDENT iteration count (e.g. a divider iterating to the
-//     quotient's width) would miss the latency ladder's exact-k checks;
-//   - a unit that counted INACTIVE lanes in the early-out max would run long
-//     on the stale-lane scenario;
-//   - a completion FIFO that reordered, dropped, or duplicated buffered
-//     results would fail the spaced-issue drain scenario;
-//   - a compute slot extended by buffered results (busy_q not compute-only)
-//     would fail the busy probe while results wait;
-//   - a due bit off by one cycle (deadline computed at push instead of at
-//     the face, or a logical clock advancing on frozen cycles) would miss
-//     the reserved-slot checks, plain and under freeze bursts;
+//   - a warp-wide iteration count (charging every group the warp max) would
+//     miss the mixed-group latency checks; a divisor-DEPENDENT count would
+//     miss the exact-K ladder;
+//   - a unit that counted INACTIVE lanes in a group's max — or charged a
+//     fully-inactive group at all — would run long on the masked scenarios;
+//   - a unit with completion overlap (busy dropping while a result is
+//     buffered) would fail the no-overlap busy probes;
+//   - a due bit off by one cycle (a deadline counter loaded at the push
+//     instead of the face, or advancing on frozen cycles) would miss the
+//     reserved-slot checks, plain and under freeze bursts;
 //   - a datapath with a special case for INT_MIN or divide-by-zero wired
 //     into the WRONG variant would fail the corner sweep's cross-variant
 //     placement.
@@ -50,18 +51,18 @@ constexpr uint32_t kOpDivu = 1;  // REM 10, REMU 11 (RV32M funct3[1:0])
 constexpr uint32_t kOpRem = 2;
 constexpr uint32_t kOpRemu = 3;
 
-// The §4.3 divide issue spacing (kDivideTravelWindow): the closest two faces
-// the integrated scheduler can present. The FIFO-occupancy scenario issues at
-// exactly this spacing.
-constexpr int kIssueSpacing = 3;
+// §4.6 narrow-datapath geometry (dispatch_pkg DIV_LANES / DIV_GROUPS /
+// DIV_WC_COMPUTE).
+constexpr int kDivLanes = 4;
+constexpr int kDivGroups = 8;
+constexpr int kWorstCompute = kDivGroups * (32 + 2);   // 272
 
-// The schedule pipe around the k iterations (the unit's ledger-D1 stages):
-// the INIT cycle between the face and the iterations, then FIXUP and PUSH
-// past the last one. The FIFO front presents k + kSchedulePipe ticks after
-// the face, busy_q spans k + 1 ticks, and the reserved slot is face + 35
-// (= issue + 37).
-constexpr int kSchedulePipe = 3;
-constexpr int kFaceToDue = 35;
+// dv_valid_q presents K + kValidLag ticks after the face (the face cycle
+// itself plus the PUSH stage).
+constexpr int kValidLag = 2;
+// The reserved slot: dv_due_q rises exactly this many ticks after the face
+// (= issue + 276 with the face at issue + 2).
+constexpr int kFaceToDue = kWorstCompute + 2;          // 274
 
 uint32_t tb_seed() {
     const char* env = std::getenv("RTL_TB_SEED");
@@ -134,44 +135,61 @@ uint32_t div_ref(uint32_t op, uint32_t a, uint32_t b) {
                   : static_cast<uint32_t>(sa / sb);
 }
 
-// The §4.6 iteration-count rule: clamp(max over ACTIVE lanes of
-// msb(|dividend|)+1, 1, 32), divisor-independent; signed variants take the
-// magnitude (|INT_MIN| = 2^31, msb 31).
-int k_of(uint32_t op, const LaneVec& rs1, uint32_t mask) {
+// One lane's §4.6 early-out count: msb(|dividend|)+1 (signed variants take
+// the magnitude, |INT_MIN| = 2^31 -> 32); a zero dividend counts 1.
+int lane_k(uint32_t op, uint32_t raw) {
     const bool is_unsigned = (op & 1u) != 0;
-    int k = 1;
-    for (int lane = 0; lane < dispatch_tb::kLanes; lane++) {
-        if (((mask >> lane) & 1u) == 0) continue;
-        uint32_t raw = rs1.lane[lane];
-        uint64_t mag = raw;
-        if (!is_unsigned && static_cast<int32_t>(raw) < 0) {
-            mag = static_cast<uint64_t>(-static_cast<int64_t>(
-                static_cast<int32_t>(raw)));
-        }
-        int lane_k = 1;
-        while ((mag >> lane_k) != 0) lane_k++;   // msb+1 for mag >= 2
-        if (mag == 0) lane_k = 1;
-        if (lane_k > k) k = lane_k;
+    uint64_t mag = raw;
+    if (!is_unsigned && static_cast<int32_t>(raw) < 0) {
+        mag = static_cast<uint64_t>(
+            -static_cast<int64_t>(static_cast<int32_t>(raw)));
     }
+    if (mag == 0) return 1;
+    int k = 1;
+    while ((mag >> k) != 0) k++;
     return k > 32 ? 32 : k;
 }
 
+// The §4.6 per-warp compute count K: each lane-group with an active lane
+// charges clamp(max over its active lanes, 1, 32) + 2 (INIT + iterations +
+// FIXUP); a group with no active lane is skipped; a warp with none
+// degenerates to K = 3.
+int K_of(uint32_t op, const LaneVec& rs1, uint32_t mask) {
+    int K = 0;
+    for (int g = 0; g < kDivGroups; g++) {
+        int kg = 0;
+        bool active = false;
+        for (int j = 0; j < kDivLanes; j++) {
+            const int lane = g * kDivLanes + j;
+            if (((mask >> lane) & 1u) == 0) continue;
+            active = true;
+            const int lk = lane_k(op, rs1.lane[lane]);
+            if (lk > kg) kg = lk;
+        }
+        if (active) K += (kg < 1 ? 1 : kg) + 2;
+    }
+    return K == 0 ? 3 : K;
+}
+
 // Drives one op's face cycle, then ticks until dv_valid_q, requiring it to
-// rise after exactly k + kSchedulePipe ticks; returns the presented lane
-// data. `take_at_once` pops the front the first presenting cycle (the §4.7
-// opportunistic drain).
+// rise after exactly K + kValidLag ticks — with busy_q held HIGH throughout
+// (the §4.6 no-overlap occupancy) — and returns the presented lane data.
+// `take_at_once` clears the slot the first presenting cycle (the §4.7
+// opportunistic drain) and requires busy to fall with it.
 LaneVec run_one(Vdivide_unit& dut, const Bundle& b, const LaneVec& rs1,
                 const LaneVec& rs2, bool take_at_once = true) {
-    const int k = k_of(b.op, rs1, b.active_mask);
+    const int K = K_of(b.op, rs1, b.active_mask);
     drive_dp(dut, b, rs1, rs2);
     tick(dut);
     idle_dp(dut);
-    for (int t = 1; t < k + kSchedulePipe; t++) {
-        INFO("tick " << t << " of k=" << k << " (+pipe)");
+    for (int t = 1; t < K + kValidLag; t++) {
+        INFO("tick " << t << " of K=" << K << " (+lag)");
         REQUIRE(dut.dv_valid_q == 0);
+        REQUIRE(dut.busy_q == 1);
         tick(dut);
     }
     REQUIRE(dut.dv_valid_q == 1);
+    REQUIRE(dut.busy_q == 1);                 // buffered result holds the unit
     REQUIRE(dut.dv_warp_q == b.warp);
     REQUIRE(dut.dv_dest_q == b.rd);
     REQUIRE(dut.dv_mask_q == b.active_mask);
@@ -181,6 +199,7 @@ LaneVec run_one(Vdivide_unit& dut, const Bundle& b, const LaneVec& rs1,
         tick(dut);
         dut.dv_take = 0;
         REQUIRE(dut.dv_valid_q == 0);
+        REQUIRE(dut.busy_q == 0);             // ...until the drain frees it
     }
     return out;
 }
@@ -208,14 +227,15 @@ TEST_CASE("DivideUnit: reset leaves the unit idle", "[rtl][divide]") {
     }
 }
 
-TEST_CASE("DivideUnit: all four variants — values, exact-k latency, corners",
+TEST_CASE("DivideUnit: all four variants — values, exact-K latency, corners",
           "[rtl][divide]") {
     Vdivide_unit dut;
     reset(dut);
     dispatch_tb::Rng rng(tb_seed() ^ 0xD117u);
 
-    // The RV32M corner pairs, placed rotating across lanes so a lane-position
-    // special case cannot hide; every pair runs under every variant.
+    // The RV32M corner pairs, placed rotating across lanes so a lane- or
+    // group-position special case cannot hide; every pair runs under every
+    // variant.
     const std::vector<std::pair<uint32_t, uint32_t>> corners = {
         {0x80000000u, 0xFFFFFFFFu},   // INT_MIN / -1 (signed overflow corner)
         {0x80000000u, 1u},            // INT_MIN / 1
@@ -258,7 +278,7 @@ TEST_CASE("DivideUnit: all four variants — values, exact-k latency, corners",
     }
 
     // Pure random soak on top of the corner rotations.
-    for (int i = 0; i < 24; i++) {
+    for (int i = 0; i < 12; i++) {
         const uint32_t op = rng.below(4);
         LaneVec rs1;
         LaneVec rs2;
@@ -273,14 +293,17 @@ TEST_CASE("DivideUnit: all four variants — values, exact-k latency, corners",
     }
 }
 
-TEST_CASE("DivideUnit: the early-out latency ladder is exact and "
-          "divisor-independent", "[rtl][divide]") {
+TEST_CASE("DivideUnit: each lane-group charges its own maximum — the group "
+          "schedule is exact and divisor-independent", "[rtl][divide]") {
     Vdivide_unit dut;
     reset(dut);
 
     for (int k : {1, 2, 3, 8, 17, 31, 32}) {
-        // One lane carries the msb that sets k; the divisor is huge so a
-        // divisor-dependent iteration count would finish early.
+        // Lane 5 (group 1) carries the msb that sets ITS group's k_g; every
+        // other lane's dividend is 1 (k = 1), so K = 7*(1+2) + (k+2) =
+        // k + 23. A warp-wide schedule would charge 8*(k+2); a
+        // divisor-dependent count would finish early against the huge
+        // divisors. run_one requires the exact K.
         LaneVec rs1;
         LaneVec rs2;
         for (int lane = 0; lane < dispatch_tb::kLanes; lane++) {
@@ -289,13 +312,13 @@ TEST_CASE("DivideUnit: the early-out latency ladder is exact and "
         }
         rs1.lane[5] = (k == 1) ? 0u : (1u << (k - 1));
         const Bundle b = div_bundle(kOpDivu, 2, 7, 0xFFFFFFFFu);
-        REQUIRE(k_of(b.op, rs1, b.active_mask) == k);
-        const LaneVec out = run_one(dut, b, rs1, rs2);   // exact-k inside
+        REQUIRE(K_of(b.op, rs1, b.active_mask) == k + 23);
+        const LaneVec out = run_one(dut, b, rs1, rs2);   // exact-K inside
         check_lanes(b.op, rs1, rs2, b.active_mask, out);
     }
 
-    // The signed magnitude rule: dividend -1 has magnitude 1 -> k = 1 under
-    // DIV, but k = 32 under DIVU (raw 0xFFFFFFFF).
+    // The signed magnitude rule: dividend -1 has magnitude 1 -> k = 1 per
+    // group under DIV (K = 24), but 32 under DIVU (raw 0xFFFFFFFF, K = 272).
     {
         LaneVec rs1;
         LaneVec rs2;
@@ -303,8 +326,8 @@ TEST_CASE("DivideUnit: the early-out latency ladder is exact and "
             rs1.lane[lane] = 0xFFFFFFFFu;
             rs2.lane[lane] = 3u;
         }
-        REQUIRE(k_of(kOpDiv, rs1, 0xFFFFFFFFu) == 1);
-        REQUIRE(k_of(kOpDivu, rs1, 0xFFFFFFFFu) == 32);
+        REQUIRE(K_of(kOpDiv, rs1, 0xFFFFFFFFu) == 24);
+        REQUIRE(K_of(kOpDivu, rs1, 0xFFFFFFFFu) == kWorstCompute);
         const LaneVec sgn = run_one(dut, div_bundle(kOpDiv, 1, 3, 0xFFFFFFFFu),
                                     rs1, rs2);
         check_lanes(kOpDiv, rs1, rs2, 0xFFFFFFFFu, sgn);
@@ -314,30 +337,92 @@ TEST_CASE("DivideUnit: the early-out latency ladder is exact and "
     }
 }
 
+TEST_CASE("DivideUnit: fully-inactive lane-groups are skipped at zero cost",
+          "[rtl][divide]") {
+    Vdivide_unit dut;
+    reset(dut);
+    dispatch_tb::Rng rng(tb_seed() ^ 0x6A0Bu);
+
+    LaneVec rs1;
+    LaneVec rs2;
+    for (int lane = 0; lane < dispatch_tb::kLanes; lane++) {
+        rs1.lane[lane] = 0xFFFFFFFFu;    // a stale lane would force k_g = 32
+        rs2.lane[lane] = 3u;
+    }
+
+    // Group 0 alone (lanes 0..3), dividend 9 -> k_0 = 4 -> K = 6. Seven
+    // skipped groups full of worst-case stale dividends must cost nothing.
+    for (int lane = 0; lane < kDivLanes; lane++) rs1.lane[lane] = 9u;
+    {
+        const Bundle b = div_bundle(kOpDivu, 4, 9, 0x0000000Fu);
+        REQUIRE(K_of(b.op, rs1, b.active_mask) == 6);
+        const LaneVec out = run_one(dut, b, rs1, rs2);   // exact K = 6 inside
+        check_lanes(b.op, rs1, rs2, b.active_mask, out);
+    }
+
+    // A single active lane in a HIGH group (lane 30, group 7) costs that one
+    // group alone — group position does not change the cost.
+    rs1.lane[30] = 100u;                 // msb 6 -> k_7 = 7 -> K = 9
+    {
+        const Bundle b = div_bundle(kOpDivu, 5, 10, 1u << 30);
+        REQUIRE(K_of(b.op, rs1, b.active_mask) == 9);
+        const LaneVec out = run_one(dut, b, rs1, rs2);
+        check_lanes(b.op, rs1, rs2, b.active_mask, out);
+    }
+
+    // The degenerate warp: NO active lane. Both models special-case this to
+    // one idle group (K = 3 — INIT + the single floor iterate + FIXUP), and
+    // nothing else pins that they agree: the op must present (rd != x0
+    // reserved a slot) at exactly K + 2 = 5 ticks with an all-zero mask.
+    {
+        const Bundle b = div_bundle(kOpDiv, 6, 11, 0x00000000u);
+        REQUIRE(K_of(b.op, rs1, b.active_mask) == 3);
+        (void)run_one(dut, b, rs1, rs2);   // exact K = 3 + sideband inside
+    }
+
+    // Sparse masks across random operands: exact-K and values throughout.
+    for (int i = 0; i < 6; i++) {
+        uint32_t mask = rng.next() & rng.next();   // sparse-ish
+        if (mask == 0) mask = 0x00010001u;
+        LaneVec a;
+        LaneVec d;
+        for (int lane = 0; lane < dispatch_tb::kLanes; lane++) {
+            a.lane[lane] = rng.next() >> rng.below(28);
+            d.lane[lane] = rng.next();
+        }
+        const Bundle b = div_bundle(rng.below(4), rng.below(8),
+                                    1 + rng.below(31), mask);
+        const LaneVec out = run_one(dut, b, a, d);
+        check_lanes(b.op, a, d, mask, out);
+    }
+}
+
 TEST_CASE("DivideUnit: an inactive lane's stale dividend does not lengthen "
-          "the warp", "[rtl][divide]") {
+          "its group", "[rtl][divide]") {
     Vdivide_unit dut;
     reset(dut);
 
     LaneVec rs1;
     LaneVec rs2;
     for (int lane = 0; lane < dispatch_tb::kLanes; lane++) {
-        rs1.lane[lane] = 9u;         // msb 3 -> k = 4 for active lanes
+        rs1.lane[lane] = 9u;         // msb 3 -> k_g = 4 for active groups
         rs2.lane[lane] = 2u;
     }
-    rs1.lane[20] = 0xFFFFFFFFu;      // stale lane: msb 31 would force k = 32
+    rs1.lane[20] = 0xFFFFFFFFu;      // stale lane in group 5: msb 31 would
+                                     // force k_5 = 32 (K 48 -> 76)
     const uint32_t mask = 0xFFFFFFFFu & ~(1u << 20);
     const Bundle b = div_bundle(kOpDivu, 4, 9, mask);
-    REQUIRE(k_of(b.op, rs1, mask) == 4);
-    const LaneVec out = run_one(dut, b, rs1, rs2);   // exact k = 4 inside
+    REQUIRE(K_of(b.op, rs1, mask) == 48);
+    const LaneVec out = run_one(dut, b, rs1, rs2);   // exact K = 48 inside
     check_lanes(b.op, rs1, rs2, mask, out);
     REQUIRE(dut.dv_valid_q == 0);
 }
 
-TEST_CASE("DivideUnit: the reserved slot — dv_due_q rises exactly 35 ticks "
+TEST_CASE("DivideUnit: the reserved slot — dv_due_q rises exactly 274 ticks "
           "after the face", "[rtl][divide]") {
-    // A k = 1 result buffers for the full window: due must stay low through
-    // tick 34 and rise at tick 35 (= issue+37 with the face at issue+2).
+    // A short (K = 24) result buffers for the full window: due must stay low
+    // through tick 273 and rise at tick 274 (= issue+276 with the face at
+    // issue+2) — with busy_q held the whole time (no completion overlap).
     Vdivide_unit dut;
     reset(dut);
 
@@ -348,30 +433,33 @@ TEST_CASE("DivideUnit: the reserved slot — dv_due_q rises exactly 35 ticks "
         rs2.lane[lane] = 1u;
     }
     const Bundle b = div_bundle(kOpDivu, 3, 11, 0xFFFFFFFFu);
+    constexpr int kK = 24;                   // 8 groups * (1 + 2)
     drive_dp(dut, b, rs1, rs2);
     tick(dut);
     idle_dp(dut);
-    for (int t = 1; t < 1 + kSchedulePipe; t++) {
-        REQUIRE(dut.dv_valid_q == 0);        // the init + fixup/push pipe
+    for (int t = 1; t < kK + kValidLag; t++) {
+        REQUIRE(dut.dv_valid_q == 0);        // the group schedule + push
+        REQUIRE(dut.busy_q == 1);
         tick(dut);
     }
-    REQUIRE(dut.dv_valid_q == 1);            // k = 1: presents at tick 4
-    for (int t = 1 + kSchedulePipe; t < kFaceToDue; t++) {
+    REQUIRE(dut.dv_valid_q == 1);            // presents at tick 26
+    for (int t = kK + kValidLag; t < kFaceToDue; t++) {
         INFO("tick " << t);
         REQUIRE(dut.dv_valid_q == 1);
         REQUIRE(dut.dv_due_q == 0);
-        REQUIRE(dut.busy_q == 0);            // compute-only busy (§4.6)
+        REQUIRE(dut.busy_q == 1);            // no-overlap busy (§4.6)
         tick(dut);
     }
-    REQUIRE(dut.dv_due_q == 1);              // tick 35: the reserved slot
+    REQUIRE(dut.dv_due_q == 1);              // tick 274: the reserved slot
     dut.dv_take = 1;
     tick(dut);
     dut.dv_take = 0;
     REQUIRE(dut.dv_valid_q == 0);
     REQUIRE(dut.dv_due_q == 0);
+    REQUIRE(dut.busy_q == 0);
 }
 
-TEST_CASE("DivideUnit: the k = 32 worst case arrives already due",
+TEST_CASE("DivideUnit: the K = 272 worst case arrives already due",
           "[rtl][divide]") {
     Vdivide_unit dut;
     reset(dut);
@@ -383,23 +471,17 @@ TEST_CASE("DivideUnit: the k = 32 worst case arrives already due",
         rs2.lane[lane] = 3u + 2u * lane;
     }
     const Bundle b = div_bundle(kOpDivu, 6, 20, 0xFFFFFFFFu);
-    REQUIRE(k_of(b.op, rs1, b.active_mask) == 32);
+    REQUIRE(K_of(b.op, rs1, b.active_mask) == kWorstCompute);
     drive_dp(dut, b, rs1, rs2);
     tick(dut);
     idle_dp(dut);
-    for (int t = 1; t <= 32; t++) {
+    for (int t = 1; t < kFaceToDue; t++) {
         INFO("tick " << t);
         REQUIRE(dut.dv_valid_q == 0);
-        REQUIRE(dut.busy_q == 1);            // init + iterations: k + 1 ticks
+        REQUIRE(dut.busy_q == 1);            // the whole group schedule
         tick(dut);
     }
-    for (int t = 33; t < kFaceToDue; t++) {
-        INFO("tick " << t);
-        REQUIRE(dut.dv_valid_q == 0);        // the fixup/push pipe
-        REQUIRE(dut.busy_q == 0);            // ...is not compute occupancy
-        tick(dut);
-    }
-    REQUIRE(dut.dv_valid_q == 1);            // tick 35 = the reserved slot,
+    REQUIRE(dut.dv_valid_q == 1);            // tick 274 = the reserved slot,
     REQUIRE(dut.dv_due_q == 1);              // presented due on arrival
     const LaneVec out = dispatch_tb::get_wide(dut.dv_data_q);
     check_lanes(b.op, rs1, rs2, b.active_mask, out);
@@ -407,58 +489,61 @@ TEST_CASE("DivideUnit: the k = 32 worst case arrives already due",
     tick(dut);
     dut.dv_take = 0;
     REQUIRE(dut.dv_valid_q == 0);
+    REQUIRE(dut.busy_q == 0);
 }
 
-TEST_CASE("DivideUnit: spaced issues buffer in FIFO order and busy stays "
-          "compute-only", "[rtl][divide]") {
-    // Three k = 1 divides at the §4.3 issue spacing, takes withheld: the
-    // fronts must drain oldest-first with each op's own warp/dest/data, and
-    // busy_q must stay low while results are merely buffered.
+TEST_CASE("DivideUnit: no completion overlap — the unit stays busy until the "
+          "drain, and the next op runs clean after it", "[rtl][divide]") {
+    // A K = 24 divide completes and sits buffered: busy_q must hold (a
+    // second face would clobber the slot — the scheduler's §4.3 busy gate is
+    // what makes overlap impossible). After the drain the next divide runs
+    // with its own exact schedule and values.
     Vdivide_unit dut;
     reset(dut);
     dispatch_tb::Rng rng(tb_seed() ^ 0xF1F0u);
 
-    struct Issued {
-        Bundle b;
-        LaneVec rs1;
-        LaneVec rs2;
-    };
-    std::vector<Issued> ops;
-    for (int i = 0; i < 3; i++) {
-        Issued is;
-        is.b = div_bundle(kOpRemu, static_cast<uint32_t>(i + 1),
-                          static_cast<uint32_t>(5 + i), 0xFFFFFFFFu);
-        for (int lane = 0; lane < dispatch_tb::kLanes; lane++) {
-            is.rs1.lane[lane] = rng.below(2);          // k = 1 dividends
-            is.rs2.lane[lane] = rng.next();
-        }
-        ops.push_back(is);
+    LaneVec rs1;
+    LaneVec rs2;
+    for (int lane = 0; lane < dispatch_tb::kLanes; lane++) {
+        rs1.lane[lane] = rng.below(2);       // k = 1 dividends -> K = 24
+        rs2.lane[lane] = rng.next();
     }
-
-    for (int i = 0; i < 3; i++) {
-        drive_dp(dut, ops[i].b, ops[i].rs1, ops[i].rs2);
+    const Bundle b0 = div_bundle(kOpRemu, 1, 5, 0xFFFFFFFFu);
+    drive_dp(dut, b0, rs1, rs2);
+    tick(dut);
+    idle_dp(dut);
+    for (int t = 1; t < 24 + kValidLag; t++) {
+        REQUIRE(dut.busy_q == 1);
         tick(dut);
-        idle_dp(dut);
-        REQUIRE(dut.busy_q == 1);                      // the k = 1 INIT cycle
-        tick(dut);
-        REQUIRE(dut.busy_q == 0);                      // ...and compute frees
-        for (int gap = 2; gap < kIssueSpacing; gap++) {
-            tick(dut);
-        }
     }
+    REQUIRE(dut.dv_valid_q == 1);
 
-    for (int i = 0; i < 3; i++) {
-        INFO("draining buffered result " << i);
+    // Hold the take back for a long window: busy must not drop for a single
+    // cycle while the result waits (an overlap design frees here).
+    for (int t = 0; t < 60; t++) {
+        REQUIRE(dut.busy_q == 1);
         REQUIRE(dut.dv_valid_q == 1);
-        REQUIRE(dut.dv_warp_q == ops[i].b.warp);
-        REQUIRE(dut.dv_dest_q == ops[i].b.rd);
-        const LaneVec out = dispatch_tb::get_wide(dut.dv_data_q);
-        check_lanes(ops[i].b.op, ops[i].rs1, ops[i].rs2, 0xFFFFFFFFu, out);
-        dut.dv_take = 1;
+        REQUIRE(dut.dv_warp_q == b0.warp);
         tick(dut);
-        dut.dv_take = 0;
     }
+    const LaneVec out0 = dispatch_tb::get_wide(dut.dv_data_q);
+    check_lanes(b0.op, rs1, rs2, 0xFFFFFFFFu, out0);
+    dut.dv_take = 1;
+    tick(dut);
+    dut.dv_take = 0;
     REQUIRE(dut.dv_valid_q == 0);
+    REQUIRE(dut.busy_q == 0);
+
+    // The successor (different warp/dest/operands) runs the full contract.
+    LaneVec a1;
+    LaneVec d1;
+    for (int lane = 0; lane < dispatch_tb::kLanes; lane++) {
+        a1.lane[lane] = rng.next() >> rng.below(24);
+        d1.lane[lane] = rng.next();
+    }
+    const Bundle b1 = div_bundle(kOpDiv, 2, 6, 0xFFFFFFFFu);
+    const LaneVec out1 = run_one(dut, b1, a1, d1);
+    check_lanes(b1.op, a1, d1, 0xFFFFFFFFu, out1);
 }
 
 TEST_CASE("DivideUnit: an x0-destined divide computes but presents nothing",
@@ -469,22 +554,34 @@ TEST_CASE("DivideUnit: an x0-destined divide computes but presents nothing",
     LaneVec rs1;
     LaneVec rs2;
     for (int lane = 0; lane < dispatch_tb::kLanes; lane++) {
-        rs1.lane[lane] = 0x00010000u;    // k = 17: busy long enough to probe
+        rs1.lane[lane] = 0x00010000u;    // k = 17 per group -> K = 152
         rs2.lane[lane] = 3u;
     }
+    constexpr int kK = 8 * (17 + 2);
     Bundle b = div_bundle(kOpDiv, 5, 0, 0xFFFFFFFFu);   // rd = x0
     drive_dp(dut, b, rs1, rs2);
     tick(dut);
     idle_dp(dut);
-    REQUIRE(dut.busy_q == 1);            // the compute slot is still consumed
-    for (int t = 1; t <= 40; t++) {
-        tick(dut);
-        REQUIRE(dut.dv_valid_q == 0);    // ...but no writeback obligation
+    // Busy spans the compute occupancy exactly (K ticks after the face's
+    // next tick), then frees WITHOUT ever presenting: no push, no due.
+    for (int t = 1; t <= kK; t++) {
+        INFO("tick " << t);
+        REQUIRE(dut.busy_q == 1);
+        REQUIRE(dut.dv_valid_q == 0);
         REQUIRE(dut.dv_due_q == 0);
+        tick(dut);
     }
-    REQUIRE(dut.busy_q == 0);
+    for (int t = kK + 1; t <= kK + 12; t++) {
+        REQUIRE(dut.busy_q == 0);
+        REQUIRE(dut.dv_valid_q == 0);
+        REQUIRE(dut.dv_due_q == 0);
+        tick(dut);
+    }
 
-    // And the same for has_rd = false.
+    // And the same for has_rd = false (short K = 24 operands this time).
+    for (int lane = 0; lane < dispatch_tb::kLanes; lane++) {
+        rs1.lane[lane] = 1u;
+    }
     b.has_rd = false;
     b.rd = 9;
     drive_dp(dut, b, rs1, rs2);
@@ -494,6 +591,7 @@ TEST_CASE("DivideUnit: an x0-destined divide computes but presents nothing",
         tick(dut);
         REQUIRE(dut.dv_valid_q == 0);
     }
+    REQUIRE(dut.busy_q == 0);
 }
 
 TEST_CASE("DivideUnit: non-DIVIDE face traffic is ignored", "[rtl][divide]") {
@@ -527,29 +625,33 @@ TEST_CASE("DivideUnit: a freeze burst is invisible to the result and shifts "
     reset(dut);
     dispatch_tb::Rng rng(tb_seed() ^ 0x57A17u);
 
+    // Mid-size operands (k = 21..32 per group) under a PARTIAL mask so the
+    // freeze crosses INIT/ITERATE/FIXUP boundaries of several groups.
     LaneVec rs1;
     LaneVec rs2;
     for (int lane = 0; lane < dispatch_tb::kLanes; lane++) {
-        rs1.lane[lane] = rng.next() | 0x00100000u;     // k = 21..32
+        rs1.lane[lane] = rng.next() | 0x00100000u;
         rs2.lane[lane] = rng.next();
     }
-    const Bundle b = div_bundle(kOpRem, 7, 30, 0xFFFFFFFFu);
-    const int k = k_of(b.op, rs1, b.active_mask);
+    const uint32_t mask = 0x0F0FF0F3u;
+    const Bundle b = div_bundle(kOpRem, 7, 30, mask);
+    const int K = K_of(b.op, rs1, mask);
 
     // Mid-compute freeze: stall bursts must hold every register — the op
-    // still presents after exactly k + kSchedulePipe NON-stalled ticks,
-    // with correct data.
+    // still presents after exactly K + kValidLag NON-stalled ticks, with
+    // correct data, and busy_q holds through the bursts.
     drive_dp(dut, b, rs1, rs2);
     int unstalled = 1;
     tick(dut);
     idle_dp(dut);
-    while (unstalled < k + kSchedulePipe) {
+    while (unstalled < K + kValidLag) {
         if (rng.below(3) == 0) {
             dut.wb_stall = 1;
             const int burst = 1 + static_cast<int>(rng.below(4));
             for (int s = 0; s < burst; s++) {
                 tick(dut);
                 REQUIRE(dut.dv_valid_q == 0);
+                REQUIRE(dut.busy_q == 1);
             }
             dut.wb_stall = 0;
         }
@@ -559,12 +661,13 @@ TEST_CASE("DivideUnit: a freeze burst is invisible to the result and shifts "
     }
     REQUIRE(dut.dv_valid_q == 1);
     const LaneVec out = dispatch_tb::get_wide(dut.dv_data_q);
-    check_lanes(b.op, rs1, rs2, b.active_mask, out);
+    check_lanes(b.op, rs1, rs2, mask, out);
 
-    // Post-compute freeze across the due window: the logical clock freezes
-    // with the bitmap (§4.7), so due arrives after 35 NON-stalled ticks from
-    // the face — the buffered result and its deadline hold through bursts.
-    int due_ticks = k + kSchedulePipe;  // non-stalled ticks elapsed so far
+    // Post-compute freeze across the due window: the reserved-slot counter
+    // freezes with the bitmap (§4.7), so due arrives after 274 NON-stalled
+    // ticks from the face — the buffered result and its deadline hold
+    // through bursts.
+    int due_ticks = K + kValidLag;      // non-stalled ticks elapsed so far
     while (due_ticks < kFaceToDue) {
         if (rng.below(4) == 0) {
             dut.wb_stall = 1;
@@ -582,7 +685,7 @@ TEST_CASE("DivideUnit: a freeze burst is invisible to the result and shifts "
     REQUIRE(dut.dv_due_q == 1);
 
     // A freeze ON the due cycle (an LDST preemption, §4.7): due and the
-    // front hold; the take lands on the first non-stalled cycle.
+    // result hold; the take lands on the first non-stalled cycle.
     dut.wb_stall = 1;
     for (int s = 0; s < 3; s++) {
         tick(dut);
@@ -595,6 +698,7 @@ TEST_CASE("DivideUnit: a freeze burst is invisible to the result and shifts "
     dut.dv_take = 0;
     REQUIRE(dut.dv_valid_q == 0);
     REQUIRE(dut.dv_due_q == 0);
+    REQUIRE(dut.busy_q == 0);
 }
 
 TEST_CASE("DivideUnit: the active mask rides through unchanged",

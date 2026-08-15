@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu_sim/types.h"
+#include "gpu_sim/timing/execution_unit.h"
 #include "gpu_sim/timing/reg.h"
 #include "gpu_sim/timing/warp_state.h"
 #include "gpu_sim/functional/functional_model.h"
@@ -11,6 +12,17 @@ namespace gpu_sim {
 
 class PanicController : public RegisteredStage {
 public:
+    // Drain-step escape hatch (spec §4.8.1 step 5). The bound must exceed
+    // every LEGITIMATE in-flight completion, or the timeout flag loses its
+    // "stuck unit" meaning: the longest is a worst-case divide ISSUED on the
+    // drain-start cycle — its face lands 2 registered edges later, compute
+    // occupies kDivideWorstCompute + 1 cycles, the PUSH stage one more, and
+    // the idle-port drain one more (the drained pipeline leaves the
+    // writeback port free, so the result leaves opportunistically), ~278
+    // cycles in all; the +8 leaves ~2 cycles of true margin. Panic is a
+    // fatal path, so the bound prices halt latency only.
+    static constexpr uint32_t MAX_DRAIN_CYCLES = kDivideWorstCompute + 8;
+
     PanicController(uint32_t num_warps, WarpState* warps,
                     FunctionalModel& func_model, Stats& stats);
 
@@ -92,8 +104,6 @@ private:
     // that never wire it), the controller treats units as drained
     // immediately so the state machine progresses without external help.
     std::function<bool()> drained_query_;
-
-    static constexpr uint32_t MAX_DRAIN_CYCLES = 32;
 };
 
 } // namespace gpu_sim

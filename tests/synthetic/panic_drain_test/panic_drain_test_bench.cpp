@@ -17,17 +17,21 @@ using namespace gpu_sim;
 
 namespace {
 
-// Spec §4.6: DIVIDE is variable-latency. The kernel issues one DIV
-// (x10 = 1000000 / 3, signed) that must still be in the divide unit when
-// EBREAK reaches decode. Its busy duration is the compute occupancy: the
-// data-dependent radix-2 leading-zero-skip iteration count msb(|dividend|)+1
-// (divisor-independent, NOT a fixed 32) plus the cursor-init cycle — see
-// divide_iterations.h / DivideUnit::compute_iterations. For dividend 1000000
-// this is msb(1000000)+1 = 20 iterations, occupancy 21.
+// Spec §4.6: DIVIDE is variable-latency on a narrow datapath. The kernel
+// issues one DIV (x10 = 1000000 / 3, signed, all 32 lanes uniform) that must
+// still be in the divide unit when EBREAK reaches decode. Its busy duration
+// is the compute occupancy: every lane-group active at the data-dependent
+// radix-2 leading-zero-skip iteration count msb(|dividend|)+1
+// (divisor-independent, NOT a fixed 32) plus each group's INIT/FIXUP cycles,
+// plus the accept/face cycle — see divide_iterations.h /
+// DivideUnit::compute_cycles. For dividend 1000000 this is
+// msb(1000000)+1 = 20 iterations per group, occupancy 8*(20+2)+1 = 177.
 const uint32_t kDivBusyCycles =
     gpu_sim_bench::divide_compute_occupancy(1000000, /*is_signed=*/true);
-// Spec §4.8.1 panic drain bound (PanicController::MAX_DRAIN_CYCLES).
-constexpr uint32_t kMaxDrainCycles = 32;
+// Spec §4.8.1 panic drain bound. Sized above every legitimate in-flight
+// completion (a worst-case divide included), so this bench's mid-divide
+// panic still drains CLEANLY — the timeout flag stays "stuck unit" only.
+constexpr uint32_t kMaxDrainCycles = PanicController::MAX_DRAIN_CYCLES;
 // Software panic cause (spec §4.8.3 reserves 0x100+ for software use).
 constexpr uint32_t kPanicCause = 0x101;
 
@@ -114,7 +118,7 @@ int main(int argc, char* argv[]) {
         // Drive the timing model one tick at a time so we can capture the
         // exact cycle range across which the panic controller is active.
         // The drain duration we report is the panic-active span; spec §4.8.1
-        // bounds the drain step by MAX_DRAIN_CYCLES = 32, plus a small
+        // bounds the drain step by MAX_DRAIN_CYCLES, plus a small
         // fixed overhead for steps 1-4 (latch) and step 6-7 (halt).
         uint64_t panic_first_active_cycle = 0;
         uint64_t panic_last_active_cycle = 0;
@@ -152,12 +156,12 @@ int main(int argc, char* argv[]) {
         const uint64_t panic_span = panic_last_active_cycle - panic_first_active_cycle + 1;
 
         const bool ok_panic_cause  = model.panic_cause() == kPanicCause;
-        // Drain bound (spec §4.8.1 step 5): drain ≤ 32 cycles. Empirically
-        // the in-flight DIV started at issue and must retire within drain;
-        // span includes 1 latch + drain + 1 halt.
+        // Drain bound (spec §4.8.1 step 5): drain ≤ MAX_DRAIN_CYCLES. The
+        // in-flight DIV started at issue and must retire within drain; span
+        // includes 1 latch + drain + 1 halt.
         const bool ok_drain_bound  = panic_span <= (kMaxDrainCycles + 2);
         // The DIV's busy_cycles counter must equal its variable-latency
-        // operand iteration count (spec §4.6); dividend 1000000 -> 20. Drain
+        // compute occupancy (spec §4.6); dividend 1000000 -> 177. Drain
         // neither truncates nor extends it.
         const bool ok_div_busy     = stats.div_stats.busy_cycles == kDivBusyCycles;
 

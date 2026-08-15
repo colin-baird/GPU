@@ -157,15 +157,20 @@ package dispatch_pkg;
     localparam logic [1:0] DIV_V_REM  = 2'd2;
     localparam logic [1:0] DIV_V_REMU = 2'd3;
 
-    // Divide iteration geometry (spec §4.6): the radix-2 early-out's clamp
-    // bound (the sim's kDivideLatency), the issue->writeback reserved-slot
-    // offset it implies (kDivideLatency + 4 = 36 — compute plus the fixup
-    // and push stages), and the logical-clock width the completion-FIFO
-    // deadlines are expressed in. The deadline horizon is at most
-    // DIV_MAX_ITER + 4 logical cycles, so a 2*DIV_MAX_ITER wrap is
-    // comparison-safe (divide_unit's due rail).
-    localparam int DIV_MAX_ITER = 32;
-    localparam int DIV_LC_W     = 6;    // $clog2(2 * DIV_MAX_ITER)
+    // Divide narrow-datapath geometry (spec §4.6): DIV_LANES iterative lanes
+    // serve the warp in DIV_GROUPS sequential lane-groups; DIV_MAX_ITER is
+    // ONE group's radix-2 early-out clamp bound (the sim's kDivideLatency).
+    // The per-warp compute count is K = sum over active groups of
+    // (k_g + 2) — each group's INIT + iterations + FIXUP — with the worst
+    // case DIV_WC_COMPUTE (the sim's kDivideWorstCompute), which implies the
+    // issue->writeback reserved-slot offset DIV_WC_COMPUTE + 4 = 276.
+    // DIV_DLC_W is the width of the unit's reserved-slot down-counter,
+    // loaded with DIV_WC_COMPUTE + 2 at the face (divide_unit's due logic).
+    localparam int DIV_LANES      = 4;
+    localparam int DIV_GROUPS     = 32 / DIV_LANES;
+    localparam int DIV_MAX_ITER   = 32;
+    localparam int DIV_WC_COMPUTE = DIV_GROUPS * (DIV_MAX_ITER + 2);
+    localparam int DIV_DLC_W      = 9;  // $clog2(DIV_WC_COMPUTE + 2 + 1)
 
     // JOIN outcome face (§2.6; the reconvergence-stack unit's resolve
     // answer — PROVISIONAL TB-driven until that unit lands).
@@ -199,7 +204,7 @@ package dispatch_pkg;
 
     // ---- writeback arbiter client faces (spec §4.7) ------------------------
     // Fixed-latency single-entry-buffer clients (§4.7): ALU, MULTIPLY, SFU.
-    // The divide completion FIFO and the two LDST-typed sources (gather file,
+    // The divide completion slot and the two LDST-typed sources (gather file,
     // SMEM unit) have their own dedicated faces on the arbiter.
     localparam int NUM_FIXED = 3;
     localparam int FIXED_ALU = 0;

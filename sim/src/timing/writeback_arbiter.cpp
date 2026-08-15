@@ -104,17 +104,19 @@ void WritebackArbiter::evaluate() {
     }
     // The single ready fixed-latency unit (ALU/MUL/TLOOKUP), or nullptr.
     ExecutionUnit* fixed = first_fixed_with_result();
-    // A divide FIFO front whose reserved slot is THIS cycle (it MUST drain).
+    // A buffered divide result whose reserved slot is THIS cycle (it MUST
+    // drain).
     const bool div_due =
         divide != nullptr && divide->current_writeback_due();
-    // A buffered-but-not-yet-due divide front (eligible for opportunistic
+    // A buffered-but-not-yet-due divide result (eligible for opportunistic
     // drain into an idle port, but not a loser if it doesn't get one).
     const bool div_front =
         divide != nullptr && divide->current_has_result();
 
     // The scheduler's binding writeback bitmap (§4.3) guarantees at most one
     // DUE writeback (a fixed unit OR a due divide) presents on any cycle —
-    // the divide reserves its own distinct bitmap slot at issue + 34. Assert
+    // the divide reserves its own distinct bitmap slot at issue +
+    // kIssueToWritebackOffset[DIVIDE]. Assert
     // both: at most one fixed unit, and not (fixed && div_due).
     assert(count_fixed_with_result() <= 1 &&
            "scheduler bitmap must prevent fixed-vs-fixed writeback contention");

@@ -560,15 +560,18 @@ void WarpScheduler::evaluate() {
                 continue;
             }
         } else if (target == ExecUnit::DIVIDE) {
-            // DIVIDE COMPUTE structural hazard. The divide unit holds a single
-            // compute slot a second accept() would clobber, but its compute
-            // latency is data-dependent (radix-2 early-out), so the scheduler
-            // cannot predict it with a compile-time countdown. Gate on (a) the
-            // backward busy wire (current_busy() == compute-occupancy only;
-            // the completion FIFO is bounded and does NOT make the unit busy),
-            // covering the steady-state, OR (b) the kDivideTravelWindow
-            // countdown in unit_busy_[DIVIDE], which covers the issue->accept
-            // latency during which busy_ is not yet observable.
+            // DIVIDE structural hazard. The divide unit holds a single
+            // compute slot AND a single completion slot a second accept()
+            // would clobber, and its occupancy is data-dependent (radix-2
+            // early-out over sequential lane-groups) and drain-dependent, so
+            // the scheduler cannot predict it with a compile-time countdown.
+            // Gate on (a) the backward busy wire (current_busy() == FULL
+            // occupancy: compute, the completion PUSH stage, and a buffered
+            // result awaiting its writeback drain — no completion overlap,
+            // spec §4.6), covering the steady-state, OR (b) the
+            // kDivideTravelWindow countdown in unit_busy_[DIVIDE], which
+            // covers the issue->accept latency during which busy_ is not yet
+            // observable.
             const bool divide_busy =
                 divide_unit_ != nullptr && divide_unit_->current_busy();
             const bool in_travel_window =
@@ -580,10 +583,11 @@ void WarpScheduler::evaluate() {
                 diagnostics_.next_mut()[w] = SchedulerIssueOutcome::UNIT_BUSY_DIVIDE;
                 continue;
             }
-            // DIVIDE writeback-port hazard. Unlike LDST, the divide reserves a
-            // WORST-CASE writeback slot at issue + 34 so it never preempts a
-            // fixed unit (the early-finished result drains opportunistically
-            // from the completion FIFO, or at the reserved slot at latest).
+            // DIVIDE writeback-port hazard. Unlike LDST, the divide reserves
+            // a WORST-CASE writeback slot at issue +
+            // kIssueToWritebackOffset[DIVIDE] so it never preempts a fixed
+            // unit (the early-finished result drains opportunistically from
+            // the completion slot, or at the reserved slot at latest).
             // Refuse a divide whose reserved writeback cycle is already
             // claimed (collision prevention only; writes_back is true for a
             // divide with a non-x0 rd).
@@ -961,13 +965,14 @@ void WarpScheduler::evaluate() {
             }
         } else if (target == ExecUnit::DIVIDE) {
             // Arm the short issue->accept->busy-observable travel window in
-            // unit_busy_; once it elapses the compute gate hands off to the
+            // unit_busy_; once it elapses the gate hands off to the
             // divide unit's backward busy wire. The compile-time
             // kUnitIterationLatency[DIVIDE] is 0 and is deliberately NOT used
             // here. Separately, reserve the WORST-CASE writeback slot at
-            // issue + (kDivideLatency + 5) so the divide never collides with a
-            // fixed unit at the port (collision prevention only — the early
-            // drain is opportunistic and does NOT release the reserved slot).
+            // issue + kIssueToWritebackOffset[DIVIDE] so the divide never
+            // collides with a fixed unit at the port (collision prevention
+            // only — the early drain is opportunistic and does NOT release
+            // the reserved slot).
             unit_busy_.next_mut()[exec_unit_index(ExecUnit::DIVIDE)] =
                 kDivideTravelWindow;
             if (writes_back) {

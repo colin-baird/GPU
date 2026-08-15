@@ -120,14 +120,15 @@ int main(int argc, char* argv[]) {
         // div-by-zero per warp => num_warps × (iterations + 1).
         const uint64_t expected_div_instructions = static_cast<uint64_t>(opts.num_warps) * (opts.iterations + 1);
 
-        // DIVIDE is variable-latency (spec §4.6): a divide's busy duration is
-        // its data-dependent radix-2 early-out iteration count, NOT a fixed 32.
+        // DIVIDE is variable-latency on the narrow datapath (spec §4.6): a
+        // divide's busy duration is its data-dependent group-schedule count
+        // K = sum over active groups of (k_g + 2), NOT a fixed worst case.
         // The divide unit serves one divide at a time, so div_stats.busy_cycles
         // over the run is the SUM of each issued divide's compute occupancy
-        // (its iteration count plus the cursor-init cycle).
+        // (K plus the accept/face cycle).
         // Source of truth for the per-divide formula: spec §4.6 and
-        // DivideUnit::compute_iterations (sim/src/timing/divide_unit.cpp),
-        // replicated for the scalar case in tests/synthetic/divide_iterations.h.
+        // DivideUnit::compute_cycles (sim/src/timing/divide_unit.cpp),
+        // replicated for the uniform-warp case in tests/synthetic/divide_iterations.h.
         //
         // We walk the dividend exactly as the kernel does: per warp, a
         // self-dependent chain x10 = x10 / 3 starting x10 = 1000000, repeated

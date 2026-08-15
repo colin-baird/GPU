@@ -2,12 +2,13 @@
 // decoupled-writeback divide design.
 //
 // Spec oracle: gpu_architectural_spec.md §4.3 ("DIVIDE has a data-dependent
-// compute latency ... the scheduler gates DIV COMPUTE issue on
-// DivideUnit::current_busy() [compute-only] OR the kDivideTravelWindow
-// countdown"). §4.7 establishes that the divide reserves a worst-case
-// writeback slot at issue + kDivideLatency + 5 (collision prevention), and
-// that an early-finished result buffered in the completion FIFO does NOT make
-// the unit compute-busy — the freed compute slot can take a new divide.
+// occupancy ... the scheduler gates DIV issue on
+// DivideUnit::current_busy() [FULL occupancy: compute, the completion PUSH
+// stage, and a buffered result awaiting its drain] OR the
+// kDivideTravelWindow countdown"). §4.7 establishes that the divide reserves
+// a worst-case writeback slot at issue + kDivideWorstCompute + 4 (collision
+// prevention), and that a buffered result KEEPS the unit busy — no completion
+// overlap: a second divide enters only after the first result drains.
 //
 // These tests bind to the issue gate directly (the scheduler's issue counters /
 // diagnostics), NOT to a downstream register value — so they would still fail
@@ -192,44 +193,43 @@ TEST_CASE("WarpScheduler: DIV blocked while the wired divide unit is busy",
 }
 
 // ---------------------------------------------------------------------------
-// Compute-only busy. With the decoupled-writeback design a divide whose
-// result sits BUFFERED in the completion FIFO (compute already drained) is NOT
-// current_busy() — the FIFO is bounded and never blocks a new accept,
-// so a second DIV may enter the freed compute slot while the first's result
-// waits for its reserved writeback slot. The compute slot is protected by the
-// compute-busy term ONLY (asserted while iterating); writeback contention is
-// prevented separately by the re-added bitmap reservation, not by this gate.
+// Full-occupancy busy (no completion overlap). A divide whose result sits
+// BUFFERED in the completion slot (compute already drained) IS still
+// current_busy() — the single slot would be clobbered by a second accept, so
+// the busy wire covers compute, the PUSH stage, AND the buffered result. A
+// second DIV can enter only after the first result drains through the
+// writeback port (spec §4.3/§4.6).
 // ---------------------------------------------------------------------------
 
-TEST_CASE("WarpScheduler: a divide with a BUFFERED result is not compute-busy",
+TEST_CASE("WarpScheduler: a divide with a BUFFERED result still blocks issue",
           "[divide][scheduler]") {
     SchedFixture f(1);
     DivideUnit div(f.stats);
     f.scheduler->set_divide_unit(&div);
 
-    // Drive a 1-iteration divide to completion WITHOUT consuming the result, so
-    // it lands in the completion FIFO and stays there (no arbiter wired).
+    // Drive a 1-iteration-per-group divide (dvd=0 -> K = 24) to completion
+    // WITHOUT consuming the result, so it lands in the completion slot and
+    // stays there (no arbiter wired).
     div.accept(make_div_input(/*rd=*/5, /*dvd=*/0, /*dvr=*/7), 0);
     div.commit();
-    // The cursor-INIT cycle plus 1 iteration, then the finished value traverses
-    // the two-cycle completion post pipe (the FIXUP and PUSH stages, spec §4.6)
-    // before the FIFO push is staged: 1 + 1 + 2 = 4 evaluate/commit pairs put
-    // the result in the FIFO. Only the first two of the four are compute — the
-    // compute slot is already free across the other two, which is the point of
-    // the assertions below.
-    for (int k = 0; k < 4; ++k) {
+    // The K = 24 group-schedule cycles, then the finished value traverses the
+    // single-cycle PUSH completion stage (spec §4.6) before the slot load is
+    // staged: 24 + 2 = 26 evaluate/commit pairs put the result in the slot.
+    // The iterative compute state drains across the first 25, but the unit
+    // must remain busy throughout — that is the point of the assertions below.
+    for (uint32_t k = 0; k < kDivideLaneGroups * 3 + 2; ++k) {
         div.seed_next();
         div.evaluate();
         div.commit();
     }
-    REQUIRE(div.current_has_result());      // result is buffered in the FIFO
+    REQUIRE(div.current_has_result());      // result is buffered in the slot
     REQUIRE_FALSE(div.busy());              // the iterative state has drained...
-    REQUIRE_FALSE(div.current_busy());      // ...and current_busy() is COMPUTE-ONLY,
-                                            // so the freed compute slot is available
+    REQUIRE(div.current_busy());            // ...but current_busy() is FULL
+                                            // occupancy: the buffered result
+                                            // keeps the unit occupied
 
-    // Expire the travel window so ONLY the compute-busy term could gate. With
-    // the compute slot free AND the (test fixture's empty) bitmap slot clear,
-    // a new DIV may issue — the buffered result does NOT block it.
+    // Expire the travel window so ONLY the busy term could gate. The buffered
+    // result must block the new DIV on its own.
     f.scheduler->seed_next();
     f.scheduler->test_set_unit_busy(ExecUnit::DIVIDE, 0);
 
@@ -239,9 +239,10 @@ TEST_CASE("WarpScheduler: a divide with a BUFFERED result is not compute-busy",
     f.scheduler->commit();
     f.scoreboard.commit();
 
-    // The new DIV issues (compute slot free, no busy block, bitmap clear).
-    REQUIRE(f.scheduler->current_output().has_value());
-    REQUIRE(f.scheduler->current_output()->decoded.target_unit == ExecUnit::DIVIDE);
+    // The new DIV is BLOCKED (buffered result -> busy -> UNIT_BUSY_DIVIDE).
+    REQUIRE_FALSE(f.scheduler->current_output().has_value());
     REQUIRE(f.scheduler->current_diagnostics()[0] ==
-            SchedulerIssueOutcome::ISSUED);
+            SchedulerIssueOutcome::UNIT_BUSY_DIVIDE);
+    REQUIRE(f.stats.scheduler_unit_busy_stall_cycles[
+                exec_unit_index(ExecUnit::DIVIDE)] >= 1);
 }

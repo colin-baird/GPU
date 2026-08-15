@@ -12,8 +12,8 @@
 // MULTIPLY, TLOOKUP, and DIVIDE units: an op targeting x0 must NOT present a
 // result to the writeback arbiter, because the arbiter's single-due-writeback
 // invariant assumes every presented result holds a reserved bitmap slot — and
-// x0 ops hold none. Each test would FAIL on the pre-fix code (unconditional
-// `valid = true` / unconditional completion-FIFO push) and is paired with a
+// x0 ops hold none. Each test guards against an unconditional
+// `valid = true` / unconditional completion-slot load and is paired with a
 // non-x0 positive control proving the harness does surface a real result.
 
 #include "catch.hpp"
@@ -50,7 +50,7 @@ DispatchInput make_unit_input(ExecUnit unit, uint8_t rd,
     in.trace.pc = 0;
     in.trace.results.fill(0xABCDu);
     for (uint32_t lane = 0; lane < WARP_SIZE; ++lane) {
-        in.trace.div_dividend[lane] = 1u;  // -> 1 compute iteration
+        in.trace.div_dividend[lane] = 1u;  // -> 1 iteration per lane-group
     }
     return in;
 }
@@ -122,20 +122,22 @@ TEST_CASE("SfuUnit: a TLOOKUP to x0 presents no writeback result",
     }
 }
 
-TEST_CASE("DivideUnit: a DIV to x0 enqueues no completion-FIFO writeback",
+TEST_CASE("DivideUnit: a DIV to x0 loads no completion-slot writeback",
           "[timing][x0]") {
     Stats stats;
 
-    // Negative: DIV x0 — the compute slot is occupied and frees, but nothing is
-    // ever pushed to the completion FIFO, so the unit never presents a result
-    // and never asserts a reserved-slot due drain — even past the worst-case
-    // reserved deadline at issue + (kDivideLatency + 2).
+    // Negative: DIV x0 — the compute slot is occupied and frees, but nothing
+    // is ever loaded into the completion slot, so the unit never presents a
+    // result and never asserts a reserved-slot due drain — even past the
+    // worst-case reserved deadline at issue + (kDivideWorstCompute + 1). The
+    // full-occupancy busy wire must also clear once compute drains (an x0
+    // divide buffers nothing, so nothing holds the unit).
     {
         DivideUnit div(stats);
         div.accept(make_unit_input(ExecUnit::DIVIDE, /*rd=*/0, MulDivOp::DIV), 0);
         div.commit();  // latch busy_/cycles_remaining_
         REQUIRE(div.current_busy());  // the op was genuinely accepted
-        for (uint32_t i = 0; i < kDivideLatency + 6; ++i) {
+        for (uint32_t i = 0; i < kDivideWorstCompute + 8; ++i) {
             REQUIRE_FALSE(div.current_has_result());
             REQUIRE_FALSE(div.current_writeback_due());
             div.evaluate();
@@ -151,7 +153,7 @@ TEST_CASE("DivideUnit: a DIV to x0 enqueues no completion-FIFO writeback",
         div.accept(make_unit_input(ExecUnit::DIVIDE, /*rd=*/5, MulDivOp::DIV), 0);
         div.commit();
         bool saw_result = false;
-        for (uint32_t i = 0; i < kDivideLatency + 6; ++i) {
+        for (uint32_t i = 0; i < kDivideWorstCompute + 8; ++i) {
             if (div.current_has_result()) {
                 saw_result = true;
                 break;

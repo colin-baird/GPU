@@ -381,18 +381,19 @@ TEST_CASE("RefTrace A2: RAW MUL->ALU stalls dependent by 14 issue cycles", "[ref
     CHECK(d->issue_cycle - p->issue_cycle == 14);
 }
 
-TEST_CASE("RefTrace A3: RAW DIV->ALU stalls dependent by 38 issue cycles", "[reftrace][scoreboard]") {
+TEST_CASE("RefTrace A3: RAW DIV->ALU stalls dependent by 277 issue cycles", "[reftrace][scoreboard]") {
     PipeRun r(1);
-    // DECOUPLED-WRITEBACK DIVIDE (spec §4.6/§4.7). Make the 32-iteration case
-    // EXPLICIT: signed DIV of INT_MIN / 1 -> iters = msb(|INT_MIN|) + 1 = 32
-    // (the clamp ceiling). Compute occupancy is the cursor-init cycle plus
-    // the 32 iterations, and the finished raw values then traverse the
-    // completion pipe's fixup and push stages, so the push is committed at
-    // L+36. For the WORST-CASE 32-iteration divide there is no opportunistic
-    // window — the entry is DUE at its reserved slot L+37 the moment it
-    // appears, so it drains at L+37 exactly.
-    // Scoreboard clears @L+37, visible @L+38, dependent issues @L+38:
-    // spacing = 3 + ExecLat(DIV = init + 32 iters + 2 pipe) = 38.
+    // DECOUPLED-WRITEBACK NARROW DIVIDE (spec §4.6/§4.7). Make the worst case
+    // EXPLICIT: signed DIV of INT_MIN / 1 -> 32 iterations in every one of
+    // the 8 lane-groups (all lanes share the dividend), so
+    // K = 8 * (32 + 2) = kDivideWorstCompute = 272. Compute occupies the face
+    // cycle plus the K group-schedule cycles, and the finished rank then
+    // traverses the PUSH completion stage, so the slot load is committed at
+    // L+275. For the WORST-CASE divide there is no opportunistic window — the
+    // result is DUE at its reserved slot L+276 the moment it appears, so it
+    // drains at L+276 exactly.
+    // Scoreboard clears @L+276, visible @L+277, dependent issues @L+277:
+    // spacing = kDivideWorstCompute + 5 = 277.
     r.config.kernel_args[0] = 0x80000000u;  // x1 = INT_MIN
     r.config.kernel_args[1] = 1;            // x2 = 1
     r.run({DIV(5, 1, 2), ADD(6, 5, 3), ECALL()});
@@ -401,7 +402,7 @@ TEST_CASE("RefTrace A3: RAW DIV->ALU stalls dependent by 38 issue cycles", "[ref
     REQUIRE(p);
     REQUIRE(d);
     CAPTURE(p->issue_cycle, d->issue_cycle);
-    CHECK(d->issue_cycle - p->issue_cycle == 38);  // 3 + ExecLat(init + 32 iters + 2 pipe)
+    CHECK(d->issue_cycle - p->issue_cycle == kDivideWorstCompute + 5);
 }
 
 TEST_CASE("RefTrace A4: WAW asymmetric latency holds second writer + no reorder", "[reftrace][scoreboard]") {
@@ -418,17 +419,16 @@ TEST_CASE("RefTrace A4: WAW asymmetric latency holds second writer + no reorder"
     CHECK(divw->source_unit == ExecUnit::DIVIDE);
     CHECK(addw->source_unit == ExecUnit::ALU);
     CAPTURE(divw->issue_cycle, addw->issue_cycle);
-    // DECOUPLED-WRITEBACK DIVIDE (spec §4.6/§4.7). DIV x5 = 10/2: signed DIV
-    // uses the dividend magnitude. |10| = 0b1010 -> msb 3; iters = 3 + 1 = 4
-    // (divisor ignored). The cursor-init cycle, the 4 iterations, and the
-    // completion pipe's fixup and push stages commit the FIFO push at L+8
-    // and, with a SINGLE warp and an otherwise-idle writeback port (the
-    // dependent ADD is WAW-stalled), the front drains OPPORTUNISTICALLY at
-    // L+9 — the earliest the FIFO is non-empty, well before the reserved
-    // slot L+37. This preserves the early-exit latency, so the WAW
-    // dependent-issue spacing is 3 + ExecLat(DIV = init + 4 iters + 2 pipe)
-    // = 3 + 7 = 10.
-    CHECK(addw->issue_cycle - divw->issue_cycle == 10);    // WAW held to the clear
+    // DECOUPLED-WRITEBACK NARROW DIVIDE (spec §4.6/§4.7). DIV x5 = 10/2:
+    // signed DIV uses the dividend magnitude. |10| = 0b1010 -> msb 3; 4
+    // iterations per lane-group (divisor ignored), so K = 8 * (4 + 2) = 48.
+    // The face cycle, the group schedule, and the PUSH completion stage
+    // commit the slot load at L+51 and, with a SINGLE warp and an
+    // otherwise-idle writeback port (the dependent ADD is WAW-stalled), the
+    // result drains OPPORTUNISTICALLY at L+52 — the earliest the slot is
+    // occupied, well before the reserved slot L+276. This preserves the
+    // early-exit latency, so the WAW dependent-issue spacing is K + 5 = 53.
+    CHECK(addw->issue_cycle - divw->issue_cycle == 53);    // WAW held to the clear
     CHECK(divw->commit_cycle < addw->commit_cycle);        // program order preserved
     CHECK(r.reg(0, 0, 5) == 10);                           // final value = ADD (last writer)
 }
@@ -465,15 +465,15 @@ TEST_CASE("RefTrace A6: independent ops issue back-to-back (no false stall)", "[
 
 TEST_CASE("RefTrace A8: two warps' divides serialize on the single DIVIDE unit", "[reftrace][scoreboard]") {
     PipeRun r(2);
-    // DECOUPLED-WRITEBACK DIVIDE (spec §4.6, §4.3). The serialization lower
-    // bound is a function of the FIRST divide's iteration count, so pin it to
-    // the worst case. INT_MIN / 1 -> 32 iterations (signed DIV uses the
-    // dividend magnitude; |INT_MIN| msb 31 -> 31 + 1 = 32; divisor ignored).
-    // The second warp's divide is structurally blocked on the single
-    // DivideUnit's COMPUTE slot (current_busy() is compute-only) until the
-    // first frees it (~32 iters later — the early-out frees compute when the
-    // last quotient bit is emitted, independent of the buffered result's
-    // reserved writeback slot), so warp-switching does NOT overlap them.
+    // DECOUPLED-WRITEBACK NARROW DIVIDE (spec §4.6, §4.3). The serialization
+    // lower bound is a function of the FIRST divide's occupancy, so pin it to
+    // the worst case. INT_MIN / 1 -> 32 iterations in every lane-group
+    // (signed DIV uses the dividend magnitude; |INT_MIN| msb 31 -> 32;
+    // divisor ignored) -> K = kDivideWorstCompute = 272. The second warp's
+    // divide is structurally blocked on the single DivideUnit
+    // (current_busy() is FULL occupancy — compute, the PUSH stage, and the
+    // buffered result, spec §4.6) until the first's result DRAINS through
+    // the writeback port, so warp-switching does NOT overlap them at all.
     r.config.kernel_args[0] = 0x80000000u;  // x1 = INT_MIN
     r.config.kernel_args[1] = 1;            // x2 = 1
     r.run({DIV(5, 1, 2), ECALL()});
@@ -483,7 +483,7 @@ TEST_CASE("RefTrace A8: two warps' divides serialize on the single DIVIDE unit",
     REQUIRE(d1);
     CAPTURE(d0->issue_cycle, d1->issue_cycle);
     CHECK(r.stats.div_stats.instructions == 2);
-    CHECK(d1->issue_cycle - d0->issue_cycle >= 30);
+    CHECK(d1->issue_cycle - d0->issue_cycle >= kDivideWorstCompute);
 }
 
 // =============================== Group B =====================================

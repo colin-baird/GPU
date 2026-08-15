@@ -12,7 +12,10 @@
 //     256 {warp, reg} addresses;
 //   - the §4.3 issue bookkeeping as the legality driver: a 35-slot writeback
 //     bitmap ring claimed at issue + offset (ALU 3 / MUL 12 / SFU 23 / DIV
-//     34 — §4.7's table), RAW/WAW pending bits set at issue and cleared at
+//     34 — a TB-LOCAL synthetic schedule, self-consistent but deliberately
+//     NOT §4.7's live offsets: the cluster under test carries no unit
+//     latencies, only the port contract, so any collision-free offset set
+//     exercises it), RAW/WAW pending bits set at issue and cleared at
 //     the commit pulse, one op in flight per modeled unit;
 //   - the §4.7 lattice as an independent pick function over the faces this
 //     TB itself drives.
@@ -42,7 +45,7 @@ using dispatch_tb::LaneVec;
 using dispatch_tb::Rng;
 using dispatch_tb::Unit;
 
-constexpr int kBitmapLen = 35;   // 1 + the DIV offset (spec §4.3/§4.7)
+constexpr int kBitmapLen = 35;   // 1 + the TB-local DIV offset (header note)
 constexpr int kOffsetAlu = 3;
 constexpr int kOffsetMul = 12;
 constexpr int kOffsetSfu = 23;

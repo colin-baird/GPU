@@ -574,54 +574,49 @@ TEST_CASE("DivideUnit: result appears after data-dependent latency", "[timing]")
     DivideUnit div(stats);
     auto issue = make_issue_output(r_type(isa::FUNCT7_MULDIV, 2, 1, isa::FUNCT3_DIV, 5,
                                           isa::OP_ALU_R));
-    // NEW divisor-independent formula (spec §4.6): iters = msb(|dividend|)+1, so
-    // the latency is set by the dividend. Pin a 32-iteration op (signed DIV of
-    // 0x80000000 -> |.| msb 31 -> 32) so the 32-cycle window below is exercised;
-    // the zero default would now be a 1-iteration op.
+    // Divisor-independent formula (spec §4.6): iters = msb(|dividend|)+1 per
+    // lane, and each of the 8 lane-groups charges INIT + iterations + FIXUP.
+    // Pin the worst case (signed DIV of 0x80000000 -> |.| msb 31 -> 32 per
+    // group -> K = kDivideWorstCompute = 272) so the full window below is
+    // exercised; the zero default would be a K = 24 op.
     issue.trace.div_dividend.fill(0x80000000u);
 
     div.accept(DispatchInput{issue.decoded, issue.trace, issue.warp_id, issue.pc}, 3);
-    // The cursor-INIT cycle that loads the iteration cursor between the
-    // dispatch face and the first quotient bit, then 32 compute iterations,
-    // then the finished value traverses the two-cycle completion post pipe (the
-    // FIXUP and PUSH stages, spec §4.6): the result surfaces after
-    // 1 + 32 + 2 = 35 evaluate/commit pairs, so it is absent across the first 34.
-    for (uint32_t i = 0; i < 34; ++i) {
+    // The face cycle plus the K = 272 group-schedule cycles, then the finished
+    // rank traverses the single-cycle PUSH completion stage (spec §4.6): the
+    // result surfaces after K + 2 = 274 evaluate/commit pairs, so it is absent
+    // across the first 273.
+    for (uint32_t i = 0; i < kDivideWorstCompute + 1; ++i) {
         REQUIRE_FALSE(div.current_has_result());
         div.evaluate();
         div.commit();
     }
     REQUIRE_FALSE(div.current_has_result());
-    // The unit->arbiter edge is REGISTERED — the 35th evaluate drains the PUSH
-    // stage, staging the completion-FIFO push; commit() latches the push so
-    // current_has_result() (FIFO non-empty) reads it the next cycle.
+    // The unit->arbiter edge is REGISTERED — the (K+2)th evaluate drains the
+    // PUSH stage, staging the completion-slot load; commit() latches it so
+    // current_has_result() (slot occupied) reads it the next cycle.
     div.evaluate();
     div.commit();
     REQUIRE(div.current_has_result());
 }
 
-TEST_CASE("DivideUnit: compute-busy across the iteration window; FIFO holds the result",
+TEST_CASE("DivideUnit: busy from accept until the buffered result drains",
           "[timing]") {
     // Spec §4.6: divide is "iterative (radix-2) with early-out; busy until
-    // complete". current_busy() is now COMPUTE-OCCUPANCY ONLY — it must stay
-    // true for every cycle of the compute window (the cursor-INIT cycle ahead
-    // of the iterations, plus the iterations), then go FALSE once compute
-    // finishes, even though the finished value is still traversing the
-    // completion post pipe (the FIXUP and PUSH stages) and has not yet reached
-    // the completion FIFO. Neither the post pipe nor the FIFO makes the unit
-    // busy: the FIFO is bounded and never blocks a new accept, and the post
-    // pipe is compute-independent. The result waits in the FIFO until its
-    // reserved writeback slot.
+    // its result drains". current_busy() is FULL occupancy — it must stay
+    // true for every cycle of the compute window (the face cycle plus the
+    // per-group INIT/iteration/FIXUP schedule), through the PUSH completion
+    // stage, AND while the result sits in the completion slot awaiting its
+    // writeback drain. The compute Reg (busy()) covers only the compute
+    // window; the gap between the two accessors is the no-overlap contract.
     Stats stats;
     DivideUnit div(stats);
     auto issue = make_issue_output(r_type(isa::FUNCT7_MULDIV, 2, 1, isa::FUNCT3_DIV, 5,
                                           isa::OP_ALU_R));
-    // NEW divisor-independent formula (spec §4.6): pin a 32-iteration op so the
-    // busy flag is asserted across a full 33-cycle compute window — the
-    // cursor-INIT cycle that loads the iteration cursor ahead of the
-    // iterations, plus the 32 iterations themselves. Signed DIV of dividend
-    // 0x80000000 -> |.| msb 31 -> 32 iterations. (The zero default is now a
-    // 1-iteration op and would span only 2 cycles.)
+    // Divisor-independent formula (spec §4.6): pin the worst case so the busy
+    // flag is asserted across the full K + 1 = 273 compute window. Signed DIV
+    // of dividend 0x80000000 -> |.| msb 31 -> 32 iterations per group ->
+    // K = kDivideWorstCompute = 272. (The zero default is a K = 24 op.)
     issue.trace.div_dividend.fill(0x80000000u);
 
     REQUIRE_FALSE(div.current_busy());
@@ -629,41 +624,37 @@ TEST_CASE("DivideUnit: compute-busy across the iteration window; FIFO holds the 
     // current_busy() reads committed state; latch the post-accept state.
     div.commit();
 
-    for (uint32_t i = 0; i < 32; ++i) {
+    for (uint32_t i = 0; i < kDivideWorstCompute; ++i) {
         REQUIRE(div.current_busy());
+        REQUIRE(div.busy());  // still inside the compute window
         div.evaluate();
         div.commit();
     }
-    // 33rd evaluate finishes compute and hands the result to the completion
-    // post pipe; commit() latches the freed compute slot.
+    // The (K+1)th evaluate finishes compute and hands the result to the PUSH
+    // completion stage; commit() latches the freed compute slot.
     REQUIRE(div.current_busy());
     div.evaluate();
     div.commit();
 
-    // Compute completed — the unit is no longer compute-busy (a new divide
-    // could be accepted) even though the result has not reached the FIFO: it
-    // is still in the FIXUP stage, one cycle short of the PUSH stage that
-    // stages the completion-FIFO push. busy_ covers exactly the 33 compute
-    // cycles (cursor-init + 32 iterations) and nothing beyond them.
-    REQUIRE_FALSE(div.current_busy());
+    // Compute completed — the compute Reg has drained, but the unit REMAINS
+    // busy: the result is in the PUSH stage, and a second accept would
+    // clobber the single completion slot it is about to load.
+    REQUIRE_FALSE(div.busy());
+    REQUIRE(div.current_busy());
     REQUIRE_FALSE(div.current_has_result());
 
-    // The two post-pipe cycles: FIXUP drains on the first, PUSH on the second,
-    // and the second's commit() latches the FIFO push. Neither reasserts busy.
+    // The PUSH cycle: its commit() latches the completion-slot load. Busy
+    // stays asserted — the buffered result holds the unit.
     div.evaluate();
     div.commit();
-    REQUIRE_FALSE(div.current_busy());
-    REQUIRE_FALSE(div.current_has_result());
-    div.evaluate();
-    div.commit();
-
-    // The FIFO now holds the result for its reserved slot.
     REQUIRE(div.current_has_result());
-    REQUIRE_FALSE(div.current_busy());
+    REQUIRE(div.current_busy());
+    REQUIRE_FALSE(div.busy());
 
-    // consume_result() is a pure read that stages a FIFO pop via the backward
-    // drain wire; commit() applies the pop. So an evaluate()+commit() pair
-    // drains the FIFO entry.
+    // consume_result() is a pure read that stages the slot clear via the
+    // backward drain wire; commit() applies the clear. So an
+    // evaluate()+commit() pair drains the slot — and ONLY then does the unit
+    // free for the next divide.
     div.consume_result();
     div.evaluate();
     div.commit();

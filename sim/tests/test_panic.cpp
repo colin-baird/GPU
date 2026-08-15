@@ -243,7 +243,7 @@ TEST_CASE("PanicController: reset clears state", "[panic]") {
 // commit the scoreboard like the normal branch does. Before that, the
 // staged decrements never latched, the drain check saw stale outstanding
 // counts forever, and every tensor-outstanding panic burned the full
-// MAX_DRAIN_CYCLES (32) escape hatch before halting.
+// MAX_DRAIN_CYCLES escape hatch before halting.
 //
 // Two distinct paths must both keep the counter consistent:
 //   * bubbles >= 1: the TMEMZ (single execute cycle, completion at start+1
@@ -255,7 +255,7 @@ TEST_CASE("PanicController: reset clears state", "[panic]") {
 //     drops it -- it never reaches the unit, so its issue-time increment
 //     must be compensated at flush (the pending_panic_flush_ decrement
 //     block staged before the trigger tick's scoreboard commit).
-// Either omission forces the ~32-cycle escape hatch, comfortably outside
+// Either omission forces the full-window escape hatch, comfortably outside
 // the +12-cycle tolerance asserted here.
 // ---------------------------------------------------------------------------
 static uint32_t encode_tmemz(uint32_t row) {

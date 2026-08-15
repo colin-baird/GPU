@@ -33,9 +33,9 @@ public:
     // result (consume_result() is a pure read on both LDST sources) and
     // retires next cycle. The DivideUnit (get_type()==DIVIDE) is a
     // RESERVED-slot writeback: it reserves a worst-case bitmap slot at issue
-    // exactly like a fixed unit, but buffers early-finished results in a
-    // completion FIFO that can drain into an idle port ahead of the reserved
-    // slot. ALU/MULTIPLY/TLOOKUP are the fixed-latency units (TMEMRD retires
+    // exactly like a fixed unit, but buffers its early-finished result in a
+    // single completion slot that can drain into an idle port ahead of the
+    // reserved slot. ALU/MULTIPLY/TLOOKUP are the fixed-latency units (TMEMRD retires
     // as an ordinary ALU-path source). There is no separate accumulator
     // port: TMMA/TMEMLD/TMEMZ run on the TENSOR orchestrator, which never
     // registers here at all -- it is the sole TMEM writer and writes it
@@ -68,8 +68,8 @@ public:
     // for the remainder of the cycle when a load takes the GPRF port while a
     // DUE writeback (a ready fixed unit OR a divide whose reserved slot is
     // this cycle) must hold. (A divide does not preempt a fixed unit — it
-    // buffers in its completion FIFO instead — so a merely-buffered, not-due
-    // divide front is not a loser.) This is the ONLY writeback-stall source
+    // waits in its completion slot instead — so a merely-buffered, not-due
+    // divide result is not a loser.) This is the ONLY writeback-stall source
     // now that the accumulator port is gone (TMMA/TMEMLD/TMEMZ never present
     // at this arbiter at all, spec sec 4.6.1/4.7).
     // Every issue/execute stage and OperandCollector reads this at the top of

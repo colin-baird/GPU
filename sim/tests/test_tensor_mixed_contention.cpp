@@ -12,7 +12,7 @@
 // are all pounding on shared resources (the tensor orchestrator FIFO, the
 // SMEM scratchpad port, the L1 cache/MSHRs, the GPRF writeback port) at
 // once. The Debug build's internal asserts (tensor-FIFO bound,
-// gather-buffer claim bookkeeping, divide completion-FIFO bound) are a
+// gather-buffer claim bookkeeping, divide completion-slot occupancy) are a
 // second, independent line of defense this test exercises: a violated
 // invariant that this file's own REQUIREs might miss would very plausibly
 // trip one of those asserts instead, aborting the run.
@@ -232,7 +232,7 @@ std::vector<uint32_t> make_tensor_producer_block(int32_t a_base, int32_t b_base,
 }
 
 // DIVIDE hammer: back-to-back DIV/REM on the SAME constant operands (a
-// structural/throughput workout on the compute-slot + completion-FIFO +
+// structural/throughput workout on the compute + completion-slot +
 // reserved-writeback-slot machinery, sec 4.6) with a trivially hand-checked
 // result (1000 / 7 = 142 remainder 6).
 std::vector<uint32_t> make_div_block(int32_t iters, int32_t result_base) {

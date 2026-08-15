@@ -365,8 +365,6 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
         << ", deferral cycles " << smem_wb_reserve_deferral_cycles << ")\n";
     out << "Divide opportunistic drains: " << divide_opportunistic_drain_count << "\n";
     out << "Divide reserved-slot drains: " << divide_reserved_drain_count << "\n";
-    out << "Divide completion-FIFO max occupancy: "
-        << divide_completion_fifo_max_occupancy << "\n";
 }
 
 void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
@@ -635,8 +633,6 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
         << divide_opportunistic_drain_count << ",\n";
     out << "  \"divide_reserved_drain_count\": "
         << divide_reserved_drain_count << ",\n";
-    out << "  \"divide_completion_fifo_max_occupancy\": "
-        << divide_completion_fifo_max_occupancy << ",\n";
 
     // Per-warp arrays
     auto emit_warp_array = [&](const char* name,

@@ -45,7 +45,7 @@
 //          op targets x0 presents NOTHING (§4.7) — dest 0 never legally
 //          appears on a valid face (belt-and-braces: this module's gw_en
 //          discards it, the per-client x0 terms below).
-//   dv_*   the divide completion-FIFO front (§4.6): valid = front exists,
+//   dv_*   the divide completion slot (§4.6): valid = a result waits,
 //          due = its reserved bitmap slot is THIS cycle (due implies valid).
 //          Takes tier 3 when due, tier 4 (opportunistic, port otherwise
 //          idle) when merely buffered.
@@ -77,7 +77,7 @@ module wb_arbiter (
     input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::LANES-1:0]     fx_mask_q,
     input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::OPERAND_W-1:0] fx_data_q,
 
-    // Divide completion-FIFO front in (REGISTERED forward; §4.6/§4.7).
+    // Divide completion slot in (REGISTERED forward; §4.6/§4.7).
     input  logic                                   dv_valid_q,
     input  logic                                   dv_due_q,
     input  logic [dispatch_pkg::WARP_W-1:0]        dv_warp_q,

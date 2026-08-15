@@ -121,14 +121,16 @@ public:
         wb_arbiter_ = arbiter;
     }
 
-    // Wire the DivideUnit so the DIV COMPUTE issue gate can read its
-    // REGISTERED backward busy signal (current_busy() == busy_.current(),
-    // compute-occupancy only — the completion FIFO does NOT make the unit
-    // busy). The divide's compute latency is data-dependent (radix-2
-    // early-out), so the scheduler cannot predict it with a compile-time
-    // countdown; instead it polls this busy wire (after a small travel
-    // window). The divide's WRITEBACK hazard is handled separately by the
-    // re-added bitmap reservation at issue + 37. Null in unit tests => the
+    // Wire the DivideUnit so the DIV issue gate can read its REGISTERED
+    // backward busy signal (current_busy() == FULL occupancy: compute, the
+    // completion PUSH stage, and a buffered result awaiting its writeback
+    // drain — no completion overlap, spec §4.6). The divide's occupancy is
+    // data-dependent (radix-2 early-out over sequential lane-groups) and
+    // drain-dependent, so the scheduler cannot predict it with a
+    // compile-time countdown; instead it polls this busy wire (after a small
+    // travel window). The divide's WRITEBACK hazard is handled separately by
+    // the bitmap reservation at issue + kIssueToWritebackOffset[DIVIDE].
+    // Null in unit tests => the
     // busy term is treated as false (the travel-window countdown alone gates,
     // matching the LDST-FIFO empty-default convention). This is a backward
     // READY/STALL wire: a const read of the unit's committed state, stable
@@ -421,9 +423,9 @@ private:
     // DIVIDE has a data-dependent compute latency and is NOT armed from
     // kUnitIterationLatency (its slot there is 0); instead this slot models
     // the short issue->accept->busy-observable TRAVEL window
-    // (kDivideTravelWindow), after which the compute gate hands off to the
+    // (kDivideTravelWindow), after which the gate hands off to the
     // divide unit's backward busy signal (divide_unit_->current_busy(),
-    // compute-only). The divide's writeback-port hazard is the re-added
+    // full occupancy). The divide's writeback-port hazard is the
     // bitmap reservation, not this countdown.
     // LDST also uses this countdown: although LDST has no fixed compile-time
     // latency (its addr-gen latency is the runtime ldst_iteration_latency_

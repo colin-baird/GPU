@@ -1,7 +1,8 @@
 // Fault-contract coverage: forced drain-timeout (spec §4.8.1 step 5
 // "Drain-timeout observability"; §4.8.4 point 7). Written
 // ADVERSARIALLY against the spec text — the boundary cycle is DERIVED from the
-// FSM the spec describes (MAX_DRAIN_CYCLES = 32), never pasted from a run.
+// FSM the spec describes (parameterized by MAX_DRAIN_CYCLES), never pasted
+// from a run.
 //
 // The contract text under test (§4.8.1 step 5): "The two ways the drain step
 // can exit are distinguished: a clean drain (the pipeline went quiescent)
@@ -63,15 +64,16 @@ struct Fixture {
 //   new_drain = drain_cycles + 1;  drain_cycles <- new_drain;
 //   if (drained || new_drain >= MAX_DRAIN_CYCLES) -> step 3 (and, iff !drained,
 //                                                    latch drain_timed_out)
-// With drained==false forever, new_drain reaches MAX_DRAIN_CYCLES (32) on the
-// 32nd drain tick — that tick stages step 3 and latches drain_timed_out. The
-// FSM is still NOT done then (done_ is set only when the step-3 evaluate runs).
-// A 33rd tick executes step 3: it stages done_=true and every warp inactive.
-// So: for drain ticks 1..31 -> not done, timeout not yet latched; drain tick 32
-// -> timeout latched, step 3, still not done; tick 33 -> done, warps inactive.
+// With drained==false forever, new_drain reaches MAX_DRAIN_CYCLES on the
+// MAX_DRAIN_CYCLES-th drain tick — that tick stages step 3 and latches
+// drain_timed_out. The FSM is still NOT done then (done_ is set only when the
+// step-3 evaluate runs). One more tick executes step 3: it stages done_=true
+// and every warp inactive. So: for drain ticks 1..MAX_DRAIN_CYCLES-1 -> not
+// done, timeout not yet latched; drain tick MAX_DRAIN_CYCLES -> timeout
+// latched, step 3, still not done; the next tick -> done, warps inactive.
 TEST_CASE("Panic: forced drain-timeout halts at MAX_DRAIN_CYCLES with the flag+stat set",
           "[panic][drain_timeout][d9]") {
-    constexpr uint32_t kMaxDrainCycles = 32;  // spec §4.8.1 (PanicController::MAX_DRAIN_CYCLES)
+    constexpr uint32_t kMaxDrainCycles = PanicController::MAX_DRAIN_CYCLES;  // spec §4.8.1
 
     Fixture fx(2);
     PanicController panic(2, fx.warps.data(), fx.model, fx.stats);
@@ -93,9 +95,9 @@ TEST_CASE("Panic: forced drain-timeout halts at MAX_DRAIN_CYCLES with the flag+s
     REQUIRE_FALSE(panic.drain_timed_out()); // not yet
     REQUIRE_FALSE(fx.stats.panic_drain_timeout);
 
-    // Drive the drain ticks. For ticks 1..31 the FSM must still be draining
-    // (step 2, not done, timeout not latched). Negative-space assertion: the
-    // escape hatch must NOT fire early.
+    // Drive the drain ticks. For ticks 1..MAX_DRAIN_CYCLES-1 the FSM must
+    // still be draining (step 2, not done, timeout not latched).
+    // Negative-space assertion: the escape hatch must NOT fire early.
     for (uint32_t t = 1; t <= kMaxDrainCycles - 1; ++t) {
         panic.seed_next();
         panic.evaluate();
@@ -107,7 +109,7 @@ TEST_CASE("Panic: forced drain-timeout halts at MAX_DRAIN_CYCLES with the flag+s
         CHECK_FALSE(fx.stats.panic_drain_timeout);
     }
 
-    // Drain tick 32 (== MAX_DRAIN_CYCLES): the escape hatch fires. step -> 3,
+    // Drain tick MAX_DRAIN_CYCLES: the escape hatch fires. step -> 3,
     // drain_timed_out latched, panic_drain_timeout mirrored into Stats by
     // commit(). The FSM has NOT yet reached done (done_ is set by the step-3
     // evaluate, which runs next tick).
@@ -119,7 +121,7 @@ TEST_CASE("Panic: forced drain-timeout halts at MAX_DRAIN_CYCLES with the flag+s
     CHECK(fx.stats.panic_drain_timeout);     // the D9 stat, mirrored in commit()
     CHECK_FALSE(panic.is_done());
 
-    // Tick 33 executes step 3: halt (done, warps staged inactive).
+    // The next tick executes step 3: halt (done, warps staged inactive).
     panic.seed_next();
     panic.evaluate();
     panic.commit();

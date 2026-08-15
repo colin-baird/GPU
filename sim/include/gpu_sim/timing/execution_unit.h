@@ -33,20 +33,40 @@ constexpr uint32_t kExecUnitCount = 8;  // ALU..COPY
 // multiply writeback offsets and bitmap length from the configured runtime
 // depth.
 //
-// kDivideLatency is the MAX divide iteration count (the radix-2 early-out
-// clamp bound). It is NOT a fixed compute latency — DivideUnit::accept()
-// computes a per-warp iteration count and clamps it to [1, kDivideLatency],
-// and the early-finished result is buffered in the divide unit's completion
-// FIFO (see divide_unit.h). But the divide DOES reserve a WORST-CASE
-// writeback slot at issue + kIssueToWritebackOffset[DIVIDE] (= kDivideLatency
-// + 5 — the worst-case k+1 compute occupancy incl. the cursor-INIT cycle,
-// plus the completion FIXUP and PUSH stages), exactly as the original
-// fixed-latency design did: the reserved slot
-// guarantees a drain time so the divide never preempts a fixed unit. The
-// compute-side structural hazard is enforced by a backward busy-wire gate
-// (compute-only) plus a small travel-window countdown; the writeback-side
-// hazard is the reserved bitmap slot.
+// The divide unit is narrower than the warp (spec §4.6): a warp drains
+// through kNumDivideLanes iterative lanes in ceil(WARP_SIZE / lanes)
+// sequential lane-GROUPS, each group taking its own INIT cycle, a
+// data-dependent radix-2 iteration count, and a FIXUP cycle. kDivideLatency
+// is the MAX iteration count of ONE lane-group (the per-group radix-2
+// early-out clamp bound) — NOT a fixed compute latency.
+// DivideUnit::accept() computes the per-warp compute count
+//   K = sum over ACTIVE groups of (k_g + 2),   k_g in [1, kDivideLatency]
+// (groups with no active lane are skipped at zero cost; a warp with no
+// active group degenerates to K = 3). The divide DOES reserve a WORST-CASE
+// writeback slot at issue + kIssueToWritebackOffset[DIVIDE]
+// (= kDivideWorstCompute + 4 — the worst-case K+1 compute occupancy incl.
+// the accept/face cycle, plus the completion PUSH stage, plus the remaining
+// registered edge to the arbiter), exactly as a fixed-latency unit does: the
+// reserved slot guarantees a drain time so the divide never preempts a fixed
+// unit, and the result drains OPPORTUNISTICALLY into any earlier idle port
+// cycle. The unit holds ONE result and stays busy until that result drains
+// (no completion overlap — measured to buy nothing on real workloads), so
+// the compute-side structural hazard is the backward busy-wire gate (full
+// occupancy: compute + buffered result) plus a small travel-window
+// countdown; the writeback-side hazard is the reserved bitmap slot.
 constexpr uint32_t kDivideLatency = 32;
+// Divide lane count (the RTL dispatch_pkg's DIV_LANES constant mirrors
+// this). Compile-time: the divide's reserved-slot offset — and with it the
+// writeback-bitmap length — derives from it.
+constexpr uint32_t kNumDivideLanes = 4;
+// Number of lane-groups a warp drains through the divide datapath.
+inline constexpr uint32_t compute_divide_lane_groups(uint32_t num_divide_lanes) {
+    return (WARP_SIZE + num_divide_lanes - 1) / num_divide_lanes;
+}
+constexpr uint32_t kDivideLaneGroups = compute_divide_lane_groups(kNumDivideLanes);
+// Worst-case per-warp compute count K: every group active at the full
+// per-group iteration clamp, each paying its INIT and FIXUP cycles.
+constexpr uint32_t kDivideWorstCompute = kDivideLaneGroups * (kDivideLatency + 2);
 constexpr uint32_t kMulPipelineStages = 4;
 // Default SFU lane count (SimConfig::num_sfu_lanes). The SFU is narrower than
 // the warp (one true-dual-port BRAM36 + two DSP48s at the default): a warp
@@ -164,11 +184,14 @@ constexpr std::array<uint32_t, kExecUnitCount> kIssueToWritebackOffset = [] {
         kMulPipelineStages + 2 +                                     //   + lane-drain tail:
         (compute_multiply_drain_groups(kNumMultiplyLanes) - 1);      //   last group enters
                                                                      //   (groups-1) late
-    t[exec_unit_index(ExecUnit::DIVIDE)]   = kDivideLatency + 5;     // worst-case
+    t[exec_unit_index(ExecUnit::DIVIDE)]   = kDivideWorstCompute + 4; // worst-case
                                                                      // reserved slot;
-                                                                     // (LATENCY-1) + 3
-                                                                     //   + init + fixup
-                                                                     //   + push stages
+                                                                     // exact
+                                                                     // derivation at
+                                                                     // the runtime
+                                                                     // accessor's
+                                                                     // DIVIDE case
+                                                                     // below
     t[exec_unit_index(ExecUnit::LDST)]     = 0;                      // never reserves
     t[exec_unit_index(ExecUnit::SFU)]      =                         // occupancy + 2
         compute_sfu_occupancy(kNumSfuLanes) + 2;                     //   (= 21 + 2 = 23)
@@ -215,12 +238,15 @@ inline constexpr uint32_t compute_issue_to_writeback_offset(
         case ExecUnit::DIVIDE:
             // The divide reserves a WORST-CASE writeback slot at issue so it
             // never preempts a fixed unit; an early-finished result drains
-            // opportunistically (or here at the latest) from the completion
-            // FIFO. The +5 is the three registered issue-path edges plus the
-            // RTL's cursor-INIT stage before the iterations and the
-            // completion FIXUP and PUSH stages after them (minus the
-            // iteration-count off-by-one). See divide_unit.h.
-            offset = kDivideLatency + 5;
+            // opportunistically (or here at the latest) from the unit's
+            // single completion buffer. Derivation (issue @L): the face
+            // accepts at L+2 (two registered issue-path edges), compute
+            // occupies K+1 cycles including the face (K = per-group
+            // INIT + iterations + FIXUP, summed over active groups), the
+            // PUSH stage loads the completion buffer at L+K+3, and the
+            // arbiter can consume it from L+K+4 — so the worst case is
+            // kDivideWorstCompute + 4. See divide_unit.h.
+            offset = kDivideWorstCompute + 4;
             break;
         case ExecUnit::TENSOR:
             // The TENSOR orchestrator (TMMA/TMEMLD/TMEMZ) is entirely
@@ -255,9 +281,10 @@ inline constexpr uint32_t compute_writeback_bitmap_len(
     uint32_t multiply_pipeline_stages, uint32_t num_multiply_lanes,
     uint32_t num_sfu_lanes = kNumSfuLanes) {
     // DIVIDE is included again: it reserves a worst-case writeback slot at
-    // issue + (kDivideLatency + 5), the largest offset, so the bitmap must be
-    // long enough to hold it (LDST loads retire variably via the gather
-    // buffer and still reserve nothing).
+    // issue + (kDivideWorstCompute + 4), the largest offset by far (the
+    // narrow datapath's sequential lane-groups stretch the worst case), so
+    // the bitmap must be long enough to hold it (LDST loads retire variably
+    // via the gather buffer and still reserve nothing).
     return 1 + std::max({
         compute_issue_to_writeback_offset(ExecUnit::ALU, multiply_pipeline_stages,
                                           num_multiply_lanes, num_sfu_lanes),
@@ -372,7 +399,7 @@ public:
 
     // REGISTERED unit->arbiter edge. True when this source has a result whose
     // RESERVED writeback slot is the current cycle, i.e. it MUST drain now.
-    // Only the DivideUnit overrides this (its completion FIFO front carries a
+    // Only the DivideUnit overrides this (its completion slot carries a
     // reserved-slot deadline). Every fixed-latency unit and the gather buffer
     // leave the default false: a fixed unit's reserved slot coincides with the
     // cycle its single-entry buffer becomes valid (so current_has_result()

@@ -679,7 +679,7 @@ void TimingModel::discard_writeback_results() {
     // drains in at most two panic cycles with no explicit discard.
     //
     // The gather buffer, the divide unit, and the SharedMemoryUnit DO retain
-    // state (their result_buffer_ / completion FIFO do not self-clear), so
+    // state (their result_buffer_ / completion slot do not self-clear), so
     // each must be drained here. Each consume_result() stages a
     // release/pop/drain via a backward wire that the source's commit() (run
     // later this panic tick) applies, so one entry drains per panic cycle --

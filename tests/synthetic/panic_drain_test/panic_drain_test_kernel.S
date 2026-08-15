@@ -5,11 +5,12 @@
     #
     # The kernel issues a multi-cycle DIV that will still be executing in the
     # divide unit when the subsequent EBREAK reaches decode and triggers the
-    # panic controller. DIV is variable-latency (§4.6, radix-2 early-out): for
-    # 1000000 / 3 the divide unit is busy for 19 iterations, not a fixed 32.
-    # The panic controller's drain step (§4.8.1 step 5) must wait for the DIV
-    # to retire before the SM marks all warps inactive. The drain is bounded
-    # at MAX_DRAIN_CYCLES = 32 (the worst-case divide latency).
+    # panic controller. DIV is variable-latency (§4.6, per-group radix-2
+    # early-out on the narrow datapath): for 1000000 / 3 every lane-group runs
+    # 20 iterations, an occupancy of 8*(20+2)+1 = 177 cycles, not the fixed
+    # worst case. The panic controller's drain step (§4.8.1 step 5) must wait
+    # for the DIV to retire before the SM marks all warps inactive. The drain
+    # is bounded at MAX_DRAIN_CYCLES (sized above the worst-case divide).
     #
     # ARG0 (x1) = panic cause code (written to x31 per §4.8.3 before EBREAK).
 
