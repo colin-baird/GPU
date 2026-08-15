@@ -151,7 +151,6 @@ module divide_unit (
     localparam int unsigned OPERAND_W = dispatch_pkg::OPERAND_W;
     localparam int unsigned DLANES    = dispatch_pkg::DIV_LANES;      // 4
     localparam int unsigned DGROUPS   = dispatch_pkg::DIV_GROUPS;     // 8
-    localparam int unsigned GRP_W     = $clog2(DGROUPS);              // 3
     localparam int unsigned DLC_W     = dispatch_pkg::DIV_DLC_W;      // 9
 
     // The face -> reserved-slot distance the down-counter loads:
@@ -198,14 +197,11 @@ module divide_unit (
     assign face_eff_act = (face_grp_act != '0) ? face_grp_act
                                                : {{(DGROUPS-1){1'b0}}, 1'b1};
 
-    // First active group (priority encode, low group first — lane order).
-    logic [GRP_W-1:0] face_first_grp;
-    always_comb begin
-        face_first_grp = '0;
-        for (int g = int'(DGROUPS) - 1; g >= 0; g--) begin
-            if (face_eff_act[g]) face_first_grp = GRP_W'(g);
-        end
-    end
+    // First active group as a ONE-HOT (isolate-lowest-set-bit — an 8-bit
+    // carry, far shallower than a priority encode feeding a binary-indexed
+    // select; every group consumer below is one-hot steered).
+    logic [DGROUPS-1:0] face_oh;
+    assign face_oh = face_eff_act & (~face_eff_act + DGROUPS'(1));
 
     // =========================================================================
     // The captured op: operand ranks, sideband, group sequencer state
@@ -238,26 +234,21 @@ module divide_unit (
     // The group sequencer. run_q spans the whole group schedule (INIT of the
     // first group through the last group's FIXUP); init_v_q and fix_v_q are
     // its one-cycle phase pulses (an iterate cycle is run_q with neither).
-    // grp_q is the group being processed — REGISTERED a cycle ahead of its
-    // INIT (at the face for the first group, at the previous group's FIXUP
-    // edge otherwise); it steers only the FIXUP drain-rank demux — the
-    // operand select runs a cycle earlier still, into the sel_* registers
-    // below. rem_act_q holds the groups still to run (the current one
-    // already cleared).
+    // grp_oh_q is the group being processed, kept ONE-HOT — REGISTERED a
+    // cycle ahead of its INIT (at the face for the first group, at the
+    // previous group's FIXUP edge otherwise); it steers only the FIXUP
+    // drain-rank demux — the operand select runs a cycle earlier still, into
+    // the sel_* registers below. rem_act_q holds the groups still to run
+    // (the current one already cleared).
     logic                 run_q;
     logic                 init_v_q;
     logic                 fix_v_q;
-    logic [GRP_W-1:0]     grp_q;
+    logic [DGROUPS-1:0]   grp_oh_q;
     logic [DGROUPS-1:0]   rem_act_q;
 
-    // The next remaining group (priority encode over rem_act_q).
-    logic [GRP_W-1:0] next_grp;
-    always_comb begin
-        next_grp = '0;
-        for (int g = int'(DGROUPS) - 1; g >= 0; g--) begin
-            if (rem_act_q[g]) next_grp = GRP_W'(g);
-        end
-    end
+    // The next remaining group, one-hot (isolate-lowest-set-bit).
+    logic [DGROUPS-1:0] next_oh;
+    assign next_oh = rem_act_q & (~rem_act_q + DGROUPS'(1));
     logic last_group;
     assign last_group = (rem_act_q == '0);
 
@@ -273,16 +264,15 @@ module divide_unit (
             run_q     <= 1'b0;
             init_v_q  <= 1'b0;
             fix_v_q   <= 1'b0;
-            grp_q     <= '0;
+            grp_oh_q  <= '0;
             rem_act_q <= '0;
         end else if (!wb_stall) begin
             if (take) begin
                 run_q     <= 1'b1;
                 init_v_q  <= 1'b1;
                 fix_v_q   <= 1'b0;
-                grp_q     <= face_first_grp;
-                rem_act_q <= face_eff_act
-                           & ~(DGROUPS'(1) << face_first_grp);
+                grp_oh_q  <= face_oh;
+                rem_act_q <= face_eff_act & ~face_oh;
             end else if (init_v_q) begin
                 init_v_q <= 1'b0;           // -> the group's iterate cycles
             end else if (grp_adv) begin
@@ -293,8 +283,8 @@ module divide_unit (
                     run_q <= 1'b0;          // -> PUSH (or free, x0)
                 end else begin
                     init_v_q  <= 1'b1;      // -> the next group's INIT
-                    grp_q     <= next_grp;
-                    rem_act_q <= rem_act_q & ~(DGROUPS'(1) << next_grp);
+                    grp_oh_q  <= next_oh;
+                    rem_act_q <= rem_act_q & ~next_oh;
                 end
             end
         end
@@ -308,16 +298,23 @@ module divide_unit (
     // BEFORE that group's INIT — at the face (first group, off the dispatch
     // inputs) or at a FIXUP edge (off the captured ranks) — so INIT's
     // sign/magnitude + msb cone launches from these per-slot registers, not
-    // from a 2,048-bit rank select. no-reset: consumed only during init_v_q
-    // (reset), always loaded the cycle before.
+    // from a 2,048-bit rank select. The select is ONE-HOT AND-OR steered
+    // (no priority-encode-to-binary-index chain), and the per-slot operand
+    // SIGN flags register here too, so INIT's negate selects launch from
+    // dedicated flops rather than the shared signed-mode flag. no-reset:
+    // consumed only during init_v_q (reset), always loaded the cycle before.
     logic [DLANES-1:0][WORD_W-1:0] sel_s1_q;
     logic [DLANES-1:0][WORD_W-1:0] sel_s2_q;
     logic [DLANES-1:0]             sel_act_q;
+    logic [DLANES-1:0]             sel_s1n_q;
+    logic [DLANES-1:0]             sel_s2n_q;
 
-    logic [GRP_W-1:0] sel_grp;
-    logic             sel_load;
-    assign sel_grp  = take ? face_first_grp : next_grp;
-    assign sel_load = take || (fix_v_q && !last_group);
+    logic [DGROUPS-1:0] sel_oh;
+    logic               sel_load;
+    logic               sel_signed;
+    assign sel_oh     = take ? face_oh : next_oh;
+    assign sel_load   = take || (fix_v_q && !last_group);
+    assign sel_signed = take ? face_signed : cap_signed_q;
 
     logic [OPERAND_W-1:0] sel_src1;
     logic [OPERAND_W-1:0] sel_src2;
@@ -326,17 +323,35 @@ module divide_unit (
     assign sel_src2     = take ? dp_rs2_q : rs2_q;
     assign sel_src_mask = take ? dp_bundle_q.active_mask : cap_mask_q;
 
-    logic [$clog2(OPERAND_W)-1:0] sel_base;
-    assign sel_base = {sel_grp, 7'b0000000};
+    // One-hot AND-OR select of the group's slice from each source.
+    logic [DLANES-1:0][WORD_W-1:0] sel_pick1;
+    logic [DLANES-1:0][WORD_W-1:0] sel_pick2;
+    logic [DLANES-1:0]             sel_pick_act;
+    always_comb begin
+        sel_pick1    = '0;
+        sel_pick2    = '0;
+        sel_pick_act = '0;
+        for (int g = 0; g < int'(DGROUPS); g++) begin
+            for (int j = 0; j < int'(DLANES); j++) begin
+                if (sel_oh[g]) begin
+                    sel_pick1[j] |=
+                        sel_src1[(g*int'(DLANES)+j)*int'(WORD_W) +: WORD_W];
+                    sel_pick2[j] |=
+                        sel_src2[(g*int'(DLANES)+j)*int'(WORD_W) +: WORD_W];
+                    sel_pick_act[j] |= sel_src_mask[g*int'(DLANES)+j];
+                end
+            end
+        end
+    end
 
     always_ff @(posedge clk) begin
         if (!wb_stall && sel_load) begin
             for (int j = 0; j < int'(DLANES); j++) begin
-                sel_s1_q[j]  <= sel_src1[sel_base + 10'(j * int'(WORD_W))
-                                         +: WORD_W];
-                sel_s2_q[j]  <= sel_src2[sel_base + 10'(j * int'(WORD_W))
-                                         +: WORD_W];
-                sel_act_q[j] <= sel_src_mask[{sel_grp, 2'b00} + 5'(j)];
+                sel_s1_q[j]  <= sel_pick1[j];
+                sel_s2_q[j]  <= sel_pick2[j];
+                sel_act_q[j] <= sel_pick_act[j];
+                sel_s1n_q[j] <= sel_signed && sel_pick1[j][WORD_W-1];
+                sel_s2n_q[j] <= sel_signed && sel_pick2[j][WORD_W-1];
             end
         end
     end
@@ -366,8 +381,8 @@ module divide_unit (
 
         logic i_s1n;
         logic i_s2n;
-        assign i_s1n = cap_signed_q && s1[WORD_W-1];
-        assign i_s2n = cap_signed_q && s2[WORD_W-1];
+        assign i_s1n = sel_s1n_q[gl];
+        assign i_s2n = sel_s2n_q[gl];
 
         // |INT_MIN| = 0x8000_0000 is its own two's complement — the negate
         // yields the correct magnitude bits, and the RV32M overflow corner
@@ -450,7 +465,12 @@ module divide_unit (
                     r_q      <= '0;
                     quo_q    <= '0;
                     cursor_q <= lane_active ? init_cursor : '0;
-                    abit_q   <= lane_active && (|init_cursor);
+                    // The first bit IS the msb: the cursor is one-hot at
+                    // msb(|dividend|), where the magnitude reads 1 by
+                    // definition — so the preload is just dividend != 0
+                    // (magnitude nonzero iff the raw word is), with no
+                    // negate or msb chain in front of it.
+                    abit_q   <= lane_active && (s1 != '0);
                     dzres_q  <= cap_rem_q ? s1 : {WORD_W{1'b1}};
                     qneg_q   <= i_s1n ^ i_s2n;
                     rneg_q   <= i_s1n;
@@ -492,15 +512,17 @@ module divide_unit (
     // register's lanes at that group's FIXUP edge — dv_data_q is consumed
     // only under dv_valid_q (no-reset), so the progressive loads are
     // invisible downstream and the 1,024-bit rank needs no second copy. One
-    // process owns the whole register; the group pointer steers the indexed
-    // part-select.
-    logic [$clog2(OPERAND_W)-1:0] fix_base;
-    assign fix_base = {grp_q, 7'b0000000};
+    // process owns the whole register; the one-hot group pointer steers the
+    // per-group write enables directly.
     always_ff @(posedge clk) begin
         if (!wb_stall && fix_v_q) begin
-            for (int j = 0; j < int'(DLANES); j++) begin
-                dv_data_q[fix_base + 10'(j * int'(WORD_W)) +: WORD_W]
-                    <= fix_out[j];
+            for (int g = 0; g < int'(DGROUPS); g++) begin
+                if (grp_oh_q[g]) begin
+                    for (int j = 0; j < int'(DLANES); j++) begin
+                        dv_data_q[(g*int'(DLANES)+j)*int'(WORD_W) +: WORD_W]
+                            <= fix_out[j];
+                    end
+                end
             end
         end
     end
