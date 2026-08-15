@@ -28,15 +28,19 @@
 //     domain compare running BESIDE the magnitude's increment rather than
 //     after it (see THE CLAMP MAGNITUDE), the u16 clip and the EXP_SPLIT
 //     integer part, the WRAP phase add and quarter-wave fold, the 32-bit
-//     prefix leading-one index e, the funnel shift amount, the POST shift
-//     amount, and the raw address.
+//     prefix leading-one one-hot and the index e it encodes, the funnel
+//     shift amount SELECTED off that one-hot with no encode and no add in
+//     between (see THE SHIFT-AMOUNT SELECT), the POST shift amount, and the
+//     raw address.
 //   S1 NORM — per lane: ONE 32-bit bidirectional funnel produces the word
 //     whose low half holds the Q0.16-aligned intra-segment fraction and
 //     whose high half holds the segment index (see THE UNIFYING FUNNEL),
-//     the masks extract both, the table base adds, and the raw address
-//     multiplexes in.
-//   S2 ADDR / S3 DATA — the address register drives every lane table RAM;
-//     the entry lands in the unit-owned rd_q rank a cycle later.
+//     and the masks extract both. The index and the table base cross into
+//     S2 as SEPARATE registers — the add that joins them stands a cycle
+//     later (see THE ADDRESS ADD AT S2).
+//   S2 ADDR / S3 DATA — the table base add drives every lane table RAM's
+//     own address register; the entry lands in the unit-owned rd_q rank a
+//     cycle later.
 //   S4 MULT-IN / S5 PROD — the entry decodes into the DSP wrapper's operand
 //     bank and the wrapper's sum-of-two forms the whole interpolation
 //     accumulator, rounding constant included.
@@ -62,8 +66,9 @@
 // (16 + log2segs - F_IN) and WRAP (2 + log2segs), and per lane for the
 // CLZ families (16 + log2segs - e, with e the leading-one index). The unit
 // registers the RIGHT-shift amount 32 - net instead, so the funnel is a
-// single 64-bit right shift of {src, 32'b0} and the CLZ case becomes an ADD
-// (shb + e) rather than a subtract.
+// single 64-bit right shift of {src, 32'b0} and the CLZ case becomes
+// shb + e rather than a subtract — a sum the lane then evaluates without an
+// adder at all (see THE SHIFT-AMOUNT SELECT).
 //   CLZ_NORM_EVEN collapses ONTO CLZ_NORM: forcing the normalization shift
 // even is equivalent to normalizing against a half-width index
 // (log2segs - 1) and OR-ing the half-index one-hot into the index when the
@@ -129,6 +134,40 @@
 // |x| > B is the carry-out of xm + ~B + x[31], which runs BESIDE the
 // magnitude's own increment instead of after it, so the prep cone carries
 // one carry chain of depth, not two.
+//
+// THE SHIFT-AMOUNT SELECT. The funnel amount is shb + e with e the
+// leading-one index, but the lane neither ENCODES e nor adds it. The prefix
+// network's one-hot is made EXACTLY one-hot — the u == 0 case is folded
+// into bit 0, which is the index the model reports for it anyway, so bit 0
+// drops its own operand AND and the vector has a set bit for every input —
+// and bit j of the amount is then a flat AND-OR of that one-hot against a
+// 32-bit select mask: bit k of mask j is bit j of shb + k. The 32 candidate
+// sums are functions of the op rank alone (shb is per-op and
+// lane-invariant), so ONE copy of them settles beside the prefix network
+// and serves every lane, and the binary encode plus the 6-bit carry chain
+// that used to stand between the prefix network and the register are both
+// gone from the amount's cone. The equivalence is exact for every family
+// and every input: exactly one mask bit is ever selected, and a non-CLZ op
+// builds all 32 candidates from shb + 0, so whichever position the one-hot
+// lands on yields shb. The encode survives only where it is not on this
+// cone — e itself still feeds the POST shift amount and the LOG2 exponent
+// arm, both of which enter registers with a stage of slack.
+//
+// THE ADDRESS ADD AT S2. The table address is tbase + k, and the table RAM
+// registers its OWN read address (prim_ram_sdp at OUTPUT_REG = 0 is a
+// registered address feeding a read register), so the S2 cycle already
+// holds a register boundary the unit need not spend a flop on. S1 therefore
+// registers the ADDEND and the base separately — the funnel, the index mask
+// and the half-index OR on one side; a mux of two op-rank registers on the
+// other — and the add itself stands during S2, in front of the RAM's own
+// address register. The address reaches that register on exactly the edge
+// it always did, so the read latency and the freeze behavior are unchanged;
+// the funnel and the carry chain simply stop sharing a cycle. The raw path
+// rides the base mux instead of a late select: the index mask is held
+// CLEARED for a raw op (at the op rank, where the variant bit is already
+// known) and the half-index one-hot is dead there too — no raw op can be
+// CLZ_NORM_EVEN — so the addend is provably zero and the base IS the raw
+// address.
 //
 // THE EXP_SPLIT INTEGER PART. The integer part is min(u16 >> F_IN, 18) with
 // u16 the operand's clip to 16 bits. The CLIP does not belong in front of
@@ -705,15 +744,20 @@ module sfu_unit #(
             op_sym_compl_q <= f_sym_compl;
             op_sym_any_q   <= f_sym_any;
             op_ovf_sub_q   <= f_ovf_sub;
-            // The record's derived constants ride in unqualified: under a
-            // TLOOKUP they are architecturally dead (see WRITE-TIME
-            // DESCRIPTOR DECODE), and every PWL consumer of them sits behind
-            // one of the qualified class or arm flags above.
+            // The record's derived constants ride in unqualified (the index
+            // mask below excepted): under a TLOOKUP they are architecturally
+            // dead (see WRITE-TIME DESCRIPTOR DECODE), and every PWL
+            // consumer of them sits behind one of the qualified class or arm
+            // flags above.
             op_bunsg_q     <= d_bunsg;
             op_fin_q       <= d_fin;
             op_shb_q       <= d_shb;
             op_fmask_q     <= d_fmask;
-            op_kmask_q     <= d_kmask;
+            // The index mask is the ONE derived constant that is qualified:
+            // a cleared mask makes the S2 addend provably zero under a raw
+            // op, which is what lets the raw address ride the base mux
+            // instead of a late select (see THE ADDRESS ADD AT S2).
+            op_kmask_q     <= f_raw ? 16'd0 : d_kmask;
             op_l2h_oh_q    <= d_l2h_oh;
             op_boundm1_q   <= d_boundm1;
             op_phase_q     <= {d_aux, 14'b0};
@@ -738,6 +782,26 @@ module sfu_unit #(
             4'd15:   isat_hi = 5'd1;
             default: isat_hi = 5'd18;
         endcase
+    end
+
+    // The 32 candidate funnel shift amounts — shb + k for every leading-one
+    // position k, and shb itself for a family that does not normalize — held
+    // TRANSPOSED as one 32-bit select mask per amount bit, which is the form
+    // the lane's AND-OR reads (see THE SHIFT-AMOUNT SELECT). Every entry is
+    // a function of the op rank alone, so this settles once for the whole
+    // drain and once for every lane; the truncation to six bits is the same
+    // wrap the single adder used to take.
+    logic [WORD_W-1:0][5:0] sh_cand;
+    logic [5:0][WORD_W-1:0] sh_sel;
+    always_comb begin
+        for (int unsigned k = 0; k < WORD_W; k++) begin
+            sh_cand[k] = op_shb_q + (op_clz_q ? 6'(k) : 6'd0);
+        end
+        for (int unsigned j = 0; j < 6; j++) begin
+            for (int unsigned k = 0; k < WORD_W; k++) begin
+                sh_sel[j][k] = sh_cand[k][j];
+            end
+        end
     end
 
     // =========================================================================
@@ -972,17 +1036,26 @@ module sfu_unit #(
         assign s0_t14  = s0_t15[14] ? 14'h3FFF : s0_t15[13:0];
         assign s0_qneg = s0_p16[15];
 
-        // The leading-one index e (the model's floor(log2 u), 0 for u == 0):
-        // a per-bit prefix NOR one-hot, then a wired encode (bit j of the
-        // index is the OR of the one-hot positions whose index has bit j).
+        // The leading-one position, as a per-bit prefix NOR one-hot. Bit 0
+        // carries the u == 0 fallback: dropping its operand AND makes the
+        // vector EXACTLY one-hot over the whole input range (an all-zero
+        // operand selects position 0), which is what the shift-amount select
+        // below relies on and what the encode already reported for u == 0.
         logic [WORD_W-1:0] s0_msb_oh;
         for (gb = 0; gb < WORD_W; gb++) begin : g_msb
             if (gb == WORD_W - 1) begin : g_top
                 assign s0_msb_oh[gb] = x[gb];
+            end else if (gb == 0) begin : g_bot
+                assign s0_msb_oh[gb] = (x[WORD_W-1:1] == '0);
             end else begin : g_mid
                 assign s0_msb_oh[gb] = x[gb] && (x[WORD_W-1:gb+1] == '0);
             end
         end
+
+        // The leading-one index e (the model's floor(log2 u), 0 for u == 0):
+        // a wired encode of that one-hot (bit j of the index is the OR of the
+        // positions whose index has bit j). Only the POST arms read it — the
+        // funnel amount comes off the one-hot directly.
         logic [4:0] s0_e;
         assign s0_e = {|(s0_msb_oh & 32'hFFFF0000),
                        |(s0_msb_oh & 32'hFF00FF00),
@@ -990,15 +1063,22 @@ module sfu_unit #(
                        |(s0_msb_oh & 32'hCCCCCCCC),
                        |(s0_msb_oh & 32'hAAAAAAAA)};
 
-        // The funnel's right-shift amount and the POST shift amount.
-        logic [4:0] s0_eadd;
+        // The funnel's right-shift amount: one AND-OR of the one-hot against
+        // the per-op select masks, no encode and no carry chain (see THE
+        // SHIFT-AMOUNT SELECT). Exactly one one-hot bit is set, so each
+        // amount bit is that position's candidate sum bit.
         logic [5:0] s0_sh;
+        always_comb begin
+            for (int unsigned j = 0; j < 6; j++) begin
+                s0_sh[j] = |(s0_msb_oh & sh_sel[j]);
+            end
+        end
+
+        // The POST shift amount.
         logic [5:0] s0_r;
-        assign s0_eadd = op_clz_q ? s0_e : 5'd0;
-        assign s0_sh   = op_shb_q + {1'b0, s0_eadd};
-        assign s0_r    = op_exp_q   ? ({1'b0, s0_isat} + 6'd15)
-                       : op_ceven_q ? {2'b0, s0_e[4:1]}
-                                    : {1'b0, s0_e};
+        assign s0_r = op_exp_q   ? ({1'b0, s0_isat} + 6'd15)
+                    : op_ceven_q ? {2'b0, s0_e[4:1]}
+                                 : {1'b0, s0_e};
 
         // The prepared funnel source, one flat AND-OR over the PRE classes.
         logic [WORD_W-1:0] s0_src;
@@ -1079,17 +1159,21 @@ module sfu_unit #(
         assign s1_k   = (s1_w[31:16] & op_kmask_q)
                       | (p0_hsel_q ? op_l2h_oh_q : 16'd0);
 
-        logic [TBL_ADDR_W-1:0] s1_sum;
-        logic [TBL_ADDR_W-1:0] s1_addr;
-        assign s1_sum  = op_tbase_q + s1_k[TBL_ADDR_W-1:0];
-        assign s1_addr = op_raw_q ? p0_raddr_q : s1_sum;
+        // The address's two halves, registered SEPARATELY and joined in S2
+        // (see THE ADDRESS ADD AT S2). The base is a mux of two register
+        // outputs; the addend is the funnel's index field, which the cleared
+        // raw mask drives to zero for a raw op.
+        logic [TBL_ADDR_W-1:0] s1_base;
+        assign s1_base = op_raw_q ? p0_raddr_q : op_tbase_q;
 
-        // no-reset: drives the table RAM's address, whose read is enabled by
-        // v2_q (reset).
-        logic [TBL_ADDR_W-1:0] p1_addr_q;
+        // no-reset: consumed during S2 only, where the table RAM's read is
+        // enabled by v2_q (reset).
+        logic [TBL_ADDR_W-1:0] p1_base_q;
+        logic [TBL_ADDR_W-1:0] p1_k_q;
         always_ff @(posedge clk) begin
             if (!wb_stall) begin
-                p1_addr_q <= s1_addr;
+                p1_base_q <= s1_base;
+                p1_k_q    <= s1_k[TBL_ADDR_W-1:0];
             end
         end
 
@@ -1107,6 +1191,14 @@ module sfu_unit #(
         );
 
         // ---- S2 ADDR / S3 DATA ---------------------------------------------
+        // The table base add, standing in front of the RAM's own address
+        // register rather than behind a register of its own. The low
+        // table-address bits of the sum are the whole answer (the D4 wrap),
+        // so the carry out of the top bit is discarded here exactly as it
+        // was when the two halves were added a cycle earlier.
+        logic [TBL_ADDR_W-1:0] s2_addr;
+        assign s2_addr = p1_base_q + p1_k_q;
+
         // The lane's private table copy. OUTPUT_REG = 0 is load-bearing (see
         // FREEZE in the header): the block's own output register advances
         // unconditionally, this one updates only on an accepted read.
@@ -1121,7 +1213,7 @@ module sfu_unit #(
             .waddr   (tbl_waddr),
             .wdata   (tl_data),
             .ren     (v2_q && !wb_stall),
-            .raddr   (p1_addr_q),
+            .raddr   (s2_addr),
             .rdata_q (tbl_rdata)
         );
 
