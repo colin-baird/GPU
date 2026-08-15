@@ -233,8 +233,11 @@ module divide_unit (
     logic [DEST_W-1:0]    cap_dest_q;
     logic [LANES-1:0]     cap_mask_q;
     logic                 cap_wb_q;
-    logic                 cap_rem_q;
     logic                 cap_signed_q;
+    // The remainder-select flag, one dont_merge copy per lane slot: it
+    // steers every FIXUP result mux and the per-slot dzres_q loads, and the
+    // replication localizes that fan-out the same way the steer registers do.
+    (* dont_merge *) logic [DLANES-1:0] cap_rem_q;
     always_ff @(posedge clk) begin
         if (!wb_stall && take) begin
             rs1_q        <= dp_rs1_q;
@@ -243,8 +246,10 @@ module divide_unit (
             cap_dest_q   <= dp_bundle_q.rd;
             cap_mask_q   <= dp_bundle_q.active_mask;
             cap_wb_q     <= face_wb;
-            cap_rem_q    <= face_rem;
             cap_signed_q <= face_signed;
+            for (int j = 0; j < int'(DLANES); j++) begin
+                cap_rem_q[j] <= face_rem;
+            end
         end
     end
 
@@ -343,12 +348,35 @@ module divide_unit (
     logic [DLANES-1:0]             sel_s1n_q;
     logic [DLANES-1:0]             sel_s2n_q;
 
-    logic [DGROUPS-1:0] steer_oh;
-    logic               sel_load;
-    assign steer_oh = sel_v_q ? grp_oh_q : next_oh;
+    logic sel_load;
     assign sel_load = sel_v_q || (fix_v_q && !last_group);
 
-    // One-hot AND-OR select of the group's slice from the captured ranks.
+    // Per-slot STEER registers, loaded a cycle ahead of every consuming
+    // sel_load edge — at the face for the SELECT-cycle load (the first
+    // group's one-hot), at each group's INIT edge for that group's
+    // FIXUP-edge load (the next group's one-hot; rem_act_q is stable from
+    // its last take/FIXUP-edge update through the whole group, so the
+    // prefix one-hot is settled register data here). One dont_merge copy per
+    // lane slot: each slot's AND-OR plane launches from its own local 8
+    // flops with zero combinational select depth — the replication pattern
+    // that localizes a few-net-into-thousands-of-loads routing tail.
+    // no-reset: consumed only at sel_load edges (reset), always loaded the
+    // cycle before.
+    (* dont_merge *) logic [DLANES-1:0][DGROUPS-1:0] steer_oh_q;
+    always_ff @(posedge clk) begin
+        if (!wb_stall) begin
+            for (int j = 0; j < int'(DLANES); j++) begin
+                if (take) begin
+                    steer_oh_q[j] <= face_oh;
+                end else if (init_v_q) begin
+                    steer_oh_q[j] <= next_oh;
+                end
+            end
+        end
+    end
+
+    // One-hot AND-OR select of the group's slice from the captured ranks,
+    // each slot steered by its own registered one-hot copy.
     logic [DLANES-1:0][WORD_W-1:0] sel_pick1;
     logic [DLANES-1:0][WORD_W-1:0] sel_pick2;
     logic [DLANES-1:0]             sel_pick_act;
@@ -358,7 +386,7 @@ module divide_unit (
         sel_pick_act = '0;
         for (int g = 0; g < int'(DGROUPS); g++) begin
             for (int j = 0; j < int'(DLANES); j++) begin
-                if (steer_oh[g]) begin
+                if (steer_oh_q[j][g]) begin
                     sel_pick1[j] |=
                         rs1_q[(g*int'(DLANES)+j)*int'(WORD_W) +: WORD_W];
                     sel_pick2[j] |=
@@ -496,7 +524,7 @@ module divide_unit (
                     // (magnitude nonzero iff the raw word is), with no
                     // negate or msb chain in front of it.
                     abit_q   <= lane_active && (s1 != '0);
-                    dzres_q  <= cap_rem_q ? s1 : {WORD_W{1'b1}};
+                    dzres_q  <= cap_rem_q[gl] ? s1 : {WORD_W{1'b1}};
                     qneg_q   <= i_s1n ^ i_s2n;
                     rneg_q   <= i_s1n;
                     dz_q     <= (s2 == 32'd0);
@@ -521,7 +549,7 @@ module divide_unit (
         logic [WORD_W-1:0] fix_quo;
         assign fix_rem = rneg_q ? (32'd0 - r_q) : r_q;
         assign fix_quo = qneg_q ? (32'd0 - quo_q) : quo_q;
-        assign fix_out[gl] = dz_q ? dzres_q : (cap_rem_q ? fix_rem : fix_quo);
+        assign fix_out[gl] = dz_q ? dzres_q : (cap_rem_q[gl] ? fix_rem : fix_quo);
 
         // sub[32] never reaches a consumer (the keep/restore select reads
         // [31:0] and the sign reads [33]); folded below.
