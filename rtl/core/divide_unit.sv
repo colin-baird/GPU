@@ -344,6 +344,7 @@ module divide_unit (
     // consumed only during init_v_q (reset), always loaded the cycle before.
     logic [DLANES-1:0][WORD_W-1:0] sel_s1_q;
     logic [DLANES-1:0][WORD_W-1:0] sel_s2_q;
+    logic [DLANES-1:0][WORD_W-1:0] sel_amag_q;
     logic [DLANES-1:0]             sel_act_q;
     logic [DLANES-1:0]             sel_s1n_q;
     logic [DLANES-1:0]             sel_s2n_q;
@@ -397,14 +398,20 @@ module divide_unit (
         end
     end
 
+    // The dividend MAGNITUDE registers at the select edge too — the INIT
+    // cursor derivation is then an msb reduce off a register, with no negate
+    // carry in front of it (the divisor's negate stays at INIT, where it
+    // feeds the d_mag_q register directly with nothing downstream).
     always_ff @(posedge clk) begin
         if (!wb_stall && sel_load) begin
             for (int j = 0; j < int'(DLANES); j++) begin
-                sel_s1_q[j]  <= sel_pick1[j];
-                sel_s2_q[j]  <= sel_pick2[j];
-                sel_act_q[j] <= sel_pick_act[j];
-                sel_s1n_q[j] <= cap_signed_q && sel_pick1[j][WORD_W-1];
-                sel_s2n_q[j] <= cap_signed_q && sel_pick2[j][WORD_W-1];
+                sel_s1_q[j]   <= sel_pick1[j];
+                sel_s2_q[j]   <= sel_pick2[j];
+                sel_amag_q[j] <= (cap_signed_q && sel_pick1[j][WORD_W-1])
+                                 ? (32'd0 - sel_pick1[j]) : sel_pick1[j];
+                sel_act_q[j]  <= sel_pick_act[j];
+                sel_s1n_q[j]  <= cap_signed_q && sel_pick1[j][WORD_W-1];
+                sel_s2n_q[j]  <= cap_signed_q && sel_pick2[j][WORD_W-1];
             end
         end
     end
@@ -441,10 +448,12 @@ module divide_unit (
         // yields the correct magnitude bits, and the RV32M overflow corner
         // (INT_MIN / -1 = INT_MIN, remainder 0) falls out of the magnitude
         // arithmetic: |INT_MIN|/1 = 0x8000_0000 with matching signs, so no
-        // special case exists anywhere in this unit.
+        // special case exists anywhere in this unit. The dividend magnitude
+        // was pre-negated at the select edge (sel_amag_q); the divisor's
+        // negate runs here, feeding the d_mag_q register directly.
         logic [WORD_W-1:0] i_amag;
         logic [WORD_W-1:0] i_dmag;
-        assign i_amag = i_s1n ? (32'd0 - s1) : s1;
+        assign i_amag = sel_amag_q[gl];
         assign i_dmag = i_s2n ? (32'd0 - s2) : s2;
 
         // The cursor one-hot at the dividend magnitude's msb; empty for a
