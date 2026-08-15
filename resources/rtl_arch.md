@@ -3310,9 +3310,10 @@ face until the buffered result drains. **FACE**: captures the RAW operand ranks 
 the narrow datapath does its own sign/magnitude work per group), the op sideband, the per-group
 active vector (a group participates iff it has an ACTIVE lane; a warp with none degenerates to
 group 0 alone, the sim's K = 3 floor) and the first active group's index; the reserved-slot
-down-counter loads here. **INIT** (one cycle per group): the group's 4 lanes are selected from
-the registered ranks (an 8:1 mux steered by the REGISTERED group pointer — loaded a cycle ahead,
-at the face or the previous group's FIXUP edge, so the select launches from flops), converted to
+down-counter loads here. **INIT** (one cycle per group): the group's 4 lanes — PRE-SELECTED
+into per-slot `sel_*` registers a cycle earlier (at the face for the first group off the dispatch
+inputs, at the previous group's FIXUP edge otherwise off the captured ranks), so the 8:1 rank
+select sits off the INIT cone entirely — are converted to
 sign/magnitude (the RV32M `INT_MIN` overflow corner falls out of the magnitude arithmetic — no
 special case exists anywhere in the unit), and each lane's one-hot **bit cursor** loads at its
 dividend's msb (empty for a zero dividend or an INACTIVE lane, §2.6's stale-lane rule), with the

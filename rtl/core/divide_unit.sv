@@ -17,15 +17,16 @@
 //     active iff it has at least one ACTIVE lane; a warp with none
 //     degenerates to group 0 alone, the sim's K = 3 floor), and the first
 //     active group's index. The reserved-slot down-counter loads here.
-//   INIT — one cycle per group: the group's 4 lanes are selected from the
-//     registered operand ranks (an 8:1 mux steered by the REGISTERED group
-//     pointer), converted to sign/magnitude form (DIV/REM negate per the
-//     RV32M rules; DIVU/REMU pass through), and each lane's one-hot BIT
-//     CURSOR loads at its dividend's msb (empty for a zero dividend or an
-//     INACTIVE lane — §2.6: a stale lane must not lengthen the group), with
-//     the first iteration bit pre-selected (abit_q). The per-slot fixup
-//     flags (quotient/remainder signs, divide-by-zero and its precomputed
-//     result) register here too.
+//   INIT — one cycle per group: the group's 4 lanes — PRE-SELECTED into
+//     per-slot registers a cycle earlier (at the face for the first group,
+//     at the previous group's FIXUP edge otherwise), so the 8:1 rank select
+//     sits OFF the INIT cone entirely — are converted to sign/magnitude
+//     form (DIV/REM negate per the RV32M rules; DIVU/REMU pass through),
+//     and each lane's one-hot BIT CURSOR loads at its dividend's msb (empty
+//     for a zero dividend or an INACTIVE lane — §2.6: a stale lane must not
+//     lengthen the group), with the first iteration bit pre-selected
+//     (abit_q). The per-slot fixup flags (quotient/remainder signs,
+//     divide-by-zero and its precomputed result) register here too.
 //   ITERATE — each subsequent non-stalled cycle every unfinished lane
 //     performs one restoring step at its own cursor position (trial
 //     subtract on the PRE-REGISTERED dividend bit, keep-or-restore,
@@ -239,9 +240,10 @@ module divide_unit (
     // its one-cycle phase pulses (an iterate cycle is run_q with neither).
     // grp_q is the group being processed — REGISTERED a cycle ahead of its
     // INIT (at the face for the first group, at the previous group's FIXUP
-    // edge otherwise), so the operand-select mux launches from a register.
-    // rem_act_q holds the groups still to run (the current one already
-    // cleared).
+    // edge otherwise); it steers only the FIXUP drain-rank demux — the
+    // operand select runs a cycle earlier still, into the sel_* registers
+    // below. rem_act_q holds the groups still to run (the current one
+    // already cleared).
     logic                 run_q;
     logic                 init_v_q;
     logic                 fix_v_q;
@@ -299,7 +301,48 @@ module divide_unit (
     end
 
     // =========================================================================
-    // The narrow lane datapath: INIT select, ITERATE step, FIXUP negate
+    // The pre-selected group operands (the INIT cone's launch registers)
+    // =========================================================================
+
+    // The next group's 4 lanes are selected out of the operand ranks a cycle
+    // BEFORE that group's INIT — at the face (first group, off the dispatch
+    // inputs) or at a FIXUP edge (off the captured ranks) — so INIT's
+    // sign/magnitude + msb cone launches from these per-slot registers, not
+    // from a 2,048-bit rank select. no-reset: consumed only during init_v_q
+    // (reset), always loaded the cycle before.
+    logic [DLANES-1:0][WORD_W-1:0] sel_s1_q;
+    logic [DLANES-1:0][WORD_W-1:0] sel_s2_q;
+    logic [DLANES-1:0]             sel_act_q;
+
+    logic [GRP_W-1:0] sel_grp;
+    logic             sel_load;
+    assign sel_grp  = take ? face_first_grp : next_grp;
+    assign sel_load = take || (fix_v_q && !last_group);
+
+    logic [OPERAND_W-1:0] sel_src1;
+    logic [OPERAND_W-1:0] sel_src2;
+    logic [LANES-1:0]     sel_src_mask;
+    assign sel_src1     = take ? dp_rs1_q : rs1_q;
+    assign sel_src2     = take ? dp_rs2_q : rs2_q;
+    assign sel_src_mask = take ? dp_bundle_q.active_mask : cap_mask_q;
+
+    logic [$clog2(OPERAND_W)-1:0] sel_base;
+    assign sel_base = {sel_grp, 7'b0000000};
+
+    always_ff @(posedge clk) begin
+        if (!wb_stall && sel_load) begin
+            for (int j = 0; j < int'(DLANES); j++) begin
+                sel_s1_q[j]  <= sel_src1[sel_base + 10'(j * int'(WORD_W))
+                                         +: WORD_W];
+                sel_s2_q[j]  <= sel_src2[sel_base + 10'(j * int'(WORD_W))
+                                         +: WORD_W];
+                sel_act_q[j] <= sel_src_mask[{sel_grp, 2'b00} + 5'(j)];
+            end
+        end
+    end
+
+    // =========================================================================
+    // The narrow lane datapath: INIT convert, ITERATE step, FIXUP negate
     // =========================================================================
 
     logic [DLANES-1:0][WORD_W-1:0] fix_out;   // the FIXUP-cycle results
@@ -312,20 +355,14 @@ module divide_unit (
     genvar gc;
     generate
     for (gl = 0; gl < DLANES; gl++) begin : g_lane
-        // ---- INIT: operand select, sign/magnitude, cursor at msb -----------
-        // The group pointer is REGISTERED (loaded a cycle before this INIT),
-        // so the 8:1 lane select launches from flops.
-        logic [$clog2(LANES)-1:0] lane_idx;
-        logic [$clog2(OPERAND_W)-1:0] bit_base;
-        assign lane_idx = {grp_q, 2'b00} + 5'(gl);
-        assign bit_base = {lane_idx, 5'b00000};
-
+        // ---- INIT: sign/magnitude + cursor at msb, off the PRE-SELECTED
+        // per-slot registers (the rank select ran a cycle earlier).
         logic [WORD_W-1:0] s1;
         logic [WORD_W-1:0] s2;
         logic              lane_active;
-        assign s1 = rs1_q[bit_base +: WORD_W];
-        assign s2 = rs2_q[bit_base +: WORD_W];
-        assign lane_active = cap_mask_q[lane_idx];
+        assign s1 = sel_s1_q[gl];
+        assign s2 = sel_s2_q[gl];
+        assign lane_active = sel_act_q[gl];
 
         logic i_s1n;
         logic i_s2n;

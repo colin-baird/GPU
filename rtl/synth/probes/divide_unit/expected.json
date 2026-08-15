@@ -1,11 +1,27 @@
 {
-  "m10k": { "eq": 0, "expect": "No block RAM anywhere: the divider is subtract/select fabric and the narrow unit's storage — operand capture ranks, lane state, drain registers, the reserved-slot down-counter — is all flops. Any M10K is behind-the-back inference (rule 2)." },
-  "mlab": { "eq": 0, "expect": "No LUTRAM either: the single-completion-slot design instantiates no storage wrapper (the wide design's 54-MLAB fifo_mlab ring is gone with the completion overlap, spec 4.6). Any MLAB means the fitter inferred a memory out of the operand ranks or the drain rank behind the design's back (rule 2)." },
-  "dsp": { "eq": 0, "expect": "A restoring divider has no multiplier; 34-bit trial subtracts and conditional negates are carry-chain fabric. Any DSP is a mapping surprise worth reading the RAM/DSP summary for." },
-  "fitter_status": { "eq": "Successful" },
+  "m10k": {
+    "eq": 0,
+    "expect": "No block RAM anywhere: the divider is subtract/select fabric and the narrow unit's storage — operand capture ranks, lane state, drain registers, the reserved-slot down-counter — is all flops. Any M10K is behind-the-back inference (rule 2)."
+  },
+  "mlab": {
+    "eq": 0,
+    "expect": "No LUTRAM either: the single-completion-slot design instantiates no storage wrapper (the wide design's 54-MLAB fifo_mlab ring is gone with the completion overlap, spec 4.6). Any MLAB means the fitter inferred a memory out of the operand ranks or the drain rank behind the design's back (rule 2)."
+  },
+  "dsp": {
+    "eq": 0,
+    "expect": "A restoring divider has no multiplier; 34-bit trial subtracts and conditional negates are carry-chain fabric. Any DSP is a mapping surprise worth reading the RAM/DSP summary for."
+  },
+  "fitter_status": {
+    "eq": "Successful"
+  },
   "worst_setup_slack_ns": {
     "ge": 0,
-    "expect": "150 MHz hard (leaf-unit policy, standard effort). This is the P39 gate on the NARROW no-overlap rebuild (4 lanes x 8 sequential groups, single completion slot, drain-gated busy) that replaced the P38 wide datapath: P38's seven rounds ended at -0.389 with the residual family INSIDE the fifo_mlab pop->head contract cone, and the rebuild deletes that structure outright — the measured basis for expecting closure. Pre-registered watch classes, severity order: (a) the INIT cone — registered group pointer -> 8:1 operand select -> sign/magnitude negate -> per-bit msb reductions -> cursor_q, the deepest single-cycle cone by construction (schedule-free remedies if red: split the select and the negate across the preceding FIXUP cycle's idle half, or pre-register the selected raw operands one cycle early per group); (b) the ITERATE recurrence — abit_q -> 34-bit subtract -> keep/restore -> r_q, now placement-easy at 4 copies; (c) the FIXUP fan-out — 4 negates into the 8-way demux of the 1,024-bit drain rank's enables (an EN_REPL-style banded enable is the pre-named remedy). Any stage insertion beyond those schedule-free cuts is a schedule change — user authorization required." },
-  "alm": { "expect": "Measured, no bracket (the standing lesson: only a fit prices width). The wide datapath measured 8,713 ALM at P38 round 7; the narrow rebuild trades 32 iterate lanes for 4 plus ~2 Kb of operand capture flops and the group sequencer — the number feeds the resource-pressure ledger as the first narrow time-multiplexed serial datapath." },
-  "registers": { "expect": "Roughly: 2,048 operand capture + ~660 lane state (4 lanes x ~165) + 1,064 drain rank + ~30 sequencer/counter + the ~5.5K harness. The wide design measured ~15.0K total at P38 round 7; a materially higher count than ~9.5K here means a duplicated rank crept in." }
+    "expect": "150 MHz hard (leaf-unit policy, standard effort). This is the P39 gate on the NARROW no-overlap rebuild (4 lanes x 8 sequential groups, single completion slot, drain-gated busy) that replaced the P38 wide datapath: P38's seven rounds ended at -0.389 with the residual family INSIDE the fifo_mlab pop->head contract cone, and the rebuild deletes that structure outright. ROUND 1 HARVESTED 2026-08-15: RESOURCES ALL PASS EXACTLY (0 M10K / 0 MLAB / 0 DSP — storage purity confirmed; 3,131 ALM / 9,272 regs, the ALM price -64% vs the wide shape's 8,713 and the register count inside the predicted ~9.5K envelope), TIMING RED at -4.339 slow-m40C (-3.924 at 100C): ONE family, exactly pre-registered watch class (a) — the INIT cone, grp_q / rs1_q rank / cap_signed_q -> the 8:1 2,048-bit operand select -> sign/magnitude negate -> per-bit msb reductions -> abit_q / cursor_q, 10 logic levels, 10.7 ns data delay; every one of the top-100 and all worst pairs land on abit_q/cursor_q, and neither the iterate recurrence nor the fixup demux surfaces. ROUND 2 (schedule-free, the pre-named remedy): the group's 4 lanes are PRE-SELECTED into per-slot sel_s1_q/sel_s2_q/sel_act_q registers a cycle before their INIT — at the face for the first group (off the dispatch inputs), at the previous group's FIXUP edge otherwise (off the captured ranks) — so INIT launches from 260 flops instead of the rank select; cycle behavior identical (both TB X-arms green unchanged). Remaining watch: the INIT cone's surviving negate + msb depth, and the select cone now standing in the face/FIXUP cycles (both previously near-empty). Remaining schedule-free cut if still red: fold the sign/magnitude negate into the pre-select cycle too (INIT keeps msb + cursor only). Any stage insertion beyond these is a schedule change — user authorization required."
+  },
+  "alm": {
+    "expect": "Measured, no bracket (the standing lesson: only a fit prices width). ROUND 1: 3,131 (-64% vs the wide datapath's 8,713 at P38 r7) — the narrow time-multiplexed datapath's ledger number. Round 2 adds ~260 pre-select flops; expect ~3.2K."
+  },
+  "registers": {
+    "expect": "ROUND 1: 9,272 — inside the predicted envelope (2,048 operand capture + ~660 lane state + 1,064 drain rank + sequencer/counter + the ~5.5K harness), no duplicated rank. Round 2 adds 260 (sel_s1/sel_s2/sel_act per slot)."
+  }
 }
