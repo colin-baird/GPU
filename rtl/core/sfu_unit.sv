@@ -14,21 +14,22 @@
 // full occupancy apart; there is no accept backpressure and accept is
 // unconditional — an unspaced accept, impossible from the integrated
 // scheduler, would clobber the drain exactly as the sim's accept() would).
-//   DSEL — the face cycle is a pure per-OP decode: the 16:1 descriptor mux
-//     off the descriptor flop file by fid, the field decode, and every
-//     derived per-op constant (the funnel's shift base, the fraction and
-//     index masks, the CLZ_NORM_EVEN half-index one-hot, the CLAMP domain
-//     bound, the WRAP phase offset, the raw base, the arm-class one-hots)
-//     land in the op_* rank and stand there for the whole drain. Group 0's
-//     operands go straight into sel_q; the rest of the warp and the op
-//     sideband go into the cap_* rank.
+//   DSEL — the face cycle is a pure per-OP SELECT: one 16:1 mux by fid over
+//     the descriptor file, whose slots are held PRE-DECODED (see WRITE-TIME
+//     DESCRIPTOR DECODE), qualified by the instruction's own variant bit,
+//     straight into the op_* rank where it stands for the whole drain. No
+//     field split, no width subtract and no mask decode happens here — the
+//     face is a mux and an AND. Group 0's operands go straight into sel_q;
+//     the rest of the warp and the op sideband go into the cap_* rank.
 //   PRE-SELECT — groups 1..GROUPS-1 are steered out of cap_rs1_q by the
 //     one-hot drain cursor into sel_q, one group per cycle. The steer
 //     borrows the predecessor group's S0 cycle, so it costs no schedule.
-//   S0 PREP — per lane: the CLAMP magnitude/clamp compare, the u16 clip and
-//     the EXP_SPLIT integer part, the WRAP phase add and quarter-wave fold,
-//     the 32-bit prefix leading-one index e, the funnel shift amount, the
-//     POST shift amount, and the raw address.
+//   S0 PREP — per lane: the CLAMP conditional-complement magnitude with its
+//     domain compare running BESIDE the magnitude's increment rather than
+//     after it (see THE CLAMP MAGNITUDE), the u16 clip and the EXP_SPLIT
+//     integer part, the WRAP phase add and quarter-wave fold, the 32-bit
+//     prefix leading-one index e, the funnel shift amount, the POST shift
+//     amount, and the raw address.
 //   S1 NORM — per lane: ONE 32-bit bidirectional funnel produces the word
 //     whose low half holds the Q0.16-aligned intra-segment fraction and
 //     whose high half holds the segment index (see THE UNIFYING FUNNEL),
@@ -40,12 +41,15 @@
 //     bank and the wrapper's sum-of-two forms the whole interpolation
 //     accumulator, rounding constant included.
 //   S6 SHIFT — the POST barrel shift with its rounding bit deferred, and
-//     the S7 operand-select one-hots pre-decoded and registered.
-//   S7 POST/COLLECT — one flat AND-OR operand select into ONE shared 32-bit
-//     adder covers every symmetry fixup and every shift arm; the raw and
-//     pack arms bypass it. The group's results land in the group's slice of
-//     the §4.7 result rank; the last group's landing marks the buffer valid
-//     and latches the warp/dest/mask sideband beside it.
+//     the shared adder's own operands selected and registered (see THE ARM
+//     SELECT AT S6), the NORM_PACK word beside them.
+//   S7 POST/COLLECT — ONE shared 32-bit adder over that registered operand
+//     triple covers every symmetry fixup, with the shift arm folded into the
+//     adder's input LUT; the raw and pack arms bypass it. The group's
+//     results land in the group's slice of the §4.7 result rank under
+//     REGISTERED per-slot write enables (see THE
+//     COLLECT ENABLES); the last group's landing marks the buffer valid and
+//     latches the warp/dest/mask sideband beside it.
 //
 // THE UNIFYING FUNNEL (why the RTL looks nothing like the C model). Every
 // non-raw family reduces to one bidirectional funnel shift of a prepared
@@ -79,6 +83,84 @@
 // is exact, not approximate: an 18-bit interpolant shifted right by 18 or
 // more rounds to zero for both signs, which is what the clamped shift
 // computes.
+//
+// WRITE-TIME DESCRIPTOR DECODE. Every per-op constant the drain needs — the
+// PRE/SYM/POST class and arm one-hots, the funnel's shift base, the fraction
+// and index masks, the CLZ_NORM_EVEN half-index one-hot, the CLAMP domain
+// bound, the WRAP phase offset and the table base — is a function of the
+// DESCRIPTOR WORD ALONE. It is therefore derived ONCE, combinationally, on
+// the incoming §2.3.3 image word at the load face, and the descriptor file
+// stores that PRE-DECODED record rather than the raw word. The load face is
+// quasi-static (host image before launch), so the decode's depth is free
+// there, and DSEL is left with a mux over settled register data.
+//   Free is not unbounded, though: the decode still has to close, and its
+// three masks are all THERMOMETERS of a derived width. Each is written as
+// one CONSTANT COMPARE PER BIT rather than as a shift of an all-ones
+// constant — mask bit i is a compare of the width against the literal i —
+// so the cone is the width arithmetic and one LUT, never a barrel shifter
+// behind it. The equivalences are exact over each width's whole input
+// range, degenerate wraps included, and are stated where the masks are
+// built. The half-index one-hot is the same statement for equality.
+//   The instruction-dependent part stays at DSEL and stays trivial: the
+// variant bit qualifies the class and arm one-hots (a TLOOKUP forces the raw
+// path whatever the addressed descriptor says), and the raw base picks
+// between the descriptor's table base and the instruction's immediate.
+//   RESET EQUIVALENCE. The file resets to '0, which is exactly the record
+// the decoder produces for the all-zero (unconfigured) descriptor word, so
+// the §2.3.3 unconfigured-slot RAW behavior is preserved bit for bit: PRE
+// field 0 IS PRE_RAW so the "not raw" bit is 0 and every class one-hot is 0;
+// with no class lit every arm one-hot, every SYM flag and the shift base are
+// 0; the fraction width is 0 so no bit of its mask meets fw >= 16 - i (the
+// smallest bound being 1); the effective index width is 0 so no bit of its
+// mask meets l2eff > i; the half-index one-hot is 0 (not CLZ_NORM_EVEN);
+// the domain bound's shift total is 0 so no bit of it meets bshift > i;
+// and the raw descriptor fields (base, fraction width,
+// aux, base-unsigned) are 0 in the word itself.
+//   Under a TLOOKUP the record's derived constants reach the op_* rank
+// unqualified, where they are architecturally DEAD: the raw flag steers the
+// table address to the immediate-based one and the result select to the raw
+// entry, and every consumer of a shift base, mask, bound or phase sits
+// behind a class or arm one-hot that the variant bit has cleared.
+//
+// THE CLAMP MAGNITUDE. |x| and the domain compare are computed from ONE
+// conditional complement rather than in series. xm = x ^ {32{x[31]}} is the
+// complement when x is negative, so |x| == xm + x[31] with no wraparound
+// (a negative x has xm[31] == 0). The compare then folds the same carry in:
+// |x| > B is the carry-out of xm + ~B + x[31], which runs BESIDE the
+// magnitude's own increment instead of after it, so the prep cone carries
+// one carry chain of depth, not two.
+//
+// THE EXP_SPLIT INTEGER PART. The integer part is min(u16 >> F_IN, 18) with
+// u16 the operand's clip to 16 bits. The CLIP does not belong in front of
+// the shift: when it fires the shifted integer is 2^(16 - F_IN) - 1 whatever
+// the operand was, so the clipped case's saturated answer is a PER-OP
+// constant (18 for every F_IN <= 11, then 15, 7, 3, 1). The lane therefore
+// shifts the operand's low half directly and selects that constant at the
+// SAME multiplexer that applies the clamp at 18, which takes the 16-bit
+// high-half OR-reduce and the clip mux off the shifter's input cone and runs
+// them beside it instead. The clip itself survives only where it is
+// arithmetic — as the EXP_SPLIT funnel source.
+//
+// THE ARM SELECT AT S6. Every §2.3.1 symmetry fixup and every POST arm is an
+// add, so S7 is ONE shared 32-bit adder; but the SELECT that feeds it need
+// not sit in S7. Every non-shift arm's operands are functions of S6 data
+// alone, so they are selected in S6 and the rank carries the adder's
+// operands — one (a, b, carry) triple plus the NORM_PACK word — rather than
+// the interpolant, magnitude, exponent and arm one-hots that select used to
+// read. S7 is then the adder, the raw/pack/sum select and the scatter, with
+// the shift arm's two remaining nets folding into the adder's own input LUT.
+// The re-association is exact for ANY arm combination and not just the
+// one-hot one: S7's select was a flat OR over arms, and moving a subset of
+// that OR across the register boundary leaves the same OR.
+//
+// THE COLLECT ENABLES. The result rank is OPERAND_W wide and every group's
+// landing writes one GRP_DATA_W slice of it, so the landing one-hot is a
+// few nets into a rank-wide set of loads. The group tag pipe therefore ends
+// one stage EARLY and the enables are registered from it, one dont_merge
+// copy per (group, lane) slot: each 32-bit slice takes its write enable from
+// a local flop at zero combinational depth, and the rank places freely. The
+// pipe is one stage shallower and the copies one stage deeper, so the
+// landing edge is unmoved.
 //
 // SCHEDULE (§4.7 offset form: GROUPS + STAGES + 2 = 26 at the 8-stage /
 // 2-lane shape this unit ships). Issue at N → the dispatch face stands
@@ -148,9 +230,12 @@
 // result buffer invalid — it reserved no bitmap slot and must occupy no
 // port cycle.
 //
-// PANIC-DRAIN QUERY (§4.5, timing row 3): dr_act_q || v0_q..v7_q ||
-// fx_valid_q is the unit's occupancy — an op in its DSEL face cycle is
-// still opcol's dp_valid_q. No dedicated busy port.
+// PANIC-DRAIN QUERY (§4.5, timing row 3): dr_act_q || v0_q..v6_q ||
+// col_last_q || fx_valid_q is the unit's occupancy — an op in its DSEL face
+// cycle is still opcol's dp_valid_q. The shadow pipe stops at S6 and that
+// still covers S7: groups drain contiguously, so a NON-final group standing
+// at S7 always has its successor at S6, and the final group at S7 is exactly
+// col_last_q. No dedicated busy port.
 //
 // PROVISIONAL LOAD FACE (tl_*; flagged until its owner lands, TB-driven at
 // bring-up — the alu_unit jn_*/tm_* precedent). The §2.3.3 host image is a
@@ -170,7 +255,9 @@
 // mapping. The 16 descriptors are a flop file, not RAM: the face needs one
 // of them COMBINATIONALLY and they reset to zero, which is exactly the
 // model's unconfigured-descriptor state (an all-zero descriptor decodes as
-// RAW, spec §2.3.3).
+// RAW, spec §2.3.3). The file is PD_W bits per slot, not the raw 32: it
+// holds the decoded record, and nothing reads the raw word after the load
+// face (see WRITE-TIME DESCRIPTOR DECODE).
 //
 // DEGENERATE DESCRIPTORS. Field combinations the golden model itself leaves
 // undefined — a fraction width wider than 16 (F_IN below LOG2SEGS, or
@@ -272,19 +359,206 @@ module sfu_unit #(
     localparam logic [WORD_W-1:0] WRAP_ONE  = 32'd16384;
 
     // =========================================================================
-    // The descriptor flop file and the PROVISIONAL load face
+    // The PROVISIONAL load face and the write-time descriptor decode
     // =========================================================================
+
+    // genvar declarations outside the generate region entirely (the Quartus
+    // frontend gap the coding standard pins).
+    genvar gd;
+
+    // §2.3.3 descriptor fields, split off the incoming image word.
+    logic [3:0] w_pre;
+    logic [1:0] w_sym;
+    logic [2:0] w_post;
+    logic       w_ovf;
+    logic [3:0] w_fin;
+    logic [3:0] w_l2s;
+    logic [9:0] w_tbase;
+    logic       w_bunsg;
+    logic [1:0] w_aux;
+    assign w_pre   = tl_data[3:0];
+    assign w_sym   = tl_data[5:4];
+    assign w_post  = tl_data[8:6];
+    assign w_ovf   = tl_data[9];
+    assign w_fin   = tl_data[13:10];
+    assign w_l2s   = tl_data[17:14];
+    assign w_tbase = tl_data[27:18];
+    assign w_bunsg = tl_data[28];
+    assign w_aux   = tl_data[30:29];
+
+    // PRE class one-hots, held UNQUALIFIED by the instruction's variant bit
+    // (DSEL owns that qualification — a TLOOKUP forces the raw path before
+    // the descriptor is consulted, §2.3: funct3 0 is byte-for-byte the
+    // legacy read). A PRE code above the defined range lights NO class — the
+    // header's zero answer.
+    logic w_nraw;
+    logic w_clamp;
+    logic w_exp;
+    logic w_cnorm;
+    logic w_ceven;
+    logic w_wrap;
+    logic w_clz;
+    assign w_nraw  = (w_pre != PRE_RAW);
+    assign w_clamp = (w_pre == PRE_CLAMP);
+    assign w_exp   = (w_pre == PRE_EXP);
+    assign w_cnorm = (w_pre == PRE_CNORM);
+    assign w_ceven = (w_pre == PRE_CEVEN);
+    assign w_wrap  = (w_pre == PRE_WRAP);
+    assign w_clz   = w_cnorm || w_ceven;
+
+    // Result-arm classes. The model dispatches POST off the PRE mode: only
+    // CLZ_NORM consults the descriptor's POST field at all (EXP_SPLIT always
+    // rounds-and-shifts by its integer part, CLZ_NORM_EVEN always shifts by
+    // e/2, CLAMP and WRAP always run their own fixups), and CLZ_NORM's
+    // unhandled POST codes pass the interpolant through.
+    logic w_shift;
+    logic w_adde;
+    logic w_npack;
+    logic w_clzpass;
+    assign w_shift   = w_exp || w_ceven || (w_cnorm && (w_post == POST_SHR_E));
+    assign w_adde    = w_cnorm && (w_post == POST_ADD_E);
+    assign w_npack   = w_cnorm && (w_post == POST_NPACK);
+    assign w_clzpass = w_cnorm && !w_shift && !w_adde && !w_npack;
+
+    // SYM folds apply to the CLAMP family alone (the model's WRAP path
+    // carries its own half-wave sign and ignores SYM entirely), and the
+    // linear-overflow substitution applies only under GLU.
+    logic w_sym_odd;
+    logic w_sym_glu;
+    logic w_sym_compl;
+    logic w_sym_any;
+    logic w_ovf_sub;
+    assign w_sym_odd   = w_clamp && (w_sym == SYM_ODD);
+    assign w_sym_glu   = w_clamp && (w_sym == SYM_GLU);
+    assign w_sym_compl = w_clamp && (w_sym == SYM_COMPL);
+    assign w_sym_any   = w_sym_odd || w_sym_glu || w_sym_compl;
+    assign w_ovf_sub   = w_sym_glu && w_ovf;
+
+    // The funnel's RIGHT-shift base, 32 - net (the CLZ families add e to it
+    // per lane; every other family uses it as-is). CLZ_NORM_EVEN normalizes
+    // against the half-width index, hence the extra +1.
+    logic [5:0] w_shb;
+    always_comb begin
+        w_shb = 6'd0;
+        if (w_clamp) begin
+            w_shb = 6'd16 - {2'b0, w_l2s} + {2'b0, w_fin} + {4'b0, w_aux};
+        end
+        if (w_exp) begin
+            w_shb = 6'd16 - {2'b0, w_l2s} + {2'b0, w_fin};
+        end
+        if (w_wrap) begin
+            w_shb = 6'd30 - {2'b0, w_l2s};
+        end
+        if (w_cnorm) begin
+            w_shb = 6'd16 - {2'b0, w_l2s};
+        end
+        if (w_ceven) begin
+            w_shb = 6'd17 - {2'b0, w_l2s};
+        end
+    end
+
+    // The intra-segment fraction width, and from it the mask that selects
+    // the left-aligned fraction out of the funnel's low half (the top fw
+    // bits of the low half).
+    logic [4:0]  w_fw;
+    always_comb begin
+        w_fw = 5'd0;
+        if (w_clamp) begin
+            w_fw = {1'b0, w_fin} + {3'b0, w_aux} - {1'b0, w_l2s};
+        end
+        if (w_exp) begin
+            w_fw = {1'b0, w_fin} - {1'b0, w_l2s};
+        end
+        if (w_wrap) begin
+            w_fw = 5'd14 - {1'b0, w_l2s};
+        end
+        if (w_clz) begin
+            w_fw = CLZ_FW;
+        end
+    end
+    // The fraction mask is a THERMOMETER, so it is one constant compare per
+    // bit and not a barrel shift: bit i of 16'hFFFF >> fw is set exactly
+    // when i + fw <= 15, so the complement's bit i is (fw >= 16 - i). The
+    // two forms agree over ALL 32 values the 5-bit width can take, the
+    // saturating ones included — at fw = 0 the shift form gives ~16'hFFFF
+    // = 0 and no bit meets fw >= 16 - i (the smallest bound is 1); at any
+    // fw >= 16 the shift form gives ~16'd0 = 16'hFFFF and every bit meets
+    // it (the largest bound is 16).
+    logic [15:0] w_fmask;
+    generate
+    for (gd = 0; gd < 16; gd++) begin : g_fmask
+        assign w_fmask[gd] = (w_fw >= 5'(16 - gd));
+    end
+    endgenerate
+
+    // The index mask (the half-width index for CLZ_NORM_EVEN) and the
+    // half-index one-hot that the odd-exponent case ORs in — both by the
+    // same per-bit constant compare. Bit i of 16'hFFFF >> (16 - l2eff) is
+    // set exactly when i + 16 - l2eff <= 15, i.e. when l2eff > i, and the
+    // two forms agree over ALL 16 values of the 4-bit effective width: at
+    // l2eff = 0 the shift is by 16 and both give 0; at l2eff = 15 (the
+    // wrap the degenerate CLZ_NORM_EVEN-with-LOG2SEGS-0 descriptor
+    // produces) the shift is by 1 and both give 16'h7FFF. The one-hot is
+    // the same statement for equality: 16'd1 << l2eff sets bit l2eff and
+    // nothing else.
+    logic [3:0]  w_l2eff;
+    logic [15:0] w_kmask;
+    logic [15:0] w_l2h_oh;
+    assign w_l2eff = w_ceven ? (w_l2s - 4'd1) : w_l2s;
+    generate
+    for (gd = 0; gd < 16; gd++) begin : g_kmask
+        assign w_l2h_oh[gd] = w_ceven && (w_l2eff == 4'(gd));
+        if (gd == 15) begin : g_ktop
+            // A 4-bit width never exceeds 15, so the top mask bit is never
+            // set — which is what the shift form says too: its shift is by
+            // at least one, so bit 15 always shifts out.
+            assign w_kmask[gd] = 1'b0;
+        end else begin : g_kbit
+            assign w_kmask[gd] = (w_l2eff > 4'(gd));
+        end
+    end
+    endgenerate
+
+    // The CLAMP domain bound, held as its largest in-range value so the
+    // compare and the clamp share one constant — a thermometer again, and
+    // again one constant compare per bit. Bit i of 19'h7FFFF >> (19 -
+    // bshift) is set exactly when i + 19 - bshift <= 18, i.e. when
+    // bshift > i. The shift total is a 4-bit field plus a 2-bit one, so it
+    // spans 0..18 and the subtract 19 - bshift never wraps; the two forms
+    // agree over that whole span, at bshift = 0 (shift by 19, no bit meets
+    // bshift > i) and at bshift = 18 (shift by 1, bits 17..0) alike.
+    logic [4:0]  w_bshift;
+    logic [18:0] w_boundm1;
+    assign w_bshift = {1'b0, w_fin} + {3'b0, w_aux};
+    generate
+    for (gd = 0; gd < 19; gd++) begin : g_boundm1
+        assign w_boundm1[gd] = (w_bshift > 5'(gd));
+    end
+    endgenerate
+
+    // The decoded record, one per descriptor slot. Its zero value is the
+    // decode of the all-zero word — see RESET EQUIVALENCE in the header.
+    localparam int unsigned PD_FLAGS_W = 16;
+    localparam int unsigned PD_W = PD_FLAGS_W + 4 + 6 + 2 + 16 + 16 + 16
+                                   + 19 + TBL_ADDR_W;
+
+    logic [PD_W-1:0] w_pd;
+    assign w_pd = {w_tbase, w_boundm1, w_l2h_oh, w_kmask, w_fmask, w_aux,
+                   w_shb, w_fin,
+                   w_bunsg, w_ovf_sub, w_sym_any, w_sym_compl, w_sym_glu,
+                   w_sym_odd, w_clzpass, w_npack, w_adde, w_shift, w_clz,
+                   w_wrap, w_ceven, w_exp, w_clamp, w_nraw};
 
     // Reset to zero: an all-zero descriptor decodes as RAW, which IS the
     // §2.3.3 unconfigured-slot behavior (legacy TLOOKUP over the table
     // region), so this power-up state is architecturally meaningful rather
     // than qualified out.
-    logic [NUM_DESC-1:0][WORD_W-1:0] desc_q;
+    logic [NUM_DESC-1:0][PD_W-1:0] desc_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             desc_q <= '0;
         end else if (tl_wen && tl_addr[TBL_ADDR_W]) begin
-            desc_q[tl_addr[DESC_SEL_W-1:0]] <= tl_data;
+            desc_q[tl_addr[DESC_SEL_W-1:0]] <= w_pd;
         end
     end
 
@@ -294,7 +568,7 @@ module sfu_unit #(
     assign tbl_waddr = tl_addr[TBL_ADDR_W-1:0];
 
     // =========================================================================
-    // DSEL — the face cycle: descriptor decode and the per-op constants
+    // DSEL — the face cycle: the record select and the per-op constants
     // =========================================================================
 
     logic take;
@@ -306,138 +580,73 @@ module sfu_unit #(
     // §4.5 SFU op encoding: op[0] is the variant, op[4:1] the function id.
     logic                  face_pwl;
     logic [DESC_SEL_W-1:0] face_fid;
-    logic [WORD_W-1:0]     face_desc;
-    assign face_pwl  = dp_bundle_q.op[0] == dispatch_pkg::SFU_V_SFU;
-    assign face_fid  = dp_bundle_q.op[4:1];
-    assign face_desc = desc_q[face_fid];
+    logic [PD_W-1:0]       face_pd;
+    assign face_pwl = dp_bundle_q.op[0] == dispatch_pkg::SFU_V_SFU;
+    assign face_fid = dp_bundle_q.op[4:1];
+    assign face_pd  = desc_q[face_fid];
 
-    // §2.3.3 descriptor fields.
-    logic [3:0] d_pre;
-    logic [1:0] d_sym;
-    logic [2:0] d_post;
-    logic       d_ovf;
-    logic [3:0] d_fin;
-    logic [3:0] d_l2s;
-    logic [9:0] d_tbase;
-    logic       d_bunsg;
-    logic [1:0] d_aux;
-    assign d_pre   = face_desc[3:0];
-    assign d_sym   = face_desc[5:4];
-    assign d_post  = face_desc[8:6];
-    assign d_ovf   = face_desc[9];
-    assign d_fin   = face_desc[13:10];
-    assign d_l2s   = face_desc[17:14];
-    assign d_tbase = face_desc[27:18];
-    assign d_bunsg = face_desc[28];
-    assign d_aux   = face_desc[30:29];
+    logic                  d_nraw;
+    logic                  d_clamp;
+    logic                  d_exp;
+    logic                  d_ceven;
+    logic                  d_wrap;
+    logic                  d_clz;
+    logic                  d_shift;
+    logic                  d_adde;
+    logic                  d_npack;
+    logic                  d_clzpass;
+    logic                  d_sym_odd;
+    logic                  d_sym_glu;
+    logic                  d_sym_compl;
+    logic                  d_sym_any;
+    logic                  d_ovf_sub;
+    logic                  d_bunsg;
+    logic [3:0]            d_fin;
+    logic [5:0]            d_shb;
+    logic [1:0]            d_aux;
+    logic [15:0]           d_fmask;
+    logic [15:0]           d_kmask;
+    logic [15:0]           d_l2h_oh;
+    logic [18:0]           d_boundm1;
+    logic [TBL_ADDR_W-1:0] d_tbase;
+    assign {d_tbase, d_boundm1, d_l2h_oh, d_kmask, d_fmask, d_aux,
+            d_shb, d_fin,
+            d_bunsg, d_ovf_sub, d_sym_any, d_sym_compl, d_sym_glu,
+            d_sym_odd, d_clzpass, d_npack, d_adde, d_shift, d_clz,
+            d_wrap, d_ceven, d_exp, d_clamp, d_nraw} = face_pd;
 
-    // PRE class one-hots. A TLOOKUP forces the raw path before the
-    // descriptor is consulted (§2.3: funct3 0 is byte-for-byte the legacy
-    // read), so every PWL class is qualified by the variant bit. A PRE code
-    // above the defined range lights NO class — the header's zero answer.
+    // The instruction's own qualification, and the whole of DSEL's logic: a
+    // TLOOKUP forces the raw path whatever the addressed descriptor holds.
     logic f_raw;
     logic f_clamp;
     logic f_exp;
-    logic f_cnorm;
     logic f_ceven;
     logic f_wrap;
     logic f_clz;
-    assign f_raw   = !face_pwl || (d_pre == PRE_RAW);
-    assign f_clamp = face_pwl && (d_pre == PRE_CLAMP);
-    assign f_exp   = face_pwl && (d_pre == PRE_EXP);
-    assign f_cnorm = face_pwl && (d_pre == PRE_CNORM);
-    assign f_ceven = face_pwl && (d_pre == PRE_CEVEN);
-    assign f_wrap  = face_pwl && (d_pre == PRE_WRAP);
-    assign f_clz   = f_cnorm || f_ceven;
-
-    // Result-arm classes. The model dispatches POST off the PRE mode: only
-    // CLZ_NORM consults the descriptor's POST field at all (EXP_SPLIT always
-    // rounds-and-shifts by its integer part, CLZ_NORM_EVEN always shifts by
-    // e/2, CLAMP and WRAP always run their own fixups), and CLZ_NORM's
-    // unhandled POST codes pass the interpolant through.
     logic f_shift;
     logic f_adde;
     logic f_npack;
     logic f_clzpass;
-    assign f_shift   = f_exp || f_ceven || (f_cnorm && (d_post == POST_SHR_E));
-    assign f_adde    = f_cnorm && (d_post == POST_ADD_E);
-    assign f_npack   = f_cnorm && (d_post == POST_NPACK);
-    assign f_clzpass = f_cnorm && !f_shift && !f_adde && !f_npack;
-
-    // SYM folds apply to the CLAMP family alone (the model's WRAP path
-    // carries its own half-wave sign and ignores SYM entirely), and the
-    // linear-overflow substitution applies only under GLU.
     logic f_sym_odd;
     logic f_sym_glu;
     logic f_sym_compl;
     logic f_sym_any;
     logic f_ovf_sub;
-    assign f_sym_odd   = f_clamp && (d_sym == SYM_ODD);
-    assign f_sym_glu   = f_clamp && (d_sym == SYM_GLU);
-    assign f_sym_compl = f_clamp && (d_sym == SYM_COMPL);
-    assign f_sym_any   = f_sym_odd || f_sym_glu || f_sym_compl;
-    assign f_ovf_sub   = f_sym_glu && d_ovf;
-
-    // The funnel's RIGHT-shift base, 32 - net (the CLZ families add e to it
-    // per lane; every other family uses it as-is). CLZ_NORM_EVEN normalizes
-    // against the half-width index, hence the extra +1.
-    logic [5:0] f_shb;
-    always_comb begin
-        f_shb = 6'd0;
-        if (f_clamp) begin
-            f_shb = 6'd16 - {2'b0, d_l2s} + {2'b0, d_fin} + {4'b0, d_aux};
-        end
-        if (f_exp) begin
-            f_shb = 6'd16 - {2'b0, d_l2s} + {2'b0, d_fin};
-        end
-        if (f_wrap) begin
-            f_shb = 6'd30 - {2'b0, d_l2s};
-        end
-        if (f_cnorm) begin
-            f_shb = 6'd16 - {2'b0, d_l2s};
-        end
-        if (f_ceven) begin
-            f_shb = 6'd17 - {2'b0, d_l2s};
-        end
-    end
-
-    // The intra-segment fraction width, and from it the mask that selects
-    // the left-aligned fraction out of the funnel's low half (the top fw
-    // bits of the low half).
-    logic [4:0]  f_fw;
-    logic [15:0] f_fmask;
-    always_comb begin
-        f_fw = 5'd0;
-        if (f_clamp) begin
-            f_fw = {1'b0, d_fin} + {3'b0, d_aux} - {1'b0, d_l2s};
-        end
-        if (f_exp) begin
-            f_fw = {1'b0, d_fin} - {1'b0, d_l2s};
-        end
-        if (f_wrap) begin
-            f_fw = 5'd14 - {1'b0, d_l2s};
-        end
-        if (f_clz) begin
-            f_fw = CLZ_FW;
-        end
-    end
-    assign f_fmask = ~(16'hFFFF >> f_fw);
-
-    // The index mask (the half-width index for CLZ_NORM_EVEN) and the
-    // half-index one-hot that the odd-exponent case ORs in.
-    logic [3:0]  f_l2eff;
-    logic [15:0] f_kmask;
-    logic [15:0] f_l2h_oh;
-    assign f_l2eff  = f_ceven ? (d_l2s - 4'd1) : d_l2s;
-    assign f_kmask  = 16'hFFFF >> (5'd16 - {1'b0, f_l2eff});
-    assign f_l2h_oh = f_ceven ? (16'd1 << f_l2eff) : 16'd0;
-
-    // The CLAMP domain bound, held as its largest in-range value so the
-    // compare and the clamp share one constant.
-    logic [4:0]  f_bshift;
-    logic [18:0] f_boundm1;
-    assign f_bshift  = {1'b0, d_fin} + {3'b0, d_aux};
-    assign f_boundm1 = 19'h7FFFF >> (5'd19 - f_bshift);
+    assign f_raw       = !(face_pwl && d_nraw);
+    assign f_clamp     = face_pwl && d_clamp;
+    assign f_exp       = face_pwl && d_exp;
+    assign f_ceven     = face_pwl && d_ceven;
+    assign f_wrap      = face_pwl && d_wrap;
+    assign f_clz       = face_pwl && d_clz;
+    assign f_shift     = face_pwl && d_shift;
+    assign f_adde      = face_pwl && d_adde;
+    assign f_npack     = face_pwl && d_npack;
+    assign f_clzpass   = face_pwl && d_clzpass;
+    assign f_sym_odd   = face_pwl && d_sym_odd;
+    assign f_sym_glu   = face_pwl && d_sym_glu;
+    assign f_sym_compl = face_pwl && d_sym_compl;
+    assign f_sym_any   = face_pwl && d_sym_any;
+    assign f_ovf_sub   = face_pwl && d_ovf_sub;
 
     // The raw base: the sign-extended immediate for a TLOOKUP, the
     // descriptor's table base for a RAW descriptor. Only the bits the table
@@ -496,17 +705,39 @@ module sfu_unit #(
             op_sym_compl_q <= f_sym_compl;
             op_sym_any_q   <= f_sym_any;
             op_ovf_sub_q   <= f_ovf_sub;
+            // The record's derived constants ride in unqualified: under a
+            // TLOOKUP they are architecturally dead (see WRITE-TIME
+            // DESCRIPTOR DECODE), and every PWL consumer of them sits behind
+            // one of the qualified class or arm flags above.
             op_bunsg_q     <= d_bunsg;
             op_fin_q       <= d_fin;
-            op_shb_q       <= f_shb;
-            op_fmask_q     <= f_fmask;
-            op_kmask_q     <= f_kmask;
-            op_l2h_oh_q    <= f_l2h_oh;
-            op_boundm1_q   <= f_boundm1;
+            op_shb_q       <= d_shb;
+            op_fmask_q     <= d_fmask;
+            op_kmask_q     <= d_kmask;
+            op_l2h_oh_q    <= d_l2h_oh;
+            op_boundm1_q   <= d_boundm1;
             op_phase_q     <= {d_aux, 14'b0};
             op_tbase_q     <= d_tbase;
             op_rawbase_q   <= f_rawbase;
         end
+    end
+
+    // The EXP_SPLIT integer part that the u16 clip produces, which is a
+    // per-op constant (see THE EXP_SPLIT INTEGER PART): a clipped magnitude
+    // shifts to 2^(16 - F_IN) - 1 whatever the operand was, and the §2.3.1
+    // clamp at 18 leaves 18 for every F_IN <= 11, then 15, 7, 3 and 1. It is
+    // derived here rather than held in the descriptor record so the record's
+    // zero value stays the decode of the all-zero word (see RESET
+    // EQUIVALENCE), and it is lane-invariant so one copy serves the drain.
+    logic [4:0] isat_hi;
+    always_comb begin
+        case (op_fin_q)
+            4'd12:   isat_hi = 5'd15;
+            4'd13:   isat_hi = 5'd7;
+            4'd14:   isat_hi = 5'd3;
+            4'd15:   isat_hi = 5'd1;
+            default: isat_hi = 5'd18;
+        endcase
     end
 
     // =========================================================================
@@ -592,6 +823,9 @@ module sfu_unit #(
     // The shadow valid pipe (one register per lane stage)
     // =========================================================================
 
+    // Seven registers for eight lane stages: S7's per-slot valid IS the
+    // registered result-rank enable rank below, so an eighth shadow stage
+    // would only duplicate it.
     logic v0_q;
     logic v1_q;
     logic v2_q;
@@ -599,7 +833,6 @@ module sfu_unit #(
     logic v4_q;
     logic v5_q;
     logic v6_q;
-    logic v7_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             v0_q <= 1'b0;
@@ -609,7 +842,6 @@ module sfu_unit #(
             v4_q <= 1'b0;
             v5_q <= 1'b0;
             v6_q <= 1'b0;
-            v7_q <= 1'b0;
         end else if (!wb_stall) begin
             v0_q <= feed_v;
             v1_q <= v0_q;
@@ -618,28 +850,49 @@ module sfu_unit #(
             v4_q <= v3_q;
             v5_q <= v4_q;
             v6_q <= v5_q;
-            v7_q <= v6_q;
         end
     end
 
     // The landing group's one-hot and the completing flag, delayed beside
-    // the lane pipe so they arrive with the group's results at S7.
-    // no-reset (pipe_delay): qualified by v7_q (reset) at the only consumer.
-    logic [GROUPS:0] s7_tag;
+    // the lane pipe so they stand during S6 — one stage AHEAD of the
+    // group's results, because the S7 result-rank enables are registered
+    // off them (see THE COLLECT ENABLES).
+    // no-reset (pipe_delay): qualified by v6_q (reset) at the only consumer.
+    logic [GROUPS:0] s6_tag;
     pipe_delay #(
         .WIDTH (GROUPS + 1),
-        .DEPTH (8)
+        .DEPTH (7)
     ) u_grp_tag (
         .clk (clk),
         .en  (!wb_stall),
         .d   ({feed_last, feed_grp_oh}),
-        .q   (s7_tag)
+        .q   (s6_tag)
     );
 
-    logic              s7_last;
-    logic [GROUPS-1:0] s7_grp_oh;
-    assign s7_last   = s7_tag[GROUPS];
-    assign s7_grp_oh = s7_tag[GROUPS-1:0];
+    logic              s6_last;
+    logic [GROUPS-1:0] s6_grp_oh;
+    assign s6_last   = s6_tag[GROUPS];
+    assign s6_grp_oh = s6_tag[GROUPS-1:0];
+
+    // The §4.7 result-rank write enables, standing during S7: one
+    // dont_merge copy per (group, lane) slot, all copies of a group sharing
+    // the D-input that an unmarked rank would merge back to one net. Each
+    // 32-bit slice of the OPERAND_W rank then takes its enable from a local
+    // flop with zero combinational depth. The completing flag needs no
+    // replication — it gates fx_valid_q and the narrow warp/dest/mask latch.
+    logic col_last_q;
+    (* dont_merge *) logic [GROUPS-1:0][NUM_LANES-1:0] col_wen_x_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            col_wen_x_q <= '0;
+            col_last_q  <= 1'b0;
+        end else if (!wb_stall) begin
+            for (int unsigned g = 0; g < GROUPS; g++) begin
+                col_wen_x_q[g] <= {NUM_LANES{v6_q && s6_grp_oh[g]}};
+            end
+            col_last_q <= v6_q && s6_last;
+        end
+    end
 
     // =========================================================================
     // The lane datapath
@@ -665,26 +918,41 @@ module sfu_unit #(
 
         // CLAMP: sign/magnitude, the domain compare and the clamp. |INT_MIN|
         // is its own two's complement, which IS the correct magnitude as an
-        // unsigned word, so no special case exists.
+        // unsigned word, so no special case exists. The conditional
+        // complement and the carry-in split (see THE CLAMP MAGNITUDE) put
+        // the compare BESIDE the magnitude rather than after it: both carry
+        // chains launch off s0_xm, which is one XOR off the operand.
         logic              s0_neg;
+        logic [WORD_W-1:0] s0_bnd;
+        logic [WORD_W-1:0] s0_xm;
         logic [WORD_W-1:0] s0_xa;
+        logic [WORD_W:0]   s0_cmp;
         logic              s0_over;
         logic [WORD_W-1:0] s0_xc;
         assign s0_neg  = x[WORD_W-1];
-        assign s0_xa   = s0_neg ? (32'd0 - x) : x;
-        assign s0_over = s0_xa > {13'b0, op_boundm1_q};
-        assign s0_xc   = s0_over ? {13'b0, op_boundm1_q} : s0_xa;
+        assign s0_bnd  = {13'b0, op_boundm1_q};
+        assign s0_xm   = x ^ {WORD_W{s0_neg}};
+        assign s0_xa   = s0_xm + {31'b0, s0_neg};
+        assign s0_cmp  = {1'b0, s0_xm} + {1'b0, ~s0_bnd} + {32'b0, s0_neg};
+        assign s0_over = s0_cmp[WORD_W];
+        assign s0_xc   = s0_over ? s0_bnd : s0_xa;
 
         // EXP_SPLIT: the u16 magnitude clip and the integer part that drives
         // the POST shift. The clamp at 18 is the header's exactness note.
+        // The clip feeds the funnel source, but NOT the integer part's shift
+        // (see THE EXP_SPLIT INTEGER PART): the shift runs on the low half
+        // straight off the operand and the clip's own answer is the per-op
+        // constant isat_hi, selected at the same mux that applies the clamp.
+        logic        s0_hi;
         logic [15:0] s0_u16;
-        logic [15:0] s0_ifull;
+        logic [15:0] s0_ish;
         logic        s0_ibig;
         logic [4:0]  s0_isat;
-        assign s0_u16   = (|x[WORD_W-1:16]) ? 16'hFFFF : x[15:0];
-        assign s0_ifull = s0_u16 >> op_fin_q;
-        assign s0_ibig  = (|s0_ifull[15:5]) || (s0_ifull[4:0] > 5'd18);
-        assign s0_isat  = s0_ibig ? 5'd18 : s0_ifull[4:0];
+        assign s0_hi   = |x[WORD_W-1:16];
+        assign s0_u16  = s0_hi ? 16'hFFFF : x[15:0];
+        assign s0_ish  = x[15:0] >> op_fin_q;
+        assign s0_ibig = (|s0_ish[15:5]) || (s0_ish[4:0] > 5'd18);
+        assign s0_isat = s0_hi ? isat_hi : (s0_ibig ? 5'd18 : s0_ish[4:0]);
 
         // WRAP: the phase offset add, the turn mask (free — a 16-bit add),
         // the quarter-wave fold and the exact quarter-point saturation. The
@@ -866,7 +1134,8 @@ module sfu_unit #(
         end
 
         // The raw entry rides to S7 untouched (the §2.3 bypass).
-        // no-reset (pipe_delay): qualified by v7_q (reset) at the consumer.
+        // no-reset (pipe_delay): qualified by col_wen_x_q (reset) at the
+        // consuming result-rank load.
         logic [WORD_W-1:0] s7_raw;
         pipe_delay #(
             .WIDTH (WORD_W),
@@ -946,8 +1215,7 @@ module sfu_unit #(
             end
         end
 
-        // The S7 adder-arm one-hot, pre-decoded here so S7 is a flat select
-        // into the adder.
+        // The adder-arm one-hots.
         logic s6_a_shift;
         logic s6_a_pass;
         logic s6_a_negv;
@@ -963,112 +1231,108 @@ module sfu_unit #(
                          || (op_clamp_q && !(s6_neg && op_sym_any_q))
                          || (op_wrap_q && !s6_qneg);
 
-        // The p6 rank. no-reset: consumed during S7 only, qualified by v7_q
-        // (reset).
-        logic [WORD_W-1:0] p6_v_q;
-        logic [WORD_W-1:0] p6_xa_q;
+        // The shared adder's own operands, selected HERE (see THE ARM SELECT
+        // AT S6) rather than in S7. Every fixup is an add: a deferred-round
+        // shift is + roundbit, an ODD or half-wave negate is ~v + 1, a GLU
+        // fold is v + ~|x| + 1, a COMPL fold is 2^15 + ~v + 1, LOG2's
+        // exponent add is (e << 16) + interp, and a pass is + 0. The shift
+        // arm is the one left for S7, where it folds into the adder's input
+        // LUT. The raw and pack arms select no operand, so the adder reads
+        // zero under them — which is also the answer an out-of-range PRE
+        // code needs.
+        logic [WORD_W-1:0] s6_a;
+        logic [WORD_W-1:0] s6_b;
+        logic              s6_c;
+        always_comb begin
+            s6_a = '0;
+            s6_b = '0;
+            s6_c = 1'b0;
+            if (s6_a_pass) begin
+                s6_a = s6_a | s6_v;
+            end
+            if (s6_a_negv) begin
+                s6_b = s6_b | ~s6_v;
+                s6_c = s6_c | 1'b1;
+            end
+            if (s6_a_subxa) begin
+                s6_a = s6_a | s6_v;
+                s6_b = s6_b | ~s6_xa;
+                s6_c = s6_c | 1'b1;
+            end
+            if (s6_a_compl) begin
+                s6_a = s6_a | COMPL_ONE;
+                s6_b = s6_b | ~s6_v;
+                s6_c = s6_c | 1'b1;
+            end
+            if (s6_a_adde) begin
+                s6_a = s6_a | {11'b0, s6_e, 16'b0};
+                s6_b = s6_b | s6_v;
+            end
+        end
+
+        // The NORM_PACK word (an OR, not an add — the model packs rather
+        // than accumulates), formed beside the adder's operands so S7 reads
+        // it straight out of the rank.
+        logic [WORD_W-1:0] s6_pack;
+        assign s6_pack = {11'b0, s6_e, 16'b0} | s6_v;
+
+        // The p6 rank: the adder's operands, not their sources. no-reset:
+        // consumed during S7 only, qualified by col_wen_x_q (reset) at the
+        // result-rank load.
+        logic [WORD_W-1:0] p6_a_q;
+        logic [WORD_W-1:0] p6_b_q;
+        logic              p6_c_q;
+        logic [WORD_W-1:0] p6_pack_q;
         logic [WORD_W-1:0] p6_sh_q;
         logic              p6_rb_q;
-        logic [4:0]        p6_e_q;
         logic              p6_shift_q;
-        logic              p6_pass_q;
-        logic              p6_negv_q;
-        logic              p6_subxa_q;
-        logic              p6_compl_q;
-        logic              p6_adde_q;
         always_ff @(posedge clk) begin
             if (!wb_stall) begin
-                p6_v_q     <= s6_v;
-                p6_xa_q    <= s6_xa;
+                p6_a_q     <= s6_a;
+                p6_b_q     <= s6_b;
+                p6_c_q     <= s6_c;
+                p6_pack_q  <= s6_pack;
                 p6_sh_q    <= s6_shifted;
                 p6_rb_q    <= s6_rb;
-                p6_e_q     <= s6_e;
                 p6_shift_q <= s6_a_shift;
-                p6_pass_q  <= s6_a_pass;
-                p6_negv_q  <= s6_a_negv;
-                p6_subxa_q <= s6_a_subxa;
-                p6_compl_q <= s6_a_compl;
-                p6_adde_q  <= s6_a_adde;
             end
         end
 
         // ---- S7 POST/COLLECT -----------------------------------------------
-        // One flat AND-OR operand select under the registered one-hots into
-        // ONE shared 32-bit adder. Every fixup is an add: a deferred-round
-        // shift is + roundbit, an ODD or half-wave negate is ~v + 1, a GLU
-        // fold is v + ~|x| + 1, a COMPL fold is 2^15 + ~v + 1, LOG2's
-        // exponent add is (e << 16) + interp, and a pass is + 0. The raw and
-        // pack arms select no operand, so the adder reads zero under them —
-        // which is also the answer an out-of-range PRE code needs.
+        // ONE shared 32-bit adder over the registered operand triple, the
+        // shift arm's two nets folded into its input LUT, then the result
+        // select and the scatter into the §4.7 rank.
         logic [WORD_W-1:0] s7_a;
         logic [WORD_W-1:0] s7_b;
         logic              s7_c;
-        always_comb begin
-            s7_a = '0;
-            s7_b = '0;
-            s7_c = 1'b0;
-            if (p6_shift_q) begin
-                s7_a = s7_a | p6_sh_q;
-                s7_c = s7_c | p6_rb_q;
-            end
-            if (p6_pass_q) begin
-                s7_a = s7_a | p6_v_q;
-            end
-            if (p6_negv_q) begin
-                s7_b = s7_b | ~p6_v_q;
-                s7_c = s7_c | 1'b1;
-            end
-            if (p6_subxa_q) begin
-                s7_a = s7_a | p6_v_q;
-                s7_b = s7_b | ~p6_xa_q;
-                s7_c = s7_c | 1'b1;
-            end
-            if (p6_compl_q) begin
-                s7_a = s7_a | COMPL_ONE;
-                s7_b = s7_b | ~p6_v_q;
-                s7_c = s7_c | 1'b1;
-            end
-            if (p6_adde_q) begin
-                s7_a = s7_a | {11'b0, p6_e_q, 16'b0};
-                s7_b = s7_b | p6_v_q;
-            end
-        end
-
         logic [WORD_W-1:0] s7_sum;
+        assign s7_a   = (p6_shift_q ? p6_sh_q : 32'd0) | p6_a_q;
+        assign s7_b   = p6_b_q;
+        assign s7_c   = (p6_shift_q && p6_rb_q) || p6_c_q;
         assign s7_sum = s7_a + s7_b + {31'b0, s7_c};
 
-        // The result select: the raw entry, the NORM_PACK exponent OR (an
-        // OR, not an add — the model packs rather than accumulates), or the
+        // The result select: the raw entry, the NORM_PACK word, or the
         // adder.
-        logic [WORD_W-1:0] s7_pack;
-        assign s7_pack = {11'b0, p6_e_q, 16'b0} | p6_v_q;
-
         assign lane_res[gl] =
               (op_raw_q ? s7_raw : 32'd0)
-            | (op_npack_q ? s7_pack : 32'd0)
+            | (op_npack_q ? p6_pack_q : 32'd0)
             | ((!op_raw_q && !op_npack_q) ? s7_sum : 32'd0);
 
         // Structurally dead bits: the funnel's high word (the shift is a
         // left shift into the low word by construction), the accumulator's
         // guard bits above the interpolant slice and its unrounded low bits,
-        // the POST funnel's sign-extension head, and the index bits above
-        // the table address.
+        // the POST funnel's sign-extension head, the index bits above the
+        // table address, and the domain compare's sum (only its carry-out
+        // is a result).
         assign lane_unused[gl] = ^{s1_fun_out[63:32], s5_p[36:34], s5_p[15:0],
-                                   s6_y35[34:33], s1_k[15:TBL_ADDR_W]};
+                                   s6_y35[34:33], s1_k[15:TBL_ADDR_W],
+                                   s0_cmp[WORD_W-1:0]};
     end
     endgenerate
 
     // =========================================================================
     // COLLECT — the §4.7 FIXED_SFU single-entry result buffer
     // =========================================================================
-
-    logic [GRP_DATA_W-1:0] col_data;
-    always_comb begin
-        col_data = '0;
-        for (int unsigned l = 0; l < NUM_LANES; l++) begin
-            col_data[l*WORD_W +: WORD_W] = lane_res[l];
-        end
-    end
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -1077,7 +1341,7 @@ module sfu_unit #(
             // Valid for exactly one non-stalled cycle (the bitmap-scheduled
             // arbiter take); a stall holds it (§4.7 hold-until-take). An
             // x0-destined op lands its data but never raises valid.
-            fx_valid_q <= v7_q && s7_last && cap_wb_q;
+            fx_valid_q <= col_last_q && cap_wb_q;
         end
     end
 
@@ -1087,14 +1351,15 @@ module sfu_unit #(
     // no-completing-sideband-chain note.
     always_ff @(posedge clk) begin
         if (!wb_stall) begin
-            if (v7_q) begin
-                for (int unsigned g = 0; g < GROUPS; g++) begin
-                    if (s7_grp_oh[g]) begin
-                        fx_data_q[g*GRP_DATA_W +: GRP_DATA_W] <= col_data;
+            for (int unsigned g = 0; g < GROUPS; g++) begin
+                for (int unsigned l = 0; l < NUM_LANES; l++) begin
+                    if (col_wen_x_q[g][l]) begin
+                        fx_data_q[(g*NUM_LANES + l)*WORD_W +: WORD_W]
+                            <= lane_res[l];
                     end
                 end
             end
-            if (v7_q && s7_last) begin
+            if (col_last_q) begin
                 fx_warp_q <= cap_warp_q;
                 fx_dest_q <= cap_dest_q;
                 fx_mask_q <= cap_mask_q;
@@ -1106,13 +1371,14 @@ module sfu_unit #(
     // is one-source, so the whole rs2 operand vector carries nothing (§2.3),
     // and pc / op[9:5] carry nothing either (§4.5). The immediate's high bits
     // are consumed by decode's reserved-zero check and by the D4 wrap, and
-    // the descriptor's reserved bit 31 is unread.
+    // the image word's reserved bit 31 is not a descriptor field (the table
+    // write port consumes the full word).
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused_fields;
     /* verilator lint_on UNUSEDSIGNAL */
     assign unused_fields = ^{dp_bundle_q.pc, dp_bundle_q.op[9:5],
                              dp_bundle_q.rs1, dp_bundle_q.rs2,
                              dp_bundle_q.imm[31:TBL_ADDR_W], dp_rs2_q,
-                             face_desc[31], lane_unused};
+                             lane_unused};
 
 endmodule
