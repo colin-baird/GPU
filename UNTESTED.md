@@ -356,6 +356,14 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **Why untested:** the unit instantiates no storage and its only physical question is the cross-module combinational index leg into `tensor_stage`'s SELECT stage, which a standalone fit cannot measure — per the plan it folds into the `rtl-tensor-cluster` fit (oriole Phase 4). `SYNTH-PENDING` until that fit is harvested; note `tensor_stage`'s own P9 margin is thin (+0.067 ns), so the combined path is the watch item.
 - **Test priority:** high (cluster fit is a Phase 4 gate, not optional)
 
+### RTL sfu_unit: exploration window OPEN + P40 SYNTH-PENDING
+
+- **Date:** 2026-08-15
+- **Commit:** (this change)
+- **What changed:** `rtl/core/sfu_unit.sv` (new) — the PWL special-function unit + local dispatch controller at the D1–D3 schedule shape (8-stage lane pipe, occupancy `GROUPS + 8` = 24, §4.7 offset 26; ledger also carries D4, OOB table reads wrap to the low 10 bits where the sim returns 0), with `dispatch_pkg.sv`'s SFU op encoding/geometry, the `prim_mult18x2_s_p2` wrapper (P41 harvested green same day — not part of this entry), and the P40 probe collateral.
+- **Why untested:** two open items. **(a) Exploration window (settle-first rule):** the unit is in active timing-closure iteration, so only the mechanical gates bind — L0 both frontends, the smoke TB in both X modes at the 2- and 4-lane shapes. No directed L1 suite, no SVA, no mutation arms, no L2 replay, no L3 lockstep until the window closes at convergence (timing closed + P40 harvested + the one-time sim realignment for D1–D4). The §4.8 issue-boundary capture also does not yet cover SFU issue (the committed golden covers ALU/LDST/COPY/SYSTEM only), so extending that capture is a ladder-rebuild prerequisite. **(b) Timing campaign OPEN:** P40 round 1 harvested 2026-08-15 — resources PASS exactly (8 M10K / 0 MLAB / 2 DSP, 3,068 ALM / 8,485 regs — the storage/DSP geometry is fit-confirmed), timing RED at −1.349 with the dominant family in pre-registered watch class W7 (the DSEL descriptor cone); the schedule-free round-2 remedy (descriptor pre-decode at tl-write time) is queued in `sfu_unit/expected.json`. Slack ≥ 0 at 150 MHz remains the unharvested gate; each subsequent round's netlist changes are SYNTH-PENDING until its harvest.
+- **Test priority:** high at settle (the full ladder rebuild is the standing owed work, same posture as ALU/multiply/divide); the D1–D4 sim/spec realignment is the same convergence event.
+
 ### RTL tensor_array: DSP-headroom re-check owed when multiply unit/SFU land
 - **Date:** 2026-07-30 (150 MHz waiver RESOLVED by MAC-pipeline adoption — closes the 2026-07-30 "150 MHz waived" item)
 - **Commit:** (this change)

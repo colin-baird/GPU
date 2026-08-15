@@ -173,6 +173,49 @@ package dispatch_pkg;
     localparam int DIV_WC_COMPUTE = DIV_GROUPS * (DIV_MAX_ITER + 2);
     localparam int DIV_DLC_W      = 9;  // $clog2(DIV_WC_COMPUTE + 2 + 1)
 
+    // ---- SFU unit-local op encoding (spec §2.3/§4.5) -----------------------
+    // The UNIT_SFU routing set is the two custom-1 instructions, split by
+    // funct3 and sharing one PWL evaluator (§2.3). Field map:
+    //   op[0]    the variant, SFU_V: 0 = TLOOKUP (raw table read, funct3 0),
+    //            1 = SFU (PWL evaluation, funct3 1). TLOOKUP addresses the
+    //            table with rs1 + the sign-extended imm12 and returns the
+    //            entry verbatim; SFU evaluates the descriptor's PRE/SYM/POST
+    //            configuration over the descriptor's table region.
+    //   op[4:1]  the function id — decode copies imm12[3:0]; the SFU
+    //            instruction's imm12[11:4] are reserved-zero and rejected as
+    //            illegal at decode (§2.3, §4.8.3), so no unit-side check
+    //            exists. Meaningless for TLOOKUP (the variant bit forces the
+    //            raw path before the descriptor is consulted).
+    //   op[9:5]  unused (zero at issue).
+    localparam logic SFU_V_TLOOKUP = 1'b0;
+    localparam logic SFU_V_SFU     = 1'b1;
+
+    // SFU datapath geometry (spec §2.3.4/§4.6): SFU_LANES PWL lanes serve the
+    // warp in SFU_GROUPS sequential lane-groups, one group entering the
+    // SFU_PIPE_DEPTH-deep lane pipe per cycle, so the per-warp occupancy is
+    // SFU_GROUPS + SFU_PIPE_DEPTH and the §4.7 issue->writeback offset is
+    // SFU_OCCUPANCY + 2 = 26 (the two registered issue-path edges to the
+    // dispatch face, the occupancy, and the remaining edge to the arbiter).
+    // Spec §2.3.4/§4.6 still carry the 5-stage / 21-occupancy / 23-offset
+    // shape: the depth-8 pipe is sfu_unit's ledgered D1-D3 divergence
+    // (the DSEL face cycle, the PRE split and the POST split) and realigns at
+    // convergence — see the DIVERGENCE LEDGER in rtl/core/sfu_unit.sv.
+    // SFU_TABLE_WORDS/SFU_NUM_DESC are the §2.3.3 host-image geometry (the
+    // 1040-word image = the segment table plus the 16 function descriptors);
+    // SFU_LD_ADDR_W is the load face's address width, one bit wider than the
+    // table so image words >= SFU_TABLE_WORDS route to the descriptors.
+    // SFU_CLZ_FW is the §2.3.2 fixed intra-segment fraction width of the
+    // CLZ-normalized families (a datapath convention, not a descriptor
+    // field; the sim's sfu::kClzFracWidth).
+    localparam int SFU_LANES       = 2;
+    localparam int SFU_GROUPS      = LANES / SFU_LANES;              // 16
+    localparam int SFU_PIPE_DEPTH  = 8;
+    localparam int SFU_OCCUPANCY   = SFU_GROUPS + SFU_PIPE_DEPTH;    // 24
+    localparam int SFU_TABLE_WORDS = 1024;
+    localparam int SFU_NUM_DESC    = 16;
+    localparam int SFU_LD_ADDR_W   = 11;
+    localparam int SFU_CLZ_FW      = 12;
+
     // JOIN outcome face (§2.6; the reconvergence-stack unit's resolve
     // answer — PROVISIONAL TB-driven until that unit lands).
     typedef enum logic [1:0] {

@@ -1,0 +1,27 @@
+{
+  "dsp": {
+    "eq": 1,
+    "expect": "THE CENTRAL QUESTION: a Cyclone V variable-precision DSP block owns the adder that sums its two 18x18 partial products, so the wrapper's registered sum-of-two is claimed to be a SINGLE-BLOCK inference — one block per instance, N blocks for an N-lane SFU. dsp == 2 means the fitter decomposed the sum into two multipliers plus a fabric adder, which reprices every consumer (2N blocks, bought out of the tensor array's densification headroom) and makes the composed DSP-pressure re-check the binding gate. dsp == 0 with inflated ALM would be fabric spill outright (a rule-2 finding)."
+  },
+  "m10k": {
+    "eq": 0,
+    "expect": "A multiplier wrapper holds no storage: the probe is shift-chain flops, the dont_merge input re-rank and the 37-bit capture rank. Any block is behind-the-back inference (rule 2)."
+  },
+  "mlab": {
+    "eq": 0,
+    "expect": "No LUTRAM either — same argument as m10k. Any MLAB means the fitter turned the shift chain or the capture rank into a memory behind the design's back."
+  },
+  "fitter_status": {
+    "eq": "Successful"
+  },
+  "worst_setup_slack_ns": {
+    "ge": 0,
+    "expect": "150 MHz hard (leaf-unit policy, standard effort). The path under test is the input re-rank -> DSP operand bank -> internal products + internal sum -> product-sum bank -> capture rank, which should be almost entirely inside the block. THE SECOND HALF OF THE CENTRAL QUESTION is whether both register banks are absorbed: the operand bank into the DSP input registers and p_q into the DSP output register bank. The failure mode to watch is the measured 33x33 behaviour (P36 round 1) recurring at this width — the fitter retiming p_q INTO the block as PARTIAL registers and leaving the final add in fabric, which surfaces as a red path from the DSP columns into out_cap_q rather than as a resource miss. PRE-NAMED REMEDY, should either half fail: a third, fabric register bank on the wrapper (prim_mult33_s_p3's s_q pattern), giving the fabric adder its own cycle. That is a +1-latency change to the wrapper and therefore a SCHEDULE change for its parents, never a silent landing."
+  },
+  "alm": {
+    "expect": "Measured, no bracket (the standing lesson: only a fit prices width). The DUT's own ALM should be ~0 if the claim holds — both banks absorbed, arithmetic internal to the block — so essentially the whole number is harness: the 72-bit chain, the 12-bit ctrl chain, the 72-bit dont_merge re-rank, the 37-bit capture rank and the two fold levels. Any DUT ALM above noise is the decomposition's fabric adder showing up."
+  },
+  "registers": {
+    "expect": "DUT state: 4 x 18 operand + 37 product-sum, with BOTH banks intended to absorb into the DSP (check the absorption columns of the fit report's DSP summary, not just the total). Harness: ~72 chain + 12 ctrl + 72 re-rank + 37 capture + 5 fold."
+  }
+}

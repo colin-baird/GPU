@@ -554,6 +554,11 @@ A pipeline stage between issue and functional unit dispatch. It reads source ope
   - `op[1:0]` — the **division variant**, RV32M funct3[1:0] (the low two bits of the simulator's `MulDivOp` enum values): `00` `DIV`, `01` `DIVU`, `10` `REM`, `11` `REMU` — so `op[0]` selects unsigned operands and `op[1]` selects the remainder result. One magnitude datapath serves all four variants: signed variants convert operands to sign/magnitude at dispatch and restore the RV32M result signs at completion (quotient negative iff the operand signs differ, remainder taking the dividend's sign; the §2.1 divide-by-zero and `INT_MIN` corners fold into the same fixup).
   - `op[9:2]` — unused, zero at issue.
 
+  The **SFU encoding** (the routing set is the two `custom-1` instructions, `TLOOKUP` and `SFU`, which share one PWL evaluator — §2.3):
+  - `op[0]` — the **variant**, the `funct3` split: `0` = `TLOOKUP` (raw table read), `1` = `SFU` (PWL evaluation). `TLOOKUP` addresses the segment table with `rs1 + sign_extend(imm12)` and returns the 32-bit entry verbatim; `SFU` evaluates the PRE/SYM/POST configuration of the selected descriptor over that descriptor's table region. The variant bit forces the raw path *before* any descriptor is consulted, so a `TLOOKUP` never depends on descriptor state.
+  - `op[4:1]` — the **function id**, copied from `imm12[3:0]` at decode (§2.3.1). It is meaningless for `TLOOKUP`. `imm12[11:4]` are **reserved-zero** for the `SFU` instruction and a nonzero value decodes as an illegal instruction (§2.3, §4.8.3) — the check is a decode obligation, so the unit performs no validation of its own.
+  - `op[9:5]` — unused, zero at issue.
+
 ### 4.6 Execution Units
 
 All units use a **valid-in / valid-out interface**. Warp tag and destination register ID travel alongside data through the pipeline.

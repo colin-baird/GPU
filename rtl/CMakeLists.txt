@@ -2333,3 +2333,86 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME synth_probe_divide_unit TOP synth_probe_divide_unit
                  FLIST synth_probe_divide_unit.f)
 endif()
+
+
+# --- SFU interpolation multiplier (spec 2.3.3/4.6): prim_mult18x2_s_p2 -------
+# Registered as one self-contained appended block (L0 gates + the wrapper TB in
+# both X modes), the tree's convention.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME prim_mult18x2_s_p2 TOP prim_mult18x2_s_p2
+                 FLIST prim_mult18x2_s_p2.f)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # Wrapper artifact 1 vs artifact 4: the corner cross-product + randomized
+    # sum-of-two sweep, the 37-bit extremes, and the en-gating freeze. Both X
+    # modes (rule 5) -- the wrapper carries no reset, so the two arms agreeing
+    # is the evidence that nothing here consumes a power-up value.
+    rtl_read_filelist(_PRIM_MULT18X2_FILES prim_mult18x2_s_p2.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_m18 tb_rtl_prim_mult18x2_s_p2_x${xmode})
+        add_executable(${_tb_m18}
+                       tb/prim_mult18x2_s_p2/tb_prim_mult18x2_s_p2.cpp)
+        target_link_libraries(${_tb_m18} PRIVATE catch_main)
+        verilate(${_tb_m18}
+                 SOURCES ${_PRIM_MULT18X2_FILES}
+                 TOP_MODULE prim_mult18x2_s_p2
+                 PREFIX Vprim_mult18x2_s_p2
+                 VERILATOR_ARGS -Wall
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_prim_mult18x2_s_p2_x${xmode} COMMAND ${_tb_m18})
+    endforeach()
+endif()
+
+# The wrapper's standalone fit-probe top (P41): L0 lint + parse like every
+# probe top.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME synth_probe_mult18x2 TOP synth_probe_mult18x2
+                 FLIST synth_probe_mult18x2.f)
+endif()
+
+
+# --- SFU unit (spec 2.3/4.5/4.6/4.7): the PWL special-function evaluator
+# sfu_unit -----------------------------------------------------------------
+# Registered as one self-contained appended block (L0 gate + the smoke TB in
+# both X modes at both lane shapes), the spine's convention. prim_ram_sdp,
+# prim_mult18x2_s_p2 and pipe_delay keep their own gates in the rtl/prim/
+# and rtl/common/ sections.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME sfu_unit TOP sfu_unit FLIST sfu_unit.f)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # SMOKE coverage only (rtl/CLAUDE.md's settle-first rule): the reference
+    # is hand-derived from spec 2.3/4.5/4.6/4.7 -- never the DUT and never the
+    # simulator. The full ladder (directed L1 + SVA on the enumerated contract
+    # points, L2 replay from the issue/WB capture, L3 lockstep vs the sim's
+    # SFU value+occupancy models) is owed at settle. Both X modes (rule 5),
+    # and both lane shapes (2 and 4) -- the parameterized-resize path is a
+    # first-class contract, so the 4-lane build keeps it honest. The lane
+    # arms must not share a verilate() prefix directory; separate targets.
+    rtl_read_filelist(_SFU_UNIT_FILES sfu_unit.f)
+    foreach(xmode IN ITEMS 0 unique)
+      foreach(nl IN ITEMS 2 4)
+        set(_tb_sfu tb_rtl_sfu_unit_l${nl}_x${xmode})
+        add_executable(${_tb_sfu} tb/sfu_unit/tb_sfu_unit.cpp)
+        target_link_libraries(${_tb_sfu} PRIVATE catch_main)
+        target_include_directories(${_tb_sfu} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common)
+        target_compile_definitions(${_tb_sfu} PRIVATE SFU_TB_NUM_LANES=${nl})
+        verilate(${_tb_sfu}
+                 SOURCES ${_SFU_UNIT_FILES}
+                 TOP_MODULE sfu_unit
+                 PREFIX Vsfu_unit
+                 VERILATOR_ARGS -Wall --assert -GNUM_LANES=${nl}
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_sfu_unit_l${nl}_x${xmode} COMMAND ${_tb_sfu})
+      endforeach()
+    endforeach()
+endif()
+
+# SFU fit-probe top (P40): L0 lint + parse like every probe top.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME synth_probe_sfu_unit TOP synth_probe_sfu_unit
+                 FLIST synth_probe_sfu_unit.f)
+endif()
