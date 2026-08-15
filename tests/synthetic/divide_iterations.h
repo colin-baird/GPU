@@ -10,7 +10,8 @@
 //   K = sum over ACTIVE groups of (k_g + 2)
 // where k_g = clamp(max over the group's active lanes of iters(lane), 1, 32)
 // and the +2 is the group's INIT and FIXUP cycles. The COMPUTE OCCUPANCY is
-// K plus the accept/face cycle (K + 1). The single-slot divide unit serves
+// K plus the accept/face and operand-SELECT cycles (K + 2). The single-slot
+// divide unit serves
 // one divide at a time, so a run's div_stats.busy_cycles equals the SUM of
 // every issued divide's occupancy.
 //
@@ -79,9 +80,10 @@ inline uint32_t divide_warp_cycles(int64_t dividend, bool is_signed) {
 
 // Compute OCCUPANCY for one uniform fully-active divide — what
 // div_stats.busy_cycles accumulates: the per-warp compute count K plus the
-// accept/face cycle (spec §4.6; DivideUnit::accept charges K + 1).
+// accept/face and operand-SELECT cycles (spec §4.6; DivideUnit::accept
+// charges K + 2).
 inline uint32_t divide_compute_occupancy(int64_t dividend, bool is_signed) {
-    return divide_warp_cycles(dividend, is_signed) + 1u;
+    return divide_warp_cycles(dividend, is_signed) + 2u;
 }
 
 }  // namespace gpu_sim_bench

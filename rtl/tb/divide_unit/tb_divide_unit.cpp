@@ -10,11 +10,12 @@
 // group's ACTIVE lanes of msb(|dividend|)+1, 1, 32), divisor-independent;
 // groups with no active lane skipped; K = sum over active groups of
 // (k_g + 2), degenerating to 3 with no active lane), and the §4.6/§4.7
-// no-overlap schedule (face at issue+2; dv_valid_q presents K + 2 ticks
-// after the face; busy_q spans the face's next tick through the drain — an
-// x0 op: through its last FIXUP, K ticks; the reserved slot is issue+276,
-// i.e. dv_due_q rises exactly 274 ticks after the face, and the worst case
-// K = 272 arrives already due).
+// no-overlap schedule (face at issue+2, then the dedicated operand-SELECT
+// cycle; dv_valid_q presents K + 3 ticks after the face; busy_q spans the
+// face's next tick through the drain — an x0 op: through its last FIXUP,
+// K + 1 ticks; the reserved slot is issue+277, i.e. dv_due_q rises exactly
+// 275 ticks after the face, and the worst case K = 272 arrives already
+// due).
 //
 // Hazards guarded as counterfactuals:
 //   - a warp-wide iteration count (charging every group the warp max) would
@@ -58,11 +59,11 @@ constexpr int kDivGroups = 8;
 constexpr int kWorstCompute = kDivGroups * (32 + 2);   // 272
 
 // dv_valid_q presents K + kValidLag ticks after the face (the face cycle
-// itself plus the PUSH stage).
-constexpr int kValidLag = 2;
+// itself, the operand-SELECT cycle, and the PUSH stage).
+constexpr int kValidLag = 3;
 // The reserved slot: dv_due_q rises exactly this many ticks after the face
-// (= issue + 276 with the face at issue + 2).
-constexpr int kFaceToDue = kWorstCompute + 2;          // 274
+// (= issue + 277 with the face at issue + 2).
+constexpr int kFaceToDue = kWorstCompute + 3;          // 275
 
 uint32_t tb_seed() {
     const char* env = std::getenv("RTL_TB_SEED");
@@ -418,10 +419,10 @@ TEST_CASE("DivideUnit: an inactive lane's stale dividend does not lengthen "
     REQUIRE(dut.dv_valid_q == 0);
 }
 
-TEST_CASE("DivideUnit: the reserved slot — dv_due_q rises exactly 274 ticks "
+TEST_CASE("DivideUnit: the reserved slot — dv_due_q rises exactly 275 ticks "
           "after the face", "[rtl][divide]") {
     // A short (K = 24) result buffers for the full window: due must stay low
-    // through tick 273 and rise at tick 274 (= issue+276 with the face at
+    // through tick 274 and rise at tick 275 (= issue+277 with the face at
     // issue+2) — with busy_q held the whole time (no completion overlap).
     Vdivide_unit dut;
     reset(dut);
@@ -442,7 +443,7 @@ TEST_CASE("DivideUnit: the reserved slot — dv_due_q rises exactly 274 ticks "
         REQUIRE(dut.busy_q == 1);
         tick(dut);
     }
-    REQUIRE(dut.dv_valid_q == 1);            // presents at tick 26
+    REQUIRE(dut.dv_valid_q == 1);            // presents at tick 27
     for (int t = kK + kValidLag; t < kFaceToDue; t++) {
         INFO("tick " << t);
         REQUIRE(dut.dv_valid_q == 1);
@@ -450,7 +451,7 @@ TEST_CASE("DivideUnit: the reserved slot — dv_due_q rises exactly 274 ticks "
         REQUIRE(dut.busy_q == 1);            // no-overlap busy (§4.6)
         tick(dut);
     }
-    REQUIRE(dut.dv_due_q == 1);              // tick 274: the reserved slot
+    REQUIRE(dut.dv_due_q == 1);              // tick 275: the reserved slot
     dut.dv_take = 1;
     tick(dut);
     dut.dv_take = 0;
@@ -481,7 +482,7 @@ TEST_CASE("DivideUnit: the K = 272 worst case arrives already due",
         REQUIRE(dut.busy_q == 1);            // the whole group schedule
         tick(dut);
     }
-    REQUIRE(dut.dv_valid_q == 1);            // tick 274 = the reserved slot,
+    REQUIRE(dut.dv_valid_q == 1);            // tick 275 = the reserved slot,
     REQUIRE(dut.dv_due_q == 1);              // presented due on arrival
     const LaneVec out = dispatch_tb::get_wide(dut.dv_data_q);
     check_lanes(b.op, rs1, rs2, b.active_mask, out);
@@ -562,16 +563,17 @@ TEST_CASE("DivideUnit: an x0-destined divide computes but presents nothing",
     drive_dp(dut, b, rs1, rs2);
     tick(dut);
     idle_dp(dut);
-    // Busy spans the compute occupancy exactly (K ticks after the face's
-    // next tick), then frees WITHOUT ever presenting: no push, no due.
-    for (int t = 1; t <= kK; t++) {
+    // Busy spans the compute occupancy exactly (K + 1 ticks after the
+    // face's next tick — the SELECT cycle included), then frees WITHOUT ever
+    // presenting: no push, no due.
+    for (int t = 1; t <= kK + 1; t++) {
         INFO("tick " << t);
         REQUIRE(dut.busy_q == 1);
         REQUIRE(dut.dv_valid_q == 0);
         REQUIRE(dut.dv_due_q == 0);
         tick(dut);
     }
-    for (int t = kK + 1; t <= kK + 12; t++) {
+    for (int t = kK + 2; t <= kK + 12; t++) {
         REQUIRE(dut.busy_q == 0);
         REQUIRE(dut.dv_valid_q == 0);
         REQUIRE(dut.dv_due_q == 0);

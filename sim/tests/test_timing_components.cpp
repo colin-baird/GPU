@@ -582,17 +582,17 @@ TEST_CASE("DivideUnit: result appears after data-dependent latency", "[timing]")
     issue.trace.div_dividend.fill(0x80000000u);
 
     div.accept(DispatchInput{issue.decoded, issue.trace, issue.warp_id, issue.pc}, 3);
-    // The face cycle plus the K = 272 group-schedule cycles, then the finished
-    // rank traverses the single-cycle PUSH completion stage (spec §4.6): the
-    // result surfaces after K + 2 = 274 evaluate/commit pairs, so it is absent
-    // across the first 273.
-    for (uint32_t i = 0; i < kDivideWorstCompute + 1; ++i) {
+    // The face and SELECT cycles plus the K = 272 group-schedule cycles, then
+    // the finished rank traverses the single-cycle PUSH completion stage
+    // (spec §4.6): the result surfaces after K + 3 = 275 evaluate/commit
+    // pairs, so it is absent across the first 274.
+    for (uint32_t i = 0; i < kDivideWorstCompute + 2; ++i) {
         REQUIRE_FALSE(div.current_has_result());
         div.evaluate();
         div.commit();
     }
     REQUIRE_FALSE(div.current_has_result());
-    // The unit->arbiter edge is REGISTERED — the (K+2)th evaluate drains the
+    // The unit->arbiter edge is REGISTERED — the (K+3)th evaluate drains the
     // PUSH stage, staging the completion-slot load; commit() latches it so
     // current_has_result() (slot occupied) reads it the next cycle.
     div.evaluate();
@@ -614,7 +614,7 @@ TEST_CASE("DivideUnit: busy from accept until the buffered result drains",
     auto issue = make_issue_output(r_type(isa::FUNCT7_MULDIV, 2, 1, isa::FUNCT3_DIV, 5,
                                           isa::OP_ALU_R));
     // Divisor-independent formula (spec §4.6): pin the worst case so the busy
-    // flag is asserted across the full K + 1 = 273 compute window. Signed DIV
+    // flag is asserted across the full K + 2 = 274 compute window. Signed DIV
     // of dividend 0x80000000 -> |.| msb 31 -> 32 iterations per group ->
     // K = kDivideWorstCompute = 272. (The zero default is a K = 24 op.)
     issue.trace.div_dividend.fill(0x80000000u);
@@ -624,13 +624,13 @@ TEST_CASE("DivideUnit: busy from accept until the buffered result drains",
     // current_busy() reads committed state; latch the post-accept state.
     div.commit();
 
-    for (uint32_t i = 0; i < kDivideWorstCompute; ++i) {
+    for (uint32_t i = 0; i < kDivideWorstCompute + 1; ++i) {
         REQUIRE(div.current_busy());
         REQUIRE(div.busy());  // still inside the compute window
         div.evaluate();
         div.commit();
     }
-    // The (K+1)th evaluate finishes compute and hands the result to the PUSH
+    // The (K+2)th evaluate finishes compute and hands the result to the PUSH
     // completion stage; commit() latches the freed compute slot.
     REQUIRE(div.current_busy());
     div.evaluate();

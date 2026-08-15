@@ -162,10 +162,11 @@ package dispatch_pkg;
     // ONE group's radix-2 early-out clamp bound (the sim's kDivideLatency).
     // The per-warp compute count is K = sum over active groups of
     // (k_g + 2) — each group's INIT + iterations + FIXUP — with the worst
-    // case DIV_WC_COMPUTE (the sim's kDivideWorstCompute), which implies the
-    // issue->writeback reserved-slot offset DIV_WC_COMPUTE + 4 = 276.
+    // case DIV_WC_COMPUTE (the sim's kDivideWorstCompute); the occupancy
+    // adds the face and operand-SELECT cycles (K + 2), which implies the
+    // issue->writeback reserved-slot offset DIV_WC_COMPUTE + 5 = 277.
     // DIV_DLC_W is the width of the unit's reserved-slot down-counter,
-    // loaded with DIV_WC_COMPUTE + 2 at the face (divide_unit's due logic).
+    // loaded with DIV_WC_COMPUTE + 3 at the face (divide_unit's due logic).
     localparam int DIV_LANES      = 4;
     localparam int DIV_GROUPS     = 32 / DIV_LANES;
     localparam int DIV_MAX_ITER   = 32;

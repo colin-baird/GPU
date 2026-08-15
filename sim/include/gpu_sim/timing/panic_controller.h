@@ -16,12 +16,13 @@ public:
     // every LEGITIMATE in-flight completion, or the timeout flag loses its
     // "stuck unit" meaning: the longest is a worst-case divide ISSUED on the
     // drain-start cycle — its face lands 2 registered edges later, compute
-    // occupies kDivideWorstCompute + 1 cycles, the PUSH stage one more, and
-    // the idle-port drain one more (the drained pipeline leaves the
-    // writeback port free, so the result leaves opportunistically), ~278
-    // cycles in all; the +8 leaves ~2 cycles of true margin. Panic is a
-    // fatal path, so the bound prices halt latency only.
-    static constexpr uint32_t MAX_DRAIN_CYCLES = kDivideWorstCompute + 8;
+    // occupies kDivideWorstCompute + 2 cycles (the face, the operand SELECT
+    // cycle, and the group schedule), the PUSH stage one more, and the
+    // idle-port drain one more (the drained pipeline leaves the writeback
+    // port free, so the result leaves opportunistically), ~279 cycles in
+    // all; the +12 leaves ~5 cycles of true margin. Panic is a fatal path,
+    // so the bound prices halt latency only.
+    static constexpr uint32_t MAX_DRAIN_CYCLES = kDivideWorstCompute + 12;
 
     PanicController(uint32_t num_warps, WarpState* warps,
                     FunctionalModel& func_model, Stats& stats);

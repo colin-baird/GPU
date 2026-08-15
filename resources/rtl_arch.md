@@ -3331,20 +3331,22 @@ group): one conditional negate per result off the lane registers, landing the gr
 DIRECTLY in the drain data register's lanes (`dv_data_q` is consumed only under `dv_valid_q`, so
 the progressive loads are invisible and the 1,024-bit rank needs no second copy); the next
 group's INIT follows immediately, or after the last group the **PUSH** cycle loads the sideband
-and raises `dv_valid_q`. Schedule: face = issue+2; the group schedule spans issue+3 ..
-issue+2+K, K = `Σ over active groups of (k_g + 2)` (worst `DIV_WC_COMPUTE` = 272); PUSH at
-issue+3+K; `dv_valid_q` from issue+4+K; the reserved slot is issue+276
-(`kIssueToWritebackOffset[DIVIDE]` = `DIV_WC_COMPUTE` + 4), where the worst case arrives already
+and raises `dv_valid_q`. Schedule: face = issue+2; the dedicated operand-SELECT cycle at issue+3; the
+group schedule spans issue+4 ..
+issue+3+K, K = `Σ over active groups of (k_g + 2)` (worst `DIV_WC_COMPUTE` = 272); PUSH at
+issue+4+K; `dv_valid_q` from issue+5+K; the reserved slot is issue+277
+(`kIssueToWritebackOffset[DIVIDE]` = `DIV_WC_COMPUTE` + 5), where the worst case arrives already
 due. **Divergence ledger: EMPTY** — sim (`DivideUnit`'s group-schedule `compute_cycles`, K+1
 occupancy, single-cycle PUSH stage, single completion slot, full-occupancy `current_busy()`),
-spec §4.3/§4.6/§4.7 (offset 276, bitmap length 277) and this unit all carry the same narrow
+spec §4.3/§4.6/§4.7 (offset 277, bitmap length 278) and this unit all carry the same narrow
 no-overlap schedule. The reserved-slot machinery is a single 9-bit down-counter (`dlc_q`, loaded
-`DIV_WC_COMPUTE + 2` = 274 at the face, decrementing once per non-stalled cycle — the same gating
+`DIV_WC_COMPUTE + 3` = 275 at the face, decrementing once per non-stalled cycle — the same gating
 as the scheduler's bitmap — saturating at zero); `dv_due_q` is a true flop capturing "the result
 standing next cycle has reached its reserved slot" (counter at-or-below one after the edge's
 decrement; the saturated tail mirrors the sim's `>=` robustness). `busy_q` is FULL occupancy
 (§4.3/§4.6): set at the face, cleared by `dv_take` — or, for an x0/no-rd op (which computes but
-never pushes), at its last FIXUP edge — one of the two surviving scheduler→unit backward reads.
+never pushes), at its last FIXUP edge — one of the two surviving scheduler→unit backward reads
+(compute occupancy K + 2: the face and SELECT cycles plus the group schedule).
 `wb_stall` gates every register; `dv_take` (the arbiter's grant) clears the slot and never
 coincides with a stall by the §4.7 lattice. Sim mirror: `DivideUnit`
 (`sim/src/timing/divide_unit.cpp`).
@@ -3356,7 +3358,7 @@ coincides with a stall by the §4.7 lattice. Sim mirror: `DivideUnit`
 | Backward busy out | `busy_q`, REGISTERED — the sim's `DivideUnit::current_busy()` (timing_discipline row 4), FULL occupancy: face through the drain (no completion overlap) |
 | Grant in | `dv_take` COMBINATIONAL backward (wb_arbiter's `w_div`; implies `dv_valid_q` and `!wb_stall`) — clears the completion slot |
 | Freeze in | `wb_stall` COMBINATIONAL backward (gates the operand ranks, lane state, sequencer, `dlc_q`, the drain registers and `dv_due_q`); panic-drain occupancy = `busy_q` (in-FACE occupancy is opcol's `dp_valid_q`) |
-| Schedule | FACE; per active group INIT + k_g iterations + FIXUP (K = Σ(k_g+2), inactive groups skipped, K = 3 floor); PUSH at face+1+K; `dv_valid_q` from face+2+K; due at face+274 = issue+276, the bitmap's reserved offset; opportunistic drain any earlier idle port cycle; busy face..drain |
+| Schedule | FACE; the dedicated operand-SELECT cycle; per active group INIT + k_g iterations + FIXUP (K = Σ(k_g+2), inactive groups skipped, K = 3 floor); PUSH at face+2+K; `dv_valid_q` from face+3+K; due at face+275 = issue+277, the bitmap's reserved offset; opportunistic drain any earlier idle port cycle; busy face..drain |
 
 ## `rtl/formal/` -- SVA properties and their binds
 

@@ -23,9 +23,9 @@ namespace {
 // is the compute occupancy: every lane-group active at the data-dependent
 // radix-2 leading-zero-skip iteration count msb(|dividend|)+1
 // (divisor-independent, NOT a fixed 32) plus each group's INIT/FIXUP cycles,
-// plus the accept/face cycle — see divide_iterations.h /
+// plus the accept/face and operand-SELECT cycles — see divide_iterations.h /
 // DivideUnit::compute_cycles. For dividend 1000000 this is
-// msb(1000000)+1 = 20 iterations per group, occupancy 8*(20+2)+1 = 177.
+// msb(1000000)+1 = 20 iterations per group, occupancy 8*(20+2)+2 = 178.
 const uint32_t kDivBusyCycles =
     gpu_sim_bench::divide_compute_occupancy(1000000, /*is_signed=*/true);
 // Spec §4.8.1 panic drain bound. Sized above every legitimate in-flight
@@ -161,7 +161,7 @@ int main(int argc, char* argv[]) {
         // includes 1 latch + drain + 1 halt.
         const bool ok_drain_bound  = panic_span <= (kMaxDrainCycles + 2);
         // The DIV's busy_cycles counter must equal its variable-latency
-        // compute occupancy (spec §4.6); dividend 1000000 -> 177. Drain
+        // compute occupancy (spec §4.6); dividend 1000000 -> 178. Drain
         // neither truncates nor extends it.
         const bool ok_div_busy     = stats.div_stats.busy_cycles == kDivBusyCycles;
 

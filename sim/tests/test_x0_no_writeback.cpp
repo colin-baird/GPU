@@ -129,7 +129,7 @@ TEST_CASE("DivideUnit: a DIV to x0 loads no completion-slot writeback",
     // Negative: DIV x0 — the compute slot is occupied and frees, but nothing
     // is ever loaded into the completion slot, so the unit never presents a
     // result and never asserts a reserved-slot due drain — even past the
-    // worst-case reserved deadline at issue + (kDivideWorstCompute + 1). The
+    // worst-case reserved deadline at issue + (kDivideWorstCompute + 2). The
     // full-occupancy busy wire must also clear once compute drains (an x0
     // divide buffers nothing, so nothing holds the unit).
     {

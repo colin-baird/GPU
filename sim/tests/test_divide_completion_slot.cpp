@@ -91,29 +91,30 @@ constexpr uint32_t kK4 = kDivideLaneGroups * (4 + 2);   // dvd=10 -> 48
 // Harness around a wired DivideUnit + WritebackArbiter. The divide's logical
 // clock advances once per evaluate(); accept() is called pre-loop (before the
 // first evaluate), so logical_cycle_ is 0 at accept and the buffered result's
-// deadline is kDeadlineOffset = kDivideWorstCompute + 1 = 273.
+// deadline is kDeadlineOffset = kDivideWorstCompute + 2 = 274.
 //
 // DERIVATION of the observable drain cycle in this harness. With accept()
 // pre-loop and one evaluate()/commit() per loop iteration `c` (c starts at 1):
 //   - logical_cycle_.current() == c after cycle c's commit.
 //   - current_writeback_due() at the TOP of cycle c reads
 //     logical_cycle_.current() == c-1, so the buffered result is due iff
-//     c-1 >= 273, i.e. from cycle c == 274 onward (deadline 273).
-//   - Compute occupancy is K + 1 cycles: the accept/face cycle plus the K
-//     group-schedule cycles (per-group INIT + iterations + FIXUP, spec §4.6).
+//     c-1 >= 274, i.e. from cycle c == 275 onward (deadline 274).
+//   - Compute occupancy is K + 2 cycles: the accept/face cycle, the operand
+//     SELECT cycle, and the K group-schedule cycles (per-group INIT +
+//     iterations + FIXUP, spec §4.6).
 //     A PRE-LOOP accept is not followed by a same-cycle evaluate, so its
-//     decrements land on loop cycles 1..K+1: the compute slot frees at the
-//     end of cycle c == K + 1 and hands the result to the single-cycle PUSH
+//     decrements land on loop cycles 1..K+2: the compute slot frees at the
+//     end of cycle c == K + 2 and hands the result to the single-cycle PUSH
 //     completion stage, which stages the slot load at the end of cycle
-//     c == K + 2 — the slot is non-empty from cycle K + 3.
+//     c == K + 3 — the slot is non-empty from cycle K + 4.
 // Therefore:
 //   * idle port: the result drains the first cycle the slot is non-empty AND
-//     wins a tier -> for K well below the deadline that is cycle K+3
+//     wins a tier -> for K well below the deadline that is cycle K+4
 //     (opportunistic); for the worst case K = 272 the result appears at
-//     cycle 275, already past its deadline, so it is DUE on the cycle it
+//     cycle 276, already past its deadline, so it is DUE on the cycle it
 //     appears and drains there (RESERVED, no opportunistic window).
 //   * saturated-then-idle port: the result holds until the first idle cycle
-//     at-or-after its due cycle (274) and drains RESERVED.
+//     at-or-after its due cycle (275) and drains RESERVED.
 //
 // The pre-loop accept sits OUTSIDE an evaluate(), so its logical index is 0
 // while the first occupancy cycle is logical index 1 — this harness therefore
@@ -182,11 +183,12 @@ struct DivArb {
 TEST_CASE("DivideUnit: worst-case divide has no opportunistic window, drains reserved",
           "[divide][timing][seedpin]") {
     // The degenerate case: dvd=0x80000000 -> msb 31 -> 32 iterations per
-    // group -> K = kDivideWorstCompute = 272. Compute occupies the face cycle
-    // plus the 272 group-schedule cycles, finishing at cycle 273; the PUSH
-    // stage commits the slot load at the end of cycle 274, so the arbiter
-    // first sees the result at cycle 275 — already past its deadline (273)
-    // -> DUE immediately -> RESERVED drain at cycle 275. There is NO cycle on
+    // group -> K = kDivideWorstCompute = 272. Compute occupies the face and
+    // SELECT cycles plus the 272 group-schedule cycles, finishing at cycle
+    // 274; the PUSH stage commits the slot load at the end of cycle 275, so
+    // the arbiter first sees the result at cycle 276 — already past its
+    // deadline (274) -> DUE immediately -> RESERVED drain at cycle 276.
+    // There is NO cycle on
     // which the slot is occupied AND not-due, so an opportunistic drain can
     // never fire. This is the worst-case endpoint of the slack identity
     // (kDivideWorstCompute - K = 0 in the production frame): no opportunistic
@@ -194,7 +196,7 @@ TEST_CASE("DivideUnit: worst-case divide has no opportunistic window, drains res
     //
     // FAILS if divide were 0-cycle (the result would appear at cycle 3 and
     // drain opportunistically, flipping the counters); FAILS on a +-1 seed
-    // (deadline 272 or 274 would make it due/late at a different cycle, but
+    // (deadline 273 or 275 would make it due/late at a different cycle, but
     // the headline assertion here is the counter classification, robust to
     // that representation — see the next test for the cycle-exact pin).
     DivArb h;
@@ -220,7 +222,7 @@ TEST_CASE("DivideUnit: worst-case divide has no opportunistic window, drains res
         const auto& wb = h.arbiter.current_committed_entry();
         if (wb.has_value() && wb->source_unit == ExecUnit::DIVIDE) drain_cycle = c;
     }
-    REQUIRE(drain_cycle == static_cast<int>(kDivideWorstCompute) + 3);  // exact reserved-slot cycle (275)
+    REQUIRE(drain_cycle == static_cast<int>(kDivideWorstCompute) + 4);  // exact reserved-slot cycle (276)
     REQUIRE_FALSE(ever_buffered_not_due);                // no opportunistic window
     REQUIRE(h.stats.divide_reserved_drain_count == 1);   // classified RESERVED
     REQUIRE(h.stats.divide_opportunistic_drain_count == 0);
@@ -228,21 +230,22 @@ TEST_CASE("DivideUnit: worst-case divide has no opportunistic window, drains res
 
 TEST_CASE("DivideUnit: short divide on a saturated port drains at the reserved slot, cycle-exact",
           "[divide][timing][seedpin]") {
-    // Seed pin, cycle-exact. dvd=0 -> K = 24. Compute occupies 25 cycles (the
-    // face cycle plus the group schedule), finishing at cycle 25; the PUSH
-    // stage commits the slot load at the end of cycle 26 (slot occupied from
-    // cycle 27). Its deadline is 273, so it stays BUFFERED and NOT-due until
-    // logical_cycle_.current() reaches 273 — i.e. it first reports
-    // current_writeback_due() at the TOP of cycle 274. This is the short-K
+    // Seed pin, cycle-exact. dvd=0 -> K = 24. Compute occupies 26 cycles (the
+    // face and SELECT cycles plus the group schedule), finishing at cycle 26;
+    // the PUSH stage commits the slot load at the end of cycle 27 (slot
+    // occupied from cycle 28). Its deadline is 274, so it stays BUFFERED and
+    // NOT-due until logical_cycle_.current() reaches 274 — i.e. it first
+    // reports current_writeback_due() at the TOP of cycle 275. This is the
+    // short-K
     // endpoint of the slack identity (kDivideWorstCompute - K = 248 in the
     // production frame): a wide opportunistic window.
     //
-    // Hold the port busy with a load through cycle 275 (past the due cycle),
-    // then idle: the now-due divide drains at the first idle cycle, 276.
+    // Hold the port busy with a load through cycle 276 (past the due cycle),
+    // then idle: the now-due divide drains at the first idle cycle, 277.
     // Crucial pin: the divide must report due for the FIRST time at exactly
-    // cycle 274. A deadline of 272 (seed too small) makes it due at 273; a
-    // deadline of 274 (seed too large) makes it due at 275. Either fails the
-    // `first_due == 274` REQUIRE.
+    // cycle 275. A deadline of 273 (seed too small) makes it due at 274; a
+    // deadline of 275 (seed too large) makes it due at 276. Either fails the
+    // `first_due == 275` REQUIRE.
     //
     // FAILS if divide were 0-cycle (result at cycle 1, due far earlier);
     // FAILS if the deadline gate were removed (it would drain the first idle
@@ -252,8 +255,8 @@ TEST_CASE("DivideUnit: short divide on a saturated port drains at the reserved s
     h.div.accept(make_div(0u, /*rd=*/5), /*cycle=*/0);
     h.div.commit();
 
-    const uint32_t kDueCycle = kDivideWorstCompute + 2;      // 274
-    const uint32_t kSaturateThrough = kDueCycle + 1;         // 275
+    const uint32_t kDueCycle = kDivideWorstCompute + 3;      // 275
+    const uint32_t kSaturateThrough = kDueCycle + 1;         // 276
     int first_due = -1;
     int drain_cycle = -1;
     bool buffered_before_due = false;
@@ -274,7 +277,7 @@ TEST_CASE("DivideUnit: short divide on a saturated port drains at the reserved s
         if (wb.has_value() && wb->source_unit == ExecUnit::DIVIDE) drain_cycle = c;
     }
     REQUIRE(buffered_before_due);          // the result sat in the slot not-due
-    REQUIRE(first_due == static_cast<int>(kDueCycle));       // SEED PIN: deadline 273 -> due at 274
+    REQUIRE(first_due == static_cast<int>(kDueCycle));       // SEED PIN: deadline 274 -> due at 275
     REQUIRE(drain_cycle == static_cast<int>(kSaturateThrough) + 1);  // first idle cycle after the due cycle
     REQUIRE(h.stats.divide_reserved_drain_count == 1);
     REQUIRE(h.stats.divide_opportunistic_drain_count == 0);
@@ -336,14 +339,14 @@ TEST_CASE("DivideUnit: no second accept while a result is buffered; accept lands
           "[divide][timing][nooverlap]") {
     // Stream k=1-per-group divides (K = 24) with the production accept gate
     // (!current_busy()). Saturate the port for 60 cycles: divide A's result
-    // lands in the slot at cycle 27 (see the harness derivation) and CANNOT
+    // lands in the slot at cycle 28 (see the harness derivation) and CANNOT
     // drain, so the gate must hold every accept attempt — busy covers the
     // buffered result, not just compute. Then release the port: A drains
     // opportunistically at cycle 61 (occupied, not yet due — the deadline is
-    // 273), busy clears at the top of 62, and divide B's accept fires at 62.
+    // 274), busy clears at the top of 62, and divide B's accept fires at 62.
     //
     // FAILS if busy covered compute only (the completion-overlap design): B
-    // would be accepted at cycle 27 while A sat buffered, tripping the
+    // would be accepted at cycle 28 while A sat buffered, tripping the
     // accepted-cycle REQUIREs (and, in a Debug build, the accept() assert).
     DivArb h;
     h.mark_pending(0, 5);
@@ -378,7 +381,7 @@ TEST_CASE("DivideUnit: no second accept while a result is buffered; accept lands
         }
     }
     REQUIRE(accept_cycle[0] == 1);
-    // A's result was buffered from cycle 27 but the port was saturated: no
+    // A's result was buffered from cycle 28 but the port was saturated: no
     // drain, and — the headline — NO second accept anywhere in 27..60.
     REQUIRE(drain_cycle[0] == static_cast<int>(kSaturateThrough) + 1);  // 61
     REQUIRE(accept_cycle[1] == drain_cycle[0] + 1);                     // 62
@@ -415,7 +418,7 @@ TEST_CASE("DivideUnit: every buffered divide drains exactly once",
 
     // Step 1: feed the 4 divides through the drain-gated single slot, idle
     // port. The production gate (!current_busy()) admits one divide per
-    // ~27-cycle round trip (25 compute + PUSH + the opportunistic drain).
+    // ~28-cycle round trip (26 compute + PUSH + the opportunistic drain).
     size_t next = 0;
     for (uint32_t c = 1; c <= 130; ++c) {
         h.div.seed_next();
@@ -641,12 +644,12 @@ TEST_CASE("WritebackArbiter: a fixed writeback drains alongside a NON-due divide
     scoreboard.set_pending(0, 5);   // DIV dest
     scoreboard.commit();
 
-    // Buffer a K = 24 divide (not yet due — deadline far away). The K + 1
+    // Buffer a K = 24 divide (not yet due — deadline far away). The K + 2
     // compute cycles plus the single-cycle PUSH completion stage put it in
-    // the slot after K + 2 = 26 evaluate/commit pairs.
+    // the slot after K + 3 = 27 evaluate/commit pairs.
     div.accept(make_div(0u, /*rd=*/5), 0);
     div.commit();
-    for (uint32_t k = 0; k < kK1 + 2; ++k) {
+    for (uint32_t k = 0; k < kK1 + 3; ++k) {
         div.seed_next();
         div.evaluate();
         div.commit();
@@ -704,7 +707,7 @@ TEST_CASE("DivideUnit: opportunistic-vs-reserved counters fire on exactly their 
     //
     // FAILS if both paths incremented the same counter (classification broken),
     // or if a 0-cycle divide collapsed the two cases.
-    const uint32_t kDueCycle = kDivideWorstCompute + 2;  // 274 in this harness
+    const uint32_t kDueCycle = kDivideWorstCompute + 3;  // 275 in this harness
     {
         DivArb h;  // idle port -> opportunistic
         h.mark_pending(0, 5);
@@ -716,7 +719,7 @@ TEST_CASE("DivideUnit: opportunistic-vs-reserved counters fire on exactly their 
             if (wb.has_value() && wb->source_unit == ExecUnit::DIVIDE) drain = c;
         }
         REQUIRE(drain > 0);
-        REQUIRE(drain == static_cast<int>(kK4) + 3);  // first cycle the slot is visible (51)
+        REQUIRE(drain == static_cast<int>(kK4) + 4);  // first cycle the slot is visible (52)
         REQUIRE(drain < static_cast<int>(kDueCycle)); // well BEFORE the reserved due cycle
         REQUIRE(h.stats.divide_opportunistic_drain_count == 1);
         REQUIRE(h.stats.divide_reserved_drain_count == 0);

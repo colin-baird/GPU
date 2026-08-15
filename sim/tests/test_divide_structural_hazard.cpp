@@ -212,12 +212,13 @@ TEST_CASE("WarpScheduler: a divide with a BUFFERED result still blocks issue",
     // stays there (no arbiter wired).
     div.accept(make_div_input(/*rd=*/5, /*dvd=*/0, /*dvr=*/7), 0);
     div.commit();
-    // The K = 24 group-schedule cycles, then the finished value traverses the
-    // single-cycle PUSH completion stage (spec §4.6) before the slot load is
-    // staged: 24 + 2 = 26 evaluate/commit pairs put the result in the slot.
-    // The iterative compute state drains across the first 25, but the unit
-    // must remain busy throughout — that is the point of the assertions below.
-    for (uint32_t k = 0; k < kDivideLaneGroups * 3 + 2; ++k) {
+    // The face/SELECT cycles and the K = 24 group-schedule cycles, then the
+    // finished value traverses the single-cycle PUSH completion stage (spec
+    // §4.6) before the slot load is staged: 24 + 3 = 27 evaluate/commit
+    // pairs put the result in the slot. The iterative compute state drains
+    // across the first 26, but the unit must remain busy throughout — that
+    // is the point of the assertions below.
+    for (uint32_t k = 0; k < kDivideLaneGroups * 3 + 3; ++k) {
         div.seed_next();
         div.evaluate();
         div.commit();

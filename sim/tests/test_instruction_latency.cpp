@@ -149,9 +149,10 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
     // measured writeback latency data-dependent (the early-out drains its
     // completion slot opportunistically), so the latency+transit identity used
     // for the fixed units does NOT apply to it. The divide still RESERVES a
-    // worst-case bitmap slot at issue + (kDivideWorstCompute + 4) — the
-    // worst-case K+1 compute occupancy of the 8-group narrow schedule plus
-    // the PUSH completion stage on the reserved-slot schedule, exercised in
+    // worst-case bitmap slot at issue + (kDivideWorstCompute + 5) — the
+    // worst-case K+2 compute occupancy of the 8-group narrow schedule (the
+    // face and operand-SELECT cycles included) plus the PUSH completion
+    // stage on the reserved-slot schedule, exercised in
     // the divide-specific block below —
     // but a data-dependent op cannot be pinned to a single fixed offset here.
     // Its latency is exercised separately below.
@@ -191,31 +192,32 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
     }
 
     // DIVIDE reserves a WORST-CASE writeback slot at issue +
-    // (kDivideWorstCompute + 4) so it never preempts a fixed unit; the
+    // (kDivideWorstCompute + 5) so it never preempts a fixed unit; the
     // early-finished result drains OPPORTUNISTICALLY from the completion slot
     // into an idle writeback cycle. In this single-warp/idle-port probe the
     // opportunistic drain lands at the earliest cycle the slot is occupied.
-    // That is K + 2, not K: the compute occupancy is the accept/face cycle
-    // plus the K group-schedule cycles (per-group INIT + iterations + FIXUP,
-    // summed over the 8 lane-groups — all active here, every lane sharing the
-    // dividend), and the finished rank then traverses the single-cycle PUSH
-    // completion stage (spec §4.6) before the slot load is staged, so the
-    // MEASURED latency is K + 2. Under the divisor-independent formula (spec
+    // That is K + 3, not K: the compute occupancy is the accept/face cycle,
+    // the operand SELECT cycle, and the K group-schedule cycles (per-group
+    // INIT + iterations + FIXUP, summed over the 8 lane-groups — all active
+    // here, every lane sharing the dividend), and the finished rank then
+    // traverses the single-cycle PUSH completion stage (spec §4.6) before
+    // the slot load is staged, so the
+    // MEASURED latency is K + 3. Under the divisor-independent formula (spec
     // §4.6) the per-group count is msb(|dividend|)+1, so K depends ONLY on
     // the dividend — the default 0/0 program would be a K = 24 divide. We set
     // the dividend EXPLICITLY and pin two deterministic points. The
     // reserved-slot offset is the largest fixed offset
-    // (= kDivideWorstCompute + 4, the worst-case K+1 occupancy plus the PUSH
+    // (= kDivideWorstCompute + 5, the worst-case K+2 occupancy plus the PUSH
     // stage on the reserved-slot schedule):
     REQUIRE(compute_issue_to_writeback_offset(
                 ExecUnit::DIVIDE, defaults.multiply_pipeline_stages,
                 defaults.num_multiply_lanes) ==
-            kDivideWorstCompute + 4);
+            kDivideWorstCompute + 5);
 
     // (a) Mid-value dividend pins the actual formula (not just the clamp
     //     ceiling): ADDI x1, x0, 100 -> dividend 100, msb(100)=6 -> 7
-    //     iterations per group, K = 8*(7+2) = 72, and the face + PUSH cycles
-    //     make the measured latency 74. The divisor (x2 = 0, default) is
+    //     iterations per group, K = 8*(7+2) = 72, and the face, SELECT and
+    //     PUSH cycles make the measured latency 75. The divisor (x2 = 0, default) is
     //     irrelevant. This case would fail if latency depended on the divisor
     //     instead of the dividend's msb, and fails under a 0-cycle stub.
     {
@@ -227,8 +229,8 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
         const uint64_t div_latency =
             div_obs.commit_cycle - div_obs.entry.issue_cycle;
         // msb(100)=6 -> 7 iterations per group -> K = 8*(7+2) = 72, + the
-        // face cycle + the PUSH stage.
-        REQUIRE(div_latency == kDivideLaneGroups * (7 + 2) + 2);
+        // face and SELECT cycles + the PUSH stage.
+        REQUIRE(div_latency == kDivideLaneGroups * (7 + 2) + 3);
         REQUIRE(div_latency != 0 + kFrontPipelineTransit);  // off the fixed schedule
     }
 
@@ -238,9 +240,9 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
     //     K = kDivideWorstCompute = 272. Divisor x2 = 0 ignored (no special
     //     case). At the ceiling the opportunistic drain and the reserved slot
     //     coincide in the unit's own timeline: K = worst leaves no slack,
-    //     which is why this endpoint measures kDivideWorstCompute + 2 while
+    //     which is why this endpoint measures kDivideWorstCompute + 3 while
     //     the reserved-slot offset above (issue-relative, two front-pipeline
-    //     edges earlier) is kDivideWorstCompute + 4.
+    //     edges earlier) is kDivideWorstCompute + 5.
     {
         const WbObservation div_obs = run_and_capture(
             {encode_lui(1, 0x80000u), encode_div(5, 1, 2), encode_ecall()},
@@ -250,8 +252,8 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
         const uint64_t div_latency =
             div_obs.commit_cycle - div_obs.entry.issue_cycle;
         // msb(0x80000000)=31 -> 32 iters per group -> K = 272, + the face
-        // cycle + the PUSH stage.
-        REQUIRE(div_latency == kDivideWorstCompute + 2);
+        // and SELECT cycles + the PUSH stage.
+        REQUIRE(div_latency == kDivideWorstCompute + 3);
         REQUIRE(div_latency != 0 + kFrontPipelineTransit);  // off the fixed schedule
     }
 }
@@ -797,13 +799,13 @@ TEST_CASE("Writeback stall: iterative-unit countdown is frozen, not advanced",
             });
 
         // Retires exactly two cycles later than the un-stalled latency. With
-        // no freeze the K = 272 group-schedule cycles plus the face cycle
-        // plus the single-cycle PUSH completion stage put the result in the
-        // completion slot at kDivideWorstCompute + 2, where the idle port
-        // drains it; the two frozen cycles push that to
-        // kDivideWorstCompute + 4.
+        // no freeze the K = 272 group-schedule cycles plus the face and
+        // SELECT cycles plus the single-cycle PUSH completion stage put the
+        // result in the completion slot at kDivideWorstCompute + 3, where
+        // the idle port drains it; the two frozen cycles push that to
+        // kDivideWorstCompute + 5.
         CHECK(out.preempted == 2u);
-        CHECK(out.retire_latency == kDivideWorstCompute + 4);
+        CHECK(out.retire_latency == kDivideWorstCompute + 5);
         // The countdown does not move across the two frozen cycles, then
         // resumes (decrements by one) on the first cycle after the freeze.
         CHECK(cyc_remaining[5] == cyc_remaining[4]);

@@ -7,7 +7,7 @@
     # divide unit when the subsequent EBREAK reaches decode and triggers the
     # panic controller. DIV is variable-latency (§4.6, per-group radix-2
     # early-out on the narrow datapath): for 1000000 / 3 every lane-group runs
-    # 20 iterations, an occupancy of 8*(20+2)+1 = 177 cycles, not the fixed
+    # 20 iterations, an occupancy of 8*(20+2)+2 = 178 cycles, not the fixed
     # worst case. The panic controller's drain step (§4.8.1 step 5) must wait
     # for the DIV to retire before the SM marks all warps inactive. The drain
     # is bounded at MAX_DRAIN_CYCLES (sized above the worst-case divide).

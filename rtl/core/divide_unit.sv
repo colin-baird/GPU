@@ -9,23 +9,28 @@
 // sequencer plus the drain registers. Sim mirror: timing/divide_unit.cpp
 // (DivideUnit).
 //
-// STRUCTURE — FACE, then per active group {INIT, ITERATE×k_g, FIXUP}, then
-// PUSH, then the DRAIN wait.
-//   FACE — captures the raw operand ranks (rs1 = dividends, rs2 = divisors —
-//     no arithmetic: the narrow datapath does its own sign/magnitude work
-//     per group), the op sideband, the per-group active vector (a group is
-//     active iff it has at least one ACTIVE lane; a warp with none
-//     degenerates to group 0 alone, the sim's K = 3 floor), and the first
-//     active group's index. The reserved-slot down-counter loads here.
-//   INIT — one cycle per group: the group's 4 lanes — PRE-SELECTED into
-//     per-slot registers a cycle earlier (at the face for the first group,
-//     at the previous group's FIXUP edge otherwise), so the 8:1 rank select
-//     sits OFF the INIT cone entirely — are converted to sign/magnitude
-//     form (DIV/REM negate per the RV32M rules; DIVU/REMU pass through),
-//     and each lane's one-hot BIT CURSOR loads at its dividend's msb (empty
-//     for a zero dividend or an INACTIVE lane — §2.6: a stale lane must not
-//     lengthen the group), with the first iteration bit pre-selected
-//     (abit_q). The per-slot fixup flags (quotient/remainder signs,
+// STRUCTURE — FACE, SELECT, then per active group {INIT, ITERATE×k_g,
+// FIXUP}, then PUSH, then the DRAIN wait.
+//   FACE — pure capture: the raw operand ranks (rs1 = dividends, rs2 =
+//     divisors — no arithmetic), the op sideband, and the group
+//     bookkeeping — the per-group active vector (a group is active iff it
+//     has at least one ACTIVE lane; a warp with none degenerates to group 0
+//     alone, the sim's K = 3 floor) reduced to the first group's ONE-HOT,
+//     landing in 8 flops. The reserved-slot down-counter loads here. No
+//     cone in this cycle reaches wider than those flops.
+//   SELECT — one dedicated cycle: the first group's 4 lanes are steered out
+//     of the REGISTERED ranks by the REGISTERED one-hot into the per-slot
+//     sel_* registers (operands, active bits, sign flags) — a single-source
+//     AND-OR with both ends in flops. Later groups reuse the same plane at
+//     their predecessor's FIXUP edge, so only the first group needs the
+//     dedicated cycle.
+//   INIT — one cycle per group: the group's pre-selected lanes are
+//     converted to sign/magnitude form (DIV/REM negate per the RV32M rules;
+//     DIVU/REMU pass through), and each lane's one-hot BIT CURSOR loads at
+//     its dividend's msb (empty for a zero dividend or an INACTIVE lane —
+//     §2.6: a stale lane must not lengthen the group), with the first
+//     iteration bit pre-selected (abit_q — just dividend != 0, the msb by
+//     definition). The per-slot fixup flags (quotient/remainder signs,
 //     divide-by-zero and its precomputed result) register here too.
 //   ITERATE — each subsequent non-stalled cycle every unfinished lane
 //     performs one restoring step at its own cursor position (trial
@@ -57,22 +62,23 @@
 //
 // SCHEDULE (§4.6/§4.7). Issue at N -> the dispatch face stands during N+2
 // (opcol's dp_* rank plus gprf_file's read-data registers) = the FACE cycle
-// -> the group schedule spans N+3 .. N+2+K, where K = sum over active
-// groups of (k_g + 2) -> PUSH during N+3+K with dv_valid_q presenting from
-// N+4+K. The reserved writeback slot is N + 276
-// (kIssueToWritebackOffset[DIVIDE] = DIV_WC_COMPUTE + 4): for the worst
+// -> the SELECT cycle during N+3 -> the group schedule spans N+4 .. N+3+K,
+// where K = sum over active groups of (k_g + 2) -> PUSH during N+4+K with
+// dv_valid_q presenting from N+5+K. The reserved writeback slot is N + 277
+// (kIssueToWritebackOffset[DIVIDE] = DIV_WC_COMPUTE + 5): for the worst
 // case K = DIV_WC_COMPUTE = 272 the result presents at exactly its reserved
 // slot, already due; for every smaller K it waits in the drain registers —
-// due at N+276, drained opportunistically earlier whenever the arbiter's
+// due at N+277, drained opportunistically earlier whenever the arbiter's
 // port is idle (§4.7 tier 4).
 //
 // DIVERGENCE LEDGER (the standing small-divergence policy): EMPTY — the
-// narrow no-overlap schedule above IS the §4.6 architecture; sim, spec
-// §4.3/§4.6/§4.7 and this unit all carry it.
+// narrow no-overlap schedule above, the SELECT stage included
+// (USER-AUTHORIZED), IS the §4.6 architecture; sim, spec §4.3/§4.6/§4.7
+// and this unit all carry it.
 //
 // THE RESERVED-SLOT COUNTER AND dv_due_q (§4.6). One divide is in flight at
 // a time, so the deadline is a single down-counter: dlc_q loads
-// DIV_WC_COMPUTE + 2 (= 274, the face -> reserved-slot distance) at the
+// DIV_WC_COMPUTE + 3 (= 275, the face -> reserved-slot distance) at the
 // face and decrements once per non-stalled cycle, saturating at zero.
 // dv_due_q is a true register: each non-stalled edge captures "the result
 // standing next cycle has reached its reserved slot" (the counter at-or-
@@ -82,7 +88,7 @@
 // the front end is frozen).
 //
 // BUSY (§4.3). busy_q is FULL occupancy — the face through the drain (an
-// x0 op: through its last FIXUP cycle, the compute occupancy K + 1) — and
+// x0 op: through its last FIXUP cycle, the compute occupancy K + 2) — and
 // is one of the two surviving scheduler->unit backward reads (the sim's
 // DivideUnit::current_busy(), REGISTERED). The scheduler's §4.3 travel
 // window covers the cycles before busy_q is observable. Accept while busy
@@ -154,9 +160,9 @@ module divide_unit (
     localparam int unsigned DLC_W     = dispatch_pkg::DIV_DLC_W;      // 9
 
     // The face -> reserved-slot distance the down-counter loads:
-    // (issue + 276) - (issue + 2) = DIV_WC_COMPUTE + 2.
+    // (issue + 277) - (issue + 2) = DIV_WC_COMPUTE + 3.
     localparam logic [DLC_W-1:0] DLC_LOAD =
-        DLC_W'(dispatch_pkg::DIV_WC_COMPUTE + 2);
+        DLC_W'(dispatch_pkg::DIV_WC_COMPUTE + 3);
 
     // =========================================================================
     // Face decode
@@ -252,6 +258,7 @@ module divide_unit (
     // the sel_* registers below. rem_act_q holds the groups still to run
     // (the current one already cleared).
     logic                 run_q;
+    logic                 sel_v_q;
     logic                 init_v_q;
     logic                 fix_v_q;
     logic [DGROUPS-1:0]   grp_oh_q;
@@ -277,11 +284,13 @@ module divide_unit (
     // A 4-lane reduce — declared here, driven lane-wise below.
     logic [DLANES-1:0] lane_done_nxt;
     logic grp_adv;
-    assign grp_adv = run_q && !init_v_q && !fix_v_q && (&lane_done_nxt);
+    assign grp_adv = run_q && !sel_v_q && !init_v_q && !fix_v_q
+                  && (&lane_done_nxt);
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             run_q     <= 1'b0;
+            sel_v_q   <= 1'b0;
             init_v_q  <= 1'b0;
             fix_v_q   <= 1'b0;
             grp_oh_q  <= '0;
@@ -289,10 +298,14 @@ module divide_unit (
         end else if (!wb_stall) begin
             if (take) begin
                 run_q     <= 1'b1;
-                init_v_q  <= 1'b1;
+                sel_v_q   <= 1'b1;          // -> the first group's SELECT
+                init_v_q  <= 1'b0;
                 fix_v_q   <= 1'b0;
                 grp_oh_q  <= face_oh;
                 rem_act_q <= face_eff_act & ~face_oh;
+            end else if (sel_v_q) begin
+                sel_v_q  <= 1'b0;
+                init_v_q <= 1'b1;           // -> the first group's INIT
             end else if (init_v_q) begin
                 init_v_q <= 1'b0;           // -> the group's iterate cycles
             end else if (grp_adv) begin
@@ -314,12 +327,13 @@ module divide_unit (
     // The pre-selected group operands (the INIT cone's launch registers)
     // =========================================================================
 
-    // The next group's 4 lanes are selected out of the operand ranks a cycle
-    // BEFORE that group's INIT — at the face (first group, off the dispatch
-    // inputs) or at a FIXUP edge (off the captured ranks) — so INIT's
+    // The next group's 4 lanes are selected out of the CAPTURED operand
+    // ranks a cycle BEFORE that group's INIT — during the dedicated SELECT
+    // cycle for the first group, at a FIXUP edge otherwise — so INIT's
     // sign/magnitude + msb cone launches from these per-slot registers, not
-    // from a 2,048-bit rank select. The select is ONE-HOT AND-OR steered
-    // (no priority-encode-to-binary-index chain), and the per-slot operand
+    // from a 2,048-bit rank select. Both the source (the ranks) and the
+    // steer (grp_oh_q during SELECT, next_oh — off the registered
+    // rem_act_q — at a FIXUP edge) are REGISTERED, and the per-slot operand
     // SIGN flags register here too, so INIT's negate selects launch from
     // dedicated flops rather than the shared signed-mode flag. no-reset:
     // consumed only during init_v_q (reset), always loaded the cycle before.
@@ -329,19 +343,12 @@ module divide_unit (
     logic [DLANES-1:0]             sel_s1n_q;
     logic [DLANES-1:0]             sel_s2n_q;
 
-    // The steer plane: `take` is absorbed into per-source one-hot terms —
-    // the face arm steers the dispatch inputs, the FIXUP arm the captured
-    // ranks — so no 2,048-bit 2:1 source mux ever stands under the select.
-    logic [DGROUPS-1:0] face_term;
-    logic [DGROUPS-1:0] rank_term;
+    logic [DGROUPS-1:0] steer_oh;
     logic               sel_load;
-    logic               sel_signed;
-    assign face_term  = {DGROUPS{take}} & face_oh;
-    assign rank_term  = {DGROUPS{!take}} & next_oh;
-    assign sel_load   = take || (fix_v_q && !last_group);
-    assign sel_signed = take ? face_signed : cap_signed_q;
+    assign steer_oh = sel_v_q ? grp_oh_q : next_oh;
+    assign sel_load = sel_v_q || (fix_v_q && !last_group);
 
-    // One-hot AND-OR select of the group's slice, both sources in one plane.
+    // One-hot AND-OR select of the group's slice from the captured ranks.
     logic [DLANES-1:0][WORD_W-1:0] sel_pick1;
     logic [DLANES-1:0][WORD_W-1:0] sel_pick2;
     logic [DLANES-1:0]             sel_pick_act;
@@ -351,15 +358,7 @@ module divide_unit (
         sel_pick_act = '0;
         for (int g = 0; g < int'(DGROUPS); g++) begin
             for (int j = 0; j < int'(DLANES); j++) begin
-                if (face_term[g]) begin
-                    sel_pick1[j] |=
-                        dp_rs1_q[(g*int'(DLANES)+j)*int'(WORD_W) +: WORD_W];
-                    sel_pick2[j] |=
-                        dp_rs2_q[(g*int'(DLANES)+j)*int'(WORD_W) +: WORD_W];
-                    sel_pick_act[j] |=
-                        dp_bundle_q.active_mask[g*int'(DLANES)+j];
-                end
-                if (rank_term[g]) begin
+                if (steer_oh[g]) begin
                     sel_pick1[j] |=
                         rs1_q[(g*int'(DLANES)+j)*int'(WORD_W) +: WORD_W];
                     sel_pick2[j] |=
@@ -376,8 +375,8 @@ module divide_unit (
                 sel_s1_q[j]  <= sel_pick1[j];
                 sel_s2_q[j]  <= sel_pick2[j];
                 sel_act_q[j] <= sel_pick_act[j];
-                sel_s1n_q[j] <= sel_signed && sel_pick1[j][WORD_W-1];
-                sel_s2n_q[j] <= sel_signed && sel_pick2[j][WORD_W-1];
+                sel_s1n_q[j] <= cap_signed_q && sel_pick1[j][WORD_W-1];
+                sel_s2n_q[j] <= cap_signed_q && sel_pick2[j][WORD_W-1];
             end
         end
     end

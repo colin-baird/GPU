@@ -3,7 +3,7 @@
 // These bind the timing claims that the pre-rework TLookupUnit tests in
 // test_timing_components.cpp do NOT already cover:
 //   - lane-count scaling of the per-warp occupancy and writeback offset,
-//   - the writeback-bitmap length invariant (DIV's 276 dominates -> 277),
+//   - the writeback-bitmap length invariant (DIV's 277 dominates -> 278),
 //   - the per-function instruction-stat mapping (TLOOKUP -> [0], SFU -> [fid]),
 //   - stat accounting gated at commit() (once per accept / per busy cycle).
 //
@@ -91,16 +91,17 @@ TEST_CASE("SfuUnit: issue->writeback offset scales with lane count", "[timing][s
 
 // ---------------------------------------------------------------------------
 // Writeback-bitmap length invariant (spec §4.6/§4.7: DIV reserves at issue +
-// (kDivideWorstCompute + 4) = 276 — the two issue-path edges to the face, the
-// worst-case K+1 compute occupancy of the 8-group narrow schedule, the PUSH
-// completion stage, and the edge to the arbiter — so 276+1 dominates and the
-// circular bitmap length is 277 even though the SFU offset grew to 23). A
+// (kDivideWorstCompute + 5) = 277 — the two issue-path edges to the face, the
+// worst-case K+2 compute occupancy of the 8-group narrow schedule (SELECT
+// cycle included), the PUSH completion stage, and the edge to the arbiter —
+// so 277+1 dominates and the
+// circular bitmap length is 278 even though the SFU offset grew to 23). A
 // regression that let the SFU offset set the length would change this.
 // ---------------------------------------------------------------------------
 TEST_CASE("SfuUnit: writeback bitmap length is DIV-dominated", "[timing][sfu]") {
     REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes, 2) ==
-            kDivideWorstCompute + 5);
-    REQUIRE(kWritebackBitmapLen == kDivideWorstCompute + 5);
+            kDivideWorstCompute + 6);
+    REQUIRE(kWritebackBitmapLen == kDivideWorstCompute + 6);
     // SFU's reservation is strictly below the DIV reservation, so it cannot set
     // the length.
     REQUIRE(compute_issue_to_writeback_offset(

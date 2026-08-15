@@ -14,7 +14,7 @@ class WritebackArbiter;
 // per-group compute, the finished result rank traverses the single PUSH
 // completion stage into this slot, and it is written back no later than its
 // RESERVED slot at issue + kIssueToWritebackOffset[DIVIDE]
-// (= kDivideWorstCompute + 4), draining opportunistically into any earlier
+// (= kDivideWorstCompute + 5), draining opportunistically into any earlier
 // idle writeback cycle. `deadline` is the absolute logical-clock value (see
 // logical_cycle_) at-or-after which the buffered result is "due" — it MUST
 // drain on that cycle so it lands no later than its reserved slot. The unit
@@ -112,26 +112,26 @@ private:
     // deadline. Derivation (1-warp, no-stall trace, issue @L, per-warp
     // compute count K):
     //   L   : scheduler issues          L+1 : opcoll pulls
-    //   L+2 : accept()/face (logical index n) — sets cycles_remaining=K+1,
-    //         same-cycle decrements to K
-    //   L+K+2 : compute occupancy ends (per-group INIT + iterations + FIXUP,
-    //         summed over active groups, plus the face cycle); the PUSH
-    //         stage is loaded
-    //   L+K+3 : result lands in the completion slot (committed)
-    //   L + kDivideWorstCompute + 4 = L + kIssueToWritebackOffset[DIVIDE] :
+    //   L+2 : accept()/face (logical index n) — sets cycles_remaining=K+2,
+    //         same-cycle decrements to K+1
+    //   L+K+3 : compute occupancy ends (the face cycle, the operand SELECT
+    //         cycle, then per-group INIT + iterations + FIXUP summed over
+    //         active groups); the PUSH stage is loaded
+    //   L+K+4 : result lands in the completion slot (committed)
+    //   L + kDivideWorstCompute + 5 = L + kIssueToWritebackOffset[DIVIDE] :
     //         reserved writeback slot (the cycle the arbiter consumes).
     // The arbiter reads current_writeback_due() at cycle D using
     // logical_cycle_.current() = n(D-1). For the worst case
-    // (K = kDivideWorstCompute) the result lands at L+K+3 with logical index
-    // n + K + 1 and must be due immediately, draining at L+K+4. So
-    // deadline = (logical index at accept) + (kDivideWorstCompute + 1). This
+    // (K = kDivideWorstCompute) the result lands at L+K+4 with logical index
+    // n + K + 2 and must be due immediately, draining at L+K+5. So
+    // deadline = (logical index at accept) + (kDivideWorstCompute + 2). This
     // is INDEPENDENT of K (the result always finishes at-or-before the
     // deadline). Cross-check with the relative form: at load (logical index
-    // n+K+1) the slack is (n + kDivideWorstCompute + 1) - (n + K + 1) =
+    // n+K+2) the slack is (n + kDivideWorstCompute + 2) - (n + K + 2) =
     // kDivideWorstCompute - K. K = worst -> 0 (due at load, drains exactly
     // at the reserved slot); small K -> a wide opportunistic window. Both
     // endpoints check out.
-    static constexpr uint32_t kDeadlineOffset = kDivideWorstCompute + 1;
+    static constexpr uint32_t kDeadlineOffset = kDivideWorstCompute + 2;
 
     // Per-warp compute count K for one warp on the narrow datapath. Reads
     // the raw per-lane operands captured by the functional model on the DIV

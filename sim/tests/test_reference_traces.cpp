@@ -387,13 +387,13 @@ TEST_CASE("RefTrace A3: RAW DIV->ALU stalls dependent by 277 issue cycles", "[re
     // EXPLICIT: signed DIV of INT_MIN / 1 -> 32 iterations in every one of
     // the 8 lane-groups (all lanes share the dividend), so
     // K = 8 * (32 + 2) = kDivideWorstCompute = 272. Compute occupies the face
-    // cycle plus the K group-schedule cycles, and the finished rank then
-    // traverses the PUSH completion stage, so the slot load is committed at
-    // L+275. For the WORST-CASE divide there is no opportunistic window — the
-    // result is DUE at its reserved slot L+276 the moment it appears, so it
-    // drains at L+276 exactly.
-    // Scoreboard clears @L+276, visible @L+277, dependent issues @L+277:
-    // spacing = kDivideWorstCompute + 5 = 277.
+    // and SELECT cycles plus the K group-schedule cycles, and the finished
+    // rank then traverses the PUSH completion stage, so the slot load is
+    // committed at L+276. For the WORST-CASE divide there is no opportunistic
+    // window — the result is DUE at its reserved slot L+277 the moment it
+    // appears, so it drains at L+277 exactly.
+    // Scoreboard clears @L+277, visible @L+278, dependent issues @L+278:
+    // spacing = kDivideWorstCompute + 6 = 278.
     r.config.kernel_args[0] = 0x80000000u;  // x1 = INT_MIN
     r.config.kernel_args[1] = 1;            // x2 = 1
     r.run({DIV(5, 1, 2), ADD(6, 5, 3), ECALL()});
@@ -402,7 +402,7 @@ TEST_CASE("RefTrace A3: RAW DIV->ALU stalls dependent by 277 issue cycles", "[re
     REQUIRE(p);
     REQUIRE(d);
     CAPTURE(p->issue_cycle, d->issue_cycle);
-    CHECK(d->issue_cycle - p->issue_cycle == kDivideWorstCompute + 5);
+    CHECK(d->issue_cycle - p->issue_cycle == kDivideWorstCompute + 6);
 }
 
 TEST_CASE("RefTrace A4: WAW asymmetric latency holds second writer + no reorder", "[reftrace][scoreboard]") {
@@ -422,13 +422,13 @@ TEST_CASE("RefTrace A4: WAW asymmetric latency holds second writer + no reorder"
     // DECOUPLED-WRITEBACK NARROW DIVIDE (spec §4.6/§4.7). DIV x5 = 10/2:
     // signed DIV uses the dividend magnitude. |10| = 0b1010 -> msb 3; 4
     // iterations per lane-group (divisor ignored), so K = 8 * (4 + 2) = 48.
-    // The face cycle, the group schedule, and the PUSH completion stage
-    // commit the slot load at L+51 and, with a SINGLE warp and an
+    // The face and SELECT cycles, the group schedule, and the PUSH completion
+    // stage commit the slot load at L+52 and, with a SINGLE warp and an
     // otherwise-idle writeback port (the dependent ADD is WAW-stalled), the
-    // result drains OPPORTUNISTICALLY at L+52 — the earliest the slot is
-    // occupied, well before the reserved slot L+276. This preserves the
-    // early-exit latency, so the WAW dependent-issue spacing is K + 5 = 53.
-    CHECK(addw->issue_cycle - divw->issue_cycle == 53);    // WAW held to the clear
+    // result drains OPPORTUNISTICALLY at L+53 — the earliest the slot is
+    // occupied, well before the reserved slot L+277. This preserves the
+    // early-exit latency, so the WAW dependent-issue spacing is K + 6 = 54.
+    CHECK(addw->issue_cycle - divw->issue_cycle == 54);    // WAW held to the clear
     CHECK(divw->commit_cycle < addw->commit_cycle);        // program order preserved
     CHECK(r.reg(0, 0, 5) == 10);                           // final value = ADD (last writer)
 }

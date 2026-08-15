@@ -85,9 +85,10 @@ void DivideUnit::accept(const DispatchInput& input, uint64_t cycle) {
            "divide accepted while occupied — the scheduler's full-occupancy "
            "busy gate must make this impossible");
     busy_.set_next(true);
-    // Variable latency: the +1 on the per-warp group-schedule count K is the
-    // accept/face cycle itself (compute occupancy K + 1 — spec §4.6).
-    cycles_remaining_.set_next(compute_cycles(input) + 1);
+    // Variable latency: the +2 on the per-warp group-schedule count K is the
+    // accept/face cycle itself plus the operand SELECT cycle (compute
+    // occupancy K + 2 — spec §4.6).
+    cycles_remaining_.set_next(compute_cycles(input) + 2);
     WritebackEntry& pr = pending_result_.next_mut();
     // A DIV/REM to x0 (rd==0) reserves no writeback slot at issue. Marking the
     // result invalid here makes evaluate()'s completion path skip the
@@ -104,7 +105,7 @@ void DivideUnit::accept(const DispatchInput& input, uint64_t cycle) {
     pr.issue_cycle = cycle;
     // Compute the reserved-slot deadline NOW (at accept), so it is independent
     // of the compute count K: the reserved writeback slot is fixed by the
-    // issue cycle alone (issue + kDivideWorstCompute + 4). logical_cycle_.next()
+    // issue cycle alone (issue + kDivideWorstCompute + 5). logical_cycle_.next()
     // is this logical cycle's index (production calls accept() inside
     // evaluate() after the top-of-evaluate increment; unit tests calling
     // accept() directly read the seeded value, which is equally consistent).

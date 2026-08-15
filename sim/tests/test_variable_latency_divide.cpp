@@ -17,9 +17,10 @@
 // cycles, k_g = clamp(max over the group's active lanes of msb(|dividend|)+1,
 // 1, 32); inactive groups are skipped. The per-warp compute count is
 // K = sum over active groups of (k_g + 2); a UNIFORM fully-active warp with
-// per-lane count k gives K = 8 * (k + 2). Compute occupancy is K + 1 (the
-// accept/face cycle), and the finished result traverses the single-cycle PUSH
-// completion stage into the unit's one completion slot.
+// per-lane count k gives K = 8 * (k + 2). Compute occupancy is K + 2 (the
+// accept/face cycle and the operand SELECT cycle), and the finished result
+// traverses the single-cycle PUSH completion stage into the unit's one
+// completion slot.
 
 #include "catch.hpp"
 
@@ -84,11 +85,12 @@ constexpr uint32_t uniform_warp_cycles(uint32_t k) {
 // harness pattern in test_timing_components.cpp (accept, then evaluate/commit
 // pairs with no interposed seed_next()).
 //
-// `expected` is K + 2, NOT K. The compute occupancy is K + 1 (the accept/face
-// cycle plus the per-group INIT/iteration/FIXUP schedule); when the compute
-// slot frees, the finished result traverses the single-cycle PUSH completion
-// stage (spec §4.6) before the completion-slot load is staged. So every
-// caller below passes its hand-derived compute count K plus 2 (face + push).
+// `expected` is K + 3, NOT K. The compute occupancy is K + 2 (the accept/face
+// cycle and the operand SELECT cycle plus the per-group INIT/iteration/FIXUP
+// schedule); when the compute slot frees, the finished result traverses the
+// single-cycle PUSH completion stage (spec §4.6) before the completion-slot
+// load is staged. So every caller below passes its hand-derived compute
+// count K plus 3 (face + select + push).
 uint32_t latency_to_result(DivideUnit& div, const DispatchInput& in,
                            uint32_t expected) {
     div.accept(in, /*cycle=*/0);
@@ -111,9 +113,10 @@ uint32_t latency_to_result(DivideUnit& div, const DispatchInput& in,
 
 // Compute the per-warp COMPUTE OCCUPANCY the way the unit does: accept then
 // commit so cycles_remaining_.current() reflects the staged value. The
-// occupancy is the §4.6 group-schedule count K plus the accept/face cycle
-// (occupancy = K + 1), so every expectation below is one more than its
-// hand-derived K. Returns a fresh value each call on a fresh unit.
+// occupancy is the §4.6 group-schedule count K plus the accept/face and
+// operand-SELECT cycles (occupancy = K + 2), so every expectation below is
+// two more than its hand-derived K. Returns a fresh value each call on a
+// fresh unit.
 uint32_t occupancy_for(MulDivOp op, uint32_t dividend, uint32_t divisor) {
     Stats stats;
     DivideUnit div(stats);
@@ -134,7 +137,7 @@ uint32_t occupancy_for(MulDivOp op, uint32_t dividend, uint32_t divisor) {
 //   Signed DIV/REM use the dividend MAGNITUDE; unsigned DIVU/REMU use the raw
 //   dividend. The divisor is NEVER inspected. Div-by-zero is NOT special-cased.
 //   The unit's compute occupancy is K plus the accept/face cycle, so
-//   occupancy_for() returns K + 1; a uniform fully-active warp has
+//   occupancy_for() returns K + 2; a uniform fully-active warp has
 //   K = 8 * (k + 2).
 // ---------------------------------------------------------------------------
 
@@ -146,18 +149,18 @@ TEST_CASE("DivideUnit: div-by-zero is NOT special-cased, takes dividend-driven c
     //   5 / 0   : msb(5) = msb(0b101) = 2 -> 2+1 = 3 iterations per group
     //             (NOT 32), so K = 8*(3+2) = 40 and the occupancy is 41.
     REQUIRE(occupancy_for(MulDivOp::DIVU, /*dvd=*/5, /*dvr=*/0) ==
-            uniform_warp_cycles(3) + 1);
+            uniform_warp_cycles(3) + 2);
     //   1000000 / 0 : msb(1000000) = 19 (2^19=524288 <= 1000000 < 2^20) -> 20
     //                 iterations per group -> K = 8*22 = 176 -> occupancy 177.
     REQUIRE(occupancy_for(MulDivOp::DIVU, /*dvd=*/1000000, /*dvr=*/0) ==
-            uniform_warp_cycles(20) + 1);
+            uniform_warp_cycles(20) + 2);
     Stats stats;
     DivideUnit div(stats);
     // 5/0 occupies compute for the face cycle plus K = 40 group-schedule
     // cycles, then the PUSH stage carries the result to the completion slot:
     // the result surfaces at 40 + 2 = 42.
     latency_to_result(div, make_div_input(MulDivOp::DIVU, 5, 0),
-                      uniform_warp_cycles(3) + 2);
+                      uniform_warp_cycles(3) + 3);
 }
 
 TEST_CASE("DivideUnit: dividend==0 takes exactly 1 iteration per group", "[divide][timing]") {
@@ -165,13 +168,13 @@ TEST_CASE("DivideUnit: dividend==0 takes exactly 1 iteration per group", "[divid
     // (msb_index(0)==0 path: 0+1 == 1). Divisor is irrelevant. K = 8*(1+2)
     // = 24; occupancy 25.
     REQUIRE(occupancy_for(MulDivOp::DIVU, /*dvd=*/0, /*dvr=*/7) ==
-            uniform_warp_cycles(1) + 1);
+            uniform_warp_cycles(1) + 2);
     Stats stats;
     DivideUnit div(stats);
     // Face + K = 24 compute cycles, then the single-cycle PUSH stage:
     // 24 + 2 = 26.
     latency_to_result(div, make_div_input(MulDivOp::DIVU, 0, 7),
-                      uniform_warp_cycles(1) + 2);
+                      uniform_warp_cycles(1) + 3);
 }
 
 TEST_CASE("DivideUnit: 3/7 takes 2 iterations per group (divisor magnitude is ignored)",
@@ -181,12 +184,12 @@ TEST_CASE("DivideUnit: 3/7 takes 2 iterations per group (divisor magnitude is ig
     // 1+1 = 2 per group. Whether |dividend| < |divisor| does not matter at
     // all. K = 8*(2+2) = 32; occupancy 33.
     REQUIRE(occupancy_for(MulDivOp::DIVU, /*dvd=*/3, /*dvr=*/7) ==
-            uniform_warp_cycles(2) + 1);
+            uniform_warp_cycles(2) + 2);
     Stats stats;
     DivideUnit div(stats);
     // Face + K = 32 compute cycles, then the PUSH stage: 32 + 2 = 34.
     latency_to_result(div, make_div_input(MulDivOp::DIVU, 3, 7),
-                      uniform_warp_cycles(2) + 2);
+                      uniform_warp_cycles(2) + 3);
 }
 
 TEST_CASE("DivideUnit: iteration count is divisor-INDEPENDENT (adversarial)",
@@ -201,13 +204,13 @@ TEST_CASE("DivideUnit: iteration count is divisor-INDEPENDENT (adversarial)",
     //   per group, so K = 8*(10+2) = 96 and the occupancy is 97.
     const uint32_t a = occupancy_for(MulDivOp::DIVU, /*dvd=*/1000, /*dvr=*/2);
     const uint32_t b = occupancy_for(MulDivOp::DIVU, /*dvd=*/1000, /*dvr=*/999);
-    REQUIRE(a == uniform_warp_cycles(10) + 1);
-    REQUIRE(b == uniform_warp_cycles(10) + 1);
+    REQUIRE(a == uniform_warp_cycles(10) + 2);
+    REQUIRE(b == uniform_warp_cycles(10) + 2);
     REQUIRE(a == b);  // explicit divisor-independence
     // A third divisor at the extreme (0) must STILL match — div-by-zero is no
     // longer special-cased, so it is also dividend-driven.
     REQUIRE(occupancy_for(MulDivOp::DIVU, /*dvd=*/1000, /*dvr=*/0) ==
-            uniform_warp_cycles(10) + 1);
+            uniform_warp_cycles(10) + 2);
 }
 
 TEST_CASE("DivideUnit: wide unsigned dividend forces the full worst case", "[divide][timing]") {
@@ -216,13 +219,13 @@ TEST_CASE("DivideUnit: wide unsigned dividend forces the full worst case", "[div
     // 32-significant-bit dividend. K = 8*(32+2) = 272 = kDivideWorstCompute;
     // occupancy 273.
     REQUIRE(occupancy_for(MulDivOp::DIVU, /*dvd=*/0x80000000u, /*dvr=*/1) ==
-            kDivideWorstCompute + 1);
+            kDivideWorstCompute + 2);
     Stats stats;
     DivideUnit div(stats);
     // Face + the worst-case K = 272 compute cycles, then the PUSH stage:
     // 272 + 2 = 274.
     latency_to_result(div, make_div_input(MulDivOp::DIVU, 0x80000000u, 1),
-                      kDivideWorstCompute + 2);
+                      kDivideWorstCompute + 3);
 }
 
 TEST_CASE("DivideUnit: signed 10/2 takes 4 iterations per group", "[divide][timing]") {
@@ -230,12 +233,12 @@ TEST_CASE("DivideUnit: signed 10/2 takes 4 iterations per group", "[divide][timi
     // -> 3+1 = 4 per group. (A divisor-dependent formula would give 3.)
     // Divisor 2 ignored. K = 8*(4+2) = 48; occupancy 49.
     REQUIRE(occupancy_for(MulDivOp::DIV, /*dvd=*/10, /*dvr=*/2) ==
-            uniform_warp_cycles(4) + 1);
+            uniform_warp_cycles(4) + 2);
     Stats stats;
     DivideUnit div(stats);
     // Face + K = 48 compute cycles, then the PUSH stage: 48 + 2 = 50.
     latency_to_result(div, make_div_input(MulDivOp::DIV, 10, 2),
-                      uniform_warp_cycles(4) + 2);
+                      uniform_warp_cycles(4) + 3);
 }
 
 TEST_CASE("DivideUnit: signed 100/3 takes 7 iterations per group", "[divide][timing]") {
@@ -243,12 +246,12 @@ TEST_CASE("DivideUnit: signed 100/3 takes 7 iterations per group", "[divide][tim
     // formula would give 6.) Divisor 3 ignored. K = 8*(7+2) = 72;
     // occupancy 73.
     REQUIRE(occupancy_for(MulDivOp::DIV, /*dvd=*/100, /*dvr=*/3) ==
-            uniform_warp_cycles(7) + 1);
+            uniform_warp_cycles(7) + 2);
     Stats stats;
     DivideUnit div(stats);
     // Face + K = 72 compute cycles, then the PUSH stage: 72 + 2 = 74.
     latency_to_result(div, make_div_input(MulDivOp::DIV, 100, 3),
-                      uniform_warp_cycles(7) + 2);
+                      uniform_warp_cycles(7) + 3);
 }
 
 TEST_CASE("DivideUnit: signed INT_MIN magnitude uses msb 31 (full worst case)", "[divide][timing]") {
@@ -258,10 +261,10 @@ TEST_CASE("DivideUnit: signed INT_MIN magnitude uses msb 31 (full worst case)", 
     // (= 272), i.e. an occupancy of 273.
     // INT_MIN / -1.
     REQUIRE(occupancy_for(MulDivOp::DIV, /*dvd=*/0x80000000u, /*dvr=*/0xFFFFFFFFu) ==
-            kDivideWorstCompute + 1);
+            kDivideWorstCompute + 2);
     // INT_MIN / 1.
     REQUIRE(occupancy_for(MulDivOp::DIV, /*dvd=*/0x80000000u, /*dvr=*/1) ==
-            kDivideWorstCompute + 1);
+            kDivideWorstCompute + 2);
 }
 
 TEST_CASE("DivideUnit: unsigned vs signed interpretation differs on a sign-bit dividend",
@@ -276,9 +279,9 @@ TEST_CASE("DivideUnit: unsigned vs signed interpretation differs on a sign-bit d
     // overhead, so the signed/unsigned gap is exactly the one iteration per
     // group the interpretation removes: 8 cycles.)
     REQUIRE(occupancy_for(MulDivOp::DIVU, /*dvd=*/0xC0000000u, /*dvr=*/123) ==
-            uniform_warp_cycles(32) + 1);
+            uniform_warp_cycles(32) + 2);
     REQUIRE(occupancy_for(MulDivOp::DIV, /*dvd=*/0xC0000000u, /*dvr=*/123) ==
-            uniform_warp_cycles(31) + 1);
+            uniform_warp_cycles(31) + 2);
 }
 
 TEST_CASE("DivideUnit: mixed-lane warp charges each lane-group its own maximum", "[divide][timing]") {
@@ -305,14 +308,14 @@ TEST_CASE("DivideUnit: mixed-lane warp charges each lane-group its own maximum",
         DivideUnit div(stats);
         div.accept(mixed(), 0);
         div.commit();  // latch cycles_remaining_
-        REQUIRE(div.current_cycles_remaining() == kMixedK + 1);
+        REQUIRE(div.current_cycles_remaining() == kMixedK + 2);
     }
     // Cross-check the result genuinely takes the full group schedule (plus
     // the face cycle) before it can even enter the PUSH completion stage: it
     // surfaces at K + 2 = 78.
     Stats stats;
     DivideUnit div(stats);
-    latency_to_result(div, mixed(), kMixedK + 2);
+    latency_to_result(div, mixed(), kMixedK + 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -346,7 +349,7 @@ TEST_CASE("DivideUnit: compute_cycles skips INACTIVE lanes -- a worst-"
         DivideUnit div(stats);
         div.accept(build(0x7FFFFFFFu), 0); // lanes 0..30 active, lane 31 inactive
         div.commit();
-        REQUIRE(div.current_cycles_remaining() == uniform_warp_cycles(2) + 1);
+        REQUIRE(div.current_cycles_remaining() == uniform_warp_cycles(2) + 2);
     }
 
     // Contrast: full mask includes lane 31 -> group 7 charges 32+2 = 34 while
@@ -358,7 +361,7 @@ TEST_CASE("DivideUnit: compute_cycles skips INACTIVE lanes -- a worst-"
         DivideUnit div(stats);
         div.accept(build(0xFFFFFFFFu), 0);
         div.commit();
-        REQUIRE(div.current_cycles_remaining() == 7 * (2 + 2) + (32 + 2) + 1);
+        REQUIRE(div.current_cycles_remaining() == 7 * (2 + 2) + (32 + 2) + 2);
     }
 
     // Cross-check the surfaced-result timing for the masked (short) case:
@@ -368,7 +371,7 @@ TEST_CASE("DivideUnit: compute_cycles skips INACTIVE lanes -- a worst-"
     // filter).
     Stats stats2;
     DivideUnit div2(stats2);
-    latency_to_result(div2, build(0x7FFFFFFFu), uniform_warp_cycles(2) + 2);
+    latency_to_result(div2, build(0x7FFFFFFFu), uniform_warp_cycles(2) + 3);
 }
 
 TEST_CASE("DivideUnit: fully-inactive lane-groups are SKIPPED at zero cost",
@@ -384,7 +387,7 @@ TEST_CASE("DivideUnit: fully-inactive lane-groups are SKIPPED at zero cost",
         DivideUnit div(stats);
         div.accept(in, 0);
         div.commit();
-        REQUIRE(div.current_cycles_remaining() == (2 + 2) + 1);
+        REQUIRE(div.current_cycles_remaining() == (2 + 2) + 2);
     }
     // A single active lane in a HIGH group costs that one group alone:
     // lane 28 active (group 7), dividend 3 -> K = 4, occupancy 5 — group
@@ -396,12 +399,12 @@ TEST_CASE("DivideUnit: fully-inactive lane-groups are SKIPPED at zero cost",
         DivideUnit div(stats);
         div.accept(high, 0);
         div.commit();
-        REQUIRE(div.current_cycles_remaining() == (2 + 2) + 1);
+        REQUIRE(div.current_cycles_remaining() == (2 + 2) + 2);
     }
     // Surfaced-result cross-check for the group-0-only case: K + 2 = 6.
     Stats stats2;
     DivideUnit div2(stats2);
-    latency_to_result(div2, in, (2 + 2) + 2);
+    latency_to_result(div2, in, (2 + 2) + 3);
 
     // The degenerate warp: NO active lane. The schedule floor is one idle
     // group, K = 3 (occupancy 4) — a formula that summed zero groups would
@@ -414,11 +417,11 @@ TEST_CASE("DivideUnit: fully-inactive lane-groups are SKIPPED at zero cost",
         DivideUnit div(stats);
         div.accept(none, 0);
         div.commit();
-        REQUIRE(div.current_cycles_remaining() == 3 + 1);
+        REQUIRE(div.current_cycles_remaining() == 3 + 2);
     }
     Stats stats3;
     DivideUnit div3(stats3);
-    latency_to_result(div3, none, 3 + 2);
+    latency_to_result(div3, none, 3 + 3);
 }
 
 TEST_CASE("DivideUnit: short divide does NOT report a result before its cycle", "[divide][timing]") {
@@ -434,7 +437,7 @@ TEST_CASE("DivideUnit: short divide does NOT report a result before its cycle", 
     auto in = make_div_input(MulDivOp::DIV, 100, 3);
     div.accept(in, 0);
     constexpr uint32_t kK = kDivideLaneGroups * (7 + 2);
-    for (uint32_t i = 0; i < kK + 1; ++i) {
+    for (uint32_t i = 0; i < kK + 2; ++i) {
         REQUIRE_FALSE(div.current_has_result());  // cycles 1..K+1: not ready
         div.evaluate();
         div.commit();
@@ -531,7 +534,7 @@ TEST_CASE("WritebackArbiter: a buffered divide does NOT preempt a fixed unit",
     // finished rank to the slot. (No arbiter commit, so it stays buffered.)
     // The ALU holds a result for only one cycle; re-accept it so its result
     // is freshly present on the contended cycle.
-    for (uint32_t k = 0; k < kShortDivideK + 2; ++k) {
+    for (uint32_t k = 0; k < kShortDivideK + 3; ++k) {
         div.seed_next();
         div.evaluate();
         div.commit();
@@ -594,7 +597,7 @@ TEST_CASE("WritebackArbiter: an idle port opportunistically drains a buffered di
     // K + 2 = 26 evaluate/commit pairs land the 1-iteration-per-group result
     // in the completion slot: the 24-cycle group schedule and the single-cycle
     // PUSH completion stage.
-    for (uint32_t k = 0; k < kShortDivideK + 2; ++k) {
+    for (uint32_t k = 0; k < kShortDivideK + 3; ++k) {
         div.seed_next();
         div.evaluate();
         div.commit();
@@ -644,7 +647,7 @@ TEST_CASE("WritebackArbiter: load preempts a DUE divide (the only remaining stal
     div.commit();
     // Land the result in the completion slot: the K = 24 group-schedule
     // cycles for the 1-iteration-per-group divide, then the PUSH stage.
-    for (uint32_t k = 0; k < kShortDivideK + 2; ++k) {
+    for (uint32_t k = 0; k < kShortDivideK + 3; ++k) {
         div.seed_next();
         div.evaluate();
         div.commit();
@@ -713,7 +716,7 @@ TEST_CASE("Writeback offset: DIVIDE reserves a worst-case slot, included in bitm
     // (= 276), and the bitmap length is the max over ALU/MUL/TLOOKUP AND
     // DIVIDE — the divide's 276 dominates.
     REQUIRE(compute_issue_to_writeback_offset(ExecUnit::DIVIDE) ==
-            kDivideWorstCompute + 4);
+            kDivideWorstCompute + 5);
     REQUIRE(compute_issue_to_writeback_offset(ExecUnit::LDST) == 0);
 
     // The bitmap is 1 + max over ALU/MUL/DIVIDE/TLOOKUP. DIVIDE's 276
@@ -726,5 +729,5 @@ TEST_CASE("Writeback offset: DIVIDE reserves a worst-case slot, included in bitm
     const uint32_t tlookup_off = compute_issue_to_writeback_offset(ExecUnit::SFU, kMulPipelineStages, kNumMultiplyLanes);
     const uint32_t expected_len = 1 + std::max({alu_off, mul_off, div_off, tlookup_off});
     REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes) == expected_len);
-    REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes) == 1 + kDivideWorstCompute + 4);
+    REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes) == 1 + kDivideWorstCompute + 5);
 }

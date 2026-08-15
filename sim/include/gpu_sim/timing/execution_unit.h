@@ -44,8 +44,9 @@ constexpr uint32_t kExecUnitCount = 8;  // ALU..COPY
 // (groups with no active lane are skipped at zero cost; a warp with no
 // active group degenerates to K = 3). The divide DOES reserve a WORST-CASE
 // writeback slot at issue + kIssueToWritebackOffset[DIVIDE]
-// (= kDivideWorstCompute + 4 — the worst-case K+1 compute occupancy incl.
-// the accept/face cycle, plus the completion PUSH stage, plus the remaining
+// (= kDivideWorstCompute + 5 — the worst-case K+2 compute occupancy incl.
+// the accept/face cycle and the operand SELECT cycle, plus the completion
+// PUSH stage, plus the remaining
 // registered edge to the arbiter), exactly as a fixed-latency unit does: the
 // reserved slot guarantees a drain time so the divide never preempts a fixed
 // unit, and the result drains OPPORTUNISTICALLY into any earlier idle port
@@ -184,7 +185,7 @@ constexpr std::array<uint32_t, kExecUnitCount> kIssueToWritebackOffset = [] {
         kMulPipelineStages + 2 +                                     //   + lane-drain tail:
         (compute_multiply_drain_groups(kNumMultiplyLanes) - 1);      //   last group enters
                                                                      //   (groups-1) late
-    t[exec_unit_index(ExecUnit::DIVIDE)]   = kDivideWorstCompute + 4; // worst-case
+    t[exec_unit_index(ExecUnit::DIVIDE)]   = kDivideWorstCompute + 5; // worst-case
                                                                      // reserved slot;
                                                                      // exact
                                                                      // derivation at
@@ -241,12 +242,12 @@ inline constexpr uint32_t compute_issue_to_writeback_offset(
             // opportunistically (or here at the latest) from the unit's
             // single completion buffer. Derivation (issue @L): the face
             // accepts at L+2 (two registered issue-path edges), compute
-            // occupies K+1 cycles including the face (K = per-group
-            // INIT + iterations + FIXUP, summed over active groups), the
-            // PUSH stage loads the completion buffer at L+K+3, and the
-            // arbiter can consume it from L+K+4 — so the worst case is
-            // kDivideWorstCompute + 4. See divide_unit.h.
-            offset = kDivideWorstCompute + 4;
+            // occupies K+2 cycles including the face and the operand SELECT
+            // cycle (K = per-group INIT + iterations + FIXUP, summed over
+            // active groups), the PUSH stage loads the completion buffer at
+            // L+K+4, and the arbiter can consume it from L+K+5 — so the
+            // worst case is kDivideWorstCompute + 5. See divide_unit.h.
+            offset = kDivideWorstCompute + 5;
             break;
         case ExecUnit::TENSOR:
             // The TENSOR orchestrator (TMMA/TMEMLD/TMEMZ) is entirely
@@ -281,7 +282,7 @@ inline constexpr uint32_t compute_writeback_bitmap_len(
     uint32_t multiply_pipeline_stages, uint32_t num_multiply_lanes,
     uint32_t num_sfu_lanes = kNumSfuLanes) {
     // DIVIDE is included again: it reserves a worst-case writeback slot at
-    // issue + (kDivideWorstCompute + 4), the largest offset by far (the
+    // issue + (kDivideWorstCompute + 5), the largest offset by far (the
     // narrow datapath's sequential lane-groups stretch the worst case), so
     // the bitmap must be long enough to hold it (LDST loads retire variably
     // via the gather buffer and still reserve nothing).
