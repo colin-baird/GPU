@@ -143,8 +143,12 @@
 //   Under a TLOOKUP the record's derived constants reach the op_* rank
 // unqualified, where they are architecturally DEAD: the raw flag steers the
 // table address to the immediate-based one and the result select to the raw
-// entry, and every consumer of a shift base, mask, bound or phase sits
-// behind a class or arm one-hot that the variant bit has cleared.
+// entry, and every consumer of a mask, bound or phase sits behind a class or
+// arm one-hot that the variant bit has cleared. The shift base is the one
+// that is consumed unconditionally — the amount plane carries it whatever the
+// class — and the whole funnel it drives is dead all the same: the cleared
+// index mask zeroes the address addend and the raw select discards the
+// arithmetic result.
 //
 // THE CLAMP MAGNITUDE. |x| and the domain compare are computed from ONE
 // conditional complement rather than in series. xm = x ^ {32{x[31]}} is the
@@ -155,33 +159,43 @@
 // one carry chain of depth, not two.
 //
 // THE SHIFT-AMOUNT SELECT. The funnel amount is shb + e with e the
-// leading-one index, but the lane neither ENCODES e nor adds it. The prefix
-// network's one-hot is made EXACTLY one-hot — the u == 0 case is folded
-// into bit 0, which is the index the model reports for it anyway, so bit 0
-// drops its own operand AND and the vector has a set bit for every input —
-// and bit j of the amount is then the op's own shift-base bit XORed with a
-// DELTA that a flat AND-OR selects out of a 32-bit per-op mask: bit k of
-// mask j is 1 exactly when bit j of shb + k differs from shb[j]. Since
-// exactly one mask bit is ever selected, that is bit j of shb + e for a
-// normalizing family; a non-CLZ op takes NO delta (the AND-OR is gated off)
-// and the amount is shb, so the equivalence is exact for every family and
-// every input, the six-bit wrap included — bits at or above 6 never reach
-// bit j of the sum.
-//   The masks are functions of the descriptor alone, so they are REGISTERED
-// beside the rest of the op rank: the amount's cone through a lane is the
-// prefix network, the one-hot AND and the mask AND-OR, with no arithmetic of
-// any kind left in series with it. At the face each mask bit is a term over
-// at most the low FIVE bits of the shift base — the carry into bit j cannot
-// see the base's higher bits — so what stands beside the descriptor mux is
-// one narrow term per mask bit, not the 32 six-bit sums the lane cone used
-// to carry. The two widest planes do not even stand there: reading four and
-// five base bits puts their terms a level or two behind the mux, so they are
-// derived at the load face instead and the record carries them (see
-// WRITE-TIME DESCRIPTOR DECODE), leaving the face a mux and a constant XOR.
-//   Bit 0 needs no mask at all. Bit 0 of shb + k is shb[0] ^ k[0], so its
-// mask is the odd-position pattern for every op, and the AND-OR against it
-// is by definition the low bit of the encoded index — the lane reads that
-// existing net instead, which is one level shallower than a masked bit.
+// leading-one index, but the lane neither ENCODES e nor adds it, and it does
+// not correct a base bit either. The prefix network's one-hot is made
+// EXACTLY one-hot — the u == 0 case is folded into bit 0, which is the index
+// the model reports for it anyway, so bit 0 drops its own operand AND and the
+// vector has a set bit for every input — and bit j of the amount is then ONE
+// flat AND-OR of that one-hot against a 32-bit per-op PLANE whose bit k is
+// bit j of shb + k itself. Exactly one one-hot bit is ever set, so the
+// OR-reduce returns the selected position's plane bit, which is bit j of
+// shb + e for a normalizing family; a non-CLZ op's plane is the constant
+// {32{shb[j]}}, so the reduce returns shb[j] whatever the operand. The
+// equivalence is exact for every family and every input, the six-bit wrap
+// included — bits at or above 6 never reach bit j of the sum — and is
+// machine-checked over the whole space: 64 shift bases x 2 class states x 32
+// positions x 6 amount bits = 24,576 bit cases, 4,096 six-bit amounts.
+//   The plane is a function of the DESCRIPTOR AND THE VARIANT BIT alone, so
+// it is REGISTERED beside the rest of the op rank: the amount's cone through
+// a lane is the prefix network, the one-hot AND and the plane AND-OR, with no
+// arithmetic, no XOR and no class gate left in series with it. Folding the
+// base bit and the class gate INTO the registered plane —
+// plane[j] = clz ? (delta[j] ^ {32{shb[j]}}) : {32{shb[j]}}, with bit k of
+// delta[j] "bit j of shb + k differs from shb[j]" — is exact by the same
+// one-hotness, a constant XOR of the plane being a constant XOR of the
+// reduce's result. It costs the lane nothing, saves it a level on all SIX
+// amount bits, and retires the op rank's separate shift-base register, whose
+// only consumer the fold was.
+//   At the face each delta bit is a term over at most the low FIVE bits of
+// the shift base — the carry into bit j cannot see the base's higher bits —
+// so what stands beside the descriptor mux is one narrow term per plane bit,
+// not the 32 six-bit sums the lane cone used to carry. Planes 1..3 absorb the
+// base bit and the class gate into that same term, a four- to six-input
+// function of record bits either way. The two widest planes do not even
+// compute their delta there: reading four and five base bits puts those terms
+// a level or two behind the mux, so they are derived at the load face instead
+// and the record carries them (see WRITE-TIME DESCRIPTOR DECODE), leaving the
+// face the fold alone. Plane 0's delta is the CONSTANT odd-position pattern —
+// bit 0 of shb + k is shb[0] ^ k[0] — so its whole plane is two distinct nets
+// over the 32 positions, shb[0] and shb[0] ^ clz.
 //   The encode survives only where it is not on this cone — e itself still
 // feeds the POST shift amount and the LOG2 exponent arm, both of which enter
 // registers with a stage of slack.
@@ -844,26 +858,21 @@ module sfu_unit #(
     logic [TBL_ADDR_W-1:0] f_rawbase;
     assign f_rawbase = face_pwl ? d_tbase : dp_bundle_q.imm[TBL_ADDR_W-1:0];
 
-    // The funnel amount's per-op DELTA masks — the whole of the shift-amount
-    // select's shared state (see THE SHIFT-AMOUNT SELECT). Bit k of plane j
-    // is "bit j of shb + k differs from shb[j]", which is k[j] XOR the carry
+    // The funnel amount's per-op DELTA masks — the ingredient the plane below
+    // is folded out of (see THE SHIFT-AMOUNT SELECT). Bit k of plane j is
+    // "bit j of shb + k differs from shb[j]", which is k[j] XOR the carry
     // the low j bits of that sum produce: the base's bits at or above j
     // cannot reach that carry, so each mask bit reads at most FIVE base bits.
     // Dropping the base's high bits is not an approximation but the definition
     // of the carry into bit j, and the amount's own six-bit wrap is preserved
     // because a wrap discards bits above 5 alone.
-    //   Planes 1..3 stand HERE, as one one- to three-bit term each beside the
+    //   Planes 0..3 stand HERE, as one zero- to three-bit term each beside the
     // descriptor mux. Planes 4 and 5 — the two whose compares would stand a
     // level or two behind that mux — are held pre-computed in the record as
     // their carry vectors, and the face only XORs the constant k[j] pattern
     // back in, which folds into the mux's own output LUT (see WRITE-TIME
     // DESCRIPTOR DECODE).
-    //   Plane 0 is absent because its mask is a CONSTANT: bit 0 of shb + k is
-    // shb[0] ^ k[0], so the mask is the odd-position pattern whatever the op,
-    // and the lane's select against it is by definition the leading-one
-    // index's own low bit — a net every lane already has (see THE
-    // SHIFT-AMOUNT SELECT).
-    logic [5:1][WORD_W-1:0] f_shdlt;
+    logic [5:0][WORD_W-1:0] f_shdlt;
     assign f_shdlt[4] = d_shcar[4] ^ SHDLT_KPAT4;
     assign f_shdlt[5] = d_shcar[5] ^ SHDLT_KPAT5;
 
@@ -872,14 +881,16 @@ module sfu_unit #(
     genvar gj;
     genvar gk;
     generate
-    for (gj = 1; gj < 4; gj++) begin : g_shdlt
+    for (gj = 0; gj < 4; gj++) begin : g_shdlt
         for (gk = 0; gk < WORD_W; gk++) begin : g_shdlt_pos
             // Written as the carry it is: bit j of shb + k differs from
             // shb[j] by k[j] XOR the carry out of the low j bits, and that
             // carry is one CONSTANT COMPARE of the base's low j bits — the
             // same per-bit-compare form the decode's thermometers take. A
             // position whose low j bits are zero carries nothing at all, so
-            // its mask bit is the literal k[j] and no logic stands behind it.
+            // its mask bit is the literal k[j] and no logic stands behind it —
+            // which is the whole of plane 0, where the low ZERO bits of every
+            // position carry nothing and the mask is the constant k[0].
             localparam int unsigned KLOW = gk % (1 << gj);
             localparam logic        KBIT = 1'((gk >> gj) & 1);
             if (KLOW == 0) begin : g_nocarry
@@ -890,6 +901,21 @@ module sfu_unit #(
                     ^ KBIT;
             end
         end
+    end
+    endgenerate
+
+    // The registered form the lane actually reads: bit k of plane j is bit j
+    // of the amount this op would take at leading-one position k, so the lane
+    // reduce alone produces the amount and NO base XOR or class gate follows
+    // it (see THE SHIFT-AMOUNT SELECT). The fold is one term per plane bit
+    // over the delta above, the base's own bit and the class flag — the same
+    // level the delta term already occupied for planes 0..3, one level behind
+    // the descriptor mux for the two the record pre-computes.
+    logic [5:0][WORD_W-1:0] f_shsel;
+    generate
+    for (gj = 0; gj < 6; gj++) begin : g_shsel
+        assign f_shsel[gj] = {WORD_W{d_shb[gj]}}
+                           ^ ({WORD_W{f_clz}} & f_shdlt[gj]);
     end
     endgenerate
 
@@ -917,7 +943,6 @@ module sfu_unit #(
     logic                  op_ovf_sub_q;
     logic                  op_bunsg_q;
     logic [3:0]            op_fin_q;
-    logic [5:0]            op_shb_q;
     logic [15:0]           op_fmask_q;
     logic [15:0]           op_kmask_q;
     logic [15:0]           op_l2h_oh_q;
@@ -926,9 +951,11 @@ module sfu_unit #(
     logic [TBL_ADDR_W-1:0] op_tbase_q;
     logic [TBL_ADDR_W-1:0] op_rawbase_q;
 
-    // The shift-amount select's mask planes, one per amount bit above 0 (the
-    // widest member of the rank, hence its own declaration).
-    logic [5:1][WORD_W-1:0] op_shdlt_q;
+    // The shift-amount select's planes, one per amount bit (the widest member
+    // of the rank, hence its own declaration). Plane 0 holds two distinct
+    // values across its 32 positions and the shift base itself has no other
+    // consumer, so the rank carries no separate shift-base register.
+    logic [5:0][WORD_W-1:0] op_shsel_q;
 
     always_ff @(posedge clk) begin
         if (!wb_stall && take) begin
@@ -954,8 +981,7 @@ module sfu_unit #(
             // flags above.
             op_bunsg_q     <= d_bunsg;
             op_fin_q       <= d_fin;
-            op_shb_q       <= d_shb;
-            op_shdlt_q     <= f_shdlt;
+            op_shsel_q     <= f_shsel;
             op_fmask_q     <= d_fmask;
             // The index mask is the ONE derived constant that is qualified:
             // a cleared mask makes the S2 addend provably zero under a raw
@@ -1284,21 +1310,17 @@ module sfu_unit #(
                        |(s0_msb_oh & 32'hCCCCCCCC),
                        |(s0_msb_oh & 32'hAAAAAAAA)};
 
-        // The funnel's right-shift amount: the op's shift base corrected by
-        // the DELTA the one-hot selects out of the REGISTERED per-op mask, no
-        // encode and no carry chain anywhere on the cone (see THE
-        // SHIFT-AMOUNT SELECT). Exactly one one-hot bit is set, so the select
-        // yields that position's delta and the base's own bit XORs it into
-        // the sum bit; a family that does not normalize takes no delta at
-        // all. Bit 0's mask is the constant odd-position pattern, so its
-        // select IS the leading-one index's low bit and it reads the encode's
-        // own net — one level shallower than the masked bits.
+        // The funnel's right-shift amount: ONE flat AND-OR per bit against
+        // the REGISTERED per-op plane, with no encode, no carry chain, no
+        // base XOR and no class gate left anywhere on the cone (see THE
+        // SHIFT-AMOUNT SELECT). Exactly one one-hot bit is set, so each
+        // reduce returns that position's plane bit, and the face already
+        // folded that into bit j of the amount this op takes at that leading
+        // one — the base's own bit for a family that does not normalize.
         logic [5:0] s0_sh;
         always_comb begin
-            s0_sh[0] = op_shb_q[0] ^ (op_clz_q && s0_e[0]);
-            for (int unsigned j = 1; j < 6; j++) begin
-                s0_sh[j] = op_shb_q[j]
-                         ^ (op_clz_q && (|(s0_msb_oh & op_shdlt_q[j])));
+            for (int unsigned j = 0; j < 6; j++) begin
+                s0_sh[j] = |(s0_msb_oh & op_shsel_q[j]);
             end
         end
 
