@@ -49,15 +49,15 @@ DispatchInput make_input(uint32_t raw, uint32_t warp_id = 0) {
 
 // ---------------------------------------------------------------------------
 // Lane-count scaling (spec §2.3.4: occupancy = ceil(WARP_SIZE/num_sfu_lanes)
-// + SFU_PIPE_DEPTH; at 4 lanes = ceil(32/4)+5 = 13, offset = 15). Constructing
+// + SFU_PIPE_DEPTH; at 4 lanes = ceil(32/4)+8 = 16, offset = 18). Constructing
 // the unit with a non-default lane count must scale the countdown, not pin the
-// default 21. This fails if the occupancy were hard-coded to the 2-lane value.
+// default 24. This fails if the occupancy were hard-coded to the 2-lane value.
 // ---------------------------------------------------------------------------
-TEST_CASE("SfuUnit: 4-lane config occupies 13 cycles (not the default 21)", "[timing][sfu]") {
+TEST_CASE("SfuUnit: 4-lane config occupies 16 cycles (not the default 24)", "[timing][sfu]") {
     constexpr uint32_t kLanes = 4;
     const uint32_t occ = compute_sfu_occupancy(kLanes);
-    REQUIRE(occ == 13u);
-    REQUIRE(compute_sfu_occupancy(kNumSfuLanes) == 21u);  // default, for contrast
+    REQUIRE(occ == 16u);
+    REQUIRE(compute_sfu_occupancy(kNumSfuLanes) == 24u);  // default, for contrast
     REQUIRE(occ != compute_sfu_occupancy(kNumSfuLanes));
 
     Stats stats;
@@ -66,8 +66,8 @@ TEST_CASE("SfuUnit: 4-lane config occupies 13 cycles (not the default 21)", "[ti
     sfu.commit();
     REQUIRE(sfu.busy());
 
-    // No result until exactly `occ` evaluates; the default-21 countdown would
-    // still be busy at cycle 13.
+    // No result until exactly `occ` evaluates; the default-24 countdown would
+    // still be busy at cycle 16.
     for (uint32_t i = 0; i < occ; ++i) {
         REQUIRE(sfu.busy());
         REQUIRE_FALSE(sfu.current_has_result());
@@ -81,12 +81,12 @@ TEST_CASE("SfuUnit: 4-lane config occupies 13 cycles (not the default 21)", "[ti
 TEST_CASE("SfuUnit: issue->writeback offset scales with lane count", "[timing][sfu]") {
     // Offset = occupancy + 2 (the two remaining REGISTERED forward edges).
     REQUIRE(compute_issue_to_writeback_offset(
-                ExecUnit::SFU, kMulPipelineStages, kNumMultiplyLanes, 2) == 23u);
+                ExecUnit::SFU, kMulPipelineStages, kNumMultiplyLanes, 2) == 26u);
     REQUIRE(compute_issue_to_writeback_offset(
-                ExecUnit::SFU, kMulPipelineStages, kNumMultiplyLanes, 4) == 15u);
-    // Raw TLOOKUP now shares the unified pipeline: its offset is the SFU offset,
-    // 23 at the default (was 17 pre-rework).
-    REQUIRE(compute_issue_to_writeback_offset(ExecUnit::SFU) == 23u);
+                ExecUnit::SFU, kMulPipelineStages, kNumMultiplyLanes, 4) == 18u);
+    // Raw TLOOKUP shares the unified pipeline, so its offset is the SFU offset,
+    // 26 at the default.
+    REQUIRE(compute_issue_to_writeback_offset(ExecUnit::SFU) == 26u);
 }
 
 // ---------------------------------------------------------------------------
@@ -94,9 +94,10 @@ TEST_CASE("SfuUnit: issue->writeback offset scales with lane count", "[timing][s
 // (kDivideWorstCompute + 5) = 277 — the two issue-path edges to the face, the
 // worst-case K+2 compute occupancy of the 8-group narrow schedule (SELECT
 // cycle included), the PUSH completion stage, and the edge to the arbiter —
-// so 277+1 dominates and the
-// circular bitmap length is 278 even though the SFU offset grew to 23). A
-// regression that let the SFU offset set the length would change this.
+// so 277+1 dominates and the circular bitmap length is 278; the SFU offset is
+// 26 at the default 2 lanes and 42 at its widest (1 lane: 32 groups + 8 + 2),
+// so no legal lane count reaches the DIV reservation. A regression that let the
+// SFU offset set the length would change this.
 // ---------------------------------------------------------------------------
 TEST_CASE("SfuUnit: writeback bitmap length is DIV-dominated", "[timing][sfu]") {
     REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes, 2) ==
@@ -108,7 +109,13 @@ TEST_CASE("SfuUnit: writeback bitmap length is DIV-dominated", "[timing][sfu]") 
                 ExecUnit::SFU, kMulPipelineStages, kNumMultiplyLanes, 2) <
             compute_issue_to_writeback_offset(
                 ExecUnit::DIVIDE, kMulPipelineStages, kNumMultiplyLanes, 2));
-    // Even a 2-lane (widest occupancy) SFU does not exceed DIV.
+    // The narrowest legal SFU (1 lane, 32 groups + 8 = offset 42) is still far
+    // below DIV, so the length is lane-count-invariant across the divisors of
+    // WARP_SIZE.
+    REQUIRE(compute_issue_to_writeback_offset(
+                ExecUnit::SFU, kMulPipelineStages, kNumMultiplyLanes, 1) == 42u);
+    REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes, 1) ==
+            compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes, 2));
     REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes, 2) ==
             compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes, 4));
 }

@@ -833,7 +833,7 @@ TEST_CASE("Integration: interleaved fixed-latency ops never alias a writeback cy
     for (uint32_t rep = 0; rep < 4; ++rep) {
         prog.push_back(ADDI(5, 0, rep + 1));    // ALU
         prog.push_back(MUL(6, 5, 5));           // MULTIPLY (pipelined)
-        prog.push_back(TLOOKUP(7, 5, 0));       // TLOOKUP (iterative, 17)
+        prog.push_back(TLOOKUP(7, 5, 0));       // TLOOKUP (iterative, occupancy 24)
         prog.push_back(DIV(8, 6, 5));           // DIVIDE (iterative, 32)
         prog.push_back(ADDI(9, 8, 1));          // ALU consuming the DIV result
         prog.push_back(MUL(10, 9, 9));          // MULTIPLY

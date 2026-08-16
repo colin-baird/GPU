@@ -140,11 +140,20 @@ public:
     explicit LookupTable(uint32_t num_entries)
         : entries_(num_entries, 0) {}
 
+    // Segment-table read (spec sec 2.3.3). The address into the table is the
+    // low table-address bits of the index and nothing else: an out-of-range
+    // index WRAPS rather than reading as zero, on both the raw TLOOKUP path
+    // (rs1 + sext(imm12)) and the PWL path (table_base + segment index). The
+    // hardware table is a fixed 2^k-word BRAM, so its wrap is a bit truncation;
+    // here the depth is the configured lookup_table_entries, which need not be
+    // a power of two, so the architected modulo is spelled out. At the
+    // architected depth (kTableWords = 1024, the configuration default) the two
+    // agree exactly.
     uint32_t read(uint32_t index) const {
-        if (index >= entries_.size()) {
-            return 0;  // Out-of-bounds reads return 0
-        }
-        return entries_[index];
+        // SimConfig::validate pins lookup_table_entries >= 1; the guard keeps a
+        // directly constructed empty table from dividing by zero.
+        if (entries_.empty()) return 0;
+        return entries_[index % entries_.size()];
     }
 
     void write(uint32_t index, uint32_t value) {
@@ -152,6 +161,10 @@ public:
         // kImageWords), regardless of the configured table size — that is the
         // host-image decode rule (spec sec 2.3), not a function of the BRAM
         // depth. Table writes below that range land in the segment BRAM.
+        // A write above the table depth is DROPPED, not wrapped: writes are the
+        // host image-load path (quasi-static, before launch), whose decode is
+        // by absolute image word index, not the runtime address path that
+        // wraps.
         if (index >= sfu::kTableWords && index < sfu::kImageWords) {
             descriptors_[index - sfu::kTableWords] = value;
         } else if (index < entries_.size()) {
@@ -181,9 +194,11 @@ private:
 // internally but the public API is byte-addressed for parity with FlatMemory
 // (the functional model carries a byte address in evt.mem_addresses for both
 // global and shared paths). Word-only, 4-byte aligned access; out-of-bounds
-// reads return 0 and out-of-bounds writes are silently dropped (clamp-tolerant,
-// mirroring LookupTable -- there is no architectural fault path for the
-// scratchpad). The store has no kernel-arg seed: starts zeroed and
+// reads return 0 and out-of-bounds writes are silently dropped (clamp-tolerant
+// -- there is no architectural fault path for the scratchpad; the SFU segment
+// table is clamp-tolerant too, but its out-of-range READS wrap rather than
+// returning 0, because its address path is a bare BRAM address).
+// The store has no kernel-arg seed: starts zeroed and
 // is cleared on reset/init.
 class SharedMemory {
 public:

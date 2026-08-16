@@ -490,7 +490,7 @@ TEST_CASE("WarpScheduler: stalls when iterative target unit busy", "[scheduler]"
 TEST_CASE("WarpScheduler: consecutive SFU issues are spaced by the SFU occupancy",
           "[scheduler][sfu]") {
     // Spec §4.3/§2.3.4: the SFU carries a single busy slot; the scheduler arms
-    // unit_busy_[SFU] to the runtime occupancy (compute_sfu_occupancy = 21 at
+    // unit_busy_[SFU] to the runtime occupancy (compute_sfu_occupancy = 24 at
     // the default 2 lanes) on issue, and refuses a second SFU/TLOOKUP issue
     // (UNIT_BUSY_SFU) until that countdown elapses. This binds the issue-side
     // structural hazard at the scheduler — distinct from the unit-level
@@ -514,7 +514,7 @@ TEST_CASE("WarpScheduler: consecutive SFU issues are spaced by the SFU occupancy
 
     // Subsequent steps: the second TLOOKUP must be blocked with UNIT_BUSY_SFU
     // until the countdown clears, then issue. Measure the gap.
-    const uint32_t expected_gap = compute_sfu_occupancy(kNumSfuLanes);  // 21
+    const uint32_t expected_gap = compute_sfu_occupancy(kNumSfuLanes);  // 24
     uint32_t stall_cycles = 0;
     bool second_issued = false;
     for (uint32_t step = 1; step <= expected_gap + 4; ++step) {

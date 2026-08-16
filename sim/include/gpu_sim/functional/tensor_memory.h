@@ -17,9 +17,9 @@ namespace gpu_sim {
 // is TMEMRD, via read()/read_row(). Sized at construction from
 // SimConfig::tmem_rows.
 //
-// Clamp-tolerant, mirroring the shared-memory scratchpad and LookupTable: a
-// write targeting an out-of-range row is silently dropped (no fault, no
-// stall); a read from an out-of-range row returns all-zero columns.
+// Clamp-tolerant, mirroring the shared-memory scratchpad: a write targeting an
+// out-of-range row is silently dropped (no fault, no stall); a read from an
+// out-of-range row returns all-zero columns.
 class FunctionalTensorMemory {
 public:
     explicit FunctionalTensorMemory(uint32_t tmem_rows) : tmem_(tmem_rows) {

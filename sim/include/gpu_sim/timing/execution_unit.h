@@ -23,8 +23,8 @@ constexpr uint32_t kExecUnitCount = 8;  // ALU..COPY
 
 // Fixed iteration / pipeline latencies. The SFU (spec sec 2.3) is an iterative
 // fixed-shape unit (a single busy flag + countdown — see sfu_unit.h) whose
-// per-warp occupancy is RUNTIME: ceil(WARP_SIZE / num_sfu_lanes) issue cycles
-// plus the 5-stage pipeline drain (SFU_PIPE_DEPTH). Like MULTIPLY it is armed
+// per-warp occupancy is RUNTIME: ceil(WARP_SIZE / num_sfu_lanes) drain-group
+// cycles plus the 8-stage lane pipeline (SFU_PIPE_DEPTH). Like MULTIPLY it is armed
 // from a scheduler-side runtime value (sfu_iteration_latency_), NOT from the
 // compile-time kUnitIterationLatency table, so its slot there is 0.
 // MULTIPLY is a fully-pipelined unit whose depth is the SimConfig field
@@ -70,8 +70,8 @@ constexpr uint32_t kDivideLaneGroups = compute_divide_lane_groups(kNumDivideLane
 constexpr uint32_t kDivideWorstCompute = kDivideLaneGroups * (kDivideLatency + 2);
 constexpr uint32_t kMulPipelineStages = 4;
 // Default SFU lane count (SimConfig::num_sfu_lanes). The SFU is narrower than
-// the warp (one true-dual-port BRAM36 + two DSP48s at the default): a warp
-// drains through in ceil(WARP_SIZE / lanes) issue cycles, LDST-addr-gen style.
+// the warp (one private segment-table copy + one DSP per lane): a warp drains
+// through in ceil(WARP_SIZE / lanes) group cycles, LDST-addr-gen style.
 constexpr uint32_t kNumSfuLanes = 2;
 // Default multiply lane count (SimConfig::num_multiply_lanes). The multiply
 // unit is deliberately narrower than the warp: post-tensor-core-pivot, scalar
@@ -103,11 +103,12 @@ inline constexpr uint32_t compute_sfu_drain_groups(uint32_t num_sfu_lanes) {
     return (WARP_SIZE + num_sfu_lanes - 1) / num_sfu_lanes;
 }
 
-// Per-warp SFU occupancy (spec sec 2.3/4.6): the drain-group issue window plus
-// the 5-stage pipeline drain (SFU_PIPE_DEPTH). This is the value the SfuUnit
-// loads into its busy countdown AND the scheduler arms into unit_busy_[SFU].
-// At the default num_sfu_lanes = 2: ceil(32/2) + 5 = 21. The writeback offset
-// is this + 2 (the two remaining REGISTERED forward edges), i.e. 23.
+// Per-warp SFU occupancy (spec sec 2.3.4/4.6): the drain-group window (which
+// absorbs the descriptor-select face cycle) plus the 8-stage lane pipeline
+// (SFU_PIPE_DEPTH). This is the value the SfuUnit loads into its busy countdown
+// AND the scheduler arms into unit_busy_[SFU]. At the default num_sfu_lanes =
+// 2: ceil(32/2) + 8 = 24. The writeback offset is this + 2 (the two remaining
+// REGISTERED forward edges), i.e. 26.
 inline constexpr uint32_t compute_sfu_occupancy(uint32_t num_sfu_lanes) {
     return compute_sfu_drain_groups(num_sfu_lanes) + sfu::SFU_PIPE_DEPTH;
 }
@@ -195,7 +196,7 @@ constexpr std::array<uint32_t, kExecUnitCount> kIssueToWritebackOffset = [] {
                                                                      // below
     t[exec_unit_index(ExecUnit::LDST)]     = 0;                      // never reserves
     t[exec_unit_index(ExecUnit::SFU)]      =                         // occupancy + 2
-        compute_sfu_occupancy(kNumSfuLanes) + 2;                     //   (= 21 + 2 = 23)
+        compute_sfu_occupancy(kNumSfuLanes) + 2;                     //   (= 24 + 2 = 26)
     t[exec_unit_index(ExecUnit::SYSTEM)]   = 0;                      // no writeback
     t[exec_unit_index(ExecUnit::TENSOR)]   = 0;                      // off-arbiter
                                                                      // orchestrator;

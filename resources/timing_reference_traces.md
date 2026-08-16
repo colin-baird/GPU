@@ -35,7 +35,7 @@ Unless a scenario overrides it:
 | `num_warps` | 1 (primary); 2 where cross-warp interaction is the probe | §3 |
 | `multiply_pipeline_stages` (`STAGES`) | 4 | §4.6 |
 | `DIVIDE_LATENCY` (max iterations per lane-group; early-out; 4-lane narrow datapath, 8 sequential groups; decoupled compute/writeback) | 32 | §4.6 |
-| `TLOOKUP_LATENCY` | 17 | §2.3, §4.6 |
+| `SFU_OCCUPANCY` (raw `TLOOKUP` and PWL `SFU` alike; `ceil(32/num_sfu_lanes)` drain groups + the 8-stage lane pipeline, at the default 2 lanes) | 24 | §2.3.4, §4.6 |
 | `external_memory_latency_cycles` (backend `fixed`) | 17 | §5.6 |
 | cache line / policy | 128 B, direct-mapped, write-through + **no-write-allocate (write-around)**; read misses allocate, store misses allocate only as secondaries onto an in-flight same-line fill | §5.3 |
 | MSHRs | 4 | §5.3.1 |
@@ -96,7 +96,7 @@ For an op issued at cycle `T`:
 
 ```
 arbiter_consume(T) = T + 2 + ExecLatency
-    ExecLatency = 4 (ALU, CSR reads) | 17 (TLOOKUP)
+    ExecLatency = 4 (ALU, CSR reads) | 24 (TLOOKUP / SFU)
         ALU: a FOUR-STAGE fully pipelined unit (spec sec 4.6) — EX0 (operand
         /control broadcast rank), EX1 (lane compute: every result candidate
         and every raw compare), EX2 (select + reduce), EX3 (branch/JOIN
@@ -147,7 +147,7 @@ This reproduces the spec's offset table (§4.7) exactly:
 | ALU / CSR (also `TMEMRD`) | 6 | 2+4 |
 | Multiply | STAGES + 2 + (groups−1) = 13 | 2+11 |
 | Divide (reserved slot at issue+277; opportunistic early drain) | 277 (reserved); actual = 5 + K | 2 + (K + 3) (worst 277) |
-| TLOOKUP | 19 | 2+17 |
+| TLOOKUP / SFU | 26 | 2+24 |
 
 Three registered forward edges (`scheduler→opcoll→unit→arbiter`); the
 operand-collector occupancy and the unit's own internal stage boundaries

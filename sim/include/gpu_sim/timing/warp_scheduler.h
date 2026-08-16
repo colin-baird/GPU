@@ -458,7 +458,7 @@ private:
     // multiply_iteration_latency_, derivable at construction. The SFU's single
     // busy slot holds one op for its whole per-warp occupancy, so consecutive
     // SFU issues must be spaced by this many cycles (the same single-slot shape
-    // as MULTIPLY / LDST addr-gen). 21 at the default 2 lanes.
+    // as MULTIPLY / LDST addr-gen). 24 at the default 2 lanes.
     uint32_t sfu_iteration_latency_ = 1;  // config
 
     // Writeback-slot bitmap — the binding fixed-latency writeback schedule. A

@@ -854,11 +854,12 @@ TEST_CASE("TensorUnit: mac_pipeline_depth and tmem_rmw_pipeline_depth shift "
     CHECK(r9[1] - r9[0] == kDim);
 }
 
-// Binds claim #1 (SFU latency = 21 cycles, spec §2.3 / §4.5).
-// Negative-space assertion across cycles 0..16, positive assertion at cycle 17.
+// Binds claim #1 (SFU occupancy = ceil(32/2) drain groups + SFU_PIPE_DEPTH = 24
+// cycles at the default 2 lanes, spec §2.3.4 / §4.5).
+// Negative-space assertion across cycles 0..23, positive assertion at cycle 24.
 // A stub that completed in 0 cycles -- or any off-by-one -- would trip one of
 // the interior REQUIRE_FALSE calls or the final REQUIRE.
-TEST_CASE("SfuUnit: result latency is exactly 21 cycles", "[timing][sfu]") {
+TEST_CASE("SfuUnit: result latency is exactly 24 cycles", "[timing][sfu]") {
     Stats stats;
     SfuUnit tlookup(stats);
     auto issue = make_issue_output(i_type(16, 1, 0, 5, isa::OP_TLOOKUP));
@@ -871,16 +872,16 @@ TEST_CASE("SfuUnit: result latency is exactly 21 cycles", "[timing][sfu]") {
     tlookup.commit();
     REQUIRE(tlookup.busy());
 
-    // Cycles 0..20 post-accept: no result, still busy. Every intermediate cycle
+    // Cycles 0..23 post-accept: no result, still busy. Every intermediate cycle
     // must be checked -- a single boundary assertion would miss mid-flight leaks.
-    for (uint32_t i = 0; i < 21; ++i) {
+    for (uint32_t i = 0; i < 24; ++i) {
         REQUIRE(tlookup.busy());
         REQUIRE_FALSE(tlookup.current_has_result());
         tlookup.evaluate();
         tlookup.commit();
     }
 
-    // Exactly at the 17th evaluate the result materialises and the unit
+    // Exactly at the 24th evaluate the result materialises and the unit
     // transitions busy -> result-buffered.
     REQUIRE_FALSE(tlookup.busy());
     REQUIRE(tlookup.current_has_result());
@@ -900,7 +901,7 @@ TEST_CASE("SfuUnit: current_busy blocks while busy and while result unconsumed",
     tlookup.commit();
     REQUIRE(tlookup.current_busy());
 
-    for (uint32_t i = 0; i < 21; ++i) {
+    for (uint32_t i = 0; i < 24; ++i) {
         REQUIRE(tlookup.current_busy());
         tlookup.evaluate();
         tlookup.commit();
@@ -920,15 +921,15 @@ TEST_CASE("SfuUnit: current_busy blocks while busy and while result unconsumed",
 
 // Binds claim #2: per-warp initiation interval.
 //
-// The spec's "pipelined dual-port BRAM, 2 lanes/cycle" is an *intra-warp*
-// structural claim internal to the TLOOKUP unit -- the timing model lumps the
-// 32 lanes into a single 21-cycle countdown, so intra-warp pipelining is not
+// The spec's "2 lanes/cycle through an 8-stage lane pipeline" is an *intra-warp*
+// structural claim internal to the SFU -- the timing model lumps the
+// 32 lanes into a single 24-cycle countdown, so intra-warp pipelining is not
 // exposed at the unit interface. What IS observable at this interface is the
 // warp-level II: the unit has a single accept slot gated by
 //     current_busy() = !busy_ && !result_buffer_.valid
-// so a second warp cannot be accepted until (a) the prior 21-cycle countdown
+// so a second warp cannot be accepted until (a) the prior 24-cycle countdown
 // has completed AND (b) the result has been consumed. Minimum per-warp II is
-// therefore 17 compute cycles + 1 consume cycle = 18 cycles.
+// therefore 24 occupancy cycles + 1 consume cycle = 25 cycles.
 //
 // Self-check: this test fails if the `busy_` arm of current_busy() is removed
 // (the in-flight loop would see current_busy() == true), and fails if the
@@ -946,9 +947,9 @@ TEST_CASE("SfuUnit: per-warp initiation interval blocks second accept",
     tlookup.accept(DispatchInput{first.decoded, first.trace, first.warp_id, first.pc}, 0);
     tlookup.commit();  // Latch post-accept state for current_busy() reads.
 
-    // In-flight window: current_busy() must be false every cycle of the 21-cycle
+    // In-flight window: current_busy() must be false every cycle of the 24-cycle
     // countdown. This binds the `busy_` arm of the ready gate.
-    for (uint32_t i = 0; i < 21; ++i) {
+    for (uint32_t i = 0; i < 24; ++i) {
         REQUIRE(tlookup.current_busy());
         tlookup.evaluate();
         tlookup.commit();
@@ -970,11 +971,11 @@ TEST_CASE("SfuUnit: per-warp initiation interval blocks second accept",
     tlookup.commit();
     REQUIRE_FALSE(tlookup.current_busy());
 
-    // Second accept now succeeds and runs its own independent 21-cycle
+    // Second accept now succeeds and runs its own independent 24-cycle
     // countdown -- confirming II is finite and the slot recycles cleanly.
     tlookup.accept(DispatchInput{second.decoded, second.trace, second.warp_id, second.pc}, 18);
     tlookup.commit();
-    for (uint32_t i = 0; i < 21; ++i) {
+    for (uint32_t i = 0; i < 24; ++i) {
         REQUIRE(tlookup.current_busy());
         REQUIRE_FALSE(tlookup.current_has_result());
         tlookup.evaluate();
@@ -987,7 +988,7 @@ TEST_CASE("SfuUnit: per-warp initiation interval blocks second accept",
     REQUIRE(wb2.issue_cycle == 18);
 }
 
-TEST_CASE("SfuUnit: stats track busy_cycles=21 and instructions=1 per dispatch", "[timing][sfu]") {
+TEST_CASE("SfuUnit: stats track busy_cycles=24 and instructions=1 per dispatch", "[timing][sfu]") {
     Stats stats;
     SfuUnit tlookup(stats);
     auto issue = make_issue_output(i_type(16, 1, 0, 5, isa::OP_TLOOKUP));
@@ -1004,11 +1005,11 @@ TEST_CASE("SfuUnit: stats track busy_cycles=21 and instructions=1 per dispatch",
     tlookup.commit();
     REQUIRE(stats.sfu_stats.instructions == 1);
 
-    for (uint32_t i = 0; i < 21; ++i) {
+    for (uint32_t i = 0; i < 24; ++i) {
         tlookup.evaluate();
         tlookup.commit();
     }
-    REQUIRE(stats.sfu_stats.busy_cycles == 21);
+    REQUIRE(stats.sfu_stats.busy_cycles == 24);
     REQUIRE(stats.sfu_stats.instructions == 1);
 
     // Second dispatch -- stats should accumulate
@@ -1018,11 +1019,11 @@ TEST_CASE("SfuUnit: stats track busy_cycles=21 and instructions=1 per dispatch",
     tlookup.commit();
     REQUIRE(stats.sfu_stats.instructions == 2);
 
-    for (uint32_t i = 0; i < 21; ++i) {
+    for (uint32_t i = 0; i < 24; ++i) {
         tlookup.evaluate();
         tlookup.commit();
     }
-    REQUIRE(stats.sfu_stats.busy_cycles == 42);
+    REQUIRE(stats.sfu_stats.busy_cycles == 48);  // two dispatches x 24
     REQUIRE(stats.sfu_stats.instructions == 2);
 }
 
@@ -1056,7 +1057,7 @@ TEST_CASE("SfuUnit: consume_result returns correct writeback metadata", "[timing
 
     // The unit->arbiter edge is REGISTERED — each cycle is evaluate()+commit(),
     // and consume_result() reads the committed result.
-    for (uint32_t i = 0; i < 21; ++i) {
+    for (uint32_t i = 0; i < 24; ++i) {
         tlookup.evaluate();
         tlookup.commit();
     }
@@ -1090,7 +1091,7 @@ TEST_CASE("SfuUnit: active_warp and pending_entry accessors", "[timing][sfu]") {
     REQUIRE(tlookup.pending_entry()->warp_id == 2);
 
     // Complete the operation
-    for (uint32_t i = 0; i < 21; ++i) {
+    for (uint32_t i = 0; i < 24; ++i) {
         tlookup.evaluate();
         tlookup.commit();
     }
@@ -1314,12 +1315,12 @@ TEST_CASE("MemoryInterface: external-read-latency counters accumulate completed 
 
 TEST_CASE("SfuUnit: occupies the unit for exactly compute_sfu_occupancy(kNumSfuLanes) cycles",
           "[timing]") {
-    // Spec §2.3/§4.5 model the SFU as a pipelined unit reading 2 lanes/cycle
-    // through a 5-stage evaluator: ceil(32/2) issue + SFU_PIPE_DEPTH drain =
-    // 21 cycles at the default lanes. The timing model collapses the 32 lanes
-    // into a single countdown (kUnitIterationLatency marks the unit
-    // iterative), so the only observable contract at the unit interface is
-    // the 21-cycle aggregate occupancy. Pin it directly: the unit
+    // Spec §2.3.4/§4.5 model the SFU as a pipelined unit reading 2 lanes/cycle
+    // through an 8-stage lane pipeline: ceil(32/2) drain groups +
+    // SFU_PIPE_DEPTH = 24 cycles at the default lanes. The timing model
+    // collapses the 32 lanes into a single countdown (kUnitIterationLatency
+    // marks the unit iterative), so the only observable contract at the unit
+    // interface is the 24-cycle aggregate occupancy. Pin it directly: the unit
     // stays busy and surfaces no result until exactly compute_sfu_occupancy(kNumSfuLanes) evaluates
     // after accept, and the collapsed countdown preserves the per-lane payload.
     Stats stats;
@@ -1353,7 +1354,7 @@ TEST_CASE("SfuUnit: occupies the unit for exactly compute_sfu_occupancy(kNumSfuL
         }
     }
     REQUIRE(result_ready);
-    CHECK(evaluates == compute_sfu_occupancy(kNumSfuLanes));          // 21-cycle aggregate latency
+    CHECK(evaluates == compute_sfu_occupancy(kNumSfuLanes));          // 24-cycle aggregate latency
     CHECK(tlu.current_cycles_remaining() == 0u);
 
     // The collapsed countdown preserves the full 32-lane payload end to end.

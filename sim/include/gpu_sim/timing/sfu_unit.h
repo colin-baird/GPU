@@ -12,11 +12,11 @@ class WritebackArbiter;
 // Special Function Unit (spec sec 2.3). Executes both the raw TLOOKUP table
 // read (function ID 0) and the unified PWL special functions (function IDs
 // 1..15) — the functional model owns the bit-exact result; this unit models
-// only the timing. Structurally it is the pre-rework TLookupUnit: a single busy
-// slot, a single-entry writeback buffer, a writeback-stall self-gate, and the
-// x0 writeback guard. The one change is that the busy occupancy is RUNTIME:
-// compute_sfu_occupancy(num_sfu_lanes) = ceil(WARP_SIZE / num_sfu_lanes) issue
-// cycles + SFU_PIPE_DEPTH (21 at the default 2 lanes), armed like MULTIPLY's
+// only the timing. Structurally it is a single busy slot, a single-entry
+// writeback buffer, a writeback-stall self-gate, and the x0 writeback guard.
+// The busy occupancy is RUNTIME:
+// compute_sfu_occupancy(num_sfu_lanes) = ceil(WARP_SIZE / num_sfu_lanes) group
+// cycles + SFU_PIPE_DEPTH (24 at the default 2 lanes), armed like MULTIPLY's
 // runtime drain spacing rather than a compile-time constant.
 class SfuUnit : public ExecutionUnit, public RegisteredStage {
 public:
@@ -77,7 +77,7 @@ private:
     }
 
     // Per-warp busy occupancy: compute_sfu_occupancy(num_sfu_lanes). Runtime-
-    // configured at construction (default 21 at 2 lanes), the SFU analog of
+    // configured at construction (default 24 at 2 lanes), the SFU analog of
     // MultiplyUnit::drain_groups_.
     uint32_t occupancy_;        // config
 

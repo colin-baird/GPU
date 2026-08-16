@@ -308,8 +308,10 @@ TEST_CASE("SFU: RAW / unconfigured descriptors are legacy TLOOKUP", "[sfu][funct
 }
 
 // ---------------------------------------------------------------------------
-// 9. Robustness: out-of-bounds and malformed inputs must return 0, never crash.
-//    (spec §2.3: RAW reads verbatim; LookupTable OOB reads return 0.)
+// 9. Robustness: out-of-range and malformed inputs must stay bounded, never
+//    crash. (spec §2.3.3: RAW reads verbatim; an out-of-range table index
+//    WRAPS modulo the table depth — the address path is a bare BRAM address
+//    with no range check.)
 // ---------------------------------------------------------------------------
 TEST_CASE("SFU: EXP2NEG clips rs1 > 65535 to the u16 boundary result", "[sfu][functional]") {
     // Spec §2.3.1 EXP_SPLIT treats the input as a u16 magnitude; the golden
@@ -322,24 +324,28 @@ TEST_CASE("SFU: EXP2NEG clips rs1 > 65535 to the u16 boundary result", "[sfu][fu
     REQUIRE(sfu_evaluate(table, FID_EXP2NEG, 1u << 20) == at_max);
 }
 
-TEST_CASE("SFU: OOB and malformed inputs return 0 without crashing", "[sfu][functional]") {
-    // RAW with a huge rs1: table_base(0) + rs1 is far OOB -> read() returns 0.
+TEST_CASE("SFU: out-of-range and malformed inputs stay bounded without crashing",
+          "[sfu][functional]") {
+    // RAW with a huge rs1: table_base(0) + rs1 wraps modulo the 1024-word
+    // depth. Only entry 0 is written, so both wrapped targets read as zero:
+    //   0xFFFFFFFF mod 1024 = 1023   (2^32 is a multiple of 1024)
+    //   5000       mod 1024 =  904   (5000 - 4*1024)
     LookupTable table(1024);
     table.write(0, 0xDEADBEEFu);
     REQUIRE(sfu_evaluate(table, FID_RAW, 0xFFFFFFFFu) == 0u);
-    REQUIRE(sfu_evaluate(table, FID_RAW, 5000u) == 0u);  // just past the BRAM
+    REQUIRE(sfu_evaluate(table, FID_RAW, 5000u) == 0u);
 
     // A malformed descriptor: CLZ_NORM (RECIP) with table_base near the top of
-    // the BRAM and 128 segments, so segment reads run off the end. OOB segment
-    // reads return 0; the evaluator must not fault. Build the descriptor word
-    // directly (bit layout per sfu_descriptor.h).
+    // the BRAM and 128 segments, so segment reads run off the end and wrap into
+    // the (zeroed) low table. The evaluator must not fault. Build the
+    // descriptor word directly (bit layout per sfu_descriptor.h).
     uint32_t desc = 0;
     desc |= static_cast<uint32_t>(sfu::PreMode::CLZ_NORM) << sfu::kPreShift;
     desc |= static_cast<uint32_t>(sfu::PostMode::SHR_E) << sfu::kPostShift;
     desc |= (7u & sfu::kLog2SegsMask) << sfu::kLog2SegsShift;      // 128 segs
     desc |= (1000u & sfu::kTableBaseMask) << sfu::kTableBaseShift; // near 1023
     table.set_descriptor(3, desc);
-    // Sweep a range of inputs — none should throw or read out of bounds.
+    // Sweep a range of inputs — none should throw or index past the table.
     for (uint32_t u = 1; u < 0x00100000u; u = (u << 1) | 1u) {
         volatile uint32_t r = sfu_evaluate(table, /*fid*/ 3, u);
         (void)r;

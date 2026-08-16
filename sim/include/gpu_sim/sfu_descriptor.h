@@ -31,10 +31,15 @@ constexpr uint32_t kNumDescriptors = 16;    // function descriptors (fn IDs 0..1
 constexpr uint32_t kImageWords     = kTableWords + kNumDescriptors;  // 1040
 
 // ---- Pipeline depth --------------------------------------------------------
-// Unified 5-stage PWL pipeline (spec sec 2.3 / 4.6): S0 PRE, S1 BRAM address,
-// S2 BRAM data, S3 DSP multiply, S4 DSP post-add + POST. The per-warp SFU
-// occupancy is ceil(WARP_SIZE / num_sfu_lanes) issue cycles + this drain.
-constexpr uint32_t SFU_PIPE_DEPTH = 5;
+// Unified 8-stage PWL lane pipeline (spec sec 2.3.4 / 4.6): S0 prep, S1
+// normalize, S2 table address, S3 table data, S4 interpolation operand setup,
+// S5 DSP multiply-accumulate, S6 POST shift, S7 POST fixup + result collect —
+// behind the descriptor-select face cycle. That face cycle is group 0's own
+// steer cycle and each later group steers during its predecessor's S0, so the
+// face falls inside the drain-group window rather than adding to this depth:
+// the per-warp SFU occupancy is ceil(WARP_SIZE / num_sfu_lanes) drain-group
+// cycles + this depth.
+constexpr uint32_t SFU_PIPE_DEPTH = 8;
 
 // ---- Descriptor mode enums (values match tools/sfu_tablegen.py) ------------
 

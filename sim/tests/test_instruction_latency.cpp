@@ -841,7 +841,7 @@ TEST_CASE("Writeback stall: iterative-unit countdown is frozen, not advanced",
 
         // Stat accounting is gated on the writeback stall (SfuUnit::commit
         // early-returns on a stalled cycle): the two frozen cycles must NOT be
-        // counted. busy_cycles therefore equals the occupancy (21), not the
+        // counted. busy_cycles therefore equals the occupancy (24), not the
         // occupancy + 2 stall cycles, and the op is counted exactly once. This
         // fails if the stats were bumped in evaluate()/accept() instead of the
         // gated commit(), or if the freeze re-counted the re-evaluated cycles.
