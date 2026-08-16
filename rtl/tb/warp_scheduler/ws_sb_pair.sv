@@ -1,0 +1,189 @@
+// ws_sb_pair — TESTBENCH-ONLY wiring node for the P43 issue pair: one
+// `warp_scheduler` and one `scoreboard`, connected exactly as the composed
+// machine connects them, with every remaining face brought out to the TB.
+//
+// NOT SYNTHESIZABLE COLLATERAL and not part of any `.f` design list: it lives
+// under rtl/tb/ because Verilator needs a single top and the pair has two
+// modules. The synthesizable node that carries this wiring for real is
+// `rtl/core/issue_cluster.sv`, which composes the pair with the spine.
+//
+// The four wires between the two units are the whole of their contract
+// (spec §8, §4.3): the scheduler's set/increment faces forward, the
+// scoreboard's committed planes back. Everything else — the arbiter's `cmt_*`
+// clear, the three completion families, the head face, the occupancy pins,
+// the panic pins — is TB-driven, which is what lets one scenario drive an
+// increment and a completion on the same cycle.
+module ws_sb_pair #(
+    parameter int unsigned NUM_WARPS = issue_pkg::NUM_WARPS,
+    parameter int unsigned GATHER_ENTRIES = 4,
+    parameter int unsigned LDST_FIFO_ENTRIES = 4,
+    parameter int unsigned SMEM_FIFO_DEPTH   = 4,
+    parameter int unsigned TENSOR_FIFO_DEPTH = 128,
+    parameter int unsigned COPY_FIFO_DEPTH   = 16,
+    parameter int unsigned LC_W = 16
+) (
+    input  logic                                   clk,
+    input  logic                                   rst_n,
+
+    // ---- scheduler upstream faces (TB-driven) -----------------------------
+    input  logic [NUM_WARPS-1:0]                   hd_valid_q,
+    input  logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd_entry_q,
+    input  logic [NUM_WARPS-1:0][dispatch_pkg::LANES-1:0] mask_q,
+    output logic [NUM_WARPS-1:0]                   hd_pop,
+    input  logic                                   deact_valid_q,
+    input  logic [issue_pkg::WARP_W-1:0]           deact_warp_q,
+    input  logic [NUM_WARPS-1:0]                   bs_clear,
+    input  logic [NUM_WARPS-1:0]                   rdz_clear,
+    input  logic                                   panic_issue_inhibit,
+    input  logic                                   fl_flush,
+
+    // ---- occupancy / verdict pins (TB-driven) -----------------------------
+    input  logic                                   dv_busy_q,
+    input  logic [$clog2(TENSOR_FIFO_DEPTH+1)-1:0] ten_size_q,
+    input  logic [$clog2(TENSOR_FIFO_DEPTH+1):0]   ten_pushes_q,
+    input  logic [$clog2(COPY_FIFO_DEPTH+1)-1:0]   cp_size_q,
+    input  logic [$clog2(COPY_FIFO_DEPTH+1):0]     cp_pushes_q,
+    input  logic                                   cp_full_q,
+    input  logic [$clog2(LDST_FIFO_ENTRIES+1)-1:0] st_fifo_count_q,
+    input  logic [$clog2(LDST_FIFO_ENTRIES+1):0]   st_fifo_pushes_q,
+    input  logic [$clog2(SMEM_FIFO_DEPTH+1)-1:0]   sm_fifo_size_q,
+    input  logic [$clog2(SMEM_FIFO_DEPTH+1):0]     sm_completions_q,
+    input  logic                                   sm_store_path_quiescent_q,
+    input  logic [1:0]                             par_conflict,
+    input  logic                                   wb_stall,
+
+    // ---- scoreboard TB-driven faces ---------------------------------------
+    input  logic                                   cmt_valid_q,
+    input  logic [issue_pkg::WARP_W-1:0]           cmt_warp_q,
+    input  logic [dispatch_pkg::DEST_W-1:0]        cmt_dest_q,
+    input  logic                                   tcomp_valid,
+    input  logic [issue_pkg::WARP_W-1:0]           tcomp_warp,
+    input  logic                                   ccomp_valid_q,
+    input  logic [issue_pkg::WARP_W-1:0]           ccomp_warp_q,
+    input  logic                                   gdec_valid,
+    input  logic [issue_pkg::WARP_W-1:0]           gdec_warp,
+    input  logic                                   eret_valid_q,
+    input  logic [issue_pkg::WARP_W-1:0]           eret_warp_q,
+
+    // ---- scheduler observables --------------------------------------------
+    output logic                                   is_valid_q,
+    output dispatch_pkg::dispatch_bundle_t         is_bundle_q,
+    output logic [11:0]                            tmrow_q,
+    output logic                                   swb_valid_q,
+    output logic [LC_W-1:0]                        swb_deadline_q,
+    output logic [LC_W-1:0]                        logical_cycle_q,
+    output logic                                   pf_valid_q,
+    output logic [issue_pkg::WARP_W-1:0]           pf_warp_q,
+    output logic [3:0]                             pf_cause_q,
+    output logic [NUM_WARPS-1:0][issue_pkg::OUTCOME_W-1:0] diag_q,
+
+    // ---- pair-internal faces, also observed --------------------------------
+    output logic                                   sb_set_en,
+    output logic [issue_pkg::WARP_W-1:0]           sb_set_warp,
+    output logic [dispatch_pkg::DEST_W-1:0]        sb_set_reg,
+    output logic                                   tinc_en,
+    output logic                                   cinc_en,
+    output logic                                   linc_en,
+    output logic [issue_pkg::WARP_W-1:0]           linc_warp,
+
+    // ---- scoreboard committed planes ---------------------------------------
+    output logic [NUM_WARPS-1:0][dispatch_pkg::NUM_REGS-1:0] pending_q,
+    output logic [NUM_WARPS-1:0][issue_pkg::OUTSTANDING_W-1:0] outstanding_tensor_q,
+    output logic [NUM_WARPS-1:0][issue_pkg::OUTSTANDING_W-1:0] outstanding_copy_q,
+    output logic [NUM_WARPS-1:0][issue_pkg::OUTSTANDING_W-1:0] outstanding_lsu_q
+);
+
+    logic [issue_pkg::WARP_W-1:0] tinc_warp;
+    logic [issue_pkg::WARP_W-1:0] cinc_warp;
+
+    warp_scheduler #(
+        .NUM_WARPS         (NUM_WARPS),
+        .GATHER_ENTRIES    (GATHER_ENTRIES),
+        .LDST_FIFO_ENTRIES (LDST_FIFO_ENTRIES),
+        .SMEM_FIFO_DEPTH   (SMEM_FIFO_DEPTH),
+        .TENSOR_FIFO_DEPTH (TENSOR_FIFO_DEPTH),
+        .COPY_FIFO_DEPTH   (COPY_FIFO_DEPTH),
+        .LC_W              (LC_W)
+    ) u_sched (
+        .clk                       (clk),
+        .rst_n                     (rst_n),
+        .hd_valid_q                (hd_valid_q),
+        .hd_entry_q                (hd_entry_q),
+        .mask_q                    (mask_q),
+        .hd_pop                    (hd_pop),
+        .deact_valid_q             (deact_valid_q),
+        .deact_warp_q              (deact_warp_q),
+        .bs_clear                  (bs_clear),
+        .rdz_clear                 (rdz_clear),
+        .panic_issue_inhibit       (panic_issue_inhibit),
+        .fl_flush                  (fl_flush),
+        .dv_busy_q                 (dv_busy_q),
+        .ten_size_q                (ten_size_q),
+        .ten_pushes_q              (ten_pushes_q),
+        .cp_size_q                 (cp_size_q),
+        .cp_pushes_q               (cp_pushes_q),
+        .cp_full_q                 (cp_full_q),
+        .st_fifo_count_q           (st_fifo_count_q),
+        .st_fifo_pushes_q          (st_fifo_pushes_q),
+        .sm_fifo_size_q            (sm_fifo_size_q),
+        .sm_completions_q          (sm_completions_q),
+        .sm_store_path_quiescent_q (sm_store_path_quiescent_q),
+        .par_conflict              (par_conflict),
+        .pending_q                 (pending_q),
+        .outstanding_tensor_q      (outstanding_tensor_q),
+        .outstanding_copy_q        (outstanding_copy_q),
+        .outstanding_lsu_q         (outstanding_lsu_q),
+        .sb_set_en                 (sb_set_en),
+        .sb_set_warp               (sb_set_warp),
+        .sb_set_reg                (sb_set_reg),
+        .tinc_en                   (tinc_en),
+        .tinc_warp                 (tinc_warp),
+        .cinc_en                   (cinc_en),
+        .cinc_warp                 (cinc_warp),
+        .linc_en                   (linc_en),
+        .linc_warp                 (linc_warp),
+        .is_valid_q                (is_valid_q),
+        .is_bundle_q               (is_bundle_q),
+        .tmrow_q                   (tmrow_q),
+        .swb_valid_q               (swb_valid_q),
+        .swb_deadline_q            (swb_deadline_q),
+        .logical_cycle_q           (logical_cycle_q),
+        .pf_valid_q                (pf_valid_q),
+        .pf_warp_q                 (pf_warp_q),
+        .pf_cause_q                (pf_cause_q),
+        .diag_q                    (diag_q),
+        .wb_stall                  (wb_stall)
+    );
+
+    scoreboard #(
+        .NUM_WARPS (NUM_WARPS)
+    ) u_sb (
+        .clk                  (clk),
+        .rst_n                (rst_n),
+        .sb_set_en            (sb_set_en),
+        .sb_set_warp          (sb_set_warp),
+        .sb_set_reg           (sb_set_reg),
+        .cmt_valid_q          (cmt_valid_q),
+        .cmt_warp_q           (cmt_warp_q),
+        .cmt_dest_q           (cmt_dest_q),
+        .tinc_en              (tinc_en),
+        .tinc_warp            (tinc_warp),
+        .tcomp_valid          (tcomp_valid),
+        .tcomp_warp           (tcomp_warp),
+        .cinc_en              (cinc_en),
+        .cinc_warp            (cinc_warp),
+        .ccomp_valid_q        (ccomp_valid_q),
+        .ccomp_warp_q         (ccomp_warp_q),
+        .linc_en              (linc_en),
+        .linc_warp            (linc_warp),
+        .gdec_valid           (gdec_valid),
+        .gdec_warp            (gdec_warp),
+        .eret_valid_q         (eret_valid_q),
+        .eret_warp_q          (eret_warp_q),
+        .pending_q            (pending_q),
+        .outstanding_tensor_q (outstanding_tensor_q),
+        .outstanding_copy_q   (outstanding_copy_q),
+        .outstanding_lsu_q    (outstanding_lsu_q)
+    );
+
+endmodule

@@ -189,6 +189,44 @@ driven with legal traffic). ECALL deactivation wires opcol→scheduler.
 - **C3 — pipelined issue (decide/act).** +1 on the issue path; changes every
   end-to-end trace anchor. User decision, priced only if P43 rounds demand it.
 
+## Execution ledger (amendments + registered divergences, updated as phases land)
+
+**Amendments (orchestrator, flagged for veto):**
+- **A1 (Phase 0)** — D1 scoped to global-path loads (see D1's RESOLVED text).
+- **A2 (Phase 1)** — the per-warp copy-shape file and CPASYNC's S/L/R/mode
+  snapshot move to the DISPATCH side (spec §2.7.1 amended): S/{L,R,mode} are
+  register *values*, unobtainable at issue; the in-order single-slot opcol
+  makes dispatch-point application observationally identical to issue-point
+  (per-warp state, single issue) — including the same-warp back-to-back
+  CPSHAPE→CPASYNC case a scheduler-resident file would get wrong. Physical
+  home lands with the Phase 2 composition; the scheduler keeps cinc + the
+  occupancy gate. The sim stays at issue via its oracle — no divergence.
+
+**Registered divergences / open items (Phase 4 dispositions unless noted):**
+- **L1** — global LDST occupancy gate is up to ONE ENTRY more conservative
+  than the sim mid-walk (`st_fifo_count_q` opens at first beat,
+  `st_fifo_pushes_q` counts at meta push). Overflow-safe; cycle-visible only
+  under full-FIFO pressure.
+- **L2** — per-path issued/occupancy accounting (global vs shared split;
+  shared in-transit measured from `completions_q`) vs the sim's single
+  combined `ldst_issued_total_`. Producers publish per-path totals; a
+  combined RTL counter would diverge unboundedly.
+- **L3** — the §5.7 barrier-release AND (`store_path_quiescent_q`) has no
+  sim counterpart; an RTL release can land later than the sim's whenever the
+  store path is non-quiescent. Spec-mandated RTL obligation.
+- **L4** — timing row 30b's consumer is missing: `smem_unit` ships no
+  deadline-hold face, so a reserved SHLD presents at completion rather than
+  at its reserved slot (a one-late cascade risk at the arbiter). The
+  reservation side is implemented in full issue-side; the hold face is owed
+  to `smem_unit` at integration (out of this plan's scope; tracked here so
+  it cannot silently drop).
+- **L5** — `fl_flush` deliberately does NOT clear the four issued-total
+  counters (no RTL producer has a flush port; clearing one side corrupts
+  every modular difference). Post-panic restart is `rst_n`; drain semantics
+  belong to the host-interface campaign (D5).
+- **L6** — `pf_cause_q` for EBREAK is a placeholder 0x0 (the §4.8.2 r31 read
+  needs a GPRF port this stage lacks) — panic-campaign item (D5).
+
 ## Phases and staffing
 
 Per the standing staffing rule: **Opus sub-agents implement**; the orchestrator

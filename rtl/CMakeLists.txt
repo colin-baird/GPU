@@ -2425,3 +2425,83 @@ if(BUILD_TESTS)
                  TOP synth_probe_dsp_pressure3
                  FLIST synth_probe_dsp_pressure3.f)
 endif()
+
+
+# --- Issue stage (spec 4.3/4.7/8): issue_pkg + scoreboard -------------------
+# Registered as one self-contained appended block (L0 gate + the smoke TB in
+# both X modes), the spine's convention. issue_pkg has no top of its own --
+# packages are linted and parse-smoked as the first entries of every list that
+# carries them, exactly as dispatch_pkg is; scoreboard.f carries both.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME scoreboard TOP scoreboard FLIST scoreboard.f)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # SMOKE coverage only (rtl/CLAUDE.md's settle-first rule -- the issue pair
+    # is in its exploration window): the reference is hand-derived from
+    # spec 8 -- never the DUT and never the simulator. The full ladder
+    # (directed L1 + SVA on the enumerated contract points, L2 replay from the
+    # 4.8 issue/WB capture, L3 lockstep vs the sim Scoreboard) is owed at
+    # settle. Both X modes (rule 5).
+    rtl_read_filelist(_SCOREBOARD_FILES scoreboard.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_sb tb_rtl_scoreboard_x${xmode})
+        add_executable(${_tb_sb} tb/scoreboard/tb_scoreboard.cpp)
+        target_link_libraries(${_tb_sb} PRIVATE catch_main)
+        target_include_directories(${_tb_sb} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common)
+        verilate(${_tb_sb}
+                 SOURCES ${_SCOREBOARD_FILES}
+                 TOP_MODULE scoreboard
+                 PREFIX Vscoreboard
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_scoreboard_x${xmode} COMMAND ${_tb_sb})
+    endforeach()
+endif()
+
+# --- Issue stage (spec 4.3/4.7/4.9/8): warp_scheduler ------------------------
+# The scheduler's own L0 gate is the unit alone (its file list carries
+# dispatch_pkg, issue_pkg, common/prio_lowest_oh and the unit -- no storage
+# wrapper, so 0 M10K / 0 MLAB / 0 DSP by construction).
+if(BUILD_TESTS)
+    add_rtl_unit(NAME warp_scheduler TOP warp_scheduler FLIST warp_scheduler.f)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # SMOKE coverage only (rtl/CLAUDE.md's settle-first rule -- the issue pair
+    # is in its exploration window): the expectations are hand-derived from
+    # spec 4.3/4.7/4.9/8 -- never the DUT and never the simulator. The full
+    # ladder (directed L1 + SVA on the enumerated contract points, L2 replay
+    # from the 4.8 issue/WB capture, L3 lockstep vs the sim WarpScheduler) is
+    # owed at settle.
+    #
+    # The DUT is the PAIR (P43): scheduler + scoreboard wired through
+    # tb/warp_scheduler/ws_sb_pair.sv, a testbench-only wiring node -- Verilator
+    # takes one top, and the synthesizable node that carries this wiring for
+    # real is issue_cluster.sv (phase 2). Both X modes (rule 5).
+    rtl_read_filelist(_WS_FILES warp_scheduler.f)
+    rtl_read_filelist(_SB_FILES scoreboard.f)
+    set(_WS_PAIR_FILES ${_WS_FILES})
+    foreach(_f IN LISTS _SB_FILES)
+        if(NOT _f IN_LIST _WS_PAIR_FILES)
+            list(APPEND _WS_PAIR_FILES ${_f})
+        endif()
+    endforeach()
+    list(APPEND _WS_PAIR_FILES
+         ${CMAKE_CURRENT_SOURCE_DIR}/tb/warp_scheduler/ws_sb_pair.sv)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_ws tb_rtl_warp_scheduler_x${xmode})
+        add_executable(${_tb_ws} tb/warp_scheduler/tb_warp_scheduler.cpp)
+        target_link_libraries(${_tb_ws} PRIVATE catch_main)
+        target_include_directories(${_tb_ws} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common)
+        verilate(${_tb_ws}
+                 SOURCES ${_WS_PAIR_FILES}
+                 TOP_MODULE ws_sb_pair
+                 PREFIX Vws_sb_pair
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_warp_scheduler_x${xmode} COMMAND ${_tb_ws})
+    endforeach()
+endif()

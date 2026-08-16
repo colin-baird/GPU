@@ -329,11 +329,23 @@ attributes, **all import forms** (see § Imports), bare genvar for-loops
 **inline genvar declarations in the loop header** (`for (genvar i = …)` —
 Quartus Lite error 10170 treats `genvar` there as a misplaced keyword;
 declare `genvar i;` before the `generate` region, P20 finding),
-and apostrophe casts (`N'(…)`, `signed'(…)` — use `$signed()`/`$unsigned()`
-and replication-concat sign-extension instead) are out, as is a
+and apostrophe casts in expression/datapath positions (`N'(…)`,
+`signed'(…)` — use `$signed()`/`$unsigned()` and replication-concat
+sign-extension there) are out, as is a
 **package-to-package reference** (`pkg::name` inside another package's body
 — see § Packages); `pkg::name` references from a module, packages, packed
-structs with vector fields, and unpacked internal arrays are in. The OSS CAD
+structs with vector fields, and unpacked internal arrays are in.
+**Apostrophe size casts in CONSTANT contexts — localparam initializers —
+are permitted**: they pass both frontends (fit-confirmed by the divide
+unit's P39 harvest) and Verilator `-Wall` makes width-explicit localparams
+impossible without them (an uncast literal is implicit 32-bit and trips
+WIDTHTRUNC); keep them out of every non-constant position.
+**A struct-member select of an array element (`array[idx].field`, packed
+or unpacked) is out**: the yosys default frontend does not resolve it and
+**silently invents an implicitly-declared net** instead of erroring — a
+wrong-netlist hazard, not a syntax error. Slice the element into a scalar
+struct variable per generate block, or select from a flat vector, and let
+the member select apply only to scalar struct names. The OSS CAD
 Suite also ships the yosys `slang` plugin (a full SystemVerilog
 frontend) — the escape hatch for `rtl/formal/` files, not a license to
 widen the synthesizable subset.
