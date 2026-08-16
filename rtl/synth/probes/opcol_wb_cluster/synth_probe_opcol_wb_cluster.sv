@@ -108,6 +108,10 @@ module synth_probe_opcol_wb_cluster (
     dispatch_pkg::dispatch_bundle_t dp_bundle_q;
     logic [OPERAND_W-1:0] dp_op_a_q;
     logic [OPERAND_W-1:0] dp_op_b_q;
+    // The sec 6.5 retirement face rides the dispatch rank; it joins the
+    // capture rank below so the probe prices the real unit, not a pruned one.
+    logic                 deact_valid_q;
+    logic [WARP_W-1:0]    deact_warp_q;
     logic                 cmt_valid_q;
     logic [WARP_W-1:0]    cmt_warp_q;
     logic [DEST_W-1:0]    cmt_dest_q;
@@ -128,6 +132,8 @@ module synth_probe_opcol_wb_cluster (
         .dp_bundle_q   (dp_bundle_q),
         .dp_op_a_q     (dp_op_a_q),
         .dp_op_b_q     (dp_op_b_q),
+        .deact_valid_q (deact_valid_q),
+        .deact_warp_q  (deact_warp_q),
         .wbr_valid_q   (wbr_v_q),
         .wbr_warp_q    (ctrl_q[F_WBR_WARP +: WARP_W]),
         .wbr_dest_q    (ctrl_q[F_WBR_DEST +: DEST_W]),
@@ -169,6 +175,7 @@ module synth_probe_opcol_wb_cluster (
     // real consumer pays (the P32/P33 round-history lesson, applied
     // uniformly). The fold below reduces the RANK a cycle later.
     localparam int unsigned CAP_W = 1 + BUNDLE_W + 2 * OPERAND_W
+                                    + 1 + WARP_W
                                     + 1 + WARP_W + DEST_W + LANES
                                     + 1 + 1 + 1 + 1 + NFIX + 1;
     logic [CAP_W-1:0] out_cap_q;
@@ -178,6 +185,7 @@ module synth_probe_opcol_wb_cluster (
         end else begin
             out_cap_q <= {dp_valid_q, BUNDLE_W'(dp_bundle_q),
                           dp_op_a_q, dp_op_b_q,
+                          deact_valid_q, deact_warp_q,
                           cmt_valid_q, cmt_warp_q, cmt_dest_q, cmt_mask_q,
                           was_stalled_q, wb_stall,
                           wbr_accept, swb_take, fx_take, dv_take};

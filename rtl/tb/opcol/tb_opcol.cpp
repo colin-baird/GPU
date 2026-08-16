@@ -208,6 +208,53 @@ TEST_CASE("opcol: the writeback stall freezes the rank and the read drive") {
     expect_bundle_eq(dp_bundle(dut), op2);
 }
 
+TEST_CASE("opcol: a dispatched SYSTEM op retires its warp beside the face") {
+    // §6.5: the hardware marks the warp inactive AT DISPATCH, so the
+    // retirement pulse belongs to the dispatch rank — same edge, same freeze,
+    // one non-frozen cycle wide. UNIT_SYSTEM identifies ECALL exactly: every
+    // other SYSTEM-opcode instruction is issue-consumed by the scheduler
+    // (§4.3) and never reaches a dispatch face.
+    Vopcol dut;
+    reset(dut);
+
+    Bundle e;
+    e.warp = 6;
+    e.unit = Unit::kSystem;
+    e.has_rd = false;
+    drive_issue(dut, e);
+    dut.eval();
+    CHECK(dut.deact_valid_q == 0);   // not yet dispatched
+
+    tick(dut);
+    Bundle alu;
+    alu.warp = 2;
+    alu.unit = Unit::kAlu;
+    alu.has_rd = true;
+    alu.rd = 4;
+    drive_issue(dut, alu);
+    dut.eval();
+    CHECK(dut.dp_valid_q == 1);
+    CHECK(dut.deact_valid_q == 1);
+    CHECK(dut.deact_warp_q == e.warp);
+
+    // A stall holds the rank, so the pulse holds with it — its consumer is
+    // frozen by the same wire and consumes it exactly once.
+    dut.wb_stall = 1;
+    for (int i = 0; i < 2; i++) {
+        dut.eval();
+        CHECK(dut.deact_valid_q == 1);
+        CHECK(dut.deact_warp_q == e.warp);
+        tick(dut);
+    }
+    dut.wb_stall = 0;
+    tick(dut);
+    dut.is_valid_q = 0;
+    dut.eval();
+    // The ALU op dispatched: the face falls with the rank it rides on.
+    CHECK(dut.dp_valid_q == 1);
+    CHECK(dut.deact_valid_q == 0);
+}
+
 TEST_CASE("opcol: randomized issue/stall stream matches the mirror") {
     Vopcol dut;
     reset(dut);

@@ -101,6 +101,10 @@ module synth_probe_gprf_opcol (
     dispatch_pkg::dispatch_bundle_t dp_bundle_q;
     logic [OPERAND_W-1:0] dp_op_a_q;
     logic [OPERAND_W-1:0] dp_op_b_q;
+    // The sec 6.5 retirement face rides the dispatch rank; it joins the fold
+    // below so the probe prices the real unit rather than a pruned one.
+    logic                 deact_valid_q;
+    logic [WARP_W-1:0]    deact_warp_q;
 
     opcol u_opcol (
         .clk         (clk),
@@ -113,9 +117,11 @@ module synth_probe_gprf_opcol (
         .gr_en_b     (gr_en_b),
         .gr_warp_b   (gr_warp_b),
         .gr_reg_b    (gr_reg_b),
-        .dp_valid_q  (dp_valid_q),
-        .dp_bundle_q (dp_bundle_q),
-        .wb_stall    (stall_q)
+        .dp_valid_q    (dp_valid_q),
+        .dp_bundle_q   (dp_bundle_q),
+        .deact_valid_q (deact_valid_q),
+        .deact_warp_q  (deact_warp_q),
+        .wb_stall      (stall_q)
     );
 
     gprf_file #(
@@ -157,7 +163,8 @@ module synth_probe_gprf_opcol (
     end
 
     // ---- output fold -------------------------------------------------------
-    localparam int unsigned FOLD_SRC_W  = 1 + BUNDLE_W + 2 * OPERAND_W;
+    localparam int unsigned FOLD_SRC_W  = 1 + BUNDLE_W + 2 * OPERAND_W
+                                          + 1 + WARP_W;
     localparam int unsigned FOLD_PARTS  = 8;
     localparam int unsigned FOLD_PART_W = (FOLD_SRC_W + FOLD_PARTS - 1)
                                           / FOLD_PARTS;
@@ -166,6 +173,7 @@ module synth_probe_gprf_opcol (
     logic [FOLD_PAD_W-1:0] fold_src;
     assign fold_src = {{(FOLD_PAD_W - FOLD_SRC_W){1'b0}},
                        dp_valid_q, BUNDLE_W'(dp_bundle_q),
+                       deact_valid_q, deact_warp_q,
                        op_cap_q};
 
     logic [FOLD_PARTS-1:0] fold_p_q;

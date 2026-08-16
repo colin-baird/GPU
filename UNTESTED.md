@@ -445,3 +445,11 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **Why the window is open:** microarchitectural iteration ahead (P43 timing rounds, P44 composition); per the settle-first rule verification is smoke-scope only (54-scenario pair TB + 10-scenario scoreboard TB, both X modes, spec-derived references). Owed at settle: directed L1 + SVA on the enumerated contract points (the ≤1-due bitmap invariant FIRST — it becomes mechanically checkable at the P44 composition), mutation arms, L2 replay (needs the §4.8 issue-boundary capture extended with the scheduler's decision cycle/diagnostics/op/imm), L3 lockstep vs the sim's `WarpScheduler`/`Scoreboard`.
 - **SYNTH-PENDING:** P43 (`rtl-warp-scheduler`, the pair standalone, 150 MHz hard / 0 M10K / 0 MLAB / 0 DSP) and P44 (`rtl-issue-cluster`, resources hard 64 M10K exact / 0 DSP, timing informational) not yet submitted.
 - **Test priority:** high (the issue stage is the producer every TB-driven face in the tree waits on)
+
+### RTL opcol deact face: P32/P34 fit harvests stale; SYNTH-PENDING
+
+- **Date:** 2026-08-15
+- **Commit:** (this change)
+- **What changed:** `opcol.sv` gained the §6.5 dispatch-point ECALL deactivation pulse (`deact_valid_q` + the `dp_bundle_q.warp` alias), exported through `opcol_wb_cluster` and folded into the P32/P34 probe tops.
+- **Why untested (SYNTH-PENDING):** the P32/P34 harvested netlists predate the face (+1 flop, widened fold); storage/DSP categories unchanged by construction. The next tier-2 pass over either probe clears this; P44 (which composes the same units) also covers it in practice.
+- **Test priority:** low

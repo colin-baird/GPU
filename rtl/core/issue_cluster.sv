@@ -1,0 +1,526 @@
+// issue_cluster — the composed issue→execute→writeback loop (spec §4.3–§4.7,
+// §8): `warp_scheduler` + `scoreboard` + the spine (`opcol` + `gprf_file` +
+// `wb_arbiter`) + `alu_unit` + `divide_unit`, WIRES ONLY. It is the first DUT
+// in the tree that closes the machine's own loop: an instruction is selected
+// from a warp's buffer head, presents on the issue face, collects its
+// operands, executes, arbitrates for the single writeback port, commits into
+// the register file, and clears its own scoreboard pending bit — with no
+// modeled scheduler, no modeled arbiter and no modeled register image
+// anywhere in the path.
+//
+// WHAT CLOSING THE LOOP BUYS. Three contracts that were TB-legality
+// obligations in every earlier composition become MECHANICAL here:
+//   - §4.7's central arbiter input contract — at most one DUE writeback (one
+//     fixed client valid, or the divide due) presents on any cycle. It is now
+//     enforced by the real §4.3 writeback bitmap rather than by a TB's model
+//     of one (wb_arbiter.sv:9-16).
+//   - §7's GPRF input contract — no read and write of one {warp, register} in
+//     one cycle. It is now enforced by the real §8 pending discipline.
+//   - §4.3's branch shadow closes through `alu_unit`'s real `bs_clear`
+//     correct-resolve pulse, and §6.5's ECALL retirement through `opcol`'s
+//     real `deact_*` pulse.
+//
+// COMPOSITION SCOPE (the campaign's non-goals). MULTIPLY, SFU, LDST, SMEM,
+// TENSOR and COPY are NOT composed: their dispatch-side consumption is the
+// broadcast dispatch face exported below (§4.5's pull model — a unit that is
+// not here simply does not self-select), and their backward faces stay at the
+// cluster edge, TB-driven with legal traffic. Every such pin below is
+// pin-for-pin its real producer's, so integration is wiring:
+//   - the four FIFO-occupancy pin pairs (§4.3's gates) and the TMEM
+//     row-parity verdict;
+//   - the four scoreboard completion faces (§4.6.1, §4.6.2, §5.2/§5.2.1);
+//   - the writeback arbiter's gather and SMEM client faces, and the two
+//     UNUSED fixed client faces (MUL = FIXED_MUL, SFU = FIXED_SFU — the fixed
+//     array is three wide and the ALU holds index FIXED_ALU). A TB that
+//     presents on those two faces owes the §4.3 bitmap discipline the
+//     scheduler enforces for the ALU: present only at the slot the issue that
+//     produced the result reserved.
+// The front end (fetch/decode's instruction buffers and PC redirect, D4), the
+// reconvergence unit (the active masks and the JOIN outcome, D3) and the
+// panic controller (D5) do not exist; their faces are likewise real ports
+// here, tagged PROVISIONAL.
+//
+// NO LOGIC LIVES HERE. The only non-instantiation statements are the packed
+// client-major assembly of the arbiter's three-wide fixed-client vectors
+// (§4.7's port shape) and the deactivation-warp alias — fan-wiring, not
+// behavior. Storage is the members': 64 M10K (`gprf_file`'s bank replicas)
+// and nothing else — 0 MLAB, 0 DSP.
+module issue_cluster #(
+    parameter int unsigned NUM_WARPS = issue_pkg::NUM_WARPS,
+
+    // The scheduler's §4.3 gate geometry, forwarded verbatim (see
+    // `warp_scheduler`'s parameter comments — each occupancy cap must track
+    // its producer's own depth at integration). NUM_WARPS additionally must
+    // equal `dispatch_pkg::NUM_WARPS`: the spine and the execution units read
+    // that copy, and a mismatch shows up as a port-width error here.
+    parameter int unsigned GATHER_ENTRIES    = 4,
+    parameter int unsigned LDST_FIFO_ENTRIES = 4,
+    parameter int unsigned SMEM_FIFO_DEPTH   = 4,
+    parameter int unsigned TENSOR_FIFO_DEPTH = 128,
+    parameter int unsigned COPY_FIFO_DEPTH   = 16,
+    parameter int unsigned LC_W              = 16
+) (
+    input  logic                                   clk,
+    input  logic                                   rst_n,
+
+    // ---- instruction-buffer head face in (REGISTERED forward) -------------
+    // PROVISIONAL (D4): the per-warp buffers belong to fetch/decode. One head
+    // entry per warp, flat (`issue_pkg::ib_entry_t` per slice), with the
+    // per-warp active mask riding beside it (D3).
+    input  logic [NUM_WARPS-1:0]                   hd_valid_q,
+    input  logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd_entry_q,
+    input  logic [NUM_WARPS-1:0][dispatch_pkg::LANES-1:0] mask_q,
+    // Buffer pop out (COMBINATIONAL backward): the selected warp's one-cycle
+    // pulse; nothing pops on a frozen or inhibited cycle.
+    output logic [NUM_WARPS-1:0]                   hd_pop,
+
+    // ---- front-end control in --------------------------------------------
+    // `rdz_clear` is fetch's redirect-applied branch-shadow clear
+    // (COMBINATIONAL backward, §4.3) — PROVISIONAL. The other shadow clear,
+    // the ALU's correct-resolve, is INTERNAL here.
+    input  logic [NUM_WARPS-1:0]                   rdz_clear,
+    // Panic control (§4.8.1): `panic_issue_inhibit` COMBINATIONAL backward,
+    // `fl_flush` REGISTERED forward. PROVISIONAL (D5). CONTRACT: an inhibit
+    // without the same-cycle flush lets the held issue present once more
+    // (`warp_scheduler` header).
+    input  logic                                   panic_issue_inhibit,
+    input  logic                                   fl_flush,
+
+    // ---- unit occupancy pins in (REGISTERED forward, §4.3) ----------------
+    // The four FIFO-occupancy gates' producer pins, each a committed depth
+    // plus a free-running WRAPPING push (or completion) total the scheduler
+    // takes a MODULAR difference against. Real producers at integration:
+    // `tensor_cmd_fe`, `copy_engine`, `lsu_cluster`, `smem_unit`.
+    input  logic [$clog2(TENSOR_FIFO_DEPTH+1)-1:0] ten_size_q,
+    input  logic [$clog2(TENSOR_FIFO_DEPTH+1):0]   ten_pushes_q,
+    input  logic [$clog2(COPY_FIFO_DEPTH+1)-1:0]   cp_size_q,
+    input  logic [$clog2(COPY_FIFO_DEPTH+1):0]     cp_pushes_q,
+    input  logic                                   cp_full_q,
+    input  logic [$clog2(LDST_FIFO_ENTRIES+1)-1:0] st_fifo_count_q,
+    input  logic [$clog2(LDST_FIFO_ENTRIES+1):0]   st_fifo_pushes_q,
+    input  logic [$clog2(SMEM_FIFO_DEPTH+1)-1:0]   sm_fifo_size_q,
+    input  logic [$clog2(SMEM_FIFO_DEPTH+1):0]     sm_completions_q,
+    input  logic                                   sm_store_path_quiescent_q,
+    // The tensor orchestrator's published two-ahead drain-read row parity
+    // (§4.3's TMEMRD gate, §7.1). PROVISIONAL: the lookahead pin does not
+    // exist on `tensor_cmd_fe` yet.
+    input  logic [1:0]                             par_conflict,
+
+    // ---- scoreboard completion faces in (§4.6.1/§4.6.2/§5.2, §8) ----------
+    // The three outstanding-counter families' decrement edges, each
+    // pin-for-pin its producer's: `tensor_cmd_fe`'s COMBINATIONAL-backward
+    // completion (row 22), `copy_engine`'s REGISTERED pulse (row 26), and the
+    // LSU's two — the gather file's COMBINATIONAL release (row 28) and the
+    // coalescer's REGISTERED entry-retire (row 29).
+    input  logic                                   tcomp_valid,
+    input  logic [issue_pkg::WARP_W-1:0]           tcomp_warp,
+    input  logic                                   ccomp_valid_q,
+    input  logic [issue_pkg::WARP_W-1:0]           ccomp_warp_q,
+    input  logic                                   gdec_valid,
+    input  logic [issue_pkg::WARP_W-1:0]           gdec_warp,
+    input  logic                                   eret_valid_q,
+    input  logic [issue_pkg::WARP_W-1:0]           eret_warp_q,
+
+    // ---- dispatch face out (REGISTERED forward, §4.4/§4.5) ----------------
+    // A REAL cluster edge, not observability: the un-composed execution units
+    // (MULTIPLY, SFU, LDST, SMEM, TENSOR, COPY) are exactly the consumers of
+    // this broadcast face, and each self-selects on `dp_bundle_q.unit`. The
+    // operand vectors are `gprf_file`'s read-data registers, valid the same
+    // cycle as the sideband.
+    output logic                                   dp_valid_q,
+    output dispatch_pkg::dispatch_bundle_t         dp_bundle_q,
+    output logic [dispatch_pkg::OPERAND_W-1:0]     dp_op_a_q,
+    output logic [dispatch_pkg::OPERAND_W-1:0]     dp_op_b_q,
+
+    // ---- ALU-side provisional faces --------------------------------------
+    // The JOIN outcome the reconvergence unit will answer with (§2.6, D3) and
+    // the TMEMRD row the tensor orchestrator will return (§7.1), both
+    // TB-driven; the branch redirect fetch will apply (§4.2) and the
+    // divergence-stack push (§2.6), both TB-observed. Note the two `dv`
+    // prefixes below have different producers: `dv_push*` is the ALU's
+    // divergence push, `dv_valid_q`/`dv_due_q`/`dv_busy_q` the divide unit's
+    // client and occupancy faces.
+    input  logic                                   jn_valid,
+    input  dispatch_pkg::alu_join_e                jn_outcome,
+    input  logic [31:0]                            jn_next_pc,
+    input  logic [dispatch_pkg::JOIN_N_W-1:0]      jn_drain_n,
+    output logic                                   tm_req,
+    output logic [11:0]                            tm_req_row,
+    input  logic [dispatch_pkg::OPERAND_W-1:0]     tm_row,
+    output logic                                   rdr_valid,
+    output logic [dispatch_pkg::WARP_W-1:0]        rdr_warp,
+    output logic [31:0]                            rdr_target,
+    output logic                                   dv_push,
+    output logic [dispatch_pkg::WARP_W-1:0]        dv_push_warp,
+    output logic [31:0]                            dv_push_other_pc,
+    output logic [dispatch_pkg::LANES-1:0]         dv_push_other_mask,
+    output logic [dispatch_pkg::LANES-1:0]         dv_push_restore_mask,
+    // The ALU's correct-resolve shadow clear (§4.3, row 5) — consumed
+    // INTERNALLY by the scheduler; exported for observability.
+    output logic [NUM_WARPS-1:0]                   bs_clear,
+
+    // ---- writeback client faces in (REGISTERED forward, §4.7) -------------
+    // The gather file's load writeback and the SMEM unit's completion,
+    // pin-for-pin `lsu_gather_file`'s `wbr_*` and `smem_unit`'s `wb_*`.
+    input  logic                                   wbr_valid_q,
+    input  logic [dispatch_pkg::WARP_W-1:0]        wbr_warp_q,
+    input  logic [dispatch_pkg::DEST_W-1:0]        wbr_dest_q,
+    input  logic [dispatch_pkg::LANES-1:0]         wbr_mask_q,
+    input  logic [dispatch_pkg::OPERAND_W-1:0]     wbr_data_q,
+    input  logic                                   swb_valid_q,
+    input  logic [dispatch_pkg::WARP_W-1:0]        swb_warp_q,
+    input  logic [dispatch_pkg::DEST_W-1:0]        swb_dest_q,
+    input  logic [dispatch_pkg::OPERAND_W-1:0]     swb_data_q,
+    // The two UNUSED fixed clients, each pin-for-pin its unit's `fx_*` face
+    // (`multiply_unit`, `sfu_unit`): normally idle, and bound by the §4.3
+    // bitmap discipline whenever driven (header).
+    input  logic                                   fxm_valid_q,
+    input  logic [dispatch_pkg::WARP_W-1:0]        fxm_warp_q,
+    input  logic [dispatch_pkg::DEST_W-1:0]        fxm_dest_q,
+    input  logic [dispatch_pkg::LANES-1:0]         fxm_mask_q,
+    input  logic [dispatch_pkg::OPERAND_W-1:0]     fxm_data_q,
+    input  logic                                   fxs_valid_q,
+    input  logic [dispatch_pkg::WARP_W-1:0]        fxs_warp_q,
+    input  logic [dispatch_pkg::DEST_W-1:0]        fxs_dest_q,
+    input  logic [dispatch_pkg::LANES-1:0]         fxs_mask_q,
+    input  logic [dispatch_pkg::OPERAND_W-1:0]     fxs_data_q,
+
+    // ---- writeback observability / grants out ----------------------------
+    // The client grants (COMBINATIONAL backward, each ILLEGAL while its
+    // face's valid is low) and the arbiter-side state the §4.7 ≤1-due
+    // invariant is written over: the packed fixed-client valid vector (index
+    // FIXED_ALU is the composed ALU's, the other two the pins above) and the
+    // divide's completion slot.
+    output logic                                   wbr_accept,
+    output logic                                   swb_take,
+    output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_take,
+    output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_valid_q,
+    output logic                                   dv_valid_q,
+    output logic                                   dv_due_q,
+    output logic                                   dv_take,
+    output logic                                   dv_busy_q,
+    output logic                                   cmt_valid_q,
+    output logic [dispatch_pkg::WARP_W-1:0]        cmt_warp_q,
+    output logic [dispatch_pkg::DEST_W-1:0]        cmt_dest_q,
+    output logic [dispatch_pkg::LANES-1:0]         cmt_mask_q,
+    output logic                                   was_stalled_q,
+    // The §4.7 writeback stall (COMBINATIONAL backward): consumed INTERNALLY
+    // by every frozen member; exported because the un-composed units freeze
+    // on it too.
+    output logic                                   wb_stall,
+
+    // ---- issue-stage observability out ------------------------------------
+    // The issue face (consumed internally by `opcol`), the per-warp
+    // diagnostics plane, the §4.8.1 fault face, and the issue sidebands. Two
+    // sidebands are RENAMED at this edge to keep the SMEM writeback client's
+    // `swb_*` name unambiguous: the scheduler's reserved-SHLD deadline pair
+    // `swb_valid_q`/`swb_deadline_q` appears here as
+    // `shld_valid_q`/`shld_deadline_q` (§4.3/§4.7, row 30b — no consumer
+    // exists: `smem_unit` ships without a deadline-hold face).
+    output logic                                   is_valid_q,
+    output dispatch_pkg::dispatch_bundle_t         is_bundle_q,
+    output logic [NUM_WARPS-1:0][issue_pkg::OUTCOME_W-1:0] diag_q,
+    output logic                                   pf_valid_q,
+    output logic [issue_pkg::WARP_W-1:0]           pf_warp_q,
+    output logic [3:0]                             pf_cause_q,
+    output logic [11:0]                            tmrow_q,
+    output logic                                   shld_valid_q,
+    output logic [LC_W-1:0]                        shld_deadline_q,
+    output logic [LC_W-1:0]                        logical_cycle_q,
+    // The §6.5 retirement pulse (consumed internally by the scheduler).
+    output logic                                   deact_valid_q,
+    output logic [dispatch_pkg::WARP_W-1:0]        deact_warp_q,
+
+    // ---- scoreboard state out (§8) -----------------------------------------
+    // The set face the scheduler presents and the committed planes it scans.
+    output logic                                   sb_set_en,
+    output logic [issue_pkg::WARP_W-1:0]           sb_set_warp,
+    output logic [dispatch_pkg::DEST_W-1:0]        sb_set_reg,
+    output logic [NUM_WARPS-1:0][dispatch_pkg::NUM_REGS-1:0] pending_q,
+    output logic [NUM_WARPS-1:0][issue_pkg::OUTSTANDING_W-1:0] outstanding_tensor_q,
+    output logic [NUM_WARPS-1:0][issue_pkg::OUTSTANDING_W-1:0] outstanding_copy_q,
+    output logic [NUM_WARPS-1:0][issue_pkg::OUTSTANDING_W-1:0] outstanding_lsu_q
+);
+
+    // ---- scheduler → scoreboard increment faces ----------------------------
+    logic                       tinc_en;
+    logic [issue_pkg::WARP_W-1:0] tinc_warp;
+    logic                       cinc_en;
+    logic [issue_pkg::WARP_W-1:0] cinc_warp;
+    logic                       linc_en;
+    logic [issue_pkg::WARP_W-1:0] linc_warp;
+
+    // ---- opcol → gprf_file read drive --------------------------------------
+    logic                              gr_en_a;
+    logic [dispatch_pkg::WARP_W-1:0]   gr_warp_a;
+    logic [dispatch_pkg::DEST_W-1:0]   gr_reg_a;
+    logic                              gr_en_b;
+    logic [dispatch_pkg::WARP_W-1:0]   gr_warp_b;
+    logic [dispatch_pkg::DEST_W-1:0]   gr_reg_b;
+
+    // ---- wb_arbiter → gprf_file write drive --------------------------------
+    logic                               gw_en;
+    logic [dispatch_pkg::WARP_W-1:0]    gw_warp;
+    logic [dispatch_pkg::DEST_W-1:0]    gw_reg;
+    logic [dispatch_pkg::LANES-1:0]     gw_mask;
+    logic [dispatch_pkg::OPERAND_W-1:0] gw_data;
+
+    // ---- alu_unit → wb_arbiter, the FIXED_ALU client slice -----------------
+    logic                               alu_fx_valid_q;
+    logic [dispatch_pkg::WARP_W-1:0]    alu_fx_warp_q;
+    logic [dispatch_pkg::DEST_W-1:0]    alu_fx_dest_q;
+    logic [dispatch_pkg::LANES-1:0]     alu_fx_mask_q;
+    logic [dispatch_pkg::OPERAND_W-1:0] alu_fx_data_q;
+
+    // ---- divide_unit → wb_arbiter, the dv_* completion slot ----------------
+    logic [dispatch_pkg::WARP_W-1:0]    dv_warp_q;
+    logic [dispatch_pkg::DEST_W-1:0]    dv_dest_q;
+    logic [dispatch_pkg::LANES-1:0]     dv_mask_q;
+    logic [dispatch_pkg::OPERAND_W-1:0] dv_data_q;
+
+    // The arbiter's packed client-major fixed vectors (§4.7): client i lives
+    // at [i*W +: W], so the concatenation runs SFU, MUL, ALU from the high
+    // end — `dispatch_pkg::FIXED_ALU/FIXED_MUL/FIXED_SFU` = 0/1/2.
+    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::WARP_W-1:0]    fx_warp_q;
+    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::DEST_W-1:0]    fx_dest_q;
+    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::LANES-1:0]     fx_mask_q;
+    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::OPERAND_W-1:0] fx_data_q;
+
+    assign fx_valid_q = {fxs_valid_q, fxm_valid_q, alu_fx_valid_q};
+    assign fx_warp_q  = {fxs_warp_q,  fxm_warp_q,  alu_fx_warp_q};
+    assign fx_dest_q  = {fxs_dest_q,  fxm_dest_q,  alu_fx_dest_q};
+    assign fx_mask_q  = {fxs_mask_q,  fxm_mask_q,  alu_fx_mask_q};
+    assign fx_data_q  = {fxs_data_q,  fxm_data_q,  alu_fx_data_q};
+
+    // =========================================================================
+    // The issue stage (§4.3) and its state block (§8)
+    // =========================================================================
+
+    warp_scheduler #(
+        .NUM_WARPS         (NUM_WARPS),
+        .GATHER_ENTRIES    (GATHER_ENTRIES),
+        .LDST_FIFO_ENTRIES (LDST_FIFO_ENTRIES),
+        .SMEM_FIFO_DEPTH   (SMEM_FIFO_DEPTH),
+        .TENSOR_FIFO_DEPTH (TENSOR_FIFO_DEPTH),
+        .COPY_FIFO_DEPTH   (COPY_FIFO_DEPTH),
+        .LC_W              (LC_W)
+    ) u_sched (
+        .clk                       (clk),
+        .rst_n                     (rst_n),
+        .hd_valid_q                (hd_valid_q),
+        .hd_entry_q                (hd_entry_q),
+        .mask_q                    (mask_q),
+        .hd_pop                    (hd_pop),
+        .deact_valid_q             (deact_valid_q),
+        .deact_warp_q              (deact_warp_q),
+        .bs_clear                  (bs_clear),
+        .rdz_clear                 (rdz_clear),
+        .panic_issue_inhibit       (panic_issue_inhibit),
+        .fl_flush                  (fl_flush),
+        .dv_busy_q                 (dv_busy_q),
+        .ten_size_q                (ten_size_q),
+        .ten_pushes_q              (ten_pushes_q),
+        .cp_size_q                 (cp_size_q),
+        .cp_pushes_q               (cp_pushes_q),
+        .cp_full_q                 (cp_full_q),
+        .st_fifo_count_q           (st_fifo_count_q),
+        .st_fifo_pushes_q          (st_fifo_pushes_q),
+        .sm_fifo_size_q            (sm_fifo_size_q),
+        .sm_completions_q          (sm_completions_q),
+        .sm_store_path_quiescent_q (sm_store_path_quiescent_q),
+        .par_conflict              (par_conflict),
+        .pending_q                 (pending_q),
+        .outstanding_tensor_q      (outstanding_tensor_q),
+        .outstanding_copy_q        (outstanding_copy_q),
+        .outstanding_lsu_q         (outstanding_lsu_q),
+        .sb_set_en                 (sb_set_en),
+        .sb_set_warp               (sb_set_warp),
+        .sb_set_reg                (sb_set_reg),
+        .tinc_en                   (tinc_en),
+        .tinc_warp                 (tinc_warp),
+        .cinc_en                   (cinc_en),
+        .cinc_warp                 (cinc_warp),
+        .linc_en                   (linc_en),
+        .linc_warp                 (linc_warp),
+        .is_valid_q                (is_valid_q),
+        .is_bundle_q               (is_bundle_q),
+        .tmrow_q                   (tmrow_q),
+        .swb_valid_q               (shld_valid_q),
+        .swb_deadline_q            (shld_deadline_q),
+        .logical_cycle_q           (logical_cycle_q),
+        .pf_valid_q                (pf_valid_q),
+        .pf_warp_q                 (pf_warp_q),
+        .pf_cause_q                (pf_cause_q),
+        .diag_q                    (diag_q),
+        .wb_stall                  (wb_stall)
+    );
+
+    scoreboard #(
+        .NUM_WARPS (NUM_WARPS)
+    ) u_sb (
+        .clk                  (clk),
+        .rst_n                (rst_n),
+        .sb_set_en            (sb_set_en),
+        .sb_set_warp          (sb_set_warp),
+        .sb_set_reg           (sb_set_reg),
+        .cmt_valid_q          (cmt_valid_q),
+        .cmt_warp_q           (cmt_warp_q),
+        .cmt_dest_q           (cmt_dest_q),
+        .tinc_en              (tinc_en),
+        .tinc_warp            (tinc_warp),
+        .tcomp_valid          (tcomp_valid),
+        .tcomp_warp           (tcomp_warp),
+        .cinc_en              (cinc_en),
+        .cinc_warp            (cinc_warp),
+        .ccomp_valid_q        (ccomp_valid_q),
+        .ccomp_warp_q         (ccomp_warp_q),
+        .linc_en              (linc_en),
+        .linc_warp            (linc_warp),
+        .gdec_valid           (gdec_valid),
+        .gdec_warp            (gdec_warp),
+        .eret_valid_q         (eret_valid_q),
+        .eret_warp_q          (eret_warp_q),
+        .pending_q            (pending_q),
+        .outstanding_tensor_q (outstanding_tensor_q),
+        .outstanding_copy_q   (outstanding_copy_q),
+        .outstanding_lsu_q    (outstanding_lsu_q)
+    );
+
+    // =========================================================================
+    // The spine (§4.4/§4.7/§7)
+    // =========================================================================
+
+    opcol u_opcol (
+        .clk           (clk),
+        .rst_n         (rst_n),
+        .is_valid_q    (is_valid_q),
+        .is_bundle_q   (is_bundle_q),
+        .gr_en_a       (gr_en_a),
+        .gr_warp_a     (gr_warp_a),
+        .gr_reg_a      (gr_reg_a),
+        .gr_en_b       (gr_en_b),
+        .gr_warp_b     (gr_warp_b),
+        .gr_reg_b      (gr_reg_b),
+        .dp_valid_q    (dp_valid_q),
+        .dp_bundle_q   (dp_bundle_q),
+        .deact_valid_q (deact_valid_q),
+        .deact_warp_q  (deact_warp_q),
+        .wb_stall      (wb_stall)
+    );
+
+    gprf_file #(
+        .NUM_WARPS (dispatch_pkg::NUM_WARPS),
+        .LANES     (dispatch_pkg::LANES),
+        .WORD_W    (dispatch_pkg::WORD_W)
+    ) u_gprf (
+        .clk         (clk),
+        .rd_en_a     (gr_en_a),
+        .rd_warp_a   (gr_warp_a),
+        .rd_reg_a    (gr_reg_a),
+        .rd_data_a_q (dp_op_a_q),
+        .rd_en_b     (gr_en_b),
+        .rd_warp_b   (gr_warp_b),
+        .rd_reg_b    (gr_reg_b),
+        .rd_data_b_q (dp_op_b_q),
+        .wr_en       (gw_en),
+        .wr_warp     (gw_warp),
+        .wr_reg      (gw_reg),
+        .wr_mask     (gw_mask),
+        .wr_data     (gw_data)
+    );
+
+    wb_arbiter u_wb_arbiter (
+        .clk           (clk),
+        .rst_n         (rst_n),
+        .wbr_valid_q   (wbr_valid_q),
+        .wbr_warp_q    (wbr_warp_q),
+        .wbr_dest_q    (wbr_dest_q),
+        .wbr_mask_q    (wbr_mask_q),
+        .wbr_data_q    (wbr_data_q),
+        .swb_valid_q   (swb_valid_q),
+        .swb_warp_q    (swb_warp_q),
+        .swb_dest_q    (swb_dest_q),
+        .swb_data_q    (swb_data_q),
+        .fx_valid_q    (fx_valid_q),
+        .fx_warp_q     (fx_warp_q),
+        .fx_dest_q     (fx_dest_q),
+        .fx_mask_q     (fx_mask_q),
+        .fx_data_q     (fx_data_q),
+        .dv_valid_q    (dv_valid_q),
+        .dv_due_q      (dv_due_q),
+        .dv_warp_q     (dv_warp_q),
+        .dv_dest_q     (dv_dest_q),
+        .dv_mask_q     (dv_mask_q),
+        .dv_data_q     (dv_data_q),
+        .gw_en         (gw_en),
+        .gw_warp       (gw_warp),
+        .gw_reg        (gw_reg),
+        .gw_mask       (gw_mask),
+        .gw_data       (gw_data),
+        .cmt_valid_q   (cmt_valid_q),
+        .cmt_warp_q    (cmt_warp_q),
+        .cmt_dest_q    (cmt_dest_q),
+        .cmt_mask_q    (cmt_mask_q),
+        .was_stalled_q (was_stalled_q),
+        .wb_stall      (wb_stall),
+        .wbr_accept    (wbr_accept),
+        .swb_take      (swb_take),
+        .fx_take       (fx_take),
+        .dv_take       (dv_take)
+    );
+
+    // =========================================================================
+    // The two composed execution units (§4.5/§4.6/§4.7)
+    // =========================================================================
+
+    alu_unit u_alu (
+        .clk                  (clk),
+        .rst_n                (rst_n),
+        .dp_valid_q           (dp_valid_q),
+        .dp_bundle_q          (dp_bundle_q),
+        .dp_rs1_q             (dp_op_a_q),
+        .dp_rs2_q             (dp_op_b_q),
+        .jn_valid             (jn_valid),
+        .jn_outcome           (jn_outcome),
+        .jn_next_pc           (jn_next_pc),
+        .jn_drain_n           (jn_drain_n),
+        .tm_req               (tm_req),
+        .tm_req_row           (tm_req_row),
+        .tm_row               (tm_row),
+        .rdr_valid            (rdr_valid),
+        .rdr_warp             (rdr_warp),
+        .rdr_target           (rdr_target),
+        .bs_clear             (bs_clear),
+        .dv_push              (dv_push),
+        .dv_push_warp         (dv_push_warp),
+        .dv_push_other_pc     (dv_push_other_pc),
+        .dv_push_other_mask   (dv_push_other_mask),
+        .dv_push_restore_mask (dv_push_restore_mask),
+        .fx_valid_q           (alu_fx_valid_q),
+        .fx_warp_q            (alu_fx_warp_q),
+        .fx_dest_q            (alu_fx_dest_q),
+        .fx_mask_q            (alu_fx_mask_q),
+        .fx_data_q            (alu_fx_data_q),
+        .wb_stall             (wb_stall),
+        .was_stalled_q        (was_stalled_q)
+    );
+
+    divide_unit u_div (
+        .clk         (clk),
+        .rst_n       (rst_n),
+        .dp_valid_q  (dp_valid_q),
+        .dp_bundle_q (dp_bundle_q),
+        .dp_rs1_q    (dp_op_a_q),
+        .dp_rs2_q    (dp_op_b_q),
+        .dv_valid_q  (dv_valid_q),
+        .dv_due_q    (dv_due_q),
+        .dv_warp_q   (dv_warp_q),
+        .dv_dest_q   (dv_dest_q),
+        .dv_mask_q   (dv_mask_q),
+        .dv_data_q   (dv_data_q),
+        .busy_q      (dv_busy_q),
+        .dv_take     (dv_take),
+        .wb_stall    (wb_stall)
+    );
+
+endmodule

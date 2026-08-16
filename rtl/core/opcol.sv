@@ -27,6 +27,24 @@
 // TMMA needs no special case here: rs2 already carries the rd-field source
 // (decode-side field mux, §4.4 / dispatch_pkg).
 //
+// ECALL DEACTIVATION (§6.5: "At dispatch, the hardware marks the warp
+// inactive"). This stage owns the dispatch point, so the retirement event is
+// this stage's output: `deact_valid_q` / `deact_warp_q` stand beside the
+// dispatch face, and the warp scheduler's residency bits consume them
+// (timing_discipline row 18's RTL twin — the sim runs the same event as a
+// wire between opcol's and fetch's evaluate). The trigger is
+// `unit == UNIT_SYSTEM` on the dispatched bundle, which identifies ECALL
+// exactly: every other SYSTEM-opcode instruction the ISA defines — BARRIER,
+// TWAIT, CPWAIT, TMEMBASE, EBREAK and an INVALID decode — is ISSUE-CONSUMED
+// by the scheduler (§4.3) and never reaches a dispatch face at all, so no
+// second decode is needed here to separate them.
+//
+// The face is the dp_* rank's own: it is set by the same gated edge, held by
+// the same freeze, and therefore stands for exactly one NON-frozen cycle per
+// dispatched ECALL — which is exactly one consumption, because the scheduler
+// that reads it is frozen by the same wb_stall. `deact_warp_q` is the
+// dispatched bundle's own warp field rather than a second register.
+//
 // The panic-drain occupancy query (timing row 3 — never an issue gate) is
 // dp_valid_q itself: the stage is drained iff no dispatch presentation
 // stands.
@@ -34,9 +52,10 @@ module opcol (
     input  logic                          clk,
     input  logic                          rst_n,
 
-    // Issue face in (REGISTERED forward: the warp scheduler's — for now the
-    // TB's — flop outputs, spec §4.3; PROVISIONAL until scheduler bring-up).
-    // The producer holds the face frozen through a wb_stall cycle.
+    // Issue face in (REGISTERED forward: `warp_scheduler`'s flop outputs,
+    // spec §4.3 — composed in `issue_cluster`; the TB stands in for it in
+    // this unit's own and the spine's testbenches). The producer holds the
+    // face frozen through a wb_stall cycle.
     input  logic                          is_valid_q,
     input  dispatch_pkg::dispatch_bundle_t is_bundle_q,
 
@@ -59,6 +78,14 @@ module opcol (
     output logic                          dp_valid_q,
     output dispatch_pkg::dispatch_bundle_t dp_bundle_q,
 
+    // Warp-deactivation face out (REGISTERED forward, §6.5): a pulse on the
+    // cycle a dispatched ECALL presents, naming the warp the hardware marks
+    // inactive. Consumer: the warp scheduler's residency bits (its
+    // `deact_valid_q`/`deact_warp_q` inputs). Frozen with the dispatch rank,
+    // so it stands for exactly one non-frozen cycle (header).
+    output logic                          deact_valid_q,
+    output logic [dispatch_pkg::WARP_W-1:0] deact_warp_q,
+
     // Backward control (COMBINATIONAL: producer wb_arbiter, §4.7 writeback
     // stall; asserted = blocking — freezes this rank and the GPRF reads).
     input  logic                          wb_stall
@@ -73,12 +100,17 @@ module opcol (
     assign gr_warp_b = is_bundle_q.warp;
     assign gr_reg_b  = is_bundle_q.rs2;
 
-    // The sideband rank: the stage's one flop group.
+    // The sideband rank: the stage's one flop group. `deact_valid_q` belongs
+    // to it — the §6.5 retirement is an attribute of the dispatch this rank
+    // presents, gated and frozen identically (header).
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            dp_valid_q <= 1'b0;
+            dp_valid_q    <= 1'b0;
+            deact_valid_q <= 1'b0;
         end else if (!wb_stall) begin
-            dp_valid_q <= is_valid_q;
+            dp_valid_q    <= is_valid_q;
+            deact_valid_q <= is_valid_q
+                          && (is_bundle_q.unit == dispatch_pkg::UNIT_SYSTEM);
         end
     end
 
@@ -88,5 +120,10 @@ module opcol (
             dp_bundle_q <= is_bundle_q;
         end
     end
+
+    // The retiring warp is the dispatched bundle's own warp field, not a
+    // second register — deact_valid_q is only ever set on an edge that also
+    // captured that bundle, which is what qualifies the read.
+    assign deact_warp_q = dp_bundle_q.warp;
 
 endmodule

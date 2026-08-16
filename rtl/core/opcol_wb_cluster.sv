@@ -25,6 +25,12 @@ module opcol_wb_cluster (
     output logic [dispatch_pkg::OPERAND_W-1:0]     dp_op_a_q,
     output logic [dispatch_pkg::OPERAND_W-1:0]     dp_op_b_q,
 
+    // ---- warp-deactivation face out (REGISTERED forward; §6.5) ------------
+    // opcol's ECALL retirement pulse, exported for the TB; its real consumer
+    // is the warp scheduler, which composes in `issue_cluster`.
+    output logic                                   deact_valid_q,
+    output logic [dispatch_pkg::WARP_W-1:0]        deact_warp_q,
+
     // ---- writeback client faces in (REGISTERED forward; §4.7) -------------
     input  logic                                   wbr_valid_q,
     input  logic [dispatch_pkg::WARP_W-1:0]        wbr_warp_q,
@@ -88,9 +94,11 @@ module opcol_wb_cluster (
         .gr_en_b     (gr_en_b),
         .gr_warp_b   (gr_warp_b),
         .gr_reg_b    (gr_reg_b),
-        .dp_valid_q  (dp_valid_q),
-        .dp_bundle_q (dp_bundle_q),
-        .wb_stall    (wb_stall)
+        .dp_valid_q    (dp_valid_q),
+        .dp_bundle_q   (dp_bundle_q),
+        .deact_valid_q (deact_valid_q),
+        .deact_warp_q  (deact_warp_q),
+        .wb_stall      (wb_stall)
     );
 
     gprf_file #(

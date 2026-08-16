@@ -2495,7 +2495,8 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
         add_executable(${_tb_ws} tb/warp_scheduler/tb_warp_scheduler.cpp)
         target_link_libraries(${_tb_ws} PRIVATE catch_main)
         target_include_directories(${_tb_ws} PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common)
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/issue_common)
         verilate(${_tb_ws}
                  SOURCES ${_WS_PAIR_FILES}
                  TOP_MODULE ws_sb_pair
@@ -2503,5 +2504,38 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
                  VERILATOR_ARGS -Wall --assert
                                 --x-assign ${xmode} --x-initial ${xmode})
         add_test(NAME rtl_tb_warp_scheduler_x${xmode} COMMAND ${_tb_ws})
+    endforeach()
+endif()
+
+# --- Composed issue loop (spec 4.3-4.7/8): issue_cluster ---------------------
+# The P44 DUT: the issue pair + the spine + the two composed execution units,
+# wires only. Registered as one self-contained appended block (L0 gate + the
+# closed-loop smoke TB in both X modes), the spine's convention.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME issue_cluster TOP issue_cluster FLIST issue_cluster.f)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # SMOKE coverage only (rtl/CLAUDE.md's settle-first rule -- the issue pair
+    # is in its exploration window): every expectation is hand-derived from
+    # spec 4.3/4.7/8 -- never the DUT and never the simulator. The full ladder
+    # (directed L1 + SVA on the enumerated contract points -- the <=1-due
+    # arbiter invariant first -- L2 replay, L3 lockstep) is owed at settle.
+    # Both X modes (rule 5).
+    rtl_read_filelist(_ISSUE_CLUSTER_FILES issue_cluster.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_ic tb_rtl_issue_cluster_x${xmode})
+        add_executable(${_tb_ic} tb/issue_cluster/tb_issue_cluster.cpp)
+        target_link_libraries(${_tb_ic} PRIVATE catch_main)
+        target_include_directories(${_tb_ic} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/issue_common)
+        verilate(${_tb_ic}
+                 SOURCES ${_ISSUE_CLUSTER_FILES}
+                 TOP_MODULE issue_cluster
+                 PREFIX Vissue_cluster
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_issue_cluster_x${xmode} COMMAND ${_tb_ic})
     endforeach()
 endif()
