@@ -1,0 +1,317 @@
+# Warp scheduler + scoreboard RTL bring-up: the issue stage lands and the spine closes its loop (`shrewdly-scheduling-shrike`)
+
+**Status: RATIFIED 2026-08-15 — D1–D6 all resolved (user, same day): D1 suppress-at-issue, D2 counters un-frozen (sim realigns), D3/D4/D5 deferrals accepted, D6 travel window 3, P44 timing informational. Execution not yet started.**
+
+> Terminology. "The scheduler" is the §4.3 issue stage: the RR scan, the issue
+> bookkeeping (unit countdowns, the binding writeback bitmap, the FIFO-occupancy
+> gates), the branch shadow, the barrier park/release, and the issue-consumed
+> instruction arms. "The scoreboard" is the §8 state block: the per-(warp,reg)
+> pending bits and the three per-warp outstanding-counter families
+> (tensor/copy/LSU). "The spine" is the landed grebe cluster
+> (`opcol` + `gprf_file` + `wb_arbiter`). Divergence candidates are lettered C*;
+> decision points are D*. Probe numbers: P43 (scheduler+scoreboard standalone),
+> P44 (composed issue cluster). Job dirs `rtl-warp-scheduler`, `rtl-issue-cluster`.
+
+## Thesis
+
+1. **It is the highest-leverage remaining unit.** Every execution unit, the
+   spine, the LSU, the scratchpad, and the copy engine are timing-closed with
+   TB-driven faces waiting on exactly this producer: the spine's issue face
+   (`opcol.sv:36-40`), the four exec-unit dispatch faces, the copy engine's
+   descriptor-accept/occupancy/completion trio, `lsu_cluster`'s occupancy and
+   `eret_*` observables, `smem_unit`'s `fifo_size_q` and
+   `store_path_quiescent_q`, and `tensor_cmd_fe`'s `pushes_q`/`comp_*`. The
+   grebe plan explicitly carved this campaign out
+   (`gladly-granting-grebe.md:252`): "Scheduler + scoreboard are their own
+   campaign."
+2. **It converts the tree's one unenforceable contract into a checkable one.**
+   The wb_arbiter's central input contract — at most one due writeback presents
+   on any cycle (`wb_arbiter.sv:9-16`) — is a TB-legality obligation today;
+   `UNTESTED.md` notes no mechanical gate can see a scheduler-bitmap violation
+   until the scheduler exists. P44's closed-loop composition makes it a live
+   assertion for the first time.
+3. **It is the gating unit for the first fetch-to-writeback cluster.**
+   `rtl/CLAUDE.md` names "issue + scoreboard + operand collect as one DUT" as
+   the next cluster rung. Fetch/decode/IMEM and the host interface both sit
+   behind this unit, not beside it.
+
+**Structural directive (from the standing decisions this plan inherits):** the
+RTL mirrors the sim edge-for-edge on the issue path (issue N → face N+1 →
+dispatch N+2), the §4.7 offset set is ALU 6 / MUL 13 / SFU 26 / DIVIDE 277
+with bitmap length 278, and warp state is flops — no RAM structure anywhere in
+this unit pair (the instruction buffers, the one candidate storage body, are
+explicitly out of scope per D4).
+
+## Boundary contracts
+
+### Downstream — exists, closed
+
+- **Issue face (the one we finally drive):** `is_valid_q` + `is_bundle_q`
+  (128-b `dispatch_pkg::dispatch_bundle_t`), REGISTERED forward, held frozen
+  through a `wb_stall` cycle (`opcol.sv:36-40`).
+- **`wb_stall`** COMBINATIONAL backward from `wb_arbiter` (row 16): top-of-cycle
+  early-return, all bookkeeping frozen in lockstep, output register retained.
+- **`cmt_*` clear face** from `wb_arbiter` (REGISTERED forward, never frozen):
+  `cmt_valid_q && cmt_dest_q != 0` clears `(cmt_warp_q, cmt_dest_q)` pending,
+  visible +1 = §8's clear timing. Note `cmt_valid_q` pulses for x0 winners; the
+  scoreboard does its own `dest != 0` test (sim parity:
+  `writeback_arbiter.cpp:167`).
+- **`divide_unit.busy_q`** REGISTERED backward — the one surviving unit-busy
+  poll (row 4), OR'd with the travel-window countdown (D6 pins the window).
+- **`tensor_cmd_fe`**: `size_q`/`pushes_q` (REGISTERED, `pushes_q` WRAPS —
+  modular in-flight arithmetic) for the occupancy gate; `comp_valid/comp_warp`
+  COMBINATIONAL backward for the outstanding-tensor decrement (row 22).
+- **`copy_engine`**: `fifo_size_q`/`fifo_pushes_q` (wraps, modular) for the
+  occupancy gate; `comp_valid_q/comp_warp_q` REGISTERED for the
+  outstanding-copy decrement (row 26 — but see D2); `acc_*` descriptor-accept
+  is ours to drive at integration (not composed in this campaign).
+- **`lsu_cluster`**: `st_fifo_count_q` exists; the push counter the sim's
+  occupancy gate subtracts against is **sunk internally**
+  (`lsu_addr_fifo.sv:304-305`) — Phase 0 exports it. `eret_valid_q/eret_warp_q`
+  is the entry-retire decrement (row 29); the gather file's release is row 28.
+- **`smem_unit`**: `fifo_size_q` (occupancy), `store_path_quiescent_q` (the
+  §5.7 AND into barrier release — the AND belongs to the scheduler); the SHLD
+  reserved-writeback gate additionally needs a completions-total export that
+  does not exist yet (row 30a) — Phase 0 adds it.
+
+### Upstream / sideways — provisional, TB-driven this campaign
+
+- **Instruction-buffer head face** (per warp): head-valid + head entry
+  (decoded fields + pc + prediction) + pop. The buffers themselves belong to
+  fetch/decode (D4); the TB stands in for decode.
+- **Active mask per warp**: rides the head face as TB-supplied state (D3 defers
+  mask/RPC-stack storage).
+- **Redirect/flush**: fetch owns the PC and applies redirects; the TB stands in
+  for the redirect-applied shadow clear (`note_redirect_applied`'s RTL twin is
+  a fetch obligation; the ALU's `bs_clear` correct-resolve pulse is real and
+  consumed in P44).
+- **ECALL deactivation**: the sim wire runs opcol→warp-active between evaluate
+  phases (row 18). opcol has no such RTL face yet; P44 adds a one-pulse
+  `deact_valid_q/deact_warp_q` output to opcol (a small, spec'd addition — §6.5's
+  "marked inactive at dispatch").
+- **Panic**: `panic_issue_inhibit` input pin + a flush port, TB-driven;
+  the full panic controller and the travel-window counter compensation are
+  out of scope (D5).
+- **TMEMRD parity gate**: the orchestrator's published 2-ahead drain-parity is
+  a TB-driven input pin this campaign.
+
+## The units
+
+Schedule contract — every forward edge REGISTERED, mirroring the sim: the
+eligibility scan and selection happen in cycle N from committed state; the
+issue face presents at N+1; all bookkeeping mutations land at N's commit;
+`wb_stall` freezes everything in lockstep (single early-return posture, the
+sim's exact shape).
+
+1. **`rtl/core/issue_pkg.sv`** — issue-side types: the buffer-head entry
+   struct (decoded fields ⊇ the bundle's, + prediction), the
+   per-warp-outcome diagnostic enum (the sim's 20-value
+   `SchedulerIssueOutcome`, exported for TB observability), geometry
+   (bitmap length 278, travel-window constant per D6). Bundle/offset
+   constants stay in `dispatch_pkg` — no duplication.
+2. **`rtl/core/scoreboard.sv`** — the §8 state block as one registered unit:
+   256 pending bits ({warp,reg}, x0 hard-excluded on set/read/clear), three
+   8-bit counter files × 8 warps, set port (from the scheduler, at issue),
+   clear port (from `cmt_*`), the three decrement faces (tensor comb-backward,
+   copy registered, LSU ×2 registered), same-cycle inc+dec composing in the
+   staged next value, D1's inactive-load resolution, D2's freeze posture.
+   Query port: combinational read of committed pending state for the
+   scheduler's RAW/WAW conjunction (registered-state read, not a wire race).
+3. **`rtl/core/warp_scheduler.sv`** — the §4.3 stage: per-warp `active_` +
+   `barrier_arrived_` + branch-shadow bits; `rr_pointer_` (+1 per non-frozen
+   cycle, unconditional); the loose-RR first-eligible scan with the gate order
+   exactly as the sim (`warp_scheduler.cpp:347-723`): active → barrier →
+   head-valid → shadow → scoreboard RAW/WAW → TWAIT → CPWAIT → per-unit
+   structural gate → TMEMRD parity; `unit_busy_` countdowns (ALU none, MUL 8,
+   SFU 24, LDST agen spacing, DIVIDE travel-window∨`busy_q`); the 278-slot
+   binding writeback bitmap + head (armed only when `has_rd && rd != 0`;
+   SHLD reserved at 12 with the one-cycle hold margin and the
+   deferral/unreserved fallback per §4.3); the four occupancy gates with
+   modular in-flight arithmetic; issue-consumed arms (BARRIER park/atomic
+   release with the `store_path_quiescent_q` AND, TWAIT/CPWAIT threshold
+   holds, TMEMBASE/CPSHAPE side-state writes per D-scope, EBREAK/INVALID
+   panic-registration stubs behind the inhibit pin); the registered issue
+   output driving `is_valid_q`/`is_bundle_q`; per-warp TMEM-base and
+   copy-shape registers with the CPASYNC snapshot sideband (in scope —
+   they are issue-stage state, §2.5/§2.7.1).
+
+## Composition
+
+**`rtl/core/issue_cluster.sv` (P44)** — scheduler + scoreboard + the spine
+(`opcol`, `gprf_file`, `wb_arbiter`) + `alu_unit` + `divide_unit`, wires only.
+The first closed-loop DUT: instructions issue, collect operands, execute,
+arbitrate, write back, and clear their own pending bits; the branch shadow
+closes through the ALU's real `bs_clear`; the divide exercises the 277 slot,
+`busy_q`, `dv_due_q`, and the `wb_stall`-adjacent due path; the ≤1-due
+invariant runs as a live TB assertion every cycle. MUL/SFU/LDST/SMEM/tensor/
+copy faces stay TB-driven at the cluster edge (their occupancy/completion pins
+driven with legal traffic). ECALL deactivation wires opcol→scheduler.
+
+## Resource and timing posture
+
+- **M10K: 0 exact. MLAB: 0 exact. DSP: 0 exact** (hard rule for non-tensor
+  units) at P43. P44 = the spine's 64 M10K exactly, nothing more.
+- **ALM: measured, no bracket** (standing lesson; the tree is already ~48.4 K
+  composed + ~22 K standalone exec units against 41,910 — every ALM is
+  deficit; the budget doc has no scheduler row to confirm or refute).
+  Predicted flop envelope for honesty, not a gate: ~256 pending + ~192
+  counters + ~278 bitmap + ~200 warp/shadow/barrier/pointer/side-state +
+  128 output ≈ 1.1–1.3 K regs.
+- **Timing: P43 150 MHz hard** (leaf policy, standard effort). **P44
+  resources = hard gate, timing = informational at cluster scale** (P23/P27/P34
+  precedent) unless the user re-rules.
+- Watch classes, pre-registered for `expected.json`: (W1) the 8-warp
+  gate-conjunction scan feeding the 128-b bundle mux — the widest cone;
+  (W2) the scoreboard RAW/WAW indexed reads (per-warp head rs1/rs2/rd into a
+  256-b committed plane); (W3) the occupancy modular subtracts; (W4) the
+  bitmap-slot index add + refuse conjunction at offsets {6,13,26,277,12};
+  (W5) the barrier release popcount-equality.
+- Ordered remedies, schedule-free first: (1) per-warp pre-decoded head
+  constants at buffer-push time (the SFU descriptor-pre-decode lever — decode
+  work moves to the TB/decode side of the face); (2) `dont_merge` banded
+  control replication (P30/P39 idiom); (3) work-upstream pre-computation of
+  per-warp gate partials from committed state where the sim already reads
+  committed state (occupancy gates, counters — cycle-neutral by construction);
+  (4) algebraic cuts at flagged endpoints. **Then, user-decision only:** any
+  remedy that adds a cycle to the issue path (a decide/act split of the scan,
+  C3) — that rewrites the §4.7 anchor and is never a silent landing.
+
+## Registered-divergence candidates (small-divergence policy)
+
+- **C1 — pre-registered eligibility partials.** Safe only for gates the sim
+  itself reads from committed state (all occupancy/counter/busy gates);
+  cycle-neutral there, so not a divergence at all. Forbidden shape: staleness
+  on the scoreboard/shadow/barrier terms, which would reorder issue decisions —
+  a reordering divergence is NOT the small-divergence class and needs the user.
+- **C2 — head pre-decode at push.** Moves decode-class logic across the buffer
+  face; cycle-neutral, no ledger entry, but it shifts work into the future
+  decode stage — record the contract in `issue_pkg` so fetch/decode inherits it.
+- **C3 — pipelined issue (decide/act).** +1 on the issue path; changes every
+  end-to-end trace anchor. User decision, priced only if P43 rounds demand it.
+
+## Phases and staffing
+
+Per the standing staffing rule: **Opus sub-agents implement**; the orchestrator
+reviews each unit against this plan and the spec before it advances; mechanical
+gates verify; consolidation review before the closing commits; test authoring
+beyond smoke is deferred (settle-first) with the window tracked in
+`UNTESTED.md` and every pass logged in the Test-Yield Log.
+
+0. **Spec + decision closure, export gaps, doc hygiene** (orchestrator +
+   implement/opus for the mechanical edits). Ratify D1–D6; edit the spec in
+   place: the D1 clear rule into §8/§5.2, the D2 freeze posture into
+   §4.6.2/§8 + `timing_discipline.md` rows 22/26/28/29, fix §4.7's stale
+   "issue + 37" (:805 — the table's 277 is authoritative), pin the divide
+   travel window (D6), delete the vestigial `opcoll_cooldown_cycles_` row,
+   and fix the known drift (probe README's missing P40 row + Flow lines,
+   `opcol.sv:16` "offset 3" comment, budget headroom ≈263-vs-≈279
+   inconsistency). Export the two missing pins: `lsu_cluster` push-count,
+   `smem_unit` completions-total (2-line REGISTERED exports; L0 + existing
+   TBs green). Sim-side changes only if D1/D2 adjudicate against the sim.
+   *Gate: sim regression green; decisions recorded in this doc as RESOLVED.*
+1. **Unit RTL — exploration window OPENS** (implement/opus ×2, scoreboard and
+   scheduler in parallel after `issue_pkg` lands). Three files + `.f` lists +
+   `add_rtl_unit` L0 registrations + smoke TBs (both `--x-assign` modes;
+   reference models hand-derived from the spec, never from the sim or DUT;
+   the scheduler smoke drives every gate class at least once, including
+   wb_stall freeze × barrier and wb_stall × counter-decrement — the two
+   interactions no sim test covers). `UNTESTED.md` window entry with
+   `SYNTH-PENDING`; Test-Yield Log rows. *Gate: L0 tree-wide; smokes green in
+   both modes.*
+2. **Composition** (implement/opus). `issue_cluster.sv` + the opcol
+   deactivation face + the closed-loop TB: retire `tb_opcol_wb_cluster`'s
+   internal scheduler model in favor of the real DUT pair, port its scenarios,
+   add the ≤1-due-per-cycle live assertion, divide-vs-ALU bitmap contention,
+   barrier-across-freeze, and a RAW-latency ping-pong (issue→WB→clear→re-issue
+   = the §8 minimum-1-cycle contract). *Gate: full RTL suite green in both
+   modes.*
+3. **Fit gates** (validate/opus, submit-and-poll per the worker convention;
+   never block on the VM). Jobs `rtl-warp-scheduler` (P43),
+   `rtl-issue-cluster` (P44); probe README rows + Flow lines; budget doc gains
+   a fit-confirmed scheduler/scoreboard row; `SYNTH-PENDING` cleared per
+   harvest. Timing rounds fix-or-revert against the ordered remedies only;
+   two failed fixes on one cone = escalate with the path reports. *Gate: all
+   harvests ACCEPTED.*
+4. **One-time sim realignment — window CLOSES** (orchestrator + implement).
+   Disposition the divergence ledger (target: empty, the grebe NIL precedent —
+   the sim is already the edge-for-edge reference); any C3-class adoption
+   realigns sim + spec + reference traces in one pass; A/B flagships for the
+   record (expected 0.00% if the ledger is empty). *Gate: ledger dispositioned;
+   window CLOSED at convergence.*
+5. **Closeout** (orchestrator). Both trigger tables: spec RTL notes,
+   `rtl_arch.md` entries (+ probes table), `fpga_resource_budget.md`,
+   `project_status.md` rewrite (Open paragraph shrinks to fetch/decode/IMEM +
+   host interface; probe rows; Test-Yield entries), `UNTESTED.md` convergence
+   entry with the ladder rebuild owed (L1/SVA on the enumerated contract
+   points — the ≤1-due invariant first, per its UNTESTED flag — recaptured L2
+   via an extended §4.8 stream carrying the scheduler's decision cycle +
+   diagnostics + op/imm, L3 lockstep vs `WarpScheduler`/`Scoreboard`).
+   Consolidation review over the full range; commit; this plan → `archived/`.
+
+## Decision points
+
+- **D1 — fully-inactive non-x0 load pending bit (SPEC HOLE). RESOLVED (user
+  2026-08-15): suppress the pending set at issue when `active_mask == 0`.**
+  §8 clears pending only via the arbiter's `cmt_*`; a fully-inactive load's
+  only completion is the coalescer entry-retire, which carries no dest — the
+  bit would never clear and the warp wedges. Issue-local, no new plumbing;
+  the outstanding-LSU counter still counts the op; mirrored in the sim with a
+  targeted test. Rejected alternatives: widening `eret_*` with dest/has_rd
+  (touches the closed coalescer contract); a synthetic gather completion.
+- **D2 — are the outstanding counters inside or outside the wb_stall freeze
+  (SPEC CONTRADICTION). RESOLVED (user 2026-08-15): counters UN-frozen.**
+  The counters live in the scoreboard and the scoreboard commit goes un-gated
+  (the arbiter/`cmt_*` precedent — it already commits through stalls); the
+  shipped un-gated `copy_engine` completion pulse is already correct; the sim
+  realigns its tensor/copy/LSU decrement gating (rows 22/26/28/29) to match.
+  Cycle-visible on stall cycles — realignment + flagship A/B in Phase 4, spec
+  §4.6.2/§8 + `timing_discipline.md` edits in Phase 0.
+- **D3 — divergence mask + RPC stack storage: deferred. RESOLVED (user
+  2026-08-15): deferral accepted.** Assigned to the
+  front end at the ALU close; the ALU's `dv_push*`/resolve faces stay
+  TB-observed and the mask rides the TB-driven head face. Re-pricing if
+  reversed: a per-warp 32-entry stack file + mask registers + the JOIN
+  multi-merge hold handshake — a unit's worth of work with no spec
+  microarchitecture yet.
+- **D4 — instruction buffers: deferred to fetch/decode. RESOLVED (user
+  2026-08-15): deferral accepted.** The scheduler
+  consumes a per-warp head face; buffer storage, occupancy back-pressure, and
+  flush live with their fetch-side producers. Re-pricing: buffer storage +
+  flush semantics join this campaign (~the killdeer FIFO class).
+- **D5 — panic scope: inhibit pin + flush port only. RESOLVED (user
+  2026-08-15): deferral accepted.** Registration idiom for
+  EBREAK/INVALID lands (issue-consumed arms), but the panic controller, drain,
+  and travel-window counter compensation wait for the host-interface campaign.
+  Re-pricing: §4.8.1's full cascade joins now.
+- **D6 — pin `kDivideTravelWindow`. RESOLVED: 3** (the sim's constant; "~3
+  registered edges" made exact), written into §4.3 and `issue_pkg`. The RTL
+  gate is `countdown ∨ busy_q`; the exact value is the only thing preventing
+  a double-DIV issue. Also ratified with the plan: **P44 timing posture =
+  informational** (resources hard: 64 M10K exact / 0 DSP), the P23/P27/P34
+  precedent; 150 MHz cluster closure re-opens at full-SM floorplanning.
+
+## Non-goals
+
+Fetch, decode, IMEM, PC/redirect plumbing, the instruction buffers (D4);
+divergence stack/mask storage (D3); the panic controller and host interface
+(§6 — CSR/DMA/STATUS.DONE aggregation, D5); composing the copy-engine /
+tensor / LSU / SMEM faces (their pins are TB-driven at P44's edge; full-SM
+integration composes them); any exec-unit or spine change beyond the opcol
+deactivation face and the two Phase-0 pin exports; the ladder rebuild
+(logged as owed, per settle-first).
+
+## Risks
+
+- **The scan cone (W1) fails 150 MHz and every schedule-free remedy is
+  exhausted** → C3 is a user decision that moves every §4.7 anchor; priced
+  as the campaign's worst case.
+- **D2 adjudicates against the shipped copy engine** → `copy_engine.sv`'s
+  completion face gains a gate (small, but re-opens a closed unit's contract
+  header + its smoke).
+- **Worker unavailable at Phase 3** → `SYNTH-PENDING` per the tier-2 rules;
+  never block.
+- **The ≤1-due assertion fires in P44** → that is the campaign doing its job;
+  fix-or-revert in the offsets/bitmap, never by weakening the assertion.
+- **ALM lands large** → no bracket was committed; the number feeds the
+  reduction campaign's sizing either way. A measured surprise is a report,
+  not a gate failure.
