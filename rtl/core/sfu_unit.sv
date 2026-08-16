@@ -32,14 +32,15 @@
 //     integer part, the WRAP phase add and quarter-wave fold, the 32-bit
 //     prefix leading-one one-hot and the index e it encodes, the funnel
 //     shift amount SELECTED off that one-hot with no encode and no add in
-//     between (see THE SHIFT-AMOUNT SELECT), the POST shift amount, and the
-//     raw address.
+//     between (see THE SHIFT-AMOUNT SELECT), the POST shift amount's
+//     saturating integer part, and the raw address.
 //   S1 NORM — per lane: ONE 32-bit bidirectional funnel produces the word
 //     whose low half holds the Q0.16-aligned intra-segment fraction and
 //     whose high half holds the segment index (see THE UNIFYING FUNNEL),
 //     and the masks extract both. The index and the table base cross into
 //     S2 as SEPARATE registers — the add that joins them stands a cycle
-//     later (see THE ADDRESS ADD AT S2).
+//     later (see THE ADDRESS ADD AT S2). The POST shift amount's arm select
+//     stands here too, off the S0 rank (see THE POST SHIFT AMOUNT AT S1).
 //   S2 ADDR / S3 DATA — the table base add drives every lane table RAM's
 //     own address register; the entry lands in the unit-owned rd_q rank a
 //     cycle later.
@@ -94,7 +95,8 @@
 // WRITE-TIME DESCRIPTOR DECODE. Every per-op constant the drain needs — the
 // PRE/SYM/POST class and arm one-hots, the funnel's shift base, the fraction
 // and index masks, the CLZ_NORM_EVEN half-index one-hot, the CLAMP domain
-// bound, the WRAP phase offset and the table base — is a function of the
+// bound, the WRAP phase offset, the two widest planes of the shift-amount
+// select's delta masks and the table base — is a function of the
 // DESCRIPTOR WORD ALONE. It is therefore derived ONCE, combinationally, on
 // the incoming §2.3.3 image word at the load face, and the descriptor file
 // stores that PRE-DECODED record rather than the raw word. The load face is
@@ -108,7 +110,12 @@
 // is the width arithmetic and one LUT, never a barrel shifter behind it. The
 // equivalences are exact over each width's whole input range, degenerate
 // wraps included, and are stated where the masks are built; the half-index
-// one-hot is the same statement for equality. And the decode does not also
+// one-hot is the same statement for equality. Its two delta-mask planes are
+// per-bit compares of the same shape against the shift base's low four and
+// five bits, and what the record holds is their CARRY VECTOR alone — the
+// constant k[j] pattern the mask XORs against is a literal the face folds
+// back in, which is what keeps a zero record field the decode of the all-zero
+// word (see RESET EQUIVALENCE). And the decode does not also
 // pay the store's fan-out: a rank of its own stands between the decode and
 // the file (see THE LOAD FACE'S OWN CYCLE), so the decode drives that rank
 // and the following cycle drives the 16 slots.
@@ -125,7 +132,13 @@
 // smallest bound being 1); the effective index width is 0 so no bit of its
 // mask meets l2eff > i; the half-index one-hot is 0 (not CLZ_NORM_EVEN);
 // the domain bound's shift total is 0 so no bit of it meets bshift > i;
-// and the raw descriptor fields (base, fraction width,
+// both stored delta-mask planes are 0 because a zero shift base carries into
+// no bit position at all (each carry is a compare of the base's low bits
+// against a POSITIVE constant), which is the whole reason the record holds
+// the carry rather than the mask — the mask itself at base 0 is the constant
+// k[j] pattern the face XORs back in, 0xFFFF0000 for plane 4 and 0 for plane
+// 5 (no position below 32 has bit 5 set), and that is exactly what a zero
+// field yields there; and the raw descriptor fields (base, fraction width,
 // aux, base-unsigned) are 0 in the word itself.
 //   Under a TLOOKUP the record's derived constants reach the op_* rank
 // unqualified, where they are architecturally DEAD: the raw flag steers the
@@ -161,7 +174,10 @@
 // at most the low FIVE bits of the shift base — the carry into bit j cannot
 // see the base's higher bits — so what stands beside the descriptor mux is
 // one narrow term per mask bit, not the 32 six-bit sums the lane cone used
-// to carry.
+// to carry. The two widest planes do not even stand there: reading four and
+// five base bits puts their terms a level or two behind the mux, so they are
+// derived at the load face instead and the record carries them (see
+// WRITE-TIME DESCRIPTOR DECODE), leaving the face a mux and a constant XOR.
 //   Bit 0 needs no mask at all. Bit 0 of shb + k is shb[0] ^ k[0], so its
 // mask is the odd-position pattern for every op, and the AND-OR against it
 // is by definition the low bit of the encoded index — the lane reads that
@@ -196,6 +212,39 @@
 // high-half OR-reduce and the clip mux off the shifter's input cone and runs
 // them beside it instead. The clip itself survives only where it is
 // arithmetic — as the EXP_SPLIT funnel source.
+//   Nor does the CLAMP DECISION belong behind the shift. Whether the integer
+// part exceeds 18 is a statement about the operand, not about the shifted
+// value: u16 >> F_IN > 18 holds exactly when u16 >= 19 << F_IN, so the lane
+// compares the operand's low half against a per-op 17-bit constant — one
+// carry chain launched straight off the operand — instead of OR-reducing the
+// shifter's output and comparing that. Only the surviving VALUE arm keeps the
+// shift, so the shifter and the clamp decision run beside each other and the
+// mux that joins them is the first thing either reaches. Nothing is
+// approximated: the equivalence is exact for every F_IN and every 16-bit
+// operand, the F_IN >= 12 range included, where 19 << F_IN exceeds any 16-bit
+// operand and the clamp provably never fires (the shifted integer cannot
+// exceed 15 there).
+//
+// THE POST SHIFT AMOUNT AT S1. The amount R the S6 funnel shifts by is a
+// three-way select — the EXP_SPLIT integer part plus 15, the halved
+// leading-one index, or that index — and NOTHING consumes it before S6. Its
+// two data sources are the deepest cones S0 has (the saturating integer part
+// behind the low-half shifter, the index behind the prefix network and its
+// encode), so putting the select behind them makes S0's last level a mux over
+// two things that only just arrived. The lane therefore registers the
+// INGREDIENTS at the S0 rank and selects during S1, off settled registers:
+// S0's cone for this family ends at the encode and at the saturate mux, and
+// the select — which reads op-rank class flags that stand for the whole drain
+// — costs S1 a select and a five-bit increment, in a cycle whose own work is
+// the funnel.
+//   The amount then rides a delay line one stage SHALLOWER than the S0
+// sideband, so it reaches S6 on exactly the edge it always did: a value
+// registered at the end of S0 and delayed five more times has crossed the
+// same six register boundaries as one registered at the end of S0 by the
+// six-deep line. The leading-one index moves onto the shallow line beside it
+// for the same reason. The schedule and every cycle count are unchanged, and
+// the split costs nothing: the two lines together hold one flop per lane
+// FEWER than the single line did.
 //
 // THE ARM SELECT AT S6. Every §2.3.1 symmetry fixup and every POST arm is an
 // add, so S7 is ONE shared 32-bit adder; but the SELECT that feeds it need
@@ -431,6 +480,8 @@ module sfu_unit #(
     // genvar declarations outside the generate region entirely (the Quartus
     // frontend gap the coding standard pins).
     genvar gd;
+    genvar gs;
+    genvar gsk;
 
     // §2.3.3 descriptor fields, split off the incoming image word.
     logic [3:0] w_pre;
@@ -602,15 +653,48 @@ module sfu_unit #(
     end
     endgenerate
 
+    // The two WIDEST planes of the shift-amount select's DELTA masks (see THE
+    // SHIFT-AMOUNT SELECT), derived here rather than at DSEL because their
+    // per-bit compares read the shift base's low FOUR and FIVE bits and so
+    // stand a level or two behind the descriptor mux; the narrower planes
+    // (1..3) are a one- to three-bit term each and stay at the face.
+    //   What the record holds is the plane's CARRY VECTOR, not the mask: bit k
+    // of plane j is k[j] XOR the carry the low j bits of shb + k produce, and
+    // the constant k[j] pattern is XORed back at the face, where it folds into
+    // the descriptor mux's own output LUT. Storing the carry alone is what
+    // keeps the record's ZERO value the decode of the all-zero word: no
+    // position carries at shift base 0 (the carry is a compare of the base's
+    // low j bits against a positive constant), while the mask itself is the
+    // k[j] pattern there — nonzero for plane 4. The carry form is exact by
+    // construction: it is the same per-bit compare the face's own planes use,
+    // over the same shift base, with the constant factored out.
+    localparam logic [WORD_W-1:0] SHDLT_KPAT4 = 32'hFFFF_0000;  // k[4]
+    localparam logic [WORD_W-1:0] SHDLT_KPAT5 = 32'h0000_0000;  // k[5], k < 32
+
+    logic [5:4][WORD_W-1:0] w_shcar;
+    generate
+    for (gs = 4; gs < 6; gs++) begin : g_shcar
+        for (gsk = 0; gsk < WORD_W; gsk++) begin : g_shcar_pos
+            localparam int unsigned KLOW = gsk % (1 << gs);
+            if (KLOW == 0) begin : g_nocarry
+                assign w_shcar[gs][gsk] = 1'b0;
+            end else begin : g_carry
+                assign w_shcar[gs][gsk] =
+                    ((w_shb & 6'((1 << gs) - 1)) >= 6'((1 << gs) - KLOW));
+            end
+        end
+    end
+    endgenerate
+
     // The decoded record, one per descriptor slot. Its zero value is the
     // decode of the all-zero word — see RESET EQUIVALENCE in the header.
     localparam int unsigned PD_FLAGS_W = 16;
     localparam int unsigned PD_W = PD_FLAGS_W + 4 + 6 + 2 + 16 + 16 + 16
-                                   + 19 + TBL_ADDR_W;
+                                   + 19 + TBL_ADDR_W + 2*WORD_W;
 
     logic [PD_W-1:0] w_pd;
-    assign w_pd = {w_tbase, w_boundm1, w_l2h_oh, w_kmask, w_fmask, w_aux,
-                   w_shb, w_fin,
+    assign w_pd = {w_shcar, w_tbase, w_boundm1, w_l2h_oh, w_kmask, w_fmask,
+                   w_aux, w_shb, w_fin,
                    w_bunsg, w_ovf_sub, w_sym_any, w_sym_compl, w_sym_glu,
                    w_sym_odd, w_clzpass, w_npack, w_adde, w_shift, w_clz,
                    w_wrap, w_ceven, w_exp, w_clamp, w_nraw};
@@ -620,7 +704,7 @@ module sfu_unit #(
     // N is decoded during N and lands in storage at the end of N+1 (see
     // PROVISIONAL LOAD FACE for the face contract this states). The split is
     // what keeps the decode's cone off the write's fan-out: the decode now
-    // drives 105 flops standing beside it instead of the descriptor file's 16
+    // drives 169 flops standing beside it instead of the descriptor file's 16
     // slots, and the second cycle is the fan-out and the slot enable with no
     // arithmetic behind them. Words stream back to back at one per cycle
     // through the rank exactly as they did into the file. The rank stands
@@ -713,7 +797,8 @@ module sfu_unit #(
     logic [15:0]           d_l2h_oh;
     logic [18:0]           d_boundm1;
     logic [TBL_ADDR_W-1:0] d_tbase;
-    assign {d_tbase, d_boundm1, d_l2h_oh, d_kmask, d_fmask, d_aux,
+    logic [5:4][WORD_W-1:0] d_shcar;
+    assign {d_shcar, d_tbase, d_boundm1, d_l2h_oh, d_kmask, d_fmask, d_aux,
             d_shb, d_fin,
             d_bunsg, d_ovf_sub, d_sym_any, d_sym_compl, d_sym_glu,
             d_sym_odd, d_clzpass, d_npack, d_adde, d_shift, d_clz,
@@ -763,25 +848,31 @@ module sfu_unit #(
     // select's shared state (see THE SHIFT-AMOUNT SELECT). Bit k of plane j
     // is "bit j of shb + k differs from shb[j]", which is k[j] XOR the carry
     // the low j bits of that sum produce: the base's bits at or above j
-    // cannot reach that carry, so each mask bit reads at most FIVE base bits
-    // and stands as one term beside the descriptor mux rather than as a
-    // six-bit carry chain behind it. Dropping the base's high bits is not an
-    // approximation but the definition of the carry into bit j, and the
-    // amount's own six-bit wrap is preserved because a wrap discards bits
-    // above 5 alone.
+    // cannot reach that carry, so each mask bit reads at most FIVE base bits.
+    // Dropping the base's high bits is not an approximation but the definition
+    // of the carry into bit j, and the amount's own six-bit wrap is preserved
+    // because a wrap discards bits above 5 alone.
+    //   Planes 1..3 stand HERE, as one one- to three-bit term each beside the
+    // descriptor mux. Planes 4 and 5 — the two whose compares would stand a
+    // level or two behind that mux — are held pre-computed in the record as
+    // their carry vectors, and the face only XORs the constant k[j] pattern
+    // back in, which folds into the mux's own output LUT (see WRITE-TIME
+    // DESCRIPTOR DECODE).
     //   Plane 0 is absent because its mask is a CONSTANT: bit 0 of shb + k is
     // shb[0] ^ k[0], so the mask is the odd-position pattern whatever the op,
     // and the lane's select against it is by definition the leading-one
     // index's own low bit — a net every lane already has (see THE
     // SHIFT-AMOUNT SELECT).
     logic [5:1][WORD_W-1:0] f_shdlt;
+    assign f_shdlt[4] = d_shcar[4] ^ SHDLT_KPAT4;
+    assign f_shdlt[5] = d_shcar[5] ^ SHDLT_KPAT5;
 
     // genvar declarations outside the generate region entirely (the Quartus
     // frontend gap the coding standard pins).
     genvar gj;
     genvar gk;
     generate
-    for (gj = 1; gj < 6; gj++) begin : g_shdlt
+    for (gj = 1; gj < 4; gj++) begin : g_shdlt
         for (gk = 0; gk < WORD_W; gk++) begin : g_shdlt_pos
             // Written as the carry it is: bit j of shb + k differs from
             // shb[j] by k[j] XOR the carry out of the low j bits, and that
@@ -894,6 +985,38 @@ module sfu_unit #(
             4'd14:   isat_hi = 5'd3;
             4'd15:   isat_hi = 5'd1;
             default: isat_hi = 5'd18;
+        endcase
+    end
+
+    // The u16 magnitude at which that integer part reaches the §2.3.1 clamp,
+    // which takes the CLAMP DECISION OFF THE VARIABLE SHIFT (see THE
+    // EXP_SPLIT INTEGER PART): u16 >> F_IN > 18 is exactly u16 >= 19 << F_IN,
+    // so the lane compares the operand's low half against a per-op constant
+    // instead of reducing the shifter's output. The constant is 17 bits
+    // because it must be UNREACHABLE for every F_IN >= 12, where the shifted
+    // integer cannot exceed 15 and the clamp can never fire: 19 << 12 already
+    // exceeds any 16-bit operand, so those bases hold 2^16 and the compare is
+    // constantly false. It is derived from op_fin_q for the same reason
+    // isat_hi is — the record's zero value stays the decode of the all-zero
+    // word (see RESET EQUIVALENCE) — and it is lane-invariant, so one copy
+    // serves the drain. The equivalence is machine-checked over all 16 F_IN
+    // by all 65536 low halves.
+    logic [16:0] i18_thr;
+    always_comb begin
+        case (op_fin_q)
+            4'd0:    i18_thr = 17'h00013;
+            4'd1:    i18_thr = 17'h00026;
+            4'd2:    i18_thr = 17'h0004C;
+            4'd3:    i18_thr = 17'h00098;
+            4'd4:    i18_thr = 17'h00130;
+            4'd5:    i18_thr = 17'h00260;
+            4'd6:    i18_thr = 17'h004C0;
+            4'd7:    i18_thr = 17'h00980;
+            4'd8:    i18_thr = 17'h01300;
+            4'd9:    i18_thr = 17'h02600;
+            4'd10:   i18_thr = 17'h04C00;
+            4'd11:   i18_thr = 17'h09800;
+            default: i18_thr = 17'h10000;
         endcase
     end
 
@@ -1055,9 +1178,12 @@ module sfu_unit #(
     // The lane datapath
     // =========================================================================
 
-    // Per-lane S0 sideband width: the POST shift amount, the leading-one
-    // index, the unclamped magnitude and the four fixup flags.
-    localparam int unsigned SB_W = 6 + 5 + WORD_W + 4;
+    // Per-lane S0 sideband width: the unclamped magnitude and the four fixup
+    // flags. Per-lane S1 sideband width: the POST shift amount and the
+    // leading-one index, which ride one stage shallower because the amount
+    // forms a cycle later (see THE POST SHIFT AMOUNT AT S1).
+    localparam int unsigned SB_W = WORD_W + 4;
+    localparam int unsigned RB_W = 6 + 5;
 
     logic [NUM_LANES-1:0][WORD_W-1:0] lane_res;
     logic [NUM_LANES-1:0]             lane_unused;
@@ -1094,22 +1220,24 @@ module sfu_unit #(
         assign s0_over = s0_cmp[WORD_W];
         assign s0_xc   = s0_over ? s0_bnd : s0_xa;
 
-        // EXP_SPLIT: the u16 magnitude clip and the integer part that drives
-        // the POST shift. The clamp at 18 is the header's exactness note.
-        // The clip feeds the funnel source, but NOT the integer part's shift
-        // (see THE EXP_SPLIT INTEGER PART): the shift runs on the low half
-        // straight off the operand and the clip's own answer is the per-op
-        // constant isat_hi, selected at the same mux that applies the clamp.
+        // EXP_SPLIT: the u16 magnitude clip and the saturating integer part
+        // the POST shift amount is formed from a cycle later. Neither the
+        // clip nor the clamp decision sits behind the shifter (see THE
+        // EXP_SPLIT INTEGER PART): the shift runs on the low half straight
+        // off the operand, the clipped case's answer is the per-op constant
+        // isat_hi, and whether the clamp fires is a compare of that same low
+        // half against the per-op threshold — all three arriving together at
+        // the one mux that joins them.
         logic        s0_hi;
         logic [15:0] s0_u16;
-        logic [15:0] s0_ish;
+        logic [4:0]  s0_ish;
         logic        s0_ibig;
         logic [4:0]  s0_isat;
         assign s0_hi   = |x[WORD_W-1:16];
         assign s0_u16  = s0_hi ? 16'hFFFF : x[15:0];
-        assign s0_ish  = x[15:0] >> op_fin_q;
-        assign s0_ibig = (|s0_ish[15:5]) || (s0_ish[4:0] > 5'd18);
-        assign s0_isat = s0_hi ? isat_hi : (s0_ibig ? 5'd18 : s0_ish[4:0]);
+        assign s0_ish  = 5'(x[15:0] >> op_fin_q);
+        assign s0_ibig = ({1'b0, x[15:0]} >= i18_thr);
+        assign s0_isat = s0_hi ? isat_hi : (s0_ibig ? 5'd18 : s0_ish);
 
         // WRAP: the phase offset add, the turn mask (free — a 16-bit add),
         // the quarter-wave fold and the exact quarter-point saturation. The
@@ -1174,12 +1302,6 @@ module sfu_unit #(
             end
         end
 
-        // The POST shift amount.
-        logic [5:0] s0_r;
-        assign s0_r = op_exp_q   ? ({1'b0, s0_isat} + 6'd15)
-                    : op_ceven_q ? {2'b0, s0_e[4:1]}
-                                 : {1'b0, s0_e};
-
         // The prepared funnel source, one flat AND-OR over the PRE classes.
         logic [WORD_W-1:0] s0_src;
         always_comb begin
@@ -1203,18 +1325,24 @@ module sfu_unit #(
         logic [TBL_ADDR_W-1:0] s0_raddr;
         assign s0_raddr = x[TBL_ADDR_W-1:0] + op_rawbase_q;
 
-        // The p0 rank — the S1 funnel's launch registers.
+        // The p0 rank — the S1 funnel's launch registers, plus the two
+        // ingredients the POST shift amount is selected from a cycle later
+        // (see THE POST SHIFT AMOUNT AT S1).
         // no-reset: consumed during S1 only, qualified by v1_q (reset).
         logic [WORD_W-1:0]     p0_src_q;
         logic [5:0]            p0_sh_q;
         logic [TBL_ADDR_W-1:0] p0_raddr_q;
         logic                  p0_hsel_q;
+        logic [4:0]            p0_e_q;
+        logic [4:0]            p0_isat_q;
         always_ff @(posedge clk) begin
             if (!wb_stall) begin
                 p0_src_q   <= s0_src;
                 p0_sh_q    <= s0_sh;
                 p0_raddr_q <= s0_raddr;
                 p0_hsel_q  <= op_ceven_q && s0_e[0];
+                p0_e_q     <= s0_e;
+                p0_isat_q  <= s0_isat;
             end
         end
 
@@ -1222,7 +1350,7 @@ module sfu_unit #(
         // no-reset (pipe_delay): qualified by v6_q (reset) at the consumer.
         logic [SB_W-1:0] sb_in;
         logic [SB_W-1:0] sb_out;
-        assign sb_in = {s0_r, s0_e, s0_xa, s0_neg, s0_over, s0_sat, s0_qneg};
+        assign sb_in = {s0_xa, s0_neg, s0_over, s0_sat, s0_qneg};
         pipe_delay #(
             .WIDTH (SB_W),
             .DEPTH (6)
@@ -1233,14 +1361,12 @@ module sfu_unit #(
             .q   (sb_out)
         );
 
-        logic [5:0]        s6_r;
-        logic [4:0]        s6_e;
         logic [WORD_W-1:0] s6_xa;
         logic              s6_neg;
         logic              s6_over;
         logic              s6_sat;
         logic              s6_qneg;
-        assign {s6_r, s6_e, s6_xa, s6_neg, s6_over, s6_sat, s6_qneg} = sb_out;
+        assign {s6_xa, s6_neg, s6_over, s6_sat, s6_qneg} = sb_out;
 
         // ---- S1 NORM -------------------------------------------------------
         // ONE bidirectional funnel: {src, 32'b0} right-shifted by 32 - net
@@ -1289,6 +1415,34 @@ module sfu_unit #(
             .d   (s1_f16),
             .q   (s4_f16)
         );
+
+        // The POST shift amount, selected HERE off the p0 rank rather than in
+        // S0 (see THE POST SHIFT AMOUNT AT S1). The op-rank class flags stand
+        // for the whole drain, so the arm select reads them at any stage.
+        logic [5:0] s1_r;
+        assign s1_r = op_exp_q   ? ({1'b0, p0_isat_q} + 6'd15)
+                    : op_ceven_q ? {2'b0, p0_e_q[4:1]}
+                                 : {1'b0, p0_e_q};
+
+        // The S1 sideband, delayed to S6 beside the S0 one — one stage
+        // shallower, because its contents were registered a stage later.
+        // no-reset (pipe_delay): qualified by v6_q (reset) at the consumer.
+        logic [RB_W-1:0] rb_in;
+        logic [RB_W-1:0] rb_out;
+        assign rb_in = {s1_r, p0_e_q};
+        pipe_delay #(
+            .WIDTH (RB_W),
+            .DEPTH (5)
+        ) u_rb (
+            .clk (clk),
+            .en  (!wb_stall),
+            .d   (rb_in),
+            .q   (rb_out)
+        );
+
+        logic [5:0] s6_r;
+        logic [4:0] s6_e;
+        assign {s6_r, s6_e} = rb_out;
 
         // ---- S2 ADDR / S3 DATA ---------------------------------------------
         // The table base add, standing in front of the RAM's own address
