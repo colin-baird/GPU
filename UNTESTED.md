@@ -365,6 +365,8 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **Test priority:** high at settle (the full ladder rebuild is the standing owed work, same posture as ALU/multiply/divide); the D1–D4 sim/spec realignment is the same convergence event.
 
 ### RTL tensor_array: DSP-headroom re-check owed when multiply unit/SFU land
+
+**RESOLVED 2026-08-15:** P42 (`rtl-dsp-pressure3`) harvested — dsp == 112 exact with all three consumers present (array + multiply 12 + SFU 2), ALM deflated vs the standalone sum, informational slack +0.078. The re-check this entry owed is done; the entry is closed (retained below for the record until the next UNTESTED sweep).
 - **Date:** 2026-07-30 (150 MHz waiver RESOLVED by MAC-pipeline adoption — closes the 2026-07-30 "150 MHz waived" item)
 - **Commit:** (this change)
 - **What changed:** The fit-proven 3-stage MAC pipeline (`prim_mult8_s_p2` DSP in/out registers + a fabric product re-register, `tensor_pe.sv`'s `prod_r_q`) is now the shipped mainline (`rtl/core/tensor_pe.sv`/`tensor_array.sv`; the former synthesis-only `array_pipe` probe is retired — P4 now fits the real unit directly). L4 fit confirmed on the shipped `tensor_array`: 112/112 DSP, 0 M10K, 8,576 ALMs, 26,138 registers, worst setup slack **+0.338 ns — 150 MHz CLOSED** at all four corners. `tensor_array/expected.json` now asserts `worst_setup_slack_ns >= 0`. Latency shifted to entry→commit 35 / tile completion S+51, matching spec §4.6.1 and the sim's `TensorUnit::compute_completion()` (both already realigned by commit ad56208); dataflow correctness re-verified by the same oracle TB (`rtl_tb_tensor_array_x0`/`xunique`) now driving the pipelined mainline directly.

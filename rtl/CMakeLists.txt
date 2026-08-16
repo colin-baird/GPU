@@ -2416,3 +2416,12 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME synth_probe_sfu_unit TOP synth_probe_sfu_unit
                  FLIST synth_probe_sfu_unit.f)
 endif()
+
+# Three-consumer DSP-pressure fit-probe top (P42: tensor_array +
+# multiply_unit + sfu_unit side by side, no wire between them): L0 lint +
+# parse like every probe top.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME synth_probe_dsp_pressure3
+                 TOP synth_probe_dsp_pressure3
+                 FLIST synth_probe_dsp_pressure3.f)
+endif()
