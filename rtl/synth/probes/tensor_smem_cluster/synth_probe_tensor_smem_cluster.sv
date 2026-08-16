@@ -237,6 +237,7 @@ module synth_probe_tensor_smem_cluster (
     logic                    fifo_push;
     logic                    fifo_full_q;
     logic [FSIZE_W-1:0]      fifo_size_q;
+    logic [FSIZE_W:0]        completions_q;
     logic                    wb_valid_q;
     logic [WARP_W-1:0]       wb_warp_q;
     logic [DEST_W-1:0]       wb_dest_q;
@@ -298,6 +299,7 @@ module synth_probe_tensor_smem_cluster (
         .fifo_entry            (fifo_entry),
         .fifo_full_q           (fifo_full_q),
         .fifo_size_q           (fifo_size_q),
+        .completions_q         (completions_q),
         .wb_valid_q            (wb_valid_q),
         .wb_warp_q             (wb_warp_q),
         .wb_dest_q             (wb_dest_q),
@@ -347,7 +349,8 @@ module synth_probe_tensor_smem_cluster (
             end
             fold_reg_q <= ^{full_q, size_q, pushes_q, drain_parity_valid_q,
                             drain_parity_q, rd_data_valid_q, zero_busy_q,
-                            fifo_full_q, fifo_size_q, wb_valid_q};
+                            fifo_full_q, fifo_size_q, completions_q,
+                            wb_valid_q};
             fold_q     <= (^fold_rd_q) ^ (^fold_wb_q) ^ fold_reg_q
                           ^ (^ctl_cap_q);
         end

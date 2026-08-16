@@ -251,7 +251,18 @@ beyond smoke is deferred (settle-first) with the window tracked in
 ## Decision points
 
 - **D1 — fully-inactive non-x0 load pending bit (SPEC HOLE). RESOLVED (user
-  2026-08-15): suppress the pending set at issue when `active_mask == 0`.**
+  2026-08-15): suppress the pending set at issue when `active_mask == 0`.
+  AMENDED at Phase 0 (orchestrator, flagged for veto): the suppression is
+  scoped to GLOBAL-PATH LOADS only.** The general form opens a WAW
+  early-clear hole — a fully inactive fixed-path op still presents its
+  writeback (only `x0` suppresses presentation, §4.7), so with its set
+  suppressed, its `cmt_*` clear would release a *later* same-`rd` writer's
+  pending bit early. Global loads are the one case whose completion
+  (entry-retire) carries no destination — exactly the ratified wedge. A
+  fully inactive **shared** access is outside the scratchpad path's
+  contract altogether (the FIFO entry requires a live lane; the sim asserts
+  it) and is recorded as an open corner of the divergence rules, owned by
+  the front-end campaign, not resolved here.
   §8 clears pending only via the arbiter's `cmt_*`; a fully-inactive load's
   only completion is the coalescer entry-retire, which carries no dest — the
   bit would never clear and the warp wedges. Issue-local, no new plumbing;

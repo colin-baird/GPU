@@ -70,17 +70,21 @@
 // `mh_pop` on the last unload beat, the tightest a conforming consumer may be.
 // Resident rows are therefore bounded by ENTRIES*BEATS — the beat queue's
 // depth — and `fifo_ram` can never go full. Both queues' own `full_q` /
-// `size_q` / `pushes_q` are consequently unread here and sunk (the
-// `l1_fill_skid` idiom).
+// `size_q` are consequently unread here and sunk (the `l1_fill_skid` idiom),
+// as is the beat queue's `pushes_q`; the META queue's `pushes_q` is the one
+// sub-queue observable that leaves the unit, as `meta_pushes_q` (see the port
+// list — it is the entry-grain push total §4.3's issue gate subtracts against).
 //
 // ---------------------------------------------------------------------
 // CHANNEL CONTRACTS (timing_discipline.md classification in the port list)
 //
 //   - beat_*_q / meta_*_q: REGISTERED forward from `lsu_agen`'s `g_` (or `s_`)
 //     push face, taken verbatim. GUARANTEED-ACCEPT — no backward wire.
-//   - entry_free_q / entry_count_q: REGISTERED occupancy out. `entry_free_q` is
-//     the producer's gate; `entry_count_q` is the §5.1 FIFO occupancy the warp
-//     scheduler's issue gate reads (§4.3), which has no RTL consumer yet.
+//   - entry_free_q / entry_count_q / meta_pushes_q: REGISTERED occupancy out.
+//     `entry_free_q` is the producer's gate; `entry_count_q` is the §5.1 FIFO
+//     occupancy and `meta_pushes_q` the entry-grain committed push total that
+//     the warp scheduler's issue gate reads together (§4.3), neither of which
+//     has an RTL consumer yet.
 //   - mh_*_q / bh_*_q: REGISTERED forward, show-ahead (both FIFOs' contract).
 //   - bh_pop / mh_pop: COMBINATIONAL backward (producer = the coalescer,
 //     consumer = this unit). Each is ILLEGAL while its head is invalid.
@@ -129,8 +133,28 @@ module lsu_addr_fifo #(
     // `entry_free_q`: at least one whole entry slot is free — the producer's
     // pre-walk gate. `entry_count_q`: outstanding entries, for the scheduler's
     // §4.3 issue gate (no RTL consumer yet).
+    //
+    // `meta_pushes_q`: the meta queue's free-running COMMITTED push count, one
+    // count per ENTRY — that is, one per accepted SIMT operation, the grain the
+    // sim counts in (`LdStUnit::current_fifo_total_pushes()`, one increment per
+    // whole-entry push). It WRAPS: a producer computing
+    // in-flight = (its own issued total - this) must use modular arithmetic,
+    // which is exact while the true in-flight population stays inside the
+    // counter's range — one bit above the occupancy width, so twice ENTRIES+1.
+    //
+    // GRAIN NOTE for the §4.3 gate, which pairs this with `entry_count_q`: the
+    // two count at DIFFERENT EVENTS. `entry_count_q` opens an entry on its
+    // FIRST beat push (the accounting above); `meta_pushes_q` counts that entry
+    // one walk later, at its META push. A gate forming
+    // (issued - meta_pushes_q) + entry_count_q therefore counts a MID-WALK
+    // entry twice — an over-count of at most ONE entry, since the producer is
+    // serial and only one walk is ever open. It is never an under-count, so the
+    // gate cannot admit an entry the queue has no room for; it is simply one
+    // entry more conservative than the sim's during a walk. Making the pair
+    // exact instead would take a second counter incremented on `entry_start`.
     output logic                          entry_free_q,
     output logic [$clog2(ENTRIES+1)-1:0]  entry_count_q,
+    output logic [$clog2(ENTRIES+1):0]    meta_pushes_q,
 
     // ---- meta head out (REGISTERED forward, show-ahead) --------------------
     // The record unpacked into its fields. Qualified by `mh_valid_q`.
@@ -230,7 +254,6 @@ module lsu_addr_fifo #(
     // RAM at this depth would be an MLAB inferred behind the design's back.
     logic              meta_full_q;
     logic [ECNT_W-1:0] meta_size_q;
-    logic [ECNT_W:0]   meta_pushes_q;
     logic [META_W-1:0] meta_head;
 
     fifo_reg #(
@@ -299,9 +322,10 @@ module lsu_addr_fifo #(
     // queues strictly inside their capacity (see the header), so neither
     // `full_q` can be reached and nothing steers on either `size_q`. They are
     // sunk rather than left dangling so the lint gate keeps its teeth
-    // everywhere else — the `l1_fill_skid` idiom.
+    // everywhere else — the `l1_fill_skid` idiom. The meta queue's `pushes_q`
+    // has left this list: it is `meta_pushes_q`, a real output now.
     logic unused_occupancy_sink;
     assign unused_occupancy_sink = beat_full_q && (|beat_size_q) && (|beat_pushes_q)
-                                   && meta_full_q && (|meta_size_q) && (|meta_pushes_q);
+                                   && meta_full_q && (|meta_size_q);
 
 endmodule

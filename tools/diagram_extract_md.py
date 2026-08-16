@@ -111,8 +111,8 @@ GROUP_PATTERNS.append(
 # cross-stage edge to draw). Listed here so --check stays clean.
 #
 #   - Row 6: OperandCollector's internal next_/current_ double-buffer.
-#   - Row 3: scheduler-internal issue scoreboard
-#     (`opcoll_cooldown_cycles_`); no cross-stage edge.
+#   - Row 3: no cross-stage edge -- the operand collector imposes no
+#     per-issue cooldown (uniform single-cycle gather, spec sec 4.3/4.4).
 INTERNAL_ROWS: set[int] = {3, 6}
 
 # Default short signal name per inventory row, used as the visible edge
@@ -145,14 +145,14 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
         ("DecodeStage", "FetchStage",  "REGISTERED", "busy"),
         ("FetchStage",  "DecodeStage", "REGISTERED", "output"),
     ],
-    # Row 3: no cross-stage edge. The scheduler tracks operand-collector
-    # availability via its own internal issue scoreboard
-    # (`opcoll_cooldown_cycles_`); `OperandCollector::current_busy()` is
-    # not read across the stage boundary. The row stays in the inventory
-    # but emits no edge (see also INTERNAL_ROWS).
+    # Row 3: no cross-stage edge. The operand collector imposes no
+    # per-issue cooldown (uniform single-cycle gather, spec sec 4.3/4.4);
+    # `OperandCollector::current_busy()` is a panic-drain query only and
+    # is not read across the stage boundary. The row stays in the
+    # inventory but emits no edge (see also INTERNAL_ROWS).
     3: [],
     # Row 4: the warp scheduler tracks fully-pipelined and fixed-latency
-    # iterative (TLOOKUP) execution-unit availability from its own issue
+    # execution-unit availability from its own issue
     # scoreboard (`unit_busy_` countdown / writeback bitmap), not by
     # polling those units' `current_busy()`. Two surviving unit→scheduler
     # edges: (1) the LdSt address-gen FIFO accounting (`current_fifo_size()`

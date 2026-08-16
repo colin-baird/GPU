@@ -173,6 +173,7 @@ module synth_probe_lsu_agen_fifo (
 
     logic                  entry_free_q;
     logic [ECNT_W-1:0]     entry_count_q;
+    logic [ECNT_W:0]       meta_pushes_q;
     logic                  mh_valid_q;
     logic [WARP_W-1:0]     mh_warp_q;
     logic [DEST_W-1:0]     mh_dest_q;
@@ -253,6 +254,7 @@ module synth_probe_lsu_agen_fifo (
         .meta_data_q  (g_meta_data_q),
         .entry_free_q (entry_free_q),
         .entry_count_q(entry_count_q),
+        .meta_pushes_q(meta_pushes_q),
         .mh_valid_q   (mh_valid_q),
         .mh_warp_q    (mh_warp_q),
         .mh_dest_q    (mh_dest_q),
@@ -272,6 +274,7 @@ module synth_probe_lsu_agen_fifo (
     localparam int unsigned FOLD_SRC_W  = 1                   // busy_q
                                           + 2                 // shared valids
                                           + 1 + ECNT_W        // occupancy
+                                          + ECNT_W + 1        // push total
                                           + 1 + WARP_W + DEST_W
                                           + 1 + 2 + 1 + LANES // meta head
                                           + 1 + BEAT_REC_W;   // beat head
@@ -283,7 +286,7 @@ module synth_probe_lsu_agen_fifo (
     logic [FOLD_PAD_W-1:0] fold_src;
     assign fold_src = {{(FOLD_PAD_W - FOLD_SRC_W){1'b0}},
                        busy_q, s_beat_push_q, s_meta_push_q,
-                       entry_free_q, entry_count_q,
+                       entry_free_q, entry_count_q, meta_pushes_q,
                        mh_valid_q, mh_warp_q, mh_dest_q, mh_is_store_q,
                        mh_size_q, mh_signed_q, mh_mask_q,
                        bh_valid_q, bh_data_q};

@@ -157,7 +157,7 @@ public:
           fifo_depth_(fifo_depth), stats_(stats),
           num_banks_(num_banks), stage_pair_slots_(stage_pair_slots) {
         register_state(&fifo_, &scheduled_, &filled_, &fifo_pushes_total_,
-                       &logical_cycle_, &smem_owned_);
+                       &logical_cycle_, &smem_owned_, &completion_counted_);
     }
 
     // Pipeline-drain query (panic-drain / pipeline_drained()): any queued or
@@ -470,6 +470,17 @@ private:
     // to release -- the same double-buffered Reg shape as every other
     // cross-stage grant.
     Reg<bool> smem_owned_;
+    // "This cycle's completion has already delivered its outstanding-tensor
+    // decrement." The decrement is OUTSIDE the writeback-stall freeze (spec sec
+    // 4.6.1, 8): it fires on the cycle the completion occurs, stall or not.
+    // evaluate() is ungated, so it re-derives the same completion on every
+    // frozen re-evaluation of the same logical cycle; this latch is the one
+    // piece of unit state that must escape the freeze, so that "regardless of
+    // the stall" does not become "once per stalled cycle". Set by the delivering
+    // commit() (and latched there even on a frozen cycle, ahead of the
+    // early return); re-armed by the first non-frozen commit(), which is the one
+    // that consumes the completion and pops the FIFOs.
+    Reg<bool> completion_counted_;
 
     // Per-cycle scratch flags / requests, consumed and reset at commit().
     Wire<bool> accepted_this_cycle_;

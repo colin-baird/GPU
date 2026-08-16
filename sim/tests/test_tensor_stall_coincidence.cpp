@@ -33,12 +33,16 @@
 //       sampled every tick, and a same-cycle delta of 1 identifies a
 //       genuinely stalled cycle.
 //   (b) Stats::tensor_mma_count -- incremented in TensorUnit::commit() once
-//       per completed TMMA (sec 4.6.1). This program uses ONLY TMMA ops (no
-//       TMEMLD/TMEMZ), so tensor_mma_count's cumulative value IS the total
-//       tensor-completion count and its per-tick delta (0 or 1, since
-//       completions are strictly serialized through the FIFO head) is
-//       exactly the per-tick tensor-decrement signal the coincidence
-//       detector needs.
+//       per RETIRED TMMA, below the freeze gate (sec 4.6.1). This program
+//       uses ONLY TMMA ops (no TMEMLD/TMEMZ), so tensor_mma_count's
+//       cumulative value IS the total tensor-retirement count and its
+//       per-tick delta (0 or 1, since completions are strictly serialized
+//       through the FIFO head) is the per-tick RETIREMENT signal the
+//       coincidence detector needs. Note this is the frozen half of the
+//       completion: the outstanding-tensor counter DECREMENT is outside the
+//       writeback-stall freeze (sec 8) and deliberately does land on
+//       stalled cycles -- that edge is guarded by
+//       test_scoreboard_ungated_commit.cpp, not here.
 // Both counters are genuine backward/committed Stats fields -- not something
 // added to production code for this test.
 // ---------------------------------------------------------------------------
@@ -296,12 +300,14 @@ TEST_CASE("TensorStallCoincidence: a writeback-stall cycle never carries a tenso
     }
 
     // -----------------------------------------------------------------
-    // Global invariant: a completion NEVER lands on a stalled cycle. This
-    // is the direct assertion of "TENSOR is a canonical frozen unit" --
-    // if TensorUnit::commit() were NOT gated on the global writeback
-    // stall, some completion would eventually coincide with a stall
-    // cycle over this many-hundred-cycle run and this loop would catch
-    // it as a hard failure, not a missed opportunity.
+    // Global invariant: a RETIREMENT (FIFO pop, tensor_mma_count) NEVER
+    // lands on a stalled cycle. This is the direct assertion of the frozen
+    // half of "TENSOR is a canonical frozen unit" -- if the pop path of
+    // TensorUnit::commit() were NOT gated on the global writeback stall,
+    // some retirement would eventually coincide with a stall cycle over
+    // this many-hundred-cycle run and this loop would catch it as a hard
+    // failure, not a missed opportunity. (The outstanding-tensor DECREMENT
+    // is the un-frozen half, sec 8, and is asserted elsewhere.)
     // -----------------------------------------------------------------
     for (size_t i = 0; i < r.history.size(); ++i) {
         INFO("cycle " << r.history[i].cycle);

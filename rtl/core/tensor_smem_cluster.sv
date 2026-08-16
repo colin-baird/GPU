@@ -71,8 +71,10 @@
 //   writeback       wb_valid_q / wb_warp_q / wb_dest_q / wb_data_q + wb_take
 //   engine write    eng_cl_* + eng_owned_q / eng_acquire, eng_wr_port_busy_q back
 //
-// plus store_path_quiescent_q, the §5.7 BARRIER-release visibility output whose
-// AND into the release belongs to the scheduler. On the tensor side the dispatch
+// plus the two scheduler-facing observables: completions_q, the §4.3 SHLD
+// reserved-writeback gate's completion total, and store_path_quiescent_q, the
+// §5.7 BARRIER-release visibility output whose AND into the release belongs to
+// the scheduler. On the tensor side the dispatch
 // in, TMEMRD port, zero sweep, occupancy, drain-parity status, completion and
 // stall edges are TensorUnit's boundary set, unchanged from tensor_core_cluster.
 //
@@ -209,6 +211,11 @@ module tensor_smem_cluster #(
     input  logic                                      eng_acquire,
     output logic                                      eng_wr_port_busy_q,
 
+    // Completion accounting out (REGISTERED forward, WRAPS — `smem_unit`'s
+    // contract verbatim): one count per completed SIMT shared-memory op, the
+    // total §4.3's SHLD reserved-writeback gate subtracts against.
+    output logic [$clog2(smem_pkg::FIFO_DEPTH+1):0]   completions_q,
+
     // BARRIER-release visibility out (REGISTERED: no SIMT store is queued or
     // draining toward the banks; spec §5.7 Synchronization).
     output logic                                      store_path_quiescent_q
@@ -335,6 +342,7 @@ module tensor_smem_cluster #(
         .eng_owned_q           (eng_owned_q),
         .eng_acquire           (eng_acquire),
         .eng_wr_port_busy_q    (eng_wr_port_busy_q),
+        .completions_q         (completions_q),
         .store_path_quiescent_q(store_path_quiescent_q)
     );
 

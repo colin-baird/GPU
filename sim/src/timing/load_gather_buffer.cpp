@@ -24,6 +24,14 @@ void LoadGatherBufferFile::release_outstanding(uint32_t row) {
     // run before Scoreboard::commit() in the tick sweep, so the scheduler
     // reads the decremented value on the NEXT cycle — the registered clear
     // §4.3 states, not a same-tick probe.
+    //
+    // This file carries no writeback-stall gate on either phase, so the
+    // decrement is outside the freeze as §8 requires: it fires on the cycle its
+    // completion occurs, stall or not. That is not vacuous — the x0 drop reads
+    // the registered completion level directly and so does fire on stalled
+    // cycles. The writeback release cannot, but only because the arbiter grants
+    // no gather writeback on a cycle it is stalling: the completion event
+    // itself is absent, never a delivered one held back.
     if (scoreboard_ != nullptr) {
         scoreboard_->decrement_outstanding_lsu(warp_of(row));
     }

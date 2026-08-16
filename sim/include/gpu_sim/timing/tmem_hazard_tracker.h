@@ -31,16 +31,19 @@ namespace gpu_sim {
 // tensor_fifo_depth (<= 255 by SimConfig::validate(), and each op contributes
 // at most 1 to any given row), so uint8_t cannot wrap in a legal config.
 //
-// Lifecycle -- exactly two mutation points, both already once-per-non-frozen
-// cycle, and both paired with the per-warp outstanding-tensor counter they
-// shadow (spec sec 4.3, 8):
+// Lifecycle -- exactly two mutation points, each firing exactly once per op,
+// and both paired with the per-warp outstanding-tensor counter they shadow
+// (spec sec 4.3, 8):
 //   record_write()  at ISSUE, from WarpScheduler::evaluate() alongside
 //                   Scoreboard::increment_outstanding_tensor(). The scheduler
 //                   early-returns on a writeback-stall cycle, so a frozen
 //                   re-evaluation never double-records.
 //   retire_write()  at COMPLETION, from TensorUnit::commit() alongside
-//                   Scoreboard::decrement_outstanding_tensor(). That commit()
-//                   early-returns on a stall before the completion block.
+//                   Scoreboard::decrement_outstanding_tensor(). That decrement
+//                   is delivered OUTSIDE the unit's writeback-stall freeze, so
+//                   this call sits with it -- ahead of the freeze's early
+//                   return and behind the same once-only latch, which is what
+//                   keeps a frozen re-evaluation from double-retiring.
 // Retirement pops the OLDEST recorded op of the warp: the orchestrator's
 // single FIFO retires a warp's TMEM writes in program order by construction
 // (spec sec 4.6.1), so per-warp FIFO order is per-warp issue order.

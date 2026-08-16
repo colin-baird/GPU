@@ -868,11 +868,38 @@ void TensorUnit::evaluate() {
 }
 
 void TensorUnit::commit() {
+    // THE OUTSTANDING-TENSOR DECREMENT IS OUTSIDE THE WRITEBACK-STALL FREEZE
+    // (spec sec 4.6.1, 8), ahead of the early return below: a completion's
+    // per-warp counter decrement fires on the cycle the completion occurs,
+    // stall or not, exactly once. The scoreboard commits un-gated, so the
+    // decrement lands on that cycle's edge like the arbiter's `cmt_*` clear.
+    // evaluate() is ungated too, so it re-derives the SAME completion on every
+    // frozen re-evaluation of this logical cycle -- completion_counted_ is what
+    // makes the delivery once-only, and it is latched here (rather than by the
+    // frozen commit_all()) for exactly that reason.
+    //
+    // The observation-only hazard retirement rides the same event: the
+    // pending-row set and the counter must gain and lose an op on identical
+    // events or the checker would report a window the counter does not (see
+    // tmem_hazard_tracker.h). Retirement is per-warp FIFO order, which the
+    // orchestrator's single FIFO makes program order.
+    if (next_completion_.value().valid && !completion_counted_.current()) {
+        if (scoreboard_ != nullptr) {
+            scoreboard_->decrement_outstanding_tensor(next_completion_.value().warp_id);
+        }
+        if (tmem_hazard_ != nullptr) {
+            tmem_hazard_->retire_write(next_completion_.value().warp_id);
+        }
+        completion_counted_.set_next(true);
+    }
+
     // TENSOR is a canonical frozen unit (spec sec 4.6.1): on a stalled cycle
-    // stream slots pause and no completion fires -- the whole unit (its own
-    // FIFOs, logical clock, and SMEM grant) freezes in lockstep via this
-    // early return, exactly like the other five canonical units.
+    // stream slots pause and no op retires -- the whole unit (its own FIFOs,
+    // logical clock, and SMEM grant) freezes in lockstep via this early return,
+    // exactly like the other five canonical units. Only the counter delivery
+    // above and its once-only latch cross the freeze.
     if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
+        completion_counted_.commit();
         // The frozen cycle is the boundary capture's logical->real map: no
         // logical-time record is emitted (this cycle's staged set is dropped
         // and re-staged identically next cycle), only the frozen REAL cycle.
@@ -882,23 +909,18 @@ void TensorUnit::commit() {
         return;
     }
 
+    // A non-frozen commit consumes this cycle's completion, so the once-only
+    // latch re-arms here for the next one. Unconditional: this commit consumes
+    // whatever evaluate() derived, and a cycle with no completion has nothing
+    // to hold the latch for.
+    completion_counted_.set_next(false);
+
     if (next_completion_.value().valid) {
         fifo_.stage_pop();
         scheduled_.stage_pop();
         // filled_ is a superset prefix of scheduled_; the head of all three
         // is the same op, so they pop together and stay index-aligned.
         filled_.stage_pop();
-        if (scoreboard_ != nullptr) {
-            scoreboard_->decrement_outstanding_tensor(next_completion_.value().warp_id);
-        }
-        // Observation-only: retire this op's row set from the same-warp TMEMRD
-        // hazard checker on exactly the event that drops the outstanding-tensor
-        // counter, so the pending-row set and the counter can never disagree
-        // about what is still in flight. Retirement is per-warp FIFO order,
-        // which the orchestrator's single FIFO makes program order.
-        if (tmem_hazard_ != nullptr) {
-            tmem_hazard_->retire_write(next_completion_.value().warp_id);
-        }
         if (next_completion_.value().type == InstructionType::TMMA) {
             stats_.tensor_mma_count++;
         }

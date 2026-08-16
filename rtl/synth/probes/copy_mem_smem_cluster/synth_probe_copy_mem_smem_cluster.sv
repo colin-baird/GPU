@@ -205,6 +205,7 @@ module synth_probe_copy_mem_smem_cluster (
     logic [VEC_W-1:0]      wbr_data_q;
     logic                  st_idle;
     logic [FCNT_W-1:0]     st_fifo_count_q;
+    logic [FCNT_W:0]       st_fifo_pushes_q;
     logic [3:0]            st_l1_stall_q;
     logic                  eret_valid_q;
     logic [WARP_W-1:0]     eret_warp_q;
@@ -222,6 +223,7 @@ module synth_probe_copy_mem_smem_cluster (
     logic                  obs_eng_wr_port_busy_q;
     logic                  sm_fifo_full_q;
     logic [SM_SZ_W-1:0]    sm_fifo_size_q;
+    logic [SM_SZ_W:0]      sm_completions_q;
     logic                  sm_wb_valid_q;
     logic [WARP_W-1:0]     sm_wb_warp_q;
     logic [DEST_W-1:0]     sm_wb_dest_q;
@@ -312,6 +314,7 @@ module synth_probe_copy_mem_smem_cluster (
         .wbr_accept               (wbr_accept),
         .st_idle                  (st_idle),
         .st_fifo_count_q          (st_fifo_count_q),
+        .st_fifo_pushes_q         (st_fifo_pushes_q),
         .st_l1_stall_q            (st_l1_stall_q),
         .eret_valid_q             (eret_valid_q),
         .eret_warp_q              (eret_warp_q),
@@ -331,6 +334,7 @@ module synth_probe_copy_mem_smem_cluster (
         .sm_fifo_entry            (sm_fifo_entry),
         .sm_fifo_full_q           (sm_fifo_full_q),
         .sm_fifo_size_q           (sm_fifo_size_q),
+        .sm_completions_q         (sm_completions_q),
         .sm_wb_valid_q            (sm_wb_valid_q),
         .sm_wb_warp_q             (sm_wb_warp_q),
         .sm_wb_dest_q             (sm_wb_dest_q),
@@ -409,12 +413,14 @@ module synth_probe_copy_mem_smem_cluster (
                                lsu_busy_q, s_beat_push_q, s_meta_push_q,
                                s_meta_data_q, wbr_valid_q, wbr_warp_q,
                                wbr_dest_q, wbr_mask_q, st_fifo_count_q,
+                               st_fifo_pushes_q,
                                st_l1_stall_q, eret_valid_q, eret_warp_q,
                                obs_copy_rd_req_valid_q, obs_copy_rd_req_id_q,
                                obs_copy_resp_valid_q, obs_copy_resp_id_q,
                                obs_eng_owned_q, obs_eng_wr_port_busy_q,
                                obs_l1_rd_req_valid_q,
-                               sm_fifo_full_q, sm_fifo_size_q, sm_wb_valid_q,
+                               sm_fifo_full_q, sm_fifo_size_q,
+                               sm_completions_q, sm_wb_valid_q,
                                sm_wb_warp_q, sm_wb_dest_q,
                                sm_strm_port_busy_q, sm_store_path_quiescent_q};
             for (int unsigned k = 0; k < WD_PARTS; k++) begin

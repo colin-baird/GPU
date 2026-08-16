@@ -1407,6 +1407,15 @@ copy engine's write port.
   committed grant (spec §5.7) and its edge arrives already gated; re-gating would add a term to the
   write-enable path without changing any legal behavior, so the requirement is an input contract, not
   logic.
+- **`completions_q`** is the §4.3 SHLD reserved-writeback gate's other input: a free-running WRAPPING
+  count of COMPLETED SIMT shared-memory operations, one per op, incremented on exactly the two
+  conditions that free `busy_q` -- `drain_done && !wb_expected` (a finished SHST, or an x0-destined
+  SHLD's drop) and `wb_valid_q && wb_take` (a consumed load writeback). Those are the same three
+  events, at the same points, that the sim's `SharedMemoryUnit::completions_total_` counts, so
+  `(issued_total - completions_q)` is the shared path's in-flight population on both sides; the RTL
+  consumer subtracts modularly. The arms are mutually exclusive (a take is strictly later than its own
+  access's drain, and one access occupies the unit), so the counter never owes two in a cycle. Width
+  is one bit above the FIFO's occupancy width. No RTL consumer yet.
 - **`store_path_quiescent_q`** is the §5.7 BARRIER-release visibility obligation the sim cannot model
   (its functional model applies stores at issue). Deliberately conservative -- any queued entry counts
   as not-quiescent, because the in-order FIFO can hide stores behind a blocked load head -- and it
@@ -1472,7 +1481,8 @@ the tree's cluster ladder.
   producer's obligation and is already met -- `tensor_stage` gates `smem_rd_en`/`smem_acquire` on
   `!stall`, and `smem_bank_array` holds its registered read data with the enable low.
 - **TB-driven edges** (header section `WHAT REMAINS TB-DRIVEN`): the SIMT push, the writeback take,
-  the engine write, and `store_path_quiescent_q`. `smem_unit`'s input contracts carry up unguarded;
+  the engine write, plus the two scheduler-facing observables `completions_q` and
+  `store_path_quiescent_q`. `smem_unit`'s input contracts carry up unguarded;
   the streamer's two clauses of that list are *discharged* here rather than assumed.
 - **The engine edge is the write-network CLIENT shape** (`eng_cl_en` / `eng_cl_rec` /
   `eng_cl_mode` / `eng_cl_value`): the node instantiates `smem_unit` with `ENG_WRITE_CLIENT = 1` and
@@ -2573,7 +2583,8 @@ the same shape.
 | Meta sideband | `fifo_reg` at `ENTRIES` x **44 b** -- narrow enough to be worth flopping, and the only field group the consumer needs before the beats |
 | In | `beat_*_q` / `meta_*_q`, REGISTERED forward from `lsu_agen`'s `g_` (or `s_`) push face taken verbatim, GUARANTEED-ACCEPT -- no backward wire |
 | Out | `mh_*_q` (meta head) / `bh_*_q` (beat head), REGISTERED forward, show-ahead (both queues' contract), with `bh_pop` / `mh_pop` COMBINATIONAL backward, each ILLEGAL while its own head is invalid |
-| Occupancy out | `entry_free_q` -- the count against the depth, REGISTERED from the NEXT-cycle value so it is exact on the cycle the producer's entry gate reads it -- and `entry_count_q`, the §5.1 occupancy the §4.3 warp-scheduler issue gate reads, exported with no RTL consumer yet |
+| Occupancy out | `entry_free_q` -- the count against the depth, REGISTERED from the NEXT-cycle value so it is exact on the cycle the producer's entry gate reads it -- `entry_count_q`, the §5.1 occupancy the §4.3 warp-scheduler issue gate reads, and `meta_pushes_q`, the meta queue's committed push total (ONE PER ENTRY = one per accepted SIMT op, the grain the sim's `LdStUnit::current_fifo_total_pushes()` counts in) that the same gate subtracts its issued total against. `meta_pushes_q` WRAPS, so that subtraction is modular; its width is one bit above the occupancy's. Both are exported with no RTL consumer yet |
+| Occupancy GRAIN NOTE | `entry_count_q` and `meta_pushes_q` count at DIFFERENT events -- the count opens an entry at its FIRST beat push, the push total counts it one walk later at its META push. A §4.3 gate forming `(issued - meta_pushes_q) + entry_count_q` therefore counts a MID-WALK entry twice: an over-count of at most one entry (the producer is serial), never an under-count, so the gate stays safe against overflowing the queue while being one entry more conservative than the sim's during a walk. Making the pair exact would take a second counter incremented on `entry_start` |
 
 - **The load-bearing invariant: a meta head implies its beats.** `lsu_agen` pushes an entry's meta
   record on the same cycle as that entry's FINAL beat, and both queues have the same one-cycle
@@ -2593,8 +2604,9 @@ the same shape.
   `BEATS` resident rows and an uncounted one contributes none, provided a meta pop never PRECEDES its
   entry's last beat pop (an input contract; `lsu_coalescer` rides `mh_pop` on the last unload beat,
   the tightest a conforming consumer may be). Resident rows are therefore bounded by the beat
-  queue's own depth and `fifo_ram` can never go full -- both queues' `full_q` / `size_q` / `pushes_q`
-  are unread and sunk, in the `l1_fill_skid` legality tradition.
+  queue's own depth and `fifo_ram` can never go full -- both queues' `full_q` / `size_q` and the beat
+  queue's `pushes_q` are unread and sunk, in the `l1_fill_skid` legality tradition. The META queue's
+  `pushes_q` is the one sub-queue observable that leaves the unit, as `meta_pushes_q`.
 - **Status / ladder:** L0 (`rtl_lint_lsu_addr_fifo`, `rtl_lint_lsu_addr_fifo_wide_beat`,
   `rtl_lint_lsu_addr_fifo_deep`, `rtl_yosys_smoke_lsu_addr_fifo`); L1 **SMOKE only** --
   `tb/lsu_addr_fifo/`, both `--x-assign` modes, which additionally verilates `lsu_agen` and wires the
@@ -2793,7 +2805,9 @@ reduction, in the `l1_cluster` / `lsu_mem_cluster` / `tensor_core_cluster` tradi
   slot mux, the pop OR and the yield AND all live one level down, where the transport is;
   AVALON-MM (§5.6.1), `l1_cluster`'s verbatim; the WRITEBACK REQUEST out (`wbr_*_q` /
   `wbr_accept`), PROVISIONAL in the same sense; and STATUS out -- the composed quiescence condition
-  plus the FIFO occupancy §4.3's issue gate will read, the coalescer's store-entry-retire pulse
+  plus the FIFO occupancy AND its committed push total (`st_fifo_count_q` / `st_fifo_pushes_q`, the
+  pair §4.3's issue gate reads together for its in-flight arithmetic -- the push total WRAPS and is
+  subtracted modularly; `lsu_addr_fifo` carries the grain note), the coalescer's store-entry-retire pulse
   (`ser_*_q`, exported verbatim for the same absent gate -- the store side of the per-warp
   outstanding accounting the writeback request already carries for loads), and the cache's stall
   vector.
@@ -3104,7 +3118,9 @@ members, including the whole L1 and its transport) + `smem_unit` at `ENG_WRITE_C
   (which deliberately does NOT connect to the scratchpad's queue -- the AGU's beat/meta record and
   `smem_fifo_entry_t` are different shapes, and the adapter is the absent shared-memory front end);
   and the scratchpad's SIMT push edge, writeback edge and tensor-streamer read edge (the mirror of
-  `tensor_smem_cluster`, which exports the engine edge for the same reason).
+  `tensor_smem_cluster`, which exports the engine edge for the same reason). The LSU's status group
+  and the scratchpad's completion total carry the §4.3 scheduler observables up verbatim
+  (`st_fifo_count_q` / `st_fifo_pushes_q`, `sm_completions_q`, `sm_store_path_quiescent_q`).
 - **Eleven zero-logic OBSERVABLE taps** (`obs_*`) carry the two closed edges out, including
   `obs_l1_rd_req_valid_q` (the cache's own un-muxed claim, which is what pins the yield term to
   `l1_mshr`'s flop) -- the
@@ -3666,6 +3682,12 @@ DUT is not a synthesizable top on its own also carry a `synth_probe_*.sv` wrappe
 `tensor_mem` are fit **directly as their own top**. Probe wrappers register everything on both sides
 so nothing can be trimmed and STA sees real reg->reg paths -- serial shift registers in, an XOR fold
 out, I/O kept to a handful of pins under `VIRTUAL_PIN`.
+
+**A new DUT output pin obliges its probe wrapper**, since an unfolded output is a trimmable one: the
+pin joins the wrapper's narrow-signal fold and the harvested numbers below become stale by the
+counter's own flops until a re-fit. The §4.3 scheduler observables added to `lsu_addr_fifo`
+(`meta_pushes_q`), `lsu_cluster` (`st_fifo_pushes_q`) and `smem_unit` (`completions_q`) are folded in
+P24, P27, P11/P14, P12 and P31 on exactly that rule.
 
 | Probe | Top / job | Status |
 |-------|-----------|--------|

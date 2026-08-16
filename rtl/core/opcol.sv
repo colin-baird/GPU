@@ -13,8 +13,9 @@
 // face stands complete: dp_valid_q/dp_bundle_q out of this module, the two
 // operand vectors out of gprf_file's read-data registers beside it (the
 // cluster's dispatch face is the pair). A consuming unit's accept register
-// captures at the end of N+2 — a 1-cycle unit's result reaches the arbiter
-// at N+3, the §4.7 ALU offset 3.
+// captures at the end of N+2, so a 1-cycle unit's result would reach the
+// arbiter at N+3: every §4.7 offset is these three registered issue-path
+// edges plus the unit's own depth (the 4-stage ALU lands at offset 6).
 //
 // FREEZE (§4.7 writeback stall). wb_stall gates BOTH the sideband rank and
 // the GPRF read enables, so a frozen cycle holds dp_* and the banks' read

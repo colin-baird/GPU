@@ -243,6 +243,7 @@ module synth_probe_smem #(
     logic                    eng_owned_q;
     logic                    eng_acquire;
     logic                    eng_wr_port_busy_q;
+    logic [SIZE_W:0]         completions_q;
     logic                    store_path_quiescent_q;
 
     // The four legality gates, each one flop-to-flop term (see the header).
@@ -304,6 +305,7 @@ module synth_probe_smem #(
         .eng_owned_q           (eng_owned_q),
         .eng_acquire           (eng_acquire),
         .eng_wr_port_busy_q    (eng_wr_port_busy_q),
+        .completions_q         (completions_q),
         .store_path_quiescent_q(store_path_quiescent_q)
     );
 
@@ -339,7 +341,8 @@ module synth_probe_smem #(
             for (int unsigned k = 0; k < RD_PARTS; k++) begin
                 fold_rd_q[k] <= ^strm_rd_data_q[k*PART_W +: PART_W];
             end
-            fold_reg_q <= ^{fifo_full_q, fifo_size_q, wb_valid_q};
+            fold_reg_q <= ^{fifo_full_q, fifo_size_q, completions_q,
+                            wb_valid_q};
             fold_q     <= (^fold_wb_q) ^ (^fold_rd_q) ^ fold_reg_q
                           ^ (^ctl_cap_q);
         end

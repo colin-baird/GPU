@@ -412,6 +412,18 @@ void CopyEngine::commit() {
     // (nothing was staged anywhere, including the ungated cross-stage FIFO
     // and request slot), so this gate only has to skip the flip and the
     // per-cycle counters.
+    //
+    // THE OUTSTANDING-COPY DECREMENT IS THEREFORE ALREADY OUTSIDE THE FREEZE
+    // (spec sec 4.6.2, 8), by construction rather than by placement. The
+    // contract is that a completion's per-warp decrement fires on the cycle the
+    // completion occurs, stall or not; here the completion is generated inside
+    // this unit's own frozen evaluate(), so it can only ever be raised on a
+    // cycle that is NOT stalled -- and both phases read the arbiter's stall Wire
+    // within one tick, so evaluate() and this gate can never disagree about it.
+    // A completion and its decrement thus always land on the same, unstalled
+    // cycle: this early return never defers one. Un-freezing the row walker
+    // would change that, and the decrement would then need to move above this
+    // gate behind a once-only latch (the TensorUnit shape).
     if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
         // The frozen cycle is the boundary capture's logical->real map: this
         // unit staged nothing (evaluate() early-returned at its top) and its

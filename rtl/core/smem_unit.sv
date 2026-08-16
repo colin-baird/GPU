@@ -203,6 +203,11 @@
 // A SHLD with dest != 0 holds busy_q (and therefore strm_port_busy_q) until the
 // cycle wb_take fires; the successor pops the cycle after that.
 //
+// completions_q counts EXACTLY the two edges above — the t+n+1 clear for a SHST
+// or an x0 SHLD, the wb_take cycle for a writing SHLD — which is where the sim
+// counts them too, and is what §4.3's SHLD reserved-writeback gate subtracts
+// its own issued total against (see the port list for the wrapping contract).
+//
 // ---------------------------------------------------------------------
 // OWNERSHIP (spec §5.7, absolute priority to the streamer and the engine)
 //
@@ -443,6 +448,24 @@ module smem_unit #(
     input  logic                                              eng_acquire,
     output logic                                              eng_wr_port_busy_q,
 
+    // ---- completion accounting out (REGISTERED forward) -------------------
+    // `completions_q` is a free-running count of COMPLETED SIMT shared-memory
+    // operations, one per operation, incremented on exactly the events that
+    // free `busy_q`: a consumed SHLD writeback (`wb_valid_q && wb_take`), an
+    // x0-destined SHLD's drop, and a finished SHST (the latter two are
+    // `drain_done && !wb_expected`). Those are the three sites the sim's
+    // `SharedMemoryUnit::completions_total_` counts, at the same points in the
+    // same access. The two arms are mutually exclusive — a take is strictly
+    // later than its own access's `drain_done`, and the unit holds one access
+    // at a time — so the counter never owes two in a cycle.
+    //
+    // It WRAPS: §4.3's SHLD reserved-writeback gate, which tests
+    // (its own issued total == this) for a shared path that is empty, must
+    // subtract modularly. The width is one bit above the FIFO's occupancy
+    // width, twice the depth-plus-one, which the in-flight population (the
+    // queue plus the one access in the unit) stays well inside.
+    output logic [$clog2(smem_pkg::FIFO_DEPTH+1):0]           completions_q,
+
     // ---- BARRIER-release visibility (spec §5.7 Synchronization) -----------
     // REGISTERED: no SIMT store is queued, draining, or still in flight inside
     // the write network's pipe on its way to the bank ports. The
@@ -513,6 +536,14 @@ module smem_unit #(
 
     localparam logic [SC_PTR_W-1:0] SC_PTR_ONE =
         {{(SC_PTR_W-1){1'b0}}, 1'b1};
+
+    // The completion counter's width: one bit above the FIFO's occupancy
+    // width, the wrapping-counter idiom this tree exports in-flight arithmetic
+    // through (see the port list).
+    localparam int COMP_W = $clog2(FIFO_D + 1) + 1;         // 4
+
+    localparam logic [COMP_W-1:0] COMP_ONE =
+        {{(COMP_W-1){1'b0}}, 1'b1};
 
     // Static assert idiom: an instance of a module that does not exist, so a
     // violated guard fails elaboration under the assertion's NAME (Verilator
@@ -1366,6 +1397,16 @@ module smem_unit #(
     logic wb_expected;
     assign wb_expected = pend_is_load_q && (pend_dest_q != '0);
 
+    // The completion event, and the ONLY producer of `completions_q`: exactly
+    // the two conditions that free `busy_q` below, so the count and the
+    // occupancy can never disagree about how many accesses have finished. Term
+    // one retires a SHST or an x0-dropped SHLD at its last step; term two
+    // retires a writing SHLD when the arbiter takes its result. They are
+    // mutually exclusive (a take is strictly later than the same access's
+    // drain, and only one access is in the unit).
+    logic op_complete;
+    assign op_complete = (drain_done && !wb_expected) || (wb_valid_q && wb_take);
+
     // ---- the store landing shadow ------------------------------------------
     // A SIMT store record PRESENTED at its bank-access cycle LANDS on the bank
     // write ports two cycles later, inside the write network's pipe — for a
@@ -1422,6 +1463,7 @@ module smem_unit #(
             pop_phase_q    <= '0;
             wr_pipe_q      <= '0;
             wb_valid_q     <= 1'b0;
+            completions_q  <= '0;
         end else begin
             // Occupancy. fifo_pop implies !busy_q, so the arms cannot race.
             if (fifo_pop) begin
@@ -1430,6 +1472,12 @@ module smem_unit #(
                 busy_q <= 1'b0;
             end else if (wb_valid_q && wb_take) begin
                 busy_q <= 1'b0;
+            end
+
+            // Completion accounting, off the same two conditions — free-running
+            // and wrapping (the port list carries the contract).
+            if (op_complete) begin
+                completions_q <= completions_q + COMP_ONE;
             end
 
             // The lane-phase sequencer: one-hot, launched by the pop, bit p

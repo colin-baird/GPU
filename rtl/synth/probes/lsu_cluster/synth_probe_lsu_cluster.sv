@@ -167,6 +167,7 @@ module synth_probe_lsu_cluster (
     logic [VEC_W-1:0]    wbr_data_q;
     logic                st_idle;
     logic [FCNT_W-1:0]   st_fifo_count_q;
+    logic [FCNT_W:0]     st_fifo_pushes_q;
     logic [3:0]          st_l1_stall_q;
     logic                eret_valid_q;
     logic [WARP_W-1:0]   eret_warp_q;
@@ -244,6 +245,7 @@ module synth_probe_lsu_cluster (
         .wbr_accept        (stim_q[F_CTL+7]),
         .st_idle           (st_idle),
         .st_fifo_count_q   (st_fifo_count_q),
+        .st_fifo_pushes_q  (st_fifo_pushes_q),
         .st_l1_stall_q     (st_l1_stall_q),
         .eret_valid_q      (eret_valid_q),
         .eret_warp_q       (eret_warp_q),
@@ -302,6 +304,7 @@ module synth_probe_lsu_cluster (
             fold_narrow_q <= ^{busy_q, s_beat_push_q, s_meta_push_q,
                                s_meta_data_q, wbr_valid_q, wbr_warp_q,
                                wbr_dest_q, wbr_mask_q, st_fifo_count_q,
+                               st_fifo_pushes_q,
                                st_l1_stall_q, eret_valid_q, eret_warp_q,
                                copy_resp_valid_q, copy_resp_id_q,
                                copy_resp_addr_q, copy_fill_beat_valid_q,

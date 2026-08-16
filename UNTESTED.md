@@ -428,3 +428,11 @@ Changes that passed regression but have not yet received targeted test coverage.
   `rtl_replay_tensor_array_*` scenarios and both `rtl_lockstep_tensor_array_*`
   arms now confirm the same end to end over the workload corpus.
 - **Test priority:** high (the cluster refit is the gate; the harness realignment follows it)
+
+### RTL scheduler-face pin exports (lsu_cluster `st_fifo_pushes_q`, smem_unit `completions_q`): SYNTH-PENDING
+
+- **Date:** 2026-08-15
+- **Commit:** (this change)
+- **What changed:** two behavior-preserving REGISTERED observability exports for the §4.3 issue gates ahead of scheduler bring-up: `lsu_addr_fifo`'s existing meta-grain committed push counter promoted to a port and carried through `lsu_cluster`/`copy_mem_smem_cluster` (`st_fifo_pushes_q` — wraps, modular in-flight arithmetic, the `copy_engine.fifo_pushes_q` idiom), and a new 4-bit wrapping completions counter in `smem_unit` (`completions_q`, incremented on exactly the two `busy_q`-freeing arms that mirror the sim's three completion events). Probe wrappers for P24/P27, P11/P14, P12, P31 re-folded to keep the new pins un-trimmable.
+- **Why untested (SYNTH-PENDING):** the touched probes' standing fit numbers predate the re-folds (smem additionally gained 4 real flops); the next tier-2 harvest of each clears or escalates this entry. Verilator tier 1 is fully green (515/515, both X modes). Known contract note for the scheduler campaign: `st_fifo_pushes_q` counts at the meta push (final beat) while `st_fifo_count_q` opens an entry at its first beat, so a gate composed from the pair is up to one entry more conservative than the sim's mid-walk — resolved (or ledgered) at scheduler bring-up.
+- **Test priority:** low (observability taps on existing events; consumers land with the scheduler)

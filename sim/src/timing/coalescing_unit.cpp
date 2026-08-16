@@ -173,6 +173,10 @@ void CoalescingUnit::retire_entry(const AddrGenFIFOEntry& entry) {
     // ever armed and no writeback can retire it). §4.3's per-warp
     // LSU-outstanding counter is the consumer; a load with live lanes is
     // retired by its gather writeback instead.
+    //
+    // This unit carries no writeback-stall gate on either phase, so the
+    // decrement is outside the freeze as §8 requires: it fires on the cycle its
+    // completion occurs, stall or not.
     if (scoreboard_ != nullptr) {
         scoreboard_->decrement_outstanding_lsu(entry.warp_id);
     }

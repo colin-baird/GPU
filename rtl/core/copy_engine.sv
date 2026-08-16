@@ -35,7 +35,10 @@
 //
 // `stall` is applied at the TOP of the unit: the literal `wr_en && !stall`
 // AND-gate on the FIFO push, the response pop, the read-request staging, the
-// grant, the presentation and the completion alike. The engine is the one unit
+// grant and the presentation alike — and with the presentation, the completion
+// EVENT it carries, so no descriptor ever completes on a frozen cycle. (The
+// completion's one-cycle DELIVERY register is un-gated, for the reason its port
+// comment gives: its consumer commits un-gated.) The engine is the one unit
 // that touches UNGATED shared state (the transport's response queue and its
 // read-request slot), so a staged action on a frozen cycle would apply while
 // the matching bookkeeping was discarded.
@@ -478,9 +481,15 @@ module copy_engine #(
     // obligation, which `CPWAIT imm > 0` reads as "everything before my last N
     // descriptors has landed" and which has no functional-simulator symptom.
     // Fired when the descriptor's LAST scratchpad write is presented.
-    // NOT gated by `stall`: its consumer, the scoreboard's outstanding-copy
-    // counter (spec §8), is outside the writeback-stall freeze, so holding the
-    // pulse across a frozen cycle would double-count it.
+    //
+    // THE DELIVERY REGISTER IS NOT GATED BY `stall` (spec §4.6.2, §8). Its
+    // consumer is the scoreboard's outstanding-copy counter, and the
+    // scoreboard sits OUTSIDE the writeback-stall freeze — it commits
+    // un-gated, the same posture the writeback arbiter has. So a pulse loaded
+    // on an unfrozen cycle stands on the next cycle whether or not that cycle
+    // is stalled, is consumed there exactly once, and falls after it. What the
+    // freeze does own is the pulse's SOURCE: `desc_done` rides the frozen
+    // presentation, so no completion is ever GENERATED on a stalled cycle.
     output logic                                       comp_valid_q,
     output logic [lsu_pkg::WARP_W-1:0]                 comp_warp_q,
 

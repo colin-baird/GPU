@@ -1025,7 +1025,30 @@ void WarpScheduler::evaluate() {
             }
         }
 
-        if (scoreboard_ != nullptr && writes_back) {
+        // A FULLY-INACTIVE GLOBAL LOAD SETS NO PENDING BIT (spec sec 8). §8
+        // clears a pending bit on exactly one event -- the writeback arbiter's
+        // `cmt_*` face -- and a global load with no live lane never reaches
+        // that face: it claims no gather buffer and its only completion is the
+        // coalescing unit's entry-retire event, which carries no destination
+        // register. Setting the bit at issue would leave it set forever and
+        // wedge the warp on its next RAW/WAW read of that register. The
+        // suppression is scoped to exactly that case: every other unit's
+        // writeback path presents at the arbiter regardless of the mask, so
+        // its set and its `cmt_*` clear stay paired -- suppressing the set
+        // there would let the fully-inactive op's own writeback clear a LATER
+        // same-rd writer's pending bit early (a WAW ordering hole). The
+        // outstanding-LSU count above is deliberately NOT suppressed: the op
+        // really occupies a coalescer entry and entry-retire releases it.
+        // Classified by DECODED type, not the trace's is_shared_* flags:
+        // those are set inside the functional model's per-lane sweep, so a
+        // zero-mask op reports both false regardless of opcode and a fully
+        // inactive SHARED load would be misclassified as global here.
+        const bool inactive_global_load =
+            target == ExecUnit::LDST &&
+            d.type != InstructionType::SHARED_LOAD &&
+            d.type != InstructionType::SHARED_STORE &&
+            out.trace.active_mask == 0;
+        if (scoreboard_ != nullptr && writes_back && !inactive_global_load) {
             scoreboard_->set_pending(selected_warp, d.rd);
         }
         // Increment the issuing warp's outstanding-tensor counter for every

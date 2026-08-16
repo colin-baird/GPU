@@ -221,6 +221,7 @@ module copy_mem_smem_cluster #(
     // Status out (`lsu_cluster`'s group verbatim).
     output logic                             st_idle,
     output logic [$clog2(FIFO_ENTRIES+1)-1:0] st_fifo_count_q,
+    output logic [$clog2(FIFO_ENTRIES+1):0]  st_fifo_pushes_q,
     output logic [3:0]                       st_l1_stall_q,
     output logic                             eret_valid_q,
     output logic [WARP_W-1:0]                eret_warp_q,
@@ -283,6 +284,11 @@ module copy_mem_smem_cluster #(
     input  logic                             sm_strm_owned_q,
     input  logic                             sm_strm_acquire,
     output logic                             sm_strm_port_busy_q,
+
+    // Completion accounting out (REGISTERED forward, WRAPS — `smem_unit`'s
+    // contract verbatim): one count per completed SIMT shared-memory op, which
+    // §4.3's SHLD reserved-writeback gate subtracts its issued total against.
+    output logic [$clog2(smem_pkg::FIFO_DEPTH+1):0] sm_completions_q,
 
     // BARRIER-release visibility out (spec §5.7 Synchronization).
     output logic                             sm_store_path_quiescent_q
@@ -456,6 +462,7 @@ module copy_mem_smem_cluster #(
         .wbr_accept            (wbr_accept),
         .st_idle               (st_idle),
         .st_fifo_count_q       (st_fifo_count_q),
+        .st_fifo_pushes_q      (st_fifo_pushes_q),
         .st_l1_stall_q         (st_l1_stall_q),
         .eret_valid_q          (eret_valid_q),
         .eret_warp_q           (eret_warp_q),
@@ -501,6 +508,7 @@ module copy_mem_smem_cluster #(
         .eng_owned_q           (cp_eng_owned_q),
         .eng_acquire           (cp_eng_acquire),
         .eng_wr_port_busy_q    (cp_eng_wr_port_busy_q),
+        .completions_q         (sm_completions_q),
         .store_path_quiescent_q(sm_store_path_quiescent_q)
     );
 
