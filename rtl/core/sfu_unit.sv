@@ -14,13 +14,15 @@
 // full occupancy apart; there is no accept backpressure and accept is
 // unconditional — an unspaced accept, impossible from the integrated
 // scheduler, would clobber the drain exactly as the sim's accept() would).
-//   DSEL — the face cycle is a pure per-OP SELECT: one 16:1 mux by fid over
-//     the descriptor file, whose slots are held PRE-DECODED (see WRITE-TIME
+//   DSEL — the face cycle is a per-OP SELECT: one 16:1 mux by fid over the
+//     descriptor file, whose slots are held PRE-DECODED (see WRITE-TIME
 //     DESCRIPTOR DECODE), qualified by the instruction's own variant bit,
 //     straight into the op_* rank where it stands for the whole drain. No
 //     field split, no width subtract and no mask decode happens here — the
-//     face is a mux and an AND. Group 0's operands go straight into sel_q;
-//     the rest of the warp and the op sideband go into the cap_* rank.
+//     face is a mux and an AND, plus the one term per shift-delta mask bit
+//     that THE SHIFT-AMOUNT SELECT moves off the lane cone. Group 0's
+//     operands go straight into sel_q; the rest of the warp and the op
+//     sideband go into the cap_* rank.
 //   PRE-SELECT — groups 1..GROUPS-1 are steered out of cap_rs1_q by the
 //     one-hot drain cursor into sel_q, one group per cycle. The steer
 //     borrows the predecessor group's S0 cycle, so it costs no schedule.
@@ -96,16 +98,20 @@
 // DESCRIPTOR WORD ALONE. It is therefore derived ONCE, combinationally, on
 // the incoming §2.3.3 image word at the load face, and the descriptor file
 // stores that PRE-DECODED record rather than the raw word. The load face is
-// quasi-static (host image before launch), so the decode's depth is free
-// there, and DSEL is left with a mux over settled register data.
-//   Free is not unbounded, though: the decode still has to close, and its
-// three masks are all THERMOMETERS of a derived width. Each is written as
-// one CONSTANT COMPARE PER BIT rather than as a shift of an all-ones
-// constant — mask bit i is a compare of the width against the literal i —
-// so the cone is the width arithmetic and one LUT, never a barrel shifter
-// behind it. The equivalences are exact over each width's whole input
-// range, degenerate wraps included, and are stated where the masks are
-// built. The half-index one-hot is the same statement for equality.
+// quasi-static (host image before launch), so the decode's depth is nearly
+// free there, and DSEL is left with a mux over settled register data.
+//   Nearly free is not free, though: the decode still has to close, and it
+// is the widest-fanout cone in the unit. Two things bound it. Its three
+// masks are all THERMOMETERS of a derived width, and each is written as one
+// CONSTANT COMPARE PER BIT rather than as a shift of an all-ones constant —
+// mask bit i is a compare of the width against the literal i — so the cone
+// is the width arithmetic and one LUT, never a barrel shifter behind it. The
+// equivalences are exact over each width's whole input range, degenerate
+// wraps included, and are stated where the masks are built; the half-index
+// one-hot is the same statement for equality. And the decode does not also
+// pay the store's fan-out: a rank of its own stands between the decode and
+// the file (see THE LOAD FACE'S OWN CYCLE), so the decode drives that rank
+// and the following cycle drives the 16 slots.
 //   The instruction-dependent part stays at DSEL and stays trivial: the
 // variant bit qualifies the class and arm one-hots (a TLOOKUP forces the raw
 // path whatever the addressed descriptor says), and the raw base picks
@@ -140,18 +146,29 @@
 // network's one-hot is made EXACTLY one-hot — the u == 0 case is folded
 // into bit 0, which is the index the model reports for it anyway, so bit 0
 // drops its own operand AND and the vector has a set bit for every input —
-// and bit j of the amount is then a flat AND-OR of that one-hot against a
-// 32-bit select mask: bit k of mask j is bit j of shb + k. The 32 candidate
-// sums are functions of the op rank alone (shb is per-op and
-// lane-invariant), so ONE copy of them settles beside the prefix network
-// and serves every lane, and the binary encode plus the 6-bit carry chain
-// that used to stand between the prefix network and the register are both
-// gone from the amount's cone. The equivalence is exact for every family
-// and every input: exactly one mask bit is ever selected, and a non-CLZ op
-// builds all 32 candidates from shb + 0, so whichever position the one-hot
-// lands on yields shb. The encode survives only where it is not on this
-// cone — e itself still feeds the POST shift amount and the LOG2 exponent
-// arm, both of which enter registers with a stage of slack.
+// and bit j of the amount is then the op's own shift-base bit XORed with a
+// DELTA that a flat AND-OR selects out of a 32-bit per-op mask: bit k of
+// mask j is 1 exactly when bit j of shb + k differs from shb[j]. Since
+// exactly one mask bit is ever selected, that is bit j of shb + e for a
+// normalizing family; a non-CLZ op takes NO delta (the AND-OR is gated off)
+// and the amount is shb, so the equivalence is exact for every family and
+// every input, the six-bit wrap included — bits at or above 6 never reach
+// bit j of the sum.
+//   The masks are functions of the descriptor alone, so they are REGISTERED
+// beside the rest of the op rank: the amount's cone through a lane is the
+// prefix network, the one-hot AND and the mask AND-OR, with no arithmetic of
+// any kind left in series with it. At the face each mask bit is a term over
+// at most the low FIVE bits of the shift base — the carry into bit j cannot
+// see the base's higher bits — so what stands beside the descriptor mux is
+// one narrow term per mask bit, not the 32 six-bit sums the lane cone used
+// to carry.
+//   Bit 0 needs no mask at all. Bit 0 of shb + k is shb[0] ^ k[0], so its
+// mask is the odd-position pattern for every op, and the AND-OR against it
+// is by definition the low bit of the encoded index — the lane reads that
+// existing net instead, which is one level shallower than a masked bit.
+//   The encode survives only where it is not on this cone — e itself still
+// feeds the POST shift amount and the LOG2 exponent arm, both of which enter
+// registers with a stage of slack.
 //
 // THE ADDRESS ADD AT S2. The table address is tbase + k, and the table RAM
 // registers its OWN read address (prim_ram_sdp at OUTPUT_REG = 0 is a
@@ -287,6 +304,16 @@
 // construction: one write lands in all of them); words at or above it route
 // to the descriptor file regardless of the configured table size, which is
 // the §2.3.3 image-decode rule.
+//   LANDING LATENCY: a word presented with tl_wen during cycle N is visible
+// in storage — table copy or descriptor slot alike — from cycle N+2 on, one
+// cycle later than the port's own capture edge, because the face keeps a
+// rank of its own (see THE LOAD FACE'S OWN CYCLE). Words may be presented
+// back to back at one per cycle; the rank pipelines them. This is a
+// property of the load face alone: the unit has no architectural load
+// timing contract (the image is quasi-static, the sim does not cycle-model
+// the load, and load-during-drain is undefined above), so the instruction
+// schedule is untouched. A loader must simply leave one idle cycle between
+// the last image word and the launch that reads it.
 //
 // STORAGE. Each lane owns a PRIVATE table copy (prim_ram_sdp,
 // OUTPUT_REG = 0) — the read ports are independent per lane and an M10K
@@ -588,6 +615,44 @@ module sfu_unit #(
                    w_sym_odd, w_clzpass, w_npack, w_adde, w_shift, w_clz,
                    w_wrap, w_ceven, w_exp, w_clamp, w_nraw};
 
+    // THE LOAD FACE'S OWN CYCLE. The decode above and the STORE it feeds are
+    // separated by a rank of their own, so a load word presented during cycle
+    // N is decoded during N and lands in storage at the end of N+1 (see
+    // PROVISIONAL LOAD FACE for the face contract this states). The split is
+    // what keeps the decode's cone off the write's fan-out: the decode now
+    // drives 105 flops standing beside it instead of the descriptor file's 16
+    // slots, and the second cycle is the fan-out and the slot enable with no
+    // arithmetic behind them. Words stream back to back at one per cycle
+    // through the rank exactly as they did into the file. The rank stands
+    // OUTSIDE the writeback freeze, as the stores it feeds always have: the
+    // face is quasi-static and a load concurrent with a drain is undefined
+    // (see PROVISIONAL LOAD FACE), so wb_stall has nothing to hold here.
+    // no-reset (address/data/record): every consumer is qualified by ld_v_q,
+    // which resets.
+    logic                ld_v_q;
+    logic [TBL_ADDR_W:0] ld_addr_q;
+    logic [WORD_W-1:0]   ld_data_q;
+    logic [PD_W-1:0]     ld_pd_q;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            ld_v_q <= 1'b0;
+        end else begin
+            ld_v_q <= tl_wen;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (tl_wen) begin
+            ld_addr_q <= tl_addr;
+            ld_data_q <= tl_data;
+            ld_pd_q   <= w_pd;
+        end
+    end
+
+    logic ld_desc;
+    assign ld_desc = ld_addr_q[TBL_ADDR_W];
+
     // Reset to zero: an all-zero descriptor decodes as RAW, which IS the
     // §2.3.3 unconfigured-slot behavior (legacy TLOOKUP over the table
     // region), so this power-up state is architecturally meaningful rather
@@ -596,15 +661,15 @@ module sfu_unit #(
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             desc_q <= '0;
-        end else if (tl_wen && tl_addr[TBL_ADDR_W]) begin
-            desc_q[tl_addr[DESC_SEL_W-1:0]] <= w_pd;
+        end else if (ld_v_q && ld_desc) begin
+            desc_q[ld_addr_q[DESC_SEL_W-1:0]] <= ld_pd_q;
         end
     end
 
     logic                  tbl_wen;
     logic [TBL_ADDR_W-1:0] tbl_waddr;
-    assign tbl_wen   = tl_wen && !tl_addr[TBL_ADDR_W];
-    assign tbl_waddr = tl_addr[TBL_ADDR_W-1:0];
+    assign tbl_wen   = ld_v_q && !ld_desc;
+    assign tbl_waddr = ld_addr_q[TBL_ADDR_W-1:0];
 
     // =========================================================================
     // DSEL — the face cycle: the record select and the per-op constants
@@ -694,6 +759,49 @@ module sfu_unit #(
     logic [TBL_ADDR_W-1:0] f_rawbase;
     assign f_rawbase = face_pwl ? d_tbase : dp_bundle_q.imm[TBL_ADDR_W-1:0];
 
+    // The funnel amount's per-op DELTA masks — the whole of the shift-amount
+    // select's shared state (see THE SHIFT-AMOUNT SELECT). Bit k of plane j
+    // is "bit j of shb + k differs from shb[j]", which is k[j] XOR the carry
+    // the low j bits of that sum produce: the base's bits at or above j
+    // cannot reach that carry, so each mask bit reads at most FIVE base bits
+    // and stands as one term beside the descriptor mux rather than as a
+    // six-bit carry chain behind it. Dropping the base's high bits is not an
+    // approximation but the definition of the carry into bit j, and the
+    // amount's own six-bit wrap is preserved because a wrap discards bits
+    // above 5 alone.
+    //   Plane 0 is absent because its mask is a CONSTANT: bit 0 of shb + k is
+    // shb[0] ^ k[0], so the mask is the odd-position pattern whatever the op,
+    // and the lane's select against it is by definition the leading-one
+    // index's own low bit — a net every lane already has (see THE
+    // SHIFT-AMOUNT SELECT).
+    logic [5:1][WORD_W-1:0] f_shdlt;
+
+    // genvar declarations outside the generate region entirely (the Quartus
+    // frontend gap the coding standard pins).
+    genvar gj;
+    genvar gk;
+    generate
+    for (gj = 1; gj < 6; gj++) begin : g_shdlt
+        for (gk = 0; gk < WORD_W; gk++) begin : g_shdlt_pos
+            // Written as the carry it is: bit j of shb + k differs from
+            // shb[j] by k[j] XOR the carry out of the low j bits, and that
+            // carry is one CONSTANT COMPARE of the base's low j bits — the
+            // same per-bit-compare form the decode's thermometers take. A
+            // position whose low j bits are zero carries nothing at all, so
+            // its mask bit is the literal k[j] and no logic stands behind it.
+            localparam int unsigned KLOW = gk % (1 << gj);
+            localparam logic        KBIT = 1'((gk >> gj) & 1);
+            if (KLOW == 0) begin : g_nocarry
+                assign f_shdlt[gj][gk] = KBIT;
+            end else begin : g_carry
+                assign f_shdlt[gj][gk] =
+                    ((d_shb & 6'((1 << gj) - 1)) >= 6'((1 << gj) - KLOW))
+                    ^ KBIT;
+            end
+        end
+    end
+    endgenerate
+
     // =========================================================================
     // The op_* rank: the whole drain's per-op constants, loaded at the face
     // =========================================================================
@@ -727,6 +835,10 @@ module sfu_unit #(
     logic [TBL_ADDR_W-1:0] op_tbase_q;
     logic [TBL_ADDR_W-1:0] op_rawbase_q;
 
+    // The shift-amount select's mask planes, one per amount bit above 0 (the
+    // widest member of the rank, hence its own declaration).
+    logic [5:1][WORD_W-1:0] op_shdlt_q;
+
     always_ff @(posedge clk) begin
         if (!wb_stall && take) begin
             op_raw_q       <= f_raw;
@@ -752,6 +864,7 @@ module sfu_unit #(
             op_bunsg_q     <= d_bunsg;
             op_fin_q       <= d_fin;
             op_shb_q       <= d_shb;
+            op_shdlt_q     <= f_shdlt;
             op_fmask_q     <= d_fmask;
             // The index mask is the ONE derived constant that is qualified:
             // a cleared mask makes the S2 addend provably zero under a raw
@@ -782,26 +895,6 @@ module sfu_unit #(
             4'd15:   isat_hi = 5'd1;
             default: isat_hi = 5'd18;
         endcase
-    end
-
-    // The 32 candidate funnel shift amounts — shb + k for every leading-one
-    // position k, and shb itself for a family that does not normalize — held
-    // TRANSPOSED as one 32-bit select mask per amount bit, which is the form
-    // the lane's AND-OR reads (see THE SHIFT-AMOUNT SELECT). Every entry is
-    // a function of the op rank alone, so this settles once for the whole
-    // drain and once for every lane; the truncation to six bits is the same
-    // wrap the single adder used to take.
-    logic [WORD_W-1:0][5:0] sh_cand;
-    logic [5:0][WORD_W-1:0] sh_sel;
-    always_comb begin
-        for (int unsigned k = 0; k < WORD_W; k++) begin
-            sh_cand[k] = op_shb_q + (op_clz_q ? 6'(k) : 6'd0);
-        end
-        for (int unsigned j = 0; j < 6; j++) begin
-            for (int unsigned k = 0; k < WORD_W; k++) begin
-                sh_sel[j][k] = sh_cand[k][j];
-            end
-        end
     end
 
     // =========================================================================
@@ -1063,14 +1156,21 @@ module sfu_unit #(
                        |(s0_msb_oh & 32'hCCCCCCCC),
                        |(s0_msb_oh & 32'hAAAAAAAA)};
 
-        // The funnel's right-shift amount: one AND-OR of the one-hot against
-        // the per-op select masks, no encode and no carry chain (see THE
-        // SHIFT-AMOUNT SELECT). Exactly one one-hot bit is set, so each
-        // amount bit is that position's candidate sum bit.
+        // The funnel's right-shift amount: the op's shift base corrected by
+        // the DELTA the one-hot selects out of the REGISTERED per-op mask, no
+        // encode and no carry chain anywhere on the cone (see THE
+        // SHIFT-AMOUNT SELECT). Exactly one one-hot bit is set, so the select
+        // yields that position's delta and the base's own bit XORs it into
+        // the sum bit; a family that does not normalize takes no delta at
+        // all. Bit 0's mask is the constant odd-position pattern, so its
+        // select IS the leading-one index's low bit and it reads the encode's
+        // own net — one level shallower than the masked bits.
         logic [5:0] s0_sh;
         always_comb begin
-            for (int unsigned j = 0; j < 6; j++) begin
-                s0_sh[j] = |(s0_msb_oh & sh_sel[j]);
+            s0_sh[0] = op_shb_q[0] ^ (op_clz_q && s0_e[0]);
+            for (int unsigned j = 1; j < 6; j++) begin
+                s0_sh[j] = op_shb_q[j]
+                         ^ (op_clz_q && (|(s0_msb_oh & op_shdlt_q[j])));
             end
         end
 
@@ -1211,7 +1311,7 @@ module sfu_unit #(
             .clk     (clk),
             .wen     (tbl_wen),
             .waddr   (tbl_waddr),
-            .wdata   (tl_data),
+            .wdata   (ld_data_q),
             .ren     (v2_q && !wb_stall),
             .raddr   (s2_addr),
             .rdata_q (tbl_rdata)

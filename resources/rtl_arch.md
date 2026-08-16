@@ -3425,8 +3425,9 @@ local flop; the shadow valid pipe is `v0..v6`, the collect enables standing in f
 `multiply_unit`): occupancy-spaced accept proves `cap_*_q` alive at the last landing edge with one
 cycle of margin, so S7 reads it directly. The `tl_*` load face is PROVISIONAL (TB-driven until the
 CSR/DMA loader lands; `alu_unit`'s `jn_*`/`tm_*` precedent) — words below the table depth write
-every lane copy, words at or above it route to the descriptor file, and a load concurrent with a
-drain is UNDEFINED. Ledger **D1–D3 OPEN** (the DSEL face cycle, the S0/S1 PRE split, the S6/S7
+every lane copy, words at or above it route to the descriptor file through a one-cycle load rank
+(the write-time decode runs across its own cycle, so every `tl_*` write lands +1; the face has no
+architectural timing contract), and a load concurrent with a drain is UNDEFINED. Ledger **D1–D3 OPEN** (the DSEL face cycle, the S0/S1 PRE split, the S6/S7
 POST split: `SFU_PIPE_DEPTH` 5 → 8, occupancy 21 → `GROUPS + 8` = 24, §4.7 offset 23 →
 `GROUPS + 10` = 26) and **D4 OPEN** (out-of-range table reads WRAP rather than returning zero);
 sim and spec §2.3.3/§2.3.4/§4.3/§4.6/§4.7 realign at convergence. Sim mirror: `sfu_evaluate`
