@@ -2539,3 +2539,11 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
         add_test(NAME rtl_tb_issue_cluster_x${xmode} COMMAND ${_tb_ic})
     endforeach()
 endif()
+
+# Issue-stage fit-probe tops (P43/P44): L0 lint + parse like every probe top.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME synth_probe_warp_scheduler TOP synth_probe_warp_scheduler
+                 FLIST synth_probe_warp_scheduler.f)
+    add_rtl_unit(NAME synth_probe_issue_cluster TOP synth_probe_issue_cluster
+                 FLIST synth_probe_issue_cluster.f)
+endif()

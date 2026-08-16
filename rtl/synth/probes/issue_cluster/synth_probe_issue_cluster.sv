@@ -1,0 +1,450 @@
+// synth_probe_issue_cluster — composed fit probe (P44) for the first
+// CLOSED-LOOP DUT in the tree: `issue_cluster` (warp_scheduler + scoreboard +
+// the spine — opcol + gprf_file + wb_arbiter — + alu_unit + divide_unit,
+// wires only), with every remaining face driven from harness registers.
+//
+// The loop this probe prices for the first time: an instruction is selected
+// by the scan, presents on the issue face, collects operands from the real
+// GPRF, executes in a real execution unit, wins the real writeback arbiter,
+// writes the real register file, and clears its own pending bit through the
+// real `cmt_*` face — with the scheduler's next scan reading the result. Two
+// cross-unit cones exist here that no standalone probe could show: the
+// arbiter's combinational `wb_stall` reaching the scheduler's whole
+// bookkeeping freeze, and the ALU's `bs_clear` reaching the branch shadow.
+//
+// WHAT THIS PROBE EXISTS TO ANSWER. Three things.
+//
+//   1. THE RESOURCES, as exact member sums and a HARD gate: **M10K == 64**
+//      (the GPRF's own, P32's count — nothing else in the cluster may claim a
+//      block; the scheduler, the scoreboard, the arbiter, `opcol`, the ALU
+//      and the narrow divide contribute zero), **MLAB == 0**, **DSP == 0**.
+//      An MLAB or a 65th block is a rule-2 inference finding, not a fit
+//      surprise.
+//
+//   2. THE COMPOSED ALM, measured with no bracket: the whole issue loop's
+//      fabric cost in one number, against the sum of the standalone fits
+//      (P43 + P34 + P35 + P39).
+//
+//   3. THE TIMING, INFORMATIONAL at cluster scale by the ratified plan
+//      decision (D6) — the P23/P27/P34 precedent. Recorded with its violator
+//      families, not gated; 150 MHz at cluster scale re-opens at full-SM
+//      floorplanning. Resources remain the hard gate.
+//
+// HARNESS SHAPE — the standing probe rules (the P31/P34 composed-top idiom):
+// one narrow control chain sliced disjointly across every narrow face, one
+// wide chain sliced disjointly across the six 1,024-bit operand/data faces
+// plus the head-entry and active-mask planes, a `dont_merge` input re-rank so
+// the launches are parallel and freely placeable, a direct output capture
+// rank with zero logic levels off the pins, and a two-level XOR fold a cycle
+// later. All ~100 output pins enter the capture rank, so nothing is
+// trimmable — in particular the un-composed dispatch broadcast, which is a
+// REAL cluster edge (the six un-composed execution units are its consumers)
+// and must be priced as one.
+module synth_probe_issue_cluster (
+    input  logic clk,
+    input  logic rst_n,
+    input  logic din,
+    output logic dout
+);
+
+    // ---- geometry: the shipped default shape, identical to P43's -----------
+    localparam int unsigned NW        = issue_pkg::NUM_WARPS;      // 8
+    localparam int unsigned WARP_W    = issue_pkg::WARP_W;         // 3
+    localparam int unsigned DEST_W    = dispatch_pkg::DEST_W;      // 5
+    localparam int unsigned NUM_REGS  = dispatch_pkg::NUM_REGS;    // 32
+    localparam int unsigned LANES     = dispatch_pkg::LANES;       // 32
+    localparam int unsigned OPERAND_W = dispatch_pkg::OPERAND_W;   // 1024
+    localparam int unsigned BUNDLE_W  = dispatch_pkg::BUNDLE_W;    // 128
+    localparam int unsigned NFIX      = dispatch_pkg::NUM_FIXED;   // 3
+    localparam int unsigned JN_N_W    = dispatch_pkg::JOIN_N_W;    // 5
+    localparam int unsigned IB_W      = issue_pkg::IB_ENTRY_W;     // 109
+    localparam int unsigned OC_W      = issue_pkg::OUTCOME_W;      // 5
+    localparam int unsigned OS_W      = issue_pkg::OUTSTANDING_W;  // 8
+
+    localparam int unsigned GATHER_ENTRIES    = 4;
+    localparam int unsigned LDST_FIFO_ENTRIES = 4;
+    localparam int unsigned SMEM_FIFO_DEPTH   = 4;
+    localparam int unsigned TENSOR_FIFO_DEPTH = 128;
+    localparam int unsigned COPY_FIFO_DEPTH   = 16;
+    localparam int unsigned LC_W              = 16;
+
+    localparam int unsigned TSZ_W = $clog2(TENSOR_FIFO_DEPTH + 1);      // 8
+    localparam int unsigned TPU_W = $clog2(TENSOR_FIFO_DEPTH + 1) + 1;  // 9
+    localparam int unsigned CSZ_W = $clog2(COPY_FIFO_DEPTH + 1);        // 5
+    localparam int unsigned CPU_W = $clog2(COPY_FIFO_DEPTH + 1) + 1;    // 6
+    localparam int unsigned LSZ_W = $clog2(LDST_FIFO_ENTRIES + 1);      // 3
+    localparam int unsigned LPU_W = $clog2(LDST_FIFO_ENTRIES + 1) + 1;  // 4
+    localparam int unsigned SSZ_W = $clog2(SMEM_FIFO_DEPTH + 1);        // 3
+    localparam int unsigned SCP_W = $clog2(SMEM_FIFO_DEPTH + 1) + 1;    // 4
+
+    // ---- narrow stimulus: one control chain, disjoint slices per field -----
+    localparam int unsigned F_HDV    = 0;
+    localparam int unsigned F_RDZ    = F_HDV    + NW;
+    localparam int unsigned F_TSZ    = F_RDZ    + NW;
+    localparam int unsigned F_TPU    = F_TSZ    + TSZ_W;
+    localparam int unsigned F_CSZ    = F_TPU    + TPU_W;
+    localparam int unsigned F_CPU    = F_CSZ    + CSZ_W;
+    localparam int unsigned F_LSZ    = F_CPU    + CPU_W;
+    localparam int unsigned F_LPU    = F_LSZ    + LSZ_W;
+    localparam int unsigned F_SSZ    = F_LPU    + LPU_W;
+    localparam int unsigned F_SCP    = F_SSZ    + SSZ_W;
+    localparam int unsigned F_PAR    = F_SCP    + SCP_W;
+    localparam int unsigned F_TCW    = F_PAR    + 2;
+    localparam int unsigned F_CCW    = F_TCW    + WARP_W;
+    localparam int unsigned F_GDW    = F_CCW    + WARP_W;
+    localparam int unsigned F_ERW    = F_GDW    + WARP_W;
+    localparam int unsigned F_JNO    = F_ERW    + WARP_W;
+    localparam int unsigned F_JNPC   = F_JNO    + 2;
+    localparam int unsigned F_JNN    = F_JNPC   + 32;
+    localparam int unsigned F_WBRW   = F_JNN    + JN_N_W;
+    localparam int unsigned F_WBRD   = F_WBRW   + WARP_W;
+    localparam int unsigned F_WBRM   = F_WBRD   + DEST_W;
+    localparam int unsigned F_SWBW   = F_WBRM   + LANES;
+    localparam int unsigned F_SWBD   = F_SWBW   + WARP_W;
+    localparam int unsigned F_FXMW   = F_SWBD   + DEST_W;
+    localparam int unsigned F_FXMD   = F_FXMW   + WARP_W;
+    localparam int unsigned F_FXMM   = F_FXMD   + DEST_W;
+    localparam int unsigned F_FXSW   = F_FXMM   + LANES;
+    localparam int unsigned F_FXSD   = F_FXSW   + WARP_W;
+    localparam int unsigned F_FXSM   = F_FXSD   + DEST_W;
+    localparam int unsigned CTRL_W   = F_FXSM   + LANES;           // 265
+
+    logic [CTRL_W-1:0] ctrl_q;
+
+    // The single-bit faces launch in PARALLEL off the chain (the P35/P40
+    // idiom): each its own flop with a distinct D-function, never a chain
+    // member.
+    logic panic_q;
+    logic flush_q;
+    logic cp_full_q;
+    logic sm_quiet_q;
+    logic tcomp_v_q;
+    logic ccomp_v_q;
+    logic gdec_v_q;
+    logic eret_v_q;
+    logic jn_v_q;
+    logic wbr_v_q;
+    logic swb_v_q;
+    logic fxm_v_q;
+    logic fxs_v_q;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            ctrl_q     <= '0;
+            panic_q    <= 1'b0;
+            flush_q    <= 1'b0;
+            cp_full_q  <= 1'b0;
+            sm_quiet_q <= 1'b0;
+            tcomp_v_q  <= 1'b0;
+            ccomp_v_q  <= 1'b0;
+            gdec_v_q   <= 1'b0;
+            eret_v_q   <= 1'b0;
+            jn_v_q     <= 1'b0;
+            wbr_v_q    <= 1'b0;
+            swb_v_q    <= 1'b0;
+            fxm_v_q    <= 1'b0;
+            fxs_v_q    <= 1'b0;
+        end else begin
+            ctrl_q     <= {ctrl_q[CTRL_W-2:0], din};
+            panic_q    <= ctrl_q[1]  ^ din;
+            flush_q    <= ctrl_q[3]  ^ din;
+            cp_full_q  <= ctrl_q[5]  ^ din;
+            sm_quiet_q <= ctrl_q[7]  ^ din;
+            tcomp_v_q  <= ctrl_q[9]  ^ din;
+            ccomp_v_q  <= ctrl_q[11] ^ din;
+            gdec_v_q   <= ctrl_q[13] ^ din;
+            eret_v_q   <= ctrl_q[15] ^ din;
+            jn_v_q     <= ctrl_q[17] ^ din;
+            wbr_v_q    <= ctrl_q[19] ^ din;
+            swb_v_q    <= ctrl_q[21] ^ din;
+            fxm_v_q    <= ctrl_q[23] ^ din;
+            fxs_v_q    <= ctrl_q[25] ^ din;
+        end
+    end
+
+    // ---- wide stimulus: one chain, disjoint slices per data face -----------
+    localparam int unsigned D_HDE  = 0;
+    localparam int unsigned D_MASK = D_HDE  + NW * IB_W;           // 872
+    localparam int unsigned D_TMR  = D_MASK + NW * LANES;          // 1128
+    localparam int unsigned D_WBR  = D_TMR  + OPERAND_W;
+    localparam int unsigned D_SWB  = D_WBR  + OPERAND_W;
+    localparam int unsigned D_FXM  = D_SWB  + OPERAND_W;
+    localparam int unsigned D_FXS  = D_FXM  + OPERAND_W;
+    localparam int unsigned DATA_W = D_FXS  + OPERAND_W;           // 6248
+
+    logic [DATA_W-1:0] data_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            data_q <= '0;
+        end else begin
+            data_q <= {data_q[DATA_W-2:0], ctrl_q[CTRL_W-1]};
+        end
+    end
+
+    // ---- the input re-rank: parallel, freely placeable ---------------------
+    // dont_merge is LOAD-BEARING (the P25/P35 harness class): rank bit i and
+    // chain bit i+1 share the same D-input, so without it the fitter merges
+    // the rank back into the chain and the DUT launches from mid-chain flops.
+    (* dont_merge *) logic [CTRL_W-1:0] ctrl_r_q;
+    (* dont_merge *) logic [DATA_W-1:0] data_r_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            ctrl_r_q <= '0;
+            data_r_q <= '0;
+        end else begin
+            ctrl_r_q <= ctrl_q;
+            data_r_q <= data_q;
+        end
+    end
+
+    logic [NW-1:0][LANES-1:0] mask_in;
+    assign mask_in = data_r_q[D_MASK +: NW * LANES];
+
+    // ---- DUT ---------------------------------------------------------------
+    logic [NW-1:0]                  hd_pop;
+    logic                           dp_valid_q;
+    dispatch_pkg::dispatch_bundle_t dp_bundle_q;
+    logic [OPERAND_W-1:0]           dp_op_a_q;
+    logic [OPERAND_W-1:0]           dp_op_b_q;
+    logic                           tm_req;
+    logic [11:0]                    tm_req_row;
+    logic                           rdr_valid;
+    logic [WARP_W-1:0]              rdr_warp;
+    logic [31:0]                    rdr_target;
+    logic                           dv_push;
+    logic [WARP_W-1:0]              dv_push_warp;
+    logic [31:0]                    dv_push_other_pc;
+    logic [LANES-1:0]               dv_push_other_mask;
+    logic [LANES-1:0]               dv_push_restore_mask;
+    logic [NW-1:0]                  bs_clear;
+    logic                           wbr_accept;
+    logic                           swb_take;
+    logic [NFIX-1:0]                fx_take;
+    logic [NFIX-1:0]                fx_valid_q;
+    logic                           dv_valid_q;
+    logic                           dv_due_q;
+    logic                           dv_take;
+    logic                           dv_busy_q;
+    logic                           cmt_valid_q;
+    logic [WARP_W-1:0]              cmt_warp_q;
+    logic [DEST_W-1:0]              cmt_dest_q;
+    logic [LANES-1:0]               cmt_mask_q;
+    logic                           was_stalled_q;
+    logic                           wb_stall;
+    logic                           is_valid_q;
+    dispatch_pkg::dispatch_bundle_t is_bundle_q;
+    logic [NW-1:0][OC_W-1:0]        diag_q;
+    logic                           pf_valid_q;
+    logic [WARP_W-1:0]              pf_warp_q;
+    logic [3:0]                     pf_cause_q;
+    logic [11:0]                    tmrow_q;
+    logic                           shld_valid_q;
+    logic [LC_W-1:0]                shld_deadline_q;
+    logic [LC_W-1:0]                logical_cycle_q;
+    logic                           deact_valid_q;
+    logic [WARP_W-1:0]              deact_warp_q;
+    logic                           sb_set_en;
+    logic [WARP_W-1:0]              sb_set_warp;
+    logic [DEST_W-1:0]              sb_set_reg;
+    logic [NW-1:0][NUM_REGS-1:0]    pending_q;
+    logic [NW-1:0][OS_W-1:0]        outstanding_tensor_q;
+    logic [NW-1:0][OS_W-1:0]        outstanding_copy_q;
+    logic [NW-1:0][OS_W-1:0]        outstanding_lsu_q;
+
+    issue_cluster #(
+        .NUM_WARPS         (NW),
+        .GATHER_ENTRIES    (GATHER_ENTRIES),
+        .LDST_FIFO_ENTRIES (LDST_FIFO_ENTRIES),
+        .SMEM_FIFO_DEPTH   (SMEM_FIFO_DEPTH),
+        .TENSOR_FIFO_DEPTH (TENSOR_FIFO_DEPTH),
+        .COPY_FIFO_DEPTH   (COPY_FIFO_DEPTH),
+        .LC_W              (LC_W)
+    ) u_cluster (
+        .clk                       (clk),
+        .rst_n                     (rst_n),
+        .hd_valid_q                (ctrl_r_q[F_HDV +: NW]),
+        .hd_entry_q                (data_r_q[D_HDE +: NW*IB_W]),
+        .mask_q                    (mask_in),
+        .hd_pop                    (hd_pop),
+        .rdz_clear                 (ctrl_r_q[F_RDZ +: NW]),
+        .panic_issue_inhibit       (panic_q),
+        .fl_flush                  (flush_q),
+        .ten_size_q                (ctrl_r_q[F_TSZ +: TSZ_W]),
+        .ten_pushes_q              (ctrl_r_q[F_TPU +: TPU_W]),
+        .cp_size_q                 (ctrl_r_q[F_CSZ +: CSZ_W]),
+        .cp_pushes_q               (ctrl_r_q[F_CPU +: CPU_W]),
+        .cp_full_q                 (cp_full_q),
+        .st_fifo_count_q           (ctrl_r_q[F_LSZ +: LSZ_W]),
+        .st_fifo_pushes_q          (ctrl_r_q[F_LPU +: LPU_W]),
+        .sm_fifo_size_q            (ctrl_r_q[F_SSZ +: SSZ_W]),
+        .sm_completions_q          (ctrl_r_q[F_SCP +: SCP_W]),
+        .sm_store_path_quiescent_q (sm_quiet_q),
+        .par_conflict              (ctrl_r_q[F_PAR +: 2]),
+        .tcomp_valid               (tcomp_v_q),
+        .tcomp_warp                (ctrl_r_q[F_TCW +: WARP_W]),
+        .ccomp_valid_q             (ccomp_v_q),
+        .ccomp_warp_q              (ctrl_r_q[F_CCW +: WARP_W]),
+        .gdec_valid                (gdec_v_q),
+        .gdec_warp                 (ctrl_r_q[F_GDW +: WARP_W]),
+        .eret_valid_q              (eret_v_q),
+        .eret_warp_q               (ctrl_r_q[F_ERW +: WARP_W]),
+        .dp_valid_q                (dp_valid_q),
+        .dp_bundle_q               (dp_bundle_q),
+        .dp_op_a_q                 (dp_op_a_q),
+        .dp_op_b_q                 (dp_op_b_q),
+        .jn_valid                  (jn_v_q),
+        .jn_outcome                (dispatch_pkg::alu_join_e'(
+                                        ctrl_r_q[F_JNO +: 2])),
+        .jn_next_pc                (ctrl_r_q[F_JNPC +: 32]),
+        .jn_drain_n                (ctrl_r_q[F_JNN +: JN_N_W]),
+        .tm_req                    (tm_req),
+        .tm_req_row                (tm_req_row),
+        .tm_row                    (data_r_q[D_TMR +: OPERAND_W]),
+        .rdr_valid                 (rdr_valid),
+        .rdr_warp                  (rdr_warp),
+        .rdr_target                (rdr_target),
+        .dv_push                   (dv_push),
+        .dv_push_warp              (dv_push_warp),
+        .dv_push_other_pc          (dv_push_other_pc),
+        .dv_push_other_mask        (dv_push_other_mask),
+        .dv_push_restore_mask      (dv_push_restore_mask),
+        .bs_clear                  (bs_clear),
+        .wbr_valid_q               (wbr_v_q),
+        .wbr_warp_q                (ctrl_r_q[F_WBRW +: WARP_W]),
+        .wbr_dest_q                (ctrl_r_q[F_WBRD +: DEST_W]),
+        .wbr_mask_q                (ctrl_r_q[F_WBRM +: LANES]),
+        .wbr_data_q                (data_r_q[D_WBR +: OPERAND_W]),
+        .swb_valid_q               (swb_v_q),
+        .swb_warp_q                (ctrl_r_q[F_SWBW +: WARP_W]),
+        .swb_dest_q                (ctrl_r_q[F_SWBD +: DEST_W]),
+        .swb_data_q                (data_r_q[D_SWB +: OPERAND_W]),
+        .fxm_valid_q               (fxm_v_q),
+        .fxm_warp_q                (ctrl_r_q[F_FXMW +: WARP_W]),
+        .fxm_dest_q                (ctrl_r_q[F_FXMD +: DEST_W]),
+        .fxm_mask_q                (ctrl_r_q[F_FXMM +: LANES]),
+        .fxm_data_q                (data_r_q[D_FXM +: OPERAND_W]),
+        .fxs_valid_q               (fxs_v_q),
+        .fxs_warp_q                (ctrl_r_q[F_FXSW +: WARP_W]),
+        .fxs_dest_q                (ctrl_r_q[F_FXSD +: DEST_W]),
+        .fxs_mask_q                (ctrl_r_q[F_FXSM +: LANES]),
+        .fxs_data_q                (data_r_q[D_FXS +: OPERAND_W]),
+        .wbr_accept                (wbr_accept),
+        .swb_take                  (swb_take),
+        .fx_take                   (fx_take),
+        .fx_valid_q                (fx_valid_q),
+        .dv_valid_q                (dv_valid_q),
+        .dv_due_q                  (dv_due_q),
+        .dv_take                   (dv_take),
+        .dv_busy_q                 (dv_busy_q),
+        .cmt_valid_q               (cmt_valid_q),
+        .cmt_warp_q                (cmt_warp_q),
+        .cmt_dest_q                (cmt_dest_q),
+        .cmt_mask_q                (cmt_mask_q),
+        .was_stalled_q             (was_stalled_q),
+        .wb_stall                  (wb_stall),
+        .is_valid_q                (is_valid_q),
+        .is_bundle_q               (is_bundle_q),
+        .diag_q                    (diag_q),
+        .pf_valid_q                (pf_valid_q),
+        .pf_warp_q                 (pf_warp_q),
+        .pf_cause_q                (pf_cause_q),
+        .tmrow_q                   (tmrow_q),
+        .shld_valid_q              (shld_valid_q),
+        .shld_deadline_q           (shld_deadline_q),
+        .logical_cycle_q           (logical_cycle_q),
+        .deact_valid_q             (deact_valid_q),
+        .deact_warp_q              (deact_warp_q),
+        .sb_set_en                 (sb_set_en),
+        .sb_set_warp               (sb_set_warp),
+        .sb_set_reg                (sb_set_reg),
+        .pending_q                 (pending_q),
+        .outstanding_tensor_q      (outstanding_tensor_q),
+        .outstanding_copy_q        (outstanding_copy_q),
+        .outstanding_lsu_q         (outstanding_lsu_q)
+    );
+
+    // ---- output capture rank -----------------------------------------------
+    // EVERY output pin, captured DIRECTLY with zero logic levels off it: the
+    // dispatch broadcast's capture stands where the six un-composed execution
+    // units' accept registers stand (§4.5), the grant/stall wires' where the
+    // frozen units' enable gates stand, and the committed planes' where the
+    // next scan's own read stands. A reduction tree hung straight on any of
+    // them would add XOR levels no real consumer pays (the P32/P33
+    // round-history lesson, applied uniformly).
+    localparam int unsigned CAP_W = NW                        // hd_pop
+                                  + 1 + BUNDLE_W + 2*OPERAND_W  // dispatch
+                                  + 1 + 12                    // tm request
+                                  + 1 + WARP_W + 32           // redirect
+                                  + 1 + WARP_W + 32 + 2*LANES // dv push
+                                  + NW                        // bs_clear
+                                  + 1 + 1 + NFIX + NFIX       // grants/valids
+                                  + 1 + 1 + 1 + 1             // divide face
+                                  + 1 + WARP_W + DEST_W + LANES  // cmt
+                                  + 1 + 1                     // stalled/stall
+                                  + 1 + BUNDLE_W              // issue face
+                                  + NW * OC_W                 // diagnostics
+                                  + 1 + WARP_W + 4            // fault face
+                                  + 12 + 1 + LC_W + LC_W      // sidebands
+                                  + 1 + WARP_W                // deactivation
+                                  + 1 + WARP_W + DEST_W       // sb set face
+                                  + NW * NUM_REGS             // pending plane
+                                  + 3 * NW * OS_W;            // counter files
+    logic [CAP_W-1:0] out_cap_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            out_cap_q <= '0;
+        end else begin
+            out_cap_q <= {hd_pop,
+                          dp_valid_q, BUNDLE_W'(dp_bundle_q),
+                          dp_op_a_q, dp_op_b_q,
+                          tm_req, tm_req_row,
+                          rdr_valid, rdr_warp, rdr_target,
+                          dv_push, dv_push_warp, dv_push_other_pc,
+                          dv_push_other_mask, dv_push_restore_mask,
+                          bs_clear,
+                          wbr_accept, swb_take, fx_take, fx_valid_q,
+                          dv_valid_q, dv_due_q, dv_take, dv_busy_q,
+                          cmt_valid_q, cmt_warp_q, cmt_dest_q, cmt_mask_q,
+                          was_stalled_q, wb_stall,
+                          is_valid_q, BUNDLE_W'(is_bundle_q),
+                          diag_q,
+                          pf_valid_q, pf_warp_q, pf_cause_q,
+                          tmrow_q, shld_valid_q, shld_deadline_q,
+                          logical_cycle_q,
+                          deact_valid_q, deact_warp_q,
+                          sb_set_en, sb_set_warp, sb_set_reg,
+                          pending_q,
+                          outstanding_tensor_q, outstanding_copy_q,
+                          outstanding_lsu_q};
+        end
+    end
+
+    // ---- output fold -------------------------------------------------------
+    // 16 parts rather than the leaf probes' 8: the capture rank is ~3 K bits
+    // (two 1,024-bit operand vectors dominate), and a 16-way first level keeps
+    // each part's XOR tree at the same depth the leaf probes' parts have.
+    localparam int unsigned FOLD_PARTS  = 16;
+    localparam int unsigned FOLD_PART_W = (CAP_W + FOLD_PARTS - 1)
+                                          / FOLD_PARTS;
+    localparam int unsigned FOLD_PAD_W  = FOLD_PARTS * FOLD_PART_W;
+
+    logic [FOLD_PAD_W-1:0] fold_src;
+    assign fold_src = {{(FOLD_PAD_W - CAP_W){1'b0}}, out_cap_q};
+
+    logic [FOLD_PARTS-1:0] fold_p_q;
+    logic                  fold_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            fold_p_q <= '0;
+            fold_q   <= 1'b0;
+        end else begin
+            for (int unsigned k = 0; k < FOLD_PARTS; k++) begin
+                fold_p_q[k] <= ^fold_src[k*FOLD_PART_W +: FOLD_PART_W];
+            end
+            fold_q <= ^fold_p_q;
+        end
+    end
+
+    assign dout = fold_q;
+
+endmodule
