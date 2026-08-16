@@ -988,17 +988,22 @@ client face, and a chain pin-clear decided at the grant racing a same-evaluate s
 both fixed and now pinned by authored unit tests with mutation checks. What is still owed for
 these units is the RTL ladder rebuild, and nothing else.
 
-Open: everything else in the SM (the scalar multiply/divide units, scheduler/scoreboard,
-fetch/decode, SFU, host interface) is sim-only; the **ALU is in bring-up** (below). What is built is the tensor cluster (ladder complete), the
-scratchpad (fit gate closed, its own sim realignment still owed), and — each at its gate, each
-owing a ladder rebuild and nothing else — the LSU end to end and the copy engine. The
-provisional faces are the ones whose producers do not exist yet:
-the LSU's dispatch/operand face (the operand collector's) and its writeback-request face (the
-§4.7 arbiter's), the scratchpad's SIMT push and writeback edges, and the copy engine's
-descriptor-accept, scheduler-occupancy and completion faces (the scheduler's and scoreboard's) —
-each TB-driven and flagged in its module header until the owning unit lands. The DSP-headroom
-re-check is owed at scalar-multiply/SFU bring-up; the stall-distribution decision and the
-150 MHz cluster campaign re-open at full-SM floorplanning, now carrying a second named
+Open: the remaining sim-only SM logic is the front end and control plane — the warp
+scheduler/scoreboard, fetch/decode + the instruction BRAM, and the host interface (CSR block +
+DMA loader). Everything else is built: the tensor cluster (ladder complete), the scratchpad
+(fit gate closed, its own sim realignment still owed), and — each at its gate, each done
+through fit + realignment and owing a ladder rebuild and nothing else — the LSU end to end,
+the copy engine, the issue→writeback spine, and all four execution units (ALU, multiply,
+divide, SFU). The faces still TB-driven split in two: those whose producers now exist but
+whose composition has not yet been run (the LSU's dispatch/operand face against the operand
+collector, its writeback-request face against the §4.7 arbiter, the scratchpad's SIMT push
+and writeback edges, and the spine's four exec-unit client faces) and those whose producers
+do not exist yet (the spine's issue face and the copy engine's descriptor-accept,
+scheduler-occupancy and completion faces — the scheduler's and scoreboard's) — each flagged
+in its module header until the owning composition or unit lands. The DSP-headroom re-check
+once owed at scalar-multiply/SFU bring-up is CLEARED (P37, then P42 at full three-consumer
+population: dsp == 112 exact with positive composed slack); the stall-distribution decision
+and the 150 MHz cluster campaigns re-open at full-SM floorplanning, carrying a second named
 integration-phase cone (§5.3.4's two-client read-slot yield, P31); and **ALM is the binding
 resource** — the built clusters alone exceed the device on paper (Resource outlook above).
 
