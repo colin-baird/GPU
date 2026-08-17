@@ -60,15 +60,16 @@
 //     no completion overlap (spec §4.6 — measured to buy nothing), so the
 //     next divide can only be issued after the drain.
 //
-// SCHEDULE (§4.6/§4.7). Issue at N -> the dispatch face stands during N+2
-// (opcol's dp_* rank plus gprf_file's read-data registers) = the FACE cycle
-// -> the SELECT cycle during N+3 -> the group schedule spans N+4 .. N+3+K,
-// where K = sum over active groups of (k_g + 2) -> PUSH during N+4+K with
-// dv_valid_q presenting from N+5+K. The reserved writeback slot is N + 277
-// (kIssueToWritebackOffset[DIVIDE] = DIV_WC_COMPUTE + 5): for the worst
+// SCHEDULE (§4.6/§4.7). Evaluate at N (the issue stage's ELIG rank) -> the
+// dispatch face stands during N+4 (opcol's dp_* rank plus gprf_file's
+// read-data registers) = the FACE cycle -> the SELECT cycle during N+5 ->
+// the group schedule spans N+6 .. N+5+K, where K = sum over active groups of
+// (k_g + 2) -> PUSH during N+6+K with dv_valid_q presenting from N+7+K. The
+// reserved writeback slot is N + 279
+// (kIssueToWritebackOffset[DIVIDE] = DIV_WC_COMPUTE + 7): for the worst
 // case K = DIV_WC_COMPUTE = 272 the result presents at exactly its reserved
 // slot, already due; for every smaller K it waits in the drain registers —
-// due at N+277, drained opportunistically earlier whenever the arbiter's
+// due at N+279, drained opportunistically earlier whenever the arbiter's
 // port is idle (§4.7 tier 4).
 //
 // DIVERGENCE LEDGER (the standing small-divergence policy): EMPTY — the
@@ -160,7 +161,10 @@ module divide_unit (
     localparam int unsigned DLC_W     = dispatch_pkg::DIV_DLC_W;      // 9
 
     // The face -> reserved-slot distance the down-counter loads:
-    // (issue + 277) - (issue + 2) = DIV_WC_COMPUTE + 3.
+    // THE IDENTITY IS INVARIANT UNDER THE ISSUE STAGE'S RANK COUNT: the face
+    // and the reserved slot move together, cycle for cycle, so deepening the
+    // issue path never re-times this counter.
+    // (elig + 279) - (elig + 4) = DIV_WC_COMPUTE + 3.
     localparam logic [DLC_W-1:0] DLC_LOAD =
         DLC_W'(dispatch_pkg::DIV_WC_COMPUTE + 3);
 

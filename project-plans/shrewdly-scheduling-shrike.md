@@ -186,8 +186,30 @@ driven with legal traffic). ECALL deactivation wires opcol→scheduler.
 - **C2 — head pre-decode at push.** Moves decode-class logic across the buffer
   face; cycle-neutral, no ledger entry, but it shifts work into the future
   decode stage — record the contract in `issue_pkg` so fetch/decode inherits it.
-- **C3 — pipelined issue (decide/act).** +1 on the issue path; changes every
-  end-to-end trace anchor. User decision, priced only if P43 rounds demand it.
+- **C3 — pipelined issue (decide/act). ADOPTED (user, 2026-08-16) at the P43
+  round-1 verdict** (−19.521: the single-cycle scan-act cone is ~2× the
+  period even after the ~9.3 ns cycle-neutral diets). Fully pipelined — 1
+  issue/cycle sustained, a single-entry bypass in the decide rank covers the
+  in-flight act-rank record (RAW/WAW, bitmap slot, countdown/occupancy,
+  shadow/barrier terms). +1 cycle of issue-path latency only. New anchors:
+  §4.7 offsets ALU 7 / MUL 14 / SFU 27 / DIV 278 / SHLD 13, BITMAP_LEN 279,
+  divide travel window 4. RTL + RTL TBs move now (window open); sim + spec +
+  reference traces realign at Phase 4 with flagship A/B. **The user
+  additionally pre-authorized a SECOND stage insertion if the fit demands it
+  ("I don't expect this latency to be critical") — standing schedule budget,
+  spent only if a post-split round stays red.**
+  **SECOND STAGE SPENT (user, 2026-08-16, at the round-4 verdict −9.994 with
+  the schedule-free well dry): the three-rank ELIG → SELECT → ACT path,
+  legal at full 1-issue/cycle same-warp throughput ONLY together with a
+  2-DEEP instruction-buffer head face (D4 REVISED: the head face exposes
+  two entries per warp; fetch/decode inherits the two-entry contract,
+  recorded in issue_pkg; round 3's refusal proved the 1-deep face forces a
+  2-cycle same-warp interval, measured at a ~10% upper-bound flagship cost
+  and rejected). Anchors move +1 again — §4.7 ALU 8 / MUL 15 / SFU 28 /
+  DIVIDE 279 / SHLD 14, BITMAP_LEN 280, travel window 5 — and the Phase 4
+  realignment models the composed machine as the single-cycle stage plus
+  TWO output registers. Bypass depth 2; eligibility computed per head
+  entry pair.**
 
 ## Execution ledger (amendments + registered divergences, updated as phases land)
 
@@ -226,6 +248,29 @@ driven with legal traffic). ECALL deactivation wires opcol→scheduler.
   belong to the host-interface campaign (D5).
 - **L6** — `pf_cause_q` for EBREAK is a placeholder 0x0 (the §4.8.2 r31 read
   needs a GPRF port this stage lacks) — panic-campaign item (D5).
+- **L7 (NEW at round 5, the three-rank rebuild) — PRODUCER-FREED GATES ARE
+  HONORED ONE CYCLE LATE.** Registering eligibility a rank early makes every
+  gate a PRODUCER releases one cycle stale. The stage's OWN effects stay exact
+  (that is what the depth-2 bypass buys) and every stale term is in the
+  CONSERVATIVE direction — the stage refuses an issue it could have made and
+  never makes one it should have refused — but the cycle counts move:
+  a `cmt_*` pending clear (so **a RAW/WAW dependent re-issues one cycle later
+  than a single-cycle stage would — the term with real throughput
+  consequence, since it lengthens every §8 dependency stall by a cycle**),
+  outstanding-counter decrements (TWAIT/CPWAIT release), occupancy takes (a
+  full FIFO reopening), a `dv_busy_q` fall, and a buffer going empty →
+  non-empty (its first instruction becomes selectable one cycle later).
+  `par_conflict` is the ONE producer term that moves in BOTH directions, so it
+  is read LIVE in the SELECT rank — registering it early would be a
+  correctness bug rather than a latency one; `active_q`, the barrier arrival
+  plane and `shadow_q` are live for the same free → blocked reason.
+  **CONSEQUENCE FOR PHASE 4: the realignment model "the single-cycle stage
+  plus TWO output registers" is exact only in steady state.** The flagship
+  A/B will therefore not come back 0.00%, and the sim realignment must carry
+  this staleness explicitly or sim and RTL will disagree on every dependency
+  stall. Flagged rather than silently landed; the disposition — model it in
+  the sim, or buy RAW exactness back by reading the pending plane live in the
+  SELECT rank at a measured timing cost — is a USER DECISION.
 
 ## Phases and staffing
 

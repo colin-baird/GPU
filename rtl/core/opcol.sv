@@ -6,16 +6,17 @@
 // registered sideband rank riding beside the GPRF's own read pipeline.
 //
 // SCHEDULE (the sim's edge-for-edge mirror, timing_discipline rows 6/7).
-// The issue face presents during cycle N+1 (the producer's registered output
-// of an issue decision at N). This stage drives the GPRF read addresses
-// straight off that face during N+1 — the banks capture them at the edge —
-// and pipes the bundle through its one flop rank, so during N+2 the dispatch
-// face stands complete: dp_valid_q/dp_bundle_q out of this module, the two
-// operand vectors out of gprf_file's read-data registers beside it (the
-// cluster's dispatch face is the pair). A consuming unit's accept register
-// captures at the end of N+2, so a 1-cycle unit's result would reach the
-// arbiter at N+3: every §4.7 offset is these three registered issue-path
-// edges plus the unit's own depth (the 4-stage ALU lands at offset 6).
+// The issue face presents during cycle N+3 (the issue stage evaluates a
+// candidate at N — its ELIG rank — selects at N+1 and its act rank registers
+// the face at N+2's edge, §4.3). This stage drives the GPRF read addresses
+// straight off that face during N+3 — the banks capture them at the edge — and
+// pipes the bundle through its one flop rank, so during N+4 the dispatch face
+// stands complete: dp_valid_q/dp_bundle_q out of this module, the two operand
+// vectors out of gprf_file's read-data registers beside it (the cluster's
+// dispatch face is the pair). A consuming unit's accept register captures at
+// the end of N+4, so a 1-cycle unit's result would reach the arbiter at N+5:
+// every §4.7 offset is these five registered issue-path edges plus the unit's
+// own depth (the 4-stage ALU lands at offset 8).
 //
 // FREEZE (§4.7 writeback stall). wb_stall gates BOTH the sideband rank and
 // the GPRF read enables, so a frozen cycle holds dp_* and the banks' read

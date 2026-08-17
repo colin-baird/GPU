@@ -13,13 +13,87 @@
 // / clear / counter rules, §2.5's TMEMBASE, §2.7.1's copy shape, §5.7's
 // store-drain obligation on the barrier release — and never from reading
 // `warp_scheduler.sv`'s logic, never from the C++ simulator's
-// `WarpScheduler`. The cycle arithmetic is written out at each arm so a
-// reader can re-derive it from the spec text alone.
+// `WarpScheduler`. The cycle arithmetic is written out at each arm so a reader
+// can re-derive it from the spec text alone.
+//
+// ---------------------------------------------------------------------
+// THE CYCLE MODEL THESE ARMS ARE WRITTEN AGAINST — THREE RANKS
+//
+//   during N    ELIG.   every warp's eligibility is evaluated for BOTH head-face
+//                       entries, producing a verdict PAIR per warp.
+//   during N+1  SELECT. each warp's live verdict is picked out of its pair
+//                       (hd1's when the previous cycle's selection popped that
+//                       warp, hd0's otherwise), conjoined with the live terms
+//                       and resolved by the round-robin. THE BUFFER POP PULSES
+//                       HERE, and this is the cycle `popped()`/`issued()`
+//                       report.
+//   during N+2  ACT.    the scoreboard set/increment faces, the bitmap
+//                       reservation, the countdown arming, the SHLD deadline.
+//   during N+3          the issue face stands (`is_valid_q` + `is_bundle_q`).
+//
+// THE RETIMING RULE EVERY ARM BELOW FOLLOWS: a face placed on cycle N is
+// SELECTABLE AT N+1, NOT AT N. Each arm therefore runs one `prime()` cycle —
+// the ELIG rank — between placing a head and the cycle it expects a decision.
+// Sustained throughput is unchanged at one issue per cycle; that is exactly
+// what the two-deep face buys, and the first arm below is the one that proves
+// it.
+//
+// §4.7 ANCHORS. Every offset is measured FROM THE ELIG CYCLE, which is the
+// three-rank stage's anchor point, and each is the spec's own derivation plus
+// this stage's registered edges: the spec derives its table against THREE
+// registered issue-path edges (§4.7: ALU 6 = the ALU's three stage boundaries
+// plus those edges), and the three-rank stage has FIVE
+// (elig -> select -> act/issue-face -> operand collect -> dispatch), so every
+// entry is the spec's plus two:
+//     ALU 8   MULTIPLY 15   SFU 28   DIVIDE 279   SHLD 14   POP_OFF_SHLD 9
+//     BITMAP_LEN 280 (= 1 + the divide's)   DIV_TRAVEL_WINDOW 5
+// The DIFFERENCES between offsets are what the collision arms turn on, and
+// those are untouched: ALU-vs-MULTIPLY still 7, ALU-vs-SFU 20, ALU-vs-DIVIDE
+// 271, MULTIPLY-vs-SHLD still 1.
+//
+// COUNTDOWN ARMING is the unit's spacing MINUS TWO, because the ACT rank arms
+// two cycles after the ELIG evaluation and the depth-2 bypass covers both
+// intervening cycles. The per-unit spacings themselves are §4.3's and are
+// unchanged (ALU 0, MULTIPLY 8, SFU 24, LDST 4; DIVIDE's travel window 5).
+//
+// THE DEPTH-2 BYPASS. A candidate evaluated at ELIG cycle E must respect two
+// records neither of which is in committed state: the one whose ELIG was E-2
+// (in the ACT rank during E) and the one whose ELIG was E-1 (still forming in
+// the SELECT rank during E). The arms below drive every bypassed term at BOTH
+// depths — "spacing 1" meaning the candidate's ELIG is one cycle after the
+// producer's, "spacing 2" two cycles after — and each has a NEGATIVE CONTROL
+// at the same spacing where the term must NOT block. A bypass that blocks too
+// broadly is as wrong as one that blocks too narrowly, and only the negative
+// control catches it.
+//
+// CONSERVATIVE STALENESS IS DELIBERATE AND IS PINNED HERE. Because eligibility
+// is registered a rank early, a gate a PRODUCER frees is honored one cycle
+// late: a `cmt_*` pending clear, an outstanding-counter decrement, an occupancy
+// take, a `dv_busy_q` fall, and a buffer going empty -> non-empty. All are in
+// the refuse direction, none can produce an issue that should have been
+// refused, and each is pinned below so it cannot drift. `par_conflict` is the
+// one producer term read LIVE in the SELECT rank, because it moves in both
+// directions; that too has its own arm.
+//
+// ---------------------------------------------------------------------
+// THE DRIVER'S BUFFER MODEL
+//
+// The face is genuinely two deep: each warp owns a deque and the driver
+// presents hd0 = front, hd1 = second, popping on the captured `hd_pop` after
+// each edge. `head()` is a STICKY entry — an endless supply of one instruction,
+// presented as both hd0 and hd1, which reproduces the old one-deep
+// re-presentation semantics exactly; `one()` is a buffer holding a single
+// instruction (hd0 valid, hd1 invalid), which pops once and then legitimately
+// goes empty; `feed()`/`head2()` queue distinct successors. Every cycle asserts
+// the D4 producer contract (`issue_tb::check_advance`): hd1 of the popping
+// cycle must be hd0 of the next.
 //
 // The contract points these arms exist to pin:
 //
-//   1. ONE ISSUE PER CYCLE, PRESENTED AT N+1. A decision taken during cycle N
-//      shows on the issue face during N+1 and the buffer pop pulses during N.
+//   1. ONE ISSUE PER CYCLE, THREE RANKS. A face placed at N is evaluated at N,
+//      selected at N+1, acts at N+2 and stands on the issue face at N+3 — and
+//      a new warp is still selected on EVERY non-frozen cycle, including
+//      consecutive instructions of ONE warp out of the two-deep face.
 //   2. THE GATE ORDER IS THE SPEC'S. Each gate class is driven at least once
 //      and identified by its own diagnostic code, so a reordered conjunction
 //      shows up as the wrong code even when eligibility agrees.
@@ -27,14 +101,13 @@
 //      regardless of what issued (or whether anything did), and the scan
 //      takes the FIRST eligible warp from the pointer, not the pointer's warp.
 //   4. THE BITMAP IS BINDING AND ITS OFFSETS ARE §4.7'S. A second op whose
-//      predicted writeback cycle is already claimed is refused — including
-//      the divide-vs-ALU case 271 cycles apart, which is the only pair of
-//      units whose offsets can collide at all.
+//      predicted writeback cycle is already claimed is refused — including the
+//      divide-vs-ALU case 271 cycles apart, and the MULTIPLY-vs-SHLD pair one
+//      cycle apart, which is the only pair the in-flight bypass has to carry.
 //   5. THE FREEZE IS TOTAL AND THE SCOREBOARD IS OUTSIDE IT. On a stalled
-//      cycle nothing in the scheduler moves and the issue face holds, while
-//      the scoreboard's completion decrements land on schedule — the two
-//      interactions (wb_stall × barrier, wb_stall × counter-decrement) that
-//      no simulator test covers.
+//      cycle nothing in the scheduler moves — no rank evaluates — and the
+//      issue face holds, while the scoreboard's completion decrements land on
+//      schedule.
 //   6. §8's SET RULE, INCLUDING THE ONE SUPPRESSION. `has_rd && rd != 0`,
 //      minus a fully inactive GLOBAL LOAD — whose outstanding-LSU count is
 //      still taken, because its entry-retire will still release it.
@@ -47,15 +120,39 @@
 
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <initializer_list>
+#include <vector>
 
 using dispatch_tb::Unit;
 
-// The entry packing, the per-class entry constructors and the diagnostic
-// codes are the issue-side TB family's shared helpers
-// (tb/issue_common/issue_tb_common.h); this file names them unqualified.
+// The entry packing, the two-deep face image and its producer contract, the
+// per-class entry constructors and the diagnostic codes are the issue-side TB
+// family's shared helpers (tb/issue_common/issue_tb_common.h); this file names
+// them unqualified.
 using namespace issue_tb;
 
 namespace {
+
+// ---- §4.7 offsets and §4.3 spacings, restated from issue_pkg ---------------
+// Measured from the ELIG cycle (see the header's derivation).
+constexpr int kOffAlu = 8;
+constexpr int kOffMul = 15;
+constexpr int kOffSfu = 28;
+constexpr int kOffDiv = 279;
+constexpr int kOffShld = 14;
+constexpr int kSpacingMul = 8;
+constexpr int kSpacingSfu = 24;
+constexpr int kSpacingLdst = 4;
+constexpr int kDivTravelWindow = 5;
+
+// The four occupancy caps the pair is elaborated with (ws_sb_pair's defaults,
+// each its producer's own depth).
+constexpr int kLdstFifoEntries = 4;
+constexpr int kSmemFifoDepth = 4;
+constexpr int kTensorFifoDepth = 128;
+constexpr int kCopyFifoDepth = 16;
+constexpr int kGatherEntries = 4;
 
 // ---- the DUT driver --------------------------------------------------------
 
@@ -63,10 +160,37 @@ class Pair {
 public:
     Vws_sb_pair d;
 
-    // Per-warp head face, repacked into the flat port every settle().
-    bool hdv[kNumWarps] = {};
-    Entry ent[kNumWarps] = {};
+    // Index of the NEXT cycle to run. Arms with explicit §4.7 arithmetic name
+    // their ELIG cycles against this rather than counting `cycle()` calls.
+    uint64_t cyc = 0;
+
+    // ---- the instruction-buffer model the TB stands in for (D4) -----------
+    // One deque per warp, presented two deep and advanced by one on `hd_pop`.
+    std::deque<Entry> buf[kNumWarps];
+    bool sticky[kNumWarps] = {};
+    Entry sticky_e[kNumWarps];
     uint32_t mask[kNumWarps] = {};
+
+    Face face;        // what we presented this cycle
+    Face prev_face;   // ... and the cycle before, for the advance obligation
+    uint32_t prev_pop = 0;
+    bool have_prev = false;
+
+    // Captured at each settle(), because both are COMBINATIONAL faces that
+    // stand only during their own cycle: the SELECT rank's buffer pop, and the
+    // ACT rank's scoreboard set/increment faces (which belong to the decision
+    // selected one cycle earlier).
+    bool dec_valid = false;
+    uint32_t dec_warp = 0;
+    Entry dec_entry;
+    bool dec_dispatch = false;
+    bool cap_set_en = false;
+    uint32_t cap_set_warp = 0;
+    uint32_t cap_set_reg = 0;
+    bool cap_tinc = false;
+    bool cap_cinc = false;
+    bool cap_linc = false;
+    uint32_t cap_linc_warp = 0;
 
     Pair() {
         for (int w = 0; w < kNumWarps; w++) mask[w] = 0xFFFFFFFFu;
@@ -75,8 +199,12 @@ public:
     }
 
     void zero_inputs() {
-        d.hd_valid_q = 0;
-        for (int i = 0; i < kEntWords; i++) d.hd_entry_q[i] = 0;
+        d.hd0_valid_q = 0;
+        d.hd1_valid_q = 0;
+        for (int i = 0; i < kEntWords; i++) {
+            d.hd0_entry_q[i] = 0;
+            d.hd1_entry_q[i] = 0;
+        }
         for (int w = 0; w < kNumWarps; w++) d.mask_q[w] = 0xFFFFFFFFu;
         d.deact_valid_q = 0;
         d.deact_warp_q = 0;
@@ -125,27 +253,144 @@ public:
         d.eval();
     }
 
-    // Repack the head face and settle the combinational cone. After this the
-    // COMBINATIONAL outputs (hd_pop, the scoreboard write faces) reflect this
-    // cycle's decision and the REGISTERED outputs still reflect the previous.
-    void settle() {
-        uint32_t words[kEntWords] = {};
-        uint32_t valid = 0;
+    // ---- the head face ------------------------------------------------------
+
+    // "This warp presents `e` indefinitely": an endless supply of one
+    // instruction, so the face is hd0 = hd1 = e and a pop is immediately
+    // refilled. Reproduces the one-deep re-presentation the earlier face had.
+    void head(int w, const Entry& e) {
+        sticky[w] = true;
+        sticky_e[w] = e;
+        buf[w].clear();
+        buf[w].push_back(e);
+        buf[w].push_back(e);
+    }
+
+    // A buffer holding exactly ONE instruction: hd0 valid, hd1 invalid, so it
+    // pops once and then legitimately goes empty (§4.2's own words).
+    void one(int w, const Entry& e) {
+        sticky[w] = false;
+        buf[w].clear();
+        buf[w].push_back(e);
+    }
+
+    // A distinct successor behind the head — the shape every intra-face arm
+    // (the verdict pair, the same-warp bypass) needs.
+    void head2(int w, const Entry& e0, const Entry& e1) {
+        sticky[w] = false;
+        buf[w].clear();
+        buf[w].push_back(e0);
+        buf[w].push_back(e1);
+    }
+
+    void feed(int w, std::initializer_list<Entry> es) {
+        sticky[w] = false;
+        buf[w].clear();
+        for (const Entry& e : es) buf[w].push_back(e);
+    }
+
+    void feed(int w, const std::vector<Entry>& es) {
+        sticky[w] = false;
+        buf[w].clear();
+        for (size_t i = 0; i < es.size(); i++) buf[w].push_back(es[i]);
+    }
+
+    // Clear the whole head face (nothing is a candidate). Legal only where no
+    // warp owes an advance — the contract check below is what proves it.
+    void no_heads() {
         for (int w = 0; w < kNumWarps; w++) {
-            pack_entry(words, w, ent[w]);
-            if (hdv[w]) valid |= (1u << w);
+            sticky[w] = false;
+            buf[w].clear();
+        }
+    }
+
+    // ---- one cycle ----------------------------------------------------------
+
+    // Present the face and settle the combinational cone. After this the
+    // COMBINATIONAL outputs (hd_pop, the scoreboard write faces) reflect this
+    // cycle's SELECT rank and the REGISTERED outputs still reflect the previous
+    // cycle.
+    void settle() {
+        face.clear();
+        for (int w = 0; w < kNumWarps; w++) {
+            const size_t n = buf[w].size();
+            face.set(w, n >= 1, n >= 1 ? buf[w][0] : Entry(),
+                     n >= 2, n >= 2 ? buf[w][1] : Entry());
             d.mask_q[w] = mask[w];
         }
-        for (int i = 0; i < kEntWords; i++) d.hd_entry_q[i] = words[i];
-        d.hd_valid_q = valid;
+        if (have_prev) {
+            const int bad = check_advance(prev_face, prev_pop, face);
+            if (bad >= 0) {
+                INFO("cycle " << cyc << " warp " << bad);
+                FAIL("the TB broke the two-deep face contract: hd1 of a popping "
+                     "cycle must be hd0 of the next");
+            }
+        }
+
+        uint32_t words0[kEntWords];
+        uint32_t words1[kEntWords];
+        uint32_t valid0 = 0;
+        uint32_t valid1 = 0;
+        face.pack(words0, words1, valid0, valid1);
+        for (int i = 0; i < kEntWords; i++) {
+            d.hd0_entry_q[i] = words0[i];
+            d.hd1_entry_q[i] = words1[i];
+        }
+        d.hd0_valid_q = valid0;
+        d.hd1_valid_q = valid1;
         d.eval();
+
+        // The SELECT rank's verdict for THIS cycle.
+        prev_pop = d.hd_pop;
+        dec_valid = d.hd_pop != 0;
+        dec_warp = 0;
+        for (int w = 0; w < kNumWarps; w++) {
+            if ((d.hd_pop >> w) & 1u) dec_warp = static_cast<uint32_t>(w);
+        }
+        // THE WINNER IS ALWAYS THE LIVE HEAD (§4.3): the entry a pop consumes
+        // is that warp's hd0 on the popping cycle. A pop of a warp whose buffer
+        // the TB had already emptied is the other half of the producer
+        // contract — a real instruction buffer drains only by issuing, so a
+        // face that vanishes while a positive verdict stands is stimulus no
+        // front end could produce.
+        if (dec_valid && buf[dec_warp].empty()) {
+            INFO("cycle " << cyc << " warp " << dec_warp);
+            FAIL("the TB broke the two-deep face contract: the DUT selected a "
+                 "warp whose buffer the TB had already emptied");
+        }
+        dec_entry = dec_valid ? face.e0[dec_warp] : Entry();
+        // Whether that decision engages the operand collector at all is a
+        // property of the instruction, not of the DUT: §2.5/§2.7.3/§4.8.1/§4.9
+        // name the issue-consumed set, and the TB knows which entry it placed.
+        dec_dispatch = dec_valid && !is_consumed(dec_entry);
+
+        // The act rank's faces, belonging to the decision selected one cycle
+        // earlier.
+        cap_set_en = d.sb_set_en != 0;
+        cap_set_warp = d.sb_set_warp;
+        cap_set_reg = d.sb_set_reg;
+        cap_tinc = d.tinc_en != 0;
+        cap_cinc = d.cinc_en != 0;
+        cap_linc = d.linc_en != 0;
+        cap_linc_warp = d.linc_warp;
     }
 
     // Take the clock edge; the registered outputs now reflect the settled
-    // cycle's decision.
+    // cycle, and the buffer advances by one on the pop it pulsed.
     void advance() {
         tick();
         d.eval();
+        if (dec_valid && !buf[dec_warp].empty()) {
+            buf[dec_warp].pop_front();
+            if (sticky[dec_warp]) {
+                while (buf[dec_warp].size() < 2) {
+                    buf[dec_warp].push_back(sticky_e[dec_warp]);
+                }
+            }
+        }
+        prev_face = face;
+        have_prev = true;
+        cyc++;
     }
 
     void cycle() {
@@ -157,19 +402,37 @@ public:
         for (int i = 0; i < n; i++) cycle();
     }
 
-    // Clear the whole head face (nothing is a candidate).
-    void no_heads() {
-        for (int w = 0; w < kNumWarps; w++) hdv[w] = false;
+    void run_until(uint64_t target) {
+        while (cyc < target) cycle();
     }
 
-    void head(int w, const Entry& e) {
-        hdv[w] = true;
-        ent[w] = e;
+    // THE ELIG RANK, run explicitly. A face placed this cycle is evaluated this
+    // cycle and cannot be selected until the next one, so every arm that
+    // expects a decision runs exactly one of these first. This is the whole of
+    // the three-rank retiming as far as a scenario is concerned.
+    void prime() { cycle(); }
+
+    // Runs the ONE further cycle a decision needs before its ACT-rank effects
+    // can be read — the issue face, the sidebands, the scoreboard planes and
+    // the captured set/increment faces — with the head face cleared so no
+    // successor is selected behind it.
+    void settle_act() {
+        no_heads();
+        cycle();
     }
 
     // ---- observation --------------------------------------------------------
-    bool issued() const { return d.is_valid_q != 0; }
-    uint32_t issued_warp() const {
+    // `popped()` is the SELECT rank's verdict for the cycle just run: a warp
+    // was selected and its buffer advanced. `issued()` is the same decision
+    // restricted to instructions that engage the operand collector. Every
+    // schedule arm below is written against the SELECT cycle, one past the
+    // ELIG cycle the §4.7 offsets are measured from.
+    bool popped() const { return dec_valid; }
+    bool issued() const { return dec_dispatch; }
+    uint32_t issued_warp() const { return dec_warp; }
+    // The ACT rank's registered issue face, two cycles behind a selection.
+    bool face_valid() const { return d.is_valid_q != 0; }
+    uint32_t face_warp() const {
         return static_cast<uint32_t>((d.is_bundle_q[3] >> 29) & 0x7u);
     }
     uint32_t bundle_bits(int lsb, int width) const {
@@ -207,13 +470,48 @@ public:
     }
 };
 
-// Runs one cycle in which exactly warp `w` presents `e` and nothing else does,
-// and returns whether it issued.
+// Runs the two cycles a single candidate needs — its ELIG rank and its SELECT
+// rank — with exactly warp `w` presenting `e`, and returns whether it issued.
 bool issue_alone(Pair& p, int w, const Entry& e) {
     p.no_heads();
-    p.head(w, e);
+    p.one(w, e);
+    p.prime();
     p.cycle();
     return p.issued();
+}
+
+// ---- the depth-2 bypass harness --------------------------------------------
+// Drives `first` on warp 0 with its ELIG at cycle E and `second` on warp 1 with
+// its ELIG at E + `spacing`, and reports what warp 1's SELECT cycle
+// (E + spacing + 1) did. `spacing` 1 exercises the SELECT-rank correction (the
+// record still forming when the candidate is evaluated) and 2 the ELIG-rank
+// bypass (the record in the ACT rank); 3 and beyond are carried by committed
+// state. The caller pre-drives whatever producer pins the arm needs.
+struct SpacingResult {
+    bool popped;
+    uint32_t diag;
+};
+
+SpacingResult run_spacing(Pair& p, const Entry& first, const Entry& second,
+                          int spacing) {
+    const uint64_t e = p.cyc;
+    p.one(0, first);
+    p.cycle();                       // E: warp 0's ELIG rank
+    bool producer_selected = false;
+    while (p.cyc < e + static_cast<uint64_t>(spacing)) {
+        p.cycle();                   // E+1 is warp 0's SELECT rank
+        if (p.popped() && p.issued_warp() == 0u) producer_selected = true;
+    }
+    p.one(1, second);                // presented from E+spacing on
+    p.cycle();                       // E+spacing: warp 1's ELIG rank
+    if (p.popped() && p.issued_warp() == 0u) producer_selected = true;
+    INFO("the producer must have been selected at E+1");
+    REQUIRE(producer_selected);
+    p.cycle();                       // E+spacing+1: warp 1's SELECT rank
+    SpacingResult r;
+    r.popped = p.popped();
+    r.diag = p.diag(1);
+    return r;
 }
 
 }  // namespace
@@ -225,7 +523,7 @@ bool issue_alone(Pair& p, int w, const Entry& e) {
 TEST_CASE("WarpScheduler: reset leaves nothing issued and no state claimed",
           "[rtl][warp_scheduler]") {
     Pair p;
-    CHECK(p.issued() == false);
+    CHECK(p.popped() == false);
     CHECK(p.d.hd_pop == 0);
     CHECK(p.d.sb_set_en == 0);
     CHECK(p.d.logical_cycle_q == 0);
@@ -243,41 +541,64 @@ TEST_CASE("WarpScheduler: an empty buffer diagnoses BUFFER_EMPTY, not INACTIVE",
     // warps are ACTIVE with nothing to issue.
     Pair p;
     p.no_heads();
+    p.prime();
     p.cycle();
     for (int w = 0; w < kNumWarps; w++) CHECK(p.diag(w) == ISO_BUFFER_EMPTY);
-    CHECK(p.issued() == false);
+    CHECK(p.popped() == false);
     // The logical clock counts every non-frozen cycle whether or not anything
     // issued (§4.3: it is the reserved-SHLD deadline clock, not an issue
     // count).
-    CHECK(p.d.logical_cycle_q == 1u);
+    CHECK(p.d.logical_cycle_q == 2u);
 }
 
 // ===========================================================================
-// One issue per cycle, presented at N+1
+// The three ranks: evaluated at N, selected at N+1, acting at N+2, standing at
+// N+3
 // ===========================================================================
 
-TEST_CASE("WarpScheduler: a single candidate issues, pops at N and presents at N+1",
+TEST_CASE("WarpScheduler: a face is evaluated at N, selected at N+1, acts at N+2 and stands at N+3",
           "[rtl][warp_scheduler]") {
     Pair p;
     p.no_heads();
     Entry e = alu_srcs(7, 3, 4);
     e.pc = 0x2000;
     e.op = 0x123;
-    p.head(2, e);
+    p.one(2, e);
 
-    // During the decision cycle the pop pulses and the scoreboard set face is
-    // presented; the issue face still carries nothing.
+    // N — ELIG. The face is evaluated this cycle and NOTHING is selected from
+    // it: the verdict pair does not exist until this cycle's edge. This is the
+    // negative half of the retiming rule, and the arm that fails if the
+    // eligibility rank were folded back into the selection.
+    p.settle();
+    CHECK(p.d.hd_pop == 0u);
+    CHECK(p.d.sb_set_en == 0);
+    CHECK(p.face_valid() == false);
+    p.advance();
+
+    // N+1 — SELECT. The buffer pop pulses and the diagnostics record the
+    // decision; nothing downstream has moved yet.
     p.settle();
     CHECK(p.d.hd_pop == (1u << 2));
-    CHECK(p.d.sb_set_en == 1);
-    CHECK(p.d.sb_set_warp == 2);
-    CHECK(p.d.sb_set_reg == 7);
-    CHECK(p.issued() == false);
-
+    CHECK(p.d.sb_set_en == 0);
+    CHECK(p.face_valid() == false);
     p.advance();
-    // Now the face stands, with every bundle field carried through.
-    REQUIRE(p.issued());
+    CHECK(p.issued());
     CHECK(p.issued_warp() == 2u);
+    CHECK(p.diag(2) == ISO_ISSUED);
+    CHECK(p.face_valid() == false);
+    CHECK(p.pending(2) == 0u);
+
+    // N+2 — ACT. The scoreboard set face stands and is latched at this
+    // cycle's edge; the issue face is registered at the same edge.
+    p.settle_act();
+    CHECK(p.cap_set_en);
+    CHECK(p.cap_set_warp == 2u);
+    CHECK(p.cap_set_reg == 7u);
+    CHECK(p.pending(2) == (1u << 7));
+
+    // N+3 — the face stands, with every bundle field carried through.
+    REQUIRE(p.face_valid());
+    CHECK(p.face_warp() == 2u);
     CHECK(p.bundle_pc() == 0x2000u);
     CHECK(p.bundle_unit() == static_cast<uint32_t>(Unit::kAlu));
     CHECK(p.bundle_op() == 0x123u);
@@ -286,9 +607,63 @@ TEST_CASE("WarpScheduler: a single candidate issues, pops at N and presents at N
     CHECK(p.bundle_rs1() == 3u);
     CHECK(p.bundle_rs2() == 4u);
     CHECK(p.bundle_mask() == 0xFFFFFFFFu);
-    CHECK(p.diag(2) == ISO_ISSUED);
-    // §8: the set is visible on the committed plane the cycle after issue.
-    CHECK(p.pending(2) == (1u << 7));
+}
+
+TEST_CASE("WarpScheduler: the three ranks are pipelined — one decision per cycle, sustained",
+          "[rtl][warp_scheduler]") {
+    // The split costs latency, not throughput: a new warp is selected on every
+    // cycle while two earlier decisions are still in flight. Eight warps offer
+    // x0 ALU ops (no bitmap reservation, so nothing but the scan decides), and
+    // the machine must decide on every single cycle AND present a face on
+    // every cycle once the pipeline has filled.
+    Pair p;
+    p.no_heads();
+    for (int w = 0; w < kNumWarps; w++) p.head(w, alu(0));
+    p.prime();
+    p.cycle();
+    REQUIRE(p.popped());
+    p.cycle();
+    REQUIRE(p.popped());
+    for (int i = 0; i < 20; i++) {
+        p.cycle();
+        INFO("sustained cycle " << i);
+        CHECK(p.popped());        // a decision every cycle
+        CHECK(p.face_valid());    // and a face every cycle, two behind it
+    }
+}
+
+TEST_CASE("WarpScheduler: ONE warp sustains one issue per cycle out of its two-deep face",
+          "[rtl][warp_scheduler]") {
+    // THE ARM THE TWO-DEEP FACE EXISTS FOR. With a one-deep face the ELIG rank
+    // would describe the entry the SELECT rank pops, so the next cycle would
+    // have to skip that warp and a single warp could issue only every OTHER
+    // cycle — a throughput divergence from §4.3's one-issue-per-cycle stage.
+    // With two entries the ELIG rank evaluates both and the SELECT rank picks
+    // whichever the pop left live, so one warp's straight-line code issues on
+    // twelve consecutive cycles.
+    //
+    // The twelve ops are mutually independent (distinct destinations, both
+    // sources x0) so §8 cannot order them, and consecutive ELIG cycles put
+    // their ALU offset-8 reservations on twelve consecutive absolute cycles,
+    // so the §4.7 bitmap cannot either. Nothing but the ranks is under test.
+    Pair p;
+    p.no_heads();
+    std::vector<Entry> prog;
+    for (uint32_t r = 1; r <= 12; r++) prog.push_back(alu_srcs(r, 0, 0));
+    p.feed(3, prog);
+    p.prime();
+    for (int i = 0; i < 12; i++) {
+        p.cycle();
+        INFO("consecutive same-warp issue " << i);
+        REQUIRE(p.popped());
+        CHECK(p.issued_warp() == 3u);
+        CHECK(p.diag(3) == ISO_ISSUED);
+    }
+    // The buffer really did empty: the thirteenth cycle has nothing to select,
+    // and the warp says so rather than replaying its last entry.
+    p.cycle();
+    CHECK(p.popped() == false);
+    CHECK(p.diag(3) == ISO_BUFFER_EMPTY);
 }
 
 TEST_CASE("WarpScheduler: exactly one warp issues per cycle",
@@ -296,6 +671,7 @@ TEST_CASE("WarpScheduler: exactly one warp issues per cycle",
     Pair p;
     p.no_heads();
     for (int w = 0; w < kNumWarps; w++) p.head(w, alu(0));
+    p.prime();
     p.settle();
     // A single pop bit — the whole cycle's issue budget.
     uint32_t pops = p.d.hd_pop;
@@ -311,6 +687,69 @@ TEST_CASE("WarpScheduler: exactly one warp issues per cycle",
 }
 
 // ===========================================================================
+// The verdict PAIR and its live selection (§4.3)
+// ===========================================================================
+
+TEST_CASE("WarpScheduler: the SELECT rank picks hd1's verdict after a pop and hd0's otherwise",
+          "[rtl][warp_scheduler]") {
+    // The pair is two INDEPENDENT verdicts, not one. Warp 0's hd0 writes x9 and
+    // its hd1 reads x9, so the two entries of one face have DIFFERENT
+    // eligibility at the same ELIG cycle (§8's RAW rule applies to the
+    // successor alone). The first selection must take hd0's verdict — nothing
+    // popped the cycle before — and the second must take hd1's, which is the
+    // blocked one.
+    Pair p;
+    p.no_heads();
+    p.head2(0, alu(9), alu_srcs(0, 9, 0));
+    p.prime();
+    p.cycle();
+    REQUIRE(p.popped());                 // hd0's verdict: eligible
+    CHECK(p.issued_warp() == 0u);
+    CHECK(p.diag(0) == ISO_ISSUED);
+    p.cycle();
+    CHECK(p.popped() == false);          // hd1's verdict: RAW on hd0's rd
+    CHECK(p.diag(0) == ISO_SCOREBOARD);
+}
+
+TEST_CASE("WarpScheduler: the pair is SELECTED, never ORed — a blocked head hides its successor",
+          "[rtl][warp_scheduler]") {
+    // The mirror image, and the arm that catches a SELECT rank that reduced the
+    // pair with an OR instead of a live pick: hd0 is RAW-blocked and hd1 is
+    // perfectly eligible, but hd1 is not the live entry and §4.2's buffer is
+    // in-order, so NOTHING may issue from this warp until hd0 does.
+    Pair p;
+    // Claim x9 with a committed writer on warp 0 first.
+    REQUIRE(issue_alone(p, 0, alu(9)));
+    p.settle_act();
+    REQUIRE(p.pending(0) == (1u << 9));
+
+    p.no_heads();
+    p.head2(0, alu_srcs(0, 9, 0), alu(3));   // hd0 blocked on x9, hd1 free
+    p.prime();
+    for (int i = 0; i < 4; i++) {
+        p.cycle();
+        INFO("blocked-head cycle " << i);
+        CHECK(p.popped() == false);
+        CHECK(p.diag(0) == ISO_SCOREBOARD);
+    }
+    // Once the head's dependency clears, the head goes first and the successor
+    // follows it on the very next cycle.
+    p.d.cmt_valid_q = 1;
+    p.d.cmt_warp_q = 0;
+    p.d.cmt_dest_q = 9;
+    p.cycle();
+    p.d.cmt_valid_q = 0;
+    CHECK(p.pending(0) == 0u);
+    p.cycle();                       // the first ELIG that sees the clear
+    CHECK(p.popped() == false);
+    p.cycle();
+    REQUIRE(p.popped());
+    CHECK(p.bundle_rd() != 3u);      // the face still carries the earlier op
+    p.cycle();
+    REQUIRE(p.popped());             // the successor, one cycle behind it
+}
+
+// ===========================================================================
 // Loose round robin (§4.3)
 // ===========================================================================
 
@@ -321,13 +760,15 @@ TEST_CASE("WarpScheduler: the pointer rotates through all warps, one per cycle",
     // Every warp offers an x0-destination ALU op: no bitmap slot is reserved
     // (§4.7's x0 rule), so nothing but the pointer decides the order.
     for (int w = 0; w < kNumWarps; w++) p.head(w, alu(0));
-    // The pointer starts at 0 and advanced once per cycle since reset; run one
-    // cycle to learn where it stands, then check the next 16 are consecutive.
+    // The pointer starts at 0 and advanced once per cycle since reset; run the
+    // ELIG rank and one selection to learn where it stands, then check the next
+    // 16 are consecutive.
+    p.prime();
     p.cycle();
     const uint32_t first = p.issued_warp();
     for (int i = 1; i <= 16; i++) {
         p.cycle();
-        REQUIRE(p.issued());
+        REQUIRE(p.popped());
         CHECK(p.issued_warp() == ((first + i) % kNumWarps));
     }
 }
@@ -336,28 +777,64 @@ TEST_CASE("WarpScheduler: the pointer advances on idle and issue-consumed cycles
           "[rtl][warp_scheduler]") {
     // §4.3: "the RR pointer always advances ... regardless of which warp (if
     // any) actually issued". Two arms: an idle stretch and an issue-consumed
-    // stretch must both rotate the scan base by the same amount.
+    // stretch must both rotate the scan base by exactly the number of non-frozen
+    // cycles that elapsed — the ELIG rank included, since it is a cycle like
+    // any other.
+    // Each measurement presents all eight warps (so the winner IS the pointer),
+    // takes one selection, and then lets the other seven ISSUE — the only legal
+    // way a head face may go empty, since §4.2's buffer drains by popping and
+    // never by vanishing. That matters more under three ranks than it did under
+    // two: a warp evaluated as eligible is selected on the NEXT cycle, so a
+    // face withdrawn in between would be stimulus no front end could produce.
     Pair p;
     p.no_heads();
-    for (int w = 0; w < kNumWarps; w++) p.head(w, alu(0));
+    auto present_all = [&p]() {
+        for (int w = 0; w < kNumWarps; w++) p.one(w, alu(0));
+        p.prime();
+    };
+    auto drain_rest = [&p]() {
+        for (int i = 0; i < kNumWarps - 1; i++) {
+            p.cycle();
+            REQUIRE(p.popped());
+        }
+    };
+
+    present_all();
     p.cycle();
+    REQUIRE(p.popped());
     const uint32_t base = p.issued_warp();
+    const uint64_t s = p.cyc - 1;    // the cycle that selected `base`
+    drain_rest();
 
-    // Three IDLE cycles.
-    p.no_heads();
+    // Three IDLE cycles, then a fresh measurement: the winner must have rotated
+    // by exactly the number of non-frozen cycles that elapsed, ELIG ranks and
+    // idle cycles counting alike.
     p.cycles(3);
-    for (int w = 0; w < kNumWarps; w++) p.head(w, alu(0));
+    present_all();
     p.cycle();
-    CHECK(p.issued_warp() == ((base + 4) % kNumWarps));
+    REQUIRE(p.popped());
+    const uint64_t t = p.cyc - 1;
+    CHECK(p.issued_warp() ==
+          static_cast<uint32_t>((base + (t - s)) % kNumWarps));
+    drain_rest();
 
-    // Three ISSUE-CONSUMED cycles (TMEMBASE: no dispatch output, but it takes
-    // the slot and rotates the pointer).
-    p.no_heads();
-    p.head(0, tmembase(1));
-    p.cycles(3);
-    for (int w = 0; w < kNumWarps; w++) p.head(w, alu(0));
+    // Three ISSUE-CONSUMED cycles (TMEMBASE: no dispatch output, but each takes
+    // the cycle's issue slot and rotates the pointer), then the same
+    // measurement against the same base.
+    p.feed(0, {tmembase(1), tmembase(2), tmembase(3)});
+    p.prime();
+    for (int i = 0; i < 3; i++) {
+        p.cycle();
+        INFO("issue-consumed cycle " << i);
+        REQUIRE(p.popped());
+        CHECK(p.issued() == false);     // consumed: no dispatch face
+    }
+    present_all();
     p.cycle();
-    CHECK(p.issued_warp() == ((base + 8) % kNumWarps));
+    REQUIRE(p.popped());
+    const uint64_t u = p.cyc - 1;
+    CHECK(p.issued_warp() ==
+          static_cast<uint32_t>((base + (u - s)) % kNumWarps));
 }
 
 TEST_CASE("WarpScheduler: the scan takes the first eligible warp, not the pointer's",
@@ -365,11 +842,12 @@ TEST_CASE("WarpScheduler: the scan takes the first eligible warp, not the pointe
     // The "loose" half of loose round robin: only warp 5 is ready, so it
     // issues on every cycle no matter where the pointer stands.
     Pair p;
+    p.no_heads();
+    p.head(5, alu(0));
+    p.prime();
     for (int i = 0; i < kNumWarps + 3; i++) {
-        p.no_heads();
-        p.head(5, alu(0));
         p.cycle();
-        REQUIRE(p.issued());
+        REQUIRE(p.popped());
         CHECK(p.issued_warp() == 5u);
     }
 }
@@ -386,81 +864,99 @@ TEST_CASE("WarpScheduler: an x0 destination reserves no writeback slot and sets 
     Entry e = alu(0);
     e.has_rd = true;  // has_rd with rd == x0 — the case the rule is about
     REQUIRE(issue_alone(p, 1, e));
-    CHECK(p.d.sb_set_en == 0);
+    p.settle_act();
+    CHECK(p.cap_set_en == false);
     CHECK(p.pending(1) == 0u);
 }
 
-TEST_CASE("WarpScheduler: MULTIPLY at 13 and ALU at 6 collide on one slot",
+TEST_CASE("WarpScheduler: MULTIPLY at 15 and ALU at 8 collide on one slot",
           "[rtl][warp_scheduler]") {
-    // §4.7's offsets: a MULTIPLY issued at cycle M claims absolute writeback
-    // cycle M+13; an ALU issued at cycle A claims A+6. They name the same
-    // cycle when A = M+7, and the bitmap must refuse the second.
+    // §4.7's offsets: a MULTIPLY evaluated at ELIG cycle M claims absolute
+    // writeback cycle M+15; an ALU evaluated at A claims A+8. They name the
+    // same cycle when A = M+7, and the bitmap must refuse the second. Seven
+    // cycles apart is far enough that the COMMITTED bitmap bit carries it — the
+    // adjacent case, which the in-flight bypass owns instead, is the
+    // MULTIPLY-then-SHLD pair below.
     Pair p;
     p.no_heads();
-    p.head(0, unit_op(Unit::kMultiply, 5));
-    p.cycle();
-    REQUIRE(p.issued());
+    const uint64_t m = p.cyc;
+    p.one(0, unit_op(Unit::kMultiply, 5));
+    p.prime();                                  // M: the multiply's ELIG
+    p.cycle();                                  // M+1: selected
+    REQUIRE(p.popped());
+    p.cycle();                                  // M+2: its ACT rank
+    p.settle();
+    REQUIRE(p.face_valid());                    // M+3: its face stands
     CHECK(p.bundle_unit() == static_cast<uint32_t>(Unit::kMultiply));
+    p.advance();
 
-    // Six idle cycles, so the ALU decision lands 7 cycles after the multiply's.
-    p.no_heads();
-    p.cycles(6);
-
-    p.head(1, alu(9));
-    p.cycle();
-    CHECK(p.issued() == false);
+    p.run_until(m + (kOffMul - kOffAlu));       // idle to the ALU's ELIG cycle
+    p.one(1, alu(9));
+    p.cycle();                                  // M+7: the ALU's ELIG
+    p.cycle();                                  // M+8: refused
+    CHECK(p.popped() == false);
     CHECK(p.diag(1) == ISO_UNIT_BUSY_ALU);
 
     // One cycle later the ALU aims at the next slot, which is free.
     p.cycle();
-    REQUIRE(p.issued());
+    REQUIRE(p.popped());
     CHECK(p.issued_warp() == 1u);
 }
 
-TEST_CASE("WarpScheduler: SFU at 26 collides with a later ALU on one slot",
+TEST_CASE("WarpScheduler: SFU at 28 collides with a later ALU on one slot",
           "[rtl][warp_scheduler]") {
-    // SFU offset 26 vs ALU offset 6: the ALU issued 20 cycles later collides.
+    // SFU offset 28 vs ALU offset 8: the ALU evaluated 20 cycles later collides.
     Pair p;
     p.no_heads();
-    p.head(0, unit_op(Unit::kSfu, 4));
+    const uint64_t s = p.cyc;
+    p.one(0, unit_op(Unit::kSfu, 4));
+    p.prime();
     p.cycle();
-    REQUIRE(p.issued());
+    REQUIRE(p.popped());
 
     p.no_heads();
-    p.cycles(19);
-    p.head(1, alu(9));
+    p.run_until(s + (kOffSfu - kOffAlu));
+    p.one(1, alu(9));
     p.cycle();
-    CHECK(p.issued() == false);
+    p.cycle();
+    CHECK(p.popped() == false);
     CHECK(p.diag(1) == ISO_UNIT_BUSY_ALU);
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped());
 }
 
-TEST_CASE("WarpScheduler: DIVIDE at 277 collides with a later ALU on one slot",
+TEST_CASE("WarpScheduler: DIVIDE at 279 collides with a later ALU on one slot",
           "[rtl][warp_scheduler]") {
-    // The divide reserves its WORST-CASE slot at issue + 277 (§4.6/§4.7), so
-    // an ALU issued 271 cycles later aims at the same absolute cycle. This is
-    // the longest-range entry in the bitmap and the reason it is 278 slots
+    // The divide reserves its WORST-CASE slot at ELIG + 279 (§4.6/§4.7), so an
+    // ALU evaluated 271 cycles later aims at the same absolute cycle. This is
+    // the longest-range entry in the bitmap and the reason it is 280 slots
     // long.
     Pair p;
     p.no_heads();
-    p.head(0, unit_op(Unit::kDivide, 3));
+    const uint64_t v = p.cyc;
+    p.one(0, unit_op(Unit::kDivide, 3));
+    p.prime();
     p.cycle();
-    REQUIRE(p.issued());
-    CHECK(p.bundle_unit() == static_cast<uint32_t>(Unit::kDivide));
+    REQUIRE(p.popped());
 
     // The divide unit reports busy for the whole run so no second divide can
     // be attempted; the ALU is a different unit and is unaffected by it.
     p.d.dv_busy_q = 1;
     p.no_heads();
-    p.cycles(270);
-
-    p.head(1, alu(9));
     p.cycle();
-    CHECK(p.issued() == false);
+    p.settle();
+    REQUIRE(p.face_valid());
+    CHECK(p.bundle_unit() == static_cast<uint32_t>(Unit::kDivide));
+    p.advance();
+
+    p.run_until(v + (kOffDiv - kOffAlu));
+    p.one(1, alu(9));
+    p.cycle();
+    p.cycle();
+    CHECK(p.popped() == false);
     CHECK(p.diag(1) == ISO_UNIT_BUSY_ALU);
     p.cycle();
-    REQUIRE(p.issued());
+    REQUIRE(p.popped());
     CHECK(p.issued_warp() == 1u);
 }
 
@@ -471,20 +967,24 @@ TEST_CASE("WarpScheduler: DIVIDE at 277 collides with a later ALU on one slot",
 TEST_CASE("WarpScheduler: MULTIPLY issues space by 8 cycles",
           "[rtl][warp_scheduler]") {
     // §4.3: the multiply's lane front end holds one op while the warp drains
-    // through ceil(32/4) = 8 groups, so consecutive issues space by 8.
+    // through ceil(32/4) = 8 groups, so consecutive issues space by 8. The
+    // countdown itself is armed at the ACT rank with 8 - 2 and the two cycles
+    // it does not cover are the depth-2 bypass's; the observable spacing is the
+    // spec's 8 either way.
     Pair p;
     p.no_heads();
     p.head(0, unit_op(Unit::kMultiply, 0));
+    p.prime();
     p.cycle();
-    REQUIRE(p.issued());
-    for (int i = 1; i < 8; i++) {
+    REQUIRE(p.popped());
+    for (int i = 1; i < kSpacingMul; i++) {
         p.cycle();
         INFO("cycle after the first multiply: " << i);
-        CHECK(p.issued() == false);
+        CHECK(p.popped() == false);
         CHECK(p.diag(0) == ISO_UNIT_BUSY_MULTIPLY);
     }
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped());
 }
 
 TEST_CASE("WarpScheduler: SFU issues space by its 24-cycle occupancy",
@@ -492,16 +992,17 @@ TEST_CASE("WarpScheduler: SFU issues space by its 24-cycle occupancy",
     Pair p;
     p.no_heads();
     p.head(0, unit_op(Unit::kSfu, 0));
+    p.prime();
     p.cycle();
-    REQUIRE(p.issued());
-    for (int i = 1; i < 24; i++) {
+    REQUIRE(p.popped());
+    for (int i = 1; i < kSpacingSfu; i++) {
         p.cycle();
         INFO("cycle after the first SFU op: " << i);
-        CHECK(p.issued() == false);
+        CHECK(p.popped() == false);
         CHECK(p.diag(0) == ISO_UNIT_BUSY_SFU);
     }
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped());
 }
 
 TEST_CASE("WarpScheduler: the ALU has no input-side structural gate",
@@ -512,10 +1013,11 @@ TEST_CASE("WarpScheduler: the ALU has no input-side structural gate",
     Pair p;
     p.no_heads();
     p.head(0, alu(0));
+    p.prime();
     for (int i = 0; i < 12; i++) {
         p.cycle();
         INFO("back-to-back ALU cycle " << i);
-        CHECK(p.issued());
+        CHECK(p.popped());
     }
 }
 
@@ -525,52 +1027,577 @@ TEST_CASE("WarpScheduler: the LDST addr-gen cadence is 4 and is shared by both p
     // shared-memory op is spaced against a global one by the same countdown.
     Pair p;
     p.no_heads();
-    p.head(0, gstore());
+    p.one(0, gstore());
+    p.prime();
+    // Now offer a SHARED store from another warp, evaluated from the cycle the
+    // global one is selected: it must wait out the same countdown.
+    p.one(1, shst());
     p.cycle();
-    REQUIRE(p.issued());
-    // Now offer a SHARED store from another warp: it must wait out the same
-    // countdown.
-    p.no_heads();
-    p.head(1, shst());
-    for (int i = 1; i < 4; i++) {
+    REQUIRE(p.popped());
+    CHECK(p.issued_warp() == 0u);
+    for (int i = 1; i < kSpacingLdst; i++) {
         p.cycle();
         INFO("cycle after the global store: " << i);
-        CHECK(p.issued() == false);
+        CHECK(p.popped() == false);
         CHECK(p.diag(1) == ISO_UNIT_BUSY_LDST);
     }
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped());
+    CHECK(p.issued_warp() == 1u);
 }
 
 TEST_CASE("WarpScheduler: DIVIDE is gated by the travel window, then by busy",
           "[rtl][warp_scheduler]") {
-    // §4.3/D6: the gate is `countdown OR busy_q`, with the countdown pinned at
-    // exactly 3 — the three registered edges scheduler->opcol->unit during
-    // which the unit's busy bit is not yet observable. With busy_q held low
-    // (an unrealistic unit, but the point is to isolate the countdown) the
-    // second divide is refused for exactly 3 cycles.
+    // §4.3: the gate is `countdown OR busy_q`, with the countdown pinned at
+    // exactly the elig->accept travel window — the registered edges
+    // elig -> select -> act -> operand collect -> unit, during which the unit's
+    // busy bit is not yet observable. An evaluation at N reaches the unit's
+    // face at N+4 and its busy bit is observable from N+5, so the window covers
+    // N+1..N+4 and hands off at N+5. With busy_q held low (an unrealistic unit,
+    // but the point is to isolate the countdown) the second divide is therefore
+    // refused on exactly 4 evaluations, the first two of them by the depth-2
+    // bypass rather than by the countdown the ACT rank has not armed yet.
     Pair p;
     p.no_heads();
     p.head(0, unit_op(Unit::kDivide, 0));
+    p.prime();
     p.cycle();
-    REQUIRE(p.issued());
-    for (int i = 1; i < 3; i++) {
+    REQUIRE(p.popped());
+    for (int i = 1; i < kDivTravelWindow; i++) {
         p.cycle();
         INFO("travel-window cycle " << i);
-        CHECK(p.issued() == false);
+        CHECK(p.popped() == false);
         CHECK(p.diag(0) == ISO_UNIT_BUSY_DIVIDE);
     }
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped());
 
     // With busy_q asserted the gate holds indefinitely past the window.
     p.d.dv_busy_q = 1;
     p.cycles(6);
-    CHECK(p.issued() == false);
+    CHECK(p.popped() == false);
     CHECK(p.diag(0) == ISO_UNIT_BUSY_DIVIDE);
+
+    // ... and its FALL is honored one cycle late, by construction: the first
+    // cycle the freed busy bit is visible is an ELIG cycle, so the issue it
+    // permits lands on the SELECT cycle after it. Conservative — never an
+    // issue that should have been refused.
     p.d.dv_busy_q = 0;
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped() == false);
+    CHECK(p.diag(0) == ISO_UNIT_BUSY_DIVIDE);
+    p.cycle();
+    CHECK(p.popped());
+}
+
+// ===========================================================================
+// The depth-2 bypass, term by term, at both depths and with negative controls
+// ===========================================================================
+
+TEST_CASE("WarpScheduler: a unit countdown blocks at both bypass depths, and only its own unit",
+          "[rtl][warp_scheduler]") {
+    // Each unit's countdown is armed at the ACT rank two cycles after the
+    // evaluation it belongs to, so the two intervening evaluations are the
+    // bypass's: spacing 1 is the SELECT-rank correction against the record
+    // still forming, spacing 2 the ELIG-rank bypass against the record in the
+    // ACT rank. Every op here has an x0 destination, so no bitmap slot is
+    // reserved anywhere and the countdown is the only term in play.
+    struct Arm {
+        Unit unit;
+        uint32_t code;
+    };
+    const Arm arms[4] = {
+        {Unit::kMultiply, ISO_UNIT_BUSY_MULTIPLY},
+        {Unit::kSfu, ISO_UNIT_BUSY_SFU},
+        {Unit::kLdst, ISO_UNIT_BUSY_LDST},
+        {Unit::kDivide, ISO_UNIT_BUSY_DIVIDE},
+    };
+    for (int a = 0; a < 4; a++) {
+        for (int spacing = 1; spacing <= 2; spacing++) {
+            INFO("unit " << static_cast<int>(arms[a].unit)
+                         << " spacing " << spacing);
+            Pair p;
+            p.no_heads();
+            const Entry op = arms[a].unit == Unit::kLdst
+                                 ? gstore()
+                                 : unit_op(arms[a].unit, 0);
+            const SpacingResult r = run_spacing(p, op, op, spacing);
+            CHECK(r.popped == false);
+            CHECK(r.diag == arms[a].code);
+        }
+    }
+
+    // THE NEGATIVE CONTROL. The same spacings with the SECOND op on a different
+    // unit: every countdown is per unit (§4.3 arms `unit_busy_[]` for the unit
+    // the op went to), so an SFU op one cycle behind a MULTIPLY — and a
+    // MULTIPLY one cycle behind an LDST, a DIVIDE and an SFU — must issue on
+    // schedule. A bypass that ORed the records into a single "something is in
+    // flight" term would pass every arm above and fail every one of these.
+    const Unit second[4] = {Unit::kSfu, Unit::kMultiply, Unit::kMultiply,
+                            Unit::kMultiply};
+    const Unit firsts[4] = {Unit::kMultiply, Unit::kSfu, Unit::kLdst,
+                            Unit::kDivide};
+    for (int a = 0; a < 4; a++) {
+        for (int spacing = 1; spacing <= 2; spacing++) {
+            INFO("negative control: " << static_cast<int>(firsts[a]) << " then "
+                                      << static_cast<int>(second[a])
+                                      << " spacing " << spacing);
+            Pair p;
+            p.no_heads();
+            const Entry first = firsts[a] == Unit::kLdst
+                                    ? gstore()
+                                    : unit_op(firsts[a], 0);
+            const SpacingResult r =
+                run_spacing(p, first, unit_op(second[a], 0), spacing);
+            CHECK(r.popped);
+            CHECK(r.diag == ISO_ISSUED);
+        }
+    }
+}
+
+TEST_CASE("WarpScheduler: the tensor-FIFO gate counts both in-flight records",
+          "[rtl][warp_scheduler]") {
+    // §4.3's occupancy gate is `committed depth + in transit + 1 > cap`, and at
+    // spacings 1 and 2 the in-transit term is a record that has not reached the
+    // running counter yet. With the FIFO one slot from full (127 of 128) the
+    // first TMMA takes the last slot and the second must be refused at BOTH
+    // depths.
+    for (int spacing = 1; spacing <= 2; spacing++) {
+        INFO("tensor gate at spacing " << spacing);
+        Pair p;
+        p.no_heads();
+        p.d.ten_size_q = kTensorFifoDepth - 1;
+        const SpacingResult r = run_spacing(p, tmma(0), tmma(0), spacing);
+        CHECK(r.popped == false);
+        CHECK(r.diag == ISO_UNIT_BUSY_TENSOR);
+    }
+    // NEGATIVE CONTROL: two slots free, so the second op fits and must issue on
+    // schedule at either spacing. This is what proves the bypass adds exactly
+    // ONE per in-flight record rather than refusing on sight.
+    for (int spacing = 1; spacing <= 2; spacing++) {
+        INFO("tensor gate negative control at spacing " << spacing);
+        Pair p;
+        p.no_heads();
+        p.d.ten_size_q = kTensorFifoDepth - 2;
+        const SpacingResult r = run_spacing(p, tmma(0), tmma(0), spacing);
+        CHECK(r.popped);
+        CHECK(r.diag == ISO_ISSUED);
+    }
+}
+
+TEST_CASE("WarpScheduler: the copy-FIFO gate counts both in-flight records",
+          "[rtl][warp_scheduler]") {
+    for (int spacing = 1; spacing <= 2; spacing++) {
+        INFO("copy gate at spacing " << spacing);
+        Pair p;
+        p.no_heads();
+        p.d.cp_size_q = kCopyFifoDepth - 1;
+        const SpacingResult r = run_spacing(p, cpasync(), cpasync(), spacing);
+        CHECK(r.popped == false);
+        CHECK(r.diag == ISO_UNIT_BUSY_COPY);
+    }
+    for (int spacing = 1; spacing <= 2; spacing++) {
+        INFO("copy gate negative control at spacing " << spacing);
+        Pair p;
+        p.no_heads();
+        p.d.cp_size_q = kCopyFifoDepth - 2;
+        const SpacingResult r = run_spacing(p, cpasync(), cpasync(), spacing);
+        CHECK(r.popped);
+        CHECK(r.diag == ISO_ISSUED);
+    }
+}
+
+TEST_CASE("WarpScheduler: the global addr-gen FIFO gate counts the in-transit op",
+          "[rtl][warp_scheduler]") {
+    // §4.3's LDST FIFO gate: future occupancy is the FIFO's committed depth
+    // plus the ops issued but not yet pushed, and an issue that would overflow
+    // is refused. The bypass of that in-transit term at spacings 1 and 2 is NOT
+    // independently observable — the addr-gen countdown refuses every
+    // LDST-unit candidate at those spacings regardless, with the same
+    // diagnostic — so this arm sits at spacing 4, the first evaluation the
+    // countdown permits, where the in-transit term is the only thing that can
+    // refuse. (The joint pair is covered by the countdown arms above, and the
+    // overlap is in the conservative direction, so nothing is lost.)
+    {
+        Pair p;
+        p.no_heads();
+        p.d.st_fifo_count_q = kLdstFifoEntries - 1;   // one slot left
+        const SpacingResult r = run_spacing(p, gstore(), gstore(), kSpacingLdst);
+        CHECK(r.popped == false);
+        CHECK(r.diag == ISO_UNIT_BUSY_LDST);
+    }
+    {
+        // NEGATIVE CONTROL: one more slot free and the second op fits.
+        Pair p;
+        p.no_heads();
+        p.d.st_fifo_count_q = kLdstFifoEntries - 2;
+        const SpacingResult r = run_spacing(p, gstore(), gstore(), kSpacingLdst);
+        CHECK(r.popped);
+        CHECK(r.diag == ISO_ISSUED);
+    }
+}
+
+TEST_CASE("WarpScheduler: the scratchpad gate bounds the shared ops the unit has not finished",
+          "[rtl][warp_scheduler]") {
+    // The scratchpad path's occupancy is accounted against the unit's
+    // COMPLETION total, not a push total (§4.3's SHLD paragraph names exactly
+    // that pair: a monotonic count of every SHLD/SHST issued against the unit's
+    // registered monotonic completion count). A completion happens strictly
+    // AFTER the FIFO pop, so the ops the scheduler has issued and the unit has
+    // not completed already cover everything sitting in the FIFO — which is
+    // why the committed `sm_fifo_size_q` is not summed on top of it, and why
+    // the cap is exactly the number of unfinished shared ops.
+    Pair p;
+    p.no_heads();
+    p.d.sm_fifo_size_q = 0;
+    p.d.sm_completions_q = 0;
+    p.feed(0, {shst(), shst(), shst(), shst(), shst(), shst()});
+    p.prime();
+    int issues = 0;
+    for (int c = 0; c < 8 * kSpacingLdst; c++) {
+        p.cycle();
+        if (p.popped()) issues++;
+    }
+    CHECK(issues == kSmemFifoDepth);
+    CHECK(p.diag(0) == ISO_UNIT_BUSY_LDST);
+
+    // One completion frees exactly one slot: the fifth op issues and the sixth
+    // does not. The release is honored one ELIG rank late, like every other
+    // producer-driven release, so the arm allows the cadence to carry it.
+    p.d.sm_completions_q = 1;
+    issues = 0;
+    for (int c = 0; c < 4 * kSpacingLdst; c++) {
+        p.cycle();
+        if (p.popped()) issues++;
+    }
+    CHECK(issues == 1);
+    CHECK(p.diag(0) == ISO_UNIT_BUSY_LDST);
+}
+
+TEST_CASE("WarpScheduler: an in-flight MULTIPLY refuses a SHLD one cycle behind it",
+          "[rtl][warp_scheduler]") {
+    // THE ONE COLLIDING PAIR AT THE SHIPPED OFFSET SET. MULTIPLY 15 against
+    // SHLD 14: a shared load evaluated ONE cycle after a multiply names the
+    // same absolute writeback cycle (M+15 = (M+1)+14), and no pair of §4.7
+    // offsets differs by two at all — so the +1 depth is the whole of the
+    // bitmap's bypass obligation and the +2 depth must never refuse.
+    {
+        Pair p;
+        p.no_heads();
+        const SpacingResult r =
+            run_spacing(p, unit_op(Unit::kMultiply, 5), shld(8), 1);
+        CHECK(r.popped == false);
+        CHECK(r.diag == ISO_UNIT_BUSY_LDST);
+    }
+    {
+        // NEGATIVE CONTROL at spacing 2: (M+2)+14 = M+16, which the multiply
+        // does not own. The ELIG-rank depth must compare against `offset + 2`;
+        // one written with the SELECT rank's `offset + 1` form would see
+        // 15 == 15 and refuse here.
+        Pair p;
+        p.no_heads();
+        const SpacingResult r =
+            run_spacing(p, unit_op(Unit::kMultiply, 5), shld(8), 2);
+        CHECK(r.popped);
+        CHECK(r.diag == ISO_ISSUED);
+    }
+    {
+        // NEGATIVE CONTROL on the other side: an ALU op at spacing 1 aims at
+        // (M+1)+8 = M+9, nowhere near the multiply's M+15.
+        Pair p;
+        p.no_heads();
+        const SpacingResult r =
+            run_spacing(p, unit_op(Unit::kMultiply, 5), alu(9), 1);
+        CHECK(r.popped);
+        CHECK(r.diag == ISO_ISSUED);
+    }
+}
+
+TEST_CASE("WarpScheduler: the in-flight decision is visible to the very next scan (RAW/WAW)",
+          "[rtl][warp_scheduler]") {
+    // THE BYPASS, on the gate that needs it most, at every depth. A writer
+    // evaluated at E is selected at E+1 and does not reach `pending_q` until
+    // E+2's edge, so the evaluations at E (its own face's hd1), E+1 and E+2
+    // must all see it from an in-flight record instead. Without those terms a
+    // dependent instruction one cycle behind its producer would issue straight
+    // past the scoreboard, which is the one hazard §8 exists to prevent. The
+    // successor here is the very next instruction of the SAME warp — the
+    // tightest producer/consumer spacing the machine can present, and the only
+    // one the SELECT-rank correction has to carry (a record can only conflict
+    // with a candidate of its own warp).
+    SECTION("RAW on rs1, at all three depths") {
+        Pair p;
+        p.no_heads();
+        p.head2(0, alu(9), alu_srcs(0, 9, 0));
+        p.prime();
+        p.cycle();
+        REQUIRE(p.popped());                 // the writer
+        CHECK(p.pending(0) == 0u);           // not committed yet, by construction
+        for (int i = 0; i < 3; i++) {
+            p.cycle();
+            INFO("blocked evaluation " << i);
+            CHECK(p.popped() == false);
+            CHECK(p.diag(0) == ISO_SCOREBOARD);
+        }
+        CHECK(p.pending(0) == (1u << 9));    // committed by now, and still held
+    }
+    SECTION("RAW on rs2") {
+        Pair p;
+        p.no_heads();
+        p.head2(0, alu(9), alu_srcs(0, 0, 9));
+        p.prime();
+        p.cycle();
+        REQUIRE(p.popped());
+        p.cycle();
+        CHECK(p.popped() == false);
+        CHECK(p.diag(0) == ISO_SCOREBOARD);
+    }
+    SECTION("WAW on rd") {
+        Pair p;
+        p.no_heads();
+        p.head2(0, alu(9), alu(9));          // a second writer of x9
+        p.prime();
+        p.cycle();
+        REQUIRE(p.popped());
+        p.cycle();
+        CHECK(p.popped() == false);
+        CHECK(p.diag(0) == ISO_SCOREBOARD);
+    }
+    SECTION("a different register is unaffected") {
+        Pair p;
+        p.no_heads();
+        p.head2(0, alu(9), alu_srcs(10, 8, 7));   // touches neither x9 nor x0
+        p.prime();
+        p.cycle();
+        REQUIRE(p.popped());
+        p.cycle();
+        CHECK(p.popped());
+        CHECK(p.diag(0) == ISO_ISSUED);
+    }
+    SECTION("a different warp is unaffected") {
+        // The bypass is per (warp, register), exactly as the plane it stands
+        // in for: warp 1's x9 is not warp 0's.
+        Pair p;
+        p.no_heads();
+        const SpacingResult r = run_spacing(p, alu(9), alu_srcs(0, 9, 9), 1);
+        CHECK(r.popped);
+        CHECK(r.diag == ISO_ISSUED);
+    }
+    SECTION("a suppressed set is not bypassed either") {
+        // §8's fully-inactive-global-load suppression decides at the same
+        // rank the bypass reads, so a set that will not fire must not block
+        // the next scan. The load claims x11 but its mask is empty.
+        Pair p;
+        p.no_heads();
+        p.mask[0] = 0;
+        p.head2(0, gload(11), alu_srcs(0, 11, 0));
+        p.prime();
+        p.cycle();
+        REQUIRE(p.popped());
+        p.mask[0] = 0xFFFFFFFFu;
+        p.cycle();
+        CHECK(p.popped());
+        CHECK(p.diag(0) == ISO_ISSUED);
+    }
+}
+
+TEST_CASE("WarpScheduler: an in-flight counter increment holds the next cycle's wait",
+          "[rtl][warp_scheduler]") {
+    // The same bypass on the two counter-driven gates, at every depth. A TMEM
+    // writer evaluated at E increments the outstanding-tensor counter at E+2,
+    // so the evaluations at E, E+1 and E+2 read a counter that does not yet
+    // include it — and §2.5 says the warp waits for every op IT issued.
+    SECTION("TWAIT against an in-flight tensor writer, intra-face") {
+        Pair p;
+        p.no_heads();
+        p.head2(0, tmma(0), twait(0));       // full drain, one entry behind
+        p.prime();
+        p.cycle();
+        REQUIRE(p.popped());
+        CHECK(p.tensor_cnt(0) == 0);         // not committed yet, by construction
+        for (int i = 0; i < 3; i++) {
+            p.cycle();
+            INFO("held evaluation " << i);
+            CHECK(p.popped() == false);
+        }
+        // The DIAGNOSTIC for the intra-face depth is checked separately (see
+        // "an intra-face hold names its own gate"), because the code the DUT
+        // reports there differs from the one §4.3's gate order requires.
+        // ... and it releases once the orchestrator retires that op — one
+        // cycle late, because the decrement frees an ELIG rank rather than a
+        // selection.
+        p.d.tcomp_valid = 1;
+        p.d.tcomp_warp = 0;
+        p.cycle();
+        p.d.tcomp_valid = 0;
+        CHECK(p.tensor_cnt(0) == 0);
+        p.cycle();
+        CHECK(p.popped() == false);
+        p.cycle();
+        CHECK(p.popped());
+        CHECK(p.diag(0) == ISO_ISSUED);
+    }
+    SECTION("TWAIT at bypass spacing 2") {
+        Pair p;
+        p.no_heads();
+        const uint64_t e = p.cyc;
+        p.one(0, tmma(0));
+        p.prime();                    // E
+        p.cycle();                    // E+1: the writer is selected
+        REQUIRE(p.popped());
+        p.one(0, twait(0));           // presented from E+2 on
+        p.cycle();                    // E+2: the TWAIT's ELIG — record A is the
+                                      //      writer, still in the ACT rank
+        p.cycle();                    // E+3: refused
+        CHECK(p.cyc == e + 4);
+        CHECK(p.popped() == false);
+        CHECK(p.diag(0) == ISO_AT_TWAIT);
+    }
+    SECTION("the threshold counts the in-flight op exactly once") {
+        // NEGATIVE CONTROL. With one writer in flight and no committed ones, a
+        // `TWAIT 1` is satisfied (counter 1 is not > 1) and must issue. A
+        // bypass that added the record twice, or that refused whenever any
+        // writer was in flight, fails here and passes every arm above.
+        Pair p;
+        p.no_heads();
+        p.head2(0, tmma(0), twait(1));
+        p.prime();
+        p.cycle();
+        REQUIRE(p.popped());
+        p.cycle();
+        CHECK(p.popped());
+        CHECK(p.diag(0) == ISO_ISSUED);
+        CHECK(p.issued() == false);   // TWAIT is issue-consumed
+    }
+    SECTION("CPWAIT against an in-flight CPASYNC") {
+        Pair p;
+        p.no_heads();
+        p.head2(0, cpasync(), cpwait(0));
+        p.prime();
+        p.cycle();
+        REQUIRE(p.popped());
+        CHECK(p.copy_cnt(0) == 0);
+        for (int i = 0; i < 3; i++) {
+            p.cycle();
+            INFO("held evaluation " << i);
+            CHECK(p.popped() == false);
+        }
+    }
+    SECTION("CPWAIT at bypass spacing 2") {
+        Pair p;
+        p.no_heads();
+        p.one(0, cpasync());
+        p.prime();
+        p.cycle();
+        REQUIRE(p.popped());
+        p.one(0, cpwait(0));
+        p.cycle();
+        p.cycle();
+        CHECK(p.popped() == false);
+        CHECK(p.diag(0) == ISO_AT_CPWAIT);
+    }
+    SECTION("CPWAIT's threshold counts the in-flight op exactly once") {
+        Pair p;
+        p.no_heads();
+        p.head2(0, cpasync(), cpwait(1));
+        p.prime();
+        p.cycle();
+        REQUIRE(p.popped());
+        p.cycle();
+        CHECK(p.popped());
+        CHECK(p.diag(0) == ISO_ISSUED);
+    }
+    SECTION("a wait for another warp's counter is unaffected") {
+        Pair p;
+        p.no_heads();
+        const SpacingResult r = run_spacing(p, tmma(0), twait(0), 1);
+        CHECK(r.popped);
+        CHECK(r.diag == ISO_ISSUED);
+    }
+}
+
+TEST_CASE("WarpScheduler: an intra-face hold names its own gate in the diagnostics",
+          "[rtl][warp_scheduler]") {
+    // §4.3's gate order is `... scoreboard RAW/WAW -> TWAIT hold -> CPWAIT hold
+    // -> the per-unit structural gate ...` and `issue_pkg::issue_outcome_e`
+    // names one code per gate class — ISO_SCOREBOARD meaning specifically "its
+    // candidate has a RAW/WAW conflict". A TWAIT held by its own
+    // outstanding-tensor counter is therefore AT_TWAIT and a CPWAIT held by the
+    // copy counter is AT_CPWAIT, whichever bypass depth carried the hold: the
+    // depth is an implementation of the gate, not a gate of its own.
+    //
+    // The same hold one cycle further out (the "at bypass spacing 2" sections
+    // above) reports the right code, so only the intra-face depth — the
+    // SELECT-rank correction applied to a face's hd1 after its hd0 popped — is
+    // at issue. The plane is observability only, but it is compared directly
+    // against the sim's `current_diagnostics()` at L2 replay and L3 lockstep,
+    // where a misattribution reads as a divergence.
+    SECTION("a TWAIT held behind its own warp's tensor writer") {
+        Pair p;
+        p.no_heads();
+        p.head2(0, tmma(0), twait(0));
+        p.prime();
+        p.cycle();
+        REQUIRE(p.popped());
+        p.cycle();
+        REQUIRE(p.popped() == false);
+        CHECK(p.diag(0) == ISO_AT_TWAIT);
+    }
+    SECTION("a CPWAIT held behind its own warp's CPASYNC") {
+        Pair p;
+        p.no_heads();
+        p.head2(0, cpasync(), cpwait(0));
+        p.prime();
+        p.cycle();
+        REQUIRE(p.popped());
+        p.cycle();
+        REQUIRE(p.popped() == false);
+        CHECK(p.diag(0) == ISO_AT_CPWAIT);
+    }
+}
+
+TEST_CASE("WarpScheduler: the per-warp LSU budget counts the in-flight op",
+          "[rtl][warp_scheduler]") {
+    // §4.3/§5.2.1's per-warp gate at the bypass depths. Note what this arm can
+    // and cannot isolate: any candidate one or two cycles behind a global op is
+    // ALSO refused by the shared addr-gen countdown, so the two terms are bound
+    // jointly here and the budget's own isolation lives in the spacing-4 arm
+    // below ("the per-warp gather budget refuses a warp's fifth global op").
+    // The joint arm is still worth its cycles: with neither bypass the
+    // candidate would issue.
+    Pair p;
+    p.no_heads();
+    // Three committed entries first, at the addr-gen cadence, with the FIFO
+    // swallowing each so its own occupancy gate stays open. The buffer holds
+    // exactly three, so it empties by ISSUING them rather than by the TB
+    // withdrawing a face a standing verdict would still select.
+    p.feed(0, {gstore(), gstore(), gstore()});
+    p.prime();
+    uint32_t pushes = 0;
+    for (int i = 0; i < 3; i++) {
+        p.cycle();
+        REQUIRE(p.popped());
+        pushes++;
+        p.d.st_fifo_pushes_q = pushes;
+        p.cycles(kSpacingLdst - 1);
+    }
+    p.cycles(2);
+    REQUIRE(p.lsu_cnt(0) == 3);
+
+    // The fourth op takes the budget's last entry. Its successors at spacings
+    // 1 and 2 must be refused with the counter still reading 3.
+    p.one(0, gstore());
+    p.prime();
+    p.cycle();
+    REQUIRE(p.popped());
+    CHECK(p.lsu_cnt(0) == 3);
+    p.one(0, gload(5));
+    p.cycle();
+    p.cycle();
+    CHECK(p.popped() == false);
+    p.cycle();
+    CHECK(p.popped() == false);
+    CHECK(p.lsu_cnt(0) == 4);
 }
 
 // ===========================================================================
@@ -584,17 +1611,26 @@ TEST_CASE("WarpScheduler: the tensor FIFO gate refuses at its cap and reopens",
     Pair p;
     p.no_heads();
     p.head(0, tmma(0));
-    p.d.ten_size_q = 128;  // the FIFO is already full
+    p.d.ten_size_q = kTensorFifoDepth;      // the FIFO is already full
+    p.prime();
     p.cycle();
-    CHECK(p.issued() == false);
+    CHECK(p.popped() == false);
     CHECK(p.diag(0) == ISO_UNIT_BUSY_TENSOR);
-    p.d.ten_size_q = 127;  // one slot frees
+    p.d.ten_size_q = kTensorFifoDepth - 1;  // one slot frees
     p.cycle();
-    CHECK(p.issued());
+    // The take frees an ELIG rank, so the issue it permits lands on the
+    // following selection — the documented conservative staleness, in the
+    // refuse direction.
+    CHECK(p.popped() == false);
+    p.cycle();
+    CHECK(p.popped());
     // ... and the op just issued counts against the gate immediately, so the
     // next one is refused until the FIFO's push counter catches up.
     p.cycle();
-    CHECK(p.issued() == false);
+    CHECK(p.popped() == false);
+    CHECK(p.diag(0) == ISO_UNIT_BUSY_TENSOR);
+    p.cycle();
+    CHECK(p.popped() == false);
     CHECK(p.diag(0) == ISO_UNIT_BUSY_TENSOR);
 }
 
@@ -602,14 +1638,18 @@ TEST_CASE("WarpScheduler: the copy FIFO gate honors the engine's own full flag",
           "[rtl][warp_scheduler]") {
     Pair p;
     p.no_heads();
-    p.head(0, cpasync());
+    p.one(0, cpasync());
     p.d.cp_full_q = 1;
+    p.prime();
     p.cycle();
-    CHECK(p.issued() == false);
+    CHECK(p.popped() == false);
     CHECK(p.diag(0) == ISO_UNIT_BUSY_COPY);
     p.d.cp_full_q = 0;
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped() == false);   // the producer's release is one rank late
+    p.cycle();
+    CHECK(p.popped());
+    p.settle_act();
     CHECK(p.copy_cnt(0) == 1);
 }
 
@@ -622,11 +1662,12 @@ TEST_CASE("WarpScheduler: the global LDST occupancy gate survives its counters' 
     Pair p;
     p.no_heads();
     p.head(0, gstore());
+    p.prime();
     uint32_t pushes = 0;
     int issues = 0;
     // 4-cycle addr-gen cadence x 64 issues = well past the 4-bit counters'
     // wrap (16).
-    for (int c = 0; c < 4 * 64; c++) {
+    for (int c = 0; c < kSpacingLdst * 64; c++) {
         p.settle();
         const bool will_issue = (p.d.hd_pop != 0);
         p.advance();
@@ -653,41 +1694,52 @@ TEST_CASE("WarpScheduler: the per-warp gather budget refuses a warp's fifth glob
           "[rtl][warp_scheduler]") {
     // §4.3/§5.2.1: a global op is ineligible while its warp already has
     // gather_entries (4) entries outstanding. Distinct from a busy unit —
-    // it carries its own diagnostic.
+    // it carries its own diagnostic — and evaluated here at spacing 4, the
+    // first evaluation the addr-gen countdown permits, so the budget is the
+    // only term that can refuse.
     Pair p;
     p.no_heads();
     p.head(0, gload(5));
+    p.prime();
     // Four issues at the 4-cycle addr-gen cadence. The addr-gen FIFO swallows
     // each entry immediately (its push counter follows) so the FIFO-occupancy
     // gate stays open and the WARP's own budget is the only thing left to
     // refuse; the arbiter clears each pending bit straight away so the WAW
     // gate does not fire first either.
     uint32_t pushes = 0;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < kGatherEntries; i++) {
         p.cycle();
-        REQUIRE(p.issued());
+        INFO("gather-budget issue " << i);
+        REQUIRE(p.popped());
         pushes++;
         p.d.st_fifo_pushes_q = pushes;
         p.d.cmt_valid_q = 1;
         p.d.cmt_warp_q = 0;
         p.d.cmt_dest_q = 5;
-        p.cycles(3);
+        p.cycles(kSpacingLdst - 1);
         p.d.cmt_valid_q = 0;
     }
-    CHECK(p.lsu_cnt(0) == 4);
-    p.cycles(4);
-    CHECK(p.issued() == false);
+    CHECK(p.lsu_cnt(0) == kGatherEntries);
+    // The fifth is refused for the warp's own reason, on every evaluation past
+    // the cadence.
+    for (int i = 0; i < 4; i++) {
+        p.cycle();
+        CHECK(p.popped() == false);
+    }
     CHECK(p.diag(0) == ISO_LSU_OUTSTANDING);
 
-    // One entry retires: the warp becomes eligible the cycle after (§8's
-    // registered decrement).
+    // One entry retires: §8's decrement is registered and the ELIG rank that
+    // reads it is one further cycle, so the warp issues two cycles after the
+    // retire pulse.
     p.d.eret_valid_q = 1;
     p.d.eret_warp_q = 0;
     p.cycle();
     p.d.eret_valid_q = 0;
-    CHECK(p.lsu_cnt(0) == 3);
+    CHECK(p.lsu_cnt(0) == kGatherEntries - 1);
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped() == false);
+    p.cycle();
+    CHECK(p.popped());
 }
 
 // ===========================================================================
@@ -697,33 +1749,38 @@ TEST_CASE("WarpScheduler: the per-warp gather budget refuses a warp's fifth glob
 TEST_CASE("WarpScheduler: RAW on rs1 and rs2, WAW on rd",
           "[rtl][warp_scheduler]") {
     Pair p;
-    // Claim x9 by issuing a writer, then offer readers of it.
+    // Claim x9 by issuing a writer, then offer readers of it. The set lands
+    // at the act rank's edge, so the bit stands from the cycle after that.
     REQUIRE(issue_alone(p, 0, alu(9)));
+    p.settle_act();
     CHECK(p.pending(0) == (1u << 9));
 
     // RAW via rs1.
     p.no_heads();
-    p.head(0, alu_srcs(0, 9, 0));
+    p.one(0, alu_srcs(0, 9, 0));
+    p.prime();
     p.cycle();
-    CHECK(p.issued() == false);
+    CHECK(p.popped() == false);
     CHECK(p.diag(0) == ISO_SCOREBOARD);
 
     // RAW via rs2.
     p.no_heads();
-    p.head(0, alu_srcs(0, 0, 9));
+    p.one(0, alu_srcs(0, 0, 9));
+    p.prime();
     p.cycle();
-    CHECK(p.issued() == false);
+    CHECK(p.popped() == false);
     CHECK(p.diag(0) == ISO_SCOREBOARD);
 
     // WAW via rd.
     p.no_heads();
-    p.head(0, alu(9));
+    p.one(0, alu(9));
+    p.prime();
     p.cycle();
-    CHECK(p.issued() == false);
+    CHECK(p.popped() == false);
     CHECK(p.diag(0) == ISO_SCOREBOARD);
 
-    // The arbiter commits the write; §8 makes the clear visible next cycle and
-    // the warp eligible on the scan after that.
+    // The arbiter commits the write; §8 makes the clear visible next cycle, the
+    // ELIG rank reads it there, and the warp issues on the selection after it.
     p.d.cmt_valid_q = 1;
     p.d.cmt_warp_q = 0;
     p.d.cmt_dest_q = 9;
@@ -731,17 +1788,21 @@ TEST_CASE("WarpScheduler: RAW on rs1 and rs2, WAW on rd",
     p.d.cmt_valid_q = 0;
     CHECK(p.pending(0) == 0u);
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped() == false);
+    p.cycle();
+    CHECK(p.popped());
 }
 
 TEST_CASE("WarpScheduler: one warp's pending bits do not gate another warp",
           "[rtl][warp_scheduler]") {
     Pair p;
     REQUIRE(issue_alone(p, 0, alu(9)));
+    p.settle_act();
     p.no_heads();
-    p.head(1, alu_srcs(0, 9, 9));
+    p.one(1, alu_srcs(0, 9, 9));
+    p.prime();
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped());
     CHECK(p.issued_warp() == 1u);
 }
 
@@ -751,9 +1812,10 @@ TEST_CASE("WarpScheduler: a source field reading x0 never blocks",
     // what lets the scan read both source fields unconditionally.
     Pair p;
     p.no_heads();
-    p.head(3, alu_srcs(0, 0, 0));
+    p.one(3, alu_srcs(0, 0, 0));
+    p.prime();
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped());
 }
 
 // ===========================================================================
@@ -764,17 +1826,20 @@ TEST_CASE("WarpScheduler: TWAIT holds while the counter exceeds its threshold",
           "[rtl][warp_scheduler]") {
     Pair p;
     // Three tensor writers raise warp 0's counter to 3. They are off-arbiter
-    // and reserve nothing, so they issue back to back.
+    // and reserve nothing, so they issue back to back out of one face.
     p.no_heads();
-    p.head(0, tmma(0));
+    p.feed(0, {tmma(0), tmma(0), tmma(0)});
+    p.prime();
     p.cycles(3);
+    p.settle_act();
     CHECK(p.tensor_cnt(0) == 3);
 
     // wait_group(1): held while the counter is > 1.
     p.no_heads();
-    p.head(0, twait(1));
+    p.one(0, twait(1));
+    p.prime();
     p.cycle();
-    CHECK(p.issued() == false);
+    CHECK(p.popped() == false);
     CHECK(p.diag(0) == ISO_AT_TWAIT);
 
     // One completion: counter 2, still held.
@@ -784,14 +1849,18 @@ TEST_CASE("WarpScheduler: TWAIT holds while the counter exceeds its threshold",
     p.d.tcomp_valid = 0;
     CHECK(p.tensor_cnt(0) == 2);
     p.cycle();
-    CHECK(p.issued() == false);
+    CHECK(p.popped() == false);
     CHECK(p.diag(0) == ISO_AT_TWAIT);
 
-    // A second completion takes it to 1 == the threshold, which releases.
+    // A second completion takes it to 1 == the threshold, which releases — on
+    // the selection after the ELIG rank that first reads the decremented
+    // counter.
     p.d.tcomp_valid = 1;
     p.cycle();
     p.d.tcomp_valid = 0;
     CHECK(p.tensor_cnt(0) == 1);
+    p.cycle();
+    CHECK(p.popped() == false);
     p.cycle();
     CHECK(p.issued() == false);   // TWAIT is ISSUE-CONSUMED: no dispatch face
     CHECK(p.diag(0) == ISO_ISSUED);
@@ -801,11 +1870,14 @@ TEST_CASE("WarpScheduler: TWAIT imm=0 is the full drain",
           "[rtl][warp_scheduler]") {
     Pair p;
     p.no_heads();
-    p.head(0, tmma(0));
+    p.one(0, tmma(0));
+    p.prime();
     p.cycle();
+    p.settle_act();
     CHECK(p.tensor_cnt(0) == 1);
     p.no_heads();
-    p.head(0, twait(0));
+    p.one(0, twait(0));
+    p.prime();
     p.cycle();
     CHECK(p.diag(0) == ISO_AT_TWAIT);
     p.d.tcomp_valid = 1;
@@ -814,6 +1886,7 @@ TEST_CASE("WarpScheduler: TWAIT imm=0 is the full drain",
     p.d.tcomp_valid = 0;
     CHECK(p.tensor_cnt(0) == 0);
     p.cycle();
+    p.cycle();
     CHECK(p.diag(0) == ISO_ISSUED);
 }
 
@@ -821,12 +1894,15 @@ TEST_CASE("WarpScheduler: CPWAIT is TWAIT's twin on the copy counter",
           "[rtl][warp_scheduler]") {
     Pair p;
     p.no_heads();
-    p.head(0, cpasync());
+    p.feed(0, {cpasync(), cpasync()});
+    p.prime();
     p.cycles(2);
+    p.settle_act();
     CHECK(p.copy_cnt(0) == 2);
 
     p.no_heads();
-    p.head(0, cpwait(0));
+    p.one(0, cpwait(0));
+    p.prime();
     p.cycle();
     CHECK(p.diag(0) == ISO_AT_CPWAIT);
     // The engine's completion pulse is REGISTERED; two of them drain it.
@@ -837,6 +1913,7 @@ TEST_CASE("WarpScheduler: CPWAIT is TWAIT's twin on the copy counter",
         p.d.ccomp_valid_q = 0;
     }
     CHECK(p.copy_cnt(0) == 0);
+    p.cycle();
     p.cycle();
     CHECK(p.diag(0) == ISO_ISSUED);
     CHECK(p.issued() == false);  // issue-consumed
@@ -851,7 +1928,9 @@ TEST_CASE("WarpScheduler: every shadow-setting class parks its warp until a clea
     // §4.3/row 5: BRANCH, JAL, JALR and JOIN all enter the shadow (SETRPC does
     // not). Decode hands the scheduler one pre-decoded bit for the four, so the
     // four are driven with their distinct ALU op classes to keep the arm
-    // honest about which field it reads.
+    // honest about which field it reads. The shadow is SET at selection and
+    // read LIVE by the SELECT rank, so the very next selection — the successor
+    // standing behind the branch in the same face — is already refused.
     const uint32_t op_branch = (1u << 8);              // ALU_CLS_BRANCH
     const uint32_t op_jal = (2u << 8) | (1u << 7);     // ALU_CLS_JUMP, taken
     const uint32_t op_jalr = (2u << 8) | (1u << 4);    // ALU_CLS_JUMP, JALR
@@ -861,37 +1940,46 @@ TEST_CASE("WarpScheduler: every shadow-setting class parks its warp until a clea
     for (int k = 0; k < 4; k++) {
         Pair p;
         p.no_heads();
-        p.head(4, branch(ops[k]));
+        p.head2(4, branch(ops[k]), alu(0));
+        p.prime();
         p.cycle();
-        REQUIRE(p.issued());
-        CHECK(p.bundle_op() == ops[k]);
+        REQUIRE(p.popped());
 
-        // The warp is ineligible from the next scan on, whatever it offers.
-        p.no_heads();
-        p.head(4, alu(0));
+        // The warp is ineligible from the next selection on, whatever it
+        // offers — and that next cycle is the branch's own ACT rank, so its
+        // bundle is registered onto the issue face at its edge.
         p.cycle();
-        CHECK(p.issued() == false);
+        CHECK(p.popped() == false);
+        CHECK(p.diag(4) == ISO_BRANCH_SHADOW);
+        REQUIRE(p.face_valid());
+        CHECK(p.bundle_op() == ops[k]);
+        p.cycle();
+        CHECK(p.popped() == false);
         CHECK(p.diag(4) == ISO_BRANCH_SHADOW);
     }
 }
 
 TEST_CASE("WarpScheduler: the ALU's correct-resolve clears the shadow",
           "[rtl][warp_scheduler]") {
+    // The clear lands on the cycle it is asserted and the shadow is read LIVE
+    // in the SELECT rank, so the warp issues on the very next selection — no
+    // extra ELIG rank, because the term the clear frees is not a registered
+    // verdict term.
     Pair p;
     p.no_heads();
-    p.head(4, branch(1u << 8));
+    p.head2(4, branch(1u << 8), alu(0));
+    p.prime();
     p.cycle();
-    p.no_heads();
-    p.head(4, alu(0));
+    REQUIRE(p.popped());
     p.cycle();
     CHECK(p.diag(4) == ISO_BRANCH_SHADOW);
 
     p.d.bs_clear = (1u << 4);
     p.cycle();
     p.d.bs_clear = 0;
-    // The clear is registered, so the warp is eligible on the NEXT scan.
+    CHECK(p.popped() == false);        // the clear lands at THIS cycle's edge
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped());
     CHECK(p.issued_warp() == 4u);
 }
 
@@ -902,17 +1990,18 @@ TEST_CASE("WarpScheduler: fetch's redirect-applied clears the shadow",
     // then. The two clear paths are peers here.
     Pair p;
     p.no_heads();
-    p.head(2, branch(1u << 8));
+    p.head2(2, branch(1u << 8), alu(0));
+    p.prime();
     p.cycle();
-    p.no_heads();
-    p.head(2, alu(0));
+    REQUIRE(p.popped());
     p.cycle();
     CHECK(p.diag(2) == ISO_BRANCH_SHADOW);
     p.d.rdz_clear = (1u << 2);
     p.cycle();
     p.d.rdz_clear = 0;
+    CHECK(p.popped() == false);
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped());
     CHECK(p.issued_warp() == 2u);
 }
 
@@ -924,19 +2013,25 @@ TEST_CASE("WarpScheduler: arrivals park their warps and the last one releases al
           "[rtl][warp_scheduler]") {
     Pair p;
     // Each warp issues its BARRIER on its own cycle (one issue per cycle) and
-    // parks. Barriers are issue-consumed: no dispatch face, and the arriving
-    // warp's own diagnostic is AT_BARRIER.
-    for (int i = 0; i < kNumWarps; i++) {
-        p.no_heads();
-        for (int w = 0; w < kNumWarps; w++) p.head(w, barrier());
-        p.cycle();
-        CHECK(p.issued() == false);
-    }
-    // Every warp has arrived, so the release broadcast fires and the warps are
-    // candidates again; each now offers an ordinary ALU op.
+    // parks, with its post-barrier op standing behind it in the same face.
+    // Barriers are issue-consumed: no dispatch face, and the arriving warp's
+    // own diagnostic is AT_BARRIER.
     p.no_heads();
-    for (int w = 0; w < kNumWarps; w++) p.head(w, alu(0));
+    for (int w = 0; w < kNumWarps; w++) p.head2(w, barrier(), alu(0));
+    p.prime();
+    uint64_t last_arrival = 0;
+    for (int i = 0; i < kNumWarps; i++) {
+        p.cycle();
+        REQUIRE(p.popped());
+        CHECK(p.issued() == false);
+        last_arrival = p.cyc - 1;
+    }
+    // Every warp has arrived, so the release broadcast fires on the next scan
+    // and the parked warps' successors — evaluated long ago, held only by the
+    // live park bit — are selectable at once.
     p.cycle();
+    CHECK(p.cyc == last_arrival + 2);
+    CHECK(p.popped());
     CHECK(p.issued());
 }
 
@@ -944,16 +2039,16 @@ TEST_CASE("WarpScheduler: a parked warp cannot issue past its barrier",
           "[rtl][warp_scheduler]") {
     Pair p;
     p.no_heads();
-    p.head(0, barrier());
+    p.head2(0, barrier(), alu(0));
+    p.prime();
     p.cycle();
+    REQUIRE(p.popped());
     CHECK(p.diag(0) == ISO_AT_BARRIER);
     // Warp 0 now offers post-barrier work; it must stay parked while the other
     // seven warps have not arrived.
-    p.no_heads();
-    p.head(0, alu(0));
     for (int i = 0; i < 6; i++) {
         p.cycle();
-        CHECK(p.issued() == false);
+        CHECK(p.popped() == false);
         CHECK(p.diag(0) == ISO_AT_BARRIER);
     }
 }
@@ -962,25 +2057,26 @@ TEST_CASE("WarpScheduler: the release waits for the scratchpad store path to dra
           "[rtl][warp_scheduler]") {
     // §5.7's RTL note: the release must not outrun an arrived warp's SHSTs
     // draining toward the banks. The arrived bitmask alone does not provide
-    // it, so the release ANDs the unit's quiescence.
+    // it, so the release ANDs the unit's quiescence — LIVE, at the point of
+    // use, so the release fires on the very cycle the path goes quiet.
     Pair p;
     p.d.sm_store_path_quiescent_q = 0;
+    p.no_heads();
+    for (int w = 0; w < kNumWarps; w++) p.head2(w, barrier(), alu(0));
+    p.prime();
     for (int i = 0; i < kNumWarps; i++) {
-        p.no_heads();
-        for (int w = 0; w < kNumWarps; w++) p.head(w, barrier());
         p.cycle();
+        REQUIRE(p.popped());
     }
     // All eight have arrived, but the store path is busy: no release.
-    p.no_heads();
-    for (int w = 0; w < kNumWarps; w++) p.head(w, alu(0));
     p.cycles(4);
-    CHECK(p.issued() == false);
+    CHECK(p.popped() == false);
     for (int w = 0; w < kNumWarps; w++) CHECK(p.diag(w) == ISO_AT_BARRIER);
 
-    // The path drains; the release fires on that cycle's scan.
+    // The path drains; the release fires on that cycle's selection.
     p.d.sm_store_path_quiescent_q = 1;
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped());
 }
 
 TEST_CASE("WarpScheduler: a retired warp drops out of the release count",
@@ -989,24 +2085,25 @@ TEST_CASE("WarpScheduler: a retired warp drops out of the release count",
     // reached only by the still-resident warps still releases.
     Pair p;
     // Seven warps arrive; warp 7 never will.
-    for (int i = 0; i < 7; i++) {
-        p.no_heads();
-        for (int w = 0; w < 7; w++) p.head(w, barrier());
-        p.cycle();
-    }
     p.no_heads();
-    for (int w = 0; w < 7; w++) p.head(w, alu(0));
+    for (int w = 0; w < 7; w++) p.head2(w, barrier(), alu(0));
+    p.prime();
+    for (int i = 0; i < 7; i++) {
+        p.cycle();
+        REQUIRE(p.popped());
+    }
     p.cycles(3);
-    CHECK(p.issued() == false);
+    CHECK(p.popped() == false);
 
     // Warp 7 retires (ECALL's deactivation returns on the deact face). The
-    // next scan's release counts seven resident, seven arrived.
+    // release equality is computed from this stage's own next-state vectors, so
+    // the scan that follows the retirement releases.
     p.d.deact_valid_q = 1;
     p.d.deact_warp_q = 7;
     p.cycle();
     p.d.deact_valid_q = 0;
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped());
 }
 
 TEST_CASE("WarpScheduler: a deactivated warp is excluded from eligibility",
@@ -1017,9 +2114,10 @@ TEST_CASE("WarpScheduler: a deactivated warp is excluded from eligibility",
     p.cycle();
     p.d.deact_valid_q = 0;
     p.no_heads();
-    p.head(3, alu(0));
+    p.one(3, alu(0));
+    p.prime();
     p.cycle();
-    CHECK(p.issued() == false);
+    CHECK(p.popped() == false);
     CHECK(p.diag(3) == ISO_INACTIVE);
 }
 
@@ -1032,36 +2130,45 @@ TEST_CASE("WarpScheduler: a stalled cycle freezes issue and holds the face",
           "[rtl][warp_scheduler]") {
     Pair p;
     p.no_heads();
-    p.head(0, alu(6));
+    p.one(0, alu(6));
+    p.prime();
     p.cycle();
-    REQUIRE(p.issued());
+    REQUIRE(p.popped());
+    // ONE further cycle carries the selection through its ACT rank, and the
+    // issue face is registered at that cycle's edge. The same cycle is a second
+    // candidate's ELIG rank, so when the stall arrives its verdict is already
+    // registered and only the selection is left to take.
+    p.no_heads();
+    p.one(1, alu(7));
+    p.cycle();
+    REQUIRE(p.face_valid());
     const uint32_t held_pc = p.bundle_pc();
 
-    // A stall arrives with another candidate standing. Nothing pops, nothing
-    // is claimed, and the face holds the instruction already presented —
-    // clearing it would lose the issue, which is why the stall is global.
-    p.no_heads();
-    p.head(1, alu(7));
+    // A stall arrives with that verdict standing. No rank evaluates, nothing
+    // pops, nothing is claimed, and the face holds the instruction already
+    // presented — clearing it would lose the issue, which is why the stall is
+    // global.
     p.d.wb_stall = 1;
     for (int i = 0; i < 3; i++) {
         p.settle();
         CHECK(p.d.hd_pop == 0u);
         CHECK(p.d.sb_set_en == 0);
         p.advance();
-        CHECK(p.issued());
+        CHECK(p.face_valid());
         CHECK(p.bundle_pc() == held_pc);
         CHECK(p.bundle_rd() == 6u);
     }
     // The logical clock is frozen too (it counts NON-frozen cycles only).
     const uint32_t lc_frozen = p.d.logical_cycle_q;
-    p.settle();
-    p.advance();
+    p.cycle();
     CHECK(p.d.logical_cycle_q == lc_frozen);
 
-    // The stall clears and the held cycle re-evaluates identically.
+    // The stall clears and the held cycle re-evaluates identically: the verdict
+    // survived the freeze, so the selection lands on the very first non-frozen
+    // cycle.
     p.d.wb_stall = 0;
     p.cycle();
-    REQUIRE(p.issued());
+    REQUIRE(p.popped());
     CHECK(p.issued_warp() == 1u);
     CHECK(p.d.logical_cycle_q == lc_frozen + 1);
 }
@@ -1071,44 +2178,44 @@ TEST_CASE("WarpScheduler: a stall freezes barrier arrival, park and release",
     // §4.9's last bullet: the arrival, park and release logic ride the same
     // gated commit as the rest of the issue stage.
     Pair p;
-    // (a) ARRIVAL is frozen: a BARRIER presented under a stall does not park
-    //     its warp.
+    // (a) ARRIVAL is frozen: a BARRIER presented under a stall is not even
+    //     evaluated, let alone selected, so its warp does not park.
     p.no_heads();
-    p.head(0, barrier());
+    p.head2(0, barrier(), alu(0));
     p.d.wb_stall = 1;
     p.cycles(3);
     CHECK(p.d.hd_pop == 0u);
     p.d.wb_stall = 0;
+    p.cycle();                 // the ELIG rank the freeze denied it
+    CHECK(p.popped() == false);
     p.cycle();
+    CHECK(p.popped());
     CHECK(p.diag(0) == ISO_AT_BARRIER);  // it parks now, not during the stall
 
-    // (b) PARK survives a stall: warp 0 offers post-barrier work under a
-    //     stall and after it, and stays parked either way.
-    p.no_heads();
-    p.head(0, alu(0));
+    // (b) PARK survives a stall: warp 0's post-barrier op stands behind the
+    //     barrier under a stall and after it, and stays parked either way.
     p.d.wb_stall = 1;
     p.cycles(2);
     p.d.wb_stall = 0;
     p.cycle();
-    CHECK(p.issued() == false);
+    CHECK(p.popped() == false);
     CHECK(p.diag(0) == ISO_AT_BARRIER);
 
     // (c) RELEASE is frozen: bring the other seven in, then stall. Nothing
     //     releases until the stall clears.
+    for (int w = 1; w < kNumWarps; w++) p.head2(w, barrier(), alu(0));
+    p.prime();
     for (int i = 0; i < 7; i++) {
-        p.no_heads();
-        for (int w = 1; w < kNumWarps; w++) p.head(w, barrier());
         p.cycle();
+        REQUIRE(p.popped());
     }
-    p.no_heads();
-    for (int w = 0; w < kNumWarps; w++) p.head(w, alu(0));
     p.d.wb_stall = 1;
     p.cycles(3);
-    CHECK(p.issued() == false);
+    CHECK(p.popped() == false);
     for (int w = 0; w < kNumWarps; w++) CHECK(p.diag(w) == ISO_AT_BARRIER);
     p.d.wb_stall = 0;
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped());
 }
 
 TEST_CASE("WarpScheduler: counter decrements land on stalled cycles and release their gates",
@@ -1120,21 +2227,24 @@ TEST_CASE("WarpScheduler: counter decrements land on stalled cycles and release 
     Pair p;
     // Build up all three counters: 2 tensor, 2 copy, 2 LSU entries.
     p.no_heads();
-    p.head(0, tmma(0));
+    p.feed(0, {tmma(0), tmma(0)});
+    p.prime();
     p.cycles(2);
     p.no_heads();
-    p.head(0, cpasync());
+    p.feed(0, {cpasync(), cpasync()});
+    p.prime();
     p.cycles(2);
     p.no_heads();
-    p.head(0, gstore());
-    p.cycle();
-    p.cycles(4);
+    p.feed(0, {gstore(), gstore()});
+    p.prime();
+    p.cycles(1 + kSpacingLdst);
+    p.no_heads();
+    p.cycles(2);
     CHECK(p.tensor_cnt(0) == 2);
     CHECK(p.copy_cnt(0) == 2);
     CHECK(p.lsu_cnt(0) == 2);
 
     // Now stall, and drive every completion family during the stall.
-    p.no_heads();
     p.d.wb_stall = 1;
 
     p.d.tcomp_valid = 1;
@@ -1163,20 +2273,23 @@ TEST_CASE("WarpScheduler: counter decrements land on stalled cycles and release 
     CHECK(p.tensor_cnt(0) == 0);
     CHECK(p.copy_cnt(0) == 0);
 
-    // The gates the counters drive release on the first non-stalled scan.
+    // The gates the counters drive release on the first non-stalled scan —
+    // which for a face the freeze never let the ELIG rank see is the SECOND
+    // non-frozen cycle, the first being that evaluation.
     const uint32_t diag_before = p.diag(0);
-    p.no_heads();
-    p.head(0, twait(0));
+    p.one(0, twait(0));
     p.cycles(2);
-    // Still stalled: the scan never ran, so the plane holds its pre-stall
-    // value rather than diagnosing the TWAIT at all.
+    // Still stalled: no rank ran, so the plane holds its pre-stall value rather
+    // than diagnosing the TWAIT at all.
     CHECK(p.diag(0) == diag_before);
     p.d.wb_stall = 0;
+    p.cycle();
     p.cycle();
     CHECK(p.diag(0) == ISO_ISSUED);
 
     p.no_heads();
-    p.head(0, cpwait(0));
+    p.one(0, cpwait(0));
+    p.prime();
     p.cycle();
     CHECK(p.diag(0) == ISO_ISSUED);
 }
@@ -1194,13 +2307,16 @@ TEST_CASE("WarpScheduler: a fully inactive global load sets no pending bit but s
     Pair p;
     p.no_heads();
     p.mask[0] = 0;
-    p.head(0, gload(11));
-    p.settle();
-    CHECK(p.d.sb_set_en == 0);
-    CHECK(p.d.linc_en == 1);
-    CHECK(p.d.linc_warp == 0);
-    p.advance();
-    REQUIRE(p.issued());
+    p.one(0, gload(11));
+    p.prime();
+    p.cycle();
+    REQUIRE(p.popped());
+    // The act rank fires the faces: no set, but the LSU count still taken.
+    p.settle_act();
+    CHECK(p.cap_set_en == false);
+    CHECK(p.cap_linc);
+    CHECK(p.cap_linc_warp == 0u);
+    REQUIRE(p.face_valid());
     CHECK(p.bundle_mask() == 0u);
     CHECK(p.pending(0) == 0u);
     CHECK(p.lsu_cnt(0) == 1);
@@ -1214,20 +2330,22 @@ TEST_CASE("WarpScheduler: the suppression is scoped to the global path only",
     Pair p;
     p.no_heads();
     p.mask[1] = 0;
-    p.head(1, alu(12));
-    p.settle();
-    CHECK(p.d.sb_set_en == 1);
-    p.advance();
+    p.one(1, alu(12));
+    p.prime();
+    p.cycle();
+    p.settle_act();
+    CHECK(p.cap_set_en);
     CHECK(p.pending(1) == (1u << 12));
 
     // ... and so does a zero-mask SHARED load, which is not on the global path.
     Pair q;
     q.no_heads();
     q.mask[2] = 0;
-    q.head(2, shld(13));
-    q.settle();
-    CHECK(q.d.sb_set_en == 1);
-    q.advance();
+    q.one(2, shld(13));
+    q.prime();
+    q.cycle();
+    q.settle_act();
+    CHECK(q.cap_set_en);
     CHECK(q.pending(2) == (1u << 13));
 }
 
@@ -1237,10 +2355,11 @@ TEST_CASE("WarpScheduler: a shared op never counts against the LSU budget",
     // coalescing unit nor the gather file, so they never touch the counter.
     Pair p;
     p.no_heads();
-    p.head(0, shst());
-    p.settle();
-    CHECK(p.d.linc_en == 0);
-    p.advance();
+    p.one(0, shst());
+    p.prime();
+    p.cycle();
+    p.settle_act();
+    CHECK(p.cap_linc == false);
     CHECK(p.lsu_cnt(0) == 0);
 }
 
@@ -1251,36 +2370,38 @@ TEST_CASE("WarpScheduler: a shared op never counts against the LSU budget",
 TEST_CASE("WarpScheduler: TMEMBASE latches per warp and the row wraps to 12 bits",
           "[rtl][warp_scheduler]") {
     // §2.2/§2.5: after TMEMBASE b, a TMEM row reference resolves to
-    // (b + row_imm) & 0xFFF — wrapped ONCE.
+    // (b + row_imm) & 0xFFF — wrapped ONCE. The two are driven out of ONE
+    // face, back to back, which is the tightest ordering the buffer can offer:
+    // the TMEMBASE acts at E+2 and the TMMA behind it at E+3, so the base is
+    // committed before the row is formed.
     Pair p;
     p.no_heads();
-    p.head(0, tmembase(0x100));
+    p.head2(0, tmembase(0x100), tmma(0x002));
+    p.prime();
     p.cycle();
     CHECK(p.issued() == false);   // issue-consumed
     CHECK(p.diag(0) == ISO_ISSUED);
-
-    p.no_heads();
-    p.head(0, tmma(0x002));
     p.cycle();
     REQUIRE(p.issued());
+    p.settle_act();
     CHECK(p.d.tmrow_q == 0x102u);
     CHECK(p.tensor_cnt(0) == 1);
 
     // The base is per warp: warp 1 never wrote one.
     p.no_heads();
-    p.head(1, tmma(0x005));
+    p.one(1, tmma(0x005));
+    p.prime();
     p.cycle();
     REQUIRE(p.issued());
+    p.settle_act();
     CHECK(p.d.tmrow_q == 0x005u);
 
     // And the sum wraps at 12 bits rather than carrying out.
     p.no_heads();
-    p.head(2, tmembase(0xFFF));
-    p.cycle();
-    p.no_heads();
-    p.head(2, tmma(0x003));
-    p.cycle();
-    REQUIRE(p.issued());
+    p.head2(2, tmembase(0xFFF), tmma(0x003));
+    p.prime();
+    p.cycles(2);
+    p.settle_act();
     CHECK(p.d.tmrow_q == 0x002u);
 }
 
@@ -1297,21 +2418,25 @@ TEST_CASE("WarpScheduler: CPASYNC takes the copy counter and the FIFO slot, and 
     // counter takes it, and no shape sideband is claimed at issue.
     Pair p;
     p.no_heads();
-    p.head(0, cpasync());
-    p.settle();
-    CHECK(p.d.cinc_en == 1);
-    CHECK(p.d.sb_set_en == 0);      // CPASYNC has no rd (§4.7)
-    CHECK(p.d.linc_en == 0);        // and touches neither memory structure
-    p.advance();
+    p.one(0, cpasync());
+    p.prime();
+    p.cycle();
     REQUIRE(p.issued());
+    p.settle_act();
+    CHECK(p.cap_cinc);
+    CHECK(p.cap_set_en == false);   // CPASYNC has no rd (§4.7)
+    CHECK(p.cap_linc == false);     // and touches neither memory structure
+    REQUIRE(p.face_valid());
     CHECK(p.bundle_unit() == static_cast<uint32_t>(Unit::kCopy));
     CHECK(p.copy_cnt(0) == 1);
 
     // Per warp: a second warp's descriptor charges its own counter only.
     p.no_heads();
-    p.head(1, cpasync());
+    p.one(1, cpasync());
+    p.prime();
     p.cycle();
     REQUIRE(p.issued());
+    p.settle_act();
     CHECK(p.copy_cnt(0) == 1);
     CHECK(p.copy_cnt(1) == 1);
 }
@@ -1327,27 +2452,109 @@ TEST_CASE("WarpScheduler: TMEMRD defers on a row-parity conflict and issues othe
     // that cycle only.
     Pair p;
     p.no_heads();
-    p.head(0, tmemrd(6, 0x004));   // an EVEN row
+    p.one(0, tmemrd(6, 0x004));    // an EVEN row
     p.d.par_conflict = 0x1;        // the even slice is claimed
+    p.prime();
     p.cycle();
-    CHECK(p.issued() == false);
+    CHECK(p.popped() == false);
     CHECK(p.diag(0) == ISO_TMEM_PORT_PARITY);
 
     // The odd slice being claimed does not touch an even row.
     p.d.par_conflict = 0x2;
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped());
 
     // ... and the mirror image for an odd row.
     p.no_heads();
-    p.head(1, tmemrd(6, 0x005));
+    p.one(1, tmemrd(0, 0x005));
     p.d.par_conflict = 0x2;
+    p.prime();
     p.cycle();
-    CHECK(p.issued() == false);
+    CHECK(p.popped() == false);
     CHECK(p.diag(1) == ISO_TMEM_PORT_PARITY);
     p.d.par_conflict = 0x1;
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped());
+}
+
+TEST_CASE("WarpScheduler: the parity verdict is read LIVE in the selecting cycle",
+          "[rtl][warp_scheduler]") {
+    // `par_conflict` is the ONE producer term that moves in BOTH directions:
+    // the orchestrator's published two-ahead drain parity can claim a slice
+    // this stage already judged free. Registering it a rank early would
+    // therefore be a CORRECTNESS bug, not a latency one — so it is evaluated
+    // live in the SELECT rank, and this arm pins both directions.
+    SECTION("a claim asserted during the SELECT cycle still blocks it") {
+        Pair p;
+        p.no_heads();
+        p.head(0, tmemrd(0, 0x004));   // an EVEN row
+        p.d.par_conflict = 0;          // free when the candidate is evaluated
+        p.prime();
+        p.d.par_conflict = 0x1;        // the drain claims the even slice HERE
+        p.cycle();
+        CHECK(p.popped() == false);
+        CHECK(p.diag(0) == ISO_TMEM_PORT_PARITY);
+        // The claim lifts and the very next selection takes it — no ELIG-rank
+        // penalty, precisely because the term is live.
+        p.d.par_conflict = 0x2;
+        p.cycle();
+        CHECK(p.popped());
+    }
+    SECTION("a claim lifted by the SELECT cycle does not block it") {
+        Pair p;
+        p.no_heads();
+        p.head(0, tmemrd(0, 0x004));
+        p.d.par_conflict = 0x1;        // claimed when the candidate is evaluated
+        p.prime();
+        p.d.par_conflict = 0x0;        // ... and free by the selecting cycle
+        p.cycle();
+        CHECK(p.popped());
+        CHECK(p.diag(0) == ISO_ISSUED);
+    }
+}
+
+TEST_CASE("WarpScheduler: a TMEMRD behind its own warp's TMEMBASE resolves against the NEW base",
+          "[rtl][warp_scheduler]") {
+    // The last term of the depth-2 bypass list, and the one with no diagnostic
+    // of its own: §2.2/§2.5 resolve a TMEM row against the base the SAME WARP
+    // most recently set, and a TMEMBASE selected at E+1 has not reached the
+    // per-warp base register when the TMEMRD standing behind it in the same
+    // face is evaluated at E. The parity the §4.3 port gate tests must
+    // therefore be formed against hd0's own immediate.
+    //
+    // Base 1 + immediate 4 = row 5, ODD. Against the committed (zero) base the
+    // row would be 4, EVEN — so a stage that skipped this term would answer
+    // every arm below backwards, which is what makes the pair of sections a
+    // real test rather than a coincidence.
+    SECTION("the odd slice is claimed: the resolved ODD row defers") {
+        Pair p;
+        p.no_heads();
+        p.head2(0, tmembase(1), tmemrd(0, 0x004));
+        p.d.par_conflict = 0x2;
+        p.prime();
+        p.cycle();
+        REQUIRE(p.popped());               // the TMEMBASE, issue-consumed
+        CHECK(p.issued() == false);
+        p.cycle();
+        CHECK(p.popped() == false);
+        CHECK(p.diag(0) == ISO_TMEM_PORT_PARITY);
+        // The claim moves to the even slice, which an odd row does not touch.
+        p.d.par_conflict = 0x1;
+        p.cycle();
+        CHECK(p.popped());
+    }
+    SECTION("the even slice is claimed: the resolved ODD row issues at once") {
+        Pair p;
+        p.no_heads();
+        p.head2(0, tmembase(1), tmemrd(0, 0x004));
+        p.d.par_conflict = 0x1;
+        p.prime();
+        p.cycle();
+        REQUIRE(p.popped());
+        p.cycle();
+        CHECK(p.popped());
+        CHECK(p.diag(0) == ISO_ISSUED);
+    }
 }
 
 TEST_CASE("WarpScheduler: TMEMRD's parity follows the per-warp TMEM base",
@@ -1356,18 +2563,20 @@ TEST_CASE("WarpScheduler: TMEMRD's parity follows the per-warp TMEM base",
     // parity of an even immediate.
     Pair p;
     p.no_heads();
-    p.head(0, tmembase(1));
+    p.one(0, tmembase(1));
+    p.prime();
     p.cycle();
     p.no_heads();
     // An x0 destination: the read claims no pending bit (§4.7/§8), so the WAW
     // gate cannot fire ahead of the parity gate on the repeat below.
     p.head(0, tmemrd(0, 0x004));   // row 5 — ODD
     p.d.par_conflict = 0x1;        // even claimed: no conflict
+    p.prime();
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped());
     p.d.par_conflict = 0x2;        // odd claimed: conflict
     p.cycle();
-    CHECK(p.issued() == false);
+    CHECK(p.popped() == false);
     CHECK(p.diag(0) == ISO_TMEM_PORT_PARITY);
 }
 
@@ -1378,29 +2587,42 @@ TEST_CASE("WarpScheduler: TMEMRD's parity follows the per-warp TMEM base",
 TEST_CASE("WarpScheduler: a shared load on an empty path reserves its slot and stamps a deadline",
           "[rtl][warp_scheduler]") {
     // §4.3: with the shared path empty the fast-path distance holds, so the
-    // load claims the bitmap slot at issue + 12 (the fast-path distance plus
-    // the one-cycle hold margin) and is stamped with the matching deadline in
-    // the scheduler's logical-cycle clock.
+    // load claims the bitmap slot at its §4.7 offset — the fast-path distance
+    // plus the one-cycle hold margin, 14 from the ELIG cycle — and is stamped
+    // with the DEADLINE OF THAT SAME SLOT in the scheduler's logical
+    // (non-frozen) cycle count. The stamp and the bitmap slot are two
+    // descriptions of one cycle, so the derivation is forced:
+    //
+    //   the reserved slot is the absolute cycle ELIG + 14;
+    //   the logical clock advances once per non-frozen cycle;
+    //   so the slot's logical index is the ELIG cycle's index + 14.
+    //
+    // Naming a cycle by the counter value at its END (the convention that makes
+    // the deadline the value a holder compares `lc_now` against) the ELIG
+    // cycle's index is the value visible during it plus one — which is how the
+    // arm reads it below.
     Pair p;
     p.no_heads();
-    p.head(0, shld(8));
+    p.one(0, shld(8));
     p.settle();
-    const uint32_t lc_before = p.d.logical_cycle_q;
+    const uint32_t lc_elig = p.d.logical_cycle_q + 1;
     p.advance();
-    REQUIRE(p.issued());
+    CHECK(p.popped() == false);
+    p.cycle();
+    REQUIRE(p.popped());
+    p.settle_act();
     REQUIRE(p.d.swb_valid_q);
-    // The clock advances on this cycle, so the deadline is (lc_before + 1) + 12.
-    CHECK(p.d.logical_cycle_q == lc_before + 1);
-    CHECK(p.d.swb_deadline_q == lc_before + 1 + 12);
+    CHECK(p.d.swb_deadline_q == lc_elig + kOffShld);
 }
 
 TEST_CASE("WarpScheduler: a store on the shared path takes no reservation",
           "[rtl][warp_scheduler]") {
     Pair p;
     p.no_heads();
-    p.head(0, shst());
+    p.one(0, shst());
+    p.prime();
     p.cycle();
-    REQUIRE(p.issued());
+    REQUIRE(p.popped());
     CHECK(p.d.swb_valid_q == 0);
 }
 
@@ -1408,25 +2630,28 @@ TEST_CASE("WarpScheduler: a reservable shared load whose slot is claimed is DEFE
           "[rtl][warp_scheduler]") {
     // §4.3: a deferral costs one warp one issue slot; issuing unreserved onto
     // a claimed slot would freeze the whole machine for a cycle. The collision
-    // is arranged with a MULTIPLY (offset 13) issued one cycle before the
-    // shared load (offset 12), which is the pair that names the same absolute
-    // writeback cycle.
+    // is arranged with a MULTIPLY (offset 15) evaluated one cycle before the
+    // shared load (offset 14), which is the pair that names the same absolute
+    // writeback cycle — and the multiply's reservation has not been written
+    // yet, so this refusal is the SELECT-rank correction doing its job.
     Pair p;
     p.no_heads();
-    p.head(0, unit_op(Unit::kMultiply, 5));
-    p.cycle();
-    REQUIRE(p.issued());
-
-    p.no_heads();
-    p.head(1, shld(8));
-    p.cycle();
-    CHECK(p.issued() == false);
+    const uint64_t m = p.cyc;
+    p.one(0, unit_op(Unit::kMultiply, 5));
+    p.prime();                       // M
+    p.one(1, shld(8));               // presented from M+1 on
+    p.cycle();                       // M+1: the multiply is selected
+    REQUIRE(p.popped());
+    CHECK(p.issued_warp() == 0u);
+    p.cycle();                       // M+2: the shared load is refused
+    CHECK(p.popped() == false);
     CHECK(p.diag(1) == ISO_UNIT_BUSY_LDST);
-    CHECK(p.d.swb_valid_q == 0);
 
     // One cycle later it aims at the next slot, which is free.
     p.cycle();
-    REQUIRE(p.issued());
+    REQUIRE(p.popped());
+    CHECK(p.issued_warp() == 1u);
+    p.settle_act();
     CHECK(p.d.swb_valid_q == 1);
 }
 
@@ -1437,14 +2662,14 @@ TEST_CASE("WarpScheduler: an occupied unpredictable shared path issues unreserve
     // a reservation rather than being deferred.
     Pair p;
     p.no_heads();
-    p.head(0, shst());
+    p.one(0, shst());
+    p.prime();
     p.cycle();
-    REQUIRE(p.issued());
+    REQUIRE(p.popped());
     // The store is in flight: issued 1, completions 0.
-    p.no_heads();
-    p.head(1, shld(8));
-    p.cycles(4);   // wait out the addr-gen cadence
-    REQUIRE(p.issued());
+    p.one(1, shld(8));
+    p.cycles(kSpacingLdst);   // wait out the addr-gen cadence
+    REQUIRE(p.popped());
     CHECK(p.d.swb_valid_q == 0);
 }
 
@@ -1456,15 +2681,17 @@ TEST_CASE("WarpScheduler: EBREAK registers a fault at issue and dispatches nothi
           "[rtl][warp_scheduler]") {
     Pair p;
     p.no_heads();
-    p.head(5, ebreak());
+    p.one(5, ebreak());
+    p.prime();
     p.cycle();
     CHECK(p.issued() == false);       // issue-consumed
+    CHECK(p.diag(5) == ISO_ISSUED);
+    p.settle_act();
     REQUIRE(p.d.pf_valid_q);
     CHECK(p.d.pf_warp_q == 5);
     CHECK(p.d.pf_cause_q == 0x0);     // the r31 cause is the controller's read
-    CHECK(p.diag(5) == ISO_ISSUED);
+    CHECK(p.face_valid() == false);   // nothing dispatched
     // The registration is a one-cycle pulse.
-    p.no_heads();
     p.cycle();
     CHECK(p.d.pf_valid_q == 0);
 }
@@ -1473,9 +2700,11 @@ TEST_CASE("WarpScheduler: an INVALID decode registers cause 0x2",
           "[rtl][warp_scheduler]") {
     Pair p;
     p.no_heads();
-    p.head(2, invalid());
+    p.one(2, invalid());
+    p.prime();
     p.cycle();
     CHECK(p.issued() == false);
+    p.settle_act();
     REQUIRE(p.d.pf_valid_q);
     CHECK(p.d.pf_warp_q == 2);
     CHECK(p.d.pf_cause_q == 0x2);
@@ -1488,20 +2717,27 @@ TEST_CASE("WarpScheduler: the panic inhibit closes the boundary-cycle commit win
     // controller drives on the same cycle is what discards the held face.
     Pair p;
     p.no_heads();
-    p.head(5, ebreak());
+    p.one(5, ebreak());
+    p.prime();
     p.cycle();
+    p.settle_act();
     REQUIRE(p.d.pf_valid_q);
 
-    // Another warp is ready, but the inhibit refuses the cycle entirely.
+    // Another warp is ready and EVALUATED, but the inhibit refuses the cycle
+    // entirely — ALL THREE ranks: nothing is evaluated, nothing selected and
+    // nothing acted on.
     p.no_heads();
-    p.head(1, alu(4));
+    p.one(1, alu(4));
+    p.prime();
     p.d.panic_issue_inhibit = 1;
-    p.settle();
-    CHECK(p.d.hd_pop == 0u);
-    CHECK(p.d.sb_set_en == 0);
-    p.advance();
-    CHECK(p.issued() == false);
-    CHECK(p.pending(1) == 0u);
+    for (int i = 0; i < 2; i++) {
+        p.settle();
+        CHECK(p.d.hd_pop == 0u);
+        CHECK(p.d.sb_set_en == 0);
+        p.advance();
+        CHECK(p.popped() == false);
+        CHECK(p.pending(1) == 0u);
+    }
 
     // The flush clears the scheduling state; the fault face goes with it.
     p.d.fl_flush = 1;
@@ -1517,26 +2753,45 @@ TEST_CASE("WarpScheduler: the flush clears the shadow and the barrier state",
     // wrong-path instruction and resets the branch-shadow state.
     Pair p;
     p.no_heads();
-    p.head(0, branch(1u << 8));
+    p.one(0, branch(1u << 8));
+    p.prime();
     p.cycle();
+    REQUIRE(p.popped());
     p.no_heads();
-    p.head(1, barrier());
+    p.one(1, barrier());
+    p.prime();
     p.cycle();
+    REQUIRE(p.popped());
     CHECK(p.diag(1) == ISO_AT_BARRIER);
 
+    // A FLUSH cycle selects nothing and acts on nothing: a decision taken here
+    // would pop a buffer entry whose record the same edge clears — losing the
+    // instruction rather than discarding it. (The panic controller drives the
+    // inhibit alongside the flush, §4.8.1 steps 2-3; this is the half of that
+    // contract the module closes itself.)
+    p.no_heads();
+    p.one(2, alu(0));
+    p.prime();
     p.d.fl_flush = 1;
-    p.cycle();
+    p.settle();
+    CHECK(p.d.hd_pop == 0u);
+    CHECK(p.d.sb_set_en == 0);
+    p.advance();
     p.d.fl_flush = 0;
 
-    // Both warps are ordinary candidates again.
+    // Both earlier warps are ordinary candidates again — the flush cleared the
+    // shadow and the barrier arrival alike — and the registered verdict pairs
+    // went with it, so each needs its own fresh evaluation.
     p.no_heads();
-    p.head(0, alu(0));
+    p.one(0, alu(0));
+    p.prime();
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped());
     p.no_heads();
-    p.head(1, alu(0));
+    p.one(1, alu(0));
+    p.prime();
     p.cycle();
-    CHECK(p.issued());
+    CHECK(p.popped());
     CHECK(p.issued_warp() == 1u);
 }
 
@@ -1551,14 +2806,19 @@ TEST_CASE("WarpScheduler: the diagnostics plane names each warp's own blocking g
     Pair p;
     // warp 0: claim x9 so it can be RAW-blocked later.
     REQUIRE(issue_alone(p, 0, alu(9)));
+    p.settle_act();
     // warp 1: park at a barrier.
     p.no_heads();
-    p.head(1, barrier());
+    p.one(1, barrier());
+    p.prime();
     p.cycle();
+    REQUIRE(p.popped());
     // warp 2: enter a branch shadow.
     p.no_heads();
-    p.head(2, branch(1u << 8));
+    p.one(2, branch(1u << 8));
+    p.prime();
     p.cycle();
+    REQUIRE(p.popped());
     // warp 3: retire.
     p.d.deact_valid_q = 1;
     p.d.deact_warp_q = 3;
@@ -1566,18 +2826,22 @@ TEST_CASE("WarpScheduler: the diagnostics plane names each warp's own blocking g
     p.d.deact_valid_q = 0;
     // warp 4: raise its tensor counter so a TWAIT holds.
     p.no_heads();
-    p.head(4, tmma(0));
+    p.one(4, tmma(0));
+    p.prime();
     p.cycle();
+    REQUIRE(p.popped());
+    p.cycles(2);
 
     p.no_heads();
-    p.head(0, alu_srcs(0, 9, 0));   // SCOREBOARD
-    p.head(1, alu(0));              // AT_BARRIER
-    p.head(2, alu(0));              // BRANCH_SHADOW
-    p.head(3, alu(0));              // INACTIVE
-    p.head(4, twait(0));            // AT_TWAIT
+    p.one(0, alu_srcs(0, 9, 0));   // SCOREBOARD
+    p.one(1, alu(0));              // AT_BARRIER
+    p.one(2, alu(0));              // BRANCH_SHADOW
+    p.one(3, alu(0));              // INACTIVE
+    p.one(4, twait(0));            // AT_TWAIT
     // warp 5 offers nothing            -> BUFFER_EMPTY
-    p.head(6, alu(0));              // one of these issues, the other loses
-    p.head(7, alu(0));
+    p.one(6, alu(0));              // one of these issues, the other loses
+    p.one(7, alu(0));
+    p.prime();
     p.cycle();
 
     CHECK(p.diag(0) == ISO_SCOREBOARD);
@@ -1602,11 +2866,15 @@ TEST_CASE("WarpScheduler: ECALL dispatches rather than being issue-consumed",
     // issue.
     Pair p;
     p.no_heads();
-    p.head(3, ecall());
+    p.one(3, ecall());
+    p.prime();
     p.cycle();
     REQUIRE(p.issued());
     CHECK(p.issued_warp() == 3u);
+    p.settle_act();
+    REQUIRE(p.face_valid());
     CHECK(p.bundle_unit() == static_cast<uint32_t>(Unit::kSystem));
     // Nothing is reserved and nothing is claimed for it.
     CHECK(p.pending(3) == 0u);
 }
+

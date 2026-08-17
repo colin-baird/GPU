@@ -79,7 +79,8 @@ module synth_probe_issue_cluster (
 
     // ---- narrow stimulus: one control chain, disjoint slices per field -----
     localparam int unsigned F_HDV    = 0;
-    localparam int unsigned F_RDZ    = F_HDV    + NW;
+    localparam int unsigned F_HD1V   = F_HDV    + NW;
+    localparam int unsigned F_RDZ    = F_HD1V   + NW;
     localparam int unsigned F_TSZ    = F_RDZ    + NW;
     localparam int unsigned F_TPU    = F_TSZ    + TSZ_W;
     localparam int unsigned F_CSZ    = F_TPU    + TPU_W;
@@ -163,9 +164,12 @@ module synth_probe_issue_cluster (
     end
 
     // ---- wide stimulus: one chain, disjoint slices per data face -----------
+    // Both face entries ride the wide chain in DISJOINT slices (the two-deep
+    // head face is two independent stimulus bodies, not one replicated body).
     localparam int unsigned D_HDE  = 0;
-    localparam int unsigned D_MASK = D_HDE  + NW * IB_W;           // 872
-    localparam int unsigned D_TMR  = D_MASK + NW * LANES;          // 1128
+    localparam int unsigned D_HD1E = D_HDE  + NW * IB_W;           // 872
+    localparam int unsigned D_MASK = D_HD1E + NW * IB_W;           // 1744
+    localparam int unsigned D_TMR  = D_MASK + NW * LANES;          // 2000
     localparam int unsigned D_WBR  = D_TMR  + OPERAND_W;
     localparam int unsigned D_SWB  = D_WBR  + OPERAND_W;
     localparam int unsigned D_FXM  = D_SWB  + OPERAND_W;
@@ -262,8 +266,10 @@ module synth_probe_issue_cluster (
     ) u_cluster (
         .clk                       (clk),
         .rst_n                     (rst_n),
-        .hd_valid_q                (ctrl_r_q[F_HDV +: NW]),
-        .hd_entry_q                (data_r_q[D_HDE +: NW*IB_W]),
+        .hd0_valid_q               (ctrl_r_q[F_HDV  +: NW]),
+        .hd0_entry_q               (data_r_q[D_HDE  +: NW*IB_W]),
+        .hd1_valid_q               (ctrl_r_q[F_HD1V +: NW]),
+        .hd1_entry_q               (data_r_q[D_HD1E +: NW*IB_W]),
         .mask_q                    (mask_in),
         .hd_pop                    (hd_pop),
         .rdz_clear                 (ctrl_r_q[F_RDZ +: NW]),

@@ -281,14 +281,15 @@
 // pipe is one stage shallower and the copies one stage deeper, so the
 // landing edge is unmoved.
 //
-// SCHEDULE (§4.7 offset form: GROUPS + STAGES + 2 = 26 at the 8-stage /
-// 2-lane shape this unit ships). Issue at N → the dispatch face stands
-// during N+2 (opcol's dp_* rank plus gprf_file's read-data registers) = the
-// DSEL cycle → group g is pre-selected during N+2+g and enters S0 during
-// N+3+g → its results land in the result rank at the end of N+10+g → the
-// last group (g = GROUPS-1) lands at the end of N+GROUPS+9 and fx_*
-// presents during N+GROUPS+10 = N+26, where the arbiter consumes it. The
-// unit's occupancy is GROUPS + STAGES = 24.
+// SCHEDULE (§4.7 offset form: GROUPS + STAGES + 4 = 28 at the 8-stage /
+// 2-lane shape this unit ships). Evaluate at N (the issue stage's ELIG
+// rank) → the dispatch face stands during N+4 (opcol's dp_* rank plus
+// gprf_file's read-data registers) = the DSEL cycle → group g is
+// pre-selected during N+4+g and enters S0 during N+4+g → its results land
+// in the result rank at the end of N+11+g → the last group
+// (g = GROUPS-1) lands at the end of N+GROUPS+10 and fx_* presents during
+// N+GROUPS+12 = N+28, where the arbiter consumes it. The unit's occupancy
+// is GROUPS + STAGES = 24.
 //
 // DIVERGENCE LEDGER (the standing small-divergence policy).
 //   D1 — the DSEL face cycle: the descriptor decode and the per-op constant
@@ -368,7 +369,7 @@
 // to the descriptor file regardless of the configured table size, which is
 // the §2.3.3 image-decode rule.
 //   LANDING LATENCY: a word presented with tl_wen during cycle N is visible
-// in storage — table copy or descriptor slot alike — from cycle N+2 on, one
+// in storage — table copy or descriptor slot alike — from cycle N+3 on, one
 // cycle later than the port's own capture edge, because the face keeps a
 // rank of its own (see THE LOAD FACE'S OWN CYCLE). Words may be presented
 // back to back at one per cycle; the rank pipelines them. This is a

@@ -15,8 +15,8 @@
 // point is the future tree-wide root package. Two derived offsets below have
 // the same relationship to dispatch_pkg's constants and are likewise pinned
 // numerically here, with the derivation written out at each:
-// WB_OFF_SFU = dispatch_pkg::SFU_OCCUPANCY + 2, WB_OFF_DIVIDE =
-// dispatch_pkg::DIV_WC_COMPUTE + 5.
+// WB_OFF_SFU = dispatch_pkg::SFU_OCCUPANCY + 4, WB_OFF_DIVIDE =
+// dispatch_pkg::DIV_WC_COMPUTE + 7.
 //
 // ---------------------------------------------------------------------
 // DEFAULT GEOMETRY IS PINNED (spec §4.3/§4.7)
@@ -33,10 +33,27 @@
 // ---------------------------------------------------------------------
 // THE BUFFER-HEAD FACE (spec §4.2/§4.3)
 //
-// `ib_entry_t` is the per-warp instruction buffer's HEAD entry — the one
-// candidate the scheduler evaluates for that warp on a given cycle. The
-// buffers themselves belong to fetch/decode and do not exist yet, so this
-// struct is the CONTRACT the future front end inherits: everything needed to
+// `ib_entry_t` is one per-warp instruction buffer entry. THE FACE IS TWO
+// ENTRIES DEEP PER WARP (`hd0_*` = the head, `hd1_*` = the one behind it),
+// which is the D4-REVISED contract the future front end inherits, and it is
+// load-bearing rather than a convenience:
+//
+//   The issue path is three ranks (ELIG -> SELECT -> ACT), so a warp's
+//   eligibility is computed one cycle BEFORE the cycle that selects it. With a
+//   ONE-deep face that is unimplementable at full throughput — eligibility
+//   computed at N describes the entry a selection at N pops, so the next cycle
+//   would have to skip that warp and ONE WARP COULD ISSUE ONLY EVERY OTHER
+//   CYCLE. With two entries the ELIG rank evaluates BOTH, producing a verdict
+//   PAIR per warp, and the SELECT rank picks whichever is live: hd1's verdict
+//   when the previous cycle's selection popped that warp, hd0's otherwise.
+//   Sustained one-issue-per-cycle from a single warp is recovered exactly.
+//
+//   POP SEMANTICS ARE UNCHANGED: one pop advances the pair by one, so the
+//   producer must present `hd1` of cycle N as `hd0` of cycle N+1 whenever a pop
+//   pulses at N. A buffer holding one instruction presents it as hd0 with hd1
+//   invalid; an empty buffer presents both invalid.
+//
+// Each entry carries everything needed to
 // form a dispatch_bundle_t except `warp` (implied by which buffer the entry
 // came from) and `active_mask` (per-warp divergence state, which rides the
 // head face as TB-supplied state until the reconvergence unit lands), plus
@@ -73,59 +90,69 @@ package issue_pkg;
     localparam int OUTSTANDING_W = 8;
 
     // ---- the binding writeback-slot bitmap (spec §4.3/§4.7) ----------------
-    // A circular array of reserved future writeback cycles, one entry per
-    // cycle. Its length is 1 + the largest reserved offset, and the divide's
-    // worst-case slot at 277 is by far the largest, so BITMAP_LEN = 278.
-    // BITMAP_IDX_W is the head/slot index width; note 278 is NOT a power of
-    // two, so slot arithmetic is a conditional-subtract wrap, never a
-    // truncating add (a truncating add would alias slots 278..511 onto 0..233
-    // and silently double-book).
-    localparam int BITMAP_LEN   = 278;
-    localparam int BITMAP_IDX_W = 9;            // $clog2(278)
+    // A SHIFTING array of reserved future writeback cycles, one entry per
+    // cycle: bit i of the committed bitmap means "a writeback is already
+    // promised i cycles from now", and the array shifts one place toward bit 0
+    // on every non-frozen cycle, which retires bit 0 as its cycle arrives.
+    // Every position the issue stage touches is therefore a COMPILE-TIME
+    // CONSTANT index — the refuse test for a unit is the bit at its own §4.7
+    // offset, the reservation is a bit-set at a constant position — so the
+    // structure carries no head pointer, no modular slot arithmetic and no
+    // wide indexed read. Its length is 1 + the largest offset the refuse test
+    // reads, and the divide's worst case at 279 is by far the largest.
+    localparam int BITMAP_LEN   = 280;
 
     // ---- issue→writeback reserved-slot offsets (spec §4.7 offset table) ----
-    // The cycle distance from issue to the cycle the writeback arbiter
-    // consumes the result. The scheduler reserves the bitmap slot at
-    // bitmap_head + <offset> for every op that retires through a reserved
-    // slot, and REFUSES any op whose slot is already claimed — this is what
-    // makes fixed-vs-fixed (and fixed-vs-due-divide) contention structurally
-    // impossible at the arbiter (§4.7). Correctness-critical: these are the
-    // exact values each unit's datapath depth produces.
+    // The cycle distance from the ELIG cycle — the cycle the §4.3 scan
+    // evaluates a warp's candidate, which is the three-rank stage's anchor
+    // point — to the cycle the writeback arbiter consumes the result. The
+    // issue stage is pipelined ELIG -> SELECT -> ACT, so the dispatch face
+    // stands FOUR registered edges after the evaluation
+    // (elig -> select -> act/issue-face -> operand collect -> dispatch), and
+    // every offset below is those edges plus its unit's own datapath depth.
+    //
+    // A candidate is REFUSED when the bitmap bit at its own offset is already
+    // claimed, and the op that issues reserves the bit standing for its
+    // writeback cycle — this is what makes fixed-vs-fixed (and
+    // fixed-vs-due-divide) contention structurally impossible at the arbiter
+    // (§4.7). Correctness-critical: these are the exact values each unit's
+    // datapath depth produces.
     //
     // Global LDST loads retire variably through the gather file and reserve
     // NOTHING; TMMA/TMEMLD/TMEMZ and CPASYNC are off-arbiter and reserve
     // nothing; an x0/no-rd op of any unit reserves nothing (§4.7).
-    localparam int WB_OFF_ALU      = 6;    // 3 ALU stage boundaries + the 3
+    localparam int WB_OFF_ALU      = 8;    // 3 ALU stage boundaries + the 5
                                            // REGISTERED issue-path edges;
                                            // TMEMRD retires here too
-    localparam int WB_OFF_MULTIPLY = 13;   // multiply_pipeline_stages (4) + 2
+    localparam int WB_OFF_MULTIPLY = 15;   // multiply_pipeline_stages (4) + 4
                                            // + (drain groups (8) - 1)
-    localparam int WB_OFF_SFU      = 26;   // dispatch_pkg::SFU_OCCUPANCY (24)
-                                           // + 2 remaining REGISTERED edges
-    localparam int WB_OFF_DIVIDE   = 277;  // dispatch_pkg::DIV_WC_COMPUTE
-                                           // (272) + 5 — the WORST-CASE slot;
+    localparam int WB_OFF_SFU      = 28;   // dispatch_pkg::SFU_OCCUPANCY (24)
+                                           // + 4 remaining REGISTERED edges
+    localparam int WB_OFF_DIVIDE   = 279;  // dispatch_pkg::DIV_WC_COMPUTE
+                                           // (272) + 7 — the WORST-CASE slot;
                                            // the actual drain is usually far
                                            // earlier and opportunistic (§4.6)
     // A reservable SHLD claims the deterministic scratchpad-path slot: the
-    // §4.3 fast-path distance (11 at the default geometry — 2 + ceil(32/8) +
+    // §4.3 fast-path distance (13 at the default geometry — 4 + ceil(32/8) +
     // 1 + bram latency + 32/banks + 1) PLUS one hold-margin cycle. The margin
     // is what makes the slot robust rather than knife-edge: the SMEM unit is
     // exempt from the §4.7 freeze while the bitmap is not, so a stall
     // elapsing mid-flight skews arrival by ±1 and the margin turns every
     // reachable skew into early-or-on-time, which the unit's deadline hold
     // absorbs.
-    localparam int WB_OFF_SHLD     = 12;
+    localparam int WB_OFF_SHLD     = 14;
 
-    // The SHLD fast-path POP distance: issue->accept (2) + the addr-gen beats
-    // (ceil(WARP_SIZE / num_ldst_units) = 4) + the FIFO pop (1) = 7 at the
-    // default geometry — the sim's `smem_pop_offset_`. WB_OFF_SHLD above says
-    // WHERE a reserved load's writeback lands; this says WHEN that load wants
+    // The SHLD fast-path POP distance: elig->accept (4 — the three-rank
+    // stage's four registered edges to the dispatch face) + the addr-gen
+    // beats (ceil(WARP_SIZE / num_ldst_units) = 4) + the FIFO pop (1) = 9 at
+    // the default geometry — the sim's `smem_pop_offset_`. WB_OFF_SHLD above
+    // says WHERE a reserved load's writeback lands; this says WHEN that load wants
     // the single-in-flight scratchpad unit, and it is what the pipelined
     // half of the §4.3 reservability predicate looks ahead by: a load whose
     // pop lands after the previous reserved load's writeback frees the unit
     // runs the fast path back-to-back, so an occupied path does not forfeit
     // the reservation.
-    localparam int POP_OFF_SHLD    = 7;
+    localparam int POP_OFF_SHLD    = 9;
 
     // ---- per-unit issue spacing (spec §4.3 unit_busy_ countdowns) ----------
     // Cycles for which a unit refuses a SECOND issue after one it accepted —
@@ -147,12 +174,21 @@ package issue_pkg;
     // DIVIDE has no compile-time spacing: its occupancy is data-dependent
     // (radix-2 early-out per lane group) and drain-dependent, so the scheduler
     // gates DIV issue on `countdown OR divide_unit.busy_q`. The countdown is
-    // the issue→accept TRAVEL WINDOW — the three registered edges
-    // scheduler→opcol→unit during which the unit's busy bit is not yet
-    // observable. The value is EXACT rather than approximate because it is
+    // the elig->accept TRAVEL WINDOW — the registered edges elig -> select ->
+    // act -> operand collect -> unit during which the unit's busy bit is not
+    // yet observable. The value is EXACT rather than approximate because it is
     // load-bearing: the window is the only thing that refuses a second DIV
-    // issued before busy_q has risen (spec §4.3).
-    localparam int DIV_TRAVEL_WINDOW = 3;
+    // decided before busy_q has risen (spec §4.3). An evaluation at N reaches
+    // the unit's face at N+4 and its busy bit is observable from N+5, so the
+    // window covers N+1..N+4 and hands off at N+5.
+    //
+    // ARMING NOTE, shared by all four countdowns above and this one: the
+    // issue stage arms them from its ACT rank, TWO cycles after the ELIG
+    // evaluation they belong to, and both intervening cycles are covered by
+    // the stage's depth-2 in-flight bypass instead (the SELECT-rank record at
+    // N+1, the ACT-rank record at N+2) — so each is armed with its constant
+    // MINUS TWO and the gate's `> 1` test is unchanged.
+    localparam int DIV_TRAVEL_WINDOW = 5;
 
     // ---- the instruction-buffer head entry (spec §4.2/§4.3) ----------------
     typedef struct packed {

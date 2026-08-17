@@ -26,8 +26,10 @@ module ws_sb_pair #(
     input  logic                                   rst_n,
 
     // ---- scheduler upstream faces (TB-driven) -----------------------------
-    input  logic [NUM_WARPS-1:0]                   hd_valid_q,
-    input  logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd_entry_q,
+    input  logic [NUM_WARPS-1:0]                   hd0_valid_q,
+    input  logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd0_entry_q,
+    input  logic [NUM_WARPS-1:0]                   hd1_valid_q,
+    input  logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd1_entry_q,
     input  logic [NUM_WARPS-1:0][dispatch_pkg::LANES-1:0] mask_q,
     output logic [NUM_WARPS-1:0]                   hd_pop,
     input  logic                                   deact_valid_q,
@@ -107,8 +109,10 @@ module ws_sb_pair #(
     ) u_sched (
         .clk                       (clk),
         .rst_n                     (rst_n),
-        .hd_valid_q                (hd_valid_q),
-        .hd_entry_q                (hd_entry_q),
+        .hd0_valid_q               (hd0_valid_q),
+        .hd0_entry_q               (hd0_entry_q),
+        .hd1_valid_q               (hd1_valid_q),
+        .hd1_entry_q               (hd1_entry_q),
         .mask_q                    (mask_q),
         .hd_pop                    (hd_pop),
         .deact_valid_q             (deact_valid_q),

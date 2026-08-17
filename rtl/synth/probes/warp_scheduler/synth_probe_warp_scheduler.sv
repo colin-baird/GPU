@@ -90,7 +90,8 @@ module synth_probe_warp_scheduler (
 
     // ---- narrow stimulus: one control chain, disjoint slices per field -----
     localparam int unsigned F_HDV    = 0;
-    localparam int unsigned F_BSC    = F_HDV    + NW;
+    localparam int unsigned F_HD1V   = F_HDV    + NW;
+    localparam int unsigned F_BSC    = F_HD1V   + NW;
     localparam int unsigned F_RDZ    = F_BSC    + NW;
     localparam int unsigned F_DEACTW = F_RDZ    + NW;
     localparam int unsigned F_TSZ    = F_DEACTW + WARP_W;
@@ -108,7 +109,7 @@ module synth_probe_warp_scheduler (
     localparam int unsigned F_CCW    = F_TCW    + WARP_W;
     localparam int unsigned F_GDW    = F_CCW    + WARP_W;
     localparam int unsigned F_ERW    = F_GDW    + WARP_W;
-    localparam int unsigned CTRL_W   = F_ERW    + WARP_W;          // 91
+    localparam int unsigned CTRL_W   = F_ERW    + WARP_W;          // 99
 
     logic [CTRL_W-1:0] ctrl_q;
 
@@ -161,9 +162,14 @@ module synth_probe_warp_scheduler (
     end
 
     // ---- wide stimulus: one chain, disjoint slices per face ----------------
+    // Both face entries ride the wide chain in DISJOINT slices, exactly as the
+    // single face did: the two-deep head face is two independent 872-bit
+    // stimulus bodies, not one replicated body, so the fitter cannot collapse
+    // hd1's cone into hd0's and flatter the scan's real fan-in.
     localparam int unsigned D_HDE  = 0;
-    localparam int unsigned D_MASK = D_HDE + NW * IB_W;            // 872
-    localparam int unsigned DATA_W = D_MASK + NW * LANES;          // 1128
+    localparam int unsigned D_HD1E = D_HDE  + NW * IB_W;           // 872
+    localparam int unsigned D_MASK = D_HD1E + NW * IB_W;           // 1744
+    localparam int unsigned DATA_W = D_MASK + NW * LANES;          // 2000
 
     logic [DATA_W-1:0] data_q;
     always_ff @(posedge clk) begin
@@ -237,8 +243,10 @@ module synth_probe_warp_scheduler (
     ) u_sched (
         .clk                       (clk),
         .rst_n                     (rst_n),
-        .hd_valid_q                (ctrl_r_q[F_HDV +: NW]),
-        .hd_entry_q                (data_r_q[D_HDE +: NW*IB_W]),
+        .hd0_valid_q               (ctrl_r_q[F_HDV  +: NW]),
+        .hd0_entry_q               (data_r_q[D_HDE  +: NW*IB_W]),
+        .hd1_valid_q               (ctrl_r_q[F_HD1V +: NW]),
+        .hd1_entry_q               (data_r_q[D_HD1E +: NW*IB_W]),
         .mask_q                    (mask_in),
         .hd_pop                    (hd_pop),
         .deact_valid_q             (deact_v_q),

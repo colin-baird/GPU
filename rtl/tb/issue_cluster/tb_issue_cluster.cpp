@@ -34,8 +34,37 @@
 // pending discipline guarantees no reader can issue between a writer's commit
 // and this update.
 //
-// Hazards guarded as counterfactuals: a bitmap that let a divide's 277-slot
-// and a later ALU's 6-slot both stand would put two due writebacks on an
+// THE ISSUE STAGE IS PIPELINED IN THREE RANKS (§4.3). A face presented during
+// cycle N is EVALUATED that cycle (ELIG), a warp is SELECTED out of the
+// resulting verdict pair at N+1 — the cycle its buffer pops — and that
+// selection ACTS at N+2 (the scoreboard set, the bitmap reservation, the
+// countdown arming), standing on the issue face at N+3. Two consequences run
+// through every arm below:
+//
+//   - EVERY §4.7 OFFSET IS MEASURED FROM THE ELIG CYCLE, one BEFORE the pop the
+//     TB observes. The offsets are therefore the spec's table plus the two
+//     extra registered edges the three-rank stage adds (§4.7 derives its table
+//     against three): ALU 8, MULTIPLY 15, SFU 28, DIVIDE 279. Absolute
+//     schedules are unchanged — the anchor moved back by one and every offset
+//     grew by one — which is why the modeled fixed units below still present
+//     at `pop + offset - 1`.
+//   - A FACE PLACED AT N IS SELECTABLE AT N+1, NOT AT N. Every arm that enables
+//     a warp and expects a decision runs that evaluation cycle first.
+//
+// The ACT rank is still exactly one cycle after the pop, so the TB carries the
+// same one-entry in-flight record the stage does (see `InFlight`) and the
+// continuous set-face and pending-plane checks are unchanged.
+//
+// THE HEAD FACE IS TWO ENTRIES DEEP (spec §4.2/§4.3): hd0 is the warp's next
+// instruction and hd1 the one behind it, and ONE POP ADVANCES THE PAIR BY ONE.
+// The front-end model below presents `prog[pc]` and `prog[pc + 1]`, which
+// satisfies that obligation by construction, and every cycle asserts it
+// (`issue_tb::check_advance`) so a scenario that hides a warp's head out from
+// under a pop is reported as a TB bug rather than silently feeding the DUT an
+// entry no producer could have presented.
+//
+// Hazards guarded as counterfactuals: a bitmap that let a divide's 278-slot
+// and a later ALU's 7-slot both stand would put two due writebacks on an
 // arbiter with no fairness mechanism to resolve them; a scoreboard clear that
 // arrived a cycle early would let a RAW reader issue before its operand was
 // committed; a barrier release that ran on a stalled cycle would release warps
@@ -78,9 +107,13 @@ constexpr int kLanes = dispatch_tb::kLanes;
 constexpr int kNumRegs = dispatch_tb::kNumRegs;
 
 // ---- §4.7 issue→writeback offsets (issue_pkg's, restated) ------------------
-constexpr int kOffMul = 13;
-constexpr int kOffSfu = 26;
-constexpr int kOffDiv = 277;
+// Measured from the ELIG cycle, which is `kEligLead` cycles before the pop the
+// TB observes.
+constexpr int kOffMul = 15;
+constexpr int kOffSfu = 28;
+constexpr int kOffDiv = 279;
+constexpr int kOffAlu = 8;
+constexpr int kEligLead = 1;
 
 // ---- unit-local op encodings (dispatch_pkg's, restated) --------------------
 // ALU: op[9:8] = class (0 = ARITH), op[4] = second source is imm, op[3:0] =
@@ -110,7 +143,7 @@ struct Packet {
 // EXACTLY the slot their issue reserved (§4.3's binding bitmap) — the
 // legality obligation any driver of those faces owes. The queue holds more
 // than one because a unit's issue spacing is shorter than its writeback
-// offset (MULTIPLY: spacing 8, offset 13), so two results can be in flight;
+// offset (MULTIPLY: spacing 8, offset 15), so two results can be in flight;
 // their slots are distinct and ordered, so the head is always the earliest.
 struct FixedModel {
     std::deque<std::pair<int, Packet> > q;
@@ -129,21 +162,44 @@ struct Obs {
     bool stall = false;
 };
 
+// The issue stage is pipelined decide -> act (§4.3): a warp's buffer pops on
+// the cycle it is DECIDED, and that decision's scoreboard set — and every
+// other act-rank effect — stands one cycle later. The TB therefore carries the
+// same one-entry record the stage does, so it can check the set face against
+// the decision it actually belongs to. A frozen cycle acts on nothing and
+// HOLDS the record, which is what makes the effect land exactly once however
+// long the stall runs.
+struct InFlight {
+    bool valid = false;
+    int warp = -1;
+    Entry e;
+};
+
 class Cluster {
 public:
     Vissue_cluster d;
     Rng rng;
 
     // ---- the front end this TB stands in for (D4) --------------------------
+    // Two entries deep per warp: hd0 = prog[pc], hd1 = prog[pc + 1]. A pop
+    // advances `pc` by one, so hd1 of the popping cycle really is hd0 of the
+    // next — the producer contract, satisfied by construction and asserted
+    // every cycle.
     std::vector<Entry> prog[kNumWarps];
     size_t pc[kNumWarps] = {};
     bool head_en[kNumWarps] = {};
     uint32_t warp_mask[kNumWarps] = {};
+    issue_tb::Face face;
+    issue_tb::Face prev_face;
+    uint32_t prev_pop = 0;
+    bool have_prev = false;
 
     // ---- the functional reference -----------------------------------------
     uint32_t regs_[kNumWarps][kLanes][kNumRegs] = {};
     bool pend_ref[kNumWarps][kNumRegs] = {};
     std::deque<Packet> wbq[kNumWarps][kNumRegs];
+    // The decision sitting in the issue stage's ACT rank (see InFlight).
+    InFlight in_flight;
     uint64_t sets = 0;
     uint64_t clears = 0;
 
@@ -186,8 +242,12 @@ public:
     }
 
     void zero_inputs() {
-        d.hd_valid_q = 0;
-        for (int i = 0; i < kEntWords; i++) d.hd_entry_q[i] = 0;
+        d.hd0_valid_q = 0;
+        d.hd1_valid_q = 0;
+        for (int i = 0; i < kEntWords; i++) {
+            d.hd0_entry_q[i] = 0;
+            d.hd1_entry_q[i] = 0;
+        }
         for (int w = 0; w < kNumWarps; w++) d.mask_q[w] = 0xFFFFFFFFu;
         d.rdz_clear = 0;
         d.panic_issue_inhibit = 0;
@@ -389,17 +449,33 @@ public:
     // =====================================================================
 
     void drive() {
-        uint32_t words[kEntWords] = {};
-        uint32_t valid = 0;
+        face.clear();
         for (int w = 0; w < kNumWarps; w++) {
-            if (head_valid(w)) {
-                pack_entry(words, w, prog[w][pc[w]]);
-                valid |= (1u << w);
-            }
+            const bool v0 = head_valid(w);
+            const bool v1 = head_en[w] && pc[w] + 1 < prog[w].size();
+            face.set(w, v0, v0 ? prog[w][pc[w]] : Entry(),
+                     v1, v1 ? prog[w][pc[w] + 1] : Entry());
             d.mask_q[w] = warp_mask[w];
         }
-        for (int i = 0; i < kEntWords; i++) d.hd_entry_q[i] = words[i];
-        d.hd_valid_q = valid;
+        if (have_prev) {
+            const int bad = issue_tb::check_advance(prev_face, prev_pop, face);
+            if (bad >= 0) {
+                INFO("cycle " << cycle << " warp " << bad);
+                FAIL("the TB broke the two-deep face contract: hd1 of a popping "
+                     "cycle must be hd0 of the next");
+            }
+        }
+        uint32_t words0[kEntWords];
+        uint32_t words1[kEntWords];
+        uint32_t valid0 = 0;
+        uint32_t valid1 = 0;
+        face.pack(words0, words1, valid0, valid1);
+        for (int i = 0; i < kEntWords; i++) {
+            d.hd0_entry_q[i] = words0[i];
+            d.hd1_entry_q[i] = words1[i];
+        }
+        d.hd0_valid_q = valid0;
+        d.hd1_valid_q = valid1;
 
         const bool gather_valid = gather_force || gather_present;
         d.wbr_valid_q = gather_valid ? 1 : 0;
@@ -484,6 +560,7 @@ public:
         // At most one warp issues per cycle (§4.3), and nothing issues on a
         // frozen cycle.
         const uint32_t pops = d.hd_pop;
+        prev_pop = pops;
         REQUIRE((pops & (pops - 1)) == 0u);
         if (o.stall) {
             REQUIRE(pops == 0u);
@@ -496,19 +573,25 @@ public:
             }
         }
 
-        // §8's set face carries the whole arming rule: `has_rd && rd != 0`.
         Entry issued;
-        if (o.popped) {
-            issued = prog[o.pop_warp][pc[o.pop_warp]];
-            const bool arms = issued.has_rd && issued.rd != 0;
-            CHECK(d.sb_set_en == (arms ? 1 : 0));
-            if (arms) {
-                CHECK(d.sb_set_warp == static_cast<uint32_t>(o.pop_warp));
-                CHECK(d.sb_set_reg == issued.rd);
+        if (o.popped) issued = prog[o.pop_warp][pc[o.pop_warp]];
+
+        // §8's set face carries the whole arming rule (`has_rd && rd != 0`),
+        // and it belongs to the decision in the ACT rank — the one decided on
+        // the previous non-frozen cycle, not the one popping now.
+        const bool act_fires = !o.stall && in_flight.valid;
+        const bool act_arms = act_fires && in_flight.e.has_rd
+                                        && in_flight.e.rd != 0;
+        if (act_fires) {
+            INFO("cycle " << cycle << " acting for warp " << in_flight.warp);
+            CHECK(d.sb_set_en == (act_arms ? 1 : 0));
+            if (act_arms) {
+                CHECK(d.sb_set_warp == static_cast<uint32_t>(in_flight.warp));
+                CHECK(d.sb_set_reg == in_flight.e.rd);
             }
         } else if (d.sb_set_en) {
             INFO("cycle " << cycle);
-            FAIL("the scoreboard set face armed on a cycle nothing issued");
+            FAIL("the scoreboard set face armed on a cycle nothing acted");
         }
 
         // The committed writeback pulse: §8's clear, one cycle after the
@@ -560,15 +643,21 @@ public:
             }
         }
 
+        // The pending bit itself lands at the ACT rank's edge, one cycle
+        // after the decision's own — the plane check above reads the same
+        // schedule out of the DUT.
+        if (act_arms) {
+            REQUIRE(!pend_ref[in_flight.warp][in_flight.e.rd]);
+            pend_ref[in_flight.warp][in_flight.e.rd] = true;
+            sets++;
+        }
+
         if (o.popped) {
             const int w = o.pop_warp;
             pc[w]++;
             issue_count++;
             issues_per_warp[w]++;
             if (issued.has_rd && issued.rd != 0) {
-                REQUIRE(!pend_ref[w][issued.rd]);
-                pend_ref[w][issued.rd] = true;
-                sets++;
                 Packet p;
                 p.warp = static_cast<uint32_t>(w);
                 p.dest = issued.rd;
@@ -584,15 +673,26 @@ public:
             }
         }
 
+        // The record advances on non-frozen cycles only.
+        if (!o.stall) {
+            in_flight.valid = o.popped;
+            in_flight.warp = o.pop_warp;
+            in_flight.e = issued;
+        }
+
+        prev_face = face;
+        have_prev = true;
         cycle++;
         return o;
     }
 
     // A modeled unit's result becomes valid on the cycle its issue reserved:
-    // queued at the issue cycle's edge with offset-1, one decrement per
-    // non-frozen cycle, presenting when it reaches zero = issue + offset.
+    // the §4.7 offset counts from the ELIG cycle, one before the pop observed
+    // here, so the slot is `pop + offset - kEligLead`. Queued at the pop
+    // cycle's edge with that distance less one, one decrement per non-frozen
+    // cycle, presenting when it reaches zero.
     void arm_fixed(int idx, const Packet& p, int offset) {
-        fixed[idx].q.push_back(std::make_pair(offset - 1, p));
+        fixed[idx].q.push_back(std::make_pair(offset - kEligLead - 1, p));
     }
 
     // Steps until warp `w` pops an instruction, returning the cycle index of
@@ -685,30 +785,37 @@ TEST_CASE("issue_cluster: reset leaves the loop quiet", "[rtl][issue_cluster]") 
 // The bitmap is binding across units (§4.3, §4.7)
 // ===========================================================================
 
-TEST_CASE("issue_cluster: a divide's 277-slot refuses the ALU issued 271 later",
+TEST_CASE("issue_cluster: a divide's 279-slot refuses the ALU evaluated 271 later",
           "[rtl][issue_cluster]") {
-    // §4.7's offsets: a DIVIDE issued at cycle D claims absolute writeback
-    // cycle D+277 (its WORST case, §4.6); an ALU issued at cycle A claims
-    // A+6. They name the same cycle when A = D+271 — the longest-range entry
-    // in the bitmap and the only cross-unit pair that reaches it. The
-    // scheduler must refuse the ALU on that cycle and admit it on the next,
-    // and must do so even though the real divide drained its result long
-    // before: the reservation is binding, not a prediction.
+    // §4.7's offsets: a DIVIDE evaluated at ELIG cycle D claims absolute
+    // writeback cycle D+279 (its WORST case, §4.6); an ALU evaluated at A
+    // claims A+8. They name the same cycle when A = D+271 — the longest-range
+    // entry in the bitmap and the only cross-unit pair that reaches it. The
+    // scheduler must refuse the ALU on the cycle that evaluation is selected
+    // and admit it on the next, and must do so even though the real divide
+    // drained its result long before: the reservation is binding, not a
+    // prediction.
     Cluster h(tb_seed());
     h.prog[0].push_back(divu(5, 1, 2));
     h.prog[1].push_back(alu_op(kAluAdd, 9, 0, 0));
     h.enable_only({0});
 
-    const uint64_t d_cycle = h.step_until_pop(0, 8);
+    const uint64_t d_pop = h.step_until_pop(0, 8);
+    const uint64_t d_elig = d_pop - kEligLead;
 
     // Idle up to the collision cycle; warp 1's head stays hidden so nothing
-    // claims a slot in between.
+    // claims a slot in between. (Warp 0's buffer held one instruction, so its
+    // hd1 was invalid when it popped and it may legitimately go empty.)
     h.enable_only({});
-    while (h.cycle < d_cycle + 271) h.step();
+    while (h.cycle < d_elig + (kOffDiv - kOffAlu)) h.step();
 
-    // Warp 1's ALU aims at (D+271) + 6 = D+277, which the divide owns.
+    // Warp 1's ALU is EVALUATED at D+271 and aims at (D+271) + 8 = D+279,
+    // which the divide owns. The evaluation cycle itself selects nothing —
+    // the verdict does not exist until its edge.
     h.enable_only({1});
     Obs o = h.step();
+    CHECK(o.popped == false);
+    o = h.step();
     CHECK(o.popped == false);
     CHECK(h.diag(1) == ISO_UNIT_BUSY_ALU);
 
@@ -726,18 +833,24 @@ TEST_CASE("issue_cluster: a divide's 277-slot refuses the ALU issued 271 later",
 
 TEST_CASE("issue_cluster: a RAW reader issues exactly one cycle after the clear",
           "[rtl][issue_cluster]") {
-    // §8's minimum RAW latency, measured through the whole loop: the writer
-    // issues at A, the ALU's result reaches the arbiter at A+6 (§4.7's offset
-    // 6), the committed pulse stands at A+7, the pending bit clears at that
-    // cycle's edge, and the first scan that sees it cleared is A+8. The reader
-    // is refused for exactly seven cycles, every one of them diagnosed
-    // SCOREBOARD rather than a structural gate.
+    // §8's minimum RAW latency, measured through the whole loop: the writer is
+    // EVALUATED at A-1 and SELECTED at A, the ALU's result reaches the arbiter
+    // at (A-1)+8 (§4.7's offset 8 — the issue stage's three ranks are three of
+    // its five registered edges), the committed pulse stands one cycle later,
+    // the pending bit clears at that cycle's edge, and the first EVALUATION
+    // that sees it cleared is the cycle after that — so the reader is selected
+    // two cycles after the clear, not one. That extra cycle is the one
+    // structural cost of registering eligibility a rank early (the module's
+    // own enumeration puts it exactly here), and it is conservative: the
+    // reader is late, never early. Every refused cycle is diagnosed SCOREBOARD
+    // rather than a structural gate.
     Cluster h(tb_seed());
     h.prog[0].push_back(alu_op(kAluAdd, 5, 0, 0));
     h.prog[0].push_back(alu_op(kAluAdd, 6, 5, 0));
     h.enable_only({0});
 
     const uint64_t a = h.step_until_pop(0, 8);
+    const uint64_t w_elig = a - kEligLead;
     int blocked = 0;
     uint64_t clear_cycle = 0;
     uint64_t reader_cycle = 0;
@@ -753,10 +866,9 @@ TEST_CASE("issue_cluster: a RAW reader issues exactly one cycle after the clear"
         blocked++;
         CHECK(h.diag(0) == ISO_SCOREBOARD);
     }
-    CHECK(blocked == 7);
-    CHECK(clear_cycle == a + 7);
-    CHECK(reader_cycle == a + 8);
-    CHECK(reader_cycle == clear_cycle + 1);
+    CHECK(blocked == 9);
+    CHECK(clear_cycle == w_elig + kOffAlu + 1);
+    CHECK(reader_cycle == clear_cycle + 2);
 
     // The reader's operands really are the committed values — the continuous
     // dispatch-operand check covers it; here just drain both writebacks.
@@ -769,7 +881,10 @@ TEST_CASE("issue_cluster: a WAW writer waits for the first writer's commit",
           "[rtl][issue_cluster]") {
     // §4.3's eligibility conjunction covers the destination as well as the
     // sources: a second writer of one register cannot issue while the first is
-    // outstanding, on exactly the RAW schedule.
+    // outstanding, on exactly the RAW schedule — the writer selected at A, its
+    // commit pulse at (A-1)+8+1, and the second writer selected two cycles
+    // after that, since the ELIG rank that first reads the cleared bit is one
+    // cycle ahead of the selection it permits.
     Cluster h(tb_seed());
     h.prog[0].push_back(alu_op(kAluAdd, 5, 0, 0));
     h.prog[0].push_back(lui(5, 0x1234));
@@ -788,8 +903,8 @@ TEST_CASE("issue_cluster: a WAW writer waits for the first writer's commit",
         blocked++;
         CHECK(h.diag(0) == ISO_SCOREBOARD);
     }
-    CHECK(blocked == 7);
-    CHECK(second == a + 8);
+    CHECK(blocked == 9);
+    CHECK(second == a - kEligLead + kOffAlu + 3);
 
     // Both writes land, in order, through the real port.
     h.steps(12);
@@ -807,19 +922,24 @@ TEST_CASE("issue_cluster: a real wb_stall freezes the barrier release",
     // source taking the port while a due reserved-slot writeback must hold —
     // by presenting the gather face on the cycle a real ALU result comes due.
     //
-    // Schedule: warps 0..6 arrive at their barriers first. Warp 7 then issues
-    // an ALU op at cycle A (result due at A+6, §4.7) and its BARRIER at A+5,
-    // so all eight have arrived by A+5's edge and the release scan is A+6 —
-    // exactly the cycle the gather face preempts. Nothing may move while that
-    // stall stands, and the release must land intact after it.
+    // Schedule: warps 0..6 arrive at their barriers first. Warp 7 is then
+    // SELECTED an ALU op at cycle A — evaluated at A-1, so its result is due
+    // at (A-1)+8 = A+7 (§4.7) — and its BARRIER at A+6, so all eight have
+    // arrived by A+6's edge and the release scan is A+7, exactly the cycle the
+    // gather face preempts. Nothing may move while that stall stands, and the
+    // release must land intact after it.
+    //
+    // Warp 7's BARRIER is appended to its program only once its ALU op has
+    // issued: a warp's head face may go empty when its buffer empties, but it
+    // may not be withdrawn from under a pop (§4.2's two-deep advance contract),
+    // and the parked warps are therefore left presenting throughout — being
+    // parked, they cannot issue anyway.
     Cluster h(tb_seed());
     for (int w = 0; w < 7; w++) {
         h.prog[w].push_back(barrier());
         h.prog[w].push_back(alu_op(kAluAdd, 2, 0, 0));
     }
     h.prog[7].push_back(alu_op(kAluAdd, 1, 0, 0));
-    h.prog[7].push_back(barrier());
-    h.prog[7].push_back(alu_op(kAluAdd, 2, 0, 0));
 
     // Seven arrivals, one per cycle (a parked warp's next op cannot issue, so
     // every pop in this window is a BARRIER).
@@ -829,18 +949,16 @@ TEST_CASE("issue_cluster: a real wb_stall freezes the barrier release",
         if (h.step().popped) arrivals++;
     }
     CHECK(arrivals == 7);
-    h.enable_only({});
     h.steps(2);
     for (int w = 0; w < 7; w++) CHECK(h.diag(w) == ISO_AT_BARRIER);
 
-    // Warp 7's ALU op at A; its head then hides for four cycles so the BARRIER
-    // lands at A+5.
-    h.enable_only({7});
+    // Warp 7's ALU op at A. Its buffer then empties by ISSUING, so the warp
+    // presents nothing until its BARRIER is appended.
+    h.head_en[7] = true;
     const uint64_t a = h.step_until_pop(7, 8);
-    h.enable_only({});
-    while (h.cycle < a + 5) h.step();
+    while (h.cycle < a + kOffAlu - 3) h.step();
 
-    // Arm the gather face: idle-legal until the ALU result comes due at A+6,
+    // Arm the gather face: idle-legal until the ALU result comes due at A+7,
     // and preempting on that cycle is what makes the §4.7 stall.
     h.gather_pkt.warp = 0;
     h.gather_pkt.dest = kGatherDest;
@@ -848,16 +966,20 @@ TEST_CASE("issue_cluster: a real wb_stall freezes the barrier release",
     for (int i = 0; i < kLanes; i++) h.gather_pkt.data.lane[i] = 0xA5A50000u + i;
     h.gather_force = true;
 
-    // A+5: warp 7's BARRIER issues; the eighth arrival lands at this edge.
-    h.enable_only({7});
+    // A+5 is the BARRIER's ELIG rank and A+6 its selection: the eighth arrival
+    // lands at that edge.
+    h.prog[7].push_back(barrier());
+    h.prog[7].push_back(alu_op(kAluAdd, 2, 0, 0));
     Obs o = h.step();
+    CHECK(h.cycle == a + kOffAlu - 2);
+    CHECK(o.popped == false);
+    o = h.step();
     REQUIRE(o.popped);
     CHECK(o.pop_warp == 7);
     CHECK(o.stall == false);
 
-    // A+6 onward: the ALU result is due, the gather takes the port, and the
+    // A+7 onward: the ALU result is due, the gather takes the port, and the
     // whole issue stage is frozen — the release cannot run.
-    h.enable_only({0, 1, 2, 3, 4, 5, 6, 7});
     const int kStallLen = 5;
     for (int i = 0; i < kStallLen; i++) {
         INFO("stall cycle " << i << " (absolute " << h.cycle << ")");
@@ -891,12 +1013,15 @@ TEST_CASE("issue_cluster: an ECALL retires its warp at dispatch and drops it "
           "from the barrier count", "[rtl][issue_cluster]") {
     // §6.5: ECALL is not issue-consumed — it dispatches, and the hardware
     // marks the warp inactive AT DISPATCH. The retirement pulse therefore
-    // stands two registered edges after the issue decision (issue at E → issue
-    // face at E+1 → dispatch face at E+2), the scheduler applies it on that
-    // cycle, and the warp is ineligible from E+3.
+    // stands three registered edges after the SELECTION (select at E → act at
+    // E+1 → issue face at E+2 → dispatch face at E+3 — the ranks the ELIG
+    // split added sit BEFORE the selection and move none of these), the
+    // scheduler applies it on that cycle, and the warp is ineligible from E+4.
     Cluster h(tb_seed());
+    // Warp 3's post-ECALL op is appended only after the ECALL has issued: a
+    // buffer may empty by issuing, but a face may not be withdrawn from under
+    // a pop (§4.2's two-deep advance contract).
     h.prog[3].push_back(ecall());
-    h.prog[3].push_back(alu_op(kAluAdd, 1, 0, 0));
     for (int w = 0; w < kNumWarps; w++) {
         if (w == 3) continue;
         h.prog[w].push_back(barrier());
@@ -905,16 +1030,19 @@ TEST_CASE("issue_cluster: an ECALL retires its warp at dispatch and drops it "
 
     h.enable_only({3});
     const uint64_t e = h.step_until_pop(3, 8);
-    h.enable_only({});           // hide warp 3's next head across the shadow
+    h.prog[3].push_back(alu_op(kAluAdd, 1, 0, 0));
+    h.enable_only({});           // ... and only presented again below
 
-    // E+1: the issue face carries the ECALL.
+    // E+2: the issue face carries the ECALL (E+1 was its act rank).
     CHECK(h.cycle == e + 1);
+    h.step();
+    CHECK(h.cycle == e + 2);
     CHECK(h.d.is_valid_q == 1);
     CHECK(h.issue_warp() == 3u);
 
-    // E+2: the dispatch face stands, and the retirement pulse stands with it.
+    // E+3: the dispatch face stands, and the retirement pulse stands with it.
     h.step();
-    CHECK(h.cycle == e + 2);
+    CHECK(h.cycle == e + 3);
     CHECK(h.d.dp_valid_q == 1);
     CHECK(h.dispatch_bundle().unit == Unit::kSystem);
     CHECK(h.dispatch_bundle().warp == 3u);
@@ -925,10 +1053,15 @@ TEST_CASE("issue_cluster: an ECALL retires its warp at dispatch and drops it "
     h.step();
     CHECK(h.d.deact_valid_q == 0);
 
-    // From E+3 the warp is off: its head is a perfectly eligible ALU op and
-    // the scan still refuses it, naming INACTIVE rather than any other gate.
+    // From E+4 the warp is off: its head is a perfectly eligible ALU op and
+    // the scan still refuses it, naming INACTIVE rather than any other gate —
+    // on the evaluation cycle and on the selection that follows it alike,
+    // since residency is a LIVE term in the SELECT rank.
     h.enable_only({3});
-    const Obs o = h.step();
+    Obs o = h.step();
+    CHECK(o.popped == false);
+    CHECK(h.diag(3) == ISO_INACTIVE);
+    o = h.step();
     CHECK(o.popped == false);
     CHECK(h.diag(3) == ISO_INACTIVE);
 
@@ -958,11 +1091,11 @@ TEST_CASE("issue_cluster: an ECALL retires its warp at dispatch and drops it "
 TEST_CASE("issue_cluster: a second divide is refused through the travel window "
           "and the unit's busy", "[rtl][issue_cluster]") {
     // §4.3/§4.6: the DIVIDE gate is `travel-window countdown OR busy_q`. The
-    // window is exactly the three registered edges scheduler→opcol→unit, so it
-    // covers precisely the cycles before the unit's own busy bit is observable
-    // (the unit captures at its FACE cycle A+2, so busy_q stands from A+3) —
-    // and from there the unit's occupancy holds the gate until its result has
-    // drained.
+    // window is exactly the registered edges elig→select→act→opcol→unit, so
+    // it covers precisely the cycles before the unit's own busy bit is
+    // observable (the unit captures at its FACE cycle A+3, three edges after
+    // the selection at A, so busy_q stands from A+4) — and from there the
+    // unit's occupancy holds the gate until its result has drained.
     Cluster h(tb_seed());
     h.prog[0].push_back(divu(5, 1, 2));
     h.prog[1].push_back(divu(6, 1, 2));
@@ -971,21 +1104,28 @@ TEST_CASE("issue_cluster: a second divide is refused through the travel window "
     const uint64_t a = h.step_until_pop(0, 8);
     h.enable_only({1});
 
-    // A+1 and A+2: the unit's busy is not yet observable, so the travel window
-    // is the only thing refusing the second divide.
-    for (int i = 1; i <= 2; i++) {
+    // A+1 is warp 1's ELIG rank — its verdict does not exist until this
+    // cycle's edge, so its diagnostic is still the empty buffer it was.
+    CHECK(h.d.dv_busy_q == 0);
+    Obs first = h.step();
+    CHECK(first.popped == false);
+
+    // A+2 .. A+3: the unit's busy is not yet observable, so the travel window
+    // (and, on A+2, the in-flight bypass that stands in for it before the act
+    // rank has armed anything) is the only thing refusing the second divide.
+    for (int i = 2; i <= 3; i++) {
         INFO("travel-window cycle " << i);
         CHECK(h.d.dv_busy_q == 0);
         const Obs o = h.step();
         CHECK(o.popped == false);
         CHECK(h.diag(1) == ISO_UNIT_BUSY_DIVIDE);
     }
-    // A+3: busy_q has taken over.
-    CHECK(h.cycle == a + 3);
+    // A+4: busy_q has taken over.
+    CHECK(h.cycle == a + 4);
     CHECK(h.d.dv_busy_q == 1);
 
     // The result drains OPPORTUNISTICALLY: the port is idle, so it is taken
-    // long before its reserved slot at A+277, and while it is NOT due (§4.7's
+    // long before its reserved slot at A+278, and while it is NOT due (§4.7's
     // tier 4).
     bool opportunistic = false;
     for (int i = 0; i < 200; i++) {
@@ -1020,8 +1160,10 @@ TEST_CASE("issue_cluster: a divide held off the port becomes due at its "
           "reserved slot", "[rtl][issue_cluster]") {
     // The other half of §4.6's drain: with the port continuously taken by an
     // LDST-typed source the buffered result waits, and `dv_due_q` asserts on
-    // exactly the reserved slot — issue + 277 (§4.7's offset table; the unit
-    // loads the distance at its FACE cycle A+2 and counts 275 from there).
+    // exactly the reserved slot — ELIG + 279 (§4.7's offset table), which is
+    // selection + 278. The unit itself is untouched by the extra rank: it loads
+    // its distance at its FACE cycle, which sits the same three edges after the
+    // selection as it always did.
     // From that cycle the collision is a real §4.7 writeback stall, and the
     // divide wins the port the moment the LDST source stops presenting.
     Cluster h(tb_seed());
@@ -1046,7 +1188,7 @@ TEST_CASE("issue_cluster: a divide held off the port becomes due at its "
         h.step();
     }
     REQUIRE(due_cycle != 0u);
-    CHECK(due_cycle == a + kOffDiv);
+    CHECK(due_cycle == a - kEligLead + kOffDiv);
     // A due writeback held while an LDST source takes the port IS §4.7's
     // stall — and the front end freezes on it.
     CHECK(h.d.wb_stall == 1);
@@ -1100,7 +1242,12 @@ TEST_CASE("issue_cluster: eight warps run a mixed program through the loop",
         h.prog[w].push_back(alu_op(kAluAdd, 11, 10, 9));
     }
 
-    for (int i = 0; i < 2600; i++) h.step();
+    // The budget carries the whole mix comfortably: every §8 dependency in it
+    // is one cycle longer than a single-cycle issue stage would make it (the
+    // registered-eligibility staleness, conservative by construction), and the
+    // divide's occupancy dominates regardless.
+    const int kSoakCycles = 3000;
+    for (int i = 0; i < kSoakCycles; i++) h.step();
 
     // Every warp made progress and none starved (loose round robin, §4.3).
     uint64_t min_issues = h.issues_per_warp[0];
@@ -1130,7 +1277,7 @@ TEST_CASE("issue_cluster: eight warps run a mixed program through the loop",
                    << " due-checked cycles " << h.due_checked);
     CHECK(h.stall_cycles > 0u);
     CHECK(h.dispatch_checks > 50u);
-    CHECK(h.due_checked >= 2600u);
+    CHECK(h.due_checked >= static_cast<uint64_t>(kSoakCycles));
 
     // Finally: read the whole program image back through the real read path.
     // Each warp issues one x0-destination ALU op per register, so the operand

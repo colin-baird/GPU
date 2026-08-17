@@ -40,10 +40,10 @@
 //
 // SCHEDULE, and the unit's DIVERGENCE LEDGER (the standing small-divergence
 // policy: registered here, sim + spec realign once at convergence).
-// Issue at N → the dispatch face stands during N+2 (opcol's dp_* rank plus
-// gprf_file's read-data registers) = EX0 → EX1 during N+3 → EX2 during
-// N+4 → EX3 during N+5 → fx_* presents during N+6, where the arbiter
-// consumes it.
+// Evaluate at N (the issue stage's ELIG rank) → the dispatch face stands
+// during N+4 (opcol's dp_* rank plus gprf_file's read-data registers) = EX0 →
+// EX1 during N+4 → EX2 during N+5 → EX3 during N+6 → fx_* presents during
+// N+7, where the arbiter consumes it.
 //   D1 (P35 rounds 3+7, USER-AUTHORIZED 2026-08-13) — **ADOPTED into the
 //       sim and the spec at the convergence realignment (same day)**: §4.7
 //       issue→arbiter offset 5 — the EX1/EX2 rank (round 3) bought the
@@ -57,9 +57,9 @@
 //       compute-and-select in one cycle (the fn result-select chain behind
 //       the shifter, the branch compares in series with the cond select, and
 //       the reduce→flush→output cone). Full pipelining is preserved. The
-//       §4.2 redirect asserts during EX3 = N+5, the branch shadow spans the
-//       five issue→resolve edges, and the scheduler's writeback bitmap
-//       reserves at offset 6 (TMEMRD included).
+//       §4.2 redirect asserts during EX3 = N+6, the branch shadow spans the
+//       six issue→resolve edges, and the scheduler's writeback bitmap
+//       reserves at offset 8 (TMEMRD included).
 // Ledger state: EMPTY — D1 and D2 both ADOPTED; sim, spec §4.6/§4.7 and the
 // reference traces all carry the four-stage offset-6 schedule.
 //
@@ -831,7 +831,8 @@ module alu_unit (
 
     // ---- the §4.7 single-entry result buffer --------------------------------
     // Captures at the end of EX3; presents (and is consumed) the following
-    // cycle — offset 6 from issue (ledger D2). Suppressed for x0/no-rd
+    // cycle — offset 8 from the issue stage's ELIG rank (ledger D2).
+    // Suppressed for x0/no-rd
     // (§4.7: no bitmap slot was reserved). The overwrite on the next
     // non-stalled edge is the natural clear (hold-until-take).
     always_ff @(posedge clk) begin

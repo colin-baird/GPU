@@ -28,14 +28,14 @@
 //     slice of the §4.7 result rank; the last group's landing marks the
 //     buffer valid and latches the warp/dest/mask sideband beside it.
 //
-// SCHEDULE (§4.7 offset form: STAGES + 2 + (GROUPS - 1) = 13 at the
-// 4-stage/4-lane shape this unit ships). Issue at N → the dispatch face
-// stands during N+2 (opcol's dp_* rank plus gprf_file's read-data
-// registers) = the FEED cycle for group 0 → group g feeds during N+2+g →
-// its products land in the result rank at the end of N+5+g → the last
-// group (g = GROUPS-1) lands at the end of N+2+(GROUPS-1)+3 and fx_*
-// presents during N+STAGES+2+(GROUPS-1) = N+13, where the arbiter
-// consumes it. The four stages are the wrapper's three registers plus the
+// SCHEDULE (§4.7 offset form: STAGES + 4 + (GROUPS - 1) = 15 at the
+// 4-stage/4-lane shape this unit ships). Evaluate at N (the issue stage's
+// ELIG rank) → the dispatch face stands during N+4 (opcol's dp_* rank plus
+// gprf_file's read-data registers) = the FEED cycle for group 0 → group g
+// feeds during N+4+g → its products land in the result rank at the end of
+// N+6+g → the last group (g = GROUPS-1) lands at the end of
+// N+4+(GROUPS-1)+3 and fx_* presents during N+STAGES+4+(GROUPS-1) = N+15,
+// where the arbiter consumes it. The four stages are the wrapper's three registers plus the
 // result rank.
 //
 // DIVERGENCE LEDGER (the standing small-divergence policy).

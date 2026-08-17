@@ -64,14 +64,20 @@ module issue_cluster #(
     input  logic                                   rst_n,
 
     // ---- instruction-buffer head face in (REGISTERED forward) -------------
-    // PROVISIONAL (D4): the per-warp buffers belong to fetch/decode. One head
-    // entry per warp, flat (`issue_pkg::ib_entry_t` per slice), with the
-    // per-warp active mask riding beside it (D3).
-    input  logic [NUM_WARPS-1:0]                   hd_valid_q,
-    input  logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd_entry_q,
+    // PROVISIONAL (D4 as revised): the per-warp buffers belong to
+    // fetch/decode. TWO entries per warp — `hd0` the head, `hd1` the one
+    // behind it — flat (`issue_pkg::ib_entry_t` per slice), with the per-warp
+    // active mask riding beside them (D3). The two-deep face is what lets the
+    // three-rank issue path sustain one issue per cycle from a single warp;
+    // `issue_pkg` states the contract.
+    input  logic [NUM_WARPS-1:0]                   hd0_valid_q,
+    input  logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd0_entry_q,
+    input  logic [NUM_WARPS-1:0]                   hd1_valid_q,
+    input  logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd1_entry_q,
     input  logic [NUM_WARPS-1:0][dispatch_pkg::LANES-1:0] mask_q,
     // Buffer pop out (COMBINATIONAL backward): the selected warp's one-cycle
-    // pulse; nothing pops on a frozen or inhibited cycle.
+    // pulse, advancing that warp's pair by one; nothing pops on a frozen or
+    // inhibited cycle.
     output logic [NUM_WARPS-1:0]                   hd_pop,
 
     // ---- front-end control in --------------------------------------------
@@ -307,8 +313,10 @@ module issue_cluster #(
     ) u_sched (
         .clk                       (clk),
         .rst_n                     (rst_n),
-        .hd_valid_q                (hd_valid_q),
-        .hd_entry_q                (hd_entry_q),
+        .hd0_valid_q               (hd0_valid_q),
+        .hd0_entry_q               (hd0_entry_q),
+        .hd1_valid_q               (hd1_valid_q),
+        .hd1_entry_q               (hd1_entry_q),
         .mask_q                    (mask_q),
         .hd_pop                    (hd_pop),
         .deact_valid_q             (deact_valid_q),

@@ -3464,8 +3464,12 @@ warp scheduler + scoreboard pair. `dispatch_pkg` holds what the issue stage PROD
 `dispatch_bundle_t` and the unit-local `op` encodings); this holds what it CONSUMES and what it
 schedules against, and re-declares no bundle field encoding. Three parts:
 
-- **`ib_entry_t`** — the per-warp instruction buffer's HEAD entry, the one candidate the scheduler
-  evaluates for a warp on a cycle. Every `dispatch_bundle_t` field except `warp` (implied by which
+- **`ib_entry_t`** — one per-warp instruction buffer entry. **The face is TWO ENTRIES DEEP per warp**
+  (`hd0_*` the head, `hd1_*` the one behind it) — the D4-REVISED contract fetch/decode inherits, and
+  load-bearing rather than a convenience: it is what lets the three-rank issue path register
+  eligibility a cycle early without costing same-warp back-to-back issue. One pop advances the pair
+  by one, so the producer must present cycle N's `hd1` as cycle N+1's `hd0`. Every
+  `dispatch_bundle_t` field except `warp` (implied by which
   buffer the entry came from) and `active_mask` (per-warp divergence state, riding the head face as
   TB-supplied state until the reconvergence unit lands), plus the 1-bit static branch prediction
   (§4.2 — carried as a named bit rather than read out of `op[7]`, because the shadow-setting set
@@ -3483,18 +3487,25 @@ schedules against, and re-declares no bundle field encoding. Three parts:
   pending suppression alike.
 - **Geometry**, pinned at the architectural default (the sim computes these from `SimConfig` at
   runtime; the RTL pins the defaults as localparams, `dispatch_pkg`'s posture for the divide/SFU
-  datapath shapes): `BITMAP_LEN` 278 / `BITMAP_IDX_W` 9 (1 + the divide's 277; **not** a power of
-  two, so slot arithmetic is a conditional-subtract wrap, never a truncating add);
-  `WB_OFF_ALU` 6 / `WB_OFF_MULTIPLY` 13 / `WB_OFF_SFU` 26 / `WB_OFF_DIVIDE` 277 / `WB_OFF_SHLD` 12
-  (§4.7's offset table — the exact values the binding bitmap reserves against) plus
-  `POP_OFF_SHLD` 7, the SHLD fast-path POP distance (issue→accept 2 + addr-gen beats 4 + the FIFO
-  pop 1 — the sim's `smem_pop_offset_`): `WB_OFF_SHLD` says WHERE a reserved load's writeback
-  lands, `POP_OFF_SHLD` says WHEN that load wants the single-in-flight scratchpad unit, and it is
-  what the pipelined half of §4.3's reservability predicate looks ahead by;
+  datapath shapes). Every distance is measured from the **ELIG** cycle — the issue stage is
+  pipelined elig → select → act, so the dispatch face stands four registered edges after the
+  evaluation and each offset is those five edges plus its unit's datapath depth: `WB_OFF_ALU` 8 /
+  `WB_OFF_MULTIPLY` 15 / `WB_OFF_SFU` 28 / `WB_OFF_DIVIDE` 279 / `WB_OFF_SHLD` 14 (§4.7's offset
+  table — the exact values the binding bitmap reserves against) plus `POP_OFF_SHLD` 9, the SHLD
+  fast-path POP distance (elig→accept 4 + addr-gen beats 4 + the FIFO pop 1 — the sim's
+  `smem_pop_offset_`): `WB_OFF_SHLD` says WHERE a reserved load's writeback lands, `POP_OFF_SHLD`
+  says WHEN that load wants the single-in-flight scratchpad unit, and it is what the pipelined half
+  of §4.3's reservability predicate looks ahead by. `BITMAP_LEN` 280 = 1 + the divide's 279, the
+  length of the SHIFTING array (bit *i* = "a writeback is promised *i* cycles from now"; it shifts
+  one place toward bit 0 every non-frozen cycle, so every position the issue stage touches is a
+  compile-time constant index and no head pointer or modular slot arithmetic exists).
   `SPACING_ALU` 0 / `SPACING_MULTIPLY` 8 / `SPACING_SFU` 24 / `SPACING_LDST` 4 (§4.3's `unit_busy_`
-  countdowns; the LDST cadence is SHARED by global and shared-memory ops); `DIV_TRAVEL_WINDOW` 3
-  (§4.3 — exact, not approximate: the window is the only thing refusing a second DIV issued before
-  `divide_unit.busy_q` has risen, so the gate is `countdown ∨ busy_q`); and `OUTSTANDING_W` 8.
+  countdowns; the LDST cadence is SHARED by global and shared-memory ops) and `DIV_TRAVEL_WINDOW` 4
+  (§4.3 — exact, not approximate: the window is the only thing refusing a second DIV decided before
+  `divide_unit.busy_q` has risen, so the gate is `countdown ∨ busy_q`). All five countdowns carry
+  an ARMING NOTE: the issue stage arms them from its act rank, one cycle after the decision they
+  belong to, so each is armed with its constant **minus one** and the decide cycle in between is
+  covered by the act rank's in-flight bypass. `OUTSTANDING_W` 8.
 - **`issue_outcome_e`** — the per-warp diagnostic, mirroring the sim's `SchedulerIssueOutcome`
   (`timing/warp_scheduler.h`) VALUE FOR VALUE in declaration order (18 values, `ISO_` prefix), so a
   diagnostic captured from the RTL and one from the timing model compare directly at L2 replay and
@@ -3542,7 +3553,7 @@ validation, so a clamp would be dead logic hiding a scheduler bug. Sim mirror: `
 
 The **§4.3 issue stage** as one module, and the producer every other landed unit's TB has been
 standing in for: the loose round-robin scan and its gate order, the whole of §4.3's issue
-bookkeeping (per-unit spacing countdowns, the binding 278-slot writeback bitmap, the four
+bookkeeping (per-unit spacing countdowns, the binding 280-slot writeback bitmap, the four
 FIFO-occupancy gates, the SHLD reserved-writeback gate), the §4.3 branch shadow, the §4.9 barrier
 park/release, the §4.8.1 fault-registration arms, and the §2.5 per-warp TMEM base. Outputs the
 issue face `opcol` consumes and the set/increment faces `scoreboard` consumes. **No storage wrapper is instantiated** -- every structure is flops, because
@@ -3551,11 +3562,63 @@ which is the shape a RAM cannot serve. Sim mirror: `WarpScheduler`
 (`sim/src/timing/warp_scheduler.cpp`) -- the gate ORDER (:347-723) and the issue-consumed /
 dispatched split are that object's, edge for edge.
 
-**The cycle.** The scan and the selection run during N from COMMITTED state; every bookkeeping
-mutation lands at N's edge; the issue face stands during N+1. All eight warps' conjunctions are
+**Three ranks, ELIG then SELECT then ACT — and the TWO-DEEP HEAD FACE is what makes registering
+eligibility legal.** A rank boundary between reading a warp's entry and selecting it means
+eligibility computed at N describes an entry a selection at N+1 pops; with a ONE-deep face the next
+cycle would have to skip that warp and one warp could issue only every other cycle — a THROUGHPUT
+divergence, not a latency one, and the reason a register-eligibility-before-select variant was
+refused at round 3. With `hd0`/`hd1` the ELIG rank evaluates BOTH entries and registers a VERDICT
+PAIR per warp; the SELECT rank picks whichever the pop left live (`hd1`'s when the previous cycle's
+selection popped that warp, `hd0`'s otherwise), and sustained one-issue-per-cycle from a single warp
+is recovered exactly.
+
+**The cycle — three ranks.** During N the ELIG rank evaluates every warp's two entries from
+COMMITTED state plus the record-A bypass, and lands the verdict pair, the per-entry class bits and
+the narrow record fields; ALL the wide arithmetic is here (the scoreboard's indexed reads, the four
+occupancy sums and their cap compares, the counter threshold compares, the bitmap refuse tests).
+During N+1 the SELECT rank picks each warp's live verdict, applies the four LIVE terms and the
+record-B correction, rotates through the round-robin barrel, resolves by `prio_lowest_oh`, rotates
+back, and lands the winner record, the buffer pop, the pointer, the shadow, the barrier arrival, the
+TMEM base and the diagnostics. During N+2 the ACT rank drives the bundle mux, the scoreboard
+set/increment faces, the bitmap reservation, the countdown arming, the in-flight counts and the SHLD
+deadline stamp — two independent flop-to-flop paths (the 128-bit bundle mux and the 5-bit
+destination decode share a launch rank and nothing else), where the un-split stage had them chained
+behind the round-robin encode. The issue face stands during N+2. All eight warps' conjunctions are
 evaluated in PARALLEL where the sim walks a loop -- exactly equivalent, because the sim's loop
 mutates nothing but its diagnostics and every bookkeeping write happens after it, so every warp in
 one scan reads identical state.
+
+**ONE ISSUE PER CYCLE, SUSTAINED, and the design equivalence.** The ranks are fully pipelined: a
+new warp is decided on every non-frozen cycle while the previous decision acts, and the only
+feedback the decide rank takes from the act rank is the bypass — a compare against a register, not
+a wait. THE PIPELINED MACHINE IS CYCLE-IDENTICAL TO A SINGLE-CYCLE ISSUE STAGE WITH ONE EXTRA
+OUTPUT REGISTER: the decide rank at cycle N makes exactly the decision the un-split stage made at
+cycle N, for every input sequence, and every consequence lands one cycle later. That equivalence is
+what the bypass buys, what the +1 on every §4.7 offset pays for, and the model the timing simulator
+carries.
+
+**The single-entry bypass**, term by term in scan order — the whole list, because a missing term is
+a silently wrong issue decision. *Branch shadow* and *barrier*: no term needed, because both writes
+are decide-rank (`sel_oh & predicate`, mux-free), so an in-flight shadow-setting op or BARRIER has
+already parked its warp. *Scoreboard RAW/WAW*: ORs in "the in-flight record targets this warp and
+its `rd` matches this candidate's rs1/rs2/rd", using the SAME `wr_set_arm` bit the act rank fires
+the set with — §8's fully-inactive-global-load suppression included — so gate and effect cannot
+disagree. *TWAIT/CPWAIT/LSU budget*: add the in-flight tensor/copy/LSU increment when the record
+names this warp. *Unit countdowns*: OR "the in-flight record targets this unit"; the arming value
+absorbs the other half (spacing − 1). *The four occupancy gates*: add one to the in-transit term
+when the record targets that FIFO. *Bitmap*: a candidate collides with the previous cycle's record
+iff their §4.7 offsets differ by exactly one, so the term is a constant compare of the in-flight
+offset against this candidate's offset + 1 — at the shipped offset set the one colliding pair is an
+in-flight MULTIPLY against a candidate SHLD, and the compare is written generically so a geometry
+change cannot silently drop a pair. *SHLD predictor and shared-path-empty*: overridden from the
+record, with the in-flight deadline recomputed from the same expression the act rank stamps.
+
+**The captured head rank.** The act rank cannot read the live head face — the winner's buffer
+popped at its own decide edge, so by the act cycle that warp's head is the NEXT instruction — so
+`hd_ent_r`/`mask_r` hold a copy of the head and mask faces as they stood on the decide cycle
+(refreshed every non-frozen cycle). That one flop rank is what buys the act rank a pure
+flop → mux → flop bundle path; muxing at decide instead would put a 128-bit selection network after
+the round-robin encode, the exact serial tail the split exists to remove.
 
 **The freeze is total, with two named exceptions.** `wb_stall` freezes everything -- issue, the
 pointer, the bitmap head, the countdowns, the logical clock, the barrier, the side state -- and the
@@ -3566,21 +3629,57 @@ cycle anyway, because increments happen at issue. The exceptions are the two inb
 `BranchShadowTracker` commits un-gated and the ALU's resolve block runs on stalled cycles, so
 gating them would cost a just-cleared warp its first post-stall issue slot.
 
-**Structures worth naming.** The bitmap's elapsed-slot clear happens BEFORE any reservation, which
-is load-bearing at the divide's offset: 277 = `BITMAP_LEN - 1`, so a divide's slot is the very slot
-the head is freeing. Slot arithmetic is a conditional-subtract wrap (278 is not a power of two).
-Only five offsets exist, so the five bitmap queries are computed once and shared across all eight
-warps rather than per warp. The four occupancy gates are one construction -- committed depth plus
-the MODULAR difference of two free-running wrapping counters -- with the issued totals split per
-path (global vs shared) because the RTL producers publish per-path totals where the sim has one
-combined push counter.
+**What is precomputed, and why none of it costs a cycle.** Three things the select rank would
+otherwise recompute every cycle are carried as state, each a function of committed state this stage
+can maintain incrementally: (1) the four OCCUPANCY IN-TRANSIT TERMS are running counters — each
+rises when the stage issues to that path and falls when the producer takes one, the take detected as
+a CHANGE in the producer's own free-running total (each admits ≤1/cycle, so the delta is 0 or 1 and
+an inequality is the whole detector) — exact rather than conservative, and immune to the totals'
+wrap because only deltas are read; (2) the SHLD PREDICTOR is a countdown, so §4.3's
+`lc_now + POP_OFF >= pred_free` becomes `cycles_remaining <= POP_OFF + 1` — the same predicate on a
+4-bit counter instead of a 16-bit add and a 16-bit modular subtract (armed with the reserved
+distance MINUS ONE, which absorbs the third rank's extra cycle of arming delay so the predicate is
+the two-rank machine's term for term), with the absolute deadline surviving only where it is
+genuinely needed (the act rank's `swb_deadline_q`); (3) §4.9's RELEASE
+POPCOUNT EQUALITY is computed one cycle ahead, both operands being the stage's own next-state
+vectors, so the release fires on exactly the cycle it always did with only §5.7's quiescence pin
+ANDed live.
+
+**The scan is a barrel rotate at BOTH ends.** Position *i* inspects warp `(rr_ptr + i) mod
+NUM_WARPS`, so eligibility is rotated right by the pointer before the first-eligible encode and the
+winner is rotated left by the same amount after it — log2(NUM_WARPS) ranks of 2:1 mux, the SAME
+network read backwards on the way out. That leaves the winner one-hot needing no index arithmetic
+and no decoder, and it is guarded by an elaboration assert on a power-of-two warp count. The select
+rank consequently ends at the encode with the winner's narrow fields muxed behind it — destination,
+set arming with §8's suppression, the reservation class, the increments and arming classes, the
+fault disposition — and those fields ride the record as REGISTERS. Re-deriving them in the act rank
+from the captured entry instead (which that rank already muxes for the bundle) was tried, fitted and
+**refuted**: it puts the wide capture mux at the FRONT of the next cycle's bypass chain, which feeds
+the occupancy arithmetic and hence the whole select cone, trading ~2.6 ns at the tail for ~5.2 at the
+head. The bypass reads registers.
+
+**Structures worth naming.** The writeback bitmap is a SHIFT REGISTER WITH FIVE CONSTANT TAPS:
+bit *i* means "a writeback is promised *i* cycles from now", the array shifts one place toward bit 0
+every non-frozen cycle (retiring bit 0 exactly as its cycle arrives), the refuse test for a unit is
+the single bit at its own §4.7 offset, and the reservation is a bit-set at `offset − 2` (the act
+rank writes the next-state array, one shift and one rank past the decision). No head pointer, no
+modular slot arithmetic, no wide indexed read. The divide's own refuse test reads the top bit and is
+STRUCTURALLY VACUOUS — nothing reserves further out than the divide itself — and is written out
+anyway because it is the §4.7 rule and costs one constant. The four occupancy gates are one
+construction -- committed depth plus the running in-transit count, with the in-flight record's own
+increment added on top -- with the counts split per path
+(global vs shared) because the RTL producers publish per-path totals where the sim has one combined
+push counter. The TMEMRD parity gate needs only the resolved row's LOW BIT, which is the XOR of the
+base's and the immediate's low bits, so the eight-wide scan carries no adder at all; the act rank
+forms the full row for the sideband, where it is one adder rather than eight.
 
 | Contract point | Value |
 |---|---|
-| Head face in | `hd_valid_q` + a FLAT `hd_entry_q` (`NUM_WARPS × IB_ENTRY_W`), REGISTERED forward — **PROVISIONAL** (fetch/decode is D4-deferred; the TB stands in for decode). Sliced into a SCALAR `ib_entry_t` per warp: a member select of an ARRAY ELEMENT (packed or unpacked) is outside the frontend-intersection subset — the yosys default frontend silently invents an implicitly-declared net for `ent[w].field` instead of failing |
+| Buffer pop out | `hd_pop`, COMBINATIONAL backward, a DECIDE-rank pulse — the winner's buffer must present its next instruction to the very next scan, exactly as the un-split stage's did |
+| Head face in | `hd0_valid_q`/`hd0_entry_q` **and** `hd1_valid_q`/`hd1_entry_q`, each a FLAT `NUM_WARPS × IB_ENTRY_W` vector, REGISTERED forward — **PROVISIONAL** (fetch/decode is D4-deferred as revised; the TB stands in for decode). **TWO ENTRIES DEEP per warp**: the ELIG rank evaluates both and registers a verdict pair, and one `hd_pop` advances the pair by one, so the producer presents cycle N's `hd1` as cycle N+1's `hd0`. Sliced into a SCALAR `ib_entry_t` per (warp, entry): a member select of an ARRAY ELEMENT (packed or unpacked) is outside the frontend-intersection subset — the yosys default frontend silently invents an implicitly-declared net for `ent[w].field` instead of failing |
 | Active mask in | `mask_q` (`[NUM_WARPS-1:0][31:0]`), REGISTERED forward — **PROVISIONAL** (divergence storage is D3-deferred). Read for exactly two things: the issued bundle's `active_mask`, and §8's fully-inactive-global-load suppression |
 | Buffer pop out | `hd_pop`, COMBINATIONAL backward — a one-cycle pulse on the selected warp, issue-consumed arms included; nothing pops on a frozen or inhibited cycle |
-| Issue face out | `is_valid_q` + `is_bundle_q` (`dispatch_pkg::dispatch_bundle_t`), REGISTERED forward — `opcol`'s input face (opcol.sv:36-40), held frozen through a stall |
+| Issue face out | `is_valid_q` + `is_bundle_q` (`dispatch_pkg::dispatch_bundle_t`), REGISTERED forward — `opcol`'s input face (opcol.sv:36-40), held frozen through a stall. Written by the ACT rank, so it stands at decide + 2 |
 | Scoreboard write faces out | `sb_set_en`/`sb_set_warp`/`sb_set_reg` (§8's whole arming rule except the x0 term, which is the scoreboard's — including THE ONE SUPPRESSION, a fully inactive GLOBAL LOAD); `tinc_en`, `cinc_en`, `linc_en` (+ warp). `linc_en` counts GLOBAL ops only and is NOT mask-suppressed — the op really occupies a coalescer entry |
 | Scoreboard query in | `pending_q` + the three outstanding planes, REGISTERED forward; every read is a combinational index INTO registered state |
 | Occupancy pins in | `dv_busy_q` (row 4); `ten_size_q`/`ten_pushes_q`; `cp_size_q`/`cp_pushes_q`/`cp_full_q` (the engine's own full flag ORed in as producer-authoritative belt and braces); `st_fifo_count_q`/`st_fifo_pushes_q`; `sm_fifo_size_q`/`sm_completions_q` (row 30a) |
@@ -3592,7 +3691,7 @@ combined push counter.
 | Sidebands out | `tmrow_q` (the §2.2/§7.1 effective row of a tensor writer); `swb_valid_q`/`swb_deadline_q` + `logical_cycle_q` (the §4.3/§4.7 reserved-SHLD deadline and its clock). All REGISTERED, all **PROVISIONAL** — each needs the same two-edge operand-collect delay its bundle takes. `smem_unit` ships with NO deadline-hold face (row 30b), so the reservation is implemented in full (slot, deferral, predictor) and only the hold is missing; the sim's "deadline 0 = unreserved" sentinel does not transplant to a modular clock, hence the explicit valid bit |
 | Fault face out | `pf_valid_q`/`pf_warp_q`/`pf_cause_q`, REGISTERED, **PROVISIONAL** (the panic controller is D5-deferred). §4.8.3 hardware cause 0x2 for INVALID; 0x0 for EBREAK, which is NOT the architectural cause — §4.8.2 has the controller read `r31` lane 0 from the GPRF, a port this stage does not have |
 | Panic control in | `panic_issue_inhibit` (COMBINATIONAL, top-of-cycle, row 23) and `fl_flush` (REGISTERED). An inhibited cycle mutates nothing but the logical clock and HOLDS the issue face, mirroring the sim — the controller's same-cycle flush is what discards it (§4.8.1 steps 2-3 are one cycle), which is a TB-legality obligation while the controller is deferred |
-| Flush scope (D5) | Clears the scheduling state (shadow, barrier, issue face + sidebands, fault face, diagnostics, bitmap + head, countdowns, pointer, logical clock, predictor). Does NOT clear `active_q` (§4.8.1 step 6 is the controller's, after the drain), `tmem_base_q` (§6.6's launch clear), or THE FOUR ISSUED TOTALS — no RTL producer has a flush port, so clearing one half of a modular pair would corrupt the difference for the rest of the run (a deliberate deviation from the sim's full `reset()`) |
+| Flush scope (D5) | Clears the scheduling state (shadow, barrier, the WINNER RECORD, issue face + sidebands, fault face, diagnostics, bitmap, countdowns, pointer, logical clock, predictor) — clearing the record is what stops a decision taken in the §4.8.1 boundary window from ever acting. Does NOT clear `active_q` (§4.8.1 step 6 is the controller's, after the drain), `tmem_base_q` (§6.6's launch clear), or THE FOUR ISSUED TOTALS — no RTL producer has a flush port, so clearing one half of a modular pair would corrupt the difference for the rest of the run (a deliberate deviation from the sim's full `reset()`) |
 | Diagnostics out | `diag_q` (`[NUM_WARPS-1:0][4:0]`, `issue_pkg::issue_outcome_e`), REGISTERED — observability only, value-comparable with the sim's `current_diagnostics()` |
 | Decode contracts inherited | unused source fields read x0 (both are indexed unconditionally, as `opcol` drives both GPRF ports unconditionally); a UNIT_SYSTEM op carries `has_rd = 0`; TWAIT/CPWAIT immediates are zero-extended into `imm[11:0]` |
 | Ledgered divergences | (1) the global occupancy gate is up to ONE ENTRY more conservative than the sim's mid-walk, because `st_fifo_count_q` opens an entry at its first beat push while `st_fifo_pushes_q` counts at the meta push; (2) the shared gate is likewise up to one entry more conservative, its in-transit term being measured from completions rather than pushes; (3) the §5.7 barrier-release AND has no sim counterpart |
@@ -3606,8 +3705,10 @@ collects operands, executes, arbitrates, commits into the register file and clea
 bit with no modeled scheduler, arbiter or register image in the path. The P44 fit probe's design.
 
 Three contracts that were TB-legality obligations in every earlier composition become **mechanical**
-here: §4.7's ≤1-due arbiter input contract (enforced by the real §4.3 writeback bitmap, not a TB's
-model of one), §7's no-same-address-read-and-write GPRF contract (enforced by the real §8 pending
+here: §4.7's ≤1-due arbiter input contract (enforced by the real §4.3 writeback bitmap — including
+the in-flight bypass term the scheduler's decide/act split needs, since the bitmap bit for an
+adjacent decision has not been written yet; the composed TB asserts the invariant on every cycle
+and it holds at the +1 offsets), §7's no-same-address-read-and-write GPRF contract (enforced by the real §8 pending
 discipline), and the closure of the §4.3 branch shadow through `alu_unit`'s real `bs_clear` and of
 §6.5's retirement through `opcol`'s real `deact_*`.
 
@@ -3675,7 +3776,7 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/l1_common/l1_phased_walk.h` | The shared §5.3 fixed-phase-walk mirror for the L1 TB family (`l1_data_array`, `lsu_l1`, `l1_cluster`): `l1walk::phased_beats()` restates `l1_fixed_phase_beat_count`'s count and `l1walk::phased_walk()` enumerates the walk itself — per beat `{phase, quarter, served-lane set}`, phases ascending, quarters ascending within a phase, an empty phase as one idle beat, identity presence for fills and for every op at `BANKED = 0`. Written from the spec text and the sim classifier, never from DUT behavior. The served set is the single source for every expectation: a tap beat's byte enables are its served lanes' bytes (quarter confinement falls out by construction), a gather beat's result-rank writes are its served lanes' slots. |
 | `tb/mem_common/avalon_slave.h` | The shared Avalon-MM slave model for the external-memory path (`mem_bus_wrapper`, `lsu_mem_cluster`), templated on the Verilated model class -- the only coupling is that both DUTs name their port signals `avl_*`. Written from the §5.6.1 contract, never from observed DUT behavior, which is the whole posture on this path (the units have no sim counterpart at the bus face). **Two modes, one protocol and one monitor.** STORM (`AvalonSlave(dut, seed, wait_pct, gap_pct, latency)`) is the directed TBs' mode: seeded `waitrequest`, inter-beat gaps and latency jitter, so the master's hold-under-stall obligations are actually exercised. FIXED (`AvalonSlave(dut, FixedLatencyMode{delay})`) is the L2/L3 harnesses' mode: no `waitrequest`, no gaps, no jitter, beat 0 exactly `delay` cycles after command acceptance and the remaining beats back to back -- a memory with ONE latency constant, which is what makes the composed transport's latency comparable against `FixedLatencyMemory` or against a capture taken from it. FIXED schedules on an absolute cycle counter, so two reads accepted closer together than `LINE_BEATS` serialize on the return channel at exactly the port's bandwidth rather than at a per-job countdown. Both modes provide deterministic per-(addr, beat, word) data and run the same monitor of the master's two obligations every cycle: read and write never asserted together, and every command output held unchanged across a refused beat. |
 | `tb/dispatch_common/dispatch_tb_common.h` | The shared helpers for the issue→writeback spine TB family (`gprf_file`, `opcol`, `wb_arbiter`, `opcol_wb_cluster`, `issue_cluster`): the `dispatch_bundle_t` pack/unpack mirroring `dispatch_pkg`'s packed layout bit for bit (the layout comment names the field windows; a layout change moves both files), the `LaneVec` 1,024-bit operand accessors over Verilator wide ports, the geometry constants, and the xorshift `Rng` the sweeps share. |
-| `tb/issue_common/issue_tb_common.h` | The shared helpers for the ISSUE-side TB family (`warp_scheduler`'s P43 pair, `issue_cluster`'s P44 loop): the `issue_pkg::ib_entry_t` packing (the layout comment names the LSB-first field offsets; a struct change moves both files), one entry constructor per instruction class the §4.3 scan distinguishes (barrier / twait / cpwait / tmembase / ebreak / invalid / ecall / branch / the four memory classes / tmma / cpasync / tmemrd / plain ALU + unit ops), and `issue_pkg::issue_outcome_e` restated by value. Includes `dispatch_tb_common.h` for the `Unit` encoding — the two headers are the issue and dispatch halves of one face. |
+| `tb/issue_common/issue_tb_common.h` | The shared helpers for the ISSUE-side TB family (`warp_scheduler`'s P43 pair, `issue_cluster`'s P44 loop): the `issue_pkg::ib_entry_t` packing (the layout comment names the LSB-first field offsets; a struct change moves both files), one entry constructor per instruction class the §4.3 scan distinguishes (barrier / twait / cpwait / tmembase / ebreak / invalid / ecall / branch / the four memory classes / tmma / cpasync / tmemrd / plain ALU + unit ops), `issue_pkg::issue_outcome_e` restated by value, and `is_consumed()` — the §2.5/§2.7.3/§4.8.1/§4.9 issue-consumed set, which is what lets a driver tell a decision that engages opcol from one the issue stage retires (both pop the buffer at decide; only the former reaches the issue face). Includes `dispatch_tb_common.h` for the `Unit` encoding — the two headers are the issue and dispatch halves of one face. |
 | `tb/copy_common/copy_ref.h` | The CPASYNC descriptor expanded from the SPEC, once, for the copy-engine TB family (`copy_engine`, `copy_mem_smem_cluster`) -- the peer of the two above. Restates §4.6.2's covering aligned line reads (rows in order, lines within a row in order, **no reuse across rows**, which is a spec-pinned property and therefore part of the expectation), §2.7.2's LINEAR and TILE destination addresses including the §2.2 self-keyed XOR row swizzle and §5.7's clamp-tolerant OOB drop, the descriptor's whole effect on the scratchpad as a word map, and the presented client records group by group. The group builder **refuses to overwrite on a bank collision**, returning the clash rather than silently producing an expectation the DUT's own OR would agree with by coincidence -- a group's destination banks are distinct by descriptor legality, and that is exactly what the client write form rests on. |
 | `tb/tensor_cmd_fe/expect_tb_failure.sh` | The mutation gate's assertion wrapper: requires both a nonzero exit AND a Catch2 assertion report. A filter matching no test is itself a failure. Reused by every mutation-gated unit. |
 | `tb/mutant_drift_guard.py` | The mutation gate's *staleness* wrapper: collapses a `mutants/*_mut.sv` copy's `ifdef MUT_*` constructs to their `else` arms, normalizes the module name, and diffs against `core/<unit>.sv`. Refuses any conditional it cannot collapse -- a construct the guard cannot read is a construct that could hide drift. Registered as `rtl_mutant_drift_<unit>`, one per mutation-gated unit. |
@@ -3696,7 +3797,7 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/prim_mult18x2_s_p2/` | `tb_prim_mult18x2_s_p2.cpp` | the full corner cross-product over all four operand positions (sign/magnitude boundaries incl. both products simultaneously at -2^17, the case needing bit 36) + a 4,000-vector random back-to-back sweep vs a 64-bit C++ reference, plus the en-gating freeze and a single-cycle mid-stream deassert (artifact 1 vs artifact 4). Both X modes |
 | `tb/sfu_unit/` | `tb_sfu_unit.cpp` | window-scoped smoke (15 scenarios), references hand-derived from spec §2.3/§2.3.1-§2.3.3/§4.5-§4.7 over a ~100-word hand-built image loaded through the provisional `tl_*` face — never the sim, never the DUT: all five PRE families and every POST/SYM arm with the three locked constants as literals, the ledger-D4 out-of-range WRAP against non-zero pattern words, unconfigured-descriptor RAW, x0 drain, foreign traffic, `wb_stall` bursts incl. inside the `OUTPUT_REG=0` RAM address/data window, back-to-back at exactly the minimum spacing, mask ride-through with masked-off lanes' data checked. Both X modes × both lane shapes (NUM_LANES 2 and 4, schedule constants derived from `SFU_TB_NUM_LANES`) |
 | `tb/scoreboard/` | `tb_scoreboard.cpp` | window-scoped smoke (10 scenarios), reference hand-derived from spec §8 alone — never the sim, never the DUT: the N+1 visibility of both faces (every check reads the committed planes BEFORE the edge that consumes the same cycle's inputs, so a combinationally-leaked set fails on its presenting cycle), x0 on both faces (a set naming reg 0; the arbiter's x0 `cmt_valid_q` pulse releasing nothing; bit 0 of every warp's word checked zero on every cycle), per-(warp,register) independence, all three counter families with same-cycle increment+decrement composition, the LSU family's two decrement edges alone / together / together with an increment, the un-gated commit (the decrement-only traffic a stalled window produces, with no stall pin existing to defer it), and a 4,000-cycle randomized legal stream against the reference. Both X modes |
-| `tb/warp_scheduler/` | `ws_sb_pair.sv` + `tb_warp_scheduler.cpp` | window-scoped smoke (54 scenarios), every expectation hand-derived from spec §4.3/§4.7/§4.9/§8 (plus §2.5, §2.7.1, §5.7) — never the sim, never the DUT. The DUT is the P43 PAIR: `ws_sb_pair.sv` is a TESTBENCH-ONLY wiring node (Verilator takes one top; the synthesizable node that carries this wiring is `issue_cluster.sv`). Covers one-issue-per-cycle with the N+1 presentation and the N-cycle pop, loose-RR rotation incl. the pointer advancing on idle and issue-consumed cycles, every gate class by its own diagnostic code, the bitmap's four offsets incl. the divide-vs-ALU collision 271 cycles apart, all four spacing countdowns (ALU's absence included), the occupancy gates incl. a 256-cycle stream that wraps the LDST counters, the per-warp gather budget, RAW/RAW/WAW + the x0 read, TWAIT/CPWAIT incl. imm=0, all four shadow-setting classes and both clear paths, the barrier (arrival, park, release, the §5.7 quiescence AND, retired-warp dropout), **wb_stall × barrier** and **wb_stall × counter-decrement** (the two interactions no sim test covers), §8's suppression and its scoping, TMEMBASE + the `tmrow_q` sideband with 12-bit wrap, the CPASYNC boundary (`cinc` + the occupancy gate + no shape sideband at issue — shape resolution is dispatch-side per §2.7.1), the TMEMRD parity gate, the SHLD reservation/deferral/unreserved trio, the fault arms and the panic inhibit + flush. Both X modes. The entry packing, class constructors and diagnostic codes come from `tb/issue_common/issue_tb_common.h` |
+| `tb/warp_scheduler/` | `ws_sb_pair.sv` + `tb_warp_scheduler.cpp` | window-scoped smoke (57 scenarios), every expectation hand-derived from spec §4.3/§4.7/§4.9/§8 (plus §2.5, §2.7.1, §5.7) — never the sim, never the DUT. The DUT is the P43 PAIR: `ws_sb_pair.sv` is a TESTBENCH-ONLY wiring node (Verilator takes one top; the synthesizable node that carries this wiring is `issue_cluster.sv`). Covers the decide/act schedule (pop at N, act at N+1, face at N+2), loose-RR rotation incl. the pointer advancing on idle and issue-consumed cycles, every gate class by its own diagnostic code, the bitmap's four offsets incl. the divide-vs-ALU collision 271 cycles apart and the MULTIPLY-then-SHLD adjacency the in-flight bypass owns, all four spacing countdowns (ALU's absence included), the occupancy gates incl. a 256-cycle stream that wraps the LDST counters, the per-warp gather budget, RAW/RAW/WAW + the x0 read, TWAIT/CPWAIT incl. imm=0, all four shadow-setting classes and both clear paths, the barrier (arrival, park, release, the §5.7 quiescence AND, retired-warp dropout), **wb_stall × barrier** and **wb_stall × counter-decrement** (the two interactions no sim test covers), §8's suppression and its scoping, TMEMBASE + the `tmrow_q` sideband with 12-bit wrap, the CPASYNC boundary (`cinc` + the occupancy gate + no shape sideband at issue — shape resolution is dispatch-side per §2.7.1), the TMEMRD parity gate, the SHLD reservation/deferral/unreserved trio, the fault arms and the panic inhibit + flush. Retimed to the decide/act split: `cycle()` is one cycle and `issued()` reports THAT cycle's DECISION (the buffer pop, where §4.3's gates and the §4.7 offsets are measured), `settle_act()` runs the one further cycle that makes a decision's act-rank effects readable, and the driver captures both ranks' combinational faces per cycle. Three arms exist only for the split: the sustained one-decision-per-cycle rate, the RAW/WAW bypass at the tightest possible spacing (a producer and its own next instruction on consecutive cycles, with the negative controls — a different register, a different warp, and a §8-suppressed set that must NOT block), and the TWAIT/CPWAIT holds against an in-flight counter increment. Both X modes. The entry packing, class constructors and diagnostic codes come from `tb/issue_common/issue_tb_common.h` |
 | `tb/issue_cluster/` | `tb_issue_cluster.cpp` | window-scoped CLOSED-LOOP smoke (9 scenarios), every expectation hand-derived from spec §4.3/§4.4/§4.6/§4.7/§4.9/§6.5/§8 — never the sim, never the DUT. The TB is only the front end (a per-warp program model driving the head face), the un-composed units' faces, and a functional reference: `regs_[warp][lane][reg]` updated at each `cmt_*` pulse naming a program destination, checked against EVERY dispatch presentation's operand vectors through the real read path, plus a pending-plane mirror and a per-(warp,reg) writeback queue. **The ≤1-due arbiter invariant (§4.7) runs on every cycle of every scenario** — the gate `UNTESTED.md` recorded as unbuildable until the scheduler existed. Scenarios: reset quiet; the divide 277-slot vs an ALU issued 271 cycles later (refused, then admitted); the §8 minimum RAW latency measured end to end (blocked exactly 7 cycles, issuing at clear+1) and its WAW twin; the §4.9 barrier release frozen by a REAL `wb_stall` (a gather client preempting a due ALU result) and releasing atomically after; ECALL retirement through opcol's real `deact_*` with the retired warp dropping out of the release count; the divide's travel-window→`busy_q` handoff with an opportunistic drain, and a second arm where the port is held so the result becomes due at exactly issue+277; and an eight-warp mixed program (~2,900 cycles, TB-modeled MUL/SFU results presented at their reserved slots, randomized gather/SMEM preemption, divergent masks, issue-consumed arms, an x0 op) ending in a full read-back of the register image. Both X modes |
 | `tb/prim_mult8_s_p2/` | `tb_prim_mult8_s_p2.cpp` | the same sweep through the 2-stage pipe, plus `en`-gating freeze checks |
 | `tb/prim_ram_sdp/` | `tb_prim_ram_sdp.cpp` | the documented M10K semantics: power-up zeros, the `OUTPUT_REG` latency table, the "`rdata_q` only moves on an accepted read" hold rule. Same-address RDW is **deliberately not tested** -- the contract leaves it undefined |
