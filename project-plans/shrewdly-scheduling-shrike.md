@@ -1,6 +1,11 @@
 # Warp scheduler + scoreboard RTL bring-up: the issue stage lands and the spine closes its loop (`shrewdly-scheduling-shrike`)
 
-**Status: RATIFIED 2026-08-15 — D1–D6 all resolved (user, same day): D1 suppress-at-issue, D2 counters un-frozen (sim realigns), D3/D4/D5 deferrals accepted, D6 travel window 3, P44 timing informational. Execution not yet started.**
+**Status: PAUSED 2026-08-16 (user direction) mid-Phase 3, at the round-5 best
+shape (P43 −5.588, resources 0/0/0 exact; P44 all hard gates pass, informational
+−5.736). Both pre-authorized stage insertions spent; round 6 measured negative
+and reverted; the endgame authority rescinded before polish/third-rank were
+exercised. Resumption = a user scheming session on the closure approach.
+Original ratification: RATIFIED 2026-08-15 — D1–D6 all resolved (user, same day): D1 suppress-at-issue, D2 counters un-frozen (sim realigns), D3/D4/D5 deferrals accepted, D6 travel window 3, P44 timing informational. Execution not yet started.**
 
 > Terminology. "The scheduler" is the §4.3 issue stage: the RR scan, the issue
 > bookkeeping (unit countdowns, the binding writeback bitmap, the FIFO-occupancy
@@ -271,6 +276,17 @@ driven with legal traffic). ECALL deactivation wires opcol→scheduler.
   stall. Flagged rather than silently landed; the disposition — model it in
   the sim, or buy RAW exactness back by reading the pending plane live in the
   SELECT rank at a measured timing cost — is a USER DECISION.
+  **DISPOSITION (user, 2026-08-16): the sim ADOPTS the RTL's per-term
+  staleness semantics — but the realignment starts ONLY after the timing
+  effort finishes AND the user signs off on the final RTL shape; Phase 4 is
+  gated on that explicit sign-off.** Ratified the same day, the P43 ENDGAME:
+  the ~4 ns schedule-free items (the committed-plane release equality —
+  itself an L-class rare-event conservative divergence when adopted — plus
+  record-B decode and freeze-broadcast banding) with two polish rounds, and
+  **a THIRD rank pre-authorized and spent without further consultation if
+  polish leaves the gate red** — with the proviso that if the third rank's
+  same-warp-throughput analysis demands a head face deeper than 2, that
+  requirement is FLAGGED before implementation rather than assumed.
 
 ## Phases and staffing
 
