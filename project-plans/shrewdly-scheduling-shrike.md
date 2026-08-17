@@ -1,6 +1,16 @@
 # Warp scheduler + scoreboard RTL bring-up: the issue stage lands and the spine closes its loop (`shrewdly-scheduling-shrike`)
 
-**Status: PAUSED 2026-08-16 (user direction) mid-Phase 3, at the round-5 best
+**Status: RESUMED 2026-08-17 for ROUND 7 (user-directed uarch probe): the
+SPECULATIVE-ELIGIBILITY / LATE-RESOLVE select — per-warp next-eligibility
+precomputed under every possible current-cycle outcome (per-warp-local terms
+need only the won/lost pair = the existing 2-deep-face verdict pair;
+shared-resource terms key on the winner's CLASS only = both-polarity
+precomputes selected by narrow pick_oh AND-ORs), so the decision recurrence's
+in-loop serial content collapses to pick + late-select (~5.2 ns priced vs
+6.667). Deletes the record-B decode/correction/conjunction head; anchors stay
+at the round-5 set; L7 semantics unchanged; live terms stay live. FIT-FIRST:
+tests and secondary collateral DEFERRED at user direction — the fit number
+evaluates the uarch. Previously: PAUSED 2026-08-16 (user direction) mid-Phase 3, at the round-5 best
 shape (P43 −5.588, resources 0/0/0 exact; P44 all hard gates pass, informational
 −5.736). Both pre-authorized stage insertions spent; round 6 measured negative
 and reverted; the endgame authority rescinded before polish/third-rank were

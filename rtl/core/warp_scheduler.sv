@@ -15,56 +15,98 @@
 // the shape a RAM cannot serve.
 //
 // ---------------------------------------------------------------------
-// THE CYCLE — THREE RANKS, ELIG then SELECT then ACT (rows 6/7/16)
+// THE CYCLE — SPECULATIVE ELIGIBILITY, LATE RESOLVE (rows 6/7/16)
 //
-//   during N    ELIG. Every warp's eligibility is evaluated for BOTH of its
-//               head-face entries, from COMMITTED state plus the in-flight
-//               bypass, producing a VERDICT PAIR per warp. All the wide
-//               arithmetic lives here: the scoreboard's indexed reads, the
-//               four occupancy sums and their cap compares, the counter
-//               threshold compares, the bitmap refuse tests.
-//   at N's edge the verdict pairs land, with the per-entry class bits and
-//               narrow record fields the later ranks need.
-//   during N+1  SELECT. Each warp's LIVE verdict is picked out of its pair
-//               (hd1's when the previous cycle's selection popped that warp,
-//               hd0's otherwise), conjoined with the four LIVE terms and the
-//               in-flight correction, rotated by the round-robin barrel,
-//               resolved by `prio_lowest_oh`, rotated back, and reduced to the
-//               narrow winner record. The buffer pop pulses here.
-//   at N+1's edge the winner record lands, plus the captured head face.
-//   during N+2  ACT. The record drives the bundle mux, the scoreboard
+// The decision recurrence — who issues at N determines who is eligible at
+// N+1 — is this stage's irreducible loop, and any shape that reconciles the
+// previous decision as a serial PREFIX of the next pick puts the whole
+// reconciliation in front of the scan. The loop is inverted instead: each
+// warp's NEXT-cycle eligibility is computed under EVERY possible
+// current-cycle outcome, in parallel with the pick (the hypotheses need no
+// winner), and the winner one-hot resolves the hypotheses at the tail of
+// the cycle through narrow AND-OR selects. The in-loop serial content is
+// pick -> late-select -> register, and nothing else.
+//
+//   during N    THE PICK selects the first eligible warp in round-robin
+//               order from the REGISTERED per-warp ready verdicts (resolved
+//               during N-1) conjoined with the LIVE terms — one narrow gate
+//               level, then the rotate/encode/rotate-back core. The winner
+//               pops its buffer, and its narrow record registers at N's
+//               edge together with the captured head face.
+//               In parallel, THE RESOLVE evaluates every warp's eligibility
+//               for cycle N+1 from COMMITTED state plus the in-flight
+//               record: BOTH head-face entries of every warp (the per-warp
+//               hypothesis pair) and BOTH polarities of every
+//               shared-resource verdict. All the wide arithmetic lives
+//               here — the scoreboard's indexed reads, the occupancy sums
+//               and cap compares, the counter threshold compares, the
+//               bitmap refuse tests — and none of it waits on the pick.
+//               When the pick lands, the LATE SELECTS collapse the
+//               hypothesis space: per warp, the pop bit picks which entry
+//               is live next cycle; per shared resource, the winner's
+//               registered class picks which precomputed polarity binds.
+//               The resolved verdicts register at N's edge as the ready
+//               state the next pick reads.
+//   during N+1  ACT. The record drives the bundle mux, the scoreboard
 //               set/increment faces, the bitmap reservation, the countdown
 //               arming, the issued totals and the SHLD deadline stamp.
-//   at N+2's edge the ACT-rank state lands, including the issue face.
-//   during N+3  the issue face stands: `is_valid_q` + `is_bundle_q`, which
+//   at N+1's edge the ACT-rank state lands, including the issue face.
+//   during N+2  the issue face stands: `is_valid_q` + `is_bundle_q`, which
 //               `opcol` reads (opcol.sv:36-40) and holds frozen through a
 //               stall.
 //
+// THE SCHEDULE IS THE THREE-RANK MACHINE'S, CYCLE FOR CYCLE. A candidate
+// resolved during cycle E is decided at E+1 and acts at E+2 — exactly the
+// ELIG -> SELECT -> ACT walk the §4.7 offsets are anchored to — so every
+// offset constant, arming value, reservation position and deadline stamp
+// below is unchanged (issue_pkg: ALU 8 / MUL 15 / SFU 28 / DIVIDE 279 /
+// SHLD 14, BITMAP_LEN 280, travel window 5). What changed is only WHERE the
+// reconciliation of the in-flight decision happens: at the tail of the
+// resolve cycle, keyed by the pick's own one-hot, instead of at the head of
+// the following cycle's scan.
+//
+// THE HYPOTHESIS SPACE FACTORIZES, AND THAT IS WHAT MAKES IT CHEAP.
+//
+//   PER-WARP-LOCAL terms — RAW/WAW against the warp's own pending row, its
+//   own counter thresholds, its own head classes — depend on the decision
+//   only through WHETHER THIS WARP ITSELF WON. Two hypotheses per warp:
+//   won (judge the entry behind the head, `hd1`) and lost (judge the head,
+//   `hd0`) — which IS the two-deep head face's verdict pair. The winner's
+//   instruction under the won hypothesis is the warp's OWN `hd0`, so its
+//   effects are precomputed intra-face and folded into the hd1 verdict.
+//
+//   SHARED-RESOURCE terms — the four FIFO occupancies, the unit spacing
+//   countdowns, the bitmap slots, the SHLD path predicate — depend only on
+//   the WINNER'S CLASS, not on which warp won. Each verdict is precomputed
+//   in both polarities against committed state ("as-is" and "the winner
+//   targets my resource"), and the late select keys on an AND-OR of the
+//   winner one-hot against the eight registered head classes — a couple of
+//   gate levels, no record decode.
+//
 // THE HEAD FACE IS TWO ENTRIES DEEP, AND THAT IS WHAT MAKES THIS LEGAL.
-// A rank boundary between reading an entry and selecting it means eligibility
-// computed at N describes an entry a selection at N+1 pops. With a ONE-deep
-// face the next cycle would have to skip that warp and ONE WARP COULD ISSUE
-// ONLY EVERY OTHER CYCLE — a throughput divergence, and the reason a
-// register-eligibility-before-select variant was refused at round 3. With two
-// entries the ELIG rank evaluates both, and the SELECT rank picks whichever
-// the pop left live. Sustained one-issue-per-cycle from a single warp is
-// recovered exactly; `hd_pop` advances the pair by one, so the producer
-// presents cycle N's `hd1` as cycle N+1's `hd0`.
+// Eligibility is computed one cycle before it is used, so a warp's verdict
+// must describe the entry a same-cycle win leaves at its head. With a
+// ONE-deep face that is unimplementable at full throughput — the winner's
+// next entry would be unknown and ONE WARP COULD ISSUE ONLY EVERY OTHER
+// CYCLE. With two entries the resolve evaluates both and the pop bit
+// selects; sustained one-issue-per-cycle from a single warp is exact.
+// `hd_pop` advances the pair by one, so the producer presents cycle N's
+// `hd1` as cycle N+1's `hd0`.
 //
 // THE WINNER IS ALWAYS THE LIVE HEAD, which is what keeps the ACT rank's
-// capture unchanged: a warp selected at N+1 is selected because its live
-// verdict passed, and the live entry at N+1 IS `hd0_entry_q` at N+1 (the
-// buffer advanced at N's edge if it was popped). The SELECT rank therefore
-// captures `hd0_entry_q` wholesale, exactly as the two-rank stage captured its
-// single face, and the ACT rank muxes that capture by the registered one-hot.
+// capture unchanged: a warp selected at N is selected because its resolved
+// verdict passed, and the entry that verdict describes IS `hd0_entry_q` at
+// N (the buffer advanced at N-1's edge if it was popped). The pick cycle
+// therefore captures `hd0_entry_q` wholesale, and the ACT rank muxes that
+// capture by the registered one-hot.
 //
 // ---------------------------------------------------------------------
 // THE EQUIVALENCE, STATED HONESTLY (read this before trusting a cycle count)
 //
-// In STEADY STATE the three-rank machine is cycle-identical to a single-cycle
-// issue stage with TWO extra output registers: it selects the same warp on the
+// In STEADY STATE this machine is cycle-identical to a single-cycle issue
+// stage with TWO extra output registers: it selects the same warp on the
 // same cycle, and every consequence lands two cycles later. That is exact for
-// every gate this stage OWNS, because the depth-2 bypass below covers both
+// every gate this stage OWNS, because the in-flight resolve below covers both
 // in-flight records.
 //
 // It is NOT exact for gates a PRODUCER frees, and the reason is structural
@@ -89,81 +131,85 @@
 // `par_conflict` is the ONE producer term that moves in BOTH directions — the
 // orchestrator's published two-ahead drain parity can claim a slice this stage
 // already judged free — so registering it early would be a correctness bug,
-// not a latency one. It is therefore evaluated LIVE in the SELECT rank, on a
-// parity bit the ELIG rank precomputed. `active_q`, the barrier arrival plane
-// and `shadow_q` are live in the SELECT rank too: each is one bit per warp,
-// each can go free -> blocked (an ECALL deactivation, an arrival, a shadow
-// set), and each is cheap enough to read at the point of use.
+// not a latency one. It is therefore evaluated LIVE at the pick, on a parity
+// bit the resolve precomputed. `active_q`, the barrier arrival plane and
+// `shadow_q` are live at the pick too: each is one bit per warp, each can go
+// free -> blocked (an ECALL deactivation, an arrival, a shadow set), and each
+// is cheap enough to read at the point of use.
 //
 // ---------------------------------------------------------------------
-// THE DEPTH-2 BYPASS (correctness-critical; the whole list)
+// THE IN-FLIGHT RESOLVE (correctness-critical; the whole list)
 //
-// A candidate evaluated at ELIG cycle E is selected at E+1, acts at E+2 and
-// commits at E+2's edge. So when it is evaluated, TWO records are in flight
-// and neither is in committed state:
+// A candidate resolved at cycle E is decided at E+1, acts at E+2 and commits
+// at E+2's edge. So when it is resolved, TWO decisions are unaccounted in
+// committed state:
 //
-//   RECORD A, whose ELIG was E-2. It is in `wr_*_q` DURING cycle E (it is the
-//             record the ACT rank is acting on), so the ELIG rank reads it
-//             directly. Every term below marked (A) is an ELIG-rank bypass.
-//   RECORD B, whose ELIG was E-1. During cycle E it is still COMBINATIONAL in
-//             the SELECT rank, so the ELIG rank cannot read it without
-//             chaining the two cones together. It is corrected one cycle
-//             later instead: during cycle E+1 record B occupies `wr_*_q`, and
-//             the SELECT rank applies its correction there. Every term below
-//             marked (B) is a SELECT-rank correction.
+//   RECORD A, decided at E-1. It is in `wr_*_q` DURING cycle E (it is the
+//             record the ACT rank is acting on), so the resolve reads it
+//             directly. Every term below marked (A) is a plain register
+//             read at the head of the resolve.
+//   RECORD B, decided DURING E — by the very pick this resolve runs beside.
+//             It is resolved at the tail of E by the pick's own one-hot,
+//             through the hypothesis machinery above. Every term below
+//             marked (B) is a late select; NO next-cycle correction of a
+//             stale verdict exists anywhere in this module.
 //
-// Both ranks read the SAME registers, one cycle apart. Term by term:
+// Term by term:
 //
-//   SCOREBOARD RAW/WAW  (A) the ELIG conjunction ORs in "A targets this warp
-//                       and its `rd` matches this candidate's rs1, rs2 or (for
-//                       a writer) rd", off the same `wr_set_arm_q` the ACT
-//                       rank fires the set with.
-//                       (B) B can only conflict with a candidate of its OWN
-//                       warp, and when B pops warp w the candidate is w's
-//                       hd1 while B itself is w's hd0 — BOTH ENTRIES OF THE
-//                       SAME FACE AT THE SAME ELIG CYCLE. The comparison is
-//                       therefore precomputed intra-face at ELIG
-//                       (`sw_blk_q`) and applied at SELECT under `pop_prev_q`,
-//                       which costs one AND rather than a register compare.
+//   SCOREBOARD RAW/WAW  (A) the resolve conjunction ORs in "A targets this
+//                       warp and its `rd` matches this candidate's rs1, rs2
+//                       or (for a writer) rd", off the same `wr_set_arm_q`
+//                       the ACT rank fires the set with.
+//                       (B) PER-WARP-LOCAL: B can only conflict with a
+//                       candidate of its OWN warp, and when B pops warp w
+//                       the candidate is w's hd1 while B itself is w's hd0
+//                       — both entries of one face at one resolve cycle.
+//                       The comparison is precomputed intra-face
+//                       (`sw_raw_pre`) and folded into the won-hypothesis
+//                       verdict, selected by the warp's own pop bit.
 //   TWAIT / CPWAIT /    (A) the threshold compare adds A's increment when A
 //   LSU BUDGET          names this warp. (B) same intra-face precompute — the
 //                       hd1 threshold is evaluated against the counter plus
-//                       hd0's own increment.
-//   UNIT COUNTDOWNS     (A) the gate ORs "A targets this unit". (B) the SELECT
-//                       rank ORs the candidate's registered unit one-hot
-//                       against B's arming bits. The arming value absorbs the
+//                       hd0's own increment, selected by the pop bit.
+//   UNIT COUNTDOWNS     (A) the gate ORs "A targets this unit". (B) the late
+//                       select ORs the candidate's unit one-hot against the
+//                       winner's arming classes, read from the ready planes
+//                       by the winner one-hot. The arming value absorbs the
 //                       rest: each countdown is armed with its spacing MINUS
-//                       TWO, because the two cycles the bypass covers are two
-//                       of the spacing's.
-//   OCCUPANCY (x4)      COMPUTE BOTH, SELECT LATE. The ELIG rank evaluates
-//                       each path's cap compare TWICE — once for the committed
-//                       count plus A, once for that plus one more — and
-//                       registers both verdicts. The SELECT rank picks by B's
-//                       own increment bit, then ORs the candidate's registered
-//                       path one-hot against the four picked verdicts. All the
-//                       arithmetic stays in ELIG; SELECT sees a mux and an OR.
+//                       TWO, because the two cycles between a resolve and
+//                       its arming are covered by records A and B instead.
+//   OCCUPANCY (x4)      COMPUTE BOTH, SELECT LATE. Each path's cap compare
+//                       is evaluated TWICE — once for the committed count
+//                       plus A, once for that plus one more — and the late
+//                       select picks by the winner's own increment bit, then
+//                       ORs the candidate's path one-hot against the four
+//                       picked verdicts. All the arithmetic runs beside the
+//                       pick; after it, a mux and an OR.
 //   BITMAP              A candidate at §4.7 offset OFF collides with an
-//                       in-flight record at offset OFF+2 (A, one ELIG cycle
-//                       further along) or OFF+1 (B). (A) is an ELIG compare,
-//                       (B) a SELECT compare against a five-bit "which classes
-//                       does B block" vector formed once per cycle. Both are
-//                       written generically so a geometry change cannot
+//                       in-flight record at offset OFF+2 (A) or OFF+1 (B).
+//                       (A) is a compare against A's class; (B) is a
+//                       constant class-pair mask applied to the winner's
+//                       reservation class. Both are written generically from
+//                       the offset table so a geometry change cannot
 //                       silently drop a pair; at the shipped offset set
 //                       {8, 14, 15, 28, 279} the only colliding pair is an
-//                       in-flight MULTIPLY (15) against a candidate SHLD (14),
-//                       and no pair differs by two at all.
+//                       in-flight MULTIPLY (15) against a candidate SHLD
+//                       (14), and no pair differs by two at all.
 //   SHLD PREDICTOR      (A) the committed predictor is overridden from A's
-//                       record. (B) B's effect collapses to a single term: any
-//                       shared op B issues makes the path non-empty AND
-//                       invalidates the prediction, so `smem_path_ok` is
-//                       forced false by one mux on `wr_inc_smem_q`.
-//   TMEM BASE (parity)  (B) a TMEMBASE that B consumes has not reached
+//                       record. (B) B's effect collapses to a single term:
+//                       any shared op the winner issues makes the path
+//                       non-empty AND invalidates the prediction, so the
+//                       path predicate is forced false by one mux on the
+//                       winner's shared-increment bit; the slot itself rides
+//                       the class-pair mask above.
+//   TMEM BASE (parity)  (B) a TMEMBASE the winner consumes has not reached
 //                       `tmem_base_q` when hd1's row parity is formed, so the
 //                       hd1 parity bit is precomputed against hd0's own
-//                       immediate whenever hd0 is a TMEMBASE.
+//                       immediate whenever hd0 is a TMEMBASE (intra-face,
+//                       selected by the pop bit like every same-warp term).
 //
 // Branch shadow, barrier arrival, the pop and the round-robin pointer are all
-// SELECT-rank writes read by the SELECT rank itself, so they need no bypass
+// pick-cycle writes read live at the pick itself, so they need no resolve
 // term at all.
 //
 // ---------------------------------------------------------------------
@@ -187,11 +233,14 @@
 //   modular arithmetic anywhere near the scan. The absolute deadline survives
 //   only where it is genuinely needed: the ACT rank's `swb_deadline_q` stamp.
 //
-//   THE §4.9 RELEASE EQUALITY is computed one cycle ahead. Both its operands
-//   are this stage's own next-state vectors, so the equality governing the
-//   next cycle is exactly knowable at this one; only §5.7's quiescence pin
-//   stays live, ANDed at the point of use. The release fires on exactly the
-//   cycle it always did.
+//   THE §4.9 RELEASE EQUALITY is computed one cycle ahead, in the same
+//   compute-both-select-late shape as everything else here. Its operands are
+//   this stage's own next-state vectors, and the ONLY late contribution is
+//   the winner's possible barrier arrival — at most one bit — so both
+//   popcount equalities (with and without that arrival) are formed early
+//   from committed state and the winner one-hot selects between them at the
+//   tail of the cycle. Only §5.7's quiescence pin stays live, ANDed at the
+//   point of use. The release fires on exactly the cycle it always did.
 //
 // ---------------------------------------------------------------------
 // THE SHIFTING BITMAP (§4.3's binding writeback schedule)
@@ -255,8 +304,8 @@
 // FLUSH (§4.8.1 step 3, the D5 subset). `fl_flush` clears the SCHEDULING
 // state: shadow, barrier arrivals, the issue face and its sidebands, the
 // fault face, the diagnostics, the bitmap, the countdowns, the round-robin
-// pointer, the logical clock, the SHLD predictor, the registered verdict
-// pairs and the pop history. It deliberately does NOT clear:
+// pointer, the logical clock, the SHLD predictor and the resolved ready
+// verdicts. It deliberately does NOT clear:
 //   - `active_q` — warp residency is not scheduling state; §4.8.1 step 6
 //     marks warps inactive after the DRAIN, and that is the controller's.
 //   - `tmem_base_q` — architectural per-warp state cleared at CTRL.RESET /
@@ -285,9 +334,9 @@
 // conjunctions are evaluated in PARALLEL here where the sim walks them in a
 // loop; the two are exactly equivalent because the sim's loop mutates nothing
 // but its diagnostics — every bookkeeping write happens AFTER the loop, so
-// every warp in one scan reads identical state. The order survives the rank
-// split: the live terms sit at the positions their gates occupy, and the
-// registered verdict carries the rest in the same priority.
+// every warp in one scan reads identical state. The order survives the
+// resolve split: the live terms sit at the positions their gates occupy, and
+// the registered ready verdict carries the rest in the same priority.
 //
 // The round-robin pointer advances by one on every non-frozen cycle
 // unconditionally — idle cycles, issue-consumed cycles and dispatched cycles
@@ -389,8 +438,8 @@ module warp_scheduler #(
     // ---- per-warp instruction-buffer head face in (REGISTERED forward) ----
     // PROVISIONAL: the buffers belong to fetch/decode (D4 as revised) and do
     // not exist; the TB stands in for decode. TWO entries per warp — `hd0` is
-    // the head, `hd1` the one behind it, and the ELIG rank evaluates both so
-    // the SELECT rank can pick whichever the pop left live. Each face is
+    // the head, `hd1` the one behind it, and the resolve evaluates both so
+    // the late select can keep whichever the pop left live. Each face is
     // carried FLAT and unpacked internally (a packed array OF a packed struct
     // is outside the frontend-intersection subset; a flat vector sliced into
     // an `ib_entry_t` is not).
@@ -473,7 +522,7 @@ module warp_scheduler #(
     // the candidate's execute cycle, bit 1 = the ODD slice. The scheduler
     // indexes it with the candidate's own resolved row parity — the sim's
     // `current_tmemrd_port_conflict(row & 1, 2)` reduced to the predicate
-    // itself. THE ONE PRODUCER TERM READ LIVE IN THE SELECT RANK: it is the
+    // itself. THE ONE PRODUCER TERM READ LIVE AT THE PICK: it is the
     // only inbound gate that can go free -> blocked without this stage acting,
     // so registering it a rank early would be a correctness bug rather than a
     // latency one (module header). PROVISIONAL: the lookahead pin does not
@@ -585,16 +634,16 @@ module warp_scheduler #(
     localparam int unsigned OI_SHLD = issue_pkg::WB_OFF_SHLD;      // 14
 
     // The five reservation classes, as one-hot bit positions in the winner
-    // record. A record reserves at most one. The first four are known from the
-    // entry alone and are registered by the ELIG rank; SHLD's depends on the
-    // predictor and is resolved in the SELECT rank.
+    // record. A record reserves at most one. The first four are known from
+    // the entry alone; SHLD's depends on the predictor and the winner, so it
+    // is settled in the late resolve.
     localparam int unsigned RC_ALU  = 0;
     localparam int unsigned RC_MUL  = 1;
     localparam int unsigned RC_SFU  = 2;
     localparam int unsigned RC_DIV  = 3;
     localparam int unsigned RC_SHLD = 4;
     localparam int unsigned RC_N    = 5;
-    localparam int unsigned RC4_N   = 4;   // the ELIG-resolvable subset
+    localparam int unsigned RC4_N   = 4;   // the entry-resolvable subset
 
     // The four countdown/arming classes, one-hot, in one order everywhere.
     localparam int unsigned UC_MUL = 0;
@@ -653,27 +702,55 @@ module warp_scheduler #(
     localparam logic [BM_LEN-1:0] BM_RES_DIV  = BM_ONE << (OI_DIV  - 3);
     localparam logic [BM_LEN-1:0] BM_RES_SHLD = BM_ONE << (OI_SHLD - 3);
 
-    // The five offsets in the bypass compare's width, plus the "+1" and "+2"
-    // forms the two bypass depths test against.
+    // The five offsets in record A's compare width, plus the "+2" forms its
+    // depth tests against.
     localparam logic [OFF_W-1:0] OFF_ALU_S   = OFF_W'(OI_ALU);
     localparam logic [OFF_W-1:0] OFF_MUL_S   = OFF_W'(OI_MUL);
     localparam logic [OFF_W-1:0] OFF_SFU_S   = OFF_W'(OI_SFU);
     localparam logic [OFF_W-1:0] OFF_DIV_S   = OFF_W'(OI_DIV);
     localparam logic [OFF_W-1:0] OFF_SHLD_S  = OFF_W'(OI_SHLD);
-    localparam logic [OFF_W-1:0] OFF_ALU_P1  = OFF_W'(OI_ALU  + 1);
-    localparam logic [OFF_W-1:0] OFF_MUL_P1  = OFF_W'(OI_MUL  + 1);
-    localparam logic [OFF_W-1:0] OFF_SFU_P1  = OFF_W'(OI_SFU  + 1);
-    localparam logic [OFF_W-1:0] OFF_DIV_P1  = OFF_W'(OI_DIV  + 1);
-    localparam logic [OFF_W-1:0] OFF_SHLD_P1 = OFF_W'(OI_SHLD + 1);
     localparam logic [OFF_W-1:0] OFF_ALU_P2  = OFF_W'(OI_ALU  + 2);
     localparam logic [OFF_W-1:0] OFF_MUL_P2  = OFF_W'(OI_MUL  + 2);
     localparam logic [OFF_W-1:0] OFF_SFU_P2  = OFF_W'(OI_SFU  + 2);
     localparam logic [OFF_W-1:0] OFF_DIV_P2  = OFF_W'(OI_DIV  + 2);
     localparam logic [OFF_W-1:0] OFF_SHLD_P2 = OFF_W'(OI_SHLD + 2);
 
+    // Record B's bitmap collisions as CONSTANT class-pair masks: a winner of
+    // class c blocks a candidate of class c' exactly when OFF(c) equals
+    // OFF(c') + 1 (the winner's resolve is one cycle ahead). Generated from
+    // the offset table itself — each mask is {SHLD, DIV, SFU, MUL, ALU} in
+    // RC_* bit order — so a geometry change cannot silently drop a pair. At
+    // the shipped set only BLKS_OF_MUL[RC_SHLD] is 1 (15 == 14 + 1); the
+    // rest reduce to constant zeros.
+    localparam logic [RC_N-1:0] BLKS_OF_ALU  = {(OI_ALU  == OI_SHLD + 1),
+                                                (OI_ALU  == OI_DIV  + 1),
+                                                (OI_ALU  == OI_SFU  + 1),
+                                                (OI_ALU  == OI_MUL  + 1),
+                                                (OI_ALU  == OI_ALU  + 1)};
+    localparam logic [RC_N-1:0] BLKS_OF_MUL  = {(OI_MUL  == OI_SHLD + 1),
+                                                (OI_MUL  == OI_DIV  + 1),
+                                                (OI_MUL  == OI_SFU  + 1),
+                                                (OI_MUL  == OI_MUL  + 1),
+                                                (OI_MUL  == OI_ALU  + 1)};
+    localparam logic [RC_N-1:0] BLKS_OF_SFU  = {(OI_SFU  == OI_SHLD + 1),
+                                                (OI_SFU  == OI_DIV  + 1),
+                                                (OI_SFU  == OI_SFU  + 1),
+                                                (OI_SFU  == OI_MUL  + 1),
+                                                (OI_SFU  == OI_ALU  + 1)};
+    localparam logic [RC_N-1:0] BLKS_OF_DIV  = {(OI_DIV  == OI_SHLD + 1),
+                                                (OI_DIV  == OI_DIV  + 1),
+                                                (OI_DIV  == OI_SFU  + 1),
+                                                (OI_DIV  == OI_MUL  + 1),
+                                                (OI_DIV  == OI_ALU  + 1)};
+    localparam logic [RC_N-1:0] BLKS_OF_SHLD = {(OI_SHLD == OI_SHLD + 1),
+                                                (OI_SHLD == OI_DIV  + 1),
+                                                (OI_SHLD == OI_SFU  + 1),
+                                                (OI_SHLD == OI_MUL  + 1),
+                                                (OI_SHLD == OI_ALU  + 1)};
+
     // Countdown arming values: the spacing MINUS TWO, because the ACT rank
-    // arms two cycles after the evaluation and both intervening cycles are
-    // covered by the depth-2 bypass instead (issue_pkg's arming note).
+    // arms two cycles after the resolve and both intervening cycles are
+    // covered by records A and B instead (issue_pkg's arming note).
     localparam logic [CD_MUL_W-1:0] CD_MUL_ARM = CD_MUL_W'(issue_pkg::SPACING_MULTIPLY - 2);
     localparam logic [CD_SFU_W-1:0] CD_SFU_ARM = CD_SFU_W'(issue_pkg::SPACING_SFU - 2);
     localparam logic [CD_LST_W-1:0] CD_LST_ARM = CD_LST_W'(issue_pkg::SPACING_LDST - 2);
@@ -704,9 +781,10 @@ module warp_scheduler #(
 
     // The §4.3 reserved-WRITEBACK offset in the logical clock's width, stamped
     // from the ACT rank and therefore carrying THE SAME RANK COMPENSATION
-    // `PRED_CD_ARM` carries. The slot the bitmap reserves is ELIG + WB_OFF_SHLD;
-    // the stamp is taken two ranks later, when the logical clock already reads
-    // ELIG + 2, so the constant added there must be the offset MINUS ONE for
+    // `PRED_CD_ARM` carries. The slot the bitmap reserves is the §4.7 anchor
+    // cycle (the resolve, issue_pkg's ELIG) + WB_OFF_SHLD; the stamp is taken
+    // two cycles later, when the logical clock already reads anchor + 2, so
+    // the constant added there must be the offset MINUS ONE for
     // the stamp to name the reserved cycle on the two-rank stage's convention
     // (the deadline counts its own cycle). Getting this wrong is invisible in
     // the machine today — `smem_unit` ships no deadline-hold face, so nothing
@@ -739,21 +817,41 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0][11:0] tmem_base_q;
     logic [WARP_W-1:0]          rr_ptr_q;
 
-    // WHICH WARP THE PREVIOUS SELECTION POPPED. This is the whole of the
-    // verdict-pair select: a warp popped last cycle has advanced its face, so
-    // the entry its live verdict describes is the one the ELIG rank evaluated
-    // as `hd1`. Registered from the pop pulse itself so gate and effect read
-    // one definition, and held (not cleared) through a freeze, which is what
-    // keeps the verdict pair and the pop history in step.
-    logic [NUM_WARPS-1:0]       pop_prev_q;
+    // ---- the resolved per-warp ready state (resolve -> pick) ---------------
+    // The output of cycle N's late resolve, read by cycle N+1's pick: for
+    // each warp, the verdict on the entry that will be live at its head, with
+    // every in-flight effect already folded in. `rdy_blk_q`/`rdy_outc_q`
+    // carry the non-live half of the §4.3 conjunction (everything except
+    // active / barrier / shadow / TMEMRD parity, which are read live); the
+    // narrow class fields both feed the winner record when this warp is
+    // picked AND serve as the registered head-class planes the NEXT late
+    // resolve keys its winner AND-ORs on.
+    logic [NUM_WARPS-1:0] rdy_valid_q;
+    logic [NUM_WARPS-1:0] rdy_blk_q;
+    logic [NUM_WARPS-1:0][issue_pkg::OUTCOME_W-1:0] rdy_outc_q;
+    logic [NUM_WARPS-1:0][RC_N-1:0]  rdy_res_cls_q;
+    logic [NUM_WARPS-1:0][DEST_W-1:0] rdy_rd_q;
+    logic [NUM_WARPS-1:0][UC_N-1:0]  rdy_arm_q;
+    logic [NUM_WARPS-1:0][PC_N-1:0]  rdy_inc_q;
+    logic [NUM_WARPS-1:0] rdy_dispatch_q;
+    logic [NUM_WARPS-1:0] rdy_set_arm_q;
+    logic [NUM_WARPS-1:0] rdy_linc_q;
+    logic [NUM_WARPS-1:0] rdy_fault_q;
+    logic [NUM_WARPS-1:0] rdy_fault_inv_q;
+    logic [NUM_WARPS-1:0] rdy_barrier_q;
+    logic [NUM_WARPS-1:0] rdy_tmembase_q;
+    logic [NUM_WARPS-1:0] rdy_shadow_set_q;
+    logic [NUM_WARPS-1:0][11:0] rdy_tbimm_q;
+    logic [NUM_WARPS-1:0] rdy_tmemrd_q;
+    logic [NUM_WARPS-1:0] rdy_par_q;
 
     // ---- the captured head face (the ACT rank's mux source) ----------------
-    // A copy of the LIVE head entry and mask faces as they stood on the SELECT
-    // cycle. The ACT rank cannot read the live faces: the winner's buffer
-    // popped at its own select edge, so by the act cycle that warp's head is
-    // the NEXT instruction. Only `hd0` is captured, because the winner is
-    // always the live head (module header) — the pair exists for the ELIG
-    // rank's lookahead, not for the payload.
+    // A copy of the LIVE head entry and mask faces as they stood on the
+    // decision cycle. The ACT rank cannot read the live faces: the winner's
+    // buffer popped at its own decision edge, so by the act cycle that warp's
+    // head is the NEXT instruction. Only `hd0` is captured, because the
+    // winner is always the live head (module header) — the pair exists for
+    // the resolve's lookahead, not for the payload.
     logic [NUM_WARPS*ENT_W-1:0]        hd_ent_r;
     logic [NUM_WARPS-1:0][LANES-1:0]   mask_r;
 
@@ -800,9 +898,8 @@ module warp_scheduler #(
     logic [$clog2(COPY_FIFO_DEPTH+1):0]   cp_pushes_r;
 
     // ---- the ACT rank's enable, declared here -------------------------------
-    // `act` is declared beside the record because BOTH earlier ranks read it:
-    // the ELIG rank as its record-A bypass and the SELECT rank as its record-B
-    // correction, one cycle apart on the same register. One definition, so a
+    // `act` is declared beside the record because the resolve reads it too —
+    // every record-A term below is qualified by it. One definition, so a
     // gate and the effect it stands in for cannot disagree.
     logic              act;
     logic [WARP_W-1:0] a_warp;
@@ -848,7 +945,7 @@ module warp_scheduler #(
     assign unused_sink = (^unused_ent_bits) ^ (^sm_fifo_size_q);
 
     // =========================================================================
-    // RECORD A, decoded for the ELIG rank's bypass
+    // RECORD A, decoded for the resolve (module header: the (A) terms)
     // =========================================================================
 
     // The ACT rank's own effects are expressed ONCE, in the ACT rank, and read
@@ -864,10 +961,10 @@ module warp_scheduler #(
                       | ({OFF_W{wr_res_cls_q[RC_DIV]}}  & OFF_DIV_S)
                       | ({OFF_W{wr_res_cls_q[RC_SHLD]}} & OFF_SHLD_S);
 
-    // The five bitmap refuse tests for the ELIG rank: the committed bit at
-    // this unit's own offset — a flop output at a compile-time constant index
-    // — ORed with record A's compare. A candidate evaluated now collides with
-    // a record evaluated TWO cycles ago exactly when that record's offset is
+    // The five bitmap refuse tests' early half: the committed bit at this
+    // unit's own offset — a flop output at a compile-time constant index —
+    // ORed with record A's compare. A candidate resolved now collides with a
+    // record resolved TWO cycles ago exactly when that record's offset is
     // two larger.
     logic bm_alu, bm_mul, bm_sfu, bm_div, bm_shld;
     assign bm_alu  = bitmap_q[OI_ALU]
@@ -881,9 +978,9 @@ module warp_scheduler #(
     assign bm_shld = bitmap_q[OI_SHLD]
                   || (if_res_en && (if_res_off == OFF_SHLD_P2));
 
-    // The four countdown gates for the ELIG rank. `> 1` is the post-decrement
-    // predicate, and the depth-2 bypass covers the two cycles between an
-    // evaluation and its arming.
+    // The four countdown gates' early half. `> 1` is the post-decrement
+    // predicate, and records A and B cover the two cycles between a resolve
+    // and its arming.
     logic [UC_N-1:0] cd_a;
     assign cd_a[UC_MUL] = (busy_mul_q > CD_MUL_ONE) || (act && wr_arm_q[UC_MUL]);
     assign cd_a[UC_SFU] = (busy_sfu_q > CD_SFU_ONE) || (act && wr_arm_q[UC_SFU]);
@@ -896,7 +993,7 @@ module warp_scheduler #(
     assign if_warp_oh = act ? wr_sel_oh_q : {NUM_WARPS{1'b0}};
 
     // =========================================================================
-    // The four occupancy gates (§4.3) — ELIG rank, COMPUTE BOTH
+    // The four occupancy gates (§4.3) — COMPUTE BOTH, SELECT LATE
     // =========================================================================
 
     // future occupancy = the FIFO's committed depth + everything issued to it
@@ -912,13 +1009,13 @@ module warp_scheduler #(
     // free-running total (each of these producers admits at most one per
     // cycle, so the delta is 0 or 1 and an inequality is the whole detector).
     //
-    // EACH GATE IS EVALUATED TWICE, and that is what keeps the arithmetic out
-    // of the SELECT rank entirely. Record A's increment is known here; record
-    // B's is not (it is still combinational one rank away), so both answers
-    // are computed and registered and the SELECT rank picks between them with
-    // one mux on B's own increment bit. Compute-both-select-late is the only
-    // shape a bypass this deep admits without either stalling or dragging the
-    // adders forward a rank.
+    // EACH GATE IS EVALUATED TWICE, and that is what keeps the arithmetic off
+    // the pick's tail entirely. Record A's increment is known at the head of
+    // the cycle; the winner's is not (the pick is still running), so both
+    // answers are computed beside it and the late select picks between them
+    // with one mux on the winner's own increment bit. Compute-both-select-
+    // late is the only shape that resolves a same-cycle decision without
+    // either stalling or chaining the adders behind the encode.
     logic [PC_N-1:0] ift_take;
     assign ift_take[PC_LDST] = (st_fifo_pushes_q != st_pushes_r);
     assign ift_take[PC_SMEM] = (sm_completions_q != sm_compl_r);
@@ -960,19 +1057,20 @@ module warp_scheduler #(
     assign occ_cap[PC_TEN]  = TEN_CAP;
     assign occ_cap[PC_CPY]  = CPY_CAP;
 
-    // Verdict without record B, and with it. `cp_full_q` is the producer's own
-    // verdict, ORed in as belt and braces: implied by the arithmetic at a
+    // Verdict without the winner's increment (`_c`: the candidate's own +1)
+    // and with it (`_cw`: candidate + winner). `cp_full_q` is the producer's
+    // own verdict, ORed in as belt and braces: implied by the arithmetic at a
     // matched COPY_FIFO_DEPTH, and still correct if the parameter ever drifts.
-    logic [PC_N-1:0] occ_full_b0_d;
-    logic [PC_N-1:0] occ_full_b1_d;
+    logic [PC_N-1:0] occ_full_c;
+    logic [PC_N-1:0] occ_full_cw;
     generate
     for (gk = 0; gk < int'(PC_N); gk++) begin : g_occ
         logic extra;
         assign extra = (gk == int'(PC_CPY)) ? cp_full_q : 1'b0;
-        assign occ_full_b0_d[gk] = extra
-                                || ((occ_base[gk] + OCC_ONE) > occ_cap[gk]);
-        assign occ_full_b1_d[gk] = extra
-                                || ((occ_base[gk] + OCC_ONE + OCC_ONE) > occ_cap[gk]);
+        assign occ_full_c[gk]  = extra
+                              || ((occ_base[gk] + OCC_ONE) > occ_cap[gk]);
+        assign occ_full_cw[gk] = extra
+                              || ((occ_base[gk] + OCC_ONE + OCC_ONE) > occ_cap[gk]);
     end
     endgenerate
 
@@ -982,7 +1080,7 @@ module warp_scheduler #(
     assign smem_path_empty_a = (ift_a[PC_SMEM] == '0);
 
     // =========================================================================
-    // The SHLD reserved-writeback predicate (§4.3, §4.7) — ELIG rank
+    // The SHLD reserved-writeback predicate (§4.3, §4.7) — early half
     // =========================================================================
 
     // THE PREDICTOR IS A COUNTDOWN, NOT AN ABSOLUTE DEADLINE COMPARE. §4.3's
@@ -1012,41 +1110,45 @@ module warp_scheduler #(
     logic pred_ok_a;
     assign pred_ok_a = (if_shld_res || if_shared_unres) ? 1'b0 : pred_ok;
 
-    logic smem_path_ok_a_d;
-    assign smem_path_ok_a_d = smem_path_empty_a || pred_ok_a;
+    logic smem_path_ok_a;
+    assign smem_path_ok_a = smem_path_empty_a || pred_ok_a;
 
     // =========================================================================
-    // Per-warp, per-entry eligibility — THE ELIG RANK
+    // Per-warp, per-entry eligibility — THE HYPOTHESIS EVALUATION
     // =========================================================================
 
-    // Everything below is evaluated for BOTH face entries of every warp. The
-    // four LIVE terms (active, barrier, shadow, TMEMRD parity) are deliberately
-    // NOT here — they belong to the SELECT rank, where they are read at the
-    // cycle they govern (module header).
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_blk_d;      // blocked, registered set
-    logic [NUM_WARPS-1:0][FACE_D-1:0][issue_pkg::OUTCOME_W-1:0] ev_outc_d;
-    logic [NUM_WARPS-1:0][FACE_D-1:0][RC4_N-1:0] ev_res4_d;
-    logic [NUM_WARPS-1:0][FACE_D-1:0][UC_N-1:0]  ev_unit_d;
-    logic [NUM_WARPS-1:0][FACE_D-1:0][PC_N-1:0]  ev_path_d;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_sld_d;      // reservable-shape SHLD
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_tmemrd_d;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_par_d;      // its resolved row parity
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_dispatch_d;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_set_arm_d;
-    logic [NUM_WARPS-1:0][FACE_D-1:0][DEST_W-1:0] ev_rd_d;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_linc_d;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_fault_d;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_fault_inv_d;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_barrier_d;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_tmembase_d;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_shadow_set_d;
-    logic [NUM_WARPS-1:0][FACE_D-1:0][11:0] ev_tbimm_d;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_valid_d;
+    // Everything below is evaluated for BOTH face entries of every warp,
+    // combinationally, beside the pick — the two entries ARE the per-warp
+    // hypothesis pair (won -> hd1 is live next cycle, lost -> hd0 is), and
+    // the late resolve below selects between them by the pop bit. The four
+    // LIVE terms (active, barrier, shadow, TMEMRD parity) are deliberately
+    // NOT here — they belong to the pick, where they are read at the cycle
+    // they govern (module header).
+    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_blk;        // blocked, early terms
+    logic [NUM_WARPS-1:0][FACE_D-1:0][issue_pkg::OUTCOME_W-1:0] ev_outc;
+    logic [NUM_WARPS-1:0][FACE_D-1:0][RC4_N-1:0] ev_res4;
+    logic [NUM_WARPS-1:0][FACE_D-1:0][UC_N-1:0]  ev_unit;
+    logic [NUM_WARPS-1:0][FACE_D-1:0][PC_N-1:0]  ev_path;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_sld;        // reservable-shape SHLD
+    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_tmemrd;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_par;        // its resolved row parity
+    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_dispatch;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_set_arm;
+    logic [NUM_WARPS-1:0][FACE_D-1:0][DEST_W-1:0] ev_rd;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_linc;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_fault;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_fault_inv;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_barrier;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_tmembase;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_shadow_set;
+    logic [NUM_WARPS-1:0][FACE_D-1:0][11:0] ev_tbimm;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_valid;
 
-    // The intra-face same-warp bypass: hd1 evaluated against hd0's own
-    // effects. When record B pops warp w, B IS w's hd0 and the candidate IS
-    // w's hd1 — both entries of the same face at the same ELIG cycle — so the
-    // comparison that would otherwise need B's register is a purely local one.
+    // The intra-face same-warp precompute: hd1 evaluated against hd0's own
+    // effects. Under the won hypothesis the winner IS w's hd0 and the
+    // candidate IS w's hd1 — both entries of the same face at the same
+    // resolve cycle — so the comparison that would otherwise need the
+    // winner's identity is a purely local one, applied under the pop bit.
     //
     // THE FOUR TERMS ARE CARRIED SEPARATELY, NOT MERGED. They stand at four
     // different positions in §4.3's gate order and each has its own diagnostic
@@ -1054,10 +1156,10 @@ module warp_scheduler #(
     // ISO_SCOREBOARD, which is a false divergence against the sim's
     // `current_diagnostics()` at L2 replay and L3 lockstep even though the
     // hold itself is correct. Observability is a contract here, not a comment.
-    logic [NUM_WARPS-1:0] sw_raw_d;
-    logic [NUM_WARPS-1:0] sw_twait_d;
-    logic [NUM_WARPS-1:0] sw_cpwait_d;
-    logic [NUM_WARPS-1:0] sw_lsu_d;
+    logic [NUM_WARPS-1:0] sw_raw_pre;
+    logic [NUM_WARPS-1:0] sw_twait_pre;
+    logic [NUM_WARPS-1:0] sw_cpwait_pre;
+    logic [NUM_WARPS-1:0] sw_lsu_pre;
 
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_warp
@@ -1089,7 +1191,7 @@ module warp_scheduler #(
             issue_pkg::ib_entry_t e;
             assign e = ent_face[gw][gk];
 
-            // Fields no gate reads on the ELIG side. `predicted_taken`
+            // Fields no gate reads on the evaluation side. `predicted_taken`
             // reconstructs the §4.2 prediction at RESOLVE (the ALU's, out of
             // `op[7]`); `is_ecall` gates nothing because ECALL dispatches like
             // any SYSTEM op and retires on the `deact_*` face; `is_cpshape`
@@ -1137,57 +1239,58 @@ module warp_scheduler #(
             assign inactive_gload = e.is_load && !e.is_shared
                                  && (mask_q[gw] == {LANES{1'b0}});
 
-            assign ev_valid_d[gw][gk]      = ent_valid[gw][gk];
-            assign ev_dispatch_d[gw][gk]   = dispatch;
-            assign ev_rd_d[gw][gk]         = e.rd;
-            assign ev_set_arm_d[gw][gk]    = dispatch && wb && !inactive_gload;
-            assign ev_barrier_d[gw][gk]    = e.is_barrier;
-            assign ev_tmembase_d[gw][gk]   = e.is_tmembase;
-            assign ev_shadow_set_d[gw][gk] = dispatch && e.shadow_setting;
-            assign ev_fault_d[gw][gk]      = e.is_ebreak || e.is_invalid;
-            assign ev_fault_inv_d[gw][gk]  = e.is_invalid;
-            assign ev_tbimm_d[gw][gk]      = e.imm[11:0];
-            assign ev_tmemrd_d[gw][gk]     = e.is_tmemrd;
+            assign ev_valid[gw][gk]      = ent_valid[gw][gk];
+            assign ev_dispatch[gw][gk]   = dispatch;
+            assign ev_rd[gw][gk]         = e.rd;
+            assign ev_set_arm[gw][gk]    = dispatch && wb && !inactive_gload;
+            assign ev_barrier[gw][gk]    = e.is_barrier;
+            assign ev_tmembase[gw][gk]   = e.is_tmembase;
+            assign ev_shadow_set[gw][gk] = dispatch && e.shadow_setting;
+            assign ev_fault[gw][gk]      = e.is_ebreak || e.is_invalid;
+            assign ev_fault_inv[gw][gk]  = e.is_invalid;
+            assign ev_tbimm[gw][gk]      = e.imm[11:0];
+            assign ev_tmemrd[gw][gk]     = e.is_tmemrd;
 
             // Act-rank arming / accounting classes.
             logic is_ldst;
             assign is_ldst = dispatch && (e.unit == dispatch_pkg::UNIT_LDST);
-            assign ev_path_d[gw][gk][PC_LDST] = is_ldst && !e.is_shared;
-            assign ev_path_d[gw][gk][PC_SMEM] = is_ldst && e.is_shared;
-            assign ev_path_d[gw][gk][PC_TEN]  = dispatch && e.is_tensor_writer;
-            assign ev_path_d[gw][gk][PC_CPY]  = dispatch && e.is_cpasync;
-            assign ev_linc_d[gw][gk]          = is_ldst && glob;
-            assign ev_unit_d[gw][gk][UC_LST]  = is_ldst;
-            assign ev_unit_d[gw][gk][UC_MUL]  = dispatch
+            assign ev_path[gw][gk][PC_LDST] = is_ldst && !e.is_shared;
+            assign ev_path[gw][gk][PC_SMEM] = is_ldst && e.is_shared;
+            assign ev_path[gw][gk][PC_TEN]  = dispatch && e.is_tensor_writer;
+            assign ev_path[gw][gk][PC_CPY]  = dispatch && e.is_cpasync;
+            assign ev_linc[gw][gk]          = is_ldst && glob;
+            assign ev_unit[gw][gk][UC_LST]  = is_ldst;
+            assign ev_unit[gw][gk][UC_MUL]  = dispatch
                                      && (e.unit == dispatch_pkg::UNIT_MULTIPLY);
-            assign ev_unit_d[gw][gk][UC_SFU]  = dispatch
+            assign ev_unit[gw][gk][UC_SFU]  = dispatch
                                      && (e.unit == dispatch_pkg::UNIT_SFU);
-            assign ev_unit_d[gw][gk][UC_DIV]  = dispatch
+            assign ev_unit[gw][gk][UC_DIV]  = dispatch
                                      && (e.unit == dispatch_pkg::UNIT_DIVIDE);
 
-            // The four ELIG-resolvable reservation classes: this candidate's
+            // The four entry-resolvable reservation classes: this candidate's
             // §4.7 slot when it writes back. Global LDST loads/stores, tensor
             // writers, CPASYNC, the issue-consumed arms and every x0/no-rd op
-            // reserve nothing; SHLD's class is the SELECT rank's, because it
-            // depends on the predictor.
+            // reserve nothing; SHLD's class is the late resolve's, because it
+            // depends on the predictor and the winner.
             always_comb begin
-                ev_res4_d[gw][gk] = {RC4_N{1'b0}};
+                ev_res4[gw][gk] = {RC4_N{1'b0}};
                 if (dispatch && wb) begin
                     case (e.unit)
-                        dispatch_pkg::UNIT_ALU:      ev_res4_d[gw][gk][RC_ALU] = 1'b1;
-                        dispatch_pkg::UNIT_MULTIPLY: ev_res4_d[gw][gk][RC_MUL] = 1'b1;
-                        dispatch_pkg::UNIT_SFU:      ev_res4_d[gw][gk][RC_SFU] = 1'b1;
-                        dispatch_pkg::UNIT_DIVIDE:   ev_res4_d[gw][gk][RC_DIV] = 1'b1;
-                        default:                     ev_res4_d[gw][gk] = {RC4_N{1'b0}};
+                        dispatch_pkg::UNIT_ALU:      ev_res4[gw][gk][RC_ALU] = 1'b1;
+                        dispatch_pkg::UNIT_MULTIPLY: ev_res4[gw][gk][RC_MUL] = 1'b1;
+                        dispatch_pkg::UNIT_SFU:      ev_res4[gw][gk][RC_SFU] = 1'b1;
+                        dispatch_pkg::UNIT_DIVIDE:   ev_res4[gw][gk][RC_DIV] = 1'b1;
+                        default:                     ev_res4[gw][gk] = {RC4_N{1'b0}};
                     endcase
                 end
             end
 
             // A shared LOAD that writes back has the RESERVABLE SHAPE; whether
             // it may actually reserve additionally needs the path predicate,
-            // which record B can flip, so that conjunction is the SELECT
-            // rank's. Stores and x0 loads occupy the unit but never reserve.
-            assign ev_sld_d[gw][gk] = e.is_shared && e.is_load && wb;
+            // which the winner can flip, so that conjunction is the late
+            // resolve's. Stores and x0 loads occupy the unit but never
+            // reserve.
+            assign ev_sld[gw][gk] = e.is_shared && e.is_load && wb;
 
             // §2.2/§7.1 resolves a TMEM row as (base + imm) wrapped ONCE to 12
             // bits, but the only thing the scan wants of it is the row's
@@ -1195,15 +1298,15 @@ module warp_scheduler #(
             // low bits, so the scan needs no adder at all. The ACT rank forms
             // the full row for the sideband, where it is one adder rather than
             // sixteen. hd1's base is hd0's immediate whenever hd0 is the
-            // TMEMBASE that precedes it in program order (the depth-2 bypass's
-            // TMEM-base term).
+            // TMEMBASE that precedes it in program order (the in-flight
+            // resolve's TMEM-base term).
             logic base_bit;
             if (gk == 0) begin : g_par0
                 assign base_bit = tmem_base_q[gw][0];
             end else begin : g_par1
                 assign base_bit = h0_tmembase ? h0_tbimm0 : tmem_base_q[gw][0];
             end
-            assign ev_par_d[gw][gk] = base_bit ^ e.imm[0];
+            assign ev_par[gw][gk] = base_bit ^ e.imm[0];
 
             // ---- the registered gate terms, in scan order ------------------
             // RAW on both source fields plus WAW on the destination (§4.3,
@@ -1232,11 +1335,11 @@ module warp_scheduler #(
             assign g_cpwait = e.is_cpwait
                            && ({{(12-CNT_W){1'b0}}, cpy_cnt_a} > e.imm[11:0]);
 
-            // The per-unit structural gate, MINUS the terms record B can flip
-            // (the countdowns, the four occupancy verdicts and the SHLD
-            // deferral) — those are re-applied in the SELECT rank from
-            // registered class bits, which is what keeps their arithmetic
-            // here and their correction there.
+            // The per-unit structural gate, MINUS the terms the winner can
+            // flip (the countdowns, the four occupancy verdicts and the SHLD
+            // deferral) — those are re-applied in the late resolve from the
+            // winner's class, which is what keeps their arithmetic here and
+            // their resolution at the cycle's tail.
             logic g_struct;
             logic [issue_pkg::OUTCOME_W-1:0] o_struct;
             always_comb begin
@@ -1275,7 +1378,7 @@ module warp_scheduler #(
                         dispatch_pkg::UNIT_TENSOR: begin
                             // Off-arbiter (§4.6.1/§4.7): no countdown, no slot
                             // — occupancy is the whole backpressure, and it is
-                            // the SELECT rank's.
+                            // the late resolve's.
                             o_struct = issue_pkg::ISO_UNIT_BUSY_TENSOR;
                         end
                         dispatch_pkg::UNIT_COPY: begin
@@ -1314,43 +1417,45 @@ module warp_scheduler #(
                 end
             end
 
-            // The registered half of the conjunction, first blocking gate
-            // wins. The live half (active / barrier / shadow / parity) and the
-            // record-B corrections are applied in the SELECT rank at the
-            // positions their gates occupy in the sim's order.
+            // The early half of the per-entry chain, first blocking gate
+            // wins. The live terms (active / barrier / shadow / parity) are
+            // applied at the pick, and the winner-class terms in the late
+            // resolve, each at the positions their gates occupy in the sim's
+            // order. The else arm keeps `o_struct` so a winner-class refusal
+            // can report the candidate's own unit-busy code.
             always_comb begin
-                ev_blk_d[gw][gk] = 1'b1;
+                ev_blk[gw][gk] = 1'b1;
                 if (g_sb) begin
-                    ev_outc_d[gw][gk] = issue_pkg::ISO_SCOREBOARD;
+                    ev_outc[gw][gk] = issue_pkg::ISO_SCOREBOARD;
                 end else if (g_twait) begin
-                    ev_outc_d[gw][gk] = issue_pkg::ISO_AT_TWAIT;
+                    ev_outc[gw][gk] = issue_pkg::ISO_AT_TWAIT;
                 end else if (g_cpwait) begin
-                    ev_outc_d[gw][gk] = issue_pkg::ISO_AT_CPWAIT;
+                    ev_outc[gw][gk] = issue_pkg::ISO_AT_CPWAIT;
                 end else if (g_struct) begin
-                    ev_outc_d[gw][gk] = o_struct;
+                    ev_outc[gw][gk] = o_struct;
                 end else begin
-                    ev_outc_d[gw][gk] = o_struct;
-                    ev_blk_d[gw][gk]  = 1'b0;
+                    ev_outc[gw][gk] = o_struct;
+                    ev_blk[gw][gk]  = 1'b0;
                 end
             end
 
             // hd0's contributions, exported to hd1's intra-face bypass.
             if (gk == 0) begin : g_h0
-                assign h0_set_arm  = ev_set_arm_d[gw][0];
+                assign h0_set_arm  = ev_set_arm[gw][0];
                 assign h0_rd       = e.rd;
-                assign h0_inc_ten  = ev_path_d[gw][0][PC_TEN];
-                assign h0_inc_cpy  = ev_path_d[gw][0][PC_CPY];
-                assign h0_linc     = ev_linc_d[gw][0];
+                assign h0_inc_ten  = ev_path[gw][0][PC_TEN];
+                assign h0_inc_cpy  = ev_path[gw][0][PC_CPY];
+                assign h0_linc     = ev_linc[gw][0];
                 assign h0_tmembase = e.is_tmembase;
                 assign h0_tbimm0   = e.imm[0];
             end
         end
 
-        // ---- the intra-face same-warp bypass (record B) --------------------
-        // hd1 read against hd0's own effects: hd0 is exactly the instruction
-        // record B carries whenever B popped this warp, so this is the
-        // depth-2 bypass's same-warp half, resolved a rank early and for one
-        // AND at the point of use.
+        // ---- the intra-face same-warp precompute (record B, won branch) ----
+        // hd1 read against hd0's own effects: hd0 is exactly the winner
+        // whenever the pick pops this warp, so this is the resolve's
+        // same-warp half, closed before the pick lands and applied for one
+        // AND on the pop bit.
         issue_pkg::ib_entry_t e1;
         assign e1 = ent_face[gw][1];
         // This view of hd1 exists ONLY for the intra-face bypass, which reads
@@ -1385,147 +1490,15 @@ module warp_scheduler #(
         assign sw_lsu = h1_glob && h0_linc && (GATHER_ENTRIES != 0)
                      && ((lsu_cnt_a + CNT_ONE) >= GATHER_X);
 
-        assign sw_raw_d[gw]    = sw_raw;
-        assign sw_twait_d[gw]  = sw_twait;
-        assign sw_cpwait_d[gw] = sw_cpwait;
-        assign sw_lsu_d[gw]    = sw_lsu;
+        assign sw_raw_pre[gw]    = sw_raw;
+        assign sw_twait_pre[gw]  = sw_twait;
+        assign sw_cpwait_pre[gw] = sw_cpwait;
+        assign sw_lsu_pre[gw]    = sw_lsu;
     end
     endgenerate
 
     // =========================================================================
-    // The ELIG rank's registers
-    // =========================================================================
-
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_blk_q;
-    logic [NUM_WARPS-1:0][FACE_D-1:0][issue_pkg::OUTCOME_W-1:0] ev_outc_q;
-    logic [NUM_WARPS-1:0][FACE_D-1:0][RC4_N-1:0] ev_res4_q;
-    logic [NUM_WARPS-1:0][FACE_D-1:0][UC_N-1:0]  ev_unit_q;
-    logic [NUM_WARPS-1:0][FACE_D-1:0][PC_N-1:0]  ev_path_q;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_sld_q;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_tmemrd_q;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_par_q;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_dispatch_q;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_set_arm_q;
-    logic [NUM_WARPS-1:0][FACE_D-1:0][DEST_W-1:0] ev_rd_q;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_linc_q;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_fault_q;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_fault_inv_q;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_barrier_q;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_tmembase_q;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_shadow_set_q;
-    logic [NUM_WARPS-1:0][FACE_D-1:0][11:0] ev_tbimm_q;
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_valid_q;
-    logic [NUM_WARPS-1:0]             sw_raw_q;
-    logic [NUM_WARPS-1:0]             sw_twait_q;
-    logic [NUM_WARPS-1:0]             sw_cpwait_q;
-    logic [NUM_WARPS-1:0]             sw_lsu_q;
-    logic [PC_N-1:0]                  occ_full_b0_q;
-    logic [PC_N-1:0]                  occ_full_b1_q;
-    logic                             smem_ok_a_q;
-    logic                             bm_shld_q;
-
-    // The verdict pair is cleared by the flush (an un-cleared verdict would
-    // let the first post-flush cycle select from a discarded face) and holds
-    // through a freeze in lockstep with the pop history, which is what keeps
-    // the pair and `pop_prev_q` describing the same face.
-    always_ff @(posedge clk) begin
-        if (!rst_n || fl_flush) begin
-            ev_blk_q      <= {(NUM_WARPS*FACE_D){1'b1}};
-            ev_valid_q    <= '0;
-            sw_raw_q      <= '0;
-            sw_twait_q    <= '0;
-            sw_cpwait_q   <= '0;
-            sw_lsu_q      <= '0;
-            occ_full_b0_q <= {PC_N{1'b1}};
-            occ_full_b1_q <= {PC_N{1'b1}};
-            smem_ok_a_q   <= 1'b0;
-            bm_shld_q     <= 1'b0;
-        end else if (run) begin
-            ev_blk_q      <= ev_blk_d;
-            ev_valid_q    <= ev_valid_d;
-            sw_raw_q      <= sw_raw_d;
-            sw_twait_q    <= sw_twait_d;
-            sw_cpwait_q   <= sw_cpwait_d;
-            sw_lsu_q      <= sw_lsu_d;
-            occ_full_b0_q <= occ_full_b0_d;
-            occ_full_b1_q <= occ_full_b1_d;
-            smem_ok_a_q   <= smem_path_ok_a_d;
-            bm_shld_q     <= bm_shld;
-        end
-    end
-
-    // no-reset: every field is consumed only under a verdict that is not
-    // blocked, and `ev_blk_q` resets blocked.
-    always_ff @(posedge clk) begin
-        if (run) begin
-            ev_outc_q       <= ev_outc_d;
-            ev_res4_q       <= ev_res4_d;
-            ev_unit_q       <= ev_unit_d;
-            ev_path_q       <= ev_path_d;
-            ev_sld_q        <= ev_sld_d;
-            ev_tmemrd_q     <= ev_tmemrd_d;
-            ev_par_q        <= ev_par_d;
-            ev_dispatch_q   <= ev_dispatch_d;
-            ev_set_arm_q    <= ev_set_arm_d;
-            ev_rd_q         <= ev_rd_d;
-            ev_linc_q       <= ev_linc_d;
-            ev_fault_q      <= ev_fault_d;
-            ev_fault_inv_q  <= ev_fault_inv_d;
-            ev_barrier_q    <= ev_barrier_d;
-            ev_tmembase_q   <= ev_tmembase_d;
-            ev_shadow_set_q <= ev_shadow_set_d;
-            ev_tbimm_q      <= ev_tbimm_d;
-        end
-    end
-
-    // =========================================================================
-    // RECORD B, decoded for the SELECT rank's correction
-    // =========================================================================
-
-    // Which candidate reservation classes record B's own reservation blocks:
-    // a candidate at offset OFF collides with B at OFF+1. Formed ONCE per
-    // cycle as a five-bit constant function of B's class, so the per-entry
-    // test below is one AND-OR over five bits.
-    logic [RC_N-1:0] b_blocks;
-    assign b_blocks[RC_ALU]  = if_res_en && (if_res_off == OFF_ALU_P1);
-    assign b_blocks[RC_MUL]  = if_res_en && (if_res_off == OFF_MUL_P1);
-    assign b_blocks[RC_SFU]  = if_res_en && (if_res_off == OFF_SFU_P1);
-    assign b_blocks[RC_DIV]  = if_res_en && (if_res_off == OFF_DIV_P1);
-    assign b_blocks[RC_SHLD] = if_res_en && (if_res_off == OFF_SHLD_P1);
-
-    // The occupancy verdicts, picked by B's own increment: one mux per path,
-    // shared by all sixteen candidates.
-    logic [PC_N-1:0] occ_sel;
-    generate
-    for (gr = 0; gr < int'(PC_N); gr++) begin : g_occ_sel
-        assign occ_sel[gr] = (act && wr_inc_q[gr]) ? occ_full_b1_q[gr]
-                                                   : occ_full_b0_q[gr];
-    end
-    endgenerate
-
-    // B's effect on the shared-path predicate collapses to one term: ANY
-    // shared op B issues makes the path non-empty and invalidates the
-    // prediction, so the predicate is simply forced false.
-    logic smem_path_ok;
-    assign smem_path_ok = (act && wr_inc_q[PC_SMEM]) ? 1'b0 : smem_ok_a_q;
-
-    // The SHLD slot, including B's claim on it.
-    logic bm_shld_any;
-    assign bm_shld_any = bm_shld_q || b_blocks[RC_SHLD];
-
-    // B's countdown arming, as the four-bit class vector the per-entry test
-    // ANDs against.
-    logic [UC_N-1:0] b_arm;
-    assign b_arm = act ? wr_arm_q : {UC_N{1'b0}};
-
-    // Which warp record B popped. Every selection pops, so this is exactly
-    // "B named this warp" — and it is the same bit the verdict-pair select
-    // uses, one definition for both.
-    logic [NUM_WARPS-1:0] b_pop_oh;
-    assign b_pop_oh = pop_prev_q;
-
-    // =========================================================================
-    // Barrier release broadcast (§4.9, §5.7) — SELECT rank
+    // Barrier release broadcast (§4.9, §5.7)
     // =========================================================================
 
     // Computed at the top of the cycle from COMMITTED state, so the release is
@@ -1541,14 +1514,21 @@ module warp_scheduler #(
     // itself. The simulator satisfies the guarantee trivially (its functional
     // model applies stores at issue) and carries no such term.
     //
-    // THE POPCOUNT EQUALITY IS PRECOMPUTED ONE CYCLE AHEAD. Both operands are
-    // this stage's OWN next-state vectors — the arrivals it is about to write
-    // and the residency it is about to update — so the equality that governs
-    // the next cycle is exactly knowable at this one. Registering it takes two
-    // 8-way popcounts and their compare out of the select cone WITHOUT moving
+    // THE POPCOUNT EQUALITY IS PRECOMPUTED ONE CYCLE AHEAD, IN BOTH
+    // POLARITIES. Both operands are this stage's OWN next-state vectors — the
+    // arrivals it is about to write and the residency it is about to update —
+    // so the equality that governs the next cycle is exactly knowable at this
+    // one. The only late contribution is the winner's possible barrier
+    // arrival, at most ONE disjoint bit (an arriving warp cannot already be
+    // parked — the barrier gate would have refused it), so both equalities
+    // are formed EARLY off the committed planes and the winner one-hot picks
+    // between them at the tail of the cycle (the compute-both-select-late
+    // shape everything else here uses). Registering the result keeps two
+    // 8-way popcounts and their compare off the pick's tail WITHOUT moving
     // when the release fires: `rel_eq_q` is consumed on the very cycle its
-    // inputs describe. Only the §5.7 quiescence term stays live, because it is
-    // a producer's pin and not ours to predict — one AND at the point of use.
+    // inputs describe. Only the §5.7 quiescence term stays live, because it
+    // is a producer's pin and not ours to predict — one AND at the point of
+    // use.
     logic barrier_release;
     assign barrier_release = rel_eq_q && sm_store_path_quiescent_q;
 
@@ -1556,124 +1536,26 @@ module warp_scheduler #(
     assign barrier_scan = barrier_release ? {NUM_WARPS{1'b0}} : barrier_arrived_q;
 
     // =========================================================================
-    // THE SELECT RANK
+    // THE PICK — the registered ready verdict under the live terms
     // =========================================================================
 
     logic [NUM_WARPS-1:0] elig;
     logic [NUM_WARPS-1:0][issue_pkg::OUTCOME_W-1:0] outc;
 
-    // The winner's narrow properties, per warp, already reduced to the LIVE
-    // entry. Selecting the pair down to one entry here — a 2:1 on registered
-    // values, off the critical path until the round-robin encode consumes it —
-    // is what lets the winner mux below stay the two-rank stage's narrow
-    // AND-OR.
-    logic [NUM_WARPS-1:0][RC_N-1:0]  lv_res_cls;
-    logic [NUM_WARPS-1:0][DEST_W-1:0] lv_rd;
-    logic [NUM_WARPS-1:0][UC_N-1:0]  lv_arm;
-    logic [NUM_WARPS-1:0][PC_N-1:0]  lv_inc;
-    logic [NUM_WARPS-1:0] lv_dispatch;
-    logic [NUM_WARPS-1:0] lv_set_arm;
-    logic [NUM_WARPS-1:0] lv_linc;
-    logic [NUM_WARPS-1:0] lv_fault;
-    logic [NUM_WARPS-1:0] lv_fault_inv;
-    logic [NUM_WARPS-1:0] lv_barrier;
-    logic [NUM_WARPS-1:0] lv_tmembase;
-    logic [NUM_WARPS-1:0] lv_shadow_set;
-    logic [NUM_WARPS-1:0][11:0] lv_tbimm;
-
     generate
-    for (gw = 0; gw < NUM_WARPS; gw++) begin : g_sel
-        // THE VERDICT-PAIR SELECT. A warp popped last cycle has advanced its
-        // face by one, so the entry now at its head is the one the ELIG rank
-        // evaluated as hd1; otherwise it is still hd0. One bit of history and
-        // one 2:1 mux is the whole of it.
-        logic k;
-        assign k = b_pop_oh[gw];
-
-        logic v_blk;
-        logic v_valid;
-        logic [issue_pkg::OUTCOME_W-1:0] v_outc;
-        logic [RC4_N-1:0] v_res4;
-        logic [UC_N-1:0]  v_unit;
-        logic [PC_N-1:0]  v_path;
-        logic v_sld;
-        logic v_tmemrd;
-        logic v_par;
-        assign v_blk   = k ? ev_blk_q[gw][1]     : ev_blk_q[gw][0];
-        assign v_valid = k ? ev_valid_q[gw][1]   : ev_valid_q[gw][0];
-        assign v_outc  = k ? ev_outc_q[gw][1]    : ev_outc_q[gw][0];
-        assign v_res4  = k ? ev_res4_q[gw][1]    : ev_res4_q[gw][0];
-        assign v_unit  = k ? ev_unit_q[gw][1]    : ev_unit_q[gw][0];
-        assign v_path  = k ? ev_path_q[gw][1]    : ev_path_q[gw][0];
-        assign v_sld   = k ? ev_sld_q[gw][1]     : ev_sld_q[gw][0];
-        assign v_tmemrd = k ? ev_tmemrd_q[gw][1] : ev_tmemrd_q[gw][0];
-        assign v_par   = k ? ev_par_q[gw][1]     : ev_par_q[gw][0];
-
-        assign lv_rd[gw]         = k ? ev_rd_q[gw][1]         : ev_rd_q[gw][0];
-        assign lv_arm[gw]        = v_unit;
-        assign lv_inc[gw]        = v_path;
-        assign lv_dispatch[gw]   = k ? ev_dispatch_q[gw][1]   : ev_dispatch_q[gw][0];
-        assign lv_set_arm[gw]    = k ? ev_set_arm_q[gw][1]    : ev_set_arm_q[gw][0];
-        assign lv_linc[gw]       = k ? ev_linc_q[gw][1]       : ev_linc_q[gw][0];
-        assign lv_fault[gw]      = k ? ev_fault_q[gw][1]      : ev_fault_q[gw][0];
-        assign lv_fault_inv[gw]  = k ? ev_fault_inv_q[gw][1]  : ev_fault_inv_q[gw][0];
-        assign lv_barrier[gw]    = k ? ev_barrier_q[gw][1]    : ev_barrier_q[gw][0];
-        assign lv_tmembase[gw]   = k ? ev_tmembase_q[gw][1]   : ev_tmembase_q[gw][0];
-        assign lv_shadow_set[gw] = k ? ev_shadow_set_q[gw][1] : ev_shadow_set_q[gw][0];
-        assign lv_tbimm[gw]      = k ? ev_tbimm_q[gw][1]      : ev_tbimm_q[gw][0];
-
-        // ---- the record-B corrections, all from registered class bits ------
-        // The same-warp half, resolved intra-face a rank ago: each term
-        // applies exactly when B popped this warp, because that is when the
-        // live entry is the hd1 the precompute compared against hd0. Kept as
-        // four terms so each reports at its own position in the gate order.
-        logic c_raw;
-        logic c_twait;
-        logic c_cpwait;
-        logic c_lsu;
-        assign c_raw    = k && sw_raw_q[gw];
-        assign c_twait  = k && sw_twait_q[gw];
-        assign c_cpwait = k && sw_cpwait_q[gw];
-        assign c_lsu    = k && sw_lsu_q[gw];
-
-        // The countdown half: B armed a unit this candidate wants.
-        logic c_cd;
-        assign c_cd = |(v_unit & b_arm);
-
-        // The bitmap half: B's reservation stands one §4.7 cycle beyond this
-        // candidate's own slot.
-        logic c_bm;
-        assign c_bm = |(v_res4 & b_blocks[RC4_N-1:0]);
-
-        // The occupancy half, from the pre-computed pair.
-        logic c_occ;
-        assign c_occ = |(v_path & occ_sel);
-
-        // A reservable SHLD may reserve only if the path predicate holds; one
-        // whose slot is already taken is DEFERRED a cycle rather than issued
-        // unreserved — one warp loses one issue slot instead of the machine
-        // losing a whole cycle (§4.3).
-        logic v_reservable;
-        logic v_shld_res;
-        logic c_shld_defer;
-        assign v_reservable = v_sld && smem_path_ok;
-        assign v_shld_res   = v_reservable && !bm_shld_any;
-        assign c_shld_defer = v_reservable && bm_shld_any;
-
-        assign lv_res_cls[gw] = {v_shld_res, v_res4};
-
+    for (gw = 0; gw < NUM_WARPS; gw++) begin : g_pick
         // The TMEMRD row-parity gate, the one LIVE producer term (§4.3, §7.1):
         // a TMEMRD whose resolved row parity equals the parity the
         // orchestrator's drain reads at this candidate's execute cycle is
         // ineligible for this cycle only.
         logic c_par;
-        assign c_par = v_tmemrd && par_conflict[v_par];
+        assign c_par = rdy_tmemrd_q[gw] && par_conflict[rdy_par_q[gw]];
 
         // ---- the conjunction, in the sim's gate order ----------------------
         // The live terms sit at the positions their gates occupy; the
-        // registered verdict carries the rest in the same priority, and the
-        // record-B corrections are structural refusals, so they report the
-        // structural outcome the registered verdict would have reported.
+        // registered ready verdict carries every non-live gate — with all
+        // in-flight effects already resolved into it — in the same priority.
+        // One narrow gate level in front of the rotate.
         logic elig_w;
         logic [issue_pkg::OUTCOME_W-1:0] outc_w;
         always_comb begin
@@ -1682,26 +1564,12 @@ module warp_scheduler #(
                 outc_w = issue_pkg::ISO_INACTIVE;
             end else if (barrier_scan[gw]) begin
                 outc_w = issue_pkg::ISO_AT_BARRIER;
-            end else if (!v_valid) begin
+            end else if (!rdy_valid_q[gw]) begin
                 outc_w = issue_pkg::ISO_BUFFER_EMPTY;
             end else if (shadow_q[gw]) begin
                 outc_w = issue_pkg::ISO_BRANCH_SHADOW;
-            end else if (v_blk) begin
-                outc_w = v_outc;
-            end else if (c_raw) begin
-                outc_w = issue_pkg::ISO_SCOREBOARD;
-            end else if (c_twait) begin
-                outc_w = issue_pkg::ISO_AT_TWAIT;
-            end else if (c_cpwait) begin
-                outc_w = issue_pkg::ISO_AT_CPWAIT;
-            end else if (c_cd) begin
-                // The per-unit countdown, at the structural gate's position:
-                // `v_outc` carries this candidate's own unit-busy code.
-                outc_w = v_outc;
-            end else if (c_lsu) begin
-                outc_w = issue_pkg::ISO_LSU_OUTSTANDING;
-            end else if (c_occ || c_bm || c_shld_defer) begin
-                outc_w = v_outc;
+            end else if (rdy_blk_q[gw]) begin
+                outc_w = rdy_outc_q[gw];
             end else if (c_par) begin
                 outc_w = issue_pkg::ISO_TMEM_PORT_PARITY;
             end else begin
@@ -1716,7 +1584,7 @@ module warp_scheduler #(
     endgenerate
 
     // =========================================================================
-    // Loose round-robin selection — the end of the SELECT rank
+    // Loose round-robin selection — the pick's core
     // =========================================================================
 
     // THE SCAN IS A BARREL ROTATE, AT BOTH ENDS. Scan position i inspects warp
@@ -1791,15 +1659,19 @@ module warp_scheduler #(
     logic do_decide;
     assign do_decide = run && issue_any && !fl_flush;
 
-    // The buffer pop is a SELECT-rank pulse: the winner's buffer must advance
-    // its pair before the next selection, which is what lets one warp issue on
-    // consecutive cycles.
+    // The buffer pop is a pick-cycle pulse: the winner's buffer must advance
+    // its pair before the next pick, which is what lets one warp issue on
+    // consecutive cycles. It is also the late resolve's per-warp hypothesis
+    // select — one definition for the gate and the effect.
     assign hd_pop = do_decide ? sel_oh : {NUM_WARPS{1'b0}};
 
-    // The winner's narrow fields, by AND-OR over the one-hot. Every one is at
-    // most DEST_W wide — the WIDE payload never passes through this network,
-    // and (measured) neither does the bypass: reading these from registers on
-    // the following cycles is what keeps the capture mux out of the scan.
+    // The winner's narrow fields, by AND-OR over the one-hot, read straight
+    // from the ready planes. Every one is at most DEST_W wide — the WIDE
+    // payload never passes through this network, and (measured) neither does
+    // the in-flight read-back: record A's terms read these values from the
+    // `wr_*_q` registers a cycle later, which is what keeps the capture mux
+    // out of the scan. The same outputs are the late resolve's winner-class
+    // selects.
     logic [RC_N-1:0]   sel_res_cls;
     logic [DEST_W-1:0] sel_rd;
     logic [UC_N-1:0]   sel_arm;
@@ -1817,21 +1689,235 @@ module warp_scheduler #(
         sel_linc      = 1'b0;
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
             if (sel_oh[w]) begin
-                sel_res_cls   = lv_res_cls[w];
-                sel_rd        = lv_rd[w];
-                sel_arm       = lv_arm[w];
-                sel_inc       = lv_inc[w];
-                sel_dispatch  = lv_dispatch[w];
-                sel_set_arm   = lv_set_arm[w];
-                sel_fault     = lv_fault[w];
-                sel_fault_inv = lv_fault_inv[w];
-                sel_linc      = lv_linc[w];
+                sel_res_cls   = rdy_res_cls_q[w];
+                sel_rd        = rdy_rd_q[w];
+                sel_arm       = rdy_arm_q[w];
+                sel_inc       = rdy_inc_q[w];
+                sel_dispatch  = rdy_dispatch_q[w];
+                sel_set_arm   = rdy_set_arm_q[w];
+                sel_fault     = rdy_fault_q[w];
+                sel_fault_inv = rdy_fault_inv_q[w];
+                sel_linc      = rdy_linc_q[w];
             end
         end
     end
 
     // =========================================================================
-    // Select-rank state updates
+    // THE LATE RESOLVE — the winner collapses the hypothesis space
+    // =========================================================================
+
+    // The winner's classes, read from the registered ready planes by the pick
+    // one-hot and gated by the decision itself — record B in the module
+    // header's term list. A frozen, inhibited or flushed cycle decides
+    // nothing, so it contributes nothing (and its resolve does not commit
+    // anyway).
+    logic [UC_N-1:0] w_arm;
+    logic [PC_N-1:0] w_inc;
+    logic [RC_N-1:0] w_res;
+    assign w_arm = do_decide ? sel_arm     : {UC_N{1'b0}};
+    assign w_inc = do_decide ? sel_inc     : {PC_N{1'b0}};
+    assign w_res = do_decide ? sel_res_cls : {RC_N{1'b0}};
+
+    // Which candidate reservation classes the winner's own reservation
+    // blocks, through the constant class-pair masks (a candidate at offset
+    // OFF collides with the winner at OFF+1).
+    logic [RC_N-1:0] b_blocks;
+    assign b_blocks = ({RC_N{w_res[RC_ALU]}}  & BLKS_OF_ALU)
+                    | ({RC_N{w_res[RC_MUL]}}  & BLKS_OF_MUL)
+                    | ({RC_N{w_res[RC_SFU]}}  & BLKS_OF_SFU)
+                    | ({RC_N{w_res[RC_DIV]}}  & BLKS_OF_DIV)
+                    | ({RC_N{w_res[RC_SHLD]}} & BLKS_OF_SHLD);
+
+    // The occupancy verdicts, picked by the winner's own increment: one mux
+    // per path, shared by all sixteen candidates.
+    logic [PC_N-1:0] occ_ver;
+    generate
+    for (gr = 0; gr < int'(PC_N); gr++) begin : g_occ_ver
+        assign occ_ver[gr] = w_inc[gr] ? occ_full_cw[gr] : occ_full_c[gr];
+    end
+    endgenerate
+
+    // The winner's effect on the shared-path predicate collapses to one term:
+    // ANY shared op it issues makes the path non-empty and invalidates the
+    // prediction, so the predicate is simply forced false.
+    logic smem_path_ok;
+    assign smem_path_ok = w_inc[PC_SMEM] ? 1'b0 : smem_path_ok_a;
+
+    // The SHLD slot, including the winner's claim on it.
+    logic bm_shld_any;
+    assign bm_shld_any = bm_shld || b_blocks[RC_SHLD];
+
+    // Per warp: the pop bit selects the live hypothesis, the winner-class
+    // terms are applied to its class bits, and the resolved verdict registers
+    // as the ready state the next pick reads. The priority chain is §4.3's
+    // gate order continued past the early per-entry chain — same order, same
+    // outcome codes, as the un-split machine's single conjunction.
+    logic [NUM_WARPS-1:0] rdy_valid_d;
+    logic [NUM_WARPS-1:0] rdy_blk_d;
+    logic [NUM_WARPS-1:0][issue_pkg::OUTCOME_W-1:0] rdy_outc_d;
+    logic [NUM_WARPS-1:0][RC_N-1:0]  rdy_res_cls_d;
+    logic [NUM_WARPS-1:0][DEST_W-1:0] rdy_rd_d;
+    logic [NUM_WARPS-1:0][UC_N-1:0]  rdy_arm_d;
+    logic [NUM_WARPS-1:0][PC_N-1:0]  rdy_inc_d;
+    logic [NUM_WARPS-1:0] rdy_dispatch_d;
+    logic [NUM_WARPS-1:0] rdy_set_arm_d;
+    logic [NUM_WARPS-1:0] rdy_linc_d;
+    logic [NUM_WARPS-1:0] rdy_fault_d;
+    logic [NUM_WARPS-1:0] rdy_fault_inv_d;
+    logic [NUM_WARPS-1:0] rdy_barrier_d;
+    logic [NUM_WARPS-1:0] rdy_tmembase_d;
+    logic [NUM_WARPS-1:0] rdy_shadow_set_d;
+    logic [NUM_WARPS-1:0][11:0] rdy_tbimm_d;
+    logic [NUM_WARPS-1:0] rdy_tmemrd_d;
+    logic [NUM_WARPS-1:0] rdy_par_d;
+
+    generate
+    for (gw = 0; gw < NUM_WARPS; gw++) begin : g_res
+        // THE HYPOTHESIS SELECT. A warp the pick pops has advanced its face
+        // by one, so the entry live next cycle is the one evaluated as hd1;
+        // otherwise it is still hd0. The warp's own pop bit is the whole of
+        // the per-warp-local resolve.
+        logic k;
+        assign k = hd_pop[gw];
+
+        logic e_blk;
+        logic e_valid;
+        logic [issue_pkg::OUTCOME_W-1:0] e_outc;
+        logic [RC4_N-1:0] e_res4;
+        logic [UC_N-1:0]  e_unit;
+        logic [PC_N-1:0]  e_path;
+        logic e_sld;
+        assign e_blk   = k ? ev_blk[gw][1]   : ev_blk[gw][0];
+        assign e_valid = k ? ev_valid[gw][1] : ev_valid[gw][0];
+        assign e_outc  = k ? ev_outc[gw][1]  : ev_outc[gw][0];
+        assign e_res4  = k ? ev_res4[gw][1]  : ev_res4[gw][0];
+        assign e_unit  = k ? ev_unit[gw][1]  : ev_unit[gw][0];
+        assign e_path  = k ? ev_path[gw][1]  : ev_path[gw][0];
+        assign e_sld   = k ? ev_sld[gw][1]   : ev_sld[gw][0];
+
+        // The intra-face same-warp terms apply exactly under the won
+        // hypothesis — the winner is then this warp's own hd0, which is the
+        // instruction the precompute compared hd1 against. Kept as four
+        // terms so each reports at its own position in the gate order.
+        logic s_raw;
+        logic s_twait;
+        logic s_cpwait;
+        logic s_lsu;
+        assign s_raw    = k && sw_raw_pre[gw];
+        assign s_twait  = k && sw_twait_pre[gw];
+        assign s_cpwait = k && sw_cpwait_pre[gw];
+        assign s_lsu    = k && sw_lsu_pre[gw];
+
+        // The countdown half: the winner arms a unit this candidate wants.
+        logic c_cd;
+        assign c_cd = |(e_unit & w_arm);
+
+        // The bitmap half: the winner's reservation stands one §4.7 cycle
+        // beyond this candidate's own slot.
+        logic c_bm;
+        assign c_bm = |(e_res4 & b_blocks[RC4_N-1:0]);
+
+        // The occupancy half, from the pre-computed polarity pair.
+        logic c_occ;
+        assign c_occ = |(e_path & occ_ver);
+
+        // A reservable SHLD may reserve only if the path predicate holds; one
+        // whose slot is already taken is DEFERRED a cycle rather than issued
+        // unreserved — one warp loses one issue slot instead of the machine
+        // losing a whole cycle (§4.3).
+        logic e_reservable;
+        logic e_shld_res;
+        logic c_shld_defer;
+        assign e_reservable = e_sld && smem_path_ok;
+        assign e_shld_res   = e_reservable && !bm_shld_any;
+        assign c_shld_defer = e_reservable && bm_shld_any;
+
+        assign rdy_blk_d[gw] = e_blk | s_raw | s_twait | s_cpwait | c_cd
+                             | s_lsu | c_occ | c_bm | c_shld_defer;
+
+        // The outcome, first blocking gate wins. The winner-class refusals
+        // are structural, so they report the structural outcome the early
+        // chain left in `e_outc` (its else arm keeps the candidate's own
+        // unit-busy code); the final else also covers the unblocked case,
+        // whose outcome is never read (the pick reports READY_NOT_SELECTED
+        // itself).
+        always_comb begin
+            if (e_blk) begin
+                rdy_outc_d[gw] = e_outc;
+            end else if (s_raw) begin
+                rdy_outc_d[gw] = issue_pkg::ISO_SCOREBOARD;
+            end else if (s_twait) begin
+                rdy_outc_d[gw] = issue_pkg::ISO_AT_TWAIT;
+            end else if (s_cpwait) begin
+                rdy_outc_d[gw] = issue_pkg::ISO_AT_CPWAIT;
+            end else if (c_cd) begin
+                rdy_outc_d[gw] = e_outc;
+            end else if (s_lsu) begin
+                rdy_outc_d[gw] = issue_pkg::ISO_LSU_OUTSTANDING;
+            end else begin
+                rdy_outc_d[gw] = e_outc;
+            end
+        end
+
+        assign rdy_valid_d[gw]   = e_valid;
+        assign rdy_res_cls_d[gw] = {e_shld_res, e_res4};
+        assign rdy_arm_d[gw]     = e_unit;
+        assign rdy_inc_d[gw]     = e_path;
+        assign rdy_rd_d[gw]         = k ? ev_rd[gw][1]         : ev_rd[gw][0];
+        assign rdy_dispatch_d[gw]   = k ? ev_dispatch[gw][1]   : ev_dispatch[gw][0];
+        assign rdy_set_arm_d[gw]    = k ? ev_set_arm[gw][1]    : ev_set_arm[gw][0];
+        assign rdy_linc_d[gw]       = k ? ev_linc[gw][1]       : ev_linc[gw][0];
+        assign rdy_fault_d[gw]      = k ? ev_fault[gw][1]      : ev_fault[gw][0];
+        assign rdy_fault_inv_d[gw]  = k ? ev_fault_inv[gw][1]  : ev_fault_inv[gw][0];
+        assign rdy_barrier_d[gw]    = k ? ev_barrier[gw][1]    : ev_barrier[gw][0];
+        assign rdy_tmembase_d[gw]   = k ? ev_tmembase[gw][1]   : ev_tmembase[gw][0];
+        assign rdy_shadow_set_d[gw] = k ? ev_shadow_set[gw][1] : ev_shadow_set[gw][0];
+        assign rdy_tbimm_d[gw]      = k ? ev_tbimm[gw][1]      : ev_tbimm[gw][0];
+        assign rdy_tmemrd_d[gw]     = k ? ev_tmemrd[gw][1]     : ev_tmemrd[gw][0];
+        assign rdy_par_d[gw]        = k ? ev_par[gw][1]        : ev_par[gw][0];
+    end
+    endgenerate
+
+    // The resolved verdicts are cleared by the flush (an un-cleared verdict
+    // would let the first post-flush cycle select from a discarded face) and
+    // hold through a freeze — the pick they were resolved for has not
+    // happened yet, and its inputs are frozen with them.
+    always_ff @(posedge clk) begin
+        if (!rst_n || fl_flush) begin
+            rdy_blk_q   <= {NUM_WARPS{1'b1}};
+            rdy_valid_q <= '0;
+        end else if (run) begin
+            rdy_blk_q   <= rdy_blk_d;
+            rdy_valid_q <= rdy_valid_d;
+        end
+    end
+
+    // no-reset: every field is consumed only under a verdict that is valid
+    // and not blocked (`rdy_valid_q` resets invalid, `rdy_blk_q` blocked),
+    // or under the winner one-hot, which requires the same.
+    always_ff @(posedge clk) begin
+        if (run) begin
+            rdy_outc_q       <= rdy_outc_d;
+            rdy_res_cls_q    <= rdy_res_cls_d;
+            rdy_rd_q         <= rdy_rd_d;
+            rdy_arm_q        <= rdy_arm_d;
+            rdy_inc_q        <= rdy_inc_d;
+            rdy_dispatch_q   <= rdy_dispatch_d;
+            rdy_set_arm_q    <= rdy_set_arm_d;
+            rdy_linc_q       <= rdy_linc_d;
+            rdy_fault_q      <= rdy_fault_d;
+            rdy_fault_inv_q  <= rdy_fault_inv_d;
+            rdy_barrier_q    <= rdy_barrier_d;
+            rdy_tmembase_q   <= rdy_tmembase_d;
+            rdy_shadow_set_q <= rdy_shadow_set_d;
+            rdy_tbimm_q      <= rdy_tbimm_d;
+            rdy_tmemrd_q     <= rdy_tmemrd_d;
+            rdy_par_q        <= rdy_par_d;
+        end
+    end
+
+    // =========================================================================
+    // Pick-cycle state updates
     // =========================================================================
 
     logic [NUM_WARPS-1:0] active_d;
@@ -1841,26 +1927,46 @@ module warp_scheduler #(
                                               : {NUM_WARPS{1'b0}};
     assign active_d  = active_q & ~deact_oh;
     assign arrived_d = fl_flush ? {NUM_WARPS{1'b0}}
-                     : run     ? (barrier_scan | (sel_oh & lv_barrier))
+                     : run     ? (barrier_scan | (sel_oh & rdy_barrier_q))
                                : barrier_arrived_q;
 
-    logic [WARP_W:0] active_count_d;
-    logic [WARP_W:0] arrived_count_d;
+    // The §4.9 release equality, both polarities early. `arr_base` is
+    // `arrived_d` minus the winner's possible arrival — every term of it is a
+    // register or a pin — and that arrival is at most one bit DISJOINT from
+    // it (an arriving warp cannot already be parked: the barrier gate would
+    // have refused it), so popcount(arrived_d) is `arr_cnt` plus the late
+    // `win_arr` bit and both equalities can be closed before the pick lands.
+    logic [NUM_WARPS-1:0] arr_base;
+    assign arr_base = fl_flush ? {NUM_WARPS{1'b0}}
+                    : run      ? barrier_scan
+                               : barrier_arrived_q;
+
+    logic [WARP_W:0] active_cnt;
+    logic [WARP_W:0] arr_cnt;
     always_comb begin
-        active_count_d  = '0;
-        arrived_count_d = '0;
+        active_cnt = '0;
+        arr_cnt    = '0;
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
-            if (active_d[w])  active_count_d  = active_count_d  + WCNT_ONE;
-            if (arrived_d[w]) arrived_count_d = arrived_count_d + WCNT_ONE;
+            if (active_d[w]) active_cnt = active_cnt + WCNT_ONE;
+            if (arr_base[w]) arr_cnt    = arr_cnt    + WCNT_ONE;
         end
     end
+
+    logic eq_noarr;
+    logic eq_arr;
+    assign eq_noarr = (active_cnt != '0) && (arr_cnt == active_cnt);
+    assign eq_arr   = (active_cnt != '0)
+                   && ((arr_cnt + WCNT_ONE) == active_cnt);
+
+    // The one late term: did the winner arrive at a barrier this cycle?
+    logic win_arr;
+    assign win_arr = do_decide && (|(sel_oh & rdy_barrier_q));
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             rel_eq_q <= 1'b0;
         end else begin
-            rel_eq_q <= (active_count_d != '0)
-                     && (arrived_count_d == active_count_d);
+            rel_eq_q <= win_arr ? eq_arr : eq_noarr;
         end
     end
 
@@ -1879,9 +1985,10 @@ module warp_scheduler #(
 
     // Barrier arrivals (§4.9). Release first, then this cycle's arrival, so a
     // warp arriving on a release cycle stays parked for the next wave. The
-    // arrival needs no mux at all — `sel_oh` is one-hot and `lv_barrier` is
-    // the per-warp live predicate — which is what lets it stay a select-rank
-    // write and keeps the barrier out of the bypass list entirely.
+    // arrival needs no mux at all — `sel_oh` is one-hot and `rdy_barrier_q`
+    // is the per-warp resolved predicate — which is what lets it stay a
+    // pick-cycle write and keeps the barrier out of the resolve list
+    // entirely.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             barrier_arrived_q <= '0;
@@ -1891,24 +1998,13 @@ module warp_scheduler #(
     end
 
     // Branch shadow (§4.3, row 5). The inbound clears are un-gated (see the
-    // header); the set is a select-rank write, likewise mux-free.
+    // header); the set is a pick-cycle write, likewise mux-free.
     always_ff @(posedge clk) begin
         if (!rst_n || fl_flush) begin
             shadow_q <= '0;
         end else begin
             shadow_q <= (shadow_q & ~(bs_clear | rdz_clear))
-                      | (run ? (sel_oh & lv_shadow_set) : {NUM_WARPS{1'b0}});
-        end
-    end
-
-    // The pop history the verdict-pair select reads. Registered from the pop
-    // pulse itself, so a frozen cycle (which pops nothing and re-evaluates
-    // nothing) leaves the pair and the history describing the same face.
-    always_ff @(posedge clk) begin
-        if (!rst_n || fl_flush) begin
-            pop_prev_q <= '0;
-        end else if (run) begin
-            pop_prev_q <= hd_pop;
+                      | (run ? (sel_oh & rdy_shadow_set_q) : {NUM_WARPS{1'b0}});
         end
     end
 
@@ -1923,8 +2019,8 @@ module warp_scheduler #(
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_tmembase
         always_ff @(posedge clk) begin
-            if (do_decide && sel_oh[gw] && lv_tmembase[gw]) begin
-                tmem_base_q[gw] <= lv_tbimm[gw];
+            if (do_decide && sel_oh[gw] && rdy_tmembase_q[gw]) begin
+                tmem_base_q[gw] <= rdy_tbimm_q[gw];
             end
         end
     end
@@ -1954,8 +2050,8 @@ module warp_scheduler #(
         end else if (run) begin
             for (int unsigned w = 0; w < NUM_WARPS; w++) begin
                 if (sel_oh[w]) begin
-                    diag_q[w] <= lv_barrier[w] ? issue_pkg::ISO_AT_BARRIER
-                                               : issue_pkg::ISO_ISSUED;
+                    diag_q[w] <= rdy_barrier_q[w] ? issue_pkg::ISO_AT_BARRIER
+                                                  : issue_pkg::ISO_ISSUED;
                 end else begin
                     diag_q[w] <= outc[w];
                 end
@@ -1963,12 +2059,12 @@ module warp_scheduler #(
         end
     end
 
-    // The captured head face. It moves in LOCKSTEP WITH THE SELECT RANK — the
-    // same `run` gate, not merely the stall's — so the ACT rank always reads
-    // the face as it stood on its own decision's cycle. Refreshing it on a
-    // cycle the select rank skipped (a panic-inhibited one) would slide the
-    // face out from under a record still waiting to act, and the ACT rank
-    // would mux a different instruction's fields into the bundle.
+    // The captured head face. It moves in LOCKSTEP WITH THE PICK — the same
+    // `run` gate, not merely the stall's — so the ACT rank always reads the
+    // face as it stood on its own decision's cycle. Refreshing it on a cycle
+    // the pick skipped (a panic-inhibited one) would slide the face out from
+    // under a record still waiting to act, and the ACT rank would mux a
+    // different instruction's fields into the bundle.
     // no-reset: read only under a valid winner record, which is reset.
     always_ff @(posedge clk) begin
         if (run) begin
@@ -2036,7 +2132,7 @@ module warp_scheduler #(
     assign ae = ae_flat;
 
     // The winner's warp id, encoded from the one-hot the record carries (the
-    // select rank has no spare depth for an encode, this rank does).
+    // pick cycle has no spare depth for an encode, this rank does).
     always_comb begin
         a_warp = '0;
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
@@ -2045,8 +2141,9 @@ module warp_scheduler #(
     end
 
     // The ACT rank carries the bundle and the TMEM row; every pre-decoded
-    // class flag was consumed by the ELIG rank and rides the winner record as
-    // a single bit instead. Sunk explicitly rather than waived.
+    // class flag was consumed by the hypothesis evaluation and rides the
+    // winner record as a single bit instead. Sunk explicitly rather than
+    // waived.
     logic unused_ae_sink;
     assign unused_ae_sink = ^{ae.predicted_taken, ae.is_barrier, ae.is_twait,
                               ae.is_cpwait, ae.is_tmembase, ae.is_ebreak,
