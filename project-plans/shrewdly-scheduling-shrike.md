@@ -1,16 +1,24 @@
 # Warp scheduler + scoreboard RTL bring-up: the issue stage lands and the spine closes its loop (`shrewdly-scheduling-shrike`)
 
-**Status: RESUMED 2026-08-17 for ROUND 7 (user-directed uarch probe): the
-SPECULATIVE-ELIGIBILITY / LATE-RESOLVE select — per-warp next-eligibility
-precomputed under every possible current-cycle outcome (per-warp-local terms
-need only the won/lost pair = the existing 2-deep-face verdict pair;
-shared-resource terms key on the winner's CLASS only = both-polarity
-precomputes selected by narrow pick_oh AND-ORs), so the decision recurrence's
-in-loop serial content collapses to pick + late-select (~5.2 ns priced vs
-6.667). Deletes the record-B decode/correction/conjunction head; anchors stay
-at the round-5 set; L7 semantics unchanged; live terms stay live. FIT-FIRST:
-tests and secondary collateral DEFERRED at user direction — the fit number
-evaluates the uarch. Previously: PAUSED 2026-08-16 (user direction) mid-Phase 3, at the round-5 best
+**Status: ROUNDS 7 AND 8 COMPLETE 2026-08-17 (both user-directed uarch probes,
+both fit-first with collateral deferred, both MEASURED NEGATIVE, tree restored
+to the ROUND-5 BEST SHAPE): round 7 (speculative-eligibility / late-resolve
+select) −6.314; round 8 (stale shared-resource terms — record-B correction
+deleted, E−1 decision closed exactly by compute-both-select-late off its
+registered record, concurrent decision covered by a one-entry conservative
+occupancy margin + constant MUL→SHLD class guard, round-7 release idiom kept)
+−6.655. THE THREE-WAY BRACKET IS THE STANDING FINDING: reconcile-as-prefix
+−5.588 / resolve-as-suffix −6.314 / reconciliation-DELETED −6.655 — the SELECT
+cone measures ~13 ns with zero reconciliation content, so the residual is
+WIDTH AND WIRE (conjunction ~1.4 + pick core ~3.9 + winner-record collection
+~4.0, of which ~7.2 ns is interconnect), not reconciliation. Round-8 keepers
+named for a future round (not landed): the ELIG occupancy restructure
+(committed adders, constant thresholds, mux-after-compare — retired the
+carry-chain violation families) and the cycle-exact round-7 release idiom.
+Closure options priced: third (SELECT-split) rank, physical
+clustering/raised-effort levers (untried; round-6 banding ≠ floorplanning),
+NUM_WARPS=4 datapoint, or P44-style informational posture — user call.
+Previously: PAUSED 2026-08-16 (user direction) mid-Phase 3, at the round-5 best
 shape (P43 −5.588, resources 0/0/0 exact; P44 all hard gates pass, informational
 −5.736). Both pre-authorized stage insertions spent; round 6 measured negative
 and reverted; the endgame authority rescinded before polish/third-rank were

@@ -59,6 +59,14 @@ fails, report the worker as unavailable and move on** — log the pending run as
 `SYNTH-PENDING` in `/UNTESTED.md` per the tier-2 rules in `/rtl/CLAUDE.md`.
 Never block a session waiting for the VM to appear.
 
+**Session-consistency anomaly (observed 2026-08-17):** concurrent ssh sessions
+to the VM have been observed serving time-shifted filesystem views — a poll
+from a second session reported a flow complete while the fit was still
+writing its `db/`, and a harvest issued on that phantom reading destroyed the
+run (`Can't find database file db/*.wrk`). Poll, verify stage completion, and
+harvest **from within a single ssh session**, or verify completion by reading
+the flow's own final log lines rather than by directory listing.
+
 ## Driving a synthesis job
 
 Convention: one directory per job under `~/builds/<job-name>/` on the VM.
