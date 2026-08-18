@@ -22,7 +22,9 @@ void DecodeStage::evaluate() {
     // — the slot evaluate() owns and commit() will flip into current_pending_
     // and push to the buffer. A shadow entry decoded last cycle is carried
     // here in next_pending_ (seed_next() copied it from current_pending_);
-    // dropping it before the guard prevents the shadow push.
+    // dropping it here is what keeps the retry below, and commit(), from
+    // enrolling a flushed instruction. The committed slot is deliberately NOT
+    // touched: it is the backpressure bit fetch already read this cycle.
     RedirectRequest req;
     if (redirect_override_) {
         req = *redirect_override_;
@@ -33,17 +35,29 @@ void DecodeStage::evaluate() {
         apply_redirect_invalidate(req.warp_id);
     }
 
-    // evaluate() consumes and mutates the staged pending slot (seeded equal
-    // to the committed slot by seed_next()). This is an intra-stage self-read
-    // of seeded carry-forward state — next().
-    if (pending_.next().valid) {
+    // THE STALL AND THE PULL READ THE SAME BIT. This guard reads the COMMITTED
+    // pending slot — bit-for-bit what current_busy() exports to fetch, and
+    // untouched by the redirect-invalidate above, which owns only the staged
+    // slot. Fetch holds its output word for as long as that bit stands, so
+    // gating the pull on what *survives* the redirect instead would let a
+    // redirect that drops the pending entry consume a word fetch has already
+    // decided to hold: the word would be enrolled here and presented again
+    // next cycle, and the functional model executes at issue, so it would
+    // execute twice. Reading the committed slot makes producer and consumer
+    // structurally incapable of disagreeing about what was consumed.
+    if (pending_.current().valid) {
         // Carried-forward pending: retry the buffer push (§4.2 decode
         // backpressure). Even when the retry succeeds, no new fetch output is
         // consumed this cycle — the committed busy state fetch observed still
         // reflects the stall, and the fetch output register is decoded only
         // once the stall has cleared. EBREAK carries here like any instruction
         // (spec §4.8: fault registration is at issue, not decode).
-        if (!warps_[pending_.next().target_warp].instr_buffer.is_full()) {
+        //
+        // The retry is qualified by the STAGED valid bit: a redirect naming
+        // this warp dropped the entry above, and a retry off the committed bit
+        // alone would push the flushed shadow instruction it left behind.
+        if (pending_.next().valid &&
+            !warps_[pending_.next().target_warp].instr_buffer.is_full()) {
             warps_[pending_.next().target_warp].instr_buffer.stage_push(
                 pending_.next().entry);
             pending_.next_mut().valid = false;

@@ -36,7 +36,9 @@
 //     the resolve stage pure scalar LUT logic.
 //   EX3 — RESOLVE. The flush decision, the redirect/shadow-clear/push side
 //     effects, and the JOIN outcome, all off the registered e2 scalars — and
-//     the capture of the §4.7 result buffer.
+//     the capture of the §4.7 result buffer, whose data is a three-way
+//     select over the EX2 result, the §4.6 TMEMRD row and the §6.4 CSR
+//     constant vector.
 //
 // SCHEDULE, and the unit's DIVERGENCE LEDGER (the standing small-divergence
 // policy: registered here, sim + spec realign once at convergence).
@@ -124,6 +126,17 @@
 //               tensor front end's at composition); tm_row stands during
 //               EX3 — the producer's window is EX0→EX3, three full cycles —
 //               held through a stall re-presentation.
+//
+// IDENTITY CSR READS (§6.4, encoded as the §4.5 special class's CSR sub-op).
+// Every one of the three values is a CONSTANT VECTOR: lane i's lane_id is
+// the literal i, num_warps is the NUM_WARPS geometry localparam broadcast to
+// every lane, and warp_id is the dispatched bundle's own warp tag broadcast
+// to every lane. The read therefore costs no operand, no GPRF port and no
+// result candidate — only the narrow control (the class bit and the 2-bit
+// id) rides the e0→e2 ranks, and the 1,024-bit vector is built where it is
+// consumed, in the EX3 result-buffer mux. Pipelining the vector instead
+// would flop three ranks of a constant. A CSR op takes the ordinary has_rd
+// writeback path and resolves nothing.
 //
 // JOIN MULTI-MERGE DRAIN (§2.6/§4.2). An N≥2-entry merge models the
 // RAM-backed reconvergence stack's N sequential pops: the shadow clear is
@@ -231,24 +244,36 @@ module alu_unit (
     logic       pred_taken;
     logic [2:0] cond;
     logic       src2_imm;
+    logic [2:0] sp_sub;
+    logic [1:0] csr_id;
     logic [3:0] fn;
     logic       is_branch;
     logic       is_jump;
     logic       is_jalr;
     logic       is_tmemrd;
     logic       is_join;
+    logic       is_csr;
 
     assign exec       = dp_valid_q && (dp_bundle_q.unit == dispatch_pkg::UNIT_ALU);
     assign cls        = dp_bundle_q.op[9:8];
     assign pred_taken = dp_bundle_q.op[7];
     assign cond       = dp_bundle_q.op[6:4];
     assign src2_imm   = dp_bundle_q.op[4];
+    assign sp_sub     = dp_bundle_q.op[6:4];
+    assign csr_id     = dp_bundle_q.op[1:0];
     assign fn         = dp_bundle_q.op[3:0];
     assign is_branch  = (cls == dispatch_pkg::ALU_CLS_BRANCH);
     assign is_jump    = (cls == dispatch_pkg::ALU_CLS_JUMP);
     assign is_jalr    = is_jump && dp_bundle_q.op[4];
-    assign is_tmemrd  = (cls == dispatch_pkg::ALU_CLS_SPECIAL) && !dp_bundle_q.op[4];
-    assign is_join    = (cls == dispatch_pkg::ALU_CLS_SPECIAL) && dp_bundle_q.op[4];
+    // The special class carries three unrelated ops, so each is a FULL
+    // compare against the 3-bit sub-op: a 1-bit test on op[4] would decode
+    // CSR (010) as TMEMRD (000) and fire the row query underneath it.
+    assign is_tmemrd  = (cls == dispatch_pkg::ALU_CLS_SPECIAL)
+                        && (sp_sub == dispatch_pkg::ALU_SP_TMEMRD);
+    assign is_join    = (cls == dispatch_pkg::ALU_CLS_SPECIAL)
+                        && (sp_sub == dispatch_pkg::ALU_SP_JOIN);
+    assign is_csr     = (cls == dispatch_pkg::ALU_CLS_SPECIAL)
+                        && (sp_sub == dispatch_pkg::ALU_SP_CSR);
 
     // pc+4 and pc+imm are warp-scalar: one adder each, evaluated here off
     // the face; the banded rank below carries their values to the lanes.
@@ -330,6 +355,8 @@ module alu_unit (
     logic                                    e0_jalr_q;
     logic                                    e0_tmemrd_q;
     logic                                    e0_join_q;
+    logic                                    e0_csr_q;
+    logic [1:0]                              e0_csrid_q;
     logic                                    e0_pred_q;
     logic                                    e0_immne4_q;
     (* dont_merge *) logic [LANE_REPL-1:0][31:0] e0_imm_x_q;
@@ -368,6 +395,8 @@ module alu_unit (
             e0_jalr_q   <= is_jalr;
             e0_tmemrd_q <= is_tmemrd;
             e0_join_q   <= is_join;
+            e0_csr_q    <= is_csr;
+            e0_csrid_q  <= csr_id;
             e0_pred_q   <= pred_taken;
             e0_immne4_q <= imm_ne_4;
             e0_jbp_q    <= jbp;
@@ -538,6 +567,8 @@ module alu_unit (
     logic                 e1_jalr_q;
     logic                 e1_tmemrd_q;
     logic                 e1_join_q;
+    logic                 e1_csr_q;
+    logic [1:0]           e1_csrid_q;
     logic                 e1_pred_q;
     logic                 e1_immne4_q;
     // The select controls re-registered band-local for EX2 — same
@@ -579,6 +610,8 @@ module alu_unit (
             e1_jalr_q   <= e0_jalr_q;
             e1_tmemrd_q <= e0_tmemrd_q;
             e1_join_q   <= e0_join_q;
+            e1_csr_q    <= e0_csr_q;
+            e1_csrid_q  <= e0_csrid_q;
             e1_pred_q   <= e0_pred_q;
             e1_immne4_q <= e0_immne4_q;
             e1_sel_x_q  <= sel_d;
@@ -672,6 +705,8 @@ module alu_unit (
     logic                 e2_jalr_q;
     logic                 e2_tmemrd_q;
     logic                 e2_join_q;
+    logic                 e2_csr_q;
+    logic [1:0]           e2_csrid_q;
     logic                 e2_pred_q;
     logic                 e2_immne4_q;
 
@@ -705,6 +740,8 @@ module alu_unit (
             e2_jalr_q          <= e1_jalr_q;
             e2_tmemrd_q        <= e1_tmemrd_q;
             e2_join_q          <= e1_join_q;
+            e2_csr_q           <= e1_csr_q;
+            e2_csrid_q         <= e1_csrid_q;
             e2_pred_q          <= e1_pred_q;
             e2_immne4_q        <= e1_immne4_q;
         end
@@ -829,6 +866,37 @@ module alu_unit (
     assign dv_push_other_mask   = e2_tk_q;
     assign dv_push_restore_mask = e2_mask_q;
 
+    // ---- the §6.4 identity-CSR read value -----------------------------------
+    // A CONSTANT VECTOR per id (header): lane i's lane_id is the literal i,
+    // num_warps is the geometry localparam, warp_id is this bundle's own
+    // registered warp tag. Built HERE, at the point of use, off two narrow
+    // registered controls — nothing wide was pipelined to reach it. Every
+    // bit above an id's own width is a hard zero, and the default fill IS
+    // that zero-extension, so what the fitter sees per lane is a handful of
+    // selected bits rather than a 32-bit mux.
+    localparam int          LANE_IDX_W    = 5;    // $clog2(LANES)
+    localparam logic [31:0] NUM_WARPS_VAL = dispatch_pkg::NUM_WARPS;
+
+    logic [OPERAND_W-1:0] csr_v;
+
+    always_comb begin
+        csr_v = '0;
+        for (int unsigned i = 0; i < LANES; i++) begin
+            // The decode is TOTAL: the fourth id code is unencodable — a CSR
+            // address outside the §6.4 identity set is an illegal
+            // instruction (§4.8.3) and never reaches dispatch — so it folds
+            // onto the warp_id arm.
+            case (e2_csrid_q)
+                dispatch_pkg::ALU_CSR_LANE_ID:
+                    csr_v[i*WORD_W +: LANE_IDX_W] = i[LANE_IDX_W-1:0];
+                dispatch_pkg::ALU_CSR_NUM_WARPS:
+                    csr_v[i*WORD_W +: WORD_W]     = NUM_WARPS_VAL;
+                default:
+                    csr_v[i*WORD_W +: WARP_W]     = e2_warp_q;
+            endcase
+        end
+    end
+
     // ---- the §4.7 single-entry result buffer --------------------------------
     // Captures at the end of EX3; presents (and is consumed) the following
     // cycle — offset 8 from the issue stage's ELIG rank (ledger D2).
@@ -850,7 +918,12 @@ module alu_unit (
             fx_warp_q <= e2_warp_q;
             fx_dest_q <= e2_rd_q;
             fx_mask_q <= e2_mask_q;
-            fx_data_q <= e2_tmemrd_q ? tm_row : e2_res_q;   // §4.6 row -> lanes 1:1
+            // Three-way, over classes that are mutually exclusive by
+            // construction: the §4.6 TMEMRD row (lanes 1:1), the §6.4 CSR
+            // constant vector, or the EX2 result. Both special inputs enter
+            // HERE and not as EX2 select-network candidates.
+            fx_data_q <= e2_tmemrd_q ? tm_row
+                                     : (e2_csr_q ? csr_v : e2_res_q);
         end
     end
 

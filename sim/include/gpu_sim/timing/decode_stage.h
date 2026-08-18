@@ -74,15 +74,16 @@ private:
 
     // Pending decode result, explicitly double-buffered. evaluate()
     // consumes its prior-cycle committed value (the `if
-    // (pending_.next().valid) return;` guard reads the staged slot — seeded
-    // equal to the committed slot by seed_next() — to decide whether to
-    // pull a new fetch output) — by the per-field carry-forward criterion
-    // this is genuine carry-forward, so it IS seeded. evaluate() mutates
-    // the staged slot; commit() latches it and then applies the
-    // pending->buffer push to the committed slot (a committed-state
-    // mutation that belongs in commit()). Cross-stage accessors
-    // (current_busy / current_pending_warp / pending_entry) read the
-    // committed slot, so they return committed state independent of
+    // (pending_.current().valid) return;` guard reads the committed slot —
+    // the same bit current_busy() exports to fetch — to decide whether to
+    // pull a new fetch output, while the retry push it guards reads the
+    // staged slot the redirect-invalidate owns) — by the per-field
+    // carry-forward criterion this is genuine carry-forward, so it IS
+    // seeded. evaluate() mutates the staged slot; commit() latches it and
+    // then applies the pending->buffer push to the committed slot (a
+    // committed-state mutation that belongs in commit()). Cross-stage
+    // accessors (current_busy / current_pending_warp / pending_entry) read
+    // the committed slot, so they return committed state independent of
     // evaluate-sweep order.
     struct PendingDecode {
         BufferEntry entry;

@@ -94,7 +94,7 @@ package dispatch_pkg;
 
     // ---- ALU unit-local op encoding (spec §4.5) ----------------------------
     // The UNIT_ALU routing set: ALU_R/ALU_I, LUI, AUIPC, conditional
-    // branches, JAL/JALR, SETRPC, JOIN, CPSHAPE, TMEMRD. Field map:
+    // branches, JAL/JALR, SETRPC, JOIN, CPSHAPE, TMEMRD, CSR. Field map:
     //   op[9:8]  class (alu_cls_e below)
     //   op[7]    static prediction, predicted_taken (§4.2): branches decode
     //            imm < 0; JAL decodes 1; JALR decodes 0. The predicted
@@ -104,15 +104,40 @@ package dispatch_pkg;
     //            BLT 100, BGE 101, BLTU 110, BGEU 111).
     //            ARITH:  op[4] = second source is imm (I-type; shamt rides
     //            imm[4:0] for shift-immediates). JUMP: op[4] = is JALR.
-    //            SPECIAL: op[4] = is JOIN (0 = TMEMRD).
-    //   op[3:0]  ARITH function (alu_fn codes below; other classes ignore it)
+    //            SPECIAL: the sub-op (ALU_SP_* below).
+    //   op[3:0]  ARITH function (alu_fn codes below). SPECIAL/CSR: op[1:0] is
+    //            the CSR id (ALU_CSR_* below). Other classes ignore it.
     typedef enum logic [1:0] {
         ALU_CLS_ARITH   = 2'd0,  // incl. LUI/AUIPC; SETRPC/CPSHAPE as ADD,
                                  // has_rd = 0 (slot occupancy only, §4.6)
         ALU_CLS_BRANCH  = 2'd1,
         ALU_CLS_JUMP    = 2'd2,  // JAL/JALR: link pc+4 to rd
-        ALU_CLS_SPECIAL = 2'd3   // TMEMRD (row -> GPRF) / JOIN (§2.6)
+        ALU_CLS_SPECIAL = 2'd3   // TMEMRD / JOIN / CSR (ALU_SP_* below)
     } alu_cls_e;
+
+    // ALU_CLS_SPECIAL sub-op, op[6:4]. The three ops the class carries share
+    // nothing but their home: TMEMRD moves a TMEM row into the GPRF (§7.1),
+    // JOIN pops the divergence stack and may redirect (§2.6), and CSR reads
+    // one of the three identity registers (§6.4). The codes are assigned so
+    // op[4] alone still separates TMEMRD from JOIN, exactly as it did when
+    // the sub-op was that single bit.
+    localparam logic [2:0] ALU_SP_TMEMRD = 3'b000;
+    localparam logic [2:0] ALU_SP_JOIN   = 3'b001;
+    localparam logic [2:0] ALU_SP_CSR    = 3'b010;
+
+    // CSR id under ALU_SP_CSR, op[1:0] — the low two bits of the §6.4 CSR
+    // address (0xC00/0xC01/0xC02), so decode slices it out of imm12 once the
+    // address has passed its legality check (an unrecognized CSR, or any
+    // CSRRS form with rs1 != x0, is an illegal instruction, §4.8.3).
+    //
+    // Every one of these is a CONSTANT VECTOR at the ALU, which is why the
+    // read costs no operand and no GPRF port (has_rd = 1, rs1 = rs2 = x0):
+    // lane_id is the hardwired 0..31 lane index, num_warps is the NUM_WARPS
+    // localparam broadcast to every lane, and warp_id is the bundle's own
+    // `warp` field broadcast to every lane.
+    localparam logic [1:0] ALU_CSR_WARP_ID   = 2'd0;  // 0xC00
+    localparam logic [1:0] ALU_CSR_LANE_ID   = 2'd1;  // 0xC01
+    localparam logic [1:0] ALU_CSR_NUM_WARPS = 2'd2;  // 0xC02
 
     // ARITH function codes 0-9 mirror the sim's AluOp enum by value
     // (gpu_sim/types.h); 10/11 extend it with the two U-type producers.
@@ -173,6 +198,34 @@ package dispatch_pkg;
     localparam int DIV_WC_COMPUTE = DIV_GROUPS * (DIV_MAX_ITER + 2);
     localparam int DIV_DLC_W      = 9;  // $clog2(DIV_WC_COMPUTE + 2 + 1)
 
+    // ---- LDST unit-local op encoding (spec §2.4/§4.5) ----------------------
+    // The UNIT_LDST routing set is the RV32I memory ops LOAD (opcode 0x03,
+    // LB/LH/LW/LBU/LHU) and STORE (opcode 0x23, SB/SH/SW) plus the scratchpad
+    // pair SHLD/SHST (custom-2 / custom-3, funct3 0x2, §2.4).
+    //
+    // The bit positions are chosen so lsu_cluster's four op inputs —
+    // op_size_q[1:0], op_signed_q, op_is_store_q, op_is_shared_q — are plain
+    // SLICES of this field with no logic anywhere between decode and the
+    // unit's face. Field map:
+    //   op[1:0]  access size, the RV32I funct3[1:0] encoding: 00 byte,
+    //            01 half, 10 word (11 is unreachable — RV32 has no
+    //            doubleword access).
+    //   op[2]    UNSIGNED load, the RV32I funct3[2] bit (LBU/LHU). Zero for
+    //            every store, which neither sign- nor zero-extends, and zero
+    //            for SHLD/SHST, which are word-sized.
+    //   op[3]    the op is a STORE (STORE or SHST).
+    //   op[4]    the op takes the SHARED-memory scratchpad path (SHLD or
+    //            SHST) rather than the global path through the L1.
+    //   op[9:5]  unused (zero at issue).
+    // op[2:0] is therefore the instruction's funct3 verbatim for all four
+    // global forms, so decode is a wire. SHLD/SHST are WORD-ONLY — size 10,
+    // unsigned 0 — and their own funct3 of 0x2 lands on exactly that pair by
+    // the same wire; §2.4 defines no narrow or sign-extending scratchpad
+    // access, so the sub-word codes are unreachable when op[4] is set.
+    localparam logic [1:0] LS_SZ_BYTE = 2'd0;
+    localparam logic [1:0] LS_SZ_HALF = 2'd1;
+    localparam logic [1:0] LS_SZ_WORD = 2'd2;
+
     // ---- SFU unit-local op encoding (spec §2.3/§4.5) -----------------------
     // The UNIT_SFU routing set is the two custom-1 instructions, split by
     // funct3 and sharing one PWL evaluator (§2.3). Field map:
@@ -215,6 +268,82 @@ package dispatch_pkg;
     localparam int SFU_NUM_DESC    = 16;
     localparam int SFU_LD_ADDR_W   = 11;
     localparam int SFU_CLZ_FW      = 12;
+
+    // ---- SYSTEM unit-local op encoding (spec §4.5) -------------------------
+    // The UNIT_SYSTEM routing set is the issue-consumed control ops plus the
+    // two fault members: BARRIER (custom-2 funct3 0x0, §2.5), TWAIT
+    // (custom-0 funct3 0x4, §2.2), CPWAIT (custom-2 funct3 0x6, §2.7.3),
+    // TMEMBASE (custom-2 funct3 0x1, §2.2), ECALL (§6.5), EBREAK and the
+    // no-legal-decode INVALID (§4.8.3). Field map:
+    //   op[2:0]  the class code (sys_op_e below); code 7 is unassigned.
+    //   op[9:3]  unused (zero at issue).
+    //
+    // NO CONSUMER READS THIS FIELD, and nothing may come to depend on it.
+    // Every member but ECALL is consumed AT ISSUE off its own pre-decoded
+    // ib_entry_t flag (is_barrier / is_twait / is_cpwait / is_tmembase /
+    // is_ebreak / is_invalid) and is never dispatched to any unit; ECALL is
+    // the only member that reaches a face, and opcol identifies it as "the
+    // dispatched bundle whose unit is UNIT_SYSTEM" — a UNIT test, not an op
+    // test, which is sound precisely because no other member gets dispatched.
+    //
+    // It is pinned anyway so that a SYSTEM bundle names its own instruction:
+    // the boundary-trace and lockstep comparisons against the sim's
+    // InstructionType need that identity, and a field left free would drift
+    // into an accidental consumer. INVALID carries an explicit code rather
+    // than riding the all-zero default so "no legal decode" is
+    // distinguishable from an unwritten field.
+    //
+    // INVALID's UNIT is an RTL-side pinning, not a mirror: the sim leaves an
+    // illegal instruction's target_unit at ExecUnit::NONE, which has no
+    // counterpart in the 3-bit exec_unit_e, so decode routes it here. It is
+    // inert — issue keys on is_invalid and consumes it.
+    typedef enum logic [2:0] {
+        SYS_OP_BARRIER  = 3'd0,
+        SYS_OP_TWAIT    = 3'd1,
+        SYS_OP_CPWAIT   = 3'd2,
+        SYS_OP_TMEMBASE = 3'd3,
+        SYS_OP_ECALL    = 3'd4,
+        SYS_OP_EBREAK   = 3'd5,
+        SYS_OP_INVALID  = 3'd6
+    } sys_op_e;
+
+    // ---- TENSOR unit-local op encoding (spec §2.2/§4.5) --------------------
+    // The UNIT_TENSOR routing set is the three TMEM WRITERS that ride the
+    // orchestrator FIFO: TMMA.LO / TMMA.HI (custom-0 funct3 0x0/0x1), TMEMZ
+    // (custom-0 funct3 0x3) and TMEMLD (custom-2 funct3 0x3). Field map:
+    //   op[1:0]  the tensor op form, tensor_pkg's tensor_op_e BY VALUE, so
+    //            the tensor_cmd_t the issue stage assembles takes it as a
+    //            slice and never re-encodes it.
+    //   op[2]    tmma_hi — the tensor_cmd_t field of the same name, selecting
+    //            TMMA's output column half (§2.2). Zero for TMEMZ/TMEMLD.
+    //   op[9:3]  unused (zero at issue).
+    //
+    // GEOMETRY RESTATEMENT RULE (header): the three values are restated
+    // numerically because a package may not reference another package. Their
+    // source of truth is tensor_pkg's tensor_op_e, and the mirror is by value
+    // so the assembly stays a slice.
+    //
+    // NOT in this field: effective_row. tensor_cmd_t's row is the
+    // ISSUE-RESOLVED (tmem_base[warp] + row_imm) & 0xFFF (§2.2) — decode
+    // ships the RAW zero-extended 12-bit row literal in imm[11:0] and the
+    // issue stage performs the add against the per-warp TMEMBASE register.
+    // a_base/b_base are likewise absent: they are GPRF operand VALUES (rs1,
+    // and for TMMA the rd-field-as-rs2 of §4.4), not encoding.
+    localparam logic [1:0] TN_OP_TMMA   = 2'd0;  // tensor_op_e TENSOR_OP_TMMA
+    localparam logic [1:0] TN_OP_TMEMLD = 2'd1;  // tensor_op_e TENSOR_OP_TMEMLD
+    localparam logic [1:0] TN_OP_TMEMZ  = 2'd2;  // tensor_op_e TENSOR_OP_TMEMZ
+
+    // ---- COPY unit-local op encoding (spec §2.7/§4.5) ----------------------
+    // The UNIT_COPY routing set has exactly one member: CPASYNC (custom-2
+    // funct3 0x4, §2.7.2), which enqueues one 2D global->SMEM descriptor.
+    // There is nothing to select, so the whole field is zero at issue and
+    // reserved for a future second copy op.
+    //
+    // The other two copy-engine instructions are NOT on this unit: CPSHAPE
+    // (funct3 0x5) runs on the ALU as an ARITH ADD with has_rd = 0, its
+    // per-warp shape write applied at issue (§2.7.1), and CPWAIT (funct3
+    // 0x6) is issue-consumed on UNIT_SYSTEM like TWAIT (§2.7.3).
+    localparam logic [OP_W-1:0] COPY_OP_CPASYNC = '0;
 
     // JOIN outcome face (§2.6; the reconvergence-stack unit's resolve
     // answer — PROVISIONAL TB-driven until that unit lands).

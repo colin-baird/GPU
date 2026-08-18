@@ -20,7 +20,9 @@
 // with the frozen pipeline's next op; side effects not deduped on
 // was_stalled_q would redirect twice across a stall; a drain arm gated on
 // wb_stall would drop a multi-merge landing on a stalled resolve cycle and
-// hang the warp's shadow.
+// hang the warp's shadow; a unit separating the special class's sub-ops on
+// op[4] alone would decode a §6.4 CSR read as a TMEMRD, fire the row query
+// under it and write back the row instead of the constant vector.
 #include "catch.hpp"
 
 #include "Valu_unit.h"
@@ -67,8 +69,35 @@ uint32_t op_jump(bool is_jalr, bool pred_taken) {
     return (kClsJump << 8) | ((pred_taken ? 1u : 0u) << 7)
          | ((is_jalr ? 1u : 0u) << 4);
 }
+// The special class's sub-op is op[6:4] (spec §4.5): the three ops it
+// carries share nothing but their home, so each is a full 3-bit code.
+constexpr uint32_t kSpTmemrd = 0;
+constexpr uint32_t kSpJoin = 1;
+constexpr uint32_t kSpCsr = 2;
+
+// CSR id under the CSR sub-op, op[1:0] — the low two bits of the §6.4
+// address (0xC00/0xC01/0xC02).
+constexpr uint32_t kCsrWarpId = 0;
+constexpr uint32_t kCsrLaneId = 1;
+constexpr uint32_t kCsrNumWarps = 2;
+
+uint32_t op_special_sub(uint32_t sub, uint32_t low) {
+    return (kClsSpecial << 8) | (sub << 4) | low;
+}
 uint32_t op_special(bool is_join) {
-    return (kClsSpecial << 8) | ((is_join ? 1u : 0u) << 4);
+    return op_special_sub(is_join ? kSpJoin : kSpTmemrd, 0);
+}
+uint32_t op_csr(uint32_t csr_id) { return op_special_sub(kSpCsr, csr_id); }
+
+// Hand-derived §6.4 identity-CSR reference: the word lane `lane` of warp
+// `warp` reads. Each is a constant at the ALU — no operand, no row face.
+uint32_t csr_ref(uint32_t csr_id, uint32_t warp, int lane) {
+    switch (csr_id) {
+        case kCsrWarpId:   return warp;
+        case kCsrLaneId:   return static_cast<uint32_t>(lane);
+        case kCsrNumWarps: return dispatch_tb::kNumWarps;
+        default:           return 0;   // no fourth identity CSR exists
+    }
 }
 
 // --- hand-derived RV32I lane reference (§2.1) ---------------------------------
@@ -719,4 +748,227 @@ TEST_CASE("alu_unit: a stall landing on a multi-merge resolve keeps the "
     tick(dut);
     dut.eval();
     CHECK(dut.bs_clear == 0);
+}
+
+TEST_CASE("alu_unit: the three identity CSRs read as constant vectors, "
+          "streamed at 1 op/cycle (§6.4)") {
+    Valu_unit dut;
+    reset(dut);
+    Rng rng(tb_seed());
+
+    // The provisional row face is poisoned for the whole case: a CSR read
+    // must never source it, on any cycle.
+    for (int i = 0; i < kOperandWords; i++) {
+        dut.tm_row[i] = 0xBAD0'0000u + static_cast<uint32_t>(i);
+    }
+
+    struct Exp {
+        bool valid = false;
+        uint32_t warp = 0, rd = 0, mask = 0;
+        uint32_t data[kLanes] = {};
+    };
+    Exp pipe[4];   // pipe[0] = presenting this cycle; pipe[3] = in EX0
+
+    const uint32_t ids[3] = {kCsrWarpId, kCsrLaneId, kCsrNumWarps};
+    for (int rep = 0; rep < 8; rep++) {
+        for (uint32_t k = 0; k < 3; k++) {
+            const uint32_t id = ids[k];
+            Bundle b = alu_bundle(op_csr(id));
+            b.warp = rng.below(dispatch_tb::kNumWarps);
+            b.rd = 1 + rng.below(31);
+            b.imm = rng.next();          // a CSR read has no immediate role
+            b.active_mask = rng.next() | 1u;
+            // rs1 = rs2 = x0 and the unit reads no operand: whatever the
+            // GPRF happens to present must not reach the result.
+            uint32_t g1[kLanes], g2[kLanes];
+            for (int i = 0; i < kLanes; i++) {
+                g1[i] = rng.next();
+                g2[i] = rng.next();
+            }
+            drive_dp(dut, b, g1, g2);
+            dut.eval();
+            // EX0: no row query (the sub-op disambiguation) and no control
+            // side effect on any cycle — a CSR resolves nothing.
+            CHECK(dut.tm_req == 0);
+            CHECK(dut.rdr_valid == 0);
+            CHECK(dut.bs_clear == 0);
+            CHECK(dut.dv_push == 0);
+            // The op three back presents at the fx face this cycle.
+            CHECK(dut.fx_valid_q == (pipe[0].valid ? 1 : 0));
+            if (pipe[0].valid) {
+                CHECK(dut.fx_warp_q == pipe[0].warp);
+                CHECK(dut.fx_dest_q == pipe[0].rd);
+                CHECK(dut.fx_mask_q == pipe[0].mask);
+                for (int i = 0; i < kLanes; i++) {
+                    CHECK(dut.fx_data_q[i] == pipe[0].data[i]);
+                }
+            }
+            pipe[0] = pipe[1];
+            pipe[1] = pipe[2];
+            pipe[2] = pipe[3];
+            pipe[3].valid = true;
+            pipe[3].warp = b.warp;
+            pipe[3].rd = b.rd;
+            pipe[3].mask = b.active_mask;
+            for (int i = 0; i < kLanes; i++) {
+                pipe[3].data[i] = csr_ref(id, b.warp, i);
+            }
+            tick(dut);
+        }
+    }
+    // Drain the four in flight.
+    dut.dp_valid_q = 0;
+    for (int k = 0; k < 4; k++) {
+        dut.eval();
+        CHECK(dut.fx_valid_q == 1);
+        CHECK(dut.fx_dest_q == pipe[0].rd);
+        for (int i = 0; i < kLanes; i++) {
+            CHECK(dut.fx_data_q[i] == pipe[0].data[i]);
+        }
+        pipe[0] = pipe[1];
+        pipe[1] = pipe[2];
+        pipe[2] = pipe[3];
+        tick(dut);
+    }
+    dut.eval();
+    CHECK(dut.fx_valid_q == 0);
+}
+
+TEST_CASE("alu_unit: a CSR read and a TMEMRD are distinct special sub-ops "
+          "back to back (§4.5/§4.6/§6.4)") {
+    Valu_unit dut;
+    reset(dut);
+
+    // T: the CSR (lane_id, warp 5, rd 7). T+1: the TMEMRD (rd 8, row
+    // 0x123) one cycle behind it in the same pipeline.
+    Bundle bc = alu_bundle(op_csr(kCsrLaneId));
+    bc.warp = 5;
+    bc.rd = 7;
+    bc.imm = 0x0000'0123u;   // would be a row immediate for a TMEMRD
+    drive_dp(dut, bc, nullptr, nullptr);
+    dut.eval();
+    CHECK(dut.tm_req == 0);            // T: the CSR raises no row query
+    tick(dut);
+
+    Bundle bt = alu_bundle(op_special(false));
+    bt.warp = 5;
+    bt.rd = 8;
+    bt.imm = 0x0000'0123u;
+    drive_dp(dut, bt, nullptr, nullptr);
+    dut.eval();
+    CHECK(dut.tm_req == 1);            // T+1: the TMEMRD does
+    CHECK(dut.tm_req_row == 0x123);
+    tick(dut);
+
+    dut.dp_valid_q = 0;
+    dut.eval();                        // T+2
+    CHECK(dut.tm_req == 0);
+    tick(dut);
+
+    // T+3 — the CSR's EX3, with the row face carrying a value it must not
+    // take (the producer's window belongs to the TMEMRD behind it).
+    for (int i = 0; i < kOperandWords; i++) {
+        dut.tm_row[i] = 0xBAD0'0000u + static_cast<uint32_t>(i);
+    }
+    dut.eval();
+    CHECK(dut.rdr_valid == 0);
+    CHECK(dut.bs_clear == 0);
+    tick(dut);
+
+    // T+4 — the CSR presents; the TMEMRD's EX3 stands, so its row lands now.
+    dut.eval();
+    CHECK(dut.fx_valid_q == 1);
+    CHECK(dut.fx_warp_q == 5);
+    CHECK(dut.fx_dest_q == 7);
+    for (int i = 0; i < kLanes; i++) {
+        CHECK(dut.fx_data_q[i] == static_cast<uint32_t>(i));
+    }
+    for (int i = 0; i < kOperandWords; i++) {
+        dut.tm_row[i] = 0x7000'0000u + static_cast<uint32_t>(i);
+    }
+    dut.eval();
+    for (int i = 0; i < kLanes; i++) {
+        CHECK(dut.fx_data_q[i] == static_cast<uint32_t>(i));  // registered
+    }
+    tick(dut);
+
+    // T+5 — the TMEMRD presents its row.
+    dut.eval();
+    CHECK(dut.fx_valid_q == 1);
+    CHECK(dut.fx_dest_q == 8);
+    for (int i = 0; i < kLanes; i++) {
+        CHECK(dut.fx_data_q[i] == 0x7000'0000u + static_cast<uint32_t>(i));
+    }
+}
+
+TEST_CASE("alu_unit: JOIN still resolves beside a CSR read under the "
+          "widened special sub-op (§2.6/§6.4)") {
+    Valu_unit dut;
+    reset(dut);
+    uint32_t z[kLanes] = {};
+
+    // T: warp 4's JOIN. T+1: warp 6's warp_id read, one cycle behind.
+    Bundle bj = alu_bundle(op_special(true));
+    bj.has_rd = false;
+    bj.warp = 4;
+    drive_dp(dut, bj, z, z);
+    tick(dut);
+
+    Bundle bc = alu_bundle(op_csr(kCsrWarpId));
+    bc.warp = 6;
+    bc.rd = 11;
+    drive_dp(dut, bc, z, z);
+    dut.eval();
+    CHECK(dut.tm_req == 0);
+    tick(dut);
+
+    dut.dp_valid_q = 0;
+    tick(dut);                         // T+2
+
+    // T+3 — the JOIN's resolve cycle: a fall-through outcome clears its
+    // warp's shadow.
+    dut.jn_valid = 1;
+    dut.jn_outcome = kJnNop;
+    dut.jn_drain_n = 0;
+    dut.eval();
+    CHECK(dut.rdr_valid == 0);
+    CHECK(dut.bs_clear == (1u << 4));
+    tick(dut);
+
+    // T+4 — the CSR's resolve cycle: it clears no shadow and redirects
+    // nothing even with the JOIN face still standing, because it is not a
+    // JOIN. The JOIN writes back nothing (has_rd = 0).
+    dut.eval();
+    CHECK(dut.bs_clear == 0);
+    CHECK(dut.rdr_valid == 0);
+    CHECK(dut.fx_valid_q == 0);
+    tick(dut);
+    dut.jn_valid = 0;
+
+    // T+5 — the CSR presents warp 6 in every lane.
+    dut.eval();
+    CHECK(dut.fx_valid_q == 1);
+    CHECK(dut.fx_warp_q == 6);
+    CHECK(dut.fx_dest_q == 11);
+    for (int i = 0; i < kLanes; i++) {
+        CHECK(dut.fx_data_q[i] == 6u);
+    }
+}
+
+TEST_CASE("alu_unit: a CSR read to x0 presents nothing (§4.7)") {
+    Valu_unit dut;
+    reset(dut);
+
+    Bundle b = alu_bundle(op_csr(kCsrNumWarps));
+    b.rd = 0;
+    drive_dp(dut, b, nullptr, nullptr);
+    dut.eval();
+    CHECK(dut.tm_req == 0);
+    tick(dut);
+    dut.dp_valid_q = 0;
+    tick(dut);
+    tick(dut);
+    tick(dut);
+    dut.eval();
+    CHECK(dut.fx_valid_q == 0);
 }

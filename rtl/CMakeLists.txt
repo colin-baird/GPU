@@ -2547,3 +2547,120 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME synth_probe_issue_cluster TOP synth_probe_issue_cluster
                  FLIST synth_probe_issue_cluster.f)
 endif()
+
+# --- Frontend (spec 4.2): instr_buffer ---------------------------------------
+# The per-warp instruction buffers between decode and the spec 4.3 scheduler,
+# and the producer of issue_cluster's two-deep REGISTERED head face. Registered
+# as one self-contained appended block (L0 gate + the smoke TB in both X
+# modes), the issue stage's convention. No storage wrapper: the shift structure
+# is flops by construction, so 0 M10K / 0 MLAB / 0 DSP.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME instr_buffer TOP instr_buffer FLIST instr_buffer.f)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # SMOKE coverage only (rtl/CLAUDE.md's settle-first rule -- the front end
+    # is in its exploration window): every expectation is hand-derived from
+    # spec 4.2 and the head-face producer contract in issue_pkg.sv -- never
+    # the DUT and never the simulator. The full ladder (directed L1 + SVA on
+    # the enumerated contract points, L2 replay, L3 lockstep against the sim
+    # InstructionBuffer) is owed at settle. Both X modes (rule 5).
+    rtl_read_filelist(_INSTR_BUFFER_FILES instr_buffer.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_ib tb_rtl_instr_buffer_x${xmode})
+        add_executable(${_tb_ib} tb/instr_buffer/tb_instr_buffer.cpp)
+        target_link_libraries(${_tb_ib} PRIVATE catch_main)
+        target_include_directories(${_tb_ib} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/issue_common)
+        verilate(${_tb_ib}
+                 SOURCES ${_INSTR_BUFFER_FILES}
+                 TOP_MODULE instr_buffer
+                 PREFIX Vinstr_buffer
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_instr_buffer_x${xmode} COMMAND ${_tb_ib})
+    endforeach()
+endif()
+
+# --- Frontend (spec 4.2): decode_unit + decode_cluster -----------------------
+# The decode stage's instruction-word decode map, pending slot and fetch
+# backpressure bit, and its composition with the per-warp instruction buffers.
+# Registered as one self-contained appended block (L0 gates for both tops + the
+# smoke TB in both X modes), the frontend's convention. No storage wrapper:
+# decode is pure logic and the buffer is flops by construction, so both tops
+# carry 0 M10K / 0 MLAB / 0 DSP.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME decode_unit TOP decode_unit FLIST decode_unit.f)
+    add_rtl_unit(NAME decode_cluster TOP decode_cluster FLIST decode_cluster.f)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # SMOKE coverage only (rtl/CLAUDE.md's settle-first rule -- the front end
+    # is in its exploration window): every expectation is hand-derived from
+    # spec 2 (the ISA encodings), 4.2, 4.5 and 4.8.3 plus the class-flag decode
+    # sources named in issue_pkg.sv -- never the DUT and never the simulator's
+    # Decoder. The full ladder (the randomized/corpus equivalence gate against
+    # gpu_sim::Decoder, the directed L1 suite + SVA on the enumerated contract
+    # points, L2 replay, L3 lockstep) is owed at settle.
+    #
+    # The DUT is decode_cluster: Verilator takes one top, and the cluster is
+    # the real composition of the decode stage with the buffers it feeds.
+    # Both X modes (rule 5).
+    rtl_read_filelist(_DECODE_CLUSTER_FILES decode_cluster.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_dec tb_rtl_decode_unit_x${xmode})
+        add_executable(${_tb_dec} tb/decode_unit/tb_decode_unit.cpp)
+        target_link_libraries(${_tb_dec} PRIVATE catch_main)
+        target_include_directories(${_tb_dec} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/issue_common)
+        verilate(${_tb_dec}
+                 SOURCES ${_DECODE_CLUSTER_FILES}
+                 TOP_MODULE decode_cluster
+                 PREFIX Vdecode_cluster
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_decode_unit_x${xmode} COMMAND ${_tb_dec})
+    endforeach()
+endif()
+
+# --- Frontend (spec 4.2): the decode-map equivalence gate --------------------
+# Randomized + corpus equivalence of decode_cluster's ib_entry_t against
+# gpu_sim::Decoder, through the explicit mapping in tb/decode_equiv/. A decode
+# map is a stateless pure function of 32 bits, so this arm is near-exhaustive
+# over the encoding space at the cost of Verilator evals alone -- the default
+# CTest run is ~2.1 M words in about a second. The binary's two hidden cases,
+# never default gates, are a [.long] random sweep and an [.exhaustive] walk of
+# all 2^32 words (~20 minutes).
+#
+# It links gpu_sim_lib for the golden decoder and for the ELF reader the
+# corpus arm uses. DECODE_EQUIV_CORPUS_DIR_DEFAULT points at this build tree's
+# test directory; the arm reports SKIPPED when no images are built there, and
+# DECODE_EQUIV_CORPUS_DIR overrides it. Both X modes (rule 5).
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    rtl_read_filelist(_DECODE_EQUIV_FILES decode_cluster.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_deq tb_rtl_decode_equiv_x${xmode})
+        add_executable(${_tb_deq} tb/decode_equiv/tb_decode_equiv.cpp)
+        target_link_libraries(${_tb_deq} PRIVATE gpu_sim_lib catch_main)
+        target_include_directories(${_tb_deq} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/issue_common)
+        target_compile_definitions(${_tb_deq} PRIVATE
+            DECODE_EQUIV_CORPUS_DIR_DEFAULT="${CMAKE_BINARY_DIR}/tests")
+        verilate(${_tb_deq}
+                 SOURCES ${_DECODE_EQUIV_FILES}
+                 TOP_MODULE decode_cluster
+                 PREFIX Vdecode_cluster
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_decode_equiv_x${xmode} COMMAND ${_tb_deq})
+    endforeach()
+endif()
+
+# Front-end fit-probe top (P45): L0 lint + parse like every probe top.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME synth_probe_decode_cluster TOP synth_probe_decode_cluster
+                 FLIST synth_probe_decode_cluster.f)
+endif()
