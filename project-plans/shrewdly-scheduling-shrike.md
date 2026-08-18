@@ -1,24 +1,39 @@
 # Warp scheduler + scoreboard RTL bring-up: the issue stage lands and the spine closes its loop (`shrewdly-scheduling-shrike`)
 
-**Status: ROUNDS 7 AND 8 COMPLETE 2026-08-17 (both user-directed uarch probes,
-both fit-first with collateral deferred, both MEASURED NEGATIVE, tree restored
-to the ROUND-5 BEST SHAPE): round 7 (speculative-eligibility / late-resolve
-select) −6.314; round 8 (stale shared-resource terms — record-B correction
-deleted, E−1 decision closed exactly by compute-both-select-late off its
-registered record, concurrent decision covered by a one-entry conservative
-occupancy margin + constant MUL→SHLD class guard, round-7 release idiom kept)
-−6.655. THE THREE-WAY BRACKET IS THE STANDING FINDING: reconcile-as-prefix
-−5.588 / resolve-as-suffix −6.314 / reconciliation-DELETED −6.655 — the SELECT
-cone measures ~13 ns with zero reconciliation content, so the residual is
-WIDTH AND WIRE (conjunction ~1.4 + pick core ~3.9 + winner-record collection
-~4.0, of which ~7.2 ns is interconnect), not reconciliation. Round-8 keepers
-named for a future round (not landed): the ELIG occupancy restructure
-(committed adders, constant thresholds, mux-after-compare — retired the
-carry-chain violation families) and the cycle-exact round-7 release idiom.
-Closure options priced: third (SELECT-split) rank, physical
-clustering/raised-effort levers (untried; round-6 banding ≠ floorplanning),
-NUM_WARPS=4 datapoint, or P44-style informational posture — user call.
-Previously: PAUSED 2026-08-16 (user direction) mid-Phase 3, at the round-5 best
+**Status: ROUND 9 COMPLETE AND VARIANT 9B ADOPTED 2026-08-17 (user decision) —
+the campaign shape is now ROUND-8 BASE + THE SELECT PICK|RECORD SPLIT, installed
+at `rtl/core/warp_scheduler.sv`, and the campaign is NOT closed: P43 measures
+−4.405 (slow −40C) / −4.736 (slow 100C) against the 6.667 ns period, the best
+of the walk by 1.183 ns over round 5 but STILL RED at the 150 MHz gate.
+Resources 0/0/0 EXACT (M10K/MLAB/DSP), ALM 3,462, registers 7,240, fitter
+Successful. The split is SCHEDULE-NEUTRAL AND PROVEN, not merely argued: the
+raw winner one-hot registers straight off the reverse barrel, the record's
+narrow half becomes nine per-warp live-verdict planes with no cross-warp mux on
+their input cone, and the record's facts are derived the following cycle as one
+8:1 AND-OR at the head of the ACT rank that consumes them — no rank added, no
+§4.7 anchor moved (ALU 8 / MUL 15 / SFU 28 / DIVIDE 279 / SHLD 14, BITMAP_LEN
+280, travel window 5, POP_OFF_SHLD 9), ACT still at pick+1, pop still at the
+pick edge, port list byte-identical (P44 not resubmitted). Variant 9A (the same
+split on the round-5 base) passed BOTH TBs completely unchanged in both X modes,
+which is the empirical proof of cycle-identity; 9B's TB census is bit-identical
+to round 8's, so the split contributes no divergence of its own on either base.
+WHAT THE ADOPTION BUYS AND WHAT IT COSTS: it inherits round 8's ONE-ENTRY
+CONSERVATIVE OCCUPANCY MARGIN — the campaign's only behavioral divergence,
+user-approved, registered as L8 below and now documented in spec §4.3. THE
+STANDING STRUCTURAL VERDICT IS NOW FOUR-POINT: the decision recurrence measures
+~13 ns whenever the winner record is COLLECTED INSIDE the pick cycle
+(reconcile-as-prefix −5.588 / resolve-as-suffix −6.314 / reconciliation-deleted
+−6.655) and ~10.4 ns when it is NOT (9B, −4.405); 9A's −7.243 records the
+refuted composition — the split composes with the base that deletes
+reconciliation and not with the one that reconciles exactly, because the latter
+reads the record as a serial prefix of the pick. 9B's residual, itemized and
+UNSPENT: §4.9 release tail 2.44 (now the tail binder, and the one segment with a
+proven cheaper form already in the tree), derived-record AND-OR head 1.92,
+countdown guard 1.34, conjunction 1.08, pick core 3.33 (irreducible without a
+fourth rank), 0.27 entry — 59.8% interconnect, so physical clustering / raised
+effort, never tried on this unit, is the honest next physical lever; the
+NUM_WARPS=4 width datapoint remains priced and unspent. Previously: rounds 7 and
+8 both measured negative and were reverted; PAUSED 2026-08-16 (user direction) mid-Phase 3, at the round-5 best
 shape (P43 −5.588, resources 0/0/0 exact; P44 all hard gates pass, informational
 −5.736). Both pre-authorized stage insertions spent; round 6 measured negative
 and reverted; the endgame authority rescinded before polish/third-rank were
@@ -305,6 +320,51 @@ driven with legal traffic). ECALL deactivation wires opcol→scheduler.
   polish leaves the gate red** — with the proviso that if the third rank's
   same-warp-throughput analysis demands a head face deeper than 2, that
   requirement is FLAGGED before implementation rather than assumed.
+- **L8 (NEW at the round-9B adoption) — THE FOUR OCCUPANCY GATES CARRY A
+  ONE-ENTRY CONSERVATIVE MARGIN.** The gates on the LDST addr-gen FIFO, the
+  shared FIFO, the tensor orchestrator FIFO and the copy command FIFO are
+  evaluated a rank early off committed state, so the decision taken CONCURRENTLY
+  with that evaluation is invisible to it by construction — no rank can read a
+  winner that has not been picked, and reconciling it at the SELECT is precisely
+  the serial prefix the three-way bracket priced at ~13 ns. The blindness is
+  covered by a pessimistic margin of ONE ENTRY: where the exact gate admits at
+  `in_flight + 1 <= cap`, this stage admits at `in_flight_eff + 2 <= cap`, with
+  every adder still reading committed state and every cap compare still exact
+  (the modular in-transit arithmetic did not change — the THRESHOLD did). The
+  spacing countdowns and the SHLD path predicate are NOT margined — each
+  reconciles the concurrent decision EXACTLY from its registered class facts
+  (the countdown against the unit class that decision armed, the SHLD
+  predicate forced false when it claimed the shared path), so the divergence
+  is confined to the four occupancy thresholds. **THE GLOBAL ADDR-GEN GATE IS
+  THE ONE TWO-ENTRY CASE, and this entry DISCHARGES a deferred obligation:**
+  `lsu_cluster`'s `st_fifo_count_q` opens an entry at its FIRST BEAT while the
+  `st_fifo_pushes_q` counter the in-transit difference subtracts against
+  advances at the META push, so a mid-walk entry is counted by both terms and
+  that gate composes to up to TWO entries of conservatism — one from this
+  margin, one from the straddle. `UNTESTED.md` carried that straddle as
+  "resolved (or ledgered) at scheduler bring-up"; bring-up is this landing, and
+  the disposition is LEDGERED, NOT COMPENSATED — compensating would require
+  guessing where in its walk the entry sits. It is conservative in the same
+  direction, and `warp_scheduler.sv` carries the contract note in place. The one
+  knowable case stays EXACT: when the concurrent winner is the same warp, both instructions
+  are entries of one face and the intra-face precompute folds hd0's own path
+  class into hd1's verdict. **CONSERVATIVE-ONLY, and the argument is short:**
+  within one op of a cap an issue may be REFUSED, or a different warp selected,
+  on a cycle the exact machine would have admitted it — nothing issues early,
+  nothing issues that the exact machine would refuse, no per-warp ordering
+  moves, and the writeback-bitmap collision windows are closed EXACTLY (by
+  registered-class guards against constant class-pair masks), so the bitmap is
+  not part of this divergence. **NO DEADLOCK:** the FIFO whose occupancy is
+  margined drains independently of the warp waiting on it, so committed state
+  always catches up and the refusal is a delay of cycles, never a hold. TB
+  census: the cluster corpus is cycle-identical; the pair TB's five failing arms
+  are all this margin class (FIFO-at-cap−1 refusals), with zero early issues,
+  zero wrong-path issues and zero ≤1-due violations. **FLAGGED AND
+  USER-APPROVED** at the round-9B adoption — a sanctioned landing, not a silent
+  one — and recorded in spec §4.3 as documented RTL behavior. **DISPOSITION:
+  mirrors L7 — the timing model keeps the EXACT thresholds and adopts the
+  hardware's semantics at the same realignment, which starts only after the
+  timing effort finishes AND the user signs off on the final RTL shape.**
 
 ## Phases and staffing
 

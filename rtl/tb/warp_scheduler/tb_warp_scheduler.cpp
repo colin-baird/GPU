@@ -154,6 +154,15 @@ constexpr int kTensorFifoDepth = 128;
 constexpr int kCopyFifoDepth = 16;
 constexpr int kGatherEntries = 4;
 
+// THE OCCUPANCY MARGIN (§4.3). All four gates are resolved one rank early off
+// committed state, which leaves them blind to the decision taken beside them:
+// no rank can read a winner that has not been picked yet. Each gate therefore
+// demands room for its candidate PLUS ONE unseen concurrent take, so a lone op
+// needs TWO free entries to issue where the exact threshold needed one. The
+// margin only ever delays — nothing issues earlier than the exact gate would,
+// and nothing issues that it would refuse.
+constexpr int kOccMarginFree = 2;
+
 // ---- the DUT driver --------------------------------------------------------
 
 class Pair {
@@ -1157,29 +1166,59 @@ TEST_CASE("WarpScheduler: a unit countdown blocks at both bypass depths, and onl
 
 TEST_CASE("WarpScheduler: the tensor-FIFO gate counts both in-flight records",
           "[rtl][warp_scheduler]") {
-    // §4.3's occupancy gate is `committed depth + in transit + 1 > cap`, and at
-    // spacings 1 and 2 the in-transit term is a record that has not reached the
-    // running counter yet. With the FIFO one slot from full (127 of 128) the
-    // first TMMA takes the last slot and the second must be refused at BOTH
-    // depths.
-    for (int spacing = 1; spacing <= 2; spacing++) {
-        INFO("tensor gate at spacing " << spacing);
+    // §4.3's occupancy gate is `committed depth + in transit + 1 > cap`,
+    // resolved a rank early off committed state and therefore blind to the
+    // decision taken beside it — so it demands room for the candidate PLUS ONE
+    // unseen concurrent take. At spacings 1 and 2 the in-transit term is a
+    // record that has not reached the running counter yet, and the two depths
+    // account for it differently: the spacing-2 producer is a REGISTERED
+    // record the gate reads exactly, on top of the margin; the spacing-1
+    // producer IS the concurrent take the margin stands in for.
+
+    // THE MARGIN BOUNDARY, swept from both sides: a lone TMMA is refused with
+    // the FIFO full and with ONE slot free, and issues from TWO free slots on.
+    // The sweep straddles the threshold, so it fails if the margin is ever
+    // widened to two entries or narrowed to the exact `+ 1 > cap` threshold.
+    for (int free_slots = 0; free_slots <= 3; free_slots++) {
+        INFO("tensor gate with " << free_slots << " slots free");
+        Pair p;
+        p.d.ten_size_q = kTensorFifoDepth - free_slots;
+        CHECK(issue_alone(p, 0, tmma(0)) == (free_slots >= kOccMarginFree));
+    }
+    // AT SPACING 2 the producer is record A, whose increment the gate reads as
+    // a flop, so it costs a slot ON TOP of the margin: with two slots free the
+    // first TMMA takes one and the second is refused.
+    {
+        INFO("tensor gate at spacing 2");
         Pair p;
         p.no_heads();
-        p.d.ten_size_q = kTensorFifoDepth - 1;
-        const SpacingResult r = run_spacing(p, tmma(0), tmma(0), spacing);
+        p.d.ten_size_q = kTensorFifoDepth - kOccMarginFree;
+        const SpacingResult r = run_spacing(p, tmma(0), tmma(0), 2);
         CHECK(r.popped == false);
         CHECK(r.diag == ISO_UNIT_BUSY_TENSOR);
     }
-    // NEGATIVE CONTROL: two slots free, so the second op fits and must issue on
-    // schedule at either spacing. This is what proves the bypass adds exactly
-    // ONE per in-flight record rather than refusing on sight.
-    for (int spacing = 1; spacing <= 2; spacing++) {
-        INFO("tensor gate negative control at spacing " << spacing);
+    // NEGATIVE CONTROL: one more slot free and the second op fits on schedule.
+    // This is what proves record A costs exactly ONE slot rather than refusing
+    // on sight.
+    {
+        INFO("tensor gate negative control at spacing 2");
         Pair p;
         p.no_heads();
-        p.d.ten_size_q = kTensorFifoDepth - 2;
-        const SpacingResult r = run_spacing(p, tmma(0), tmma(0), spacing);
+        p.d.ten_size_q = kTensorFifoDepth - (kOccMarginFree + 1);
+        const SpacingResult r = run_spacing(p, tmma(0), tmma(0), 2);
+        CHECK(r.popped);
+        CHECK(r.diag == ISO_ISSUED);
+    }
+    // AT SPACING 1 the producer is record B — the concurrent take the margin
+    // already reserves for — so no slot is charged twice: with two slots free
+    // BOTH TMMAs issue and fill the FIFO exactly to its cap, never past it. A
+    // margin of two entries would refuse one of them here.
+    {
+        INFO("tensor gate at spacing 1");
+        Pair p;
+        p.no_heads();
+        p.d.ten_size_q = kTensorFifoDepth - kOccMarginFree;
+        const SpacingResult r = run_spacing(p, tmma(0), tmma(0), 1);
         CHECK(r.popped);
         CHECK(r.diag == ISO_ISSUED);
     }
@@ -1187,21 +1226,41 @@ TEST_CASE("WarpScheduler: the tensor-FIFO gate counts both in-flight records",
 
 TEST_CASE("WarpScheduler: the copy-FIFO gate counts both in-flight records",
           "[rtl][warp_scheduler]") {
-    for (int spacing = 1; spacing <= 2; spacing++) {
-        INFO("copy gate at spacing " << spacing);
+    // The copy path's gate carries the same one-entry margin for the unseen
+    // concurrent take, so the depths pair off the same way: the boundary is
+    // "refused with one slot free, admitted with two", the spacing-2 producer
+    // costs a further slot as record A, and the spacing-1 producer is the take
+    // the margin already reserves for.
+    for (int free_slots = 0; free_slots <= 3; free_slots++) {
+        INFO("copy gate with " << free_slots << " slots free");
+        Pair p;
+        p.d.cp_size_q = kCopyFifoDepth - free_slots;
+        CHECK(issue_alone(p, 0, cpasync()) == (free_slots >= kOccMarginFree));
+    }
+    {
+        INFO("copy gate at spacing 2");
         Pair p;
         p.no_heads();
-        p.d.cp_size_q = kCopyFifoDepth - 1;
-        const SpacingResult r = run_spacing(p, cpasync(), cpasync(), spacing);
+        p.d.cp_size_q = kCopyFifoDepth - kOccMarginFree;
+        const SpacingResult r = run_spacing(p, cpasync(), cpasync(), 2);
         CHECK(r.popped == false);
         CHECK(r.diag == ISO_UNIT_BUSY_COPY);
     }
-    for (int spacing = 1; spacing <= 2; spacing++) {
-        INFO("copy gate negative control at spacing " << spacing);
+    {
+        INFO("copy gate negative control at spacing 2");
         Pair p;
         p.no_heads();
-        p.d.cp_size_q = kCopyFifoDepth - 2;
-        const SpacingResult r = run_spacing(p, cpasync(), cpasync(), spacing);
+        p.d.cp_size_q = kCopyFifoDepth - (kOccMarginFree + 1);
+        const SpacingResult r = run_spacing(p, cpasync(), cpasync(), 2);
+        CHECK(r.popped);
+        CHECK(r.diag == ISO_ISSUED);
+    }
+    {
+        INFO("copy gate at spacing 1");
+        Pair p;
+        p.no_heads();
+        p.d.cp_size_q = kCopyFifoDepth - kOccMarginFree;
+        const SpacingResult r = run_spacing(p, cpasync(), cpasync(), 1);
         CHECK(r.popped);
         CHECK(r.diag == ISO_ISSUED);
     }
@@ -1218,19 +1277,35 @@ TEST_CASE("WarpScheduler: the global addr-gen FIFO gate counts the in-transit op
     // countdown permits, where the in-transit term is the only thing that can
     // refuse. (The joint pair is covered by the countdown arms above, and the
     // overlap is in the conservative direction, so nothing is lost.)
+
+    // THE MARGIN BOUNDARY on this path, swept from both sides: the gate is
+    // resolved a rank early and blind to the concurrent decision, so it
+    // demands room for the candidate plus one unseen take. A lone store is
+    // refused with one slot left and issues from two on.
+    for (int free_slots = 0; free_slots <= 3; free_slots++) {
+        INFO("addr-gen gate with " << free_slots << " slots free");
+        Pair p;
+        p.d.st_fifo_count_q = kLdstFifoEntries - free_slots;
+        CHECK(issue_alone(p, 0, gstore()) == (free_slots >= kOccMarginFree));
+    }
     {
+        // Two slots left: the first store takes one and the in-transit term
+        // charges it against the second, which is refused on top of the
+        // margin.
         Pair p;
         p.no_heads();
-        p.d.st_fifo_count_q = kLdstFifoEntries - 1;   // one slot left
+        p.d.st_fifo_count_q = kLdstFifoEntries - kOccMarginFree;
         const SpacingResult r = run_spacing(p, gstore(), gstore(), kSpacingLdst);
         CHECK(r.popped == false);
         CHECK(r.diag == ISO_UNIT_BUSY_LDST);
     }
     {
-        // NEGATIVE CONTROL: one more slot free and the second op fits.
+        // NEGATIVE CONTROL: one more slot free and the second op fits. This is
+        // what proves the in-transit op costs exactly ONE slot rather than
+        // refusing on sight.
         Pair p;
         p.no_heads();
-        p.d.st_fifo_count_q = kLdstFifoEntries - 2;
+        p.d.st_fifo_count_q = kLdstFifoEntries - (kOccMarginFree + 1);
         const SpacingResult r = run_spacing(p, gstore(), gstore(), kSpacingLdst);
         CHECK(r.popped);
         CHECK(r.diag == ISO_ISSUED);
@@ -1258,13 +1333,33 @@ TEST_CASE("WarpScheduler: the scratchpad gate bounds the shared ops the unit has
         p.cycle();
         if (p.popped()) issues++;
     }
-    CHECK(issues == kSmemFifoDepth);
+    // The gate is resolved a rank early and blind to the decision taken beside
+    // it, so it demands room for the candidate plus one unseen concurrent
+    // take: the stream binds with the LAST slot still free, one op short of
+    // the cap. This count is the margin boundary in this arm's terms, written
+    // as the contract's own arithmetic — the stream runs while the unfinished
+    // total leaves `kOccMarginFree` entries, so it is exactly one op shorter
+    // than the cap.
+    CHECK(issues == kSmemFifoDepth - kOccMarginFree + 1);
     CHECK(p.diag(0) == ISO_UNIT_BUSY_LDST);
 
-    // One completion frees exactly one slot: the fifth op issues and the sixth
-    // does not. The release is honored one ELIG rank late, like every other
-    // producer-driven release, so the arm allows the cadence to carry it.
+    // One completion frees exactly one slot: one further op issues and the
+    // next does not. The release is honored one ELIG rank late, like every
+    // other producer-driven release, so the arm allows the cadence to carry
+    // it.
     p.d.sm_completions_q = 1;
+    issues = 0;
+    for (int c = 0; c < 4 * kSpacingLdst; c++) {
+        p.cycle();
+        if (p.popped()) issues++;
+    }
+    CHECK(issues == 1);
+    CHECK(p.diag(0) == ISO_UNIT_BUSY_LDST);
+
+    // A second completion admits exactly one more. The margin is a CONSTANT
+    // one entry of headroom that travels with the gate, not a reservation that
+    // grows as the path fills: each freed slot buys exactly one issue.
+    p.d.sm_completions_q = 2;
     issues = 0;
     for (int c = 0; c < 4 * kSpacingLdst; c++) {
         p.cycle();
@@ -1608,6 +1703,10 @@ TEST_CASE("WarpScheduler: the tensor FIFO gate refuses at its cap and reopens",
           "[rtl][warp_scheduler]") {
     // §4.3: future occupancy = committed depth + (issued - pushed), refused
     // when it would overflow tensor_fifo_depth (128 at the default geometry).
+    // The gate is resolved a rank early off committed state, blind to the
+    // decision taken beside it, so it holds ONE entry of headroom for that
+    // unseen take: it reopens on the second freed slot, not the first, and the
+    // pair of ops that then issues fills the FIFO exactly to its cap.
     Pair p;
     p.no_heads();
     p.head(0, tmma(0));
@@ -1616,22 +1715,39 @@ TEST_CASE("WarpScheduler: the tensor FIFO gate refuses at its cap and reopens",
     p.cycle();
     CHECK(p.popped() == false);
     CHECK(p.diag(0) == ISO_UNIT_BUSY_TENSOR);
-    p.d.ten_size_q = kTensorFifoDepth - 1;  // one slot frees
+    // One slot frees, and that is NOT enough: the gate is resolved a rank
+    // early and blind to the decision taken beside it, so it demands room for
+    // the candidate plus one unseen concurrent take. The refusal STANDS here
+    // rather than clearing a cycle later, which is what separates the margin
+    // from the one-rank release staleness below.
+    p.d.ten_size_q = kTensorFifoDepth - (kOccMarginFree - 1);
+    for (int c = 0; c < 3; c++) {
+        INFO("one slot free, cycle " << c);
+        p.cycle();
+        CHECK(p.popped() == false);
+        CHECK(p.diag(0) == ISO_UNIT_BUSY_TENSOR);
+    }
+    // A second slot frees and the gate reopens. The take frees an ELIG rank,
+    // so the issue it permits lands on the following selection — the
+    // conservative staleness, in the refuse direction.
+    p.d.ten_size_q = kTensorFifoDepth - kOccMarginFree;
     p.cycle();
-    // The take frees an ELIG rank, so the issue it permits lands on the
-    // following selection — the documented conservative staleness, in the
-    // refuse direction.
     CHECK(p.popped() == false);
     p.cycle();
     CHECK(p.popped());
-    // ... and the op just issued counts against the gate immediately, so the
-    // next one is refused until the FIFO's push counter catches up.
+    // The headroom the margin holds is exactly the room one concurrent take
+    // needs, so the successor riding on it issues too: the pair fills the two
+    // free slots and the FIFO stands at its cap, never past it.
     p.cycle();
-    CHECK(p.popped() == false);
-    CHECK(p.diag(0) == ISO_UNIT_BUSY_TENSOR);
-    p.cycle();
-    CHECK(p.popped() == false);
-    CHECK(p.diag(0) == ISO_UNIT_BUSY_TENSOR);
+    CHECK(p.popped());
+    // ... and both count against the gate immediately, so every candidate
+    // behind them is refused until the FIFO's push counter catches up.
+    for (int c = 0; c < 3; c++) {
+        INFO("at the cap, cycle " << c);
+        p.cycle();
+        CHECK(p.popped() == false);
+        CHECK(p.diag(0) == ISO_UNIT_BUSY_TENSOR);
+    }
 }
 
 TEST_CASE("WarpScheduler: the copy FIFO gate honors the engine's own full flag",

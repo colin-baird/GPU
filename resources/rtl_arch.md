@@ -3500,12 +3500,13 @@ schedules against, and re-declares no bundle field encoding. Three parts:
   one place toward bit 0 every non-frozen cycle, so every position the issue stage touches is a
   compile-time constant index and no head pointer or modular slot arithmetic exists).
   `SPACING_ALU` 0 / `SPACING_MULTIPLY` 8 / `SPACING_SFU` 24 / `SPACING_LDST` 4 (§4.3's `unit_busy_`
-  countdowns; the LDST cadence is SHARED by global and shared-memory ops) and `DIV_TRAVEL_WINDOW` 4
+  countdowns; the LDST cadence is SHARED by global and shared-memory ops) and `DIV_TRAVEL_WINDOW` 5
   (§4.3 — exact, not approximate: the window is the only thing refusing a second DIV decided before
   `divide_unit.busy_q` has risen, so the gate is `countdown ∨ busy_q`). All five countdowns carry
-  an ARMING NOTE: the issue stage arms them from its act rank, one cycle after the decision they
-  belong to, so each is armed with its constant **minus one** and the decide cycle in between is
-  covered by the act rank's in-flight bypass. `OUTSTANDING_W` 8.
+  an ARMING NOTE: the issue stage arms them from its ACT rank, TWO cycles after the ELIG evaluation
+  they belong to, so each is armed with its constant **minus two** and both intervening cycles are
+  covered by the stage's depth-2 in-flight bypass instead (the SELECT-rank record at N+1, the
+  ACT-rank record at N+2). `OUTSTANDING_W` 8.
 - **`issue_outcome_e`** — the per-warp diagnostic, mirroring the sim's `SchedulerIssueOutcome`
   (`timing/warp_scheduler.h`) VALUE FOR VALUE in declaration order (18 values, `ISO_` prefix), so a
   diagnostic captured from the RTL and one from the timing model compare directly at L2 replay and
@@ -3566,119 +3567,203 @@ dispatched split are that object's, edge for edge.
 eligibility legal.** A rank boundary between reading a warp's entry and selecting it means
 eligibility computed at N describes an entry a selection at N+1 pops; with a ONE-deep face the next
 cycle would have to skip that warp and one warp could issue only every other cycle — a THROUGHPUT
-divergence, not a latency one, and the reason a register-eligibility-before-select variant was
-refused at round 3. With `hd0`/`hd1` the ELIG rank evaluates BOTH entries and registers a VERDICT
+divergence, not a latency one, and the reason a register-eligibility-before-select variant is
+illegal on a one-deep face. With `hd0`/`hd1` the ELIG rank evaluates BOTH entries and registers a VERDICT
 PAIR per warp; the SELECT rank picks whichever the pop left live (`hd1`'s when the previous cycle's
 selection popped that warp, `hd0`'s otherwise), and sustained one-issue-per-cycle from a single warp
 is recovered exactly.
 
 **The cycle — three ranks.** During N the ELIG rank evaluates every warp's two entries from
 COMMITTED state plus the record-A bypass, and lands the verdict pair, the per-entry class bits and
-the narrow record fields; ALL the wide arithmetic is here (the scoreboard's indexed reads, the four
-occupancy sums and their cap compares, the counter threshold compares, the bitmap refuse tests).
-During N+1 the SELECT rank picks each warp's live verdict, applies the four LIVE terms and the
-record-B correction, rotates through the round-robin barrel, resolves by `prio_lowest_oh`, rotates
-back, and lands the winner record, the buffer pop, the pointer, the shadow, the barrier arrival, the
-TMEM base and the diagnostics. During N+2 the ACT rank drives the bundle mux, the scoreboard
-set/increment faces, the bitmap reservation, the countdown arming, the in-flight counts and the SHLD
-deadline stamp — two independent flop-to-flop paths (the 128-bit bundle mux and the 5-bit
-destination decode share a launch rank and nothing else), where the un-split stage had them chained
-behind the round-robin encode. The issue face stands during N+2. All eight warps' conjunctions are
-evaluated in PARALLEL where the sim walks a loop -- exactly equivalent, because the sim's loop
-mutates nothing but its diagnostics and every bookkeeping write happens after it, so every warp in
-one scan reads identical state.
+the per-warp verdict planes; ALL the wide arithmetic is here (the scoreboard's indexed reads, the
+four occupancy adders and their cap compares, the counter threshold compares, the bitmap refuse
+tests). During N+1 the SELECT rank picks each warp's live verdict, applies the four LIVE terms and
+the record-B corrections, rotates through the round-robin barrel, resolves by `prio_lowest_oh`,
+rotates back — AND ENDS THERE: the RAW winner one-hot registers straight off the reverse barrel,
+beside the buffer pop, the pointer, the shadow, the barrier arrival, the TMEM base and the
+diagnostics. During N+2 the ACT rank derives the winner's facts (next paragraph), drives the bundle
+mux, the scoreboard set/increment faces, the bitmap reservation, the countdown arming, the in-flight
+counts and the SHLD deadline stamp — independent flop-to-flop paths, where the un-split stage had
+them chained behind the round-robin encode. The issue face stands during N+2. All eight warps'
+conjunctions are evaluated in PARALLEL where the sim walks a loop -- exactly equivalent, because the
+sim's loop mutates nothing but its diagnostics and every bookkeeping write happens after it, so
+every warp in one scan reads identical state.
+
+**THE PICK|RECORD SPLIT — the machine's rank structure is not its schedule.** The winner's
+REGISTERED form is the raw one-hot `wr_sel_oh_q` plus NINE PER-WARP LIVE-VERDICT PLANES
+(`lvr_res_cls_q`, `lvr_rd_q`, `lvr_arm_q`, `lvr_inc_q`, `lvr_dispatch_q`, `lvr_set_arm_q`,
+`lvr_linc_q`, `lvr_fault_q`, `lvr_fault_inv_q`), each warp's OWN facts registered beside the one-hot
+under the same `run` gate as the head-face capture — so NO CROSS-WARP MUX stands anywhere on their
+input cone, and a frozen cycle holds the one-hot and the planes together (the derived facts can
+never pair a one-hot with another cycle's planes). The record's facts `rec_*` are DERIVED the
+following cycle as one 8:1 AND-OR of the one-hot against the planes, computed ONCE at the head of
+the ACT rank that consumes them and read by the ELIG rank the same cycle. Two consequences carry the
+design. First, the pick cycle now ends at the reverse barrel: everything still hanging off `sel_oh`
+at that edge is a per-warp AND / 2:1 or an 8-input OR, never a collection network, and the ~4 ns
+one-hot × record-field collection tail that used to run BEFORE the register is gone from the cone.
+Second, the WARP-LOCAL bypass terms need no AND-OR at all — "the in-flight record targets warp w" is
+`wr_sel_oh_q[w]`, and under that bit its own fact IS `lvr_*_q[w]`, a plain flop read — which is what
+keeps the ELIG rank's scoreboard and counter-threshold bypasses at the same depth they had when a
+pre-formed record sat there. Only the WARP-INDEPENDENT consumers read the derived `rec_*`: the four
+unit countdowns, `smem_path_ok`, the reservation class, and the ACT rank's own set/increment faces. The split is SCHEDULE-NEUTRAL — no rank added, every fact available to its
+consumer on exactly the cycle it always was, §4.7 anchors and the pop edge untouched — and it is
+proven so rather than argued: the same split applied to the exact-reconciliation base passed both
+issue-side TBs completely unchanged in both X modes.
 
 **ONE ISSUE PER CYCLE, SUSTAINED, and the design equivalence.** The ranks are fully pipelined: a
 new warp is decided on every non-frozen cycle while the previous decision acts, and the only
-feedback the decide rank takes from the act rank is the bypass — a compare against a register, not
-a wait. THE PIPELINED MACHINE IS CYCLE-IDENTICAL TO A SINGLE-CYCLE ISSUE STAGE WITH ONE EXTRA
-OUTPUT REGISTER: the decide rank at cycle N makes exactly the decision the un-split stage made at
-cycle N, for every input sequence, and every consequence lands one cycle later. That equivalence is
-what the bypass buys, what the +1 on every §4.7 offset pays for, and the model the timing simulator
-carries.
+feedback the ELIG rank takes from the later ranks is the bypass — a compare against a register, not
+a wait. IN STEADY STATE THE PIPELINED MACHINE IS CYCLE-IDENTICAL TO A SINGLE-CYCLE ISSUE STAGE WITH
+TWO EXTRA OUTPUT REGISTERS: the ELIG rank at cycle N makes exactly the decision the un-split stage
+made at cycle N, for every input sequence, and every consequence lands two cycles later. That
+equivalence is what the depth-2 bypass buys and what the +2 on every §4.7 offset pays for. It holds
+for every gate this stage OWNS **except the four occupancy gates**, which carry a deliberate
+one-entry conservative margin (below), and it does not hold for gates a PRODUCER frees — registering
+eligibility a rank early makes every producer-released term one cycle stale, always in the refusing
+direction (the `cmt_*` pending clear, the outstanding-counter decrements, occupancy takes, a
+`dv_busy_q` fall, a buffer going empty → non-empty). `par_conflict` is the one producer term that
+moves in BOTH directions, so it is read LIVE in the SELECT rank on a parity bit the ELIG rank
+precomputed; `active_q`, the barrier arrival plane and `shadow_q` are live for the same
+free → blocked reason.
 
-**The single-entry bypass**, term by term in scan order — the whole list, because a missing term is
-a silently wrong issue decision. *Branch shadow* and *barrier*: no term needed, because both writes
-are decide-rank (`sel_oh & predicate`, mux-free), so an in-flight shadow-setting op or BARRIER has
-already parked its warp. *Scoreboard RAW/WAW*: ORs in "the in-flight record targets this warp and
-its `rd` matches this candidate's rs1/rs2/rd", using the SAME `wr_set_arm` bit the act rank fires
-the set with — §8's fully-inactive-global-load suppression included — so gate and effect cannot
-disagree. *TWAIT/CPWAIT/LSU budget*: add the in-flight tensor/copy/LSU increment when the record
-names this warp. *Unit countdowns*: OR "the in-flight record targets this unit"; the arming value
-absorbs the other half (spacing − 1). *The four occupancy gates*: add one to the in-transit term
-when the record targets that FIFO. *Bitmap*: a candidate collides with the previous cycle's record
-iff their §4.7 offsets differ by exactly one, so the term is a constant compare of the in-flight
-offset against this candidate's offset + 1 — at the shipped offset set the one colliding pair is an
-in-flight MULTIPLY against a candidate SHLD, and the compare is written generically so a geometry
-change cannot silently drop a pair. *SHLD predictor and shared-path-empty*: overridden from the
-record, with the in-flight deadline recomputed from the same expression the act rank stamps.
+**THE ONE BEHAVIORAL DIVERGENCE — a one-entry conservative occupancy margin.** The four
+FIFO-occupancy gates (global addr-gen, shared, tensor, copy) are resolved from committed state a
+rank early, so the decision made CONCURRENTLY with that evaluation is invisible to them by
+construction — and reconciling it inside the pick is exactly the serial prefix the timing campaign
+measured at ~13 ns. Each path's cap compare is therefore evaluated at three thresholds with the
+in-flight record's increment bit picking between them AFTER the compares (no record bit ever feeds a
+carry chain), and the candidate's verdict demands room for itself PLUS ONE unseen concurrent take:
+`in_flight_eff + 2 <= cap` where the exact gate admits at `+ 1`. The knowable case stays EXACT — when
+the concurrent winner is the same warp, both instructions are entries of one face and the intra-face
+precompute folds hd0's own path class into hd1's verdict. The margin only ever DELAYS: within one op
+of a cap an issue may be refused or a different warp selected, but nothing issues early, nothing
+issues that the exact machine would refuse, no per-warp ordering moves, and it cannot deadlock (the
+margined FIFO drains independently of the warp waiting on it, so committed state always catches up).
+**The spacing countdowns and the SHLD path predicate are NOT margined** — each reconciles the
+concurrent decision exactly from its registered class facts (`c_cd` tests the unit class that
+decision armed; `smem_path_ok` is forced false when it claimed the shared path), so the divergence
+is confined to the four occupancy thresholds. **The writeback bitmap is NOT part of it either** — its
+collision windows are closed exactly by registered-class guards. Spec §4.3 documents the margin as
+RTL behavior; the timing model implements the exact thresholds, and its realignment is gated on
+timing closure plus user sign-off.
 
-**The captured head rank.** The act rank cannot read the live head face — the winner's buffer
-popped at its own decide edge, so by the act cycle that warp's head is the NEXT instruction — so
-`hd_ent_r`/`mask_r` hold a copy of the head and mask faces as they stood on the decide cycle
-(refreshed every non-frozen cycle). That one flop rank is what buys the act rank a pure
-flop → mux → flop bundle path; muxing at decide instead would put a 128-bit selection network after
-the round-robin encode, the exact serial tail the split exists to remove.
+**The depth-2 bypass**, term by term in scan order — the whole list, because a missing term is a
+silently wrong issue decision. A candidate evaluated at ELIG cycle E is selected at E+1 and acts at
+E+2, so TWO records are in flight when it is evaluated: RECORD A (ELIG at E−2), whose registered
+one-hot and planes the ELIG rank reads through the derived facts, and RECORD B (ELIG at E−1), still
+combinational in the SELECT rank and therefore corrected one cycle later — during E+1 the same
+`rec_*` facts describe B, and the SELECT rank applies its correction there. *Branch shadow*,
+*barrier*, the pop and the pointer: no term needed, because all four are SELECT-rank writes the
+SELECT rank itself reads. *Scoreboard RAW/WAW*: (A) the ELIG conjunction ORs in "A targets this warp
+and its `rd` matches this candidate's rs1, rs2 or rd", off the same per-warp plane bits the ACT
+rank's derived set-arm fires the set with — §8's fully-inactive-global-load suppression included —
+so gate and effect cannot disagree; (B) B can only conflict with a candidate of its OWN warp, and
+that pair is both entries of one face at one ELIG cycle, so the comparison is precomputed intra-face
+and applied at SELECT under `pop_prev_q`. *TWAIT/CPWAIT/LSU budget*: (A) add A's increment when it
+names this warp; (B) the same intra-face precompute, evaluated against the counter plus hd0's own
+increment. The four terms are carried SEPARATELY rather than merged — each stands at its own
+position in §4.3's gate order and owns its own diagnostic code, and merging them made every one of
+them report `ISO_SCOREBOARD`. *Unit countdowns*: (A) OR "A targets this unit"; (B) the SELECT rank
+ORs the candidate's registered unit one-hot against B's arming bits; the arming value absorbs the
+rest (spacing − 2, because the two cycles the bypass covers are two of the spacing's). *The four
+occupancy gates*: A's increment picks the threshold, B's is covered by the margin above. *Bitmap*: a
+candidate at §4.7 offset OFF collides with an in-flight record at OFF+2 (A) or OFF+1 (B), and both
+tests are one AND-OR of the record's registered class one-hot against a CONSTANT class-pair mask
+generated from the offset table at elaboration — no record-offset decode and no comparator anywhere.
+Written generically so a geometry change cannot silently drop a pair; at the shipped offset set
+{8, 14, 15, 28, 279} the only colliding pair is an in-flight MULTIPLY (15) against a candidate SHLD
+(14) at +1, and no pair differs by two at all. *SHLD predictor and shared-path-empty*: (A) the
+committed predictor is overridden from A's derived facts, with the in-flight deadline recomputed
+from the same expression the ACT rank stamps; (B) collapses to one mux on the derived SMEM bit — any
+shared op B issues makes the path non-empty and invalidates the prediction. *TMEM base parity*: A's
+`TMEMBASE` write lands one cycle after its pick, so hd0's parity bit reads a per-warp 2:1 off the
+same enable that drives the write, and hd1's is precomputed against hd0's own immediate whenever
+hd0 is a `TMEMBASE`.
+
+**The captured head rank.** The ACT rank cannot read the live head face — the winner's buffer popped
+at its own SELECT edge, so by the act cycle that warp's head is the NEXT instruction — so
+`hd_ent_r`/`mask_r` hold a copy of the head and mask faces as they stood on the SELECT cycle
+(refreshed every non-frozen cycle). The winner is always the LIVE head, which is what keeps that
+capture unchanged: the SELECT rank captures `hd0_entry_q` wholesale and the ACT rank muxes it by the
+registered one-hot. That one flop rank is what buys the ACT rank a pure flop → mux → flop bundle
+path; muxing at SELECT instead would put a 128-bit selection network after the round-robin encode,
+the exact serial tail the split exists to remove.
 
 **The freeze is total, with two named exceptions.** `wb_stall` freezes everything -- issue, the
-pointer, the bitmap head, the countdowns, the logical clock, the barrier, the side state -- and the
-issue register HOLDS (clearing it would lose the issue, which is why the stall is global). The
-scoreboard is never gated by this module (§8, row 8) and increments cannot reach it on a stalled
-cycle anyway, because increments happen at issue. The exceptions are the two inbound shadow clears,
-`bs_clear` and `rdz_clear`, which land on the cycle they are asserted: the sim's
-`BranchShadowTracker` commits un-gated and the ALU's resolve block runs on stalled cycles, so
-gating them would cost a just-cleared warp its first post-stall issue slot.
+pointer, the bitmap shift, the countdowns, the logical clock, the barrier, the side state -- and the
+issue register HOLDS (clearing it would lose the issue, which is why the stall is global). The ACT
+rank's combinational faces are gated by the same freeze, so a winner's effects land EXACTLY ONCE
+however long the stall runs. The scoreboard is never gated by this module (§8, row 8) and increments
+cannot reach it on a stalled cycle anyway, because increments happen at issue. The exceptions are
+the two inbound shadow clears, `bs_clear` and `rdz_clear`, which land on the cycle they are
+asserted: the sim's `BranchShadowTracker` commits un-gated and the ALU's resolve block runs on
+stalled cycles, so gating them would cost a just-cleared warp its first post-stall issue slot.
 
-**What is precomputed, and why none of it costs a cycle.** Three things the select rank would
-otherwise recompute every cycle are carried as state, each a function of committed state this stage
-can maintain incrementally: (1) the four OCCUPANCY IN-TRANSIT TERMS are running counters — each
-rises when the stage issues to that path and falls when the producer takes one, the take detected as
-a CHANGE in the producer's own free-running total (each admits ≤1/cycle, so the delta is 0 or 1 and
-an inequality is the whole detector) — exact rather than conservative, and immune to the totals'
-wrap because only deltas are read; (2) the SHLD PREDICTOR is a countdown, so §4.3's
-`lc_now + POP_OFF >= pred_free` becomes `cycles_remaining <= POP_OFF + 1` — the same predicate on a
-4-bit counter instead of a 16-bit add and a 16-bit modular subtract (armed with the reserved
-distance MINUS ONE, which absorbs the third rank's extra cycle of arming delay so the predicate is
-the two-rank machine's term for term), with the absolute deadline surviving only where it is
-genuinely needed (the act rank's `swb_deadline_q`); (3) §4.9's RELEASE
-POPCOUNT EQUALITY is computed one cycle ahead, both operands being the stage's own next-state
-vectors, so the release fires on exactly the cycle it always did with only §5.7's quiescence pin
-ANDed live.
+**What is precomputed, and why none of it costs a cycle.** Three things the scan would otherwise
+recompute every cycle are carried as state, each a function of committed state this stage can
+maintain incrementally: (1) the four OCCUPANCY IN-TRANSIT TERMS are running counters — each rises
+when the stage issues to that path and falls when the producer takes one, the take detected as a
+CHANGE in the producer's own free-running total (each admits ≤1/cycle, so the delta is 0 or 1 and an
+inequality is the whole detector) — the ARITHMETIC is exact and immune to the totals' wrap because
+only deltas are read; the conservatism lives in the threshold, not here; (2) the SHLD PREDICTOR is a
+countdown, so §4.3's `lc_now + POP_OFF >= pred_free` becomes a compare against a constant on a
+counter no wider than the reserved distance instead of a 16-bit add and a 16-bit modular subtract
+(armed with the reserved distance MINUS ONE, which absorbs the extra rank of arming delay so the
+predicate is the un-split stage's term for term), with the absolute deadline surviving only where it
+is genuinely needed (the ACT rank's `swb_deadline_q`); (3) §4.9's RELEASE POPCOUNT EQUALITY is
+computed one cycle ahead in both polarities, off the stage's own next-state vectors, with the
+winner's own possible arrival — at most one bit, provably disjoint from the parked set — picking
+between them, so the release fires on exactly the cycle it always did with only §5.7's quiescence
+pin ANDed live.
 
 **The scan is a barrel rotate at BOTH ends.** Position *i* inspects warp `(rr_ptr + i) mod
 NUM_WARPS`, so eligibility is rotated right by the pointer before the first-eligible encode and the
 winner is rotated left by the same amount after it — log2(NUM_WARPS) ranks of 2:1 mux, the SAME
 network read backwards on the way out. That leaves the winner one-hot needing no index arithmetic
-and no decoder, and it is guarded by an elaboration assert on a power-of-two warp count. The select
-rank consequently ends at the encode with the winner's narrow fields muxed behind it — destination,
-set arming with §8's suppression, the reservation class, the increments and arming classes, the
-fault disposition — and those fields ride the record as REGISTERS. Re-deriving them in the act rank
-from the captured entry instead (which that rank already muxes for the bundle) was tried, fitted and
-**refuted**: it puts the wide capture mux at the FRONT of the next cycle's bypass chain, which feeds
-the occupancy arithmetic and hence the whole select cone, trading ~2.6 ns at the tail for ~5.2 at the
-head. The bypass reads registers.
+and no decoder, and it is guarded by an elaboration assert on a power-of-two warp count. The
+un-rotated one-hot is the LAST thing in the pick cycle: it registers raw, and the winner's narrow
+fields — destination, set arming with §8's suppression, the reservation class, the increments and
+arming classes, the fault disposition — are read from the per-warp planes rather than muxed behind
+the encode. Re-deriving those fields in the ACT rank from the WIDE CAPTURED ENTRY instead (which
+that rank already muxes for the bundle) was tried, fitted and **refuted**: it puts the capture mux
+at the FRONT of the next cycle's bypass chain, which feeds the occupancy arithmetic and hence the
+whole select cone, trading ~2.6 ns at the tail for ~5.2 at the head. The per-warp planes are what
+make the same trade without that head cost — the bypass still reads flops.
 
 **Structures worth naming.** The writeback bitmap is a SHIFT REGISTER WITH FIVE CONSTANT TAPS:
 bit *i* means "a writeback is promised *i* cycles from now", the array shifts one place toward bit 0
 every non-frozen cycle (retiring bit 0 exactly as its cycle arrives), the refuse test for a unit is
-the single bit at its own §4.7 offset, and the reservation is a bit-set at `offset − 2` (the act
-rank writes the next-state array, one shift and one rank past the decision). No head pointer, no
-modular slot arithmetic, no wide indexed read. The divide's own refuse test reads the top bit and is
-STRUCTURALLY VACUOUS — nothing reserves further out than the divide itself — and is written out
-anyway because it is the §4.7 rule and costs one constant. The four occupancy gates are one
-construction -- committed depth plus the running in-transit count, with the in-flight record's own
-increment added on top -- with the counts split per path
-(global vs shared) because the RTL producers publish per-path totals where the sim has one combined
-push counter. The TMEMRD parity gate needs only the resolved row's LOW BIT, which is the XOR of the
-base's and the immediate's low bits, so the eight-wide scan carries no adder at all; the act rank
-forms the full row for the sideband, where it is one adder rather than eight.
+the single bit at its own §4.7 offset, and the reservation is a bit-set at `offset − 3` (the ACT
+rank writes the next-state array, which stands one shift and two ranks past the evaluation). No head
+pointer, no modular slot arithmetic, no wide indexed read. The divide's own refuse test reads the
+top bit and is STRUCTURALLY VACUOUS — nothing reserves further out than the divide itself — and is
+written out anyway because it is the §4.7 rule and costs one constant. The four occupancy gates are
+one construction -- committed depth plus the running in-transit count, compared against the cap at
+three thresholds with the in-flight increment selecting after the compares and one entry of margin
+demanded for the concurrent decision -- with the counts split per path (global vs shared) because
+the RTL producers publish per-path totals where the sim has one combined push counter. The TMEMRD
+parity gate needs only the resolved row's LOW BIT, which is the XOR of the base's and the
+immediate's low bits, so the eight-wide scan carries no adder at all; the ACT rank forms the full
+row for the sideband, where it is one adder rather than eight.
+
+**Fit status (P43, `rtl-warp-scheduler`).** Resources **0 M10K / 0 MLAB / 0 DSP EXACT** — the pair
+instantiates no wrapper — at **3,462 ALM / 7,240 registers**, fitter Successful. **TIMING IS RED:**
+−4.405 ns (slow −40 °C) / −4.736 (slow 100 °C) worst setup slack against the 6.667 ns period, the
+best of the campaign but 4.405 ns short of the 150 MHz gate, so the unit is NOT settled and its
+exploration window stays open. The binder is the decision recurrence itself — registered one-hot →
+derived record → a class guard → the live conjunction → the pick core → a SELECT-rank write — with
+the derived-record AND-OR at 1.92 ns, the countdown guard 1.34, the conjunction 1.08, the pick core
+3.33 and the §4.9 release tail 2.44; 59.8% of it is interconnect, which makes placement (physical
+clustering / raised effort, never tried on this unit) the honest next physical lever alongside the
+release form and a narrower derived-record head. The composed `issue_cluster` fit (P44) was NOT
+resubmitted for this shape — the port list is byte-identical and the hard resource gates cannot move
+on a flop-only interior change — so P44's standing numbers describe an earlier leaf netlist.
 
 | Contract point | Value |
 |---|---|
-| Buffer pop out | `hd_pop`, COMBINATIONAL backward, a DECIDE-rank pulse — the winner's buffer must present its next instruction to the very next scan, exactly as the un-split stage's did |
+| Buffer pop out | `hd_pop`, COMBINATIONAL backward, a SELECT-rank pulse on the selected warp (issue-consumed arms included; nothing pops on a frozen or inhibited cycle) — the winner's buffer must present its next instruction to the very next scan, exactly as the un-split stage's did |
 | Head face in | `hd0_valid_q`/`hd0_entry_q` **and** `hd1_valid_q`/`hd1_entry_q`, each a FLAT `NUM_WARPS × IB_ENTRY_W` vector, REGISTERED forward — **PROVISIONAL** (fetch/decode is D4-deferred as revised; the TB stands in for decode). **TWO ENTRIES DEEP per warp**: the ELIG rank evaluates both and registers a verdict pair, and one `hd_pop` advances the pair by one, so the producer presents cycle N's `hd1` as cycle N+1's `hd0`. Sliced into a SCALAR `ib_entry_t` per (warp, entry): a member select of an ARRAY ELEMENT (packed or unpacked) is outside the frontend-intersection subset — the yosys default frontend silently invents an implicitly-declared net for `ent[w].field` instead of failing |
 | Active mask in | `mask_q` (`[NUM_WARPS-1:0][31:0]`), REGISTERED forward — **PROVISIONAL** (divergence storage is D3-deferred). Read for exactly two things: the issued bundle's `active_mask`, and §8's fully-inactive-global-load suppression |
-| Buffer pop out | `hd_pop`, COMBINATIONAL backward — a one-cycle pulse on the selected warp, issue-consumed arms included; nothing pops on a frozen or inhibited cycle |
 | Issue face out | `is_valid_q` + `is_bundle_q` (`dispatch_pkg::dispatch_bundle_t`), REGISTERED forward — `opcol`'s input face (opcol.sv:36-40), held frozen through a stall. Written by the ACT rank, so it stands at decide + 2 |
 | Scoreboard write faces out | `sb_set_en`/`sb_set_warp`/`sb_set_reg` (§8's whole arming rule except the x0 term, which is the scoreboard's — including THE ONE SUPPRESSION, a fully inactive GLOBAL LOAD); `tinc_en`, `cinc_en`, `linc_en` (+ warp). `linc_en` counts GLOBAL ops only and is NOT mask-suppressed — the op really occupies a coalescer entry |
 | Scoreboard query in | `pending_q` + the three outstanding planes, REGISTERED forward; every read is a combinational index INTO registered state |
@@ -3694,7 +3779,7 @@ forms the full row for the sideband, where it is one adder rather than eight.
 | Flush scope (D5) | Clears the scheduling state (shadow, barrier, the WINNER RECORD, issue face + sidebands, fault face, diagnostics, bitmap, countdowns, pointer, logical clock, predictor) — clearing the record is what stops a decision taken in the §4.8.1 boundary window from ever acting. Does NOT clear `active_q` (§4.8.1 step 6 is the controller's, after the drain), `tmem_base_q` (§6.6's launch clear), or THE FOUR ISSUED TOTALS — no RTL producer has a flush port, so clearing one half of a modular pair would corrupt the difference for the rest of the run (a deliberate deviation from the sim's full `reset()`) |
 | Diagnostics out | `diag_q` (`[NUM_WARPS-1:0][4:0]`, `issue_pkg::issue_outcome_e`), REGISTERED — observability only, value-comparable with the sim's `current_diagnostics()` |
 | Decode contracts inherited | unused source fields read x0 (both are indexed unconditionally, as `opcol` drives both GPRF ports unconditionally); a UNIT_SYSTEM op carries `has_rd = 0`; TWAIT/CPWAIT immediates are zero-extended into `imm[11:0]` |
-| Ledgered divergences | (1) the global occupancy gate is up to ONE ENTRY more conservative than the sim's mid-walk, because `st_fifo_count_q` opens an entry at its first beat push while `st_fifo_pushes_q` counts at the meta push; (2) the shared gate is likewise up to one entry more conservative, its in-transit term being measured from completions rather than pushes; (3) the §5.7 barrier-release AND has no sim counterpart |
+| Ledgered divergences | (1) the global occupancy gate is up to ONE ENTRY more conservative than the sim's mid-walk, because `st_fifo_count_q` opens an entry at its first beat push while `st_fifo_pushes_q` counts at the meta push; (2) the shared gate is likewise up to one entry more conservative, its in-transit term being measured from completions rather than pushes; (3) the §5.7 barrier-release AND has no sim counterpart; (4) **the one-entry conservative margin on all four occupancy gates** (above) — user-approved, spec §4.3, conservative-only and deadlock-free, with the sim realignment gated on timing closure plus sign-off; (5) every gate a PRODUCER frees is honored one cycle late, always in the refusing direction, because eligibility registers a rank early |
 
 ### `core/issue_cluster.sv`
 
@@ -3706,9 +3791,9 @@ bit with no modeled scheduler, arbiter or register image in the path. The P44 fi
 
 Three contracts that were TB-legality obligations in every earlier composition become **mechanical**
 here: §4.7's ≤1-due arbiter input contract (enforced by the real §4.3 writeback bitmap — including
-the in-flight bypass term the scheduler's decide/act split needs, since the bitmap bit for an
+the depth-2 in-flight bypass the scheduler's three-rank split needs, since the bitmap bit for an
 adjacent decision has not been written yet; the composed TB asserts the invariant on every cycle
-and it holds at the +1 offsets), §7's no-same-address-read-and-write GPRF contract (enforced by the real §8 pending
+and it holds at the +2 offsets), §7's no-same-address-read-and-write GPRF contract (enforced by the real §8 pending
 discipline), and the closure of the §4.3 branch shadow through `alu_unit`'s real `bs_clear` and of
 §6.5's retirement through `opcol`'s real `deact_*`.
 
@@ -3797,8 +3882,8 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/prim_mult18x2_s_p2/` | `tb_prim_mult18x2_s_p2.cpp` | the full corner cross-product over all four operand positions (sign/magnitude boundaries incl. both products simultaneously at -2^17, the case needing bit 36) + a 4,000-vector random back-to-back sweep vs a 64-bit C++ reference, plus the en-gating freeze and a single-cycle mid-stream deassert (artifact 1 vs artifact 4). Both X modes |
 | `tb/sfu_unit/` | `tb_sfu_unit.cpp` | window-scoped smoke (15 scenarios), references hand-derived from spec §2.3/§2.3.1-§2.3.3/§4.5-§4.7 over a ~100-word hand-built image loaded through the provisional `tl_*` face — never the sim, never the DUT: all five PRE families and every POST/SYM arm with the three locked constants as literals, the ledger-D4 out-of-range WRAP against non-zero pattern words, unconfigured-descriptor RAW, x0 drain, foreign traffic, `wb_stall` bursts incl. inside the `OUTPUT_REG=0` RAM address/data window, back-to-back at exactly the minimum spacing, mask ride-through with masked-off lanes' data checked. Both X modes × both lane shapes (NUM_LANES 2 and 4, schedule constants derived from `SFU_TB_NUM_LANES`) |
 | `tb/scoreboard/` | `tb_scoreboard.cpp` | window-scoped smoke (10 scenarios), reference hand-derived from spec §8 alone — never the sim, never the DUT: the N+1 visibility of both faces (every check reads the committed planes BEFORE the edge that consumes the same cycle's inputs, so a combinationally-leaked set fails on its presenting cycle), x0 on both faces (a set naming reg 0; the arbiter's x0 `cmt_valid_q` pulse releasing nothing; bit 0 of every warp's word checked zero on every cycle), per-(warp,register) independence, all three counter families with same-cycle increment+decrement composition, the LSU family's two decrement edges alone / together / together with an increment, the un-gated commit (the decrement-only traffic a stalled window produces, with no stall pin existing to defer it), and a 4,000-cycle randomized legal stream against the reference. Both X modes |
-| `tb/warp_scheduler/` | `ws_sb_pair.sv` + `tb_warp_scheduler.cpp` | window-scoped smoke (57 scenarios), every expectation hand-derived from spec §4.3/§4.7/§4.9/§8 (plus §2.5, §2.7.1, §5.7) — never the sim, never the DUT. The DUT is the P43 PAIR: `ws_sb_pair.sv` is a TESTBENCH-ONLY wiring node (Verilator takes one top; the synthesizable node that carries this wiring is `issue_cluster.sv`). Covers the decide/act schedule (pop at N, act at N+1, face at N+2), loose-RR rotation incl. the pointer advancing on idle and issue-consumed cycles, every gate class by its own diagnostic code, the bitmap's four offsets incl. the divide-vs-ALU collision 271 cycles apart and the MULTIPLY-then-SHLD adjacency the in-flight bypass owns, all four spacing countdowns (ALU's absence included), the occupancy gates incl. a 256-cycle stream that wraps the LDST counters, the per-warp gather budget, RAW/RAW/WAW + the x0 read, TWAIT/CPWAIT incl. imm=0, all four shadow-setting classes and both clear paths, the barrier (arrival, park, release, the §5.7 quiescence AND, retired-warp dropout), **wb_stall × barrier** and **wb_stall × counter-decrement** (the two interactions no sim test covers), §8's suppression and its scoping, TMEMBASE + the `tmrow_q` sideband with 12-bit wrap, the CPASYNC boundary (`cinc` + the occupancy gate + no shape sideband at issue — shape resolution is dispatch-side per §2.7.1), the TMEMRD parity gate, the SHLD reservation/deferral/unreserved trio, the fault arms and the panic inhibit + flush. Retimed to the decide/act split: `cycle()` is one cycle and `issued()` reports THAT cycle's DECISION (the buffer pop, where §4.3's gates and the §4.7 offsets are measured), `settle_act()` runs the one further cycle that makes a decision's act-rank effects readable, and the driver captures both ranks' combinational faces per cycle. Three arms exist only for the split: the sustained one-decision-per-cycle rate, the RAW/WAW bypass at the tightest possible spacing (a producer and its own next instruction on consecutive cycles, with the negative controls — a different register, a different warp, and a §8-suppressed set that must NOT block), and the TWAIT/CPWAIT holds against an in-flight counter increment. Both X modes. The entry packing, class constructors and diagnostic codes come from `tb/issue_common/issue_tb_common.h` |
-| `tb/issue_cluster/` | `tb_issue_cluster.cpp` | window-scoped CLOSED-LOOP smoke (9 scenarios), every expectation hand-derived from spec §4.3/§4.4/§4.6/§4.7/§4.9/§6.5/§8 — never the sim, never the DUT. The TB is only the front end (a per-warp program model driving the head face), the un-composed units' faces, and a functional reference: `regs_[warp][lane][reg]` updated at each `cmt_*` pulse naming a program destination, checked against EVERY dispatch presentation's operand vectors through the real read path, plus a pending-plane mirror and a per-(warp,reg) writeback queue. **The ≤1-due arbiter invariant (§4.7) runs on every cycle of every scenario** — the gate `UNTESTED.md` recorded as unbuildable until the scheduler existed. Scenarios: reset quiet; the divide 277-slot vs an ALU issued 271 cycles later (refused, then admitted); the §8 minimum RAW latency measured end to end (blocked exactly 7 cycles, issuing at clear+1) and its WAW twin; the §4.9 barrier release frozen by a REAL `wb_stall` (a gather client preempting a due ALU result) and releasing atomically after; ECALL retirement through opcol's real `deact_*` with the retired warp dropping out of the release count; the divide's travel-window→`busy_q` handoff with an opportunistic drain, and a second arm where the port is held so the result becomes due at exactly issue+277; and an eight-warp mixed program (~2,900 cycles, TB-modeled MUL/SFU results presented at their reserved slots, randomized gather/SMEM preemption, divergent masks, issue-consumed arms, an x0 op) ending in a full read-back of the register image. Both X modes |
+| `tb/warp_scheduler/` | `ws_sb_pair.sv` + `tb_warp_scheduler.cpp` | window-scoped smoke (70 scenarios), every expectation hand-derived from spec §4.3/§4.7/§4.9/§8 (plus §2.5, §2.7.1, §5.7) — never the sim, never the DUT. The DUT is the P43 PAIR: `ws_sb_pair.sv` is a TESTBENCH-ONLY wiring node (Verilator takes one top; the synthesizable node that carries this wiring is `issue_cluster.sv`). Covers the three-rank ELIG → SELECT → ACT schedule (eligibility evaluated at N, the pick and the buffer pop at N+1, the act-rank faces at N+2, the issue face standing at N+3) with the pick|record split, loose-RR rotation incl. the pointer advancing on idle and issue-consumed cycles, every gate class by its own diagnostic code, the bitmap's four offsets incl. the divide-vs-ALU collision 271 cycles apart and the MULTIPLY-then-SHLD adjacency the in-flight bypass owns, all four spacing countdowns (ALU's absence included), the occupancy gates incl. a 256-cycle stream that wraps the LDST counters, the per-warp gather budget, RAW/RAW/WAW + the x0 read, TWAIT/CPWAIT incl. imm=0, all four shadow-setting classes and both clear paths, the barrier (arrival, park, release, the §5.7 quiescence AND, retired-warp dropout), **wb_stall × barrier** and **wb_stall × counter-decrement** (the two interactions no sim test covers), §8's suppression and its scoping, TMEMBASE + the `tmrow_q` sideband with 12-bit wrap, the CPASYNC boundary (`cinc` + the occupancy gate + no shape sideband at issue — shape resolution is dispatch-side per §2.7.1), the TMEMRD parity gate, the SHLD reservation/deferral/unreserved trio, the fault arms and the panic inhibit + flush. Retimed to the three ranks: `cycle()` is one cycle, `issued()` reports THAT cycle's SELECT-rank verdict (the buffer pop) while the §4.7 offsets are measured from the ELIG cycle one earlier, `settle_act()` runs the one further cycle that makes a decision's act-rank effects readable, and the driver captures every rank's combinational faces per cycle. Three arms exist only for the pipelined shape: the sustained one-decision-per-cycle rate, the RAW/WAW bypass at the tightest possible spacing (a producer and its own next instruction on consecutive cycles, with the negative controls — a different register, a different warp, and a §8-suppressed set that must NOT block), and the TWAIT/CPWAIT holds against an in-flight counter increment. Both X modes. The entry packing, class constructors and diagnostic codes come from `tb/issue_common/issue_tb_common.h` |
+| `tb/issue_cluster/` | `tb_issue_cluster.cpp` | window-scoped CLOSED-LOOP smoke (9 scenarios), every expectation hand-derived from spec §4.3/§4.4/§4.6/§4.7/§4.9/§6.5/§8 — never the sim, never the DUT. The TB is only the front end (a per-warp program model driving the head face), the un-composed units' faces, and a functional reference: `regs_[warp][lane][reg]` updated at each `cmt_*` pulse naming a program destination, checked against EVERY dispatch presentation's operand vectors through the real read path, plus a pending-plane mirror and a per-(warp,reg) writeback queue. **The ≤1-due arbiter invariant (§4.7) runs on every cycle of every scenario** — the gate `UNTESTED.md` recorded as unbuildable until the scheduler existed. Scenarios: reset quiet; the divide 279-slot vs an ALU issued 271 cycles later (refused, then admitted); the §8 minimum RAW latency measured end to end (blocked exactly 7 cycles, issuing at clear+1) and its WAW twin; the §4.9 barrier release frozen by a REAL `wb_stall` (a gather client preempting a due ALU result) and releasing atomically after; ECALL retirement through opcol's real `deact_*` with the retired warp dropping out of the release count; the divide's travel-window→`busy_q` handoff with an opportunistic drain, and a second arm where the port is held so the result becomes due at exactly ELIG+279; and an eight-warp mixed program (~2,900 cycles, TB-modeled MUL/SFU results presented at their reserved slots, randomized gather/SMEM preemption, divergent masks, issue-consumed arms, an x0 op) ending in a full read-back of the register image. Both X modes |
 | `tb/prim_mult8_s_p2/` | `tb_prim_mult8_s_p2.cpp` | the same sweep through the 2-stage pipe, plus `en`-gating freeze checks |
 | `tb/prim_ram_sdp/` | `tb_prim_ram_sdp.cpp` | the documented M10K semantics: power-up zeros, the `OUTPUT_REG` latency table, the "`rdata_q` only moves on an accepted read" hold rule. Same-address RDW is **deliberately not tested** -- the contract leaves it undefined |
 | `tb/prim_ram_sdp_be/` | `tb_prim_ram_sdp_be.cpp` | the same documented-M10K-semantics reference plus the byte-enable delta: every one of the 16 masks over a fresh background, each single lane in isolation, a 2,000-write random stream against a software merge model, `wen` gating the write whatever `wben` says, and `wen && wben == 0` as a defined no-op (specifically not a zero-fill); plus three artifact-4 timing cases from the settle pass: the read output moving only at a clock edge (both `OUTPUT_REG` values), a masked write visible to the **next accepted** read (the tightest case the mixed-port contract does define), and neighbour-address independence. Same-address RDW is **deliberately not tested** -- masked lanes included, the contract leaves the whole word undefined |
