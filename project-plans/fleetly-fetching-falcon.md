@@ -1,20 +1,54 @@
 # Fetch stage + instruction memory RTL bring-up: the front end closes (`fleetly-fetching-falcon`)
 
-**Status: IMPLEMENTED 2026-08-18 — D1–D8 landed, tier 1 green at 788/788;
-P46 authored and NOT yet submitted, so the unit has no L4 verdict and the
-exploration window stays OPEN.** What landed: `instr_mem` (one `prim_ram_sdp`
-at the 2048×32 shape), `fetch_unit` (the round-robin scan, the PC file, the
-static predictor, the redirect apply, and the §3(B) next-PC bypass),
-`frontend_cluster`, the three decode-side exports D1 named, an authored L1
-suite (30 cases / ~62 K assertions at three buffer depths × both X modes), 22
-bound SVA properties, and an L3 lockstep against the sim's `FetchStage` —
-**24,000 cycles, ~527 K comparisons, ZERO divergences**, which is the gate the
-§3(B) decision was made to buy. Zero-yield: the authoring pass found no RTL
-bugs, and a one-off 11-mutation sweep caught 11/11 (L1) and 9/9 (lockstep).
-Three structural findings are in the verdict register: `inflight == 2` is
-unreachable in BOTH implementations, decode's pending slot is unreachable once
-fetch is the producer, and a past-the-end PC aliases (cause `0x8` deferred as
-decided). Remaining: submit and harvest P46, plus the P45 recheck.
+**Status: CLOSED OUT 2026-08-18 — D1–D8 landed, tier 1 green at 788/788, P46
+round 1 harvested; P46 PARKED RED by user decision with the exploration window
+OPEN.** Current numbers, verdicts and the full round record live in
+`resources/project_status.md`; the ladder debt is tracked in `UNTESTED.md`.
+Summary of the closing state:
+
+- **Landed.** `instr_mem` (one `prim_ram_sdp` at the 2048×32 shape),
+  `fetch_unit` (the round-robin scan, the PC file, the static predictor, the
+  redirect apply, and the §3(B) next-PC bypass), `frontend_cluster`, and the
+  three decode-side exports D1 named.
+- **Verification.** An authored L1 suite (30 cases / ~62 K assertions at three
+  buffer depths × both X modes), 22 bound SVA properties, and an L3 lockstep
+  against the sim's `FetchStage` — **24,000 cycles, ~527 K comparisons, ZERO
+  divergences**, which is the gate the §3(B) decision was made to buy.
+  Zero-yield: the authoring pass found no RTL bugs, and a one-off 11-mutation
+  sweep caught 11/11 (L1) and 9/9 (lockstep). Full regression 788/788. L2
+  replay is the one ladder rung still owed, blocked on a fetch/decode boundary
+  capture that does not exist sim-side.
+- **Fit — P46 round 1, standard effort, fitter Successful: 7 M10K / 0 MLAB /
+  0 DSP, 2,644 ALM / 5,450 regs whole probe, DUT 1,974.4 / 3,310, `fetch_unit`
+  493.9 / 310, `instr_mem` 0.0 ALM. Worst setup slack −4.490 (m40c) / −4.445
+  (100 °C).** Two pre-registered predictions falsified: the image maps in **7**
+  blocks, not 8 (deep arrays are width-sliced by the block's ×5 mode, not
+  depth-cascaded), and **W1 is refuted while W2 is confirmed** — the violating
+  family launches from the eligibility terms and captures in the image's
+  replicated address ports, with the pick core carrying ~4.9 ns of the 10.943 ns
+  worst path against the ~3.9 ns the same network measured in the scheduler.
+- **§3 is DECIDED BY MEASUREMENT: the bypass STAYS.** It contributes a single
+  **0.46 ns** mux on the address path, so the §3(A) in-flight interlock is not
+  the remedy for this residual, and the front end keeps its cycle-exactness
+  with the timing model. **The divergence ledger for this unit is empty and no
+  sim realignment is owed.**
+- **P46 PARKED at round 1's shape by user decision, still RED,** accepting the
+  timing failure for now in order to stand up an integrated RTL simulation as
+  quickly as possible — which costs nothing under the two authorities, since
+  Verilator is the correctness authority and a negative Quartus slack does not
+  impede integrated simulation. The exploration window stays OPEN.
+- **Named unspent levers**, for whoever resumes the timing campaign: registered
+  one-hots at the eligibility head, so the two in-flight terms become a bit read
+  rather than a decode-then-compare; and per-warp next-address precompute, which
+  deletes the binary encode and the bypass select from the pick's tail. Both are
+  schedule-free. What remains after them is a pipeline rank in the fetch address
+  path — a schedule change, and therefore a user decision not yet taken.
+- **Three structural findings** are in the verdict register: `inflight == 2` is
+  unreachable in BOTH implementations, decode's pending slot is unreachable once
+  fetch is the producer, and a past-the-end PC aliases (cause `0x8` deferred as
+  decided, owned by the panic-controller effort — not a realignment item).
+- **Still owed beside it:** the P45 recheck for the D1 exports, expected
+  neutral.
 
 User decisions, recorded here because each will be asked again:
 
@@ -203,6 +237,21 @@ if it fails. Concretely, this means:
   divergence to sign off, with the measured cost of the bypass in hand.
 - Nothing else in the effort branches on the answer — A and B differ by one
   eligibility term and one mux input.
+
+**P46 DECIDED IT STAYS.** Round 1 measures the bypass at **0.46 ns** — one mux
+on the address path — and the predicted `rdata_q → predecode → +imm` chain does
+not appear in the violating family at all. W1 is refuted: the family launches
+from the eligibility terms and captures in the image's replicated address ports,
+upstream of the bypass entirely. The ratified choice is therefore **vindicated
+by measurement rather than by argument**, and A is devalued rather than
+triggered — deleting the bypass would recover 0.46 ns of a 4.49 ns violation at
+the price of a registered cycle-level divergence and the L3 lockstep that
+divergence would end. The front end keeps its cycle-exactness with the timing
+model, and levers 1 and 2 of §D7 were never spent: the campaign is **parked at
+round 1's shape by user decision**, red, with the window open, and the two
+schedule-free levers named in the status block are what a resumption starts
+from (lever 1 of §D7 targets a path now measured free, and lever 3 is the
+devalued fallback).
 
 ## 4. Deliverables
 
