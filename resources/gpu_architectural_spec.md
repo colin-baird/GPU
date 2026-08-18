@@ -1547,6 +1547,8 @@ The SM is controlled by an external host CPU (soft-core on FPGA or external proc
 
 ### 6.2 Kernel Launch Sequence
 
+The sequence below is defined **from an idle SM**: every warp inactive, with no fetch in flight. Steps 1–4 assume that state — the program image is rewritten, the configuration registers are rewritten, and `CTRL.START` sets every named warp's PC in one action. Relaunching a warp that still has a fetch in flight is therefore outside this contract: the standing fetch's word would arrive after the launch and advance the freshly written PC. Reaching the idle state is what `CTRL.RESET` (§6.6) and `STATUS.DONE` (§6.5) are for.
+
 The host follows this sequence to launch a kernel:
 
 1. **Load program:** Write `DMA_SRC_ADDR`, `DMA_LENGTH`, and set `DMA_TARGET = 00` (instruction BRAM) in `DMA_CTRL`. Set `DMA_START`. Poll `DMA_DONE` until complete.

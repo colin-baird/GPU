@@ -64,7 +64,11 @@
 //     one-place shift does.
 //   - A warp holding one instruction presents it as `hd0` with `hd1`
 //     invalid; an empty warp presents both invalid.
-//   - `full_q` is slot DEPTH-1's valid bit, a bare flop output.
+//   - `full_q` is slot DEPTH-1's valid bit, a bare flop output, and `occ_q`
+//     — the whole valid array, exported for the §4.2 fetch scan — is the rest
+//     of the same flops. Contiguity makes `occ_q[w][k-1]` mean exactly "warp w
+//     holds at least k entries", so a consumer that has to ask about room for
+//     more than one instruction asks with a bit index and no arithmetic.
 //
 // `full_q` is COMMITTED state read start-of-cycle, with NO same-cycle pop
 // credit — a warp that is full at the start of a cycle reports full for that
@@ -123,6 +127,21 @@ module instr_buffer #(
     // holds decode's pending entry and stalls fetch. No same-cycle pop credit
     // (header).
     output logic [NUM_WARPS-1:0]                       full_q,
+
+    // ---- committed occupancy out (REGISTERED forward, §4.2) ---------------
+    // The whole per-warp valid array behind `full_q`, slot 0 = head, read
+    // start-of-cycle by the fetch stage's eligibility scan under the same
+    // no-credit rule (header): `full_q` is `occ_q[w][DEPTH-1]`.
+    //
+    // The scan needs the rest of the array because it is asking a question
+    // `full_q` cannot answer. A warp can already be owed instructions that
+    // have left the stream and not yet reached a slot — one standing in
+    // decode's pending register, one standing in the fetch register — and
+    // each of those will take a slot ahead of anything fetched now. The room
+    // test is therefore "at least DEPTH - n free", n being what is in flight
+    // to that warp, and the packed invariant turns it into the single bit
+    // `occ_q[w][DEPTH-1-n]`. `full_q` alone is the n = 0 case.
+    output logic [NUM_WARPS-1:0][DEPTH-1:0]            occ_q,
 
     // ---- backward control in (COMBINATIONAL backward) ---------------------
     // `hd_pop` is `issue_cluster`'s pop pulse — the warp the §4.3 scan
@@ -294,5 +313,11 @@ module instr_buffer #(
         assign full_q[gw]                     = valid_q[gw][DEPTH-1];
     end
     endgenerate
+
+    // The occupancy face is the valid array itself: one net, no logic, no
+    // storage of its own. `full_q` above selects the top bit of the same
+    // flops rather than reading this port, so the two exports are the same
+    // state by construction and cannot drift apart.
+    assign occ_q = valid_q;
 
 endmodule

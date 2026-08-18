@@ -6,7 +6,7 @@
 // registers.
 //
 // This is the ONLY node in the tree whose input face is 66 bits and whose
-// output face is 1,769 — one instruction word in, sixteen entry slots out —
+// output face is 1,796 — one instruction word in, sixteen entry slots out —
 // so the probe is deliberately capture-heavy: the thing being priced is the
 // buffer's storage-plus-write-mux fabric and the decode map that feeds it, and
 // both live on the output side of the netlist.
@@ -52,9 +52,13 @@
 // placeable, a direct output capture rank with zero logic levels off the DUT
 // pins, and a two-level XOR fold a cycle later. EVERY output of the cluster
 // enters the capture rank — both head faces in full, both valid vectors,
-// `ib_full_q` and `busy_q` — so no pin is trimmable and no gate can read zero
-// for the wrong reason. The output face is wide and is captured wide: nothing
-// here is narrowed to flatter the number.
+// `ib_full_q`, `busy_q` and the two fetch-scan exports (`ib_occ_q`,
+// `pend_warp_q`) — so no pin is trimmable and no gate can read zero for the
+// wrong reason. The two fetch-scan exports are pure fan-out of flops the DUT
+// already holds, so capturing them costs the harness 27 flops and the DUT
+// nothing; leaving them dangling would let the fitter trim them and would
+// price a face the machine really reads. The output face is wide and is
+// captured wide: nothing here is narrowed to flatter the number.
 //
 // The backward-combinational inputs (`hd_pop`, `rdr_valid`/`rdr_warp`) are
 // driven from harness registers. That is the honest stand-in: their real
@@ -152,6 +156,8 @@ module synth_probe_decode_cluster (
     logic [NW-1:0]         hd1_valid_q;
     logic [NW*IB_W-1:0]    hd1_entry_q;
     logic [NW-1:0]         ib_full_q;
+    logic [NW-1:0][IB_DEPTH-1:0] ib_occ_q;
+    logic [WARP_W-1:0]     pend_warp_q;
 
     decode_cluster #(
         .NUM_WARPS   (NW),
@@ -170,6 +176,8 @@ module synth_probe_decode_cluster (
         .hd1_valid_q (hd1_valid_q),
         .hd1_entry_q (hd1_entry_q),
         .ib_full_q   (ib_full_q),
+        .ib_occ_q    (ib_occ_q),
+        .pend_warp_q (pend_warp_q),
         .hd_pop      (ctrl_r_q[F_POP +: NW]),
         .rdr_valid   (rdr_valid_q),
         .rdr_warp    (ctrl_r_q[F_RDRW +: WARP_W])
@@ -187,7 +195,9 @@ module synth_probe_decode_cluster (
                                   + NW * IB_W        // hd0_entry_q
                                   + NW               // hd1_valid_q
                                   + NW * IB_W        // hd1_entry_q
-                                  + NW;              // ib_full_q
+                                  + NW               // ib_full_q
+                                  + NW * IB_DEPTH    // ib_occ_q
+                                  + WARP_W;          // pend_warp_q
     logic [CAP_W-1:0] out_cap_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -196,7 +206,7 @@ module synth_probe_decode_cluster (
             out_cap_q <= {busy_q,
                           hd0_valid_q, hd0_entry_q,
                           hd1_valid_q, hd1_entry_q,
-                          ib_full_q};
+                          ib_full_q, ib_occ_q, pend_warp_q};
         end
     end
 

@@ -48,6 +48,13 @@
 // conservatism is the sim's, and it is what makes the fetch-side test a read
 // of a flop rather than a function of this cycle's buffer state.
 //
+// `pend_warp_q` is exported beside it for the same consumer. A held entry is
+// one instruction already taken out of the stream and owed a buffer slot in
+// its warp, so the fetch scan has to count it against that warp's remaining
+// room — and to count it, it has to know which warp. The port needs no valid
+// companion: `busy_q` IS the slot's valid bit, so the pair travels as the
+// valid and the payload of one register and the two cannot disagree.
+//
 // ---------------------------------------------------------------------
 // REDIRECT (§4.2 "Branch handling" point 3)
 //
@@ -142,6 +149,12 @@ module decode_unit #(
     // ---- decode backpressure out (REGISTERED forward, §4.2) ---------------
     // The pending slot's valid bit, read by fetch as a full stall.
     output logic                 busy_q,
+
+    // ---- pending-slot target out (REGISTERED forward, §4.2) ---------------
+    // The warp the held entry is owed to, for the fetch stage's eligibility
+    // scan. Meaningful exactly while `busy_q` stands, which is the slot's own
+    // valid bit unmodified (header) — hence no second valid port here.
+    output logic [WARP_W-1:0]    pend_warp_q,
 
     // ---- backward control in (COMBINATIONAL backward) ---------------------
     // `full_q` is `instr_buffer`'s committed per-warp fullness; `rdr_*` is the
@@ -651,8 +664,9 @@ module decode_unit #(
     // pull is gated on `pend_valid_q`, so a fresh word is only ever taken with
     // the slot empty. When a redirect drops the pending entry nothing pushes
     // at all, and the payload the mux presents that cycle is unread.)
+    // `pend_warp_q` is a port (the fetch-scan export above); the slot's other
+    // two flops are unit-local.
     issue_pkg::ib_entry_t pend_entry_q;
-    logic [WARP_W-1:0]    pend_warp_q;
     logic                 pend_valid_q;
 
     logic pend_drop;    // the redirect names the pending entry's warp

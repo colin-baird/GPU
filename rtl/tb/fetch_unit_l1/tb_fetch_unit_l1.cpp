@@ -1,0 +1,1469 @@
+// Directed L1 suite for fetch_unit (spec §4.2, rtl/core/fetch_unit.sv) — the
+// adversarial rung above the smoke TB in tb/fetch_unit/. Everything below is
+// hand-derived from the SPEC: §4.1 (the instruction image and its word index),
+// §4.2 (the round-robin scan and its unconditional pointer advance, the
+// eligibility gate with its in-flight accounting, the static prediction
+// policy, decode backpressure, and the four-part redirect apply), §4.8.4
+// point 2 (speculation never faults), §6.2 step 4 (launch), §6.5 (ECALL
+// retirement) and §6.6 (reset leaves warps inactive), together with
+// `prim_ram_sdp`'s documented one-cycle registered read. No expectation here
+// is read off the DUT and none is read off the simulator's `FetchStage`, so
+// this suite can catch a mistake the two implementations SHARE — which is the
+// only thing this rung can do that the lockstep beside it cannot.
+//
+// ---------------------------------------------------------------------------
+// THE STANDING CHECKS ARE THE BULK OF THE SUITE
+//
+// `Fu::step()` below is not a clock helper: it is a per-cycle contract monitor
+// that runs on EVERY cycle of EVERY arm, so an arm written to exercise one
+// corner also polices the whole boundary contract while it does so. It checks,
+// every cycle:
+//
+//   - the two skip pulses are mutually exclusive and `im_ren` is exactly their
+//     complement (a fetch happens iff neither skip does);
+//   - `skip_backpressure` is exactly §4.2's hold condition — a LIVE (valid,
+//     non-doomed) word in the fetch register with `busy_q` standing;
+//   - `rdz_clear` is the one-hot of `rdr_warp` qualified by `rdr_valid`, and
+//     zero otherwise (§4.2 point 3's shadow clear);
+//   - `all_inactive` is the NOR of the residency vector, and nothing is
+//     fetched while it stands (§6.5/§6.6);
+//   - a held cycle changes NOTHING in the fetch register — the sideband is
+//     bit-identical after the edge, so no word is lost and none is enrolled
+//     twice;
+//   - an unheld cycle presents, after EXACTLY ONE edge, a register whose valid
+//     equals that cycle's `im_ren` and whose PC's word index equals that
+//     cycle's `im_raddr` (§4.2's one-registered-edge fetch→decode boundary,
+//     which is the instruction memory's own read register);
+//   - the exported prediction is §4.2's policy applied to the standing word;
+//   - the fetched address is the PC an INDEPENDENT MODEL of §4.2's PC rule
+//     says that warp holds this cycle (see THE PC MODEL below).
+//
+// ---------------------------------------------------------------------------
+// THE PC MODEL
+//
+// §4.2 states the PC rule at the FETCH DECISION: "each warp maintains its own
+// program counter, updated by the fetch unit after each successful fetch to
+// either the predicted target or PC + 4", overridden in the same cycle by a
+// redirect (§4.2 point 3) and set by launch (§6.2 step 4). `Fu::spec_pc_`
+// implements exactly that, at that rank, with the priority launch > redirect >
+// fetch update, and every fetched address is checked against it. It is
+// deliberately NOT a model of the DUT's PC file: the register in the DUT is
+// written one cycle later, at the word's arrival, and the address bypass is
+// what reconciles the two descriptions. Checking the SPEC's rank is what makes
+// the bypass's correctness — and its exact one-cycle span — a checked property
+// rather than an assumed one.
+//
+// ---------------------------------------------------------------------------
+// THE ENROLLMENT LEDGER
+//
+// A word standing in the fetch register is consumed on any cycle the register
+// is allowed to advance, and is DISCARDED rather than consumed when a redirect
+// dooms it (§4.2 point 3). `Fu::taken_` records every consumed (warp, PC), so
+// a straight-line arm can assert its warp's enrolled PCs are the program's own
+// walk — contiguous, in order, with no gap (a lost word) and no repeat (a word
+// enrolled twice) — and a redirect arm can assert the doomed PC never appears.
+//
+// ---------------------------------------------------------------------------
+// WHAT IS PARAMETERIZED
+//
+// The buffer depth is a build-level parameter (`FETCH_L1_IB_DEPTH`), because
+// §4.2's gate is stated in terms of the capacity and the degenerate floor
+// (depth 2, where the in-flight-two bit index would address below slot 0) is a
+// distinct elaboration path. Every boundary below is written against `kDepth`
+// rather than against the number 3.
+#include "catch.hpp"
+
+#include "fetch_tb_common.h"
+
+#include "Vfetch_unit.h"
+#include "verilated.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace {
+
+using fetch_tb::addi;
+using fetch_tb::branch;
+using fetch_tb::ebreak;
+using fetch_tb::ecall;
+using fetch_tb::jal;
+using fetch_tb::jalr;
+using fetch_tb::lui;
+using fetch_tb::predict_next;
+using fetch_tb::predict_taken;
+
+#ifndef FETCH_L1_IB_DEPTH
+#define FETCH_L1_IB_DEPTH 3
+#endif
+
+// Spec §3's warp count, the build's §4.2 buffer depth, §4.1's 8 KB image.
+constexpr int kNumWarps = 8;
+constexpr int kDepth = FETCH_L1_IB_DEPTH;
+constexpr int kWords = 2048;
+constexpr uint32_t kTopPc = 4u * (kWords - 1);
+
+uint32_t occ_of(int warp, int entries) {
+    return fetch_tb::occ_of(warp, entries, kDepth);
+}
+
+uint32_t word_index(uint32_t pc) { return (pc >> 2) & (kWords - 1); }
+
+// ---------------------------------------------------------------------------
+// The driver, and the per-cycle contract monitor
+//
+// The instruction memory is modeled TB-side from `prim_ram_sdp`'s documented
+// semantics: `rdata_q` takes the addressed word at the edge of an accepted
+// read and is updated by nothing else, so it HOLDS across a cycle with `ren`
+// low — the other half of §4.2's backpressure.
+class Fu {
+public:
+    Vfetch_unit dut;
+    std::vector<uint32_t> imem;
+
+    Fu() : imem(kWords, addi(1, 0)) { reset(); }
+
+    void idle() { fetch_tb::idle_fetch_pins(dut); }
+
+    // The unit's own power-up, plus this suite's independent models of what
+    // §4.2 says the state is at that point.
+    void reset() {
+        fetch_tb::reset_fetch_unit(dut);
+        for (int w = 0; w < kNumWarps; w++) {
+            spec_pc_[w] = 0;
+            spec_live_[w] = false;
+        }
+        taken_.clear();
+        cycle_ = 0;
+    }
+
+    void write_word(uint32_t pc, uint32_t instr) { imem[word_index(pc)] = instr; }
+
+    uint64_t cycle() const { return cycle_; }
+
+    bool doomed() const {
+        return dut.fd_valid_q && dut.rdr_valid && (dut.rdr_warp == dut.fd_warp_q);
+    }
+    bool hold() const { return dut.fd_valid_q && !doomed() && dut.busy_q; }
+
+    // Advance one modeled cycle with every standing contract check applied.
+    void step() {
+        dut.eval();
+        INFO("cycle " << cycle_);
+
+        // ---- §4.2's skip/fetch partition -----------------------------------
+        CHECK(!(dut.skip_backpressure && dut.skip_all_full));
+        CHECK((dut.im_ren != 0) == !(dut.skip_backpressure || dut.skip_all_full));
+        // The hold's guard: it applies only to a LIVE word (§4.2's "no new
+        // instruction is fetched ... until the decode stage commits", which is
+        // about not overwriting an unconsumed word, so an empty or doomed
+        // register has nothing to protect).
+        CHECK((dut.skip_backpressure != 0) == hold());
+        // The in-flight-two eligibility case can never gate a fetch: it needs
+        // decode's pending slot AND a live fetch register, which IS the hold.
+        if (dut.busy_q && dut.fd_valid_q && !doomed()) CHECK(dut.im_ren == 0);
+
+        // ---- §4.2 point 3's shadow clear -----------------------------------
+        const uint32_t expect_rdz = dut.rdr_valid ? (1u << dut.rdr_warp) : 0u;
+        CHECK(static_cast<uint32_t>(dut.rdz_clear) == expect_rdz);
+
+        // ---- §6.5/§6.6 residency -------------------------------------------
+        CHECK((dut.all_inactive != 0) == (dut.active_q == 0));
+        if (dut.all_inactive) CHECK(dut.im_ren == 0);
+
+        // ---- §4.2's static prediction, on the standing word ----------------
+        if (dut.fd_valid_q) {
+            CHECK((dut.pd_taken != 0) == predict_taken(dut.im_rdata_q));
+            CHECK(dut.pd_next_pc == predict_next(dut.fd_pc_q, dut.im_rdata_q));
+        }
+
+        // ---- the enrollment ledger -----------------------------------------
+        if (dut.fd_valid_q && !doomed() && !dut.busy_q) {
+            taken_.push_back({dut.fd_warp_q, dut.fd_pc_q});
+        }
+
+        const bool was_hold = hold();
+        const bool fetched = dut.im_ren != 0;
+        const uint32_t addr = dut.im_raddr;
+        REQUIRE(addr < static_cast<uint32_t>(kWords));
+
+        const uint32_t prev_valid = dut.fd_valid_q;
+        const uint32_t prev_warp = dut.fd_warp_q;
+        const uint32_t prev_pc = dut.fd_pc_q;
+
+        // The PC model's snapshot: what §4.2 says each warp's PC is DURING
+        // this cycle, before this cycle's own updates.
+        uint32_t snap_pc[kNumWarps];
+        bool snap_live[kNumWarps];
+        for (int w = 0; w < kNumWarps; w++) {
+            snap_pc[w] = spec_pc_[w];
+            snap_live[w] = spec_live_[w];
+        }
+        const bool rdr_valid = dut.rdr_valid != 0;
+        const uint32_t rdr_warp = dut.rdr_warp;
+        const uint32_t rdr_target = dut.rdr_target;
+        const bool lch_valid = dut.lch_valid != 0;
+        const uint32_t lch_warps = dut.lch_warps;
+        const uint32_t lch_pc = dut.lch_pc;
+        const uint32_t word = imem[addr];
+
+        fetch_tb::tick(dut);
+        if (fetched) dut.im_rdata_q = imem[addr];
+        dut.eval();
+
+        // ---- one registered edge, and nothing lost on a held cycle ---------
+        if (was_hold) {
+            CHECK(dut.fd_valid_q == prev_valid);
+            CHECK(dut.fd_warp_q == prev_warp);
+            CHECK(dut.fd_pc_q == prev_pc);
+        } else {
+            CHECK((dut.fd_valid_q != 0) == fetched);
+            if (fetched) {
+                CHECK(word_index(dut.fd_pc_q) == addr);
+                // §4.2's PC rule, checked at the spec's own rank.
+                const uint32_t w = dut.fd_warp_q;
+                CHECK(w < static_cast<uint32_t>(kNumWarps));
+                CHECK(snap_live[w]);
+                CHECK(dut.fd_pc_q == snap_pc[w]);
+            }
+        }
+
+        // ---- advance the PC model: fetch, then redirect, then launch -------
+        if (fetched && !was_hold && dut.fd_valid_q) {
+            const uint32_t w = dut.fd_warp_q;
+            spec_pc_[w] = predict_next(dut.fd_pc_q, word);
+        }
+        if (rdr_valid) {
+            spec_pc_[rdr_warp] = rdr_target;
+        }
+        if (lch_valid) {
+            for (int w = 0; w < kNumWarps; w++) {
+                if ((lch_warps >> w) & 1u) {
+                    spec_pc_[w] = lch_pc;
+                    spec_live_[w] = true;
+                }
+            }
+        }
+        cycle_++;
+    }
+
+    void steps(int n) {
+        for (int i = 0; i < n; i++) step();
+    }
+
+    void launch(uint32_t warp_mask, uint32_t start_pc) {
+        fetch_tb::pulse_launch(dut, [this] { step(); }, warp_mask, start_pc);
+    }
+
+    // Run until the fetch register presents a word for `warp`, or give up.
+    bool run_until_warp(uint32_t warp, int limit = 64) {
+        for (int i = 0; i < limit; i++) {
+            if (dut.fd_valid_q && dut.fd_warp_q == warp) return true;
+            step();
+        }
+        return dut.fd_valid_q && dut.fd_warp_q == warp;
+    }
+
+    const std::vector<std::pair<uint32_t, uint32_t>>& taken() const { return taken_; }
+
+    // The enrolled PCs for one warp, in order.
+    std::vector<uint32_t> walk(uint32_t warp) const {
+        std::vector<uint32_t> out;
+        for (const auto& e : taken_) {
+            if (e.first == warp) out.push_back(e.second);
+        }
+        return out;
+    }
+
+    // A straight-line warp's enrolled PCs must be exactly `start`, `start+4`,
+    // ... — contiguous (nothing lost), in order, and with no repeat (nothing
+    // enrolled twice).
+    void check_straight_walk(uint32_t warp, uint32_t start) const {
+        const std::vector<uint32_t> got = walk(warp);
+        for (size_t i = 0; i < got.size(); i++) {
+            INFO("warp " << warp << " enrollment " << i);
+            CHECK(got[i] == start + 4u * static_cast<uint32_t>(i));
+        }
+    }
+
+    int count_enrolled(uint32_t warp, uint32_t pc) const {
+        int n = 0;
+        for (const auto& e : taken_) {
+            if (e.first == warp && e.second == pc) n++;
+        }
+        return n;
+    }
+
+private:
+    uint32_t spec_pc_[kNumWarps]{};
+    bool spec_live_[kNumWarps]{};
+    std::vector<std::pair<uint32_t, uint32_t>> taken_;
+    uint64_t cycle_ = 0;
+};
+
+// Fill a window of the image with distinguishable straight-line words.
+void fill_straight(Fu& m, uint32_t base, int words) {
+    for (int i = 0; i < words; i++) {
+        m.write_word(base + 4u * static_cast<uint32_t>(i), addi(1, static_cast<uint32_t>(i) + 1));
+    }
+}
+
+}  // namespace
+
+// ===========================================================================
+// CLAIM 1 — a fetch decision in cycle N presents on the fetch->decode register
+// in N+1: exactly ONE registered edge, and no input reaches the register
+// combinationally.
+// ===========================================================================
+
+TEST_CASE("FetchUnitL1: the fetch register is exactly one registered edge behind the decision",
+          "[rtl][fetch_unit][l1]") {
+    // §4.2's fetch->decode boundary is REGISTERED forward, and the register is
+    // the instruction memory's own read register (§4.1's single read port,
+    // `prim_ram_sdp` at OUTPUT_REG = 0). The face is therefore checked BEFORE
+    // the edge that consumes the same cycle's inputs: whatever stands there is
+    // the PREVIOUS decision, never this one.
+    Fu m;
+    fill_straight(m, 0x200, 8);
+    m.launch(0xFFu, 0x200);
+
+    for (int i = 0; i < 12; i++) {
+        INFO("decision " << i);
+        const uint32_t addr = m.dut.im_raddr;
+        const bool ren = m.dut.im_ren != 0;
+        const uint32_t before_valid = m.dut.fd_valid_q;
+        const uint32_t before_pc = m.dut.fd_pc_q;
+        // The decision is on the wires; the register still shows the previous
+        // one. A second eval of the same cycle cannot move it either.
+        m.dut.eval();
+        CHECK(m.dut.fd_valid_q == before_valid);
+        CHECK(m.dut.fd_pc_q == before_pc);
+        m.step();
+        // Exactly one edge later the decision is on the register.
+        CHECK((m.dut.fd_valid_q != 0) == ren);
+        if (ren) CHECK(word_index(m.dut.fd_pc_q) == addr);
+    }
+}
+
+TEST_CASE("FetchUnitL1: no input reaches the fetch register combinationally",
+          "[rtl][fetch_unit][l1]") {
+    // The fetch register's Q does not change between clock edges — including
+    // in the cycle a redirect dooms the word it holds. §4.2 point 3's "the
+    // in-flight fetch register is invalidated" is applied by every CONSUMER
+    // masking its read; a producer that cleared the register mid-cycle would
+    // be describing a latch, and would make the sideband unusable by anything
+    // that samples it late in the cycle.
+    Fu m;
+    fill_straight(m, 0x300, 8);
+    m.launch(0x0Fu, 0x300);
+    m.step();
+    REQUIRE(m.dut.fd_valid_q == 1);
+
+    const uint32_t v = m.dut.fd_valid_q;
+    const uint32_t w = m.dut.fd_warp_q;
+    const uint32_t p = m.dut.fd_pc_q;
+
+    struct Poke {
+        const char* what;
+        void (*apply)(Vfetch_unit&, uint32_t fd_warp);
+    };
+    const Poke pokes[] = {
+        {"busy_q", [](Vfetch_unit& d, uint32_t) { d.busy_q = 1; }},
+        {"pend_warp_q", [](Vfetch_unit& d, uint32_t fw) { d.pend_warp_q = fw; }},
+        {"occ_q all full", [](Vfetch_unit& d, uint32_t) {
+             uint32_t all = 0;
+             for (int i = 0; i < kNumWarps; i++) all |= occ_of(i, kDepth);
+             d.occ_q = all;
+         }},
+        {"redirect on the register's own warp", [](Vfetch_unit& d, uint32_t fw) {
+             d.rdr_valid = 1;
+             d.rdr_warp = fw;
+             d.rdr_target = 0x7000;
+         }},
+        {"redirect on another warp", [](Vfetch_unit& d, uint32_t fw) {
+             d.rdr_valid = 1;
+             d.rdr_warp = (fw + 1) % kNumWarps;
+             d.rdr_target = 0x7100;
+         }},
+        {"deact of the register's own warp", [](Vfetch_unit& d, uint32_t fw) {
+             d.deact_valid_q = 1;
+             d.deact_warp_q = fw;
+         }},
+        {"launch naming the register's own warp", [](Vfetch_unit& d, uint32_t fw) {
+             d.lch_valid = 1;
+             d.lch_warps = 1u << fw;
+             d.lch_pc = 0x7200;
+         }},
+        {"im_rdata_q", [](Vfetch_unit& d, uint32_t) { d.im_rdata_q = jal(-0x40); }},
+    };
+
+    for (const Poke& poke : pokes) {
+        INFO(poke.what);
+        const uint32_t saved_rdata = m.dut.im_rdata_q;
+        poke.apply(m.dut, w);
+        m.dut.eval();
+        CHECK(m.dut.fd_valid_q == v);
+        CHECK(m.dut.fd_warp_q == w);
+        CHECK(m.dut.fd_pc_q == p);
+        m.idle();
+        m.dut.im_rdata_q = saved_rdata;
+        m.dut.eval();
+    }
+    // And the register is still intact after every poke was withdrawn.
+    CHECK(m.dut.fd_valid_q == v);
+    CHECK(m.dut.fd_warp_q == w);
+    CHECK(m.dut.fd_pc_q == p);
+}
+
+// ===========================================================================
+// CLAIM 2 — `busy_q` is REGISTERED and consumed the FOLLOWING cycle; the hold
+// retains the sideband AND the word, and nothing is lost or enrolled twice.
+// ===========================================================================
+
+TEST_CASE("FetchUnitL1: a hold of any length loses nothing and enrolls nothing twice",
+          "[rtl][fetch_unit][l1]") {
+    // §4.2's decode backpressure: "no new instruction is fetched and no warp
+    // PC is updated until the decode stage commits the pending instruction.
+    // This prevents instruction loss from unconsumed fetch outputs being
+    // overwritten." The ledger is what turns that sentence into a check — the
+    // held warp's enrolled PCs must still be its program's own contiguous
+    // walk, whatever the hold did.
+    for (int len = 1; len <= 6; len++) {
+        INFO("hold length " << len);
+        Fu m;
+        fill_straight(m, 0x400, 16);
+        m.launch(0x03u, 0x400);  // warps 0 and 1 only
+        m.step();
+        REQUIRE(m.dut.fd_valid_q == 1);
+        const uint32_t held_warp = m.dut.fd_warp_q;
+        const uint32_t held_pc = m.dut.fd_pc_q;
+
+        m.dut.busy_q = 1;
+        m.dut.pend_warp_q = held_warp;
+        for (int i = 0; i < len; i++) {
+            INFO("held cycle " << i);
+            m.dut.eval();
+            CHECK(m.dut.skip_backpressure == 1);
+            CHECK(m.dut.im_ren == 0);
+            CHECK(m.dut.fd_valid_q == 1);
+            CHECK(m.dut.fd_warp_q == held_warp);
+            CHECK(m.dut.fd_pc_q == held_pc);
+            // The WORD is retained too: the read register saw no accepted
+            // read, so the prediction off it is unchanged.
+            CHECK(m.dut.pd_next_pc == held_pc + 4u);
+            m.step();
+        }
+        // The word was not enrolled while it was held.
+        CHECK(m.count_enrolled(held_warp, held_pc) == 0);
+
+        m.dut.busy_q = 0;
+        m.dut.pend_warp_q = 0;
+        m.dut.eval();
+        // Released: the word is enrolled exactly once, on this cycle.
+        m.step();
+        CHECK(m.count_enrolled(held_warp, held_pc) == 1);
+
+        m.steps(40);
+        m.check_straight_walk(0, 0x400);
+        m.check_straight_walk(1, 0x400);
+        CHECK(m.count_enrolled(held_warp, held_pc) == 1);
+    }
+}
+
+TEST_CASE("FetchUnitL1: a one-cycle busy_q holds exactly the cycle it stands on",
+          "[rtl][fetch_unit][l1]") {
+    // `busy_q` is decode's REGISTERED pending-slot valid, read by the fetch
+    // stage in the cycle it stands. The cycle after it drops, fetching resumes
+    // — there is no second cycle of penalty and no cycle of anticipation.
+    Fu m;
+    fill_straight(m, 0x500, 16);
+    m.launch(0x03u, 0x500);
+    m.step();
+    REQUIRE(m.dut.fd_valid_q == 1);
+
+    // Not busy: this cycle fetches.
+    CHECK(m.dut.im_ren == 1);
+    m.dut.busy_q = 1;
+    m.dut.pend_warp_q = m.dut.fd_warp_q;
+    m.dut.eval();
+    // The very cycle it stands, the fetch is suppressed.
+    CHECK(m.dut.im_ren == 0);
+    CHECK(m.dut.skip_backpressure == 1);
+    m.step();
+    m.dut.busy_q = 0;
+    m.dut.pend_warp_q = 0;
+    m.dut.eval();
+    // The very cycle it drops, the fetch resumes.
+    CHECK(m.dut.im_ren == 1);
+    CHECK(m.dut.skip_backpressure == 0);
+}
+
+TEST_CASE("FetchUnitL1: an empty or doomed fetch register refills through backpressure",
+          "[rtl][fetch_unit][l1]") {
+    // The hold's guard, exercised as a STANDING condition rather than a single
+    // transition: `busy_q` is asserted for the whole arm, and the fetch stage
+    // must keep refilling on every cycle the register is empty. A guard that
+    // read only `busy_q` would cost a fetch slot on every bubble that
+    // coincides with a decode stall.
+    Fu m;
+    fill_straight(m, 0x600, 16);
+    m.dut.busy_q = 1;
+    m.dut.pend_warp_q = 4;  // a warp with room to spare
+    m.launch(0x10u | 0x80u, 0x600);  // warps 4 and 7
+
+    // The register is empty: `busy_q` does not stall.
+    CHECK(m.dut.skip_backpressure == 0);
+    CHECK(m.dut.im_ren == 1);
+    m.step();
+    REQUIRE(m.dut.fd_valid_q == 1);
+    // Now it holds a live word and the SAME `busy_q` does stall.
+    CHECK(m.dut.skip_backpressure == 1);
+    CHECK(m.dut.im_ren == 0);
+
+    // A redirect on the standing warp dooms it, and the stall lifts in the
+    // same cycle: there is no longer a word to protect.
+    const uint32_t doomed_warp = m.dut.fd_warp_q;
+    const uint32_t doomed_pc = m.dut.fd_pc_q;
+    m.dut.rdr_valid = 1;
+    m.dut.rdr_warp = doomed_warp;
+    m.dut.rdr_target = 0x900;
+    m.dut.eval();
+    CHECK(m.dut.skip_backpressure == 0);
+    CHECK(m.dut.im_ren == 1);
+    m.step();
+    m.dut.rdr_valid = 0;
+    m.dut.eval();
+    // The doomed word was discarded, not enrolled.
+    CHECK(m.count_enrolled(doomed_warp, doomed_pc) == 0);
+    // And the register is empty again next cycle only if nothing was fetched;
+    // here something was, so `busy_q` holds it once more.
+    CHECK(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.skip_backpressure == 1);
+}
+
+// ===========================================================================
+// CLAIM 3 — the redirect is SAME-CYCLE on the PC write, the eligibility scan
+// mask, `rdz_clear`, and the doomed-word treatment (§4.2 point 3).
+// ===========================================================================
+
+TEST_CASE("FetchUnitL1: a redirect coincident with backpressure lifts the hold and masks the warp",
+          "[rtl][fetch_unit][l1]") {
+    // All four parts in one cycle, with decode's pending slot ALSO naming the
+    // redirected warp — the densest state §4.2 point 3 has to survive.
+    Fu m;
+    fill_straight(m, 0x700, 16);
+    m.write_word(0xA00, addi(9, 9));
+    m.write_word(0xA04, addi(9, 10));
+    m.launch(0x22u, 0x700);  // warps 1 and 5
+    m.step();
+    REQUIRE(m.dut.fd_valid_q == 1);
+    const uint32_t fw = m.dut.fd_warp_q;
+    const uint32_t fp = m.dut.fd_pc_q;
+    const uint32_t other = (fw == 1) ? 5 : 1;
+
+    m.dut.busy_q = 1;
+    m.dut.pend_warp_q = fw;
+    m.dut.eval();
+    REQUIRE(m.dut.im_ren == 0);
+
+    m.dut.rdr_valid = 1;
+    m.dut.rdr_warp = fw;
+    m.dut.rdr_target = 0xA00;
+    m.dut.eval();
+    // (a) the shadow clear goes back one-hot, (b) the hold lifts because the
+    // word is doomed, (c) the redirected warp is masked out of this cycle's
+    // scan so the other warp wins, (d) the fetched address is the other
+    // warp's PC and not the redirect target.
+    CHECK(static_cast<uint32_t>(m.dut.rdz_clear) == (1u << fw));
+    CHECK(m.dut.skip_backpressure == 0);
+    CHECK(m.dut.im_ren == 1);
+    CHECK(m.dut.im_raddr == word_index(0x700));
+    m.step();
+    m.dut.rdr_valid = 0;
+    m.dut.busy_q = 0;
+    m.dut.pend_warp_q = 0;
+    m.dut.eval();
+    CHECK(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.fd_warp_q == other);
+    CHECK(static_cast<uint32_t>(m.dut.rdz_clear) == 0u);
+    CHECK(m.count_enrolled(fw, fp) == 0);
+
+    // (e) the PC write beat the doomed word's own update: the warp resumes at
+    // the resolved target, not at its predicted next PC.
+    REQUIRE(m.run_until_warp(fw));
+    CHECK(m.dut.fd_pc_q == 0xA00u);
+}
+
+TEST_CASE("FetchUnitL1: a redirect on another warp does not lift a standing hold",
+          "[rtl][fetch_unit][l1]") {
+    // The negative half of the doomed-word rule, and the one a mask written
+    // over `rdr_valid` alone would fail: only the word belonging to the
+    // REDIRECTED warp is doomed. Everything else is still an unconsumed word
+    // that §4.2's backpressure exists to protect.
+    Fu m;
+    fill_straight(m, 0x800, 16);
+    m.launch(0x22u, 0x800);  // warps 1 and 5
+    m.step();
+    REQUIRE(m.dut.fd_valid_q == 1);
+    const uint32_t fw = m.dut.fd_warp_q;
+    const uint32_t fp = m.dut.fd_pc_q;
+    const uint32_t other = (fw == 1) ? 5 : 1;
+
+    m.dut.busy_q = 1;
+    m.dut.pend_warp_q = fw;
+    m.dut.rdr_valid = 1;
+    m.dut.rdr_warp = other;
+    m.dut.rdr_target = 0xB00;
+    m.dut.eval();
+    CHECK(m.dut.skip_backpressure == 1);
+    CHECK(m.dut.im_ren == 0);
+    CHECK(static_cast<uint32_t>(m.dut.rdz_clear) == (1u << other));
+    m.step();
+    m.dut.rdr_valid = 0;
+    m.dut.busy_q = 0;
+    m.dut.pend_warp_q = 0;
+    m.dut.eval();
+    // The protected word survived the other warp's redirect and is enrolled.
+    CHECK(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.fd_warp_q == fw);
+    CHECK(m.dut.fd_pc_q == fp);
+    m.step();
+    CHECK(m.count_enrolled(fw, fp) == 1);
+    // The redirected warp resumes at its target.
+    REQUIRE(m.run_until_warp(other));
+    CHECK(m.dut.fd_pc_q == 0xB00u);
+}
+
+TEST_CASE("FetchUnitL1: a redirect on the warp being selected this cycle skips it",
+          "[rtl][fetch_unit][l1]") {
+    // §4.2 point 4: "fetching for that warp resumes at the new PC on the NEXT
+    // round-robin slot". The buffer was just flushed and the PC reset, so the
+    // earliest correct-path fetch is next cycle — the redirected warp must
+    // lose a scan it would otherwise have won.
+    Fu m;
+    fill_straight(m, 0x900, 16);
+    m.write_word(0xC00, addi(4, 4));
+    m.launch(0xFFu, 0x900);
+    // The pointer stands at 1, so warp 1 is the scan's first candidate.
+    CHECK(m.dut.im_raddr == word_index(0x900));
+    m.dut.rdr_valid = 1;
+    m.dut.rdr_warp = 1;
+    m.dut.rdr_target = 0xC00;
+    m.dut.eval();
+    CHECK(m.dut.im_ren == 1);
+    m.step();
+    m.dut.rdr_valid = 0;
+    m.dut.eval();
+    // Warp 2, not warp 1: the winner is the next warp in scan order.
+    CHECK(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.fd_warp_q == 2);
+
+    // And warp 1 resumes at the target when its slot comes round.
+    REQUIRE(m.run_until_warp(1));
+    CHECK(m.dut.fd_pc_q == 0xC00u);
+}
+
+TEST_CASE("FetchUnitL1: a redirect on the only resident warp fetches nothing that cycle",
+          "[rtl][fetch_unit][l1]") {
+    // The same rule with no other warp to absorb the slot: the cycle must
+    // produce no fetch at all rather than fetching the redirect target early.
+    Fu m;
+    fill_straight(m, 0xD00, 8);
+    m.write_word(0xE00, addi(7, 7));
+    m.launch(1u << 3, 0xD00);
+    m.step();
+    REQUIRE(m.dut.fd_valid_q == 1);
+
+    m.dut.rdr_valid = 1;
+    m.dut.rdr_warp = 3;
+    m.dut.rdr_target = 0xE00;
+    m.dut.eval();
+    CHECK(m.dut.im_ren == 0);
+    CHECK(m.dut.skip_all_full == 1);
+    CHECK(m.dut.skip_backpressure == 0);
+    m.step();
+    m.dut.rdr_valid = 0;
+    m.dut.eval();
+    CHECK(m.dut.fd_valid_q == 0);
+    // The next cycle fetches the resolved target — one cycle of shadow, not
+    // two.
+    CHECK(m.dut.im_ren == 1);
+    CHECK(m.dut.im_raddr == word_index(0xE00));
+}
+
+TEST_CASE("FetchUnitL1: a redirect coincident with the same warp's retirement",
+          "[rtl][fetch_unit][l1]") {
+    // Two independent backward transients naming one warp in one cycle: §4.2
+    // point 3's redirect and §6.5's retirement pulse. Both are same-cycle
+    // masks on the scan and they must compose — the warp is skipped, the
+    // shadow clear still goes back (the scheduler's shadow bit is not the
+    // residency bit and must not be left set), and the residency bit clears at
+    // the edge.
+    Fu m;
+    fill_straight(m, 0xF00, 16);
+    m.launch(0x14u, 0xF00);  // warps 2 and 4
+    m.step();
+    REQUIRE(m.dut.fd_valid_q == 1);
+    const uint32_t fw = m.dut.fd_warp_q;
+    const uint32_t other = (fw == 2) ? 4 : 2;
+
+    m.dut.rdr_valid = 1;
+    m.dut.rdr_warp = fw;
+    m.dut.rdr_target = 0x1100;
+    m.dut.deact_valid_q = 1;
+    m.dut.deact_warp_q = fw;
+    m.dut.eval();
+    CHECK(static_cast<uint32_t>(m.dut.rdz_clear) == (1u << fw));
+    CHECK(m.dut.im_ren == 1);
+    m.step();
+    m.dut.rdr_valid = 0;
+    m.dut.deact_valid_q = 0;
+    m.dut.eval();
+    CHECK(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.fd_warp_q == other);
+    CHECK(static_cast<uint32_t>(m.dut.active_q) == (1u << other));
+    // The retired warp is never fetched again.
+    m.steps(24);
+    for (const auto& e : m.taken()) CHECK(e.first == other);
+}
+
+TEST_CASE("FetchUnitL1: back-to-back redirects on different warps each apply in their own cycle",
+          "[rtl][fetch_unit][l1]") {
+    Fu m;
+    fill_straight(m, 0x1200, 16);
+    m.write_word(0x1400, addi(1, 1));
+    m.write_word(0x1500, addi(2, 2));
+    m.launch(0xFFu, 0x1200);
+
+    m.dut.rdr_valid = 1;
+    m.dut.rdr_warp = 6;
+    m.dut.rdr_target = 0x1400;
+    m.dut.eval();
+    CHECK(static_cast<uint32_t>(m.dut.rdz_clear) == (1u << 6));
+    m.step();
+    m.dut.rdr_warp = 7;
+    m.dut.rdr_target = 0x1500;
+    m.dut.eval();
+    CHECK(static_cast<uint32_t>(m.dut.rdz_clear) == (1u << 7));
+    m.step();
+    m.dut.rdr_valid = 0;
+    m.dut.eval();
+    CHECK(static_cast<uint32_t>(m.dut.rdz_clear) == 0u);
+
+    REQUIRE(m.run_until_warp(6));
+    CHECK(m.dut.fd_pc_q == 0x1400u);
+    REQUIRE(m.run_until_warp(7));
+    CHECK(m.dut.fd_pc_q == 0x1500u);
+}
+
+// ===========================================================================
+// CLAIM 4 — `rr_q` advances UNCONDITIONALLY: successful fetch, all-ineligible
+// skip and backpressure hold alike.
+// ===========================================================================
+
+TEST_CASE("FetchUnitL1: the round-robin pointer advances one warp per skip cycle",
+          "[rtl][fetch_unit][l1]") {
+    // §4.2: "the round-robin pointer always advances to (original position +
+    // 1) % num_warps regardless of which warp (if any) was fetched." The
+    // pointer is not a pin, so the discrimination is two-sided over its whole
+    // range: for EVERY skip length 0..NUM_WARPS-1, the warp the next scan
+    // takes must be the distinct warp that many positions on. A frozen or
+    // conditionally-advanced pointer collapses those eight answers together.
+    for (int len = 0; len < kNumWarps; len++) {
+        INFO("skip length " << len);
+        Fu m;
+        fill_straight(m, 0x1600, 4);
+        m.launch(0xFFu, 0x1600);  // pointer is 1 after the launch cycle
+        uint32_t all_full = 0;
+        for (int i = 0; i < kNumWarps; i++) all_full |= occ_of(i, kDepth);
+        m.dut.occ_q = all_full;
+        m.dut.eval();
+        for (int i = 0; i < len; i++) {
+            CHECK(m.dut.skip_all_full == 1);
+            CHECK(m.dut.im_ren == 0);
+            m.step();
+        }
+        m.dut.occ_q = 0;
+        m.dut.eval();
+        CHECK(m.dut.im_ren == 1);
+        m.step();
+        CHECK(m.dut.fd_valid_q == 1);
+        CHECK(m.dut.fd_warp_q == static_cast<uint32_t>((1 + len) % kNumWarps));
+    }
+}
+
+TEST_CASE("FetchUnitL1: the round-robin pointer advances one warp per held cycle",
+          "[rtl][fetch_unit][l1]") {
+    // The same two-sided discrimination through §4.2's decode stall: "during a
+    // decode stall, the fetch round-robin pointer still advances per the
+    // standard rule."
+    for (int len = 0; len < kNumWarps; len++) {
+        INFO("hold length " << len);
+        Fu m;
+        fill_straight(m, 0x1700, 8);
+        m.launch(0xFFu, 0x1700);
+        m.step();  // pointer 1 fetched warp 1; pointer is now 2
+        REQUIRE(m.dut.fd_valid_q == 1);
+        REQUIRE(m.dut.fd_warp_q == 1);
+
+        m.dut.busy_q = 1;
+        m.dut.pend_warp_q = 1;
+        m.dut.eval();
+        for (int i = 0; i < len; i++) {
+            CHECK(m.dut.skip_backpressure == 1);
+            m.step();
+        }
+        m.dut.busy_q = 0;
+        m.dut.pend_warp_q = 0;
+        m.dut.eval();
+        CHECK(m.dut.im_ren == 1);
+        m.step();
+        CHECK(m.dut.fd_valid_q == 1);
+        CHECK(m.dut.fd_warp_q == static_cast<uint32_t>((2 + len) % kNumWarps));
+    }
+}
+
+TEST_CASE("FetchUnitL1: the round-robin pointer advances while no warp is resident",
+          "[rtl][fetch_unit][l1]") {
+    // §6.6 leaves every warp inactive, so the scan finds nothing and the
+    // pointer's advance is the only state moving. It still must move: a
+    // pointer that only advanced on a decision would give every kernel the
+    // same first warp regardless of how long the host took to launch.
+    for (int len = 0; len < kNumWarps; len++) {
+        INFO("idle cycles before launch " << len);
+        Fu m;
+        fill_straight(m, 0x1800, 4);
+        for (int i = 0; i < len; i++) {
+            CHECK(m.dut.all_inactive == 1);
+            CHECK(m.dut.im_ren == 0);
+            m.step();
+        }
+        m.launch(0xFFu, 0x1800);
+        m.step();
+        CHECK(m.dut.fd_valid_q == 1);
+        CHECK(m.dut.fd_warp_q == static_cast<uint32_t>((1 + len) % kNumWarps));
+    }
+}
+
+TEST_CASE("FetchUnitL1: the round-robin pointer advances through a redirect-only cycle",
+          "[rtl][fetch_unit][l1]") {
+    // A cycle whose only event is a redirect that masks the sole candidate:
+    // no fetch, no hold, and the pointer must still move.
+    Fu m;
+    fill_straight(m, 0x1900, 8);
+    m.launch(0xFFu, 0x1900);
+    m.dut.rdr_valid = 1;
+    m.dut.rdr_warp = 1;
+    m.dut.rdr_target = 0x1900;
+    m.dut.eval();
+    m.step();
+    m.dut.rdr_valid = 0;
+    m.dut.eval();
+    // The pointer moved past warp 1 even though warp 1 was skipped, so warp 2
+    // wins now and warp 1 does not get a second chance until the wrap.
+    CHECK(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.fd_warp_q == 2);
+}
+
+// ===========================================================================
+// CLAIM 5 — a warp's PC updates on the cycle its WORD ARRIVES, the bypass
+// covers exactly the one stale cycle, and the arrival write is idempotent
+// under a hold.
+// ===========================================================================
+
+TEST_CASE("FetchUnitL1: the PC advances on the arrival cycle even when nothing is fetched",
+          "[rtl][fetch_unit][l1]") {
+    // The word that determines a warp's next PC arrives one cycle after the
+    // address that fetched it, so the PC update is tied to the ARRIVAL, not to
+    // the fetch decision — and therefore not to whether a fetch happens at
+    // all. This arm makes the arrival cycle a cycle with NO fetch, so a PC
+    // write gated on the fetch decision would leave the warp's PC stale.
+    Fu m;
+    fill_straight(m, 0x1A00, 8);
+    m.launch(0x11u, 0x1A00);  // warps 0 and 4
+    m.step();
+    REQUIRE(m.dut.fd_valid_q == 1);
+    const uint32_t w = m.dut.fd_warp_q;
+    REQUIRE(m.dut.fd_pc_q == 0x1A00u);
+
+    // The arrival cycle: block every warp so no fetch occurs, and leave
+    // `busy_q` low so this is a skip and not a hold (a hold would retain the
+    // word and re-run the same write).
+    uint32_t all_full = 0;
+    for (int i = 0; i < kNumWarps; i++) all_full |= occ_of(i, kDepth);
+    m.dut.occ_q = all_full;
+    m.dut.eval();
+    CHECK(m.dut.skip_all_full == 1);
+    CHECK(m.dut.skip_backpressure == 0);
+    CHECK(m.dut.im_ren == 0);
+    m.step();
+    // The register emptied (nothing was fetched), so the next selection of
+    // this warp reads the PC FILE, with no bypass available to cover for it.
+    CHECK(m.dut.fd_valid_q == 0);
+    m.dut.occ_q = 0;
+    m.dut.eval();
+    REQUIRE(m.dut.im_ren == 1);
+    // The next selection of this warp must read the advanced PC.
+    REQUIRE(m.run_until_warp(w));
+    CHECK(m.dut.fd_pc_q == 0x1A04u);
+}
+
+TEST_CASE("FetchUnitL1: the bypass covers exactly the arrival cycle and the register catches up",
+          "[rtl][fetch_unit][l1]") {
+    // Two facts, one arm. During the arrival cycle the warp's PC register is
+    // one cycle stale and the bypass supplies the predicted next PC; from the
+    // cycle AFTER the arrival the register itself carries it, so a bypass that
+    // spanned two cycles (or a register write a cycle late) shows up as a
+    // double advance or a stall.
+    Fu m;
+    fill_straight(m, 0x1B00, 16);
+    m.launch(0x11u, 0x1B00);  // warps 0 and 4
+    m.step();
+    REQUIRE(m.dut.fd_valid_q == 1);
+    const uint32_t w = m.dut.fd_warp_q;   // warp 4: the scan from pointer 1
+    const uint32_t other = (w == 4) ? 0u : 4u;
+    REQUIRE(w == 4u);
+
+    // The arrival cycle for warp 4 with warp 4 re-selected: the address is the
+    // bypassed next PC, which the register does not yet hold.
+    CHECK(m.dut.im_ren == 1);
+    CHECK(m.dut.im_raddr == word_index(0x1B04));
+    // Block warp 4 instead, so the OTHER warp wins and the bypass is idle.
+    m.dut.occ_q = occ_of(4, kDepth - 1);
+    m.dut.eval();
+    CHECK(m.dut.im_ren == 1);
+    CHECK(m.dut.im_raddr == word_index(0x1B00));  // warp 0's untouched PC
+    m.step();
+    CHECK(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.fd_warp_q == other);
+
+    // One cycle past the arrival: warp 4's own register must have caught up,
+    // and the fetch register now holds the OTHER warp so no bypass can help.
+    m.dut.occ_q = 0;
+    m.dut.eval();
+    REQUIRE(m.run_until_warp(w));
+    CHECK(m.dut.fd_pc_q == 0x1B04u);
+    // Exactly one advance, not two: the arrival wrote once.
+    CHECK(m.count_enrolled(w, 0x1B00u) == 1);
+    CHECK(m.count_enrolled(w, 0x1B08u) == 0);
+}
+
+TEST_CASE("FetchUnitL1: the arrival PC write is idempotent under a hold of any length",
+          "[rtl][fetch_unit][l1]") {
+    // A held cycle retains both the word and the PC sideband, so recomputing
+    // the arriving word's next PC every held cycle gives the identical value
+    // and the PC file's write repeats harmlessly. A write that accumulated
+    // would advance the warp by 4 per held cycle.
+    for (int len = 1; len <= 5; len++) {
+        INFO("hold length " << len);
+        Fu m;
+        fill_straight(m, 0x1C00, 16);
+        m.launch(0x11u, 0x1C00);  // warps 0 and 4
+        m.step();
+        REQUIRE(m.dut.fd_valid_q == 1);
+        const uint32_t w = m.dut.fd_warp_q;
+
+        m.dut.busy_q = 1;
+        m.dut.pend_warp_q = w;
+        m.dut.eval();
+        for (int i = 0; i < len; i++) m.step();
+        m.dut.busy_q = 0;
+        m.dut.pend_warp_q = 0;
+        m.dut.eval();
+        m.step();
+
+        REQUIRE(m.run_until_warp(w));
+        CHECK(m.dut.fd_pc_q == 0x1C04u);
+    }
+}
+
+TEST_CASE("FetchUnitL1: a warp re-selected every cycle walks its program through the bypass",
+          "[rtl][fetch_unit][l1]") {
+    // A single resident warp is re-selected on every cycle, so every address
+    // after the first comes from a PC the register does not hold yet. Taken
+    // and not-taken control flow both have to survive it, because both are the
+    // arriving word's own prediction feeding the very next address.
+    Fu m;
+    fill_straight(m, 0x1D00, 16);
+    m.write_word(0x1D08, jal(0x100));      // 0x1D08 -> 0x1E08
+    m.write_word(0x1E08, branch(0, 0x40)); // forward: not taken -> 0x1E0C
+    m.write_word(0x1E0C, branch(1, -0x8)); // backward: taken -> 0x1E04
+    m.write_word(0x1E04, addi(5, 5));
+    m.launch(1u << 2, 0x1D00);
+
+    const uint32_t expect[] = {0x1D00, 0x1D04, 0x1D08, 0x1E08, 0x1E0C, 0x1E04, 0x1E08};
+    for (uint32_t pc : expect) {
+        INFO("expected pc " << pc);
+        CHECK(m.dut.im_ren == 1);
+        CHECK(m.dut.im_raddr == word_index(pc));
+        m.step();
+        CHECK(m.dut.fd_valid_q == 1);
+        CHECK(m.dut.fd_warp_q == 2);
+        CHECK(m.dut.fd_pc_q == pc);
+    }
+}
+
+// ===========================================================================
+// CLAIM 6 — the eligibility gate at its exact boundary in every REACHABLE
+// in-flight case, and the unreachability of the in-flight-two case.
+// ===========================================================================
+
+TEST_CASE("FetchUnitL1: the eligibility boundary with nothing in flight",
+          "[rtl][fetch_unit][l1]") {
+    // §4.2's gate is `buf.size() + inflight_to_W + 1 > capacity`. With nothing
+    // in flight the warp is ineligible exactly at a full buffer, and eligible
+    // at every size below it — checked at every size, not only at the edge, so
+    // an off-by-one in either direction is visible.
+    Fu m;
+    m.launch(1u << 1, 0x2000);
+    for (int size = 0; size <= kDepth; size++) {
+        INFO("size " << size);
+        m.dut.occ_q = occ_of(1, size);
+        m.dut.eval();
+        CHECK((m.dut.im_ren != 0) == (size + 1 <= kDepth));
+    }
+    // The gate is warp-addressed: no other warp's occupancy is consulted.
+    uint32_t others = 0;
+    for (int i = 0; i < kNumWarps; i++) {
+        if (i != 1) others |= occ_of(i, kDepth);
+    }
+    m.dut.occ_q = others;
+    m.dut.eval();
+    CHECK(m.dut.im_ren == 1);
+}
+
+TEST_CASE("FetchUnitL1: the eligibility boundary with decode's pending entry in flight",
+          "[rtl][fetch_unit][l1]") {
+    // The `decode_pending == W` term of §4.2's `inflight_to_W`, reached with
+    // the fetch register EMPTY so `busy_q` does not become a hold. One slot is
+    // spoken for, so the boundary moves down by exactly one.
+    Fu m;
+    m.launch(1u << 1, 0x2100);
+    m.dut.busy_q = 1;
+    m.dut.pend_warp_q = 1;
+    for (int size = 0; size <= kDepth; size++) {
+        INFO("size " << size);
+        m.dut.occ_q = occ_of(1, size);
+        m.dut.eval();
+        CHECK(m.dut.fd_valid_q == 0);  // the register is empty: no hold
+        CHECK((m.dut.im_ren != 0) == (size + 2 <= kDepth));
+    }
+    // Decode's pending entry for ANOTHER warp does not move this warp's
+    // boundary — the term is a warp compare, not a global stall.
+    m.dut.pend_warp_q = 6;
+    for (int size = 0; size <= kDepth; size++) {
+        INFO("pending elsewhere, size " << size);
+        m.dut.occ_q = occ_of(1, size);
+        m.dut.eval();
+        CHECK((m.dut.im_ren != 0) == (size + 1 <= kDepth));
+    }
+}
+
+TEST_CASE("FetchUnitL1: the pending-entry boundary is reachable through a doomed register too",
+          "[rtl][fetch_unit][l1]") {
+    // The second route to `inflight_to_W == 1` from decode's side: the fetch
+    // register holds a word, but a redirect dooms it, so it neither holds the
+    // fetch nor claims a buffer slot (§4.2 point 3 — the doomed word "won't
+    // commit to decode"). The pending entry alone then sets the boundary.
+    Fu m;
+    fill_straight(m, 0x2200, 8);
+    m.launch((1u << 1) | (1u << 5), 0x2200);
+    m.step();
+    REQUIRE(m.dut.fd_valid_q == 1);
+    const uint32_t fw = m.dut.fd_warp_q;
+    const uint32_t target = (fw == 1) ? 5u : 1u;
+
+    m.dut.busy_q = 1;
+    m.dut.pend_warp_q = target;
+    m.dut.rdr_valid = 1;
+    m.dut.rdr_warp = fw;      // dooms the standing word
+    m.dut.rdr_target = 0x2300;
+    for (int size = 0; size <= kDepth; size++) {
+        INFO("size " << size);
+        m.dut.occ_q = occ_of(static_cast<int>(target), size);
+        m.dut.eval();
+        CHECK(m.dut.skip_backpressure == 0);  // doomed: not a hold
+        CHECK((m.dut.im_ren != 0) == (size + 2 <= kDepth));
+    }
+}
+
+TEST_CASE("FetchUnitL1: the eligibility boundary with the fetch register in flight",
+          "[rtl][fetch_unit][l1]") {
+    // The `current_output.warp == W` term. §4.2 spells out why it is required:
+    // "without it, fetch can pick the same warp two cycles in a row, the
+    // second push fails on commit, decode goes pending, and the fetch->decode
+    // handshake backpressures every cycle until the warp drains."
+    Fu m;
+    fill_straight(m, 0x2400, 8);
+    m.launch(1u << 1, 0x2400);
+    m.step();
+    REQUIRE(m.dut.fd_valid_q == 1);
+    REQUIRE(m.dut.fd_warp_q == 1);
+    for (int size = 0; size <= kDepth; size++) {
+        INFO("size " << size);
+        m.dut.occ_q = occ_of(1, size);
+        m.dut.eval();
+        CHECK((m.dut.im_ren != 0) == (size + 2 <= kDepth));
+    }
+    // The register holding ANOTHER warp does not move this warp's boundary.
+    m.dut.occ_q = 0;
+    m.dut.eval();
+    m.launch(1u << 6, 0x2400);
+    REQUIRE(m.run_until_warp(6));
+    for (int size = 0; size <= kDepth; size++) {
+        INFO("register elsewhere, size " << size);
+        m.dut.occ_q = occ_of(1, size) | occ_of(6, kDepth);
+        m.dut.eval();
+        CHECK((m.dut.im_ren != 0) == (size + 1 <= kDepth));
+    }
+}
+
+TEST_CASE("FetchUnitL1: the in-flight-two eligibility case is unreachable",
+          "[rtl][fetch_unit][l1]") {
+    // `inflight_to_W == 2` needs decode's pending entry AND the fetch register
+    // both naming W. A live fetch register with `busy_q` standing IS §4.2's
+    // backpressure hold, and a hold suppresses the fetch outright — so the
+    // two-in-flight arm of the gate can never decide anything. Every
+    // adversarial route to it is tried here; if any of them let a fetch
+    // through while both terms stood, the assertion below would fail and the
+    // case would be REACHABLE.
+    Fu m;
+    fill_straight(m, 0x2500, 8);
+    m.launch(0xFFu, 0x2500);
+    m.step();
+    REQUIRE(m.dut.fd_valid_q == 1);
+    const uint32_t w = m.dut.fd_warp_q;
+
+    m.dut.busy_q = 1;
+    m.dut.pend_warp_q = w;
+
+    // Route 1: plain, at every occupancy the gate could read.
+    for (int size = 0; size <= kDepth; size++) {
+        INFO("plain, size " << size);
+        m.dut.occ_q = occ_of(static_cast<int>(w), size);
+        m.dut.eval();
+        CHECK(m.dut.im_ren == 0);
+        CHECK(m.dut.skip_backpressure == 1);
+    }
+    m.dut.occ_q = 0;
+
+    // Route 2: a redirect on a DIFFERENT warp, which does not doom the word.
+    m.dut.rdr_valid = 1;
+    m.dut.rdr_warp = (w + 3) % kNumWarps;
+    m.dut.rdr_target = 0x2600;
+    m.dut.eval();
+    CHECK(m.dut.im_ren == 0);
+    m.dut.rdr_valid = 0;
+
+    // Route 3: the warp retiring mid-flight (§6.5).
+    m.dut.deact_valid_q = 1;
+    m.dut.deact_warp_q = w;
+    m.dut.eval();
+    CHECK(m.dut.im_ren == 0);
+    m.dut.deact_valid_q = 0;
+
+    // Route 4: a launch naming the warp mid-flight.
+    m.dut.lch_valid = 1;
+    m.dut.lch_warps = 1u << w;
+    m.dut.lch_pc = 0x2700;
+    m.dut.eval();
+    CHECK(m.dut.im_ren == 0);
+    m.dut.lch_valid = 0;
+    m.dut.lch_warps = 0;
+
+    // Route 5: a launch naming every OTHER warp, so the scan has as many
+    // candidates as it can have.
+    m.dut.lch_valid = 1;
+    m.dut.lch_warps = static_cast<uint32_t>(0xFFu) & ~(1u << w);
+    m.dut.lch_pc = 0x2500;
+    m.dut.eval();
+    CHECK(m.dut.im_ren == 0);
+    m.dut.lch_valid = 0;
+    m.dut.lch_warps = 0;
+    m.dut.eval();
+}
+
+// ===========================================================================
+// CLAIM — the static prediction map is §4.2's, legality-qualified.
+// ===========================================================================
+
+TEST_CASE("FetchUnitL1: the static prediction map over the whole control-flow encoding space",
+          "[rtl][fetch_unit][l1]") {
+    // §4.2's four-line policy, checked on every shape that can reach it: all
+    // eight BRANCH funct3 values forward and backward (six legal, two
+    // RESERVED and therefore not branches at all), JAL both directions, JALR
+    // at every funct3, the immediate extremes of both formats, and the
+    // non-control words a fetch stage with no decoder still has to fall
+    // through — 0x0 and 0xFFFFFFFF included, because §4.8.4 point 2 makes an
+    // illegal speculative word ordinary rather than exceptional.
+    struct Arm {
+        uint32_t word;
+        std::string what;
+    };
+    std::vector<Arm> arms;
+    for (uint32_t f3 = 0; f3 < 8; f3++) {
+        arms.push_back({branch(f3, 0x40), "forward branch funct3 " + std::to_string(f3)});
+        arms.push_back({branch(f3, -0x40), "backward branch funct3 " + std::to_string(f3)});
+    }
+    // The reserved encodings again with the raw sign bit set through a
+    // maximal negative immediate — the shape legality qualification exists
+    // for, since it looks exactly like a backward branch.
+    arms.push_back({branch(2, -4096), "reserved funct3 2, most-negative immediate"});
+    arms.push_back({branch(3, -4096), "reserved funct3 3, most-negative immediate"});
+    arms.push_back({branch(0, -4096), "backward branch, most-negative immediate"});
+    arms.push_back({branch(0, 4094), "forward branch, most-positive immediate"});
+    arms.push_back({jal(0x100), "JAL forward"});
+    arms.push_back({jal(-0x100), "JAL backward"});
+    arms.push_back({jal(-1048576), "JAL most-negative immediate"});
+    arms.push_back({jal(1048574), "JAL most-positive immediate"});
+    for (uint32_t f3 = 0; f3 < 8; f3++) {
+        arms.push_back({jalr(f3, 0x20), "JALR funct3 " + std::to_string(f3)});
+    }
+    arms.push_back({0x0000'0000u, "INVALID (an unwritten image word)"});
+    arms.push_back({0xFFFF'FFFFu, "all-ones"});
+    arms.push_back({addi(3, 7), "ADDI"});
+    arms.push_back({lui(4, 0x12345), "LUI"});
+    arms.push_back({ecall(), "ECALL"});
+    arms.push_back({ebreak(), "EBREAK"});
+
+    const uint32_t base = 0x1000;
+    for (const Arm& a : arms) {
+        INFO(a.what);
+        Fu m;
+        m.write_word(base, a.word);
+        m.launch(1u << 0, base);
+        m.step();  // the word arrives in the register
+        REQUIRE(m.dut.fd_valid_q == 1);
+        REQUIRE(m.dut.fd_pc_q == base);
+        CHECK((m.dut.pd_taken != 0) == predict_taken(a.word));
+        CHECK(m.dut.pd_next_pc == predict_next(base, a.word));
+        // The prediction is what the next address acts on, through the bypass.
+        CHECK(m.dut.im_ren == 1);
+        CHECK(m.dut.im_raddr == word_index(predict_next(base, a.word)));
+    }
+}
+
+// ===========================================================================
+// CLAIM — §4.1's word index, and what a PC past the top of the image does.
+// ===========================================================================
+
+TEST_CASE("FetchUnitL1: a PC past the top of the image aliases into it",
+          "[rtl][fetch_unit][l1]") {
+    // §4.1 makes the address a word index into an image of `IMEM_WORDS`
+    // entries, and §4.2/§4.8.4 point 2 make a past-the-end PC ordinary
+    // speculation with no fault role at fetch. Taking only the low index bits
+    // therefore ALIASES a runaway PC back into the image rather than reading
+    // past it. The PC itself is not truncated — only the address is — which is
+    // what keeps the PC the fetch register carries architecturally exact.
+    Fu m;
+    m.write_word(kTopPc, addi(1, 1));
+    m.write_word(0x0, addi(2, 2));
+    m.launch(1u << 0, kTopPc);
+    m.step();
+    REQUIRE(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.fd_pc_q == kTopPc);
+    CHECK(m.dut.pd_next_pc == kTopPc + 4u);
+    // The next address wraps to word 0 while the PC keeps its full value.
+    CHECK(m.dut.im_ren == 1);
+    CHECK(m.dut.im_raddr == 0u);
+    m.step();
+    CHECK(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.fd_pc_q == kTopPc + 4u);
+
+    // A taken JAL far past the end aliases the same way.
+    Fu n;
+    n.write_word(0x2000, jal(0x100));
+    n.launch(1u << 0, 0x2000);
+    n.step();
+    REQUIRE(n.dut.fd_valid_q == 1);
+    // 0x2000 aliases to word 0, so the word fetched is whatever word 0 holds;
+    // the PC the register carries is still the full 0x2000.
+    CHECK(n.dut.fd_pc_q == 0x2000u);
+}
+
+// ===========================================================================
+// CLAIM — residency (§6.2 step 4, §6.5, §6.6) at its corners.
+// ===========================================================================
+
+TEST_CASE("FetchUnitL1: retiring the warp standing in the fetch register keeps its word",
+          "[rtl][fetch_unit][l1]") {
+    // §6.5 excludes an inactive warp from the fetch round-robin — and says
+    // nothing about the word already fetched for it, because §4.2's only
+    // discard is the redirect flush. A retirement is therefore NOT a flush:
+    // the standing word is still enrolled, and the ECALL that retired the warp
+    // is by construction older than it.
+    Fu m;
+    fill_straight(m, 0x2800, 16);
+    m.launch(0x42u, 0x2800);  // warps 1 and 6
+    m.step();
+    REQUIRE(m.dut.fd_valid_q == 1);
+    const uint32_t w = m.dut.fd_warp_q;
+    const uint32_t pc = m.dut.fd_pc_q;
+    const uint32_t other = (w == 1) ? 6u : 1u;
+
+    m.dut.deact_valid_q = 1;
+    m.dut.deact_warp_q = w;
+    m.dut.eval();
+    // The register is untouched by the retirement, and the word is enrolled.
+    CHECK(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.fd_warp_q == w);
+    CHECK(m.dut.fd_pc_q == pc);
+    m.step();
+    m.dut.deact_valid_q = 0;
+    m.dut.eval();
+    CHECK(m.count_enrolled(w, pc) == 1);
+    CHECK(static_cast<uint32_t>(m.dut.active_q) == (1u << other));
+    // But no further fetch for it, ever.
+    m.steps(30);
+    CHECK(m.count_enrolled(w, pc + 4u) == 0);
+    m.check_straight_walk(other, 0x2800);
+}
+
+TEST_CASE("FetchUnitL1: a launch while other warps are mid-flight disturbs neither side",
+          "[rtl][fetch_unit][l1]") {
+    // §6.2 step 4 sets the named warps' PCs and residency bits and nothing
+    // else. A warp launched while another's fetch is in flight must start at
+    // START_PC on its first slot, and the in-flight warp's own PC must still
+    // advance on its word's arrival at the same edge.
+    Fu m;
+    fill_straight(m, 0x2900, 16);
+    fill_straight(m, 0x2B00, 16);
+    m.launch(1u << 2, 0x2900);
+    m.step();
+    REQUIRE(m.dut.fd_valid_q == 1);
+    REQUIRE(m.dut.fd_warp_q == 2);
+    REQUIRE(m.dut.fd_pc_q == 0x2900u);
+
+    // The arrival cycle for warp 2 is also the launch cycle for warp 5.
+    m.launch(1u << 5, 0x2B00);
+    CHECK(static_cast<uint32_t>(m.dut.active_q) == ((1u << 2) | (1u << 5)));
+    REQUIRE(m.run_until_warp(5));
+    CHECK(m.dut.fd_pc_q == 0x2B00u);
+    m.steps(30);
+    m.check_straight_walk(2, 0x2900);
+    m.check_straight_walk(5, 0x2B00);
+}
+
+TEST_CASE("FetchUnitL1: reset leaves nothing resident and nothing in the register",
+          "[rtl][fetch_unit][l1]") {
+    // §6.6: "all warps are marked inactive; PCs, instruction buffers ... are
+    // cleared." Nothing is fetched until a launch pulse, and the fetch
+    // register powers up empty — a front end that powered up running would
+    // execute whatever the image happened to hold.
+    Fu m;
+    CHECK(static_cast<uint32_t>(m.dut.active_q) == 0u);
+    CHECK(m.dut.all_inactive == 1);
+    CHECK(m.dut.fd_valid_q == 0);
+    CHECK(static_cast<uint32_t>(m.dut.rdz_clear) == 0u);
+    for (int i = 0; i < 3 * kNumWarps; i++) {
+        CHECK(m.dut.im_ren == 0);
+        CHECK(m.dut.skip_all_full == 1);
+        m.step();
+    }
+    CHECK(m.taken().empty());
+
+    // A mid-run reset returns to the same state.
+    m.launch(0xFFu, 0x2C00);
+    m.steps(6);
+    REQUIRE(m.dut.fd_valid_q == 1);
+    m.reset();
+    CHECK(static_cast<uint32_t>(m.dut.active_q) == 0u);
+    CHECK(m.dut.all_inactive == 1);
+    CHECK(m.dut.fd_valid_q == 0);
+    CHECK(m.dut.im_ren == 0);
+}
+
+// ===========================================================================
+// The storm: every standing check above, over a long randomized legal drive.
+// ===========================================================================
+
+TEST_CASE("FetchUnitL1: the standing contract holds under a randomized storm",
+          "[rtl][fetch_unit][l1]") {
+    // The directed arms above each pin one claim in a state chosen to make it
+    // visible. This one pins ALL of them at once in states nobody chose: the
+    // per-cycle monitor in `step()` — the skip partition, the hold guard, the
+    // one-registered-edge boundary, the retain-everything hold, the shadow
+    // clear, the prediction map and the independent PC model — runs on every
+    // cycle of a drive that mixes backpressure, redirects, retirements,
+    // launches and random buffer occupancy.
+    //
+    // The image is a mix of every control-flow class, so the PC model and the
+    // DUT's predecode are exercised on real branch traffic rather than on
+    // straight lines.
+    Fu m;
+    uint32_t rng = 0xC0FFEEu;
+    auto next = [&rng]() {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return rng;
+    };
+    for (int i = 0; i < kWords; i++) {
+        const uint32_t r = next();
+        switch (r % 8u) {
+            case 0: m.imem[i] = branch((r >> 8) % 8u, static_cast<int32_t>((r >> 12) % 256u) - 128); break;
+            case 1: m.imem[i] = jal(static_cast<int32_t>((r >> 12) % 512u) - 256); break;
+            case 2: m.imem[i] = jalr((r >> 8) % 8u, (r >> 16) % 16u); break;
+            case 3: m.imem[i] = 0u; break;
+            case 4: m.imem[i] = ecall(); break;
+            default: m.imem[i] = addi((r >> 8) % 32u, r % 4096u); break;
+        }
+    }
+    m.launch(0xFFu, 0x800);
+
+    uint32_t active_model = 0xFFu;
+    for (int c = 0; c < 4000; c++) {
+        m.idle();
+        const uint32_t r = next();
+        // Buffer occupancy: independent per warp, spanning the whole range so
+        // the gate's boundary is crossed constantly.
+        uint32_t occ = 0;
+        for (int w = 0; w < kNumWarps; w++) {
+            occ |= occ_of(w, static_cast<int>((next() >> 3) % (kDepth + 1)));
+        }
+        m.dut.occ_q = occ;
+        // Decode backpressure, in storms rather than uniformly.
+        if ((r & 3u) != 0u) {
+            m.dut.busy_q = 1;
+            m.dut.pend_warp_q = (next() >> 5) % kNumWarps;
+        }
+        // Redirects, including onto whatever the fetch register holds and
+        // onto whatever the scan is about to select.
+        if ((next() % 7u) == 0u) {
+            m.dut.rdr_valid = 1;
+            m.dut.rdr_warp = ((next() % 3u) == 0u && m.dut.fd_valid_q)
+                                 ? m.dut.fd_warp_q
+                                 : static_cast<uint8_t>((next() >> 7) % kNumWarps);
+            m.dut.rdr_target = (next() % (4u * kWords)) & ~3u;
+        }
+        // Retirements, and relaunches so the machine does not simply run down.
+        if ((next() % 97u) == 0u) {
+            const uint32_t w = (next() >> 9) % kNumWarps;
+            if ((active_model >> w) & 1u) {
+                m.dut.deact_valid_q = 1;
+                m.dut.deact_warp_q = static_cast<uint8_t>(w);
+                active_model &= ~(1u << w);
+            }
+        } else if ((next() % 89u) == 0u) {
+            const uint32_t w = (next() >> 11) % kNumWarps;
+            // §6.2 launches from idle: a warp is (re)started only when it is
+            // inactive AND holds no word in the fetch register, because a
+            // launch that lands on top of an in-flight fetch would leave the
+            // arriving word's prediction and START_PC both claiming the same
+            // warp's next address — a state the host interface cannot produce
+            // and the spec does not define.
+            const bool in_register = m.dut.fd_valid_q && m.dut.fd_warp_q == w;
+            if (!((active_model >> w) & 1u) && !in_register) {
+                m.dut.lch_valid = 1;
+                m.dut.lch_warps = static_cast<uint8_t>(1u << w);
+                m.dut.lch_pc = (next() % (4u * kWords)) & ~3u;
+                active_model |= 1u << w;
+            }
+        }
+        m.step();
+        CHECK(static_cast<uint32_t>(m.dut.active_q) == active_model);
+    }
+    m.idle();
+    m.dut.eval();
+}

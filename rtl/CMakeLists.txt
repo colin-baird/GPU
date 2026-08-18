@@ -2664,3 +2664,159 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME synth_probe_decode_cluster TOP synth_probe_decode_cluster
                  FLIST synth_probe_decode_cluster.f)
 endif()
+
+# --- Frontend (spec 4.1/5.5): instr_mem --------------------------------------
+# The preloaded instruction BRAM and its load-time write port. Registered as
+# one self-contained appended block (L0 gate + the smoke TB in both X modes),
+# the frontend's convention. Storage lives in a wrapper (contract rule 2): one
+# prim_ram_sdp at OUTPUT_REG=0, so the default 2048 x 32 shape is
+# 8 M10K / 0 MLAB / 0 DSP -- the fpga_resource_budget.md IMEM row, which P46
+# is what will confirm.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME instr_mem TOP instr_mem FLIST instr_mem.f)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # SMOKE coverage only (rtl/CLAUDE.md's settle-first rule -- the front end
+    # is in its exploration window): every expectation is hand-derived from
+    # spec 4.1/5.5 and prim_ram_sdp's documented artifact-4 M10K semantics --
+    # never the DUT and never the simulator's InstructionMemory. The full
+    # ladder (directed L1 + SVA, L2 replay, L3 lockstep as part of the front
+    # end) is owed at settle. Both X modes (rule 5): the wrapper's power-up
+    # `initial` is what makes them agree, and the power-up-zero arm is what
+    # proves it at this instantiation's depth.
+    rtl_read_filelist(_INSTR_MEM_FILES instr_mem.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_im tb_rtl_instr_mem_x${xmode})
+        add_executable(${_tb_im} tb/instr_mem/tb_instr_mem.cpp)
+        target_link_libraries(${_tb_im} PRIVATE catch_main)
+        verilate(${_tb_im}
+                 SOURCES ${_INSTR_MEM_FILES}
+                 TOP_MODULE instr_mem
+                 PREFIX Vinstr_mem
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_instr_mem_x${xmode} COMMAND ${_tb_im})
+    endforeach()
+endif()
+
+# --- Frontend (spec 4.2): fetch_unit + frontend_cluster ----------------------
+# The fetch stage -- the per-warp PC file, the round-robin eligibility scan,
+# the static branch predictor, the redirect apply and the fetch->decode
+# register's sideband -- and the composition that joins it to instr_mem and
+# decode_cluster to make the whole front end one node. Registered as one
+# self-contained appended block (L0 gates for both tops + smoke TBs in both X
+# modes), the frontend's convention. fetch_unit on its own is pure logic and
+# flops (0 M10K / 0 MLAB / 0 DSP); the cluster carries the image's 8 M10K and
+# nothing else.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME fetch_unit TOP fetch_unit FLIST fetch_unit.f)
+    add_rtl_unit(NAME frontend_cluster TOP frontend_cluster FLIST frontend_cluster.f)
+    # The buffer-depth floor is a distinct elaboration path: at IB_DEPTH = 2
+    # the eligibility bit select's `inflight = 2` index would address below
+    # slot 0 and is forced blocked instead, so the degenerate shape must stay
+    # lint-clean on its own.
+    add_rtl_unit(NAME fetch_unit_depth2 TOP fetch_unit FLIST fetch_unit.f
+                 VFLAGS -GIB_DEPTH=2)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # The SMOKE tier for both tops: every expectation is hand-derived from
+    # spec 4.1/4.2/6.2/6.5/6.6 -- never the DUT and never the simulator's
+    # FetchStage. The adversarial L1 tier and the L3 lockstep against
+    # FetchStage are registered in their own blocks below; L2 replay at the
+    # front end's boundaries is still owed.
+    #
+    # TWO tops, because the two halves of the contract are reachable from
+    # different edges. The CLUSTER top is the real composition and is where
+    # the image, the decode map and the head face are observable; but the
+    # fetch stage's own eligibility gate makes decode's pending slot
+    # unreachable in that composition (it reserves a buffer slot for every
+    # in-flight push), so `busy_q` never asserts there and the spec 4.2
+    # backpressure hold -- and the empty-register-refills-anyway corner beside
+    # it -- can only be presented at the UNIT top, where `busy_q` / `occ_q` /
+    # `pend_warp_q` are driven pins. Both tops, both X modes (rule 5).
+    rtl_read_filelist(_FETCH_UNIT_FILES fetch_unit.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_fu tb_rtl_fetch_unit_x${xmode})
+        add_executable(${_tb_fu} tb/fetch_unit/tb_fetch_unit.cpp)
+        target_link_libraries(${_tb_fu} PRIVATE catch_main)
+        target_include_directories(${_tb_fu} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/fetch_common)
+        verilate(${_tb_fu}
+                 SOURCES ${_FETCH_UNIT_FILES}
+                 TOP_MODULE fetch_unit
+                 PREFIX Vfetch_unit
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_fetch_unit_x${xmode} COMMAND ${_tb_fu})
+    endforeach()
+
+    rtl_read_filelist(_FRONTEND_CLUSTER_FILES frontend_cluster.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_fe tb_rtl_frontend_cluster_x${xmode})
+        add_executable(${_tb_fe} tb/frontend_cluster/tb_frontend_cluster.cpp)
+        target_link_libraries(${_tb_fe} PRIVATE catch_main)
+        target_include_directories(${_tb_fe} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/fetch_common
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/issue_common)
+        verilate(${_tb_fe}
+                 SOURCES ${_FRONTEND_CLUSTER_FILES}
+                 TOP_MODULE frontend_cluster
+                 PREFIX Vfrontend_cluster
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_frontend_cluster_x${xmode} COMMAND ${_tb_fe})
+    endforeach()
+endif()
+
+# --- Frontend (spec 4.2): the fetch_unit directed L1 suite + its SVA ---------
+# The adversarial rung above tb/fetch_unit/'s smoke tier: one arm per timing
+# claim the fetch stage makes (the one-registered-edge fetch->decode boundary,
+# the registered backpressure hold, the same-cycle redirect, the unconditional
+# round-robin advance, the arrival-rank PC write and its bypass, the
+# eligibility gate at its exact boundary), plus the concurrent properties in
+# formal/fetch_unit_sva.sv bound in through formal/fetch_unit_bind.sv.
+#
+# THREE BUFFER DEPTHS, because spec 4.2's eligibility gate is stated in terms
+# of the capacity and every boundary in the suite is written against it: the
+# default 3, the floor 2 (the degenerate elaboration path already registered
+# as the fetch_unit_depth2 lint variant, where the in-flight-two bit index
+# would address below slot 0 and is forced blocked instead), and 4 (a depth
+# above the two in-flight sources, where the gate's three cases separate).
+# Both X modes for each (rule 5): six executables over a two-file compile.
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # The file list is the smoke block's `_FETCH_UNIT_FILES`: the depth is a
+    # Verilator parameter override, not a different set of sources.
+    foreach(ibdepth IN ITEMS 2 3 4)
+        foreach(xmode IN ITEMS 0 unique)
+            set(_tb_l1 tb_rtl_fetch_unit_l1_d${ibdepth}_x${xmode})
+            add_executable(${_tb_l1} tb/fetch_unit_l1/tb_fetch_unit_l1.cpp)
+            target_link_libraries(${_tb_l1} PRIVATE catch_main)
+            target_include_directories(${_tb_l1} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/fetch_common)
+            target_compile_definitions(${_tb_l1} PRIVATE
+                FETCH_L1_IB_DEPTH=${ibdepth})
+            verilate(${_tb_l1}
+                     SOURCES ${_FETCH_UNIT_FILES}
+                             ${CMAKE_CURRENT_SOURCE_DIR}/formal/fetch_unit_sva.sv
+                             ${CMAKE_CURRENT_SOURCE_DIR}/formal/fetch_unit_bind.sv
+                     TOP_MODULE fetch_unit
+                     PREFIX Vfetch_unit
+                     VERILATOR_ARGS -Wall --assert -GIB_DEPTH=${ibdepth}
+                                    --x-assign ${xmode} --x-initial ${xmode})
+            add_test(NAME rtl_tb_fetch_unit_l1_d${ibdepth}_x${xmode}
+                     COMMAND ${_tb_l1})
+        endforeach()
+    endforeach()
+endif()
+
+# The fetch stage's L3 lockstep against gpu_sim::FetchStage is registered in
+# tb/lockstep/CMakeLists.txt with the other lockstep arms.
+
+# Front-end fit-probe top (P46): L0 lint + parse like every probe top.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME synth_probe_frontend_cluster TOP synth_probe_frontend_cluster
+                 FLIST synth_probe_frontend_cluster.f)
+endif()

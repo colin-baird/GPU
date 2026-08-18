@@ -1,0 +1,481 @@
+// Smoke TB for frontend_cluster (spec §4.1/§4.2, rtl/core/frontend_cluster.sv):
+// the whole front end as one node -- `fetch_unit` + `instr_mem` +
+// `decode_cluster` -- driven from a preloaded image and a launch pulse, with
+// the two-deep head face §4.3's scheduler consumes as its output.
+//
+// SMOKE tier only (rtl/CLAUDE.md's settle-first rule: the front end is in its
+// exploration window, so the directed L1 suite, its SVA and the lockstep
+// against `FetchStage` + `DecodeStage` + `InstructionBuffer` are owed at
+// settle).
+//
+// Every expectation below is hand-derived from SPEC §4.1 (the preloaded image,
+// one fetch per cycle), §4.2 (the round-robin scan, the eligibility gate, the
+// static prediction policy, the redirect apply and the per-warp buffers) and
+// §6.2 step 4 / §6.5 (launch and retirement), plus the head-face producer
+// contract stated in `rtl/core/issue_pkg.sv`. It is never read off the DUT and
+// never off the simulator's `FetchStage` / `Decoder`, so it cannot share a
+// mistake any of them happens to make.
+//
+// WHAT THIS TOP ADDS OVER THE fetch_unit TB. Here the image, the decode map
+// and the head face are all real, which makes two things checkable that the
+// unit top cannot see:
+//
+//   A. THE WORD AND ITS SIDEBAND ARE ONE REGISTERED EDGE, TOGETHER. Whenever
+//      the fetch->decode register is valid, `fd_instr_q` must be the image
+//      word at `fd_pc_q` -- the memory's read register and the sideband flops
+//      captured the same fetch decision, one cycle earlier. Asserted on EVERY
+//      cycle of every arm below.
+//
+//   B. THE DUPLICATED PREDECODE AGREES WITH DECODE'S. `fetch_unit` predicts
+//      the next PC from the arriving word while `decode_unit` independently
+//      stamps `predicted_taken` on the entry built from that same word in the
+//      same cycle. Both are checked against this TB's own §4.2 policy: the
+//      fetch side directly through `pd_taken`, and the decode side by matching
+//      every entry that reaches the head face back to the PC it came from.
+//      Also asserted on every cycle of every arm.
+//
+// One thing this top deliberately does NOT cover: §4.2's decode backpressure.
+// The fetch stage's eligibility gate reserves a buffer slot for every
+// in-flight push, so decode's pending slot never fills in this composition and
+// `busy_q` never asserts -- the hold is presentable only at the `fetch_unit`
+// top, where `busy_q` is a driven pin, and that is where its arms live.
+#include "catch.hpp"
+
+#include "fetch_tb_common.h"
+
+#include "Vfrontend_cluster.h"
+#include "issue_tb_common.h"
+#include "verilated.h"
+
+#include <cstdint>
+#include <map>
+#include <vector>
+
+namespace {
+
+// §2.1's encodings and §4.2's static prediction policy, hand-derived from the
+// spec once for the whole fetch-side TB family. The reserved-funct3 arm of
+// `branch()` is what the predecode cross-check below turns into a legality
+// check, so it is the same statement of the policy the unit TB is judged
+// against and not a second one that could drift from it.
+using fetch_tb::addi;
+using fetch_tb::branch;
+using fetch_tb::jal;
+using fetch_tb::predict_next;
+using fetch_tb::predict_taken;
+
+// The cluster's defaults: spec §3's warp count, §4.2's buffer depth, §4.1's
+// 8 KB image.
+constexpr int kNumWarps = 8;
+constexpr int kDepth = 3;
+constexpr int kWords = 2048;
+
+// ---- head-face readout ------------------------------------------------------
+// The entry layout is `issue_pkg::ib_entry_t`'s, whose field offsets the shared
+// issue-side header publishes. Only two fields are read here: the PC, which
+// identifies which fetched word an entry came from, and `predicted_taken`,
+// which is decode's independent answer to the question fetch answered on
+// `pd_taken`.
+
+uint64_t get_bits(const uint32_t* words, int lsb, int width) {
+    uint64_t v = 0;
+    for (int i = 0; i < width; i++) {
+        const int bit = lsb + i;
+        if ((words[bit / 32] >> (bit % 32)) & 1u) v |= (uint64_t{1} << i);
+    }
+    return v;
+}
+
+struct HeadSlot {
+    bool valid = false;
+    uint32_t pc = 0;
+    bool predicted_taken = false;
+};
+
+// ---- DUT driver -------------------------------------------------------------
+
+class Fe {
+public:
+    Vfrontend_cluster dut;
+    std::vector<uint32_t> imem;
+
+    Fe() : imem(kWords, addi(1, 0)) {}
+
+    // The cluster's own idle vector: the fetch-side control pins are absorbed
+    // into the composition, and the load port and the head-face pop are the
+    // ones that surface here instead.
+    void idle() {
+        dut.lch_valid = 0;
+        dut.lch_pc = 0;
+        dut.lch_warps = 0;
+        dut.im_we = 0;
+        dut.im_waddr = 0;
+        dut.im_wdata = 0;
+        dut.hd_pop = 0;
+        dut.rdr_valid = 0;
+        dut.rdr_warp = 0;
+        dut.rdr_target = 0;
+        dut.deact_valid_q = 0;
+        dut.deact_warp_q = 0;
+    }
+
+    // Loads the image through §4.1's load port and releases reset. The load
+    // runs WHILE reset is held: the image BRAM has no reset (its contents are
+    // its power-up state), and holding reset keeps the round-robin pointer at
+    // zero so every arm below counts cycles from a known scan origin.
+    void start() {
+        idle();
+        dut.rst_n = 0;
+        fetch_tb::tick(dut);  // settle residency to zero before any read issues
+        // Sequential word writes from address 0 -- the §6.7 DMA engine's shape.
+        // Every address is written, filler included, so a stray fetch reads a
+        // legal non-control word rather than the power-up zero (INVALID, §2).
+        for (int a = 0; a < kWords; a++) {
+            dut.im_we = 1;
+            dut.im_waddr = a;
+            dut.im_wdata = imem[a];
+            fetch_tb::tick(dut);
+        }
+        dut.im_we = 0;
+        fetch_tb::tick(dut);
+        dut.rst_n = 1;
+        dut.eval();
+        seen_.clear();
+    }
+
+    void write_word(uint32_t pc, uint32_t instr) {
+        imem[(pc >> 2) & (kWords - 1)] = instr;
+    }
+
+    uint32_t image_at(uint32_t pc) const { return imem[(pc >> 2) & (kWords - 1)]; }
+
+    HeadSlot head(int slot, int warp) const {
+        HeadSlot s;
+        uint32_t words[issue_tb::kEntWords];
+        for (int i = 0; i < issue_tb::kEntWords; i++) {
+            words[i] = slot == 0 ? dut.hd0_entry_q[i] : dut.hd1_entry_q[i];
+        }
+        const uint32_t v = slot == 0 ? dut.hd0_valid_q : dut.hd1_valid_q;
+        s.valid = ((v >> warp) & 1u) != 0u;
+        const int b = warp * issue_tb::kEntW;
+        s.pc = static_cast<uint32_t>(get_bits(words, b + issue_tb::kBPc, 32));
+        s.predicted_taken =
+            get_bits(words, b + issue_tb::kBPredTaken, 1) != 0;
+        return s;
+    }
+
+    // Presents one cycle, checking the two standing cross-checks (A and B in
+    // the header) before the edge.
+    void step() {
+        dut.eval();
+
+        // A. the word and its sideband are the same fetch decision.
+        if (dut.fd_valid_q) {
+            const uint32_t word = image_at(dut.fd_pc_q);
+            CHECK(dut.fd_instr_q == word);
+            // ... and fetch's own prediction of that word is §4.2's.
+            CHECK((dut.pd_taken != 0) == predict_taken(word));
+            CHECK(dut.pd_next_pc == predict_next(dut.fd_pc_q, word));
+            seen_[dut.fd_pc_q] = predict_taken(word);
+        }
+
+        // B. every entry that reaches the head face carries decode's own
+        // answer to the same question, and it is the same answer.
+        for (int w = 0; w < kNumWarps; w++) {
+            for (int slot = 0; slot < 2; slot++) {
+                const HeadSlot s = head(slot, w);
+                if (!s.valid) continue;
+                INFO("warp " << w << " head slot " << slot << " pc " << s.pc);
+                // hd1 valid without hd0 valid is never legal (§4.2).
+                if (slot == 1) CHECK(head(0, w).valid);
+                CHECK(s.predicted_taken == predict_taken(image_at(s.pc)));
+                const auto it = seen_.find(s.pc);
+                REQUIRE(it != seen_.end());
+                CHECK(it->second == s.predicted_taken);
+            }
+        }
+
+        fetch_tb::tick(dut);
+        dut.eval();
+    }
+
+    void launch(uint32_t warp_mask, uint32_t start_pc) {
+        fetch_tb::pulse_launch(dut, [this] { step(); }, warp_mask, start_pc);
+    }
+
+private:
+    // PC -> the prediction fetch made for the word at that PC.
+    std::map<uint32_t, bool> seen_;
+};
+
+}  // namespace
+
+TEST_CASE("FrontendCluster: reset leaves the front end idle and every buffer empty",
+          "[rtl][frontend_cluster]") {
+    // §6.6 leaves every warp inactive, so no launch means no fetch, no decode
+    // and no head entry -- whatever the image holds.
+    Fe m;
+    m.write_word(0x40, addi(1, 1));
+    m.start();
+    CHECK(m.dut.active_q == 0u);
+    CHECK(m.dut.all_inactive == 1);
+    CHECK(m.dut.fd_valid_q == 0);
+    CHECK(m.dut.hd0_valid_q == 0u);
+    CHECK(m.dut.hd1_valid_q == 0u);
+    CHECK(m.dut.ib_full_q == 0u);
+    for (int i = 0; i < 5; i++) {
+        CHECK(m.dut.skip_all_full == 1);
+        CHECK(m.dut.busy_q == 0);
+        m.step();
+    }
+    CHECK(m.dut.hd0_valid_q == 0u);
+}
+
+TEST_CASE("FrontendCluster: a launch fills one warp's buffer in program order",
+          "[rtl][frontend_cluster]") {
+    // The whole path end to end. One resident warp, a straight-line program:
+    // fetch, decode and buffer push are one cycle apart each, and the §4.2
+    // eligibility gate stops the run exactly when the three-deep buffer is
+    // accounted for -- three words in flight or held, and no more.
+    Fe m;
+    m.write_word(0x100, addi(1, 0x11));
+    m.write_word(0x104, addi(2, 0x22));
+    m.write_word(0x108, addi(3, 0x33));
+    m.write_word(0x10C, addi(4, 0x44));
+    m.start();
+
+    m.launch(1u << 5, 0x100);
+    // The address goes out the cycle after the pulse; the register stands the
+    // cycle after that.
+    CHECK(m.dut.fd_valid_q == 0);
+    m.step();
+    CHECK(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.fd_warp_q == 5);
+    CHECK(m.dut.fd_pc_q == 0x100u);
+    CHECK(m.dut.fd_instr_q == addi(1, 0x11));
+    CHECK(m.dut.hd0_valid_q == 0u);  // decode has not pushed yet
+
+    m.step();
+    // The first word is in the buffer; the second stands in the register,
+    // fetched through the bypass on the cycle the first arrived.
+    CHECK(m.dut.fd_pc_q == 0x104u);
+    CHECK(((m.dut.hd0_valid_q >> 5) & 1u) == 1u);
+    CHECK(m.head(0, 5).pc == 0x100u);
+    CHECK(!m.head(1, 5).valid);
+
+    m.step();
+    CHECK(m.dut.fd_pc_q == 0x108u);
+    CHECK(m.head(0, 5).pc == 0x100u);
+    CHECK(m.head(1, 5).pc == 0x104u);
+
+    // The gate now blocks: two entries buffered plus one in the register is
+    // the whole depth, so no fourth word is fetched.
+    CHECK(m.dut.skip_all_full == 1);
+    m.step();
+    CHECK(m.dut.ib_full_q == (1u << 5));
+    CHECK(m.dut.fd_valid_q == 0);
+    CHECK(m.head(0, 5).pc == 0x100u);
+    CHECK(m.head(1, 5).pc == 0x104u);
+
+    // It stays parked until the scheduler pops.
+    for (int i = 0; i < 4; i++) {
+        CHECK(m.dut.skip_all_full == 1);
+        CHECK(m.dut.ib_full_q == (1u << 5));
+        m.step();
+    }
+
+    // One pop frees a slot, the pair advances by exactly one, and fetch
+    // resumes at the fourth word.
+    m.dut.hd_pop = 1u << 5;
+    m.step();
+    m.dut.hd_pop = 0;
+    m.dut.eval();
+    CHECK(m.head(0, 5).pc == 0x104u);
+    CHECK(m.head(1, 5).pc == 0x108u);
+    CHECK(m.dut.ib_full_q == 0u);
+
+    int guard = 0;
+    while (!(m.dut.fd_valid_q && m.dut.fd_pc_q == 0x10Cu) && guard++ < 16) m.step();
+    REQUIRE(guard < 16);
+    CHECK(m.dut.fd_instr_q == addi(4, 0x44));
+}
+
+TEST_CASE("FrontendCluster: the scan walks the resident warps in round-robin order",
+          "[rtl][frontend_cluster]") {
+    // §4.2's fairness, through the real composition: every warp resident, every
+    // buffer empty, so the pointer's own warp wins every cycle and each warp's
+    // first entry is its own START_PC.
+    Fe m;
+    for (uint32_t pc = 0x200; pc < 0x220; pc += 4) m.write_word(pc, addi(1, pc >> 2));
+    m.start();
+
+    m.launch(0xFFu, 0x200);
+    const int expect[8] = {1, 2, 3, 4, 5, 6, 7, 0};
+    for (int i = 0; i < 8; i++) {
+        INFO("scan position " << i);
+        m.step();
+        CHECK(m.dut.fd_valid_q == 1);
+        CHECK(m.dut.fd_warp_q == expect[i]);
+        CHECK(m.dut.fd_pc_q == 0x200u);
+    }
+    // Every warp received exactly one word, so every warp's head is its own
+    // START_PC and nothing is behind it yet.
+    m.step();
+    for (int w = 0; w < kNumWarps; w++) {
+        INFO("warp " << w);
+        CHECK(m.head(0, w).valid);
+        CHECK(m.head(0, w).pc == 0x200u);
+    }
+    CHECK(m.dut.ib_full_q == 0u);
+
+    // Drain every warp every cycle and let the front end refill: each warp's
+    // stream stays in program order.
+    for (int i = 0; i < 24; i++) {
+        m.dut.hd_pop = 0xFFu;
+        m.step();
+    }
+    m.dut.hd_pop = 0;
+    m.dut.eval();
+    for (int w = 0; w < kNumWarps; w++) {
+        INFO("warp " << w);
+        if (m.head(0, w).valid && m.head(1, w).valid) {
+            CHECK(m.head(1, w).pc == m.head(0, w).pc + 4u);
+        }
+    }
+}
+
+TEST_CASE("FrontendCluster: a redirect flushes the warp and refetches from the target",
+          "[rtl][frontend_cluster]") {
+    // §4.2 point 3, all four parts at once, on a warp that has entries
+    // buffered AND a word standing in the fetch register.
+    Fe m;
+    for (uint32_t pc = 0x300; pc < 0x320; pc += 4) m.write_word(pc, addi(1, pc >> 2));
+    m.write_word(0x480, addi(9, 0x99));
+    m.write_word(0x484, addi(10, 0xAA));
+    m.start();
+
+    m.launch(1u << 2, 0x300);
+    m.step();
+    m.step();
+    m.step();
+    REQUIRE(m.dut.fd_valid_q == 1);
+    REQUIRE(((m.dut.hd0_valid_q >> 2) & 1u) == 1u);
+    const uint32_t doomed_pc = m.dut.fd_pc_q;
+    REQUIRE(doomed_pc == 0x308u);
+
+    m.dut.rdr_valid = 1;
+    m.dut.rdr_warp = 2;
+    m.dut.rdr_target = 0x480;
+    m.dut.eval();
+    // The shadow clear goes back in the same cycle, and the warp is skipped by
+    // this cycle's scan -- it is the only resident warp, so nothing is fetched.
+    CHECK(m.dut.rdz_clear == (1u << 2));
+    CHECK(m.dut.skip_all_full == 1);
+    m.step();
+    m.dut.rdr_valid = 0;
+    m.dut.eval();
+
+    // The buffer is empty (every entry invalidated), the doomed word left no
+    // entry behind it, and the register is clear.
+    CHECK(((m.dut.hd0_valid_q >> 2) & 1u) == 0u);
+    CHECK(((m.dut.hd1_valid_q >> 2) & 1u) == 0u);
+    CHECK(m.dut.ib_full_q == 0u);
+    CHECK(m.dut.fd_valid_q == 0);
+    CHECK(m.dut.rdz_clear == 0u);
+
+    // Fetching resumes at the resolved target on the next round-robin slot.
+    m.step();
+    CHECK(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.fd_pc_q == 0x480u);
+    CHECK(m.dut.fd_instr_q == addi(9, 0x99));
+    m.step();
+    CHECK(m.head(0, 2).pc == 0x480u);
+}
+
+TEST_CASE("FrontendCluster: same-warp back-to-back fetch follows the prediction",
+          "[rtl][frontend_cluster]") {
+    // The §4.2 prediction acted on through the bypass, in the composition
+    // where the buffer's occupancy is real: a JAL and a backward branch both
+    // steer the very next fetch, and the entries that land carry decode's
+    // matching `predicted_taken` (checked on every cycle by `step()`).
+    Fe m;
+    m.write_word(0x600, addi(1, 1));
+    m.write_word(0x604, jal(0x80));         // -> 0x684
+    m.write_word(0x684, addi(2, 2));
+    m.write_word(0x688, branch(1, -0x88));  // backward -> 0x600
+    m.write_word(0x68C, addi(3, 3));
+    m.start();
+
+    m.launch(1u << 0, 0x600);
+    m.step();
+    REQUIRE(m.dut.fd_pc_q == 0x600u);
+    CHECK(m.dut.pd_taken == 0);
+
+    m.step();
+    CHECK(m.dut.fd_pc_q == 0x604u);
+    CHECK(m.dut.pd_taken == 1);
+    CHECK(m.dut.pd_next_pc == 0x684u);
+
+    m.step();
+    // The JAL's target, fetched on the cycle the JAL itself arrived.
+    CHECK(m.dut.fd_pc_q == 0x684u);
+    CHECK(m.dut.pd_taken == 0);
+    CHECK(m.head(0, 0).pc == 0x600u);
+    CHECK(m.head(1, 0).pc == 0x604u);
+    CHECK(m.head(1, 0).predicted_taken);
+
+    // Pop as fast as the front end fills so the branch is reached, then check
+    // the backward branch steers the next fetch to its target.
+    m.dut.hd_pop = 1u << 0;
+    int guard = 0;
+    while (!(m.dut.fd_valid_q && m.dut.fd_pc_q == 0x688u) && guard++ < 24) m.step();
+    REQUIRE(guard < 24);
+    CHECK(m.dut.pd_taken == 1);
+    CHECK(m.dut.pd_next_pc == 0x600u);
+    m.step();
+    CHECK(m.dut.fd_pc_q == 0x600u);
+    m.dut.hd_pop = 0;
+    m.dut.eval();
+}
+
+TEST_CASE("FrontendCluster: residency clears on the retirement pulse",
+          "[rtl][frontend_cluster]") {
+    // §6.5 through the composed node: the pulse masks the warp out of the same
+    // cycle's scan and clears its residency at the edge; when the last warp
+    // goes the §6.5 termination condition stands and the front end idles.
+    Fe m;
+    for (uint32_t pc = 0x700; pc < 0x720; pc += 4) m.write_word(pc, addi(1, pc >> 2));
+    m.start();
+
+    m.launch(0x03u, 0x700);
+    CHECK(m.dut.active_q == 0x03u);
+
+    m.dut.deact_valid_q = 1;
+    m.dut.deact_warp_q = 1;
+    m.step();
+    m.dut.deact_valid_q = 0;
+    m.dut.eval();
+    CHECK(m.dut.active_q == 0x01u);
+    // The retiring warp never got a word: the pointer stood at 1 and would
+    // have picked it.
+    CHECK(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.fd_warp_q == 0);
+
+    m.dut.deact_valid_q = 1;
+    m.dut.deact_warp_q = 0;
+    m.step();
+    m.dut.deact_valid_q = 0;
+    m.dut.eval();
+    CHECK(m.dut.active_q == 0u);
+    CHECK(m.dut.all_inactive == 1);
+
+    // Nothing more is fetched; whatever was already in flight drains into the
+    // buffers and stays there.
+    for (int i = 0; i < 5; i++) {
+        CHECK(m.dut.skip_all_full == 1);
+        m.step();
+    }
+    CHECK(m.dut.fd_valid_q == 0);
+    CHECK(m.head(0, 0).valid);
+    CHECK(m.head(0, 0).pc == 0x700u);
+}

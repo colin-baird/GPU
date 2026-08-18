@@ -56,12 +56,16 @@ endfunction()
 # One lockstep executable per (unit, x-assign mode). The rule-5 X-discipline
 # double-run is a build-level property (the mode is a Verilator flag), so each
 # arm is its own target, exactly as the L1 TBs do it.
+#
+# Any trailing arguments are appended to the Verilator SOURCES after the file
+# list, which is how an arm adds a build-only configuration file (a .vlt that
+# widens what the harness may read) without a second copy of this block.
 function(add_rtl_lockstep_exe name source flist top prefix xmode)
     add_executable(${name} ${source})
     target_link_libraries(${name} PRIVATE rtl_lockstep_support)
     rtl_lockstep_read_filelist(_files ${RTL_ROOT}/${flist})
     verilate(${name}
-             SOURCES ${_files}
+             SOURCES ${_files} ${ARGN}
              TOP_MODULE ${top}
              PREFIX ${prefix}
              VERILATOR_ARGS -Wall --x-assign ${xmode} --x-initial ${xmode})
@@ -84,6 +88,7 @@ math(EXPR RTL_LOCKSTEP_SEQ_ITERATIONS "250 * ${RTL_LOCKSTEP_SCALE}")
 math(EXPR RTL_LOCKSTEP_DRAIN_ITERATIONS "250 * ${RTL_LOCKSTEP_SCALE}")
 math(EXPR RTL_LOCKSTEP_CLUSTER_ITERATIONS "20 * ${RTL_LOCKSTEP_SCALE}")
 math(EXPR RTL_LOCKSTEP_LSU_MEM_ITERATIONS "60 * ${RTL_LOCKSTEP_SCALE}")
+math(EXPR RTL_LOCKSTEP_FETCH_ITERATIONS "8 * ${RTL_LOCKSTEP_SCALE}")
 # The scenario the cluster's mutation gates run: one arm with tiles, both move
 # classes, clamped rows, freezes and TMEMRD traffic all live at once.
 set(RTL_LOCKSTEP_CLUSTER_GATE_SCENARIO "mixed/dense-stall")
@@ -181,6 +186,30 @@ foreach(xmode IN ITEMS 0 unique)
     add_test(NAME rtl_lockstep_lsu_mem_if_x${xmode}
              COMMAND rtl_lockstep_lsu_mem_if_x${xmode}
                      --iterations=${RTL_LOCKSTEP_LSU_MEM_ITERATIONS})
+
+    # The fetch stage. Its reference is the sim's own FetchStage object, which
+    # rtl_lockstep_support already reaches: it links rtl_replay_support PUBLIC,
+    # and that links gpu_sim_lib PUBLIC. Like the memory arm, it does not use
+    # LockstepHarness -- fetch_unit has no `stall` pin, and its absence is
+    # architectural (spec 4.2's front end is not frozen by the writeback
+    # stall) -- but the command line, the divergence report and the iteration
+    # knob are the shared ones.
+    #
+    # The .vlt is a build-only configuration file that makes the per-warp PC
+    # file readable to this harness alone; no RTL is edited and the synthesized
+    # design is untouched. The bound SVA is deliberately absent, matching this
+    # directory's standing rule: a bound checker would abort the process
+    # instead of letting the comparator report the divergence it exists to
+    # report.
+    add_rtl_lockstep_exe(rtl_lockstep_fetch_unit_x${xmode}
+                         lockstep_fetch_unit.cpp
+                         fetch_unit.f fetch_unit Vfetch_unit ${xmode}
+                         ${CMAKE_CURRENT_SOURCE_DIR}/fetch_unit_probe.vlt)
+    target_include_directories(rtl_lockstep_fetch_unit_x${xmode} PRIVATE
+                               ${RTL_ROOT}/tb/fetch_common)
+    add_test(NAME rtl_lockstep_fetch_unit_x${xmode}
+             COMMAND rtl_lockstep_fetch_unit_x${xmode}
+                     --iterations=${RTL_LOCKSTEP_FETCH_ITERATIONS})
 endforeach()
 
 # The two arm classes, registered separately so what each one carries is visible
@@ -207,6 +236,16 @@ foreach(mutation dut-input-drop ref-value)
                      $<TARGET_FILE:rtl_lockstep_lsu_mem_if_x0>
                      --iterations=1 --scenario=bounded/mixed
                      --mutate=${mutation})
+endforeach()
+
+# The fetch boundary's comparator self-check, on the same two mutations and for
+# the same reason: the freeze-keyed arms have no stall pin to key on here. One
+# seed is enough -- both perturbations fire on the first cycle that offers them.
+foreach(mutation dut-input-drop ref-value)
+    add_test(NAME rtl_lockstep_fetch_unit_mutate_${mutation}
+             COMMAND ${CMAKE_SOURCE_DIR}/rtl/tb/replay/expect_divergence.sh
+                     $<TARGET_FILE:rtl_lockstep_fetch_unit_x0>
+                     --iterations=1 --mutate=${mutation})
 endforeach()
 
 # The cluster's overwrite-data mux on its TMEMLD leg -- the one architectural

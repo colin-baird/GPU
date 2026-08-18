@@ -1,0 +1,17 @@
+// Observation probe for lockstep_fetch_unit.
+//
+// The per-warp PC file is INTERNAL to fetch_unit by design: the fetch stage
+// publishes the PC it selected (on `fd_pc_q`) and the address it drove (on
+// `im_raddr`), not the file behind them. The lockstep's contract, though, is
+// equality with the timing model's `WarpState::pc_` for EVERY warp on EVERY
+// cycle -- including warps that are not being fetched -- so the file itself has
+// to be readable. It is made readable in this harness's build only, through a
+// configuration file for Verilator rather than an edit to the RTL: nothing
+// under rtl/core/ changes and the synthesized design is untouched.
+//
+// Nothing else is probed. The round-robin pointer in particular is deliberately
+// left opaque: its contract is "the next scan starts one warp on", which is a
+// statement about which warp is selected, and reading the pointer would replace
+// that observable check with a weaker structural one.
+`verilator_config
+public_flat_rd -module "fetch_unit" -var "pc_q"
