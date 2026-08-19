@@ -16,7 +16,7 @@
 //   1. THE STORAGE, as a RULE rather than a measurement: M10K == 0,
 //      MLAB == 0, DSP == 0, EXACTLY. The cluster instantiates no `rtl/prim/`
 //      wrapper at all, and it is not supposed to: the buffer's
-//      8 x 3 x 109 = 2,616 entry flops plus 24 valid bits are held in fabric
+//      8 x 3 x 110 = 2,640 entry flops plus 24 valid bits are held in fabric
 //      BY CONSTRUCTION, because the two-deep head face is read
 //      COMBINATIONALLY by the issue stage on every cycle and every warp's
 //      slot 0 and slot 1 are presented at once. That is exactly the shape a
@@ -39,7 +39,7 @@
 //   3. THE FABRIC PRICE of the decode half, measured with no bracket, split
 //      per entity so the two halves can be read apart in the fit report's
 //      by-entity table. The buffer's price is a known quantity that only a fit
-//      can confirm — 2,616 entry flops each behind a small write/shift mux —
+//      can confirm — 2,640 entry flops each behind a small write/shift mux —
 //      while the decode map's own ALM is the number that decides whether a
 //      lookup-ROM decoder could ever pay for itself against the cost of a new
 //      primitive class. Predicting it before the run and letting the harvest
@@ -83,7 +83,7 @@ module synth_probe_decode_cluster (
     // and would price a face that does not exist.
     localparam int unsigned NW       = issue_pkg::NUM_WARPS;      // 8
     localparam int unsigned WARP_W   = issue_pkg::WARP_W;         // 3
-    localparam int unsigned IB_W     = issue_pkg::IB_ENTRY_W;     // 109
+    localparam int unsigned IB_W     = issue_pkg::IB_ENTRY_W;     // 110
     localparam int unsigned IB_DEPTH = 3;                         // §4.2 default
 
     // ---- narrow stimulus: one control chain, disjoint slices per field -----

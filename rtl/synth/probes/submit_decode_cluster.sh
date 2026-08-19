@@ -3,7 +3,7 @@
 # decode_unit + instr_buffer, wires only) to the Quartus worker. THE QUESTION,
 # in three parts: (a) STORAGE as a RULE — m10k == 0, mlab == 0, dsp == 0
 # EXACTLY, since the cluster instantiates no rtl/prim/ wrapper and the buffer's
-# 2,616 entry flops are fabric BY CONSTRUCTION (the two-deep head face is read
+# 2,640 entry flops are fabric BY CONSTRUCTION (the two-deep head face is read
 # combinationally for all eight warps every cycle, which no RAM can serve), so
 # any block is behind-the-back inference and a rule-2 violation; (b) TIMING as
 # a HARD gate — worst_setup_slack_ns >= 0 at 150 MHz on the leaf-unit policy,

@@ -22,8 +22,8 @@
 namespace issue_tb {
 
 constexpr int kNumWarps = 8;
-constexpr int kEntW = 109;      // issue_pkg::IB_ENTRY_W
-constexpr int kEntWords = 28;   // ceil(8 * 109 / 32)
+constexpr int kEntW = 110;      // issue_pkg::IB_ENTRY_W
+constexpr int kEntWords = 28;   // ceil(8 * 110 / 32)
 
 // ---- issue_pkg::issue_outcome_e, restated by value -------------------------
 enum Outcome : uint32_t {
@@ -53,26 +53,27 @@ enum : int {
     kBIsStore = 1,
     kBIsLoad = 2,
     kBIsTmemrd = 3,
-    kBIsCpshape = 4,
-    kBIsCpasync = 5,
-    kBIsTensorWriter = 6,
-    kBShadowSetting = 7,
-    kBIsEcall = 8,
-    kBIsInvalid = 9,
-    kBIsEbreak = 10,
-    kBIsTmembase = 11,
-    kBIsCpwait = 12,
-    kBIsTwait = 13,
-    kBIsBarrier = 14,
-    kBPredTaken = 15,
-    kBImm = 16,
-    kBRs2 = 48,
-    kBRs1 = 53,
-    kBRd = 58,
-    kBHasRd = 63,
-    kBOp = 64,
-    kBUnit = 74,
-    kBPc = 77
+    kBIsSetrpc = 4,
+    kBIsCpshape = 5,
+    kBIsCpasync = 6,
+    kBIsTensorWriter = 7,
+    kBShadowSetting = 8,
+    kBIsEcall = 9,
+    kBIsInvalid = 10,
+    kBIsEbreak = 11,
+    kBIsTmembase = 12,
+    kBIsCpwait = 13,
+    kBIsTwait = 14,
+    kBIsBarrier = 15,
+    kBPredTaken = 16,
+    kBImm = 17,
+    kBRs2 = 49,
+    kBRs1 = 54,
+    kBRd = 59,
+    kBHasRd = 64,
+    kBOp = 65,
+    kBUnit = 75,
+    kBPc = 78
 };
 
 struct Entry {
@@ -96,6 +97,7 @@ struct Entry {
     bool is_tensor_writer = false;
     bool is_cpasync = false;
     bool is_cpshape = false;
+    bool is_setrpc = false;
     bool is_tmemrd = false;
     bool is_load = false;
     bool is_store = false;
@@ -146,6 +148,7 @@ inline void pack_entry(uint32_t* words, int warp, const Entry& e) {
     put_bits(words, b + kBIsTensorWriter, 1, e.is_tensor_writer);
     put_bits(words, b + kBIsCpasync, 1, e.is_cpasync);
     put_bits(words, b + kBIsCpshape, 1, e.is_cpshape);
+    put_bits(words, b + kBIsSetrpc, 1, e.is_setrpc);
     put_bits(words, b + kBIsTmemrd, 1, e.is_tmemrd);
     put_bits(words, b + kBIsLoad, 1, e.is_load);
     put_bits(words, b + kBIsStore, 1, e.is_store);
@@ -178,7 +181,7 @@ inline bool same_entry(const Entry& a, const Entry& b) {
            a.is_ecall == b.is_ecall && a.shadow_setting == b.shadow_setting &&
            a.is_tensor_writer == b.is_tensor_writer &&
            a.is_cpasync == b.is_cpasync && a.is_cpshape == b.is_cpshape &&
-           a.is_tmemrd == b.is_tmemrd && a.is_load == b.is_load &&
+           a.is_setrpc == b.is_setrpc && a.is_tmemrd == b.is_tmemrd && a.is_load == b.is_load &&
            a.is_store == b.is_store && a.is_shared == b.is_shared;
 }
 

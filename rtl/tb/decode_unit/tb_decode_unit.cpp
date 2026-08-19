@@ -108,6 +108,7 @@ Entry unpack_entry(const uint32_t* words, int warp) {
         get_bits(words, b + issue_tb::kBIsTensorWriter, 1) != 0;
     e.is_cpasync = get_bits(words, b + issue_tb::kBIsCpasync, 1) != 0;
     e.is_cpshape = get_bits(words, b + issue_tb::kBIsCpshape, 1) != 0;
+    e.is_setrpc = get_bits(words, b + issue_tb::kBIsSetrpc, 1) != 0;
     e.is_tmemrd = get_bits(words, b + issue_tb::kBIsTmemrd, 1) != 0;
     e.is_load = get_bits(words, b + issue_tb::kBIsLoad, 1) != 0;
     e.is_store = get_bits(words, b + issue_tb::kBIsStore, 1) != 0;
@@ -366,7 +367,7 @@ public:
 };
 
 // Field-by-field comparison, so a failure names the field rather than the
-// 109-bit blob.
+// 110-bit blob.
 void expect_entry(const char* what, const Entry& got, const Entry& want) {
     INFO(what);
     CHECK(got.pc == want.pc);
@@ -389,6 +390,7 @@ void expect_entry(const char* what, const Entry& got, const Entry& want) {
     CHECK(got.is_tensor_writer == want.is_tensor_writer);
     CHECK(got.is_cpasync == want.is_cpasync);
     CHECK(got.is_cpshape == want.is_cpshape);
+    CHECK(got.is_setrpc == want.is_setrpc);
     CHECK(got.is_tmemrd == want.is_tmemrd);
     CHECK(got.is_load == want.is_load);
     CHECK(got.is_store == want.is_store);
@@ -854,11 +856,16 @@ TEST_CASE("decode: the custom-0 tensor, wait and divergence ops", "[decode]") {
     {
         // SETRPC -0x20 -- a plain ALU op carrying the B-immediate. It arms the
         // reconvergence PC and is explicitly NOT shadow-setting (§2.6, §4.2).
+        // `is_setrpc` is the flag that identifies it: the op it dispatches
+        // under is an arithmetic ADD with no rd, indistinguishable from FENCE
+        // and CPSHAPE, so an entry that decoded the arm away would leave the
+        // reconvergence unit unable to tell them apart (§4.5).
         const uint32_t instr = b_type(-0x20, 0, 0, 5, kOpcTensor);
         Entry w = expect_base();
         w.op = kClsArith | kFnAdd;
         w.rd = (instr >> 7) & 0x1Fu;
         w.imm = 0xFFFF'FFE0u;
+        w.is_setrpc = true;
         check_decode(m, "SETRPC", instr, w);
     }
     {

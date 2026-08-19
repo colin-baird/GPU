@@ -57,7 +57,7 @@ module synth_probe_issue_cluster (
     localparam int unsigned BUNDLE_W  = dispatch_pkg::BUNDLE_W;    // 128
     localparam int unsigned NFIX      = dispatch_pkg::NUM_FIXED;   // 3
     localparam int unsigned JN_N_W    = dispatch_pkg::JOIN_N_W;    // 5
-    localparam int unsigned IB_W      = issue_pkg::IB_ENTRY_W;     // 109
+    localparam int unsigned IB_W      = issue_pkg::IB_ENTRY_W;     // 110
     localparam int unsigned OC_W      = issue_pkg::OUTCOME_W;      // 5
     localparam int unsigned OS_W      = issue_pkg::OUTSTANDING_W;  // 8
 
@@ -81,7 +81,9 @@ module synth_probe_issue_cluster (
     localparam int unsigned F_HDV    = 0;
     localparam int unsigned F_HD1V   = F_HDV    + NW;
     localparam int unsigned F_RDZ    = F_HD1V   + NW;
-    localparam int unsigned F_TSZ    = F_RDZ    + NW;
+    localparam int unsigned F_RCH    = F_RDZ    + NW;
+    localparam int unsigned F_RCC    = F_RCH    + NW;
+    localparam int unsigned F_TSZ    = F_RCC    + NW;
     localparam int unsigned F_TPU    = F_TSZ    + TSZ_W;
     localparam int unsigned F_CSZ    = F_TPU    + TPU_W;
     localparam int unsigned F_CPU    = F_CSZ    + CSZ_W;
@@ -108,7 +110,7 @@ module synth_probe_issue_cluster (
     localparam int unsigned F_FXSW   = F_FXMM   + LANES;
     localparam int unsigned F_FXSD   = F_FXSW   + WARP_W;
     localparam int unsigned F_FXSM   = F_FXSD   + DEST_W;
-    localparam int unsigned CTRL_W   = F_FXSM   + LANES;           // 265
+    localparam int unsigned CTRL_W   = F_FXSM   + LANES;           // 281
 
     logic [CTRL_W-1:0] ctrl_q;
 
@@ -206,6 +208,14 @@ module synth_probe_issue_cluster (
 
     // ---- DUT ---------------------------------------------------------------
     logic [NW-1:0]                  hd_pop;
+
+    // The §2.6 arm face out (the ACT rank's export to `reconv_stack`).
+    logic                           ar_valid;
+    logic [WARP_W-1:0]              ar_warp;
+    logic                           ar_setrpc;
+    logic                           ar_hold;
+    logic [31:0]                    ar_pc;
+    logic [31:0]                    ar_imm;
     logic                           dp_valid_q;
     dispatch_pkg::dispatch_bundle_t dp_bundle_q;
     logic [OPERAND_W-1:0]           dp_op_a_q;
@@ -273,6 +283,14 @@ module synth_probe_issue_cluster (
         .mask_q                    (mask_in),
         .hd_pop                    (hd_pop),
         .rdz_clear                 (ctrl_r_q[F_RDZ +: NW]),
+        .rc_hold                   (ctrl_r_q[F_RCH +: NW]),
+        .rc_clear                  (ctrl_r_q[F_RCC +: NW]),
+        .ar_valid                  (ar_valid),
+        .ar_warp                   (ar_warp),
+        .ar_setrpc                 (ar_setrpc),
+        .ar_hold                   (ar_hold),
+        .ar_pc                     (ar_pc),
+        .ar_imm                    (ar_imm),
         .panic_issue_inhibit       (panic_q),
         .fl_flush                  (flush_q),
         .ten_size_q                (ctrl_r_q[F_TSZ +: TSZ_W]),
@@ -393,6 +411,7 @@ module synth_probe_issue_cluster (
                                   + 12 + 1 + LC_W + LC_W      // sidebands
                                   + 1 + WARP_W                // deactivation
                                   + 1 + WARP_W + DEST_W       // sb set face
+                                  + 1 + WARP_W + 2 + 32 + 32  // §2.6 arm face
                                   + NW * NUM_REGS             // pending plane
                                   + 3 * NW * OS_W;            // counter files
     logic [CAP_W-1:0] out_cap_q;
@@ -418,6 +437,8 @@ module synth_probe_issue_cluster (
                           tmrow_q, shld_valid_q, shld_deadline_q,
                           logical_cycle_q,
                           deact_valid_q, deact_warp_q,
+                          ar_valid, ar_warp, ar_setrpc, ar_hold,
+                          ar_pc, ar_imm,
                           sb_set_en, sb_set_warp, sb_set_reg,
                           pending_q,
                           outstanding_tensor_q, outstanding_copy_q,

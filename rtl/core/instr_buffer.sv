@@ -46,7 +46,7 @@
 // that warp's pop, so the storage is DEPTH * IB_ENTRY_W flops per warp with
 // ONE three-way one-hot select apiece — write, shift, hold — rather than a
 // single-write RAM-like array. At the default geometry that is
-// 8 * 3 * 109 = 2,616 entry flops plus the 24 valid bits, and one level of
+// 8 * 3 * 110 = 2,640 entry flops plus the 24 valid bits, and one level of
 // selection is all that stands between the push face and any of them.
 //
 // ---------------------------------------------------------------------
@@ -200,7 +200,7 @@ module instr_buffer #(
     // `hd_pop` selects between them. The scan is a function of registered
     // state whichever way it is written, so building a shifted image first and
     // scanning THAT puts the pop in series ahead of the scan, ahead of the
-    // per-warp push decode, and ahead of a 109-bit mux — four ranks on the
+    // per-warp push decode, and ahead of a 110-bit mux — four ranks on the
     // path that ends at every entry flop the warp owns. Selecting between two
     // ready answers costs one.
     always_comb begin

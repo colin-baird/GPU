@@ -649,6 +649,7 @@ module decode_unit #(
         dec_entry.is_tensor_writer = t_tmma || t_tmemz || t_tmemld;
         dec_entry.is_cpasync       = t_cpasync;
         dec_entry.is_cpshape       = t_cpshape;
+        dec_entry.is_setrpc        = t_setrpc;
         dec_entry.is_tmemrd        = t_tmemrd;
         dec_entry.is_load          = t_load || t_shldw;
         dec_entry.is_store         = t_store || t_shst;
@@ -658,7 +659,7 @@ module decode_unit #(
     // ---- the pending slot and the push face (§4.2) ------------------------
     // The push candidate is chosen ONCE, off registered state: `pend_valid_q`
     // decides whether this cycle pushes the pending entry or the freshly
-    // decoded one, and it is a flop output, so the 109-bit payload mux and the
+    // decoded one, and it is a flop output, so the 110-bit payload mux and the
     // target-warp mux both stand clear of the redirect compare. (The choice is
     // exhaustive because the two are mutually exclusive by construction: the
     // pull is gated on `pend_valid_q`, so a fresh word is only ever taken with

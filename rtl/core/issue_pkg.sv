@@ -258,6 +258,17 @@ package issue_pkg;
         // CPSHAPE, custom-2 funct3=0x5 (§2.7.1). Issue-stage side-state write
         // of the per-warp copy shape; runs on the ALU with has_rd = 0.
         logic              is_cpshape;
+        // SETRPC, custom-0 funct3=0x5 (§2.6). Issue-stage side-state write of
+        // the per-warp ARMED RPC, whose address is `pc + imm` off this same
+        // entry — the exact peer of is_cpshape, and needed for the same
+        // reason: SETRPC dispatches as an arithmetic ADD with has_rd = 0
+        // (§4.5), so nothing downstream of decode can tell it from a FENCE, a
+        // CPSHAPE or an ADD to x0. The arm is consumed by the NEXT
+        // instruction — a divergent branch takes it, anything else clears it
+        // — so `reconv_stack` reads this off the issue stage rather than the
+        // dispatch face: the issue-consumed ops (BARRIER, TMEMBASE) clear the
+        // arm too, and they never reach dispatch.
+        logic              is_setrpc;
         // TMEMRD, custom-0 funct3=0x2 (§7.1). An ordinary ALU-path op whose
         // ONE gate is the structural row-parity read-port check (§4.3) — it
         // has no counter gate at any outstanding-tensor value.
@@ -284,7 +295,7 @@ package issue_pkg;
     // Width of ib_entry_t, written as the field sum so it is usable in a
     // parameter position on every frontend (dispatch_pkg precedent).
     localparam int IB_ENTRY_W = 32 + UNIT_W + OP_W + 1 + DEST_W + DEST_W
-                              + DEST_W + 32 + 1 + 15;   // 109
+                              + DEST_W + 32 + 1 + 16;   // 110
 
     // ---- per-warp issue diagnostic (TB observability) ----------------------
     // Why each warp did or did not issue on a cycle. Mirrors the sim's

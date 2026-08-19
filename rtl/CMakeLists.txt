@@ -2460,6 +2460,52 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
     endforeach()
 endif()
 
+# --- Warp divergence (spec 2.6): reconv_stack --------------------------------
+# The per-warp active mask, armed rpc and parked-group stack. Its file list
+# carries dispatch_pkg, prim_ram_mlab (the eight per-warp stacks -- the whole of
+# its storage, 56 MLABs / 0 M10K / 0 DSP) and the unit.
+#
+# The DEPTH override covers the elaboration path the default does not: at
+# DEPTH = 4 the two-deep flop cache sits against a stack barely deeper than
+# itself, which is where the sp >= 2 / sp >= 3 address guards actually bite.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME reconv_stack TOP reconv_stack FLIST reconv_stack.f)
+    add_rtl_unit(NAME reconv_stack_shallow TOP reconv_stack FLIST reconv_stack.f
+                 VFLAGS -GDEPTH=4)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # SMOKE coverage only (rtl/CLAUDE.md's settle-first rule -- the unit is in
+    # its exploration window): the reference is a clean-room transcription of
+    # spec 2.6's semantics table and drain loop, never the DUT and never the
+    # simulator. That independence matters more here than elsewhere, because
+    # 2.6 places this state in the FUNCTIONAL model -- so the eventual L3
+    # lockstep's golden model and this reference must be arrived at separately.
+    # The full ladder (directed L1 + SVA, L2 replay, L3 lockstep vs
+    # FunctionalModel's divergence state) is owed at settle. Both X modes.
+    rtl_read_filelist(_RECONV_FILES reconv_stack.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_reconv tb_rtl_reconv_stack_x${xmode})
+        add_executable(${_tb_reconv} tb/reconv_stack/tb_reconv_stack.cpp)
+        target_link_libraries(${_tb_reconv} PRIVATE catch_main)
+        target_include_directories(${_tb_reconv} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common)
+        verilate(${_tb_reconv}
+                 SOURCES ${_RECONV_FILES}
+                 TOP_MODULE reconv_stack
+                 PREFIX Vreconv_stack
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_reconv_stack_x${xmode} COMMAND ${_tb_reconv})
+    endforeach()
+endif()
+
+# reconv_stack fit-probe top (P47): L0 lint + parse like every probe top.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME synth_probe_reconv_stack TOP synth_probe_reconv_stack
+                 FLIST synth_probe_reconv_stack.f)
+endif()
+
 # --- Issue stage (spec 4.3/4.7/4.9/8): warp_scheduler ------------------------
 # The scheduler's own L0 gate is the unit alone (its file list carries
 # dispatch_pkg, issue_pkg, common/prio_lowest_oh and the unit -- no storage

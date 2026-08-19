@@ -35,10 +35,13 @@
 //     presents on those two faces owes the §4.3 bitmap discipline the
 //     scheduler enforces for the ALU: present only at the slot the issue that
 //     produced the result reserved.
-// The front end (fetch/decode's instruction buffers and PC redirect, D4), the
-// reconvergence unit (the active masks and the JOIN outcome, D3) and the
-// panic controller (D5) do not exist; their faces are likewise real ports
-// here, tagged PROVISIONAL.
+// The panic controller (D5) does not exist; its faces are likewise real ports
+// here, tagged PROVISIONAL. The front end (fetch/decode's instruction buffers
+// and PC redirect, D4) and the reconvergence unit (`reconv_stack` — the active
+// masks, the JOIN outcome, and the arm face this node now exports) DO exist
+// but are not composed here yet, so their faces stay TB-driven at this
+// boundary and the D3/D4 tags mean "not yet wired" rather than "not yet
+// built".
 //
 // NO LOGIC LIVES HERE. The only non-instantiation statements are the packed
 // client-major assembly of the arbiter's three-wide fixed-client vectors
@@ -85,6 +88,11 @@ module issue_cluster #(
     // (COMBINATIONAL backward, §4.3) — PROVISIONAL. The other shadow clear,
     // the ALU's correct-resolve, is INTERNAL here.
     input  logic [NUM_WARPS-1:0]                   rdz_clear,
+    // `rc_hold` is `reconv_stack`'s veto on both shadow clears (§2.6) —
+    // PROVISIONAL, the reconvergence unit is not composed here yet. It rides
+    // beside the mask face, whose producer it also is.
+    input  logic [NUM_WARPS-1:0]                   rc_hold,
+    input  logic [NUM_WARPS-1:0]                   rc_clear,
     // Panic control (§4.8.1): `panic_issue_inhibit` COMBINATIONAL backward,
     // `fl_flush` REGISTERED forward. PROVISIONAL (D5). CONTRACT: an inhibit
     // without the same-cycle flush lets the held issue present once more
@@ -164,6 +172,17 @@ module issue_cluster #(
     // The ALU's correct-resolve shadow clear (§4.3, row 5) — consumed
     // INTERNALLY by the scheduler; exported for observability.
     output logic [NUM_WARPS-1:0]                   bs_clear,
+
+    // The §2.6 reconvergence arm face out (REGISTERED forward, the ACT rank):
+    // one pulse per issued instruction, which `reconv_stack` consumes to arm
+    // or clear the per-warp armed rpc. PROVISIONAL — TB-observed until that
+    // unit composes here.
+    output logic                                   ar_valid,
+    output logic [dispatch_pkg::WARP_W-1:0]        ar_warp,
+    output logic                                   ar_setrpc,
+    output logic                                   ar_hold,
+    output logic [31:0]                            ar_pc,
+    output logic [31:0]                            ar_imm,
 
     // ---- writeback client faces in (REGISTERED forward, §4.7) -------------
     // The gather file's load writeback and the SMEM unit's completion,
@@ -323,6 +342,14 @@ module issue_cluster #(
         .deact_warp_q              (deact_warp_q),
         .bs_clear                  (bs_clear),
         .rdz_clear                 (rdz_clear),
+        .rc_hold                   (rc_hold),
+        .rc_clear                  (rc_clear),
+        .ar_valid                  (ar_valid),
+        .ar_warp                   (ar_warp),
+        .ar_setrpc                 (ar_setrpc),
+        .ar_hold                   (ar_hold),
+        .ar_pc                     (ar_pc),
+        .ar_imm                    (ar_imm),
         .panic_issue_inhibit       (panic_issue_inhibit),
         .fl_flush                  (fl_flush),
         .dv_busy_q                 (dv_busy_q),

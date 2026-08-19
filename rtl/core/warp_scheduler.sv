@@ -376,10 +376,12 @@
 // ---------------------------------------------------------------------
 // THE PROVISIONAL PRODUCERS THIS MODULE STANDS ALONE WITHOUT
 //
-// Fetch/decode (the instruction buffers, D4 as revised for the two-deep face),
-// the reconvergence unit (the active masks, D3) and the panic controller (D5)
-// do not exist. Their faces are real ports here, driven by the TB, and each is
-// tagged PROVISIONAL in the port list. Four contracts the future decode side
+// The panic controller (D5) does not exist. Fetch/decode (the instruction
+// buffers, D4 as revised for the two-deep face) and the reconvergence unit
+// (`reconv_stack` — the active masks, D3; also the consumer of this module's
+// `ar_*` arm face and the producer of `rc_hold`/`rc_clear`) DO exist but are
+// not composed with this module yet, so for all three the faces are real ports
+// here, driven by the TB, and each is tagged PROVISIONAL in the port list. Four contracts the future decode side
 // inherits, all relied on by the gates below and none checkable here:
 //   - THE FACE IS TWO DEEP AND ADVANCES BY ONE PER POP. `hd1_*` of cycle N
 //     must be `hd0_*` of cycle N+1 whenever `hd_pop` pulses at N. A buffer
@@ -442,11 +444,12 @@ module warp_scheduler #(
     input  logic [NUM_WARPS-1:0]                   hd1_valid_q,
     input  logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd1_entry_q,
 
-    // Per-warp ACTIVE MASK in (REGISTERED forward). PROVISIONAL: divergence
-    // mask + RPC stack storage is deferred to the front end (D3), so the mask
-    // rides beside the head face as TB-supplied PER-WARP state — it is warp
-    // divergence state, not per-instruction state, so one mask serves both
-    // face entries. Read for exactly two things: the issued bundle's
+    // Per-warp ACTIVE MASK in (REGISTERED forward). Its producer is
+    // `reconv_stack` (§2.6), which owns the mask, the armed rpc and the
+    // parked-group stack; PROVISIONAL here only in the sense that the two are
+    // not composed yet, so the mask arrives TB-supplied at this boundary. It
+    // is warp divergence state, not per-instruction state, so one mask serves
+    // both face entries. Read for exactly two things: the issued bundle's
     // `active_mask`, and §8's fully-inactive-global-load pending suppression.
     input  logic [NUM_WARPS-1:0][dispatch_pkg::LANES-1:0] mask_q,
 
@@ -471,6 +474,41 @@ module warp_scheduler #(
     // not exist. Both are exempt from the freeze (see the header).
     input  logic [NUM_WARPS-1:0]                   bs_clear,
     input  logic [NUM_WARPS-1:0]                   rdz_clear,
+
+    // `rc_hold` is `reconv_stack`'s VETO on those clears (§2.6): the warp's
+    // JOIN has not finished draining its parked-group stack, so its shadow
+    // must stand however the ALU resolved. It exists because `alu_unit`'s
+    // drain counter falls back to a one-cycle resolve when a second
+    // multi-merge collides with one in flight — harmless in the timing model,
+    // which has no stack to pop, and an architectural hole here. Qualifying
+    // the CLEAR costs no term in the §4.3 eligibility scan.
+    input  logic [NUM_WARPS-1:0]                   rc_hold,
+    // `rc_clear` is the matching LATE clear: the cycle that warp's drain
+    // actually finishes. Without it, a vetoed clear on `alu_unit`'s drain-busy
+    // fallback would be the only clear that warp ever got, and the veto would
+    // hang it (`reconv_stack`'s port comment carries the argument).
+    input  logic [NUM_WARPS-1:0]                   rc_clear,
+
+    // ---- reconvergence arm face out (§2.6) --------------------------------
+    // One pulse per ISSUED instruction, off the ACT rank — which is the only
+    // complete, program-ordered view of the instruction stream, because the
+    // issue-consumed ops (BARRIER, TMEMBASE) never reach the dispatch face and
+    // they clear the arm too. `ar_setrpc` arms `reconv_stack` with the
+    // reconvergence address; anything else clears it, EXCEPT `ar_hold` — a
+    // conditional branch, which consumes the arm three cycles later at its own
+    // EX3 resolve and must not lose it at issue.
+    //
+    // The address travels as its two ADDENDS rather than as a sum: both are
+    // already flopped into the bundle register on this rank, so exporting them
+    // costs fan-out, while `pc + imm` would put a 32-bit adder on a stage this
+    // campaign has no slack to spend. `reconv_stack` adds it into its own arm
+    // register, a full cycle away.
+    output logic                                   ar_valid,
+    output logic [issue_pkg::WARP_W-1:0]           ar_warp,
+    output logic                                   ar_setrpc,
+    output logic                                   ar_hold,
+    output logic [31:0]                            ar_pc,
+    output logic [31:0]                            ar_imm,
 
     // ---- panic control in -------------------------------------------------
     // `panic_issue_inhibit` COMBINATIONAL backward, top-of-cycle (row 23);
@@ -1011,7 +1049,8 @@ module warp_scheduler #(
                                   ce.is_twait, ce.is_cpwait, ce.is_ebreak,
                                   ce.is_invalid, ce.is_ecall,
                                   ce.shadow_setting, ce.is_tensor_writer,
-                                  ce.is_cpasync, ce.is_cpshape, ce.is_tmemrd,
+                                  ce.is_cpasync, ce.is_cpshape, ce.is_setrpc,
+                                  ce.is_tmemrd,
                                   ce.is_load, ce.is_store, ce.is_shared};
     end
     endgenerate
@@ -1269,11 +1308,15 @@ module warp_scheduler #(
             // `op[7]`); `is_ecall` gates nothing because ECALL dispatches like
             // any SYSTEM op and retires on the `deact_*` face; `is_cpshape`
             // gates nothing because CPSHAPE dispatches to the ALU and its
-            // shape write is dispatch-side (§2.7.1; module header). `pc`,
+            // shape write is dispatch-side (§2.7.1; module header);
+            // `is_setrpc` is read on the ACT rank alone, where the §2.6 arm
+            // face is driven, and gates nothing here — SETRPC is an ordinary
+            // ALU op that never enters the branch shadow. `pc`,
             // `op`, `rs1`, `rs2` and `imm`'s upper bits ride the bundle out of
             // the CAPTURED copy in the ACT rank, never from here.
             assign unused_ent_bits[gw][gk] = e.predicted_taken ^ e.is_ecall
-                                           ^ e.is_cpshape ^ (^e.pc) ^ (^e.op)
+                                           ^ e.is_cpshape ^ e.is_setrpc
+                                           ^ (^e.pc) ^ (^e.op)
                                            ^ (^e.imm[31:12]);
 
             // §4.7's x0 rule: an op with no rd, or rd == x0, writes nothing,
@@ -1554,7 +1597,8 @@ module warp_scheduler #(
                                   e1.is_barrier, e1.is_cpwait, e1.is_tmembase,
                                   e1.is_ebreak, e1.is_invalid, e1.is_ecall,
                                   e1.shadow_setting, e1.is_tensor_writer,
-                                  e1.is_cpasync, e1.is_cpshape, e1.is_tmemrd,
+                                  e1.is_cpasync, e1.is_cpshape, e1.is_setrpc,
+                                  e1.is_tmemrd,
                                   e1.imm[31:12]};
         logic h1_wb;
         assign h1_wb = e1.has_rd && (e1.rd != {DEST_W{1'b0}});
@@ -2072,7 +2116,8 @@ module warp_scheduler #(
         if (!rst_n || fl_flush) begin
             shadow_q <= '0;
         end else begin
-            shadow_q <= (shadow_q & ~(bs_clear | rdz_clear))
+            shadow_q <= (shadow_q
+                         & ~(((bs_clear | rdz_clear) & ~rc_hold) | rc_clear))
                       | (run ? (sel_oh & lv_shadow_set) : {NUM_WARPS{1'b0}});
         end
     end
@@ -2245,6 +2290,18 @@ module warp_scheduler #(
                               ae.is_tensor_writer, ae.is_cpasync,
                               ae.is_cpshape, ae.is_tmemrd, ae.is_load,
                               ae.is_store, ae.is_shared};
+
+    // ---- the §2.6 arm face (header) ----------------------------------------
+    // Pure export off this rank: the issue pulse, the winner's warp, the one
+    // pre-decoded flag `reconv_stack` needs, the conditional-branch test, and
+    // the two addends of the reconvergence address.
+    assign ar_valid  = act;
+    assign ar_warp   = a_warp;
+    assign ar_setrpc = ae.is_setrpc;
+    assign ar_hold   = (ae.unit == dispatch_pkg::UNIT_ALU)
+                    && (ae.op[9:8] == dispatch_pkg::ALU_CLS_BRANCH);
+    assign ar_pc     = ae.pc;
+    assign ar_imm    = ae.imm;
 
     // The issue face's payload, packed in `dispatch_bundle_t`'s field
     // declaration order (MSB first). Packing rather than per-field assignment

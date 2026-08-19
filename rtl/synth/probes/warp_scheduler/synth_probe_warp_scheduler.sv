@@ -68,7 +68,7 @@ module synth_probe_warp_scheduler (
     localparam int unsigned NUM_REGS = dispatch_pkg::NUM_REGS;    // 32
     localparam int unsigned LANES    = dispatch_pkg::LANES;       // 32
     localparam int unsigned BUNDLE_W = dispatch_pkg::BUNDLE_W;    // 128
-    localparam int unsigned IB_W     = issue_pkg::IB_ENTRY_W;     // 109
+    localparam int unsigned IB_W     = issue_pkg::IB_ENTRY_W;     // 110
     localparam int unsigned OC_W     = issue_pkg::OUTCOME_W;      // 5
     localparam int unsigned OS_W     = issue_pkg::OUTSTANDING_W;  // 8
 
@@ -93,7 +93,9 @@ module synth_probe_warp_scheduler (
     localparam int unsigned F_HD1V   = F_HDV    + NW;
     localparam int unsigned F_BSC    = F_HD1V   + NW;
     localparam int unsigned F_RDZ    = F_BSC    + NW;
-    localparam int unsigned F_DEACTW = F_RDZ    + NW;
+    localparam int unsigned F_RCH    = F_RDZ    + NW;
+    localparam int unsigned F_RCC    = F_RCH    + NW;
+    localparam int unsigned F_DEACTW = F_RCC    + NW;
     localparam int unsigned F_TSZ    = F_DEACTW + WARP_W;
     localparam int unsigned F_TPU    = F_TSZ    + TSZ_W;
     localparam int unsigned F_CSZ    = F_TPU    + TPU_W;
@@ -109,7 +111,7 @@ module synth_probe_warp_scheduler (
     localparam int unsigned F_CCW    = F_TCW    + WARP_W;
     localparam int unsigned F_GDW    = F_CCW    + WARP_W;
     localparam int unsigned F_ERW    = F_GDW    + WARP_W;
-    localparam int unsigned CTRL_W   = F_ERW    + WARP_W;          // 99
+    localparam int unsigned CTRL_W   = F_ERW    + WARP_W;          // 115
 
     logic [CTRL_W-1:0] ctrl_q;
 
@@ -227,6 +229,14 @@ module synth_probe_warp_scheduler (
     logic [WARP_W-1:0]                  cinc_warp;
     logic                               linc_en;
     logic [WARP_W-1:0]                  linc_warp;
+    // The §2.6 arm face out (the ACT rank's export to `reconv_stack`).
+    logic                               ar_valid;
+    logic [WARP_W-1:0]                  ar_warp;
+    logic                               ar_setrpc;
+    logic                               ar_hold;
+    logic [31:0]                        ar_pc;
+    logic [31:0]                        ar_imm;
+
     logic [NW-1:0][NUM_REGS-1:0]        pending_q;
     logic [NW-1:0][OS_W-1:0]            outstanding_tensor_q;
     logic [NW-1:0][OS_W-1:0]            outstanding_copy_q;
@@ -253,6 +263,14 @@ module synth_probe_warp_scheduler (
         .deact_warp_q              (ctrl_r_q[F_DEACTW +: WARP_W]),
         .bs_clear                  (ctrl_r_q[F_BSC +: NW]),
         .rdz_clear                 (ctrl_r_q[F_RDZ +: NW]),
+        .rc_hold                   (ctrl_r_q[F_RCH +: NW]),
+        .rc_clear                  (ctrl_r_q[F_RCC +: NW]),
+        .ar_valid                  (ar_valid),
+        .ar_warp                   (ar_warp),
+        .ar_setrpc                 (ar_setrpc),
+        .ar_hold                   (ar_hold),
+        .ar_pc                     (ar_pc),
+        .ar_imm                    (ar_imm),
         .panic_issue_inhibit       (panic_q),
         .fl_flush                  (flush_q),
         .dv_busy_q                 (dv_busy_q),
@@ -338,6 +356,7 @@ module synth_probe_warp_scheduler (
                                   + 1 + WARP_W + 4           // fault face
                                   + NW * OC_W                // diagnostics
                                   + 1 + WARP_W + DEST_W      // sb set face
+                                  + 1 + WARP_W + 2 + 32 + 32 // §2.6 arm face
                                   + 3 * (1 + WARP_W)         // the increments
                                   + NW * NUM_REGS            // pending plane
                                   + 3 * NW * OS_W;           // counter files
@@ -353,6 +372,8 @@ module synth_probe_warp_scheduler (
                           pf_valid_q, pf_warp_q, pf_cause_q,
                           diag_q,
                           sb_set_en, sb_set_warp, sb_set_reg,
+                          ar_valid, ar_warp, ar_setrpc, ar_hold,
+                          ar_pc, ar_imm,
                           tinc_en, tinc_warp,
                           cinc_en, cinc_warp,
                           linc_en, linc_warp,

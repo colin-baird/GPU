@@ -94,7 +94,7 @@ module synth_probe_frontend_cluster (
     // and would price a face that does not exist.
     localparam int unsigned NW       = issue_pkg::NUM_WARPS;      // 8
     localparam int unsigned WARP_W   = issue_pkg::WARP_W;         // 3
-    localparam int unsigned IB_W     = issue_pkg::IB_ENTRY_W;     // 109
+    localparam int unsigned IB_W     = issue_pkg::IB_ENTRY_W;     // 110
     localparam int unsigned IB_DEPTH = 3;                         // §4.2 default
     localparam int unsigned IM_WORDS = 2048;                      // §4.1 default
     localparam int unsigned IM_AW    = $clog2(IM_WORDS);          // 11

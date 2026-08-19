@@ -123,7 +123,7 @@ Entry unpack_entry(const uint32_t* words, int warp) {
 
 // A distinct entry per tag. Every field the face carries varies with the tag
 // (within its declared width), so `same_entry` discriminates on the whole
-// 109-bit payload rather than on a single marker field -- a buffer that
+// 110-bit payload rather than on a single marker field -- a buffer that
 // shifted only part of an entry would be caught.
 Entry tagged(uint32_t tag) {
     Entry e;
