@@ -24,8 +24,8 @@
 //   consumes, shadowed here through three ranks with the ALU's own advance
 //   rule, so this unit knows which cycle is a `JOIN`'s EX3 resolve. That is
 //   `alu_unit`'s stated input contract for `jn_*`: "stands during every JOIN's
-//   RESOLVE cycle (EX3 — two cycles after the dispatch face presented it),
-//   held through a wb_stall re-presentation".
+//   RESOLVE cycle (EX3 — the third cycle after the dispatch face presented
+//   it), held through a wb_stall re-presentation".
 //
 //   ALU RESOLVE FACES (COMBINATIONAL, the EX3 cycle). `dv_push_*` in (the
 //   divergent branch's parked group) and `jn_*` out (the JOIN answer). Both
@@ -133,6 +133,43 @@
 // read the two are the same value.
 //
 // ---------------------------------------------------------------------
+// THE REDIRECT-CHANNEL GRANT — WHY A FINAL POP CAN WAIT
+//
+// §4.2 carries ONE redirect per cycle end to end: one warp's PC write, one
+// buffer flush, one pending-entry drop. The walk gives this unit a redirect
+// producer of its own (ledger D1's final-pop switch), and two collisions
+// follow that the resolve faces' one-op-per-cycle exclusivity does NOT cover,
+// because a walk is decoupled from the ALU pipe:
+//
+//   - THE ALU'S OWN REDIRECT. While warp A walks, every other warp keeps
+//     flowing through the ALU, and one of them can resolve a mispredict or a
+//     JOIN_SWITCH on exactly A's final-pop cycle.
+//   - ANOTHER WALK. Walks are per-warp and concurrent (a second deep JOIN
+//     resolves into the ALU's drain-busy fallback and this unit arms its own
+//     walk regardless — the D3 scenario), so two switch-ending final pops can
+//     land on one cycle, and an unarbitrated output would silently drop one —
+//     a lost flush, not a lost cycle.
+//
+// The resolution is a GRANT on the shared channel, with a fixed priority: the
+// ALU first — its redirect is a resolve-cycle transient with no deferral
+// mechanism — then the lowest-indexed wanting walk. A switch-ending final pop
+// that loses the grant simply DOES NOT HAPPEN that cycle: the walk holds
+// (`wk_defer`), retries next cycle off unchanged state, and `rc_hold` spans
+// the deferral so the warp's shadow cannot clear while its redirect is still
+// owed. Merge-ending final pops assert no redirect and never wait.
+//
+// Deferral is BOUNDED, not merely fair: each walking warp claims the channel
+// at most once (its walk then ends), and a warp whose redirect claims a cycle
+// is then absent from EX3 for its whole refill-and-resolve window — several
+// cycles — so the ALU's claim rate is bounded below one per cycle and a free
+// cycle arrives within a warp-count-bounded window.
+//
+// The deferred cycles fold into ledger D1 (they exist only on D1's already-
+// divergent path), and the composition contract falls out of the mask: this
+// unit's `rdr_valid` and `alu_unit`'s are never high together, so the two
+// faces merge downstream as a plain OR.
+//
+// ---------------------------------------------------------------------
 // THE ARM IS ISSUE-ORDERED AND THE BRANCH IS EXCLUDED FROM THE CLEAR
 //
 // §2.6: `SETRPC` sets the arm, the next instruction consumes it (a divergent
@@ -170,7 +207,8 @@
 // policy; realigned once at this unit's convergence)
 //
 //   D1  A SPENT RUN OF >= 2 THAT TERMINATES IN A SWITCH costs `run` cycles
-//       here and ONE cycle in the timing model. The functional model reports
+//       here — plus any redirect-channel grant deferrals (header) — and ONE
+//       cycle in the timing model. The functional model reports
 //       merge-then-switch as JOIN_SWITCH with `join_entries_drained` left at 0
 //       (functional_model.cpp:969-970), so the sim charges one cycle whatever
 //       the run length. This unit cannot: everything below `nxt_q` is in the
@@ -265,12 +303,23 @@ module reconv_stack #(
 
     // ---- JOIN answer out (COMBINATIONAL, the EX3 cycle, §2.6) -------------
     // `alu_unit`'s `jn_*` face. `jn_valid` stands through a stalled
-    // re-presentation (the state update does not, so the recomputed answer is
-    // bit-identical).
+    // re-presentation, and that is the WHOLE of the contract: the state update
+    // fired once, at the first presentation's edge (`jn_fire`), so the fields
+    // a re-presentation carries are recomputed from POST-UPDATE flops and mean
+    // nothing. The ALU never reads them — every consumer of this answer sits
+    // behind its `!was_stalled_q` dedup — and no future consumer may either.
     output logic                                   jn_valid,
     output dispatch_pkg::alu_join_e                jn_outcome,
     output logic [31:0]                            jn_next_pc,
     output logic [dispatch_pkg::JOIN_N_W-1:0]      jn_drain_n,
+
+    // ---- redirect-channel claim in (COMBINATIONAL, the EX3 cycle, §4.2) ---
+    // High exactly when `alu_unit` asserts its own `rdr_*` this cycle — wired
+    // to that unit's `rdr_valid` at composition, TB-driven today. §4.2 has ONE
+    // redirect per cycle end to end and the ALU's cannot be deferred, so it
+    // owns the channel: a walk's switch-ending final pop holds while this
+    // stands (THE REDIRECT-CHANNEL GRANT in the header).
+    input  logic                                   rdr_busy,
 
     // ---- per-warp active mask out (REGISTERED forward, §4.3) -------------
     output logic [NUM_WARPS-1:0][dispatch_pkg::LANES-1:0] mask_q,
@@ -296,6 +345,9 @@ module reconv_stack #(
     // Asserted on the final pop of a >= 2-entry walk that ends at a live
     // entry. A run == 1 merge-then-switch redirects through the ALU's own
     // `rdr_*` on the JN_SWITCH answer instead and never lights this up.
+    // NEVER high while `rdr_busy` stands, and never for two warps at once —
+    // the grant (header) forces both — so the composed machine merges this
+    // face with `alu_unit`'s as a plain OR.
     output logic                                   rdr_valid,
     output logic [dispatch_pkg::WARP_W-1:0]        rdr_warp,
     output logic [31:0]                            rdr_target,
@@ -453,6 +505,13 @@ module reconv_stack #(
     logic [NUM_WARPS-1:0] w_norpc;     // push with no armed rpc (cause 0x6)
     logic [NUM_WARPS-1:0] w_pushok;    // a push that is not a panic
 
+    // The redirect-channel grant (header): a switch-ending final pop WANTS the
+    // channel, HOLDS it when granted, and DEFERS — no pop, no state change —
+    // when the ALU or a lower-indexed walk claims the cycle.
+    logic [NUM_WARPS-1:0] wk_rdr_want;
+    logic [NUM_WARPS-1:0] wk_rdr_gnt;
+    logic [NUM_WARPS-1:0] wk_defer;
+
     // The address this warp is draining against: the resolving JOIN's own PC,
     // or the walk's latched copy of it.
     logic [NUM_WARPS-1:0][31:0]      w_addr;
@@ -477,9 +536,19 @@ module reconv_stack #(
         assign w_jres[w] = jn_fire && (s2_warp_q == WID);
         // The walk advance is stall-gated in lockstep with `alu_unit`'s drain
         // counter; its ARM (the resolve cycle's own pop) is not — the ALU arms
-        // unconditionally too, so the two counts stay aligned across a stall
-        // that lands on a resolve.
-        assign w_walk[w] = wk_active_q[w] && !wb_stall;
+        // unconditionally too. A grant deferral (header) makes the walk LAG
+        // the ALU's counter, whose final-pop clear then arrives early and is
+        // vetoed by `rc_hold`; `rc_clear` on the walk's real last pop is what
+        // releases the warp — the same division of labour D3 built for the
+        // drain-busy fallback.
+        assign w_walk[w] = wk_active_q[w] && !wb_stall && !wk_defer[w];
+
+        // The channel want: the walk's next advance is its final pop AND that
+        // pop will end in a switch (`w_nxttake` reads the walk's latched rpc
+        // while the walk is active). A merge-ending final pop asserts no
+        // redirect and never waits.
+        assign wk_rdr_want[w] = wk_active_q[w] && (wk_left_q[w] == RUN_ONE)
+                             && w_nxttake[w];
 
         assign w_addr[w] = w_jres[w] ? s2_pc_q : wk_rpc_q[w];
         assign w_run[w]  = run_q[w];
@@ -551,6 +620,25 @@ module reconv_stack #(
         /* verilator lint_on UNUSEDSIGNAL */
         assign unused_nxt = ^{nxt_l.restore_mask, nxt_l.run_below};
     end
+
+    // =========================================================================
+    // The redirect-channel grant (header)
+    // =========================================================================
+    // The ALU's claim masks every want; among the rest the lowest index wins —
+    // any fixed rule serves, since deferral is bounded either way (header).
+    // The shared encoder's zero-in/zero-out clause is exactly the masked idle
+    // case, and the one-hot is consumed as a mask, never as an index.
+    logic [NUM_WARPS-1:0] wk_rdr_req;
+    assign wk_rdr_req = rdr_busy ? {NUM_WARPS{1'b0}} : wk_rdr_want;
+
+    prio_lowest_oh #(
+        .WIDTH  (NUM_WARPS)
+    ) u_rdr_gnt (
+        .in_vec (wk_rdr_req),
+        .out_oh (wk_rdr_gnt)
+    );
+
+    assign wk_defer = wk_rdr_want & ~wk_rdr_gnt;
 
     // =========================================================================
     // The per-warp stacks (rule 2: storage through an rtl/prim/ wrapper)
@@ -839,12 +927,14 @@ module reconv_stack #(
     end
 
     // The shadow-clear veto and its matching late clear (ledger D3; the port
-    // comment carries the argument). `rc_hold` covers the cycles with pops
-    // still owed AFTER them — the resolve cycle of a deep drain, and every
-    // walk cycle but the last — and must stand on the resolve cycle because
-    // that is where `alu_unit` clears when its own drain counter is busy with
-    // another warp. `rc_clear` pulses on the final pop, which is the cycle the
-    // ALU's own counter would have cleared on had it armed.
+    // comment carries the argument). `rc_hold` covers every cycle with drain
+    // work still owed after it — the resolve cycle of a deep drain, and every
+    // walk cycle that is not the COMPLETING pop, grant deferrals and wb_stall
+    // freezes included. It must stand on the resolve cycle because that is
+    // where `alu_unit` clears when its own drain counter is busy with another
+    // warp, and across a deferral because the ALU's counter, which knows
+    // nothing of the grant, fires its final-pop clear early there. `rc_clear`
+    // pulses on the walk's real last pop.
     always_comb begin
         rc_hold  = '0;
         rc_clear = '0;
@@ -852,7 +942,7 @@ module reconv_stack #(
             if (w_deep[w]) begin
                 rc_hold[w] = 1'b1;
             end
-            if (wk_active_q[w] && (wk_left_q[w] > RUN_ONE)) begin
+            if (wk_active_q[w] && !w_last[w]) begin
                 rc_hold[w] = 1'b1;
             end
             if (w_last[w]) begin
@@ -864,7 +954,9 @@ module reconv_stack #(
     // The deep-drain redirect (ledger D1): the walk's final pop landed on a
     // live entry, so this JOIN is architecturally a SWITCH whose target the
     // ALU was never told. A run == 1 merge-then-switch went out on the JOIN
-    // answer above and does not appear here.
+    // answer above and does not appear here. The grant makes `w_last &&
+    // w_popswitch` at-most-one-hot across warps and never concurrent with the
+    // ALU's redirect, so the loop below is an encode, not an arbitration.
     always_comb begin
         rdr_valid  = 1'b0;
         rdr_warp   = '0;

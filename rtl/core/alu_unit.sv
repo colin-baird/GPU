@@ -104,10 +104,10 @@
 // bring-up):
 //   jn_*        JOIN outcome in — the future reconvergence-stack unit's
 //               resolve answer (§2.6). INPUT CONTRACT: jn_valid stands
-//               during every JOIN's RESOLVE cycle (EX3 — two cycles after
-//               the dispatch face presented it) with the outcome fields
-//               beside it, held through a wb_stall re-presentation (the
-//               opcol hold discipline).
+//               during every JOIN's RESOLVE cycle (EX3 — the third cycle
+//               after the dispatch face presented it) with the outcome
+//               fields beside it, held through a wb_stall re-presentation
+//               (the opcol hold discipline).
 //   dv_push_*   divergence push out — the future stack unit's write
 //               ({other_pc, other_mask, restore_mask}; it adds the armed
 //               rpc itself, §2.6).

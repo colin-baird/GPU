@@ -188,6 +188,7 @@ public:
         dut_.wb_stall = 0;
         dut_.was_stalled_q = 0;
         dut_.dv_push = 0;
+        dut_.rdr_busy = 0;
         clear_bundle();
     }
 
@@ -219,10 +220,11 @@ public:
         idle();
     }
 
-    // Present an op on the dispatch face and run it to its resolve cycle,
-    // leaving the DUT settled ON that cycle so the caller can drive the ALU's
-    // resolve-cycle faces and read the answer.
-    int present_to_resolve(int w, uint32_t pc, uint32_t op) {
+    // Present an op on the dispatch face for exactly one cycle. The op enters
+    // rank s0 at this call's edge; the caller owns the pipe from there --
+    // which is how two warps' ops are put in flight together (they occupy
+    // different ranks, exactly as the real dispatch face would deliver them).
+    void present(int w, uint32_t pc, uint32_t op) {
         Bundle b;
         b.warp = static_cast<uint32_t>(w);
         b.pc = pc;
@@ -237,6 +239,13 @@ public:
         tick();
         dut_.dp_valid_q = 0;
         clear_bundle();
+    }
+
+    // Present an op on the dispatch face and run it to its resolve cycle,
+    // leaving the DUT settled ON that cycle so the caller can drive the ALU's
+    // resolve-cycle faces and read the answer.
+    int present_to_resolve(int w, uint32_t pc, uint32_t op) {
+        present(w, pc, op);
         // The presentation edge above loaded rank s0; two more edges carry it
         // to s2, which is the resolve cycle -- three edges from the dispatch
         // face in total, matching alu_unit's e0/e1/e2 exactly (this unit's
@@ -298,6 +307,51 @@ Reference::JoinResult resolve_join(Driver& drv, Vreconv_stack& dut, int w,
     // Let any walk finish (ledger D1: one cycle per popped entry).
     for (int i = 0; i < 40; i++) drv.tick();
     return got;
+}
+
+// The parked mask of every live bottom entry `build_spent_run_over_live`
+// leaves on a stack -- what the deep JOIN's final switch restores.
+constexpr uint32_t kMaskLive = 0xFFFF0000u;
+
+// Build a warp's stack as one LIVE entry under a run of `n_spent` SPENT
+// entries, all tagged `rpc` -- the shape whose next JOIN is a deep
+// merge-then-switch (ledger D1: a resolve pop plus a walk, ending in the D1
+// redirect). Each spent entry is made by parking it live and switching into
+// it, which is also what chains `run_below` so the run count accumulates.
+// Returns the live bottom entry's resume PC; its parked mask is kMaskLive.
+uint32_t build_spent_run_over_live(Driver& drv, Vreconv_stack& dut,
+                                   Reference& ref, int w, uint32_t rpc,
+                                   uint32_t base_pc, int n_spent) {
+    // Each level's taken mask is a proper non-empty subset of the mask active
+    // at that level (post-switch, the active mask is the previous level's
+    // taken mask), so every branch in the build genuinely diverges.
+    static const uint32_t kTaken[4] = {kMaskLive, 0x0000FF00u, 0x0000F000u,
+                                       0x0000C000u};
+    REQUIRE(n_spent >= 1);
+    REQUIRE(n_spent <= 3);
+    const uint32_t live_pc = base_pc + 0x40u;
+
+    // The bottom entry: parked live, never switched into during the build.
+    drv.issue(w, true, false, rpc);
+    ref.issue(w, true, false, rpc);
+    drv.issue(w, false, true, 0);
+    ref.issue(w, false, true, 0);
+    diverge(drv, dut, ref, w, base_pc, live_pc, kTaken[0]);
+
+    for (int i = 1; i <= n_spent; i++) {
+        const uint32_t off = 0x10u * static_cast<uint32_t>(i);
+        drv.issue(w, true, false, rpc);
+        ref.issue(w, true, false, rpc);
+        drv.issue(w, false, true, 0);
+        ref.issue(w, false, true, 0);
+        diverge(drv, dut, ref, w, base_pc + off, live_pc + off, kTaken[i]);
+        const Reference::JoinResult got = resolve_join(drv, dut, w, rpc);
+        const Reference::JoinResult exp = ref.join(w, rpc);
+        REQUIRE(got.outcome == kJnSwitch);
+        REQUIRE(exp.outcome == kJnSwitch);
+        REQUIRE(drv.mask(w) == ref.mask[w]);
+    }
+    return live_pc;
 }
 
 }  // namespace
@@ -618,6 +672,153 @@ TEST_CASE("reconv_stack: a deep drain holds the shadow, then clears it exactly o
     REQUIRE(exp.drained == 2);
     REQUIRE(drv.mask(w) == ref.mask[w]);
     REQUIRE(drv.mask(w) == kFullMask);
+}
+
+TEST_CASE("reconv_stack: a switch-ending final pop defers while the redirect channel is claimed",
+          "[reconv_stack]") {
+    Vreconv_stack dut;
+    Driver drv(dut);
+    drv.launch(0xFF);
+    Reference ref;
+
+    const int w = 3;
+    const uint32_t kJ = 0x9400;
+
+    const uint32_t live_pc =
+        build_spent_run_over_live(drv, dut, ref, w, kJ, 0x9000, 2);
+
+    // The deep JOIN: a two-entry merge whose walk ends at the live bottom
+    // entry -- the D1 redirect. §4.2 carries one redirect per cycle end to
+    // end, so while the ALU claims the channel the final pop must HOLD:
+    // completing it would either drop this redirect on the floor (a lost
+    // flush -- the mask switches but the PC never does) or collide with the
+    // ALU's own.
+    drv.present_to_resolve(w, kJ, kOpJoin);
+    REQUIRE(dut.jn_valid == 1);
+    REQUIRE(dut.jn_outcome == kJnMerge);
+    REQUIRE(dut.jn_drain_n == 2);
+    REQUIRE(((dut.rc_hold >> w) & 1u) == 1u);
+
+    drv.tick();   // the resolve edge commits the first pop; the walk begins
+    drv.idle();
+
+    // The ALU holds the channel for two cycles: the deferral repeats, the
+    // shadow stays held, and nothing clears.
+    for (int i = 0; i < 2; i++) {
+        INFO("deferral cycle " << i);
+        dut.rdr_busy = 1;
+        dut.eval();
+        REQUIRE(dut.rdr_valid == 0);
+        REQUIRE(((dut.rc_hold >> w) & 1u) == 1u);
+        REQUIRE(dut.rc_clear == 0);
+        drv.tick();
+    }
+
+    // The channel frees: the final pop completes, redirects to the live
+    // entry's resume PC, and releases the shadow -- exactly once.
+    dut.rdr_busy = 0;
+    dut.eval();
+    REQUIRE(dut.rdr_valid == 1);
+    REQUIRE(dut.rdr_warp == static_cast<uint32_t>(w));
+    REQUIRE(dut.rdr_target == live_pc);
+    REQUIRE(((dut.rc_clear >> w) & 1u) == 1u);
+    REQUIRE(((dut.rc_hold >> w) & 1u) == 0u);
+    drv.tick();
+    dut.eval();
+    REQUIRE(dut.rdr_valid == 0);
+    REQUIRE(dut.rc_hold == 0);
+    REQUIRE(dut.rc_clear == 0);
+
+    // The architectural end state is the reference's merge-then-switch.
+    const Reference::JoinResult exp = ref.join(w, kJ);
+    REQUIRE(exp.outcome == kJnSwitch);
+    REQUIRE(exp.next_pc == live_pc);
+    REQUIRE(drv.mask(w) == ref.mask[w]);
+    REQUIRE(drv.mask(w) == kMaskLive);
+}
+
+TEST_CASE("reconv_stack: two concurrent walks serialize their final switches on the grant",
+          "[reconv_stack]") {
+    Vreconv_stack dut;
+    Driver drv(dut);
+    drv.launch(0xFF);
+    Reference ref;
+
+    // Warp A's walk is one cycle longer than warp B's and starts one cycle
+    // earlier, so both final pops land on the SAME cycle -- two switch-ending
+    // walks wanting the one redirect channel at once. Reachable whenever a
+    // second deep JOIN resolves into alu_unit's drain-busy fallback (ledger
+    // D3); an unarbitrated output would silently drop one warp's redirect,
+    // switching its mask while its PC stays on the fall-through path.
+    const int wa = 2;
+    const int wb = 5;
+    const uint32_t kJa = 0xA400;
+    const uint32_t kJb = 0xB400;
+
+    const uint32_t live_a =
+        build_spent_run_over_live(drv, dut, ref, wa, kJa, 0xA000, 3);
+    const uint32_t live_b =
+        build_spent_run_over_live(drv, dut, ref, wb, kJb, 0xB000, 2);
+
+    // Pipeline the two deep JOINs one cycle apart: A resolves first (run 3 =
+    // a resolve pop + 2 walk cycles), B one cycle later (run 2 = a resolve
+    // pop + 1 walk cycle).
+    drv.present(wa, kJa, kOpJoin);
+    drv.present(wb, kJb, kOpJoin);
+    drv.tick();
+    dut.eval();
+    // A's resolve cycle.
+    REQUIRE(dut.jn_valid == 1);
+    REQUIRE(dut.jn_outcome == kJnMerge);
+    REQUIRE(dut.jn_drain_n == 3);
+    REQUIRE(dut.rc_hold == (1u << wa));
+
+    drv.tick();
+    dut.eval();
+    // B's resolve cycle; A's first walk cycle.
+    REQUIRE(dut.jn_valid == 1);
+    REQUIRE(dut.jn_outcome == kJnMerge);
+    REQUIRE(dut.jn_drain_n == 2);
+    REQUIRE(dut.rc_hold == ((1u << wa) | (1u << wb)));
+    REQUIRE(dut.rdr_valid == 0);
+
+    drv.tick();
+    dut.eval();
+    // THE COLLISION CYCLE: both walks stand at their final, switch-ending
+    // pop. The grant lets exactly one through -- the lowest index -- and
+    // holds the other, shadow included.
+    REQUIRE(dut.rdr_valid == 1);
+    REQUIRE(dut.rdr_warp == static_cast<uint32_t>(wa));
+    REQUIRE(dut.rdr_target == live_a);
+    REQUIRE(dut.rc_clear == (1u << wa));
+    REQUIRE(dut.rc_hold == (1u << wb));
+
+    drv.tick();
+    dut.eval();
+    // The deferred walk completes one cycle later, alone on the channel.
+    REQUIRE(dut.rdr_valid == 1);
+    REQUIRE(dut.rdr_warp == static_cast<uint32_t>(wb));
+    REQUIRE(dut.rdr_target == live_b);
+    REQUIRE(dut.rc_clear == (1u << wb));
+    REQUIRE(dut.rc_hold == 0);
+
+    drv.tick();
+    dut.eval();
+    REQUIRE(dut.rdr_valid == 0);
+    REQUIRE(dut.rc_hold == 0);
+    REQUIRE(dut.rc_clear == 0);
+
+    // Both warps end at the reference's merge-then-switch state.
+    Reference::JoinResult exp = ref.join(wa, kJa);
+    REQUIRE(exp.outcome == kJnSwitch);
+    REQUIRE(exp.next_pc == live_a);
+    exp = ref.join(wb, kJb);
+    REQUIRE(exp.outcome == kJnSwitch);
+    REQUIRE(exp.next_pc == live_b);
+    REQUIRE(drv.mask(wa) == ref.mask[wa]);
+    REQUIRE(drv.mask(wb) == ref.mask[wb]);
+    REQUIRE(drv.mask(wa) == kMaskLive);
+    REQUIRE(drv.mask(wb) == kMaskLive);
 }
 
 TEST_CASE("reconv_stack: warps are independent under interleaved traffic",

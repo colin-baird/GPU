@@ -224,6 +224,26 @@ number. Nothing forces that reading, and the alternative — keeping the sim and
 accepting a permanent RTL-side overcharge on a rare path — is a legitimate call
 the user may prefer once the path's real frequency is known.
 
+**Amendment 2026-08-19 (from the post-landing front-end review): the D1
+redirect goes out through a REDIRECT-CHANNEL GRANT.** As landed, the plan's
+"asserts the redirect itself on the final pop" ignored that §4.2 carries one
+redirect per cycle end to end while the walk is decoupled from the ALU pipe.
+The review surfaced two reachable collisions — the ALU redirecting for another
+warp on the walk's final-pop cycle (a coincidence class `alu_unit`'s `bs_clear`
+comment already acknowledged, handled there only because the clear is a per-warp
+vector), and two concurrent walks (reachable via D3's drain-busy fallback)
+whose switch-ending final pops land together, where the output loop's
+last-writer-wins would have silently dropped one warp's flush. The fix: a new
+`rdr_busy` input (the ALU's `rdr_valid` at composition) and a lowest-index
+grant over the wanting walks; a losing switch-ending final pop defers — no pop,
+no state change, `rc_hold` spanning the deferral, `rc_clear` on the real last
+pop (the D3 division of labour, reused). Deferral is bounded, merge-ending
+final pops never wait, and the two `rdr_*` faces are never concurrent, so they
+compose as a plain OR. The deferred cycles fold into this D1 entry. Two
+directed smoke cases pin the grant (suite 8/329 → 10/415); both mutation-checked
+in a one-off sweep (2/2), with the gate-deletion mutant failing `-Wall` lint
+outright.
+
 **D3 — the `rc_hold` / `rc_clear` shadow-clear pair has no sim counterpart.**
 `alu_unit`'s drain counter falls back to a one-cycle resolve when a second
 multi-merge collides with one in flight. In the timing model that is only an

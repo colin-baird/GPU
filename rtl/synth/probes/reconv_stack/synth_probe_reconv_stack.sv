@@ -92,6 +92,7 @@ module synth_probe_reconv_stack (
     logic dv_push_q;
     logic stall_q;
     logic wass_q;
+    logic rdrb_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -104,6 +105,7 @@ module synth_probe_reconv_stack (
             dv_push_q <= 1'b0;
             stall_q   <= 1'b0;
             wass_q    <= 1'b0;
+            rdrb_q    <= 1'b0;
         end else begin
             ctrl_q    <= {ctrl_q[CTRL_W-2:0], din};
             lch_v_q   <= ctrl_q[0]  ^ din;
@@ -114,6 +116,7 @@ module synth_probe_reconv_stack (
             dv_push_q <= ctrl_q[8]  ^ din;
             stall_q   <= ctrl_q[10] ^ din;
             wass_q    <= ctrl_q[12] ^ din;
+            rdrb_q    <= ctrl_q[1]  ^ din;
         end
     end
 
@@ -191,6 +194,7 @@ module synth_probe_reconv_stack (
         .dv_push_other_pc     (data_r_q[D_OPC  +: 32]),
         .dv_push_other_mask   (data_r_q[D_OMSK +: LANES]),
         .dv_push_restore_mask (data_r_q[D_RMSK +: LANES]),
+        .rdr_busy             (rdrb_q),
         .jn_valid             (jn_valid),
         .jn_outcome           (jn_outcome),
         .jn_next_pc           (jn_next_pc),
