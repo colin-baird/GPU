@@ -34,6 +34,7 @@ probe_refuse_if_locked "${JOB}"
 ssh quartus-vm "mkdir -p builds/${JOB}"
 rsync -a "${RTL_DIR}/core/dispatch_pkg.sv" \
          "${RTL_DIR}/prim/prim_ram_mlab.sv" \
+         "${RTL_DIR}/common/prio_lowest_oh.sv" \
          "${RTL_DIR}/core/reconv_stack.sv" \
          "${RTL_DIR}/synth/probes/reconv_stack/synth_probe_reconv_stack.sv" \
          "${RTL_DIR}/synth/probes/reconv_stack/setup.tcl" \
