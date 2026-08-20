@@ -529,11 +529,16 @@ module reconv_stack #(
     logic [NUM_WARPS-1:0][LANES-1:0]   w_nxt_other;
     logic [NUM_WARPS-1:0][31:0]        w_nxt_otherpc;
 
-    for (genvar w = 0; w < int'(NUM_WARPS); w++) begin : g_warp_step
-        localparam logic [WARP_W-1:0] WID = WARP_W'(w);
+    // genvar declared outside the loop header, inside an explicit generate
+    // region (rtl_coding_standard.md § The subset is pinned empirically).
+    genvar gw;
 
-        assign w_push[w] = dv_push && (dv_push_warp == WID);
-        assign w_jres[w] = jn_fire && (s2_warp_q == WID);
+    generate
+    for (gw = 0; gw < NUM_WARPS; gw++) begin : g_warp_step
+        localparam logic [WARP_W-1:0] WID = WARP_W'(gw);
+
+        assign w_push[gw] = dv_push && (dv_push_warp == WID);
+        assign w_jres[gw] = jn_fire && (s2_warp_q == WID);
         // The walk advance is stall-gated in lockstep with `alu_unit`'s drain
         // counter; its ARM (the resolve cycle's own pop) is not — the ALU arms
         // unconditionally too. A grant deferral (header) makes the walk LAG
@@ -541,68 +546,68 @@ module reconv_stack #(
         // vetoed by `rc_hold`; `rc_clear` on the walk's real last pop is what
         // releases the warp — the same division of labour D3 built for the
         // drain-busy fallback.
-        assign w_walk[w] = wk_active_q[w] && !wb_stall && !wk_defer[w];
+        assign w_walk[gw] = wk_active_q[gw] && !wb_stall && !wk_defer[gw];
 
         // The channel want: the walk's next advance is its final pop AND that
         // pop will end in a switch (`w_nxttake` reads the walk's latched rpc
         // while the walk is active). A merge-ending final pop asserts no
         // redirect and never waits.
-        assign wk_rdr_want[w] = wk_active_q[w] && (wk_left_q[w] == RUN_ONE)
-                             && w_nxttake[w];
+        assign wk_rdr_want[gw] = wk_active_q[gw] && (wk_left_q[gw] == RUN_ONE)
+                             && w_nxttake[gw];
 
-        assign w_addr[w] = w_jres[w] ? s2_pc_q : wk_rpc_q[w];
-        assign w_run[w]  = run_q[w];
+        assign w_addr[gw] = w_jres[gw] ? s2_pc_q : wk_rpc_q[gw];
+        assign w_run[gw]  = run_q[gw];
 
         // The cache pair, unpacked once for this slice.
         entry_t top_l;
         entry_t nxt_l;
-        assign top_l = entry_t'(top_q[w]);
-        assign nxt_l = entry_t'(nxt_q[w]);
+        assign top_l = entry_t'(top_q[gw]);
+        assign nxt_l = entry_t'(nxt_q[gw]);
 
-        assign w_top_other[w]    = top_l.other_mask;
-        assign w_top_restore[w]  = top_l.restore_mask;
-        assign w_top_runbelow[w] = top_l.run_below;
-        assign w_nxt_other[w]    = nxt_l.other_mask;
-        assign w_nxt_otherpc[w]  = nxt_l.other_pc;
+        assign w_top_other[gw]    = top_l.other_mask;
+        assign w_top_restore[gw]  = top_l.restore_mask;
+        assign w_top_runbelow[gw] = top_l.run_below;
+        assign w_nxt_other[gw]    = nxt_l.other_mask;
+        assign w_nxt_otherpc[gw]  = nxt_l.other_pc;
 
-        assign w_toplive[w] = top_l.other_mask != {LANES{1'b0}};
-        assign w_match[w]   = (sp_q[w] != '0) && (top_l.rpc == w_addr[w]);
-        assign w_nxttake[w] = (sp_q[w] >= SP_TWO)
-                           && (nxt_l.rpc == w_addr[w])
+        assign w_toplive[gw] = top_l.other_mask != {LANES{1'b0}};
+        assign w_match[gw]   = (sp_q[gw] != '0) && (top_l.rpc == w_addr[gw]);
+        assign w_nxttake[gw] = (sp_q[gw] >= SP_TWO)
+                           && (nxt_l.rpc == w_addr[gw])
                            && (nxt_l.other_mask != {LANES{1'b0}});
 
         // A JOIN whose top matches and is LIVE switches into it with no pop.
-        assign w_switch0[w] = w_jres[w] && w_match[w] && w_toplive[w];
+        assign w_switch0[gw] = w_jres[gw] && w_match[gw] && w_toplive[gw];
         // A JOIN whose top matches and is SPENT pops; the run decides whether
         // the answer is available now or needs a walk.
-        assign w_deep[w]    = w_jres[w] && w_match[w] && !w_toplive[w]
-                           && (w_run[w] >= {{(RUN_W-2){1'b0}}, 2'b10});
+        assign w_deep[gw]    = w_jres[gw] && w_match[gw] && !w_toplive[gw]
+                           && (w_run[gw] >= {{(RUN_W-2){1'b0}}, 2'b10});
 
-        assign w_last[w]    = w_walk[w] && (wk_left_q[w] == RUN_ONE);
-        assign w_pop[w]     = (w_jres[w] && w_match[w] && !w_toplive[w])
-                           || w_walk[w];
+        assign w_last[gw]    = w_walk[gw] && (wk_left_q[gw] == RUN_ONE);
+        assign w_pop[gw]     = (w_jres[gw] && w_match[gw] && !w_toplive[gw])
+                           || w_walk[gw];
         // Only the LAST pop of a run can end at a live entry — the entries the
         // intermediate pops remove are spent by definition of the run.
-        assign w_popswitch[w] = w_nxttake[w]
-                             && ((w_jres[w] && w_match[w] && !w_toplive[w]
-                                  && !w_deep[w]) || w_last[w]);
+        assign w_popswitch[gw] = w_nxttake[gw]
+                             && ((w_jres[gw] && w_match[gw] && !w_toplive[gw]
+                                  && !w_deep[gw]) || w_last[gw]);
 
-        assign w_ovf[w]    = w_push[w] && (sp_q[w] == SP_MAX);
-        assign w_norpc[w]  = w_push[w] && !arm_valid_q[w];
-        assign w_pushok[w] = w_push[w] && !w_ovf[w] && !w_norpc[w];
+        assign w_ovf[gw]    = w_push[gw] && (sp_q[gw] == SP_MAX);
+        assign w_norpc[gw]  = w_push[gw] && !arm_valid_q[gw];
+        assign w_pushok[gw] = w_push[gw] && !w_ovf[gw] && !w_norpc[gw];
 
         // The pushed entry (§2.6). `rpc` is the armed reconvergence address —
         // the ALU has no view of it — and `run_below` is the header's one-shot
         // field, computed here from flops alone.
         entry_t push_l;
-        assign push_l.rpc          = arm_addr_q[w];
+        assign push_l.rpc          = arm_addr_q[gw];
         assign push_l.other_pc     = dv_push_other_pc;
         assign push_l.other_mask   = dv_push_other_mask;
         assign push_l.restore_mask = dv_push_restore_mask;
         assign push_l.run_below    =
-            ((run_q[w] != '0) && (sp_q[w] != '0)
-             && (top_l.rpc == arm_addr_q[w])) ? run_q[w] : '0;
-        assign w_pushent[w] = push_l;
+            ((run_q[gw] != '0) && (sp_q[gw] != '0)
+             && (top_l.rpc == arm_addr_q[gw])) ? run_q[gw] : '0;
+        assign w_pushent[gw] = push_l;
 
         // The top, spent. Built here so the state update never has to reach
         // into an array element's member.
@@ -611,7 +616,7 @@ module reconv_stack #(
             spent_l            = top_l;
             spent_l.other_mask = '0;
         end
-        assign w_topspent[w] = spent_l;
+        assign w_topspent[gw] = spent_l;
 
         // `nxt_l`'s restore mask and run field are read on the POP path
         // (`g_popped`), not in this slice.
@@ -620,6 +625,7 @@ module reconv_stack #(
         /* verilator lint_on UNUSEDSIGNAL */
         assign unused_nxt = ^{nxt_l.restore_mask, nxt_l.run_below};
     end
+    endgenerate
 
     // =========================================================================
     // The redirect-channel grant (header)
@@ -651,7 +657,8 @@ module reconv_stack #(
     logic [NUM_WARPS-1:0][ENTRY_W-1:0] mem_wdata;
     logic [NUM_WARPS-1:0][AD_W-1:0] mem_raddr;
 
-    for (genvar w = 0; w < int'(NUM_WARPS); w++) begin : g_stack
+    generate
+    for (gw = 0; gw < NUM_WARPS; gw++) begin : g_stack
         logic [ENTRY_W-1:0] rdata;
 
         prim_ram_mlab #(
@@ -659,40 +666,40 @@ module reconv_stack #(
             .DEPTH (DEPTH)
         ) u_mem (
             .clk   (clk),
-            .wen   (mem_wen[w]),
-            .waddr (mem_waddr[w]),
-            .wdata (mem_wdata[w]),
-            .raddr (mem_raddr[w]),
+            .wen   (mem_wen[gw]),
+            .waddr (mem_waddr[gw]),
+            .wdata (mem_wdata[gw]),
+            .raddr (mem_raddr[gw]),
             .rdata (rdata)
         );
 
-        assign w_nxtref[w] = rdata;
+        assign w_nxtref[gw] = rdata;
 
         // A push writes the new top at `sp`; a switch marks the entry it
         // switched INTO spent, at `sp-1` (the top) or `sp-2` (the entry a pop
         // just exposed). A pop on its own writes nothing.
         entry_t nxtspent_l;
         always_comb begin
-            nxtspent_l            = entry_t'(nxt_q[w]);
+            nxtspent_l            = entry_t'(nxt_q[gw]);
             nxtspent_l.other_mask = '0;
         end
 
         always_comb begin
-            mem_wen[w]   = 1'b0;
-            mem_waddr[w] = '0;
-            mem_wdata[w] = top_q[w];
-            if (w_pushok[w]) begin
-                mem_wen[w]   = 1'b1;
-                mem_waddr[w] = sp_q[w][AD_W-1:0];
-                mem_wdata[w] = w_pushent[w];
-            end else if (w_switch0[w]) begin
-                mem_wen[w]   = 1'b1;
-                mem_waddr[w] = AD_W'(sp_q[w] - SP_ONE);
-                mem_wdata[w] = w_topspent[w];
-            end else if (w_popswitch[w]) begin
-                mem_wen[w]   = 1'b1;
-                mem_waddr[w] = AD_W'(sp_q[w] - SP_TWO);
-                mem_wdata[w] = nxtspent_l;
+            mem_wen[gw]   = 1'b0;
+            mem_waddr[gw] = '0;
+            mem_wdata[gw] = top_q[gw];
+            if (w_pushok[gw]) begin
+                mem_wen[gw]   = 1'b1;
+                mem_waddr[gw] = sp_q[gw][AD_W-1:0];
+                mem_wdata[gw] = w_pushent[gw];
+            end else if (w_switch0[gw]) begin
+                mem_wen[gw]   = 1'b1;
+                mem_waddr[gw] = AD_W'(sp_q[gw] - SP_ONE);
+                mem_wdata[gw] = w_topspent[gw];
+            end else if (w_popswitch[gw]) begin
+                mem_wen[gw]   = 1'b1;
+                mem_waddr[gw] = AD_W'(sp_q[gw] - SP_TWO);
+                mem_wdata[gw] = nxtspent_l;
             end
         end
 
@@ -706,13 +713,14 @@ module reconv_stack #(
         // it can only fire below sp == 3, where the pop leaves `nxt_q`
         // invalid and its refill value unread.
         logic [AD_W-1:0] refill_a;
-        assign refill_a = (sp_q[w] >= {{(SP_W-2){1'b0}}, 2'b11})
-                        ? AD_W'(sp_q[w] - {{(SP_W-2){1'b0}}, 2'b11})
+        assign refill_a = (sp_q[gw] >= {{(SP_W-2){1'b0}}, 2'b11})
+                        ? AD_W'(sp_q[gw] - {{(SP_W-2){1'b0}}, 2'b11})
                         : '0;
-        assign mem_raddr[w] = (mem_wen[w] && (refill_a == mem_waddr[w]))
+        assign mem_raddr[gw] = (mem_wen[gw] && (refill_a == mem_waddr[gw]))
                             ? (refill_a ^ AD_W'(1))
                             : refill_a;
     end
+    endgenerate
 
     // =========================================================================
     // State update
@@ -723,27 +731,29 @@ module reconv_stack #(
     logic [NUM_WARPS-1:0][ENTRY_W-1:0] popped_top;
     logic [NUM_WARPS-1:0][RUN_W-1:0] popped_run;
 
-    for (genvar w = 0; w < int'(NUM_WARPS); w++) begin : g_popped
+    generate
+    for (gw = 0; gw < NUM_WARPS; gw++) begin : g_popped
         entry_t nxt_l;
         entry_t newtop_l;
-        assign nxt_l = entry_t'(nxt_q[w]);
+        assign nxt_l = entry_t'(nxt_q[gw]);
 
         always_comb begin
             newtop_l = nxt_l;
-            if (w_popswitch[w]) begin
+            if (w_popswitch[gw]) begin
                 newtop_l.other_mask = '0;
             end
         end
-        assign popped_top[w] = newtop_l;
+        assign popped_top[gw] = newtop_l;
 
         // The exposed top's run: `1 + run_below` when it is spent — which a
         // switch makes it, and which it may already have been — else 0.
-        assign popped_run[w] =
-            (sp_q[w] < SP_TWO)                       ? '0 :
-            (w_popswitch[w]
+        assign popped_run[gw] =
+            (sp_q[gw] < SP_TWO)                       ? '0 :
+            (w_popswitch[gw]
              || (nxt_l.other_mask == {LANES{1'b0}})) ? (RUN_ONE + nxt_l.run_below) :
                                                        '0;
     end
+    endgenerate
 
     // ---- the active mask (§2.6) --------------------------------------------
     always_comb begin
