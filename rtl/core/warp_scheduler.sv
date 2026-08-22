@@ -510,6 +510,16 @@ module warp_scheduler #(
     output logic [31:0]                            ar_pc,
     output logic [31:0]                            ar_imm,
 
+    // ---- launch face in (§6.2) --------------------------------------------
+    // The host launch pulse: loads the residency plane with the launched warp
+    // set, so a configured warp count below NUM_WARPS leaves the rest inactive
+    // and out of the §4.9 barrier-release count (§6.5). Asserted only from
+    // machine-idle — the §6.2 sequencing contract — so it never races a
+    // deactivation or an in-flight barrier. The all-active reset value remains
+    // as the stand-in for standalone harnesses that never pulse this face.
+    input  logic                                   lch_valid,
+    input  logic [NUM_WARPS-1:0]                   lch_warps,
+
     // ---- panic control in -------------------------------------------------
     // `panic_issue_inhibit` COMBINATIONAL backward, top-of-cycle (row 23);
     // `fl_flush` REGISTERED forward, the §4.8.1 step-3 cascade pulse. Both
@@ -557,8 +567,10 @@ module warp_scheduler #(
     // itself. THE ONE PRODUCER TERM READ LIVE IN THE SELECT RANK: it is the
     // only inbound gate that can go free -> blocked without this stage acting,
     // so registering it a rank early would be a correctness bug rather than a
-    // latency one (module header). PROVISIONAL: the lookahead pin does not
-    // exist on `tensor_cmd_fe` yet, so the TB drives the verdict.
+    // latency one (module header). Producer: `tensor_drain`'s published
+    // `drain_parity_valid_q`/`drain_parity_q` pair (via `tensor_core_cluster`),
+    // folded to the two slice bits by the composition — bit 0 = valid && even,
+    // bit 1 = valid && odd; TB-driven in standalone builds.
     input  logic [1:0]                             par_conflict,
 
     // ---- scoreboard query in (REGISTERED forward, §8) ---------------------
@@ -603,6 +615,13 @@ module warp_scheduler #(
     // (tmem_base + imm12) wrapped to 12 bits ONCE. Consumer:
     // `tensor_cmd_fe`'s effective_row.
     output logic [11:0]                            tmrow_q,
+    // `cps_valid_q` — the §2.7.1 CPSHAPE marker: this issue slot's bundle is
+    // a CPSHAPE, which dispatches to the ALU as an ordinary no-rd op and is
+    // otherwise indistinguishable on the dispatch face (issue_pkg's `op`
+    // note). Consumer: the copy dispatch shim's per-warp shape file, which
+    // latches {S, packed shape} off the operand vectors at the dispatch edge
+    // — §2.7.1's dispatch-point realization.
+    output logic                                   cps_valid_q,
     // The reserved-SHLD writeback DEADLINE (§4.3/§4.7/§5.7, row 30b) and the
     // logical clock it is stamped in. NO CONSUMER EXISTS: `smem_unit` ships
     // without a deadline-hold face at all, so a reserved SHLD's result is
@@ -2039,7 +2058,7 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0] deact_oh;
     assign deact_oh  = (adv && deact_valid_q) ? (WARP_BIT << deact_warp_q)
                                               : {NUM_WARPS{1'b0}};
-    assign active_d  = active_q & ~deact_oh;
+    assign active_d  = lch_valid ? lch_warps : (active_q & ~deact_oh);
     assign arrived_d = fl_flush ? {NUM_WARPS{1'b0}}
                      : run     ? (barrier_scan | (sel_oh & lv_barrier))
                                : barrier_arrived_q;
@@ -2084,11 +2103,11 @@ module warp_scheduler #(
         end
     end
 
-    // Warp residency (§6.5). Reset ALL-ACTIVE: kernel-launch residency — a
-    // configured warp count below NUM_WARPS, and the launch-time activation
-    // itself — belongs to the host interface (§6.2), which does not exist;
-    // all-active at reset is the stand-in, and `fl_flush` deliberately does
-    // not touch it (§4.8.1 step 6 is the controller's, after the drain).
+    // Warp residency (§6.5). The launch face loads the plane through
+    // `active_d` so the same-cycle §4.9 release count already sees the
+    // launched set; reset stays ALL-ACTIVE as the stand-in for standalone
+    // harnesses that never pulse the launch face, and `fl_flush` deliberately
+    // does not touch it (§4.8.1 step 6 is the controller's, after the drain).
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             active_q <= {NUM_WARPS{1'b1}};
@@ -2288,7 +2307,7 @@ module warp_scheduler #(
                               ae.is_cpwait, ae.is_tmembase, ae.is_ebreak,
                               ae.is_invalid, ae.is_ecall, ae.shadow_setting,
                               ae.is_tensor_writer, ae.is_cpasync,
-                              ae.is_cpshape, ae.is_tmemrd, ae.is_load,
+                              ae.is_tmemrd, ae.is_load,
                               ae.is_store, ae.is_shared};
 
     // ---- the §2.6 arm face (header) ----------------------------------------
@@ -2485,6 +2504,17 @@ module warp_scheduler #(
     always_ff @(posedge clk) begin
         if (act && rec_inc[PC_TEN]) begin
             tmrow_q <= act_tmrow;
+        end
+    end
+
+    // The CPSHAPE marker rides the issue face's own timing: set exactly when
+    // the dispatched bundle is a CPSHAPE, clear otherwise, frozen with the
+    // stage (§2.7.1).
+    always_ff @(posedge clk) begin
+        if (!rst_n || fl_flush) begin
+            cps_valid_q <= 1'b0;
+        end else if (run) begin
+            cps_valid_q <= act_dispatch && ae.is_cpshape;
         end
     end
 

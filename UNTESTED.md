@@ -15,6 +15,13 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### Issue-side host faces: launch residency, argument preload, CPSHAPE marker sideband
+- **Date:** 2026-08-22
+- **Commit:** (this change)
+- **What changed:** The three pin additions the full-SM integration needs on the issue side. `warp_scheduler` gains the §6.2 launch face (`lch_valid`/`lch_warps` loading the residency plane through `active_d`, so the same-cycle §4.9 release count sees the launched set and a configured warp count below NUM_WARPS stays out of the barrier count; reset stays all-active as the standalone-TB stand-in) and the §2.7.1 `cps_valid_q` sideband (the CPSHAPE marker riding beside the issue face in the `tmrow_q` mould — on the dispatch face a CPSHAPE is an ordinary no-`rd` ALU op, so the copy dispatch shim cannot self-detect it). `issue_cluster` passes both through and adds the §6.3 argument-preload face (`pl_*`: one whole-warp register per pulse, the value replicated to all lanes, muxed with preload priority ahead of the arbiter's GPRF write drive; legal only from machine-idle). The stale `par_conflict` PROVISIONAL notes now name the real producer (`tensor_drain`'s `drain_parity_*`).
+- **Why untested:** the issue-side exploration window is already OPEN (P43/P44 parked timing-red). Discharged: L0 on both units, the existing directed TBs (70 + 9 scenarios) in both X modes, full-tree build — all green with the new faces idle. No directed case drives the new faces yet, and the pins are **SYNTH-PENDING**: the P43/P44 probes have not been re-fit over them (the earlier `ar_*`/`rc_hold` export re-fit measured such export growth free, but that is a prediction here, not a measurement).
+- **Test priority:** medium — the sm_top smoke ladder exercises all three faces directly (launch + preload on its first harness rung, the CPSHAPE sideband on the copy rung); the issue-side ladder rebuild at settle owns the directed coverage.
+
 ### RTL reconvergence stack (`reconv_stack`): the §2.6 divergence state block — exploration window OPEN, P47 round 1 HARVESTED 2026-08-19 (resources ALL PASS — 56 MLAB exact — timing RED at −6.286), smoke only
 - **Date:** 2026-08-18 (redirect-channel grant + directed cases: 2026-08-19)
 - **Commit:** (this change)

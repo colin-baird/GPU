@@ -100,6 +100,25 @@ module issue_cluster #(
     input  logic                                   panic_issue_inhibit,
     input  logic                                   fl_flush,
 
+    // ---- launch face in (§6.2) --------------------------------------------
+    // Passed through to `warp_scheduler`'s residency plane — the same pulse
+    // the front end's fetch residency takes at composition, so the two
+    // residency copies load the same warp set on the same edge.
+    input  logic                                   lch_valid,
+    input  logic [NUM_WARPS-1:0]                   lch_warps,
+
+    // ---- argument-preload face in (§6.3) ----------------------------------
+    // The host control plane's pre-launch GPRF write: one whole-warp register
+    // per pulse, the 32-bit value replicated to every lane (kernel arguments
+    // are warp-uniform, §6.3). Muxed ahead of the writeback arbiter's drive
+    // with preload priority. INPUT CONTRACT: asserted only while the machine
+    // is idle (§6.2 orders argument staging before the launch pulse), and
+    // never with `pl_reg == 0` (the §7 x0 discard is the driver's).
+    input  logic                                   pl_we,
+    input  logic [dispatch_pkg::WARP_W-1:0]        pl_warp,
+    input  logic [dispatch_pkg::DEST_W-1:0]        pl_reg,
+    input  logic [dispatch_pkg::WORD_W-1:0]        pl_data,
+
     // ---- unit occupancy pins in (REGISTERED forward, §4.3) ----------------
     // The four FIFO-occupancy gates' producer pins, each a committed depth
     // plus a free-running WRAPPING push (or completion) total the scheduler
@@ -116,8 +135,9 @@ module issue_cluster #(
     input  logic [$clog2(SMEM_FIFO_DEPTH+1):0]     sm_completions_q,
     input  logic                                   sm_store_path_quiescent_q,
     // The tensor orchestrator's published two-ahead drain-read row parity
-    // (§4.3's TMEMRD gate, §7.1). PROVISIONAL: the lookahead pin does not
-    // exist on `tensor_cmd_fe` yet.
+    // (§4.3's TMEMRD gate, §7.1). Producer: `tensor_drain`'s
+    // `drain_parity_*` pair via `tensor_core_cluster`, folded to the two
+    // slice bits by the composition; TB-driven in standalone builds.
     input  logic [1:0]                             par_conflict,
 
     // ---- scoreboard completion faces in (§4.6.1/§4.6.2/§5.2, §8) ----------
@@ -249,6 +269,10 @@ module issue_cluster #(
     output logic [issue_pkg::WARP_W-1:0]           pf_warp_q,
     output logic [3:0]                             pf_cause_q,
     output logic [11:0]                            tmrow_q,
+    // The §2.7.1 CPSHAPE marker sideband (rides beside the issue face; needs
+    // the same two-edge operand-collect delay as the bundle before the copy
+    // dispatch shim consumes it — that delay is the composition's).
+    output logic                                   cps_valid_q,
     output logic                                   shld_valid_q,
     output logic [LC_W-1:0]                        shld_deadline_q,
     output logic [LC_W-1:0]                        logical_cycle_q,
@@ -377,9 +401,12 @@ module issue_cluster #(
         .cinc_warp                 (cinc_warp),
         .linc_en                   (linc_en),
         .linc_warp                 (linc_warp),
+        .lch_valid                 (lch_valid),
+        .lch_warps                 (lch_warps),
         .is_valid_q                (is_valid_q),
         .is_bundle_q               (is_bundle_q),
         .tmrow_q                   (tmrow_q),
+        .cps_valid_q               (cps_valid_q),
         .swb_valid_q               (shld_valid_q),
         .swb_deadline_q            (shld_deadline_q),
         .logical_cycle_q           (logical_cycle_q),
@@ -443,6 +470,21 @@ module issue_cluster #(
         .wb_stall      (wb_stall)
     );
 
+    // ---- host preload → gprf_file write mux --------------------------------
+    // Preload wins; the §6.2 sequencing contract keeps the two drives
+    // temporally disjoint (preload only from machine-idle, when the arbiter
+    // has nothing to commit), so the mux never arbitrates live traffic.
+    logic                               gpw_en;
+    logic [dispatch_pkg::WARP_W-1:0]    gpw_warp;
+    logic [dispatch_pkg::DEST_W-1:0]    gpw_reg;
+    logic [dispatch_pkg::LANES-1:0]     gpw_mask;
+    logic [dispatch_pkg::OPERAND_W-1:0] gpw_data;
+    assign gpw_en   = gw_en | pl_we;
+    assign gpw_warp = pl_we ? pl_warp : gw_warp;
+    assign gpw_reg  = pl_we ? pl_reg  : gw_reg;
+    assign gpw_mask = pl_we ? {dispatch_pkg::LANES{1'b1}} : gw_mask;
+    assign gpw_data = pl_we ? {dispatch_pkg::LANES{pl_data}} : gw_data;
+
     gprf_file #(
         .NUM_WARPS (dispatch_pkg::NUM_WARPS),
         .LANES     (dispatch_pkg::LANES),
@@ -457,11 +499,11 @@ module issue_cluster #(
         .rd_warp_b   (gr_warp_b),
         .rd_reg_b    (gr_reg_b),
         .rd_data_b_q (dp_op_b_q),
-        .wr_en       (gw_en),
-        .wr_warp     (gw_warp),
-        .wr_reg      (gw_reg),
-        .wr_mask     (gw_mask),
-        .wr_data     (gw_data)
+        .wr_en       (gpw_en),
+        .wr_warp     (gpw_warp),
+        .wr_reg      (gpw_reg),
+        .wr_mask     (gpw_mask),
+        .wr_data     (gpw_data)
     );
 
     wb_arbiter u_wb_arbiter (

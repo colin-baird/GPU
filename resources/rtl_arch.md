@@ -3581,6 +3581,14 @@ which is the shape a RAM cannot serve. Sim mirror: `WarpScheduler`
 (`sim/src/timing/warp_scheduler.cpp`) -- the gate ORDER (:347-723) and the issue-consumed /
 dispatched split are that object's, edge for edge.
 
+**Launch face and CPSHAPE sideband (§6.2, §2.7.1).** `lch_valid`/`lch_warps` loads the residency
+plane with the launched warp set through `active_d` — so the same-cycle §4.9 barrier-release count
+already sees it, and a configured warp count below `NUM_WARPS` leaves the remainder out of that
+count; reset stays all-active as the stand-in for standalone harnesses that never pulse the face.
+`cps_valid_q` rides beside the issue face marking a dispatched CPSHAPE — which on the dispatch
+face is an ordinary no-`rd` ALU op — for the copy dispatch shim's per-warp shape file (the
+`tmrow_q` mould, same composition-owned two-edge operand-collect delay).
+
 **Three ranks, ELIG then SELECT then ACT — and the TWO-DEEP HEAD FACE is what makes registering
 eligibility legal.** A rank boundary between reading a warp's entry and selecting it means
 eligibility computed at N describes an entry a selection at N+1 pops; with a ONE-deep face the next
@@ -3869,15 +3877,18 @@ discipline), and the closure of the §4.3 branch shadow through `alu_unit`'s rea
 
 Storage is the members': **64 M10K** (`gprf_file`'s bank replicas), 0 MLAB, 0 DSP. The node itself
 holds no logic — its only non-instantiation statements are the packed client-major assembly of the
-arbiter's three-wide fixed-client vectors and the deactivation-warp alias.
+arbiter's three-wide fixed-client vectors, the deactivation-warp alias, and the §6.3
+argument-preload mux ahead of the GPRF write port (preload priority; legal only from
+machine-idle, so it never arbitrates live traffic).
 
 | Contract point | Value |
 |---|---|
 | Internal edges | issue face (`is_valid_q`/`is_bundle_q` → `opcol`); GPRF read drive and the read-data registers → the dispatch face; dispatch face → `alu_unit` and `divide_unit` (§4.5 self-select); ALU's `fx_*` → the arbiter's `FIXED_ALU` slice; divide's `dv_*` → the divide slot with `dv_take` back; arbiter's `gw_*` → the GPRF write port; `wb_stall` → scheduler, opcol, ALU, divide; `was_stalled_q` → ALU (row 17); `cmt_*` → scoreboard clear (§8); scheduler set/increment faces → scoreboard; scoreboard's committed planes → scheduler; ALU `bs_clear` → scheduler shadow; opcol `deact_*` → scheduler residency; divide `busy_q` → the §4.3 DIVIDE gate |
 | Not composed (TB-driven at the edge) | MULTIPLY, SFU, LDST, SMEM, TENSOR, COPY. Their dispatch-side consumption is the exported broadcast dispatch face (a unit that is not here simply does not self-select); their backward faces are pin-for-pin exports — the four occupancy pin pairs + `par_conflict`, the four scoreboard completion faces, the arbiter's gather and SMEM clients, and the two UNUSED fixed clients `fxm_*` (MUL) / `fxs_*` (SFU). A driver of those two owes the §4.3 bitmap discipline: present only at the slot the issue that produced the result reserved |
 | Front-end faces (PROVISIONAL) | the per-warp head face + masks + `hd_pop` (D4/D3), `rdz_clear`, `panic_issue_inhibit`/`fl_flush` (D5), the ALU's `jn_*` JOIN answer and `tm_row` (D3 / tensor) |
+| Host control-plane faces in (§6.2/§6.3) | `lch_valid`/`lch_warps` → the scheduler's residency plane, and the argument-preload face `pl_we`/`pl_warp`/`pl_reg`/`pl_data` (one whole-warp register per pulse, the value replicated to all lanes, muxed ahead of the arbiter's GPRF write drive). Harness-driven until the control plane lands; both legal only from machine-idle |
 | Renamed at the edge | the scheduler's reserved-SHLD deadline pair `swb_valid_q`/`swb_deadline_q` is exported as `shld_valid_q`/`shld_deadline_q`, so the arbiter's SMEM writeback client keeps the unambiguous `swb_*` name (row 30b: no consumer exists for the deadline — `smem_unit` ships without a hold face) |
-| Observability out | `fx_valid_q` (the packed 3-wide client vector, `FIXED_ALU` = the composed ALU's), `dv_valid_q`/`dv_due_q`/`dv_take`/`dv_busy_q`, the grants, `cmt_*`, `was_stalled_q`, `wb_stall`, the issue face, `diag_q`, the fault face, `tmrow_q`, `logical_cycle_q`, the scoreboard set face and all four committed planes |
+| Observability out | `fx_valid_q` (the packed 3-wide client vector, `FIXED_ALU` = the composed ALU's), `dv_valid_q`/`dv_due_q`/`dv_take`/`dv_busy_q`, the grants, `cmt_*`, `was_stalled_q`, `wb_stall`, the issue face, `diag_q`, the fault face, `tmrow_q`, `cps_valid_q` (§2.7.1's CPSHAPE marker sideband), `logical_cycle_q`, the scoreboard set face and all four committed planes |
 | Parameter constraint | `NUM_WARPS` must equal `dispatch_pkg::NUM_WARPS` — the spine and the execution units read that copy; a mismatch is a port-width error at the instantiation. The four occupancy caps and `GATHER_ENTRIES` forward to `warp_scheduler` verbatim |
 
 ### `core/decode_unit.sv`

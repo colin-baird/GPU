@@ -368,6 +368,8 @@ After this extension `custom-2 funct3 = 0x7` is the **only** free encoding point
 - **No hazard, no scoreboard bit on the shape itself.** Like `TMEMBASE`, the functional model applies the update at **issue**, in program order, at exactly the point the pipeline consumes the instruction, so every later `CPASYNC` sees the new shape and no earlier one can. (Its two GPR *sources* are of course ordinary RAW scoreboard reads, §8.)
 - **Timing routing.** `CPSHAPE` targets the **ALU** as an ordinary single-pass pipelined op with no `rd` and no writeback — the `SETRPC` precedent (§2.6) — so it adds no timing machinery of its own.
 
+> *RTL note — the CPSHAPE marker sideband.* On the dispatch face a CPSHAPE is an ordinary no-`rd` ALU op, indistinguishable from any other, so the issue stage exports a `cps_valid_q` sideband beside its issue face (the `tmrow_q` mould, with the same composition-owned two-edge operand-collect delay before its consumer). The copy dispatch shim holds the per-warp shape file: on the delayed marker it latches `{S, packed shape}` off lane 0 of the dispatch operand vectors — the dispatch-point realization above — and a later `UNIT_COPY` dispatch snapshots that file into the engine's descriptor.
+
 #### 2.7.2 `CPASYNC` descriptor semantics
 
 A descriptor copies `R` rows of `L` bytes each, reading row `r` from `G + r·S` in external memory and writing it into the scratchpad under one of two destination layouts. Architecturally, the functional model performs the **whole** copy at issue, in program order — exactly as `TMMA` computes its whole tile at issue (§2.2) — and the engine models only the timing of the movement. For row `r ∈ [0, R)` and byte `j ∈ [0, L)`, source byte `G + r·S + j` is written to scratchpad byte `d`:
@@ -1570,12 +1572,16 @@ The host follows this sequence to launch a kernel:
    - If `PANIC` is set: kernel panicked. Read `PANIC_WARP`, `PANIC_LANE`, `PANIC_PC`, and `PANIC_CAUSE` for diagnostics. Handle error (log, reset SM via `CTRL.RESET`, retry, etc.).
 6. **Read results:** Results are in external memory (written by store instructions during execution). The host reads them via the normal memory interface.
 
+> *RTL note — the launch face, ahead of the CSR block.* The control plane (§6.1's CSR file, §6.7's DMA engine) is not yet built in RTL; its SM-side attach points are. `CTRL.START`'s warp activation is a one-cycle `lch_valid` / `lch_pc` / `lch_warps` pulse consumed by both residency planes: `fetch_unit` sets the launched warps' PCs and residency bits, and `warp_scheduler` loads its residency plane with the launched set — so a configured warp count below the physical warp count leaves the remainder inactive and out of the §4.9 barrier-release count. Program load (`instr_mem`'s `im_*` write port) and the SFU image load (`sfu_unit`'s `tl_*` port) are the §6.7 DMA targets' write faces. All of these are harness-driven until the control plane lands.
+
 ### 6.3 Kernel Arguments
 
 - Registers **x1–x6** of every thread in every active warp are preloaded with `ARG0`–`ARG5` before launch.
 - These typically hold base addresses for input/output buffers, matrix dimensions, or other scalar parameters.
 - Register **x0** remains hardwired to 0 per RV32I convention.
 - Registers x7–x31 are initialized to 0.
+
+> *RTL note — argument preload.* The pre-launch ARG writes land through `issue_cluster`'s `pl_we` / `pl_warp` / `pl_reg` / `pl_data` face: one whole-warp register per pulse, the 32-bit value replicated to all lanes, muxed ahead of the writeback arbiter's drive on `gprf_file`'s single write port. Legal only from machine-idle (§6.2's sequencing) and never with `pl_reg == 0` (the §7 x0 discard is the driver's). x7–x31's zero-init is structural — M10K power-up state — so only the six ARG writes are performed; a *reset does not restore it* (block RAM contents survive `rst_n`), which is why the RTL launch contract is one kernel per power-up until `CTRL.RESET`'s register-clearing story lands with the control plane.
 
 ### 6.4 Thread Identity
 
