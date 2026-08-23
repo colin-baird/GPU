@@ -1,0 +1,51 @@
+# RTL end-to-end differential manifest.
+#
+# Each entry names one program that both backends run with byte-identical
+# command lines, plus the external-memory regions whose contents must match
+# afterwards. These are RTL bring-up smoke collateral in the tests/synthetic .S
+# mould -- deliberately tiny, deliberately hand-written, and NOT benchmarks:
+# nothing here measures anything, and cycle counts are reported only as
+# context beside the byte comparison that is the actual verdict.
+#
+# Format: one entry per line, whitespace-separated key=value pairs; `#` starts
+# a comment. ${BUILD_DIR} expands to the driver's --build-dir and
+# ${MANIFEST_DIR} to the directory holding this file.
+#
+#   name        unique entry name (required)
+#   elf         program image (required)
+#   warps       --num-warps (required; set explicitly, never defaulted)
+#   args        comma-separated kernel arguments -> --arg0 .. --arg5 (optional)
+#   data        <file>@<addr> host preload (optional, repeatable)
+#   lookup      SFU table+descriptor image -> --lookup-table (optional)
+#   max_cycles  --max-cycles (optional, default 200000)
+#   dump        <addr>:<len> region to compare (required, repeatable)
+#   allow_zero  1 to accept an all-zero region (optional; the default REJECTS
+#               one, because two backends agreeing on a region neither wrote
+#               proves nothing)
+#
+# Every result region sits at or above 0x2000, clear of the instruction BRAM.
+
+# Coalesced 32-lane global stores walking a 128 B row stride.
+name=s2_store_stride    elf=${BUILD_DIR}/tests/rtl_e2e/s2_store_stride.elf    warps=1  args=0x20000            dump=0x20000:0x400
+
+# Store/load round trip through external memory with a lane rotation between.
+name=s3_load_store      elf=${BUILD_DIR}/tests/rtl_e2e/s3_load_store.elf      warps=1  args=0x21000,0x21100    dump=0x21000:0x80 dump=0x21100:0x80
+
+# SHST/SHLD scratchpad round trip with a lane reversal between.
+name=s4_smem_roundtrip  elf=${BUILD_DIR}/tests/rtl_e2e/s4_smem_roundtrip.elf  warps=1  args=0x22000            dump=0x22000:0x80
+
+# Nested lane-varying branches: push, switch, merge and no-op JOIN outcomes.
+name=s5_divergence      elf=${BUILD_DIR}/tests/rtl_e2e/s5_divergence.elf      warps=1  args=0x23000            dump=0x23000:0x80
+
+# All eight RV32M forms plus four SFU functions on lane-varying operands.
+name=s6_muldiv_sfu      elf=${BUILD_DIR}/tests/rtl_e2e/s6_muldiv_sfu.elf      warps=1  args=0x24000            lookup=${MANIFEST_DIR}/../common/sfu_bringup_image.bin  dump=0x24000:0x600
+
+# Eight warps exchanging slices across one all-warp BARRIER.
+name=s7_barrier         elf=${BUILD_DIR}/tests/rtl_e2e/s7_barrier.elf         warps=8  args=0x25000,0x25400    dump=0x25000:0x400 dump=0x25400:0x400
+
+# One 16x16x16 tile matmul: SHST staging, TMEMZ, TMMA.LO/HI, TWAIT, TMEMRD.
+name=s8_tensor_small    elf=${BUILD_DIR}/tests/rtl_e2e/s8_tensor_small.elf    warps=1  args=0x26000            dump=0x26000:0x100
+
+# Four warps driving the async copy engine: CPSHAPE/CPASYNC/CPWAIT/BARRIER/SHLD.
+# The source block is host-seeded: word n = 0xC0DE0000 + n, n in [0, 256).
+name=s9_cpasync         elf=${BUILD_DIR}/tests/rtl_e2e/s9_cpasync.elf         warps=4  args=0x30000,0x27000    data=${MANIFEST_DIR}/data/s9_source.bin@0x30000  dump=0x27000:0x200

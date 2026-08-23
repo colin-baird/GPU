@@ -41,6 +41,12 @@ if(BUILD_TESTS)
     add_subdirectory(tests/layernorm_lite)
     add_subdirectory(tests/synthetic)
 
+    # RTL end-to-end differential collateral: the hand-written .S bring-up
+    # programs and the backend-vs-backend driver comparing their --dump-mem
+    # captures. Registers a self-check test (perf_sim on both sides); the same
+    # driver takes --backend-b rtl once that backend exists.
+    add_subdirectory(tests/rtl_e2e)
+
     # C/C++ kernel ports (kernel_cc frontend), each parity-checked against the
     # hand-written assembly kernel of the same name.
     add_subdirectory(tests/gemv_cc)

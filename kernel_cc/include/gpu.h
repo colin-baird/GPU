@@ -184,9 +184,13 @@ GPU_INLINE gpu_dim3 gpu_gridDim(void)   { gpu_dim3 d; d.x = gpu_num_warps(); d.y
 #define gridDim   gpu_gridDim()
 
 /* ---------------------------------------------------------------------------
- * Shared-memory scratchpad (32 banks; bank = (byte_addr>>2)&31). Addresses are
- * a GPR base + a literal immediate offset. These carry a "memory" clobber so
- * they are ordered against each other and across __syncthreads().
+ * Shared-memory scratchpad (16 banks by default; bank = (byte_addr>>2) &
+ * (shared_mem_banks-1), so a warp's 32 lanes are served in 2 bank phases).
+ * The bank row -- shared_mem_banks*4 bytes, 64 B at the default -- is the
+ * alignment quantum every TMMA/TMEMLD operand base must satisfy; a violation
+ * is a fatal panic (cause 0xA). Addresses are a GPR base + a literal immediate
+ * offset. These carry a "memory" clobber so they are ordered against each
+ * other and across __syncthreads().
  * ------------------------------------------------------------------------- */
 /* gpr <- shmem[(base+IMM)>>2] */
 #define gpu_shld(BASE, IMM) ({ uint32_t gpu__rd;                                              \

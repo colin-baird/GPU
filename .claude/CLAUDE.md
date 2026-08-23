@@ -61,6 +61,8 @@ Current measured numbers, bottleneck rankings, standing caveats, and the registe
                                  #   tensor boundary-capture env hook (per-launch trace dumps for RTL replay)
   riscv-isa/                     # Official RISC-V ISA compliance tests
   synthetic/                     # Targeted spec-edge kernels
+  rtl_e2e/                       # RTL end-to-end differential: hand-written .S bring-up programs, the
+                                 #   manifest, and run_kernel_diff.sh (backend-vs-backend --dump-mem compare)
   divergence_pass/  spill_interleave_pass/   # Toolchain-pass fixtures + expected snapshots
   *_cc/                          # C-primary workload benches (a paired non-_cc dir is the hand-written .S
                                  #   reference baseline). Flagships: gpt2_prefill_cc/ (12-layer prefill at
