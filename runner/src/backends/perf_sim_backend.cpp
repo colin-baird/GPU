@@ -1,5 +1,6 @@
 #include "runner/backends/perf_sim_backend.h"
 #include "runner/exit_codes.h"
+#include "runner/memory_dump.h"
 #include "gpu_sim/elf_loader.h"
 #include "gpu_sim/timing/timing_model.h"
 #include "gpu_sim/timing/timing_trace.h"
@@ -13,111 +14,6 @@
 namespace gpu_sim {
 
 namespace {
-
-// One `--dump-mem=<file>@<addr>:<len>` request: `length` bytes of external
-// memory starting at `addr`, written raw (no header, no padding) to `path`
-// once the run completes cleanly.
-struct MemoryDumpSpec {
-    std::string path;
-    uint32_t addr = 0;
-    uint32_t length = 0;
-};
-
-// Parse one unsigned 32-bit numeric field. Accepts decimal and the `0x` hex
-// form (std::stoul base 0, matching --data's address parse) and requires the
-// WHOLE field to be consumed, so a value such as `0xnotanaddr` is rejected
-// instead of silently reading as 0.
-bool parse_u32_field(const std::string& text, uint32_t& out) {
-    if (text.empty() || text[0] == '-') return false;
-    unsigned long value = 0;
-    std::size_t consumed = 0;
-    try {
-        value = std::stoul(text, &consumed, 0);
-    } catch (const std::exception&) {
-        return false;
-    }
-    if (consumed != text.size()) return false;
-    if (value > 0xFFFFFFFFul) return false;
-    out = static_cast<uint32_t>(value);
-    return true;
-}
-
-// Parse a `--dump-mem` argument value into `spec`. Returns false — after
-// printing a diagnostic — on any malformed field, a zero length, or a range
-// that leaves external memory. Every spec is parsed BEFORE the run starts, so
-// a typo costs no simulation time and can never yield a truncated dump file.
-bool parse_memory_dump_spec(const std::string& value, uint32_t memory_size,
-                            MemoryDumpSpec& spec) {
-    const auto at_pos = value.rfind('@');
-    if (at_pos == std::string::npos) {
-        std::cerr << "Error: --dump-mem requires format <file>@<addr>:<len>: "
-                  << value << "\n";
-        return false;
-    }
-    const auto colon_pos = value.find(':', at_pos + 1);
-    if (colon_pos == std::string::npos) {
-        std::cerr << "Error: --dump-mem requires format <file>@<addr>:<len>: "
-                  << value << "\n";
-        return false;
-    }
-    spec.path = value.substr(0, at_pos);
-    if (spec.path.empty()) {
-        std::cerr << "Error: --dump-mem has an empty file path: " << value << "\n";
-        return false;
-    }
-    const std::string addr_text = value.substr(at_pos + 1, colon_pos - at_pos - 1);
-    const std::string len_text = value.substr(colon_pos + 1);
-    if (!parse_u32_field(addr_text, spec.addr)) {
-        std::cerr << "Error: invalid address in --dump-mem: " << addr_text << "\n";
-        return false;
-    }
-    if (!parse_u32_field(len_text, spec.length)) {
-        std::cerr << "Error: invalid length in --dump-mem: " << len_text << "\n";
-        return false;
-    }
-    if (spec.length == 0) {
-        std::cerr << "Error: --dump-mem length must be nonzero: " << value << "\n";
-        return false;
-    }
-    // Range-checked here rather than at write time: an out-of-range request is
-    // a config error, never a short or partially written file.
-    const uint64_t end = static_cast<uint64_t>(spec.addr) + spec.length;
-    if (end > static_cast<uint64_t>(memory_size)) {
-        std::cerr << "Error: --dump-mem range [0x" << std::hex << spec.addr
-                  << ", 0x" << end << ") exceeds external memory size 0x"
-                  << memory_size << std::dec << "\n";
-        return false;
-    }
-    return true;
-}
-
-// Write every requested region, in flag order, from the functional model's
-// external memory. Called only after a CLEAN outcome: a panicked or timed-out
-// run leaves no file behind, so a dump can never be mistaken for the result of
-// a run that did not finish.
-bool write_memory_dumps(const FunctionalModel& model,
-                        const std::vector<MemoryDumpSpec>& dumps) {
-    for (const MemoryDumpSpec& spec : dumps) {
-        std::ofstream out(spec.path, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            std::cerr << "Error: cannot open --dump-mem file for writing: "
-                      << spec.path << "\n";
-            return false;
-        }
-        for (uint32_t i = 0; i < spec.length; ++i) {
-            const char byte =
-                static_cast<char>(model.memory().read8(spec.addr + i));
-            out.write(&byte, 1);
-        }
-        out.flush();
-        if (!out) {
-            std::cerr << "Error: failed writing --dump-mem file: " << spec.path
-                      << "\n";
-            return false;
-        }
-    }
-    return true;
-}
 
 // Single source of the panic diagnostic shared by both backend paths (defect
 // D8b). Prints the machine-readable `PANIC: warp= pc= cause=` line to stderr
@@ -284,6 +180,11 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
 
     // Create functional model and load program image
     FunctionalModel model(config);
+    // The functional model arbitrates architectural state on both paths, so
+    // external memory reads the same whether the timing model ran or not.
+    const MemoryByteReader byte_reader = [&model](uint32_t addr) {
+        return model.memory().read8(addr);
+    };
     try {
         load_image(model, image);
     } catch (const std::exception& e) {
@@ -340,7 +241,7 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
     if (config.functional_only) {
         const int result = run_functional_only(model, config, max_cycles);
         if (result != runner_exit::CLEAN) return result;
-        if (!write_memory_dumps(model, memory_dumps)) {
+        if (!write_memory_dumps(memory_dumps, byte_reader)) {
             return runner_exit::LOAD_CONFIG;
         }
         return result;
@@ -401,7 +302,7 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
         return runner_exit::TIMEOUT;
     }
 
-    if (!write_memory_dumps(model, memory_dumps)) {
+    if (!write_memory_dumps(memory_dumps, byte_reader)) {
         return runner_exit::LOAD_CONFIG;
     }
 

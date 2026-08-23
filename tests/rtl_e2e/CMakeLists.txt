@@ -57,3 +57,26 @@ add_test(NAME rtl_e2e_self_check
                  --build-dir ${CMAKE_BINARY_DIR}
                  --backend-a perf_sim
                  --backend-b perf_sim)
+
+# The cross-backend differential: perf_sim against the RTL backend, over the
+# entries the RTL currently executes correctly end to end. This is the gate the
+# whole tree exists for, so the exclusions below are deliberately narrow and
+# each names the defect that keeps its entry out.
+#
+#   s6_muldiv_sfu, s8_tensor_small -- back-to-back multi-line stores drop the
+#       final 32 B write beat of the earlier store (UNTESTED.md).
+#   s7_barrier, s9_cpasync -- multi-warp memory traffic wedges the LSU.
+#
+# Restoring an entry is deleting its --test line, so the gate grows back one
+# defect at a time.
+if(TARGET sm_top_harness)
+    add_test(NAME rtl_e2e_backend_diff
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/run_kernel_diff.sh
+                     --build-dir ${CMAKE_BINARY_DIR}
+                     --backend-a perf_sim
+                     --backend-b rtl
+                     --test s2_store_stride
+                     --test s3_load_store
+                     --test s4_smem_roundtrip
+                     --test s5_divergence)
+endif()

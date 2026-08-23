@@ -170,6 +170,38 @@ The main entry point is `build/runner/gpu_sim`.
 
 Run `./build/runner/gpu_sim --help` for the full CLI.
 
+### Execution backends
+
+`--backend=<name>` selects the machine the program runs on. Both backends accept
+the same launch flags (`--num-warps`, `--arg0`..`--arg5`, `--data`,
+`--lookup-table`, `--dump-mem`, `--max-cycles`), return the same exit codes and
+print the same register-dump text, so one command line works on either.
+
+- `perf_sim` (default) -- the C++ functional + timing models.
+- `rtl` -- the Verilated synthesizable SM (`rtl/core/sm_top.sv`), driven through
+  the host-side harness in `rtl/harness/sm_top/`. Built only when Verilator is
+  present at configure time; otherwise `--backend=rtl` reports
+  `rtl backend not built (requires Verilator)` and exits 4.
+
+```bash
+# Run a program on the RTL
+./build/runner/gpu_sim program.elf --backend=rtl --num-warps=1 --arg0=131072 \
+    --dump-mem=out.bin@0x20000:1024
+```
+
+Differences to expect from `--backend=rtl`: `--functional-only` is accepted and
+ignored (hardware has no functional-only mode), `Total cycles:` is counted from
+the launch pulse and is **not** the timing model's number, and one kernel launch
+per process is the contract (block RAM survives reset, so the harness rejects a
+second launch).
+
+The cross-backend differential runs the same programs on both and compares the
+captured memory regions byte for byte:
+
+```bash
+bash tests/rtl_e2e/run_kernel_diff.sh --build-dir build --backend-b rtl
+```
+
 ### Exit codes
 
 `gpu_sim` returns a distinct exit code per outcome so scripts can tell a panic
@@ -268,6 +300,7 @@ Useful options:
 
 ```bash
 ./run_tests.sh --backend=perf_sim
+./run_tests.sh --backend=rtl          # same sweep on the Verilated SM
 ./run_tests.sh --sim=../../build/runner/gpu_sim
 ./run_tests.sh --verbose
 ```
