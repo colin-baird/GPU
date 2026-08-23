@@ -156,14 +156,23 @@
 // ---------------------------------------------------------------------
 // RESIDENCY IS DELIBERATELY DUPLICATED
 //
-// `warp_scheduler` keeps its own `active_q`, reset ALL-ACTIVE as a stand-in
-// for the kernel-launch activation the host interface (§6.2) will own. This
-// module keeps a SECOND copy, reset ALL-INACTIVE per §6.6 ("all warps are
-// marked inactive"), so nothing is fetched until a launch pulse arrives. Both
-// copies are driven by the identical registered `deact_*` pulse, so they agree
-// from the launch pulse onward; the duplication exists so that owning the PC
-// file does not require re-plumbing the scheduler, and it collapses when the
+// `warp_scheduler` keeps its own `active_q`, reset ALL-ACTIVE (nothing can
+// issue before a launch anyway, because nothing has been fetched). This module
+// keeps a SECOND copy, reset ALL-INACTIVE per §6.6 ("all warps are marked
+// inactive"), so nothing is fetched until a launch pulse arrives. Both copies
+// take the same §6.2 launch pulse and the same registered `deact_*` pulse, so
+// they agree from the launch onward; the duplication exists so that owning the
+// PC file does not require re-plumbing the scheduler, and it collapses when the
 // control plane lands and residency moves there.
+//
+// THE TWO COPIES APPLY THE LAUNCH DIFFERENTLY, and the difference is only
+// invisible because §6.2's launch is a whole-kernel operation from machine
+// idle. Here a launch SETS the named warps and leaves the rest alone; the
+// scheduler REPLACES its whole plane with `lch_warps`, which is what keeps an
+// unlaunched warp out of §4.9's barrier-release target. A second pulse naming a
+// subset while a kernel is running would therefore drop the un-named warps from
+// the scheduler and not from here — not a sequence the host interface can
+// produce, and the disagreement collapses with the duplication.
 //
 // ---------------------------------------------------------------------
 // NOT FROZEN BY THE WRITEBACK STALL — AND THE ABSENCE IS DELIBERATE

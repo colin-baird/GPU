@@ -469,9 +469,11 @@ module warp_scheduler #(
     // ---- branch-shadow clears in (COMBINATIONAL backward) -----------------
     // `bs_clear` is `alu_unit`'s correct-resolve pulse (§4.2/§4.3, row 5) —
     // a real pin at composition. `rdz_clear` is fetch's redirect-applied
-    // clear, deferred one cycle from a mispredict so the scheduler keeps
-    // seeing the shadow through the redirect (§4.3) — PROVISIONAL, fetch does
-    // not exist. Both are exempt from the freeze (see the header).
+    // clear — `fetch_unit` pulses it combinationally off the resolve, so the
+    // VISIBLE clear lands one edge after the mispredict and the scheduler
+    // keeps seeing the shadow through the redirect cycle (§4.3). It also sets
+    // `rdz_void_q`, voiding the ELIG verdict the same flush invalidated. Both
+    // clears are exempt from the freeze (see the header).
     input  logic [NUM_WARPS-1:0]                   bs_clear,
     input  logic [NUM_WARPS-1:0]                   rdz_clear,
 
@@ -867,6 +869,24 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0]       active_q;
     logic [NUM_WARPS-1:0]       barrier_arrived_q;
     logic [NUM_WARPS-1:0]       shadow_q;
+    // A REDIRECT VOIDED THIS WARP'S REGISTERED VERDICT. §4.2's redirect empties
+    // the named warp's whole instruction buffer at the same edge it clears that
+    // warp's branch shadow, so the ELIG rank's `ev_valid_q` — captured from the
+    // head face DURING the resolve cycle, before the flush landed — describes
+    // entries that no longer exist, while every live term the SELECT rank reads
+    // has just gone free. Without this bit the pair opens together and the warp
+    // issues its own pre-flush head entry: a duplicate on a fall-through
+    // redirect, a wrong-path instruction on any other.
+    //
+    // §4.3 evaluates the head-empty gate AT ISSUE, so voiding the stale verdict
+    // restores the spec's answer rather than approximating it, and it is exact
+    // rather than conservative in both directions: the cycle it suppresses is
+    // one whose buffer really is empty, and the next ELIG rank reads the
+    // flushed face directly. The module header's rule for which terms must be
+    // LIVE — "each can go free -> blocked" — is what `ev_valid` violates here,
+    // and this is that rule applied to the one producer outside the warp that
+    // can empty its buffer.
+    logic [NUM_WARPS-1:0]       rdz_void_q;
     logic                       rel_eq_q;   // the §4.9 release, one cycle ahead
     logic [NUM_WARPS-1:0][11:0] tmem_base_q;
     logic [WARP_W-1:0]          rr_ptr_q;
@@ -1931,7 +1951,9 @@ module warp_scheduler #(
                 outc_w = issue_pkg::ISO_INACTIVE;
             end else if (barrier_scan[gw]) begin
                 outc_w = issue_pkg::ISO_AT_BARRIER;
-            end else if (!v_valid) begin
+            end else if (!v_valid || rdz_void_q[gw]) begin
+                // A voided verdict reports BUFFER_EMPTY because that is what
+                // the flush made true (see `rdz_void_q`'s declaration).
                 outc_w = issue_pkg::ISO_BUFFER_EMPTY;
             end else if (shadow_q[gw]) begin
                 outc_w = issue_pkg::ISO_BRANCH_SHADOW;
@@ -2142,6 +2164,20 @@ module warp_scheduler #(
             shadow_q <= (shadow_q
                          & ~(((bs_clear | rdz_clear) & ~rc_hold) | rc_clear))
                       | (run ? (sel_oh & lv_shadow_set) : {NUM_WARPS{1'b0}});
+        end
+    end
+
+    // The redirect's void of the registered verdict (see the declaration). The
+    // set is un-gated by the freeze because the flush it tracks is: fetch and
+    // decode do not stop for a writeback stall. The clear is gated on `run`,
+    // the same gate the ELIG rank's own registers carry, so the bit spans a
+    // freeze and retires against exactly the one re-evaluation that replaces
+    // the voided verdict.
+    always_ff @(posedge clk) begin
+        if (!rst_n || fl_flush) begin
+            rdz_void_q <= '0;
+        end else begin
+            rdz_void_q <= (rdz_void_q & ~{NUM_WARPS{run}}) | rdz_clear;
         end
     end
 

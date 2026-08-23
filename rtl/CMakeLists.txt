@@ -2954,3 +2954,43 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
         add_test(NAME rtl_tb_copy_dispatch_x${xmode} COMMAND ${_tb_cpd})
     endforeach()
 endif()
+
+# --- The SM's outer loop (spec 2.6/4.1-4.7/8): sm_outer_cluster --------------
+# frontend_cluster + issue_cluster + reconv_stack + multiply_unit + sfu_unit:
+# fetch -> decode -> issue -> execute -> writeback -> redirect/retire -> fetch,
+# with the redirect merge as the node's only logic. Registered as one
+# self-contained appended block (L0 gate + the closed-loop smoke TB in both X
+# modes), the cluster convention. Storage is the members': 72 M10K (the GPRF's
+# 64 bank replicas + the 8-block instruction image) plus the SFU's image, the
+# stack's 56 MLABs and the two DSP paths.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME sm_outer_cluster TOP sm_outer_cluster
+                 FLIST sm_outer_cluster.f)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # SMOKE coverage only (rtl/CLAUDE.md's settle-first rule -- the issue pair,
+    # the front end and the divergence stack are all in their exploration
+    # windows): the programs are real RV32 words assembled from spec 2's
+    # formats, and every expectation is hand-derived from spec 2/4.1-4.7/6.2-
+    # 6.5/8 -- never read off the DUT and never off the simulator. The full
+    # ladder (directed L1 + SVA at the node's boundaries, L2 replay, L3
+    # lockstep) is owed once the members settle. Both X modes (rule 5).
+    rtl_read_filelist(_SM_OUTER_FILES sm_outer_cluster.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_sm tb_rtl_sm_outer_cluster_x${xmode})
+        add_executable(${_tb_sm} tb/sm_outer_cluster/tb_sm_outer_cluster.cpp)
+        target_link_libraries(${_tb_sm} PRIVATE catch_main)
+        target_include_directories(${_tb_sm} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/fetch_common
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/issue_common)
+        verilate(${_tb_sm}
+                 SOURCES ${_SM_OUTER_FILES}
+                 TOP_MODULE sm_outer_cluster
+                 PREFIX Vsm_outer_cluster
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_sm_outer_cluster_x${xmode} COMMAND ${_tb_sm})
+    endforeach()
+endif()

@@ -2099,11 +2099,21 @@ TEST_CASE("WarpScheduler: the ALU's correct-resolve clears the shadow",
     CHECK(p.issued_warp() == 4u);
 }
 
-TEST_CASE("WarpScheduler: fetch's redirect-applied clears the shadow",
+TEST_CASE("WarpScheduler: fetch's redirect-applied clear arrives WITH the flush",
           "[rtl][warp_scheduler]") {
     // §4.3: on a misprediction the clear is deferred to the cycle fetch
     // applies the redirect, so the scheduler keeps seeing the shadow until
-    // then. The two clear paths are peers here.
+    // then. The two clear paths are peers there.
+    //
+    // BUT `rdz_clear` NEVER ARRIVES ALONE. It is fetch's redirect-APPLIED
+    // pulse, and applying a §4.2 redirect empties the named warp's whole
+    // instruction buffer on the same edge — the two are one event. The shadow
+    // going free must therefore NOT let the warp issue: the verdict the ELIG
+    // rank registered during the resolve cycle describes entries the flush
+    // destroyed, and every live term the SELECT rank reads has just gone free.
+    // A scheduler that acted on that verdict would issue the warp's own
+    // pre-flush head — a DUPLICATE when the redirect went to the fall-through,
+    // a WRONG-PATH instruction otherwise.
     Pair p;
     p.no_heads();
     p.head2(2, branch(1u << 8), alu(0));
@@ -2112,10 +2122,25 @@ TEST_CASE("WarpScheduler: fetch's redirect-applied clears the shadow",
     REQUIRE(p.popped());
     p.cycle();
     CHECK(p.diag(2) == ISO_BRANCH_SHADOW);
+
+    // The resolve cycle. The buffer's registers still present the doomed
+    // entries all through it; the flush lands at its edge, with the clear.
     p.d.rdz_clear = (1u << 2);
     p.cycle();
     p.d.rdz_clear = 0;
+    p.feed(2, {});
     CHECK(p.popped() == false);
+
+    // The shadow is clear now and the warp has nothing to issue. The stale
+    // verdict must be refused, and refused for the reason the flush made true.
+    p.cycle();
+    CHECK(p.popped() == false);
+    CHECK(p.diag(2) == ISO_BUFFER_EMPTY);
+
+    // Refetched from the redirect target: the warp issues that, and only that.
+    p.head2(2, alu(5), alu(6));
+    p.cycle();
+    CHECK(p.popped() == false);      // its ELIG cycle
     p.cycle();
     CHECK(p.popped());
     CHECK(p.issued_warp() == 2u);
