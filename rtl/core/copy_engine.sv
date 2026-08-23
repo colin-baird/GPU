@@ -1149,8 +1149,25 @@ module copy_engine #(
     // One entry read per priming cycle and per presented group, CLAMPED to the
     // front row's own half-lines so the read never wanders into a slot a later
     // row is filling.
-    assign fmt_step = fmt_load
-                      || (fmt_active_q && ((fmt_pre_q != 2'd2) || present));
+    //
+    // THE READ IS FROZEN WITH THE REGISTER IT FEEDS. `hold_q`'s capture sits
+    // inside a `!stall`-guarded process, but the buffer read that produces its
+    // datum is combinational — so a read issued on the cycle before a frozen
+    // one would present `rdata_q` on the frozen cycle, where the capture is
+    // discarded, and the NEXT read's datum would arrive in its place. The
+    // lookahead would then hold the entry AFTER the one the group needs, and a
+    // whole bank-row group would take its words from the wrong half-line. The
+    // `!stall` term is what keeps the read pointer and the capture in step:
+    // `prim_ram_sdp` updates `rdata_q` only on an accepted read (that wrapper's
+    // documented semantics), so withholding `ren` HOLDS the datum across the
+    // freeze and the capture takes it unchanged when the stall clears. The
+    // other two arms already carry the freeze — `fmt_load` and `present` are
+    // both `!stall`-qualified — so this factors it out rather than adding a
+    // new condition to them.
+    assign fmt_step = !stall
+                      && (fmt_load
+                          || (fmt_active_q
+                              && ((fmt_pre_q != 2'd2) || present)));
     assign ram_ren   = fmt_load ? 1'b1 : (fmt_step && (fmt_halves_q != '0));
     assign ram_raddr = fmt_load ? fmt_addr0 : fmt_addr_q;
 

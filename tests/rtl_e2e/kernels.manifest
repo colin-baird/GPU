@@ -75,3 +75,14 @@ name=s12_tensor_stage_visibility  elf=${BUILD_DIR}/tests/rtl_e2e/s12_tensor_stag
 # eight-warp SM, so num_warps reads 2 and a machine answering with its own
 # elaborated warp count writes 8 into the compared region.
 name=s13_csr_partial_launch  elf=${BUILD_DIR}/tests/rtl_e2e/s13_csr_partial_launch.elf  warps=2  args=0x28000            dump=0x28000:0x300
+
+# Copy-engine TILE staging under WRITEBACK CONTENTION: eight warps each stage
+# two descriptors while running line-strided missing loads, so gather-buffer
+# retirements preempt due fixed writebacks and the arbiter's combinational
+# writeback stall lands on the row formatter's line-buffer priming cycles. The
+# standing guard on the formatter's lookahead capture: a machine that freezes
+# that capture but leaves the buffer read it feeds un-frozen loses one entry
+# and stages a whole bank-row group out of the wrong half-line -- 64 B of one
+# row, right address, wrong bytes. The first region is the staged scratchpad,
+# the second the per-lane load accumulators that keep the miss traffic live.
+name=s14_cpasync_wbstall  elf=${BUILD_DIR}/tests/rtl_e2e/s14_cpasync_wbstall.elf  warps=8  args=0x30000,0x34000  data=${MANIFEST_DIR}/data/s14_source.bin@0x30000  dump=0x34000:0x4000 dump=0x38000:0x400

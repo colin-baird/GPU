@@ -23,25 +23,67 @@ Changes that passed regression but have not yet received targeted test coverage.
   2. **`tensor_drain` publishes a THREE-ahead parity.** The §4.3 gate is consumed live in `warp_scheduler`'s SELECT rank, three registered edges ahead of the ALU face cycle that carries the row query, so a two-ahead publication inverted the verdict on every conflicting cycle. The unit trades depth between its two chains — `pre_start` (and with it `q_pop`) one cycle earlier, a third register in the port chain — so the value is honest from a run's first beat and **no observable moves**: same rows on the same cycles, same TMEM port grant pattern. `s10_tensor_warps8` is the standing guard.
   3. **§5.7's same-warp staging RAW is a hardware guarantee.** `warp_scheduler` gains an issue-eligibility gate holding `TMMA`/`TMEMLD` (never `TMEMZ`/`TMEMRD` — neither reads SMEM) until `smem_unit`'s `store_path_quiescent_q` stands AND nothing this stage issued to the shared path is still in transit (`ift_q[PC_SMEM]` plus the depth-2 record corrections). `s12_tensor_stage_visibility` is the standing guard.
 - **Two registered divergences from the timing model, neither a schedule change.** (a) The three-ahead parity is a **MECHANISM** divergence: the sim keeps its two-ahead-at-issue check because its issue stage has no SELECT rank, and both machines refuse exactly the same `TMEMRD`s. (b) The §5.7 RAW gate is a **CONSERVATIVE cycle** divergence: the functional model applies stores at issue, so the timing model needs no such gate and the RTL's extra refusals have no sim counterpart (they report `ISO_SMEM_STORE_DRAIN`, appended at 18 past the value-for-value mirror). Neither is a sim change and neither warrants one.
-- **Why untested:** the implementation is covered by mechanical gates — full suite green in both X modes, `rtl_e2e_compliance` 46/46 and `rtl_e2e_backend_diff` 12/12 byte-exact over the enlarged manifest, and the prefill `--rtl` run passes its golden at 1 and 2 resident warps. All three flagship `--rtl` gates remain RED at the default 8 warps on a FOURTH, independent and PRE-EXISTING defect in the copy-engine staging path — see the entry below. What is NOT covered is directed unit-level authoring against the new shapes: no L1 case asserts the §5.7 gate's two-term predicate or its record-A/record-B corrections in isolation, and no mutation arm exists for it. The `tensor_drain` side IS covered at unit granularity (its L1 suite, SVA, L2 replay, L3 lockstep and both renamed parity-lookahead mutation arms all re-derive from the published lookahead).
+- **Why untested:** the implementation is covered by mechanical gates — full suite green in both X modes, `rtl_e2e_compliance` 46/46 and `rtl_e2e_backend_diff` 12/12 byte-exact over the enlarged manifest, and the prefill `--rtl` run passes its golden at 1 and 2 resident warps. (The FOURTH, independent and pre-existing copy-engine defect that held all three flagship `--rtl` gates RED at the default 8 warps is now FIXED — see the entry below; all three gates are green.) What is NOT covered is directed unit-level authoring against the new shapes: no L1 case asserts the §5.7 gate's two-term predicate or its record-A/record-B corrections in isolation, and no mutation arm exists for it. The `tensor_drain` side IS covered at unit granularity (its L1 suite, SVA, L2 replay, L3 lockstep and both renamed parity-lookahead mutation arms all re-derive from the published lookahead).
 - **SYNTH-PENDING:** `tensor_drain` moved a register out of its lead pipe and added one to its port chain (`tensor_core_cluster`'s harvested figures are stale as measurements — the storage counts are unchanged, ~14 flops move no M10K/MLAB/DSP); `alu_unit` gained a 4-bit port and a narrower CSR mux term (P35); `issue_cluster` gained the launch-count popcount and register (P44); `warp_scheduler` gained one per-warp-per-entry class plane, one predicate register and one gate term (P43). **P35, P43, P44 and the tensor cluster's fit all need re-submission before any of their numbers is cited as fresh**; their `expected.json` gates are unchanged and were deliberately not edited.
 - **Test priority:** high for the §5.7 gate's directed L1 + mutation coverage; the differential entries are the standing regression until then.
 
-### OPEN DEFECT — copy-engine staging diverges from the timing model whenever more than one warp contributes descriptors to a staging round
+### Copy-engine line-buffer priming was not frozen with the writeback stall (FIXED — the fourth `--rtl` defect)
 - **Date:** 2026-08-23
-- **Commit:** (this change — found here, NOT introduced here)
-- **What is wrong:** `matmul_shared_cc_kernel` (and every kernel built on `mm_common.h`'s default copy-engine staging path) produces different results on the RTL backend than on `perf_sim` as soon as **more than one warp contributes descriptors to a staging round**, and more readily the more descriptor traffic there is. Measured boundary, all through `tests/rtl_e2e/run_kernel_diff.sh --backend-b rtl` on the int32 result region:
-  - **1 warp — byte-exact at every shape tried** (`N` = 128 and 256, `K` = 64, 128 and 256).
-  - **2 warps** — byte-exact at `M=64, N=128` for `K` = 64, 128 and 256; **diverges** at `N=256` (two SM tiles along N).
-  - **3 warps** — `matmul_shared` diverges at `N=128, K=64`, a SINGLE staging round, so neither the cross-tile software pipeline nor the A/B parity continuity is required to reach it. `matmul_shared_mt16` survives that shape and diverges at `K=128`.
-  - **4 and 8 warps** — diverge at every shape tried. Roughly a quarter to a half of the result words differ.
-- **What it is NOT:** the kernel's own `MM_SIMT_STAGE` oracle build — identical math, `SHST` staging instead of `CPASYNC` descriptors — is **byte-exact at every one of those shapes**, including the two-warp `N=256` and three-warp `K=64` cases where copy staging fails (its one non-pass is a `--max-cycles` timeout at one warp, not a divergence). That places the defect on the copy-engine staging path rather than in the tensor core, the scratchpad read path, the TMEM readback or the epilog. `s9_cpasync` (four warps, one descriptor shape per warp, disjoint destinations) passes, so it is not the copy engine in isolation either — it takes several warps' descriptors interleaved in the engine's FIFO against the round's `CPWAIT` → `BARRIER` promotion.
-- **It predates this changeset.** The same differential run against the base commit (`753a9e2`) diverges in 4,608 of 8,192 result words; with the three fixes in this changeset it diverges in 2,176. The `perf_sim` side is byte-identical between the two builds, so nothing here moved the reference.
-- **Consequence:** the three flagship GPT-2 `--rtl` golden gates stay RED at the default 8 warps (`gpt2_prefill_cc` 5,106 wrong `resid2` words; both decode benches 6 wrong generated ids — with every RTL-internal cross-check in the batched bench, solo/pad/control/arm/memo, reporting zero, which is what a systematic staging fault looks like). `gpt2_prefill_cc_bench --rtl --num-warps=2` is clean through `resid2` and `ln_f` and leaves only 64 wrong logits in the `lm_head` slot, the one launch wide enough to walk two SM tiles — the same boundary the minimized reproducer shows.
-- **Reproducer (the smallest found):** one manifest entry against `${BUILD_DIR}/tests/matmul_shared_cc/matmul_shared_cc_kernel.elf`, `warps=3`, `args=<a>,<b>,<c>,64,128,64`, any preloaded A/B bytes, dumping the 32 KB int32 result region, run through `tests/rtl_e2e/run_kernel_diff.sh --backend-b rtl`. Swapping the ELF for `matmul_shared_simt_cc_kernel.elf` on the same line is the oracle arm and passes. Not yet checked in as an `rtl_e2e` program: the existing `.S` micro-programs are hand-written and this one is a C kernel with host-packed operands, so promoting it to a manifest entry is part of the fix's changeset rather than this one.
-- **Why untested / open:** pending a user decision on the remedy, as with the three defects this changeset closed.
-- **Test priority:** high — it is the last thing between the RTL backend and a green flagship gate.
-
+- **Commit:** (this change)
+- **What was wrong:** `copy_engine`'s row formatter drives its line-buffer read
+  combinationally (`fmt_step` -> `ram_ren` / `ram_raddr`) while the register that
+  captures the returned entry, `hold_q`, sits inside the unit's `!stall`-guarded
+  process. Two of `fmt_step`'s three arms already carried the freeze — `fmt_load`
+  and `present` are both `!stall`-qualified — but the PRIMING arm
+  (`fmt_pre_q != 2`) did not. So on a writeback stall landing during a row's two
+  priming cycles the read was re-issued while the capture was discarded: the
+  entry that stood on `rdata_q` for the frozen cycle was thrown away and `hold_q`
+  latched the FOLLOWING entry instead. The presented group then took its 16 words
+  from the wrong half-line — one bank-row group of one descriptor row, written to
+  the right scratchpad addresses with the wrong bytes. Everything else about the
+  descriptor was correct, which is why it read as data corruption rather than as
+  an addressing fault.
+- **The fix:** factor `!stall` out to the front of `fmt_step`, so the buffer read
+  is withheld on exactly the cycles the capture is frozen. `prim_ram_sdp` updates
+  `rdata_q` only on an accepted read (that wrapper's documented artifact-4
+  semantics), so withholding `ren` HOLDS the datum across the freeze and the
+  capture takes it unchanged when the stall clears. **No cycle moves:** the RTL
+  differential's cycle counts are byte-identical to the buggy build on every
+  entry, because the fix only suppresses a read on a cycle where nothing was
+  advancing anyway.
+- **Why it was invisible until 8-warp GPT-2:** the window is one cycle wide and
+  needs a writeback stall to coincide with a row's priming, which needs staging
+  and heavy load traffic at the same time. Every quiet-machine copy test passes
+  on the broken unit — `s9_cpasync`, the `tb/copy_engine` and
+  `tb/copy_mem_smem_cluster` suites, and a purpose-built sweep of 80 differential
+  micro-programs across row length, TILE/LINEAR mode, source intra-line offset
+  (including two-line straddling rows), warp count, descriptors per warp,
+  concurrent tensor streams and concurrent L1 miss traffic. None of them
+  reproduced it; the kernel workloads did.
+- **Standing guard:** `s14_cpasync_wbstall` (manifest entry, 8 warps) — eight
+  warps each stage two TILE descriptors while running four-deep independent
+  missing loads against a dense ALU stream, so gather retirements preempt due
+  fixed writebacks and the arbiter's stall repeatedly hits the formatter's
+  priming. **Verified discriminating**: it FAILS at 4 and 8 warps on the
+  pre-fix engine and passes at every warp count with the fix.
+- **Why untested (what is still owed):** the guard above is an END-TO-END
+  differential entry whose trigger is timing coincidence, not a directed unit
+  case. The deterministic form belongs at L1 — a `tb/copy_engine` case that
+  asserts `stall` on each of a row's priming cycles in turn and checks the
+  presented group, plus an SVA property that `ram_ren` never rises on a frozen
+  cycle. Neither exists yet, and both belong to the copy engine's owed ladder
+  rebuild — its L1 is smoke-only, and its directed scenarios, SVA, L2 replay and
+  L3 lockstep are all still outstanding.
+- **SYNTH-PENDING:** the fix adds one `!stall` term to a combinational cone
+  inside `copy_engine`, so the harvested numbers for **P30 (`copy_engine`
+  standalone)** and **P31 (`copy_mem_smem_cluster`)** are stale as MEASUREMENTS
+  and need re-submission before either is cited as fresh. Their `expected.json`
+  gates are unchanged and were deliberately not edited — one AND term moves no
+  M10K, MLAB or DSP. **P30 warrants a real re-check rather than a formality:**
+  it was closed at a signed −0.65 ns slack floor whose dominant residual is the
+  `stall` broadcast itself, and this change adds another load to that exact net.
+- **Test priority:** medium — the end-to-end guard is standing and green; the
+  directed L1 case + SVA are the real coverage and ride the ladder rebuild.
 ### GPT-2 bench RTL launch seam (`tests/common/rtl_launch_runner.h`, harness `BackingStore` interface, `--rtl` flags): test infrastructure with no tests of its own
 - **Date:** 2026-08-23
 - **Commit:** (this change)

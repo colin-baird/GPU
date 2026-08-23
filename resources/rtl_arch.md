@@ -3181,7 +3181,16 @@ nothing at the writeback arbiter and writing no GPRF.
   -- under the OPEN settle-first window, so directed L1
   scenarios, SVA (in-order completion, grant exclusivity, id-range disjointness, the no-RDW
   obligation) and mutation arms are owed at settle; L2 replays from the copy boundary-capture stream
-  and L3 lockstep against the sim `CopyEngine` are owed with them. **L4: P30 GATE CLOSED 2026-08-13 (user
+  and L3 lockstep against the sim `CopyEngine` are owed with them. **One of those owed SVA
+  properties now has a bug behind it: `ram_ren` must never rise on a frozen cycle.** The formatter's
+  priming arm of `fmt_step` drove the line-buffer read combinationally while `hold_q`'s capture was
+  `!stall`-guarded, so a writeback stall on a priming cycle discarded the entry standing on
+  `rdata_q` and the lookahead latched the FOLLOWING one -- one bank-row group staged from the wrong
+  half-line, right addresses, wrong bytes. `!stall` is now factored to the front of `fmt_step`
+  (the other two arms, `fmt_load` and `present`, already carried it), which withholds `ren` across
+  the freeze so `prim_ram_sdp` HOLDS the datum per its artifact-4 semantics. No cycle moves. The
+  end-to-end guard is `s14_cpasync_wbstall`; the deterministic L1 case and the SVA property ride
+  the ladder rebuild. **L4: P30 GATE CLOSED 2026-08-13 (user
   decision) at a SIGNED −0.65 ns SLACK FLOOR** (~140 MHz standalone, raised effort basis; round 6
   −0.602 passes all assertions — final **18 M10K / 0 DSP / 0 MLAB / 5,979 ALM / 3,270 regs**). The
   dominant residual (90/100 worst) is the `stall` freeze input's broadcast — the SM-level
