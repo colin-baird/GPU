@@ -495,6 +495,45 @@ TEST_CASE("SmTopHarness: EBREAK reports a panic on the issue face",
     CHECK_FALSE(m.avalon_commanded());
 }
 
+TEST_CASE("SmTopHarness: the word behind a terminating ECALL raises no illegal-instruction panic",
+          "[rtl][sm_top][harness]") {
+    // §4.8.3's one carve-out: "The one INVALID that does not panic is
+    // fetch-ahead padding past a terminating ECALL: such a word is off the
+    // committed path (its warp was marked inactive at the ECALL's issue), so
+    // the scheduler retires it silently rather than executing it."
+    //
+    // The carve-out is load-bearing rather than theoretical because §6.5 writes
+    // residency at the ECALL's DISPATCH — several cycles after the issue that
+    // retired the warp — and fetch keeps running through the gap. The padding
+    // therefore reaches issue on a warp that is architecturally already dead,
+    // and only the carve-out can withhold its panic; eligibility cannot,
+    // because the warp is still resident when the padding is selected.
+    //
+    // This is the shape EVERY compiled program ends in, which is what makes it
+    // a whole-suite hazard rather than a corner: a terminating ECALL with the
+    // next word already fetched. `unimp` (0xC0001073) is the canonical padding
+    // word — a CSRRW, which is not one of §6.4's accepted CSR forms, so it
+    // decodes to INVALID — and the zeroed instruction memory past the image is
+    // INVALID as well, so a window even one word wider than this program's
+    // still lands on an illegal encoding here.
+    SmTopHarness m;
+    m.load_program(image_of({addi(3, 0, 1), ecall(), 0xC0001073u}));
+
+    const uint32_t warp = 5;
+    m.preload_args(1u << warp, args_of(0));
+    m.launch(kTextBase, 1u << warp);
+
+    REQUIRE(m.run(20000) == RunStatus::Completed);
+    expect_clean(m);
+    // The instruction BEFORE the ECALL still committed: the carve-out
+    // suppresses a panic, not the program.
+    for (uint32_t lane = 0; lane < kLanes; lane += 8) {
+        INFO("lane " << lane);
+        CHECK(m.read_gpr(warp, 3, lane) == 1u);
+    }
+    CHECK_FALSE(m.avalon_commanded());
+}
+
 // ===========================================================================
 // Timeout — a kernel that never retires
 // ===========================================================================

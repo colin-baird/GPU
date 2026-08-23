@@ -357,6 +357,30 @@
 // architectural effect lands on the dispatch side (§2.7.1) — see below.
 //
 // ---------------------------------------------------------------------
+// TWO PRODUCER EVENTS VOID A DECISION THE RANKS WOULD OTHERWISE HONOR
+//
+// The rank split registers verdicts a cycle (or two) before they are consumed,
+// so an event OUTSIDE the warp that invalidates a verdict has to be carried
+// forward as its own bit rather than read as a live gate term. There are
+// exactly two, and they are siblings:
+//
+//   `rdz_void_q`   §4.2's REDIRECT emptied the warp's whole instruction
+//                  buffer after the ELIG rank read its head face. The stale
+//                  verdict is voided so the pair does not open on entries that
+//                  no longer exist.
+//   `ecall_ret_q`  §6.5's ECALL retired the warp architecturally at ITS OWN
+//                  ISSUE, while `active_q` — the residency plane, which §6.5
+//                  writes at the ECALL's DISPATCH — stands for three more
+//                  cycles. §4.8.3's carve-out is stated against the earlier
+//                  event, so the fetch-ahead padding that issues in the gap
+//                  registers no illegal-instruction panic.
+//
+// Neither approximates the live term it stands in for: each names one exact
+// producer event, and each retires against exactly the thing that makes the
+// live state agree again (the flushed face's re-evaluation; the launch that
+// makes a warp live once more). Both declarations carry the full argument.
+//
+// ---------------------------------------------------------------------
 // THE COPY SHAPE IS NOT ISSUE-STAGE STATE (§2.7.1)
 //
 // `CPSHAPE` writes `{S, R, L, mode}` from two GPR operand VALUES and
@@ -887,6 +911,38 @@ module warp_scheduler #(
     // and this is that rule applied to the one producer outside the warp that
     // can empty its buffer.
     logic [NUM_WARPS-1:0]       rdz_void_q;
+
+    // THIS WARP'S TERMINATING `ECALL` HAS ISSUED — §4.8.3's fetch-ahead
+    // carve-out, and `rdz_void_q`'s sibling: a producer-side event invalidates
+    // a decision the later ranks would otherwise honor. §6.5 marks residency
+    // inactive at the ECALL's DISPATCH, so `active_q` falls THREE cycles after
+    // the issue that retired the warp — the ACT rank's issue face (+1),
+    // `opcol`'s deact face (+2), this plane's own edge (+3) — while fetch runs
+    // through the whole window and the buffer keeps presenting whatever
+    // follows the ECALL. For a terminating program that is the zeroed padding
+    // past the last word, which decodes to INVALID, and §4.8.3 puts it OFF THE
+    // COMMITTED PATH: "the one INVALID that does not panic is fetch-ahead
+    // padding past a terminating ECALL ... the scheduler retires it silently
+    // rather than executing it", its warp having been marked inactive AT THE
+    // ECALL'S ISSUE. `active_q` cannot express that — it is still set for the
+    // whole window — so the architectural retirement registers here instead,
+    // at the ECALL's own ACT rank. That edge is exactly early enough: the
+    // earliest successor a single issue slot allows is selected the cycle
+    // after the ECALL and acts the cycle after that, by which time this plane
+    // is set — and nothing BEFORE the ECALL can read it, so the retirement
+    // cannot reach back over an instruction the program really executed.
+    //
+    // It gates ONLY the cause-0x2 arm of the fault registration, and only in
+    // the direction the carve-out names. The padding still ISSUES and still
+    // pops its entry (issue-consumed exactly as before, which is what keeps
+    // the cycle count the timing model's); an EBREAK still panics, its cause
+    // being architectural rather than a decode verdict; and an INVALID on any
+    // warp that has not ECALLed still registers cause 0x2. Cleared by the
+    // launch face together with the residency plane it shadows — a relaunched
+    // warp is live again — and, like `active_q`, untouched by `fl_flush`:
+    // warp residency is not scheduling state.
+    logic [NUM_WARPS-1:0]       ecall_ret_q;
+
     logic                       rel_eq_q;   // the §4.9 release, one cycle ahead
     logic [NUM_WARPS-1:0][11:0] tmem_base_q;
     logic [WARP_W-1:0]          rr_ptr_q;
@@ -1070,27 +1126,38 @@ module warp_scheduler #(
     // already committed its base — the ungated write reproduces exactly that
     // (it is idempotent across a stall, since the record and the capture both
     // hold).
+    //
+    // The §4.8.3 retirement set rides the same per-warp read:
+    // `ecall_ret_set[w]` is the ECALL's own ACT cycle, formed off the
+    // identical capture and one-hot and gated by `act` (so a record the flush
+    // discards retires nothing).
+    // `is_ecall` is exactly the flag `opcol` turns into the §6.5 deact face
+    // three cycles later — it is the only SYSTEM member that dispatches at all
+    // (`dispatch_pkg`, § the UNIT_SYSTEM routing set) — so the two faces name
+    // the same instruction by construction.
     logic [NUM_WARPS-1:0]       tb_wr_en;
     logic [NUM_WARPS-1:0][11:0] tb_imm;
     logic [NUM_WARPS-1:0]       tb_base_bit;
+    logic [NUM_WARPS-1:0]       ecall_ret_set;
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_tb_rec
         issue_pkg::ib_entry_t ce;
         assign ce = hd_ent_r[gw*ENT_W +: ENT_W];
+        assign ecall_ret_set[gw] = act && wr_sel_oh_q[gw] && ce.is_ecall;
         assign tb_wr_en[gw]    = wr_valid_q && wr_sel_oh_q[gw]
                               && ce.is_tmembase;
         assign tb_imm[gw]      = ce.imm[11:0];
         assign tb_base_bit[gw] = tb_wr_en[gw] ? ce.imm[0]
                                               : tmem_base_q[gw][0];
-        // Only the TMEMBASE flag and the immediate are read per warp; every
-        // other field of the capture is consumed through the ACT rank's own
-        // 8:1 mux. Sunk rather than waived.
+        // Only the TMEMBASE flag, the immediate and the ECALL flag are read
+        // per warp; every other field of the capture is consumed through the
+        // ACT rank's own 8:1 mux. Sunk rather than waived.
         logic unused_ce_sink;
         assign unused_ce_sink = ^{ce.pc, ce.unit, ce.op, ce.has_rd, ce.rd,
                                   ce.rs1, ce.rs2, ce.imm[31:12],
                                   ce.predicted_taken, ce.is_barrier,
                                   ce.is_twait, ce.is_cpwait, ce.is_ebreak,
-                                  ce.is_invalid, ce.is_ecall,
+                                  ce.is_invalid,
                                   ce.shadow_setting, ce.is_tensor_writer,
                                   ce.is_cpasync, ce.is_cpshape, ce.is_setrpc,
                                   ce.is_tmemrd,
@@ -2142,6 +2209,18 @@ module warp_scheduler #(
         end
     end
 
+    // The §4.8.3 retirement plane (see the declaration). Set at the ECALL's
+    // ACT rank, cleared with the residency plane by the launch face, and
+    // deliberately not cleared by `fl_flush` for the same reason `active_q`
+    // is not: the ECALL that set it has already issued.
+    always_ff @(posedge clk) begin
+        if (!rst_n || lch_valid) begin
+            ecall_ret_q <= '0;
+        end else begin
+            ecall_ret_q <= ecall_ret_q | ecall_ret_set;
+        end
+    end
+
     // Barrier arrivals (§4.9). Release first, then this cycle's arrival, so a
     // warp arriving on a release cycle stays parked for the next wave. The
     // arrival needs no mux at all — `sel_oh` is one-hot and `lv_barrier` is
@@ -2574,18 +2653,33 @@ module warp_scheduler #(
         end
     end
 
-    // The §4.8.1 step-1 fault registration.
+    // The §4.8.1 step-1 fault registration, minus §4.8.3's one carve-out.
+    // `rec_ecall_ret` is the acting warp's retirement bit — one AND-OR of two
+    // registered planes at the head of this rank, the same shape every other
+    // record fact takes — and it suppresses the CAUSE-0x2 ARM ALONE: an
+    // INVALID that reached issue behind its own warp's terminating ECALL is
+    // fetch-ahead padding off the committed path, and the scheduler retires it
+    // silently. The record still acted, so the entry is still issue-consumed
+    // and the cycle still spent; only the panic is withheld. EBREAK is
+    // untouched (its cause is `r31`, not a decode verdict), and so is every
+    // INVALID whose warp has not ECALLed.
+    logic rec_ecall_ret;
+    logic pf_fire;
+    assign rec_ecall_ret = |(wr_sel_oh_q & ecall_ret_q);
+    assign pf_fire       = act && rec_fault
+                        && !(rec_fault_inv && rec_ecall_ret);
+
     always_ff @(posedge clk) begin
         if (!rst_n || fl_flush) begin
             pf_valid_q <= 1'b0;
         end else if (run) begin
-            pf_valid_q <= act && rec_fault;
+            pf_valid_q <= pf_fire;
         end
     end
 
     // no-reset: consumed only when `pf_valid_q` (reset) is set.
     always_ff @(posedge clk) begin
-        if (act && rec_fault) begin
+        if (pf_fire) begin
             pf_warp_q  <= a_warp;
             // §4.8.3: 0x2 = illegal / unrecognized instruction. EBREAK's
             // architectural cause is `r31` lane 0, which only the controller

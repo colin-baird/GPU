@@ -217,6 +217,8 @@ public:
         for (int w = 0; w < kNumWarps; w++) d.mask_q[w] = 0xFFFFFFFFu;
         d.deact_valid_q = 0;
         d.deact_warp_q = 0;
+        d.lch_valid = 0;
+        d.lch_warps = 0;
         d.bs_clear = 0;
         d.rdz_clear = 0;
         d.panic_issue_inhibit = 0;
@@ -2901,6 +2903,217 @@ TEST_CASE("WarpScheduler: an INVALID decode registers cause 0x2",
     p.settle_act();
     REQUIRE(p.d.pf_valid_q);
     CHECK(p.d.pf_warp_q == 2);
+    CHECK(p.d.pf_cause_q == 0x2);
+}
+
+// ---------------------------------------------------------------------------
+// §4.8.3's ONE carve-out: fetch-ahead padding past a terminating ECALL
+//
+// "The one INVALID that does not panic is fetch-ahead padding past a
+// terminating ECALL: such a word is off the committed path (its warp was
+// marked inactive at the ECALL's issue), so the scheduler retires it silently
+// rather than executing it."  The carve-out is stated against the ECALL's
+// ISSUE, while §6.5 writes residency at the ECALL's DISPATCH — so for the
+// whole issue -> dispatch -> residency latency the warp is architecturally
+// retired and still eligible, fetch keeps supplying it, and the padding really
+// does get selected. Eligibility therefore CANNOT be what withholds the panic:
+// the arms below pin an issue that happens and a fault that does not.
+//
+// The arms are written at BOTH head depths, because the padding reaches issue
+// by two different paths: as the second entry of the ECALL's own face (the
+// back-to-back hd1 path) and as a fresh head fetched behind it (hd0). Each has
+// its negative control — the same INVALID on a warp that has not ECALLed must
+// still register cause 0x2 — because a suppression that fired one warp too
+// wide would silence a real illegal instruction and pass every arm that only
+// checked the padding.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("WarpScheduler: padding behind a terminating ECALL issues and raises no fault",
+          "[rtl][warp_scheduler]") {
+    // hd1 DEPTH. The ECALL and the padding are the two entries of one face, so
+    // the padding is selected on the very next cycle — the earliest an INVALID
+    // can possibly follow an ECALL, and the cycle on which the ECALL's own ACT
+    // rank runs.
+    Pair p;
+    p.no_heads();
+    p.head2(4, ecall(), invalid());
+    p.prime();                          // ELIG
+    p.cycle();                          // SELECT: the ECALL
+    REQUIRE(p.popped());
+    CHECK(p.issued_warp() == 4u);
+    CHECK(p.issued());                  // ECALL DISPATCHES (§6.5), it is not
+                                        // issue-consumed
+
+    p.cycle();                          // SELECT: the padding / ACT: the ECALL
+    REQUIRE(p.popped());                // the padding IS issued...
+    CHECK(p.issued_warp() == 4u);
+    CHECK(p.diag(4) == ISO_ISSUED);     // ...and reports as issued, not gated
+    CHECK(p.issued() == false);         // INVALID is issue-consumed (§4.8.1)
+    CHECK(p.d.pf_valid_q == 0);         // the ECALL's own ACT faults nothing
+
+    p.cycle();                          // ACT: the padding
+    CHECK(p.d.pf_valid_q == 0);         // ... and registers no cause 0x2
+    p.cycles(4);
+    CHECK(p.d.pf_valid_q == 0);         // nor late, on any following cycle
+
+    // NEGATIVE CONTROL, same DUT state: a warp that never ECALLed still faults.
+    // The suppression is per warp, keyed on that warp's own retirement.
+    p.no_heads();
+    p.one(1, invalid());
+    p.prime();
+    p.cycle();
+    REQUIRE(p.popped());
+    CHECK(p.issued_warp() == 1u);
+    p.settle_act();
+    REQUIRE(p.d.pf_valid_q);
+    CHECK(p.d.pf_warp_q == 1);
+    CHECK(p.d.pf_cause_q == 0x2);
+}
+
+TEST_CASE("WarpScheduler: padding fetched behind a terminating ECALL raises no fault",
+          "[rtl][warp_scheduler]") {
+    // hd0 DEPTH. The ECALL empties the buffer and the padding arrives as a
+    // fresh head one cycle later — the real front end's shape, since fetch is
+    // still running for a warp whose residency bit has not fallen yet (§6.5).
+    Pair p;
+    p.no_heads();
+    p.one(6, ecall());
+    p.prime();
+    p.cycle();                          // SELECT: the ECALL
+    REQUIRE(p.popped());
+    CHECK(p.issued_warp() == 6u);
+
+    p.one(6, invalid());                // fetch delivers the padding
+    p.cycle();                          // ELIG of the padding as hd0; the pair
+                                        // select still reads hd1's verdict
+                                        // (this warp popped), which was empty
+    CHECK(p.popped() == false);
+    p.cycle();                          // SELECT: the padding
+    REQUIRE(p.popped());
+    CHECK(p.issued_warp() == 6u);
+    p.cycle();                          // ACT: the padding
+    CHECK(p.d.pf_valid_q == 0);
+    p.cycles(4);
+    CHECK(p.d.pf_valid_q == 0);
+
+    // NEGATIVE CONTROL at the same depth, on a warp that has not ECALLed.
+    p.no_heads();
+    p.one(7, invalid());
+    p.prime();
+    p.cycle();
+    REQUIRE(p.popped());
+    p.settle_act();
+    REQUIRE(p.d.pf_valid_q);
+    CHECK(p.d.pf_warp_q == 7);
+    CHECK(p.d.pf_cause_q == 0x2);
+}
+
+TEST_CASE("WarpScheduler: the ECALL carve-out survives a writeback-stall freeze",
+          "[rtl][warp_scheduler]") {
+    // §4.3's freeze holds a decision rather than replaying it, so a stall
+    // landing between the ECALL's selection and its ACT rank moves the
+    // retirement to the first non-frozen cycle — which is the SAME cycle the
+    // padding is selected on. The carve-out must still cover it: a retirement
+    // that only took effect the cycle after an un-frozen ACT would leave
+    // exactly this one cycle exposed.
+    Pair p;
+    p.no_heads();
+    p.head2(3, ecall(), invalid());
+    p.prime();
+    p.cycle();                          // SELECT: the ECALL
+    REQUIRE(p.popped());
+    CHECK(p.issued_warp() == 3u);
+
+    p.d.wb_stall = 1;
+    p.cycles(3);                        // nothing evaluates, decides or acts
+    CHECK(p.popped() == false);
+    CHECK(p.d.pf_valid_q == 0);
+    p.d.wb_stall = 0;
+
+    p.cycle();                          // SELECT: the padding / ACT: the ECALL
+    REQUIRE(p.popped());
+    CHECK(p.issued_warp() == 3u);
+    p.cycle();                          // ACT: the padding
+    CHECK(p.d.pf_valid_q == 0);
+    p.cycles(3);
+    CHECK(p.d.pf_valid_q == 0);
+}
+
+TEST_CASE("WarpScheduler: an EBREAK behind a terminating ECALL still panics",
+          "[rtl][warp_scheduler]") {
+    // The carve-out is written for fetch-ahead PADDING — a word the front end
+    // invented past the end of the program — and names the INVALID decode
+    // alone. An EBREAK is a word the program really contains and its cause is
+    // architectural (r31, §4.8.3), so §4.8.4's registration rule applies to it
+    // unchanged. Pinning it here is what keeps the suppression narrow: a
+    // carve-out written against "the warp has retired" rather than against
+    // "cause 0x2" would swallow this panic too.
+    Pair p;
+    p.no_heads();
+    p.head2(0, ecall(), ebreak());
+    p.prime();
+    p.cycle();                          // SELECT: the ECALL
+    REQUIRE(p.popped());
+    p.cycle();                          // SELECT: the EBREAK
+    REQUIRE(p.popped());
+    CHECK(p.issued() == false);         // issue-consumed
+    p.cycle();                          // ACT: the EBREAK
+    REQUIRE(p.d.pf_valid_q);
+    CHECK(p.d.pf_warp_q == 0);
+    CHECK(p.d.pf_cause_q == 0x0);
+}
+
+TEST_CASE("WarpScheduler: a deactivated warp's padding is not even selected",
+          "[rtl][warp_scheduler]") {
+    // The far side of the window. Once §6.5's deactivation has landed the warp
+    // is out of the §4.3 scan entirely, so a padding word behind it is refused
+    // at the eligibility gate and no fault can follow from it — the same
+    // outcome by a different mechanism, and the boundary the carve-out's own
+    // arms stop at.
+    Pair p;
+    p.no_heads();
+    p.d.deact_valid_q = 1;
+    p.d.deact_warp_q = 2;
+    p.cycle();
+    p.d.deact_valid_q = 0;
+
+    p.one(2, invalid());
+    p.prime();
+    p.cycle();
+    CHECK(p.popped() == false);
+    CHECK(p.diag(2) == ISO_INACTIVE);
+    p.cycles(3);
+    CHECK(p.d.pf_valid_q == 0);
+}
+
+TEST_CASE("WarpScheduler: a relaunched warp faults on an illegal instruction again",
+          "[rtl][warp_scheduler]") {
+    // The retirement is cleared by §6.2's launch face together with the
+    // residency plane it shadows. Without that clear the carve-out would be a
+    // one-way latch and every kernel after the first would run with cause 0x2
+    // silently disabled on the warps the previous kernel retired.
+    Pair p;
+    p.no_heads();
+    p.one(5, ecall());
+    p.prime();
+    p.cycle();                          // SELECT: the ECALL — warp 5 retires
+    REQUIRE(p.popped());
+    p.cycles(2);
+
+    // §6.2: the launch pulse re-loads residency with the launched set.
+    p.d.lch_valid = 1;
+    p.d.lch_warps = 0xFF;
+    p.cycle();
+    p.d.lch_valid = 0;
+
+    p.one(5, invalid());
+    p.prime();
+    p.cycle();
+    REQUIRE(p.popped());
+    CHECK(p.issued_warp() == 5u);
+    p.settle_act();
+    REQUIRE(p.d.pf_valid_q);
+    CHECK(p.d.pf_warp_q == 5);
     CHECK(p.d.pf_cause_q == 0x2);
 }
 
