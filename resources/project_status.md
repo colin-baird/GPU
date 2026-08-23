@@ -2,9 +2,33 @@
 
 > **What this document is.** The current-state synthesis of the project: shipped capabilities, flagship measured numbers, bottleneck rankings, standing caveats, and the register of verdicts (measured negatives, superseded findings, retired mechanisms). It is **rewritten in place** whenever a plan closes out or a flagship number moves — it describes *now*, never a history. Design history and the full argument behind every verdict live in the plan docs under `/project-plans/` (`archived/` once closed) and in git; architecture truth lives in [`gpu_architectural_spec.md`](gpu_architectural_spec.md).
 >
-> **As of:** 2026-08-18, **the RECONVERGENCE STACK is landed (`rtl/core/reconv_stack.sv`,
-> `readily-reconverging-redshank`) and the SM's remaining sim-only logic is the CONTROL PLANE
-> ALONE** — the host CSR block, the DMA loader and the panic controller. It is the §2.6 per-warp
+> **As of:** 2026-08-22, **THE FULL SM IS INTEGRATED AND RUNNING END TO END UNDER VERILATOR.**
+> `rtl/core/sm_top.sv` composes the whole synthesizable tree (the front end, the issue/execute/
+> writeback loop, the reconvergence stack, all six execution units, the four new dispatch shims,
+> the LSU/L1/Avalon memory path, the scratchpad, the copy engine and the tensor cluster) in one
+> elaboration; the Verilated `SmTopHarness` (`rtl/harness/sm_top/`) stands in for the control
+> plane; and the runner's **`--backend=rtl`** runs real ELFs through it. **The end-to-end gates
+> are STANDING TIER-1 CTESTS AND GREEN: the RISC-V compliance suite passes 46/46 on the RTL
+> (`rtl_e2e_compliance`), and the eight-program bring-up manifest — stores, load/store rotation,
+> SHLD/SHST, real SETRPC/JOIN divergence, RV32M+SFU, an 8-warp BARRIER handoff, TMMA/TMEMRD, and
+> CPSHAPE/CPASYNC — passes 8/8 BYTE-EXACT against the golden model
+> (`rtl_e2e_backend_diff`).** RTL cycle counts run 1.2–1.5× the timing model — the expected,
+> recorded, unrealigned divergences; cycle parity is deferred to the post-closure realignment by
+> the standing policy. Integration ran with every frontend timing campaign PARKED RED by user
+> decision (Verilator is the correctness authority; Quartus the physical one), and **the
+> integration gates caught SEVEN RTL defects no unit-scope gate could reach** — the
+> redirect-verdict void, the TMEMRD round-trip rank (+ its freeze gating), the §5.2.1 x0-drop
+> leak, the §4.8.3 ECALL fetch-ahead carve-out, and the `lsu_agen` abutting-walk trio (one root:
+> wrong meta warp, wrong final-beat addresses, wrong queue routing) — every one logged with its
+> catching gate in the Test-Yield Log. **Owed from here:** the sm_top fit (ALM pressure is the
+> known open question — the pre-integration derived total already exceeded the device), the
+> parked timing campaigns' resumption (a user scheming session), the SYNTH-PENDING re-fits
+> (P24/P27/P31/P43/P44), the one-time sim realignment at timing-loop convergence, the ladder
+> rebuilds every settled unit owes, the real control plane (CSR/DMA/panic controller at the
+> harness's attach points), and the GPT-2 bit-exact gates as tier-2 jobs (~95K Verilated
+> cycles/s). Previously, as of 2026-08-18, **the RECONVERGENCE STACK landed
+> (`rtl/core/reconv_stack.sv`) leaving the control plane as the SM's only sim-only logic** — the
+> host CSR block, the DMA loader and the panic controller. It is the §2.6 per-warp
 > active mask / armed rpc / parked-group stack, and the one unit in the tree whose golden model is
 > the FUNCTIONAL model rather than a timing-model stage. Exploration window OPEN from bring-up:
 > L0 (two shapes) + a both-X-mode smoke TB against a clean-room §2.6 reference are discharged;
@@ -250,6 +274,21 @@ One line per standing verdict; the full argument is in the owning plan doc.
 | Write-buffer depth as a store-throughput lever | **Measured negative** | briefly-bypassing-bittern (depth sweep) | Depths 1–64, both policies: past depth 2 no bench moves more than ±0.7%, non-monotonic (noise); eliminating all 112,651 real-chain write-buffer stall cycles at depth 32 is worth 0.09% — the stalls are covered by warp switching (design principle 4). Depth 1 is genuinely bad (`embedding_gather_cc` +15.9%). Keep `write_buffer_depth = 4`. |
 
 ## RTL Bring-Up Status
+
+**FULL-SM INTEGRATION COMPLETE, END-TO-END GATES STANDING (2026-08-22).** `sm_top` (69-file
+`.f`, the whole synthesizable tree) = `sm_outer_cluster` + the four dispatch shims
+(`lsu_dispatch`, `smem_front`, `tensor_dispatch`, `copy_dispatch` — combinational adapters
+mirroring the sim's per-unit `accept()` boundaries, each owning its sideband's one composition
+`pipe_delay` rank) + `copy_mem_smem_cluster` + `tensor_core_cluster`, wires apart from three
+folds and the freeze-gated TMEMRD return rank. The host faces (image/table/arg load, launch,
+status, panic observe) are harness-driven at the exact attach points the future CSR/DMA control
+plane will take. `SmTopHarness` + the runner `rtl` backend close the loop: **compliance 46/46,
+kernel differential 8/8 byte-exact, both standing tier-1 ctests**; full regression 825/825 in
+both X modes; the whole tree is Quartus A&E-clean (the A&E screen itself caught two latent
+multi-frontend defects — see the Test-Yield Log). No sm_top fit exists yet (`SYNTH-PENDING`) and
+timing/area fixup is the explicitly deferred next campaign. The integration-era defect yield and
+each catching gate are in the Test-Yield Log; the section below records the composition steps in
+sequence.
 
 **THE SM'S OUTER LOOP CLOSES (2026-08-22).** `sm_outer_cluster` composes `frontend_cluster` + `issue_cluster` + `reconv_stack` + `multiply_unit` + `sfu_unit`, so a real RV32 program now runs fetch → decode → issue → operand collect → execute → writeback → redirect/retire → fetch with no model of any stage in the path. The node is wires apart from one piece of glue — §4.2's single redirect channel, where `alu_unit`'s EX3 redirect and `reconv_stack`'s deep-drain walk redirect meet for the first time and merge as a plain OR on the strength of the stack's own channel grant. LDST, SMEM, TENSOR and COPY remain outside, at pin-for-pin exports; there is no fit probe for the node, so every resource figure is derived and the composition is `SYNTH-PENDING`. **All five members are inside their own exploration windows** (P43/P44 and P46 parked timing-red, P47 red), so this is a smoke rung only — `tb/sm_outer_cluster/`, 13 cases / 152 assertions in both X modes, the first TB in the tree to run real programs. **It paid for itself on the first run: one high-severity `warp_scheduler` bug** — a redirect voided a warp's registered eligibility verdict in the same edge that freed its branch shadow, so the warp re-issued its own pre-flush head entry (a duplicate, or a wrong-path instruction) and corrupted architectural state. Unreachable from every unit-scope suite below, because all of them stand in for the front end with a model that never flushes. Fixed by `rdz_void_q`, adversarially verified (phasing exact, no cycle divergence vs the timing model — the fix restores equivalence). **The P43/P44 re-fits over the fix and the host-face pins are HARVESTED 2026-08-22: P43 0/0/0 exact at ALM 3,501, timing -4.66 vs the -4.405/-4.367 basis (the fix + pins price at ~0.25-0.3 ns, at the edge of the ±0.4 ns placement spread); P44 hard gates pass (64 M10K exact, ALM 19,498), informational -5.29 improved from -5.736 with the composition list still empty — closing P43 still closes P44. The parked-red posture is unchanged; the fix touches a unit whose campaign is PAUSED and is owed user sign-off.** Details in the Test-Yield Log and `resources/rtl_arch.md`.
 
