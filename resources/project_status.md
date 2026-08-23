@@ -2,7 +2,32 @@
 
 > **What this document is.** The current-state synthesis of the project: shipped capabilities, flagship measured numbers, bottleneck rankings, standing caveats, and the register of verdicts (measured negatives, superseded findings, retired mechanisms). It is **rewritten in place** whenever a plan closes out or a flagship number moves — it describes *now*, never a history. Design history and the full argument behind every verdict live in the plan docs under `/project-plans/` (`archived/` once closed) and in git; architecture truth lives in [`gpu_architectural_spec.md`](gpu_architectural_spec.md).
 >
-> **As of:** 2026-08-22, **THE FULL SM IS INTEGRATED AND RUNNING END TO END UNDER VERILATOR.**
+> **As of:** 2026-08-23, **THE FLAGSHIP GPT-2 BENCHES RUN BIT-EXACT ON THE RTL.** The three
+> GPT-2 multi-launch chains (`gpt2_prefill_cc`, `gpt2_decode_gen_cc`, `gpt2_decode_batch_cc`)
+> gained a `--rtl` mode (one fresh `SmTopHarness` per launch over the sim's own FlatMemory as
+> the shared Avalon backing store) and **all three pass their bit-exact goldens on the Verilated
+> SM** — prefill 18 launches, decode-gen 164, decode-batch 270, every launch clean. Getting
+> there surfaced and closed **five RTL defects** no prior gate could reach (TMEMRD ignoring
+> TMEMBASE; the two-ahead drain parity inverted at the scheduler's SELECT rank — now a
+> three-ahead publish; the §5.7 staging-RAW spec gap — now a hardware guarantee behind a §4.3
+> issue gate; the identity-CSR `num_warps` answering the elaborated count — now launch-latched;
+> and the copy-engine formatter's line-buffer read running free across a `wb_stall` freeze),
+> plus grew the cross-backend differential to **14 programs** (s10–s14 added, all ACTIVE).
+> **First sim-vs-RTL performance comparison (fixed-latency backend, 8 warps):** whole-chain
+> ratios prefill 1.104, decode-gen 1.148, decode-batch 1.140. Per-class: tensor-occupancy-bound
+> fused matmuls 1.04–1.06 (issue-pipe latency hidden behind TWAIT/tile occupancy);
+> issue/scoreboard-bound scalar+SFU kernels (layernorm, attention) 1.14–1.16 (the scheduler's
+> ELIG→SELECT→ACT ranks + conservative staleness — the #1 registered unrealigned divergence);
+> short latency-exposed epilog launches 1.19–1.38 worst (`resid_add16`: mostly-idle ~2.6K-cycle
+> launches whose ~100 serialized external reads each pay the Avalon transport's ~9-cycle
+> structural pipe on top of the shared nominal 17). All three tiers are the RECORDED divergences
+> — nothing measured exceeds what the register predicts; parity closes at the one-time sim
+> realignment. **Owed additions:** the SYNTH-PENDING set now also carries P30 (the copy-engine
+> fix loads the `stall` broadcast, P30's dominant residual — a real check, not a formality),
+> P35, and the tensor-cluster fit alongside P43/P44; a deterministic `tb/copy_engine` L1 case +
+> SVA for the formatter-freeze rule at the ladder rebuild; and one unexplained, currently
+> unreproducible harness-invariant trip (`an INACTIVE warp issued`, 8 warps, seen once on a
+> discarded s14 draft) stands as a watch item. Previously, as of 2026-08-22, **THE FULL SM IS INTEGRATED AND RUNNING END TO END UNDER VERILATOR.**
 > `rtl/core/sm_top.sv` composes the whole synthesizable tree (the front end, the issue/execute/
 > writeback loop, the reconvergence stack, all six execution units, the four new dispatch shims,
 > the LSU/L1/Avalon memory path, the scratchpad, the copy engine and the tensor cluster) in one
