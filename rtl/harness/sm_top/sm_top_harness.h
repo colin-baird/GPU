@@ -85,18 +85,34 @@ struct PanicRecord {
     uint32_t pc = 0;
 };
 
-// The external-memory image behind the Avalon slave: a sparse byte map, so a
-// kernel may address the whole 32-bit space without the harness allocating it.
-// Unwritten bytes read as zero, which is the power-up state of the DRAM model
-// the simulator's `FixedLatencyMemory` presents too.
-class ByteStore {
+// The external memory behind the Avalon slave, as the harness needs to see it:
+// byte-granular reads and writes plus the little-endian word read the beat
+// model asks for. It is an interface rather than a concrete class because the
+// memory a launch runs against is not always the harness's own — a host-driven
+// multi-launch chain shares ONE external memory across every launch and across
+// the host code between them, so the store has to be able to live outside the
+// instance (see `SmTopHarness`'s constructor).
+class BackingStore {
 public:
-    void write(uint32_t addr, const uint8_t* src, std::size_t len);
-    void read(uint32_t addr, uint8_t* dst, std::size_t len) const;
-    uint8_t read_byte(uint32_t addr) const;
-    void write_byte(uint32_t addr, uint8_t value);
+    virtual ~BackingStore() = default;
+    virtual void write(uint32_t addr, const uint8_t* src, std::size_t len) = 0;
+    virtual void read(uint32_t addr, uint8_t* dst, std::size_t len) const = 0;
+    virtual void write_byte(uint32_t addr, uint8_t value) = 0;
     // Little-endian 32-bit read, the width the Avalon beat model asks for.
-    uint32_t read_word(uint32_t addr) const;
+    virtual uint32_t read_word(uint32_t addr) const = 0;
+};
+
+// The harness's own external-memory image: a sparse byte map, so a kernel may
+// address the whole 32-bit space without the harness allocating it. Unwritten
+// bytes read as zero, which is the power-up state of the DRAM model the
+// simulator's `FixedLatencyMemory` presents too.
+class ByteStore final : public BackingStore {
+public:
+    void write(uint32_t addr, const uint8_t* src, std::size_t len) override;
+    void read(uint32_t addr, uint8_t* dst, std::size_t len) const override;
+    void write_byte(uint32_t addr, uint8_t value) override;
+    uint32_t read_word(uint32_t addr) const override;
+    uint8_t read_byte(uint32_t addr) const;
 
 private:
     static constexpr uint32_t kPageBits = 12;
@@ -147,7 +163,18 @@ public:
     // the cycle counts comparable.
     static constexpr int kDefaultMemLatencyCycles = 17;
 
-    explicit SmTopHarness(int fixed_mem_latency_cycles = kDefaultMemLatencyCycles);
+    // `external_store` is the memory this launch runs against. Null — the
+    // default — means the instance's own `ByteStore`, so a single-launch
+    // caller gets a private, zero-filled external memory and never has to
+    // think about it. A non-null store is BORROWED: the caller owns it, it
+    // must outlive the harness, and its contents are neither cleared at
+    // construction nor at destruction. That is what a multi-launch chain
+    // needs — a fresh instance per launch (the one-launch-per-instance rule
+    // above) over external memory that persists across the whole chain,
+    // exactly as the simulator's persistent `FlatMemory` behaves under a
+    // fresh `TimingModel` per launch.
+    explicit SmTopHarness(int fixed_mem_latency_cycles = kDefaultMemLatencyCycles,
+                          BackingStore* external_store = nullptr);
     ~SmTopHarness();
 
     SmTopHarness(const SmTopHarness&) = delete;
@@ -243,7 +270,10 @@ private:
 
     Vsm_top dut_;
     rtl_tb::AvalonSlave<Vsm_top> bfm_;
-    ByteStore store_;
+    // The instance's own external memory, used only when the constructor was
+    // handed no store. `store_` is the one every access goes through.
+    ByteStore own_store_;
+    BackingStore* store_ = nullptr;
 
     // The bank-array base pointer for each lane's register file, resolved once
     // from the probe's flattened symbols (they are per-instance names, so the

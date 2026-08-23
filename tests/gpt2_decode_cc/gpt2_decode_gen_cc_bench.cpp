@@ -45,6 +45,7 @@
 
 #include "../common/gpt2_stage_goldens.h"
 #include "../common/launch_sequencer.h"
+#include "../common/rtl_bench_mode.h"
 #include "attention_decode_params.h"
 #include "attention_head_params.h"
 #include "gpt2_decode_layout.h"
@@ -574,6 +575,7 @@ bool extract_flag(int& argc, char* argv[], const char* name) {
     argc = w;
     return value;
 }
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -587,6 +589,9 @@ int main(int argc, char* argv[]) {
         // SMEM score/P budget would allow (see run_synth).
         const uint32_t t_max = extract_u32(argc, argv, "t-max", GPT2_DECODE_T_MAX);
         const bool json = extract_flag(argc, argv, "json");
+        if (!gpu_sim::apply_rtl_mode(extract_flag(argc, argv, "rtl"), SFU_IMAGE_PATH)) {
+            return kExitError;
+        }
         const Options options = parse_options(argc, argv, GPT2_ARTIFACTS_DIR);
         if (!wspec_warp_gate(options)) {
             return kExitSkip;

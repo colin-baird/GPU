@@ -201,6 +201,14 @@ if(_gpt2_prefill_ok)
         target_include_directories(gpt2_prefill_cc_bench PRIVATE ${_gpt2_artifacts_dir})
         target_compile_definitions(gpt2_prefill_cc_bench PRIVATE GPT2_HAVE_MANIFEST=1)
     endif()
+    # --rtl runs the chain's launches on the Verilated full SM
+    # (tests/common/rtl_launch_runner.h). The harness exists only where
+    # Verilator does, so the flag compiles in conditionally and a tree without
+    # it still builds this bench.
+    if(TARGET sm_top_harness)
+        target_link_libraries(gpt2_prefill_cc_bench PRIVATE sm_top_harness)
+        target_compile_definitions(gpt2_prefill_cc_bench PRIVATE GPT2_HAVE_RTL_LAUNCH=1)
+    endif()
 
     # Synthetic-small end-to-end, always runs (no weights). d_model=128 (2 heads)
     # -> matmul_shared's N%(32*n_blocks) tiling supports {1,2,4,8} warps but NOT 3

@@ -92,8 +92,10 @@ uint32_t ByteStore::read_word(uint32_t addr) const {
                   n),                                                          \
          __KET____DOT__u_bank_a__DOT__mem_q)[0])
 
-SmTopHarness::SmTopHarness(int fixed_mem_latency_cycles)
-    : bfm_(dut_, rtl_tb::FixedLatencyMode{fixed_mem_latency_cycles}) {
+SmTopHarness::SmTopHarness(int fixed_mem_latency_cycles,
+                           BackingStore* external_store)
+    : bfm_(dut_, rtl_tb::FixedLatencyMode{fixed_mem_latency_cycles}),
+      store_(external_store != nullptr ? external_store : &own_store_) {
     const uint32_t* banks[kLanes] = {
         GPRF_LANE_BANK(0),  GPRF_LANE_BANK(1),  GPRF_LANE_BANK(2),
         GPRF_LANE_BANK(3),  GPRF_LANE_BANK(4),  GPRF_LANE_BANK(5),
@@ -116,7 +118,7 @@ SmTopHarness::SmTopHarness(int fixed_mem_latency_cycles)
     // visible to a later fill), which is precisely the consumer the generator
     // hook exists for.
     bfm_.word_source = [this](uint32_t addr, int beat, int word) {
-        return store_.read_word(addr + static_cast<uint32_t>(beat) * kBeatBytes +
+        return store_->read_word(addr + static_cast<uint32_t>(beat) * kBeatBytes +
                                 static_cast<uint32_t>(word) * 4u);
     };
 
@@ -226,7 +228,7 @@ void SmTopHarness::load_program(const gpu_sim::ProgramImage& image) {
                 write_image_word((base + static_cast<uint32_t>(off)) >> 2, word);
             }
         } else {
-            store_.write(base, seg.data.data(), seg.data.size());
+            store_->write(base, seg.data.data(), seg.data.size());
         }
     }
     program_loaded_ = true;
@@ -256,12 +258,12 @@ void SmTopHarness::load_lookup_table(const std::string& path) {
 
 void SmTopHarness::load_data(const std::string& path, uint32_t base_addr) {
     const std::vector<uint8_t> bytes = read_file(path);
-    store_.write(base_addr, bytes.data(), bytes.size());
+    store_->write(base_addr, bytes.data(), bytes.size());
 }
 
 void SmTopHarness::load_data(uint32_t base_addr, const uint8_t* data,
                              std::size_t len) {
-    store_.write(base_addr, data, len);
+    store_->write(base_addr, data, len);
 }
 
 void SmTopHarness::preload_args(uint32_t warp_mask,
@@ -408,7 +410,7 @@ void SmTopHarness::apply_accepted_beats() {
         for (uint32_t b = 0; b < kBeatBytes; b++) {
             if (((beat.byteenable >> b) & 1u) == 0u) continue;
             const uint32_t word = beat.wdata[b / 4];
-            store_.write_byte(base + b,
+            store_->write_byte(base + b,
                               static_cast<uint8_t>(word >> (8u * (b % 4u))));
         }
         write_beat_ = (write_beat_ + 1u) % static_cast<uint32_t>(rtl_tb::kBeats);
@@ -460,12 +462,12 @@ RunStatus SmTopHarness::run(uint64_t max_cycles) {
 
 std::vector<uint8_t> SmTopHarness::read_mem(uint32_t addr, uint32_t len) const {
     std::vector<uint8_t> out(len);
-    if (len != 0) store_.read(addr, out.data(), len);
+    if (len != 0) store_->read(addr, out.data(), len);
     return out;
 }
 
 uint32_t SmTopHarness::read_mem_word(uint32_t addr) const {
-    return store_.read_word(addr);
+    return store_->read_word(addr);
 }
 
 uint32_t SmTopHarness::read_gpr(uint32_t warp, uint32_t reg,

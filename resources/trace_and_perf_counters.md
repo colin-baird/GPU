@@ -1434,6 +1434,18 @@ for attributing a multi-launch chain that never prints `Stats`. `wa_st_miss`,
 `rd_screen` and `port_hold` are the write-around and ordering counters below.
 Same unset-environment convention.
 
+Setting `GPU_SIM_LAUNCH_DUMP=1` reduces the same idea to its smallest useful
+form: one line per launch, `LAUNCH <elf-path> cycles=<n> status=<ok|timeout|panic>`,
+carrying no `Stats` at all. It is emitted by **every launch runner**, not just
+`run_launch()` — the RTL runner (`tests/common/rtl_launch_runner.h`, selected by
+a GPT-2 flagship bench's `--rtl`) emits the identical line from the same helper,
+so a chain run on the simulator and the same chain run on the Verilated SM
+correlate launch for launch and their cycle columns diff directly. `status` is
+`panic` on an EBREAK/fault, `ok` when every resident warp drained, and `timeout`
+otherwise; on the RTL arm a launch that fails also prints an `RTL_LAUNCH_FAIL`
+block naming the harness's standing-invariant verdict, the latched panic record
+and every warp's fetch PC. Same unset-environment convention.
+
 #### Memory system
 
 | Field | Meaning |

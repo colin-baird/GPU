@@ -101,6 +101,7 @@
 
 #include "../common/gpt2_stage_goldens.h"
 #include "../common/launch_sequencer.h"
+#include "../common/rtl_bench_mode.h"
 #include "attention_decode_params.h"
 #include "attention_head_params.h"
 #include "gpt2_decode_batch.h"
@@ -175,6 +176,8 @@ struct BatchOptions {
     bool tensor_attention = false;
     // The permanent oracle flag: force the SCALAR arm everywhere.
     bool no_tensor_attn = false;
+    // Run every kernel launch on the Verilated SM instead of the timing model.
+    bool rtl = false;
 };
 
 // Resolve the TENSOR arm. The crossover sweep found NO crossover: the
@@ -229,6 +232,8 @@ BatchOptions extract_batch_options(int& argc, char* argv[]) {
             bo.dup_prompts = true;
         } else if (a == "--json") {
             bo.json = true;
+        } else if (a == "--rtl") {
+            bo.rtl = true;
         } else {
             argv[w++] = argv[i];
         }
@@ -1132,6 +1137,9 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
 int main(int argc, char* argv[]) {
     try {
         const BatchOptions bo = extract_batch_options(argc, argv);
+        if (!gpu_sim::apply_rtl_mode(bo.rtl, SFU_IMAGE_PATH)) {
+            return kExitError;
+        }
         const Options options = parse_options(argc, argv, GPT2_ARTIFACTS_DIR);
         if (!wspec_warp_gate(options)) {
             return kExitSkip;

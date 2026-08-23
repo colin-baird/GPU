@@ -58,6 +58,7 @@
 
 #include "../common/gpt2_stage_goldens.h"
 #include "../common/launch_sequencer.h"
+#include "../common/rtl_bench_mode.h"
 #include "attention_head_params.h"
 #include "gpt2_prefill_chain.h"
 #include "gpt2_prefill_synth.h"
@@ -139,6 +140,7 @@ struct PrefillArgs {
     std::string ref_logits;       // real: int32[vocab_true] last-token logits row
     int64_t expect_first = -1;    // real: expected argmax id (-1 = report only)
     bool json = false;            // emit one JSON object instead of the report
+    bool rtl = false;             // run every launch on the Verilated SM
 };
 
 // --json capture: the run fills these at its summary site; main() silences the
@@ -167,6 +169,8 @@ PrefillArgs extract_prefill_args(int& argc, char* argv[]) {
             a.expect_first = static_cast<int64_t>(std::stoll(s.substr(15), nullptr, 0));
         } else if (s == "--json") {
             a.json = true;
+        } else if (s == "--rtl") {
+            a.rtl = true;
         } else {
             argv[w++] = argv[i];
         }
@@ -889,11 +893,15 @@ int main(int argc, char* argv[]) {
                           << "  --prompt-len=L     (real) truncate the prompt to its first L ids\n"
                           << "  --ref-logits=F     (real) int32[vocab_true] last-token logits reference\n"
                           << "  --expect-first=ID  (real) required argmax of the last-token logits\n"
-                          << "  --json             emit one JSON metrics object instead of the report\n";
+                          << "  --json             emit one JSON metrics object instead of the report\n"
+                          << "  --rtl              run every kernel launch on the Verilated SM\n";
                 break;   // parse_options prints the shared usage and exits
             }
         }
         const PrefillArgs prefill_args = extract_prefill_args(argc, argv);
+        if (!gpu_sim::apply_rtl_mode(prefill_args.rtl, SFU_IMAGE_PATH)) {
+            return kExitError;
+        }
         const Options options = parse_options(argc, argv, GPT2_ARTIFACTS_DIR);
         if (!wspec_warp_gate(options)) {
             return kExitSkip;

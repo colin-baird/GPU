@@ -65,6 +65,38 @@ struct LaunchResult {
     bool ok() const { return completed && !panicked; }
 };
 
+// The signature every launch runner presents, including run_launch itself.
+using LaunchRunnerFn = LaunchResult (*)(FunctionalModel&, SimConfig&,
+                                        const LaunchStep&,
+                                        const TimingTraceOptions&);
+
+// Process-global launch-runner override. When set, run_launch() forwards every
+// launch to it instead of executing on the simulator — the seam that lets a
+// host-driven multi-launch chain run its kernels on another machine (the
+// Verilated RTL SM, via tests/common/rtl_launch_runner.h) without any chain
+// code knowing. Null (the default) is the simulator path.
+//
+// An override MUST NOT call run_launch(): the forward is unconditional, so
+// that would recurse without bound.
+inline LaunchRunnerFn& launch_runner_override() {
+    static LaunchRunnerFn fn = nullptr;
+    return fn;
+}
+
+// Optional per-launch cycle line (stderr, machine-parsable): set
+// GPU_SIM_LAUNCH_DUMP=1 to emit one line per launch naming the ELF, the cycle
+// count and the verdict. Every launch runner emits the SAME line, so two runs
+// of one chain on two machines correlate launch for launch.
+inline void dump_launch_line(const std::string& elf_path, const LaunchResult& result) {
+    const char* dump = std::getenv("GPU_SIM_LAUNCH_DUMP");
+    if (dump == nullptr || dump[0] != '1') return;
+    const char* status = result.panicked ? "panic"
+                       : result.completed ? "ok"
+                                          : "timeout";
+    std::fprintf(stderr, "LAUNCH %s cycles=%llu status=%s\n", elf_path.c_str(),
+                 static_cast<unsigned long long>(result.cycles), status);
+}
+
 // Runs ONE launch against a persistent model. Mutates `config` in place
 // (start_pc from the loaded ELF, kernel_args from the step) — the caller's
 // SimConfig carries all the non-per-launch fields (num_warps, backend, memory
@@ -72,6 +104,9 @@ struct LaunchResult {
 inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
                                const LaunchStep& step,
                                const TimingTraceOptions& trace_options = {}) {
+    if (LaunchRunnerFn runner = launch_runner_override(); runner != nullptr) {
+        return runner(model, config, step, trace_options);
+    }
     // load_program returns the ELF entry point; init_kernel then re-seeds the
     // register file and clears per-launch state (see the header comment) while
     // FlatMemory is left untouched.
@@ -240,6 +275,8 @@ inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
                      static_cast<unsigned long long>(s.external_memory_reads),
                      static_cast<unsigned long long>(s.external_memory_writes));
     }
+
+    dump_launch_line(step.elf_path, result);
     return result;
 }
 
