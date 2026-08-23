@@ -2994,3 +2994,45 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
         add_test(NAME rtl_tb_sm_outer_cluster_x${xmode} COMMAND ${_tb_sm})
     endforeach()
 endif()
+
+# --- The whole single-SM GPU (spec 2/4/5/6/7/8): sm_top ----------------------
+# sm_outer_cluster + the four dispatch shims + copy_mem_smem_cluster +
+# tensor_core_cluster: the full composition, wires only apart from the three
+# folds (the 4.3 parity pair, the gather release, the outstanding-counter
+# reductions). Registered as one self-contained appended block (L0 gate + the
+# structural smoke TB in both X modes), the cluster convention. Storage is the
+# members': 72 M10K in the outer loop plus the SFU image, 135 M10K in the
+# copy/memory/scratchpad cluster, TMEM's slices, the reconvergence stacks' 56
+# MLABs and the multiply/SFU/array DSP paths.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME sm_top TOP sm_top FLIST sm_top.f)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # STRUCTURAL SMOKE only (rtl/CLAUDE.md's settle-first rule -- every member
+    # is inside its own exploration window and this node opens one of its own).
+    # The TB proves the composition is WIRED: reset idles every member, the
+    # three host load ports and the launch pulse reach the units they name, a
+    # real RV32 program runs to 6.5's all-inactive condition, and the Avalon
+    # master stays asleep on programs that execute no memory operation. The
+    # behavioural ladder -- loads, stores, shared-memory ops, CPASYNC and TMMA
+    # through the shims -- belongs to the harness phase, and the full rungs
+    # (directed L1 + SVA, L2 replay, L3 lockstep) are owed once the members
+    # settle. Both X modes (rule 5).
+    rtl_read_filelist(_SM_TOP_FILES sm_top.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_smt tb_rtl_sm_top_x${xmode})
+        add_executable(${_tb_smt} tb/sm_top/tb_sm_top.cpp)
+        target_link_libraries(${_tb_smt} PRIVATE catch_main)
+        target_include_directories(${_tb_smt} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/fetch_common)
+        verilate(${_tb_smt}
+                 SOURCES ${_SM_TOP_FILES}
+                 TOP_MODULE sm_top
+                 PREFIX Vsm_top
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_sm_top_x${xmode} COMMAND ${_tb_smt})
+    endforeach()
+endif()
