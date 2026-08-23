@@ -35,6 +35,9 @@ rtl/core/              SM logic -- the tensor cluster, the SMEM scratchpad, the 
                        the instruction image and decode)
 rtl/formal/            SVA property files + their bind files (never synthesized)
 rtl/tb/                Verilator testbenches and the two harness libraries (never synthesized)
+rtl/harness/           Host-side driver LIBRARIES around a Verilated top -- the stand-in for the
+                       absent CSR/DMA control plane, shared by testbenches and (later) a runner
+                       RTL backend (never synthesized)
 rtl/synth/             Quartus flow scripts, probe tops, fit assertions, harvested reports
 ```
 
@@ -4328,10 +4331,25 @@ into the form its consumer's port declares.
   The sharpest standing invariant is **the Avalon master must never present a command** -- no
   program here executes a memory op, so a crossed dispatch-shim self-select or a spurious unit
   start wakes it. Beside it run the redirect-disjointness, one-grant-per-cycle, gather-wins-tier-1,
-  no-inactive-issue, nothing-on-a-frozen-cycle and no-panic checks. **Owed:** the behavioural
-  S0-S3 ladder (loads, stores, shared-memory ops, CPASYNC descriptors and TMMA tiles through the
-  shims and clusters) belongs to the harness phase, and the full rungs -- directed L1 + SVA at
-  this node's boundaries, L2 replay, L3 lockstep -- once the members settle.
+  no-inactive-issue, nothing-on-a-frozen-cycle and no-panic checks.
+- **Ladder: + BEHAVIOURAL SMOKE.** `tb/sm_top_harness/` in both X modes, 7 scenarios / 865
+  assertions, driven through the `harness/sm_top/` library: loads and stores through the shims,
+  the clusters and the Avalon transport into a real backing store, with results read out of memory
+  and out of the register file. **This is where the composition first computed anything**, and it
+  cost two findings immediately -- the drain predicate's shape (see `harness/sm_top/`) and a
+  **multi-warp defect in the §5.2 entry-retire pulse**: with entries from two warps live in the
+  coalescing unit at once, `eret_warp_q` names the WRONG WARP. The pulse count balances, but §8's
+  per-warp outstanding-LSU counters do not -- one warp is decremented for another's store,
+  underflowing to all-ones, and §4.3's LSU-outstanding gate then holds it ineligible forever
+  (`diag_q` = `ISO_LSU_OUTSTANDING`). Minimal reproducer: **two warps, one full-warp `sw` each** --
+  both retire, all eight write beats reach memory with correct data, and the counters end at
+  `{0xFF, 0x01}` instead of `{0, 0}`. A single warp cannot expose it: every entry in flight then
+  carries the same warp id, so a mis-tag is indistinguishable from a correct one. The datapath is
+  not implicated -- it is a scoreboard-accounting defect, and the fix is `lsu_coalescer`'s change.
+  The four-warp store arm is registered `[!shouldfail]` so it stays a live tripwire.
+  **Owed:** shared-memory ops, CPASYNC descriptors and TMMA tiles through the shims (the rest of
+  the behavioural ladder), and the full rungs -- directed L1 + SVA at this node's boundaries,
+  L2 replay, L3 lockstep -- once the members settle.
 - **Fit: NOT SUBMITTED.** No probe top exists for this node; every resource figure above is
   derived from the members' own harvests. `SYNTH-PENDING`.
 
@@ -4427,6 +4445,7 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/frontend_cluster/` | `tb_frontend_cluster.cpp` | **SMOKE only**: the whole front end from a preloaded image and a launch pulse to the head face, every expectation hand-derived from spec §4.1/§4.2/§6.2/§6.5 plus `issue_pkg.sv`'s head-face producer contract. Two standing cross-checks run on EVERY cycle of every arm, and they are what this top adds over the unit TB: **(A)** whenever the fetch register is valid, `fd_instr_q` must be the image word at `fd_pc_q` -- the memory's read register and the sideband flops captured the same fetch decision one cycle earlier; **(B)** the DUPLICATED PREDECODE agrees -- fetch's `pd_taken` and decode's independently-produced `predicted_taken` on the entry built from the same word are both checked against the TB's own §4.2 policy, with every head-face entry matched back to the PC it came from. Arms: launch fills one warp in program order and the gate stops it at exactly the depth accounted for; the scan walks the resident warps round-robin and each warp's stream stays ordered under sustained pops; a redirect flushes the buffer, the pending entry and the doomed word together and refetches from the target; back-to-back same-warp fetch follows a JAL and a backward branch through the bypass; residency clears on the retirement pulse. **6 cases / 537 assertions per X mode**, both X modes |
 | `tb/sm_outer_cluster/` | `tb_sm_outer_cluster.cpp` | **CLOSED-LOOP SMOKE, and the first TB in the tree that runs REAL RV32 PROGRAMS**: an image is loaded through the §4.1 port, a launch pulse goes out, and every word from there is fetched, decoded, selected, collected, executed, arbitrated and committed by the real units. Every expectation is hand-derived from spec §2.1's formats, §2.3's TLOOKUP, §2.6's divergence semantics and drain loop, §4.2/§4.3/§4.5/§4.7, §4.9, §6.2-§6.5 -- the programs are assembled from the field layouts, never by a tool. **Architectural results are read back through the DISPATCH FACE**: a probe `ADD x0, rs1, rs2` reserves no writeback slot and sets no scoreboard bit, so its `dp_op_a_q`/`dp_op_b_q` are `gprf_file`'s read-data registers for the committed values -- and because §4.3's branch shadow makes a wrong-path dispatch impossible, the per-warp sequence of `dp_bundle_q.pc` is an EXACT execution trace (bounded exception: ECALL is not shadow-setting, so up to three padded NOPs follow it). Standing per-cycle invariants: **never both redirect claimants on one cycle** (the plain-OR merge's whole soundness argument), §4.7's <=1-due with all THREE fixed clients real, one grant per cycle with the gather winning tier 1, one pop per cycle from a warp with a valid head, nothing issuing on a frozen cycle, **no INACTIVE warp issuing**, and no panic on either face. Scenarios: reset idle; an ADDI/ADD chain to retirement; taken/not-taken branches with an exact redirect list; MULTIPLY, DIVIDE and TLOOKUP through their real units; the three §6.4 identity CSRs; a **three-level ragged divergence** whose 24-instruction trace, 9-step mask history and 6 redirects (5 ALU + the one ledger-D1 walk redirect) are all asserted exactly; the redirect-collision arm (that divergence against seven mispredicting warps, 19 ALU claims + 1 walk claim, nothing lost); §4.9's barrier at full residency and at a PARTIAL 2-of-8 launch; eight interleaved warps with distinct register images; and a writeback-stall storm. **13 cases / 152 assertions per X mode**, both X modes. Yield: **one DUT bug** -- the `warp_scheduler` redirect/stale-verdict defect (see its section) |
 | `tb/sm_top/` | `tb_sm_top.cpp` | **STRUCTURAL SMOKE over the whole SM.** Its job is narrow by design -- prove the composition is WIRED, not that the SM is correct; the behavioural S0-S3 ladder (loads, stores, shared-memory ops, CPASYNC, TMMA through the shims and clusters) belongs to the harness phase. Every expectation is hand-derived from spec §2.1's formats, §2.3's TLOOKUP, §4.7's arbiter contract, §5.6.1's Avalon contract, §6.2/§6.3/§6.4/§6.5 -- never off the DUT and never off the simulator. Architectural results are read back through the DISPATCH FACE, the `tb/sm_outer_cluster/` technique. The sharpest standing invariant is **the Avalon master must never present a command**: no program here executes a memory operation, so `avl_read`/`avl_write` rising is a crossed dispatch-shim self-select or a spurious unit start -- the single best mis-wire detector this composition has. Beside it: never both redirect claimants on one cycle, one writeback grant per cycle with the gather winning tier 1, at most one pop, no INACTIVE warp issuing, nothing issuing on a frozen cycle, and no panic on either face. Scenarios: reset leaves every member idle with all thirteen status/quiescence folds at their idle values; a PARTIAL 2-of-8 launch makes exactly the named warps resident; an ADDI/ADD chain retires with its result probed; the §4.1 image port, the §2.3.3 SFU table image and the §6.3 argument preload all reach their units through one TLOOKUP program; and eight interleaved warps retire with distinct register images. **5 cases / 105 assertions per X mode**, both X modes. Yield: **no DUT bug** -- the two defects this composition surfaced (the TMEMRD round-trip off-by-one and the §5.2.1 `x0`-drop leak) were both found by wiring review, not by this TB |
+| `tb/sm_top_harness/` | `tb_sm_top_harness.cpp` | **THE S0-S3 BEHAVIOURAL SMOKE**, and the first TB in the tree that drives the SM the way a HOST does -- a parsed `ProgramImage`, a §6.3 preload, a §6.2 launch pulse, an external memory that really stores what the kernel writes, and §6.5's drain predicate deciding when the kernel is done. It links the `harness/sm_top/` library rather than driving pins itself, so the launch surface it exercises is the one a runner RTL backend will use. What it adds over `tb/sm_top/`: that composition proves the SM is WIRED on programs chosen so the Avalon master must never wake up; this one proves it COMPUTES -- stores land in external memory at the addresses the kernel names, a load reads back what an earlier store put there, the register file holds the values the program derived (read through the `.vlt` probe, not inferred from the dispatch face), and the machine settles with every structure drained AND the bus quiet. Every expectation is hand-derived from §2.1's formats (assembled from the field layouts, never by a toolchain), §5.3's write-through/no-write-allocate policy, §5.4's store->load ordering, §6.3, §6.4 and §6.5 -- never off the DUT and never off the simulator. Arms: an ADDI/ADD chain end to end with x1-x6, x0, an untouched register and an unlaunched warp's file all checked; the store-stride loop's 256 words plus both region boundaries; the store/load round trip with a LANE ROTATION between (a rotated, not identity, coalescing pattern, so a load returning its own lane's value or a stale line folds to a different sum), cross-checked in memory AND in the register file; four warps retiring an arithmetic kernel with per-warp §6.4 identity; EBREAK reporting a panic on the issue face; and a self-branching kernel timing out (the NEGATIVE arm of the completion predicate -- without it a predicate that never fires looks like a slow kernel). The standing invariants of `tb/sm_top/` run inside the harness on every cycle. **7 cases / 865 assertions per X mode**, both X modes, one arm `[!shouldfail]` (below). Yield: **two defects** -- the two drain-predicate failure modes, and the multi-warp `eret` warp mis-tag |
 | `tb/prim_mult8_s_p2/` | `tb_prim_mult8_s_p2.cpp` | the same sweep through the 2-stage pipe, plus `en`-gating freeze checks |
 | `tb/prim_ram_sdp/` | `tb_prim_ram_sdp.cpp` | the documented M10K semantics: power-up zeros, the `OUTPUT_REG` latency table, the "`rdata_q` only moves on an accepted read" hold rule. Same-address RDW is **deliberately not tested** -- the contract leaves it undefined |
 | `tb/prim_ram_sdp_be/` | `tb_prim_ram_sdp_be.cpp` | the same documented-M10K-semantics reference plus the byte-enable delta: every one of the 16 masks over a fresh background, each single lane in isolation, a 2,000-write random stream against a software merge model, `wen` gating the write whatever `wben` says, and `wen && wben == 0` as a defined no-op (specifically not a zero-fill); plus three artifact-4 timing cases from the settle pass: the read output moving only at a clock edge (both `OUTPUT_REG` values), a masked write visible to the **next accepted** read (the tightest case the mixed-port contract does define), and neighbour-address independence. Same-address RDW is **deliberately not tested** -- masked lanes included, the contract leaves the whole word undefined |
@@ -4565,6 +4584,69 @@ Comparator self-checks (`ref-shift`, `ref-value`, `dut-input-drop`, `freeze-skew
 and for the cluster. The cluster's are scoped to one named scenario (`mixed/dense-stall`) because
 `expect_divergence.sh` cannot tell one `DIVERGENCE` line from another -- a gate whose run also
 contained an independently diverging arm would report a catch it did not earn.
+
+---
+
+## `rtl/harness/` -- host-side driver libraries
+
+Never synthesized. Distinct from `rtl/tb/` by INTENT: a testbench is a program that judges a DUT,
+while a harness is a **library** that drives one. `sm_top` has no host control plane -- §6.1's CSR
+file and §6.7's DMA engine do not exist -- so the program image, the SFU image, the argument
+preload, the launch pulse, §6.6's TMEM zero sweep and the Avalon-MM master leave the node as bare
+ports. Something has to stand in for that plane, and both the harness smoke suite and (once it
+exists) the runner RTL backend need the SAME stand-in, or the two would present different launch
+surfaces to the same RTL. That shared piece lives here.
+
+Registered from the ROOT `CMakeLists.txt` ahead of `runner/` (so a backend can link it) and after
+`sim/` (it links `gpu_sim_lib` for the program and §2.3.3 image parsers the `perf_sim` backend
+already uses). Verilator is never a hard dependency: absent it, the directory warns and returns,
+the `rtl/tb/replay/` pattern.
+
+### `harness/sm_top/`
+
+| File | Purpose |
+|------|---------|
+| `CMakeLists.txt` | Builds `sm_top_harness` and `sm_top_harness_xunique` -- one static library per X mode (contract rule 5), each a `verilate()` of `rtl/sm_top.f` at `-Wall --assert --x-assign <mode> --x-initial <mode>` plus `sm_top_harness.cpp`, linking `gpu_sim_lib` and exporting `tb/mem_common/` on its interface. Carries its own `.f` reader anchored at the RTL root, since `rtl/CMakeLists.txt`'s reader resolves relative to its own directory. Also registers the smoke suite (`rtl_harness_smoke_x0` / `_xunique`), because both library variants are in scope only here |
+| `sm_top_probe.vlt` | The Verilator observation probe, **harness build only** -- nothing under `rtl/core/` or `rtl/prim/` changes and the synthesized design is untouched (the `tb/lockstep/fetch_unit_probe.vlt` precedent). Two markings, both read-only: `prim_ram_sdp`'s `mem_q` (the register file's bank arrays, so a thread's committed architectural value is readable -- `gprf_file` publishes only the two operand read-data registers the collector asked for) and `fetch_unit`'s `pc_q` (the per-warp PC file, for diagnosing a hang). **`public_flat_rd -module` applies to EVERY instance of the named module**, so the first marking also reaches the instruction image, the SFU table, the scratchpad banks, the L1 arrays and TMEM's slices -- 221 arrays in all. Verilator's configuration language has no per-instance selector, so that is the narrowest available marking |
+| `sm_top_harness.h` / `.cpp` | `SmTopHarness`: clock and synchronous active-low reset; §6.6's TMEM zero sweep at bring-up; the four load faces (`load_program` from a `gpu_sim::ProgramImage`, `load_lookup_table`, `load_data`, `preload_args`); §6.2's launch pulse; `step()` / `run()`; and readback (`read_mem`, `read_gpr`, `read_pc`). External memory is `tb/mem_common/avalon_slave.h` in FIXED mode with its `word_source` hook redirected into a sparse byte-map backing store, and each accepted write beat applied into that map under its own byte enables -- exactly the "master that writes the memory it later reads" consumer the hook exists for. `ByteStore` is the map: 4 KiB pages, unwritten bytes read zero |
+
+**ONE KERNEL LAUNCH PER INSTANCE**, and the class rejects a second. Block RAM contents survive
+`rst_n` (`prim_ram_sdp` artifact 4: no reset port, power-up is the only defined initial state), so
+§6.3's "x7-x31 are initialized to 0" holds STRUCTURALLY at power-up and by nothing else; a relaunch
+would inherit the previous kernel's registers and both images. §6.6's `CTRL.RESET` is the operation
+that would restore them and its control plane does not exist. A fresh instance is the reset.
+
+**The §6.6 zero sweep runs at BRING-UP, not at launch.** §6.6 attaches "Tensor Memory (TMEM) is
+zeroed" to `CTRL.RESET`; the two per-warp registers that clear on both events (the copy shape
+register and the TMEM base register) say "both on reset and on every kernel launch" explicitly and
+the TMEM bullet does not. Construction plus reset is this harness's stand-in for `CTRL.RESET`, so
+the sweep belongs there. It is redundant for correctness -- TMEM is block RAM and powers up zeroed
+-- and kept anyway, so the harness does not silently rest on power-up state for a property the spec
+assigns to reset.
+
+**THE DRAIN PREDICATE IS A SETTLE WINDOW, not an instant** (`kSettleCycles` = 64), and that shape is
+load-bearing. `all_inactive` is produced at the ECALL's DISPATCH (§6.5's RTL note), and two kinds of
+work outlive it: a fixed-latency result still in an execute pipe has not reached the register file,
+and a store the cache side has accepted has not necessarily reached the bus -- `lsu_cluster`'s
+`st_idle` is explicitly a CACHE-SIDE condition whose own header states that the transport's write
+buffer and the Avalon wrapper have no observable on the face it reduces. **Measured on the
+store-stride kernel, the last write command appears NINE cycles after `all_inactive` first rises.**
+So completion requires every term -- the SM status folds, the pipeline faces (`dp_valid_q`,
+`cmt_valid_q`, the four writeback client valids, `dv_busy_q`, `hd_pop`) and the bus (no command, no
+read job outstanding in the slave) -- to hold CONTINUOUSLY for the window; any one of them restarts
+it. Counting bus-quiet cycles INDEPENDENTLY of the SM's own quiescence is the wrong shape and passes
+a kernel whose last store is still in the write buffer, because the SM can fall quiet inside a
+stretch of bus silence that is merely the gap between two bursts. Both failure modes were observed
+before the predicate took this shape.
+
+**Cycle counts are not the simulator's.** The BFM runs at `SimConfig::external_memory_latency_cycles`
+(17) so the two memories cost the same nominally, but the RTL transport carries structural pipe
+depth the timing model does not (`avalon_slave.h`'s `kStructReadDepth`) and several units ship
+registered ranks beyond their sim mirrors. Use the harness for ARCHITECTURAL results; its cycle
+counts are context, not a contract.
+
+**Throughput: ~95 K simulated cycles/s** (8 warps in a tight ALU loop, 500 K cycles, Release build),
+~112 K on the shorter store-stride arm. The figure sizes the compliance-suite plan.
 
 ---
 
@@ -4725,6 +4807,7 @@ cmake -B build && cmake --build build -j8      # builds the RTL gates with every
 cmake --build build --target check             # the parallel test sweep (ctest -j), RTL gates included
 ctest --test-dir build -R '^rtl_'              # RTL tier 1 only
 ctest --test-dir build -R '^rtl_lint_'         # L0 lint sweep
+ctest --test-dir build -R '^rtl_harness_'      # the full-SM behavioural smoke, both X modes
 ```
 
 Tier 2 is submit-and-poll on the worker and never blocks a session; a change that passed tier 1 but

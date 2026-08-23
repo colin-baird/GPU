@@ -1202,7 +1202,10 @@ module copy_engine #(
     // COST IS ZERO FLOPS. The replicas are the DERIVED select, not the state
     // behind it: `row_ready_q` and `fmt_active_q` keep one copy each and drive
     // LOAD_REPL small cones instead of one wide one. `keep` is what stops
-    // synthesis common-subexpressioning the copies back into a single net.
+    // the synthesizer common-subexpressioning the copies back into a single
+    // net. (Wording note: a comment must never place a directive-shaped word
+    // immediately after "synthesis" — Quartus scans comments for `synthesis
+    // <directive>` pragmas.)
     // Every band is bit-for-bit the same logic on the same cycle, so the knob
     // is invisible to the contract, to every TB and to the port trace.
     localparam int unsigned LOAD_REPL = 4;

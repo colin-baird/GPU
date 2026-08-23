@@ -320,6 +320,15 @@ module copy_mem_smem_cluster #(
     logic                                    cp_eng_acquire;
     logic                                    cp_eng_wr_port_busy_q;
 
+    // Zero tie-offs for the unused dedicated engine write port (see the
+    // instantiation comment for why these are named wires).
+    logic [smem_pkg::ADDR_W-1:0]             eng_wr_addr_tie;
+    logic [smem_pkg::BANKS-1:0]              eng_wr_mask_tie;
+    logic [smem_pkg::BANK_ROW_BITS-1:0]      eng_wr_data_tie;
+    assign eng_wr_addr_tie = '0;
+    assign eng_wr_mask_tie = '0;
+    assign eng_wr_data_tie = '0;
+
     // The response-metadata head's ADDRESS has NO CONSUMER TODAY: the engine
     // routes a response by its ID alone (the id IS the line-buffer slot), so
     // the address is an observable of the shared head and not an input of the
@@ -501,11 +510,15 @@ module copy_mem_smem_cluster #(
         .eng_cl_mode           (cp_eng_cl_mode),
         .eng_cl_value          (cp_eng_cl_value),
         // The dedicated engine port group is unused in the client shape this
-        // node instantiates (smem_unit's ENG_WRITE_CLIENT default).
+        // node instantiates (smem_unit's ENG_WRITE_CLIENT default). The
+        // tie-offs are named wires rather than in-place replications: Quartus
+        // mis-scopes a package-qualified replication count inside a port
+        // expression (it created implicit nets for the parameters), which is
+        // the multi-frontend class rule 2 guards against.
         .eng_wr_en             (1'b0),
-        .eng_wr_addr           ({smem_pkg::ADDR_W{1'b0}}),
-        .eng_wr_mask           ({smem_pkg::BANKS{1'b0}}),
-        .eng_wr_data           ({smem_pkg::BANK_ROW_BITS{1'b0}}),
+        .eng_wr_addr           (eng_wr_addr_tie),
+        .eng_wr_mask           (eng_wr_mask_tie),
+        .eng_wr_data           (eng_wr_data_tie),
         .eng_owned_q           (cp_eng_owned_q),
         .eng_acquire           (cp_eng_acquire),
         .eng_wr_port_busy_q    (cp_eng_wr_port_busy_q),

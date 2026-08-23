@@ -1,0 +1,31 @@
+// Observation probe for the sm_top harness (rtl/harness/sm_top/).
+//
+// The harness has to answer two questions the DUT's port surface cannot: what
+// a thread's architectural register holds, and where a warp's fetch is. Both
+// are INTERNAL by design -- `gprf_file`'s banks publish only the two operand
+// read-data registers the operand collector asked for, and `fetch_unit`
+// publishes the PC it selected, not the file behind it -- so a whole-program
+// result check would otherwise have to be inferred from the dispatch face.
+//
+// They are made readable in the HARNESS BUILD ONLY, through a configuration
+// file for Verilator rather than an edit to the RTL: nothing under rtl/core/
+// or rtl/prim/ changes and the synthesized design is untouched.
+//
+// SCOPE. `public_flat_rd -module` applies to EVERY instance of the named
+// module, so marking `prim_ram_sdp`'s storage array reaches far more than the
+// register file: the instruction image, the SFU table image, the scratchpad
+// banks, the L1 arrays and TMEM's slices all become readable too. Verilator's
+// configuration language has no per-instance selector, so this is the
+// narrowest available marking. Read-only in every case (`_rd`, never `_rw`) --
+// the harness observes, it never injects.
+//
+// The register file's read path is what makes the marking SAFE to read: rows
+// {warp, register} are written by the writeback arbiter's single write port
+// and by nothing else, so a value read out of the array between clock edges is
+// the committed architectural value. It is NOT a substitute for the pending
+// discipline -- a register with a scoreboard bit set has an in-flight producer
+// and the array holds its OLD value, which is exactly what the architectural
+// state is until the producer commits.
+`verilator_config
+public_flat_rd -module "prim_ram_sdp" -var "mem_q"
+public_flat_rd -module "fetch_unit" -var "pc_q"

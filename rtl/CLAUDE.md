@@ -59,6 +59,9 @@ rtl/common/   Generic synthesizable building blocks (FIFOs, skid buffers,
               /resources/rtl_coding_standard.md
 rtl/core/     SM logic: pipeline stages, exec units, scheduler, memory system
 rtl/tb/       Module-level testbenches (Verilator; never synthesized)
+rtl/harness/  The Verilated full-SM harness library (SmTopHarness: load/launch/
+              drain/readback over Vsm_top) -- consumed by the harness smoke and
+              the runner RTL backend; never synthesized
 rtl/formal/   SVA property files + SymbiYosys configs (never synthesized)
 rtl/synth/    Quartus flow scripts (Tcl), project templates, and the standalone
               per-primitive fit assertions

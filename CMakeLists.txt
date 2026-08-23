@@ -28,6 +28,15 @@ configure_file(${KERNEL_CC_DIR}/runtime/gpu_kernel.ld.in ${GPU_KERNEL_LD} @ONLY)
 include(${KERNEL_CC_DIR}/cmake/AddGpuKernel.cmake)
 
 add_subdirectory(sim)
+
+# The Verilated full-SM harness library (rtl/harness/sm_top/): the host-side
+# driver that stands in for the absent CSR/DMA control plane around
+# rtl/core/sm_top.sv. Added BEFORE runner/ so a runner RTL backend can link it,
+# and after sim/ because it links gpu_sim_lib for the program and SFU-image
+# parsers the perf_sim backend already uses. Skips itself with a warning when
+# Verilator is absent.
+add_subdirectory(rtl/harness/sm_top)
+
 add_subdirectory(runner)
 add_subdirectory(rtl)
 
