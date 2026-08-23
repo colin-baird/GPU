@@ -217,9 +217,11 @@ void smem_set_field(uint32_t* words, int lo, int width, uint32_t value) {
 // accumulate read whose parity the §4.3 status publishes is R cycles earlier.
 constexpr uint64_t kAccWritePipe = 3;
 
-// Spec §4.3's issue-to-execute distance: the status published during T
-// describes the accumulate read of T + 2.
-constexpr uint64_t kParityLookahead = 2;
+// Spec §4.3's published lookahead: the distance from the cycle the consuming
+// scheduler evaluates its row-parity gate (its SELECT rank) to the cycle the
+// admitted TMEMRD presents its row query, so the status published during T
+// describes the accumulate read of T + 3.
+constexpr uint64_t kParityLookahead = 3;
 
 // tensor_mem's TMEMRD grant-to-data depth (spec §7.1): a request accepted at L
 // presents its row during L + 2.

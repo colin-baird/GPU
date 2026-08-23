@@ -77,9 +77,11 @@ constexpr uint64_t kAccWritePipe = 3;
 // the descriptor stream this replay builds is one the single cursor can serve.
 constexpr uint64_t kTileQueueHold = 36;
 
-// Spec 4.3's issue-to-execute distance: the status published during T describes
-// the accumulate read of T + 2.
-constexpr uint64_t kParityLookahead = 2;
+// Spec 4.3's published lookahead: the distance from the cycle the consuming
+// scheduler evaluates its row-parity gate (its SELECT rank) to the cycle the
+// admitted TMEMRD presents its row query, so the status published during T
+// describes the accumulate read of T + 3.
+constexpr uint64_t kParityLookahead = 3;
 
 // tensor_pkg::TENSOR_RD_LEAD -- the ceiling on a TMEMZ's residual commit lead,
 // and the term a TMMA's descriptor cycle P = S - (RD_LEAD - 1) is stated in.
@@ -363,7 +365,8 @@ int main(int argc, char** argv) {
     }
 
     // The spec 4.3 status, derived from the same accumulate window: the status
-    // published during T describes the accumulate read of T + 2. Captured rows
+    // published during T describes the accumulate read of
+    // T + kParityLookahead. Captured rows
     // are all inside the 12-bit port (build_replay_ops refuses any that are
     // not), so the drive's own low bit is the true sweep parity here.
     std::map<uint64_t, bool> expect_parity;

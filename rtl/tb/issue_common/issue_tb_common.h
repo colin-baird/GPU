@@ -44,7 +44,8 @@ enum Outcome : uint32_t {
     ISO_AT_CPWAIT = 14,
     ISO_TMEM_PORT_PARITY = 15,
     ISO_READY_NOT_SELECTED = 16,
-    ISO_ISSUED = 17
+    ISO_ISSUED = 17,
+    ISO_SMEM_STORE_DRAIN = 18
 };
 
 // ---- issue_pkg::ib_entry_t field offsets (LSB first) -----------------------

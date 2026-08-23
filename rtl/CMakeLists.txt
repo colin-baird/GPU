@@ -903,7 +903,7 @@ if(BUILD_TESTS AND VERILATOR_BIN)
              ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_drain/mutants/tensor_drain_mut.sv)
         set(DRAIN_MUTATIONS WALK_OFF_BY_ONE ROW_NO_INCREMENT LAST_ON_WRONG_BEAT
                             SWEEP_12BIT MOVE_DONE_AT_C DONE_TMMA_LATE DONE_EARLY
-                            PARITY_LOOKAHEAD_ONE PARITY_LOOKAHEAD_THREE
+                            PARITY_LOOKAHEAD_TWO PARITY_LOOKAHEAD_FOUR
                             PARITY_FROM_FOLD NO_BYPASS WALK_NO_FREEZE)
         set(DRAIN_MUT_SCENARIOS
             "TensorDrain: a tile's accumulate walk lands one row per cycle (mutant)"

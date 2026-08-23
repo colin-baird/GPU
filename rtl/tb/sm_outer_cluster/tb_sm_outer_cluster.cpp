@@ -826,10 +826,14 @@ TEST_CASE("SmOuterCluster: a TLOOKUP reads the host-loaded SFU table",
 TEST_CASE("SmOuterCluster: the identity CSRs read their constant vectors",
           "[rtl][sm_outer_cluster]") {
     // §6.4: warp_id is the bundle's own warp tag broadcast to every lane,
-    // lane_id is the hardwired 0..31 index, and num_warps is the geometry
-    // constant. None costs a GPRF read, and all three take the ordinary
-    // writeback path — so the probes below read them back out of the register
-    // file, which is where they must have landed.
+    // lane_id is the hardwired 0..31 index, and num_warps is the LAUNCHED warp
+    // count — the population count of the §6.2 launch mask, not the elaborated
+    // NUM_WARPS geometry. None costs a GPRF read, and all three take the
+    // ordinary writeback path — so the probes below read them back out of the
+    // register file, which is where they must have landed.
+    //
+    // The launch mask here names ONE warp, so a machine answering with its own
+    // warp-count parameter reads 8 where the launched count is 1.
     Sm m;
     m.write_program(0x400, {csrrs(1, kCsrWarpId), csrrs(2, kCsrLaneId),
                             csrrs(3, kCsrNumWarps), add(0, 1, 2), add(0, 3, 1),
@@ -839,7 +843,7 @@ TEST_CASE("SmOuterCluster: the identity CSRs read their constant vectors",
     m.run_to_completion(512);
 
     expect_operands(m.find(5, 0x40C), "S5 warp/lane", splat(5u), lane_index());
-    expect_operands(m.find(5, 0x410), "S5 num_warps", splat(8u), splat(5u));
+    expect_operands(m.find(5, 0x410), "S5 num_warps", splat(1u), splat(5u));
 }
 
 // ===========================================================================

@@ -17,7 +17,7 @@
 // THE FOUR THINGS THE SIM OBJECT PUBLISHES, AND WHERE EACH IS COMPARED:
 //   current_fifo_size() / current_fifo_pushes()  -> size_q / pushes_q / full_q
 //   current_smem_owned() / next_smem_acquire()   -> smem_owned_q / smem_acquire
-//   current_tmemrd_port_conflict(parity, 2)      -> drain_parity_valid_q /
+//   current_tmemrd_port_conflict(parity, 3)      -> drain_parity_valid_q /
 //                                                   drain_parity_q
 //   the FIFO-head completion (pushes - size)     -> comp_valid / comp_warp /
 //                                                   comp_op
@@ -34,20 +34,23 @@
 // check exists rather than being left to the per-cycle comparison, which would
 // happily agree that nothing fired on a cycle where nothing was expected.
 //
-// THE PARITY STATUS IS COMPARED WITH `cycles_ahead = 2`, THE SCHEDULER'S OWN
-// VALUE. The registered expectation for logical cycle T is what the flops hold
-// after T's edge, i.e. what the status carries during T+1, which describes the
-// accumulate read of T+3. After stepping the sim for T its logical_cycle_ holds
-// T, and current_tmemrd_port_conflict(p, 2) queries T + 1 + 2 = T + 3 — so the
-// predicate is called with the argument the WarpScheduler calls it with, at the
-// phase the WarpScheduler calls it from, and no constant is transcribed.
+// THE PARITY STATUS IS COMPARED WITH `cycles_ahead = 3`, THE PUBLISHED
+// LOOKAHEAD (spec §4.3: the lookahead is the distance from the gate's
+// evaluation rank to the admitted TMEMRD's row query, and the RTL scheduler
+// evaluates it live in its SELECT rank). The registered expectation for logical
+// cycle T is what the flops hold after T's edge, i.e. what the status carries
+// during T+1, which describes the accumulate read of T+4. After stepping the
+// sim for T its logical_cycle_ holds T, and
+// current_tmemrd_port_conflict(p, 3) queries T + 1 + 3 = T + 4 — so the same
+// predicate the timing model uses answers at the phase this status is
+// published, and no constant is transcribed.
 //
 // THE STANDING INVARIANT (spec §4.3, tensor_mem.sv's header): TMEMRD traffic
 // admitted by the issue gate NEVER sees rd_stall. The gate is modelled here
 // exactly as the scheduler models it — poll the cluster's own parity status,
 // defer a candidate whose row parity it names, and let an admitted candidate
-// arrive at the TMEM port two REGISTERED edges later (issue -> operand collect
-// -> execute). Every admitted request is then required to be granted on its
+// arrive at the TMEM port PARITY_LOOKAHEAD registered edges later. Every
+// admitted request is then required to be granted on its
 // first presented cycle. The gate is the harness's, deliberately: the real §4.3
 // gate lives in the issue stage, which has no RTL yet, and modelling it is an
 // explicit non-goal of this round rather than an oversight.
@@ -190,7 +193,13 @@ constexpr uint64_t OVW_PORT_DEPTH = 1;
 // in both cases.
 constexpr uint64_t MOVE_COMPLETION_OFFSET = MOVE_LAT + OVW_PORT_DEPTH;
 constexpr uint64_t TMEMLD_COMPLETION_OFFSET = BURST_BEATS + OVW_PORT_DEPTH;
-constexpr uint64_t PARITY_LOOKAHEAD = 2;
+// Spec §4.3's published lookahead: the distance from the cycle the row-parity
+// gate is evaluated to the cycle the admitted TMEMRD presents its row query.
+// The RTL scheduler evaluates the gate live in its SELECT rank, three
+// registered edges ahead of the ALU face cycle that carries the query, so
+// `tensor_drain` publishes three ahead and this harness's modelled gate reads
+// it at the same distance.
+constexpr uint64_t PARITY_LOOKAHEAD = 3;
 constexpr int RD_LATENCY = 2;
 constexpr uint64_t PUSHES_MODULUS = 1ull << 9;
 
@@ -708,9 +717,10 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
 
         // ---- the modelled §4.3 TMEMRD issue gate ----------------------------
         // The status the cluster publishes DURING this cycle names the parity
-        // of the accumulate read two cycles from now -- which is exactly when a
-        // candidate issued now would read TMEM. A candidate whose row parity it
-        // names is deferred; anything else is admitted and must be granted.
+        // of the accumulate read PARITY_LOOKAHEAD cycles from now -- which is
+        // exactly when a candidate admitted now would read TMEM. A candidate
+        // whose row parity it names is deferred; anything else is admitted and
+        // must be granted.
         if (!outstanding_rd.has_value() &&
             planned_rd.count(logical_now + PARITY_LOOKAHEAD) == 0) {
             const unsigned draw =

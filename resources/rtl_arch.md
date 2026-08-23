@@ -915,26 +915,37 @@ register and a take pipe.
 ### `core/tensor_drain.sv`
 
 The drain tracker: everything downstream of a start -- the TMEM accumulate walk a TMMA's output rows
-land on, the overwrite write a move makes, the serialized completion event, and the two-cycles-ahead
+land on, the overwrite write a move makes, the serialized completion event, and the three-cycles-ahead
 drain-read parity status the §4.3 issue gate reads. Operand data never passes through it; it supplies
 addressing and valids.
 
 - **The drain schedule** (header section of that name) is a table hanging off the descriptor cycle P
   and package constants: a TMMA's row `i` accumulate read at `P + 3 + i + L` (the array's own exit
   cycle, which is also `tensor_mem`'s c0), its write at read + R, its completion on the last write.
-  **P and the TMMA offset move together** with `TENSOR_RD_LEAD` (the offset is the `LEAD_D = L`
-  lead-pipe depth plus the two lookahead registers), which is what keeps every TMEM-facing event on
-  its absolute cycle whatever the staging read-out depth is. The move rows key on `desc_done_q`,
-  which rides `C` directly, and do not move at all.
+  **P and the TMMA offset move together** with `TENSOR_RD_LEAD` (the offset is the
+  `LEAD_D = L - 1` lead-pipe depth plus the three lookahead registers), which is what keeps every
+  TMEM-facing event on its absolute cycle whatever the staging read-out depth is. The move rows key on
+  `desc_done_q`, which rides `C` directly, and do not move at all.
 - **The row sweep is 13 bits** (header section of that name). §2.2's wrap-once-then-clamp rule means
   `effective_row + i` is not re-wrapped, so the walk reaches 4110; a 12-bit counter would alias
   4096..4110 onto **live** rows 0..14. The 12-bit port drive folds an out-of-range sweep onto a
   `ROW_OOB` row that §7.1's clamp already covers, keeping all out-of-range handling in one place. A
   fully clamped tile still completes on schedule -- completion is a **cycle**, never a count of writes.
 - **The §4.3 parity status** (header section of that name) is not a predictor: it is the same walk run
-  two cycles early, with the port drive taken off it through two registers. It is **clamp-blind**,
+  three cycles early, with the port drive taken off it through three registers, so the value is honest
+  from a run's FIRST beat rather than extrapolated off a running index. It is **clamp-blind**,
   mirroring the sim's `accumulate_read_parity()`, which is conservative in the only direction that
-  matters.
+  matters. **THREE is the consumer's number, not this unit's**: §4.3 defines the published lookahead as
+  the distance from the cycle the gate is evaluated to the cycle the admitted `TMEMRD` presents its row
+  query, and `warp_scheduler` evaluates it LIVE in its SELECT rank, three registered edges ahead of the
+  ALU face cycle that carries `tm_req`. The timing model's single issue stage reads two ahead of its own
+  execute; both machines refuse the same `TMEMRD`s. Because the blocked parity alternates every drain
+  cycle, a lookahead off by one **inverts** the verdict rather than degrading it — which is exactly what
+  the two-ahead publication did before this unit was re-timed, and what `s10_tensor_warps8` now guards.
+  The re-timing traded depth between the two chains — `pre_start` (and with it `q_pop`) one cycle
+  earlier, a third register in the port chain — so no observable moved: the same rows drain on the same
+  cycles, the TMEM port grant pattern is unchanged, and only the lookahead of the published status
+  differs. It is a registered MECHANISM divergence from the sim, not a schedule one.
 - **A deliberate, flagged +1 divergence for moves** (header section
   `THE MOVE WRITE PATH, AND A PHYSICAL-CONSTRAINT DIVERGENCE (+1 CYCLE)`). A `TMEMLD`'s / `TMEMZ`'s
   TMEM write is presented at S+2 and completes there, where the spec's `start + 1` puts both at S+1.
@@ -3448,6 +3459,7 @@ another warp's same-cycle resolve. x0/no-rd ops (branches, `SETRPC`, `CPSHAPE`) 
 | Dispatch face in | `dp_valid_q`/`dp_bundle_q` + `dp_rs1_q`/`dp_rs2_q`, REGISTERED forward (opcol's rank + the GPRF read-data registers); self-select on `unit == UNIT_ALU`, no accept backpressure (§4.3) |
 | JOIN outcome face in | `jn_valid`/`jn_outcome`/`jn_next_pc`/`jn_drain_n` — **PROVISIONAL** (the reconvergence-stack unit does not exist; TB-driven). Input contract: stands during every JOIN's EX3 (resolve) cycle — three cycles after the dispatch face — held through a stall re-presentation |
 | TMEMRD row face | `tmrow_dp_q` in (REGISTERED forward: the §2.2/§2.5 issue-resolved effective row `(tmem_base[warp] + imm12) & 0xFFF`, already delayed by the composition to stand aligned with the dispatch face); `tm_req`/`tm_req_row` out (COMBINATIONAL during EX0 — `tm_req_row` IS `tmrow_dp_q`, never the bundle's raw `imm`: §2.5 applies `TMEMBASE` to `TMEMRD` exactly as to the three writers, and §4.5 ships only the raw literal in `imm[11:0]`); `tm_row` in (row data during EX3 — the producer's window is EX0→EX3, three full cycles). The §4.3 parity schedule remains the tensor front end's at composition |
+| §6.4 `num_warps` in | `nwarps_q`, REGISTERED forward from `issue_cluster`'s launch latch — the LAUNCHED warp count (popcount of the §6.2 launch mask), not the elaborated `NUM_WARPS`. Kernel-constant, so it is read where the CSR constant vector is built rather than pipelined; the composition's reset value is the full geometry, which is what a standalone TB or fit probe that never pulses launch reads |
 | Redirect out | `rdr_valid`/`rdr_warp`/`rdr_target`, COMBINATIONAL backward during EX3 (ledger D2; §4.2 same-cycle consumer = fetch/decode) — **PROVISIONAL** TB-observed |
 | Shadow clear out | `bs_clear[NUM_WARPS]`, COMBINATIONAL backward per-warp pulses; fires only on correct-prediction resolves (a flushed warp's clear rides the redirect consumer) — **PROVISIONAL** |
 | Divergence push out | `dv_push_*` ({warp, other_pc, other_mask, restore_mask}; the stack unit adds the armed rpc) — **PROVISIONAL** |
@@ -3655,9 +3667,12 @@ schedules against, and re-declares no bundle field encoding. Three parts:
   covered by the stage's depth-2 in-flight bypass instead (the SELECT-rank record at N+1, the
   ACT-rank record at N+2). `OUTSTANDING_W` 8.
 - **`issue_outcome_e`** — the per-warp diagnostic, mirroring the sim's `SchedulerIssueOutcome`
-  (`timing/warp_scheduler.h`) VALUE FOR VALUE in declaration order (18 values, `ISO_` prefix), so a
-  diagnostic captured from the RTL and one from the timing model compare directly at L2 replay and
-  L3 lockstep. Observability only — no gate reads it.
+  (`timing/warp_scheduler.h`) VALUE FOR VALUE in declaration order for its first 18 values (0..17,
+  `ISO_` prefix), so a diagnostic captured from the RTL and one from the timing model compare
+  directly at L2 replay and L3 lockstep. `ISO_SMEM_STORE_DRAIN` (18) is APPENDED past the mirror:
+  it is §5.7's RTL-only RAW gate, which the timing model has no counterpart for, so a captured 18
+  says "a gate the timing model does not have refused this warp" instead of impersonating one it
+  does. Observability only — no gate reads it.
 
 Geometry constants restate `dispatch_pkg`'s copies (package-forest rule); `WB_OFF_SFU` and
 `WB_OFF_DIVIDE` are pinned numerically with their derivations from `SFU_OCCUPANCY` / `DIV_WC_COMPUTE`
@@ -3704,11 +3719,33 @@ standing in for: the loose round-robin scan and its gate order, the whole of §4
 bookkeeping (per-unit spacing countdowns, the binding 280-slot writeback bitmap, the four
 FIFO-occupancy gates, the SHLD reserved-writeback gate), the §4.3 branch shadow, the §4.9 barrier
 park/release, the §4.8.1 fault-registration arms, and the §2.5 per-warp TMEM base. Outputs the
-issue face `opcol` consumes and the set/increment faces `scoreboard` consumes. **No storage wrapper is instantiated** -- every structure is flops, because
+issue face `opcol` consumes and the set/increment faces `scoreboard` consumes, plus one gate the
+sim does not have: **§5.7's shared-store RAW gate** (below). **No storage wrapper is instantiated** -- every structure is flops, because
 every one of them is read associatively (eight warps' state feeding one conjunction per cycle),
 which is the shape a RAM cannot serve. Sim mirror: `WarpScheduler`
 (`sim/src/timing/warp_scheduler.cpp`) -- the gate ORDER (:347-723) and the issue-consumed /
 dispatched split are that object's, edge for edge.
+
+**The §5.7 shared-store RAW gate (`tsmem_ok_a_d`, RTL-ONLY).** §5.7 grants that a warp's staging
+`SHST`s are visible to its own later `TMMA`/`TMEMLD` operand fetch on program order alone, and names
+the synthesized scheduler as the place that pays for it — the functional model applies stores at
+issue, so the timing model has no counterpart gate and the RTL's extra refusals are a registered
+CONSERVATIVE cycle divergence. A candidate of the scratchpad-reading tensor class (TMMA and TMEMLD;
+`TMEMZ` writes a zero row and `TMEMRD` reads TMEM, so neither is gated) is ineligible unless BOTH
+terms hold, and neither alone is sound. `sm_store_path_quiescent_q` — `smem_unit`'s committed-state
+answer for the current cycle — covers the tail nothing else can see, an op already counted complete
+whose bank write is still in `wr_pipe_q`; it CANNOT see a store that has issued but not yet reached
+the unit, and across that window it reads QUIESCENT, so a gate on the pin alone is
+stale-PERMISSIVE. `ift_q[PC_SMEM]` — this stage's own count of shared ops issued and not yet
+completed — closes exactly that window, because nothing can enter the store path that this stage did
+not put there. The pair is complete over the predecessor set: `ift_q` read at ELIG cycle E covers
+every shared op acting at or before E−1, `!a_inc[PC_SMEM]` covers record A (acting at E) and the
+SELECT-rank correction covers record B (acting at E+1, which one warp CAN reach on consecutive
+cycles). The one cycle of staleness is conservative by construction: quiescent-at-E,
+non-quiescent-at-E+1 requires a store whose op acted at or before E, which the in-flight terms have
+already refused. The predicate is SM-global (it waits on every warp's shared traffic) and reports
+`ISO_SMEM_STORE_DRAIN` — appended at 18 so 0..17 stay value-for-value with the sim's
+`SchedulerIssueOutcome`. `s12_tensor_stage_visibility` is the standing guard.
 
 **Launch face and CPSHAPE sideband (§6.2, §2.7.1).** `lch_valid`/`lch_warps` loads the residency
 plane with the launched warp set through `active_d` — so the same-cycle §4.9 barrier-release count
@@ -3780,7 +3817,12 @@ direction (the `cmt_*` pending clear, the outstanding-counter decrements, occupa
 `dv_busy_q` fall, a buffer going empty → non-empty). `par_conflict` is the one producer term that
 moves in BOTH directions, so it is read LIVE in the SELECT rank on a parity bit the ELIG rank
 precomputed; `active_q`, the barrier arrival plane and `shadow_q` are live for the same
-free → blocked reason.
+free → blocked reason. Reading `par_conflict` in the SELECT rank is what fixes §4.3's PUBLISHED
+LOOKAHEAD at **three** rather than the timing model's two: the `TMEMRD` this stage admits at SELECT
+presents its row query three registered edges later (SELECT → ACT → operand collect → the ALU face
+cycle), so `tensor_drain` publishes a three-ahead parity. The two machines evaluate one predicate at
+their own gate ranks and refuse the same `TMEMRD`s; publishing at the other machine's lookahead
+INVERTS the verdict here, because the blocked parity alternates every drain cycle.
 
 **THE REDIRECT VOIDS A REGISTERED VERDICT (`rdz_void_q`), and it is the one place the
 free → blocked rule above was not applied.** §4.2's redirect empties the named warp's whole
@@ -3967,9 +4009,9 @@ on a flop-only interior change — so P44's standing numbers describe an earlier
 | Fault face out | `pf_valid_q`/`pf_warp_q`/`pf_cause_q`, REGISTERED, **PROVISIONAL** (the panic controller is D5-deferred). §4.8.3 hardware cause 0x2 for INVALID; 0x0 for EBREAK, which is NOT the architectural cause — §4.8.2 has the controller read `r31` lane 0 from the GPRF, a port this stage does not have |
 | Panic control in | `panic_issue_inhibit` (COMBINATIONAL, top-of-cycle, row 23) and `fl_flush` (REGISTERED). An inhibited cycle mutates nothing but the logical clock and HOLDS the issue face, mirroring the sim — the controller's same-cycle flush is what discards it (§4.8.1 steps 2-3 are one cycle), which is a TB-legality obligation while the controller is deferred |
 | Flush scope (D5) | Clears the scheduling state (shadow, barrier, the WINNER RECORD, issue face + sidebands, fault face, diagnostics, bitmap, countdowns, pointer, logical clock, predictor) — clearing the record is what stops a decision taken in the §4.8.1 boundary window from ever acting. Does NOT clear `active_q` (§4.8.1 step 6 is the controller's, after the drain), `tmem_base_q` (§6.6's launch clear), or THE FOUR ISSUED TOTALS — no RTL producer has a flush port, so clearing one half of a modular pair would corrupt the difference for the rest of the run (a deliberate deviation from the sim's full `reset()`) |
-| Diagnostics out | `diag_q` (`[NUM_WARPS-1:0][4:0]`, `issue_pkg::issue_outcome_e`), REGISTERED — observability only, value-comparable with the sim's `current_diagnostics()` |
+| Diagnostics out | `diag_q` (`[NUM_WARPS-1:0][4:0]`, `issue_pkg::issue_outcome_e`), REGISTERED — observability only, value-comparable with the sim's `current_diagnostics()` for codes 0..17; code 18 (`ISO_SMEM_STORE_DRAIN`) is §5.7's RTL-only gate and has no sim counterpart |
 | Decode contracts inherited | unused source fields read x0 (both are indexed unconditionally, as `opcol` drives both GPRF ports unconditionally); a UNIT_SYSTEM op carries `has_rd = 0`; TWAIT/CPWAIT immediates are zero-extended into `imm[11:0]` |
-| Ledgered divergences | (1) the global occupancy gate is up to ONE ENTRY more conservative than the sim's mid-walk, because `st_fifo_count_q` opens an entry at its first beat push while `st_fifo_pushes_q` counts at the meta push; (2) the shared gate is likewise up to one entry more conservative, its in-transit term being measured from completions rather than pushes; (3) the §5.7 barrier-release AND has no sim counterpart; (4) **the one-entry conservative margin on all four occupancy gates** (above) — user-approved, spec §4.3, conservative-only and deadlock-free, with the sim realignment gated on timing closure plus sign-off; (5) every gate a PRODUCER frees is honored one cycle late, always in the refusing direction, because eligibility registers a rank early |
+| Ledgered divergences | (1) the global occupancy gate is up to ONE ENTRY more conservative than the sim's mid-walk, because `st_fifo_count_q` opens an entry at its first beat push while `st_fifo_pushes_q` counts at the meta push; (2) the shared gate is likewise up to one entry more conservative, its in-transit term being measured from completions rather than pushes; (3) the §5.7 barrier-release AND has no sim counterpart, and neither does §5.7's shared-store RAW issue gate on `TMMA`/`TMEMLD` (both are RTL-only obligations the functional model's apply-at-issue store semantics make free); (4) **the one-entry conservative margin on all four occupancy gates** (above) — user-approved, spec §4.3, conservative-only and deadlock-free, with the sim realignment gated on timing closure plus sign-off; (5) every gate a PRODUCER frees is honored one cycle late, always in the refusing direction, because eligibility registers a rank early |
 
 ### `core/reconv_stack.sv`
 
@@ -4030,6 +4072,16 @@ The composed **issue→execute→writeback loop** (spec §4.3–§4.7, §8): `wa
 only — the first DUT in the tree that closes the machine's own loop, so an instruction is selected,
 collects operands, executes, arbitrates, commits into the register file and clears its own pending
 bit with no modeled scheduler, arbiter or register image in the path. The P44 fit probe's design.
+
+Two members beyond the units: the one `pipe_delay` rank that carries the scheduler's §2.2 TMEM row
+sideband from the issue face to the dispatch face, and the **§6.4 launched-warp latch** — a
+`WARP_W+1`-bit register holding `popcount(lch_warps)`, loaded on the §6.2 launch pulse and read by
+`alu_unit`'s CSR constant mux on `nwarps_q`. The latch lives here because this is where §6.2's launch
+face and its CSR consumer meet, and it loads on the same edge and off the same word as
+`warp_scheduler`'s residency plane, so the CSR and §4.3 eligibility can never disagree about who is
+resident. §6.2 permits the launch pulse only from machine-idle, so the value is kernel-constant and
+needs no alignment with any pipeline rank; its reset value is the full `NUM_WARPS` geometry, mirroring
+the residency plane's reset-all-active convention.
 
 Three contracts that were TB-legality obligations in every earlier composition become **mechanical**
 here: §4.7's ≤1-due arbiter input contract (enforced by the real §4.3 writeback bitmap — including
@@ -4355,7 +4407,7 @@ into the form its consumer's port declares.
 | Writeback clients (§4.7) | the memory cluster's gather `wbr_*_q` ↔ the arbiter's `wbr_accept`, and the scratchpad's `sm_wb_*_q` ↔ the issue-side `swb_*` client + `swb_take`. Exported as `gwb_valid_q`/`gwb_accept` and `swb_valid_q`/`swb_take` so the two tier-1 invariants stay assertable |
 | Completions (§4.6.1/§4.6.2/§5.2/§5.2.1, §8) | `comp_valid`/`comp_warp` (tensor, COMBINATIONAL, row 22) → `tcomp_*`; `cp_comp_*_q` (copy, REGISTERED, row 26) → `ccomp_*_q`; `eret_*_q` (the coalescer's entry-retire, row 29); `gxd_*_q` (the gather file's §5.2.1 x0 drop, REGISTERED, wires the whole way and folded nowhere — the release fold below cannot see it). `comp_op` has no scoreboard consumer and is sunk |
 | §4.3 occupancy gates | `size_q`/`pushes_q` (tensor) → `ten_*`; `cp_fifo_size_q`/`cp_fifo_pushes_q`/`cp_fifo_full_q` → `cp_*`; `st_fifo_count_q`/`st_fifo_pushes_q` (LSU) → the LDST pair; `sm_fifo_size_q`/`sm_completions_q`/`sm_store_path_quiescent_q` (scratchpad) → the SMEM group. **Every width matches on both sides** at the defaults; the cross-package agreements the wiring assumes are pinned by seven elaboration guards (warp width across all five packages, resident-warp count, `DEST_W`, lane geometry, §5.7's queue depth vs. the issue-side cap, the TMEM row's width and index, the streamer's read-port geometry) |
-| **FOLD 1 -- the §4.3/§7.1 parity pair** | `tensor_drain` publishes one valid + one parity bit; `warp_scheduler` reads a two-bit vector INDEXED BY THE CANDIDATE'S OWN resolved row parity (`par_conflict[v_par]`, `v_par` = the row's LSB). The fold is the one-hot decode: `par_conflict = {valid && parity, valid && !parity}` -- bit 1 = the ODD slice claimed, bit 0 = the EVEN. Both bits zero while the drain publishes nothing, which is the correct idle posture |
+| **FOLD 1 -- the §4.3/§7.1 parity pair** | `tensor_drain` publishes one valid + one parity bit, three cycles ahead of the accumulate read (§4.3's published lookahead, set by the scheduler's SELECT-rank gate); `warp_scheduler` reads a two-bit vector INDEXED BY THE CANDIDATE'S OWN resolved row parity (`par_conflict[v_par]`, `v_par` = the row's LSB). The fold is the one-hot decode: `par_conflict = {valid && parity, valid && !parity}` -- bit 1 = the ODD slice claimed, bit 0 = the EVEN. Both bits zero while the drain publishes nothing, which is the correct idle posture |
 | **FOLD 2 -- the §5.2.1 gather release** | `scoreboard`'s `gdec_*` is COMBINATIONAL backward and `lsu_gather_file` publishes no release pin -- the grant IS the event -- so `gdec_valid = gwb_valid_q && gwb_accept`, `gdec_warp = wbr_warp_q`. **Known gap:** §5.2.1's `x0` DROP is the edge's second source (the sim decrements on both, `LoadGatherBufferFile::release_outstanding`) and the RTL gather file drops internally with nothing on the boundary, so an `x0`-destination global load with a live lane leaks one LSU-outstanding count. Flagged, not patched -- the fix is a drop pulse on `lsu_gather_file`'s face, which is that unit's change |
 | **FOLD 3 -- the §6.5 drain predicates** | the three per-warp outstanding planes reduced to `any_outstanding_tensor` / `_copy` / `_lsu`, with the planes exported beside them: the folded bit says the machine is not quiet, the plane says which warp is holding it up |
 | TMEMRD side file (§4.6/§7.1) | `alu_unit`'s `tm_req`/`tm_req_row` (COMBINATIONAL forward, EX0; the row is the issue-resolved effective row off `issue_cluster`'s `tmrow_q` rank, not the bundle's raw literal) → `tensor_core_cluster`'s `rd_valid_q`/`rd_row_q`; `rd_data_q` → **the composition-owned, freeze-gated return rank** → `tm_row`. `rd_stall` and `rd_data_valid_q` have no ALU-side pin and leave as observables. The rank closes the round-trip off-by-one the wiring review found: the port answers in **2** cycles ("grant at c0 → slice data at c1 → captured and presented at c2") while `alu_unit` consumes `tm_row` at **EX3**, three cycles after its EX0 query -- an isolated read survived on `rd_data_q`'s hold, but two TMEMRDs one cycle apart overwrote the older row before its capture. The rank sits on the RETURN side (delaying the grant would shift the read against §7.1's request-cycle-keyed drain-parity publication and void the no-collision guarantee) and advances under `!wb_stall` (both endpoints live in freeze-gated logical time; a free-running copy would advance past a row whose EX3 capture is frozen behind it). Gated: grant +2 (port) +1 (rank) = EX3 exactly, every pattern |
@@ -4415,7 +4467,7 @@ synthesis file list.
 | `tensor_stage_sva` / `_bind` | the whole SMEM-facing behavior re-derived from the admit stream alone; **`p_fill_read_addr`** -- the pinned fill read order; a shadow TMEMLD burst tracker parameterized on `tensor_pkg::TENSOR_TMEMLD_BURST` (2 beats at the default 16-bank geometry) with **`p_burst_addr`** (consecutive beats address consecutive bank rows), **`p_fill_burst_exclusive`** (a fill and a burst never drive `smem_rd_en` the same cycle) and **`p_burst_data_valid`** |
 | `tensor_seq_sva` / `_bind` | invariants rather than equalities: run shape, take-once, and the **grant obligation** (a TMEMLD is never taken without the committed grant -- `tensor_stage` carries the mirror as an assumption) |
 | `fetch_unit_sva` / `_bind` | every model is an independent re-derivation in a *different shape* from the DUT's: the eligibility gate as §4.2's own ARITHMETIC (`$countones(occ_q[w]) + inflight + 1 <= IB_DEPTH`) where the unit reads one bit of a packed vector, so the property checks the packed-invariant equivalence as well as the gate; the prediction map as a case over the opcode with the reserved BRANCH `funct3` values excluded by set membership; residency as a loop where the unit uses a per-warp generate. Load-bearing clauses: **`p_backpressure_is_live_hold`** (the hold's guard -- an empty or doomed register refills under `busy_q`), **`p_inflight_two_never_fetches`** (§4.2's in-flight-two arm IS the hold, and a hold never fetches), **`p_hold_retains_face`** / **`p_edge_carries_the_address`** (the one registered edge, stated from both sides), **`p_selected_warp_was_eligible`** / **`p_inactive_warp_never_selected`** / **`p_redirected_warp_never_selected`**, and **`p_resume_pc_after_launch_or_redirect`** (the first word the register presents for a warp after a launch or a redirect carries that event's PC -- the only place the PC file's write priority is observable at this boundary). The bind passes `IB_DEPTH` / `IMEM_WORDS` through from the bound instance's scope, so one bind covers all three depth parameterizations. Bound into the L1 build only, never the lockstep's |
-| `tensor_drain_sva` / `_bind` | run shape and abutment, the **fold never aliases onto a live row**, and the two-logical-cycle lead of the §4.3 status |
+| `tensor_drain_sva` / `_bind` | run shape and abutment, the **fold never aliases onto a live row**, and the `PAR_LOOK`-logical-cycle lead of the §4.3 status (3, §4.3's published lookahead) |
 | `mem_bus_wrapper_sva` / `_bind` | the §5.6.1 command face as invariants: **`p_stall_is_command`** (`req_stall == (avl_read \|\| avl_write)` -- the combinational stall clause stated at the ports) and **`p_wr_beat_taken_is_accept`** (the other backward wire, as an equality with a write beat's ACCEPTANCE: a wire that were `avl_write` alone would advance the producer through a refused beat and lose it, one that lagged a cycle would repeat one), the hold-while-`waitrequest` rule, a burst that is exactly `LINE_BEATS` accepted beats at one CAPTURED address and is never abandoned, **`p_write_beat_is_presented`** (the beat on the bus carries the producer's own data AND its own byte enables -- the masked-burst clause a written-around store miss rests on) against `p_read_be_all_ones`, **`p_burst_ends_at_last_beat`** (a posted write has no completion to assert, so what ends a burst is the engine idling and freeing the command register), and the read return stated PER BEAT: **`p_beat_is_readdatavalid`** (an equality one cycle after each accepted `readdatavalid`, so a wrapper presenting once per line, on every cycle, or a cycle late all fail as one property), **`p_beat_index_in_order`** and **`p_beat_id_in_order`** off an independent shadow beat counter and shadow pending-id queue, plus `p_id_stable_within_line` (the head is popped by the LAST beat, so one id spans a line). Covers reach a fully-masked beat, a partial mask, a beat gap, the queue at its exact depth, and a return presented on the very cycle a write beat goes out |
 | `lsu_mem_if_sva` / `_bind` | the transport's two faces from the handshakes alone: **`p_stall_is_full`** (`wr_req_stall` == the re-derived write-queue occupancy at capacity, with the shadow popping where the unit pops -- at the last beat's LOAD into the presenter -- so the property pins the pop point as well as the depth), **`p_command_held`** and **`p_burst_holds_command`** (no preemption of a command in flight, and a write holds the register for its WHOLE burst because the register is the burst's source), the exhaustive arbitration cases **`p_read_priority`** / `p_write_when_no_eligible_read` / `p_idle_when_empty` stated against a SHADOW VERDICT REGISTER, because the screen's five-way any-match OR is flopped and the arbiter reads only the resulting {valid, match} pair: the shadow mirrors the clear-on-pop that keeps a verdict tied to its own head, so the properties re-derive onto the registered schedule rather than onto the comparator. Plus **`p_screened_read_yields`** (a head whose REGISTERED verdict says MATCH loses the channel and the write goes instead, which is §5.4's store->load order and its progress argument in one clause), **`p_warmup_takes_nothing`** (while a head is present and its verdict is not yet in, NEITHER take may fire -- the read because the verdict is not its own yet, the write because a queued write must not steal the port from a head about to be found eligible; without it a transport that let the write through during the warm-up satisfies every other clause here) and **`p_read_command_payload`** (the reloaded command is the chosen queue's HEAD, so a queue that reordered would fail even while the priority held), **`p_write_beat_payload`** (every presented beat is the chosen record's own quarter at the beat pointer, data and enables together -- no-loss and no-duplication stated per beat against a shadow of the record the arbiter took), the metadata head as the oldest completion carrying its ISSUED address and pushed by the read's LAST beat (two independent shadow queues), show-ahead stability of that head under a pop at leisure, and **`p_fill_is_beat`** / `p_fill_tags` (the single-cycle presentation PER BEAT, carrying that beat's id and index). There is no write-completion clause: Avalon-MM posts writes and the transport synthesizes none. Covers reach the screen holding a read, the screen firing on the registered slot alone before the entry reaches the queue, the WARM-UP cycle reached with a write already queued behind it (the corner a combinational verdict could never produce), genuine arbitration contention, and a fill beat landing during a write burst |
 

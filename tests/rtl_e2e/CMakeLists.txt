@@ -23,7 +23,8 @@ set(RTL_E2E_PROGRAMS
     s9_cpasync
     s10_tensor_warps8
     s11_tensor_two_tiles
-    s12_tensor_stage_visibility)
+    s12_tensor_stage_visibility
+    s13_csr_partial_launch)
 
 set(RTL_E2E_ELFS "")
 foreach(prog IN LISTS RTL_E2E_PROGRAMS)

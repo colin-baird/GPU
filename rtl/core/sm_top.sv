@@ -109,9 +109,9 @@
 //   after its EX0 grant. An isolated read survives the gap on `rd_data_q`'s
 //   hold, but two grants one cycle apart would overwrite the older row a
 //   cycle before its EX3 capture. The rank sits on the RETURN side because
-//   the request side is arbitrated by §7.1's two-cycles-ahead drain-parity
-//   gate — delaying the grant would shift the read against the published
-//   parity and void the no-collision guarantee, while delaying the data
+//   the request side is arbitrated by §7.1's drain-parity gate — delaying the
+//   grant would shift the read against the published parity and void the
+//   no-collision guarantee, while delaying the data
 //   leaves the arbitration exactly as the gate assumes.
 //
 //   SCRATCHPAD STREAMER (§5.7, timing_discipline.md row 21(a))
@@ -129,7 +129,9 @@
 // ---------------------------------------------------------------------
 // THE PARITY FOLD (§4.3/§7.1)
 //
-// `tensor_drain` publishes its two-ahead drain read as a valid + a PARITY BIT;
+// `tensor_drain` publishes its three-ahead drain read as a valid + a PARITY
+// BIT — three because the scheduler evaluates the gate in its SELECT rank and
+// the TMEMRD it admits presents its row query three edges later;
 // `warp_scheduler` reads a two-bit vector INDEXED BY THE CANDIDATE'S OWN
 // resolved row parity (`par_conflict[v_par]`, where `v_par` is the row's LSB).
 // The fold is therefore a decode of one bit into a one-hot pair:

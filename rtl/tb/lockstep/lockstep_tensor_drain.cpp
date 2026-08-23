@@ -6,7 +6,7 @@
 // suite checks from the other direction. It is written from the module header
 // and spec sections 4.6.1 (the drain schedule and the uniform completion rule),
 // 7.1 (the out-of-range clamp), 2.2 (wrap-once-then-clamp) and 4.3 (the
-// two-cycles-ahead parity status), not from the RTL: the reference schedules
+// published-lookahead parity status), not from the RTL: the reference schedules
 // every beat, every completion and every parity slot the moment a descriptor is
 // seen, so a DUT whose lead pipe, sweep counter or carry depth is off by one
 // agrees with it only by being right.
@@ -33,7 +33,9 @@
 // the CALLER'S PHASE inside the sim's tick, not of the drain schedule, so the
 // oracle here asks about `logical + cycles_ahead` directly. The claim being
 // checked is the schedule one: the status published during T describes the
-// accumulate read of T + 2.
+// accumulate read of T + parity_lookahead, which spec 4.3 fixes at the
+// distance from the consuming scheduler's SELECT-rank gate to the admitted
+// TMEMRD's row query -- three.
 //
 // What this pins that tb_tensor_drain.cpp does not:
 //   * OP MIXES and SPACINGS the directed scenarios do not reach: tiles at the
@@ -293,7 +295,8 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
         // ---- the spec 4.3 status, from the SIM predicate -------------------
         // The registered group is what the flops hold AFTER this edge, i.e.
         // what the status carries during logical cycle `logical_now + 1`, which
-        // describes the accumulate read of `logical_now + 1 + 2`.
+        // describes the accumulate read of
+        // `logical_now + 1 + parity_lookahead`.
         const uint64_t status_cycle = logical_now + 1;
         const std::optional<uint32_t> parity =
             oracle.accumulate_read_parity(status_cycle + p.parity_lookahead);

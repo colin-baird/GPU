@@ -414,8 +414,11 @@ GPU_INLINE void mm_stage_a_auto(uint32_t a_base, uint32_t m_row, uint32_t k,
     }
 }
 
-/* SIMT stores complete in program order at issue, so the round's BARRIER_vis
- * alone establishes staging visibility — no per-warp completion wait. */
+/* No per-warp completion wait is needed after staging. Spec 5.7 guarantees the
+ * same-warp RAW direction — a warp's own SHSTs are visible to its own later
+ * TMMA/TMEMLD operand fetch on program order alone — and the round's
+ * BARRIER_vis promotes those per-warp facts to the cross-warp visibility the
+ * cooperative partition needs. */
 #define MM_STAGE_WAIT() do { } while (0)
 
 #else   /* !MM_SIMT_STAGE */

@@ -35,7 +35,7 @@
 //                        absolute-cycle expectation exists for.
 //   MUT_ROW_NO_INCREMENT The sweep counter never advances: all DIM beats present
 //                        the tile's base row. The op still completes on schedule
-//                        and the parity status still leads by two, so only a
+//                        and the parity status still leads by three, so only a
 //                        check on the row a beat CARRIES sees it.
 //   MUT_LAST_ON_WRONG_BEAT
 //                        `last` marked on beat DIM-2 instead of DIM-1. The run
@@ -67,16 +67,18 @@
 //   MUT_DONE_EARLY       A tile retires on its last accumulate BEAT rather than
 //                        when that beat's write is PRESENTED, dropping the RMW
 //                        depth from the uniform completion rule.
-//   MUT_PARITY_LOOKAHEAD_ONE
-//                        The §4.3 status published one cycle ahead of the
-//                        accumulate read instead of two. A TMEMRD reads TMEM two
-//                        REGISTERED forward edges after issue, so a one-ahead
-//                        status gates the wrong cycle — and gates it with a real,
-//                        plausible-looking parity, which is why the alignment is
-//                        checked rather than the shape.
-//   MUT_PARITY_LOOKAHEAD_THREE
+//   MUT_PARITY_LOOKAHEAD_TWO
+//                        The §4.3 status published two cycles ahead of the
+//                        accumulate read instead of three. The consuming
+//                        scheduler evaluates the gate in its SELECT rank and the
+//                        TMEMRD it admits presents its row query three edges
+//                        later, so a two-ahead status gates the wrong cycle —
+//                        and, because the blocked parity alternates every drain
+//                        cycle, gates it with the INVERTED verdict, which is why
+//                        the alignment is checked rather than the shape.
+//   MUT_PARITY_LOOKAHEAD_FOUR
 //                        The same error the other way: the status taken off the
-//                        walk's next state, three cycles ahead of the drive.
+//                        walk's next state, four cycles ahead of the drive.
 //   MUT_PARITY_FROM_FOLD The status parity taken from the 12-bit FOLDED drive
 //                        instead of the true 13-bit sweep row. ROW_OOB is odd, so
 //                        every out-of-range step reports odd and the alternation
@@ -88,8 +90,8 @@
 //                        registered FIFO head cannot present in time.
 //   MUT_WALK_NO_FREEZE   The walk and the lookahead ignore the global freeze
 //                        while the carry stages still honour it, so a frozen
-//                        cycle advances the schedule and the two-ahead alignment
-//                        slips.
+//                        cycle advances the schedule and the published
+//                        lookahead alignment slips.
 
 module tensor_drain_mut #(
     // Systolic array dimension: spec §4.6.1's tensor_array_dim. Sets the
@@ -138,8 +140,9 @@ module tensor_drain_mut #(
 
     // Drain-read parity status out (REGISTERED forward: the scheduler's §4.3
     // TMEMRD row-parity issue gate). Valid says an accumulate read is on the
-    // schedule two cycles from now; the parity is that read's row parity.
-    // Clamp-blind, mirroring the sim's accumulate_read_parity().
+    // schedule three cycles from now — the lookahead §4.3 fixes from the
+    // consuming scheduler's SELECT-rank gate; the parity is that read's row
+    // parity. Clamp-blind, mirroring the sim's accumulate_read_parity().
     output logic                                       drain_parity_valid_q,
     output logic                                       drain_parity_q,
 
@@ -165,13 +168,16 @@ module tensor_drain_mut #(
     localparam int DESC_W = ROW_W + 2;
 
     // Lead pipe depth: a TMMA's first accumulate read is at P + 3 + L, its
-    // lookahead beat two cycles earlier at P + 1 + L, and the register that
-    // loads the walk is armed the cycle before that, at P + L. A descriptor
-    // pulses at P, so the arm is the shift register's ARRAY_LAT-th stage.
+    // lookahead beat THREE cycles earlier at P + L, and the register that
+    // loads the walk is armed the cycle before that, at P + L - 1. A
+    // descriptor pulses at P, so the arm is the shift register's
+    // (ARRAY_LAT-1)-th stage. The lookahead depth and the port chain's depth
+    // move together — see the port drive below — so the accumulate read's
+    // absolute cycle is unchanged.
 `ifdef MUT_WALK_OFF_BY_ONE
-    localparam int LEAD_D = ARRAY_LAT - 1;
+    localparam int LEAD_D = ARRAY_LAT - 2;
 `else
-    localparam int LEAD_D = ARRAY_LAT;
+    localparam int LEAD_D = ARRAY_LAT - 1;
 `endif
     // Completion arm depth: the last beat's write is presented R cycles after
     // the beat, and head_done_q is a register, so the arm leads it by one.
@@ -279,8 +285,8 @@ module tensor_drain_mut #(
     assign q_pop = pre_start || mov_pop;
 
     // ---- the lookahead walk ------------------------------------------------
-    // The walk itself, run two cycles ahead of the port drive. During cycle T
-    // these registers describe the accumulate read of cycle T+2: pre_valid_q
+    // The walk itself, run THREE cycles ahead of the port drive. During cycle
+    // T these registers describe the accumulate read of cycle T+3: pre_valid_q
     // says one is scheduled, pre_row_q is its absolute 13-bit sweep row (see
     // the header — 12 bits would alias rows 4096+ onto live rows), pre_half_q
     // its column half.
@@ -345,24 +351,24 @@ module tensor_drain_mut #(
 
     // The §4.3 status is the lookahead walk published as-is — clamp-blind,
     // and the true sweep parity rather than the folded drive's.
-`ifdef MUT_PARITY_LOOKAHEAD_ONE
-    logic               par1_valid_q;
-    logic [SWEEP_W-1:0] par1_row_q;
+`ifdef MUT_PARITY_LOOKAHEAD_TWO
+    logic               lag1_valid_q;
+    logic [SWEEP_W-1:0] lag1_row_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            par1_valid_q <= 1'b0;
+            lag1_valid_q <= 1'b0;
         end else if (tick_en) begin
-            par1_valid_q <= pre_valid_q;
+            lag1_valid_q <= pre_valid_q;
         end
     end
     always_ff @(posedge clk) begin
         if (tick_en && pre_valid_q) begin
-            par1_row_q <= pre_row_q;
+            lag1_row_q <= pre_row_q;
         end
     end
-    assign drain_parity_valid_q = par1_valid_q;
-    assign drain_parity_q       = par1_row_q[0];
-`elsif MUT_PARITY_LOOKAHEAD_THREE
+    assign drain_parity_valid_q = lag1_valid_q;
+    assign drain_parity_q       = lag1_row_q[0];
+`elsif MUT_PARITY_LOOKAHEAD_FOUR
     logic               pre_next_valid;
     logic [SWEEP_W-1:0] pre_next_row;
     always_comb begin
@@ -382,9 +388,20 @@ module tensor_drain_mut #(
 `endif
 
     // ---- accumulate port drive --------------------------------------------
-    // Two registers carry the lookahead walk to the port, which is what makes
-    // the status two cycles ahead of the read by construction rather than by
-    // an offset computed twice.
+    // THREE registers carry the lookahead walk to the port, which is what
+    // makes the status three cycles ahead of the read by construction rather
+    // than by an offset computed twice. The count is set by the consumer: the
+    // §4.3 gate is evaluated in the scheduler's SELECT rank, and a TMEMRD
+    // selected there presents its row query three cycles later (SELECT -> ACT
+    // -> operand collect -> the ALU's face cycle, which is where tm_req
+    // stands). The lead pipe is one shallower by exactly this stage's arrival,
+    // so the accumulate read's absolute cycle P + 3 + L is unchanged and so is
+    // every write, completion and port grant derived from it.
+    logic             acc_v2_q;
+    logic [ROW_W-1:0] acc_row2_q;
+    logic             acc_half2_q;
+    logic             acc_last2_q;
+
     logic             acc_v1_q;
     logic [ROW_W-1:0] acc_row1_q;
     logic             acc_half1_q;
@@ -392,22 +409,29 @@ module tensor_drain_mut #(
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
+            acc_v2_q    <= 1'b0;
             acc_v1_q    <= 1'b0;
             acc_valid_q <= 1'b0;
         end else if (tick_en) begin
-            acc_v1_q    <= pre_valid_q;
+            acc_v2_q    <= pre_valid_q;
+            acc_v1_q    <= acc_v2_q;
             acc_valid_q <= acc_v1_q;
         end
     end
 
     // no-reset: each stage's payload is only consumed under its own valid
-    // (acc_v1_q / acc_valid_q, both reset above).
+    // (acc_v2_q / acc_v1_q / acc_valid_q, all reset above).
     always_ff @(posedge clk) begin
         if (tick_en) begin
             if (pre_valid_q) begin
-                acc_row1_q  <= pre_row_fold;
-                acc_half1_q <= pre_half_q;
-                acc_last1_q <= pre_last;
+                acc_row2_q  <= pre_row_fold;
+                acc_half2_q <= pre_half_q;
+                acc_last2_q <= pre_last;
+            end
+            if (acc_v2_q) begin
+                acc_row1_q  <= acc_row2_q;
+                acc_half1_q <= acc_half2_q;
+                acc_last1_q <= acc_last2_q;
             end
             if (acc_v1_q) begin
                 acc_row_q  <= acc_row1_q;

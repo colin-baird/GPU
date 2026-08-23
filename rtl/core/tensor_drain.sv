@@ -2,13 +2,16 @@
 // §4.3). It owns everything downstream of a start: the TMEM accumulate walk a
 // TMMA's output rows land on, the TMEM overwrite write a move makes, the
 // serialized completion event every queued op retires through, and the
-// two-cycles-ahead drain-read parity status the §4.3 TMEMRD issue gate reads.
+// three-cycles-ahead drain-read parity status the §4.3 TMEMRD issue gate
+// reads.
 //
 // Sim mirror: TensorUnit (sim/src/timing/tensor_unit.cpp) —
 //   compute_tmem_write()          -> the acc_* / ovw_* drives
 //   accumulate_read_parity()      -> the lookahead walk below
 //   current_tmemrd_port_conflict(p, 2)
-//                                 -> drain_parity_valid_q / drain_parity_q
+//                                 -> drain_parity_valid_q / drain_parity_q,
+//                                    at the lookahead each consumer's own
+//                                    gate rank needs (see the parity section)
 //   commit()'s completion pop     -> head_done_q
 //
 // It holds one small in-order descriptor queue and a handful of counters; the
@@ -53,7 +56,7 @@
 // commit leads S by TENSOR_RD_LEAD, so P = S - (TENSOR_RD_LEAD - 1): a deeper
 // staging read-out publishes the descriptor earlier relative to S, and the
 // TMMA offset here (TENSOR_RD_LEAD, expressed as the LEAD_D lead-pipe depth
-// plus the two lookahead registers) grows by the same amount. That is what
+// plus the three lookahead registers) grows by the same amount. That is what
 // keeps every TMEM-facing event on the absolute cycle the array puts its data
 // there — the read-out depth is invisible downstream of this table. The move
 // rows key on desc_done_q, which rides C directly, so they do not move at all.
@@ -84,24 +87,33 @@
 // scheduled cycle: completion here is a CYCLE, never a count of writes.
 //
 // ---------------------------------------------------------------------
-// THE §4.3 PARITY STATUS, AND ITS TWO-CYCLE ALIGNMENT
+// THE §4.3 PARITY STATUS, AND ITS THREE-CYCLE ALIGNMENT
 //
 // TMEM is banked into two row-parity slices and a TMMA's accumulate RMW owns
 // one parity's read port every drain cycle, so a TMEMRD of the same parity
 // would lose the arbitration (§7.1). The collision is resolved at ISSUE
-// instead: a TMEMRD reads TMEM in its execute stage, two REGISTERED forward
-// edges after issue (issue -> operand collect -> ALU execute), so the
-// scheduler needs the parity of the accumulate read TWO cycles from now. Spec
-// §4.3 assigns publishing it to the orchestrator, because tensor_mem sees rows
-// only as they arrive and cannot honestly look ahead — this unit can, tens of
-// cycles ahead, because the walk is a pure function of P.
+// instead, and the lookahead the status must carry is set by the CONSUMER'S
+// GATE RANK — the distance from the cycle the gate is evaluated to the cycle
+// the admitted TMEMRD presents its row query. Spec §4.3 assigns publishing the
+// status to the orchestrator, because tensor_mem sees rows only as they arrive
+// and cannot honestly look ahead — this unit can, tens of cycles ahead,
+// because the walk is a pure function of P.
 //
-// The lookahead is not a predictor: it is the SAME walk, run two cycles early,
-// with the acc port drive taken off it through two registers. So during cycle
-// T, pre_valid_q / pre_row_q[0] describe precisely the beat acc_valid_q /
-// acc_row_q will carry during T+2, and publishing them IS the status. The
-// scheduler's query and this pair line up cycle for cycle with the sim's
-// current_tmemrd_port_conflict(parity, 2).
+// THREE is that distance for the scheduler this unit feeds: it evaluates the
+// gate LIVE in its SELECT rank, and a TMEMRD selected there reaches the ALU's
+// face cycle — where tm_req stands — three registered edges later (SELECT ->
+// ACT -> operand collect -> the dispatch face). The timing model's issue stage
+// has no SELECT rank of its own, so its own check reads two ahead of its own
+// execute; the two are the same predicate evaluated at each machine's own gate
+// rank, and both admit and refuse exactly the same TMEMRDs.
+//
+// The lookahead is not a predictor: it is the SAME walk, run three cycles
+// early, with the acc port drive taken off it through three registers. So
+// during cycle T, pre_valid_q / pre_row_q[0] describe precisely the beat
+// acc_valid_q / acc_row_q will carry during T+3, and publishing them IS the
+// status. The value is honest from a run's FIRST beat — it is the walk itself,
+// not an extrapolation off a running index — which is what an inverted index
+// or a combinational one-step projection could not be at a run boundary.
 //
 // The status is CLAMP-BLIND, exactly as accumulate_read_parity() is: a
 // clamp-dropped row still occupies its read slot in the map, so the parity it
@@ -150,8 +162,10 @@
 // One cursor serves both because those points are already in descriptor order
 // and never coincide: a move ahead of a TMMA is consumed by P_tmma + 2 at the
 // latest, and one behind it no earlier than P_tmma + TENSOR_TMMA_LAT, while
-// the TMMA's own walk starts at P_tmma + L. The queue is therefore an ordinary
-// FIFO with no tags and no second read port.
+// the TMMA's own walk starts at P_tmma + L - 1 (the lookahead runs three
+// cycles ahead of the port, so the arm is one cycle earlier than the beat it
+// describes is read). The queue is therefore an ordinary FIFO with no tags and
+// no second read port.
 //
 // The one exception is the r = 0 move above, which completes on its own
 // descriptor cycle — before a registered FIFO head could present it. It is
@@ -167,8 +181,8 @@
 //     descriptor per cycle, in start order, with desc_done_q pulsing during a
 //     move's completion cycle and never for a TMMA.
 //   - DESC_DEPTH must cover the descriptors between publication and
-//     consumption. A TMMA occupies an entry for TENSOR_ARRAY_LAT cycles
-//     and TMMAs are at least DIM apart, so at most ceil(L/DIM) = 3 of them
+//     consumption. A TMMA occupies an entry for TENSOR_ARRAY_LAT - 1 cycles
+//     (popped at its pre_start) and TMMAs are at least DIM apart, so at most ceil(L/DIM) = 3 of them
 //     coexist; a move occupies its entry for at most the residual lead, and
 //     only ever alongside the TMMA immediately behind it. Four is the bound at
 //     the shipped geometry and the default 8 is doubled margin.
@@ -177,7 +191,7 @@
 // FREEZE. `stall` is the COMBINATIONAL backward global writeback-stall freeze
 // (spec §4.7). Every register is enabled by tick_en = !stall, so the walk, the
 // lookahead and the queue all hold together and a frozen cycle re-evaluates
-// identically — the lookahead leads by two LOGICAL cycles, which is the only
+// identically — the lookahead leads by three LOGICAL cycles, which is the only
 // kind of cycle the scheduler it serves counts either.
 //
 // The port drives are HELD, not gated, through a freeze: acc_valid_q,
@@ -237,8 +251,9 @@ module tensor_drain #(
 
     // Drain-read parity status out (REGISTERED forward: the scheduler's §4.3
     // TMEMRD row-parity issue gate). Valid says an accumulate read is on the
-    // schedule two cycles from now; the parity is that read's row parity.
-    // Clamp-blind, mirroring the sim's accumulate_read_parity().
+    // schedule three cycles from now — the lookahead §4.3 fixes from the
+    // consuming scheduler's SELECT-rank gate; the parity is that read's row
+    // parity. Clamp-blind, mirroring the sim's accumulate_read_parity().
     output logic                                       drain_parity_valid_q,
     output logic                                       drain_parity_q,
 
@@ -260,10 +275,13 @@ module tensor_drain #(
     localparam int DESC_W = ROW_W + 2;
 
     // Lead pipe depth: a TMMA's first accumulate read is at P + 3 + L, its
-    // lookahead beat two cycles earlier at P + 1 + L, and the register that
-    // loads the walk is armed the cycle before that, at P + L. A descriptor
-    // pulses at P, so the arm is the shift register's ARRAY_LAT-th stage.
-    localparam int LEAD_D = ARRAY_LAT;
+    // lookahead beat THREE cycles earlier at P + L, and the register that
+    // loads the walk is armed the cycle before that, at P + L - 1. A
+    // descriptor pulses at P, so the arm is the shift register's
+    // (ARRAY_LAT-1)-th stage. The lookahead depth and the port chain's depth
+    // move together — see the port drive below — so the accumulate read's
+    // absolute cycle is unchanged.
+    localparam int LEAD_D = ARRAY_LAT - 1;
     // Completion arm depth: the last beat's write is presented R cycles after
     // the beat, and head_done_q is a register, so the arm leads it by one.
     localparam int DONE_D = RMW - 1;
@@ -362,8 +380,8 @@ module tensor_drain #(
     assign q_pop = pre_start || mov_pop;
 
     // ---- the lookahead walk ------------------------------------------------
-    // The walk itself, run two cycles ahead of the port drive. During cycle T
-    // these registers describe the accumulate read of cycle T+2: pre_valid_q
+    // The walk itself, run THREE cycles ahead of the port drive. During cycle
+    // T these registers describe the accumulate read of cycle T+3: pre_valid_q
     // says one is scheduled, pre_row_q is its absolute 13-bit sweep row (see
     // the header — 12 bits would alias rows 4096+ onto live rows), pre_half_q
     // its column half.
@@ -412,9 +430,20 @@ module tensor_drain #(
     assign drain_parity_q       = pre_row_q[0];
 
     // ---- accumulate port drive --------------------------------------------
-    // Two registers carry the lookahead walk to the port, which is what makes
-    // the status two cycles ahead of the read by construction rather than by
-    // an offset computed twice.
+    // THREE registers carry the lookahead walk to the port, which is what
+    // makes the status three cycles ahead of the read by construction rather
+    // than by an offset computed twice. The count is set by the consumer: the
+    // §4.3 gate is evaluated in the scheduler's SELECT rank, and a TMEMRD
+    // selected there presents its row query three cycles later (SELECT -> ACT
+    // -> operand collect -> the ALU's face cycle, which is where tm_req
+    // stands). The lead pipe is one shallower by exactly this stage's arrival,
+    // so the accumulate read's absolute cycle P + 3 + L is unchanged and so is
+    // every write, completion and port grant derived from it.
+    logic             acc_v2_q;
+    logic [ROW_W-1:0] acc_row2_q;
+    logic             acc_half2_q;
+    logic             acc_last2_q;
+
     logic             acc_v1_q;
     logic [ROW_W-1:0] acc_row1_q;
     logic             acc_half1_q;
@@ -422,22 +451,29 @@ module tensor_drain #(
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
+            acc_v2_q    <= 1'b0;
             acc_v1_q    <= 1'b0;
             acc_valid_q <= 1'b0;
         end else if (tick_en) begin
-            acc_v1_q    <= pre_valid_q;
+            acc_v2_q    <= pre_valid_q;
+            acc_v1_q    <= acc_v2_q;
             acc_valid_q <= acc_v1_q;
         end
     end
 
     // no-reset: each stage's payload is only consumed under its own valid
-    // (acc_v1_q / acc_valid_q, both reset above).
+    // (acc_v2_q / acc_v1_q / acc_valid_q, all reset above).
     always_ff @(posedge clk) begin
         if (tick_en) begin
             if (pre_valid_q) begin
-                acc_row1_q  <= pre_row_fold;
-                acc_half1_q <= pre_half_q;
-                acc_last1_q <= pre_last;
+                acc_row2_q  <= pre_row_fold;
+                acc_half2_q <= pre_half_q;
+                acc_last2_q <= pre_last;
+            end
+            if (acc_v2_q) begin
+                acc_row1_q  <= acc_row2_q;
+                acc_half1_q <= acc_half2_q;
+                acc_last1_q <= acc_last2_q;
             end
             if (acc_v1_q) begin
                 acc_row_q  <= acc_row1_q;

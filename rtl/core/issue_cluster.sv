@@ -43,14 +43,18 @@
 // boundary and the D3/D4 tags mean "not yet wired" rather than "not yet
 // built".
 //
-// NO LOGIC LIVES HERE. The only non-instantiation statements are the packed
+// ALMOST NO LOGIC LIVES HERE. The non-instantiation statements are the packed
 // client-major assembly of the arbiter's three-wide fixed-client vectors
 // (§4.7's port shape) and the deactivation-warp alias — fan-wiring, not
-// behavior. The one member beyond the seven units is a `pipe_delay`: the
-// single rank that carries the scheduler's §2.2 TMEM row sideband from the
-// issue face to the dispatch face, where `alu_unit`'s `TMEMRD` query reads it
-// (its own comment at the instantiation). Storage is the members': 64 M10K
-// (`gprf_file`'s bank replicas) and nothing else — 0 MLAB, 0 DSP.
+// behavior — plus ONE piece of state: the §6.4 launched-warp count, a
+// popcount of the launch mask latched on the launch pulse and read by
+// `alu_unit`'s CSR constant mux (its own comment below). It lives here
+// because this is where §6.2's launch face and its CSR consumer meet. The one
+// member beyond the seven units is a `pipe_delay`: the single rank that
+// carries the scheduler's §2.2 TMEM row sideband from the issue face to the
+// dispatch face, where `alu_unit`'s `TMEMRD` query reads it (its own comment
+// at the instantiation). Storage is the members': 64 M10K (`gprf_file`'s bank
+// replicas) and nothing else — 0 MLAB, 0 DSP.
 module issue_cluster #(
     parameter int unsigned NUM_WARPS = issue_pkg::NUM_WARPS,
 
@@ -561,6 +565,43 @@ module issue_cluster #(
     // The two composed execution units (§4.5/§4.6/§4.7)
     // =========================================================================
 
+    // ---- the §6.4 launched-warp count --------------------------------------
+    // `num_warps` (CSR 0xC02) is the count of warps the §6.2 launch pulse made
+    // resident, not the elaborated NUM_WARPS geometry, so it is a launch-time
+    // fact and this node is where the launch face and its ALU consumer meet.
+    // The count is popcount(lch_warps) latched on the pulse — the same edge
+    // and the same word `warp_scheduler`'s residency plane loads, so the CSR
+    // and §4.3 eligibility can never disagree about who is resident.
+    //
+    // Kernel-constant once latched: the launch pulse is legal only from
+    // machine idle (§6.2), so no in-flight CSR read can straddle a change and
+    // the value needs no alignment with any pipeline rank.
+    //
+    // The reset value is the full geometry, mirroring `active_q`'s
+    // reset-all-active convention — it is what a standalone TB or probe that
+    // never pulses launch reads.
+    localparam int                    WCNT_W     = dispatch_pkg::WARP_W + 1;
+    localparam logic [WCNT_W-1:0]     WCNT_ONE   = WCNT_W'(1);
+    localparam logic [WCNT_W-1:0]     NWARPS_RST = WCNT_W'(NUM_WARPS);
+
+    logic [WCNT_W-1:0] lch_count;
+    logic [WCNT_W-1:0] nwarps_q;
+
+    always_comb begin
+        lch_count = '0;
+        for (int unsigned w = 0; w < NUM_WARPS; w++) begin
+            if (lch_warps[w]) lch_count = lch_count + WCNT_ONE;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            nwarps_q <= NWARPS_RST;
+        end else if (lch_valid) begin
+            nwarps_q <= lch_count;
+        end
+    end
+
     // ---- the TMEM row sideband's operand-collect rank ----------------------
     // `warp_scheduler` publishes the §2.2 issue-resolved effective row BESIDE
     // its issue face, one rank ahead of the dispatch face, and states that the
@@ -599,6 +640,7 @@ module issue_cluster #(
         .jn_next_pc           (jn_next_pc),
         .jn_drain_n           (jn_drain_n),
         .tmrow_dp_q           (tmrow_dp_q),
+        .nwarps_q             (nwarps_q),
         .tm_req               (tm_req),
         .tm_req_row           (tm_req_row),
         .tm_row               (tm_row),

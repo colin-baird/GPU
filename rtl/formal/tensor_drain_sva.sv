@@ -15,9 +15,11 @@
 //     and never onto a live row — the aliasing catastrophe the header's 13-bit
 //     sweep exists to prevent, stated here as "a folded beat's row is never
 //     below TMEM_ROWS";
-//   * the spec 4.3 status leads the accumulate drive by exactly two LOGICAL
-//     cycles, and the parity it publishes is the TRUE sweep row's rather than
-//     the folded drive's — clamp-blind, as accumulate_read_parity() is;
+//   * the spec 4.3 status leads the accumulate drive by exactly PAR_LOOK
+//     LOGICAL cycles — the lookahead spec 4.3 fixes from the consuming
+//     scheduler's gate rank — and the parity it publishes is the TRUE sweep
+//     row's rather than the folded drive's, clamp-blind as
+//     accumulate_read_parity() is;
 //   * the overwrite drive is desc_done_q itself, carrying the completing move's
 //     row and payload selector, taken from the descriptor when the queue cannot
 //     hold it (the zero-residual-lead bypass);
@@ -130,17 +132,22 @@ module tensor_drain_sva #(
     assign sh_folded = sh_sweep_q[SWEEP_W-1];
 
     // ---- shadow parity lookahead -------------------------------------------
-    // Two LOGICAL cycles of the published status, so the beat it claims to
-    // describe can be compared against the beat that actually arrives.
-    logic [1:0] sh_pv_q;
-    logic [1:0] sh_pp_q;
+    // PAR_LOOK LOGICAL cycles of the published status, so the beat it claims
+    // to describe can be compared against the beat that actually arrives.
+    // PAR_LOOK is spec 4.3's published lookahead: the distance from the cycle
+    // the consuming scheduler evaluates its row-parity gate (its SELECT rank)
+    // to the cycle the admitted TMEMRD presents its row query.
+    localparam int unsigned PAR_LOOK = 3;
+
+    logic [PAR_LOOK-1:0] sh_pv_q;
+    logic [PAR_LOOK-1:0] sh_pp_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             sh_pv_q <= '0;
             sh_pp_q <= '0;
         end else if (tick) begin
-            sh_pv_q <= {sh_pv_q[0], drain_parity_valid_q};
-            sh_pp_q <= {sh_pp_q[0], drain_parity_q};
+            sh_pv_q <= {sh_pv_q[PAR_LOOK-2:0], drain_parity_valid_q};
+            sh_pp_q <= {sh_pp_q[PAR_LOOK-2:0], drain_parity_q};
         end
     end
 
@@ -303,20 +310,22 @@ module tensor_drain_sva #(
             (acc_row_q == sh_sweep_q[ROW_W-1:0]));
 
     // ---- the spec 4.3 parity status ---------------------------------------
-    // The status leads the drive by exactly two LOGICAL cycles, stated as an
-    // equality so a status with no drive behind it and a drive with no status
-    // ahead of it are the same property.
+    // The status leads the drive by exactly PAR_LOOK LOGICAL cycles, stated as
+    // an equality so a status with no drive behind it and a drive with no
+    // status ahead of it are the same property.
     p_parity_leads_drive: assert property (@(posedge clk) disable iff (!rst_n)
-        tick |-> (acc_valid_q == sh_pv_q[1]));
+        tick |-> (acc_valid_q == sh_pv_q[PAR_LOOK-1]));
     // ... and the parity it published is the TRUE sweep row's. A run's first
     // beat carries its own unfolded base, so the two arms cover every beat.
     p_parity_of_true_row: assert property (@(posedge clk) disable iff (!rst_n)
-        (tick && acc_valid_q && sh_run_q) |-> (sh_pp_q[1] == sh_sweep_q[0]));
+        (tick && acc_valid_q && sh_run_q)
+            |-> (sh_pp_q[PAR_LOOK-1] == sh_sweep_q[0]));
     p_parity_of_base_row: assert property (@(posedge clk) disable iff (!rst_n)
-        (tick && acc_valid_q && !sh_run_q) |-> (sh_pp_q[1] == acc_row_q[0]));
+        (tick && acc_valid_q && !sh_run_q)
+            |-> (sh_pp_q[PAR_LOOK-1] == acc_row_q[0]));
     // CLAMP-BLINDNESS, named: an out-of-range step still occupies its slot.
     p_parity_covers_folded: assert property (@(posedge clk) disable iff (!rst_n)
-        (tick && acc_valid_q && sh_folded) |-> sh_pv_q[1]);
+        (tick && acc_valid_q && sh_folded) |-> sh_pv_q[PAR_LOOK-1]);
 
     // ---- the overwrite drive ----------------------------------------------
     // Driven on the sequencer's completion cycle itself, not one later: the

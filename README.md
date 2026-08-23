@@ -207,9 +207,8 @@ The three flagship GPT-2 benches (`gpt2_prefill_cc_bench`,
 `--rtl`, which re-targets their whole multi-launch chain at the Verilated SM —
 one fresh harness instance per launch over the sim's own memory, so every
 host-side gather and bit-exact stage golden checks RTL execution. Requires the
-Verilator build; currently valid only at the default 8 warps (`gpu_num_warps()`
-returns the elaborated count on the RTL). Set `GPU_SIM_LAUNCH_DUMP=1` to get a
-per-launch cycle line from either mode for sim-vs-RTL comparison.
+Verilator build. Set `GPU_SIM_LAUNCH_DUMP=1` to get a per-launch cycle line from
+either mode for sim-vs-RTL comparison.
 
 ### Exit codes
 

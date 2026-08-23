@@ -37,10 +37,11 @@
 //
 //   * kAccWritePipe (= TMEM_RMW_PIPE). Nothing driven or observed here sits on
 //     the accumulate port, but the §4.3 parity status does: it describes the
-//     accumulate READ two cycles ahead, and the capture records the cycle a
-//     TMEM write is PRESENTED, which is R cycles after that read. Deriving the
-//     status cycles as `write.cycle - R - 2` is a change of observation point
-//     across a documented pipeline, not a timing claim of its own.
+//     accumulate READ kParityLookahead cycles ahead, and the capture records
+//     the cycle a TMEM write is PRESENTED, which is R cycles after that read.
+//     Deriving the status cycles as `write.cycle - R - kParityLookahead` is a
+//     change of observation point across a documented pipeline, not a timing
+//     claim of its own.
 //
 // Every other cycle below is the capture's own, verbatim: a move's TMEM row
 // write presents at C+1 and its completion fires there because tensor_mem's
@@ -109,9 +110,11 @@ constexpr unsigned DIM = gpu_sim::TENSOR_ARRAY_DIM;
 // accumulate read whose parity the §4.3 status publishes is R cycles earlier.
 constexpr uint64_t kAccWritePipe = 3;
 
-// Spec §4.3's issue-to-execute distance: the status published during T
-// describes the accumulate read of T + 2.
-constexpr uint64_t kParityLookahead = 2;
+// Spec §4.3's published lookahead: the distance from the cycle the consuming
+// scheduler evaluates its row-parity gate (its SELECT rank) to the cycle the
+// admitted TMEMRD presents its row query, so the status published during T
+// describes the accumulate read of T + 3.
+constexpr uint64_t kParityLookahead = 3;
 
 // tensor_mem's TMEMRD grant-to-data depth (spec §7.1): a request accepted at L
 // presents its row during L + 2.
@@ -427,8 +430,9 @@ int main(int argc, char** argv) {
 
     // ---- the spec 4.3 parity status, from the capture's write window --------
     //
-    // The status published during T describes the accumulate READ of T + 2, and
-    // that read is R cycles ahead of the write the capture records. Every
+    // The status published during T describes the accumulate READ of
+    // T + kParityLookahead, and that read is R cycles ahead of the write the
+    // capture records. Every
     // captured accumulate row is inside the 12-bit port (build_replay_ops
     // refuses any that are not), so the row's own low bit is the true sweep
     // parity here.

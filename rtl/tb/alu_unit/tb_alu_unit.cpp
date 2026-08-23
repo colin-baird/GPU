@@ -89,13 +89,19 @@ uint32_t op_special(bool is_join) {
 }
 uint32_t op_csr(uint32_t csr_id) { return op_special_sub(kSpCsr, csr_id); }
 
+// The §6.4 `num_warps` value the cases below drive on the launch-latched
+// port. It is deliberately NOT the elaborated geometry: the CSR reports the
+// LAUNCHED warp count, so a unit that answered with its own NUM_WARPS
+// localparam must fail here.
+constexpr uint32_t kLaunchedWarps = 3;
+
 // Hand-derived §6.4 identity-CSR reference: the word lane `lane` of warp
 // `warp` reads. Each is a constant at the ALU — no operand, no row face.
 uint32_t csr_ref(uint32_t csr_id, uint32_t warp, int lane) {
     switch (csr_id) {
         case kCsrWarpId:   return warp;
         case kCsrLaneId:   return static_cast<uint32_t>(lane);
-        case kCsrNumWarps: return dispatch_tb::kNumWarps;
+        case kCsrNumWarps: return kLaunchedWarps;
         default:           return 0;   // no fourth identity CSR exists
     }
 }
@@ -134,6 +140,7 @@ void reset(Valu_unit& dut) {
     dut.dp_valid_q = 0;
     dut.jn_valid = 0;
     dut.tmrow_dp_q = 0;
+    dut.nwarps_q = kLaunchedWarps;
     dut.wb_stall = 0;
     dut.was_stalled_q = 0;
     tick(dut);

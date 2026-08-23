@@ -94,10 +94,21 @@ struct Params {
     // cycle S. Carried separately from the drive offsets above precisely so the
     // two derivations can be cross-checked rather than sharing an arithmetic.
     unsigned tmma_lat = 55;
-    // Spec 4.3's issue-to-execute distance: a TMEMRD reads TMEM two REGISTERED
-    // forward edges after issue, so the scheduler needs the parity of the
-    // accumulate read TWO cycles from now.
-    unsigned parity_lookahead = 2;
+    // Spec 4.3's gate-rank-to-read distance for the consumer this unit feeds:
+    // the scheduler evaluates the row-parity gate LIVE in its SELECT rank, and
+    // a TMEMRD selected there presents its row query three REGISTERED forward
+    // edges later (SELECT -> ACT -> operand collect -> the ALU's face cycle),
+    // so the published status must name the parity of the accumulate read
+    // THREE cycles from now.
+    unsigned parity_lookahead = 3;
+    // Spec 4.6.1's drain table: the constant offset from a TMMA's descriptor
+    // cycle P to its FIRST accumulate read, so row i is read at
+    // P + acc_lead + i + array_lat. Carried SEPARATELY from parity_lookahead
+    // even though the unit builds both out of one register chain: the unit
+    // shortens its lead pipe by exactly the depth the lookahead adds to the
+    // port chain, so this offset is invariant under a lookahead change and a
+    // model that derived it from the lookahead would move the schedule.
+    unsigned acc_lead = 3;
     // tensor_pkg::TMEM_ROW_W -- the width of the TMEM row port.
     unsigned row_w = 12;
     // tensor_pkg::TMEM_ROWS -- the physical row count spec 7.1 clamps against.
@@ -263,8 +274,8 @@ class Model {
         }
         next.head_done = done_.count(now_ + 1) != 0;
         // Spec 4.3: during cycle T the status describes the accumulate read of
-        // cycle T + 2. The row it reports is the TRUE sweep row's parity, which
-        // is what makes the status clamp-blind.
+        // cycle T + parity_lookahead. The row it reports is the TRUE sweep
+        // row's parity, which is what makes the status clamp-blind.
         const auto parity =
             read_parity_.find(now_ + 1 + p_.parity_lookahead);
         if (parity != read_parity_.end()) {
@@ -312,14 +323,12 @@ class Model {
 
     void schedule_tmma(uint64_t p, uint32_t eff, bool hi, size_t arrival) {
         // THE DRIVE SCHEDULE. The array exits output row i at
-        // P + (1 + parity_lookahead) + i + L and the old value's read address
-        // is presented on that exit cycle, which is exactly the cycle
-        // tensor_mem's accumulate port must be driven. The constant offset is
-        // the lead pipe's own arm-to-walk cycle plus the two lookahead
-        // registers that carry the walk to the port -- and with a TMMA's
-        // P = S - (RD_LEAD - 1) it reduces to the RD_LEAD-invariant identity
-        // "row i is read at S + 1 + i + L".
-        const uint64_t drive_offset = 1 + p_.parity_lookahead;
+        // P + acc_lead + i + L and the old value's read address is presented on
+        // that exit cycle, which is exactly the cycle tensor_mem's accumulate
+        // port must be driven -- and with a TMMA's P = S - (RD_LEAD - 1) it
+        // reduces to the RD_LEAD-invariant identity "row i is read at
+        // S + 1 + i + L".
+        const uint64_t drive_offset = p_.acc_lead;
         for (unsigned i = 0; i < p_.dim; ++i) {
             const uint64_t cycle = p + drive_offset + i + p_.array_lat;
             AccEvent event;

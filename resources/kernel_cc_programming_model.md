@@ -114,7 +114,7 @@ resident-warp count.
 |--------|-----------|---------|
 | `gpu_lane_id()` | `threadIdx.x` | lane index in warp, 0..31 |
 | `gpu_warp_id()` | `blockIdx.x` | warp index in SM |
-| `gpu_num_warps()` | `gridDim.x` | resident warp count |
+| `gpu_num_warps()` | `gridDim.x` | resident warp count — the count this **launch** made resident (spec §6.4), not the SM's elaborated maximum, so `--num-warps=2` reads 2 |
 | — | `blockDim.x` | 32 (constant) |
 | `gpu_global_thread_id()` | — | `warp_id*32 + lane_id` |
 

@@ -346,9 +346,11 @@ class Tb {
 
 // The accumulate drive spec section 4.6.1's schedule puts a tile's output rows
 // on: output row i of a tile whose descriptor rides P is driven at
-// P + 1 + parity_lookahead + i + TENSOR_ARRAY_LAT carrying the TRUE sweep row
-// effective_row + i -- the lead pipe's arm-to-walk cycle plus the two lookahead
-// registers that carry the walk to the port.
+// P + acc_lead + i + TENSOR_ARRAY_LAT carrying the TRUE sweep row
+// effective_row + i. acc_lead is the lead pipe's arm-to-walk cycle plus the
+// lookahead registers that carry the walk to the port, and it is a constant of
+// the drain schedule -- the unit trades depth between those two chains when the
+// published lookahead moves, so this offset does not move with it.
 struct AccExpect {
     struct Beat {
         uint32_t sweep = 0;
@@ -359,8 +361,7 @@ struct AccExpect {
 
     void add_tile(const Params& p, uint64_t desc, uint32_t row, bool hi) {
         for (unsigned i = 0; i < p.dim; i++) {
-            const uint64_t cycle =
-                desc + 1 + p.parity_lookahead + i + p.array_lat;
+            const uint64_t cycle = desc + p.acc_lead + i + p.array_lat;
             if (beats.count(cycle) != 0) {
                 FAIL("two accumulate runs want cycle "
                      << cycle << " -- consecutive runs abut, they never overlap");
@@ -426,7 +427,8 @@ void check_dones(const Tb<Dut>& tb, const std::set<uint64_t>& cycles) {
 }
 
 // The spec section 4.3 status, stated as its own cycle map: the parity the
-// accumulate read of cycle T + 2 will carry, taken from the TRUE sweep row.
+// accumulate read of cycle T + parity_lookahead will carry, taken from the
+// TRUE sweep row.
 template <class Dut>
 void check_parity(const Tb<Dut>& tb, const AccExpect& expect) {
     const Params& p = tb.params();
@@ -442,12 +444,13 @@ void check_parity(const Tb<Dut>& tb, const AccExpect& expect) {
     }
 }
 
-// The two-ahead alignment as a property of the RUN rather than of a stated map:
-// the status at T must describe the accumulate drive observed at T + 2, and a
-// frozen cycle must shift both sides together (the trace holds logical cycles
-// only, which is the only kind of cycle the scheduler it serves counts).
+// The published-lookahead alignment as a property of the RUN rather than of a
+// stated map: the status at T must describe the accumulate drive observed at
+// T + parity_lookahead, and a frozen cycle must shift both sides together (the
+// trace holds logical cycles only, which is the only kind of cycle the
+// scheduler it serves counts).
 template <class Dut>
-void check_parity_two_ahead(const Tb<Dut>& tb) {
+void check_parity_lookahead(const Tb<Dut>& tb) {
     const Params& p = tb.params();
     const std::vector<Obs>& trace = tb.trace();
     for (size_t i = 0; i < trace.size(); i++) {
@@ -552,7 +555,7 @@ void scenario_tmma_walk(const Params& p) {
     }
     check_acc(tb, expect);
     check_parity(tb, expect);
-    check_parity_two_ahead(tb);
+    check_parity_lookahead(tb);
     check_ovw(tb, OvwExpect{});
     // The uniform completion rule: the last accumulate write is presented
     // TMEM_RMW_PIPE cycles after its beat, and the op retires there.
@@ -591,7 +594,7 @@ void scenario_back_to_back(const Params& p) {
 
     check_acc(tb, expect);
     check_parity(tb, expect);
-    check_parity_two_ahead(tb);
+    check_parity_lookahead(tb);
     check_dones(tb, dones);
     REQUIRE(tb.coverage().abutting_runs >= 2);
     REQUIRE(tb.coverage().tmma_runs == 3);
@@ -625,7 +628,7 @@ void scenario_row_sweep_clamp(const Params& p) {
         expect.add_tile(p, op.desc, op.row, op.hi);
         check_acc(tb, expect);
         check_parity(tb, expect);
-        check_parity_two_ahead(tb);
+        check_parity_lookahead(tb);
         // A fully clamped tail still completes on its scheduled cycle:
         // completion here is a CYCLE, never a count of writes that landed.
         check_dones(tb, {op.start + p.tmma_lat});
@@ -849,13 +852,12 @@ void scenario_parity_seam(const Params& p) {
     }
     check_acc(tb, expect);
     check_parity(tb, expect);
-    check_parity_two_ahead(tb);
+    check_parity_lookahead(tb);
 
     // The seam, named: the status cycle of the first tile's last read and of
     // the second tile's first read are adjacent and carry the same parity.
-    const uint64_t seam =
-        schedule.ops()[0].desc + 1 + p.parity_lookahead + (p.dim - 1) +
-        p.array_lat - p.parity_lookahead;
+    const uint64_t seam = schedule.ops()[0].desc + p.acc_lead + (p.dim - 1) +
+                          p.array_lat - p.parity_lookahead;
     const std::vector<Obs>& trace = tb.trace();
     REQUIRE(trace.at(seam).parity_valid);
     REQUIRE(trace.at(seam + 1).parity_valid);
@@ -891,7 +893,7 @@ void scenario_parity_clamp_blind(const Params& p) {
     AccExpect expect;
     expect.add_tile(p, schedule.ops()[0].desc, schedule.ops()[0].row, false);
     check_parity(tb, expect);
-    check_parity_two_ahead(tb);
+    check_parity_lookahead(tb);
 
     unsigned folded_status = 0;
     for (const Obs& obs : tb.trace()) {
@@ -945,7 +947,7 @@ void scenario_freeze_walk(const Params& p) {
         check_ovw(tb, ovw);
         check_dones(tb, dones);
         check_parity(tb, expect);
-        check_parity_two_ahead(tb);
+        check_parity_lookahead(tb);
         REQUIRE(tb.coverage().frozen == 3);
         tb.self_check();
     }
@@ -995,7 +997,7 @@ void scenario_freeze_twin(const Params& p, uint32_t seed, unsigned ops) {
         REQUIRE(a.parity_valid == b.parity_valid);
         if (a.parity_valid) REQUIRE(a.parity == b.parity);
     }
-    check_parity_two_ahead(frozen);
+    check_parity_lookahead(frozen);
     REQUIRE(frozen.coverage().frozen > 0);
     frozen.self_check();
 }
@@ -1019,7 +1021,7 @@ void scenario_soak(const Params& p, uint32_t seed, unsigned ops,
     while (tb.cycles() < cycles) {
         tb.cycle(rng.below(100) < freeze_pct);
     }
-    check_parity_two_ahead(tb);
+    check_parity_lookahead(tb);
     tb.self_check();
 
     // The whole-run cycle sets, rebuilt from the schedule: the soak is a

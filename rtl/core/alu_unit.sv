@@ -138,9 +138,12 @@
 //
 // IDENTITY CSR READS (§6.4, encoded as the §4.5 special class's CSR sub-op).
 // Every one of the three values is a CONSTANT VECTOR: lane i's lane_id is
-// the literal i, num_warps is the NUM_WARPS geometry localparam broadcast to
-// every lane, and warp_id is the dispatched bundle's own warp tag broadcast
-// to every lane. The read therefore costs no operand, no GPRF port and no
+// the literal i, num_warps is the launch-latched resident-warp count on the
+// `nwarps_q` port broadcast to every lane, and warp_id is the dispatched
+// bundle's own warp tag broadcast to every lane. `num_warps` is the LAUNCHED
+// count, not the elaborated geometry (§6.4) — a two-warp launch reads 2 — and
+// it is constant for the kernel, so the port is read where the vector is
+// built rather than pipelined. The read costs no operand, no GPRF port and no
 // result candidate — only the narrow control (the class bit and the 2-bit
 // id) rides the e0→e2 ranks, and the 1,024-bit vector is built where it is
 // consumed, in the EX3 result-buffer mux. Pipelining the vector instead
@@ -200,6 +203,13 @@ module alu_unit (
     output logic                                   tm_req,
     output logic [11:0]                            tm_req_row,
     input  logic [dispatch_pkg::OPERAND_W-1:0]     tm_row,
+
+    // §6.4 `num_warps` identity value in (REGISTERED forward, launch-latched
+    // by the composition): the count of warps the §6.2 launch pulse made
+    // resident, NOT the elaborated NUM_WARPS geometry. Constant for the whole
+    // kernel, so it needs no alignment with any pipeline rank — it is read
+    // combinationally where the CSR vector is built.
+    input  logic [dispatch_pkg::WARP_W:0]          nwarps_q,
 
     // Redirect out (COMBINATIONAL backward, §4.2/ledger D2: asserted
     // during EX3; fetch/decode read it the same cycle — PROVISIONAL
@@ -888,14 +898,15 @@ module alu_unit (
 
     // ---- the §6.4 identity-CSR read value -----------------------------------
     // A CONSTANT VECTOR per id (header): lane i's lane_id is the literal i,
-    // num_warps is the geometry localparam, warp_id is this bundle's own
-    // registered warp tag. Built HERE, at the point of use, off two narrow
-    // registered controls — nothing wide was pipelined to reach it. Every
+    // num_warps is the launch-latched resident count, warp_id is this
+    // bundle's own registered warp tag. Built HERE, at the point of use, off
+    // narrow registered controls — nothing wide was pipelined to reach it,
+    // and the kernel-constant warp count needs no rank of its own. Every
     // bit above an id's own width is a hard zero, and the default fill IS
     // that zero-extension, so what the fitter sees per lane is a handful of
     // selected bits rather than a 32-bit mux.
-    localparam int          LANE_IDX_W    = 5;    // $clog2(LANES)
-    localparam logic [31:0] NUM_WARPS_VAL = dispatch_pkg::NUM_WARPS;
+    localparam int LANE_IDX_W = 5;           // $clog2(LANES)
+    localparam int NWARPS_W   = WARP_W + 1;  // 1..NUM_WARPS needs one extra bit
 
     logic [OPERAND_W-1:0] csr_v;
 
@@ -910,7 +921,7 @@ module alu_unit (
                 dispatch_pkg::ALU_CSR_LANE_ID:
                     csr_v[i*WORD_W +: LANE_IDX_W] = i[LANE_IDX_W-1:0];
                 dispatch_pkg::ALU_CSR_NUM_WARPS:
-                    csr_v[i*WORD_W +: WORD_W]     = NUM_WARPS_VAL;
+                    csr_v[i*WORD_W +: NWARPS_W]   = nwarps_q;
                 default:
                     csr_v[i*WORD_W +: WARP_W]     = e2_warp_q;
             endcase

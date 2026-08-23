@@ -108,8 +108,8 @@
 // stays exact through the registered-class guards.
 //
 // `par_conflict` is the ONE producer term that moves in BOTH directions — the
-// orchestrator's published two-ahead drain parity can claim a slice this stage
-// already judged free — so registering it early would be a correctness bug,
+// orchestrator's published drain parity can claim a slice this stage already
+// judged free — so registering it early would be a correctness bug,
 // not a latency one. It is therefore evaluated LIVE in the SELECT rank, on a
 // parity bit the ELIG rank precomputed. `active_q`, the barrier arrival plane
 // and `shadow_q` are live in the SELECT rank too: each is one bit per warp,
@@ -322,7 +322,13 @@
 //
 //   inactive -> barrier-parked -> head-empty -> branch shadow -> scoreboard
 //   RAW/WAW -> TWAIT hold -> CPWAIT hold -> the per-unit structural gate ->
-//   TMEMRD row-parity
+//   TMEMRD row-parity -> the §5.7 shared-store RAW gate
+//
+// The last of those is RTL-ONLY and has no position in the sim's order because
+// the sim has no such gate: its functional model applies stores at issue, so
+// §5.7's RAW grant is free there and must be built here. It sits last, past
+// every gate the two machines share, so no shared refusal changes its reported
+// outcome. See `tsmem_ok_a_d` for the gate and its soundness argument.
 //
 // and the first eligible warp in round-robin order wins. All eight warps'
 // conjunctions are evaluated in PARALLEL here where the sim walks them in a
@@ -578,21 +584,36 @@ module warp_scheduler #(
 
     // `smem_unit`: the scratchpad FIFO's occupancy, its free-running
     // COMPLETION total (row 30a — a consumed SHLD writeback, an x0 drop, a
-    // finished SHST) and the §5.7 store-drain quiescence the barrier release
-    // ANDs against.
+    // finished SHST) and the §5.7 store-drain quiescence, which has TWO
+    // consumers here: the §4.9 barrier release ANDs against it, and §5.7's RAW
+    // gate holds a TMMA/TMEMLD out of issue until it stands. It is
+    // `smem_unit`'s committed-state answer for the current cycle — a zero-logic
+    // function of that unit's own registers, with no combinational path from
+    // its inputs — so both consumers read it LIVE.
     input  logic [$clog2(SMEM_FIFO_DEPTH+1)-1:0]   sm_fifo_size_q,
     input  logic [$clog2(SMEM_FIFO_DEPTH+1):0]     sm_completions_q,
     input  logic                                   sm_store_path_quiescent_q,
 
     // ---- TMEM row-parity verdict in (REGISTERED forward) ------------------
-    // The tensor orchestrator's published two-cycles-ahead drain-read parity
-    // (§4.3's TMEMRD gate, §7.1): bit 0 = the EVEN row slice is claimed at
-    // the candidate's execute cycle, bit 1 = the ODD slice. The scheduler
-    // indexes it with the candidate's own resolved row parity — the sim's
-    // `current_tmemrd_port_conflict(row & 1, 2)` reduced to the predicate
-    // itself. THE ONE PRODUCER TERM READ LIVE IN THE SELECT RANK: it is the
-    // only inbound gate that can go free -> blocked without this stage acting,
-    // so registering it a rank early would be a correctness bug rather than a
+    // The tensor orchestrator's published drain-read parity (§4.3's TMEMRD
+    // gate, §7.1): bit 0 = the EVEN row slice is claimed at the candidate's
+    // execute cycle, bit 1 = the ODD slice. The scheduler indexes it with the
+    // candidate's own resolved row parity — the sim's
+    // `current_tmemrd_port_conflict(row & 1, ...)` reduced to the predicate
+    // itself.
+    //
+    // INPUT CONTRACT — THE LOOKAHEAD IS THREE. This pair is read LIVE in the
+    // SELECT rank, and a TMEMRD selected there presents its row query three
+    // registered edges later (SELECT -> ACT -> operand collect -> the ALU's
+    // dispatch face, where `tm_req` stands), so what stands here during cycle
+    // T must describe the accumulate read of cycle T+3. `tensor_drain`
+    // publishes exactly that lookahead; a two-ahead publication read here
+    // answers for the wrong cycle and, with the parity alternating every drain
+    // cycle, INVERTS the verdict on every conflicting cycle.
+    //
+    // THE ONE PRODUCER TERM READ LIVE IN THE SELECT RANK: it is the only
+    // inbound gate that can go free -> blocked without this stage acting, so
+    // registering it a rank early would be a correctness bug rather than a
     // latency one (module header). Producer: `tensor_drain`'s published
     // `drain_parity_valid_q`/`drain_parity_q` pair (via `tensor_core_cluster`),
     // folded to the two slice bits by the composition — bit 0 = valid && even,
@@ -1345,6 +1366,62 @@ module warp_scheduler #(
     assign smem_path_ok_a_d = smem_path_empty_a || pred_ok_a;
 
     // =========================================================================
+    // The §5.7 shared-store RAW predicate (§4.3, §5.7) — ELIG rank
+    // =========================================================================
+    //
+    // §5.7 GRANTS that a warp's staging `SHST`s are visible to its own later
+    // `TMMA`/`TMEMLD` operand fetch, and names the synthesized scheduler as the
+    // place that guarantees it. This is that guarantee: a candidate of the
+    // scratchpad-reading tensor class is ineligible until the shared-memory
+    // store path is EMPTY and nothing this stage issued to that path is still
+    // in transit toward it.
+    //
+    // TWO TERMS, AND NEITHER ALONE IS SOUND.
+    //   `sm_store_path_quiescent_q` is `smem_unit`'s committed-state answer for
+    //   THIS cycle (a zero-logic function of its own registers — no
+    //   combinational path from its inputs, so reading it live is not a wire
+    //   race). It covers the tail nothing else can see: an op the unit has
+    //   already counted complete whose bank write is still walking `wr_pipe_q`.
+    //   What it CANNOT see is an op that has issued but not yet reached it —
+    //   an `SHST` needs the dispatch face, the AGU walk and the FIFO push
+    //   before it is anywhere in this pin's view, and during that window the
+    //   pin reads QUIESCENT while the store is still on its way. That window is
+    //   the whole hazard, and a gate on the pin alone would be
+    //   stale-PERMISSIVE across it.
+    //
+    //   `ift_q[PC_SMEM]` closes exactly that window. It is this stage's own
+    //   running count of shared ops issued and not yet completed at
+    //   `smem_unit`, so it rises at the ACT edge — before the op has moved
+    //   anywhere — and falls only on a change in the unit's completion total.
+    //   Nothing can enter the store path that this stage did not put there, so
+    //   "the count is zero" is exactly "nothing is on its way".
+    //
+    // WHY THE PAIR IS COMPLETE OVER THE PREDECESSOR SET. A candidate evaluated
+    // at ELIG cycle E acts at E+2. `ift_q` read at E covers every shared op
+    // whose ACT was at or before E-1; `!a_inc[PC_SMEM]` covers record A, whose
+    // ACT is E; and the SELECT-rank correction below covers record B, whose ACT
+    // is E+1 — and one warp CAN issue on consecutive cycles, so B may be this
+    // warp's own last staging store. Together they span every op that acts
+    // strictly before the candidate, which is every program-order predecessor
+    // the candidate has.
+    //
+    // WHY THE ONE CYCLE OF STALENESS IS CONSERVATIVE. The quiescence pin is
+    // read HERE, at E, for a verdict consumed at E+1. Read late it can only be
+    // wrong in one direction: a path that is quiescent at E and non-quiescent
+    // at E+1 requires a store to have entered it between the two, and that
+    // store's op must have acted at or before E — which the `ift_q`/`a_inc`
+    // terms have already refused. The other direction (non-quiescent at E,
+    // quiescent at E+1) costs the candidate one issue slot and nothing else.
+    //
+    // The predicate is SM-GLOBAL and therefore stricter than §5.7 demands: it
+    // waits on every warp's shared traffic, not just the candidate's own. That
+    // is conservative in the safe direction, and it is the same wire the §4.9
+    // barrier release already reads, so the obligation costs no new producer
+    // face.
+    logic tsmem_ok_a_d;
+    assign tsmem_ok_a_d = smem_path_empty_a && sm_store_path_quiescent_q;
+
+    // =========================================================================
     // Per-warp, per-entry eligibility — THE ELIG RANK
     // =========================================================================
 
@@ -1360,6 +1437,7 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_occ_d;      // occupancy-refused
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_sld_d;      // reservable-shape SHLD
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_tmemrd_d;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_tsmem_d;    // TMMA/TMEMLD (§5.7 gate)
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_par_d;      // its resolved row parity
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_dispatch_d;
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_set_arm_d;
@@ -1481,6 +1559,14 @@ module warp_scheduler #(
             assign ev_fault_d[gw][gk]      = e.is_ebreak || e.is_invalid;
             assign ev_fault_inv_d[gw][gk]  = e.is_invalid;
             assign ev_tmemrd_d[gw][gk]     = e.is_tmemrd;
+            // §5.7's RAW gate class: the two tensor ops that STREAM THEIR
+            // OPERANDS OUT OF THE SCRATCHPAD. `is_tensor_writer` is the
+            // three-op FIFO class, and TMEMZ is the member that reads no
+            // shared memory at all (it writes a zero row), so it is excluded
+            // here — gating it would cost issue slots for no ordering.
+            // TMEMRD is not in the class either: it reads TMEM, never SMEM.
+            assign ev_tsmem_d[gw][gk]      = e.is_tensor_writer
+                                  && (e.op[1:0] != dispatch_pkg::TN_OP_TMEMZ);
 
             // Act-rank arming / accounting classes.
             logic is_ldst;
@@ -1757,6 +1843,7 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_occ_q;
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_sld_q;
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_tmemrd_q;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_tsmem_q;
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_par_q;
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_dispatch_q;
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_set_arm_q;
@@ -1772,6 +1859,7 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0]             sw_cpwait_q;
     logic [NUM_WARPS-1:0]             sw_lsu_q;
     logic                             smem_ok_a_q;
+    logic                             tsmem_ok_a_q;
     logic                             bm_shld_q;
 
     // The verdict pair is cleared by the flush (an un-cleared verdict would
@@ -1788,6 +1876,7 @@ module warp_scheduler #(
             sw_lsu_q      <= '0;
             ev_occ_q      <= {(NUM_WARPS*FACE_D){1'b1}};
             smem_ok_a_q   <= 1'b0;
+            tsmem_ok_a_q  <= 1'b0;
             bm_shld_q     <= 1'b0;
         end else if (run) begin
             ev_blk_q      <= ev_blk_d;
@@ -1798,6 +1887,7 @@ module warp_scheduler #(
             sw_lsu_q      <= sw_lsu_d;
             ev_occ_q      <= ev_occ_d;
             smem_ok_a_q   <= smem_path_ok_a_d;
+            tsmem_ok_a_q  <= tsmem_ok_a_d;
             bm_shld_q     <= bm_shld;
         end
     end
@@ -1812,6 +1902,7 @@ module warp_scheduler #(
             ev_path_q       <= ev_path_d;
             ev_sld_q        <= ev_sld_d;
             ev_tmemrd_q     <= ev_tmemrd_d;
+            ev_tsmem_q      <= ev_tsmem_d;
             ev_par_q        <= ev_par_d;
             ev_dispatch_q   <= ev_dispatch_d;
             ev_set_arm_q    <= ev_set_arm_d;
@@ -1851,6 +1942,13 @@ module warp_scheduler #(
     // prediction, so the predicate is simply forced false.
     logic smem_path_ok;
     assign smem_path_ok = (act && rec_inc[PC_SMEM]) ? 1'b0 : smem_ok_a_q;
+
+    // The §5.7 RAW predicate's record-B correction, the same shape and for the
+    // same reason: a shared op B issues invalidates the ELIG-rank verdict
+    // outright, because it acts one cycle before the candidate does and its
+    // store is nowhere the quiescence pin can see yet.
+    logic tsmem_ok;
+    assign tsmem_ok = (act && rec_inc[PC_SMEM]) ? 1'b0 : tsmem_ok_a_q;
 
     // The SHLD slot, including B's claim on it.
     logic bm_shld_any;
@@ -1941,6 +2039,7 @@ module warp_scheduler #(
         logic [PC_N-1:0]  v_path;
         logic v_sld;
         logic v_tmemrd;
+        logic v_tsmem;
         logic v_par;
         assign v_blk   = k ? ev_blk_q[gw][1]     : ev_blk_q[gw][0];
         assign v_valid = k ? ev_valid_q[gw][1]   : ev_valid_q[gw][0];
@@ -1950,6 +2049,7 @@ module warp_scheduler #(
         assign v_path  = k ? ev_path_q[gw][1]    : ev_path_q[gw][0];
         assign v_sld   = k ? ev_sld_q[gw][1]     : ev_sld_q[gw][0];
         assign v_tmemrd = k ? ev_tmemrd_q[gw][1] : ev_tmemrd_q[gw][0];
+        assign v_tsmem = k ? ev_tsmem_q[gw][1]   : ev_tsmem_q[gw][0];
         assign v_par   = k ? ev_par_q[gw][1]     : ev_par_q[gw][0];
 
         assign lv_rd[gw]         = k ? ev_rd_q[gw][1]         : ev_rd_q[gw][0];
@@ -2012,6 +2112,13 @@ module warp_scheduler #(
         logic c_par;
         assign c_par = v_tmemrd && par_conflict[v_par];
 
+        // §5.7's RAW gate (§4.3): a TMMA/TMEMLD stays out of issue until every
+        // shared store this stage has issued has reached the scratchpad banks,
+        // which is what makes a warp's staging SHSTs visible to its own operand
+        // fetch. Soundness argument at `tsmem_ok_a_d`.
+        logic c_tsq;
+        assign c_tsq = v_tsmem && !tsmem_ok;
+
         // ---- the conjunction, in the sim's gate order ----------------------
         // The live terms sit at the positions their gates occupy; the
         // registered verdict carries the rest in the same priority, and the
@@ -2049,6 +2156,8 @@ module warp_scheduler #(
                 outc_w = v_outc;
             end else if (c_par) begin
                 outc_w = issue_pkg::ISO_TMEM_PORT_PARITY;
+            end else if (c_tsq) begin
+                outc_w = issue_pkg::ISO_SMEM_STORE_DRAIN;
             end else begin
                 outc_w = issue_pkg::ISO_READY_NOT_SELECTED;
                 elig_w = 1'b1;
