@@ -144,7 +144,9 @@ module issue_cluster #(
     // The three outstanding-counter families' decrement edges, each
     // pin-for-pin its producer's: `tensor_cmd_fe`'s COMBINATIONAL-backward
     // completion (row 22), `copy_engine`'s REGISTERED pulse (row 26), and the
-    // LSU's two — the gather file's COMBINATIONAL release (row 28) and the
+    // LSU's three — the gather file's COMBINATIONAL writeback release (row 28),
+    // its REGISTERED §5.2.1 `x0` drop (a live-lane load to `x0` is released
+    // without ever presenting, so the release edge cannot see it), and the
     // coalescer's REGISTERED entry-retire (row 29).
     input  logic                                   tcomp_valid,
     input  logic [issue_pkg::WARP_W-1:0]           tcomp_warp,
@@ -152,6 +154,8 @@ module issue_cluster #(
     input  logic [issue_pkg::WARP_W-1:0]           ccomp_warp_q,
     input  logic                                   gdec_valid,
     input  logic [issue_pkg::WARP_W-1:0]           gdec_warp,
+    input  logic                                   gxd_valid_q,
+    input  logic [issue_pkg::WARP_W-1:0]           gxd_warp_q,
     input  logic                                   eret_valid_q,
     input  logic [issue_pkg::WARP_W-1:0]           eret_warp_q,
 
@@ -442,6 +446,8 @@ module issue_cluster #(
         .linc_warp            (linc_warp),
         .gdec_valid           (gdec_valid),
         .gdec_warp            (gdec_warp),
+        .gxd_valid_q          (gxd_valid_q),
+        .gxd_warp_q           (gxd_warp_q),
         .eret_valid_q         (eret_valid_q),
         .eret_warp_q          (eret_warp_q),
         .pending_q            (pending_q),

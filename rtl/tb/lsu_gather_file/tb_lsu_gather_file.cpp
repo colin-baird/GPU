@@ -54,6 +54,14 @@
 //     an x0 buffer between two real ones changes which real load retires
 //     first if the pointer moves, so the scenario reads the fairness order,
 //     not merely the absence of a request.
+//   - THE x0 DROP PUBLISHES ITS COMPLETION (§4.3/§8). The drop is one of the
+//     two events that end a live-lane load's entry, and it is the one with no
+//     writeback to be seen at: `gxd_valid_q` / `gxd_warp_q` is therefore the
+//     only thing standing between an `x0` load and a permanently leaked
+//     LSU-outstanding count. It is pinned as a one-cycle pulse COINCIDENT with
+//     the release, on the drop's own cycle, naming the dropped row's warp —
+//     and, just as sharply, as SILENT for every load that retires through the
+//     writeback face instead, since a spurious pulse double-decrements.
 //
 // PRODUCER OBLIGATIONS. §5.2.1's faces are unguarded, so this TB owns them:
 // it never claims a busy warp, never fills a complete buffer or a lane twice,
@@ -241,6 +249,32 @@ struct Ref {
     }
     bool candidate(uint32_t r) const { return complete(r) && dest[r] != 0u; }
     bool dropping(uint32_t r) const { return complete(r) && dest[r] == 0u; }
+
+    // §5.2.1's x0-drop completion, as §4.3's counter sees it: the pulse stands
+    // on exactly the cycles a row is dropping — the same cycles the buffer is
+    // released — and names that row's warp. One control pulse exists per cycle
+    // machine-wide (the single extraction port), so at most one row can be
+    // dropping at a time; a second one would mean the stimulus violated the
+    // fill face's contract, and the checker below fails on it rather than
+    // picking a winner.
+    uint32_t dropping_rows() const {
+        uint32_t n = 0;
+        for (uint32_t r = 0; r < kRows; r++) {
+            if (dropping(r)) {
+                n++;
+            }
+        }
+        return n;
+    }
+    bool gxd_valid() const { return dropping_rows() != 0u; }
+    uint32_t gxd_warp() const {
+        for (uint32_t r = 0; r < kRows; r++) {
+            if (dropping(r)) {
+                return r / kEntries;
+            }
+        }
+        return 0u;
+    }
 
     bool any_candidate() const {
         for (uint32_t r = 0; r < kRows; r++) {
@@ -481,6 +515,18 @@ public:
         dut.eval();
     }
 
+    // Settles an IDLE cycle in a hand-stepped scenario. The drive is the whole
+    // point: `drive()` is what returns the pins to idle, so a scenario that
+    // presented without it would leave the PREVIOUS step's stimulus standing —
+    // most damagingly a fill pulse, which is then a second fill into a buffer
+    // that is complete or already released, exactly what this face's input
+    // contract forbids. The reference is advanced by `take_edge(Stim{})` in
+    // these scenarios, so the two would be looking at different cycles.
+    void present_idle() {
+        drive(Stim{});
+        present();
+    }
+
     void take_edge(const Stim& s) {
         const bool rst_n = dut.rst_n != 0;
         dut.clk = 1;
@@ -503,6 +549,27 @@ public:
                  label << " @cycle " << cycle << ": gb_busy_q was "
                        << hex(dut.gb_busy_q) << ", want "
                        << hex(ref.busy_bits()));
+        // The §5.2.1 x0-drop pulse (§4.3/§8's third LSU decrement edge). Every
+        // cycle of every scenario: a load whose entry ends at the drop is
+        // invisible on `wbr_*_q`, so this face is the ONLY thing that keeps
+        // the warp's outstanding counter from leaking, and an extra pulse
+        // double-decrements it. Both directions are errors.
+        GB_CHECK(ref.dropping_rows() <= 1u,
+                 label << " @cycle " << cycle << ": " << ref.dropping_rows()
+                       << " rows are dropping at once — the stimulus completed "
+                          "two buffers on one cycle, which the single "
+                          "extraction port makes impossible");
+        GB_CHECK((dut.gxd_valid_q != 0) == ref.gxd_valid(),
+                 label << " @cycle " << cycle << ": gxd_valid_q was "
+                       << static_cast<unsigned>(dut.gxd_valid_q) << ", want "
+                       << ref.gxd_valid());
+        if (ref.gxd_valid()) {
+            GB_CHECK(dut.gxd_warp_q == ref.gxd_warp(),
+                     label << " @cycle " << cycle << ": gxd_warp_q was "
+                           << static_cast<unsigned>(dut.gxd_warp_q)
+                           << ", want " << ref.gxd_warp()
+                           << " — the decrement would land on the wrong warp");
+        }
         GB_CHECK((dut.wbr_valid_q != 0) == ref.wbr_valid,
                  label << " @cycle " << cycle << ": wbr_valid_q was "
                        << static_cast<unsigned>(dut.wbr_valid_q) << ", want "
@@ -811,7 +878,7 @@ TEST_CASE("lsu_gather_file: a fully-coalesced load retires three cycles after "
     // occupies, and must be up exactly three cycles after completion.
     u.fill(2u, kFullMask, d, "coalesced fill");
 
-    u.present();
+    u.present_idle();
     GB_CHECK(u.dut.wbr_valid_q == 0,
              "wbr_valid_q rose on the completion cycle — the winner has only "
              "just been picked and the value RAM's read cannot have happened "
@@ -819,21 +886,21 @@ TEST_CASE("lsu_gather_file: a fully-coalesced load retires three cycles after "
     u.check("completion cycle (the pick)");
     u.take_edge(Stim{});
 
-    u.present();
+    u.present_idle();
     GB_CHECK(u.dut.wbr_valid_q == 0,
              "wbr_valid_q rose at completion + 1 — the read is only being "
              "issued from the registered winner here");
     u.check("completion + 1 (the read issue)");
     u.take_edge(Stim{});
 
-    u.present();
+    u.present_idle();
     GB_CHECK(u.dut.wbr_valid_q == 0,
              "wbr_valid_q rose at completion + 2 — the read is still in flight "
              "at OUTPUT_REG=1");
     u.check("completion + 2");
     u.take_edge(Stim{});
 
-    u.present();
+    u.present_idle();
     GB_CHECK(u.dut.wbr_valid_q != 0,
              "wbr_valid_q did not rise at completion + 3: the documented "
              "gather-completion divergence from the timing model is +3 — the "
@@ -1111,7 +1178,7 @@ TEST_CASE("lsu_gather_file: an x0 load is dropped and does not perturb the "
 
     u.accept("x0 order: accept w0 on the cycle w4 drops");
 
-    u.present();
+    u.present_idle();
     GB_CHECK((u.dut.gb_busy_q & row_bit(4u, 0u)) == 0u,
              "the x0 buffer did not release on the cycle it completed");
     u.check("x0 order: after the coincident accept and drop");
@@ -1157,7 +1224,7 @@ TEST_CASE("lsu_gather_file: an x0 load releases the cycle it completes and "
         // The fill lands on this cycle's edge: the buffer is complete from the
         // next cycle and released at the end of it.
         u.fill(w, kFullMask, make_row(w, 80u + w), "x0 run fill");
-        u.present();
+        u.present_idle();
         GB_CHECK((u.dut.gb_busy_q & row_bit(w, 0u)) != 0u,
                  "warp " << w << " released on its COMPLETION cycle rather "
                                  "than at the end of it");
@@ -1165,7 +1232,7 @@ TEST_CASE("lsu_gather_file: an x0 load releases the cycle it completes and "
                  "an x0 load presented a writeback request");
         u.check("x0 run: completion cycle");
         u.take_edge(Stim{});
-        u.present();
+        u.present_idle();
         GB_CHECK((u.dut.gb_busy_q & row_bit(w, 0u)) == 0u,
                  "warp " << w << "'s x0 buffer was still busy one cycle after "
                                  "completion — the drop is not immediate");
@@ -1191,6 +1258,157 @@ TEST_CASE("lsu_gather_file: an x0 load releases the cycle it completes and "
 }
 
 // ---------------------------------------------------------------------------
+// THE DROP'S COMPLETION PULSE (§5.2.1's drop as §4.3/§8's counter sees it).
+//
+// A global load whose `rd` is `x0` and which has at least one live lane
+// occupies a gather entry for its whole life and then leaves it WITHOUT EVER
+// PRESENTING. §4.3's per-warp LSU-outstanding counter is incremented at that
+// load's issue like any other, so something has to tell the scoreboard the
+// entry ended — and the writeback face, the only other observable this unit
+// has, is silent for exactly this load. `gxd_*_q` is that something, and the
+// three things this scenario pins are the three ways it can be wrong:
+//
+//   1. IT MUST FIRE, once per drop, ON THE DROP'S OWN CYCLE. A pulse that
+//      never comes leaks one count per x0 load and wedges the warp's issue
+//      gate at `ENTRIES` of them — the whole defect this face exists to close.
+//   2. IT MUST NAME THE DROPPED ROW'S WARP. A wrong warp does not merely fail
+//      to free the right budget, it corrupts a second warp's counter downward.
+//   3. IT MUST NOT FIRE FOR A LOAD THAT RETIRES NORMALLY. A real load's entry
+//      is released by its accepted writeback, which the composition folds into
+//      the scoreboard's OTHER decrement edge; a stray drop pulse beside it
+//      double-decrements and the warp's budget grows without bound.
+//
+// The per-cycle mirror check covers all three everywhere; what this scenario
+// adds is the DIRECT reading of them on hand-built traces, and the exact-warp
+// case at several entries of one warp — the routing the flat row index is the
+// only key for.
+// ---------------------------------------------------------------------------
+TEST_CASE("lsu_gather_file: an x0 drop publishes a one-cycle completion pulse "
+          "naming its warp", "[rtl][lsu_gather]") {
+    Unit u;
+    // Four x0 loads, deliberately on DIFFERENT warps and different entries, so
+    // a pulse that carried the entry index, a constant, or the previous drop's
+    // warp is visibly wrong rather than accidentally right.
+    const std::array<uint32_t, 4> warps = {5, 1, 6, 1};
+    const std::array<uint32_t, 4> entries = {0, 3, 2, 1};
+
+    for (uint32_t i = 0; i < warps.size(); i++) {
+        u.claim(warps[i], 0u, kFullMask, "gxd claim", entries[i]);
+    }
+
+    for (uint32_t i = 0; i < warps.size(); i++) {
+        // No pulse anywhere before the completing fill.
+        GB_CHECK(u.dut.gxd_valid_q == 0,
+                 "gxd_valid_q was up before load " << i << " completed");
+        u.fill(warps[i], kFullMask, make_row(row_of(warps[i], entries[i]),
+                                             150u + i),
+               "gxd completing fill", entries[i]);
+
+        // The drop cycle: the pulse stands, naming this load's warp, on the
+        // same cycle the buffer is still busy and about to be released.
+        u.present_idle();
+        GB_CHECK(u.dut.gxd_valid_q != 0,
+                 "no x0-drop completion pulse on the drop cycle of load " << i
+                     << " — §4.3's counter would leak this entry forever");
+        GB_CHECK(u.dut.gxd_warp_q == warps[i],
+                 "the drop pulse named warp "
+                     << static_cast<unsigned>(u.dut.gxd_warp_q) << ", want "
+                     << warps[i]
+                     << " — a decrement on the wrong warp's budget");
+        GB_CHECK(u.dut.wbr_valid_q == 0,
+                 "the x0 load presented a writeback as well as dropping");
+        u.check("gxd: the drop cycle");
+        u.take_edge(Stim{});
+
+        // Exactly one cycle: the pulse is gone the next cycle and stays gone.
+        for (int k = 0; k < 4; k++) {
+            u.present_idle();
+            GB_CHECK(u.dut.gxd_valid_q == 0,
+                     "the x0-drop pulse of load " << i << " stood for more "
+                     "than one cycle (cycle +" << (k + 1)
+                     << ") — the counter would be decremented repeatedly");
+            u.check("gxd: after the drop");
+            u.take_edge(Stim{});
+        }
+    }
+    GB_CHECK(u.dut.gb_busy_q == 0, "the gxd scenario left a buffer busy");
+}
+
+TEST_CASE("lsu_gather_file: a load with a real destination never pulses the "
+          "x0-drop face", "[rtl][lsu_gather]") {
+    Unit u;
+    // The same shape as the x0 run, with every dest non-zero. The whole life
+    // of the load is walked — claim, partial fills, the +3 request, the hold,
+    // the accept and the release — and the drop face must be silent on every
+    // cycle of it. A DUT that pulsed on any completion rather than on an x0
+    // one double-decrements the warp's budget, which is as damaging as the
+    // leak the face exists to prevent, and in the opposite direction.
+    const Row d = make_row(row_of(3u, 2u), 160u);
+    u.claim(3u, 17u, kFullMask, "no-gxd claim", 2u);
+
+    std::vector<uint32_t> groups = split_mask(kFullMask, 3u);
+    for (size_t i = 0; i < groups.size(); i++) {
+        u.fill(3u, groups[i], d, "no-gxd fill", 2u);
+        GB_CHECK(u.dut.gxd_valid_q == 0,
+                 "the drop face pulsed on a partial fill of a real load");
+        u.idle("no-gxd gap");
+        GB_CHECK(u.dut.gxd_valid_q == 0,
+                 "the drop face pulsed after a partial fill of a real load");
+    }
+
+    u.wait_for_request(8, "no-gxd request");
+    GB_CHECK(u.dut.gxd_valid_q == 0,
+             "the drop face pulsed on the cycle a real load presented");
+    for (int i = 0; i < 6; i++) {
+        u.idle("no-gxd hold");
+        GB_CHECK(u.dut.gxd_valid_q == 0,
+                 "the drop face pulsed while a real load's request was held");
+    }
+    u.accept("no-gxd accept");
+    for (int i = 0; i < 6; i++) {
+        u.present_idle();
+        GB_CHECK(u.dut.gxd_valid_q == 0,
+                 "the drop face pulsed around a real load's ACCEPTED release — "
+                 "the entry is already retired by the writeback edge, so this "
+                 "would decrement the warp's counter twice");
+        u.check("no-gxd: after accept");
+        u.take_edge(Stim{});
+    }
+    GB_CHECK(u.dut.gb_busy_q == 0, "the no-gxd scenario left a buffer busy");
+}
+
+// A fully inactive load never reaches this unit at all: `lsu_coalescer`
+// completes it at the unload with NO CLAIM (§5.2's residual seed), and the
+// claim face's input contract states `gcl_mask_q` non-empty for that reason.
+// Its entry is retired by the coalescer's `eret_*_q` pulse instead, so the
+// partition of §4.3's three decrement edges is: writeback release for a
+// live-lane load with a real `rd`, THIS face for a live-lane load to `x0`, and
+// entry-retire for every store and every fully inactive entry. What this
+// scenario pins is the half of that partition this unit owns — a claimed x0
+// buffer whose expected mask is a SINGLE lane still drops through `gxd_*_q`,
+// so nothing about the drop path is special-cased on a converged mask.
+TEST_CASE("lsu_gather_file: a single-lane x0 load drops through the same face",
+          "[rtl][lsu_gather]") {
+    Unit u;
+    const std::array<uint32_t, 3> masks = {0x00000001u, 0x80000000u,
+                                           0x00010000u};
+    for (uint32_t i = 0; i < masks.size(); i++) {
+        const uint32_t w = 2u + i;
+        u.claim(w, 0u, masks[i], "single-lane x0 claim");
+        u.fill(w, masks[i], make_row(row_of(w, 0u), 170u + i),
+               "single-lane x0 fill");
+        u.present_idle();
+        GB_CHECK(u.dut.gxd_valid_q != 0 && u.dut.gxd_warp_q == w,
+                 "a single-active-lane x0 load did not publish its drop on "
+                 "warp " << w);
+        u.check("single-lane x0 drop");
+        u.take_edge(Stim{});
+    }
+    u.idle_for(4, "single-lane x0 drained");
+    GB_CHECK(u.dut.gb_busy_q == 0, "the single-lane x0 scenario left a buffer busy");
+}
+
+// ---------------------------------------------------------------------------
 // THE EARLIEST LEGAL RE-CLAIM AFTER A DROP. The completion fact is a REGISTERED
 // per-warp bit, so the one corner worth naming is a claim landing next to the
 // drop that clears it. A claim ON the drop cycle is EXCLUDED BY CONTRACT — the
@@ -1209,14 +1427,14 @@ TEST_CASE("lsu_gather_file: a warp re-claimed the cycle after an x0 drop "
 
     // The completion cycle: the drop fires on this edge and the busy bit is
     // still up, so a claim here would be illegal.
-    u.present();
+    u.present_idle();
     GB_CHECK((u.dut.gb_busy_q & row_bit(6u, 0u)) != 0u,
              "warp 6 released before its drop edge");
     u.check("drop-reclaim: the drop cycle");
     u.take_edge(Stim{});
 
     // The first legal cycle: busy is down, and the re-claim lands here.
-    u.present();
+    u.present_idle();
     GB_CHECK((u.dut.gb_busy_q & row_bit(6u, 0u)) == 0u,
              "warp 6's x0 buffer was still busy the cycle after its drop");
     u.take_edge(Stim{});
@@ -1374,7 +1592,7 @@ TEST_CASE("lsu_gather_file: a warp re-claims on the first cycle its busy bit "
         }
         u.accept("back-to-back accept");
         // The very next cycle: the busy bit is down and the re-claim is legal.
-        u.present();
+        u.present_idle();
         GB_CHECK((u.dut.gb_busy_q & row_bit(7u, 0u)) == 0u,
                  "warp 7's busy bit did not clear on the cycle after accept");
         u.take_edge(Stim{});
@@ -1466,6 +1684,8 @@ TEST_CASE("lsu_gather_file: randomized claim/fill/accept sweep",
     int64_t multi_candidate_cycles = 0;
     int64_t multi_entry_cycles = 0;
     int64_t all_busy_cycles = 0;
+    int64_t gxd_pulses = 0;
+    int64_t gxd_on_accept_cycles = 0;
     uint32_t gen = 200;
 
     // What each busy buffer was claimed with, so the checker can prove the
@@ -1571,6 +1791,18 @@ TEST_CASE("lsu_gather_file: randomized claim/fill/accept sweep",
             s.accept = true;
         }
 
+        // The drop face's populations, read off the mirror BEFORE the edge —
+        // the same instant `check()` compares the pin against it. The
+        // coincident case is the interesting one: a drop landing on an accept
+        // cycle means the scoreboard sees both LSU decrement edges together,
+        // which the counter's summing form is what makes safe.
+        if (u.ref.gxd_valid()) {
+            gxd_pulses++;
+            if (s.accept) {
+                gxd_on_accept_cycles++;
+            }
+        }
+
         // Before the edge: if a request is up, its payload must be the
         // claiming load's own row.
         if (u.ref.wbr_valid) {
@@ -1673,6 +1905,16 @@ TEST_CASE("lsu_gather_file: randomized claim/fill/accept sweep",
     GB_CHECK(all_busy_cycles > 20,
              "the sweep never filled every buffer, so the structural-hazard "
              "state went unexercised: " << all_busy_cycles);
+    // The drop face is only proven by the mirror if the sweep actually dropped
+    // buffers, and the coincident-with-accept population is what exercises the
+    // scoreboard's two LSU decrement edges landing together.
+    GB_CHECK(gxd_pulses > 40,
+             "the sweep never exercised the x0-drop completion face: "
+                 << gxd_pulses);
+    GB_CHECK(gxd_on_accept_cycles > 0,
+             "the sweep never landed an x0 drop on an accept cycle, so the two "
+             "LSU decrement edges were never coincident: "
+                 << gxd_on_accept_cycles);
     GB_CHECK(multi_entry_cycles > 500,
              "the sweep never held two ENTRIES of one warp in flight at once, "
              "so the file's whole reason for having more than one went "

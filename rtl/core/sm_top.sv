@@ -74,6 +74,10 @@
 //   (fold) gdec_valid      -> outer gdec_valid/gdec_warp       F   row 28 — see
 //                                                                  THE GATHER
 //                                                                  RELEASE below
+//   memory gxd_*_q         -> outer gxd_*_q                    R   §5.2.1's x0
+//                                                                  drop — see
+//                                                                  THE GATHER
+//                                                                  RELEASE below
 //   memory eret_*_q        -> outer eret_*_q                   R   row 29
 //
 //   §4.3 OCCUPANCY GATES (each producer's committed depth + its wrapping total)
@@ -137,9 +141,10 @@
 // the correct idle posture, since `tensor_mem`'s slices are free.
 //
 // ---------------------------------------------------------------------
-// THE GATHER RELEASE (§5.2.1, timing_discipline.md row 28)
+// THE GATHER RELEASE, AND THE DROP THE RELEASE CANNOT SEE
+// (§5.2.1, timing_discipline.md row 28)
 //
-// `scoreboard`'s `gdec_*` edge is the gather file's RELEASE, which is
+// `scoreboard`'s `gdec_*` edge is the gather file's WRITEBACK RELEASE, which is
 // COMBINATIONAL backward: the release is known within the cycle the arbiter
 // grants it, and `lsu_gather_file` publishes no release pin of its own — the
 // grant IS the event. So the fold is the conjunction of the presentation and
@@ -150,6 +155,19 @@
 // Both terms are this node's own wires (one a memory-cluster output, one an
 // `sm_outer_cluster` output), so the fold introduces no new edge — it names an
 // event that already exists on the boundary.
+//
+// THE FOLD IS NOT THE WHOLE STORY, AND ASSUMING IT WAS IS A COUNTER LEAK.
+// §5.2.1's `x0` DROP ends an entry with no grant at all: a global load whose
+// `rd` is `x0` and which has at least one live lane claims a buffer, runs the
+// access in full, and is released WITHOUT EVER PRESENTING. No `wbr_accept` ever
+// fires for it, so the conjunction above is blind to it, and a warp that issued
+// `GATHER_ENTRIES` such loads would sit at its §4.3 cap forever. That edge is
+// therefore a face of its own — `gxd_*_q`, REGISTERED forward from the gather
+// file straight through to the scoreboard's third LSU decrement arm, wires the
+// whole way and folded nowhere. It is deliberately outside the freeze: neither
+// `lsu_cluster` nor `scoreboard` takes `wb_stall`, and the drop fires on
+// stalled cycles (unlike the release, which cannot, because a stalling arbiter
+// grants nothing).
 //
 // ---------------------------------------------------------------------
 // THE FREEZE ASYMMETRY (§4.7) — LOAD-BEARING, AND DELIBERATELY UNEVEN
@@ -515,6 +533,8 @@ module sm_top #(
     logic                    ccomp_valid_q;
     logic [WARP_W-1:0]       ccomp_warp_q;
     logic                    gdec_valid;
+    logic                    gxd_valid_q;
+    logic [WARP_W-1:0]       gxd_warp_q;
     logic                    eret_valid_q;
     logic [WARP_W-1:0]       eret_warp_q;
 
@@ -671,6 +691,8 @@ module sm_top #(
         .ccomp_warp_q              (ccomp_warp_q),
         .gdec_valid                (gdec_valid),
         .gdec_warp                 (wbr_warp_q),
+        .gxd_valid_q               (gxd_valid_q),
+        .gxd_warp_q                (gxd_warp_q),
         .eret_valid_q              (eret_valid_q),
         .eret_warp_q               (eret_warp_q),
         .wbr_valid_q               (gwb_valid_q),
@@ -919,6 +941,8 @@ module sm_top #(
         .st_l1_stall_q          (unused_l1_stall_q),
         .eret_valid_q           (eret_valid_q),
         .eret_warp_q            (eret_warp_q),
+        .gxd_valid_q            (gxd_valid_q),
+        .gxd_warp_q             (gxd_warp_q),
         .mem_rd_slot_staged     (unused_mem_rd_slot_staged),
         .obs_copy_rd_req_valid_q(unused_obs_copy_rd_req_valid_q),
         .obs_copy_rd_req_id_q   (unused_obs_copy_rd_req_id_q),

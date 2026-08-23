@@ -75,6 +75,8 @@ module ws_sb_pair #(
     input  logic [issue_pkg::WARP_W-1:0]           ccomp_warp_q,
     input  logic                                   gdec_valid,
     input  logic [issue_pkg::WARP_W-1:0]           gdec_warp,
+    input  logic                                   gxd_valid_q,
+    input  logic [issue_pkg::WARP_W-1:0]           gxd_warp_q,
     input  logic                                   eret_valid_q,
     input  logic [issue_pkg::WARP_W-1:0]           eret_warp_q,
 
@@ -205,6 +207,8 @@ module ws_sb_pair #(
         .linc_warp            (linc_warp),
         .gdec_valid           (gdec_valid),
         .gdec_warp            (gdec_warp),
+        .gxd_valid_q          (gxd_valid_q),
+        .gxd_warp_q           (gxd_warp_q),
         .eret_valid_q         (eret_valid_q),
         .eret_warp_q          (eret_warp_q),
         .pending_q            (pending_q),

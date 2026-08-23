@@ -49,10 +49,13 @@
 //   - STATUS out. The composed quiescence condition plus the observables the
 //     absent neighbours will read (§4.3's issue gate reads the FIFO occupancy
 //     AND its committed push total — the two together are the gate's in-flight
-//     arithmetic — and the coalescer's entry-retire pulse, the half of the
-//     per-warp outstanding accounting the gather writeback does not carry:
-//     every store, and a seed-empty load; the cache's stall vector is its own
-//     diagnosis).
+//     arithmetic — and the two completion pulses the gather writeback does not
+//     carry: the coalescer's entry-retire (every store, and a seed-empty load)
+//     and the gather file's §5.2.1 `x0` drop (`gxd_*_q`, a live-lane load that
+//     assembles in full and is released without presenting). The three events
+//     together are what §4.3's per-warp LSU-outstanding counter is decremented
+//     by, and they partition the entries exactly once each; the cache's stall
+//     vector is its own diagnosis.
 //
 // ---------------------------------------------------------------------
 // WHAT CROSSES EACH INTERNAL BOUNDARY, AND ITS CLASSIFICATION
@@ -330,6 +333,16 @@ module lsu_cluster #(
     // mechanisms for the same ones.
     output logic                             eret_valid_q,
     output logic [WARP_W-1:0]                eret_warp_q,
+    // The gather file's §5.2.1 `x0` DROP, exported verbatim (REGISTERED
+    // forward, one cycle per dropped buffer, naming its warp). The third of the
+    // three events that end a global entry and the only one with no observable
+    // on either face above: a load to `x0` with live lanes assembles in full,
+    // is released without presenting, and so is invisible on `wbr_*_q` while
+    // being none of `eret_*_q`'s business either. §4.3's per-warp
+    // LSU-outstanding gate needs all three, and a missing arm here wedges the
+    // warp at `ENTRIES` such loads.
+    output logic                             gxd_valid_q,
+    output logic [WARP_W-1:0]                gxd_warp_q,
 
     // COMBINATIONAL backward from the transport, exported through the cache:
     // the shared read slot carries a claim this cycle, from either client
@@ -668,7 +681,9 @@ module lsu_cluster #(
         .wbr_dest_q (wbr_dest_q),
         .wbr_mask_q (wbr_mask_q),
         .wbr_data_q (wbr_data_q),
-        .wbr_accept (wbr_accept)
+        .wbr_accept (wbr_accept),
+        .gxd_valid_q(gxd_valid_q),
+        .gxd_warp_q (gxd_warp_q)
     );
 
     // =====================================================================

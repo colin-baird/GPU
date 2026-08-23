@@ -224,6 +224,33 @@
 // resource, needs no RAM read, and can fire on any number of rows in the same
 // cycle, including the cycle another buffer's writeback is accepted.
 //
+// THE DROP IS ALSO AN OUTSTANDING-COUNT COMPLETION, AND IT MUST LEAVE THE UNIT.
+// §4.3's per-warp LSU-outstanding counter is decremented by whichever event
+// ends a global entry, and for a load with at least one live lane there are two
+// such events, not one: the writeback's release, and this drop. The release is
+// visible on the boundary already (it is `wbr_valid_q && wbr_accept`, which the
+// composition folds), but the drop releases WITHOUT EVER PRESENTING — so a unit
+// that published only the request face would leak one count per `x0` load and
+// wedge the warp's issue gate at `ENTRIES` of them. `gxd_valid_q` / `gxd_warp_q`
+// is therefore a first-class face: a one-cycle REGISTERED pulse naming the
+// dropped row's warp, raised on exactly the cycle `drop_q` stands, which is the
+// cycle the timing model calls `release_outstanding` on its own drop path.
+//
+// IT CARRIES NO FREEZE, and must not: this unit has no `wb_stall` input at all,
+// and the drop reads the registered completion directly rather than a shared
+// port, so it fires on stalled cycles as readily as on unstalled ones. Its
+// consumer (the scoreboard) is outside the writeback-stall freeze for the same
+// reason every other completion family is (§8).
+//
+// ONE DROP PER CYCLE, AND THE FACE IS ONE WARP WIDE ACCORDINGLY. A row's
+// `drop_q` rises only under `fill_oh[r]`, and `fill_oh` is one-hot — §5.2.1
+// gives the machine ONE line-extraction port, so one control pulse exists per
+// cycle machine-wide — and it falls on the very next edge. So at most one row
+// can be dropping on any cycle, and the pulse needs no width beyond a single
+// warp index. (The "any number of rows may drop at once" clause above is about
+// the drop CONTENDING for nothing; it is the fill face, not the drop, that
+// bounds the population.)
+//
 // WHICH DISPOSITION A COMPLETION TAKES IS DECIDED AT THE FILL, not read out of
 // a completion bit afterwards. `dest_reg` is settled from the claim, so the
 // completing fill can write `cand_q` or `drop_q` directly and the pick cone
@@ -306,6 +333,9 @@
 //   - wbr_*_q: REGISTERED forward to the writeback arbiter, held until accept.
 //   - wbr_accept: COMBINATIONAL backward (producer = the arbiter, consumer =
 //     this unit). ILLEGAL while `!wbr_valid_q`.
+//   - gxd_*_q: REGISTERED forward to §8's scoreboard, a one-cycle pulse per
+//     `x0` drop, GUARANTEED-ACCEPT and FREEZE-EXEMPT (no backward wire exists;
+//     the consumer's counter commits un-gated).
 //
 // INPUT CONTRACTS (unguarded — the producer owns them)
 //   - At most one claim per cycle, and never to a (warp, entry) whose
@@ -405,7 +435,18 @@ module lsu_gather_file #(
 
     // Backward control in (COMBINATIONAL: producer = the writeback arbiter,
     // consumer = this unit). Illegal while `!wbr_valid_q`.
-    input  logic                    wbr_accept
+    input  logic                    wbr_accept,
+
+    // -----------------------------------------------------------------
+    // x0-drop completion out (§5.2.1's drop, §4.3/§8's counter). REGISTERED
+    // forward, one cycle per dropped buffer, naming that buffer's warp. This
+    // is the second of the two events that end a live-lane load's entry — the
+    // one that never reaches the writeback face — and it is FREEZE-EXEMPT:
+    // this unit takes no stall of any kind, and the pulse stands on its own
+    // cycle whether or not the machine's writeback port is stalled.
+    // -----------------------------------------------------------------
+    output logic                    gxd_valid_q,
+    output logic [WARP_W-1:0]       gxd_warp_q
 );
 
     localparam int unsigned WORD_BYTES = WORD_W / 8;
@@ -782,12 +823,22 @@ module lsu_gather_file #(
     // nothing. The unwritten bit of the pair is provably already clear — a fill
     // may not reach a complete buffer (input contract), and both bits fall
     // together on the claim, the release and the drop.
+    //
+    // THE EXPORTED DROP PULSE RIDES THE SAME ARM AS `drop_q`, which is what
+    // makes the two coincide by construction rather than by a re-derivation
+    // that could drift: `gxd_valid_q` defaults low every cycle and is raised by
+    // the one row whose completing fill names an `x0` destination, so it stands
+    // on exactly the cycle that row's `drop_q` stands. `fill_oh` is one-hot, so
+    // at most one row can raise it (see ONE DROP PER CYCLE in the header) and
+    // the loop's later iterations cannot overwrite an earlier row's set.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            gb_busy_q <= '0;
-            cand_q    <= '0;
-            drop_q    <= '0;
+            gb_busy_q   <= '0;
+            cand_q      <= '0;
+            drop_q      <= '0;
+            gxd_valid_q <= 1'b0;
         end else begin
+            gxd_valid_q <= 1'b0;
             for (int unsigned r = 0; r < ROWS; r++) begin
                 if (claim_oh[r]) begin
                     gb_busy_q[r] <= 1'b1;
@@ -801,10 +852,21 @@ module lsu_gather_file #(
                     if (dest_q[r] != 5'd0) begin
                         cand_q[r] <= row_completes[r];
                     end else begin
-                        drop_q[r] <= row_completes[r];
+                        drop_q[r]   <= row_completes[r];
+                        gxd_valid_q <= row_completes[r];
                     end
                 end
             end
+        end
+    end
+
+    // no-reset: gxd_warp_q is consumed only when gxd_valid_q (reset) is set,
+    // and every drop's pulse is raised by the same fill that loads this
+    // register. The warp is the fill row's high field, the same half of the row
+    // `wbr_warp_q` publishes on the request face.
+    always_ff @(posedge clk) begin
+        if (wb_valid_q) begin
+            gxd_warp_q <= fill_row[ROW_W-1:ENTRY_W];
         end
     end
 

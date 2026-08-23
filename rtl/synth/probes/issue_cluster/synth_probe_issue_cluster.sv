@@ -95,7 +95,8 @@ module synth_probe_issue_cluster (
     localparam int unsigned F_TCW    = F_PAR    + 2;
     localparam int unsigned F_CCW    = F_TCW    + WARP_W;
     localparam int unsigned F_GDW    = F_CCW    + WARP_W;
-    localparam int unsigned F_ERW    = F_GDW    + WARP_W;
+    localparam int unsigned F_GXW    = F_GDW    + WARP_W;
+    localparam int unsigned F_ERW    = F_GXW    + WARP_W;
     localparam int unsigned F_JNO    = F_ERW    + WARP_W;
     localparam int unsigned F_JNPC   = F_JNO    + 2;
     localparam int unsigned F_JNN    = F_JNPC   + 32;
@@ -113,7 +114,7 @@ module synth_probe_issue_cluster (
     localparam int unsigned F_LCHW   = F_FXSM   + LANES;
     localparam int unsigned F_PLW    = F_LCHW   + NW;
     localparam int unsigned F_PLR    = F_PLW    + WARP_W;
-    localparam int unsigned CTRL_W   = F_PLR    + DEST_W;          // 297
+    localparam int unsigned CTRL_W   = F_PLR    + DEST_W;          // 300
 
     logic [CTRL_W-1:0] ctrl_q;
 
@@ -127,6 +128,7 @@ module synth_probe_issue_cluster (
     logic tcomp_v_q;
     logic ccomp_v_q;
     logic gdec_v_q;
+    logic gxd_v_q;
     logic eret_v_q;
     logic jn_v_q;
     logic wbr_v_q;
@@ -146,6 +148,7 @@ module synth_probe_issue_cluster (
             tcomp_v_q  <= 1'b0;
             ccomp_v_q  <= 1'b0;
             gdec_v_q   <= 1'b0;
+            gxd_v_q    <= 1'b0;
             eret_v_q   <= 1'b0;
             jn_v_q     <= 1'b0;
             wbr_v_q    <= 1'b0;
@@ -163,6 +166,7 @@ module synth_probe_issue_cluster (
             tcomp_v_q  <= ctrl_q[9]  ^ din;
             ccomp_v_q  <= ctrl_q[11] ^ din;
             gdec_v_q   <= ctrl_q[13] ^ din;
+            gxd_v_q    <= ctrl_q[31] ^ din;
             eret_v_q   <= ctrl_q[15] ^ din;
             jn_v_q     <= ctrl_q[17] ^ din;
             wbr_v_q    <= ctrl_q[19] ^ din;
@@ -327,6 +331,8 @@ module synth_probe_issue_cluster (
         .ccomp_warp_q              (ctrl_r_q[F_CCW +: WARP_W]),
         .gdec_valid                (gdec_v_q),
         .gdec_warp                 (ctrl_r_q[F_GDW +: WARP_W]),
+        .gxd_valid_q               (gxd_v_q),
+        .gxd_warp_q                (ctrl_r_q[F_GXW +: WARP_W]),
         .eret_valid_q              (eret_v_q),
         .eret_warp_q               (ctrl_r_q[F_ERW +: WARP_W]),
         .dp_valid_q                (dp_valid_q),

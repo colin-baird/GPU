@@ -38,14 +38,16 @@
 // pending word is consequently a constant zero; the scheduler's x0 read needs
 // no special case.
 //
-// COMPLETION FACES — three families, four decrement edges. Their producers'
+// COMPLETION FACES — three families, five decrement edges. Their producers'
 // classifications differ and the port comments carry each one, but the
 // difference is invisible here: this module treats every input as "presented
 // during cycle N, applied at N's edge". A same-cycle increment and decrement
 // for one warp COMPOSE — both land in the same next value, exactly as the
-// sim's two `next_mut()` writes to one counter do — and the LSU family's two
+// sim's two `next_mut()` writes to one counter do — and the LSU family's THREE
 // decrement edges compose with each other and with an increment the same way
-// (delta in [-2, +1]).
+// (delta in [-3, +1]). The summing form below is what gives that composition;
+// it is not an incidental style choice, and rewriting the counter update as a
+// priority of mutually-exclusive arms would silently lose coincident edges.
 //
 // NO SATURATION LOGIC (§8, §3). The three counters are plain 8-bit wrapping
 // adders. Each is bounded by the ISSUE GATE that refuses at its cap — the
@@ -106,11 +108,22 @@ module scoreboard #(
     // ---- outstanding-LSU counter faces (§4.3, §5.2, §5.2.1, §8) -----------
     // Increment: the scheduler at the issue of a GLOBAL load or store (a
     // shared-memory op takes the scratchpad FIFO and reaches neither
-    // structure, so it never counts). TWO decrement edges, the two ways a
+    // structure, so it never counts). THREE decrement edges, the three ways a
     // global entry can end:
-    //   gdec_*  the gather file's release — a load's writeback being taken,
-    //           or its §5.2.1 x0 drop. COMBINATIONAL backward (row 28): the
-    //           release is known within the cycle the arbiter grants it.
+    //   gdec_*  the gather file's WRITEBACK RELEASE, and that alone — a load's
+    //           packet being taken by the arbiter. COMBINATIONAL backward
+    //           (row 28): the release is known within the cycle the arbiter
+    //           grants it, and the gather file publishes no release pin, so
+    //           the composition folds the grant itself into this edge.
+    //   gxd_*   the gather file's §5.2.1 x0 DROP: a load whose `rd` is `x0`
+    //           and which had at least one live lane assembles in full and is
+    //           then released WITHOUT EVER PRESENTING, so its entry ends at an
+    //           event `gdec_*` cannot see. REGISTERED forward and
+    //           FREEZE-EXEMPT — `lsu_gather_file` has no stall input, and the
+    //           pulse stands on the drop's own cycle whether or not the
+    //           writeback port is stalled. Omitting this arm leaks one count
+    //           per such load and wedges the warp's §4.3 gate at
+    //           `gather_entries` of them.
     //   eret_*  the coalescing unit's ENTRY-RETIRE pulse (row 29), REGISTERED
     //           forward — the only completion a store has, and the only one a
     //           fully inactive load has. It names a warp and carries NO
@@ -118,12 +131,16 @@ module scoreboard #(
     //           pending set for a fully inactive global load: the counter
     //           still counts that op and this edge still releases it, but no
     //           `cmt_*` clear will ever come for a bit set on its behalf.
-    // Both edges can fire on the same cycle, for the same warp, alongside an
-    // increment.
+    // The three edges partition the entries — a live-lane load ends at gdec_*
+    // or gxd_*, never both; a store or a fully inactive entry ends at eret_* —
+    // but they are INDEPENDENT IN TIME: any pair of them can fire on the same
+    // cycle, for the same warp or for different warps, alongside an increment.
     input  logic                linc_en,
     input  logic [WARP_W-1:0]   linc_warp,
     input  logic                gdec_valid,
     input  logic [WARP_W-1:0]   gdec_warp,
+    input  logic                gxd_valid_q,
+    input  logic [WARP_W-1:0]   gxd_warp_q,
     input  logic                eret_valid_q,
     input  logic [WARP_W-1:0]   eret_warp_q,
 
@@ -161,6 +178,7 @@ module scoreboard #(
     logic [NUM_WARPS-1:0] cdec_oh;
     logic [NUM_WARPS-1:0] linc_oh;
     logic [NUM_WARPS-1:0] gdec_oh;
+    logic [NUM_WARPS-1:0] gxd_oh;
     logic [NUM_WARPS-1:0] edec_oh;
 
     assign set_warp_oh = set_arm      ? (WARP_ONE << sb_set_warp)  : {NUM_WARPS{1'b0}};
@@ -171,6 +189,7 @@ module scoreboard #(
     assign cdec_oh     = ccomp_valid_q ? (WARP_ONE << ccomp_warp_q)  : {NUM_WARPS{1'b0}};
     assign linc_oh     = linc_en      ? (WARP_ONE << linc_warp)    : {NUM_WARPS{1'b0}};
     assign gdec_oh     = gdec_valid   ? (WARP_ONE << gdec_warp)    : {NUM_WARPS{1'b0}};
+    assign gxd_oh      = gxd_valid_q  ? (WARP_ONE << gxd_warp_q)   : {NUM_WARPS{1'b0}};
     assign edec_oh     = eret_valid_q ? (WARP_ONE << eret_warp_q)  : {NUM_WARPS{1'b0}};
 
     // ---- register one-hots (the pending plane's column select) -------------
@@ -223,6 +242,7 @@ module scoreboard #(
                 outstanding_lsu_q[w] <= outstanding_lsu_q[w]
                     + (linc_oh[w] ? CNT_ONE : {CNT_W{1'b0}})
                     - (gdec_oh[w] ? CNT_ONE : {CNT_W{1'b0}})
+                    - (gxd_oh[w]  ? CNT_ONE : {CNT_W{1'b0}})
                     - (edec_oh[w] ? CNT_ONE : {CNT_W{1'b0}});
             end
         end

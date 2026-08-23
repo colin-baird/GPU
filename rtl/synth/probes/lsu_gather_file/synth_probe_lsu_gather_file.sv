@@ -72,9 +72,10 @@
 //     down is ILLEGAL by contract, and the probe honors the obligation exactly
 //     as the writeback arbiter must (the `fifo_ram` probe's precedent).
 //   - EVERY DUT OUTPUT IS A FLOP OUTPUT, including `wbr_data_q`, which IS the
-//     wrapper's own output register rather than a copy of it. So the fold hangs
-//     off them directly with no capture rank, and the measured read path
-//     terminates where it terminates in the SM: at the M10K's output register.
+//     wrapper's own output register rather than a copy of it, and the §5.2.1
+//     `x0`-drop pulse `gxd_*_q`. So the fold hangs off them directly with no
+//     capture rank, and the measured read path terminates where it terminates
+//     in the SM: at the M10K's output register.
 //   - THE OUTPUT FOLD IS PIPELINED, in eight partials plus one combine. The
 //     folded width is ~1.1 K bits and a single-stage XOR would BE the worst
 //     path (the P9 lesson, re-learned at P20).
@@ -168,6 +169,8 @@ module synth_probe_lsu_gather_file (
     logic [DEST_W-1:0]    wbr_dest_q;
     logic [LANES-1:0]     wbr_mask_q;
     logic [VAL_W-1:0]     wbr_data_q;
+    logic                 gxd_valid_q;
+    logic [WARP_W-1:0]    gxd_warp_q;
 
     // INTERFACE LEGALITY: an accept while `!wbr_valid_q` is illegal, and the
     // obligation is the arbiter's — honored here as a real one must.
@@ -205,7 +208,9 @@ module synth_probe_lsu_gather_file (
         .wbr_dest_q (wbr_dest_q),
         .wbr_mask_q (wbr_mask_q),
         .wbr_data_q (wbr_data_q),
-        .wbr_accept (wbr_accept)
+        .wbr_accept (wbr_accept),
+        .gxd_valid_q(gxd_valid_q),
+        .gxd_warp_q (gxd_warp_q)
     );
 
     // ---- output fold --------------------------------------------------------
@@ -214,7 +219,8 @@ module synth_probe_lsu_gather_file (
     // real one.
     localparam int unsigned FOLD_SRC_W  = ROWS
                                           + 1 + WARP_W + DEST_W + LANES
-                                          + VAL_W;
+                                          + VAL_W
+                                          + 1 + WARP_W;
     localparam int unsigned FOLD_PARTS  = 8;
     localparam int unsigned FOLD_PART_W = (FOLD_SRC_W + FOLD_PARTS - 1)
                                           / FOLD_PARTS;
@@ -224,7 +230,8 @@ module synth_probe_lsu_gather_file (
     assign fold_src = {{(FOLD_PAD_W - FOLD_SRC_W){1'b0}},
                        gb_busy_q,
                        wbr_valid_q, wbr_warp_q, wbr_dest_q, wbr_mask_q,
-                       wbr_data_q};
+                       wbr_data_q,
+                       gxd_valid_q, gxd_warp_q};
 
     logic [FOLD_PARTS-1:0] fold_p_q;
     logic                  fold_q;

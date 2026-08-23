@@ -110,9 +110,10 @@ module synth_probe_warp_scheduler (
     localparam int unsigned F_TCW    = F_CMTD   + DEST_W;
     localparam int unsigned F_CCW    = F_TCW    + WARP_W;
     localparam int unsigned F_GDW    = F_CCW    + WARP_W;
-    localparam int unsigned F_ERW    = F_GDW    + WARP_W;
+    localparam int unsigned F_GXW    = F_GDW    + WARP_W;
+    localparam int unsigned F_ERW    = F_GXW    + WARP_W;
     localparam int unsigned F_LCHW   = F_ERW    + WARP_W;
-    localparam int unsigned CTRL_W   = F_LCHW   + NW;              // 123
+    localparam int unsigned CTRL_W   = F_LCHW   + NW;              // 126
 
     logic [CTRL_W-1:0] ctrl_q;
 
@@ -131,6 +132,7 @@ module synth_probe_warp_scheduler (
     logic tcomp_v_q;
     logic ccomp_v_q;
     logic gdec_v_q;
+    logic gxd_v_q;
     logic eret_v_q;
 
     always_ff @(posedge clk) begin
@@ -148,6 +150,7 @@ module synth_probe_warp_scheduler (
             tcomp_v_q  <= 1'b0;
             ccomp_v_q  <= 1'b0;
             gdec_v_q   <= 1'b0;
+            gxd_v_q    <= 1'b0;
             eret_v_q   <= 1'b0;
         end else begin
             ctrl_q     <= {ctrl_q[CTRL_W-2:0], din};
@@ -163,6 +166,7 @@ module synth_probe_warp_scheduler (
             tcomp_v_q  <= ctrl_q[17] ^ din;
             ccomp_v_q  <= ctrl_q[19] ^ din;
             gdec_v_q   <= ctrl_q[21] ^ din;
+            gxd_v_q    <= ctrl_q[27] ^ din;
             eret_v_q   <= ctrl_q[23] ^ din;
         end
     end
@@ -342,6 +346,8 @@ module synth_probe_warp_scheduler (
         .linc_warp            (linc_warp),
         .gdec_valid           (gdec_v_q),
         .gdec_warp            (ctrl_r_q[F_GDW +: WARP_W]),
+        .gxd_valid_q          (gxd_v_q),
+        .gxd_warp_q           (ctrl_r_q[F_GXW +: WARP_W]),
         .eret_valid_q         (eret_v_q),
         .eret_warp_q          (ctrl_r_q[F_ERW +: WARP_W]),
         .pending_q            (pending_q),

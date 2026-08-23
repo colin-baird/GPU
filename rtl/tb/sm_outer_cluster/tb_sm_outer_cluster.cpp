@@ -295,6 +295,8 @@ public:
         d.ccomp_warp_q = 0;
         d.gdec_valid = 0;
         d.gdec_warp = 0;
+        d.gxd_valid_q = 0;
+        d.gxd_warp_q = 0;
         d.eret_valid_q = 0;
         d.eret_warp_q = 0;
         d.wbr_valid_q = 0;

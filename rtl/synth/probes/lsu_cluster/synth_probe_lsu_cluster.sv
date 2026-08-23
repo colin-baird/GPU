@@ -171,6 +171,8 @@ module synth_probe_lsu_cluster (
     logic [3:0]          st_l1_stall_q;
     logic                eret_valid_q;
     logic [WARP_W-1:0]   eret_warp_q;
+    logic                gxd_valid_q;
+    logic [WARP_W-1:0]   gxd_warp_q;
     logic                mem_rd_slot_staged;
     logic                copy_rd_slot_staged;
     logic                cache_rd_req_valid_q;
@@ -249,6 +251,8 @@ module synth_probe_lsu_cluster (
         .st_l1_stall_q     (st_l1_stall_q),
         .eret_valid_q      (eret_valid_q),
         .eret_warp_q       (eret_warp_q),
+        .gxd_valid_q       (gxd_valid_q),
+        .gxd_warp_q        (gxd_warp_q),
         .mem_rd_slot_staged(mem_rd_slot_staged)
     );
 
@@ -306,6 +310,7 @@ module synth_probe_lsu_cluster (
                                wbr_dest_q, wbr_mask_q, st_fifo_count_q,
                                st_fifo_pushes_q,
                                st_l1_stall_q, eret_valid_q, eret_warp_q,
+                               gxd_valid_q, gxd_warp_q,
                                copy_resp_valid_q, copy_resp_id_q,
                                copy_resp_addr_q, copy_fill_beat_valid_q,
                                copy_fill_beat_id_q, copy_fill_beat_idx_q,

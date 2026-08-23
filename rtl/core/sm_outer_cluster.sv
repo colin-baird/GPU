@@ -189,6 +189,8 @@ module sm_outer_cluster #(
     input  logic [issue_pkg::WARP_W-1:0]           ccomp_warp_q,
     input  logic                                   gdec_valid,
     input  logic [issue_pkg::WARP_W-1:0]           gdec_warp,
+    input  logic                                   gxd_valid_q,
+    input  logic [issue_pkg::WARP_W-1:0]           gxd_warp_q,
     input  logic                                   eret_valid_q,
     input  logic [issue_pkg::WARP_W-1:0]           eret_warp_q,
 
@@ -473,6 +475,8 @@ module sm_outer_cluster #(
         .ccomp_warp_q              (ccomp_warp_q),
         .gdec_valid                (gdec_valid),
         .gdec_warp                 (gdec_warp),
+        .gxd_valid_q               (gxd_valid_q),
+        .gxd_warp_q                (gxd_warp_q),
         .eret_valid_q              (eret_valid_q),
         .eret_warp_q               (eret_warp_q),
         .dp_valid_q                (dp_valid_q),

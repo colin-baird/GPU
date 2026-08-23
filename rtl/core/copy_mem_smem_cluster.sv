@@ -226,6 +226,8 @@ module copy_mem_smem_cluster #(
     output logic [3:0]                       st_l1_stall_q,
     output logic                             eret_valid_q,
     output logic [WARP_W-1:0]                eret_warp_q,
+    output logic                             gxd_valid_q,
+    output logic [WARP_W-1:0]                gxd_warp_q,
 
     // The transport's post-flop slot observable (§5.3.4), exported for the
     // harness: the shared read slot carries a claim this cycle, from EITHER
@@ -476,6 +478,8 @@ module copy_mem_smem_cluster #(
         .st_l1_stall_q         (st_l1_stall_q),
         .eret_valid_q          (eret_valid_q),
         .eret_warp_q           (eret_warp_q),
+        .gxd_valid_q           (gxd_valid_q),
+        .gxd_warp_q            (gxd_warp_q),
         .mem_rd_slot_staged    (mem_rd_slot_staged)
     );
 

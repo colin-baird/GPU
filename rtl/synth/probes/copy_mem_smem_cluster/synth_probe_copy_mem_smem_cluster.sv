@@ -209,6 +209,8 @@ module synth_probe_copy_mem_smem_cluster (
     logic [3:0]            st_l1_stall_q;
     logic                  eret_valid_q;
     logic [WARP_W-1:0]     eret_warp_q;
+    logic                  gxd_valid_q;
+    logic [WARP_W-1:0]     gxd_warp_q;
     logic                  mem_rd_slot_staged;
     logic                  obs_copy_rd_req_valid_q;
     logic [MEM_ID_W-1:0]   obs_copy_rd_req_id_q;
@@ -318,6 +320,8 @@ module synth_probe_copy_mem_smem_cluster (
         .st_l1_stall_q            (st_l1_stall_q),
         .eret_valid_q             (eret_valid_q),
         .eret_warp_q              (eret_warp_q),
+        .gxd_valid_q              (gxd_valid_q),
+        .gxd_warp_q               (gxd_warp_q),
         .mem_rd_slot_staged       (mem_rd_slot_staged),
         .obs_copy_rd_req_valid_q  (obs_copy_rd_req_valid_q),
         .obs_copy_rd_req_id_q     (obs_copy_rd_req_id_q),
@@ -415,6 +419,7 @@ module synth_probe_copy_mem_smem_cluster (
                                wbr_dest_q, wbr_mask_q, st_fifo_count_q,
                                st_fifo_pushes_q,
                                st_l1_stall_q, eret_valid_q, eret_warp_q,
+                               gxd_valid_q, gxd_warp_q,
                                obs_copy_rd_req_valid_q, obs_copy_rd_req_id_q,
                                obs_copy_resp_valid_q, obs_copy_resp_id_q,
                                obs_eng_owned_q, obs_eng_wr_port_busy_q,

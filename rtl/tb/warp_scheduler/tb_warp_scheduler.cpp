@@ -243,6 +243,8 @@ public:
         d.ccomp_warp_q = 0;
         d.gdec_valid = 0;
         d.gdec_warp = 0;
+        d.gxd_valid_q = 0;
+        d.gxd_warp_q = 0;
         d.eret_valid_q = 0;
         d.eret_warp_q = 0;
     }
@@ -2433,6 +2435,57 @@ TEST_CASE("WarpScheduler: counter decrements land on stalled cycles and release 
     p.prime();
     p.cycle();
     CHECK(p.diag(0) == ISO_ISSUED);
+}
+
+TEST_CASE("WarpScheduler: the x0-drop edge releases the §4.3 LSU gate",
+          "[rtl][warp_scheduler]") {
+    // §5.2.1's x0 drop is the third LSU decrement edge and the only one with
+    // no writeback behind it: a global load to x0 with live lanes runs in full
+    // and its gather buffer is released without ever presenting, so the gather
+    // RELEASE edge is silent for it. What this pins is the machine-level
+    // consequence — the gate the counter drives really does re-open on the
+    // drop, and the drop composes with the release edge on one cycle exactly
+    // as two entries of one warp ending together requires.
+    Pair p;
+    p.no_heads();
+    p.feed(0, {gstore(), gstore()});
+    p.prime();
+    p.cycles(1 + kSpacingLdst);
+    p.no_heads();
+    p.cycles(2);
+    REQUIRE(p.lsu_cnt(0) == 2);
+
+    // Both edges on one cycle, for one warp: the counter is a sum of arms, so
+    // both land. A DUT that made them exclusive would leave the warp at 1.
+    p.d.gdec_valid = 1;
+    p.d.gdec_warp = 0;
+    p.d.gxd_valid_q = 1;
+    p.d.gxd_warp_q = 0;
+    p.cycle();
+    p.d.gdec_valid = 0;
+    p.d.gxd_valid_q = 0;
+    CHECK(p.lsu_cnt(0) == 0);
+
+    // And the drop stands on a STALLED cycle: the gather file takes no stall
+    // of any kind, so unlike the release (which cannot fire while the arbiter
+    // is stalling, since a stalling arbiter grants nothing) the drop really
+    // does arrive here, and is consumed exactly once.
+    p.no_heads();
+    p.feed(0, {gstore()});
+    p.prime();
+    p.cycles(1 + kSpacingLdst);
+    p.no_heads();
+    p.cycles(2);
+    REQUIRE(p.lsu_cnt(0) == 1);
+    p.d.wb_stall = 1;
+    p.d.gxd_valid_q = 1;
+    p.d.gxd_warp_q = 0;
+    p.cycle();
+    p.d.gxd_valid_q = 0;
+    CHECK(p.lsu_cnt(0) == 0);
+    p.cycle();
+    CHECK(p.lsu_cnt(0) == 0);
+    p.d.wb_stall = 0;
 }
 
 // ===========================================================================

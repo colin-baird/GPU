@@ -82,11 +82,16 @@ struct Stimulus {
     bool cdec = false;
     uint32_t cdec_warp = 0;
 
-    // Outstanding-LSU: issue increment, gather release, coalescer retire.
+    // Outstanding-LSU: issue increment, gather WRITEBACK release, gather x0
+    // drop, coalescer entry-retire. Three decrement edges, because a live-lane
+    // load to x0 leaves its entry without ever presenting a writeback and so
+    // is invisible on the release edge.
     bool linc = false;
     uint32_t linc_warp = 0;
     bool gdec = false;
     uint32_t gdec_warp = 0;
+    bool gxd = false;
+    uint32_t gxd_warp = 0;
     bool eret = false;
     uint32_t eret_warp = 0;
 };
@@ -123,6 +128,7 @@ struct Ref {
         if (s.cdec) copy[s.cdec_warp]--;
         if (s.linc) lsu[s.linc_warp]++;
         if (s.gdec) lsu[s.gdec_warp]--;
+        if (s.gxd) lsu[s.gxd_warp]--;
         if (s.eret) lsu[s.eret_warp]--;
     }
 };
@@ -139,11 +145,16 @@ void check_stimulus_legal(const Stimulus& s, const Ref& ref) {
     }
     if (s.tdec) REQUIRE(ref.tensor[s.tdec_warp] > 0);
     if (s.cdec) REQUIRE(ref.copy[s.cdec_warp] > 0);
-    if (s.gdec && s.eret && s.gdec_warp == s.eret_warp) {
-        REQUIRE(ref.lsu[s.gdec_warp] > 1);
-    } else {
-        if (s.gdec) REQUIRE(ref.lsu[s.gdec_warp] > 0);
-        if (s.eret) REQUIRE(ref.lsu[s.eret_warp] > 0);
+    // The LSU family has three decrement edges and any subset of them can
+    // coincide on one warp, so the legality rule is stated as a count: a warp
+    // must have at least as many entries outstanding as the edges naming it.
+    for (uint32_t w = 0; w < kNumWarps; w++) {
+        const uint32_t edges = (s.gdec && s.gdec_warp == w ? 1u : 0u) +
+                               (s.gxd && s.gxd_warp == w ? 1u : 0u) +
+                               (s.eret && s.eret_warp == w ? 1u : 0u);
+        if (edges != 0) {
+            REQUIRE(ref.lsu[w] >= edges);
+        }
     }
 }
 
@@ -198,6 +209,8 @@ public:
         dut.linc_warp = s.linc_warp;
         dut.gdec_valid = s.gdec;
         dut.gdec_warp = s.gdec_warp;
+        dut.gxd_valid_q = s.gxd;
+        dut.gxd_warp_q = s.gxd_warp;
         dut.eret_valid_q = s.eret;
         dut.eret_warp_q = s.eret_warp;
     }
@@ -394,20 +407,30 @@ TEST_CASE("Scoreboard: each counter family increments, decrements, and composes"
         CHECK(m.counter(m.dut.outstanding_copy_q, 1) == 1);
     }
 
-    SECTION("outstanding-LSU, both decrement edges") {
+    SECTION("outstanding-LSU, all three decrement edges") {
         Model m;
         Stimulus inc;
         inc.linc = true;
         inc.linc_warp = 4;
-        for (int i = 0; i < 4; i++) m.step(inc);
-        CHECK(m.counter(m.dut.outstanding_lsu_q, 4) == 4);
+        for (int i = 0; i < 6; i++) m.step(inc);
+        CHECK(m.counter(m.dut.outstanding_lsu_q, 4) == 6);
 
-        // The gather release alone (a load's writeback or its x0 drop).
+        // The gather WRITEBACK release alone (a load's packet being taken).
         Stimulus g;
         g.gdec = true;
         g.gdec_warp = 4;
         m.step(g);
-        CHECK(m.counter(m.dut.outstanding_lsu_q, 4) == 3);
+        CHECK(m.counter(m.dut.outstanding_lsu_q, 4) == 5);
+
+        // The gather x0 DROP alone: a live-lane load to x0 assembles in full
+        // and is released without ever presenting, so no release edge will
+        // ever come for it. Without this arm its entry is never given back and
+        // the warp wedges at gather_entries of them.
+        Stimulus x;
+        x.gxd = true;
+        x.gxd_warp = 4;
+        m.step(x);
+        CHECK(m.counter(m.dut.outstanding_lsu_q, 4) == 4);
 
         // The coalescer's entry-retire alone (a store, or a fully inactive
         // load -- the completion that carries no destination register).
@@ -415,25 +438,108 @@ TEST_CASE("Scoreboard: each counter family increments, decrements, and composes"
         e.eret = true;
         e.eret_warp = 4;
         m.step(e);
-        CHECK(m.counter(m.dut.outstanding_lsu_q, 4) == 2);
+        CHECK(m.counter(m.dut.outstanding_lsu_q, 4) == 3);
 
-        // BOTH edges on one cycle for one warp: two entries of the same warp
-        // ending together must both land, not one.
-        Stimulus ge;
-        ge.gdec = true;
-        ge.gdec_warp = 4;
-        ge.eret = true;
-        ge.eret_warp = 4;
-        m.step(ge);
-        CHECK(m.counter(m.dut.outstanding_lsu_q, 4) == 0);
+        // TWO edges on one cycle for one warp: two entries of the same warp
+        // ending together must both land, not one. Two entries of one warp
+        // are exactly what the ENTRIES-deep gather set exists to allow.
+        Stimulus gx;
+        gx.gdec = true;
+        gx.gdec_warp = 4;
+        gx.gxd = true;
+        gx.gxd_warp = 4;
+        m.step(gx);
+        CHECK(m.counter(m.dut.outstanding_lsu_q, 4) == 1);
 
-        // An issue plus both completions on one cycle: net -1.
+        // ALL THREE on one cycle for one warp: -3 in a single edge. The
+        // counter is a sum of independent arms, so nothing about the coding
+        // makes the arms exclusive; a priority-encoded rewrite would lose two
+        // of these three and the loss would be silent.
         for (int i = 0; i < 3; i++) m.step(inc);
-        Stimulus all = ge;
+        CHECK(m.counter(m.dut.outstanding_lsu_q, 4) == 4);
+        Stimulus gxe = gx;
+        gxe.eret = true;
+        gxe.eret_warp = 4;
+        m.step(gxe);
+        CHECK(m.counter(m.dut.outstanding_lsu_q, 4) == 1);
+
+        // An issue plus all three completions on one cycle: net -2.
+        for (int i = 0; i < 3; i++) m.step(inc);
+        CHECK(m.counter(m.dut.outstanding_lsu_q, 4) == 4);
+        Stimulus all = gxe;
         all.linc = true;
         all.linc_warp = 4;
         m.step(all);
         CHECK(m.counter(m.dut.outstanding_lsu_q, 4) == 2);
+    }
+
+    SECTION("outstanding-LSU, the three edges on DIFFERENT warps at once") {
+        // The one-hot decode per edge is what makes this work, and getting it
+        // wrong is not a corner case: three warps can end an entry on the same
+        // cycle by construction, since the three edges are three unrelated
+        // structures.
+        Model m;
+        for (uint32_t w = 0; w < 3; w++) {
+            Stimulus inc;
+            inc.linc = true;
+            inc.linc_warp = w;
+            for (int i = 0; i < 2; i++) m.step(inc);
+        }
+        Stimulus s;
+        s.gdec = true;
+        s.gdec_warp = 0;
+        s.gxd = true;
+        s.gxd_warp = 1;
+        s.eret = true;
+        s.eret_warp = 2;
+        m.step(s);
+        CHECK(m.counter(m.dut.outstanding_lsu_q, 0) == 1);
+        CHECK(m.counter(m.dut.outstanding_lsu_q, 1) == 1);
+        CHECK(m.counter(m.dut.outstanding_lsu_q, 2) == 1);
+        // Untouched warps do not move.
+        for (uint32_t w = 3; w < kNumWarps; w++) {
+            CHECK(m.counter(m.dut.outstanding_lsu_q, w) == 0);
+        }
+    }
+
+    SECTION("outstanding-LSU, an x0 drop composes with an increment") {
+        // A drop can land on the very cycle the same warp issues its next
+        // global op -- the drop is registered inside the gather file and takes
+        // no stall, while issue is a separate face entirely.
+        Model m;
+        Stimulus inc;
+        inc.linc = true;
+        inc.linc_warp = 6;
+        for (int i = 0; i < 2; i++) m.step(inc);
+        Stimulus both;
+        both.linc = true;
+        both.linc_warp = 6;
+        both.gxd = true;
+        both.gxd_warp = 6;
+        m.step(both);
+        CHECK(m.counter(m.dut.outstanding_lsu_q, 6) == 2);
+    }
+
+    SECTION("outstanding-LSU, a run of x0 drops frees the whole budget") {
+        // The defect this arm closes, read as the thing the machine cares
+        // about: gather_entries loads to x0 in flight, all dropped, and the
+        // warp's counter must return to zero. Without the arm it stays at
+        // gather_entries forever and §4.3 refuses that warp's every later
+        // global op.
+        constexpr uint32_t kGatherEntries = 4;
+        Model m;
+        Stimulus inc;
+        inc.linc = true;
+        inc.linc_warp = 2;
+        for (uint32_t i = 0; i < kGatherEntries; i++) m.step(inc);
+        CHECK(m.counter(m.dut.outstanding_lsu_q, 2) == kGatherEntries);
+        for (uint32_t i = 0; i < kGatherEntries; i++) {
+            Stimulus x;
+            x.gxd = true;
+            x.gxd_warp = 2;
+            m.step(x);
+        }
+        CHECK(m.counter(m.dut.outstanding_lsu_q, 2) == 0);
     }
 }
 
@@ -529,6 +635,11 @@ TEST_CASE("Scoreboard: commits and decrements land on cycles a stall would freez
     CHECK(m.counter(m.dut.outstanding_lsu_q, 0) == 1);
     CHECK(m.pending(0) == (1u << 13));
 
+    // The x0 drop is the sharpest member of the family on a stalled cycle:
+    // unlike the gather RELEASE (which cannot fire while the arbiter is
+    // stalling, because a stalling arbiter grants nothing), the drop reads the
+    // completion level directly and does fire. It is consumed exactly once,
+    // here as anywhere.
     Stimulus s3;
     s3.cmt_valid = true;
     s3.cmt_warp = 0;
@@ -537,8 +648,8 @@ TEST_CASE("Scoreboard: commits and decrements land on cycles a stall would freez
     s3.tdec_warp = 0;
     s3.cdec = true;
     s3.cdec_warp = 0;
-    s3.gdec = true;
-    s3.gdec_warp = 0;
+    s3.gxd = true;
+    s3.gxd_warp = 0;
     m.step(s3);
     CHECK(m.counter(m.dut.outstanding_tensor_q, 0) == 1);
     CHECK(m.counter(m.dut.outstanding_copy_q, 0) == 1);
@@ -619,6 +730,15 @@ TEST_CASE("Scoreboard: randomized legal traffic matches the independent referenc
         if (hit(3)) {
             const uint32_t w = rand_warp();
             const uint32_t already = (s.gdec && s.gdec_warp == w) ? 1u : 0u;
+            if (m.ref.lsu[w] > already) {
+                s.gxd = true;
+                s.gxd_warp = w;
+            }
+        }
+        if (hit(3)) {
+            const uint32_t w = rand_warp();
+            const uint32_t already = (s.gdec && s.gdec_warp == w ? 1u : 0u) +
+                                     (s.gxd && s.gxd_warp == w ? 1u : 0u);
             if (m.ref.lsu[w] > already) {
                 s.eret = true;
                 s.eret_warp = w;
