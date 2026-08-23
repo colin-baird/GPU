@@ -398,31 +398,26 @@ TEST_CASE("SmTopHarness: four warps retire an arithmetic kernel",
 }
 
 // ===========================================================================
-// Multi-warp stores — CURRENTLY FAILING, and registered as a tripwire
+// Multi-warp stores — the cross-warp entry-tagging guard
 // ===========================================================================
 //
-// `[!shouldfail]`: this test states what the spec requires and the RTL does not
-// yet do, so Catch2 reports it green while it fails and RED once it starts
-// passing — at which point the tag comes off. It is not a skip: the DUT really
-// runs, so the arm keeps costing what it would cost anyway and cannot silently
-// rot.
-//
-// THE DEFECT. With entries from two warps live in the coalescing unit at once,
-// the §5.2 entry-retire pulse (`eret_valid_q` / `eret_warp_q`, the ONLY
-// completion a store has) names the WRONG WARP. The pulse count balances — no
+// THE HAZARD. §5.1's address generator runs a two-rank walk whose ADD rank
+// trails its SELECT rank by a cycle, and a back-to-back operation is ACCEPTED
+// on that trailing cycle — so any `op_*` pin read from the add rank names the
+// SUCCESSOR operation, not the one being walked. The meta record's warp field
+// is the field that bites: an entry tagged with the next operation's warp makes
+// §5.2's entry-retire pulse (`eret_valid_q` / `eret_warp_q`, the ONLY
+// completion a store has) name the wrong warp. The pulse count balances — no
 // event is dropped — but §8's per-warp outstanding-LSU counters do not: one
 // warp is decremented for another warp's store, underflowing its counter to its
 // all-ones value, and §4.3's LSU-outstanding gate then holds that warp
-// ineligible forever (`diag_q` reads ISO_LSU_OUTSTANDING). A single warp cannot
-// expose it, because every entry in flight then carries the same warp id and a
-// mis-tag is indistinguishable from a correct one.
+// ineligible forever (`diag_q` reads ISO_LSU_OUTSTANDING).
 //
-// The minimal reproducer is TWO warps executing ONE full-warp `sw` each: both
-// warps retire, all eight write beats reach memory with correct data, and the
-// two counters end at {0xFF, 0x01} instead of {0, 0}. The datapath is not
-// implicated — this is a scoreboard-accounting defect.
+// A single warp cannot expose it: back-to-back operations then carry the SAME
+// warp id, so the late read returns the right value by coincidence. Two warps
+// with abutting LSU walks are what separates the two.
 TEST_CASE("SmTopHarness: four warps store into disjoint regions",
-          "[rtl][sm_top][harness][!shouldfail]") {
+          "[rtl][sm_top][harness]") {
     // §6.3's arguments are whole-SM values, so the per-warp region has to be
     // derived in the kernel: each warp offsets ARG0 by warp_id << 10. That is
     // exactly the 8 rows x 128 B the S2 body writes, so the four regions tile
@@ -446,8 +441,6 @@ TEST_CASE("SmTopHarness: four warps store into disjoint regions",
     m.preload_args(mask, args_of(base));
 
     m.launch(kTextBase, mask);
-    // The budget is deliberately small: the arm is expected to hang on the
-    // defect above, and a large budget would only make the tripwire slow.
     REQUIRE(m.run(60000) == RunStatus::Completed);
     expect_clean(m);
 

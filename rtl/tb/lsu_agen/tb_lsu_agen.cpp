@@ -22,11 +22,19 @@
 //      `op_is_shared_q` is low and the `s_` face if it is high; the other face
 //      is silent for that operation.
 //   4. BUSY. `busy_q` is high on cycles P+1 .. A+BEATS and low elsewhere, so an
-//      accepted operation occupies the unit for BEATS+1 cycles and the unit is
-//      presentable again exactly BEATS+1 cycles after it accepted. The last of
-//      those cycles is the add rank's DRAIN — the select rank is finished, and
-//      the operand-hold contract has to cover it because `op_imm_q` and every
-//      meta field are still being read there.
+//      accepted operation occupies the unit for BEATS+1 cycles. The last of
+//      those cycles is the add rank's DRAIN — the select rank is finished and
+//      only the final beat's add and the meta record are still in flight.
+//   5. ABUTMENT. The state graph is back in AGEN_IDLE on that drain cycle, so a
+//      successor presented there is ACCEPTED there: the accept cadence is
+//      BEATS, not BEATS+1, and every `op_*` pin belongs to the SUCCESSOR while
+//      the previous operation's last beat and meta record are still being
+//      formed. The operand-hold contract therefore runs to the operation's LAST
+//      SELECT and no further, and everything the add rank needs is staged onto
+//      the select edge. `Model` below drives the loose BEATS+1 spacing; the
+//      abutting cases near the end of the file drive the tight one, which is
+//      the only spacing that can tell a correctly-staged unit from one reading
+//      a raw pin a cycle late.
 //
 // The record contents are arithmetic, not schedule: beat k's address half is
 // base[8k+j] + imm for j in [0, BEAT_LANES) at word j, its store half is
@@ -43,6 +51,7 @@
 #include "Vlsu_agen.h"
 #include "verilated.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <random>
@@ -429,6 +438,71 @@ void compare(const std::vector<Push>& got, const std::vector<Push>& want,
     }
 }
 
+// ---------------------------------------------------------------------------
+// THE ABUTTING CADENCE. `Model` above spaces its presentations by BEATS+1, so
+// every walk it drives starts a cycle after the previous one's add rank has
+// drained. The assembled SM is tighter than that: the state graph is back in
+// AGEN_IDLE on the drain cycle, so a waiting operation is ACCEPTED there and
+// every `op_*` pin moves to it while the previous operation's final beat and
+// meta record are still being formed. This driver reproduces that abutment —
+// one presentation every BEATS cycles, the previous operation dropped off the
+// pins the instant the next one lands — which is the only spacing under which
+// an add-rank read of a raw `op_*` pin can be told apart from a correct one.
+void run_abutting(Unit& u, const std::vector<Op>& ops, int64_t cycles) {
+    size_t next = 0;
+    int64_t next_accept = 0;
+    Op held;
+    bool holding = false;
+    for (int64_t c = 0; c < cycles; c++) {
+        u.poison_op();
+        if (next < ops.size() && c == next_accept) {
+            held = ops[next];
+            next++;
+            holding = true;
+            u.present_op(held);
+            next_accept = c + static_cast<int64_t>(kBeats);
+        } else if (holding) {
+            u.hold_op(held);
+        }
+        u.present();
+        u.sample();
+        u.advance();
+    }
+}
+
+// The push stream `run_abutting` owes for a program accepted at cycle
+// i*BEATS: BEATS beats from accept+2, and the meta record riding the last one.
+std::vector<Push> abutting_expected(const std::vector<Op>& ops, int64_t cycles) {
+    std::vector<Push> want;
+    for (size_t i = 0; i < ops.size(); i++) {
+        const int64_t a = static_cast<int64_t>(i) * static_cast<int64_t>(kBeats);
+        for (uint32_t k = 0; k < kBeats; k++) {
+            Push p;
+            p.cycle = a + 2 + static_cast<int64_t>(k);
+            p.shared_face = ops[i].is_shared;
+            p.beat = pack_beat(ops[i], k);
+            want.push_back(p);
+        }
+        Push m;
+        m.cycle = a + 1 + static_cast<int64_t>(kBeats);
+        m.shared_face = ops[i].is_shared;
+        m.is_meta = true;
+        m.meta = pack_meta(ops[i]);
+        want.push_back(m);
+    }
+    // A beat and the meta record share the final cycle; `sample()` records the
+    // beat first, and the expectation is built in that same order per walk.
+    std::vector<Push> in_window;
+    for (const Push& p : want) {
+        if (p.cycle < cycles) {
+            in_window.push_back(p);
+        }
+    }
+    std::stable_sort(in_window.begin(), in_window.end(),
+                     [](const Push& a, const Push& b) { return a.cycle < b.cycle; });
+    return in_window;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -660,6 +734,131 @@ TEST_CASE("lsu_agen: back-to-back operations run at the BEATS+1-cycle cadence",
 }
 
 // ---------------------------------------------------------------------------
+// ABUTTING WALKS — the add rank must read the operation it is ADDING, never the
+// successor already sitting on the pins
+// ---------------------------------------------------------------------------
+// Each case below abuts two or more walks at the BEATS cadence and makes every
+// op-scoped field differ between neighbours. A unit that reads a raw `op_*` pin
+// from its add rank tags the FIRST operation with the SECOND's field, and the
+// counterfactual is concrete: the meta record's warp is what §5.2's
+// entry-retire pulse names, so a mis-tag there decrements a warp that never
+// issued the store and leaks the one that did, wedging §4.3's LSU-outstanding
+// gate on both.
+
+TEST_CASE("lsu_agen: an abutting successor does not retag the meta record's warp",
+          "[rtl][lsu_agen]") {
+    // The minimal shape of the full-SM defect: two warps, one full-warp store
+    // each, walks abutting. Warp is the only field that differs, so the meta
+    // record is the single thing under test.
+    Op a = make_op(3u);
+    a.warp = 1u;
+    a.is_store = true;
+    a.is_shared = false;
+    Op b = a;
+    b.warp = 0u;
+
+    Unit u;
+    const std::vector<Op> ops = {a, b};
+    run_abutting(u, ops, 16);
+    compare(u.pushes, abutting_expected(ops, 16), "abutting warps");
+
+    // Stated again as the field itself, so a failure names the defect rather
+    // than a record mismatch: the first meta record must carry warp 1.
+    std::vector<uint64_t> metas;
+    for (const Push& p : u.pushes) {
+        if (p.is_meta) {
+            metas.push_back((p.meta >> 41) & 0x7u);
+        }
+    }
+    AGEN_CHECK(metas.size() == 2u,
+               "expected one meta record per operation, saw " << metas.size());
+    if (metas.size() == 2u) {
+        AGEN_CHECK(metas[0] == 1u,
+                   "the FIRST operation's meta record carried warp " << metas[0]
+                       << ", expected 1 — the successor accepted on the drain "
+                          "cycle retagged it");
+        AGEN_CHECK(metas[1] == 0u,
+                   "the SECOND operation's meta record carried warp " << metas[1]
+                       << ", expected 0");
+    }
+}
+
+TEST_CASE("lsu_agen: an abutting successor does not retag a walk's immediate",
+          "[rtl][lsu_agen]") {
+    // The address half of the same hazard. The add rank computes base+imm one
+    // cycle after the select, so the FINAL beat's add lands on the drain cycle
+    // — the cycle the successor's immediate reaches the pin.
+    Op a = make_op(5u);
+    a.imm = 0x00000040u;
+    Op b = make_op(6u);
+    b.imm = 0x7FFF0000u;
+    b.warp = (a.warp + 1u) & 0x7u;
+
+    Unit u;
+    const std::vector<Op> ops = {a, b};
+    run_abutting(u, ops, 16);
+    compare(u.pushes, abutting_expected(ops, 16), "abutting immediates");
+}
+
+TEST_CASE("lsu_agen: an abutting successor does not steer a walk's final beat to "
+          "the other face", "[rtl][lsu_agen]") {
+    // The routing half. `*_push_q` is qualified by the operation's face one
+    // cycle after the select, so a global walk abutted by a shared successor
+    // would push its last beat and its meta record onto the SHARED face.
+    Op a = make_op(9u);
+    a.is_shared = false;
+    a.warp = 2u;
+    Op b = make_op(10u);
+    b.is_shared = true;
+    b.warp = 5u;
+
+    Unit u;
+    const std::vector<Op> ops = {a, b};
+    run_abutting(u, ops, 16);
+    compare(u.pushes, abutting_expected(ops, 16), "abutting faces");
+
+    // The global face must carry BEATS beats plus one meta record, all of them
+    // the first operation's — a last beat that defected to the shared face
+    // shows up here as a short global stream.
+    int g_beats = 0;
+    int g_metas = 0;
+    for (const Push& p : u.pushes) {
+        if (!p.shared_face) {
+            if (p.is_meta) {
+                g_metas++;
+            } else {
+                g_beats++;
+            }
+        }
+    }
+    AGEN_CHECK(g_beats == static_cast<int>(kBeats),
+               "the global face carried " << g_beats << " beats, expected "
+                                          << kBeats);
+    AGEN_CHECK(g_metas == 1, "the global face carried " << g_metas
+                                 << " meta records, expected 1");
+}
+
+TEST_CASE("lsu_agen: a run of abutting walks keeps every operation's fields",
+          "[rtl][lsu_agen]") {
+    // The store/load mix, eight walks deep and every neighbour differing in
+    // warp, direction, face, immediate and mask at once — the general form of
+    // the three cases above.
+    std::vector<Op> ops;
+    for (uint32_t i = 0; i < 8u; i++) {
+        Op op = make_op(40u + i);
+        op.warp = (i * 3u + 1u) & 0x7u;
+        op.is_store = (i % 2u) == 0u;
+        op.is_shared = (i % 3u) == 0u;
+        op.imm = 0x100u * (i + 1u);
+        ops.push_back(op);
+    }
+
+    Unit u;
+    run_abutting(u, ops, 64);
+    compare(u.pushes, abutting_expected(ops, 64), "abutting run");
+}
+
+// ---------------------------------------------------------------------------
 // RANDOMIZED SWEEP
 // ---------------------------------------------------------------------------
 TEST_CASE("lsu_agen: randomized operations against randomized gating",
@@ -689,3 +888,4 @@ TEST_CASE("lsu_agen: randomized operations against randomized gating",
         compare(u.pushes, m.expected, "random sweep seed " + std::to_string(seed));
     }
 }
+

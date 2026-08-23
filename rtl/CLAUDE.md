@@ -26,7 +26,9 @@ The synthesizable SystemVerilog implementation of the single-SM GPU defined by
 **Two authorities:**
 
 - **Verilator is the correctness authority** — lint, module testbenches, and
-  **(planned)** the shared compliance/workload gates through a runner RTL backend.
+  the shared compliance/workload gates through the runner RTL backend
+  (`--backend=rtl`: the compliance sweep and the cross-backend kernel
+  differential run as tier-1 ctests).
   The local toolchain is installed in the devcontainer via the OSS CAD Suite
   (pinned by date in `.devcontainer/Dockerfile`; currently Verilator 5.051,
   Yosys 0.67, SymbiYosys with z3/yices/boolector/bitwuzla, plus gtkwave and
@@ -235,9 +237,9 @@ and what fraction of bugs do they find that nothing else did.
 ## Validation tiers
 
 - **Tier 1 — per-commit, local, minutes.** L0 across the tree, plus L1–L3 for
-  every unit (or cluster) the changeset touches. Once full-SM integration
-  exists, the fast RTL-backend gate subset (RISC-V compliance + synthetic
-  spec-edge kernels) **(planned)** joins tier 1. Hard gate: nothing lands red.
+  every unit (or cluster) the changeset touches. Full-SM integration
+  exists, and the fast RTL-backend gate subset (`rtl_e2e_compliance`,
+  `rtl_e2e_backend_diff`) is part of tier 1. Hard gate: nothing lands red.
 - **Tier 2 — asynchronous, hours, remote worker.** L4 fit assertions and the
   full-design Quartus fit + STA on the synthesis worker
   (`/resources/quartus_synthesis_worker.md`), via `tools/quartus_remote.py`

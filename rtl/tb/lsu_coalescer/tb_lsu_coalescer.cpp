@@ -530,6 +530,21 @@ public:
     std::vector<int64_t> claim_cycles;
     std::vector<uint32_t> claim_warps;
     std::vector<uint32_t> claim_face_tags;  // cmd_tag_q as of the claim pulse
+    // The §5.2 entry-retire pulse: the only completion a STORE or a seed-empty
+    // LOAD has, and the sole input to §4.3's per-warp LSU-outstanding
+    // decrement. Recorded as a (cycle, warp) stream so a case can assert WHICH
+    // warp each pulse named, not merely how many pulses fired.
+    std::vector<int64_t> eret_cycles;
+    std::vector<uint32_t> eret_warps;
+    // The pulse's scoreboard, kept PER WARP because that is the granularity
+    // §4.3's counter works at: a pulse that names the wrong warp balances in
+    // total and still wedges two warps, so a bare count cannot stand in.
+    std::array<int, kNumWarps> eret_expect{};
+    std::array<int, kNumWarps> eret_seen{};
+    // The same events in FIFO completion order. Entries complete in order, so a
+    // store-only scenario's pulses are a strict sequence and a case can assert
+    // WHICH warp each pulse named rather than only how many each got.
+    std::vector<uint32_t> eret_expect_seq;
     bool prev_valid = false;
     int64_t last_accept_cycle = -1;
     // The retry an outcome has just declared, with the whole command record
@@ -831,6 +846,18 @@ public:
             }
         }
 
+        // THE ENTRY-RETIRE PULSE, recorded with the warp it named. §4.3's
+        // per-warp counter is decremented by warp id, so a pulse that names the
+        // wrong warp underflows one warp's counter and leaks another's — the
+        // count alone cannot see it.
+        if (dut.eret_valid_q != 0) {
+            eret_cycles.push_back(cycle);
+            eret_warps.push_back(dut.eret_warp_q);
+            if (dut.eret_warp_q < kNumWarps) {
+                eret_seen[dut.eret_warp_q]++;
+            }
+        }
+
         // THE CLAIM BELONGS TO THE FILLING SLOT — the queue's BACK. At most one
         // per load entry, before THAT entry's first acceptance, with the
         // residual seed as the expected mask, and never while that warp's
@@ -1100,6 +1127,12 @@ public:
                 f.exp_idx++;
                 if (f.exp_idx == f.exp.size()) {
                     f.done_cycle = this_cycle;
+                    // §5.2: a STORE's final retire is its entry-retire event —
+                    // a load with live lanes is retired by its writeback.
+                    if (f.e.is_store) {
+                        eret_expect[f.e.warp]++;
+                        eret_expect_seq.push_back(f.e.warp);
+                    }
                     completed.push_back(f);
                     live.pop_front();
                     entries_done++;
@@ -1121,6 +1154,10 @@ public:
             f.exp = reference_requests(f.e);
             f.meta_pop_cycle = this_cycle;
             if (f.exp.empty()) {
+                // A seed-empty entry, EITHER direction: it arms no claim, so
+                // the pulse is its only completion (§5.2).
+                eret_expect[f.e.warp]++;
+                eret_expect_seq.push_back(f.e.warp);
                 completed.push_back(f);
             } else if (live.size() >= 2) {
                 fail("a third entry was pulled with two already in flight — "
@@ -1163,6 +1200,32 @@ public:
         advance();
     }
 
+    // The entry-retire pulse trails its completion edge by a registered cycle
+    // (and by two when a retire and a seed-empty unload share an edge), so the
+    // pulse stream is only complete a few cycles past the last completion.
+    // Every drain runs this tail before the scoreboard is read.
+    void settle_erets() {
+        for (int i = 0; i < 8; i++) {
+            step();
+        }
+    }
+
+    // Per-warp equality between the pulses the unit owed and the pulses it
+    // published. Total-count equality is deliberately NOT the check: a pulse
+    // that names the wrong warp keeps the total and still underflows one
+    // warp's §4.3 counter while leaking another's.
+    std::string eret_mismatch() const {
+        std::string out;
+        for (uint32_t w = 0; w < kNumWarps; w++) {
+            if (eret_expect[w] != eret_seen[w]) {
+                out += " warp " + std::to_string(w) + ": expected " +
+                       std::to_string(eret_expect[w]) + " entry-retire pulses, saw " +
+                       std::to_string(eret_seen[w]) + ";";
+            }
+        }
+        return out;
+    }
+
     // Runs until every pushed entry has been fully serviced, or the cap trips.
     void run_until_drained(int64_t cap, const std::string& label) {
         const int want = pushed_count;
@@ -1186,6 +1249,18 @@ public:
 // fixed number of cycles after the entry's last request retires. Scenarios that
 // want the hazard force it instead.
 void release_all_buffers(Unit& u) { u.gb_busy = 0; }
+
+// A warp-id sequence, for the entry-retire cases' failure text.
+std::string warp_seq(const std::vector<uint32_t>& v) {
+    std::string s = "[";
+    for (size_t i = 0; i < v.size(); i++) {
+        if (i != 0) {
+            s += ", ";
+        }
+        s += std::to_string(v[i]);
+    }
+    return s + "]";
+}
 
 }  // namespace
 
@@ -2174,4 +2249,179 @@ TEST_CASE("lsu_coalescer: randomized sweep with the gather hazard live",
     COAL_CHECK(full_set_cycles > 0,
                "no warp's entry set ever filled, so the start gate's set-full "
                "term was never the thing that blocked: " << full_set_cycles);
+}
+
+// ---------------------------------------------------------------------------
+// THE ENTRY-RETIRE PULSE (§5.2) — WHICH WARP, not just how many
+// ---------------------------------------------------------------------------
+// `eret_valid_q` / `eret_warp_q` is the ONLY completion a store or a seed-empty
+// load has, and §4.3's per-warp LSU-outstanding counter is decremented BY WARP
+// ID. A pulse that names the wrong warp therefore balances in total and still
+// wedges two warps at once — the one over-decremented underflows its counter to
+// all-ones and never becomes eligible again. Every case below keeps entries
+// from DIFFERENT warps live in the two slots simultaneously, which is the only
+// arrangement in which a mis-named pulse is distinguishable from a correct one.
+
+TEST_CASE("lsu_coalescer: two warps' interleaved stores each retire their own "
+          "warp", "[rtl][lsu_coal]") {
+    Unit u;
+    u.knobs.min_attempt = 5;
+    u.knobs.max_attempt = 5;
+    // Distinct lines per warp, so the two entries never share a group and the
+    // overlap is genuine rather than an artefact of identical addresses.
+    u.push(coalesced_entry_at(1, true, 1));
+    u.push(coalesced_entry_at(0, true, 5));
+    u.push(coalesced_entry_at(1, true, 2));
+    u.push(coalesced_entry_at(0, true, 6));
+    u.run_until_drained(600, "two-warp store interleave");
+    u.settle_erets();
+
+    COAL_CHECK(u.eret_mismatch().empty(),
+               "two-warp store interleave:" << u.eret_mismatch());
+    COAL_CHECK(u.eret_warps == u.eret_expect_seq,
+               "two-warp store interleave: the pulses named "
+                   << warp_seq(u.eret_warps) << ", expected "
+                   << warp_seq(u.eret_expect_seq)
+                   << " — every store's pulse must name the warp whose entry "
+                      "retired, in FIFO completion order");
+    // Non-vacuity: the overlap the case exists to create actually happened.
+    for (size_t k = 1; k < u.completed.size(); k++) {
+        COAL_CHECK(u.completed[k].meta_pop_cycle < u.completed[k - 1].done_cycle,
+                   "entry " << k << " never overlapped its predecessor, so no "
+                               "two warps were ever live in the unit together");
+    }
+}
+
+TEST_CASE("lsu_coalescer: a store retiring beside another warp's load names the "
+          "storing warp", "[rtl][lsu_coal]") {
+    // The mix that separates the retire event from the warp field: a LOAD's
+    // final retire publishes NOTHING (its writeback is the observable), so on a
+    // cycle where one slot retires a load and the other a store, the single
+    // pulse owed belongs to the STORE's warp. A unit that took the warp from
+    // whichever slot happened to be freeing names the load's warp instead.
+    Unit u;
+    u.knobs.min_attempt = 5;
+    u.knobs.max_attempt = 5;
+    u.push(coalesced_entry_at(2, false, 1));  // warp 2 LOAD  — no pulse
+    u.push(coalesced_entry_at(3, true, 5));   // warp 3 STORE — pulse names 3
+    u.push(coalesced_entry_at(3, false, 2));  // warp 3 LOAD  — no pulse
+    u.push(coalesced_entry_at(2, true, 6));   // warp 2 STORE — pulse names 2
+    release_all_buffers(u);
+    int64_t t = 0;
+    const int want = u.pushed_count;
+    while (t < 600 && u.err.empty()) {
+        u.gb_busy = 0;
+        u.step();
+        t++;
+        if (u.entries_done == want && u.dut.idle_q != 0 && !u.fifo.meta_valid()) {
+            break;
+        }
+    }
+    COAL_CHECK(u.err.empty(), "store/load mix: " << u.err);
+    for (int i = 0; i < 8; i++) {
+        u.gb_busy = 0;
+        u.step();
+    }
+
+    COAL_CHECK(u.eret_mismatch().empty(), "store/load mix:" << u.eret_mismatch());
+    COAL_CHECK(u.eret_warps == u.eret_expect_seq,
+               "store/load mix: the pulses named " << warp_seq(u.eret_warps)
+                   << ", expected " << warp_seq(u.eret_expect_seq)
+                   << " — only the two STORES owe a pulse, each naming its own "
+                      "warp");
+    COAL_CHECK(u.eret_warps.size() == 2u,
+               "store/load mix: " << u.eret_warps.size()
+                                  << " pulses fired, expected 2 — a load with "
+                                     "live lanes retires on its writeback and "
+                                     "publishes no entry-retire event");
+}
+
+TEST_CASE("lsu_coalescer: a seed-empty entry retires its own warp beside "
+          "another warp's traffic", "[rtl][lsu_coal]") {
+    // The other publishing edge: a fully inactive entry (§2.6) completes at its
+    // unload with no meta latched yet, so its warp comes from the FIFO's meta
+    // HEAD rather than from a slot. Interleaved with another warp's stores, a
+    // unit that read the wrong source names the neighbour.
+    Unit u;
+    u.knobs.min_attempt = 5;
+    u.knobs.max_attempt = 5;
+    u.push(coalesced_entry_at(4, true, 1));
+    u.push(make_entry(6, false, 0));  // warp 6, no live lane
+    u.push(coalesced_entry_at(4, true, 5));
+    u.push(make_entry(7, true, 0));   // warp 7, no live lane
+    // A seed-empty entry never enters `entries_done` — it has no request to
+    // retire — so the drain condition is the two LIVE entries plus every meta
+    // consumed, the idiom the fully-inactive case above uses.
+    int64_t t = 0;
+    while (t < 600 && u.err.empty()) {
+        u.step();
+        t++;
+        if (u.entries_done == 2 && u.dut.idle_q != 0 && !u.fifo.meta_valid()) {
+            break;
+        }
+    }
+    COAL_CHECK(u.err.empty(), "seed-empty interleave: " << u.err);
+    COAL_CHECK(u.fifo.metas_popped == 4,
+               "seed-empty interleave: only " << u.fifo.metas_popped
+                                              << " of 4 entries were consumed");
+    u.settle_erets();
+
+    COAL_CHECK(u.eret_mismatch().empty(),
+               "seed-empty interleave:" << u.eret_mismatch());
+    COAL_CHECK(u.eret_warps == u.eret_expect_seq,
+               "seed-empty interleave: the pulses named "
+                   << warp_seq(u.eret_warps) << ", expected "
+                   << warp_seq(u.eret_expect_seq));
+}
+
+TEST_CASE("lsu_coalescer: the entry-retire pulses balance per warp across the "
+          "randomized sweep", "[rtl][lsu_coal]") {
+    // The directed cases above pin named arrangements; this one holds the same
+    // per-warp invariant under retry, refusal and multi-group elections, where
+    // the two slots change hands on schedules no directed case enumerates.
+    for (uint32_t seed = 1; seed <= 6; seed++) {
+        Unit u(0xC0A10000u + seed);
+        u.knobs.retry_pct = 20;
+        u.knobs.idle_refuse_pct = 25;
+        u.knobs.dtake_rand = true;
+        std::mt19937 gen(0xBEE50000u + seed);
+
+        for (int n = 0; n < 10; n++) {
+            Entry e;
+            e.warp = gen() % kNumWarps;
+            e.dest = gen() % 32u;
+            e.is_store = (gen() % 2u) == 0u;
+            e.size = 2;
+            e.sgn = false;
+            e.mask = (gen() % 4u == 0u) ? gen() : 0xFFFFFFFFu;
+            const uint32_t base = 0x10000u + (gen() % 8u) * 0x1000u;
+            const uint32_t spread = 1u + (gen() % 6u);
+            for (uint32_t i = 0; i < kLanes; i++) {
+                e.addr[i] = base + (gen() % spread) * kLineBytes + (i % 32u) * 4u;
+                e.data[i] = gen();
+            }
+            u.push(e);
+        }
+        release_all_buffers(u);
+        u.gb_busy = 0;
+
+        int64_t t = 0;
+        const int want = u.pushed_count;
+        while (t < 20000 && u.err.empty()) {
+            u.gb_busy = 0;
+            u.step();
+            t++;
+            if (u.entries_done == want && u.dut.idle_q != 0 &&
+                !u.fifo.meta_valid()) {
+                break;
+            }
+        }
+        COAL_CHECK(u.err.empty(), "eret sweep seed " << seed << ": " << u.err);
+        for (int i = 0; i < 8; i++) {
+            u.gb_busy = 0;
+            u.step();
+        }
+        COAL_CHECK(u.eret_mismatch().empty(),
+                   "eret sweep seed " << seed << ":" << u.eret_mismatch());
+    }
 }

@@ -51,9 +51,19 @@
 // drain cycle in which the add rank finishes alone — so an operation occupies
 // the AGU for BEATS + 1 cycles counted from its accepting cycle. `busy_q`
 // covers every one of them EXCEPT the accepting cycle itself (it rises the
-// following edge); the producer's own admission rule (`op_valid_q` only while
-// `!busy_q`, one-cycle presentation) is what protects that first cycle, not
-// this flop.
+// following edge).
+//
+// THE DRAIN CYCLE IS SHARED, and that is what makes the staging below
+// load-bearing. The state graph returns to AGEN_IDLE for the drain, so a
+// waiting successor is ACCEPTED on it: the back-to-back accept cadence is
+// BEATS, the two walks overlap by one cycle, and every `op_*` pin has moved to
+// the successor while this operation's final beat and meta record are still
+// being formed. The big operand vectors are safe — a beat's slice is already
+// registered at its select — but every op-scoped SCALAR the add rank needs
+// (the immediate, the face, the meta fields) has to be staged onto the select
+// edge for the same reason. Read straight off the pins there, they name the
+// SUCCESSOR: an entry tagged with the next operation's warp makes §5.2's
+// entry-retire pulse decrement a warp that never issued it.
 //
 // Beat k's select rides cycle A+k (A = the accepting cycle) and its record is
 // pushed on cycle A+2+k. The META RECORD (warp, dest, is_store, size, signed,
@@ -110,10 +120,11 @@
 //       an unstarted one. Neither loses the operation.
 //   A2  OCCUPANCY IS BEATS + 1, NOT BEATS. The sim's `cycles_remaining_` is
 //       ceil(LANES / units) = BEATS; this unit adds the select→add pipeline's
-//       one drain cycle (see THE TWO-STAGE WALK), so `busy_q` spans BEATS + 1
-//       cycles and the back-to-back operation cadence is BEATS + 1. Beat
-//       THROUGHPUT is unchanged — the extra cycle is latency, and it buys the
-//       150 MHz closure the one-rank form did not reach.
+//       one drain cycle (see THE TWO-STAGE WALK), so an operation occupies the
+//       AGU for BEATS + 1 cycles and `busy_q` spans BEATS of them. The
+//       back-to-back accept CADENCE is unchanged at BEATS — successive walks
+//       share the drain cycle — so the extra cycle is pure latency, and it buys
+//       the 150 MHz closure the one-rank form did not reach.
 //
 // ---------------------------------------------------------------------
 // CHANNEL CONTRACTS (timing_discipline.md classification in the port list)
@@ -129,14 +140,21 @@
 //   - g_entry_free_q / s_entry_free_q: REGISTERED occupancy from each FIFO.
 //
 // INPUT CONTRACTS (unguarded — the producer owns them)
-//   - `op_valid_q` is a ONE-CYCLE presentation, made only while the unit is
-//     idle. The producer guarantees idleness by issue spacing (§5.1), not by
-//     reading `busy_q` in the same cycle.
-//   - EVERY `op_*` field is stable from the presentation cycle through the last
-//     cycle `busy_q` is high. This unit reads `op_base_q` / `op_stdata_q` lanes
-//     8..31 on cycles the presentation is long past, and reads `op_imm_q`, the
-//     meta fields and `op_is_shared_q` one cycle later still — on the add
-//     rank's drain cycle, which is the last cycle `busy_q` covers.
+//   - `op_valid_q` is a ONE-CYCLE presentation, made on any cycle the state
+//     graph is in AGEN_IDLE — which includes the previous operation's drain
+//     cycle, so a presentation may legally land while `busy_q` is still high.
+//     The producer spaces by issue rules (§5.1), not by reading `busy_q` in the
+//     same cycle.
+//   - EVERY `op_*` field is stable from the presentation cycle through the
+//     operation's LAST SELECT cycle. This unit reads `op_base_q` /
+//     `op_stdata_q` lanes 8..31 on cycles the presentation is long past, and
+//     reads `op_imm_q`, the meta fields and `op_is_shared_q` on select cycles
+//     too. Nothing is read on the add rank's drain cycle: a back-to-back
+//     successor is ACCEPTED on that cycle, so the pins name the successor
+//     there, and every op-scoped field the add rank needs is staged onto the
+//     select edge instead (`sel_imm_q` / `sel_shared_q`, and the meta record's
+//     own capture). The hold window is therefore the one the producer can
+//     actually honor while the walks abut.
 //   - Every lane's access is NATURALLY ALIGNED and lies within one 128-byte
 //     line (§5.1, §2.1). Misalignment is excluded upstream — the functional
 //     model faults at issue — so nothing here checks it.
@@ -374,16 +392,28 @@ module lsu_agen #(
         end
     end
 
+    // The op-scoped fields the ADD rank needs travel WITH the slice, captured on
+    // the same select edge. The add rank runs one cycle behind the select, and a
+    // back-to-back operation is accepted ON that drain cycle — so the `op_*` pins
+    // already name the SUCCESSOR by the time the add rank runs. Reading them
+    // there tags a completing entry with the next operation's warp, immediate and
+    // face; staging them here makes every add-rank consumer read the operation
+    // whose beat it is actually adding, whatever the producer's spacing.
+    //
     // no-reset: read only under `add_fire_q` / `add_last_q`, both of which are
     // reset below and neither of which can be set before a select has loaded
-    // the pair.
+    // the group.
     logic [BEAT_BITS-1:0] sel_base_q;
     logic [BEAT_BITS-1:0] sel_data_q;
+    logic [WORD_W-1:0]    sel_imm_q;
+    logic                 sel_shared_q;
 
     always_ff @(posedge clk) begin
         if (sel_fire) begin
-            sel_base_q <= base_beat;
-            sel_data_q <= std_beat;
+            sel_base_q   <= base_beat;
+            sel_data_q   <= std_beat;
+            sel_imm_q    <= op_imm_q;
+            sel_shared_q <= op_is_shared_q;
         end
     end
 
@@ -397,7 +427,7 @@ module lsu_agen #(
         addr_beat = '0;
         for (int unsigned l = 0; l < BEAT_LANES; l++) begin
             addr_beat[l*WORD_W +: WORD_W] = sel_base_q[l*WORD_W +: WORD_W]
-                                          + op_imm_q;
+                                          + sel_imm_q;
         end
     end
 
@@ -455,10 +485,13 @@ module lsu_agen #(
             add_fire_q <= sel_fire;
             add_last_q <= sel_last;
 
-            g_beat_push_q <= add_fire_q && !op_is_shared_q;
-            g_meta_push_q <= add_last_q && !op_is_shared_q;
-            s_beat_push_q <= add_fire_q &&  op_is_shared_q;
-            s_meta_push_q <= add_last_q &&  op_is_shared_q;
+            // `sel_shared_q` rather than the pin: during an add-rank cycle it
+            // holds the face of the operation whose beat is being added, which
+            // a back-to-back acceptance has already moved the pin off.
+            g_beat_push_q <= add_fire_q && !sel_shared_q;
+            g_meta_push_q <= add_last_q && !sel_shared_q;
+            s_beat_push_q <= add_fire_q &&  sel_shared_q;
+            s_meta_push_q <= add_last_q &&  sel_shared_q;
         end
     end
 
@@ -477,7 +510,11 @@ module lsu_agen #(
         if (add_fire_q) begin
             beat_data_q <= beat_rec;
         end
-        if (add_last_q) begin
+        // Captured on the operation's OWN last select, not on the add rank's
+        // drain cycle: the drain cycle is where a back-to-back successor is
+        // accepted, so the `op_*` pins read there name the successor. The record
+        // still stands a full cycle before `*_meta_push_q` rises.
+        if (sel_last) begin
             meta_data_q <= meta_rec;
         end
     end
