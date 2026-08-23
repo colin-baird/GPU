@@ -111,7 +111,8 @@ module synth_probe_warp_scheduler (
     localparam int unsigned F_CCW    = F_TCW    + WARP_W;
     localparam int unsigned F_GDW    = F_CCW    + WARP_W;
     localparam int unsigned F_ERW    = F_GDW    + WARP_W;
-    localparam int unsigned CTRL_W   = F_ERW    + WARP_W;          // 115
+    localparam int unsigned F_LCHW   = F_ERW    + WARP_W;
+    localparam int unsigned CTRL_W   = F_LCHW   + NW;              // 123
 
     logic [CTRL_W-1:0] ctrl_q;
 
@@ -126,6 +127,7 @@ module synth_probe_warp_scheduler (
     logic sm_quiet_q;
     logic stall_q;
     logic cmt_v_q;
+    logic lch_v_q;
     logic tcomp_v_q;
     logic ccomp_v_q;
     logic gdec_v_q;
@@ -142,6 +144,7 @@ module synth_probe_warp_scheduler (
             sm_quiet_q <= 1'b0;
             stall_q    <= 1'b0;
             cmt_v_q    <= 1'b0;
+            lch_v_q    <= 1'b0;
             tcomp_v_q  <= 1'b0;
             ccomp_v_q  <= 1'b0;
             gdec_v_q   <= 1'b0;
@@ -156,6 +159,7 @@ module synth_probe_warp_scheduler (
             sm_quiet_q <= ctrl_q[11] ^ din;
             stall_q    <= ctrl_q[13] ^ din;
             cmt_v_q    <= ctrl_q[15] ^ din;
+            lch_v_q    <= ctrl_q[25] ^ din;
             tcomp_v_q  <= ctrl_q[17] ^ din;
             ccomp_v_q  <= ctrl_q[19] ^ din;
             gdec_v_q   <= ctrl_q[21] ^ din;
@@ -209,6 +213,7 @@ module synth_probe_warp_scheduler (
     logic                               is_valid_q;
     dispatch_pkg::dispatch_bundle_t     is_bundle_q;
     logic [11:0]                        tmrow_q;
+    logic                               cps_valid_q;
     logic                               swb_valid_q;
     logic [LC_W-1:0]                    swb_deadline_q;
     logic [LC_W-1:0]                    logical_cycle_q;
@@ -265,6 +270,8 @@ module synth_probe_warp_scheduler (
         .rdz_clear                 (ctrl_r_q[F_RDZ +: NW]),
         .rc_hold                   (ctrl_r_q[F_RCH +: NW]),
         .rc_clear                  (ctrl_r_q[F_RCC +: NW]),
+        .lch_valid                 (lch_v_q),
+        .lch_warps                 (ctrl_r_q[F_LCHW +: NW]),
         .ar_valid                  (ar_valid),
         .ar_warp                   (ar_warp),
         .ar_setrpc                 (ar_setrpc),
@@ -301,6 +308,7 @@ module synth_probe_warp_scheduler (
         .is_valid_q                (is_valid_q),
         .is_bundle_q               (is_bundle_q),
         .tmrow_q                   (tmrow_q),
+        .cps_valid_q               (cps_valid_q),
         .swb_valid_q               (swb_valid_q),
         .swb_deadline_q            (swb_deadline_q),
         .logical_cycle_q           (logical_cycle_q),
@@ -351,7 +359,7 @@ module synth_probe_warp_scheduler (
     // consumer pays (the P32/P33 round-history lesson).
     localparam int unsigned CAP_W = NW                       // hd_pop
                                   + 1 + BUNDLE_W             // issue face
-                                  + 12                       // tmrow_q
+                                  + 12 + 1                   // tmrow_q + cps marker
                                   + 1 + LC_W + LC_W          // SHLD deadline
                                   + 1 + WARP_W + 4           // fault face
                                   + NW * OC_W                // diagnostics
@@ -367,7 +375,7 @@ module synth_probe_warp_scheduler (
         end else begin
             out_cap_q <= {hd_pop,
                           is_valid_q, BUNDLE_W'(is_bundle_q),
-                          tmrow_q,
+                          tmrow_q, cps_valid_q,
                           swb_valid_q, swb_deadline_q, logical_cycle_q,
                           pf_valid_q, pf_warp_q, pf_cause_q,
                           diag_q,

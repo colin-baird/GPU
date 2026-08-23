@@ -118,10 +118,9 @@
 // ---------------------------------------------------------------------
 // CHANNEL CONTRACTS (timing_discipline.md classification in the port list)
 //
-//   - op_*_q: REGISTERED forward from dispatch / operand collect. PROVISIONAL —
-//     that boundary does not exist in RTL yet (the plan's TB-driven upstream
-//     face), so this port list is the sim's `accept(DispatchInput)` shape as
-//     wires and will be revisited at operand-collect bring-up.
+//   - op_*_q: REGISTERED forward from dispatch / operand collect —
+//     `lsu_dispatch` owns that boundary (TB-driven in standalone builds), and
+//     this port list is the sim's `accept(DispatchInput)` shape as wires.
 //   - busy_q: REGISTERED backward-ish status. It is not a stall wire: the
 //     producer does not present and get refused, it spaces its presentations
 //     (the scheduler's `unit_busy_[LDST]` countdown, §5.1).

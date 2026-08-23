@@ -378,10 +378,10 @@ module copy_engine #(
     // unit; see THE FREEZE above for the beat carve-out.
     input  logic                                       stall,
 
-    // ---- descriptor accept (row 7) — PROVISIONAL -------------------------
-    // REGISTERED forward from operand collect / dispatch. That boundary does
-    // not exist in RTL yet, so this group is the sim's accept(DispatchInput)
-    // shape as wires and is revisited at operand-collect bring-up. The fields
+    // ---- descriptor accept (row 7) -----------------------------------------
+    // REGISTERED forward from operand collect / dispatch — `copy_dispatch`
+    // owns that boundary (TB-driven in standalone builds); this group is the
+    // sim's accept(DispatchInput) shape as wires. The fields
     // are the FUNCTIONAL MODEL'S RESOLVED descriptor, snapshotted at issue
     // (spec §2.7.1): a later CPSHAPE cannot retro-apply to a queued entry.
     input  logic                                       acc_valid_q,

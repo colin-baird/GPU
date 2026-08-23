@@ -74,8 +74,9 @@
 //     DISCHARGED here rather than assumed: the engine is what drives them and
 //     its own gating is what proves both.
 //
-// EVERYTHING ELSE IS EXPORTED, because its producer or consumer is a unit that
-// does not exist in RTL yet:
+// EVERYTHING ELSE IS EXPORTED, because its producer or consumer lives outside
+// this node (the dispatch shims and the issue side; TB-driven in standalone
+// builds):
 //
 //   - the engine's DISPATCH ACCEPT (`cp_acc_*`), its FIFO OCCUPANCY, its
 //     COMPLETION pulse and its writeback-stall FREEZE (`cp_stall`);
@@ -83,7 +84,7 @@
 //     Avalon-MM master, its status group, and its §2.4 SHARED-MEMORY PUSH face
 //     (which does NOT connect to the scratchpad's queue here — the AGU's
 //     beat/meta record and `smem_fifo_entry_t` are different shapes and the
-//     adapter is the absent shared-memory front end, not this node);
+//     adapter is `smem_front`, not this node);
 //   - the scratchpad's SIMT PUSH edge, its writeback edge, and its TENSOR
 //     STREAMER read edge (no streamer in this node — the mirror of
 //     `tensor_smem_cluster`, which exports the engine edge for the same
@@ -146,8 +147,8 @@ module copy_mem_smem_cluster #(
     // the ENGINE only — see FREEZE ASYMMETRY.
     input  logic                             cp_stall,
 
-    // Descriptor accept in (REGISTERED forward, PROVISIONAL — operand collect
-    // does not exist in RTL). Illegal while `cp_fifo_full_q`.
+    // Descriptor accept in (REGISTERED forward — `copy_dispatch` owns the
+    // producing boundary; TB-driven here). Illegal while `cp_fifo_full_q`.
     input  logic                             cp_acc_valid_q,
     input  logic [lsu_pkg::WARP_W-1:0]       cp_acc_warp_q,
     input  logic [31:0]                      cp_acc_g_q,

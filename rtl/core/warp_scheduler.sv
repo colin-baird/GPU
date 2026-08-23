@@ -607,9 +607,13 @@ module warp_scheduler #(
     output dispatch_pkg::dispatch_bundle_t         is_bundle_q,
 
     // ---- issue sidebands out (REGISTERED forward, all PROVISIONAL) --------
-    // Each rides BESIDE the issue face for one op and needs the same two-edge
-    // delay through operand collect that the bundle takes before its consumer
-    // sees it; that delay is the composition's, not this module's.
+    // Each rides BESIDE the issue face for one op and must reach its consumer
+    // aligned with the DISPATCH face — two edges after the ACT cycle that
+    // computed it, exactly as the bundle travels (act -> the issue register
+    // here, issue -> `opcol`'s dispatch register). The sideband's own output
+    // register below is the FIRST of those edges, so the composition owes
+    // exactly ONE more rank (the shims' `pipe_delay #(.DEPTH(1))`), and that
+    // rank is the composition's, not this module's.
     //
     // `tmrow_q` — the §2.2/§7.1 effective TMEM row of a tensor writer,
     // (tmem_base + imm12) wrapped to 12 bits ONCE. Consumer:

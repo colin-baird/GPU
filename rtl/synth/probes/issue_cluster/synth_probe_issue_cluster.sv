@@ -110,7 +110,10 @@ module synth_probe_issue_cluster (
     localparam int unsigned F_FXSW   = F_FXMM   + LANES;
     localparam int unsigned F_FXSD   = F_FXSW   + WARP_W;
     localparam int unsigned F_FXSM   = F_FXSD   + DEST_W;
-    localparam int unsigned CTRL_W   = F_FXSM   + LANES;           // 281
+    localparam int unsigned F_LCHW   = F_FXSM   + LANES;
+    localparam int unsigned F_PLW    = F_LCHW   + NW;
+    localparam int unsigned F_PLR    = F_PLW    + WARP_W;
+    localparam int unsigned CTRL_W   = F_PLR    + DEST_W;          // 297
 
     logic [CTRL_W-1:0] ctrl_q;
 
@@ -130,6 +133,8 @@ module synth_probe_issue_cluster (
     logic swb_v_q;
     logic fxm_v_q;
     logic fxs_v_q;
+    logic lch_v_q;
+    logic plw_v_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -147,6 +152,8 @@ module synth_probe_issue_cluster (
             swb_v_q    <= 1'b0;
             fxm_v_q    <= 1'b0;
             fxs_v_q    <= 1'b0;
+            lch_v_q    <= 1'b0;
+            plw_v_q    <= 1'b0;
         end else begin
             ctrl_q     <= {ctrl_q[CTRL_W-2:0], din};
             panic_q    <= ctrl_q[1]  ^ din;
@@ -162,6 +169,8 @@ module synth_probe_issue_cluster (
             swb_v_q    <= ctrl_q[21] ^ din;
             fxm_v_q    <= ctrl_q[23] ^ din;
             fxs_v_q    <= ctrl_q[25] ^ din;
+            lch_v_q    <= ctrl_q[27] ^ din;
+            plw_v_q    <= ctrl_q[29] ^ din;
         end
     end
 
@@ -176,7 +185,8 @@ module synth_probe_issue_cluster (
     localparam int unsigned D_SWB  = D_WBR  + OPERAND_W;
     localparam int unsigned D_FXM  = D_SWB  + OPERAND_W;
     localparam int unsigned D_FXS  = D_FXM  + OPERAND_W;
-    localparam int unsigned DATA_W = D_FXS  + OPERAND_W;           // 6248
+    localparam int unsigned D_PLD  = D_FXS  + OPERAND_W;
+    localparam int unsigned DATA_W = D_PLD  + 32;                  // 6280
 
     logic [DATA_W-1:0] data_q;
     always_ff @(posedge clk) begin
@@ -252,6 +262,7 @@ module synth_probe_issue_cluster (
     logic [WARP_W-1:0]              pf_warp_q;
     logic [3:0]                     pf_cause_q;
     logic [11:0]                    tmrow_q;
+    logic                           cps_valid_q;
     logic                           shld_valid_q;
     logic [LC_W-1:0]                shld_deadline_q;
     logic [LC_W-1:0]                logical_cycle_q;
@@ -293,6 +304,12 @@ module synth_probe_issue_cluster (
         .ar_imm                    (ar_imm),
         .panic_issue_inhibit       (panic_q),
         .fl_flush                  (flush_q),
+        .lch_valid                 (lch_v_q),
+        .lch_warps                 (ctrl_r_q[F_LCHW +: NW]),
+        .pl_we                     (plw_v_q),
+        .pl_warp                   (ctrl_r_q[F_PLW +: WARP_W]),
+        .pl_reg                    (ctrl_r_q[F_PLR +: DEST_W]),
+        .pl_data                   (data_r_q[D_PLD +: 32]),
         .ten_size_q                (ctrl_r_q[F_TSZ +: TSZ_W]),
         .ten_pushes_q              (ctrl_r_q[F_TPU +: TPU_W]),
         .cp_size_q                 (ctrl_r_q[F_CSZ +: CSZ_W]),
@@ -373,6 +390,7 @@ module synth_probe_issue_cluster (
         .pf_warp_q                 (pf_warp_q),
         .pf_cause_q                (pf_cause_q),
         .tmrow_q                   (tmrow_q),
+        .cps_valid_q               (cps_valid_q),
         .shld_valid_q              (shld_valid_q),
         .shld_deadline_q           (shld_deadline_q),
         .logical_cycle_q           (logical_cycle_q),
@@ -408,7 +426,7 @@ module synth_probe_issue_cluster (
                                   + 1 + BUNDLE_W              // issue face
                                   + NW * OC_W                 // diagnostics
                                   + 1 + WARP_W + 4            // fault face
-                                  + 12 + 1 + LC_W + LC_W      // sidebands
+                                  + 12 + 1 + 1 + LC_W + LC_W  // sidebands
                                   + 1 + WARP_W                // deactivation
                                   + 1 + WARP_W + DEST_W       // sb set face
                                   + 1 + WARP_W + 2 + 32 + 32  // §2.6 arm face
@@ -434,7 +452,7 @@ module synth_probe_issue_cluster (
                           is_valid_q, BUNDLE_W'(is_bundle_q),
                           diag_q,
                           pf_valid_q, pf_warp_q, pf_cause_q,
-                          tmrow_q, shld_valid_q, shld_deadline_q,
+                          tmrow_q, cps_valid_q, shld_valid_q, shld_deadline_q,
                           logical_cycle_q,
                           deact_valid_q, deact_warp_q,
                           ar_valid, ar_warp, ar_setrpc, ar_hold,

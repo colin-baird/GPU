@@ -269,9 +269,11 @@ module issue_cluster #(
     output logic [issue_pkg::WARP_W-1:0]           pf_warp_q,
     output logic [3:0]                             pf_cause_q,
     output logic [11:0]                            tmrow_q,
-    // The §2.7.1 CPSHAPE marker sideband (rides beside the issue face; needs
-    // the same two-edge operand-collect delay as the bundle before the copy
-    // dispatch shim consumes it — that delay is the composition's).
+    // The §2.7.1 CPSHAPE marker sideband (rides beside the issue face,
+    // registered on the same edge as `is_bundle_q`; the copy dispatch shim
+    // owes it ONE more rank — `pipe_delay #(.DEPTH(1))` — to arrive aligned
+    // with the dispatch face, the same total two-edge travel the bundle
+    // takes from the ACT cycle).
     output logic                                   cps_valid_q,
     output logic                                   shld_valid_q,
     output logic [LC_W-1:0]                        shld_deadline_q,

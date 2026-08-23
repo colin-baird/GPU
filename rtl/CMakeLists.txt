@@ -2866,3 +2866,91 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME synth_probe_frontend_cluster TOP synth_probe_frontend_cluster
                  FLIST synth_probe_frontend_cluster.f)
 endif()
+
+# --- Dispatch shims (spec 2.4/2.7/4.4/4.5/5.1/5.7): the four memory-side ------
+# adapters between the broadcast dispatch face and the bespoke input faces of
+# the units that have no dispatch controller of their own -- lsu_dispatch,
+# smem_front, tensor_dispatch, copy_dispatch. Registered as one self-contained
+# appended block (L0 gates + a smoke TB per shim in both X modes), the spine's
+# convention. None of them holds a storage wrapper, so 0 M10K / 0 MLAB / 0 DSP
+# by construction; lsu_dispatch's field hold is the block's only wide state.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME lsu_dispatch TOP lsu_dispatch FLIST lsu_dispatch.f)
+    add_rtl_unit(NAME smem_front TOP smem_front FLIST smem_front.f)
+    add_rtl_unit(NAME tensor_dispatch TOP tensor_dispatch
+                 FLIST tensor_dispatch.f)
+    add_rtl_unit(NAME copy_dispatch TOP copy_dispatch FLIST copy_dispatch.f)
+    # The AGEN cadence the shared face is separable at (lsu_cluster keeps
+    # AGEN_BEAT_LANES and BEAT_LANES separable everywhere but the store payload
+    # bus): a 4-lane cadence doubles the shift chain and is the elaboration
+    # path the default depth-3 chain does not cover.
+    add_rtl_unit(NAME smem_front_narrow_beat TOP smem_front FLIST smem_front.f
+                 VFLAGS -GBEAT_LANES=4)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # SMOKE coverage only (rtl/CLAUDE.md's settle-first rule -- the shims are in
+    # their exploration window): every expectation is hand-derived from
+    # spec 2.4/2.7/4.5/5.1/5.7 and the package field maps -- never the DUT and
+    # never the simulator. The full ladder (directed L1 + SVA on the enumerated
+    # contract points, L2 replay from the copy/tensor/memory captures, L3
+    # lockstep against LdStUnit / TensorUnit / CopyEngine's accept) is owed at
+    # settle. Both X modes (rule 5).
+    rtl_read_filelist(_LSU_DISPATCH_FILES lsu_dispatch.f)
+    rtl_read_filelist(_SMEM_FRONT_FILES smem_front.f)
+    rtl_read_filelist(_TENSOR_DISPATCH_FILES tensor_dispatch.f)
+    rtl_read_filelist(_COPY_DISPATCH_FILES copy_dispatch.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_lsd tb_rtl_lsu_dispatch_x${xmode})
+        add_executable(${_tb_lsd} tb/lsu_dispatch/tb_lsu_dispatch.cpp)
+        target_link_libraries(${_tb_lsd} PRIVATE catch_main)
+        target_include_directories(${_tb_lsd} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common)
+        verilate(${_tb_lsd}
+                 SOURCES ${_LSU_DISPATCH_FILES}
+                 TOP_MODULE lsu_dispatch
+                 PREFIX Vlsu_dispatch
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_lsu_dispatch_x${xmode} COMMAND ${_tb_lsd})
+
+        set(_tb_smf tb_rtl_smem_front_x${xmode})
+        add_executable(${_tb_smf} tb/smem_front/tb_smem_front.cpp)
+        target_link_libraries(${_tb_smf} PRIVATE catch_main)
+        target_include_directories(${_tb_smf} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/smem_common)
+        verilate(${_tb_smf}
+                 SOURCES ${_SMEM_FRONT_FILES}
+                 TOP_MODULE smem_front
+                 PREFIX Vsmem_front
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_smem_front_x${xmode} COMMAND ${_tb_smf})
+
+        set(_tb_tnd tb_rtl_tensor_dispatch_x${xmode})
+        add_executable(${_tb_tnd} tb/tensor_dispatch/tb_tensor_dispatch.cpp)
+        target_link_libraries(${_tb_tnd} PRIVATE catch_main)
+        target_include_directories(${_tb_tnd} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common)
+        verilate(${_tb_tnd}
+                 SOURCES ${_TENSOR_DISPATCH_FILES}
+                 TOP_MODULE tensor_dispatch
+                 PREFIX Vtensor_dispatch
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_tensor_dispatch_x${xmode} COMMAND ${_tb_tnd})
+
+        set(_tb_cpd tb_rtl_copy_dispatch_x${xmode})
+        add_executable(${_tb_cpd} tb/copy_dispatch/tb_copy_dispatch.cpp)
+        target_link_libraries(${_tb_cpd} PRIVATE catch_main)
+        target_include_directories(${_tb_cpd} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common)
+        verilate(${_tb_cpd}
+                 SOURCES ${_COPY_DISPATCH_FILES}
+                 TOP_MODULE copy_dispatch
+                 PREFIX Vcopy_dispatch
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_copy_dispatch_x${xmode} COMMAND ${_tb_cpd})
+    endforeach()
+endif()

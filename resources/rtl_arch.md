@@ -81,6 +81,8 @@ source sets.
 | `lsu_cluster.f` | `lsu_cluster` | the union of `l1_cluster.f`, `lsu_agen.f`, `lsu_addr_fifo.f`, `lsu_coalescer.f` and `lsu_gather_file.f`, deduped, in dependency order -- the whole load/store unit |
 | `copy_engine.f` | `copy_engine` | `lsu_pkg` **and** `smem_pkg` (the transport's id space and the scratchpad's write record meet in this one module -- legal because a top is a module, the same argument `tensor_smem_cluster.f` makes), then `prim_ram_sdp` (the per-lane line-buffer array) and `common/fifo_ram` (the command queue), then the unit |
 | `copy_mem_smem_cluster.f` | `copy_mem_smem_cluster` | the union of `copy_engine.f`, `lsu_cluster.f` and `smem_unit.f`, deduped; carries **both** packages, on the same argument `copy_engine.f` and `tensor_smem_cluster.f` make |
+| `lsu_dispatch.f` | `lsu_dispatch` | `dispatch_pkg` + the unit — pure logic, no prim, no common |
+| `smem_front.f` / `tensor_dispatch.f` / `copy_dispatch.f` | the three sideband-consuming shims | package(s) first, then `common/pipe_delay.sv`, then the unit (`smem_front.f` carries `lsu_pkg` + `smem_pkg`; `tensor_dispatch.f` carries `dispatch_pkg` + `tensor_pkg`) |
 | `gprf_file.f` / `opcol.f` / `wb_arbiter.f` | the spine leaves | `dispatch_pkg` first in each; `gprf_file.f` adds `prim_ram_sdp` (the 64 bank replicas); the other two are package + unit only (pure logic) |
 | `opcol_wb_cluster.f` | `opcol_wb_cluster` | the union of the three spine leaves' lists, deduped, plus the node |
 | `alu_unit.f` | `alu_unit` | `dispatch_pkg` + the unit — pure logic, no prim, no common (the round-1 `prio_lowest_oh` JALR select was deleted for the masked-OR base at round 2) |
@@ -988,6 +990,27 @@ dispatch in, FIFO occupancy out (§4.3 gate), SMEM port + ownership (§5.7 / row
   timing DEFERRED to integration-phase fit-effort work by user decision** (logic paths judged
   reasonable). Round record: `rtl/synth/probes/README.md`.
 
+### `core/tensor_dispatch.sv`
+
+The **TENSOR dispatch shim** (spec §2.2/§4.4/§4.5/§4.6.1): the adapter between the broadcast
+dispatch face and `tensor_core_cluster`'s `disp_valid_q`/`disp_cmd_q` input, which speaks
+`tensor_pkg::tensor_cmd_t` rather than a dispatch bundle. ALU/MULTIPLY/DIVIDE/SFU carry this
+translation inside their own dispatch controllers; the orchestrator takes a pre-assembled command,
+so the assembly is a named node. **Adds no cycle** — the command is a combinational assembly and
+the command queue's own push register is the capture. Self-selects on `unit == UNIT_TENSOR`, whose
+routing set is the three TMEM writers (TMMA.LO/HI, TMEMLD, TMEMZ); TMEMRD is not here (§4.5 routes
+it to the ALU, which reaches TMEM through its own `tm_req` side file). Sim mirror:
+`TensorUnit::accept` (`sim/src/timing/tensor_unit.cpp`). No storage: 0 M10K / 0 MLAB / 0 DSP.
+
+| Contract point | Value |
+|---|---|
+| Dispatch face in | `dp_valid_q`/`dp_bundle_q`/`dp_op_a_q`/`dp_op_b_q`, REGISTERED forward — `opcol`'s sideband rank plus `gprf_file`'s two read-data registers |
+| Row sideband in | `tmrow_q`, REGISTERED forward and **UNDELAYED** — `warp_scheduler` exports it beside the ISSUE face, one rank ahead of the dispatch face. **This shim owns the operand-collect delay** that the scheduler's port comment defers to the composition: one `pipe_delay #(DEPTH 1)` enabled on `!wb_stall`. Depth 1 is structural — `tmrow_q` and `is_bundle_q` are registered on the same edge, and `opcol` is a single flop rank between issue and dispatch |
+| Orchestrator face out | `disp_valid_q`/`disp_cmd_q`, REGISTERED forward; `disp_valid_q` while the command queue is full is ILLEGAL (§4.3's occupancy gate makes it impossible) |
+| `op` decode | op[1:0] = the op form, `tensor_op_e` **by value** (so the command takes it as a slice); op[2] = `tmma_hi` |
+| Operand map | Lane 0 only (§2.2/§2.7 warp-uniformity), truncated to `SMEM_ADDR_W` = 15. `a_base` = rs1's word for TMMA and TMEMLD; `b_base` = rs2's word for TMMA only — §4.4's decode-side field mux has already put TMMA's rd-field register in rs2, so no third GPRF port is implied. The unused base is **zeroed**, matching the functional model (`tensor_b_base` stays 0 for TMEMLD/TMEMZ), which keeps the face bit-identical for a later L2/L3 at this boundary |
+| Stall dedup | `wb_stall`, COMBINATIONAL backward. The take is `dp_valid_q && sel && !wb_stall`, firing on the LAST cycle of a held presentation — the cycle the sim's `commit()` gate lets the accept land, and the cycle `alu_unit`/`multiply_unit`'s capture ranks fire. No `was_stalled_q` pin: that form selects the FIRST cycle and exists for side effects re-evaluated out of a frozen INTERNAL rank, which this shim has none of |
+
 ### `core/smem_pkg.sv`
 
 Constants package for the shared-memory scratchpad (spec §5.7). Geometry (`SIZE_WORDS` 8192,
@@ -1470,6 +1493,33 @@ copy engine's write port.
   `fpga_resource_budget.md` for the resource ledger, `rtl/synth/probes/README.md` for the
   round-by-round record, and `project_status.md` § RTL Bring-Up for the P13 campaign's closing
   verdict.
+
+### `core/smem_front.sv`
+
+The **shared-memory front end** (spec §2.4/§5.1/§5.7): the adapter between `lsu_cluster`'s SHARED
+push face (`lsu_agen`'s second push face — a beat/meta record pair) and `smem_unit`'s SIMT queue
+push face (one whole `smem_pkg::smem_fifo_entry_t`). This is the piece `copy_mem_smem_cluster`'s
+header names as "the absent shared-memory front end": the two record shapes differ, so §2.4's
+routing of SHLD/SHST off the shared AGU into the scratchpad's own queue needs a node, not a wire.
+Sim mirror: `LdStUnit`'s shared-path push (`sim/src/timing/ldst_unit.cpp`'s `target_is_shared`
+selection into `TimingModel`'s `shared_mem_fifo_`), whose boundary is **entry-granular** — one whole
+`AddrGenFIFOEntry` on one cycle, with no beat structure at all. No storage wrapper: 0 M10K / 0 MLAB
+/ 0 DSP; its state is the `BEATS-1`-deep beat shift chain and two gate bits.
+
+**Why the meta cycle is the push cycle, and why that costs nothing.** `lsu_agen` presents the META
+record on the SAME CYCLE as the entry's FINAL beat push, precisely so a visible meta implies its
+beats are already queued (spec §5.1's RTL note). On that cycle every beat is therefore either
+already captured here or standing live on `s_beat_data_q`, so the whole entry is available
+combinationally and pushing it then reproduces the sim's observable cycle exactly.
+
+| Contract point | Value |
+|---|---|
+| AGU push face in | `s_beat_push_q`/`s_beat_data_q`/`s_meta_push_q`/`s_meta_data_q`, REGISTERED forward, GUARANTEED-ACCEPT — `lsu_cluster`'s `s_*` group pin for pin |
+| Beat accumulation | A chain of `BEATS-1` `pipe_delay #(DEPTH 1)` stages (the `rtl/common/` reuse rule) clocked by `s_beat_push_q`, so intervening GLOBAL-path beats on the AGU's other face never disturb it. Tap `i` is the record pushed `i+1` pushes ago; lane group `b` reads tap `BEATS-2-b`, and group `BEATS-1` reads the LIVE face |
+| Meta unpack | The `lsu_agen` packing table, restated here (third copy after `lsu_agen` and `lsu_addr_fifo` — the package layer is a forest): mask [31:0], signed [32], size [34:33], is_store [35], dest [40:36], warp [43:41]. **`is_load` is the INVERSE of the meta's `is_store`**; size and signedness are DROPPED — §2.4's scratchpad pair is word-only and the entry type has no field for them |
+| Queue push face out | `fifo_push` = `s_meta_push_q`, plus `fifo_entry` packed in `smem_fifo_entry_t`'s declaration order. Pushing while the queue is full is ILLEGAL — the entry gate below plus §4.3's issue-side occupancy gate are what make it impossible |
+| Entry gate out | `s_entry_free_q`, REGISTERED occupancy, read ONCE per operation before a walk starts. It is **not** `!fifo_full_q`: `lsu_addr_fifo`'s rule applies — an entry must be counted from its FIRST BEAT PUSH, because the AGU accepts its next operation on the same cycle its previous meta lands while `smem_unit`'s occupancy only grows at the meta. Effective occupancy = `fifo_size_q` + this cycle's meta push + the entry in assembly, registered from that next-cycle value. A concurrent POP is not visible, so the gate is CONSERVATIVE by at most one cycle in the full corner (the AGU parks in WAIT and re-reads) — it can defer a walk, never lose one, and sits inside `lsu_agen`'s already-registered A1 divergence |
+| Freeze | **None.** No `wb_stall` pin and no dedup obligation: the input is `lsu_cluster`'s push face, which `lsu_dispatch` has already deduplicated against §4.7's freeze; `lsu_cluster` has no freeze port and `smem_unit` is structurally stall-exempt (§4.7's exemption bullet) |
 
 ### `core/tensor_smem_cluster.sv`
 
@@ -2881,6 +2931,35 @@ reduction, in the `l1_cluster` / `lsu_mem_cluster` / `tensor_core_cluster` tradi
   inside `l1_data_array`, every named regression class is clear, and no cone from either conversion
   appears -- see the probe row.
 
+### `core/lsu_dispatch.sv`
+
+The **LDST dispatch shim** (spec §2.4/§4.4/§4.5/§5.1): the adapter between the broadcast dispatch
+face and `lsu_cluster`'s bespoke `op_*_q` operation face. ALU/MULTIPLY/DIVIDE/SFU carry this
+translation inside their own dispatch controllers; the LSU has no controller, so it is a named node.
+**Adds no cycle** — the presentation is a combinational function of the dispatch face, and §4.3's
+LDST occupancy gate and `unit_busy_` spacing countdown are both calibrated to that. Sim mirror:
+`LdStUnit::accept` (`sim/src/timing/ldst_unit.cpp`) — the field-for-field copy of the dispatched op
+into the AGU's pending slot. No storage wrapper: 0 M10K / 0 MLAB / 0 DSP, but the field hold below is
+the block's one wide state (2 × 1,024 b plus the meta fields) and its output select is 2 × 1,024
+2:1 muxes — a real ALM cost no fit has priced yet.
+
+**Why the shim has state.** `lsu_cluster`'s face contract has two halves: `op_valid_q` is a one-cycle
+presentation, and every other `op_*` field is stable from that cycle through the last cycle `busy_q`
+is high — the AGU keeps no copy and reads lanes 8..31 and the meta fields long after the
+presentation. The dispatch face cannot supply that (the GPRF read-data registers hold only until the
+next dispatched instruction drives new read enables, which is the very next cycle at one issue per
+cycle). So the shim holds a rank loaded on the take, and the outputs select between the LIVE face on
+the take cycle and that rank thereafter — which is what keeps the presentation cycle free of a
+register. The rank is the sim's own boundary state (`pending_entry_`), not an added stage.
+
+| Contract point | Value |
+|---|---|
+| Dispatch face in | `dp_valid_q`/`dp_bundle_q`/`dp_op_a_q`/`dp_op_b_q`, REGISTERED forward — `opcol`'s sideband rank plus `gprf_file`'s two read-data registers. No `rst_n` port (the `gprf_file` precedent): the hold rank is qualified-by-valid |
+| Operation face out | `lsu_cluster`'s `op_*_q` group pin for pin. `op_valid_q` is a ONE-CYCLE pulse; every other pin holds until the next take. The pins keep their `_q` names although the select is combinational — each is a flop output through one level of select, settled for the whole cycle (the `cmd_wbeat_q` convention) |
+| `op` decode (§4.5's LDST map) | op[1:0] → `op_size_q`, op[3] → `op_is_store_q`, op[4] → `op_is_shared_q` are plain slices; **`op_signed_q` is an INVERTED slice of op[2]** — the encoding names UNSIGNED (RV32I funct3[2]) while `lsu_cluster`'s pin asserts SIGN-EXTENSION (`l1_data_array`'s `cmd_signed_q`). Stores and the word-only scratchpad pair leave it don't-care either way |
+| Operand map | `op_base_q` = `dp_op_a_q` (rs1, the per-lane bases); `op_stdata_q` = `dp_op_b_q` (rs2, the per-lane store data — STALE, never X, for a load) |
+| Stall dedup | `wb_stall`, COMBINATIONAL backward, NOT forwarded to `lsu_cluster` (freeze-exempt). The take is `dp_valid_q && sel && !wb_stall`, firing on the LAST cycle of a held presentation — the cycle the sim's `commit()` gate lets the accept land, the cycle `alu_unit`/`multiply_unit`'s capture ranks fire, and the cycle the scheduler's own `run` advances its LDST spacing countdown. No `was_stalled_q` pin: that form selects the FIRST cycle and exists for side effects re-evaluated out of a frozen INTERNAL rank, which this shim has none of |
+
 ### `core/copy_engine.sv`
 
 The **asynchronous global->SMEM copy engine** (the COPY unit, spec §2.7 / §4.6.2): one command FIFO
@@ -3108,6 +3187,33 @@ nothing at the writeback arbiter and writing no GPRF.
   Every round has been schedule-invariant and all six present identically. Closure is estimated at
   roughly -0.1..+0.6; a miss floor-gates the unit at the final number by user decision, with 150 MHz
   re-opened at full-SM integration.
+
+### `core/copy_dispatch.sv`
+
+The **COPY dispatch shim** (spec §2.7/§4.4/§4.5/§4.6.2): `copy_engine`'s descriptor accept face,
+plus the **per-warp copy shape register file** §2.7.1 places at the dispatch point. Two jobs in one
+module because they share that file — CPSHAPE writes it, CPASYNC snapshots it. **Adds no cycle** —
+the descriptor is a combinational assembly and the engine's own push register is the capture. Sim
+mirror: `CopyEngine::accept` (`sim/src/timing/copy_engine.cpp`), which reads an ALREADY-RESOLVED
+descriptor out of the functional model's trace record; the shape file is the RTL's own realization of
+what that oracle resolved at issue, so the sim has no timing-side counterpart for it. Storage is
+`NUM_WARPS` × {32 b S, 32 b packed shape} in flops — 0 M10K / 0 MLAB / 0 DSP.
+
+**CPSHAPE is not dispatched here.** §2.7.1 routes it to the ALU as an ordinary no-`rd` arithmetic op
+(the SETRPC precedent), so on the dispatch face it is indistinguishable from any other. That is why
+`warp_scheduler` exports the `cps_valid_q` MARKER SIDEBAND (spec §2.7.1's RTL note) — the marker, not
+a decode, identifies the presentation.
+
+| Contract point | Value |
+|---|---|
+| Dispatch face in | `dp_valid_q`/`dp_bundle_q`/`dp_op_a_q`/`dp_op_b_q`, REGISTERED forward |
+| Marker sideband in | `cps_valid_q`, REGISTERED forward and **UNDELAYED** (it rides the ISSUE face). **This shim owns the operand-collect delay**, the `tmrow_q` mould: one `pipe_delay #(DEPTH 1)` enabled on `!wb_stall`. Depth 1 is structural, and the enable is load-bearing — a delay that advanced during a freeze would put the marker on the frozen bundle and write a shape from an unrelated instruction's operands |
+| Launch face in | `lch_valid`, §2.7.1's reset clause — clears every warp's entry, so a CPASYNC with no preceding CPSHAPE sees R = L = 0 and fails §2.7.2's legality rules at issue rather than copying nothing silently. The per-warp launch set is not read: the whole file belongs to the launching kernel |
+| Shape write (§2.7.1) | On a marked presentation, LANE 0 of the two operand vectors: rs1 = S (global row stride), rs2 = the packed shape, stored VERBATIM (mode [31:28], R [27:16], L [15:0]) and sliced at the snapshot — bit-identical to the sim's `copy_shape_packed` and kernel_cc's `GPU_CP_SHAPE_PACK` |
+| Descriptor face out | `copy_engine`'s `acc_*` group pin for pin: `acc_g_q` = lane 0 of rs1 (global source base G), `acc_d_q` = lane 0 of rs2 (SMEM destination base D), `acc_s_q`/`acc_l_q`/`acc_r_q`/`acc_mode_q` from the warp's shape entry. The engine's 16/12/4-bit widths are exactly the packed fields', so the slice is the whole conversion. `acc_valid_q` while the engine's FIFO is full is ILLEGAL (§4.3's occupancy gate) |
+| Ordering | Structural, not arbitrated: single-issue through a single-slot in-order operand collector means a CPSHAPE (UNIT_ALU) and a CPASYNC (UNIT_COPY) can never present together, so a warp's shape write always lands at an edge strictly before its next CPASYNC reads it (§2.7.1's program order), and a later CPSHAPE cannot retro-apply because the snapshot goes into the engine's FIFO entry. Different warps use different entries |
+| Legality | NOT checked here. §2.7.2 makes it an ISSUE-time fault (PANIC_COPY_DESC, cause 0xB) and `copy_engine`'s input contracts assume it |
+| Stall dedup | `wb_stall`, COMBINATIONAL backward. Both effects gate on `!wb_stall` and fire on the LAST cycle of a held presentation — the sim's commit cycle. A repeated shape write would rewrite the same entry harmlessly but would also mask the write from the slot behind it. No `was_stalled_q` pin (same argument as the other three shims) |
 
 ### `core/copy_mem_smem_cluster.sv`
 
@@ -3587,7 +3693,8 @@ already sees it, and a configured warp count below `NUM_WARPS` leaves the remain
 count; reset stays all-active as the stand-in for standalone harnesses that never pulse the face.
 `cps_valid_q` rides beside the issue face marking a dispatched CPSHAPE — which on the dispatch
 face is an ordinary no-`rd` ALU op — for the copy dispatch shim's per-warp shape file (the
-`tmrow_q` mould, same composition-owned two-edge operand-collect delay).
+`tmrow_q` mould; registered here on the issue edge, owed ONE composition rank —
+`pipe_delay #(.DEPTH(1))` in the copy dispatch shim — to arrive aligned with the dispatch face).
 
 **Three ranks, ELIG then SELECT then ACT — and the TWO-DEEP HEAD FACE is what makes registering
 eligibility legal.** A rank boundary between reading a warp's entry and selecting it means
@@ -3799,7 +3906,7 @@ on a flop-only interior change — so P44's standing numbers describe an earlier
 | Shadow clears in | `bs_clear` (the ALU's correct-resolve, a real pin at composition) and `rdz_clear` (fetch's redirect-applied — **PROVISIONAL**), COMBINATIONAL backward, both exempt from the freeze |
 | Residency in | `deact_valid_q`/`deact_warp_q` — ECALL's §6.5 retirement. **PROVISIONAL**: `opcol` gains the face at composition. Reset is ALL-ACTIVE (kernel-launch residency is the host interface's) and `fl_flush` does not touch it |
 | Copy shape — NOT here | §2.7.1's `{S, R, L, mode}` file is DISPATCH-side state and is not in this module: CPSHAPE writes it from two GPR operand VALUES and CPASYNC snapshots them, so both effects live where operand values first exist (§4.4). The single-slot IN-ORDER operand collector makes the program order exact there — a same-warp CPSHAPE issued at N (dispatching N+2) is seen by a CPASYNC issued at N+1 (dispatching N+3), the case an issue-stage snapshot gets wrong. What the issue stage keeps for a CPASYNC is `cinc_*` (§8) and the copy-FIFO occupancy gate (§4.3) |
-| Sidebands out | `tmrow_q` (the §2.2/§7.1 effective row of a tensor writer); `swb_valid_q`/`swb_deadline_q` + `logical_cycle_q` (the §4.3/§4.7 reserved-SHLD deadline and its clock). All REGISTERED, all **PROVISIONAL** — each needs the same two-edge operand-collect delay its bundle takes. `smem_unit` ships with NO deadline-hold face (row 30b), so the reservation is implemented in full (slot, deferral, predictor) and only the hold is missing; the sim's "deadline 0 = unreserved" sentinel does not transplant to a modular clock, hence the explicit valid bit |
+| Sidebands out | `tmrow_q` (the §2.2/§7.1 effective row of a tensor writer); `swb_valid_q`/`swb_deadline_q` + `logical_cycle_q` (the §4.3/§4.7 reserved-SHLD deadline and its clock). All REGISTERED — each is registered on the issue edge and owes ONE composition rank (`pipe_delay #(.DEPTH(1))` in its consuming shim) to arrive aligned with the dispatch face. `smem_unit` ships with NO deadline-hold face (row 30b), so the reservation is implemented in full (slot, deferral, predictor) and only the hold is missing; the sim's "deadline 0 = unreserved" sentinel does not transplant to a modular clock, hence the explicit valid bit |
 | Fault face out | `pf_valid_q`/`pf_warp_q`/`pf_cause_q`, REGISTERED, **PROVISIONAL** (the panic controller is D5-deferred). §4.8.3 hardware cause 0x2 for INVALID; 0x0 for EBREAK, which is NOT the architectural cause — §4.8.2 has the controller read `r31` lane 0 from the GPRF, a port this stage does not have |
 | Panic control in | `panic_issue_inhibit` (COMBINATIONAL, top-of-cycle, row 23) and `fl_flush` (REGISTERED). An inhibited cycle mutates nothing but the logical clock and HOLDS the issue face, mirroring the sim — the controller's same-cycle flush is what discards it (§4.8.1 steps 2-3 are one cycle), which is a TB-legality obligation while the controller is deferred |
 | Flush scope (D5) | Clears the scheduling state (shadow, barrier, the WINNER RECORD, issue face + sidebands, fault face, diagnostics, bitmap, countdowns, pointer, logical clock, predictor) — clearing the record is what stops a decision taken in the §4.8.1 boundary window from ever acting. Does NOT clear `active_q` (§4.8.1 step 6 is the controller's, after the drain), `tmem_base_q` (§6.6's launch clear), or THE FOUR ISSUED TOTALS — no RTL producer has a flush port, so clearing one half of a modular pair would corrupt the difference for the rest of the run (a deliberate deviation from the sim's full `reset()`) |
@@ -4246,6 +4353,10 @@ Never synthesized. Three layers: per-unit directed suites (L1), the workload tra
 | `tb/copy_engine/` | `tb_copy_engine.cpp` | **SMOKE only**: a transport model built from `lsu_mem_if`'s SM face (unconditional read acceptance, four id/index-tagged beats per line in issue order, **metadata head standing on the SAME cycle as a read's last beat**, which is what `lsu_mem_if` actually does and modelling it a cycle late is how a model hides a read-during-write bug in the unit it checks), a scratchpad write-port stub and the provisional dispatch/completion faces, against the DESCRIPTOR expanded by hand from spec §2.7.2/§4.6.2/§5.7 -- covering line reads per row with no reuse, `ceil(L/64)` groups per row, each word placed at the source slot equal to its destination bank with `row = (d >> 6) & 0x1FF`, out-of-range words dropped all-zero. 14 cases: a LINEAR descriptor whose rows straddle two covering lines (so every group straddles two buffer entries), a row spanning THREE covering lines whose entry walk crosses two slot boundaries, the row-start/front-row-landing OVERLAP cycle (a read-slot gate pins the walker so the window holds one entry when the last response pops, and the first group must be presented three cycles later -- the acquire path's P+3, one cycle of read-during-write margin plus the two priming reads -- the fix for a readiness predicate that read the newest row's unissued count there), a TILE descriptor whose group spans four swizzled tile rows, the clamp-tolerant OOB drop with a partially valid group, FIFO-order completion with warp tags across three descriptors from warps 1, 5 and 6, command-FIFO fill, the in-flight budget capping reads at `COPY_MAX_INFLIGHT`, cache priority on the shared read slot, never truncating a draining `SHST`, the top-of-unit freeze, §5.3.4's idle-engine inertness, a SINGLE-COVERING-LINE row starting in its line's UPPER half (the shape in which the formatter's first entry read names exactly the entry that line's last beat writes), and reset. **2,083 assertions per mode**, both X modes. (The count fell against the pre-composition 2,912 with no loss of coverage: the descriptor's spec expansion moved into `tb/copy_common/`, which reports a reference bank collision once rather than asserting bijectivity per kept word.) |
 | `tb/copy_mem_smem_cluster/` | `tb_copy_mem_smem_cluster.cpp` | **SMOKE only, and the composed kind**: the copy engine, the whole LSU (and the L1 and transport inside it) and the scratchpad in one simulation against `tb/mem_common/`'s Avalon slave -- the first rung at which the §5.3.4 two-client read slot and the §5.7 engine write grant have real producers on BOTH sides. The reference is `tb/copy_common/copy_ref.h` plus a flat byte array, and the scratchpad is read back THROUGH ITS OWN SIMT LOAD PORT, so a copy word in the wrong bank, the wrong row or nowhere is a wrong lane value. **Four disjoint address regions** (copy source / SIMT load / SIMT store in memory, copy dest / SHST dest in the scratchpad) keep every comparison independent of an ordering §5.4 declines to guarantee. 5 scenarios: LINEAR + TILE end to end with a mid-line source offset, a three-covering-line row, the single-line upper-half row and an OOB-clamped tail; copy traffic concurrent with sixteen cold SIMT load misses plus four SAME-LINE chaining pairs on the shared slot (the chained allocate is what makes the yield term's merge factor live, so the drift guard is not vacuous on half of what it pins); copy writes concurrent with a queued SHST stream; a seed-swept randomized soak (`COPY_CLUSTER_SWEEP_SEED`, the `tb/l1_cluster/` precedent) mixing both modes with SIMT and SHST traffic under a STORMING bus; and reset mid-traffic. **Five handshake invariants run on every cycle of every scenario**: the cache's request flop equalling last cycle's yield term (the drift guard on `l1_cluster`'s re-derivation of `l1_mshr`'s staging expression), no double-claim on the read slot (a copy request stands only if the cache did not stage one the cycle before), id-range disjointness on the response pops, records only under the committed grant, and acquire only against an idle write port. The copy-region read addresses are checked as an ORDERED list at the Avalon face, so a request the slot mux dropped is a missing entry as well as a descriptor that never completes. **12,715 assertions per mode**, both X modes |
 | `tb/lsu_cluster/` | `tb_lsu_cluster.cpp` | **SMOKE only**, the composed END-TO-END gate: the whole LSU from the dispatch face to the Avalon pins and back to the writeback request, against flat physical + architectural reference memories; eleven scenario families and the four end-to-end latency equalities (21/28/56/28, front-end share 13). It carries the same §5.2 apparatus as `tb/l1_cluster/`: an `undef_` byte map beside `ref_`, filled as each operation's lanes are applied in ascending order (one legal outcome, not the contract); undefined bytes skipped by the data comparisons and by nothing else, with byte enables and every neighbouring byte still exact; `make_lanes_agree()` for the carve-out arm; and `undef_bytes_` asserted zero wherever a scenario did not ask for a collision, so an operation builder that started colliding is caught rather than quietly masking its own checks. Its rotated coalesced builders already exercise N = 8 walks; the four pinned end-to-end latencies use rot = 0 exclusively (N = 4), a dependence the TB now records in place so a rotated stimulus cannot silently invalidate a pinned constant. 21 cases, 33,907 assertions, both X modes |
+| `tb/lsu_dispatch/` | `tb_lsu_dispatch.cpp` | **SMOKE only** (exploration window): expectations hand-derived from `dispatch_pkg`'s LDST `op` field map and `lsu_cluster`'s presentation/hold contract — never the DUT, never the sim. Self-select over all seven foreign units (each carrying an `op` that would decode as a shared store), all five global LOAD forms and all three STORE forms, SHLD/SHST on the shared path, the inverted `op_signed_q` slice, the field hold standing through idle poison and other units' traffic, the §4.7 freeze consumed exactly once on the non-frozen cycle, back-to-back accepts, and a stall between two accepts. 9 cases, 305 assertions, both X modes |
+| `tb/smem_front/` | `tb_smem_front.cpp` | **SMOKE only** (exploration window): expectations hand-derived from `lsu_agen`'s beat/meta packing, its meta-on-the-final-beat ordering invariant, and `smem_pkg::smem_fifo_entry_t`'s field order — never the DUT, never the sim. Four-beat SHST and SHLD assembled whole (all 32 lane addresses and store words, in lane order) with the `is_load`/`is_store` inversion, gapped beats, three back-to-back entries, `fifo_push` proven to be exactly the meta push, and three entry-gate arms pinning first-beat accounting: the gate open at DEPTH−2, closed on the cycle AFTER a first beat at DEPTH−1, and the meta cycle counting its own entry across the commit boundary. 9 cases, 459 assertions, both X modes |
+| `tb/tensor_dispatch/` | `tb_tensor_dispatch.cpp` | **SMOKE only** (exploration window): expectations hand-derived from `dispatch_pkg`'s TENSOR `op` map, `tensor_pkg::tensor_cmd_t`'s field order and §2.2/§2.7's lane-0 rule — never the DUT, never the sim. Self-select over all seven foreign units (TMEMRD's ALU home is the edge case), TMMA.LO/HI with both bases, TMEMLD with `b_base` zeroed and TMEMZ with both zeroed, the 15-bit scratchpad truncation, the row sideband proven one rank late (with a decoy row driven on the dispatch cycle) and proven to be a pipe over consecutive slots, and a freeze holding the push AND the sideband so the command lands once with its row intact. 8 cases, 61 assertions, both X modes |
+| `tb/copy_dispatch/` | `tb_copy_dispatch.cpp` | **SMOKE only** (exploration window): expectations hand-derived from spec §2.7's instruction table, §2.7.1's packed-shape layout and reset clause, and the lane-0 rule — never the DUT, never the sim. Reset leaving all eight warps' shapes zero, self-select over all seven foreign units, CPSHAPE→CPASYNC for LINEAR and TILE with the field extremes, the marker proven to name its own dispatch cycle (a decoy CPSHAPE-shaped bundle on the marker's own cycle), per-warp independence with interleaved writes, a later CPSHAPE not retro-applying, `lch_valid` clearing every entry and the file working again after, a held CPASYNC enqueuing exactly once, a held CPSHAPE writing once without shadowing the slot behind it, and **a marker issued behind a FROZEN dispatch not landing on it** — the case the delay's enable exists for. 10 cases, 268 assertions, both X modes |
 
 Every reference model is written from the module header and the spec, **never from observed DUT
 behavior**; the mutants' shared discipline is stated identically in every `*_mut.sv` header (one

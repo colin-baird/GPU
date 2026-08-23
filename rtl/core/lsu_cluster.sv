@@ -29,10 +29,10 @@
 // ---------------------------------------------------------------------
 // THE SIX FACES THAT CROSS THIS BOUNDARY
 //
-//   - DISPATCH / OPERAND COLLECT in (`op_*_q`, `busy_q` out). PROVISIONAL:
-//     that boundary does not exist in RTL, so this is `lsu_agen`'s port group
-//     verbatim — the sim's `accept(DispatchInput)` shape as wires — and it
-//     will be revisited at operand-collect bring-up. Its two producer-owned
+//   - DISPATCH / OPERAND COLLECT in (`op_*_q`, `busy_q` out) — `lsu_dispatch`
+//     owns that boundary (TB-driven in standalone builds); this is
+//     `lsu_agen`'s port group verbatim, the sim's `accept(DispatchInput)`
+//     shape as wires. Its two producer-owned
 //     contracts travel with it unchanged and are restated in the port list.
 //   - SHARED-MEMORY PUSH out (`s_*`). §2.4 routes SHLD/SHST off the same AGU
 //     into the scratchpad's own queue (§5.7); the SMEM cluster is not part of
@@ -43,8 +43,8 @@
 //     Wires only here; the arbitration and its contracts live one level down
 //     (`l1_cluster`'s THE SECOND TRANSPORT CLIENT), where the transport is.
 //   - AVALON-MM (§5.6.1), `l1_cluster`'s verbatim.
-//   - WRITEBACK REQUEST out (`wbr_*_q`, `wbr_accept` in). PROVISIONAL in the
-//     same sense: §4.7's writeback arbiter does not exist in RTL, so this is
+//   - WRITEBACK REQUEST out (`wbr_*_q`, `wbr_accept` in): §4.7's writeback
+//     arbiter is `issue_cluster`'s (not composed here), and this is
 //     `lsu_gather_file`'s half of that boundary as §5.2.1 states it.
 //   - STATUS out. The composed quiescence condition plus the observables the
 //     absent neighbours will read (§4.3's issue gate reads the FIFO occupancy

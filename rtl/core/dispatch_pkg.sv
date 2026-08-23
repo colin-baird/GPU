@@ -203,10 +203,12 @@ package dispatch_pkg;
     // LB/LH/LW/LBU/LHU) and STORE (opcode 0x23, SB/SH/SW) plus the scratchpad
     // pair SHLD/SHST (custom-2 / custom-3, funct3 0x2, §2.4).
     //
-    // The bit positions are chosen so lsu_cluster's four op inputs —
-    // op_size_q[1:0], op_signed_q, op_is_store_q, op_is_shared_q — are plain
-    // SLICES of this field with no logic anywhere between decode and the
-    // unit's face. Field map:
+    // The bit positions are chosen so lsu_cluster's op inputs are slices of
+    // this field: op_size_q[1:0], op_is_store_q and op_is_shared_q are plain
+    // SLICES with no logic between decode and the unit's face, and
+    // op_signed_q is the one INVERTED slice — op[2] carries funct3[2]'s
+    // UNSIGNED polarity while the LSU pin asserts sign-extension, so the
+    // dispatch shim holds the single inverter. Field map:
     //   op[1:0]  access size, the RV32I funct3[1:0] encoding: 00 byte,
     //            01 half, 10 word (11 is unreachable — RV32 has no
     //            doubleword access).
