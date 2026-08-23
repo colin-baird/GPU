@@ -641,9 +641,16 @@ module warp_scheduler #(
     // exactly ONE more rank (the shims' `pipe_delay #(.DEPTH(1))`), and that
     // rank is the composition's, not this module's.
     //
-    // `tmrow_q` — the §2.2/§7.1 effective TMEM row of a tensor writer,
-    // (tmem_base + imm12) wrapped to 12 bits ONCE. Consumer:
-    // `tensor_cmd_fe`'s effective_row.
+    // `tmrow_q` — the §2.2/§7.1 effective TMEM row, (tmem_base + imm12)
+    // wrapped to 12 bits ONCE. It rides EVERY dispatched bundle, because §2.5
+    // resolves the base against all four TMEM row references and they do not
+    // share a consumer: the three WRITERS (`TMMA`/`TMEMLD`/`TMEMZ`) reach
+    // `tensor_cmd_fe`'s effective_row through the tensor dispatch shim, while
+    // the READER (`TMEMRD`) is a §4.5 ALU special-class op and reaches TMEM
+    // through `alu_unit`'s `tm_req_row` side file. Loading the register on the
+    // dispatched bundle rather than on a writer-only qualifier is what covers
+    // both; the value is don't-care on any other op's slot, and every consumer
+    // qualifies it with its own op decode.
     output logic [11:0]                            tmrow_q,
     // `cps_valid_q` — the §2.7.1 CPSHAPE marker: this issue slot's bundle is
     // a CPSHAPE, which dispatches to the ALU as an ordinary no-rd op and is
@@ -2448,10 +2455,10 @@ module warp_scheduler #(
     assign bundle_d = {a_warp, ae.pc, ae.unit, ae.op, ae.has_rd,
                        ae.rd, ae.rs1, ae.rs2, ae.imm, ae_mask};
 
-    // The §2.2/§7.1 effective TMEM row of a tensor writer. The base cannot
-    // have moved under it: only one op is selected per cycle, so a TMEMBASE
-    // could not have been selected on the same cycle as this writer, and every
-    // earlier one has landed by now.
+    // The §2.2/§7.1 effective TMEM row of a TMEM row reference — the three
+    // writers and `TMEMRD` alike. The base cannot have moved under it: only
+    // one op is selected per cycle, so a TMEMBASE could not have been selected
+    // on the same cycle as this op, and every earlier one has landed by now.
     logic [11:0] act_tmrow;
     logic [11:0] act_base;
     always_comb begin
@@ -2619,9 +2626,13 @@ module warp_scheduler #(
         end
     end
 
-    // no-reset: `tmrow_q` is consumed only alongside a tensor-writer bundle.
+    // no-reset: `tmrow_q` is consumed only alongside a TMEM-referencing
+    // bundle. The enable is the bundle's own (`act_dispatch`), not a
+    // writer-only qualifier: `TMEMRD` resolves against the same base (§2.5)
+    // and dispatches to the ALU, so a writer-only load would leave its slot
+    // carrying an unrelated op's row (port comment).
     always_ff @(posedge clk) begin
-        if (act && rec_inc[PC_TEN]) begin
+        if (act_dispatch) begin
             tmrow_q <= act_tmrow;
         end
     end

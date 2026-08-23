@@ -133,6 +133,7 @@ void reset(Valu_unit& dut) {
     dut.rst_n = 0;
     dut.dp_valid_q = 0;
     dut.jn_valid = 0;
+    dut.tmrow_dp_q = 0;
     dut.wb_stall = 0;
     dut.was_stalled_q = 0;
     tick(dut);
@@ -483,8 +484,14 @@ TEST_CASE("alu_unit: TMEMRD queries at EX0, reads the provisional row face "
 
     Bundle b = alu_bundle(op_special(false));
     b.rd = 12;
-    b.imm = 0x0000'0234u;  // raw row immediate
+    // The bundle carries the RAW row literal decode shipped (spec sec 4.5);
+    // the sideband carries the issue-resolved (tmem_base + literal) row. They
+    // are driven to DIFFERENT values here because the row the unit queries
+    // with is the resolved one -- taking the literal would read a based warp's
+    // rows as if its base were zero (spec sec 2.2/2.5).
+    b.imm = 0x0000'0034u;
     drive_dp(dut, b, nullptr, nullptr);
+    dut.tmrow_dp_q = 0x234;
     dut.eval();
     CHECK(dut.tm_req == 1);          // EX0: the query
     CHECK(dut.tm_req_row == 0x234);
@@ -839,13 +846,14 @@ TEST_CASE("alu_unit: a CSR read and a TMEMRD are distinct special sub-ops "
     Valu_unit dut;
     reset(dut);
 
-    // T: the CSR (lane_id, warp 5, rd 7). T+1: the TMEMRD (rd 8, row
-    // 0x123) one cycle behind it in the same pipeline.
+    // T: the CSR (lane_id, warp 5, rd 7). T+1: the TMEMRD (rd 8, resolved
+    // row 0x123) one cycle behind it in the same pipeline.
     Bundle bc = alu_bundle(op_csr(kCsrLaneId));
     bc.warp = 5;
     bc.rd = 7;
-    bc.imm = 0x0000'0123u;   // would be a row immediate for a TMEMRD
+    bc.imm = 0x0000'0023u;   // would be a row literal for a TMEMRD
     drive_dp(dut, bc, nullptr, nullptr);
+    dut.tmrow_dp_q = 0x123;
     dut.eval();
     CHECK(dut.tm_req == 0);            // T: the CSR raises no row query
     tick(dut);
@@ -853,8 +861,9 @@ TEST_CASE("alu_unit: a CSR read and a TMEMRD are distinct special sub-ops "
     Bundle bt = alu_bundle(op_special(false));
     bt.warp = 5;
     bt.rd = 8;
-    bt.imm = 0x0000'0123u;
+    bt.imm = 0x0000'0023u;
     drive_dp(dut, bt, nullptr, nullptr);
+    dut.tmrow_dp_q = 0x123;
     dut.eval();
     CHECK(dut.tm_req == 1);            // T+1: the TMEMRD does
     CHECK(dut.tm_req_row == 0x123);

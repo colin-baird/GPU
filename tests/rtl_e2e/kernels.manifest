@@ -49,3 +49,43 @@ name=s8_tensor_small    elf=${BUILD_DIR}/tests/rtl_e2e/s8_tensor_small.elf    wa
 # Four warps driving the async copy engine: CPSHAPE/CPASYNC/CPWAIT/BARRIER/SHLD.
 # The source block is host-seeded: word n = 0xC0DE0000 + n, n in [0, 256).
 name=s9_cpasync         elf=${BUILD_DIR}/tests/rtl_e2e/s9_cpasync.elf         warps=4  args=0x30000,0x27000    data=${MANIFEST_DIR}/data/s9_source.bin@0x30000  dump=0x27000:0x200
+
+# One warp, two tile matmuls over DIFFERENT operand tiles back to back. Unlike
+# the LO/HI pair in s8, the second command names its own operands, so a machine
+# that streamed it off the first command's staged tile pair produces a wrong
+# block rather than the right answer by coincidence.
+name=s11_tensor_two_tiles  elf=${BUILD_DIR}/tests/rtl_e2e/s11_tensor_two_tiles.elf  warps=1  args=0x40000            dump=0x40000:0x1000
+
+# ---------------------------------------------------------------------------
+# HELD OUT OF THE SWEEP -- each of the two entries below is a REPRODUCER for a
+# known RTL defect that is still open, so enabling either one turns the
+# cross-backend gate red. Both programs build with the rest (they are in the
+# CMake program list) and both are byte-exact under the perf_sim self-check;
+# only their manifest entries are commented out. Re-enable each entry in the
+# same changeset that fixes its defect -- that is what makes the fix a gate.
+#
+#   s10_tensor_warps8 -- the TMEM row-parity issue gate (spec sec 4.3/7.1) is
+#   evaluated one rank too early in warp_scheduler.sv: the term is consumed in
+#   the SELECT rank while the read it predicts happens two cycles after the ACT
+#   rank, so the published two-cycles-ahead drain parity answers for the wrong
+#   cycle. A TMEMRD then issues into a claimed port, tensor_mem denies it, and
+#   the ALU captures the previous row. Needs >= 2 warps: one warp's accumulate
+#   drain has to be running while another's readback issues.
+#
+#   s12_tensor_stage_visibility -- a warp's own operand-staging SHSTs are not
+#   ordered against its later TMMA's operand fetch. With no instruction between
+#   the last store and the TMMA, the fill reads scratchpad rows the store has
+#   not reached yet and the tile product comes out scaled by the fraction of
+#   operand rows that did land. One warp is enough.
+# ---------------------------------------------------------------------------
+
+# Eight warps driving eight independent tile matmuls concurrently, into eight
+# disjoint TMEM row ranges named through the per-warp TMEMBASE register: the
+# orchestrator under contention, with each warp's readback racing its
+# neighbours' accumulate drains.
+# name=s10_tensor_warps8  elf=${BUILD_DIR}/tests/rtl_e2e/s10_tensor_warps8.elf  warps=8  args=0x40000            dump=0x40000:0x4000
+
+# One warp staging both operand tiles and issuing its TMMA with NOTHING between
+# the last SHST and the tensor op -- the tightest form of the same-warp
+# ordering every tensor kernel relies on.
+# name=s12_tensor_stage_visibility  elf=${BUILD_DIR}/tests/rtl_e2e/s12_tensor_stage_visibility.elf  warps=1  args=0x40000            dump=0x40000:0x800

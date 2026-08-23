@@ -121,11 +121,20 @@
 //               are NOT pulsed here — a flushed warp's shadow clear rides
 //               the redirect consumer (§4.2, FetchStage-equivalent).
 //   tm_req/tm_row  the §4.6 TMEMRD side-file read. tm_req/tm_req_row
-//               present during EX0 (the RAW row immediate; the per-warp
-//               TMEMBASE add and the §4.3 parity-port schedule are the
-//               tensor front end's at composition); tm_row stands during
-//               EX3 — the producer's window is EX0→EX3, three full cycles —
-//               held through a stall re-presentation.
+//               present during EX0; tm_row stands during EX3 — the
+//               producer's window is EX0→EX3, three full cycles — held
+//               through a stall re-presentation. The §4.3 parity-port
+//               schedule is the tensor front end's at composition.
+//
+//               tm_req_row is `tmrow_dp_q`, NOT the bundle's `imm`. §2.5's
+//               per-warp `TMEMBASE` applies to `TMEMRD` exactly as it does to
+//               the three TMEM writers, and §4.5 states that decode ships the
+//               RAW row literal in `imm[11:0]` while the ISSUE stage performs
+//               the add — so the resolved row reaches this unit on the
+//               scheduler's sideband and the literal is never a row. Taking
+//               `imm` here would read a based warp's rows as if its base were
+//               zero, which is another warp's accumulator region under §9.1's
+//               set-once idiom.
 //
 // IDENTITY CSR READS (§6.4, encoded as the §4.5 special class's CSR sub-op).
 // Every one of the three values is a CONSTANT VECTOR: lane i's lane_id is
@@ -178,6 +187,16 @@ module alu_unit (
     // TMEMRD row face (PROVISIONAL — tensor composition; header note).
     // tm_req/tm_req_row out (COMBINATIONAL forward, EX0); tm_row in (the
     // row's 32 words, standing during EX3).
+    //
+    // tmrow_dp_q in (REGISTERED forward, §2.2/§2.5/§7.1): the issue-resolved
+    // effective TMEM row `(tmem_base[warp] + imm12) & 0xFFF`, already delayed
+    // by the composition to stand ALIGNED WITH THE DISPATCH FACE — the
+    // scheduler's `tmrow_q` rides one rank ahead, beside the issue face, and
+    // the operand-collect rank between the two faces belongs to the
+    // composition (`warp_scheduler`'s sideband port comment). Meaningful only
+    // while the dispatched bundle is a TMEMRD; this unit qualifies it with
+    // its own decode below.
+    input  logic [11:0]                            tmrow_dp_q,
     output logic                                   tm_req,
     output logic [11:0]                            tm_req_row,
     input  logic [dispatch_pkg::OPERAND_W-1:0]     tm_row,
@@ -302,10 +321,11 @@ module alu_unit (
         end
     end
 
-    // TMEMRD row query (provisional; the raw row immediate, during EX0 —
-    // header note: the producer has the full EX0→EX3 span for its read).
+    // TMEMRD row query, during EX0 — header note: the producer has the full
+    // EX0→EX3 span for its read. The row is the ISSUE-RESOLVED effective row
+    // off the sideband (§2.2/§2.5), never the bundle's raw literal.
     assign tm_req     = exec && is_tmemrd;
-    assign tm_req_row = dp_bundle_q.imm[11:0];
+    assign tm_req_row = tmrow_dp_q;
 
     // ---- the EX0 rank (gated by the freeze) ---------------------------------
     // LANE_REPL: the broadcast controls land in FOUR REGISTERED band

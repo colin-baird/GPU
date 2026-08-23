@@ -28,6 +28,14 @@
         .insn i 0x0b, 0x4, x0, x0, 0
     .endm
 
+    # ---- Per-warp TMEM base register (custom-2 funct3=0x1, spec sec 2.5) ----
+    # Issue-consumed, immediate-only: latches tmem_base[warp] <- \imm, after
+    # which every TMEM row reference by this warp resolves to
+    # (tmem_base + row_imm) & 0xFFF. Requires a full active mask.
+    .macro TMEMBASE imm
+        .insn i 0x5b, 0x1, x0, x0, \imm
+    .endm
+
     # ---- All-resident-warp barrier (custom-2 funct3=0x0, spec sec 2.5) ----
     # Consumed at issue; no architectural effect. Pre-barrier SHSTs (across all
     # warps) are visible to post-barrier consumers. Provides NO tensor ordering

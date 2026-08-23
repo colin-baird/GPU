@@ -15,6 +15,21 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### GPT-2 `--rtl` bench path: two OPEN tensor-path defects with held-out differential entries, and the TMEMBASE fix's probe refits are SYNTH-PENDING
+- **Date:** 2026-08-23
+- **Commit:** (this change)
+- **What changed:** (1) The TMEMRD/TMEMBASE conformance fix (`warp_scheduler` `tmrow_q` load qualifier, `issue_cluster` composition `pipe_delay` rank, `alu_unit` `tmrow_dp_q` port) plus its probe-top/TB collateral. (2) Three new `tests/rtl_e2e` micro-programs: `s11_tensor_two_tiles` ACTIVE in the manifest (one warp, two matmuls over distinct operand tiles); `s10_tensor_warps8` and `s12_tensor_stage_visibility` HELD OUT of the sweep (commented manifest entries under a HELD OUT block) because each is a deterministic reproducer for a still-open defect.
+- **Why untested / open:** `s10` reproduces the SELECT-rank parity-gate inversion (the §4.3 two-ahead TMEM parity consumed one rank early by the RTL's ELIG/SELECT/ACT split — remedy is a user decision: re-time settled `tensor_drain` to a three-ahead parity, or an ACT-rank veto that costs the issue slot). `s12` reproduces the staging-`SHST`→same-warp-`TMMA` RAW ordering gap (a spec gap — §5.7 states only the WAR direction; escalated). **Each held-out entry must be re-enabled in the changeset that fixes its defect.** Until both close, `gpt2_prefill_cc_bench --rtl` (and the decode benches) remain MISMATCH — the `--rtl` golden gates are a manual diagnostic, not a registered ctest.
+- **SYNTH-PENDING:** the fix adds a 12-bit `pipe_delay` rank to `issue_cluster`, a port + mux term to `alu_unit`, and widens `tmrow_q`'s load qualifier in `warp_scheduler` — the P35 (alu_unit), P43 (warp_scheduler) and P44 (issue_cluster) harvested figures are stale as measurements again (expected.json gates unchanged: ~24 flops move no M10K/MLAB/DSP count).
+- **Test priority:** high — both defects have deterministic single-file reproducers already written; the fixes are blocked on user decisions, not on test authoring.
+
+### GPT-2 bench RTL launch seam (`tests/common/rtl_launch_runner.h`, harness `BackingStore` interface, `--rtl` flags): test infrastructure with no tests of its own
+- **Date:** 2026-08-23
+- **Commit:** (this change)
+- **What changed:** `SmTopHarness` gained a pluggable `BackingStore` interface (internal `ByteStore` default — runner backend and smoke suite bit-for-bit unchanged); `tests/common/rtl_launch_runner.h` adapts the sim's FlatMemory to it and runs one launch per fresh harness instance (the exact RTL mirror of the sim path's fresh-TimingModel-per-launch over persistent memory, and the shape the harness's one-launch contract requires); `launch_sequencer.h` gained a launch-runner override hook plus the `GPU_SIM_LAUNCH_DUMP=1` per-launch cycle line (emitted identically by both paths); the three flagship GPT-2 benches parse `--rtl`.
+- **Why untested:** the seam is test infrastructure — its verification is that launch 1 of the prefill chain (loads, stores, SFU, divergence — no tensor/copy) is byte-identical sim-vs-RTL through the shared store, and that the sim path is bit-identical with the override unset (verified on `gpt2_prefill_cc_synth`). No ctest registers an `--rtl` run yet: the tensor defects above keep it red, and a Verilator-gated multi-minute bench is a tier-2 candidate, not tier-1.
+- **Test priority:** medium — register the smallest green `--rtl` bench configuration as an opt-in ctest once the two open defects close.
+
 ### Runner RTL backend (`--backend=rtl`): end-to-end gates lit and RED — three open DUT defects, and the ctest gate is registered over the currently-green subset only
 - **Date:** 2026-08-22
 - **Commit:** (this change)

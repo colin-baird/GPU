@@ -62,7 +62,8 @@ module synth_probe_alu_unit (
     // ---- narrow stimulus: valids, controls, the JOIN face ------------------
     localparam int unsigned F_JN_PC = 0;
     localparam int unsigned F_JN_N  = F_JN_PC + 32;
-    localparam int unsigned CTRL_W  = F_JN_N + JOIN_N_W;   // 37
+    localparam int unsigned F_TMROW = F_JN_N + JOIN_N_W;
+    localparam int unsigned CTRL_W  = F_TMROW + 12;        // 49
 
     logic [CTRL_W-1:0]   ctrl_q;
     logic [BUNDLE_W-1:0] bundle_q;
@@ -117,17 +118,20 @@ module synth_probe_alu_unit (
     (* dont_merge *) logic [DATA_W-1:0]   data_r_q;
     (* dont_merge *) logic [31:0]         jn_pc_r_q;
     (* dont_merge *) logic [JOIN_N_W-1:0] jn_n_r_q;
+    (* dont_merge *) logic [11:0]         tmrow_r_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             bundle_r_q <= '0;
             data_r_q   <= '0;
             jn_pc_r_q  <= '0;
             jn_n_r_q   <= '0;
+            tmrow_r_q  <= '0;
         end else begin
             bundle_r_q <= bundle_q;
             data_r_q   <= data_q;
             jn_pc_r_q  <= ctrl_q[F_JN_PC +: 32];
             jn_n_r_q   <= ctrl_q[F_JN_N +: JOIN_N_W];
+            tmrow_r_q  <= ctrl_q[F_TMROW +: 12];
         end
     end
 
@@ -160,6 +164,7 @@ module synth_probe_alu_unit (
         .jn_outcome    (dispatch_pkg::alu_join_e'(jn_out_q)),
         .jn_next_pc    (jn_pc_r_q),
         .jn_drain_n    (jn_n_r_q),
+        .tmrow_dp_q    (tmrow_r_q),
         .tm_req        (tm_req),
         .tm_req_row    (tm_req_row),
         .tm_row        (data_r_q[D_TM +: OPERAND_W]),

@@ -46,8 +46,11 @@
 // NO LOGIC LIVES HERE. The only non-instantiation statements are the packed
 // client-major assembly of the arbiter's three-wide fixed-client vectors
 // (§4.7's port shape) and the deactivation-warp alias — fan-wiring, not
-// behavior. Storage is the members': 64 M10K (`gprf_file`'s bank replicas)
-// and nothing else — 0 MLAB, 0 DSP.
+// behavior. The one member beyond the seven units is a `pipe_delay`: the
+// single rank that carries the scheduler's §2.2 TMEM row sideband from the
+// issue face to the dispatch face, where `alu_unit`'s `TMEMRD` query reads it
+// (its own comment at the instantiation). Storage is the members': 64 M10K
+// (`gprf_file`'s bank replicas) and nothing else — 0 MLAB, 0 DSP.
 module issue_cluster #(
     parameter int unsigned NUM_WARPS = issue_pkg::NUM_WARPS,
 
@@ -558,6 +561,32 @@ module issue_cluster #(
     // The two composed execution units (§4.5/§4.6/§4.7)
     // =========================================================================
 
+    // ---- the TMEM row sideband's operand-collect rank ----------------------
+    // `warp_scheduler` publishes the §2.2 issue-resolved effective row BESIDE
+    // its issue face, one rank ahead of the dispatch face, and states that the
+    // rank closing that gap belongs to the composition. This node is that
+    // composition for `TMEMRD`: it holds both the scheduler and the ALU, and
+    // the ALU's `tm_req_row` is a combinational read off the dispatch face, so
+    // the sideband owes exactly the one rank `opcol` puts between them.
+    //
+    // The enable is `!wb_stall` — the same wire that freezes `opcol`'s
+    // sideband rank and the GPRF read enables — so the row holds with the
+    // dispatch presentation it shadows and a held `TMEMRD` re-queries the same
+    // row on every cycle of the hold. The tensor dispatch shim owns the
+    // identical rank on its own path (`tensor_dispatch`'s `tmrow_delay`); the
+    // two consumers sit at the same face and neither can read the other's.
+    logic [11:0] tmrow_dp_q;
+
+    pipe_delay #(
+        .WIDTH (12),
+        .DEPTH (1)
+    ) u_tmrow_delay (
+        .clk (clk),
+        .en  (!wb_stall),
+        .d   (tmrow_q),
+        .q   (tmrow_dp_q)
+    );
+
     alu_unit u_alu (
         .clk                  (clk),
         .rst_n                (rst_n),
@@ -569,6 +598,7 @@ module issue_cluster #(
         .jn_outcome           (jn_outcome),
         .jn_next_pc           (jn_next_pc),
         .jn_drain_n           (jn_drain_n),
+        .tmrow_dp_q           (tmrow_dp_q),
         .tm_req               (tm_req),
         .tm_req_row           (tm_req_row),
         .tm_row               (tm_row),

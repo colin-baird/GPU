@@ -20,7 +20,10 @@ set(RTL_E2E_PROGRAMS
     s6_muldiv_sfu
     s7_barrier
     s8_tensor_small
-    s9_cpasync)
+    s9_cpasync
+    s10_tensor_warps8
+    s11_tensor_two_tiles
+    s12_tensor_stage_visibility)
 
 set(RTL_E2E_ELFS "")
 foreach(prog IN LISTS RTL_E2E_PROGRAMS)
