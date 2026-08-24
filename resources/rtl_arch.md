@@ -4395,8 +4395,21 @@ and not a constant.
   sequence of dispatched PCs is an exact execution trace, because the §4.3 branch shadow makes it
   impossible for a wrong-path instruction to reach dispatch. **Owed:** the full ladder at the
   node's boundaries once the members settle (directed L1 + SVA, L2 replay, L3 lockstep).
-- **Fit: NOT SUBMITTED.** No probe top exists for this node; every resource figure above is
-  derived from the members' own harvests. `SYNTH-PENDING`.
+- **Fit: P48 HARVESTED 2026-08-24 -- THE WHOLE SM FITS THE LARGEST CYCLONE V.** The probe
+  (`rtl/synth/probes/submit_sm_top.sh`, job `rtl-sm-top-a9`) fits `sm_top` itself -- no probe
+  top, every port but `clk` virtual, the file set read from `rtl/sm_top.f` at project time -- on
+  the E-series A9 `5CEBA9F31C7` (113,560 ALM / 342 DSP / 1,220 M10K, speed grade 7 at the C7
+  85 C slow corner), because the A6 target cannot hold the composition before area optimization.
+  **Fitter Successful at 71,504 ALM (63%) / 105,301 regs / 267 M10K / 220 MLAB / 270 DSP**;
+  round 1 placed but failed ROUTING on one hot-spot until `wb_stall` (21K fan-out) and `rst_n`
+  were promoted to global networks (physical-only QSF divergence, recorded in the probe's
+  setup.tcl). The composed storage sums are CLEAN (m10k one below the members' 268 -- two
+  `tensor_cmd_fe` command-FIFO blocks synthesized away in context; mlab 220 exact); the DSP
+  count is NOT the members' 126 -- the array's 3-per-block packing is pressure-dependent and
+  does not happen at 79% of the A9. Timing is deep red as one architectural family (worst
+  -17.6 ns; the exec-completion -> `wb_stall` -> `reconv_stack` -> §4.2 redirect -> fetch pick ->
+  `im_raddr` single-cycle cone). Numbers and the per-round story: `resources/project_status.md`
+  § RTL Bring-Up Status and the P48 row of `rtl/synth/probes/README.md`.
 
 ### `core/sm_top.sv`
 
@@ -4454,8 +4467,21 @@ into the form its consumer's port declares.
   **Owed:** shared-memory ops, CPASYNC descriptors and TMMA tiles through the shims (the rest of
   the behavioural ladder), and the full rungs -- directed L1 + SVA at this node's boundaries,
   L2 replay, L3 lockstep -- once the members settle.
-- **Fit: NOT SUBMITTED.** No probe top exists for this node; every resource figure above is
-  derived from the members' own harvests. `SYNTH-PENDING`.
+- **Fit: P48 HARVESTED 2026-08-24 -- THE WHOLE SM FITS THE LARGEST CYCLONE V.** The probe
+  (`rtl/synth/probes/submit_sm_top.sh`, job `rtl-sm-top-a9`) fits `sm_top` itself -- no probe
+  top, every port but `clk` virtual, the file set read from `rtl/sm_top.f` at project time -- on
+  the E-series A9 `5CEBA9F31C7` (113,560 ALM / 342 DSP / 1,220 M10K, speed grade 7 at the C7
+  85 C slow corner), because the A6 target cannot hold the composition before area optimization.
+  **Fitter Successful at 71,504 ALM (63%) / 105,301 regs / 267 M10K / 220 MLAB / 270 DSP**;
+  round 1 placed but failed ROUTING on one hot-spot until `wb_stall` (21K fan-out) and `rst_n`
+  were promoted to global networks (physical-only QSF divergence, recorded in the probe's
+  setup.tcl). The composed storage sums are CLEAN (m10k one below the members' 268 -- two
+  `tensor_cmd_fe` command-FIFO blocks synthesized away in context; mlab 220 exact); the DSP
+  count is NOT the members' 126 -- the array's 3-per-block packing is pressure-dependent and
+  does not happen at 79% of the A9. Timing is deep red as one architectural family (worst
+  -17.6 ns; the exec-completion -> `wb_stall` -> `reconv_stack` -> §4.2 redirect -> fetch pick ->
+  `im_raddr` single-cycle cone). Numbers and the per-round story: `resources/project_status.md`
+  § RTL Bring-Up Status and the P48 row of `rtl/synth/probes/README.md`.
 
 ## `rtl/formal/` -- SVA properties and their binds
 

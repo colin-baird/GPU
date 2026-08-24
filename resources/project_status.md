@@ -2,7 +2,30 @@
 
 > **What this document is.** The current-state synthesis of the project: shipped capabilities, flagship measured numbers, bottleneck rankings, standing caveats, and the register of verdicts (measured negatives, superseded findings, retired mechanisms). It is **rewritten in place** whenever a plan closes out or a flagship number moves — it describes *now*, never a history. Design history and the full argument behind every verdict live in the plan docs under `/project-plans/` (`archived/` once closed) and in git; architecture truth lives in [`gpu_architectural_spec.md`](gpu_architectural_spec.md).
 >
-> **As of:** 2026-08-23, **THE FLAGSHIP GPT-2 BENCHES RUN BIT-EXACT ON THE RTL.** The three
+> **As of:** 2026-08-24, **THE WHOLE SM FITS AND ROUTES — on the largest Cyclone V, not the
+> project target.** The first full-SM fit (P48, job `rtl-sm-top-a9`) places and routes `sm_top`
+> on the E-series A9 `5CEBA9F31C7` (113,560 ALM / 342 DSP / 1,220 M10K, speed grade 7, C7 85 C
+> slow corner): **fitter Successful at 71,504 ALM (63%) / 105,301 regs / 267 M10K / 220 MLAB /
+> 270 DSP, 1:23 h fit** — the DE-10 Nano A6 cannot hold the composition before area optimization
+> (~170% of its ALMs, 270 vs 112 DSP). Three findings. (1) **The composed storage sums are
+> clean** — m10k one below the members' 268 (two `tensor_cmd_fe` command-FIFO blocks synthesized
+> away in context), mlab 220 exact — but **DSP is 270, not the members' 126: the array's
+> 3-per-block packing is PRESSURE-DEPENDENT** and does not happen at 79% of the A9's 342, so the
+> A6's DSP budget rests on a packing the A6's own scarcity must force (P4's keep-barrier
+> question, now with a measured no-pressure answer). (2) **Routability at full scale needed the
+> global network**: round 1 placed but the router quit on one hot-spot (peak 73% vs the 38–49%
+> of every successful cluster probe) with `wb_stall` (21K fan-out) and `rst_n` (5.4K) on general
+> fabric; promoting both to global lines (physical-only QSF) routed it. (3) **Timing is deep red
+> as ONE architectural mega-family, not the three parked leaf campaigns**: worst setup
+> **−17.6 ns** (TNS −834K, hold clean), and effectively all 5,000 worst pairs are the
+> single-cycle cone **exec-unit completion (`dv_due_q`/`fx_valid_q`) → `wb_stall` →
+> `reconv_stack` resolve → §4.2 `rdr_target` → decode compare → fetch eligibility/pick →
+> `im_raddr`** — 23.9 ns of data path on the worst, of which ~8 ns is the promotion's own
+> serial double global insertion (both `wb_stall` duplicates on chained globals; the cone is
+> still ~−9 ns net of that tax). This is the composed-cluster posture's deferred bill arriving
+> as a single addressable family: the redirect/stall spine, not a diffuse thousand-path fog.
+> Reports: `rtl/synth/probes/results/rtl-sm-top-a9/`; the per-round story is the P48 row of
+> `rtl/synth/probes/README.md`. Previously, as of 2026-08-23, **THE FLAGSHIP GPT-2 BENCHES RUN BIT-EXACT ON THE RTL.** The three
 > GPT-2 multi-launch chains (`gpt2_prefill_cc`, `gpt2_decode_gen_cc`, `gpt2_decode_batch_cc`)
 > gained a `--rtl` mode (one fresh `SmTopHarness` per launch over the sim's own FlatMemory as
 > the shared Avalon backing store) and **all three pass their bit-exact goldens on the Verilated
@@ -310,8 +333,11 @@ status, panic observe) are harness-driven at the exact attach points the future 
 plane will take. `SmTopHarness` + the runner `rtl` backend close the loop: **compliance 46/46,
 kernel differential 8/8 byte-exact, both standing tier-1 ctests**; full regression 825/825 in
 both X modes; the whole tree is Quartus A&E-clean (the A&E screen itself caught two latent
-multi-frontend defects — see the Test-Yield Log). No sm_top fit exists yet (`SYNTH-PENDING`) and
-timing/area fixup is the explicitly deferred next campaign. The integration-era defect yield and
+multi-frontend defects — see the Test-Yield Log). **The sm_top fit EXISTS as of 2026-08-24 (P48, harvested): the whole SM fits the largest
+Cyclone V (`5CEBA9F31C7`) at 71,504 ALM / 267 M10K / 220 MLAB / 270 DSP, routed only after
+`wb_stall`/`rst_n` moved to global networks, timing −17.6 ns as the single
+exec→`wb_stall`→reconv→redirect→fetch family — see the As-of header block for the three
+findings**; timing/area fixup on the A6 target remains the explicitly deferred next campaign. The integration-era defect yield and
 each catching gate are in the Test-Yield Log; the section below records the composition steps in
 sequence.
 
