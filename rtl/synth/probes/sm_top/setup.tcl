@@ -88,6 +88,14 @@ set_instance_assignment -name VIRTUAL_PIN ON -to dp_bundle_q*
 # synchronous rst_n that is free; for the mid-cycle backward `wb_stall` it is
 # the routability-first posture of a fit-exists probe, re-opened if this node
 # ever campaigns timing.
-set_instance_assignment -name GLOBAL_SIGNAL ON -to "sm_outer_cluster:u_outer|issue_cluster:u_issue|wb_arbiter:u_wb_arbiter|wb_stall*"
+# Only the final broadcast LUT rides a global. The wildcard form promoted BOTH
+# synthesis duplicates (`wb_stall~0`, 9 fan-out, feeding `wb_stall~1`, 21K), so
+# every redirect-spine path paid TWO chained ~2.8 ns global insertions in one
+# combinational window; the 9-fan-out hop belongs on fabric. The exact name is
+# a synthesis-duplicate name and is stable while the netlist is: if a resynth
+# renames it, this lands in Ignored Assignments and the route regresses to the
+# round-1 failure -- re-derive the name from the fit report's high-fan-out
+# table rather than widening back to the wildcard.
+set_instance_assignment -name GLOBAL_SIGNAL ON -to "sm_outer_cluster:u_outer|issue_cluster:u_issue|wb_arbiter:u_wb_arbiter|wb_stall~1"
 set_instance_assignment -name GLOBAL_SIGNAL ON -to rst_n
 project_close

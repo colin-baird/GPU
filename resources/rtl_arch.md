@@ -4407,7 +4407,7 @@ and not a constant.
   `tensor_cmd_fe` command-FIFO blocks synthesized away in context; mlab 220 exact); the DSP
   count is NOT the members' 126 -- the array's 3-per-block packing is pressure-dependent and
   does not happen at 79% of the A9. Timing is deep red as one architectural family (worst
-  -17.6 ns; the exec-completion -> `wb_stall` -> `reconv_stack` -> §4.2 redirect -> fetch pick ->
+  -13.2 ns at round 3, -17.6 with a redundant second global hop; the exec-completion -> `wb_stall` -> `reconv_stack` -> §4.2 redirect -> fetch pick ->
   `im_raddr` single-cycle cone). Numbers and the per-round story: `resources/project_status.md`
   § RTL Bring-Up Status and the P48 row of `rtl/synth/probes/README.md`.
 

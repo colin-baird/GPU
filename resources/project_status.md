@@ -17,12 +17,15 @@
 > of every successful cluster probe) with `wb_stall` (21K fan-out) and `rst_n` (5.4K) on general
 > fabric; promoting both to global lines (physical-only QSF) routed it. (3) **Timing is deep red
 > as ONE architectural mega-family, not the three parked leaf campaigns**: worst setup
-> **−17.6 ns** (TNS −834K, hold clean), and effectively all 5,000 worst pairs are the
+> **−13.2 ns** (round 3; −17.6 at round 2; hold clean), and effectively all 5,000 worst pairs are the
 > single-cycle cone **exec-unit completion (`dv_due_q`/`fx_valid_q`) → `wb_stall` →
 > `reconv_stack` resolve → §4.2 `rdr_target` → decode compare → fetch eligibility/pick →
-> `im_raddr`** — 23.9 ns of data path on the worst, of which ~8 ns is the promotion's own
-> serial double global insertion (both `wb_stall` duplicates on chained globals; the cone is
-> still ~−9 ns net of that tax). This is the composed-cluster posture's deferred bill arriving
+> `im_raddr`** — 19.6 ns of data path on round 3's worst: 1.2 ns of launch→stall LUTs, 3.9 ns
+> for the ONE global insertion, **12.9 ns of consumer logic after the stall lands**, 1.6 ns
+> of M10K address setup (round 2 paid a second, serial global insertion — trimming it was
+> +4.4 ns; the reconv-launched frontend tail with no stall head sits at −12.5). The
+> registered-stall design that removes the head is drafted in
+> `project-plans/calmly-latching-curlew.md`. This is the composed-cluster posture's deferred bill arriving
 > as a single addressable family: the redirect/stall spine, not a diffuse thousand-path fog.
 > Reports: `rtl/synth/probes/results/rtl-sm-top-a9/`; the per-round story is the P48 row of
 > `rtl/synth/probes/README.md`. Previously, as of 2026-08-23, **THE FLAGSHIP GPT-2 BENCHES RUN BIT-EXACT ON THE RTL.** The three
@@ -335,7 +338,7 @@ kernel differential 8/8 byte-exact, both standing tier-1 ctests**; full regressi
 both X modes; the whole tree is Quartus A&E-clean (the A&E screen itself caught two latent
 multi-frontend defects — see the Test-Yield Log). **The sm_top fit EXISTS as of 2026-08-24 (P48, harvested): the whole SM fits the largest
 Cyclone V (`5CEBA9F31C7`) at 71,504 ALM / 267 M10K / 220 MLAB / 270 DSP, routed only after
-`wb_stall`/`rst_n` moved to global networks, timing −17.6 ns as the single
+`wb_stall`/`rst_n` moved to global networks, timing −13.2 ns (round 3) as the single
 exec→`wb_stall`→reconv→redirect→fetch family — see the As-of header block for the three
 findings**; timing/area fixup on the A6 target remains the explicitly deferred next campaign. The integration-era defect yield and
 each catching gate are in the Test-Yield Log; the section below records the composition steps in
