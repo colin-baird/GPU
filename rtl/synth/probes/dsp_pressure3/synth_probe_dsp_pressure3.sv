@@ -72,7 +72,11 @@ module synth_probe_dsp_pressure3 (
     logic                     tl_wen_q;
     logic                     w_v_q;
     logic                     a_v_q;
-    logic                     t_stall_q;
+    // tensor_array takes the §4.7 freeze as one replica per PE row. The bank
+    // is replicated here too, and kept unmerged, so the array's clock-enable
+    // structure under this probe is the one the SM builds.
+    localparam int T_STALL_REPL = tensor_pkg::TENSOR_ARRAY_DIM;
+    (* dont_merge *) logic [T_STALL_REPL-1:0] t_stall_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             ctrl_q    <= '0;
@@ -84,7 +88,7 @@ module synth_probe_dsp_pressure3 (
             tl_wen_q  <= 1'b0;
             w_v_q     <= 1'b0;
             a_v_q     <= 1'b0;
-            t_stall_q <= 1'b0;
+            t_stall_q <= '0;
         end else begin
             ctrl_q    <= {ctrl_q[CTRL_W-2:0], din};
             bundle_q  <= {bundle_q[2*BUNDLE_W-2:0], ctrl_q[7]};
@@ -95,7 +99,7 @@ module synth_probe_dsp_pressure3 (
             tl_wen_q  <= ctrl_q[15] ^ din;
             w_v_q     <= ctrl_q[17] ^ din;
             a_v_q     <= ctrl_q[19] ^ din;
-            t_stall_q <= ctrl_q[21] ^ din;
+            t_stall_q <= {T_STALL_REPL{ctrl_q[21] ^ din}};
         end
     end
 

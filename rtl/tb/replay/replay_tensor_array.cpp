@@ -31,12 +31,20 @@
 #include "boundary_trace.h"
 #include "replay_schedule.h"
 #include "replay_support.h"
+#include "stall_pin.h"
 
 #include <cstdint>
 #include <iostream>
 #include <map>
 #include <sstream>
 #include <vector>
+
+// tensor_array takes the §4.7 freeze as one replica per PE row; every replica
+// carries the same level, and all of them must be driven.
+template <>
+struct rtl_replay::StallReplicas<Vtensor_array> {
+    static constexpr int kBits = rtl_replay::kTensorArrayStallReplicas;
+};
 
 namespace {
 
@@ -185,7 +193,7 @@ int main(int argc, char** argv) {
 
     Vtensor_array dut;
     dut.rst_n = 0;
-    dut.stall = 0;
+    rtl_replay::drive_stall(dut, false);
     dut.w_row_valid_q = 0;
     dut.a_row_valid_q = 0;
     pack_row(Row8{}, dut.w_row_data_q);
@@ -215,7 +223,7 @@ int main(int argc, char** argv) {
         dut.a_row_valid_q = in.a_valid ? 1 : 0;
         pack_row(in.w_row, dut.w_row_data_q);
         pack_row(in.a_row, dut.a_row_data_q);
-        dut.stall = freeze ? 1 : 0;
+        rtl_replay::drive_stall(dut, freeze);
 
         dut.clk = 0;
         dut.eval();

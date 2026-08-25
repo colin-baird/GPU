@@ -37,7 +37,10 @@ module tensor_stage_sva #(
     parameter int unsigned SLOTS       = 2,
     parameter int unsigned DIM         = 16,
     parameter int unsigned BANKS       = 16,
-    parameter int unsigned ADMIT_DEPTH = 12
+    parameter int unsigned ADMIT_DEPTH = 12,
+    // The unit's §4.7 freeze replica count: one per tile store plus one for
+    // its control state (tensor_stage.sv's FREEZE map).
+    parameter int unsigned TS_STALL_REPL = 2 * SLOTS + 1
 ) (
     input logic                                    clk,
     input logic                                    rst_n,
@@ -74,7 +77,7 @@ module tensor_stage_sva #(
     input logic                                    seq_take,
     input logic                                    smem_acquire,
     input logic                                    str_take,
-    input logic                                    stall
+    input logic [TS_STALL_REPL-1:0]                stall
 );
 
     localparam int ADDR_W    = tensor_pkg::SMEM_ADDR_W;
@@ -95,8 +98,21 @@ module tensor_stage_sva #(
 
     localparam logic [31:0] SLOTS_W = SLOTS[31:0];
 
+    // THE FREEZE IS A REPLICA VECTOR. `stall` arrives as one copy per tile
+    // store plus one for the control state (tensor_stage.sv's FREEZE map),
+    // every bit carrying the same registered level, so every property below is
+    // stated on that level. That the copies agree is asserted rather than
+    // assumed: a driver that froze the buffer and released the fill engine
+    // would leave every property here holding on the half it froze while the
+    // staged tiles silently took the wrong rows.
+    logic stall_level;
+    assign stall_level = stall[0];
+
+    a_stall_uniform: assert property (@(posedge clk) disable iff (!rst_n)
+        (stall == '0) || (stall == '1));
+
     logic tick;
-    assign tick = !rst_n ? 1'b0 : !stall;
+    assign tick = !rst_n ? 1'b0 : !stall_level;
 
     // ---- what the admit stream says is happening ---------------------------
     logic is_tmma_arr;
@@ -111,7 +127,7 @@ module tensor_stage_sva #(
     assign fill_decide_now = seq_take && is_tmma_arr;
 
     logic burst_now;
-    assign burst_now = str_take && !stall && str_valid &&
+    assign burst_now = str_take && !stall_level && str_valid &&
                        (str_cmd.op == tensor_pkg::TENSOR_OP_TMEMLD);
 
     // ---- the shadow TMEMLD burst -------------------------------------------
@@ -319,7 +335,7 @@ module tensor_stage_sva #(
 
     // ---- the pinned fill read order ----------------------------------------
     p_fill_read_addr: assert property (@(posedge clk) disable iff (!rst_n)
-        (sh_run && !stall) |-> (smem_rd_en && (smem_rd_addr == sh_addr)));
+        (sh_run && !stall_level) |-> (smem_rd_en && (smem_rd_addr == sh_addr)));
     // ...and nothing else ever drives the address port. A fill read and a burst
     // are the only two sources, and the burst's address is its own base.
     p_no_stray_read: assert property (@(posedge clk) disable iff (!rst_n)
@@ -340,8 +356,8 @@ module tensor_stage_sva #(
         smem_rd_en |-> smem_owned_q);
     // A fill occupies CONSECUTIVE cycles: once started it may not pause.
     p_fill_consecutive: assert property (@(posedge clk) disable iff (!rst_n)
-        (sh_run && !stall && (sh_idx + 32'd1 < FILL_LEN_W)) |=>
-            (stall || sh_run));
+        (sh_run && !stall_level && (sh_idx + 32'd1 < FILL_LEN_W)) |=>
+            (stall_level || sh_run));
 
     // ---- the start gate -----------------------------------------------------
     p_gate_shut_while_filling: assert property (@(posedge clk) disable iff (!rst_n)
@@ -370,7 +386,7 @@ module tensor_stage_sva #(
     // frozen cycle.
     p_acquire_shape: assert property (@(posedge clk) disable iff (!rst_n)
         smem_acquire |-> (!smem_owned_q && smem_req && !smem_port_busy_q &&
-                          !stall));
+                          !stall_level));
     p_acquire_commits: assert property (@(posedge clk) disable iff (!rst_n)
         smem_acquire |=> smem_owned_q);
     // Ownership is never taken without staging the acquire first.
@@ -379,7 +395,7 @@ module tensor_stage_sva #(
     // The grant is the FILL window, not the tile period: with nothing left to
     // fetch it is released rather than held.
     p_release_when_idle: assert property (@(posedge clk) disable iff (!rst_n)
-        (smem_owned_q && !smem_req && !stall) |=> !smem_owned_q);
+        (smem_owned_q && !smem_req && !stall_level) |=> !smem_owned_q);
     p_hold_while_needed: assert property (@(posedge clk) disable iff (!rst_n)
         (smem_owned_q && smem_req) |=> smem_owned_q);
     // A fill in progress must keep the request asserted, or the grant it is
@@ -409,9 +425,9 @@ module tensor_stage_sva #(
 
     // ---- freeze discipline ---------------------------------------------------
     p_frozen_no_pulses: assert property (@(posedge clk) disable iff (!rst_n)
-        stall |-> (!seq_take && !smem_rd_en && !smem_acquire));
+        stall_level |-> (!seq_take && !smem_rd_en && !smem_acquire));
     p_frozen_holds_state: assert property (@(posedge clk) disable iff (!rst_n)
-        stall |=> ($stable(smem_owned_q) && $stable(w_rd_valid_q) &&
+        stall_level |=> ($stable(smem_owned_q) && $stable(w_rd_valid_q) &&
                    $stable(a_rd_valid_q) && $stable(burst_data_valid_q)));
 
     // ---- X discipline --------------------------------------------------------

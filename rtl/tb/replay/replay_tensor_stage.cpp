@@ -45,6 +45,7 @@
 #include "boundary_trace.h"
 #include "replay_schedule.h"
 #include "replay_support.h"
+#include "stall_pin.h"
 
 #include "gpu_sim/config.h"
 
@@ -57,6 +58,14 @@
 #include <string>
 #include <vector>
 #include <cstdio>
+
+// tensor_stage takes the §4.7 freeze as one replica per tile store plus one for
+// its control state; every replica carries the same level, and all of them must
+// be driven.
+template <>
+struct rtl_replay::StallReplicas<Vtensor_stage> {
+    static constexpr int kBits = rtl_replay::kTensorStageStallReplicas;
+};
 
 namespace {
 
@@ -493,7 +502,7 @@ int main(int argc, char** argv) {
 
     Dut dut;
     dut.core.rst_n = 0;
-    dut.core.stall = 0;
+    rtl_replay::drive_stall(dut.core, false);
     dut.core.inflight_full_q = 0;
     dut.core.smem_port_busy_q = 0;
     dut.core.str_take = 0;
@@ -540,7 +549,7 @@ int main(int argc, char** argv) {
                         drive_index.w_row, drive_index.a_en,
                         a_slot_of[drive_index.a_op], drive_index.a_row);
         dut.drive_row(pending_row, banks);
-        dut.core.stall = freeze ? 1 : 0;
+        rtl_replay::drive_stall(dut.core, freeze);
 
         dut.core.clk = 0;
         dut.core.eval();

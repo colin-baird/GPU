@@ -52,6 +52,7 @@
 #include "verilated.h"
 
 #include "fifo_tb_common.h"
+#include "stall_pin.h"
 #include "tensor_stage_model.h"
 
 #include "gpu_sim/isa.h"
@@ -192,7 +193,7 @@ class Tb {
         dut_.smem_port_busy_q = 0;
         dut_.str_take = 0;
         dut_.start_gap = 0;
-        dut_.stall = 0;
+        rtl_replay::drive_stall(dut_, false);
         for (unsigned w = 0; w < p_.banks; w++) dut_.smem_rd_data_q[w] = 0;
         dut_.clk = 0;
         dut_.eval();
@@ -380,7 +381,11 @@ class Tb {
         dut_.smem_port_busy_q = in.smem_port_busy ? 1 : 0;
         dut_.str_take = in.str_take ? 1 : 0;
         dut_.start_gap = in.start_gap ? 1 : 0;
-        dut_.stall = stall ? 1 : 0;
+        // Every replica of the freeze, not just bit 0: a half-driven vector
+        // freezes the fill engine while the tile stores keep writing, and the
+        // buffer then holds rows from a cycle the rest of the unit did not
+        // take (rtl/tb/replay/stall_pin.h).
+        rtl_replay::drive_stall(dut_, stall);
         for (unsigned w = 0; w < p_.banks; w++) {
             uint32_t word = 0;
             for (unsigned b = 0; b < 4; b++) {

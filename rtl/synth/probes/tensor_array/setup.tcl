@@ -18,10 +18,10 @@ set_global_assignment -name SYSTEMVERILOG_FILE tensor_array.sv
 set_global_assignment -name SDC_FILE clocks.sdc
 # All data/control ports virtual (they exceed real I/O and would otherwise
 # dominate placement); clk stays a real pin for the clock network.
-foreach p {rst_n stall w_row_valid_q a_row_valid_q out_row_valid_q out_row_last_q} {
+foreach p {rst_n w_row_valid_q a_row_valid_q out_row_valid_q out_row_last_q} {
     set_instance_assignment -name VIRTUAL_PIN ON -to $p
 }
-foreach p {w_row_data_q a_row_data_q out_row_data_q out_row_idx_q} {
+foreach p {stall w_row_data_q a_row_data_q out_row_data_q out_row_idx_q} {
     set_instance_assignment -name VIRTUAL_PIN ON -to "$p\[*\]"
 }
 project_close

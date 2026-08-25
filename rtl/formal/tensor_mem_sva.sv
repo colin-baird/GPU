@@ -15,7 +15,7 @@ module tensor_mem_sva
 (
     input logic                          clk,
     input logic                          rst_n,
-    input logic                          stall,
+    input logic [1:0]                    stall,
 
     // Forward inputs
     input logic                          acc_valid_q,
@@ -52,11 +52,23 @@ module tensor_mem_sva
     input logic [7:0]                    waddr_p1
 );
 
+    // THE FREEZE IS A REPLICA PAIR. tensor_mem takes two copies of the one
+    // registered level, replica 0 gating its accumulate half and replica 1 its
+    // move/read half (the unit's header holds the split). Every property below
+    // is stated on the level, and that the two copies agree is asserted rather
+    // than assumed -- a driver that froze one half and released the other would
+    // leave every property here holding on the half it froze.
+    logic stall_level;
+    assign stall_level = stall[0];
+
+    a_stall_uniform: assert property (@(posedge clk) disable iff (!rst_n)
+        (stall == 2'b00) || (stall == 2'b11));
+
     localparam int RMW = 3;   // independent of the DUT's TMEM_RMW_PIPE alias
 
     // The accumulate read's own port demand, re-derived from the inputs.
     logic acc_ren_active;
-    assign acc_ren_active = acc_valid_q && (acc_row_q <= 12'd511) && !stall;
+    assign acc_ren_active = acc_valid_q && (acc_row_q <= 12'd511) && !stall_level;
 
     // ---- shadow accumulate pipeline ---------------------------------------
     logic [RMW-1:0]        sv_q;
@@ -67,14 +79,14 @@ module tensor_mem_sva
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             sv_q <= '0;
-        end else if (!stall) begin
+        end else if (!stall_level) begin
             sv_q <= {sv_q[RMW-2:0], acc_valid_q};
         end
     end
 
     // no-reset: the metadata shadow is only compared under sv_q (reset).
     always_ff @(posedge clk) begin
-        if (!stall) begin
+        if (!stall_level) begin
             srow_q[0]  <= acc_row_q;
             shalf_q[0] <= acc_half_q;
             slast_q[0] <= acc_last_q;
@@ -108,13 +120,13 @@ module tensor_mem_sva
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             ov_v_q <= 1'b0;
-        end else if (!stall) begin
+        end else if (!stall_level) begin
             ov_v_q <= ovw_valid_q;
         end
     end
     // no-reset: compared only under ov_v_q (reset).
     always_ff @(posedge clk) begin
-        if (!stall && ovw_valid_q) begin
+        if (!stall_level && ovw_valid_q) begin
             ov_row_q <= ovw_row_q;
         end
     end
@@ -135,14 +147,14 @@ module tensor_mem_sva
         if (!rst_n) begin
             rv1_q <= 1'b0;
             rv2_q <= 1'b0;
-        end else if (!stall) begin
+        end else if (!stall_level) begin
             rv1_q <= rd_valid_q && !rd_stall;
             rv2_q <= rv1_q;
         end
     end
     // no-reset: compared only under rv2_q (reset).
     always_ff @(posedge clk) begin
-        if (!stall) begin
+        if (!stall_level) begin
             rclamp1_q <= rd_row_q > 12'd511;
             rclamp2_q <= rclamp1_q;
         end
@@ -153,7 +165,7 @@ module tensor_mem_sva
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             sweep_cnt_q <= '0;
-        end else if (!stall) begin
+        end else if (!stall_level) begin
             if (!zero_busy_q) begin
                 sweep_cnt_q <= '0;
             end else begin
@@ -163,9 +175,9 @@ module tensor_mem_sva
     end
 
     // ---- driver contract (assumptions) ------------------------------------
-    // Producers freeze on the same registered stall wire this unit does.
+    // Producers freeze on the same registered stall_level wire this unit does.
     a_inputs_frozen: assert property (@(posedge clk) disable iff (!rst_n)
-        stall |=> ($stable(acc_valid_q) && $stable(acc_row_q) && $stable(acc_half_q)
+        stall_level |=> ($stable(acc_valid_q) && $stable(acc_row_q) && $stable(acc_half_q)
                    && $stable(acc_last_q) && $stable(acc_data_q)
                    && $stable(ovw_valid_q) && $stable(ovw_row_q) && $stable(ovw_data_q)
                    && $stable(rd_valid_q) && $stable(rd_row_q)
@@ -173,7 +185,7 @@ module tensor_mem_sva
 
     // A denied TMEMRD request is held stable until it is accepted.
     a_rd_holds: assert property (@(posedge clk) disable iff (!rst_n)
-        (rd_valid_q && (rd_stall || stall)) |=> (rd_valid_q && $stable(rd_row_q)));
+        (rd_valid_q && (rd_stall || stall_level)) |=> (rd_valid_q && $stable(rd_row_q)));
 
     // The sweep is a launch-time hook: it owns the write ports and writes every
     // slice address, so no other traffic may overlap it.
@@ -198,12 +210,12 @@ module tensor_mem_sva
     // ---- freeze discipline -------------------------------------------------
     // A stalled cycle accepts nothing and writes nothing: no port fires at all.
     p_frozen_ports: assert property (@(posedge clk) disable iff (!rst_n)
-        stall |-> (ren_p0 == '0 && ren_p1 == '0 && wen_p0 == '0 && wen_p1 == '0));
+        stall_level |-> (ren_p0 == '0 && ren_p1 == '0 && wen_p0 == '0 && wen_p1 == '0));
 
     // Every REGISTERED output holds across a frozen cycle. rd_stall is excluded
     // by construction: it is the COMBINATIONAL backward wire.
     p_stall_hold: assert property (@(posedge clk) disable iff (!rst_n)
-        $past(stall) |-> ($stable(rd_data_valid_q) && $stable(rd_data_q)
+        $past(stall_level) |-> ($stable(rd_data_valid_q) && $stable(rd_data_q)
                           && $stable(acc_commit_valid_q) && $stable(acc_commit_last_q)
                           && $stable(ovw_commit_valid_q) && $stable(zero_busy_q)));
 
@@ -211,7 +223,7 @@ module tensor_mem_sva
     // The write is presented exactly RMW accepted cycles after its beat, on the
     // beat's own parity/address/half, and nowhere else.
     p_acc_write: assert property (@(posedge clk) disable iff (!rst_n)
-        (sv_q[RMW-1] && !sh_clamp && !stall && !ov_v_q && !zero_busy_q) |->
+        (sv_q[RMW-1] && !sh_clamp && !stall_level && !ov_v_q && !zero_busy_q) |->
             (wen_own == sh_mask && wen_other == '0 && waddr_own == sh_addr));
 
     // Clamp (spec 7.1): an out-of-range row drops its write silently, and no
@@ -229,7 +241,7 @@ module tensor_mem_sva
 
     // ---- overwrite ---------------------------------------------------------
     p_ovw_write: assert property (@(posedge clk) disable iff (!rst_n)
-        (ov_v_q && !ov_clamp && !stall && !zero_busy_q) |->
+        (ov_v_q && !ov_clamp && !stall_level && !zero_busy_q) |->
             (((ov_par ? wen_p1 : wen_p0) == {TMEM_COLS{1'b1}})
              && ((ov_par ? wen_p0 : wen_p1) == '0)
              && ((ov_par ? waddr_p1 : waddr_p0) == ov_addr)));
@@ -242,13 +254,13 @@ module tensor_mem_sva
     // A granted read and the accumulate read never address the same parity —
     // the property the row-parity split exists to provide.
     p_rd_acc_parity_disjoint: assert property (@(posedge clk) disable iff (!rst_n)
-        (rd_valid_q && !rd_stall && !stall && acc_valid_q && (acc_row_q <= 12'd511))
+        (rd_valid_q && !rd_stall && !stall_level && acc_valid_q && (acc_row_q <= 12'd511))
             |-> (rd_row_q[0] != acc_row_q[0]));
 
     // A granted in-range read claims all 32 columns of its parity; a granted
     // clamped read claims no port at all (it returns zeros from the pipe).
     p_rd_grant_ports: assert property (@(posedge clk) disable iff (!rst_n)
-        (rd_valid_q && !rd_stall && !stall && (rd_row_q <= 12'd511)) |->
+        (rd_valid_q && !rd_stall && !stall_level && (rd_row_q <= 12'd511)) |->
             (((rd_row_q[0] ? ren_p1 : ren_p0) == {TMEM_COLS{1'b1}})
              && ((rd_row_q[0] ? raddr_p1 : raddr_p0) == rd_row_q[8:1])));
     p_rd_clamp_no_port: assert property (@(posedge clk) disable iff (!rst_n)
@@ -264,7 +276,7 @@ module tensor_mem_sva
 
     // ---- zero sweep --------------------------------------------------------
     p_sweep_writes_all: assert property (@(posedge clk) disable iff (!rst_n)
-        (zero_busy_q && !stall) |->
+        (zero_busy_q && !stall_level) |->
             (wen_p0 == {TMEM_COLS{1'b1}} && wen_p1 == {TMEM_COLS{1'b1}}
              && waddr_p0 == waddr_p1));
     p_sweep_length: assert property (@(posedge clk) disable iff (!rst_n)

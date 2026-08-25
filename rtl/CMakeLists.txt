@@ -484,6 +484,10 @@ if(BUILD_TESTS AND VERILATOR_BIN)
             set(_tb tb_rtl_tensor_array_x${xmode})
             add_executable(${_tb} tb/tensor_array/tb_tensor_array.cpp)
             target_link_libraries(${_tb} PRIVATE gpu_sim_lib catch_main)
+            # tb/replay is the shared TB-support include root; this suite needs
+            # only stall_pin.h from it (the array's freeze pin is a vector).
+            target_include_directories(${_tb} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/replay)
             verilate(${_tb}
                      SOURCES ${TENSOR_ARRAY_FILES}
                              ${CMAKE_CURRENT_SOURCE_DIR}/formal/tensor_array_sva.sv
@@ -502,6 +506,10 @@ if(BUILD_TESTS AND VERILATOR_BIN)
             set(_tb tb_rtl_tensor_mem_x${xmode})
             add_executable(${_tb} tb/tensor_mem/tb_tensor_mem.cpp)
             target_link_libraries(${_tb} PRIVATE gpu_sim_lib catch_main)
+            # tb/replay is the shared TB-support include root; this suite needs
+            # only stall_pin.h from it (the unit's freeze pin is a replica pair).
+            target_include_directories(${_tb} PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/replay)
             verilate(${_tb}
                      SOURCES ${TENSOR_MEM_FILES}
                              ${CMAKE_CURRENT_SOURCE_DIR}/formal/tensor_mem_sva.sv
@@ -646,10 +654,14 @@ if(BUILD_TESTS AND VERILATOR_BIN)
             set(_tb tb_rtl_tensor_stage_x${xmode})
             add_executable(${_tb} tb/tensor_stage/tb_tensor_stage.cpp)
             target_link_libraries(${_tb} PRIVATE gpu_sim_lib catch_main)
+            # tb/replay is the shared TB-support include root; this suite
+            # needs only stall_pin.h from it (the unit's freeze pin is a
+            # replica vector).
             target_include_directories(${_tb} PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/tb/fifo_common
                 ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe
-                ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_stage)
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_stage
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/replay)
             foreach(_i RANGE ${_stage_last})
                 list(GET STAGE_SFX ${_i} _sfx)
                 list(GET STAGE_SLOTS ${_i} _slots)
@@ -709,7 +721,8 @@ if(BUILD_TESTS AND VERILATOR_BIN)
             target_include_directories(${_tb} PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/tb/fifo_common
                 ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe
-                ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_stage)
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_stage
+                ${CMAKE_CURRENT_SOURCE_DIR}/tb/replay)
             verilate(${_tb}
                      SOURCES ${TENSOR_STAGE_MUT_FILES}
                      TOP_MODULE tensor_stage_mut
@@ -732,7 +745,8 @@ if(BUILD_TESTS AND VERILATOR_BIN)
         target_include_directories(tb_rtl_tensor_stage_mut_baseline PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/tb/fifo_common
             ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe
-            ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_stage)
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_stage
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/replay)
         verilate(tb_rtl_tensor_stage_mut_baseline
                  SOURCES ${TENSOR_STAGE_MUT_FILES}
                  TOP_MODULE tensor_stage_mut

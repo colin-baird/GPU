@@ -5,7 +5,9 @@
 // from the same per-cycle stimulus, and compares every declared output every
 // cycle. The harness owns the three things every unit in this tree shares --
 // the clock, the synchronous active-low reset, and the registered `stall`
-// freeze -- so a unit contributes only four small things: its input vector,
+// freeze (driven through drive_stall(), which covers every replica of a
+// unit whose freeze pin is a vector) -- so a unit contributes only four
+// small things: its input vector,
 // its port wiring, its reference, and its legality model.
 //
 // TIME. `stall` splits time in two, exactly as it does for the L2 replays and
@@ -46,6 +48,7 @@
 
 #include "lockstep_storms.h"
 #include "lockstep_support.h"
+#include "stall_pin.h"
 
 #include <cstdint>
 #include <functional>
@@ -133,7 +136,7 @@ public:
     // logical and real time both start at 0.
     void reset() {
         dut_.rst_n = 0;
-        dut_.stall = 0;
+        rtl_replay::drive_stall(dut_, false);
         callbacks_.drive(dut_, Inputs{});
         tick();
         tick();
@@ -175,7 +178,7 @@ public:
                 mutation_fired_ = true;
             }
             callbacks_.drive(dut_, drop ? idle : inputs_);
-            dut_.stall = dut_stall ? 1 : 0;
+            rtl_replay::drive_stall(dut_, dut_stall);
 
             dut_.clk = 0;
             dut_.eval();

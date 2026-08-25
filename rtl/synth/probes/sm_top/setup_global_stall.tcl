@@ -90,13 +90,11 @@ set_instance_assignment -name VIRTUAL_PIN ON -to dp_bundle_q*
 # fan-out over ordinary fabric routing, and a global would only add insertion
 # delay to a net that no longer needs the reach.
 set_instance_assignment -name GLOBAL_SIGNAL ON -to rst_n
-# VARIANT: the stall EQUATION rides a global network into the replica bank.
-# `wb_stall_d` is the one LUT output that feeds every replica flop's D input
-# (fan-out = STALL_REPL, the flops themselves sit beside their consumers), so
-# this is the "signal -> global -> local registers" distribution: one
-# insertion delay on the flop-to-flop path that ends at the bank, none on the
-# consumer side. The wildcard tracks the synthesis node name(s) of that LUT;
-# if the fitter lists it under Ignored Assignments the net was absorbed into
-# the bank's own logic and the variant measured nothing -- check the report.
-set_instance_assignment -name GLOBAL_SIGNAL ON -to "sm_outer_cluster:u_outer|issue_cluster:u_issue|wb_arbiter:u_wb_arbiter|wb_stall_d*"
-project_close
+# VARIANT: GLOBAL-THEN-FLOPS. The stall EQUATION node (`wb_stall_d`, a kept
+# LUT output -- the exact name, no wildcard) rides a single global network
+# into the replica bank; the bank's flops sit local to their consumers (one
+# per consumer, the tensor array per PE row), so the insertion delay lands on
+# the flop-to-flop path that ends at the bank and the consumer side sees only
+# fabric routing from a nearby flop. Exactly one net is promoted; the kept
+# node cannot be duplicated behind the assignment.
+set_instance_assignment -name GLOBAL_SIGNAL ON -to "sm_outer_cluster:u_outer|issue_cluster:u_issue|wb_arbiter:u_wb_arbiter|wb_stall_d"

@@ -594,7 +594,12 @@ Every module here fully qualifies package references in its port list and aliase
 `localparam` in the body: **no import statement in any form survives the yosys default frontend**
 (`rtl_coding_standard.md` § Imports). All seven tensor modules CE-gate every register on
 `tick_en = !stall`, the REGISTERED backward global writeback-stall freeze (spec §4.7) -- the
-arbiter's registered stall, high on the frozen cycle itself; the
+arbiter's registered stall, high on the frozen cycle itself. Three of them take that freeze as a
+REPLICA VECTOR rather than as a wire -- `tensor_array` one bit per PE row, `tensor_stage` one per
+tile store plus one for its control state, `tensor_mem` one per register half -- and
+`tensor_core_cluster` carries the concatenation of all of them. Every bit holds the same level on
+every cycle, so the split is physical only: it keeps each driver's clock-enable fan-out inside the
+size class the fabric routes from a single flop. The
 scratchpad modules take no `stall` at all -- the two leaves hold no state, and `smem_unit` is
 structurally exempt from the freeze (spec §4.7 / §5.7) -- so freeze safety there is a producer-side
 obligation stated in their headers.
@@ -678,7 +683,13 @@ nearest-neighbor links only, an output de-skew triangle, and a reset-qualified v
   TMEM completion at **S+55**. The sim models the same schedule (`tensor_array_input_stage_depth`
   mirrors the `IN_STAGE` term). Steady-state cadence is 16 cycles, bubble-free
   back-to-back via the double-buffered weights.
-- **Freeze:** `out_row_valid_q` is HELD high across a stall (not gated), which is why an unfrozen
+- **Freeze:** `stall` arrives as `DIM` identical replicas, **one per PE ROW** -- the grid is the
+  largest clock-enable load in the design, and a row's worth of PEs is the size class the fabric
+  routes from a single driver. Bit *k* gates row *k*'s PEs through `tensor_pe`'s `tick_en`; bit 0
+  additionally gates the array's own ranks (the beat-bus input registers, the skew and de-skew
+  triangles, the valid pipeline, the metadata pipe and the commit rank). Every bit carries the same
+  level on every cycle, so the split is physical only and nothing in the boundary contract depends on
+  the count. `out_row_valid_q` is HELD high across a stall (not gated), which is why an unfrozen
   consumer would accumulate the same row twice -- `tensor_mem`'s header states the matching
   expectation.
 - Sim mirror: `execute_tmma_tile()` for values, `TensorUnit::compute_completion()` for timing.
@@ -701,8 +712,13 @@ accumulate read-modify-write datapath behind the array, the overwrite port for `
   `TMEMRD` out of issue two cycles earlier. **That gate's lookahead is published by the orchestrator,
   not by this unit**, which sees rows only as they arrive; the arbiter here is defense-in-depth, and
   "gate-obeying `TMEMRD` traffic never sees `rd_stall`" is a standing cluster-level invariant.
-- **Port contract** and **Driver contract** (two header sections). Acceptance predicates are
-  `*_valid_q && !stall` (plus `!rd_stall` for reads); completion pulses fire the cycle the write is
+- **Port contract** and **Driver contract** (two header sections). `stall` arrives as **two**
+  identical replicas splitting the unit's registers into halves of roughly equal mass, so neither
+  driver carries the whole unit's clock-enable load: replica 0 gates the accumulate RMW pipeline
+  (`tick_en_acc`), replica 1 the overwrite port, the zero sweep and the `TMEMRD` return path
+  (`tick_en_mov`); no register reads both. Acceptance predicates are `acc_valid_q && !stall[0]`,
+  `ovw_valid_q && !stall[1]` and `rd_valid_q && !rd_stall && !stall[1]` -- `rd_stall` reports the
+  port conflict alone and never folds the freeze into it; completion pulses fire the cycle the write is
   **presented**, including for a row-clamped op -- the write is dropped, the op still completes; the
   driver contract's four clauses (no overwrite overlapping an in-flight RMW, no traffic during the
   sweep, no `TMEMRD` of a row with a write in flight, a stalled request held stable) are checked as
@@ -794,6 +810,16 @@ the start gate, and the array-facing read-out. The largest unit in the tree.
   value everywhere; only the loading is split. The write enables read the same copies for the GROUP
   REMAP slice (the key bits above the within-row XOR, `GRP_W` = 1 bit at this geometry). There is no
   read-side copy: the key has no consumer on the read path at all.
+- **The freeze arrives as a replica vector, split per TILE STORE.** The staging buffer is the densest
+  clock-enable load in the SM -- `SLOTS` slots x 2 tiles x `DIM` rows of tile data, thousands of CE
+  pins on one wire -- so `stall` is `TS_STALL_REPL` = `2*SLOTS + 1` bits wide, partitioned along
+  the buffer's own datapath split: `[0 +: SLOTS]` the weight stores (replica *s* gating slot *s*'s `DIM` rows),
+  `[SLOTS +: SLOTS]` the activation stores by the same rule, and `[2*SLOTS]` everything else -- the
+  fill engine and its descriptor, the admit queue, the slot ledger, the burst and its assembly
+  register, the ownership grant, the read-out ranks and every outgoing pulse. The partition is
+  exactly the generate loop the buffer already has, so no register reads two replicas, and every bit
+  carries the same level on every cycle. The width is pinned by an elaboration guard rather than left
+  a knob; the parameter exists only so the composition can name the same width on its own side.
 - **The read-out is three-stage and its index port registers on arrival.** `INDEX CAPTURE` (the
   port's own enable/slot/row flops) then `SELECT` (one-hot decode, nothing else) then `MUX` (one-hot
   AND-OR over the buffer alone), so data is on the port `TENSOR_RD_LEAD` = 3 cycles after the index, and the
@@ -974,7 +1000,17 @@ orchestrator sub-units to the array and TMEM and exposes exactly `TensorUnit`'s 
 dispatch in, FIFO occupancy out (§4.3 gate), SMEM port + ownership (§5.7 / row 21(a)), completion out
 (row 22), drain-parity status, the `TMEMRD` port, the §6.6 zero-sweep hook, and `stall` in --
 REGISTERED backward, the arbiter's registered stall, asserted = "this cycle is frozen", CE-gating
-every register in all six sub-units through `tick_en`.
+every register in all six sub-units through `tick_en`. It arrives as `TC_STALL_REPL` identical
+replicas, an elaboration guard pinning that width to `DIM + 5 + TS_STALL_REPL` = **26** at the
+shipped geometry rather than leaving it a knob: this cluster holds the largest concentration of
+frozen registers in the SM, and one driver per consumer is what keeps each replica's clock-enable
+fan-out inside the size class the fabric routes from a single flop. The map is `[DIM-1:0]`
+`tensor_array` (one per PE row -- the grid alone is larger than the rest of the cluster, so it splits
+at the granularity the array's own generate loop already has), `DIM+0` `tensor_cmd_fe`, `DIM+1 ..` a
+contiguous `TS_STALL_REPL`-wide slice for `tensor_stage` (which splits its own share further, one per
+tile store -- its FREEZE section holds that inner map), then one each for `tensor_seq` and
+`tensor_drain` and two for `tensor_mem`'s accumulate and move/read halves. Because the replicas are
+equal by construction the split is physical only: no contract in this node depends on the count.
 
 - **The wiring table** (header section of that name) lists every internal edge with its direction
   (R = registered forward, C = combinational backward, C-fwd = the one deliberate combinational
@@ -1567,7 +1603,9 @@ the tree's cluster ladder.
   (`tensor_smem_cluster_scratchpad_geometry_differs_between_packages`), Verilator `MODMISSING` /
   Quartus 12006. Inert under the yosys parse smoke, which does not resolve instances.
 - **Freeze asymmetry.** `stall` -- REGISTERED backward, the arbiter's registered stall, high on the
-  frozen cycle itself -- reaches only the tensor half; `smem_unit` is structurally exempt
+  frozen cycle itself, a `TC_STALL_REPL`-wide replica vector this node re-declares (with its
+  elaboration guard) and passes through to `tensor_core_cluster` untouched -- reaches only the tensor
+  half; `smem_unit` is structurally exempt
   (spec §4.7) and the node does not synthesize a freeze for it. Safety on the streamer edge is the
   producer's obligation and is already met -- `tensor_stage` gates `smem_rd_en`/`smem_acquire` on
   `!stall`, and `smem_bank_array` holds its registered read data with the enable low.
@@ -3397,8 +3435,12 @@ over the clients' REGISTERED faces; the winner drives the GPRF write port the sa
 committed decision registers into the `cmt_*` pulse (visible +1 = §8's scoreboard-clear timing).
 **The stall is REGISTERED backward.** The equation — an LDST-typed source takes the port while a due
 reserved writeback holds, never on LDST-vs-LDST — is combinational over the SELECTED client faces and
-is registered into `wb_stall_q`, a `(* dont_merge *)` bank of `STALL_REPL` identical one-rank replicas
-sharing that one D input, so the freeze's fan-out splits at the source and every domain member holds
+lives on `wb_stall_d`, a **`(* keep = 1 *)` named node**: it survives in the netlist under its own
+hierarchical name, so a physical assignment can be written against the equation itself. Absorbed into
+the bank's input cones it would leave nothing to constrain, and a constraint written against the
+bank's outputs instead reaches the replicas rather than the equation. That one D input registers into
+`wb_stall_bank_q`, a `(* dont_merge *)` bank of `STALL_REPL` identical one-rank replicas driving the
+`wb_stall_q` port, so the freeze's fan-out splits at the source and every domain member holds
 its state at the edge ending the cycle on which it reads a replica high. One rank, replicated, never
 re-registered: a consumer taking a second rank would lag two cycles and break the depth the skid rank
 is sized for. `was_frozen_q` IS that second rank, exported as the once-per-op dedup key. The lag is
@@ -3425,9 +3467,9 @@ Sim mirror: `WritebackArbiter` (`sim/src/timing/writeback_arbiter.{h,cpp}`).
 | Divide client in | `dv_*_q` with `due` (§4.6 completion slot) + `dv_take`; due ⇒ tier 3, buffered-not-due ⇒ tier 4 into an idle port only |
 | GPRF write drive out | `gw_*`, COMBINATIONAL forward (address-port shape into `gprf_file`) |
 | Committed pulse out | `cmt_valid_q`/`cmt_warp_q`/`cmt_dest_q`/`cmt_mask_q`, REGISTERED forward — the future scoreboard's clear input (§8: visible the cycle after selection) |
-| Stall out | `wb_stall_q[STALL_REPL-1:0]`, REGISTERED backward — the `(* dont_merge *)` replica bank of the §4.7 equation (an LDST-typed source takes the port while a due reserved writeback holds; NEVER on LDST-vs-LDST), consumed one cycle after it is computed. Every bit carries the same value on every cycle, so the count is invisible to the contract; each consumer takes one index. There is no combinational stall port, which makes a straggler an elaboration failure rather than a review item |
+| Stall out | `wb_stall_q[STALL_REPL-1:0]`, REGISTERED backward — the `(* dont_merge *)` replica bank `wb_stall_bank_q` of the §4.7 equation (an LDST-typed source takes the port while a due reserved writeback holds; NEVER on LDST-vs-LDST), consumed one cycle after it is computed. The equation itself is the KEPT NAMED NODE `wb_stall_d` (`(* keep = 1 *)`) — the one LUT output feeding every replica's D input, and the node a physical assignment targets, since an assignment written against the bank's outputs would reach the replicas instead. Every bit carries the same value on every cycle, so the count is invisible to the contract; each consumer takes one index. There is no combinational stall port, which makes a straggler an elaboration failure rather than a review item |
 | Stall history out | `was_frozen_q`, REGISTERED backward (row 17) — `wb_stall_q[0]` one rank behind, "the previous edge was frozen": the dedup key for the once-per-presentation consumers (`alu_unit`'s branch redirect and divergence push, `reconv_stack`'s answer and branch fires) |
-| `STALL_REPL` | Replica count, default **1** — standalone probes and TBs take a single bit. The composition instantiates one replica per freeze-domain consumer instance: `issue_cluster` and `sm_outer_cluster` default to **14**, and `issue_cluster`'s header carries the absolute index map |
+| `STALL_REPL` | Replica count, default **1** — standalone probes and TBs take a single bit. The composition's policy is one replica per freeze-domain consumer, and one per clock-enable group of roughly 2K registers or fewer inside the tensor cluster, so no single flop drives more than the size class the fabric routes: `issue_cluster` and `sm_outer_cluster` default to **14** (their standalone consumer count, which their guards take as a floor) and `sm_top` to **39** = 13 scalar consumers + the tensor cluster's 26-wide nested slice. `issue_cluster`'s header carries the absolute index map. The only other legal value is **1** — one flop for the whole domain, distributed on a dedicated high-fan-out network — which each level's `stall_idx()` collapses the whole map onto. The arbiter's own guard admits any value ≥ 1; the composition levels pin the two legal shapes |
 
 ### `core/opcol_wb_cluster.sv`
 
@@ -4171,12 +4213,16 @@ wire that freezes `opcol`'s own sideband rank.
 emits `wb_stall_q` as a bank of `STALL_REPL` identical one-rank replicas; the bank leaves this node
 whole and every consumer anywhere in the composition takes exactly ONE index — never a re-registered
 copy, which would lag two cycles and break the depth the skid rank is sized for. `STALL_REPL` defaults
-to **14**, the composition's consumer count, with an elaboration guard pinning that floor because the
-map is written against it. The five consumers that live here take **0** `u_opcol` (also the arbiter's
+to **14**, this node's standalone consumer count, and its elaboration guard admits exactly that floor
+or more — the map is absolute, so a narrower bank would put a consumer's index out of range — or the
+separate collapsed shape **1**, one flop for the whole domain on a dedicated high-fan-out network,
+which `stall_idx()` maps every index onto. The map therefore stays written the one way and the
+collapse is a width choice made at the top. The five consumers that live here take **0** `u_opcol` (also the arbiter's
 own selected-face mux, and the index every level re-exports as its single-bit observable), **1** the
 warp scheduler's TOTAL freeze, **2** the ALU's ranks and JOIN drain advance, **3** the divide (whose
 `dv_take` clear is exempt), and **4** the §2.2 TMEM row sideband's `pipe_delay` rank;
-`sm_outer_cluster` takes 5..7 and `sm_top` 8..13. `was_frozen_q` is exported beside the bank.
+`sm_outer_cluster` takes 5..7, and `sm_top` takes 8..12 plus the tensor cluster's contiguous 13..38
+slice. `was_frozen_q` is exported beside the bank.
 
 | Contract point | Value |
 |---|---|
@@ -4442,7 +4488,8 @@ and not a constant.
 **The freeze replica bank passes through whole.** `wb_arbiter` (inside `issue_cluster`) emits
 `wb_stall_q` as a bank of identical one-rank replicas of the §4.7 equation; the bank crosses this
 node untouched and each consumer takes exactly ONE index, never a re-registered copy. `STALL_REPL`
-defaults to **14** with an elaboration guard on that floor; the three consumers that live here take
+defaults to **14**, with an elaboration guard admitting that floor or more, or the collapsed **1**
+that this node's own `stall_idx()` resolves every index onto; the three consumers that live here take
 **5** `reconv_stack`'s shadow pipe and walk advance, **6** the multiply unit's ranks, **7** the SFU's.
 `was_frozen_q` — the arbiter's second rank — is the dedup key `alu_unit` (inside `issue_cluster`) and
 `reconv_stack` MUST share, since the two units resolve the same JOIN and a once-per-presentation side
@@ -4515,7 +4562,7 @@ into the form its consumer's port declares.
 | **FOLD 3 -- the §6.5 drain predicates** | the three per-warp outstanding planes reduced to `any_outstanding_tensor` / `_copy` / `_lsu`, with the planes exported beside them: the folded bit says the machine is not quiet, the plane says which warp is holding it up |
 | TMEMRD side file (§4.6/§7.1) | `alu_unit`'s `tm_req`/`tm_req_row` (COMBINATIONAL forward, EX0; the row is the issue-resolved effective row off `issue_cluster`'s `tmrow_q` rank, not the bundle's raw literal) → `tensor_core_cluster`'s `rd_valid_q`/`rd_row_q`; `rd_data_q` → **the composition-owned, freeze-gated return rank** → `tm_row`. `rd_stall` and `rd_data_valid_q` have no ALU-side pin and leave as observables. The rank closes the round-trip off-by-one the wiring review found: the port answers in **2** cycles ("grant at c0 → slice data at c1 → captured and presented at c2") while `alu_unit` consumes `tm_row` at **EX3**, three cycles after its EX0 query -- an isolated read survived on `rd_data_q`'s hold, but two TMEMRDs one cycle apart overwrote the older row before its capture. The rank sits on the RETURN side (delaying the grant would shift the read against §7.1's request-cycle-keyed drain-parity publication and void the no-collision guarantee) and advances under `!wb_stall` (both endpoints live in freeze-gated logical time; a free-running copy would advance past a row whose EX3 capture is frozen behind it). Gated: grant +2 (port) +1 (rank) = EX3 exactly, every pattern |
 | Scratchpad streamer (§5.7, row 21(a)) | pin for pin: `smem_rd_en`/`smem_rd_addr` → `sm_strm_rd_en`/`sm_strm_rd_addr`, `sm_strm_rd_data_q` → `smem_rd_data_q`, `smem_owned_q` → `sm_strm_owned_q`, `smem_acquire` → `sm_strm_acquire`, `sm_strm_port_busy_q` → `smem_port_busy_q`. `smem_req` has no scratchpad-side port and is re-exported as an observable (the `tensor_smem_cluster` precedent) |
-| **THE FREEZE BANK** | The freeze is REGISTERED: `wb_arbiter` lands the §4.7 equation in a bank of identical one-rank replicas, `wb_stall_q`, so the whole domain holds its state at the edge ending the cycle AFTER the collision and the lag is covered inside the fixed units by their skid ranks. The bank is what makes the wire routable at whole-SM scale -- a combinational cone cannot be register-duplicated, a registered one can. `STALL_REPL` is **14** here; every consumer takes exactly ONE index (a second rank anywhere would lag two cycles and break the depth the skid is sized for), and this node holds SIX of them, the tail of a map whose head is `issue_cluster`'s header: **8** the LDST shim's dedup gate, **9** the TENSOR shim's gate and row-sideband rank, **10** the COPY shim's gate and marker rank, **11** `tensor_core_cluster`'s `stall`, **12** the copy engine's `cp_stall`, **13** the TMEMRD return rank. The single-bit `wb_stall_q` export is replica 0 -- the index `opcol` and the arbiter's own selected-face mux take -- so which one leaves the node is observability, not semantics |
+| **THE FREEZE BANK** | The freeze is REGISTERED: `wb_arbiter` lands the §4.7 equation in a bank of identical one-rank replicas (`wb_stall_repl_q` at this level), so the whole domain holds its state at the edge ending the cycle AFTER the collision and the lag is covered inside the fixed units by their skid ranks. The bank is what makes the wire routable at whole-SM scale -- a combinational cone cannot be register-duplicated, a registered one can. The top-level `STALL_REPL` is **39** = `13 + TENSOR_STALL_REPL`, and the tensor term is itself `DIM + 5 + TS_STALL_REPL` = **26** (16 array rows, `tensor_cmd_fe`, `tensor_stage`'s `2*SLOTS + 1` = 5, `tensor_seq`, `tensor_drain`, `tensor_mem`'s 2). One replica per consumer, and one per clock-enable group of roughly 2K registers or fewer inside the tensor cluster, so no single flop drives more than the size class the fabric routes; every consumer takes exactly ONE index (a second rank anywhere would lag two cycles and break the depth the skid is sized for). This node holds the tail of a map whose head is `issue_cluster`'s header: **8** the LDST shim's dedup gate, **9** the TENSOR shim's gate and row-sideband rank, **10** the COPY shim's gate and marker rank, **11** the copy engine's `cp_stall`, **12** the TMEMRD return rank below, and **13..38** `tensor_core_cluster`'s `stall` as a CONTIGUOUS SLICE -- the cluster holds more frozen registers than the rest of the SM together, so it takes one replica per sub-unit and one per PE row rather than one for the whole cluster, and `tensor_stage` splits its own share further, one per tile store (`tensor_core_cluster`'s FREEZE map holds that inner assignment and `tensor_stage`'s the map inside it). The single-bit `wb_stall_q` export is replica 0 -- the index `opcol` and the arbiter's own selected-face mux take -- so which one leaves the node is observability, not semantics. **`STALL_REPL == 1` is the other legal shape**, chosen by this parameter: one flop for the whole domain, carried by a dedicated high-fan-out distribution network instead of by replication. Every scalar index resolves to 0 through `stall_idx()` and the tensor slice becomes a fan-out of replica 0, so the map is written the one way and the collapse is a width choice made here; `wb_arbiter` keeps the stall EQUATION a named node in either shape, so a physical assignment can target the equation rather than its replicas. The asymmetry below is untouched by the choice |
 | **THE FREEZE ASYMMETRY (load-bearing)** | The bank reaches EXACTLY TWO whole-unit freezes from this node: `tensor_core_cluster`'s `stall` and the copy engine's `cp_stall`. `lsu_cluster` HAS NO FREEZE PORT (its producer spaces presentations; a synthesized freeze would drop queue entries mid-walk); `smem_unit` is STRUCTURALLY EXEMPT (§4.7's exemption bullet -- it is a loser-holds client of the same arbiter, so freezing it would deadlock the stall it is party to). The three remaining shims take `wb_stall_q` as a once-per-presentation DEDUP gate, not a freeze -- `!wb_stall_q` selects the one cycle of a held presentation on which the one-cycle push fires, a derivation indifferent to the registration because the face's producer keys on the same net -- and `smem_front` has no such pin at all because its input is already deduplicated by `lsu_dispatch`. The gather file's §5.2.1 x0 DROP is deliberately outside the freeze on the same principle: neither `lsu_cluster` nor `scoreboard` takes the stall, and the drop fires on frozen cycles (unlike the release, which cannot -- an arbiter that preempts a due writeback grants nothing to the gather file). Making the fan-out uniform in either direction is a bug, not a cleanup |
 | Harness port surface (the host control plane is still absent) | IN: `lch_valid`/`lch_pc`/`lch_warps` (§6.2), `im_we`/`im_waddr`/`im_wdata` (§4.1), `pl_we`/`pl_warp`/`pl_reg`/`pl_data` (§6.3), `tl_wen`/`tl_addr`/`tl_data` (§2.3.3), `zero_start` (§6.6's TMEM sweep -- carried rather than tied off, since its producer is the same absent control plane), `panic_issue_inhibit`/`fl_flush` (§4.8.1, PROVISIONAL, harness-tied low), and the Avalon slave side. OUT: the Avalon-MM master (§5.6.1), the §6.5/§6.6 status group (`active_q`, `all_inactive`, `lsu_idle`, `lsu_busy_q`, `smem_store_quiescent_q`, `copy_busy_q`, `tensor_empty`, `tmem_zero_busy_q`, the three `any_outstanding_*` bits + all four committed planes), the two panic REPORT faces (`pf_*`, `pn_*`), and the observability group (the dispatch face, the head/pop/`ib_full_q` vectors, `diag_q`, `mask_q`, the merged redirect + both claimants, the arbiter grants and `cmt_*`, the packed `fx_valid_q` and `fxs_valid_q` client vectors, the single-bit `wb_stall_q`, and the three cross-cluster observables) |
 | Storage | the members', **no block of it this node's**: 72 M10K in the outer loop (the GPRF's 64 bank replicas + the 8-block image) plus the SFU's table/descriptor image, 135 M10K in the copy/memory/scratchpad cluster (P31, fit-confirmed), TMEM's `prim_ram_sdp` slices, `reconv_stack`'s 56 MLABs plus the MSHR/write-queue MLABs, and the multiply / SFU / systolic-array DSP paths |
@@ -4584,10 +4631,10 @@ synthesis file list.
 | `fifo_ram_sva` / `_bind` | the show-ahead contract; occupancy and push-count models are **independent re-derivations** from the port handshake, knowing nothing of the skid/bus/RAM |
 | `fifo_reg_sva` / `_bind` | the same obligations (the contract is identical); only the structural clause differs |
 | `fifo_mlab_sva` / `_bind` | the same obligations again; the structural clauses are the ring census, **`p_no_captured_rdw_collision`** (the captured read never names the slot being written — `prim_ram_mlab`'s artifact-4 obligation discharged structurally) and the bypass-coherence equality |
-| `tensor_array_sva` / `_bind` | valid/idx pipes re-implemented independently of the DUT's |
-| `tensor_mem_sva` / `_bind` | pipeline models re-implemented in a *different form* (magnitude comparators and hex masks where the DUT uses bit-reductions) for structural diversity; the driver contract as `a_*` assumptions |
+| `tensor_array_sva` / `_bind` | valid/idx pipes re-implemented independently of the DUT's; **`a_stall_uniform`** assumes the per-PE-row freeze vector is all-low or all-high, which is the whole content of the replica contract stated at the port |
+| `tensor_mem_sva` / `_bind` | pipeline models re-implemented in a *different form* (magnitude comparators and hex masks where the DUT uses bit-reductions) for structural diversity; the driver contract as `a_*` assumptions, **`a_stall_uniform`** among them (the accumulate and move/read replicas both low or both high) |
 | `tensor_cmd_fe_sva` / `_bind` | one arrival-ordered shadow queue and two cursor indices; **`p_comp_identity`** -- the completion port always carries the oldest accepted, not-yet-completed op, i.e. the `wait_group` contract in its strongest form |
-| `tensor_stage_sva` / `_bind` | the whole SMEM-facing behavior re-derived from the admit stream alone; **`p_fill_read_addr`** -- the pinned fill read order; a shadow TMEMLD burst tracker parameterized on `tensor_pkg::TENSOR_TMEMLD_BURST` (2 beats at the default 16-bank geometry) with **`p_burst_addr`** (consecutive beats address consecutive bank rows), **`p_fill_burst_exclusive`** (a fill and a burst never drive `smem_rd_en` the same cycle) and **`p_burst_data_valid`** |
+| `tensor_stage_sva` / `_bind` | **`a_stall_uniform`** (every per-tile-store replica carrying the same level, the assumption the whole checker's single `stall_level` rests on); the whole SMEM-facing behavior re-derived from the admit stream alone; **`p_fill_read_addr`** -- the pinned fill read order; a shadow TMEMLD burst tracker parameterized on `tensor_pkg::TENSOR_TMEMLD_BURST` (2 beats at the default 16-bank geometry) with **`p_burst_addr`** (consecutive beats address consecutive bank rows), **`p_fill_burst_exclusive`** (a fill and a burst never drive `smem_rd_en` the same cycle) and **`p_burst_data_valid`** |
 | `tensor_seq_sva` / `_bind` | invariants rather than equalities: run shape, take-once, and the **grant obligation** (a TMEMLD is never taken without the committed grant -- `tensor_stage` carries the mirror as an assumption) |
 | `fetch_unit_sva` / `_bind` | every model is an independent re-derivation in a *different shape* from the DUT's: the eligibility gate as §4.2's own ARITHMETIC (`$countones(occ_q[w]) + inflight + 1 <= IB_DEPTH`) where the unit reads one bit of a packed vector, so the property checks the packed-invariant equivalence as well as the gate; the prediction map as a case over the opcode with the reserved BRANCH `funct3` values excluded by set membership; residency as a loop where the unit uses a per-warp generate. Load-bearing clauses: **`p_backpressure_is_live_hold`** (the hold's guard -- an empty or doomed register refills under `busy_q`), **`p_inflight_two_never_fetches`** (§4.2's in-flight-two arm IS the hold, and a hold never fetches), **`p_hold_retains_face`** / **`p_edge_carries_the_address`** (the one registered edge, stated from both sides), **`p_selected_warp_was_eligible`** / **`p_inactive_warp_never_selected`** / **`p_redirected_warp_never_selected`**, and **`p_resume_pc_after_launch_or_redirect`** (the first word the register presents for a warp after a launch or a redirect carries that event's PC -- the only place the PC file's write priority is observable at this boundary). The bind passes `IB_DEPTH` / `IMEM_WORDS` through from the bound instance's scope, so one bind covers all three depth parameterizations. Bound into the L1 build only, never the lockstep's |
 | `tensor_drain_sva` / `_bind` | run shape and abutment, the **fold never aliases onto a live row**, and the `PAR_LOOK`-logical-cycle lead of the §4.3 status (3, §4.3's published lookahead) |
@@ -4739,6 +4786,7 @@ one.
 |------|---------|
 | `boundary_trace.h` / `.cpp` | Parsers for the captures -- `parse_boundary_trace()` for the TENSOR stream (§4.1-§4.5) and `parse_memory_boundary_trace()` for the MEMORY stream (§4.6). **Two parsers, no shared record space:** the streams are separate files with separate banners, separate `CONFIG` geometry and separate time bases (tensor = `TensorUnit` logical cycles plus a `STALL` map; memory = real timing-model cycles, no `STALL` analogue), so a new record kind in one cannot become a parse path in the other. The normative schema is `trace_and_perf_counters.md` §4; parsing is **strict** in both -- an unknown record type, wrong field count, unparseable field, missing header, or non-monotonic cycle is a hard `TraceParseError`, never a skipped line. The memory parser additionally enforces the two properties a replay depends on structurally: at most one read and one write request per cycle (one registered slot each), and a `MEM_RD_RESP` that matches the oldest unmatched request with its id. |
 | `replay_support.h` / `.cpp` | The logical/real **time base** (a real cycle named by a STALL record is frozen and spends no logical cycle), the **seeded operand generator** (deterministic in the SMEM byte address alone, so DUT bytes and oracle bytes agree by construction rather than by a side channel), §2.2 tile reconstruction, first-divergence reporting, and the shared command line. Division of labour: **timing comes from the trace, values come from the oracle.** |
+| `stall_pin.h` | The §4.7 freeze pin driven **whatever its width** -- shared by every TB in the tree that has one, directed suites included (this directory is the shared TB-support include root, and the tensor unit suites pull in this header alone from it). `StallReplicas<Dut>` is the ONE declaration per unit of that unit's replica count, mirroring the RTL's: `tensor_array` = `DIM` (one per PE row), `tensor_stage` = `2*SLOTS + 1` (one per tile store plus control -- a FUNCTION of `SLOTS`, so a suite that builds several slot counts as separate Verilated classes names each width at its own specialization), `tensor_mem` = 2, the two cluster nodes = `DIM + 5 + TS_STALL_REPL`, and the default = 1, the single-wire form every fixed-latency unit carries. `drive_stall()` writes the level onto every replica; `stall_uniform()` reads back true only for all-low or all-high. **Why the count lives here rather than at each drive site:** driving bit 0 alone leaves the surplus replicas tied low, and the consumers behind them then advance through a cycle the rest of the unit froze -- not a loud failure but a unit computing plausible wrong answers. Both bounds of the declared count are `static_assert`ed against the Verilated pin's storage class (CData 1..8 bits, SData 9..16, IData 17..32), so a header that drifted from the RTL's port width fails the build rather than writing past the pin. |
 | `replay_schedule.h` / `.cpp` | Turns a parsed capture into the per-op schedule. The pairing rule is the orchestrator's own contract -- the Nth `OP_ACCEPT` is the Nth `COMPLETION`. Every derivation is **cross-checked against the trace's own records**; a mismatch is raised, not papered over. |
 | `tb_replay_selftest.cpp` | Directed checks of the harness itself, ahead of any workload replay: the swizzle against `isa::tensor_tile_row_addr()`, the schema against the committed golden dump and deliberately malformed variants, the time base against hand-worked stall patterns. |
 | `replay_tensor_{array,mem,cmd_fe,stage,seq,drain}.cpp` | One replay per unit; each header states exactly which boundary signals are **driven** and which are **observed**, and where each number comes from. |
@@ -4774,7 +4822,7 @@ stimulus, and compares every declared output every cycle.
 
 | File | Purpose |
 |------|---------|
-| `lockstep_harness.h` | The generic wrapper (a template). Owns the clock, the synchronous active-low reset and the `stall` freeze, so a unit contributes only four things: its input vector, its port wiring, its reference, and its legality model. States the **expectation convention** -- `reference()` is stepped once per logical cycle and must ASSIGN every declared signal; the COMBINATIONAL group is what is on the wires during the cycle, the REGISTERED group is what the flops hold after the edge. The harness deliberately hands the reference *last* cycle's buffer, so an unassigned signal surfaces as a loud divergence rather than a skipped check. Units whose combinational output folds the freeze declare it via `Config::frozen_combinational`. |
+| `lockstep_harness.h` | The generic wrapper (a template). Owns the clock, the synchronous active-low reset and the `stall` freeze -- the last through `stall_pin.h`'s `drive_stall()`, which covers every replica of a unit whose freeze pin is a vector -- so a unit contributes only four things: its input vector, its port wiring, its reference, and its legality model. States the **expectation convention** -- `reference()` is stepped once per logical cycle and must ASSIGN every declared signal; the COMBINATIONAL group is what is on the wires during the cycle, the REGISTERED group is what the flops hold after the edge. The harness deliberately hands the reference *last* cycle's buffer, so an unassigned signal surfaces as a loud divergence rather than a skipped check. Units whose combinational output folds the freeze declare it via `Config::frozen_combinational`. |
 | `lockstep_support.h` / `.cpp` | The value/expectation vocabulary. The comparator compares **declared signals**, and a reference may decline a prediction (`SignalValue::dont_care()`) -- not a loophole, since a reference forced to predict everything would be a copy or a liar. Divergence reporting is the replay half's, unchanged. |
 | `lockstep_storms.h` / `.cpp` | The constrained-random generators. **Each storm owns a piece of legality** and re-checks what it emitted before handing it over. Every storm is seeded and consumes only its own engine, so seed + iteration count names a run exactly. The stall storm's separate "schedule-event" density knob is what turns *schedule jitter x stall coincidence* from a hope into a guarantee. |
 | `lockstep_tensor_{array,mem,cmd_fe,stage,seq,drain}.cpp` | One per unit. Each reuses the same contract model its L1 suite uses -- one statement of the contract, checked from two directions -- except `tensor_array` (a cycle-stepped state machine restating the boundary contract) and `tensor_mem` (`FunctionalTensorMemory` wrapped in a presented-write timing model). `tensor_drain` carries a **second** reference for the §4.3 status alone: a port of the sim's own `accumulate_read_parity()` predicate. |
@@ -4905,7 +4953,11 @@ P27) use `common/`'s, their gate posture living in `expected.json` prose instead
 DUT is not a synthesizable top on its own also carry a `synth_probe_*.sv` wrapper; `tensor_array` and
 `tensor_mem` are fit **directly as their own top**. Probe wrappers register everything on both sides
 so nothing can be trimmed and STA sees real reg->reg paths -- serial shift registers in, an XOR fold
-out, I/O kept to a handful of pins under `VIRTUAL_PIN`.
+out, I/O kept to a handful of pins under `VIRTUAL_PIN`. A DUT whose freeze pin is a replica vector
+takes it from a `(* dont_merge *)` storm bank in the wrapper, one flop per replica, every bit folded
+into the capture rank: a wrapper presenting the freeze as one flop fanned out would build exactly the
+circuit the replication exists to avoid, and an unfolded replica is a trimmable one. `tensor_array`
+and `tensor_mem`, fit directly as their own tops, take the vector on wildcard `VIRTUAL_PIN`s instead.
 
 **A new DUT output pin obliges its probe wrapper**, since an unfolded output is a trimmable one: the
 pin joins the wrapper's narrow-signal fold and the harvested numbers below become stale by the

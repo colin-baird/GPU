@@ -185,19 +185,29 @@
 // The bank is what makes the wire routable at the whole-SM scale: a
 // combinational cone cannot be register-duplicated, a registered one can. Every
 // consumer takes exactly ONE index — a second rank anywhere would lag two
-// cycles and break the depth the skid is sized for — and this node holds SIX of
-// them, the tail of a map whose head is in `issue_cluster`'s header:
+// cycles and break the depth the skid is sized for — and this node holds the
+// tail of a map whose head is in `issue_cluster`'s header:
 //
 //    8  `u_lsu_dispatch`     the LDST shim's dedup gate
 //    9  `u_tensor_dispatch`  the TENSOR shim's gate and row-sideband rank
 //   10  `u_copy_dispatch`    the COPY shim's gate and marker rank
-//   11  `u_tensor`           `tensor_core_cluster`'s `stall`
-//   12  `u_mem`              the copy engine's `cp_stall`
-//   13  the TMEMRD return rank below
+//   11  `u_mem`              the copy engine's `cp_stall`
+//   12  the TMEMRD return rank below
+//   13 ..                    `u_tensor`, a CONTIGUOUS SLICE: the tensor
+//                            cluster holds more frozen registers than the
+//                            rest of the SM together, so it takes one replica
+//                            per sub-unit and one per PE row rather than one
+//                            for the whole cluster — and `tensor_stage`, whose
+//                            staging buffer is the densest clock-enable load
+//                            in the SM, splits its own share further, one
+//                            replica per tile store.
+//                            `tensor_core_cluster`'s FREEZE section holds that
+//                            inner map and `tensor_stage`'s holds the map
+//                            inside it.
 //
-// Two of those six are FREEZES of whole units — `tensor_core_cluster`'s `stall`
-// and the copy engine's `cp_stall` — and they are the only two here. The three
-// units this node skips each skip the freeze for their own reason:
+// Two of those entries are FREEZES of whole units — `tensor_core_cluster`'s
+// `stall` and the copy engine's `cp_stall` — and they are the only two here.
+// The three units this node skips each skip the freeze for their own reason:
 //
 //   `lsu_cluster` HAS NO FREEZE PORT. Its producer spaces presentations
 //   instead (§4.3's LDST countdown), and a freeze synthesized for it would
@@ -213,6 +223,16 @@
 //   AGU's push face, which `lsu_dispatch` has already deduplicated.
 //
 // Making the fan-out uniform in either direction is a bug, not a cleanup.
+//
+// STALL_REPL == 1 IS THE OTHER LEGAL SHAPE: one flop for the whole domain,
+// carried by a dedicated high-fan-out distribution network instead of by
+// replication. Every scalar index in the map resolves to 0 through
+// `stall_idx()` and the tensor slice becomes a fan-out of replica 0, so the map
+// is written the one way and the collapse is a width choice made here. The
+// asymmetry above is untouched by it: the same members freeze and the same ones
+// do not. `wb_arbiter` keeps the stall EQUATION as a named node in either
+// shape, so a physical assignment can target the equation rather than its
+// replicas.
 //
 // ---------------------------------------------------------------------
 // THE HOST CONTROL PLANE IS STILL ABSENT (§6.2/§6.3/§6.7)
@@ -256,7 +276,18 @@ module sm_top #(
 
     // §5.1's address-generation cadence, shared by the AGU's shared-memory push
     // face and the front end that assembles it.
-    parameter int unsigned AGEN_BEAT_LANES = 8
+    parameter int unsigned AGEN_BEAT_LANES = 8,
+
+    // §4.7's writeback-stall replica count: the width of `wb_arbiter`'s flop
+    // bank and the design's one physical shape knob (header: THE FREEZE
+    // ASYMMETRY). The default is one replica per freeze-domain consumer — 13
+    // scalar consumers plus the tensor cluster's slice, whose width
+    // `tensor_core_cluster`'s FREEZE map fixes. The only other legal value is
+    // 1, the collapsed single flop. Behaviourally identical either way: every
+    // replica carries the same bit on every cycle.
+    parameter int unsigned STALL_REPL =
+        13 + (tensor_pkg::TENSOR_ARRAY_DIM + 5
+              + (2 * tensor_pkg::TENSOR_STAGE_PAIR_SLOTS + 1))
 ) (
     input  logic                                   clk,
     input  logic                                   rst_n,
@@ -566,16 +597,54 @@ module sm_top #(
     // ---- the §4.7 freeze replica bank (header: THE FREEZE ASYMMETRY) -------
     // `wb_arbiter`'s registered stall, one identical replica per freeze-domain
     // consumer in the whole composition. The index map is absolute: 0..4 are
-    // `issue_cluster`'s, 5..7 `sm_outer_cluster`'s, and 8..13 this node's.
-    localparam int unsigned STALL_REPL = 14;
+    // `issue_cluster`'s, 5..7 `sm_outer_cluster`'s, 8..12 this node's scalar
+    // consumers, and 13 upward the tensor cluster's contiguous slice.
     localparam int unsigned WB_STALL_LSU_SHIM    = 8;
     localparam int unsigned WB_STALL_TENSOR_SHIM = 9;
     localparam int unsigned WB_STALL_COPY_SHIM   = 10;
-    localparam int unsigned WB_STALL_TENSOR      = 11;
-    localparam int unsigned WB_STALL_COPY        = 12;
-    localparam int unsigned WB_STALL_TMROW_RET   = 13;
+    localparam int unsigned WB_STALL_COPY        = 11;
+    localparam int unsigned WB_STALL_TMROW_RET   = 12;
+    localparam int unsigned WB_STALL_TENSOR      = 13;
+
+    // The tensor cluster's slice width, and the bank width the whole map
+    // needs. `tensor_core_cluster` guards the first against its own FREEZE
+    // map, so a drift between the two is an elaboration error, not a miswire.
+    // `tensor_stage`'s share of that slice is one replica per tile store plus
+    // one for its control state, which its own FREEZE map guards.
+    localparam int unsigned TENSOR_STAGE_STALL_REPL =
+        2 * tensor_pkg::TENSOR_STAGE_PAIR_SLOTS + 1;
+    localparam int unsigned TENSOR_STALL_REPL =
+        tensor_pkg::TENSOR_ARRAY_DIM + 5 + TENSOR_STAGE_STALL_REPL;
+    localparam int unsigned STALL_REPL_FULL   = WB_STALL_TENSOR + TENSOR_STALL_REPL;
+
+    // Index selector: the absolute map above, or replica 0 when the bank has
+    // collapsed to a single flop (header).
+    function automatic int unsigned stall_idx(input int unsigned idx);
+        stall_idx = (STALL_REPL == 1) ? 0 : idx;
+    endfunction
+
+    // Elaboration guard, in the house static-assert idiom: the two legal
+    // shapes are the full per-consumer bank and the single collapsed flop.
+    localparam int BAD_STALL_REPL =
+        (STALL_REPL != 1 && STALL_REPL < STALL_REPL_FULL) ? 1 : 0;
+    generate
+    if (BAD_STALL_REPL != 0) begin : g_stall_repl_guard
+        sm_top_stall_bank_must_be_one_flop_or_cover_the_whole_map u_static_assert ();
+    end
+    endgenerate
 
     logic [STALL_REPL-1:0]   wb_stall_repl_q;
+
+    // The tensor cluster's replicas: its slice of the bank, or a fan-out of
+    // the single flop.
+    logic [TENSOR_STALL_REPL-1:0] tensor_stall_q;
+    generate
+    if (STALL_REPL == 1) begin : g_tensor_stall_one
+        assign tensor_stall_q = {TENSOR_STALL_REPL{wb_stall_repl_q[0]}};
+    end else begin : g_tensor_stall_bank
+        assign tensor_stall_q = wb_stall_repl_q[WB_STALL_TENSOR +: TENSOR_STALL_REPL];
+    end
+    endgenerate
 
     // The single-bit export: replica 0, the same index `issue_cluster` gives
     // `opcol` and the arbiter's own selected-face mux. Every replica carries
@@ -598,7 +667,7 @@ module sm_top #(
     // reduces to a pure logical-time pipeline: grant +2 (port) +1 (rank)
     // = EX3 exactly, and the port's hold covers the gaps.
     always_ff @(posedge clk) begin
-        if (!wb_stall_repl_q[WB_STALL_TMROW_RET]) begin
+        if (!wb_stall_repl_q[stall_idx(WB_STALL_TMROW_RET)]) begin
             tm_row <= tm_row_port_q;
         end
     end
@@ -856,7 +925,7 @@ module sm_top #(
         .op_imm_q       (op_imm_q),
         .op_base_q      (op_base_q),
         .op_stdata_q    (op_stdata_q),
-        .wb_stall_q     (wb_stall_repl_q[WB_STALL_LSU_SHIM])
+        .wb_stall_q     (wb_stall_repl_q[stall_idx(WB_STALL_LSU_SHIM)])
     );
 
     // The shared-memory route's shape adapter: `lsu_cluster`'s beat/meta record
@@ -892,7 +961,7 @@ module sm_top #(
         .tmrow_q      (tmrow_q),
         .disp_valid_q (tn_disp_valid_q),
         .disp_cmd_q   (tn_disp_cmd_q),
-        .wb_stall_q   (wb_stall_repl_q[WB_STALL_TENSOR_SHIM])
+        .wb_stall_q   (wb_stall_repl_q[stall_idx(WB_STALL_TENSOR_SHIM)])
     );
 
     copy_dispatch #(
@@ -914,7 +983,7 @@ module sm_top #(
         .acc_l_q     (cp_acc_l_q),
         .acc_r_q     (cp_acc_r_q),
         .acc_mode_q  (cp_acc_mode_q),
-        .wb_stall_q  (wb_stall_repl_q[WB_STALL_COPY_SHIM])
+        .wb_stall_q  (wb_stall_repl_q[stall_idx(WB_STALL_COPY_SHIM)])
     );
 
     // =========================================================================
@@ -936,7 +1005,7 @@ module sm_top #(
     ) u_mem (
         .clk                    (clk),
         .rst_n                  (rst_n),
-        .cp_stall               (wb_stall_repl_q[WB_STALL_COPY]),
+        .cp_stall               (wb_stall_repl_q[stall_idx(WB_STALL_COPY)]),
         .cp_acc_valid_q         (cp_acc_valid_q),
         .cp_acc_warp_q          (cp_acc_warp_q),
         .cp_acc_g_q             (cp_acc_g_q),
@@ -1028,7 +1097,8 @@ module sm_top #(
     // `stall` is the freeze's OTHER destination from this node (header).
 
     tensor_core_cluster #(
-        .CMD_DEPTH            (TENSOR_FIFO_DEPTH)
+        .CMD_DEPTH            (TENSOR_FIFO_DEPTH),
+        .TC_STALL_REPL        (TENSOR_STALL_REPL)
     ) u_tensor (
         .clk                  (clk),
         .rst_n                (rst_n),
@@ -1056,7 +1126,7 @@ module sm_top #(
         .comp_op              (tcomp_op),
         .smem_acquire         (strm_acquire),
         .rd_stall             (obs_tmemrd_stall),
-        .stall                (wb_stall_repl_q[WB_STALL_TENSOR])
+        .stall                (tensor_stall_q)
     );
 
     // =========================================================================

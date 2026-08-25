@@ -57,6 +57,7 @@
 #include "catch.hpp"
 
 #include "replay_support.h"
+#include "stall_pin.h"
 
 #include "gpu_sim/functional/alu.h"
 #include "gpu_sim/functional/tensor_memory.h"
@@ -66,6 +67,14 @@
 #include <functional>
 #include <string>
 #include <vector>
+
+// The cluster takes the §4.7 freeze as TC_STALL_REPL identical replicas --
+// one per freeze-domain consumer, the array's PE rows included (the RTL's
+// FREEZE map). Every replica carries the same level and all must be driven.
+template <>
+struct rtl_replay::StallReplicas<Vtensor_smem_cluster> {
+    static constexpr int kBits = rtl_replay::kTensorClusterStallReplicas;
+};
 
 namespace {
 
@@ -235,7 +244,7 @@ public:
 
     Cluster() {
         idle_inputs();
-        dut.stall = 0;
+        rtl_replay::drive_stall(dut, false);
         dut.rst_n = 0;
         dut.clk = 0;
         dut.eval();

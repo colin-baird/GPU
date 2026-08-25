@@ -118,6 +118,7 @@
 #include "lockstep_harness.h"
 #include "lockstep_storms.h"
 #include "lockstep_support.h"
+#include "stall_pin.h"
 
 #include "gpu_sim/functional/alu.h"
 #include "gpu_sim/functional/tensor_memory.h"
@@ -137,6 +138,14 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+// The cluster takes the §4.7 freeze as TC_STALL_REPL identical replicas --
+// one per freeze-domain consumer, the array's PE rows included (the RTL's
+// FREEZE map). Every replica carries the same level and all must be driven.
+template <>
+struct rtl_replay::StallReplicas<Vtensor_core_cluster> {
+    static constexpr int kBits = rtl_replay::kTensorClusterStallReplicas;
+};
 
 namespace {
 
@@ -705,7 +714,17 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
                      ? SignalValue::flag(stalled)
                      : SignalValue::dont_care();
 
-        const bool frozen = dut.stall != 0;
+        // The freeze arrives as TC_STALL_REPL replicas of one level, so
+        // replica 0 stands for all of them -- but only if they agree. A
+        // harness that drove part of the vector would freeze part of the
+        // cluster, and every property below would still hold on the half it
+        // froze, so the agreement is checked rather than assumed.
+        if (!rtl_replay::stall_uniform(dut)) {
+            throw std::logic_error(
+                "lockstep_tensor_cluster: the freeze vector is neither all "
+                "replicas low nor all high");
+        }
+        const bool frozen = (dut.stall & 1u) != 0;
         if (stalled) result.rd_stall_hits++;
         if (frozen) return;
 
@@ -794,7 +813,7 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
     // the settled image rather than a race.
     Vtensor_core_cluster& dut = harness.dut();
     drive_cluster(dut, Inputs{});
-    dut.stall = 0;
+    rtl_replay::drive_stall(dut, false);
     const auto tick = [&]() {
         dut.clk = 0;
         dut.eval();
@@ -861,7 +880,7 @@ ProbeResult probe(const std::vector<Op>& ops, uint64_t cycles, uint32_t seed) {
     Vtensor_core_cluster dut;
     Inputs idle;
     dut.rst_n = 0;
-    dut.stall = 0;
+    rtl_replay::drive_stall(dut, false);
     drive_cluster(dut, idle);
     for (int i = 0; i < 2; i++) {
         dut.clk = 0;

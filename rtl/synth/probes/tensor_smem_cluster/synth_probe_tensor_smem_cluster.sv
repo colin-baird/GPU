@@ -69,13 +69,22 @@
 //     harness's own grant register (driving it outside the grant window would
 //     silently preempt an in-flight SIMT store drain).
 //   - `stall` ESPECIALLY is a flop output, and this is not a formality. It is
-//     the one signal that fans into every CE pin in the TENSOR half, so
-//     driving it as a bare top-level input makes the port-to-CE-network delay
-//     the harness's own, not the design's: P10's first pass measured exactly
-//     that at -1.438 ns. It is also driven as a STORM rather than a constant —
+//     the signal that fans into every CE pin in the TENSOR half, so driving it
+//     as a bare top-level input makes the port-to-CE-network delay the
+//     harness's own, not the design's: P10's first pass measured exactly that
+//     at -1.438 ns. It is also driven as a STORM rather than a constant —
 //     frozen cycles must actually occur, or the fitter folds the CE cone away.
 //     It reaches only the tensor half; the scratchpad has no `stall` port, by
 //     the §4.7 exemption its header describes.
+//
+//     It is now a REPLICA BANK, one flop per bit, matching the bank the SM
+//     drives it from: the whole point of the replication is that no single
+//     driver carries the tensor half's clock-enable fan-out, so a probe that
+//     fanned one flop across the bus would price the circuit the replication
+//     exists to avoid. `dont_merge` keeps the fitter from collapsing the
+//     identical flops back into one, and every bit is folded into the output
+//     capture so that a replica whose consumer cone the fitter simplifies is
+//     still not swept.
 //   - THE FILL DATA IS NOT DRIVEN BY THE HARNESS ANY MORE. At P10 the staging
 //     buffer's 1,024-bit fill came from the probe's shift register and had to
 //     be all distinct bits or the read mux would collapse. Here it comes out
@@ -137,6 +146,12 @@ module synth_probe_tensor_smem_cluster (
     // Number of 128-bit partial folds over each 1,024-bit bus.
     localparam int RD_PARTS  = 8;
     localparam int RD_PART_W = FULL_W / RD_PARTS;                    // 128
+    // The §4.7 freeze replica bank the SM drives this node from: one copy per
+    // freeze-domain consumer, the array's PE rows and tensor_stage's own
+    // per-tile-store slice included (the cluster's FREEZE map holds the
+    // assignment, and tensor_stage's holds the map inside it).
+    localparam int STALL_REPL = tensor_pkg::TENSOR_ARRAY_DIM + 5
+                              + (2 * SLOTS + 1);
 
     // ---- stimulus ---------------------------------------------------------
     // One FIFO-record-wide shift register supplies the whole SIMT entry (all
@@ -174,7 +189,7 @@ module synth_probe_tensor_smem_cluster (
     logic               rd_valid_q;
     logic [TROW_W-1:0]  rd_row_q;
     logic               zero_start;
-    logic               stall;
+    (* dont_merge *) logic [STALL_REPL-1:0] stall;
     logic               push_req_q;
     logic               wb_take_en_q;
     logic               eng_wr_req_q;
@@ -189,7 +204,7 @@ module synth_probe_tensor_smem_cluster (
             disp_req_q    <= 1'b0;
             rd_valid_q    <= 1'b0;
             zero_start    <= 1'b0;
-            stall         <= 1'b0;
+            stall <= '0;
             push_req_q    <= 1'b0;
             wb_take_en_q  <= 1'b0;
             eng_wr_req_q  <= 1'b0;
@@ -206,7 +221,7 @@ module synth_probe_tensor_smem_cluster (
             // Stall storm: bursty, and REAL. The term must actually go high
             // often enough that the CE cone is exercised rather than
             // constant-folded, and it must come off a flop (see the header).
-            stall         <= ctrl_q[3] || (data_q[11] && data_q[23]);
+            stall <= {STALL_REPL{ctrl_q[3] || (data_q[11] && data_q[23])}};
             push_req_q    <= ctrl_q[4];
             wb_take_en_q  <= ctrl_q[5];
             eng_wr_req_q  <= ctrl_q[6];
@@ -270,9 +285,10 @@ module synth_probe_tensor_smem_cluster (
     end
 
     tensor_smem_cluster #(
-        .CMD_DEPTH  (CMD_DEPTH),
-        .SLOTS      (SLOTS),
-        .ADMIT_DEPTH(12)
+        .CMD_DEPTH    (CMD_DEPTH),
+        .SLOTS        (SLOTS),
+        .ADMIT_DEPTH  (12),
+        .TC_STALL_REPL(STALL_REPL)
     ) u_cluster (
         .clk                   (clk),
         .rst_n                 (rst_n),
@@ -347,10 +363,12 @@ module synth_probe_tensor_smem_cluster (
                 fold_rd_q[k] <= ^rd_data_q[k*RD_PART_W +: RD_PART_W];
                 fold_wb_q[k] <= ^wb_data_q[k*RD_PART_W +: RD_PART_W];
             end
+            // Every stall replica is folded in as well: a replica the fitter
+            // could sweep is a replica this probe did not price.
             fold_reg_q <= ^{full_q, size_q, pushes_q, drain_parity_valid_q,
                             drain_parity_q, rd_data_valid_q, zero_busy_q,
                             fifo_full_q, fifo_size_q, completions_q,
-                            wb_valid_q};
+                            wb_valid_q, stall};
             fold_q     <= (^fold_rd_q) ^ (^fold_wb_q) ^ fold_reg_q
                           ^ (^ctl_cap_q);
         end

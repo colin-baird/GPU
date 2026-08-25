@@ -33,10 +33,20 @@
 // ending the FOLLOWING cycle (`wb_stall_q`). One rank, replicated, never
 // re-registered: a consumer that took a second rank would lag by two cycles
 // and break the depth bound the skid is sized for. STALL_REPL selects the
-// replica count — the composition instantiates one replica per consumer,
-// each kept distinct so the fan-out splits at the source; the default of 1
-// keeps standalone probes and TBs to a single bit. Every replica carries the
-// same value on every cycle, so the count is invisible to the contract.
+// replica count — the composition instantiates one replica per freeze-domain
+// consumer, each kept distinct so the fan-out splits at the source, and the
+// default of 1 keeps standalone probes and TBs to a single bit. Every replica
+// carries the same value on every cycle, so the count is invisible to the
+// contract. The two shapes the composition uses are the full bank, whose
+// replicas sit local to the consumers they drive, and STALL_REPL == 1, one
+// flop for the whole domain on a dedicated high-fan-out network.
+//
+// THE EQUATION IS A KEPT NAMED NODE. `wb_stall_d`, the combinational stall
+// term that feeds the bank, carries a `keep` attribute on its declaration, so
+// it survives in the netlist under its own hierarchical name and a physical
+// assignment can be written against it. Absorbed into the bank's input cones
+// it would leave no name to constrain, and a constraint written against the
+// bank's outputs instead reaches the replicas rather than the equation.
 //
 // The one-cycle lag is what the SKID RANK covers. A fixed unit's result rank
 // (`fx_*`) is overwritten on every unfrozen edge — the overwrite IS the
@@ -190,7 +200,9 @@ module wb_arbiter #(
     // ---- the §4.7 stall equation: LDST takes the port while a due writeback
     // holds. Never asserted on LDST-vs-LDST (tier 1 vs tier 2 is
     // loser-holds). Consumed one cycle later, out of the replica bank.
-    logic wb_stall_d;
+    // Kept as a named node (header): the equation, not its replicas, is what
+    // a physical assignment targets.
+    (* keep = 1 *) logic wb_stall_d;
     assign wb_stall_d = ldst_present && (fixed_present || div_due);
 
     // ---- single-winner pick (the lattice) ----------------------------------

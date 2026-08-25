@@ -26,6 +26,19 @@
 #include "Vtensor_stage_s2a12.h"
 #include "Vtensor_stage_s4a10.h"
 
+// tensor_stage takes the §4.7 freeze as one replica per tile store plus one for
+// its control state, so the width follows SLOTS: every drive site below goes
+// through drive_stall() rather than assigning the pin, and each Verilated class
+// declares its own count.
+template <>
+struct rtl_replay::StallReplicas<Vtensor_stage_s2a12> {
+    static constexpr int kBits = rtl_replay::tensor_stage_stall_replicas(2);
+};
+template <>
+struct rtl_replay::StallReplicas<Vtensor_stage_s4a10> {
+    static constexpr int kBits = rtl_replay::tensor_stage_stall_replicas(4);
+};
+
 namespace {
 
 using namespace tensor_stage_tb;

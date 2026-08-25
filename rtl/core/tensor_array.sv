@@ -85,7 +85,13 @@
 //   - stall: REGISTERED backward freeze (the arbiter's registered
 //     writeback-stall, routed through the orchestrator, high on the frozen
 //     cycle itself); every register CE-gates on it, and the producer freezes
-//     its streams the same cycle.
+//     its streams the same cycle. It arrives as DIM identical replicas, one
+//     per PE row: the grid is the largest clock-enable load in the design, and
+//     a row's worth of PEs is the size class the fabric routes from a single
+//     driver. Every replica carries the same bit on every cycle, so the split
+//     is physical only — bit k gates row k's PEs and bit 0 gates the array's
+//     own ranks (the beat-bus input registers, the skew and de-skew triangles,
+//     the valid pipeline, the metadata pipe and the commit rank).
 //
 // Package references are fully qualified in the port list and aliased via
 // localparam in the body — no import statement in any form survives the
@@ -112,8 +118,9 @@ module tensor_array (
 
     // Backward control (REGISTERED backward: producer = the writeback
     // arbiter's registered stall, routed through the orchestrator; asserted
-    // = "this cycle is frozen", consumer = every register in this unit).
-    input  logic                                             stall
+    // = "this cycle is frozen", consumer = every register in this unit). One
+    // replica per PE row, all carrying the same bit (header).
+    input  logic [tensor_pkg::TENSOR_ARRAY_DIM-1:0]          stall
 );
 
     localparam int DIM      = tensor_pkg::TENSOR_ARRAY_DIM;
@@ -131,8 +138,13 @@ module tensor_array (
     localparam int LAT      = tensor_pkg::TENSOR_ARRAY_LAT;
     localparam int CORE_LAT = LAT - IN_STAGE;      // 2 * DIM + MAC_PIPE
 
+    // The array's own ranks take replica 0; the PE grid takes one replica per
+    // row (header).
     logic tick_en;
-    assign tick_en = !stall;
+    assign tick_en = !stall[0];
+
+    logic [DIM-1:0] tick_en_row;
+    assign tick_en_row = ~stall;
 
     // ---- beat-bus input registers -----------------------------------------
     // The array's edge register on both operand buses (see the header's
@@ -258,7 +270,7 @@ module tensor_array (
             tensor_pe u_pe (
                 .clk     (clk),
                 .rst_n   (rst_n),
-                .tick_en (tick_en),
+                .tick_en (tick_en_row[gk]),
                 .w_en    (w_row_en[gk]),
                 .w_wr_sel(wr_sel_q),
                 .w_data  (w_byte[gj]),

@@ -54,14 +54,20 @@
 // THE FREEZE REPLICA BANK (§4.7)
 //
 // `wb_arbiter`, inside `issue_cluster`, emits `wb_stall_q` as a bank of
-// identical one-rank replicas of the stall equation. The bank passes through
-// this node whole; each consumer takes exactly ONE index, never a re-registered
-// copy. The index map is global to the composition and `issue_cluster`'s
-// header carries it in full; the three consumers that live here take:
+// identical one-rank replicas of the stall equation — one flop per consumer,
+// so no replica's clock-enable fan-out leaves the size class the fabric routes
+// from a single driver. The bank passes through this node whole; each consumer
+// takes exactly ONE index, never a re-registered copy. The index map is global
+// to the composition and `issue_cluster`'s header carries it in full; the
+// three consumers that live here take:
 //
 //   5  `u_reconv`   the shadow pipe and the walk advance
 //   6  `u_mul`      the multiply unit's ranks
 //   7  `u_sfu`      the SFU's ranks
+//
+// STALL_REPL == 1 collapses the bank to one flop for the whole domain, the
+// shape a dedicated high-fan-out distribution network wants; every index then
+// resolves to 0 through `stall_idx()`.
 //
 // `was_frozen_q` — the arbiter's second rank, "the previous edge was frozen" —
 // is the dedup key `alu_unit` (inside `issue_cluster`) and `reconv_stack` MUST
@@ -149,9 +155,10 @@ module sm_outer_cluster #(
     parameter int unsigned COPY_FIFO_DEPTH   = 16,
     parameter int unsigned LC_W              = 16,
 
-    // §4.7's stall-flop replica count, forwarded to `issue_cluster`. The
-    // default is the composition's consumer count; the index map is absolute
-    // (header), so this is not a knob a node may narrow on its own.
+    // §4.7's stall-flop replica count, forwarded to `issue_cluster`. The index
+    // map is absolute (header), so this is not a knob a node may narrow on its
+    // own: the guard admits the collapsed single flop or a bank at least as
+    // wide as this node's standalone default.
     parameter int unsigned STALL_REPL        = 14
 ) (
     input  logic                                   clk,
@@ -396,9 +403,17 @@ module sm_outer_cluster #(
     localparam int unsigned WB_STALL_MUL    = 6;
     localparam int unsigned WB_STALL_SFU    = 7;
 
-    // The bank must cover every consumer in the whole composition, not just
-    // ours: `sm_top` slices 8..13 out of the same vector.
-    localparam int BAD_STALL_REPL = (STALL_REPL < 14) ? 1 : 0;
+    // Index selector: the absolute map above, or replica 0 when the bank has
+    // collapsed to a single flop (header).
+    function automatic int unsigned stall_idx(input int unsigned idx);
+        stall_idx = (STALL_REPL == 1) ? 0 : idx;
+    endfunction
+
+    // Either the bank covers every consumer in the whole composition — `sm_top`
+    // slices its own indices and the tensor cluster's out of the same vector —
+    // or it is the single collapsed flop. The floor is this node's standalone
+    // width; every absolute index used at or below this level is inside it.
+    localparam int BAD_STALL_REPL = (STALL_REPL != 1 && STALL_REPL < 14) ? 1 : 0;
     generate
     if (BAD_STALL_REPL != 0) begin : g_stall_repl_guard
         sm_outer_cluster_stall_bank_must_cover_every_freeze_consumer u_static_assert ();
@@ -649,7 +664,7 @@ module sm_outer_cluster #(
         .ar_imm               (ar_imm),
         .dp_valid_q           (dp_valid_q),
         .dp_bundle_q          (dp_bundle_q),
-        .wb_stall_q           (wb_stall_q[WB_STALL_RECONV]),
+        .wb_stall_q           (wb_stall_q[stall_idx(WB_STALL_RECONV)]),
         .was_frozen_q         (was_frozen_q),
         .dv_push              (dv_push),
         .dv_push_warp         (dv_push_warp),
@@ -699,7 +714,7 @@ module sm_outer_cluster #(
         .fxs_dest_q  (mul_fxs_dest_q),
         .fxs_mask_q  (mul_fxs_mask_q),
         .fxs_data_q  (mul_fxs_data_q),
-        .wb_stall_q  (wb_stall_q[WB_STALL_MUL])
+        .wb_stall_q  (wb_stall_q[stall_idx(WB_STALL_MUL)])
     );
 
     sfu_unit u_sfu (
@@ -722,7 +737,7 @@ module sm_outer_cluster #(
         .fxs_dest_q  (sfu_fxs_dest_q),
         .fxs_mask_q  (sfu_fxs_mask_q),
         .fxs_data_q  (sfu_fxs_data_q),
-        .wb_stall_q  (wb_stall_q[WB_STALL_SFU])
+        .wb_stall_q  (wb_stall_q[stall_idx(WB_STALL_SFU)])
     );
 
 endmodule

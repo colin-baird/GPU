@@ -43,6 +43,7 @@
 #include "lockstep_harness.h"
 #include "lockstep_storms.h"
 #include "lockstep_support.h"
+#include "stall_pin.h"
 
 #include "replay_support.h"
 #include "tensor_stage_model.h"
@@ -56,6 +57,14 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+// tensor_stage takes the §4.7 freeze as one replica per tile store plus one for
+// its control state; every replica carries the same level, and all of them must
+// be driven (the harness drives the pin through drive_stall()).
+template <>
+struct rtl_replay::StallReplicas<Vtensor_stage> {
+    static constexpr int kBits = rtl_replay::kTensorStageStallReplicas;
+};
 
 namespace {
 

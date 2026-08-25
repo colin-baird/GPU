@@ -18,7 +18,7 @@ module tensor_array_sva
 (
     input logic                                 clk,
     input logic                                 rst_n,
-    input logic                                 stall,
+    input logic [TENSOR_ARRAY_DIM-1:0]          stall,
     input logic                                 w_row_valid_q,
     input logic                                 a_row_valid_q,
     input logic [TENSOR_ARRAY_DIM-1:0]          w_row_en,
@@ -27,6 +27,19 @@ module tensor_array_sva
     input logic                                 out_row_last_q,
     input logic [TENSOR_ARRAY_OUT_ROW_BITS-1:0] out_row_data_q
 );
+
+    // THE FREEZE IS A REPLICA VECTOR. `stall` arrives as one copy per PE row
+    // (tensor_array.sv's port comment), every bit carrying the same registered
+    // level, so the properties below are stated on that level. That the copies
+    // agree is not assumed silently -- it is the assumption asserted directly
+    // beneath, because a driver that froze only some rows would leave the rest
+    // advancing and every latency property here would still hold on the rows
+    // it did freeze.
+    logic stall_level;
+    assign stall_level = stall[0];
+
+    a_stall_uniform: assert property (@(posedge clk) disable iff (!rst_n)
+        (stall == '0) || (stall == '1));
 
     // Independent re-implementation of tensor_array's LAT, measured at the
     // PORT: 2*DIM hop registers, the 3-stage MAC pipeline in every tensor_pe,
@@ -45,7 +58,7 @@ module tensor_array_sva
         if (!rst_n) begin
             sh_w_cnt_q <= 4'd0;
             sh_a_cnt_q <= 4'd0;
-        end else if (!stall) begin
+        end else if (!stall_level) begin
             if (w_row_valid_q) begin
                 sh_w_cnt_q <= sh_w_cnt_q + 4'd1;
             end
@@ -58,9 +71,9 @@ module tensor_array_sva
     // Boundary-contract assumptions, asserted against the driver: once a
     // 16-beat run starts, it is contiguous on accepted (non-stall) cycles.
     a_wrun_contiguous: assert property (@(posedge clk) disable iff (!rst_n)
-        (!stall && sh_w_cnt_q != 4'd0) |-> w_row_valid_q);
+        (!stall_level && sh_w_cnt_q != 4'd0) |-> w_row_valid_q);
     a_arun_contiguous: assert property (@(posedge clk) disable iff (!rst_n)
-        (!stall && sh_a_cnt_q != 4'd0) |-> a_row_valid_q);
+        (!stall_level && sh_a_cnt_q != 4'd0) |-> a_row_valid_q);
 
     // An activation run starts exactly one accepted cycle after its weight
     // run starts — and never otherwise.
@@ -68,12 +81,12 @@ module tensor_array_sva
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             w_start_d1_q <= 1'b0;
-        end else if (!stall) begin
+        end else if (!stall_level) begin
             w_start_d1_q <= w_row_valid_q && (sh_w_cnt_q == 4'd0);
         end
     end
     a_a_follows_w: assert property (@(posedge clk) disable iff (!rst_n)
-        !stall |-> ((a_row_valid_q && (sh_a_cnt_q == 4'd0)) == w_start_d1_q));
+        !stall_level |-> ((a_row_valid_q && (sh_a_cnt_q == 4'd0)) == w_start_d1_q));
 
     // The spec's per-row weight latch enables are one-hot-or-none.
     p_wen_onehot0: assert property (@(posedge clk) disable iff (!rst_n)
@@ -85,14 +98,14 @@ module tensor_array_sva
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             vmodel_q <= '0;
-        end else if (!stall) begin
+        end else if (!stall_level) begin
             vmodel_q <= {vmodel_q[LAT-2:0], a_row_valid_q};
         end
     end
     // no-reset: index model is only compared under the (reset) valid model.
     logic [3:0] imodel_q [LAT];
     always_ff @(posedge clk) begin
-        if (!stall) begin
+        if (!stall_level) begin
             imodel_q[0] <= sh_a_cnt_q;
             for (int i = 1; i < LAT; i++) begin
                 imodel_q[i] <= imodel_q[i - 1];
@@ -109,7 +122,7 @@ module tensor_array_sva
     // Freeze contract: a stalled cycle leaves every committed output
     // unchanged (the frozen-unit discipline the orchestrator relies on).
     p_stall_hold: assert property (@(posedge clk) disable iff (!rst_n)
-        $past(stall) |-> ($stable(out_row_valid_q) && $stable(out_row_idx_q)
+        $past(stall_level) |-> ($stable(out_row_valid_q) && $stable(out_row_idx_q)
                           && $stable(out_row_last_q) && $stable(out_row_data_q)));
 
     // No X on committed outputs when valid. Vacuous under Verilator's

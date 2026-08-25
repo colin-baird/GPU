@@ -14,6 +14,13 @@
 
 #include "Vtensor_stage_mut.h"
 
+// The mutant copy carries the unit's own freeze port: one replica per tile
+// store plus one for the control state, at the shipped slot count.
+template <>
+struct rtl_replay::StallReplicas<Vtensor_stage_mut> {
+    static constexpr int kBits = rtl_replay::kTensorStageStallReplicas;
+};
+
 namespace {
 
 using namespace tensor_stage_tb;

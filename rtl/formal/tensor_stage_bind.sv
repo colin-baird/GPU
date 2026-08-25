@@ -6,7 +6,8 @@ bind tensor_stage tensor_stage_sva #(
     .SLOTS      (SLOTS),
     .DIM        (DIM),
     .BANKS      (BANKS),
-    .ADMIT_DEPTH(ADMIT_DEPTH)
+    .ADMIT_DEPTH(ADMIT_DEPTH),
+    .TS_STALL_REPL(TS_STALL_REPL)
 ) u_tensor_stage_sva (
     .clk               (clk),
     .rst_n             (rst_n),

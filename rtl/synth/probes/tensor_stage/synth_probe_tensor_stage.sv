@@ -42,6 +42,14 @@
 //   - The stimulus decode is REGISTERED. Every DUT input is a flop output, not
 //     a gate on top of one; the sole exception is str_take, which must be
 //     qualified by the DUT's own str_valid to stay interface-legal.
+//   - `stall` is a REPLICA BANK, one flop per bit, matching the bank the SM
+//     drives it from. The whole point of the replication is that no single
+//     driver carries the staging buffer's clock-enable load — thousands of CE
+//     pins — so a probe that fanned one flop across the bus would price the
+//     circuit the replication exists to avoid. `dont_merge` keeps the fitter
+//     from collapsing the identical flops back into one, and every bit is
+//     folded into the output capture so that a replica whose consumer cone the
+//     fitter simplifies is still not swept.
 //   - The output fold is PIPELINED: per-group partial XOR registers, then a
 //     second-stage combine into one output register, keeping I/O at 4 pins
 //     under VIRTUAL_PIN. A single ~350-bit XOR tree stacked on the DUT's
@@ -91,6 +99,10 @@ module synth_probe_tensor_stage (
     // Number of 128-bit partial folds over it: a wide XOR tree in one stage is
     // harness critical path, even off a registered output.
     localparam int HOLD_PARTS = HOLD_W / CHUNK_W;                  // 4
+    // The §4.7 freeze replica bank the cluster drives this unit from: one copy
+    // per tile store — weight and activation, per pair slot — plus one for the
+    // control state (the unit's FREEZE map holds the assignment).
+    localparam int STALL_REPL = 2 * SLOTS + 1;                     // 5
 
     // ---- stimulus ---------------------------------------------------------
     // One 512-bit shift register supplies the fill return (all distinct
@@ -121,7 +133,7 @@ module synth_probe_tensor_stage (
     logic [SLOT_W-1:0]   a_rd_slot;
     logic [ROW_W-1:0]    a_rd_row;
     logic                smem_port_busy_q;
-    logic                stall;
+    (* dont_merge *) logic [STALL_REPL-1:0] stall;
     logic                take_en_q;
     logic                start_gap;
 
@@ -132,7 +144,7 @@ module synth_probe_tensor_stage (
             w_rd_en          <= 1'b0;
             a_rd_en          <= 1'b0;
             smem_port_busy_q <= 1'b0;
-            stall            <= 1'b0;
+            stall <= '0;
             take_en_q        <= 1'b0;
             start_gap        <= 1'b0;
             w_rd_slot        <= '0;
@@ -145,7 +157,11 @@ module synth_probe_tensor_stage (
             w_rd_en          <= ctrl_q[2];
             a_rd_en          <= ctrl_q[3];
             smem_port_busy_q <= ctrl_q[4] && data_q[5];
-            stall            <= ctrl_q[5] && data_q[7];
+            // Stall storm: bursty, and REAL. The term must actually go high
+            // often enough that the CE cone is exercised rather than
+            // constant-folded, and every replica must come off its own flop
+            // (see the header).
+            stall <= {STALL_REPL{ctrl_q[5] && data_q[7]}};
             take_en_q        <= ctrl_q[6];
             start_gap        <= ctrl_q[7] && data_q[13];
             w_rd_slot        <= data_q[CMD_W +: SLOT_W];
@@ -180,10 +196,11 @@ module synth_probe_tensor_stage (
     assign str_take = take_en_q && str_valid;
 
     tensor_stage #(
-        .SLOTS      (SLOTS),
-        .DIM        (DIM),
-        .BANKS      (BANKS),
-        .ADMIT_DEPTH(12)
+        .SLOTS        (SLOTS),
+        .DIM          (DIM),
+        .BANKS        (BANKS),
+        .ADMIT_DEPTH  (12),
+        .TS_STALL_REPL(STALL_REPL)
     ) u_stage (
         .clk               (clk),
         .rst_n             (rst_n),
@@ -256,8 +273,10 @@ module synth_probe_tensor_stage (
                            str_ready_next3};
             fold_w_q   <= ^w_rd_data_q;
             fold_a_q   <= ^a_rd_data_q;
+            // Every stall replica is folded in as well: a replica the
+            // fitter could sweep is a replica this probe did not price.
             fold_reg_q <= ^{w_rd_valid_q, a_rd_valid_q, burst_data_valid_q,
-                            smem_owned_q};
+                            smem_owned_q, stall};
             for (int unsigned k = 0; k < HOLD_PARTS; k++) begin
                 fold_hold_q[k] <= ^burst_hold_q[k*CHUNK_W +: CHUNK_W];
             end

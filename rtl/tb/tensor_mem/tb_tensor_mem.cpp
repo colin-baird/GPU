@@ -24,6 +24,8 @@
 #include "Vtensor_mem.h"
 #include "verilated.h"
 
+#include "stall_pin.h"
+
 #include "gpu_sim/functional/tensor_memory.h"
 #include "gpu_sim/types.h"
 
@@ -34,6 +36,14 @@
 #include <random>
 #include <set>
 #include <vector>
+
+// tensor_mem takes the §4.7 freeze as two replicas of one level, one per
+// half of its state; every replica carries the same level and both must be
+// driven.
+template <>
+struct rtl_replay::StallReplicas<Vtensor_mem> {
+    static constexpr int kBits = rtl_replay::kTensorMemStallReplicas;
+};
 
 namespace {
 
@@ -100,7 +110,7 @@ struct TmemTb {
 
     TmemTb() {
         dut.rst_n = 0;
-        dut.stall = 0;
+        rtl_replay::drive_stall(dut, false);
         drive(In{});
         raw_tick();
         raw_tick();
@@ -149,7 +159,7 @@ struct TmemTb {
     // rd_stall of the cycle plus the registered outputs after the edge.
     Out raw_step(const In& in, bool stall) {
         drive(in);
-        dut.stall = stall ? 1 : 0;
+        rtl_replay::drive_stall(dut, stall);
         dut.clk = 0;
         dut.eval();
         Out o;

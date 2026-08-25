@@ -113,7 +113,13 @@ module tensor_smem_cluster #(
     // Admitted-but-not-started capacity (tensor_stage's sizing note: it may not
     // change a start cycle once it is at least FILL_READS + 2, which is 10 at
     // the shipped geometry). Same default as tensor_core_cluster's.
-    parameter int unsigned ADMIT_DEPTH = 12
+    parameter int unsigned ADMIT_DEPTH = 12,
+    // The §4.7 freeze replica count on the tensor half's `stall` port, passed
+    // through to tensor_core_cluster, whose FREEZE map is what fixes it: one
+    // replica per PE row, one for tensor_cmd_fe, tensor_stage's own slice, one
+    // each for tensor_seq and tensor_drain, and two for tensor_mem.
+    parameter int unsigned TC_STALL_REPL =
+        tensor_pkg::TENSOR_ARRAY_DIM + 5 + (2 * SLOTS + 1)
 ) (
     input  logic                                      clk,
     input  logic                                      rst_n,
@@ -171,8 +177,10 @@ module tensor_smem_cluster #(
     // Backward control in (REGISTERED backward: producer = the writeback
     // arbiter's registered stall, asserted = "this cycle is frozen";
     // consumer = every register in the TENSOR half — the scratchpad is
-    // structurally exempt, see the header).
-    input  logic                                      stall,
+    // structurally exempt, see the header). One replica per consumer inside
+    // the tensor cluster, all carrying the same bit; this node only carries
+    // the bank through (tensor_core_cluster's FREEZE holds the map).
+    input  logic [TC_STALL_REPL-1:0]                  stall,
 
     // =====================================================================
     // Scratchpad edges (smem_unit's ports, unchanged)
@@ -274,9 +282,10 @@ module tensor_smem_cluster #(
     logic                               smem_acquire;
 
     tensor_core_cluster #(
-        .CMD_DEPTH  (CMD_DEPTH),
-        .SLOTS      (SLOTS),
-        .ADMIT_DEPTH(ADMIT_DEPTH)
+        .CMD_DEPTH    (CMD_DEPTH),
+        .SLOTS        (SLOTS),
+        .ADMIT_DEPTH  (ADMIT_DEPTH),
+        .TC_STALL_REPL(TC_STALL_REPL)
     ) u_tensor (
         .clk                 (clk),
         .rst_n               (rst_n),

@@ -21,7 +21,7 @@
 //   TMEMRD port            spec §7.1
 //   TMEM zero sweep        spec §6.6 (CTRL.RESET / kernel-launch hook)
 //   stall in               timing_discipline.md row 16 (global freeze,
-//                          REGISTERED backward)
+//                          REGISTERED backward; a replica bank, see FREEZE)
 //
 // ---------------------------------------------------------------------
 // THE WIRING TABLE
@@ -216,13 +216,34 @@
 // drives at S2+1 >= S1+B+1, a cycle after the burst's last return.
 //
 // ---------------------------------------------------------------------
-// FREEZE. `stall` is the single REGISTERED backward global writeback-stall
-// wire — the arbiter's registered stall, high on the frozen cycle itself
-// (spec §4.7, timing_discipline.md row 16) — fanned to all six units
-// unmodified. Every unit CE-gates all of its state on it and every cross-unit
+// FREEZE. `stall` is the REGISTERED backward global writeback-stall — the
+// arbiter's registered stall, high on the frozen cycle itself (spec §4.7,
+// timing_discipline.md row 16). It arrives as TC_STALL_REPL identical
+// replicas, every one carrying the same bit on every cycle: the cluster holds
+// the largest concentration of frozen registers in the SM, and one driver per
+// consumer keeps every replica's clock-enable fan-out inside the size class
+// the fabric routes from a single flop. The map:
+//
+//   [DIM-1:0]   tensor_array, one replica per PE ROW — the grid alone is
+//               larger than the rest of the cluster, so it is split at the
+//               granularity the array's own generate loop already has
+//   DIM+0       tensor_cmd_fe
+//   DIM+1 ..    tensor_stage, a CONTIGUOUS SLICE TS_STALL_REPL wide: the
+//               staging buffer is the densest clock-enable load in the SM, so
+//               it splits along its own datapath partition — one replica per
+//               tile store (weight and activation, per pair slot) and one for
+//               its control state. Its own FREEZE section holds that inner map
+//   +1          tensor_seq
+//   +2          tensor_drain
+//   +3 .. +4    tensor_mem, which splits its own registers into an accumulate
+//               half and a move/read half (its header states which)
+//
+// Every unit CE-gates all of its state on its replica and every cross-unit
 // pulse in the table above is either gated by it or held through it by a
-// producer/consumer pair that share it, so a frozen cycle is a whole-cluster
-// no-op that re-evaluates identically on release.
+// producer/consumer pair that share the value, so a frozen cycle is a
+// whole-cluster no-op that re-evaluates identically on release. Because the
+// replicas are equal by construction, the split is physical only — no
+// contract in this header depends on the count.
 //
 // Package references are fully qualified in the port list and aliased via
 // localparam in the body — no import statement survives the yosys default
@@ -233,7 +254,13 @@ module tensor_core_cluster #(
     // Tile-pair slots: spec §4.6.1's tensor_stage_pair_slots. Must be >= 2.
     parameter int unsigned SLOTS       = tensor_pkg::TENSOR_STAGE_PAIR_SLOTS,
     // Admitted-but-not-started capacity (tensor_stage's sizing note).
-    parameter int unsigned ADMIT_DEPTH = 12
+    parameter int unsigned ADMIT_DEPTH = 12,
+    // Freeze replicas on the `stall` port (§4.7). Fixed by the cluster's
+    // consumer set, not a knob: the index map in FREEZE is absolute and the
+    // guard below pins the value. It is a parameter rather than a localparam
+    // only so the composition can name the same width on its own side.
+    parameter int unsigned TC_STALL_REPL =
+        tensor_pkg::TENSOR_ARRAY_DIM + 5 + (2 * SLOTS + 1)
 ) (
     input  logic                                    clk,
     input  logic                                    rst_n,
@@ -311,8 +338,9 @@ module tensor_core_cluster #(
 
     // Backward control in (REGISTERED backward: producer = the writeback
     // arbiter's registered stall, asserted = "this cycle is frozen";
-    // consumer = every register in every sub-unit).
-    input  logic                                    stall
+    // consumer = every register in every sub-unit). One replica per consumer,
+    // all carrying the same bit; FREEZE holds the map.
+    input  logic [TC_STALL_REPL-1:0]                stall
 );
 
     // DIM and BANKS are package-fixed rather than cluster parameters:
@@ -326,6 +354,28 @@ module tensor_core_cluster #(
     localparam int SLOT_W  = $clog2(SLOTS);
     localparam int ROW_W   = $clog2(DIM);
     localparam int CHUNK_W = DIM * tensor_pkg::TENSOR_ACT_W;
+
+    // ---- the §4.7 freeze replica map (header: FREEZE) ----------------------
+    // Absolute within this cluster's `stall` port. The array takes the low DIM
+    // bits, one per PE row; tensor_stage takes a slice of its own above them,
+    // and the other four units take the five bits after that, tensor_mem
+    // taking two of those.
+    localparam int unsigned TS_STALL_REPL   = 2 * SLOTS + 1;
+    localparam int unsigned TC_STALL_CMD_FE = DIM + 0;
+    localparam int unsigned TC_STALL_STAGE  = DIM + 1;  // .. + TS_STALL_REPL-1
+    localparam int unsigned TC_STALL_SEQ    = DIM + 1 + TS_STALL_REPL;
+    localparam int unsigned TC_STALL_DRAIN  = DIM + 2 + TS_STALL_REPL;
+    localparam int unsigned TC_STALL_TMEM   = DIM + 3 + TS_STALL_REPL;  // and +1
+
+    // Elaboration guard, in the house static-assert idiom: the map above is
+    // absolute, so the width is fixed rather than chosen.
+    localparam int BAD_TC_STALL_REPL =
+        (TC_STALL_REPL != DIM + 5 + TS_STALL_REPL) ? 1 : 0;
+    generate
+    if (BAD_TC_STALL_REPL != 0) begin : g_tc_stall_repl_guard
+        tensor_core_cluster_stall_replica_count_is_fixed_by_the_map u_static_assert ();
+    end
+    endgenerate
 
     // TMEMLD burst geometry (spec §2.2.1), shared by the streamer's assembly
     // register and the overwrite mux that fronts it: one TMEM row is
@@ -404,7 +454,7 @@ module tensor_core_cluster #(
         .comp_warp      (comp_warp),
         .comp_op        (comp_op),
         .seq_take       (seq_take),
-        .stall          (stall)
+        .stall          (stall[TC_STALL_CMD_FE])
     );
 
     // ---- operand staging buffer + SMEM streamer ----------------------------
@@ -429,10 +479,11 @@ module tensor_core_cluster #(
     logic [HOLD_W-1:0]       burst_hold_q;
 
     tensor_stage #(
-        .SLOTS      (SLOTS),
-        .DIM        (DIM),
-        .BANKS      (BANKS),
-        .ADMIT_DEPTH(ADMIT_DEPTH)
+        .SLOTS        (SLOTS),
+        .DIM          (DIM),
+        .BANKS        (BANKS),
+        .ADMIT_DEPTH  (ADMIT_DEPTH),
+        .TS_STALL_REPL(TS_STALL_REPL)
     ) u_stage (
         .clk               (clk),
         .rst_n             (rst_n),
@@ -474,7 +525,7 @@ module tensor_core_cluster #(
         .smem_acquire      (smem_acquire),
         .str_take          (str_take),
         .start_gap         (start_gap),
-        .stall             (stall)
+        .stall             (stall[TC_STALL_STAGE +: TS_STALL_REPL])
     );
 
     // ---- stream sequencer --------------------------------------------------
@@ -529,7 +580,7 @@ module tensor_core_cluster #(
         .desc_done_q    (desc_done_q),
         .str_take       (str_take),
         .start_gap      (start_gap),
-        .stall          (stall)
+        .stall          (stall[TC_STALL_SEQ])
     );
 
     // ---- drain tracker -----------------------------------------------------
@@ -561,7 +612,7 @@ module tensor_core_cluster #(
         .head_done_q         (head_done_q),
         .drain_parity_valid_q(drain_parity_valid_q),
         .drain_parity_q      (drain_parity_q),
-        .stall               (stall)
+        .stall               (stall[TC_STALL_DRAIN])
     );
 
     // ---- systolic array ----------------------------------------------------
@@ -586,7 +637,7 @@ module tensor_core_cluster #(
         .out_row_last_q (),
         /* verilator lint_on PINCONNECTEMPTY */
         .out_row_data_q (out_row_data_q),
-        .stall          (stall)
+        .stall          (stall[DIM-1:0])
     );
 
     // ---- array exit: 20-bit lanes -> INT32 ---------------------------------
@@ -660,7 +711,7 @@ module tensor_core_cluster #(
         /* verilator lint_on PINCONNECTEMPTY */
         .zero_busy_q       (zero_busy_q),
         .rd_stall          (rd_stall),
-        .stall             (stall)
+        .stall             (stall[TC_STALL_TMEM +: 2])
     );
 
 endmodule

@@ -43,6 +43,7 @@
 #include "lockstep_harness.h"
 #include "lockstep_storms.h"
 #include "lockstep_support.h"
+#include "stall_pin.h"
 
 #include "replay_support.h"
 
@@ -63,6 +64,14 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+// tensor_mem takes the §4.7 freeze as two replicas of one level, one per
+// half of its state; every replica carries the same level and both must be
+// driven.
+template <>
+struct rtl_replay::StallReplicas<Vtensor_mem> {
+    static constexpr int kBits = rtl_replay::kTensorMemStallReplicas;
+};
 
 namespace {
 

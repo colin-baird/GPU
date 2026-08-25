@@ -18,6 +18,8 @@
 #include "Vtensor_array.h"
 #include "verilated.h"
 
+#include "stall_pin.h"
+
 #include "gpu_sim/functional/alu.h"
 #include "gpu_sim/types.h"
 
@@ -26,6 +28,13 @@
 #include <map>
 #include <random>
 #include <vector>
+
+// tensor_array takes the §4.7 freeze as one replica per PE row, so every drive
+// site below goes through drive_stall() rather than assigning the pin.
+template <>
+struct rtl_replay::StallReplicas<Vtensor_array> {
+    static constexpr int kBits = rtl_replay::kTensorArrayStallReplicas;
+};
 
 namespace {
 
@@ -134,7 +143,7 @@ struct ArrayTb {
 
     ArrayTb() {
         dut.rst_n = 0;
-        dut.stall = 0;
+        rtl_replay::drive_stall(dut, false);
         drive(BeatIn{});
         tick();
         tick();
@@ -198,7 +207,7 @@ struct ArrayTb {
             const auto in_it = inputs.find(lc);
             drive(in_it != inputs.end() ? in_it->second : BeatIn{});
             const bool stalled = unif(stall_rng) < stall_prob;
-            dut.stall = stalled ? 1 : 0;
+            rtl_replay::drive_stall(dut, stalled);
             tick();
             const SampledOut now = sample();
             if (stalled) {

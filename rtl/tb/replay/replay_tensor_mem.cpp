@@ -29,6 +29,7 @@
 #include "boundary_trace.h"
 #include "replay_schedule.h"
 #include "replay_support.h"
+#include "stall_pin.h"
 
 #include "gpu_sim/functional/tensor_memory.h"
 
@@ -39,6 +40,14 @@
 #include <set>
 #include <sstream>
 #include <vector>
+
+// tensor_mem takes the §4.7 freeze as two replicas of one level, one per
+// half of its state; every replica carries the same level and both must be
+// driven.
+template <>
+struct rtl_replay::StallReplicas<Vtensor_mem> {
+    static constexpr int kBits = rtl_replay::kTensorMemStallReplicas;
+};
 
 namespace {
 
@@ -296,7 +305,7 @@ int main(int argc, char** argv) {
 
     Dut dut;
     dut.core.rst_n = 0;
-    dut.core.stall = 0;
+    rtl_replay::drive_stall(dut.core, false);
     dut.core.rd_valid_q = 0;
     dut.core.rd_row_q = 0;
     dut.core.zero_start = 0;
@@ -313,7 +322,7 @@ int main(int argc, char** argv) {
         const bool freeze = timebase.frozen(real);
         const auto beat = inputs.find(logical);
         dut.drive(beat != inputs.end() ? beat->second : BeatIn{});
-        dut.core.stall = freeze ? 1 : 0;
+        rtl_replay::drive_stall(dut.core, freeze);
 
         dut.core.clk = 0;
         dut.core.eval();
@@ -365,7 +374,7 @@ int main(int argc, char** argv) {
     // Quiesce first: the driver contract forbids a TMEMRD of a row with a
     // write still in flight, and an empty pipe makes that trivially true.
     dut.drive(BeatIn{});
-    dut.core.stall = 0;
+    rtl_replay::drive_stall(dut.core, false);
     for (uint64_t i = 0; i < rmw + RD_LATENCY + 2; i++) {
         dut.tick();
         real++;

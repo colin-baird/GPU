@@ -107,7 +107,14 @@ module tensor_stage_mut #(
     // Scratchpad banks: spec §5.7's shared_mem_banks.
     parameter int unsigned BANKS       = tensor_pkg::SMEM_BANKS,
     // Admitted-but-not-started capacity (see the header's sizing note).
-    parameter int unsigned ADMIT_DEPTH = 12
+    parameter int unsigned ADMIT_DEPTH = 12,
+    // Freeze replicas on the `stall` port (§4.7). Fixed by the buffer's own
+    // partition, not a knob: one per tile store — weight and activation, per
+    // pair slot — plus one for everything else. The index map in FREEZE is
+    // absolute and the guard in the body pins the value. It is a parameter
+    // rather than a localparam only so the composition can name the same width
+    // on its own side.
+    parameter int unsigned TS_STALL_REPL = 2 * SLOTS + 1
 ) (
     input  logic                                    clk,
     input  logic                                    rst_n,
@@ -210,8 +217,9 @@ module tensor_stage_mut #(
 
     // Backward control in (REGISTERED backward: producer = the writeback
     // arbiter's registered stall, asserted = "this cycle is frozen";
-    // consumer = every register in this unit).
-    input  logic                                    stall
+    // consumer = every register in this unit). One replica per tile store plus
+    // one for the control state, all carrying the same bit (header).
+    input  logic [TS_STALL_REPL-1:0]                stall
 );
 
     localparam int CMD_W       = tensor_pkg::TENSOR_CMD_W;
@@ -292,8 +300,32 @@ module tensor_stage_mut #(
     localparam logic [BCNT_W-1:0] BCNT_ONE  = {{(BCNT_W-1){1'b0}}, 1'b1};
     localparam logic [BCNT_W-1:0] BCNT_LAST = BCNT_LAST_I[BCNT_W-1:0];
 
+    // ---- the §4.7 freeze replica map (header: FREEZE) ----------------------
+    // Absolute within this unit's `stall` port: the weight stores take the low
+    // SLOTS bits, the activation stores the SLOTS above them, and the control
+    // state the one above those.
+    localparam int unsigned TS_STALL_WBUF = 0;
+    localparam int unsigned TS_STALL_ABUF = SLOTS;
+    localparam int unsigned TS_STALL_CTRL = 2 * SLOTS;
+
+    // Elaboration guard, in the house static-assert idiom: the map above is
+    // absolute, so the width is fixed rather than chosen.
+    localparam int BAD_TS_STALL_REPL =
+        (TS_STALL_REPL != 2 * SLOTS + 1) ? 1 : 0;
+    generate
+    if (BAD_TS_STALL_REPL != 0) begin : g_ts_stall_repl_guard
+        tensor_stage_stall_replica_count_is_fixed_by_the_map u_static_assert ();
+    end
+    endgenerate
+
+    // The control state's enable, and one enable per tile store.
     logic tick_en;
-    assign tick_en = !stall;
+    assign tick_en = !stall[TS_STALL_CTRL];
+
+    logic [SLOTS-1:0] tick_en_w;
+    logic [SLOTS-1:0] tick_en_a;
+    assign tick_en_w = ~stall[TS_STALL_WBUF +: SLOTS];
+    assign tick_en_a = ~stall[TS_STALL_ABUF +: SLOTS];
 
     // ---- storage -----------------------------------------------------------
     // SLOTS x 2 tiles x DIM rows x CHUNK_W bits of fabric registers (8 Kb at
@@ -455,7 +487,7 @@ module tensor_stage_mut #(
         .size_q      (aq_size_q),
         .pushes_q    (aq_pushes_q),
         .pop         (aq_pop),
-        .stall       (stall)
+        .stall       (stall[TS_STALL_CTRL])
     );
 
     // ---- fill address generator -------------------------------------------
@@ -867,13 +899,17 @@ module tensor_stage_mut #(
             //
             // no-reset: a tile row is only read out of a slot whose fill has
             // written it, which slot_ready_q (reset) gates.
+            // Each store rides its OWN freeze replica (the header's map): the
+            // whole point of the split is that no single driver carries the
+            // buffer's clock-enable load, so a row must take the replica of
+            // the store it belongs to and never the control one.
             always_ff @(posedge clk) begin
-                if (tick_en && w_wr_en) begin
+                if (tick_en_w[gs] && w_wr_en) begin
                     wbuf_q[gs][gc] <= xbar_chunk[CSUB];
                 end
             end
             always_ff @(posedge clk) begin
-                if (tick_en && a_wr_en) begin
+                if (tick_en_a[gs] && a_wr_en) begin
                     abuf_q[gs][gc] <= xbar_chunk[CSUB];
                 end
             end

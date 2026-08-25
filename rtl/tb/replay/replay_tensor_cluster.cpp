@@ -79,6 +79,7 @@
 #include "boundary_trace.h"
 #include "replay_schedule.h"
 #include "replay_support.h"
+#include "stall_pin.h"
 
 #include "gpu_sim/functional/tensor_memory.h"
 
@@ -93,6 +94,14 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+// The cluster takes the §4.7 freeze as TC_STALL_REPL identical replicas --
+// one per freeze-domain consumer, the array's PE rows included (the RTL's
+// FREEZE map). Every replica carries the same level and all must be driven.
+template <>
+struct rtl_replay::StallReplicas<Vtensor_core_cluster> {
+    static constexpr int kBits = rtl_replay::kTensorClusterStallReplicas;
+};
 
 namespace {
 
@@ -595,7 +604,7 @@ int main(int argc, char** argv) {
 
     Dut dut;
     dut.core.rst_n = 0;
-    dut.core.stall = 0;
+    rtl_replay::drive_stall(dut.core, false);
     dut.core.rd_valid_q = 0;
     dut.core.rd_row_q = 0;
     dut.core.zero_start = 0;
@@ -629,7 +638,7 @@ int main(int argc, char** argv) {
         dut.drive_dispatch(dispatch_now, dispatch_now ? dispatch->second : 0);
         dut.core.smem_port_busy_q = port_busy.count(logical) != 0 ? 1 : 0;
         dut.drive_row(pending_row, banks);
-        dut.core.stall = freeze ? 1 : 0;
+        rtl_replay::drive_stall(dut.core, freeze);
 
         dut.core.clk = 0;
         dut.core.eval();
@@ -849,7 +858,7 @@ int main(int argc, char** argv) {
     // trivially true, which is the TMEMRD driver contract.
     dut.drive_dispatch(false, 0);
     dut.core.smem_port_busy_q = 0;
-    dut.core.stall = 0;
+    rtl_replay::drive_stall(dut.core, false);
     for (int i = 0; i < static_cast<int>(kAccWritePipe) + kRdLatency + 4; i++) {
         dut.tick();
         real++;

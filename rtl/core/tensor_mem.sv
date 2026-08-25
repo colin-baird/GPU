@@ -40,19 +40,27 @@
 //
 //   - Every forward input is REGISTERED forward (the producer's flop outputs),
 //     sampled on ACCEPTED cycles only. Acceptance predicates:
-//         accumulate beat : acc_valid_q && !stall
-//         overwrite       : ovw_valid_q && !stall
-//         TMEMRD request  : rd_valid_q  && !rd_stall && !stall
+//         accumulate beat : acc_valid_q && !stall[0]
+//         overwrite       : ovw_valid_q && !stall[1]
+//         TMEMRD request  : rd_valid_q  && !rd_stall && !stall[1]
 //     `rd_stall` reports the port conflict alone; the global freeze is not
 //     folded into it, exactly as the accumulate port has no stall wire at all
 //     (the producer freezes itself on the same `stall`).
 //   - `stall` is the REGISTERED backward global writeback freeze — the
-//     arbiter's registered stall, high on the frozen cycle itself —
-//     identical to tensor_array's: every register in this unit CE-gates on
-//     tick_en = !stall, and every RAM `wen`/`ren` is gated with it, so a frozen
-//     cycle accepts nothing, writes nothing, and re-evaluates identically after
-//     release. This is correctness-critical rather than cosmetic: on a frozen
-//     cycle tensor_array HOLDS out_row_valid_q high, so an unfrozen tensor_mem
+//     arbiter's registered stall, high on the frozen cycle itself — arriving
+//     as TWO identical replicas. Every register in this unit CE-gates on a
+//     tick enable derived from one of them, and every RAM `wen`/`ren` is
+//     gated with it, so a frozen cycle accepts nothing, writes nothing, and
+//     re-evaluates identically after release. The two replicas split the
+//     unit's registers into halves of roughly equal mass, so neither driver
+//     carries the whole unit's clock-enable load: replica 0 gates the
+//     accumulate RMW pipeline — its valid chain, its metadata and addend
+//     pipes, the capture rank and the sum rank — and the accumulate port's
+//     fire terms; replica 1 gates the overwrite port, the zero sweep and the
+//     TMEMRD return path with theirs. No register reads both, and both carry
+//     the same bit on every cycle, so the split is physical only. The freeze
+//     is correctness-critical rather than cosmetic: on a frozen cycle
+//     tensor_array HOLDS out_row_valid_q high, so an unfrozen tensor_mem
 //     would accumulate the same row twice.
 //   - Completion pulses (acc_commit_valid_q / acc_commit_last_q /
 //     ovw_commit_valid_q) fire the cycle the corresponding write is PRESENTED,
@@ -141,8 +149,9 @@ module tensor_mem (
 
     // Backward control in (REGISTERED backward: producer = the writeback
     // arbiter's registered stall, routed through the orchestrator; asserted
-    // = "this cycle is frozen", consumer = every register in this unit).
-    input  logic                                       stall
+    // = "this cycle is frozen", consumer = every register in this unit). Two
+    // replicas carrying the same bit; the header states which half each gates.
+    input  logic [1:0]                                 stall
 );
 
     localparam int COLS        = tensor_pkg::TMEM_COLS;            // 32
@@ -156,8 +165,11 @@ module tensor_mem (
     localparam int HALF_BITS   = tensor_pkg::TENSOR_OUT_ROW_BITS;  // 512
     localparam int META_W      = ROW_W + 2;                        // row, half, last
 
-    logic tick_en;
-    assign tick_en = !stall;
+    // The freeze, split across the unit's two register halves (header).
+    logic tick_en_acc;
+    logic tick_en_mov;
+    assign tick_en_acc = !stall[0];
+    assign tick_en_mov = !stall[1];
 
     // ---- row decode -------------------------------------------------------
     // row[0] = physical parity, row[SLICE_AW:1] = slice address, and anything
@@ -191,9 +203,9 @@ module tensor_mem (
     logic rd_grant;
     logic rd_ren_fire;
     assign acc_read_active = acc_valid_q && !acc_clamp;
-    assign acc_ren_fire    = acc_read_active && tick_en;
+    assign acc_ren_fire    = acc_read_active && tick_en_acc;
     assign rd_stall        = rd_valid_q && acc_read_active && (acc_par == rd_par);
-    assign rd_grant        = rd_valid_q && !rd_stall && tick_en;
+    assign rd_grant        = rd_valid_q && !rd_stall && tick_en_mov;
     assign rd_ren_fire     = rd_grant && !rd_clamp;
 
     // ---- slice storage ----------------------------------------------------
@@ -271,7 +283,7 @@ module tensor_mem (
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             acc_vld_q <= '0;
-        end else if (tick_en) begin
+        end else if (tick_en_acc) begin
             acc_vld_q <= {acc_vld_q[RMW-2:0], acc_valid_q};
         end
     end
@@ -287,7 +299,7 @@ module tensor_mem (
         .DEPTH(1)
     ) u_meta_c1 (
         .clk(clk),
-        .en (tick_en),
+        .en (tick_en_acc),
         .d  (meta_in),
         .q  (meta_d1)
     );
@@ -296,7 +308,7 @@ module tensor_mem (
         .DEPTH(RMW - 1)
     ) u_meta_c3 (
         .clk(clk),
-        .en (tick_en),
+        .en (tick_en_acc),
         .d  (meta_d1),
         .q  (meta_d3)
     );
@@ -326,7 +338,7 @@ module tensor_mem (
         .DEPTH(RMW - 1)
     ) u_acc_data (
         .clk(clk),
-        .en (tick_en),
+        .en (tick_en_acc),
         .d  (acc_data_q),
         .q  (acc_data_d2)
     );
@@ -341,7 +353,7 @@ module tensor_mem (
 
     // no-reset: acc_rdata_q is only consumed under acc_vld_q[1] (reset).
     always_ff @(posedge clk) begin
-        if (tick_en && acc_vld_q[0]) begin
+        if (tick_en_acc && acc_vld_q[0]) begin
             acc_rdata_q <= acc_rdata_sel;
         end
     end
@@ -361,13 +373,13 @@ module tensor_mem (
     // no-reset: acc_sum_q is only consumed under acc_vld_q[2] (reset).
     logic [HALF_BITS-1:0] acc_sum_q;
     always_ff @(posedge clk) begin
-        if (tick_en && acc_vld_q[1]) begin
+        if (tick_en_acc && acc_vld_q[1]) begin
             acc_sum_q <= acc_sum_d;
         end
     end
 
     logic acc_wr_fire;
-    assign acc_wr_fire        = acc_vld_q[RMW-1] && !m3_clamp && tick_en;
+    assign acc_wr_fire        = acc_vld_q[RMW-1] && !m3_clamp && tick_en_acc;
     assign acc_commit_valid_q = acc_vld_q[RMW-1];
     assign acc_commit_last_q  = m3_last;
 
@@ -379,14 +391,14 @@ module tensor_mem (
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             ovw_wr_valid_q <= 1'b0;
-        end else if (tick_en) begin
+        end else if (tick_en_mov) begin
             ovw_wr_valid_q <= ovw_valid_q;
         end
     end
 
     // no-reset: the row/data are only consumed under ovw_wr_valid_q (reset).
     always_ff @(posedge clk) begin
-        if (tick_en && ovw_valid_q) begin
+        if (tick_en_mov && ovw_valid_q) begin
             ovw_wr_row_q  <= ovw_row_q;
             ovw_wr_data_q <= ovw_data_q;
         end
@@ -397,7 +409,7 @@ module tensor_mem (
     logic [SLICE_AW-1:0] ovw_waddr;
     logic [1:0]          ovw_par_oh;
     assign ovw_wr_clamp       = |ovw_wr_row_q[ROW_W-1:SLICE_AW+1];
-    assign ovw_wr_fire        = ovw_wr_valid_q && !ovw_wr_clamp && tick_en;
+    assign ovw_wr_fire        = ovw_wr_valid_q && !ovw_wr_clamp && tick_en_mov;
     assign ovw_waddr          = ovw_wr_row_q[SLICE_AW:1];
     assign ovw_par_oh         = ovw_wr_row_q[0] ? 2'b10 : 2'b01;
     assign ovw_commit_valid_q = ovw_wr_valid_q;
@@ -415,7 +427,7 @@ module tensor_mem (
         if (!rst_n) begin
             zero_busy_q  <= 1'b0;
             sweep_addr_q <= '0;
-        end else if (tick_en) begin
+        end else if (tick_en_mov) begin
             if (!zero_busy_q) begin
                 if (zero_start) begin
                     zero_busy_q  <= 1'b1;
@@ -431,7 +443,7 @@ module tensor_mem (
     end
 
     logic sweep_wr_fire;
-    assign sweep_wr_fire = zero_busy_q && tick_en;
+    assign sweep_wr_fire = zero_busy_q && tick_en_mov;
 
     // ---- write ports ------------------------------------------------------
     // Priority sweep > overwrite > accumulate. The three are mutually
@@ -482,7 +494,7 @@ module tensor_mem (
         .DEPTH(1)
     ) u_rd_meta (
         .clk(clk),
-        .en (tick_en),
+        .en (tick_en_mov),
         .d  (rd_meta_in),
         .q  (rd_meta_d1)
     );
@@ -492,7 +504,7 @@ module tensor_mem (
         if (!rst_n) begin
             rd_v1_q         <= 1'b0;
             rd_data_valid_q <= 1'b0;
-        end else if (tick_en) begin
+        end else if (tick_en_mov) begin
             rd_v1_q         <= rd_grant;
             rd_data_valid_q <= rd_v1_q;
         end
@@ -503,7 +515,7 @@ module tensor_mem (
 
     // no-reset: rd_data_q is only consumed under rd_data_valid_q (reset).
     always_ff @(posedge clk) begin
-        if (tick_en && rd_v1_q) begin
+        if (tick_en_mov && rd_v1_q) begin
             rd_data_q <= rd_meta_d1[1] ? '0 : rd_slice_sel;
         end
     end

@@ -30,6 +30,7 @@
 #include "lockstep_support.h"
 
 #include "replay_support.h"
+#include "stall_pin.h"
 
 #include "gpu_sim/functional/alu.h"
 #include "gpu_sim/types.h"
@@ -46,6 +47,13 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+// tensor_array takes the §4.7 freeze as one replica per PE row; every replica
+// carries the same level, and all of them must be driven.
+template <>
+struct rtl_replay::StallReplicas<Vtensor_array> {
+    static constexpr int kBits = rtl_replay::kTensorArrayStallReplicas;
+};
 
 namespace {
 

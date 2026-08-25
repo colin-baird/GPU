@@ -49,8 +49,10 @@
 // ending the cycle it reads its replica high. The bank is passed OUT of this
 // node whole, and each consumer anywhere in the composition takes exactly ONE
 // index — never a re-registered copy, which would lag two cycles and break the
-// depth the skid rank is sized for. The index map is GLOBAL to the
-// composition; the five consumers that live here take:
+// depth the skid rank is sized for. One flop per consumer is what keeps each
+// replica's clock-enable fan-out inside the size class the fabric routes from
+// a single driver. The index map is GLOBAL to the composition; the five
+// consumers that live here take:
 //
 //   0  `u_opcol` — also the arbiter's own selected-face mux, and the index
 //      every level re-exports as its single-bit observable
@@ -59,7 +61,14 @@
 //   3  `u_div`           the divide (its `dv_take` clear is exempt)
 //   4  `u_tmrow_delay`   the §2.2 TMEM row sideband's operand-collect rank
 //
-// `sm_outer_cluster` takes 5..7 and `sm_top` 8..13; their headers name theirs.
+// `sm_outer_cluster` takes 5..7 and `sm_top` 8..12 plus the tensor cluster's
+// contiguous slice above them; their headers name theirs.
+//
+// STALL_REPL == 1 is the OTHER legal shape: a single flop for the whole
+// domain, distributed on a dedicated high-fan-out network rather than
+// replicated into the consumers. Every index in the map resolves to 0 there,
+// via `stall_idx()` — the map stays written the one way, and the collapse is
+// a width choice made at the top.
 //
 // The one-cycle lag is covered by the fixed units' SKID ranks: `alu_unit`
 // carries `fxs_*` beside `fx_*`, and the two un-composed fixed clients present
@@ -93,11 +102,11 @@ module issue_cluster #(
     parameter int unsigned COPY_FIFO_DEPTH   = 16,
     parameter int unsigned LC_W              = 16,
 
-    // Stall-flop replicas (§4.7), forwarded to `wb_arbiter`. The default is
-    // the composition's consumer count and the index map above is written
-    // against it; a smaller value would put a consumer's index out of range,
-    // so the guard below pins the floor. Behaviourally identical for any legal
-    // value — the replicas always carry the same bit.
+    // Stall-flop replicas (§4.7), forwarded to `wb_arbiter`. The index map in
+    // the header is absolute, so a bank narrower than the floor the guard
+    // below pins would put a consumer's index out of range; 1 is the separate
+    // legal shape, the collapsed single flop. Behaviourally identical for any
+    // legal value — the replicas always carry the same bit.
     parameter int unsigned STALL_REPL        = 14
 ) (
     input  logic                                   clk,
@@ -386,10 +395,18 @@ module issue_cluster #(
     localparam int unsigned WB_STALL_DIV   = 3;
     localparam int unsigned WB_STALL_TMROW = 4;
 
-    // The bank must cover every consumer in the whole composition, not just
-    // ours: the indices above are absolute, and `sm_outer_cluster` / `sm_top`
-    // slice 5..13 out of the same vector.
-    localparam int BAD_STALL_REPL = (STALL_REPL < 14) ? 1 : 0;
+    // Index selector: the absolute map above, or replica 0 when the bank has
+    // collapsed to a single flop (header).
+    function automatic int unsigned stall_idx(input int unsigned idx);
+        stall_idx = (STALL_REPL == 1) ? 0 : idx;
+    endfunction
+
+    // Either the bank covers every consumer in the whole composition — the
+    // indices above are absolute, and `sm_outer_cluster` / `sm_top` slice
+    // theirs out of the same vector — or it is the single collapsed flop.
+    // The floor is this node's standalone width; every absolute index the
+    // composition uses at or below this level is inside it.
+    localparam int BAD_STALL_REPL = (STALL_REPL != 1 && STALL_REPL < 14) ? 1 : 0;
     generate
     if (BAD_STALL_REPL != 0) begin : g_stall_repl_guard
         issue_cluster_stall_bank_must_cover_every_freeze_consumer u_static_assert ();
@@ -513,7 +530,7 @@ module issue_cluster #(
         .pf_warp_q                 (pf_warp_q),
         .pf_cause_q                (pf_cause_q),
         .diag_q                    (diag_q),
-        .wb_stall_q                (wb_stall_q[WB_STALL_WS])
+        .wb_stall_q                (wb_stall_q[stall_idx(WB_STALL_WS)])
     );
 
     scoreboard #(
@@ -568,7 +585,7 @@ module issue_cluster #(
         .dp_bundle_q   (dp_bundle_q),
         .deact_valid_q (deact_valid_q),
         .deact_warp_q  (deact_warp_q),
-        .wb_stall_q    (wb_stall_q[WB_STALL_OPCOL])
+        .wb_stall_q    (wb_stall_q[stall_idx(WB_STALL_OPCOL)])
     );
 
     // ---- host preload → gprf_file write mux --------------------------------
@@ -717,7 +734,7 @@ module issue_cluster #(
         .DEPTH (1)
     ) u_tmrow_delay (
         .clk (clk),
-        .en  (!wb_stall_q[WB_STALL_TMROW]),
+        .en  (!wb_stall_q[stall_idx(WB_STALL_TMROW)]),
         .d   (tmrow_q),
         .q   (tmrow_dp_q)
     );
@@ -757,7 +774,7 @@ module issue_cluster #(
         .fxs_dest_q           (alu_fxs_dest_q),
         .fxs_mask_q           (alu_fxs_mask_q),
         .fxs_data_q           (alu_fxs_data_q),
-        .wb_stall_q           (wb_stall_q[WB_STALL_ALU]),
+        .wb_stall_q           (wb_stall_q[stall_idx(WB_STALL_ALU)]),
         .was_frozen_q         (was_frozen_q)
     );
 
@@ -776,7 +793,7 @@ module issue_cluster #(
         .dv_data_q   (dv_data_q),
         .busy_q      (dv_busy_q),
         .dv_take     (dv_take),
-        .wb_stall_q  (wb_stall_q[WB_STALL_DIV])
+        .wb_stall_q  (wb_stall_q[stall_idx(WB_STALL_DIV)])
     );
 
 endmodule
