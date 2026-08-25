@@ -31,18 +31,27 @@
 //      §4.3's LDST occupancy gate and `unit_busy_` spacing countdown are
 //      calibrated to that, so a registered presentation would move the accept
 //      one cycle past its reserved slot.
-//   4. THE WRITEBACK-STALL DEDUP (§4.7). The dispatch face freezes under
-//      `wb_stall`, so one presentation can stand for many cycles;
-//      `op_valid_q` must pulse EXACTLY ONCE per presentation, on the
-//      non-frozen cycle — the cycle the sim's own `commit()` gate lets the
-//      accept land, and the cycle every composed unit's capture rank fires.
+//   4. THE WRITEBACK-STALL DEDUP (§4.7). `wb_stall_q` is the arbiter's
+//      REGISTERED stall — asserted, it means "the edge ending this cycle is
+//      frozen" — and the whole freeze domain, this shim's producer (`opcol`)
+//      included, keys on that one level. So the dispatch face holds exactly
+//      while the pin is high and advances on exactly the cycles it is low,
+//      and `op_valid_q` must pulse EXACTLY ONCE per presentation, on the
+//      cycle the pin is low. That is the cycle the sim's own `commit()` gate
+//      lets the accept land and the cycle every composed unit's capture rank
+//      fires. The property is a per-cycle one, not a per-run one: it must
+//      hold when the pin alternates 1-0-1-0 as tightly as the arbiter can
+//      drive it, and when a freeze lands on the very first cycle a packet
+//      reaches the face.
 #include "catch.hpp"
 
 #include "Vlsu_dispatch.h"
 #include "dispatch_tb_common.h"
 #include "verilated.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <vector>
 
 using dispatch_tb::Bundle;
 using dispatch_tb::LaneVec;
@@ -119,7 +128,7 @@ public:
     // its contracted window produces a mismatch rather than a coincidence.
     void idle() {
         dut.dp_valid_q = 0;
-        dut.wb_stall = 0;
+        dut.wb_stall_q = 0;
         Bundle poison;
         poison.warp = 5;
         poison.pc = 0xDEAD'BEEFu;
@@ -202,6 +211,49 @@ public:
         dut.eval();
         tick();
         dut.eval();
+    }
+
+    // The §4.7 producer model, driven cycle by cycle: the freeze domain holds
+    // its state at the edge ending a cycle whose `wb_stall_q` is high, so the
+    // dispatch face stands unchanged across a frozen edge and moves to the
+    // next packet across an unfrozen one. `stalls` is the pin, one entry per
+    // cycle; `ops` is the packet stream `opcol` feeds the face, consumed in
+    // order. Returns the packet index of every `op_valid_q` pulse, so an arm
+    // can assert both the count and the order.
+    //
+    // Two invariants are checked on every cycle, not just at the end: no
+    // accept while the pin is high, and the AGU's field window (the hold
+    // rank) still showing the last accepted op on every cycle without a
+    // pulse.
+    std::vector<int> run_stream(const std::vector<Op>& ops,
+                                const std::vector<int>& stalls) {
+        std::vector<int> accepted;
+        size_t idx = 0;
+        for (size_t c = 0; c < stalls.size(); c++) {
+            if (idx < ops.size()) {
+                present(ops[idx]);
+            } else {
+                idle();
+            }
+            dut.wb_stall_q = stalls[c] ? 1 : 0;
+            dut.eval();
+            INFO("cycle " << c << " pin " << stalls[c] << " packet " << idx);
+            if (stalls[c]) {
+                CHECK(dut.op_valid_q == 0);
+            }
+            if (dut.op_valid_q != 0) {
+                REQUIRE(idx < ops.size());
+                check_face(ops[idx]);
+                accepted.push_back(static_cast<int>(idx));
+            } else if (idx > 0) {
+                check_held(ops[std::min(idx, ops.size()) - 1]);
+            }
+            tick();
+            if (!stalls[c]) {
+                idx++;   // the face advances on an UNFROZEN edge only
+            }
+        }
+        return accepted;
     }
 };
 
@@ -335,10 +387,10 @@ TEST_CASE("lsu_dispatch: a held presentation is consumed exactly once",
                           0x8000'0001u, 0x0C00'0000u);
 
     // §4.7's freeze: `opcol`'s rank and the GPRF read enables both gate on
-    // !wb_stall, so the identical presentation stands for four cycles. It must
-    // produce NO accept while frozen.
+    // !wb_stall_q, so the identical presentation stands for four cycles. It
+    // must produce NO accept while frozen.
     b.present(op);
-    b.dut.wb_stall = 1;
+    b.dut.wb_stall_q = 1;
     for (int i = 0; i < 4; i++) {
         b.dut.eval();
         INFO("frozen cycle " << i);
@@ -348,7 +400,7 @@ TEST_CASE("lsu_dispatch: a held presentation is consumed exactly once",
 
     // The stall lifts with the same presentation still standing: exactly one
     // accept, on this cycle, with the fields intact.
-    b.dut.wb_stall = 0;
+    b.dut.wb_stall_q = 0;
     b.dut.eval();
     b.check_face(op);
     b.tick();
@@ -402,14 +454,14 @@ TEST_CASE("lsu_dispatch: a stall between two accepts splits them cleanly",
     // The producer freezes with the identical second presentation standing for
     // two cycles before the port frees.
     b.present(second);
-    b.dut.wb_stall = 1;
+    b.dut.wb_stall_q = 1;
     for (int i = 0; i < 2; i++) {
         b.dut.eval();
         CHECK(b.dut.op_valid_q == 0);
         b.check_held(first);   // the first op's window is still open
         b.tick();
     }
-    b.dut.wb_stall = 0;
+    b.dut.wb_stall_q = 0;
     b.dut.eval();
     accepts += (b.dut.op_valid_q != 0) ? 1 : 0;
     b.check_face(second);
@@ -419,4 +471,50 @@ TEST_CASE("lsu_dispatch: a stall between two accepts splits them cleanly",
     b.dut.eval();
     b.check_held(second);
     CHECK(accepts == 2);
+}
+
+TEST_CASE("lsu_dispatch: an alternating freeze accepts each presentation once",
+          "[rtl][lsu_dispatch]") {
+    Bench b;
+    // Three distinct LDST forms, so a repeated or skipped accept shows up as
+    // the WRONG face and not merely as a wrong count.
+    const std::vector<Op> ops = {
+        make_op(0, 5, kSzWord, false, false, false, 0x0000'0044u, 0xFFFF'FFFFu,
+                0x1100'0000u),
+        make_op(3, 0, kSzHalf, false, true, false, 0x0000'0048u, 0x0F0F'0F0Fu,
+                0x1200'0000u),
+        make_op(6, 14, kSzByte, true, false, true, 0x0000'004Cu, 0x8000'0001u,
+                0x1300'0000u)};
+
+    // The pin alternating as tightly as the arbiter can drive it: a frozen
+    // edge, an advancing edge, a frozen edge, an advancing edge. Each packet
+    // therefore reaches the face on a frozen cycle and is consumed on the
+    // single following unfrozen one. The two trailing unfrozen cycles give the
+    // third packet its own cycle and then let the face go idle, which is where
+    // a shim that re-fired on a stale face would show a fourth pulse.
+    const std::vector<int> stalls = {1, 0, 1, 0, 0, 0};
+    const std::vector<int> accepted = b.run_stream(ops, stalls);
+    CHECK(accepted == std::vector<int>{0, 1, 2});
+}
+
+TEST_CASE("lsu_dispatch: a freeze landing on a first presentation accepts on "
+          "the thaw", "[rtl][lsu_dispatch]") {
+    Bench b;
+    const std::vector<Op> ops = {
+        make_op(1, 9, kSzWord, false, false, false, 0x0000'0050u, 0xFFFF'FFFFu,
+                0x1400'0000u),
+        make_op(4, 0, kSzWord, false, true, true, 0x0000'0054u, 0xAAAA'AAAAu,
+                0x1500'0000u),
+        make_op(7, 21, kSzHalf, true, false, false, 0x0000'0058u, 0x0000'FFFFu,
+                0x1600'0000u)};
+
+    // The stall boundary the skid rank exists for, seen from the shim's side:
+    // the first packet is consumed, the second reaches the face on the very
+    // next cycle and the freeze lands on that first presentation and holds it
+    // for three cycles. The second packet must be consumed exactly once, on
+    // the thaw, and the third — which reaches the face on the thaw's own edge
+    // — must be consumed on the cycle immediately after, with no recovery gap.
+    const std::vector<int> stalls = {0, 1, 1, 1, 0, 0, 0};
+    const std::vector<int> accepted = b.run_stream(ops, stalls);
+    CHECK(accepted == std::vector<int>{0, 1, 2});
 }

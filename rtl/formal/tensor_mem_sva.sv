@@ -163,7 +163,7 @@ module tensor_mem_sva
     end
 
     // ---- driver contract (assumptions) ------------------------------------
-    // Producers freeze on the same combinational stall wire this unit does.
+    // Producers freeze on the same registered stall wire this unit does.
     a_inputs_frozen: assert property (@(posedge clk) disable iff (!rst_n)
         stall |=> ($stable(acc_valid_q) && $stable(acc_row_q) && $stable(acc_half_q)
                    && $stable(acc_last_q) && $stable(acc_data_q)

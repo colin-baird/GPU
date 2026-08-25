@@ -23,34 +23,37 @@
 // -----------------------------------------------------------------------
 // THE WRITEBACK-STALL DEDUP (§4.7)
 //
-// The dispatch face FREEZES under `wb_stall`: `opcol`'s sideband rank and the
-// GPRF read enables are both gated on `!wb_stall`, so one presentation can
-// stand for several consecutive cycles. `op_valid_q` is a ONE-CYCLE pulse into
-// a unit that does not freeze, so the shim must consume a held presentation
-// EXACTLY ONCE.
+// The dispatch face FREEZES under `wb_stall_q`: `opcol`'s sideband rank and
+// the GPRF read enables are both gated on `!wb_stall_q`, so one presentation
+// can stand for several consecutive cycles. `op_valid_q` is a ONE-CYCLE pulse
+// into a unit that does not freeze, so the shim must consume a held
+// presentation EXACTLY ONCE.
 //
-// The gate is `!wb_stall`, and it fires on the LAST cycle of the hold:
-//   - The face advances at an edge iff `!wb_stall`, so a presentation spans
-//     cycles T..T+k with `wb_stall` high at T..T+k-1 and low at T+k. A gate of
-//     `!wb_stall` is therefore true on exactly one of those cycles, T+k.
+// The gate is `!wb_stall_q`, and it fires on the LAST cycle of the hold:
+//   - The face advances at an edge iff `!wb_stall_q`, so a presentation spans
+//     cycles T..T+k with `wb_stall_q` high at T..T+k-1 and low at T+k. A gate
+//     of `!wb_stall_q` is therefore true on exactly one of those cycles, T+k.
+//     The derivation is indifferent to the stall being REGISTERED: the face's
+//     producer (`opcol`) and this consumer key on the same net, so the cycle
+//     the face advances is by construction the cycle the gate opens.
 //   - T+k is the cycle the SIM consumes on: every unit's `commit()` early-
-//     returns while `next_writeback_stall()`, so a stalled tick's staged
+//     returns while `current_writeback_stalled()`, so a frozen tick's staged
 //     accept is discarded and re-run identically the following tick. The
-//     effective accept lands on the non-stalled cycle.
+//     effective accept lands on the unfrozen cycle.
 //   - It is also the cycle every composed unit consumes on: `alu_unit`'s and
-//     `multiply_unit`'s capture ranks are `if (!wb_stall && take)`, and
+//     `multiply_unit`'s capture ranks are `if (!wb_stall_q && take)`, and
 //     `opcol` itself advances on the same term. The scheduler's own `run` is
-//     `!wb_stall`, so its LDST spacing countdown and this consumption stay in
-//     lockstep.
+//     `!wb_stall_q`, so its LDST spacing countdown and this consumption stay
+//     in lockstep.
 //
-// `was_stalled_q` — the arbiter's REGISTERED stall history, which `alu_unit`
-// uses — is the complementary form: it selects the FIRST cycle of the hold
-// instead of the last, and it exists for once-per-op side effects re-evaluated
-// out of a FROZEN INTERNAL RANK (the ALU's EX3 redirect, shadow clear and
-// divergence push), where `!wb_stall` is unavailable because the rank must
-// still hold. This shim has no such rank — it consumes the face itself — so
-// `!wb_stall` is both correct and the sim-faithful cycle, and no
-// `was_stalled_q` pin exists here.
+// `was_frozen_q` — the arbiter's second stall rank ("the previous edge was
+// frozen"), which `alu_unit` uses — is the complementary form: it selects the
+// FIRST cycle of the hold instead of the last, and it exists for once-per-op
+// side effects re-evaluated out of a FROZEN INTERNAL RANK (the ALU's EX3
+// redirect, shadow clear and divergence push), where `!wb_stall_q` is
+// unavailable because the rank must still hold. This shim has no such rank —
+// it consumes the face itself — so `!wb_stall_q` is both correct and the
+// sim-faithful cycle, and no `was_frozen_q` pin exists here.
 //
 // -----------------------------------------------------------------------
 // THE FIELD HOLD, AND WHY THE SHIM HAS STATE AT ALL
@@ -136,10 +139,11 @@ module lsu_dispatch #(
     output logic [LANES*WORD_W-1:0]            op_base_q,
     output logic [LANES*WORD_W-1:0]            op_stdata_q,
 
-    // ---- backward control in (COMBINATIONAL, §4.7) ------------------------
-    // Producer `wb_arbiter`, asserted = blocking. The once-per-presentation
-    // gate (header); NOT forwarded to `lsu_cluster`, which is freeze-exempt.
-    input  logic                               wb_stall
+    // ---- backward control in (REGISTERED backward, §4.7) ------------------
+    // Producer `wb_arbiter`'s registered stall, asserted = blocking ("this
+    // cycle is frozen"). The once-per-presentation gate (header); NOT
+    // forwarded to `lsu_cluster`, which is freeze-exempt.
+    input  logic                               wb_stall_q
 );
 
     // Geometry aliases (no import — the frontend-intersection subset,
@@ -168,7 +172,7 @@ module lsu_dispatch #(
     logic sel;
     logic take;
     assign sel  = dp_valid_q && (dp_bundle_q.unit == dispatch_pkg::UNIT_LDST);
-    assign take = sel && !wb_stall;
+    assign take = sel && !wb_stall_q;
 
     // ---- the `op` field decode (§4.5's LDST map) ---------------------------
     logic [1:0]        face_size;

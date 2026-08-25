@@ -70,19 +70,29 @@
 // backpressure: the scheduler's issue bookkeeping guarantees the face
 // never presents an ALU op the unit cannot take.
 //
-// FREEZE (§4.7 writeback stall). wb_stall gates ALL FOUR ranks (and the JOIN
-// drain's advance), so a stalled cycle holds the due result for the
-// arbiter, holds every in-flight op, and the re-presented EX3 cycle
-// recomputes identically. The result rank's overwrite on the next
-// non-stalled edge IS the consume: the arbiter's take is a pure read (§4.7
-// hold-until-take), so no fx_take pin exists here.
+// FREEZE (§4.7 writeback stall). wb_stall_q is the arbiter's REGISTERED
+// stall: high means THIS cycle's edge is frozen. It gates ALL FOUR ranks,
+// the skid rank and the JOIN drain's advance, so a frozen cycle holds every
+// in-flight op and the re-presented EX3 cycle recomputes identically.
+//
+// WRITEBACK FACE — TWO RANKS, NO TAKE PIN. The result rank fx_* is
+// overwritten on every unfrozen edge: that overwrite IS the consume, since
+// the arbiter's read is pure (no fx_take pin exists here). The skid rank
+// fxs_* runs one cycle behind on the same unfrozen edges and therefore
+// holds whatever the overwrite would otherwise have discarded. The arbiter
+// reads fxs_* only on a frozen cycle — the cycle on which the entry the
+// overwrite preempted is exactly what the skid rank holds — and reads fx_*
+// on every other cycle; the selection is entirely the arbiter's, and this
+// unit presents both faces unconditionally. The skid costs no latency: on
+// an unfrozen run fx_* is what the arbiter sees, and the issue-to-writeback
+// offset stays 6 (ledger D2).
 //
 // ONCE-PER-BRANCH SIDE EFFECTS (§4.2). EX3's resolution re-runs on a
 // re-presented cycle, so every observable side effect — the redirect, the
 // shadow clear, the divergence push, the JOIN drain arm — is gated on
-// !was_stalled_q, the arbiter's REGISTERED stall history
-// (timing_discipline row 17): was_stalled_q high exactly identifies a
-// repeat evaluation, because a stall freezes opcol's hand-off and every
+// !was_frozen_q, the arbiter's registered PREVIOUS-EDGE-FROZEN bit
+// (timing_discipline row 17): was_frozen_q high exactly identifies a
+// repeat evaluation, because a frozen edge holds opcol's hand-off and every
 // internal rank alike.
 //
 // BRANCH RESOLUTION (§4.2/§2.6). EX1's per-lane RAW compares and EX2's cond
@@ -106,8 +116,8 @@
 //               resolve answer (§2.6). INPUT CONTRACT: jn_valid stands
 //               during every JOIN's RESOLVE cycle (EX3 — the third cycle
 //               after the dispatch face presented it) with the outcome
-//               fields beside it, held through a wb_stall re-presentation
-//               (the opcol hold discipline).
+//               fields beside it, held through a re-presentation on a
+//               frozen cycle (the opcol hold discipline).
 //   dv_push_*   divergence push out — the future stack unit's write
 //               ({other_pc, other_mask, restore_mask}; it adds the armed
 //               rpc itself, §2.6).
@@ -153,15 +163,17 @@
 // JOIN MULTI-MERGE DRAIN (§2.6/§4.2). An N≥2-entry merge models the
 // RAM-backed reconvergence stack's N sequential pops: the shadow clear is
 // DEFERRED N−1 cycles through the drain counter (advance gated on
-// !wb_stall; the arm is NOT stall-gated, so an arm coinciding with a
-// stalled resolve cycle survives — the sim's unconditionally-committed
-// Reg). A merge arriving while a drain is in flight falls back to a
-// one-cycle resolve (clears its shadow immediately) — a minor timing
-// under-count, never a hang.
+// !wb_stall_q; the arm is NOT freeze-gated, because an op's FIRST EX3
+// evaluation may itself be a frozen cycle and the once-per-op arm must load
+// on that first presentation — the sim's unconditionally-committed Reg). A
+// merge arriving while a drain is in flight falls back to a one-cycle
+// resolve (clears its shadow immediately) — a minor timing under-count,
+// never a hang.
 //
 // PANIC-DRAIN QUERY (§4.5/§4.8, timing row 3): e0_valid_q || e1_valid_q ||
-// e2_valid_q || fx_valid_q is the unit's occupancy — an op in EX0's face
-// cycle is still opcol's dp_valid_q. No dedicated busy port.
+// e2_valid_q || fx_valid_q || fxs_valid_q is the unit's occupancy — an op in
+// EX0's face cycle is still opcol's dp_valid_q, and a preempted result held
+// in the skid rank is still in flight. No dedicated busy port.
 //
 // x0 / NO-WRITEBACK (§4.7): an op with !has_rd or rd == x0 (branches,
 // SETRPC, CPSHAPE, a TMEMRD to x0) leaves the result buffer invalid — it
@@ -231,20 +243,32 @@ module alu_unit (
     output logic [dispatch_pkg::LANES-1:0]         dv_push_other_mask,
     output logic [dispatch_pkg::LANES-1:0]         dv_push_restore_mask,
 
-    // §4.7 FIXED_ALU client face out (REGISTERED forward: wb_arbiter's
-    // fx_*[FIXED_ALU] slice; hold-until-take under the freeze).
+    // §4.7 FIXED_ALU client face out, the RESULT RANK (REGISTERED forward:
+    // wb_arbiter's fx_*[FIXED_ALU] slice). Overwritten on every unfrozen
+    // edge — the overwrite is the consume.
     output logic                                   fx_valid_q,
     output logic [dispatch_pkg::WARP_W-1:0]        fx_warp_q,
     output logic [dispatch_pkg::DEST_W-1:0]        fx_dest_q,
     output logic [dispatch_pkg::LANES-1:0]         fx_mask_q,
     output logic [dispatch_pkg::OPERAND_W-1:0]     fx_data_q,
 
-    // Backward control in (COMBINATIONAL: wb_arbiter's §4.7 stall;
-    // asserted = blocking — gates every rank and the drain advance).
-    input  logic                                   wb_stall,
-    // Stall history in (REGISTERED backward: wb_arbiter's was_stalled_q —
+    // §4.7 FIXED_ALU SKID RANK out (REGISTERED forward: wb_arbiter's
+    // fxs_*[FIXED_ALU] slice). One cycle behind the result rank; the
+    // arbiter presents it in place of fx_* on a frozen cycle, where it
+    // holds exactly the entry the result rank's overwrite preempted.
+    output logic                                   fxs_valid_q,
+    output logic [dispatch_pkg::WARP_W-1:0]        fxs_warp_q,
+    output logic [dispatch_pkg::DEST_W-1:0]        fxs_dest_q,
+    output logic [dispatch_pkg::LANES-1:0]         fxs_mask_q,
+    output logic [dispatch_pkg::OPERAND_W-1:0]     fxs_data_q,
+
+    // The freeze in (REGISTERED backward: wb_arbiter's §4.7 registered
+    // stall; asserted = THIS cycle's edge is frozen — it gates every rank,
+    // the skid rank and the drain advance).
+    input  logic                                   wb_stall_q,
+    // Freeze history in (REGISTERED backward: wb_arbiter's was_frozen_q —
     // the once-per-branch dedup, timing row 17).
-    input  logic                                   was_stalled_q
+    input  logic                                   was_frozen_q
 );
 
     // Geometry aliases (no import — the frontend-intersection subset,
@@ -405,7 +429,7 @@ module alu_unit (
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             e0_valid_q <= 1'b0;
-        end else if (!wb_stall) begin
+        end else if (!wb_stall_q) begin
             e0_valid_q <= exec;
         end
     end
@@ -413,7 +437,7 @@ module alu_unit (
     // no-reset: the e0 payload is only consumed when e0_valid_q (reset) is
     // set.
     always_ff @(posedge clk) begin
-        if (exec && !wb_stall) begin
+        if (exec && !wb_stall_q) begin
             e0_warp_q   <= dp_bundle_q.warp;
             e0_rd_q     <= dp_bundle_q.rd;
             e0_wb_q     <= dp_bundle_q.has_rd && (dp_bundle_q.rd != '0);
@@ -612,7 +636,7 @@ module alu_unit (
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             e1_valid_q <= 1'b0;
-        end else if (!wb_stall) begin
+        end else if (!wb_stall_q) begin
             e1_valid_q <= e0_valid_q;
         end
     end
@@ -620,7 +644,7 @@ module alu_unit (
     // no-reset: the e1 payload is only consumed when e1_valid_q (reset) is
     // set.
     always_ff @(posedge clk) begin
-        if (e0_valid_q && !wb_stall) begin
+        if (e0_valid_q && !wb_stall_q) begin
             e1_warp_q   <= e0_warp_q;
             e1_rd_q     <= e0_rd_q;
             e1_wb_q     <= e0_wb_q;
@@ -743,7 +767,7 @@ module alu_unit (
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             e2_valid_q <= 1'b0;
-        end else if (!wb_stall) begin
+        end else if (!wb_stall_q) begin
             e2_valid_q <= e1_valid_q;
         end
     end
@@ -751,7 +775,7 @@ module alu_unit (
     // no-reset: the e2 payload is only consumed when e2_valid_q (reset) is
     // set.
     always_ff @(posedge clk) begin
-        if (e1_valid_q && !wb_stall) begin
+        if (e1_valid_q && !wb_stall_q) begin
             e2_warp_q          <= e1_warp_q;
             e2_rd_q            <= e1_rd_q;
             e2_wb_q            <= e1_wb_q;
@@ -823,7 +847,7 @@ module alu_unit (
 
     // Once-per-op side-effect gate (header: the row-17 dedup).
     logic side_fire;
-    assign side_fire = e2_valid_q && !was_stalled_q;
+    assign side_fire = e2_valid_q && !was_frozen_q;
 
     // ---- JOIN multi-merge drain (§2.6/§4.2) ---------------------------------
     // Sized constants in the concat spelling (apostrophe casts are outside
@@ -841,16 +865,17 @@ module alu_unit (
                         && !drain_busy;
     // Final pop: the cycle the count would reach zero (advance is
     // stall-gated in lockstep with the frozen pipeline).
-    assign drain_pop  = (drain_q == JN_ONE) && !wb_stall;
+    assign drain_pop  = (drain_q == JN_ONE) && !wb_stall_q;
 
-    // The arm is NOT gated on wb_stall (header: it must survive a stall
-    // landing on the resolve cycle); the advance is.
+    // The arm is NOT gated on wb_stall_q (header: an op's first EX3
+    // evaluation may be a frozen cycle, and the once-per-op arm must load on
+    // that first presentation); the advance is.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             drain_q <= '0;
         end else if (arm) begin
             drain_q <= jn_drain_n - JN_ONE;
-        end else if (drain_busy && !wb_stall) begin
+        end else if (drain_busy && !wb_stall_q) begin
             drain_q <= drain_q - JN_ONE;
         end
     end
@@ -933,11 +958,12 @@ module alu_unit (
     // cycle — offset 8 from the issue stage's ELIG rank (ledger D2).
     // Suppressed for x0/no-rd
     // (§4.7: no bitmap slot was reserved). The overwrite on the next
-    // non-stalled edge is the natural clear (hold-until-take).
+    // unfrozen edge is the natural clear, and the skid rank below catches
+    // whatever that overwrite discards.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             fx_valid_q <= 1'b0;
-        end else if (!wb_stall) begin
+        end else if (!wb_stall_q) begin
             fx_valid_q <= e2_valid_q && e2_wb_q;
         end
     end
@@ -945,7 +971,7 @@ module alu_unit (
     // no-reset: fx_{warp,dest,mask,data}_q are only consumed when
     // fx_valid_q (reset) is set.
     always_ff @(posedge clk) begin
-        if (e2_valid_q && e2_wb_q && !wb_stall) begin
+        if (e2_valid_q && e2_wb_q && !wb_stall_q) begin
             fx_warp_q <= e2_warp_q;
             fx_dest_q <= e2_rd_q;
             fx_mask_q <= e2_mask_q;
@@ -955,6 +981,34 @@ module alu_unit (
             // HERE and not as EX2 select-network candidates.
             fx_data_q <= e2_tmemrd_q ? tm_row
                                      : (e2_csr_q ? csr_v : e2_res_q);
+        end
+    end
+
+    // ---- the §4.7 skid rank -------------------------------------------------
+    // One rank behind the result buffer, advancing on the same unfrozen
+    // edges: it catches whatever the result rank's overwrite would otherwise
+    // have discarded. The arbiter reads it only while the registered stall is
+    // high — the cycle on which the entry the overwrite preempted is exactly
+    // what this rank holds — and reads fx_* otherwise, so nothing selects
+    // here and the unfrozen schedule is untouched. The valid bit copies
+    // UNCONDITIONALLY — an unfrozen edge that leaves fx_valid_q low clears
+    // this rank too, so an already-consumed result never lingers here.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            fxs_valid_q <= 1'b0;
+        end else if (!wb_stall_q) begin
+            fxs_valid_q <= fx_valid_q;
+        end
+    end
+
+    // no-reset: fxs_{warp,dest,mask,data}_q are only consumed when
+    // fxs_valid_q (reset) is set.
+    always_ff @(posedge clk) begin
+        if (fx_valid_q && !wb_stall_q) begin
+            fxs_warp_q <= fx_warp_q;
+            fxs_dest_q <= fx_dest_q;
+            fxs_mask_q <= fx_mask_q;
+            fxs_data_q <= fx_data_q;
         end
     end
 

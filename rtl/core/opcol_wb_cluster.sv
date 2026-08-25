@@ -8,10 +8,24 @@
 // Spine-only composition by campaign decision D2: every client face and the
 // issue face are exported to the TB; the two pin-for-pin real producers
 // (lsu_gather_file's wbr_*, smem_unit's wb_*) compose at integration as
-// wiring. The freeze wire is exported too — at bring-up the TB is the
+// wiring. The freeze bank is exported too — at bring-up the TB is the
 // scheduler and the units, and they self-gate on it exactly as the sim's do
 // (§4.7).
-module opcol_wb_cluster (
+//
+// THE FREEZE IS REGISTERED (§4.7). The arbiter emits `wb_stall_q`, a bank of
+// identical one-rank replicas of the stall equation, and every domain member
+// holds its state at the edge ending the cycle it reads one of them high.
+// The only member here is `opcol`, which takes replica 0 — the same index
+// the arbiter's own selected-face mux and this node's export use. The three
+// fixed units' SKID ranks (`fxs_*`) are TB-driven at this boundary beside
+// their result ranks, packed identically; the arbiter selects between the
+// two by the registered stall.
+module opcol_wb_cluster #(
+    // Stall-flop replicas (§4.7). One per freeze-domain consumer; this
+    // spine has exactly one (`opcol`). Behaviourally identical for any
+    // value — the replicas always carry the same bit.
+    parameter int unsigned STALL_REPL = 1
+) (
     input  logic                                   clk,
     input  logic                                   rst_n,
 
@@ -46,6 +60,14 @@ module opcol_wb_cluster (
     input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::DEST_W-1:0]    fx_dest_q,
     input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::LANES-1:0]     fx_mask_q,
     input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::OPERAND_W-1:0] fx_data_q,
+    // The same three units' SKID ranks — the previous contents of the result
+    // ranks, packed identically. The arbiter presents these while the domain
+    // is frozen and the result ranks otherwise (`wb_arbiter` header).
+    input  logic [dispatch_pkg::NUM_FIXED-1:0]     fxs_valid_q,
+    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::WARP_W-1:0]    fxs_warp_q,
+    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::DEST_W-1:0]    fxs_dest_q,
+    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::LANES-1:0]     fxs_mask_q,
+    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::OPERAND_W-1:0] fxs_data_q,
     input  logic                                   dv_valid_q,
     input  logic                                   dv_due_q,
     input  logic [dispatch_pkg::WARP_W-1:0]        dv_warp_q,
@@ -58,10 +80,15 @@ module opcol_wb_cluster (
     output logic [dispatch_pkg::WARP_W-1:0]        cmt_warp_q,
     output logic [dispatch_pkg::DEST_W-1:0]        cmt_dest_q,
     output logic [dispatch_pkg::LANES-1:0]         cmt_mask_q,
-    output logic                                   was_stalled_q,
+    // REGISTERED backward, second rank: "the previous edge was frozen".
+    output logic                                   was_frozen_q,
 
-    // ---- backward control out (COMBINATIONAL; §4.7) -----------------------
-    output logic                                   wb_stall,
+    // ---- backward control out (REGISTERED backward; §4.7) -----------------
+    // The freeze replica bank, asserted = blocking ("this cycle is frozen").
+    // Replica 0 feeds `opcol` and is the TB's observable.
+    output logic [STALL_REPL-1:0]                  wb_stall_q,
+
+    // ---- backward control out (COMBINATIONAL client grants; §4.7) ---------
     output logic                                   wbr_accept,
     output logic                                   swb_take,
     output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_take,
@@ -98,7 +125,7 @@ module opcol_wb_cluster (
         .dp_bundle_q   (dp_bundle_q),
         .deact_valid_q (deact_valid_q),
         .deact_warp_q  (deact_warp_q),
-        .wb_stall      (wb_stall)
+        .wb_stall_q    (wb_stall_q[0])
     );
 
     gprf_file #(
@@ -122,7 +149,9 @@ module opcol_wb_cluster (
         .wr_data     (gw_data)
     );
 
-    wb_arbiter u_wb_arbiter (
+    wb_arbiter #(
+        .STALL_REPL (STALL_REPL)
+    ) u_wb_arbiter (
         .clk           (clk),
         .rst_n         (rst_n),
         .wbr_valid_q   (wbr_valid_q),
@@ -139,6 +168,11 @@ module opcol_wb_cluster (
         .fx_dest_q     (fx_dest_q),
         .fx_mask_q     (fx_mask_q),
         .fx_data_q     (fx_data_q),
+        .fxs_valid_q   (fxs_valid_q),
+        .fxs_warp_q    (fxs_warp_q),
+        .fxs_dest_q    (fxs_dest_q),
+        .fxs_mask_q    (fxs_mask_q),
+        .fxs_data_q    (fxs_data_q),
         .dv_valid_q    (dv_valid_q),
         .dv_due_q      (dv_due_q),
         .dv_warp_q     (dv_warp_q),
@@ -154,8 +188,8 @@ module opcol_wb_cluster (
         .cmt_warp_q    (cmt_warp_q),
         .cmt_dest_q    (cmt_dest_q),
         .cmt_mask_q    (cmt_mask_q),
-        .was_stalled_q (was_stalled_q),
-        .wb_stall      (wb_stall),
+        .was_frozen_q  (was_frozen_q),
+        .wb_stall_q    (wb_stall_q),
         .wbr_accept    (wbr_accept),
         .swb_take      (swb_take),
         .fx_take       (fx_take),

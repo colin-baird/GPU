@@ -43,6 +43,29 @@
 // boundary and the D3/D4 tags mean "not yet wired" rather than "not yet
 // built".
 //
+// THE FREEZE IS REGISTERED, AND REPLICATED (§4.7). `wb_arbiter` emits
+// `wb_stall_q`, a bank of `STALL_REPL` identical one-rank replicas of the
+// stall equation; every freeze-domain member holds its state at the edge
+// ending the cycle it reads its replica high. The bank is passed OUT of this
+// node whole, and each consumer anywhere in the composition takes exactly ONE
+// index — never a re-registered copy, which would lag two cycles and break the
+// depth the skid rank is sized for. The index map is GLOBAL to the
+// composition; the five consumers that live here take:
+//
+//   0  `u_opcol` — also the arbiter's own selected-face mux, and the index
+//      every level re-exports as its single-bit observable
+//   1  `u_ws`            the warp scheduler's TOTAL freeze
+//   2  `u_alu`           the ALU's ranks and JOIN drain advance
+//   3  `u_div`           the divide (its `dv_take` clear is exempt)
+//   4  `u_tmrow_delay`   the §2.2 TMEM row sideband's operand-collect rank
+//
+// `sm_outer_cluster` takes 5..7 and `sm_top` 8..13; their headers name theirs.
+//
+// The one-cycle lag is covered by the fixed units' SKID ranks: `alu_unit`
+// carries `fxs_*` beside `fx_*`, and the two un-composed fixed clients present
+// theirs at this boundary as `mul_fxs_*` / `sfu_fxs_*`. This node packs all
+// three client-major exactly as it packs `fx_*`.
+//
 // ALMOST NO LOGIC LIVES HERE. The non-instantiation statements are the packed
 // client-major assembly of the arbiter's three-wide fixed-client vectors
 // (§4.7's port shape) and the deactivation-warp alias — fan-wiring, not
@@ -68,7 +91,14 @@ module issue_cluster #(
     parameter int unsigned SMEM_FIFO_DEPTH   = 4,
     parameter int unsigned TENSOR_FIFO_DEPTH = 128,
     parameter int unsigned COPY_FIFO_DEPTH   = 16,
-    parameter int unsigned LC_W              = 16
+    parameter int unsigned LC_W              = 16,
+
+    // Stall-flop replicas (§4.7), forwarded to `wb_arbiter`. The default is
+    // the composition's consumer count and the index map above is written
+    // against it; a smaller value would put a consumer's index out of range,
+    // so the guard below pins the floor. Behaviourally identical for any legal
+    // value — the replicas always carry the same bit.
+    parameter int unsigned STALL_REPL        = 14
 ) (
     input  logic                                   clk,
     input  logic                                   rst_n,
@@ -227,30 +257,46 @@ module issue_cluster #(
     input  logic [dispatch_pkg::WARP_W-1:0]        swb_warp_q,
     input  logic [dispatch_pkg::DEST_W-1:0]        swb_dest_q,
     input  logic [dispatch_pkg::OPERAND_W-1:0]     swb_data_q,
-    // The two UNUSED fixed clients, each pin-for-pin its unit's `fx_*` face
-    // (`multiply_unit`, `sfu_unit`): normally idle, and bound by the §4.3
-    // bitmap discipline whenever driven (header).
-    input  logic                                   fxm_valid_q,
-    input  logic [dispatch_pkg::WARP_W-1:0]        fxm_warp_q,
-    input  logic [dispatch_pkg::DEST_W-1:0]        fxm_dest_q,
-    input  logic [dispatch_pkg::LANES-1:0]         fxm_mask_q,
-    input  logic [dispatch_pkg::OPERAND_W-1:0]     fxm_data_q,
-    input  logic                                   fxs_valid_q,
-    input  logic [dispatch_pkg::WARP_W-1:0]        fxs_warp_q,
-    input  logic [dispatch_pkg::DEST_W-1:0]        fxs_dest_q,
-    input  logic [dispatch_pkg::LANES-1:0]         fxs_mask_q,
-    input  logic [dispatch_pkg::OPERAND_W-1:0]     fxs_data_q,
+    // The two UNUSED fixed clients, each pin-for-pin its unit's `fx_*` RESULT
+    // rank and `fxs_*` SKID rank (`multiply_unit`, `sfu_unit`): normally idle,
+    // and bound by the §4.3 bitmap discipline whenever driven (header). Named
+    // for the unit rather than by a one-letter tag so they cannot be confused
+    // with the arbiter's packed `fx_*` / `fxs_*` vectors.
+    input  logic                                   mul_fx_valid_q,
+    input  logic [dispatch_pkg::WARP_W-1:0]        mul_fx_warp_q,
+    input  logic [dispatch_pkg::DEST_W-1:0]        mul_fx_dest_q,
+    input  logic [dispatch_pkg::LANES-1:0]         mul_fx_mask_q,
+    input  logic [dispatch_pkg::OPERAND_W-1:0]     mul_fx_data_q,
+    input  logic                                   mul_fxs_valid_q,
+    input  logic [dispatch_pkg::WARP_W-1:0]        mul_fxs_warp_q,
+    input  logic [dispatch_pkg::DEST_W-1:0]        mul_fxs_dest_q,
+    input  logic [dispatch_pkg::LANES-1:0]         mul_fxs_mask_q,
+    input  logic [dispatch_pkg::OPERAND_W-1:0]     mul_fxs_data_q,
+    input  logic                                   sfu_fx_valid_q,
+    input  logic [dispatch_pkg::WARP_W-1:0]        sfu_fx_warp_q,
+    input  logic [dispatch_pkg::DEST_W-1:0]        sfu_fx_dest_q,
+    input  logic [dispatch_pkg::LANES-1:0]         sfu_fx_mask_q,
+    input  logic [dispatch_pkg::OPERAND_W-1:0]     sfu_fx_data_q,
+    input  logic                                   sfu_fxs_valid_q,
+    input  logic [dispatch_pkg::WARP_W-1:0]        sfu_fxs_warp_q,
+    input  logic [dispatch_pkg::DEST_W-1:0]        sfu_fxs_dest_q,
+    input  logic [dispatch_pkg::LANES-1:0]         sfu_fxs_mask_q,
+    input  logic [dispatch_pkg::OPERAND_W-1:0]     sfu_fxs_data_q,
 
     // ---- writeback observability / grants out ----------------------------
     // The client grants (COMBINATIONAL backward, each ILLEGAL while its
     // face's valid is low) and the arbiter-side state the §4.7 ≤1-due
-    // invariant is written over: the packed fixed-client valid vector (index
+    // invariant is written over: the packed fixed-client valid vectors (index
     // FIXED_ALU is the composed ALU's, the other two the pins above) and the
-    // divide's completion slot.
+    // divide's completion slot. `fx_valid_q` is the result-rank set and
+    // `fxs_valid_q` the skid-rank set; the invariant is one-hot-or-zero on the
+    // SELECTED set, which is the skid set while frozen and the result set
+    // otherwise (`wb_arbiter` header).
     output logic                                   wbr_accept,
     output logic                                   swb_take,
     output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_take,
     output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_valid_q,
+    output logic [dispatch_pkg::NUM_FIXED-1:0]     fxs_valid_q,
     output logic                                   dv_valid_q,
     output logic                                   dv_due_q,
     output logic                                   dv_take,
@@ -259,11 +305,16 @@ module issue_cluster #(
     output logic [dispatch_pkg::WARP_W-1:0]        cmt_warp_q,
     output logic [dispatch_pkg::DEST_W-1:0]        cmt_dest_q,
     output logic [dispatch_pkg::LANES-1:0]         cmt_mask_q,
-    output logic                                   was_stalled_q,
-    // The §4.7 writeback stall (COMBINATIONAL backward): consumed INTERNALLY
-    // by every frozen member; exported because the un-composed units freeze
-    // on it too.
-    output logic                                   wb_stall,
+    // REGISTERED backward, second rank: "the previous edge was frozen", the
+    // once-per-presentation dedup key. Consumed INTERNALLY by `alu_unit`;
+    // exported because `reconv_stack` — which must key on the SAME rank —
+    // composes one level out.
+    output logic                                   was_frozen_q,
+    // The §4.7 writeback stall (REGISTERED backward), asserted = blocking
+    // ("this cycle is frozen"): the replica bank. Five replicas are consumed
+    // INTERNALLY; the rest leave whole for the members that compose further
+    // out, one index each (header).
+    output logic [STALL_REPL-1:0]                  wb_stall_q,
 
     // ---- issue-stage observability out ------------------------------------
     // The issue face (consumed internally by `opcol`), the per-warp
@@ -327,12 +378,36 @@ module issue_cluster #(
     logic [dispatch_pkg::LANES-1:0]     gw_mask;
     logic [dispatch_pkg::OPERAND_W-1:0] gw_data;
 
-    // ---- alu_unit → wb_arbiter, the FIXED_ALU client slice -----------------
+    // ---- the §4.7 freeze replica indices this node consumes (header) -------
+    // The map is global to the composition; these five are ours.
+    localparam int unsigned WB_STALL_OPCOL = 0;
+    localparam int unsigned WB_STALL_WS    = 1;
+    localparam int unsigned WB_STALL_ALU   = 2;
+    localparam int unsigned WB_STALL_DIV   = 3;
+    localparam int unsigned WB_STALL_TMROW = 4;
+
+    // The bank must cover every consumer in the whole composition, not just
+    // ours: the indices above are absolute, and `sm_outer_cluster` / `sm_top`
+    // slice 5..13 out of the same vector.
+    localparam int BAD_STALL_REPL = (STALL_REPL < 14) ? 1 : 0;
+    generate
+    if (BAD_STALL_REPL != 0) begin : g_stall_repl_guard
+        issue_cluster_stall_bank_must_cover_every_freeze_consumer u_static_assert ();
+    end
+    endgenerate
+
+    // ---- alu_unit → wb_arbiter, the FIXED_ALU client slices ----------------
+    // The result rank and the skid rank it shadows (§4.7).
     logic                               alu_fx_valid_q;
     logic [dispatch_pkg::WARP_W-1:0]    alu_fx_warp_q;
     logic [dispatch_pkg::DEST_W-1:0]    alu_fx_dest_q;
     logic [dispatch_pkg::LANES-1:0]     alu_fx_mask_q;
     logic [dispatch_pkg::OPERAND_W-1:0] alu_fx_data_q;
+    logic                               alu_fxs_valid_q;
+    logic [dispatch_pkg::WARP_W-1:0]    alu_fxs_warp_q;
+    logic [dispatch_pkg::DEST_W-1:0]    alu_fxs_dest_q;
+    logic [dispatch_pkg::LANES-1:0]     alu_fxs_mask_q;
+    logic [dispatch_pkg::OPERAND_W-1:0] alu_fxs_data_q;
 
     // ---- divide_unit → wb_arbiter, the dv_* completion slot ----------------
     logic [dispatch_pkg::WARP_W-1:0]    dv_warp_q;
@@ -342,17 +417,28 @@ module issue_cluster #(
 
     // The arbiter's packed client-major fixed vectors (§4.7): client i lives
     // at [i*W +: W], so the concatenation runs SFU, MUL, ALU from the high
-    // end — `dispatch_pkg::FIXED_ALU/FIXED_MUL/FIXED_SFU` = 0/1/2.
+    // end — `dispatch_pkg::FIXED_ALU/FIXED_MUL/FIXED_SFU` = 0/1/2. The skid
+    // vectors pack identically, so one index reads both sets the same way.
     logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::WARP_W-1:0]    fx_warp_q;
     logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::DEST_W-1:0]    fx_dest_q;
     logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::LANES-1:0]     fx_mask_q;
     logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::OPERAND_W-1:0] fx_data_q;
+    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::WARP_W-1:0]    fxs_warp_q;
+    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::DEST_W-1:0]    fxs_dest_q;
+    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::LANES-1:0]     fxs_mask_q;
+    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::OPERAND_W-1:0] fxs_data_q;
 
-    assign fx_valid_q = {fxs_valid_q, fxm_valid_q, alu_fx_valid_q};
-    assign fx_warp_q  = {fxs_warp_q,  fxm_warp_q,  alu_fx_warp_q};
-    assign fx_dest_q  = {fxs_dest_q,  fxm_dest_q,  alu_fx_dest_q};
-    assign fx_mask_q  = {fxs_mask_q,  fxm_mask_q,  alu_fx_mask_q};
-    assign fx_data_q  = {fxs_data_q,  fxm_data_q,  alu_fx_data_q};
+    assign fx_valid_q = {sfu_fx_valid_q, mul_fx_valid_q, alu_fx_valid_q};
+    assign fx_warp_q  = {sfu_fx_warp_q,  mul_fx_warp_q,  alu_fx_warp_q};
+    assign fx_dest_q  = {sfu_fx_dest_q,  mul_fx_dest_q,  alu_fx_dest_q};
+    assign fx_mask_q  = {sfu_fx_mask_q,  mul_fx_mask_q,  alu_fx_mask_q};
+    assign fx_data_q  = {sfu_fx_data_q,  mul_fx_data_q,  alu_fx_data_q};
+
+    assign fxs_valid_q = {sfu_fxs_valid_q, mul_fxs_valid_q, alu_fxs_valid_q};
+    assign fxs_warp_q  = {sfu_fxs_warp_q,  mul_fxs_warp_q,  alu_fxs_warp_q};
+    assign fxs_dest_q  = {sfu_fxs_dest_q,  mul_fxs_dest_q,  alu_fxs_dest_q};
+    assign fxs_mask_q  = {sfu_fxs_mask_q,  mul_fxs_mask_q,  alu_fxs_mask_q};
+    assign fxs_data_q  = {sfu_fxs_data_q,  mul_fxs_data_q,  alu_fxs_data_q};
 
     // =========================================================================
     // The issue stage (§4.3) and its state block (§8)
@@ -427,7 +513,7 @@ module issue_cluster #(
         .pf_warp_q                 (pf_warp_q),
         .pf_cause_q                (pf_cause_q),
         .diag_q                    (diag_q),
-        .wb_stall                  (wb_stall)
+        .wb_stall_q                (wb_stall_q[WB_STALL_WS])
     );
 
     scoreboard #(
@@ -482,7 +568,7 @@ module issue_cluster #(
         .dp_bundle_q   (dp_bundle_q),
         .deact_valid_q (deact_valid_q),
         .deact_warp_q  (deact_warp_q),
-        .wb_stall      (wb_stall)
+        .wb_stall_q    (wb_stall_q[WB_STALL_OPCOL])
     );
 
     // ---- host preload → gprf_file write mux --------------------------------
@@ -521,7 +607,9 @@ module issue_cluster #(
         .wr_data     (gpw_data)
     );
 
-    wb_arbiter u_wb_arbiter (
+    wb_arbiter #(
+        .STALL_REPL (STALL_REPL)
+    ) u_wb_arbiter (
         .clk           (clk),
         .rst_n         (rst_n),
         .wbr_valid_q   (wbr_valid_q),
@@ -538,6 +626,11 @@ module issue_cluster #(
         .fx_dest_q     (fx_dest_q),
         .fx_mask_q     (fx_mask_q),
         .fx_data_q     (fx_data_q),
+        .fxs_valid_q   (fxs_valid_q),
+        .fxs_warp_q    (fxs_warp_q),
+        .fxs_dest_q    (fxs_dest_q),
+        .fxs_mask_q    (fxs_mask_q),
+        .fxs_data_q    (fxs_data_q),
         .dv_valid_q    (dv_valid_q),
         .dv_due_q      (dv_due_q),
         .dv_warp_q     (dv_warp_q),
@@ -553,8 +646,8 @@ module issue_cluster #(
         .cmt_warp_q    (cmt_warp_q),
         .cmt_dest_q    (cmt_dest_q),
         .cmt_mask_q    (cmt_mask_q),
-        .was_stalled_q (was_stalled_q),
-        .wb_stall      (wb_stall),
+        .was_frozen_q  (was_frozen_q),
+        .wb_stall_q    (wb_stall_q),
         .wbr_accept    (wbr_accept),
         .swb_take      (swb_take),
         .fx_take       (fx_take),
@@ -610,8 +703,9 @@ module issue_cluster #(
     // the ALU's `tm_req_row` is a combinational read off the dispatch face, so
     // the sideband owes exactly the one rank `opcol` puts between them.
     //
-    // The enable is `!wb_stall` — the same wire that freezes `opcol`'s
-    // sideband rank and the GPRF read enables — so the row holds with the
+    // The enable is `!wb_stall_q` off this rank's own replica — the same
+    // registered stall that freezes `opcol`'s sideband rank and the GPRF read
+    // enables one index over — so the row holds with the
     // dispatch presentation it shadows and a held `TMEMRD` re-queries the same
     // row on every cycle of the hold. The tensor dispatch shim owns the
     // identical rank on its own path (`tensor_dispatch`'s `tmrow_delay`); the
@@ -623,7 +717,7 @@ module issue_cluster #(
         .DEPTH (1)
     ) u_tmrow_delay (
         .clk (clk),
-        .en  (!wb_stall),
+        .en  (!wb_stall_q[WB_STALL_TMROW]),
         .d   (tmrow_q),
         .q   (tmrow_dp_q)
     );
@@ -658,8 +752,13 @@ module issue_cluster #(
         .fx_dest_q            (alu_fx_dest_q),
         .fx_mask_q            (alu_fx_mask_q),
         .fx_data_q            (alu_fx_data_q),
-        .wb_stall             (wb_stall),
-        .was_stalled_q        (was_stalled_q)
+        .fxs_valid_q          (alu_fxs_valid_q),
+        .fxs_warp_q           (alu_fxs_warp_q),
+        .fxs_dest_q           (alu_fxs_dest_q),
+        .fxs_mask_q           (alu_fxs_mask_q),
+        .fxs_data_q           (alu_fxs_data_q),
+        .wb_stall_q           (wb_stall_q[WB_STALL_ALU]),
+        .was_frozen_q         (was_frozen_q)
     );
 
     divide_unit u_div (
@@ -677,7 +776,7 @@ module issue_cluster #(
         .dv_data_q   (dv_data_q),
         .busy_q      (dv_busy_q),
         .dv_take     (dv_take),
-        .wb_stall    (wb_stall)
+        .wb_stall_q  (wb_stall_q[WB_STALL_DIV])
     );
 
 endmodule

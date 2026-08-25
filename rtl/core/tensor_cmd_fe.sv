@@ -109,7 +109,8 @@
 //     presented at S+2 per tensor_drain.sv's header).
 //
 // ---------------------------------------------------------------------
-// FREEZE. `stall` is the COMBINATIONAL backward global writeback-stall freeze
+// FREEZE. `stall` is the REGISTERED backward global writeback-stall freeze
+// — the arbiter's registered stall, high on the frozen cycle itself
 // (spec §4.7). Every register here is enabled by tick_en = !stall and both
 // queues take the same wire, so a frozen cycle accepts nothing, takes nothing,
 // retires nothing and fires no completion — it re-evaluates identically once
@@ -194,8 +195,9 @@ module tensor_cmd_fe #(
     // consumer = this unit). Illegal while !seq_valid_q or inflight_full_q.
     input  logic                            seq_take,
 
-    // Backward control in (COMBINATIONAL: producer = the global
-    // writeback-stall freeze, consumer = every register in this unit).
+    // Backward control in (REGISTERED backward: producer = the writeback
+    // arbiter's registered stall, asserted = "this cycle is frozen";
+    // consumer = every register in this unit).
     input  logic                            stall
 );
 

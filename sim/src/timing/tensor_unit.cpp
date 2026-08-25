@@ -593,13 +593,19 @@ bool TensorUnit::compute_needs_smem_request(uint64_t now) const {
 }
 
 void TensorUnit::evaluate() {
+    // Sample the arbiter's REGISTERED writeback stall ONCE, at the top of the
+    // cycle (spec sec 4.7); commit() self-gates on this sample rather than
+    // reading the arbiter, so this stage's commit is order-independent.
+    frozen_this_cycle_.drive((wb_arbiter_ != nullptr) &&
+                             wb_arbiter_->current_writeback_stalled());
+
     // Top-of-evaluate de-assert of the same-cycle acquire wire (Wire
     // convention): re-driven below if the grant is staged this cycle. On a
-    // stalled re-evaluated cycle the reset+re-drive repeats identically.
+    // frozen re-evaluated cycle the reset+re-drive repeats identically.
     smem_acquire_.reset();
 
-    // Logical-clock tick, mirroring DivideUnit: commit() holds on a
-    // writeback stall, so this advances exactly once per non-frozen cycle.
+    // Logical-clock tick, mirroring DivideUnit: commit() holds on a frozen
+    // cycle, so this advances exactly once per unfrozen cycle.
     logical_cycle_.set_next(logical_cycle_.current() + 1);
     const uint64_t now = logical_cycle_.next();
 
@@ -893,12 +899,13 @@ void TensorUnit::commit() {
         completion_counted_.set_next(true);
     }
 
-    // TENSOR is a canonical frozen unit (spec sec 4.6.1): on a stalled cycle
+    // TENSOR is a canonical frozen unit (spec sec 4.6.1): on a frozen cycle
     // stream slots pause and no op retires -- the whole unit (its own FIFOs,
     // logical clock, and SMEM grant) freezes in lockstep via this early return,
     // exactly like the other five canonical units. Only the counter delivery
-    // above and its once-only latch cross the freeze.
-    if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
+    // above and its once-only latch cross the freeze. The gate reads the sample
+    // evaluate() took at the top of this same tick.
+    if (frozen_this_cycle_.value()) {
         completion_counted_.commit();
         // The frozen cycle is the boundary capture's logical->real map: no
         // logical-time record is emitted (this cycle's staged set is dropped
@@ -1027,6 +1034,7 @@ void TensorUnit::reset() {
     scheduled_analysis_.reset();
     stage_fill_this_cycle_.reset();
     stage_start_stalled_.reset();
+    frozen_this_cycle_.reset();
 }
 
 WritebackEntry TensorUnit::consume_result() {

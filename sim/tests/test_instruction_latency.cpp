@@ -556,13 +556,19 @@ TEST_CASE("Writeback contention: load preemption extends a fixed-latency op's la
           "[timing][latency][contention]") {
     // Component-level: an ALUUnit and a variable-latency load source share one
     // writeback arbiter. When both present a result the same cycle the load
-    // wins, the arbiter asserts the combinational-backward writeback stall, and
-    // the ALU's gated commit() holds its result — slipping its writeback (and
-    // its measured issue->writeback latency) by exactly one cycle per stall.
+    // wins and the arbiter raises the stall equation. The stall is REGISTERED
+    // (spec sec 4.7): the freeze lands on the NEXT cycle, and the preempted
+    // result rides the unit's SKID rank so the port schedule is exactly what an
+    // immediate freeze would have produced — the op's writeback slips by one
+    // cycle per preempted cycle, no more and no less.
+    //
+    // frozen_cycles is asserted equal to preempted_cycles: one frozen edge per
+    // arbitration event is the registration relation itself.
 
     struct Measurement {
         uint64_t latency = 0;
         uint64_t preempted_cycles = 0;
+        uint64_t frozen_cycles = 0;
     };
 
     // Build a fresh ALU+arbiter, accept one ADDI x5 at issue cycle 0, and
@@ -619,7 +625,7 @@ TEST_CASE("Writeback contention: load preemption extends a fixed-latency op's la
             arbiter.evaluate();
             alu.evaluate();
             arbiter.commit();
-            alu.commit();  // gated on arbiter.next_writeback_stall()
+            alu.commit();  // self-gated on this cycle's registered-stall sample
             scoreboard.commit();
 
             const auto& wb = arbiter.current_committed_entry();
@@ -630,6 +636,7 @@ TEST_CASE("Writeback contention: load preemption extends a fixed-latency op's la
         }
         REQUIRE(retired);
         m.preempted_cycles = stats.fixed_writeback_preempted_cycles;
+        m.frozen_cycles = stats.writeback_frozen_cycles;
         return m;
     };
 
@@ -637,17 +644,22 @@ TEST_CASE("Writeback contention: load preemption extends a fixed-latency op's la
     // latency (EX0/EX1/EX2/EX3, spec sec 4.6).
     const Measurement baseline = measure(0);
     REQUIRE(baseline.preempted_cycles == 0);
+    REQUIRE(baseline.frozen_cycles == 0);
     REQUIRE(baseline.latency == 4);
 
-    // One preempting load: the writeback slips exactly one cycle.
+    // One preempting load: the writeback slips exactly one cycle. The freeze
+    // lands on the retirement cycle itself — the port keeps working through it,
+    // and the held result is presented from the ALU's skid rank.
     const Measurement one = measure(1);
     REQUIRE(one.preempted_cycles == 1);
+    REQUIRE(one.frozen_cycles == 1);
     REQUIRE(one.latency == baseline.latency + 1);
 
     // Two consecutive preempting loads: the writeback slips two cycles — the
     // stall count is reflected one-for-one in the instruction's latency.
     const Measurement two = measure(2);
     REQUIRE(two.preempted_cycles == 2);
+    REQUIRE(two.frozen_cycles == 2);
     REQUIRE(two.latency == baseline.latency + 2);
 }
 
@@ -663,10 +675,17 @@ TEST_CASE("Writeback contention: load preemption extends a fixed-latency op's la
 //       stage) across a >=2-cycle writeback stall. The seed_next()/commit()
 //       discipline must leave the carry-forward state untouched per stall
 //       cycle, so the op retires exactly `stall_count` cycles late.
-//   (b) A branch resolving on a writeback-stalled cycle must fire its
-//       redirect / predictor-update / tracker-clear / Stats side-effects
-//       EXACTLY ONCE even though its evaluate() re-runs each held cycle (the
-//       dedup keys off the arbiter's REGISTERED was_stalled_last_cycle).
+//   (b) A branch resolving on a FROZEN cycle must fire its redirect /
+//       predictor-update / tracker-clear / Stats side-effects EXACTLY ONCE
+//       even though its evaluate() re-runs each held cycle, and must fire them
+//       on the FIRST cycle the op is presented (the dedup keys off the
+//       arbiter's registered was-frozen-last-cycle rank, one rank BEHIND the
+//       freeze the unit itself consumes).
+//
+// The stall is REGISTERED (spec sec 4.7): a preempting load at cycle N raises
+// the equation at N and freezes the domain at N+1. The harness below therefore
+// takes the set of PREEMPT cycles and asserts, every cycle, that the freeze the
+// units consume is exactly the previous cycle's equation.
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -682,18 +701,21 @@ struct FreezeOutcome {
 
 // Drive a fixed-latency unit `dut` through a WritebackArbiter shared with a
 // fixed-latency stall trigger and a variable-latency load. On each cycle in
-// `freeze_cycles` an external writeback stall is forced: the trigger (a fixed
-// unit) and a load both present a result, the load wins on priority, and the
-// trigger is preempted — which asserts the combinational-backward writeback
-// stall that freezes EVERY fixed-latency unit, `dut` included. `do_accept`
-// issues the op into `dut` on cycle 0; it runs AFTER dut.seed_next() so the
-// iterative units' seed_all() (current_ -> next_ copy) does not clobber it.
-// `probe(cycle, stalled)` runs after each commit for carry-forward inspection.
+// `preempt_cycles` an external arbitration event is forced: the trigger (a
+// fixed unit) and a load both present a result, the load wins on priority, and
+// the trigger is preempted — raising the stall equation. Because the stall is
+// REGISTERED, the freeze that holds EVERY freeze-domain member (`dut`
+// included) lands on the FOLLOWING cycle; the harness asserts exactly that
+// relation every cycle, so a mis-registered stall fails here rather than
+// silently shifting a downstream expectation. `do_accept` issues the op into
+// `dut` on cycle 0; it runs AFTER dut.seed_next() so the iterative units'
+// seed_all() (current_ -> next_ copy) does not clobber it.
+// `probe(cycle, frozen)` runs after each commit for carry-forward inspection.
 FreezeOutcome run_with_external_freeze(
     ExecutionUnit& dut, Stats& stats,
     const std::function<void(WritebackArbiter*)>& wire_arbiter,
     const std::function<void()>& do_accept,
-    const std::set<uint64_t>& freeze_cycles,
+    const std::set<uint64_t>& preempt_cycles,
     const std::function<void(uint64_t, bool)>& probe) {
     Scoreboard scoreboard;
     WritebackArbiter arbiter(scoreboard, stats);
@@ -719,12 +741,12 @@ FreezeOutcome run_with_external_freeze(
         if (cycle == 0) do_accept();
         scoreboard.seed_next();
 
-        if (freeze_cycles.count(cycle) > 0) {
+        if (preempt_cycles.count(cycle) > 0) {
             if (!trigger_armed) {
                 // The trigger's result persists until consumed: it loses every
-                // stall cycle (held), then wins and is consumed on the first
-                // non-stalled cycle after the freeze — well before `dut`
-                // completes, so the two never collide on the bitmap.
+                // cycle the load takes the port (held), then wins and is
+                // consumed on the first cycle the load is absent — well before
+                // `dut` completes, so the two never collide on the bitmap.
                 WritebackEntry te;
                 te.valid = true;
                 te.warp_id = 0;
@@ -741,14 +763,20 @@ FreezeOutcome run_with_external_freeze(
             load.enqueue(le);
         }
 
+        // The freeze this cycle is the arbiter's REGISTERED rank: read it at
+        // the top of the cycle, exactly as every freeze-domain member does.
+        // It must equal the previous cycle's equation and nothing else.
+        const bool frozen = arbiter.current_writeback_stalled();
+        CAPTURE(cycle);
+        REQUIRE(frozen == (cycle > 0 && preempt_cycles.count(cycle - 1) > 0));
+
         arbiter.evaluate();
-        const bool stalled = arbiter.next_writeback_stall();
         dut.evaluate();
         arbiter.commit();
-        dut.commit();  // self-gated on arbiter.next_writeback_stall()
+        dut.commit();  // self-gated on this cycle's registered-stall sample
         scoreboard.commit();
 
-        if (probe) probe(cycle, stalled);
+        if (probe) probe(cycle, frozen);
 
         const auto& wb = arbiter.current_committed_entry();
         if (wb.has_value() && wb->source_unit == dut.get_type()) {
@@ -765,12 +793,18 @@ FreezeOutcome run_with_external_freeze(
 
 TEST_CASE("Writeback stall: iterative-unit countdown is frozen, not advanced",
           "[timing][latency][contention]") {
-    // DIVIDE and TLOOKUP carry a single busy flag + countdown. A writeback
-    // stall mid-countdown must hold the countdown exactly where it was: the
-    // gated commit() drops that cycle's decrement, so the op retires later by
-    // exactly the number of stall cycles and its measured countdown does not
-    // move while frozen.
-    const std::set<uint64_t> freeze = {5, 6};  // two consecutive stall cycles
+    // DIVIDE and TLOOKUP carry a single busy flag + countdown. A freeze
+    // mid-countdown must hold the countdown exactly where it was: the gated
+    // commit() drops that cycle's decrement, so the op retires later by exactly
+    // the number of FROZEN cycles and its measured countdown does not move
+    // while frozen.
+    //
+    // The equation fires on cycles 5 and 6; the registered stall therefore
+    // freezes cycles 6 and 7 (spec sec 4.7). The countdown must be unchanged
+    // across 6 and 7 and resume on 8 — probe indices that a same-cycle
+    // (unregistered) freeze would fail.
+    const std::set<uint64_t> preempt = {5, 6};  // -> frozen cycles 6 and 7
+    const uint32_t kFirstFrozen = 6;
 
     SECTION("DIVIDE") {
         Stats stats;
@@ -787,12 +821,12 @@ TEST_CASE("Writeback stall: iterative-unit countdown is frozen, not advanced",
         // K = kDivideWorstCompute = 272.
         in.trace.div_dividend.fill(0x80000000u);
 
-        std::vector<uint32_t> cyc_remaining(8, 0);
+        std::vector<uint32_t> cyc_remaining(kFirstFrozen + 3, 0);
         const FreezeOutcome out = run_with_external_freeze(
             dut, stats,
             [&](WritebackArbiter* a) { dut.set_writeback_arbiter(a); },
-            [&]() { dut.accept(in, /*cycle=*/0); }, freeze,
-            [&](uint64_t cycle, bool /*stalled*/) {
+            [&]() { dut.accept(in, /*cycle=*/0); }, preempt,
+            [&](uint64_t cycle, bool /*frozen*/) {
                 if (cycle < cyc_remaining.size()) {
                     cyc_remaining[cycle] = dut.current_cycles_remaining();
                 }
@@ -806,11 +840,14 @@ TEST_CASE("Writeback stall: iterative-unit countdown is frozen, not advanced",
         // kDivideWorstCompute + 5.
         CHECK(out.preempted == 2u);
         CHECK(out.retire_latency == kDivideWorstCompute + 5);
-        // The countdown does not move across the two frozen cycles, then
-        // resumes (decrements by one) on the first cycle after the freeze.
-        CHECK(cyc_remaining[5] == cyc_remaining[4]);
-        CHECK(cyc_remaining[6] == cyc_remaining[4]);
-        CHECK(cyc_remaining[7] == cyc_remaining[4] - 1);
+        // The countdown does not move across the two frozen cycles (6, 7), then
+        // resumes (decrements by one) on the first cycle after the freeze (8).
+        // The cycle the equation first fired (5) is NOT frozen — it still
+        // decrements — which is the assertion a same-cycle freeze would fail.
+        CHECK(cyc_remaining[kFirstFrozen - 1] == cyc_remaining[kFirstFrozen - 2] - 1);
+        CHECK(cyc_remaining[kFirstFrozen] == cyc_remaining[kFirstFrozen - 1]);
+        CHECK(cyc_remaining[kFirstFrozen + 1] == cyc_remaining[kFirstFrozen - 1]);
+        CHECK(cyc_remaining[kFirstFrozen + 2] == cyc_remaining[kFirstFrozen - 1] - 1);
     }
 
     SECTION("TLOOKUP") {
@@ -822,12 +859,12 @@ TEST_CASE("Writeback stall: iterative-unit countdown is frozen, not advanced",
         in.pc = 0;
         in.trace.results.fill(0x7711);
 
-        std::vector<uint32_t> cyc_remaining(8, 0);
+        std::vector<uint32_t> cyc_remaining(kFirstFrozen + 3, 0);
         const FreezeOutcome out = run_with_external_freeze(
             dut, stats,
             [&](WritebackArbiter* a) { dut.set_writeback_arbiter(a); },
-            [&]() { dut.accept(in, /*cycle=*/0); }, freeze,
-            [&](uint64_t cycle, bool /*stalled*/) {
+            [&]() { dut.accept(in, /*cycle=*/0); }, preempt,
+            [&](uint64_t cycle, bool /*frozen*/) {
                 if (cycle < cyc_remaining.size()) {
                     cyc_remaining[cycle] = dut.current_cycles_remaining();
                 }
@@ -835,14 +872,16 @@ TEST_CASE("Writeback stall: iterative-unit countdown is frozen, not advanced",
 
         CHECK(out.preempted == 2u);
         CHECK(out.retire_latency == compute_sfu_occupancy(kNumSfuLanes) + 2);
-        CHECK(cyc_remaining[5] == cyc_remaining[4]);
-        CHECK(cyc_remaining[6] == cyc_remaining[4]);
-        CHECK(cyc_remaining[7] == cyc_remaining[4] - 1);
+        CHECK(cyc_remaining[kFirstFrozen - 1] == cyc_remaining[kFirstFrozen - 2] - 1);
+        CHECK(cyc_remaining[kFirstFrozen] == cyc_remaining[kFirstFrozen - 1]);
+        CHECK(cyc_remaining[kFirstFrozen + 1] == cyc_remaining[kFirstFrozen - 1]);
+        CHECK(cyc_remaining[kFirstFrozen + 2] == cyc_remaining[kFirstFrozen - 1] - 1);
 
-        // Stat accounting is gated on the writeback stall (SfuUnit::commit
-        // early-returns on a stalled cycle): the two frozen cycles must NOT be
+        // Stat accounting is gated on the registered writeback stall
+        // (SfuUnit::commit early-returns on a frozen cycle): the two frozen
+        // cycles must NOT be
         // counted. busy_cycles therefore equals the occupancy (24), not the
-        // occupancy + 2 stall cycles, and the op is counted exactly once. This
+        // occupancy + 2 frozen cycles, and the op is counted exactly once. This
         // fails if the stats were bumped in evaluate()/accept() instead of the
         // gated commit(), or if the freeze re-counted the re-evaluated cycles.
         CHECK(stats.sfu_stats.busy_cycles == compute_sfu_occupancy(kNumSfuLanes));
@@ -852,13 +891,14 @@ TEST_CASE("Writeback stall: iterative-unit countdown is frozen, not advanced",
 
 TEST_CASE("Writeback stall: multiply pipeline deque is frozen, not drained",
           "[timing][latency][contention]") {
-    // MULTIPLY carries an in-flight pipeline deque. A writeback stall while an
-    // op is mid-pipeline must not advance or drain the deque: occupancy stays
-    // put across the frozen cycles and the op surfaces exactly stall-count
-    // cycles late. Use a 6-deep pipeline so the freeze lands well before the
-    // head reaches the result stage.
+    // MULTIPLY carries an in-flight pipeline deque. A freeze while an op is
+    // mid-pipeline must not advance or drain the deque: occupancy stays put
+    // across the frozen cycles and the op surfaces exactly frozen-count cycles
+    // late. Use a 6-deep pipeline so the freeze lands well before the head
+    // reaches the result stage. The equation fires on cycles 2 and 3, so the
+    // registered stall freezes cycles 3 and 4.
     constexpr uint32_t kStages = 6;
-    const std::set<uint64_t> freeze = {2, 3};  // mid-pipeline, two cycles
+    const std::set<uint64_t> preempt = {2, 3};  // -> frozen cycles 3 and 4
 
     Stats stats;
     // Warp-wide lanes (32): zero lane-drain tail, so the freeze window and
@@ -874,8 +914,8 @@ TEST_CASE("Writeback stall: multiply pipeline deque is frozen, not drained",
     const FreezeOutcome out = run_with_external_freeze(
         dut, stats,
         [&](WritebackArbiter* a) { dut.set_writeback_arbiter(a); },
-        [&]() { dut.accept(in, /*cycle=*/0); }, freeze,
-        [&](uint64_t cycle, bool /*stalled*/) {
+        [&]() { dut.accept(in, /*cycle=*/0); }, preempt,
+        [&](uint64_t cycle, bool /*frozen*/) {
             if (cycle < occupancy.size()) {
                 occupancy[cycle] = dut.pipeline_occupancy();
             }
@@ -883,10 +923,10 @@ TEST_CASE("Writeback stall: multiply pipeline deque is frozen, not drained",
 
     CHECK(out.preempted == 2u);
     CHECK(out.retire_latency == kStages + 2);
-    // The single in-flight op stays resident across both frozen cycles (the
-    // deque neither advances a pop nor shifts the head out).
-    CHECK(occupancy[2] == 1u);
+    // The single in-flight op stays resident across both frozen cycles (3, 4):
+    // the deque neither advances a pop nor shifts the head out.
     CHECK(occupancy[3] == 1u);
+    CHECK(occupancy[4] == 1u);
 }
 
 namespace {
@@ -926,26 +966,47 @@ DispatchInput make_branch_input(bool predicted_taken, bool actual_taken,
 
 }  // namespace
 
-TEST_CASE("Writeback stall: a branch resolving across the stall fires side-effects once",
+TEST_CASE("Writeback stall: a branch resolving across a freeze fires side-effects "
+          "once, on the FIRST held cycle",
           "[timing][latency][contention][branch]") {
     // A conditional branch presents no writeback result, so it never reserves
-    // the port — but its evaluate() re-runs every cycle the op is held by an
-    // (externally driven) writeback stall. The dedup keyed off the arbiter's
-    // REGISTERED was_stalled_last_cycle must collapse those repeats to a single
-    // set of observable side-effects. The branch is held for a two-cycle stall
-    // (cycles 0,1), then drains on cycle 2.
+    // the port — but its EX3 resolve re-runs every cycle the op is held by an
+    // (externally driven) freeze. The dedup keyed on the arbiter's REGISTERED
+    // was-frozen-last-cycle rank must collapse those repeats to a single set of
+    // observable side-effects, AND must place that single set on the FIRST
+    // cycle the op is presented.
+    //
+    // Schedule (spec sec 4.7 — the equation at N freezes N+1):
+    //   cycle 0  accept the branch     -> EX0
+    //   cycle 1  EX1
+    //   cycle 2  EX2; a load preempts the trigger -> equation fires
+    //   cycle 3  FROZEN; EX3 resolve runs for the first time -> side-effects
+    //            fire here. A load preempts the trigger again -> equation fires
+    //   cycle 4  FROZEN; EX3 re-runs -> must be suppressed
+    //   cycle 5  thawed; the held pipe advances, EX3 re-runs one last time from
+    //            the still-committed EX2 slot -> must be suppressed
+    //
+    // The `redirect_cycle == 3` assertion is the load-bearing one: a dedup
+    // keyed on the freeze the unit itself consumes (rather than the rank behind
+    // it) would fire on cycle 5, the LAST cycle of the hold, and a dedup that
+    // did not fire at all would leave redirect_cycles at 0. A dedup that was
+    // removed entirely would report three redirect cycles.
     constexpr uint32_t kPc = 0x40;
     constexpr uint32_t kTarget = 0x100;
+    // Preempt on cycles 2 and 3 -> the domain is frozen on cycles 3 and 4.
+    const std::set<uint64_t> preempt = {2, 3};
+    constexpr uint64_t kResolveCycle = 3;
 
-    auto run = [](bool predicted_taken, bool actual_taken, int& redirect_cycles,
-                  RedirectRequest& last_redirect, Stats& stats,
-                  CountingBranchPredictor& predictor,
-                  BranchShadowTracker& tracker) {
+    auto run = [&](bool predicted_taken, bool actual_taken, int& redirect_cycles,
+                   int& redirect_cycle, int& resolve_cycles,
+                   RedirectRequest& last_redirect,
+                   Stats& stats, CountingBranchPredictor& predictor,
+                   BranchShadowTracker& tracker) {
         Scoreboard scoreboard;
         WritebackArbiter arbiter(scoreboard, stats);
         ALUUnit alu(stats);
         // A non-ALU fixed unit supplies the result that the load preempts, so
-        // the stall is driven independently of the branch (which has no
+        // the freeze is driven independently of the branch (which has no
         // result). MULTIPLY-typed avoids any ALU-vs-ALU ambiguity.
         QueuedWritebackSource trigger(ExecUnit::MULTIPLY);
         QueuedWritebackSource load(ExecUnit::LDST);
@@ -966,20 +1027,22 @@ TEST_CASE("Writeback stall: a branch resolving across the stall fires side-effec
 
         bool trigger_armed = false;
         redirect_cycles = 0;
-        // Stall on cycles 0 and 1; the accept lands on cycle 2 (a frozen
-        // operand collector re-presents the op every held cycle, and the
-        // stalled ALU drops the staged EX0 entry — so exactly one committed
-        // entry results). The op then traverses the 4-stage pipe: EX0 on
-        // cycle 2, EX1 on 3, EX2 on 4, EX3 resolve (the redirect) on 5.
-        for (uint64_t cycle = 0; cycle < 6; ++cycle) {
+        redirect_cycle = -1;
+        resolve_cycles = 0;
+        for (uint64_t cycle = 0; cycle < 7; ++cycle) {
+            // Committed EX3 occupancy at the top of the cycle: counts how many
+            // times the resolve logic actually re-ran on this op. Without it,
+            // "fires once" could be satisfied by an op that only ever reached
+            // EX3 once — the dedup would be untested.
+            if (alu.pending_input() != nullptr) ++resolve_cycles;
             alu.seed_next();
-            if (cycle < 3) {
+            if (cycle == 0) {
                 alu.accept(branch, cycle);
             }
             tracker.seed_next();
             scoreboard.seed_next();
 
-            if (cycle < 2) {  // force the stall on cycles 0,1
+            if (preempt.count(cycle) > 0) {
                 if (!trigger_armed) {
                     WritebackEntry te;
                     te.valid = true;
@@ -997,10 +1060,16 @@ TEST_CASE("Writeback stall: a branch resolving across the stall fires side-effec
                 load.enqueue(le);
             }
 
+            // The freeze the units consume is the previous cycle's equation.
+            CAPTURE(cycle);
+            REQUIRE(arbiter.current_writeback_stalled() ==
+                    (cycle > 0 && preempt.count(cycle - 1) > 0));
+
             arbiter.evaluate();
             alu.evaluate();
             if (alu.next_redirect().valid) {
                 ++redirect_cycles;
+                redirect_cycle = static_cast<int>(cycle);
                 last_redirect = alu.next_redirect();
             }
             arbiter.commit();
@@ -1010,17 +1079,25 @@ TEST_CASE("Writeback stall: a branch resolving across the stall fires side-effec
         }
     };
 
-    SECTION("misprediction asserts the redirect exactly once") {
+    SECTION("misprediction asserts the redirect exactly once, on the first held cycle") {
         Stats stats;
         CountingBranchPredictor predictor;
         BranchShadowTracker tracker;
         int redirect_cycles = 0;
+        int redirect_cycle = -1;
+        int resolve_cycles = 0;
         RedirectRequest last_redirect;
         // predicted not-taken, actually taken -> mispredict.
         run(/*predicted_taken=*/false, /*actual_taken=*/true, redirect_cycles,
-            last_redirect, stats, predictor, tracker);
+            redirect_cycle, resolve_cycles, last_redirect, stats, predictor,
+            tracker);
 
+        // The op sat in EX3 for three cycles (3 frozen, 4 frozen, 5 thawed):
+        // the resolve logic genuinely re-ran, so the once-only claim below is
+        // about the dedup and not about a single-shot evaluation.
+        CHECK(resolve_cycles == 3);
         CHECK(redirect_cycles == 1);                 // asserted on one cycle only
+        CHECK(redirect_cycle == static_cast<int>(kResolveCycle));  // the FIRST held cycle
         CHECK(last_redirect.valid);
         CHECK(last_redirect.warp_id == 0u);
         CHECK(last_redirect.target_pc == kTarget);
@@ -1028,6 +1105,12 @@ TEST_CASE("Writeback stall: a branch resolving across the stall fires side-effec
         CHECK(stats.branch_mispredictions == 1u);
         CHECK(stats.branch_flushes == 1u);
         CHECK(predictor.updates == 1);               // predictor updated once
+        // The two frozen cycles skipped the ALU's gated commit(), so the EX3
+        // occupancy they re-evaluated was not re-counted either.
+        CHECK(stats.alu_stats.instructions == 1u);
+        // Two equation cycles, two frozen cycles: the registration relation.
+        CHECK(stats.fixed_writeback_preempted_cycles == 2u);
+        CHECK(stats.writeback_frozen_cycles == 2u);
     }
 
     SECTION("correct prediction clears the shadow exactly once, no redirect") {
@@ -1035,15 +1118,20 @@ TEST_CASE("Writeback stall: a branch resolving across the stall fires side-effec
         CountingBranchPredictor predictor;
         BranchShadowTracker tracker;
         int redirect_cycles = 0;
+        int redirect_cycle = -1;
+        int resolve_cycles = 0;
         RedirectRequest last_redirect;
         // predicted not-taken, actually not-taken -> correct.
         run(/*predicted_taken=*/false, /*actual_taken=*/false, redirect_cycles,
-            last_redirect, stats, predictor, tracker);
+            redirect_cycle, resolve_cycles, last_redirect, stats, predictor,
+            tracker);
 
+        CHECK(resolve_cycles == 3);                  // resolve re-ran three times
         CHECK(redirect_cycles == 0);                 // no redirect on a hit
         CHECK(stats.branch_predictions == 1u);       // resolution counted once
         CHECK(stats.branch_mispredictions == 0u);
         CHECK(predictor.updates == 1);               // predictor updated once
         CHECK_FALSE(tracker.current_in_flight(0));   // shadow cleared
+        CHECK(stats.alu_stats.instructions == 1u);
     }
 }

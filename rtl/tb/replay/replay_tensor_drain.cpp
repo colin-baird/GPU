@@ -506,7 +506,7 @@ int main(int argc, char** argv) {
         const bool ovw_zero = dut.ovw_zero_q != 0;
 
         // The registered group may not move before the edge: the descriptor
-        // stream is REGISTERED forward and `stall` is COMBINATIONAL backward.
+        // stream is REGISTERED forward and `stall` is REGISTERED backward.
         if (acc_valid != held_acc_valid || done != held_done ||
             status != held_status ||
             (acc_valid && (acc_row != held_acc_row || acc_half != held_acc_half ||

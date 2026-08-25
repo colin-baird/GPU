@@ -636,7 +636,7 @@ int main(int argc, char** argv) {
         const CombSample comb = dut.sample_comb();
 
         // Applying inputs may not move a registered output before the edge: the
-        // dispatch port is REGISTERED forward and `stall` is COMBINATIONAL
+        // dispatch port is REGISTERED forward and `stall` is REGISTERED
         // backward.
         if (!dut.sample_reg().matches(held)) {
             census_line();

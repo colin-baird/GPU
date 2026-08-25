@@ -17,6 +17,16 @@
 // 275 ticks after the face, and the worst case K = 272 arrives already
 // due).
 //
+// THE FREEZE PIN (§4.7). `wb_stall_q` is the arbiter's REGISTERED stall: the
+// level means "the edge ending THIS cycle is frozen", and it gates every
+// register in the unit EXCEPT the arbiter's grant clear. `dv_take` is
+// therefore legal on a frozen cycle — a due divide that lost its reserved
+// slot, or an opportunistic drain on the cycle after a collision — and
+// dv_valid_q / dv_due_q / busy_q clear on it whatever the freeze says. The
+// driver honours the two contracts the unit has no guard for: it never
+// presents a DIVIDE face while busy_q stands (the §4.3 issue gate), and never
+// asserts dv_take unless dv_valid_q does.
+//
 // Hazards guarded as counterfactuals:
 //   - a warp-wide iteration count (charging every group the warp max) would
 //     miss the mixed-group latency checks; a divisor-DEPENDENT count would
@@ -28,6 +38,16 @@
 //   - a due bit off by one cycle (a deadline counter loaded at the push
 //     instead of the face, or advancing on frozen cycles) would miss the
 //     reserved-slot checks, plain and under freeze bursts;
+//   - a grant clear gated by the freeze would leave the drained result
+//     standing and re-present it on the following cycle — a double drain, and
+//     a busy_q that never falls — which the frozen-grant cases catch at the
+//     grant edge and on every cycle after it;
+//   - the converse, an exemption drawn wider than the grant clear, would let
+//     the dispatch face or the deadline counter advance on a frozen cycle:
+//     the held-face case pins the capture to the thaw edge and measures the
+//     reserved slot from there;
+//   - a deadline counter that kept running under an emptied completion slot
+//     would raise a phantom due at the drained op's old slot;
 //   - a datapath with a special case for INT_MIN or divide-by-zero wired
 //     into the WRONG variant would fail the corner sweep's cross-variant
 //     placement.
@@ -81,7 +101,7 @@ void reset(Vdivide_unit& dut) {
     dut.rst_n = 0;
     dut.dp_valid_q = 0;
     dut.dv_take = 0;
-    dut.wb_stall = 0;
+    dut.wb_stall_q = 0;
     tick(dut);
     tick(dut);
     dut.rst_n = 1;
@@ -639,46 +659,46 @@ TEST_CASE("DivideUnit: a freeze burst is invisible to the result and shifts "
     const Bundle b = div_bundle(kOpRem, 7, 30, mask);
     const int K = K_of(b.op, rs1, mask);
 
-    // Mid-compute freeze: stall bursts must hold every register — the op
-    // still presents after exactly K + kValidLag NON-stalled ticks, with
+    // Mid-compute freeze: freeze bursts must hold every register — the op
+    // still presents after exactly K + kValidLag NON-FROZEN ticks, with
     // correct data, and busy_q holds through the bursts.
     drive_dp(dut, b, rs1, rs2);
-    int unstalled = 1;
+    int unfrozen = 1;
     tick(dut);
     idle_dp(dut);
-    while (unstalled < K + kValidLag) {
+    while (unfrozen < K + kValidLag) {
         if (rng.below(3) == 0) {
-            dut.wb_stall = 1;
+            dut.wb_stall_q = 1;
             const int burst = 1 + static_cast<int>(rng.below(4));
             for (int s = 0; s < burst; s++) {
                 tick(dut);
                 REQUIRE(dut.dv_valid_q == 0);
                 REQUIRE(dut.busy_q == 1);
             }
-            dut.wb_stall = 0;
+            dut.wb_stall_q = 0;
         }
         REQUIRE(dut.dv_valid_q == 0);
         tick(dut);
-        unstalled++;
+        unfrozen++;
     }
     REQUIRE(dut.dv_valid_q == 1);
     const LaneVec out = dispatch_tb::get_wide(dut.dv_data_q);
     check_lanes(b.op, rs1, rs2, mask, out);
 
     // Post-compute freeze across the due window: the reserved-slot counter
-    // freezes with the bitmap (§4.7), so due arrives after 274 NON-stalled
+    // freezes with the bitmap (§4.7), so due arrives after 274 NON-FROZEN
     // ticks from the face — the buffered result and its deadline hold
     // through bursts.
-    int due_ticks = K + kValidLag;      // non-stalled ticks elapsed so far
+    int due_ticks = K + kValidLag;      // non-frozen ticks elapsed so far
     while (due_ticks < kFaceToDue) {
         if (rng.below(4) == 0) {
-            dut.wb_stall = 1;
+            dut.wb_stall_q = 1;
             const int burst = 1 + static_cast<int>(rng.below(5));
             for (int s = 0; s < burst; s++) {
                 tick(dut);
                 REQUIRE(dut.dv_due_q == 0);
             }
-            dut.wb_stall = 0;
+            dut.wb_stall_q = 0;
         }
         REQUIRE(dut.dv_due_q == 0);
         tick(dut);
@@ -687,19 +707,279 @@ TEST_CASE("DivideUnit: a freeze burst is invisible to the result and shifts "
     REQUIRE(dut.dv_due_q == 1);
 
     // A freeze ON the due cycle (an LDST preemption, §4.7): due and the
-    // result hold; the take lands on the first non-stalled cycle.
-    dut.wb_stall = 1;
+    // result hold. Here the grant is taken on the first non-frozen cycle; the
+    // frozen-grant cases below take the other branch of §4.7's exemption.
+    dut.wb_stall_q = 1;
     for (int s = 0; s < 3; s++) {
         tick(dut);
         REQUIRE(dut.dv_valid_q == 1);
         REQUIRE(dut.dv_due_q == 1);
     }
-    dut.wb_stall = 0;
+    dut.wb_stall_q = 0;
     dut.dv_take = 1;
     tick(dut);
     dut.dv_take = 0;
     REQUIRE(dut.dv_valid_q == 0);
     REQUIRE(dut.dv_due_q == 0);
+    REQUIRE(dut.busy_q == 0);
+}
+
+namespace {
+
+// A K = 24 divide (every lane's dividend 1) driven to its presenting cycle
+// and left standing there, undrained. The shared setup for the frozen-grant
+// cases below.
+LaneVec present_short_divide(Vdivide_unit& dut, const Bundle& b) {
+    LaneVec rs1;
+    LaneVec rs2;
+    for (int lane = 0; lane < dispatch_tb::kLanes; lane++) {
+        rs1.lane[lane] = 1u;
+        rs2.lane[lane] = 1u;
+    }
+    REQUIRE(K_of(b.op, rs1, b.active_mask) == 24);
+    const LaneVec out = run_one(dut, b, rs1, rs2, /*take_at_once=*/false);
+    check_lanes(b.op, rs1, rs2, b.active_mask, out);
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("DivideUnit: a grant on a FROZEN cycle clears the completion slot, "
+          "and the slot never re-presents", "[rtl][divide]") {
+    // §4.7: with the stall REGISTERED, the arbiter can grant this unit on a
+    // cycle the whole freeze domain is holding — so the grant clear is exempt
+    // from the freeze. The counterfactual is a gated clear: the drained result
+    // would still stand on the next cycle, be granted a second time, and leave
+    // busy_q asserted forever behind it (§4.3's issue gate would never release
+    // the warp). Every assertion below is on the exempt path — a clear that
+    // waited for the thaw fails at the grant edge.
+    Vdivide_unit dut;
+    reset(dut);
+
+    const Bundle b = div_bundle(kOpDivu, 2, 12, 0xFFFFFFFFu);
+    (void)present_short_divide(dut, b);
+    REQUIRE(dut.dv_due_q == 0);          // 27 ticks in: nowhere near the slot
+
+    // The grant lands ON a frozen cycle.
+    dut.wb_stall_q = 1;
+    dut.dv_take = 1;
+    tick(dut);
+    dut.dv_take = 0;
+    REQUIRE(dut.dv_valid_q == 0);
+    REQUIRE(dut.dv_due_q == 0);
+    REQUIRE(dut.busy_q == 0);            // the unit is free while still frozen
+
+    // The double-drain guard: the slot must stay empty for the rest of the
+    // freeze (a clear merely DEFERRED to the thaw shows up as a re-present
+    // there) and across the thaw itself.
+    for (int t = 0; t < 6; t++) {
+        INFO("frozen cycle after the grant: " << t);
+        tick(dut);
+        REQUIRE(dut.dv_valid_q == 0);
+        REQUIRE(dut.dv_due_q == 0);
+        REQUIRE(dut.busy_q == 0);
+    }
+    dut.wb_stall_q = 0;
+    for (int t = 0; t < 8; t++) {
+        INFO("thawed cycle after the grant: " << t);
+        tick(dut);
+        REQUIRE(dut.dv_valid_q == 0);
+        REQUIRE(dut.dv_due_q == 0);
+        REQUIRE(dut.busy_q == 0);
+    }
+}
+
+TEST_CASE("DivideUnit: a due divide held across a multi-cycle freeze stays due "
+          "and is granted exactly once", "[rtl][divide]") {
+    // The SATURATED TAIL of the reserved-slot counter (§4.6). A due divide can
+    // lose its slot — to an LDST source, or to a fixed result the arbiter is
+    // draining from its skid rank — so dv_due_q has to be a LEVEL that stands
+    // until the grant arrives, frozen cycles and unfrozen ones alike, rather
+    // than a one-shot pulse on the reserved cycle. The grant then lands
+    // mid-freeze and must end the presentation for good.
+    Vdivide_unit dut;
+    reset(dut);
+
+    const Bundle b = div_bundle(kOpDivu, 3, 14, 0xFFFFFFFFu);
+    (void)present_short_divide(dut, b);
+
+    // Tick out to the reserved slot: due must not arrive early.
+    for (int t = 24 + kValidLag; t < kFaceToDue; t++) {
+        INFO("tick " << t);
+        REQUIRE(dut.dv_due_q == 0);
+        tick(dut);
+    }
+    REQUIRE(dut.dv_due_q == 1);
+
+    // Past the slot, UNFROZEN and ungranted: the counter is saturated at zero
+    // and due re-asserts on every edge (a counter that wrapped, or a due bit
+    // built as a pulse, drops it here).
+    for (int t = 0; t < 5; t++) {
+        INFO("unfrozen held cycle " << t);
+        tick(dut);
+        REQUIRE(dut.dv_due_q == 1);
+        REQUIRE(dut.dv_valid_q == 1);
+        REQUIRE(dut.busy_q == 1);
+    }
+
+    // ... and FROZEN and ungranted: the same level, now held rather than
+    // recomputed.
+    dut.wb_stall_q = 1;
+    for (int t = 0; t < 4; t++) {
+        INFO("frozen held cycle " << t);
+        tick(dut);
+        REQUIRE(dut.dv_due_q == 1);
+        REQUIRE(dut.dv_valid_q == 1);
+        REQUIRE(dut.busy_q == 1);
+    }
+
+    // The grant, mid-freeze. Exactly one edge changes the unit's state.
+    dut.dv_take = 1;
+    tick(dut);
+    dut.dv_take = 0;
+    REQUIRE(dut.dv_valid_q == 0);
+    REQUIRE(dut.dv_due_q == 0);
+    REQUIRE(dut.busy_q == 0);
+
+    for (int t = 0; t < 3; t++) {
+        INFO("frozen cycle after the grant: " << t);
+        tick(dut);
+        REQUIRE(dut.dv_valid_q == 0);
+        REQUIRE(dut.dv_due_q == 0);
+        REQUIRE(dut.busy_q == 0);
+    }
+    dut.wb_stall_q = 0;
+    for (int t = 0; t < 6; t++) {
+        INFO("thawed cycle after the grant: " << t);
+        tick(dut);
+        REQUIRE(dut.dv_valid_q == 0);
+        REQUIRE(dut.dv_due_q == 0);
+        REQUIRE(dut.busy_q == 0);
+    }
+}
+
+TEST_CASE("DivideUnit: an opportunistic drain on the cycle after a collision, "
+          "and the reserved slot goes quiet with it", "[rtl][divide]") {
+    // §4.7 tier 4 under the registered stall: the collision happened on the
+    // PREVIOUS cycle, so this cycle is frozen — but the port is free, the
+    // completion slot is occupied, and the drain is opportunistic (the result
+    // is nowhere near its reserved slot). One frozen cycle is the whole
+    // freeze: 98.7% of runs in the measured corpus are length 1.
+    Vdivide_unit dut;
+    reset(dut);
+
+    const Bundle b = div_bundle(kOpRemu, 5, 21, 0xFFFFFFFFu);
+    (void)present_short_divide(dut, b);
+    REQUIRE(dut.dv_due_q == 0);
+
+    dut.wb_stall_q = 1;
+    dut.dv_take = 1;
+    tick(dut);
+    dut.dv_take = 0;
+    dut.wb_stall_q = 0;
+    REQUIRE(dut.dv_valid_q == 0);
+    REQUIRE(dut.busy_q == 0);
+
+    // The op's reserved slot would have arrived at tick 275 from its face. A
+    // deadline counter still running under an emptied slot would raise a
+    // phantom due there — an arbiter-visible writeback obligation for an op
+    // that already retired. Cover the whole window and past it.
+    for (int t = 24 + kValidLag + 1; t < kFaceToDue + 12; t++) {
+        INFO("tick " << t);
+        REQUIRE(dut.dv_due_q == 0);
+        REQUIRE(dut.dv_valid_q == 0);
+        REQUIRE(dut.busy_q == 0);
+        tick(dut);
+    }
+
+    // The unit is genuinely free: the next divide runs its whole contract.
+    LaneVec a1;
+    LaneVec d1;
+    for (int lane = 0; lane < dispatch_tb::kLanes; lane++) {
+        a1.lane[lane] = 0x00000101u + static_cast<uint32_t>(lane);
+        d1.lane[lane] = 3u + static_cast<uint32_t>(lane);
+    }
+    const Bundle b1 = div_bundle(kOpDiv, 1, 4, 0xFFFFFFFFu);
+    const LaneVec out1 = run_one(dut, b1, a1, d1);
+    check_lanes(b1.op, a1, d1, 0xFFFFFFFFu, out1);
+}
+
+TEST_CASE("DivideUnit: the freeze exemption is exactly the grant clear — a "
+          "held dispatch face is captured once, on the thaw", "[rtl][divide]") {
+    // The converse of the three cases above. The grant clear is the ONLY thing
+    // §4.7 exempts; the dispatch face, the group sequencer, the lane state and
+    // the reserved-slot counter all stay frozen, including on the cycle the
+    // grant lands. The face is a REGISTERED-forward level held by the
+    // producers' own freeze, so a unit that captured it on any frozen edge
+    // would take the same op twice — and one whose counter ran while the face
+    // stood would move the successor's reserved slot earlier by the length of
+    // the freeze, which is exactly what the 275-tick measurement from the THAW
+    // edge below discriminates.
+    Vdivide_unit dut;
+    reset(dut);
+
+    const Bundle b0 = div_bundle(kOpDivu, 2, 8, 0xFFFFFFFFu);
+    (void)present_short_divide(dut, b0);
+
+    // The grant lands on the first frozen cycle; busy falls at that edge.
+    dut.wb_stall_q = 1;
+    dut.dv_take = 1;
+    tick(dut);
+    dut.dv_take = 0;
+    REQUIRE(dut.busy_q == 0);
+
+    // The successor's face now stands — legally, since busy_q is low — and is
+    // HELD across the rest of the freeze.
+    LaneVec rs1;
+    LaneVec rs2;
+    for (int lane = 0; lane < dispatch_tb::kLanes; lane++) {
+        rs1.lane[lane] = 0x00000040u;    // msb 6 -> k = 7 per group, K = 72
+        rs2.lane[lane] = 5u;
+    }
+    constexpr int kK1 = 8 * (7 + 2);
+    const Bundle b1 = div_bundle(kOpDivu, 6, 19, 0xFFFFFFFFu);
+    REQUIRE(K_of(b1.op, rs1, b1.active_mask) == kK1);
+    drive_dp(dut, b1, rs1, rs2);
+    for (int t = 0; t < 5; t++) {
+        INFO("frozen face cycle " << t);
+        tick(dut);
+        REQUIRE(dut.busy_q == 0);        // not captured: the unit is frozen
+        REQUIRE(dut.dv_valid_q == 0);
+    }
+
+    // The thaw edge is the face cycle. Everything downstream is measured from
+    // it, and the face drops immediately after — a second capture would run
+    // the schedule against operands the driver has withdrawn.
+    dut.wb_stall_q = 0;
+    tick(dut);
+    idle_dp(dut);
+    REQUIRE(dut.busy_q == 1);
+
+    for (int t = 1; t < kK1 + kValidLag; t++) {
+        INFO("tick " << t << " of K=" << kK1 << " (+lag)");
+        REQUIRE(dut.dv_valid_q == 0);
+        REQUIRE(dut.busy_q == 1);
+        tick(dut);
+    }
+    REQUIRE(dut.dv_valid_q == 1);
+    REQUIRE(dut.dv_warp_q == b1.warp);
+    REQUIRE(dut.dv_dest_q == b1.rd);
+    const LaneVec out1 = dispatch_tb::get_wide(dut.dv_data_q);
+    check_lanes(b1.op, rs1, rs2, b1.active_mask, out1);
+
+    // And the reserved slot is 275 ticks from THAT edge, not from the frozen
+    // cycles the face stood through.
+    for (int t = kK1 + kValidLag; t < kFaceToDue; t++) {
+        INFO("tick " << t);
+        REQUIRE(dut.dv_due_q == 0);
+        tick(dut);
+    }
+    REQUIRE(dut.dv_due_q == 1);
+
+    dut.dv_take = 1;
+    tick(dut);
+    dut.dv_take = 0;
+    REQUIRE(dut.dv_valid_q == 0);
     REQUIRE(dut.busy_q == 0);
 }
 

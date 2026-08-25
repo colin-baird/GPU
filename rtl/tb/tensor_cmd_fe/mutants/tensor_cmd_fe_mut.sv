@@ -110,8 +110,9 @@ module tensor_cmd_fe_mut #(
     // consumer = this unit). Illegal while !seq_valid_q or inflight_full_q.
     input  logic                            seq_take,
 
-    // Backward control in (COMBINATIONAL: producer = the global
-    // writeback-stall freeze, consumer = every register in this unit).
+    // Backward control in (REGISTERED backward: producer = the writeback
+    // arbiter's registered stall, asserted = "this cycle is frozen";
+    // consumer = every register in this unit).
     input  logic                            stall
 );
 

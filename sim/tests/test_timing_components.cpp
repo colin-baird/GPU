@@ -430,6 +430,19 @@ TEST_CASE("ALUUnit: accepted work traverses the 4-stage pipe to writeback",
     REQUIRE(wb.issue_cycle == 12);
     alu.evaluate();
     alu.commit();
+    // The result rank is empty, but the SKID rank behind it captured exactly
+    // what that overwrite discarded (spec sec 4.7), so the unit's drain
+    // occupancy — what the panic-drain query reads — stays high for this one
+    // extra edge. It is NOT presented: no arbiter is wired here, so the
+    // selected face is the result rank, and in the machine a consumed result
+    // rank implies the following cycle cannot be frozen.
+    REQUIRE(alu.current_busy());
+    REQUIRE_FALSE(alu.current_has_result());
+
+    // One more unfrozen edge copies the (now empty) result rank over the skid,
+    // so the stale copy is gone and the unit is fully drained.
+    alu.evaluate();
+    alu.commit();
     REQUIRE_FALSE(alu.current_busy());
     REQUIRE_FALSE(alu.current_has_result());
 }
@@ -470,7 +483,17 @@ TEST_CASE("MultiplyUnit: consecutive results drain through the pipeline register
     REQUIRE(second_wb.dest_reg == 6);
 
     // Cycle 2: idle evaluate() assigns next_result_buffer_ {valid:false};
-    // commit() clears the result buffer and the pipeline is drained.
+    // commit() clears the result buffer. The SKID rank behind it (spec sec 4.7)
+    // now holds the copy of the second result that this overwrite discarded, so
+    // the drain occupancy is still high for this one edge — but nothing is
+    // presented (no arbiter wired -> the selected face is the result rank).
+    mul.evaluate();
+    mul.commit();
+    REQUIRE_FALSE(mul.current_has_result());
+    REQUIRE(mul.current_busy());
+
+    // Cycle 3: the next unfrozen edge copies the empty result rank over the
+    // skid; the pipeline is fully drained.
     mul.evaluate();
     mul.commit();
     REQUIRE_FALSE(mul.current_has_result());
@@ -912,8 +935,15 @@ TEST_CASE("SfuUnit: current_busy blocks while busy and while result unconsumed",
     REQUIRE(tlookup.current_busy());
 
     // consume_result() is a pure read; the result clears when the next
-    // evaluate() assigns next_result_buffer_ fresh and commit() flips it.
+    // evaluate() assigns next_result_buffer_ fresh and commit() flips it. The
+    // SKID rank (spec sec 4.7) then shadows the discarded entry for exactly one
+    // further unfrozen edge, so the unit's drain occupancy — what the
+    // panic-drain query reads — stays high across that edge.
     tlookup.consume_result();
+    tlookup.evaluate();
+    tlookup.commit();
+    REQUIRE(tlookup.current_busy());
+    REQUIRE_FALSE(tlookup.current_has_result());
     tlookup.evaluate();
     tlookup.commit();
     REQUIRE_FALSE(tlookup.current_busy());
@@ -928,8 +958,13 @@ TEST_CASE("SfuUnit: current_busy blocks while busy and while result unconsumed",
 // warp-level II: the unit has a single accept slot gated by
 //     current_busy() = !busy_ && !result_buffer_.valid
 // so a second warp cannot be accepted until (a) the prior 24-cycle countdown
-// has completed AND (b) the result has been consumed. Minimum per-warp II is
-// therefore 24 occupancy cycles + 1 consume cycle = 25 cycles.
+// has completed AND (b) the result has been consumed and its SKID shadow has
+// aged out (spec sec 4.7 — the drain-occupancy arm the panic query reads).
+// Minimum per-warp II at this accessor is therefore 24 occupancy cycles +
+// 1 consume cycle + 1 skid-clear cycle = 26 cycles. The ARCHITECTURAL issue
+// spacing is unchanged by the skid: the scheduler predicts SFU availability
+// from its own sfu_iteration_latency_ countdown and never polls this wire
+// (only the panic-drain query does).
 //
 // Self-check: this test fails if the `busy_` arm of current_busy() is removed
 // (the in-flight loop would see current_busy() == true), and fails if the
@@ -969,6 +1004,11 @@ TEST_CASE("SfuUnit: per-warp initiation interval blocks second accept",
     REQUIRE(wb1.dest_reg == 5);
     tlookup.evaluate();
     tlookup.commit();
+    // The result rank is empty but the skid still shadows the consumed entry.
+    REQUIRE_FALSE(tlookup.current_has_result());
+    REQUIRE(tlookup.current_busy());
+    tlookup.evaluate();
+    tlookup.commit();
     REQUIRE_FALSE(tlookup.current_busy());
 
     // Second accept now succeeds and runs its own independent 24-cycle
@@ -997,7 +1037,7 @@ TEST_CASE("SfuUnit: stats track busy_cycles=24 and instructions=1 per dispatch",
     REQUIRE(stats.sfu_stats.instructions == 0);
 
     // tlookup_stats.instructions / .busy_cycles are incremented in commit()
-    // (not in accept()/evaluate(), so a re-evaluated stalled cycle cannot
+    // (not in accept()/evaluate(), so a re-evaluated frozen cycle cannot
     // double-count). The unit's real lifecycle is evaluate()+commit() every
     // cycle; the assertions below observe the stats after commit(), where
     // they land.
@@ -1370,8 +1410,11 @@ TEST_CASE("WritebackArbiter: fixed-priority load preempts a fixed-latency unit",
     // Fixed-priority arbitration. A variable-latency load (the gather buffer,
     // here a QueuedWritebackSource with get_type()==LDST) wins the writeback
     // port over a fixed-latency unit. When both present a result the same
-    // cycle, the fixed-latency unit is preempted and the arbiter asserts
-    // next_writeback_stall().
+    // cycle, the fixed-latency unit is preempted and the arbiter raises the
+    // stall equation — which is REGISTERED, so the freeze lands on the NEXT
+    // cycle (spec sec 4.7). The equation is observable only as a delta on
+    // Stats::fixed_writeback_preempted_cycles during the arbitration cycle;
+    // the freeze as current_writeback_stalled() on the cycle after.
     Stats stats;
     Scoreboard scoreboard;
     WritebackArbiter arbiter(scoreboard, stats);
@@ -1394,27 +1437,37 @@ TEST_CASE("WritebackArbiter: fixed-priority load preempts a fixed-latency unit",
     load.enqueue(load_entry);
 
     // Cycle 0: both present a result — the load wins, the ALU is preempted.
+    // The freeze has NOT landed yet: the equation raised here is registered.
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
     scoreboard.seed_next();
     arbiter.evaluate();
-    REQUIRE(arbiter.next_writeback_stall());  // ALU preempted
+    REQUIRE(stats.fixed_writeback_preempted_cycles == 1);  // ALU preempted
     arbiter.commit();
     scoreboard.commit();
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 6);  // load retired
     REQUIRE_FALSE(scoreboard.current_pending(0, 6));
     REQUIRE(scoreboard.current_pending(0, 5));                  // ALU still pending
-    REQUIRE(stats.fixed_writeback_preempted_cycles == 1);
 
-    // Cycle 1: only the ALU has a result (its result buffer held by the
-    // stalled commit() in the real machine; here the stub still has it).
+    // Cycle 1: the freeze lands here. The writeback PORT is outside the freeze
+    // domain, so the held fixed writeback drains on this very cycle — the port
+    // schedule is what it would be with no stall at all (in the real machine
+    // the entry is presented from the producing unit's skid rank; here the stub
+    // holds it directly).
+    REQUIRE(arbiter.current_writeback_stalled());
     scoreboard.seed_next();
     arbiter.evaluate();
-    REQUIRE_FALSE(arbiter.next_writeback_stall());
     arbiter.commit();
     scoreboard.commit();
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 5);
     REQUIRE_FALSE(scoreboard.current_pending(0, 5));
+    REQUIRE(stats.fixed_writeback_preempted_cycles == 1);  // no second event
+
+    // Cycle 2: nothing contends, so the registered stall de-asserts.
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
+    // Exactly one frozen cycle per arbitration event, by construction.
+    REQUIRE(stats.writeback_frozen_cycles == 1);
 }
 
 TEST_CASE("WritebackArbiter: first-registered LDST source wins; loser holds and "
@@ -1474,9 +1527,8 @@ TEST_CASE("WritebackArbiter: first-registered LDST source wins; loser holds and 
     REQUIRE_FALSE(scoreboard.current_pending(0, 5));
     REQUIRE(scoreboard.current_pending(0, 6));  // second still pending
     // No global writeback stall: a load contending with another load is not a
-    // DUE fixed-writeback preemption. Only fixed-vs-load preemption triggers
-    // the stall.
-    REQUIRE_FALSE(arbiter.next_writeback_stall());
+    // DUE fixed-writeback preemption. Only fixed-vs-load preemption raises
+    // the stall equation.
     REQUIRE(stats.fixed_writeback_preempted_cycles == 0);
     // Loser's consume_result() was NOT called; it must still have its result
     // (no double-retire, no silent drop).
@@ -1484,7 +1536,10 @@ TEST_CASE("WritebackArbiter: first-registered LDST source wins; loser holds and 
     // Exactly one entry retired this cycle.
     REQUIRE(arbiter.ready_source_count() == 1);
 
-    // Next cycle: the loser is alone; it retires.
+    // Next cycle: the loser is alone; it retires. This is also the cycle on
+    // which a stall raised by the contended cycle would have surfaced — the
+    // registered rank makes "no stall" a claim about the FOLLOWING cycle.
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
     scoreboard.seed_next();
     arbiter.evaluate();
     arbiter.commit();
@@ -1493,7 +1548,9 @@ TEST_CASE("WritebackArbiter: first-registered LDST source wins; loser holds and 
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 6);
     REQUIRE_FALSE(scoreboard.current_pending(0, 6));
     REQUIRE_FALSE(second_source.current_has_result());
-    REQUIRE_FALSE(arbiter.next_writeback_stall());
+    // One cycle past the last contention: still no freeze anywhere.
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
+    REQUIRE(stats.writeback_frozen_cycles == 0);
 }
 
 TEST_CASE("WritebackArbiter: fixed-priority drains one fixed-latency source per cycle",
@@ -1525,16 +1582,20 @@ TEST_CASE("WritebackArbiter: fixed-priority drains one fixed-latency source per 
                                {&div, 12, ExecUnit::DIVIDE}}};
     for (const auto& step : steps) {
         step.src->set_result(0, step.reg);
+        REQUIRE_FALSE(arbiter.current_writeback_stalled());  // no load contending
         scoreboard.seed_next();
         arbiter.evaluate();
-        REQUIRE_FALSE(arbiter.next_writeback_stall());  // no load contending
         arbiter.commit();
         scoreboard.commit();
         REQUIRE(arbiter.current_committed_entry().has_value());
         REQUIRE(arbiter.current_committed_entry()->source_unit == step.unit);
         REQUIRE_FALSE(scoreboard.current_pending(0, step.reg));
     }
+    // One cycle past the last drain: the registered rank of the final cycle is
+    // checked too, so a spurious stall cannot hide at the end of the loop.
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
     REQUIRE(stats.fixed_writeback_preempted_cycles == 0);
+    REQUIRE(stats.writeback_frozen_cycles == 0);
 }
 
 TEST_CASE("WritebackArbiter: fixed-priority scan picks the one ready fixed source", "[timing]") {
@@ -1566,7 +1627,10 @@ TEST_CASE("WritebackArbiter: fixed-priority scan picks the one ready fixed sourc
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->source_unit == ExecUnit::DIVIDE);
     REQUIRE_FALSE(scoreboard.current_pending(0, 20));
-    REQUIRE_FALSE(arbiter.next_writeback_stall());  // no load contending
+    // No load contended, so no equation fired — checked on the following cycle,
+    // which is where a registered stall would land.
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
+    REQUIRE(stats.writeback_frozen_cycles == 0);
 }
 
 // ---------------------------------------------------------------------------

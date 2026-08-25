@@ -322,19 +322,39 @@
 // The unit is one-source: dp_rs2_q carries nothing for either SFU
 // instruction (both are rs1 + immediate, §2.3) and folds away.
 //
-// FREEZE (§4.7 writeback stall). wb_stall gates the cap and op ranks, the
-// drain cursor, sel_q, every lane rank, the table RAMs' read enable, the
-// rd_q rank, the DSP wrapper's en, the shadow/sideband pipes and the result
-// rank, so a stalled cycle holds the due result for the arbiter and every
-// in-flight group. The table RAMs are instantiated at OUTPUT_REG = 0
-// precisely so the freeze is total: their single internal register updates
-// only on an ACCEPTED read, which the gated ren controls, whereas the
-// block's own output register advances unconditionally and would let a
-// following group's entry overwrite a frozen consumer's data. The result
-// rank's overwrite on the next non-stalled edge IS the consume: the
-// arbiter's take is a pure read (§4.7 hold-until-take), so no fx_take pin
-// exists here. The unit has no once-per-op side effects, so it needs no
-// was_stalled_q dedup.
+// FREEZE (§4.7 writeback stall). wb_stall_q is the arbiter's REGISTERED
+// stall: high means this cycle's edge is frozen. It gates the cap and op
+// ranks, the drain cursor, sel_q, every lane rank, the table RAMs' read
+// enable, the rd_q rank, the DSP wrapper's en, the shadow/sideband pipes and
+// both writeback ranks, so a frozen cycle holds every in-flight group where
+// it stands. The table RAMs are instantiated at OUTPUT_REG = 0 precisely so
+// the freeze is total: their single internal register updates only on an
+// ACCEPTED read, which the gated ren controls, whereas the block's own
+// output register advances unconditionally and would let a following
+// group's entry overwrite a frozen consumer's data. The unit has no
+// once-per-op side effects, so it needs no previous-edge-frozen dedup.
+//
+// WRITEBACK FACE — two ranks, no take pin (§4.7). The result rank fx_* is
+// unchanged: group slices land under col_wen_x_q, fx_valid_q rises from
+// col_last_q && cap_wb_q, and the rank is overwritten on every unfrozen
+// edge. The skid rank fxs_* copies the whole result rank on every unfrozen
+// edge, so it stands one cycle behind. Because the stall is registered, a
+// due result can be preempted by the LDST port on the cycle before the
+// freeze takes effect and the freeze then arrives too late to hold fx_*
+// against a successor; the skid rank is what carries that preempted entry.
+// The ARBITER selects — it reads fxs_* on frozen cycles and fx_* otherwise —
+// and the unit presents both unconditionally, with no fx_take pin and no
+// per-unit drain rule. The issue→writeback offset is unchanged: the
+// arbiter still consumes a completion at the same offset from its own
+// bitmap slot.
+//
+// CADENCE EXPECTATION (checked by the TB, not a contract invariant). At the
+// GROUPS + 8 accept spacing this unit's countdown enforces, a second
+// completion cannot mature while a preempted one is still held, so
+// fxs_valid_q && fx_valid_q is expected never to hold here. It is a
+// property of the occupancy, not of the writeback contract — the arbiter's
+// legal input set allows a stale skid copy beside a fresh result — so the
+// TB warns on it and no in-module assertion is fatal on it.
 //
 // NO COMPLETING-SIDEBAND DELAY CHAIN. multiply_unit delays the completing
 // op's warp/dest/mask beside its last group because its cap rank can be
@@ -351,8 +371,9 @@
 // port cycle.
 //
 // PANIC-DRAIN QUERY (§4.5, timing row 3): dr_act_q || v0_q..v6_q ||
-// col_last_q || fx_valid_q is the unit's occupancy — an op in its DSEL face
-// cycle is still opcol's dp_valid_q. The shadow pipe stops at S6 and that
+// col_last_q || fx_valid_q || fxs_valid_q is the unit's occupancy — an op in
+// its DSEL face cycle is still opcol's dp_valid_q, and a result held in the
+// skid rank has not reached the port yet. The shadow pipe stops at S6 and that
 // still covers S7: groups drain contiguously, so a NON-final group standing
 // at S7 always has its successor at S6, and the final group at S7 is exactly
 // col_last_q. No dedicated busy port.
@@ -437,16 +458,28 @@ module sfu_unit #(
     input  logic [dispatch_pkg::WORD_W-1:0]        tl_data,
 
     // §4.7 FIXED_SFU client face out (REGISTERED forward: wb_arbiter's
-    // fx_*[FIXED_SFU] slice; hold-until-take under the freeze).
+    // fx_*[FIXED_SFU] slice; the result rank, overwritten on every
+    // unfrozen edge).
     output logic                                   fx_valid_q,
     output logic [dispatch_pkg::WARP_W-1:0]        fx_warp_q,
     output logic [dispatch_pkg::DEST_W-1:0]        fx_dest_q,
     output logic [dispatch_pkg::LANES-1:0]         fx_mask_q,
     output logic [dispatch_pkg::OPERAND_W-1:0]     fx_data_q,
 
-    // Backward control in (COMBINATIONAL: wb_arbiter's §4.7 stall;
-    // asserted = blocking — gates every register and every enable).
-    input  logic                                   wb_stall
+    // §4.7 FIXED_SFU skid face out (REGISTERED forward: wb_arbiter's
+    // fxs_*[FIXED_SFU] slice — the result rank one cycle behind, which the
+    // arbiter presents in place of fx_* on a frozen cycle).
+    output logic                                   fxs_valid_q,
+    output logic [dispatch_pkg::WARP_W-1:0]        fxs_warp_q,
+    output logic [dispatch_pkg::DEST_W-1:0]        fxs_dest_q,
+    output logic [dispatch_pkg::LANES-1:0]         fxs_mask_q,
+    output logic [dispatch_pkg::OPERAND_W-1:0]     fxs_data_q,
+
+    // Backward control in (REGISTERED backward: wb_arbiter's §4.7 stall,
+    // registered at its source and consumed here the cycle after the
+    // equation was true; asserted = this cycle's edge is frozen, gating
+    // every register and every enable).
+    input  logic                                   wb_stall_q
 );
 
     // Geometry aliases (no import — the frontend-intersection subset,
@@ -725,7 +758,7 @@ module sfu_unit #(
     // through the rank exactly as they did into the file. The rank stands
     // OUTSIDE the writeback freeze, as the stores it feeds always have: the
     // face is quasi-static and a load concurrent with a drain is undefined
-    // (see PROVISIONAL LOAD FACE), so wb_stall has nothing to hold here.
+    // (see PROVISIONAL LOAD FACE), so wb_stall_q has nothing to hold here.
     // no-reset (address/data/record): every consumer is qualified by ld_v_q,
     // which resets.
     logic                ld_v_q;
@@ -959,7 +992,7 @@ module sfu_unit #(
     logic [5:0][WORD_W-1:0] op_shsel_q;
 
     always_ff @(posedge clk) begin
-        if (!wb_stall && take) begin
+        if (!wb_stall_q && take) begin
             op_raw_q       <= f_raw;
             op_clamp_q     <= f_clamp;
             op_exp_q       <= f_exp;
@@ -1058,7 +1091,7 @@ module sfu_unit #(
         if (!rst_n) begin
             dr_act_q <= 1'b0;
             dr_oh_q  <= '0;
-        end else if (!wb_stall) begin
+        end else if (!wb_stall_q) begin
             if (take) begin
                 dr_act_q <= 1'b1;
                 dr_oh_q  <= GRP1_OH;
@@ -1081,7 +1114,7 @@ module sfu_unit #(
     logic [LANES-1:0]     cap_mask_q;
     logic                 cap_wb_q;
     always_ff @(posedge clk) begin
-        if (!wb_stall && take) begin
+        if (!wb_stall_q && take) begin
             cap_rs1_q  <= dp_rs1_q;
             cap_warp_q <= dp_bundle_q.warp;
             cap_dest_q <= dp_bundle_q.rd;
@@ -1121,7 +1154,7 @@ module sfu_unit #(
     // no-reset: consumed during S0 only, qualified by v0_q (reset).
     logic [GRP_DATA_W-1:0] sel_q;
     always_ff @(posedge clk) begin
-        if (!wb_stall && feed_v) begin
+        if (!wb_stall_q && feed_v) begin
             sel_q <= feed_sel;
         end
     end
@@ -1149,7 +1182,7 @@ module sfu_unit #(
             v4_q <= 1'b0;
             v5_q <= 1'b0;
             v6_q <= 1'b0;
-        end else if (!wb_stall) begin
+        end else if (!wb_stall_q) begin
             v0_q <= feed_v;
             v1_q <= v0_q;
             v2_q <= v1_q;
@@ -1171,7 +1204,7 @@ module sfu_unit #(
         .DEPTH (7)
     ) u_grp_tag (
         .clk (clk),
-        .en  (!wb_stall),
+        .en  (!wb_stall_q),
         .d   ({feed_last, feed_grp_oh}),
         .q   (s6_tag)
     );
@@ -1193,7 +1226,7 @@ module sfu_unit #(
         if (!rst_n) begin
             col_wen_x_q <= '0;
             col_last_q  <= 1'b0;
-        end else if (!wb_stall) begin
+        end else if (!wb_stall_q) begin
             for (int unsigned g = 0; g < GROUPS; g++) begin
                 col_wen_x_q[g] <= {NUM_LANES{v6_q && s6_grp_oh[g]}};
             end
@@ -1359,7 +1392,7 @@ module sfu_unit #(
         logic [4:0]            p0_e_q;
         logic [4:0]            p0_isat_q;
         always_ff @(posedge clk) begin
-            if (!wb_stall) begin
+            if (!wb_stall_q) begin
                 p0_src_q   <= s0_src;
                 p0_sh_q    <= s0_sh;
                 p0_raddr_q <= s0_raddr;
@@ -1379,7 +1412,7 @@ module sfu_unit #(
             .DEPTH (6)
         ) u_sb (
             .clk (clk),
-            .en  (!wb_stall),
+            .en  (!wb_stall_q),
             .d   (sb_in),
             .q   (sb_out)
         );
@@ -1420,7 +1453,7 @@ module sfu_unit #(
         logic [TBL_ADDR_W-1:0] p1_base_q;
         logic [TBL_ADDR_W-1:0] p1_k_q;
         always_ff @(posedge clk) begin
-            if (!wb_stall) begin
+            if (!wb_stall_q) begin
                 p1_base_q <= s1_base;
                 p1_k_q    <= s1_k[TBL_ADDR_W-1:0];
             end
@@ -1434,7 +1467,7 @@ module sfu_unit #(
             .DEPTH (3)
         ) u_f16 (
             .clk (clk),
-            .en  (!wb_stall),
+            .en  (!wb_stall_q),
             .d   (s1_f16),
             .q   (s4_f16)
         );
@@ -1458,7 +1491,7 @@ module sfu_unit #(
             .DEPTH (5)
         ) u_rb (
             .clk (clk),
-            .en  (!wb_stall),
+            .en  (!wb_stall_q),
             .d   (rb_in),
             .q   (rb_out)
         );
@@ -1489,7 +1522,7 @@ module sfu_unit #(
             .wen     (tbl_wen),
             .waddr   (tbl_waddr),
             .wdata   (ld_data_q),
-            .ren     (v2_q && !wb_stall),
+            .ren     (v2_q && !wb_stall_q),
             .raddr   (s2_addr),
             .rdata_q (tbl_rdata)
         );
@@ -1497,7 +1530,7 @@ module sfu_unit #(
         // no-reset: consumed during S4 only, qualified by v4_q (reset).
         logic [WORD_W-1:0] rd_q;
         always_ff @(posedge clk) begin
-            if (!wb_stall) begin
+            if (!wb_stall_q) begin
                 rd_q <= tbl_rdata;
             end
         end
@@ -1511,7 +1544,7 @@ module sfu_unit #(
             .DEPTH (3)
         ) u_raw (
             .clk (clk),
-            .en  (!wb_stall),
+            .en  (!wb_stall_q),
             .d   (rd_q),
             .q   (s7_raw)
         );
@@ -1537,7 +1570,7 @@ module sfu_unit #(
         logic signed [36:0] s5_p;
         prim_mult18x2_s_p2 u_interp (
             .clk (clk),
-            .en  (!wb_stall),
+            .en  (!wb_stall_q),
             .a0  (s4_a0),
             .b0  (s4_b0),
             .a1  (s4_a1),
@@ -1656,7 +1689,7 @@ module sfu_unit #(
         logic              p6_rb_q;
         logic              p6_shift_q;
         always_ff @(posedge clk) begin
-            if (!wb_stall) begin
+            if (!wb_stall_q) begin
                 p6_a_q     <= s6_a;
                 p6_b_q     <= s6_b;
                 p6_c_q     <= s6_c;
@@ -1700,16 +1733,18 @@ module sfu_unit #(
     endgenerate
 
     // =========================================================================
-    // COLLECT — the §4.7 FIXED_SFU single-entry result buffer
+    // COLLECT — the §4.7 FIXED_SFU result rank and its skid rank
     // =========================================================================
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             fx_valid_q <= 1'b0;
-        end else if (!wb_stall) begin
-            // Valid for exactly one non-stalled cycle (the bitmap-scheduled
-            // arbiter take); a stall holds it (§4.7 hold-until-take). An
-            // x0-destined op lands its data but never raises valid.
+        end else if (!wb_stall_q) begin
+            // Valid for exactly one unfrozen cycle (the bitmap-scheduled
+            // arbiter read); a frozen cycle holds it, and the skid rank
+            // below carries it on if the arbiter's stall arrived a cycle
+            // after the port was taken. An x0-destined op lands its data but
+            // never raises valid.
             fx_valid_q <= col_last_q && cap_wb_q;
         end
     end
@@ -1719,7 +1754,7 @@ module sfu_unit #(
     // rises. cap_*_q is read directly here — see the header's
     // no-completing-sideband-chain note.
     always_ff @(posedge clk) begin
-        if (!wb_stall) begin
+        if (!wb_stall_q) begin
             for (int unsigned g = 0; g < GROUPS; g++) begin
                 for (int unsigned l = 0; l < NUM_LANES; l++) begin
                     if (col_wen_x_q[g][l]) begin
@@ -1732,6 +1767,35 @@ module sfu_unit #(
                 fx_warp_q <= cap_warp_q;
                 fx_dest_q <= cap_dest_q;
                 fx_mask_q <= cap_mask_q;
+            end
+        end
+    end
+
+    // The skid rank: a whole-rank copy of fx_* taken at every unfrozen edge,
+    // so it carries the pre-edge result rank. The arbiter reads it in place
+    // of fx_* while wb_stall_q is high — the registered stall lands one edge
+    // after the preemption that raised it, by which time fx_* may already
+    // have advanced past the preempted entry (header, WRITEBACK FACE).
+    // Valid is copied unconditionally (a cleared fx_valid_q must clear the
+    // skid too); payload is copied only under fx_valid_q, matching the
+    // result rank's own no-reset treatment.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            fxs_valid_q <= 1'b0;
+        end else if (!wb_stall_q) begin
+            fxs_valid_q <= fx_valid_q;
+        end
+    end
+
+    // no-reset: fxs data/sideband are only consumed while fxs_valid_q
+    // (reset) is high.
+    always_ff @(posedge clk) begin
+        if (!wb_stall_q) begin
+            if (fx_valid_q) begin
+                fxs_warp_q <= fx_warp_q;
+                fxs_dest_q <= fx_dest_q;
+                fxs_mask_q <= fx_mask_q;
+                fxs_data_q <= fx_data_q;
             end
         end
     end

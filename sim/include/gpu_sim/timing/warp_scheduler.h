@@ -20,7 +20,7 @@ namespace gpu_sim {
 // fixed-latency units is predicted scheduler-side from issue history
 // (unit_busy_ countdowns + the writeback bitmap), so no execution-unit
 // pointers are held. It retains a WritebackArbiter pointer to read
-// next_writeback_stall() (the stall freeze guard). It also retains a
+// current_writeback_stalled() (the REGISTERED freeze guard). It also retains a
 // TensorUnit pointer to clone the LDST FIFO-occupancy gate for the tensor
 // orchestrator's FIFO (spec sec 4.3).
 class LdStUnit;
@@ -114,9 +114,10 @@ public:
                           BranchShadowTracker* branch_tracker,
                           LdStUnit* ldst);
 
-    // Wire the WritebackArbiter so evaluate() can read
-    // next_writeback_stall() (the early-return freeze guard) and commit()
-    // can gate the next_->current_ flip. Null in unit tests => no stall ever.
+    // Wire the WritebackArbiter so evaluate() can sample
+    // current_writeback_stalled() (the early-return freeze guard, re-read by
+    // commit() from the same sample to gate the next_->current_ flip). Null in
+    // unit tests => never frozen.
     void set_writeback_arbiter(WritebackArbiter* arbiter) {
         wb_arbiter_ = arbiter;
     }
@@ -378,6 +379,11 @@ private:
     // FSM is triggered, read at the top of evaluate() to suppress this cycle's
     // issue (defect D2). Null in unit tests => never inhibited.
     const Wire<bool>* panic_issue_inhibit_ = nullptr;  // back-pointer
+    // This cycle's sample of the arbiter's REGISTERED writeback stall, taken
+    // ONCE at the top of evaluate() (spec sec 4.7). Both the evaluate-time
+    // early return and the commit() self-gate read this sample rather than the
+    // arbiter, so neither phase depends on the arbiter's sweep position.
+    Wire<bool> frozen_this_cycle_;
     // Wired via set_tmem_hazard_tracker(). Observation-only checker, never a
     // timing input. Null in unit tests => no tracking, no checking.
     TmemHazardTracker* tmem_hazard_ = nullptr;         // back-pointer

@@ -37,8 +37,9 @@
 // HARNESS SHAPE — the standing probe rules. Every DUT input is a bare slice
 // of a shift register with zero logic between flop and pin; outputs fold
 // through a two-stage XOR tree into `dout` so nothing is optimized away.
-// `wb_stall` is driven from a harness flop here — its real driver is a
-// combinational cone out of `wb_arbiter`, measured at P34.
+// `wb_stall_q` is driven from a harness flop here, which is exactly its real
+// shape: the freeze is REGISTERED backward, so the pin's real driver is one
+// replica of `wb_arbiter`'s stall flop bank. P34 measures it in place.
 module synth_probe_gprf_opcol (
     input  logic clk,
     input  logic rst_n,
@@ -121,7 +122,7 @@ module synth_probe_gprf_opcol (
         .dp_bundle_q   (dp_bundle_q),
         .deact_valid_q (deact_valid_q),
         .deact_warp_q  (deact_warp_q),
-        .wb_stall      (stall_q)
+        .wb_stall_q    (stall_q)
     );
 
     gprf_file #(

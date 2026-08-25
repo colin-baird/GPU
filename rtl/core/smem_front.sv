@@ -39,7 +39,7 @@
 // input is `lsu_cluster`'s push face, which the `lsu_dispatch` shim has
 // already deduplicated against §4.7's freeze, and `lsu_cluster` itself has no
 // freeze port. `smem_unit` is structurally exempt from the stall (§4.7's
-// exemption bullet). So there is no `wb_stall` pin here and no dedup
+// exemption bullet). So there is no `wb_stall_q` pin here and no dedup
 // obligation: one meta push is one entry, by the AGU's own construction.
 //
 // -----------------------------------------------------------------------

@@ -26,7 +26,7 @@ namespace rtl_lockstep {
 // Stall storm
 //
 // Random deassertion of the units' `tick_en` (i.e. assertion of the
-// combinational `stall` freeze) at a configurable density and burst length.
+// registered `stall` freeze) at a configurable density and burst length.
 // Both sides of a lockstep see the same freeze, so what this exercises is not
 // "does the DUT stall" but "does the DUT resume identically" -- which is why
 // burst length is a knob rather than a constant: a one-cycle freeze cannot

@@ -29,7 +29,12 @@
 // A test that watched a register value could not see any of this: the
 // functional model has already written every architectural result before the
 // timing model exposes it. These tests watch committed scoreboard counters,
-// the scheduler's own issue decisions, and the arbiter's stall wire.
+// the scheduler's own issue decisions, and the arbiter's registered stall.
+//
+// The stall is REGISTERED (§4.7): the arbitration event at cycle N freezes the
+// domain at cycle N+1. Every harness below therefore takes the EVENT cycle as
+// its argument and mirrors the register rank itself, so the frozen cycle each
+// expectation sits on is bound by an explicit assertion rather than assumed.
 
 #include "catch.hpp"
 
@@ -74,13 +79,18 @@ uint32_t encode_twait_full_drain() {
 // A writeback-stall source built from the arbiter's own priority lattice
 // (§4.7): a load takes the GPRF port while a due fixed-latency writeback must
 // hold. Both entries name `x0`, so the arbiter's commit clears no pending bit
-// and the harness perturbs nothing but the stall wire.
+// and the harness perturbs nothing but the freeze.
 struct StallSource {
     Scoreboard& scoreboard;
     Stats& stats;
     WritebackArbiter arbiter;
     QueuedWritebackSource load_src{ExecUnit::LDST};
     QueuedWritebackSource fixed_src{ExecUnit::ALU};
+    // The freeze the CURRENT cycle holds on. The stall is registered, so this
+    // mirrors the arbitration equation of the PREVIOUS cycle; latch() advances
+    // the mirror at the arbiter's commit.
+    bool frozen = false;
+    bool collided = false;
 
     StallSource(Scoreboard& sb, Stats& st)
         : scoreboard(sb), stats(st), arbiter(sb, st) {
@@ -91,10 +101,12 @@ struct StallSource {
     }
 
     // Arms the sources so this cycle's arbiter.evaluate() does (or does not)
-    // assert the stall. The displaced fixed writeback is NOT consumed on a
-    // stalled cycle, so it is re-armed only when it has drained.
-    void arm(bool stall) {
-        if (!stall) return;
+    // raise the stall EQUATION. The freeze it registers lands on the NEXT
+    // cycle. The displaced fixed writeback is NOT consumed on the collision
+    // cycle, so it is re-armed only when it has drained.
+    void arm(bool collide) {
+        collided = collide;
+        if (!collide) return;
         if (fixed_src.queue_depth() == 0) {
             WritebackEntry fixed;
             fixed.valid = true;
@@ -107,6 +119,13 @@ struct StallSource {
         load.dest_reg = 0;
         load.source_unit = ExecUnit::LDST;
         load_src.enqueue(load);
+    }
+
+    // Advance the mirrored register rank. Call once per cycle, right after the
+    // arbiter's commit.
+    void latch() {
+        frozen = collided;
+        collided = false;
     }
 };
 
@@ -121,9 +140,11 @@ struct TensorCycleRecord {
 
 // Runs two TMMAs through a real TensorUnit with the scoreboard pre-loaded to
 // match (§8: the scheduler increments at issue; this fixture stands in for
-// that issue). `stall_from` / `stall_len` inject the writeback stall over a
-// window of consecutive cycles, counted in this unit's own cycle numbering
-// (cycle 1 is the first evaluate/commit pair after accept).
+// that issue). `stall_from` / `stall_len` name the window of FROZEN cycles,
+// counted in this unit's own cycle numbering (cycle 1 is the first
+// evaluate/commit pair after accept). Because the stall is registered, the
+// collision that freezes cycle c is raised on cycle c-1, so the window must
+// open at cycle 2 or later.
 std::vector<TensorCycleRecord> run_tensor(uint64_t stall_from, uint64_t stall_len,
                                           uint64_t stop_after_completions) {
     Stats stats;
@@ -148,19 +169,25 @@ std::vector<TensorCycleRecord> run_tensor(uint64_t stall_from, uint64_t stall_le
 
     std::vector<TensorCycleRecord> history;
     for (uint64_t cycle = 1; cycle <= kCycleBudget; ++cycle) {
+        // Raise the collision one cycle ahead of the frozen cycle it produces.
+        const bool collide = stall_len > 0 && cycle + 1 >= stall_from &&
+                             cycle + 1 < stall_from + stall_len;
         const bool stalled = stall_len > 0 && cycle >= stall_from &&
                              cycle < stall_from + stall_len;
-        stall.arm(stalled);
+        stall.arm(collide);
+        // The mirrored register rank must agree with the requested window.
+        REQUIRE(stall.frozen == stalled);
 
         scoreboard.seed_next();
         tensor.seed_next();
-        // The arbiter is sweep position #1: its combinational-backward stall
-        // must be readable by every consumer this same cycle.
+        // The registered stall carries the PREVIOUS cycle's equation; this is
+        // the cycle the freeze domain holds on.
         stall.arbiter.evaluate();
-        REQUIRE(stall.arbiter.next_writeback_stall() == stalled);
+        REQUIRE(stall.arbiter.current_writeback_stalled() == stalled);
         tensor.evaluate();
         tensor.commit();
         stall.arbiter.commit();
+        stall.latch();
         scoreboard.commit();
 
         TensorCycleRecord rec;
@@ -342,20 +369,25 @@ struct TwaitObserver {
         tensor.commit();
     }
 
-    void run_cycle(bool stalled) {
-        stall.arm(stalled);
+    // `collide` raises the arbitration EVENT on this cycle; the freeze it
+    // registers lands on the next one. Returns whether THIS cycle was frozen.
+    bool run_cycle(bool collide) {
+        stall.arm(collide);
+        const bool frozen = stall.frozen;
         scoreboard.seed_next();
         scheduler->seed_next();
         tensor.seed_next();
         stall.arbiter.evaluate();
-        REQUIRE(stall.arbiter.next_writeback_stall() == stalled);
+        REQUIRE(stall.arbiter.current_writeback_stalled() == frozen);
         tensor.evaluate();
         scheduler->evaluate();
         scheduler->commit();
         tensor.commit();
         stall.arbiter.commit();
+        stall.latch();
         for (auto& w : warps) w.instr_buffer.commit();
         scoreboard.commit();
+        return frozen;
     }
 };
 
@@ -398,28 +430,34 @@ TEST_CASE("WarpScheduler: a TWAIT-parked warp issues one cycle after the tensor 
     // The completion cycle is the one immediately before the issue: the
     // counter's visibility is what releases the warp.
     const uint64_t completion_cycle = clean_issue_cycle - 1;
+    // The collision has to be raised on the cycle before the one it freezes.
+    REQUIRE(completion_cycle > 1);
 
-    // Stalled: the stall covers exactly the completion cycle and is released
+    // Frozen: the freeze covers exactly the completion cycle and is released
     // on the next one.
     TwaitObserver obs;
     for (uint64_t cycle = 1; cycle < completion_cycle; ++cycle) {
-        obs.run_cycle(false);
+        // The collision cycle itself is a RUNNING cycle -- the freeze it
+        // registers is not felt until the completion cycle.
+        const bool frozen = obs.run_cycle(/*collide=*/cycle + 1 == completion_cycle);
+        INFO("cycle " << cycle);
+        REQUIRE_FALSE(frozen);
         REQUIRE(obs.stats.total_instructions_issued == 0);
         REQUIRE(obs.scheduler->current_diagnostics()[0]
                 == SchedulerIssueOutcome::AT_TWAIT);
         REQUIRE(obs.scoreboard.current_outstanding_tensor(0) == 1);
     }
 
-    // The stalled completion cycle: issue is frozen (nothing issues, and the
+    // The frozen completion cycle: issue is frozen (nothing issues, and the
     // frozen scan records no fresh diagnostic verdict), but the counter still
     // reaches zero.
-    obs.run_cycle(true);
+    REQUIRE(obs.run_cycle(/*collide=*/false));
     REQUIRE(obs.stats.total_instructions_issued == 0);
     REQUIRE(obs.scoreboard.current_outstanding_tensor(0) == 0);
 
-    // The very next cycle, unstalled: the warp issues — the same cycle the
-    // clean run issued on, so the stall cost it nothing.
-    obs.run_cycle(false);
+    // The very next cycle, running: the warp issues — the same cycle the
+    // clean run issued on, so the freeze cost it nothing.
+    REQUIRE_FALSE(obs.run_cycle(/*collide=*/false));
     REQUIRE(obs.stats.total_instructions_issued == 1);
     REQUIRE(completion_cycle + 1 == clean_issue_cycle);
 }
@@ -456,16 +494,21 @@ TEST_CASE("LoadGatherBuffer: the x0 drop releases its LSU-outstanding slot on a 
 
     // One gather-file cycle in TimingModel's phase order. The file is NOT a
     // frozen stage: it seeds and commits on every cycle, stalled or not.
-    auto cycle = [&](bool stalled) {
-        stall.arm(stalled);
+    // `collide` raises the arbitration event on this cycle; the freeze it
+    // registers lands on the next one. Returns whether THIS cycle was frozen.
+    auto cycle = [&](bool collide) {
+        stall.arm(collide);
+        const bool frozen = stall.frozen;
         scoreboard.seed_next();
         file.seed_next();
         stall.arbiter.evaluate();
-        REQUIRE(stall.arbiter.next_writeback_stall() == stalled);
+        REQUIRE(stall.arbiter.current_writeback_stalled() == frozen);
         file.evaluate();
         file.commit();
         stall.arbiter.commit();
+        stall.latch();
         scoreboard.commit();
+        return frozen;
     };
 
     // Arm a buffer for a load whose architectural destination is x0. The
@@ -473,7 +516,9 @@ TEST_CASE("LoadGatherBuffer: the x0 drop releases its LSU-outstanding slot on a 
     file.claim(0, file.current_free_entry(0).value_or(0), /*dest_reg=*/0,
                /*pc=*/0, /*issue_cycle=*/0, /*raw_instruction=*/0);
     file.commit();
-    cycle(false);
+    // This cycle raises the collision, so the cycle the drop fires on is the
+    // frozen one.
+    REQUIRE_FALSE(cycle(/*collide=*/true));
     REQUIRE(file.buffer(0).busy);
 
     // The load assembles in full — the memory access already happened; only
@@ -486,18 +531,21 @@ TEST_CASE("LoadGatherBuffer: the x0 drop releases its LSU-outstanding slot on a 
     REQUIRE(file.buffer(0).busy);
     REQUIRE(scoreboard.current_outstanding_lsu(0) == 2);
 
-    // The completion is now visible, and the cycle it fires on is stalled.
+    // The completion is now visible, and the cycle it fires on is frozen.
     // The drop must still free the slot and publish its decrement here.
-    cycle(true);
+    REQUIRE(cycle(/*collide=*/false));
     REQUIRE(stats.loads_dropped_x0 == 1);
     REQUIRE_FALSE(file.buffer(0).busy);
     REQUIRE_FALSE(file.current_has_result());
     REQUIRE(scoreboard.current_outstanding_lsu(0) == 1);
 
-    // Later stalled cycles publish nothing further: the drop is an event on
-    // the buffer's completion, not a level the stall re-samples.
+    // Later cycles publish nothing further -- frozen or running: the drop is
+    // an event on the buffer's completion, not a level the freeze re-samples.
+    // The first collision below has not registered yet, so that cycle runs;
+    // the rest are frozen.
     for (int i = 0; i < 3; ++i) {
-        cycle(true);
+        INFO("cycle after the drop, index " << i);
+        REQUIRE(cycle(/*collide=*/true) == (i > 0));
         REQUIRE(stats.loads_dropped_x0 == 1);
         REQUIRE(scoreboard.current_outstanding_lsu(0) == 1);
     }

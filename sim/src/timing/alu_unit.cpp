@@ -15,6 +15,13 @@ void ALUUnit::accept(const DispatchInput& input, uint64_t cycle) {
 }
 
 void ALUUnit::evaluate() {
+    // Sample the arbiter's REGISTERED writeback stall ONCE, at the top of the
+    // cycle (spec sec 4.7). Everything below -- the JOIN drain advance here and
+    // the self-gate in commit() -- reads this sample, so neither phase depends
+    // on the arbiter's position in either sweep.
+    frozen_this_cycle_.drive((wb_arbiter_ != nullptr) &&
+                             wb_arbiter_->current_writeback_stalled());
+
     // REGISTERED opcoll->unit edge via the pull model. The ALU reads opcoll's
     // committed output at the top of evaluate() and self-selects by
     // decoded.target_unit; if it matches, it latches the payload via its own
@@ -34,12 +41,20 @@ void ALUUnit::evaluate() {
     // EX3 (if any) overwrites it below.
     result_buffer_.set_next(WritebackEntry{});
 
+    // The skid rank captures what the overwrite above would otherwise discard
+    // (spec sec 4.7). Staged UNCONDITIONALLY -- copying an INVALID result rank
+    // matters as much as copying a valid one, because that is what prevents a
+    // consumed entry from being re-presented as a stale skid on a later frozen
+    // cycle. The freeze-gated commit() holds it in lockstep with the result
+    // rank, so it advances exactly on unfrozen edges.
+    skid_buffer_.set_next(result_buffer_.current());
+
     // ---- pipe advance ------------------------------------------------------
     // EX0 stages from the accept wire (a no-accept tick stages it empty);
-    // each deeper rank stages from the one ahead of it. On a writeback-stall
-    // cycle the gated commit() drops these stagings and the committed slots
-    // hold, so the re-run evaluate() re-stages identically — the whole pipe
-    // freezes in lockstep, matching the RTL's !wb_stall rank gates.
+    // each deeper rank stages from the one ahead of it. On a frozen cycle the
+    // gated commit() drops these stagings and the committed slots hold, so the
+    // re-run evaluate() re-stages identically — the whole pipe freezes in
+    // lockstep, matching the RTL's !wb_stall_q rank gates.
     ex0_valid_.set_next(accepted_this_tick_.value());
     ex1_valid_.set_next(ex0_valid_.current());
     ex1_input_.set_next(ex0_input_.current());
@@ -61,25 +76,23 @@ void ALUUnit::evaluate() {
     // (so reset would be redundant).
     processed_this_cycle_.drive(ex2_valid_.current());
 
-    // The combinational-backward writeback stall (arbiter runs first in the
-    // sweep). It gates BOTH the ALU's own commit() and, here, the JOIN
-    // multi-merge drain's advance so the drain freezes in lockstep with the
-    // rest of the pipeline on a stalled cycle.
-    const bool writeback_stall =
-        (wb_arbiter_ != nullptr) && wb_arbiter_->next_writeback_stall();
+    // This cycle's freeze, sampled at the top. It gates BOTH the ALU's own
+    // commit() and, here, the JOIN multi-merge drain's advance so the drain
+    // freezes in lockstep with the rest of the pipeline.
+    const bool frozen = frozen_this_cycle_.value();
 
     // ---- JOIN multi-merge iterative drain: advance the countdown ----------
     // (spec sec 2.6/4.2.) A JOIN_MERGE that drained N>=2 stack entries armed
     // this countdown on its first resolve cycle (below); here we pop one
     // modelled entry per cycle. These Regs are not seeded via seed_all(), so we
-    // carry current_ -> next_ explicitly. On a writeback-stall cycle the drain
-    // HOLDS (no decrement, no shadow-clear) -- matching the gated commit() that
-    // freezes the ALU -- so the total drain length and the once-only shadow
-    // clear are both preserved across the freeze. join_merges was already
-    // counted (once) on the first resolve, so it is never re-counted here.
+    // carry current_ -> next_ explicitly. On a frozen cycle the drain HOLDS (no
+    // decrement, no shadow-clear) -- matching the gated commit() that freezes
+    // the ALU -- so the total drain length and the once-only shadow clear are
+    // both preserved across the freeze. join_merges was already counted (once)
+    // on the first resolve, so it is never re-counted here.
     uint32_t drain_remaining = join_drain_remaining_.current();
     const uint32_t drain_warp = join_drain_warp_.current();
-    if (drain_remaining > 0 && !writeback_stall) {
+    if (drain_remaining > 0 && !frozen) {
         --drain_remaining;
         if (drain_remaining == 0 && branch_tracker_ != nullptr) {
             // Final pop: the merge has fully reconverged -- clear the branch
@@ -129,24 +142,26 @@ void ALUUnit::evaluate() {
         // alu_stats.busy_cycles / .instructions are incremented in commit()
         // (gated on processed_this_cycle_), not here.
 
-        // Branch resolution is combinational — it re-runs each stalled cycle
-        // — but every observable effect must fire EXACTLY ONCE. The dedup
-        // guard identifies "this evaluate is a repeat of last cycle's evaluate
-        // because the stall held opcoll's hand-off."
+        // Branch resolution is combinational — it re-runs each frozen cycle —
+        // but every observable effect must fire EXACTLY ONCE. The dedup guard
+        // identifies "this evaluate is a repeat of last cycle's evaluate
+        // because the freeze held opcoll's hand-off."
         //
-        // Guard via the arbiter's REGISTERED
-        // `current_was_stalled_last_cycle()` instead of an ungated
-        // producer-side bit. A stalled cycle gates BOTH the scheduler's
-        // commit AND opcoll's commit — so if last cycle was stalled,
-        // opcoll's current_output_ is unchanged and the ALU is re-evaluating
-        // the same op. The signal exactly tracks "repeat evaluation" with no
-        // false positives: a new op cannot reach the resolve stage until at
-        // least one non-stalled cycle has fired. In unit-test fixtures that
-        // elide the arbiter back-pointer, the guard degrades to "fire always"
-        // — matching the legacy behavior when those tests were authored.
+        // Guard via the arbiter's REGISTERED `current_was_frozen_last_cycle()`
+        // — the rank BEHIND the freeze this unit itself consumes — instead of
+        // an ungated producer-side bit. A frozen cycle gates BOTH the
+        // scheduler's commit AND opcoll's commit, so if the previous edge was
+        // frozen, opcoll's current_output_ is unchanged and the ALU is
+        // re-evaluating the same op. The signal exactly tracks "repeat
+        // evaluation" with no false positives: a new op cannot reach the
+        // resolve stage until at least one unfrozen cycle has fired. Keying on
+        // this rank (rather than on the freeze itself) is what makes the
+        // side-effects fire on the FIRST cycle the op is presented instead of
+        // the last cycle of a hold. In unit-test fixtures that elide the
+        // arbiter back-pointer, the guard degrades to "fire always".
         const bool repeat_evaluation =
             (wb_arbiter_ != nullptr) &&
-            wb_arbiter_->current_was_stalled_last_cycle();
+            wb_arbiter_->current_was_frozen_last_cycle();
 
         const DivergenceOutcome div = in.trace.div_outcome;
 
@@ -219,8 +234,8 @@ void ALUUnit::evaluate() {
                 branch_tracker_->note_resolved_correctly(in.warp_id);
             }
             // No producer-side `branch_resolved_.set_next(true)` needed —
-            // the arbiter's was_stalled_last_cycle Reg is the dedup signal
-            // source, and it captures stall history regardless of what the
+            // the arbiter's was_frozen_last_cycle Reg is the dedup signal
+            // source, and it captures freeze history regardless of what the
             // ALU does.
         } else if (!repeat_evaluation &&
                    (div == DivergenceOutcome::JOIN_SWITCH ||
@@ -253,14 +268,15 @@ void ALUUnit::evaluate() {
             // note_resolved_correctly() call stays gated on branch_tracker_,
             // matching the pre-existing behavior for that call.
             //
-            // Writeback-stall dedup: this whole block is gated on
-            // !repeat_evaluation, so join_merges++ and the arm fire exactly once
-            // even when a stall freezes opcoll and re-presents the same JOIN
-            // next cycle. The arm commits UNCONDITIONALLY (see commit()), so a
-            // stall coinciding with the first resolve cycle does not drop it;
-            // and the drain advance above is gated on !writeback_stall, so the
-            // deferred shadow-clear also fires exactly once. This mirrors how a
-            // single-cycle branch/merge's side effects already survive a stall.
+            // Freeze dedup: this whole block is gated on !repeat_evaluation, so
+            // join_merges++ and the arm fire exactly once even when a freeze
+            // holds opcoll and re-presents the same JOIN next cycle. The arm
+            // commits UNCONDITIONALLY (see commit()), so a freeze coinciding
+            // with the first resolve cycle does not drop it; and the drain
+            // advance above is gated on the same freeze sample, so the deferred
+            // shadow-clear also fires exactly once. This mirrors how a
+            // single-cycle branch/merge's side effects already survive a
+            // freeze.
             if (div == DivergenceOutcome::JOIN_SWITCH) {
                 RedirectRequest req;
                 req.valid = true;
@@ -302,31 +318,31 @@ void ALUUnit::evaluate() {
 
 void ALUUnit::commit() {
     // JOIN multi-merge drain Regs commit UNCONDITIONALLY -- ahead of the
-    // writeback-stall self-gate below and NOT via commit_all(). The drain's
-    // advance is gated on !writeback_stall inside evaluate() (so it freezes on
-    // a stall), but the Reg itself must latch every cycle so the first-cycle
-    // arm survives a writeback stall that lands on the JOIN's resolve cycle;
-    // routing it through the gated commit_all() would drop the staged arm and
-    // hang the warp. On a held (stalled) cycle evaluate() re-stages current_ ->
-    // next_ unchanged, so this unconditional flip is idempotent.
+    // freeze self-gate below and NOT via commit_all(). The drain's advance is
+    // gated on the freeze sample inside evaluate() (so it holds on a frozen
+    // cycle), but the Reg itself must latch every cycle so the first-cycle arm
+    // survives a freeze that lands on the JOIN's resolve cycle; routing it
+    // through the gated commit_all() would drop the staged arm and hang the
+    // warp. On a held (frozen) cycle evaluate() re-stages current_ -> next_
+    // unchanged, so this unconditional flip is idempotent.
     join_drain_remaining_.commit();
     join_drain_warp_.commit();
 
-    // Writeback-stall self-gate. The arbiter (sequenced first in the evaluate
-    // sweep) asserts next_writeback_stall() when a load preempted a
-    // fixed-latency writeback. On a stalled cycle this stage holds: no
-    // commit_all() flip, no Stats increment — so the cycle re-evaluates
-    // identically next tick. evaluate() ran unconditionally and is
-    // re-runnable. The once-per-branch dedup of side-effects in evaluate()
-    // reads the arbiter's REGISTERED was_stalled_last_cycle, so a stalled
-    // cycle correctly identifies the next cycle's evaluate as a repeat.
-    // flush() (panic) is NOT gated by the stall and is handled separately
-    // by the panic cascade.
-    if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
+    // Freeze self-gate, reading the sample evaluate() took at the top of this
+    // same tick -- never the arbiter directly, so this stage's commit is
+    // order-independent of the arbiter's. On a frozen cycle this stage holds:
+    // no commit_all() flip (result rank AND skid rank both hold), no Stats
+    // increment — so the cycle re-evaluates identically next tick. evaluate()
+    // ran unconditionally and is re-runnable. The once-per-branch dedup of
+    // side-effects in evaluate() reads the arbiter's REGISTERED
+    // was_frozen_last_cycle rank, so a frozen cycle correctly identifies the
+    // next cycle's evaluate as a repeat. flush() (panic) is NOT gated by the
+    // freeze and is handled separately by the panic cascade.
+    if (frozen_this_cycle_.value()) {
         return;
     }
 
-    // Counting Stats at commit() (which a stalled cycle skips) means a
+    // Counting Stats at commit() (which a frozen cycle skips) means a
     // re-evaluated cycle is not double-counted.
     if (processed_this_cycle_.value()) {
         stats_.alu_stats.busy_cycles++;
@@ -346,6 +362,7 @@ void ALUUnit::reset() {
     redirect_override_.reset();
     accepted_this_tick_.reset();
     processed_this_cycle_.reset();
+    frozen_this_cycle_.reset();
     // Not enrolled in register_state, so reset explicitly (matches the
     // unconditional commit in commit()).
     join_drain_remaining_.reset();
@@ -367,18 +384,32 @@ bool ALUUnit::branch_mispredicted(const DispatchInput& input) {
     return predicted_next_pc != actual_next_pc;
 }
 
+const WritebackEntry& ALUUnit::selected_face() const {
+    // Spec sec 4.7: the skid rank is presented while the arbiter's REGISTERED
+    // writeback stall is high, the result rank while it is low. A stale skid
+    // copy is never presented — consuming the result rank at cycle w implies
+    // no LDST source took the port at w, so the equation is false at w and the
+    // freeze is low at w+1.
+    return (wb_arbiter_ != nullptr &&
+            wb_arbiter_->current_writeback_stalled())
+               ? skid_buffer_.current()
+               : result_buffer_.current();
+}
+
 bool ALUUnit::current_has_result() const {
     // REGISTERED unit->arbiter edge. The arbiter reads this one cycle after
-    // the unit produced the result — committed state.
-    return result_buffer_.current().valid;
+    // the unit produced the result — committed state, resolved to the selected
+    // face.
+    return selected_face().valid;
 }
 
 WritebackEntry ALUUnit::consume_result() {
-    // Pure read. Returns the committed entry and mutates nothing. A consumed
-    // result clears naturally — the non-stalled commit() lets evaluate()
-    // overwrite the staged slot fresh; a preempted result is held by the
-    // stalled (gated) commit().
-    return result_buffer_.current();
+    // Pure read. Returns the committed entry on the selected face and mutates
+    // nothing. A consumed result clears naturally — the unfrozen commit() lets
+    // evaluate() overwrite the staged result rank fresh; a preempted result
+    // moves to the skid rank on that same edge and is presented from there
+    // while the freeze is high.
+    return selected_face();
 }
 
 } // namespace gpu_sim

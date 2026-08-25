@@ -1,15 +1,16 @@
 // Smoke TB for opcol, the single-slot operand-collect stage (spec §4.4):
 // the uniform 1-cycle gather's sideband rank and GPRF read drive, and the
-// §4.7 writeback-stall freeze. The reference is a two-register mirror
-// hand-derived from the spec's schedule — issue face at N+1 drives the read
-// ports combinationally and lands in the dispatch rank at N+2 — never the
-// DUT and never the simulator.
+// §4.7 writeback-stall freeze. `wb_stall_q` is REGISTERED backward from the
+// arbiter: high means THIS cycle's edge is frozen. The reference is a
+// two-register mirror hand-derived from the spec's schedule — issue face at
+// N+1 drives the read ports combinationally and lands in the dispatch rank at
+// N+2 — never the DUT and never the simulator.
 //
 // Hazards guarded as counterfactuals: a stage that kept its read enables up
-// through a stall cycle would let the banks accept a new address and drop
+// through a frozen cycle would let the banks accept a new address and drop
 // the held presentation's operands; a stage that gated its valid but not its
 // bundle capture would overwrite a held sideband with the frozen issue
-// face's next op after the stall cleared.
+// face's next op after the freeze cleared.
 #include "catch.hpp"
 
 #include "Vopcol.h"
@@ -36,7 +37,7 @@ void tick(Vopcol& dut) {
 void reset(Vopcol& dut) {
     dut.rst_n = 0;
     dut.is_valid_q = 0;
-    dut.wb_stall = 0;
+    dut.wb_stall_q = 0;
     tick(dut);
     tick(dut);
     dut.rst_n = 1;
@@ -178,12 +179,12 @@ TEST_CASE("opcol: the writeback stall freezes the rank and the read drive") {
     drive_issue(dut, op1);
     tick(dut);
 
-    // Present op2 under a 3-cycle stall: the producer (this TB, standing in
+    // Present op2 under a 3-cycle freeze: the producer (this TB, standing in
     // for the scheduler) holds the face frozen, the stage holds op1 and
     // reads nothing.
     Bundle op2 = random_bundle(rng);
     drive_issue(dut, op2);
-    dut.wb_stall = 1;
+    dut.wb_stall_q = 1;
     for (int i = 0; i < 3; i++) {
         dut.eval();
         CHECK(dut.gr_en_a == 0);
@@ -193,9 +194,9 @@ TEST_CASE("opcol: the writeback stall freezes the rank and the read drive") {
         tick(dut);
     }
 
-    // Stall clears: the held presentation re-reads and dispatches on the
+    // The freeze clears: the held presentation re-reads and dispatches on the
     // normal schedule.
-    dut.wb_stall = 0;
+    dut.wb_stall_q = 0;
     dut.eval();
     CHECK(dut.gr_en_a == 1);
     CHECK(dut.gr_reg_a == op2.rs1);
@@ -237,16 +238,16 @@ TEST_CASE("opcol: a dispatched SYSTEM op retires its warp beside the face") {
     CHECK(dut.deact_valid_q == 1);
     CHECK(dut.deact_warp_q == e.warp);
 
-    // A stall holds the rank, so the pulse holds with it — its consumer is
+    // The freeze holds the rank, so the pulse holds with it — its consumer is
     // frozen by the same wire and consumes it exactly once.
-    dut.wb_stall = 1;
+    dut.wb_stall_q = 1;
     for (int i = 0; i < 2; i++) {
         dut.eval();
         CHECK(dut.deact_valid_q == 1);
         CHECK(dut.deact_warp_q == e.warp);
         tick(dut);
     }
-    dut.wb_stall = 0;
+    dut.wb_stall_q = 0;
     tick(dut);
     dut.is_valid_q = 0;
     dut.eval();
@@ -268,8 +269,8 @@ TEST_CASE("opcol: randomized issue/stall stream matches the mirror") {
     Bundle face_bundle;
 
     for (int cycle = 0; cycle < 2000; cycle++) {
-        // The producer only moves the face on a non-stalled cycle (the
-        // scheduler's own freeze rule); the stall is random.
+        // The producer only moves the face on a non-frozen cycle (the
+        // scheduler's own freeze rule); the freeze is random.
         const bool stall = rng.below(4) == 0;
         if (!stall) {
             face_valid = rng.below(3) != 0;
@@ -280,7 +281,7 @@ TEST_CASE("opcol: randomized issue/stall stream matches the mirror") {
         } else {
             dut.is_valid_q = 0;
         }
-        dut.wb_stall = stall ? 1 : 0;
+        dut.wb_stall_q = stall ? 1 : 0;
         dut.eval();
 
         // Combinational read drive this cycle.

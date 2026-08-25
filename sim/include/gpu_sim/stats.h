@@ -565,6 +565,13 @@ struct Stats {
     // writeback-stall source — a divide finishing alongside a fixed retire
     // does not preempt; it waits in its completion slot instead.
     uint64_t fixed_writeback_preempted_cycles = 0;
+    // Cycles the freeze domain actually held, i.e. cycles on which the
+    // arbiter's REGISTERED writeback stall was high. One frozen cycle per
+    // preempt event, one cycle later (spec sec 4.7), so on a completed run
+    // this equals fixed_writeback_preempted_cycles by construction; the two
+    // are counted separately because they name different cycles, and the
+    // issue-boundary trace's WB_STALL record marks this one.
+    uint64_t writeback_frozen_cycles = 0;
     // SHLD reserved-writeback path (sec 4.3/4.7). reserved: fast-path shared
     // loads that claimed a writeback-bitmap slot at issue. hits: reserved
     // loads whose completion landed at (or was held to) exactly the reserved

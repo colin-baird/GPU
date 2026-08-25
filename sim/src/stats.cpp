@@ -359,6 +359,7 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
 
     out << "--- Writeback ---\n";
     out << "Fixed WB preempted cycles: " << fixed_writeback_preempted_cycles << "\n";
+    out << "WB frozen cycles:          " << writeback_frozen_cycles << "\n";
     out << "SHLD reserved WB: " << smem_wb_reserved << " (hits "
         << smem_wb_reserved_hits << ", late " << smem_wb_reserved_late
         << ", hold cycles " << smem_wb_reserved_hold_cycles
@@ -622,6 +623,8 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     // Writeback
     out << "  \"fixed_writeback_preempted_cycles\": "
         << fixed_writeback_preempted_cycles << ",\n";
+    out << "  \"writeback_frozen_cycles\": " << writeback_frozen_cycles
+        << ",\n";
     out << "  \"smem_wb_reserved\": " << smem_wb_reserved << ",\n";
     out << "  \"smem_wb_reserved_hits\": " << smem_wb_reserved_hits << ",\n";
     out << "  \"smem_wb_reserved_late\": " << smem_wb_reserved_late << ",\n";

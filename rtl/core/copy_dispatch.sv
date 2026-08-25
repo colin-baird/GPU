@@ -30,7 +30,8 @@
 // The marker rides the ISSUE face, one rank ahead of the dispatch face, and
 // needs the same operand-collect delay the bundle takes — the `tmrow_q`
 // mould, and that delay is the composition's. This shim IS that composition
-// point, so it owns the delay: one `pipe_delay` stage enabled on `!wb_stall`.
+// point, so it owns the delay: one `pipe_delay` stage enabled on
+// `!wb_stall_q`.
 // DEPTH IS ONE, structurally: `cps_valid_q` and `is_bundle_q` are registered
 // on the SAME edge inside `warp_scheduler`, and `opcol` is a single flop rank
 // between `is_bundle_q` and `dp_bundle_q`.
@@ -90,31 +91,33 @@
 // -----------------------------------------------------------------------
 // THE WRITEBACK-STALL DEDUP (§4.7)
 //
-// The dispatch face FREEZES under `wb_stall` (`opcol` gates both its sideband
-// rank and the GPRF read enables on `!wb_stall`), so one presentation can
-// stand for several consecutive cycles. BOTH of this shim's effects are
-// once-per-presentation: `acc_valid_q` is a one-cycle FIFO push, and a shape
-// write repeated on a re-presented cycle would rewrite the same entry with the
-// same value but would also mask a genuine back-to-back write from the cycle
-// behind it.
+// The dispatch face FREEZES under `wb_stall_q` (`opcol` gates both its
+// sideband rank and the GPRF read enables on `!wb_stall_q`), so one
+// presentation can stand for several consecutive cycles. BOTH of this shim's
+// effects are once-per-presentation: `acc_valid_q` is a one-cycle FIFO push,
+// and a shape write repeated on a re-presented cycle would rewrite the same
+// entry with the same value but would also mask a genuine back-to-back write
+// from the cycle behind it.
 //
-// The gate for both is `!wb_stall`, and it fires on the LAST cycle of the
-// hold: the face advances at an edge iff `!wb_stall`, so a presentation
-// spanning T..T+k has `wb_stall` low on exactly one of those cycles, T+k. That
-// is also the cycle the SIM consumes on — every unit's `commit()`
-// early-returns while `next_writeback_stall()`, discarding the staged push and
-// re-running it identically next tick — and the cycle every composed unit
-// consumes on (`alu_unit` / `multiply_unit`'s capture ranks are
-// `!wb_stall && take`). The sideband delay carries the same enable, so the
-// marker freezes with the presentation it marks rather than sliding off it.
+// The gate for both is `!wb_stall_q`, and it fires on the LAST cycle of the
+// hold: the face advances at an edge iff `!wb_stall_q`, so a presentation
+// spanning T..T+k has `wb_stall_q` low on exactly one of those cycles, T+k.
+// The derivation is indifferent to the stall being REGISTERED: the face's
+// producer (`opcol`) and this consumer key on the same net. T+k is also the
+// cycle the SIM consumes on — every unit's `commit()` early-returns while
+// `current_writeback_stalled()`, discarding the staged push and re-running it
+// identically next tick — and the cycle every composed unit consumes on
+// (`alu_unit` / `multiply_unit`'s capture ranks are `!wb_stall_q && take`).
+// The sideband delay carries the same enable, so the marker freezes with the
+// presentation it marks rather than sliding off it.
 //
-// `was_stalled_q`, the arbiter's REGISTERED stall history, is the
-// complementary form: it selects the FIRST cycle of a hold and exists for
-// once-per-op side effects re-evaluated out of a FROZEN INTERNAL RANK (the
-// ALU's EX3 redirect and divergence push), where `!wb_stall` is unavailable
-// because that rank must still hold. This shim has no such rank, so
-// `!wb_stall` is both correct and the sim-faithful cycle and no
-// `was_stalled_q` pin exists here.
+// `was_frozen_q`, the arbiter's second stall rank ("the previous edge was
+// frozen"), is the complementary form: it selects the FIRST cycle of a hold
+// and exists for once-per-op side effects re-evaluated out of a FROZEN
+// INTERNAL RANK (the ALU's EX3 redirect and divergence push), where
+// `!wb_stall_q` is unavailable because that rank must still hold. This shim
+// has no such rank, so `!wb_stall_q` is both correct and the sim-faithful
+// cycle and no `was_frozen_q` pin exists here.
 module copy_dispatch #(
     // Resident warps (spec §3) — the shape file's depth.
     parameter int unsigned NUM_WARPS = dispatch_pkg::NUM_WARPS
@@ -155,10 +158,11 @@ module copy_dispatch #(
     output logic [11:0]                        acc_r_q,     // rows
     output logic [3:0]                         acc_mode_q,  // 0 LINEAR, 1 TILE
 
-    // ---- backward control in (COMBINATIONAL, §4.7) ------------------------
-    // Producer `wb_arbiter`, asserted = blocking. The once-per-presentation
-    // gate for both jobs, and the marker delay's enable (header).
-    input  logic                               wb_stall
+    // ---- backward control in (REGISTERED backward, §4.7) ------------------
+    // Producer `wb_arbiter`'s registered stall, asserted = blocking ("this
+    // cycle is frozen"). The once-per-presentation gate for both jobs, and the
+    // marker delay's enable (header).
+    input  logic                               wb_stall_q
 );
 
     // Geometry aliases (no import — the frontend-intersection subset).
@@ -199,7 +203,7 @@ module copy_dispatch #(
         .DEPTH (1)
     ) u_cps_delay (
         .clk (clk),
-        .en  (!wb_stall),
+        .en  (!wb_stall_q),
         .d   (cps_valid_q),
         .q   (cps_dly)
     );
@@ -217,7 +221,7 @@ module copy_dispatch #(
     // implied; it is conjoined anyway so the file cannot be written off a
     // sideband that outlived its presentation.
     logic cps_take;
-    assign cps_take = cps_dly && dp_valid_q && !wb_stall;
+    assign cps_take = cps_dly && dp_valid_q && !wb_stall_q;
 
     logic [WORD_W-1:0] shp_s_q    [NUM_WARPS];
     logic [WORD_W-1:0] shp_pack_q [NUM_WARPS];
@@ -240,7 +244,7 @@ module copy_dispatch #(
     logic sel;
     logic take;
     assign sel  = dp_valid_q && (dp_bundle_q.unit == dispatch_pkg::UNIT_COPY);
-    assign take = sel && !wb_stall;
+    assign take = sel && !wb_stall_q;
 
     logic [WORD_W-1:0] snap_s;
     logic [WORD_W-1:0] snap_pack;

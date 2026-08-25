@@ -216,10 +216,10 @@ public:
     // Wire the boundary-capture trace writer (tensor_boundary_trace.h). PURE
     // SIMULATOR INSTRUMENTATION -- no Reg/Wire, no modelled edge, no timing
     // effect. evaluate() STAGES records into the writer and commit() flushes
-    // them, but only past the writeback-stall gate: a frozen cycle drops its
+    // them, but only past the freeze gate: a frozen cycle drops its
     // staged records (its identical re-evaluation re-stages them) and records
     // the frozen REAL cycle instead, which is what makes the capture
-    // stall-idempotent. nullptr-tolerant -- with no writer wired every hook
+    // freeze-idempotent. nullptr-tolerant -- with no writer wired every hook
     // is a null check.
     void set_boundary_trace(TensorBoundaryTraceWriter* trace) {
         boundary_trace_ = trace;
@@ -447,7 +447,7 @@ private:
     // The orchestrator FIFO: every queued TMEM-writing op from every warp,
     // in arrival order. Entirely owned by this unit (unlike the cross-stage
     // addr_gen_fifo_/shared_mem_fifo_ pair) -- enrolled via register_state()
-    // so it freezes with the rest of the unit on a writeback stall.
+    // so it freezes with the rest of the unit on a frozen cycle.
     RegFifo<TensorOp> fifo_;
     // Parallel FIFO of computed schedules for the (in-order) prefix of fifo_
     // that has already started. Pops in lockstep with fifo_ (same
@@ -461,8 +461,8 @@ private:
     // Monotonic committed push count (scheduler in-flight accounting reads
     // it via current_fifo_pushes()).
     Reg<uint64_t> fifo_pushes_total_;
-    // Logical clock: incremented once per non-frozen evaluate(); commit()
-    // holds on a writeback stall (mirrors DivideUnit::logical_cycle_), so
+    // Logical clock: incremented once per unfrozen evaluate(); commit()
+    // holds on a frozen cycle (mirrors DivideUnit::logical_cycle_), so
     // absolute schedule times stay aligned with the frozen bitmap.
     Reg<uint64_t> logical_cycle_;
     // SMEM-streamer read-port ownership grant (spec sec 5.7; covers the
@@ -471,8 +471,8 @@ private:
     // cross-stage grant.
     Reg<bool> smem_owned_;
     // "This cycle's completion has already delivered its outstanding-tensor
-    // decrement." The decrement is OUTSIDE the writeback-stall freeze (spec sec
-    // 4.6.1, 8): it fires on the cycle the completion occurs, stall or not.
+    // decrement." The decrement is OUTSIDE the freeze (spec sec
+    // 4.6.1, 8): it fires on the cycle the completion occurs, frozen or not.
     // evaluate() is ungated, so it re-derives the same completion on every
     // frozen re-evaluation of the same logical cycle; this latch is the one
     // piece of unit state that must escape the freeze, so that "regardless of
@@ -483,6 +483,11 @@ private:
     Reg<bool> completion_counted_;
 
     // Per-cycle scratch flags / requests, consumed and reset at commit().
+    // This cycle's sample of the arbiter's REGISTERED writeback stall, taken
+    // ONCE at the top of evaluate() (spec sec 4.7); commit() self-gates on it
+    // rather than reading the arbiter, so this stage's commit is
+    // order-independent.
+    Wire<bool> frozen_this_cycle_;
     Wire<bool> accepted_this_cycle_;
     Wire<bool> tile_active_this_cycle_;
     Wire<CompletionRequest> next_completion_;

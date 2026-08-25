@@ -790,26 +790,33 @@ TEST_CASE("WarpScheduler: a retired warp does not deadlock the barrier",
 //
 // The arrival, park, and release logic all live after the scheduler's
 // writeback-stall early-return and ride the same gated commit(), so on a
-// stalled cycle the barrier state neither mutates nor latches -- it freezes in
+// frozen cycle the barrier state neither mutates nor latches -- it freezes in
 // lockstep with the rest of the issue stage and re-evaluates identically once
-// the stall clears.
+// the freeze clears.
 //
-// These tests drive the *real* combinational stall wire the scheduler reads
-// (WritebackArbiter::next_writeback_stall()), not a synthetic flag: a
+// These tests drive the *real* registered stall the scheduler samples
+// (WritebackArbiter::current_writeback_stalled()), not a synthetic flag: a
 // QueuedWritebackSource load presenting a result while a fixed-latency source
 // is also ready is exactly the load-preempts-a-due-fixed-writeback condition
-// that is the sole stall source (spec §4.7). The arbiter is stepped in the
-// sweep-position-#1 slot (evaluate before the scheduler reads the wire, commit
-// after) so the wire holds its driven value across the scheduler's
-// evaluate()/commit(). These tests would still fail if the timing gate were
-// removed -- the barrier arrival/release counters are scheduler-owned Stats,
-// not values the functional oracle pre-populates, so nothing carries them.
+// that is the sole stall source (spec §4.7). The stall is REGISTERED, so the
+// arbitration event and the frozen cycle are one cycle apart: the collision at
+// cycle N freezes the domain at cycle N+1. The harness therefore takes the
+// EVENT cycle as its argument and asserts the freeze on the following cycle,
+// which is where every scheduler-side expectation below sits.
+//
+// These tests would still fail if the timing gate were removed -- the barrier
+// arrival/release counters are scheduler-owned Stats, not values the functional
+// oracle pre-populates, so nothing carries them; and each frozen cycle is
+// followed by a running cycle on which the same evaluation fires, so a
+// zero-cycle freeze would move both observations one cycle earlier and trip the
+// frozen-cycle block.
 // ---------------------------------------------------------------------------
 namespace {
 // Wires a real WritebackArbiter into the scheduler and exposes a single-cycle
-// stepper that either forces the writeback stall (a QueuedWritebackSource load
-// preempting a ready fixed source) or runs a clean cycle. Mirrors the per-tick
-// ordering of SchedulerFixture::step(), with the arbiter sequenced first.
+// stepper. Its argument raises the arbitration EVENT on this cycle (a
+// QueuedWritebackSource load preempting a ready fixed source); the freeze that
+// event registers lands on the NEXT cycle. Mirrors the per-tick ordering of
+// SchedulerFixture::step(), with the arbiter sequenced first.
 struct BarrierStallHarness {
     SchedulerFixture& f;
     Stats arb_stats;
@@ -817,17 +824,22 @@ struct BarrierStallHarness {
     WritebackArbiter arbiter{arb_scoreboard, arb_stats};
     QueuedWritebackSource ldst_src{ExecUnit::LDST};
     QueuedWritebackSource fixed_src{ExecUnit::ALU};
+    // The freeze the NEXT run_cycle() must observe: the registered stall
+    // reports the previous cycle's equation.
+    bool freeze_pending = false;
 
     explicit BarrierStallHarness(SchedulerFixture& fixture) : f(fixture) {
         // First-registered LDST source wins the port; the fixed source is the
-        // displaced due writeback -> the arbiter asserts the stall.
+        // displaced due writeback -> the arbiter raises the stall equation.
         arbiter.add_source(&ldst_src);
         arbiter.add_source(&fixed_src);
         f.scheduler->set_writeback_arbiter(&arbiter);
     }
 
-    void run_cycle(bool stall) {
-        if (stall) {
+    // `collide` raises the arbitration event on THIS cycle. Returns after a
+    // full tick; the freeze it produces is asserted on the next call.
+    void run_cycle(bool collide) {
+        if (collide) {
             // dest_reg 0 => the arbiter's consume_result() clears no scoreboard
             // entry, keeping the harness's arbiter side-effect-free.
             WritebackEntry load;
@@ -839,16 +851,25 @@ struct BarrierStallHarness {
             fixed.dest_reg = 0;
             fixed_src.enqueue(fixed);
         }
+        const uint64_t preempts_before = arb_stats.fixed_writeback_preempted_cycles;
+        const uint64_t frozen_before = arb_stats.writeback_frozen_cycles;
         arbiter.evaluate();
-        // Bind the precondition: the scenario really did (or did not) assert
-        // the stall wire the scheduler is about to read.
-        REQUIRE(arbiter.next_writeback_stall() == stall);
+        // Bind both halves of the split: the EVENT counter moves on the
+        // collision cycle, the FROZEN counter on the cycle after it, and the
+        // registered stall the scheduler is about to sample carries the
+        // previous cycle's equation -- not this cycle's.
+        REQUIRE(arb_stats.fixed_writeback_preempted_cycles
+                == preempts_before + (collide ? 1u : 0u));
+        REQUIRE(arb_stats.writeback_frozen_cycles
+                == frozen_before + (freeze_pending ? 1u : 0u));
+        REQUIRE(arbiter.current_writeback_stalled() == freeze_pending);
         f.scoreboard.seed_next();
         f.scheduler->evaluate();
         f.scheduler->commit();
         arbiter.commit();
         f.commit_buffers();
         f.scoreboard.commit();
+        freeze_pending = collide;
     }
 };
 } // namespace
@@ -856,16 +877,22 @@ struct BarrierStallHarness {
 TEST_CASE("WarpScheduler: BARRIER arrival freezes on a writeback-stalled cycle",
           "[scheduler][barrier]") {
     // (a) Arrival frozen. A warp whose head is a BARRIER must NOT latch its
-    // arrival on a stalled cycle: no arrived bit, no issue counted, buffer not
-    // popped. The very next non-stalled cycle re-evaluates identically and the
+    // arrival on a frozen cycle: no arrived bit, no issue counted, buffer not
+    // popped. The very next running cycle re-evaluates identically and the
     // arrival proceeds. If the writeback-stall early-return were removed, the
-    // arrival would fire on the stalled cycle and the first block would fail.
+    // arrival would fire on the frozen cycle and the first block would fail.
     SchedulerFixture f(1);
-    f.load_and_push(0, 0, encode_barrier());
     BarrierStallHarness h(f);
 
-    // Stalled cycle: the arrival must freeze.
+    // The arbitration event fires while the warp's buffer is still empty, so
+    // nothing issues on the event cycle and the freeze it registers lands on
+    // the cycle the BARRIER is first presented.
     h.run_cycle(true);
+    REQUIRE(f.stats.total_instructions_issued == 0);
+    f.load_and_push(0, 0, encode_barrier());
+
+    // Frozen cycle: the arrival must freeze.
+    h.run_cycle(false);
     REQUIRE(f.stats.barrier_arrivals == 0);
     REQUIRE(f.stats.total_instructions_issued == 0);
     REQUIRE(f.arrived_count() == 0);
@@ -875,7 +902,7 @@ TEST_CASE("WarpScheduler: BARRIER arrival freezes on a writeback-stalled cycle",
     REQUIRE(f.warps[0].instr_buffer.front().decoded.type
             == InstructionType::BARRIER);
 
-    // First non-stalled cycle: the arrival proceeds exactly as it would have.
+    // First running cycle: the arrival proceeds exactly as it would have.
     h.run_cycle(false);
     REQUIRE(f.stats.barrier_arrivals == 1);
     REQUIRE(f.stats.total_instructions_issued == 1);
@@ -887,31 +914,32 @@ TEST_CASE("WarpScheduler: BARRIER arrival freezes on a writeback-stalled cycle",
 TEST_CASE("WarpScheduler: BARRIER release freezes on a writeback-stalled cycle",
           "[scheduler][barrier]") {
     // (b) Release frozen. With the lone resident warp's arrived bit set, the
-    // release broadcast is due the following cycle. If that cycle is
-    // writeback-stalled, the release must NOT fire (arrived bit stays set,
-    // barrier_releases unchanged); it fires on the first non-stalled cycle
-    // instead. If the writeback-stall early-return were removed, the release
-    // would fire on the stalled cycle and the middle block would fail.
+    // release broadcast is due the following cycle. If that cycle is frozen,
+    // the release must NOT fire (arrived bit stays set, barrier_releases
+    // unchanged); it fires on the first running cycle instead. If the
+    // writeback-stall early-return were removed, the release would fire on the
+    // frozen cycle and the middle block would fail.
     SchedulerFixture f(1);
     f.load_and_push(0, 0, encode_barrier());
     BarrierStallHarness h(f);
 
-    // Cycle 1 (clean): the warp arrives; a lone resident warp releases the
-    // following cycle, not this one.
-    h.run_cycle(false);
+    // Cycle 1 (running, and the arbitration-event cycle): the warp arrives; a
+    // lone resident warp releases the following cycle -- which the collision
+    // has just made the frozen one.
+    h.run_cycle(true);
     REQUIRE(f.stats.barrier_arrivals == 1);
     REQUIRE(f.arrived_count() == 1);
     REQUIRE(f.stats.barrier_releases == 0);
 
-    // Cycle 2 (stalled): the release that would otherwise fire this cycle must
+    // Cycle 2 (frozen): the release that would otherwise fire this cycle must
     // be frozen -- committed arrived state is unchanged and no broadcast fires.
-    h.run_cycle(true);
+    h.run_cycle(false);
     REQUIRE(f.stats.barrier_releases == 0);
     REQUIRE(f.arrived_count() == 1);
     REQUIRE(f.scheduler->current_barrier_arrived()[0]);
     REQUIRE(f.stats.total_instructions_issued == 1);
 
-    // Cycle 3 (clean): the frozen release re-evaluates identically and fires.
+    // Cycle 3 (running): the frozen release re-evaluates identically and fires.
     h.run_cycle(false);
     REQUIRE(f.stats.barrier_releases == 1);
     REQUIRE(f.arrived_count() == 0);

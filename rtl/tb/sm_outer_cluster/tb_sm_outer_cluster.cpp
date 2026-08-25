@@ -56,15 +56,36 @@
 //   asserted never to happen, and the merged payload is asserted to be the
 //   claiming side's. This is the invariant the whole composition rests on.
 //
-//   AT MOST ONE DUE WRITEBACK (§4.7). `issue_cluster` could only assert this
-//   against two TB-driven fixed clients; here all three are REAL units against
-//   the real §4.3 binding bitmap, so the check finally covers what it names.
+//   AT MOST ONE DUE WRITEBACK ON THE SELECTED FACE (§4.7). `issue_cluster`
+//   could only assert this against two TB-driven fixed clients; here all three
+//   are REAL units against the real §4.3 binding bitmap, so the check finally
+//   covers what it names. The face the lattice sees is the SELECTED one — the
+//   skid rank `fxs_*` while the registered stall is high, the result rank
+//   `fx_*` while it is low — and a selected fixed face may sit beside a due
+//   divide only on a frozen cycle, the one coincidence the binding bitmap does
+//   not exclude.
 //
-//   AT MOST ONE WRITEBACK GRANT, and the gather always wins tier 1 (§4.7).
+//   AT MOST ONE WRITEBACK GRANT, and the gather always wins tier 1 (§4.7). A
+//   fixed grant names a client valid ON THE SELECTED FACE, so a drain that
+//   lands on a frozen cycle is a skid-rank drain and one that lands on an
+//   unfrozen cycle is a result-rank drain.
+//
+//   THE STALL IS REGISTERED (§4.7). `wb_stall_q` on cycle w is the §4.7 stall
+//   equation evaluated on cycle w-1 — `an LDST-typed source is taking the port
+//   AND a due reserved-slot writeback must hold`, over faces this boundary
+//   exports in full, so the TB recomputes the equation each cycle and holds the
+//   DUT to it one edge later. `was_frozen_q` is one rank further back. The
+//   fourteen replicas are one flop's worth of state: the bank is all-zero or
+//   all-ones, never mixed.
 //
 //   THE HEAD FACE AND ITS POP AGREE (§4.2/§4.3). At most one warp pops per
-//   cycle; a pop names a warp whose head is valid; nothing pops on a frozen
-//   cycle; and NO WARP POPS WHILE INACTIVE (§6.2/§6.5).
+//   cycle; a pop names a warp whose head is valid; nothing pops on a FROZEN
+//   cycle — a warp may still pop on the ARBITRATION cycle, which is a cycle
+//   earlier; and NO WARP POPS WHILE INACTIVE (§6.2/§6.5).
+//
+//   EVERY WRITEBACK COMMITS EXACTLY ONCE (§4.7/§8). The committed rank runs
+//   through a freeze, so a domain member that wrongly held (or wrongly did not)
+//   shows up as a destination register committed twice or not at all.
 //
 //   NO PANIC (§4.8.1). Neither the issue-stage fault face nor the divergence
 //   stack's fires in any scenario below — every program is a legal, correctly
@@ -102,6 +123,13 @@ constexpr int kFixedSfu = 2;
 // reads, so it can never collide with a program read at one GPRF address
 // (§7's input contract) and never enters an expected value.
 constexpr uint32_t kGatherDest = 24;
+
+// `sm_outer_cluster`'s STALL_REPL default — the width of the freeze replica
+// bank this node passes through whole, and the floor its own elaboration guard
+// enforces. Every replica is a copy of one flop, so the only legal images are
+// all-zero and all-ones.
+constexpr int kStallRepl = 14;
+constexpr uint32_t kStallBank = (1u << kStallRepl) - 1u;
 
 // ===========================================================================
 // RV32 encoders — built from §2.1's field layouts
@@ -230,6 +258,16 @@ struct Redirect {
     bool from_walk = false;
 };
 
+// One cycle of the arbiter's committed rank — the §8 scoreboard-clear pulse,
+// which is what "this writeback landed" means at this boundary.
+struct Commit {
+    uint64_t cycle = 0;
+    uint32_t warp = 0;
+    uint32_t dest = 0;
+    uint32_t mask = 0;
+    bool frozen = false;
+};
+
 class Sm {
 public:
     Vsm_outer_cluster d;
@@ -237,6 +275,7 @@ public:
     std::vector<uint32_t> imem;
     std::vector<Disp> disp;
     std::vector<Redirect> redirects;
+    std::vector<Commit> commits;
     // Every distinct value warp w's §2.6 active mask took, in order.
     std::vector<uint32_t> mask_trace[kNumWarps];
     uint32_t pops[kNumWarps] = {};
@@ -245,10 +284,22 @@ public:
     uint32_t prev_hd1 = 0;
     uint32_t prev_pop = 0;
 
+    // The §4.7 stall history the registration check is written against: the
+    // equation this TB recomputed on the previous cycle, and the previous
+    // image of the freeze bit itself (the rank `was_frozen_q` must carry).
+    bool have_prev = false;
+    bool prev_equation = false;
+    bool prev_frozen = false;
+
     uint64_t cycle = 0;
-    uint64_t stall_cycles = 0;
+    uint64_t stall_cycles = 0;     // cycles the domain was FROZEN
+    uint64_t arb_cycles = 0;       // cycles the stall EQUATION held
+    uint64_t issues_on_arb = 0;    // issues that landed on an arbitration cycle
+    uint64_t skid_drains = 0;      // fixed grants taken off the skid rank
+    uint64_t result_drains = 0;    // fixed grants taken off the result rank
     uint64_t due_checked = 0;
-    uint32_t fx_seen = 0;         // OR of every fx_valid_q image observed
+    uint32_t fx_seen = 0;          // OR of every fx_valid_q image observed
+    uint32_t fxs_seen = 0;         // OR of every fxs_valid_q image observed
     bool saw_div_busy = false;
 
     // Synthetic §4.7 gather traffic (the only way this TB can induce a
@@ -342,6 +393,7 @@ public:
         tick();
         d.rst_n = 1;
         d.eval();
+        have_prev = false;
     }
 
     // §6.3's argument preload: one whole-warp register per pulse, the value
@@ -357,6 +409,7 @@ public:
         d.pl_we = 0;
         d.pl_reg = 0;
         d.eval();
+        have_prev = false;   // a raw tick left no comparable previous cycle
     }
 
     void preload_all(uint32_t warps, uint32_t reg, uint32_t value) {
@@ -375,6 +428,7 @@ public:
         }
         d.tl_wen = 0;
         d.eval();
+        have_prev = false;   // a raw tick left no comparable previous cycle
     }
 
     // §6.2 step 4's launch pulse. One pulse, three consumers.
@@ -386,6 +440,33 @@ public:
         d.lch_valid = 0;
         d.lch_warps = 0;
         d.eval();
+    }
+
+    // =====================================================================
+    // §4.7's arbiter view, recomputed from the faces this boundary exports
+    // =====================================================================
+    // The freeze itself, off replica 0. Every consumer inside takes one index
+    // of the bank and the bank is one flop's worth of state, so the whole
+    // vector agrees; `check_invariants` asserts that rather than assuming it.
+    bool frozen() const { return (d.wb_stall_q & 1u) != 0u; }
+
+    // The arbiter's own classification terms (`wb_arbiter`'s contract, §4.7):
+    // an LDST-typed source presenting, the SELECTED fixed face — the skid rank
+    // while frozen, the result rank while not — and a divide whose reserved
+    // slot is this cycle.
+    bool ldst_present() const { return d.wbr_valid_q || d.swb_valid_q; }
+    uint32_t sel_valid() const {
+        return frozen() ? static_cast<uint32_t>(d.fxs_valid_q)
+                        : static_cast<uint32_t>(d.fx_valid_q);
+    }
+    bool div_due() const { return d.dv_valid_q && d.dv_due_q; }
+
+    // §4.7's stall equation, evaluated on THIS cycle: an LDST-typed source
+    // takes the port while a due reserved-slot writeback must hold. The freeze
+    // it causes lands one edge later, which is the claim `check_invariants`
+    // holds the DUT to.
+    bool stall_equation() const {
+        return ldst_present() && ((sel_valid() != 0u) || div_due());
     }
 
     // =====================================================================
@@ -405,15 +486,63 @@ public:
             FAIL("the merged redirect valid disagrees with its claimants");
         }
 
-        // §4.7: at most one DUE writeback presents at the arbiter — now with
-        // all three fixed clients real.
-        const int due = __builtin_popcount(d.fx_valid_q) +
-                        ((d.dv_valid_q && d.dv_due_q) ? 1 : 0);
-        if (due > 1) {
+        // §4.7's freeze is ONE FLOP, replicated. A bank that is neither all-
+        // zero nor all-ones means a consumer is reading a differently-timed or
+        // differently-gated copy of the stall — the failure mode the replica
+        // bank exists to make impossible, and the one a single-index read at
+        // this boundary would never see.
+        const uint32_t bank = static_cast<uint32_t>(d.wb_stall_q);
+        if (bank != 0u && bank != kStallBank) {
+            INFO("cycle " << cycle << " wb_stall_q=" << bank
+                          << " expected 0 or " << kStallBank
+                          << " (STALL_REPL " << kStallRepl << ")");
+            FAIL("the freeze replica bank is not uniform");
+        }
+        const bool is_frozen = frozen();
+
+        // §4.7's REGISTERED stall: the equation evaluated on the previous
+        // cycle IS this cycle's freeze. Checked in both directions, so a
+        // freeze that arrived a cycle early (a combinational cone) and one
+        // that arrived a cycle late (a second rank) both fail.
+        if (have_prev && is_frozen != prev_equation) {
+            INFO("cycle " << cycle << " wb_stall_q=" << is_frozen
+                          << " equation(cycle-1)=" << prev_equation
+                          << " ldst=" << ldst_present()
+                          << " sel_valid=" << sel_valid()
+                          << " div_due=" << div_due());
+            FAIL("the registered writeback stall does not carry the previous "
+                 "cycle's stall equation");
+        }
+        // The dedup rank is one further back (§4.7's once-per-presentation
+        // key): `was_frozen_q` is the PREVIOUS edge's freeze, not the raw
+        // arbitration event.
+        if (have_prev && (d.was_frozen_q != 0) != prev_frozen) {
+            INFO("cycle " << cycle << " was_frozen_q=" << int(d.was_frozen_q)
+                          << " wb_stall_q(cycle-1)=" << prev_frozen);
+            FAIL("was_frozen_q does not carry the previous cycle's freeze");
+        }
+
+        // §4.7: at most one DUE writeback presents at the arbiter, on the
+        // SELECTED face — now with all three fixed clients real. The skid rank
+        // is what the arbiter sees while frozen, so checking `fx_valid_q`
+        // unconditionally would both miss a two-client skid image and flag a
+        // legal stale result-rank copy sitting behind a live skid entry.
+        const uint32_t sel = sel_valid();
+        if (__builtin_popcount(sel) > 1) {
+            INFO("cycle " << cycle << " frozen=" << is_frozen
+                          << " fx_valid_q=" << int(d.fx_valid_q)
+                          << " fxs_valid_q=" << int(d.fxs_valid_q));
+            FAIL("more than one fixed client presented on the selected face");
+        }
+        // Fixed-vs-due-divide coincidence is confined to the stall boundary:
+        // a held due on the skid rank beside a divide that came due during the
+        // lag cycle. On an UNFROZEN cycle the §4.3 bitmap excludes it outright.
+        if (sel != 0u && div_due() && !is_frozen) {
             INFO("cycle " << cycle << " fx_valid_q=" << int(d.fx_valid_q)
                           << " dv_valid_q=" << int(d.dv_valid_q)
                           << " dv_due_q=" << int(d.dv_due_q));
-            FAIL("more than one due writeback presented at the arbiter");
+            FAIL("a due fixed writeback and a due divide coincided on an "
+                 "unfrozen cycle");
         }
         due_checked++;
 
@@ -429,6 +558,21 @@ public:
         if (d.wbr_valid_q && !d.wbr_accept) {
             INFO("cycle " << cycle);
             FAIL("the gather file presented and did not win tier 1");
+        }
+        // A fixed grant names a client valid ON THE SELECTED FACE. Frozen, that
+        // is the skid rank — the held loser draining while the domain around it
+        // does not move; unfrozen, the result rank. A grant against the other
+        // rank would drain an entry the arbiter is not presenting.
+        if ((static_cast<uint32_t>(d.fx_take) & ~sel) != 0u) {
+            INFO("cycle " << cycle << " frozen=" << is_frozen
+                          << " fx_take=" << int(d.fx_take)
+                          << " fx_valid_q=" << int(d.fx_valid_q)
+                          << " fxs_valid_q=" << int(d.fxs_valid_q));
+            FAIL("a fixed grant named a client the arbiter was not presenting");
+        }
+        if (d.fx_take != 0u && ldst_present()) {
+            INFO("cycle " << cycle);
+            FAIL("a fixed client won the port against an LDST-typed source");
         }
 
         // §4.3/§4.2: one pop per cycle, only from a warp with a valid head,
@@ -448,7 +592,7 @@ public:
                           << " full=" << int(d.ib_full_q)
                           << " active=" << int(d.active_q)
                           << " rdr=" << int(d.rdr_valid)
-                          << " stall=" << int(d.wb_stall));
+                          << " stall=" << int(is_frozen));
             FAIL("a pop named a warp whose head face was invalid");
         }
         if ((pop & ~static_cast<uint32_t>(d.active_q)) != 0u) {
@@ -456,8 +600,13 @@ public:
                           << " active_q=" << int(d.active_q));
             FAIL("an INACTIVE warp issued");
         }
-        if (d.wb_stall && pop != 0u) {
-            INFO("cycle " << cycle);
+        // The scheduler is a freeze-domain member, so it holds on the FROZEN
+        // cycle — the cycle `wb_stall_q` reads high. The arbitration cycle one
+        // edge earlier is an ordinary issue cycle: the scheduler has not seen
+        // the collision yet and a pop there is legal, which is exactly the
+        // schedule change the registered stall makes.
+        if (is_frozen && pop != 0u) {
+            INFO("cycle " << cycle << " hd_pop=" << pop);
             FAIL("a warp issued on a frozen cycle");
         }
 
@@ -475,9 +624,35 @@ public:
     }
 
     void observe() {
-        if (d.wb_stall) stall_cycles++;
+        const bool is_frozen = frozen();
+        if (is_frozen) stall_cycles++;
+        if (stall_equation()) {
+            arb_cycles++;
+            if (d.hd_pop != 0u) issues_on_arb++;
+        }
+        if (d.fx_take != 0u) {
+            if (is_frozen) {
+                skid_drains++;
+            } else {
+                result_drains++;
+            }
+        }
         fx_seen |= d.fx_valid_q;
+        fxs_seen |= d.fxs_valid_q;
         if (d.dv_busy_q) saw_div_busy = true;
+
+        // The §8 scoreboard-clear pulse: one record per cycle the port
+        // committed. The committed rank is OUTSIDE the freeze, so records land
+        // on frozen cycles too — that is how a held loser drains.
+        if (d.cmt_valid_q) {
+            Commit c;
+            c.cycle = cycle;
+            c.warp = d.cmt_warp_q;
+            c.dest = d.cmt_dest_q;
+            c.mask = d.cmt_mask_q;
+            c.frozen = is_frozen;
+            commits.push_back(c);
+        }
 
         if (d.rdr_valid) {
             Redirect r;
@@ -488,10 +663,13 @@ public:
             redirects.push_back(r);
         }
 
-        // One record per DISPATCHED instruction: the face is held through a
-        // stall by opcol's own freeze, so recording on the non-frozen cycle
-        // counts each op exactly once.
-        if (d.dp_valid_q && !d.wb_stall) {
+        // One record per DISPATCHED instruction. The operand collector is a
+        // freeze-domain member and holds its rank on a frozen cycle, so the
+        // face repeats for exactly the frozen cycles of a hold; recording on
+        // the cycles the REGISTERED stall is low counts each presentation once.
+        // Keying this on the arbitration event instead would drop the first
+        // cycle of every hold and record its last one twice.
+        if (d.dp_valid_q && !is_frozen) {
             Disp e;
             e.cycle = cycle;
             uint32_t words[dispatch_tb::kBundleWords];
@@ -539,6 +717,9 @@ public:
         prev_hd0 = d.hd0_valid_q;
         prev_hd1 = d.hd1_valid_q;
         prev_pop = d.hd_pop;
+        prev_equation = stall_equation();
+        prev_frozen = frozen();
+        have_prev = true;
         tick();
         d.eval();
         if (took_gather) gather_present = false;
@@ -613,6 +794,37 @@ std::vector<uint32_t> splat(uint32_t v) {
     return std::vector<uint32_t>(kLanes, v);
 }
 
+// How many times the arbiter's committed rank named one GPRF row. §4.7's port
+// commits a reserved writeback exactly once: the skid rank re-presents an entry
+// the overwrite discarded, never one already granted, and the divide's slot
+// clear is exempt from the freeze so a granted divide is never re-presented.
+int commit_count(const Sm& m, uint32_t warp, uint32_t dest) {
+    int n = 0;
+    for (const Commit& c : m.commits) {
+        if (c.warp == warp && c.dest == dest) n++;
+    }
+    return n;
+}
+
+// A straight-line program dispatches each of its PCs once per warp. A face
+// held through a freeze and recorded on the wrong rank shows up here as a
+// repeat, which the ordered trace comparison alone would report only as a
+// length mismatch.
+void expect_dispatched_once(const Sm& m, uint32_t warp,
+                            const std::vector<uint32_t>& pcs) {
+    for (uint32_t pc : pcs) {
+        int n = 0;
+        for (const Disp& e : m.disp) {
+            if (e.b.warp == warp && e.b.pc == pc) n++;
+        }
+        if (n != 1) {
+            INFO("warp " << warp << " pc 0x" << std::hex << pc << std::dec
+                         << " dispatched " << n << " times");
+            FAIL("a straight-line instruction did not dispatch exactly once");
+        }
+    }
+}
+
 std::vector<uint32_t> lane_index() {
     std::vector<uint32_t> v(kLanes);
     for (int l = 0; l < kLanes; l++) v[l] = static_cast<uint32_t>(l);
@@ -640,11 +852,21 @@ TEST_CASE("SmOuterCluster: reset leaves the whole machine idle",
     CHECK(m.d.hd0_valid_q == 0u);
     CHECK(m.d.is_valid_q == 0);
     CHECK(m.d.dp_valid_q == 0);
+    // §4.7's two writeback ranks and the two ranks of stall history are all
+    // resettable state (rule 5): an idle machine holds nothing on either the
+    // result rank or the SKID rank behind it, and neither rank of the freeze
+    // is armed. `fxs_valid_q` is the one of the four an X-initialised flop
+    // could carry silently — nothing downstream reads it while the arbiter is
+    // unfrozen, so only an explicit check catches it.
     CHECK(m.d.fx_valid_q == 0u);
+    CHECK(m.d.fxs_valid_q == 0u);
     CHECK(m.d.dv_busy_q == 0);
-    CHECK(m.d.wb_stall == 0);
+    CHECK(m.d.wb_stall_q == 0u);
+    CHECK(m.d.was_frozen_q == 0);
     CHECK(m.d.rdr_valid == 0);
     CHECK(m.disp.empty());
+    CHECK(m.commits.empty());
+    CHECK(m.stall_cycles == 0u);
     CHECK(m.due_checked >= 8u);
 }
 
@@ -1252,10 +1474,12 @@ TEST_CASE("SmOuterCluster: the outer loop survives a writeback stall storm",
     // §4.7's stall is `an LDST-typed source is taking the port AND a reserved-
     // slot writeback is due` — the arbiter's own definition — so presenting the
     // gather client repeatedly against a program whose ALU, MULTIPLY and
-    // DIVIDE results keep coming due drives the whole machine through hundreds
-    // of frozen cycles. A freeze must stop EVERYTHING coherently: the standing
-    // invariants assert nothing issues on a frozen cycle, and the architectural
-    // result asserts nothing was lost, duplicated or reordered by the freeze.
+    // DIVIDE results keep coming due freezes the whole machine repeatedly, and
+    // does so with all three unit kinds behind the collision. A freeze must
+    // stop EVERYTHING coherently: the standing invariants assert nothing issues
+    // on a frozen cycle, the architectural result asserts nothing was lost or
+    // reordered by the freeze, and the commit census below asserts nothing was
+    // duplicated by it — the one failure that changes no value at all.
     //
     //   x1 = 9, x2 = 4 (preloaded)
     //   0x900  ADD  x3, x1, x2   -> 13
@@ -1274,12 +1498,149 @@ TEST_CASE("SmOuterCluster: the outer loop survives a writeback stall storm",
     m.gather_auto = true;
     m.launch(1u << 6, 0x900);
     m.run_to_completion(4096);
+    // §6.5's all-inactive fold is produced at the ECALL's DISPATCH, ahead of
+    // the last result reaching the port, so the census and the rank checks
+    // below run on a settled machine.
+    m.steps(16);
 
     expect_operands(m.find(6, 0x910), "S11 probe", splat(43u), splat(13u));
     CHECK(m.trace(6, 0x914u) ==
           std::vector<uint32_t>({0x900u, 0x904u, 0x908u, 0x90Cu, 0x910u,
                                  0x914u}));
-    INFO("frozen cycles: " << m.stall_cycles);
+    expect_dispatched_once(m, 6,
+                           {0x900u, 0x904u, 0x908u, 0x90Cu, 0x910u, 0x914u});
+
+    // The storm must actually have happened, on both ranks of the mechanism:
+    // the equation fired, the freeze it registers landed, and the arbiter
+    // presented the SKID rank at least once — the rank that exists only to
+    // catch a result the freeze's one-cycle lag let mature.
+    INFO("arbitration cycles: " << m.arb_cycles
+         << "  frozen cycles: " << m.stall_cycles
+         << "  issues on an arbitration cycle: " << m.issues_on_arb
+         << "  skid drains: " << m.skid_drains
+         << "  result drains: " << m.result_drains
+         << "  fxs_seen: " << m.fxs_seen);
+    CHECK(m.arb_cycles > 0u);
     CHECK(m.stall_cycles > 0u);
+    CHECK(m.fxs_seen != 0u);
+
+    // EVERY RESERVED WRITEBACK COMMITS EXACTLY ONCE (§4.7/§8). The four
+    // rd-writing ops of this program are one ALU add, one multiply, one ALU
+    // subtract and one divide; the probe and the ECALL write no register. Two
+    // freeze-boundary mechanisms could double-count here and neither would
+    // change a single architectural value: a skid rank that re-presented an
+    // entry the port already granted, and a divide completion slot whose clear
+    // were frozen with the rest of its unit. A missing commit is the mirror
+    // failure — the scoreboard bit would never clear and the run would hang
+    // instead, which is why only the duplicate side needs an explicit check.
+    for (uint32_t rd : {3u, 4u, 5u, 6u}) {
+        INFO("warp 6 destination x" << rd);
+        CHECK(commit_count(m, 6, rd) == 1);
+    }
+    // Nothing else of this warp's registers is ever written, and §7's x0
+    // discard means no commit names row 0 for ANY client.
+    for (const Commit& c : m.commits) {
+        if (c.warp == 6u && (c.dest < 3u || c.dest > 6u)) {
+            INFO("cycle " << c.cycle << " warp 6 dest x" << c.dest);
+            FAIL("the port committed a register the program never writes");
+        }
+        if (c.dest == 0u) {
+            INFO("cycle " << c.cycle << " warp " << c.warp);
+            FAIL("the port committed to x0");
+        }
+    }
+    // The gather client's own commits are the storm's other half: it holds the
+    // port nine cycles in twelve, and every cycle it is accepted commits.
+    CHECK(commit_count(m, 0, kGatherDest) > 0);
+
     CHECK(m.d.all_inactive == 1);
+    // BOTH fixed ranks are empty on the settled machine. `fx_valid_q` alone
+    // can read empty with an entry still owed on the skid rank behind it,
+    // which is exactly what a drain the freeze swallowed would leave.
+    CHECK(m.d.fx_valid_q == 0u);
+    CHECK(m.d.fxs_valid_q == 0u);
+}
+
+// ===========================================================================
+// S12 — the storm at full residency: the arbitration cycle IS an issue cycle
+// ===========================================================================
+
+TEST_CASE("SmOuterCluster: eight warps under a writeback stall storm issue on "
+          "the arbitration cycle and commit each result once",
+          "[rtl][sm_outer_cluster]") {
+    // The mechanism this arm exists for is the SCHEDULE CHANGE §4.7's
+    // registered stall makes. The arbiter computes the collision on one cycle
+    // and the domain freezes on the NEXT, so the arbitration cycle itself is an
+    // ordinary issue cycle: the scheduler has not seen the collision yet and a
+    // warp may pop on it. `issues_on_arb` counts exactly those events, and a
+    // combinational stall — one whose freeze landed on the arbitration cycle
+    // itself — would drive that count to zero.
+    //
+    // Catching them takes DENSITY on both sides, which is why the program is a
+    // run of INDEPENDENT ALU ops rather than S11's dependent chain. A chain
+    // parks every warp on §8's pending discipline for most of the run, and
+    // eight warps launched together park in lockstep, so the cycles a result
+    // matures on are systematically the cycles nothing is ready to issue. With
+    // no RAW edge between them, a warp is eligible every cycle, one result
+    // matures per cycle six cycles behind, and the gather's nine-in-twelve duty
+    // puts a collision under a live issue candidate repeatedly.
+    //
+    // The commit census rides along and is the widest in the file: 96 reserved
+    // ALU writebacks (twelve per warp), every one of them crossing freeze
+    // boundaries, each of which must reach the port exactly once.
+    //
+    //   0x900  ADDI x3,  x0, 3
+    //     ...                       twelve independent ops, x3 .. x14
+    //   0x92C  ADDI x14, x0, 14
+    //   0x930  ADD  x0, x3, x14      probe: 3, 14
+    //   0x934  ECALL
+    constexpr uint32_t kBase = 0x900;
+    constexpr uint32_t kFirstRd = 3;
+    constexpr uint32_t kLastRd = 14;
+    std::vector<uint32_t> prog;
+    std::vector<uint32_t> pcs;
+    for (uint32_t rd = kFirstRd; rd <= kLastRd; rd++) {
+        pcs.push_back(kBase + static_cast<uint32_t>(prog.size()) * 4u);
+        prog.push_back(addi(rd, 0, static_cast<int32_t>(rd)));
+    }
+    const uint32_t probe_pc = kBase + static_cast<uint32_t>(prog.size()) * 4u;
+    prog.push_back(add(0, kFirstRd, kLastRd));
+    const uint32_t ecall_pc = kBase + static_cast<uint32_t>(prog.size()) * 4u;
+    prog.push_back(ecall());
+    for (int i = 0; i < 4; i++) prog.push_back(nop());
+    pcs.push_back(probe_pc);
+    pcs.push_back(ecall_pc);
+
+    Sm m;
+    m.write_program(kBase, prog);
+    m.bring_up();
+    m.gather_auto = true;
+    m.launch(0xFFu, kBase);
+    m.run_to_completion(8192);
+    m.steps(16);   // the last results reach the port after all-inactive
+
+    INFO("arbitration cycles: " << m.arb_cycles
+         << "  frozen cycles: " << m.stall_cycles
+         << "  issues on an arbitration cycle: " << m.issues_on_arb
+         << "  skid drains: " << m.skid_drains
+         << "  result drains: " << m.result_drains
+         << "  fxs_seen: " << m.fxs_seen);
+    CHECK(m.stall_cycles > 0u);
+    CHECK(m.skid_drains > 0u);
+    CHECK(m.issues_on_arb > 0u);
+
+    for (int w = 0; w < kNumWarps; w++) {
+        const uint32_t id = static_cast<uint32_t>(w);
+        INFO("warp " << w);
+        expect_operands(m.find(id, probe_pc), "S12 probe", splat(kFirstRd),
+                        splat(kLastRd));
+        expect_dispatched_once(m, id, pcs);
+        for (uint32_t rd = kFirstRd; rd <= kLastRd; rd++) {
+            INFO("destination x" << rd);
+            CHECK(commit_count(m, id, rd) == 1);
+        }
+    }
+    CHECK(m.d.all_inactive == 1);
+    CHECK(m.d.fx_valid_q == 0u);
+    CHECK(m.d.fxs_valid_q == 0u);
 }

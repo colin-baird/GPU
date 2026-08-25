@@ -167,17 +167,37 @@
 // therefore a face of its own — `gxd_*_q`, REGISTERED forward from the gather
 // file straight through to the scoreboard's third LSU decrement arm, wires the
 // whole way and folded nowhere. It is deliberately outside the freeze: neither
-// `lsu_cluster` nor `scoreboard` takes `wb_stall`, and the drop fires on
-// stalled cycles (unlike the release, which cannot, because a stalling arbiter
-// grants nothing).
+// `lsu_cluster` nor `scoreboard` takes `wb_stall_q`, and the drop fires on
+// frozen cycles (unlike the release, which cannot, because an arbiter that
+// preempts a due writeback grants nothing to the gather file).
 //
 // ---------------------------------------------------------------------
 // THE FREEZE ASYMMETRY (§4.7) — LOAD-BEARING, AND DELIBERATELY UNEVEN
 //
-// `wb_stall` is the one global writeback-stall wire, and it reaches EXACTLY TWO
-// of this node's members from here: `tensor_core_cluster`'s `stall` and the
-// copy engine's `cp_stall`. It reaches nothing else, and the three units it
-// skips each skip it for their own reason:
+// The freeze is REGISTERED: `wb_arbiter` computes the §4.7 stall equation
+// combinationally off its clients' registered faces and lands it in a bank of
+// identical one-rank replicas, `wb_stall_q`, so the whole domain holds its
+// state at the edge ending the cycle AFTER the collision. The asymmetry below
+// is unchanged by that — the same members freeze and the same ones do not; only
+// the edge on which they freeze moves by one. The lag itself is covered inside
+// the fixed units, by the skid rank each keeps behind its result rank.
+//
+// The bank is what makes the wire routable at the whole-SM scale: a
+// combinational cone cannot be register-duplicated, a registered one can. Every
+// consumer takes exactly ONE index — a second rank anywhere would lag two
+// cycles and break the depth the skid is sized for — and this node holds SIX of
+// them, the tail of a map whose head is in `issue_cluster`'s header:
+//
+//    8  `u_lsu_dispatch`     the LDST shim's dedup gate
+//    9  `u_tensor_dispatch`  the TENSOR shim's gate and row-sideband rank
+//   10  `u_copy_dispatch`    the COPY shim's gate and marker rank
+//   11  `u_tensor`           `tensor_core_cluster`'s `stall`
+//   12  `u_mem`              the copy engine's `cp_stall`
+//   13  the TMEMRD return rank below
+//
+// Two of those six are FREEZES of whole units — `tensor_core_cluster`'s `stall`
+// and the copy engine's `cp_stall` — and they are the only two here. The three
+// units this node skips each skip the freeze for their own reason:
 //
 //   `lsu_cluster` HAS NO FREEZE PORT. Its producer spaces presentations
 //   instead (§4.3's LDST countdown), and a freeze synthesized for it would
@@ -185,11 +205,12 @@
 //   `smem_unit` is STRUCTURALLY EXEMPT (§4.7's exemption bullet): the
 //   scratchpad's writeback is a loser-holds client of the same arbiter, so
 //   freezing it would deadlock the stall it is a party to.
-//   The four SHIMS take `wb_stall` as a DEDUP GATE, not a freeze: `!wb_stall`
-//   selects the one cycle of a held presentation on which the one-cycle push
-//   fires (each shim's header derives it). `smem_front` has no such pin at all,
-//   because its input is the AGU's push face, which `lsu_dispatch` has already
-//   deduplicated.
+//   The four SHIMS take `wb_stall_q` as a DEDUP GATE, not a freeze:
+//   `!wb_stall_q` selects the one cycle of a held presentation on which the
+//   one-cycle push fires (each shim's header derives it, and the derivation is
+//   indifferent to the registration because the face's producer keys on the
+//   same net). `smem_front` has no such pin at all, because its input is the
+//   AGU's push face, which `lsu_dispatch` has already deduplicated.
 //
 // Making the fan-out uniform in either direction is a bug, not a cleanup.
 //
@@ -352,6 +373,7 @@ module sm_top #(
     output logic                                   rdr_alu_valid,
     output logic                                   rdr_walk_valid,
     output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_valid_q,
+    output logic [dispatch_pkg::NUM_FIXED-1:0]     fxs_valid_q,
     output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_take,
     output logic                                   dv_valid_q,
     output logic                                   dv_due_q,
@@ -365,10 +387,11 @@ module sm_top #(
     output logic [dispatch_pkg::WARP_W-1:0]        cmt_warp_q,
     output logic [dispatch_pkg::DEST_W-1:0]        cmt_dest_q,
     output logic [dispatch_pkg::LANES-1:0]         cmt_mask_q,
-    // The §4.7 global freeze, exported so a testbench can see the cycles the
-    // whole machine is frozen on (its in-design fan-out is the two ports named
-    // in THE FREEZE ASYMMETRY).
-    output logic                                   wb_stall,
+    // The §4.7 global freeze (REGISTERED backward), exported so a testbench
+    // can see the cycles the whole machine is frozen on. Replica 0 of the bank
+    // — every replica carries the same bit, and the in-design fan-out is the
+    // index map in THE FREEZE ASYMMETRY.
+    output logic                                   wb_stall_q,
     // The two TMEMRD arbitration observables (§7.1): `tensor_mem`'s port
     // conflict, which gate-obeying traffic must never see, and the read port's
     // own data valid, which the ALU's face has no pin for.
@@ -540,6 +563,26 @@ module sm_top #(
     logic                    eret_valid_q;
     logic [WARP_W-1:0]       eret_warp_q;
 
+    // ---- the §4.7 freeze replica bank (header: THE FREEZE ASYMMETRY) -------
+    // `wb_arbiter`'s registered stall, one identical replica per freeze-domain
+    // consumer in the whole composition. The index map is absolute: 0..4 are
+    // `issue_cluster`'s, 5..7 `sm_outer_cluster`'s, and 8..13 this node's.
+    localparam int unsigned STALL_REPL = 14;
+    localparam int unsigned WB_STALL_LSU_SHIM    = 8;
+    localparam int unsigned WB_STALL_TENSOR_SHIM = 9;
+    localparam int unsigned WB_STALL_COPY_SHIM   = 10;
+    localparam int unsigned WB_STALL_TENSOR      = 11;
+    localparam int unsigned WB_STALL_COPY        = 12;
+    localparam int unsigned WB_STALL_TMROW_RET   = 13;
+
+    logic [STALL_REPL-1:0]   wb_stall_repl_q;
+
+    // The single-bit export: replica 0, the same index `issue_cluster` gives
+    // `opcol` and the arbiter's own selected-face mux. Every replica carries
+    // the same bit, so which one leaves the node is observability, not
+    // semantics.
+    assign wb_stall_q = wb_stall_repl_q[0];
+
     // ---- the TMEMRD side file (§4.6/§7.1) ----------------------------------
     logic                    tm_req;
     logic [11:0]             tm_req_row;
@@ -555,7 +598,7 @@ module sm_top #(
     // reduces to a pure logical-time pipeline: grant +2 (port) +1 (rank)
     // = EX3 exactly, and the port's hold covers the gaps.
     always_ff @(posedge clk) begin
-        if (!wb_stall) begin
+        if (!wb_stall_repl_q[WB_STALL_TMROW_RET]) begin
             tm_row <= tm_row_port_q;
         end
     end
@@ -571,7 +614,7 @@ module sm_top #(
     // ---- the unconsumed member outputs (sunk below) ------------------------
     // Declared here rather than beside the sinks so every instantiation's
     // connections are declared before use.
-    logic                           unused_was_stalled_q;
+    logic                           unused_was_frozen_q;
     logic                           unused_is_valid_q;
     dispatch_pkg::dispatch_bundle_t unused_is_bundle_q;
     logic                           unused_shld_valid_q;
@@ -659,7 +702,8 @@ module sm_top #(
         .SMEM_FIFO_DEPTH           (SMEM_FIFO_DEPTH),
         .TENSOR_FIFO_DEPTH         (TENSOR_FIFO_DEPTH),
         .COPY_FIFO_DEPTH           (COPY_FIFO_DEPTH),
-        .LC_W                      (LC_W)
+        .LC_W                      (LC_W),
+        .STALL_REPL                (STALL_REPL)
     ) u_outer (
         .clk                       (clk),
         .rst_n                     (rst_n),
@@ -719,6 +763,7 @@ module sm_top #(
         .swb_take                  (swb_take),
         .fx_take                   (fx_take),
         .fx_valid_q                (fx_valid_q),
+        .fxs_valid_q               (fxs_valid_q),
         .dv_valid_q                (dv_valid_q),
         .dv_due_q                  (dv_due_q),
         .dv_take                   (dv_take),
@@ -727,8 +772,8 @@ module sm_top #(
         .cmt_warp_q                (cmt_warp_q),
         .cmt_dest_q                (cmt_dest_q),
         .cmt_mask_q                (cmt_mask_q),
-        .was_stalled_q             (unused_was_stalled_q),
-        .wb_stall                  (wb_stall),
+        .was_frozen_q              (unused_was_frozen_q),
+        .wb_stall_q                (wb_stall_repl_q),
         .is_valid_q                (unused_is_valid_q),
         .is_bundle_q               (unused_is_bundle_q),
         .diag_q                    (diag_q),
@@ -785,8 +830,9 @@ module sm_top #(
     // =========================================================================
     // The four dispatch shims (§4.5's pull model — each self-selects)
     // =========================================================================
-    // All four read the same broadcast face and all four take `wb_stall` as
-    // their once-per-presentation DEDUP gate, not as a freeze (header).
+    // All four read the same broadcast face and all four take the registered
+    // stall as their once-per-presentation DEDUP gate, not as a freeze, each
+    // off its own replica (header).
 
     lsu_dispatch #(
         .LANES          (LANES),
@@ -810,12 +856,12 @@ module sm_top #(
         .op_imm_q       (op_imm_q),
         .op_base_q      (op_base_q),
         .op_stdata_q    (op_stdata_q),
-        .wb_stall       (wb_stall)
+        .wb_stall_q     (wb_stall_repl_q[WB_STALL_LSU_SHIM])
     );
 
     // The shared-memory route's shape adapter: `lsu_cluster`'s beat/meta record
     // pair in, one whole `smem_fifo_entry_t` out, plus the AGU's pre-walk entry
-    // gate. It has NO dispatch-face connection and no `wb_stall` pin — its
+    // gate. It has NO dispatch-face connection and no `wb_stall_q` pin — its
     // input is already deduplicated by `lsu_dispatch` (header).
     smem_front #(
         .LANES          (LANES),
@@ -846,7 +892,7 @@ module sm_top #(
         .tmrow_q      (tmrow_q),
         .disp_valid_q (tn_disp_valid_q),
         .disp_cmd_q   (tn_disp_cmd_q),
-        .wb_stall     (wb_stall)
+        .wb_stall_q   (wb_stall_repl_q[WB_STALL_TENSOR_SHIM])
     );
 
     copy_dispatch #(
@@ -868,7 +914,7 @@ module sm_top #(
         .acc_l_q     (cp_acc_l_q),
         .acc_r_q     (cp_acc_r_q),
         .acc_mode_q  (cp_acc_mode_q),
-        .wb_stall    (wb_stall)
+        .wb_stall_q  (wb_stall_repl_q[WB_STALL_COPY_SHIM])
     );
 
     // =========================================================================
@@ -890,7 +936,7 @@ module sm_top #(
     ) u_mem (
         .clk                    (clk),
         .rst_n                  (rst_n),
-        .cp_stall               (wb_stall),
+        .cp_stall               (wb_stall_repl_q[WB_STALL_COPY]),
         .cp_acc_valid_q         (cp_acc_valid_q),
         .cp_acc_warp_q          (cp_acc_warp_q),
         .cp_acc_g_q             (cp_acc_g_q),
@@ -1010,7 +1056,7 @@ module sm_top #(
         .comp_op              (tcomp_op),
         .smem_acquire         (strm_acquire),
         .rd_stall             (obs_tmemrd_stall),
-        .stall                (wb_stall)
+        .stall                (wb_stall_repl_q[WB_STALL_TENSOR])
     );
 
     // =========================================================================
@@ -1028,7 +1074,7 @@ module sm_top #(
     /* verilator lint_on UNUSEDSIGNAL */
 
     assign unused_outer_sink =
-        ^{unused_was_stalled_q, unused_is_valid_q, unused_is_bundle_q,
+        ^{unused_was_frozen_q, unused_is_valid_q, unused_is_bundle_q,
           unused_shld_valid_q, unused_shld_deadline_q, unused_logical_cycle_q,
           unused_deact_valid_q, unused_deact_warp_q, unused_bs_clear,
           unused_sb_set_en, unused_sb_set_warp, unused_sb_set_reg,

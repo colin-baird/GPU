@@ -2169,6 +2169,11 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME gprf_file TOP gprf_file FLIST gprf_file.f)
     add_rtl_unit(NAME opcol TOP opcol FLIST opcol.f)
     add_rtl_unit(NAME wb_arbiter TOP wb_arbiter FLIST wb_arbiter.f)
+    # The composition fans the freeze out as one replica per consumer, so the
+    # multi-replica bank is a shipped elaboration path (a replicated D input
+    # and a wider reset) and must stay lint-clean on its own.
+    add_rtl_unit(NAME wb_arbiter_repl TOP wb_arbiter FLIST wb_arbiter.f
+                 VFLAGS -GSTALL_REPL=3)
     add_rtl_unit(NAME opcol_wb_cluster TOP opcol_wb_cluster
                  FLIST opcol_wb_cluster.f)
 endif()
@@ -2200,6 +2205,28 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
             add_test(NAME rtl_tb_${_spine_unit}_x${xmode}
                      COMMAND ${_tb_spine})
         endforeach()
+    endforeach()
+
+    # wb_arbiter at a multi-replica stall bank: the composition gives the
+    # arbiter one replica per freeze-domain consumer, and the parameter is
+    # contracted to be invisible -- every replica carries the same value on
+    # every cycle. The same TB source runs against the wider bank and
+    # compares the whole bank against its single expected bit, so a bank that
+    # split (an unreplicated D input, a partial reset) fails here.
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_wb_repl tb_rtl_wb_arbiter_repl_x${xmode})
+        add_executable(${_tb_wb_repl} tb/wb_arbiter/tb_wb_arbiter.cpp)
+        target_link_libraries(${_tb_wb_repl} PRIVATE catch_main)
+        target_compile_definitions(${_tb_wb_repl} PRIVATE WB_TB_STALL_REPL=3)
+        target_include_directories(${_tb_wb_repl} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/dispatch_common)
+        verilate(${_tb_wb_repl}
+                 SOURCES ${_SPINE_FILES_wb_arbiter}
+                 TOP_MODULE wb_arbiter
+                 PREFIX Vwb_arbiter_r3
+                 VERILATOR_ARGS -Wall --assert -GSTALL_REPL=3
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_wb_arbiter_repl_x${xmode} COMMAND ${_tb_wb_repl})
     endforeach()
 endif()
 

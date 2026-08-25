@@ -8,10 +8,10 @@
 //
 // TWO OUTPUT GROUPS, TWO SAMPLING POINTS. Every cycle applies its inputs and
 // evaluates at the low clock phase. There:
-//   - the REGISTERED group must not have moved — both backward inputs
-//     (`seq_take`, `stall`) are COMBINATIONAL by the port contract, so this is
-//     the half of the contract that says they may not reach a flop output
-//     without an edge;
+//   - the REGISTERED group must not have moved — both backward inputs are
+//     levels read DURING the cycle (`seq_take` COMBINATIONAL, `stall`
+//     REGISTERED backward off the arbiter), so this is the half of the
+//     contract that says they may not reach a flop output without an edge;
 //   - the COMBINATIONAL completion port is sampled and compared, because that
 //     phase IS the cycle the pulse is presented during. Sampling it after the
 //     edge would read it against a popped retire view, which is exactly the

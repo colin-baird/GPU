@@ -351,8 +351,12 @@ public:
     virtual ~ExecutionUnit() = default;
     // Back-pressure discipline (REGISTERED + back-pressure direction):
     // current_busy() is a const accessor that reads only the unit's own
-    // committed (current_*) state and returns true when the unit cannot
-    // accept more work this cycle.
+    // committed (current_*) state and returns true while the unit holds
+    // any work in flight — a DRAIN-occupancy predicate, not an
+    // accept-readiness one: the fixed-latency units count their skid
+    // rank, so a unit reports busy for one unfrozen edge after its result
+    // was consumed (the skid still shadows the retired entry), and the
+    // divide reports busy until its completion slot is granted.
     //
     // The WarpScheduler does not poll current_busy() for issue gating — it
     // predicts unit availability scheduler-side (the unit_busy_ countdowns
@@ -379,22 +383,32 @@ public:
     virtual void commit() = 0;
     virtual void reset() = 0;
     // REGISTERED unit->arbiter edge. current_has_result() reads the unit's
-    // committed result-buffer state (current_result_buffer_.valid); the
-    // writeback arbiter reads it one cycle after the unit produced the
-    // result. consume_result() is a PURE READ for the fixed-latency units
-    // (ALU/MUL/SFU) — it returns the committed WritebackEntry and mutates
-    // nothing. A preempted (unconsumed) fixed-latency result is held across a
-    // writeback stall by the stalled unit's gated commit(); the unit's
-    // evaluate() overwrites next_result_buffer_ fresh each non-stalled cycle,
-    // so a consumed result naturally clears with no invalidation.
+    // committed writeback face; the writeback arbiter reads it one cycle after
+    // the unit produced the result. consume_result() is a PURE READ for the
+    // fixed-latency units (ALU/MUL/SFU) — it returns the committed
+    // WritebackEntry and mutates nothing; the ranks behind it advance only on
+    // the unit's own clock-edge commit.
+    //
+    // Those units carry TWO ranks at the face (spec sec 4.7): the result rank,
+    // overwritten fresh on every unfrozen edge ("the overwrite is the
+    // consume"), and the SKID rank behind it, which copies the result rank on
+    // that same edge and so holds exactly what the overwrite would have
+    // discarded. Both accessors return the SELECTED face — the skid rank while
+    // the arbiter's registered writeback stall is high, the result rank while
+    // it is low — so a result preempted by a load is presented again, from the
+    // skid rank, on the first cycle the port frees. Nothing is added to the
+    // unfrozen path: the skid rank shadows only entries the overwrite
+    // discards, and is presented only while frozen.
     //
     // The LoadGatherBufferFile (the only remaining variable-latency source)
     // drives a same-cycle backward wire from consume_result() (next_release_)
-    // so a won load clears even though the global writeback stall would
-    // otherwise freeze it; this wire drive is the documented exception to
-    // "consume_result() mutates nothing." The DivideUnit's consume_result()
-    // likewise stages a FIFO pop via a backward wire applied at its commit()
-    // (gather-buffer style); see divide_unit.h.
+    // so a won load clears even though the freeze would otherwise hold it;
+    // this wire drive is the documented exception to "consume_result() mutates
+    // nothing." The DivideUnit's consume_result() likewise stages its
+    // completion-slot clear via a backward wire applied at its commit()
+    // (gather-buffer style), and that clear is exempt from the freeze because
+    // the arbiter may grant a held due divide on a frozen cycle; see
+    // divide_unit.h.
     virtual bool current_has_result() const = 0;
     virtual WritebackEntry consume_result() = 0;
     virtual ExecUnit get_type() const = 0;
@@ -404,7 +418,7 @@ public:
     // Only the DivideUnit overrides this (its completion slot carries a
     // reserved-slot deadline). Every fixed-latency unit and the gather buffer
     // leave the default false: a fixed unit's reserved slot coincides with the
-    // cycle its single-entry buffer becomes valid (so current_has_result()
+    // cycle its result reaches the presented rank (so current_has_result()
     // already means "due"), and the gather buffer is a pure variable source.
     virtual bool current_writeback_due() const { return false; }
 };

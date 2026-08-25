@@ -16,6 +16,13 @@ void OperandCollector::accept(const IssueOutput& issue) {
 }
 
 void OperandCollector::evaluate() {
+    // Sample the arbiter's REGISTERED writeback stall ONCE, at the very top of
+    // the cycle -- ahead of the idle early-return below, so the sample is
+    // always fresh (spec sec 4.7). commit() self-gates on it rather than
+    // reading the arbiter, so this stage's commit is order-independent.
+    frozen_this_cycle_.drive((wb_arbiter_ != nullptr) &&
+                             wb_arbiter_->current_writeback_stalled());
+
     // output_ is unconditionally re-staged here every cycle, so seeding it
     // via seed_all() is a no-op (the seeded value is immediately overwritten
     // before any conditional read).
@@ -60,19 +67,19 @@ void OperandCollector::evaluate() {
 }
 
 void OperandCollector::commit() {
-    // Writeback-stall self-gate. On a stalled cycle the opcoll holds — no
-    // next_->current_ flip — so current_output_, busy_, instr_ are all
-    // preserved and the cycle re-evaluates identically next tick. The frozen
-    // current_output_ is exactly the frozen input the (re-runnable) downstream
-    // units pull idempotently. The opcoll honors the GLOBAL writeback stall
-    // (a load preempting a due fixed/divide writeback, §4.7) like every other
-    // issue/execute stage, so a held op is frozen along with the rest of the
-    // front-end and re-presented next cycle.
-    if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
+    // Freeze self-gate, reading the sample evaluate() took at the top of this
+    // same tick. On a frozen cycle the opcoll holds — no next_->current_ flip —
+    // so current_output_, busy_, instr_ are all preserved and the cycle
+    // re-evaluates identically next tick. The held current_output_ is exactly
+    // the held input the (re-runnable) downstream units pull idempotently. The
+    // opcoll is a member of the GLOBAL freeze domain (§4.7) like every other
+    // issue/execute stage, so a held op freezes along with the rest of the
+    // front-end and is re-presented next cycle.
+    if (frozen_this_cycle_.value()) {
         return;
     }
 
-    // Counting at commit() (skipped on a stalled cycle) means a re-evaluated
+    // Counting at commit() (skipped on a frozen cycle) means a re-evaluated
     // cycle is not double-counted.
     if (busy_this_cycle_.value()) {
         stats_.operand_collector_busy_cycles++;
@@ -96,6 +103,7 @@ void OperandCollector::commit() {
 void OperandCollector::reset() {
     reset_all();
     busy_this_cycle_.reset();
+    frozen_this_cycle_.reset();
 }
 
 void OperandCollector::flush() {

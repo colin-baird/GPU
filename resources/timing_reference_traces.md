@@ -302,7 +302,7 @@ while the data its drain is delivering is still inside the array's pipeline.
 | `W` | the crossing's final beat writes the slots; completion is evaluated here |
 | `W+1` | the registered completion level is **first readable**; the round-robin pick occupies this cycle |
 | `W+2`, `W+3` | the value store's two-cycle read |
-| `W+4` | the **writeback request stands** with its data face already stable, and the writeback arbiter — sequenced first in the cycle (§4.7) — consumes it the same cycle |
+| `W+4` | the **writeback request stands** with its data face already stable, and the writeback arbiter consumes it that same cycle (§4.7 — an LDST-typed source is consumed on the cycle it presents) |
 | `W+5` | the scoreboard clear is visible (P3) |
 
 There is no further registered edge between the buffer and the arbiter: the
@@ -679,27 +679,38 @@ PC+4` → **mispredict**, redirect @8, fetch flush + PC ← `x1` @8, shadow clea
 target = `x1+imm`; first target issue @11. (JALR is mispredicted **every** time
 by policy — a useful always-on flush probe.)
 
-### B5 — Once-per-branch dedup across a writeback stall *(2W, spot)*
+### B5 — Once-per-branch dedup across a writeback freeze *(2W, spot)*
 
 The corner from §4.2 / timing_discipline row 17: branch resolution is
 combinational (not clock-enabled), so a branch held at the ALU resolve stage by
-a multi-cycle **writeback stall** re-runs `evaluate()` each frozen cycle. The
+a multi-cycle **writeback freeze** re-runs `evaluate()` each frozen cycle. The
 once-per-branch side-effects (predictor update, shadow-bit clear, mispredict
 counter, redirect assertion) are deduped via the arbiter's REGISTERED
-`current_was_stalled_last_cycle()`: they fire on the *first* evaluation and are
-skipped on repeat evaluations.
+previous-edge-frozen bit, `current_was_frozen_last_cycle()` — one rank behind
+the registered stall: they fire on the *first* cycle the op is presented in EX3
+and are skipped on every frozen re-presentation.
 
-**Construction sketch.** Two warps arranged so that on the cycle W0's branch
-resolves in the ALU, a W1 **load** gather-buffer writeback preempts a
-fixed-latency unit's writeback (§4.7) — asserting the writeback stall that
-freezes the whole issue/execute path (including the ALU mid-resolve) for one
-cycle. The branch then re-resolves the next cycle.
+**Construction sketch.** Two warps arranged so that a W1 **load** gather-buffer
+writeback preempts a fixed-latency unit's writeback (§4.7) at cycle `N`, on or
+just before the cycle W0's branch reaches the ALU's resolve stage. The stall is
+computed at `N` and consumed at `N+1`: the freeze domain — including the ALU
+mid-resolve, the operand collector and the scheduler — holds its state at the
+edge ending `N+1`, so the branch is presented again at `N+2` with exactly the
+same opcoll hand-off.
+
+**Derivation of the dedup.** `was_frozen(N+1) = stall(N)` is still low (nothing
+was frozen at the edge ending `N`), so the branch's first evaluation — whether
+it lands at `N` or at `N+1` — fires the side-effects and asserts the redirect.
+`was_frozen(N+2) = stall(N+1)` is high, so the identical re-evaluation at `N+2`
+is suppressed. The frontend is not in the freeze domain and applies the flush on
+that first (non-repeat) cycle.
 
 **Observables (spot):** despite the freeze, `branch_flushes = 1` (not 2),
 `branch_mispredictions = 1` (not 2); the redirect is applied exactly once; the
-frontend flush happens on the first (non-repeat) cycle. `fixed_writeback_preempted_cycles
-≥ 1`. Exact alignment requires tuning issue cycles (see D2); this scenario's
-value is the invariant, not the absolute cycle.
+frontend flush happens on the first (non-repeat) cycle.
+`fixed_writeback_preempted_cycles ≥ 1`, and `writeback_frozen_cycles` matches it
+(one frozen cycle per preemption event). Exact alignment requires tuning issue
+cycles (see D2); this scenario's value is the invariant, not the absolute cycle.
 
 ---
 
@@ -732,7 +743,7 @@ target warp's gather buffer free.
 | 13 | the attempt's outcome is published (registered off the grant); the residual is empty, so the entry is complete and its slot frees |
 | 16 | the array answers the GATHER: all 32 slots written and **visible atomically** (`C+N+7`) |
 | 17 | the registered completion level is readable; the gather file's round-robin pick fires |
-| 20 | the **writeback request stands** (`W+4`), and the writeback arbiter consumes it the same cycle in the full pipeline |
+| 20 | the **writeback request stands** (`W+4`), and the writeback arbiter consumes it that same cycle in the full pipeline (LDST consume timing is unaffected by the writeback-stall register, §4.7) |
 | 21 | scoreboard clear visible (full pipeline) |
 
 **Observables:** cmd → lanes = `N+7` = 8; cmd → writeback request = `N+11` = 12;
@@ -1177,16 +1188,23 @@ A miss therefore costs `MEM_LATENCY + 14` = 31 cycles more than the hit, of whic
 `MEM_LATENCY` is the backend and 14 is the install/replay split plus the read's
 publish and warm-up.
 
-### D2 — Load preempts fixed-latency writeback: writeback stall *(2W, spot)*
+### D2 — Load preempts fixed-latency writeback: writeback freeze *(2W, spot)*
 
 Construct W0 and W1 so a load gather-buffer writeback and a fixed-latency unit's
-`arbiter_consume` fall on the **same cycle**. Per §4.7 (timing_discipline row
-16): the variable load wins the port; the fixed unit is **preempted**; the
-arbiter asserts the combinational-backward **writeback stall**, which freezes the
-five units, the operand collector, and the scheduler for one cycle (skip the
-register flip; the scheduler early-returns and freezes its bitmap/countdowns/RR
-pointer). The next cycle re-evaluates identically and the now-uncontested fixed
-unit writes back.
+`arbiter_consume` fall on the **same cycle** `N`. Per §4.7 (timing_discipline
+row 16): the variable load wins the port at `N`; the fixed unit is
+**preempted**; the arbiter computes the **writeback stall** at `N` and registers
+it, so the freeze lands at `N+1` — the freeze domain (the units, the operand
+collector, the scheduler) holds its state at the edge ending `N+1`, the
+scheduler early-returning and freezing its bitmap/countdowns/RR pointer.
+
+The preempted result is not lost to the intervening unfrozen edge: at the edge
+ending `N` the producing unit's **skid rank** captures what the result rank's
+overwrite would have discarded, and while the registered stall is high the
+arbiter presents that skid rank. So at `N+1` the now-uncontested fixed writeback
+takes the port — **the same real cycle it takes today** — and the next due
+writeback follows from the result rank at `N+2`. The port schedule is unchanged;
+what moved is which cycle the domain sits out.
 
 **Construction sketch.** The load's writeback cycle is no longer soft: a
 coalesced **hit** issued at `Tload` stands its request — and is consumed by the
@@ -1195,14 +1213,16 @@ arbiter — at `Tload + 30` (D1), so aligning it against an ALU op
 Aligning against a **miss** additionally needs `MEM_LATENCY` in the arithmetic
 and is not worth the fragility; the hit form is the deterministic one.
 
-**Observables (spot):** `fixed_writeback_preempted_cycles ≥ 1`; `total_cycles`
+**Observables (spot):** `fixed_writeback_preempted_cycles ≥ 1` and
+`writeback_frozen_cycles` equal to it (one frozen cycle per event); `total_cycles`
 is exactly 1 greater than the same workload with the collision removed; on the
-stall cycle the scheduler issues nothing and `total_instructions_issued` does not
-advance; the preempted fixed result writes back the following cycle. A load
+frozen cycle `N+1` the scheduler issues nothing and `total_instructions_issued`
+does not advance; the preempted fixed result writes back at `N+1` out of the skid
+rank. A load
 preempting a **due divide** (a divide whose reserved slot is this cycle) is the
 other case that increments `fixed_writeback_preempted_cycles` and is the ONLY
-other writeback-stall source — a divide finishing alongside a fixed retire no
-longer preempts (it waits in its completion slot instead).
+other writeback-stall source — a divide finishing alongside a fixed retire does
+not preempt it (it waits in its completion slot instead).
 
 ---
 

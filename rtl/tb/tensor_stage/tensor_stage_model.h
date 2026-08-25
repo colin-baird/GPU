@@ -39,9 +39,10 @@
 // descending, dropped a phase or skipped a refetch presents a different address
 // on the first cycle it diverges.
 //
-// FREEZE. `stall` is the global writeback-stall freeze. Every register holds,
-// and the three outgoing pulses (seq_take, smem_rd_en, smem_acquire) are
-// suppressed; the request LEVEL smem_req is a pure function of committed state
+// FREEZE. `stall` is the arbiter's REGISTERED writeback-stall freeze: high
+// means this cycle's edge is frozen. Every register holds, and the three
+// outgoing pulses (seq_take, smem_rd_en, smem_acquire) are suppressed; the
+// request LEVEL smem_req is a pure function of committed state
 // and is deliberately NOT freeze-folded, matching the timing model, where the
 // request condition is recomputed on every evaluate while only the grant
 // register is gated.

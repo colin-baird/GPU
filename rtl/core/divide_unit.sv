@@ -56,9 +56,10 @@
 //     last FIXUP edge.
 //   DRAIN — dv_valid_q presents until the arbiter's dv_take grant clears it
 //     (opportunistically into an idle port cycle, or at the reserved slot —
-//     dv_due_q — at the latest). The unit stays BUSY throughout: there is
-//     no completion overlap (spec §4.6 — measured to buy nothing), so the
-//     next divide can only be issued after the drain.
+//     dv_due_q — at the latest), a FROZEN cycle included (see FREEZE). The
+//     unit stays BUSY throughout: there is no completion overlap (spec §4.6
+//     — measured to buy nothing), so the next divide can only be issued
+//     after the drain.
 //
 // SCHEDULE (§4.6/§4.7). Evaluate at N (the issue stage's ELIG rank) -> the
 // dispatch face stands during N+4 (opcol's dp_* rank plus gprf_file's
@@ -83,10 +84,13 @@
 // face and decrements once per non-stalled cycle, saturating at zero.
 // dv_due_q is a true register: each non-stalled edge captures "the result
 // standing next cycle has reached its reserved slot" (the counter at-or-
-// below one after this edge's decrement). The reachable case is exact
-// arrival; the saturated tail mirrors the sim's `>=` robustness and is
-// unreachable under the §4.3 bitmap contract (a due divide is consumed or
-// the front end is frozen).
+// below one after this edge's decrement). Exact arrival is the common case;
+// the SATURATED TAIL IS REACHABLE — a due divide that loses its reserved
+// slot to an LDST source, or to a fixed result held in the arbiter's skid
+// rank and drained on the cycle after a collision, keeps dv_due_q asserted
+// (counter at zero, dlc_nxt at zero) until its grant arrives. The `<=` form
+// is what makes the held case present a stable due bit, and it mirrors the
+// sim's `>=` robustness.
 //
 // BUSY (§4.3). busy_q is FULL occupancy — the face through the drain (an
 // x0 op: through its last FIXUP cycle, the compute occupancy K + 2) — and
@@ -97,11 +101,23 @@
 // in-flight op exactly as the sim's accept() assert documents — no guard
 // exists, matching multiply_unit's unspaced-accept posture.
 //
-// FREEZE (§4.7 writeback stall). wb_stall gates every register — the
-// operand ranks, the lane state, the sequencer, busy_q, dlc_q, the drain
-// registers and dv_due_q — so a stalled cycle holds everything and
-// re-evaluates identically. The unit has no once-per-op side effects, so it
-// needs no was_stalled_q dedup.
+// FREEZE (§4.7 writeback stall). wb_stall_q is the arbiter's REGISTERED
+// stall — the equation over the previous cycle's faces, consumed one cycle
+// later by the whole freeze domain at once. It gates every register in this
+// unit — the operand ranks, the lane state, the sequencer, busy_q, dlc_q,
+// the drain registers and dv_due_q — EXCEPT THE GRANT CLEAR: dv_valid_q,
+// dv_due_q and busy_q clear on dv_take whatever wb_stall_q says. That
+// exemption is required, not cosmetic: with the stall registered the
+// arbiter can grant this unit on a frozen cycle (a held due divide taking
+// the first LDST-free cycle of a frozen stretch, or an opportunistic drain
+// on the cycle after a collision), and a gated clear would re-present the
+// same result on the next cycle and drain it twice — wedging the scheduler
+// on a busy_q that never falls. The exempt clear cannot race the unit's own
+// state: dv_take demands dv_valid_q, so the slot is occupied, so neither a
+// face take (gated on !busy_q) nor a PUSH edge can coincide with it, and
+// ordering the grant ahead of the freeze is therefore unambiguous. Both
+// clears reduce to today's behaviour on an unfrozen cycle. The unit has no
+// once-per-op side effects, so it needs no was_frozen_q dedup.
 //
 // x0 / NO-WRITEBACK (§4.7): an op with !has_rd or rd == x0 computes
 // normally (it consumed its issue slot and the compute occupancy) but
@@ -140,13 +156,14 @@ module divide_unit (
     output logic                                   busy_q,
 
     // Backward control in (COMBINATIONAL: wb_arbiter's §4.7 grant; asserted
-    // only while dv_valid_q, and never together with wb_stall — clears the
-    // completion slot).
+    // only while dv_valid_q, and legal on a FROZEN cycle — the completion
+    // slot clears on it regardless of wb_stall_q, see FREEZE).
     input  logic                                   dv_take,
 
-    // Backward control in (COMBINATIONAL: wb_arbiter's §4.7 stall;
-    // asserted = blocking — gates every register in this unit).
-    input  logic                                   wb_stall
+    // Backward control in (REGISTERED backward: wb_arbiter's §4.7 stall,
+    // computed last cycle and consumed this one; asserted = frozen — gates
+    // every register in this unit except the dv_take grant clear).
+    input  logic                                   wb_stall_q
 );
 
     // Geometry aliases (no import — the frontend-intersection subset,
@@ -243,7 +260,7 @@ module divide_unit (
     // replication localizes that fan-out the same way the steer registers do.
     (* dont_merge *) logic [DLANES-1:0] cap_rem_q;
     always_ff @(posedge clk) begin
-        if (!wb_stall && take) begin
+        if (!wb_stall_q && take) begin
             rs1_q        <= dp_rs1_q;
             rs2_q        <= dp_rs2_q;
             cap_warp_q   <= dp_bundle_q.warp;
@@ -304,7 +321,7 @@ module divide_unit (
             fix_v_q   <= 1'b0;
             grp_oh_q  <= '0;
             rem_act_q <= '0;
-        end else if (!wb_stall) begin
+        end else if (!wb_stall_q) begin
             if (take) begin
                 run_q     <= 1'b1;
                 sel_v_q   <= 1'b1;          // -> the first group's SELECT
@@ -369,7 +386,7 @@ module divide_unit (
     // cycle before.
     (* dont_merge *) logic [DLANES-1:0][DGROUPS-1:0] steer_oh_q;
     always_ff @(posedge clk) begin
-        if (!wb_stall) begin
+        if (!wb_stall_q) begin
             for (int j = 0; j < int'(DLANES); j++) begin
                 if (take) begin
                     steer_oh_q[j] <= face_oh;
@@ -407,7 +424,7 @@ module divide_unit (
     // carry in front of it (the divisor's negate stays at INIT, where it
     // feeds the d_mag_q register directly with nothing downstream).
     always_ff @(posedge clk) begin
-        if (!wb_stall && sel_load) begin
+        if (!wb_stall_q && sel_load) begin
             for (int j = 0; j < int'(DLANES); j++) begin
                 sel_s1_q[j]   <= sel_pick1[j];
                 sel_s2_q[j]   <= sel_pick2[j];
@@ -524,7 +541,7 @@ module divide_unit (
         assign lane_done_nxt[gl] = !(|cursor_q[WORD_W-1:1]);
 
         always_ff @(posedge clk) begin
-            if (!wb_stall) begin
+            if (!wb_stall_q) begin
                 if (init_v_q) begin
                     a_mag_q  <= i_amag;
                     d_mag_q  <= i_dmag;
@@ -581,7 +598,7 @@ module divide_unit (
     // process owns the whole register; the one-hot group pointer steers the
     // per-group write enables directly.
     always_ff @(posedge clk) begin
-        if (!wb_stall && fix_v_q) begin
+        if (!wb_stall_q && fix_v_q) begin
             for (int g = 0; g < int'(DGROUPS); g++) begin
                 if (grp_oh_q[g]) begin
                     for (int j = 0; j < int'(DLANES); j++) begin
@@ -601,7 +618,7 @@ module divide_unit (
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             push_v_q <= 1'b0;
-        end else if (!wb_stall) begin
+        end else if (!wb_stall_q) begin
             push_v_q <= fix_v_q && last_group && cap_wb_q;
         end
     end
@@ -609,22 +626,30 @@ module divide_unit (
     // no-reset: the sideband registers are consumed only under dv_valid_q
     // (reset), loaded at the PUSH edge.
     always_ff @(posedge clk) begin
-        if (!wb_stall && push_v_q) begin
+        if (!wb_stall_q && push_v_q) begin
             dv_warp_q <= cap_warp_q;
             dv_dest_q <= cap_dest_q;
             dv_mask_q <= cap_mask_q;
         end
     end
 
-    // dv_valid_q's next-state, shared with the due register below. Set at
-    // the PUSH edge; cleared by the arbiter's grant. The two never coincide
-    // (a new push cannot occur while a result is presented — the busy gate
-    // keeps a successor out).
-    assign dv_valid_nxt = push_v_q || (dv_valid_q && !dv_take);
+    // dv_valid_q's next-state ABSENT A GRANT, shared with the due register
+    // below: set at the PUSH edge, held otherwise. The grant is not a term
+    // here — it takes priority over the whole freeze one level up, so both
+    // registers evaluate this expression only on ungranted edges. Push and
+    // grant never coincide anyway (a new push cannot occur while a result is
+    // presented — the busy gate keeps a successor out).
+    assign dv_valid_nxt = push_v_q || dv_valid_q;
+    // GRANT CLEAR — EXEMPT FROM THE FREEZE (§4.7). The arbiter may grant on a
+    // frozen cycle (a held due divide, or an opportunistic drain on the cycle
+    // after a collision), so the take wins over wb_stall_q: a gated clear
+    // would re-present the same result and double-drain it.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             dv_valid_q <= 1'b0;
-        end else if (!wb_stall) begin
+        end else if (dv_take) begin
+            dv_valid_q <= 1'b0;
+        end else if (!wb_stall_q) begin
             dv_valid_q <= dv_valid_nxt;
         end
     end
@@ -635,14 +660,18 @@ module divide_unit (
 
     // FULL occupancy (§4.3/§4.6): set at the face, held through compute, the
     // PUSH stage and the drain wait; cleared by the arbiter's grant — or,
-    // for an op that presents no writeback, at its last FIXUP edge.
+    // for an op that presents no writeback, at its last FIXUP edge. The grant
+    // clear is exempt from the freeze alongside dv_valid_q's (a frozen cycle
+    // may carry a grant), and cannot race the face: take demands !busy_q while
+    // dv_take demands dv_valid_q, which implies busy_q.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             busy_q <= 1'b0;
-        end else if (!wb_stall) begin
+        end else if (dv_take) begin
+            busy_q <= 1'b0;
+        end else if (!wb_stall_q) begin
             busy_q <= (take || busy_q)
-                   && !(dv_take
-                        || (fix_v_q && last_group && !cap_wb_q));
+                   && !(fix_v_q && last_group && !cap_wb_q);
         end
     end
 
@@ -653,7 +682,7 @@ module divide_unit (
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             dlc_q <= '0;
-        end else if (!wb_stall) begin
+        end else if (!wb_stall_q) begin
             if (take) begin
                 dlc_q <= DLC_LOAD;
             end else if (dlc_q != '0) begin
@@ -672,7 +701,9 @@ module divide_unit (
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             dv_due_q <= 1'b0;
-        end else if (!wb_stall) begin
+        end else if (dv_take) begin
+            dv_due_q <= 1'b0;    // the grant clear, exempt from the freeze
+        end else if (!wb_stall_q) begin
             dv_due_q <= dv_valid_nxt && (dlc_nxt <= DLC_W'(1));
         end
     end

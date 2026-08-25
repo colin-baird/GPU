@@ -9,8 +9,8 @@
 //      private 1024x32 segment-table copy, and a 1024-deep M10K is x8/x10
 //      wide, so one copy stitches four blocks), MLAB == 0 (the 16
 //      descriptors are a flop file by design — any LUTRAM means the fitter
-//      inferred a memory out of them or out of the capture/result ranks
-//      behind the design's back, a rule-2 concern), DSP == 2 (one
+//      inferred a memory out of them or out of the capture/result/skid
+//      ranks behind the design's back, a rule-2 concern), DSP == 2 (one
 //      prim_mult18x2_s_p2 per lane; a higher count means the sum-of-two
 //      decomposed into separate multiplies and a fabric add).
 //
@@ -25,12 +25,16 @@
 //   3. THE FABRIC PRICE of trading a family-per-datapath evaluator for one
 //      unified funnel plus one shared adder — measured, not bracketed.
 //
+// The freeze is REGISTERED backward: wb_stall_q arrives from the arbiter's
+// flop bank, so it is a plain registered input here and the stimulus flop
+// driving it stands where a replica stands.
+//
 // HARNESS SHAPE — the standing probe rules (the P35 idiom): shift-chain
 // stimulus, a dont_merge input re-rank (parallel, freely placeable
 // launches — the real face is opcol's rank and the GPRF's M10K read
 // registers), a direct output capture rank (zero logic off the pins — the
-// fx capture stands where the arbiter's winner mux loads it), and a
-// two-level fold. The tl_* load pins are fed from chain slices and NOT tied
+// fx and fxs captures stand where the arbiter's winner mux loads them),
+// and a two-level fold. The tl_* load pins are fed from chain slices and NOT tied
 // off: a table RAM with no write port is a ROM with no contents, and the
 // fitter sweeps it — the M10K gate would read zero for the wrong reason.
 module synth_probe_sfu_unit (
@@ -109,6 +113,11 @@ module synth_probe_sfu_unit (
     logic [DEST_W-1:0]    fx_dest_q;
     logic [LANES-1:0]     fx_mask_q;
     logic [OPERAND_W-1:0] fx_data_q;
+    logic                 fxs_valid_q;
+    logic [WARP_W-1:0]    fxs_warp_q;
+    logic [DEST_W-1:0]    fxs_dest_q;
+    logic [LANES-1:0]     fxs_mask_q;
+    logic [OPERAND_W-1:0] fxs_data_q;
 
     sfu_unit u_sfu (
         .clk         (clk),
@@ -125,18 +134,26 @@ module synth_probe_sfu_unit (
         .fx_dest_q   (fx_dest_q),
         .fx_mask_q   (fx_mask_q),
         .fx_data_q   (fx_data_q),
-        .wb_stall    (stall_q)
+        .fxs_valid_q (fxs_valid_q),
+        .fxs_warp_q  (fxs_warp_q),
+        .fxs_dest_q  (fxs_dest_q),
+        .fxs_mask_q  (fxs_mask_q),
+        .fxs_data_q  (fxs_data_q),
+        .wb_stall_q  (stall_q)
     );
 
     // ---- output capture rank + fold ----------------------------------------
-    localparam int unsigned CAP_W = 1 + WARP_W + DEST_W + LANES + OPERAND_W;
+    localparam int unsigned CAP_W = 2 * (1 + WARP_W + DEST_W + LANES
+                                         + OPERAND_W);
     logic [CAP_W-1:0] out_cap_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             out_cap_q <= '0;
         end else begin
             out_cap_q <= {fx_valid_q, fx_warp_q, fx_dest_q, fx_mask_q,
-                          fx_data_q};
+                          fx_data_q,
+                          fxs_valid_q, fxs_warp_q, fxs_dest_q, fxs_mask_q,
+                          fxs_data_q};
         end
     end
 

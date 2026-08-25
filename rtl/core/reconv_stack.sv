@@ -11,7 +11,7 @@
 // model, and its L3 lockstep binds there rather than to a stage object. The
 // drain loop below is that source transcribed, not an interpretation of it.
 //
-// Four faces, each with its timing_discipline.md classification:
+// Five faces, each with its timing_discipline.md classification:
 //
 //   ISSUE-STAGE ARM FACE IN (REGISTERED forward, §2.6/§4.3). `ar_*` is the
 //   scheduler's ACT rank: one pulse per issued instruction, in per-warp program
@@ -20,12 +20,21 @@
 //   `TMEMBASE`) clear the arm too and never reach dispatch.
 //
 //   DISPATCH SNOOP IN (REGISTERED forward, §4.4/§4.5). `dp_valid_q` /
-//   `dp_bundle_q` / `wb_stall` / `was_stalled_q` — the same face `alu_unit`
-//   consumes, shadowed here through three ranks with the ALU's own advance
-//   rule, so this unit knows which cycle is a `JOIN`'s EX3 resolve. That is
-//   `alu_unit`'s stated input contract for `jn_*`: "stands during every JOIN's
-//   RESOLVE cycle (EX3 — the third cycle after the dispatch face presented
-//   it), held through a wb_stall re-presentation".
+//   `dp_bundle_q` — the same face `alu_unit` consumes, shadowed here through
+//   three ranks with the ALU's own advance rule, so this unit knows which
+//   cycle is a `JOIN`'s EX3 resolve. That is `alu_unit`'s stated input
+//   contract for `jn_*`: "stands during every JOIN's RESOLVE cycle (EX3 — the
+//   third cycle after the dispatch face presented it), held through a frozen
+//   re-presentation".
+//
+//   THE FREEZE IN (REGISTERED backward, §4.7). `wb_stall_q` is the arbiter's
+//   REGISTERED stall — the equation is evaluated over one cycle's faces and
+//   the whole freeze domain holds on the following cycle, this unit together
+//   with `alu_unit` and the warp scheduler. `was_frozen_q` is one rank behind
+//   it ("the previous edge was frozen") and is the dedup key this unit shares
+//   with `alu_unit`'s `side_fire`: a JOIN or branch answer is consumed on the
+//   first cycle its op is presented, and suppressed on every frozen
+//   re-presentation of that same op.
 //
 //   ALU RESOLVE FACES (COMBINATIONAL, the EX3 cycle). `dv_push_*` in (the
 //   divergent branch's parked group) and `jn_*` out (the JOIN answer). Both
@@ -286,12 +295,22 @@ module reconv_stack #(
     // ---- dispatch snoop in (REGISTERED forward, §4.4/§4.5) ----------------
     // `alu_unit`'s own input face, shadowed here through three ranks with the
     // ALU's advance rule, so this unit knows which cycle is a JOIN's EX3.
-    // `wb_stall` freezes the shadow exactly as it freezes the ALU;
-    // `was_stalled_q` is the once-per-op dedup both units apply.
     input  logic                                   dp_valid_q,
     input  dispatch_pkg::dispatch_bundle_t         dp_bundle_q,
-    input  logic                                   wb_stall,
-    input  logic                                   was_stalled_q,
+
+    // ---- the writeback freeze in (REGISTERED backward, §4.7) --------------
+    // Produced by `wb_arbiter`, consumed by the whole freeze domain one cycle
+    // after the equation that raised it. `wb_stall_q` high means THIS edge is
+    // frozen: the shadow pipe and the drain walk hold, exactly as the ALU's
+    // ranks and the scheduler's bitmap do.
+    //
+    // `was_frozen_q` is the rank behind it — "the previous edge was frozen" —
+    // and it is the once-per-op dedup key shared with `alu_unit`'s
+    // `side_fire`. Both units read the same rank, so a JOIN or branch answer
+    // fires on the first cycle its op is presented and is suppressed on every
+    // frozen re-presentation.
+    input  logic                                   wb_stall_q,
+    input  logic                                   was_frozen_q,
 
     // ---- ALU divergence push in (COMBINATIONAL, the EX3 cycle, §2.6) ------
     // `alu_unit`'s `dv_push_*`, pin for pin. The armed rpc is this unit's own.
@@ -302,12 +321,12 @@ module reconv_stack #(
     input  logic [dispatch_pkg::LANES-1:0]         dv_push_restore_mask,
 
     // ---- JOIN answer out (COMBINATIONAL, the EX3 cycle, §2.6) -------------
-    // `alu_unit`'s `jn_*` face. `jn_valid` stands through a stalled
+    // `alu_unit`'s `jn_*` face. `jn_valid` stands through a frozen
     // re-presentation, and that is the WHOLE of the contract: the state update
     // fired once, at the first presentation's edge (`jn_fire`), so the fields
     // a re-presentation carries are recomputed from POST-UPDATE flops and mean
     // nothing. The ALU never reads them — every consumer of this answer sits
-    // behind its `!was_stalled_q` dedup — and no future consumer may either.
+    // behind its `!was_frozen_q` dedup — and no future consumer may either.
     output logic                                   jn_valid,
     output dispatch_pkg::alu_join_e                jn_outcome,
     output logic [31:0]                            jn_next_pc,
@@ -395,7 +414,7 @@ module reconv_stack #(
     // The ALU shadow pipe — which cycle is a JOIN's EX3
     // =========================================================================
     // Three ranks mirroring `alu_unit`'s e0/e1/e2 with its exact advance rule
-    // (`if (stage_valid && !wb_stall)`), carrying only what the resolve needs:
+    // (`if (stage_valid && !wb_stall_q)`), carrying only what the resolve needs:
     // the warp, the PC (a JOIN's address IS its PC, §2.6) and the two class
     // bits. Nothing wide is pipelined here — the mask, the operands and the
     // result never enter this unit.
@@ -419,7 +438,7 @@ module reconv_stack #(
             s0_valid_q <= 1'b0;
             s1_valid_q <= 1'b0;
             s2_valid_q <= 1'b0;
-        end else if (!wb_stall) begin
+        end else if (!wb_stall_q) begin
             s0_valid_q <= exec_alu;
             s1_valid_q <= s0_valid_q;
             s2_valid_q <= s1_valid_q;
@@ -429,19 +448,19 @@ module reconv_stack #(
     // no-reset: each rank's payload is only consumed when its valid (reset) is
     // set — `alu_unit`'s own idiom for the same ranks.
     always_ff @(posedge clk) begin
-        if (exec_alu && !wb_stall) begin
+        if (exec_alu && !wb_stall_q) begin
             s0_warp_q <= dp_bundle_q.warp;
             s0_pc_q   <= dp_bundle_q.pc;
             s0_join_q <= sn_join;
             s0_br_q   <= sn_branch;
         end
-        if (s0_valid_q && !wb_stall) begin
+        if (s0_valid_q && !wb_stall_q) begin
             s1_warp_q <= s0_warp_q;
             s1_pc_q   <= s0_pc_q;
             s1_join_q <= s0_join_q;
             s1_br_q   <= s0_br_q;
         end
-        if (s1_valid_q && !wb_stall) begin
+        if (s1_valid_q && !wb_stall_q) begin
             s2_warp_q <= s1_warp_q;
             s2_pc_q   <= s1_pc_q;
             s2_join_q <= s1_join_q;
@@ -449,15 +468,16 @@ module reconv_stack #(
         end
     end
 
-    // The resolve cycle, in the ALU's two editions: the ANSWER stands through a
-    // stalled re-presentation, the STATE CHANGE fires once (`side_fire`).
+    // The resolve cycle, in the ALU's two editions: the ANSWER stands through
+    // a frozen re-presentation, the STATE CHANGE fires once, keyed on the same
+    // `was_frozen_q` rank as `alu_unit`'s `side_fire`.
     logic jn_res;
     logic jn_fire;
     logic br_fire;
 
     assign jn_res  = s2_valid_q && s2_join_q;
-    assign jn_fire = jn_res && !was_stalled_q;
-    assign br_fire = s2_valid_q && s2_br_q && !was_stalled_q;
+    assign jn_fire = jn_res && !was_frozen_q;
+    assign br_fire = s2_valid_q && s2_br_q && !was_frozen_q;
 
     // =========================================================================
     // Per-warp state
@@ -539,14 +559,15 @@ module reconv_stack #(
 
         assign w_push[gw] = dv_push && (dv_push_warp == WID);
         assign w_jres[gw] = jn_fire && (s2_warp_q == WID);
-        // The walk advance is stall-gated in lockstep with `alu_unit`'s drain
-        // counter; its ARM (the resolve cycle's own pop) is not — the ALU arms
+        // The walk advance is freeze-gated in lockstep with `alu_unit`'s
+        // drain counter — both hold on an edge where `wb_stall_q` stands. Its
+        // ARM (the resolve cycle's own pop) is not gated: the ALU arms
         // unconditionally too. A grant deferral (header) makes the walk LAG
         // the ALU's counter, whose final-pop clear then arrives early and is
         // vetoed by `rc_hold`; `rc_clear` on the walk's real last pop is what
         // releases the warp — the same division of labour D3 built for the
         // drain-busy fallback.
-        assign w_walk[gw] = wk_active_q[gw] && !wb_stall && !wk_defer[gw];
+        assign w_walk[gw] = wk_active_q[gw] && !wb_stall_q && !wk_defer[gw];
 
         // The channel want: the walk's next advance is its final pop AND that
         // pop will end in a switch (`w_nxttake` reads the walk's latched rpc
@@ -893,7 +914,7 @@ module reconv_stack #(
     // =========================================================================
     // Outputs
     // =========================================================================
-    // The JOIN answer. `jn_valid` stands through a stalled re-presentation; the
+    // The JOIN answer. `jn_valid` stands through a frozen re-presentation; the
     // fields are recomputed from unchanged flops, so the answer is identical.
     logic              a_match;
     logic              a_toplive;
@@ -939,8 +960,8 @@ module reconv_stack #(
     // The shadow-clear veto and its matching late clear (ledger D3; the port
     // comment carries the argument). `rc_hold` covers every cycle with drain
     // work still owed after it — the resolve cycle of a deep drain, and every
-    // walk cycle that is not the COMPLETING pop, grant deferrals and wb_stall
-    // freezes included. It must stand on the resolve cycle because that is
+    // walk cycle that is not the COMPLETING pop, grant deferrals and frozen
+    // edges included. It must stand on the resolve cycle because that is
     // where `alu_unit` clears when its own drain counter is busy with another
     // warp, and across a deferral because the ALU's counter, which knows
     // nothing of the grant, fires its final-pop clear early there. `rc_clear`

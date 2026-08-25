@@ -252,21 +252,27 @@ size_t WarpScheduler::bitmap_slot(uint32_t offset) const {
 }
 
 void WarpScheduler::evaluate() {
-    // Writeback-stall freeze guard. The arbiter (sequenced first in the
-    // evaluate sweep) asserts next_writeback_stall() when a load takes the
-    // GPRF writeback port while a due fixed/divide writeback must hold (§4.7 —
-    // the only writeback-stall source).
-    // On a stalled cycle the scheduler early-returns: it issues nothing,
+    // Freeze guard. Sample the arbiter's REGISTERED writeback stall ONCE here,
+    // at the top of the cycle: the arbiter raised the equation last cycle (a
+    // load took the GPRF writeback port while a due fixed/divide writeback had
+    // to hold, §4.7 — the only writeback-stall source) and registered it, so
+    // THIS is the cycle the whole domain holds. commit() re-reads this same
+    // sample rather than the arbiter, so neither phase depends on the arbiter's
+    // position in either sweep.
+    //
+    // On a frozen cycle the scheduler early-returns: it issues nothing,
     // advances no issue bookkeeping (bitmap_head_, the writeback reservation,
     // unit_busy_, the LDST/tensor in-flight counters), and its commit() is
     // gated — so the writeback schedule freezes in lockstep with the pipeline
     // it models. No instruction is lost: the already-issued instruction is
     // held in current_output_ by the gated commit() (this is exactly why the
-    // stall is GLOBAL — a lane-local stall that let the scheduler keep running
+    // freeze is GLOBAL — a lane-local hold that let the scheduler keep running
     // would drop the op sitting in current_output_ that the frozen operand
-    // collector cannot consume). The body below never runs on a stalled cycle,
+    // collector cannot consume). The body below never runs on a frozen cycle,
     // so the scheduler's Stats increments stay safely in evaluate().
-    if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
+    frozen_this_cycle_.drive((wb_arbiter_ != nullptr) &&
+                             wb_arbiter_->current_writeback_stalled());
+    if (frozen_this_cycle_.value()) {
         return;
     }
 
@@ -1113,13 +1119,14 @@ void WarpScheduler::evaluate() {
 }
 
 void WarpScheduler::commit() {
-    // Writeback-stall self-gate. On a stalled cycle the scheduler holds —
-    // current_output_ keeps the already-issued instruction (clearing it
-    // would lose the issue) and current_diagnostics_ holds. The scoreboard
-    // is committed UNCONDITIONALLY by TimingModel (it must carry the
-    // arbiter's clear_pending); the scheduler's set_pending is simply
-    // absent because the early-returned evaluate() issued nothing this cycle.
-    if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
+    // Freeze self-gate, reading the sample evaluate() took at the top of this
+    // same tick. On a frozen cycle the scheduler holds — current_output_ keeps
+    // the already-issued instruction (clearing it would lose the issue) and
+    // current_diagnostics_ holds. The scoreboard is committed UNCONDITIONALLY
+    // by TimingModel (it must carry the arbiter's clear_pending); the
+    // scheduler's set_pending is simply absent because the early-returned
+    // evaluate() issued nothing this cycle.
+    if (frozen_this_cycle_.value()) {
         return;
     }
     commit_all();
@@ -1136,6 +1143,7 @@ void WarpScheduler::reset() {
     // fifo_total_pushes_ — the panic-flush cascade restarts (issued - pushed)
     // at zero.
     reset_all();
+    frozen_this_cycle_.reset();
     const size_t bitmap_len =
         compute_writeback_bitmap_len(multiply_pipeline_stages_,
                                      num_multiply_lanes_, num_sfu_lanes_);

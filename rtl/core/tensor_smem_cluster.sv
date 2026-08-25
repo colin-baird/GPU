@@ -168,9 +168,10 @@ module tensor_smem_cluster #(
     // arbiter, consumer = the TMEMRD requester, which holds and retries).
     output logic                                      rd_stall,
 
-    // Backward control in (COMBINATIONAL: producer = the global
-    // writeback-stall freeze, consumer = every register in the TENSOR half —
-    // the scratchpad is structurally exempt, see the header).
+    // Backward control in (REGISTERED backward: producer = the writeback
+    // arbiter's registered stall, asserted = "this cycle is frozen";
+    // consumer = every register in the TENSOR half — the scratchpad is
+    // structurally exempt, see the header).
     input  logic                                      stall,
 
     // =====================================================================

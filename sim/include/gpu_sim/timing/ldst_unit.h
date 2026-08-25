@@ -107,13 +107,13 @@ public:
 
     // Cross-stage addr-gen FIFO accessors. The FIFO lives on TimingModel
     // and is committed in its dedicated ungated cross-stage commit pass.
-    // LdStUnit::evaluate() stages the push gated on
-    // !wb_arbiter_->next_writeback_stall() (the literal simulator
-    // translation of the RTL wr_en && !stall AND-gate);
+    // LdStUnit::evaluate() stages the push gated on its top-of-evaluate sample
+    // of wb_arbiter_->current_writeback_stalled() (the literal simulator
+    // translation of the RTL `wr_en && !wb_stall_q` AND-gate);
     // CoalescingUnit::evaluate() stages the pop unconditionally on its pop
     // decision. Both intents apply atomically pop-then-push at the
-    // cross-stage commit pass. On a stalled cycle: producer's pipeline
-    // registers freeze (LdStUnit's own commit_all() is gated and early-
+    // cross-stage commit pass. On a frozen cycle: the producer's pipeline
+    // registers hold (LdStUnit's own commit_all() is gated and early-
     // returns), so its push is naturally re-staged on the resumed cycle;
     // the consumer's pop still applies, draining the FIFO normally.
     //
@@ -256,13 +256,13 @@ private:
     // Monotonic push counter. Incremented in commit() on the cycle the
     // staged push lands in the cross-stage addr-gen FIFO — the same cycle
     // the op becomes visible to consumers via current_fifo_size(). The
-    // gating is consistent: LdStUnit::evaluate() conditions stage_push on
-    // !writeback_stall (the RTL wr_en mask), and LdStUnit::commit() is
-    // itself gated on the same signal, so push_staged_this_cycle_ is
+    // gating is consistent: LdStUnit::evaluate() conditions stage_push on the
+    // freeze sample (the RTL wr_en mask), and LdStUnit::commit() is
+    // itself gated on that same sample, so push_staged_this_cycle_ is
     // driven iff the FIFO will receive the push at the cross-stage commit
     // pass that runs after this stage's commit.
     //
-    // The increment runs inside this stage's writeback-stall-gated commit
+    // The increment runs inside this stage's freeze-gated commit
     // body (before commit_all() flips the other Regs), so the staged
     // increment lands atomically with the rest of this stage's commit. It
     // is then read cross-stage by WarpScheduler::evaluate() on the NEXT
@@ -274,14 +274,19 @@ private:
 
     // Per-cycle scratch flags for Stats relocation. evaluate() assigns
     // busy_this_cycle_ fresh; accept() sets accepted_this_cycle_. Both
-    // consumed at commit() so a re-evaluated stalled cycle does not
+    // consumed at commit() so a re-evaluated frozen cycle does not
     // double-count ldst_stats.
     Wire<bool> busy_this_cycle_;
     Wire<bool> accepted_this_cycle_;
+    // This cycle's sample of the arbiter's REGISTERED writeback stall, taken
+    // ONCE at the top of evaluate() (spec sec 4.7). Both the evaluate-time push
+    // gate and the commit() self-gate read this sample, so the two can never
+    // disagree and neither depends on the arbiter's sweep position.
+    Wire<bool> frozen_this_cycle_;
     // Per-cycle Wire tracking whether evaluate() staged a push onto the
     // cross-stage addr-gen FIFO. Consumed at commit() to advance
     // fifo_total_pushes_ in lockstep with the push application (commit is
-    // gated on the same writeback stall as the evaluate-time stage_push,
+    // gated on the same freeze sample as the evaluate-time stage_push,
     // so the gating is automatic — if the stage's commit_all() doesn't run,
     // the Wire's de-assert is irrelevant because the counter increment is
     // skipped along with the commit).

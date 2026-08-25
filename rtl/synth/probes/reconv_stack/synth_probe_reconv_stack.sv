@@ -50,6 +50,10 @@
 //          flop-to-flop cycle with a LUTRAM read in the middle, and it is
 //          the price paid for having no refill latency to hide.
 //
+// The freeze is REGISTERED backward: wb_stall_q and was_frozen_q arrive from
+// the arbiter's flop bank, so both are plain registered inputs here and the
+// stimulus flops driving them stand where those replicas stand.
+//
 // HARNESS SHAPE — the standing probe rules (the P35 idiom): shift-chain
 // stimulus, a dont_merge input re-rank (parallel, freely placeable launches —
 // the real faces are the scheduler's ACT rank and opcol's dispatch rank), a
@@ -187,8 +191,8 @@ module synth_probe_reconv_stack (
         .dp_valid_q           (dp_v_q),
         .dp_bundle_q          (dispatch_pkg::dispatch_bundle_t'(
                                    data_r_q[D_BUN +: BUNDLE_W])),
-        .wb_stall             (stall_q),
-        .was_stalled_q        (wass_q),
+        .wb_stall_q           (stall_q),
+        .was_frozen_q         (wass_q),
         .dv_push              (dv_push_q),
         .dv_push_warp         (ctrl_r_q[F_PUSHW +: WARP_W]),
         .dv_push_other_pc     (data_r_q[D_OPC  +: 32]),

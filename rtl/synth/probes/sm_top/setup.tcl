@@ -62,10 +62,10 @@ foreach p {
     outstanding_lsu_q pf_valid_q pf_warp_q pf_cause_q pn_valid pn_warp pn_pc
     pn_cause dp_valid_q dp_op_a_q dp_op_b_q hd0_valid_q hd1_valid_q
     hd_pop ib_full_q diag_q mask_q rdr_valid rdr_warp rdr_target rdr_alu_valid
-    rdr_walk_valid fx_valid_q fx_take dv_valid_q dv_due_q dv_take dv_busy_q
-    gwb_valid_q gwb_accept swb_valid_q swb_take cmt_valid_q cmt_warp_q
-    cmt_dest_q cmt_mask_q wb_stall obs_tmemrd_stall obs_tmemrd_data_valid_q
-    obs_strm_req
+    rdr_walk_valid fx_valid_q fxs_valid_q fx_take dv_valid_q dv_due_q dv_take
+    dv_busy_q gwb_valid_q gwb_accept swb_valid_q swb_take cmt_valid_q
+    cmt_warp_q cmt_dest_q cmt_mask_q wb_stall_q obs_tmemrd_stall
+    obs_tmemrd_data_valid_q obs_strm_req
 } {
     set_instance_assignment -name VIRTUAL_PIN ON -to $p
 }
@@ -75,27 +75,19 @@ foreach p {
 # noise in the pin and STA reports), so it is absent from the list above; the
 # wildcard form is what reaches the elaborated bits.
 set_instance_assignment -name VIRTUAL_PIN ON -to dp_bundle_q*
-# ROUND-2 ROUTABILITY DIVERGENCE (physical assignment, no RTL change). Round 1
-# PLACED at 71,222 ALM / 267 M10K / 270 DSP but the ROUTER terminated on one
-# congestion hot-spot (X85_Y58..X96_Y68, peak 73% vs the 38-49% of every
-# successful cluster probe) with device-wide routing nearly empty (every wire
-# type <= 14%). The two highest-fanout control nets were on general fabric with
-# 15 of 16 global lines idle: `wb_stall` (21,013 endpoints -- the arbiter's
-# stall broadcast, this tree's standing worst broadcast) and `rst_n` (5,406).
-# Promote both onto global networks: removes tens of thousands of local/C4
-# segments from exactly the class of region that failed. Read the slack knowing
-# a global adds ~2-3 ns of insertion delay to each promoted net -- for the
-# synchronous rst_n that is free; for the mid-cycle backward `wb_stall` it is
-# the routability-first posture of a fit-exists probe, re-opened if this node
-# ever campaigns timing.
-# Only the final broadcast LUT rides a global. The wildcard form promoted BOTH
-# synthesis duplicates (`wb_stall~0`, 9 fan-out, feeding `wb_stall~1`, 21K), so
-# every redirect-spine path paid TWO chained ~2.8 ns global insertions in one
-# combinational window; the 9-fan-out hop belongs on fabric. The exact name is
-# a synthesis-duplicate name and is stable while the netlist is: if a resynth
-# renames it, this lands in Ignored Assignments and the route regresses to the
-# round-1 failure -- re-derive the name from the fit report's high-fan-out
-# table rather than widening back to the wildcard.
-set_instance_assignment -name GLOBAL_SIGNAL ON -to "sm_outer_cluster:u_outer|issue_cluster:u_issue|wb_arbiter:u_wb_arbiter|wb_stall~1"
+# ROUTABILITY ASSIGNMENT (physical, no RTL change). This node's routing failure
+# mode is a single congestion hot-spot with device-wide routing nearly empty
+# and almost every global line idle, so its highest-fan-out control nets belong
+# on globals: promoting one removes tens of thousands of local/C4 segments from
+# exactly the class of region that congests. `rst_n` is such a net (~5.4 K
+# endpoints), and a global's ~2-3 ns insertion delay is free on a synchronous
+# reset.
+#
+# The writeback stall carries NO global-network assignment. It leaves
+# `wb_arbiter` as a REGISTERED, per-consumer-replicated flop bank (`STALL_REPL`
+# copies, one per freeze-domain consumer, kept distinct by `dont_merge`), so
+# the broadcast is already split at its source: each replica drives a small
+# fan-out over ordinary fabric routing, and a global would only add insertion
+# delay to a net that no longer needs the reach.
 set_instance_assignment -name GLOBAL_SIGNAL ON -to rst_n
 project_close

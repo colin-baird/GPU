@@ -536,13 +536,12 @@ void SharedMemoryUnit::commit() {
     // persists and re-presents next cycle. The shared-memory completion drains
     // on the first cycle without gather-buffer contention.
     //
-    // The previous gate on wb_arbiter_->next_writeback_stall() created a
-    // FIFO-loss bug: evaluate() stages stage_pop() on shared_mem_fifo_
-    // unconditionally on an idle-pop, but the cross-stage FIFO commit pass
-    // (TimingModel::commit_cross_stage_fifos()) is ungated -- so on a stalled
-    // cycle the pop applied to the FIFO while the unit's set_next() updates
-    // were discarded by the gated commit_all(), silently losing the entry.
-    // See test_shared_memory_unit.cpp "Bug 1 regression" case.
+    // The exemption is also load-bearing against a FIFO-loss hazard: this
+    // unit's evaluate() stages stage_pop() on shared_mem_fifo_ unconditionally
+    // on an idle-pop, and the cross-stage FIFO commit pass
+    // (TimingModel::commit_cross_stage_fifos()) is ungated. A freeze gate here
+    // would let the pop apply to the FIFO while this unit's set_next() updates
+    // were discarded by a gated commit_all(), silently losing the entry.
 
     // Apply a staged release. consume_result() drove next_release_ when the
     // arbiter took our held load result; here we free the slot so a new FIFO

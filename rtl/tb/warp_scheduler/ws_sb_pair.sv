@@ -63,7 +63,7 @@ module ws_sb_pair #(
     input  logic [$clog2(SMEM_FIFO_DEPTH+1):0]     sm_completions_q,
     input  logic                                   sm_store_path_quiescent_q,
     input  logic [1:0]                             par_conflict,
-    input  logic                                   wb_stall,
+    input  logic                                   wb_stall_q,
 
     // ---- scoreboard TB-driven faces ---------------------------------------
     input  logic                                   cmt_valid_q,
@@ -181,7 +181,7 @@ module ws_sb_pair #(
         .pf_warp_q                 (pf_warp_q),
         .pf_cause_q                (pf_cause_q),
         .diag_q                    (diag_q),
-        .wb_stall                  (wb_stall)
+        .wb_stall_q                (wb_stall_q)
     );
 
     scoreboard #(

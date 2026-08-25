@@ -4,7 +4,7 @@
 // ONE process holds the Verilated DUT and a C++ reference side, drives BOTH
 // from the same per-cycle stimulus, and compares every declared output every
 // cycle. The harness owns the three things every unit in this tree shares --
-// the clock, the synchronous active-low reset, and the combinational `stall`
+// the clock, the synchronous active-low reset, and the registered `stall`
 // freeze -- so a unit contributes only four small things: its input vector,
 // its port wiring, its reference, and its legality model.
 //

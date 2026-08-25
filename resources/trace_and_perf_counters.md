@@ -560,7 +560,7 @@ nondecreasing over the file; across streams, compare only within a time base.
 | `TMEM_WRITE` | `<cycle> <row> <half> <last>` | One record per `TMMA` accumulate write **presented** at the TMEM write port (RMW-pipe exit). |
 | `TMEM_OVW` | `<cycle> <row>` | The single overwrite write a `TMEMLD`/`TMEMZ` presents. |
 | `COMPLETION` | `<cycle> <warp> <type>` | The row-22 backward per-warp counter decrement fires. |
-| `STALL` | `<real_cycle>` | The unit was frozen by the global writeback stall (row 16) for that real cycle. |
+| `STALL` | `<real_cycle>` | The unit was frozen by the global writeback stall (row 16) for that real cycle — the same cycle the issue-boundary stream's `WB_STALL` marks (§4.8), since both name the FROZEN cycle rather than the arbitration cycle that raised the equation. |
 
 **`type`** ∈ `TMMA`, `TMEMLD`, `TMEMZ`.
 
@@ -811,9 +811,9 @@ where it lands within the cycle.
 
 **Why no re-emission on a frozen cycle.** The L1 and the backend are never
 frozen, so their hooks run once per real cycle by construction. The copy
-engine *is* gated — both its request write and its staged pop sit behind
-`!wb_arbiter_->next_writeback_stall()` (row 24) — so on a writeback-stalled
-cycle it stages nothing and re-derives identically next cycle, contributing
+engine *is* gated — both its request write and its staged pop sit behind the
+top-of-evaluate sample of `wb_arbiter_->current_writeback_stalled()` (row 24) —
+so on a frozen cycle it stages nothing and re-derives identically next cycle, contributing
 exactly one record at the cycle it actually acts. A miss the L1 *refuses*
 (MSHR file full, port lost) is likewise not an admission and contributes no
 record; the coalescing unit re-stages it and the record appears on the cycle
@@ -957,7 +957,7 @@ with no ready row to write.
 | `SMEM_WRITE` | `<cycle> <row_seq> <group_idx> <last_of_descriptor>` | One conflict-free bank-row group is written under the **committed** grant. |
 | `LINE_ISSUE` | `<cycle> <row_seq> <line_addr> <id>` | The row walker stages one covering line read into the transport's shared request slot (spec §5.3.4, cache priority). |
 | `COMPLETION` | `<cycle> <warp>` | The row-26 backward per-warp counter decrement fires — the descriptor's last scratchpad write committed. |
-| `STALL` | `<real_cycle>` | The unit was frozen by the global writeback stall (row 16) for that real cycle. |
+| `STALL` | `<real_cycle>` | The unit was frozen by the global writeback stall (row 16) for that real cycle — the same cycle the issue-boundary stream's `WB_STALL` marks (§4.8), since both name the FROZEN cycle rather than the arbitration cycle that raised the equation. |
 
 **`mode`** ∈ `LINEAR`, `TILE` (spec §2.7.2). Every other encoding is rejected
 by the issue-time `PANIC_COPY_DESC` gate and can never reach the FIFO; the
@@ -1079,11 +1079,12 @@ it never perturbs any other output.
 
 Two properties distinguish it from the earlier streams:
 
-- **Real-cycle time base.** The arbiter's half of this boundary does not freeze
-  with the front end: on a writeback-stall cycle the port keeps working (the
-  LDST winner drains, spec §4.7) while the scheduler/opcoll/unit registers
-  hold. A frozen logical clock therefore cannot serve both producers, so every
-  record is keyed to the REAL cycle and `WB_STALL` marks the front-end-frozen
+- **Real-cycle time base.** The arbiter's half of this boundary is outside the
+  freeze domain: on a frozen cycle the port keeps working (the LDST winner
+  drains, and a due writeback held over from the preempt drains from the
+  producing unit's skid rank — spec §4.7) while the scheduler/opcoll/unit
+  registers hold. A frozen logical clock therefore cannot serve both producers,
+  so every record is keyed to the REAL cycle and `WB_STALL` marks the FROZEN
   cycles explicitly. A consumer needing the front-end's logical time discounts
   the `WB_STALL` cycles; the arbiter-side records need no join.
 - **Control only, no data.** The timing model is data-free on this path —
@@ -1098,15 +1099,19 @@ Two properties distinguish it from the earlier streams:
 `--issue-boundary-trace=<path>` →
 `TimingTraceOptions::issue_boundary_path` → the `TimingModel` constructor
 instantiates the writer and back-points it into BOTH producers. The staging
-lifecycle is owned by the `WritebackArbiter` because it is sequenced FIRST in
-the evaluate sweep: its `evaluate()` opens the per-cycle window
+lifecycle is owned by the `WritebackArbiter`, which is sequenced FIRST in
+the evaluate sweep (for `next_busy()` and this window): its `evaluate()` opens the per-cycle window
 (`begin_cycle(real)`) and stages the `WB` / `WB_STALL` records; its **ungated**
 `commit()` flushes the window — ungated deliberately, matching the port's own
-never-frozen behavior. The `OperandCollector` stages its `ISSUE` record inside
-its **stall-gated** `commit()` (sequenced before the arbiter's in the commit
-sweep), so a frozen cycle contributes no `ISSUE` record and a re-evaluated
-held op is never double-recorded — the same idempotence argument as its
-`operand_collector_busy_cycles` counter.
+never-frozen behavior. `WB_STALL` is staged on the cycles the arbiter's
+REGISTERED writeback stall (`current_writeback_stalled()`) is high — the FROZEN
+cycle — not on the arbitration cycle that raised the equation one cycle
+earlier; that arbitration event is exported as the
+`fixed_writeback_preempted_cycles` counter instead. The `OperandCollector`
+stages its `ISSUE` record inside its **freeze-gated** `commit()` (sequenced
+before the arbiter's in the commit sweep), so a frozen cycle contributes no
+`ISSUE` record and a re-evaluated held op is never double-recorded — the same
+idempotence argument as its `operand_collector_busy_cycles` counter.
 
 During a panic drain neither producer runs its normal path (the arbiter does
 not evaluate in the panic branch), so panic cycles emit nothing and the
@@ -1143,7 +1148,7 @@ staging site.
 |--------|--------|---------|
 | `ISSUE <cycle> <warp> <pc> <unit> <has_rd> <rd> <rs1> <rs2> <mask>` | unit ∈ ALU/MULTIPLY/DIVIDE/LDST/SFU/SYSTEM/TENSOR/COPY; `has_rd` 0/1; `rd`/`rs1`/`rs2` architectural register indices; `mask` the 32-bit active mask in decimal | The op the operand collector **latched** this cycle — i.e. the scheduler-face presentation cycle, one cycle after the scheduler's issue decision (`N+1` for an issue at `N`). `rs1`/`rs2` are the two resolved GPRF read addresses the §4.4 uniform single-cycle gather reads: for `TMMA` the `rs2` field carries the rd-field source (§4.4's decode-side field mux), and 0-/1-operand ops carry `0` in the unused slots. |
 | `WB <cycle> <src_idx> <unit> <tier> <warp> <rd> <mask>` | `src_idx` the arbiter registration index (0 ALU, 1 MULTIPLY, 2 DIVIDE, 3 SFU, 4 gather file, 5 SharedMemoryUnit — `TimingModel`'s `add_source` order); `tier` ∈ LDST/FIXED/DIV_DUE/DIV_OPP | The port winner **consumed** this cycle (spec §4.7 priority lattice). `rd != 0` implies the scoreboard pending bit for `(warp, rd)` clears visibly on the next cycle (§8). `tier` names the winning lattice tier: `LDST` for either LDST-typed source (disambiguated by `src_idx`), `FIXED` for a ready fixed unit, `DIV_DUE` for a reserved-slot divide drain, `DIV_OPP` for an opportunistic one. |
-| `WB_STALL <cycle>` | — | The global writeback stall asserted this cycle: an LDST-typed source took the port while a due reserved-slot writeback holds (spec §4.7 — never asserted on LDST-vs-LDST contention). Doubles as the frozen-front-end marker: these are exactly the cycles on which no `ISSUE` can land and every front-end register holds. |
+| `WB_STALL <cycle>` | — | The freeze domain held at the edge ending this cycle: the arbiter's REGISTERED writeback stall is high (spec §4.7). It marks the FROZEN cycle, one after the arbitration cycle on which an LDST-typed source took the port while a due reserved-slot writeback had to hold — the equation is never raised on LDST-vs-LDST contention, and the arbitration event itself is counted by `fixed_writeback_preempted_cycles`, not recorded here. Same meaning as the TENSOR/COPY `STALL` records and the RTL's `wb_stall_q`: exactly the cycles on which no `ISSUE` can land and every freeze-domain register holds. The port itself keeps working on these cycles, so a `WB` record may share the cycle. |
 
 #### 4.8.5 What a replay derives from the capture
 
@@ -1152,14 +1157,19 @@ staging site.
   cycle.
 - **Expected outputs**: the arbiter's client-take schedule and GPRF write
   schedule (`WB` — cycle, client index, warp, `rd`, mask), the registered
-  scoreboard-clear pulses (`WB` with `rd != 0`, visible `+1`), and the stall
-  wire's assertion schedule (`WB_STALL`).
+  scoreboard-clear pulses (`WB` with `rd != 0`, visible `+1`), and the
+  registered stall's assertion schedule (`WB_STALL`), which pins the RTL's
+  `wb_stall_q` cycle-for-cycle.
 - **Schedule equalities**: for an `ALU`-unit `ISSUE` at cycle `c` with
   `has_rd` and `rd != 0`, the matching `WB FIXED` appears at `c + 5`
   (opcol-latch to arbiter-consume — the §4.7 issue→consume offset 6 minus the
-  scheduler edge the `ISSUE` record already sits past), displaced only by
-  intervening `WB_STALL` cycles. The MULTIPLY/SFU/DIVIDE offsets follow the
-  §4.7 table the same way.
+  scheduler edge the `ISSUE` record already sits past), displaced only by the
+  cycles the port was actually withheld. Note that a `WB_STALL` cycle does NOT
+  displace the port: the preempted entry drains from the producing unit's skid
+  rank on the first cycle the LDST source releases the port, so the port
+  schedule across a stall is cycle-for-cycle what it is without one (§4.7); it
+  is the `ISSUE` stream that gaps on a `WB_STALL` cycle. The MULTIPLY/SFU/DIVIDE
+  offsets follow the §4.7 table the same way.
 
 What the schema does **not** carry: operand or result values (§4.8.1 — the
 timing model is data-free here), the identity of a losing presenter (the
@@ -1515,7 +1525,8 @@ For the self-contained multi-launch benches (whose harnesses aggregate cycles th
 
 | Field | Meaning |
 |-------|---------|
-| `fixed_writeback_preempted_cycles` | Cycles a ready DUE reserved-slot writeback was the preempted loser at the writeback port because a higher-priority LOAD took it. The due writeback is either a fixed-latency unit (ALU, MUL, SFU) **or a divide whose reserved slot is this cycle** (a due divide counts as a reserved fixed writeback). The arbiter asserts a one-cycle writeback stall for that cycle (the loser holds and retires the next logical cycle). This is the ONLY remaining GLOBAL writeback-stall source — the divide never preempts a fixed unit (it waits in its completion slot instead), so a divide finishing alongside a fixed retire does not increment this counter. The scheduler's binding writeback bitmap (which DIVIDE now joins) makes fixed-vs-fixed and fixed-vs-due-divide contention impossible. With the SHLD reserved-writeback gate (spec §4.3) landing reserved shared-memory completions in bitmap-protected slots, the preemptors that still increment this counter are the gather buffer (global loads) and unreserved/late shared-memory completions. |
+| `fixed_writeback_preempted_cycles` | Cycles a ready DUE reserved-slot writeback was the preempted loser at the writeback port because a higher-priority LOAD took it — the **arbitration** event, counted on the cycle the collision happens. The due writeback is either a fixed-latency unit (ALU, MUL, SFU) on its selected face **or a divide whose reserved slot is this cycle** (a due divide counts as a reserved fixed writeback). The arbiter registers that event, so the freeze it causes lands on the FOLLOWING cycle (spec §4.7) and is counted separately by `writeback_frozen_cycles`; the preempted entry itself moves to the producing unit's skid rank on the same edge and drains from there on the first cycle the port frees, so the port schedule is unchanged. This is the ONLY GLOBAL writeback-stall source — the divide never preempts a fixed unit (it waits in its completion slot instead), so a divide finishing alongside a fixed retire does not increment this counter. The scheduler's binding writeback bitmap (which DIVIDE joins) makes fixed-vs-fixed contention impossible and confines fixed-vs-due-divide coincidence to a stall boundary. With the SHLD reserved-writeback gate (spec §4.3) landing reserved shared-memory completions in bitmap-protected slots, the preemptors that still increment this counter are the gather buffer (global loads) and unreserved/late shared-memory completions. |
+| `writeback_frozen_cycles` | Cycles the freeze domain actually HELD — the cycles on which the arbiter's REGISTERED writeback stall was high and no `ISSUE` could land (spec §4.7). One frozen cycle per preempt event, one cycle later, so on a completed run this equals `fixed_writeback_preempted_cycles` by construction; the two are counted separately because they name different cycles. This is the counter the issue-boundary `WB_STALL` record (§4.8) marks, and the one to divide by `total_cycles` for the machine's stall duty. |
 | `smem_wb_reserved` | Shared loads that claimed a writeback-bitmap slot at issue under the SHLD reserved-writeback gate (spec §4.3): the fast-path predicate held (path empty, or every in-flight shared op a reserved load on schedule) and the slot was free. |
 | `smem_wb_reserved_hits` | Reserved shared loads whose drain completed by the reserved slot — the result then drains at exactly its protected slot (a completion arriving early is withheld to the slot; the hold cycles land in `smem_wb_reserved_hold_cycles`). |
 | `smem_wb_reserved_late` | Reserved shared loads that MISSED their slot (a bank conflict, streamer read-port ownership, or queueing the issue-time predicate could not see) and fell back to the preempting drain. Every late load left an expired bitmap slot unused; a persistently high ratio against `smem_wb_reserved` means the fast-path distance no longer matches the configured scratchpad geometry. |

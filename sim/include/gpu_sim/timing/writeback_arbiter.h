@@ -35,13 +35,17 @@ public:
     // RESERVED-slot writeback: it reserves a worst-case bitmap slot at issue
     // exactly like a fixed unit, but buffers its early-finished result in a
     // single completion slot that can drain into an idle port ahead of the
-    // reserved slot. ALU/MULTIPLY/TLOOKUP are the fixed-latency units (TMEMRD retires
+    // reserved slot. ALU/MULTIPLY/SFU are the fixed-latency units (TMEMRD retires
     // as an ordinary ALU-path source). There is no separate accumulator
     // port: TMMA/TMEMLD/TMEMZ run on the TENSOR orchestrator, which never
     // registers here at all -- it is the sole TMEM writer and writes it
     // directly (spec sec 4.6.1, 4.7). Priority lattice: Load (single winner
     // among LDST sources) > {reserved fixed writeback, due divide} >
-    // opportunistic divide drain (see evaluate()).
+    // opportunistic divide drain (see evaluate()). The fixed-latency units
+    // present their SELECTED face — the skid rank while the registered stall
+    // is high, the result rank while it is low — so the arbiter's fixed pick
+    // reads current_has_result() / consume_result() exactly as before and the
+    // one-hot-or-zero invariant holds on the selected set (spec sec 4.7).
     void add_source(ExecutionUnit* unit);
 
     // The writeback that happened this cycle (for stats/trace).
@@ -51,7 +55,10 @@ public:
     // COMBINATIONAL backward — asserted whenever the arbiter is doing work
     // this cycle (either picked a winner during evaluate, OR a source has a
     // committed result waiting). wb_arbiter is sweep-position #1, so every
-    // consumer is downstream and reads this backward. Used by:
+    // consumer is downstream and reads this backward. This is one of the two
+    // surviving reasons the arbiter keeps that sweep position (the other is
+    // the boundary-trace window below); the writeback stall itself no longer
+    // needs it, being registered. Used by:
     //   - TimingModel::is_idle() / pipeline_drained() (post-commit).
     //   - TimingModel::execution_units_drained() (mid-tick — invoked by
     //     PanicController::evaluate() via the wired drained query).
@@ -63,71 +70,83 @@ public:
     bool next_busy() const;
     uint32_t ready_source_count() const;
 
-    // Combinational-backward writeback stall. A single-slot signal, reset
-    // at the top of every evaluate(), asserted-blocking polarity. It is true
-    // for the remainder of the cycle when a load takes the GPRF port while a
-    // DUE writeback (a ready fixed unit OR a divide whose reserved slot is
-    // this cycle) must hold. (A divide does not preempt a fixed unit — it
-    // waits in its completion slot instead — so a merely-buffered, not-due
-    // divide result is not a loser.) This is the ONLY writeback-stall source
-    // now that the accumulator port is gone (TMMA/TMEMLD/TMEMZ never present
-    // at this arbiter at all, spec sec 4.6.1/4.7).
-    // Every issue/execute stage and OperandCollector reads this at the top of
-    // commit() and self-gates; the WarpScheduler reads it at the top of
-    // evaluate() (early-return) and also gates commit(). The displaced due
-    // writeback retries the next logical cycle. The arbiter is sequenced FIRST
-    // in the evaluate sweep so the signal is readable same-cycle by every
-    // consumer. The GPRF reserved-slot drains gate on this signal (retained
-    // for shape symmetry, though moot now that a load preempt is the only
-    // stall source and those branches are unreached when a load is present).
-    // COMBINATIONAL backward, `next_` prefix per the
-    // cross-stage accessor naming discipline. Backed by Wire<bool>; this
-    // accessor is a one-line forwarder to wire_.value().
-    bool next_writeback_stall() const { return writeback_stall_.value(); }
-
-    // REGISTERED backward accessor exposing whether the PREVIOUS cycle's
-    // writeback was stalled. Consumed by execution units (today: ALUUnit)
-    // to dedup once-per-instruction side-effects that would otherwise
-    // multi-fire on stall-induced re-evaluations:
+    // REGISTERED-backward writeback stall (spec sec 4.7). The stall EQUATION
+    // — a load taking the GPRF port while a DUE writeback (a ready fixed unit
+    // on the selected face OR a divide whose reserved slot is this cycle) must
+    // hold — is combinational over registered faces exactly as every other
+    // arbitration term, but it is REGISTERED before it leaves the arbiter:
+    // this accessor reports the equation as it stood at the PREVIOUS cycle,
+    // and that is the cycle the freeze domain holds on. (A divide does not
+    // preempt a fixed unit — it waits in its completion slot instead — so a
+    // merely-buffered, not-due divide result is not a loser.) An LDST-over-due
+    // collision is the ONLY writeback-stall source; TMMA/TMEMLD/TMEMZ never
+    // present at this arbiter at all (spec sec 4.6.1/4.7).
     //
-    //     if (!wb_arbiter_->current_was_stalled_last_cycle()) {
+    // Every freeze-domain member samples this ONCE at the top of its
+    // evaluate() into a per-cycle scratch Wire and gates both its evaluate-time
+    // advancement and its commit() on that sample, so no consumer depends on
+    // where the arbiter sits in either sweep. The displaced due writeback
+    // drains from the producing unit's SKID rank — which the arbiter selects
+    // while this signal is high — on the first cycle the LDST source releases
+    // the port, so the port schedule is cycle-for-cycle what it would be with
+    // no stall at all.
+    //
+    // Asserted-blocking polarity; `current_` prefix per the cross-stage
+    // accessor naming discipline. Backed by PulseReg<bool>: a cycle on which
+    // the equation is silent latches false.
+    bool current_writeback_stalled() const {
+        return writeback_stalled_.current();
+    }
+
+    // REGISTERED backward accessor exposing whether the edge ending the
+    // PREVIOUS cycle was frozen — one rank behind current_writeback_stalled().
+    // Consumed by execution units (today: ALUUnit) to dedup once-per-
+    // instruction side-effects that would otherwise multi-fire on
+    // freeze-induced re-evaluations:
+    //
+    //     if (!wb_arbiter_->current_was_frozen_last_cycle()) {
     //         // fire once-per-branch side-effects
     //     }
     //
-    // Why this works: stalls gate both the scheduler's commit AND opcoll's
-    // commit, so a stalled cycle holds opcoll's current_output_ unchanged.
-    // If was_stalled_last_cycle is true, opcoll is publishing the SAME op
-    // the unit processed last cycle — by construction. A new op cannot
-    // reach the unit's resolve stage until at least one non-stalled cycle
-    // has fired, releasing opcoll's hand-off. So the signal exactly tracks
-    // "this cycle is a repeat-evaluation" with no false positives.
-    bool current_was_stalled_last_cycle() const {
-        return was_stalled_last_cycle_.current();
+    // Why this works: a frozen cycle gates both the scheduler's commit AND
+    // opcoll's commit, so it holds opcoll's current_output_ unchanged. If the
+    // previous edge was frozen, opcoll is publishing the SAME op the unit
+    // processed last cycle — by construction. A new op cannot reach the unit's
+    // resolve stage until at least one unfrozen cycle has fired, releasing
+    // opcoll's hand-off. So the signal exactly tracks "this cycle is a
+    // repeat-evaluation" with no false positives, and the side-effects fire on
+    // the FIRST cycle an op is presented rather than the last cycle of a hold.
+    bool current_was_frozen_last_cycle() const {
+        return was_frozen_last_cycle_.current();
     }
 
     // ISSUE/WRITEBACK boundary capture (issue_boundary_trace.h). OBSERVATION
     // ONLY: null in ordinary runs. The arbiter OWNS the shared writer's
     // per-cycle staging window: evaluate() (sweep position #1) opens it and
     // stages the WB / WB_STALL records; the ungated commit() flushes it --
-    // ungated deliberately, because the port itself keeps working on a
-    // stalled cycle (the LDST winner drains) and the stream's schema records
-    // that fact rather than freezing with the front end.
+    // ungated deliberately, because the port itself keeps working on a frozen
+    // cycle (the LDST winner drains, and a held due drains from a skid rank)
+    // and the stream's schema records that fact rather than freezing with the
+    // front end. Owning the window is the second surviving reason the arbiter
+    // is sequenced first in the evaluate sweep.
     void set_boundary_trace(IssueBoundaryTraceWriter* trace) {
         boundary_trace_ = trace;
     }
     void set_sim_cycle(const uint64_t* cycle) { sim_cycle_ = cycle; }
 
 private:
-    // Counts fixed-latency sources (ALU/MULTIPLY/TLOOKUP) presenting a result
-    // this cycle. The DivideUnit is excluded here (its reserved-slot drain is
-    // detected via current_writeback_due()); the scheduler's binding writeback
-    // bitmap guarantees this is <= 1 AND that a due divide never coincides
-    // with a fixed unit. An assert in evaluate() is the live check that the
-    // scheduler's runtime issue->writeback offsets are exact.
+    // Counts fixed-latency sources (ALU/MULTIPLY/SFU) presenting a result on
+    // their SELECTED face this cycle — each unit's current_has_result()
+    // already resolves skid-rank-while-frozen vs. result-rank-while-running,
+    // so this counts the one-hot-or-zero selected set. The DivideUnit is
+    // excluded here (its reserved-slot drain is detected via
+    // current_writeback_due()); the scheduler's binding writeback bitmap
+    // guarantees this is <= 1. An assert in evaluate() is the live check that
+    // the scheduler's runtime issue->writeback offsets are exact.
     uint32_t count_fixed_with_result() const;
-    // The single fixed-latency source (ALU/MULTIPLY/TLOOKUP) with a result
-    // this cycle, or nullptr. The DivideUnit is excluded (handled via the
-    // due/opportunistic tiers).
+    // The single fixed-latency source (ALU/MULTIPLY/SFU) whose selected face
+    // carries a result this cycle, or nullptr. The DivideUnit is excluded
+    // (handled via the due/opportunistic tiers).
     ExecutionUnit* first_fixed_with_result() const;
 
     Scoreboard& scoreboard_;                  // back-pointer
@@ -141,25 +160,35 @@ private:
     //   - commit() flips current_ = next_ (via commit_all()).
     //   - current_committed_entry() reads entry_.current().
     Reg<std::optional<WritebackEntry>> entry_;
-    // COMBINATIONAL-backward writeback stall. drive(true) on a load-vs-fixed
-    // preempt; reset() at the top of every evaluate() and from reset(). Not
-    // enrolled via register_state (Wire is not a RegBase). Consumers read
-    // via next_writeback_stall().
-    Wire<bool> writeback_stall_;
+    // The stall EQUATION, arbiter-internal. drive(true) on a load-vs-due
+    // preempt; reset() at the top of every evaluate() and from reset(). It
+    // never leaves this class: it is the D input of writeback_stalled_ below,
+    // and the arbitration event it names is exported as the
+    // Stats::fixed_writeback_preempted_cycles counter. Not enrolled via
+    // register_state (Wire is not a RegBase).
+    Wire<bool> writeback_stall_event_;
     // COMBINATIONAL-backward arbiter-busy signal. Drive(true) at the end of
     // evaluate() when a winner was picked (i.e. some source had a committed
     // result). reset() at top of evaluate (top-of-evaluate convention, like
-    // writeback_stall_). Consumers read via next_busy().
+    // writeback_stall_event_). Consumers read via next_busy().
     Wire<bool> busy_;
-    // REGISTERED stall history. At end of every evaluate,
-    // set_next(writeback_stall_.value()). Commit flips. On the NEXT cycle,
-    // current() reflects this cycle's stall — i.e., "was the previous cycle
-    // stalled?" Consumed by execution units via
-    // current_was_stalled_last_cycle() to dedup repeat-evaluations of
-    // stall-held ops. Enrolled via register_state(...). The arbiter's
-    // commit is itself ungated, so this Reg flips every cycle regardless of
-    // stall.
-    Reg<bool> was_stalled_last_cycle_;
+    // The REGISTERED writeback stall — the freeze the whole domain consumes.
+    // evaluate() calls set_next(true) on the collision branch; the arbiter's
+    // UNGATED commit latches it, and PulseReg's silence-latches-false
+    // semantics de-assert it on any cycle the equation did not fire. So
+    // current() at cycle w is the equation as it stood at cycle w-1, and w is
+    // the cycle the domain holds. Read by every consumer via
+    // current_writeback_stalled(). Enrolled via register_state(...).
+    PulseReg<bool> writeback_stalled_;
+    // The dedup rank: one register behind writeback_stalled_. At the end of
+    // every evaluate, set_next(writeback_stalled_.current()); the ungated
+    // commit flips it. On the NEXT cycle current() answers "was the edge that
+    // ended the previous cycle frozen?" — i.e. "is this evaluate a
+    // re-presentation of the same op?" Consumed by execution units via
+    // current_was_frozen_last_cycle(). Enrolled via register_state(...); the
+    // arbiter's commit is itself ungated, so this Reg flips every cycle
+    // regardless of the freeze.
+    Reg<bool> was_frozen_last_cycle_;
 };
 
 } // namespace gpu_sim

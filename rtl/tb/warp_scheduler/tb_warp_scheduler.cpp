@@ -104,10 +104,10 @@
 //      predicted writeback cycle is already claimed is refused — including the
 //      divide-vs-ALU case 271 cycles apart, and the MULTIPLY-vs-SHLD pair one
 //      cycle apart, which is the only pair the in-flight bypass has to carry.
-//   5. THE FREEZE IS TOTAL AND THE SCOREBOARD IS OUTSIDE IT. On a stalled
-//      cycle nothing in the scheduler moves — no rank evaluates — and the
-//      issue face holds, while the scoreboard's completion decrements land on
-//      schedule.
+//   5. THE FREEZE IS TOTAL AND THE SCOREBOARD IS OUTSIDE IT. On a frozen
+//      cycle — `wb_stall_q` high — nothing in the scheduler moves, no rank
+//      evaluates, and the issue face holds, while the scoreboard's completion
+//      decrements land on schedule.
 //   6. §8's SET RULE, INCLUDING THE ONE SUPPRESSION. `has_rd && rd != 0`,
 //      minus a fully inactive GLOBAL LOAD — whose outstanding-LSU count is
 //      still taken, because its entry-retire will still release it.
@@ -235,7 +235,7 @@ public:
         d.sm_completions_q = 0;
         d.sm_store_path_quiescent_q = 1;
         d.par_conflict = 0;
-        d.wb_stall = 0;
+        d.wb_stall_q = 0;
         d.cmt_valid_q = 0;
         d.cmt_warp_q = 0;
         d.cmt_dest_q = 0;
@@ -2271,7 +2271,7 @@ TEST_CASE("WarpScheduler: a deactivated warp is excluded from eligibility",
 // simulator test covers
 // ===========================================================================
 
-TEST_CASE("WarpScheduler: a stalled cycle freezes issue and holds the face",
+TEST_CASE("WarpScheduler: a frozen cycle stops issue and holds the face",
           "[rtl][warp_scheduler]") {
     Pair p;
     p.no_heads();
@@ -2281,7 +2281,7 @@ TEST_CASE("WarpScheduler: a stalled cycle freezes issue and holds the face",
     REQUIRE(p.popped());
     // ONE further cycle carries the selection through its ACT rank, and the
     // issue face is registered at that cycle's edge. The same cycle is a second
-    // candidate's ELIG rank, so when the stall arrives its verdict is already
+    // candidate's ELIG rank, so when the freeze arrives its verdict is already
     // registered and only the selection is left to take.
     p.no_heads();
     p.one(1, alu(7));
@@ -2289,11 +2289,11 @@ TEST_CASE("WarpScheduler: a stalled cycle freezes issue and holds the face",
     REQUIRE(p.face_valid());
     const uint32_t held_pc = p.bundle_pc();
 
-    // A stall arrives with that verdict standing. No rank evaluates, nothing
-    // pops, nothing is claimed, and the face holds the instruction already
-    // presented — clearing it would lose the issue, which is why the stall is
-    // global.
-    p.d.wb_stall = 1;
+    // The freeze arrives with that verdict standing. No rank evaluates,
+    // nothing pops, nothing is claimed, and the face holds the instruction
+    // already presented — clearing it would lose the issue, which is why the
+    // freeze is global.
+    p.d.wb_stall_q = 1;
     for (int i = 0; i < 3; i++) {
         p.settle();
         CHECK(p.d.hd_pop == 0u);
@@ -2308,67 +2308,67 @@ TEST_CASE("WarpScheduler: a stalled cycle freezes issue and holds the face",
     p.cycle();
     CHECK(p.d.logical_cycle_q == lc_frozen);
 
-    // The stall clears and the held cycle re-evaluates identically: the verdict
-    // survived the freeze, so the selection lands on the very first non-frozen
+    // The freeze clears and the held cycle re-evaluates identically: the
+    // verdict survived it, so the selection lands on the very first non-frozen
     // cycle.
-    p.d.wb_stall = 0;
+    p.d.wb_stall_q = 0;
     p.cycle();
     REQUIRE(p.popped());
     CHECK(p.issued_warp() == 1u);
     CHECK(p.d.logical_cycle_q == lc_frozen + 1);
 }
 
-TEST_CASE("WarpScheduler: a stall freezes barrier arrival, park and release",
+TEST_CASE("WarpScheduler: a freeze holds barrier arrival, park and release",
           "[rtl][warp_scheduler]") {
     // §4.9's last bullet: the arrival, park and release logic ride the same
     // gated commit as the rest of the issue stage.
     Pair p;
-    // (a) ARRIVAL is frozen: a BARRIER presented under a stall is not even
-    //     evaluated, let alone selected, so its warp does not park.
+    // (a) ARRIVAL is frozen: a BARRIER presented on a frozen cycle is not
+    //     even evaluated, let alone selected, so its warp does not park.
     p.no_heads();
     p.head2(0, barrier(), alu(0));
-    p.d.wb_stall = 1;
+    p.d.wb_stall_q = 1;
     p.cycles(3);
     CHECK(p.d.hd_pop == 0u);
-    p.d.wb_stall = 0;
+    p.d.wb_stall_q = 0;
     p.cycle();                 // the ELIG rank the freeze denied it
     CHECK(p.popped() == false);
     p.cycle();
     CHECK(p.popped());
-    CHECK(p.diag(0) == ISO_AT_BARRIER);  // it parks now, not during the stall
+    CHECK(p.diag(0) == ISO_AT_BARRIER);  // it parks now, not while frozen
 
-    // (b) PARK survives a stall: warp 0's post-barrier op stands behind the
-    //     barrier under a stall and after it, and stays parked either way.
-    p.d.wb_stall = 1;
+    // (b) PARK survives a freeze: warp 0's post-barrier op stands behind the
+    //     barrier while frozen and after it, and stays parked either way.
+    p.d.wb_stall_q = 1;
     p.cycles(2);
-    p.d.wb_stall = 0;
+    p.d.wb_stall_q = 0;
     p.cycle();
     CHECK(p.popped() == false);
     CHECK(p.diag(0) == ISO_AT_BARRIER);
 
-    // (c) RELEASE is frozen: bring the other seven in, then stall. Nothing
-    //     releases until the stall clears.
+    // (c) RELEASE is frozen: bring the other seven in, then freeze. Nothing
+    //     releases until the freeze clears.
     for (int w = 1; w < kNumWarps; w++) p.head2(w, barrier(), alu(0));
     p.prime();
     for (int i = 0; i < 7; i++) {
         p.cycle();
         REQUIRE(p.popped());
     }
-    p.d.wb_stall = 1;
+    p.d.wb_stall_q = 1;
     p.cycles(3);
     CHECK(p.popped() == false);
     for (int w = 0; w < kNumWarps; w++) CHECK(p.diag(w) == ISO_AT_BARRIER);
-    p.d.wb_stall = 0;
+    p.d.wb_stall_q = 0;
     p.cycle();
     CHECK(p.popped());
 }
 
-TEST_CASE("WarpScheduler: counter decrements land on stalled cycles and release their gates",
+TEST_CASE("WarpScheduler: counter decrements land on frozen cycles and release their gates",
           "[rtl][warp_scheduler]") {
-    // §8: the scoreboard commits UN-GATED — it has no stall pin at all — so a
-    // completion pulse presented during a stalled cycle is consumed exactly
-    // once, on that cycle. The increments cannot collide with it because
-    // increments happen at issue and issue is what the stall freezes.
+    // §8: the scoreboard commits UN-GATED — it has no freeze pin at all — so
+    // a completion pulse presented on a frozen cycle is consumed exactly once,
+    // on that cycle. The increments cannot collide with it because increments
+    // happen at issue and issue is what the freeze holds.
     Pair p;
     // Build up all three counters: 2 tensor, 2 copy, 2 LSU entries.
     p.no_heads();
@@ -2389,8 +2389,8 @@ TEST_CASE("WarpScheduler: counter decrements land on stalled cycles and release 
     CHECK(p.copy_cnt(0) == 2);
     CHECK(p.lsu_cnt(0) == 2);
 
-    // Now stall, and drive every completion family during the stall.
-    p.d.wb_stall = 1;
+    // Now freeze, and drive every completion family while frozen.
+    p.d.wb_stall_q = 1;
 
     p.d.tcomp_valid = 1;
     p.d.tcomp_warp = 0;
@@ -2405,7 +2405,7 @@ TEST_CASE("WarpScheduler: counter decrements land on stalled cycles and release 
     p.d.ccomp_valid_q = 0;
     p.d.gdec_valid = 0;
     p.d.eret_valid_q = 0;
-    // One tensor, one copy, and BOTH LSU edges landed on the stalled cycle.
+    // One tensor, one copy, and BOTH LSU edges landed on the frozen cycle.
     CHECK(p.tensor_cnt(0) == 1);
     CHECK(p.copy_cnt(0) == 1);
     CHECK(p.lsu_cnt(0) == 0);
@@ -2418,16 +2418,16 @@ TEST_CASE("WarpScheduler: counter decrements land on stalled cycles and release 
     CHECK(p.tensor_cnt(0) == 0);
     CHECK(p.copy_cnt(0) == 0);
 
-    // The gates the counters drive release on the first non-stalled scan —
+    // The gates the counters drive release on the first non-frozen scan —
     // which for a face the freeze never let the ELIG rank see is the SECOND
     // non-frozen cycle, the first being that evaluation.
     const uint32_t diag_before = p.diag(0);
     p.one(0, twait(0));
     p.cycles(2);
-    // Still stalled: no rank ran, so the plane holds its pre-stall value rather
-    // than diagnosing the TWAIT at all.
+    // Still frozen: no rank ran, so the plane holds its pre-freeze value
+    // rather than diagnosing the TWAIT at all.
     CHECK(p.diag(0) == diag_before);
-    p.d.wb_stall = 0;
+    p.d.wb_stall_q = 0;
     p.cycle();
     p.cycle();
     CHECK(p.diag(0) == ISO_ISSUED);
@@ -2468,10 +2468,11 @@ TEST_CASE("WarpScheduler: the x0-drop edge releases the §4.3 LSU gate",
     p.d.gxd_valid_q = 0;
     CHECK(p.lsu_cnt(0) == 0);
 
-    // And the drop stands on a STALLED cycle: the gather file takes no stall
-    // of any kind, so unlike the release (which cannot fire while the arbiter
-    // is stalling, since a stalling arbiter grants nothing) the drop really
-    // does arrive here, and is consumed exactly once.
+    // And the drop stands on a FROZEN cycle: the gather file carries no
+    // freeze pin of any kind, so the drop arrives on the frozen cycle it is
+    // presented on and is consumed exactly once — the counter's decrement arms
+    // sit outside the freeze even though every issue-side increment is inside
+    // it.
     p.no_heads();
     p.feed(0, {gstore()});
     p.prime();
@@ -2479,7 +2480,7 @@ TEST_CASE("WarpScheduler: the x0-drop edge releases the §4.3 LSU gate",
     p.no_heads();
     p.cycles(2);
     REQUIRE(p.lsu_cnt(0) == 1);
-    p.d.wb_stall = 1;
+    p.d.wb_stall_q = 1;
     p.d.gxd_valid_q = 1;
     p.d.gxd_warp_q = 0;
     p.cycle();
@@ -2487,7 +2488,7 @@ TEST_CASE("WarpScheduler: the x0-drop edge releases the §4.3 LSU gate",
     CHECK(p.lsu_cnt(0) == 0);
     p.cycle();
     CHECK(p.lsu_cnt(0) == 0);
-    p.d.wb_stall = 0;
+    p.d.wb_stall_q = 0;
 }
 
 // ===========================================================================
@@ -3010,7 +3011,7 @@ TEST_CASE("WarpScheduler: padding fetched behind a terminating ECALL raises no f
 
 TEST_CASE("WarpScheduler: the ECALL carve-out survives a writeback-stall freeze",
           "[rtl][warp_scheduler]") {
-    // §4.3's freeze holds a decision rather than replaying it, so a stall
+    // §4.3's freeze holds a decision rather than replaying it, so a freeze
     // landing between the ECALL's selection and its ACT rank moves the
     // retirement to the first non-frozen cycle — which is the SAME cycle the
     // padding is selected on. The carve-out must still cover it: a retirement
@@ -3024,11 +3025,11 @@ TEST_CASE("WarpScheduler: the ECALL carve-out survives a writeback-stall freeze"
     REQUIRE(p.popped());
     CHECK(p.issued_warp() == 3u);
 
-    p.d.wb_stall = 1;
+    p.d.wb_stall_q = 1;
     p.cycles(3);                        // nothing evaluates, decides or acts
     CHECK(p.popped() == false);
     CHECK(p.d.pf_valid_q == 0);
-    p.d.wb_stall = 0;
+    p.d.wb_stall_q = 0;
 
     p.cycle();                          // SELECT: the padding / ACT: the ECALL
     REQUIRE(p.popped());

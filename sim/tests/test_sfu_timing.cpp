@@ -123,8 +123,8 @@ TEST_CASE("SfuUnit: writeback bitmap length is DIV-dominated", "[timing][sfu]") 
 // ---------------------------------------------------------------------------
 // Per-function instruction-stat mapping (spec §2.3: "TLOOKUP is function ID 0";
 // SfuUnit routes SFU ops to func_instructions[imm12[3:0]]). Each accept bumps
-// exactly one per-function counter, at commit(), gated so a stalled re-eval
-// does not double count.
+// exactly one per-function counter, at commit(), gated so a re-evaluated
+// frozen cycle does not double count.
 // ---------------------------------------------------------------------------
 TEST_CASE("SfuUnit: per-function stats map TLOOKUP->0 and SFU->func_id", "[timing][sfu]") {
     Stats stats;
@@ -164,8 +164,9 @@ TEST_CASE("SfuUnit: per-function stats map TLOOKUP->0 and SFU->func_id", "[timin
 // ---------------------------------------------------------------------------
 // busy_cycles accrues exactly occupancy per op and instructions exactly once
 // per accept — at commit(), not accept()/evaluate(). Binds the "increment once
-// per accept, gated by writeback stall" claim at the non-stalled baseline;
-// the stalled-cycle no-double-count is bound in test_instruction_latency.cpp.
+// per accept, gated by the registered writeback stall" claim at the unfrozen
+// baseline; the frozen-cycle no-double-count is bound in
+// test_instruction_latency.cpp.
 // ---------------------------------------------------------------------------
 TEST_CASE("SfuUnit: busy_cycles accrues exactly occupancy, instructions once", "[timing][sfu]") {
     Stats stats;

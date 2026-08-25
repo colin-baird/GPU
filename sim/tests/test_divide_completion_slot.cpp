@@ -19,7 +19,9 @@
 //     drains
 //   - exactly-once writeback over a divide stream
 //   - issue-order retirement (a structural consequence of the single slot)
-//   - the 3-way arbitration edges and counter increment-timing precision
+//   - the pairwise arbitration edges (including the load-over-due preempt and
+//     its drain on the following FROZEN cycle) and counter increment-timing
+//     precision
 //
 // ANTI-ORACLE NOTE. The functional model pre-populates register results, so a
 // test that only reads a destination register proves nothing about timing.
@@ -302,13 +304,26 @@ TEST_CASE("DivideUnit: a divide is never written back before it is due when the 
     h.div.commit();
 
     int divide_drains = 0;
-    int stall_cycles = 0;
-    for (uint32_t c = 1; c <= kDivideWorstCompute + 12; ++c) {
+    int event_cycles = 0;
+    int frozen_cycles = 0;
+    bool prev_event = false;
+    const uint32_t kLastCycle = kDivideWorstCompute + 12;
+    for (uint32_t c = 1; c <= kLastCycle; ++c) {
         h.inject_load();  // saturate forever
         h.div.seed_next();
         h.scoreboard.seed_next();
+        // The stall is REGISTERED (spec sec 4.7): the freeze the divide's
+        // commit() consumes this cycle is the PREVIOUS cycle's equation. Bind
+        // that relation directly — a same-cycle freeze fails here.
+        const bool frozen = h.arbiter.current_writeback_stalled();
+        CAPTURE(c);
+        REQUIRE(frozen == prev_event);
+        if (frozen) ++frozen_cycles;
+        const uint64_t preempted_before = h.stats.fixed_writeback_preempted_cycles;
         h.arbiter.evaluate();
-        if (h.arbiter.next_writeback_stall()) ++stall_cycles;
+        prev_event =
+            h.stats.fixed_writeback_preempted_cycles > preempted_before;
+        if (prev_event) ++event_cycles;
         h.div.evaluate();
         h.arbiter.commit();
         h.div.commit();
@@ -320,9 +335,14 @@ TEST_CASE("DivideUnit: a divide is never written back before it is due when the 
     REQUIRE(h.div.current_has_result());                 // still held, not dropped
     REQUIRE(h.div.current_writeback_due());              // and still due
     REQUIRE(h.div.current_busy());                       // and still occupying the unit
-    REQUIRE(stall_cycles >= 1);                          // load-over-due stall fired
-    // Each stall is a fixed-writeback (due-divide) preemption.
-    REQUIRE(h.stats.fixed_writeback_preempted_cycles == static_cast<uint64_t>(stall_cycles));
+    REQUIRE(event_cycles >= 1);                          // load-over-due equation fired
+    // Each event is a fixed-writeback (due-divide) preemption.
+    REQUIRE(h.stats.fixed_writeback_preempted_cycles == static_cast<uint64_t>(event_cycles));
+    // One frozen cycle per event — except the LAST event, whose freeze lands on
+    // the cycle after the loop ended. That off-by-one IS the registration.
+    REQUIRE(prev_event);                                 // the final cycle raised one
+    REQUIRE(frozen_cycles == event_cycles - 1);
+    REQUIRE(h.stats.writeback_frozen_cycles == static_cast<uint64_t>(frozen_cycles));
     REQUIRE(h.stats.divide_reserved_drain_count == 0);
     REQUIRE(h.stats.divide_opportunistic_drain_count == 0);
 }
@@ -515,9 +535,11 @@ TEST_CASE("DivideUnit: divides retire in issue order (accept gated on the drain)
 }
 
 // ===========================================================================
-// Arbitration-lattice 3-way and pairwise edges that the existing suite does
-// not force. Each forces EXACTLY the contending sources in one cycle and
-// asserts the winner AND the loser's absence.
+// Arbitration-lattice pairwise edges that the existing suite does not force.
+// Each forces EXACTLY the contending sources in one cycle and asserts the
+// winner AND the loser's absence — then, where a preempt happened, the cycle
+// the loser actually drains on (the registered stall makes that the FOLLOWING,
+// frozen, cycle; the port itself never freezes).
 // ===========================================================================
 
 TEST_CASE("WritebackArbiter: due divide drains when neither load nor fixed contend (tier 3)",
@@ -557,20 +579,31 @@ TEST_CASE("WritebackArbiter: due divide drains when neither load nor fixed conte
     REQUIRE_FALSE(h.scoreboard.current_pending(0, 5));
 }
 
-TEST_CASE("WritebackArbiter: 3-way load+fixed+due-divide is impossible; load beats due divide",
+TEST_CASE("WritebackArbiter: load beats a DUE divide; the held divide drains on "
+          "the frozen cycle",
           "[divide][timing][arbiter]") {
-    // A genuine 3-way is forbidden by the scheduler bitmap (the arbiter asserts
-    // !(fixed && div_due)). We therefore force the two REALIZABLE contenders the
-    // existing suite leaves to a single cycle: a load AND a DUE divide, with the
-    // load winning and the divide held -> stall + fixed_writeback_preempted++.
-    // Then on the next idle cycle the held divide drains RESERVED (once).
+    // A fixed face beside a due divide is not universally forbidden: the
+    // scheduler bitmap excludes it on any LOGICAL cycle, but the stall boundary
+    // admits it (a fixed entry held on a skid rank beside a divide that came
+    // due during the lag cycle), and the arbiter's assertion is softened to
+    // exactly that — legal only while the registered stall is high (spec sec
+    // 4.7). That coincidence is forced directly in test_writeback_skid.cpp.
     //
-    // This is the pairwise "Load beats a DUE divide" edge with an explicit
-    // assertion that the ALU/fixed path is NOT what wins (no fixed source here),
-    // pinning that a due divide is treated as a reserved fixed writeback.
+    // What this case forces is the pairwise edge the existing suite leaves
+    // open: a load AND a DUE divide in one cycle, with the load winning and the
+    // divide held -> the equation fires, and on the NEXT (frozen) cycle the
+    // held divide drains RESERVED, exactly once. The writeback port is outside
+    // the freeze domain, so the drain happens ON the frozen cycle — the port
+    // schedule is cycle-for-cycle what it would be with no stall at all.
     //
-    // FAILS if the load-over-due stall were removed (no stall, divide would
-    // drain the contended cycle); FAILS if divide were 0-cycle.
+    // An explicit assertion that the ALU/fixed path is NOT what wins (no fixed
+    // source here) pins that a due divide is treated as a reserved fixed
+    // writeback.
+    //
+    // FAILS if the load-over-due stall were removed (no event, divide would
+    // drain the contended cycle); FAILS if divide were 0-cycle; FAILS if the
+    // arbiter gated its grant on the freeze (the divide would drain a cycle
+    // late, or not at all while the freeze re-asserted).
     DivArb h;
     h.mark_pending(0, 5);
     h.div.accept(make_div(0u, /*rd=*/5), /*cycle=*/0);
@@ -578,7 +611,7 @@ TEST_CASE("WritebackArbiter: 3-way load+fixed+due-divide is impossible; load bea
 
     // Saturate while not due (blocking the opportunistic drain), then contend
     // on the due cycle itself.
-    bool contended = false;
+    int contended_cycle = -1;
     int reserved_drain_cycle = -1;
     for (uint32_t c = 1; c <= 320 && reserved_drain_cycle < 0; ++c) {
         h.div.seed_next();
@@ -587,35 +620,50 @@ TEST_CASE("WritebackArbiter: 3-way load+fixed+due-divide is impossible; load bea
         if (!due_now) {
             // Block the opportunistic drain while not due.
             h.inject_load();
-        } else if (!contended) {
+        } else if (contended_cycle < 0) {
             // The contended cycle: a load AND the due divide both want the port.
             h.inject_load();
-            contended = true;
         }
+        const bool frozen = h.arbiter.current_writeback_stalled();
+        const uint64_t preempted_before = h.stats.fixed_writeback_preempted_cycles;
         h.arbiter.evaluate();
-        const bool stall = h.arbiter.next_writeback_stall();
+        const bool event =
+            h.stats.fixed_writeback_preempted_cycles > preempted_before;
         h.div.evaluate();
         h.arbiter.commit();
         h.div.commit();
         h.scoreboard.commit();
         const auto& wb = h.arbiter.current_committed_entry();
-        if (contended && stall) {
-            // On the contended cycle the load wins and the divide is the loser.
+        if (event) {
+            // The one arbitration event: the load wins, the divide is the loser,
+            // and this cycle is NOT yet frozen (the equation is registered).
+            CAPTURE(c);
+            REQUIRE(contended_cycle < 0);
+            REQUIRE_FALSE(frozen);
+            contended_cycle = static_cast<int>(c);
             REQUIRE(wb.has_value());
             REQUIRE(wb->source_unit == ExecUnit::LDST);
             REQUIRE(h.scoreboard.current_pending(0, 5));   // divide NOT cleared
             REQUIRE(h.div.current_has_result());            // divide held
             REQUIRE(h.div.current_writeback_due());         // still due
         }
-        if (wb.has_value() && wb->source_unit == ExecUnit::DIVIDE)
-            reserved_drain_cycle = c;
+        if (wb.has_value() && wb->source_unit == ExecUnit::DIVIDE) {
+            reserved_drain_cycle = static_cast<int>(c);
+            // The drain lands on the FROZEN cycle immediately after the event.
+            REQUIRE(frozen);
+        }
     }
-    REQUIRE(contended);
-    REQUIRE(reserved_drain_cycle > 0);
-    REQUIRE(h.stats.fixed_writeback_preempted_cycles == 1);  // exactly one stall
+    REQUIRE(contended_cycle > 0);
+    REQUIRE(reserved_drain_cycle == contended_cycle + 1);
+    REQUIRE(h.stats.fixed_writeback_preempted_cycles == 1);  // exactly one event
+    REQUIRE(h.stats.writeback_frozen_cycles == 1);            // exactly one freeze
     REQUIRE(h.stats.divide_reserved_drain_count == 1);        // drained reserved, once
     REQUIRE(h.stats.divide_opportunistic_drain_count == 0);
     REQUIRE_FALSE(h.scoreboard.current_pending(0, 5));
+    // The completion-slot clear is exempt from the freeze, so the slot is
+    // empty even though the domain was frozen when the grant landed.
+    REQUIRE_FALSE(h.div.current_has_result());
+    REQUIRE_FALSE(h.div.current_busy());
 }
 
 TEST_CASE("WritebackArbiter: a fixed writeback drains alongside a NON-due divide with NO stall (tier 2)",
@@ -672,8 +720,8 @@ TEST_CASE("WritebackArbiter: a fixed writeback drains alongside a NON-due divide
     alu.seed_next();
     div.seed_next();
     scoreboard.seed_next();
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
     arbiter.evaluate();
-    REQUIRE_FALSE(arbiter.next_writeback_stall());
     alu.evaluate();
     div.evaluate();
     arbiter.commit();
@@ -689,6 +737,10 @@ TEST_CASE("WritebackArbiter: a fixed writeback drains alongside a NON-due divide
     REQUIRE(stats.fixed_writeback_preempted_cycles == 0);
     REQUIRE(stats.divide_reserved_drain_count == 0);
     REQUIRE(stats.divide_opportunistic_drain_count == 0);
+    // "No stall" under a REGISTERED stall is a claim about the FOLLOWING
+    // cycle, so it is checked there.
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
+    REQUIRE(stats.writeback_frozen_cycles == 0);
 }
 
 // ===========================================================================

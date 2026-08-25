@@ -395,7 +395,9 @@ void SmTopHarness::check_invariants() {
     if ((pop & ~static_cast<uint32_t>(dut_.active_q)) != 0u) {
         fail("an INACTIVE warp issued");
     }
-    if (dut_.wb_stall && pop != 0u) fail("a warp issued on a frozen cycle");
+    // `wb_stall_q` is the arbiter's REGISTERED stall: high on the frozen
+    // cycle itself, which is the cycle the scheduler holds its issue.
+    if (dut_.wb_stall_q && pop != 0u) fail("a warp issued on a frozen cycle");
 }
 
 // Each accepted write beat lands in the backing store under its own byte
@@ -433,9 +435,13 @@ bool SmTopHarness::machine_quiet() const {
         dut_.smem_store_quiescent_q && !dut_.copy_busy_q && dut_.tensor_empty &&
         !dut_.tmem_zero_busy_q && !dut_.any_outstanding_tensor &&
         !dut_.any_outstanding_copy && !dut_.any_outstanding_lsu;
+    // Both fixed ranks count: a result preempted at a stall boundary leaves
+    // the result rank on the next unfrozen edge and is drained from the SKID
+    // rank, so `fx_valid_q` alone can read empty with the entry still owed.
     const bool pipe_quiet = !dut_.dp_valid_q && !dut_.cmt_valid_q &&
                             !dut_.gwb_valid_q && !dut_.swb_valid_q &&
-                            !dut_.fx_valid_q && !dut_.dv_valid_q &&
+                            !dut_.fx_valid_q && !dut_.fxs_valid_q &&
+                            !dut_.dv_valid_q &&
                             !dut_.dv_busy_q && dut_.hd_pop == 0;
     const bool bus_quiet =
         !dut_.avl_read && !dut_.avl_write && bfm_.rd_jobs.empty();

@@ -23,12 +23,14 @@
 // itself. Consulting it after step() would be reading it one cycle late, which
 // is precisely the error the split exists to make unrepresentable.
 //
-// FREEZE. step() returns immediately on a stalled cycle, so every registered
-// output holds. Each stalled cycle driven at a DUT is therefore a positive check
-// that the DUT held too. The completion pulse is gated by the same freeze: it is
-// SUPPRESSED on a frozen cycle, and because its source `head_done_q` holds
-// through the freeze it re-presents on the first unfrozen cycle, where the
-// scoreboard — frozen by the same wire — consumes it once.
+// FREEZE. `stall` is the arbiter's REGISTERED writeback stall: high means this
+// cycle's edge is frozen. step() returns immediately on a frozen cycle, so every
+// registered output holds. Each frozen cycle driven at a DUT is therefore a
+// positive check that the DUT held too. The completion pulse is gated by the
+// same freeze: it is SUPPRESSED on a frozen cycle, and because its source
+// `head_done_q` holds through the freeze it re-presents on the first unfrozen
+// cycle. The scoreboard that consumes it is itself UN-GATED (§8), so the
+// suppression is the whole of what makes it a consume-once pulse.
 //
 // INTERFACE LEGALITY. Pushing while full, taking with no sequencer view or a
 // full in-flight queue, and completing with no retire view are all undefined by

@@ -271,7 +271,8 @@
 // upstream of the boundary.
 //
 // ---------------------------------------------------------------------
-// FREEZE. `stall` is the COMBINATIONAL backward global writeback-stall freeze
+// FREEZE. `stall` is the REGISTERED backward global writeback-stall freeze
+// — the arbiter's registered stall, high on the frozen cycle itself
 // (spec §4.7). Every register is enabled by tick_en = !stall and every
 // outgoing pulse — str_take, the read enables, the descriptor valid — is
 // gated by it. The whole schedule is logical time: the countdowns, the beat
@@ -368,8 +369,9 @@ module tensor_seq #(
     // request on the START cursor rather than on its admit head.
     output logic                                    start_gap,
 
-    // Backward control in (COMBINATIONAL: producer = the global
-    // writeback-stall freeze, consumer = every register in this unit).
+    // Backward control in (REGISTERED backward: producer = the writeback
+    // arbiter's registered stall, asserted = "this cycle is frozen";
+    // consumer = every register in this unit).
     input  logic                                    stall
 );
 

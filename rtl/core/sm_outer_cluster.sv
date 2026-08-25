@@ -44,10 +44,29 @@
 //
 // THE FIXED CLIENT ARRAY IS NOW FULL. `issue_cluster`'s two UNUSED fixed
 // writeback clients were the ones `multiply_unit` and `sfu_unit` own, and they
-// are wired to those units here. Nothing drives them from outside any more:
+// are wired to those units here — both ranks each, the `fx_*` result rank and
+// the `fxs_*` skid rank behind it. Nothing drives them from outside any more:
 // the §4.3 binding bitmap's discipline — present only at the slot the issue
 // that produced the result reserved — is enforced by the real units against
 // the real bitmap, which is the second mechanical contract this node buys.
+//
+// ---------------------------------------------------------------------
+// THE FREEZE REPLICA BANK (§4.7)
+//
+// `wb_arbiter`, inside `issue_cluster`, emits `wb_stall_q` as a bank of
+// identical one-rank replicas of the stall equation. The bank passes through
+// this node whole; each consumer takes exactly ONE index, never a re-registered
+// copy. The index map is global to the composition and `issue_cluster`'s
+// header carries it in full; the three consumers that live here take:
+//
+//   5  `u_reconv`   the shadow pipe and the walk advance
+//   6  `u_mul`      the multiply unit's ranks
+//   7  `u_sfu`      the SFU's ranks
+//
+// `was_frozen_q` — the arbiter's second rank, "the previous edge was frozen" —
+// is the dedup key `alu_unit` (inside `issue_cluster`) and `reconv_stack` MUST
+// share: it is what makes a once-per-presentation side effect fire on the
+// FIRST cycle of a hold, and the two units resolve the same JOIN.
 //
 // ---------------------------------------------------------------------
 // THE ONE PIECE OF GLUE: THE REDIRECT MERGE (§4.2)
@@ -128,7 +147,12 @@ module sm_outer_cluster #(
     parameter int unsigned SMEM_FIFO_DEPTH   = 4,
     parameter int unsigned TENSOR_FIFO_DEPTH = 128,
     parameter int unsigned COPY_FIFO_DEPTH   = 16,
-    parameter int unsigned LC_W              = 16
+    parameter int unsigned LC_W              = 16,
+
+    // §4.7's stall-flop replica count, forwarded to `issue_cluster`. The
+    // default is the composition's consumer count; the index map is absolute
+    // (header), so this is not a knob a node may narrow on its own.
+    parameter int unsigned STALL_REPL        = 14
 ) (
     input  logic                                   clk,
     input  logic                                   rst_n,
@@ -238,6 +262,7 @@ module sm_outer_cluster #(
     output logic                                   swb_take,
     output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_take,
     output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_valid_q,
+    output logic [dispatch_pkg::NUM_FIXED-1:0]     fxs_valid_q,
     output logic                                   dv_valid_q,
     output logic                                   dv_due_q,
     output logic                                   dv_take,
@@ -246,11 +271,15 @@ module sm_outer_cluster #(
     output logic [dispatch_pkg::WARP_W-1:0]        cmt_warp_q,
     output logic [dispatch_pkg::DEST_W-1:0]        cmt_dest_q,
     output logic [dispatch_pkg::LANES-1:0]         cmt_mask_q,
-    output logic                                   was_stalled_q,
-    // The §4.7 writeback stall (COMBINATIONAL backward): consumed INTERNALLY
-    // by every frozen member; exported because the un-composed units freeze
-    // on it too.
-    output logic                                   wb_stall,
+    // REGISTERED backward, second rank: "the previous edge was frozen", the
+    // once-per-presentation dedup key (header). Consumed INTERNALLY by
+    // `alu_unit` and `reconv_stack`; exported for observability.
+    output logic                                   was_frozen_q,
+    // The §4.7 writeback stall (REGISTERED backward), asserted = blocking
+    // ("this cycle is frozen"): the replica bank, passed through whole.
+    // Indices 0..7 are consumed INTERNALLY; the rest leave for the members
+    // that compose in `sm_top`, one index each (header).
+    output logic [STALL_REPL-1:0]                  wb_stall_q,
 
     // ---- issue-stage observability out ------------------------------------
     output logic                                   is_valid_q,
@@ -361,17 +390,43 @@ module sm_outer_cluster #(
     logic [dispatch_pkg::WARP_W-1:0] wk_rdr_warp;
     logic [31:0]                     wk_rdr_target;
 
+    // ---- the §4.7 freeze replica indices this node consumes (header) -------
+    // The map is global to the composition; these three are ours.
+    localparam int unsigned WB_STALL_RECONV = 5;
+    localparam int unsigned WB_STALL_MUL    = 6;
+    localparam int unsigned WB_STALL_SFU    = 7;
+
+    // The bank must cover every consumer in the whole composition, not just
+    // ours: `sm_top` slices 8..13 out of the same vector.
+    localparam int BAD_STALL_REPL = (STALL_REPL < 14) ? 1 : 0;
+    generate
+    if (BAD_STALL_REPL != 0) begin : g_stall_repl_guard
+        sm_outer_cluster_stall_bank_must_cover_every_freeze_consumer u_static_assert ();
+    end
+    endgenerate
+
     // ---- the two composed fixed writeback clients (INTERNAL) ---------------
-    logic                               fxm_valid_q;
-    logic [dispatch_pkg::WARP_W-1:0]    fxm_warp_q;
-    logic [dispatch_pkg::DEST_W-1:0]    fxm_dest_q;
-    logic [dispatch_pkg::LANES-1:0]     fxm_mask_q;
-    logic [dispatch_pkg::OPERAND_W-1:0] fxm_data_q;
-    logic                               fxs_valid_q;
-    logic [dispatch_pkg::WARP_W-1:0]    fxs_warp_q;
-    logic [dispatch_pkg::DEST_W-1:0]    fxs_dest_q;
-    logic [dispatch_pkg::LANES-1:0]     fxs_mask_q;
-    logic [dispatch_pkg::OPERAND_W-1:0] fxs_data_q;
+    // Each unit's result rank and the skid rank behind it (§4.7).
+    logic                               mul_fx_valid_q;
+    logic [dispatch_pkg::WARP_W-1:0]    mul_fx_warp_q;
+    logic [dispatch_pkg::DEST_W-1:0]    mul_fx_dest_q;
+    logic [dispatch_pkg::LANES-1:0]     mul_fx_mask_q;
+    logic [dispatch_pkg::OPERAND_W-1:0] mul_fx_data_q;
+    logic                               mul_fxs_valid_q;
+    logic [dispatch_pkg::WARP_W-1:0]    mul_fxs_warp_q;
+    logic [dispatch_pkg::DEST_W-1:0]    mul_fxs_dest_q;
+    logic [dispatch_pkg::LANES-1:0]     mul_fxs_mask_q;
+    logic [dispatch_pkg::OPERAND_W-1:0] mul_fxs_data_q;
+    logic                               sfu_fx_valid_q;
+    logic [dispatch_pkg::WARP_W-1:0]    sfu_fx_warp_q;
+    logic [dispatch_pkg::DEST_W-1:0]    sfu_fx_dest_q;
+    logic [dispatch_pkg::LANES-1:0]     sfu_fx_mask_q;
+    logic [dispatch_pkg::OPERAND_W-1:0] sfu_fx_data_q;
+    logic                               sfu_fxs_valid_q;
+    logic [dispatch_pkg::WARP_W-1:0]    sfu_fxs_warp_q;
+    logic [dispatch_pkg::DEST_W-1:0]    sfu_fxs_dest_q;
+    logic [dispatch_pkg::LANES-1:0]     sfu_fxs_mask_q;
+    logic [dispatch_pkg::OPERAND_W-1:0] sfu_fxs_data_q;
 
     // =========================================================================
     // THE GLUE: §4.2's single redirect channel (header)
@@ -437,7 +492,8 @@ module sm_outer_cluster #(
         .SMEM_FIFO_DEPTH           (SMEM_FIFO_DEPTH),
         .TENSOR_FIFO_DEPTH         (TENSOR_FIFO_DEPTH),
         .COPY_FIFO_DEPTH           (COPY_FIFO_DEPTH),
-        .LC_W                      (LC_W)
+        .LC_W                      (LC_W),
+        .STALL_REPL                (STALL_REPL)
     ) u_issue (
         .clk                       (clk),
         .rst_n                     (rst_n),
@@ -514,20 +570,31 @@ module sm_outer_cluster #(
         .swb_warp_q                (swb_warp_q),
         .swb_dest_q                (swb_dest_q),
         .swb_data_q                (swb_data_q),
-        .fxm_valid_q               (fxm_valid_q),
-        .fxm_warp_q                (fxm_warp_q),
-        .fxm_dest_q                (fxm_dest_q),
-        .fxm_mask_q                (fxm_mask_q),
-        .fxm_data_q                (fxm_data_q),
-        .fxs_valid_q               (fxs_valid_q),
-        .fxs_warp_q                (fxs_warp_q),
-        .fxs_dest_q                (fxs_dest_q),
-        .fxs_mask_q                (fxs_mask_q),
-        .fxs_data_q                (fxs_data_q),
+        .mul_fx_valid_q            (mul_fx_valid_q),
+        .mul_fx_warp_q             (mul_fx_warp_q),
+        .mul_fx_dest_q             (mul_fx_dest_q),
+        .mul_fx_mask_q             (mul_fx_mask_q),
+        .mul_fx_data_q             (mul_fx_data_q),
+        .mul_fxs_valid_q           (mul_fxs_valid_q),
+        .mul_fxs_warp_q            (mul_fxs_warp_q),
+        .mul_fxs_dest_q            (mul_fxs_dest_q),
+        .mul_fxs_mask_q            (mul_fxs_mask_q),
+        .mul_fxs_data_q            (mul_fxs_data_q),
+        .sfu_fx_valid_q            (sfu_fx_valid_q),
+        .sfu_fx_warp_q             (sfu_fx_warp_q),
+        .sfu_fx_dest_q             (sfu_fx_dest_q),
+        .sfu_fx_mask_q             (sfu_fx_mask_q),
+        .sfu_fx_data_q             (sfu_fx_data_q),
+        .sfu_fxs_valid_q           (sfu_fxs_valid_q),
+        .sfu_fxs_warp_q            (sfu_fxs_warp_q),
+        .sfu_fxs_dest_q            (sfu_fxs_dest_q),
+        .sfu_fxs_mask_q            (sfu_fxs_mask_q),
+        .sfu_fxs_data_q            (sfu_fxs_data_q),
         .wbr_accept                (wbr_accept),
         .swb_take                  (swb_take),
         .fx_take                   (fx_take),
         .fx_valid_q                (fx_valid_q),
+        .fxs_valid_q               (fxs_valid_q),
         .dv_valid_q                (dv_valid_q),
         .dv_due_q                  (dv_due_q),
         .dv_take                   (dv_take),
@@ -536,8 +603,8 @@ module sm_outer_cluster #(
         .cmt_warp_q                (cmt_warp_q),
         .cmt_dest_q                (cmt_dest_q),
         .cmt_mask_q                (cmt_mask_q),
-        .was_stalled_q             (was_stalled_q),
-        .wb_stall                  (wb_stall),
+        .was_frozen_q              (was_frozen_q),
+        .wb_stall_q                (wb_stall_q),
         .is_valid_q                (is_valid_q),
         .is_bundle_q               (is_bundle_q),
         .diag_q                    (diag_q),
@@ -582,8 +649,8 @@ module sm_outer_cluster #(
         .ar_imm               (ar_imm),
         .dp_valid_q           (dp_valid_q),
         .dp_bundle_q          (dp_bundle_q),
-        .wb_stall             (wb_stall),
-        .was_stalled_q        (was_stalled_q),
+        .wb_stall_q           (wb_stall_q[WB_STALL_RECONV]),
+        .was_frozen_q         (was_frozen_q),
         .dv_push              (dv_push),
         .dv_push_warp         (dv_push_warp),
         .dv_push_other_pc     (dv_push_other_pc),
@@ -611,8 +678,9 @@ module sm_outer_cluster #(
     // =========================================================================
     // Both pull off the same broadcast dispatch face the ALU and the divide
     // unit read inside `issue_cluster` (§4.5's self-select), and both freeze on
-    // the same `wb_stall`. Their `fx_*` faces fill the arbiter's two remaining
-    // fixed-client slices.
+    // the registered stall, each off its own replica. Their `fx_*` result ranks
+    // and `fxs_*` skid ranks fill the arbiter's two remaining fixed-client
+    // slices in both sets.
 
     multiply_unit u_mul (
         .clk         (clk),
@@ -621,12 +689,17 @@ module sm_outer_cluster #(
         .dp_bundle_q (dp_bundle_q),
         .dp_rs1_q    (dp_op_a_q),
         .dp_rs2_q    (dp_op_b_q),
-        .fx_valid_q  (fxm_valid_q),
-        .fx_warp_q   (fxm_warp_q),
-        .fx_dest_q   (fxm_dest_q),
-        .fx_mask_q   (fxm_mask_q),
-        .fx_data_q   (fxm_data_q),
-        .wb_stall    (wb_stall)
+        .fx_valid_q  (mul_fx_valid_q),
+        .fx_warp_q   (mul_fx_warp_q),
+        .fx_dest_q   (mul_fx_dest_q),
+        .fx_mask_q   (mul_fx_mask_q),
+        .fx_data_q   (mul_fx_data_q),
+        .fxs_valid_q (mul_fxs_valid_q),
+        .fxs_warp_q  (mul_fxs_warp_q),
+        .fxs_dest_q  (mul_fxs_dest_q),
+        .fxs_mask_q  (mul_fxs_mask_q),
+        .fxs_data_q  (mul_fxs_data_q),
+        .wb_stall_q  (wb_stall_q[WB_STALL_MUL])
     );
 
     sfu_unit u_sfu (
@@ -639,12 +712,17 @@ module sm_outer_cluster #(
         .tl_wen      (tl_wen),
         .tl_addr     (tl_addr),
         .tl_data     (tl_data),
-        .fx_valid_q  (fxs_valid_q),
-        .fx_warp_q   (fxs_warp_q),
-        .fx_dest_q   (fxs_dest_q),
-        .fx_mask_q   (fxs_mask_q),
-        .fx_data_q   (fxs_data_q),
-        .wb_stall    (wb_stall)
+        .fx_valid_q  (sfu_fx_valid_q),
+        .fx_warp_q   (sfu_fx_warp_q),
+        .fx_dest_q   (sfu_fx_dest_q),
+        .fx_mask_q   (sfu_fx_mask_q),
+        .fx_data_q   (sfu_fx_data_q),
+        .fxs_valid_q (sfu_fxs_valid_q),
+        .fxs_warp_q  (sfu_fxs_warp_q),
+        .fxs_dest_q  (sfu_fxs_dest_q),
+        .fxs_mask_q  (sfu_fxs_mask_q),
+        .fxs_data_q  (sfu_fxs_data_q),
+        .wb_stall_q  (wb_stall_q[WB_STALL_SFU])
     );
 
 endmodule

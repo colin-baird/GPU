@@ -16,18 +16,25 @@
 // cycle (§4.7 "No forwarding").
 //
 // NO STALL PIN — BY DESIGN (§8, §4.7, timing_discipline row 8). This module
-// has no `wb_stall` input at all: THE SCOREBOARD COMMITS UN-GATED. Every flop
-// below updates on every cycle, stalled or not. The reasoning is the writeback
-// arbiter's own, applied to the block that arbiter writes into: the arbiter
-// keeps taking the port through a stall (that is the point of the stall), and
-// clearing the pending bit is part of the write it commits. The three
-// counter families follow the same rule (rows 22/26/28/29) — a completion
-// pulse stands for its one cycle whether or not that cycle is stalled, and
-// its consumer's commit is never skipped, so each pulse is consumed EXACTLY
-// once and never deferred. The composition is safe in the other direction
-// too: an increment can never arrive on a stalled cycle, because increments
-// happen at issue and issue is frozen by the same stall. A stalled cycle
-// therefore carries decrements only.
+// has no `wb_stall_q` input at all: THE SCOREBOARD COMMITS UN-GATED. Every
+// flop below updates on every cycle, frozen or not. The reasoning is the
+// writeback arbiter's own, applied to the block that arbiter writes into: the
+// arbiter keeps taking the port through a freeze (that is the point of the
+// stall), and clearing the pending bit is part of the write it commits. The
+// three counter families follow the same rule (rows 22/26/28/29) — a
+// completion pulse stands for its one cycle whether or not that cycle is
+// frozen, and its consumer's commit is never skipped, so each pulse is
+// consumed EXACTLY once and never deferred. The composition is safe in the
+// other direction too: an increment can never arrive on a FROZEN cycle,
+// because increments happen at issue and issue is held by the freeze, so a
+// frozen cycle carries decrements only. On the ARBITRATION cycle — the cycle
+// the stall equation is computed, one edge before the domain freezes — an
+// increment and a decrement CAN coincide: issue still runs there while a
+// completion is being preempted. That is well-formed here because the two
+// faces name independent state (a set names the issuing warp's rd, a clear
+// names the committed writeback's dest, and §4.3 forbids issuing an op whose
+// rd is already pending) and the counter families take both deltas in the
+// same expression, so the sums compose.
 //
 // x0 IS EXCLUDED ON BOTH FACES (§7, §4.7). Register 0 is never pending: a set
 // naming reg 0 is a no-op, and a clear naming dest 0 is a no-op. The CLEAR
@@ -121,7 +128,7 @@ module scoreboard #(
     //           event `gdec_*` cannot see. REGISTERED forward and
     //           FREEZE-EXEMPT — `lsu_gather_file` has no stall input, and the
     //           pulse stands on the drop's own cycle whether or not the
-    //           writeback port is stalled. Omitting this arm leaks one count
+    //           freeze domain is frozen. Omitting this arm leaks one count
     //           per such load and wedges the warp's §4.3 gate at
     //           `gather_entries` of them.
     //   eret_*  the coalescing unit's ENTRY-RETIRE pulse (row 29), REGISTERED

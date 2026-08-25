@@ -25,21 +25,22 @@ class WritebackArbiter;
 class ALUUnit : public ExecutionUnit, public RegisteredStage {
 public:
     explicit ALUUnit(Stats& stats) : stats_(stats) {
-        register_state(&result_buffer_, &ex0_valid_, &ex0_input_, &ex0_cycle_,
-                       &ex1_valid_, &ex1_input_, &ex1_cycle_,
+        register_state(&result_buffer_, &skid_buffer_, &ex0_valid_, &ex0_input_,
+                       &ex0_cycle_, &ex1_valid_, &ex1_input_, &ex1_cycle_,
                        &ex2_valid_, &ex2_input_, &ex2_cycle_);
     }
 
     bool current_busy() const override {
-        return result_buffer_.current().valid || ex0_valid_.current() ||
-               ex1_valid_.current() || ex2_valid_.current();
+        return result_buffer_.current().valid || skid_buffer_.current().valid ||
+               ex0_valid_.current() || ex1_valid_.current() ||
+               ex2_valid_.current();
     }
 
     // Nullptr-tolerant back-pointers. The ALU pulls opcoll's committed output
-    // in evaluate() (REGISTERED opcoll->unit edge) and reads the arbiter's
-    // writeback stall in commit(). Wired by TimingModel; null in unit tests
-    // that exercise the ALU in isolation (then accept() is driven directly
-    // and commit() never stalls).
+    // in evaluate() (REGISTERED opcoll->unit edge) and samples the arbiter's
+    // REGISTERED writeback stall at the top of evaluate(). Wired by
+    // TimingModel; null in unit tests that exercise the ALU in isolation (then
+    // accept() is driven directly and the unit never freezes).
     void set_operand_collector(class OperandCollector* opcoll) {
         opcoll_ = opcoll;
     }
@@ -78,8 +79,9 @@ public:
 
     // COMBINATIONAL-backward redirect signal. evaluate() resets
     // next_redirect_ at its top, then asserts it on a mispredicted branch
-    // reaching EX3 (gated by the arbiter's `current_was_stalled_last_cycle()`
-    // so it fires exactly once across a multi-cycle writeback stall).
+    // reaching EX3 (gated by the arbiter's `current_was_frozen_last_cycle()`
+    // so it fires exactly once, on the FIRST cycle the op is presented,
+    // across a multi-cycle writeback freeze).
     // FetchStage and DecodeStage read next_redirect() at the top of their
     // own evaluate() — the back-to-front sweep runs the ALU before the
     // frontend, so the read sees this tick's fresh transient. The redirect
@@ -146,6 +148,13 @@ public:
     }
 
 private:
+    // The SELECTED writeback face this cycle (spec sec 4.7): the skid rank
+    // while the arbiter's REGISTERED writeback stall is high, the result rank
+    // while it is low. Defined in the .cpp, which has the arbiter's complete
+    // type. With no arbiter wired (isolated unit tests) the result rank is
+    // always selected.
+    const WritebackEntry& selected_face() const;
+
     Stats& stats_;
     // The ALU's pipeline registers. ex0_* holds the op accepted last cycle
     // (its EX1 stage runs this cycle); ex1_* holds the op one further along
@@ -156,6 +165,15 @@ private:
     // next_mut(); commit() latches. External readers (writeback arbiter,
     // scheduler, panic drain, snapshot) see the committed slots.
     Reg<WritebackEntry> result_buffer_;
+    // The SKID rank behind result_buffer_ (spec sec 4.7). evaluate() stages it
+    // from result_buffer_'s committed value UNCONDITIONALLY, so on every
+    // unfrozen edge it captures exactly what result_buffer_'s overwrite would
+    // otherwise have discarded — including an invalid entry, which is what
+    // keeps a stale copy from ever being presented. The arbiter selects
+    // between the two faces on the registered writeback stall (see
+    // current_has_result() / consume_result()); the freeze-gated commit()
+    // holds this rank exactly as it holds result_buffer_.
+    Reg<WritebackEntry> skid_buffer_;
     Reg<bool> ex0_valid_;
     Reg<DispatchInput> ex0_input_;
     Reg<uint64_t> ex0_cycle_;
@@ -172,9 +190,16 @@ private:
     Wire<bool> accepted_this_tick_;
 
     // Per-cycle scratch flag. evaluate() drives it; commit() reads .value()
-    // to relocate alu_stats increments out of evaluate (so a stalled
+    // to relocate alu_stats increments out of evaluate (so a frozen
     // re-evaluated cycle does not double-count).
     Wire<bool> processed_this_cycle_;
+
+    // This cycle's sample of the arbiter's REGISTERED writeback stall, taken
+    // ONCE at the top of evaluate(). Both the evaluate-time gating (the JOIN
+    // drain advance) and the commit() self-gate read this sample rather than
+    // the arbiter, so neither phase's answer depends on where the arbiter sits
+    // in the sweep.
+    Wire<bool> frozen_this_cycle_;
 
     // COMBINATIONAL-backward redirect signal. Single transient slot, reset
     // at the top of evaluate() and asserted on a mispredicted branch the
@@ -198,22 +223,23 @@ private:
     //
     // These two Regs are NOT enrolled in register_state (so commit_all() does
     // not touch them) and are committed UNCONDITIONALLY by commit(), ahead of
-    // its writeback-stall self-gate. That is deliberate: the drain's ADVANCE is
-    // separately gated on !next_writeback_stall() inside evaluate() (so it
-    // freezes in lockstep with the stalled pipeline), while committing the Reg
-    // unconditionally is what lets the first-cycle arm SURVIVE a writeback stall
-    // that coincides with the JOIN's resolve cycle -- a stall-gated commit_all()
+    // its freeze self-gate. That is deliberate: the drain's ADVANCE is
+    // separately gated on frozen_this_cycle_ inside evaluate() (so it freezes
+    // in lockstep with the rest of the pipeline), while committing the Reg
+    // unconditionally is what lets the first-cycle arm SURVIVE a freeze that
+    // coincides with the JOIN's resolve cycle -- a freeze-gated commit_all()
     // would drop the staged arm and hang the warp. evaluate() re-derives next_
     // from current_ every cycle, so no seed_next() is required.
-    Reg<uint32_t> join_drain_remaining_{0};  // timing-naming-allow: committed unconditionally by commit() (see member comment), deliberately NOT enrolled in register_state so the stall-gated commit_all() cannot drop the first-cycle drain arm
+    Reg<uint32_t> join_drain_remaining_{0};  // timing-naming-allow: committed unconditionally by commit() (see member comment), deliberately NOT enrolled in register_state so the freeze-gated commit_all() cannot drop the first-cycle drain arm
     Reg<uint32_t> join_drain_warp_{0};  // timing-naming-allow: companion to join_drain_remaining_; unconditional commit, see member comment
 
     // Once-per-branch dedup for the side-effects above reads
-    // `wb_arbiter_->current_was_stalled_last_cycle()` — a REGISTERED
-    // backward edge from the arbiter that captures "the previous cycle's
-    // writeback was stalled," which (by the stall-gates-opcoll-and-
-    // scheduler-commit construction) exactly identifies a repeat-
-    // evaluation of an opcoll-held op.
+    // `wb_arbiter_->current_was_frozen_last_cycle()` — a REGISTERED backward
+    // edge from the arbiter that captures "the edge that ended the previous
+    // cycle was frozen," which (by the freeze-gates-opcoll-and-scheduler-commit
+    // construction) exactly identifies a repeat-evaluation of an opcoll-held
+    // op. It is one rank behind the freeze the unit itself consumes, so the
+    // side-effects fire on the first cycle the op is presented.
 
     // Wired post-construction; nullptr-tolerant for unit tests in isolation.
     BranchShadowTracker* branch_tracker_ = nullptr;  // back-pointer

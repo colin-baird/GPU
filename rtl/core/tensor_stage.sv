@@ -451,7 +451,8 @@
 // the burst's last read, its own first read a further cycle clear.
 //
 // ---------------------------------------------------------------------
-// FREEZE. `stall` is the COMBINATIONAL backward global writeback-stall freeze
+// FREEZE. `stall` is the REGISTERED backward global writeback-stall freeze
+// — the arbiter's registered stall, high on the frozen cycle itself
 // (spec §4.7). Every register is enabled by tick_en = !stall, and every
 // outgoing pulse — seq_take, smem_rd_en, smem_acquire — is gated by it, so a
 // frozen cycle admits nothing, fetches nothing, and neither acquires nor
@@ -585,8 +586,9 @@ module tensor_stage #(
     // CURSOR note in the SMEM SIDE section below.
     input  logic                                    start_gap,
 
-    // Backward control in (COMBINATIONAL: producer = the global
-    // writeback-stall freeze, consumer = every register in this unit).
+    // Backward control in (REGISTERED backward: producer = the writeback
+    // arbiter's registered stall, asserted = "this cycle is frozen";
+    // consumer = every register in this unit).
     input  logic                                    stall
 );
 

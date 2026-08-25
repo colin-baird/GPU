@@ -18,8 +18,8 @@
 //
 // The generic harness in this directory owns a `stall` pin and freezes both
 // sides on it. `fetch_unit` has no such pin, and its absence is deliberate and
-// architectural (spec §4.2: "the frontend, which is not frozen by the
-// writeback stall, applies the flush on the first (non-repeat) cycle"). The
+// architectural (spec §4.2: "the frontend, which is not in the freeze domain,
+// applies the flush on that first (non-repeat) cycle"). The
 // per-cycle structure, the strict-equality discipline and the one-line
 // first-divergence report below are the harness's; the freeze machinery is
 // what does not apply. Everything else this directory shares is shared: the

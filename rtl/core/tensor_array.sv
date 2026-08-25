@@ -82,9 +82,10 @@
 //     presented. This is the RAW product tile (C = A·B, no accumulation) —
 //     accumulating into TMEM is the downstream unit's job, matching the sim
 //     oracle execute_tmma_tile().
-//   - stall: combinational backward freeze (the orchestrator's global
-//     writeback-stall); every register CE-gates on it, and the producer
-//     freezes its streams the same cycle.
+//   - stall: REGISTERED backward freeze (the arbiter's registered
+//     writeback-stall, routed through the orchestrator, high on the frozen
+//     cycle itself); every register CE-gates on it, and the producer freezes
+//     its streams the same cycle.
 //
 // Package references are fully qualified in the port list and aliased via
 // localparam in the body — no import statement in any form survives the
@@ -109,8 +110,9 @@ module tensor_array (
     output logic                                             out_row_last_q,
     output logic [tensor_pkg::TENSOR_ARRAY_OUT_ROW_BITS-1:0] out_row_data_q,
 
-    // Backward control (COMBINATIONAL: producer = the future orchestrator's
-    // writeback-stall freeze; consumer = every register in this unit).
+    // Backward control (REGISTERED backward: producer = the writeback
+    // arbiter's registered stall, routed through the orchestrator; asserted
+    // = "this cycle is frozen", consumer = every register in this unit).
     input  logic                                             stall
 );
 

@@ -24,7 +24,7 @@ public:
         : pipeline_stages_(pipeline_stages),
           drain_groups_(compute_multiply_drain_groups(num_lanes)),
           stats_(stats) {
-        register_state(&pipeline_, &result_buffer_);
+        register_state(&pipeline_, &result_buffer_, &skid_buffer_);
     }
 
     bool current_busy() const override {
@@ -34,9 +34,10 @@ public:
         // multiply_iteration_latency_ countdown, and its writeback hazard by
         // the bitmap. current_busy() serves only the panic-drain query
         // (execution_units_drained / pipeline_drained), which needs "is any
-        // work still in flight": committed pipeline non-empty or a committed
-        // result not yet retired.
-        return !pipeline_.current().empty() || result_buffer_.current().valid;
+        // work still in flight": committed pipeline non-empty, or a committed
+        // result not yet retired on EITHER writeback rank.
+        return !pipeline_.current().empty() || result_buffer_.current().valid ||
+               skid_buffer_.current().valid;
     }
     // Nullptr-tolerant back-pointers for unit tests.
     void set_operand_collector(class OperandCollector* opcoll) {
@@ -51,14 +52,19 @@ public:
     // Re-establish the carry-forward pipeline state at the top of the tick.
     // evaluate() consumes the prior-cycle pipeline state (decrements
     // cycles_remaining, shifts the deque), so the pipeline_ deque is genuine
-    // multi-cycle carry-forward. seed_all() also seeds result_buffer_; that
-    // is byte-identical because evaluate() unconditionally reassigns it
-    // (WritebackEntry{}) at the top before any conditional write — see
+    // multi-cycle carry-forward. seed_all() also seeds result_buffer_ and
+    // skid_buffer_; that is byte-identical because evaluate() unconditionally
+    // reassigns both at the top before any conditional write — see
     // multiply_unit.cpp::evaluate().
     void seed_next() override { seed_all(); }
     void evaluate() override;
     void commit() override;
-    void reset() override { reset_all(); busy_this_cycle_.reset(); accepted_this_cycle_.reset(); }
+    void reset() override {
+        reset_all();
+        busy_this_cycle_.reset();
+        accepted_this_cycle_.reset();
+        frozen_this_cycle_.reset();
+    }
     bool current_has_result() const override;
     WritebackEntry consume_result() override;
     ExecUnit get_type() const override { return ExecUnit::MULTIPLY; }
@@ -80,6 +86,13 @@ private:
         uint32_t cycles_remaining = 0;
     };
 
+    // The SELECTED writeback face this cycle (spec sec 4.7): the skid rank
+    // while the arbiter's REGISTERED writeback stall is high, the result rank
+    // while it is low. Defined in the .cpp, which has the arbiter's complete
+    // type. With no arbiter wired (isolated unit tests) the result rank is
+    // always selected.
+    const WritebackEntry& selected_face() const;
+
     uint32_t pipeline_stages_;  // config
     // ceil(WARP_SIZE / num_lanes): lane-groups a warp drains through the
     // front end. Adds (drain_groups_ - 1) cycles to each op's completion (the
@@ -90,14 +103,25 @@ private:
     // the physical front end cannot.
     uint32_t drain_groups_;     // config
     Stats& stats_;              // back-pointer
-    // The multiply pipeline and result buffer are both Reg<T>. accept() /
-    // evaluate() write only the staged slot; commit() latches. The result
-    // buffer is a plain double-buffered pipeline register —
-    // current_has_result() and result_entry() read the committed slot
-    // (REGISTERED unit->arbiter edge); consume_result() is a pure read.
-    // current_busy() reads the committed slot (the panic-drain query).
+    // The multiply pipeline and the two writeback ranks are all Reg<T>.
+    // accept() / evaluate() write only the staged slots; commit() latches.
+    // The result buffer is a plain double-buffered pipeline register —
+    // current_has_result() and consume_result() read the committed SELECTED
+    // face (REGISTERED unit->arbiter edge; see selected_face()), result_entry()
+    // reads the result rank, and consume_result() is a pure read.
+    // current_busy() reads committed state (the panic-drain query).
     Reg<std::deque<PipelineEntry>> pipeline_;
     Reg<WritebackEntry> result_buffer_;
+    // The SKID rank behind result_buffer_ (spec sec 4.7). evaluate() stages it
+    // from result_buffer_'s committed value UNCONDITIONALLY, so on every
+    // unfrozen edge it captures exactly what result_buffer_'s overwrite would
+    // otherwise have discarded — copying an INVALID entry matters as much as
+    // copying a valid one, because that is what stops a consumed entry from
+    // ever being re-presented as a stale skid. At the default geometry only
+    // the ALU can ever fill this rank (MULTIPLY's issue spacing is wider than
+    // any observed freeze run), but the rank is built uniformly on all three
+    // fixed units rather than resting on a cadence argument.
+    Reg<WritebackEntry> skid_buffer_;
 
     // Per-cycle scratch flags for Stats relocation. evaluate() drives
     // busy_this_cycle_ (pipeline-non-empty); accept() drives
@@ -106,6 +130,10 @@ private:
     // cycle defaults to false.
     Wire<bool> busy_this_cycle_;
     Wire<bool> accepted_this_cycle_;
+    // This cycle's sample of the arbiter's REGISTERED writeback stall, taken
+    // ONCE at the top of evaluate(); commit() self-gates on it rather than
+    // reading the arbiter, so this stage's commit is order-independent.
+    Wire<bool> frozen_this_cycle_;
 
     // Nullptr-tolerant back-pointers for unit tests.
     OperandCollector* opcoll_ = nullptr;     // back-pointer

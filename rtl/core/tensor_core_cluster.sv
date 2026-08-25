@@ -20,7 +20,8 @@
 //   drain-parity status    spec §4.3 (TMEMRD row-parity issue gate)
 //   TMEMRD port            spec §7.1
 //   TMEM zero sweep        spec §6.6 (CTRL.RESET / kernel-launch hook)
-//   stall in               timing_discipline.md row 16 (global freeze)
+//   stall in               timing_discipline.md row 16 (global freeze,
+//                          REGISTERED backward)
 //
 // ---------------------------------------------------------------------
 // THE WIRING TABLE
@@ -215,8 +216,9 @@
 // drives at S2+1 >= S1+B+1, a cycle after the burst's last return.
 //
 // ---------------------------------------------------------------------
-// FREEZE. `stall` is the single COMBINATIONAL backward global writeback-stall
-// wire (spec §4.7, timing_discipline.md row 16), fanned to all six units
+// FREEZE. `stall` is the single REGISTERED backward global writeback-stall
+// wire — the arbiter's registered stall, high on the frozen cycle itself
+// (spec §4.7, timing_discipline.md row 16) — fanned to all six units
 // unmodified. Every unit CE-gates all of its state on it and every cross-unit
 // pulse in the table above is either gated by it or held through it by a
 // producer/consumer pair that share it, so a frozen cycle is a whole-cluster
@@ -307,8 +309,9 @@ module tensor_core_cluster #(
     // arbiter, consumer = the TMEMRD requester, which holds and retries).
     output logic                                    rd_stall,
 
-    // Backward control in (COMBINATIONAL: producer = the global
-    // writeback-stall freeze, consumer = every register in every sub-unit).
+    // Backward control in (REGISTERED backward: producer = the writeback
+    // arbiter's registered stall, asserted = "this cycle is frozen";
+    // consumer = every register in every sub-unit).
     input  logic                                    stall
 );
 

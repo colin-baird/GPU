@@ -109,9 +109,14 @@ private:
 
     // Per-cycle scratch flag as Wire<bool>. evaluate() drives the busy
     // condition; commit() reads .value() to increment
-    // operand_collector_busy_cycles, so a re-evaluated stalled cycle does
+    // operand_collector_busy_cycles, so a re-evaluated frozen cycle does
     // not double-count.
     Wire<bool> busy_this_cycle_;
+    // This cycle's sample of the arbiter's REGISTERED writeback stall, taken
+    // ONCE at the top of evaluate() (spec sec 4.7); commit() self-gates on it
+    // rather than reading the arbiter, so this stage's commit is
+    // order-independent.
+    Wire<bool> frozen_this_cycle_;
 
     // Nullptr-tolerant back-pointers for unit tests.
     WarpScheduler* scheduler_ = nullptr;     // back-pointer

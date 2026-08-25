@@ -293,8 +293,8 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     // scheduler->opcoll forward edges are REGISTERED: each consumer pulls
     // the producer's committed current_output() inside its own evaluate(),
     // so the tick-level dispatch/accept glue is gone. Every issue/execute
-    // stage also reads the WritebackArbiter's combinational-backward
-    // writeback stall. All back-pointers are nullptr-tolerant for unit
+    // stage also samples the WritebackArbiter's registered writeback
+    // stall (current_writeback_stalled()) at the top of its evaluate(). All back-pointers are nullptr-tolerant for unit
     // tests that exercise a stage in isolation.
     alu_->set_operand_collector(opcoll_.get());
     alu_->set_writeback_arbiter(wb_arbiter_.get());
@@ -343,9 +343,9 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     shared_mem_unit_->set_shared_mem_fifo(&shared_mem_fifo_);
     shared_mem_unit_->set_ldst_unit(ldst_.get());
     // The SharedMemoryUnit needs no writeback-arbiter back-pointer: it is
-    // exempt from the writeback-stall freeze (spec §4.7 / §5.7), so its
-    // commit() never reads next_writeback_stall(). It is still registered as
-    // an arbiter SOURCE below (the arbiter pulls its current_has_result()).
+    // exempt from the freeze domain (spec §4.7 / §5.7), so its commit() never
+    // reads current_writeback_stalled(). It is still registered as an arbiter
+    // SOURCE below (the arbiter pulls its current_has_result()).
     // SMEM-streamer ownership handshake (spec sec 5.7), both directions
     // REGISTERED committed-state reads -- evaluate order between the two
     // units is therefore not constrained; the arbiter stays first in the
@@ -646,9 +646,9 @@ void TimingModel::commit_cross_stage_fifos() {
     // commit.
     addr_gen_fifo_.commit();
     // SECOND cross-stage AGU FIFO -- the shared-memory path. Same commit
-    // discipline as addr_gen_fifo_; producer (LdStUnit) gates its push on
-    // !writeback_stall, consumer (SharedMemoryUnit) stages pops
-    // unconditionally on its pop decision. On a stalled cycle the producer's
+    // discipline as addr_gen_fifo_; producer (LdStUnit) gates its push on the
+    // registered stall it sampled, consumer (SharedMemoryUnit) stages pops
+    // unconditionally on its pop decision. On a frozen cycle the producer's
     // commit_all() is gated so it re-stages the push next cycle; this FIFO
     // commit is ungated and applies any staged pop, draining normally.
     shared_mem_fifo_.commit();
@@ -673,10 +673,14 @@ void TimingModel::commit_cross_stage_fifos() {
 
 void TimingModel::discard_writeback_results() {
     // consume_result() on the fixed-latency units (ALU/MUL/SFU) is a pure
-    // read — the result buffer is a plain double-buffered pipeline register
-    // that self-clears: the panic-path evaluate() assigns next_result_buffer_
-    // fresh ({valid:false} when idle) and commit() flips it, so a stale result
-    // drains in at most two panic cycles with no explicit discard.
+    // read — both writeback ranks are plain double-buffered pipeline registers
+    // that self-clear: the panic-path evaluate() assigns the result rank fresh
+    // ({valid:false} when idle) and stages the skid rank from the result
+    // rank's committed value, and commit() flips both, so a stale entry drains
+    // out of the pair within two panic cycles with no explicit discard. The
+    // arbiter's flush() at panic entry cleared its registered stall and the
+    // arbiter never evaluates in the panic branch, so no unit's commit is
+    // frozen here and the drain always converges.
     //
     // The gather buffer, the divide unit, and the SharedMemoryUnit DO retain
     // state (their result_buffer_ / completion slot do not self-clear), so
@@ -1031,19 +1035,23 @@ bool TimingModel::tick() {
     //
     // 3. commit phase. Every stage flips its next_* into current_*, except
     //    the issue/execute stages (the six units, opcoll, scheduler) which
-    //    self-gate their commit() on next_writeback_stall() — a stalled
-    //    stage skips the flip and holds. Cross-stage RegFifos commit via
-    //    commit_cross_stage_fifos(). PanicController and the per-warp
-    //    WarpStates also commit here. The stages are independent at commit
-    //    time, so order is for traceability only.
+    //    self-gate their commit() on the freeze sample each took at the top
+    //    of its own evaluate() — a frozen stage skips the flip and holds.
+    //    Cross-stage RegFifos commit via commit_cross_stage_fifos().
+    //    PanicController and the per-warp WarpStates also commit here. No
+    //    stage reads another's committed state inside commit(), so commit
+    //    order is for traceability only.
     // -------------------------------------------------------------------
 
-    // wb_arbiter first — it asserts the combinational-backward writeback
-    // stall that every downstream issue/execute consumer reads this same
-    // cycle. It reads each source's committed current_has_result() and
-    // consume_result() is a pure read of committed state — the gather
-    // buffer's release is staged into next_release_ and applied at
-    // gather_file.commit() — so the arbiter's position relative to
+    // wb_arbiter first — two reasons, neither of them the writeback stall
+    // (which is REGISTERED out of the arbiter and consumed a cycle later, so
+    // its readers do not care where the arbiter runs): it drives the
+    // combinational-backward next_busy() the panic controller's drained query
+    // reads, and it owns the ISSUE/WRITEBACK boundary-capture window that the
+    // OperandCollector's commit stages into. It reads each source's committed
+    // current_has_result() and consume_result() is a pure read of committed
+    // state — the gather buffer's release is staged into next_release_ and
+    // applied at gather_file.commit() — so the arbiter's position relative to
     // cache/gather_file is irrelevant.
     wb_arbiter_->evaluate();
 
@@ -1112,10 +1120,10 @@ bool TimingModel::tick() {
     // SharedMemoryUnit is the consumer of the SECOND cross-stage AGU FIFO
     // (the shared-memory path); it sits in dataflow parallel to the
     // coalescing -> cache -> gather-buffer chain. As a writeback source it is
-    // STRUCTURALLY EXEMPT from the writeback-stall freeze (spec §4.7 / §5.7,
+    // STRUCTURALLY EXEMPT from the freeze domain (spec §4.7 / §5.7,
     // timing_discipline.md rows 16+20): its commit (below) does NOT gate on
-    // writeback_stall_ -- the BRAM read pipeline is independent of the GPRF
-    // write port. Its only hold is the loser-holds mechanic against the
+    // the arbiter's registered writeback stall -- the BRAM read pipeline is
+    // independent of the GPRF write port. Its only hold is the loser-holds mechanic against the
     // gather buffer (it re-presents result_buffer_ on any cycle the arbiter
     // does not call consume_result()). Placed alongside coalescing in the
     // sweep so its consume-from-FIFO step runs in the same back-to-front
@@ -1176,8 +1184,8 @@ bool TimingModel::tick() {
     // commit-phase scheduler/opcoll/gather_file/wb_arbiter -> flush() cascade)
     // plus panic_issue_inhibit_ (which suppresses that next tick's issue).
 
-    // Scheduler reads next_writeback_stall() at the top of evaluate()
-    // (early-return on a stalled cycle) and produces next_output_.
+    // Scheduler samples current_writeback_stalled() at the top of evaluate()
+    // (early-return on a frozen cycle) and produces next_output_.
     scheduler_->evaluate();
 
     fetch_->commit();
@@ -1270,10 +1278,10 @@ bool TimingModel::tick() {
     branch_tracker_.commit();
     // Ungated cross-stage FIFO commit pass. Applies the addr-gen FIFO's
     // pop-then-push atomically; the producer's writeback-stall gating
-    // happens at LdStUnit::evaluate-time (stage_push gated on
-    // !writeback_stall) and at LdStUnit::commit-time (gated commit_all()
-    // freezes the producer's pipeline registers on a stall), so on a stall
-    // the held push naturally re-stages next cycle. The FIFO itself is
+    // happens at LdStUnit::evaluate-time (stage_push gated on the sampled
+    // registered stall) and at LdStUnit::commit-time (gated commit_all()
+    // freezes the producer's pipeline registers on a frozen cycle), so on a
+    // frozen cycle the held push naturally re-stages next cycle. The FIFO itself is
     // never frozen — its clock-enable lives at the evaluate-side
     // stage_push AND-gate, not at this commit.
     commit_cross_stage_fifos();

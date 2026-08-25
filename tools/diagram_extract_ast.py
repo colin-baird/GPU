@@ -192,8 +192,8 @@ REQUIRED_EDGE_TRIPLES: set[tuple[str, str, str]] = {
     ("CoalescingUnit",   "L1Cache",              "REGISTERED"),
     ("CoalescingUnit",   "LoadGatherBufferFile", "REGISTERED"),
     ("L1Cache",          "CoalescingUnit",       "COMBINATIONAL"),
-    ("WritebackArbiter", "WarpScheduler",        "COMBINATIONAL"),
-    ("WritebackArbiter", "ALUUnit",              "COMBINATIONAL"),
+    ("WritebackArbiter", "WarpScheduler",        "REGISTERED"),
+    ("WritebackArbiter", "ALUUnit",              "REGISTERED"),
 }
 
 # Names of base classes whose transitive subclasses are diagram modules.

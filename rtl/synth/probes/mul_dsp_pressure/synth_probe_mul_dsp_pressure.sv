@@ -22,6 +22,11 @@
 // The two units share no wires in the real SM (dispatch face vs the tensor
 // staging path), so none are composed here.
 //
+// The freeze is REGISTERED backward: `wb_stall_q` arrives from the arbiter's
+// flop bank, so the multiply unit's stall pin is a plain registered input
+// here and its skid rank (`fxs_*`) is captured beside the result rank, so
+// neither is swept out of the ALM number.
+//
 // HARNESS SHAPE — the standing probe rules: shift-chain stimulus, a
 // dont_merge input re-rank, direct output capture ranks, a two-level fold.
 module synth_probe_mul_dsp_pressure (
@@ -102,6 +107,11 @@ module synth_probe_mul_dsp_pressure (
     logic [DEST_W-1:0]    fx_dest_q;
     logic [LANES-1:0]     fx_mask_q;
     logic [OPERAND_W-1:0] fx_data_q;
+    logic                 fxs_valid_q;
+    logic [WARP_W-1:0]    fxs_warp_q;
+    logic [DEST_W-1:0]    fxs_dest_q;
+    logic [LANES-1:0]     fxs_mask_q;
+    logic [OPERAND_W-1:0] fxs_data_q;
 
     multiply_unit u_mul (
         .clk         (clk),
@@ -115,7 +125,12 @@ module synth_probe_mul_dsp_pressure (
         .fx_dest_q   (fx_dest_q),
         .fx_mask_q   (fx_mask_q),
         .fx_data_q   (fx_data_q),
-        .wb_stall    (stall_q)
+        .fxs_valid_q (fxs_valid_q),
+        .fxs_warp_q  (fxs_warp_q),
+        .fxs_dest_q  (fxs_dest_q),
+        .fxs_mask_q  (fxs_mask_q),
+        .fxs_data_q  (fxs_data_q),
+        .wb_stall_q  (stall_q)
     );
 
     // ---- DUT 2: the tensor array -------------------------------------------
@@ -139,7 +154,8 @@ module synth_probe_mul_dsp_pressure (
     );
 
     // ---- output capture rank + fold ----------------------------------------
-    localparam int unsigned CAP_W = 1 + WARP_W + DEST_W + LANES + OPERAND_W
+    localparam int unsigned CAP_W = 2 * (1 + WARP_W + DEST_W + LANES
+                                         + OPERAND_W)
                                   + 1 + 4 + 1 + OUT_ROW_W;
     logic [CAP_W-1:0] out_cap_q;
     always_ff @(posedge clk) begin
@@ -148,6 +164,8 @@ module synth_probe_mul_dsp_pressure (
         end else begin
             out_cap_q <= {fx_valid_q, fx_warp_q, fx_dest_q, fx_mask_q,
                           fx_data_q,
+                          fxs_valid_q, fxs_warp_q, fxs_dest_q, fxs_mask_q,
+                          fxs_data_q,
                           out_row_valid_q, out_row_idx_q, out_row_last_q,
                           out_row_data_q};
         end

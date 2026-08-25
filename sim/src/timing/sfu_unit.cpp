@@ -30,6 +30,12 @@ void SfuUnit::accept(const DispatchInput& input, uint64_t cycle) {
 }
 
 void SfuUnit::evaluate() {
+    // Sample the arbiter's REGISTERED writeback stall ONCE, at the top of the
+    // cycle (spec sec 4.7); commit() self-gates on this sample rather than
+    // reading the arbiter, so this stage's commit is order-independent.
+    frozen_this_cycle_.drive((wb_arbiter_ != nullptr) &&
+                             wb_arbiter_->current_writeback_stalled());
+
     // REGISTERED opcoll->unit edge via the pull model.
     if (opcoll_ != nullptr) {
         const auto& dispatched = opcoll_->current_output();
@@ -43,6 +49,12 @@ void SfuUnit::evaluate() {
     // The result buffer is a plain double-buffered pipeline register —
     // assign it fresh every cycle.
     result_buffer_.set_next(WritebackEntry{});
+    // The skid rank captures what the overwrite above would otherwise discard
+    // (spec sec 4.7). Staged UNCONDITIONALLY, invalid entries included: that is
+    // what keeps a consumed entry from being re-presented as a stale skid on a
+    // later frozen cycle. The freeze-gated commit() holds it in lockstep with
+    // the result rank, so it advances exactly on unfrozen edges.
+    skid_buffer_.set_next(result_buffer_.current());
     // Capture the per-cycle busy flag before the body may clear next_busy_;
     // sfu_stats.busy_cycles is incremented at commit().
     busy_this_cycle_.drive(busy_.next());
@@ -56,9 +68,11 @@ void SfuUnit::evaluate() {
 }
 
 void SfuUnit::commit() {
-    // Writeback-stall self-gate. On a stalled cycle this stage holds — the
-    // countdown is decremented at most once per non-stalled cycle.
-    if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
+    // Freeze self-gate, reading the sample evaluate() took at the top of this
+    // same tick. On a frozen cycle this stage holds — the countdown is
+    // decremented at most once per unfrozen cycle, and both writeback ranks
+    // hold.
+    if (frozen_this_cycle_.value()) {
         return;
     }
 
@@ -77,18 +91,28 @@ void SfuUnit::commit() {
     busy_this_cycle_.reset();
     accepted_this_cycle_.reset();
     accepted_func_id_.reset();
+    frozen_this_cycle_.reset();
 
     commit_all();
 }
 
+const WritebackEntry& SfuUnit::selected_face() const {
+    // Spec sec 4.7: the skid rank is presented while the arbiter's REGISTERED
+    // writeback stall is high, the result rank while it is low.
+    return (wb_arbiter_ != nullptr &&
+            wb_arbiter_->current_writeback_stalled())
+               ? skid_buffer_.current()
+               : result_buffer_.current();
+}
+
 bool SfuUnit::current_has_result() const {
-    // REGISTERED unit->arbiter edge — committed state.
-    return result_buffer_.current().valid;
+    // REGISTERED unit->arbiter edge — committed state on the selected face.
+    return selected_face().valid;
 }
 
 WritebackEntry SfuUnit::consume_result() {
-    // Pure read — mutates nothing.
-    return result_buffer_.current();
+    // Pure read of the selected face — mutates nothing.
+    return selected_face();
 }
 
 } // namespace gpu_sim

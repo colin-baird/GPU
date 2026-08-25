@@ -255,7 +255,8 @@
 // out anyway because it is the §4.7 rule, and it costs one constant.
 //
 // FREEZE (§4.3's writeback-stall bullet, §4.9's last bullet, row 16).
-// `wb_stall` is the single freeze and it is TOTAL: on a stalled cycle nothing
+// `wb_stall_q` — the arbiter's REGISTERED stall, high on the frozen cycle
+// itself — is the single freeze and it is TOTAL: on a frozen cycle nothing
 // in this module mutates — no rank evaluates, decides or acts, the bitmap does
 // not shift, no countdown decrements, no logical-cycle increment, no barrier
 // arrival or release, no side-state write — and the issue register HOLDS the
@@ -267,14 +268,14 @@
 // THE SCOREBOARD IS NOT FROZEN and this module never gates it: it is a
 // separate block whose commit is un-gated by design (§8, row 8), and the only
 // faces this module drives into it are increments, which by construction
-// cannot occur on a stalled cycle because issue is what the stall freezes.
+// cannot occur on a frozen cycle because issue is what the freeze holds.
 //
 // The TWO EXCEPTIONS to the freeze, both inbound clears of the branch shadow,
 // are the sim's: `bs_clear` (the ALU's correct-resolve) and `rdz_clear`
 // (fetch's redirect-applied) land on the cycle they are asserted, stalled or
 // not, because the sim's `BranchShadowTracker` commits un-gated
 // (timing_model.cpp's ungated `branch_tracker_.commit()`) and the ALU's
-// resolve block runs on stalled cycles. Gating them here would cost a
+// resolve block runs on frozen cycles. Gating them here would cost a
 // just-cleared warp its first post-stall issue slot. Shadow SETS are frozen
 // with everything else — they happen at selection.
 //
@@ -492,7 +493,7 @@ module warp_scheduler #(
     // ECALL's whole-warp retirement (§6.5: "marked inactive at dispatch").
     // PROVISIONAL: `opcol` has no such face yet; it is added at composition.
     // Honored through a panic inhibit — its producer is not inhibited — and
-    // frozen by `wb_stall`, which freezes that producer too.
+    // frozen by `wb_stall_q`, which freezes that producer too.
     input  logic                                   deact_valid_q,
     input  logic [issue_pkg::WARP_W-1:0]           deact_warp_q,
 
@@ -714,9 +715,10 @@ module warp_scheduler #(
     // with the sim's `current_diagnostics()` at L2 replay and L3 lockstep.
     output logic [NUM_WARPS-1:0][issue_pkg::OUTCOME_W-1:0] diag_q,
 
-    // ---- backward control in (COMBINATIONAL: `wb_arbiter`, §4.7) ----------
-    // Asserted = blocking. The single freeze; see the header.
-    input  logic                                   wb_stall
+    // ---- backward control in (REGISTERED backward: `wb_arbiter`, §4.7) ----
+    // The arbiter's registered stall; asserted = blocking ("this cycle is
+    // frozen"). The single freeze; see the header.
+    input  logic                                   wb_stall_q
 );
 
     // Verilation-only: keep this module its own Verilated class. Flattened
@@ -904,13 +906,14 @@ module warp_scheduler #(
     // Freeze / run control
     // =========================================================================
 
-    // `adv`: the cycle is not frozen by the writeback stall. `run`: all three
-    // ranks execute — the scan evaluates, the select decides, the record acts.
+    // `adv`: the cycle is not frozen by the registered writeback stall.
+    // `run`: all three ranks execute — the scan evaluates, the select
+    // decides, the record acts.
     // Their gap is exactly the logical-cycle counter, which advances through a
     // panic inhibit (the sim's ordering) but not through a stall.
     logic adv;
     logic run;
-    assign adv = !wb_stall;
+    assign adv = !wb_stall_q;
     assign run = adv && !panic_issue_inhibit;
 
     // =========================================================================

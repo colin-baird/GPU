@@ -188,7 +188,8 @@
 //     the shipped geometry and the default 8 is doubled margin.
 //
 // ---------------------------------------------------------------------
-// FREEZE. `stall` is the COMBINATIONAL backward global writeback-stall freeze
+// FREEZE. `stall` is the REGISTERED backward global writeback-stall freeze
+// — the arbiter's registered stall, high on the frozen cycle itself
 // (spec §4.7). Every register is enabled by tick_en = !stall, so the walk, the
 // lookahead and the queue all hold together and a frozen cycle re-evaluates
 // identically — the lookahead leads by three LOGICAL cycles, which is the only
@@ -257,8 +258,9 @@ module tensor_drain #(
     output logic                                       drain_parity_valid_q,
     output logic                                       drain_parity_q,
 
-    // Backward control in (COMBINATIONAL: producer = the global
-    // writeback-stall freeze, consumer = every register in this unit).
+    // Backward control in (REGISTERED backward: producer = the writeback
+    // arbiter's registered stall, asserted = "this cycle is frozen";
+    // consumer = every register in this unit).
     input  logic                                       stall
 );
 

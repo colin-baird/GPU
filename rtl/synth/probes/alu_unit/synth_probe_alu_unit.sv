@@ -12,8 +12,9 @@
 //   1. THE RESOURCES, as design rules: **M10K == 0, MLAB == 0, DSP == 0** —
 //      the unit is pure logic (adders and compares are carry chains,
 //      shifters are LUT networks; no multiply anywhere) plus the e0/e1/e2
-//      ranks, the 1,065-bit result rank, and the 8-bit JOIN drain state.
-//      Any storage block or DSP appearing is behind-the-back inference.
+//      ranks, the 1,065-bit result rank, its equally wide skid rank, and
+//      the 8-bit JOIN drain state. Any storage block or DSP appearing is
+//      behind-the-back inference.
 //
 //   2. THE ALM COST OF THE LANE DATAPATH, measured not bracketed: 32 x
 //      (adder/sub + logic + 3 shifters + the pass select + signed/unsigned
@@ -28,6 +29,10 @@
 //      into the e1 rank and EX2's select + taken-mask reduce into the e2
 //      rank.
 //
+// The freeze is REGISTERED backward: wb_stall_q and was_frozen_q arrive
+// from the arbiter's flop bank, so both are plain registered inputs here
+// and the stimulus flops driving them stand where those replicas stand.
+//
 // HARNESS SHAPE — the standing probe rules, with an INPUT RE-RANK. The
 // stimulus arrives on shift chains (the bundle its own chain, the three
 // 1,024-bit data faces disjoint slices of one long chain, so no two faces
@@ -41,7 +46,8 @@
 // chain-flop launches into the EX1 rank at ~77% interconnect. Sources stay
 // independent (each rank bit has its own flop). Every DUT output captures
 // DIRECTLY into a register rank, zero logic levels off the pins — the fx
-// capture stands where the arbiter's winner mux loads it, the rdr capture
+// capture stands where the arbiter's winner mux loads it (so does the fxs
+// capture — the skid rank is a winner-mux source too), the rdr capture
 // where the frontend's PC register stands. The fold reduces the RANK a
 // cycle later.
 module synth_probe_alu_unit (
@@ -156,6 +162,11 @@ module synth_probe_alu_unit (
     logic [DEST_W-1:0]    fx_dest_q;
     logic [LANES-1:0]     fx_mask_q;
     logic [OPERAND_W-1:0] fx_data_q;
+    logic                 fxs_valid_q;
+    logic [WARP_W-1:0]    fxs_warp_q;
+    logic [DEST_W-1:0]    fxs_dest_q;
+    logic [LANES-1:0]     fxs_mask_q;
+    logic [OPERAND_W-1:0] fxs_data_q;
 
     alu_unit u_alu (
         .clk           (clk),
@@ -187,21 +198,27 @@ module synth_probe_alu_unit (
         .fx_dest_q     (fx_dest_q),
         .fx_mask_q     (fx_mask_q),
         .fx_data_q     (fx_data_q),
-        .wb_stall      (stall_q),
-        .was_stalled_q (was_st_q)
+        .fxs_valid_q   (fxs_valid_q),
+        .fxs_warp_q    (fxs_warp_q),
+        .fxs_dest_q    (fxs_dest_q),
+        .fxs_mask_q    (fxs_mask_q),
+        .fxs_data_q    (fxs_data_q),
+        .wb_stall_q    (stall_q),
+        .was_frozen_q  (was_st_q)
     );
 
     // ---- output capture rank -----------------------------------------------
     // Every DUT output captures directly into a register rank, zero logic
     // levels off the pins (header note): the combinational resolve cones
     // land where their real consumers' registers stand, and the already-
-    // registered fx face pays one passthrough rank (the P34 honest-harness
-    // idiom, uniform across probes).
+    // registered fx and fxs faces each pay one passthrough rank (the P34
+    // honest-harness idiom, uniform across probes).
     localparam int unsigned CAP_W = 1 + 12
                                   + 1 + WARP_W + 32
                                   + NWARPS
                                   + 1 + WARP_W + 32 + LANES + LANES
-                                  + 1 + WARP_W + DEST_W + LANES + OPERAND_W;
+                                  + 2 * (1 + WARP_W + DEST_W + LANES
+                                         + OPERAND_W);
     logic [CAP_W-1:0] out_cap_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -213,7 +230,9 @@ module synth_probe_alu_unit (
                           dv_push, dv_push_warp, dv_push_other_pc,
                           dv_push_other_mask, dv_push_restore_mask,
                           fx_valid_q, fx_warp_q, fx_dest_q, fx_mask_q,
-                          fx_data_q};
+                          fx_data_q,
+                          fxs_valid_q, fxs_warp_q, fxs_dest_q, fxs_mask_q,
+                          fxs_data_q};
         end
     end
 

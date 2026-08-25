@@ -180,7 +180,7 @@
 // §4.2: "The frontend, which is not frozen by the writeback stall, applies the
 // flush on the first (non-repeat) cycle." The timing model runs
 // `fetch_->evaluate()` and `commit()` unconditionally. There is therefore NO
-// `wb_stall` input on this module, and adding one would be a divergence: a
+// `wb_stall_q` input on this module, and adding one would be a divergence: a
 // frozen front end would drop the redirect apply of a branch resolving into a
 // stalled cycle. The §4.7 stall reaches this unit only indirectly, as decode
 // backpressure once the buffers back up.

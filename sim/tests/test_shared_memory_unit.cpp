@@ -918,10 +918,15 @@ TEST_CASE("SharedMemoryUnit: load result is held until consume_result()",
 // ---------------------------------------------------------------------------
 // Bug 1 regression: SharedMemoryUnit is structurally exempt from the
 // writeback-stall freeze. Its commit() must not gate on
-// wb_arbiter_->next_writeback_stall(); otherwise an idle-pop cycle coincident
-// with an LDST-over-fixed/divide stall would lose the FIFO entry (the
-// stage_pop applies via the ungated cross-stage FIFO commit pass while the
-// unit's set_next() updates are discarded by the gated commit_all()).
+// wb_arbiter_->current_writeback_stalled(); otherwise an idle-pop cycle
+// coincident with a freeze would lose the FIFO entry (the stage_pop applies
+// via the ungated cross-stage FIFO commit pass while the unit's set_next()
+// updates are discarded by the gated commit_all()).
+//
+// The stall is REGISTERED: the LDST-over-fixed/divide collision at cycle N
+// freezes the domain at cycle N+1. Each case below therefore spends one cycle
+// raising the collision and puts the event under test on the following,
+// FROZEN cycle -- otherwise a gated commit() would pass the test unexercised.
 //
 // Spec oracles: gpu_architectural_spec.md §4.7 priority lattice (tier 1
 // gather > tier 2 shared-mem) and the "Shared-memory unit is exempt from the
@@ -986,17 +991,16 @@ TEST_CASE("SharedMemoryUnit: idle-pop on writeback-stall cycle does NOT lose "
     arbiter.add_source(&fixed_stub);
     arbiter.add_source(&unit);
 
-    // Pending SHLD entry in shared_mem_fifo_. all_same_word -> degree 1, so
-    // cycles_remaining_ arms to bram_latency (1) + degree (1) = 2.
+    // The SHLD entry that will be popped on the frozen cycle. all_same_word
+    // -> degree 1, so cycles_remaining_ arms to bram_latency (1) + degree
+    // (1) = 2. It is pushed only after the collision cycle below, so the pop
+    // cannot happen anywhere but on the frozen cycle.
     const auto entry = make_shared_entry(/*warp_id=*/0, /*rd=*/5,
                                          /*is_load=*/true, all_same_word(7));
-    shared_fifo.stage_push(entry);
-    shared_fifo.commit();
-    REQUIRE(shared_fifo.current_size() == 1);
 
-    // Engineer the stall: gather presents an LDST result, ALU presents a
+    // Engineer the collision: gather presents an LDST result, ALU presents a
     // fixed-latency result. Arbiter picks gather (LDST winner); ALU is
-    // preempted -> writeback_stall_ asserts.
+    // preempted -> the stall equation fires and registers.
     gather_stub.enqueue(make_queued_ldst_entry(/*warp=*/0, /*dest=*/6));
     WritebackEntry alu_entry;
     alu_entry.valid = true;
@@ -1011,8 +1015,31 @@ TEST_CASE("SharedMemoryUnit: idle-pop on writeback-stall cycle does NOT lose "
     scoreboard.set_pending(0, 7);  // ALU destination
     scoreboard.commit();
 
-    // Production cycle order (mirrors the relevant slice of TimingModel::tick).
-    //   1. arbiter.evaluate()    drives writeback_stall_ during this call
+    // ---- Collision cycle: raises the equation, freezes the NEXT cycle -----
+    // The unit's FIFO is still empty here, so this cycle costs the unit
+    // nothing and the pop under test lands on the frozen cycle below.
+    unit.seed_next();
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    // Sanity: confirm the engineered scenario actually raised the equation
+    // (this guards against a future change to the stall predicate
+    // accidentally invalidating the test setup), and that the freeze it
+    // produces has NOT landed yet.
+    REQUIRE(stats.fixed_writeback_preempted_cycles == 1);
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
+    unit.evaluate();
+    unit.commit();
+    arbiter.commit();
+    scoreboard.commit();
+    shared_fifo.commit();
+
+    // The addr-gen walk delivers the SHLD into the shared FIFO.
+    shared_fifo.stage_push(entry);
+    shared_fifo.commit();
+    REQUIRE(shared_fifo.current_size() == 1);
+
+    // ---- Frozen cycle (mirrors the relevant slice of TimingModel::tick) ---
+    //   1. arbiter.evaluate()    the registered stall reads back high here
     //   2. unit.seed_next() + unit.evaluate()  idle-pop path stages stage_pop
     //   3. unit.commit()         must NOT gate -- must latch the popped state
     //   4. arbiter.commit() / scoreboard.commit()
@@ -1021,10 +1048,7 @@ TEST_CASE("SharedMemoryUnit: idle-pop on writeback-stall cycle does NOT lose "
     scoreboard.seed_next();
 
     arbiter.evaluate();
-    // Sanity: confirm the engineered scenario actually triggered the stall
-    // (this guards against a future change to the stall predicate
-    // accidentally invalidating the test setup).
-    REQUIRE(arbiter.next_writeback_stall());
+    REQUIRE(arbiter.current_writeback_stalled());
 
     unit.evaluate();
     unit.commit();
@@ -1036,7 +1060,7 @@ TEST_CASE("SharedMemoryUnit: idle-pop on writeback-stall cycle does NOT lose "
     REQUIRE(shared_fifo.current_size() == 0);
 
     // Bug 1 regression: the unit MUST have latched the popped entry. Under
-    // the bug, commit() early-returns on writeback_stall_, commit_all() does
+    // the bug, commit() early-returns on the freeze, commit_all() does
     // not run, and these all stay at their default/idle values -- the popped
     // FIFO entry is then unrecoverable (it left the FIFO but never reached
     // the unit's internal state).
@@ -1061,10 +1085,10 @@ TEST_CASE("SharedMemoryUnit: held-result on writeback-stall cycle keeps draining
           "[shared_memory][writeback][regression]") {
     // Companion to the idle-pop case above. Asserts that a SharedMemoryUnit
     // currently DRAINING (cycles_remaining_ > 0) advances its countdown on a
-    // writeback-stall cycle. Before the fix, the gated commit_all() would
-    // freeze cycles_remaining_ at its committed value -- so a SHLD whose
-    // drain happened to overlap a long-running stall cascade would take
-    // longer than spec §5.7 promises.
+    // FROZEN cycle. Before the fix, the gated commit_all() would freeze
+    // cycles_remaining_ at its committed value -- so a SHLD whose drain
+    // happened to overlap a long-running freeze cascade would take longer
+    // than spec §5.7 promises.
 
     Stats stats;
     Scoreboard scoreboard;
@@ -1095,10 +1119,9 @@ TEST_CASE("SharedMemoryUnit: held-result on writeback-stall cycle keeps draining
     REQUIRE(unit.busy());
     REQUIRE(unit.current_cycles_remaining() == kDefaultBramLatency + WARP_SIZE);
 
-    // Now drive a stall cycle (gather + fixed both present). The unit should
-    // decrement cycles_remaining_ exactly once this cycle and latch the new
-    // value, exactly as it would on a non-stalled cycle.
-    const uint32_t cycles_before = unit.current_cycles_remaining();
+    // Now drive the collision (gather + fixed both present) and, on the cycle
+    // it freezes, check that the unit decrements cycles_remaining_ exactly
+    // once and latches the new value, exactly as on a running cycle.
     gather_stub.enqueue(make_queued_ldst_entry(/*warp=*/0, /*dest=*/6));
     WritebackEntry alu_entry;
     alu_entry.valid = true;
@@ -1112,10 +1135,24 @@ TEST_CASE("SharedMemoryUnit: held-result on writeback-stall cycle keeps draining
     scoreboard.set_pending(0, 7);
     scoreboard.commit();
 
+    // ---- Collision cycle: a RUNNING cycle that registers the freeze -------
     unit.seed_next();
     scoreboard.seed_next();
     arbiter.evaluate();
-    REQUIRE(arbiter.next_writeback_stall());
+    REQUIRE(stats.fixed_writeback_preempted_cycles == 1);
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
+    unit.evaluate();
+    unit.commit();
+    arbiter.commit();
+    scoreboard.commit();
+    shared_fifo.commit();
+
+    // ---- Frozen cycle: the countdown must still advance -------------------
+    const uint32_t cycles_before = unit.current_cycles_remaining();
+    unit.seed_next();
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    REQUIRE(arbiter.current_writeback_stalled());
     unit.evaluate();
     unit.commit();
     arbiter.commit();
@@ -1123,7 +1160,7 @@ TEST_CASE("SharedMemoryUnit: held-result on writeback-stall cycle keeps draining
     shared_fifo.commit();
 
     // Bug 1 regression: cycles_remaining_ must have decremented by exactly 1
-    // even though writeback_stall_ was asserted this cycle. Under the bug,
+    // even though the domain was frozen this cycle. Under the bug,
     // commit_all() would have been gated and the value would still equal
     // cycles_before.
     REQUIRE(unit.current_cycles_remaining() == cycles_before - 1);
@@ -1138,12 +1175,19 @@ TEST_CASE("SharedMemoryUnit: held-result on writeback-stall cycle keeps draining
 // buffer WINNING (shared mem idle-popping / mid-draining as a bystander); here
 // the shared-mem unit itself is the LDST winner that asserts the stall.
 //
-// The held SHLD result must retire EXACTLY ONCE and its buffer must free this
-// cycle; the displaced fixed writeback defers and retires the next cycle.
-// Under the pre-fix gated commit() (no winner-exemption), the unit would skip
-// its result-release on this stalled cycle, re-present the already-consumed
-// result next cycle, and re-assert the stall every cycle -- an infinite stall
-// / repeated GPRF write. The structural exemption (commit() ungated) is what
+// The contested cycle is arranged to be a FROZEN one: a first collision (a
+// gather result over the same due fixed writeback) registers the freeze, and
+// on the frozen cycle that follows the gather is gone and the shared-memory
+// unit is the LDST winner over the fixed entry still held over from the
+// collision -- the §4.7 stall-boundary shape, where the port keeps granting
+// while the domain holds.
+//
+// The held SHLD result must retire EXACTLY ONCE and its buffer must free on
+// that frozen cycle; the displaced fixed writeback defers and retires the next
+// cycle. Under a gated commit() (no winner-exemption), the unit would skip its
+// result-release on the frozen cycle, re-present the already-consumed result
+// next cycle, and re-raise the equation every cycle -- an unending freeze /
+// repeated GPRF write. The structural exemption (commit() ungated) is what
 // lets the winner-side release land.
 //
 // Spec oracles: gpu_architectural_spec.md §4.7 priority lattice ("Shared-
@@ -1191,24 +1235,44 @@ TEST_CASE("SharedMemoryUnit: wins the port over a due fixed writeback (gather "
     drive_unit();
     REQUIRE(unit.current_has_result());
 
-    // Enqueue the contending due fixed (ALU) writeback; gather stays empty.
+    // Enqueue the contending due fixed (ALU) writeback, plus a one-shot
+    // gather result that owns the port for the collision cycle only.
     WritebackEntry alu_entry;
     alu_entry.valid = true;
     alu_entry.warp_id = 0;
     alu_entry.dest_reg = 7;
     alu_entry.source_unit = ExecUnit::ALU;
     fixed_stub.enqueue(alu_entry);
+    gather_stub.enqueue(make_queued_ldst_entry(/*warp=*/0, /*dest=*/6));
 
     scoreboard.seed_next();
     scoreboard.set_pending(0, 5);  // SHLD destination
+    scoreboard.set_pending(0, 6);  // gather destination
     scoreboard.set_pending(0, 7);  // ALU destination
     scoreboard.commit();
 
-    // ---- Contested cycle: shared-mem unit WINS, ALU is preempted ----------
+    // ---- Collision cycle: gather WINS, ALU is preempted, freeze registers --
+    // The shared-mem unit loses to the gather buffer here (registration
+    // order), so its next_release_ stays low and the held result re-presents.
+    unit.seed_next();
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    REQUIRE(stats.fixed_writeback_preempted_cycles == 1);
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
+    unit.evaluate();
+    unit.commit();
+    arbiter.commit();
+    scoreboard.commit();
+    shared_fifo.commit();
+    REQUIRE(unit.current_has_result());        // loser held its result
+    REQUIRE(fixed_stub.current_has_result());  // preempted, still holding
+
+    // ---- Contested FROZEN cycle: shared-mem unit WINS, ALU is preempted ----
     unit.seed_next();
     scoreboard.seed_next();
     arbiter.evaluate();        // sweep position #1; calls unit.consume_result()
-    REQUIRE(arbiter.next_writeback_stall());  // LDST preempted a due fixed
+    REQUIRE(arbiter.current_writeback_stalled());  // the freeze has landed
+    REQUIRE(stats.fixed_writeback_preempted_cycles == 2);  // LDST over due fixed
     unit.evaluate();           // held result -> no-op
     unit.commit();             // exempt: applies next_release_, frees buffer
     arbiter.commit();
@@ -1228,10 +1292,14 @@ TEST_CASE("SharedMemoryUnit: wins the port over a due fixed writeback (gather "
     REQUIRE(fixed_stub.current_has_result());
 
     // ---- Next cycle: shared-mem drained, ALU retires uncontested ----------
+    // Still a frozen cycle (the contested cycle raised the equation again),
+    // and the held fixed writeback drains into the now-free port anyway: the
+    // port is outside the freeze domain (§4.7).
     unit.seed_next();
     scoreboard.seed_next();
     arbiter.evaluate();
-    REQUIRE_FALSE(arbiter.next_writeback_stall());  // no LDST winner remains
+    REQUIRE(arbiter.current_writeback_stalled());
+    REQUIRE(stats.fixed_writeback_preempted_cycles == 2);  // no LDST winner left
     unit.evaluate();
     unit.commit();
     arbiter.commit();

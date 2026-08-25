@@ -320,6 +320,11 @@ private:
     Reg<uint32_t> formatter_primed_;
 
     // Per-cycle scratch flags / requests, consumed and reset at commit().
+    // This cycle's sample of the arbiter's REGISTERED writeback stall, taken
+    // ONCE at the top of evaluate() (spec sec 4.7). Both the top-of-evaluate
+    // freeze gate and the commit() gate read this sample, so the two phases
+    // can never disagree and neither depends on the arbiter's sweep position.
+    Wire<bool> frozen_this_cycle_;
     Wire<bool> accepted_this_cycle_;
     Wire<bool> engine_busy_this_cycle_;
     Wire<bool> mem_wait_this_cycle_;
@@ -331,9 +336,9 @@ private:
     Wire<bool> smem_write_acquire_;
 
     // Boundary-capture time base: the count of cycles this unit has actually
-    // evaluated. evaluate() applies the writeback-stall freeze at its top and
+    // evaluated. evaluate() applies the freeze at its top and
     // returns before the increment, so this advances exactly once per
-    // non-frozen cycle -- the unit's own clock, which is what the capture's
+    // unfrozen cycle -- the unit's own clock, which is what the capture's
     // logical-time records carry. A plain counter rather than a Reg because it
     // is instrumentation on no modelled edge: nothing reads it, a frozen cycle
     // never reaches it, and a non-frozen cycle evaluates exactly once.

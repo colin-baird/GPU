@@ -29,9 +29,13 @@
 //   (a) Stats::fixed_writeback_preempted_cycles -- incremented by
 //       WritebackArbiter::evaluate() exactly on a cycle where a load (LDST
 //       source) preempts a DUE fixed-latency/divide writeback (sec 4.7).
-//       This is the writeback-stall "cause" counter; its cumulative value is
-//       sampled every tick, and a same-cycle delta of 1 identifies a
-//       genuinely stalled cycle.
+//       This is the writeback-stall "cause" counter: it names the
+//       ARBITRATION cycle. The stall is REGISTERED, so the cycle the domain
+//       actually holds on is the NEXT one, and that cycle is counted by
+//       Stats::writeback_frozen_cycles. Both cumulative values are sampled
+//       every tick; a same-cycle delta of 1 on the frozen counter identifies
+//       a genuinely frozen cycle, and the +1 relation between the two is
+//       asserted tick-by-tick below rather than assumed.
 //   (b) Stats::tensor_mma_count -- incremented in TensorUnit::commit() once
 //       per RETIRED TMMA, below the freeze gate (sec 4.6.1). This program
 //       uses ONLY TMMA ops (no TMEMLD/TMEMZ), so tensor_mma_count's
@@ -153,6 +157,7 @@ struct CycleRecord {
     uint64_t cycle = 0;
     uint64_t tensor_mma_count = 0;
     uint64_t preempted_cycles = 0;
+    uint64_t frozen_cycles = 0;
 };
 
 struct RunResult {
@@ -170,6 +175,7 @@ RunResult run_and_record(SimConfig& config, FunctionalModel& model, Stats& stats
         rec.cycle = timing.cycle_count();
         rec.tensor_mma_count = stats.tensor_mma_count;
         rec.preempted_cycles = stats.fixed_writeback_preempted_cycles;
+        rec.frozen_cycles = stats.writeback_frozen_cycles;
         result.history.push_back(rec);
         if (!cont) {
             result.completed = true;
@@ -182,9 +188,9 @@ RunResult run_and_record(SimConfig& config, FunctionalModel& model, Stats& stats
 
 }  // namespace
 
-TEST_CASE("TensorStallCoincidence: a writeback-stall cycle never carries a tensor "
-          "completion, and a completion due on a stalled cycle lands exactly once, "
-          "delayed to the next non-stalled cycle",
+TEST_CASE("TensorStallCoincidence: a frozen cycle never carries a tensor "
+          "completion, and a completion due on a frozen cycle lands exactly once, "
+          "delayed to the next running cycle",
           "[integration][tensor][timing][contention]") {
     // 4 warps (config default): warp 0 chains TMMAs; warps 1-3 each run a
     // steady LW(miss)+ALU+MUL loop that is the writeback-stall source.
@@ -196,15 +202,17 @@ TEST_CASE("TensorStallCoincidence: a writeback-stall cycle never carries a tenso
     // interleave is a property of the whole machine's periods — the 4-lane
     // multiply unit's 8-cycle issue spacing (spec sec 4.3/4.4) and the L1's
     // own client cadence and miss schedule (sec 5.3) both set it — so the
-    // phase that puts a completion next to a stall is chosen against a
+    // phase that puts a completion next to a freeze is chosen against a
     // measurement rather than derived, and it has to be re-measured whenever
-    // either period moves. Measured coincidence counts across the sweep: 19
-    // yields 6, 18 yields 4, 15 and 16 yield 4 each, 20 yields 1, and 14, 17
-    // and 22 yield none. 19 is taken because it is the peak and its
-    // neighbour at 18 is also non-zero, so it is not a knife edge — the
-    // claim needs only one coincidence, and six of them is margin against
-    // phase drift.
-    constexpr int32_t kTensorPhasePrologue = 19;
+    // either period moves — including when the freeze itself moves, as it
+    // does under the registered writeback stall, whose frozen cycle is one
+    // past the arbitration cycle. Measured coincidence counts across the
+    // sweep: 0 yields 7; 13, 17, 18 and 28 yield 1 each; 14, 16 and 20 yield
+    // 9 each; 19 yields 6; and 5, 10, 15, 21, 22, 24, 26 and 30 yield none.
+    // 20 is taken because it is a peak whose neighbour at 19 is also strongly
+    // non-zero, so it is not a knife edge — the claim needs only one
+    // coincidence, and nine of them is margin against phase drift.
+    constexpr int32_t kTensorPhasePrologue = 20;
 
     SimConfig config;
     config.num_warps = 4;
@@ -278,67 +286,92 @@ TEST_CASE("TensorStallCoincidence: a writeback-stall cycle never carries a tenso
     RunResult r = run_and_record(config, model, stats, 40000);
     REQUIRE(r.completed);
 
-    // Sanity: this program actually produced real writeback-stall cycles and
-    // real tensor completions -- otherwise every assertion below is vacuous.
+    // Sanity: this program actually produced real freeze cycles and real
+    // tensor completions -- otherwise every assertion below is vacuous.
     REQUIRE(stats.fixed_writeback_preempted_cycles > 0);
+    REQUIRE(stats.writeback_frozen_cycles > 0);
     REQUIRE(stats.tensor_mma_count == static_cast<uint64_t>(kTmmaIters));
 
     // Per-tick deltas.
-    std::vector<int> stall_at(r.history.size(), 0);
+    std::vector<int> event_at(r.history.size(), 0);
+    std::vector<int> frozen_at(r.history.size(), 0);
     std::vector<int> completion_at(r.history.size(), 0);
     uint64_t prev_preempted = 0;
+    uint64_t prev_frozen = 0;
     uint64_t prev_mma = 0;
     for (size_t i = 0; i < r.history.size(); ++i) {
         uint64_t p = r.history[i].preempted_cycles;
+        uint64_t z = r.history[i].frozen_cycles;
         uint64_t m = r.history[i].tensor_mma_count;
         REQUIRE(p - prev_preempted <= 1);  // at most one preemption event/cycle
+        REQUIRE(z - prev_frozen <= 1);     // at most one frozen cycle/cycle
         REQUIRE(m - prev_mma <= 1);        // at most one tensor completion/cycle (global invariant)
-        stall_at[i] = static_cast<int>(p - prev_preempted);
+        event_at[i] = static_cast<int>(p - prev_preempted);
+        frozen_at[i] = static_cast<int>(z - prev_frozen);
         completion_at[i] = static_cast<int>(m - prev_mma);
         prev_preempted = p;
+        prev_frozen = z;
         prev_mma = m;
     }
 
     // -----------------------------------------------------------------
+    // The registration itself (sec 4.7): the arbitration event at cycle N
+    // freezes the domain at cycle N+1, never at N. A combinationally
+    // consumed stall -- or a stall registered twice -- breaks this equality
+    // on the first collision in the run. Nothing else in the suite binds the
+    // two counters to each other over a real workload.
+    // -----------------------------------------------------------------
+    REQUIRE(frozen_at[0] == 0);
+    for (size_t i = 1; i < r.history.size(); ++i) {
+        INFO("cycle " << r.history[i].cycle);
+        REQUIRE(frozen_at[i] == event_at[i - 1]);
+    }
+    // One frozen cycle per event, over the whole run.
+    REQUIRE(stats.writeback_frozen_cycles == stats.fixed_writeback_preempted_cycles);
+
+    // -----------------------------------------------------------------
     // Global invariant: a RETIREMENT (FIFO pop, tensor_mma_count) NEVER
-    // lands on a stalled cycle. This is the direct assertion of the frozen
+    // lands on a FROZEN cycle. This is the direct assertion of the frozen
     // half of "TENSOR is a canonical frozen unit" -- if the pop path of
-    // TensorUnit::commit() were NOT gated on the global writeback stall,
-    // some retirement would eventually coincide with a stall cycle over
+    // TensorUnit::commit() were NOT gated on the registered writeback stall,
+    // some retirement would eventually coincide with a frozen cycle over
     // this many-hundred-cycle run and this loop would catch it as a hard
-    // failure, not a missed opportunity. (The outstanding-tensor DECREMENT
-    // is the un-frozen half, sec 8, and is asserted elsewhere.)
+    // failure, not a missed opportunity. Note the collision cycle itself is
+    // a RUNNING cycle now, so a unit that (wrongly) froze on the arbitration
+    // cycle instead would also be caught: its retirements would avoid the
+    // wrong cycles and land on the frozen ones. (The outstanding-tensor
+    // DECREMENT is the un-frozen half, sec 8, and is asserted elsewhere.)
     // -----------------------------------------------------------------
     for (size_t i = 0; i < r.history.size(); ++i) {
         INFO("cycle " << r.history[i].cycle);
-        const bool stall_and_completion_same_tick = (stall_at[i] == 1) && (completion_at[i] == 1);
-        REQUIRE_FALSE(stall_and_completion_same_tick);
+        const bool frozen_and_completion_same_tick =
+            (frozen_at[i] == 1) && (completion_at[i] == 1);
+        REQUIRE_FALSE(frozen_and_completion_same_tick);
     }
 
     // -----------------------------------------------------------------
-    // Coincidence detector: a tick i where a stall was asserted (stall_at
-    // == 1) but no completion landed there (completion_at == 0), AND the
-    // very next non-stalled tick j > i shows a completion (completion_at
-    // == 1). This is the positive proof that a completion which was due
-    // on the stalled cycle was not lost, but genuinely delayed to the
-    // next opportunity -- a stubbed 0-cycle tensor unit could never
-    // produce this pattern (it has no notion of "due this cycle, held
-    // over"), and a broken/ungated TENSOR commit would either show the
-    // completion smeared across the stall cycle itself (caught above) or
-    // would show it arriving with no adjacent stall at all (no signal
-    // here, just missing correlation).
+    // Coincidence detector: a tick i that was FROZEN (frozen_at == 1) but
+    // carried no completion (completion_at == 0), AND the very next running
+    // tick j > i shows a completion (completion_at == 1). This is the
+    // positive proof that a completion which was due on the frozen cycle was
+    // not lost, but genuinely delayed to the next opportunity -- a stubbed
+    // 0-cycle tensor unit could never produce this pattern (it has no notion
+    // of "due this cycle, held over"), and a broken/ungated TENSOR commit
+    // would either show the completion smeared across the frozen cycle
+    // itself (caught above) or would show it arriving with no adjacent
+    // freeze at all (no signal here, just missing correlation).
     // -----------------------------------------------------------------
     size_t coincidence_count = 0;
     for (size_t i = 0; i < r.history.size(); ++i) {
-        if (stall_at[i] != 1 || completion_at[i] != 0) continue;
+        if (frozen_at[i] != 1 || completion_at[i] != 0) continue;
         size_t j = i + 1;
-        while (j < r.history.size() && stall_at[j] == 1) ++j;
+        while (j < r.history.size() && frozen_at[j] == 1) ++j;
         if (j < r.history.size() && completion_at[j] == 1) {
             ++coincidence_count;
         }
     }
     INFO("coincidence_count = " << coincidence_count
-                                 << ", total stall cycles = " << stats.fixed_writeback_preempted_cycles
+                                 << ", total frozen cycles = " << stats.writeback_frozen_cycles
                                  << ", total tensor completions = " << stats.tensor_mma_count);
     REQUIRE(coincidence_count > 0);
 

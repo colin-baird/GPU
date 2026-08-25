@@ -46,11 +46,12 @@
 //     `rd_stall` reports the port conflict alone; the global freeze is not
 //     folded into it, exactly as the accumulate port has no stall wire at all
 //     (the producer freezes itself on the same `stall`).
-//   - `stall` is the COMBINATIONAL backward global writeback freeze, identical
-//     to tensor_array's: every register in this unit CE-gates on
+//   - `stall` is the REGISTERED backward global writeback freeze — the
+//     arbiter's registered stall, high on the frozen cycle itself —
+//     identical to tensor_array's: every register in this unit CE-gates on
 //     tick_en = !stall, and every RAM `wen`/`ren` is gated with it, so a frozen
 //     cycle accepts nothing, writes nothing, and re-evaluates identically after
-//     release. This is correctness-critical rather than cosmetic: on a stalled
+//     release. This is correctness-critical rather than cosmetic: on a frozen
 //     cycle tensor_array HOLDS out_row_valid_q high, so an unfrozen tensor_mem
 //     would accumulate the same row twice.
 //   - Completion pulses (acc_commit_valid_q / acc_commit_last_q /
@@ -138,8 +139,9 @@ module tensor_mem (
     // arbiter, consumer = the TMEMRD requester, which holds and retries).
     output logic                                       rd_stall,
 
-    // Backward control in (COMBINATIONAL: producer = the orchestrator's global
-    // writeback-stall freeze, consumer = every register in this unit).
+    // Backward control in (REGISTERED backward: producer = the writeback
+    // arbiter's registered stall, routed through the orchestrator; asserted
+    // = "this cycle is frozen", consumer = every register in this unit).
     input  logic                                       stall
 );
 

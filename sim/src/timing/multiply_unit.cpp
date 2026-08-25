@@ -37,6 +37,12 @@ void MultiplyUnit::accept(const DispatchInput& input, uint64_t cycle) {
 }
 
 void MultiplyUnit::evaluate() {
+    // Sample the arbiter's REGISTERED writeback stall ONCE, at the top of the
+    // cycle (spec sec 4.7); commit() self-gates on this sample rather than
+    // reading the arbiter, so this stage's commit is order-independent.
+    frozen_this_cycle_.drive((wb_arbiter_ != nullptr) &&
+                             wb_arbiter_->current_writeback_stalled());
+
     // REGISTERED opcoll->unit edge via the pull model. Read opcoll's
     // committed output and self-select by target_unit.
     if (opcoll_ != nullptr) {
@@ -60,9 +66,16 @@ void MultiplyUnit::evaluate() {
     // assign it fresh every cycle. There is no head-blocked hold: the
     // writeback bitmap guarantees the prior fixed-latency result was
     // consumed before a fresh one is produced, and a load-preempted result
-    // is held by the stalled (gated) commit() — so a non-stalled evaluate()
-    // can always pop a ready head unconditionally.
+    // moves to the skid rank on the same edge — so an unfrozen evaluate() can
+    // always pop a ready head unconditionally.
     result_buffer_.set_next(WritebackEntry{});
+
+    // The skid rank captures what the overwrite above would otherwise discard
+    // (spec sec 4.7). Staged UNCONDITIONALLY, invalid entries included: that is
+    // what keeps a consumed entry from being re-presented as a stale skid on a
+    // later frozen cycle. The freeze-gated commit() holds it in lockstep with
+    // the result rank, so it advances exactly on unfrozen edges.
+    skid_buffer_.set_next(result_buffer_.current());
 
     for (auto& entry : staged_pipeline) {
         if (entry.cycles_remaining > 0) {
@@ -78,14 +91,15 @@ void MultiplyUnit::evaluate() {
 }
 
 void MultiplyUnit::commit() {
-    // Writeback-stall self-gate. On a stalled cycle this stage holds — no
-    // commit_all() flip, no Stats increment — so the pipeline and result
-    // buffer re-evaluate identically next tick.
-    if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
+    // Freeze self-gate, reading the sample evaluate() took at the top of this
+    // same tick. On a frozen cycle this stage holds — no commit_all() flip
+    // (pipeline, result rank and skid rank all hold), no Stats increment — so
+    // the cycle re-evaluates identically next tick.
+    if (frozen_this_cycle_.value()) {
         return;
     }
 
-    // Counting Stats at commit() (skipped on a stalled cycle) means a
+    // Counting Stats at commit() (skipped on a frozen cycle) means a
     // re-evaluated cycle is not double-counted. Both per-cycle flags are
     // consumed and cleared at commit() so a commit() not preceded by an
     // evaluate() — which the canonical lifecycle never does, but isolated
@@ -102,20 +116,31 @@ void MultiplyUnit::commit() {
     // before commit() reads it.
     busy_this_cycle_.reset();
     accepted_this_cycle_.reset();
+    frozen_this_cycle_.reset();
 
     commit_all();
 }
 
+const WritebackEntry& MultiplyUnit::selected_face() const {
+    // Spec sec 4.7: the skid rank is presented while the arbiter's REGISTERED
+    // writeback stall is high, the result rank while it is low.
+    return (wb_arbiter_ != nullptr &&
+            wb_arbiter_->current_writeback_stalled())
+               ? skid_buffer_.current()
+               : result_buffer_.current();
+}
+
 bool MultiplyUnit::current_has_result() const {
-    // REGISTERED unit->arbiter edge — committed state.
-    return result_buffer_.current().valid;
+    // REGISTERED unit->arbiter edge — committed state on the selected face.
+    return selected_face().valid;
 }
 
 WritebackEntry MultiplyUnit::consume_result() {
-    // Pure read. A consumed result clears naturally next cycle (the
-    // non-stalled commit() lets evaluate() overwrite the staged slot); a
-    // preempted result is held by the stalled (gated) commit().
-    return result_buffer_.current();
+    // Pure read. A consumed result clears naturally next cycle (the unfrozen
+    // commit() lets evaluate() overwrite the staged result rank); a preempted
+    // result moves to the skid rank on that same edge and is presented from
+    // there while the freeze is high.
+    return selected_face();
 }
 
 std::vector<uint32_t> MultiplyUnit::active_warps() const {

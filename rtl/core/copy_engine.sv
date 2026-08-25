@@ -33,7 +33,11 @@
 // ---------------------------------------------------------------------
 // THE FREEZE (spec §4.6.2, row 16) — AND ITS ONE CARVE-OUT
 //
-// `stall` is applied at the TOP of the unit: the literal `wr_en && !stall`
+// `stall` is REGISTERED backward: the writeback arbiter's registered stall,
+// computed from the previous cycle's port collision and consumed here as a
+// level that is high on the frozen cycle itself (spec §4.7).
+//
+// It is applied at the TOP of the unit: the literal `wr_en && !stall`
 // AND-gate on the FIFO push, the response pop, the read-request staging, the
 // grant and the presentation alike — and with the presentation, the completion
 // EVENT it carries, so no descriptor ever completes on a frozen cycle. (The
@@ -373,9 +377,10 @@ module copy_engine #(
     input  logic                                       rst_n,
 
     // ---- writeback-stall freeze (row 16) ---------------------------------
-    // Backward control in (COMBINATIONAL: producer = the writeback arbiter,
-    // consumer = this unit; asserted = blocking). Applied at the top of the
-    // unit; see THE FREEZE above for the beat carve-out.
+    // Backward control in (REGISTERED backward: producer = the writeback
+    // arbiter's registered stall, computed last cycle and consumed this one;
+    // consumer = this unit; asserted = "this cycle is frozen"). Applied at
+    // the top of the unit; see THE FREEZE above for the beat carve-out.
     input  logic                                       stall,
 
     // ---- descriptor accept (row 7) -----------------------------------------
@@ -884,7 +889,24 @@ module copy_engine #(
     assign beat_slot      = beat_slot_full[SLOT_W-1:0];
     assign ram_waddr      = {beat_slot, fill_beat_idx_q[BEAT_W-1]};
 
+    // THE OUTPUT REGISTER IS PART OF THE FORMATTER'S FREEZE CONTRACT, not a
+    // free knob. At OUTPUT_REG=0 `prim_ram_sdp` updates `rdata_q` only on an
+    // accepted read, which is what lets a withheld `ren` HOLD the datum across
+    // a frozen cycle for the capture that follows (see THE READ IS FROZEN WITH
+    // THE REGISTER IT FEEDS). At OUTPUT_REG=1 the wrapper's second read rank is
+    // clocked by the read request pipelined alongside its data — nothing this
+    // unit gates — so a read accepted on the cycle before a frozen one still
+    // advances `rdata_q` at the edge ending that frozen cycle, and the
+    // lookahead would go on to hold the wrong half-line. The guard makes a
+    // build at any other value an elaboration failure rather than a silent
+    // corruption of every group that spans a freeze.
+    localparam int LB_OUTPUT_REG = 0;
+
     generate
+    if (LB_OUTPUT_REG != 0) begin : g_line_buffer_output_reg_guard
+        copy_engine_line_buffers_must_bypass_the_wrapper_output_register
+            u_static_assert ();
+    end
     for (gl = 0; gl < BANKS; gl++) begin : g_lane
         localparam int unsigned LANE_HI = (gl >= (BANKS/2)) ? 1 : 0;
         localparam int unsigned BEAT_LANE = gl % (BANKS/2);
@@ -899,7 +921,7 @@ module copy_engine #(
         prim_ram_sdp #(
             .WIDTH      (WORD_W),
             .DEPTH      (ENT_DEPTH),
-            .OUTPUT_REG (0)
+            .OUTPUT_REG (LB_OUTPUT_REG)
         ) u_buf (
             .clk     (clk),
             .wen     (ram_wen[gl]),

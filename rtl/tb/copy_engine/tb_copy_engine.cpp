@@ -801,7 +801,7 @@ TEST_CASE("CopyEngine: a frozen cycle is not a cycle", "[rtl][copy_engine]") {
     }
     e.dut.stall = 0;
 
-    // The stall clears and the descriptor completes with the identical record
+    // The freeze clears and the descriptor completes with the identical record
     // stream: a frozen cycle re-evaluates identically once it lifts.
     e.run_until([&] { return e.comps.size() == 1; }, 900, "the descriptor");
     check_lines(e, expected_lines(dd));

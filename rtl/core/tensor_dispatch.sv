@@ -25,26 +25,29 @@
 // -----------------------------------------------------------------------
 // THE WRITEBACK-STALL DEDUP (§4.7)
 //
-// The dispatch face FREEZES under `wb_stall` (`opcol` gates both its sideband
-// rank and the GPRF read enables on `!wb_stall`), so one presentation can
-// stand for several consecutive cycles. `disp_valid_q` is a ONE-CYCLE push
-// into a FIFO, so a held presentation must be consumed EXACTLY ONCE.
+// The dispatch face FREEZES under `wb_stall_q` (`opcol` gates both its
+// sideband rank and the GPRF read enables on `!wb_stall_q`), so one
+// presentation can stand for several consecutive cycles. `disp_valid_q` is a
+// ONE-CYCLE push into a FIFO, so a held presentation must be consumed EXACTLY
+// ONCE.
 //
-// The gate is `!wb_stall`, and it fires on the LAST cycle of the hold: the
-// face advances at an edge iff `!wb_stall`, so a presentation spanning
-// T..T+k has `wb_stall` low on exactly one of those cycles, T+k. That is also
-// the cycle the SIM consumes on — every unit's `commit()` early-returns while
-// `next_writeback_stall()`, discarding the staged push and re-running it
+// The gate is `!wb_stall_q`, and it fires on the LAST cycle of the hold: the
+// face advances at an edge iff `!wb_stall_q`, so a presentation spanning
+// T..T+k has `wb_stall_q` low on exactly one of those cycles, T+k. The
+// derivation is indifferent to the stall being REGISTERED: the face's producer
+// (`opcol`) and this consumer key on the same net. T+k is also the cycle the
+// SIM consumes on — every unit's `commit()` early-returns while
+// `current_writeback_stalled()`, discarding the staged push and re-running it
 // identically next tick — and the cycle every composed unit consumes on
-// (`alu_unit` / `multiply_unit`'s capture ranks are `!wb_stall && take`).
+// (`alu_unit` / `multiply_unit`'s capture ranks are `!wb_stall_q && take`).
 //
-// `was_stalled_q`, the arbiter's REGISTERED stall history, is the
-// complementary form: it selects the FIRST cycle of a hold and exists for
-// once-per-op side effects re-evaluated out of a FROZEN INTERNAL RANK (the
-// ALU's EX3 redirect and divergence push), where `!wb_stall` is unavailable
-// because that rank must still hold. This shim has no such rank, so
-// `!wb_stall` is both correct and the sim-faithful cycle and no
-// `was_stalled_q` pin exists here.
+// `was_frozen_q`, the arbiter's second stall rank ("the previous edge was
+// frozen"), is the complementary form: it selects the FIRST cycle of a hold
+// and exists for once-per-op side effects re-evaluated out of a FROZEN
+// INTERNAL RANK (the ALU's EX3 redirect and divergence push), where
+// `!wb_stall_q` is unavailable because that rank must still hold. This shim
+// has no such rank, so `!wb_stall_q` is both correct and the sim-faithful
+// cycle and no `was_frozen_q` pin exists here.
 //
 // -----------------------------------------------------------------------
 // THE ROW SIDEBAND, AND WHY ITS DELAY IS THIS SHIM'S
@@ -56,14 +59,14 @@
 // face, and states that the sideband "needs the same delay through operand
 // collect that the bundle takes before its consumer sees it; that delay is the
 // composition's, not this module's". This shim IS that composition point, so
-// it owns the delay: one `pipe_delay` stage, enabled on `!wb_stall`.
+// it owns the delay: one `pipe_delay` stage, enabled on `!wb_stall_q`.
 //
 // DEPTH IS ONE, and the derivation is structural: `tmrow_q` and `is_bundle_q`
 // are registered on the SAME edge inside `warp_scheduler`, and `opcol` is a
 // single flop rank between `is_bundle_q` and `dp_bundle_q` (its schedule
 // comment: the issue face presents during N+3, the dispatch face stands
 // complete during N+4). One rank between the two faces means one rank on the
-// sideband, and the enable must be `!wb_stall` so the sideband freezes with
+// sideband, and the enable must be `!wb_stall_q` so the sideband freezes with
 // the rank it shadows.
 //
 // -----------------------------------------------------------------------
@@ -115,10 +118,11 @@ module tensor_dispatch (
     output logic                               disp_valid_q,
     output tensor_pkg::tensor_cmd_t            disp_cmd_q,
 
-    // ---- backward control in (COMBINATIONAL, §4.7) ------------------------
-    // Producer `wb_arbiter`, asserted = blocking. The once-per-presentation
-    // gate and the sideband delay's enable (header).
-    input  logic                               wb_stall
+    // ---- backward control in (REGISTERED backward, §4.7) ------------------
+    // Producer `wb_arbiter`'s registered stall, asserted = blocking ("this
+    // cycle is frozen"). The once-per-presentation gate and the sideband
+    // delay's enable (header).
+    input  logic                               wb_stall_q
 );
 
     // Geometry aliases (no import — the frontend-intersection subset).
@@ -146,7 +150,7 @@ module tensor_dispatch (
         .DEPTH (1)
     ) u_tmrow_delay (
         .clk (clk),
-        .en  (!wb_stall),
+        .en  (!wb_stall_q),
         .d   (tmrow_q),
         .q   (tmrow_dly)
     );
@@ -155,7 +159,7 @@ module tensor_dispatch (
     logic sel;
     logic take;
     assign sel  = dp_valid_q && (dp_bundle_q.unit == dispatch_pkg::UNIT_TENSOR);
-    assign take = sel && !wb_stall;
+    assign take = sel && !wb_stall_q;
 
     // ---- the op form and its operand needs ---------------------------------
     logic [1:0] face_form;

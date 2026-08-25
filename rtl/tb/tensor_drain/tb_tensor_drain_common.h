@@ -25,7 +25,7 @@
 // There:
 //   - the REGISTERED group (the accumulate drive, head_done_q and the parity
 //     status) is sampled and must not have moved since the previous edge — the
-//     descriptor stream is REGISTERED forward and `stall` is COMBINATIONAL
+//     descriptor stream is REGISTERED forward and `stall` is REGISTERED
 //     backward, so this is the half that says they cannot reach a flop output
 //     without an edge. The value read there is the one the group carries DURING
 //     this cycle, which is what a schedule assertion is written in terms of;

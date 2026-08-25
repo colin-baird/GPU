@@ -28,6 +28,11 @@
 // SM (two independent dispatch-face clients and the tensor staging path), so
 // none are composed here.
 //
+// The freeze is REGISTERED backward: `wb_stall_q` arrives from the arbiter's
+// flop bank, so each unit's stall pin is a plain registered input here and
+// each unit's skid rank (`fxs_*`) is captured beside its result rank, so
+// neither is swept out of the composed ALM number.
+//
 // HARNESS SHAPE — the standing probe rules (the P35 idiom): shift-chain
 // stimulus, a dont_merge input re-rank, direct output capture ranks, a
 // two-level fold. Two rules are LOAD-BEARING for the gate this probe asks:
@@ -139,6 +144,11 @@ module synth_probe_dsp_pressure3 (
     logic [DEST_W-1:0]    m_fx_dest_q;
     logic [LANES-1:0]     m_fx_mask_q;
     logic [OPERAND_W-1:0] m_fx_data_q;
+    logic                 m_fxs_valid_q;
+    logic [WARP_W-1:0]    m_fxs_warp_q;
+    logic [DEST_W-1:0]    m_fxs_dest_q;
+    logic [LANES-1:0]     m_fxs_mask_q;
+    logic [OPERAND_W-1:0] m_fxs_data_q;
 
     multiply_unit u_mul (
         .clk         (clk),
@@ -153,7 +163,12 @@ module synth_probe_dsp_pressure3 (
         .fx_dest_q   (m_fx_dest_q),
         .fx_mask_q   (m_fx_mask_q),
         .fx_data_q   (m_fx_data_q),
-        .wb_stall    (m_stall_q)
+        .fxs_valid_q (m_fxs_valid_q),
+        .fxs_warp_q  (m_fxs_warp_q),
+        .fxs_dest_q  (m_fxs_dest_q),
+        .fxs_mask_q  (m_fxs_mask_q),
+        .fxs_data_q  (m_fxs_data_q),
+        .wb_stall_q  (m_stall_q)
     );
 
     // ---- DUT 2: the SFU unit ------------------------------------------------
@@ -162,6 +177,11 @@ module synth_probe_dsp_pressure3 (
     logic [DEST_W-1:0]    s_fx_dest_q;
     logic [LANES-1:0]     s_fx_mask_q;
     logic [OPERAND_W-1:0] s_fx_data_q;
+    logic                 s_fxs_valid_q;
+    logic [WARP_W-1:0]    s_fxs_warp_q;
+    logic [DEST_W-1:0]    s_fxs_dest_q;
+    logic [LANES-1:0]     s_fxs_mask_q;
+    logic [OPERAND_W-1:0] s_fxs_data_q;
 
     sfu_unit u_sfu (
         .clk         (clk),
@@ -179,7 +199,12 @@ module synth_probe_dsp_pressure3 (
         .fx_dest_q   (s_fx_dest_q),
         .fx_mask_q   (s_fx_mask_q),
         .fx_data_q   (s_fx_data_q),
-        .wb_stall    (s_stall_q)
+        .fxs_valid_q (s_fxs_valid_q),
+        .fxs_warp_q  (s_fxs_warp_q),
+        .fxs_dest_q  (s_fxs_dest_q),
+        .fxs_mask_q  (s_fxs_mask_q),
+        .fxs_data_q  (s_fxs_data_q),
+        .wb_stall_q  (s_stall_q)
     );
 
     // ---- DUT 3: the tensor array -------------------------------------------
@@ -204,7 +229,7 @@ module synth_probe_dsp_pressure3 (
 
     // ---- output capture rank + fold ----------------------------------------
     localparam int unsigned FX_CAP_W = 1 + WARP_W + DEST_W + LANES + OPERAND_W;
-    localparam int unsigned CAP_W    = 2 * FX_CAP_W + 1 + 4 + 1 + OUT_ROW_W;
+    localparam int unsigned CAP_W    = 4 * FX_CAP_W + 1 + 4 + 1 + OUT_ROW_W;
     logic [CAP_W-1:0] out_cap_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -212,8 +237,12 @@ module synth_probe_dsp_pressure3 (
         end else begin
             out_cap_q <= {m_fx_valid_q, m_fx_warp_q, m_fx_dest_q, m_fx_mask_q,
                           m_fx_data_q,
+                          m_fxs_valid_q, m_fxs_warp_q, m_fxs_dest_q,
+                          m_fxs_mask_q, m_fxs_data_q,
                           s_fx_valid_q, s_fx_warp_q, s_fx_dest_q, s_fx_mask_q,
                           s_fx_data_q,
+                          s_fxs_valid_q, s_fxs_warp_q, s_fxs_dest_q,
+                          s_fxs_mask_q, s_fxs_data_q,
                           out_row_valid_q, out_row_idx_q, out_row_last_q,
                           out_row_data_q};
         end

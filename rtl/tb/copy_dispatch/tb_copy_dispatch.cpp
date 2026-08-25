@@ -36,9 +36,18 @@
 //   4. LAUNCH CLEARS THE FILE (§2.7.1's reset clause) — the mechanism that
 //      turns "no CPSHAPE this kernel" into a §2.7.2 legality fault instead of
 //      a silent copy of a stale shape.
-//   5. THE WRITEBACK-STALL DEDUP (§4.7). Both effects are once-per-
-//      presentation: `acc_valid_q` is a one-cycle FIFO push, and a shape write
-//      repeated across a freeze would mask the write behind it.
+//   5. THE WRITEBACK-STALL DEDUP (§4.7). `wb_stall_q` is the arbiter's
+//      REGISTERED stall — asserted, it means "the edge ending this cycle is
+//      frozen" — and the whole freeze domain, this shim's producer (`opcol`)
+//      included, keys on that one level, the marker delay's enable with it.
+//      The face therefore stands exactly while the pin is high and advances on
+//      exactly the cycles it is low. Both of this shim's effects are
+//      once-per-presentation: `acc_valid_q` is a one-cycle FIFO push, and a
+//      shape write repeated across a freeze would mask the write behind it.
+//      The property is a per-cycle one, not a per-run one: it must hold when
+//      the pin alternates 1-0-1-0 as tightly as the arbiter can drive it, and
+//      when a freeze lands on the very first cycle a packet reaches the face —
+//      with the marker staying welded to its own bundle through both.
 #include "catch.hpp"
 
 #include "Vcopy_dispatch.h"
@@ -46,6 +55,7 @@
 #include "verilated.h"
 
 #include <cstdint>
+#include <vector>
 
 using dispatch_tb::Bundle;
 using dispatch_tb::LaneVec;
@@ -80,6 +90,17 @@ struct Shape {
     uint32_t packed() const { return pack_shape(rows, row_bytes, mode); }
 };
 
+// One packet as the producer presents it. A CPSHAPE carries S and the packed
+// shape and rides with the marker; a CPASYNC carries G and D and rides without
+// one, and `expect` is the shape §2.7.1's program order says it must snapshot.
+struct Pkt {
+    bool is_shape = false;
+    uint32_t warp = 0;
+    uint32_t a = 0;   // CPSHAPE: S.  CPASYNC: G.
+    uint32_t d = 0;   // CPSHAPE: the packed shape.  CPASYNC: D.
+    Shape expect;
+};
+
 class Bench {
 public:
     Vcopy_dispatch dut;
@@ -97,7 +118,7 @@ public:
         dut.dp_valid_q = 0;
         dut.cps_valid_q = 0;
         dut.lch_valid = 0;
-        dut.wb_stall = 0;
+        dut.wb_stall_q = 0;
         Bundle poison;
         poison.warp = 5;
         poison.pc = 0xDEAD'BEEFu;
@@ -199,6 +220,71 @@ public:
         tick();
         idle();
         dut.eval();
+    }
+
+    // The §4.7 producer model, driven cycle by cycle: the freeze domain holds
+    // its state at the edge ending a cycle whose `wb_stall_q` is high, so the
+    // dispatch face stands unchanged across a frozen edge and moves to the
+    // next packet across an unfrozen one. The ISSUE face runs one rank ahead
+    // of it under the same rule, which is why `cps_valid_q` carries the marker
+    // of the packet AFTER the one on the dispatch face. `stalls` is the pin,
+    // one entry per cycle. Returns the packet index of every `acc_valid_q`
+    // pulse; a CPSHAPE packet's single effect is invisible here and is read
+    // back through a later CPASYNC instead.
+    std::vector<int> run_stream(const std::vector<Pkt>& ops,
+                                const std::vector<int>& stalls) {
+        // Prime the marker delay so the first packet's marker is already
+        // standing beside it, the state one unfrozen edge of the real
+        // composition leaves.
+        idle();
+        dut.cps_valid_q = (!ops.empty() && ops[0].is_shape) ? 1 : 0;
+        dut.eval();
+        tick();
+
+        std::vector<int> pushed;
+        size_t idx = 0;
+        for (size_t c = 0; c < stalls.size(); c++) {
+            idle();
+            if (idx < ops.size()) {
+                if (ops[idx].is_shape) {
+                    present_cpshape(ops[idx].warp, ops[idx].a, ops[idx].d);
+                } else {
+                    present_cpasync(ops[idx].warp, ops[idx].a, ops[idx].d);
+                }
+            }
+            // The ISSUE face, one rank ahead: the marker belonging to the
+            // packet that has not reached the dispatch face yet.
+            dut.cps_valid_q =
+                (idx + 1 < ops.size() && ops[idx + 1].is_shape) ? 1 : 0;
+            dut.wb_stall_q = stalls[c] ? 1 : 0;
+            dut.eval();
+            INFO("cycle " << c << " pin " << stalls[c] << " packet " << idx);
+            if (stalls[c]) {
+                CHECK(dut.acc_valid_q == 0);
+            }
+            if (dut.acc_valid_q != 0) {
+                REQUIRE(idx < ops.size());
+                CHECK_FALSE(ops[idx].is_shape);
+                CHECK(static_cast<uint32_t>(dut.acc_warp_q) == ops[idx].warp);
+                CHECK(dut.acc_g_q == ops[idx].a);
+                CHECK(dut.acc_d_q == ops[idx].d);
+                CHECK(dut.acc_s_q == ops[idx].expect.s);
+                CHECK(static_cast<uint32_t>(dut.acc_l_q) ==
+                      ops[idx].expect.row_bytes);
+                CHECK(static_cast<uint32_t>(dut.acc_r_q) ==
+                      ops[idx].expect.rows);
+                CHECK(static_cast<uint32_t>(dut.acc_mode_q) ==
+                      ops[idx].expect.mode);
+                pushed.push_back(static_cast<int>(idx));
+            }
+            tick();
+            if (!stalls[c]) {
+                idx++;   // the face advances on an UNFROZEN edge only
+            }
+        }
+        idle();
+        dut.eval();
+        return pushed;
     }
 };
 
@@ -348,7 +434,7 @@ TEST_CASE("copy_dispatch: a held CPASYNC enqueues exactly once",
 
     b.idle();
     b.present_cpasync(6, 0x6666'0000u, 0x0000'0600u);
-    b.dut.wb_stall = 1;
+    b.dut.wb_stall_q = 1;
     int pushes = 0;
     for (int i = 0; i < 3; i++) {
         b.dut.eval();
@@ -356,7 +442,7 @@ TEST_CASE("copy_dispatch: a held CPASYNC enqueues exactly once",
         CHECK(b.dut.acc_valid_q == 0);
         b.tick();
     }
-    b.dut.wb_stall = 0;
+    b.dut.wb_stall_q = 0;
     b.dut.eval();
     pushes += (b.dut.acc_valid_q != 0) ? 1 : 0;
     CHECK(b.dut.acc_g_q == 0x6666'0000u);
@@ -403,14 +489,14 @@ TEST_CASE("copy_dispatch: a marker issued behind a frozen dispatch does not "
                           lane0(pack_shape(0xABCu, 0xCDEFu, 0x2u),
                                 0x8888'0000u));
     b.dut.cps_valid_q = 1;      // the marker for the slot BEHIND the freeze
-    b.dut.wb_stall = 1;
+    b.dut.wb_stall_q = 1;
     for (int i = 0; i < 2; i++) {
         b.dut.eval();
         b.tick();
     }
     // The freeze lifts with the decoy still standing: it is consumed as an
     // ordinary ALU op and must write nothing.
-    b.dut.wb_stall = 0;
+    b.dut.wb_stall_q = 0;
     b.dut.eval();
     CHECK(b.dut.acc_valid_q == 0);
     b.tick();
@@ -444,12 +530,12 @@ TEST_CASE("copy_dispatch: a held CPSHAPE writes once and does not shadow the "
     b.idle();
     b.present_cpshape(/*warp=*/2, held.s, held.packed());
     b.dut.cps_valid_q = 1;          // the marker for the slot behind it
-    b.dut.wb_stall = 1;
+    b.dut.wb_stall_q = 1;
     for (int i = 0; i < 3; i++) {
         b.dut.eval();
         b.tick();
     }
-    b.dut.wb_stall = 0;
+    b.dut.wb_stall_q = 0;
     b.dut.eval();
     b.tick();
 
@@ -463,4 +549,65 @@ TEST_CASE("copy_dispatch: a held CPSHAPE writes once and does not shadow the "
 
     b.cpasync(2, 0x2000'0000u, 0x0000'0020u, held);
     b.cpasync(4, 0x4000'0000u, 0x0000'0040u, behind);
+}
+
+TEST_CASE("copy_dispatch: an alternating freeze applies each presentation "
+          "once, marker welded", "[rtl][copy_dispatch]") {
+    Bench b;
+    const Shape x{/*s=*/0x0000'0500u, /*rows=*/7, /*row_bytes=*/112,
+                  /*mode=*/0};
+    const Shape y{/*s=*/0x0000'0600u, /*rows=*/9, /*row_bytes=*/144,
+                  /*mode=*/1};
+
+    // A CPSHAPE, the CPASYNC that must snapshot it, and a second CPSHAPE for
+    // another warp — three consecutive dispatch slots, each of which reaches
+    // the face on a frozen cycle and must be applied on the single unfrozen
+    // cycle that follows. The marker belongs to slots 0 and 2 and must arrive
+    // with them: a delay that advanced on a frozen edge lands the CPASYNC's
+    // own G/D on warp 2's shape entry instead.
+    const std::vector<Pkt> ops = {
+        {/*is_shape=*/true, /*warp=*/2, /*a=*/x.s, /*d=*/x.packed(), {}},
+        {/*is_shape=*/false, /*warp=*/2, /*a=*/0x2222'0000u, /*d=*/0x0000'0220u,
+         /*expect=*/x},
+        {/*is_shape=*/true, /*warp=*/5, /*a=*/y.s, /*d=*/y.packed(), {}}};
+
+    // The pin alternating as tightly as the arbiter can drive it.
+    const std::vector<int> stalls = {1, 0, 1, 0, 0, 0};
+    const std::vector<int> pushed = b.run_stream(ops, stalls);
+    CHECK(pushed == std::vector<int>{1});
+
+    // Both shape writes landed, on their own warps, exactly once: warp 5 has
+    // the second CPSHAPE's shape and warp 2 still has the first's, so neither
+    // write was dropped, doubled onto the wrong slot, or applied to the
+    // CPASYNC's bundle.
+    b.cpasync(5, 0x5555'0000u, 0x0000'0550u, y);
+    b.cpasync(2, 0x2222'1000u, 0x0000'0224u, x);
+}
+
+TEST_CASE("copy_dispatch: a freeze landing on a first presentation applies on "
+          "the thaw", "[rtl][copy_dispatch]") {
+    Bench b;
+    const Shape z{/*s=*/0x0000'0700u, /*rows=*/5, /*row_bytes=*/80, /*mode=*/1};
+    const Shape w{/*s=*/0x0000'0800u, /*rows=*/3, /*row_bytes=*/48, /*mode=*/0};
+
+    // The stall boundary seen from the shim's side: the CPSHAPE is applied on
+    // an unfrozen cycle, the CPASYNC reaches the face on the very next cycle,
+    // and the freeze lands on that first presentation and holds it three
+    // cycles. Meanwhile the ISSUE face behind the freeze already carries the
+    // NEXT slot's marker — so a marker delay that kept advancing would put it
+    // on the frozen CPASYNC and rewrite warp 6's shape from a descriptor's
+    // G/D. The descriptor must enqueue exactly once, on the thaw, and the
+    // marked slot behind it must still get its own write on the cycle after.
+    const std::vector<Pkt> ops = {
+        {/*is_shape=*/true, /*warp=*/6, /*a=*/z.s, /*d=*/z.packed(), {}},
+        {/*is_shape=*/false, /*warp=*/6, /*a=*/0x6666'0000u, /*d=*/0x0000'0660u,
+         /*expect=*/z},
+        {/*is_shape=*/true, /*warp=*/3, /*a=*/w.s, /*d=*/w.packed(), {}}};
+
+    const std::vector<int> stalls = {0, 1, 1, 1, 0, 0, 0};
+    const std::vector<int> pushed = b.run_stream(ops, stalls);
+    CHECK(pushed == std::vector<int>{1});
+
+    b.cpasync(3, 0x3333'0000u, 0x0000'0330u, w);
+    b.cpasync(6, 0x6666'1000u, 0x0000'0664u, z);   // uncorrupted by the freeze
 }

@@ -46,11 +46,12 @@
 // scoreboard planes, which the scheduler also consumes internally — so no pin
 // is trimmable and no gate can read zero for the wrong reason.
 //
-// The backward-combinational inputs (`wb_stall`, `panic_issue_inhibit`, the
-// two shadow clears) are driven from harness registers here. That is the
-// honest stand-in: their real producers present them from registered state
-// (`wb_arbiter`'s client valids, `alu_unit`'s resolve rank), and P44 measures
-// them at their real sources.
+// The backward inputs are driven from harness registers here. That is the
+// honest stand-in for all of them, and exact for `wb_stall_q`: the freeze is
+// REGISTERED backward, so its real driver IS a flop — one replica of
+// `wb_arbiter`'s stall bank. `panic_issue_inhibit` and the two shadow clears
+// are combinational at their real producers (`alu_unit`'s resolve rank), and
+// P44 measures those at their real sources.
 module synth_probe_warp_scheduler (
     input  logic clk,
     input  logic rst_n,
@@ -320,7 +321,7 @@ module synth_probe_warp_scheduler (
         .pf_warp_q                 (pf_warp_q),
         .pf_cause_q                (pf_cause_q),
         .diag_q                    (diag_q),
-        .wb_stall                  (stall_q)
+        .wb_stall_q                (stall_q)
     );
 
     scoreboard #(

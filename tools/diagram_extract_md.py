@@ -281,32 +281,30 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
         ("L1Cache",                 "ExternalMemoryInterface", "REGISTERED", "mem request"),
         ("ExternalMemoryInterface", "L1Cache",                 "REGISTERED", "has_response"),
     ],
-    # Row 16: the writeback stall. `WritebackArbiter::evaluate` asserts
-    # the COMBINATIONAL `next_writeback_stall()` transient when a
-    # variable-latency load preempts a fixed-latency unit's writeback.
-    # The five execution units and the operand collector read it at the
-    # top of their `commit()` (gating the next_*→current_* flip); the
-    # warp scheduler reads it at the top of `evaluate()` (gating issue).
-    # COMBINATIONAL backward / control — the arbiter is sequenced first
-    # in the evaluate sweep so every upstream consumer reads it
-    # same-cycle.
+    # Row 16: the writeback stall. `WritebackArbiter::evaluate` computes
+    # the stall equation when a variable-latency load preempts a
+    # fixed-latency unit's writeback and stages it into a PulseReg; every
+    # consumer reads `current_writeback_stalled()` — the value committed
+    # at the end of the previous cycle — at the top of its `evaluate()`
+    # and gates its commit on that sample. REGISTERED backward / control:
+    # the freeze domain holds one cycle after the arbitration event.
     16: [
-        ("WritebackArbiter", "ALUUnit",          "COMBINATIONAL", "writeback stall"),
-        ("WritebackArbiter", "MultiplyUnit",     "COMBINATIONAL", "writeback stall"),
-        ("WritebackArbiter", "TensorUnit",       "COMBINATIONAL", "writeback stall"),
-        ("WritebackArbiter", "CopyEngine",       "COMBINATIONAL", "writeback stall"),
-        ("WritebackArbiter", "DivideUnit",       "COMBINATIONAL", "writeback stall"),
-        ("WritebackArbiter", "SfuUnit",      "COMBINATIONAL", "writeback stall"),
-        ("WritebackArbiter", "LdStUnit",         "COMBINATIONAL", "writeback stall"),
-        ("WritebackArbiter", "OperandCollector", "COMBINATIONAL", "writeback stall"),
-        ("WritebackArbiter", "WarpScheduler",    "COMBINATIONAL", "writeback stall"),
+        ("WritebackArbiter", "ALUUnit",          "REGISTERED", "writeback stall"),
+        ("WritebackArbiter", "MultiplyUnit",     "REGISTERED", "writeback stall"),
+        ("WritebackArbiter", "TensorUnit",       "REGISTERED", "writeback stall"),
+        ("WritebackArbiter", "CopyEngine",       "REGISTERED", "writeback stall"),
+        ("WritebackArbiter", "DivideUnit",       "REGISTERED", "writeback stall"),
+        ("WritebackArbiter", "SfuUnit",          "REGISTERED", "writeback stall"),
+        ("WritebackArbiter", "LdStUnit",         "REGISTERED", "writeback stall"),
+        ("WritebackArbiter", "OperandCollector", "REGISTERED", "writeback stall"),
+        ("WritebackArbiter", "WarpScheduler",    "REGISTERED", "writeback stall"),
     ],
-    # Row 17: REGISTERED backward edge exposing the previous cycle's
-    # writeback-stall state. The arbiter captures writeback_stall_.value()
-    # into a Reg<bool> at end-of-evaluate; ALUUnit reads .current() the
-    # next tick to dedup repeat-evaluations of opcoll-held branches.
+    # Row 17: REGISTERED backward edge exposing whether the previous
+    # edge was frozen. The arbiter delays the registered stall by one
+    # more rank; ALUUnit reads `current_was_frozen_last_cycle()` to dedup
+    # repeat-evaluations of opcoll-held branches.
     17: [
-        ("WritebackArbiter", "ALUUnit",          "REGISTERED",    "was_stalled_last_cycle"),
+        ("WritebackArbiter", "ALUUnit",          "REGISTERED",    "was_frozen_last_cycle"),
     ],
     # Row 18: TimingModel-owned ECALL retirement Wire. TimingModel::tick()
     # reads opcoll_->current_output() and drives `deactivation_request_`

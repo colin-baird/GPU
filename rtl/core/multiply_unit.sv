@@ -54,13 +54,30 @@
 // SELF-SELECT (§4.5 pull model). The unit acts iff dp_valid_q and
 // dp_bundle_q.unit == dispatch_pkg::UNIT_MULTIPLY. No accept backpressure.
 //
-// FREEZE (§4.7 writeback stall). wb_stall gates the cap rank, the drain
-// cursor, the wrapper pipelines (their shared en), the shadow/sideband
-// ranks and the result rank, so a stalled cycle holds the due result for
-// the arbiter and every in-flight group. The result rank's overwrite on
-// the next non-stalled edge IS the consume: the arbiter's take is a pure
-// read (§4.7 hold-until-take), so no fx_take pin exists here. The unit has
-// no once-per-op side effects, so it needs no was_stalled_q dedup.
+// FREEZE (§4.7 writeback stall). wb_stall_q is the registered stall: a
+// high pin means the edge ending this cycle is frozen. It gates the cap
+// rank, the drain cursor, the wrapper pipelines (their shared en), the
+// shadow/sideband ranks, the result rank and the skid rank, so a frozen
+// cycle holds every in-flight group in place. The unit has no
+// once-per-op side effects, so it needs no dedup rank.
+//
+// WRITEBACK FACE — RESULT RANK + SKID RANK (§4.7). The result rank fx_*
+// is overwritten on every unfrozen edge; it never holds. The skid rank
+// fxs_* trails it by one unfrozen edge (fxs_valid_q copies fx_valid_q
+// unconditionally, the payload only when fx_valid_q is high), so it
+// carries whatever the result rank presented on the cycle before a freeze
+// — exactly the entry a freeze preempted. The arbiter reads fxs_* on
+// frozen cycles and fx_* on unfrozen ones; the selection is entirely the
+// arbiter's, and the take on either face is a pure read, so no fx_take
+// pin exists here. Because the skid copy is an edge copy of the whole
+// pre-edge fx_* rank, a following op's first group slice landing at that
+// same edge cannot leak into the held entry.
+//   Cadence expectation (not a contract invariant — the arbiter never
+//   relies on it): at the §4.3 iteration spacing of GROUPS cycles a second
+//   completion cannot mature while a preempted one is still held, because
+//   holds are short relative to that spacing, so fxs_valid_q && fx_valid_q
+//   is expected never to hold on this unit. The TB checks it; the unit
+//   carries no assertion for it.
 //
 // x0 / NO-WRITEBACK (§4.7): an op with !has_rd or rd == x0 drains normally
 // (it consumed its issue slot and the lane front end) but leaves the
@@ -68,8 +85,9 @@
 // port cycle.
 //
 // PANIC-DRAIN QUERY (§4.5, timing row 3): dr_act_q || s1_v_q || s2_v_q ||
-// s3_v_q || fx_valid_q is the unit's occupancy — an op in its FEED face
-// cycle is still opcol's dp_valid_q. No dedicated busy port.
+// s3_v_q || fx_valid_q || fxs_valid_q is the unit's occupancy — an op in
+// its FEED face cycle is still opcol's dp_valid_q, and a result held in
+// the skid rank is still owed a port cycle. No dedicated busy port.
 //
 // GEOMETRY. NUM_LANES must divide LANES with GROUPS = LANES/NUM_LANES >= 2
 // (the warp-wide NUM_LANES = 32 shape is deliberately out of scope — the
@@ -88,17 +106,28 @@ module multiply_unit #(
     input  logic [dispatch_pkg::OPERAND_W-1:0]     dp_rs1_q,
     input  logic [dispatch_pkg::OPERAND_W-1:0]     dp_rs2_q,
 
-    // §4.7 FIXED_MUL client face out (REGISTERED forward: wb_arbiter's
-    // fx_*[FIXED_MUL] slice; hold-until-take under the freeze).
+    // §4.7 FIXED_MUL client face out, result rank (REGISTERED forward:
+    // wb_arbiter's fx_*[FIXED_MUL] slice; read by the arbiter on unfrozen
+    // cycles).
     output logic                                   fx_valid_q,
     output logic [dispatch_pkg::WARP_W-1:0]        fx_warp_q,
     output logic [dispatch_pkg::DEST_W-1:0]        fx_dest_q,
     output logic [dispatch_pkg::LANES-1:0]         fx_mask_q,
     output logic [dispatch_pkg::OPERAND_W-1:0]     fx_data_q,
 
-    // Backward control in (COMBINATIONAL: wb_arbiter's §4.7 stall;
-    // asserted = blocking — gates every rank and the wrapper pipelines).
-    input  logic                                   wb_stall
+    // §4.7 FIXED_MUL client face out, skid rank (REGISTERED forward:
+    // wb_arbiter's fxs_*[FIXED_MUL] slice; the result rank one unfrozen
+    // edge behind, read by the arbiter on frozen cycles).
+    output logic                                   fxs_valid_q,
+    output logic [dispatch_pkg::WARP_W-1:0]        fxs_warp_q,
+    output logic [dispatch_pkg::DEST_W-1:0]        fxs_dest_q,
+    output logic [dispatch_pkg::LANES-1:0]         fxs_mask_q,
+    output logic [dispatch_pkg::OPERAND_W-1:0]     fxs_data_q,
+
+    // Backward control in (REGISTERED backward: wb_arbiter's §4.7 stall,
+    // one edge after the equation; asserted = this cycle's edge is frozen,
+    // gating every rank and the wrapper pipelines).
+    input  logic                                   wb_stall_q
 );
 
     // Geometry aliases (no import — the frontend-intersection subset,
@@ -148,7 +177,7 @@ module multiply_unit #(
         if (!rst_n) begin
             dr_act_q <= 1'b0;
             dr_oh_q  <= '0;
-        end else if (!wb_stall) begin
+        end else if (!wb_stall_q) begin
             if (take) begin
                 dr_act_q <= 1'b1;
                 dr_oh_q  <= GRP1_OH;
@@ -175,7 +204,7 @@ module multiply_unit #(
     logic [LANES-1:0]     cap_mask_q;
     logic                 cap_wb_q;
     always_ff @(posedge clk) begin
-        if (!wb_stall && take) begin
+        if (!wb_stall_q && take) begin
             cap_rs1_q   <= dp_rs1_q;
             cap_rs2_q   <= dp_rs2_q;
             cap_a_sgn_q <= face_a_sgn;
@@ -250,7 +279,7 @@ module multiply_unit #(
         logic signed [65:0] p_ext;
         prim_mult33_s_p3 u_mult (
             .clk (clk),
-            .en  (!wb_stall),
+            .en  (!wb_stall_q),
             .a   (a_ext),
             .b   (b_ext),
             .p   (p_ext)
@@ -269,7 +298,7 @@ module multiply_unit #(
             s1_v_q <= 1'b0;
             s2_v_q <= 1'b0;
             s3_v_q <= 1'b0;
-        end else if (!wb_stall) begin
+        end else if (!wb_stall_q) begin
             s1_v_q <= feed_v;
             s2_v_q <= s1_v_q;
             s3_v_q <= s2_v_q;
@@ -287,7 +316,7 @@ module multiply_unit #(
     logic [GROUPS-1:0] s2_grp_oh_q;
     logic [GROUPS-1:0] s3_grp_oh_q;
     always_ff @(posedge clk) begin
-        if (!wb_stall) begin
+        if (!wb_stall_q) begin
             s1_last_q   <= feed_last;
             s1_high_q   <= feed_high;
             s1_grp_oh_q <= feed_grp_oh;
@@ -321,7 +350,7 @@ module multiply_unit #(
     logic [LANES-1:0]  cs3_mask_q;
     logic              cs3_wb_q;
     always_ff @(posedge clk) begin
-        if (!wb_stall) begin
+        if (!wb_stall_q) begin
             if (feed_v && feed_last) begin
                 cs1_warp_q <= cap_warp_q;
                 cs1_dest_q <= cap_dest_q;
@@ -360,10 +389,11 @@ module multiply_unit #(
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             fx_valid_q <= 1'b0;
-        end else if (!wb_stall) begin
-            // Valid for exactly one non-stalled cycle (the bitmap-scheduled
-            // arbiter take); a stall holds it (§4.7 hold-until-take). An
-            // x0-destined op lands its data but never raises valid.
+        end else if (!wb_stall_q) begin
+            // Valid for exactly one unfrozen cycle (the bitmap-scheduled
+            // arbiter take); a frozen edge holds it in place, and the skid
+            // rank keeps it reachable across the freeze. An x0-destined op
+            // lands its data but never raises valid.
             fx_valid_q <= s3_v_q && s3_last_q && cs3_wb_q;
         end
     end
@@ -372,7 +402,7 @@ module multiply_unit #(
     // is high; group slices land as they drain and are complete before
     // valid rises.
     always_ff @(posedge clk) begin
-        if (!wb_stall) begin
+        if (!wb_stall_q) begin
             if (s3_v_q) begin
                 for (int unsigned g = 0; g < GROUPS; g++) begin
                     if (s3_grp_oh_q[g]) begin
@@ -384,6 +414,37 @@ module multiply_unit #(
                 fx_warp_q <= cs3_warp_q;
                 fx_dest_q <= cs3_dest_q;
                 fx_mask_q <= cs3_mask_q;
+            end
+        end
+    end
+
+    // =========================================================================
+    // The §4.7 skid rank — the result rank one unfrozen edge behind
+    // =========================================================================
+
+    // Valid copies unconditionally on every unfrozen edge, so the rank is
+    // never a stale hold: on a frozen cycle it presents exactly what the
+    // result rank presented on the cycle before, which is the entry the
+    // freeze preempted. The edge copies the pre-edge fx_* rank, so a
+    // following op's first group slice landing at this same edge stays out
+    // of the held entry.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            fxs_valid_q <= 1'b0;
+        end else if (!wb_stall_q) begin
+            fxs_valid_q <= fx_valid_q;
+        end
+    end
+
+    // no-reset: the skid payload is only consumed while fxs_valid_q (reset)
+    // is high, and it is written on the same edge that raises it.
+    always_ff @(posedge clk) begin
+        if (!wb_stall_q) begin
+            if (fx_valid_q) begin
+                fxs_warp_q <= fx_warp_q;
+                fxs_dest_q <= fx_dest_q;
+                fxs_mask_q <= fx_mask_q;
+                fxs_data_q <= fx_data_q;
             end
         end
     end

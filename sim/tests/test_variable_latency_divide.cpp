@@ -559,8 +559,8 @@ TEST_CASE("WritebackArbiter: a buffered divide does NOT preempt a fixed unit",
     alu.seed_next();
     div.seed_next();
     scoreboard.seed_next();
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
     arbiter.evaluate();
-    REQUIRE_FALSE(arbiter.next_writeback_stall());  // divide does not preempt
     alu.evaluate();
     div.evaluate();
     arbiter.commit();
@@ -574,6 +574,11 @@ TEST_CASE("WritebackArbiter: a buffered divide does NOT preempt a fixed unit",
     REQUIRE(scoreboard.current_pending(0, 5));         // DIV still pending (buffered)
     REQUIRE(div.current_has_result());                 // divide retained in its slot
     REQUIRE(stats.fixed_writeback_preempted_cycles == 0);
+    // The stall is REGISTERED: "no stall" is a claim about the FOLLOWING
+    // cycle, so it is checked there — a spurious equation raised on the
+    // contended cycle would freeze the domain here.
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
+    REQUIRE(stats.writeback_frozen_cycles == 0);
 }
 
 TEST_CASE("WritebackArbiter: an idle port opportunistically drains a buffered divide",
@@ -608,8 +613,8 @@ TEST_CASE("WritebackArbiter: an idle port opportunistically drains a buffered di
     // Idle port, buffered (not-due) divide: it drains opportunistically.
     div.seed_next();
     scoreboard.seed_next();
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
     arbiter.evaluate();
-    REQUIRE_FALSE(arbiter.next_writeback_stall());
     div.evaluate();
     arbiter.commit();
     div.commit();
@@ -621,6 +626,9 @@ TEST_CASE("WritebackArbiter: an idle port opportunistically drains a buffered di
     REQUIRE_FALSE(div.current_has_result());           // slot drained
     REQUIRE(stats.divide_opportunistic_drain_count == 1);
     REQUIRE(stats.divide_reserved_drain_count == 0);
+    // No equation fired, so no freeze lands on the following cycle either.
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
+    REQUIRE(stats.writeback_frozen_cycles == 0);
 }
 
 TEST_CASE("WritebackArbiter: load preempts a DUE divide (the only remaining stall)",
@@ -666,14 +674,17 @@ TEST_CASE("WritebackArbiter: load preempts a DUE divide (the only remaining stal
     le.source_unit = ExecUnit::LDST;
     load.enqueue(le);
 
-    // Contended cycle: LDST wins, the DUE divide is preempted -> stall asserts.
+    // Cycle N — the arbitration event: LDST wins, the DUE divide is preempted,
+    // and the equation is raised. The equation is REGISTERED, so THIS cycle is
+    // not yet frozen; the divide's own commit runs normally here.
     div.seed_next();
     scoreboard.seed_next();
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
     arbiter.evaluate();
-    REQUIRE(arbiter.next_writeback_stall());  // load preempts a due writeback
+    REQUIRE(stats.fixed_writeback_preempted_cycles == 1);  // the one stall case
     div.evaluate();
     arbiter.commit();
-    div.commit();   // gated: DIVIDE holds (loser, NOT consumed)
+    div.commit();   // DIVIDE holds (loser, NOT consumed)
     scoreboard.commit();
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->source_unit == ExecUnit::LDST);
@@ -682,13 +693,16 @@ TEST_CASE("WritebackArbiter: load preempts a DUE divide (the only remaining stal
     REQUIRE(scoreboard.current_pending(0, 5));           // DIV still pending
     REQUIRE(div.current_has_result());                   // DIV retained
     REQUIRE(div.current_writeback_due());                // still due
-    REQUIRE(stats.fixed_writeback_preempted_cycles == 1);  // the one stall case
 
-    // Next cycle: only DIVIDE ready -> it retires at its reserved slot (once).
+    // Cycle N+1 — the FROZEN cycle. The writeback port is outside the freeze
+    // domain (spec sec 4.7), so the held due divide is GRANTED here, and its
+    // completion-slot clear is exempt from the freeze: gating that clear would
+    // re-present the same result next cycle (a double drain) and wedge the
+    // scheduler on the unit's full-occupancy busy gate.
     div.seed_next();
     scoreboard.seed_next();
+    REQUIRE(arbiter.current_writeback_stalled());        // the freeze landed here
     arbiter.evaluate();
-    REQUIRE_FALSE(arbiter.next_writeback_stall());
     div.evaluate();
     arbiter.commit();
     div.commit();
@@ -699,6 +713,26 @@ TEST_CASE("WritebackArbiter: load preempts a DUE divide (the only remaining stal
     REQUIRE_FALSE(scoreboard.current_pending(0, 5));
     REQUIRE(stats.divide_reserved_drain_count == 1);     // drained at reserved slot
     REQUIRE(stats.fixed_writeback_preempted_cycles == 1);
+    // The slot cleared ON the frozen cycle — the freeze exemption.
+    REQUIRE_FALSE(div.current_has_result());
+    REQUIRE_FALSE(div.current_writeback_due());
+    REQUIRE_FALSE(div.current_busy());                   // unit free for a successor
+
+    // Cycle N+2 — thawed, and the drained result must not re-present. A gated
+    // slot clear would show up right here as a second DIVIDE writeback.
+    div.seed_next();
+    scoreboard.seed_next();
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
+    arbiter.evaluate();
+    div.evaluate();
+    arbiter.commit();
+    div.commit();
+    scoreboard.commit();
+    REQUIRE_FALSE(arbiter.current_committed_entry().has_value());
+    REQUIRE(stats.divide_reserved_drain_count == 1);     // still exactly one
+    REQUIRE(stats.divide_opportunistic_drain_count == 0);
+    // One frozen cycle per arbitration event, by construction.
+    REQUIRE(stats.writeback_frozen_cycles == stats.fixed_writeback_preempted_cycles);
 }
 
 // ---------------------------------------------------------------------------

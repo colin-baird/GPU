@@ -28,8 +28,8 @@
 //   * Completions are strictly serialized through the FIFO head, at most one
 //     per cycle, in arrival order (the spec sec 4.6.2 RTL obligation that
 //     CPWAIT imm > 0 depends on).
-//   * The unit is a canonical FROZEN unit: on a writeback-stall cycle no row
-//     advances and no completion fires.
+//   * The unit is a canonical FROZEN unit: on a frozen cycle no row advances
+//     and no completion fires.
 //
 // Driven at the unit level (CopyEngine + a FixedLatencyMemory, with no
 // SharedMemoryUnit wired, so the write-port grant always sees the ports
@@ -109,10 +109,11 @@ struct CopyFixture {
     FixedLatencyMemory mem;
     Scoreboard scoreboard;
     WritebackArbiter arbiter;
-    // Two dummy sources whose simultaneous results make the arbiter assert
-    // the global writeback stall (a load preempting a due fixed writeback,
-    // spec sec 4.7) -- the only way to exercise the engine's freeze without
-    // a whole TimingModel.
+    // Two dummy sources whose simultaneous results make the arbiter raise the
+    // writeback-stall equation (a load preempting a due fixed writeback, spec
+    // sec 4.7) -- the only way to exercise the engine's freeze without a whole
+    // TimingModel. The stall is REGISTERED, so the freeze lands on the cycle
+    // AFTER the one the collision is raised on.
     QueuedWritebackSource ldst_src{ExecUnit::LDST};
     QueuedWritebackSource alu_src{ExecUnit::ALU};
     CopyEngine engine;
@@ -154,11 +155,13 @@ struct CopyFixture {
     // counter is incremented at ISSUE, the engine's accept() lands a cycle
     // later. The fixture folds both into one tick, which is enough for the
     // ordering claims below (they only care about the DECREMENT order).
+    // `collide` raises the arbitration event on THIS cycle; the freeze it
+    // registers is felt on the NEXT tick.
     void tick(const DispatchInput* accept_input = nullptr,
-              bool force_stall = false) {
+              bool collide = false) {
         engine.seed_next();
         scoreboard.seed_next();
-        if (force_stall) {
+        if (collide) {
             WritebackEntry e;
             e.valid = true;
             ldst_src.enqueue(e);
@@ -582,33 +585,45 @@ TEST_CASE("CopyEngine: descriptors complete in arrival order, at most one per "
 
 // ---------------------------------------------------------------------------
 // Claim: the engine is a canonical FROZEN unit (spec sec 4.6.2 / 4.7). On a
-// cycle where an UNRELATED writeback stall is asserted -- a load preempting a
-// due fixed writeback, which has nothing to do with the copy path -- no row
-// advances and no completion fires; the completion lands on the very next
-// non-stalled cycle, never lost and never doubled.
+// FROZEN cycle -- one produced by an UNRELATED writeback collision, a load
+// preempting a due fixed writeback, which has nothing to do with the copy
+// path -- no row advances and no completion fires; the completion lands on
+// the very next running cycle, never lost and never doubled.
 //
-// The test forces the coincidence directly: it stalls exactly the cycle on
-// which the closed-form derivation says the completion is due.
+// The test forces the coincidence directly. The stall is REGISTERED, so the
+// collision is raised on the cycle BEFORE the one the closed-form derivation
+// says the completion is due; that due cycle is then the frozen one. Raising
+// it on the due cycle itself would leave the engine running there and the
+// test would pass with the freeze gate removed entirely.
 // ---------------------------------------------------------------------------
-TEST_CASE("CopyEngine: a writeback stall freezes the completion for exactly "
-          "one cycle",
+TEST_CASE("CopyEngine: a writeback-stall freeze holds the completion for "
+          "exactly one cycle",
           "[copy][engine]") {
     CopyFixture f;
     const DispatchInput d =
         CopyFixture::make_desc(0, 0x1000, 0x0000, kLine, 1, kLine);
 
-    // Run up to (but not including) the cycle the completion is due.
+    // Run up to two cycles short of the due cycle, leaving one cycle to raise
+    // the collision on.
     f.tick(&d);
-    while (f.cycle < kOneRowOneGroupCompletion - 1) f.tick();
+    while (f.cycle < kOneRowOneGroupCompletion - 2) f.tick();
+
+    // The collision cycle: a RUNNING cycle for the engine, which registers
+    // the freeze for the due cycle below.
+    f.tick(nullptr, /*collide=*/true);
+    REQUIRE(f.cycle == kOneRowOneGroupCompletion - 1);
+    CHECK(f.stats.fixed_writeback_preempted_cycles == 1);
+    CHECK(f.stats.writeback_frozen_cycles == 0);
     REQUIRE(f.stats.copy_descriptors_completed == 0);
     // The grant was staged the cycle after the response pop and is committed
     // now -- the formatter is still priming, so nothing has been written.
     REQUIRE(f.engine.current_smem_write_owned());
 
-    // The due cycle, stalled: nothing advances.
-    f.tick(nullptr, /*force_stall=*/true);
+    // The due cycle, frozen: nothing advances.
+    f.tick();
     REQUIRE(f.cycle == kOneRowOneGroupCompletion);
-    CHECK(f.stats.fixed_writeback_preempted_cycles == 1);
+    CHECK(f.stats.writeback_frozen_cycles == 1);
+    CHECK(f.stats.fixed_writeback_preempted_cycles == 1);  // no second collision
     CHECK(f.stats.copy_descriptors_completed == 0);
     CHECK(f.stats.copy_rows_written == 0);
     CHECK(f.scoreboard.current_outstanding_copy(0) == 1);
@@ -616,8 +631,9 @@ TEST_CASE("CopyEngine: a writeback stall freezes the completion for exactly "
     // it simply made no progress.
     CHECK(f.engine.current_smem_write_owned());
 
-    // The next non-stalled cycle re-evaluates identically and completes.
+    // The next running cycle re-evaluates identically and completes.
     f.tick();
+    CHECK(f.stats.writeback_frozen_cycles == 1);  // the freeze lasted one cycle
     CHECK(f.stats.copy_descriptors_completed == 1);
     CHECK(f.stats.copy_rows_written == 1);
     CHECK(f.scoreboard.current_outstanding_copy(0) == 0);

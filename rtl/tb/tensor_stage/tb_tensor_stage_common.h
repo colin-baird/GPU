@@ -13,10 +13,11 @@
 // TWO OUTPUT GROUPS, TWO SAMPLING POINTS. Every cycle applies its inputs and
 // evaluates at the low clock phase. There:
 //   - the REGISTERED group (smem_owned_q, the two read-out data ports and their
-//     valids, burst_data_valid_q) must not have moved — every backward input
-//     (str_take, stall) and the whole read-out index port are COMBINATIONAL by
-//     the port contract, so this is the half of the contract that says they may
-//     not reach a flop output without an edge;
+//     valids, burst_data_valid_q) must not have moved — both backward inputs
+//     (str_take COMBINATIONAL, stall REGISTERED backward off the arbiter) and
+//     the whole read-out index port are levels read DURING the cycle, so this
+//     is the half of the contract that says they may not reach a flop output
+//     without an edge;
 //   - the SHOW-AHEAD / BACKWARD group (str_*, smem_rd_en / smem_rd_addr,
 //     smem_req, seq_take, smem_acquire) is sampled and compared, because that
 //     phase IS the cycle it is presented during.

@@ -117,9 +117,15 @@ void DivideUnit::accept(const DispatchInput& input, uint64_t cycle) {
 }
 
 void DivideUnit::evaluate() {
-    // Logical-clock tick. Staged here at the top; commit() holds on a
-    // writeback stall, so logical_cycle_ advances exactly once per non-frozen
-    // (logical) cycle. accept() reads the just-staged value (.next()) below.
+    // Sample the arbiter's REGISTERED writeback stall ONCE, at the top of the
+    // cycle (spec sec 4.7); commit() self-gates on this sample rather than
+    // reading the arbiter, so this stage's commit is order-independent.
+    frozen_this_cycle_.drive((wb_arbiter_ != nullptr) &&
+                             wb_arbiter_->current_writeback_stalled());
+
+    // Logical-clock tick. Staged here at the top; commit() holds on a frozen
+    // cycle, so logical_cycle_ advances exactly once per unfrozen (logical)
+    // cycle. accept() reads the just-staged value (.next()) below.
     logical_cycle_.set_next(logical_cycle_.current() + 1);
 
     // REGISTERED opcoll->unit edge via the pull model.
@@ -177,26 +183,32 @@ void DivideUnit::evaluate() {
 }
 
 void DivideUnit::commit() {
-    // Gated-hold on the global writeback stall. DIVIDE is not a
-    // preempting source: it only retires as a winner in the arbiter's
-    // due-drain / opportunistic-drain tiers, neither of which asserts a stall
-    // (no loser), and it is the LOSER (holds) when a load preempts a due
-    // divide. So the divide is NEVER consumed while a stall is asserted —
-    // there is no winner-exemption case. On a stalled cycle hold: the
-    // completion slot + the staged clear and all iterative state are retained
-    // and re-derived identically next cycle (logical_cycle_ also holds, so
-    // the deadline stays aligned with the frozen bitmap).
-    if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
-        return;
-    }
-
-    // Apply the REGISTERED completion-slot clear driven by consume_result()
-    // this cycle (gather-buffer-style). commit_all() below applies the staged
-    // value. reset() the wire at the cycle boundary.
+    // The completion-slot clear driven by consume_result() this cycle
+    // (gather-buffer-style) is EXEMPT from the freeze, so it is applied ABOVE
+    // the gate below — including its own latch, because commit_all() does not
+    // run on a frozen cycle. The exemption is required (spec sec 4.7): the
+    // writeback port keeps working while the domain is frozen, so a held DUE
+    // divide CAN be granted on a frozen cycle. A gated clear would leave the
+    // slot occupied, re-present the same result next cycle (a double drain)
+    // and wedge the scheduler on the unit's full-occupancy busy gate. The
+    // clear cannot race the PUSH stage's completion-slot load: that load
+    // asserts the slot is empty, and the busy gate keeps a successor out until
+    // the buffered result has drained, so the two never stage this Reg on the
+    // same cycle. reset() the wire at the cycle boundary.
     if (next_drain_.value().valid) {
         done_valid_.set_next(false);
+        done_valid_.commit();
     }
     next_drain_.reset();
+
+    // Freeze self-gate, reading the sample evaluate() took at the top of this
+    // same tick. On a frozen cycle hold: the completion slot's payload and all
+    // iterative state are retained and re-derived identically next cycle
+    // (logical_cycle_ also holds, so the deadline stays aligned with the frozen
+    // bitmap).
+    if (frozen_this_cycle_.value()) {
+        return;
+    }
 
     // Both per-cycle flags are consumed and cleared at commit() so a
     // commit() not preceded by an evaluate() never re-counts a stale flag.
@@ -208,6 +220,7 @@ void DivideUnit::commit() {
     }
     busy_this_cycle_.reset();
     accepted_this_cycle_.reset();
+    frozen_this_cycle_.reset();
 
     commit_all();
 }

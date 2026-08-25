@@ -23,6 +23,21 @@
 // alu_unit's e0/e1/e2 with the ALU's own advance rule. Every JOIN below
 // asserts `jn_valid` on exactly that cycle, so a drift in either unit's rank
 // count shows up here as a failed `jn_valid` rather than as a wrong answer.
+//
+// THE FREEZE (§4.7, §4.2), and the asymmetry the cases below are built around:
+// this unit consumes the arbiter's REGISTERED stall as a PAIR. `wb_stall_q`
+// high means the edge ending this cycle is frozen, and it gates exactly two
+// things -- the shadow pipe's advance and the drain walk's advance.
+// `was_frozen_q`, one rank behind it, means "the previous edge was frozen",
+// i.e. "this is a re-presentation of the op already at EX3", and it is what
+// gates the ARCHITECTURAL state: §2.6's mask, arm and stack move on the FIRST
+// cycle an op is presented, whether or not that cycle is frozen, and never
+// again while the same op stands. So the two properties under test are
+// separable and both are checked: a freeze may DELAY a resolve (the pipe holds
+// it out of EX3) but may never swallow one, and a re-presentation may never
+// repeat one. The corollary the driver relies on is a DUT invariant, not a
+// convention: an op can only enter EX3 on an unfrozen edge, so its first
+// presentation always sees `was_frozen_q` low.
 #include "catch.hpp"
 
 #include "Vreconv_stack.h"
@@ -174,6 +189,23 @@ public:
         dut_.eval();
         dut_.clk = 1;
         dut_.eval();
+        // `was_frozen_q` is one rank behind `wb_stall_q`, so the edge that just
+        // passed becomes "the previous edge" for the cycle now starting.
+        was_frozen_ = stall_;
+        apply_freeze();
+        dut_.eval();
+    }
+
+    // The §4.7 freeze pair, driven the way the arbiter emits it: `wb_stall_q`
+    // says the edge ending THIS cycle is frozen, and `was_frozen_q` is the
+    // rank behind it. The driver owns the phase relationship rather than
+    // letting a test set the two pins independently -- a test that drove
+    // `was_frozen_q` high without a frozen predecessor edge would be checking
+    // a combination the arbiter cannot produce.
+    void freeze(bool on) {
+        stall_ = on;
+        apply_freeze();
+        dut_.eval();
     }
 
     void idle() {
@@ -185,8 +217,7 @@ public:
         dut_.ar_pc = 0;
         dut_.ar_imm = 0;
         dut_.dp_valid_q = 0;
-        dut_.wb_stall = 0;
-        dut_.was_stalled_q = 0;
+        apply_freeze();
         dut_.dv_push = 0;
         dut_.rdr_busy = 0;
         clear_bundle();
@@ -273,7 +304,14 @@ private:
         }
     }
 
+    void apply_freeze() {
+        dut_.wb_stall_q = stall_ ? 1 : 0;
+        dut_.was_frozen_q = was_frozen_ ? 1 : 0;
+    }
+
     Vreconv_stack& dut_;
+    bool stall_ = false;
+    bool was_frozen_ = false;
 };
 
 // A divergent branch: issue it (arm held), run it to resolve, present the
@@ -876,4 +914,281 @@ TEST_CASE("reconv_stack: warps are independent under interleaved traffic",
             REQUIRE(drv.mask(x) == ref.mask[x]);
         }
     }
+}
+
+TEST_CASE("reconv_stack: a JOIN first presented on a FROZEN cycle fires once, "
+          "and its frozen re-presentation fires nothing", "[reconv_stack]") {
+    Vreconv_stack dut;
+    Driver drv(dut);
+    drv.launch(0xFF);
+    Reference ref;
+
+    const int w = 2;
+    const uint32_t kJ = 0xC400;
+    const uint32_t kOtherPc = 0xC080;
+    const uint32_t kTaken = 0xFFFF0000u;
+
+    drv.issue(w, true, false, kJ);
+    ref.issue(w, true, false, kJ);
+    drv.issue(w, false, true, 0);
+    ref.issue(w, false, true, 0);
+    diverge(drv, dut, ref, w, 0xC000, kOtherPc, kTaken);
+
+    // The JOIN reaches EX3 on an unfrozen edge -- the shadow ranks advance on
+    // no other kind -- and the arbiter's registered stall stands high for THAT
+    // cycle: `wb_stall_q` = 1 with `was_frozen_q` = 0, which is a FIRST
+    // presentation on a frozen cycle. §2.6's state update fires on it.
+    drv.present_to_resolve(w, kJ, kOpJoin);
+    drv.freeze(true);
+    REQUIRE(dut.jn_valid == 1);
+    REQUIRE(dut.jn_outcome == kJnSwitch);
+    REQUIRE(dut.jn_next_pc == kOtherPc);
+    REQUIRE(dut.rc_hold == 0);
+    REQUIRE(dut.rdr_valid == 0);
+
+    drv.tick();                 // the frozen edge: the switch commits ...
+    const Reference::JoinResult exp = ref.join(w, kJ);
+    REQUIRE(exp.outcome == kJnSwitch);
+    REQUIRE(drv.mask(w) == ref.mask[w]);
+    REQUIRE(drv.mask(w) == kTaken);
+
+    // ... and the shadow pipe held, so the same JOIN stands at EX3 again.
+    // `jn_valid` still stands -- holding the answer is the whole of the ALU's
+    // contract here -- but nothing may fire: the top is SPENT now, so a second
+    // fire would pop it and lose the entry outright. The answer FIELDS on this
+    // cycle are recomputed from post-update flops and mean nothing (the module
+    // header says so, and no consumer may read them), so they are deliberately
+    // not asserted.
+    drv.freeze(false);
+    REQUIRE(dut.jn_valid == 1);
+    REQUIRE(dut.rc_hold == 0);
+    REQUIRE(dut.rdr_valid == 0);
+    drv.tick();
+    REQUIRE(drv.mask(w) == kTaken);        // unmoved by the re-presentation
+
+    drv.idle();
+    for (int i = 0; i < 4; i++) drv.tick();
+    REQUIRE(dut.jn_valid == 0);
+    REQUIRE(drv.mask(w) == kTaken);
+
+    // The entry is still on the stack, spent: the NEXT JOIN merges it and the
+    // warp reconverges. Had the re-presentation fired, this JOIN would meet an
+    // empty stack, answer NOP, and leave the mask stuck at the parked group's.
+    const Reference::JoinResult got = resolve_join(drv, dut, w, kJ);
+    const Reference::JoinResult exp2 = ref.join(w, kJ);
+    REQUIRE(exp2.outcome == kJnMerge);
+    REQUIRE(got.outcome == kJnMerge);
+    REQUIRE(got.drained == exp2.drained);
+    REQUIRE(got.drained == 1);
+    REQUIRE(drv.mask(w) == ref.mask[w]);
+    REQUIRE(drv.mask(w) == kFullMask);
+}
+
+TEST_CASE("reconv_stack: the shadow pipe holds across a two-cycle freeze -- a "
+          "resolve is delayed, never swallowed", "[reconv_stack]") {
+    Vreconv_stack dut;
+    Driver drv(dut);
+    drv.launch(0xFF);
+    Reference ref;
+
+    const int w = 7;
+    const uint32_t kJ = 0xD400;
+    const uint32_t kOtherPc = 0xD080;
+    const uint32_t kTaken = 0x0F0F0F0Fu;
+
+    drv.issue(w, true, false, kJ);
+    ref.issue(w, true, false, kJ);
+    drv.issue(w, false, true, 0);
+    ref.issue(w, false, true, 0);
+    diverge(drv, dut, ref, w, 0xD000, kOtherPc, kTaken);
+
+    // The JOIN enters rank s0 and then the domain freezes for two cycles. The
+    // ranks are gated on `wb_stall_q`, so EX3 must arrive exactly two cycles
+    // LATER than it otherwise would; an ungated pipe delivers `jn_valid` on
+    // the thaw cycle instead, which is what the negative checks below pin.
+    drv.present(w, kJ, kOpJoin);
+    drv.freeze(true);
+    for (int i = 0; i < 2; i++) {
+        INFO("frozen cycle " << i);
+        REQUIRE(dut.jn_valid == 0);
+        drv.tick();
+    }
+    drv.freeze(false);
+    REQUIRE(dut.jn_valid == 0);      // still only s0: the pipe held
+    drv.tick();                      // s1
+    REQUIRE(dut.jn_valid == 0);
+    drv.tick();                      // s2 -- the resolve cycle starts here
+
+    // The edge that loaded s2 was unfrozen by construction, so this first
+    // presentation sees `was_frozen_q` low and fires. The payload ranks are
+    // gated by the same enable as the valids, so a correct answer here is also
+    // the check that the warp and PC survived the hold.
+    REQUIRE(dut.jn_valid == 1);
+    REQUIRE(dut.jn_outcome == kJnSwitch);
+    REQUIRE(dut.jn_next_pc == kOtherPc);
+    drv.tick();
+
+    const Reference::JoinResult exp = ref.join(w, kJ);
+    REQUIRE(exp.outcome == kJnSwitch);
+    REQUIRE(drv.mask(w) == ref.mask[w]);
+    REQUIRE(drv.mask(w) == kTaken);
+
+    // No other warp moved while this one was held.
+    for (int x = 0; x < kNumWarps; x++) {
+        if (x == w) continue;
+        INFO("warp " << x);
+        REQUIRE(drv.mask(x) == kFullMask);
+    }
+}
+
+TEST_CASE("reconv_stack: a walk's final-pop redirect fires once when the cycle "
+          "after it is frozen", "[reconv_stack]") {
+    Vreconv_stack dut;
+    Driver drv(dut);
+    drv.launch(0xFF);
+    Reference ref;
+
+    const int w = 1;
+    const uint32_t kJ = 0xE400;
+
+    const uint32_t live_pc =
+        build_spent_run_over_live(drv, dut, ref, w, kJ, 0xE000, 2);
+
+    // A run-2 deep JOIN: the resolve cycle takes the first pop and the walk
+    // takes the second, which lands on the live bottom entry and is therefore
+    // the ledger-D1 redirect. The redirect is a one-cycle transient on a
+    // channel §4.2 carries one of per cycle, so "fires once" is a correctness
+    // property, not a tidiness one -- a second assertion is a second buffer
+    // flush and PC write for a pop that already happened.
+    drv.present_to_resolve(w, kJ, kOpJoin);
+    REQUIRE(dut.jn_valid == 1);
+    REQUIRE(dut.jn_outcome == kJnMerge);
+    REQUIRE(dut.jn_drain_n == 2);
+    REQUIRE(((dut.rc_hold >> w) & 1u) == 1u);
+
+    drv.tick();
+    drv.idle();
+    dut.eval();
+
+    // The arbitration cycle, unfrozen and with the channel free: the grant
+    // lands, the final pop completes, and the shadow is released.
+    REQUIRE(dut.rdr_valid == 1);
+    REQUIRE(dut.rdr_warp == static_cast<uint32_t>(w));
+    REQUIRE(dut.rdr_target == live_pc);
+    REQUIRE(dut.rc_clear == (1u << w));
+    REQUIRE(((dut.rc_hold >> w) & 1u) == 0u);
+
+    drv.tick();
+
+    // The freeze arrives on the very next cycle -- the arbiter's stall is
+    // registered, so a collision on the redirect's own cycle freezes THIS one.
+    // The walk is over: nothing may re-assert, and the state may not move
+    // again.
+    drv.freeze(true);
+    for (int i = 0; i < 2; i++) {
+        INFO("frozen cycle after the redirect: " << i);
+        REQUIRE(dut.rdr_valid == 0);
+        REQUIRE(dut.rc_clear == 0);
+        REQUIRE(dut.rc_hold == 0);
+        REQUIRE(drv.mask(w) == kMaskLive);
+        drv.tick();
+    }
+    drv.freeze(false);
+    for (int i = 0; i < 3; i++) {
+        INFO("thawed cycle after the redirect: " << i);
+        REQUIRE(dut.rdr_valid == 0);
+        REQUIRE(dut.rc_clear == 0);
+        REQUIRE(dut.rc_hold == 0);
+        drv.tick();
+    }
+
+    const Reference::JoinResult exp = ref.join(w, kJ);
+    REQUIRE(exp.outcome == kJnSwitch);
+    REQUIRE(exp.next_pc == live_pc);
+    REQUIRE(drv.mask(w) == ref.mask[w]);
+    REQUIRE(drv.mask(w) == kMaskLive);
+}
+
+TEST_CASE("reconv_stack: a walk pop deferred by a freeze resumes on the thaw, "
+          "with no pop lost and none repeated", "[reconv_stack]") {
+    Vreconv_stack dut;
+    Driver drv(dut);
+    drv.launch(0xFF);
+    Reference ref;
+
+    const int w = 4;
+    const uint32_t kJ = 0xF400;
+
+    // A run-3 stack: the resolve cycle pops once and the walk owes two more,
+    // so the freeze can land BETWEEN two walk cycles -- the placement that
+    // separates "the pop was deferred" from "the walk never started".
+    const uint32_t live_pc =
+        build_spent_run_over_live(drv, dut, ref, w, kJ, 0xF000, 3);
+
+    drv.present_to_resolve(w, kJ, kOpJoin);
+    REQUIRE(dut.jn_valid == 1);
+    REQUIRE(dut.jn_outcome == kJnMerge);
+    REQUIRE(dut.jn_drain_n == 3);
+    REQUIRE(((dut.rc_hold >> w) & 1u) == 1u);
+
+    drv.tick();            // the resolve cycle's own pop
+    drv.idle();
+    dut.eval();
+
+    // Walk cycle 1: an intermediate pop -- no redirect wanted, shadow held.
+    REQUIRE(dut.rdr_valid == 0);
+    REQUIRE(((dut.rc_hold >> w) & 1u) == 1u);
+    REQUIRE(dut.rc_clear == 0);
+    drv.tick();
+
+    // The freeze. The walk now stands at its FINAL, switch-ending pop with the
+    // redirect channel free -- everything the pop needs except an unfrozen
+    // edge. The walk advance is gated in lockstep with alu_unit's drain
+    // counter, so the pop must not happen and the redirect must not fire; the
+    // shadow stays vetoed because the drain is still owed.
+    drv.freeze(true);
+    for (int i = 0; i < 2; i++) {
+        INFO("frozen walk cycle " << i);
+        REQUIRE(dut.rdr_valid == 0);
+        REQUIRE(dut.rc_clear == 0);
+        REQUIRE(((dut.rc_hold >> w) & 1u) == 1u);
+        drv.tick();
+    }
+
+    // The thaw: the deferred pop resumes, once.
+    drv.freeze(false);
+    REQUIRE(dut.rdr_valid == 1);
+    REQUIRE(dut.rdr_warp == static_cast<uint32_t>(w));
+    REQUIRE(dut.rdr_target == live_pc);
+    REQUIRE(dut.rc_clear == (1u << w));
+    REQUIRE(((dut.rc_hold >> w) & 1u) == 0u);
+    drv.tick();
+
+    for (int i = 0; i < 3; i++) {
+        INFO("cycle after the thawed pop: " << i);
+        REQUIRE(dut.rdr_valid == 0);
+        REQUIRE(dut.rc_clear == 0);
+        REQUIRE(dut.rc_hold == 0);
+        drv.tick();
+    }
+
+    // The architectural end state is the reference's merge-then-switch and
+    // nothing deeper: a repeated pop would have taken the live bottom entry
+    // too and left the mask on ITS restore value.
+    const Reference::JoinResult exp = ref.join(w, kJ);
+    REQUIRE(exp.outcome == kJnSwitch);
+    REQUIRE(exp.next_pc == live_pc);
+    REQUIRE(drv.mask(w) == ref.mask[w]);
+    REQUIRE(drv.mask(w) == kMaskLive);
+
+    // And the stack really is one spent entry deep: the next JOIN at the same
+    // address merges exactly one and reconverges the warp.
+    const Reference::JoinResult got = resolve_join(drv, dut, w, kJ);
+    const Reference::JoinResult exp2 = ref.join(w, kJ);
+    REQUIRE(exp2.outcome == kJnMerge);
+    REQUIRE(got.outcome == kJnMerge);
+    REQUIRE(got.drained == exp2.drained);
+    REQUIRE(got.drained == 1);
+    REQUIRE(drv.mask(w) == ref.mask[w]);
+    REQUIRE(drv.mask(w) == kFullMask);
 }

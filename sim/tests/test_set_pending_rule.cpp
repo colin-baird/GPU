@@ -339,7 +339,14 @@ TEST_CASE("WarpScheduler: a same-rd successor is WAW-blocked until the arbiter "
     // The arbiter is a same-cycle producer for the scoreboard's clear; run it
     // between the seed and the scheduler exactly as TimingModel's sweep does
     // (arbiter at sweep position #1, scheduler last, scoreboard flipped last).
+    //
+    // The scheduler is a freeze-domain member: it holds its bitmap, countdowns
+    // and verdicts on any cycle the arbiter's REGISTERED writeback stall is
+    // high (spec sec 4.7). No LDST-typed source contends anywhere here, so the
+    // stall must never fire — asserted every cycle, so the WAW schedule below
+    // cannot be silently shifted by a spurious freeze.
     auto cycle = [&](bool commit_writeback) {
+        REQUIRE_FALSE(arbiter.current_writeback_stalled());
         if (commit_writeback) {
             WritebackEntry wb;
             wb.valid = true;
@@ -404,4 +411,7 @@ TEST_CASE("WarpScheduler: a same-rd successor is WAW-blocked until the arbiter "
     REQUIRE(f.scheduler->current_diagnostics()[0]
             == SchedulerIssueOutcome::SCOREBOARD);
     REQUIRE(f.stats.total_instructions_issued == 2);
+    // Negative space on the freeze: the whole schedule above ran unfrozen.
+    REQUIRE(arb_stats.fixed_writeback_preempted_cycles == 0);
+    REQUIRE(arb_stats.writeback_frozen_cycles == 0);
 }

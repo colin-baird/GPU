@@ -199,9 +199,10 @@ private:
     std::unique_ptr<CopyBoundaryTraceWriter> copy_boundary_trace_;
     // ISSUE/WRITEBACK boundary-capture trace sink (--issue-boundary-trace).
     // Owned here and back-pointed into BOTH producers -- OperandCollector
-    // (ISSUE records, staged inside its stall-gated commit) and
-    // WritebackArbiter (WB / WB_STALL records; it owns the per-cycle staging
-    // window from sweep position #1 and flushes in its ungated commit). Same
+    // (ISSUE records, staged inside its freeze-gated commit) and
+    // WritebackArbiter (WB records for the port winner, WB_STALL for each
+    // FROZEN cycle; it owns the per-cycle staging window from sweep position
+    // #1 and flushes in its ungated commit). Same
     // null-when-unflagged shape as the three sinks above.
     std::unique_ptr<IssueBoundaryTraceWriter> issue_boundary_trace_;
 
@@ -251,14 +252,14 @@ private:
     Wire<std::array<bool, MAX_WARPS>> instr_buffer_flush_request_;
     // Cross-stage addr-gen FIFO. The FIFO is a peer of LdStUnit (producer)
     // and CoalescingUnit (consumer), not a member of either stage.
-    // LdStUnit::evaluate() stages the push gated on
-    // !wb_arbiter_->next_writeback_stall() (the literal simulator
-    // translation of the RTL wr_en && !stall AND-gate);
+    // LdStUnit::evaluate() stages the push gated on its top-of-evaluate sample
+    // of wb_arbiter_->current_writeback_stalled() (the literal simulator
+    // translation of the RTL `wr_en && !wb_stall_q` AND-gate);
     // CoalescingUnit::evaluate() stages the pop unconditionally on its pop
     // decision. The FIFO is committed in a dedicated ungated cross-stage
     // FIFO commit pass at the bottom of tick() — NEVER enrolled in either
-    // stage's gated commit_all(). On a stalled cycle: producer's pipeline
-    // registers freeze (LdStUnit's commit_all() is gated), the cross-stage
+    // stage's gated commit_all(). On a frozen cycle: the producer's pipeline
+    // registers hold (LdStUnit's commit_all() is gated), the cross-stage
     // commit pass still runs and applies any staged pop; the held push
     // lands on the resumed cycle. Borrowed pattern: WarpState[] is owned
     // by TimingModel and passed by reference.

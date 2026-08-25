@@ -146,8 +146,9 @@ module tensor_drain_mut #(
     output logic                                       drain_parity_valid_q,
     output logic                                       drain_parity_q,
 
-    // Backward control in (COMBINATIONAL: producer = the global
-    // writeback-stall freeze, consumer = every register in this unit).
+    // Backward control in (REGISTERED backward: producer = the writeback
+    // arbiter's registered stall, asserted = "this cycle is frozen";
+    // consumer = every register in this unit).
     input  logic                                       stall
 );
 

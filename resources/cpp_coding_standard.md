@@ -434,9 +434,8 @@ project-level statement; this section is the C++ contract.)
   same cycle (the evaluate sweep runs back-to-front, so the downstream
   producer runs first). These are the stall/ready and redirect signals:
   decode-busy back to fetch, the cache stall to coalescing, the
-  memory-interface request-stall to the cache, the writeback stall to the
-  units/operand-collector/scheduler, and the branch redirect from the ALU
-  to fetch/decode. A COMBINATIONAL edge requires a call-site comment
+  memory-interface request-stall to the cache, and the branch redirect from
+  the ALU to fetch/decode. A COMBINATIONAL edge requires a call-site comment
   naming the producer, the consumer, and the tick-order dependency.
 
 Direction is therefore not a free axis: REGISTERED edges are forward-data,
@@ -462,12 +461,15 @@ Lifecycle hooks (`evaluate`, `commit`, `reset`, `flush`, `seed_next`,
 | `current_*()` | **REGISTERED forward** | const accessor returning the producer's `current_*` slot (committed state, flipped at end-of-cycle by `commit()`). Stable through the entire evaluate phase regardless of where in the sweep it is queried. The only flavor for forward data. |
 | `next_*()` | **COMBINATIONAL backward** | const accessor returning a transient back-pressure / control signal (a stall, a redirect) asserted by the downstream stage and read same-cycle by the upstream one. Ordering-sensitive; call-site comment required. Never used for forward data. |
 
-A REGISTERED back-pressure signal — a stall computed purely from the
-consumer's own committed state — is still a `current_*()` accessor (e.g.
-`OperandCollector::current_busy()`). A `next_*()` accessor is reserved for
-a transient computed *this cycle* and read backward, e.g.
-`WritebackArbiter::next_writeback_stall()`, `L1Cache::next_stalled()`,
-`ALUUnit::next_redirect()`. There is no `ready_*()` prefix.
+A REGISTERED back-pressure signal is still a `current_*()` accessor,
+whether the stall is computed from the consumer's own committed state
+(`OperandCollector::current_busy()`) or is the producer's verdict from last
+cycle, committed and read as a level
+(`WritebackArbiter::current_writeback_stalled()` — the writeback-stall
+freeze, consumed one cycle after the arbitration that computed it). A
+`next_*()` accessor is reserved for a transient computed *this cycle* and
+read backward, e.g. `L1Cache::next_stalled()`, `ALUUnit::next_redirect()`.
+There is no `ready_*()` prefix.
 
 ### Postfix design language — three shapes
 

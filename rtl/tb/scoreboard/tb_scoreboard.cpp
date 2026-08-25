@@ -31,10 +31,10 @@
 //      gather release and the coalescer entry-retire) which must compose with
 //      each other and with an increment.
 //   4. THE COMMIT IS UN-GATED. §8 puts this block outside the §4.7 writeback
-//      stall freeze: there is no stall pin on the module at all, so the arm
-//      below drives the traffic a stalled cycle produces -- completion pulses
-//      arriving with no issue behind them, since issue is what the stall
-//      freezes -- and asserts each decrement lands on its own cycle rather
+//      stall freeze: there is no freeze pin on the module at all, so the arm
+//      below drives the traffic a FROZEN cycle produces -- completion pulses
+//      arriving with no issue behind them, since issue is what the freeze
+//      holds -- and asserts each decrement lands on its own cycle rather
 //      than being deferred or dropped.
 #include "catch.hpp"
 
@@ -505,7 +505,7 @@ TEST_CASE("Scoreboard: each counter family increments, decrements, and composes"
     SECTION("outstanding-LSU, an x0 drop composes with an increment") {
         // A drop can land on the very cycle the same warp issues its next
         // global op -- the drop is registered inside the gather file and takes
-        // no stall, while issue is a separate face entirely.
+        // no freeze, while issue is a separate face entirely.
         Model m;
         Stimulus inc;
         inc.linc = true;
@@ -577,20 +577,25 @@ TEST_CASE("Scoreboard: the three families are independent state",
     CHECK(m.pending(3) == (1u << 17));
 }
 
-TEST_CASE("Scoreboard: commits and decrements land on cycles a stall would freeze",
+TEST_CASE("Scoreboard: commits and decrements land on cycles the freeze holds",
           "[rtl][scoreboard]") {
     // §8 puts this block OUTSIDE the §4.7 writeback-stall freeze, and the
-    // module has no stall pin to express the alternative. The traffic below
-    // is what a run of stalled cycles produces: completions and commits keep
+    // module has no freeze pin to express the alternative. The traffic below
+    // is what a run of FROZEN cycles produces: completions and commits keep
     // arriving (their producers -- the arbiter, the orchestrator, the copy
-    // engine, the memory path -- all keep working through a stall), while NO
-    // increment and NO set appears, because increments and sets happen at
-    // issue and issue is exactly what the stall freezes. Every one of these
+    // engine, the memory path -- all keep working through the freeze), while
+    // NO increment and NO set appears, because increments and sets happen at
+    // issue and issue is exactly what the freeze holds. Every one of these
     // decrements must land on its own cycle: deferring one, or dropping one
     // as already-consumed, would leave the warp's budget short forever.
+    //
+    // Only the FROZEN cycles are decrement-only. The arbitration cycle that
+    // raises the freeze is itself unfrozen, so an increment can coincide with
+    // any of these decrements one cycle ahead of the window; that composition
+    // is arm 3's obligation, not this one's.
     Model m;
 
-    // Pre-load the state a stalled window would find in flight.
+    // Pre-load the state a frozen window would find in flight.
     Stimulus fill;
     fill.set_en = true;
     fill.set_warp = 0;
@@ -608,7 +613,7 @@ TEST_CASE("Scoreboard: commits and decrements land on cycles a stall would freez
     m.step(fill);
     REQUIRE(m.counter(m.dut.outstanding_lsu_q, 0) == 3);
 
-    // Three consecutive "stalled" cycles: decrement-only traffic.
+    // Three consecutive frozen cycles: decrement-only traffic.
     Stimulus s1;
     s1.cmt_valid = true;
     s1.cmt_warp = 0;
@@ -635,11 +640,10 @@ TEST_CASE("Scoreboard: commits and decrements land on cycles a stall would freez
     CHECK(m.counter(m.dut.outstanding_lsu_q, 0) == 1);
     CHECK(m.pending(0) == (1u << 13));
 
-    // The x0 drop is the sharpest member of the family on a stalled cycle:
-    // unlike the gather RELEASE (which cannot fire while the arbiter is
-    // stalling, because a stalling arbiter grants nothing), the drop reads the
-    // completion level directly and does fire. It is consumed exactly once,
-    // here as anywhere.
+    // The x0 drop is the sharpest member of the family on a frozen cycle: it
+    // is raised inside the gather file, which carries no freeze pin, and reads
+    // the completion level directly rather than any grant. It is consumed
+    // exactly once, here as anywhere.
     Stimulus s3;
     s3.cmt_valid = true;
     s3.cmt_warp = 0;

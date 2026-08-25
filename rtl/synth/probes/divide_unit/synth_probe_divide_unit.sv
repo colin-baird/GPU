@@ -28,6 +28,10 @@
 //      (c) the FIXUP fan-out — 4 conditional negates steering the 8-way
 //      group demux into the 1,024-bit drain rank's enables.
 //
+// The freeze is REGISTERED backward: wb_stall_q arrives from the arbiter's
+// flop bank, so it is a plain registered input here and the stimulus flop
+// driving it stands where a replica stands.
+//
 // HARNESS SHAPE — the standing probe rules (the P35 idiom): shift-chain
 // stimulus, a dont_merge input re-rank (parallel, freely placeable
 // launches — the real face is opcol's rank and the GPRF's M10K read
@@ -125,7 +129,7 @@ module synth_probe_divide_unit (
         .dv_data_q   (dv_data_q),
         .busy_q      (busy_q),
         .dv_take     (take_q && dv_valid_q),
-        .wb_stall    (stall_q)
+        .wb_stall_q  (stall_q)
     );
 
     // ---- output capture rank + fold ----------------------------------------

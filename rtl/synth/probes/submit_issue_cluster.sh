@@ -9,7 +9,7 @@
 # decision (the P23/P27/P34 precedent — 150 MHz at this scale re-opens at
 # full-SM floorplanning). The composition-only cones this probe exists to
 # NAME rather than gate are pre-registered in expected.json: the arbiter's
-# combinational wb_stall reaching the scheduler's whole freeze, the ALU's
+# wb_stall_q replica bank reaching the scheduler's whole freeze, the ALU's
 # bs_clear closing the branch shadow, and the cmt_* clear feeding the next
 # cycle's scan.
 # Asynchrony is LOCAL: run as a background task; poll with ./worker_status.sh

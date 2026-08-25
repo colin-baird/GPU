@@ -72,6 +72,7 @@ public:
         busy_this_cycle_.reset();
         accepted_this_cycle_.reset();
         next_drain_.reset();
+        frozen_this_cycle_.reset();
     }
     bool current_has_result() const override;
     // A finished result traversing the completion PUSH stage — not yet in the
@@ -174,23 +175,30 @@ private:
     Reg<bool> done_valid_;
     Reg<CompletedDivide> done_;
     // Logical clock: incremented by 1 at the top of every evaluate(); commit()
-    // holds on a writeback stall, so it advances only on non-frozen (logical)
+    // holds on a frozen cycle, so it advances only on unfrozen (logical)
     // cycles — the same gating as the scheduler bitmap, so the two never
     // drift. The absolute deadline in done_ is expressed against it.
     Reg<uint64_t> logical_cycle_;
 
     // Per-cycle scratch flags for Stats relocation. evaluate() assigns
     // busy_this_cycle_ fresh; accept() sets accepted_this_cycle_. Both
-    // consumed at commit() so a re-evaluated stalled cycle does not
+    // consumed at commit() so a re-evaluated frozen cycle does not
     // double-count div_stats.
     Wire<bool> busy_this_cycle_;
     Wire<bool> accepted_this_cycle_;
+    // This cycle's sample of the arbiter's REGISTERED writeback stall, taken
+    // ONCE at the top of evaluate(); commit() self-gates on it rather than
+    // reading the arbiter, so this stage's commit is order-independent.
+    Wire<bool> frozen_this_cycle_;
 
     // REGISTERED completion-slot pop signal. consume_result() drives it (a
     // pure read of the committed slot); commit() applies the staged clear and
     // reset()s the wire at the cycle boundary, mirroring the gather buffer's
     // next_release_. At most one divide retires per cycle (single writeback
-    // arbiter port), so a single-slot signal is sufficient.
+    // arbiter port), so a single-slot signal is sufficient. The clear it
+    // drives is EXEMPT from the freeze — the arbiter may grant a held due
+    // divide on a frozen cycle, and a gated clear would drain it twice (spec
+    // sec 4.7).
     Wire<DivideDrainRequest> next_drain_;
 
     // Nullptr-tolerant back-pointers for unit tests.

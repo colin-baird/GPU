@@ -2,9 +2,11 @@
 // issue->writeback spine: `opcol_wb_cluster` (opcol + gprf_file + wb_arbiter,
 // wires only) with every exported face driven from harness registers. The
 // first fit at which the arbiter's winner mux drives the REAL GPRF write
-// port and the wb_stall wire reaches its REAL consumer (opcol's rank and
-// read-enable gates) — the two cross-unit cones the standalone probes could
-// only approximate with harness flops.
+// port and the freeze reaches its REAL consumer (opcol's rank and read-enable
+// gates) — the two cross-unit cones the standalone probes could only
+// approximate with harness flops. The freeze is REGISTERED backward: the
+// arbiter's stall equation ends at its replica bank, and what crosses into
+// opcol is that bank's output.
 //
 // WHAT THIS PROBE EXISTS TO ANSWER. Three things.
 //
@@ -22,14 +24,17 @@
 //      composed-informational posture of the large cluster probes is NOT
 //      claimed up front: 150 MHz is the hard gate, and any signed floor is a
 //      user decision. Exposed cross-unit cones: the winner mux into the
-//      banks' write pins (real, not a fold stand-in), the stall wire from
-//      the arbiter's registered client valids into opcol's enables, and the
-//      issue-face address broadcast.
+//      banks' write pins (real, not a fold stand-in), the stall equation
+//      from the arbiter's registered client valids into the replica bank
+//      (the cone ends there — the wire into opcol's enables launches from a
+//      flop), and the issue-face address broadcast.
 //
 // HARNESS SHAPE — the standing probe rules; the stimulus is the union of
 // P32's (issue face + a write-side chain is NOT needed here — the real
-// arbiter drives the write port) and P33's (the six client faces, data
-// slices at disjoint offsets of one chain).
+// arbiter drives the write port) and P33's (every client face, result ranks
+// and skid ranks alike, at disjoint offsets of the two data chains — the
+// skid arms must be real sources or the winner mux prices six arms instead
+// of nine).
 module synth_probe_opcol_wb_cluster (
     input  logic clk,
     input  logic rst_n,
@@ -43,6 +48,10 @@ module synth_probe_opcol_wb_cluster (
     localparam int unsigned DEST_W    = dispatch_pkg::DEST_W;
     localparam int unsigned LANES     = dispatch_pkg::LANES;
     localparam int unsigned NFIX      = dispatch_pkg::NUM_FIXED;
+    // The cluster's own default replica count: this composition has one
+    // in-cluster consumer (opcol), so one flop, no bank. The whole-SM value
+    // is measured where its consumers are, at P44/P48.
+    localparam int unsigned STALL_REPL = 1;
 
     // ---- narrow stimulus ---------------------------------------------------
     localparam int unsigned F_WBR_WARP = 0;
@@ -54,7 +63,11 @@ module synth_probe_opcol_wb_cluster (
     localparam int unsigned F_FX_WARP  = F_FX_V + NFIX;
     localparam int unsigned F_FX_DEST  = F_FX_WARP + NFIX * WARP_W;
     localparam int unsigned F_FX_MASK  = F_FX_DEST + NFIX * DEST_W;
-    localparam int unsigned F_DV_WARP  = F_FX_MASK + NFIX * LANES;
+    localparam int unsigned F_FXS_V    = F_FX_MASK + NFIX * LANES;
+    localparam int unsigned F_FXS_WARP = F_FXS_V + NFIX;
+    localparam int unsigned F_FXS_DEST = F_FXS_WARP + NFIX * WARP_W;
+    localparam int unsigned F_FXS_MASK = F_FXS_DEST + NFIX * DEST_W;
+    localparam int unsigned F_DV_WARP  = F_FXS_MASK + NFIX * LANES;
     localparam int unsigned F_DV_DEST  = F_DV_WARP + WARP_W;
     localparam int unsigned F_DV_MASK  = F_DV_DEST + DEST_W;
     localparam int unsigned CTRL_W     = F_DV_MASK + LANES;
@@ -87,19 +100,27 @@ module synth_probe_opcol_wb_cluster (
         end
     end
 
-    // ---- wide stimulus: one chain, disjoint slices per data face -----------
-    localparam int unsigned D_WBR  = 0;
-    localparam int unsigned D_SWB  = D_WBR + OPERAND_W;
-    localparam int unsigned D_FX   = D_SWB + OPERAND_W;
-    localparam int unsigned D_DV   = D_FX + NFIX * OPERAND_W;
-    localparam int unsigned DATA_W = D_DV + OPERAND_W;             // 6144
+    // ---- wide stimulus: disjoint slices per data face ----------------------
+    // TWO chains, seeded from different control taps: the result-rank set
+    // (and the two LDST faces) on one, the skid ranks on the other. Every
+    // bit is still its own flop and no two faces share a source; the split
+    // keeps each shift register under the lint replication limit.
+    localparam int unsigned D_WBR   = 0;
+    localparam int unsigned D_SWB   = D_WBR + OPERAND_W;
+    localparam int unsigned D_FX    = D_SWB + OPERAND_W;
+    localparam int unsigned D_DV    = D_FX + NFIX * OPERAND_W;
+    localparam int unsigned DATA_W  = D_DV + OPERAND_W;            // 6144
+    localparam int unsigned SDATA_W = NFIX * OPERAND_W;            // 3072
 
-    logic [DATA_W-1:0] data_q;
+    logic [DATA_W-1:0]  data_q;
+    logic [SDATA_W-1:0] sdata_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            data_q <= '0;
+            data_q  <= '0;
+            sdata_q <= '0;
         end else begin
-            data_q <= {data_q[DATA_W-2:0], ctrl_q[13]};
+            data_q  <= {data_q[DATA_W-2:0], ctrl_q[13]};
+            sdata_q <= {sdata_q[SDATA_W-2:0], ctrl_q[15]};
         end
     end
 
@@ -116,14 +137,16 @@ module synth_probe_opcol_wb_cluster (
     logic [WARP_W-1:0]    cmt_warp_q;
     logic [DEST_W-1:0]    cmt_dest_q;
     logic [LANES-1:0]     cmt_mask_q;
-    logic                 was_stalled_q;
-    logic                 wb_stall;
+    logic                  was_frozen_q;
+    logic [STALL_REPL-1:0] wb_stall_q;
     logic                 wbr_accept;
     logic                 swb_take;
     logic [NFIX-1:0]      fx_take;
     logic                 dv_take;
 
-    opcol_wb_cluster u_cluster (
+    opcol_wb_cluster #(
+        .STALL_REPL (STALL_REPL)
+    ) u_cluster (
         .clk           (clk),
         .rst_n         (rst_n),
         .is_valid_q    (is_v_q),
@@ -148,6 +171,11 @@ module synth_probe_opcol_wb_cluster (
         .fx_dest_q     (ctrl_q[F_FX_DEST +: NFIX*DEST_W]),
         .fx_mask_q     (ctrl_q[F_FX_MASK +: NFIX*LANES]),
         .fx_data_q     (data_q[D_FX +: NFIX*OPERAND_W]),
+        .fxs_valid_q   (ctrl_q[F_FXS_V +: NFIX]),
+        .fxs_warp_q    (ctrl_q[F_FXS_WARP +: NFIX*WARP_W]),
+        .fxs_dest_q    (ctrl_q[F_FXS_DEST +: NFIX*DEST_W]),
+        .fxs_mask_q    (ctrl_q[F_FXS_MASK +: NFIX*LANES]),
+        .fxs_data_q    (sdata_q),
         .dv_valid_q    (dv_v_q),
         .dv_due_q      (dv_due_q),
         .dv_warp_q     (ctrl_q[F_DV_WARP +: WARP_W]),
@@ -158,8 +186,8 @@ module synth_probe_opcol_wb_cluster (
         .cmt_warp_q    (cmt_warp_q),
         .cmt_dest_q    (cmt_dest_q),
         .cmt_mask_q    (cmt_mask_q),
-        .was_stalled_q (was_stalled_q),
-        .wb_stall      (wb_stall),
+        .was_frozen_q  (was_frozen_q),
+        .wb_stall_q    (wb_stall_q),
         .wbr_accept    (wbr_accept),
         .swb_take      (swb_take),
         .fx_take       (fx_take),
@@ -177,7 +205,7 @@ module synth_probe_opcol_wb_cluster (
     localparam int unsigned CAP_W = 1 + BUNDLE_W + 2 * OPERAND_W
                                     + 1 + WARP_W
                                     + 1 + WARP_W + DEST_W + LANES
-                                    + 1 + 1 + 1 + 1 + NFIX + 1;
+                                    + 1 + STALL_REPL + 1 + 1 + NFIX + 1;
     logic [CAP_W-1:0] out_cap_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -187,7 +215,7 @@ module synth_probe_opcol_wb_cluster (
                           dp_op_a_q, dp_op_b_q,
                           deact_valid_q, deact_warp_q,
                           cmt_valid_q, cmt_warp_q, cmt_dest_q, cmt_mask_q,
-                          was_stalled_q, wb_stall,
+                          was_frozen_q, wb_stall_q,
                           wbr_accept, swb_take, fx_take, dv_take};
         end
     end

@@ -55,6 +55,37 @@
 // same one-entry in-flight record the stage does (see `InFlight`) and the
 // continuous set-face and pending-plane checks are unchanged.
 //
+// THE FREEZE IS REGISTERED, AND REPLICATED (§4.7). The stall EQUATION is
+// combinational over the arbiter's client faces — an LDST-typed source takes
+// the port while a due reserved-slot writeback must hold — and the arbiter
+// REGISTERS it into a bank of identical replicas. The freeze domain therefore
+// holds its state on the cycle AFTER the equation stands, which is the cycle
+// `wb_stall_q` names; `was_frozen_q` is one rank behind that again, and is the
+// dedup key for the once-per-presentation consumers. Three consequences run
+// through every arm below, and all three are running invariants:
+//
+//   - EVERY BIT OF THE BANK CARRIES THE SAME VALUE, EVERY CYCLE. A consumer
+//     that took a re-registered copy instead of an index of the bank would lag
+//     two cycles and outlive the depth the skid rank is sized for.
+//   - A DISPATCH POP MAY COINCIDE WITH THE ARBITRATION CYCLE. The cycle the
+//     equation stands is still a running cycle for the whole domain; nothing
+//     pops only on the FROZEN cycles that follow it. A TB that forbade a pop
+//     on the equation's own cycle would pass against a DUT that consumed the
+//     stall combinationally.
+//   - THE SELECTED FIXED SET IS THE SKID RANK WHILE FROZEN. `fx_valid_q` is
+//     the three units' result ranks and `fxs_valid_q` their skid ranks; §4.7's
+//     ≤1-due invariant is a property of the SELECTED set, and a selected fixed
+//     client may coincide with a due divide only while the freeze is high.
+//
+// THE TWO UN-COMPOSED FIXED CLIENTS CARRY BOTH RANKS. `mul_fx_*`/`sfu_fx_*`
+// are the result ranks the units overwrite on every unfrozen edge — the
+// overwrite IS the consume — and `mul_fxs_*`/`sfu_fxs_*` the skid ranks that
+// copy them on the same edges, so an entry an LDST preempted during the
+// stall's one cycle of lag is held rather than discarded. The models below
+// advance on that edge and NEVER on `fx_take` (which no unit consumes), and
+// the TB asserts the consequence directly: every modeled result wins the port
+// exactly once, in issue order, from one rank or the other.
+//
 // THE HEAD FACE IS TWO ENTRIES DEEP (spec §4.2/§4.3): hd0 is the warp's next
 // instruction and hd1 the one behind it, and ONE POP ADVANCES THE PAIR BY ONE.
 // The front-end model below presents `prog[pc]` and `prog[pc + 1]`, which
@@ -89,7 +120,6 @@
 #include <cstdlib>
 #include <deque>
 #include <initializer_list>
-#include <utility>
 #include <vector>
 
 using dispatch_tb::Bundle;
@@ -115,6 +145,11 @@ constexpr int kOffDiv = 279;
 constexpr int kOffAlu = 8;
 constexpr int kEligLead = 1;
 
+// `issue_cluster`'s stall-replica bank width (its STALL_REPL default, which is
+// the composition's freeze-consumer count). Every bit is one flop's replica of
+// the same equation, so the whole bank is 0 or all-ones on every cycle.
+constexpr int kStallRepl = 14;
+
 // ---- unit-local op encodings (dispatch_pkg's, restated) --------------------
 // ALU: op[9:8] = class (0 = ARITH), op[4] = second source is imm, op[3:0] =
 // the arith function.
@@ -138,6 +173,13 @@ struct Packet {
     LaneVec data;
 };
 
+// One result on its way to a TB-modeled unit's writeback face.
+struct Armed {
+    int at = 0;          // non-frozen cycles until it matures into `fx`
+    Packet p;
+    uint64_t id = 0;     // issue order, for the in-order drain check
+};
+
 // A TB-modeled fixed-latency unit standing in for one that is NOT composed
 // here (MULTIPLY, SFU). Results present on the arbiter's fixed client face at
 // EXACTLY the slot their issue reserved (§4.3's binding bitmap) — the
@@ -145,9 +187,25 @@ struct Packet {
 // than one because a unit's issue spacing is shorter than its writeback
 // offset (MULTIPLY: spacing 8, offset 15), so two results can be in flight;
 // their slots are distinct and ordered, so the head is always the earliest.
+//
+// The face is TWO RANKS (§4.7). `fx` is the result rank, written at the
+// unfrozen edge the result matures on and overwritten at the next unfrozen
+// edge — the overwrite is the consume. `fxs` is the skid rank, copying `fx` on
+// every unfrozen edge (valid unconditionally, payload under `fx_valid`), so it
+// holds exactly what the overwrite would have discarded during the stall's one
+// cycle of lag. Neither rank moves on a grant: `fx_take` is observability, and
+// a unit that advanced on it would need a take pin the spec does not give it.
 struct FixedModel {
-    std::deque<std::pair<int, Packet> > q;
-    bool presenting() const { return !q.empty() && q.front().first <= 0; }
+    std::deque<Armed> q;
+    bool fx_valid = false;
+    Armed fx;
+    bool fx_taken = false;
+    bool fxs_valid = false;
+    Armed fxs;
+    bool fxs_taken = false;
+    uint64_t armed_total = 0;    // ids handed out
+    uint64_t last_drained = 0;   // id of the last result granted the port
+    uint64_t drains = 0;
 };
 
 uint32_t tb_seed() {
@@ -155,11 +213,19 @@ uint32_t tb_seed() {
     return env != nullptr ? static_cast<uint32_t>(std::atoi(env)) : 0x15C0DEu;
 }
 
-// What one cycle of the machine did, as the TB observed it.
+// What one cycle of the machine did, as the TB observed it DURING that cycle
+// (`step()` leaves the DUT one edge on, so directed expectations read this).
 struct Obs {
     bool popped = false;
     int pop_warp = -1;
-    bool stall = false;
+    bool frozen = false;      // wb_stall_q — the domain holds this cycle
+    bool eq = false;          // the stall equation stood this cycle
+    uint32_t wb_stall_q = 0;
+    bool was_frozen_q = false;
+    uint32_t fx_valid_q = 0;
+    uint32_t fxs_valid_q = 0;
+    uint32_t fx_take = 0;
+    bool dv_take = false;
 };
 
 // The issue stage is pipelined decide -> act (§4.3): a warp's buffer pops on
@@ -217,10 +283,20 @@ public:
     Packet smem_pkt;
     int smem_delay = 0;
 
+    // ---- the registered-freeze prediction (§4.7) ---------------------------
+    // The equation observed on the previous cycle is this cycle's freeze, and
+    // the previous cycle's freeze is this cycle's `was_frozen_q`.
+    bool prev_stall_eq = false;
+    bool prev_frozen = false;
+
     // ---- statistics --------------------------------------------------------
     uint64_t cycle = 0;
     uint64_t due_checked = 0;       // cycles the ≤1-due invariant covered
-    uint64_t stall_cycles = 0;
+    uint64_t frozen_cycles = 0;
+    uint64_t arb_cycles = 0;        // cycles the equation stood
+    uint64_t arb_cycle_pops = 0;    // pops that coincided with one
+    uint64_t skid_drains = 0;       // modeled results drained from the skid
+    uint64_t alu_skid_drains = 0;   // the composed ALU's, likewise
     uint64_t issue_count = 0;
     uint64_t issues_per_warp[kNumWarps] = {};
     uint64_t dispatch_checks = 0;
@@ -287,16 +363,26 @@ public:
         d.swb_warp_q = 0;
         d.swb_dest_q = 0;
         for (int i = 0; i < kLanes; i++) d.swb_data_q[i] = 0;
-        d.fxm_valid_q = 0;
-        d.fxm_warp_q = 0;
-        d.fxm_dest_q = 0;
-        d.fxm_mask_q = 0;
-        for (int i = 0; i < kLanes; i++) d.fxm_data_q[i] = 0;
-        d.fxs_valid_q = 0;
-        d.fxs_warp_q = 0;
-        d.fxs_dest_q = 0;
-        d.fxs_mask_q = 0;
-        for (int i = 0; i < kLanes; i++) d.fxs_data_q[i] = 0;
+        d.mul_fx_valid_q = 0;
+        d.mul_fx_warp_q = 0;
+        d.mul_fx_dest_q = 0;
+        d.mul_fx_mask_q = 0;
+        for (int i = 0; i < kLanes; i++) d.mul_fx_data_q[i] = 0;
+        d.mul_fxs_valid_q = 0;
+        d.mul_fxs_warp_q = 0;
+        d.mul_fxs_dest_q = 0;
+        d.mul_fxs_mask_q = 0;
+        for (int i = 0; i < kLanes; i++) d.mul_fxs_data_q[i] = 0;
+        d.sfu_fx_valid_q = 0;
+        d.sfu_fx_warp_q = 0;
+        d.sfu_fx_dest_q = 0;
+        d.sfu_fx_mask_q = 0;
+        for (int i = 0; i < kLanes; i++) d.sfu_fx_data_q[i] = 0;
+        d.sfu_fxs_valid_q = 0;
+        d.sfu_fxs_warp_q = 0;
+        d.sfu_fxs_dest_q = 0;
+        d.sfu_fxs_mask_q = 0;
+        for (int i = 0; i < kLanes; i++) d.sfu_fxs_data_q[i] = 0;
     }
 
     void reset() {
@@ -374,20 +460,57 @@ public:
     // Per-cycle invariants
     // =====================================================================
 
-    // §4.7's central input contract, live: at most one DUE writeback — one
-    // fixed client valid, or the divide due — presents at the arbiter. The
-    // §4.3 writeback bitmap is what makes it hold, and this is the first
+    // The §4.7 writeback contracts, live on every cycle of every scenario:
+    // the replica bank's uniformity, the registered relation the whole freeze
+    // domain keys on, and the central arbiter input contract — at most one DUE
+    // writeback, one SELECTED fixed client valid or the divide due. The §4.3
+    // writeback bitmap is what makes the last one hold, and this is the first
     // composition in which that bitmap is the real one.
-    void check_one_due() {
-        const int total = __builtin_popcount(d.fx_valid_q)
-                          + ((d.dv_valid_q && d.dv_due_q) ? 1 : 0);
-        if (total > 1) {
-            INFO("cycle " << cycle << " fx_valid_q=" << int(d.fx_valid_q)
-                          << " dv_valid_q=" << int(d.dv_valid_q)
-                          << " dv_due_q=" << int(d.dv_due_q));
-            FAIL("more than one due writeback presented at the arbiter");
+    void check_writeback_contract(bool frozen) {
+        const uint32_t bank = d.wb_stall_q;
+        const uint32_t all_ones = (1u << kStallRepl) - 1u;
+        if (bank != 0u && bank != all_ones) {
+            INFO("cycle " << cycle << " wb_stall_q=" << bank);
+            FAIL("the stall replica bank did not carry one value on every bit");
+        }
+        // The freeze is the equation exactly ONE cycle late, and the dedup
+        // rank is the freeze exactly one cycle later again.
+        if (frozen != prev_stall_eq) {
+            INFO("cycle " << cycle << " wb_stall_q=" << bank
+                          << " previous-cycle equation " << prev_stall_eq);
+            FAIL("the freeze did not land one cycle after the stall equation");
+        }
+        if ((d.was_frozen_q != 0) != prev_frozen) {
+            INFO("cycle " << cycle);
+            FAIL("was_frozen_q is not the previous cycle's freeze");
+        }
+
+        // The SELECTED fixed set — the skid ranks while frozen, the result
+        // ranks otherwise.
+        const uint32_t sel = frozen ? d.fxs_valid_q : d.fx_valid_q;
+        const bool div_due = d.dv_valid_q && d.dv_due_q;
+        if (__builtin_popcount(sel) > 1) {
+            INFO("cycle " << cycle << " frozen " << frozen << " sel=" << sel);
+            FAIL("more than one selected fixed writeback presented");
+        }
+        // A held fixed entry in the skid rank may coincide with a divide that
+        // came due during the lag cycle — but ONLY while the domain is frozen.
+        if (sel != 0u && div_due && !frozen) {
+            INFO("cycle " << cycle << " sel=" << sel);
+            FAIL("a selected fixed writeback coincided with a due divide on an "
+                 "unfrozen cycle");
         }
         due_checked++;
+    }
+
+    // The stall EQUATION over the arbiter's registered client faces, computed
+    // from the DUT's own observable state (§4.7). It names the freeze of the
+    // NEXT cycle.
+    bool stall_equation(bool frozen) const {
+        const bool ldst = d.wbr_valid_q != 0 || d.swb_valid_q != 0;
+        const uint32_t sel = frozen ? d.fxs_valid_q : d.fx_valid_q;
+        const bool div_due = d.dv_valid_q && d.dv_due_q;
+        return ldst && (sel != 0u || div_due);
     }
 
     // The single writeback port grants at most one client per cycle, and tier
@@ -494,22 +617,82 @@ public:
             dispatch_tb::set_wide(d.swb_data_q, smem_pkt.data);
         }
 
-        d.fxm_valid_q = fixed[0].presenting() ? 1 : 0;
-        if (fixed[0].presenting()) {
-            const Packet& p = fixed[0].q.front().second;
-            d.fxm_warp_q = p.warp;
-            d.fxm_dest_q = p.dest;
-            d.fxm_mask_q = p.mask;
-            dispatch_tb::set_wide(d.fxm_data_q, p.data);
+        drive_face(fixed[0].fx_valid, fixed[0].fx.p, d.mul_fx_valid_q,
+                   d.mul_fx_warp_q, d.mul_fx_dest_q, d.mul_fx_mask_q,
+                   d.mul_fx_data_q);
+        drive_face(fixed[0].fxs_valid, fixed[0].fxs.p, d.mul_fxs_valid_q,
+                   d.mul_fxs_warp_q, d.mul_fxs_dest_q, d.mul_fxs_mask_q,
+                   d.mul_fxs_data_q);
+        drive_face(fixed[1].fx_valid, fixed[1].fx.p, d.sfu_fx_valid_q,
+                   d.sfu_fx_warp_q, d.sfu_fx_dest_q, d.sfu_fx_mask_q,
+                   d.sfu_fx_data_q);
+        drive_face(fixed[1].fxs_valid, fixed[1].fxs.p, d.sfu_fxs_valid_q,
+                   d.sfu_fxs_warp_q, d.sfu_fxs_dest_q, d.sfu_fxs_mask_q,
+                   d.sfu_fxs_data_q);
+    }
+
+    // One §4.7 fixed client face — a result rank or a skid rank; they are
+    // pin-for-pin identical, which is what lets the arbiter select between
+    // them with one mux.
+    template <typename DataPort>
+    void drive_face(bool valid, const Packet& p, uint8_t& pv, uint8_t& pw,
+                    uint8_t& pd, uint32_t& pm, DataPort& pdata) {
+        pv = valid ? 1 : 0;
+        if (!valid) return;
+        pw = static_cast<uint8_t>(p.warp);
+        pd = static_cast<uint8_t>(p.dest);
+        pm = p.mask;
+        dispatch_tb::set_wide(pdata, p.data);
+    }
+
+    // The unfrozen edge at a modeled fixed unit: the skid rank takes what the
+    // result rank is about to lose, and the result rank takes this edge's
+    // maturation (or goes empty — the valid copy is unconditional, so an
+    // already-drained result never lingers in the skid).
+    void advance_fixed(int i) {
+        FixedModel& u = fixed[i];
+        if (u.fxs_valid && !u.fxs_taken) {
+            INFO("cycle " << cycle << " modeled unit " << i << " warp "
+                          << u.fxs.p.warp << " dest " << u.fxs.p.dest);
+            FAIL("a fixed result left both writeback ranks without ever "
+                 "winning the port");
         }
-        d.fxs_valid_q = fixed[1].presenting() ? 1 : 0;
-        if (fixed[1].presenting()) {
-            const Packet& p = fixed[1].q.front().second;
-            d.fxs_warp_q = p.warp;
-            d.fxs_dest_q = p.dest;
-            d.fxs_mask_q = p.mask;
-            dispatch_tb::set_wide(d.fxs_data_q, p.data);
+        u.fxs_valid = u.fx_valid;
+        u.fxs = u.fx;
+        u.fxs_taken = u.fx_taken;
+
+        for (size_t k = 0; k < u.q.size(); k++) u.q[k].at--;
+        const bool matured = !u.q.empty() && u.q.front().at <= 0;
+        u.fx_valid = matured;
+        u.fx_taken = false;
+        if (matured) {
+            u.fx = u.q.front();
+            u.q.pop_front();
+            if (!u.q.empty() && u.q.front().at <= 0) {
+                INFO("cycle " << cycle << " modeled unit " << i);
+                FAIL("two modeled results reached one reserved writeback slot");
+            }
         }
+    }
+
+    // A grant of a modeled unit's face. `fx_take` moves no rank — it only
+    // records which entry the port committed, so no-loss and no-duplication
+    // can be asserted when the ranks advance.
+    void record_fixed_grant(int i, bool frozen) {
+        FixedModel& u = fixed[i];
+        const bool valid = frozen ? u.fxs_valid : u.fx_valid;
+        Armed& e = frozen ? u.fxs : u.fx;
+        bool& taken = frozen ? u.fxs_taken : u.fx_taken;
+        INFO("cycle " << cycle << " modeled unit " << i << " frozen " << frozen);
+        REQUIRE(valid);
+        if (taken) FAIL("one fixed result was granted the port twice");
+        if (e.id <= u.last_drained) {
+            FAIL("a modeled unit's results drained out of issue order");
+        }
+        taken = true;
+        u.last_drained = e.id;
+        u.drains++;
+        if (frozen) skid_drains++;
     }
 
     void spawn_ldst() {
@@ -552,21 +735,36 @@ public:
         d.eval();
 
         Obs o;
-        o.stall = d.wb_stall != 0;
+        o.frozen = d.wb_stall_q != 0;
+        o.wb_stall_q = d.wb_stall_q;
+        o.was_frozen_q = d.was_frozen_q != 0;
+        o.fx_valid_q = d.fx_valid_q;
+        o.fxs_valid_q = d.fxs_valid_q;
+        o.fx_take = d.fx_take;
+        o.dv_take = d.dv_take != 0;
 
-        check_one_due();
+        check_writeback_contract(o.frozen);
         check_grants();
         check_pending_plane();
         check_dispatch_operands();
 
+        // The equation this cycle names the FREEZE of the next one.
+        o.eq = stall_equation(o.frozen);
+
         // At most one warp issues per cycle (§4.3), and nothing issues on a
-        // frozen cycle.
+        // FROZEN cycle. The ARBITRATION cycle — the one the equation stands on
+        // — is not frozen, and a pop there is legal: the domain does not hold
+        // until the following edge.
         const uint32_t pops = d.hd_pop;
         prev_pop = pops;
         REQUIRE((pops & (pops - 1)) == 0u);
-        if (o.stall) {
+        if (o.frozen) {
             REQUIRE(pops == 0u);
-            stall_cycles++;
+            frozen_cycles++;
+        }
+        if (o.eq) {
+            arb_cycles++;
+            if (pops != 0u) arb_cycle_pops++;
         }
         if (pops != 0u) {
             o.popped = true;
@@ -581,7 +779,7 @@ public:
         // §8's set face carries the whole arming rule (`has_rd && rd != 0`),
         // and it belongs to the decision in the ACT rank — the one decided on
         // the previous non-frozen cycle, not the one popping now.
-        const bool act_fires = !o.stall && in_flight.valid;
+        const bool act_fires = !o.frozen && in_flight.valid;
         const bool act_arms = act_fires && in_flight.e.has_rd
                                         && in_flight.e.rd != 0;
         if (act_fires) {
@@ -602,10 +800,15 @@ public:
         const uint32_t cmt_warp = d.cmt_warp_q;
         const uint32_t cmt_dest = d.cmt_dest_q;
 
-        // The grants this cycle (the client models consume on them).
+        // The grants this cycle. The two LDST-typed clients really do consume
+        // on theirs; the fixed grants are observability only (§4.7), recorded
+        // here so the ranks' own advance can assert no loss and no duplication.
         const bool took_gather = d.wbr_accept != 0;
         const bool took_smem = d.swb_take != 0;
-        const uint32_t took_fixed = d.fx_take;
+        for (int i = 0; i < 2; i++) {
+            if ((d.fx_take >> (i + 1)) & 1u) record_fixed_grant(i, o.frozen);
+        }
+        if ((d.fx_take & 1u) && o.frozen) alu_skid_drains++;
 
         // ---- the edge ------------------------------------------------------
         tick();
@@ -629,20 +832,13 @@ public:
 
         if (took_gather && !gather_force) gather_present = false;
         if (took_smem) smem_present = false;
-        for (int i = 0; i < 2; i++) {
-            if ((took_fixed >> (i + 1)) & 1u) {
-                REQUIRE(!fixed[i].q.empty());
-                fixed[i].q.pop_front();
-            }
-        }
 
         // The TB-modeled units advance on NON-FROZEN cycles only — the same
         // clock the §4.3 bitmap head advances on, which is what keeps a
-        // modeled result landing on exactly its reserved slot.
-        if (!o.stall) {
-            for (int i = 0; i < 2; i++) {
-                for (auto& e : fixed[i].q) e.first--;
-            }
+        // modeled result landing on exactly its reserved slot, and the same
+        // edge on which the skid rank catches whatever the result rank loses.
+        if (!o.frozen) {
+            for (int i = 0; i < 2; i++) advance_fixed(i);
         }
 
         // The pending bit itself lands at the ACT rank's edge, one cycle
@@ -676,7 +872,7 @@ public:
         }
 
         // The record advances on non-frozen cycles only.
-        if (!o.stall) {
+        if (!o.frozen) {
             in_flight.valid = o.popped;
             in_flight.warp = o.pop_warp;
             in_flight.e = issued;
@@ -684,6 +880,8 @@ public:
 
         prev_face = face;
         have_prev = true;
+        prev_frozen = o.frozen;
+        prev_stall_eq = o.eq;
         cycle++;
         return o;
     }
@@ -694,7 +892,11 @@ public:
     // cycle's edge with that distance less one, one decrement per non-frozen
     // cycle, presenting when it reaches zero.
     void arm_fixed(int idx, const Packet& p, int offset) {
-        fixed[idx].q.push_back(std::make_pair(offset - kEligLead - 1, p));
+        Armed e;
+        e.at = offset - kEligLead - 1;
+        e.p = p;
+        e.id = ++fixed[idx].armed_total;
+        fixed[idx].q.push_back(e);
     }
 
     // Steps until warp `w` pops an instruction, returning the cycle index of
@@ -774,10 +976,12 @@ TEST_CASE("issue_cluster: reset leaves the loop quiet", "[rtl][issue_cluster]") 
     CHECK(h.d.is_valid_q == 0);
     CHECK(h.d.dp_valid_q == 0);
     CHECK(h.d.fx_valid_q == 0);
+    CHECK(h.d.fxs_valid_q == 0);
     CHECK(h.d.dv_valid_q == 0);
     CHECK(h.d.dv_busy_q == 0);
     CHECK(h.d.cmt_valid_q == 0);
-    CHECK(h.d.wb_stall == 0);
+    CHECK(h.d.wb_stall_q == 0);
+    CHECK(h.d.was_frozen_q == 0);
     CHECK(h.d.deact_valid_q == 0);
     for (int w = 0; w < kNumWarps; w++) CHECK(h.pending(w) == 0u);
     CHECK(h.due_checked >= 4u);
@@ -918,18 +1122,22 @@ TEST_CASE("issue_cluster: a WAW writer waits for the first writer's commit",
 // The barrier across a REAL writeback stall (§4.9, §4.7)
 // ===========================================================================
 
-TEST_CASE("issue_cluster: a real wb_stall freezes the barrier release",
-          "[rtl][issue_cluster]") {
+TEST_CASE("issue_cluster: a real writeback stall freezes the barrier release "
+          "one cycle after it arises", "[rtl][issue_cluster]") {
     // The stall is generated the way §4.7 says one arises — an LDST-typed
     // source taking the port while a due reserved-slot writeback must hold —
     // by presenting the gather face on the cycle a real ALU result comes due.
+    // Its consumption is REGISTERED, which is what this arm pins cycle by
+    // cycle: the equation's own cycle still runs, the freeze lands on the next
+    // one, and the preempted result waits in the ALU's SKID rank meanwhile.
     //
     // Schedule: warps 0..6 arrive at their barriers first. Warp 7 is then
     // SELECTED an ALU op at cycle A — evaluated at A-1, so its result is due
-    // at (A-1)+8 = A+7 (§4.7) — and its BARRIER at A+6, so all eight have
-    // arrived by A+6's edge and the release scan is A+7, exactly the cycle the
-    // gather face preempts. Nothing may move while that stall stands, and the
-    // release must land intact after it.
+    // at (A-1)+8 = A+7 (§4.7) — and its BARRIER at A+7, the ARBITRATION cycle
+    // itself. That pop is legal and must happen: the domain does not hold
+    // until the following edge. All eight have therefore arrived by A+7's
+    // edge and the release scan is A+8 — the first FROZEN cycle — so nothing
+    // may move until the port frees, and the release must land intact after.
     //
     // Warp 7's BARRIER is appended to its program only once its ALU op has
     // issued: a warp's head face may go empty when its buffer empties, but it
@@ -958,7 +1166,7 @@ TEST_CASE("issue_cluster: a real wb_stall freezes the barrier release",
     // presents nothing until its BARRIER is appended.
     h.head_en[7] = true;
     const uint64_t a = h.step_until_pop(7, 8);
-    while (h.cycle < a + kOffAlu - 3) h.step();
+    while (h.cycle < a + kOffAlu - 2) h.step();
 
     // Arm the gather face: idle-legal until the ALU result comes due at A+7,
     // and preempting on that cycle is what makes the §4.7 stall.
@@ -968,34 +1176,59 @@ TEST_CASE("issue_cluster: a real wb_stall freezes the barrier release",
     for (int i = 0; i < kLanes; i++) h.gather_pkt.data.lane[i] = 0xA5A50000u + i;
     h.gather_force = true;
 
-    // A+5 is the BARRIER's ELIG rank and A+6 its selection: the eighth arrival
+    // A+6 is the BARRIER's ELIG rank and A+7 its selection: the eighth arrival
     // lands at that edge.
     h.prog[7].push_back(barrier());
     h.prog[7].push_back(alu_op(kAluAdd, 2, 0, 0));
     Obs o = h.step();
-    CHECK(h.cycle == a + kOffAlu - 2);
+    CHECK(h.cycle == a + kOffAlu - 1);
     CHECK(o.popped == false);
+    CHECK(o.frozen == false);
+
+    // A+7 — the ARBITRATION cycle: the ALU result is due in its result rank,
+    // the gather takes the port, and the equation stands. The domain is NOT
+    // frozen here, so the eighth barrier arrival pops on this very cycle.
     o = h.step();
     REQUIRE(o.popped);
     CHECK(o.pop_warp == 7);
-    CHECK(o.stall == false);
+    CHECK(o.frozen == false);
+    CHECK(o.eq);
+    CHECK(o.fx_valid_q == 1u);        // the due result, in the result rank
+    CHECK(o.fxs_valid_q == 0u);
+    CHECK(o.fx_take == 0u);           // preempted, not granted
 
-    // A+7 onward: the ALU result is due, the gather takes the port, and the
-    // whole issue stage is frozen — the release cannot run.
-    const int kStallLen = 5;
-    for (int i = 0; i < kStallLen; i++) {
-        INFO("stall cycle " << i << " (absolute " << h.cycle << ")");
+    // A+8 onward: the freeze lands one cycle after the equation and the
+    // release scan cannot run while it holds. The preempted result has moved
+    // to the ALU's SKID rank — its result rank advanced at A+7's edge, exactly
+    // as it does on every unfrozen edge — and nothing follows it there.
+    const int kFrozenLen = 5;
+    for (int i = 0; i < kFrozenLen; i++) {
+        INFO("frozen cycle " << i << " (absolute " << h.cycle << ")");
         o = h.step();
-        CHECK(o.stall);
+        CHECK(o.frozen);
         CHECK(o.popped == false);
-        CHECK(h.d.fx_valid_q == 1);   // the ALU's result held, not lost
+        CHECK(o.fxs_valid_q == 1u);   // the ALU's result held, not lost
+        CHECK(o.fx_valid_q == 0u);
+        CHECK(o.fx_take == 0u);       // the gather still owns the port
     }
 
-    // Release the port: the held ALU writeback commits and the same scan runs
-    // the barrier release, so a post-barrier op issues on that very cycle.
+    // Release the port. The equation falls with the gather, but the freeze it
+    // asserted still stands on this cycle — so the held ALU writeback drains
+    // from the SKID rank HERE, the same real cycle an immediately consumed
+    // stall would have drained it from the result rank, and the issue stage
+    // is still held.
     h.gather_force = false;
     o = h.step();
-    CHECK(o.stall == false);
+    CHECK(o.frozen);
+    CHECK(o.eq == false);
+    CHECK(o.fx_take == 1u);
+    CHECK(o.popped == false);
+    CHECK(h.alu_skid_drains == 1u);
+
+    // The next cycle thaws, and the barrier release runs on it: a post-barrier
+    // op issues.
+    o = h.step();
+    CHECK(o.frozen == false);
     CHECK(o.popped);
     // Every warp leaves the barrier at once (§4.9's atomic release): the next
     // cycles issue the other seven post-barrier ops.
@@ -1004,7 +1237,8 @@ TEST_CASE("issue_cluster: a real wb_stall freezes the barrier release",
         if (h.step().popped) released++;
     }
     CHECK(released == 8);
-    CHECK(h.stall_cycles >= static_cast<uint64_t>(kStallLen));
+    CHECK(h.frozen_cycles >= static_cast<uint64_t>(kFrozenLen) + 1u);
+    CHECK(h.arb_cycle_pops >= 1u);
 }
 
 // ===========================================================================
@@ -1166,8 +1400,13 @@ TEST_CASE("issue_cluster: a divide held off the port becomes due at its "
     // selection + 278. The unit itself is untouched by the extra rank: it loads
     // its distance at its FACE cycle, which sits the same three edges after the
     // selection as it always did.
-    // From that cycle the collision is a real §4.7 writeback stall, and the
-    // divide wins the port the moment the LDST source stops presenting.
+    // From that cycle the collision is a real §4.7 writeback stall — but its
+    // consumption is registered, so the due cycle itself still runs and the
+    // freeze lands on the next one. The divide then wins the port the moment
+    // the LDST source stops presenting, WHILE THE DOMAIN IS STILL FROZEN:
+    // §4.6's completion-slot clear is exempt from the freeze, and a grant that
+    // were gated by it would re-present the result forever and wedge the
+    // scheduler on a busy bit that never falls.
     Cluster h(tb_seed());
     h.prog[0].push_back(divu(5, 1, 2));
     h.enable_only({0});
@@ -1191,14 +1430,25 @@ TEST_CASE("issue_cluster: a divide held off the port becomes due at its "
     }
     REQUIRE(due_cycle != 0u);
     CHECK(due_cycle == a - kEligLead + kOffDiv);
-    // A due writeback held while an LDST source takes the port IS §4.7's
-    // stall — and the front end freezes on it.
-    CHECK(h.d.wb_stall == 1);
-    h.step();
-    CHECK(h.d.dv_valid_q == 1);    // held, not lost
+    // Nothing is frozen yet on the slot cycle itself: the equation has not
+    // stood before now.
+    CHECK(h.d.wb_stall_q == 0);
 
+    // The slot cycle — the ARBITRATION cycle. The gather takes the port over
+    // the due divide (§4.7's tier 1 over tier 3) and the equation stands.
+    Obs o = h.step();
+    CHECK(o.frozen == false);
+    CHECK(o.eq);
+    CHECK(o.dv_take == false);
+    CHECK(h.d.dv_valid_q == 1);    // held, not lost
+    CHECK(h.d.wb_stall_q != 0);    // and the freeze has landed for next cycle
+
+    // Free the port. The freeze the last equation asserted still stands on
+    // this cycle, and the divide is granted anyway.
     h.gather_force = false;
-    h.step();
+    o = h.step();
+    CHECK(o.frozen);
+    CHECK(o.dv_take);
     CHECK(h.d.dv_valid_q == 0);    // taken on the first free cycle
     h.steps(4);
     CHECK(h.clears == 1u);
@@ -1274,10 +1524,12 @@ TEST_CASE("issue_cluster: eight warps run a mixed program through the loop",
 
     // The mix must actually have exercised the freeze and the operand check,
     // or the sweep proves much less than it claims.
-    INFO("issues " << h.issue_count << " stall cycles " << h.stall_cycles
-                   << " dispatches " << h.dispatch_checks
+    INFO("issues " << h.issue_count << " frozen cycles " << h.frozen_cycles
+                   << " arbitration cycles " << h.arb_cycles
+                   << " skid drains " << h.skid_drains << "/"
+                   << h.alu_skid_drains << " dispatches " << h.dispatch_checks
                    << " due-checked cycles " << h.due_checked);
-    CHECK(h.stall_cycles > 0u);
+    CHECK(h.frozen_cycles > 0u);
     CHECK(h.dispatch_checks > 50u);
     CHECK(h.due_checked >= static_cast<uint64_t>(kSoakCycles));
 
@@ -1296,4 +1548,95 @@ TEST_CASE("issue_cluster: eight warps run a mixed program through the loop",
     for (int i = 0; i < 300; i++) h.step();
     for (int w = 0; w < kNumWarps; w++) CHECK(h.pc[w] == h.prog[w].size());
     CHECK(h.dispatch_checks - before >= 8u * 11u);
+}
+
+// ===========================================================================
+// A 1-0-1 preemption storm across both writeback ranks (§4.7)
+// ===========================================================================
+
+TEST_CASE("issue_cluster: every fixed result commits exactly once under an "
+          "alternating-cycle port preemption", "[rtl][issue_cluster]") {
+    // The pattern the registered stall is hardest on: an LDST-typed source
+    // that presents on EVERY OTHER REAL CYCLE. Each preemption asserts the
+    // equation on its own cycle and freezes the next, so the port alternates
+    // between the arbitration cycle (the gather wins, a due fixed result is
+    // pushed into the skid rank by its unit's own advance) and the frozen
+    // cycle (the port is free and the skid rank drains). The claim under test
+    // is the whole point of the second rank: NO fixed result is lost to the
+    // overwrite, none is drained twice — once from `fx_*` and again from its
+    // skid copy — and each unit's results reach the port in issue order.
+    //
+    // All three are running invariants of `step()` (`record_fixed_grant` for
+    // the double-drain and ordering, `advance_fixed` for the loss), so this
+    // arm's own job is to drive the pattern hard enough to reach them and then
+    // assert the counts: every armed result drained, and a real share of them
+    // drained from the skid rather than the result rank. A DUT with no skid
+    // rank, or one that consumed the stall combinationally, fails on the loss
+    // check within a few preemptions.
+    Cluster h(tb_seed() ^ 0x1010u);
+    h.model_fixed = true;
+    for (int w = 0; w < 4; w++) {
+        const uint32_t k = static_cast<uint32_t>(w);
+        h.prog[w].push_back(lui(1, 0x1000u + k));
+        h.prog[w].push_back(lui(2, 0x0020u + k));
+        h.prog[w].push_back(mul_op(3, 1, 2));
+        h.prog[w].push_back(sfu_op(4, 1, 2));
+        h.prog[w].push_back(alu_op(kAluAdd, 5, 1, 2));
+        h.prog[w].push_back(mul_op(6, 1, 2));
+        h.prog[w].push_back(sfu_op(7, 1, 2));
+        h.prog[w].push_back(alu_op(kAluAdd, 8, 1, 2));
+        h.prog[w].push_back(mul_op(9, 1, 2));
+        h.prog[w].push_back(sfu_op(10, 1, 2));
+        h.prog[w].push_back(alu_op(kAluAdd, 11, 1, 2));
+    }
+    h.enable_only({0, 1, 2, 3});
+
+    // The gather's destination is one no program reads, so it never enters the
+    // reference image and can never collide with a program read at one GPRF
+    // address (§7's input contract).
+    h.gather_pkt.warp = 0;
+    h.gather_pkt.dest = kGatherDest;
+    h.gather_pkt.mask = 0xFFFFFFFFu;
+    for (int i = 0; i < kLanes; i++) h.gather_pkt.data.lane[i] = 0xC0DE0000u + i;
+
+    const int kStormCycles = 900;
+    for (int i = 0; i < kStormCycles; i++) {
+        h.gather_force = (i % 2) == 0;   // 1-0-1, in REAL cycles: the
+                                         // LDST-typed clients are freeze-exempt
+        h.step();
+    }
+    h.gather_force = false;
+    h.steps(400);                        // drain whatever is still in flight
+
+    // Every program ran to completion and every writeback op's pending bit was
+    // set once and cleared once.
+    for (int w = 0; w < 4; w++) {
+        INFO("warp " << w << " pc " << h.pc[w]);
+        CHECK(h.pc[w] == h.prog[w].size());
+        CHECK(h.pending(w) == 0u);
+    }
+    CHECK(h.sets == h.clears);
+    CHECK(h.sets == 4u * 11u);
+
+    // Both modeled units drained every result they armed — the no-loss and
+    // no-duplication invariants say so cycle by cycle; these are the totals.
+    for (int i = 0; i < 2; i++) {
+        INFO("modeled unit " << i << " armed " << h.fixed[i].armed_total
+                             << " drained " << h.fixed[i].drains);
+        CHECK(h.fixed[i].armed_total == 4u * 3u);
+        CHECK(h.fixed[i].drains == h.fixed[i].armed_total);
+    }
+
+    // The pattern must actually have reached the skid rank on both the modeled
+    // faces and the composed ALU's, and must have popped a buffer on an
+    // arbitration cycle — otherwise the arm proves nothing the unstalled
+    // schedule would not already prove.
+    INFO("frozen " << h.frozen_cycles << " arbitration " << h.arb_cycles
+                   << " arbitration-cycle pops " << h.arb_cycle_pops
+                   << " modeled skid drains " << h.skid_drains
+                   << " ALU skid drains " << h.alu_skid_drains);
+    CHECK(h.frozen_cycles > 0u);
+    CHECK(h.arb_cycle_pops > 0u);
+    CHECK(h.skid_drains > 0u);
+    CHECK(h.alu_skid_drains > 0u);
 }

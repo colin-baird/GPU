@@ -8,12 +8,22 @@
 // pick (registration order) takes the first; the loser HOLDS its result
 // (consume_result() is a pure read for both LDST sources, so re-presenting
 // next cycle is sound) and retires the next cycle. This LDST-vs-LDST contention
-// does NOT trigger next_writeback_stall() — the stall is reserved for the
-// single remaining case: a load preempting a DUE reserved-slot writeback
-// (a fixed-latency unit OR a due divide).
+// raises no stall equation — so no freeze lands on the following cycle either.
+// The stall is reserved for the single remaining case: a load preempting a DUE
+// reserved-slot writeback (a fixed-latency unit OR a due divide).
+//
+// READ-AFTER-COMMIT IDIOM. The stall is REGISTERED (spec sec 4.7): the arbiter
+// computes the equation at cycle N and the freeze lands at N+1. The equation
+// itself has no public accessor — the arbitration EVENT is observable only as a
+// delta on Stats::fixed_writeback_preempted_cycles during cycle N, and the
+// resulting freeze as current_writeback_stalled() read at N+1 (equivalently:
+// after cycle N's commits). Every stall assertion below therefore names the
+// cycle it belongs to, and each negative case runs one cycle PAST the
+// contention so a spuriously registered stall cannot hide behind the end of
+// the test.
 //
 // These tests bind to that invariant. Each would FAIL on a last-wins
-// scan or on an impl that asserts the writeback stall for LDST-vs-LDST.
+// scan or on an impl that raises the writeback stall for LDST-vs-LDST.
 
 #include "catch.hpp"
 
@@ -123,11 +133,17 @@ TEST_CASE("WritebackArbiter: registration order alone determines winner (swap te
     REQUIRE_FALSE(b.current_has_result());
 }
 
-TEST_CASE("WritebackArbiter: two-LDST contention does NOT assert writeback stall",
+TEST_CASE("WritebackArbiter: two-LDST contention raises no stall equation and no "
+          "freeze on the following cycle",
           "[writeback][shared_memory]") {
-    // Claim 8: the single-winner LDST pick must NOT trigger
-    // next_writeback_stall_. The stall is only asserted when a load preempts
-    // a DUE reserved-slot writeback (a fixed unit OR a due divide).
+    // Claim 8: the single-winner LDST pick must raise no stall equation. The
+    // stall is only raised when a load preempts a DUE reserved-slot writeback
+    // (a fixed unit OR a due divide).
+    //
+    // Because the stall is REGISTERED, "no stall this cycle" is only half the
+    // claim: a spurious equation raised on the contended cycle would show up as
+    // a freeze one cycle LATER. So the contention cycle is followed by two more
+    // cycles, and current_writeback_stalled() is checked on every one of them.
     Stats stats;
     Scoreboard scoreboard;
     WritebackArbiter arbiter(scoreboard, stats);
@@ -144,29 +160,58 @@ TEST_CASE("WritebackArbiter: two-LDST contention does NOT assert writeback stall
     first.enqueue(make_ldst_entry(0, 3));
     second.enqueue(make_ldst_entry(0, 4));
 
+    // Cycle 0: both LDST sources present; `first` wins, `second` holds.
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
     scoreboard.seed_next();
     arbiter.evaluate();
-    REQUIRE_FALSE(arbiter.next_writeback_stall());
     arbiter.commit();
     scoreboard.commit();
-
-    // No preemption stat.
     REQUIRE(stats.fixed_writeback_preempted_cycles == 0);
+
+    // Cycle 1: the freeze the contended cycle would have registered lands
+    // HERE if the equation had fired. It must not. The held loser retires.
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    arbiter.commit();
+    scoreboard.commit();
+    REQUIRE(arbiter.current_committed_entry().has_value());
+    REQUIRE(arbiter.current_committed_entry()->dest_reg == 4);
+
+    // Cycle 2: one cycle past the last contention — the registered rank of
+    // cycle 1 is checked too, so no stall can hide at the end of the test.
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    arbiter.commit();
+    scoreboard.commit();
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
+
+    // No preemption stat, and — its by-construction twin — no frozen cycle.
+    REQUIRE(stats.fixed_writeback_preempted_cycles == 0);
+    REQUIRE(stats.writeback_frozen_cycles == 0);
 }
 
-TEST_CASE("WritebackArbiter: LDST + due fixed writeback STILL triggers stall",
+TEST_CASE("WritebackArbiter: LDST + due fixed writeback STILL raises the stall, "
+          "and the fixed loser drains on the frozen cycle",
           "[writeback][shared_memory]") {
     // Claim 8 negative test: the existing fixed-preempt rule remains intact
     // even when the load that takes the port is one of TWO LDST sources.
     // Setup: two LDST sources both present + one fixed (ALU) source presents.
-    // Priority: load wins, fixed is preempted -> stall asserted. The loser
-    // LDST still holds (no double-fail).
+    // Priority: load wins, fixed is preempted -> the equation fires on this
+    // cycle and the freeze lands on the NEXT one. The loser LDST still holds
+    // (no double-fail).
+    //
+    // The second half pins the schedule the registered stall promises: the
+    // writeback PORT is outside the freeze domain, so the preempted fixed
+    // writeback drains on a FROZEN cycle, on the first cycle no LDST-typed
+    // source wants the port (spec sec 4.7).
     Stats stats;
     Scoreboard scoreboard;
     WritebackArbiter arbiter(scoreboard, stats);
     QueuedWritebackSource alu(ExecUnit::ALU);      // fixed-latency
-    QueuedWritebackSource ldst_a(ExecUnit::LDST);  // wins
-    QueuedWritebackSource ldst_b(ExecUnit::LDST);  // held
+    QueuedWritebackSource ldst_a(ExecUnit::LDST);  // wins cycle 0
+    QueuedWritebackSource ldst_b(ExecUnit::LDST);  // held, wins cycle 1
     arbiter.add_source(&alu);
     arbiter.add_source(&ldst_a);
     arbiter.add_source(&ldst_b);
@@ -189,10 +234,12 @@ TEST_CASE("WritebackArbiter: LDST + due fixed writeback STILL triggers stall",
     ldst_a.enqueue(make_ldst_entry(0, 12));
     ldst_b.enqueue(make_ldst_entry(0, 13));
 
+    // ---- Cycle 0: the arbitration event -----------------------------------
+    // Nothing has been registered yet, so this cycle is NOT frozen; the
+    // equation fires here and is observable only through the counter.
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
     scoreboard.seed_next();
     arbiter.evaluate();
-    // Stall IS asserted: load preempted a fixed-latency due writeback.
-    REQUIRE(arbiter.next_writeback_stall());
     arbiter.commit();
     scoreboard.commit();
 
@@ -207,6 +254,34 @@ TEST_CASE("WritebackArbiter: LDST + due fixed writeback STILL triggers stall",
     REQUIRE(scoreboard.current_pending(0, 11));
     REQUIRE(scoreboard.current_pending(0, 13));
     REQUIRE(stats.fixed_writeback_preempted_cycles == 1);
+
+    // ---- Cycle 1: the freeze lands; the second load still beats the ALU ----
+    REQUIRE(arbiter.current_writeback_stalled());
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    arbiter.commit();
+    scoreboard.commit();
+    REQUIRE(arbiter.current_committed_entry()->dest_reg == 13);  // ldst_b
+    REQUIRE(alu.current_has_result());                           // preempted again
+    REQUIRE(stats.fixed_writeback_preempted_cycles == 2);
+
+    // ---- Cycle 2: still frozen (the cycle-1 event registered), but the port
+    // is free -- the held fixed writeback drains HERE, on a frozen cycle.
+    REQUIRE(arbiter.current_writeback_stalled());
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    arbiter.commit();
+    scoreboard.commit();
+    REQUIRE(arbiter.current_committed_entry().has_value());
+    REQUIRE(arbiter.current_committed_entry()->dest_reg == 11);  // the ALU loser
+    REQUIRE_FALSE(scoreboard.current_pending(0, 11));
+    REQUIRE_FALSE(alu.current_has_result());
+    REQUIRE(stats.fixed_writeback_preempted_cycles == 2);        // no new event
+
+    // ---- Cycle 3: nothing contends, so the freeze de-asserts --------------
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
+    // One frozen cycle per arbitration event, by construction.
+    REQUIRE(stats.writeback_frozen_cycles == stats.fixed_writeback_preempted_cycles);
 }
 
 TEST_CASE("WritebackArbiter: scoreboard clears for exactly ONE warp/reg per cycle "
@@ -270,14 +345,21 @@ TEST_CASE("WritebackArbiter: loser retires the very next cycle with no stall",
     scoreboard.commit();
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 20);
 
-    // Cycle N+1: only second is present; it retires immediately.
+    // Cycle N+1: only second is present; it retires immediately. This is also
+    // where a stall registered on cycle N would have surfaced.
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
     scoreboard.seed_next();
     arbiter.evaluate();
-    REQUIRE_FALSE(arbiter.next_writeback_stall());
     arbiter.commit();
     scoreboard.commit();
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 21);
     REQUIRE_FALSE(scoreboard.current_pending(0, 21));
     REQUIRE_FALSE(second.current_has_result());
+
+    // One cycle past the last retirement: the registered rank of cycle N+1 is
+    // checked too, so a spurious stall cannot hide at the end of the test.
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
+    REQUIRE(stats.writeback_frozen_cycles == 0);
+    REQUIRE(stats.fixed_writeback_preempted_cycles == 0);
 }

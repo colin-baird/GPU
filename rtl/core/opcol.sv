@@ -18,10 +18,11 @@
 // every §4.7 offset is these five registered issue-path edges plus the unit's
 // own depth (the 4-stage ALU lands at offset 8).
 //
-// FREEZE (§4.7 writeback stall). wb_stall gates BOTH the sideband rank and
+// FREEZE (§4.7 writeback stall). wb_stall_q — the arbiter's REGISTERED
+// stall, high on the frozen cycle itself — gates BOTH the sideband rank and
 // the GPRF read enables, so a frozen cycle holds dp_* and the banks' read
 // data alike (the wrapper's hold clause) and the re-presented cycle after
-// the stall re-reads the identical addresses. The safe-re-read invariant —
+// the freeze re-reads the identical addresses. The safe-re-read invariant —
 // the stall-cycle's load writeback can never alias a held read address — is
 // the §8 scoreboard guarantee (gprf_file header).
 //
@@ -43,7 +44,7 @@
 // The face is the dp_* rank's own: it is set by the same gated edge, held by
 // the same freeze, and therefore stands for exactly one NON-frozen cycle per
 // dispatched ECALL — which is exactly one consumption, because the scheduler
-// that reads it is frozen by the same wb_stall. `deact_warp_q` is the
+// that reads it is frozen by the same wb_stall_q. `deact_warp_q` is the
 // dispatched bundle's own warp field rather than a second register.
 //
 // The panic-drain occupancy query (timing row 3 — never an issue gate) is
@@ -56,7 +57,7 @@ module opcol (
     // Issue face in (REGISTERED forward: `warp_scheduler`'s flop outputs,
     // spec §4.3 — composed in `issue_cluster`; the TB stands in for it in
     // this unit's own and the spine's testbenches). The producer holds the
-    // face frozen through a wb_stall cycle.
+    // face frozen through a frozen cycle.
     input  logic                          is_valid_q,
     input  dispatch_pkg::dispatch_bundle_t is_bundle_q,
 
@@ -87,17 +88,18 @@ module opcol (
     output logic                          deact_valid_q,
     output logic [dispatch_pkg::WARP_W-1:0] deact_warp_q,
 
-    // Backward control (COMBINATIONAL: producer wb_arbiter, §4.7 writeback
-    // stall; asserted = blocking — freezes this rank and the GPRF reads).
-    input  logic                          wb_stall
+    // Backward control (REGISTERED backward: the arbiter's registered stall,
+    // §4.7; asserted = blocking, "this cycle is frozen" — freezes this rank
+    // and the GPRF reads).
+    input  logic                          wb_stall_q
 );
 
     // GPRF read drive: straight off the registered issue face, gated by the
     // freeze so a stalled cycle re-presents identical reads after the hold.
-    assign gr_en_a   = is_valid_q && !wb_stall;
+    assign gr_en_a   = is_valid_q && !wb_stall_q;
     assign gr_warp_a = is_bundle_q.warp;
     assign gr_reg_a  = is_bundle_q.rs1;
-    assign gr_en_b   = is_valid_q && !wb_stall;
+    assign gr_en_b   = is_valid_q && !wb_stall_q;
     assign gr_warp_b = is_bundle_q.warp;
     assign gr_reg_b  = is_bundle_q.rs2;
 
@@ -108,7 +110,7 @@ module opcol (
         if (!rst_n) begin
             dp_valid_q    <= 1'b0;
             deact_valid_q <= 1'b0;
-        end else if (!wb_stall) begin
+        end else if (!wb_stall_q) begin
             dp_valid_q    <= is_valid_q;
             deact_valid_q <= is_valid_q
                           && (is_bundle_q.unit == dispatch_pkg::UNIT_SYSTEM);
@@ -117,7 +119,7 @@ module opcol (
 
     // no-reset: dp_bundle_q is only consumed when dp_valid_q (reset) is set.
     always_ff @(posedge clk) begin
-        if (is_valid_q && !wb_stall) begin
+        if (is_valid_q && !wb_stall_q) begin
             dp_bundle_q <= is_bundle_q;
         end
     end

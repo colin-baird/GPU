@@ -96,19 +96,22 @@ void CopyEngine::evaluate() {
     // convention): re-driven below if the grant is staged this cycle.
     smem_write_acquire_.reset();
 
-    // Writeback-stall freeze (spec sec 4.6.2, 4.7). The engine is a canonical
-    // frozen unit, but unlike the other five it touches two UNGATED
+    // Freeze (spec sec 4.6.2, 4.7). Sample the arbiter's REGISTERED writeback
+    // stall ONCE here; commit() re-reads this same sample. The engine is a
+    // canonical frozen unit, but unlike the other five it touches two UNGATED
     // cross-stage resources during evaluate(): the shared response FIFO
     // (stage_response_pop) and the memory interface's read-request PulseReg.
     // Both commit outside this unit's gated commit_all(), so a staged action
     // on a frozen cycle would apply while the matching bookkeeping was
     // discarded -- the shared_mem_fifo_ loss bug in miniature. The freeze is
     // therefore applied at the TOP OF EVALUATE (the literal RTL
-    // `wr_en && !stall` AND-gate, the LdStUnit precedent) rather than only at
-    // commit: on a stalled cycle nothing is staged anywhere, no row advances,
+    // `wr_en && !wb_stall_q` AND-gate, the LdStUnit precedent) rather than only
+    // at commit: on a frozen cycle nothing is staged anywhere, no row advances,
     // no completion fires, and the committed grant simply holds -- so the
-    // cycle re-evaluates identically once the stall clears.
-    if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
+    // cycle re-evaluates identically once the freeze clears.
+    frozen_this_cycle_.drive((wb_arbiter_ != nullptr) &&
+                             wb_arbiter_->current_writeback_stalled());
+    if (frozen_this_cycle_.value()) {
         return;
     }
 
@@ -407,7 +410,7 @@ void CopyEngine::evaluate() {
 }
 
 void CopyEngine::commit() {
-    // COPY is a canonical frozen unit (spec sec 4.6.2): on a stalled cycle no
+    // COPY is a canonical frozen unit (spec sec 4.6.2): on a frozen cycle no
     // row advances and no completion fires. evaluate() already early-returned
     // (nothing was staged anywhere, including the ungated cross-stage FIFO
     // and request slot), so this gate only has to skip the flip and the
@@ -416,15 +419,15 @@ void CopyEngine::commit() {
     // THE OUTSTANDING-COPY DECREMENT IS THEREFORE ALREADY OUTSIDE THE FREEZE
     // (spec sec 4.6.2, 8), by construction rather than by placement. The
     // contract is that a completion's per-warp decrement fires on the cycle the
-    // completion occurs, stall or not; here the completion is generated inside
+    // completion occurs, frozen or not; here the completion is generated inside
     // this unit's own frozen evaluate(), so it can only ever be raised on a
-    // cycle that is NOT stalled -- and both phases read the arbiter's stall Wire
-    // within one tick, so evaluate() and this gate can never disagree about it.
-    // A completion and its decrement thus always land on the same, unstalled
+    // cycle that is NOT frozen -- and both phases read the SAME sample, taken
+    // once at the top of evaluate(), so they can never disagree about it. A
+    // completion and its decrement thus always land on the same, unfrozen
     // cycle: this early return never defers one. Un-freezing the row walker
     // would change that, and the decrement would then need to move above this
     // gate behind a once-only latch (the TensorUnit shape).
-    if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
+    if (frozen_this_cycle_.value()) {
         // The frozen cycle is the boundary capture's logical->real map: this
         // unit staged nothing (evaluate() early-returned at its top) and its
         // logical clock did not advance, so only the frozen REAL cycle is
@@ -498,6 +501,7 @@ void CopyEngine::reset() {
     line_read_this_cycle_.reset();
     next_completion_.reset();
     smem_write_acquire_.reset();
+    frozen_this_cycle_.reset();
     logical_cycle_ = 0;
 }
 

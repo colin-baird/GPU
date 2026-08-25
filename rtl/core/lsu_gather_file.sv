@@ -236,9 +236,9 @@
 // dropped row's warp, raised on exactly the cycle `drop_q` stands, which is the
 // cycle the timing model calls `release_outstanding` on its own drop path.
 //
-// IT CARRIES NO FREEZE, and must not: this unit has no `wb_stall` input at all,
-// and the drop reads the registered completion directly rather than a shared
-// port, so it fires on stalled cycles as readily as on unstalled ones. Its
+// IT CARRIES NO FREEZE, and must not: this unit has no `wb_stall_q` input at
+// all, and the drop reads the registered completion directly rather than a
+// shared port, so it fires on frozen cycles as readily as on unfrozen ones. Its
 // consumer (the scoreboard) is outside the writeback-stall freeze for the same
 // reason every other completion family is (§8).
 //

@@ -184,8 +184,9 @@ module tensor_seq_mut #(
     // request on the START cursor rather than on its admit head.
     output logic                                    start_gap,
 
-    // Backward control in (COMBINATIONAL: producer = the global
-    // writeback-stall freeze, consumer = every register in this unit).
+    // Backward control in (REGISTERED backward: producer = the writeback
+    // arbiter's registered stall, asserted = "this cycle is frozen";
+    // consumer = every register in this unit).
     input  logic                                    stall
 );
 

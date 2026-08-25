@@ -143,8 +143,9 @@ module copy_mem_smem_cluster #(
     // Copy engine edges (`copy_engine`'s ports, unchanged)
     // =====================================================================
 
-    // Backward control in (COMBINATIONAL: the writeback-stall freeze). Reaches
-    // the ENGINE only — see FREEZE ASYMMETRY.
+    // Backward control in (REGISTERED backward: the writeback arbiter's
+    // registered stall, asserted = "this cycle is frozen"). Reaches the
+    // ENGINE only — see FREEZE ASYMMETRY.
     input  logic                             cp_stall,
 
     // Descriptor accept in (REGISTERED forward — `copy_dispatch` owns the

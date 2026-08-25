@@ -33,6 +33,13 @@ void LdStUnit::accept(const DispatchInput& input, uint64_t cycle) {
 }
 
 void LdStUnit::evaluate() {
+    // Sample the arbiter's REGISTERED writeback stall ONCE, at the top of the
+    // cycle (spec sec 4.7). Both the push gate below and commit() read this
+    // sample, so the two can never disagree and neither depends on the
+    // arbiter's sweep position.
+    frozen_this_cycle_.drive((wb_arbiter_ != nullptr) &&
+                             wb_arbiter_->current_writeback_stalled());
+
     // REGISTERED opcoll->unit edge via the pull model. Read opcoll's
     // committed output and self-select by target_unit.
     if (opcoll_ != nullptr) {
@@ -53,8 +60,7 @@ void LdStUnit::evaluate() {
     // is exactly the pipeline shape (the entry the drain cycle completes is
     // pushed on the following cycle).
     const AddrGenFIFOEntry push_now = push_slot_.next();
-    const bool wb_stall =
-        wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall();
+    const bool frozen = frozen_this_cycle_.value();
 
     // Cross-stage push target selection. The AGU is shared between global
     // LD/ST and shared-memory SHLD/SHST -- it does the same rs1+imm address
@@ -76,16 +82,16 @@ void LdStUnit::evaluate() {
         RegFifo<AddrGenFIFOEntry>* target_fifo =
             is_shared ? shared_mem_fifo_ : addr_gen_fifo_;
         // Stage the push on the selected TimingModel-owned RegFifo
-        // conditioned on !writeback_stall -- the literal simulator translation
-        // of the RTL wr_en && !stall AND-gate. On a stalled cycle stage_push
-        // is skipped, this stage's commit_all() also early-returns, and the
+        // conditioned on the freeze -- the literal simulator translation of the
+        // RTL `wr_en && !wb_stall_q` AND-gate. On a frozen cycle stage_push is
+        // skipped, this stage's commit_all() also early-returns, and the
         // producer's pipeline registers (busy_/walk_left_/pending_entry_/
         // push_slot_) hold; the next-cycle evaluate() re-stages the push
         // identically. The push itself is GUARANTEED-ACCEPT otherwise: the
         // admission gate below reserved this entry's slot before its walk
         // started and this stage is the FIFO's only producer, so the queue can
         // only have shrunk since.
-        if (!wb_stall) {
+        if (!frozen) {
             if (target_fifo != nullptr) {
                 target_fifo->stage_push(push_now);
             }
@@ -144,16 +150,17 @@ void LdStUnit::evaluate() {
 }
 
 void LdStUnit::commit() {
-    // Writeback-stall self-gate. LdStUnit is one of the issue/execute units
-    // that freeze on a writeback-stall cycle: no commit_all() flip, no
-    // fifo_total_pushes_ staged-increment, so the next tick's
-    // seed_next()+evaluate() re-stages the push identically. Coalescing
-    // (ungated) may still pop from the cross-stage FIFO this cycle via the
-    // TimingModel-owned commit pass, which simply shrinks it; the held push
-    // lands on the resumed cycle. Note that push_staged_this_cycle_ is also
-    // gated at evaluate() on the same !writeback_stall, so on a stall this
-    // wire is naturally de-asserted (the producer never staged the push).
-    if (wb_arbiter_ != nullptr && wb_arbiter_->next_writeback_stall()) {
+    // Freeze self-gate, reading the sample evaluate() took at the top of this
+    // same tick. LdStUnit is one of the issue/execute units that hold on a
+    // frozen cycle: no commit_all() flip, no fifo_total_pushes_
+    // staged-increment, so the next tick's seed_next()+evaluate() re-stages the
+    // push identically. Coalescing (ungated) may still pop from the cross-stage
+    // FIFO this cycle via the TimingModel-owned commit pass, which simply
+    // shrinks it; the held push lands on the resumed cycle. Note that
+    // push_staged_this_cycle_ is gated at evaluate() on the same sample, so on
+    // a frozen cycle this wire is naturally de-asserted (the producer never
+    // staged the push).
+    if (frozen_this_cycle_.value()) {
         return;
     }
 
@@ -202,6 +209,7 @@ void LdStUnit::reset() {
     busy_this_cycle_.reset();
     accepted_this_cycle_.reset();
     push_staged_this_cycle_.reset();
+    frozen_this_cycle_.reset();
 }
 
 bool LdStUnit::current_has_result() const {

@@ -208,8 +208,9 @@ module tensor_stage_mut #(
     // CURSOR note in the SMEM SIDE section below.
     input  logic                                    start_gap,
 
-    // Backward control in (COMBINATIONAL: producer = the global
-    // writeback-stall freeze, consumer = every register in this unit).
+    // Backward control in (REGISTERED backward: producer = the writeback
+    // arbiter's registered stall, asserted = "this cycle is frozen";
+    // consumer = every register in this unit).
     input  logic                                    stall
 );
 

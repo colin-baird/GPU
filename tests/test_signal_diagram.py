@@ -114,9 +114,9 @@ class SignalDiagramTests(unittest.TestCase):
             ("OperandCollector",   "ALUUnit",             "REGISTERED"),
             # Result path to the writeback arbiter.
             ("ALUUnit",            "WritebackArbiter",    "REGISTERED"),
-            # Writeback stall — COMBINATIONAL backward.
-            ("WritebackArbiter",   "ALUUnit",             "COMBINATIONAL"),
-            ("WritebackArbiter",   "WarpScheduler",       "COMBINATIONAL"),
+            # Writeback stall — REGISTERED backward (consumed one cycle late).
+            ("WritebackArbiter",   "ALUUnit",             "REGISTERED"),
+            ("WritebackArbiter",   "WarpScheduler",       "REGISTERED"),
             # Panic-controller side channel.
             ("ALUUnit",            "PanicController",     "REGISTERED"),
             ("PanicController",    "WarpScheduler",       "REGISTERED"),

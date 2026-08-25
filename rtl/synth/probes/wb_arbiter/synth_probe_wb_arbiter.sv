@@ -1,26 +1,31 @@
 // synth_probe_wb_arbiter — standalone fit probe (P33) for the writeback
-// arbiter (spec sec 4.7): the six-client single-winner priority lattice, the
-// one-hot AND-OR winner mux (~6 sources x 1,024 b into the GPRF write
-// drive — THE watch cone), the combinational writeback stall, and the
-// registered cmt_*/was_stalled_q rank.
+// arbiter (spec sec 4.7): the single-winner priority lattice over the
+// result-rank and skid-rank fixed faces, the one-hot AND-OR winner mux
+// (~9 sources x 1,024 b into the GPRF write drive — THE watch cone), the
+// REGISTERED writeback stall and its replica bank, and the registered
+// cmt_*/was_frozen_q rank.
 //
 // WHAT THIS PROBE EXISTS TO ANSWER. Three things.
 //
 //   1. THE RESOURCES, as design rules: **M10K == 0, MLAB == 0, DSP == 0** —
-//      the unit is pure logic plus a 42-bit registered rank. Any storage
-//      block appearing is behind-the-back inference.
+//      the unit is pure logic plus a 42-bit registered rank and the narrow
+//      stall/history flops. Any storage block appearing is behind-the-back
+//      inference.
 //
 //   2. THE ALM COST OF THE WINNER MUX, measured not bracketed (the standing
 //      select-network lesson: only a fit prices width). The expected shape
-//      is ~6 x 1,024 one-hot AND-OR into the write-port capture plus the
-//      narrow field muxes; the register count is dominated by the HARNESS
-//      (the ~6.3 K stimulus-chain flops that keep every client face an
+//      is ~9 x 1,024 one-hot AND-OR into the write-port capture — six
+//      sources plus the three skid-rank arms the registered stall brings —
+//      plus the narrow field muxes; the register count is dominated by the
+//      HARNESS (the stimulus-chain flops that keep every client face an
 //      independent registered source — see expected.json), and the DUT's
-//      own rank is 42 + 2 bits.
+//      own rank is 42 bits plus the stall replica bank and its history bit.
 //
 //   3. THE TIMING, as a gate — worst_setup_slack_ns >= 0 at 150 MHz
 //      (leaf-unit policy). Exposed cones: registered client valids -> the
-//      lattice -> the stall wire and grant wires into the fold capture, and
+//      lattice -> the grant wires into the fold capture and -> the stall
+//      equation into the replica bank (the stall cone now ENDS at that
+//      bank; what leaves the unit is a flop output, not a wire), and
 //      registered client data -> the winner mux -> the write-drive capture
 //      (the fold flops stand where the GPRF banks' write pins stand).
 //      Pre-sketched schedule-free remedies if red: banded select replication
@@ -31,7 +36,12 @@
 // slice of a shift register; the DATA faces slice one long chain at
 // disjoint offsets, so every bit is its own flop and no two faces share a
 // source (sharing would let the fitter collapse the AND-OR the probe exists
-// to price). Outputs fold through a two-stage XOR tree.
+// to price). The skid faces are driven exactly like the result faces, off
+// their own chain, so all nine winner-mux arms are real and independently
+// placeable. STALL_REPL stays at its default of 1 here: this is the leaf,
+// and the replica count is a composition choice measured where the
+// consumers are. Outputs fold through a two-stage XOR tree, the whole stall
+// vector included, so no replica can be pruned.
 module synth_probe_wb_arbiter (
     input  logic clk,
     input  logic rst_n,
@@ -44,6 +54,9 @@ module synth_probe_wb_arbiter (
     localparam int unsigned DEST_W    = dispatch_pkg::DEST_W;
     localparam int unsigned LANES     = dispatch_pkg::LANES;
     localparam int unsigned NFIX      = dispatch_pkg::NUM_FIXED;   // 3
+    // The leaf replica count (header): one flop, no bank. The composition's
+    // value is measured where its consumers are, at P44/P48.
+    localparam int unsigned STALL_REPL = 1;
 
     // ---- narrow stimulus: valids + field controls --------------------------
     localparam int unsigned F_WBR_WARP = 0;
@@ -55,7 +68,11 @@ module synth_probe_wb_arbiter (
     localparam int unsigned F_FX_WARP  = F_FX_V + NFIX;
     localparam int unsigned F_FX_DEST  = F_FX_WARP + NFIX * WARP_W;
     localparam int unsigned F_FX_MASK  = F_FX_DEST + NFIX * DEST_W;
-    localparam int unsigned F_DV_WARP  = F_FX_MASK + NFIX * LANES;
+    localparam int unsigned F_FXS_V    = F_FX_MASK + NFIX * LANES;
+    localparam int unsigned F_FXS_WARP = F_FXS_V + NFIX;
+    localparam int unsigned F_FXS_DEST = F_FXS_WARP + NFIX * WARP_W;
+    localparam int unsigned F_FXS_MASK = F_FXS_DEST + NFIX * DEST_W;
+    localparam int unsigned F_DV_WARP  = F_FXS_MASK + NFIX * LANES;
     localparam int unsigned F_DV_DEST  = F_DV_WARP + WARP_W;
     localparam int unsigned F_DV_MASK  = F_DV_DEST + DEST_W;
     localparam int unsigned CTRL_W     = F_DV_MASK + LANES;
@@ -82,19 +99,27 @@ module synth_probe_wb_arbiter (
         end
     end
 
-    // ---- wide stimulus: one chain, disjoint slices per data face -----------
-    localparam int unsigned D_WBR  = 0;
-    localparam int unsigned D_SWB  = D_WBR + OPERAND_W;
-    localparam int unsigned D_FX   = D_SWB + OPERAND_W;
-    localparam int unsigned D_DV   = D_FX + NFIX * OPERAND_W;
-    localparam int unsigned DATA_W = D_DV + OPERAND_W;             // 6144
+    // ---- wide stimulus: disjoint slices per data face ----------------------
+    // TWO chains, seeded from different control taps: the result-rank set
+    // (and the two LDST faces) on one, the skid ranks on the other. Every
+    // bit is still its own flop and no two faces share a source; the split
+    // keeps each shift register under the lint replication limit.
+    localparam int unsigned D_WBR   = 0;
+    localparam int unsigned D_SWB   = D_WBR + OPERAND_W;
+    localparam int unsigned D_FX    = D_SWB + OPERAND_W;
+    localparam int unsigned D_DV    = D_FX + NFIX * OPERAND_W;
+    localparam int unsigned DATA_W  = D_DV + OPERAND_W;            // 6144
+    localparam int unsigned SDATA_W = NFIX * OPERAND_W;            // 3072
 
-    logic [DATA_W-1:0] data_q;
+    logic [DATA_W-1:0]  data_q;
+    logic [SDATA_W-1:0] sdata_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            data_q <= '0;
+            data_q  <= '0;
+            sdata_q <= '0;
         end else begin
-            data_q <= {data_q[DATA_W-2:0], ctrl_q[13]};
+            data_q  <= {data_q[DATA_W-2:0], ctrl_q[13]};
+            sdata_q <= {sdata_q[SDATA_W-2:0], ctrl_q[19]};
         end
     end
 
@@ -108,14 +133,16 @@ module synth_probe_wb_arbiter (
     logic [WARP_W-1:0]    cmt_warp_q;
     logic [DEST_W-1:0]    cmt_dest_q;
     logic [LANES-1:0]     cmt_mask_q;
-    logic                 was_stalled_q;
-    logic                 wb_stall;
+    logic                  was_frozen_q;
+    logic [STALL_REPL-1:0] wb_stall_q;
     logic                 wbr_accept;
     logic                 swb_take;
     logic [NFIX-1:0]      fx_take;
     logic                 dv_take;
 
-    wb_arbiter u_arb (
+    wb_arbiter #(
+        .STALL_REPL (STALL_REPL)
+    ) u_arb (
         .clk           (clk),
         .rst_n         (rst_n),
         .wbr_valid_q   (wbr_v_q),
@@ -132,6 +159,11 @@ module synth_probe_wb_arbiter (
         .fx_dest_q     (ctrl_q[F_FX_DEST +: NFIX*DEST_W]),
         .fx_mask_q     (ctrl_q[F_FX_MASK +: NFIX*LANES]),
         .fx_data_q     (data_q[D_FX +: NFIX*OPERAND_W]),
+        .fxs_valid_q   (ctrl_q[F_FXS_V +: NFIX]),
+        .fxs_warp_q    (ctrl_q[F_FXS_WARP +: NFIX*WARP_W]),
+        .fxs_dest_q    (ctrl_q[F_FXS_DEST +: NFIX*DEST_W]),
+        .fxs_mask_q    (ctrl_q[F_FXS_MASK +: NFIX*LANES]),
+        .fxs_data_q    (sdata_q),
         .dv_valid_q    (dv_v_q),
         .dv_due_q      (dv_due_q),
         .dv_warp_q     (ctrl_q[F_DV_WARP +: WARP_W]),
@@ -147,8 +179,8 @@ module synth_probe_wb_arbiter (
         .cmt_warp_q    (cmt_warp_q),
         .cmt_dest_q    (cmt_dest_q),
         .cmt_mask_q    (cmt_mask_q),
-        .was_stalled_q (was_stalled_q),
-        .wb_stall      (wb_stall),
+        .was_frozen_q  (was_frozen_q),
+        .wb_stall_q    (wb_stall_q),
         .wbr_accept    (wbr_accept),
         .swb_take      (swb_take),
         .fx_take       (fx_take),
@@ -164,7 +196,7 @@ module synth_probe_wb_arbiter (
     // pays. The fold below reduces the RANK a cycle later.
     localparam int unsigned CAP_W = 1 + WARP_W + DEST_W + LANES + OPERAND_W
                                     + 1 + WARP_W + DEST_W + LANES
-                                    + 1 + 1 + 1 + 1 + NFIX + 1;
+                                    + 1 + STALL_REPL + 1 + 1 + NFIX + 1;
     logic [CAP_W-1:0] out_cap_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -172,7 +204,7 @@ module synth_probe_wb_arbiter (
         end else begin
             out_cap_q <= {gw_en, gw_warp, gw_reg, gw_mask, gw_data,
                           cmt_valid_q, cmt_warp_q, cmt_dest_q, cmt_mask_q,
-                          was_stalled_q, wb_stall,
+                          was_frozen_q, wb_stall_q,
                           wbr_accept, swb_take, fx_take, dv_take};
         end
     end

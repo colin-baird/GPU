@@ -13,9 +13,10 @@
 //      rule-2 concern) — read the RAM/DSP summary.
 //
 //   2. THE RESOURCES, as design rules: M10K == 0, MLAB == 0 — the unit is
-//      the two 1,024-bit capture vectors, the 1,065-bit result rank, the
-//      cursor/shadow state and the lane extension/select fabric. Any
-//      storage block appearing is behind-the-back inference.
+//      the two 1,024-bit capture vectors, the 1,065-bit result rank and
+//      its equally wide skid rank, the cursor/shadow state and the lane
+//      extension/select fabric. Any storage block appearing is
+//      behind-the-back inference.
 //
 //   3. THE TIMING, as a gate — worst_setup_slack_ns >= 0 at 150 MHz
 //      (leaf-unit policy, standard effort). Round 1's single violator
@@ -25,12 +26,16 @@
 //      routing and the drain AND-OR off the 2,048-bit capture rank into
 //      the operand registers.
 //
+// The freeze is REGISTERED backward: wb_stall_q arrives from the arbiter's
+// flop bank, so it is a plain registered input here and the stimulus flop
+// driving it stands where a replica stands.
+//
 // HARNESS SHAPE — the standing probe rules (the P35 idiom): shift-chain
 // stimulus, a dont_merge input re-rank (parallel, freely placeable
 // launches — the real face is opcol's rank and the GPRF's M10K read
 // registers), a direct output capture rank (zero logic off the pins — the
-// fx capture stands where the arbiter's winner mux loads it), and a
-// two-level fold.
+// fx and fxs captures stand where the arbiter's winner mux loads them),
+// and a two-level fold.
 module synth_probe_multiply_unit (
     input  logic clk,
     input  logic rst_n,
@@ -100,6 +105,11 @@ module synth_probe_multiply_unit (
     logic [DEST_W-1:0]    fx_dest_q;
     logic [LANES-1:0]     fx_mask_q;
     logic [OPERAND_W-1:0] fx_data_q;
+    logic                 fxs_valid_q;
+    logic [WARP_W-1:0]    fxs_warp_q;
+    logic [DEST_W-1:0]    fxs_dest_q;
+    logic [LANES-1:0]     fxs_mask_q;
+    logic [OPERAND_W-1:0] fxs_data_q;
 
     multiply_unit u_mul (
         .clk         (clk),
@@ -113,18 +123,26 @@ module synth_probe_multiply_unit (
         .fx_dest_q   (fx_dest_q),
         .fx_mask_q   (fx_mask_q),
         .fx_data_q   (fx_data_q),
-        .wb_stall    (stall_q)
+        .fxs_valid_q (fxs_valid_q),
+        .fxs_warp_q  (fxs_warp_q),
+        .fxs_dest_q  (fxs_dest_q),
+        .fxs_mask_q  (fxs_mask_q),
+        .fxs_data_q  (fxs_data_q),
+        .wb_stall_q  (stall_q)
     );
 
     // ---- output capture rank + fold ----------------------------------------
-    localparam int unsigned CAP_W = 1 + WARP_W + DEST_W + LANES + OPERAND_W;
+    localparam int unsigned CAP_W = 2 * (1 + WARP_W + DEST_W + LANES
+                                         + OPERAND_W);
     logic [CAP_W-1:0] out_cap_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             out_cap_q <= '0;
         end else begin
             out_cap_q <= {fx_valid_q, fx_warp_q, fx_dest_q, fx_mask_q,
-                          fx_data_q};
+                          fx_data_q,
+                          fxs_valid_q, fxs_warp_q, fxs_dest_q, fxs_mask_q,
+                          fxs_data_q};
         end
     end
 

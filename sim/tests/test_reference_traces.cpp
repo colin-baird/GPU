@@ -567,6 +567,14 @@ TEST_CASE("RefTrace D1: load-use; dependent stalls until gather writeback", "[re
     CHECK(r.stats.load_hits == 0);
     CHECK(r.stats.unique_lines_histogram[0] >= 1);  // fully-coalesced load
     CHECK(r.stats.external_memory_reads >= 1);
+    // D1's hand-derived cycle numbers assume a collision-free run: the lone
+    // warp's dependent ADD cannot be due on the cycle its own load retires,
+    // so the arbiter never preempts and the domain never freezes. Any change
+    // that introduced a collision here would shift every cycle in the trace
+    // by one frozen cycle (§4.7's registered stall) while every check above
+    // still passed, so the absence is asserted rather than assumed.
+    CHECK(r.stats.fixed_writeback_preempted_cycles == 0);
+    CHECK(r.stats.writeback_frozen_cycles == 0);
 }
 
 TEST_CASE("RefTrace C-same-line: the 2nd same-line load chains; one external read",
@@ -1178,6 +1186,16 @@ TEST_CASE("RefTrace F4: two-warp interleave -- W1 absorbs W0's divergence "
     // Warp 1's chain ran every pool register to its final value.
     for (uint32_t i = kChainLen - kPoolSize; i < kChainLen; ++i)
         CHECK(both.reg(1, 0, kPoolBase + (i % kPoolSize)) == i);
+
+    // The interleave claim is a pure scheduling one: neither warp issues a
+    // memory op, so no LDST source ever contends for the writeback port and
+    // no cycle of any of the three runs is frozen. A freeze would add cycles
+    // to `both` alone and weaken the inequality above for a reason that has
+    // nothing to do with round-robin interleaving.
+    CHECK(w0.stats.fixed_writeback_preempted_cycles == 0);
+    CHECK(w1.stats.fixed_writeback_preempted_cycles == 0);
+    CHECK(both.stats.fixed_writeback_preempted_cycles == 0);
+    CHECK(both.stats.writeback_frozen_cycles == 0);
 }
 
 // ---------------------------------------------------------------------------
