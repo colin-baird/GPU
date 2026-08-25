@@ -29,9 +29,12 @@
 > signature of the shortest issue-bound kernel; on the RTL itself the same kernel is −0.6 % and
 > `rmsnorm_cc` −1.3 %, and the new sim's 16,067 cycles sit within 3 % of the RTL's 16,575 where
 > the old sim's 14,702 under-predicted the RTL's 16,668 by 13 % — the sim moved toward the
-> hardware, not away from it). **Owed:** P48 round 4 on the registered shape (the post-change measurement —
-> route without a global; the expected worst family is the −12.5 ns reconv-launched frontend tail that
-> round 3 already isolated), and the re-fits every fit on the old shape now owes (P33/P34/P44,
+> hardware, not away from it). **P48 round 4 (2026-08-25, two parallel jobs): the registered netlist does NOT route on
+> fabric alone** — placement lands (72,783 ALM / 105,747 regs, storage exact) but the router quits
+> on the round-1 hot-spot; the per-consumer bank left the tensor cluster's single `stall` replica
+> at 17,729 endpoints (84 % of the old cone), and a GLOBAL_SIGNAL on the equation net is ignored
+> (only a replica flop is a stable target). Next: a flop-sourced global on that replica (QSF), or
+> replication pushed inside the tensor cluster. **Owed:** the routed round-4 measurement, and the re-fits every fit on the old shape now owes (P33/P34/P44,
 > P35/P36/P39/P40, P30, the tensor cluster's 133 MHz gate — all `SYNTH-PENDING`); the reopened
 > ALU/MUL/SFU/divide/spine windows and their ladder rebuilds; and the ledgered sim-vs-RTL divergence
 > that the sim's `LdStUnit` still freezes its address walk while the RTL's never does (spec §4.7 now
