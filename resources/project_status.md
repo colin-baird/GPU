@@ -39,9 +39,15 @@
 > either way) still fails to route — with the stall gone from the fabric fan-out table: the binding
 > region is the GPRF write-port neighbourhood, where the three skid arms (+3 × 1,024 wires into a
 > 9-arm winner mux, 4,096 skid flops clumped beside the banks) tipped the router that routed round 3
-> at 70 % peak. Round 6 (select at the source) still failed: synthesis folded the select into the arbiter's arms;
-> round 7 pins each unit's selected face as a kept node so one bundle per client leaves the unit.
-> **Owed:** the routed measurement, and the re-fits every fit on the old shape now owes (P33/P34/P44,
+> at 70 % peak. Round 6 (select at the source) still failed — synthesis had folded the select into the arbiter's
+> arms; **round 7 (2026-08-26), with each unit's selected face a kept node, FITS AND ROUTES in
+> both distribution variants**: flop-then-global 74,200 ALM / −13.857 with the stall flop still the
+> head of the frontend family (the global insertion sits in front of the ~12 ns reconv→fetch tail);
+> **global-then-flops 73,545 ALM / −13.026 with the stall out of the worst family entirely** — the
+> worst path is reconv's own `s2_warp_q` → `im_raddr`, i.e. the stall-free frontend tail round 3
+> isolated, and the only bank-related pair in the worst 5,000 is the equation-into-bank loop at
+> −12.447 (to be decomposed by the stall-path report the flow now writes). Storage exact in both.
+> **Owed:** the frontend campaign (now the whole worst family), and the re-fits every fit on the old shape now owes (P33/P34/P44,
 > P35/P36/P39/P40, P30, the tensor cluster's 133 MHz gate — all `SYNTH-PENDING`); the reopened
 > ALU/MUL/SFU/divide/spine windows and their ladder rebuilds; and the ledgered sim-vs-RTL divergence
 > that the sim's `LdStUnit` still freezes its address walk while the RTL's never does (spec §4.7 now

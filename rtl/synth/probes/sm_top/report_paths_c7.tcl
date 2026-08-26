@@ -34,6 +34,17 @@ foreach {temp tag} {0 0c 85 85c} {
         -file "${rev}.paths_full_${tag}.rpt"
     report_timing -setup -npaths 5000 -pairs_only -detail summary \
         -file "${rev}.paths_pairs_${tag}.rpt"
+    # The registered writeback stall's own paths, which the worst-N reports
+    # need not contain: the equation cone INTO the replica bank (the launch
+    # is a client face or a replica, the latch a bank flop) and the fan-out
+    # OUT of the bank to every frozen consumer. Written as full paths so a
+    # global-network insertion, a kept select level or a long fabric route
+    # can be read off the segment list without the fit database.
+    set stall_bank [get_keepers {*wb_arbiter:u_wb_arbiter|wb_stall_bank_q*}]
+    report_timing -setup -npaths 20 -detail full_path -to $stall_bank \
+        -file "${rev}.paths_stall_in_${tag}.rpt"
+    report_timing -setup -npaths 40 -detail full_path -from $stall_bank \
+        -file "${rev}.paths_stall_out_${tag}.rpt"
 }
 delete_timing_netlist
 project_close
