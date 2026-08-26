@@ -23,7 +23,12 @@ RTL_DIR=$(cd "$(dirname "$0")/../.." && pwd)
 # candidate shape fit beside the standing tree's baseline, so the two run in
 # distinct job dirs and harvest into distinct results/ dirs):
 #   P43_JOB=rtl-warp-scheduler-r10 ./submit_warp_scheduler.sh
+# SETUP_TCL picks a variant project setup from warp_scheduler/ (the raised-
+# effort and clustering datapoints); it is staged into the job dir under the
+# flow's fixed name `setup.tcl` whatever its local name is:
+#   P43_JOB=rtl-warp-scheduler-r18e SETUP_TCL=setup_effort.tcl ./submit_warp_scheduler.sh
 JOB=${P43_JOB:-rtl-warp-scheduler}
+SETUP_TCL=${SETUP_TCL:-setup.tcl}
 REV=warp_scheduler
 TIMEOUT=${1:-7200}
 
@@ -39,8 +44,8 @@ rsync -a "${RTL_DIR}/core/dispatch_pkg.sv" \
          "${RTL_DIR}/core/warp_scheduler.sv" \
          "${RTL_DIR}/core/scoreboard.sv" \
          "${RTL_DIR}/synth/probes/warp_scheduler/synth_probe_warp_scheduler.sv" \
-         "${RTL_DIR}/synth/probes/warp_scheduler/setup.tcl" \
          "${RTL_DIR}/synth/probes/common/clocks.sdc" \
          "${RTL_DIR}/synth/probes/common/report_paths.tcl" \
          quartus-vm:builds/${JOB}/
+rsync -a "${RTL_DIR}/synth/probes/warp_scheduler/${SETUP_TCL}" quartus-vm:builds/${JOB}/setup.tcl
 probe_launch "${JOB}" "${REV}" "${TIMEOUT}"

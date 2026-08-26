@@ -1204,7 +1204,7 @@ divide, SFU; the ALU's window reopened for the §6.4 CSR read path and re-closed
 2026-08-17 refit at +0.083, the critical path unmoved). The **warp scheduler + scoreboard**
 are built but NOT settled: the RTL exists
 and passes every mechanical gate, its resources are fit-exact, and its timing campaign is
-still open — at −2.609 ns (m40c) / −2.552 (100 °C) after rounds 10–17 (2026-08-26; round 16's −2.189 / −2.043 is the campaign best; next paragraphs) — against the 150 MHz gate. **The front end is built but
+still open — at −2.609 ns (m40c) / −2.552 (100 °C) after rounds 10–17 (2026-08-26; round 16's −2.189 / −2.043 is the best standard fit, raised effort on round 17 reaches −1.838 / −1.767; next paragraphs) — against the 150 MHz gate. **The front end is built but
 NOT settled, and BOTH HALVES ARE NOW PARKED RED BY USER DECISION WITH THEIR EXPLORATION WINDOWS
 OPEN — one deliberate posture, not two unrelated failures.** P45 is resources-exact and parked
 at −0.616 after a three-round schedule-free campaign, its residual reading as a structural floor
@@ -1426,6 +1426,23 @@ conjunction → encode → one AND → capture, with nothing schedule-free left 
 measurement is the raised-effort / clustering datapoint — its first question is this hop, and a
 LogicLock region holding the encoder and the eight warp cones is the direct form — then the P44
 refit. Reports: `rtl-warp-scheduler-r17`.
+
+**Round 18 (2026-08-26): the placement datapoint — the round-17 netlist at raised fitter effort
+lands at −1.838 (m40c) / −1.767 (100 °C), +0.77/+0.79 over its standard fit, and the verdict is
+that the rest is structure.** No RTL change: maximum placement and router effort plus
+combinational physical synthesis with register duplication, retiming off (`setup_effort.tcl`,
+selected by the submit script's new `SETUP_TCL` override); not the gate's basis. The clustering
+half could not run — **Quartus Prime Lite's license strips LogicLock regions (Critical Warning
+140003)**, so placement effort is the only placement lever this worker offers. Even at that
+effort the worst path is the select recurrence ending in the one-hot's capture, 8.1 ns over **five
+logic levels with 70 % of it interconnect**, the binding hop being the one-hot's 1.65 ns crossing
+from the encoder to its registers — the same crossing every round since 15 has measured on one
+side of the register or the other. **The loop is at its logic floor and its remaining 1.8–2.6 ns
+is wire that scales with the fan of an 8-way decision; closure at 150 MHz on this width is a
+structure decision** — a fourth rank (moves the §4.7 anchors and the sim's one-cycle decision), a
+narrower `NUM_WARPS`, or the informational posture the front end already carries — not another
+schedule-free round. The P44 refit, owed on every shape since round 10, is the composed number
+that decision should be made on. Reports: `rtl-warp-scheduler-r18e`.
 
 **The front end's decode half: BUILT, TIMING PARKED RED, WINDOW OPEN (2026-08-18).**
 `rtl/core/decode_unit.sv`, `rtl/core/instr_buffer.sv` and `rtl/core/decode_cluster.sv` implement
