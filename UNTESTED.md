@@ -635,3 +635,28 @@ Changes that passed regression but have not yet received targeted test coverage.
 - **What changed:** `opcol.sv` gained the §6.5 dispatch-point ECALL deactivation pulse (`deact_valid_q` + the `dp_bundle_q.warp` alias), exported through `opcol_wb_cluster` and folded into the P32/P34 probe tops.
 - **CLEARED (2026-08-16):** the P44 round-1 harvest composed the same units with the face live and passed every hard gate (64 M10K exact / 0 MLAB / 0 DSP, fitter Successful) — the covering tier-2 result this entry named. The P32/P34 standalone numbers remain historical records of the pre-face netlists.
 - **Test priority:** —
+
+### RTL DRAM-mode Avalon slave: no targeted coverage
+
+- **Date:** 2026-08-25
+- **Commit:** (this change)
+- **What changed:** `rtl/tb/mem_common/avalon_slave.h` gained a third mode (DRAM) that puts a
+  `dramsim3::MemorySystem` behind the Avalon port, plus `rtl_tb::RuntimeMode` and the
+  `AvalonSlave` copy/move deletions that make in-place construction the only form;
+  `SmTopHarness` gained the matching constructor; `tests/common/rtl_launch_runner.h` and
+  `runner/src/backends/rtl_backend.cpp` select it from `SimConfig::memory_backend`.
+- **Why it is untested:** the mode is a performance instrument, not a correctness one — FIXED
+  remains the mode every gate runs in — and it has no reference to check against: DRAMSim3 is the
+  authority on its own timing. Its *protocol* behavior is checked only incidentally, by the three
+  flagship benches' bit-exact goldens passing under `--rtl --memory-backend=dramsim3`.
+- **What that leaves uncovered:** the reorder buffer (completions released strictly in acceptance
+  order, which `mem_bus_wrapper`'s tagless beat-counting requires); the read-merge waiter list on
+  duplicate in-flight beat addresses, and specifically the issue-time merge decision that keeps a
+  chunk whose twin already completed from waiting on a callback that has been and gone; the
+  acceptance-time payload snapshot under a store to the same line mid-flight; the write-burst beat
+  indexing (`wr_burst_beat_`) staying in step with the harness's own `write_beat_`; and
+  `avl_waitrequest` raised from `WillAcceptTransaction` — the first time the composed SM sees bus
+  backpressure at all, since FIXED never asserts it and STORM has only ever driven the
+  `mem_bus_wrapper` / `lsu_mem_if` testbenches.
+- **Test priority:** medium — a directed `tb/mem_common` arm per bullet above; the reorder and the
+  merge are the two that would silently corrupt rather than hang.

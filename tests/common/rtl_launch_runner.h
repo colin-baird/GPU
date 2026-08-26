@@ -198,8 +198,34 @@ inline LaunchResult run_launch_rtl(FunctionalModel& model, SimConfig& config,
     // The chain's persistent external memory, shared with the host code that
     // runs between launches.
     FlatMemoryStore store(model.memory());
+    // The external-memory model, read from the same SimConfig fields the timing
+    // model reads, so `--memory-backend=dramsim3` means one device on both
+    // machines. FIXED is the default and stays the mode every correctness gate
+    // runs in; DRAM mode is a performance instrument (see `avalon_slave.h`).
+#if defined(GPU_SIM_USE_DRAMSIM3)
+    rtl_tb::RuntimeMode memory_model;
+    memory_model.fixed.delay =
+        static_cast<int>(config.external_memory_latency_cycles);
+    if (config.memory_backend == "dramsim3") {
+        if (config.dramsim3_config_path.empty()) {
+            throw std::runtime_error(
+                "--memory-backend=dramsim3 requires a non-empty "
+                "dramsim3_config_path");
+        }
+        memory_model.dram.config_path = config.dramsim3_config_path;
+        memory_model.dram.output_dir = config.dramsim3_output_dir;
+        memory_model.dram.dram_clock_mhz = config.dram_clock_mhz;
+        memory_model.dram.fabric_clock_mhz = config.fpga_clock_mhz;
+    }
+    SmTopHarness machine(memory_model, &store);
+#else
+    if (config.memory_backend == "dramsim3") {
+        throw std::runtime_error(
+            "--memory-backend=dramsim3 with --rtl: built without DRAMSim3");
+    }
     SmTopHarness machine(
         static_cast<int>(config.external_memory_latency_cycles), &store);
+#endif
 
     // §6.2 steps 1-3. load_program() routes segments below the instruction
     // image into §4.1's write port and everything above it into the shared

@@ -165,8 +165,32 @@ int RtlBackend::run(const ProgramImage& image, SimConfig& config,
     // The harness's Avalon slave runs in FIXED mode at the simulator's own
     // external-memory latency, so the two memories cost the same nominally.
     // See sm_top_harness.h on why that still does not make cycle counts
-    // comparable.
+    // comparable. `--memory-backend=dramsim3` puts DRAMSim3 behind the Avalon
+    // port instead, the same device the timing model's backend models.
+#if defined(GPU_SIM_USE_DRAMSIM3)
+    rtl_tb::RuntimeMode memory_model;
+    memory_model.fixed.delay =
+        static_cast<int>(config.external_memory_latency_cycles);
+    if (config.memory_backend == "dramsim3") {
+        if (config.dramsim3_config_path.empty()) {
+            std::cerr << "--memory-backend=dramsim3 requires a non-empty "
+                         "dramsim3_config_path\n";
+            return runner_exit::LOAD_CONFIG;
+        }
+        memory_model.dram.config_path = config.dramsim3_config_path;
+        memory_model.dram.output_dir = config.dramsim3_output_dir;
+        memory_model.dram.dram_clock_mhz = config.dram_clock_mhz;
+        memory_model.dram.fabric_clock_mhz = config.fpga_clock_mhz;
+    }
+    SmTopHarness machine(memory_model);
+#else
+    if (config.memory_backend == "dramsim3") {
+        std::cerr << "--memory-backend=dramsim3 with the rtl backend: built "
+                     "without DRAMSim3\n";
+        return runner_exit::LOAD_CONFIG;
+    }
     SmTopHarness machine(static_cast<int>(config.external_memory_latency_cycles));
+#endif
 
     // §6.2 steps 1-3, in order: image, SFU image, host data, arguments.
     try {

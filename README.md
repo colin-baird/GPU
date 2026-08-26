@@ -210,6 +210,21 @@ host-side gather and bit-exact stage golden checks RTL execution. Requires the
 Verilator build. Set `GPU_SIM_LAUNCH_DUMP=1` to get a per-launch cycle line from
 either mode for sim-vs-RTL comparison.
 
+`--rtl` composes with `--memory-backend=<fixed|dramsim3>`. The default puts a
+fixed-latency memory behind the SM's Avalon port; `dramsim3` puts the DE-10
+Nano DDR3 model there instead, so the RTL's own numbers carry bank conflicts,
+row locality and refresh:
+
+```bash
+build/tests/gpt2_prefill_cc/gpt2_prefill_cc_bench --rtl \
+    --memory-backend=dramsim3 \
+    --dramsim3-config-path=sim/configs/dram/DDR3_4Gb_x16_800.ini
+```
+
+DRAM mode is a **performance** instrument only. The fixed-latency mode remains
+the one every correctness gate runs in, because the lockstep and replay
+harnesses calibrate against a memory with a single latency constant.
+
 ### Exit codes
 
 `gpu_sim` returns a distinct exit code per outcome so scripts can tell a panic

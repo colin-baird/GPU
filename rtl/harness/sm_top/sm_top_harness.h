@@ -175,6 +175,23 @@ public:
     // fresh `TimingModel` per launch.
     explicit SmTopHarness(int fixed_mem_latency_cycles = kDefaultMemLatencyCycles,
                           BackingStore* external_store = nullptr);
+
+#if defined(GPU_SIM_USE_DRAMSIM3)
+    // External memory chosen at RUN TIME — FIXED at a latency constant, or
+    // DRAMSim3 deciding every beat (`rtl_tb::RuntimeMode`, whose empty
+    // `dram.config_path` means FIXED and is identical to the constructor
+    // above). A DRAM-mode instance is a PERFORMANCE instrument: it answers what
+    // this RTL does against real DDR3 timing, and it cannot back a lockstep or
+    // a replay, which need memory with one latency constant. See the
+    // `avalon_slave.h` header.
+    //
+    // DRAM STATE IS PER INSTANCE, and one instance is one launch. Open rows,
+    // bank state and the refresh phase all start cold at every launch in a
+    // chain, so a chain's later launches do not inherit the row locality the
+    // earlier ones built up.
+    explicit SmTopHarness(const rtl_tb::RuntimeMode& memory_model,
+                          BackingStore* external_store = nullptr);
+#endif
     ~SmTopHarness();
 
     SmTopHarness(const SmTopHarness&) = delete;
@@ -267,6 +284,9 @@ private:
     void observe_pre_edge();
     void apply_accepted_beats();
     void fail(const std::string& why);
+
+    // Everything both constructors do once `bfm_` and `store_` are bound.
+    void finish_construction();
 
     Vsm_top dut_;
     rtl_tb::AvalonSlave<Vsm_top> bfm_;

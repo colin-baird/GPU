@@ -96,6 +96,19 @@ SmTopHarness::SmTopHarness(int fixed_mem_latency_cycles,
                            BackingStore* external_store)
     : bfm_(dut_, rtl_tb::FixedLatencyMode{fixed_mem_latency_cycles}),
       store_(external_store != nullptr ? external_store : &own_store_) {
+    finish_construction();
+}
+
+#if defined(GPU_SIM_USE_DRAMSIM3)
+SmTopHarness::SmTopHarness(const rtl_tb::RuntimeMode& memory_model,
+                           BackingStore* external_store)
+    : bfm_(dut_, memory_model),
+      store_(external_store != nullptr ? external_store : &own_store_) {
+    finish_construction();
+}
+#endif
+
+void SmTopHarness::finish_construction() {
     const uint32_t* banks[kLanes] = {
         GPRF_LANE_BANK(0),  GPRF_LANE_BANK(1),  GPRF_LANE_BANK(2),
         GPRF_LANE_BANK(3),  GPRF_LANE_BANK(4),  GPRF_LANE_BANK(5),
