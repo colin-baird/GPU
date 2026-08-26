@@ -1204,7 +1204,7 @@ divide, SFU; the ALU's window reopened for the §6.4 CSR read path and re-closed
 2026-08-17 refit at +0.083, the critical path unmoved). The **warp scheduler + scoreboard**
 are built but NOT settled: the RTL exists
 and passes every mechanical gate, its resources are fit-exact, and its timing campaign is
-still open — at −2.562 ns after rounds 10 and 11 (2026-08-26; next paragraph) — against the 150 MHz gate. **The front end is built but
+still open — at −2.862 ns after rounds 10–13 (2026-08-26; round 11's −2.562 is the campaign best, the later rounds sit inside the unit's placement spread; next paragraphs) — against the 150 MHz gate. **The front end is built but
 NOT settled, and BOTH HALVES ARE NOW PARKED RED BY USER DECISION WITH THEIR EXPLORATION WINDOWS
 OPEN — one deliberate posture, not two unrelated failures.** P45 is resources-exact and parked
 at −0.616 after a three-round schedule-free campaign, its residual reading as a structural floor
@@ -1334,6 +1334,30 @@ the §4.9 release form (its cheaper cycle-exact idiom is proven in-tree), the oc
 conservative occupancy staleness, a user call — or a schedule-free restructure that compares the
 registered count against a precomputed threshold instead of adding then comparing), the
 derived-record head, and clustering / raised effort. Reports: `rtl-warp-scheduler-r11`.
+
+**Rounds 12 and 13 (2026-08-26, branch `sched-round13`): the side families and the trunk head,
+both cycle-identical — and the unit reaches its placement plateau at ≈ −2.7 to −3.0.** Round 12
+moved the §4.9 release select across its register (`eq_noarr_q`/`eq_arr_q`/`rel_arr_q`, a 2:1 of
+flops at the consumer) and rewrote the four occupancy gates' three thresholds as single
+constant-offset adds whose sign bit is the verdict: **−2.984 / −2.878**, a worse headline than
+round 11 by 0.42/0.49 ns with both target families retired (`ev_occ_q` absent from both corners,
+`rel_eq_q` gone). Round 13 put the countdown correction on a registered class-conflict pair plane
+(`pc_q[gw][entry][w']`, so `c_cd` is one AND-OR of the winner one-hot against flops) and reduced
+the SHLD slot's record-B claim at capture: **−2.862 / −2.738**, +0.12/+0.14 over round 12,
+−0.30/−0.35 against round 11; 3,750 ALM / 7,664 regs, 0/0/0 exact; both rounds proven
+cycle-identical (TBs unchanged in both X modes, 613/613 gates). **What the census says:** every
+lever did what it was built to do — the occupancy family, the release select, and the `c_cd` head
+are all off the top path — and each time the next ~9 ns path surfaced within 0.3 ns, now
+`lvr_res_cls_q → blk_shld_b → bm_shld_any → conjunction → encode → sel_oh → win_arr → rel_arr_q`
+(100/100 endpoints), whose two ends are placement: 1.17 ns of wire on a fanout-2 net at the head
+and a two-level `win_arr` plus 0.5 ns of routing at the tail. **Rounds 11–13 are three different
+worst paths of ~9 ns each, all inside the unit's ±0.4 ns placement spread — the logic-depth levers
+are exhausted at this shape and the fitter's placement now decides the headline.** Pre-named,
+in order: the per-warp arrival capture (`arr_oh_q[w]`, one LUT after `sel_oh`, OR at the consumer
+— the refinement of round 12's release half that its own arbitration rule calls for, since
+round 13 came in below round 11), then the raised-effort / clustering datapoint that this
+plateau is the pre-registered condition for, then a P44 refit. Reports:
+`rtl-warp-scheduler-r12`, `rtl-warp-scheduler-r13`.
 
 **The front end's decode half: BUILT, TIMING PARKED RED, WINDOW OPEN (2026-08-18).**
 `rtl/core/decode_unit.sv`, `rtl/core/instr_buffer.sv` and `rtl/core/decode_cluster.sv` implement
