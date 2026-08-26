@@ -1204,7 +1204,7 @@ divide, SFU; the ALU's window reopened for the §6.4 CSR read path and re-closed
 2026-08-17 refit at +0.083, the critical path unmoved). The **warp scheduler + scoreboard**
 are built but NOT settled: the RTL exists
 and passes every mechanical gate, its resources are fit-exact, and its timing campaign is
-still open — at −2.223 ns (m40c) / −2.218 (100 °C) after rounds 10–15 (2026-08-26; next paragraphs) — against the 150 MHz gate. **The front end is built but
+still open — at −2.189 ns (m40c) / −2.043 (100 °C) after rounds 10–16 (2026-08-26; next paragraphs) — against the 150 MHz gate. **The front end is built but
 NOT settled, and BOTH HALVES ARE NOW PARKED RED BY USER DECISION WITH THEIR EXPLORATION WINDOWS
 OPEN — one deliberate posture, not two unrelated failures.** P45 is resources-exact and parked
 at −0.616 after a three-round schedule-free campaign, its residual reading as a structural floor
@@ -1393,6 +1393,22 @@ Named next: the shared-path correction as a per-candidate plane (the `pc_q`/`ps_
 more schedule-free round), a `dont_merge` replica bank on the winner one-hot itself, and the
 raised-effort / clustering datapoint that every round since 11 has pointed at; then the P44 refit.
 Reports: `rtl-warp-scheduler-r15`.
+
+**Round 16 (2026-08-26): the shared-path correction as a plane and the one-hot replica bank —
+−2.189 (m40c) / −2.043 (100 °C), the campaign best at both corners; no collected-record consumer
+is left on the select recurrence.** The third pair plane, `pm_q` ("this entry is a reservable
+SHLD or a §5.7-gated tensor op AND the winner issued a shared op"), replaces `smem_path_ok` /
+`tsmem_ok`, so the derived `rec_*` feed only the ACT rank and the ELIG-rank bypasses; and
+`wr_sel_oh_x_q`, a `dont_merge` copy of the one-hot per warp, gives each warp's three AND-ORs a
+local launch (first hop 1.17 → 0.86 ns, fanout 231 → 6). +0.03 / +0.18 over round 15; 4,113 ALM /
+8,030 regs; cycle-identical (TBs unchanged in both X modes, 613/613 gates). **What the census
+says:** the loop's head is at its pre-registered floor (two AND-OR levels from a local flop), and
+what surfaced is a broadcast in its **tail** — `elig → issue_any → do_decide` (fanout 122, 1.11 ns
+of wire) `→ hd_pop` — which the pop does not need: `sel_oh` is all-zero when nothing is eligible,
+so `hd_pop = sel_oh & {run && !flush}` and the one-hot registers can take `sel_oh` on every run
+cycle (every consumer is qualified by `wr_valid_q`/`act`). That is the last schedule-free lever on
+the loop; after it, the raised-effort / clustering datapoint and the P44 refit. Reports:
+`rtl-warp-scheduler-r16`.
 
 **The front end's decode half: BUILT, TIMING PARKED RED, WINDOW OPEN (2026-08-18).**
 `rtl/core/decode_unit.sv`, `rtl/core/instr_buffer.sv` and `rtl/core/decode_cluster.sv` implement
