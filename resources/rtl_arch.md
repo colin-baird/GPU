@@ -3919,8 +3919,15 @@ gate) and each correction is ONE AND-OR of `wr_sel_oh_q` against flops local to 
 `c_cd = act && |(wr_sel_oh_q & pc_q[gw][k])`, `c_shld_b` likewise. Identity holds term for term
 (`v_unit` is `ev_unit_q[gw][k]` is last cycle's `ev_unit_d[gw][k]`; `rec_arm` under
 `wr_sel_oh_q[w']` is last cycle's `lv_arm[w']`), and no broadcast node stands between the AND-OR
-and the gate that consumes it. The warp-independent corrections (`smem_path_ok`, `tsmem_ok`) still
-read the derived `rec_inc[PC_SMEM]`, one AND-OR of the same depth. The §4.9 release keeps its two
+and the gate that consumes it. The shared-path correction — "B issued a shared op", which forces
+the SHLD path predicate and the §5.7 RAW verdict false — is the third such plane, `pm_q`, one plane
+serving both consumers because each ANDs its own class bit (`v_reservable = v_sld && smem_ok_a_q &&
+!c_smem_b`, `c_tsq = v_tsmem && (!tsmem_ok_a_q || c_smem_b)`), so NO collected-record consumer
+remains on the select recurrence's trunk: the derived `rec_*` feed only the ACT rank's own faces and
+the ELIG rank's bypasses. Two `dont_merge` replica banks keep those AND-ORs local — `wr_valid_x_q`
+(per-warp copies of the validity, giving each warp its own `act_w`) and `wr_sel_oh_x_q` (per-warp
+copies of the one-hot) — because the single registers measured 1.2–1.6 ns of wire on their first
+hop at fanouts of 108 and 231. The §4.9 release keeps its two
 popcount equalities and the winner's arrival off the pick's tail in the same spirit: the arrival
 is captured PER WARP (`arr_oh_q[w] = run && !flush && sel_oh[w] && lv_barrier[w]`, one AND behind
 `sel_oh`), both equalities register beside it, and the polarity select is a 2:1 of flops at the

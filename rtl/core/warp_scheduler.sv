@@ -1033,6 +1033,12 @@ module warp_scheduler #(
     (* dont_merge *) logic [NUM_WARPS-1:0] wr_valid_x_q;
     logic [NUM_WARPS-1:0] act_w;            // `act`, per warp
     logic [NUM_WARPS-1:0] wr_sel_oh_q;     // which one (the ACT rank's select)
+    // One copy of the one-hot per warp for that warp's SELECT-rank
+    // correction cone (the three pair-plane AND-ORs and its own record-A
+    // bit), sharing the D-input `sel_oh`: the fitter left the single
+    // register at fanout 231 with ~1.2 ns on its first hop. dont_merge is
+    // LOAD-BEARING: the copies are identical by construction.
+    (* dont_merge *) logic [NUM_WARPS-1:0][NUM_WARPS-1:0] wr_sel_oh_x_q;
 
     // The per-warp live-verdict planes, registered at the pick edge. Each is
     // the SELECT rank's pop-selected view of the ELIG verdict pair (plus, for
@@ -1190,7 +1196,7 @@ module warp_scheduler #(
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_tb_rec
         issue_pkg::ib_entry_t ce;
         assign ce = hd_ent_r[gw*ENT_W +: ENT_W];
-        assign ecall_ret_set[gw] = act_w[gw] && wr_sel_oh_q[gw] && ce.is_ecall;
+        assign ecall_ret_set[gw] = act_w[gw] && wr_sel_oh_x_q[gw][gw] && ce.is_ecall;
         assign tb_wr_en[gw]    = wr_valid_q && wr_sel_oh_q[gw]
                               && ce.is_tmembase;
         assign tb_imm[gw]      = ce.imm[11:0];
@@ -1246,7 +1252,7 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0] if_warp_oh;
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_if_warp
-        assign if_warp_oh[gw] = act_w[gw] && wr_sel_oh_q[gw];
+        assign if_warp_oh[gw] = act_w[gw] && wr_sel_oh_x_q[gw][gw];
     end
     endgenerate
 
@@ -2008,18 +2014,12 @@ module warp_scheduler #(
     assign b_blocks[RC_SFU]  = |(if_res & P1M_SFU);
     assign b_blocks[RC_DIV]  = |(if_res & P1M_DIV);
 
-    // B's effect on the shared-path predicate collapses to one term: ANY
-    // shared op B issues makes the path non-empty and invalidates the
-    // prediction, so the predicate is simply forced false.
-    logic smem_path_ok;
-    assign smem_path_ok = (act && rec_inc[PC_SMEM]) ? 1'b0 : smem_ok_a_q;
-
-    // The §5.7 RAW predicate's record-B correction, the same shape and for the
-    // same reason: a shared op B issues invalidates the ELIG-rank verdict
-    // outright, because it acts one cycle before the candidate does and its
-    // store is nowhere the quiescence pin can see yet.
-    logic tsmem_ok;
-    assign tsmem_ok = (act && rec_inc[PC_SMEM]) ? 1'b0 : tsmem_ok_a_q;
+    // B's effect on the shared-path predicate and on the §5.7 RAW predicate
+    // collapses to one term each: ANY shared op B issues makes the path
+    // non-empty and invalidates both ELIG-rank verdicts (B acts one cycle
+    // before the candidate does, and its store is nowhere the quiescence pin
+    // can see yet). That term is read from the pair plane `pm_q` in the
+    // select loop below, folded with the candidate's own class bit.
 
     // B's claim on the SHLD slot and B's countdown arming against each
     // candidate's own class are NOT derived here: both are read from the
@@ -2161,7 +2161,7 @@ module warp_scheduler #(
         // last cycle's `ev_unit_d[gw][k]`, and `rec_arm` under `wr_sel_oh_q[w']`
         // IS last cycle's `lv_arm[w']`.
         logic c_cd;
-        assign c_cd = act_w[gw] && (|(wr_sel_oh_q & (k ? pc_q[gw][1] : pc_q[gw][0])));
+        assign c_cd = act_w[gw] && (|(wr_sel_oh_x_q[gw] & (k ? pc_q[gw][1] : pc_q[gw][0])));
 
         // The bitmap half: B's reservation stands one §4.7 cycle beyond this
         // candidate's own slot.
@@ -2185,12 +2185,21 @@ module warp_scheduler #(
         // between the AND-OR and this warp's gate. `bm_shld_q` (the slot as
         // the ELIG rank saw it) joins in the same LUT.
         logic c_shld_b;
-        assign c_shld_b = act_w[gw] && (|(wr_sel_oh_q & (k ? ps_q[gw][1] : ps_q[gw][0])));
+        assign c_shld_b = act_w[gw] && (|(wr_sel_oh_x_q[gw] & (k ? ps_q[gw][1] : ps_q[gw][0])));
 
         logic v_reservable;
         logic v_shld_res;
         logic c_shld_defer;
-        assign v_reservable = v_sld && smem_path_ok;
+        // B's shared-path correction, from the pair plane: `pm_q[gw][e][w']`
+        // is "entry e of this warp is a reservable SHLD or a §5.7-gated
+        // tensor op AND warp w' — if it won last cycle — issued a shared op",
+        // so under `v_sld` the term IS "B issued a shared op" and under
+        // `v_tsmem` likewise; each consumer ANDs its own class bit, which is
+        // what lets one plane serve both.
+        logic c_smem_b;
+        assign c_smem_b = act_w[gw] && (|(wr_sel_oh_x_q[gw] & (k ? pm_q[gw][1] : pm_q[gw][0])));
+
+        assign v_reservable = v_sld && smem_ok_a_q && !c_smem_b;
         assign v_shld_res   = v_reservable && !bm_shld_q && !c_shld_b;
         assign c_shld_defer = v_reservable && (bm_shld_q || c_shld_b);
 
@@ -2211,7 +2220,7 @@ module warp_scheduler #(
         // which is what makes a warp's staging SHSTs visible to its own operand
         // fetch. Soundness argument at `tsmem_ok_a_d`.
         logic c_tsq;
-        assign c_tsq = v_tsmem && !tsmem_ok;
+        assign c_tsq = v_tsmem && (!tsmem_ok_a_q || c_smem_b);
 
         // ---- the conjunction, in the sim's gate order ----------------------
         // The live terms sit at the positions their gates occupy; the
@@ -2284,6 +2293,8 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0][FACE_D-1:0][NUM_WARPS-1:0] pc_q;
     logic [NUM_WARPS-1:0][FACE_D-1:0][NUM_WARPS-1:0] ps_d;
     logic [NUM_WARPS-1:0][FACE_D-1:0][NUM_WARPS-1:0] ps_q;
+    logic [NUM_WARPS-1:0][FACE_D-1:0][NUM_WARPS-1:0] pm_d;
+    logic [NUM_WARPS-1:0][FACE_D-1:0][NUM_WARPS-1:0] pm_q;
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_pc_w
         for (gk = 0; gk < int'(FACE_D); gk++) begin : g_pc_e
@@ -2291,6 +2302,8 @@ module warp_scheduler #(
                 for (int unsigned x = 0; x < NUM_WARPS; x++) begin
                     pc_d[gw][gk][x] = |(ev_unit_d[gw][gk] & lv_arm[x]);
                     ps_d[gw][gk][x] = ev_sld_d[gw][gk] && lv_blk_shld[x];
+                    pm_d[gw][gk][x] = (ev_sld_d[gw][gk] || ev_tsmem_d[gw][gk])
+                                   && lv_inc[x][PC_SMEM];
                 end
             end
         end
@@ -2300,6 +2313,7 @@ module warp_scheduler #(
         if (run) begin
             pc_q <= pc_d;
             ps_q <= ps_d;
+            pm_q <= pm_d;
         end
     end
 
@@ -2635,7 +2649,8 @@ module warp_scheduler #(
     // the whole of the post-pick registered state.
     always_ff @(posedge clk) begin
         if (do_decide) begin
-            wr_sel_oh_q <= sel_oh;
+            wr_sel_oh_q   <= sel_oh;
+            wr_sel_oh_x_q <= {NUM_WARPS{sel_oh}};
         end
     end
 
