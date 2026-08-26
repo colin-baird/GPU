@@ -886,11 +886,6 @@ module warp_scheduler #(
     localparam logic [PRED_CD_W-1:0] PRED_CD_ONE = 1;
     localparam logic [PRED_CD_W-1:0] PRED_CD_POP = PRED_CD_W'(issue_pkg::POP_OFF_SHLD + 1);
 
-    localparam logic [OCC_W-1:0] OCC_ONE = 1;
-    localparam logic [OCC_W-1:0] LST_CAP = OCC_W'(LDST_FIFO_ENTRIES);
-    localparam logic [OCC_W-1:0] SMM_CAP = OCC_W'(SMEM_FIFO_DEPTH);
-    localparam logic [OCC_W-1:0] TEN_CAP = OCC_W'(TENSOR_FIFO_DEPTH);
-    localparam logic [OCC_W-1:0] CPY_CAP = OCC_W'(COPY_FIFO_DEPTH);
     localparam logic [CNT_W-1:0] CNT_ONE  = 1;
     localparam logic [CNT_W-1:0] GATHER_X = CNT_W'(GATHER_ENTRIES);
     localparam logic [LC_W-1:0]  LC_ONE   = 1;
@@ -979,7 +974,9 @@ module warp_scheduler #(
     // warp residency is not scheduling state.
     logic [NUM_WARPS-1:0]       ecall_ret_q;
 
-    logic                       rel_eq_q;   // the §4.9 release, one cycle ahead
+    logic                       eq_noarr_q; // the §4.9 equality, one cycle ahead...
+    logic                       eq_arr_q;   // ...with the winner's possible arrival
+    logic                       rel_arr_q;  // ...and whether it arrived
     logic [NUM_WARPS-1:0][11:0] tmem_base_q;
     logic [WARP_W-1:0]          rr_ptr_q;
     logic [NUM_WARPS-1:0]       rr_mask_q;  // warp w is at or past the pointer
@@ -1288,27 +1285,35 @@ module warp_scheduler #(
     // publishes a COMPLETION total, not a push total, so its in-transit term
     // spans the whole path — FIFO entries and the op the unit is serving alike
     // — and the committed depth is already inside it.
-    logic [PC_N-1:0][OCC_W-1:0] occ_base;
-    assign occ_base[PC_LDST] = {{(OCC_W-LST_SZ_W){1'b0}}, st_fifo_count_q}
-                             + {{(OCC_W-IFT_W){1'b0}}, ift_q[PC_LDST]};
-    assign occ_base[PC_SMEM] = {{(OCC_W-IFT_W){1'b0}}, ift_q[PC_SMEM]};
-    assign occ_base[PC_TEN]  = {{(OCC_W-TEN_SZ_W){1'b0}}, ten_size_q}
-                             + {{(OCC_W-IFT_W){1'b0}}, ift_q[PC_TEN]};
-    assign occ_base[PC_CPY]  = {{(OCC_W-CPY_SZ_W){1'b0}}, cp_size_q}
-                             + {{(OCC_W-IFT_W){1'b0}}, ift_q[PC_CPY]};
-
-    logic [PC_N-1:0][OCC_W-1:0] occ_cap;
-    assign occ_cap[PC_LDST] = LST_CAP;
-    assign occ_cap[PC_SMEM] = SMM_CAP;
-    assign occ_cap[PC_TEN]  = TEN_CAP;
-    assign occ_cap[PC_CPY]  = CPY_CAP;
+    // The in-transit terms, zero-extended to the compare width (two bits
+    // wider than the widest sum so the constant-offset adds below never
+    // wrap): the FIFO's committed depth where the producer publishes one,
+    // plus this stage's own running in-transit counter.
+    localparam int unsigned OCX_W = OCC_W + 2;
+    logic [PC_N-1:0][OCX_W-1:0] occ_cnt_x;
+    logic [PC_N-1:0][OCX_W-1:0] occ_ift_x;
+    assign occ_cnt_x[PC_LDST] = {{(OCX_W-LST_SZ_W){1'b0}}, st_fifo_count_q};
+    assign occ_cnt_x[PC_SMEM] = '0;
+    assign occ_cnt_x[PC_TEN]  = {{(OCX_W-TEN_SZ_W){1'b0}}, ten_size_q};
+    assign occ_cnt_x[PC_CPY]  = {{(OCX_W-CPY_SZ_W){1'b0}}, cp_size_q};
+    generate
+    for (gk = 0; gk < int'(PC_N); gk++) begin : g_occ_ift
+        assign occ_ift_x[gk] = {{(OCX_W-IFT_W){1'b0}}, ift_q[gk]};
+    end
+    endgenerate
 
     // The cap compares, at three thresholds — "the path is full for a
     // candidate on top of k more in-flight ops" for k = 0, 1, 2 — all three
-    // reading the one committed-state sum in parallel. `cp_full_q` is the
-    // producer's own verdict, ORed in as belt and braces: implied by the
-    // arithmetic at a matched COPY_FIFO_DEPTH, and still correct if the
-    // parameter ever drifts.
+    // reading the committed in-transit terms in parallel. Each is ONE
+    // constant-offset add whose sign bit is the verdict: `base + k + 1 > cap`
+    // is `base - (cap - k) >= 0`, so the add folds the sum, the offset and
+    // the compare into a single carry chain (a sum, then serial +1s, then a
+    // compare measured ~4.4 ns of chained carry on this device). A cap
+    // smaller than k makes the constant negative and the verdict constantly
+    // true, which the sign argument still gives correctly at this width.
+    // `cp_full_q` is the producer's own verdict, ORed in as belt and braces:
+    // implied by the arithmetic at a matched COPY_FIFO_DEPTH, and still
+    // correct if the parameter ever drifts.
     //
     // occ_full_ex: the EXACT candidate verdict given record A alone
     // (base + A + 1 > cap), A's registered bit selecting AFTER the compares.
@@ -1320,13 +1325,24 @@ module warp_scheduler #(
     logic [PC_N-1:0] occ_full_mg;
     generate
     for (gk = 0; gk < int'(PC_N); gk++) begin : g_occ
+        localparam int CAPK = (gk == int'(PC_LDST)) ? int'(LDST_FIFO_ENTRIES)
+                            : (gk == int'(PC_SMEM)) ? int'(SMEM_FIFO_DEPTH)
+                            : (gk == int'(PC_TEN))  ? int'(TENSOR_FIFO_DEPTH)
+                                                    : int'(COPY_FIFO_DEPTH);
+        // -(cap - k) in two's complement at the compare width, k = 0, 1, 2.
+        localparam logic [OCX_W-1:0] NT1 = OCX_W'(-(CAPK));
+        localparam logic [OCX_W-1:0] NT2 = OCX_W'(-(CAPK - 1));
+        localparam logic [OCX_W-1:0] NT3 = OCX_W'(-(CAPK - 2));
         logic extra;
+        logic [OCX_W-1:0] d1, d2, d3;
         logic gt1, gt2, gt3;
         assign extra = (gk == int'(PC_CPY)) ? cp_full_q : 1'b0;
-        assign gt1 = (occ_base[gk] + OCC_ONE) > occ_cap[gk];
-        assign gt2 = (occ_base[gk] + OCC_ONE + OCC_ONE) > occ_cap[gk];
-        assign gt3 = (occ_base[gk] + OCC_ONE + OCC_ONE + OCC_ONE)
-                   > occ_cap[gk];
+        assign d1 = occ_cnt_x[gk] + occ_ift_x[gk] + NT1;
+        assign d2 = occ_cnt_x[gk] + occ_ift_x[gk] + NT2;
+        assign d3 = occ_cnt_x[gk] + occ_ift_x[gk] + NT3;
+        assign gt1 = !d1[OCX_W-1];
+        assign gt2 = !d2[OCX_W-1];
+        assign gt3 = !d3[OCX_W-1];
         assign occ_full_ex[gk] = extra || (a_inc[gk] ? gt2 : gt1);
         assign occ_full_mg[gk] = extra || (a_inc[gk] ? gt3 : gt2);
     end
@@ -1995,14 +2011,19 @@ module warp_scheduler #(
     // POLARITIES. The only next-state term a register cannot supply is the
     // winner's own possible arrival, so both equalities (with and without
     // that one disjoint bit) close off committed-plane terms while the pick
-    // is still resolving, and the winner picks between them at the register —
+    // is still resolving, and BOTH register beside the winner's arrival bit —
     // two 8-way popcounts and their compares run OFF the pick's tail WITHOUT
-    // moving when the release fires: `rel_eq_q` is consumed on the very
-    // cycle its inputs describe. Only the §5.7 quiescence term stays live,
-    // because it is a producer's pin and not ours to predict — one AND at
-    // the point of use.
+    // moving when the release fires, and the pick's tail carries no OR and
+    // no select at all: the one-bit choice between the two polarities is a
+    // 2:1 of three flops at the head of the cycle they describe (the same
+    // value the select-then-register form produced, moved across the
+    // register so the release is no endpoint of the select recurrence). Only
+    // the §5.7 quiescence term stays live, because it is a producer's pin
+    // and not ours to predict — one AND at the point of use.
+    logic rel_eq;
     logic barrier_release;
-    assign barrier_release = rel_eq_q && sm_store_path_quiescent_q;
+    assign rel_eq          = rel_arr_q ? eq_arr_q : eq_noarr_q;
+    assign barrier_release = rel_eq && sm_store_path_quiescent_q;
 
     logic [NUM_WARPS-1:0] barrier_scan;
     assign barrier_scan = barrier_release ? {NUM_WARPS{1'b0}} : barrier_arrived_q;
@@ -2304,9 +2325,13 @@ module warp_scheduler #(
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            rel_eq_q <= 1'b0;
+            eq_noarr_q <= 1'b0;
+            eq_arr_q   <= 1'b0;
+            rel_arr_q  <= 1'b0;
         end else begin
-            rel_eq_q <= win_arr ? eq_arr : eq_noarr;
+            eq_noarr_q <= eq_noarr;
+            eq_arr_q   <= eq_arr;
+            rel_arr_q  <= win_arr;
         end
     end
 
