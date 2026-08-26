@@ -46,7 +46,7 @@
 > **global-then-flops 73,545 ALM / −13.026 with the stall out of the worst family entirely** — the
 > worst path is reconv's own `s2_warp_q` → `im_raddr`, i.e. the stall-free frontend tail round 3
 > isolated, and the only bank-related pair in the worst 5,000 is the equation-into-bank loop at
-> −12.447 (to be decomposed by the stall-path report the flow now writes). Storage exact in both.
+> −12.447 (to be decomposed by the stall-path report the flow now writes). Storage exact in both. **Adopted as `sm_top`'s default setup: equation → global → local flops.**
 > **Owed:** the frontend campaign (now the whole worst family), and the re-fits every fit on the old shape now owes (P33/P34/P44,
 > P35/P36/P39/P40, P30, the tensor cluster's 133 MHz gate — all `SYNTH-PENDING`); the reopened
 > ALU/MUL/SFU/divide/spine windows and their ladder rebuilds; and the ledgered sim-vs-RTL divergence

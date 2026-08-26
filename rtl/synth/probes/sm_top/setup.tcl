@@ -75,19 +75,21 @@ foreach p {
 # noise in the pin and STA reports), so it is absent from the list above; the
 # wildcard form is what reaches the elaborated bits.
 set_instance_assignment -name VIRTUAL_PIN ON -to dp_bundle_q*
-# ROUTABILITY ASSIGNMENT (physical, no RTL change). This node's routing failure
-# mode is a single congestion hot-spot with device-wide routing nearly empty
-# and almost every global line idle, so its highest-fan-out control nets belong
-# on globals: promoting one removes tens of thousands of local/C4 segments from
-# exactly the class of region that congests. `rst_n` is such a net (~5.4 K
-# endpoints), and a global's ~2-3 ns insertion delay is free on a synchronous
-# reset.
-#
-# The writeback stall carries NO global-network assignment. It leaves
-# `wb_arbiter` as a REGISTERED, per-consumer-replicated flop bank (`STALL_REPL`
-# copies, one per freeze-domain consumer, kept distinct by `dont_merge`), so
-# the broadcast is already split at its source: each replica drives a small
-# fan-out over ordinary fabric routing, and a global would only add insertion
-# delay to a net that no longer needs the reach.
+# The writeback stall's distribution (spec §4.7). `wb_arbiter` computes the
+# stall equation into a kept node (`wb_stall_d`) and registers it into a
+# per-consumer, per-≤2K-clock-enable-group replica bank (`STALL_REPL`, 39
+# `dont_merge` flops, the tensor array one per PE row). The EQUATION rides a
+# single global network into that bank -- equation -> global -> local flops
+# in one cycle: the insertion delay lands on the flop-to-flop path that ends
+# at the bank, where there is slack, and every consumer sees only fabric
+# routing from a flop placed beside it. Exactly one net is promoted; the kept
+# node cannot be duplicated behind the assignment, so no second insertion can
+# chain in series with it. The alternative (STALL_REPL 1 and the one flop on
+# the global, `setup_flop_global.tcl`) routes too but leaves the stall flop at
+# the head of the frontend family, the insertion sitting in front of the
+# reconv -> fetch tail.
+# `rst_n` (5.4K endpoints, a synchronous reset) rides its own global: a
+# registered level whose insertion delay costs nothing on any data path.
 set_instance_assignment -name GLOBAL_SIGNAL ON -to rst_n
+set_instance_assignment -name GLOBAL_SIGNAL ON -to "sm_outer_cluster:u_outer|issue_cluster:u_issue|wb_arbiter:u_wb_arbiter|wb_stall_d"
 project_close
