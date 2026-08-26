@@ -30,17 +30,20 @@
  * N % 128 == 0, K % 64 == 0, and its C bytes are bit-identical to the
  * data-parallel MM_MT16 build's for every such shape.
  *
- * SMEM MAP — 40,960 B. This shape needs a 10,240-word scratchpad, which is a
- * MACHINE parameter, not a per-launch one: SimConfig::shared_mem_size_words is
- * read once when the FunctionalModel allocates the scratchpad, so a host that
- * raised it around the launch would change nothing and this kernel's writes
- * above 32 KB would be silently dropped (the scratchpad is clamp-tolerant,
- * spec 5.7). Hosts set it on the config that builds the model. Two regions:
- *   - A region [0, 16,384): TWO 8,192-B parities, the MT16 layout unchanged.
- *     The SM tile is a single 16-row M-row-group (m_bands = 1), so a parity
- *     holds one 16-row x 128-K super-strip staged as ONE {R=16, L=128, S=k}
- *     TILE descriptor — 2,048 B of the parity, spanning tile slots 0..7 of the
- *     group. The A parity flips every TWO rounds (round 2j reads k-tiles 0..3,
+ * SMEM MAP — 28,672 B, inside the spec 5.7 DEFAULT 32 KB scratchpad. Fitting
+ * the default is a requirement, not a convenience: the scratchpad is a MACHINE
+ * parameter — the RTL elaborates its size as a package constant and the
+ * FunctionalModel allocates it once at construction — so a map that exceeded
+ * it could not be rescued by any per-launch knob; the writes above the top
+ * would be dropped (the simulator's clamp-tolerant path, spec 5.7) or aliased
+ * onto the low region (a narrow hardware address field). Two regions:
+ *   - A region [0, 4,096): TWO 2,048-B parities. The SM tile is a single
+ *     16-row M-row-group (m_bands = 1), so a parity holds exactly one 16-row x
+ *     128-K super-strip staged as ONE {R=16, L=128, S=k} TILE descriptor —
+ *     tile slots 0..7 of the group, 2,048 B — and the parity is sized to it
+ *     (the MT16 layout's 8,192-B parity would leave three quarters unused,
+ *     and that slack is what pays for the third B parity below).
+ *     The A parity flips every TWO rounds (round 2j reads k-tiles 0..3,
  *     round 2j+1 k-tiles 4..7), so each A cache line is fetched exactly once
  *     (w_A = 1). TWO parities are already enough for the depth-2 loop below:
  *     A is staged once per SUPER-STRIP, so the strip written while round r
@@ -49,18 +52,18 @@
  *     The ragged K%128==64 super-strip is the SAME A descriptor with L = 64
  *     (tile slots 0..3; slots 4..7 are never read), so A staging stays a single
  *     code path.
- *   - B region [16,384, 40,960): THREE 8,192-B parities at 16,384 / 24,576 /
- *     32,768, each holding one round's 64 k-rows x 128 N-bytes as FOUR
+ *   - B region [4,096, 28,672): THREE 8,192-B parities at 4,096 / 12,288 /
+ *     20,480, each holding one round's 64 k-rows x 128 N-bytes as FOUR
  *     {R=16, L=128, S=n} descriptors, k-tile group t at +t*2,048. B advances
  *     one parity per round, so the parity written for round r+2 is the one
  *     round r-1 read — the one-round slack that makes the full-overlap loop
  *     below sound (see ROUND-LOOP STAGING DEPTH).
  * The A parity selector is recomputed from the round index kb XOR a per-tile
- * CONTINUITY PHASE held in bit 13 of a_off (the sequence flips when
+ * CONTINUITY PHASE held in bit 11 of a_off (the sequence flips when
  * S = ceil(K/128) is odd), so it stays globally continuous across SM tiles.
  * The B parity is NOT a recomputed selector: mod 3 has no XOR-bit form, so the
- * steering warp carries a RING CURSOR — a base that steps 16,384 -> 24,576 ->
- * 32,768 -> 16,384 once per round and NEVER resets, at a tile boundary or
+ * steering warp carries a RING CURSOR — a base that steps 4,096 -> 12,288 ->
+ * 20,480 -> 4,096 once per round and NEVER resets, at a tile boundary or
  * anywhere else. Cursor continuity across tiles is therefore automatic (the
  * ring position simply carries through the walk), and cross-tile safety needs
  * no phase algebra at all: every tile ends on a full gpu_twait(), so at the
@@ -271,12 +274,19 @@
  * gpu_twait_group threshold that retires the PREVIOUS round's batch once this
  * round's has been issued — tie any change to MM_NW_ATILE's op count. */
 #define MM_NW_ROUND_OPS 32
+/* A staging: two 2,048-B parities at 0 and MM_NW_A_PARITY, so bit 11 of an A
+ * cursor is its parity selector. */
+#define MM_NW_A_PARITY 2048u
+/* Cross-tile A continuity phase — mm_common.h's rule ((S & 1) selects the
+ * parity the next tile's strip 0 lands on, S = ceil(k/128)) at THIS map's
+ * parity bit, 11, not the 64-row shapes' 13. */
+#define MM_NW_CONTINUITY_PHASE_A(k) MM_CONTINUITY_PHASE_A_AT(k, 11)
 /* B staging ring: three 8,192-B parities immediately above the A region. */
-#define MM_NW_B_BASE 16384u
+#define MM_NW_B_BASE (2u * MM_NW_A_PARITY)                     /* 4,096 */
 #define MM_NW_B_PARITY 8192u
-#define MM_NW_B_LIMIT (MM_NW_B_BASE + 3u * MM_NW_B_PARITY)   /* 40,960 */
+#define MM_NW_B_LIMIT (MM_NW_B_BASE + 3u * MM_NW_B_PARITY)   /* 28,672 */
 
-/* Ring successor of a B parity base: 16,384 -> 24,576 -> 32,768 -> 16,384.
+/* Ring successor of a B parity base: 4,096 -> 12,288 -> 20,480 -> 4,096.
  * Branchless (gpu_select) so the divergence pass sees no branch on this
  * warp-uniform cursor; mod 3 admits no XOR-bit form, which is why the B parity
  * is a carried cursor rather than a recomputed selector. */
@@ -322,7 +332,7 @@ GPU_INLINE void mm_nw_stage_ahead(uint32_t a_base, uint32_t b_base,
     mm_stage_b_single(b_base, n_col, n, kb + 128u, b_dst);
     if ((kb & 64u) == 0u) {
         mm_nw_stage_a(a_base, m_row, k, kb + 128u,
-                      a_off ^ (((kb + 128u) & 128u) << 6));
+                      a_off ^ (((kb + 128u) & 128u) << 4));
     }
 }
 
@@ -382,8 +392,8 @@ GPU_NOINLINE void mm_nw_steer(uint32_t a_base, uint32_t b_base,
      * so the cross-tile stage can never clobber a parity an in-flight batch is
      * still reading. K-only, so walk-invariant and computed once. B needs no
      * counterpart — its ring cursor never resets. */
-    const uint32_t a_ph = MM_CONTINUITY_PHASE_A(k);
-    /* a_off carries ONLY the continuity phase (bit 13): the band and strip bits
+    const uint32_t a_ph = MM_NW_CONTINUITY_PHASE_A(k);
+    /* a_off carries ONLY the continuity phase (bit 11): the band and strip bits
      * the data-parallel form keeps here are a warp's share of the tile, and this
      * warp's share is the whole tile. */
     uint32_t a_off = 0u;
@@ -441,11 +451,11 @@ GPU_NOINLINE void mm_nw_steer(uint32_t a_base, uint32_t b_base,
                  * (spec 4.6.1) is enough to order. The tile boundary left the
                  * array empty, so the burst fills a bubble. */
                 if (kb == 0u) { mm_nw_zero_tile(); }
-                /* A parity base ^ super-strip, plus the K-half within it,
-                 * recomputed from kb and the tile's continuity phase; B is the
-                 * ring cursor. */
+                /* A parity base ^ super-strip (bit 11), plus the K-half
+                 * within it (4 tiles x 256 B), recomputed from kb and the
+                 * tile's continuity phase; B is the ring cursor. */
                 const uint32_t a_cur =
-                    (a_off ^ ((kb & 128u) << 6)) + ((kb & 64u) << 4);
+                    (a_off ^ ((kb & 128u) << 4)) + ((kb & 64u) << 4);
                 mm_nw_issue_round(a_cur, b_read);
                 if (kb + 64u >= k) {
                     /* LAST ROUND. Batch R-1 is issued and still draining, so

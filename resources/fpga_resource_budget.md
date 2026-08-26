@@ -5,8 +5,6 @@ On-chip memory (M10K block) and DSP audit for the single-SM design, at the
 32 KB, L1 256 lines / 32 KB). This is the reference for "does the design still
 fit the DE-10 Nano?"
 
-> **PENDING REQUIREMENT (2026-08-03, not yet in the table):** the GPT-2 DRAMSim3 decode chain now launches `matmul_narrow` with a **40 KB scratchpad** (`shared_mem_size_words` 10,240) for its third B staging parity; the SimConfig default and every other workload stay at 32 KB. At 16 banks that is 640 words/bank — a **3-deep M10K cascade per bank, 48 M10K vs the fitted 32** — and the P14 SMEM fit closed at 512-word depth, so a refit at 640 is owed before the 40 KB configuration can be called synthesizable. The SMEM row below records the fitted 32 KB geometry and is unchanged.
-
 > **Caveat — read first.** Every M10K count here — and every DSP-block count
 > in the [DSP budget](#dsp-budget) section below — is an **estimate from
 > block-geometry rules, not a Quartus fitter report.** The two M10K lines that

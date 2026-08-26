@@ -54,11 +54,11 @@ constexpr uint32_t kABaseDefault = 0x00002000;
 // strips of 2,048 B each). The fixed 2*8192 (A) + 2*8192 (B) = 32 KB layout
 // is exactly full at 8 warps; smaller warp counts leave the regions partly used.
 constexpr uint32_t kSmemFootprintBytes = 32768u;   // 2x8192 A + 2x8192 B (fixed)
-// --narrow (matmul_narrow.c) widens the B region to THREE parities so its round
-// loop can hold two rounds of staging in flight, so its map is 2x8192 A +
-// 3x8192 B and its launches raise the scratchpad to 10,240 words.
-constexpr uint32_t kSmemFootprintNarrowBytes = 40960u;
-constexpr uint32_t kSmemWordsNarrow = kSmemFootprintNarrowBytes / 4u;
+// --narrow (matmul_narrow.c) shrinks the A parities to the 2,048 B its 16-row
+// super-strip actually occupies and spends the slack on a THIRD B parity, so
+// its round loop can hold two rounds of staging in flight: 2x2048 A +
+// 3x8192 B = 28 KB, inside the same default scratchpad.
+constexpr uint32_t kSmemFootprintNarrowBytes = 28672u;
 
 // Warp grid derived from the resident-warp count (must match kernel_main).
 uint32_t n_blocks_for(uint32_t num_warps) {
@@ -298,12 +298,11 @@ Options parse_options(int argc, char* argv[]) {
         throw std::invalid_argument("--k must be a multiple of " +
                                     std::to_string(kKStrip));
     }
-    // The fixed decoupled A+B staging layout must fit the scratchpad the launch
-    // configures. It is warp-count-independent (fixed region offsets): the
-    // two-parity map exactly fills the default 32 KB at 8 warps, and --narrow's
-    // three-B-parity map exactly fills the 40 KB its launch requests.
-    const uint32_t smem_bytes =
-        options.narrow ? kSmemWordsNarrow * 4u : SimConfig{}.shared_mem_size_words * 4u;
+    // The fixed decoupled A+B staging layout must fit the default scratchpad,
+    // a machine parameter no launch may raise. It is warp-count-independent
+    // (fixed region offsets): the two-parity map exactly fills the 32 KB at
+    // 8 warps, and --narrow's 2x2 KB A + 3x8 KB B map sits inside it.
+    const uint32_t smem_bytes = SimConfig{}.shared_mem_size_words * 4u;
     if ((options.narrow ? kSmemFootprintNarrowBytes : kSmemFootprintBytes) > smem_bytes) {
         throw std::invalid_argument(
             "staging footprint exceeds the shared scratchpad");
@@ -518,9 +517,6 @@ int main(int argc, char* argv[]) {
 
         SimConfig config;
         config.num_warps = options.num_warps;
-        // The narrow shape's three-B-parity staging map is 40 KB (see
-        // kSmemFootprintNarrowBytes); every other shape runs the default 32 KB.
-        if (options.narrow) config.shared_mem_size_words = kSmemWordsNarrow;
         config.external_memory_latency_cycles = options.memory_latency;
         config.memory_backend = options.memory_backend;
         config.dramsim3_config_path = options.dramsim3_config_path;

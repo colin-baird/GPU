@@ -507,7 +507,6 @@ int run_real(const Options& opt, const BatchOptions& bo) {
     }
 
     SimConfig config;
-    gpt2_chain::set_chain_scratchpad(config);
     config.num_warps = opt.num_warps;
     config.external_memory_size_bytes = GPT2_MEM_BYTES;
     config.memory_backend = opt.memory_backend;
@@ -805,7 +804,6 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
     const LookupTable sfu = load_lookup_table_image(SFU_IMAGE_PATH);
 
     SimConfig config;
-    gpt2_chain::set_chain_scratchpad(config);
     config.num_warps = opt.num_warps;
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;

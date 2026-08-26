@@ -289,7 +289,6 @@ int run_generate(const Options& opt, const GenArgs& ga) {
     // ---- machine ------------------------------------------------------------
     const uint32_t AB = GPT2_ARTIFACT_BASE;
     SimConfig config;
-    gpt2_chain::set_chain_scratchpad(config);
     config.num_warps = opt.num_warps;
     config.external_memory_size_bytes = GPT2_MEM_BYTES;
     config.memory_backend = opt.memory_backend;

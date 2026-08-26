@@ -129,6 +129,14 @@ public:
     static constexpr uint32_t kNumWarps = 8;
     static constexpr uint32_t kLanes = 32;
     static constexpr uint32_t kNumRegs = 32;
+    // §5.7's scratchpad geometry as `smem_pkg` (and `tensor_pkg`'s restated
+    // copy) elaborates it — a PACKAGE constant, not a launch-time quantity.
+    // A SimConfig naming a different size or bank count describes a different
+    // machine, and a kernel staging map built for a larger scratchpad reaches
+    // above the DUT's top, where its narrow address fields ALIAS rather than
+    // fault; both RTL launch paths refuse such a config against these mirrors.
+    static constexpr uint32_t kSmemWords = 8192;
+    static constexpr uint32_t kSmemBanks = 16;
     // §6.3's ARG0–ARG5 land in x1–x6.
     static constexpr uint32_t kNumArgs = 6;
     // §2.3.3's table + descriptor image, in words.

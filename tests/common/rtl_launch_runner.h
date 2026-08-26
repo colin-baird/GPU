@@ -191,6 +191,20 @@ inline LaunchResult run_launch_rtl(FunctionalModel& model, SimConfig& config,
             " is outside the elaborated warp count (1.." +
             std::to_string(SmTopHarness::kNumWarps) + ")");
     }
+    // The scratchpad is elaborated, not configured (sm_top_harness.h): a chain
+    // whose config names another geometry would run its kernels on a machine
+    // other than the one its simulator arm models, and a staging map reaching
+    // above the DUT's top aliases silently instead of faulting.
+    if (config.shared_mem_size_words != SmTopHarness::kSmemWords ||
+        config.shared_mem_banks != SmTopHarness::kSmemBanks) {
+        throw std::runtime_error(
+            "run_launch_rtl: shared_mem_size_words=" +
+            std::to_string(config.shared_mem_size_words) + " x shared_mem_banks=" +
+            std::to_string(config.shared_mem_banks) +
+            " differs from the elaborated scratchpad (" +
+            std::to_string(SmTopHarness::kSmemWords) + " words x " +
+            std::to_string(SmTopHarness::kSmemBanks) + " banks)");
+    }
     // §6.2's CTRL.START names an arbitrary warp set; SimConfig carries a COUNT,
     // so it maps to the contiguous low warps — the set the simulator runs.
     const uint32_t warp_mask = (1u << config.num_warps) - 1u;

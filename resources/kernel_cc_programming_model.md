@@ -1179,21 +1179,25 @@ array runs. `matmul_narrow.c` is the same split at a narrow-M 16×128 SM tile:
 warp 0 steers, warps 1..3 drain 4 sub-tiles of 16×32. Four things generalize to
 any warp-specialized kernel.
 
-`matmul_narrow.c` also carries a **non-default scratchpad requirement**: its A
-region is the usual 2 × 8,192-B parities but its B region is **three** 8,192-B
-parities at 16,384 / 24,576 / 32,768, a 40 KB map, so every launch site raises
-`SimConfig::shared_mem_size_words` to **10,240** for the duration of that launch
-(alongside the 4-warp override) and restores it afterwards. The third parity is
-what buys the round loop its full overlap: with two parities the staging enqueued
-while round *r* runs targets the parity round *r* is *reading*, so the enqueue
-cannot precede round *r*'s retirement while engine continuity needs it to — a
-contradiction that forces a full array drain every round. A third parity moves
-that write onto the parity round *r−1* read, and "round *r−1* has retired" is
-provable by a threshold `gpu_twait_group` placed **after** round *r*'s batch is
-issued, so the staging build and the 32-`TMMA` issue window run inside the
-previous batch's drain. A kernel that needs a scratchpad larger than the default
-must state the requirement in its header and have every launch site set it — the
-scratchpad is a `SimConfig` parameter, not a fixed architectural size.
+`matmul_narrow.c` also shows how a shape **buys staging depth inside the fixed
+scratchpad**: its 16-row A super-strip occupies only 2,048 B, so its A parities
+are 2 KB rather than the 64-row shapes' 8 KB, and the slack pays for a **third**
+8,192-B B parity (ring 4,096 / 12,288 / 20,480) — a 28 KB map inside the
+default 32 KB. The third parity is what buys the round loop its full overlap:
+with two parities the staging enqueued while round *r* runs targets the parity
+round *r* is *reading*, so the enqueue cannot precede round *r*'s retirement
+while engine continuity needs it to — a contradiction that forces a full array
+drain every round. A third parity moves that write onto the parity round *r−1*
+read, and "round *r−1* has retired" is provable by a threshold `gpu_twait_group`
+placed **after** round *r*'s batch is issued, so the staging build and the
+32-`TMMA` issue window run inside the previous batch's drain. **A kernel's
+staging map must fit the default scratchpad** (`SimConfig::shared_mem_size_words`,
+spec §5.7): the scratchpad is a *machine* parameter — the RTL elaborates it as a
+package constant, and the functional model allocates it once at construction —
+so no launch-time knob can enlarge it. A map that reaches above the top is
+dropped by the simulator's clamp-tolerant path and *aliased* onto the low region
+by the hardware's narrow address fields, a silent wrong answer either way; both
+RTL launch paths refuse a config that names any other geometry.
 
 **Make the barrier count identical in both role bodies, and say so in a
 comment.** `__syncthreads()` releases only when every *resident* warp arrives

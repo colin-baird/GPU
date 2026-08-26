@@ -155,6 +155,19 @@ int RtlBackend::run(const ProgramImage& image, SimConfig& config,
                   << SmTopHarness::kNumWarps << ")\n";
         return runner_exit::LOAD_CONFIG;
     }
+    // The scratchpad is elaborated, not configured (sm_top_harness.h): a
+    // config naming another geometry describes a different machine, and a
+    // kernel staging map reaching above the DUT's top aliases silently
+    // instead of faulting.
+    if (config.shared_mem_size_words != SmTopHarness::kSmemWords ||
+        config.shared_mem_banks != SmTopHarness::kSmemBanks) {
+        std::cerr << "Error: shared_mem_size_words=" << config.shared_mem_size_words
+                  << " x shared_mem_banks=" << config.shared_mem_banks
+                  << " differs from the elaborated scratchpad ("
+                  << SmTopHarness::kSmemWords << " words x "
+                  << SmTopHarness::kSmemBanks << " banks)\n";
+        return runner_exit::LOAD_CONFIG;
+    }
     // §6.2's CTRL.START names an arbitrary warp set; the runner's --num-warps
     // is a COUNT, so it maps to the contiguous low warps — the same set the
     // perf_sim backend runs.

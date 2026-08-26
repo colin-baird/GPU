@@ -263,7 +263,6 @@ int run_real(const Options& opt, const PrefillArgs& ga) {
                              : std::vector<uint8_t>();
 
     SimConfig config;
-    gpt2_chain::set_chain_scratchpad(config);
     config.num_warps = opt.num_warps;
     config.external_memory_size_bytes = GPT2_MEM_BYTES;
     config.memory_backend = opt.memory_backend;
@@ -447,9 +446,9 @@ int run_real(const Options& opt, const PrefillArgs& ga) {
     const uint32_t lm_m = narrow_lm ? 16u : kLmRows;
     const uint32_t lm_row0 = T >= lm_m ? T - lm_m : 0u;
     const uint32_t lm_a = lo.lnf + lm_row0 * kC;
-    // The narrow slot's three-B-parity staging map also needs a 40 KB
-    // scratchpad, but that is a machine parameter fixed at model construction
-    // (set_chain_scratchpad), not a per-launch override like the warp count.
+    // The warp count is the narrow slot's only per-launch override: its
+    // staging map fits the default scratchpad, a machine parameter no launch
+    // may raise.
     const uint32_t chain_warps = config.num_warps;
     if (narrow_lm) config.num_warps = 4u;
     do_launch(model, config, narrow_lm ? mm.narrow : mm.shared,
@@ -655,7 +654,6 @@ int run_synth(const Options& opt, const PrefillArgs& ga) {
     }
 
     SimConfig config;
-    gpt2_chain::set_chain_scratchpad(config);
     config.num_warps = opt.num_warps;
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;

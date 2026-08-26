@@ -73,6 +73,19 @@ if(TARGET sm_top_harness)
                      --backend-a perf_sim
                      --backend-b rtl)
 
+    # The scratchpad-geometry refusal: the DUT elaborates §5.7's scratchpad
+    # as a package constant, so a config naming another size (or bank count)
+    # must be refused up front rather than run on a machine whose narrow
+    # address fields would alias a larger staging map onto the low region.
+    # PASS_REGULAR_EXPRESSION makes the refusal message the contract; the
+    # exit code (LOAD_CONFIG) is checked by the shell wrapper.
+    add_test(NAME rtl_e2e_smem_geometry_refused
+             COMMAND bash -c
+                 "$<TARGET_FILE:gpu_sim> --backend=rtl --shared-mem-size-words=10240 \
+                  ${CMAKE_CURRENT_BINARY_DIR}/s2_store_stride.elf; test $? -eq 4")
+    set_tests_properties(rtl_e2e_smem_geometry_refused PROPERTIES
+        PASS_REGULAR_EXPRESSION "differs from the elaborated scratchpad")
+
     # The RISC-V compliance sweep on the RTL backend (rv32ui + rv32um, 46
     # ELFs, ~3 s wall): the fast RTL-backend gate subset of tier 1. Requires
     # the riscv-isa ELFs to have been built (that suite's Makefile); the

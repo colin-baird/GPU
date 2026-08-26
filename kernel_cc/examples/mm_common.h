@@ -548,13 +548,16 @@ GPU_NOINLINE void mm_stage_b_single(uint32_t b_base, uint32_t n_col, uint32_t n,
 #define MM_TMMA_BATCH 16u
 #endif
 
-/* Cross-tile SMEM-parity continuity phase (bit 13 of a_off/b_off): the parity
- * the NEXT tile's round-0 staging must land in so it never clobbers a parity
- * an in-flight batch is still reading (S = strips = ceil(k/128), R = rounds =
- * k/64). ONE definition shared by the data-parallel walk and mm_ws_steer — a
- * macro, not an inline, so both expansions are textually identical and the
- * =0 builds' -O1 byte-identity cannot be perturbed. */
-#define MM_CONTINUITY_PHASE_A(k) ((((k) + 127u) >> 7) & 1u) << 13  /* (S&1)<<13 */
+/* Cross-tile SMEM-parity continuity phase (bit 13 of a_off/b_off at the
+ * 64-row shapes' 8 KB parities): the parity the NEXT tile's round-0 staging
+ * must land in so it never clobbers a parity an in-flight batch is still
+ * reading (S = strips = ceil(k/128), R = rounds = k/64). ONE definition shared
+ * by the data-parallel walk and mm_ws_steer — a macro, not an inline, so both
+ * expansions are textually identical and the =0 builds' -O1 byte-identity
+ * cannot be perturbed. The A rule is factored over its parity bit because
+ * matmul_narrow.c applies the same rule to 2 KB A parities (bit 11). */
+#define MM_CONTINUITY_PHASE_A_AT(k, bit) ((((k) + 127u) >> 7) & 1u) << (bit)  /* (S&1)<<bit */
+#define MM_CONTINUITY_PHASE_A(k) MM_CONTINUITY_PHASE_A_AT(k, 13)
 #define MM_CONTINUITY_PHASE_B(k) (((k) >> 6) & 1u) << 13           /* (R&1)<<13 */
 
 /* Zero one parity's TMEM rows, and read+store all of them back out. Manually
