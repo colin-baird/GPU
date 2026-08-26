@@ -2380,12 +2380,18 @@ module warp_scheduler #(
     // so this term is belt and braces for the half of that contract the
     // inhibit does not cover.
     logic do_decide;
-    assign do_decide = run && issue_any && !fl_flush;
+    logic pick_en;
+    assign pick_en   = run && !fl_flush;
+    assign do_decide = pick_en && issue_any;
 
     // The buffer pop is a SELECT-rank pulse: the winner's buffer must advance
     // its pair before the next selection, which is what lets one warp issue on
     // consecutive cycles.
-    assign hd_pop = do_decide ? sel_oh : {NUM_WARPS{1'b0}};
+    // `pick_en`, not `do_decide`: `sel_oh` is all-zero when nothing is
+    // eligible, so the 8-way OR behind `do_decide` adds nothing to the pop
+    // but a level and a broadcast (measured fanout 122 with 1.1 ns of wire
+    // on the hop into the pop) in the pick's tail.
+    assign hd_pop = pick_en ? sel_oh : {NUM_WARPS{1'b0}};
 
     // NO WINNER-FIELD COLLECTION HAPPENS HERE. The one-hot registers RAW, the
     // per-warp `lv_*` planes register beside it, and the AND-OR that reduces
@@ -2589,8 +2595,8 @@ module warp_scheduler #(
     // recorded as AT_BARRIER (the warp both issued and parked — the sim's
     // label for that cycle too). The raw inputs register in the pick cycle —
     // every warp's scan outcome, the pop one-hot (`hd_pop`, "selected THIS
-    // cycle"; `wr_sel_oh_q` holds the LAST winner across idle cycles and is
-    // not that), and the arrival per warp (`sel_oh & lv_barrier`, captured
+    // cycle" — its own register, cleared by a flush where the no-reset
+    // one-hot holds), and the arrival per warp (`sel_oh & lv_barrier`, captured
     // directly because the §4.9 release can clear `barrier_q` at the very
     // edge the last arriver sets it) — and the code is one LUT of flops the
     // cycle after.
@@ -2648,7 +2654,11 @@ module warp_scheduler #(
     // no-reset: consumed only under `wr_valid_q` (reset). The RAW one-hot is
     // the whole of the post-pick registered state.
     always_ff @(posedge clk) begin
-        if (do_decide) begin
+        // Written on every pick cycle, decision or not (all-zero when none):
+        // every consumer is qualified by `wr_valid_q` / `act`, so the value
+        // held across idle cycles is never read, and the enable needs no
+        // 8-way OR of the eligibility vector in the pick's tail.
+        if (pick_en) begin
             wr_sel_oh_q   <= sel_oh;
             wr_sel_oh_x_q <= {NUM_WARPS{sel_oh}};
         end
