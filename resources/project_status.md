@@ -1204,7 +1204,7 @@ divide, SFU; the ALU's window reopened for the §6.4 CSR read path and re-closed
 2026-08-17 refit at +0.083, the critical path unmoved). The **warp scheduler + scoreboard**
 are built but NOT settled: the RTL exists
 and passes every mechanical gate, its resources are fit-exact, and its timing campaign is
-still open — at −2.189 ns (m40c) / −2.043 (100 °C) after rounds 10–16 (2026-08-26; next paragraphs) — against the 150 MHz gate. **The front end is built but
+still open — at −2.609 ns (m40c) / −2.552 (100 °C) after rounds 10–17 (2026-08-26; round 16's −2.189 / −2.043 is the campaign best; next paragraphs) — against the 150 MHz gate. **The front end is built but
 NOT settled, and BOTH HALVES ARE NOW PARKED RED BY USER DECISION WITH THEIR EXPLORATION WINDOWS
 OPEN — one deliberate posture, not two unrelated failures.** P45 is resources-exact and parked
 at −0.616 after a three-round schedule-free campaign, its residual reading as a structural floor
@@ -1409,6 +1409,23 @@ so `hd_pop = sel_oh & {run && !flush}` and the one-hot registers can take `sel_o
 cycle (every consumer is qualified by `wr_valid_q`/`act`). That is the last schedule-free lever on
 the loop; after it, the raised-effort / clustering datapoint and the P44 refit. Reports:
 `rtl-warp-scheduler-r16`.
+
+**Round 17 (2026-08-26): the pop's tail without the decision broadcast — −2.609 (m40c) / −2.552
+(100 °C), a worse headline than round 16 by 0.42/0.51 ns with the targeted class retired; the
+loop has no schedule-free lever left.** `hd_pop = sel_oh & {run && !flush}` and the one-hot
+registers take `sel_oh` on every pick cycle (every consumer is `wr_valid_q`/`act`-qualified, so
+the idle-cycle zero is unobservable), so `issue_any` and the fanout-122 `do_decide` node are gone
+from the pick's tail — and no such node appears on any top path. What leads is the one-hot
+replica bank's own capture (`sel_oh → wr_sel_oh_x_q`, a 1.45 ns hop; 3,844 of 5,000 pairs), a
+family that sat at −1.83 in round 16 on identical logic: the one-hot crosses the die once per
+cycle, before the register (round 15's 1.17 ns launch hop) or after it (the bank), and which side
+the fitter charges is placement. The other captures also read ~0.3 ns worse on a path that lost a
+level. 4,141 ALM / 8,025 regs, 0/0/0 exact, cycle-identical (TBs unchanged, 613/613 gates).
+Adopted under the standing rule (class retired). **The select recurrence is now head AND-OR →
+conjunction → encode → one AND → capture, with nothing schedule-free left on it**; the next
+measurement is the raised-effort / clustering datapoint — its first question is this hop, and a
+LogicLock region holding the encoder and the eight warp cones is the direct form — then the P44
+refit. Reports: `rtl-warp-scheduler-r17`.
 
 **The front end's decode half: BUILT, TIMING PARKED RED, WINDOW OPEN (2026-08-18).**
 `rtl/core/decode_unit.sv`, `rtl/core/instr_buffer.sv` and `rtl/core/decode_cluster.sv` implement
