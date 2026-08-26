@@ -53,9 +53,9 @@
 // pins, and a two-level XOR fold a cycle later. EVERY output of the cluster
 // enters the capture rank — both head faces in full, both valid vectors,
 // `ib_full_q`, `busy_q` and the two fetch-scan exports (`ib_occ_q`,
-// `pend_warp_q`) — so no pin is trimmable and no gate can read zero for the
+// `pend_oh_q`) — so no pin is trimmable and no gate can read zero for the
 // wrong reason. The two fetch-scan exports are pure fan-out of flops the DUT
-// already holds, so capturing them costs the harness 27 flops and the DUT
+// already holds, so capturing them costs the harness 32 flops and the DUT
 // nothing; leaving them dangling would let the fitter trim them and would
 // price a face the machine really reads. The output face is wide and is
 // captured wide: nothing here is narrowed to flatter the number.
@@ -157,7 +157,7 @@ module synth_probe_decode_cluster (
     logic [NW*IB_W-1:0]    hd1_entry_q;
     logic [NW-1:0]         ib_full_q;
     logic [NW-1:0][IB_DEPTH-1:0] ib_occ_q;
-    logic [WARP_W-1:0]     pend_warp_q;
+    logic [NW-1:0]         pend_oh_q;
 
     decode_cluster #(
         .NUM_WARPS   (NW),
@@ -177,7 +177,7 @@ module synth_probe_decode_cluster (
         .hd1_entry_q (hd1_entry_q),
         .ib_full_q   (ib_full_q),
         .ib_occ_q    (ib_occ_q),
-        .pend_warp_q (pend_warp_q),
+        .pend_oh_q   (pend_oh_q),
         .hd_pop      (ctrl_r_q[F_POP +: NW]),
         .rdr_valid   (rdr_valid_q),
         .rdr_warp    (ctrl_r_q[F_RDRW +: WARP_W])
@@ -197,7 +197,7 @@ module synth_probe_decode_cluster (
                                   + NW * IB_W        // hd1_entry_q
                                   + NW               // ib_full_q
                                   + NW * IB_DEPTH    // ib_occ_q
-                                  + WARP_W;          // pend_warp_q
+                                  + NW;              // pend_oh_q
     logic [CAP_W-1:0] out_cap_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -206,7 +206,7 @@ module synth_probe_decode_cluster (
             out_cap_q <= {busy_q,
                           hd0_valid_q, hd0_entry_q,
                           hd1_valid_q, hd1_entry_q,
-                          ib_full_q, ib_occ_q, pend_warp_q};
+                          ib_full_q, ib_occ_q, pend_oh_q};
         end
     end
 

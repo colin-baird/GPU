@@ -2822,7 +2822,7 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
     # in-flight push), so `busy_q` never asserts there and the spec 4.2
     # backpressure hold -- and the empty-register-refills-anyway corner beside
     # it -- can only be presented at the UNIT top, where `busy_q` / `occ_q` /
-    # `pend_warp_q` are driven pins. Both tops, both X modes (rule 5).
+    # `pend_oh_q` are driven pins. Both tops, both X modes (rule 5).
     rtl_read_filelist(_FETCH_UNIT_FILES fetch_unit.f)
     foreach(xmode IN ITEMS 0 unique)
         set(_tb_fu tb_rtl_fetch_unit_x${xmode})

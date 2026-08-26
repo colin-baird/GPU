@@ -22,18 +22,21 @@
 // THE TWO RANKS, AND WHAT EACH CYCLE DECIDES
 //
 // Everything below happens in cycle N off COMMITTED state — the PC file, the
-// residency bits, the round-robin pointer, the fetch register's sideband, and
-// decode's two registered exports (`busy_q`/`pend_warp_q`, `occ_q`). The only
-// combinational inputs are the two backward transients §4.2 and §6.5 define:
-// the ALU's redirect (`rdr_*`) and opcol's retirement pulse (`deact_*`).
+// residency bits, the round-robin pointer and its mask, the fetch register's
+// sideband (including its one-hot warp copy), and decode's two registered
+// exports (`busy_q`/`pend_oh_q`, `occ_q`). The only combinational inputs are
+// the two backward transients §4.2 and §6.5 define: the ALU's redirect
+// (`rdr_*`) and opcol's retirement pulse (`deact_*`).
 //
 //   THE ARRIVING-WORD RANK reads `im_rdata_q` beside `fd_pc_q` and produces
 //   this warp's next PC (`pd_taken` / `pd_next_pc`). Its two consumers are the
 //   PC file's word-arrival write and the address bypass.
 //
-//   THE PICK RANK forms per-warp eligibility, rotates it by the round-robin
-//   pointer, takes the lowest set bit and rotates back, then muxes the winner's
-//   address onto `im_raddr`.
+//   THE PICK RANK forms per-warp eligibility and takes the first eligible warp
+//   at or past the round-robin pointer, else the first eligible overall, as a
+//   one-hot; the one-hot steers ONE AND-OR mux of per-warp address candidates
+//   onto `im_raddr`. Everything the mux selects between is formed off flops in
+//   parallel with the pick, so the pick's tail is the mux and nothing else.
 //
 // ---------------------------------------------------------------------
 // THE DOOMED WORD
@@ -66,7 +69,7 @@
 // a fetch slot on every bubble that coincides with a decode stall.
 //
 // ---------------------------------------------------------------------
-// ELIGIBILITY IS THREE FLOP READS AND A BIT SELECT
+// ELIGIBILITY IS FIVE FLOP BITS INTO ONE LOOKUP
 //
 // §4.2 states the gate arithmetically: warp w is ineligible when
 // `buf.size() + inflight_to_w + 1 > capacity`, where `inflight_to_w` counts
@@ -83,6 +86,20 @@
 // degenerate index (`IB_DEPTH = 2` with `inflight = 2`, which would address
 // below slot 0) is FORCED BLOCKED at elaboration rather than allowed to wrap:
 // `size + 2 + 1 > 2` holds for every size, so blocked is the right constant.
+//
+// BOTH IN-FLIGHT TERMS ARE ONE-HOT FLOPS, NOT DECODED INDICES. The fetch
+// register's warp is kept as `fd_oh_q` beside its binary `fd_warp_q` (same
+// enable, same reset), and decode exports its pending warp as `pend_oh_q`
+// beside `busy_q`. Warp w's in-flight count is then two bit reads, and the
+// whole select above is one lookup over the three occupancy bits and the two
+// in-flight bits — the eligibility head is that lookup plus the conjunction
+// below, two levels. Decoding a binary warp index at the head costs a third
+// level in front of the pick, on the path that ends at the image's address.
+//
+// `in_fd` deliberately omits the doomed term. A doomed word's warp IS the
+// redirected warp, which `rdr_oh` masks out of `elig` regardless, so the
+// omission changes no warp's eligibility; keeping it would put the redirect
+// compare in front of the occupancy lookup for nothing.
 //
 // The `inflight = 2` arm is kept because §4.2 defines the gate that way, but
 // it decides nothing: `inflight[w] = 2` requires a live fetch register AND a
@@ -119,24 +136,33 @@
 // for exactly one cycle, the cycle its own word is arriving, a warp's PC
 // register is stale.
 //
-// The bypass covers exactly that cycle:
+// The bypass covers exactly that cycle, and it is applied PER WARP, AHEAD OF
+// THE PICK, rather than to the pick's result:
 //
-//     addr_sel = (fetch register holds a live word for the selected warp)
-//                  ? pd_next_pc          // the arriving word's next PC
-//                  : pc_q[sel]
+//     addr_cand[w] = fd_oh_q[w] ? pd_next_pc   // w's own word is arriving
+//                               : pc_q[w]
+//     addr_sel     = OR over w of (sel_oh[w] & addr_cand[w])
 //
 // which is what makes this unit cycle-exact with the timing model rather than
 // a divergence: from the cycle after the arrival onward the register itself
 // carries the same value, and during the arrival cycle the bypass supplies it.
+// Every candidate is a function of flops alone, so the candidates form in
+// parallel with the eligibility scan and the pick, and the winner one-hot
+// steers a single AND-OR mux at the tail. The alternative — pick first, encode
+// the winner to a binary index, compare it with the fetch register's warp,
+// then select — puts an encode, a compare and a second mux in series behind
+// the pick, on the path that ends at the image's address setup.
 //
-// The condition is deliberately written as "the arriving word belongs to the
-// warp being selected" rather than "the same warp was selected on consecutive
-// cycles". The two describe the same set, and the former is IDEMPOTENT UNDER A
-// HOLD: a held cycle retains both the word and `fd_pc_q`, so recomputing gives
-// the identical value, and the PC file's arrival write repeats harmlessly.
+// The condition is deliberately written as "the arriving word belongs to warp
+// w" rather than "the same warp was selected on consecutive cycles". The two
+// describe the same set, and the former is IDEMPOTENT UNDER A HOLD: a held
+// cycle retains both the word and `fd_pc_q`, so recomputing gives the
+// identical value, and the PC file's arrival write repeats harmlessly. The
+// doomed term is omitted from the candidate for the reason given under
+// ELIGIBILITY: a doomed word's warp is never the selected one.
 //
-// The full 32-bit add targets a flop (the PC file and `fd_pc_q`); only the low
-// $clog2(IMEM_WORDS)+2 bits reach the RAM's address, so the fast slice of the
+// The full 32-bit adds target a flop (the PC file and `fd_pc_q`); only the low
+// $clog2(IMEM_WORDS)+2 bits reach the RAM's address, so the fast slice of each
 // adder is narrow.
 //
 // ---------------------------------------------------------------------
@@ -244,11 +270,16 @@ module fetch_unit #(
     // ---- decode-side committed state in (REGISTERED backward, §4.2) -------
     // Everything the eligibility scan reads that lives on the decode side.
     // `busy_q` is decode's pending-slot valid: it is BOTH the backpressure
-    // stall and the qualifier on `pend_warp_q`. `occ_q` is the buffer's
-    // committed per-warp valid array, slot 0 = head, packed from the head down
-    // — the invariant the bit select depends on.
+    // stall and the qualifier on `pend_oh_q`, the pending entry's warp as a
+    // one-hot (meaningful only while `busy_q` stands, exactly like decode's
+    // own binary copy). CONTRACT: one bit or none — the real producer sets
+    // exactly one under `busy_q`; all-zero counts no warp in the slot; more
+    // than one bit is off-contract and would block several warps at once.
+    // `occ_q` is the buffer's committed per-warp valid
+    // array, slot 0 = head, packed from the head down — the invariant the bit
+    // select depends on.
     input  logic                               busy_q,
-    input  logic [WARP_W-1:0]                  pend_warp_q,
+    input  logic [NUM_WARPS-1:0]               pend_oh_q,
     input  logic [NUM_WARPS-1:0][IB_DEPTH-1:0] occ_q,
 
     // ---- fetch->decode register out (REGISTERED forward, §4.2) ------------
@@ -312,15 +343,6 @@ module fetch_unit #(
     end
     endgenerate
 
-    // The scan is a barrel rotate at both ends (see THE PICK below), which
-    // requires a power-of-two warp count.
-    localparam int NW_POW2_BAD = ((NUM_WARPS & (NUM_WARPS - 1)) != 0) ? 1 : 0;
-    generate
-    if (NW_POW2_BAD != 0) begin : g_nw_guard
-        fetch_unit_num_warps_must_be_a_power_of_two u_static_assert ();
-    end
-    endgenerate
-
     localparam int unsigned AW = $clog2(IMEM_WORDS);
 
     localparam logic [NUM_WARPS-1:0] WARP_BIT = {{(NUM_WARPS-1){1'b0}}, 1'b1};
@@ -329,7 +351,6 @@ module fetch_unit #(
     localparam logic [WARP_W-1:0]    NW_S     = WARP_W'(NUM_WARPS);
 
     genvar gw;
-    genvar gr;
 
     // =========================================================================
     // Committed state
@@ -337,6 +358,14 @@ module fetch_unit #(
 
     logic [NUM_WARPS-1:0][31:0] pc_q;
     logic [WARP_W-1:0]          rr_q;
+    // Warp w is at or past the pointer: `rr_mask_q[w] = (w >= rr_q)`, kept as
+    // a flop beside the pointer because the pointer's next value is known a
+    // cycle ahead (it advances unconditionally). The scan's rotation is this
+    // mask, and it costs the pick nothing.
+    logic [NUM_WARPS-1:0]       rr_mask_q;
+    // The fetch register's warp as a one-hot, beside the binary `fd_warp_q`:
+    // all-zero exactly when `fd_valid_q` is clear (same enable, same reset).
+    logic [NUM_WARPS-1:0]       fd_oh_q;
 
     // =========================================================================
     // The redirect transient: the doomed word and the shadow clear
@@ -408,12 +437,24 @@ module fetch_unit #(
     // fall-through (its register-indirect target is unknown at fetch time and
     // it is always mispredicted, resolved at execute). Every other word,
     // `SETRPC` and `JOIN` and illegal encodings included, is fall-through.
-    logic [31:0] pd_imm;
+    logic        pd_br_taken;
+    logic [31:0] pc_p4;
+    logic [31:0] pc_pb;
+    logic [31:0] pc_pj;
 
-    assign pd_taken = (pd_is_branch && im_rdata_q[31]) || pd_is_jal;
-    assign pd_imm   = pd_is_jal ? pd_imm_j : pd_imm_b;
+    assign pd_br_taken = pd_is_branch && im_rdata_q[31];
+    assign pd_taken    = pd_br_taken || pd_is_jal;
 
-    assign pd_next_pc = pd_taken ? (fd_pc_q + pd_imm) : (fd_pc_q + 32'd4);
+    // Three adders side by side and ONE select behind them, rather than an
+    // immediate select ahead of one adder: the select terms are opcode
+    // decodes, and this keeps them off the carry chains' inputs. The next PC
+    // is an address candidate (header), so it must be ready when the pick is.
+    assign pc_p4 = fd_pc_q + 32'd4;
+    assign pc_pb = fd_pc_q + pd_imm_b;
+    assign pc_pj = fd_pc_q + pd_imm_j;
+
+    assign pd_next_pc = pd_is_jal   ? pc_pj :
+                        pd_br_taken ? pc_pb : pc_p4;
 
     // =========================================================================
     // The pick rank: eligibility (§4.2)
@@ -443,8 +484,8 @@ module fetch_unit #(
         assign rdr_oh[gw]  = rdr_valid && (rdr_warp == W_IDX);
         assign act_eff[gw] = active_q[gw]
                           && !(deact_valid_q && (deact_warp_q == W_IDX));
-        assign in_pend[gw] = busy_q && (pend_warp_q == W_IDX);
-        assign in_fd[gw]   = fd_live && (fd_warp_q == W_IDX);
+        assign in_pend[gw] = busy_q && pend_oh_q[gw];
+        assign in_fd[gw]   = fd_oh_q[gw];        // no doomed term: header
 
         // One bit of the occupancy vector, steered by the in-flight count.
         assign blocked[gw] =
@@ -460,63 +501,56 @@ module fetch_unit #(
     // The pick rank: the round-robin scan (§4.2)
     // =========================================================================
     //
-    // THE SCAN IS A BARREL ROTATE, AT BOTH ENDS — `warp_scheduler`'s idiom,
-    // and the same reasoning: scan position i inspects warp (rr_q + i) mod
-    // NUM_WARPS, so the eligibility vector is rotated RIGHT by the pointer
-    // before the first-eligible encode and the winner rotated LEFT by the same
-    // amount after it. Computing each position's index separately would put an
-    // add, a conditional subtract and an 8:1 select per position into the cone
-    // twice over; the barrel is log2(NUM_WARPS) ranks of 2:1 mux and it is the
-    // same network read backwards on the way out, so the winner one-hot needs
-    // no index arithmetic and no decoder.
+    // THE SCAN IS TWO FIRST-SET-BIT ENCODES AND A SELECT, IN WARP ORDER. Scan
+    // position i inspects warp (rr_q + i) mod NUM_WARPS, i.e. the first
+    // eligible warp at or past the pointer wins, else the first eligible warp
+    // from zero. The registered mask `rr_mask_q` IS "at or past the pointer",
+    // so the two encodes run side by side over `elig & rr_mask_q` and over
+    // `elig`, and the winner is the first unless it is empty. Neither the
+    // eligibility vector nor the winner is ever rotated: the whole network is
+    // two encodes deep plus one AND-OR, and the winner one-hot is already in
+    // warp order for the address mux below. (A barrel rotate before the encode
+    // and its inverse after it — log2(NUM_WARPS) mux ranks each way — is the
+    // same function at more than twice the depth; that shape measured ~3.6 ns
+    // of the fetch address path on this device before it was replaced.)
+    //
+    // The common encoder's zero-in/zero-out clause is paired with its own
+    // reduction, as its contract requires: `any_hi` selects between the two
+    // encodes, and `fetch_any` qualifies the fetch.
 
-    logic [WARP_W:0][NUM_WARPS-1:0] rot_stage;
-    logic [NUM_WARPS-1:0]           rot_elig;
+    logic [NUM_WARPS-1:0] elig_hi;    // eligible at or past the pointer
+    logic [NUM_WARPS-1:0] pick_hi;
+    logic [NUM_WARPS-1:0] pick_lo;
+    logic                 any_hi;
+    logic                 fetch_any;
+    logic [NUM_WARPS-1:0] sel_oh;
 
-    assign rot_stage[0] = elig;
-    generate
-    for (gr = 0; gr < int'(WARP_W); gr++) begin : g_rot_fwd
-        localparam int unsigned SH = 1 << gr;
-        // Rotate right by SH: bit i takes bit (i + SH) mod NUM_WARPS.
-        assign rot_stage[gr+1] = rr_q[gr]
-            ? {rot_stage[gr][SH-1:0], rot_stage[gr][NUM_WARPS-1:SH]}
-            : rot_stage[gr];
-    end
-    endgenerate
-    assign rot_elig = rot_stage[WARP_W];
+    assign elig_hi   = elig & rr_mask_q;
+    assign any_hi    = |elig_hi;
+    assign fetch_any = |elig;
 
-    // First eligible in scan order. The common encoder's zero-in/zero-out
-    // clause is paired with its own reduction, as its contract requires.
-    logic [NUM_WARPS-1:0] pick_oh;
     prio_lowest_oh #(
         .WIDTH  (NUM_WARPS)
-    ) u_pick (
-        .in_vec (rot_elig),
-        .out_oh (pick_oh)
+    ) u_pick_hi (
+        .in_vec (elig_hi),
+        .out_oh (pick_hi)
     );
 
-    logic fetch_any;
-    assign fetch_any = |rot_elig;
+    prio_lowest_oh #(
+        .WIDTH  (NUM_WARPS)
+    ) u_pick_lo (
+        .in_vec (elig),
+        .out_oh (pick_lo)
+    );
 
-    // The winner, back in warp order: the same barrel network the other way.
-    logic [WARP_W:0][NUM_WARPS-1:0] unrot_stage;
-    logic [NUM_WARPS-1:0]           sel_oh;
+    // One-hot or all-zero: `pick_hi` is all-zero exactly when `any_hi` is
+    // clear, so the OR never merges two winners.
+    assign sel_oh = pick_hi | ({NUM_WARPS{!any_hi}} & pick_lo);
 
-    assign unrot_stage[0] = pick_oh;
-    generate
-    for (gr = 0; gr < int'(WARP_W); gr++) begin : g_rot_rev
-        localparam int unsigned SH = 1 << gr;
-        // Rotate left by SH: bit i takes bit (i - SH) mod NUM_WARPS.
-        assign unrot_stage[gr+1] = rr_q[gr]
-            ? {unrot_stage[gr][NUM_WARPS-1-SH:0],
-               unrot_stage[gr][NUM_WARPS-1:NUM_WARPS-SH]}
-            : unrot_stage[gr];
-    end
-    endgenerate
-    assign sel_oh = unrot_stage[WARP_W];
-
-    // The winner's index. `sel_oh` is one-hot or all-zero, so the priority of
-    // this loop never decides anything; it is an encode, not a select.
+    // The winner's index, for the fetch register's binary sideband only — it
+    // feeds a flop and nothing on the address path. `sel_oh` is one-hot or
+    // all-zero, so the priority of this loop never decides anything; it is an
+    // encode, not a select.
     logic [WARP_W-1:0] sel_warp;
     always_comb begin
         sel_warp = '0;
@@ -535,23 +569,26 @@ module fetch_unit #(
     // The address, and the next-PC bypass (header)
     // =========================================================================
 
-    // The selected warp's committed PC: an AND-OR over the one-hot, so the
-    // pick steers a mux and the PC file needs no read port.
-    logic [31:0] pc_sel;
+    // Per-warp address candidates, each a function of flops alone (header):
+    // the warp whose word is arriving takes the arriving word's next PC, every
+    // other warp its committed PC. Formed in parallel with the pick.
+    logic [NUM_WARPS-1:0][31:0] addr_cand;
+
+    generate
+    for (gw = 0; gw < NUM_WARPS; gw++) begin : g_addr_cand
+        assign addr_cand[gw] = fd_oh_q[gw] ? pd_next_pc : pc_q[gw];
+    end
+    endgenerate
+
+    // The winner's candidate: an AND-OR over the one-hot, so the pick steers
+    // a mux and the PC file needs no read port.
+    logic [31:0] addr_sel;
     always_comb begin
-        pc_sel = '0;
+        addr_sel = '0;
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
-            pc_sel = pc_sel | ({32{sel_oh[w]}} & pc_q[w]);
+            addr_sel = addr_sel | ({32{sel_oh[w]}} & addr_cand[w]);
         end
     end
-
-    // The bypass condition: the arriving word belongs to the warp being
-    // selected, so that warp's PC register is one cycle stale.
-    logic        bypass;
-    logic [31:0] addr_sel;
-
-    assign bypass   = fd_live && (fd_warp_q == sel_warp);
-    assign addr_sel = bypass ? pd_next_pc : pc_sel;
 
     assign im_ren   = fetch_go;
     assign im_raddr = addr_sel[AW+1:2];
@@ -562,11 +599,16 @@ module fetch_unit #(
     // The fetch->decode register's sideband (§4.2)
     // =========================================================================
 
+    // `fd_oh_q` travels with `fd_valid_q`: under `!hold`, `fetch_go` is
+    // `fetch_any`, and `sel_oh` is all-zero exactly when `fetch_any` is clear,
+    // so the one-hot is non-zero precisely while the valid is set.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             fd_valid_q <= 1'b0;
+            fd_oh_q    <= '0;
         end else if (!hold) begin
             fd_valid_q <= fetch_go;
+            fd_oh_q    <= sel_oh;
         end
     end
 
@@ -595,7 +637,7 @@ module fetch_unit #(
         logic deact_hit;
 
         assign lch_hit   = lch_valid && lch_warps[gw];
-        assign arr_hit   = fd_valid_q && (fd_warp_q == W_IDX);
+        assign arr_hit   = fd_oh_q[gw];
         assign deact_hit = deact_valid_q && (deact_warp_q == W_IDX);
 
         // Priority launch > redirect > word arrival (header). The arrival is
@@ -636,19 +678,33 @@ module fetch_unit #(
     // Unconditionally +1 every cycle — successful fetch, skip and backpressure
     // hold alike — which is what makes the scan's starting point rotate
     // uniformly even when warps are skipped. Wrap-safe increment rather than a
-    // mask, so a non-power-of-two NUM_WARPS would still count correctly if the
-    // barrel guard above were ever relaxed.
-    logic [WARP_W:0]   rr_sum;
-    logic [WARP_W-1:0] rr_wrap;
+    // mask, so a non-power-of-two NUM_WARPS counts correctly.
+    //
+    // The "at or past the pointer" mask is committed beside the pointer from
+    // the same next value, so the pick reads it as a flop. Reset pairs with
+    // the pointer's: pointer 0 is "every warp at or past it".
+    logic [WARP_W:0]      rr_sum;
+    logic [WARP_W-1:0]    rr_wrap;
+    logic [WARP_W-1:0]    rr_d;
+    logic [NUM_WARPS-1:0] rr_mask_d;
 
     assign rr_sum  = {1'b0, rr_q} + RR_ONE;
     assign rr_wrap = rr_sum[WARP_W-1:0] - NW_S;
+    assign rr_d    = (rr_sum >= NW_X) ? rr_wrap : rr_sum[WARP_W-1:0];
+
+    always_comb begin
+        for (int unsigned w = 0; w < NUM_WARPS; w++) begin
+            rr_mask_d[w] = (WARP_W'(w) >= rr_d);
+        end
+    end
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            rr_q <= '0;
+            rr_q      <= '0;
+            rr_mask_q <= {NUM_WARPS{1'b1}};
         end else begin
-            rr_q <= (rr_sum >= NW_X) ? rr_wrap : rr_sum[WARP_W-1:0];
+            rr_q      <= rr_d;
+            rr_mask_q <= rr_mask_d;
         end
     end
 
