@@ -1204,7 +1204,7 @@ divide, SFU; the ALU's window reopened for the §6.4 CSR read path and re-closed
 2026-08-17 refit at +0.083, the critical path unmoved). The **warp scheduler + scoreboard**
 are built but NOT settled: the RTL exists
 and passes every mechanical gate, its resources are fit-exact, and its timing campaign is
-still open — at −2.604 ns (m40c) / −2.185 (100 °C) after rounds 10–14 (2026-08-26; next paragraphs) — against the 150 MHz gate. **The front end is built but
+still open — at −2.223 ns (m40c) / −2.218 (100 °C) after rounds 10–15 (2026-08-26; next paragraphs) — against the 150 MHz gate. **The front end is built but
 NOT settled, and BOTH HALVES ARE NOW PARKED RED BY USER DECISION WITH THEIR EXPLORATION WINDOWS
 OPEN — one deliberate posture, not two unrelated failures.** P45 is resources-exact and parked
 at −0.616 after a three-round schedule-free campaign, its residual reading as a structural floor
@@ -1374,6 +1374,25 @@ itself. Every one of the three carries more than a nanosecond on a single net, w
 pre-registered condition for the raised-effort / clustering datapoint. Schedule-free levers still
 visible: the counter-with-increment compare in the round-12 constant-offset form and a
 `dont_merge` replica bank for `ar_valid`; then the P44 refit. Reports: `rtl-warp-scheduler-r14`.
+
+**Round 15 (2026-08-26): the two schedule-free levers on round 14's binders — −2.223 (m40c) /
+−2.218 (100 °C), the campaign best at m40c and a tie at 100 °C; the select recurrence is once
+again the whole residual, now with nothing else within 0.4 ns of it.** Every ELIG-rank counter
+threshold test (TWAIT/CPWAIT against the immediate, the §5.2.1 gather budget, both entries and
+hd1's `+1` variants) is one carry chain with record A's increment as its carry-in
+(`count + ~threshold + inc`, sign bit = verdict), and `act` is replicated per warp as a
+`dont_merge` bank on `wr_valid_q`'s D-input so each warp's record-A cone reads a local copy.
++0.38 / −0.03 over round 14; 4,021 ALM / 7,811 regs, 0/0/0 exact; cycle-identical (TBs unchanged
+in both X modes, 613/613 gates). **What the census says:** the TWAIT-arm family is gone outright,
+the scoreboard set dropped out of the top group, and the worst-100 is the recurrence's three
+captures (`hd_pop` −2.22, `dg_sel_q` −2.21, `arr_oh_q` −2.16) with the next family 0.4 ns behind.
+The loop's head is now its last collected-record consumer — the shared-path correction
+`act && rec_inc[PC_SMEM]` (into `smem_path_ok`/`tsmem_ok`) — behind 1.17 ns of wire on
+`wr_sel_oh_q[7]`, which this fit left at fanout 231; 4.9 of the path's 8.6 ns is interconnect.
+Named next: the shared-path correction as a per-candidate plane (the `pc_q`/`ps_q` shape, one
+more schedule-free round), a `dont_merge` replica bank on the winner one-hot itself, and the
+raised-effort / clustering datapoint that every round since 11 has pointed at; then the P44 refit.
+Reports: `rtl-warp-scheduler-r15`.
 
 **The front end's decode half: BUILT, TIMING PARKED RED, WINDOW OPEN (2026-08-18).**
 `rtl/core/decode_unit.sv`, `rtl/core/instr_buffer.sv` and `rtl/core/decode_cluster.sv` implement
