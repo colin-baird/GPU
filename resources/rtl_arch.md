@@ -3908,6 +3908,26 @@ consumer on exactly the cycle it always was, §4.7 anchors and the pop edge unto
 proven so rather than argued: the same split applied to the exact-reconciliation base passed both
 issue-side TBs completely unchanged in both X modes.
 
+**The record-B corrections read PAIR PLANES, not the collected record.** The two corrections that
+depend on both the previous winner AND the candidate — "B armed the countdown unit this entry
+wants" and "B reserved into the SHLD slot this entry would reserve" — are not formed by deriving
+B's class from `rec_*` and ANDing it against the candidate afterwards. Both operands are known a
+cycle earlier (the candidate entry's class is the ELIG rank's `ev_unit_d`/`ev_sld_d`; the potential
+winner's class is its live verdict `lv_arm`/`lv_blk_shld`), so their pairwise match registers as
+`pc_q[gw][entry][w']` and `ps_q[gw][entry][w']` (128 flops each, under the verdict planes' rank
+gate) and each correction is ONE AND-OR of `wr_sel_oh_q` against flops local to the warp:
+`c_cd = act && |(wr_sel_oh_q & pc_q[gw][k])`, `c_shld_b` likewise. Identity holds term for term
+(`v_unit` is `ev_unit_q[gw][k]` is last cycle's `ev_unit_d[gw][k]`; `rec_arm` under
+`wr_sel_oh_q[w']` is last cycle's `lv_arm[w']`), and no broadcast node stands between the AND-OR
+and the gate that consumes it. The warp-independent corrections (`smem_path_ok`, `tsmem_ok`) still
+read the derived `rec_inc[PC_SMEM]`, one AND-OR of the same depth. The §4.9 release keeps its two
+popcount equalities and the winner's arrival off the pick's tail in the same spirit: the arrival
+is captured PER WARP (`arr_oh_q[w] = run && !flush && sel_oh[w] && lv_barrier[w]`, one AND behind
+`sel_oh`), both equalities register beside it, and the polarity select is a 2:1 of flops at the
+consumer (`rel_eq = |arr_oh_q ? eq_arr_q : eq_noarr_q`). The four occupancy gates' three cap
+thresholds are each ONE constant-offset add whose sign bit is the verdict (`base − (cap − k) ≥ 0`),
+never a sum followed by serial `+1`s and a compare.
+
 **ONE ISSUE PER CYCLE, SUSTAINED, and the design equivalence.** The ranks are fully pipelined: a
 new warp is decided on every non-frozen cycle while the previous decision acts, and the only
 feedback the ELIG rank takes from the later ranks is the bypass — a compare against a register, not

@@ -976,7 +976,7 @@ module warp_scheduler #(
 
     logic                       eq_noarr_q; // the §4.9 equality, one cycle ahead...
     logic                       eq_arr_q;   // ...with the winner's possible arrival
-    logic                       rel_arr_q;  // ...and whether it arrived
+    logic [NUM_WARPS-1:0]       arr_oh_q;   // ...and which warp, if any, arrived
     logic [NUM_WARPS-1:0][11:0] tmem_base_q;
     logic [WARP_W-1:0]          rr_ptr_q;
     logic [NUM_WARPS-1:0]       rr_mask_q;  // warp w is at or past the pointer
@@ -1031,7 +1031,6 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0][DEST_W-1:0] lvr_rd_q;
     logic [NUM_WARPS-1:0][UC_N-1:0]   lvr_arm_q;
     logic [NUM_WARPS-1:0][PC_N-1:0]   lvr_inc_q;
-    logic [NUM_WARPS-1:0]             lvr_blk_shld_q; // its reservation claims the SHLD slot
     logic [NUM_WARPS-1:0]             lvr_dispatch_q;
     logic [NUM_WARPS-1:0]             lvr_set_arm_q;
     logic [NUM_WARPS-1:0]             lvr_linc_q;
@@ -1957,7 +1956,7 @@ module warp_scheduler #(
     // — one AND-OR of B's class one-hot against the constant P1M_* masks. At
     // the shipped offsets every one of these four masks is zero, so the
     // vector elaborates away; the SHLD class — the one whose mask survives
-    // (its MULTIPLY-record bit) — is `blk_shld_b` below, reduced at capture.
+    // (its MULTIPLY-record bit) — is the pair plane `ps_q` in the select loop.
     logic [RC4_N-1:0] b_blocks;
     assign b_blocks[RC_ALU]  = |(if_res & P1M_ALU);
     assign b_blocks[RC_MUL]  = |(if_res & P1M_MUL);
@@ -1977,18 +1976,11 @@ module warp_scheduler #(
     logic tsmem_ok;
     assign tsmem_ok = (act && rec_inc[PC_SMEM]) ? 1'b0 : tsmem_ok_a_q;
 
-    // The SHLD slot, including B's claim on it. B's claim is ONE AND-OR of
-    // flops: whether a warp's reservation would claim the slot
-    // (`|(res_cls & P1M_SHLD)`) is a property of its live verdict alone, so
-    // it is reduced once at capture (`lvr_blk_shld_q`) and read here under
-    // the one-hot, never derived from the collected record and masked after.
-    logic blk_shld_b;
-    logic bm_shld_any;
-    assign blk_shld_b  = act && (|(wr_sel_oh_q & lvr_blk_shld_q));
-    assign bm_shld_any = bm_shld_q || blk_shld_b;
-
-    // B's countdown arming against each candidate's own class is NOT derived
-    // here: see the pair plane `pc_q` in the select loop below.
+    // B's claim on the SHLD slot and B's countdown arming against each
+    // candidate's own class are NOT derived here: both are read from the
+    // pair planes (`ps_q`, `pc_q`) in the select loop below, so each is one
+    // AND-OR of the winner one-hot against flops LOCAL to the candidate — no
+    // collected record, no broadcast node fanning to every warp's gate.
 
     // Which warp record B popped. Every selection pops, so this is exactly
     // "B named this warp" — and it is the same bit the verdict-pair select
@@ -2028,7 +2020,7 @@ module warp_scheduler #(
     // and not ours to predict — one AND at the point of use.
     logic rel_eq;
     logic barrier_release;
-    assign rel_eq          = rel_arr_q ? eq_arr_q : eq_noarr_q;
+    assign rel_eq          = (|arr_oh_q) ? eq_arr_q : eq_noarr_q;
     assign barrier_release = rel_eq && sm_store_path_quiescent_q;
 
     logic [NUM_WARPS-1:0] barrier_scan;
@@ -2057,6 +2049,7 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0] lv_fault_inv;
     logic [NUM_WARPS-1:0] lv_barrier;
     logic [NUM_WARPS-1:0] lv_shadow_set;
+    logic [NUM_WARPS-1:0] lv_blk_shld;
 
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_sel
@@ -2140,14 +2133,26 @@ module warp_scheduler #(
         // whose slot is already taken is DEFERRED a cycle rather than issued
         // unreserved — one warp loses one issue slot instead of the machine
         // losing a whole cycle (§4.3).
+        // B's claim on the slot, from the pair plane: `ps_q[gw][e][w']` is
+        // "entry e of this warp is a reservable SHLD AND warp w' — if it won
+        // last cycle — reserved into the slot", so the term folds the
+        // candidate's own class and needs no broadcast `bm_shld_any` node
+        // between the AND-OR and this warp's gate. `bm_shld_q` (the slot as
+        // the ELIG rank saw it) joins in the same LUT.
+        logic c_shld_b;
+        assign c_shld_b = act && (|(wr_sel_oh_q & (k ? ps_q[gw][1] : ps_q[gw][0])));
+
         logic v_reservable;
         logic v_shld_res;
         logic c_shld_defer;
         assign v_reservable = v_sld && smem_path_ok;
-        assign v_shld_res   = v_reservable && !bm_shld_any;
-        assign c_shld_defer = v_reservable && bm_shld_any;
+        assign v_shld_res   = v_reservable && !bm_shld_q && !c_shld_b;
+        assign c_shld_defer = v_reservable && (bm_shld_q || c_shld_b);
 
-        assign lv_res_cls[gw] = {v_shld_res, v_res4};
+        assign lv_res_cls[gw]  = {v_shld_res, v_res4};
+        // Would this warp's reservation, if it wins, claim the SHLD slot —
+        // the operand the pair plane below pairs every candidate against.
+        assign lv_blk_shld[gw] = |(lv_res_cls[gw] & P1M_SHLD);
 
         // The TMEMRD row-parity gate, the one LIVE producer term (§4.3, §7.1):
         // a TMEMRD whose resolved row parity equals the parity the
@@ -2225,14 +2230,22 @@ module warp_scheduler #(
     // as the verdict planes it pairs with, the plane lets next cycle's
     // countdown correction be one AND-OR of the winner one-hot against flops.
     // no-reset, like `ev_unit_q`: consumed only under `act`.
+    //
+    // `ps_d[gw][e][w']`, the same shape for the SHLD slot: this warp's hd`e`
+    // is a reservable SHLD candidate AND warp w' — if it wins this cycle —
+    // reserves into the slot (`lv_blk_shld`, its live reservation class
+    // against P1M_SHLD).
     logic [NUM_WARPS-1:0][FACE_D-1:0][NUM_WARPS-1:0] pc_d;
     logic [NUM_WARPS-1:0][FACE_D-1:0][NUM_WARPS-1:0] pc_q;
+    logic [NUM_WARPS-1:0][FACE_D-1:0][NUM_WARPS-1:0] ps_d;
+    logic [NUM_WARPS-1:0][FACE_D-1:0][NUM_WARPS-1:0] ps_q;
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_pc_w
         for (gk = 0; gk < int'(FACE_D); gk++) begin : g_pc_e
             always_comb begin
                 for (int unsigned x = 0; x < NUM_WARPS; x++) begin
                     pc_d[gw][gk][x] = |(ev_unit_d[gw][gk] & lv_arm[x]);
+                    ps_d[gw][gk][x] = ev_sld_d[gw][gk] && lv_blk_shld[x];
                 end
             end
         end
@@ -2241,6 +2254,7 @@ module warp_scheduler #(
     always_ff @(posedge clk) begin
         if (run) begin
             pc_q <= pc_d;
+            ps_q <= ps_d;
         end
     end
 
@@ -2341,7 +2355,7 @@ module warp_scheduler #(
     // register or a pin — and that arrival is at most one bit DISJOINT from
     // it (an arriving warp cannot already be parked: the barrier gate would
     // have refused it), so popcount(arrived_d) is `arr_cnt` plus the late
-    // `win_arr` bit and both equalities close before the winner lands.
+    // arrival bit and both equalities close before the winner lands.
     logic [NUM_WARPS-1:0] arr_base;
     assign arr_base = fl_flush ? {NUM_WARPS{1'b0}}
                     : run      ? barrier_scan
@@ -2364,19 +2378,24 @@ module warp_scheduler #(
     assign eq_arr   = (active_cnt != '0)
                    && ((arr_cnt + WCNT_ONE) == active_cnt);
 
-    // The one late term: did the winner arrive at a barrier this cycle?
-    logic win_arr;
-    assign win_arr = do_decide && (|(sel_oh & lv_barrier));
+    // The one late term: did the winner arrive at a barrier this cycle? Kept
+    // PER WARP — one AND behind `sel_oh` per bit, no 8-way OR in the pick's
+    // tail — and reduced where the release reads it. A one-hot winner means
+    // at most one bit is set. `sel_oh` is all-zero when nothing is eligible,
+    // so `run && !fl_flush` is the whole of `do_decide` this needs.
+    logic [NUM_WARPS-1:0] arr_oh_d;
+    assign arr_oh_d = (run && !fl_flush) ? (sel_oh & lv_barrier)
+                                         : {NUM_WARPS{1'b0}};
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             eq_noarr_q <= 1'b0;
             eq_arr_q   <= 1'b0;
-            rel_arr_q  <= 1'b0;
+            arr_oh_q   <= '0;
         end else begin
             eq_noarr_q <= eq_noarr;
             eq_arr_q   <= eq_arr;
-            rel_arr_q  <= win_arr;
+            arr_oh_q   <= arr_oh_d;
         end
     end
 
@@ -2512,28 +2531,29 @@ module warp_scheduler #(
     // label for that cycle too). The raw inputs register in the pick cycle —
     // every warp's scan outcome, the pop one-hot (`hd_pop`, "selected THIS
     // cycle"; `wr_sel_oh_q` holds the LAST winner across idle cycles and is
-    // not that), and the arrival pulse (`win_arr`, captured directly because
-    // the §4.9 release can clear `barrier_q` at the very edge the last
-    // arriver sets it) — and the code is one LUT of flops the cycle after.
+    // not that), and the arrival per warp (`sel_oh & lv_barrier`, captured
+    // directly because the §4.9 release can clear `barrier_q` at the very
+    // edge the last arriver sets it) — and the code is one LUT of flops the
+    // cycle after.
     // Both ranks advance under `run` only, so the freeze holds both and the
     // report lags the decision by exactly one run cycle; a flush clears both.
     logic [NUM_WARPS-1:0][issue_pkg::OUTCOME_W-1:0] dg_outc_q;
     logic [NUM_WARPS-1:0]                           dg_sel_q;
-    logic                                           dg_arr_q;
+    logic [NUM_WARPS-1:0]                           dg_arr_q;
     always_ff @(posedge clk) begin
         if (!rst_n || fl_flush) begin
             dg_outc_q <= '0;
             dg_sel_q  <= '0;
-            dg_arr_q  <= 1'b0;
+            dg_arr_q  <= '0;
             diag_q    <= '0;
         end else if (run) begin
             dg_outc_q <= outc;
             dg_sel_q  <= hd_pop;
-            dg_arr_q  <= win_arr;
+            dg_arr_q  <= sel_oh & lv_barrier;
             for (int unsigned w = 0; w < NUM_WARPS; w++) begin
                 if (dg_sel_q[w]) begin
-                    diag_q[w] <= dg_arr_q ? issue_pkg::ISO_AT_BARRIER
-                                          : issue_pkg::ISO_ISSUED;
+                    diag_q[w] <= dg_arr_q[w] ? issue_pkg::ISO_AT_BARRIER
+                                             : issue_pkg::ISO_ISSUED;
                 end else begin
                     diag_q[w] <= dg_outc_q[w];
                 end
@@ -2583,9 +2603,6 @@ module warp_scheduler #(
             lvr_rd_q        <= lv_rd;
             lvr_arm_q       <= lv_arm;
             lvr_inc_q       <= lv_inc;
-            for (int unsigned w = 0; w < NUM_WARPS; w++) begin
-                lvr_blk_shld_q[w] <= |(lv_res_cls[w] & P1M_SHLD);
-            end
             lvr_dispatch_q  <= lv_dispatch;
             lvr_set_arm_q   <= lv_set_arm;
             lvr_linc_q      <= lv_linc;
