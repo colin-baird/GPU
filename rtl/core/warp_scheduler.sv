@@ -886,8 +886,14 @@ module warp_scheduler #(
     localparam logic [PRED_CD_W-1:0] PRED_CD_ONE = 1;
     localparam logic [PRED_CD_W-1:0] PRED_CD_POP = PRED_CD_W'(issue_pkg::POP_OFF_SHLD + 1);
 
-    localparam logic [CNT_W-1:0] CNT_ONE  = 1;
-    localparam logic [CNT_W-1:0] GATHER_X = CNT_W'(GATHER_ENTRIES);
+    // Threshold-test width: the 12-bit immediate and the counter, plus two
+    // bits so the constant-offset adds never wrap and the sign bit is the
+    // verdict (the counter must fit the immediate's width: the
+    // elaboration-time bound OUTSTANDING_W <= 12 the replication relies on).
+    localparam int unsigned TH_W = 14;
+    localparam logic [TH_W-1:0] TH_ONE        = 1;
+    localparam logic [TH_W-1:0] NEG_GATHER    = TH_W'(-(int'(GATHER_ENTRIES)));
+    localparam logic [TH_W-1:0] NEG_GATHER_M1 = TH_W'(-(int'(GATHER_ENTRIES) - 1));
     localparam logic [LC_W-1:0]  LC_ONE   = 1;
 
     // The §4.3 reserved-WRITEBACK offset in the logical clock's width, stamped
@@ -1019,6 +1025,13 @@ module warp_scheduler #(
     // capture serves only the ACT rank's payload and the per-warp TMEMBASE
     // effect, exactly as before.
     logic                 wr_valid_q;      // a warp was selected
+    // One copy of the validity per warp, sharing `wr_valid_q`'s D-input, so
+    // each warp's record-A cone (`act_w[gw]`) reads a flop of its own instead
+    // of one act-class node fanning to every warp (measured ~1.6 ns of wire
+    // on a fanout-108 net). dont_merge is LOAD-BEARING: the copies are
+    // identical by construction and would otherwise be merged back.
+    (* dont_merge *) logic [NUM_WARPS-1:0] wr_valid_x_q;
+    logic [NUM_WARPS-1:0] act_w;            // `act`, per warp
     logic [NUM_WARPS-1:0] wr_sel_oh_q;     // which one (the ACT rank's select)
 
     // The per-warp live-verdict planes, registered at the pick edge. Each is
@@ -1177,7 +1190,7 @@ module warp_scheduler #(
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_tb_rec
         issue_pkg::ib_entry_t ce;
         assign ce = hd_ent_r[gw*ENT_W +: ENT_W];
-        assign ecall_ret_set[gw] = act && wr_sel_oh_q[gw] && ce.is_ecall;
+        assign ecall_ret_set[gw] = act_w[gw] && wr_sel_oh_q[gw] && ce.is_ecall;
         assign tb_wr_en[gw]    = wr_valid_q && wr_sel_oh_q[gw]
                               && ce.is_tmembase;
         assign tb_imm[gw]      = ce.imm[11:0];
@@ -1231,7 +1244,11 @@ module warp_scheduler #(
     // Which warp record A names, as a one-hot: the record already holds it
     // that way, so the per-warp bypass terms are an AND, not a compare.
     logic [NUM_WARPS-1:0] if_warp_oh;
-    assign if_warp_oh = act ? wr_sel_oh_q : {NUM_WARPS{1'b0}};
+    generate
+    for (gw = 0; gw < NUM_WARPS; gw++) begin : g_if_warp
+        assign if_warp_oh[gw] = act_w[gw] && wr_sel_oh_q[gw];
+    end
+    endgenerate
 
     // =========================================================================
     // The four occupancy gates (§4.3) — ELIG rank, COMMITTED ADDERS ONLY
@@ -1492,19 +1509,26 @@ module warp_scheduler #(
 
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_warp
-        // ---- the per-warp counters, with record A's increment folded in ----
-        logic [CNT_W-1:0] ten_cnt_a;
-        logic [CNT_W-1:0] cpy_cnt_a;
-        logic [CNT_W-1:0] lsu_cnt_a;
+        // ---- the per-warp counters and record A's increment ----------------
         // Warp-LOCAL record-A terms read the per-warp PLANE, not the derived
         // AND-OR: under `if_warp_oh[gw]` the record's fact for this warp IS
         // `lvr_*_q[gw]` — the same three-flop AND the pre-split record read.
-        assign ten_cnt_a = outstanding_tensor_q[gw]
-                         + ((if_warp_oh[gw] && lvr_inc_q[gw][PC_TEN]) ? CNT_ONE : '0);
-        assign cpy_cnt_a = outstanding_copy_q[gw]
-                         + ((if_warp_oh[gw] && lvr_inc_q[gw][PC_CPY]) ? CNT_ONE : '0);
-        assign lsu_cnt_a = outstanding_lsu_q[gw]
-                         + ((if_warp_oh[gw] && lvr_linc_q[gw]) ? CNT_ONE : '0);
+        // The increment is NEVER pre-added: every threshold test below is one
+        // carry chain — `count + ~threshold + inc`, the increment as the
+        // chain's carry-in and the sign bit as the verdict — where a sum, a
+        // serial +1 and a compare measured three chained carries.
+        logic inc_ten;
+        logic inc_cpy;
+        logic inc_lsu;
+        assign inc_ten = if_warp_oh[gw] && lvr_inc_q[gw][PC_TEN];
+        assign inc_cpy = if_warp_oh[gw] && lvr_inc_q[gw][PC_CPY];
+        assign inc_lsu = if_warp_oh[gw] && lvr_linc_q[gw];
+        logic [TH_W-1:0] cnt_ten_x;
+        logic [TH_W-1:0] cnt_cpy_x;
+        logic [TH_W-1:0] cnt_lsu_x;
+        assign cnt_ten_x = {{(TH_W-CNT_W){1'b0}}, outstanding_tensor_q[gw]};
+        assign cnt_cpy_x = {{(TH_W-CNT_W){1'b0}}, outstanding_copy_q[gw]};
+        assign cnt_lsu_x = {{(TH_W-CNT_W){1'b0}}, outstanding_lsu_q[gw]};
 
         // hd0's own contributions, needed by hd1's intra-face bypass.
         logic          h0_set_arm;
@@ -1672,12 +1696,23 @@ module warp_scheduler #(
             // drain. The counter is zero-extended to the immediate's width
             // (OUTSTANDING_W is 8; a counter wider than 12 would make the
             // replication illegal, which is the intended elaboration failure).
+            // `count + inc > imm` is `count + ~imm + inc >= 0` at TH_W bits
+            // (two's complement: ~imm is -imm-1), one chain with the
+            // increment as its carry-in.
+            logic [TH_W-1:0] d_twait;
+            logic [TH_W-1:0] d_cpwait;
+            logic [TH_W-1:0] d_lsu;
+            assign d_twait  = cnt_ten_x + ~{{(TH_W-12){1'b0}}, e.imm[11:0]}
+                            + {{(TH_W-1){1'b0}}, inc_ten};
+            assign d_cpwait = cnt_cpy_x + ~{{(TH_W-12){1'b0}}, e.imm[11:0]}
+                            + {{(TH_W-1){1'b0}}, inc_cpy};
+            // `count + inc >= GATHER_ENTRIES` is `count - GATHER_ENTRIES + inc >= 0`.
+            assign d_lsu    = cnt_lsu_x + NEG_GATHER
+                            + {{(TH_W-1){1'b0}}, inc_lsu};
             logic g_twait;
             logic g_cpwait;
-            assign g_twait  = e.is_twait
-                           && ({{(12-CNT_W){1'b0}}, ten_cnt_a} > e.imm[11:0]);
-            assign g_cpwait = e.is_cpwait
-                           && ({{(12-CNT_W){1'b0}}, cpy_cnt_a} > e.imm[11:0]);
+            assign g_twait  = e.is_twait  && !d_twait[TH_W-1];
+            assign g_cpwait = e.is_cpwait && !d_cpwait[TH_W-1];
 
             // The per-unit structural gate, MINUS the terms record B can flip
             // (the countdowns, the four occupancy verdicts and the SHLD
@@ -1699,7 +1734,7 @@ module warp_scheduler #(
                                 // cadence is shared by global and shared ops.
                                 g_struct = 1'b1;
                             end else if (glob && (GATHER_ENTRIES != 0)
-                                         && (lsu_cnt_a >= GATHER_X)) begin
+                                         && !d_lsu[TH_W-1]) begin
                                 // (1b) The warp's own §5.2.1 memory budget,
                                 // not the unit: held here so the successor
                                 // blocks only its own warp.
@@ -1839,15 +1874,25 @@ module warp_scheduler #(
                      && ((h0_rd == e1.rs1) || (h0_rd == e1.rs2)
                          || (h1_wb && (h0_rd == e1.rd)));
 
+        // hd0's own +1 folded into the threshold, off the chain's inputs:
+        // `count + inc + 1 > imm` is `count + ~(imm - 1) + inc >= 0`, and
+        // `imm - 1` is arithmetic on the entry field alone (early, and exact
+        // at imm == 0: ~(-1) is 0, so the test is `count + inc >= 0`, true).
+        logic [TH_W-1:0] imm1_m1;
+        logic [TH_W-1:0] d1_twait;
+        logic [TH_W-1:0] d1_cpwait;
+        logic [TH_W-1:0] d1_lsu;
+        assign imm1_m1  = {{(TH_W-12){1'b0}}, e1.imm[11:0]} - TH_ONE;
+        assign d1_twait  = cnt_ten_x + ~imm1_m1 + {{(TH_W-1){1'b0}}, inc_ten};
+        assign d1_cpwait = cnt_cpy_x + ~imm1_m1 + {{(TH_W-1){1'b0}}, inc_cpy};
+        assign d1_lsu    = cnt_lsu_x + NEG_GATHER_M1 + {{(TH_W-1){1'b0}}, inc_lsu};
         logic sw_twait;
         logic sw_cpwait;
         logic sw_lsu;
-        assign sw_twait = e1.is_twait && h0_inc_ten
-                       && ({{(12-CNT_W){1'b0}}, (ten_cnt_a + CNT_ONE)} > e1.imm[11:0]);
-        assign sw_cpwait = e1.is_cpwait && h0_inc_cpy
-                        && ({{(12-CNT_W){1'b0}}, (cpy_cnt_a + CNT_ONE)} > e1.imm[11:0]);
-        assign sw_lsu = h1_glob && h0_linc && (GATHER_ENTRIES != 0)
-                     && ((lsu_cnt_a + CNT_ONE) >= GATHER_X);
+        assign sw_twait  = e1.is_twait  && h0_inc_ten && !d1_twait[TH_W-1];
+        assign sw_cpwait = e1.is_cpwait && h0_inc_cpy && !d1_cpwait[TH_W-1];
+        assign sw_lsu    = h1_glob && h0_linc && (GATHER_ENTRIES != 0)
+                        && !d1_lsu[TH_W-1];
 
         assign sw_raw_d[gw]    = sw_raw;
         assign sw_twait_d[gw]  = sw_twait;
@@ -2116,7 +2161,7 @@ module warp_scheduler #(
         // last cycle's `ev_unit_d[gw][k]`, and `rec_arm` under `wr_sel_oh_q[w']`
         // IS last cycle's `lv_arm[w']`.
         logic c_cd;
-        assign c_cd = act && (|(wr_sel_oh_q & (k ? pc_q[gw][1] : pc_q[gw][0])));
+        assign c_cd = act_w[gw] && (|(wr_sel_oh_q & (k ? pc_q[gw][1] : pc_q[gw][0])));
 
         // The bitmap half: B's reservation stands one §4.7 cycle beyond this
         // candidate's own slot.
@@ -2140,7 +2185,7 @@ module warp_scheduler #(
         // between the AND-OR and this warp's gate. `bm_shld_q` (the slot as
         // the ELIG rank saw it) joins in the same LUT.
         logic c_shld_b;
-        assign c_shld_b = act && (|(wr_sel_oh_q & (k ? ps_q[gw][1] : ps_q[gw][0])));
+        assign c_shld_b = act_w[gw] && (|(wr_sel_oh_q & (k ? ps_q[gw][1] : ps_q[gw][0])));
 
         logic v_reservable;
         logic v_shld_res;
@@ -2578,9 +2623,11 @@ module warp_scheduler #(
     // The winner record.
     always_ff @(posedge clk) begin
         if (!rst_n || fl_flush) begin
-            wr_valid_q <= 1'b0;
+            wr_valid_q   <= 1'b0;
+            wr_valid_x_q <= '0;
         end else if (run) begin
-            wr_valid_q <= do_decide;
+            wr_valid_q   <= do_decide;
+            wr_valid_x_q <= {NUM_WARPS{do_decide}};
         end
     end
 
@@ -2624,6 +2671,11 @@ module warp_scheduler #(
     // as of the flushed state.
     logic act_dispatch;
     assign act          = run && wr_valid_q && !fl_flush;
+    generate
+    for (gw = 0; gw < NUM_WARPS; gw++) begin : g_act_w
+        assign act_w[gw] = run && wr_valid_x_q[gw] && !fl_flush;
+    end
+    endgenerate
     assign act_dispatch = act && rec_dispatch;
 
     // The winner's entry, out of the CAPTURED face. One 8:1 select over a
