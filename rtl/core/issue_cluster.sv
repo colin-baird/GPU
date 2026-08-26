@@ -54,8 +54,8 @@
 // a single driver. The index map is GLOBAL to the composition; the five
 // consumers that live here take:
 //
-//   0  `u_opcol` — also the arbiter's own selected-face mux, and the index
-//      every level re-exports as its single-bit observable
+//   0  `u_opcol` — also the index every level re-exports as its single-bit
+//      observable
 //   1  `u_ws`            the warp scheduler's TOTAL freeze
 //   2  `u_alu`           the ALU's ranks and JOIN drain advance
 //   3  `u_div`           the divide (its `dv_take` clear is exempt)
@@ -70,10 +70,11 @@
 // via `stall_idx()` — the map stays written the one way, and the collapse is
 // a width choice made at the top.
 //
-// The one-cycle lag is covered by the fixed units' SKID ranks: `alu_unit`
-// carries `fxs_*` beside `fx_*`, and the two un-composed fixed clients present
-// theirs at this boundary as `mul_fxs_*` / `sfu_fxs_*`. This node packs all
-// three client-major exactly as it packs `fx_*`.
+// The one-cycle lag is covered inside each fixed unit, which selects between
+// its result rank and the held rank behind it under its own stall replica and
+// presents ONE face. `alu_unit` drives its face from inside this node; the two
+// un-composed fixed clients present theirs at this boundary as `mul_fx_*` /
+// `sfu_fx_*`. This node packs all three client-major for the arbiter.
 //
 // ALMOST NO LOGIC LIVES HERE. The non-instantiation statements are the packed
 // client-major assembly of the arbiter's three-wide fixed-client vectors
@@ -266,46 +267,34 @@ module issue_cluster #(
     input  logic [dispatch_pkg::WARP_W-1:0]        swb_warp_q,
     input  logic [dispatch_pkg::DEST_W-1:0]        swb_dest_q,
     input  logic [dispatch_pkg::OPERAND_W-1:0]     swb_data_q,
-    // The two UNUSED fixed clients, each pin-for-pin its unit's `fx_*` RESULT
-    // rank and `fxs_*` SKID rank (`multiply_unit`, `sfu_unit`): normally idle,
-    // and bound by the §4.3 bitmap discipline whenever driven (header). Named
-    // for the unit rather than by a one-letter tag so they cannot be confused
-    // with the arbiter's packed `fx_*` / `fxs_*` vectors.
-    input  logic                                   mul_fx_valid_q,
-    input  logic [dispatch_pkg::WARP_W-1:0]        mul_fx_warp_q,
-    input  logic [dispatch_pkg::DEST_W-1:0]        mul_fx_dest_q,
-    input  logic [dispatch_pkg::LANES-1:0]         mul_fx_mask_q,
-    input  logic [dispatch_pkg::OPERAND_W-1:0]     mul_fx_data_q,
-    input  logic                                   mul_fxs_valid_q,
-    input  logic [dispatch_pkg::WARP_W-1:0]        mul_fxs_warp_q,
-    input  logic [dispatch_pkg::DEST_W-1:0]        mul_fxs_dest_q,
-    input  logic [dispatch_pkg::LANES-1:0]         mul_fxs_mask_q,
-    input  logic [dispatch_pkg::OPERAND_W-1:0]     mul_fxs_data_q,
-    input  logic                                   sfu_fx_valid_q,
-    input  logic [dispatch_pkg::WARP_W-1:0]        sfu_fx_warp_q,
-    input  logic [dispatch_pkg::DEST_W-1:0]        sfu_fx_dest_q,
-    input  logic [dispatch_pkg::LANES-1:0]         sfu_fx_mask_q,
-    input  logic [dispatch_pkg::OPERAND_W-1:0]     sfu_fx_data_q,
-    input  logic                                   sfu_fxs_valid_q,
-    input  logic [dispatch_pkg::WARP_W-1:0]        sfu_fxs_warp_q,
-    input  logic [dispatch_pkg::DEST_W-1:0]        sfu_fxs_dest_q,
-    input  logic [dispatch_pkg::LANES-1:0]         sfu_fxs_mask_q,
-    input  logic [dispatch_pkg::OPERAND_W-1:0]     sfu_fxs_data_q,
+    // The two UNUSED fixed clients, each pin-for-pin its unit's SELECTED
+    // `fx_*` face (`multiply_unit`, `sfu_unit`, COMBINATIONAL forward out of
+    // the unit's own 2:1 rank select): normally idle, and bound by the §4.3
+    // bitmap discipline whenever driven (header). Named for the unit rather
+    // than by a one-letter tag so they cannot be confused with the arbiter's
+    // packed `fx_*` vectors.
+    input  logic                                   mul_fx_valid,
+    input  logic [dispatch_pkg::WARP_W-1:0]        mul_fx_warp,
+    input  logic [dispatch_pkg::DEST_W-1:0]        mul_fx_dest,
+    input  logic [dispatch_pkg::LANES-1:0]         mul_fx_mask,
+    input  logic [dispatch_pkg::OPERAND_W-1:0]     mul_fx_data,
+    input  logic                                   sfu_fx_valid,
+    input  logic [dispatch_pkg::WARP_W-1:0]        sfu_fx_warp,
+    input  logic [dispatch_pkg::DEST_W-1:0]        sfu_fx_dest,
+    input  logic [dispatch_pkg::LANES-1:0]         sfu_fx_mask,
+    input  logic [dispatch_pkg::OPERAND_W-1:0]     sfu_fx_data,
 
     // ---- writeback observability / grants out ----------------------------
     // The client grants (COMBINATIONAL backward, each ILLEGAL while its
     // face's valid is low) and the arbiter-side state the §4.7 ≤1-due
-    // invariant is written over: the packed fixed-client valid vectors (index
+    // invariant is written over: the packed fixed-client valid vector (index
     // FIXED_ALU is the composed ALU's, the other two the pins above) and the
-    // divide's completion slot. `fx_valid_q` is the result-rank set and
-    // `fxs_valid_q` the skid-rank set; the invariant is one-hot-or-zero on the
-    // SELECTED set, which is the skid set while frozen and the result set
-    // otherwise (`wb_arbiter` header).
+    // divide's completion slot. `fx_valid` is the units' SELECTED faces, and
+    // the invariant is one-hot-or-zero over it (`wb_arbiter` header).
     output logic                                   wbr_accept,
     output logic                                   swb_take,
     output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_take,
-    output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_valid_q,
-    output logic [dispatch_pkg::NUM_FIXED-1:0]     fxs_valid_q,
+    output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_valid,
     output logic                                   dv_valid_q,
     output logic                                   dv_due_q,
     output logic                                   dv_take,
@@ -413,18 +402,13 @@ module issue_cluster #(
     end
     endgenerate
 
-    // ---- alu_unit → wb_arbiter, the FIXED_ALU client slices ----------------
-    // The result rank and the skid rank it shadows (§4.7).
-    logic                               alu_fx_valid_q;
-    logic [dispatch_pkg::WARP_W-1:0]    alu_fx_warp_q;
-    logic [dispatch_pkg::DEST_W-1:0]    alu_fx_dest_q;
-    logic [dispatch_pkg::LANES-1:0]     alu_fx_mask_q;
-    logic [dispatch_pkg::OPERAND_W-1:0] alu_fx_data_q;
-    logic                               alu_fxs_valid_q;
-    logic [dispatch_pkg::WARP_W-1:0]    alu_fxs_warp_q;
-    logic [dispatch_pkg::DEST_W-1:0]    alu_fxs_dest_q;
-    logic [dispatch_pkg::LANES-1:0]     alu_fxs_mask_q;
-    logic [dispatch_pkg::OPERAND_W-1:0] alu_fxs_data_q;
+    // ---- alu_unit → wb_arbiter, the FIXED_ALU client slice -----------------
+    // The unit's selected face (§4.7).
+    logic                               alu_fx_valid;
+    logic [dispatch_pkg::WARP_W-1:0]    alu_fx_warp;
+    logic [dispatch_pkg::DEST_W-1:0]    alu_fx_dest;
+    logic [dispatch_pkg::LANES-1:0]     alu_fx_mask;
+    logic [dispatch_pkg::OPERAND_W-1:0] alu_fx_data;
 
     // ---- divide_unit → wb_arbiter, the dv_* completion slot ----------------
     logic [dispatch_pkg::WARP_W-1:0]    dv_warp_q;
@@ -434,28 +418,17 @@ module issue_cluster #(
 
     // The arbiter's packed client-major fixed vectors (§4.7): client i lives
     // at [i*W +: W], so the concatenation runs SFU, MUL, ALU from the high
-    // end — `dispatch_pkg::FIXED_ALU/FIXED_MUL/FIXED_SFU` = 0/1/2. The skid
-    // vectors pack identically, so one index reads both sets the same way.
-    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::WARP_W-1:0]    fx_warp_q;
-    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::DEST_W-1:0]    fx_dest_q;
-    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::LANES-1:0]     fx_mask_q;
-    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::OPERAND_W-1:0] fx_data_q;
-    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::WARP_W-1:0]    fxs_warp_q;
-    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::DEST_W-1:0]    fxs_dest_q;
-    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::LANES-1:0]     fxs_mask_q;
-    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::OPERAND_W-1:0] fxs_data_q;
+    // end — `dispatch_pkg::FIXED_ALU/FIXED_MUL/FIXED_SFU` = 0/1/2.
+    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::WARP_W-1:0]    fx_warp;
+    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::DEST_W-1:0]    fx_dest;
+    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::LANES-1:0]     fx_mask;
+    logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::OPERAND_W-1:0] fx_data;
 
-    assign fx_valid_q = {sfu_fx_valid_q, mul_fx_valid_q, alu_fx_valid_q};
-    assign fx_warp_q  = {sfu_fx_warp_q,  mul_fx_warp_q,  alu_fx_warp_q};
-    assign fx_dest_q  = {sfu_fx_dest_q,  mul_fx_dest_q,  alu_fx_dest_q};
-    assign fx_mask_q  = {sfu_fx_mask_q,  mul_fx_mask_q,  alu_fx_mask_q};
-    assign fx_data_q  = {sfu_fx_data_q,  mul_fx_data_q,  alu_fx_data_q};
-
-    assign fxs_valid_q = {sfu_fxs_valid_q, mul_fxs_valid_q, alu_fxs_valid_q};
-    assign fxs_warp_q  = {sfu_fxs_warp_q,  mul_fxs_warp_q,  alu_fxs_warp_q};
-    assign fxs_dest_q  = {sfu_fxs_dest_q,  mul_fxs_dest_q,  alu_fxs_dest_q};
-    assign fxs_mask_q  = {sfu_fxs_mask_q,  mul_fxs_mask_q,  alu_fxs_mask_q};
-    assign fxs_data_q  = {sfu_fxs_data_q,  mul_fxs_data_q,  alu_fxs_data_q};
+    assign fx_valid = {sfu_fx_valid, mul_fx_valid, alu_fx_valid};
+    assign fx_warp  = {sfu_fx_warp,  mul_fx_warp,  alu_fx_warp};
+    assign fx_dest  = {sfu_fx_dest,  mul_fx_dest,  alu_fx_dest};
+    assign fx_mask  = {sfu_fx_mask,  mul_fx_mask,  alu_fx_mask};
+    assign fx_data  = {sfu_fx_data,  mul_fx_data,  alu_fx_data};
 
     // =========================================================================
     // The issue stage (§4.3) and its state block (§8)
@@ -638,16 +611,11 @@ module issue_cluster #(
         .swb_warp_q    (swb_warp_q),
         .swb_dest_q    (swb_dest_q),
         .swb_data_q    (swb_data_q),
-        .fx_valid_q    (fx_valid_q),
-        .fx_warp_q     (fx_warp_q),
-        .fx_dest_q     (fx_dest_q),
-        .fx_mask_q     (fx_mask_q),
-        .fx_data_q     (fx_data_q),
-        .fxs_valid_q   (fxs_valid_q),
-        .fxs_warp_q    (fxs_warp_q),
-        .fxs_dest_q    (fxs_dest_q),
-        .fxs_mask_q    (fxs_mask_q),
-        .fxs_data_q    (fxs_data_q),
+        .fx_valid      (fx_valid),
+        .fx_warp       (fx_warp),
+        .fx_dest       (fx_dest),
+        .fx_mask       (fx_mask),
+        .fx_data       (fx_data),
         .dv_valid_q    (dv_valid_q),
         .dv_due_q      (dv_due_q),
         .dv_warp_q     (dv_warp_q),
@@ -764,16 +732,11 @@ module issue_cluster #(
         .dv_push_other_pc     (dv_push_other_pc),
         .dv_push_other_mask   (dv_push_other_mask),
         .dv_push_restore_mask (dv_push_restore_mask),
-        .fx_valid_q           (alu_fx_valid_q),
-        .fx_warp_q            (alu_fx_warp_q),
-        .fx_dest_q            (alu_fx_dest_q),
-        .fx_mask_q            (alu_fx_mask_q),
-        .fx_data_q            (alu_fx_data_q),
-        .fxs_valid_q          (alu_fxs_valid_q),
-        .fxs_warp_q           (alu_fxs_warp_q),
-        .fxs_dest_q           (alu_fxs_dest_q),
-        .fxs_mask_q           (alu_fxs_mask_q),
-        .fxs_data_q           (alu_fxs_data_q),
+        .fx_valid             (alu_fx_valid),
+        .fx_warp              (alu_fx_warp),
+        .fx_dest              (alu_fx_dest),
+        .fx_mask              (alu_fx_mask),
+        .fx_data              (alu_fx_data),
         .wb_stall_q           (wb_stall_q[stall_idx(WB_STALL_ALU)]),
         .was_frozen_q         (was_frozen_q)
     );

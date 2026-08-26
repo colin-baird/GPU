@@ -1,9 +1,10 @@
 // synth_probe_wb_arbiter — standalone fit probe (P33) for the writeback
-// arbiter (spec sec 4.7): the single-winner priority lattice over the
-// result-rank and skid-rank fixed faces, the one-hot AND-OR winner mux
-// (~9 sources x 1,024 b into the GPRF write drive — THE watch cone), the
-// REGISTERED writeback stall and its replica bank, and the registered
-// cmt_*/was_frozen_q rank.
+// arbiter (spec sec 4.7): the single-winner priority lattice over the six
+// client faces, the one-hot AND-OR winner mux (~6 sources x 1,024 b into
+// the GPRF write drive — THE watch cone), the REGISTERED writeback stall
+// and its replica bank, and the registered cmt_*/was_frozen_q rank. The
+// sec 4.7 rank selection lives in the fixed units, which hand this module
+// one already-selected face each, so the lattice prices six arms.
 //
 // WHAT THIS PROBE EXISTS TO ANSWER. Three things.
 //
@@ -14,9 +15,9 @@
 //
 //   2. THE ALM COST OF THE WINNER MUX, measured not bracketed (the standing
 //      select-network lesson: only a fit prices width). The expected shape
-//      is ~9 x 1,024 one-hot AND-OR into the write-port capture — six
-//      sources plus the three skid-rank arms the registered stall brings —
-//      plus the narrow field muxes; the register count is dominated by the
+//      is ~6 x 1,024 one-hot AND-OR into the write-port capture — one arm
+//      per client face — plus the narrow field muxes; the register count
+//      is dominated by the
 //      HARNESS (the stimulus-chain flops that keep every client face an
 //      independent registered source — see expected.json), and the DUT's
 //      own rank is 42 bits plus the stall replica bank and its history bit.
@@ -36,8 +37,7 @@
 // slice of a shift register; the DATA faces slice one long chain at
 // disjoint offsets, so every bit is its own flop and no two faces share a
 // source (sharing would let the fitter collapse the AND-OR the probe exists
-// to price). The skid faces are driven exactly like the result faces, off
-// their own chain, so all nine winner-mux arms are real and independently
+// to price), which makes all six winner-mux arms real and independently
 // placeable. STALL_REPL stays at its default of 1 here: this is the leaf,
 // and the replica count is a composition choice measured where the
 // consumers are. Outputs fold through a two-stage XOR tree, the whole stall
@@ -68,11 +68,7 @@ module synth_probe_wb_arbiter (
     localparam int unsigned F_FX_WARP  = F_FX_V + NFIX;
     localparam int unsigned F_FX_DEST  = F_FX_WARP + NFIX * WARP_W;
     localparam int unsigned F_FX_MASK  = F_FX_DEST + NFIX * DEST_W;
-    localparam int unsigned F_FXS_V    = F_FX_MASK + NFIX * LANES;
-    localparam int unsigned F_FXS_WARP = F_FXS_V + NFIX;
-    localparam int unsigned F_FXS_DEST = F_FXS_WARP + NFIX * WARP_W;
-    localparam int unsigned F_FXS_MASK = F_FXS_DEST + NFIX * DEST_W;
-    localparam int unsigned F_DV_WARP  = F_FXS_MASK + NFIX * LANES;
+    localparam int unsigned F_DV_WARP  = F_FX_MASK + NFIX * LANES;
     localparam int unsigned F_DV_DEST  = F_DV_WARP + WARP_W;
     localparam int unsigned F_DV_MASK  = F_DV_DEST + DEST_W;
     localparam int unsigned CTRL_W     = F_DV_MASK + LANES;
@@ -100,26 +96,20 @@ module synth_probe_wb_arbiter (
     end
 
     // ---- wide stimulus: disjoint slices per data face ----------------------
-    // TWO chains, seeded from different control taps: the result-rank set
-    // (and the two LDST faces) on one, the skid ranks on the other. Every
-    // bit is still its own flop and no two faces share a source; the split
-    // keeps each shift register under the lint replication limit.
+    // One chain, sliced at disjoint offsets: every bit is its own flop and
+    // no two faces share a source.
     localparam int unsigned D_WBR   = 0;
     localparam int unsigned D_SWB   = D_WBR + OPERAND_W;
     localparam int unsigned D_FX    = D_SWB + OPERAND_W;
     localparam int unsigned D_DV    = D_FX + NFIX * OPERAND_W;
     localparam int unsigned DATA_W  = D_DV + OPERAND_W;            // 6144
-    localparam int unsigned SDATA_W = NFIX * OPERAND_W;            // 3072
 
-    logic [DATA_W-1:0]  data_q;
-    logic [SDATA_W-1:0] sdata_q;
+    logic [DATA_W-1:0] data_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            data_q  <= '0;
-            sdata_q <= '0;
+            data_q <= '0;
         end else begin
-            data_q  <= {data_q[DATA_W-2:0], ctrl_q[13]};
-            sdata_q <= {sdata_q[SDATA_W-2:0], ctrl_q[19]};
+            data_q <= {data_q[DATA_W-2:0], ctrl_q[13]};
         end
     end
 
@@ -154,16 +144,11 @@ module synth_probe_wb_arbiter (
         .swb_warp_q    (ctrl_q[F_SWB_WARP +: WARP_W]),
         .swb_dest_q    (ctrl_q[F_SWB_DEST +: DEST_W]),
         .swb_data_q    (data_q[D_SWB +: OPERAND_W]),
-        .fx_valid_q    (ctrl_q[F_FX_V +: NFIX]),
-        .fx_warp_q     (ctrl_q[F_FX_WARP +: NFIX*WARP_W]),
-        .fx_dest_q     (ctrl_q[F_FX_DEST +: NFIX*DEST_W]),
-        .fx_mask_q     (ctrl_q[F_FX_MASK +: NFIX*LANES]),
-        .fx_data_q     (data_q[D_FX +: NFIX*OPERAND_W]),
-        .fxs_valid_q   (ctrl_q[F_FXS_V +: NFIX]),
-        .fxs_warp_q    (ctrl_q[F_FXS_WARP +: NFIX*WARP_W]),
-        .fxs_dest_q    (ctrl_q[F_FXS_DEST +: NFIX*DEST_W]),
-        .fxs_mask_q    (ctrl_q[F_FXS_MASK +: NFIX*LANES]),
-        .fxs_data_q    (sdata_q),
+        .fx_valid      (ctrl_q[F_FX_V +: NFIX]),
+        .fx_warp       (ctrl_q[F_FX_WARP +: NFIX*WARP_W]),
+        .fx_dest       (ctrl_q[F_FX_DEST +: NFIX*DEST_W]),
+        .fx_mask       (ctrl_q[F_FX_MASK +: NFIX*LANES]),
+        .fx_data       (data_q[D_FX +: NFIX*OPERAND_W]),
         .dv_valid_q    (dv_v_q),
         .dv_due_q      (dv_due_q),
         .dv_warp_q     (ctrl_q[F_DV_WARP +: WARP_W]),

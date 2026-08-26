@@ -72,19 +72,21 @@
 //     pops only on the FROZEN cycles that follow it. A TB that forbade a pop
 //     on the equation's own cycle would pass against a DUT that consumed the
 //     stall combinationally.
-//   - THE SELECTED FIXED SET IS THE SKID RANK WHILE FROZEN. `fx_valid_q` is
-//     the three units' result ranks and `fxs_valid_q` their skid ranks; §4.7's
-//     ≤1-due invariant is a property of the SELECTED set, and a selected fixed
-//     client may coincide with a due divide only while the freeze is high.
+//   - EACH FIXED UNIT EXPORTS ONE SELECTED FACE. A unit presents its skid
+//     rank while the freeze is high and its result rank while it is low, so
+//     `fx_valid` — the cluster's packed export — IS the selected set. §4.7's
+//     ≤1-due invariant is a property of that set, and a valid fixed face may
+//     coincide with a due divide only while the freeze is high.
 //
-// THE TWO UN-COMPOSED FIXED CLIENTS CARRY BOTH RANKS. `mul_fx_*`/`sfu_fx_*`
-// are the result ranks the units overwrite on every unfrozen edge — the
-// overwrite IS the consume — and `mul_fxs_*`/`sfu_fxs_*` the skid ranks that
-// copy them on the same edges, so an entry an LDST preempted during the
-// stall's one cycle of lag is held rather than discarded. The models below
-// advance on that edge and NEVER on `fx_take` (which no unit consumes), and
-// the TB asserts the consequence directly: every modeled result wins the port
-// exactly once, in issue order, from one rank or the other.
+// THE TWO UN-COMPOSED FIXED CLIENTS SELECT LIKE THE REAL ONES. Behind
+// `mul_fx_*`/`sfu_fx_*` the models below keep both ranks — a result rank
+// overwritten on every unfrozen edge (the overwrite IS the consume) and a skid
+// rank copying it on the same edge, so an entry an LDST preempted during the
+// stall's one cycle of lag is held rather than discarded — and drive whichever
+// of the two the freeze selects onto the single face. The models advance on
+// that edge and NEVER on `fx_take` (which no unit consumes), and the TB
+// asserts the consequence directly: every modeled result wins the port exactly
+// once, in issue order, from one rank or the other.
 //
 // THE HEAD FACE IS TWO ENTRIES DEEP (spec §4.2/§4.3): hd0 is the warp's next
 // instruction and hd1 the one behind it, and ONE POP ADVANCES THE PAIR BY ONE.
@@ -188,13 +190,15 @@ struct Armed {
 // offset (MULTIPLY: spacing 8, offset 15), so two results can be in flight;
 // their slots are distinct and ordered, so the head is always the earliest.
 //
-// The face is TWO RANKS (§4.7). `fx` is the result rank, written at the
+// TWO RANKS BEHIND ONE FACE (§4.7). `fx` is the result rank, written at the
 // unfrozen edge the result matures on and overwritten at the next unfrozen
 // edge — the overwrite is the consume. `fxs` is the skid rank, copying `fx` on
-// every unfrozen edge (valid unconditionally, payload under `fx_valid`), so it
-// holds exactly what the overwrite would have discarded during the stall's one
-// cycle of lag. Neither rank moves on a grant: `fx_take` is observability, and
-// a unit that advanced on it would need a take pin the spec does not give it.
+// every unfrozen edge (valid unconditionally, payload under the result rank's
+// valid), so it holds exactly what the overwrite would have discarded during
+// the stall's one cycle of lag. The unit presents ONE of them on its face —
+// the skid while frozen, the result rank while not. Neither rank moves on a
+// grant: `fx_take` is observability, and a unit that advanced on it would need
+// a take pin the spec does not give it.
 struct FixedModel {
     std::deque<Armed> q;
     bool fx_valid = false;
@@ -222,8 +226,7 @@ struct Obs {
     bool eq = false;          // the stall equation stood this cycle
     uint32_t wb_stall_q = 0;
     bool was_frozen_q = false;
-    uint32_t fx_valid_q = 0;
-    uint32_t fxs_valid_q = 0;
+    uint32_t fx_valid = 0;
     uint32_t fx_take = 0;
     bool dv_take = false;
 };
@@ -363,26 +366,16 @@ public:
         d.swb_warp_q = 0;
         d.swb_dest_q = 0;
         for (int i = 0; i < kLanes; i++) d.swb_data_q[i] = 0;
-        d.mul_fx_valid_q = 0;
-        d.mul_fx_warp_q = 0;
-        d.mul_fx_dest_q = 0;
-        d.mul_fx_mask_q = 0;
-        for (int i = 0; i < kLanes; i++) d.mul_fx_data_q[i] = 0;
-        d.mul_fxs_valid_q = 0;
-        d.mul_fxs_warp_q = 0;
-        d.mul_fxs_dest_q = 0;
-        d.mul_fxs_mask_q = 0;
-        for (int i = 0; i < kLanes; i++) d.mul_fxs_data_q[i] = 0;
-        d.sfu_fx_valid_q = 0;
-        d.sfu_fx_warp_q = 0;
-        d.sfu_fx_dest_q = 0;
-        d.sfu_fx_mask_q = 0;
-        for (int i = 0; i < kLanes; i++) d.sfu_fx_data_q[i] = 0;
-        d.sfu_fxs_valid_q = 0;
-        d.sfu_fxs_warp_q = 0;
-        d.sfu_fxs_dest_q = 0;
-        d.sfu_fxs_mask_q = 0;
-        for (int i = 0; i < kLanes; i++) d.sfu_fxs_data_q[i] = 0;
+        d.mul_fx_valid = 0;
+        d.mul_fx_warp = 0;
+        d.mul_fx_dest = 0;
+        d.mul_fx_mask = 0;
+        for (int i = 0; i < kLanes; i++) d.mul_fx_data[i] = 0;
+        d.sfu_fx_valid = 0;
+        d.sfu_fx_warp = 0;
+        d.sfu_fx_dest = 0;
+        d.sfu_fx_mask = 0;
+        for (int i = 0; i < kLanes; i++) d.sfu_fx_data[i] = 0;
     }
 
     void reset() {
@@ -485,9 +478,9 @@ public:
             FAIL("was_frozen_q is not the previous cycle's freeze");
         }
 
-        // The SELECTED fixed set — the skid ranks while frozen, the result
-        // ranks otherwise.
-        const uint32_t sel = frozen ? d.fxs_valid_q : d.fx_valid_q;
+        // The SELECTED fixed set: `fx_valid` already IS it — each unit
+        // presents its skid rank while frozen and its result rank otherwise.
+        const uint32_t sel = d.fx_valid;
         const bool div_due = d.dv_valid_q && d.dv_due_q;
         if (__builtin_popcount(sel) > 1) {
             INFO("cycle " << cycle << " frozen " << frozen << " sel=" << sel);
@@ -508,7 +501,7 @@ public:
     // NEXT cycle.
     bool stall_equation(bool frozen) const {
         const bool ldst = d.wbr_valid_q != 0 || d.swb_valid_q != 0;
-        const uint32_t sel = frozen ? d.fxs_valid_q : d.fx_valid_q;
+        const uint32_t sel = d.fx_valid;
         const bool div_due = d.dv_valid_q && d.dv_due_q;
         return ldst && (sel != 0u || div_due);
     }
@@ -574,6 +567,10 @@ public:
     // =====================================================================
 
     void drive() {
+        // This cycle's freeze, read off the arbiter's registered output: the
+        // fixed units' face selection is a function of it (§4.7), and a flop
+        // output is stable before the combinational drive settles.
+        const bool frozen = d.wb_stall_q != 0;
         face.clear();
         for (int w = 0; w < kNumWarps; w++) {
             const bool v0 = head_valid(w);
@@ -617,23 +614,19 @@ public:
             dispatch_tb::set_wide(d.swb_data_q, smem_pkt.data);
         }
 
-        drive_face(fixed[0].fx_valid, fixed[0].fx.p, d.mul_fx_valid_q,
-                   d.mul_fx_warp_q, d.mul_fx_dest_q, d.mul_fx_mask_q,
-                   d.mul_fx_data_q);
-        drive_face(fixed[0].fxs_valid, fixed[0].fxs.p, d.mul_fxs_valid_q,
-                   d.mul_fxs_warp_q, d.mul_fxs_dest_q, d.mul_fxs_mask_q,
-                   d.mul_fxs_data_q);
-        drive_face(fixed[1].fx_valid, fixed[1].fx.p, d.sfu_fx_valid_q,
-                   d.sfu_fx_warp_q, d.sfu_fx_dest_q, d.sfu_fx_mask_q,
-                   d.sfu_fx_data_q);
-        drive_face(fixed[1].fxs_valid, fixed[1].fxs.p, d.sfu_fxs_valid_q,
-                   d.sfu_fxs_warp_q, d.sfu_fxs_dest_q, d.sfu_fxs_mask_q,
-                   d.sfu_fxs_data_q);
+        // The SELECTED face of each modeled unit: the skid rank while the
+        // domain reads the freeze, the result rank while it does not.
+        drive_face(frozen ? fixed[0].fxs_valid : fixed[0].fx_valid,
+                   (frozen ? fixed[0].fxs : fixed[0].fx).p,
+                   d.mul_fx_valid, d.mul_fx_warp, d.mul_fx_dest,
+                   d.mul_fx_mask, d.mul_fx_data);
+        drive_face(frozen ? fixed[1].fxs_valid : fixed[1].fx_valid,
+                   (frozen ? fixed[1].fxs : fixed[1].fx).p,
+                   d.sfu_fx_valid, d.sfu_fx_warp, d.sfu_fx_dest,
+                   d.sfu_fx_mask, d.sfu_fx_data);
     }
 
-    // One §4.7 fixed client face — a result rank or a skid rank; they are
-    // pin-for-pin identical, which is what lets the arbiter select between
-    // them with one mux.
+    // One §4.7 fixed client face — whichever rank the unit selected.
     template <typename DataPort>
     void drive_face(bool valid, const Packet& p, uint8_t& pv, uint8_t& pw,
                     uint8_t& pd, uint32_t& pm, DataPort& pdata) {
@@ -738,8 +731,7 @@ public:
         o.frozen = d.wb_stall_q != 0;
         o.wb_stall_q = d.wb_stall_q;
         o.was_frozen_q = d.was_frozen_q != 0;
-        o.fx_valid_q = d.fx_valid_q;
-        o.fxs_valid_q = d.fxs_valid_q;
+        o.fx_valid = d.fx_valid;
         o.fx_take = d.fx_take;
         o.dv_take = d.dv_take != 0;
 
@@ -975,8 +967,7 @@ TEST_CASE("issue_cluster: reset leaves the loop quiet", "[rtl][issue_cluster]") 
     h.steps(4);
     CHECK(h.d.is_valid_q == 0);
     CHECK(h.d.dp_valid_q == 0);
-    CHECK(h.d.fx_valid_q == 0);
-    CHECK(h.d.fxs_valid_q == 0);
+    CHECK(h.d.fx_valid == 0);
     CHECK(h.d.dv_valid_q == 0);
     CHECK(h.d.dv_busy_q == 0);
     CHECK(h.d.cmt_valid_q == 0);
@@ -1193,22 +1184,21 @@ TEST_CASE("issue_cluster: a real writeback stall freezes the barrier release "
     CHECK(o.pop_warp == 7);
     CHECK(o.frozen == false);
     CHECK(o.eq);
-    CHECK(o.fx_valid_q == 1u);        // the due result, in the result rank
-    CHECK(o.fxs_valid_q == 0u);
+    CHECK(o.fx_valid == 1u);          // the due result, on the ALU's face
     CHECK(o.fx_take == 0u);           // preempted, not granted
 
     // A+8 onward: the freeze lands one cycle after the equation and the
     // release scan cannot run while it holds. The preempted result has moved
     // to the ALU's SKID rank — its result rank advanced at A+7's edge, exactly
-    // as it does on every unfrozen edge — and nothing follows it there.
+    // as it does on every unfrozen edge, and nothing follows it there — so the
+    // ALU's face, now selecting the skid, still carries it.
     const int kFrozenLen = 5;
     for (int i = 0; i < kFrozenLen; i++) {
         INFO("frozen cycle " << i << " (absolute " << h.cycle << ")");
         o = h.step();
         CHECK(o.frozen);
         CHECK(o.popped == false);
-        CHECK(o.fxs_valid_q == 1u);   // the ALU's result held, not lost
-        CHECK(o.fx_valid_q == 0u);
+        CHECK(o.fx_valid == 1u);      // the ALU's result held, not lost
         CHECK(o.fx_take == 0u);       // the gather still owns the port
     }
 

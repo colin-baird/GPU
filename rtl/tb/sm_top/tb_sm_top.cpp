@@ -44,9 +44,9 @@
 //   ONE REDIRECT PER CYCLE (§4.2), and the two claimants are disjoint.
 //
 //   AT MOST ONE WRITEBACK GRANT, and the gather always wins tier 1 (§4.7). A
-//   fixed grant names a client valid on the SELECTED face — the skid rank
-//   `fxs_*` while the registered stall is high, the result rank `fx_*` while it
-//   is low.
+//   fixed grant names a client valid on `fx_valid` — each unit exports one
+//   already-selected face, its skid rank while the registered stall is high
+//   and its result rank while it is low.
 //
 //   THE STALL IS REGISTERED (§4.7). `wb_stall_q` on cycle w is the §4.7 stall
 //   equation evaluated on cycle w-1, over the four faces this node exports in
@@ -254,15 +254,12 @@ public:
     }
 
     // §4.7's arbiter view, recomputed from the faces this node exports: an
-    // LDST-typed source presenting, the SELECTED fixed face (the skid rank
-    // while frozen, the result rank while not), and a divide whose reserved
-    // slot is this cycle.
+    // LDST-typed source presenting, the fixed units' SELECTED faces (each unit
+    // picks its own rank, so `fx_valid` already is that set), and a divide
+    // whose reserved slot is this cycle.
     bool frozen() const { return d.wb_stall_q != 0; }
     bool ldst_present() const { return d.gwb_valid_q || d.swb_valid_q; }
-    uint32_t sel_valid() const {
-        return frozen() ? static_cast<uint32_t>(d.fxs_valid_q)
-                        : static_cast<uint32_t>(d.fx_valid_q);
-    }
+    uint32_t sel_valid() const { return static_cast<uint32_t>(d.fx_valid); }
     bool div_due() const { return d.dv_valid_q && d.dv_due_q; }
     bool stall_equation() const {
         return ldst_present() && ((sel_valid() != 0u) || div_due());
@@ -302,20 +299,18 @@ public:
             INFO("cycle " << cycle);
             FAIL("the gather file presented and did not win tier 1");
         }
-        // §4.7's selected face: at most one fixed client on it, and a fixed
+        // §4.7's selected face: $onehot0 over the exported set, and a fixed
         // grant names a client the arbiter is actually presenting.
         const uint32_t sel = sel_valid();
         if (__builtin_popcount(sel) > 1) {
             INFO("cycle " << cycle << " frozen=" << frozen()
-                          << " fx_valid_q=" << int(d.fx_valid_q)
-                          << " fxs_valid_q=" << int(d.fxs_valid_q));
+                          << " fx_valid=" << int(d.fx_valid));
             FAIL("more than one fixed client presented on the selected face");
         }
         if ((static_cast<uint32_t>(d.fx_take) & ~sel) != 0u) {
             INFO("cycle " << cycle << " frozen=" << frozen()
                           << " fx_take=" << int(d.fx_take)
-                          << " fx_valid_q=" << int(d.fx_valid_q)
-                          << " fxs_valid_q=" << int(d.fxs_valid_q));
+                          << " fx_valid=" << int(d.fx_valid));
             FAIL("a fixed grant named a client the arbiter was not presenting");
         }
         if (sel != 0u && div_due() && !frozen()) {
@@ -456,13 +451,13 @@ public:
     // (§4.7's ALU 6).
     void settle() { steps(16); }
 
-    // BOTH fixed ranks, once the pipeline is empty. `fx_valid_q` alone can
-    // read empty with an entry still owed on the SKID rank behind it, and a
-    // stale skid copy sitting behind a live result rank is legal in flight —
-    // so only a drained machine can be held to both being clear.
+    // The fixed writeback faces, once the pipeline is empty. A live skid
+    // entry can only ever be presented on a frozen cycle, so an unfrozen,
+    // empty face on a drained machine says both ranks are clear: nothing is
+    // owed a port cycle.
     void check_fixed_ranks_drained() const {
-        CHECK(d.fx_valid_q == 0u);
-        CHECK(d.fxs_valid_q == 0u);
+        CHECK(d.wb_stall_q == 0);
+        CHECK(d.fx_valid == 0u);
     }
 
     const Disp* find(uint32_t warp, uint32_t pc) const {
@@ -555,15 +550,13 @@ TEST_CASE("SmTop: reset leaves the whole SM idle and the memory face quiet",
 
     CHECK(m.d.dp_valid_q == 0);
     CHECK(m.d.hd0_valid_q == 0u);
-    // §4.7's freeze and both writeback ranks are resettable state (rule 5): an
-    // idle machine holds nothing on the result rank or the skid rank behind
-    // it, and the freeze is not armed. `fxs_valid_q` is the one of the three
-    // an X-initialised flop could carry silently, because nothing downstream
-    // reads it while the arbiter is unfrozen.
+    // §4.7's freeze and the fixed writeback face are resettable state
+    // (rule 5): an idle machine presents nothing and the freeze is not armed.
+    // With the freeze checked low here, an empty face also covers the skid
+    // rank behind it — a live skid can only be presented on a frozen cycle.
     CHECK(m.d.wb_stall_q == 0);
     CHECK(m.d.rdr_valid == 0);
-    CHECK(m.d.fx_valid_q == 0u);
-    CHECK(m.d.fxs_valid_q == 0u);
+    CHECK(m.d.fx_valid == 0u);
     CHECK(m.d.gwb_valid_q == 0);
     CHECK(m.d.swb_valid_q == 0);
     CHECK(m.stall_cycles == 0u);

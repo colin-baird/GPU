@@ -448,13 +448,14 @@ bool SmTopHarness::machine_quiet() const {
         dut_.smem_store_quiescent_q && !dut_.copy_busy_q && dut_.tensor_empty &&
         !dut_.tmem_zero_busy_q && !dut_.any_outstanding_tensor &&
         !dut_.any_outstanding_copy && !dut_.any_outstanding_lsu;
-    // Both fixed ranks count: a result preempted at a stall boundary leaves
-    // the result rank on the next unfrozen edge and is drained from the SKID
-    // rank, so `fx_valid_q` alone can read empty with the entry still owed.
+    // `fx_valid` is the fixed units' SELECTED faces (§4.7) — each unit's skid
+    // rank on a frozen cycle, its result rank otherwise. A live skid entry
+    // exists only on frozen cycles, so on any cycle this machine could be
+    // quiescent the selected face is a complete view of what the fixed units
+    // still owe the port: an empty face there means both ranks are empty.
     const bool pipe_quiet = !dut_.dp_valid_q && !dut_.cmt_valid_q &&
                             !dut_.gwb_valid_q && !dut_.swb_valid_q &&
-                            !dut_.fx_valid_q && !dut_.fxs_valid_q &&
-                            !dut_.dv_valid_q &&
+                            !dut_.fx_valid && !dut_.dv_valid_q &&
                             !dut_.dv_busy_q && dut_.hd_pop == 0;
     const bool bus_quiet =
         !dut_.avl_read && !dut_.avl_write && bfm_.rd_jobs.empty();

@@ -16,10 +16,10 @@
 // identical one-rank replicas of the stall equation, and every domain member
 // holds its state at the edge ending the cycle it reads one of them high.
 // The only member here is `opcol`, which takes replica 0 — the same index
-// the arbiter's own selected-face mux and this node's export use. The three
-// fixed units' SKID ranks (`fxs_*`) are TB-driven at this boundary beside
-// their result ranks, packed identically; the arbiter selects between the
-// two by the registered stall.
+// this node's export uses. Each fixed unit selects between its own result
+// and held ranks under its own replica and presents ONE face, so `fx_*` at
+// this boundary is already the entry the cycle owes the port; the TB drives
+// it directly.
 module opcol_wb_cluster #(
     // Stall-flop replicas (§4.7). One per freeze-domain consumer; this
     // spine has exactly one (`opcol`). Behaviourally identical for any
@@ -55,19 +55,13 @@ module opcol_wb_cluster #(
     input  logic [dispatch_pkg::WARP_W-1:0]        swb_warp_q,
     input  logic [dispatch_pkg::DEST_W-1:0]        swb_dest_q,
     input  logic [dispatch_pkg::OPERAND_W-1:0]     swb_data_q,
-    input  logic [dispatch_pkg::NUM_FIXED-1:0]     fx_valid_q,
-    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::WARP_W-1:0]    fx_warp_q,
-    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::DEST_W-1:0]    fx_dest_q,
-    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::LANES-1:0]     fx_mask_q,
-    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::OPERAND_W-1:0] fx_data_q,
-    // The same three units' SKID ranks — the previous contents of the result
-    // ranks, packed identically. The arbiter presents these while the domain
-    // is frozen and the result ranks otherwise (`wb_arbiter` header).
-    input  logic [dispatch_pkg::NUM_FIXED-1:0]     fxs_valid_q,
-    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::WARP_W-1:0]    fxs_warp_q,
-    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::DEST_W-1:0]    fxs_dest_q,
-    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::LANES-1:0]     fxs_mask_q,
-    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::OPERAND_W-1:0] fxs_data_q,
+    // The three fixed units' SELECTED faces (COMBINATIONAL forward from each
+    // unit's own 2:1 rank select, `wb_arbiter` header), packed client-major.
+    input  logic [dispatch_pkg::NUM_FIXED-1:0]     fx_valid,
+    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::WARP_W-1:0]    fx_warp,
+    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::DEST_W-1:0]    fx_dest,
+    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::LANES-1:0]     fx_mask,
+    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::OPERAND_W-1:0] fx_data,
     input  logic                                   dv_valid_q,
     input  logic                                   dv_due_q,
     input  logic [dispatch_pkg::WARP_W-1:0]        dv_warp_q,
@@ -163,16 +157,11 @@ module opcol_wb_cluster #(
         .swb_warp_q    (swb_warp_q),
         .swb_dest_q    (swb_dest_q),
         .swb_data_q    (swb_data_q),
-        .fx_valid_q    (fx_valid_q),
-        .fx_warp_q     (fx_warp_q),
-        .fx_dest_q     (fx_dest_q),
-        .fx_mask_q     (fx_mask_q),
-        .fx_data_q     (fx_data_q),
-        .fxs_valid_q   (fxs_valid_q),
-        .fxs_warp_q    (fxs_warp_q),
-        .fxs_dest_q    (fxs_dest_q),
-        .fxs_mask_q    (fxs_mask_q),
-        .fxs_data_q    (fxs_data_q),
+        .fx_valid      (fx_valid),
+        .fx_warp       (fx_warp),
+        .fx_dest       (fx_dest),
+        .fx_mask       (fx_mask),
+        .fx_data       (fx_data),
         .dv_valid_q    (dv_valid_q),
         .dv_due_q      (dv_due_q),
         .dv_warp_q     (dv_warp_q),

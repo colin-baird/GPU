@@ -30,8 +30,9 @@
 //
 // The freeze is REGISTERED backward: `wb_stall_q` arrives from the arbiter's
 // flop bank, so each unit's stall pin is a plain registered input here and
-// each unit's skid rank (`fxs_*`) is captured beside its result rank, so
-// neither is swept out of the composed ALM number.
+// each unit's two writeback ranks and the sec 4.7 face select between them
+// are all captured off its single `fx_*` pin, so none of them is swept out
+// of the composed ALM number.
 //
 // HARNESS SHAPE — the standing probe rules (the P35 idiom): shift-chain
 // stimulus, a dont_merge input re-rank, direct output capture ranks, a
@@ -143,16 +144,11 @@ module synth_probe_dsp_pressure3 (
     end
 
     // ---- DUT 1: the multiply unit ------------------------------------------
-    logic                 m_fx_valid_q;
-    logic [WARP_W-1:0]    m_fx_warp_q;
-    logic [DEST_W-1:0]    m_fx_dest_q;
-    logic [LANES-1:0]     m_fx_mask_q;
-    logic [OPERAND_W-1:0] m_fx_data_q;
-    logic                 m_fxs_valid_q;
-    logic [WARP_W-1:0]    m_fxs_warp_q;
-    logic [DEST_W-1:0]    m_fxs_dest_q;
-    logic [LANES-1:0]     m_fxs_mask_q;
-    logic [OPERAND_W-1:0] m_fxs_data_q;
+    logic                 m_fx_valid;
+    logic [WARP_W-1:0]    m_fx_warp;
+    logic [DEST_W-1:0]    m_fx_dest;
+    logic [LANES-1:0]     m_fx_mask;
+    logic [OPERAND_W-1:0] m_fx_data;
 
     multiply_unit u_mul (
         .clk         (clk),
@@ -162,30 +158,20 @@ module synth_probe_dsp_pressure3 (
                           bundle_r_q[B_MUL +: BUNDLE_W])),
         .dp_rs1_q    (data_r_q[D_MRS1 +: OPERAND_W]),
         .dp_rs2_q    (data_r_q[D_MRS2 +: OPERAND_W]),
-        .fx_valid_q  (m_fx_valid_q),
-        .fx_warp_q   (m_fx_warp_q),
-        .fx_dest_q   (m_fx_dest_q),
-        .fx_mask_q   (m_fx_mask_q),
-        .fx_data_q   (m_fx_data_q),
-        .fxs_valid_q (m_fxs_valid_q),
-        .fxs_warp_q  (m_fxs_warp_q),
-        .fxs_dest_q  (m_fxs_dest_q),
-        .fxs_mask_q  (m_fxs_mask_q),
-        .fxs_data_q  (m_fxs_data_q),
+        .fx_valid    (m_fx_valid),
+        .fx_warp     (m_fx_warp),
+        .fx_dest     (m_fx_dest),
+        .fx_mask     (m_fx_mask),
+        .fx_data     (m_fx_data),
         .wb_stall_q  (m_stall_q)
     );
 
     // ---- DUT 2: the SFU unit ------------------------------------------------
-    logic                 s_fx_valid_q;
-    logic [WARP_W-1:0]    s_fx_warp_q;
-    logic [DEST_W-1:0]    s_fx_dest_q;
-    logic [LANES-1:0]     s_fx_mask_q;
-    logic [OPERAND_W-1:0] s_fx_data_q;
-    logic                 s_fxs_valid_q;
-    logic [WARP_W-1:0]    s_fxs_warp_q;
-    logic [DEST_W-1:0]    s_fxs_dest_q;
-    logic [LANES-1:0]     s_fxs_mask_q;
-    logic [OPERAND_W-1:0] s_fxs_data_q;
+    logic                 s_fx_valid;
+    logic [WARP_W-1:0]    s_fx_warp;
+    logic [DEST_W-1:0]    s_fx_dest;
+    logic [LANES-1:0]     s_fx_mask;
+    logic [OPERAND_W-1:0] s_fx_data;
 
     sfu_unit u_sfu (
         .clk         (clk),
@@ -198,16 +184,11 @@ module synth_probe_dsp_pressure3 (
         .tl_wen      (tl_wen_q),
         .tl_addr     (data_r_q[D_TLA +: LD_ADDR_W]),
         .tl_data     (data_r_q[D_TLD +: WORD_W]),
-        .fx_valid_q  (s_fx_valid_q),
-        .fx_warp_q   (s_fx_warp_q),
-        .fx_dest_q   (s_fx_dest_q),
-        .fx_mask_q   (s_fx_mask_q),
-        .fx_data_q   (s_fx_data_q),
-        .fxs_valid_q (s_fxs_valid_q),
-        .fxs_warp_q  (s_fxs_warp_q),
-        .fxs_dest_q  (s_fxs_dest_q),
-        .fxs_mask_q  (s_fxs_mask_q),
-        .fxs_data_q  (s_fxs_data_q),
+        .fx_valid    (s_fx_valid),
+        .fx_warp     (s_fx_warp),
+        .fx_dest     (s_fx_dest),
+        .fx_mask     (s_fx_mask),
+        .fx_data     (s_fx_data),
         .wb_stall_q  (s_stall_q)
     );
 
@@ -233,20 +214,16 @@ module synth_probe_dsp_pressure3 (
 
     // ---- output capture rank + fold ----------------------------------------
     localparam int unsigned FX_CAP_W = 1 + WARP_W + DEST_W + LANES + OPERAND_W;
-    localparam int unsigned CAP_W    = 4 * FX_CAP_W + 1 + 4 + 1 + OUT_ROW_W;
+    localparam int unsigned CAP_W    = 2 * FX_CAP_W + 1 + 4 + 1 + OUT_ROW_W;
     logic [CAP_W-1:0] out_cap_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             out_cap_q <= '0;
         end else begin
-            out_cap_q <= {m_fx_valid_q, m_fx_warp_q, m_fx_dest_q, m_fx_mask_q,
-                          m_fx_data_q,
-                          m_fxs_valid_q, m_fxs_warp_q, m_fxs_dest_q,
-                          m_fxs_mask_q, m_fxs_data_q,
-                          s_fx_valid_q, s_fx_warp_q, s_fx_dest_q, s_fx_mask_q,
-                          s_fx_data_q,
-                          s_fxs_valid_q, s_fxs_warp_q, s_fxs_dest_q,
-                          s_fxs_mask_q, s_fxs_data_q,
+            out_cap_q <= {m_fx_valid, m_fx_warp, m_fx_dest, m_fx_mask,
+                          m_fx_data,
+                          s_fx_valid, s_fx_warp, s_fx_dest, s_fx_mask,
+                          s_fx_data,
                           out_row_valid_q, out_row_idx_q, out_row_last_q,
                           out_row_data_q};
         end

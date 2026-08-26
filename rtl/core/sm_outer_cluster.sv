@@ -44,8 +44,8 @@
 //
 // THE FIXED CLIENT ARRAY IS NOW FULL. `issue_cluster`'s two UNUSED fixed
 // writeback clients were the ones `multiply_unit` and `sfu_unit` own, and they
-// are wired to those units here — both ranks each, the `fx_*` result rank and
-// the `fxs_*` skid rank behind it. Nothing drives them from outside any more:
+// are wired to those units here — one `fx_*` face each, the unit's own select
+// over its result and skid ranks. Nothing drives them from outside:
 // the §4.3 binding bitmap's discipline — present only at the slot the issue
 // that produced the result reserved — is enforced by the real units against
 // the real bitmap, which is the second mechanical contract this node buys.
@@ -263,13 +263,12 @@ module sm_outer_cluster #(
     // ---- writeback grants / arbiter state out (§4.7) ----------------------
     // The client grants (COMBINATIONAL backward, each ILLEGAL while its
     // face's valid is low) and the arbiter-side state the §4.7 <=1-due
-    // invariant is written over. `fx_valid_q` is now the FULL three-wide
+    // invariant is written over. `fx_valid` is the FULL three-wide
     // vector of composed clients (ALU / MULTIPLY / SFU).
     output logic                                   wbr_accept,
     output logic                                   swb_take,
     output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_take,
-    output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_valid_q,
-    output logic [dispatch_pkg::NUM_FIXED-1:0]     fxs_valid_q,
+    output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_valid,
     output logic                                   dv_valid_q,
     output logic                                   dv_due_q,
     output logic                                   dv_take,
@@ -421,27 +420,18 @@ module sm_outer_cluster #(
     endgenerate
 
     // ---- the two composed fixed writeback clients (INTERNAL) ---------------
-    // Each unit's result rank and the skid rank behind it (§4.7).
-    logic                               mul_fx_valid_q;
-    logic [dispatch_pkg::WARP_W-1:0]    mul_fx_warp_q;
-    logic [dispatch_pkg::DEST_W-1:0]    mul_fx_dest_q;
-    logic [dispatch_pkg::LANES-1:0]     mul_fx_mask_q;
-    logic [dispatch_pkg::OPERAND_W-1:0] mul_fx_data_q;
-    logic                               mul_fxs_valid_q;
-    logic [dispatch_pkg::WARP_W-1:0]    mul_fxs_warp_q;
-    logic [dispatch_pkg::DEST_W-1:0]    mul_fxs_dest_q;
-    logic [dispatch_pkg::LANES-1:0]     mul_fxs_mask_q;
-    logic [dispatch_pkg::OPERAND_W-1:0] mul_fxs_data_q;
-    logic                               sfu_fx_valid_q;
-    logic [dispatch_pkg::WARP_W-1:0]    sfu_fx_warp_q;
-    logic [dispatch_pkg::DEST_W-1:0]    sfu_fx_dest_q;
-    logic [dispatch_pkg::LANES-1:0]     sfu_fx_mask_q;
-    logic [dispatch_pkg::OPERAND_W-1:0] sfu_fx_data_q;
-    logic                               sfu_fxs_valid_q;
-    logic [dispatch_pkg::WARP_W-1:0]    sfu_fxs_warp_q;
-    logic [dispatch_pkg::DEST_W-1:0]    sfu_fxs_dest_q;
-    logic [dispatch_pkg::LANES-1:0]     sfu_fxs_mask_q;
-    logic [dispatch_pkg::OPERAND_W-1:0] sfu_fxs_data_q;
+    // Each unit's SELECTED face — its own 2:1 over the result and skid ranks
+    // behind it (§4.7).
+    logic                               mul_fx_valid;
+    logic [dispatch_pkg::WARP_W-1:0]    mul_fx_warp;
+    logic [dispatch_pkg::DEST_W-1:0]    mul_fx_dest;
+    logic [dispatch_pkg::LANES-1:0]     mul_fx_mask;
+    logic [dispatch_pkg::OPERAND_W-1:0] mul_fx_data;
+    logic                               sfu_fx_valid;
+    logic [dispatch_pkg::WARP_W-1:0]    sfu_fx_warp;
+    logic [dispatch_pkg::DEST_W-1:0]    sfu_fx_dest;
+    logic [dispatch_pkg::LANES-1:0]     sfu_fx_mask;
+    logic [dispatch_pkg::OPERAND_W-1:0] sfu_fx_data;
 
     // =========================================================================
     // THE GLUE: §4.2's single redirect channel (header)
@@ -585,31 +575,20 @@ module sm_outer_cluster #(
         .swb_warp_q                (swb_warp_q),
         .swb_dest_q                (swb_dest_q),
         .swb_data_q                (swb_data_q),
-        .mul_fx_valid_q            (mul_fx_valid_q),
-        .mul_fx_warp_q             (mul_fx_warp_q),
-        .mul_fx_dest_q             (mul_fx_dest_q),
-        .mul_fx_mask_q             (mul_fx_mask_q),
-        .mul_fx_data_q             (mul_fx_data_q),
-        .mul_fxs_valid_q           (mul_fxs_valid_q),
-        .mul_fxs_warp_q            (mul_fxs_warp_q),
-        .mul_fxs_dest_q            (mul_fxs_dest_q),
-        .mul_fxs_mask_q            (mul_fxs_mask_q),
-        .mul_fxs_data_q            (mul_fxs_data_q),
-        .sfu_fx_valid_q            (sfu_fx_valid_q),
-        .sfu_fx_warp_q             (sfu_fx_warp_q),
-        .sfu_fx_dest_q             (sfu_fx_dest_q),
-        .sfu_fx_mask_q             (sfu_fx_mask_q),
-        .sfu_fx_data_q             (sfu_fx_data_q),
-        .sfu_fxs_valid_q           (sfu_fxs_valid_q),
-        .sfu_fxs_warp_q            (sfu_fxs_warp_q),
-        .sfu_fxs_dest_q            (sfu_fxs_dest_q),
-        .sfu_fxs_mask_q            (sfu_fxs_mask_q),
-        .sfu_fxs_data_q            (sfu_fxs_data_q),
+        .mul_fx_valid              (mul_fx_valid),
+        .mul_fx_warp               (mul_fx_warp),
+        .mul_fx_dest               (mul_fx_dest),
+        .mul_fx_mask               (mul_fx_mask),
+        .mul_fx_data               (mul_fx_data),
+        .sfu_fx_valid              (sfu_fx_valid),
+        .sfu_fx_warp               (sfu_fx_warp),
+        .sfu_fx_dest               (sfu_fx_dest),
+        .sfu_fx_mask               (sfu_fx_mask),
+        .sfu_fx_data               (sfu_fx_data),
         .wbr_accept                (wbr_accept),
         .swb_take                  (swb_take),
         .fx_take                   (fx_take),
-        .fx_valid_q                (fx_valid_q),
-        .fxs_valid_q               (fxs_valid_q),
+        .fx_valid                  (fx_valid),
         .dv_valid_q                (dv_valid_q),
         .dv_due_q                  (dv_due_q),
         .dv_take                   (dv_take),
@@ -693,9 +672,9 @@ module sm_outer_cluster #(
     // =========================================================================
     // Both pull off the same broadcast dispatch face the ALU and the divide
     // unit read inside `issue_cluster` (§4.5's self-select), and both freeze on
-    // the registered stall, each off its own replica. Their `fx_*` result ranks
-    // and `fxs_*` skid ranks fill the arbiter's two remaining fixed-client
-    // slices in both sets.
+    // the registered stall, each off its own replica — which is also what each
+    // unit's face select is keyed on. Their `fx_*` faces fill the arbiter's two
+    // remaining fixed-client slices.
 
     multiply_unit u_mul (
         .clk         (clk),
@@ -704,16 +683,11 @@ module sm_outer_cluster #(
         .dp_bundle_q (dp_bundle_q),
         .dp_rs1_q    (dp_op_a_q),
         .dp_rs2_q    (dp_op_b_q),
-        .fx_valid_q  (mul_fx_valid_q),
-        .fx_warp_q   (mul_fx_warp_q),
-        .fx_dest_q   (mul_fx_dest_q),
-        .fx_mask_q   (mul_fx_mask_q),
-        .fx_data_q   (mul_fx_data_q),
-        .fxs_valid_q (mul_fxs_valid_q),
-        .fxs_warp_q  (mul_fxs_warp_q),
-        .fxs_dest_q  (mul_fxs_dest_q),
-        .fxs_mask_q  (mul_fxs_mask_q),
-        .fxs_data_q  (mul_fxs_data_q),
+        .fx_valid    (mul_fx_valid),
+        .fx_warp     (mul_fx_warp),
+        .fx_dest     (mul_fx_dest),
+        .fx_mask     (mul_fx_mask),
+        .fx_data     (mul_fx_data),
         .wb_stall_q  (wb_stall_q[stall_idx(WB_STALL_MUL)])
     );
 
@@ -727,16 +701,11 @@ module sm_outer_cluster #(
         .tl_wen      (tl_wen),
         .tl_addr     (tl_addr),
         .tl_data     (tl_data),
-        .fx_valid_q  (sfu_fx_valid_q),
-        .fx_warp_q   (sfu_fx_warp_q),
-        .fx_dest_q   (sfu_fx_dest_q),
-        .fx_mask_q   (sfu_fx_mask_q),
-        .fx_data_q   (sfu_fx_data_q),
-        .fxs_valid_q (sfu_fxs_valid_q),
-        .fxs_warp_q  (sfu_fxs_warp_q),
-        .fxs_dest_q  (sfu_fxs_dest_q),
-        .fxs_mask_q  (sfu_fxs_mask_q),
-        .fxs_data_q  (sfu_fxs_data_q),
+        .fx_valid    (sfu_fx_valid),
+        .fx_warp     (sfu_fx_warp),
+        .fx_dest     (sfu_fx_dest),
+        .fx_mask     (sfu_fx_mask),
+        .fx_data     (sfu_fx_data),
         .wb_stall_q  (wb_stall_q[stall_idx(WB_STALL_SFU)])
     );
 

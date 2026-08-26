@@ -59,16 +59,17 @@
 //   AT MOST ONE DUE WRITEBACK ON THE SELECTED FACE (§4.7). `issue_cluster`
 //   could only assert this against two TB-driven fixed clients; here all three
 //   are REAL units against the real §4.3 binding bitmap, so the check finally
-//   covers what it names. The face the lattice sees is the SELECTED one — the
-//   skid rank `fxs_*` while the registered stall is high, the result rank
-//   `fx_*` while it is low — and a selected fixed face may sit beside a due
-//   divide only on a frozen cycle, the one coincidence the binding bitmap does
-//   not exclude.
+//   covers what it names. Each unit exports ONE face, already selected — its
+//   skid rank while the registered stall is high, its result rank while it is
+//   low — so `fx_valid` IS the selected set and the invariant is
+//   `$onehot0(fx_valid)`. A valid fixed face may sit beside a due divide only
+//   on a frozen cycle, the one coincidence the binding bitmap does not
+//   exclude.
 //
 //   AT MOST ONE WRITEBACK GRANT, and the gather always wins tier 1 (§4.7). A
-//   fixed grant names a client valid ON THE SELECTED FACE, so a drain that
-//   lands on a frozen cycle is a skid-rank drain and one that lands on an
-//   unfrozen cycle is a result-rank drain.
+//   fixed grant names a client valid on `fx_valid`, so a drain that lands on a
+//   frozen cycle is a skid-rank drain and one that lands on an unfrozen cycle
+//   is a result-rank drain.
 //
 //   THE STALL IS REGISTERED (§4.7). `wb_stall_q` on cycle w is the §4.7 stall
 //   equation evaluated on cycle w-1 — `an LDST-typed source is taking the port
@@ -298,8 +299,8 @@ public:
     uint64_t skid_drains = 0;      // fixed grants taken off the skid rank
     uint64_t result_drains = 0;    // fixed grants taken off the result rank
     uint64_t due_checked = 0;
-    uint32_t fx_seen = 0;          // OR of every fx_valid_q image observed
-    uint32_t fxs_seen = 0;         // OR of every fxs_valid_q image observed
+    uint32_t fx_seen = 0;          // OR of every fx_valid image observed
+    uint32_t fx_frozen_seen = 0;   // ... restricted to FROZEN cycles (skid)
     bool saw_div_busy = false;
 
     // Synthetic §4.7 gather traffic (the only way this TB can induce a
@@ -451,14 +452,11 @@ public:
     bool frozen() const { return (d.wb_stall_q & 1u) != 0u; }
 
     // The arbiter's own classification terms (`wb_arbiter`'s contract, §4.7):
-    // an LDST-typed source presenting, the SELECTED fixed face — the skid rank
-    // while frozen, the result rank while not — and a divide whose reserved
-    // slot is this cycle.
+    // an LDST-typed source presenting, the fixed units' SELECTED faces (each
+    // unit picks its own rank, so `fx_valid` already is that set), and a
+    // divide whose reserved slot is this cycle.
     bool ldst_present() const { return d.wbr_valid_q || d.swb_valid_q; }
-    uint32_t sel_valid() const {
-        return frozen() ? static_cast<uint32_t>(d.fxs_valid_q)
-                        : static_cast<uint32_t>(d.fx_valid_q);
-    }
+    uint32_t sel_valid() const { return static_cast<uint32_t>(d.fx_valid); }
     bool div_due() const { return d.dv_valid_q && d.dv_due_q; }
 
     // §4.7's stall equation, evaluated on THIS cycle: an LDST-typed source
@@ -522,23 +520,22 @@ public:
             FAIL("was_frozen_q does not carry the previous cycle's freeze");
         }
 
-        // §4.7: at most one DUE writeback presents at the arbiter, on the
-        // SELECTED face — now with all three fixed clients real. The skid rank
-        // is what the arbiter sees while frozen, so checking `fx_valid_q`
-        // unconditionally would both miss a two-client skid image and flag a
-        // legal stale result-rank copy sitting behind a live skid entry.
+        // §4.7: at most one DUE writeback presents at the arbiter — now with
+        // all three fixed clients real. Each unit presents one already-selected
+        // face, so the invariant is $onehot0 over the exported set, and a stale
+        // result-rank copy behind a live skid entry is invisible here by
+        // construction.
         const uint32_t sel = sel_valid();
         if (__builtin_popcount(sel) > 1) {
             INFO("cycle " << cycle << " frozen=" << is_frozen
-                          << " fx_valid_q=" << int(d.fx_valid_q)
-                          << " fxs_valid_q=" << int(d.fxs_valid_q));
+                          << " fx_valid=" << int(d.fx_valid));
             FAIL("more than one fixed client presented on the selected face");
         }
         // Fixed-vs-due-divide coincidence is confined to the stall boundary:
         // a held due on the skid rank beside a divide that came due during the
         // lag cycle. On an UNFROZEN cycle the §4.3 bitmap excludes it outright.
         if (sel != 0u && div_due() && !is_frozen) {
-            INFO("cycle " << cycle << " fx_valid_q=" << int(d.fx_valid_q)
+            INFO("cycle " << cycle << " fx_valid=" << int(d.fx_valid)
                           << " dv_valid_q=" << int(d.dv_valid_q)
                           << " dv_due_q=" << int(d.dv_due_q));
             FAIL("a due fixed writeback and a due divide coincided on an "
@@ -559,15 +556,14 @@ public:
             INFO("cycle " << cycle);
             FAIL("the gather file presented and did not win tier 1");
         }
-        // A fixed grant names a client valid ON THE SELECTED FACE. Frozen, that
-        // is the skid rank — the held loser draining while the domain around it
-        // does not move; unfrozen, the result rank. A grant against the other
-        // rank would drain an entry the arbiter is not presenting.
+        // A fixed grant names a client valid on the exported face. Frozen,
+        // that face is the unit's skid rank — the held loser draining while the
+        // domain around it does not move; unfrozen, its result rank. A grant
+        // against an invalid face would drain an entry nobody is presenting.
         if ((static_cast<uint32_t>(d.fx_take) & ~sel) != 0u) {
             INFO("cycle " << cycle << " frozen=" << is_frozen
                           << " fx_take=" << int(d.fx_take)
-                          << " fx_valid_q=" << int(d.fx_valid_q)
-                          << " fxs_valid_q=" << int(d.fxs_valid_q));
+                          << " fx_valid=" << int(d.fx_valid));
             FAIL("a fixed grant named a client the arbiter was not presenting");
         }
         if (d.fx_take != 0u && ldst_present()) {
@@ -637,8 +633,8 @@ public:
                 result_drains++;
             }
         }
-        fx_seen |= d.fx_valid_q;
-        fxs_seen |= d.fxs_valid_q;
+        fx_seen |= d.fx_valid;
+        if (is_frozen) fx_frozen_seen |= d.fx_valid;
         if (d.dv_busy_q) saw_div_busy = true;
 
         // The §8 scoreboard-clear pulse: one record per cycle the port
@@ -852,14 +848,13 @@ TEST_CASE("SmOuterCluster: reset leaves the whole machine idle",
     CHECK(m.d.hd0_valid_q == 0u);
     CHECK(m.d.is_valid_q == 0);
     CHECK(m.d.dp_valid_q == 0);
-    // §4.7's two writeback ranks and the two ranks of stall history are all
-    // resettable state (rule 5): an idle machine holds nothing on either the
-    // result rank or the SKID rank behind it, and neither rank of the freeze
-    // is armed. `fxs_valid_q` is the one of the four an X-initialised flop
-    // could carry silently — nothing downstream reads it while the arbiter is
-    // unfrozen, so only an explicit check catches it.
-    CHECK(m.d.fx_valid_q == 0u);
-    CHECK(m.d.fxs_valid_q == 0u);
+    // §4.7's writeback face and the two ranks of stall history are all
+    // resettable state (rule 5): an idle machine presents nothing, and neither
+    // rank of the freeze is armed. The freeze is checked low just below, so
+    // the face here is each unit's result rank; the skid rank behind it can
+    // only ever be presented on a frozen cycle, so an unfrozen empty face on a
+    // quiesced machine is the whole claim.
+    CHECK(m.d.fx_valid == 0u);
     CHECK(m.d.dv_busy_q == 0);
     CHECK(m.d.wb_stall_q == 0u);
     CHECK(m.d.was_frozen_q == 0);
@@ -1519,10 +1514,10 @@ TEST_CASE("SmOuterCluster: the outer loop survives a writeback stall storm",
          << "  issues on an arbitration cycle: " << m.issues_on_arb
          << "  skid drains: " << m.skid_drains
          << "  result drains: " << m.result_drains
-         << "  fxs_seen: " << m.fxs_seen);
+         << "  fx_frozen_seen: " << m.fx_frozen_seen);
     CHECK(m.arb_cycles > 0u);
     CHECK(m.stall_cycles > 0u);
-    CHECK(m.fxs_seen != 0u);
+    CHECK(m.fx_frozen_seen != 0u);
 
     // EVERY RESERVED WRITEBACK COMMITS EXACTLY ONCE (§4.7/§8). The four
     // rd-writing ops of this program are one ALU add, one multiply, one ALU
@@ -1554,11 +1549,12 @@ TEST_CASE("SmOuterCluster: the outer loop survives a writeback stall storm",
     CHECK(commit_count(m, 0, kGatherDest) > 0);
 
     CHECK(m.d.all_inactive == 1);
-    // BOTH fixed ranks are empty on the settled machine. `fx_valid_q` alone
-    // can read empty with an entry still owed on the skid rank behind it,
-    // which is exactly what a drain the freeze swallowed would leave.
-    CHECK(m.d.fx_valid_q == 0u);
-    CHECK(m.d.fxs_valid_q == 0u);
+    // The settled machine presents nothing and is not frozen. A drain the
+    // freeze swallowed would leave an entry owed on a skid rank — but a live
+    // skid entry can only be presented on a frozen cycle, so an unfrozen,
+    // empty face on a quiesced machine is the whole claim.
+    CHECK(m.d.wb_stall_q == 0u);
+    CHECK(m.d.fx_valid == 0u);
 }
 
 // ===========================================================================
@@ -1624,7 +1620,7 @@ TEST_CASE("SmOuterCluster: eight warps under a writeback stall storm issue on "
          << "  issues on an arbitration cycle: " << m.issues_on_arb
          << "  skid drains: " << m.skid_drains
          << "  result drains: " << m.result_drains
-         << "  fxs_seen: " << m.fxs_seen);
+         << "  fx_frozen_seen: " << m.fx_frozen_seen);
     CHECK(m.stall_cycles > 0u);
     CHECK(m.skid_drains > 0u);
     CHECK(m.issues_on_arb > 0u);
@@ -1641,6 +1637,6 @@ TEST_CASE("SmOuterCluster: eight warps under a writeback stall storm issue on "
         }
     }
     CHECK(m.d.all_inactive == 1);
-    CHECK(m.d.fx_valid_q == 0u);
-    CHECK(m.d.fxs_valid_q == 0u);
+    CHECK(m.d.wb_stall_q == 0u);
+    CHECK(m.d.fx_valid == 0u);
 }

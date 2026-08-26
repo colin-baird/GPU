@@ -62,7 +62,7 @@ foreach p {
     outstanding_lsu_q pf_valid_q pf_warp_q pf_cause_q pn_valid pn_warp pn_pc
     pn_cause dp_valid_q dp_op_a_q dp_op_b_q hd0_valid_q hd1_valid_q
     hd_pop ib_full_q diag_q mask_q rdr_valid rdr_warp rdr_target rdr_alu_valid
-    rdr_walk_valid fx_valid_q fxs_valid_q fx_take dv_valid_q dv_due_q dv_take
+    rdr_walk_valid fx_valid fx_take dv_valid_q dv_due_q dv_take
     dv_busy_q gwb_valid_q gwb_accept swb_valid_q swb_take cmt_valid_q
     cmt_warp_q cmt_dest_q cmt_mask_q wb_stall_q obs_tmemrd_stall
     obs_tmemrd_data_valid_q obs_strm_req

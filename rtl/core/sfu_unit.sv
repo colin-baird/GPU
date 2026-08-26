@@ -334,27 +334,29 @@
 // group's entry overwrite a frozen consumer's data. The unit has no
 // once-per-op side effects, so it needs no previous-edge-frozen dedup.
 //
-// WRITEBACK FACE — two ranks, no take pin (§4.7). The result rank fx_* is
-// unchanged: group slices land under col_wen_x_q, fx_valid_q rises from
-// col_last_q && cap_wb_q, and the rank is overwritten on every unfrozen
-// edge. The skid rank fxs_* copies the whole result rank on every unfrozen
-// edge, so it stands one cycle behind. Because the stall is registered, a
-// due result can be preempted by the LDST port on the cycle before the
-// freeze takes effect and the freeze then arrives too late to hold fx_*
-// against a successor; the skid rank is what carries that preempted entry.
-// The ARBITER selects — it reads fxs_* on frozen cycles and fx_* otherwise —
-// and the unit presents both unconditionally, with no fx_take pin and no
-// per-unit drain rule. The issue→writeback offset is unchanged: the
-// arbiter still consumes a completion at the same offset from its own
-// bitmap slot.
+// WRITEBACK FACE — one presented face over two ranks, no take pin (§4.7).
+// The result rank fx_*_q holds the completion: group slices land under
+// col_wen_x_q, fx_valid_q rises from col_last_q && cap_wb_q, and the rank is
+// overwritten on every unfrozen edge. The skid rank fxs_*_q copies the whole
+// result rank on every unfrozen edge, so it stands one cycle behind. Because
+// the stall is registered, a due result can be preempted by the LDST port on
+// the cycle before the freeze takes effect and the freeze then arrives too
+// late to hold fx_*_q against a successor; the skid rank is what carries
+// that preempted entry. THE UNIT SELECTS between the two and presents one
+// face, fx_*: the skid rank on a frozen cycle, the result rank otherwise —
+// one LUT level between two adjacent local flops, keyed by the unit's own
+// registered stall pin. The arbiter needs no skid knowledge, and there is
+// still no fx_take pin and no per-unit drain rule. The issue→writeback
+// offset is unchanged: the arbiter still consumes a completion at the same
+// offset from its own bitmap slot.
 //
 // CADENCE EXPECTATION (checked by the TB, not a contract invariant). At the
 // GROUPS + 8 accept spacing this unit's countdown enforces, a second
 // completion cannot mature while a preempted one is still held, so
 // fxs_valid_q && fx_valid_q is expected never to hold here. It is a
-// property of the occupancy, not of the writeback contract — the arbiter's
-// legal input set allows a stale skid copy beside a fresh result — so the
-// TB warns on it and no in-module assertion is fatal on it.
+// property of the occupancy, not of the writeback contract — the select is
+// well defined with a stale skid copy standing beside a fresh result — so
+// the TB warns on it and no in-module assertion is fatal on it.
 //
 // NO COMPLETING-SIDEBAND DELAY CHAIN. multiply_unit delays the completing
 // op's warp/dest/mask beside its last group because its cap rank can be
@@ -457,23 +459,16 @@ module sfu_unit #(
     input  logic [dispatch_pkg::SFU_LD_ADDR_W-1:0] tl_addr,
     input  logic [dispatch_pkg::WORD_W-1:0]        tl_data,
 
-    // §4.7 FIXED_SFU client face out (REGISTERED forward: wb_arbiter's
-    // fx_*[FIXED_SFU] slice; the result rank, overwritten on every
-    // unfrozen edge).
-    output logic                                   fx_valid_q,
-    output logic [dispatch_pkg::WARP_W-1:0]        fx_warp_q,
-    output logic [dispatch_pkg::DEST_W-1:0]        fx_dest_q,
-    output logic [dispatch_pkg::LANES-1:0]         fx_mask_q,
-    output logic [dispatch_pkg::OPERAND_W-1:0]     fx_data_q,
-
-    // §4.7 FIXED_SFU skid face out (REGISTERED forward: wb_arbiter's
-    // fxs_*[FIXED_SFU] slice — the result rank one cycle behind, which the
-    // arbiter presents in place of fx_* on a frozen cycle).
-    output logic                                   fxs_valid_q,
-    output logic [dispatch_pkg::WARP_W-1:0]        fxs_warp_q,
-    output logic [dispatch_pkg::DEST_W-1:0]        fxs_dest_q,
-    output logic [dispatch_pkg::LANES-1:0]         fxs_mask_q,
-    output logic [dispatch_pkg::OPERAND_W-1:0]     fxs_data_q,
+    // §4.7 FIXED_SFU client face out, the SELECTED face (wb_arbiter's
+    // fx_*[FIXED_SFU] slice). COMBINATIONAL forward: a registered pair
+    // behind one select — the skid rank while this cycle is frozen (it holds
+    // exactly the entry the arbiter did not take last cycle), the result
+    // rank otherwise; one LUT level from flops, no other logic.
+    output logic                                   fx_valid,
+    output logic [dispatch_pkg::WARP_W-1:0]        fx_warp,
+    output logic [dispatch_pkg::DEST_W-1:0]        fx_dest,
+    output logic [dispatch_pkg::LANES-1:0]         fx_mask,
+    output logic [dispatch_pkg::OPERAND_W-1:0]     fx_data,
 
     // Backward control in (REGISTERED backward: wb_arbiter's §4.7 stall,
     // registered at its source and consumed here the cycle after the
@@ -1736,6 +1731,12 @@ module sfu_unit #(
     // COLLECT — the §4.7 FIXED_SFU result rank and its skid rank
     // =========================================================================
 
+    logic                 fx_valid_q;
+    logic [WARP_W-1:0]    fx_warp_q;
+    logic [DEST_W-1:0]    fx_dest_q;
+    logic [LANES-1:0]     fx_mask_q;
+    logic [OPERAND_W-1:0] fx_data_q;
+
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             fx_valid_q <= 1'b0;
@@ -1771,14 +1772,20 @@ module sfu_unit #(
         end
     end
 
-    // The skid rank: a whole-rank copy of fx_* taken at every unfrozen edge,
-    // so it carries the pre-edge result rank. The arbiter reads it in place
-    // of fx_* while wb_stall_q is high — the registered stall lands one edge
-    // after the preemption that raised it, by which time fx_* may already
-    // have advanced past the preempted entry (header, WRITEBACK FACE).
-    // Valid is copied unconditionally (a cleared fx_valid_q must clear the
-    // skid too); payload is copied only under fx_valid_q, matching the
-    // result rank's own no-reset treatment.
+    // The skid rank: a whole-rank copy of fx_*_q taken at every unfrozen
+    // edge, so it carries the pre-edge result rank. The select below presents
+    // it in place of fx_*_q while wb_stall_q is high — the registered stall
+    // lands one edge after the preemption that raised it, by which time
+    // fx_*_q may already have advanced past the preempted entry (header,
+    // WRITEBACK FACE). Valid is copied unconditionally (a cleared fx_valid_q
+    // must clear the skid too); payload is copied only under fx_valid_q,
+    // matching the result rank's own no-reset treatment.
+    logic                 fxs_valid_q;
+    logic [WARP_W-1:0]    fxs_warp_q;
+    logic [DEST_W-1:0]    fxs_dest_q;
+    logic [LANES-1:0]     fxs_mask_q;
+    logic [OPERAND_W-1:0] fxs_data_q;
+
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             fxs_valid_q <= 1'b0;
@@ -1799,6 +1806,13 @@ module sfu_unit #(
             end
         end
     end
+
+    // ---- the presented face: one select between the two adjacent ranks ------
+    assign fx_valid = wb_stall_q ? fxs_valid_q : fx_valid_q;
+    assign fx_warp  = wb_stall_q ? fxs_warp_q  : fx_warp_q;
+    assign fx_dest  = wb_stall_q ? fxs_dest_q  : fx_dest_q;
+    assign fx_mask  = wb_stall_q ? fxs_mask_q  : fx_mask_q;
+    assign fx_data  = wb_stall_q ? fxs_data_q  : fx_data_q;
 
     // The bundle's rs1/rs2 read ADDRESSES served opcol's GPRF drive; the SFU
     // is one-source, so the whole rs2 operand vector carries nothing (§2.3),

@@ -38,11 +38,12 @@
 // HARNESS SHAPE — the standing probe rules (the P31/P34 composed-top idiom):
 // one narrow control chain sliced disjointly across every narrow face, one
 // wide chain sliced disjointly across the 1,024-bit operand/data faces plus
-// the head-entry and active-mask planes, a SECOND wide chain for the four
-// un-composed fixed-client faces (the two units' result AND skid ranks — the
-// skid arms must be real sources or the arbiter's winner mux prices six arms
-// instead of nine, and the split keeps each shift register under the lint
-// replication limit), a `dont_merge` input re-rank so the launches are
+// the head-entry and active-mask planes, a SECOND wide chain for the two
+// un-composed fixed-client faces (`multiply_unit`'s and `sfu_unit`'s sec 4.7
+// SELECTED faces — each must be a real independent source or the arbiter's
+// winner mux prices fewer arms than the lattice has, and the split keeps
+// each shift register under the lint replication limit), a `dont_merge`
+// input re-rank so the launches are
 // parallel and freely placeable, a direct output capture rank with zero
 // logic levels off the pins, and a two-level XOR fold a cycle later. All ~100 output pins enter the capture rank, so nothing is
 // trimmable — in particular the un-composed dispatch broadcast, which is a
@@ -120,16 +121,10 @@ module synth_probe_issue_cluster (
     localparam int unsigned F_MFXW   = F_SWBD   + DEST_W;
     localparam int unsigned F_MFXD   = F_MFXW   + WARP_W;
     localparam int unsigned F_MFXM   = F_MFXD   + DEST_W;
-    localparam int unsigned F_MFSW   = F_MFXM   + LANES;
-    localparam int unsigned F_MFSD   = F_MFSW   + WARP_W;
-    localparam int unsigned F_MFSM   = F_MFSD   + DEST_W;
-    localparam int unsigned F_SFXW   = F_MFSM   + LANES;
+    localparam int unsigned F_SFXW   = F_MFXM   + LANES;
     localparam int unsigned F_SFXD   = F_SFXW   + WARP_W;
     localparam int unsigned F_SFXM   = F_SFXD   + DEST_W;
-    localparam int unsigned F_SFSW   = F_SFXM   + LANES;
-    localparam int unsigned F_SFSD   = F_SFSW   + WARP_W;
-    localparam int unsigned F_SFSM   = F_SFSD   + DEST_W;
-    localparam int unsigned F_LCHW   = F_SFSM   + LANES;
+    localparam int unsigned F_LCHW   = F_SFXM   + LANES;
     localparam int unsigned F_PLW    = F_LCHW   + NW;
     localparam int unsigned F_PLR    = F_PLW    + WARP_W;
     localparam int unsigned CTRL_W   = F_PLR    + DEST_W;          // 380
@@ -152,9 +147,7 @@ module synth_probe_issue_cluster (
     logic wbr_v_q;
     logic swb_v_q;
     logic mfx_v_q;
-    logic mfs_v_q;
     logic sfx_v_q;
-    logic sfs_v_q;
     logic lch_v_q;
     logic plw_v_q;
 
@@ -174,9 +167,7 @@ module synth_probe_issue_cluster (
             wbr_v_q    <= 1'b0;
             swb_v_q    <= 1'b0;
             mfx_v_q    <= 1'b0;
-            mfs_v_q    <= 1'b0;
             sfx_v_q    <= 1'b0;
-            sfs_v_q    <= 1'b0;
             lch_v_q    <= 1'b0;
             plw_v_q    <= 1'b0;
         end else begin
@@ -194,9 +185,7 @@ module synth_probe_issue_cluster (
             wbr_v_q    <= ctrl_q[19] ^ din;
             swb_v_q    <= ctrl_q[21] ^ din;
             mfx_v_q    <= ctrl_q[23] ^ din;
-            mfs_v_q    <= ctrl_q[33] ^ din;
             sfx_v_q    <= ctrl_q[25] ^ din;
-            sfs_v_q    <= ctrl_q[35] ^ din;
             lch_v_q    <= ctrl_q[27] ^ din;
             plw_v_q    <= ctrl_q[29] ^ din;
         end
@@ -214,14 +203,12 @@ module synth_probe_issue_cluster (
     localparam int unsigned D_PLD  = D_SWB  + OPERAND_W;
     localparam int unsigned DATA_W = D_PLD  + 32;                  // 4232
 
-    // The four un-composed fixed-client data faces ride a SECOND chain,
-    // seeded from a different control tap: `multiply_unit`'s and `sfu_unit`'s
-    // result ranks and skid ranks, four disjoint 1,024-bit slices.
+    // The two un-composed fixed-client data faces ride a SECOND chain,
+    // seeded from a different control tap: `multiply_unit`'s and
+    // `sfu_unit`'s selected faces, two disjoint 1,024-bit slices.
     localparam int unsigned S_MFX   = 0;
-    localparam int unsigned S_MFS   = S_MFX + OPERAND_W;
-    localparam int unsigned S_SFX   = S_MFS + OPERAND_W;
-    localparam int unsigned S_SFS   = S_SFX + OPERAND_W;
-    localparam int unsigned SDATA_W = S_SFS + OPERAND_W;           // 4096
+    localparam int unsigned S_SFX   = S_MFX + OPERAND_W;
+    localparam int unsigned SDATA_W = S_SFX + OPERAND_W;           // 2048
 
     logic [DATA_W-1:0]  data_q;
     logic [SDATA_W-1:0] sdata_q;
@@ -285,8 +272,7 @@ module synth_probe_issue_cluster (
     logic                           wbr_accept;
     logic                           swb_take;
     logic [NFIX-1:0]                fx_take;
-    logic [NFIX-1:0]                fx_valid_q;
-    logic [NFIX-1:0]                fxs_valid_q;
+    logic [NFIX-1:0]                fx_valid;
     logic                           dv_valid_q;
     logic                           dv_due_q;
     logic                           dv_take;
@@ -404,31 +390,20 @@ module synth_probe_issue_cluster (
         .swb_warp_q                (ctrl_r_q[F_SWBW +: WARP_W]),
         .swb_dest_q                (ctrl_r_q[F_SWBD +: DEST_W]),
         .swb_data_q                (data_r_q[D_SWB +: OPERAND_W]),
-        .mul_fx_valid_q            (mfx_v_q),
-        .mul_fx_warp_q             (ctrl_r_q[F_MFXW +: WARP_W]),
-        .mul_fx_dest_q             (ctrl_r_q[F_MFXD +: DEST_W]),
-        .mul_fx_mask_q             (ctrl_r_q[F_MFXM +: LANES]),
-        .mul_fx_data_q             (sdata_r_q[S_MFX +: OPERAND_W]),
-        .mul_fxs_valid_q           (mfs_v_q),
-        .mul_fxs_warp_q            (ctrl_r_q[F_MFSW +: WARP_W]),
-        .mul_fxs_dest_q            (ctrl_r_q[F_MFSD +: DEST_W]),
-        .mul_fxs_mask_q            (ctrl_r_q[F_MFSM +: LANES]),
-        .mul_fxs_data_q            (sdata_r_q[S_MFS +: OPERAND_W]),
-        .sfu_fx_valid_q            (sfx_v_q),
-        .sfu_fx_warp_q             (ctrl_r_q[F_SFXW +: WARP_W]),
-        .sfu_fx_dest_q             (ctrl_r_q[F_SFXD +: DEST_W]),
-        .sfu_fx_mask_q             (ctrl_r_q[F_SFXM +: LANES]),
-        .sfu_fx_data_q             (sdata_r_q[S_SFX +: OPERAND_W]),
-        .sfu_fxs_valid_q           (sfs_v_q),
-        .sfu_fxs_warp_q            (ctrl_r_q[F_SFSW +: WARP_W]),
-        .sfu_fxs_dest_q            (ctrl_r_q[F_SFSD +: DEST_W]),
-        .sfu_fxs_mask_q            (ctrl_r_q[F_SFSM +: LANES]),
-        .sfu_fxs_data_q            (sdata_r_q[S_SFS +: OPERAND_W]),
+        .mul_fx_valid              (mfx_v_q),
+        .mul_fx_warp               (ctrl_r_q[F_MFXW +: WARP_W]),
+        .mul_fx_dest               (ctrl_r_q[F_MFXD +: DEST_W]),
+        .mul_fx_mask               (ctrl_r_q[F_MFXM +: LANES]),
+        .mul_fx_data               (sdata_r_q[S_MFX +: OPERAND_W]),
+        .sfu_fx_valid              (sfx_v_q),
+        .sfu_fx_warp               (ctrl_r_q[F_SFXW +: WARP_W]),
+        .sfu_fx_dest               (ctrl_r_q[F_SFXD +: DEST_W]),
+        .sfu_fx_mask               (ctrl_r_q[F_SFXM +: LANES]),
+        .sfu_fx_data               (sdata_r_q[S_SFX +: OPERAND_W]),
         .wbr_accept                (wbr_accept),
         .swb_take                  (swb_take),
         .fx_take                   (fx_take),
-        .fx_valid_q                (fx_valid_q),
-        .fxs_valid_q               (fxs_valid_q),
+        .fx_valid                  (fx_valid),
         .dv_valid_q                (dv_valid_q),
         .dv_due_q                  (dv_due_q),
         .dv_take                   (dv_take),
@@ -475,7 +450,7 @@ module synth_probe_issue_cluster (
                                   + 1 + WARP_W + 32           // redirect
                                   + 1 + WARP_W + 32 + 2*LANES // dv push
                                   + NW                        // bs_clear
-                                  + 1 + 1 + NFIX + 2*NFIX     // grants/valids
+                                  + 1 + 1 + NFIX + NFIX       // grants/valids
                                   + 1 + 1 + 1 + 1             // divide face
                                   + 1 + WARP_W + DEST_W + LANES  // cmt
                                   + 1 + STALL_REPL            // frozen/stall
@@ -502,7 +477,7 @@ module synth_probe_issue_cluster (
                           dv_push_other_mask, dv_push_restore_mask,
                           bs_clear,
                           wbr_accept, swb_take, fx_take,
-                          fx_valid_q, fxs_valid_q,
+                          fx_valid,
                           dv_valid_q, dv_due_q, dv_take, dv_busy_q,
                           cmt_valid_q, cmt_warp_q, cmt_dest_q, cmt_mask_q,
                           was_frozen_q, wb_stall_q,

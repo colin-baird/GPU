@@ -5,7 +5,7 @@
 // 4-stage wrapper = 13): the dispatch face cycle feeds lane-group 0,
 // groups 1..7 drain from the capture rank on the following cycles, and
 // the fx face presents the completed warp exactly 11 cycles after the face
-// cycle, for exactly one non-stalled cycle. The reference is hand-derived
+// cycle, for exactly one unfrozen cycle. The reference is hand-derived
 // from the spec + the registered ledger entry: RV32M product semantics
 // (§2.1), the §4.5 MULTIPLY op encoding, the §4.6 group-drain occupancy,
 // and the §4.7 buffer/freeze/x0 rules — never the DUT and never the
@@ -16,7 +16,7 @@
 // completing sideband read straight from the capture rank would take the
 // NEXT warp's warp/dest under back-to-back spacing-8 issue; ranks not
 // gated by wb_stall_q would clobber the held due writeback; an x0-destined
-// op that raised fx_valid would collide with a bitmap-scheduled writeback;
+// op that raised the face would collide with a bitmap-scheduled writeback;
 // a high/low select not pipelined with its group would slice warp A's
 // products under warp B's variant.
 //
@@ -24,12 +24,13 @@
 // ending this cycle is frozen, and the freeze therefore lands one edge
 // AFTER the collision that computed it. So the result rank is never held
 // against the arbiter — the unfrozen edge out of a preempted present cycle
-// overwrites it — and the skid rank fxs_* is what carries the preempted
-// entry across the freeze. Further counterfactuals: a unit carrying only
-// fx_* would lose that entry outright; a skid whose valid bit copied under
-// fx_valid_q instead of unconditionally would re-present an entry the
-// arbiter already consumed; a skid captured on frozen edges too would
-// shift the held entry a rank per frozen cycle and drop it.
+// overwrites it — and a skid rank behind it carries the preempted entry
+// across the freeze, reaching the arbiter through the same `fx_*` pin (see
+// FaceGuard below). Further counterfactuals: a unit carrying only a result
+// rank would lose that entry outright; a skid whose valid bit copied under
+// the result rank's valid instead of unconditionally would re-present an
+// entry the arbiter already consumed; a skid captured on frozen edges too
+// would shift the held entry a rank per frozen cycle and drop it.
 #include "catch.hpp"
 
 #include "Vmultiply_unit.h"
@@ -77,29 +78,101 @@ uint32_t mul_ref(uint32_t v, uint32_t a, uint32_t b) {
     }
 }
 
-// Every cycle of every case below also checks the unit header's CADENCE
-// claim: at the §4.3 accept spacing of GROUPS cycles a second completion
-// cannot mature while a preempted one is still held, so the result rank and
-// the skid rank are never valid together on this unit. It is a property of
-// the occupancy, not a writeback-contract invariant (the arbiter tolerates a
-// stale skid beside a fresh result), which is why the check lives here and
-// not in the RTL. A violation would put two entries at a face the arbiter
-// selects exactly one of, and the loser would vanish.
+// ONE PIN, TWO RANKS. The unit does the §4.7 selection itself: `fx_*` is the
+// SELECTED face — the skid rank on a cycle whose wb_stall_q is high, the
+// result rank on a cycle whose wb_stall_q is low — so it is combinational on
+// wb_stall_q, and every read below is taken with this cycle's freeze already
+// driven and evaluated. Neither rank has its own pin any more, which is
+// exactly right: what stands on this pin is what the arbiter can take.
+//
+// FaceGuard reconstructs both ranks from that one pin and checks, on every
+// cycle of every case below, the two things the ranks owe:
+//
+//   - the unit header's CADENCE claim: at the §4.3 accept spacing of GROUPS
+//     cycles a second completion cannot mature while a preempted one is
+//     still held, so the two ranks are never valid together on this unit. On
+//     an unfrozen cycle the face IS the result rank and the modelled skid is
+//     what the previous unfrozen edge captured, so "both valid" is directly
+//     checkable there. It is a property of the occupancy, not a
+//     writeback-contract invariant (the arbiter tolerates a stale skid
+//     beside a fresh result), which is why the check lives here and not in
+//     the RTL. A violation would put two entries behind a pin that presents
+//     exactly one, and the loser would vanish.
+//
+//   - SKID FIDELITY: on a frozen cycle the face IS the skid, so it must
+//     carry, byte for byte, the entry the last unfrozen cycle presented on
+//     the result rank. A skid that captured its SUCCESSOR, one that captured
+//     on frozen edges too, or an inverted select all show up here as the
+//     wrong entry (or none) on the first frozen cycle.
+class FaceGuard {
+  public:
+    void reset() { skid_valid_ = false; }
+
+    // Called pre-edge, with the cycle's inputs driven and settled.
+    void observe(const Vmultiply_unit& dut) {
+        const bool face_v = dut.fx_valid != 0;
+        if (dut.wb_stall_q != 0) {
+            if (face_v != skid_valid_) {
+                FAIL("frozen cycle: the face is the skid rank, and its valid "
+                     "does not match the entry the last unfrozen cycle "
+                     "presented");
+            }
+            if (face_v && !same(dut)) {
+                FAIL("frozen cycle: the skid carries a different entry than "
+                     "the one the result rank presented before the freeze");
+            }
+            return;  // a frozen edge moves neither rank
+        }
+        if (face_v && skid_valid_) {
+            FAIL("both writeback ranks valid: a completion matured while a "
+                 "preempted one was still held");
+        }
+        skid_valid_ = face_v;
+        if (face_v) capture(dut);
+    }
+
+  private:
+    void capture(const Vmultiply_unit& dut) {
+        warp_ = dut.fx_warp;
+        dest_ = dut.fx_dest;
+        mask_ = dut.fx_mask;
+        data_ = dispatch_tb::get_wide(dut.fx_data);
+    }
+    bool same(const Vmultiply_unit& dut) const {
+        return dut.fx_warp == warp_ && dut.fx_dest == dest_ &&
+               dut.fx_mask == mask_ &&
+               dispatch_tb::get_wide(dut.fx_data) == data_;
+    }
+
+    bool skid_valid_ = false;
+    uint32_t warp_ = 0;
+    uint32_t dest_ = 0;
+    uint32_t mask_ = 0;
+    LaneVec data_{};
+};
+
+FaceGuard g_face_guard;
+
 void tick(Vmultiply_unit& dut) {
     dut.clk = 0;
     dut.eval();
+    if (dut.rst_n != 0) g_face_guard.observe(dut);
     dut.clk = 1;
     dut.eval();
-    if (dut.fx_valid_q != 0 && dut.fxs_valid_q != 0) {
-        FAIL("both writeback ranks valid: a completion matured while a "
-             "preempted one was still held");
-    }
+}
+
+// Drives the registered freeze for the cycle about to be presented and
+// settles the face, which is combinational on it.
+void stall(Vmultiply_unit& dut, bool frozen) {
+    dut.wb_stall_q = frozen ? 1 : 0;
+    dut.eval();
 }
 
 void reset(Vmultiply_unit& dut) {
     dut.rst_n = 0;
     dut.dp_valid_q = 0;
     dut.wb_stall_q = 0;
+    g_face_guard.reset();
     tick(dut);
     tick(dut);
     dut.rst_n = 1;
@@ -151,7 +224,7 @@ TEST_CASE("MultiplyUnit: reset leaves the fx face quiet") {
     reset(dut);
     for (int i = 0; i < 16; i++) {
         tick(dut);
-        REQUIRE(dut.fx_valid_q == 0);
+        REQUIRE(dut.fx_valid == 0);
     }
 }
 
@@ -172,21 +245,21 @@ TEST_CASE("MultiplyUnit: all four variants — value, latency, one-cycle "
         for (int c = 1; c < kFaceToPresent; c++) {
             tick(dut);
             INFO("variant " << v << " cycle " << c);
-            REQUIRE(dut.fx_valid_q == 0);
+            REQUIRE(dut.fx_valid == 0);
         }
         tick(dut);  // present cycle
-        REQUIRE(dut.fx_valid_q == 1);
-        REQUIRE(dut.fx_warp_q == b.warp);
-        REQUIRE(dut.fx_dest_q == b.rd);
-        REQUIRE(dut.fx_mask_q == 0xFFFF'FFFFu);
-        const LaneVec got = dispatch_tb::get_wide(dut.fx_data_q);
+        REQUIRE(dut.fx_valid == 1);
+        REQUIRE(dut.fx_warp == b.warp);
+        REQUIRE(dut.fx_dest == b.rd);
+        REQUIRE(dut.fx_mask == 0xFFFF'FFFFu);
+        const LaneVec got = dispatch_tb::get_wide(dut.fx_data);
         for (int l = 0; l < kLanes; l++) {
             INFO("variant " << v << " lane " << l);
             REQUIRE(got.lane[l] == mul_ref(v, rs1.lane[l], rs2.lane[l]));
         }
         // Exactly one non-stalled valid cycle (overwrite-is-consume, §4.7).
         tick(dut);
-        REQUIRE(dut.fx_valid_q == 0);
+        REQUIRE(dut.fx_valid == 0);
     }
 }
 
@@ -218,8 +291,8 @@ TEST_CASE("MultiplyUnit: sign-corner products across the lane groups") {
         for (int c = 1; c <= kFaceToPresent; c++) {
             tick(dut);
         }
-        REQUIRE(dut.fx_valid_q == 1);
-        const LaneVec got = dispatch_tb::get_wide(dut.fx_data_q);
+        REQUIRE(dut.fx_valid == 1);
+        const LaneVec got = dispatch_tb::get_wide(dut.fx_data);
         for (int l = 0; l < kLanes; l++) {
             INFO("variant " << v << " lane " << l);
             REQUIRE(got.lane[l] == mul_ref(v, rs1.lane[l], rs2.lane[l]));
@@ -244,7 +317,7 @@ TEST_CASE("MultiplyUnit: x0 and no-rd ops drain silently") {
         for (int c = 1; c <= kFaceToPresent + 4; c++) {
             tick(dut);
             INFO("mode " << mode << " cycle " << c);
-            REQUIRE(dut.fx_valid_q == 0);
+            REQUIRE(dut.fx_valid == 0);
         }
     }
 }
@@ -260,7 +333,7 @@ TEST_CASE("MultiplyUnit: non-MULTIPLY face traffic is ignored") {
     idle_dp(dut);
     for (int c = 1; c <= kFaceToPresent + 4; c++) {
         tick(dut);
-        REQUIRE(dut.fx_valid_q == 0);
+        REQUIRE(dut.fx_valid == 0);
     }
 }
 
@@ -286,20 +359,20 @@ TEST_CASE("MultiplyUnit: the registered freeze delays the present by "
     for (int c = 1; c <= 3; c++) {
         tick(dut);
     }
-    dut.wb_stall_q = 1;
+    stall(dut, true);
     for (int s = 0; s < 4; s++) {
+        REQUIRE(dut.fx_valid == 0);   // frozen: the face is the (empty) skid
         tick(dut);
-        REQUIRE(dut.fx_valid_q == 0);
-        REQUIRE(dut.fxs_valid_q == 0);
+        REQUIRE(dut.fx_valid == 0);
     }
-    dut.wb_stall_q = 0;
+    stall(dut, false);
     for (int c = 4; c < kFaceToPresent; c++) {
         tick(dut);
-        REQUIRE(dut.fx_valid_q == 0);
+        REQUIRE(dut.fx_valid == 0);
     }
     tick(dut);
-    REQUIRE(dut.fx_valid_q == 1);
-    const LaneVec got = dispatch_tb::get_wide(dut.fx_data_q);
+    REQUIRE(dut.fx_valid == 1);
+    const LaneVec got = dispatch_tb::get_wide(dut.fx_data);
     for (int l = 0; l < kLanes; l++) {
         REQUIRE(got.lane[l] == mul_ref(kMulhu, rs1.lane[l], rs2.lane[l]));
     }
@@ -307,9 +380,10 @@ TEST_CASE("MultiplyUnit: the registered freeze delays the present by "
     // (b) A preempted present cycle. The collision the arbiter sees at the
     // present cycle is registered, so the edge OUT of that cycle is still
     // unfrozen and overwrites the result rank; the skid rank captures on the
-    // same edge and is what the arbiter reads on the frozen cycle that
-    // follows. A unit whose only writeback rank were fx_* would lose the
-    // entry here, and the warp would never retire.
+    // same edge, and the FACE switches to it on the frozen cycle that
+    // follows — so the preempted entry stands on the same pin the arbiter
+    // was already watching, one cycle later. A unit with only a result rank
+    // would show an empty face there and the warp would never retire.
     reset(dut);
     drive_dp(dut, b, rs1, rs2);
     tick(dut);
@@ -317,53 +391,52 @@ TEST_CASE("MultiplyUnit: the registered freeze delays the present by "
     for (int c = 1; c <= kFaceToPresent; c++) {
         tick(dut);
     }
-    REQUIRE(dut.fx_valid_q == 1);     // the present cycle: the LDST collision
-    REQUIRE(dut.fxs_valid_q == 0);
+    REQUIRE(dut.fx_valid == 1);     // the present cycle: the LDST collision
     tick(dut);                        // the unfrozen edge out of it
-    REQUIRE(dut.fx_valid_q == 0);     // overwritten — the result rank never holds
-    REQUIRE(dut.fxs_valid_q == 1);
-    REQUIRE(dut.fxs_warp_q == b.warp);
-    REQUIRE(dut.fxs_dest_q == b.rd);
-    REQUIRE(dut.fxs_mask_q == b.active_mask);
-    {
-        const LaneVec held = dispatch_tb::get_wide(dut.fxs_data_q);
+
+    // The registered stall lands on THIS cycle. The result rank was
+    // overwritten by an empty drain, so a valid face here can only be the
+    // skid — the entry the overwrite discarded — and it must match byte for
+    // byte. The freeze then stands, and this is the cycle window on which
+    // the arbiter drains it.
+    stall(dut, true);
+    for (int s = 0; s < 6; s++) {
+        INFO("frozen cycle " << s);
+        REQUIRE(dut.fx_valid == 1);
+        REQUIRE(dut.fx_warp == b.warp);
+        REQUIRE(dut.fx_dest == b.rd);
+        REQUIRE(dut.fx_mask == b.active_mask);
+        const LaneVec held = dispatch_tb::get_wide(dut.fx_data);
         for (int l = 0; l < kLanes; l++) {
             INFO("skid lane " << l);
             REQUIRE(held.lane[l] == mul_ref(kMulhu, rs1.lane[l], rs2.lane[l]));
         }
-    }
-
-    // The freeze now stands: the skid rank holds the entry, unchanged, for
-    // as long as the domain is frozen — this is the cycle window on which
-    // the arbiter drains it.
-    dut.wb_stall_q = 1;
-    for (int s = 0; s < 5; s++) {
         tick(dut);
-        REQUIRE(dut.fxs_valid_q == 1);
-        REQUIRE(dut.fx_valid_q == 0);
-        REQUIRE(dut.fxs_dest_q == b.rd);
-        const LaneVec held = dispatch_tb::get_wide(dut.fxs_data_q);
-        REQUIRE(held.lane[7] == mul_ref(kMulhu, rs1.lane[7], rs2.lane[7]));
     }
 
-    // The first unfrozen edge after it copies an EMPTY result rank, and the
-    // valid copy is unconditional: a skid that copied its valid only under
-    // fx_valid_q would stand here forever and be drained a second time.
-    dut.wb_stall_q = 0;
+    // Thawed: the face is the empty result rank, so the entry's drain window
+    // has closed. The first unfrozen edge then copies that empty rank over
+    // the skid — checked by freezing once more, the only way to look at it.
+    // A skid that copied its valid only under the result rank's valid would
+    // stand there forever and be drained a second time.
+    stall(dut, false);
+    REQUIRE(dut.fx_valid == 0);
     tick(dut);
-    REQUIRE(dut.fxs_valid_q == 0);
-    REQUIRE(dut.fx_valid_q == 0);
+    stall(dut, true);
+    REQUIRE(dut.fx_valid == 0);
 }
 
 TEST_CASE("MultiplyUnit: a result held only in the skid rank is still "
           "occupancy (§4.5 panic drain)") {
-    // The unit header's panic-drain query is dr_act_q || s1_v_q || s2_v_q ||
-    // s3_v_q || fx_valid_q || fxs_valid_q. This case builds the state where
-    // every term but the last is provably zero — one op, long since drained,
-    // its result preempted into the skid rank — and requires the entry to
-    // stand there. An occupancy query that ORed only the pipeline ranks and
-    // the result rank would call the unit idle with a writeback still owed a
-    // port cycle, and the §4.8 drain would tear the SM down over it.
+    // The unit's panic-drain query ORs the drain cursor and the pipeline
+    // ranks with BOTH writeback ranks. This case builds the state where every
+    // term but the skid is provably zero — one op, long since drained, its
+    // result preempted into the skid rank — and requires the entry to stand
+    // on the face for as long as the domain is frozen. An occupancy query
+    // that ORed only the pipeline ranks and the result rank would call the
+    // unit idle with a writeback still owed a port cycle, and the §4.8 drain
+    // would tear the SM down over it. While frozen the face IS the skid, so a
+    // valid face is an entry still owed.
     Vmultiply_unit dut;
     Rng rng(tb_seed() ^ 0xD8A1u);
     reset(dut);
@@ -378,36 +451,42 @@ TEST_CASE("MultiplyUnit: a result held only in the skid rank is still "
     for (int c = 1; c <= kFaceToPresent; c++) {
         tick(dut);
     }
-    REQUIRE(dut.fx_valid_q == 1);
+    REQUIRE(dut.fx_valid == 1);
     tick(dut);                        // preempted: the entry moves to the skid
-    REQUIRE(dut.fx_valid_q == 0);
-    REQUIRE(dut.fxs_valid_q == 1);
 
-    dut.wb_stall_q = 1;
-    for (int s = 0; s < 8; s++) {
-        tick(dut);
+    stall(dut, true);
+    for (int s = 0; s < 9; s++) {
         INFO("frozen cycle " << s);
-        REQUIRE(dut.fxs_valid_q == 1);   // the unit is NOT drained
-        REQUIRE(dut.fxs_warp_q == b.warp);
-        REQUIRE(dut.fxs_dest_q == b.rd);
-        REQUIRE(dut.fx_valid_q == 0);
+        REQUIRE(dut.fx_valid == 1);      // the unit is NOT drained
+        REQUIRE(dut.fx_warp == b.warp);
+        REQUIRE(dut.fx_dest == b.rd);
+        tick(dut);
     }
-    dut.wb_stall_q = 0;
+    // Thawed: the face is the empty result rank, and the unfrozen edge that
+    // follows clears the skid behind it — visible only by freezing again.
+    stall(dut, false);
+    REQUIRE(dut.fx_valid == 0);
     tick(dut);
-    REQUIRE(dut.fxs_valid_q == 0);       // now, and only now, the unit is idle
+    stall(dut, true);
+    REQUIRE(dut.fx_valid == 0);          // now, and only now, the unit is idle
 }
 
-TEST_CASE("MultiplyUnit: the two writeback ranks never coincide at the §4.3 "
-          "accept spacing under random freeze bursts") {
+TEST_CASE("MultiplyUnit: the selected face is a function of logical time and "
+          "the freeze, under random freeze bursts") {
     // The cadence claim of the unit header, driven at the tightest spacing
     // the scheduler's iteration countdown allows (GROUPS = 8) with random
     // freezes of 1-3 cycles laid over it. Because the whole unit freezes
-    // together, both writeback faces are pure functions of LOGICAL time —
-    // the count of unfrozen cycles — so this case also pins the schedule:
-    // op k presents on fx_* at logical face + 11 (ledger D1) and stands on
-    // fxs_* at logical face + 12, whatever the freezes did to real time. The
-    // face is held verbatim across frozen cycles, exactly as the operand
-    // collector holds it.
+    // together, both writeback ranks are pure functions of LOGICAL time —
+    // the count of unfrozen cycles — so the SELECTED face is a function of
+    // logical time and this cycle's freeze alone, and that is what the case
+    // pins as an equality on every cycle: op k's result stands on the face
+    // at logical cycle face + 11 (ledger D1) while unfrozen, and on the face
+    // again at logical cycle face + 12 while frozen, whatever the freezes did
+    // to real time. Both arms of the select are therefore driven against a
+    // reference the DUT cannot influence -- an inverted select, a rank that
+    // advanced through a freeze, and a schedule off by a cycle each fail on
+    // the first mismatching cycle. FaceGuard's cadence check runs underneath,
+    // so the two ranks are also proven never to be live together.
     Vmultiply_unit dut;
     Rng rng(tb_seed() ^ 0xCADEu);
     reset(dut);
@@ -445,41 +524,32 @@ TEST_CASE("MultiplyUnit: the two writeback ranks never coincide at the §4.3 "
         } else {
             idle_dp(dut);
         }
-        // Both faces, checked as equalities against logical time.
-        const int on_fx = presenter(lcyc);
-        const int on_skid = presenter(lcyc - 1);
-        INFO("logical cycle " << lcyc);
-        REQUIRE(dut.fx_valid_q == (on_fx >= 0 ? 1 : 0));
-        REQUIRE(dut.fxs_valid_q == (on_skid >= 0 ? 1 : 0));
-        if (on_fx >= 0) {
-            REQUIRE(dut.fx_warp_q == ops[on_fx].warp);
-            REQUIRE(dut.fx_dest_q == ops[on_fx].rd);
-            REQUIRE(dut.fx_mask_q == ops[on_fx].active_mask);
-            const LaneVec got = dispatch_tb::get_wide(dut.fx_data_q);
-            for (int l = 0; l < kLanes; l++) {
-                INFO("fx lane " << l);
-                REQUIRE(got.lane[l] == mul_ref(ops[on_fx].op,
-                                               la[on_fx].lane[l],
-                                               lb[on_fx].lane[l]));
-            }
-        }
-        if (on_skid >= 0) {
-            REQUIRE(dut.fxs_warp_q == ops[on_skid].warp);
-            REQUIRE(dut.fxs_dest_q == ops[on_skid].rd);
-            REQUIRE(dut.fxs_mask_q == ops[on_skid].active_mask);
-            const LaneVec got = dispatch_tb::get_wide(dut.fxs_data_q);
-            for (int l = 0; l < kLanes; l++) {
-                INFO("fxs lane " << l);
-                REQUIRE(got.lane[l] == mul_ref(ops[on_skid].op,
-                                               la[on_skid].lane[l],
-                                               lb[on_skid].lane[l]));
-            }
-        }
+        // This cycle's freeze is decided FIRST and driven before the check:
+        // the face is combinational on it, so the two are read together.
         if (burst == 0 && rng.below(5) == 0) {
             burst = 1 + static_cast<int>(rng.below(3));
         }
         const bool frozen = burst > 0;
-        dut.wb_stall_q = frozen ? 1 : 0;
+        stall(dut, frozen);
+
+        // The selected face, as an equality against logical time: the skid
+        // rank (logical cycle lcyc - 1's result) while frozen, the result
+        // rank (logical cycle lcyc's) while not.
+        const int on_face = frozen ? presenter(lcyc - 1) : presenter(lcyc);
+        INFO("logical cycle " << lcyc << (frozen ? " (frozen)" : ""));
+        REQUIRE(dut.fx_valid == (on_face >= 0 ? 1 : 0));
+        if (on_face >= 0) {
+            REQUIRE(dut.fx_warp == ops[on_face].warp);
+            REQUIRE(dut.fx_dest == ops[on_face].rd);
+            REQUIRE(dut.fx_mask == ops[on_face].active_mask);
+            const LaneVec got = dispatch_tb::get_wide(dut.fx_data);
+            for (int l = 0; l < kLanes; l++) {
+                INFO("face lane " << l);
+                REQUIRE(got.lane[l] == mul_ref(ops[on_face].op,
+                                               la[on_face].lane[l],
+                                               lb[on_face].lane[l]));
+            }
+        }
         tick(dut);
         if (frozen) {
             burst--;
@@ -515,20 +585,20 @@ TEST_CASE("MultiplyUnit: back-to-back ops at the §4.3 spacing overlap "
     idle_dp(dut);
     for (int c = 1; c < 8; c++) {
         tick(dut);
-        REQUIRE(dut.fx_valid_q == 0);
+        REQUIRE(dut.fx_valid == 0);
     }
     drive_dp(dut, opB, a2, b2);
     tick(dut);  // face B (A's face + 8, the §4.3 spacing)
     idle_dp(dut);
-    REQUIRE(dut.fx_valid_q == 0);
+    REQUIRE(dut.fx_valid == 0);
     tick(dut);
-    REQUIRE(dut.fx_valid_q == 0);
+    REQUIRE(dut.fx_valid == 0);
     tick(dut);  // A presents during face A + 11 (ledger D1)
-    REQUIRE(dut.fx_valid_q == 1);
-    REQUIRE(dut.fx_warp_q == opA.warp);
-    REQUIRE(dut.fx_dest_q == opA.rd);
+    REQUIRE(dut.fx_valid == 1);
+    REQUIRE(dut.fx_warp == opA.warp);
+    REQUIRE(dut.fx_dest == opA.rd);
     {
-        const LaneVec got = dispatch_tb::get_wide(dut.fx_data_q);
+        const LaneVec got = dispatch_tb::get_wide(dut.fx_data);
         for (int l = 0; l < kLanes; l++) {
             INFO("op A lane " << l);
             REQUIRE(got.lane[l] == mul_ref(kMul, a1.lane[l], b1.lane[l]));
@@ -537,21 +607,21 @@ TEST_CASE("MultiplyUnit: back-to-back ops at the §4.3 spacing overlap "
     for (int c = 0; c < 7; c++) {
         tick(dut);
         INFO("gap cycle " << c);
-        REQUIRE(dut.fx_valid_q == 0);
+        REQUIRE(dut.fx_valid == 0);
     }
     tick(dut);  // B presents during face B + 11 (ledger D1)
-    REQUIRE(dut.fx_valid_q == 1);
-    REQUIRE(dut.fx_warp_q == opB.warp);
-    REQUIRE(dut.fx_dest_q == opB.rd);
+    REQUIRE(dut.fx_valid == 1);
+    REQUIRE(dut.fx_warp == opB.warp);
+    REQUIRE(dut.fx_dest == opB.rd);
     {
-        const LaneVec got = dispatch_tb::get_wide(dut.fx_data_q);
+        const LaneVec got = dispatch_tb::get_wide(dut.fx_data);
         for (int l = 0; l < kLanes; l++) {
             INFO("op B lane " << l);
             REQUIRE(got.lane[l] == mul_ref(kMulh, a2.lane[l], b2.lane[l]));
         }
     }
     tick(dut);
-    REQUIRE(dut.fx_valid_q == 0);
+    REQUIRE(dut.fx_valid == 0);
 }
 
 TEST_CASE("MultiplyUnit: active mask rides the sideband unchanged") {
@@ -566,6 +636,6 @@ TEST_CASE("MultiplyUnit: active mask rides the sideband unchanged") {
     for (int c = 1; c <= kFaceToPresent; c++) {
         tick(dut);
     }
-    REQUIRE(dut.fx_valid_q == 1);
-    REQUIRE(dut.fx_mask_q == 0x0F0F'00FFu);
+    REQUIRE(dut.fx_valid == 1);
+    REQUIRE(dut.fx_mask == 0x0F0F'00FFu);
 }

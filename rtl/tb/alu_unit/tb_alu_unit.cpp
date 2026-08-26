@@ -28,14 +28,24 @@
 // on: wb_stall_q high means the edge ending this cycle is frozen, so the
 // freeze lands one edge AFTER the collision that computed it. The result
 // rank is therefore never held against the arbiter — the edge out of a
-// preempted present cycle is still unfrozen and overwrites it — and the skid
-// rank fxs_* is what carries the preempted entry. A unit carrying only fx_*
-// would lose that entry outright; a skid whose valid copied under fx_valid_q
-// rather than unconditionally would re-present an entry the arbiter already
-// consumed; and because this unit issues one op per cycle it is the only
-// fixed-latency client on which BOTH ranks can stand valid at once, so a
-// skid that captured the result rank's SUCCESSOR instead of its pre-edge
-// value would be invisible on the other two units and fatal here.
+// preempted present cycle is still unfrozen and overwrites it — and a skid
+// rank behind it carries the preempted entry.
+//
+// BOTH RANKS SIT BEHIND ONE PIN. The unit does the §4.7 selection itself:
+// `fx_*` is the SELECTED face — the skid rank on a cycle whose wb_stall_q is
+// high, the result rank on a cycle whose wb_stall_q is low — so it is
+// combinational on wb_stall_q, and every read of it below is taken with this
+// cycle's freeze already driven and evaluated. What the arbiter can take on a
+// cycle is exactly what stands on this pin, which makes the pin the whole
+// observable contract: a unit carrying only a result rank would show an empty
+// face on the frozen cycle and lose the entry outright; a skid whose valid
+// copied under the result rank's valid rather than unconditionally would
+// re-present, on a later freeze, an entry the arbiter already consumed; and
+// because this unit issues one op per cycle it is the only fixed-latency
+// client that can hold two DISTINCT entries at once, so a skid that captured
+// the result rank's SUCCESSOR instead of its pre-edge value shows up here as
+// the wrong entry on the face across a freeze edge — invisible on the other
+// two units, and fatal here. An inverted select fails the same way.
 #include "catch.hpp"
 
 #include "Valu_unit.h"
@@ -219,7 +229,7 @@ TEST_CASE("alu_unit: reset leaves every face quiet") {
     Valu_unit dut;
     reset(dut);
     dut.eval();
-    CHECK(dut.fx_valid_q == 0);
+    CHECK(dut.fx_valid == 0);
     CHECK(dut.rdr_valid == 0);
     CHECK(dut.bs_clear == 0);
     CHECK(dut.dv_push == 0);
@@ -265,13 +275,13 @@ TEST_CASE("alu_unit: R/I arithmetic sweep matches the RV32I reference at "
             CHECK(dut.bs_clear == 0);
             CHECK(dut.dv_push == 0);
             // The op three back presents at the fx face this cycle.
-            CHECK(dut.fx_valid_q == (pipe[0].valid ? 1 : 0));
+            CHECK(dut.fx_valid == (pipe[0].valid ? 1 : 0));
             if (pipe[0].valid) {
-                CHECK(dut.fx_warp_q == pipe[0].warp);
-                CHECK(dut.fx_dest_q == pipe[0].rd);
-                CHECK(dut.fx_mask_q == pipe[0].mask);
+                CHECK(dut.fx_warp == pipe[0].warp);
+                CHECK(dut.fx_dest == pipe[0].rd);
+                CHECK(dut.fx_mask == pipe[0].mask);
                 for (int i = 0; i < kLanes; i++) {
-                    CHECK(dut.fx_data_q[i] == pipe[0].data[i]);
+                    CHECK(dut.fx_data[i] == pipe[0].data[i]);
                 }
             }
             pipe[0] = pipe[1];
@@ -293,9 +303,9 @@ TEST_CASE("alu_unit: R/I arithmetic sweep matches the RV32I reference at "
     dut.dp_valid_q = 0;
     for (int k = 0; k < 4; k++) {
         dut.eval();
-        CHECK(dut.fx_valid_q == 1);
+        CHECK(dut.fx_valid == 1);
         for (int i = 0; i < kLanes; i++) {
-            CHECK(dut.fx_data_q[i] == pipe[0].data[i]);
+            CHECK(dut.fx_data[i] == pipe[0].data[i]);
         }
         pipe[0] = pipe[1];
         pipe[1] = pipe[2];
@@ -303,7 +313,7 @@ TEST_CASE("alu_unit: R/I arithmetic sweep matches the RV32I reference at "
         tick(dut);
     }
     dut.eval();
-    CHECK(dut.fx_valid_q == 0);  // no new op: the buffer clears naturally
+    CHECK(dut.fx_valid == 0);  // no new op: the buffer clears naturally
 }
 
 TEST_CASE("alu_unit: x0 and no-rd ops present nothing (§4.7)") {
@@ -321,7 +331,7 @@ TEST_CASE("alu_unit: x0 and no-rd ops present nothing (§4.7)") {
     tick(dut);
     tick(dut);
     dut.eval();
-    CHECK(dut.fx_valid_q == 0);
+    CHECK(dut.fx_valid == 0);
 
     // has_rd = 0 (the SETRPC/CPSHAPE shape: arith ADD, slot occupancy only).
     b = alu_bundle(op_arith(kAdd, true));
@@ -336,7 +346,7 @@ TEST_CASE("alu_unit: x0 and no-rd ops present nothing (§4.7)") {
     CHECK(dut.bs_clear == 0);
     tick(dut);
     dut.eval();
-    CHECK(dut.fx_valid_q == 0);
+    CHECK(dut.fx_valid == 0);
 }
 
 TEST_CASE("alu_unit: uniform branch resolution is a PC compare, visible at "
@@ -476,10 +486,10 @@ TEST_CASE("alu_unit: JAL links without flushing; JALR's base is the active "
     CHECK(dut.bs_clear == (1u << 6));
     tick(dut);
     dut.eval();
-    CHECK(dut.fx_valid_q == 1);
-    CHECK(dut.fx_dest_q == 1);
+    CHECK(dut.fx_valid == 1);
+    CHECK(dut.fx_dest == 1);
     for (int i = 0; i < kLanes; i++) {
-        CHECK(dut.fx_data_q[i] == b.pc + 4);
+        CHECK(dut.fx_data[i] == b.pc + 4);
     }
     tick(dut);
 
@@ -548,10 +558,10 @@ TEST_CASE("alu_unit: TMEMRD queries at EX0, reads the provisional row face "
     CHECK(dut.tm_req == 0);
     tick(dut);
     dut.eval();
-    CHECK(dut.fx_valid_q == 1);
-    CHECK(dut.fx_dest_q == 12);
+    CHECK(dut.fx_valid == 1);
+    CHECK(dut.fx_dest == 12);
     for (int i = 0; i < kLanes; i++) {
-        CHECK(dut.fx_data_q[i] == 0x7000'0000u + static_cast<uint32_t>(i));
+        CHECK(dut.fx_data[i] == 0x7000'0000u + static_cast<uint32_t>(i));
     }
     tick(dut);
 
@@ -566,7 +576,7 @@ TEST_CASE("alu_unit: TMEMRD queries at EX0, reads the provisional row face "
     tick(dut);
     tick(dut);
     dut.eval();
-    CHECK(dut.fx_valid_q == 0);
+    CHECK(dut.fx_valid == 0);
 }
 
 TEST_CASE("alu_unit: a frozen TMEMRD resolve re-reads the held row face and "
@@ -610,13 +620,14 @@ TEST_CASE("alu_unit: a frozen TMEMRD resolve re-reads the held row face and "
         dut.eval();
         INFO("frozen EX3 cycle " << c);
         CHECK(dut.tm_req == 0);      // the query belongs to EX0, not here
-        CHECK(dut.fx_valid_q == 0);  // the freeze delays the present
-        CHECK(dut.fxs_valid_q == 0);
+        // Frozen, so the face is the skid rank -- and nothing has ever
+        // presented, so it is empty: the freeze delays the present.
+        CHECK(dut.fx_valid == 0);
         tick(dut);
     }
     fz.stand(false);
     dut.eval();
-    CHECK(dut.fx_valid_q == 0);      // the third (thawed) EX3 evaluation
+    CHECK(dut.fx_valid == 0);      // the third (thawed) EX3 evaluation
     tick(dut);                       // the unfrozen edge that latches the row
 
     // The row face is poisoned from here on: the result must already be in
@@ -626,23 +637,25 @@ TEST_CASE("alu_unit: a frozen TMEMRD resolve re-reads the held row face and "
     }
     fz.stand(false);
     dut.eval();
-    CHECK(dut.fx_valid_q == 1);
-    CHECK(dut.fx_warp_q == 3);
-    CHECK(dut.fx_dest_q == 12);
+    CHECK(dut.fx_valid == 1);
+    CHECK(dut.fx_warp == 3);
+    CHECK(dut.fx_dest == 12);
     for (int i = 0; i < kLanes; i++) {
-        CHECK(dut.fx_data_q[i] == 0x7000'0000u + static_cast<uint32_t>(i));
+        CHECK(dut.fx_data[i] == 0x7000'0000u + static_cast<uint32_t>(i));
     }
-    CHECK(dut.fxs_valid_q == 0);
     tick(dut);                       // preempted: the entry moves to the skid
 
+    // Frozen: the face switches to the skid rank, and the row result must
+    // still stand there byte for byte -- the entry the result rank's
+    // overwrite discarded. The face poisoning above is still in effect, so a
+    // rank re-reading tm_row at present time would show 0xBAD0_xxxx here.
     fz.stand(true);
     dut.eval();
-    CHECK(dut.fx_valid_q == 0);
-    CHECK(dut.fxs_valid_q == 1);
-    CHECK(dut.fxs_warp_q == 3);
-    CHECK(dut.fxs_dest_q == 12);
+    CHECK(dut.fx_valid == 1);
+    CHECK(dut.fx_warp == 3);
+    CHECK(dut.fx_dest == 12);
     for (int i = 0; i < kLanes; i++) {
-        CHECK(dut.fxs_data_q[i] == 0x7000'0000u + static_cast<uint32_t>(i));
+        CHECK(dut.fx_data[i] == 0x7000'0000u + static_cast<uint32_t>(i));
     }
 }
 
@@ -760,9 +773,8 @@ TEST_CASE("alu_unit: a MERGE colliding with an in-flight drain falls back "
     CHECK(dut.bs_clear == 0);
 }
 
-TEST_CASE("alu_unit: the registered freeze holds every rank, moves the "
-          "preempted result to the skid rank and dedups side effects "
-          "(§4.7)") {
+TEST_CASE("alu_unit: the selected face switches to the held result across a "
+          "freeze edge, and side effects dedup (§4.7)") {
     Valu_unit dut;
     reset(dut);
     FreezePair fz(dut);
@@ -775,7 +787,12 @@ TEST_CASE("alu_unit: the registered freeze holds every rank, moves the "
     // The LDST port preempts A at F4. The stall that collision computes is
     // REGISTERED, so the freeze lands at F5: the edge out of F4 is still
     // unfrozen, overwrites the result rank with B, and the skid rank
-    // captures A on that same edge.
+    // captures A on that same edge. This unit is the only fixed client that
+    // can hold two DISTINCT entries at once, so the face is the whole test:
+    // A on F4 (unfrozen, the result rank), A again on F5/F6 (frozen, the
+    // skid), and B on F7 (thawed, the result rank). A skid that captured its
+    // SUCCESSOR would put B on the face at F5; an inverted select would put B
+    // at F5 and A at F7; a unit with no skid would show nothing at F5.
     uint32_t a1[kLanes], a2[kLanes], b1[kLanes], b2[kLanes], eq[kLanes];
     for (int i = 0; i < kLanes; i++) {
         a1[i] = 0x1000u + static_cast<uint32_t>(i);
@@ -810,39 +827,35 @@ TEST_CASE("alu_unit: the registered freeze holds every rank, moves the "
     fz.stand(false);
     dut.eval();
     CHECK(dut.rdr_valid == 0);
-    CHECK(dut.fx_valid_q == 0);
-    CHECK(dut.fxs_valid_q == 0);
+    CHECK(dut.fx_valid == 0);
     tick(dut);
 
     // F4 — A presents and the LDST source takes the port. The freeze this
     // collision computes is invisible until F5.
     fz.stand(false);
     dut.eval();
-    CHECK(dut.fx_valid_q == 1);
-    CHECK(dut.fx_warp_q == 1);
-    CHECK(dut.fx_dest_q == 20);
-    CHECK(dut.fx_data_q[0] == 0x1000u + 7u);
-    CHECK(dut.fxs_valid_q == 0);     // nothing was preempted before A
+    CHECK(dut.fx_valid == 1);
+    CHECK(dut.fx_warp == 1);
+    CHECK(dut.fx_dest == 20);
+    CHECK(dut.fx_data[0] == 0x1000u + 7u);
     CHECK(dut.rdr_valid == 0);       // B is in EX3: an ADD resolves nothing
     tick(dut);
 
-    // F5 — frozen. The result rank carries B (the overwrite happened on the
-    // unfrozen F4 edge) and the skid rank carries A, the entry that overwrite
-    // discarded: both ranks stand valid with DISTINCT results, and neither is
-    // lost. Y's first EX3 evaluation is this frozen cycle, so its redirect
-    // fires here, once.
+    // F5 — frozen. The result rank now carries B (the overwrite happened on
+    // the unfrozen F4 edge), but the face selects the skid rank, which
+    // carries A — the entry that overwrite discarded. A face showing B here
+    // means either the skid captured its successor or the select is
+    // inverted; a face showing nothing means there is no skid at all. Y's
+    // first EX3 evaluation is this frozen cycle, so its redirect fires here,
+    // once.
     fz.stand(true);
     dut.eval();
-    CHECK(dut.fx_valid_q == 1);
-    CHECK(dut.fx_warp_q == 3);
-    CHECK(dut.fx_dest_q == 21);
-    CHECK(dut.fx_data_q[0] == 0x2000u + 9u);
-    CHECK(dut.fxs_valid_q == 1);
-    CHECK(dut.fxs_warp_q == 1);
-    CHECK(dut.fxs_dest_q == 20);
-    CHECK(dut.fxs_mask_q == ba.active_mask);
+    CHECK(dut.fx_valid == 1);
+    CHECK(dut.fx_warp == 1);
+    CHECK(dut.fx_dest == 20);
+    CHECK(dut.fx_mask == ba.active_mask);
     for (int i = 0; i < kLanes; i++) {
-        CHECK(dut.fxs_data_q[i] == 0x1000u + static_cast<uint32_t>(i) + 7u);
+        CHECK(dut.fx_data[i] == 0x1000u + static_cast<uint32_t>(i) + 7u);
     }
     CHECK(dut.rdr_valid == 1);
     CHECK(dut.rdr_warp == 2);
@@ -851,58 +864,56 @@ TEST_CASE("alu_unit: the registered freeze holds every rank, moves the "
     CHECK(dut.dv_push == 0);
     tick(dut);
 
-    // F6 — still frozen: every rank re-presents identically and Y's redirect
-    // is deduped on was_frozen_q.
+    // F6 — still frozen: A stands on the face unchanged (a frozen edge moves
+    // neither rank) and Y's redirect is deduped on was_frozen_q.
     fz.stand(true);
     dut.eval();
     CHECK(dut.rdr_valid == 0);
-    CHECK(dut.fx_valid_q == 1);
-    CHECK(dut.fx_dest_q == 21);
-    CHECK(dut.fx_data_q[0] == 0x2000u + 9u);
-    CHECK(dut.fxs_valid_q == 1);
-    CHECK(dut.fxs_dest_q == 20);
-    CHECK(dut.fxs_data_q[0] == 0x1000u + 7u);
+    CHECK(dut.fx_valid == 1);
+    CHECK(dut.fx_dest == 20);
+    CHECK(dut.fx_data[0] == 0x1000u + 7u);
     tick(dut);
 
     // F7 — thawed, but Y is still the e2 occupant (the F6 edge was frozen),
-    // so was_frozen_q still covers it. Both ranks still stand: this is the
-    // last cycle the arbiter can drain A from the skid.
+    // so was_frozen_q still covers it. The face switches back to the result
+    // rank: B, on the very cycle the port is free again. This is the §4.7
+    // schedule — held loser on the frozen cycle, its successor on the cycle
+    // after — and F5/F6 were A's only drain window.
     fz.stand(false);
     dut.eval();
     CHECK(dut.rdr_valid == 0);
-    CHECK(dut.fx_valid_q == 1);
-    CHECK(dut.fx_dest_q == 21);
-    CHECK(dut.fxs_valid_q == 1);
-    CHECK(dut.fxs_dest_q == 20);
+    CHECK(dut.fx_valid == 1);
+    CHECK(dut.fx_warp == 3);
+    CHECK(dut.fx_dest == 21);
+    CHECK(dut.fx_data[0] == 0x2000u + 9u);
     tick(dut);
 
     // F8 — the unfrozen F7 edge retired Y (no rd: nothing presents) and slid
-    // B into the skid rank.
+    // B into the skid rank, so the result rank is empty and the face reads
+    // empty with it.
     fz.stand(false);
     dut.eval();
     CHECK(dut.rdr_valid == 0);
-    CHECK(dut.fx_valid_q == 0);
-    CHECK(dut.fxs_valid_q == 1);
-    CHECK(dut.fxs_dest_q == 21);
-    CHECK(dut.fxs_data_q[0] == 0x2000u + 9u);
+    CHECK(dut.fx_valid == 0);
     tick(dut);
 
-    // F9 — the skid's valid copy is unconditional, so an empty result rank
-    // empties it. A skid that copied its valid only under fx_valid_q would
-    // stand here forever and hand the arbiter B a second time.
-    fz.stand(false);
+    // F9 — freezing again shows the skid, which the unfrozen F8 edge emptied:
+    // its valid copy is unconditional, so an empty result rank clears it. A
+    // skid that copied its valid only under the result rank's valid would
+    // still hold B here and hand the arbiter B a second time.
+    fz.stand(true);
     dut.eval();
-    CHECK(dut.fx_valid_q == 0);
-    CHECK(dut.fxs_valid_q == 0);
+    CHECK(dut.fx_valid == 0);
 }
 
-TEST_CASE("alu_unit: the skid rank captures the preempted result and its "
-          "valid copies unconditionally (§4.7)") {
+TEST_CASE("alu_unit: a preempted result stands on the face for the whole "
+          "freeze and clears on the first unfrozen edge (§4.7)") {
     // The minimal shape of the same contract, with an empty pipeline behind
-    // the result so the skid entry stands alone: a result on fx_* at cycle w
-    // whose next cycle is frozen must appear on fxs_* at w+1, byte for byte,
-    // and a cycle whose result rank was EMPTY must leave the skid empty one
-    // cycle later.
+    // the result so the held entry stands alone: a result on the face at
+    // cycle w whose next cycle is frozen must stand on the face at w+1 byte
+    // for byte (the skid captured what the empty EX3 overwrote), and must
+    // clear on the first unfrozen edge after the thaw -- observed by
+    // freezing once more and finding the face empty.
     Valu_unit dut;
     reset(dut);
     FreezePair fz(dut);
@@ -924,30 +935,27 @@ TEST_CASE("alu_unit: the skid rank captures the preempted result and its "
     for (int c = 1; c <= 3; c++) {   // F1..F3: EX1, EX2, EX3
         fz.stand(false);
         dut.eval();
-        CHECK(dut.fx_valid_q == 0);
-        CHECK(dut.fxs_valid_q == 0);
+        CHECK(dut.fx_valid == 0);
         tick(dut);
     }
 
     // F4 — the present cycle, and the cycle the LDST source preempts it.
     fz.stand(false);
     dut.eval();
-    CHECK(dut.fx_valid_q == 1);
-    CHECK(dut.fxs_valid_q == 0);
+    CHECK(dut.fx_valid == 1);
     tick(dut);
 
     // F5 — frozen. The result rank was overwritten by an EMPTY EX3 (nothing
-    // followed the op), so the entry survives only because the skid captured
-    // it. Every field must match.
+    // followed the op), so the entry stands on the face only because the
+    // skid captured it. Every field must match.
     fz.stand(true);
     dut.eval();
-    CHECK(dut.fx_valid_q == 0);
-    CHECK(dut.fxs_valid_q == 1);
-    CHECK(dut.fxs_warp_q == b.warp);
-    CHECK(dut.fxs_dest_q == b.rd);
-    CHECK(dut.fxs_mask_q == b.active_mask);
+    CHECK(dut.fx_valid == 1);
+    CHECK(dut.fx_warp == b.warp);
+    CHECK(dut.fx_dest == b.rd);
+    CHECK(dut.fx_mask == b.active_mask);
     for (int i = 0; i < kLanes; i++) {
-        CHECK(dut.fxs_data_q[i] == (r1[i] ^ r2[i]));
+        CHECK(dut.fx_data[i] == (r1[i] ^ r2[i]));
     }
     tick(dut);
 
@@ -955,35 +963,39 @@ TEST_CASE("alu_unit: the skid rank captures the preempted result and its "
     for (int c = 0; c < 2; c++) {
         fz.stand(true);
         dut.eval();
-        CHECK(dut.fxs_valid_q == 1);
-        CHECK(dut.fxs_dest_q == b.rd);
-        CHECK(dut.fxs_data_q[0] == (r1[0] ^ r2[0]));
-        CHECK(dut.fx_valid_q == 0);
+        CHECK(dut.fx_valid == 1);
+        CHECK(dut.fx_dest == b.rd);
+        CHECK(dut.fx_data[0] == (r1[0] ^ r2[0]));
         tick(dut);
     }
 
-    // F8 — thawed: the entry stands one last cycle (the F7 edge was frozen),
-    // and the unfrozen F8 edge copies the empty result rank over it.
+    // F8 — thawed: the face is the empty result rank again, so the entry's
+    // drain window was F5..F7 and nothing is owed here.
     fz.stand(false);
     dut.eval();
-    CHECK(dut.fxs_valid_q == 1);
-    tick(dut);
-    fz.stand(false);
+    CHECK(dut.fx_valid == 0);
+    tick(dut);                       // the unfrozen edge that clears the skid
+
+    // F9 — freeze once more, the only way to look at the skid: the unfrozen
+    // F8 edge copied the empty result rank over it, so the face is empty. A
+    // skid that copied its valid only under the result rank's valid would
+    // still present the entry here, a second time.
+    fz.stand(true);
     dut.eval();
-    CHECK(dut.fxs_valid_q == 0);
-    CHECK(dut.fx_valid_q == 0);
+    CHECK(dut.fx_valid == 0);
 }
 
 TEST_CASE("alu_unit: a result held only in the skid rank is still occupancy "
           "(§4.5 panic drain)") {
-    // The unit header's panic-drain query is e0_valid_q || e1_valid_q ||
-    // e2_valid_q || fx_valid_q || fxs_valid_q. This case builds the state
-    // where every term but the last is provably zero — one op, four cycles
-    // past its EX3, its result preempted into the skid rank — and requires
-    // the entry to stand there for as long as the domain is frozen. An
-    // occupancy query that omitted fxs_valid_q would call the unit idle with
-    // a writeback still owed a port cycle, and the §4.8 drain would tear the
-    // SM down over it.
+    // The unit's panic-drain query ORs the pipeline ranks with BOTH writeback
+    // ranks. This case builds the state where every term but the skid is
+    // provably zero — one op, four cycles past its EX3, its result preempted
+    // into the skid rank — and requires the entry to stand on the face for as
+    // long as the domain is frozen. An occupancy query that omitted the skid
+    // would call the unit idle with a writeback still owed a port cycle, and
+    // the §4.8 drain would tear the SM down over it. The face is the
+    // observable: while frozen it IS the skid, so a valid face is an entry
+    // still owed.
     Valu_unit dut;
     reset(dut);
     FreezePair fz(dut);
@@ -1008,19 +1020,17 @@ TEST_CASE("alu_unit: a result held only in the skid rank is still occupancy "
     }
     fz.stand(true);
     dut.eval();
-    CHECK(dut.fx_valid_q == 0);      // the pipeline and the result rank: empty
-    CHECK(dut.fxs_valid_q == 1);     // the unit is NOT idle
+    CHECK(dut.fx_valid == 1);        // the skid: the unit is NOT idle
 
     for (int c = 0; c < 12; c++) {
         tick(dut);
         fz.stand(true);
         dut.eval();
         INFO("frozen cycle " << c);
-        CHECK(dut.fxs_valid_q == 1);
-        CHECK(dut.fxs_warp_q == b.warp);
-        CHECK(dut.fxs_dest_q == b.rd);
-        CHECK(dut.fxs_data_q[0] == 0x5A5Au + 3u);
-        CHECK(dut.fx_valid_q == 0);
+        CHECK(dut.fx_valid == 1);
+        CHECK(dut.fx_warp == b.warp);
+        CHECK(dut.fx_dest == b.rd);
+        CHECK(dut.fx_data[0] == 0x5A5Au + 3u);
         CHECK(dut.rdr_valid == 0);   // nothing in flight can resolve
         CHECK(dut.bs_clear == 0);
         CHECK(dut.dv_push == 0);
@@ -1028,11 +1038,13 @@ TEST_CASE("alu_unit: a result held only in the skid rank is still occupancy "
     tick(dut);
     fz.stand(false);
     dut.eval();
-    CHECK(dut.fxs_valid_q == 1);     // the F(last) edge was frozen
-    tick(dut);
-    fz.stand(false);
+    // Thawed: the face is the empty result rank. The entry had every frozen
+    // cycle above to drain, so nothing is owed on this pin any more.
+    CHECK(dut.fx_valid == 0);
+    tick(dut);                       // the unfrozen edge that clears the skid
+    fz.stand(true);
     dut.eval();
-    CHECK(dut.fxs_valid_q == 0);     // now, and only now, the unit is idle
+    CHECK(dut.fx_valid == 0);        // now, and only now, the unit is idle
 }
 
 TEST_CASE("alu_unit: every once-per-op side effect fires exactly once across "
@@ -1192,8 +1204,9 @@ TEST_CASE("alu_unit: a freeze landing on a multi-merge resolve keeps the "
     fz.stand(true);
     dut.eval();                      // J3: the frozen resolve cycle
     CHECK(dut.bs_clear == 0);
-    CHECK(dut.fx_valid_q == 0);      // a JOIN writes no register
-    CHECK(dut.fxs_valid_q == 0);
+    CHECK(dut.fx_valid == 0);        // a JOIN writes no register — and the
+                                     // face is the skid on this frozen cycle,
+                                     // so neither rank is holding one either
     tick(dut);                       // armed: drain_q = 2
 
     // One more frozen cycle: the drain HOLDS (no pop, no re-arm).
@@ -1262,13 +1275,13 @@ TEST_CASE("alu_unit: the three identity CSRs read as constant vectors, "
             CHECK(dut.bs_clear == 0);
             CHECK(dut.dv_push == 0);
             // The op three back presents at the fx face this cycle.
-            CHECK(dut.fx_valid_q == (pipe[0].valid ? 1 : 0));
+            CHECK(dut.fx_valid == (pipe[0].valid ? 1 : 0));
             if (pipe[0].valid) {
-                CHECK(dut.fx_warp_q == pipe[0].warp);
-                CHECK(dut.fx_dest_q == pipe[0].rd);
-                CHECK(dut.fx_mask_q == pipe[0].mask);
+                CHECK(dut.fx_warp == pipe[0].warp);
+                CHECK(dut.fx_dest == pipe[0].rd);
+                CHECK(dut.fx_mask == pipe[0].mask);
                 for (int i = 0; i < kLanes; i++) {
-                    CHECK(dut.fx_data_q[i] == pipe[0].data[i]);
+                    CHECK(dut.fx_data[i] == pipe[0].data[i]);
                 }
             }
             pipe[0] = pipe[1];
@@ -1288,10 +1301,10 @@ TEST_CASE("alu_unit: the three identity CSRs read as constant vectors, "
     dut.dp_valid_q = 0;
     for (int k = 0; k < 4; k++) {
         dut.eval();
-        CHECK(dut.fx_valid_q == 1);
-        CHECK(dut.fx_dest_q == pipe[0].rd);
+        CHECK(dut.fx_valid == 1);
+        CHECK(dut.fx_dest == pipe[0].rd);
         for (int i = 0; i < kLanes; i++) {
-            CHECK(dut.fx_data_q[i] == pipe[0].data[i]);
+            CHECK(dut.fx_data[i] == pipe[0].data[i]);
         }
         pipe[0] = pipe[1];
         pipe[1] = pipe[2];
@@ -1299,7 +1312,7 @@ TEST_CASE("alu_unit: the three identity CSRs read as constant vectors, "
         tick(dut);
     }
     dut.eval();
-    CHECK(dut.fx_valid_q == 0);
+    CHECK(dut.fx_valid == 0);
 }
 
 TEST_CASE("alu_unit: a CSR read and a TMEMRD are distinct special sub-ops "
@@ -1347,27 +1360,27 @@ TEST_CASE("alu_unit: a CSR read and a TMEMRD are distinct special sub-ops "
 
     // T+4 — the CSR presents; the TMEMRD's EX3 stands, so its row lands now.
     dut.eval();
-    CHECK(dut.fx_valid_q == 1);
-    CHECK(dut.fx_warp_q == 5);
-    CHECK(dut.fx_dest_q == 7);
+    CHECK(dut.fx_valid == 1);
+    CHECK(dut.fx_warp == 5);
+    CHECK(dut.fx_dest == 7);
     for (int i = 0; i < kLanes; i++) {
-        CHECK(dut.fx_data_q[i] == static_cast<uint32_t>(i));
+        CHECK(dut.fx_data[i] == static_cast<uint32_t>(i));
     }
     for (int i = 0; i < kOperandWords; i++) {
         dut.tm_row[i] = 0x7000'0000u + static_cast<uint32_t>(i);
     }
     dut.eval();
     for (int i = 0; i < kLanes; i++) {
-        CHECK(dut.fx_data_q[i] == static_cast<uint32_t>(i));  // registered
+        CHECK(dut.fx_data[i] == static_cast<uint32_t>(i));  // registered
     }
     tick(dut);
 
     // T+5 — the TMEMRD presents its row.
     dut.eval();
-    CHECK(dut.fx_valid_q == 1);
-    CHECK(dut.fx_dest_q == 8);
+    CHECK(dut.fx_valid == 1);
+    CHECK(dut.fx_dest == 8);
     for (int i = 0; i < kLanes; i++) {
-        CHECK(dut.fx_data_q[i] == 0x7000'0000u + static_cast<uint32_t>(i));
+        CHECK(dut.fx_data[i] == 0x7000'0000u + static_cast<uint32_t>(i));
     }
 }
 
@@ -1411,17 +1424,17 @@ TEST_CASE("alu_unit: JOIN still resolves beside a CSR read under the "
     dut.eval();
     CHECK(dut.bs_clear == 0);
     CHECK(dut.rdr_valid == 0);
-    CHECK(dut.fx_valid_q == 0);
+    CHECK(dut.fx_valid == 0);
     tick(dut);
     dut.jn_valid = 0;
 
     // T+5 — the CSR presents warp 6 in every lane.
     dut.eval();
-    CHECK(dut.fx_valid_q == 1);
-    CHECK(dut.fx_warp_q == 6);
-    CHECK(dut.fx_dest_q == 11);
+    CHECK(dut.fx_valid == 1);
+    CHECK(dut.fx_warp == 6);
+    CHECK(dut.fx_dest == 11);
     for (int i = 0; i < kLanes; i++) {
-        CHECK(dut.fx_data_q[i] == 6u);
+        CHECK(dut.fx_data[i] == 6u);
     }
 }
 
@@ -1440,5 +1453,5 @@ TEST_CASE("alu_unit: a CSR read to x0 presents nothing (§4.7)") {
     tick(dut);
     tick(dut);
     dut.eval();
-    CHECK(dut.fx_valid_q == 0);
+    CHECK(dut.fx_valid == 0);
 }

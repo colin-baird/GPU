@@ -86,7 +86,7 @@
 // standing next cycle has reached its reserved slot" (the counter at-or-
 // below one after this edge's decrement). Exact arrival is the common case;
 // the SATURATED TAIL IS REACHABLE — a due divide that loses its reserved
-// slot to an LDST source, or to a fixed result held in the arbiter's skid
+// slot to an LDST source, or to a fixed result held in its unit's skid
 // rank and drained on the cycle after a collision, keeps dv_due_q asserted
 // (counter at zero, dlc_nxt at zero) until its grant arrives. The `<=` form
 // is what makes the held case present a stable due bit, and it mirrors the

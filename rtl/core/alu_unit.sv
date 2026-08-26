@@ -75,17 +75,19 @@
 // the skid rank and the JOIN drain's advance, so a frozen cycle holds every
 // in-flight op and the re-presented EX3 cycle recomputes identically.
 //
-// WRITEBACK FACE — TWO RANKS, NO TAKE PIN. The result rank fx_* is
-// overwritten on every unfrozen edge: that overwrite IS the consume, since
-// the arbiter's read is pure (no fx_take pin exists here). The skid rank
-// fxs_* runs one cycle behind on the same unfrozen edges and therefore
-// holds whatever the overwrite would otherwise have discarded. The arbiter
-// reads fxs_* only on a frozen cycle — the cycle on which the entry the
-// overwrite preempted is exactly what the skid rank holds — and reads fx_*
-// on every other cycle; the selection is entirely the arbiter's, and this
-// unit presents both faces unconditionally. The skid costs no latency: on
-// an unfrozen run fx_* is what the arbiter sees, and the issue-to-writeback
-// offset stays 6 (ledger D2).
+// WRITEBACK FACE — ONE PRESENTED FACE OVER TWO RANKS, NO TAKE PIN. The
+// result rank fx_*_q is overwritten on every unfrozen edge: that overwrite
+// IS the consume, since the arbiter's read is pure (no fx_take pin exists
+// here). The skid rank fxs_*_q runs one cycle behind on the same unfrozen
+// edges and therefore holds whatever the overwrite would otherwise have
+// discarded. The unit presents its SELECTED face on fx_*: the skid rank
+// while this cycle is frozen — the cycle on which the entry the overwrite
+// preempted is exactly what the skid rank holds — and the result rank on
+// every other cycle. The select is one LUT level between two adjacent local
+// flops, keyed by the unit's own registered stall pin, so the arbiter needs
+// no skid knowledge and sees one fixed face per unit. The skid costs no
+// latency: on an unfrozen run fx_* is the result rank, and the
+// issue-to-writeback offset stays 6 (ledger D2).
 //
 // ONCE-PER-BRANCH SIDE EFFECTS (§4.2). EX3's resolution re-runs on a
 // re-presented cycle, so every observable side effect — the redirect, the
@@ -243,24 +245,16 @@ module alu_unit (
     output logic [dispatch_pkg::LANES-1:0]         dv_push_other_mask,
     output logic [dispatch_pkg::LANES-1:0]         dv_push_restore_mask,
 
-    // §4.7 FIXED_ALU client face out, the RESULT RANK (REGISTERED forward:
-    // wb_arbiter's fx_*[FIXED_ALU] slice). Overwritten on every unfrozen
-    // edge — the overwrite is the consume.
-    output logic                                   fx_valid_q,
-    output logic [dispatch_pkg::WARP_W-1:0]        fx_warp_q,
-    output logic [dispatch_pkg::DEST_W-1:0]        fx_dest_q,
-    output logic [dispatch_pkg::LANES-1:0]         fx_mask_q,
-    output logic [dispatch_pkg::OPERAND_W-1:0]     fx_data_q,
-
-    // §4.7 FIXED_ALU SKID RANK out (REGISTERED forward: wb_arbiter's
-    // fxs_*[FIXED_ALU] slice). One cycle behind the result rank; the
-    // arbiter presents it in place of fx_* on a frozen cycle, where it
-    // holds exactly the entry the result rank's overwrite preempted.
-    output logic                                   fxs_valid_q,
-    output logic [dispatch_pkg::WARP_W-1:0]        fxs_warp_q,
-    output logic [dispatch_pkg::DEST_W-1:0]        fxs_dest_q,
-    output logic [dispatch_pkg::LANES-1:0]         fxs_mask_q,
-    output logic [dispatch_pkg::OPERAND_W-1:0]     fxs_data_q,
+    // §4.7 FIXED_ALU client face out, the SELECTED face (wb_arbiter's
+    // fx_*[FIXED_ALU] slice). COMBINATIONAL forward: a registered pair
+    // behind one select — the skid rank while this cycle is frozen (it holds
+    // exactly the entry the arbiter did not take last cycle), the result
+    // rank otherwise; one LUT level from flops, no other logic.
+    output logic                                   fx_valid,
+    output logic [dispatch_pkg::WARP_W-1:0]        fx_warp,
+    output logic [dispatch_pkg::DEST_W-1:0]        fx_dest,
+    output logic [dispatch_pkg::LANES-1:0]         fx_mask,
+    output logic [dispatch_pkg::OPERAND_W-1:0]     fx_data,
 
     // The freeze in (REGISTERED backward: wb_arbiter's §4.7 registered
     // stall; asserted = THIS cycle's edge is frozen — it gates every rank,
@@ -960,6 +954,12 @@ module alu_unit (
     // (§4.7: no bitmap slot was reserved). The overwrite on the next
     // unfrozen edge is the natural clear, and the skid rank below catches
     // whatever that overwrite discards.
+    logic                 fx_valid_q;
+    logic [WARP_W-1:0]    fx_warp_q;
+    logic [DEST_W-1:0]    fx_dest_q;
+    logic [LANES-1:0]     fx_mask_q;
+    logic [OPERAND_W-1:0] fx_data_q;
+
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             fx_valid_q <= 1'b0;
@@ -987,12 +987,17 @@ module alu_unit (
     // ---- the §4.7 skid rank -------------------------------------------------
     // One rank behind the result buffer, advancing on the same unfrozen
     // edges: it catches whatever the result rank's overwrite would otherwise
-    // have discarded. The arbiter reads it only while the registered stall is
-    // high — the cycle on which the entry the overwrite preempted is exactly
-    // what this rank holds — and reads fx_* otherwise, so nothing selects
-    // here and the unfrozen schedule is untouched. The valid bit copies
-    // UNCONDITIONALLY — an unfrozen edge that leaves fx_valid_q low clears
-    // this rank too, so an already-consumed result never lingers here.
+    // have discarded. The select below presents it while the registered stall
+    // is high — the cycle on which the entry the overwrite preempted is
+    // exactly what this rank holds. The valid bit copies UNCONDITIONALLY — an
+    // unfrozen edge that leaves fx_valid_q low clears this rank too, so an
+    // already-consumed result never lingers here.
+    logic                 fxs_valid_q;
+    logic [WARP_W-1:0]    fxs_warp_q;
+    logic [DEST_W-1:0]    fxs_dest_q;
+    logic [LANES-1:0]     fxs_mask_q;
+    logic [OPERAND_W-1:0] fxs_data_q;
+
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             fxs_valid_q <= 1'b0;
@@ -1011,6 +1016,13 @@ module alu_unit (
             fxs_data_q <= fx_data_q;
         end
     end
+
+    // ---- the presented face: one select between the two adjacent ranks ------
+    assign fx_valid = wb_stall_q ? fxs_valid_q : fx_valid_q;
+    assign fx_warp  = wb_stall_q ? fxs_warp_q  : fx_warp_q;
+    assign fx_dest  = wb_stall_q ? fxs_dest_q  : fx_dest_q;
+    assign fx_mask  = wb_stall_q ? fxs_mask_q  : fx_mask_q;
+    assign fx_data  = wb_stall_q ? fxs_data_q  : fx_data_q;
 
     // The bundle's rs1/rs2 read ADDRESSES served opcol's GPRF drive; the
     // operands arrive as dp_rs1_q/dp_rs2_q.

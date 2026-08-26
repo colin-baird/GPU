@@ -31,10 +31,10 @@
 //
 // HARNESS SHAPE — the standing probe rules; the stimulus is the union of
 // P32's (issue face + a write-side chain is NOT needed here — the real
-// arbiter drives the write port) and P33's (every client face, result ranks
-// and skid ranks alike, at disjoint offsets of the two data chains — the
-// skid arms must be real sources or the winner mux prices six arms instead
-// of nine).
+// arbiter drives the write port) and P33's (every client face at a disjoint
+// offset of the data chain, so every winner-mux arm is a real independent
+// source; the fixed units select their own rank, so this composition sees
+// one face per fixed client and the mux prices six arms).
 module synth_probe_opcol_wb_cluster (
     input  logic clk,
     input  logic rst_n,
@@ -63,11 +63,7 @@ module synth_probe_opcol_wb_cluster (
     localparam int unsigned F_FX_WARP  = F_FX_V + NFIX;
     localparam int unsigned F_FX_DEST  = F_FX_WARP + NFIX * WARP_W;
     localparam int unsigned F_FX_MASK  = F_FX_DEST + NFIX * DEST_W;
-    localparam int unsigned F_FXS_V    = F_FX_MASK + NFIX * LANES;
-    localparam int unsigned F_FXS_WARP = F_FXS_V + NFIX;
-    localparam int unsigned F_FXS_DEST = F_FXS_WARP + NFIX * WARP_W;
-    localparam int unsigned F_FXS_MASK = F_FXS_DEST + NFIX * DEST_W;
-    localparam int unsigned F_DV_WARP  = F_FXS_MASK + NFIX * LANES;
+    localparam int unsigned F_DV_WARP  = F_FX_MASK + NFIX * LANES;
     localparam int unsigned F_DV_DEST  = F_DV_WARP + WARP_W;
     localparam int unsigned F_DV_MASK  = F_DV_DEST + DEST_W;
     localparam int unsigned CTRL_W     = F_DV_MASK + LANES;
@@ -101,26 +97,20 @@ module synth_probe_opcol_wb_cluster (
     end
 
     // ---- wide stimulus: disjoint slices per data face ----------------------
-    // TWO chains, seeded from different control taps: the result-rank set
-    // (and the two LDST faces) on one, the skid ranks on the other. Every
-    // bit is still its own flop and no two faces share a source; the split
-    // keeps each shift register under the lint replication limit.
+    // One chain, sliced at disjoint offsets: every bit is its own flop and
+    // no two faces share a source.
     localparam int unsigned D_WBR   = 0;
     localparam int unsigned D_SWB   = D_WBR + OPERAND_W;
     localparam int unsigned D_FX    = D_SWB + OPERAND_W;
     localparam int unsigned D_DV    = D_FX + NFIX * OPERAND_W;
     localparam int unsigned DATA_W  = D_DV + OPERAND_W;            // 6144
-    localparam int unsigned SDATA_W = NFIX * OPERAND_W;            // 3072
 
-    logic [DATA_W-1:0]  data_q;
-    logic [SDATA_W-1:0] sdata_q;
+    logic [DATA_W-1:0] data_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            data_q  <= '0;
-            sdata_q <= '0;
+            data_q <= '0;
         end else begin
-            data_q  <= {data_q[DATA_W-2:0], ctrl_q[13]};
-            sdata_q <= {sdata_q[SDATA_W-2:0], ctrl_q[15]};
+            data_q <= {data_q[DATA_W-2:0], ctrl_q[13]};
         end
     end
 
@@ -166,16 +156,11 @@ module synth_probe_opcol_wb_cluster (
         .swb_warp_q    (ctrl_q[F_SWB_WARP +: WARP_W]),
         .swb_dest_q    (ctrl_q[F_SWB_DEST +: DEST_W]),
         .swb_data_q    (data_q[D_SWB +: OPERAND_W]),
-        .fx_valid_q    (ctrl_q[F_FX_V +: NFIX]),
-        .fx_warp_q     (ctrl_q[F_FX_WARP +: NFIX*WARP_W]),
-        .fx_dest_q     (ctrl_q[F_FX_DEST +: NFIX*DEST_W]),
-        .fx_mask_q     (ctrl_q[F_FX_MASK +: NFIX*LANES]),
-        .fx_data_q     (data_q[D_FX +: NFIX*OPERAND_W]),
-        .fxs_valid_q   (ctrl_q[F_FXS_V +: NFIX]),
-        .fxs_warp_q    (ctrl_q[F_FXS_WARP +: NFIX*WARP_W]),
-        .fxs_dest_q    (ctrl_q[F_FXS_DEST +: NFIX*DEST_W]),
-        .fxs_mask_q    (ctrl_q[F_FXS_MASK +: NFIX*LANES]),
-        .fxs_data_q    (sdata_q),
+        .fx_valid      (ctrl_q[F_FX_V +: NFIX]),
+        .fx_warp       (ctrl_q[F_FX_WARP +: NFIX*WARP_W]),
+        .fx_dest       (ctrl_q[F_FX_DEST +: NFIX*DEST_W]),
+        .fx_mask       (ctrl_q[F_FX_MASK +: NFIX*LANES]),
+        .fx_data       (data_q[D_FX +: NFIX*OPERAND_W]),
         .dv_valid_q    (dv_v_q),
         .dv_due_q      (dv_due_q),
         .dv_warp_q     (ctrl_q[F_DV_WARP +: WARP_W]),

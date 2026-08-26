@@ -33,7 +33,7 @@
 // stimulus, a dont_merge input re-rank (parallel, freely placeable
 // launches — the real face is opcol's rank and the GPRF's M10K read
 // registers), a direct output capture rank (zero logic off the pins — the
-// fx and fxs captures stand where the arbiter's winner mux loads them),
+// fx capture stands where the arbiter's winner mux loads the selected face),
 // and a two-level fold. The tl_* load pins are fed from chain slices and NOT tied
 // off: a table RAM with no write port is a ROM with no contents, and the
 // fitter sweeps it — the M10K gate would read zero for the wrong reason.
@@ -108,16 +108,11 @@ module synth_probe_sfu_unit (
     end
 
     // ---- DUT ---------------------------------------------------------------
-    logic                 fx_valid_q;
-    logic [WARP_W-1:0]    fx_warp_q;
-    logic [DEST_W-1:0]    fx_dest_q;
-    logic [LANES-1:0]     fx_mask_q;
-    logic [OPERAND_W-1:0] fx_data_q;
-    logic                 fxs_valid_q;
-    logic [WARP_W-1:0]    fxs_warp_q;
-    logic [DEST_W-1:0]    fxs_dest_q;
-    logic [LANES-1:0]     fxs_mask_q;
-    logic [OPERAND_W-1:0] fxs_data_q;
+    logic                 fx_valid;
+    logic [WARP_W-1:0]    fx_warp;
+    logic [DEST_W-1:0]    fx_dest;
+    logic [LANES-1:0]     fx_mask;
+    logic [OPERAND_W-1:0] fx_data;
 
     sfu_unit u_sfu (
         .clk         (clk),
@@ -129,31 +124,23 @@ module synth_probe_sfu_unit (
         .tl_wen      (tl_wen_q),
         .tl_addr     (data_r_q[D_TLA +: LD_ADDR_W]),
         .tl_data     (data_r_q[D_TLD +: WORD_W]),
-        .fx_valid_q  (fx_valid_q),
-        .fx_warp_q   (fx_warp_q),
-        .fx_dest_q   (fx_dest_q),
-        .fx_mask_q   (fx_mask_q),
-        .fx_data_q   (fx_data_q),
-        .fxs_valid_q (fxs_valid_q),
-        .fxs_warp_q  (fxs_warp_q),
-        .fxs_dest_q  (fxs_dest_q),
-        .fxs_mask_q  (fxs_mask_q),
-        .fxs_data_q  (fxs_data_q),
+        .fx_valid    (fx_valid),
+        .fx_warp     (fx_warp),
+        .fx_dest     (fx_dest),
+        .fx_mask     (fx_mask),
+        .fx_data     (fx_data),
         .wb_stall_q  (stall_q)
     );
 
     // ---- output capture rank + fold ----------------------------------------
-    localparam int unsigned CAP_W = 2 * (1 + WARP_W + DEST_W + LANES
-                                         + OPERAND_W);
+    localparam int unsigned CAP_W = 1 + WARP_W + DEST_W + LANES
+                                  + OPERAND_W;
     logic [CAP_W-1:0] out_cap_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             out_cap_q <= '0;
         end else begin
-            out_cap_q <= {fx_valid_q, fx_warp_q, fx_dest_q, fx_mask_q,
-                          fx_data_q,
-                          fxs_valid_q, fxs_warp_q, fxs_dest_q, fxs_mask_q,
-                          fxs_data_q};
+            out_cap_q <= {fx_valid, fx_warp, fx_dest, fx_mask, fx_data};
         end
     end
 

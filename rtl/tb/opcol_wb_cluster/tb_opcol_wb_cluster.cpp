@@ -36,18 +36,20 @@
 // subsequent due slot, and one that advanced a unit pipe would present a
 // result on a cycle the scheduler never reserved.
 //
-// THE SKID RANK (§4.7). A fixed unit's result rank `fx_*` is overwritten on
-// every unfrozen edge — the overwrite IS the consume — so the one cycle of
-// lag would discard an entry an LDST preempted. Each modeled unit here
-// therefore carries the second rank the real units carry: `fxs_*` copies
-// `fx_*` on every unfrozen edge (valid unconditionally, payload under
-// `fx_valid`), and the arbiter selects the skid while frozen and the result
-// rank otherwise. The held loser drains on the frozen cycle from the skid and
-// its successor on the cycle after from the result rank, so the port schedule
-// is cycle-for-cycle what an immediately consumed stall would give. The
-// consequence is asserted directly: every modeled result wins the port
-// EXACTLY ONCE — from `fx_*` or from its skid copy — and an entry that leaves
-// both ranks without a grant is a failure, as is a second grant of one entry.
+// THE SKID RANK (§4.7). A fixed unit's result rank is overwritten on every
+// unfrozen edge — the overwrite IS the consume — so the one cycle of lag
+// would discard an entry an LDST preempted. Each modeled unit here therefore
+// carries the second rank the real units carry, and — as the real units do —
+// SELECTS between them on the way out: the single `fx_*` face this TB drives
+// is the skid rank while the domain is frozen and the result rank while it is
+// not. The model keeps both ranks purely to compute that one face. The held
+// loser therefore drains on the frozen cycle and its successor on the cycle
+// after, so the port schedule is cycle-for-cycle what an immediately consumed
+// stall would give. The consequence is asserted directly: every modeled
+// result wins the port EXACTLY ONCE — as a result rank or as its skid copy —
+// and an entry that leaves both ranks without a grant is a failure, as is a
+// second grant of one entry. The cluster owes one invariant on the face it is
+// handed: `$onehot0(fx_valid)`, checked below on the driven pins.
 #include "catch.hpp"
 
 #include "Vopcol_wb_cluster.h"
@@ -123,8 +125,7 @@ struct Obs {
     bool dv_take = false;
     uint32_t wb_stall_q = 0;
     bool was_frozen_q = false;
-    uint32_t fx_valid_q = 0;
-    uint32_t fxs_valid_q = 0;
+    uint32_t fx_valid = 0;
     bool dv_valid_q = false;
     bool dv_due_q = false;
     bool cmt_valid_q = false;
@@ -230,8 +231,7 @@ struct ClusterHarness {
         dut.is_valid_q = 0;
         dut.wbr_valid_q = 0;
         dut.swb_valid_q = 0;
-        dut.fx_valid_q = 0;
-        dut.fxs_valid_q = 0;
+        dut.fx_valid = 0;
         dut.dv_valid_q = 0;
         dut.dv_due_q = 0;
         tick(dut);
@@ -365,16 +365,17 @@ struct ClusterHarness {
         return p;
     }
 
-    // Drives one packed client-major fixed rank set (§4.7's port shape).
+    // Drives the packed client-major set of SELECTED fixed faces (§4.7's
+    // port shape): the skid rank while frozen, the result rank while not.
     template <typename MaskPort, typename DataPort>
-    void drive_rank(bool skid, uint8_t& pv, uint16_t& pw, uint16_t& pd,
-                    MaskPort& pm, DataPort& pdata) {
+    void drive_selected(bool frozen, uint8_t& pv, uint16_t& pw, uint16_t& pd,
+                        MaskPort& pm, DataPort& pdata) {
         uint32_t v = 0;
         uint32_t warp = 0;
         uint32_t dest = 0;
         for (int i = 0; i < dispatch_tb::kNumFixed; i++) {
-            const bool valid = skid ? fixed[i].fxs_valid : fixed[i].fx_valid;
-            const Packet& p = skid ? fixed[i].fxs : fixed[i].fx;
+            const bool valid = frozen ? fixed[i].fxs_valid : fixed[i].fx_valid;
+            const Packet& p = frozen ? fixed[i].fxs : fixed[i].fx;
             uint32_t mask = 0;
             if (valid) {
                 v |= 1u << i;
@@ -393,8 +394,9 @@ struct ClusterHarness {
         pd = static_cast<uint16_t>(dest);
     }
 
-    // Drives every DUT input from the model state (pre-eval).
-    void drive() {
+    // Drives every DUT input from the model state (pre-eval). `frozen` is
+    // this cycle's registered stall, which the fixed faces' selection reads.
+    void drive(bool frozen) {
         if (face_valid) {
             uint32_t words[dispatch_tb::kBundleWords];
             dispatch_tb::pack_bundle(face_bundle, words);
@@ -419,10 +421,8 @@ struct ClusterHarness {
             dut.swb_dest_q = smem.head.dest;
             dispatch_tb::set_wide(dut.swb_data_q, smem.head.data);
         }
-        drive_rank(false, dut.fx_valid_q, dut.fx_warp_q, dut.fx_dest_q,
-                   dut.fx_mask_q, dut.fx_data_q);
-        drive_rank(true, dut.fxs_valid_q, dut.fxs_warp_q, dut.fxs_dest_q,
-                   dut.fxs_mask_q, dut.fxs_data_q);
+        drive_selected(frozen, dut.fx_valid, dut.fx_warp, dut.fx_dest,
+                       dut.fx_mask, dut.fx_data);
         const bool div_front = !div_fifo.empty();
         dut.dv_valid_q = div_front ? 1 : 0;
         dut.dv_due_q = (div_front && div_fifo_due.front() <= 0) ? 1 : 0;
@@ -499,8 +499,16 @@ struct ClusterHarness {
             if (rng.below(3) != 0) try_issue();
         }
 
-        drive();
+        drive(frozen);
         dut.eval();
+
+        // §4.7's central input contract, restated on the pins the units are
+        // now responsible for: at most one SELECTED fixed face is valid.
+        {
+            const uint32_t fxv = static_cast<uint32_t>(dut.fx_valid);
+            INFO("cycle " << cycle << " frozen " << frozen);
+            REQUIRE((fxv & (fxv - 1u)) == 0u);   // $onehot0
+        }
 
         // ---- the registered freeze and its second rank --------------------
         // `wb_stall_q` is the equation one cycle late; `was_frozen_q` is the
@@ -523,8 +531,7 @@ struct ClusterHarness {
         o.dv_take = dut.dv_take != 0;
         o.wb_stall_q = dut.wb_stall_q;
         o.was_frozen_q = dut.was_frozen_q != 0;
-        o.fx_valid_q = dut.fx_valid_q;
-        o.fxs_valid_q = dut.fxs_valid_q;
+        o.fx_valid = dut.fx_valid;
         o.dv_valid_q = dut.dv_valid_q != 0;
         o.dv_due_q = dut.dv_due_q != 0;
         o.cmt_valid_q = dut.cmt_valid_q != 0;
@@ -766,38 +773,38 @@ TEST_CASE("opcol_wb_cluster: a preempted fixed result drains from the skid "
     h.gather.head = h.make_packet(1, 9, 0xFFFFFFFFu, 0x3333'0000u);
     h.gather.presenting = true;
 
-    // N — the arbitration cycle. The domain is NOT yet frozen: the gather
-    // wins, the fixed loses, and the equation stands for the next cycle.
+    // N — the arbitration cycle. The domain is NOT yet frozen: the unit
+    // presents its result rank, the gather wins, the fixed loses, and the
+    // equation stands for the next cycle.
     Obs o = h.step();
     CHECK(o.frozen == false);
     CHECK(o.wb_stall_q == 0u);
-    CHECK(o.fx_valid_q == 1u);        // the due entry, in the result rank
-    CHECK(o.fxs_valid_q == 0u);
+    CHECK(o.fx_valid == 1u);          // the due entry, on the face
     CHECK(o.wbr_accept);
     CHECK(o.fx_take == 0u);
 
-    // N+1 — frozen, the port free. The held entry is presented from the skid
-    // rank and drains; the successor sits in the result rank, unselected.
+    // N+1 — frozen, the port free. The unit's face has switched to the skid
+    // rank, so the held entry is what the lattice sees, and it drains; the
+    // successor sits behind it in the result rank, off the face.
     o = h.step();
     CHECK(o.frozen);
     CHECK(o.wb_stall_q == 1u);
     CHECK(o.was_frozen_q == false);   // the freeze's own first cycle
-    CHECK(o.fxs_valid_q == 1u);       // the held entry, in the skid
-    CHECK(o.fx_valid_q == 1u);        // its successor, in the result rank
+    CHECK(o.fx_valid == 1u);          // the held entry, on the face
     CHECK(o.fx_take == 1u);
     for (int i = 0; i < dispatch_tb::kLanes; i++) {
         CHECK(h.regs[2][i][7] == held.data.lane[i]);
     }
 
     // N+2 — unfrozen. The skid still carries its copy (the edge ending a
-    // frozen cycle holds it) and must NOT be selected again; the successor
-    // wins from the result rank instead. This is the no-double-drain case:
-    // a stale skid copy is never presented.
+    // frozen cycle holds it) but the face has switched back to the result
+    // rank, so the successor is what the lattice sees and the already-drained
+    // entry never reaches the port a second time.
     o = h.step();
     CHECK(o.frozen == false);
     CHECK(o.wb_stall_q == 0u);
     CHECK(o.was_frozen_q);            // the second rank, one behind
-    CHECK(o.fxs_valid_q == 1u);
+    CHECK(o.fx_valid == 1u);          // the successor, on the face
     CHECK(o.fx_take == 1u);
     CHECK(o.cmt_valid_q);
     CHECK(o.cmt_dest_q == 7u);        // N+1's winner, one rank behind
@@ -805,17 +812,17 @@ TEST_CASE("opcol_wb_cluster: a preempted fixed result drains from the skid "
         CHECK(h.regs[2][i][8] == next.data.lane[i]);
     }
 
-    // N+3 — the successor's commit pulse. Its own skid copy stands, already
-    // drained, and the unfrozen selection ignores it.
+    // N+3 — the successor's commit pulse. Its own skid copy stands behind an
+    // empty result rank, already drained; unfrozen, the face reads empty and
+    // nothing is granted.
     o = h.step();
     CHECK(o.cmt_dest_q == 8u);
-    CHECK(o.fxs_valid_q == 1u);
-    CHECK(o.fx_valid_q == 0u);
+    CHECK(o.fx_valid == 0u);
     CHECK(o.fx_take == 0u);
 
-    // N+4 — both ranks empty and the port idle.
+    // N+4 — the port idle, the ranks empty.
     o = h.step();
-    CHECK(o.fxs_valid_q == 0u);
+    CHECK(o.fx_valid == 0u);
     CHECK(o.win == false);
     CHECK(h.skid_grants == 1u);
     CHECK(h.fixed_grants == 2u);

@@ -24,8 +24,9 @@
 //
 // The freeze is REGISTERED backward: `wb_stall_q` arrives from the arbiter's
 // flop bank, so the multiply unit's stall pin is a plain registered input
-// here and its skid rank (`fxs_*`) is captured beside the result rank, so
-// neither is swept out of the ALM number.
+// here, and its two writeback ranks plus the sec 4.7 face select between
+// them are all captured off the single `fx_*` pin, so none of them is swept
+// out of the ALM number.
 //
 // HARNESS SHAPE — the standing probe rules: shift-chain stimulus, a
 // dont_merge input re-rank, direct output capture ranks, a two-level fold.
@@ -106,16 +107,11 @@ module synth_probe_mul_dsp_pressure (
     end
 
     // ---- DUT 1: the multiply unit ------------------------------------------
-    logic                 fx_valid_q;
-    logic [WARP_W-1:0]    fx_warp_q;
-    logic [DEST_W-1:0]    fx_dest_q;
-    logic [LANES-1:0]     fx_mask_q;
-    logic [OPERAND_W-1:0] fx_data_q;
-    logic                 fxs_valid_q;
-    logic [WARP_W-1:0]    fxs_warp_q;
-    logic [DEST_W-1:0]    fxs_dest_q;
-    logic [LANES-1:0]     fxs_mask_q;
-    logic [OPERAND_W-1:0] fxs_data_q;
+    logic                 fx_valid;
+    logic [WARP_W-1:0]    fx_warp;
+    logic [DEST_W-1:0]    fx_dest;
+    logic [LANES-1:0]     fx_mask;
+    logic [OPERAND_W-1:0] fx_data;
 
     multiply_unit u_mul (
         .clk         (clk),
@@ -124,16 +120,11 @@ module synth_probe_mul_dsp_pressure (
         .dp_bundle_q (dispatch_pkg::dispatch_bundle_t'(bundle_r_q)),
         .dp_rs1_q    (data_r_q[D_RS1 +: OPERAND_W]),
         .dp_rs2_q    (data_r_q[D_RS2 +: OPERAND_W]),
-        .fx_valid_q  (fx_valid_q),
-        .fx_warp_q   (fx_warp_q),
-        .fx_dest_q   (fx_dest_q),
-        .fx_mask_q   (fx_mask_q),
-        .fx_data_q   (fx_data_q),
-        .fxs_valid_q (fxs_valid_q),
-        .fxs_warp_q  (fxs_warp_q),
-        .fxs_dest_q  (fxs_dest_q),
-        .fxs_mask_q  (fxs_mask_q),
-        .fxs_data_q  (fxs_data_q),
+        .fx_valid    (fx_valid),
+        .fx_warp     (fx_warp),
+        .fx_dest     (fx_dest),
+        .fx_mask     (fx_mask),
+        .fx_data     (fx_data),
         .wb_stall_q  (stall_q)
     );
 
@@ -158,18 +149,15 @@ module synth_probe_mul_dsp_pressure (
     );
 
     // ---- output capture rank + fold ----------------------------------------
-    localparam int unsigned CAP_W = 2 * (1 + WARP_W + DEST_W + LANES
-                                         + OPERAND_W)
+    localparam int unsigned CAP_W = 1 + WARP_W + DEST_W + LANES
+                                  + OPERAND_W
                                   + 1 + 4 + 1 + OUT_ROW_W;
     logic [CAP_W-1:0] out_cap_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             out_cap_q <= '0;
         end else begin
-            out_cap_q <= {fx_valid_q, fx_warp_q, fx_dest_q, fx_mask_q,
-                          fx_data_q,
-                          fxs_valid_q, fxs_warp_q, fxs_dest_q, fxs_mask_q,
-                          fxs_data_q,
+            out_cap_q <= {fx_valid, fx_warp, fx_dest, fx_mask, fx_data,
                           out_row_valid_q, out_row_idx_q, out_row_last_q,
                           out_row_data_q};
         end

@@ -11,8 +11,7 @@
 // (§4.3), which admits at most one due maturation per LOGICAL cycle. That
 // mutual exclusion is this unit's central input contract (a TB-legality
 // obligation until the scheduler exists; a first-class SVA target at
-// settle) and it holds on the SELECTED fixed set (below): at most one
-// selected fixed client is valid on any cycle.
+// settle): the fixed faces are one-hot-or-zero per LOGICAL cycle.
 //
 // STRUCTURE. The pick is COMBINATIONAL over the clients' REGISTERED faces;
 // the winner's fields drive the GPRF write port the same cycle (the banks
@@ -41,6 +40,10 @@
 // replicas sit local to the consumers they drive, and STALL_REPL == 1, one
 // flop for the whole domain on a dedicated high-fan-out network.
 //
+// The equation stands one select level behind the fixed units' flops now
+// that each unit presents its own selected face: flop → the unit's 2:1 face
+// select → this equation → the bank flop.
+//
 // THE EQUATION IS A KEPT NAMED NODE. `wb_stall_d`, the combinational stall
 // term that feeds the bank, carries a `keep` attribute on its declaration, so
 // it survives in the netlist under its own hierarchical name and a physical
@@ -48,39 +51,35 @@
 // it would leave no name to constrain, and a constraint written against the
 // bank's outputs instead reaches the replicas rather than the equation.
 //
-// The one-cycle lag is what the SKID RANK covers. A fixed unit's result rank
-// (`fx_*`) is overwritten on every unfrozen edge — the overwrite IS the
-// consume — so a due entry preempted by an LDST would be discarded by the
-// successor that lands during the lag cycle. Each fixed unit therefore
-// carries a second rank (`fxs_*`) that copies `fx_*` on every unfrozen edge,
-// and this arbiter selects between the two: `fxs_*` while frozen, `fx_*`
-// otherwise. The port schedule is cycle-for-cycle what an immediately
-// consumed stall gives — the held loser drains on the frozen cycle from the
-// skid rank, its successor on the cycle after from the result rank.
+// The one-cycle lag is covered INSIDE each fixed unit. A unit's result rank
+// is overwritten on every unfrozen edge — the overwrite IS the consume — so
+// a due entry preempted by an LDST would be discarded by the successor that
+// lands during the lag cycle. Each fixed unit therefore carries a second
+// rank behind its result rank and selects between the two under its own
+// registered stall pin, presenting ONE face (`fx_*`) to this arbiter: the
+// held entry while frozen, the result rank otherwise. The port schedule is
+// cycle-for-cycle what an immediately consumed stall gives — the held loser
+// drains on the frozen cycle, its successor on the cycle after — and this
+// arbiter needs no knowledge of the pair behind the face.
 //
-// A skid copy of an entry the port already took may sit valid beside a fresh
-// result rank; it is simply never selected (its own cycle cannot be frozen,
-// because taking `fx_*` means no LDST took the port). So
-// `!(|fxs_valid_q && |fx_valid_q)` is NOT an invariant here. What IS
-// guaranteed is that the selected set is one-hot-or-zero, and that a
-// selected fixed client can coincide with a due divide ONLY while
-// `wb_stall_q[0]` — a held fixed in the skid rank beside a divide that came
-// due during the lag cycle. The lattice drains the fixed first and the
-// divide on the next port-free cycle; neither can starve.
+// INPUT CONTRACT ON `fx_*`: one-hot-or-zero per logical cycle. A valid fixed
+// face may coincide with a due divide ONLY while `wb_stall_q[0]` — a unit
+// presenting its held entry beside a divide that came due during the lag
+// cycle. The lattice drains the fixed first and the divide on the next
+// port-free cycle; neither can starve.
 //
-// CLIENT FACES. Seven, over the §4.7 source set:
+// CLIENT FACES. Six, over the §4.7 source set:
 //   wbr_*  the gather file's load writeback — pin-for-pin
 //          lsu_gather_file's face (wbr_valid_q holds until wbr_accept;
 //          wbr_accept is ILLEGAL while !wbr_valid_q).
 //   swb_*  the SMEM unit's completion — pin-for-pin smem_unit's wb_* face
 //          (no mask: a completed SHLD presents a full 32-lane packet; the
 //          unit is structurally exempt from the freeze, §4.7/row 20).
-//   fx_*   the three fixed-latency result ranks (§4.7), index by
+//   fx_*   the three fixed-latency units' selected faces (§4.7), index by
 //          dispatch_pkg::FIXED_ALU/MUL/SFU. A unit whose op targets x0
 //          presents NOTHING (§4.7) — dest 0 never legally appears on a
 //          valid face (belt-and-braces: this module's gw_en discards it,
 //          the per-client x0 terms below).
-//   fxs_*  the same three units' skid ranks, packed identically.
 //   dv_*   the divide completion slot (§4.6): valid = a result waits,
 //          due = its reserved bitmap slot is THIS cycle (due implies valid).
 //          Takes tier 3 when due, tier 4 (opportunistic, port otherwise
@@ -108,23 +107,17 @@ module wb_arbiter #(
     input  logic [dispatch_pkg::DEST_W-1:0]        swb_dest_q,
     input  logic [dispatch_pkg::OPERAND_W-1:0]     swb_data_q,
 
-    // Fixed-unit result ranks in (REGISTERED forward; §4.7). Selected while
-    // the domain is NOT frozen.
+    // Fixed-unit selected faces in (COMBINATIONAL forward; §4.7): each unit
+    // drives its face from a 2:1 select over its own two adjacent ranks —
+    // the held entry while frozen, the result rank otherwise — so what
+    // arrives here is already the entry this cycle owes the port.
     // (packed client-major vectors — client i at [i*W +: W]; the multi-
     // frontend subset has no unpacked-array ports)
-    input  logic [dispatch_pkg::NUM_FIXED-1:0]     fx_valid_q,
-    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::WARP_W-1:0]    fx_warp_q,
-    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::DEST_W-1:0]    fx_dest_q,
-    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::LANES-1:0]     fx_mask_q,
-    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::OPERAND_W-1:0] fx_data_q,
-
-    // Fixed-unit skid ranks in (REGISTERED forward; §4.7) — the previous
-    // contents of the result ranks. Selected while the domain IS frozen.
-    input  logic [dispatch_pkg::NUM_FIXED-1:0]     fxs_valid_q,
-    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::WARP_W-1:0]    fxs_warp_q,
-    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::DEST_W-1:0]    fxs_dest_q,
-    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::LANES-1:0]     fxs_mask_q,
-    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::OPERAND_W-1:0] fxs_data_q,
+    input  logic [dispatch_pkg::NUM_FIXED-1:0]     fx_valid,
+    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::WARP_W-1:0]    fx_warp,
+    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::DEST_W-1:0]    fx_dest,
+    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::LANES-1:0]     fx_mask,
+    input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::OPERAND_W-1:0] fx_data,
 
     // Divide completion slot in (REGISTERED forward; §4.6/§4.7).
     input  logic                                   dv_valid_q,
@@ -188,12 +181,8 @@ module wb_arbiter #(
     logic fixed_present;
     logic div_due;
     logic div_front;
-    logic [dispatch_pkg::NUM_FIXED-1:0] sel_valid;
     assign ldst_present  = wbr_valid_q || swb_valid_q;
-    // The fixed face the lattice sees: the skid rank while the domain is
-    // frozen, the result rank otherwise. One-hot-or-zero either way.
-    assign sel_valid     = wb_stall_q[0] ? fxs_valid_q : fx_valid_q;
-    assign fixed_present = |sel_valid;
+    assign fixed_present = |fx_valid;
     assign div_due       = dv_valid_q && dv_due_q;
     assign div_front     = dv_valid_q;
 
@@ -208,24 +197,22 @@ module wb_arbiter #(
     // ---- single-winner pick (the lattice) ----------------------------------
     logic w_gather;
     logic w_smem;
-    logic [dispatch_pkg::NUM_FIXED-1:0] w_fixed_h;
-    logic [dispatch_pkg::NUM_FIXED-1:0] w_fixed_s;
+    logic [dispatch_pkg::NUM_FIXED-1:0] w_fixed;
     logic w_div;
     assign w_gather = wbr_valid_q;
     assign w_smem   = !wbr_valid_q && swb_valid_q;
-    // Input contract: the SELECTED fixed set is one-hot-or-zero (the §4.3
-    // bitmap guarantee, one due per LOGICAL cycle) — so no priority encode is
+    // Input contract: fx_valid is one-hot-or-zero (the §4.3 bitmap
+    // guarantee, one due per LOGICAL cycle) — so no priority encode is
     // needed among the fixed clients; the AND-OR below is order-free — each
-    // arm is masked by its own winner term. A selected fixed client may
-    // coincide with div_due ONLY while wb_stall_q[0]; the lattice resolves
-    // that in two cycles (see the header).
-    assign w_fixed_h = (!ldst_present && !wb_stall_q[0]) ? fx_valid_q  : '0;
-    assign w_fixed_s = (!ldst_present &&  wb_stall_q[0]) ? fxs_valid_q : '0;
-    assign w_div     = !ldst_present && !fixed_present && div_front;
+    // arm is masked by its own winner term. A valid fixed face may coincide
+    // with div_due ONLY while wb_stall_q[0]; the lattice resolves that in two
+    // cycles (see the header).
+    assign w_fixed = !ldst_present ? fx_valid : '0;
+    assign w_div   = !ldst_present && !fixed_present && div_front;
 
     assign wbr_accept = w_gather;
     assign swb_take   = w_smem;
-    assign fx_take    = w_fixed_h | w_fixed_s;
+    assign fx_take    = w_fixed;
     assign dv_take    = w_div;
 
     // ---- per-client x0 terms (§7's discard, computed where it is cheap) ----
@@ -238,7 +225,6 @@ module wb_arbiter #(
     logic wbr_nz;
     logic swb_nz;
     logic [dispatch_pkg::NUM_FIXED-1:0] fx_nz;
-    logic [dispatch_pkg::NUM_FIXED-1:0] fxs_nz;
     logic dv_nz;
     assign wbr_nz = |wbr_dest_q;
     assign swb_nz = |swb_dest_q;
@@ -246,14 +232,12 @@ module wb_arbiter #(
     generate
         for (gi = 0; gi < dispatch_pkg::NUM_FIXED; gi++) begin : g_fx_nz
             assign fx_nz[gi] =
-                |fx_dest_q[gi*dispatch_pkg::DEST_W +: dispatch_pkg::DEST_W];
-            assign fxs_nz[gi] =
-                |fxs_dest_q[gi*dispatch_pkg::DEST_W +: dispatch_pkg::DEST_W];
+                |fx_dest[gi*dispatch_pkg::DEST_W +: dispatch_pkg::DEST_W];
         end
     endgenerate
     assign dv_nz = |dv_dest_q;
 
-    // ---- winner field mux: one-hot AND-OR over the nine arms ---------------
+    // ---- winner field mux: one-hot AND-OR over the six arms ----------------
     // (the P33 watch cone: the arms' OPERAND_W into the write port).
     logic                               win_valid;
     logic [dispatch_pkg::WARP_W-1:0]    win_warp;
@@ -266,10 +250,9 @@ module wb_arbiter #(
     // pre-computed nonzero bit, still a single AND-OR level.
     logic win_arch;
     always_comb begin
-        win_valid = w_gather || w_smem || (|w_fixed_h) || (|w_fixed_s) || w_div;
+        win_valid = w_gather || w_smem || (|w_fixed) || w_div;
         win_arch  = (w_gather && wbr_nz) || (w_smem && swb_nz)
-                    || (|(w_fixed_h & fx_nz)) || (|(w_fixed_s & fxs_nz))
-                    || (w_div && dv_nz);
+                    || (|(w_fixed & fx_nz)) || (w_div && dv_nz);
         win_warp  = '0;
         win_dest  = '0;
         win_mask  = '0;
@@ -287,17 +270,11 @@ module wb_arbiter #(
             win_data = win_data | swb_data_q;
         end
         for (int i = 0; i < dispatch_pkg::NUM_FIXED; i++) begin
-            if (w_fixed_h[i]) begin
-                win_warp = win_warp | fx_warp_q[i*dispatch_pkg::WARP_W +: dispatch_pkg::WARP_W];
-                win_dest = win_dest | fx_dest_q[i*dispatch_pkg::DEST_W +: dispatch_pkg::DEST_W];
-                win_mask = win_mask | fx_mask_q[i*dispatch_pkg::LANES +: dispatch_pkg::LANES];
-                win_data = win_data | fx_data_q[i*dispatch_pkg::OPERAND_W +: dispatch_pkg::OPERAND_W];
-            end
-            if (w_fixed_s[i]) begin
-                win_warp = win_warp | fxs_warp_q[i*dispatch_pkg::WARP_W +: dispatch_pkg::WARP_W];
-                win_dest = win_dest | fxs_dest_q[i*dispatch_pkg::DEST_W +: dispatch_pkg::DEST_W];
-                win_mask = win_mask | fxs_mask_q[i*dispatch_pkg::LANES +: dispatch_pkg::LANES];
-                win_data = win_data | fxs_data_q[i*dispatch_pkg::OPERAND_W +: dispatch_pkg::OPERAND_W];
+            if (w_fixed[i]) begin
+                win_warp = win_warp | fx_warp[i*dispatch_pkg::WARP_W +: dispatch_pkg::WARP_W];
+                win_dest = win_dest | fx_dest[i*dispatch_pkg::DEST_W +: dispatch_pkg::DEST_W];
+                win_mask = win_mask | fx_mask[i*dispatch_pkg::LANES +: dispatch_pkg::LANES];
+                win_data = win_data | fx_data[i*dispatch_pkg::OPERAND_W +: dispatch_pkg::OPERAND_W];
             end
         end
         if (w_div) begin

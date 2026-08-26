@@ -23,15 +23,19 @@
 //   holding it, the next cycle's win would read garbage -- the "unchanged"
 //   checks below on losing faces exist to catch exactly that.
 //
-//   Two ranks, no take (the three fixed-latency units): the result rank
-//   `fx_*` is overwritten on every UNFROZEN edge -- the overwrite is the
-//   consume -- and the skid rank `fxs_*` copies it on that same edge, so the
-//   skid holds exactly what the overwrite would otherwise have discarded. On
-//   a frozen edge both ranks hold. The arbiter selects the skid rank while
-//   `wb_stall_q[0]` is high and the result rank while it is low. A fixed
-//   grant (`fx_take`) is observability only: it clears nothing, and the
-//   stimulus here never treats it as a consume. A fixed client therefore
-//   presents at most one NEW result per unfrozen edge -- the §4.3 bitmap's
+//   Two ranks behind ONE face (the three fixed-latency units): a fixed unit
+//   keeps a result rank, overwritten on every UNFROZEN edge -- the overwrite
+//   is the consume -- and a skid rank that copies it on that same edge, so
+//   the skid holds exactly what the overwrite would otherwise have
+//   discarded. On a frozen edge both ranks hold. The unit does the §4.7
+//   selection itself and exports ONE face: `fx_*` carries the skid rank
+//   while `wb_stall_q[0]` is high and the result rank while it is low. The
+//   arbiter sees only that selected face, so the model below keeps both
+//   ranks purely to GENERATE it -- what is driven into `fx_*` on any cycle
+//   is exactly the entry the lattice is entitled to pick. A fixed grant
+//   (`fx_take`) is observability only: it clears nothing, and the stimulus
+//   here never treats it as a consume. A fixed client presents at most one
+//   NEW result per unfrozen edge -- the §4.3 bitmap's
 //   one-maturation-per-logical-cycle rule, restated at this face.
 //
 // THE REGISTERED SCHEDULE the checks bind to: the arbiter computes the stall
@@ -180,25 +184,27 @@ const FixedRank& selected(const FixedUnit& u, bool frozen) {
     return frozen ? u.skid : u.result;
 }
 
-// The DUT's input-legality obligation (spec §4.7): the SELECTED fixed set is
-// one-hot-or-zero -- the scheduler's binding writeback bitmap admits at most
-// one due maturation per LOGICAL cycle -- and a selected fixed face may
-// coincide with a due divide ONLY while the registered stall is high (a held
-// due on the skid rank beside a divide that came due during the lag cycle).
-// This is a TB self-check on the driven stimulus, not a DUT behavior check: a
-// script that violated it would be exercising a state the arbiter is not
-// contracted to handle.
-void check_input_legal(const Faces& f, bool frozen) {
-    int sel_valid_count = 0;
-    for (int i = 0; i < kNumFixed; i++) {
-        if (selected(f.fixed[i], frozen).valid) sel_valid_count++;
-    }
-    REQUIRE(sel_valid_count <= 1);
-    if (f.div.valid && f.div.due && sel_valid_count != 0) {
+// The DUT's input-legality obligation (spec §4.7), stated directly on the
+// ports now that the units export their selected face:
+//
+//     $onehot0(fx_valid)
+//     (|fx_valid && dv_due_q) |-> wb_stall_q[0]
+//
+// The first is the binding writeback bitmap (§4.3), which admits at most one
+// due maturation per LOGICAL cycle. The second is the one coincidence the
+// bitmap does not exclude -- a held due on a unit's skid rank beside a divide
+// that came due during the lag cycle -- which can only be presented while the
+// registered stall is high. Both are read off the driven pins rather than off
+// the model's ranks, so a stimulus bug that mis-selects a face is caught here
+// instead of being handed to the lattice as traffic it is not contracted for.
+void check_face_legal(const WbDut& dut, bool frozen) {
+    const uint32_t fxv = static_cast<uint32_t>(dut.fx_valid);
+    REQUIRE((fxv & (fxv - 1u)) == 0u);  // $onehot0
+    if (fxv != 0u && dut.dv_valid_q != 0 && dut.dv_due_q != 0) {
         REQUIRE(frozen);
     }
-    if (f.div.due) {
-        REQUIRE(f.div.valid);  // due implies valid (restated legality)
+    if (dut.dv_due_q != 0) {
+        REQUIRE(dut.dv_valid_q != 0);  // due implies valid (restated legality)
     }
 }
 
@@ -264,8 +270,9 @@ Winner arbitrate(const Faces& f, bool frozen) {
 }
 
 // The §4.7 stall equation: an LDST-typed source (gather or smem) takes the
-// port while a due reserved-slot writeback (a valid SELECTED fixed client, or
-// a due divide) must hold. Gather-vs-smem contention alone never stalls --
+// port while a due reserved-slot writeback (a valid fixed face -- the arm is
+// simply `|fx_valid`, since the units present their selected rank -- or a due
+// divide) must hold. Gather-vs-smem contention alone never stalls --
 // neither is a due reserved-slot writeback, and the loser simply holds
 // without freezing anything. The arbiter registers this value: it is the
 // freeze the domain reads on the FOLLOWING cycle.
@@ -333,6 +340,7 @@ public:
     void reset() {
         faces = Faces{};
         for (int i = 0; i < kNumFixed; i++) pending_[i] = false;
+        exp_stall_q = false;
         dut.rst_n = 0;
         drive();
         tick();
@@ -379,34 +387,25 @@ public:
         dut.swb_dest_q = faces.smem.dest;
         set_wide(dut.swb_data_q, faces.smem.data);
 
+        // The units' SELECTED faces: the skid rank while the domain reads the
+        // freeze, the result rank while it does not. The model keeps both
+        // ranks (FixedUnit) only to compute this one face per client.
         uint32_t fx_valid = 0;
         uint32_t fx_warp = 0;
         uint32_t fx_dest = 0;
-        uint32_t fxs_valid = 0;
-        uint32_t fxs_warp = 0;
-        uint32_t fxs_dest = 0;
         for (int i = 0; i < kNumFixed; i++) {
-            const FixedRank& h = faces.fixed[i].result;
-            const FixedRank& s = faces.fixed[i].skid;
+            const FixedRank& h = selected(faces.fixed[i], exp_stall_q);
             if (h.valid) fx_valid |= (1u << i);
             fx_warp |= (h.warp & 0x7u) << (i * kWarpW);
             fx_dest |= (h.dest & 0x1Fu) << (i * kDestW);
-            dut.fx_mask_q[i] = h.mask;
-            if (s.valid) fxs_valid |= (1u << i);
-            fxs_warp |= (s.warp & 0x7u) << (i * kWarpW);
-            fxs_dest |= (s.dest & 0x1Fu) << (i * kDestW);
-            dut.fxs_mask_q[i] = s.mask;
+            dut.fx_mask[i] = h.mask;
             for (int lane = 0; lane < kLanes; lane++) {
-                dut.fx_data_q[i * kLanes + lane] = h.data.lane[lane];
-                dut.fxs_data_q[i * kLanes + lane] = s.data.lane[lane];
+                dut.fx_data[i * kLanes + lane] = h.data.lane[lane];
             }
         }
-        dut.fx_valid_q = fx_valid;
-        dut.fx_warp_q = fx_warp;
-        dut.fx_dest_q = fx_dest;
-        dut.fxs_valid_q = fxs_valid;
-        dut.fxs_warp_q = fxs_warp;
-        dut.fxs_dest_q = fxs_dest;
+        dut.fx_valid = fx_valid;
+        dut.fx_warp = fx_warp;
+        dut.fx_dest = fx_dest;
 
         dut.dv_valid_q = faces.div.valid;
         dut.dv_due_q = faces.div.due;
@@ -424,9 +423,9 @@ public:
     // units' two ranks per the freeze this cycle carried, and ticks.
     void step() {
         INFO("cycle " << cycle);
-        check_input_legal(faces, exp_stall_q);
         drive();
         dut.eval();
+        check_face_legal(dut, exp_stall_q);
 
         CHECK(dut.cmt_valid_q == prev_win.valid);
         if (prev_win.valid) {
@@ -677,8 +676,8 @@ TEST_CASE("WbArbiter: gather-vs-fixed freezes the NEXT cycle and the loser "
     CHECK_FALSE(m.faces.fixed[1].result.valid);
 
     // Cycle 1: the freeze lands. The LDST source has released the port, so
-    // the held loser drains -- from the skid rank, the only face the arbiter
-    // may select while frozen.
+    // the held loser drains -- the unit is presenting its skid rank, which is
+    // the only entry that may reach this face while frozen.
     m.faces.gather.valid = false;
     m.step();
     m.step();  // cycle 2
@@ -795,10 +794,10 @@ TEST_CASE("WbArbiter: a gather stream holds the freeze across consecutive cycles
     // No new gather packet: the port goes LDST-free while still frozen, so
     // the held result drains from the skid rank.
     m.step();
-    // The skid rank still reads valid on the next cycle (a frozen edge
-    // advanced nothing, and the arbiter clears no fixed face), but the domain
-    // has thawed, so the arbiter selects the empty result rank. A second
-    // drain here would be a duplicate writeback.
+    // The unit's skid rank still holds the entry on the next cycle (a frozen
+    // edge advanced nothing), but the domain has thawed, so the face it
+    // presents is the empty result rank. A second drain here would be a
+    // duplicate writeback.
     CHECK(m.faces.fixed[0].skid.valid);
     m.step();
 
@@ -946,17 +945,19 @@ TEST_CASE("WbArbiter: a skid-held fixed drains before a divide that came due "
     CHECK_FALSE(m.port_log[3].en);  // neither entry drains twice
 }
 
-TEST_CASE("WbArbiter: a stale skid copy is never selected",
+TEST_CASE("WbArbiter: an entry already written never reaches the port twice",
           "[rtl][wb_arbiter]") {
     // Consuming the result rank on an unfrozen cycle leaves a copy of the
-    // already-written entry in the skid rank on the next cycle. That cycle
-    // cannot be frozen -- taking the result rank means no LDST source took
-    // the port -- so the copy is simply never selected. An arbiter that ORed
-    // the two ranks, or selected the skid unconditionally, would write the
-    // entry a second time here.
+    // already-written entry in the unit's skid rank on the next cycle. That
+    // cycle cannot be frozen -- taking the result rank means no LDST source
+    // took the port -- so the unit presents its result rank and the stale
+    // copy never appears at this face at all. What the arbiter owes is that
+    // an EMPTY face is granted nothing and asserts nothing: a lattice arm
+    // that ORed a remembered valid, or a stall term that read anything but
+    // this cycle's face, would write the entry a second time here.
     Rng rng(seed() ^ 0x6161u);
 
-    SECTION("stale copy alone leaves the port idle") {
+    SECTION("an empty face after a drain leaves the port idle") {
         Model m;
         m.faces.fixed[0].result =
             make_fixed(3u, 9u, 0xFFFFFFFFu, tagged_lanevec(rng, 0x5A5A0001u));
@@ -964,17 +965,19 @@ TEST_CASE("WbArbiter: a stale skid copy is never selected",
         CHECK(m.port_log[0].en);
         CHECK(m.port_log[0].tag == 0x5A5A0001u);
 
-        // Cycle 1: the skid rank now holds the stale copy and the result rank
-        // is empty. Nothing may be granted or written.
+        // Cycle 1: the unit's skid rank holds the stale copy, its result rank
+        // is empty, and the domain is unfrozen -- so the face is empty.
+        // Nothing may be granted or written.
         CHECK(m.faces.fixed[0].skid.valid);
         CHECK_FALSE(m.faces.fixed[0].result.valid);
         m.step();
+        REQUIRE(m.dut.fx_valid == 0u);   // the face this cycle presented
         CHECK_FALSE(m.port_log[1].frozen);
         CHECK_FALSE(m.port_log[1].en);
         CHECK(m.port_log[1].fx_take == 0);
     }
 
-    SECTION("a fresh result beside a stale copy wins over it") {
+    SECTION("a fresh result reaches the port while a stale copy sits behind it") {
         Model m;
         m.faces.fixed[0].result =
             make_fixed(3u, 9u, 0xFFFFFFFFu, tagged_lanevec(rng, 0x5A5A0003u));
@@ -983,7 +986,8 @@ TEST_CASE("WbArbiter: a stale skid copy is never selected",
         m.step();  // cycle 0: the result rank drains; its successor arrives
 
         // Cycle 1: stale copy in the skid rank, fresh successor in the result
-        // rank, domain unfrozen -- the successor is the selected face.
+        // rank, domain unfrozen -- the successor is the face, and it is the
+        // successor's tag that must reach the port.
         CHECK(m.faces.fixed[0].skid.valid);
         CHECK(m.faces.fixed[0].result.valid);
         m.step();
@@ -992,10 +996,11 @@ TEST_CASE("WbArbiter: a stale skid copy is never selected",
         CHECK(m.port_log[1].dest == 19u);
     }
 
-    SECTION("a stale copy is not a due writeback and asserts no freeze") {
-        // The stall equation reads the SELECTED face. With only a stale copy
-        // behind an empty result rank, an LDST source takes an uncontested
-        // port -- nothing is due, so nothing may freeze.
+    SECTION("an empty face is not a due writeback and asserts no freeze") {
+        // The stall equation reads this cycle's face and nothing else. With
+        // only a stale copy behind an empty result rank the face is empty, so
+        // an LDST source takes an uncontested port -- nothing is due, and
+        // nothing may freeze.
         Model m;
         m.faces.fixed[0].result =
             make_fixed(3u, 9u, 0xFFFFFFFFu, tagged_lanevec(rng, 0x5A5A0005u));
@@ -1132,9 +1137,10 @@ TEST_CASE("WbArbiter: an x0-dest winner is granted but drives no GPRF write",
         }
     }
 
-    SECTION("skid-rank faces") {
-        // The skid rank is selected only while frozen, so an x0 entry has to
-        // be driven into it through a real preemption.
+    SECTION("an x0 entry held over a stall boundary") {
+        // A unit presents its skid rank only while frozen, so this x0 entry
+        // reaches the face through a real preemption -- the grant path on a
+        // frozen cycle, which the result-rank section never exercises.
         for (int idx = 0; idx < kNumFixed; idx++) {
             INFO("fixed client " << idx);
             Model m;

@@ -61,19 +61,21 @@
 // cycle holds every in-flight group in place. The unit has no
 // once-per-op side effects, so it needs no dedup rank.
 //
-// WRITEBACK FACE — RESULT RANK + SKID RANK (§4.7). The result rank fx_*
-// is overwritten on every unfrozen edge; it never holds. The skid rank
-// fxs_* trails it by one unfrozen edge (fxs_valid_q copies fx_valid_q
-// unconditionally, the payload only when fx_valid_q is high), so it
-// carries whatever the result rank presented on the cycle before a freeze
-// — exactly the entry a freeze preempted. The arbiter reads fxs_* on
-// frozen cycles and fx_* on unfrozen ones; the selection is entirely the
-// arbiter's, and the take on either face is a pure read, so no fx_take
-// pin exists here. Because the skid copy is an edge copy of the whole
-// pre-edge fx_* rank, a following op's first group slice landing at that
-// same edge cannot leak into the held entry.
-//   Cadence expectation (not a contract invariant — the arbiter never
-//   relies on it): at the §4.3 iteration spacing of GROUPS cycles a second
+// WRITEBACK FACE — ONE PRESENTED FACE OVER TWO RANKS (§4.7). The result
+// rank fx_*_q is overwritten on every unfrozen edge; it never holds. The
+// skid rank fxs_*_q trails it by one unfrozen edge (fxs_valid_q copies
+// fx_valid_q unconditionally, the payload only when fx_valid_q is high), so
+// it carries whatever the result rank presented on the cycle before a
+// freeze — exactly the entry a freeze preempted. The unit presents its
+// SELECTED face on fx_*: the skid rank on a frozen cycle, the result rank
+// otherwise, one LUT level between two adjacent local flops keyed by the
+// unit's own registered stall pin. The arbiter therefore needs no skid
+// knowledge, and the take on that face is a pure read, so no fx_take pin
+// exists here. Because the skid copy is an edge copy of the whole pre-edge
+// fx_*_q rank, a following op's first group slice landing at that same edge
+// cannot leak into the held entry.
+//   Cadence expectation (not a contract invariant — the select is well
+//   defined either way): at the §4.3 iteration spacing of GROUPS cycles a second
 //   completion cannot mature while a preempted one is still held, because
 //   holds are short relative to that spacing, so fxs_valid_q && fx_valid_q
 //   is expected never to hold on this unit. The TB checks it; the unit
@@ -106,23 +108,16 @@ module multiply_unit #(
     input  logic [dispatch_pkg::OPERAND_W-1:0]     dp_rs1_q,
     input  logic [dispatch_pkg::OPERAND_W-1:0]     dp_rs2_q,
 
-    // §4.7 FIXED_MUL client face out, result rank (REGISTERED forward:
-    // wb_arbiter's fx_*[FIXED_MUL] slice; read by the arbiter on unfrozen
-    // cycles).
-    output logic                                   fx_valid_q,
-    output logic [dispatch_pkg::WARP_W-1:0]        fx_warp_q,
-    output logic [dispatch_pkg::DEST_W-1:0]        fx_dest_q,
-    output logic [dispatch_pkg::LANES-1:0]         fx_mask_q,
-    output logic [dispatch_pkg::OPERAND_W-1:0]     fx_data_q,
-
-    // §4.7 FIXED_MUL client face out, skid rank (REGISTERED forward:
-    // wb_arbiter's fxs_*[FIXED_MUL] slice; the result rank one unfrozen
-    // edge behind, read by the arbiter on frozen cycles).
-    output logic                                   fxs_valid_q,
-    output logic [dispatch_pkg::WARP_W-1:0]        fxs_warp_q,
-    output logic [dispatch_pkg::DEST_W-1:0]        fxs_dest_q,
-    output logic [dispatch_pkg::LANES-1:0]         fxs_mask_q,
-    output logic [dispatch_pkg::OPERAND_W-1:0]     fxs_data_q,
+    // §4.7 FIXED_MUL client face out, the SELECTED face (wb_arbiter's
+    // fx_*[FIXED_MUL] slice). COMBINATIONAL forward: a registered pair
+    // behind one select — the skid rank while this cycle is frozen (it holds
+    // exactly the entry the arbiter did not take last cycle), the result
+    // rank otherwise; one LUT level from flops, no other logic.
+    output logic                                   fx_valid,
+    output logic [dispatch_pkg::WARP_W-1:0]        fx_warp,
+    output logic [dispatch_pkg::DEST_W-1:0]        fx_dest,
+    output logic [dispatch_pkg::LANES-1:0]         fx_mask,
+    output logic [dispatch_pkg::OPERAND_W-1:0]     fx_data,
 
     // Backward control in (REGISTERED backward: wb_arbiter's §4.7 stall,
     // one edge after the equation; asserted = this cycle's edge is frozen,
@@ -386,6 +381,12 @@ module multiply_unit #(
         end
     end
 
+    logic                 fx_valid_q;
+    logic [WARP_W-1:0]    fx_warp_q;
+    logic [DEST_W-1:0]    fx_dest_q;
+    logic [LANES-1:0]     fx_mask_q;
+    logic [OPERAND_W-1:0] fx_data_q;
+
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             fx_valid_q <= 1'b0;
@@ -423,11 +424,17 @@ module multiply_unit #(
     // =========================================================================
 
     // Valid copies unconditionally on every unfrozen edge, so the rank is
-    // never a stale hold: on a frozen cycle it presents exactly what the
+    // never a stale hold: on a frozen cycle it carries exactly what the
     // result rank presented on the cycle before, which is the entry the
-    // freeze preempted. The edge copies the pre-edge fx_* rank, so a
+    // freeze preempted. The edge copies the pre-edge fx_*_q rank, so a
     // following op's first group slice landing at this same edge stays out
     // of the held entry.
+    logic                 fxs_valid_q;
+    logic [WARP_W-1:0]    fxs_warp_q;
+    logic [DEST_W-1:0]    fxs_dest_q;
+    logic [LANES-1:0]     fxs_mask_q;
+    logic [OPERAND_W-1:0] fxs_data_q;
+
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             fxs_valid_q <= 1'b0;
@@ -448,6 +455,13 @@ module multiply_unit #(
             end
         end
     end
+
+    // ---- the presented face: one select between the two adjacent ranks ------
+    assign fx_valid = wb_stall_q ? fxs_valid_q : fx_valid_q;
+    assign fx_warp  = wb_stall_q ? fxs_warp_q  : fx_warp_q;
+    assign fx_dest  = wb_stall_q ? fxs_dest_q  : fx_dest_q;
+    assign fx_mask  = wb_stall_q ? fxs_mask_q  : fx_mask_q;
+    assign fx_data  = wb_stall_q ? fxs_data_q  : fx_data_q;
 
     // The bundle's rs1/rs2 read ADDRESSES served opcol's GPRF drive; the
     // operands arrive as dp_rs1_q/dp_rs2_q. pc/imm and op[9:2] carry

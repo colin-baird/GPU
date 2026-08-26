@@ -180,7 +180,8 @@
 // state at the edge ending the cycle AFTER the collision. The asymmetry below
 // is unchanged by that — the same members freeze and the same ones do not; only
 // the edge on which they freeze moves by one. The lag itself is covered inside
-// the fixed units, by the skid rank each keeps behind its result rank.
+// the fixed units: each keeps a skid rank behind its result rank and selects
+// between them under its own replica, presenting one face to the arbiter.
 //
 // The bank is what makes the wire routable at the whole-SM scale: a
 // combinational cone cannot be register-duplicated, a registered one can. Every
@@ -403,8 +404,7 @@ module sm_top #(
     output logic [31:0]                            rdr_target,
     output logic                                   rdr_alu_valid,
     output logic                                   rdr_walk_valid,
-    output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_valid_q,
-    output logic [dispatch_pkg::NUM_FIXED-1:0]     fxs_valid_q,
+    output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_valid,
     output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_take,
     output logic                                   dv_valid_q,
     output logic                                   dv_due_q,
@@ -647,7 +647,7 @@ module sm_top #(
     endgenerate
 
     // The single-bit export: replica 0, the same index `issue_cluster` gives
-    // `opcol` and the arbiter's own selected-face mux. Every replica carries
+    // `opcol`. Every replica carries
     // the same bit, so which one leaves the node is observability, not
     // semantics.
     assign wb_stall_q = wb_stall_repl_q[0];
@@ -831,8 +831,7 @@ module sm_top #(
         .wbr_accept                (gwb_accept),
         .swb_take                  (swb_take),
         .fx_take                   (fx_take),
-        .fx_valid_q                (fx_valid_q),
-        .fxs_valid_q               (fxs_valid_q),
+        .fx_valid                  (fx_valid),
         .dv_valid_q                (dv_valid_q),
         .dv_due_q                  (dv_due_q),
         .dv_take                   (dv_take),

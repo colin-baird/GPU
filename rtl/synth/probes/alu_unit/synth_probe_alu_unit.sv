@@ -12,8 +12,9 @@
 //   1. THE RESOURCES, as design rules: **M10K == 0, MLAB == 0, DSP == 0** —
 //      the unit is pure logic (adders and compares are carry chains,
 //      shifters are LUT networks; no multiply anywhere) plus the e0/e1/e2
-//      ranks, the 1,065-bit result rank, its equally wide skid rank, and
-//      the 8-bit JOIN drain state. Any storage block or DSP appearing is
+//      ranks, the 1,065-bit result rank, its equally wide skid rank behind
+//      the sec 4.7 face select, and the 8-bit JOIN drain state. Any storage
+//      block or DSP appearing is
 //      behind-the-back inference.
 //
 //   2. THE ALM COST OF THE LANE DATAPATH, measured not bracketed: 32 x
@@ -46,8 +47,9 @@
 // chain-flop launches into the EX1 rank at ~77% interconnect. Sources stay
 // independent (each rank bit has its own flop). Every DUT output captures
 // DIRECTLY into a register rank, zero logic levels off the pins — the fx
-// capture stands where the arbiter's winner mux loads it (so does the fxs
-// capture — the skid rank is a winner-mux source too), the rdr capture
+// capture stands where the arbiter's winner mux loads it — and because the
+// unit now selects between its two ranks on the way out, that capture also
+// prices the 1,065-bit 2:1 face mux the pin carries — the rdr capture
 // where the frontend's PC register stands. The fold reduces the RANK a
 // cycle later.
 module synth_probe_alu_unit (
@@ -157,16 +159,11 @@ module synth_probe_alu_unit (
     logic [31:0]          dv_push_other_pc;
     logic [LANES-1:0]     dv_push_other_mask;
     logic [LANES-1:0]     dv_push_restore_mask;
-    logic                 fx_valid_q;
-    logic [WARP_W-1:0]    fx_warp_q;
-    logic [DEST_W-1:0]    fx_dest_q;
-    logic [LANES-1:0]     fx_mask_q;
-    logic [OPERAND_W-1:0] fx_data_q;
-    logic                 fxs_valid_q;
-    logic [WARP_W-1:0]    fxs_warp_q;
-    logic [DEST_W-1:0]    fxs_dest_q;
-    logic [LANES-1:0]     fxs_mask_q;
-    logic [OPERAND_W-1:0] fxs_data_q;
+    logic                 fx_valid;
+    logic [WARP_W-1:0]    fx_warp;
+    logic [DEST_W-1:0]    fx_dest;
+    logic [LANES-1:0]     fx_mask;
+    logic [OPERAND_W-1:0] fx_data;
 
     alu_unit u_alu (
         .clk           (clk),
@@ -193,16 +190,11 @@ module synth_probe_alu_unit (
         .dv_push_other_pc     (dv_push_other_pc),
         .dv_push_other_mask   (dv_push_other_mask),
         .dv_push_restore_mask (dv_push_restore_mask),
-        .fx_valid_q    (fx_valid_q),
-        .fx_warp_q     (fx_warp_q),
-        .fx_dest_q     (fx_dest_q),
-        .fx_mask_q     (fx_mask_q),
-        .fx_data_q     (fx_data_q),
-        .fxs_valid_q   (fxs_valid_q),
-        .fxs_warp_q    (fxs_warp_q),
-        .fxs_dest_q    (fxs_dest_q),
-        .fxs_mask_q    (fxs_mask_q),
-        .fxs_data_q    (fxs_data_q),
+        .fx_valid      (fx_valid),
+        .fx_warp       (fx_warp),
+        .fx_dest       (fx_dest),
+        .fx_mask       (fx_mask),
+        .fx_data       (fx_data),
         .wb_stall_q    (stall_q),
         .was_frozen_q  (was_st_q)
     );
@@ -210,15 +202,15 @@ module synth_probe_alu_unit (
     // ---- output capture rank -----------------------------------------------
     // Every DUT output captures directly into a register rank, zero logic
     // levels off the pins (header note): the combinational resolve cones
-    // land where their real consumers' registers stand, and the already-
-    // registered fx and fxs faces each pay one passthrough rank (the P34
-    // honest-harness idiom, uniform across probes).
+    // land where their real consumers' registers stand, and the sec 4.7
+    // selected face — the rank select is inside the unit, so this pin is a
+    // 2:1 mux output — pays one passthrough rank (the honest-harness idiom,
+    // uniform across probes).
     localparam int unsigned CAP_W = 1 + 12
                                   + 1 + WARP_W + 32
                                   + NWARPS
                                   + 1 + WARP_W + 32 + LANES + LANES
-                                  + 2 * (1 + WARP_W + DEST_W + LANES
-                                         + OPERAND_W);
+                                  + 1 + WARP_W + DEST_W + LANES + OPERAND_W;
     logic [CAP_W-1:0] out_cap_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -229,10 +221,7 @@ module synth_probe_alu_unit (
                           bs_clear,
                           dv_push, dv_push_warp, dv_push_other_pc,
                           dv_push_other_mask, dv_push_restore_mask,
-                          fx_valid_q, fx_warp_q, fx_dest_q, fx_mask_q,
-                          fx_data_q,
-                          fxs_valid_q, fxs_warp_q, fxs_dest_q, fxs_mask_q,
-                          fxs_data_q};
+                          fx_valid, fx_warp, fx_dest, fx_mask, fx_data};
         end
     end
 
