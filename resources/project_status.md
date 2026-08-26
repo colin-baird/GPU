@@ -1204,7 +1204,7 @@ divide, SFU; the ALU's window reopened for the §6.4 CSR read path and re-closed
 2026-08-17 refit at +0.083, the critical path unmoved). The **warp scheduler + scoreboard**
 are built but NOT settled: the RTL exists
 and passes every mechanical gate, its resources are fit-exact, and its timing campaign is
-still open — at −2.609 ns (m40c) / −2.552 (100 °C) after rounds 10–17 (2026-08-26; round 16's −2.189 / −2.043 is the best standard fit, raised effort on round 17 reaches −1.838 / −1.767; next paragraphs) — against the 150 MHz gate. **The front end is built but
+still open — at −1.925 ns (m40c) / −1.910 (100 °C) after rounds 10–22 (2026-08-26; next paragraphs) — against the 150 MHz gate. **The front end is built but
 NOT settled, and BOTH HALVES ARE NOW PARKED RED BY USER DECISION WITH THEIR EXPLORATION WINDOWS
 OPEN — one deliberate posture, not two unrelated failures.** P45 is resources-exact and parked
 at −0.616 after a three-round schedule-free campaign, its residual reading as a structural floor
@@ -1443,6 +1443,32 @@ structure decision** — a fourth rank (moves the §4.7 anchors and the sim's on
 narrower `NUM_WARPS`, or the informational posture the front end already carries — not another
 schedule-free round. The P44 refit, owed on every shape since round 10, is the composed number
 that decision should be made on. Reports: `rtl-warp-scheduler-r18e`.
+
+**Rounds 19–22 (2026-08-26): three structural levers measured in parallel, then integrated —
+−1.925 (m40c) / −1.910 (100 °C), the campaign's best standard fit, and the select recurrence is
+retired as the binder.** Three sub-agents implemented one lever each on the round-17 base, each
+cycle-identical (TBs unchanged in both X modes, 613/613 gates), each fit standalone:
+**round 19**, the `act_w` qualifier dropped from the record-B corrections (the one-hot is all-zero
+when nothing was decided; nothing consumes eligibility on a frozen or flush cycle) — −2.354 /
+−2.175; **round 20**, one blocking pair plane `pk_q` (nine columns: the ninth carries the
+no-decision case, because splitting the SHLD-defer term into a static bit was found to over-block —
+a B that issues a shared op makes the candidate unreservable, which issues rather than defers)
+plus a registered committed-eligible bit `ev_ok_q` per entry, the conjunction a flat AND —
+−2.000 / −1.891, the largest; **round 21**, every pair-plane AND-OR computed beside the one-hot
+register for both entries, a cone receiving its two reduced bits, the replica one-hot bank deleted
+— −2.053 / −1.994. **Round 22** integrates all three (the no-decision column selected by
+`wr_valid_q` beside the one-hot): **−1.925 / −1.910**, 4,467 ALM / 8,099 regs, 0/0/0 exact —
++0.68/+0.64 over round 17, barely past round 20 alone on the headline, and the census says why:
+**the select recurrence is absent from the worst-100 for the first time** (its captures sit at
+−1.47 / −1.31, the three levers compounded there to about −1.4), and the unit's binder is now the
+ELIG rank's scoreboard read — `pending_q` (the scoreboard instance) → the 32:1 index mux → the RAW
+verdict → 1.87 ns of wire into the warp's cone → the outcome chain → `ev_ok_q`, 7.9 ns of which
+4.1 is wire on three hops between the scoreboard rows and the cones. Named next, in order: `ev_ok_d`
+as a flat AND of the `g_*` terms (it is evaluated through the ordered chain's `ev_blk_d` today —
+the same fix `elig_w` got in round 20), the per-warp locality of the pending rows (`pending_q[gw]`
+is read only by warp gw yet placed as one block, 35 columns from the cones — a physical lever), the
+raised-effort datapoint re-taken on this shape, then the P44 refit. Reports:
+`rtl-warp-scheduler-r19`, `-r20`, `-r21`, `-r22`.
 
 **The front end's decode half: BUILT, TIMING PARKED RED, WINDOW OPEN (2026-08-18).**
 `rtl/core/decode_unit.sv`, `rtl/core/instr_buffer.sv` and `rtl/core/decode_cluster.sv` implement
