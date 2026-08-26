@@ -457,11 +457,26 @@ module multiply_unit #(
     end
 
     // ---- the presented face: one select between the two adjacent ranks ------
-    assign fx_valid = wb_stall_q ? fxs_valid_q : fx_valid_q;
-    assign fx_warp  = wb_stall_q ? fxs_warp_q  : fx_warp_q;
-    assign fx_dest  = wb_stall_q ? fxs_dest_q  : fx_dest_q;
-    assign fx_mask  = wb_stall_q ? fxs_mask_q  : fx_mask_q;
-    assign fx_data  = wb_stall_q ? fxs_data_q  : fx_data_q;
+    // The select is a KEPT node: without `keep` the synthesizer folds it into
+    // the arbiter's winner-mux arms downstream, which puts BOTH ranks' data
+    // wires on the path into the arbiter and moves the select out of this
+    // unit; kept, exactly one bundle leaves here and the 2:1 sits beside the
+    // two registers it selects between.
+    (* keep = 1 *) logic                               fx_valid_x;
+    (* keep = 1 *) logic [dispatch_pkg::WARP_W-1:0]    fx_warp_x;
+    (* keep = 1 *) logic [dispatch_pkg::DEST_W-1:0]    fx_dest_x;
+    (* keep = 1 *) logic [dispatch_pkg::LANES-1:0]     fx_mask_x;
+    (* keep = 1 *) logic [dispatch_pkg::OPERAND_W-1:0] fx_data_x;
+    assign fx_valid_x = wb_stall_q ? fxs_valid_q : fx_valid_q;
+    assign fx_warp_x  = wb_stall_q ? fxs_warp_q  : fx_warp_q;
+    assign fx_dest_x  = wb_stall_q ? fxs_dest_q  : fx_dest_q;
+    assign fx_mask_x  = wb_stall_q ? fxs_mask_q  : fx_mask_q;
+    assign fx_data_x  = wb_stall_q ? fxs_data_q  : fx_data_q;
+    assign fx_valid = fx_valid_x;
+    assign fx_warp  = fx_warp_x;
+    assign fx_dest  = fx_dest_x;
+    assign fx_mask  = fx_mask_x;
+    assign fx_data  = fx_data_x;
 
     // The bundle's rs1/rs2 read ADDRESSES served opcol's GPRF drive; the
     // operands arrive as dp_rs1_q/dp_rs2_q. pc/imm and op[9:2] carry
