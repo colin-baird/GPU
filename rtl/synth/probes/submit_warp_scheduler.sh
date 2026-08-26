@@ -14,12 +14,16 @@
 # DECISION, never a silent landing.)
 # Asynchrony is LOCAL: run this as a background task; poll with
 # ./worker_status.sh or: ssh quartus-vm 'tail -2 builds/rtl-warp-scheduler/run.log'
-# Job dir: quartus-vm:~/builds/rtl-warp-scheduler/. Source set hand-synced to
+# Job dir: quartus-vm:~/builds/rtl-warp-scheduler/ (or $P43_JOB). Source set hand-synced to
 # rtl/synth_probe_warp_scheduler.f. Harvest with:
 #   ./harvest.sh rtl-warp-scheduler warp_scheduler warp_scheduler/expected.json
 set -euo pipefail
 RTL_DIR=$(cd "$(dirname "$0")/../.." && pwd)
-JOB=rtl-warp-scheduler
+# P43_JOB overrides the job dir for a VARIANT fit of the same probe (a
+# candidate shape fit beside the standing tree's baseline, so the two run in
+# distinct job dirs and harvest into distinct results/ dirs):
+#   P43_JOB=rtl-warp-scheduler-r10 ./submit_warp_scheduler.sh
+JOB=${P43_JOB:-rtl-warp-scheduler}
 REV=warp_scheduler
 TIMEOUT=${1:-7200}
 

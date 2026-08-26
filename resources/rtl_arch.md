@@ -3875,8 +3875,9 @@ COMMITTED state plus the record-A bypass, and lands the verdict pair, the per-en
 the per-warp verdict planes; ALL the wide arithmetic is here (the scoreboard's indexed reads, the
 four occupancy adders and their cap compares, the counter threshold compares, the bitmap refuse
 tests). During N+1 the SELECT rank picks each warp's live verdict, applies the four LIVE terms and
-the record-B corrections, rotates through the round-robin barrel, resolves by `prio_lowest_oh`,
-rotates back — AND ENDS THERE: the RAW winner one-hot registers straight off the reverse barrel,
+the record-B corrections, resolves the scan as two `prio_lowest_oh` encodes in warp order (over
+`elig & rr_mask_q` and over `elig`) and one AND-OR select — AND ENDS THERE: the RAW winner one-hot
+registers straight off that select,
 beside the buffer pop, the pointer, the shadow, the barrier arrival, the TMEM base and the
 diagnostics. During N+2 the ACT rank derives the winner's facts (next paragraph), drives the bundle
 mux, the scoreboard set/increment faces, the bitmap reservation, the countdown arming, the in-flight
@@ -3895,7 +3896,7 @@ input cone, and a frozen cycle holds the one-hot and the planes together (the de
 never pair a one-hot with another cycle's planes). The record's facts `rec_*` are DERIVED the
 following cycle as one 8:1 AND-OR of the one-hot against the planes, computed ONCE at the head of
 the ACT rank that consumes them and read by the ELIG rank the same cycle. Two consequences carry the
-design. First, the pick cycle now ends at the reverse barrel: everything still hanging off `sel_oh`
+design. First, the pick cycle now ends at the scan's select: everything still hanging off `sel_oh`
 at that edge is a per-warp AND / 2:1 or an 8-input OR, never a collection network, and the ~4 ns
 one-hot × record-field collection tail that used to run BEFORE the register is gone from the cone.
 Second, the WARP-LOCAL bypass terms need no AND-OR at all — "the in-flight record targets warp w" is
@@ -4053,12 +4054,18 @@ winner's own possible arrival — at most one bit, provably disjoint from the pa
 between them, so the release fires on exactly the cycle it always did with only §5.7's quiescence
 pin ANDed live.
 
-**The scan is a barrel rotate at BOTH ends.** Position *i* inspects warp `(rr_ptr + i) mod
-NUM_WARPS`, so eligibility is rotated right by the pointer before the first-eligible encode and the
-winner is rotated left by the same amount after it — log2(NUM_WARPS) ranks of 2:1 mux, the SAME
-network read backwards on the way out. That leaves the winner one-hot needing no index arithmetic
-and no decoder, and it is guarded by an elaboration assert on a power-of-two warp count. The
-un-rotated one-hot is the LAST thing in the pick cycle: it registers raw, and the winner's narrow
+**The scan is two first-set-bit encodes and a select, in warp order.** Position *i* inspects warp
+`(rr_ptr + i) mod NUM_WARPS` — the first eligible warp at or past the pointer wins, else the first
+from zero. `rr_mask_q[w] = (w >= rr_ptr)` is committed beside the pointer from the same next value
+(the pointer advances unconditionally, so next cycle's scan order is committed state), and the two
+`prio_lowest_oh` encodes run side by side over `elig & rr_mask_q` and over `elig`, the winner being
+the first unless it is empty (`sel_oh = pick_hi | (!any_hi & pick_lo)`). Nothing is rotated in
+either direction, the winner one-hot needs no index arithmetic and no decoder, and the form counts
+correctly at any `NUM_WARPS` (the earlier barrel rotate at both ends — log2(NUM_WARPS) mux ranks
+each way, each steered by a pointer bit fanning to every position — was the same function at more
+than twice the depth, ~3.9 ns of the select recurrence, and needed a power-of-two warp count).
+The same idiom serves `fetch_unit`'s scan. The
+one-hot is the LAST thing in the pick cycle: it registers raw, and the winner's narrow
 fields — destination, set arming with §8's suppression, the reservation class, the increments and
 arming classes, the fault disposition — are read from the per-warp planes rather than muxed behind
 the encode. Re-deriving those fields in the ACT rank from the WIDE CAPTURED ENTRY instead (which

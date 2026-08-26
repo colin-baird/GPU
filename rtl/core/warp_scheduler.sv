@@ -977,6 +977,7 @@ module warp_scheduler #(
     logic                       rel_eq_q;   // the §4.9 release, one cycle ahead
     logic [NUM_WARPS-1:0][11:0] tmem_base_q;
     logic [WARP_W-1:0]          rr_ptr_q;
+    logic [NUM_WARPS-1:0]       rr_mask_q;  // warp w is at or past the pointer
 
     // WHICH WARP THE PREVIOUS SELECTION POPPED. This is the whole of the
     // verdict-pair select: a warp popped last cycle has advanced its face, so
@@ -2176,67 +2177,56 @@ module warp_scheduler #(
     // Loose round-robin selection — the end of the SELECT rank
     // =========================================================================
 
-    // THE SCAN IS A BARREL ROTATE, AT BOTH ENDS. Scan position i inspects warp
-    // (rr_ptr + i) mod NUM_WARPS, so the eligibility vector is rotated RIGHT by
-    // the pointer before the first-eligible encode and the winner is rotated
-    // LEFT by the same amount after it. Computing each position's index
-    // separately — an add and a conditional subtract per position, then an
-    // 8:1 select per position — put the whole rotation in the select cone
-    // twice over; a barrel network is log2(NUM_WARPS) ranks of 2:1 mux and it
-    // is THE SAME NETWORK read backwards on the way out, which is why the
-    // winner one-hot needs no index arithmetic and no decoder at all.
+    // THE SCAN IS TWO FIRST-SET-BIT ENCODES AND A SELECT, IN WARP ORDER. Scan
+    // position i inspects warp (rr_ptr + i) mod NUM_WARPS: the first eligible
+    // warp at or past the pointer wins, else the first eligible warp from
+    // zero. The registered mask `rr_mask_q` IS "at or past the pointer" (it is
+    // committed beside the pointer, a cycle ahead, because the pointer
+    // advances unconditionally), so the two encodes run side by side over
+    // `elig & rr_mask_q` and over `elig`, and the winner is the first unless
+    // it is empty. Neither the eligibility vector nor the winner is ever
+    // rotated: the network is two encodes deep plus one AND-OR, and the
+    // winner one-hot is already in warp order for every consumer below. (A
+    // barrel rotate before the encode and its inverse after it —
+    // log2(NUM_WARPS) mux ranks each way, each rank steered by a pointer bit
+    // fanning to every position — is the same function at more than twice
+    // the depth; it measured 3.7–3.9 ns of the select recurrence on this device
+    // against ~2.0 for this form, and it needed a power-of-two warp count. This
+    // form counts correctly at any NUM_WARPS.) Same idiom as `fetch_unit`'s
+    // scan.
     //
-    // The barrel form requires a power-of-two warp count; the guard below
-    // fails elaboration rather than silently mis-rotating.
-    localparam int unsigned NW_POW2_BAD = (NUM_WARPS & (NUM_WARPS - 1)) != 0 ? 1 : 0;
-    generate
-    if (NW_POW2_BAD != 0) begin : g_nw_guard
-        warp_scheduler_num_warps_must_be_a_power_of_two u_static_assert ();
-    end
-    endgenerate
+    // The common encoder's zero-in/zero-out clause is paired with its own
+    // reduction, as its contract requires: `any_hi` selects between the two
+    // encodes, and `issue_any` qualifies the decision.
+    logic [NUM_WARPS-1:0] elig_hi;    // eligible at or past the pointer
+    logic [NUM_WARPS-1:0] pick_hi;
+    logic [NUM_WARPS-1:0] pick_lo;
+    logic                 any_hi;
 
-    logic [NUM_WARPS-1:0] rot_elig;
-    logic [WARP_W:0][NUM_WARPS-1:0] rot_stage;
-    assign rot_stage[0] = elig;
-    generate
-    for (gr = 0; gr < int'(WARP_W); gr++) begin : g_rot_fwd
-        localparam int unsigned SH = 1 << gr;
-        // Rotate right by SH: bit i takes bit (i + SH) mod NUM_WARPS.
-        assign rot_stage[gr+1] = rr_ptr_q[gr]
-            ? {rot_stage[gr][SH-1:0], rot_stage[gr][NUM_WARPS-1:SH]}
-            : rot_stage[gr];
-    end
-    endgenerate
-    assign rot_elig = rot_stage[WARP_W];
+    assign elig_hi = elig & rr_mask_q;
+    assign any_hi  = |elig_hi;
 
-    // First eligible in scan order. The common encoder's zero-in/zero-out
-    // clause is paired with its own reduction, as its contract requires.
-    logic [NUM_WARPS-1:0] pick_oh;
     prio_lowest_oh #(
         .WIDTH (NUM_WARPS)
-    ) u_pick (
-        .in_vec (rot_elig),
-        .out_oh (pick_oh)
+    ) u_pick_hi (
+        .in_vec (elig_hi),
+        .out_oh (pick_hi)
+    );
+
+    prio_lowest_oh #(
+        .WIDTH (NUM_WARPS)
+    ) u_pick_lo (
+        .in_vec (elig),
+        .out_oh (pick_lo)
     );
 
     logic issue_any;
-    assign issue_any = |rot_elig;
+    assign issue_any = |elig;
 
-    // The winner, back in warp order: the same barrel network the other way.
-    logic [WARP_W:0][NUM_WARPS-1:0] unrot_stage;
-    assign unrot_stage[0] = pick_oh;
-    generate
-    for (gr = 0; gr < int'(WARP_W); gr++) begin : g_rot_rev
-        localparam int unsigned SH = 1 << gr;
-        // Rotate left by SH: bit i takes bit (i - SH) mod NUM_WARPS.
-        assign unrot_stage[gr+1] = rr_ptr_q[gr]
-            ? {unrot_stage[gr][NUM_WARPS-1-SH:0], unrot_stage[gr][NUM_WARPS-1:NUM_WARPS-SH]}
-            : unrot_stage[gr];
-    end
-    endgenerate
-
+    // One-hot or all-zero: `pick_hi` is all-zero exactly when `any_hi` is
+    // clear, so the OR never merges two winners.
     logic [NUM_WARPS-1:0] sel_oh;
-    assign sel_oh = unrot_stage[WARP_W];
+    assign sel_oh = pick_hi | ({NUM_WARPS{!any_hi}} & pick_lo);
 
     // The cycle decides at all. A FLUSH cycle decides nothing: the §4.8.1
     // cascade is discarding the pipeline, and a decision taken on it would pop
@@ -2415,15 +2405,29 @@ module warp_scheduler #(
     // The round-robin pointer, unconditionally +1 per non-frozen cycle (§4.3):
     // idle cycles and issue-consumed cycles advance it too, which is what
     // makes the scan's starting point rotate uniformly.
-    logic [WARP_W:0]   rr_sum;
-    logic [WARP_W-1:0] rr_wrap;
-    assign rr_sum  = {1'b0, rr_ptr_q} + WCNT_ONE;
-    assign rr_wrap = rr_sum[WARP_W-1:0] - NW_S;
+    // The "at or past the pointer" mask is committed beside the pointer from
+    // the same next value, so the scan reads it as a flop: next cycle's scan
+    // order is a function of committed state alone. A pointer of zero (reset,
+    // flush) is a mask of all ones.
+    logic [WARP_W:0]      rr_sum;
+    logic [WARP_W-1:0]    rr_wrap;
+    logic [WARP_W-1:0]    rr_ptr_d;
+    logic [NUM_WARPS-1:0] rr_mask_d;
+    assign rr_sum   = {1'b0, rr_ptr_q} + WCNT_ONE;
+    assign rr_wrap  = rr_sum[WARP_W-1:0] - NW_S;
+    assign rr_ptr_d = (rr_sum >= NW_X) ? rr_wrap : rr_sum[WARP_W-1:0];
+    always_comb begin
+        for (int unsigned w = 0; w < NUM_WARPS; w++) begin
+            rr_mask_d[w] = (WARP_W'(w) >= rr_ptr_d);
+        end
+    end
     always_ff @(posedge clk) begin
         if (!rst_n || fl_flush) begin
-            rr_ptr_q <= '0;
+            rr_ptr_q  <= '0;
+            rr_mask_q <= {NUM_WARPS{1'b1}};
         end else if (run) begin
-            rr_ptr_q <= (rr_sum >= NW_X) ? rr_wrap : rr_sum[WARP_W-1:0];
+            rr_ptr_q  <= rr_ptr_d;
+            rr_mask_q <= rr_mask_d;
         end
     end
 
