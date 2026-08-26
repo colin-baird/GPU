@@ -3927,7 +3927,21 @@ remains on the select recurrence's trunk: the derived `rec_*` feed only the ACT 
 the ELIG rank's bypasses. Two `dont_merge` replica banks keep those AND-ORs local — `wr_valid_x_q`
 (per-warp copies of the validity, giving each warp its own `act_w`) and `wr_sel_oh_x_q` (per-warp
 copies of the one-hot) — because the single registers measured 1.2–1.6 ns of wire on their first
-hop at fanouts of 108 and 231. The §4.9 release keeps its two
+hop at fanouts of 108 and 231. The planes' READ, in turn, is folded to one: `pk_q[gw][entry][x]`
+is "if the pick names warp x this cycle, this entry is blocked next cycle by that decision" — the
+countdown collision, the SHLD deferral and the §5.7 gate's record-B half in a single plane — so the
+eligibility term is ONE AND-OR (`c_b`) and the combination levels that stood above the three
+corrections (`v_reservable` → `c_shld_defer`, and `c_tsq`'s OR) are off the select recurrence
+entirely; the plane carries NUM_WARPS + 1 columns because the pick has NUM_WARPS + 1 outcomes, the
+extra one (`PK_NONE`, selected by `!act_w`) holding the SHLD deferral's no-decision case, which is
+the one term a record B can only REMOVE. Beside it, `ev_ok_q[gw][entry]` is the ELIG rank's AND of
+every record-B-INDEPENDENT per-entry pass condition (validity, the structural verdict, the
+occupancy verdict, the §5.7 gate's committed half, and entry 1's four intra-face bypass refusals),
+so the SELECT rank reads one flop per warp where it read six. `elig_w` is therefore a FLAT AND of
+four live per-warp bits, that verdict and that one correction, while `outc_w` keeps the same gate
+order as a priority chain because the diagnostic must name the FIRST gate that refuses — it is
+registered before anything derives from it, so only the flat view is on the loop, and the two views
+must agree code for code. The §4.9 release keeps its two
 popcount equalities and the winner's arrival off the pick's tail in the same spirit: the arrival
 is captured PER WARP (`arr_oh_q[w] = run && !flush && sel_oh[w] && lv_barrier[w]`, one AND behind
 `sel_oh`), both equalities register beside it, and the polarity select is a 2:1 of flops at the

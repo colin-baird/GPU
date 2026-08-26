@@ -749,6 +749,12 @@ module warp_scheduler #(
     // key on it, so it is named rather than spelled 2 throughout.
     localparam int unsigned FACE_D = 2;
 
+    // The blocking plane's width: one column per outcome of the pick, and the
+    // pick has NUM_WARPS + 1 of them — a winner, or no decision at all. See
+    // `pk_d`'s declaration for what each column holds.
+    localparam int unsigned PK_NONE = NUM_WARPS;      // the no-decision column
+    localparam int unsigned PK_N    = NUM_WARPS + 1;
+
     // §4.7 offsets as plain integers — every bitmap position below is one of
     // these, used as a CONSTANT index into the shifting array.
     localparam int unsigned OI_ALU  = issue_pkg::WB_OFF_ALU;       // 8
@@ -1500,6 +1506,16 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_shadow_set_d;
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_valid_d;
 
+    // THE COMMITTED-ELIGIBLE BIT: every per-entry pass condition the SELECT
+    // rank's conjunction asks of COMMITTED state, ANDed here where each term
+    // is already resolved — validity, the structural verdict, the occupancy
+    // verdict, the §5.7 gate's record-B-independent half, and (entry 1 only)
+    // the four intra-face bypass refusals, which apply exactly when the live
+    // entry is hd1. The SELECT rank then reads ONE flop per warp where it
+    // read six, and its conjunction is the live plane terms, this bit and one
+    // record-B correction.
+    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_ok_d;
+
     // The intra-face same-warp bypass: hd1 evaluated against hd0's own
     // effects. When record B pops warp w, B IS w's hd0 and the candidate IS
     // w's hd1 — both entries of the same face at the same ELIG cycle — so the
@@ -1907,6 +1923,24 @@ module warp_scheduler #(
         assign sw_twait_d[gw]  = sw_twait;
         assign sw_cpwait_d[gw] = sw_cpwait;
         assign sw_lsu_d[gw]    = sw_lsu;
+
+        // ---- the committed-eligible bit, per entry -------------------------
+        // The §5.7 term carried here is the half no record B can flip: a
+        // candidate of the scratchpad-reading tensor class whose path is not
+        // already quiescent is refused whatever the pick does. B's half — B
+        // itself taking the shared path — is a column of the blocking plane.
+        // The SHLD deferral has NO such half: B's own shared op makes the
+        // candidate unreservable, and an unreservable SHLD is not deferred, so
+        // that term lives entirely in the plane (its declaration).
+        assign ev_ok_d[gw][0] = ev_valid_d[gw][0]
+                             && !ev_blk_d[gw][0]
+                             && !ev_occ_d[gw][0]
+                             && !(ev_tsmem_d[gw][0] && !tsmem_ok_a_d);
+        assign ev_ok_d[gw][1] = ev_valid_d[gw][1]
+                             && !ev_blk_d[gw][1]
+                             && !ev_occ_d[gw][1]
+                             && !(ev_tsmem_d[gw][1] && !tsmem_ok_a_d)
+                             && !sw_raw && !sw_twait && !sw_cpwait && !sw_lsu;
     end
     endgenerate
 
@@ -1933,6 +1967,7 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_barrier_q;
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_shadow_set_q;
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_valid_q;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_ok_q;
     logic [NUM_WARPS-1:0]             sw_raw_q;
     logic [NUM_WARPS-1:0]             sw_twait_q;
     logic [NUM_WARPS-1:0]             sw_cpwait_q;
@@ -1949,6 +1984,7 @@ module warp_scheduler #(
         if (!rst_n || fl_flush) begin
             ev_blk_q      <= {(NUM_WARPS*FACE_D){1'b1}};
             ev_valid_q    <= '0;
+            ev_ok_q       <= '0;
             sw_raw_q      <= '0;
             sw_twait_q    <= '0;
             sw_cpwait_q   <= '0;
@@ -1960,6 +1996,7 @@ module warp_scheduler #(
         end else if (run) begin
             ev_blk_q      <= ev_blk_d;
             ev_valid_q    <= ev_valid_d;
+            ev_ok_q       <= ev_ok_d;
             sw_raw_q      <= sw_raw_d;
             sw_twait_q    <= sw_twait_d;
             sw_cpwait_q   <= sw_cpwait_d;
@@ -2251,15 +2288,45 @@ module warp_scheduler #(
         logic c_tsq;
         assign c_tsq = v_tsmem && (!tsmem_ok_a_q || c_smem_b);
 
-        // ---- the conjunction, in the sim's gate order ----------------------
+        // THE WHOLE RECORD-B CORRECTION, FROM ONE PLANE: the countdown
+        // collision, the SHLD deferral and the §5.7 gate's B half, each
+        // reduced a cycle ago against every outcome the pick can have. The
+        // mask is that outcome as a one-hot over NUM_WARPS + 1 columns —
+        // `act_w[gw]` chooses between the winner one-hot and the no-decision
+        // column, so the qualifier guarding the three corrections above
+        // guards this one in both directions.
+        logic [PK_N-1:0] pk_sel;
+        logic c_b;
+        assign pk_sel = act_w[gw] ? {1'b0, wr_sel_oh_x_q[gw]}
+                                  : {1'b1, {NUM_WARPS{1'b0}}};
+        assign c_b = |(pk_sel & (k ? pk_q[gw][1] : pk_q[gw][0]));
+
+        // ---- the conjunction, two views of ONE gate order -------------------
+        // `elig_w` is the flat AND, and it is the only view on the select
+        // loop: four live per-warp bits, one committed verdict and one
+        // correction, all reads of flops, one AND. `outc_w` is the same gate
+        // order written as a priority chain, because the diagnostic must name
+        // the FIRST gate that refuses (§4.3's order) — it is registered before
+        // anything derives from it, so its chain is off the loop. THE TWO MUST
+        // AGREE: `outc_w` reports ISO_READY_NOT_SELECTED exactly when `elig_w`
+        // is set, and the testbenches read the codes at every refusal site.
+        //
         // The live terms sit at the positions their gates occupy; the
         // registered verdict carries the rest in the same priority, and the
         // record-B corrections are structural refusals, so they report the
         // structural outcome the registered verdict would have reported.
         logic elig_w;
         logic [issue_pkg::OUTCOME_W-1:0] outc_w;
+        assign elig_w = active_q[gw]
+                     && !barrier_scan[gw]
+                     && !rdz_void_q[gw]
+                     && !shadow_q[gw]
+                     && (k ? ev_ok_q[gw][1] : ev_ok_q[gw][0])
+                     && !c_bm
+                     && !c_par
+                     && !c_b;
+
         always_comb begin
-            elig_w = 1'b0;
             if (!active_q[gw]) begin
                 outc_w = issue_pkg::ISO_INACTIVE;
             end else if (barrier_scan[gw]) begin
@@ -2292,7 +2359,6 @@ module warp_scheduler #(
                 outc_w = issue_pkg::ISO_SMEM_STORE_DRAIN;
             end else begin
                 outc_w = issue_pkg::ISO_READY_NOT_SELECTED;
-                elig_w = 1'b1;
             end
         end
 
@@ -2324,6 +2390,34 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0][FACE_D-1:0][NUM_WARPS-1:0] ps_q;
     logic [NUM_WARPS-1:0][FACE_D-1:0][NUM_WARPS-1:0] pm_d;
     logic [NUM_WARPS-1:0][FACE_D-1:0][NUM_WARPS-1:0] pm_q;
+
+    // `pk_d[gw][e][x]`: if the pick names warp x THIS cycle, entry e of this
+    // warp is BLOCKED next cycle by that decision. It is the countdown
+    // collision, the SHLD deferral and the §5.7 gate's record-B half folded
+    // into ONE plane, so next cycle's conjunction reads one AND-OR where it
+    // read three — and the combination levels above those three (the
+    // reservable/defer chain and the §5.7 OR) leave the select loop entirely.
+    // Every operand is known here: the entry's own classes off the head face,
+    // the candidate winner's live increment and reservation class, and the
+    // two path predicates and the SHLD slot bit as the ELIG rank resolves
+    // them this cycle. The three planes above stay, unfolded, for the
+    // diagnostic code and the reservation class, both of which need the terms
+    // apart and neither of which is on the loop.
+    //
+    // THE PICK HAS NUM_WARPS + 1 OUTCOMES AND THE PLANE HAS A COLUMN FOR
+    // EACH. Column `PK_NONE` is the no-decision outcome. The countdown and
+    // §5.7 halves vanish there, but the SHLD deferral does not: it is the one
+    // term a record B can only REMOVE — B taking the shared path makes the
+    // candidate unreservable, and an unreservable SHLD issues rather than
+    // defers — so "the slot is already taken" blocks exactly when no warp
+    // won, and this column is where that lives. Carrying it as a committed
+    // per-entry bit instead would defer a SHLD whose reservation B has
+    // already invalidated.
+    // no-reset, like the three planes above: consumed only under
+    // `ev_ok_q`, which is reset to not-ok and set only on a cycle this plane
+    // is written on.
+    logic [NUM_WARPS-1:0][FACE_D-1:0][PK_N-1:0] pk_d;
+    logic [NUM_WARPS-1:0][FACE_D-1:0][PK_N-1:0] pk_q;
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_pc_w
         for (gk = 0; gk < int'(FACE_D); gk++) begin : g_pc_e
@@ -2333,7 +2427,20 @@ module warp_scheduler #(
                     ps_d[gw][gk][x] = ev_sld_d[gw][gk] && lv_blk_shld[x];
                     pm_d[gw][gk][x] = (ev_sld_d[gw][gk] || ev_tsmem_d[gw][gk])
                                    && lv_inc[x][PC_SMEM];
+                    // Term for term, under the candidate's own class: the
+                    // countdown collision is `pc_d` itself; the deferral is
+                    // "reservable with x's shared op folded in, and the slot
+                    // taken by the ELIG rank's view or by x's own
+                    // reservation"; the §5.7 refusal is "x takes the shared
+                    // path", the half the committed-eligible bit cannot hold.
+                    pk_d[gw][gk][x] = pc_d[gw][gk][x]
+                                   || (ev_sld_d[gw][gk] && smem_path_ok_a_d
+                                       && !lv_inc[x][PC_SMEM]
+                                       && (bm_shld || lv_blk_shld[x]))
+                                   || (ev_tsmem_d[gw][gk] && lv_inc[x][PC_SMEM]);
                 end
+                pk_d[gw][gk][PK_NONE] = ev_sld_d[gw][gk] && smem_path_ok_a_d
+                                     && bm_shld;
             end
         end
     end
@@ -2343,6 +2450,7 @@ module warp_scheduler #(
             pc_q <= pc_d;
             ps_q <= ps_d;
             pm_q <= pm_d;
+            pk_q <= pk_d;
         end
     end
 
