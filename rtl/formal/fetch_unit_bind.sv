@@ -22,7 +22,7 @@ bind fetch_unit fetch_unit_sva #(
     .rdr_target       (rdr_target),
     .rdz_clear        (rdz_clear),
     .busy_q           (busy_q),
-    .pend_warp_q      (pend_warp_q),
+    .pend_oh_q        (pend_oh_q),
     .occ_q            (occ_q),
     .fd_valid_q       (fd_valid_q),
     .fd_warp_q        (fd_warp_q),
@@ -35,5 +35,8 @@ bind fetch_unit fetch_unit_sva #(
     .skip_backpressure(skip_backpressure),
     .skip_all_full    (skip_all_full),
     .pd_taken         (pd_taken),
-    .pd_next_pc       (pd_next_pc)
+    .pd_next_pc       (pd_next_pc),
+    .rr_q             (rr_q),
+    .rr_mask_q        (rr_mask_q),
+    .fd_oh_q          (fd_oh_q)
 );

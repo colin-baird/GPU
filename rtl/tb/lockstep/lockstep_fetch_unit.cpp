@@ -299,7 +299,7 @@ private:
         }
         dut_.occ_q = occ_bits;
         dut_.busy_q = busy ? 1 : 0;
-        dut_.pend_warp_q = static_cast<uint8_t>(pend_warp);
+        dut_.pend_oh_q = static_cast<uint8_t>(1u << pend_warp);
         dut_.rdr_valid = rdr_valid ? 1 : 0;
         dut_.rdr_warp = static_cast<uint8_t>(rdr_warp);
         dut_.rdr_target = rdr_target;

@@ -370,7 +370,9 @@ TEST_CASE("FetchUnitL1: no input reaches the fetch register combinationally",
     };
     const Poke pokes[] = {
         {"busy_q", [](Vfetch_unit& d, uint32_t) { d.busy_q = 1; }},
-        {"pend_warp_q", [](Vfetch_unit& d, uint32_t fw) { d.pend_warp_q = fw; }},
+        {"pend_oh_q", [](Vfetch_unit& d, uint32_t fw) {
+             d.pend_oh_q = static_cast<uint8_t>(1u << fw);
+         }},
         {"occ_q all full", [](Vfetch_unit& d, uint32_t) {
              uint32_t all = 0;
              for (int i = 0; i < kNumWarps; i++) all |= occ_of(i, kDepth);
@@ -440,7 +442,7 @@ TEST_CASE("FetchUnitL1: a hold of any length loses nothing and enrolls nothing t
         const uint32_t held_pc = m.dut.fd_pc_q;
 
         m.dut.busy_q = 1;
-        m.dut.pend_warp_q = held_warp;
+        m.dut.pend_oh_q = static_cast<uint8_t>(1u << held_warp);
         for (int i = 0; i < len; i++) {
             INFO("held cycle " << i);
             m.dut.eval();
@@ -458,7 +460,7 @@ TEST_CASE("FetchUnitL1: a hold of any length loses nothing and enrolls nothing t
         CHECK(m.count_enrolled(held_warp, held_pc) == 0);
 
         m.dut.busy_q = 0;
-        m.dut.pend_warp_q = 0;
+        m.dut.pend_oh_q = static_cast<uint8_t>(1u << 0);
         m.dut.eval();
         // Released: the word is enrolled exactly once, on this cycle.
         m.step();
@@ -485,14 +487,14 @@ TEST_CASE("FetchUnitL1: a one-cycle busy_q holds exactly the cycle it stands on"
     // Not busy: this cycle fetches.
     CHECK(m.dut.im_ren == 1);
     m.dut.busy_q = 1;
-    m.dut.pend_warp_q = m.dut.fd_warp_q;
+    m.dut.pend_oh_q = static_cast<uint8_t>(1u << m.dut.fd_warp_q);
     m.dut.eval();
     // The very cycle it stands, the fetch is suppressed.
     CHECK(m.dut.im_ren == 0);
     CHECK(m.dut.skip_backpressure == 1);
     m.step();
     m.dut.busy_q = 0;
-    m.dut.pend_warp_q = 0;
+    m.dut.pend_oh_q = static_cast<uint8_t>(1u << 0);
     m.dut.eval();
     // The very cycle it drops, the fetch resumes.
     CHECK(m.dut.im_ren == 1);
@@ -509,7 +511,7 @@ TEST_CASE("FetchUnitL1: an empty or doomed fetch register refills through backpr
     Fu m;
     fill_straight(m, 0x600, 16);
     m.dut.busy_q = 1;
-    m.dut.pend_warp_q = 4;  // a warp with room to spare
+    m.dut.pend_oh_q = static_cast<uint8_t>(1u << 4);  // a warp with room to spare
     m.launch(0x10u | 0x80u, 0x600);  // warps 4 and 7
 
     // The register is empty: `busy_q` does not stall.
@@ -563,7 +565,7 @@ TEST_CASE("FetchUnitL1: a redirect coincident with backpressure lifts the hold a
     const uint32_t other = (fw == 1) ? 5 : 1;
 
     m.dut.busy_q = 1;
-    m.dut.pend_warp_q = fw;
+    m.dut.pend_oh_q = static_cast<uint8_t>(1u << fw);
     m.dut.eval();
     REQUIRE(m.dut.im_ren == 0);
 
@@ -582,7 +584,7 @@ TEST_CASE("FetchUnitL1: a redirect coincident with backpressure lifts the hold a
     m.step();
     m.dut.rdr_valid = 0;
     m.dut.busy_q = 0;
-    m.dut.pend_warp_q = 0;
+    m.dut.pend_oh_q = static_cast<uint8_t>(1u << 0);
     m.dut.eval();
     CHECK(m.dut.fd_valid_q == 1);
     CHECK(m.dut.fd_warp_q == other);
@@ -611,7 +613,7 @@ TEST_CASE("FetchUnitL1: a redirect on another warp does not lift a standing hold
     const uint32_t other = (fw == 1) ? 5 : 1;
 
     m.dut.busy_q = 1;
-    m.dut.pend_warp_q = fw;
+    m.dut.pend_oh_q = static_cast<uint8_t>(1u << fw);
     m.dut.rdr_valid = 1;
     m.dut.rdr_warp = other;
     m.dut.rdr_target = 0xB00;
@@ -622,7 +624,7 @@ TEST_CASE("FetchUnitL1: a redirect on another warp does not lift a standing hold
     m.step();
     m.dut.rdr_valid = 0;
     m.dut.busy_q = 0;
-    m.dut.pend_warp_q = 0;
+    m.dut.pend_oh_q = static_cast<uint8_t>(1u << 0);
     m.dut.eval();
     // The protected word survived the other warp's redirect and is enrolled.
     CHECK(m.dut.fd_valid_q == 1);
@@ -808,14 +810,14 @@ TEST_CASE("FetchUnitL1: the round-robin pointer advances one warp per held cycle
         REQUIRE(m.dut.fd_warp_q == 1);
 
         m.dut.busy_q = 1;
-        m.dut.pend_warp_q = 1;
+        m.dut.pend_oh_q = static_cast<uint8_t>(1u << 1);
         m.dut.eval();
         for (int i = 0; i < len; i++) {
             CHECK(m.dut.skip_backpressure == 1);
             m.step();
         }
         m.dut.busy_q = 0;
-        m.dut.pend_warp_q = 0;
+        m.dut.pend_oh_q = static_cast<uint8_t>(1u << 0);
         m.dut.eval();
         CHECK(m.dut.im_ren == 1);
         m.step();
@@ -965,11 +967,11 @@ TEST_CASE("FetchUnitL1: the arrival PC write is idempotent under a hold of any l
         const uint32_t w = m.dut.fd_warp_q;
 
         m.dut.busy_q = 1;
-        m.dut.pend_warp_q = w;
+        m.dut.pend_oh_q = static_cast<uint8_t>(1u << w);
         m.dut.eval();
         for (int i = 0; i < len; i++) m.step();
         m.dut.busy_q = 0;
-        m.dut.pend_warp_q = 0;
+        m.dut.pend_oh_q = static_cast<uint8_t>(1u << 0);
         m.dut.eval();
         m.step();
 
@@ -1041,7 +1043,7 @@ TEST_CASE("FetchUnitL1: the eligibility boundary with decode's pending entry in 
     Fu m;
     m.launch(1u << 1, 0x2100);
     m.dut.busy_q = 1;
-    m.dut.pend_warp_q = 1;
+    m.dut.pend_oh_q = static_cast<uint8_t>(1u << 1);
     for (int size = 0; size <= kDepth; size++) {
         INFO("size " << size);
         m.dut.occ_q = occ_of(1, size);
@@ -1051,7 +1053,7 @@ TEST_CASE("FetchUnitL1: the eligibility boundary with decode's pending entry in 
     }
     // Decode's pending entry for ANOTHER warp does not move this warp's
     // boundary — the term is a warp compare, not a global stall.
-    m.dut.pend_warp_q = 6;
+    m.dut.pend_oh_q = static_cast<uint8_t>(1u << 6);
     for (int size = 0; size <= kDepth; size++) {
         INFO("pending elsewhere, size " << size);
         m.dut.occ_q = occ_of(1, size);
@@ -1075,7 +1077,7 @@ TEST_CASE("FetchUnitL1: the pending-entry boundary is reachable through a doomed
     const uint32_t target = (fw == 1) ? 5u : 1u;
 
     m.dut.busy_q = 1;
-    m.dut.pend_warp_q = target;
+    m.dut.pend_oh_q = static_cast<uint8_t>(1u << target);
     m.dut.rdr_valid = 1;
     m.dut.rdr_warp = fw;      // dooms the standing word
     m.dut.rdr_target = 0x2300;
@@ -1136,7 +1138,7 @@ TEST_CASE("FetchUnitL1: the in-flight-two eligibility case is unreachable",
     const uint32_t w = m.dut.fd_warp_q;
 
     m.dut.busy_q = 1;
-    m.dut.pend_warp_q = w;
+    m.dut.pend_oh_q = static_cast<uint8_t>(1u << w);
 
     // Route 1: plain, at every occupancy the gate could read.
     for (int size = 0; size <= kDepth; size++) {
@@ -1426,7 +1428,7 @@ TEST_CASE("FetchUnitL1: the standing contract holds under a randomized storm",
         // Decode backpressure, in storms rather than uniformly.
         if ((r & 3u) != 0u) {
             m.dut.busy_q = 1;
-            m.dut.pend_warp_q = (next() >> 5) % kNumWarps;
+            m.dut.pend_oh_q = static_cast<uint8_t>(1u << ((next() >> 5) % kNumWarps));
         }
         // Redirects, including onto whatever the fetch register holds and
         // onto whatever the scan is about to select.

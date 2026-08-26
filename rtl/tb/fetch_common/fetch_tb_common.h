@@ -149,7 +149,7 @@ void idle_fetch_pins(Dut& dut) {
     dut.rdr_warp = 0;
     dut.rdr_target = 0;
     dut.busy_q = 0;
-    dut.pend_warp_q = 0;
+    dut.pend_oh_q = 0;
     dut.occ_q = 0;
 }
 

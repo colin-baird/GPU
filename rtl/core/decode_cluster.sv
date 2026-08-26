@@ -16,10 +16,10 @@
 //   producer: while it is set, the word on `fd_instr_q` must be HELD, since
 //   decode does not consume one that cycle. Facing that producer the other
 //   way are the two committed-state exports its own eligibility scan reads —
-//   `pend_warp_q`, the warp decode's held entry is owed to, and `ib_occ_q`,
-//   the per-warp buffer valids — because a producer choosing which warp to
-//   fetch next has to count the words already on their way to a warp against
-//   the room that warp's buffer has left.
+//   `pend_oh_q`, the warp decode's held entry is owed to (one-hot), and
+//   `ib_occ_q`, the per-warp buffer valids — because a producer choosing
+//   which warp to fetch next has to count the words already on their way to
+//   a warp against the room that warp's buffer has left.
 //
 //   HEAD FACE OUT (REGISTERED forward, §4.2/§4.3). `hd0_*` / `hd1_*` are
 //   `instr_buffer`'s outputs unchanged, pin-for-pin `issue_cluster`'s head
@@ -75,10 +75,11 @@ module decode_cluster #(
     // buffer's committed per-warp valid array, slot 0 = head, of which
     // `ib_full_q` is bit IB_DEPTH-1 — the scan indexes a lower slot for each
     // instruction already in flight toward that warp (`instr_buffer`'s
-    // header). `pend_warp_q` names one of those in-flight instructions: the
-    // warp decode's held entry is owed to, qualified by `busy_q` above.
+    // header). `pend_oh_q` names one of those in-flight instructions: the
+    // warp decode's held entry is owed to, as a one-hot so the scan reads a
+    // bit per warp, qualified by `busy_q` above.
     output logic [NUM_WARPS-1:0][IB_DEPTH-1:0]         ib_occ_q,
-    output logic [WARP_W-1:0]                          pend_warp_q,
+    output logic [NUM_WARPS-1:0]                       pend_oh_q,
 
     // ---- backward control in (COMBINATIONAL backward) ---------------------
     input  logic [NUM_WARPS-1:0]                       hd_pop,
@@ -105,7 +106,7 @@ module decode_cluster #(
         .push_warp   (push_warp),
         .push_entry  (push_entry),
         .busy_q      (busy_q),
-        .pend_warp_q (pend_warp_q),
+        .pend_oh_q   (pend_oh_q),
         .full_q      (ib_full_q),
         .rdr_valid   (rdr_valid),
         .rdr_warp    (rdr_warp)

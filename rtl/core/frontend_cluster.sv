@@ -123,7 +123,7 @@ module frontend_cluster #(
     // ---- decode-side committed state -> fetch's scan (internal) -----------
     // Declared from the SAME IB_DEPTH both members are given (header).
     logic [NUM_WARPS-1:0][IB_DEPTH-1:0] ib_occ_q;
-    logic [WARP_W-1:0]                  pend_warp_q;
+    logic [NUM_WARPS-1:0]               pend_oh_q;
 
     fetch_unit #(
         .NUM_WARPS         (NUM_WARPS),
@@ -143,7 +143,7 @@ module frontend_cluster #(
         .rdr_target        (rdr_target),
         .rdz_clear         (rdz_clear),
         .busy_q            (busy_q),
-        .pend_warp_q       (pend_warp_q),
+        .pend_oh_q         (pend_oh_q),
         .occ_q             (ib_occ_q),
         .fd_valid_q        (fd_valid_q),
         .fd_warp_q         (fd_warp_q),
@@ -192,7 +192,7 @@ module frontend_cluster #(
         .hd1_entry_q (hd1_entry_q),
         .ib_full_q   (ib_full_q),
         .ib_occ_q    (ib_occ_q),
-        .pend_warp_q (pend_warp_q),
+        .pend_oh_q   (pend_oh_q),
         .hd_pop      (hd_pop),
         .rdr_valid   (rdr_valid),
         .rdr_warp    (rdr_warp)

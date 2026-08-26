@@ -43,7 +43,7 @@ module fetch_unit_sva
     input logic [NUM_WARPS-1:0]               rdz_clear,
 
     input logic                               busy_q,
-    input logic [WARP_W-1:0]                  pend_warp_q,
+    input logic [NUM_WARPS-1:0]               pend_oh_q,
     input logic [NUM_WARPS-1:0][IB_DEPTH-1:0] occ_q,
 
     input logic                               fd_valid_q,
@@ -59,7 +59,14 @@ module fetch_unit_sva
     input logic                               skip_backpressure,
     input logic                               skip_all_full,
     input logic                               pd_taken,
-    input logic [31:0]                        pd_next_pc
+    input logic [31:0]                        pd_next_pc,
+
+    // ---- internal state, connected by the bind (not ports of the unit) ----
+    // The three redundant encodings the reshaped pick reads in place of the
+    // binary state they duplicate; each is pinned to its twin below.
+    input logic [WARP_W-1:0]                  rr_q,
+    input logic [NUM_WARPS-1:0]               rr_mask_q,
+    input logic [NUM_WARPS-1:0]               fd_oh_q
 );
 
     localparam int unsigned AW = $clog2(IMEM_WORDS);
@@ -73,6 +80,31 @@ module fetch_unit_sva
     logic hold_c;
     assign doomed_c = fd_valid_q && rdr_valid && (rdr_warp == fd_warp_q);
     assign hold_c   = fd_valid_q && !doomed_c && busy_q;
+
+    // ---- the redundant encodings never disagree with their binary twins ----
+    // The scan reads `rr_mask_q` instead of rotating by `rr_q`, and the
+    // eligibility gate and the address candidates read `fd_oh_q` instead of
+    // decoding `fd_warp_q`; decode's `pend_oh_q` stands in for a binary warp
+    // index the same way. The unit's cycle-exactness argument rests on each
+    // pair meaning the same thing every cycle, so each is asserted outright.
+    logic [NUM_WARPS-1:0] fd_oh_model;
+    logic [NUM_WARPS-1:0] rr_mask_model;
+    always_comb begin
+        for (int unsigned w = 0; w < NUM_WARPS; w++) begin
+            fd_oh_model[w]   = fd_valid_q && (fd_warp_q == WARP_W'(w));
+            rr_mask_model[w] = (WARP_W'(w) >= rr_q);
+        end
+    end
+
+    p_fd_onehot_is_its_binary_twin: assert property (@(posedge clk) disable iff (!rst_n)
+        fd_oh_q == fd_oh_model);
+    p_rr_mask_is_at_or_past_the_pointer: assert property (@(posedge clk) disable iff (!rst_n)
+        rr_mask_q == rr_mask_model);
+    // The producer contract on the one-hot export: one bit or none. (Under
+    // `busy_q` the real producer always sets exactly one; a driver presenting
+    // none counts no warp in the slot, which is legal at this face.)
+    p_pend_onehot0: assert property (@(posedge clk) disable iff (!rst_n)
+        $onehot0(pend_oh_q));
 
     // =======================================================================
     // The skip / fetch partition (§4.2)
@@ -176,7 +208,7 @@ module fetch_unit_sva
             logic        act_eff;
             size     = $countones(occ_q[w]);
             inflight = 0;
-            if (busy_q && (pend_warp_q == WARP_W'(w)))            inflight++;
+            if (busy_q && pend_oh_q[w])                            inflight++;
             if (fd_valid_q && !doomed_c && (fd_warp_q == WARP_W'(w))) inflight++;
             act_eff  = active_q[w] && !(deact_valid_q && (deact_warp_q == WARP_W'(w)));
             mdl_elig[w] = act_eff

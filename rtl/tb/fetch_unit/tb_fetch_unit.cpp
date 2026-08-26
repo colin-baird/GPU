@@ -1,7 +1,7 @@
 // Smoke TB for fetch_unit (spec §4.2, rtl/core/fetch_unit.sv): the fetch
 // stage's PC file, round-robin eligibility scan, static branch predictor,
 // redirect apply and fetch->decode register sideband, driven at the UNIT top
-// where decode's committed state (`busy_q` / `pend_warp_q` / `occ_q`) and the
+// where decode's committed state (`busy_q` / `pend_oh_q` / `occ_q`) and the
 // instruction memory's read port are pins.
 //
 // SMOKE tier only (rtl/CLAUDE.md's settle-first rule: the front end is in its
@@ -286,7 +286,7 @@ TEST_CASE("FetchUnit: decode backpressure holds the word and loses nothing",
     // Decode goes busy holding an entry for the same warp. The register holds
     // a live word, so this is a hold: no fetch, no change to the sideband.
     m.dut.busy_q = 1;
-    m.dut.pend_warp_q = 4;
+    m.dut.pend_oh_q = static_cast<uint8_t>(1u << 4);
     for (int i = 0; i < 3; i++) {
         INFO("hold cycle " << i);
         m.dut.eval();
@@ -310,7 +310,7 @@ TEST_CASE("FetchUnit: decode backpressure holds the word and loses nothing",
     // scan runs 5,6,7,0 and takes warp 0 -- a pointer frozen at 2 would have
     // taken warp 4 again.
     m.dut.busy_q = 0;
-    m.dut.pend_warp_q = 0;
+    m.dut.pend_oh_q = static_cast<uint8_t>(1u << 0);
     m.dut.eval();
     CHECK(m.dut.im_ren == 1);
     CHECK(m.dut.im_raddr == m.word_addr(0x400));
@@ -335,7 +335,7 @@ TEST_CASE("FetchUnit: an empty or doomed fetch register refills while decode is 
     m.write_word(0x500, addi(1, 0x50));
 
     m.dut.busy_q = 1;
-    m.dut.pend_warp_q = 2;
+    m.dut.pend_oh_q = static_cast<uint8_t>(1u << 2);
     m.launch((1u << 2) | (1u << 7), 0x500);
 
     // The register is EMPTY, so `busy_q` does not stall: the scan runs from
@@ -365,7 +365,7 @@ TEST_CASE("FetchUnit: an empty or doomed fetch register refills while decode is 
     m.step();
     m.dut.rdr_valid = 0;
     m.dut.busy_q = 0;
-    m.dut.pend_warp_q = 0;
+    m.dut.pend_oh_q = static_cast<uint8_t>(1u << 0);
     m.dut.eval();
     CHECK(m.dut.fd_valid_q == 1);
     CHECK(m.dut.fd_warp_q == 7);
@@ -516,7 +516,7 @@ TEST_CASE("FetchUnit: eligibility is the buffer occupancy bit the in-flight coun
     // inflight = 1 via decode's pending entry: one slot is spoken for, so the
     // boundary moves down by one.
     m.dut.busy_q = 1;
-    m.dut.pend_warp_q = 1;
+    m.dut.pend_oh_q = static_cast<uint8_t>(1u << 1);
     for (int size = 0; size <= kDepth; size++) {
         INFO("inflight 1 (pending), size " << size);
         m.dut.occ_q = occ_of(1, size);
