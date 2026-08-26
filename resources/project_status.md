@@ -35,8 +35,12 @@
 > fabric alone** — placement lands (72,783 ALM / 105,747 regs, storage exact) but the router quits
 > on the round-1 hot-spot; the per-consumer bank left the tensor cluster's single `stall` replica
 > at 17,729 endpoints (84 % of the old cone), and a GLOBAL_SIGNAL on the equation net is ignored
-> (only a replica flop is a stable target). Next: a flop-sourced global on that replica (QSF), or
-> replication pushed inside the tensor cluster. **Owed:** the routed round-4 measurement, and the re-fits every fit on the old shape now owes (P33/P34/P44,
+> (only a replica flop is a stable target). Round 5 (both distribution variants on the 39-replica bank, the stall on a global
+> either way) still fails to route — with the stall gone from the fabric fan-out table: the binding
+> region is the GPRF write-port neighbourhood, where the three skid arms (+3 × 1,024 wires into a
+> 9-arm winner mux, 4,096 skid flops clumped beside the banks) tipped the router that routed round 3
+> at 70 % peak. Next: skid select at the source (the pre-named fallback), then re-fit both variants.
+> **Owed:** the routed measurement, and the re-fits every fit on the old shape now owes (P33/P34/P44,
 > P35/P36/P39/P40, P30, the tensor cluster's 133 MHz gate — all `SYNTH-PENDING`); the reopened
 > ALU/MUL/SFU/divide/spine windows and their ladder rebuilds; and the ledgered sim-vs-RTL divergence
 > that the sim's `LdStUnit` still freezes its address walk while the RTL's never does (spec §4.7 now
