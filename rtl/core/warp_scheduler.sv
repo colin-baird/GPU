@@ -1033,12 +1033,6 @@ module warp_scheduler #(
     (* dont_merge *) logic [NUM_WARPS-1:0] wr_valid_x_q;
     logic [NUM_WARPS-1:0] act_w;            // `act`, per warp
     logic [NUM_WARPS-1:0] wr_sel_oh_q;     // which one (the ACT rank's select)
-    // One copy of the one-hot per warp for that warp's SELECT-rank
-    // correction cone (the three pair-plane AND-ORs and its own record-A
-    // bit), sharing the D-input `sel_oh`: the fitter left the single
-    // register at fanout 231 with ~1.2 ns on its first hop. dont_merge is
-    // LOAD-BEARING: the copies are identical by construction.
-    (* dont_merge *) logic [NUM_WARPS-1:0][NUM_WARPS-1:0] wr_sel_oh_x_q;
 
     // The per-warp live-verdict planes, registered at the pick edge. Each is
     // the SELECT rank's pop-selected view of the ELIG verdict pair (plus, for
@@ -1196,7 +1190,7 @@ module warp_scheduler #(
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_tb_rec
         issue_pkg::ib_entry_t ce;
         assign ce = hd_ent_r[gw*ENT_W +: ENT_W];
-        assign ecall_ret_set[gw] = act_w[gw] && wr_sel_oh_x_q[gw][gw] && ce.is_ecall;
+        assign ecall_ret_set[gw] = act_w[gw] && wr_sel_oh_q[gw] && ce.is_ecall;
         assign tb_wr_en[gw]    = wr_valid_q && wr_sel_oh_q[gw]
                               && ce.is_tmembase;
         assign tb_imm[gw]      = ce.imm[11:0];
@@ -1252,7 +1246,7 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0] if_warp_oh;
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_if_warp
-        assign if_warp_oh[gw] = act_w[gw] && wr_sel_oh_x_q[gw][gw];
+        assign if_warp_oh[gw] = act_w[gw] && wr_sel_oh_q[gw];
     end
     endgenerate
 
@@ -2159,9 +2153,11 @@ module warp_scheduler #(
         // collected record ANDed against the candidate's class afterwards.
         // Identity, term for term: `v_unit` IS `ev_unit_q[gw][k]`, which IS
         // last cycle's `ev_unit_d[gw][k]`, and `rec_arm` under `wr_sel_oh_q[w']`
-        // IS last cycle's `lv_arm[w']`.
+        // IS last cycle's `lv_arm[w']`. The AND-OR itself is not here: it is
+        // evaluated for both entries beside the one-hot register (`cb_cd`),
+        // so this cone receives two fanout-1 bits and k-selects between them.
         logic c_cd;
-        assign c_cd = act_w[gw] && (|(wr_sel_oh_x_q[gw] & (k ? pc_q[gw][1] : pc_q[gw][0])));
+        assign c_cd = act_w[gw] && (k ? cb_cd[gw][1] : cb_cd[gw][0]);
 
         // The bitmap half: B's reservation stands one §4.7 cycle beyond this
         // candidate's own slot.
@@ -2183,9 +2179,11 @@ module warp_scheduler #(
         // last cycle — reserved into the slot", so the term folds the
         // candidate's own class and needs no broadcast `bm_shld_any` node
         // between the AND-OR and this warp's gate. `bm_shld_q` (the slot as
-        // the ELIG rank saw it) joins in the same LUT.
+        // the ELIG rank saw it) joins in the same LUT. As with `c_cd`, the
+        // AND-OR is evaluated at the one-hot (`cb_shld`) and only the two
+        // reduced bits reach this cone.
         logic c_shld_b;
-        assign c_shld_b = act_w[gw] && (|(wr_sel_oh_x_q[gw] & (k ? ps_q[gw][1] : ps_q[gw][0])));
+        assign c_shld_b = act_w[gw] && (k ? cb_shld[gw][1] : cb_shld[gw][0]);
 
         logic v_reservable;
         logic v_shld_res;
@@ -2195,9 +2193,10 @@ module warp_scheduler #(
         // tensor op AND warp w' — if it won last cycle — issued a shared op",
         // so under `v_sld` the term IS "B issued a shared op" and under
         // `v_tsmem` likewise; each consumer ANDs its own class bit, which is
-        // what lets one plane serve both.
+        // what lets one plane serve both. The AND-OR is evaluated at the
+        // one-hot (`cb_smem`); this cone k-selects two reduced bits.
         logic c_smem_b;
-        assign c_smem_b = act_w[gw] && (|(wr_sel_oh_x_q[gw] & (k ? pm_q[gw][1] : pm_q[gw][0])));
+        assign c_smem_b = act_w[gw] && (k ? cb_smem[gw][1] : cb_smem[gw][0]);
 
         assign v_reservable = v_sld && smem_ok_a_q && !c_smem_b;
         assign v_shld_res   = v_reservable && !bm_shld_q && !c_shld_b;
@@ -2316,6 +2315,38 @@ module warp_scheduler #(
             pm_q <= pm_d;
         end
     end
+
+    // ---- the pair planes, reduced AT the one-hot ---------------------------
+    //
+    // THE AND-ORs LIVE WHERE THE ONE-HOT LIVES. Each of the three record-B
+    // corrections is the winner one-hot ANDed against one row of a pair plane
+    // and OR-reduced. Reducing inside each warp's SELECT cone would send the
+    // 8-bit one-hot to eight cones spread across the unit, three planes each:
+    // one register driving ~64 loads, and the crossing is a wire hop on that
+    // net no matter which side of the register it is taken from. So the
+    // reduction is done ONCE here, for BOTH entries of every warp, against
+    // the single central `wr_sel_oh_q` — placed beside the plane registers
+    // and the one-hot register it reads, which leaves the one-hot with only
+    // two consumer blocks: these reductions and the ACT rank.
+    //
+    // What crosses to a cone is then that cone's own two reduced bits, at
+    // fanout 1 each, and the k-select between them folds into the same
+    // conjunction LUT that already gates the term with `act_w`. Computing
+    // both entries before the k-select rather than after is what makes the
+    // transpose free: it is the same set of AND-ORs, evaluated in the same
+    // cycle off the same flops.
+    logic [NUM_WARPS-1:0][FACE_D-1:0] cb_cd;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] cb_shld;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] cb_smem;
+    generate
+    for (gw = 0; gw < NUM_WARPS; gw++) begin : g_cb_w
+        for (gk = 0; gk < int'(FACE_D); gk++) begin : g_cb_e
+            assign cb_cd[gw][gk]   = |(wr_sel_oh_q & pc_q[gw][gk]);
+            assign cb_shld[gw][gk] = |(wr_sel_oh_q & ps_q[gw][gk]);
+            assign cb_smem[gw][gk] = |(wr_sel_oh_q & pm_q[gw][gk]);
+        end
+    end
+    endgenerate
 
     // =========================================================================
     // Loose round-robin selection — the end of the SELECT rank
@@ -2659,8 +2690,7 @@ module warp_scheduler #(
         // held across idle cycles is never read, and the enable needs no
         // 8-way OR of the eligibility vector in the pick's tail.
         if (pick_en) begin
-            wr_sel_oh_q   <= sel_oh;
-            wr_sel_oh_x_q <= {NUM_WARPS{sel_oh}};
+            wr_sel_oh_q <= sel_oh;
         end
     end
 
