@@ -712,7 +712,12 @@ module warp_scheduler #(
     // ---- per-warp issue diagnostics out (REGISTERED forward) --------------
     // `issue_pkg::issue_outcome_e` per warp: why each warp did or did not
     // issue. OBSERVABILITY ONLY — no gate reads it — and directly comparable
-    // with the sim's `current_diagnostics()` at L2 replay and L3 lockstep.
+    // with the sim's `current_diagnostics()` at L2 replay and L3 lockstep,
+    // ONE CYCLE LATER: the scan's raw verdicts register first and the code is
+    // derived from flops the cycle after, so a decision taken on cycle N is
+    // reported at edge N+2 (the decision's own effects land at N+1). The
+    // diagnostic is kept out of the select recurrence on purpose — it was
+    // its tail binder when derived in the pick cycle.
     output logic [NUM_WARPS-1:0][issue_pkg::OUTCOME_W-1:0] diag_q,
 
     // ---- backward control in (REGISTERED backward: `wb_arbiter`, §4.7) ----
@@ -2431,19 +2436,36 @@ module warp_scheduler #(
         end
     end
 
-    // Per-warp diagnostics. The selected warp's outcome overrides its scan
-    // outcome: ISSUED, except a BARRIER arrival, which is recorded as
-    // AT_BARRIER (the warp both issued and parked).
+    // Per-warp diagnostics, in two ranks. The selected warp's outcome
+    // overrides its scan outcome: ISSUED, except a BARRIER arrival, which is
+    // recorded as AT_BARRIER (the warp both issued and parked — the sim's
+    // label for that cycle too). The raw inputs register in the pick cycle —
+    // every warp's scan outcome, the pop one-hot (`hd_pop`, "selected THIS
+    // cycle"; `wr_sel_oh_q` holds the LAST winner across idle cycles and is
+    // not that), and the arrival pulse (`win_arr`, captured directly because
+    // the §4.9 release can clear `barrier_q` at the very edge the last
+    // arriver sets it) — and the code is one LUT of flops the cycle after.
+    // Both ranks advance under `run` only, so the freeze holds both and the
+    // report lags the decision by exactly one run cycle; a flush clears both.
+    logic [NUM_WARPS-1:0][issue_pkg::OUTCOME_W-1:0] dg_outc_q;
+    logic [NUM_WARPS-1:0]                           dg_sel_q;
+    logic                                           dg_arr_q;
     always_ff @(posedge clk) begin
         if (!rst_n || fl_flush) begin
-            diag_q <= '0;
+            dg_outc_q <= '0;
+            dg_sel_q  <= '0;
+            dg_arr_q  <= 1'b0;
+            diag_q    <= '0;
         end else if (run) begin
+            dg_outc_q <= outc;
+            dg_sel_q  <= hd_pop;
+            dg_arr_q  <= win_arr;
             for (int unsigned w = 0; w < NUM_WARPS; w++) begin
-                if (sel_oh[w]) begin
-                    diag_q[w] <= lv_barrier[w] ? issue_pkg::ISO_AT_BARRIER
-                                               : issue_pkg::ISO_ISSUED;
+                if (dg_sel_q[w]) begin
+                    diag_q[w] <= dg_arr_q ? issue_pkg::ISO_AT_BARRIER
+                                          : issue_pkg::ISO_ISSUED;
                 end else begin
-                    diag_q[w] <= outc[w];
+                    diag_q[w] <= dg_outc_q[w];
                 end
             end
         end

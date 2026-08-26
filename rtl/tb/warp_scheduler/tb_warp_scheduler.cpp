@@ -121,6 +121,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <initializer_list>
 #include <vector>
 
@@ -390,9 +391,48 @@ public:
 
     // Take the clock edge; the registered outputs now reflect the settled
     // cycle, and the buffer advances by one on the pop it pulsed.
+    // ---- the diagnostic port, one cycle behind -----------------------------
+    // `diag_q` reports a cycle's outcomes at the SECOND edge after it: the
+    // scan's raw verdicts register first and the code derives from flops the
+    // cycle after. An expectation about the cycle just run is therefore
+    // recorded where the check stands and verified against the port after
+    // the next edge on which the scheduler RAN (`wb_stall_q` low, the panic
+    // inhibit low) — a frozen edge holds both ranks, so it reports nothing.
+    struct DiagExpect {
+        int w;
+        uint32_t code;
+        int line;
+    };
+    std::vector<DiagExpect> diag_armed;
+
+    void diag_expect(int w, uint32_t code, int line) {
+        diag_armed.push_back({w, code, line});
+    }
+
+    void diag_drain() {
+        for (const DiagExpect& e : diag_armed) {
+            INFO("diag expectation recorded at line " << e.line << " for warp "
+                                                    << e.w);
+            CHECK(diag(e.w) == e.code);
+        }
+        diag_armed.clear();
+    }
+
+    // An expectation recorded by a test's last statement is only observable
+    // one run edge later: take that edge here, unfrozen, before the DUT goes.
+    ~Pair() {
+        if (!diag_armed.empty() && std::uncaught_exceptions() == 0) {
+            d.wb_stall_q = 0;
+            d.panic_issue_inhibit = 0;
+            advance();
+        }
+    }
+
     void advance() {
+        const bool ran = !d.wb_stall_q && !d.panic_issue_inhibit;
         tick();
         d.eval();
+        if (ran) diag_drain();
         if (dec_valid && !buf[dec_warp].empty()) {
             buf[dec_warp].pop_front();
             if (sticky[dec_warp]) {
@@ -500,6 +540,9 @@ bool issue_alone(Pair& p, int w, const Entry& e) {
 // record still forming when the candidate is evaluated) and 2 the ELIG-rank
 // bypass (the record in the ACT rank); 3 and beyond are carried by committed
 // state. The caller pre-drives whatever producer pins the arm needs.
+// The port is one cycle behind the decision (see `Pair::diag_expect`).
+#define DIAG_EXPECT(p, w, code) (p).diag_expect((w), (code), __LINE__)
+
 struct SpacingResult {
     bool popped;
     uint32_t diag;
@@ -523,6 +566,7 @@ SpacingResult run_spacing(Pair& p, const Entry& first, const Entry& second,
     p.cycle();                       // E+spacing+1: warp 1's SELECT rank
     SpacingResult r;
     r.popped = p.popped();
+    p.cycle();                       // the port reports that cycle one edge later
     r.diag = p.diag(1);
     return r;
 }
@@ -556,7 +600,7 @@ TEST_CASE("WarpScheduler: an empty buffer diagnoses BUFFER_EMPTY, not INACTIVE",
     p.no_heads();
     p.prime();
     p.cycle();
-    for (int w = 0; w < kNumWarps; w++) CHECK(p.diag(w) == ISO_BUFFER_EMPTY);
+    for (int w = 0; w < kNumWarps; w++) DIAG_EXPECT(p, w, ISO_BUFFER_EMPTY);
     CHECK(p.popped() == false);
     // The logical clock counts every non-frozen cycle whether or not anything
     // issued (§4.3: it is the reserved-SHLD deadline clock, not an issue
@@ -597,7 +641,7 @@ TEST_CASE("WarpScheduler: a face is evaluated at N, selected at N+1, acts at N+2
     p.advance();
     CHECK(p.issued());
     CHECK(p.issued_warp() == 2u);
-    CHECK(p.diag(2) == ISO_ISSUED);
+    DIAG_EXPECT(p, 2, ISO_ISSUED);
     CHECK(p.face_valid() == false);
     CHECK(p.pending(2) == 0u);
 
@@ -670,13 +714,13 @@ TEST_CASE("WarpScheduler: ONE warp sustains one issue per cycle out of its two-d
         INFO("consecutive same-warp issue " << i);
         REQUIRE(p.popped());
         CHECK(p.issued_warp() == 3u);
-        CHECK(p.diag(3) == ISO_ISSUED);
+        DIAG_EXPECT(p, 3, ISO_ISSUED);
     }
     // The buffer really did empty: the thirteenth cycle has nothing to select,
     // and the warp says so rather than replaying its last entry.
     p.cycle();
     CHECK(p.popped() == false);
-    CHECK(p.diag(3) == ISO_BUFFER_EMPTY);
+    DIAG_EXPECT(p, 3, ISO_BUFFER_EMPTY);
 }
 
 TEST_CASE("WarpScheduler: exactly one warp issues per cycle",
@@ -691,6 +735,7 @@ TEST_CASE("WarpScheduler: exactly one warp issues per cycle",
     CHECK(pops != 0u);
     CHECK((pops & (pops - 1)) == 0u);
     p.advance();
+    p.advance();                          // the port is one cycle behind
     int issued_count = 0;
     for (int w = 0; w < kNumWarps; w++) {
         if (p.diag(w) == ISO_ISSUED) issued_count++;
@@ -718,10 +763,10 @@ TEST_CASE("WarpScheduler: the SELECT rank picks hd1's verdict after a pop and hd
     p.cycle();
     REQUIRE(p.popped());                 // hd0's verdict: eligible
     CHECK(p.issued_warp() == 0u);
-    CHECK(p.diag(0) == ISO_ISSUED);
+    DIAG_EXPECT(p, 0, ISO_ISSUED);
     p.cycle();
     CHECK(p.popped() == false);          // hd1's verdict: RAW on hd0's rd
-    CHECK(p.diag(0) == ISO_SCOREBOARD);
+    DIAG_EXPECT(p, 0, ISO_SCOREBOARD);
 }
 
 TEST_CASE("WarpScheduler: the pair is SELECTED, never ORed — a blocked head hides its successor",
@@ -743,7 +788,7 @@ TEST_CASE("WarpScheduler: the pair is SELECTED, never ORed — a blocked head hi
         p.cycle();
         INFO("blocked-head cycle " << i);
         CHECK(p.popped() == false);
-        CHECK(p.diag(0) == ISO_SCOREBOARD);
+        DIAG_EXPECT(p, 0, ISO_SCOREBOARD);
     }
     // Once the head's dependency clears, the head goes first and the successor
     // follows it on the very next cycle.
@@ -908,7 +953,7 @@ TEST_CASE("WarpScheduler: MULTIPLY at 15 and ALU at 8 collide on one slot",
     p.cycle();                                  // M+7: the ALU's ELIG
     p.cycle();                                  // M+8: refused
     CHECK(p.popped() == false);
-    CHECK(p.diag(1) == ISO_UNIT_BUSY_ALU);
+    DIAG_EXPECT(p, 1, ISO_UNIT_BUSY_ALU);
 
     // One cycle later the ALU aims at the next slot, which is free.
     p.cycle();
@@ -933,7 +978,7 @@ TEST_CASE("WarpScheduler: SFU at 28 collides with a later ALU on one slot",
     p.cycle();
     p.cycle();
     CHECK(p.popped() == false);
-    CHECK(p.diag(1) == ISO_UNIT_BUSY_ALU);
+    DIAG_EXPECT(p, 1, ISO_UNIT_BUSY_ALU);
     p.cycle();
     CHECK(p.popped());
 }
@@ -967,7 +1012,7 @@ TEST_CASE("WarpScheduler: DIVIDE at 279 collides with a later ALU on one slot",
     p.cycle();
     p.cycle();
     CHECK(p.popped() == false);
-    CHECK(p.diag(1) == ISO_UNIT_BUSY_ALU);
+    DIAG_EXPECT(p, 1, ISO_UNIT_BUSY_ALU);
     p.cycle();
     REQUIRE(p.popped());
     CHECK(p.issued_warp() == 1u);
@@ -994,7 +1039,7 @@ TEST_CASE("WarpScheduler: MULTIPLY issues space by 8 cycles",
         p.cycle();
         INFO("cycle after the first multiply: " << i);
         CHECK(p.popped() == false);
-        CHECK(p.diag(0) == ISO_UNIT_BUSY_MULTIPLY);
+        DIAG_EXPECT(p, 0, ISO_UNIT_BUSY_MULTIPLY);
     }
     p.cycle();
     CHECK(p.popped());
@@ -1012,7 +1057,7 @@ TEST_CASE("WarpScheduler: SFU issues space by its 24-cycle occupancy",
         p.cycle();
         INFO("cycle after the first SFU op: " << i);
         CHECK(p.popped() == false);
-        CHECK(p.diag(0) == ISO_UNIT_BUSY_SFU);
+        DIAG_EXPECT(p, 0, ISO_UNIT_BUSY_SFU);
     }
     p.cycle();
     CHECK(p.popped());
@@ -1052,7 +1097,7 @@ TEST_CASE("WarpScheduler: the LDST addr-gen cadence is 4 and is shared by both p
         p.cycle();
         INFO("cycle after the global store: " << i);
         CHECK(p.popped() == false);
-        CHECK(p.diag(1) == ISO_UNIT_BUSY_LDST);
+        DIAG_EXPECT(p, 1, ISO_UNIT_BUSY_LDST);
     }
     p.cycle();
     CHECK(p.popped());
@@ -1080,7 +1125,7 @@ TEST_CASE("WarpScheduler: DIVIDE is gated by the travel window, then by busy",
         p.cycle();
         INFO("travel-window cycle " << i);
         CHECK(p.popped() == false);
-        CHECK(p.diag(0) == ISO_UNIT_BUSY_DIVIDE);
+        DIAG_EXPECT(p, 0, ISO_UNIT_BUSY_DIVIDE);
     }
     p.cycle();
     CHECK(p.popped());
@@ -1089,7 +1134,7 @@ TEST_CASE("WarpScheduler: DIVIDE is gated by the travel window, then by busy",
     p.d.dv_busy_q = 1;
     p.cycles(6);
     CHECK(p.popped() == false);
-    CHECK(p.diag(0) == ISO_UNIT_BUSY_DIVIDE);
+    DIAG_EXPECT(p, 0, ISO_UNIT_BUSY_DIVIDE);
 
     // ... and its FALL is honored one cycle late, by construction: the first
     // cycle the freed busy bit is visible is an ELIG cycle, so the issue it
@@ -1098,7 +1143,7 @@ TEST_CASE("WarpScheduler: DIVIDE is gated by the travel window, then by busy",
     p.d.dv_busy_q = 0;
     p.cycle();
     CHECK(p.popped() == false);
-    CHECK(p.diag(0) == ISO_UNIT_BUSY_DIVIDE);
+    DIAG_EXPECT(p, 0, ISO_UNIT_BUSY_DIVIDE);
     p.cycle();
     CHECK(p.popped());
 }
@@ -1345,7 +1390,7 @@ TEST_CASE("WarpScheduler: the scratchpad gate bounds the shared ops the unit has
     // total leaves `kOccMarginFree` entries, so it is exactly one op shorter
     // than the cap.
     CHECK(issues == kSmemFifoDepth - kOccMarginFree + 1);
-    CHECK(p.diag(0) == ISO_UNIT_BUSY_LDST);
+    DIAG_EXPECT(p, 0, ISO_UNIT_BUSY_LDST);
 
     // One completion frees exactly one slot: one further op issues and the
     // next does not. The release is honored one ELIG rank late, like every
@@ -1358,7 +1403,7 @@ TEST_CASE("WarpScheduler: the scratchpad gate bounds the shared ops the unit has
         if (p.popped()) issues++;
     }
     CHECK(issues == 1);
-    CHECK(p.diag(0) == ISO_UNIT_BUSY_LDST);
+    DIAG_EXPECT(p, 0, ISO_UNIT_BUSY_LDST);
 
     // A second completion admits exactly one more. The margin is a CONSTANT
     // one entry of headroom that travels with the gate, not a reservation that
@@ -1370,7 +1415,7 @@ TEST_CASE("WarpScheduler: the scratchpad gate bounds the shared ops the unit has
         if (p.popped()) issues++;
     }
     CHECK(issues == 1);
-    CHECK(p.diag(0) == ISO_UNIT_BUSY_LDST);
+    DIAG_EXPECT(p, 0, ISO_UNIT_BUSY_LDST);
 }
 
 TEST_CASE("WarpScheduler: an in-flight MULTIPLY refuses a SHLD one cycle behind it",
@@ -1436,7 +1481,7 @@ TEST_CASE("WarpScheduler: the in-flight decision is visible to the very next sca
             p.cycle();
             INFO("blocked evaluation " << i);
             CHECK(p.popped() == false);
-            CHECK(p.diag(0) == ISO_SCOREBOARD);
+            DIAG_EXPECT(p, 0, ISO_SCOREBOARD);
         }
         CHECK(p.pending(0) == (1u << 9));    // committed by now, and still held
     }
@@ -1449,7 +1494,7 @@ TEST_CASE("WarpScheduler: the in-flight decision is visible to the very next sca
         REQUIRE(p.popped());
         p.cycle();
         CHECK(p.popped() == false);
-        CHECK(p.diag(0) == ISO_SCOREBOARD);
+        DIAG_EXPECT(p, 0, ISO_SCOREBOARD);
     }
     SECTION("WAW on rd") {
         Pair p;
@@ -1460,7 +1505,7 @@ TEST_CASE("WarpScheduler: the in-flight decision is visible to the very next sca
         REQUIRE(p.popped());
         p.cycle();
         CHECK(p.popped() == false);
-        CHECK(p.diag(0) == ISO_SCOREBOARD);
+        DIAG_EXPECT(p, 0, ISO_SCOREBOARD);
     }
     SECTION("a different register is unaffected") {
         Pair p;
@@ -1471,7 +1516,7 @@ TEST_CASE("WarpScheduler: the in-flight decision is visible to the very next sca
         REQUIRE(p.popped());
         p.cycle();
         CHECK(p.popped());
-        CHECK(p.diag(0) == ISO_ISSUED);
+        DIAG_EXPECT(p, 0, ISO_ISSUED);
     }
     SECTION("a different warp is unaffected") {
         // The bypass is per (warp, register), exactly as the plane it stands
@@ -1496,7 +1541,7 @@ TEST_CASE("WarpScheduler: the in-flight decision is visible to the very next sca
         p.mask[0] = 0xFFFFFFFFu;
         p.cycle();
         CHECK(p.popped());
-        CHECK(p.diag(0) == ISO_ISSUED);
+        DIAG_EXPECT(p, 0, ISO_ISSUED);
     }
 }
 
@@ -1534,7 +1579,7 @@ TEST_CASE("WarpScheduler: an in-flight counter increment holds the next cycle's 
         CHECK(p.popped() == false);
         p.cycle();
         CHECK(p.popped());
-        CHECK(p.diag(0) == ISO_ISSUED);
+        DIAG_EXPECT(p, 0, ISO_ISSUED);
     }
     SECTION("TWAIT at bypass spacing 2") {
         Pair p;
@@ -1550,7 +1595,7 @@ TEST_CASE("WarpScheduler: an in-flight counter increment holds the next cycle's 
         p.cycle();                    // E+3: refused
         CHECK(p.cyc == e + 4);
         CHECK(p.popped() == false);
-        CHECK(p.diag(0) == ISO_AT_TWAIT);
+        DIAG_EXPECT(p, 0, ISO_AT_TWAIT);
     }
     SECTION("the threshold counts the in-flight op exactly once") {
         // NEGATIVE CONTROL. With one writer in flight and no committed ones, a
@@ -1565,7 +1610,7 @@ TEST_CASE("WarpScheduler: an in-flight counter increment holds the next cycle's 
         REQUIRE(p.popped());
         p.cycle();
         CHECK(p.popped());
-        CHECK(p.diag(0) == ISO_ISSUED);
+        DIAG_EXPECT(p, 0, ISO_ISSUED);
         CHECK(p.issued() == false);   // TWAIT is issue-consumed
     }
     SECTION("CPWAIT against an in-flight CPASYNC") {
@@ -1593,7 +1638,7 @@ TEST_CASE("WarpScheduler: an in-flight counter increment holds the next cycle's 
         p.cycle();
         p.cycle();
         CHECK(p.popped() == false);
-        CHECK(p.diag(0) == ISO_AT_CPWAIT);
+        DIAG_EXPECT(p, 0, ISO_AT_CPWAIT);
     }
     SECTION("CPWAIT's threshold counts the in-flight op exactly once") {
         Pair p;
@@ -1604,7 +1649,7 @@ TEST_CASE("WarpScheduler: an in-flight counter increment holds the next cycle's 
         REQUIRE(p.popped());
         p.cycle();
         CHECK(p.popped());
-        CHECK(p.diag(0) == ISO_ISSUED);
+        DIAG_EXPECT(p, 0, ISO_ISSUED);
     }
     SECTION("a wait for another warp's counter is unaffected") {
         Pair p;
@@ -1640,7 +1685,7 @@ TEST_CASE("WarpScheduler: an intra-face hold names its own gate in the diagnosti
         REQUIRE(p.popped());
         p.cycle();
         REQUIRE(p.popped() == false);
-        CHECK(p.diag(0) == ISO_AT_TWAIT);
+        DIAG_EXPECT(p, 0, ISO_AT_TWAIT);
     }
     SECTION("a CPWAIT held behind its own warp's CPASYNC") {
         Pair p;
@@ -1651,7 +1696,7 @@ TEST_CASE("WarpScheduler: an intra-face hold names its own gate in the diagnosti
         REQUIRE(p.popped());
         p.cycle();
         REQUIRE(p.popped() == false);
-        CHECK(p.diag(0) == ISO_AT_CPWAIT);
+        DIAG_EXPECT(p, 0, ISO_AT_CPWAIT);
     }
 }
 
@@ -1718,7 +1763,7 @@ TEST_CASE("WarpScheduler: the tensor FIFO gate refuses at its cap and reopens",
     p.prime();
     p.cycle();
     CHECK(p.popped() == false);
-    CHECK(p.diag(0) == ISO_UNIT_BUSY_TENSOR);
+    DIAG_EXPECT(p, 0, ISO_UNIT_BUSY_TENSOR);
     // One slot frees, and that is NOT enough: the gate is resolved a rank
     // early and blind to the decision taken beside it, so it demands room for
     // the candidate plus one unseen concurrent take. The refusal STANDS here
@@ -1729,7 +1774,7 @@ TEST_CASE("WarpScheduler: the tensor FIFO gate refuses at its cap and reopens",
         INFO("one slot free, cycle " << c);
         p.cycle();
         CHECK(p.popped() == false);
-        CHECK(p.diag(0) == ISO_UNIT_BUSY_TENSOR);
+        DIAG_EXPECT(p, 0, ISO_UNIT_BUSY_TENSOR);
     }
     // A second slot frees and the gate reopens. The take frees an ELIG rank,
     // so the issue it permits lands on the following selection — the
@@ -1750,7 +1795,7 @@ TEST_CASE("WarpScheduler: the tensor FIFO gate refuses at its cap and reopens",
         INFO("at the cap, cycle " << c);
         p.cycle();
         CHECK(p.popped() == false);
-        CHECK(p.diag(0) == ISO_UNIT_BUSY_TENSOR);
+        DIAG_EXPECT(p, 0, ISO_UNIT_BUSY_TENSOR);
     }
 }
 
@@ -1763,7 +1808,7 @@ TEST_CASE("WarpScheduler: the copy FIFO gate honors the engine's own full flag",
     p.prime();
     p.cycle();
     CHECK(p.popped() == false);
-    CHECK(p.diag(0) == ISO_UNIT_BUSY_COPY);
+    DIAG_EXPECT(p, 0, ISO_UNIT_BUSY_COPY);
     p.d.cp_full_q = 0;
     p.cycle();
     CHECK(p.popped() == false);   // the producer's release is one rank late
@@ -1846,7 +1891,7 @@ TEST_CASE("WarpScheduler: the per-warp gather budget refuses a warp's fifth glob
         p.cycle();
         CHECK(p.popped() == false);
     }
-    CHECK(p.diag(0) == ISO_LSU_OUTSTANDING);
+    DIAG_EXPECT(p, 0, ISO_LSU_OUTSTANDING);
 
     // One entry retires: §8's decrement is registered and the ELIG rank that
     // reads it is one further cycle, so the warp issues two cycles after the
@@ -1881,7 +1926,7 @@ TEST_CASE("WarpScheduler: RAW on rs1 and rs2, WAW on rd",
     p.prime();
     p.cycle();
     CHECK(p.popped() == false);
-    CHECK(p.diag(0) == ISO_SCOREBOARD);
+    DIAG_EXPECT(p, 0, ISO_SCOREBOARD);
 
     // RAW via rs2.
     p.no_heads();
@@ -1889,7 +1934,7 @@ TEST_CASE("WarpScheduler: RAW on rs1 and rs2, WAW on rd",
     p.prime();
     p.cycle();
     CHECK(p.popped() == false);
-    CHECK(p.diag(0) == ISO_SCOREBOARD);
+    DIAG_EXPECT(p, 0, ISO_SCOREBOARD);
 
     // WAW via rd.
     p.no_heads();
@@ -1897,7 +1942,7 @@ TEST_CASE("WarpScheduler: RAW on rs1 and rs2, WAW on rd",
     p.prime();
     p.cycle();
     CHECK(p.popped() == false);
-    CHECK(p.diag(0) == ISO_SCOREBOARD);
+    DIAG_EXPECT(p, 0, ISO_SCOREBOARD);
 
     // The arbiter commits the write; §8 makes the clear visible next cycle, the
     // ELIG rank reads it there, and the warp issues on the selection after it.
@@ -1960,7 +2005,7 @@ TEST_CASE("WarpScheduler: TWAIT holds while the counter exceeds its threshold",
     p.prime();
     p.cycle();
     CHECK(p.popped() == false);
-    CHECK(p.diag(0) == ISO_AT_TWAIT);
+    DIAG_EXPECT(p, 0, ISO_AT_TWAIT);
 
     // One completion: counter 2, still held.
     p.d.tcomp_valid = 1;
@@ -1970,7 +2015,7 @@ TEST_CASE("WarpScheduler: TWAIT holds while the counter exceeds its threshold",
     CHECK(p.tensor_cnt(0) == 2);
     p.cycle();
     CHECK(p.popped() == false);
-    CHECK(p.diag(0) == ISO_AT_TWAIT);
+    DIAG_EXPECT(p, 0, ISO_AT_TWAIT);
 
     // A second completion takes it to 1 == the threshold, which releases — on
     // the selection after the ELIG rank that first reads the decremented
@@ -1983,7 +2028,7 @@ TEST_CASE("WarpScheduler: TWAIT holds while the counter exceeds its threshold",
     CHECK(p.popped() == false);
     p.cycle();
     CHECK(p.issued() == false);   // TWAIT is ISSUE-CONSUMED: no dispatch face
-    CHECK(p.diag(0) == ISO_ISSUED);
+    DIAG_EXPECT(p, 0, ISO_ISSUED);
 }
 
 TEST_CASE("WarpScheduler: TWAIT imm=0 is the full drain",
@@ -1999,7 +2044,7 @@ TEST_CASE("WarpScheduler: TWAIT imm=0 is the full drain",
     p.one(0, twait(0));
     p.prime();
     p.cycle();
-    CHECK(p.diag(0) == ISO_AT_TWAIT);
+    DIAG_EXPECT(p, 0, ISO_AT_TWAIT);
     p.d.tcomp_valid = 1;
     p.d.tcomp_warp = 0;
     p.cycle();
@@ -2007,7 +2052,7 @@ TEST_CASE("WarpScheduler: TWAIT imm=0 is the full drain",
     CHECK(p.tensor_cnt(0) == 0);
     p.cycle();
     p.cycle();
-    CHECK(p.diag(0) == ISO_ISSUED);
+    DIAG_EXPECT(p, 0, ISO_ISSUED);
 }
 
 TEST_CASE("WarpScheduler: CPWAIT is TWAIT's twin on the copy counter",
@@ -2024,7 +2069,7 @@ TEST_CASE("WarpScheduler: CPWAIT is TWAIT's twin on the copy counter",
     p.one(0, cpwait(0));
     p.prime();
     p.cycle();
-    CHECK(p.diag(0) == ISO_AT_CPWAIT);
+    DIAG_EXPECT(p, 0, ISO_AT_CPWAIT);
     // The engine's completion pulse is REGISTERED; two of them drain it.
     for (int i = 0; i < 2; i++) {
         p.d.ccomp_valid_q = 1;
@@ -2035,7 +2080,7 @@ TEST_CASE("WarpScheduler: CPWAIT is TWAIT's twin on the copy counter",
     CHECK(p.copy_cnt(0) == 0);
     p.cycle();
     p.cycle();
-    CHECK(p.diag(0) == ISO_ISSUED);
+    DIAG_EXPECT(p, 0, ISO_ISSUED);
     CHECK(p.issued() == false);  // issue-consumed
 }
 
@@ -2070,12 +2115,12 @@ TEST_CASE("WarpScheduler: every shadow-setting class parks its warp until a clea
         // bundle is registered onto the issue face at its edge.
         p.cycle();
         CHECK(p.popped() == false);
-        CHECK(p.diag(4) == ISO_BRANCH_SHADOW);
+        DIAG_EXPECT(p, 4, ISO_BRANCH_SHADOW);
         REQUIRE(p.face_valid());
         CHECK(p.bundle_op() == ops[k]);
         p.cycle();
         CHECK(p.popped() == false);
-        CHECK(p.diag(4) == ISO_BRANCH_SHADOW);
+        DIAG_EXPECT(p, 4, ISO_BRANCH_SHADOW);
     }
 }
 
@@ -2092,7 +2137,7 @@ TEST_CASE("WarpScheduler: the ALU's correct-resolve clears the shadow",
     p.cycle();
     REQUIRE(p.popped());
     p.cycle();
-    CHECK(p.diag(4) == ISO_BRANCH_SHADOW);
+    DIAG_EXPECT(p, 4, ISO_BRANCH_SHADOW);
 
     p.d.bs_clear = (1u << 4);
     p.cycle();
@@ -2125,7 +2170,7 @@ TEST_CASE("WarpScheduler: fetch's redirect-applied clear arrives WITH the flush"
     p.cycle();
     REQUIRE(p.popped());
     p.cycle();
-    CHECK(p.diag(2) == ISO_BRANCH_SHADOW);
+    DIAG_EXPECT(p, 2, ISO_BRANCH_SHADOW);
 
     // The resolve cycle. The buffer's registers still present the doomed
     // entries all through it; the flush lands at its edge, with the clear.
@@ -2139,7 +2184,7 @@ TEST_CASE("WarpScheduler: fetch's redirect-applied clear arrives WITH the flush"
     // verdict must be refused, and refused for the reason the flush made true.
     p.cycle();
     CHECK(p.popped() == false);
-    CHECK(p.diag(2) == ISO_BUFFER_EMPTY);
+    DIAG_EXPECT(p, 2, ISO_BUFFER_EMPTY);
 
     // Refetched from the redirect target: the warp issues that, and only that.
     p.head2(2, alu(5), alu(6));
@@ -2188,13 +2233,13 @@ TEST_CASE("WarpScheduler: a parked warp cannot issue past its barrier",
     p.prime();
     p.cycle();
     REQUIRE(p.popped());
-    CHECK(p.diag(0) == ISO_AT_BARRIER);
+    DIAG_EXPECT(p, 0, ISO_AT_BARRIER);
     // Warp 0 now offers post-barrier work; it must stay parked while the other
     // seven warps have not arrived.
     for (int i = 0; i < 6; i++) {
         p.cycle();
         CHECK(p.popped() == false);
-        CHECK(p.diag(0) == ISO_AT_BARRIER);
+        DIAG_EXPECT(p, 0, ISO_AT_BARRIER);
     }
 }
 
@@ -2216,7 +2261,7 @@ TEST_CASE("WarpScheduler: the release waits for the scratchpad store path to dra
     // All eight have arrived, but the store path is busy: no release.
     p.cycles(4);
     CHECK(p.popped() == false);
-    for (int w = 0; w < kNumWarps; w++) CHECK(p.diag(w) == ISO_AT_BARRIER);
+    for (int w = 0; w < kNumWarps; w++) DIAG_EXPECT(p, w, ISO_AT_BARRIER);
 
     // The path drains; the release fires on that cycle's selection.
     p.d.sm_store_path_quiescent_q = 1;
@@ -2263,7 +2308,7 @@ TEST_CASE("WarpScheduler: a deactivated warp is excluded from eligibility",
     p.prime();
     p.cycle();
     CHECK(p.popped() == false);
-    CHECK(p.diag(3) == ISO_INACTIVE);
+    DIAG_EXPECT(p, 3, ISO_INACTIVE);
 }
 
 // ===========================================================================
@@ -2335,7 +2380,7 @@ TEST_CASE("WarpScheduler: a freeze holds barrier arrival, park and release",
     CHECK(p.popped() == false);
     p.cycle();
     CHECK(p.popped());
-    CHECK(p.diag(0) == ISO_AT_BARRIER);  // it parks now, not while frozen
+    DIAG_EXPECT(p, 0, ISO_AT_BARRIER);  // it parks now, not while frozen
 
     // (b) PARK survives a freeze: warp 0's post-barrier op stands behind the
     //     barrier while frozen and after it, and stays parked either way.
@@ -2344,7 +2389,7 @@ TEST_CASE("WarpScheduler: a freeze holds barrier arrival, park and release",
     p.d.wb_stall_q = 0;
     p.cycle();
     CHECK(p.popped() == false);
-    CHECK(p.diag(0) == ISO_AT_BARRIER);
+    DIAG_EXPECT(p, 0, ISO_AT_BARRIER);
 
     // (c) RELEASE is frozen: bring the other seven in, then freeze. Nothing
     //     releases until the freeze clears.
@@ -2357,7 +2402,7 @@ TEST_CASE("WarpScheduler: a freeze holds barrier arrival, park and release",
     p.d.wb_stall_q = 1;
     p.cycles(3);
     CHECK(p.popped() == false);
-    for (int w = 0; w < kNumWarps; w++) CHECK(p.diag(w) == ISO_AT_BARRIER);
+    for (int w = 0; w < kNumWarps; w++) DIAG_EXPECT(p, w, ISO_AT_BARRIER);
     p.d.wb_stall_q = 0;
     p.cycle();
     CHECK(p.popped());
@@ -2430,13 +2475,13 @@ TEST_CASE("WarpScheduler: counter decrements land on frozen cycles and release t
     p.d.wb_stall_q = 0;
     p.cycle();
     p.cycle();
-    CHECK(p.diag(0) == ISO_ISSUED);
+    DIAG_EXPECT(p, 0, ISO_ISSUED);
 
     p.no_heads();
     p.one(0, cpwait(0));
     p.prime();
     p.cycle();
-    CHECK(p.diag(0) == ISO_ISSUED);
+    DIAG_EXPECT(p, 0, ISO_ISSUED);
 }
 
 TEST_CASE("WarpScheduler: the x0-drop edge releases the §4.3 LSU gate",
@@ -2577,7 +2622,7 @@ TEST_CASE("WarpScheduler: TMEMBASE latches per warp and the row wraps to 12 bits
     p.prime();
     p.cycle();
     CHECK(p.issued() == false);   // issue-consumed
-    CHECK(p.diag(0) == ISO_ISSUED);
+    DIAG_EXPECT(p, 0, ISO_ISSUED);
     p.cycle();
     REQUIRE(p.issued());
     p.settle_act();
@@ -2654,7 +2699,7 @@ TEST_CASE("WarpScheduler: TMEMRD defers on a row-parity conflict and issues othe
     p.prime();
     p.cycle();
     CHECK(p.popped() == false);
-    CHECK(p.diag(0) == ISO_TMEM_PORT_PARITY);
+    DIAG_EXPECT(p, 0, ISO_TMEM_PORT_PARITY);
 
     // The odd slice being claimed does not touch an even row.
     p.d.par_conflict = 0x2;
@@ -2668,7 +2713,7 @@ TEST_CASE("WarpScheduler: TMEMRD defers on a row-parity conflict and issues othe
     p.prime();
     p.cycle();
     CHECK(p.popped() == false);
-    CHECK(p.diag(1) == ISO_TMEM_PORT_PARITY);
+    DIAG_EXPECT(p, 1, ISO_TMEM_PORT_PARITY);
     p.d.par_conflict = 0x1;
     p.cycle();
     CHECK(p.popped());
@@ -2690,7 +2735,7 @@ TEST_CASE("WarpScheduler: the parity verdict is read LIVE in the selecting cycle
         p.d.par_conflict = 0x1;        // the drain claims the even slice HERE
         p.cycle();
         CHECK(p.popped() == false);
-        CHECK(p.diag(0) == ISO_TMEM_PORT_PARITY);
+        DIAG_EXPECT(p, 0, ISO_TMEM_PORT_PARITY);
         // The claim lifts and the very next selection takes it — no ELIG-rank
         // penalty, precisely because the term is live.
         p.d.par_conflict = 0x2;
@@ -2706,7 +2751,7 @@ TEST_CASE("WarpScheduler: the parity verdict is read LIVE in the selecting cycle
         p.d.par_conflict = 0x0;        // ... and free by the selecting cycle
         p.cycle();
         CHECK(p.popped());
-        CHECK(p.diag(0) == ISO_ISSUED);
+        DIAG_EXPECT(p, 0, ISO_ISSUED);
     }
 }
 
@@ -2734,7 +2779,7 @@ TEST_CASE("WarpScheduler: a TMEMRD behind its own warp's TMEMBASE resolves again
         CHECK(p.issued() == false);
         p.cycle();
         CHECK(p.popped() == false);
-        CHECK(p.diag(0) == ISO_TMEM_PORT_PARITY);
+        DIAG_EXPECT(p, 0, ISO_TMEM_PORT_PARITY);
         // The claim moves to the even slice, which an odd row does not touch.
         p.d.par_conflict = 0x1;
         p.cycle();
@@ -2750,7 +2795,7 @@ TEST_CASE("WarpScheduler: a TMEMRD behind its own warp's TMEMBASE resolves again
         REQUIRE(p.popped());
         p.cycle();
         CHECK(p.popped());
-        CHECK(p.diag(0) == ISO_ISSUED);
+        DIAG_EXPECT(p, 0, ISO_ISSUED);
     }
 }
 
@@ -2774,7 +2819,7 @@ TEST_CASE("WarpScheduler: TMEMRD's parity follows the per-warp TMEM base",
     p.d.par_conflict = 0x2;        // odd claimed: conflict
     p.cycle();
     CHECK(p.popped() == false);
-    CHECK(p.diag(0) == ISO_TMEM_PORT_PARITY);
+    DIAG_EXPECT(p, 0, ISO_TMEM_PORT_PARITY);
 }
 
 // ===========================================================================
@@ -2842,7 +2887,7 @@ TEST_CASE("WarpScheduler: a reservable shared load whose slot is claimed is DEFE
     CHECK(p.issued_warp() == 0u);
     p.cycle();                       // M+2: the shared load is refused
     CHECK(p.popped() == false);
-    CHECK(p.diag(1) == ISO_UNIT_BUSY_LDST);
+    DIAG_EXPECT(p, 1, ISO_UNIT_BUSY_LDST);
 
     // One cycle later it aims at the next slot, which is free.
     p.cycle();
@@ -2882,7 +2927,7 @@ TEST_CASE("WarpScheduler: EBREAK registers a fault at issue and dispatches nothi
     p.prime();
     p.cycle();
     CHECK(p.issued() == false);       // issue-consumed
-    CHECK(p.diag(5) == ISO_ISSUED);
+    DIAG_EXPECT(p, 5, ISO_ISSUED);
     p.settle_act();
     REQUIRE(p.d.pf_valid_q);
     CHECK(p.d.pf_warp_q == 5);
@@ -2948,7 +2993,7 @@ TEST_CASE("WarpScheduler: padding behind a terminating ECALL issues and raises n
     p.cycle();                          // SELECT: the padding / ACT: the ECALL
     REQUIRE(p.popped());                // the padding IS issued...
     CHECK(p.issued_warp() == 4u);
-    CHECK(p.diag(4) == ISO_ISSUED);     // ...and reports as issued, not gated
+    DIAG_EXPECT(p, 4, ISO_ISSUED);     // ...and reports as issued, not gated
     CHECK(p.issued() == false);         // INVALID is issue-consumed (§4.8.1)
     CHECK(p.d.pf_valid_q == 0);         // the ECALL's own ACT faults nothing
 
@@ -3082,7 +3127,7 @@ TEST_CASE("WarpScheduler: a deactivated warp's padding is not even selected",
     p.prime();
     p.cycle();
     CHECK(p.popped() == false);
-    CHECK(p.diag(2) == ISO_INACTIVE);
+    DIAG_EXPECT(p, 2, ISO_INACTIVE);
     p.cycles(3);
     CHECK(p.d.pf_valid_q == 0);
 }
@@ -3170,7 +3215,7 @@ TEST_CASE("WarpScheduler: the flush clears the shadow and the barrier state",
     p.prime();
     p.cycle();
     REQUIRE(p.popped());
-    CHECK(p.diag(1) == ISO_AT_BARRIER);
+    DIAG_EXPECT(p, 1, ISO_AT_BARRIER);
 
     // A FLUSH cycle selects nothing and acts on nothing: a decision taken here
     // would pop a buffer entry whose record the same edge clears — losing the
@@ -3251,6 +3296,7 @@ TEST_CASE("WarpScheduler: the diagnostics plane names each warp's own blocking g
     p.one(7, alu(0));
     p.prime();
     p.cycle();
+    p.cycle();                     // the port is one cycle behind that decision
 
     CHECK(p.diag(0) == ISO_SCOREBOARD);
     CHECK(p.diag(1) == ISO_AT_BARRIER);

@@ -121,6 +121,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
+#include <exception>
 #include <initializer_list>
 #include <vector>
 
@@ -722,6 +723,43 @@ public:
     // One cycle
     // =====================================================================
 
+    // ---- the diagnostic port, one cycle behind -----------------------------
+    // `diag_q` reports a cycle's outcomes at the SECOND edge after it (the
+    // scheduler registers the scan's raw verdicts first and derives the code
+    // from flops the cycle after). An expectation about the cycle just run
+    // is recorded where the check stands and verified against the port after
+    // the next edge on which the scheduler RAN — a frozen edge holds both
+    // ranks and reports nothing.
+    struct DiagExpect {
+        int w;
+        uint32_t code;
+        int line;
+    };
+    std::vector<DiagExpect> diag_armed;
+
+    void diag_expect(int w, uint32_t code, int line) {
+        diag_armed.push_back({w, code, line});
+    }
+
+    void diag_drain() {
+        for (const DiagExpect& e : diag_armed) {
+            INFO("diag expectation recorded at line " << e.line << " for warp "
+                                                    << e.w);
+            CHECK(diag(e.w) == e.code);
+        }
+        diag_armed.clear();
+    }
+
+    // An expectation recorded by a test's last statement is observable one
+    // run edge later: take that edge here before the DUT goes.
+    ~Cluster() {
+        if (!diag_armed.empty() && std::uncaught_exceptions() == 0) {
+            d.panic_issue_inhibit = 0;
+            for (int i = 0; i < 4 && !diag_armed.empty(); i++) step();
+            CHECK(diag_armed.empty());
+        }
+    }
+
     Obs step() {
         spawn_ldst();
         drive();
@@ -803,8 +841,10 @@ public:
         if ((d.fx_take & 1u) && o.frozen) alu_skid_drains++;
 
         // ---- the edge ------------------------------------------------------
+        const bool sched_ran = d.wb_stall_q == 0 && d.panic_issue_inhibit == 0;
         tick();
         d.eval();
+        if (sched_ran) diag_drain();
 
         if (clear && cmt_dest < kFirstSyntheticReg) {
             INFO("cycle " << cycle << " clear (" << cmt_warp << ", "
@@ -961,6 +1001,9 @@ Entry divu(uint32_t rd, uint32_t rs1, uint32_t rs2) {
 // Reset
 // ===========================================================================
 
+// The port is one cycle behind the decision (see `Cluster::diag_expect`).
+#define DIAG_EXPECT(h, w, code) (h).diag_expect((w), (code), __LINE__)
+
 TEST_CASE("issue_cluster: reset leaves the loop quiet", "[rtl][issue_cluster]") {
     Cluster h(tb_seed());
     for (int w = 0; w < kNumWarps; w++) h.head_en[w] = false;
@@ -1014,7 +1057,7 @@ TEST_CASE("issue_cluster: a divide's 279-slot refuses the ALU evaluated 271 late
     CHECK(o.popped == false);
     o = h.step();
     CHECK(o.popped == false);
-    CHECK(h.diag(1) == ISO_UNIT_BUSY_ALU);
+    DIAG_EXPECT(h, 1, ISO_UNIT_BUSY_ALU);
 
     // One cycle later it aims at the next slot, which is free.
     o = h.step();
@@ -1061,7 +1104,7 @@ TEST_CASE("issue_cluster: a RAW reader issues exactly one cycle after the clear"
             break;
         }
         blocked++;
-        CHECK(h.diag(0) == ISO_SCOREBOARD);
+        DIAG_EXPECT(h, 0, ISO_SCOREBOARD);
     }
     CHECK(blocked == 9);
     CHECK(clear_cycle == w_elig + kOffAlu + 1);
@@ -1098,7 +1141,7 @@ TEST_CASE("issue_cluster: a WAW writer waits for the first writer's commit",
             break;
         }
         blocked++;
-        CHECK(h.diag(0) == ISO_SCOREBOARD);
+        DIAG_EXPECT(h, 0, ISO_SCOREBOARD);
     }
     CHECK(blocked == 9);
     CHECK(second == a - kEligLead + kOffAlu + 3);
@@ -1151,7 +1194,7 @@ TEST_CASE("issue_cluster: a real writeback stall freezes the barrier release "
     }
     CHECK(arrivals == 7);
     h.steps(2);
-    for (int w = 0; w < 7; w++) CHECK(h.diag(w) == ISO_AT_BARRIER);
+    for (int w = 0; w < 7; w++) DIAG_EXPECT(h, w, ISO_AT_BARRIER);
 
     // Warp 7's ALU op at A. Its buffer then empties by ISSUING, so the warp
     // presents nothing until its BARRIER is appended.
@@ -1286,10 +1329,10 @@ TEST_CASE("issue_cluster: an ECALL retires its warp at dispatch and drops it "
     h.enable_only({3});
     Obs o = h.step();
     CHECK(o.popped == false);
-    CHECK(h.diag(3) == ISO_INACTIVE);
+    DIAG_EXPECT(h, 3, ISO_INACTIVE);
     o = h.step();
     CHECK(o.popped == false);
-    CHECK(h.diag(3) == ISO_INACTIVE);
+    DIAG_EXPECT(h, 3, ISO_INACTIVE);
 
     // The remaining seven warps arrive; §4.9's release target is the RESIDENT
     // count, so the barrier releases although warp 3 never arrives.
@@ -1344,7 +1387,7 @@ TEST_CASE("issue_cluster: a second divide is refused through the travel window "
         CHECK(h.d.dv_busy_q == 0);
         const Obs o = h.step();
         CHECK(o.popped == false);
-        CHECK(h.diag(1) == ISO_UNIT_BUSY_DIVIDE);
+        DIAG_EXPECT(h, 1, ISO_UNIT_BUSY_DIVIDE);
     }
     // A+4: busy_q has taken over.
     CHECK(h.cycle == a + 4);
@@ -1364,7 +1407,7 @@ TEST_CASE("issue_cluster: a second divide is refused through the travel window "
         }
         const Obs o = h.step();
         CHECK(o.popped == false);
-        CHECK(h.diag(1) == ISO_UNIT_BUSY_DIVIDE);
+        DIAG_EXPECT(h, 1, ISO_UNIT_BUSY_DIVIDE);
     }
     CHECK(opportunistic);
 
