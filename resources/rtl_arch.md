@@ -3915,8 +3915,15 @@ B's class from `rec_*` and ANDing it against the candidate afterwards. Both oper
 cycle earlier (the candidate entry's class is the ELIG rank's `ev_unit_d`/`ev_sld_d`; the potential
 winner's class is its live verdict `lv_arm`/`lv_blk_shld`), so their pairwise match registers as
 `pc_q[gw][entry][w']` and `ps_q[gw][entry][w']` (128 flops each, under the verdict planes' rank
-gate) and each correction is ONE AND-OR of `wr_sel_oh_q` against flops local to the warp:
-`c_cd = act && |(wr_sel_oh_q & pc_q[gw][k])`, `c_shld_b` likewise. Identity holds term for term
+gate) and each correction is ONE AND-OR of `wr_sel_oh_q` against flops. THAT AND-OR SITS AT THE
+ONE-HOT, not in the warp's cone: it is evaluated once beside the one-hot register, for BOTH entries
+of every warp (`cb_cd[gw][e] = |(wr_sel_oh_q & pc_q[gw][e])`, `cb_shld`, `cb_smem` and the blocking
+plane's `cbv_b` likewise — 64 reductions in all), so the 8-bit one-hot never leaves the encoder's
+neighbourhood and what crosses to a cone is that cone's own two reduced bits, at fanout 1 each. The
+correction is then a 2:1 whose k-select folds into the conjunction LUT that consumes it
+(`c_cd = k ? cb_cd[gw][1] : cb_cd[gw][0]`, `c_shld_b` likewise — no rank qualifier in front of any
+of them, since the one-hot is all-zero on a pick that decided nothing and nothing consumes
+eligibility on a frozen or a flush cycle). Identity holds term for term
 (`v_unit` is `ev_unit_q[gw][k]` is last cycle's `ev_unit_d[gw][k]`; `rec_arm` under
 `wr_sel_oh_q[w']` is last cycle's `lv_arm[w']`), and no broadcast node stands between the AND-OR
 and the gate that consumes it. The shared-path correction — "B issued a shared op", which forces
@@ -3924,17 +3931,25 @@ the SHLD path predicate and the §5.7 RAW verdict false — is the third such pl
 serving both consumers because each ANDs its own class bit (`v_reservable = v_sld && smem_ok_a_q &&
 !c_smem_b`, `c_tsq = v_tsmem && (!tsmem_ok_a_q || c_smem_b)`), so NO collected-record consumer
 remains on the select recurrence's trunk: the derived `rec_*` feed only the ACT rank's own faces and
-the ELIG rank's bypasses. Two `dont_merge` replica banks keep those AND-ORs local — `wr_valid_x_q`
-(per-warp copies of the validity, giving each warp its own `act_w`) and `wr_sel_oh_x_q` (per-warp
-copies of the one-hot) — because the single registers measured 1.2–1.6 ns of wire on their first
-hop at fanouts of 108 and 231. The planes' READ, in turn, is folded to one: `pk_q[gw][entry][x]`
-is "if the pick names warp x this cycle, this entry is blocked next cycle by that decision" — the
-countdown collision, the SHLD deferral and the §5.7 gate's record-B half in a single plane — so the
-eligibility term is ONE AND-OR (`c_b`) and the combination levels that stood above the three
-corrections (`v_reservable` → `c_shld_defer`, and `c_tsq`'s OR) are off the select recurrence
-entirely; the plane carries NUM_WARPS + 1 columns because the pick has NUM_WARPS + 1 outcomes, the
-extra one (`PK_NONE`, selected by `!act_w`) holding the SHLD deferral's no-decision case, which is
-the one term a record B can only REMOVE. Beside it, `ev_ok_q[gw][entry]` is the ELIG rank's AND of
+the ELIG rank's bypasses. One `dont_merge` replica bank remains — `wr_valid_x_q`, per-warp copies of
+the validity sharing `wr_valid_q`'s D-input, giving each warp its own `act_w` — because the single
+register measured ~1.6 ns of wire on its first hop at fanout 108, and `act_w` now serves only two
+readers, `if_warp_oh[gw]` and `ecall_ret_set[gw]`. The one-hot needs no such bank: with its
+reductions gathered beside it, `wr_sel_oh_q`'s only consumers are those 64 AND-ORs and the ACT
+rank, and the two warp-local readers read bit `[gw]` of it directly. The planes' READ, in turn, is
+folded to one: `pk_q[gw][entry][x]` is "if the pick names warp x this cycle, this entry is blocked
+next cycle by that decision" — the countdown collision, the SHLD deferral and the §5.7 gate's
+record-B half in a single plane — so the eligibility term is ONE reduced bit (`c_b`) and the
+combination levels that stood above the three corrections (`v_reservable` → `c_shld_defer`, and
+`c_tsq`'s OR) are off the select recurrence entirely; the plane carries NUM_WARPS + 1 columns
+because the pick has NUM_WARPS + 1 outcomes, the extra one (`PK_NONE`) holding the SHLD deferral's
+no-decision case, which is the one term a record B can only REMOVE. Which of the two applies is
+decided at the reduction rather than in the cone: `cbv_b[gw][e] = wr_valid_q ? |(wr_sel_oh_q &
+pk_q[gw][e][NUM_WARPS-1:0]) : pk_q[gw][e][PK_NONE]`, where `wr_valid_q` — the global flop on
+`do_decide`, under the one-hot's own rank gate — is "a decision happened last cycle" as one flop
+read, the equivalent NOR of the one-hot being an 8-input reduction that would sit in the loop's
+head. The three unfolded planes stay for `outc_w` and the reservation class, both off the loop.
+Beside all this, `ev_ok_q[gw][entry]` is the ELIG rank's AND of
 every record-B-INDEPENDENT per-entry pass condition (validity, the structural verdict, the
 occupancy verdict, the §5.7 gate's committed half, and entry 1's four intra-face bypass refusals),
 so the SELECT rank reads one flop per warp where it read six. `elig_w` is therefore a FLAT AND of

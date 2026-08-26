@@ -1035,19 +1035,14 @@ module warp_scheduler #(
     // each warp's `act_w[gw]` reads a flop of its own instead of one
     // act-class node fanning to every warp (measured ~1.6 ns of wire on a
     // fanout-108 net). `act_w` serves the two per-warp ACT-rank effects,
-    // `if_warp_oh` and `ecall_ret_set`; the SELECT rank's three plane
-    // corrections read the one-hot bank unqualified (the argument is at the
-    // record-B corrections). dont_merge is LOAD-BEARING: the copies are
-    // identical by construction and would otherwise be merged back.
+    // `if_warp_oh` and `ecall_ret_set`, and nothing else: the SELECT rank's
+    // plane corrections read the one-hot and `wr_valid_q` unqualified (the
+    // argument is at the record-B corrections). dont_merge is LOAD-BEARING:
+    // the copies are identical by construction and would otherwise be merged
+    // back.
     (* dont_merge *) logic [NUM_WARPS-1:0] wr_valid_x_q;
     logic [NUM_WARPS-1:0] act_w;            // `act`, per warp
     logic [NUM_WARPS-1:0] wr_sel_oh_q;     // which one (the ACT rank's select)
-    // One copy of the one-hot per warp for that warp's SELECT-rank
-    // correction cone (the three pair-plane AND-ORs and its own record-A
-    // bit), sharing the D-input `sel_oh`: the fitter left the single
-    // register at fanout 231 with ~1.2 ns on its first hop. dont_merge is
-    // LOAD-BEARING: the copies are identical by construction.
-    (* dont_merge *) logic [NUM_WARPS-1:0][NUM_WARPS-1:0] wr_sel_oh_x_q;
 
     // The per-warp live-verdict planes, registered at the pick edge. Each is
     // the SELECT rank's pop-selected view of the ELIG verdict pair (plus, for
@@ -1205,7 +1200,7 @@ module warp_scheduler #(
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_tb_rec
         issue_pkg::ib_entry_t ce;
         assign ce = hd_ent_r[gw*ENT_W +: ENT_W];
-        assign ecall_ret_set[gw] = act_w[gw] && wr_sel_oh_x_q[gw][gw] && ce.is_ecall;
+        assign ecall_ret_set[gw] = act_w[gw] && wr_sel_oh_q[gw] && ce.is_ecall;
         assign tb_wr_en[gw]    = wr_valid_q && wr_sel_oh_q[gw]
                               && ce.is_tmembase;
         assign tb_imm[gw]      = ce.imm[11:0];
@@ -1261,7 +1256,7 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0] if_warp_oh;
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_if_warp
-        assign if_warp_oh[gw] = act_w[gw] && wr_sel_oh_x_q[gw][gw];
+        assign if_warp_oh[gw] = act_w[gw] && wr_sel_oh_q[gw];
     end
     endgenerate
 
@@ -2178,31 +2173,36 @@ module warp_scheduler #(
         assign lv_shadow_set[gw] = k ? ev_shadow_set_q[gw][1] : ev_shadow_set_q[gw][0];
 
         // ---- the record-B corrections, all from registered class bits ------
-        // THE THREE PLANE CORRECTIONS READ THE ONE-HOT BANK UNQUALIFIED:
-        // no `act_w[gw]` in front of the AND-OR, so the decision recurrence's
-        // head is the bank's own output straight into the plane AND. The
-        // qualifier is redundant term by term. Its VALIDITY half:
-        // `wr_sel_oh_x_q[gw]` is written on EVERY pick cycle and is all-zero
-        // when the pick decided nothing, so the AND-OR is already zero on
-        // exactly the cycles the validity bit masked. Its RANK half
-        // (`run && !fl_flush`): nothing consumes eligibility on a frozen or a
-        // flush cycle -- the pop, the one-hot registers and `do_decide` are
-        // `pick_en`-gated; the arrival (`arr_oh_d`, `dg_arr_q`), the shadow
-        // set, the barrier plane (`arrived_d`) and the diagnostics are
-        // `run`-gated and flush-cleared; and the ELIG verdict pair the
-        // conjunction reads (`ev_valid_q`) is itself flush-cleared, so the
+        // EVERY PLANE CORRECTION IS UNQUALIFIED BY THE RANK GATE: no
+        // `act_w[gw]` in front of it, so the decision recurrence's head is a
+        // reduced plane bit straight into this cone's conjunction LUT. The
+        // qualifier is redundant term by term. Its VALIDITY half: the one-hot
+        // is written on EVERY pick cycle and is all-zero when the pick decided
+        // nothing, so `cb_cd` / `cb_shld` / `cb_smem` are already zero on
+        // exactly the cycles the validity bit masked; the blocking plane, the
+        // one correction whose no-decision case is NOT zero, carries that case
+        // in its own ninth column and picks between the two at the reduction
+        // (`cbv_b`, off `wr_valid_q`). Its RANK half (`run && !fl_flush`):
+        // nothing consumes eligibility on a frozen or a flush cycle -- the
+        // pop, the one-hot register and `do_decide` are `pick_en`-gated; the
+        // arrival (`arr_oh_d`, `dg_arr_q`), the shadow set, the barrier plane
+        // (`arrived_d`) and the diagnostics are `run`-gated and flush-cleared;
+        // and the committed-eligible bit the conjunction reads (`ev_ok_q`, and
+        // the `ev_valid_q` inside it) is itself flush-cleared, so the
         // post-flush cycles report BUFFER_EMPTY ahead of every correction in
-        // the gate order. The two select-rank registers that DO take a write
-        // on a flush cycle, `lvr_res_cls_q` and the `ps_q` plane, carry no
-        // difference out of it: both reach a consumer only through
-        // `v_reservable`, and flush-cleared `smem_ok_a_q` holds that false
-        // until a pick cycle has refreshed the bank. A FREEZE immediately
-        // after a decision keeps the old semantics exactly -- the one-hot and
-        // the planes hold through it (no write without `run`) and the
-        // correction applies on the first run cycle after, which is what
-        // `wr_valid_x_q`, holding through the freeze too, used to say.
-        // `act_w` remains on the two per-warp effects that genuinely need the
-        // rank gate: `if_warp_oh` and `ecall_ret_set`.
+        // the gate order. The select-rank registers that DO take a write on a
+        // flush cycle -- `lvr_res_cls_q` and the plane bank, which is
+        // `run`-gated rather than `pick_en`-gated -- carry no difference out
+        // of it: the unfolded planes reach a consumer only through
+        // `v_reservable`, which flush-cleared `smem_ok_a_q` holds false until
+        // a pick cycle has refreshed the bank, and the blocking plane reaches
+        // one only through `elig_w`, which flush-cleared `ev_ok_q` holds false
+        // for the same span. A FREEZE immediately after a decision keeps the
+        // old semantics exactly -- the one-hot, the validity and the planes
+        // hold through it (no write without `run`) and the correction applies
+        // on the first run cycle after, which is what the rank-gated qualifier
+        // used to say. `act_w` remains on the two per-warp effects that
+        // genuinely need the rank gate: `if_warp_oh` and `ecall_ret_set`.
         //
         // The same-warp half, resolved intra-face a rank ago: each term
         // applies exactly when B popped this warp, because that is when the
@@ -2225,9 +2225,11 @@ module warp_scheduler #(
         // collected record ANDed against the candidate's class afterwards.
         // Identity, term for term: `v_unit` IS `ev_unit_q[gw][k]`, which IS
         // last cycle's `ev_unit_d[gw][k]`, and `rec_arm` under `wr_sel_oh_q[w']`
-        // IS last cycle's `lv_arm[w']`.
+        // IS last cycle's `lv_arm[w']`. The AND-OR itself is not here: it is
+        // evaluated for both entries beside the one-hot register (`cb_cd`),
+        // so this cone receives two fanout-1 bits and k-selects between them.
         logic c_cd;
-        assign c_cd = |(wr_sel_oh_x_q[gw] & (k ? pc_q[gw][1] : pc_q[gw][0]));
+        assign c_cd = k ? cb_cd[gw][1] : cb_cd[gw][0];
 
         // The bitmap half: B's reservation stands one §4.7 cycle beyond this
         // candidate's own slot.
@@ -2249,9 +2251,11 @@ module warp_scheduler #(
         // last cycle — reserved into the slot", so the term folds the
         // candidate's own class and needs no broadcast `bm_shld_any` node
         // between the AND-OR and this warp's gate. `bm_shld_q` (the slot as
-        // the ELIG rank saw it) joins in the same LUT.
+        // the ELIG rank saw it) joins in the same LUT. As with `c_cd`, the
+        // AND-OR is evaluated at the one-hot (`cb_shld`) and only the two
+        // reduced bits reach this cone.
         logic c_shld_b;
-        assign c_shld_b = |(wr_sel_oh_x_q[gw] & (k ? ps_q[gw][1] : ps_q[gw][0]));
+        assign c_shld_b = k ? cb_shld[gw][1] : cb_shld[gw][0];
 
         logic v_reservable;
         logic v_shld_res;
@@ -2261,9 +2265,10 @@ module warp_scheduler #(
         // tensor op AND warp w' — if it won last cycle — issued a shared op",
         // so under `v_sld` the term IS "B issued a shared op" and under
         // `v_tsmem` likewise; each consumer ANDs its own class bit, which is
-        // what lets one plane serve both.
+        // what lets one plane serve both. The AND-OR is evaluated at the
+        // one-hot (`cb_smem`); this cone k-selects two reduced bits.
         logic c_smem_b;
-        assign c_smem_b = |(wr_sel_oh_x_q[gw] & (k ? pm_q[gw][1] : pm_q[gw][0]));
+        assign c_smem_b = k ? cb_smem[gw][1] : cb_smem[gw][0];
 
         assign v_reservable = v_sld && smem_ok_a_q && !c_smem_b;
         assign v_shld_res   = v_reservable && !bm_shld_q && !c_shld_b;
@@ -2290,16 +2295,13 @@ module warp_scheduler #(
 
         // THE WHOLE RECORD-B CORRECTION, FROM ONE PLANE: the countdown
         // collision, the SHLD deferral and the §5.7 gate's B half, each
-        // reduced a cycle ago against every outcome the pick can have. The
-        // mask is that outcome as a one-hot over NUM_WARPS + 1 columns —
-        // `act_w[gw]` chooses between the winner one-hot and the no-decision
-        // column, so the qualifier guarding the three corrections above
-        // guards this one in both directions.
-        logic [PK_N-1:0] pk_sel;
+        // reduced a cycle ago against every outcome the pick can have. Both
+        // the reduction against the winner columns and the choice of the
+        // no-decision column happen beside the one-hot register (`cbv_b`), so
+        // what arrives here is this warp's own two bits and the recurrence's
+        // head is a k-select folded into the conjunction's LUT.
         logic c_b;
-        assign pk_sel = act_w[gw] ? {1'b0, wr_sel_oh_x_q[gw]}
-                                  : {1'b1, {NUM_WARPS{1'b0}}};
-        assign c_b = |(pk_sel & (k ? pk_q[gw][1] : pk_q[gw][0]));
+        assign c_b = k ? cbv_b[gw][1] : cbv_b[gw][0];
 
         // ---- the conjunction, two views of ONE gate order -------------------
         // `elig_w` is the flat AND, and it is the only view on the select
@@ -2394,8 +2396,8 @@ module warp_scheduler #(
     // `pk_d[gw][e][x]`: if the pick names warp x THIS cycle, entry e of this
     // warp is BLOCKED next cycle by that decision. It is the countdown
     // collision, the SHLD deferral and the §5.7 gate's record-B half folded
-    // into ONE plane, so next cycle's conjunction reads one AND-OR where it
-    // read three — and the combination levels above those three (the
+    // into ONE plane, so next cycle's conjunction reads one reduced bit
+    // where it read three — and the combination levels above those three (the
     // reservable/defer chain and the §5.7 OR) leave the select loop entirely.
     // Every operand is known here: the entry's own classes off the head face,
     // the candidate winner's live increment and reservation class, and the
@@ -2412,7 +2414,8 @@ module warp_scheduler #(
     // defers — so "the slot is already taken" blocks exactly when no warp
     // won, and this column is where that lives. Carrying it as a committed
     // per-entry bit instead would defer a SHLD whose reservation B has
-    // already invalidated.
+    // already invalidated. Which column applies is decided at the reduction
+    // beside the one-hot, off `wr_valid_q` (`cbv_b`), not in the select loop.
     // no-reset, like the three planes above: consumed only under
     // `ev_ok_q`, which is reset to not-ok and set only on a cycle this plane
     // is written on.
@@ -2453,6 +2456,53 @@ module warp_scheduler #(
             pk_q <= pk_d;
         end
     end
+
+    // ---- the pair planes, reduced AT the one-hot ---------------------------
+    //
+    // THE AND-ORs LIVE WHERE THE ONE-HOT LIVES. Every record-B correction is
+    // the winner one-hot ANDed against one row of a pair plane and
+    // OR-reduced. Reducing inside each warp's SELECT cone would send the
+    // 8-bit one-hot to eight cones spread across the unit, four planes each:
+    // one register driving ~64 loads, and the crossing is a wire hop on that
+    // net no matter which side of the register it is taken from. So the
+    // reduction is done ONCE here, for BOTH entries of every warp, against
+    // the single central `wr_sel_oh_q` — placed beside the plane registers
+    // and the one-hot register it reads, which leaves the one-hot with only
+    // two consumer blocks: these reductions and the ACT rank.
+    //
+    // What crosses to a cone is then that cone's own two reduced bits, at
+    // fanout 1 each, and the k-select between them folds into the conjunction
+    // LUT that consumes the term. Computing both entries before the k-select
+    // rather than after is what makes the transpose free: it is the same set
+    // of AND-ORs, evaluated in the same cycle off the same flops.
+    //
+    // `cbv_b` folds one more thing in: the blocking plane's NINTH column.
+    // The pick has NUM_WARPS + 1 outcomes, and the no-decision one is not
+    // vacuous for that plane (its SHLD-deferral term survives a pick that
+    // named nobody), so the column has to be selected by whether a decision
+    // happened. `wr_valid_q` — the global flop whose D-input is `do_decide`,
+    // written under the same rank gate as the one-hot — is exactly that fact,
+    // one flop read; the equivalent NOR of the one-hot would be an 8-input
+    // reduction, and it would sit in the loop's head rather than here. The
+    // select is UNQUALIFIED by the rank gate for the same reason the
+    // corrections are (the argument is at the record-B corrections), so the
+    // cone still receives two bits and does nothing but k-select them.
+    logic [NUM_WARPS-1:0][FACE_D-1:0] cb_cd;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] cb_shld;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] cb_smem;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] cbv_b;
+    generate
+    for (gw = 0; gw < NUM_WARPS; gw++) begin : g_cb_w
+        for (gk = 0; gk < int'(FACE_D); gk++) begin : g_cb_e
+            assign cb_cd[gw][gk]   = |(wr_sel_oh_q & pc_q[gw][gk]);
+            assign cb_shld[gw][gk] = |(wr_sel_oh_q & ps_q[gw][gk]);
+            assign cb_smem[gw][gk] = |(wr_sel_oh_q & pm_q[gw][gk]);
+            assign cbv_b[gw][gk]   =
+                wr_valid_q ? |(wr_sel_oh_q & pk_q[gw][gk][NUM_WARPS-1:0])
+                           : pk_q[gw][gk][PK_NONE];
+        end
+    end
+    endgenerate
 
     // =========================================================================
     // Loose round-robin selection — the end of the SELECT rank
@@ -2789,23 +2839,22 @@ module warp_scheduler #(
     end
 
     // no-reset: the ACT-rank consumers read it only under `wr_valid_q`
-    // (reset), and the SELECT rank's unqualified plane corrections cannot
+    // (reset), and the SELECT rank's unqualified plane reductions cannot
     // observe a power-up value -- driving one through the conjunction or the
-    // reservation needs `ev_valid_q` or `smem_ok_a_q` set, both of which
-    // reset clear and can only be set by a pick cycle, which is the same
-    // cycle that defines this bank. The RAW one-hot is the whole of the
-    // post-pick registered state.
+    // reservation needs `ev_ok_q` or `smem_ok_a_q` set, both of which reset
+    // clear and can only be set by a pick cycle, which is the same cycle that
+    // defines this register. The RAW one-hot is the whole of the post-pick
+    // registered state.
     always_ff @(posedge clk) begin
         // Written on every pick cycle, decision or not (all-zero when none):
         // the ACT-rank consumers are qualified by `wr_valid_q` / `act`, and
-        // the SELECT rank's three plane corrections read it unqualified
-        // precisely BECAUSE it is all-zero when the pick decided nothing --
-        // either way the value held across non-pick cycles is never observed,
-        // and the enable needs no 8-way OR of the eligibility vector in the
-        // pick's tail.
+        // the SELECT rank's plane reductions read it unqualified precisely
+        // BECAUSE it is all-zero when the pick decided nothing -- either way
+        // the value held across non-pick cycles is never observed, and the
+        // enable needs no 8-way OR of the eligibility vector in the pick's
+        // tail.
         if (pick_en) begin
-            wr_sel_oh_q   <= sel_oh;
-            wr_sel_oh_x_q <= {NUM_WARPS{sel_oh}};
+            wr_sel_oh_q <= sel_oh;
         end
     end
 
