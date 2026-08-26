@@ -18,6 +18,13 @@
 # launcher reports as a nonzero flow exit.
 set -e
 
+# Launch-time parallelism for the fitter and STA (in-process threads), exported
+# by the launcher (submit_common.sh); absent when the script is run by hand, in
+# which case the project's pinned NUM_PARALLEL_PROCESSORS 1 applies. quartus_map
+# is left single-threaded: its helper processes start too slowly under Rosetta
+# to pay for themselves.
+PAR=${QUARTUS_PARALLEL:+--parallel=$QUARTUS_PARALLEL}
+
 QSYS_BIN=$HOME/altera_lite/24.1std/quartus/sopc_builder/bin
 REV=avalon_attach
 PART=5CSEBA6U23I7
@@ -50,6 +57,6 @@ quartus_sh -t avalon_attach/synthesis/submodules/hps_sdram_p0_pin_assignments.tc
     -c "${REV}" "${REV}" \
     || echo "WARNING: hps_sdram_p0_pin_assignments.tcl did not apply; DDR3 pin IO attributes are unset"
 
-quartus_fit "${REV}"
-quartus_sta "${REV}"
+quartus_fit "${REV}" ${PAR}
+quartus_sta "${REV}" ${PAR}
 quartus_sta -t report_paths.tcl "${REV}"

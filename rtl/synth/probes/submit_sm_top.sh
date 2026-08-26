@@ -74,4 +74,4 @@ rsync -a "${RTL_DIR}/synth/probes/sm_top/${SETUP_TCL}" quartus-vm:builds/${JOB}/
 # models), so the flow body is spelled out rather than delegated to
 # probe_launch's report_paths.tcl default.
 probe_launch_cmd "${JOB}" "${REV}" "${TIMEOUT}" \
-    "quartus_sh -t setup.tcl && quartus_map ${REV} && quartus_fit ${REV} && quartus_sta ${REV} && quartus_sta -t report_paths_c7.tcl ${REV}"
+    "quartus_sh -t setup.tcl && quartus_map ${REV} && quartus_fit ${REV} ${PROBE_PAR} && quartus_sta ${REV} ${PROBE_PAR} && quartus_sta -t report_paths_c7.tcl ${REV}"

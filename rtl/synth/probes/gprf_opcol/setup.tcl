@@ -9,7 +9,10 @@ set rev gprf_opcol
 project_new $rev -overwrite
 set_global_assignment -name FAMILY "Cyclone V"
 set_global_assignment -name DEVICE 5CSEBA6U23I7
-# MANDATORY on this worker (resources/quartus_synthesis_worker.md rule 1).
+# Baseline parallelism, pinned; this is what quartus_map runs at. The launcher
+# (synth/probes/submit_common.sh) passes --parallel=N to quartus_fit and
+# quartus_sta per flow from the worker's occupancy, overriding it there; see
+# resources/quartus_synthesis_worker.md rule 1.
 set_global_assignment -name NUM_PARALLEL_PROCESSORS 1
 set_global_assignment -name TOP_LEVEL_ENTITY synth_probe_gprf_opcol
 # Standard effort: no permutation network exists in this pair — the only wide

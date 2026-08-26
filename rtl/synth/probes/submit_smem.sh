@@ -6,8 +6,8 @@
 #   a: ENG_WRITE_CLIENT = 0 (dedicated engine write ports)  -> rtl-smem-n16a
 #   b: ENG_WRITE_CLIENT = 1 (engine as write-network client) -> rtl-smem-n16b
 # The two variants use DISTINCT job dirs so their reports coexist for the
-# consolidation-delta reading, and so both can run concurrently (each flow is
-# single-core; parallelism across job dirs is the worker's intended use).
+# consolidation-delta reading, and so both can run concurrently (distinct job dirs
+# run concurrently; the worker doc's rule 1 sizes each flow's threads).
 # The default timeout matches tensor_mem's: this is the tree's other storage
 # unit (32 M10K in 16 depth-cascaded banks) plus ~13.7 K FF of decoupling
 # FIFO, verdict sidecar and pending state.

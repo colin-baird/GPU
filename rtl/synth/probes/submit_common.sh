@@ -18,9 +18,22 @@
 #     second submission against an in-flight job dir is REFUSED (exit 3)
 #     instead of silently corrupting it. The lock is kernel-held by the flow
 #     process: it releases on any exit, crash, or timeout kill, and needs no
-#     cleanup. Distinct job dirs run concurrently by design -- every flow is
-#     single-core (rule 1's NUM_PARALLEL_PROCESSORS 1), so parallelism across
-#     jobs is the intended way to use the worker.
+#     cleanup. Distinct job dirs run concurrently by design.
+#
+#   - Per-flow parallelism is chosen AT LAUNCH, inside the lock, from the
+#     worker's occupancy (the ladder lives in common/choose_parallel.sh and
+#     the worker doc's rule 1) and exported to the flow as QUARTUS_PARALLEL;
+#     the flow bodies pass it as --parallel=N to quartus_fit and the gating
+#     quartus_sta (in-process threads; the report_paths STA pass stays at the
+#     baseline), overriding the NUM_PARALLEL_PROCESSORS 1 the project files
+#     pin as the baseline (rule 1).
+#     quartus_map stays single-threaded on purpose: its parallel mode forks
+#     helper PROCESSES whose Rosetta start-up costs more than they save
+#     (measured 47 s -> 3:13 on the ALU probe at 8, 4:48 -> 6:33 on sm_top at
+#     4). The value lands as the first line of run.log. QUARTUS_PARALLEL=<n>
+#     in the submitter's environment pins it -- fitter results vary with N,
+#     so reproducing a prior round's number means re-running at that round's
+#     N.
 #
 #   - run.log is truncated only AFTER the lock is acquired, so a refused
 #     submission cannot clobber the in-flight flow's log.
@@ -61,7 +74,7 @@ probe_launch() {
     if [ "${1:-}" = "--no-paths" ]; then paths=""; shift; fi
     local setup_args=${*:+ $*}
     probe_launch_cmd "${job}" "${rev}" "${timeout_s}" \
-        "quartus_sh -t setup.tcl${setup_args} && quartus_map ${rev} && quartus_fit ${rev} && quartus_sta ${rev}${paths}"
+        "quartus_sh -t setup.tcl${setup_args} && quartus_map ${rev} && quartus_fit ${rev} ${PROBE_PAR} && quartus_sta ${rev} ${PROBE_PAR}${paths}"
 }
 
 # probe_launch_cmd <job> <rev> <timeout-secs> <flow-body>
@@ -73,20 +86,39 @@ probe_launch() {
 # shared, and it is identical either way.
 #
 # <flow-body> crosses two quoting boundaries verbatim (see below): keep it free
-# of dollar signs, backticks, quotes and newlines. Anything more elaborate
-# belongs in a flow script rsync'd into the job dir, passed here as
-# `sh flow.sh`.
+# of backticks, quotes, newlines and dollar signs -- with ONE sanctioned
+# exception, the ${PROBE_PAR} token (`--parallel=$QUARTUS_PARALLEL`), which the
+# remote flock shell expands from the value it exported just before the flow.
+# Anything more elaborate belongs in a flow script rsync'd into the job dir,
+# passed here as `sh flow.sh` (which reads $QUARTUS_PARALLEL like any script).
+PROBE_PAR='--parallel=$QUARTUS_PARALLEL'
 probe_launch_cmd() {
     local job=$1 rev=$2 timeout_s=$3 body=$4
-    echo "job ${job} started (rev ${rev}, timeout ${timeout_s}s)"
+    local here; here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+    # A pinned value is interpolated into the remote command: digits only.
+    case ${QUARTUS_PARALLEL:-} in ''|*[!0-9]*)
+        [ -z "${QUARTUS_PARALLEL:-}" ] || { echo "QUARTUS_PARALLEL must be a positive integer (got '${QUARTUS_PARALLEL}')"; exit 4; } ;;
+    esac
+    # The occupancy -> N policy lives in the repo and is refreshed on the
+    # worker at every launch: one file beside the job dirs, replaced by an
+    # atomic rename so a concurrent launch never reads a half-written copy.
+    scp -q "${here}/common/choose_parallel.sh" "quartus-vm:builds/.choose_parallel.sh.$$" \
+        && ssh -o BatchMode=yes quartus-vm "mv -f builds/.choose_parallel.sh.$$ builds/.choose_parallel.sh"
+    echo "job ${job} started (rev ${rev}, timeout ${timeout_s}s, parallel ${QUARTUS_PARALLEL:-by occupancy})"
     # Quoting layers: the outer double quotes are expanded locally (job,
-    # timeout, body); flock -c gets one single-quoted command whose embedded
-    # sh -c body is double-quoted. No remote-side expansion occurs in the flow
+    # timeout, body, the pinned override); flock -c gets one single-quoted
+    # command whose embedded sh -c body is double-quoted. The only remote-side
+    # expansions are the escaped ones: the QUARTUS_PARALLEL export computed
+    # INSIDE the lock (so this job's own lock counts as held and is excluded;
+    # a missing or failing policy script falls back to the baseline 1 rather
+    # than emitting a bare --parallel=), and the ${PROBE_PAR} token in the
     # body.
+    # run.log is created only after the lock is taken, and its first line
+    # records the N the flow ran at.
     # -E 73 makes lock-busy unambiguous: a failing flow exits with quartus's
     # own status (or timeout's 124), never 73.
     ssh -tt -o BatchMode=yes quartus-vm \
-        "cd builds/${job} && flock -n -E 73 .flow.lock -c 'timeout -k 30 ${timeout_s} sh -c \"${body}\" > run.log 2>&1'" \
+        "cd builds/${job} && flock -n -E 73 .flow.lock -c 'export QUARTUS_PARALLEL=\$(sh ../.choose_parallel.sh .. ${QUARTUS_PARALLEL:-} || echo 1); echo parallel=\$QUARTUS_PARALLEL > run.log; timeout -k 30 ${timeout_s} sh -c \"${body}\" >> run.log 2>&1'" \
         || { rc=$?; if [ "${rc}" -eq 73 ]; then
                  echo "job ${job} REFUSED: a flow already holds builds/${job}/.flow.lock (see ./worker_status.sh)"; exit 3;
              else

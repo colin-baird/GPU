@@ -25,6 +25,16 @@ reference for the machine itself.
   `quartus_fit`, `quartus_sta` etc. by bare name and the emulation is
   transparent. Measured overhead is modest: `quartus_sh --version` ≈ 0.9 s,
   Analysis & Elaboration of a one-register module ≈ 12 s wall.
+- **Multicore compiles are safe on the VM.** Quartus's parallel `quartus_map`
+  helpers used to deadlock under Rosetta — a Quartus helper-watchdog bug (an
+  unretried `select()` `EINTR` read as a dead helper), amplified by Rosetta's
+  JIT start-up latency. A select-EINTR-retry shim is permanently installed on
+  the worker and applied automatically through `quartus/adm/qtb.sh`
+  (details in the VM's `~/.local/lib/quartus-rosetta/README.md`); no flow
+  change is needed to get it. `quartus_fit` and `quartus_sta` parallelise with
+  in-process threads and were never affected. Safe is not the same as faster,
+  though: the map helpers are separate processes, and their Rosetta start-up
+  dominates — see rule 1 for why `quartus_map` still runs single-threaded.
 - `rsync` is installed on both ends; it is the intended file transport.
 
 ## Access from the devcontainer
@@ -79,7 +89,9 @@ rsync -a <files> quartus-vm:builds/<job>/
 # 2. Run the flow remotely, in the FOREGROUND under a remote timeout
 ssh quartus-vm 'cd builds/<job> && timeout -k 30 3600 sh -c "\
   quartus_sh -t setup.tcl && \
-  quartus_map <rev> && quartus_fit <rev> && quartus_sta <rev>"'
+  quartus_map <rev> && quartus_fit <rev> --parallel=N && quartus_sta <rev> --parallel=N"'
+# N per rule 1 (the submit scripts choose it; by hand, pick it from worker_status.sh);
+# quartus_map stays single-threaded (rule 1)
 # L0-only checks stop at: quartus_map <rev> --analysis_and_elab
 
 # 3. Pull reports back (never parse over the wire; keep local copies)
@@ -102,26 +114,63 @@ would destroy. Exactly one prior round is kept.
 Full fits take minutes to tens of minutes under emulation, so they still run
 **asynchronously** per the tier-2 submit-and-poll discipline — but the asynchrony
 belongs on the *local* side (a background Bash task holding the `ssh`), never on
-the remote side. The two rules below are mandatory; both come from real hangs on
-this worker.
+the remote side. The two rules below are mandatory: rule 2 comes from real hangs on this
+worker, rule 1 from measured wall-clock and result reproducibility.
 
-### Rule 1 — every generated `.qsf` sets `NUM_PARALLEL_PROCESSORS 1`
+### Rule 1 — parallelism is chosen at launch; the project files pin the baseline
+
+Every `setup.tcl` sets
 
 ```tcl
 set_global_assignment -name NUM_PARALLEL_PROCESSORS 1
 ```
 
-Quartus's default parallel compile spawns `--ipc_mode` helper processes, and
-that IPC path **deadlocks under Rosetta** on this VM — `quartus_map` hangs
-indefinitely with no progress and no error. Single-processor mode removes the
-helpers entirely; a run that hung twice in a row completed once the assignment
-was in place, at the cost of wall-clock time on large designs (a 256-PE array
-single-threaded under emulation takes a while).
+as the **baseline**, which is what `quartus_map` runs at, and the launcher
+overrides it for **`quartus_fit` and `quartus_sta`** on the command line:
+`--parallel=N` takes precedence over the assignment with no project-file edit
+(a hand-edited `.qsf` would be discarded anyway — `setup.tcl` does
+`project_new -overwrite`). `quartus_map` also accepts the flag but is left
+single-threaded on purpose: its parallel mode forks helper *processes*, and
+under Rosetta their start-up costs more than they save — measured 47 s → 3:13
+on the ALU-unit probe at `--parallel=8`, 26 s → 2:53 on `wb_arbiter` at 4, and
+4:48 → 6:33 on the whole-SM map at 4. The fitter and STA parallelise with
+in-process threads, and the gain is **size-dependent under Rosetta**: the
+whole-SM fit runs ≈ 1.66× faster at 4, but the ~12K-ALM ALU-unit probe's fit
+took 9:41 at 8 threads (16 min CPU) against 7:55 single-threaded, and the
+2.3K-ALM `wb_arbiter` fit was flat (2:31 vs 2:23) — thread overhead exceeds
+the parallel work on unit-scale fits. Pin `QUARTUS_PARALLEL=1` on a unit probe
+when its wall time matters; let the occupancy policy run on cluster and
+whole-SM fits. `N` is picked **by occupancy**, at launch, inside the job's own lock, by
+`rtl/synth/probes/common/choose_parallel.sh` (refreshed onto the worker as
+`builds/.choose_parallel.sh` at every launch):
 
-Put the assignment in the **`setup.tcl`**, not in a hand-patched `.qsf`.
-`setup.tcl` does `project_new -overwrite` and regenerates the project files, so
-a hand-edit is silently discarded on the next sweep. All three probe setups
-(`rtl/synth/probes/{tensor_array,mult_pack,pe_pack}/setup.tcl`) carry it.
+| other flows holding a lock at launch | `--parallel` |
+|---|---|
+| 0 | **8** — the flow has the VM's 8 vCPUs to itself |
+| 1 | **4** — two flows share them |
+| 2 or more | **2** — RAM is the binding constraint (15 GB: the whole-SM fit peaks at ~5.5 GB single-threaded and more with threads). Keep concurrent flows ≤ 3. |
+
+The launcher exports the value as `QUARTUS_PARALLEL`, writes it as the first
+line of the job's `run.log` (`parallel=N`; `worker_status.sh` shows it per
+in-flight job), and the flow bodies pass `--parallel=$QUARTUS_PARALLEL` to
+`quartus_fit` and the gating `quartus_sta`; the trailing `report_paths` STA
+pass runs at the baseline. The
+value is fixed for the whole flow — a later launch does not re-balance a flow
+already running. `QUARTUS_PARALLEL=<n> ./submit_<probe>.sh` **pins** it.
+
+**Fitter results are not invariant under `N`.** The same netlist at
+`--parallel=1` and `--parallel=8` places differently (measured on the ALU-unit
+probe: 12,336 ALM / +0.202 ns at 1 vs 12,244 ALM / −0.059 ns multi-threaded;
+on the whole-SM A9 fit 72,988 vs 73,324 ALM with identical register, RAM and
+failure signatures). Two launches of one probe are therefore comparable only at
+the same `N`: read the `parallel=` line before comparing rounds, and pin
+`QUARTUS_PARALLEL` to a prior round's value when a gate is being re-checked
+against it. Timing gates near zero slack are where this bites — and so does
+routability at the margin: the whole-SM shape that routed single-threaded
+(P48 round 7, fit 1:43) **failed to route at `--parallel=8`** on an identical
+netlist (placement 7:52 instead of 45:46, then routing congestion at 2:33;
+35:50 to the failure). A "fits / routes" verdict is therefore an `N`-specific
+statement until the design has margin.
 
 ### Rule 2 — pty-holding `ssh` + remote `timeout` under a per-job lock, never `nohup … &`
 
@@ -160,13 +209,12 @@ Two hardenings, both from an observed collision (2026-08-01):
   state. `run.log` is truncated only after acquisition, so a refused attempt
   cannot clobber a live flow's log.
 
-**Parallel jobs are supported and encouraged across *distinct* job dirs**:
-every flow is single-core (rule 1), so concurrent probes each take one of the
-VM's cores plus their memory footprint. The unit probes are small (~1–2 GB
-peak); run several at once freely. The full-cluster fits peak higher — check
-free memory before stacking more than one of those. The thing that is never
-allowed is two flows in ONE job dir, and the lock now enforces it.
-`probes/worker_status.sh` lists every lock-held job with its current stage.
+**Parallel jobs are supported across *distinct* job dirs**, and rule 1's
+occupancy policy sizes each flow's threads so the set fits the VM. Memory is
+what limits stacking: the unit probes peak at ~1–2 GB, the full-cluster and
+whole-SM fits at 3–7 GB (more with threads) — keep it to three flows at most. The thing that is never allowed is
+two flows in ONE job dir, and the lock enforces it. `probes/worker_status.sh`
+lists every lock-held job with its current stage and its `parallel=N`.
 
 A minimal project `.tcl` is just:
 
@@ -174,7 +222,7 @@ A minimal project `.tcl` is just:
 project_new <rev> -overwrite
 set_global_assignment -name FAMILY "Cyclone V"
 set_global_assignment -name DEVICE 5CSEBA6U23I7
-set_global_assignment -name NUM_PARALLEL_PROCESSORS 1
+set_global_assignment -name NUM_PARALLEL_PROCESSORS 1   ;# baseline; --parallel=N overrides (rule 1)
 set_global_assignment -name TOP_LEVEL_ENTITY <top>
 set_global_assignment -name SYSTEMVERILOG_FILE <top>.sv
 project_close
@@ -197,9 +245,11 @@ in-flight jobs' build state around for a re-fit is now fine rather than
 reckless. Keep `~/builds/ssh-test/` (the provisioning smoke build) as the
 known-good reference.
 
-Note that `NUM_PARALLEL_PROCESSORS 1` (rule 1) leaves the VM's 8 vCPUs mostly
-idle during a fit, so **concurrent jobs in separate `~/builds/<job>/` directories
-are the way to use the machine** — not parallelism inside one compile.
+A lone flow now runs at `--parallel=8` (rule 1), so a single big fit uses the
+VM's 8 vCPUs in the fitter and STA; concurrent jobs in separate
+`~/builds/<job>/` directories divide them (measured on the whole-SM A9 fit:
+74 min single-threaded → ~38 min at six threads on native x86, almost all of it
+in core placement; 1.66× at four threads on this VM).
 
 ## Relationship to the RTL validation tiers
 

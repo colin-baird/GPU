@@ -4946,11 +4946,12 @@ laptop VM with no availability guarantee; a submitted-but-unharvested or unsubmi
 | `clocks.sdc` | the 150 MHz target: `create_clock -period 6.667` on `clk` |
 | `parse_fit.py` | parses a fit/STA summary pair into JSON and checks it against an `expected.json` of `eq`/`le`/`ge` constraints; nonzero exit on any violation. An `expect` key is informational only (a mismatch warns, never fails), which is how the assertion files carry their diagnosis prose beside the constraint. `--fit` yields `alm` / `registers` / `dsp` / `m10k` / `pins` / `fitter_status` from the fit SUMMARY; `--sta` yields `worst_setup_slack_ns` (worst across all clocks and corners). **`--fit-rpt` yields the LUTRAM keys `mlab` / `alm_memory` / `mlab_bits`**, which have no fit-summary line at all -- an MLAB is a LAB spent as memory, so it is counted in the ALM/LAB ledger and NOT under "Total RAM Blocks" (which counts M10K only). Keys appear only when their line is found, so passing `--fit-rpt` for a design with no LUTRAM is a harmless no-op |
 | `report_paths.tcl` | detailed setup-path reports for hot-spot analysis, emitted at BOTH slow 1100 mV corners: `<rev>.paths_full_<corner>.rpt` (top 100 paths, node-by-node) and `<rev>.paths_pairs_<corner>.rpt` (worst path per register pair, 5000 pairs), with `<corner>` = `m40c` or `100c`. Both, because neither is always the worst -- the script reported -40 C alone until the P22/P26 snipe rounds both bound at **100 C**, refuting the cold-corner premise. `<rev>.sta.summary` stays the authority on WHICH corner binds (it is multi-corner and is what `parse_fit.py` reads); these say WHERE, per corner, with the corner in the file name |
+| `choose_parallel.sh` | the occupancy → fit/STA `--parallel=N` ladder (worker doc rule 1; a non-empty override argument is returned verbatim). Run on the worker by the launcher from inside the flow's own flock, so the caller's lock is excluded from the count |
 
 ### Probes
 
 Each probe directory holds a `setup.tcl` (Quartus project: Cyclone V `5CSEBA6U23I7`,
-`NUM_PARALLEL_PROCESSORS 1` -- mandatory on this worker -- the file list, `clocks.sdc`, and
+`NUM_PARALLEL_PROCESSORS 1` -- the pinned baseline, which map runs at and the launcher's `--parallel=N` overrides for fit/STA -- the file list, `clocks.sdc`, and
 `VIRTUAL_PIN` on every non-clock port) and one or more `expected.json` assertion files. The two
 TENSOR cluster probes (P10, P12) ship a **local** `clocks.sdc` instead of `common/`'s -- same
 6.667 ns period, but the file carries the overconstrain-versus-gate rationale and lets the cluster
@@ -5053,9 +5054,13 @@ the same launch discipline with a caller-supplied flow body, which `probe_launch
 the fixed map/fit/sta chain; the emitted command is byte-identical for every fixed-chain probe):
 a submission against a job dir
 whose flow is still running is refused (exit 3) before any file transfer, and a dead local holder
-reaps the remote flow via the pty hangup instead of orphaning it. Distinct job dirs run
-concurrently (each flow is single-core per rule 1). `./worker_status.sh` lists every lock-held job
-with its current stage, read-only. Poll with it or
+reaps the remote flow via the pty hangup instead of orphaning it. Each flow's `--parallel=N` for
+`quartus_fit` and the gating `quartus_sta` is chosen inside its lock by `common/choose_parallel.sh`
+from how many other flows hold a lock (the ladder is the worker doc's rule 1; map and the
+`report_paths` pass stay at the baseline, map's Rosetta helper start-up outweighing the gain),
+exported as `QUARTUS_PARALLEL`, and recorded as `run.log`'s first line; `QUARTUS_PARALLEL=<n>` on the submit pins it (fit results
+vary with N). Distinct job dirs run concurrently. `./worker_status.sh` lists every lock-held job
+with its current stage and `parallel=N`, read-only. Poll with it or
 `ssh quartus-vm 'tail -2 builds/<job>/run.log'`. `./harvest.sh <job> <rev> <expected.json>`
 rsyncs the four summary/full reports, `run.log` **and the per-corner `paths_*` reports** into
 `results/<job>/` (gitignored), deletes the remote `db/`, and runs `parse_fit.py` with `--fit`,

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Show what the Quartus worker has in flight: one line per job dir whose
 # .flow.lock is held (job, current stage resolved via the quartus process
-# whose cwd is that dir, last run.log line), then the raw process list.
+# whose cwd is that dir, the --parallel=N it launched at from run.log's first
+# line, last run.log line), then the raw process list.
 # Read-only -- touches nothing.
 # Usage: worker_status.sh
 set -euo pipefail
@@ -31,7 +32,8 @@ ssh -o BatchMode=yes -o ConnectTimeout=10 quartus-vm '
         if [ -e "$d/.flow.lock" ] && ! flock -n "$d/.flow.lock" -c true 2>/dev/null; then
             found=1
             last=$(tail -1 "$d/run.log" 2>/dev/null | tr -d "\r" | cut -c1-100)
-            printf "IN-FLIGHT %-30s %-12s %s\n" "$job" "$(stage_of "$d")" "$last"
+            par=$(head -1 "$d/run.log" 2>/dev/null | grep -o "^parallel=[0-9]*" || echo "parallel=?")
+            printf "IN-FLIGHT %-30s %-12s %-11s %s\n" "$job" "$(stage_of "$d")" "$par" "$last"
         fi
     done
     [ "$found" -eq 0 ] && echo "no lock-held flows"

@@ -9,8 +9,10 @@ set rev l1_tag_array
 project_new $rev -overwrite
 set_global_assignment -name FAMILY "Cyclone V"
 set_global_assignment -name DEVICE 5CSEBA6U23I7
-# MANDATORY on this worker: parallel compile's --ipc_mode helpers deadlock under
-# Rosetta (quartus_map hangs). See resources/quartus_synthesis_worker.md rule 1.
+# Baseline parallelism, pinned; this is what quartus_map runs at. The launcher
+# (synth/probes/submit_common.sh) passes --parallel=N to quartus_fit and
+# quartus_sta per flow from the worker's occupancy, overriding it there; see
+# resources/quartus_synthesis_worker.md rule 1.
 set_global_assignment -name NUM_PARALLEL_PROCESSORS 1
 set_global_assignment -name TOP_LEVEL_ENTITY synth_probe_l1_tag_array
 # Standard effort, no routability override: this is the shallowest unit in the
