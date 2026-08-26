@@ -1204,7 +1204,7 @@ divide, SFU; the ALU's window reopened for the §6.4 CSR read path and re-closed
 2026-08-17 refit at +0.083, the critical path unmoved). The **warp scheduler + scoreboard**
 are built but NOT settled: the RTL exists
 and passes every mechanical gate, its resources are fit-exact, and its timing campaign is
-still open — at −2.862 ns after rounds 10–13 (2026-08-26; round 11's −2.562 is the campaign best, the later rounds sit inside the unit's placement spread; next paragraphs) — against the 150 MHz gate. **The front end is built but
+still open — at −2.604 ns (m40c) / −2.185 (100 °C) after rounds 10–14 (2026-08-26; next paragraphs) — against the 150 MHz gate. **The front end is built but
 NOT settled, and BOTH HALVES ARE NOW PARKED RED BY USER DECISION WITH THEIR EXPLORATION WINDOWS
 OPEN — one deliberate posture, not two unrelated failures.** P45 is resources-exact and parked
 at −0.616 after a three-round schedule-free campaign, its residual reading as a structural floor
@@ -1358,6 +1358,22 @@ in order: the per-warp arrival capture (`arr_oh_q[w]`, one LUT after `sel_oh`, O
 round 13 came in below round 11), then the raised-effort / clustering datapoint that this
 plateau is the pre-registered condition for, then a P44 refit. Reports:
 `rtl-warp-scheduler-r12`, `rtl-warp-scheduler-r13`.
+
+**Round 14 (2026-08-26): the recurrence's head and tail — −2.604 (m40c) / −2.185 (100 °C), the
+campaign best at 100 °C and a tie with round 11 at m40c; the select recurrence stops being the
+sole binder.** The SHLD slot's record-B claim became a per-candidate pair plane like `c_cd`'s
+(`ps_q[gw][entry][w']`, so the broadcast `bm_shld_any` node and its extra level are gone) and the
+barrier arrival is captured per warp (`arr_oh_q[w]`, one AND behind `sel_oh`) and reduced where
+the release reads it. +0.26/+0.55 over round 13; 3,867 ALM / 7,797 regs, 0/0/0 exact;
+cycle-identical (TBs unchanged in both X modes, 613/613 gates). **What the census says now:**
+`arr_oh_q` is level with `hd_pop`'s capture (−2.05 / −2.08), the recurrence's head is a single
+AND-OR from flops, and three functional groups sit within 0.1 ns — the ELIG rank's TWAIT-arm
+counter compare (`sw_twait_q`, −2.185: `wr_valid_q → ar_valid` (fanout 108, 1.6 ns of wire) → two
+carry chains → compare), the ACT rank's scoreboard set (`pending_q`, −2.10), and the recurrence
+itself. Every one of the three carries more than a nanosecond on a single net, which is the
+pre-registered condition for the raised-effort / clustering datapoint. Schedule-free levers still
+visible: the counter-with-increment compare in the round-12 constant-offset form and a
+`dont_merge` replica bank for `ar_valid`; then the P44 refit. Reports: `rtl-warp-scheduler-r14`.
 
 **The front end's decode half: BUILT, TIMING PARKED RED, WINDOW OPEN (2026-08-18).**
 `rtl/core/decode_unit.sv`, `rtl/core/instr_buffer.sv` and `rtl/core/decode_cluster.sv` implement
