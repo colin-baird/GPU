@@ -39,7 +39,8 @@
 > either way) still fails to route — with the stall gone from the fabric fan-out table: the binding
 > region is the GPRF write-port neighbourhood, where the three skid arms (+3 × 1,024 wires into a
 > 9-arm winner mux, 4,096 skid flops clumped beside the banks) tipped the router that routed round 3
-> at 70 % peak. Next: skid select at the source (the pre-named fallback), then re-fit both variants.
+> at 70 % peak. Round 6 (select at the source) still failed: synthesis folded the select into the arbiter's arms;
+> round 7 pins each unit's selected face as a kept node so one bundle per client leaves the unit.
 > **Owed:** the routed measurement, and the re-fits every fit on the old shape now owes (P33/P34/P44,
 > P35/P36/P39/P40, P30, the tensor cluster's 133 MHz gate — all `SYNTH-PENDING`); the reopened
 > ALU/MUL/SFU/divide/spine windows and their ladder rebuilds; and the ledgered sim-vs-RTL divergence
