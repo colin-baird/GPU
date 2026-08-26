@@ -351,6 +351,7 @@ module fetch_unit #(
     localparam logic [WARP_W-1:0]    NW_S     = WARP_W'(NUM_WARPS);
 
     genvar gw;
+    genvar gg;
 
     // =========================================================================
     // Committed state
@@ -572,7 +573,16 @@ module fetch_unit #(
     // Per-warp address candidates, each a function of flops alone (header):
     // the warp whose word is arriving takes the arriving word's next PC, every
     // other warp its committed PC. Formed in parallel with the pick.
-    logic [NUM_WARPS-1:0][31:0] addr_cand;
+    //
+    // THE MUX'S SHAPE IS PINNED. The candidates and the group partials below
+    // are kept nodes, so behind `sel_oh` the mux is exactly two lookup
+    // levels: three (select, candidate) pairs per first-level lookup — six
+    // inputs — and one OR of the partials behind them. Left to synthesis, the
+    // candidate select is folded into the AND-OR and the eight-way OR comes
+    // out as a chain: P46 round 3 measured FOUR levels and 3.98 ns on this
+    // mux, with two the floor for eight warps in six-input lookups. The keeps
+    // cost nothing the two-level shape does not already need.
+    (* keep = 1 *) logic [NUM_WARPS-1:0][31:0] addr_cand;
 
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_addr_cand
@@ -580,13 +590,32 @@ module fetch_unit #(
     end
     endgenerate
 
-    // The winner's candidate: an AND-OR over the one-hot, so the pick steers
-    // a mux and the PC file needs no read port.
+    localparam int unsigned MUX_GRP  = 3;
+    localparam int unsigned MUX_NGRP = (NUM_WARPS + MUX_GRP - 1) / MUX_GRP;
+
+    (* keep = 1 *) logic [MUX_NGRP-1:0][31:0] addr_part;
+
+    generate
+    for (gg = 0; gg < MUX_NGRP; gg++) begin : g_addr_part
+        localparam int unsigned W_LO = gg * MUX_GRP;
+        localparam int unsigned W_HI = ((gg + 1) * MUX_GRP < NUM_WARPS)
+                                     ? (gg + 1) * MUX_GRP : NUM_WARPS;
+        always_comb begin
+            addr_part[gg] = '0;
+            for (int unsigned w = W_LO; w < W_HI; w++) begin
+                addr_part[gg] = addr_part[gg] | ({32{sel_oh[w]}} & addr_cand[w]);
+            end
+        end
+    end
+    endgenerate
+
+    // The winner's candidate, so the pick steers a mux and the PC file needs
+    // no read port.
     logic [31:0] addr_sel;
     always_comb begin
         addr_sel = '0;
-        for (int unsigned w = 0; w < NUM_WARPS; w++) begin
-            addr_sel = addr_sel | ({32{sel_oh[w]}} & addr_cand[w]);
+        for (int unsigned g = 0; g < MUX_NGRP; g++) begin
+            addr_sel = addr_sel | addr_part[g];
         end
     end
 

@@ -4446,6 +4446,18 @@ static branch predictor, the redirect apply and the fetch→decode register's si
   and kept three-warp partial ORs (round 4); then a hand-structured pick/mux fusion; after those,
   standalone closure at eight warps is a pipeline rank or `NUM_WARPS = 4`. Decomposition and
   per-entity figures on the P46 row of `rtl/synth/probes/README.md`.
+- **P46 ROUND 4 HARVESTED 2026-08-26 (the mux pinned to two levels with kept nodes): -3.448 (100c) /
+  -3.231 (m40c), +0.24, and the lead family changed.** This entity 653.6 ALM / 329 regs (+100 ALM, the
+  keeps holding all 32 candidate bits apart where only the address slice needs it -- a trim owed). The
+  kept mux measures the two levels it was designed as; the pick-side path is at -2.03 (five levels at
+  ~1.1 ns). But the fetch address family (-3.185) is now bound by THE BYPASS ARM -- image read data
+  (the M10K's ~2.6 ns clock-to-output) -> predecode -> add -> candidate -> mux -> M10K address setup --
+  and its M10K-to-M10K arithmetic (2.58 + 1.93 of a 5.4 ns budget) leaves less than one lookup level
+  for everything between: the bypass cannot close at 150 MHz on this device with any logic in it.
+  The composed probe's worst family is decode's (image data -> map -> buffer, -3.45, M10K-bound the
+  same way). Standalone closure is therefore a schedule decision -- the bring-up plan's sec 3(A)
+  in-flight interlock for fetch, a decode rank or `instr_mem` at `OUTPUT_REG = 1` for decode -- owed to
+  the user; the campaign holds at round 4's shape.
 
 ### `core/frontend_cluster.sv`
 
