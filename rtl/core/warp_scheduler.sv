@@ -1031,6 +1031,7 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0][DEST_W-1:0] lvr_rd_q;
     logic [NUM_WARPS-1:0][UC_N-1:0]   lvr_arm_q;
     logic [NUM_WARPS-1:0][PC_N-1:0]   lvr_inc_q;
+    logic [NUM_WARPS-1:0]             lvr_blk_shld_q; // its reservation claims the SHLD slot
     logic [NUM_WARPS-1:0]             lvr_dispatch_q;
     logic [NUM_WARPS-1:0]             lvr_set_arm_q;
     logic [NUM_WARPS-1:0]             lvr_linc_q;
@@ -1951,16 +1952,17 @@ module warp_scheduler #(
     // verdicts), because selecting an occupancy verdict at the pick by B's
     // increment was a measured serial prefix of the whole select cone.
 
-    // Which candidate reservation classes record B's own reservation blocks:
-    // a candidate at offset OFF collides with B at OFF+1 — one AND-OR of B's
-    // class one-hot against the constant P1M_* masks. At the shipped offsets
-    // only the SHLD-candidate/MULTIPLY-record bit survives elaboration.
-    logic [RC_N-1:0] b_blocks;
+    // Which ELIG-resolvable candidate reservation classes record B's own
+    // reservation blocks: a candidate at offset OFF collides with B at OFF+1
+    // — one AND-OR of B's class one-hot against the constant P1M_* masks. At
+    // the shipped offsets every one of these four masks is zero, so the
+    // vector elaborates away; the SHLD class — the one whose mask survives
+    // (its MULTIPLY-record bit) — is `blk_shld_b` below, reduced at capture.
+    logic [RC4_N-1:0] b_blocks;
     assign b_blocks[RC_ALU]  = |(if_res & P1M_ALU);
     assign b_blocks[RC_MUL]  = |(if_res & P1M_MUL);
     assign b_blocks[RC_SFU]  = |(if_res & P1M_SFU);
     assign b_blocks[RC_DIV]  = |(if_res & P1M_DIV);
-    assign b_blocks[RC_SHLD] = |(if_res & P1M_SHLD);
 
     // B's effect on the shared-path predicate collapses to one term: ANY
     // shared op B issues makes the path non-empty and invalidates the
@@ -1975,14 +1977,18 @@ module warp_scheduler #(
     logic tsmem_ok;
     assign tsmem_ok = (act && rec_inc[PC_SMEM]) ? 1'b0 : tsmem_ok_a_q;
 
-    // The SHLD slot, including B's claim on it.
+    // The SHLD slot, including B's claim on it. B's claim is ONE AND-OR of
+    // flops: whether a warp's reservation would claim the slot
+    // (`|(res_cls & P1M_SHLD)`) is a property of its live verdict alone, so
+    // it is reduced once at capture (`lvr_blk_shld_q`) and read here under
+    // the one-hot, never derived from the collected record and masked after.
+    logic blk_shld_b;
     logic bm_shld_any;
-    assign bm_shld_any = bm_shld_q || b_blocks[RC_SHLD];
+    assign blk_shld_b  = act && (|(wr_sel_oh_q & lvr_blk_shld_q));
+    assign bm_shld_any = bm_shld_q || blk_shld_b;
 
-    // B's countdown arming, as the four-bit class vector the per-entry test
-    // ANDs against.
-    logic [UC_N-1:0] b_arm;
-    assign b_arm = act ? rec_arm : {UC_N{1'b0}};
+    // B's countdown arming against each candidate's own class is NOT derived
+    // here: see the pair plane `pc_q` in the select loop below.
 
     // Which warp record B popped. Every selection pops, so this is exactly
     // "B named this warp" — and it is the same bit the verdict-pair select
@@ -2107,14 +2113,22 @@ module warp_scheduler #(
         assign c_cpwait = k && sw_cpwait_q[gw];
         assign c_lsu    = k && sw_lsu_q[gw];
 
-        // The countdown half: B armed a unit this candidate wants.
+        // The countdown half: B armed a unit this candidate wants. Read from
+        // the PAIR PLANE: `pc_q[gw][e][w']` says "entry e of this warp wants
+        // the unit warp w' would arm", reduced a cycle ago from the entry's
+        // class and w''s live arm class (both known then), so B's identity
+        // enters as a plain AND-OR of the one-hot against flops — never as a
+        // collected record ANDed against the candidate's class afterwards.
+        // Identity, term for term: `v_unit` IS `ev_unit_q[gw][k]`, which IS
+        // last cycle's `ev_unit_d[gw][k]`, and `rec_arm` under `wr_sel_oh_q[w']`
+        // IS last cycle's `lv_arm[w']`.
         logic c_cd;
-        assign c_cd = |(v_unit & b_arm);
+        assign c_cd = act && (|(wr_sel_oh_q & (k ? pc_q[gw][1] : pc_q[gw][0])));
 
         // The bitmap half: B's reservation stands one §4.7 cycle beyond this
         // candidate's own slot.
         logic c_bm;
-        assign c_bm = |(v_res4 & b_blocks[RC4_N-1:0]);
+        assign c_bm = |(v_res4 & b_blocks);
 
         // The occupancy half: resolved a rank early (margin on hd0, exact
         // intra-face fold on hd1) — one registered bit, k-selected like
@@ -2198,6 +2212,37 @@ module warp_scheduler #(
         assign outc[gw] = outc_w;
     end
     endgenerate
+
+    // =========================================================================
+    // The class-conflict pair plane (SELECT rank, for the next SELECT rank)
+    // =========================================================================
+    //
+    // `pc_d[gw][e][w']`: the entry the ELIG rank is evaluating NOW as this
+    // warp's hd`e` wants a countdown unit that warp w' — if it wins THIS
+    // cycle's pick — would arm. Both operands are known early in the cycle:
+    // the entry's class comes off the head face, w''s arm class is its live
+    // verdict (`lv_arm`, a 2:1 of flops). Registered under the same rank gate
+    // as the verdict planes it pairs with, the plane lets next cycle's
+    // countdown correction be one AND-OR of the winner one-hot against flops.
+    // no-reset, like `ev_unit_q`: consumed only under `act`.
+    logic [NUM_WARPS-1:0][FACE_D-1:0][NUM_WARPS-1:0] pc_d;
+    logic [NUM_WARPS-1:0][FACE_D-1:0][NUM_WARPS-1:0] pc_q;
+    generate
+    for (gw = 0; gw < NUM_WARPS; gw++) begin : g_pc_w
+        for (gk = 0; gk < int'(FACE_D); gk++) begin : g_pc_e
+            always_comb begin
+                for (int unsigned x = 0; x < NUM_WARPS; x++) begin
+                    pc_d[gw][gk][x] = |(ev_unit_d[gw][gk] & lv_arm[x]);
+                end
+            end
+        end
+    end
+    endgenerate
+    always_ff @(posedge clk) begin
+        if (run) begin
+            pc_q <= pc_d;
+        end
+    end
 
     // =========================================================================
     // Loose round-robin selection — the end of the SELECT rank
@@ -2538,6 +2583,9 @@ module warp_scheduler #(
             lvr_rd_q        <= lv_rd;
             lvr_arm_q       <= lv_arm;
             lvr_inc_q       <= lv_inc;
+            for (int unsigned w = 0; w < NUM_WARPS; w++) begin
+                lvr_blk_shld_q[w] <= |(lv_res_cls[w] & P1M_SHLD);
+            end
             lvr_dispatch_q  <= lv_dispatch;
             lvr_set_arm_q   <= lv_set_arm;
             lvr_linc_q      <= lv_linc;
