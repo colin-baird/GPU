@@ -332,8 +332,8 @@ module sm_outer_cluster #(
     output logic [31:0]                            fd_pc_q,
     output logic [31:0]                            fd_instr_q,
     output logic                                   busy_q,
-    output logic                                   pd_taken,
-    output logic [31:0]                            pd_next_pc,
+    output logic                                   arr_taken,
+    output logic [31:0]                            arr_next_pc,
     output logic                                   skip_backpressure,
     output logic                                   skip_all_full,
 
@@ -499,8 +499,8 @@ module sm_outer_cluster #(
         .fd_pc_q           (fd_pc_q),
         .fd_instr_q        (fd_instr_q),
         .busy_q            (busy_q),
-        .pd_taken          (pd_taken),
-        .pd_next_pc        (pd_next_pc),
+        .arr_taken         (arr_taken),
+        .arr_next_pc       (arr_next_pc),
         .skip_backpressure (skip_backpressure),
         .skip_all_full     (skip_all_full)
     );

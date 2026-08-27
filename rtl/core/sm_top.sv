@@ -700,8 +700,8 @@ module sm_top #(
     logic [31:0]                    unused_fd_pc_q;
     logic [31:0]                    unused_fd_instr_q;
     logic                           unused_fetch_busy_q;
-    logic                           unused_pd_taken;
-    logic [31:0]                    unused_pd_next_pc;
+    logic                           unused_arr_taken;
+    logic [31:0]                    unused_arr_next_pc;
     logic                           unused_skip_backpressure;
     logic                           unused_skip_all_full;
     logic [NUM_WARPS-1:0]           unused_rc_hold;
@@ -871,8 +871,8 @@ module sm_top #(
         .fd_pc_q                   (unused_fd_pc_q),
         .fd_instr_q                (unused_fd_instr_q),
         .busy_q                    (unused_fetch_busy_q),
-        .pd_taken                  (unused_pd_taken),
-        .pd_next_pc                (unused_pd_next_pc),
+        .arr_taken                  (unused_arr_taken),
+        .arr_next_pc                (unused_arr_next_pc),
         .skip_backpressure         (unused_skip_backpressure),
         .skip_all_full             (unused_skip_all_full),
         .active_q                  (active_q),
@@ -1147,7 +1147,7 @@ module sm_top #(
           unused_sb_set_oh, unused_sb_set_reg_w,
           unused_rdz_clear, unused_fd_valid_q, unused_fd_warp_q,
           unused_fd_pc_q, unused_fd_instr_q, unused_fetch_busy_q,
-          unused_pd_taken, unused_pd_next_pc, unused_skip_backpressure,
+          unused_arr_taken, unused_arr_next_pc, unused_skip_backpressure,
           unused_skip_all_full, unused_rc_hold, unused_rc_clear,
           unused_jn_valid, unused_dv_push};
 
