@@ -727,10 +727,9 @@ TEST_CASE("reconv_stack: a switch-ending final pop defers while the redirect cha
 
     // The deep JOIN: a two-entry merge whose walk ends at the live bottom
     // entry -- the D1 redirect. §4.2 carries one redirect per cycle end to
-    // end, so while the ALU claims the channel the final pop must HOLD:
-    // completing it would either drop this redirect on the floor (a lost
-    // flush -- the mask switches but the PC never does) or collide with the
-    // ALU's own.
+    // end, so while the ALU claims the channel the redirect must HOLD in its
+    // slot: presenting it would collide with the ALU's own, and dropping it
+    // would be a lost flush (the mask switches but the PC never does).
     drv.present_to_resolve(w, kJ, kOpJoin);
     REQUIRE(dut.jn_valid == 1);
     REQUIRE(dut.jn_outcome == kJnMerge);
@@ -740,8 +739,8 @@ TEST_CASE("reconv_stack: a switch-ending final pop defers while the redirect cha
     drv.tick();   // the resolve edge commits the first pop; the walk begins
     drv.idle();
 
-    // The ALU holds the channel for two cycles: the deferral repeats, the
-    // shadow stays held, and nothing clears.
+    // The ALU holds the channel for two cycles: the slot holds, the shadow
+    // stays held, and nothing clears.
     for (int i = 0; i < 2; i++) {
         INFO("deferral cycle " << i);
         dut.rdr_busy = 1;
@@ -752,8 +751,8 @@ TEST_CASE("reconv_stack: a switch-ending final pop defers while the redirect cha
         drv.tick();
     }
 
-    // The channel frees: the final pop completes, redirects to the live
-    // entry's resume PC, and releases the shadow -- exactly once.
+    // The channel frees: the slot goes out, redirecting to the live entry's
+    // resume PC, and releases the shadow -- exactly once.
     dut.rdr_busy = 0;
     dut.eval();
     REQUIRE(dut.rdr_valid == 1);
@@ -823,8 +822,17 @@ TEST_CASE("reconv_stack: two concurrent walks serialize their final switches on 
     drv.tick();
     dut.eval();
     // THE COLLISION CYCLE: both walks stand at their final, switch-ending
-    // pop. The grant lets exactly one through -- the lowest index -- and
-    // holds the other, shadow included.
+    // pop. Both pops complete -- the redirect each owes lands in its warp's
+    // slot -- and nothing presents yet: the walk's redirect is REGISTERED
+    // (ledger D1), one cycle behind the pop, with both shadows held.
+    REQUIRE(dut.rdr_valid == 0);
+    REQUIRE(dut.rc_clear == 0);
+    REQUIRE(dut.rc_hold == ((1u << wa) | (1u << wb)));
+
+    drv.tick();
+    dut.eval();
+    // The slots present lowest index first: exactly one goes out, the other
+    // holds, shadow included.
     REQUIRE(dut.rdr_valid == 1);
     REQUIRE(dut.rdr_warp == static_cast<uint32_t>(wa));
     REQUIRE(dut.rdr_target == live_a);
@@ -833,7 +841,7 @@ TEST_CASE("reconv_stack: two concurrent walks serialize their final switches on 
 
     drv.tick();
     dut.eval();
-    // The deferred walk completes one cycle later, alone on the channel.
+    // The held slot goes out one cycle later, alone on the channel.
     REQUIRE(dut.rdr_valid == 1);
     REQUIRE(dut.rdr_warp == static_cast<uint32_t>(wb));
     REQUIRE(dut.rdr_target == live_b);
@@ -1070,21 +1078,30 @@ TEST_CASE("reconv_stack: a walk's final-pop redirect fires once when the cycle "
     drv.idle();
     dut.eval();
 
-    // The arbitration cycle, unfrozen and with the channel free: the grant
-    // lands, the final pop completes, and the shadow is released.
+    // The final pop, unfrozen: it completes, the redirect it owes lands in
+    // the warp's slot (ledger D1: registered, one cycle behind the pop), and
+    // the shadow stays held for it.
+    REQUIRE(dut.rdr_valid == 0);
+    REQUIRE(dut.rc_clear == 0);
+    REQUIRE(((dut.rc_hold >> w) & 1u) == 1u);
+
+    drv.tick();
+
+    // The freeze arrives on the very next cycle -- the arbiter's stall is
+    // registered, so a collision on the pop's own cycle freezes THIS one. The
+    // front end is not in the freeze domain and the ALU is not claiming, so
+    // the slot goes out regardless, and the shadow is released with it.
+    drv.freeze(true);
     REQUIRE(dut.rdr_valid == 1);
     REQUIRE(dut.rdr_warp == static_cast<uint32_t>(w));
     REQUIRE(dut.rdr_target == live_pc);
     REQUIRE(dut.rc_clear == (1u << w));
     REQUIRE(((dut.rc_hold >> w) & 1u) == 0u);
-
+    REQUIRE(drv.mask(w) == kMaskLive);
     drv.tick();
 
-    // The freeze arrives on the very next cycle -- the arbiter's stall is
-    // registered, so a collision on the redirect's own cycle freezes THIS one.
-    // The walk is over: nothing may re-assert, and the state may not move
-    // again.
-    drv.freeze(true);
+    // The walk is over and the slot is empty: nothing may re-assert, and the
+    // state may not move again, frozen or thawed.
     for (int i = 0; i < 2; i++) {
         INFO("frozen cycle after the redirect: " << i);
         REQUIRE(dut.rdr_valid == 0);
@@ -1155,8 +1172,14 @@ TEST_CASE("reconv_stack: a walk pop deferred by a freeze resumes on the thaw, "
         drv.tick();
     }
 
-    // The thaw: the deferred pop resumes, once.
+    // The thaw: the deferred pop resumes, once. Its redirect is registered
+    // (ledger D1): the slot loads on the pop and presents the cycle after,
+    // with the shadow held across the gap.
     drv.freeze(false);
+    REQUIRE(dut.rdr_valid == 0);
+    REQUIRE(dut.rc_clear == 0);
+    REQUIRE(((dut.rc_hold >> w) & 1u) == 1u);
+    drv.tick();
     REQUIRE(dut.rdr_valid == 1);
     REQUIRE(dut.rdr_warp == static_cast<uint32_t>(w));
     REQUIRE(dut.rdr_target == live_pc);

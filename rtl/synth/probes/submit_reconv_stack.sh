@@ -17,12 +17,14 @@
 # is a user decision, never a silent landing.
 # Asynchrony is LOCAL: run this as a background task; poll with
 # ./worker_status.sh or: ssh quartus-vm 'tail -2 builds/rtl-reconv-stack/run.log'
-# Job dir: quartus-vm:~/builds/rtl-reconv-stack/. Source set hand-synced to
+# Job dir: quartus-vm:~/builds/${P47_JOB:-rtl-reconv-stack}/. Source set hand-synced to
 # rtl/synth_probe_reconv_stack.f. Harvest with:
 #   ./harvest.sh rtl-reconv-stack reconv_stack reconv_stack/expected.json
 set -euo pipefail
 RTL_DIR=$(cd "$(dirname "$0")/../.." && pwd)
-JOB=rtl-reconv-stack
+# P47_JOB overrides the job dir for a variant round (rtl-reconv-stack-rN), so
+# a round never overwrites the harvest it is compared against.
+JOB=${P47_JOB:-rtl-reconv-stack}
 REV=reconv_stack
 TIMEOUT=${1:-2400}
 

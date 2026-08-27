@@ -84,15 +84,16 @@
 //   - `issue_cluster`'s `rdr_*`, which is `alu_unit`'s EX3 transient: a
 //     mispredicted branch, a jump, or a `JOIN_SWITCH`.
 //   - `reconv_stack`'s `rdr_*`, the ledger-D1 deep-drain redirect a walk
-//     asserts on the final pop of a >= 2-entry merge that ends at a live
-//     parked group.
+//     owes from the final pop of a >= 2-entry merge that ends at a live
+//     parked group, presented from the stack's registered slot the cycle
+//     after that pop.
 //
 // They merge as a PLAIN OR because they are DISJOINT BY CONSTRUCTION, and the
-// construction is the stack's own redirect-channel grant: `rdr_busy` below is
-// wired to the ALU's `rdr_valid`, and a walk that wants the channel while that
-// stands simply does not pop this cycle (`wk_defer`), retrying next cycle off
-// unchanged state with `rc_hold` spanning the deferral. The grant also picks
-// at most one walking warp, so the stack side is single-warp too. The merge is
+// construction is the stack's own registered redirect slot: `rdr_busy` below
+// is wired to the ALU's `rdr_valid`, and a slot holding a walk's redirect
+// simply does not present while that stands, with `rc_hold` spanning every
+// cycle it is pending. The slots also present one warp at a time (lowest
+// index first), so the stack side is single-warp too. The merge is
 // therefore a priority select whose priority arm can never actually arbitrate:
 // the ALU is named first because it is the side with no deferral mechanism,
 // and the two valids being simultaneously high would be a defect in the grant,

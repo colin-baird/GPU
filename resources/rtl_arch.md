@@ -4252,7 +4252,7 @@ gives the timing model no mask or stack registers at all, so there is nothing at
 to lockstep against and the L3 reference is `FunctionalModel::active_mask_` / `armed_rpc_` /
 `div_stack_`.
 
-Four faces. The **arm** (`ar_*`, REGISTERED forward) comes off `warp_scheduler`'s ACT rank rather
+Six faces. The **arm** (`ar_*`, REGISTERED forward) comes off `warp_scheduler`'s ACT rank rather
 than the dispatch face, because the issue-consumed ops (`BARRIER`, `TMEMBASE`) clear the armed rpc
 too and never reach dispatch; a conditional branch is excluded from that clear and its own EX3
 resolve clears it instead. The **dispatch snoop** (`dp_valid_q` / `dp_bundle_q` / `wb_stall_q` /
@@ -4263,41 +4263,59 @@ ranks and the scheduler's bitmap; `was_frozen_q`, one rank behind it, is the onc
 this unit shares with `alu_unit`'s `side_fire` — `jn_fire` and `br_fire` both qualify on
 `!was_frozen_q`, so an answer's state change fires on the first cycle its op is presented and is
 suppressed on every frozen re-presentation. The answer LEVEL stands through those re-presentations
-and that is the whole of the contract: the fields a re-presentation carries are recomputed from
-post-update flops and mean nothing, so every consumer sits behind the same dedup rank. The **ALU resolve faces**
-(`dv_push_*` in, `jn_*` out) are COMBINATIONAL on that cycle and mutually exclusive by construction.
-`mask_q` goes out REGISTERED forward to the scheduler.
+and that is the whole of the contract: the fields a re-presentation carries are the held pre-update
+verdict and mean nothing, so every consumer sits behind the same dedup rank. The **ALU resolve faces**
+(`dv_push_*` in, `jn_*` out) are COMBINATIONAL on that cycle and mutually exclusive by construction —
+and the answer is read off flops: **the resolve is asked one rank early.** The shadow pipe knows the
+`JOIN`'s warp and address at `s1`, so every question about the resolving warp's own state
+(`top.rpc == A`, top live, run, `below_take`, the switch target) is answered there from per-warp
+compares off flops and registered as a verdict beside `s2` (`s2_match_q` … `s2_nextpc_q`; "is the top live" is a per-warp
+registered `toplive_q` flag written at `top_q`'s three write sites, and the switch target is selected
+per warp before the s1 select); the
+resolve step is `jn_fire && warp-match && <verdict bit>` and `jn_*` is flops plus one level. Exact
+because the resolving warp's stack is quiescent across the `s1 → s2` edge — its only mutators (its
+own push, resolve, walk) all set or hold its branch shadow. `mask_q` goes out REGISTERED forward to
+the scheduler; the walk's **deep-drain redirect** (`rdr_*`) goes out REGISTERED forward from a
+per-warp slot (below).
 
-Storage is **eight per-warp `prim_ram_mlab` arrays** (`DEPTH` × 134 b) under a **two-deep flop
+Storage is **eight per-warp `prim_ram_mlab` arrays** (`DEPTH` × 135 b) under a **two-deep flop
 cache** of each warp's top two entries — 56 MLABs / 0 M10K / 0 DSP at the defaults. Both choices
 are forced by §2.6's drain loop rather than preferred: two-deep, because a `JOIN` can pop spent
 entries and then switch into a live one, and at a spent run of 1 (every iteration of §2.6's worked
 example 3) the entry it switches into is the second cached one; per-warp, because a shared block
 would need a port arbiter, staleness bits, a posted-write buffer and a deferred-resolve record to
 serialize warps that never interact, while eight arrays make them independent by construction. The
-MLAB's asynchronous read makes the cache refill land in the popping cycle itself.
+MLAB's asynchronous read makes the cache refill land in the popping cycle itself, and its read
+address is a function of the stack pointer alone (`sp-3`, parked at `DEPTH-1` below `sp == 3` where
+no write can reach and the refill is never consumed — the artifact-4 no-collision rule by
+arithmetic, with no compare against the write address), so the read starts at the edge.
 
 `alu_unit` arms its drain countdown from `jn_drain_n` in one shot, so the spent-run length is
-maintained incrementally from a 5-bit `run_below` field written once per entry at push time — exact,
+maintained incrementally from a `run_below` field written once per entry at push time — exact,
 because an entry can only become spent while it is the top, so nothing below a live entry changes
-state underneath it. `rc_hold` vetoes the scheduler's shadow clear while a warp's drain has not
+state underneath it. The same argument carries a one-bit `below_take` per entry ("the entry beneath
+me is live and tagged with my rpc"), which answers the drain loop's last question — does the run's
+final pop land on a live entry to switch into — with one flop at both the resolve and the walk's
+final pop, so the walk carries no copy of the `JOIN`'s address at all. `rc_hold` vetoes the scheduler's shadow clear while a warp's drain has not
 finished and `rc_clear` pulses on the cycle it does, together closing the hole
 `alu_unit`'s drain-busy fallback would otherwise open (that fallback is harmless in the timing
 model, which has no stack to pop). Both halves are needed: a veto alone would swallow the
 fallback's only clear and hang the warp.
 
-The unit's D1 redirect goes out through a **redirect-channel grant** (§2.6): §4.2 carries one
+The unit's D1 redirect goes out through a **per-warp registered slot** (§2.6): §4.2 carries one
 redirect per cycle end to end, and a walk's switch-ending final pop can collide with the ALU's own
 redirect (another warp resolving that cycle — the `rdr_busy` input, wired to `alu_unit`'s
 `rdr_valid` at composition) or with another walk's final pop (walks are per-warp and concurrent).
-The ALU claims first, then the lowest-indexed wanting walk (one `prio_lowest_oh`); a loser holds
-and retries with `rc_hold` spanning the deferral, so the unit's `rdr_valid` is at-most-one warp and
-never concurrent with the ALU's — the two faces compose as a plain OR. Merge-ending final pops
-assert no redirect and never wait; deferral is bounded (each walk claims once, and a claiming
-warp then leaves resolve for its whole refill window).
+The final pop completes unconditionally and loads its warp's slot; the slots present behind the
+ALU, lowest index first (one `prio_lowest_oh` over the slot valids), a slot that is not granted
+holds with `rc_hold` spanning its life, and `rc_clear` pulses on the cycle it goes out — so the
+unit's `rdr_valid` is a flop bank behind one gate, at-most-one warp and never concurrent with the
+ALU's (the two faces compose as a plain OR), and `rdr_busy` reaches nothing but that gate: the walk
+reads no ALU transient. Merge-ending final pops load no slot and never wait; deferral is bounded
+(each walk claims once, and a claiming warp then leaves resolve for its whole refill window).
 
 DIVERGENCE LEDGER: **D1** — a spent run of ≥ 2 that terminates in a switch costs `run` cycles here
-(plus any redirect-channel grant deferrals) and one in the timing model, which reports
+(plus the redirect slot's cycle and any cycles it waits for the channel) and one in the timing model, which reports
 merge-then-switch as `JOIN_SWITCH` with
 `join_entries_drained` at zero; run == 1 matches exactly. **D2** — the mask update is registered
 (the `dv_push` precedent). **D3** — the `rc_hold` / `rc_clear` pair has no sim counterpart.
@@ -4712,7 +4730,7 @@ effect has to fire on the first cycle of a hold in both.
 
 | Contract point | Value |
 |---|---|
-| THE GLUE: §4.2's single redirect channel | Two producers meet here for the first time -- `issue_cluster`'s `rdr_*` (`alu_unit`'s EX3 transient: a mispredict, a jump, or a `JOIN_SWITCH`) and `reconv_stack`'s `rdr_*` (the ledger-D1 deep-drain redirect a walk asserts on the final pop of a ≥ 2-entry merge ending at a live parked group). They merge as a **plain OR** because they are disjoint by construction, and the construction is the stack's own channel grant: `rdr_busy` is wired to the ALU's `rdr_valid`, so a walk wanting the channel while that stands defers (`wk_defer`) with `rc_hold` spanning the deferral, and the grant picks at most one walking warp. The merge is written as a priority select whose priority arm can never actually arbitrate -- the ALU is named first because it is the side with no deferral mechanism. Both claimants' valids (`rdr_alu_valid` / `rdr_walk_valid`) leave the node so the invariant is assertable |
+| THE GLUE: §4.2's single redirect channel | Two producers meet here for the first time -- `issue_cluster`'s `rdr_*` (`alu_unit`'s EX3 transient: a mispredict, a jump, or a `JOIN_SWITCH`) and `reconv_stack`'s `rdr_*` (the ledger-D1 deep-drain redirect a walk owes from the final pop of a ≥ 2-entry merge ending at a live parked group, presented from the stack's registered slot the cycle after that pop). They merge as a **plain OR** because they are disjoint by construction, and the construction is the stack's own registered redirect slot: `rdr_busy` is wired to the ALU's `rdr_valid`, so a slot holding a walk's redirect does not present while that stands (`rc_hold` spanning every pending cycle), and the slots present one warp at a time. The merge is written as a priority select whose priority arm can never actually arbitrate -- the ALU is named first because it is the side with no deferral mechanism. Both claimants' valids (`rdr_alu_valid` / `rdr_walk_valid`) leave the node so the invariant is assertable |
 | The shadow clear FOLLOWS the registered redirect | `frontend_cluster` registers the redirect once at its boundary, so the buffer flush and `rdz_clear` land one cycle after the resolve. Every OTHER clear of the branch shadow that can accompany a redirecting resolve -- the stack's `rc_clear` on the completing pop of a walk that ends in a switch, and the ALU's own drain-pop clear when its counter finishes on the same cycle -- must therefore be deferred onto that registered clear, or the scheduler would see the shadow fall a cycle before the buffer is flushed and issue one wrong-path instruction from the stale head. The glue is two lines: `rdr_now_oh` is the resolving warp's one-hot, `rc_hold_eff = rc_hold \| rdr_now_oh` vetoes the ALU-side clears for the redirect's own cycle and `rc_clear_eff = rc_clear & ~rdr_now_oh` masks the stack's, and `rdz_clear` -- which stands the next cycle, when the veto is gone -- is the clear that lands. A NON-redirecting resolve is untouched: its clear lands in its own cycle exactly as before |
 | Launch fan-out (§6.2 step 4) | One `lch_valid`/`lch_pc`/`lch_warps` pulse, THREE consumers: `fetch_unit`'s PC file and residency, `warp_scheduler`'s residency plane, and `reconv_stack`'s per-warp mask/arm/stack reset. A PARTIAL launch is what makes the fan-out load-bearing -- an unlaunched warp must be absent from both the fetch scan and §4.9's barrier-release target, and one pulse to three consumers is what makes those answers agree. Note the two residency copies apply the pulse differently (set vs. replace); see `fetch_unit`'s header |
 | Internal edges | head face (`hd0/hd1_valid_q` + entries + `hd0/hd1_pend_q` + `ib_full_q`) → issue, `hd_pop` back; the §8 pending source (`pending_q`, `cmt_*`, `set_prev_*_q`) → the front end, which is where the §4.3 RAW/WAW read CLOSES: the buffers maintain the pending bits that ride with each entry, and this node is the only place the loop's two directions meet. Every wire of it is a flop output, so there is no cycle in the logic; `rdz_clear` → issue's shadow tracker; `reconv_stack`'s `mask_q` → the scheduler; issue's `ar_*` arm face → the stack; issue's `dv_push*` → the stack; the stack's `jn_*` answer → `alu_unit`; `rc_hold`/`rc_clear` → the scheduler's shadow clear, through the `rc_hold_eff` / `rc_clear_eff` deferral above; the dispatch face + `wb_stall_q[5]` + `was_frozen_q` → the stack's shadow pipe; `wb_stall_q[6]`/`[7]` → the multiply and SFU ranks; the two units' `fx_*` faces → `issue_cluster`'s `mul_*`/`sfu_*` passthroughs; `deact_*` → BOTH residency copies; the dispatch face → `multiply_unit` and `sfu_unit` (§4.5 self-select), their `fx_*` → the arbiter's `FIXED_MUL` / `FIXED_SFU` slices |

@@ -2,7 +2,27 @@
 
 > **What this document is.** The current-state synthesis of the project: shipped capabilities, flagship measured numbers, bottleneck rankings, standing caveats, and the register of verdicts (measured negatives, superseded findings, retired mechanisms). It is **rewritten in place** whenever a plan closes out or a flagship number moves — it describes *now*, never a history. Design history and the full argument behind every verdict live in the plan docs under `/project-plans/` (`archived/` once closed) and in git; architecture truth lives in [`gpu_architectural_spec.md`](gpu_architectural_spec.md).
 >
-> **As of:** 2026-08-27, **THE RTL FRONT END IS TIMING-CLOSED AT THE 150 MHz LEAF GATE** — P46
+> **As of:** 2026-08-27 (later the same day), **THE RECONVERGENCE STACK IS TIMING-CLOSED AT THE 150 MHz LEAF
+> GATE, AND THE REGISTERED-REDIRECT TRANSITION IS COMPLETE ON THE PRODUCER SIDE** — P47 closes at
+> **+0.020 ns (100 °C) / +0.054 (m40c) with zero negative pairs at either corner**, 56 MLAB / 0 / 0 exact,
+> 3,695 ALM / 4,845 regs, from −6.286 / −6.016 in three rounds (plan
+> `project-plans/tidily-precomputing-turnstone.md`). The shape: the resolve asked one rank early
+> (per-warp compares off flops at s1, a registered verdict beside s2 — exact because the resolving
+> warp's stack is quiescent under its own branch shadow), the MLAB read address a function of the
+> stack pointer alone (the artifact-4 deflection compare gone), a `below_take` bit per entry and a
+> per-warp `toplive_q` flag in place of the second compare and the zero-tests, and **the walk's
+> redirect out of a per-warp registered slot behind the ALU's claim** — so the ALU's transient
+> reaches one gate and every redirect producer now sits behind the front end's boundary register
+> (spec §4.2 states the registered contract; the timing model's same-cycle apply is the front end's
+> priced D1, owed at the one-time realignment; the slot's cycle folds into the stack's D1). Round 2
+> retired the bring-up family outright; round 3 closed the residual, with its attribution sibling
+> measuring the resolve-decode family's ~0.4 ns placement spread at the edge (the s0-compare lever
+> dropped as a wash). Gates: smoke TB 14/14 both X modes (three walk-redirect checks retimed by the
+> slot's cycle), composed `sm_outer_cluster` 14/14, both e2e gates, the full `rtl_` subset. Owed: the
+> whole-SM re-fit now on both the front end's and the stack's new shapes, the realignment, the
+> stack's ladder rebuild.
+>
+> **Previously (2026-08-27):** **THE RTL FRONT END IS TIMING-CLOSED AT THE 150 MHz LEAF GATE** — P46
 > (`fetch_unit` + `instr_mem` + `decode_cluster`) fits at +0.067 ns (100 °C) / +0.130 ns (m40c) with no
 > negative pair at either corner, standard effort, `--parallel=1`, 7 M10K / 0 / 0 exact, 3,808 ALM
 > / 6,696 regs, from −3.668 / −3.482 on the same tree the same day. The shape: one pre-authorized
@@ -1193,16 +1213,12 @@ units already carried: `alu_unit`'s `jn_*` answer and `dv_push_*` write, and `wa
 a timing-model stage** — §2.6 gives the timing model no mask or stack registers at all — which
 makes its L3 lockstep bind to `FunctionalModel`'s divergence state and compare architectural state
 at resolve rather than per clock edge. Storage is eight per-warp `prim_ram_mlab` arrays under a
-two-deep flop cache of each warp's top two entries (**56 MLAB / 0 M10K / 0 DSP — FIT-CONFIRMED EXACT at the P47 round-1 harvest, 2026-08-19**: eight
-independent 7-block files, the consolidation risk refuted; DUT 4,084.6 ALM / 4,206 regs — the
-derivable 3,186 state plus 1,020 fitter duplicates on the resolve/push broadcasts — with timing
-RED at −6.286, the violating family being the resolve → per-warp step decode → asynchronous MLAB
-read → `nxt_q` refill cone rather than the JOIN answer path pre-registered to lead; the pre-named
-per-warp predicate precompute remains the campaign's first, unspent move); both shapes are forced by §2.6's drain loop rather than chosen, since a
+two-deep flop cache of each warp's top two entries (**56 MLAB / 0 M10K / 0 DSP — FIT-CONFIRMED EXACT at every P47 harvest**: eight
+independent 7-block files, the consolidation risk refuted; **TIMING CLOSED 2026-08-27 at +0.020 / +0.054 with zero negative pairs, 3,695 ALM / 4,845 regs whole-probe, from round 1's −6.286** — the bring-up family (resolve → step decode → the redirect grant → the artifact-4 deflection → the asynchronous MLAB read → `nxt_q`) retired by asking the resolve one rank early off per-warp flops, reading the MLAB at an address that depends on the stack pointer alone, carrying a `below_take` bit and a `toplive_q` flag in place of the compares, and moving the walk's redirect into a per-warp registered slot; `project-plans/tidily-precomputing-turnstone.md`); both shapes are forced by §2.6's drain loop rather than chosen, since a
 `JOIN` can pop spent entries and then switch into a live one (every iteration of §2.6's ragged-loop
 example), and a shared array would serialize one warp's drain walk against another warp's resolve.
-`alu_unit`'s one-shot `jn_drain_n` is served by a 5-bit per-entry `run_below` field written once at
-push time. Supporting changes: `issue_pkg::ib_entry_t` gains `is_setrpc` (entry width 109 → 110,
+`alu_unit`'s one-shot `jn_drain_n` is served by a per-entry `run_below` field written once at
+push time, and the drain loop's last question — does the run's final pop land on a live entry to switch into — by a `below_take` bit written beside it. Supporting changes: `issue_pkg::ib_entry_t` gains `is_setrpc` (entry width 109 → 110,
 because §4.5 dispatches `SETRPC` as an arithmetic ADD with no `rd` and nothing downstream of decode
 could otherwise tell it from `FENCE` or `CPSHAPE`), and `warp_scheduler` exports the `ar_*` arm face
 off its ACT rank and accepts the `rc_hold` / `rc_clear` pair (a veto on the shadow clear while a warp owes drain cycles, plus the matching late clear when its drain finishes). **Its exploration window is OPEN from
@@ -1737,6 +1753,7 @@ tests find bugs, and what fraction of bugs do they find that nothing else did?
 
 | Date | Unit | Event | Detail | Bugs found (gate that caught each) |
 |---|---|---|---|---|
+| 2026-08-27 | reconv_stack (`tb/reconv_stack/`) + sm_outer_cluster (`tb/sm_outer_cluster/`) | **Timing-campaign TB pass (window OPEN, no new scenario collateral): three walk-redirect checks retimed by the registered slot's one cycle (ledger D1).** Rounds 2–4 of the campaign — the early resolve verdict, the state-only MLAB read address, `below_take`, `toplive_q`, the per-warp one-hot verdict — all ran cycle-identically against every other check in both X modes; only the slot moved a cycle, and only on the D1 path (the two-walk collision, the redirect-then-freeze case, the freeze-deferred final pop; 476 → 555 assertions). The composed node's 14 cases, the two e2e gates and the full `rtl_` subset passed unchanged. | **none** — a measured refutation instead: the E+F attribution fit's pre-registered reading ("the s0 select binds") was wrong per its own census (placement spread on the resolve-decode family), recorded in `expected.json` and the plan |
 | 2026-08-27 | fetch_unit (`tb/fetch_unit/`, `tb/fetch_unit_l1/`, `formal/fetch_unit_sva.sv`) | **Front-end campaign TB RETIME (window OPEN, no new scenario collateral): the fetch half rebuilt to the v3 shape** — registered exact eligibility, the pointer-priority plane, all-flop address candidates, sequential prefetch with squash, the transients as registered one-hots. | Every driver moved to the registered one-hot transients (`drive_redirect` / `drive_deact`, no merged kill vector to form); every changed CHECK is attributed to its ledger entry in the round report (D1 the one-cycle-late apply, D3 the squash's dead slots, D5 `im_ren`). The SVA file was re-pinned rather than re-derived: `p_kill_is_the_merge` and `p_prio_plane_is_the_scan_order` are gone, `p_pick_partials_match_the_plane` compares the whole pick expression against a model that re-derives the scan relation from the pointer, and `p_transient_dooms_its_word` / `p_stale_pick_word_is_not_live` state the two-cycle doom window from both ends. **One thing was ADDED and it is deliberately a mechanical identity, not scenario collateral:** an exhaustive 2,048-case check that the registered-partial pick equals the pointer-mask double encode over every (`rr`, `elig`) pair — a property of the reshape, cheap to keep, and it would catch a partial that is wrong for any input rather than for the ones a scenario happens to drive. | **none.** |
 | 2026-08-27 | decode_unit / instr_buffer (`tb/decode_unit/`, `tb/decode_equiv/`, `tb/instr_buffer/`) | **Front-end campaign TB RETIME (window OPEN): the decode rank, the one-hot push face, the kept `legal` partials and the §8 pre-read moved a rank earlier** — the push face is now one cycle behind the word it decodes. | Expectations shifted by the rank and attributed to ledger entry D2; the exhaustive RTL-vs-sim decode-map equivalence gate is UNCHANGED (2,149,604 words at the default scale, zero divergences) because the map's function did not move, only its schedule. Two deliberate additions: a per-cycle in-flight mirror in `tb_decode_unit` (below), and ONE directed arm carrying the §8 pending bits through the rank — a deviation from the window's no-new-collateral rule, justified in the entry because the pre-read moved a rank and nothing else observed it. | **none in the DUT — but a TB GAP, found by mutation and closed:** three mutations of the new in-flight one-hot exports (`dq_oh_q` / `pend_oh_q` stale-when-empty, ×2, and a redirect drop lost) survived the ENTIRE existing suite. The exports are read only by the fetch stage's eligibility precompute, so nothing at this top looked at them. Closed by a per-cycle in-flight mirror in `tb_decode_unit` that reconstructs which warp each staging slot holds and compares it against the exports on every cycle; all three mutations now die. Gate that caught the gap: **the mutation arm of this authoring pass** (no DUT bug — the RTL was right; the suite could not have seen it if it had not been). |
 | 2026-08-27 | frontend_cluster (`tb/frontend_cluster/`) | **Front-end campaign TB RETIME (window OPEN, composed node): the boundary register, `fd_live`, and the squash's dead words.** | Expectations re-pinned onto the one-cycle-late transients (D1) and the prefetch squash (D3). One IMAGE WORD was changed so the dead-word verdict is observable at this top: with the old image a stub of `doomed_spec` passed, because no arm ever fetched a word that a taken arrival would squash. | **none** (the changed word is a coverage repair, not a bug). |

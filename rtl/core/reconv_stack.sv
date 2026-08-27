@@ -11,7 +11,7 @@
 // model, and its L3 lockstep binds there rather than to a stage object. The
 // drain loop below is that source transcribed, not an interpretation of it.
 //
-// Five faces, each with its timing_discipline.md classification:
+// Six faces, each with its timing_discipline.md classification:
 //
 //   ISSUE-STAGE ARM FACE IN (REGISTERED forward, §2.6/§4.3). `ar_*` is the
 //   scheduler's ACT rank: one pulse per issued instruction, in per-warp program
@@ -41,11 +41,17 @@
 //   land in the same cycle the ALU resolves, and they are MUTUALLY EXCLUSIVE by
 //   construction — the ALU resolves one op per cycle and a branch is not a
 //   JOIN — which is what lets every per-warp step below be a single choice
-//   rather than an arbitration.
+//   rather than an arbitration. The answer is read off flops: see THE RESOLVE
+//   IS ASKED ONE RANK EARLY below.
 //
 //   MASK OUT (REGISTERED forward, §4.3). `mask_q` is read by the scheduler for
 //   the issued bundle's `active_mask` and §8's fully-inactive-global-load
 //   suppression.
+//
+//   DEEP-DRAIN REDIRECT OUT (REGISTERED forward, §4.2; ledger D1). The walk's
+//   switch-ending final pop lands its redirect in a per-warp SLOT and the slot
+//   presents on the first cycle the ALU is not redirecting — see THE
+//   REDIRECT SLOT below.
 //
 // ---------------------------------------------------------------------
 // THE DRAIN LOOP, AND THE ONE READING THAT SHAPES THE WHOLE UNIT
@@ -74,7 +80,7 @@
 // ---------------------------------------------------------------------
 // WHY THE STACK IS A PER-WARP MLAB
 //
-// 8 warps x 32 entries x 134 bits is 34 Kbit. As flops that is 34 K registers
+// 8 warps x 32 entries x 135 bits is 35 Kbit. As flops that is 35 K registers
 // against a design already at ~48 K ALM on a device where ALM binds, so it has
 // to be memory. The choice of WHICH memory is the load-bearing one:
 //
@@ -99,20 +105,24 @@
 // around a one-cycle refill just to sustain one pop per cycle.
 //
 // Cost, by prim_ram_mlab's rule ceil(WIDTH/20) x ceil(DEPTH/32):
-// ceil(134/20) = 7 MLABs per warp, 56 total, 0 M10K, 0 DSP. Wide-and-shallow
+// ceil(135/20) = 7 MLABs per warp, 56 total, 0 M10K, 0 DSP. Wide-and-shallow
 // storage defaulting to MLAB is the tree's standing rule.
 //
 // ARTIFACT-4 COMPLIANCE (the wrapper's one consumer obligation): raddr is never
-// equal to waddr while wen is high. The reads this unit issues are refills at
+// equal to waddr while wen is high. The read this unit issues is the refill at
 // `sp-3`; the writes are a push at `sp`, and a spent-mark at `sp-1` (switch
-// into the top) or `sp-2` (switch into `nxt` after a pop). No step both reads
-// and writes, and where a step does both the two addresses differ by at least
-// one — except below sp == 3, where the parked refill address would land on a
-// live write target and is deflected by one instead (see `mem_raddr`). The
-// deflected read is never consumed.
+// into the top) or `sp-2` (switch into `nxt` after a pop). At sp >= 3 the
+// three write addresses and the read address are pairwise distinct by
+// arithmetic, so no compare is needed there. Below sp == 3 there is no
+// successor to refill: the read is PARKED at the top address `DEPTH-1`, which
+// no write below sp == 3 can reach (they land at sp, sp-1, sp-2 <= 2, and
+// DEPTH >= 4 is elaboration-checked). The parked read is never consumed — a
+// pop below sp == 3 leaves `nxt_q` invalid (it is read only at sp >= 2). So
+// the read address is a function of `sp_q` ALONE: it never waits on the step
+// decode, which is what keeps the asynchronous read off the resolve cone.
 //
 // ---------------------------------------------------------------------
-// `run_below` — HOW THE DRAIN COUNT IS KNOWN WITHOUT A WALK
+// `run_below` AND `below_take` — HOW THE DRAIN IS KNOWN WITHOUT A WALK
 //
 // `alu_unit` arms its drain countdown from `jn_drain_n` at EX3, one shot, no
 // handshake (alu_unit.sv `arm`/`drain_q`). The count is the length of the
@@ -141,14 +151,55 @@
 // nothing: the drain does nothing unless `top.rpc == A`, so where the count is
 // read the two are the same value.
 //
+// The same stability argument carries ONE MORE BIT per entry, `below_take`:
+//
+//     below_take(E) = (sp != 0 && top_q is LIVE && top_q.rpc == E.rpc)
+//
+// written at E's push — "the entry beneath me is a live parked group tagged
+// with my own rpc". It is exact whenever E is on the stack: the entry beneath
+// E can only be spent once it is the top, i.e. after E is popped, and rpcs
+// never change. It answers the drain loop's last question — does a pop that
+// removes the final spent entry of a run land on a live entry to SWITCH into —
+// with a single flop instead of a second 32-bit rpc compare and a 32-bit
+// zero-test on `nxt_q`, both at the resolve and on every walk's final pop.
+// Where it is read, `top.rpc == A` already holds, so "tagged with my rpc" and
+// "tagged with A" are the same test.
+//
 // ---------------------------------------------------------------------
-// THE REDIRECT-CHANNEL GRANT — WHY A FINAL POP CAN WAIT
+// THE RESOLVE IS ASKED ONE RANK EARLY
+//
+// The ALU shadow pipe (s0/s1/s2) knows a JOIN's warp and address two cycles
+// before its resolve. Everything the resolve cycle asks of the resolving
+// warp's OWN state — `top.rpc == A`, is the top live, the run, `below_take`,
+// the switch target — is therefore asked at rank s1 and registered into a
+// small verdict beside s2 (`s2_match_q`, `s2_sw0_q`, `s2_rpop_q`,
+// `s2_deep_q`, `s2_rps_q`, `s2_run_q`, `s2_drain_q`, `s2_nextpc_q`), so the
+// resolve cycle's per-warp step is `jn_fire && (s2_warp_q == w) && <verdict
+// bit>`: two LUT levels off flops, and the JOIN answer the ALU reads at EX3
+// is flops plus one level.
+//
+// This is exact, not approximate, because the resolving warp's stack is
+// QUIESCENT across the s1 -> s2 edge: the only mutators of warp w's stack are
+// w's own divergent branch (a push at ITS EX3), w's own JOIN (a resolve) and
+// w's own walk — and every one of them sets or holds w's branch shadow
+// (§4.3: `BRANCH`/`JAL`/`JALR`/`JOIN` are shadow-setting; the walk holds the
+// shadow through `rc_hold`), so no younger instruction of w can be at s1
+// while any of them is still in flight or walking. A launch of w while w has
+// a JOIN in the ALU pipe is likewise impossible (a launched warp is inactive).
+// The verdict advances under the s1 -> s2 advance rule and holds across a
+// frozen re-presentation, where — exactly like the pre-existing contract —
+// its fields describe nothing (the state update fired on the first
+// presentation, the ALU reads no field behind `was_frozen_q`).
+//
+// ---------------------------------------------------------------------
+// THE REDIRECT SLOT — WHY A FINAL POP NEVER WAITS FOR THE CHANNEL
 //
 // §4.2 carries ONE redirect per cycle end to end: one warp's PC write, one
-// buffer flush, one pending-entry drop. The walk gives this unit a redirect
-// producer of its own (ledger D1's final-pop switch), and two collisions
-// follow that the resolve faces' one-op-per-cycle exclusivity does NOT cover,
-// because a walk is decoupled from the ALU pipe:
+// buffer flush, one pending-entry drop, registered once at the front end's
+// boundary. The walk gives this unit a redirect producer of its own (ledger
+// D1's final-pop switch), and two collisions follow that the resolve faces'
+// one-op-per-cycle exclusivity does NOT cover, because a walk is decoupled
+// from the ALU pipe:
 //
 //   - THE ALU'S OWN REDIRECT. While warp A walks, every other warp keeps
 //     flowing through the ALU, and one of them can resolve a mispredict or a
@@ -159,24 +210,33 @@
 //     land on one cycle, and an unarbitrated output would silently drop one —
 //     a lost flush, not a lost cycle.
 //
-// The resolution is a GRANT on the shared channel, with a fixed priority: the
-// ALU first — its redirect is a resolve-cycle transient with no deferral
-// mechanism — then the lowest-indexed wanting walk. A switch-ending final pop
-// that loses the grant simply DOES NOT HAPPEN that cycle: the walk holds
-// (`wk_defer`), retries next cycle off unchanged state, and `rc_hold` spans
-// the deferral so the warp's shadow cannot clear while its redirect is still
-// owed. Merge-ending final pops assert no redirect and never wait.
+// The resolution is a PER-WARP REGISTERED SLOT. The final pop completes
+// unconditionally — the state moves, the walk ends — and the redirect it owes
+// is captured in the warp's slot (`rs_valid_q`/`rs_pc_q`). The slots present
+// on the shared channel with a fixed priority: the ALU first — its redirect
+// is a resolve-cycle transient with no deferral mechanism, and `rdr_busy`
+// says it is claiming — then the lowest-indexed pending slot. A slot that is
+// not granted simply holds; `rc_hold` spans every cycle it is pending, so the
+// warp's shadow cannot clear while its redirect is still owed, and
+// `rc_clear` pulses on the cycle the slot goes out.
 //
-// Deferral is BOUNDED, not merely fair: each walking warp claims the channel
-// at most once (its walk then ends), and a warp whose redirect claims a cycle
-// is then absent from EX3 for its whole refill-and-resolve window — several
-// cycles — so the ALU's claim rate is bounded below one per cycle and a free
-// cycle arrives within a warp-count-bounded window.
+// Two things follow. FIRST, nothing in the walk depends on the ALU's
+// same-cycle transient any more: the pop, the MLAB write, the refill and the
+// mask update are decided from this unit's own flops, and `rdr_busy` reaches
+// only the slot's present/clear (one gate). SECOND, the walk's redirect lands
+// one cycle after its pop — registered, as the front end's boundary register
+// already makes every redirect — which is one more cycle on a path ledger D1
+// already prices per pop. Deferral is BOUNDED, not merely fair: each walking
+// warp claims the channel at most once (its walk then ends), and a warp whose
+// redirect claims a cycle is then absent from EX3 for its whole
+// refill-and-resolve window — several cycles — so the ALU's claim rate is
+// bounded below one per cycle and a free cycle arrives within a
+// warp-count-bounded window. Merge-ending final pops load no slot and never
+// wait.
 //
-// The deferred cycles fold into ledger D1 (they exist only on D1's already-
-// divergent path), and the composition contract falls out of the mask: this
-// unit's `rdr_valid` and `alu_unit`'s are never high together, so the two
-// faces merge downstream as a plain OR.
+// The composition contract falls out of the mask: this unit's `rdr_valid` and
+// `alu_unit`'s are never high together, so the two faces merge downstream as
+// a plain OR.
 //
 // ---------------------------------------------------------------------
 // THE ARM IS ISSUE-ORDERED AND THE BRANCH IS EXCLUDED FROM THE CLEAR
@@ -216,15 +276,15 @@
 // policy; realigned once at this unit's convergence)
 //
 //   D1  A SPENT RUN OF >= 2 THAT TERMINATES IN A SWITCH costs `run` cycles
-//       here — plus any redirect-channel grant deferrals (header) — and ONE
-//       cycle in the timing model. The functional model reports
-//       merge-then-switch as JOIN_SWITCH with `join_entries_drained` left at 0
-//       (functional_model.cpp:969-970), so the sim charges one cycle whatever
-//       the run length. This unit cannot: everything below `nxt_q` is in the
-//       MLAB and pops one per cycle. The ALU is told JN_MERGE with
-//       `jn_drain_n = run`, holds the shadow run-1 cycles, and this unit
-//       asserts the redirect itself on the final pop when the walk ends at a
-//       live entry.
+//       here — plus the redirect slot's own cycle and any cycles it waits for
+//       the channel (header) — and ONE cycle in the timing model. The
+//       functional model reports merge-then-switch as JOIN_SWITCH with
+//       `join_entries_drained` left at 0 (functional_model.cpp:969-970), so
+//       the sim charges one cycle whatever the run length. This unit cannot:
+//       everything below `nxt_q` is in the MLAB and pops one per cycle. The
+//       ALU is told JN_MERGE with `jn_drain_n = run`, holds the shadow run-1
+//       cycles, and this unit asserts the redirect itself, from the slot,
+//       after the final pop when the walk ends at a live entry.
 //
 //       run == 1 — the ordinary ragged-loop iteration — is NOT affected: it
 //       resolves in one cycle off `nxt_q` and matches the sim exactly. Reaching
@@ -258,9 +318,10 @@
 module reconv_stack #(
     parameter int unsigned NUM_WARPS = dispatch_pkg::NUM_WARPS,
 
-    // The §2.6 `divergence_stack_depth`. A power of two >= 2 (prim_ram_mlab's
-    // DEPTH rule); 32 is the SimConfig default, at which §2.6's 31-entry
-    // runtime bound makes overflow vacuously impossible.
+    // The §2.6 `divergence_stack_depth`. A power of two >= 4 (prim_ram_mlab's
+    // DEPTH rule, and the parked refill address of the header); 32 is the
+    // SimConfig default, at which §2.6's 31-entry runtime bound makes
+    // overflow vacuously impossible.
     parameter int unsigned DEPTH = 32
 ) (
     input  logic clk,
@@ -321,12 +382,14 @@ module reconv_stack #(
     input  logic [dispatch_pkg::LANES-1:0]         dv_push_restore_mask,
 
     // ---- JOIN answer out (COMBINATIONAL, the EX3 cycle, §2.6) -------------
-    // `alu_unit`'s `jn_*` face. `jn_valid` stands through a frozen
-    // re-presentation, and that is the WHOLE of the contract: the state update
-    // fired once, at the first presentation's edge (`jn_fire`), so the fields
-    // a re-presentation carries are recomputed from POST-UPDATE flops and mean
-    // nothing. The ALU never reads them — every consumer of this answer sits
-    // behind its `!was_frozen_q` dedup — and no future consumer may either.
+    // `alu_unit`'s `jn_*` face, read off the s2 verdict flops (header: THE
+    // RESOLVE IS ASKED ONE RANK EARLY). `jn_valid` stands through a frozen
+    // re-presentation, and that is the WHOLE of the contract: the state
+    // update fired once, at the first presentation's edge (`jn_fire`), and
+    // the fields a re-presentation carries are the held pre-update verdict
+    // and mean nothing. The ALU never reads them — every consumer of this
+    // answer sits behind its `!was_frozen_q` dedup — and no future consumer
+    // may either.
     output logic                                   jn_valid,
     output dispatch_pkg::alu_join_e                jn_outcome,
     output logic [31:0]                            jn_next_pc,
@@ -336,8 +399,8 @@ module reconv_stack #(
     // High exactly when `alu_unit` asserts its own `rdr_*` this cycle — wired
     // to that unit's `rdr_valid` at composition, TB-driven today. §4.2 has ONE
     // redirect per cycle end to end and the ALU's cannot be deferred, so it
-    // owns the channel: a walk's switch-ending final pop holds while this
-    // stands (THE REDIRECT-CHANNEL GRANT in the header).
+    // owns the channel: a pending slot holds while this stands (THE REDIRECT
+    // SLOT in the header). It reaches nothing but the slots' present/clear.
     input  logic                                   rdr_busy,
 
     // ---- per-warp active mask out (REGISTERED forward, §4.3) -------------
@@ -346,27 +409,32 @@ module reconv_stack #(
     // ---- shadow-clear control out (COMBINATIONAL backward, §4.3; D3) -----
     // A VETO and a matching LATE CLEAR, and both halves are load-bearing.
     //
-    // `rc_hold` says this warp owes drain cycles BEYOND this one, so its
-    // branch shadow must not clear yet. `rc_clear` pulses on the cycle its
-    // drain finishes. The scheduler applies them as
+    // `rc_hold` says this warp owes drain work BEYOND this cycle — pops, or a
+    // redirect still sitting in its slot — so its branch shadow must not
+    // clear yet. `rc_clear` pulses on the cycle its drain finishes: a
+    // merge-ending walk's last pop, or the cycle a switch-ending walk's
+    // redirect goes out. The scheduler applies them as
     // `((bs_clear | rdz_clear) & ~rc_hold) | rc_clear`.
     //
     // A veto alone would HANG the warp. `alu_unit` clears the shadow itself at
     // its drain counter's final pop — the cycle this unit's walk also ends on,
-    // where `rc_hold` is already low, so the ordinary path needs nothing. But
-    // on the drain-busy FALLBACK the ALU clears at the RESOLVE cycle instead
-    // and never comes back, so a veto there would swallow the only clear that
-    // warp was ever going to get. `rc_clear` is what replaces it.
+    // where `rc_hold` is already low for a merge-ending walk, so the ordinary
+    // path needs nothing. But on the drain-busy FALLBACK the ALU clears at the
+    // RESOLVE cycle instead and never comes back, so a veto there would
+    // swallow the only clear that warp was ever going to get. `rc_clear` is
+    // what replaces it.
     output logic [NUM_WARPS-1:0]                   rc_hold,
     output logic [NUM_WARPS-1:0]                   rc_clear,
 
-    // ---- deep-drain redirect out (COMBINATIONAL backward, §4.2; ledger D1) -
-    // Asserted on the final pop of a >= 2-entry walk that ends at a live
-    // entry. A run == 1 merge-then-switch redirects through the ALU's own
-    // `rdr_*` on the JN_SWITCH answer instead and never lights this up.
-    // NEVER high while `rdr_busy` stands, and never for two warps at once —
-    // the grant (header) forces both — so the composed machine merges this
-    // face with `alu_unit`'s as a plain OR.
+    // ---- deep-drain redirect out (REGISTERED forward, §4.2; ledger D1) ----
+    // Presented from a per-warp slot loaded by the final pop of a >= 2-entry
+    // walk that ends at a live entry, from the first cycle `rdr_busy` is low
+    // (the header's slot: `rdr_valid` is a flop bank qualified by one gate).
+    // A run == 1 merge-then-switch redirects through the ALU's own `rdr_*` on
+    // the JN_SWITCH answer instead and never lights this up. NEVER high while
+    // `rdr_busy` stands, and never for two warps at once — the slot priority
+    // forces both — so the composed machine merges this face with
+    // `alu_unit`'s as a plain OR.
     output logic                                   rdr_valid,
     output logic [dispatch_pkg::WARP_W-1:0]        rdr_warp,
     output logic [31:0]                            rdr_target,
@@ -394,21 +462,27 @@ module reconv_stack #(
     localparam logic [3:0] CAUSE_OVERFLOW = 4'h5;
     localparam logic [3:0] CAUSE_NO_RPC   = 4'h6;
 
-    // The parked-group entry (§2.6) plus the `run_below` field of the header.
+    // The parked-group entry (§2.6) plus the two push-time fields of the
+    // header, `run_below` and `below_take`.
     typedef struct packed {
         logic [31:0]        rpc;
         logic [31:0]        other_pc;
         logic [LANES-1:0]   other_mask;
         logic [LANES-1:0]   restore_mask;
         logic [RUN_W-1:0]   run_below;
+        logic               below_take;
     } entry_t;
 
-    localparam int ENTRY_W = 32 + 32 + LANES + LANES + RUN_W;   // 134
+    localparam int ENTRY_W = 32 + 32 + LANES + LANES + RUN_W + 1;   // 135
 
-    localparam logic [RUN_W-1:0] RUN_ONE = {{(RUN_W-1){1'b0}}, 1'b1};
-    localparam logic [SP_W-1:0]  SP_ONE  = {{(SP_W-1){1'b0}}, 1'b1};
-    localparam logic [SP_W-1:0]  SP_TWO  = {{(SP_W-2){1'b0}}, 2'b10};
-    localparam logic [SP_W-1:0]  SP_MAX  = SP_W'(DEPTH);
+    localparam logic [RUN_W-1:0] RUN_ONE  = {{(RUN_W-1){1'b0}}, 1'b1};
+    localparam logic [RUN_W-1:0] RUN_TWO  = {{(RUN_W-2){1'b0}}, 2'b10};
+    localparam logic [SP_W-1:0]  SP_ONE   = {{(SP_W-1){1'b0}}, 1'b1};
+    localparam logic [SP_W-1:0]  SP_TWO   = {{(SP_W-2){1'b0}}, 2'b10};
+    localparam logic [SP_W-1:0]  SP_THREE = {{(SP_W-2){1'b0}}, 2'b11};
+    localparam logic [SP_W-1:0]  SP_MAX   = SP_W'(DEPTH);
+    // The parked refill address (header, ARTIFACT-4 COMPLIANCE).
+    localparam logic [AD_W-1:0]  AD_PARK  = {AD_W{1'b1}};
 
     // =========================================================================
     // The ALU shadow pipe — which cycle is a JOIN's EX3
@@ -495,47 +569,35 @@ module reconv_stack #(
     // point of use (the `ib_entry_t` precedent on the head face).
     logic [NUM_WARPS-1:0][ENTRY_W-1:0] top_q;
     logic [NUM_WARPS-1:0][ENTRY_W-1:0] nxt_q;
+    // "The top is a LIVE parked group" (`top.other_mask != 0`), kept as a
+    // flag beside the cache and written at every write of `top_q` -- the
+    // three sites below -- so the verdict reads one flop instead of a 32-bit
+    // zero-test fanned to the eight slices' selects.
+    logic [NUM_WARPS-1:0]              toplive_q;
 
     // The walk (ledger D1): per warp, because each warp owns its own MLAB and
     // two walks never contend. `wk_left_q` counts the pops still owed AFTER the
-    // resolve cycle's own first pop.
+    // resolve cycle's own first pop. The walk needs no copy of the JOIN's
+    // address: every entry it pops is spent and tagged with it by the
+    // definition of the run, and its final pop's switch question is the top's
+    // own `below_take` bit.
     logic [NUM_WARPS-1:0]            wk_active_q;
     logic [NUM_WARPS-1:0][RUN_W-1:0] wk_left_q;
-    logic [NUM_WARPS-1:0][31:0]      wk_rpc_q;
+
+    // The redirect slots (header): a switch-ending final pop's owed redirect,
+    // per warp.
+    logic [NUM_WARPS-1:0]            rs_valid_q;
+    logic [NUM_WARPS-1:0][31:0]      rs_pc_q;
 
     // =========================================================================
-    // Per-warp step decode
+    // Per-warp precompute: what each warp answers about its own top
     // =========================================================================
-    // Every per-warp signal below is a function of that warp's own flops and
-    // the one resolve face, so the eight slices are independent by
-    // construction — the property the per-warp MLAB exists to preserve.
-    logic [NUM_WARPS-1:0] w_push;      // a divergent branch parks a group here
-    logic [NUM_WARPS-1:0] w_jres;      // a JOIN resolves for this warp
-    logic [NUM_WARPS-1:0] w_walk;      // a drain walk advances this warp
-
-    logic [NUM_WARPS-1:0] w_match;     // top.rpc == the address being drained
+    // Every per-warp signal below is a function of that warp's own flops (and,
+    // for `w_p_eq`, the s1 rank's address), so the eight slices are independent
+    // by construction — the property the per-warp MLAB exists to preserve.
+    logic [NUM_WARPS-1:0] w_p_eq;      // top.rpc == the s1 rank's JOIN address
     logic [NUM_WARPS-1:0] w_toplive;   // top is a LIVE parked group
-    logic [NUM_WARPS-1:0] w_nxttake;   // nxt is live AND tagged with the same A
-    logic [NUM_WARPS-1:0] w_deep;      // the run is >= 2: a walk is needed
-    logic [NUM_WARPS-1:0] w_switch0;   // switch into the TOP (no pop)
-    logic [NUM_WARPS-1:0] w_pop;       // this step pops the top
-    logic [NUM_WARPS-1:0] w_popswitch; // ... and switches into the exposed nxt
-    logic [NUM_WARPS-1:0] w_last;      // the walk's final pop
-    logic [NUM_WARPS-1:0] w_ovf;       // push past DEPTH        (cause 0x5)
-    logic [NUM_WARPS-1:0] w_norpc;     // push with no armed rpc (cause 0x6)
-    logic [NUM_WARPS-1:0] w_pushok;    // a push that is not a panic
-
-    // The redirect-channel grant (header): a switch-ending final pop WANTS the
-    // channel, HOLDS it when granted, and DEFERS — no pop, no state change —
-    // when the ALU or a lower-indexed walk claims the cycle.
-    logic [NUM_WARPS-1:0] wk_rdr_want;
-    logic [NUM_WARPS-1:0] wk_rdr_gnt;
-    logic [NUM_WARPS-1:0] wk_defer;
-
-    // The address this warp is draining against: the resolving JOIN's own PC,
-    // or the walk's latched copy of it.
-    logic [NUM_WARPS-1:0][31:0]      w_addr;
-    logic [NUM_WARPS-1:0][RUN_W-1:0] w_run;
+    logic [NUM_WARPS-1:0] w_top_bt;    // top.below_take
     logic [NUM_WARPS-1:0][ENTRY_W-1:0] w_pushent;
     logic [NUM_WARPS-1:0][ENTRY_W-1:0] w_nxtref;    // MLAB refill data
     // The top with its parked group SPENT (`other_mask` cleared) — the one
@@ -548,37 +610,14 @@ module reconv_stack #(
     logic [NUM_WARPS-1:0][RUN_W-1:0]   w_top_runbelow;
     logic [NUM_WARPS-1:0][LANES-1:0]   w_nxt_other;
     logic [NUM_WARPS-1:0][31:0]        w_nxt_otherpc;
+    logic [NUM_WARPS-1:0][31:0]        w_nextpc;      // the switch target, per warp
 
     // genvar declared outside the loop header, inside an explicit generate
     // region (rtl_coding_standard.md § The subset is pinned empirically).
     genvar gw;
 
     generate
-    for (gw = 0; gw < NUM_WARPS; gw++) begin : g_warp_step
-        localparam logic [WARP_W-1:0] WID = WARP_W'(gw);
-
-        assign w_push[gw] = dv_push && (dv_push_warp == WID);
-        assign w_jres[gw] = jn_fire && (s2_warp_q == WID);
-        // The walk advance is freeze-gated in lockstep with `alu_unit`'s
-        // drain counter — both hold on an edge where `wb_stall_q` stands. Its
-        // ARM (the resolve cycle's own pop) is not gated: the ALU arms
-        // unconditionally too. A grant deferral (header) makes the walk LAG
-        // the ALU's counter, whose final-pop clear then arrives early and is
-        // vetoed by `rc_hold`; `rc_clear` on the walk's real last pop is what
-        // releases the warp — the same division of labour D3 built for the
-        // drain-busy fallback.
-        assign w_walk[gw] = wk_active_q[gw] && !wb_stall_q && !wk_defer[gw];
-
-        // The channel want: the walk's next advance is its final pop AND that
-        // pop will end in a switch (`w_nxttake` reads the walk's latched rpc
-        // while the walk is active). A merge-ending final pop asserts no
-        // redirect and never waits.
-        assign wk_rdr_want[gw] = wk_active_q[gw] && (wk_left_q[gw] == RUN_ONE)
-                             && w_nxttake[gw];
-
-        assign w_addr[gw] = w_jres[gw] ? s2_pc_q : wk_rpc_q[gw];
-        assign w_run[gw]  = run_q[gw];
-
+    for (gw = 0; gw < NUM_WARPS; gw++) begin : g_warp_pre
         // The cache pair, unpacked once for this slice.
         entry_t top_l;
         entry_t nxt_l;
@@ -591,43 +630,28 @@ module reconv_stack #(
         assign w_nxt_other[gw]    = nxt_l.other_mask;
         assign w_nxt_otherpc[gw]  = nxt_l.other_pc;
 
-        assign w_toplive[gw] = top_l.other_mask != {LANES{1'b0}};
-        assign w_match[gw]   = (sp_q[gw] != '0) && (top_l.rpc == w_addr[gw]);
-        assign w_nxttake[gw] = (sp_q[gw] >= SP_TWO)
-                           && (nxt_l.rpc == w_addr[gw])
-                           && (nxt_l.other_mask != {LANES{1'b0}});
-
-        // A JOIN whose top matches and is LIVE switches into it with no pop.
-        assign w_switch0[gw] = w_jres[gw] && w_match[gw] && w_toplive[gw];
-        // A JOIN whose top matches and is SPENT pops; the run decides whether
-        // the answer is available now or needs a walk.
-        assign w_deep[gw]    = w_jres[gw] && w_match[gw] && !w_toplive[gw]
-                           && (w_run[gw] >= {{(RUN_W-2){1'b0}}, 2'b10});
-
-        assign w_last[gw]    = w_walk[gw] && (wk_left_q[gw] == RUN_ONE);
-        assign w_pop[gw]     = (w_jres[gw] && w_match[gw] && !w_toplive[gw])
-                           || w_walk[gw];
-        // Only the LAST pop of a run can end at a live entry — the entries the
-        // intermediate pops remove are spent by definition of the run.
-        assign w_popswitch[gw] = w_nxttake[gw]
-                             && ((w_jres[gw] && w_match[gw] && !w_toplive[gw]
-                                  && !w_deep[gw]) || w_last[gw]);
-
-        assign w_ovf[gw]    = w_push[gw] && (sp_q[gw] == SP_MAX);
-        assign w_norpc[gw]  = w_push[gw] && !arm_valid_q[gw];
-        assign w_pushok[gw] = w_push[gw] && !w_ovf[gw] && !w_norpc[gw];
+        assign w_toplive[gw] = toplive_q[gw];
+        assign w_top_bt[gw]  = top_l.below_take;
+        // The switch target this warp would answer with: selected HERE, off
+        // this warp's own flag, so the s1 select is one 8:1 over 32 bits
+        // rather than a flag fanned into thirty-two selects.
+        assign w_nextpc[gw]  = toplive_q[gw] ? top_l.other_pc : nxt_l.other_pc;
+        assign w_p_eq[gw]    = top_l.rpc == s1_pc_q;
 
         // The pushed entry (§2.6). `rpc` is the armed reconvergence address —
-        // the ALU has no view of it — and `run_below` is the header's one-shot
-        // field, computed here from flops alone.
+        // the ALU has no view of it — and `run_below` / `below_take` are the
+        // header's push-time fields, computed here from flops alone (the
+        // rpc compare is shared by both).
+        logic rpc_same;
+        assign rpc_same = (sp_q[gw] != '0) && (top_l.rpc == arm_addr_q[gw]);
+
         entry_t push_l;
         assign push_l.rpc          = arm_addr_q[gw];
         assign push_l.other_pc     = dv_push_other_pc;
         assign push_l.other_mask   = dv_push_other_mask;
         assign push_l.restore_mask = dv_push_restore_mask;
-        assign push_l.run_below    =
-            ((run_q[gw] != '0) && (sp_q[gw] != '0)
-             && (top_l.rpc == arm_addr_q[gw])) ? run_q[gw] : '0;
+        assign push_l.run_below    = ((run_q[gw] != '0) && rpc_same) ? run_q[gw] : '0;
+        assign push_l.below_take   = w_toplive[gw] && rpc_same;
         assign w_pushent[gw] = push_l;
 
         // The top, spent. Built here so the state update never has to reach
@@ -639,33 +663,109 @@ module reconv_stack #(
         end
         assign w_topspent[gw] = spent_l;
 
-        // `nxt_l`'s restore mask and run field are read on the POP path
-        // (`g_popped`), not in this slice.
+        // `nxt_l`'s rpc is never compared (`below_take` replaces it), and its
+        // restore mask and run field are read on the POP path (`g_popped`),
+        // not in this slice.
         /* verilator lint_off UNUSEDSIGNAL */
         logic unused_nxt;
         /* verilator lint_on UNUSEDSIGNAL */
-        assign unused_nxt = ^{nxt_l.restore_mask, nxt_l.run_below};
+        assign unused_nxt = ^{nxt_l.rpc, nxt_l.restore_mask, nxt_l.run_below,
+                              nxt_l.below_take};
     end
     endgenerate
 
     // =========================================================================
-    // The redirect-channel grant (header)
+    // The resolve verdict, asked at rank s1 (header)
     // =========================================================================
-    // The ALU's claim masks every want; among the rest the lowest index wins —
-    // any fixed rule serves, since deferral is bounded either way (header).
-    // The shared encoder's zero-in/zero-out clause is exactly the masked idle
-    // case, and the one-hot is consumed as a mask, never as an index.
-    logic [NUM_WARPS-1:0] wk_rdr_req;
-    assign wk_rdr_req = rdr_busy ? {NUM_WARPS{1'b0}} : wk_rdr_want;
+    // Selected from the per-warp answers by the s1 warp and registered under
+    // the s1 -> s2 advance rule. `p1_run == 1` is the only run a spent,
+    // matching top can have that is not deep, so it stands in for `!deep`.
+    logic             p1_match;
+    logic             p1_toplive;
+    logic             p1_nxttake;
+    logic [RUN_W-1:0] p1_run;
+    logic             p1_rps;       // resolve pop, then switch into `nxt`
 
-    prio_lowest_oh #(
-        .WIDTH  (NUM_WARPS)
-    ) u_rdr_gnt (
-        .in_vec (wk_rdr_req),
-        .out_oh (wk_rdr_gnt)
-    );
+    assign p1_match   = (sp_q[s1_warp_q] != '0) && w_p_eq[s1_warp_q];
+    assign p1_toplive = w_toplive[s1_warp_q];
+    assign p1_nxttake = p1_match && w_top_bt[s1_warp_q];
+    assign p1_run     = run_q[s1_warp_q];
+    assign p1_rps     = p1_match && !p1_toplive && (p1_run == RUN_ONE)
+                     && p1_nxttake;
 
-    assign wk_defer = wk_rdr_want & ~wk_rdr_gnt;
+    logic              s2_match_q;   // top.rpc == A and the stack is non-empty
+    logic              s2_sw0_q;     // switch into the TOP (no pop)
+    logic              s2_rpop_q;    // the resolve pops the top
+    logic              s2_deep_q;    // ... and a walk is needed (run >= 2)
+    logic              s2_rps_q;     // ... and switches into the exposed nxt
+    logic              s2_switch_q;  // the answer is JN_SWITCH
+    logic [JOIN_N_W-1:0] s2_drain_q; // the JN_MERGE drain count
+    logic [31:0]       s2_nextpc_q;  // the JN_SWITCH target
+
+    // no-reset: consumed only under `jn_fire` / `jn_res`, whose `s2_valid_q`
+    // is reset — the shadow ranks' own idiom.
+    always_ff @(posedge clk) begin
+        if (s1_valid_q && !wb_stall_q) begin
+            s2_match_q  <= p1_match;
+            s2_sw0_q    <= p1_match && p1_toplive;
+            s2_rpop_q   <= p1_match && !p1_toplive;
+            s2_deep_q   <= p1_match && !p1_toplive && (p1_run >= RUN_TWO);
+            s2_rps_q    <= p1_rps;
+            s2_switch_q <= (p1_match && p1_toplive) || p1_rps;
+            s2_drain_q  <= JOIN_N_W'((p1_match && !p1_toplive && !p1_rps)
+                                     ? p1_run : RUN_ONE);
+            s2_nextpc_q <= w_nextpc[s1_warp_q];
+        end
+    end
+
+    // =========================================================================
+    // Per-warp step decode
+    // =========================================================================
+    // The resolve's per-warp steps are the s2 verdict gated by `jn_fire` and
+    // the warp match; the walk's are its own flops. Nothing here reads a
+    // compare, a zero-test or `rdr_busy`.
+    logic [NUM_WARPS-1:0] w_push;      // a divergent branch parks a group here
+    logic [NUM_WARPS-1:0] w_jres;      // a JOIN resolves for this warp
+    logic [NUM_WARPS-1:0] w_walk;      // a drain walk advances this warp
+    logic [NUM_WARPS-1:0] w_switch0;   // switch into the TOP (no pop)
+    logic [NUM_WARPS-1:0] w_rpop;      // the resolve pops the top
+    logic [NUM_WARPS-1:0] w_deep;      // the run is >= 2: a walk is needed
+    logic [NUM_WARPS-1:0] w_pop;       // this step pops the top
+    logic [NUM_WARPS-1:0] w_popswitch; // ... and switches into the exposed nxt
+    logic [NUM_WARPS-1:0] w_last;      // the walk's final pop
+    logic [NUM_WARPS-1:0] w_ovf;       // push past DEPTH        (cause 0x5)
+    logic [NUM_WARPS-1:0] w_norpc;     // push with no armed rpc (cause 0x6)
+    logic [NUM_WARPS-1:0] w_pushok;    // a push that is not a panic
+    logic [NUM_WARPS-1:0] rs_load;     // a switch-ending final pop loads the slot
+
+    generate
+    for (gw = 0; gw < NUM_WARPS; gw++) begin : g_warp_step
+        localparam logic [WARP_W-1:0] WID = WARP_W'(gw);
+
+        assign w_push[gw] = dv_push && (dv_push_warp == WID);
+        assign w_jres[gw] = jn_fire && (s2_warp_q == WID);
+        // The walk advance is freeze-gated in lockstep with `alu_unit`'s
+        // drain counter — both hold on an edge where `wb_stall_q` stands. Its
+        // ARM (the resolve cycle's own pop) is not gated: the ALU arms
+        // unconditionally too.
+        assign w_walk[gw] = wk_active_q[gw] && !wb_stall_q;
+
+        assign w_switch0[gw] = w_jres[gw] && s2_sw0_q;
+        assign w_rpop[gw]    = w_jres[gw] && s2_rpop_q;
+        assign w_deep[gw]    = w_jres[gw] && s2_deep_q;
+
+        assign w_last[gw]    = w_walk[gw] && (wk_left_q[gw] == RUN_ONE);
+        assign w_pop[gw]     = w_rpop[gw] || w_walk[gw];
+        // Only the LAST pop of a run can end at a live entry — the entries the
+        // intermediate pops remove are spent by definition of the run.
+        assign rs_load[gw]     = w_last[gw] && w_top_bt[gw];
+        assign w_popswitch[gw] = (w_jres[gw] && s2_rps_q) || rs_load[gw];
+
+        assign w_ovf[gw]    = w_push[gw] && (sp_q[gw] == SP_MAX);
+        assign w_norpc[gw]  = w_push[gw] && !arm_valid_q[gw];
+        assign w_pushok[gw] = w_push[gw] && !w_ovf[gw] && !w_norpc[gw];
+    end
+    endgenerate
 
     // =========================================================================
     // The per-warp stacks (rule 2: storage through an rtl/prim/ wrapper)
@@ -724,22 +824,13 @@ module reconv_stack #(
             end
         end
 
-        // The refill: a pop exposes `nxt_q`'s successor, at `sp-3`.
-        //
-        // ARTIFACT 4 (prim_ram_mlab): raddr must never equal waddr while wen
-        // is high. Below sp == 3 there is no successor to refill and the
-        // parked address would be 0 — which IS a live write target (a push at
-        // sp == 0, a switch at sp == 1). So the parked address is deflected by
-        // one whenever it would collide. The deflected read is never consumed:
-        // it can only fire below sp == 3, where the pop leaves `nxt_q`
-        // invalid and its refill value unread.
-        logic [AD_W-1:0] refill_a;
-        assign refill_a = (sp_q[gw] >= {{(SP_W-2){1'b0}}, 2'b11})
-                        ? AD_W'(sp_q[gw] - {{(SP_W-2){1'b0}}, 2'b11})
-                        : '0;
-        assign mem_raddr[gw] = (mem_wen[gw] && (refill_a == mem_waddr[gw]))
-                            ? (refill_a ^ AD_W'(1))
-                            : refill_a;
+        // The refill: a pop exposes `nxt_q`'s successor, at `sp-3`. Below
+        // sp == 3 the read is parked at `DEPTH-1` (header, ARTIFACT-4
+        // COMPLIANCE): a function of `sp_q` alone, so the asynchronous read
+        // starts at the edge and never waits on the step decode.
+        assign mem_raddr[gw] = (sp_q[gw] >= SP_THREE)
+                             ? AD_W'(sp_q[gw] - SP_THREE)
+                             : AD_PARK;
     end
     endgenerate
 
@@ -880,6 +971,28 @@ module reconv_stack #(
         end
     end
 
+    // The live flag mirrors `top_q.other_mask != 0` through the same three
+    // write sites: a push parks a live group (its mask is non-empty by §2.6's
+    // divergence definition, tested rather than assumed), a switch spends the
+    // top, a pop exposes `nxt` -- live unless this pop switched into it. Reset
+    // for X-hygiene; like `top_q` it is only read under `sp_q != 0`.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            toplive_q <= '0;
+        end else begin
+            for (int unsigned w = 0; w < NUM_WARPS; w++) begin
+                if (w_pushok[w]) begin
+                    toplive_q[w] <= dv_push_other_mask != {LANES{1'b0}};
+                end else if (w_switch0[w]) begin
+                    toplive_q[w] <= 1'b0;
+                end else if (w_pop[w]) begin
+                    toplive_q[w] <= !w_popswitch[w]
+                                 && (w_nxt_other[w] != {LANES{1'b0}});
+                end
+            end
+        end
+    end
+
     // ---- the drain walk (ledger D1) ----------------------------------------
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -897,14 +1010,13 @@ module reconv_stack #(
         end
     end
 
-    // no-reset: both are only consumed while wk_active_q (reset) is set.
+    // no-reset: only consumed while wk_active_q (reset) is set.
     always_ff @(posedge clk) begin
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
             if (w_deep[w]) begin
                 // The resolve cycle takes the first pop itself, so the walk
                 // owes `run - 1`.
                 wk_left_q[w] <= run_q[w] - RUN_ONE;
-                wk_rpc_q[w]  <= s2_pc_q;
             end else if (w_walk[w]) begin
                 wk_left_q[w] <= wk_left_q[w] - RUN_ONE;
             end
@@ -912,60 +1024,87 @@ module reconv_stack #(
     end
 
     // =========================================================================
+    // The redirect slots (header)
+    // =========================================================================
+    // Lowest pending slot first; the ALU's claim masks the present. The shared
+    // encoder's zero-in/zero-out clause is exactly the idle case, and the
+    // one-hot is consumed as a mask and as the output encode.
+    logic [NUM_WARPS-1:0] rs_sel;
+    logic                 rs_go;
+    logic [NUM_WARPS-1:0] rs_gnt;
+
+    prio_lowest_oh #(
+        .WIDTH  (NUM_WARPS)
+    ) u_rs_sel (
+        .in_vec (rs_valid_q),
+        .out_oh (rs_sel)
+    );
+
+    assign rs_go  = (rs_valid_q != {NUM_WARPS{1'b0}}) && !rdr_busy;
+    assign rs_gnt = rs_go ? rs_sel : {NUM_WARPS{1'b0}};
+
+    // A warp's slot cannot be loaded while pending: its shadow is held for
+    // the slot's whole life (`rc_hold`), so no second walk of that warp can
+    // end. A launch clears.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            rs_valid_q <= '0;
+        end else begin
+            for (int unsigned w = 0; w < NUM_WARPS; w++) begin
+                if (lch_valid && lch_warps[w]) begin
+                    rs_valid_q[w] <= 1'b0;
+                end else if (rs_load[w]) begin
+                    rs_valid_q[w] <= 1'b1;
+                end else if (rs_gnt[w]) begin
+                    rs_valid_q[w] <= 1'b0;
+                end
+            end
+        end
+    end
+
+    // no-reset: consumed only while rs_valid_q (reset) is set. The target is
+    // the exposed live entry's resume PC — `nxt_q` at the final pop.
+    always_ff @(posedge clk) begin
+        for (int unsigned w = 0; w < NUM_WARPS; w++) begin
+            if (rs_load[w]) begin
+                rs_pc_q[w] <= w_nxt_otherpc[w];
+            end
+        end
+    end
+
+    // =========================================================================
     // Outputs
     // =========================================================================
-    // The JOIN answer. `jn_valid` stands through a frozen re-presentation; the
-    // fields are recomputed from unchanged flops, so the answer is identical.
-    logic              a_match;
-    logic              a_toplive;
-    logic              a_nxttake;
-    entry_t            a_top;
-    entry_t            a_nxt;
-    logic [RUN_W-1:0]  a_run;
-
-    assign a_top     = entry_t'(top_q[s2_warp_q]);
-    assign a_nxt     = entry_t'(nxt_q[s2_warp_q]);
-    assign a_run     = run_q[s2_warp_q];
-    assign a_toplive = a_top.other_mask != {LANES{1'b0}};
-    assign a_match   = (sp_q[s2_warp_q] != '0) && (a_top.rpc == s2_pc_q);
-    assign a_nxttake = (sp_q[s2_warp_q] >= SP_TWO) && (a_nxt.rpc == s2_pc_q)
-                    && (a_nxt.other_mask != {LANES{1'b0}});
-
+    // The JOIN answer, off the s2 verdict. `jn_valid` stands through a frozen
+    // re-presentation; the held verdict is not read there (port comment).
     assign jn_valid = jn_res;
 
     always_comb begin
         jn_outcome = dispatch_pkg::JN_NOP;
-        jn_next_pc = a_top.other_pc;
-        jn_drain_n = JOIN_N_W'(RUN_ONE);
-        if (a_match) begin
-            if (a_toplive) begin
-                // The top is a live parked group: switch into it.
-                jn_outcome = dispatch_pkg::JN_SWITCH;
-                jn_next_pc = a_top.other_pc;
-            end else if ((a_run == RUN_ONE) && a_nxttake) begin
-                // One spent entry, then a live one tagged with this same JOIN
-                // — §2.6's ragged-loop iteration. The functional model calls
-                // this JOIN_SWITCH and charges one cycle; so does this.
-                jn_outcome = dispatch_pkg::JN_SWITCH;
-                jn_next_pc = a_nxt.other_pc;
-            end else begin
-                // A merge. `jn_drain_n` is the run the ALU holds the shadow
-                // for; at run >= 2 the walk finishes the drain (ledger D1).
-                jn_outcome = dispatch_pkg::JN_MERGE;
-                jn_drain_n = JOIN_N_W'(a_run);
-            end
+        jn_next_pc = s2_nextpc_q;
+        jn_drain_n = s2_drain_q;
+        if (s2_match_q) begin
+            // A live top, or one spent entry over a live one tagged with this
+            // same JOIN (§2.6's ragged-loop iteration, which the functional
+            // model calls JOIN_SWITCH and charges one cycle): a SWITCH.
+            // Otherwise a merge whose run the ALU holds the shadow for; at
+            // run >= 2 the walk finishes the drain (ledger D1).
+            jn_outcome = s2_switch_q ? dispatch_pkg::JN_SWITCH
+                                     : dispatch_pkg::JN_MERGE;
         end
     end
 
     // The shadow-clear veto and its matching late clear (ledger D3; the port
     // comment carries the argument). `rc_hold` covers every cycle with drain
-    // work still owed after it — the resolve cycle of a deep drain, and every
-    // walk cycle that is not the COMPLETING pop, grant deferrals and frozen
-    // edges included. It must stand on the resolve cycle because that is
-    // where `alu_unit` clears when its own drain counter is busy with another
-    // warp, and across a deferral because the ALU's counter, which knows
-    // nothing of the grant, fires its final-pop clear early there. `rc_clear`
-    // pulses on the walk's real last pop.
+    // work still owed after it — the resolve cycle of a deep drain, every
+    // walk cycle that is not the COMPLETING pop (frozen edges included), the
+    // completing pop of a switch-ending walk, and every cycle its slot is
+    // pending but not granted. It must stand on the resolve cycle because
+    // that is where `alu_unit` clears when its own drain counter is busy with
+    // another warp, and on the final pop of a switch-ending walk because the
+    // ALU's counter, which knows nothing of the slot, fires its final-pop
+    // clear there. `rc_clear` pulses on a merge-ending walk's last pop, or on
+    // the cycle a slot goes out.
     always_comb begin
         rc_hold  = '0;
         rc_clear = '0;
@@ -976,27 +1115,35 @@ module reconv_stack #(
             if (wk_active_q[w] && !w_last[w]) begin
                 rc_hold[w] = 1'b1;
             end
-            if (w_last[w]) begin
+            if (rs_load[w]) begin
+                rc_hold[w] = 1'b1;
+            end
+            if (rs_valid_q[w] && !rs_gnt[w]) begin
+                rc_hold[w] = 1'b1;
+            end
+            if (w_last[w] && !w_top_bt[w]) begin
+                rc_clear[w] = 1'b1;
+            end
+            if (rs_gnt[w]) begin
                 rc_clear[w] = 1'b1;
             end
         end
     end
 
-    // The deep-drain redirect (ledger D1): the walk's final pop landed on a
-    // live entry, so this JOIN is architecturally a SWITCH whose target the
-    // ALU was never told. A run == 1 merge-then-switch went out on the JOIN
-    // answer above and does not appear here. The grant makes `w_last &&
-    // w_popswitch` at-most-one-hot across warps and never concurrent with the
-    // ALU's redirect, so the loop below is an encode, not an arbitration.
+    // The deep-drain redirect (ledger D1), from the granted slot: the walk's
+    // final pop landed on a live entry, so this JOIN is architecturally a
+    // SWITCH whose target the ALU was never told. A run == 1
+    // merge-then-switch went out on the JOIN answer above and does not appear
+    // here. `rs_sel` is at-most-one-hot and `rs_go` is never high with
+    // `rdr_busy`, so the loop below is an encode, not an arbitration.
     always_comb begin
-        rdr_valid  = 1'b0;
+        rdr_valid  = rs_go;
         rdr_warp   = '0;
         rdr_target = '0;
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
-            if (w_last[w] && w_popswitch[w]) begin
-                rdr_valid  = 1'b1;
+            if (rs_sel[w]) begin
                 rdr_warp   = WARP_W'(w);
-                rdr_target = w_nxt_otherpc[w];
+                rdr_target = rs_pc_q[w];
             end
         end
     end
@@ -1021,25 +1168,27 @@ module reconv_stack #(
 
     // The bundle's operand-addressing and payload fields belong to the units
     // this one only shadows: it reads the warp, the PC and the two class bits
-    // out of `op`, and nothing else ever enters. `a_top`/`a_nxt`'s restore mask
-    // and run field are read on the STATE path, not on the answer path.
+    // out of `op`, and nothing else ever enters.
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused_fields;
     /* verilator lint_on UNUSEDSIGNAL */
     assign unused_fields = ^{dp_bundle_q.rd, dp_bundle_q.rs1, dp_bundle_q.rs2,
                              dp_bundle_q.imm, dp_bundle_q.has_rd,
                              dp_bundle_q.active_mask, dp_bundle_q.op[7],
-                             dp_bundle_q.op[3:0],
-                             a_top.restore_mask, a_top.run_below,
-                             a_nxt.restore_mask, a_nxt.run_below};
+                             dp_bundle_q.op[3:0]};
 
-    // Elaboration guard: `jn_drain_n` must be able to carry the whole run.
+    // Elaboration guards. `jn_drain_n` must be able to carry the whole run:
     // §2.6 bounds live entries at 31 with a non-empty active set, which is what
     // makes JOIN_N_W = 5 sufficient at the default depth; a deeper configured
-    // stack would silently truncate the count the ALU counts down from.
+    // stack would silently truncate the count the ALU counts down from. And
+    // the parked refill address `DEPTH-1` must sit above every write address a
+    // stack below sp == 3 can produce (header, ARTIFACT-4 COMPLIANCE).
     generate
     if (DEPTH > (1 << JOIN_N_W)) begin : g_drain_n_width
         reconv_stack_depth_exceeds_join_drain_count_width u_static_assert ();
+    end
+    if (DEPTH < 4) begin : g_depth_min
+        reconv_stack_depth_must_be_at_least_four u_static_assert ();
     end
     endgenerate
 

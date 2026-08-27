@@ -123,9 +123,12 @@
 //   dv_push_*   divergence push out — the future stack unit's write
 //               ({other_pc, other_mask, restore_mask}; it adds the armed
 //               rpc itself, §2.6).
-//   rdr_*       the §4.2 combinational-backward redirect, asserted during
-//               EX3 (ledger D2) — fetch/decode consume it the same cycle
-//               once the front end lands.
+//   rdr_*       the §4.2 redirect, asserted during EX3 (ledger D2) as a
+//               one-cycle transient. The front end REGISTERS it once at its
+//               boundary (`frontend_cluster`): the flush, the PC write and
+//               `rdz_clear` land the cycle after EX3. `reconv_stack`'s
+//               walk redirect shares the channel behind this one
+//               (`rdr_busy`), out of its own registered slot.
 //   bs_clear    per-warp shadow-clear pulses to the scheduler's tracker
 //               (§4.3). One bit per warp: a JOIN multi-merge drain's final
 //               pop can land on the same cycle as another warp's resolve
