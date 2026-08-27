@@ -55,7 +55,18 @@
 //      which the issue stage supplies from its own register. The driver
 //      below runs an independent model of that word and checks the exported
 //      bits against it on every cycle of every arm, so hold, shift and push
-//      are all covered wherever entries move at all.
+//      are all covered wherever entries move at all. A PUSHED entry arrives
+//      with its three bits already formed, on `push_pend_bits`: the driver
+//      supplies them from the same model, exactly as the decode stage does
+//      from its own staging slots.
+//
+//   7. THE §8 PRE-READ RANK. The buffer's one indexed read of the pending
+//      plane, taken a cycle ahead of the push it serves off the RAW register
+//      fields of the word standing on the fetch register. What it must
+//      capture is `(pending(N) & ~clr(N))` at both halves of the register
+//      file for each of the three fields, exported on cycle N+1. The driver
+//      exercises it on EVERY cycle of every arm, from its own model of the
+//      plane, and checks the exported halves on the following one.
 #include "catch.hpp"
 
 #include "Vinstr_buffer.h"
@@ -280,6 +291,19 @@ struct SbModel {
         clr_now.reg = (c >> 5) & 31u;
     }
 
+    // `(pending(N) & ~clr(N))` for one warp: what a slot written at this
+    // cycle's edge must carry during the next, and what the pre-read rank
+    // must capture. It is the same expression `masked` becomes at `step()`,
+    // read one cycle earlier because both the push face and the pre-read read
+    // it during the cycle rather than after it.
+    uint32_t masked_now(uint32_t w) const {
+        uint32_t v = pend[w];
+        if (clr_now.valid && clr_now.reg != 0 && clr_now.warp == w) {
+            v &= ~(1u << clr_now.reg);
+        }
+        return v;
+    }
+
     // Take the edge: apply this cycle's clear, publish that as the value the
     // NEXT cycle's face must carry, then fold this cycle's set into the
     // committed word and hand it forward as the next cycle's `set_prev`.
@@ -318,7 +342,9 @@ public:
     void reset() {
         ref = Ref{};
         sb.reset();
+        have_prev_pre_ = false;
         drive(Stimulus{});
+        drive_pre();
         drive_sb();
         dut.rst_n = 0;
         tick();
@@ -328,6 +354,7 @@ public:
         prev_face_ = ref.face();
         prev_pops_ = 0;
         have_prev_ = false;
+        have_prev_pre_ = false;
     }
 
     void tick() {
@@ -343,9 +370,49 @@ public:
         for (int i = 0; i < 4; i++) dut.push_entry[i] = words[i];
         dut.push_valid = s.push;
         dut.push_warp = s.push_warp;
+        // The §8 triple the decode stage forms and hands over with the entry:
+        // `(pending(N) & ~clr(N))` at the entry's own three fields.
+        dut.push_pend_bits = static_cast<uint8_t>(
+            pend_bits(sb.masked_now(s.push_warp), s.push_entry));
         dut.hd_pop = s.pops;
-        dut.flush_valid = s.flush;
-        dut.flush_warp = s.flush_warp;
+        // The redirect arrives already decoded, as a one-hot-or-zero.
+        dut.flush_oh =
+            static_cast<uint8_t>(s.flush ? (1u << s.flush_warp) : 0u);
+    }
+
+    // The §8 pre-read rank, driven on EVERY cycle so every arm exercises it.
+    // The addresses are independent of the arm's own traffic on purpose: the
+    // rank is a plain indexed read of the plane and its only contract is what
+    // it captures, so sweeping it freely covers more of the register file than
+    // mirroring the arm's pushes would.
+    void drive_pre() {
+        pre_lfsr_ = pre_lfsr_ * 1664525u + 1013904223u;
+        const uint32_t r = pre_lfsr_ >> 8;
+        pre_.take = true;
+        pre_.warp = r & 7u;
+        pre_.rs1 = (r >> 3) & 15u;
+        pre_.rs2 = (r >> 7) & 15u;
+        pre_.rd = (r >> 11) & 15u;
+        dut.pre_take = 1;
+        dut.pre_warp = static_cast<uint8_t>(pre_.warp);
+        dut.pre_rs1_ix = static_cast<uint8_t>(pre_.rs1);
+        dut.pre_rs2_ix = static_cast<uint8_t>(pre_.rs2);
+        dut.pre_rd_ix = static_cast<uint8_t>(pre_.rd);
+    }
+
+    // The halves captured at the previous edge, against the model's own
+    // `(pending & ~clr)` word for the warp that was addressed. Index [k] is
+    // register {k, ix}.
+    void check_pre() const {
+        const uint32_t word = sb.masked[prev_pre_.warp];
+        INFO("pre-read warp " << prev_pre_.warp);
+        CHECK(dut.pre_rs1_h_q == halves(word, prev_pre_.rs1));
+        CHECK(dut.pre_rs2_h_q == halves(word, prev_pre_.rs2));
+        CHECK(dut.pre_rd_h_q == halves(word, prev_pre_.rd));
+    }
+
+    static uint32_t halves(uint32_t word, uint32_t ix) {
+        return ((word >> ix) & 1u) | (((word >> (ix + 16)) & 1u) << 1);
     }
 
     // The three scoreboard ports, presented exactly as `scoreboard` and
@@ -415,14 +482,19 @@ public:
     // advances both sides by the same stimulus.
     void step(const Stimulus& s) {
         check_stimulus_legal(s);
-        drive(s);
+        // The clear port is picked FIRST: both the pushed triple and the
+        // pre-read are `(pending & ~clr)` of this cycle, so the driver has to
+        // know this cycle's clear before it can present either.
         sb.pick();
+        drive(s);
+        drive_pre();
         drive_sb();
         dut.eval();
 
         const Face now = observed_face();
         CHECK(faces_equal(now, ref.face()));
         check_pend(now);
+        if (have_prev_pre_) check_pre();
         CHECK(full() == ref.full_mask());
         for (int w = 0; w < kNumWarps; w++) {
             INFO("warp " << w);
@@ -446,6 +518,8 @@ public:
         tick();
         ref.apply(s);
         sb.step();
+        prev_pre_ = pre_;
+        have_prev_pre_ = true;
         dut.eval();
     }
 
@@ -456,9 +530,21 @@ public:
     size_t depth_of(int warp) const { return ref.q[warp].size(); }
 
 private:
+    struct PreRead {
+        uint32_t warp = 0;
+        uint32_t rs1 = 0;
+        uint32_t rs2 = 0;
+        uint32_t rd = 0;
+        bool take = false;
+    };
+
     Face prev_face_;
     uint32_t prev_pops_ = 0;
     bool have_prev_ = false;
+    PreRead pre_;
+    PreRead prev_pre_;
+    bool have_prev_pre_ = false;
+    uint32_t pre_lfsr_ = 0x5EED'1234u;
 };
 
 Stimulus push_to(uint32_t warp, uint32_t tag) {

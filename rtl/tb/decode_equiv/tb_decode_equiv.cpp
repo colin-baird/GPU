@@ -222,12 +222,13 @@ public:
 
     void reset() {
         dut_.fd_valid_q = 0;
+        dut_.fd_live = 0;
+        dut_.fd_oh_q = 0;
         dut_.fd_warp_q = 0;
         dut_.fd_pc_q = 0;
         dut_.fd_instr_q = 0;
         dut_.hd_pop = 0;
-        dut_.rdr_valid = 0;
-        dut_.rdr_warp = 0;
+        dut_.rdr_oh_q = 0;
         // The §8 scoreboard ports the buffers maintain their per-entry pending
         // bits from (`instr_buffer`'s header): held quiescent, since this arm
         // reads only the decoded entry payload.
@@ -269,6 +270,8 @@ public:
             }
 
             dut_.fd_valid_q = have ? 1 : 0;
+            dut_.fd_live = have ? 1 : 0;
+            dut_.fd_oh_q = 1;   // the one-hot of warp 0
             dut_.fd_warp_q = 0;
             dut_.fd_pc_q = cur_pc;
             dut_.fd_instr_q = cur_word;
@@ -276,7 +279,10 @@ public:
 
             // Pop whatever head stands this cycle; a single-warp stream with
             // an unconditional pop never fills the depth-3 buffer, so the
-            // pending slot stays empty and `busy_q` stays low.
+            // pending slot stays empty and `busy_q` stays low. The decode rank
+            // adds one edge of LATENCY and no more, so the in-flight queue
+            // below simply carries two words instead of one and the ordered
+            // word-to-entry match is untouched.
             uint8_t pops = 0;
             if ((dut_.hd0_valid_q & 1u) != 0u) {
                 uint32_t w0[issue_tb::kEntWords];
@@ -379,7 +385,7 @@ private:
 
     static constexpr size_t kMaxReports = 12;
     // Cycles the drain may go quiet with words still owed before the stream
-    // is declared broken. The stage is one registered edge deep, so anything
+    // is declared broken. The stage is two registered edges deep, so anything
     // beyond a handful of cycles is a lost entry.
     static constexpr int kDrainLimit = 64;
 
