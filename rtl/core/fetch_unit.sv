@@ -31,12 +31,13 @@
 //     stand behind; two levels is exactly the budget such a path has.
 //     Nothing else reads `im_rdata_q`.
 //
-//   - THE IMAGE'S ADDRESS MUST BE PRODUCED FROM FLOPS IN FOUR LEVELS. That is
-//     the whole reason the pick is a registered-eligibility plane rather than
-//     a live gate feeding priority encoders: from `elig_q` the pick is two
-//     levels (THE PICK, below), the address mux behind it is two more, and the
-//     address is reached in four. Everything the mux selects between is a
-//     plain flop (`nxt_q`), so no candidate logic sits in front of it.
+//   - THE IMAGE'S ADDRESS MUST BE PRODUCED FROM FLOPS IN FOUR LEVELS OR
+//     FEWER. That is the whole reason the pick reads registered eligibility
+//     and registered blocked-by-others partials rather than a live gate
+//     feeding priority encoders: from `elig_q` and `pblk_q` the winner is ONE
+//     lookup (THE PICK, below), the address mux behind it is two more, and
+//     the address is reached in three. Everything the mux selects between is
+//     a plain flop (`nxt_q`), so no candidate logic sits in front of it.
 //
 // A consequence, taken deliberately: THERE IS NO PATH FROM THE ARRIVING WORD
 // TO THE IMAGE'S ADDRESS. A word's own predicted target cannot steer the same
