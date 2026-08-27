@@ -1500,6 +1500,19 @@ fourth rank (moves the §4.7 anchors and the sim's one-cycle decision), a narrow
 the informational posture the front end already carries — and the P44 refit, owed on every shape
 since round 10, is the composed number to make it on. Reports: `rtl-warp-scheduler-r22e`.
 
+**The P44 refit on the round-22 shape (2026-08-26): all hard gates pass — 64 M10K exact / 0 MLAB /
+0 DSP — at 20,558 ALM / 33,736 regs, informational −2.088 (m40c) / −2.084 (100 °C) against
+−4.608 / −4.462 on 2026-08-19: +2.5 / +2.4 ns composed, tracking the leaf.** The issue cluster's
+SYNTH-PENDING, owed on every scheduler shape since round 10, is cleared. The composed worst path at
+the hot corner is not the scheduler: the registered writeback stall's replica → the ALU's
+`fx_valid` → the arbiter's grant mask → 2.85 ns of wire → the GPRF lane write-enable → the M10K
+port (9.8 ns over three levels — the stall-consumer family the whole-SM fit measured). At the cold
+corner the scheduler's own families lead at ≈ −2.1 — the ACT-rank scoreboard set and the ELIG read
+— at the leaf's level. **So the composed number for the posture decision is ≈ −2.1 at both
+corners**, with the scheduler at its floor inside the cluster and the cluster's hot-corner binder
+in the writeback path. Reports: `rtl-issue-cluster` (the refit set; the 2026-08-19 set kept as its
+`prev-`).
+
 **The front end's decode half: BUILT, TIMING PARKED RED, WINDOW OPEN (2026-08-18).**
 `rtl/core/decode_unit.sv`, `rtl/core/instr_buffer.sv` and `rtl/core/decode_cluster.sv` implement
 the §4.2 decode stage and the per-warp instruction buffers in full — the flat combinational

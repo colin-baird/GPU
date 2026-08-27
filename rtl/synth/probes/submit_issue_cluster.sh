@@ -33,6 +33,7 @@ rsync -a "${RTL_DIR}/core/dispatch_pkg.sv" \
          "${RTL_DIR}/core/issue_pkg.sv" \
          "${RTL_DIR}/prim/prim_ram_sdp.sv" \
          "${RTL_DIR}/common/prio_lowest_oh.sv" \
+         "${RTL_DIR}/common/pipe_delay.sv" \
          "${RTL_DIR}/core/gprf_file.sv" \
          "${RTL_DIR}/core/opcol.sv" \
          "${RTL_DIR}/core/wb_arbiter.sv" \
