@@ -13,7 +13,12 @@
 # no bracket, read per entity so the decode map's own ALM can be separated from
 # the buffer's write-mux array. Predictions and the watch list are pre-
 # registered in expected.json BEFORE the run so the harvest can falsify them.
-# Round history: round 1 pending.
+# Round history: round 1 -1.428 (W1 leads); round 2 -0.616 (masked-OR
+# immediates, flattened write mux; PARKED shape); recheck -1.002 and the
+# 110-bit re-fit -0.267 bracket a ~+/-0.4 ns placement spread; round 4 (the
+# parked netlist at the P27/P31 raised-effort basis, QUARTUS_PARALLEL=1)
+# -0.583 with TNS ~8x wider, NEGATIVE and not carried -- the residual is the
+# W4 push-broadcast hop, next move = keep'd per-warp push_bits copies.
 # Asynchrony is LOCAL: run this as a background task; poll with
 # ./worker_status.sh or: ssh quartus-vm 'tail -2 builds/rtl-decode-cluster/run.log'
 # Poll AND harvest from within a SINGLE ssh session (the worker's observed
