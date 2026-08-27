@@ -136,6 +136,11 @@ Cycle counts are *defined* to match the timing model — do not use
 gate pass/fail, resource cost, and Fmax, via the fit-report comparator
 `tools/quartus_compare.py` **(planned)**.
 
+A timing-closure campaign on a unit follows
+[/resources/rtl_timing_closure_playbook.md](/resources/rtl_timing_closure_playbook.md):
+the contract settled before round 1, the per-round loop, the census-first
+verdict, and the scheduled structural rounds.
+
 ## Unit bring-up ladder (incremental verification before end-to-end exists)
 
 The end-to-end gates (RISC-V compliance, the bit-exact GPT-2 suite) only light up
