@@ -457,10 +457,10 @@ module sm_outer_cluster #(
     // THE SHADOW CLEAR FOLLOWS THE REGISTERED REDIRECT. `frontend_cluster`
     // registers the redirect once at its boundary, so the buffer flush and
     // `rdz_clear` land one cycle after the resolve. Every other clear of the
-    // branch shadow that can accompany a redirecting resolve — the stack's
-    // `rc_clear` on the completing pop of a walk that ends in a switch, and
-    // the ALU's own drain-pop clear when its counter finishes on the same
-    // cycle — must therefore be deferred to that registered clear too, or the
+    // branch shadow that can accompany a redirect — the stack's `rc_clear`
+    // on the cycle its slot presents a switch-ending walk's redirect, and
+    // the ALU's own drain-pop clear when its counter finishes on a resolve's
+    // redirect cycle — must therefore be deferred to that registered clear too, or the
     // scheduler would see the shadow fall a cycle before the buffer is
     // flushed and issue one wrong-path instruction from the stale head. The
     // redirected warp's one-hot vetoes the ALU-side clears through `rc_hold`

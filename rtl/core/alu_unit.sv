@@ -228,9 +228,9 @@ module alu_unit (
     // combinationally where the CSR vector is built.
     input  logic [dispatch_pkg::WARP_W:0]          nwarps_q,
 
-    // Redirect out (COMBINATIONAL backward, §4.2/ledger D2: asserted
-    // during EX3; fetch/decode read it the same cycle — PROVISIONAL
-    // TB-observed until the front end lands).
+    // Redirect out (§4.2/ledger D2): a one-cycle transient asserted during
+    // EX3, registered ONCE at the front end's boundary (`frontend_cluster`)
+    // — the flush, the PC write and `rdz_clear` land the cycle after.
     output logic                                   rdr_valid,
     output logic [dispatch_pkg::WARP_W-1:0]        rdr_warp,
     output logic [31:0]                            rdr_target,

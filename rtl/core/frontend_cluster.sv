@@ -63,9 +63,13 @@
 // this stage is a registered cycle-level divergence from it, taken so that no
 // combinational redirect cone reaches the instruction image's address.
 //
-// The register is the ONLY one this node adds. It must remain the only
-// registered slot on the redirect path: a producer that registers its own
-// redirect before this node would put two cycles on it.
+// The register is the ONLY one this node adds, and it is the only registered
+// slot on the ALU's redirect path: a producer that registered its own
+// redirect before this node would put two cycles on every mispredict. The
+// ONE deliberate exception is `reconv_stack`'s deep-drain redirect (ledger
+// D1's walk), which leaves that unit from a registered slot of its own —
+// two cycles on a path already priced per popped entry, taken so the walk
+// never reads the ALU's same-cycle transient.
 //
 // THE INTERNAL FETCH→DECODE FACE IS EXPORTED, AND IT IS NOT A CLUSTER EDGE.
 // `fd_valid_q` / `fd_warp_q` / `fd_pc_q` / `fd_instr_q` and the `busy_q`

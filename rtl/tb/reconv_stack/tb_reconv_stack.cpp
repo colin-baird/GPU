@@ -712,7 +712,7 @@ TEST_CASE("reconv_stack: a deep drain holds the shadow, then clears it exactly o
     REQUIRE(drv.mask(w) == kFullMask);
 }
 
-TEST_CASE("reconv_stack: a switch-ending final pop defers while the redirect channel is claimed",
+TEST_CASE("reconv_stack: a switch-ending final pop's redirect holds in its slot while the channel is claimed",
           "[reconv_stack]") {
     Vreconv_stack dut;
     Driver drv(dut);
