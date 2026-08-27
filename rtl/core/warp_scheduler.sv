@@ -191,8 +191,10 @@
 //   OCCUPANCY (x4)      COMMITTED ADDERS, SELECT LATE — and a MARGIN for B.
 //                       Every adder reads committed state only; each path's
 //                       cap compare is evaluated at three thresholds and A's
-//                       registered increment bit picks between them AFTER
-//                       the compares, so no record bit feeds a carry chain.
+//                       increment — read PER ENTRY off the per-warp plane,
+//                       never the collected record — picks between them
+//                       AFTER the compares, so no record bit feeds a carry
+//                       chain.
 //                       B's increment cannot be read at all (it is decided
 //                       beside the SELECT that consumes the verdict), so
 //                       hd0's verdict demands one op of HEADROOM in its
@@ -1179,7 +1181,7 @@ module warp_scheduler #(
     // The per-warp live-verdict planes, registered at the pick edge. Each is
     // the SELECT rank's pop-selected view of the ELIG verdict pair (plus, for
     // the reservation class, the cycle's SHLD path verdict) — a shallow 2:1
-    // off registered state, never a function of this cycle's `sel_oh`.
+    // off registered state, never a function of this cycle's pick.
     // no-reset: consumed only under `wr_valid_q` (reset) via the derived
     // record facts.
     logic [NUM_WARPS-1:0][RC_N-1:0]   lvr_res_cls_q;
@@ -1439,8 +1441,11 @@ module warp_scheduler #(
     assign ift_take[PC_TEN]  = (ten_pushes_q     != ten_pushes_r);
     assign ift_take[PC_CPY]  = (cp_pushes_q      != cp_pushes_r);
 
-    // Record A's derived increment, per path — a SELECT bit for the
-    // verdicts below, never an adder input.
+    // Record A's derived increment, per path, for the shared-path emptiness
+    // test below — a select bit, never an adder input. THE OCCUPANCY VERDICTS
+    // DO NOT READ IT: each entry takes record A off the per-warp plane
+    // directly (`g_warp`'s verdict block), so the collected record's AND-OR
+    // sits on no verdict cone.
     logic [PC_N-1:0] a_inc;
     generate
     for (gk = 0; gk < int'(PC_N); gk++) begin : g_a_inc
@@ -1497,14 +1502,17 @@ module warp_scheduler #(
     // arithmetic at a matched COPY_FIFO_DEPTH, and still correct if the
     // parameter ever drifts.
     //
-    // occ_full_ex: the EXACT candidate verdict given record A alone
-    // (base + A + 1 > cap), A's registered bit selecting AFTER the compares.
-    // occ_full_mg: the same verdict with one op of HEADROOM demanded in
-    // place of the unreadable concurrent decision (base + A + 2 > cap) — the
-    // module-header margin. hd0's verdict takes the margin; hd1's folds
-    // hd0's own path class instead and stays exact (per-warp, below).
-    logic [PC_N-1:0] occ_full_ex;
-    logic [PC_N-1:0] occ_full_mg;
+    // occ_full_k, k = 1..3: "full for a candidate on top of k - 1 more
+    // in-flight ops" (base + k > cap) — COMMITTED verdicts, nothing of either
+    // in-flight record in them. Record A's take selects between them PER
+    // ENTRY in `g_warp`'s verdict block: the entry's own path class is early,
+    // so "A takes this entry's class" is one AND-OR of the record's warp
+    // one-hot against a warp-local plane bit, and that single late bit picks
+    // between two ready verdicts. The module-header margin is one threshold
+    // up; hd1 folds hd0's own class in the same way and stays exact.
+    logic [PC_N-1:0] occ_full_1;
+    logic [PC_N-1:0] occ_full_2;
+    logic [PC_N-1:0] occ_full_3;
     generate
     for (gk = 0; gk < int'(PC_N); gk++) begin : g_occ
         localparam int CAPK = (gk == int'(PC_LDST)) ? int'(OCC_CAP_LDST)
@@ -1558,8 +1566,9 @@ module warp_scheduler #(
         assign gt1 = ge_const(pop_x, TC1);
         assign gt2 = ge_const(pop_x, TC2);
         assign gt3 = ge_const(pop_x, TC3);
-        assign occ_full_ex[gk] = extra || (a_inc[gk] ? gt2 : gt1);
-        assign occ_full_mg[gk] = extra || (a_inc[gk] ? gt3 : gt2);
+        assign occ_full_1[gk] = extra || gt1;
+        assign occ_full_2[gk] = extra || gt2;
+        assign occ_full_3[gk] = extra || gt3;
     end
     endgenerate
 
@@ -2077,20 +2086,50 @@ module warp_scheduler #(
         end
 
         // ---- the per-entry occupancy verdicts (§4.3) -----------------------
-        // hd0's verdict is consumed only when the concurrent decision named
-        // ANOTHER warp (or none): its unseen take is the margin verdict's to
-        // cover. hd1's is consumed only when that decision popped THIS warp —
-        // the concurrent winner then IS hd0, whose path class is right here —
-        // so hd1 takes the margin verdict exactly when hd0 claims the same
-        // path (the margin verdict IS the one-extra-take verdict) and the
-        // exact verdict otherwise. The intra-face fold, extended to the
-        // shared-resource plane. Registered, so the SELECT rank reads one
-        // flop per warp.
-        logic [PC_N-1:0] occ_hd1;
-        assign occ_hd1 = (ev_path_d[gw][0] & occ_full_mg)
-                      | (~ev_path_d[gw][0] & occ_full_ex);
-        assign ev_occ_d[gw][0] = |(ev_path_d[gw][0] & occ_full_mg);
-        assign ev_occ_d[gw][1] = |(ev_path_d[gw][1] & occ_hd1);
+        // Each verdict is "base + (the takes this entry cannot see) + 1 > cap"
+        // at the entry's own path class. hd0's verdict is consumed only when
+        // the concurrent decision named ANOTHER warp (or none): record A's
+        // take plus one op of HEADROOM for the unseen concurrent take — the
+        // module-header margin. hd1's is consumed only when that decision
+        // popped THIS warp — the concurrent winner then IS hd0, whose path
+        // class is right here — so hd1 counts hd0's take exactly when hd0
+        // claims the same path, and is exact.
+        //
+        // RECORD A'S TAKE IS A PER-ENTRY SELECT, ONE AND-OR DEEP. `oc_p{2,3}`
+        // are this entry's class against the three committed thresholds
+        // (early: entry flags and flops). `oc_inc` — "A takes this entry's
+        // class" — is the record's warp one-hot against the warp-local plane
+        // bit `|(class & lvr_inc_q[w])` (early too); the collected `rec_inc`
+        // never enters this cone. The one late bit picks between two ready
+        // verdicts. The path-class vector is one-hot or zero (one unit per
+        // entry), which is what makes the select exact. Registered, so the
+        // SELECT rank reads one flop per warp.
+        logic              oc_p1_h1;   // hd1 only: hd0 never reads k = 1
+        logic [FACE_D-1:0] oc_p2;
+        logic [FACE_D-1:0] oc_p3;
+        logic [FACE_D-1:0] oc_inc;
+        always_comb begin
+            oc_p1_h1 = |(ev_path_d[gw][1] & occ_full_1);
+            for (int unsigned e = 0; e < FACE_D; e++) begin
+                oc_p2[e]  = |(ev_path_d[gw][e] & occ_full_2);
+                oc_p3[e]  = |(ev_path_d[gw][e] & occ_full_3);
+                oc_inc[e] = 1'b0;
+                for (int unsigned w = 0; w < NUM_WARPS; w++) begin
+                    oc_inc[e] = oc_inc[e]
+                             || (if_warp_oh[w]
+                                 && (|(ev_path_d[gw][e] & lvr_inc_q[w])));
+                end
+            end
+        end
+        // hd1 with hd0's own take folded in: same class, one threshold up.
+        logic oc_same;
+        logic oc_hi1;
+        logic oc_lo1;
+        assign oc_same = |(ev_path_d[gw][0] & ev_path_d[gw][1]);
+        assign oc_hi1  = oc_same ? oc_p3[1] : oc_p2[1];
+        assign oc_lo1  = oc_same ? oc_p2[1] : oc_p1_h1;
+        assign ev_occ_d[gw][0] = oc_inc[0] ? oc_p3[0] : oc_p2[0];
+        assign ev_occ_d[gw][1] = oc_inc[1] ? oc_hi1   : oc_lo1;
 
         // ---- the intra-face same-warp bypass (record B) --------------------
         // hd1 read against hd0's own effects: hd0 is exactly the instruction
@@ -2440,8 +2479,8 @@ module warp_scheduler #(
         // selects it exactly as it selects a winner's. Its RANK half
         // (`run && !fl_flush`):
         // nothing consumes eligibility on a frozen or a flush cycle -- the
-        // pop, the one-hot register and `do_decide` are `pick_en`-gated; the
-        // arrival (`arr_oh_d`, `dg_arr_q`), the shadow set, the barrier plane
+        // pop, the one-hot register and the validity are `pick_en`-gated; the
+        // arrival (`arr_oh_q`, `dg_arr_q`), the shadow set, the barrier plane
         // (`arrived_d`) and the diagnostics are `run`-gated and flush-cleared;
         // and the committed-eligible bit the conjunction reads (`ev_ok_q`,
         // and the `ev_valid_q` inside it) is itself flush-cleared, so the
@@ -2800,7 +2839,7 @@ module warp_scheduler #(
     //
     // The common encoder's zero-in/zero-out clause is paired with its own
     // reduction, as its contract requires: `any_hi` selects between the two
-    // encodes, and `issue_any` qualifies the decision.
+    // encodes, and the eligibility OR qualifies the decision.
     logic [NUM_WARPS-1:0] elig_hi;    // eligible at or past the pointer
     logic [NUM_WARPS-1:0] pick_hi;
     logic [NUM_WARPS-1:0] pick_lo;
@@ -2823,14 +2862,6 @@ module warp_scheduler #(
         .out_oh (pick_lo)
     );
 
-    logic issue_any;
-    assign issue_any = |elig;
-
-    // One-hot or all-zero: `pick_hi` is all-zero exactly when `any_hi` is
-    // clear, so the OR never merges two winners.
-    logic [NUM_WARPS-1:0] sel_oh;
-    assign sel_oh = pick_hi | ({NUM_WARPS{!any_hi}} & pick_lo);
-
     // The cycle decides at all. A FLUSH cycle decides nothing: the §4.8.1
     // cascade is discarding the pipeline, and a decision taken on it would pop
     // a buffer entry whose record is cleared at the same edge — the
@@ -2838,27 +2869,77 @@ module warp_scheduler #(
     // drives the inhibit and the flush together (steps 2 and 3 are one cycle),
     // so this term is belt and braces for the half of that contract the
     // inhibit does not cover.
-    logic do_decide;
     logic pick_en;
-    assign pick_en   = run && !fl_flush;
-    assign do_decide = pick_en && issue_any;
+    assign pick_en = run && !fl_flush;
 
-    // The buffer pop is a SELECT-rank pulse: the winner's buffer must advance
-    // its pair before the next selection, which is what lets one warp issue on
-    // consecutive cycles.
-    // `pick_en`, not `do_decide`: `sel_oh` is all-zero when nothing is
-    // eligible, so the 8-way OR behind `do_decide` adds nothing to the pop
-    // but a level and a broadcast (measured fanout 122 with 1.1 ns of wire
-    // on the hop into the pop) in the pick's tail.
-    assign hd_pop = pick_en ? sel_oh : {NUM_WARPS{1'b0}};
-
+    // THE PICK ONE-HOT — `pick_hi | (!any_hi & pick_lo)`, one-hot or all-zero
+    // since `pick_hi` is all-zero exactly when `any_hi` is clear — IS NEVER A
+    // SHARED NODE. Every consumer is a capture flop (or the pop port), and
+    // each takes its OWN copy of the pick ANDed with its own qualifier as ONE
+    // kept node: a final LUT with a single fanout is packed into its flop's
+    // ALM by the fitter (a zero-length hop), while a final LUT shared between
+    // two captures is packed into one of them and routed to the other — a
+    // 0.6-1.0 ns hop on every shared capture of the select recurrence, more
+    // than the recurrence's whole deficit at 150 MHz. `keep` holds the copies
+    // apart through synthesis, whose duplicate-logic removal would otherwise
+    // fold them back into one shared node. The qualifiers are early (a
+    // registered live plane bit, `run`, the flush), so each copy is one
+    // 3-to-5-input LUT and the pick is exactly one level deeper than the
+    // encoders at every capture.
+    //
     // NO WINNER-FIELD COLLECTION HAPPENS HERE. The one-hot registers RAW, the
     // per-warp `lv_*` planes register beside it, and the AND-OR that reduces
     // them to the record's facts runs on the following cycle (`rec_*`), off
-    // the pick's tail entirely. The only consumers of `sel_oh` left in this
-    // cycle are the pop above, the one-hot/validity registers, the barrier
-    // arrival and shadow-set single-AND writes, the release's one-bit late
-    // select and the per-warp diagnostic override — each one gate level.
+    // the pick's tail entirely. The consumers are the pop, the one-hot /
+    // decision-vector / pop-history registers, the barrier arrival and the
+    // shadow set (single ANDs), the release's per-warp late arrival and the
+    // diagnostic's arrival capture — each one gate level.
+    (* keep = 1 *) logic [NUM_WARPS-1:0] sel_pop_k;   // -> `hd_pop`
+    (* keep = 1 *) logic [NUM_WARPS-1:0] sel_wr_k;    // -> `wr_sel_oh_q`
+    (* keep = 1 *) logic [NUM_WARPS-1:0] sel_ws_k;    // -> `wsel_q`
+    (* keep = 1 *) logic [NUM_WARPS-1:0] sel_pp_k;    // -> `pop_prev_q`
+    (* keep = 1 *) logic [NUM_WARPS-1:0] sel_arr_k;   // -> `arr_oh_q`
+    (* keep = 1 *) logic [NUM_WARPS-1:0] sel_bar_k;   // -> the arrival plane
+    (* keep = 1 *) logic [NUM_WARPS-1:0] sel_dga_k;   // -> `dg_arr_q`
+    (* keep = 1 *) logic [NUM_WARPS-1:0] sel_shd_k;   // -> the shadow set
+    always_comb begin
+        for (int unsigned w = 0; w < NUM_WARPS; w++) begin
+            sel_pop_k[w] = pick_en && (pick_hi[w] || (!any_hi && pick_lo[w]));
+            sel_wr_k[w]  = pick_hi[w] || (!any_hi && pick_lo[w]);
+            sel_ws_k[w]  = pick_hi[w] || (!any_hi && pick_lo[w]);
+            sel_pp_k[w]  = pick_hi[w] || (!any_hi && pick_lo[w]);
+            sel_arr_k[w] = pick_en && lv_barrier[w]
+                        && (pick_hi[w] || (!any_hi && pick_lo[w]));
+            sel_bar_k[w] = pick_en && lv_barrier[w]
+                        && (pick_hi[w] || (!any_hi && pick_lo[w]));
+            sel_dga_k[w] = lv_barrier[w]
+                        && (pick_hi[w] || (!any_hi && pick_lo[w]));
+            sel_shd_k[w] = run && lv_shadow_set[w]
+                        && (pick_hi[w] || (!any_hi && pick_lo[w]));
+        end
+    end
+
+    // "Anything eligible", likewise one kept copy per capture: the
+    // validity replica bank, the record's validity and (inverted, so the
+    // flop's LUT absorbs the NOT) the decision vector's no-decision column.
+    (* keep = 1 *) logic [NUM_WARPS-1:0] any_x_k;     // -> `wr_valid_x_q`
+    (* keep = 1 *) logic                 any_wv_k;    // -> `wr_valid_q`
+    (* keep = 1 *) logic                 none_ws_k;   // -> `wsel_q[PK_NONE]`
+    always_comb begin
+        for (int unsigned w = 0; w < NUM_WARPS; w++) begin
+            any_x_k[w] = |elig;
+        end
+        any_wv_k  = |elig;
+        none_ws_k = !(|elig);
+    end
+
+    // The buffer pop is a SELECT-rank pulse: the winner's buffer must advance
+    // its pair before the next selection, which is what lets one warp issue on
+    // consecutive cycles. Qualified by `pick_en` alone: the pick is all-zero
+    // when nothing is eligible, so an "anything eligible" OR would add a level
+    // and a broadcast (measured fanout 122 with 1.1 ns of wire on the hop into
+    // the pop) in the pick's tail for nothing.
+    assign hd_pop = sel_pop_k;
 
     // =========================================================================
     // Select-rank state updates
@@ -2871,7 +2952,7 @@ module warp_scheduler #(
                                               : {NUM_WARPS{1'b0}};
     assign active_d  = lch_valid ? lch_warps : (active_q & ~deact_oh);
     assign arrived_d = fl_flush ? {NUM_WARPS{1'b0}}
-                     : run     ? (barrier_scan | (sel_oh & lv_barrier))
+                     : run     ? (barrier_scan | sel_bar_k)
                                : barrier_arrived_q;
 
     // The §4.9 release equality, both polarities early. `arr_base` is
@@ -2903,13 +2984,10 @@ module warp_scheduler #(
                    && ((arr_cnt + WCNT_ONE) == active_cnt);
 
     // The one late term: did the winner arrive at a barrier this cycle? Kept
-    // PER WARP — one AND behind `sel_oh` per bit, no 8-way OR in the pick's
-    // tail — and reduced where the release reads it. A one-hot winner means
-    // at most one bit is set. `sel_oh` is all-zero when nothing is eligible,
-    // so `run && !fl_flush` is the whole of `do_decide` this needs.
-    logic [NUM_WARPS-1:0] arr_oh_d;
-    assign arr_oh_d = (run && !fl_flush) ? (sel_oh & lv_barrier)
-                                         : {NUM_WARPS{1'b0}};
+    // PER WARP — one AND inside the pick's own capture LUT per bit, no 8-way
+    // OR in the pick's tail — and reduced where the release reads it. A
+    // one-hot winner means at most one bit is set, and the pick is all-zero
+    // when nothing is eligible, so `pick_en` is the whole qualifier.
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -2919,7 +2997,7 @@ module warp_scheduler #(
         end else begin
             eq_noarr_q <= eq_noarr;
             eq_arr_q   <= eq_arr;
-            arr_oh_q   <= arr_oh_d;
+            arr_oh_q   <= sel_arr_k;
         end
     end
 
@@ -2950,7 +3028,7 @@ module warp_scheduler #(
 
     // Barrier arrivals (§4.9). Release first, then this cycle's arrival, so a
     // warp arriving on a release cycle stays parked for the next wave. The
-    // arrival needs no mux at all — `sel_oh` is one-hot and `lv_barrier` is
+    // arrival needs no mux at all — the pick is one-hot and `lv_barrier` is
     // the per-warp live predicate — which is what lets it stay a select-rank
     // write and keeps the barrier out of the bypass list entirely.
     always_ff @(posedge clk) begin
@@ -2969,7 +3047,7 @@ module warp_scheduler #(
         end else begin
             shadow_q <= (shadow_q
                          & ~(((bs_clear | rdz_clear) & ~rc_hold) | rc_clear))
-                      | (run ? (sel_oh & lv_shadow_set) : {NUM_WARPS{1'b0}});
+                      | sel_shd_k;
         end
     end
 
@@ -2987,14 +3065,16 @@ module warp_scheduler #(
         end
     end
 
-    // The pop history the verdict-pair select reads. Registered from the pop
-    // pulse itself, so a frozen cycle (which pops nothing and re-evaluates
-    // nothing) leaves the pair and the history describing the same face.
+    // The pop history the verdict-pair select reads: the pop pulse itself,
+    // registered (a flush cycle pops nothing, and the flush clears the
+    // history, so `run` and the pick's own copy are the whole of it). A
+    // frozen cycle (which pops nothing and re-evaluates nothing) leaves the
+    // pair and the history describing the same face.
     always_ff @(posedge clk) begin
         if (!rst_n || fl_flush) begin
             pop_prev_q <= '0;
         end else if (run) begin
-            pop_prev_q <= hd_pop;
+            pop_prev_q <= sel_pp_k;
         end
     end
 
@@ -3053,29 +3133,27 @@ module warp_scheduler #(
     // overrides its scan outcome: ISSUED, except a BARRIER arrival, which is
     // recorded as AT_BARRIER (the warp both issued and parked — the sim's
     // label for that cycle too). The raw inputs register in the pick cycle —
-    // every warp's scan outcome, the pop one-hot (`hd_pop`, "selected THIS
-    // cycle" — its own register, cleared by a flush where the no-reset
-    // one-hot holds), and the arrival per warp (`sel_oh & lv_barrier`, captured
-    // directly because the §4.9 release can clear `barrier_q` at the very
-    // edge the last arriver sets it) — and the code is one LUT of flops the
-    // cycle after.
+    // every warp's scan outcome and the arrival per warp (the pick ANDed
+    // with `lv_barrier`, captured directly because the §4.9 release can clear
+    // `barrier_q` at the very edge the last arriver sets it) — and the code
+    // is one LUT of flops the cycle after. "Selected THIS cycle" is read from
+    // the decision vector's warp columns: `wsel_q[NUM_WARPS-1:0]` takes the
+    // pick under the same gate a dedicated register would, and a flush
+    // clears it the same way, so it IS that register.
     // Both ranks advance under `run` only, so the freeze holds both and the
     // report lags the decision by exactly one run cycle; a flush clears both.
     logic [NUM_WARPS-1:0][issue_pkg::OUTCOME_W-1:0] dg_outc_q;
-    logic [NUM_WARPS-1:0]                           dg_sel_q;
     logic [NUM_WARPS-1:0]                           dg_arr_q;
     always_ff @(posedge clk) begin
         if (!rst_n || fl_flush) begin
             dg_outc_q <= '0;
-            dg_sel_q  <= '0;
             dg_arr_q  <= '0;
             diag_q    <= '0;
         end else if (run) begin
             dg_outc_q <= outc;
-            dg_sel_q  <= hd_pop;
-            dg_arr_q  <= sel_oh & lv_barrier;
+            dg_arr_q  <= sel_dga_k;
             for (int unsigned w = 0; w < NUM_WARPS; w++) begin
-                if (dg_sel_q[w]) begin
+                if (wsel_q[w]) begin
                     diag_q[w] <= dg_arr_q[w] ? issue_pkg::ISO_AT_BARRIER
                                              : issue_pkg::ISO_ISSUED;
                 end else begin
@@ -3099,14 +3177,16 @@ module warp_scheduler #(
         end
     end
 
-    // The winner record.
+    // The winner record's validity: "anything was eligible" on a pick cycle
+    // (a flush cycle clears it, so `run` and the eligibility OR are the whole
+    // of the decision), each flop off its own kept copy of the OR.
     always_ff @(posedge clk) begin
         if (!rst_n || fl_flush) begin
             wr_valid_q   <= 1'b0;
             wr_valid_x_q <= '0;
         end else if (run) begin
-            wr_valid_q   <= do_decide;
-            wr_valid_x_q <= {NUM_WARPS{do_decide}};
+            wr_valid_q   <= any_wv_k;
+            wr_valid_x_q <= any_x_k;
         end
     end
 
@@ -3126,7 +3206,7 @@ module warp_scheduler #(
         // enable needs no 8-way OR of the eligibility vector in the pick's
         // tail.
         if (pick_en) begin
-            wr_sel_oh_q <= sel_oh;
+            wr_sel_oh_q <= sel_wr_k;
         end
     end
 
@@ -3134,14 +3214,14 @@ module warp_scheduler #(
     // fold (see the declaration). RESET AND FLUSH LAND ON THE NO-DECISION
     // COLUMN, which is what `wr_valid_q` clearing means in the unfolded form,
     // and the write enable is the one-hot's so the two stay the same fact:
-    // `sel_oh` is all-zero exactly when nothing was eligible, so `!issue_any`
-    // sets the no-decision bit on exactly those cycles and the vector is
-    // one-hot on every cycle.
+    // the pick is all-zero exactly when nothing was eligible, so "nothing
+    // eligible" sets the no-decision bit on exactly those cycles and the
+    // vector is one-hot on every cycle.
     always_ff @(posedge clk) begin
         if (!rst_n || fl_flush) begin
             wsel_q <= {1'b1, {NUM_WARPS{1'b0}}};
         end else if (pick_en) begin
-            wsel_q <= {!issue_any, sel_oh};
+            wsel_q <= {none_ws_k, sel_ws_k};
         end
     end
 
