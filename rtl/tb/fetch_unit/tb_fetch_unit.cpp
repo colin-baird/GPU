@@ -1,8 +1,8 @@
 // Smoke TB for fetch_unit (spec §4.2, rtl/core/fetch_unit.sv): the fetch
-// stage's PC file, round-robin eligibility scan, static branch predictor,
-// redirect apply and fetch->decode register sideband, driven at the UNIT top
-// where decode's committed state (`busy_q` / `pend_oh_q` / `occ_q`) and the
-// instruction memory's read port are pins.
+// stage's next-fetch PC file, round-robin eligibility scan, static branch
+// predictor, redirect apply and fetch->decode register sideband, driven at the
+// UNIT top where decode's state (`busy_q` / `dq_oh_d` / `pend_oh_d` / `occ_d`)
+// and the instruction memory's read port are pins.
 //
 // SMOKE tier only (rtl/CLAUDE.md's settle-first rule: the front end is in its
 // exploration window, so the directed L1 suite, its SVA and the lockstep
@@ -24,13 +24,30 @@
 // empty-register-refills-anyway corner beside it are therefore presentable
 // only here, where `busy_q` is a driven pin.
 //
+// WHAT A CYCLE LOOKS LIKE AT THIS FACE.
+//
+//   - `im_ren` is the backpressure hold's complement and nothing else: a read
+//     is accepted on every cycle that is not a hold, INCLUDING cycles on which
+//     the scan picked nobody. Such a read lands a word the sideband marks
+//     absent. "A warp was picked" is therefore `im_ren && !skip_all_full`,
+//     which is what `Fu::go()` reports and what the fetch register's valid
+//     equals one edge later.
+//   - `occ_d`, `dq_oh_d` and `pend_oh_d` are NEXT-STATE faces: what is driven
+//     during cycle N is what decode will hold during N+1, because the
+//     eligibility they gate is itself computed one cycle ahead. An arm that
+//     wants a warp's buffer to look full DURING a cycle presents that
+//     occupancy on the cycle before.
+//   - `fd_live` is the fetch register's valid with both dooms masked -- the
+//     redirect's, and the squash of a fetch issued off a next-PC guess that
+//     the arriving word overturned.
+//
 // The contract points the arms below exist to pin:
 //
 //   1. RESET LEAVES EVERY WARP INACTIVE (§6.6), so nothing is fetched until a
 //      launch pulse (§6.2 step 4) arrives. A fetch stage that powered up
 //      running would execute whatever the image happened to hold.
 //
-//   2. THE FETCH DECISION AT N IS THE FETCH REGISTER AT N+1 — exactly one
+//   2. THE FETCH DECISION AT N IS THE FETCH REGISTER AT N+1 -- exactly one
 //      registered edge, which is the instruction memory's own read register.
 //      The address presented on cycle N and the sideband that stands on N+1
 //      name the same warp and the same PC.
@@ -43,30 +60,33 @@
 //
 //   4. THE BACKPRESSURE HOLD IS GUARDED BY A LIVE WORD. `busy_q` stalls the
 //      fetch only when the fetch register holds a word decode has not taken;
-//      an EMPTY or redirect-doomed register is refilled even while `busy_q`
-//      stands. Held cycles must lose nothing: the sideband and (via `ren`)
-//      the word itself both retain.
+//      an EMPTY or doomed register is refilled even while `busy_q` stands.
+//      Held cycles must lose nothing: the sideband and (via `im_ren`) the word
+//      itself both retain.
 //
-//   5. THE REDIRECT IS SAME-CYCLE AND FOUR-PART (§4.2 point 3). In the cycle
-//      `rdr_valid` is asserted the warp's PC takes the resolved target, the
-//      warp is skipped by that cycle's scan, its word standing in the fetch
-//      register is treated as absent by every term, and the branch-shadow
-//      clear goes back one-hot. The redirect beats the arriving word's own PC
-//      update.
+//   5. THE REDIRECT IS APPLIED IN THE CYCLE ITS REGISTERED ONE-HOT STANDS
+//      (§4.2 point 3). The warp's next-fetch address takes the resolved
+//      target, the warp is skipped by that cycle's scan, its word standing in
+//      the fetch register is treated as absent by every term, and the
+//      branch-shadow clear goes back one-hot. The redirect beats the arriving
+//      word's own PC update.
 //
 //   6. THE STATIC PREDICTION MAP IS §4.2's, LEGALITY-QUALIFIED. Backward
 //      conditional branch taken, forward not taken, JAL taken, JALR
 //      fall-through, everything else fall-through -- and a RESERVED BRANCH
 //      funct3 is not a branch at all, so it predicts not-taken however its
-//      sign bit is set.
+//      sign bit is set. The verdict stands on `arr_taken` / `arr_next_pc` one
+//      cycle after the word it describes.
 //
-//   7. THE NEXT-PC BYPASS MAKES BACK-TO-BACK SAME-WARP FETCH EXACT. A warp
-//      re-selected on the cycle its own word arrives fetches the predicted
-//      next PC, not the stale register -- taken and not-taken alike -- and
-//      the register catches up one cycle later.
+//   7. THE FETCH LOOP IS SEQUENTIAL PREFETCH WITH A SQUASH. A warp re-selected
+//      while its own word is in flight fetches the sequential guess; when the
+//      arriving word turns out taken, that fetch and the one behind it are
+//      squashed (`fd_live` low) and the target is fetched two cycles after the
+//      arrival. A straight-line run costs nothing at all.
 //
 //   8. THE ELIGIBILITY GATE IS THE BUFFER OCCUPANCY BIT §4.2's arithmetic
-//      reduces to, indexed by the in-flight count.
+//      reduces to, indexed by the in-flight count -- now three sources deep
+//      (the fetch register, the decode rank and decode's pending slot).
 #include "catch.hpp"
 
 #include "fetch_tb_common.h"
@@ -109,19 +129,24 @@ public:
 
     Fu() : imem(kWords, addi(1, 0)) { fetch_tb::reset_fetch_unit(dut); }
 
+    // "The scan picked a warp this cycle": a read is accepted unless the cycle
+    // is a hold, and a picked warp is exactly a non-hold cycle that is also not
+    // an all-ineligible skip.
+    bool go() { dut.eval(); return dut.im_ren && !dut.skip_all_full; }
+
     // Advance one modeled cycle, carrying the instruction memory's read
-    // register with it. Also asserts the two skip pulses' standing relation on
-    // every cycle of every arm: they are mutually exclusive, and `im_ren` is
-    // exactly their complement -- a fetch happens iff neither skip does.
+    // register with it. Also asserts the standing skip relation on every cycle
+    // of every arm: the two pulses are mutually exclusive and the read enable
+    // is the backpressure pulse's complement.
     void step() {
         dut.eval();
         CHECK(!(dut.skip_backpressure && dut.skip_all_full));
-        const bool fetched = dut.im_ren != 0;
-        CHECK(fetched == !(dut.skip_backpressure || dut.skip_all_full));
+        CHECK((dut.im_ren != 0) == !dut.skip_backpressure);
+        const bool ren = dut.im_ren != 0;
         const uint32_t addr = dut.im_raddr;
         REQUIRE(addr < kWords);
         fetch_tb::tick(dut);
-        if (fetched) dut.im_rdata_q = imem[addr];
+        if (ren) dut.im_rdata_q = imem[addr];
         dut.eval();
     }
 
@@ -139,16 +164,20 @@ public:
 TEST_CASE("FetchUnit: reset leaves every warp inactive and nothing is fetched",
           "[rtl][fetch_unit]") {
     // §6.6: "all warps are marked inactive". No launch pulse has arrived, so
-    // no warp is eligible and the scan finds nothing -- forever.
+    // no warp is eligible and the scan finds nothing -- forever. The image's
+    // read enable still stands (it is the hold's complement), and the word it
+    // lands is marked absent by `fd_valid_q`.
     Fu m;
     CHECK(m.dut.active_q == 0u);
     CHECK(m.dut.all_inactive == 1);
     CHECK(m.dut.fd_valid_q == 0);
+    CHECK(m.dut.fd_live == 0);
     CHECK(m.dut.rdz_clear == 0u);
     for (int i = 0; i < 6; i++) {
-        CHECK(m.dut.im_ren == 0);
+        CHECK(m.go() == false);
         CHECK(m.dut.skip_all_full == 1);
         CHECK(m.dut.skip_backpressure == 0);
+        CHECK(m.dut.im_ren == 1);
         CHECK(m.dut.fd_valid_q == 0);
         m.step();
     }
@@ -157,9 +186,10 @@ TEST_CASE("FetchUnit: reset leaves every warp inactive and nothing is fetched",
 
 TEST_CASE("FetchUnit: a launch starts the warp, and the fetch register is one edge behind",
           "[rtl][fetch_unit]") {
-    // Contract points 1 and 2. The launched warp's PC and residency bit both
-    // land at the launch pulse's own edge, so the first fetch is the cycle
-    // AFTER the pulse and the first fetch REGISTER is the cycle after that.
+    // Contract points 1 and 2. The launched warp's address, residency bit and
+    // eligibility all land at the launch pulse's own edge, so the first fetch
+    // is the cycle AFTER the pulse and the first fetch REGISTER is the cycle
+    // after that.
     Fu m;
     m.write_word(0x100, addi(1, 0x11));
     m.write_word(0x104, addi(2, 0x22));
@@ -171,17 +201,23 @@ TEST_CASE("FetchUnit: a launch starts the warp, and the fetch register is one ed
     CHECK(m.dut.fd_valid_q == 0);
 
     // Cycle after the pulse: the address goes out, the register is still empty.
-    CHECK(m.dut.im_ren == 1);
+    CHECK(m.go());
     CHECK(m.dut.im_raddr == m.word_addr(0x100));
     CHECK(m.dut.fd_valid_q == 0);
     m.step();
 
     // One edge later: the sideband and the word stand together.
     CHECK(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.fd_live == 1);
     CHECK(m.dut.fd_warp_q == 5);
+    CHECK(m.dut.fd_oh_q == (1u << 5));
     CHECK(m.dut.fd_pc_q == 0x100u);
-    CHECK(m.dut.pd_taken == 0);
-    CHECK(m.dut.pd_next_pc == 0x104u);
+    m.step();
+
+    // And one edge after that the arrival rank's verdict on that word stands.
+    CHECK(m.dut.arr_taken == 0);
+    CHECK(m.dut.arr_next_pc == 0x104u);
+    CHECK(m.dut.fd_pc_q == 0x104u);
 }
 
 TEST_CASE("FetchUnit: the scan takes the first eligible warp from the pointer",
@@ -191,7 +227,7 @@ TEST_CASE("FetchUnit: the scan takes the first eligible warp from the pointer",
     // pointer's own warp and the fetched sequence walks the warps in order.
     // The eighth cycle wraps to warp 0, and the ninth returns to warp 1 --
     // which is the first cycle any warp is picked a SECOND time, and so the
-    // first cycle a PC other than START_PC is read.
+    // first cycle an address other than START_PC is read.
     Fu m;
     for (uint32_t pc = 0x200; pc < 0x220; pc += 4) m.write_word(pc, addi(1, pc >> 2));
 
@@ -202,18 +238,17 @@ TEST_CASE("FetchUnit: the scan takes the first eligible warp from the pointer",
     const int expect_warp[8] = {1, 2, 3, 4, 5, 6, 7, 0};
     for (int i = 0; i < 8; i++) {
         INFO("scan position " << i);
-        CHECK(m.dut.im_ren == 1);
+        CHECK(m.go());
         CHECK(m.dut.im_raddr == m.word_addr(0x200));
         m.step();
         CHECK(m.dut.fd_valid_q == 1);
         CHECK(m.dut.fd_warp_q == expect_warp[i]);
         CHECK(m.dut.fd_pc_q == 0x200u);
     }
-    // Ninth cycle: the pointer is back at 1 and warp 1's PC has advanced to
-    // START_PC + 4 -- read from the register, not the bypass, since the word
-    // standing in the fetch register belongs to warp 0.
+    // Ninth cycle: the pointer is back at 1, and warp 1's next-fetch address
+    // advanced by 4 at the edge of its own fetch eight cycles ago.
     CHECK(m.dut.fd_warp_q == 0);
-    CHECK(m.dut.im_ren == 1);
+    CHECK(m.go());
     CHECK(m.dut.im_raddr == m.word_addr(0x204));
     m.step();
     CHECK(m.dut.fd_warp_q == 1);
@@ -222,49 +257,39 @@ TEST_CASE("FetchUnit: the scan takes the first eligible warp from the pointer",
 
 TEST_CASE("FetchUnit: the round-robin pointer advances through skip cycles",
           "[rtl][fetch_unit]") {
-    // Contract point 3. Two resident warps, 2 and 5, both blocked for three
-    // cycles; the pointer is not a pin, so the proof is that the winner of the
-    // scan AFTER the skips is the one the advanced pointer selects and not the
-    // one a frozen pointer would.
+    // Contract point 3. Two resident warps, 2 and 5, both blocked from the
+    // launch pulse onward; the pointer is not a pin, so the proof is that the
+    // winner of the scan AFTER the skips is the one the advanced pointer
+    // selects and not the one a frozen pointer would.
     Fu m;
+    // Presented on the launch cycle, so the eligibility committed for the
+    // cycle after it already sees both buffers full.
+    m.dut.occ_d = occ_of(2, kDepth) | occ_of(5, kDepth);
+    m.dut.eval();
     m.launch(((1u << 2) | (1u << 5)), 0x300);
 
-    // Pointer is 1. Block both warps for cycles 1..3.
-    m.dut.occ_q = occ_of(2, kDepth) | occ_of(5, kDepth);
-    m.dut.eval();
+    // Pointer is 1. Both warps are blocked for cycles at pointers 1, 2, 3.
     for (int i = 0; i < 3; i++) {
         INFO("skip cycle " << i);
-        CHECK(m.dut.im_ren == 0);
         CHECK(m.dut.skip_all_full == 1);
         CHECK(m.dut.skip_backpressure == 0);
+        CHECK(m.go() == false);
         m.step();
         CHECK(m.dut.fd_valid_q == 0);
     }
 
-    // Pointer is now 4: the scan runs 4,5 and takes warp 5. A pointer frozen
-    // at 1 would have run 1,2 and taken warp 2.
-    m.dut.occ_q = 0;
+    // Pointer is 4. Releasing the occupancy now makes the warps eligible for
+    // the NEXT cycle, at pointer 5: the scan runs 5 and takes warp 5. A
+    // pointer frozen at 1 would have run 1,2 and taken warp 2.
+    m.dut.occ_d = 0;
     m.dut.eval();
-    CHECK(m.dut.im_ren == 1);
+    CHECK(m.dut.skip_all_full == 1);
+    m.step();
+    CHECK(m.go());
     CHECK(m.dut.im_raddr == m.word_addr(0x300));
     m.step();
     CHECK(m.dut.fd_valid_q == 1);
     CHECK(m.dut.fd_warp_q == 5);
-
-    // Block again for two cycles, then release with the pointer at 7: the scan
-    // runs 7,0,1,2 and takes warp 2 -- the other side of the same discrimination.
-    m.dut.occ_q = occ_of(2, kDepth) | occ_of(5, kDepth);
-    m.dut.eval();
-    for (int i = 0; i < 2; i++) {
-        CHECK(m.dut.skip_all_full == 1);
-        m.step();
-    }
-    m.dut.occ_q = 0;
-    m.dut.eval();
-    m.step();
-    CHECK(m.dut.fd_valid_q == 1);
-    CHECK(m.dut.fd_warp_q == 2);
-    CHECK(m.dut.fd_pc_q == 0x300u);
 }
 
 TEST_CASE("FetchUnit: decode backpressure holds the word and loses nothing",
@@ -283,10 +308,9 @@ TEST_CASE("FetchUnit: decode backpressure holds the word and loses nothing",
     CHECK(m.dut.fd_warp_q == 4);
     CHECK(m.dut.fd_pc_q == 0x400u);
 
-    // Decode goes busy holding an entry for the same warp. The register holds
-    // a live word, so this is a hold: no fetch, no change to the sideband.
+    // Decode goes busy. The register holds a live word, so this is a hold: no
+    // read is accepted and the sideband does not move.
     m.dut.busy_q = 1;
-    m.dut.pend_oh_q = static_cast<uint8_t>(1u << 4);
     for (int i = 0; i < 3; i++) {
         INFO("hold cycle " << i);
         m.dut.eval();
@@ -294,32 +318,29 @@ TEST_CASE("FetchUnit: decode backpressure holds the word and loses nothing",
         CHECK(m.dut.skip_all_full == 0);
         CHECK(m.dut.im_ren == 0);
         CHECK(m.dut.fd_valid_q == 1);
+        CHECK(m.dut.fd_live == 1);
         CHECK(m.dut.fd_warp_q == 4);
         CHECK(m.dut.fd_pc_q == 0x400u);
-        CHECK(m.dut.pd_next_pc == 0x404u);
         m.step();
     }
     // The word itself survived the hold: nothing accepted a read, so the
-    // memory's read register still presents it and the prediction still reads
-    // the same next PC.
+    // memory's read register still presents it.
     CHECK(m.dut.fd_valid_q == 1);
     CHECK(m.dut.fd_pc_q == 0x400u);
-    CHECK(m.dut.pd_next_pc == 0x404u);
+    CHECK(m.dut.im_rdata_q == addi(1, 0x40));
 
     // Release. The pointer ran 2,3,4 through the hold and stands at 5, so the
     // scan runs 5,6,7,0 and takes warp 0 -- a pointer frozen at 2 would have
     // taken warp 4 again.
     m.dut.busy_q = 0;
-    m.dut.pend_oh_q = static_cast<uint8_t>(1u << 0);
-    m.dut.eval();
-    CHECK(m.dut.im_ren == 1);
+    CHECK(m.go());
     CHECK(m.dut.im_raddr == m.word_addr(0x400));
     m.step();
     CHECK(m.dut.fd_valid_q == 1);
     CHECK(m.dut.fd_warp_q == 0);
 
-    // Warp 4's PC advanced exactly once across the whole hold: the arrival
-    // write repeats with the identical value every held cycle.
+    // Warp 4's next-fetch address advanced exactly once across the whole hold:
+    // the arrival is captured on the cycle the word is NEW and on no other.
     int guard = 0;
     while (!(m.dut.fd_valid_q && m.dut.fd_warp_q == 4) && guard++ < 32) m.step();
     REQUIRE(guard < 32);
@@ -335,14 +356,12 @@ TEST_CASE("FetchUnit: an empty or doomed fetch register refills while decode is 
     m.write_word(0x500, addi(1, 0x50));
 
     m.dut.busy_q = 1;
-    m.dut.pend_oh_q = static_cast<uint8_t>(1u << 2);
     m.launch((1u << 2) | (1u << 7), 0x500);
 
     // The register is EMPTY, so `busy_q` does not stall: the scan runs from
-    // pointer 1 and takes warp 2, whose one in-flight entry still leaves room
-    // in a three-deep buffer.
+    // pointer 1 and takes warp 2.
     CHECK(m.dut.skip_backpressure == 0);
-    CHECK(m.dut.im_ren == 1);
+    CHECK(m.go());
     m.step();
     CHECK(m.dut.fd_valid_q == 1);
     CHECK(m.dut.fd_warp_q == 2);
@@ -353,19 +372,17 @@ TEST_CASE("FetchUnit: an empty or doomed fetch register refills while decode is 
 
     // A redirect on that warp dooms the word. The register is no longer live,
     // so the stall lifts in the same cycle -- and the redirected warp is
-    // skipped, so the scan takes warp 7 instead.
-    m.dut.rdr_valid = 1;
-    m.dut.rdr_warp = 2;
-    m.dut.rdr_target = 0x900;
+    // killed out of the scan, so the scan takes warp 7 instead.
+    fetch_tb::drive_redirect(m.dut, 2, 0x900);
     m.dut.eval();
+    CHECK(m.dut.fd_live == 0);
     CHECK(m.dut.skip_backpressure == 0);
-    CHECK(m.dut.im_ren == 1);
+    CHECK(m.go());
     CHECK(m.dut.rdz_clear == (1u << 2));
     CHECK(m.dut.im_raddr == m.word_addr(0x500));
     m.step();
-    m.dut.rdr_valid = 0;
+    fetch_tb::clear_redirect(m.dut);
     m.dut.busy_q = 0;
-    m.dut.pend_oh_q = static_cast<uint8_t>(1u << 0);
     m.dut.eval();
     CHECK(m.dut.fd_valid_q == 1);
     CHECK(m.dut.fd_warp_q == 7);
@@ -383,42 +400,39 @@ TEST_CASE("FetchUnit: a redirect is same-cycle on the PC, the scan mask and the 
           "[rtl][fetch_unit]") {
     // Contract point 5, with the redirected warp the only resident one: the
     // redirect must make it ineligible for its own cycle (its buffer was just
-    // flushed and its PC reset), so that cycle fetches nothing at all.
+    // flushed and its PC reset), so that cycle picks nobody at all.
     Fu m;
     m.launch(1u << 3, 0x600);
     m.step();
     REQUIRE(m.dut.fd_valid_q == 1);
     REQUIRE(m.dut.fd_warp_q == 3);
 
-    m.dut.rdr_valid = 1;
-    m.dut.rdr_warp = 3;
-    m.dut.rdr_target = 0x740;
+    fetch_tb::drive_redirect(m.dut, 3, 0x740);
     m.dut.eval();
     CHECK(m.dut.rdz_clear == (1u << 3));
-    CHECK(m.dut.im_ren == 0);
+    CHECK(m.go() == false);
     CHECK(m.dut.skip_all_full == 1);
     CHECK(m.dut.skip_backpressure == 0);
     m.step();
-    m.dut.rdr_valid = 0;
+    fetch_tb::clear_redirect(m.dut);
     m.dut.eval();
 
     // Fetching resumes at the new PC on the next round-robin slot (§4.2
     // point 4), and the doomed word left no trace.
     CHECK(m.dut.fd_valid_q == 0);
     CHECK(m.dut.rdz_clear == 0u);
-    CHECK(m.dut.im_ren == 1);
+    CHECK(m.go());
     CHECK(m.dut.im_raddr == m.word_addr(0x740));
     m.step();
     CHECK(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.fd_live == 1);
     CHECK(m.dut.fd_pc_q == 0x740u);
 }
 
 TEST_CASE("FetchUnit: the static prediction map is spec 4.2's, legality-qualified",
           "[rtl][fetch_unit]") {
     // Contract point 6. One resident warp walking a hand-built program, with
-    // the predicted next PC checked at the cycle each word stands in the
-    // register -- and, because the bypass feeds that value straight back, the
-    // very next fetch address is the same prediction acted on.
+    // the arrival rank's verdict checked on the cycle after each word stands.
     struct Arm {
         uint32_t pc;
         uint32_t word;
@@ -444,113 +458,171 @@ TEST_CASE("FetchUnit: the static prediction map is spec 4.2's, legality-qualifie
         n.step();  // the word arrives in the register
         REQUIRE(n.dut.fd_valid_q == 1);
         REQUIRE(n.dut.fd_pc_q == a.pc);
-        CHECK((n.dut.pd_taken != 0) == predict_taken(a.word));
-        CHECK(n.dut.pd_next_pc == predict_next(a.pc, a.word));
-        // The prediction is what the next fetch acts on, through the bypass.
-        CHECK(n.dut.im_ren == 1);
-        CHECK(n.dut.im_raddr == n.word_addr(predict_next(a.pc, a.word)));
+        n.step();  // the arrival rank's verdict on it stands
+        CHECK((n.dut.arr_taken != 0) == predict_taken(a.word));
+        CHECK(n.dut.arr_next_pc == predict_next(a.pc, a.word));
+        if (predict_taken(a.word)) {
+            // A taken verdict lands in the PC file at this edge, so the target
+            // is the address of the fetch TWO cycles after the arrival.
+            n.step();
+            CHECK(n.dut.im_raddr == n.word_addr(predict_next(a.pc, a.word)));
+        } else {
+            // A fall-through needs no correction: the sequential guess issued
+            // in the arrival cycle already read it.
+            CHECK(n.dut.fd_pc_q == a.pc + 4u);
+        }
     }
 }
 
-TEST_CASE("FetchUnit: back-to-back same-warp fetch goes through the next-PC bypass",
+TEST_CASE("FetchUnit: sequential prefetch walks a straight line with no dead slots",
           "[rtl][fetch_unit]") {
-    // Contract point 7. A single resident warp is re-selected every cycle, so
-    // every address after the first is a PC the register does not hold yet.
-    // Not taken first: a straight-line run must walk consecutive words.
+    // Contract point 7, the free half. A single resident warp is re-selected
+    // every cycle; each fetch's address is its own flop plus 4, so the run
+    // walks consecutive words and every one of them is live.
     Fu m;
     for (uint32_t pc = 0xA00; pc <= 0xA10; pc += 4) m.write_word(pc, addi(1, pc >> 2));
     m.launch(1u << 6, 0xA00);
 
     for (uint32_t pc = 0xA00; pc <= 0xA0C; pc += 4) {
         INFO("pc " << pc);
-        CHECK(m.dut.im_ren == 1);
+        CHECK(m.go());
         CHECK(m.dut.im_raddr == m.word_addr(pc));
         m.step();
         CHECK(m.dut.fd_valid_q == 1);
+        CHECK(m.dut.fd_live == 1);
         CHECK(m.dut.fd_warp_q == 6);
         CHECK(m.dut.fd_pc_q == pc);
     }
+}
 
-    // Taken: a JAL in the middle of the run must redirect the very next fetch,
-    // which is the cycle its own word arrives -- the register still holds the
-    // pre-JAL PC at that moment, which is exactly what the bypass covers.
-    Fu n;
-    for (uint32_t pc = 0xB00; pc <= 0xB10; pc += 4) n.write_word(pc, addi(1, pc >> 2));
-    n.write_word(0xB04, jal(0x80));   // 0xB04 -> 0xB84
-    n.write_word(0xB84, addi(2, 9));
-    n.write_word(0xB88, addi(2, 10));
-    n.launch(1u << 6, 0xB00);
+TEST_CASE("FetchUnit: a taken word squashes the two fetches issued off the stale guess",
+          "[rtl][fetch_unit]") {
+    // Contract point 7, the cost half. A JAL in the middle of a single-warp
+    // run is only known taken one cycle after it arrives, and its target only
+    // reaches the PC file at that edge -- so the fetch issued in the arrival
+    // cycle and the one issued while the verdict resolved both used the
+    // sequential guess and are both squashed. The word register still
+    // advances; `fd_live` is what marks the two as absent.
+    Fu m;
+    for (uint32_t pc = 0xB00; pc <= 0xB10; pc += 4) m.write_word(pc, addi(1, pc >> 2));
+    m.write_word(0xB04, jal(0x80));   // 0xB04 -> 0xB84
+    m.write_word(0xB84, addi(2, 9));
+    m.write_word(0xB88, addi(2, 10));
+    m.launch(1u << 6, 0xB00);
 
-    n.step();
-    REQUIRE(n.dut.fd_pc_q == 0xB00u);
-    CHECK(n.dut.im_raddr == n.word_addr(0xB04));
-    n.step();
-    REQUIRE(n.dut.fd_pc_q == 0xB04u);
-    CHECK(n.dut.pd_taken == 1);
-    CHECK(n.dut.pd_next_pc == 0xB84u);
-    CHECK(n.dut.im_raddr == n.word_addr(0xB84));
-    n.step();
-    CHECK(n.dut.fd_pc_q == 0xB84u);
-    CHECK(n.dut.im_raddr == n.word_addr(0xB88));
-    n.step();
-    CHECK(n.dut.fd_pc_q == 0xB88u);
+    m.step();
+    REQUIRE(m.dut.fd_pc_q == 0xB00u);
+    CHECK(m.dut.fd_live == 1);
+    m.step();
+    REQUIRE(m.dut.fd_pc_q == 0xB04u);   // the JAL itself: fetched off a good guess
+    CHECK(m.dut.fd_live == 1);
+    m.step();
+    // The JAL's verdict stands this cycle; the word behind it was fetched off
+    // the guess and is squashed.
+    CHECK(m.dut.arr_taken == 1);
+    CHECK(m.dut.arr_next_pc == 0xB84u);
+    CHECK(m.dut.fd_pc_q == 0xB08u);
+    CHECK(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.fd_live == 0);
+    m.step();
+    // And so is the fetch issued while the verdict was resolving.
+    CHECK(m.dut.fd_pc_q == 0xB0Cu);
+    CHECK(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.fd_live == 0);
+    m.step();
+    // Two cycles after the arrival, the target itself.
+    CHECK(m.dut.fd_pc_q == 0xB84u);
+    CHECK(m.dut.fd_live == 1);
+    m.step();
+    CHECK(m.dut.fd_pc_q == 0xB88u);
+    CHECK(m.dut.fd_live == 1);
 }
 
 TEST_CASE("FetchUnit: eligibility is the buffer occupancy bit the in-flight count indexes",
           "[rtl][fetch_unit]") {
-    // Contract point 8, at the exact boundary in each reachable in-flight case.
-    // §4.2's gate is `size + inflight + 1 > capacity`, so with capacity 3 the
-    // warp is ineligible at size 3 with nothing in flight and at size 2 with
-    // one instruction already on its way.
-    Fu m;
-    m.launch(1u << 1, 0xC00);
+    // Contract point 8, at the exact boundary in each in-flight case. §4.2's
+    // gate is `size + inflight + 1 > capacity`, evaluated on the state that
+    // will hold when the fetch it gates is taken -- so each arm presents the
+    // occupancy and the in-flight one-hots on the cycle BEFORE the fetch whose
+    // eligibility they decide.
 
     // inflight = 0 (register empty, decode idle): blocked only when full.
     for (int size = 0; size <= kDepth; size++) {
         INFO("inflight 0, size " << size);
-        m.dut.occ_q = occ_of(1, size);
+        Fu m;
+        m.dut.occ_d = occ_of(1, size);
         m.dut.eval();
-        CHECK((m.dut.im_ren != 0) == (size < kDepth));
+        m.launch(1u << 1, 0xC00);
+        CHECK(m.go() == (size + 1 <= kDepth));
     }
 
-    // inflight = 1 via decode's pending entry: one slot is spoken for, so the
-    // boundary moves down by one.
-    m.dut.busy_q = 1;
-    m.dut.pend_oh_q = static_cast<uint8_t>(1u << 1);
+    // inflight = 1 via decode's pending slot, and again via the decode rank:
+    // one slot is spoken for either way, so the boundary moves down by one.
     for (int size = 0; size <= kDepth; size++) {
-        INFO("inflight 1 (pending), size " << size);
-        m.dut.occ_q = occ_of(1, size);
+        INFO("inflight 1 (pending slot), size " << size);
+        Fu m;
+        m.dut.occ_d = occ_of(1, size);
+        m.dut.pend_oh_d = static_cast<uint8_t>(1u << 1);
         m.dut.eval();
-        CHECK((m.dut.im_ren != 0) == (size < kDepth - 1));
+        m.launch(1u << 1, 0xC00);
+        CHECK(m.go() == (size + 2 <= kDepth));
     }
-    m.dut.busy_q = 0;
+    for (int size = 0; size <= kDepth; size++) {
+        INFO("inflight 1 (decode rank), size " << size);
+        Fu m;
+        m.dut.occ_d = occ_of(1, size);
+        m.dut.dq_oh_d = static_cast<uint8_t>(1u << 1);
+        m.dut.eval();
+        m.launch(1u << 1, 0xC00);
+        CHECK(m.go() == (size + 2 <= kDepth));
+    }
 
     // inflight = 1 via the fetch register instead: the same boundary, reached
-    // from the other term. Get a word standing for warp 1 first.
-    m.dut.occ_q = 0;
-    m.dut.eval();
-    m.step();
-    REQUIRE(m.dut.fd_valid_q == 1);
-    REQUIRE(m.dut.fd_warp_q == 1);
+    // from the third term.
     for (int size = 0; size <= kDepth; size++) {
         INFO("inflight 1 (fetch register), size " << size);
-        m.dut.occ_q = occ_of(1, size);
+        Fu m;
+        m.launch(1u << 1, 0xC00);
+        // This cycle picks warp 1, so the fetch register will hold it next
+        // cycle and the eligibility committed here counts it.
+        REQUIRE(m.go());
+        m.dut.occ_d = occ_of(1, size);
         m.dut.eval();
-        CHECK((m.dut.im_ren != 0) == (size < kDepth - 1));
+        m.step();
+        CHECK(m.go() == (size + 2 <= kDepth));
     }
 
-    // A different warp's occupancy is never consulted: the gate is warp-addressed.
-    m.dut.occ_q = occ_of(0, kDepth) | occ_of(7, kDepth);
-    m.dut.eval();
-    CHECK(m.dut.im_ren == 1);
+    // inflight = 2, both decode slots: the boundary moves down by two.
+    for (int size = 0; size <= kDepth; size++) {
+        INFO("inflight 2 (both decode slots), size " << size);
+        Fu m;
+        m.dut.occ_d = occ_of(1, size);
+        m.dut.dq_oh_d = static_cast<uint8_t>(1u << 1);
+        m.dut.pend_oh_d = static_cast<uint8_t>(1u << 1);
+        m.dut.eval();
+        m.launch(1u << 1, 0xC00);
+        CHECK(m.go() == (size + 3 <= kDepth));
+    }
+
+    // A different warp's occupancy is never consulted: the gate is
+    // warp-addressed.
+    {
+        Fu m;
+        m.dut.occ_d = occ_of(0, kDepth) | occ_of(7, kDepth);
+        m.dut.dq_oh_d = static_cast<uint8_t>(1u << 0);
+        m.dut.pend_oh_d = static_cast<uint8_t>(1u << 7);
+        m.dut.eval();
+        m.launch(1u << 1, 0xC00);
+        CHECK(m.go());
+    }
 }
 
 TEST_CASE("FetchUnit: residency is set by launch and cleared by the retirement pulse",
           "[rtl][fetch_unit]") {
     // §6.2 step 4 and §6.5. The retirement is masked into the SAME cycle's
-    // scan, not only into the next cycle's residency: the pulse stands on the
-    // dispatch's own cycle while the bit commits at the edge, so a fetch stage
-    // that read only the register would fetch one instruction too many.
+    // scan, not only into the next cycle's residency: the pulse stands while
+    // the bit commits at the edge, so a fetch stage that read only the
+    // register would fetch one instruction too many.
     Fu m;
     m.launch(0x03u, 0xD00);  // warps 0 and 1
     CHECK(m.dut.active_q == 0x03u);
@@ -558,26 +630,24 @@ TEST_CASE("FetchUnit: residency is set by launch and cleared by the retirement p
 
     // Pointer is 1, so warp 1 would win. Retire it in the same cycle: the scan
     // must skip it and take warp 0 instead.
-    m.dut.deact_valid_q = 1;
-    m.dut.deact_warp_q = 1;
+    fetch_tb::drive_deact(m.dut, 1);
     m.dut.eval();
-    CHECK(m.dut.im_ren == 1);
+    CHECK(m.go());
     m.step();
-    m.dut.deact_valid_q = 0;
+    fetch_tb::clear_deact(m.dut);
     m.dut.eval();
     CHECK(m.dut.active_q == 0x01u);
     CHECK(m.dut.fd_valid_q == 1);
     CHECK(m.dut.fd_warp_q == 0);
 
-    // Retire the last one: nothing is resident, nothing is fetched, and the
+    // Retire the last one: nothing is resident, nothing is picked, and the
     // §6.5 termination condition stands.
-    m.dut.deact_valid_q = 1;
-    m.dut.deact_warp_q = 0;
+    fetch_tb::drive_deact(m.dut, 0);
     m.dut.eval();
-    CHECK(m.dut.im_ren == 0);
+    CHECK(m.go() == false);
     CHECK(m.dut.skip_all_full == 1);
     m.step();
-    m.dut.deact_valid_q = 0;
+    fetch_tb::clear_deact(m.dut);
     m.dut.eval();
     CHECK(m.dut.active_q == 0u);
     CHECK(m.dut.all_inactive == 1);

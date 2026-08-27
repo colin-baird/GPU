@@ -1,7 +1,7 @@
 // Shared helpers for the FETCH-side TB family (fetch_unit's smoke and L1
 // suites and the front-end lockstep): the RV32 control-flow encodings the
 // fetch stage's predecode discriminates, spec §4.2's static prediction policy
-// restated as a pure function, and the `occ_q` packing the eligibility gate
+// restated as a pure function, and the `occ_d` packing the eligibility gate
 // reads.
 //
 // EVERYTHING HERE IS HAND-DERIVED FROM THE SPEC, never from a DUT and never
@@ -22,6 +22,7 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 namespace fetch_tb {
 
@@ -112,10 +113,17 @@ inline uint32_t predict_next(uint32_t pc, uint32_t instr) {
     return pc + imm;
 }
 
-// ---- `occ_q` packing -------------------------------------------------------
+// ---- `occ_d` packing -------------------------------------------------------
 // The port is packed [NUM_WARPS][IB_DEPTH], so warp w's valid vector sits at
 // bit w*depth. Slot 0 is the head and the vector is packed from the head down
 // (the buffer's invariant), so an occupancy of n entries is the low n bits set.
+//
+// IT IS THE BUFFER'S NEXT-STATE ARRAY, NOT ITS COMMITTED ONE. The eligibility
+// it gates is itself computed one cycle ahead, so what is driven during cycle
+// N is what the buffer will hold during N+1 -- a driver that wants a warp's
+// buffer to hold n entries DURING a cycle presents that value on the cycle
+// BEFORE it. A real `instr_buffer` presents its own `valid_d` here, which is
+// exactly that.
 inline uint32_t occ_of(int warp, int entries, int depth) {
     const uint32_t bits = (1u << entries) - 1u;
     return bits << (warp * depth);
@@ -135,25 +143,66 @@ void tick(Dut& dut) {
     dut.eval();
 }
 
-// Park every `fetch_unit` control input in its idle state. `occ_q` idles
-// all-zero -- every warp's buffer empty, which is the only state that makes an
-// arm's eligibility depend on nothing but what the arm sets.
+// `kill_oh_q` is the producer's merge of the two transients that mask a warp
+// out of the scan of the cycle they stand on. The unit's contract is that it
+// equals their OR, so it is formed here from whatever the two one-hot pins
+// currently hold rather than at each driver.
+template <typename Dut>
+void refresh_kill(Dut& dut) {
+    dut.kill_oh_q = static_cast<std::decay_t<decltype(dut.kill_oh_q)>>(dut.rdr_oh_q |
+                                                        dut.deact_oh_q);
+}
+
+// The branch redirect, in its registered one-hot form.
+template <typename Dut>
+void drive_redirect(Dut& dut, int warp, uint32_t target) {
+    dut.rdr_valid_q = 1;
+    dut.rdr_oh_q = static_cast<std::decay_t<decltype(dut.rdr_oh_q)>>(1u << warp);
+    dut.rdr_tgt_q = target;
+    refresh_kill(dut);
+}
+
+template <typename Dut>
+void clear_redirect(Dut& dut) {
+    dut.rdr_valid_q = 0;
+    dut.rdr_oh_q = 0;
+    dut.rdr_tgt_q = 0;
+    refresh_kill(dut);
+}
+
+// The ECALL retirement pulse (spec 6.5), in its registered one-hot form.
+template <typename Dut>
+void drive_deact(Dut& dut, int warp) {
+    dut.deact_oh_q = static_cast<std::decay_t<decltype(dut.deact_oh_q)>>(1u << warp);
+    refresh_kill(dut);
+}
+
+template <typename Dut>
+void clear_deact(Dut& dut) {
+    dut.deact_oh_q = 0;
+    refresh_kill(dut);
+}
+
+// Park every `fetch_unit` control input in its idle state. `occ_d` idles
+// all-zero -- every warp's buffer empty next cycle, which is the only state
+// that makes an arm's eligibility depend on nothing but what the arm sets.
 template <typename Dut>
 void idle_fetch_pins(Dut& dut) {
     dut.lch_valid = 0;
     dut.lch_pc = 0;
     dut.lch_warps = 0;
-    dut.deact_valid_q = 0;
-    dut.deact_warp_q = 0;
-    dut.rdr_valid = 0;
-    dut.rdr_warp = 0;
-    dut.rdr_target = 0;
+    dut.deact_oh_q = 0;
+    dut.rdr_valid_q = 0;
+    dut.rdr_oh_q = 0;
+    dut.rdr_tgt_q = 0;
+    dut.kill_oh_q = 0;
     dut.busy_q = 0;
-    dut.pend_oh_q = 0;
-    dut.occ_q = 0;
+    dut.dq_oh_d = 0;
+    dut.pend_oh_d = 0;
+    dut.occ_d = 0;
 }
 
-// §6.6's power-up for a `fetch_unit` top: the pins idle, the instruction
+// spec 6.6's power-up for a `fetch_unit` top: the pins idle, the instruction
 // memory's read register at `prim_ram_sdp`'s documented power-up value, and
 // reset held across two edges.
 template <typename Dut>

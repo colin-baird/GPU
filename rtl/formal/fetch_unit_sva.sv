@@ -3,18 +3,36 @@
 // Verilated L1 TB's sources).
 //
 // EVERYTHING IS STATED AT THE PORT, AND EVERY MODEL IS INDEPENDENT. The
-// residency model, the static-prediction model and the fetch->decode edge
-// model below are deliberately re-derived from spec §4.2 / §6.2 / §6.5 / §6.6
-// rather than read off the unit's own signals, and each is written in a
-// different shape from the DUT's (a loop where the DUT uses a per-warp
-// generate, a case where the DUT uses an AND chain), so a structural mistake
-// is caught by the diversity rather than mirrored by it.
+// residency model, the eligibility model, the round-robin scan model and the
+// static-prediction model below are deliberately re-derived from spec §4.2 /
+// §6.2 / §6.5 / §6.6 rather than read off the unit's own signals, and each is
+// written in a different shape from the DUT's (a rotating scan loop where the
+// DUT uses a registered priority relation, a population count and an integer
+// compare where the DUT uses a bit select, a case where the DUT uses an AND
+// chain), so a structural mistake is caught by the diversity rather than
+// mirrored by it.
+//
+// THE FACES THIS UNIT PRESENTS, restated so the properties below can be read
+// without the RTL beside them:
+//
+//   - `im_ren` is the backpressure hold's complement, so a read is accepted on
+//     cycles the scan picked nobody. "A warp was picked" is
+//     `im_ren && !skip_all_full`, which is what `picked` means here and what
+//     the fetch register's valid equals one edge later.
+//   - `occ_d`, `dq_oh_d` and `pend_oh_d` are NEXT-STATE faces: what stands
+//     during cycle N is what decode holds during N+1, because §4.2's capacity
+//     gate is evaluated one cycle ahead of the fetch it gates. The eligibility
+//     model below therefore captures them and checks the fetch they license on
+//     the FOLLOWING cycle.
+//   - `arr_taken` / `arr_next_pc` are the arrival rank's verdict on the word
+//     that stood in the fetch register LAST cycle, and stand only for a word
+//     that was live and new there.
 //
 // The properties an L1 rung owes at this boundary, in the order they appear:
-// the skip/fetch partition, the backpressure hold's guard and the in-flight
-// accounting's unreachable arm, the redirect's shadow clear, the one
-// registered edge between decision and fetch register, residency, and the
-// static prediction map.
+// the producer contracts on the registered one-hots, the pick's scan identity,
+// the skip/fetch partition and the hold's guard, the redirect's shadow clear
+// and doom, the one registered edge between decision and fetch register,
+// eligibility, residency, resume PCs, and the static prediction map.
 //
 // There is no SymbiYosys tier in this tree yet (rtl/CLAUDE.md's tier 2 lists
 // the property runs as planned), so these properties run under Verilator's
@@ -34,21 +52,24 @@ module fetch_unit_sva
     input logic [31:0]                        lch_pc,
     input logic [NUM_WARPS-1:0]               lch_warps,
 
-    input logic                               deact_valid_q,
-    input logic [WARP_W-1:0]                  deact_warp_q,
+    input logic [NUM_WARPS-1:0]               deact_oh_q,
 
-    input logic                               rdr_valid,
-    input logic [WARP_W-1:0]                  rdr_warp,
-    input logic [31:0]                        rdr_target,
+    input logic                               rdr_valid_q,
+    input logic [NUM_WARPS-1:0]               rdr_oh_q,
+    input logic [31:0]                        rdr_tgt_q,
+    input logic [NUM_WARPS-1:0]               kill_oh_q,
     input logic [NUM_WARPS-1:0]               rdz_clear,
 
     input logic                               busy_q,
-    input logic [NUM_WARPS-1:0]               pend_oh_q,
-    input logic [NUM_WARPS-1:0][IB_DEPTH-1:0] occ_q,
+    input logic [NUM_WARPS-1:0]               dq_oh_d,
+    input logic [NUM_WARPS-1:0]               pend_oh_d,
+    input logic [NUM_WARPS-1:0][IB_DEPTH-1:0] occ_d,
 
     input logic                               fd_valid_q,
+    input logic [NUM_WARPS-1:0]               fd_oh_q,
     input logic [WARP_W-1:0]                  fd_warp_q,
     input logic [31:0]                        fd_pc_q,
+    input logic                               fd_live,
 
     input logic                               im_ren,
     input logic [$clog2(IMEM_WORDS)-1:0]      im_raddr,
@@ -58,88 +79,124 @@ module fetch_unit_sva
     input logic                               all_inactive,
     input logic                               skip_backpressure,
     input logic                               skip_all_full,
-    input logic                               pd_taken,
-    input logic [31:0]                        pd_next_pc,
+    input logic                               arr_taken,
+    input logic [31:0]                        arr_next_pc,
 
     // ---- internal state, connected by the bind (not ports of the unit) ----
-    // The three redundant encodings the reshaped pick reads in place of the
-    // binary state they duplicate; each is pinned to its twin below.
+    // The round-robin pointer and the priority relation the reshaped pick
+    // reads in place of scanning it; the relation is pinned to the pointer
+    // below, so the scan identity can be stated against the pointer alone.
     input logic [WARP_W-1:0]                  rr_q,
-    input logic [NUM_WARPS-1:0]               rr_mask_q,
-    input logic [NUM_WARPS-1:0]               fd_oh_q
+    input logic [NUM_WARPS-1:0][NUM_WARPS-1:0] prio_q,
+    input logic [NUM_WARPS-1:0]               sel_oh
 );
 
     localparam int unsigned AW = $clog2(IMEM_WORDS);
-    localparam logic [NUM_WARPS-1:0] ONE_W = {{(NUM_WARPS-1){1'b0}}, 1'b1};
+    localparam logic [NUM_WARPS-1:0] ONE_SEL = {{(NUM_WARPS-1){1'b0}}, 1'b1};
 
-    // ---- the two transients, restated at the port --------------------------
-    // §4.2 point 3: the redirected warp's word standing in the fetch register
-    // is dead. §4.2's backpressure: the hold protects an UNCONSUMED word, so
-    // it applies only when the register holds a live one.
-    logic doomed_c;
+    // History depth guard: the properties that look two cycles back are only
+    // meaningful once two cycles have elapsed since reset.
+    logic [1:0] age_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n)              age_q <= 2'd0;
+        else if (age_q != 2'd3)  age_q <= age_q + 2'd1;
+    end
+    logic aged;
+    assign aged = (age_q == 2'd3);
+
+    // ---- the boundary's derived terms, restated at the port ----------------
+    logic doomed_rdr_c;
     logic hold_c;
-    assign doomed_c = fd_valid_q && rdr_valid && (rdr_warp == fd_warp_q);
-    assign hold_c   = fd_valid_q && !doomed_c && busy_q;
+    logic picked_c;
+    assign doomed_rdr_c = fd_valid_q && (|(fd_oh_q & rdr_oh_q));
+    assign hold_c       = busy_q && fd_live;
+    assign picked_c     = im_ren && !skip_all_full;
 
-    // ---- the redundant encodings never disagree with their binary twins ----
-    // The scan reads `rr_mask_q` instead of rotating by `rr_q`, and the
-    // eligibility gate and the address candidates read `fd_oh_q` instead of
-    // decoding `fd_warp_q`; decode's `pend_oh_q` stands in for a binary warp
-    // index the same way. The unit's cycle-exactness argument rests on each
-    // pair meaning the same thing every cycle, so each is asserted outright.
+    // =======================================================================
+    // The producer contracts on the registered faces (§3.4's port contract)
+    // =======================================================================
+
+    // The two transients that mask the scan arrive merged. If the merge were
+    // wrong the unit would fetch a warp the machine has just redirected or
+    // retired, and nothing else in this file would notice.
+    p_kill_is_the_merge: assert property (@(posedge clk) disable iff (!rst_n)
+        kill_oh_q == (rdr_oh_q | deact_oh_q));
+    p_rdr_valid_matches_oh: assert property (@(posedge clk) disable iff (!rst_n)
+        rdr_valid_q == (|rdr_oh_q));
+    p_rdr_onehot0: assert property (@(posedge clk) disable iff (!rst_n)
+        $onehot0(rdr_oh_q));
+    p_deact_onehot0: assert property (@(posedge clk) disable iff (!rst_n)
+        $onehot0(deact_oh_q));
+    // Decode's two in-flight exports: one bit or none each (all-zero counts no
+    // warp in that slot).
+    p_dq_onehot0: assert property (@(posedge clk) disable iff (!rst_n)
+        $onehot0(dq_oh_d));
+    p_pend_onehot0: assert property (@(posedge clk) disable iff (!rst_n)
+        $onehot0(pend_oh_d));
+
+    // ---- the fetch register's one-hot is its binary twin -------------------
+    // The eligibility gate, the dooms and the arrival rank all read the
+    // one-hot; every cycle-level claim rests on the two meaning the same
+    // thing.
     logic [NUM_WARPS-1:0] fd_oh_model;
-    logic [NUM_WARPS-1:0] rr_mask_model;
     always_comb begin
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
-            fd_oh_model[w]   = fd_valid_q && (fd_warp_q == WARP_W'(w));
-            rr_mask_model[w] = (WARP_W'(w) >= rr_q);
+            fd_oh_model[w] = fd_valid_q && (fd_warp_q == WARP_W'(w));
         end
     end
-
     p_fd_onehot_is_its_binary_twin: assert property (@(posedge clk) disable iff (!rst_n)
         fd_oh_q == fd_oh_model);
-    p_rr_mask_is_at_or_past_the_pointer: assert property (@(posedge clk) disable iff (!rst_n)
-        rr_mask_q == rr_mask_model);
-    // The producer contract on the one-hot export: one bit or none. (Under
-    // `busy_q` the real producer always sets exactly one; a driver presenting
-    // none counts no warp in the slot, which is legal at this face.)
-    p_pend_onehot0: assert property (@(posedge clk) disable iff (!rst_n)
-        $onehot0(pend_oh_q));
+
+    // ---- the priority relation is the pointer's scan order -----------------
+    // `prio_q[w][v]` claims "v precedes w in this cycle's scan order". The
+    // model below computes each warp's scan POSITION by rotation and compares
+    // positions, which is the definition §4.2's scan is stated in.
+    logic [NUM_WARPS-1:0][NUM_WARPS-1:0] prio_model;
+    always_comb begin
+        int unsigned pos [NUM_WARPS];
+        int unsigned rr_i;
+        rr_i = 32'(rr_q);
+        for (int unsigned x = 0; x < NUM_WARPS; x++) begin
+            pos[x] = (x + NUM_WARPS - rr_i) % NUM_WARPS;
+        end
+        for (int unsigned w = 0; w < NUM_WARPS; w++) begin
+            for (int unsigned v = 0; v < NUM_WARPS; v++) begin
+                prio_model[w][v] = (pos[v] < pos[w]);
+            end
+        end
+    end
+    p_prio_plane_is_the_scan_order: assert property (@(posedge clk) disable iff (!rst_n)
+        prio_q == prio_model);
 
     // =======================================================================
-    // The skip / fetch partition (§4.2)
+    // The skip / fetch partition and the hold's guard (§4.2)
     // =======================================================================
 
-    // A cycle either fetches or skips, and the two skip reasons name disjoint
-    // causes: `fetch_skip_backpressure` is the decode stall, `fetch_skip_all_full`
-    // is a scan that found no eligible warp.
     p_skips_exclusive: assert property (@(posedge clk) disable iff (!rst_n)
         !(skip_backpressure && skip_all_full));
-    p_ren_is_skip_complement: assert property (@(posedge clk) disable iff (!rst_n)
-        im_ren == !(skip_backpressure || skip_all_full));
-
-    // The hold's guard: an empty or doomed register is refilled even under
+    // The read enable is the hold's complement and nothing else: a read
+    // accepted with nothing picked lands a word `fd_valid_q` marks absent.
+    p_ren_is_hold_complement: assert property (@(posedge clk) disable iff (!rst_n)
+        im_ren == !skip_backpressure);
+    // The hold's guard: an empty or discarded register is refilled even under
     // backpressure, because there is no word in it to lose.
     p_backpressure_is_live_hold: assert property (@(posedge clk) disable iff (!rst_n)
         skip_backpressure == hold_c);
 
-    // §4.2's in-flight accounting reaches two only when decode's pending entry
-    // AND a live fetch register both name one warp — which IS the hold, and a
-    // hold never fetches. The arm therefore decides nothing, in this
-    // implementation and in the contract alike.
-    p_inflight_two_never_fetches: assert property (@(posedge clk) disable iff (!rst_n)
-        (busy_q && fd_valid_q && !doomed_c) |-> !im_ren);
-
     // =======================================================================
-    // The redirect's shadow clear (§4.2 point 3, §4.3)
+    // The redirect: the shadow clear and the doomed word (§4.2 point 3, §4.3)
     // =======================================================================
 
-    p_rdz_onehot0: assert property (@(posedge clk) disable iff (!rst_n)
-        $onehot0(rdz_clear));
-    p_rdz_zero_iff_no_redirect: assert property (@(posedge clk) disable iff (!rst_n)
-        (rdz_clear == '0) == !rdr_valid);
-    p_rdz_names_the_redirected_warp: assert property (@(posedge clk) disable iff (!rst_n)
-        rdr_valid |-> (rdz_clear == (ONE_W << rdr_warp)));
+    p_rdz_is_the_redirect_onehot: assert property (@(posedge clk) disable iff (!rst_n)
+        rdz_clear == rdr_oh_q);
+    // A redirected warp's word standing in the fetch register is dead.
+    p_redirect_dooms_its_word: assert property (@(posedge clk) disable iff (!rst_n)
+        doomed_rdr_c |-> !fd_live);
+    // Liveness is a mask on the valid, never a source of one.
+    p_live_implies_valid: assert property (@(posedge clk) disable iff (!rst_n)
+        fd_live |-> fd_valid_q);
+    p_empty_register_is_not_live: assert property (@(posedge clk) disable iff (!rst_n)
+        !fd_valid_q |-> (!fd_live && (fd_oh_q == '0)));
 
     // =======================================================================
     // ONE registered edge between the decision and the fetch register (§4.2)
@@ -154,43 +211,18 @@ module fetch_unit_sva
                            && $stable(fd_pc_q)));
     p_hold_no_rise: assert property (@(posedge clk) disable iff (!rst_n)
         $past(hold_c) |-> !$rose(fd_valid_q));
+    p_hold_retains_word: assert property (@(posedge clk) disable iff (!rst_n)
+        $past(hold_c) |-> $stable(im_rdata_q));
 
     // An unheld cycle's decision is the register one edge later -- exactly
     // one, which is the instruction memory's own read register (§4.1).
     p_edge_loads_decision: assert property (@(posedge clk) disable iff (!rst_n)
-        $past(!hold_c) |-> (fd_valid_q == $past(im_ren)));
+        $past(!hold_c) |-> (fd_valid_q == $past(picked_c)));
     p_edge_carries_the_address: assert property (@(posedge clk) disable iff (!rst_n)
-        $past(!hold_c && im_ren) |-> (fd_pc_q[AW+1:2] == $past(im_raddr)));
-
-    // ---- what the previous cycle's scan was allowed to pick ---------------
-    // Shadow copies of the previous cycle's eligibility terms, so the warp the
-    // register now names can be checked against the state that selected it.
-    logic [NUM_WARPS-1:0] act_eff_prev_q;
-    logic [NUM_WARPS-1:0] rdr_oh_prev_q;
-    always_ff @(posedge clk) begin
-        if (!rst_n) begin
-            act_eff_prev_q <= '0;
-            rdr_oh_prev_q  <= '0;
-        end else begin
-            act_eff_prev_q <= active_q
-                            & ~(deact_valid_q ? (ONE_W << deact_warp_q) : '0);
-            rdr_oh_prev_q  <= rdr_valid ? (ONE_W << rdr_warp) : '0;
-        end
-    end
-
-    // §6.5: "an inactive warp is excluded from fetch round-robin" -- including
-    // the warp retiring on this very cycle, whose residency bit has not
-    // committed yet.
-    p_inactive_warp_never_selected: assert property (@(posedge clk) disable iff (!rst_n)
-        ($past(!hold_c && im_ren) && fd_valid_q) |-> act_eff_prev_q[fd_warp_q]);
-
-    // §4.2 point 4: the redirected warp resumes on the NEXT round-robin slot,
-    // so it cannot be the warp a same-cycle scan picked.
-    p_redirected_warp_never_selected: assert property (@(posedge clk) disable iff (!rst_n)
-        ($past(!hold_c && im_ren) && fd_valid_q) |-> !rdr_oh_prev_q[fd_warp_q]);
+        $past(!hold_c && picked_c) |-> (fd_pc_q[AW+1:2] == $past(im_raddr)));
 
     // =======================================================================
-    // The eligibility gate (§4.2), restated ARITHMETICALLY
+    // The eligibility gate (§4.2), restated ARITHMETICALLY one cycle ahead
     // =======================================================================
     //
     // §4.2 writes the gate as `buf.size() + inflight_to_W + 1 > capacity`, and
@@ -200,36 +232,114 @@ module fetch_unit_sva
     // buffer's valid bits are packed from the head down. Checking the spec's
     // arithmetic against the unit's bit select is therefore a check of that
     // equivalence as well as of the gate.
+    //
+    // The gate is evaluated on NEXT-cycle state, so the model captures the
+    // decode-side faces at the edge and pairs them with the fetch register's
+    // ACTUAL next warp -- the three in-flight sources §4.2 counts, read one
+    // cycle later where all three are settled facts.
+
+    logic [NUM_WARPS-1:0] act_model_d;
+    always_comb begin
+        for (int unsigned w = 0; w < NUM_WARPS; w++) begin
+            act_model_d[w] = (active_q[w] && !deact_oh_q[w])
+                          || (lch_valid && lch_warps[w]);
+        end
+    end
+
+    logic [NUM_WARPS-1:0][IB_DEPTH-1:0] occ_p_q;
+    logic [NUM_WARPS-1:0]               dq_p_q;
+    logic [NUM_WARPS-1:0]               pend_p_q;
+    logic [NUM_WARPS-1:0]               act_p_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            occ_p_q  <= '0;
+            dq_p_q   <= '0;
+            pend_p_q <= '0;
+            act_p_q  <= '0;
+        end else begin
+            occ_p_q  <= occ_d;
+            dq_p_q   <= dq_oh_d;
+            pend_p_q <= pend_oh_d;
+            act_p_q  <= act_model_d;
+        end
+    end
+
     logic [NUM_WARPS-1:0] mdl_elig;
+    logic [NUM_WARPS-1:0] mdl_live;
     always_comb begin
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
             int unsigned size;
             int unsigned inflight;
-            logic        act_eff;
-            size     = $countones(occ_q[w]);
+            size     = $countones(occ_p_q[w]);
             inflight = 0;
-            if (busy_q && pend_oh_q[w])                            inflight++;
-            if (fd_valid_q && !doomed_c && (fd_warp_q == WARP_W'(w))) inflight++;
-            act_eff  = active_q[w] && !(deact_valid_q && (deact_warp_q == WARP_W'(w)));
-            mdl_elig[w] = act_eff
-                       && ((size + inflight + 1) <= IB_DEPTH)
-                       && !(rdr_valid && (rdr_warp == WARP_W'(w)));
+            if (fd_oh_q[w])   inflight++;
+            if (dq_p_q[w])    inflight++;
+            if (pend_p_q[w])  inflight++;
+            mdl_elig[w] = act_p_q[w] && ((size + inflight + 1) <= IB_DEPTH);
         end
     end
+    // The two transients are applied live: §4.2 point 4's redirected warp and
+    // §6.5's retiring warp are both out of THIS cycle's scan.
+    assign mdl_live = mdl_elig & ~kill_oh_q;
 
     // §4.2: "if an eligible warp is found, the fetch unit reads the
     // instruction BRAM ... if no eligible warp is found in the scan, no fetch
     // occurs that cycle" -- and a decode stall suppresses the fetch outright.
-    p_fetch_iff_eligible: assert property (@(posedge clk) disable iff (!rst_n)
-        !hold_c |-> (im_ren == (|mdl_elig)));
+    p_picked_iff_live_warp: assert property (@(posedge clk) disable iff (!rst_n)
+        (aged && !hold_c) |-> (picked_c == (|mdl_live)));
 
-    logic [NUM_WARPS-1:0] mdl_elig_prev_q;
-    always_ff @(posedge clk) begin
-        if (!rst_n) mdl_elig_prev_q <= '0;
-        else        mdl_elig_prev_q <= mdl_elig;
+    // =======================================================================
+    // The scan identity (§4.2), restated as a ROTATING SCAN
+    // =======================================================================
+    //
+    // "Start at the current pointer position and scan forward through warps in
+    // round-robin order to find the first eligible warp." Written here as the
+    // loop that sentence describes, against the pointer itself.
+    logic                 mdl_sel_valid;
+    logic [WARP_W-1:0]    mdl_sel_warp;
+    always_comb begin
+        int unsigned rr_i;
+        logic [WARP_W-1:0] idx;
+        mdl_sel_valid = 1'b0;
+        mdl_sel_warp  = '0;
+        rr_i = 32'(rr_q);
+        for (int unsigned i = 0; i < NUM_WARPS; i++) begin
+            idx = WARP_W'((rr_i + i) % NUM_WARPS);
+            if (!mdl_sel_valid && mdl_live[idx]) begin
+                mdl_sel_valid = 1'b1;
+                mdl_sel_warp  = idx;
+            end
+        end
     end
-    p_selected_warp_was_eligible: assert property (@(posedge clk) disable iff (!rst_n)
-        ($past(!hold_c && im_ren) && fd_valid_q) |-> mdl_elig_prev_q[fd_warp_q]);
+
+    logic              sel_valid_p_q;
+    logic [WARP_W-1:0] sel_warp_p_q;
+    logic              scan_armed_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            sel_valid_p_q <= 1'b0;
+            sel_warp_p_q  <= '0;
+            scan_armed_q  <= 1'b0;
+        end else begin
+            sel_valid_p_q <= mdl_sel_valid;
+            sel_warp_p_q  <= mdl_sel_warp;
+            scan_armed_q  <= aged && !hold_c;
+        end
+    end
+
+    // The pick is one-hot or all-zero by construction (the relation is a
+    // strict total order, so two live warps cannot both lack a predecessor).
+    // Two bits would OR two addresses together on the way to the image, which
+    // nothing downstream could distinguish from a plain wrong address.
+    p_pick_onehot0: assert property (@(posedge clk) disable iff (!rst_n)
+        $onehot0(sel_oh));
+    p_pick_matches_the_scan: assert property (@(posedge clk) disable iff (!rst_n)
+        aged |-> (sel_oh == (mdl_sel_valid ? (ONE_SEL << mdl_sel_warp) : '0)));
+
+    p_selected_warp_is_the_scan_winner: assert property (@(posedge clk) disable iff (!rst_n)
+        (scan_armed_q && fd_valid_q) |-> (fd_warp_q == sel_warp_p_q));
+    p_selection_happened_iff_scan_found_one: assert property (@(posedge clk) disable iff (!rst_n)
+        scan_armed_q |-> (fd_valid_q == sel_valid_p_q));
 
     // =======================================================================
     // Residency (§6.2 step 4, §6.5, §6.6)
@@ -245,7 +355,7 @@ module fetch_unit_sva
             for (int unsigned w = 0; w < NUM_WARPS; w++) begin
                 if (lch_valid && lch_warps[w]) begin
                     act_model_q[w] <= 1'b1;
-                end else if (deact_valid_q && (deact_warp_q == WARP_W'(w))) begin
+                end else if (deact_oh_q[w]) begin
                     act_model_q[w] <= 1'b0;
                 end
             end
@@ -254,22 +364,23 @@ module fetch_unit_sva
 
     p_residency_matches_model: assert property (@(posedge clk) disable iff (!rst_n)
         active_q == act_model_q);
+    p_all_inactive_is_the_nor: assert property (@(posedge clk) disable iff (!rst_n)
+        all_inactive == (active_q == '0));
+    p_nothing_picked_while_all_inactive: assert property (@(posedge clk) disable iff (!rst_n)
+        all_inactive |-> !picked_c);
 
     // =======================================================================
     // Where a warp resumes after a launch or a redirect (§6.2 step 4, §4.2
     // point 3)
     // =======================================================================
     //
-    // Neither the PC file nor the address bypass is at this boundary, so the
-    // claim is stated where it is observable: the FIRST word the fetch
-    // register presents for a warp after a launch or a redirect must carry
-    // that event's PC. A redirect supersedes an earlier pending expectation
-    // and a launch supersedes both, which is §4.2's and §6.2's own priority.
-    logic loaded_q;
-    always_ff @(posedge clk) begin
-        if (!rst_n) loaded_q <= 1'b0;
-        else        loaded_q <= !hold_c && im_ren;
-    end
+    // Neither the PC file nor the fetch loop is at this boundary, so the claim
+    // is stated where it is observable: the FIRST LIVE word the fetch register
+    // presents for a warp after a launch or a redirect must carry that event's
+    // PC. A redirect supersedes an earlier pending expectation and a launch
+    // supersedes both, which is §4.2's and §6.2's own priority. Discarded
+    // words do not clear the expectation -- they were never fetched from the
+    // resolved address in the first place.
 
     logic [NUM_WARPS-1:0] exp_valid_q;
     logic [31:0]          exp_pc_q [NUM_WARPS];
@@ -281,10 +392,10 @@ module fetch_unit_sva
                 if (lch_valid && lch_warps[w]) begin
                     exp_valid_q[w] <= 1'b1;
                     exp_pc_q[w]    <= lch_pc;
-                end else if (rdr_valid && (rdr_warp == WARP_W'(w))) begin
+                end else if (rdr_oh_q[w]) begin
                     exp_valid_q[w] <= 1'b1;
-                    exp_pc_q[w]    <= rdr_target;
-                end else if (loaded_q && fd_valid_q && (fd_warp_q == WARP_W'(w))) begin
+                    exp_pc_q[w]    <= rdr_tgt_q;
+                end else if (fd_live && (fd_warp_q == WARP_W'(w))) begin
                     exp_valid_q[w] <= 1'b0;
                 end
             end
@@ -292,36 +403,64 @@ module fetch_unit_sva
     end
 
     p_resume_pc_after_launch_or_redirect: assert property (@(posedge clk) disable iff (!rst_n)
-        (loaded_q && fd_valid_q && exp_valid_q[fd_warp_q])
+        (fd_live && exp_valid_q[fd_warp_q])
             |-> (fd_pc_q == exp_pc_q[fd_warp_q]));
-    p_all_inactive_is_the_nor: assert property (@(posedge clk) disable iff (!rst_n)
-        all_inactive == (active_q == '0));
-    p_nothing_fetched_while_all_inactive: assert property (@(posedge clk) disable iff (!rst_n)
-        all_inactive |-> !im_ren);
 
     // =======================================================================
-    // The static prediction map (§4.2)
+    // The static prediction map (§4.2), on the arrival rank's verdict
     // =======================================================================
     //
     // Re-derived as a case over the opcode, with the reserved BRANCH funct3
     // values excluded by an explicit legal-set membership rather than by two
     // inequalities. A reserved encoding is INVALID (§2.1), not a branch, and
     // therefore falls through however its sign bit is set.
+    //
+    // The verdict describes the word that stood in the fetch register LAST
+    // cycle, and stands only when that word was LIVE and NEW there -- a held
+    // word's arrival is captured once, so the verdict does not repeat.
+
     logic        mdl_is_branch;
     logic        mdl_is_jal;
     logic        mdl_taken;
     logic [31:0] mdl_imm_b;
     logic [31:0] mdl_imm_j;
     logic [31:0] mdl_next;
+    logic [31:0] prev_word;
+    logic [31:0] prev_pc;
+    logic        arr_stands;
+
+    // The word and sideband the fetch register held LAST cycle, and whether
+    // that word was live and NEW there -- the arrival rank's own qualifier,
+    // restated from the boundary rather than read out of the unit.
+    logic        live_p_q;
+    logic        hold_p_q;
+    logic        hold_p2_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            live_p_q  <= 1'b0;
+            hold_p_q  <= 1'b0;
+            hold_p2_q <= 1'b0;
+            prev_word <= '0;
+            prev_pc   <= '0;
+        end else begin
+            live_p_q  <= fd_live;
+            hold_p_q  <= hold_c;
+            hold_p2_q <= hold_p_q;
+            prev_word <= im_rdata_q;
+            prev_pc   <= fd_pc_q;
+        end
+    end
+
+    assign arr_stands = aged && live_p_q && !hold_p2_q;
 
     always_comb begin
         mdl_is_branch = 1'b0;
         mdl_is_jal    = 1'b0;
-        case (im_rdata_q[6:0])
+        case (prev_word[6:0])
             7'b1101111: mdl_is_jal    = 1'b1;
-            7'b1100011: mdl_is_branch = (im_rdata_q[14:12] inside {3'd0, 3'd1,
-                                                                   3'd4, 3'd5,
-                                                                   3'd6, 3'd7});
+            7'b1100011: mdl_is_branch = (prev_word[14:12] inside {3'd0, 3'd1,
+                                                                  3'd4, 3'd5,
+                                                                  3'd6, 3'd7});
             default: begin
                 mdl_is_branch = 1'b0;
                 mdl_is_jal    = 1'b0;
@@ -329,17 +468,19 @@ module fetch_unit_sva
         endcase
     end
 
-    assign mdl_imm_b = {{19{im_rdata_q[31]}}, im_rdata_q[31], im_rdata_q[7],
-                        im_rdata_q[30:25], im_rdata_q[11:8], 1'b0};
-    assign mdl_imm_j = {{11{im_rdata_q[31]}}, im_rdata_q[31], im_rdata_q[19:12],
-                        im_rdata_q[20], im_rdata_q[30:21], 1'b0};
-    assign mdl_taken = mdl_is_jal || (mdl_is_branch && im_rdata_q[31]);
-    assign mdl_next  = !mdl_taken ? (fd_pc_q + 32'd4)
-                     : mdl_is_jal ? (fd_pc_q + mdl_imm_j)
-                                  : (fd_pc_q + mdl_imm_b);
+    assign mdl_imm_b = {{19{prev_word[31]}}, prev_word[31], prev_word[7],
+                        prev_word[30:25], prev_word[11:8], 1'b0};
+    assign mdl_imm_j = {{11{prev_word[31]}}, prev_word[31], prev_word[19:12],
+                        prev_word[20], prev_word[30:21], 1'b0};
+    assign mdl_taken = mdl_is_jal || (mdl_is_branch && prev_word[31]);
+    assign mdl_next  = !mdl_taken ? (prev_pc + 32'd4)
+                     : mdl_is_jal ? (prev_pc + mdl_imm_j)
+                                  : (prev_pc + mdl_imm_b);
 
-    p_prediction_matches_model: assert property (@(posedge clk) disable iff (!rst_n)
-        fd_valid_q |-> ((pd_taken == mdl_taken) && (pd_next_pc == mdl_next)));
+    p_verdict_matches_model: assert property (@(posedge clk) disable iff (!rst_n)
+        arr_stands |-> ((arr_taken == mdl_taken) && (arr_next_pc == mdl_next)));
+    p_verdict_inert_without_a_new_live_word: assert property (@(posedge clk) disable iff (!rst_n)
+        (aged && !arr_stands) |-> !arr_taken);
 
     // =======================================================================
     // X-discipline on the committed face
@@ -350,23 +491,27 @@ module fetch_unit_sva
     p_face_no_x: assert property (@(posedge clk) disable iff (!rst_n)
         fd_valid_q |-> !$isunknown({fd_warp_q, fd_pc_q}));
     p_control_no_x: assert property (@(posedge clk) disable iff (!rst_n)
-        !$isunknown({im_ren, rdz_clear, active_q, all_inactive,
+        !$isunknown({im_ren, rdz_clear, active_q, all_inactive, fd_live,
                      skip_backpressure, skip_all_full}));
 
     // =======================================================================
     // Anti-vacuity: the states every property above has to be reached in
     // =======================================================================
-    c_fetch:            cover property (@(posedge clk) disable iff (!rst_n) im_ren);
+    c_picked:           cover property (@(posedge clk) disable iff (!rst_n) picked_c);
+    c_read_with_no_pick: cover property (@(posedge clk) disable iff (!rst_n)
+                                        im_ren && skip_all_full);
     c_hold:             cover property (@(posedge clk) disable iff (!rst_n) hold_c);
     c_skip_all_full:    cover property (@(posedge clk) disable iff (!rst_n) skip_all_full);
-    c_doomed:           cover property (@(posedge clk) disable iff (!rst_n) doomed_c);
+    c_doomed_rdr:       cover property (@(posedge clk) disable iff (!rst_n) doomed_rdr_c);
+    c_doomed_spec:      cover property (@(posedge clk) disable iff (!rst_n)
+                                        fd_valid_q && !fd_live && !doomed_rdr_c);
     c_redirect_on_hold: cover property (@(posedge clk) disable iff (!rst_n)
-                                        rdr_valid && busy_q && fd_valid_q);
+                                        rdr_valid_q && busy_q && fd_valid_q);
     c_launch:           cover property (@(posedge clk) disable iff (!rst_n)
                                         lch_valid && (lch_warps != '0));
-    c_deact:            cover property (@(posedge clk) disable iff (!rst_n) deact_valid_q);
-    c_predict_taken:    cover property (@(posedge clk) disable iff (!rst_n)
-                                        fd_valid_q && pd_taken);
+    c_deact:            cover property (@(posedge clk) disable iff (!rst_n)
+                                        |deact_oh_q);
+    c_predict_taken:    cover property (@(posedge clk) disable iff (!rst_n) arr_taken);
     c_all_inactive:     cover property (@(posedge clk) disable iff (!rst_n) all_inactive);
 
 endmodule

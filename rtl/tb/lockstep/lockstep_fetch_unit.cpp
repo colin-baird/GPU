@@ -3,15 +3,25 @@
 //
 // ONE process holds the Verilated `fetch_unit` AND a live `FetchStage`, drives
 // both from the identical per-cycle stimulus, and compares every declared
-// signal on every cycle. `fetch_unit` claims to be CYCLE-EXACT with the timing
-// model — there is no divergence to model here and nothing to tolerate — so
-// the comparison is strict equality of the fetch->decode register (valid,
-// warp, PC, instruction word and the static prediction riding with it), of
-// every warp's program counter, and of every warp's residency bit, on every
-// cycle of a constrained-random drive: random buffer occupancy, backpressure
-// storms, redirects (including onto the warp standing in the fetch register
-// and onto the warp the scan is about to select), retirements, launches, and
-// an image full of branches, JALs, JALRs and illegal words.
+// signal on every cycle: the fetch->decode register (valid, warp, PC and
+// instruction word), every warp's next-fetch address, and every warp's
+// residency bit, over a constrained-random drive of random buffer occupancy,
+// backpressure storms, redirects (including onto the warp standing in the
+// fetch register and onto the warp the scan is about to select), retirements,
+// launches, and an image full of branches, JALs, JALRs and illegal words.
+//
+// THE TWO SIDES CLOSE THE FETCH LOOP DIFFERENTLY, and the comparison below is
+// STRICT, so it reports that difference rather than absorbing it. The timing
+// model reads the image combinationally and updates a warp's PC in the same
+// tick it fetches; the RTL reads through a one-cycle image, guesses `pc + 4`
+// for the next fetch of that warp, and corrects the guess one cycle after the
+// word arrives — squashing the fetches issued off the stale value. There is no
+// value on the RTL side that means the same thing as the model's `pc_` in the
+// window between the guess and the correction, and no per-cycle allowance
+// would make one; the difference is a property of the two designs, not of the
+// harness. This file is therefore maintained to COMPILE and RUN against the
+// unit's current ports, and its divergence report is the record of where the
+// two descriptions part company.
 //
 // ---------------------------------------------------------------------------
 // WHY THIS FILE DOES NOT USE `LockstepHarness`
@@ -36,23 +46,12 @@
 // silently accepted as no-ops.
 //
 // ---------------------------------------------------------------------------
-// THE TWO THINGS THE TWO SIDES DO NOT MODEL IDENTICALLY, AND HOW EACH IS
-// RESOLVED
+// WHAT IS COMPARED, AND WHERE
 //
-// 1. THE INSTRUCTION MEMORY'S READ LATENCY. The timing model reads the image
-//    COMBINATIONALLY inside `evaluate()`: it picks warp w, reads `imem[pc[w]]`,
-//    predicts from that word and updates `pc[w]`, all in one cycle. The RTL
-//    reads through a 1-cycle BRAM, so its PC file is written one cycle later,
-//    at the word's arrival, and the address bypass is what covers the gap.
-//
-//    That difference is INTERNAL. The observable faces are compared
-//    cycle-for-cycle with no allowance whatsoever: the fetch->decode register
-//    is compared directly, and the per-warp PC is compared against the RTL's
-//    BYPASS-CORRECTED value — the address that warp's next fetch would drive,
-//    which is exactly what the timing model's `pc_` holds. If the bypass were
-//    wrong, or spanned the wrong cycle, this comparison is what fails; the
-//    correction is a statement of which RTL value means the same thing as the
-//    model's register, not a tolerance on the comparison.
+// 1. THE PER-WARP ADDRESS. The RTL's `nxt_q[w]` is the address warp w's next
+//    fetch will drive, which is the role the model's `WarpState::pc_` plays.
+//    They are compared raw, with no correction: any window in which the two
+//    descriptions hold different values is exactly what this harness is for.
 //
 //    Comparison happens at the TOP of each cycle, on state both sides have
 //    committed, before this cycle's transients are driven — so no same-cycle
@@ -232,6 +231,9 @@ private:
         active_model_ = 0;
         cycle_ = 0;
         launch_pending_ = true;
+        prev_out_valid_ = false;
+        prev_predicted_taken_ = false;
+        prev_predicted_next_ = 0;
     }
 
     // ---- one cycle -----------------------------------------------------
@@ -297,14 +299,11 @@ private:
         for (int w = 0; w < kNumWarps; w++) {
             occ_bits |= fetch_tb::occ_of(w, static_cast<int>(occ[w]), kDepth);
         }
-        dut_.occ_q = occ_bits;
+        dut_.occ_d = occ_bits;
         dut_.busy_q = busy ? 1 : 0;
-        dut_.pend_oh_q = static_cast<uint8_t>(1u << pend_warp);
-        dut_.rdr_valid = rdr_valid ? 1 : 0;
-        dut_.rdr_warp = static_cast<uint8_t>(rdr_warp);
-        dut_.rdr_target = rdr_target;
-        dut_.deact_valid_q = deact_valid ? 1 : 0;
-        dut_.deact_warp_q = static_cast<uint8_t>(deact_warp);
+        dut_.pend_oh_d = busy ? static_cast<uint8_t>(1u << pend_warp) : 0;
+        if (rdr_valid) fetch_tb::drive_redirect(dut_, static_cast<int>(rdr_warp), rdr_target);
+        if (deact_valid) fetch_tb::drive_deact(dut_, static_cast<int>(deact_warp));
         dut_.lch_valid = lch_valid ? 1 : 0;
         dut_.lch_warps = static_cast<uint8_t>(lch_warps);
         dut_.lch_pc = lch_pc;
@@ -316,9 +315,7 @@ private:
         // cannot be absorbed.
         if (mutation_ == Mutation::DUT_INPUT_DROP && !mutation_fired_ &&
             rdr_valid) {
-            dut_.rdr_valid = 0;
-            dut_.rdr_warp = 0;
-            dut_.rdr_target = 0;
+            fetch_tb::clear_redirect(dut_);
             mutation_fired_ = true;
         }
 
@@ -339,8 +336,8 @@ private:
 
         // ---- census, taken from the driven state -----------------------
         dut_.eval();
-        const bool doomed = dut_.fd_valid_q && rdr_valid && (rdr_warp == dut_.fd_warp_q);
-        if (dut_.im_ren) fetches_++;
+        const bool doomed = dut_.fd_valid_q && !dut_.fd_live;
+        if (dut_.im_ren && !dut_.skip_all_full) fetches_++;
         if (dut_.skip_backpressure) holds_++;
         if (rdr_valid) redirects_++;
         if (doomed) doomed_++;
@@ -416,31 +413,28 @@ private:
                 return diverge("im_rdata_q", hex(out->raw_instruction),
                                hex(dut_.im_rdata_q));
             }
-            // The two predecodes see the same word in the same cycle, so the
-            // duplicated map in the RTL is checked against the model's
-            // Decoder-backed predictor on every word ever fetched.
-            comparisons_++;
-            if (out->prediction.predicted_taken != (dut_.pd_taken != 0)) {
-                return diverge("pd_taken",
-                               out->prediction.predicted_taken ? "1" : "0",
-                               dut_.pd_taken ? "1" : "0");
-            }
-            const uint32_t model_next = out->prediction.predicted_taken
-                                            ? out->prediction.predicted_target
-                                            : out->pc + 4u;
-            comparisons_++;
-            if (model_next != dut_.pd_next_pc) {
-                return diverge("pd_next_pc", hex(model_next), hex(dut_.pd_next_pc));
+            // The RTL's predecode stands one cycle behind the word it
+            // describes (the arrival rank), so it is compared against the
+            // model's prediction for the word that stood LAST cycle.
+            if (prev_out_valid_) {
+                comparisons_++;
+                if (prev_predicted_taken_ != (dut_.arr_taken != 0)) {
+                    return diverge("arr_taken",
+                                   prev_predicted_taken_ ? "1" : "0",
+                                   dut_.arr_taken ? "1" : "0");
+                }
+                comparisons_++;
+                if (prev_predicted_next_ != dut_.arr_next_pc) {
+                    return diverge("arr_next_pc", hex(prev_predicted_next_),
+                                   hex(dut_.arr_next_pc));
+                }
             }
         }
 
         for (int w = 0; w < kNumWarps; w++) {
-            // The bypass-corrected PC: the address this warp's next fetch
-            // would drive, which is what the model's `pc_` register holds.
-            const uint32_t rtl_pc =
-                (dut_.fd_valid_q && dut_.fd_warp_q == static_cast<uint32_t>(w))
-                    ? dut_.pd_next_pc
-                    : dut_.rootp->fetch_unit__DOT__pc_q[w];
+            // The address this warp's next fetch will drive, which is the role
+            // the model's `pc_` register plays.
+            const uint32_t rtl_pc = dut_.rootp->fetch_unit__DOT__nxt_q[w];
             comparisons_++;
             if (warps_[w].pc_.current() != rtl_pc) {
                 return diverge("pc[" + std::to_string(w) + "]",
@@ -453,6 +447,16 @@ private:
                                warps_[w].active_.current() ? "1" : "0",
                                rtl_active ? "1" : "0");
             }
+        }
+
+        // Carry this cycle's model verdict forward: the RTL's arrival rank
+        // publishes its own one cycle behind the word it describes.
+        prev_out_valid_ = out.has_value();
+        if (prev_out_valid_) {
+            prev_predicted_taken_ = out->prediction.predicted_taken;
+            prev_predicted_next_ = out->prediction.predicted_taken
+                                       ? out->prediction.predicted_target
+                                       : out->pc + 4u;
         }
         return std::nullopt;
     }
@@ -479,6 +483,12 @@ private:
     Mutation mutation_ = Mutation::NONE;
     bool mutation_fired_ = false;
     uint32_t ref_pc_xor_ = 0;
+
+    // The model's verdict on the word that stood in the fetch register last
+    // cycle, which is what the RTL's arrival rank reports this cycle.
+    bool prev_out_valid_ = false;
+    bool prev_predicted_taken_ = false;
+    uint32_t prev_predicted_next_ = 0;
 
     uint32_t active_model_ = 0;
     bool launch_pending_ = true;
