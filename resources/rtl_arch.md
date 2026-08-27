@@ -3885,12 +3885,14 @@ selection popped that warp, `hd0`'s otherwise), and sustained one-issue-per-cycl
 is recovered exactly.
 
 **The cycle — three ranks.** During N the ELIG rank evaluates every warp's two entries from
-COMMITTED state plus the record-A bypass, and lands the eligible-under-winner plane (the verdict
-pair merged with everything the concurrent decision could do to it), the per-entry class bits and
-the per-warp verdict planes; ALL the wide arithmetic is here (the scoreboard's indexed reads, the
-four occupancy sums and their cap compares, the counter threshold compares, the bitmap refuse
-tests). During N+1 the SELECT rank reads each warp's eligibility as ONE AND-OR of the registered
-decision against that warp's plane row, applies the four LIVE terms,
+COMMITTED state plus the record-A bypass, and lands the committed per-entry verdict pair, the
+blocking plane (one column per pick outcome: "if the pick names x, this entry is blocked next cycle
+by that decision"), the per-entry class bits and the per-warp verdict planes; ALL the wide
+arithmetic is here (the four occupancy sums and their cap compares, the counter threshold compares,
+the bitmap refuse tests — the §8 RAW/WAW read is not among them: it rides the buffer's head face
+as three pending bits per entry, see `instr_buffer`). During N+1 the SELECT rank reads each warp's
+eligibility as ONE AND-OR of the registered decision against the fold of that warp's verdict pair
+and plane row (three flop bits per column), applies the four LIVE terms,
 resolves the scan as two `prio_lowest_oh` encodes in warp order (over
 `elig & rr_mask_q` and over `elig`) and one AND-OR select — AND ENDS THERE: the RAW winner one-hot
 and its column-vector twin `wsel_q` register straight off that select,
@@ -3956,39 +3958,39 @@ readers, `if_warp_oh[gw]` and `ecall_ret_set[gw]`. The one-hot needs no such ban
 reductions gathered beside it, `wr_sel_oh_q`'s only consumers are those 48 AND-ORs and the ACT
 rank, and the two warp-local readers read bit `[gw]` of it directly.
 
-**ONE MERGED PLANE AT THE HEAD OF THE SELECT LOOP.** The blocking plane `pk_d[gw][entry][x]` — "if
-the pick names warp x this cycle, this entry is blocked next cycle by that decision", the countdown
+**ONE AND-OR AT THE HEAD OF THE SELECT LOOP.** The blocking plane `pk_q[gw][entry][x]` — "if
+the pick named warp x last cycle, this entry is blocked this cycle by that decision", the countdown
 collision, the SHLD deferral and the §5.7 gate's record-B half in one plane, so the combination
 levels that stood above those three corrections (`v_reservable` → `c_shld_defer`, and `c_tsq`'s OR)
 are off the select recurrence entirely — carries NUM_WARPS + 1 columns because the pick has
 NUM_WARPS + 1 outcomes, the extra one (`PK_NONE`) holding the SHLD deferral's no-decision case,
-which is the one term a record B can only REMOVE. It never registers on its own. It is merged at
-the ELIG rank with the committed per-entry verdict `ev_ok_d[gw][entry]` — that rank's AND of every
-record-B-INDEPENDENT pass condition (validity, the structural verdict, the occupancy verdict, the
-§5.7 gate's committed half, and entry 1's four intra-face bypass refusals) — into a SINGLE
-registered plane: `el_q[gw][x]` = "if the pick names outcome x, this warp's LIVE entry is eligible
-on everything the ELIG rank can resolve", NUM_WARPS × (NUM_WARPS + 1) = 72 flops, flush-cleared with
-the verdict it carries. THE VERDICT-PAIR SELECT IS ABSORBED INTO THE CHOICE OF COLUMN: a warp's live
-entry is `hd1` exactly when the warp itself won, which is exactly its own diagonal column
-(`el_d[gw][gw] = ev_ok_d[gw][1] && !pk_d[gw][1][gw]` — B's block on `hd1` is the `hd1` plane's
-diagonal, because there the concurrent winner and the candidate's warp are the same warp), and every
-other column, the no-decision one included, reads `hd0` (`el_d[gw][x] = ev_ok_d[gw][0] &&
-!pk_d[gw][0][x]`).
-
-The SELECT rank then spends ONE AND-OR on all of it: `|(wsel_q & el_q[gw])`, where `wsel_q` is the
-previous cycle's decision as a one-hot over those same NUM_WARPS + 1 outcomes
-(`{!issue_any, sel_oh}` under the one-hot's own `pick_en`, reset and flush landing on the
-no-decision column). The fold is an IDENTITY, not an approximation, because
-`wsel_q[NUM_WARPS-1:0]` IS `pop_prev_q` and `wsel_q[PK_NONE]` IS `!wr_valid_q` on every cycle by
-construction of their writes: the pop pulse is `sel_oh` on exactly the cycles `wsel_q` takes a
-write, and `sel_oh` is all-zero exactly when nothing was eligible. So the three selects a loop head
-would otherwise carry — a winner broadcast into a blocking-plane AND-OR, a no-decision 2:1
-choosing the `PK_NONE` column, and a verdict-pair k-select — are one reduction here, and the winner one-hot's loop-side fanout collapses with them. `elig_w` is therefore
-a FLAT AND of four live per-warp bits, that reduction, the bitmap term and the parity term, while
-`outc_w` keeps the same gate order as a priority chain because the diagnostic must name the FIRST
-gate that refuses — it is registered before anything derives from it, so only the flat view is on
-the loop, and the two views must agree code for code. The three unfolded planes stay for `outc_w`
-and the reservation class, both off the loop.
+which is the one term a record B can only REMOVE. It registers beside the committed per-entry
+verdict `ev_ok_q[gw][entry]` — the ELIG rank's AND of every record-B-INDEPENDENT pass condition
+(validity, the structural verdict, the occupancy verdict, the §5.7 gate's committed half, and
+entry 1's four intra-face bypass refusals) — and NOTHING is ANDed onto the verdict in the ELIG
+cycle: the ELIG cone ends at that flop. The SELECT rank folds the two under its registered
+decision in one reduction, `el_w[x] = ev_ok_q[gw][e(x)] && !pk_q[gw][e(x)][x]`, then
+`|(wsel_q & el_w)`, where `wsel_q` is the previous cycle's decision as a one-hot over those same
+NUM_WARPS + 1 outcomes (`{!issue_any, sel_oh}` under the one-hot's own `pick_en`, reset and flush
+landing on the no-decision column). THE VERDICT-PAIR SELECT IS ABSORBED INTO THE CHOICE OF COLUMN:
+a warp's live entry is `hd1` exactly when the warp itself won, which is exactly its own diagonal
+column (`el_w[gw] = ev_ok_q[gw][1] && !pk_q[gw][1][gw]` — B's block on `hd1` is the `hd1` plane's
+diagonal, because there the concurrent winner and the candidate's warp are the same warp), and
+every other column, the no-decision one included, reads `hd0`. Each term is three flop bits, so
+the whole fold is a two-level reduction — the plane read's own depth. The fold is an IDENTITY, not
+an approximation, because `wsel_q[NUM_WARPS-1:0]` IS `pop_prev_q` and `wsel_q[PK_NONE]` IS
+`!wr_valid_q` on every cycle by construction of their writes: the pop pulse is `sel_oh` on exactly
+the cycles `wsel_q` takes a write, and `sel_oh` is all-zero exactly when nothing was eligible. So
+the three selects a loop head would otherwise carry — a winner broadcast into a blocking-plane
+AND-OR, a no-decision 2:1 choosing the `PK_NONE` column, and a verdict-pair k-select — are one
+reduction here, and the winner one-hot's loop-side fanout collapses with them. `elig_w` is
+therefore a FLAT AND of four live per-warp bits, that reduction, the bitmap term and the parity
+term, while `outc_w` keeps the same gate order as a priority chain because the diagnostic must name
+the FIRST gate that refuses — it is registered before anything derives from it, so only the flat
+view is on the loop, and the two views must agree code for code. The three unfolded planes stay for
+`outc_w` and the reservation class, both off the loop. (Folding at the ELIG rank instead — a
+registered `ev_ok_d && !pk_d` plane — measured worse standalone and in combination: it puts two
+LUT levels after the verdict on the ELIG cone for no gain at the loop's head.)
 
 The §4.9 release keeps its two
 popcount equalities and the winner's arrival off the pick's tail in the same spirit: the arrival
