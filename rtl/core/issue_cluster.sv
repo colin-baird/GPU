@@ -434,6 +434,12 @@ module issue_cluster #(
     // The issue stage (§4.3) and its state block (§8)
     // =========================================================================
 
+    // The scoreboard's per-warp read copy of the pending plane, internal to
+    // this node: the scheduler's ELIG rank is its only reader, and the point
+    // of the copy is that each row places beside the one cone that reads it.
+    // The master plane (`pending_q`) is what leaves this node.
+    logic [NUM_WARPS-1:0][dispatch_pkg::NUM_REGS-1:0] pending_x_q;
+
     warp_scheduler #(
         .NUM_WARPS         (NUM_WARPS),
         .GATHER_ENTRIES    (GATHER_ENTRIES),
@@ -477,7 +483,7 @@ module issue_cluster #(
         .sm_completions_q          (sm_completions_q),
         .sm_store_path_quiescent_q (sm_store_path_quiescent_q),
         .par_conflict              (par_conflict),
-        .pending_q                 (pending_q),
+        .pending_x_q               (pending_x_q),
         .outstanding_tensor_q      (outstanding_tensor_q),
         .outstanding_copy_q        (outstanding_copy_q),
         .outstanding_lsu_q         (outstanding_lsu_q),
@@ -534,6 +540,7 @@ module issue_cluster #(
         .eret_valid_q         (eret_valid_q),
         .eret_warp_q          (eret_warp_q),
         .pending_q            (pending_q),
+        .pending_x_q          (pending_x_q),
         .outstanding_tensor_q (outstanding_tensor_q),
         .outstanding_copy_q   (outstanding_copy_q),
         .outstanding_lsu_q    (outstanding_lsu_q)

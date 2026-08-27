@@ -248,6 +248,10 @@ module synth_probe_warp_scheduler (
     logic [31:0]                        ar_imm;
 
     logic [NW-1:0][NUM_REGS-1:0]        pending_q;
+    // The scoreboard's per-warp read copy of the pending plane. Not captured:
+    // its consumer is the scheduler's ELIG rank, which is what holds it, and
+    // capturing it would pin a placement the probe exists to measure.
+    logic [NW-1:0][NUM_REGS-1:0]        pending_x_q;
     logic [NW-1:0][OS_W-1:0]            outstanding_tensor_q;
     logic [NW-1:0][OS_W-1:0]            outstanding_copy_q;
     logic [NW-1:0][OS_W-1:0]            outstanding_lsu_q;
@@ -297,7 +301,7 @@ module synth_probe_warp_scheduler (
         .sm_completions_q          (ctrl_r_q[F_SCP +: SCP_W]),
         .sm_store_path_quiescent_q (sm_quiet_q),
         .par_conflict              (ctrl_r_q[F_PAR +: 2]),
-        .pending_q                 (pending_q),
+        .pending_x_q               (pending_x_q),
         .outstanding_tensor_q      (outstanding_tensor_q),
         .outstanding_copy_q        (outstanding_copy_q),
         .outstanding_lsu_q         (outstanding_lsu_q),
@@ -352,6 +356,7 @@ module synth_probe_warp_scheduler (
         .eret_valid_q         (eret_v_q),
         .eret_warp_q          (ctrl_r_q[F_ERW +: WARP_W]),
         .pending_q            (pending_q),
+        .pending_x_q          (pending_x_q),
         .outstanding_tensor_q (outstanding_tensor_q),
         .outstanding_copy_q   (outstanding_copy_q),
         .outstanding_lsu_q    (outstanding_lsu_q)
