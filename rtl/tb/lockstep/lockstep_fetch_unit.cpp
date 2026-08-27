@@ -299,9 +299,9 @@ private:
         for (int w = 0; w < kNumWarps; w++) {
             occ_bits |= fetch_tb::occ_of(w, static_cast<int>(occ[w]), kDepth);
         }
-        dut_.occ_d = occ_bits;
+        dut_.occ_q = occ_bits;
         dut_.busy_q = busy ? 1 : 0;
-        dut_.pend_oh_d = busy ? static_cast<uint8_t>(1u << pend_warp) : 0;
+        dut_.pend_oh_q = busy ? static_cast<uint8_t>(1u << pend_warp) : 0;
         if (rdr_valid) fetch_tb::drive_redirect(dut_, static_cast<int>(rdr_warp), rdr_target);
         if (deact_valid) fetch_tb::drive_deact(dut_, static_cast<int>(deact_warp));
         dut_.lch_valid = lch_valid ? 1 : 0;

@@ -1,9 +1,8 @@
 // frontend_cluster — the SM's whole front end composed as one node:
-// `fetch_unit` + `instr_mem` + `decode_cluster`, wires only. Given a preloaded
-// image and a launch pulse it turns §4.1's instruction BRAM into the two-deep
-// decoded head face §4.3's scheduler consumes, with nothing upstream of it.
-// Wholly combinational as a node — every flop in it belongs to one of the
-// three members, and no logic lives here.
+// `fetch_unit` + `instr_mem` + `decode_cluster`, plus ONE registered stage of
+// its own at the boundary. Given a preloaded image and a launch pulse it turns
+// §4.1's instruction BRAM into the two-deep decoded head face §4.3's scheduler
+// consumes, with nothing upstream of it.
 //
 // Sim mirror: `FetchStage` + `DecodeStage` + the per-warp `InstructionBuffer`s,
 // with `InstructionMemory` behind them.
@@ -34,16 +33,39 @@
 //   can carry a §8 answer instead of the issue stage indexing a plane.
 //
 //   REDIRECT IN (COMBINATIONAL backward, §4.2) / SHADOW CLEAR OUT
-//   (COMBINATIONAL backward, §4.3). `rdr_*` is the ALU's EX3 transient and it
-//   fans to all three consumers as bare wires — the PC write and scan mask in
-//   `fetch_unit`, the buffer flush and the pending drop in `decode_cluster`.
-//   `rdz_clear` is `fetch_unit`'s answer, and it is `issue_cluster`'s matching
-//   PROVISIONAL input. A registered slot anywhere on this path would enroll
-//   one more wrong-path instruction than the timing model does.
+//   (REGISTERED, §4.3) — see THE TRANSIENT BOUNDARY REGISTER below.
 //
-//   RETIREMENT IN (REGISTERED forward, §6.5). `deact_*` is `opcol`'s pulse,
-//   reaching this node's residency copy. `fetch_unit`'s header records why
-//   that copy is duplicated with `warp_scheduler`'s.
+//   RETIREMENT IN (REGISTERED forward, §6.5). `deact_*` is `opcol`'s pulse; it
+//   crosses the same boundary register as the redirect.
+//
+// ---------------------------------------------------------------------
+// THE TRANSIENT BOUNDARY REGISTER
+//
+// The redirect (`rdr_*`, the ALU's EX3 transient) and the retirement pulse
+// (`deact_*`) are registered ONCE here, as one-hots, before anything in the
+// front end reads them:
+//
+//     rdr_valid_q / rdr_oh_q / rdr_tgt_q   the redirect, one cycle late
+//     deact_oh_q                           the retirement, one cycle late
+//     kill_oh_q = rdr_oh_q | deact_oh_q    the two merged, for the fetch scan
+//
+// Every consumer downstream — the PC write, the doomed word, the scan mask,
+// the buffer flush, the pending drop, the residency clear — reads a flop, and
+// the fetch scan reads the merged one-hot so its pick is two lookup levels
+// deep. The price is stated plainly: the front end applies a redirect ONE
+// CYCLE AFTER the ALU asserts it. In that cycle the redirected warp may be
+// fetched once more from its stale PC; that word is doomed when the
+// registered redirect stands (fetch_unit's header), so it is never enrolled.
+// `rdz_clear` acquires the same registered timing — the scheduler sees the
+// branch shadow clear one cycle later than the resolve, which is
+// conservative: it keeps the warp out of issue for one extra cycle and
+// nothing else. The timing model applies the redirect in the resolve cycle;
+// this stage is a registered cycle-level divergence from it, taken so that no
+// combinational redirect cone reaches the instruction image's address.
+//
+// The register is the ONLY one this node adds. It must remain the only
+// registered slot on the redirect path: a producer that registers its own
+// redirect before this node would put two cycles on it.
 //
 // THE INTERNAL FETCH→DECODE FACE IS EXPORTED, AND IT IS NOT A CLUSTER EDGE.
 // `fd_valid_q` / `fd_warp_q` / `fd_pc_q` / `fd_instr_q` and the `busy_q`
@@ -51,8 +73,18 @@
 // only so a testbench can watch the boundary the whole unit ladder is built
 // around. `fd_instr_q` is `instr_mem`'s `rdata_q` — the RAM's read register IS
 // the fetch→decode register for the word, so the instruction is never stored
-// twice. The `pd_*` prediction and the two skip pulses are exported on the
-// same footing: observability, no consumer.
+// twice. The `arr_*` verdict (the arrival rank's taken bit and next PC, one
+// cycle behind the word) and the two skip pulses are exported on the same
+// footing: observability, no consumer.
+//
+// THE WIRES BETWEEN THE HALVES. The fetch scan's eligibility is a registered
+// precompute of spec §4.2's gate (fetch_unit's header) maintained from the
+// decode side's COMMITTED state — the buffer's `occ_q`, and decode's
+// `dq_oh_q` / `pend_oh_q` (the warps its rank and its pending slot hold, each
+// all-zero when empty) — plus the scheduler's `hd_pop`, which reaches fetch
+// as the same bare wire the buffers take. Going the other way, `fd_live` (the
+// fetch register's valid with the doomed and squashed words masked) is what
+// gates decode's rank load, so a dead word never enters decode.
 //
 // THE BUFFER DEPTH IS SHARED STRUCTURALLY. `IB_DEPTH` is forwarded to BOTH
 // `fetch_unit` and `decode_cluster` from one parameter, and the `occ_q` wire
@@ -112,15 +144,20 @@ module frontend_cluster #(
     output logic [NUM_WARPS-1:0]                       ib_full_q,
 
     // ---- backward control in (COMBINATIONAL backward) ---------------------
+    // `hd_pop` reaches the buffers as a bare wire. `rdr_*` is registered at
+    // this boundary (header) before anything reads it.
     input  logic [NUM_WARPS-1:0]                       hd_pop,
     input  logic                                       rdr_valid,
     input  logic [WARP_W-1:0]                          rdr_warp,
     input  logic [31:0]                                rdr_target,
 
-    // ---- branch-shadow clear out (COMBINATIONAL backward, §4.3) -----------
+    // ---- branch-shadow clear out (REGISTERED, §4.3) -----------------------
+    // The redirected warp's one-hot, standing the cycle after the redirect
+    // was asserted: the registered form of the fetch stage's redirect apply.
     output logic [NUM_WARPS-1:0]                       rdz_clear,
 
     // ---- ECALL retirement in (REGISTERED forward, §6.5) -------------------
+    // Registered once more at this boundary (header).
     input  logic                                       deact_valid_q,
     input  logic [WARP_W-1:0]                          deact_warp_q,
 
@@ -134,20 +171,65 @@ module frontend_cluster #(
     output logic [31:0]                                fd_pc_q,
     output logic [31:0]                                fd_instr_q,
     output logic                                       busy_q,
-    output logic                                       pd_taken,
-    output logic [31:0]                                pd_next_pc,
+    output logic                                       arr_taken,
+    output logic [31:0]                                arr_next_pc,
     output logic                                       skip_backpressure,
     output logic                                       skip_all_full
 );
+
+    localparam logic [NUM_WARPS-1:0] WARP_BIT = {{(NUM_WARPS-1){1'b0}}, 1'b1};
+
+    // =========================================================================
+    // The transient boundary register (header)
+    // =========================================================================
+
+    logic [NUM_WARPS-1:0] rdr_oh_d;
+    logic [NUM_WARPS-1:0] deact_oh_d;
+
+    assign rdr_oh_d   = rdr_valid     ? (WARP_BIT << rdr_warp)     : {NUM_WARPS{1'b0}};
+    assign deact_oh_d = deact_valid_q ? (WARP_BIT << deact_warp_q) : {NUM_WARPS{1'b0}};
+
+    logic                 rdr_valid_q;
+    logic [NUM_WARPS-1:0] rdr_oh_q;
+    logic [31:0]          rdr_tgt_q;
+    logic [NUM_WARPS-1:0] deact_oh_q;
+    logic [NUM_WARPS-1:0] kill_oh_q;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            rdr_valid_q <= 1'b0;
+            rdr_oh_q    <= '0;
+            deact_oh_q  <= '0;
+            kill_oh_q   <= '0;
+        end else begin
+            rdr_valid_q <= rdr_valid;
+            rdr_oh_q    <= rdr_oh_d;
+            deact_oh_q  <= deact_oh_d;
+            kill_oh_q   <= rdr_oh_d | deact_oh_d;
+        end
+    end
+
+    // no-reset: rdr_tgt_q is consumed only while rdr_valid_q / rdr_oh_q
+    // (reset) stand — the PC write is qualified by them.
+    always_ff @(posedge clk) begin
+        rdr_tgt_q <= rdr_target;
+    end
+
+    // =========================================================================
+    // The members
+    // =========================================================================
 
     // ---- fetch -> instruction memory read port (internal) -----------------
     logic                          im_ren;
     logic [$clog2(IMEM_WORDS)-1:0] im_raddr;
 
-    // ---- decode-side committed state -> fetch's scan (internal) -----------
-    // Declared from the SAME IB_DEPTH both members are given (header).
+    // ---- the wires between the halves (header) ----------------------------
+    // Declared from the SAME IB_DEPTH both members are given.
     logic [NUM_WARPS-1:0][IB_DEPTH-1:0] ib_occ_q;
+    logic [NUM_WARPS-1:0]               dq_oh_q;
     logic [NUM_WARPS-1:0]               pend_oh_q;
+    logic [NUM_WARPS-1:0]               fd_oh_q;
+    logic                               fd_live;
 
     fetch_unit #(
         .NUM_WARPS         (NUM_WARPS),
@@ -160,18 +242,22 @@ module frontend_cluster #(
         .lch_valid         (lch_valid),
         .lch_pc            (lch_pc),
         .lch_warps         (lch_warps),
-        .deact_valid_q     (deact_valid_q),
-        .deact_warp_q      (deact_warp_q),
-        .rdr_valid         (rdr_valid),
-        .rdr_warp          (rdr_warp),
-        .rdr_target        (rdr_target),
-        .rdz_clear         (rdz_clear),
+        .deact_oh_q        (deact_oh_q),
+        .rdr_valid_q       (rdr_valid_q),
+        .rdr_oh_q          (rdr_oh_q),
+        .rdr_tgt_q         (rdr_tgt_q),
+        .kill_oh_q         (kill_oh_q),
+        .rdz_clear         (rdz_clear),        // = rdr_oh_q
         .busy_q            (busy_q),
+        .dq_oh_q           (dq_oh_q),
         .pend_oh_q         (pend_oh_q),
         .occ_q             (ib_occ_q),
+        .hd_pop            (hd_pop),
         .fd_valid_q        (fd_valid_q),
+        .fd_oh_q           (fd_oh_q),
         .fd_warp_q         (fd_warp_q),
         .fd_pc_q           (fd_pc_q),
+        .fd_live           (fd_live),
         .im_ren            (im_ren),
         .im_raddr          (im_raddr),
         .im_rdata_q        (fd_instr_q),
@@ -179,8 +265,8 @@ module frontend_cluster #(
         .all_inactive      (all_inactive),
         .skip_backpressure (skip_backpressure),
         .skip_all_full     (skip_all_full),
-        .pd_taken          (pd_taken),
-        .pd_next_pc        (pd_next_pc)
+        .arr_taken         (arr_taken),
+        .arr_next_pc       (arr_next_pc)
     );
 
     // The image. Its read register is the fetch→decode register for the
@@ -206,6 +292,8 @@ module frontend_cluster #(
         .clk         (clk),
         .rst_n       (rst_n),
         .fd_valid_q  (fd_valid_q),
+        .fd_live     (fd_live),
+        .fd_oh_q     (fd_oh_q),
         .fd_warp_q   (fd_warp_q),
         .fd_pc_q     (fd_pc_q),
         .fd_instr_q  (fd_instr_q),
@@ -225,10 +313,10 @@ module frontend_cluster #(
         .hd1_pend_q  (hd1_pend_q),
         .ib_full_q   (ib_full_q),
         .ib_occ_q    (ib_occ_q),
+        .dq_oh_q     (dq_oh_q),
         .pend_oh_q   (pend_oh_q),
         .hd_pop      (hd_pop),
-        .rdr_valid   (rdr_valid),
-        .rdr_warp    (rdr_warp)
+        .rdr_oh_q    (rdr_oh_q)
     );
 
 endmodule

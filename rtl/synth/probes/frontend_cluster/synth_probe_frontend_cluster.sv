@@ -216,8 +216,8 @@ module synth_probe_frontend_cluster (
     logic [31:0]        fd_pc_q;
     logic [31:0]        fd_instr_q;
     logic               busy_q;
-    logic               pd_taken;
-    logic [31:0]        pd_next_pc;
+    logic               arr_taken;
+    logic [31:0]        arr_next_pc;
     logic               skip_backpressure;
     logic               skip_all_full;
     logic [NW*PD_W-1:0] hd0_pend_q;
@@ -268,8 +268,8 @@ module synth_probe_frontend_cluster (
         .fd_pc_q           (fd_pc_q),
         .fd_instr_q        (fd_instr_q),
         .busy_q            (busy_q),
-        .pd_taken          (pd_taken),
-        .pd_next_pc        (pd_next_pc),
+        .arr_taken          (arr_taken),
+        .arr_next_pc        (arr_next_pc),
         .skip_backpressure (skip_backpressure),
         .skip_all_full     (skip_all_full)
     );
@@ -294,8 +294,8 @@ module synth_probe_frontend_cluster (
                                   + WARP_W           // fd_warp_q
                                   + 32               // fd_pc_q
                                   + 32               // fd_instr_q
-                                  + 1                // pd_taken
-                                  + 32               // pd_next_pc
+                                  + 1                // arr_taken
+                                  + 32               // arr_next_pc
                                   + 1                // skip_backpressure
                                   + 1                // skip_all_full
                                   + 2 * NW * PD_W;   // the two pend faces
@@ -310,7 +310,7 @@ module synth_probe_frontend_cluster (
                           ib_full_q, rdz_clear,
                           active_q, all_inactive,
                           fd_valid_q, fd_warp_q, fd_pc_q, fd_instr_q,
-                          pd_taken, pd_next_pc,
+                          arr_taken, arr_next_pc,
                           skip_backpressure, skip_all_full,
                           hd0_pend_q, hd1_pend_q};
         end

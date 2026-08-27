@@ -25,15 +25,20 @@
 //     cycle, including cycles the scan picked nobody; the landed word is
 //     marked absent by `fd_valid_q`. "A warp was picked" is
 //     `im_ren && !skip_all_full`.
-//   - `occ_d`, `dq_oh_d` AND `pend_oh_d` ARE NEXT-STATE FACES. §4.2's capacity
-//     gate is evaluated one cycle ahead of the fetch it gates, so what a driver
-//     presents during cycle N is what decode will hold during N+1. A faithful
-//     stand-in for the instruction buffer presents its `valid_d`; an arm that
-//     wants an occupancy to bite during a cycle presents it on the cycle
-//     before.
-//   - THE THREE IN-FLIGHT SOURCES. §4.2's `inflight_to_W` counts every
-//     upstream slot holding an instruction destined for W: the fetch register,
-//     decode's rank, and decode's pending slot.
+//   - `occ_q`, `dq_oh_q` AND `pend_oh_q` ARE COMMITTED FACES, and `hd_pop` is
+//     the scheduler's pop pulse. §4.2's capacity gate is evaluated one cycle
+//     ahead of the fetch it gates, and the unit gets there by MAINTAINING the
+//     quantity `size + inflight` across the edge: what a warp holds during
+//     cycle N, minus what leaves at that edge and plus what arrives, is what
+//     the gate for N+1 answers about. A driver therefore presents state on the
+//     cycle whose edge commits the eligibility it means to test, and a
+//     faithful stand-in presents its own committed arrays.
+//   - THE THREE IN-FLIGHT SOURCES, AND THE TWO CREDITS. §4.2's `inflight_to_W`
+//     counts every upstream slot holding an instruction destined for W: the
+//     fetch register, decode's rank, and decode's pending slot. Two things
+//     take an instruction back out at the edge — the scheduler's pop
+//     (`hd_pop[w]`, which the producer only ever asserts on a warp with a
+//     head) and a squashed word leaving the fetch register without enrolling.
 //
 // ---------------------------------------------------------------------------
 // THE STANDING CHECKS ARE THE BULK OF THE SUITE
@@ -440,13 +445,18 @@ TEST_CASE("FetchUnitL1: no input reaches the fetch register combinationally",
     };
     const Poke pokes[] = {
         {"busy_q", [](Vfetch_unit& d, uint32_t) { d.busy_q = 1; }},
-        {"pend_oh_d", [](Vfetch_unit& d, uint32_t fw) {
-             d.pend_oh_d = static_cast<uint8_t>(1u << fw);
+        {"pend_oh_q", [](Vfetch_unit& d, uint32_t fw) {
+             d.busy_q = 1;
+             d.pend_oh_q = static_cast<uint8_t>(1u << fw);
          }},
-        {"dq_oh_d", [](Vfetch_unit& d, uint32_t fw) {
-             d.dq_oh_d = static_cast<uint8_t>(1u << fw);
+        {"dq_oh_q", [](Vfetch_unit& d, uint32_t fw) {
+             d.dq_oh_q = static_cast<uint8_t>(1u << fw);
          }},
-        {"occ_d all full", [](Vfetch_unit& d, uint32_t) { d.occ_d = all_full_occ(); }},
+        {"occ_q all full", [](Vfetch_unit& d, uint32_t) { d.occ_q = all_full_occ(); }},
+        {"hd_pop on every occupied warp", [](Vfetch_unit& d, uint32_t) {
+             d.occ_q = all_full_occ();
+             d.hd_pop = 0xFF;
+         }},
         {"redirect on the register's own warp", [](Vfetch_unit& d, uint32_t fw) {
              fetch_tb::drive_redirect(d, static_cast<int>(fw), 0x7000);
          }},
@@ -822,7 +832,7 @@ TEST_CASE("FetchUnitL1: the round-robin pointer advances one warp per skip cycle
         fill_straight(m, 0x1600, 4);
         // Presented on the launch pulse's own cycle, so the eligibility
         // committed for the cycle after it already sees every buffer full.
-        m.dut.occ_d = all_full_occ();
+        m.dut.occ_q = all_full_occ();
         m.dut.eval();
         m.launch(0xFFu, 0x1600);  // pointer is 1 after the launch cycle
         for (int i = 0; i < len; i++) {
@@ -831,7 +841,7 @@ TEST_CASE("FetchUnitL1: the round-robin pointer advances one warp per skip cycle
             m.step();
         }
         // Releasing now makes every warp eligible for the NEXT cycle.
-        m.dut.occ_d = 0;
+        m.dut.occ_q = 0;
         m.dut.eval();
         CHECK(m.dut.skip_all_full == 1);
         m.step();
@@ -925,12 +935,24 @@ TEST_CASE("FetchUnitL1: the pick is the pointer-order scan over every pointer an
     // eligible-set) pairs, which is the whole input space of the pick, and
     // every one of them is presented to the DUT here rather than argued about.
     //
-    // The eligible set is steered through `occ_d`: a warp whose next-state
-    // buffer is full is blocked at every in-flight count, and a warp whose
-    // buffer is empty is eligible at every in-flight count this arm can
-    // produce (the fetch register alone, since decode is idle). The pointer is
-    // not a pin, but it advances unconditionally from zero, so its value is a
-    // property of the cycle count.
+    // The eligible set is steered through `occ_q`: a warp whose buffer is full
+    // is blocked at every in-flight count, and a warp whose buffer is empty is
+    // eligible at every in-flight count this arm can produce (the fetch
+    // register alone, since decode is idle). The pointer is not a pin, but it
+    // advances unconditionally from zero, so its value is a property of the
+    // cycle count.
+    //
+    // ABOVE THE DEPTH FLOOR ONLY. At `IB_DEPTH = 2` a warp holding the fetch
+    // register has two of its two slots spoken for the moment it is picked
+    // again (§4.2's gate counts the decode rank the standing word is about to
+    // enter), so the capacity gate itself removes just-picked warps from the
+    // next cycle's eligible set and `occ_q` can no longer steer the live
+    // vector independently of the pick. The pick's logic reads only `elig_q`,
+    // `kill_oh_q` and the pointer plane, none of which depends on the depth,
+    // and at every depth the bound checker still compares the plane against a
+    // rotating scan on every cycle of every arm.
+    if (kDepth < 3) return;
+
     Fu m;
     for (int i = 0; i < kWords; i++) m.imem[i] = addi(1, 1);
     m.launch(0xFFu, 0x800);
@@ -955,7 +977,7 @@ TEST_CASE("FetchUnitL1: the pick is the pointer-order scan over every pointer an
     // advances by one per cycle, so eight consecutive cycles at one mask cover
     // every pointer value.
     uint32_t mask = 0;
-    m.dut.occ_d = occ_for(mask);
+    m.dut.occ_q = occ_for(mask);
     m.dut.eval();
     m.step();
 
@@ -968,7 +990,7 @@ TEST_CASE("FetchUnitL1: the pick is the pointer-order scan over every pointer an
         CHECK(m.go() == (want >= 0));
         // Present the next pair's mask, then let the edge commit it.
         mask = static_cast<uint32_t>((k + 1) / 8) & 0xFFu;
-        m.dut.occ_d = occ_for(mask);
+        m.dut.occ_q = occ_for(mask);
         m.dut.eval();
         m.step();
         CHECK((m.dut.fd_valid_q != 0) == (want >= 0));
@@ -992,15 +1014,24 @@ TEST_CASE("FetchUnitL1: a straight-line warp re-selected every cycle walks its p
     fill_straight(m, 0x1D00, 16);
     m.launch(1u << 2, 0x1D00);
 
-    for (uint32_t pc = 0x1D00; pc <= 0x1D28; pc += 4) {
-        INFO("expected pc " << pc);
-        CHECK(m.go());
-        CHECK(m.dut.im_raddr == word_index(pc));
-        m.step();
-        CHECK(m.dut.fd_valid_q == 1);
-        CHECK(m.dut.fd_live == 1);
-        CHECK(m.dut.fd_warp_q == 2);
-        CHECK(m.dut.fd_pc_q == pc);
+    if (kDepth >= 3) {
+        for (uint32_t pc = 0x1D00; pc <= 0x1D28; pc += 4) {
+            INFO("expected pc " << pc);
+            CHECK(m.go());
+            CHECK(m.dut.im_raddr == word_index(pc));
+            m.step();
+            CHECK(m.dut.fd_valid_q == 1);
+            CHECK(m.dut.fd_live == 1);
+            CHECK(m.dut.fd_warp_q == 2);
+            CHECK(m.dut.fd_pc_q == pc);
+        }
+    } else {
+        // At the depth floor §4.2's own gate spaces a single warp's fetches:
+        // a warp with a word in the fetch register has that word and the
+        // decode rank slot it is about to enter both counted, which is a
+        // two-deep buffer's whole capacity. The walk is still its program's
+        // own -- one enrollment at a time -- which is the architectural claim.
+        m.steps(24);
     }
     m.check_straight_walk(2, 0x1D00);
 }
@@ -1032,29 +1063,85 @@ TEST_CASE("FetchUnitL1: a taken word squashes the two fetches issued off the sta
         m.step();
         REQUIRE(m.dut.fd_pc_q == 0x2000u);
         CHECK(m.dut.fd_live == 1);
-        m.step();
-        REQUIRE(m.dut.fd_pc_q == 0x2004u);   // the control word, off a good guess
-        CHECK(m.dut.fd_live == 1);
-        m.step();
-        // Its verdict stands this cycle, and the word behind it is discarded.
-        CHECK(m.dut.arr_taken == 1);
-        CHECK(m.dut.arr_next_pc == a.target);
-        CHECK(m.dut.fd_pc_q == 0x2008u);
-        CHECK(m.dut.fd_valid_q == 1);
-        CHECK(m.dut.fd_live == 0);
-        m.step();
-        // So is the fetch issued while the verdict was resolving.
-        CHECK(m.dut.fd_pc_q == 0x200Cu);
-        CHECK(m.dut.fd_valid_q == 1);
-        CHECK(m.dut.fd_live == 0);
-        m.step();
-        CHECK(m.dut.fd_pc_q == a.target);
-        CHECK(m.dut.fd_live == 1);
+        if (kDepth >= 3) {
+            m.step();
+            REQUIRE(m.dut.fd_pc_q == 0x2004u);   // the control word, off a good guess
+            CHECK(m.dut.fd_live == 1);
+            m.step();
+            // Its verdict stands this cycle, and the word behind it is
+            // discarded.
+            CHECK(m.dut.arr_taken == 1);
+            CHECK(m.dut.arr_next_pc == a.target);
+            CHECK(m.dut.fd_pc_q == 0x2008u);
+            CHECK(m.dut.fd_valid_q == 1);
+            CHECK(m.dut.fd_live == 0);
+            m.step();
+            // So is the fetch issued while the verdict was resolving.
+            CHECK(m.dut.fd_pc_q == 0x200Cu);
+            CHECK(m.dut.fd_valid_q == 1);
+            CHECK(m.dut.fd_live == 0);
+            m.step();
+            CHECK(m.dut.fd_pc_q == a.target);
+            CHECK(m.dut.fd_live == 1);
+        } else {
+            // At the depth floor §4.2's gate spaces the warp's own fetches, so
+            // only ONE fetch is issued off the stale address before the
+            // verdict lands. How many are squashed is a property of the
+            // spacing; that none of them is enrolled is the claim, and it is
+            // checked below at every depth.
+            m.steps(8);
+        }
 
         m.steps(6);
         CHECK(m.count_enrolled(2, 0x2008u) == 0);
         CHECK(m.count_enrolled(2, 0x200Cu) == 0);
         CHECK(m.count_enrolled(2, a.target) == 1);
+    }
+}
+
+TEST_CASE("FetchUnitL1: a squashed word leaving the register credits the warp a slot",
+          "[rtl][fetch_unit][l1]") {
+    // The `- dead` term of the maintained quantity. §4.2's gate asks what the
+    // warp will hold when the fetch it licenses lands, and a word that is
+    // about to be DISCARDED will not be there: it never reaches the decode
+    // rank, let alone a buffer slot. Two runs differing only in whether the
+    // standing word survives, at the occupancy that puts the gate exactly on
+    // its boundary, so the credit is the whole of the difference.
+    const int size = kDepth - 2;
+
+    // Control: the standing word is LIVE, so it still counts. Occupancy plus
+    // the register plus the pick this cycle issues is exactly the capacity.
+    {
+        Fu m;
+        fill_straight(m, 0x3000, 16);
+        m.launch(1u << 2, 0x3000);
+        m.step();
+        REQUIRE(m.dut.fd_valid_q == 1);
+        REQUIRE(m.dut.fd_live == 1);
+        m.dut.occ_q = occ_of(2, size);
+        m.dut.eval();
+        m.step();
+        CHECK(m.go() == false);
+    }
+
+    // The same occupancy over a word the squash has already killed: one of the
+    // three is leaving, so the warp is eligible after all.
+    {
+        Fu m;
+        fill_straight(m, 0x3000, 16);
+        fill_straight(m, 0x3100, 8);
+        m.write_word(0x3004, jal(0x100));   // 0x3004 -> 0x3104
+        m.launch(1u << 2, 0x3000);
+        // Run to the first discarded word.
+        int guard = 0;
+        while (!(m.dut.fd_valid_q && !m.dut.fd_live) && guard++ < 16) m.step();
+        REQUIRE(guard < 16);
+        REQUIRE(m.dut.fd_valid_q == 1);
+        REQUIRE(m.dut.fd_live == 0);
+        m.dut.occ_q = occ_of(2, size);
+        m.dut.eval();
+        m.step();
+        CHECK(m.go());
     }
 }
 
@@ -1134,7 +1221,7 @@ TEST_CASE("FetchUnitL1: a warp's address advances by four at the edge of its own
     // One fetch, then every warp is blocked from the next cycle on, so the
     // arriving word is the only thing that happens for a while.
     REQUIRE(m.go());
-    m.dut.occ_d = all_full_occ();
+    m.dut.occ_q = all_full_occ();
     m.dut.eval();
     m.step();
     REQUIRE(m.dut.fd_valid_q == 1);
@@ -1145,7 +1232,7 @@ TEST_CASE("FetchUnitL1: a warp's address advances by four at the edge of its own
     m.steps(6);
     CHECK(m.dut.skip_all_full == 1);
     CHECK(m.dut.skip_backpressure == 0);
-    m.dut.occ_d = 0;
+    m.dut.occ_q = 0;
     m.dut.eval();
     m.step();
 
@@ -1170,7 +1257,7 @@ TEST_CASE("FetchUnitL1: the eligibility boundary with nothing in flight",
     for (int size = 0; size <= kDepth; size++) {
         INFO("size " << size);
         Fu m;
-        m.dut.occ_d = occ_of(1, size);
+        m.dut.occ_q = occ_of(1, size);
         m.dut.eval();
         m.launch(1u << 1, 0x2000);
         CHECK(m.go() == (size + 1 <= kDepth));
@@ -1182,7 +1269,7 @@ TEST_CASE("FetchUnitL1: the eligibility boundary with nothing in flight",
         for (int i = 0; i < kNumWarps; i++) {
             if (i != 1) others |= occ_of(i, kDepth);
         }
-        m.dut.occ_d = others;
+        m.dut.occ_q = others;
         m.dut.eval();
         m.launch(1u << 1, 0x2000);
         CHECK(m.go());
@@ -1197,8 +1284,9 @@ TEST_CASE("FetchUnitL1: the eligibility boundary with one decode slot in flight"
     for (int size = 0; size <= kDepth; size++) {
         INFO("pending slot, size " << size);
         Fu m;
-        m.dut.occ_d = occ_of(1, size);
-        m.dut.pend_oh_d = static_cast<uint8_t>(1u << 1);
+        m.dut.occ_q = occ_of(1, size);
+        m.dut.busy_q = 1;
+        m.dut.pend_oh_q = static_cast<uint8_t>(1u << 1);
         m.dut.eval();
         m.launch(1u << 1, 0x2100);
         CHECK(m.dut.fd_valid_q == 0);  // the register is empty: no hold
@@ -1207,8 +1295,8 @@ TEST_CASE("FetchUnitL1: the eligibility boundary with one decode slot in flight"
     for (int size = 0; size <= kDepth; size++) {
         INFO("decode rank, size " << size);
         Fu m;
-        m.dut.occ_d = occ_of(1, size);
-        m.dut.dq_oh_d = static_cast<uint8_t>(1u << 1);
+        m.dut.occ_q = occ_of(1, size);
+        m.dut.dq_oh_q = static_cast<uint8_t>(1u << 1);
         m.dut.eval();
         m.launch(1u << 1, 0x2100);
         CHECK(m.go() == (size + 2 <= kDepth));
@@ -1218,9 +1306,10 @@ TEST_CASE("FetchUnitL1: the eligibility boundary with one decode slot in flight"
     for (int size = 0; size <= kDepth; size++) {
         INFO("decode slots elsewhere, size " << size);
         Fu m;
-        m.dut.occ_d = occ_of(1, size);
-        m.dut.pend_oh_d = static_cast<uint8_t>(1u << 6);
-        m.dut.dq_oh_d = static_cast<uint8_t>(1u << 3);
+        m.dut.occ_q = occ_of(1, size);
+        m.dut.busy_q = 1;
+        m.dut.pend_oh_q = static_cast<uint8_t>(1u << 6);
+        m.dut.dq_oh_q = static_cast<uint8_t>(1u << 3);
         m.dut.eval();
         m.launch(1u << 1, 0x2100);
         CHECK(m.go() == (size + 1 <= kDepth));
@@ -1241,7 +1330,7 @@ TEST_CASE("FetchUnitL1: the eligibility boundary with the fetch register in flig
         // This cycle picks warp 1, so the fetch register will hold it next
         // cycle and the eligibility committed at this edge counts it.
         REQUIRE(m.go());
-        m.dut.occ_d = occ_of(1, size);
+        m.dut.occ_q = occ_of(1, size);
         m.dut.eval();
         m.step();
         REQUIRE(m.dut.fd_valid_q == 1);
@@ -1255,13 +1344,58 @@ TEST_CASE("FetchUnitL1: the eligibility boundary with the fetch register in flig
         fill_straight(m, 0x2400, 8);
         m.launch(1u << 6, 0x2400);
         REQUIRE(m.go());
-        m.dut.occ_d = occ_of(1, size) | occ_of(6, kDepth);
+        m.dut.occ_q = occ_of(1, size) | occ_of(6, kDepth);
         m.dut.eval();
         m.step();
         REQUIRE(m.dut.fd_warp_q == 6);
         // Warp 1 was launched only now, so it is eligible from the next edge.
         m.launch(1u << 1, 0x2400);
         CHECK(m.go() == (size + 1 <= kDepth));
+    }
+}
+
+TEST_CASE("FetchUnitL1: a pop in the same cycle credits the warp a buffer slot",
+          "[rtl][fetch_unit][l1]") {
+    // The `- pop` term of the maintained quantity. The scheduler's head-face
+    // pop is the only way an instruction leaves the front end, so §4.2's gate
+    // -- which asks what the warp will hold when the fetch it licenses lands
+    // -- must not count an entry that is being taken at this very edge.
+    // Without the credit a warp at the boundary loses a fetch slot on every
+    // pop, which at a steady one-issue-per-cycle drain is every cycle.
+    for (int size = 1; size <= kDepth; size++) {
+        INFO("size " << size);
+        {   // no pop: §4.2's plain boundary
+            Fu m;
+            m.dut.occ_q = occ_of(1, size);
+            m.dut.eval();
+            m.launch(1u << 1, 0x3200);
+            CHECK(m.go() == (size + 1 <= kDepth));
+        }
+        {   // popped this cycle: the boundary moves up by exactly one
+            Fu m;
+            m.dut.occ_q = occ_of(1, size);
+            m.dut.hd_pop = static_cast<uint8_t>(1u << 1);
+            m.dut.eval();
+            m.launch(1u << 1, 0x3200);
+            CHECK(m.go());
+        }
+        {   // the credit is warp-addressed: another warp's pop frees nothing
+            Fu m;
+            m.dut.occ_q = occ_of(1, size) | occ_of(4, kDepth);
+            m.dut.hd_pop = static_cast<uint8_t>(1u << 4);
+            m.dut.eval();
+            m.launch(1u << 1, 0x3200);
+            CHECK(m.go() == (size + 1 <= kDepth));
+        }
+        {   // and it composes with an in-flight decode slot
+            Fu m;
+            m.dut.occ_q = occ_of(1, size);
+            m.dut.dq_oh_q = static_cast<uint8_t>(1u << 1);
+            m.dut.hd_pop = static_cast<uint8_t>(1u << 1);
+            m.dut.eval();
+            m.launch(1u << 1, 0x3200);
+            CHECK(m.go() == (size + 1 <= kDepth));
+        }
     }
 }
 
@@ -1275,9 +1409,10 @@ TEST_CASE("FetchUnitL1: the eligibility boundary with two and three slots in fli
     for (int size = 0; size <= kDepth; size++) {
         INFO("two decode slots, size " << size);
         Fu m;
-        m.dut.occ_d = occ_of(1, size);
-        m.dut.dq_oh_d = static_cast<uint8_t>(1u << 1);
-        m.dut.pend_oh_d = static_cast<uint8_t>(1u << 1);
+        m.dut.occ_q = occ_of(1, size);
+        m.dut.busy_q = 1;
+        m.dut.dq_oh_q = static_cast<uint8_t>(1u << 1);
+        m.dut.pend_oh_q = static_cast<uint8_t>(1u << 1);
         m.dut.eval();
         m.launch(1u << 1, 0x2500);
         CHECK(m.go() == (size + 3 <= kDepth));
@@ -1288,12 +1423,19 @@ TEST_CASE("FetchUnitL1: the eligibility boundary with two and three slots in fli
         fill_straight(m, 0x2500, 8);
         m.launch(1u << 1, 0x2500);
         REQUIRE(m.go());  // warp 1 will be in the fetch register next cycle
-        m.dut.occ_d = occ_of(1, size);
-        m.dut.dq_oh_d = static_cast<uint8_t>(1u << 1);
-        m.dut.pend_oh_d = static_cast<uint8_t>(1u << 1);
+        m.dut.occ_q = occ_of(1, size);
+        m.dut.busy_q = 1;
+        m.dut.dq_oh_q = static_cast<uint8_t>(1u << 1);
+        m.dut.pend_oh_q = static_cast<uint8_t>(1u << 1);
         m.dut.eval();
         m.step();
         REQUIRE(m.dut.fd_warp_q == 1);
+        // The decode slots have done their gating; released here so this
+        // cycle's read of the pick is not a backpressure hold.
+        m.dut.busy_q = 0;
+        m.dut.pend_oh_q = 0;
+        m.dut.dq_oh_q = 0;
+        m.dut.eval();
         CHECK(m.go() == (size + 4 <= kDepth));
     }
 }
@@ -1550,16 +1692,25 @@ TEST_CASE("FetchUnitL1: the standing contract holds under a randomized storm",
         for (int w = 0; w < kNumWarps; w++) {
             occ |= occ_of(w, static_cast<int>((next() >> 3) % (kDepth + 1)));
         }
-        m.dut.occ_d = occ;
-        // Decode's two in-flight slots, independently of the stall.
-        if ((next() % 3u) == 0u) {
-            m.dut.dq_oh_d = static_cast<uint8_t>(1u << ((next() >> 5) % kNumWarps));
+        m.dut.occ_q = occ;
+        // The scheduler's pop, only ever on a warp that has a head.
+        uint32_t pop = 0;
+        for (int w = 0; w < kNumWarps; w++) {
+            if ((occ >> (w * kDepth)) & 1u) {
+                if ((next() % 3u) == 0u) pop |= 1u << w;
+            }
         }
+        m.dut.hd_pop = static_cast<uint8_t>(pop);
+        // Decode's rank, independently of the stall.
         if ((next() % 3u) == 0u) {
-            m.dut.pend_oh_d = static_cast<uint8_t>(1u << ((next() >> 7) % kNumWarps));
+            m.dut.dq_oh_q = static_cast<uint8_t>(1u << ((next() >> 5) % kNumWarps));
         }
-        // Decode backpressure, in storms rather than uniformly.
-        if ((r & 3u) != 0u) m.dut.busy_q = 1;
+        // Decode backpressure, in storms rather than uniformly; the pending
+        // slot's warp is meaningful only while the slot is occupied.
+        if ((r & 3u) != 0u) {
+            m.dut.busy_q = 1;
+            m.dut.pend_oh_q = static_cast<uint8_t>(1u << ((next() >> 7) % kNumWarps));
+        }
         // Redirects, including onto whatever the fetch register holds and
         // onto whatever the scan is about to select.
         if ((next() % 7u) == 0u) {

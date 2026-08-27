@@ -22,9 +22,10 @@ bind fetch_unit fetch_unit_sva #(
     .kill_oh_q        (kill_oh_q),
     .rdz_clear        (rdz_clear),
     .busy_q           (busy_q),
-    .dq_oh_d          (dq_oh_d),
-    .pend_oh_d        (pend_oh_d),
-    .occ_d            (occ_d),
+    .dq_oh_q          (dq_oh_q),
+    .pend_oh_q        (pend_oh_q),
+    .occ_q            (occ_q),
+    .hd_pop           (hd_pop),
     .fd_valid_q       (fd_valid_q),
     .fd_oh_q          (fd_oh_q),
     .fd_warp_q        (fd_warp_q),
@@ -41,5 +42,6 @@ bind fetch_unit fetch_unit_sva #(
     .arr_next_pc      (arr_next_pc),
     .rr_q             (rr_q),
     .prio_q           (prio_q),
-    .sel_oh           (sel_oh)
+    .sel_oh           (sel_oh),
+    .elig_q           (elig_q)
 );

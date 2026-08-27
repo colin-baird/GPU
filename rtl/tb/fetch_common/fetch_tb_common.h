@@ -113,17 +113,15 @@ inline uint32_t predict_next(uint32_t pc, uint32_t instr) {
     return pc + imm;
 }
 
-// ---- `occ_d` packing -------------------------------------------------------
+// ---- `occ_q` packing -------------------------------------------------------
 // The port is packed [NUM_WARPS][IB_DEPTH], so warp w's valid vector sits at
 // bit w*depth. Slot 0 is the head and the vector is packed from the head down
 // (the buffer's invariant), so an occupancy of n entries is the low n bits set.
 //
-// IT IS THE BUFFER'S NEXT-STATE ARRAY, NOT ITS COMMITTED ONE. The eligibility
-// it gates is itself computed one cycle ahead, so what is driven during cycle
-// N is what the buffer will hold during N+1 -- a driver that wants a warp's
-// buffer to hold n entries DURING a cycle presents that value on the cycle
-// BEFORE it. A real `instr_buffer` presents its own `valid_d` here, which is
-// exactly that.
+// It is the buffer's COMMITTED array: what a warp holds DURING the cycle it is
+// driven on. The capacity gate it feeds is maintained as a quantity across the
+// edge (fetch_unit's header), so the eligibility a cycle's state licenses is
+// the eligibility of the cycle after it.
 inline uint32_t occ_of(int warp, int entries, int depth) {
     const uint32_t bits = (1u << entries) - 1u;
     return bits << (warp * depth);
@@ -183,9 +181,9 @@ void clear_deact(Dut& dut) {
     refresh_kill(dut);
 }
 
-// Park every `fetch_unit` control input in its idle state. `occ_d` idles
-// all-zero -- every warp's buffer empty next cycle, which is the only state
-// that makes an arm's eligibility depend on nothing but what the arm sets.
+// Park every `fetch_unit` control input in its idle state. `occ_q` idles
+// all-zero -- every warp's buffer empty, which is the only state that makes an
+// arm's eligibility depend on nothing but what the arm sets.
 template <typename Dut>
 void idle_fetch_pins(Dut& dut) {
     dut.lch_valid = 0;
@@ -197,9 +195,10 @@ void idle_fetch_pins(Dut& dut) {
     dut.rdr_tgt_q = 0;
     dut.kill_oh_q = 0;
     dut.busy_q = 0;
-    dut.dq_oh_d = 0;
-    dut.pend_oh_d = 0;
-    dut.occ_d = 0;
+    dut.dq_oh_q = 0;
+    dut.pend_oh_q = 0;
+    dut.occ_q = 0;
+    dut.hd_pop = 0;
 }
 
 // spec 6.6's power-up for a `fetch_unit` top: the pins idle, the instruction

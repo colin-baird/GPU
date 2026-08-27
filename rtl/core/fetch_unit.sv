@@ -61,41 +61,95 @@
 //
 // §4.2 states the gate arithmetically: warp w is ineligible when
 // `buf.size() + inflight_to_w + 1 > capacity`, where `inflight_to_w` counts
-// every upstream slot already holding an instruction destined for w. Every
-// term of that gate is KNOWN ONE CYCLE AHEAD, so it is computed at cycle N for
-// cycle N+1 rather than in front of the address:
+// every upstream slot already holding an instruction destined for w. Write
 //
-//   - `act_d` is residency's own next state: `(active_q & ~deact_oh_q) |
-//     lch_oh`. It is the same expression the residency flop takes, so the two
-//     cannot drift.
-//   - `occ_d` is the instruction buffer's NEXT-state per-warp valid array, an
-//     input. The buffer's packed invariant (`instr_buffer`'s header: a warp's
-//     valid bits are contiguous from slot 0) makes `size >= k` exactly
-//     `occ_d[w][k-1]`, so the size term is ONE BIT of that array.
-//   - `inflight_d[w]` is the next-state count: the fetch register's next warp
-//     (`fd_d`) plus decode's two next-state in-flight one-hots (`dq_oh_d`,
-//     `pend_oh_d`, both inputs).
+//     S(N)[w] = size(N)[w] + inflight(N)[w]
 //
-// so `blocked_d[w] = (inflight_d[w] > IB_DEPTH-1) | occ_d[w][IB_DEPTH-1-
-// inflight_d[w]]` — no adder and no comparator, just the occupancy bit the
-// in-flight count indexes, with the out-of-range indices FORCED BLOCKED at
-// elaboration (at `IB_DEPTH = 2` the in-flight-two and in-flight-three cases
-// would address below slot 0, and `size + 2 + 1 > 2` holds for every size, so
-// blocked is the correct constant rather than a safe default).
+// so the gate is exactly `S >= IB_DEPTH`. This unit needs `S(N+1)` at cycle N,
+// and it gets it by MAINTAINING THE QUANTITY rather than by reading next-state
+// faces: every input below is COMMITTED state, one flop away.
 //
-// THE FINAL LOOKUP IS ONE LEVEL BEHIND THE PICK. `fd_d[w] = hold ? fd_oh_q[w]
-// : sel_oh[w]` depends on this cycle's own pick, so the two occupancy answers
-// are computed in PARALLEL with the pick — `blk_fd[w]` assuming the fetch
-// register will hold w, `blk_nofd[w]` assuming it will not — and the final
-// lookup chooses between them on six inputs: `act_d`, the two blocked
-// answers, `hold`, `fd_oh_q[w]` and `sel_oh[w]`.
+// THE MAINTAINED QUANTITY. Let
 //
-// THE FETCH REGISTER'S TERM COUNTS THE REGISTER, NOT THE ENROLLMENT. §4.2's
-// `current_output.warp == W` term is about the slot, so a word that will be
-// discarded (doomed, THE DOOMED WORD below) still occupies the register and is
-// still counted. That is the gate's letter and it is also the conservative
-// direction: reserving a buffer slot that is never used costs at most one
-// skipped fetch of a nearly-full warp.
+//     T(N)[w] = size(N)[w] + dq(N)[w] + pend(N)[w] + fd(N)[w]
+//
+// — the number of instructions belonging to w anywhere in the front end at
+// cycle N: in its instruction buffer (`occ_q`, whose packed invariant makes
+// `size >= k` exactly `occ_q[w][k-1]`), in decode's rank (`dq_oh_q`), in
+// decode's pending slot (`pend_oh_q`), and in the fetch register (`fd_oh_q`).
+// `S(N) = T(N)` by definition, since inflight is the last three terms.
+//
+// EVERY TRANSITION, and what it does to T:
+//
+//   PUSH (decode's rank or its pending slot writes a buffer slot). One entry
+//     moves downstream: buffer +1, rank or slot −1. T UNCHANGED.
+//   RANK LOAD (the fetch register's live word enters decode's rank). rank +1,
+//     register −1. T UNCHANGED.
+//   REFUSAL (a rank entry the buffer will not take loads the pending slot).
+//     rank −1, slot +1. T UNCHANGED.
+//   HOLD (`busy_q` standing over a live word). The register and the rank both
+//     retain; the pending slot may still push, which is the PUSH case. T
+//     UNCHANGED by the hold itself.
+//   POP (`hd_pop[w]`, the scheduler taking the buffer's head). buffer −1.
+//     T −1.
+//   POP AND PUSH IN ONE CYCLE. buffer −1 +1, rank or slot −1. The push is a
+//     move and the pop is the only net loss: T −1, the pop's term alone.
+//   FETCH (a NEW word enters the register). T +1. "New" is `!hold &&
+//     sel_oh[w]`: under a hold the register retains a word T ALREADY COUNTS,
+//     which is why the fetch term is the pick and not the register's next
+//     state. (`fd_d[w] = hold ? fd_oh_q[w] : sel_oh[w]` would count the held
+//     word twice.)
+//   SQUASH (the register's word is discarded instead of loaded into the rank,
+//     THE FETCH LOOP below). T −1. `dead[w] = fd_oh_q[w] && doomed_spec`;
+//     because `fd_oh_q` is one-hot, a redirect-doomed word can only belong to
+//     the redirected warp, so this term needs no redirect case of its own.
+//   REDIRECT (`rdr_oh_q[w]`). The buffer is flushed, the rank and slot entries
+//     for w are dropped, the register's word is doomed, and w is killed out of
+//     this cycle's scan so it cannot be fetched: T(N+1) = 0.
+//   LAUNCH. Sets an address and a residency bit; moves no instruction. T
+//     unchanged (and a launch is from idle, where T is 0).
+//
+// NOTHING CAN BE LOST, which is what makes the accounting closed rather than
+// merely plausible: a rank entry the buffer refuses always finds the pending
+// slot free, because an occupied pending slot IS `busy_q`, which freezes the
+// rank; and the register's live word always reaches the rank, because
+// `busy_q` over a LIVE word is the hold, which freezes the register too. The
+// only cycle the register advances while the rank is frozen is one where the
+// register's word is not live — the squash case, which the `dead` term counts.
+//
+// So, for a warp not being redirected,
+//
+//     S(N+1)[w] = T(N)[w] − hd_pop[w] − dead[w] + (!hold && sel_oh[w])
+//
+// and `blocked_d[w] = (S(N+1)[w] >= IB_DEPTH)`, forced to 0 when
+// `rdr_oh_q[w]` stands.
+//
+// IMPLEMENTED AS FOUR THRESHOLDS, NOT AS AN ADDER. Expanding the gate over the
+// three subtracted/added terms leaves only comparisons of T against four
+// constants:
+//
+//     no new fetch:  blocked <=> T >= cap + pop + dead
+//     a new fetch:   blocked <=> T >= cap − 1 + pop + dead
+//
+// so `tge[i] = (T >= IB_DEPTH − 1 + i)` for i in 0..3 is all that is needed.
+// Each threshold is a function of `occ_q[w]` (IB_DEPTH bits) and the three
+// in-flight bits alone — at the default depth six inputs, ONE LOOKUP off
+// flops — because the packed invariant turns `T >= m` into `size >= m − n`
+// with `n = dq + pend + fd`, i.e. one occupancy bit selected by how many
+// in-flight slots are set. A negative index is the tautology `size >= 0` and
+// an index past the depth is impossible, so both ends are constants; no
+// degenerate depth needs a forced answer.
+//
+// THE FINAL LOOKUP IS ONE LEVEL BEHIND THE PICK. The fetch term depends on
+// this cycle's own pick, so both answers are formed in PARALLEL with it —
+// `blk_fetch[w]` assuming w is picked, `blk_nofetch[w]` assuming it is not —
+// and the final lookup chooses between them on six inputs: `act_d`,
+// `rdr_oh_q[w]`, the two blocked answers, `hold` and `sel_oh[w]`.
+//
+// THE FETCH REGISTER'S TERM COUNTS THE SLOT, NOT THE ENROLLMENT. §4.2's
+// `current_output.warp == W` term is about the slot, so a word standing in the
+// register counts even on the cycle it is discarded; the `dead` term is what
+// removes it, at the edge it actually leaves.
 //
 // ONLY THE TRANSIENTS ARE APPLIED LIVE. A redirect and a retirement must mask
 // their warp out of the scan of the cycle they stand on — §4.2 point 4's
@@ -263,8 +317,8 @@ module fetch_unit #(
     parameter int unsigned NUM_WARPS  = issue_pkg::NUM_WARPS,
     parameter int unsigned WARP_W     = issue_pkg::WARP_W,
     // §4.2's parameterizable per-warp buffer depth (default 3). MUST equal the
-    // depth of the `instr_buffer` whose `occ_d` arrives here — the eligibility
-    // bit select is indexed from it.
+    // depth of the `instr_buffer` whose `occ_q` arrives here — the threshold
+    // selects are indexed from it.
     parameter int unsigned IB_DEPTH   = 3,
     // §4.1's instruction-image size in RV32 words (default 2048 = 8 KB).
     parameter int unsigned IMEM_WORDS = 2048
@@ -315,20 +369,34 @@ module fetch_unit #(
     // is the redirect one-hot itself, and it carries that input's rank.
     output logic [NUM_WARPS-1:0]               rdz_clear,
 
-    // ---- decode-side state in (§4.2) --------------------------------------
-    // `busy_q` is decode's REGISTERED pending-slot valid — the backpressure
-    // stall. `dq_oh_d` and `pend_oh_d` are decode's two NEXT-STATE in-flight
-    // one-hots (the decode rank and the pending slot), and `occ_d` is the
-    // instruction buffer's NEXT-STATE per-warp valid array, slot 0 = head,
-    // packed from the head down — the invariant the bit select depends on. All
-    // three are COMBINATIONAL because the eligibility they gate is itself
-    // computed for the next cycle: this face carries what will be true at the
-    // edge, not what is true now.
-    // CONTRACT on the two one-hots: one bit or none.
+    // ---- decode-side committed state in (REGISTERED backward, §4.2) -------
+    // Everything the eligibility precompute reads that lives downstream, all
+    // of it COMMITTED — the gate is maintained as a quantity (header), so no
+    // next-state face is needed and nothing here is a cycle of combinational
+    // logic deep in someone else's stage.
+    //
+    // `busy_q` is decode's pending-slot valid — the backpressure stall.
+    // `dq_oh_q` is the warp decode's rank holds, all-zero when it is empty;
+    // `pend_oh_q` is the pending slot's warp, all-zero unless `busy_q`. Both
+    // are qualified by their producer, so this module reads them bare.
+    // CONTRACT on both: one bit or none.
+    // `occ_q` is the instruction buffer's committed per-warp valid array,
+    // slot 0 = head, packed from the head down — the invariant that turns
+    // `size >= k` into the single bit `occ_q[w][k-1]`.
     input  logic                               busy_q,
-    input  logic [NUM_WARPS-1:0]               dq_oh_d,
-    input  logic [NUM_WARPS-1:0]               pend_oh_d,
-    input  logic [NUM_WARPS-1:0][IB_DEPTH-1:0] occ_d,
+    input  logic [NUM_WARPS-1:0]               dq_oh_q,
+    input  logic [NUM_WARPS-1:0]               pend_oh_q,
+    input  logic [NUM_WARPS-1:0][IB_DEPTH-1:0] occ_q,
+
+    // ---- scheduler pop in (COMBINATIONAL backward, §4.3) ------------------
+    // The head-face pop pulse, the only way an instruction leaves the front
+    // end. It is the `−pop` term of the maintained quantity (header), and it
+    // is read PER WARP: the producer drives at most one bit, but nothing here
+    // depends on that, so the accounting is right for any subset.
+    // CONTRACT: `hd_pop[w]` implies warp w's buffer is non-empty
+    // (`occ_q[w][0]`) — popping an empty warp would credit an entry that
+    // never existed.
+    input  logic [NUM_WARPS-1:0]               hd_pop,
 
     // ---- fetch->decode register out (REGISTERED forward, §4.2) ------------
     // The sideband only. The instruction WORD is not here: it is `instr_mem`'s
@@ -402,10 +470,6 @@ module fetch_unit #(
     localparam logic [WARP_W:0]   RR_ONE = 1;
     localparam logic [WARP_W:0]   NW_X   = (WARP_W+1)'(NUM_WARPS);
     localparam logic [WARP_W-1:0] NW_S   = WARP_W'(NUM_WARPS);
-
-    // The largest in-flight count §4.2's gate can see: the fetch register, the
-    // decode rank and decode's pending slot, one each.
-    localparam int unsigned MAX_INFLIGHT = 3;
 
     genvar gw;
     genvar gg;
@@ -571,50 +635,95 @@ module fetch_unit #(
 
     logic [NUM_WARPS-1:0] lch_oh;      // the launch pulse as a one-hot mask
     logic [NUM_WARPS-1:0] act_d;       // residency's next state
-    logic [NUM_WARPS-1:0] fd_d;        // the fetch register's next warp
-    logic [NUM_WARPS-1:0] blk_fd;      // blocked, assuming fd_d[w]
-    logic [NUM_WARPS-1:0] blk_nofd;    // blocked, assuming !fd_d[w]
+    logic [NUM_WARPS-1:0] blk_fetch;   // blocked, assuming w is picked this cycle
+    logic [NUM_WARPS-1:0] blk_nofetch; // blocked, assuming it is not
     logic [NUM_WARPS-1:0] elig_d;
 
     assign lch_oh = {NUM_WARPS{lch_valid}} & lch_warps;
 
+    // The highest index the threshold selects can reach: `T >= IB_DEPTH + 2`
+    // with no in-flight slot set.
+    localparam int unsigned SZ_HI = IB_DEPTH + 2;
+
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_elig
-        // The occupancy bit §4.2's gate reduces to, one per in-flight count.
-        // An index below slot 0 cannot arise: those counts are FORCED blocked
-        // at elaboration, which is the gate's own answer for them and not a
-        // default (header).
-        logic [MAX_INFLIGHT:0] blk;
+        // `sz[j]` is "warp w's buffer holds at least j entries", which the
+        // buffer's packed invariant makes one bit of `occ_q[w]`. Both ends are
+        // constants rather than storage: at least zero entries is a tautology,
+        // and more than the depth is impossible.
+        logic [SZ_HI:0] sz;
 
-        for (gi = 0; gi <= MAX_INFLIGHT; gi++) begin : g_blk
-            if (gi >= int'(IB_DEPTH)) begin : g_forced
-                assign blk[gi] = 1'b1;
-            end else begin : g_bit
-                assign blk[gi] = occ_d[gw][IB_DEPTH-1-gi];
+        for (gi = 0; gi <= int'(SZ_HI); gi++) begin : g_sz
+            if (gi == 0) begin : g_zero
+                assign sz[gi] = 1'b1;
+            end else if (gi <= int'(IB_DEPTH)) begin : g_bit
+                assign sz[gi] = occ_q[gw][gi-1];
+            end else begin : g_over
+                assign sz[gi] = 1'b0;
             end
         end
+
+        // How many of the three in-flight slots hold an instruction for w,
+        // as a thermometer of the count rather than as a sum: `T >= m` is
+        // `size >= m − n`, so this is what steers the occupancy bit.
+        logic n1;
+        logic n2;
+        logic n3;
+        assign n1 = dq_oh_q[gw] || pend_oh_q[gw] || fd_oh_q[gw];
+        assign n2 = (dq_oh_q[gw] && pend_oh_q[gw])
+                 || (dq_oh_q[gw] && fd_oh_q[gw])
+                 || (pend_oh_q[gw] && fd_oh_q[gw]);
+        assign n3 = dq_oh_q[gw] && pend_oh_q[gw] && fd_oh_q[gw];
+
+        // `tge[i] = (T >= IB_DEPTH - 1 + i)`. One lookup off flops each at the
+        // default depth (three in-flight bits plus at most three occupancy
+        // bits); a negative index clamps to the tautology, which is what
+        // `size >= (a negative number)` means.
+        logic [3:0] tge;
+
+        for (gi = 0; gi < 4; gi++) begin : g_tge
+            localparam int TH  = int'(IB_DEPTH) - 1 + gi;
+            localparam int I1  = (TH - 1 < 0) ? 0 : TH - 1;
+            localparam int I2  = (TH - 2 < 0) ? 0 : TH - 2;
+            localparam int I3  = (TH - 3 < 0) ? 0 : TH - 3;
+            assign tge[gi] = n3 ? sz[I3]
+                           : n2 ? sz[I2]
+                           : n1 ? sz[I1]
+                                : sz[TH];
+        end
+
+        // The two terms that leave the front end at this edge (header): the
+        // scheduler's pop, and the register's word being discarded instead of
+        // enrolled.
+        logic pop;
+        logic dead;
+        assign pop  = hd_pop[gw];
+        assign dead = fd_oh_q[gw] && doomed_spec;
 
         // A launch beats a retirement naming the same warp: a warp being
         // started must run. This expression IS `active_q`'s next state, and
         // the residency flop below takes it unchanged.
         assign act_d[gw] = (active_q[gw] && !deact_oh_q[gw]) || lch_oh[gw];
 
-        // The two answers, formed in PARALLEL with the pick.
-        assign blk_nofd[gw] = (dq_oh_d[gw] && pend_oh_d[gw]) ? blk[2]
-                            : (dq_oh_d[gw] || pend_oh_d[gw]) ? blk[1]
-                                                             : blk[0];
-        assign blk_fd[gw]   = (dq_oh_d[gw] && pend_oh_d[gw]) ? blk[3]
-                            : (dq_oh_d[gw] || pend_oh_d[gw]) ? blk[2]
-                                                             : blk[1];
+        // The gate over the maintained quantity, expanded (header):
+        //   no new fetch:  T >= cap + pop + dead
+        //   a new fetch:   T >= cap - 1 + pop + dead
+        // Both answers are formed in PARALLEL with the pick.
+        assign blk_nofetch[gw] = (pop && dead) ? tge[3]
+                               : (pop || dead) ? tge[2]
+                                               : tge[1];
+        assign blk_fetch[gw]   = (pop && dead) ? tge[2]
+                               : (pop || dead) ? tge[1]
+                                               : tge[0];
 
-        // The fetch register's next warp: it retains under a hold and takes
-        // this cycle's pick otherwise, which is exactly the enable its own
-        // flop has.
-        assign fd_d[gw] = hold ? fd_oh_q[gw] : sel_oh[gw];
-
-        // ONE lookup behind the pick: six inputs (header).
+        // ONE lookup behind the pick: six inputs (header). A redirected warp
+        // has everything of its own flushed at this edge and cannot be
+        // fetched during it, so its next-cycle occupancy is zero and the
+        // committed state this gate reads no longer describes it.
         assign elig_d[gw] = act_d[gw]
-                         && !(fd_d[gw] ? blk_fd[gw] : blk_nofd[gw]);
+                         && (rdr_oh_q[gw]
+                             || !((!hold && sel_oh[gw]) ? blk_fetch[gw]
+                                                        : blk_nofetch[gw]));
     end
     endgenerate
 
