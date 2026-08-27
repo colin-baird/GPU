@@ -7,9 +7,13 @@
 // modules. The synthesizable node that carries this wiring for real is
 // `rtl/core/issue_cluster.sv`, which composes the pair with the spine.
 //
-// The four wires between the two units are the whole of their contract
-// (spec §8, §4.3): the scheduler's set/increment faces forward, the
-// scoreboard's committed planes back. Everything else — the arbiter's `cmt_*`
+// The four faces between the two units are the whole of their contract
+// (spec §8, §4.3): the scheduler's set/increment faces forward — each one per
+// warp and one-hot-or-zero — and the scoreboard's committed planes back. The
+// (enable, warp, register) view the checks read is derived in the observation
+// shim below, so the encode is the testbench's and neither unit's.
+//
+// Everything else — the arbiter's `cmt_*`
 // clear, the three completion families, the head face, the occupancy pins,
 // the panic pins — is TB-driven, which is what lets one scenario drive an
 // increment and a completion on the same cycle.
@@ -120,8 +124,39 @@ module ws_sb_pair #(
     output logic [NUM_WARPS-1:0][issue_pkg::OUTSTANDING_W-1:0] outstanding_lsu_q
 );
 
-    logic [issue_pkg::WARP_W-1:0] tinc_warp;
-    logic [issue_pkg::WARP_W-1:0] cinc_warp;
+    // The pair's internal §8 write faces, per warp and one-hot-or-zero.
+    logic [NUM_WARPS-1:0]                          sb_set_oh;
+    logic [NUM_WARPS-1:0][dispatch_pkg::DEST_W-1:0] sb_set_reg_w;
+    logic [NUM_WARPS-1:0]                          tinc_oh;
+    logic [NUM_WARPS-1:0]                          cinc_oh;
+    logic [NUM_WARPS-1:0]                          linc_oh;
+
+    // ---- observation shim (TB only) ----------------------------------------
+    // The testbench watches the write faces in (enable, warp, register) form.
+    // The units exchange them per warp, so the encode lives here, in the
+    // wrapper, rather than in either unit's logic.
+    always_comb begin
+        sb_set_en   = 1'b0;
+        sb_set_warp = '0;
+        sb_set_reg  = '0;
+        tinc_en     = 1'b0;
+        cinc_en     = 1'b0;
+        linc_en     = 1'b0;
+        linc_warp   = '0;
+        for (int unsigned w = 0; w < NUM_WARPS; w++) begin
+            if (sb_set_oh[w]) begin
+                sb_set_en   = 1'b1;
+                sb_set_warp = issue_pkg::WARP_W'(w);
+                sb_set_reg  = sb_set_reg_w[w];
+            end
+            if (tinc_oh[w]) tinc_en = 1'b1;
+            if (cinc_oh[w]) cinc_en = 1'b1;
+            if (linc_oh[w]) begin
+                linc_en   = 1'b1;
+                linc_warp = issue_pkg::WARP_W'(w);
+            end
+        end
+    end
 
     warp_scheduler #(
         .NUM_WARPS         (NUM_WARPS),
@@ -173,18 +208,14 @@ module ws_sb_pair #(
         .outstanding_tensor_q      (outstanding_tensor_q),
         .outstanding_copy_q        (outstanding_copy_q),
         .outstanding_lsu_q         (outstanding_lsu_q),
-        .sb_set_en                 (sb_set_en),
-        .sb_set_warp               (sb_set_warp),
-        .sb_set_reg                (sb_set_reg),
+        .sb_set_oh                 (sb_set_oh),
+        .sb_set_reg_w              (sb_set_reg_w),
+        .tinc_oh                   (tinc_oh),
+        .cinc_oh                   (cinc_oh),
+        .linc_oh                   (linc_oh),
         .set_prev_valid_q          (set_prev_valid_q),
         .set_prev_warp_q           (set_prev_warp_q),
         .set_prev_reg_q            (set_prev_reg_q),
-        .tinc_en                   (tinc_en),
-        .tinc_warp                 (tinc_warp),
-        .cinc_en                   (cinc_en),
-        .cinc_warp                 (cinc_warp),
-        .linc_en                   (linc_en),
-        .linc_warp                 (linc_warp),
         .is_valid_q                (is_valid_q),
         .is_bundle_q               (is_bundle_q),
         .tmrow_q                   (tmrow_q),
@@ -204,22 +235,18 @@ module ws_sb_pair #(
     ) u_sb (
         .clk                  (clk),
         .rst_n                (rst_n),
-        .sb_set_en            (sb_set_en),
-        .sb_set_warp          (sb_set_warp),
-        .sb_set_reg           (sb_set_reg),
+        .sb_set_oh            (sb_set_oh),
+        .sb_set_reg_w         (sb_set_reg_w),
         .cmt_valid_q          (cmt_valid_q),
         .cmt_warp_q           (cmt_warp_q),
         .cmt_dest_q           (cmt_dest_q),
-        .tinc_en              (tinc_en),
-        .tinc_warp            (tinc_warp),
+        .tinc_oh              (tinc_oh),
         .tcomp_valid          (tcomp_valid),
         .tcomp_warp           (tcomp_warp),
-        .cinc_en              (cinc_en),
-        .cinc_warp            (cinc_warp),
+        .cinc_oh              (cinc_oh),
         .ccomp_valid_q        (ccomp_valid_q),
         .ccomp_warp_q         (ccomp_warp_q),
-        .linc_en              (linc_en),
-        .linc_warp            (linc_warp),
+        .linc_oh              (linc_oh),
         .gdec_valid           (gdec_valid),
         .gdec_warp            (gdec_warp),
         .gxd_valid_q          (gxd_valid_q),

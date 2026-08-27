@@ -351,12 +351,13 @@ module issue_cluster #(
 
     // ---- scoreboard state out (§8) -----------------------------------------
     // The set face the scheduler presents and the committed planes it scans.
-    output logic                                   sb_set_en,
-    output logic [issue_pkg::WARP_W-1:0]           sb_set_warp,
-    output logic [dispatch_pkg::DEST_W-1:0]        sb_set_reg,
-    // The same set face one cycle later (REGISTERED forward), the third of
-    // the three things `instr_buffer` maintains its per-entry pending bits
-    // from — the other two being `pending_q` below and the `cmt_*` clear.
+    // The set face is per warp and one-hot-or-zero, the shape the scheduler
+    // produces and the scoreboard consumes: `sb_set_oh[w]` is warp w's arming
+    // bit and `sb_set_reg_w[w]` its destination register, meaningful only
+    // where that bit is set. Exported for observation only — nothing outside
+    // this node consumes it.
+    output logic [NUM_WARPS-1:0]                   sb_set_oh,
+    output logic [NUM_WARPS-1:0][dispatch_pkg::DEST_W-1:0] sb_set_reg_w,
     output logic                                   set_prev_valid_q,
     output logic [issue_pkg::WARP_W-1:0]           set_prev_warp_q,
     output logic [dispatch_pkg::DEST_W-1:0]        set_prev_reg_q,
@@ -367,12 +368,10 @@ module issue_cluster #(
 );
 
     // ---- scheduler → scoreboard increment faces ----------------------------
-    logic                       tinc_en;
-    logic [issue_pkg::WARP_W-1:0] tinc_warp;
-    logic                       cinc_en;
-    logic [issue_pkg::WARP_W-1:0] cinc_warp;
-    logic                       linc_en;
-    logic [issue_pkg::WARP_W-1:0] linc_warp;
+    // Per warp and one-hot-or-zero, like the set face.
+    logic [NUM_WARPS-1:0] tinc_oh;
+    logic [NUM_WARPS-1:0] cinc_oh;
+    logic [NUM_WARPS-1:0] linc_oh;
 
     // ---- opcol → gprf_file read drive --------------------------------------
     logic                              gr_en_a;
@@ -495,18 +494,14 @@ module issue_cluster #(
         .outstanding_tensor_q      (outstanding_tensor_q),
         .outstanding_copy_q        (outstanding_copy_q),
         .outstanding_lsu_q         (outstanding_lsu_q),
-        .sb_set_en                 (sb_set_en),
-        .sb_set_warp               (sb_set_warp),
-        .sb_set_reg                (sb_set_reg),
+        .sb_set_oh                 (sb_set_oh),
+        .sb_set_reg_w              (sb_set_reg_w),
+        .tinc_oh                   (tinc_oh),
+        .cinc_oh                   (cinc_oh),
+        .linc_oh                   (linc_oh),
         .set_prev_valid_q          (set_prev_valid_q),
         .set_prev_warp_q           (set_prev_warp_q),
         .set_prev_reg_q            (set_prev_reg_q),
-        .tinc_en                   (tinc_en),
-        .tinc_warp                 (tinc_warp),
-        .cinc_en                   (cinc_en),
-        .cinc_warp                 (cinc_warp),
-        .linc_en                   (linc_en),
-        .linc_warp                 (linc_warp),
         .lch_valid                 (lch_valid),
         .lch_warps                 (lch_warps),
         .is_valid_q                (is_valid_q),
@@ -528,22 +523,18 @@ module issue_cluster #(
     ) u_sb (
         .clk                  (clk),
         .rst_n                (rst_n),
-        .sb_set_en            (sb_set_en),
-        .sb_set_warp          (sb_set_warp),
-        .sb_set_reg           (sb_set_reg),
+        .sb_set_oh            (sb_set_oh),
+        .sb_set_reg_w         (sb_set_reg_w),
         .cmt_valid_q          (cmt_valid_q),
         .cmt_warp_q           (cmt_warp_q),
         .cmt_dest_q           (cmt_dest_q),
-        .tinc_en              (tinc_en),
-        .tinc_warp            (tinc_warp),
+        .tinc_oh              (tinc_oh),
         .tcomp_valid          (tcomp_valid),
         .tcomp_warp           (tcomp_warp),
-        .cinc_en              (cinc_en),
-        .cinc_warp            (cinc_warp),
+        .cinc_oh              (cinc_oh),
         .ccomp_valid_q        (ccomp_valid_q),
         .ccomp_warp_q         (ccomp_warp_q),
-        .linc_en              (linc_en),
-        .linc_warp            (linc_warp),
+        .linc_oh              (linc_oh),
         .gdec_valid           (gdec_valid),
         .gdec_warp            (gdec_warp),
         .gxd_valid_q          (gxd_valid_q),

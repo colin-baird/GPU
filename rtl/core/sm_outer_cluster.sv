@@ -310,9 +310,8 @@ module sm_outer_cluster #(
     output logic [NUM_WARPS-1:0]                   bs_clear,
 
     // ---- scoreboard state out (§8) -----------------------------------------
-    output logic                                   sb_set_en,
-    output logic [issue_pkg::WARP_W-1:0]           sb_set_warp,
-    output logic [dispatch_pkg::DEST_W-1:0]        sb_set_reg,
+    output logic [NUM_WARPS-1:0]                   sb_set_oh,
+    output logic [NUM_WARPS-1:0][dispatch_pkg::DEST_W-1:0] sb_set_reg_w,
     output logic [NUM_WARPS-1:0][dispatch_pkg::NUM_REGS-1:0] pending_q,
     output logic [NUM_WARPS-1:0][issue_pkg::OUTSTANDING_W-1:0] outstanding_tensor_q,
     output logic [NUM_WARPS-1:0][issue_pkg::OUTSTANDING_W-1:0] outstanding_copy_q,
@@ -634,9 +633,8 @@ module sm_outer_cluster #(
         .logical_cycle_q           (logical_cycle_q),
         .deact_valid_q             (deact_valid_q),
         .deact_warp_q              (deact_warp_q),
-        .sb_set_en                 (sb_set_en),
-        .sb_set_warp               (sb_set_warp),
-        .sb_set_reg                (sb_set_reg),
+        .sb_set_oh                 (sb_set_oh),
+        .sb_set_reg_w              (sb_set_reg_w),
         .set_prev_valid_q          (set_prev_valid_q),
         .set_prev_warp_q           (set_prev_warp_q),
         .set_prev_reg_q            (set_prev_reg_q),
