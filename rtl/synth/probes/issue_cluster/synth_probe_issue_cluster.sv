@@ -296,9 +296,8 @@ module synth_probe_issue_cluster (
     logic [LC_W-1:0]                logical_cycle_q;
     logic                           deact_valid_q;
     logic [WARP_W-1:0]              deact_warp_q;
-    logic                           sb_set_en;
-    logic [WARP_W-1:0]              sb_set_warp;
-    logic [DEST_W-1:0]              sb_set_reg;
+    logic [NW-1:0]                  sb_set_oh;
+    logic [NW-1:0][DEST_W-1:0]      sb_set_reg_w;
     logic [NW-1:0][NUM_REGS-1:0]    pending_q;
     logic [NW-1:0][OS_W-1:0]        outstanding_tensor_q;
     logic [NW-1:0][OS_W-1:0]        outstanding_copy_q;
@@ -427,9 +426,8 @@ module synth_probe_issue_cluster (
         .logical_cycle_q           (logical_cycle_q),
         .deact_valid_q             (deact_valid_q),
         .deact_warp_q              (deact_warp_q),
-        .sb_set_en                 (sb_set_en),
-        .sb_set_warp               (sb_set_warp),
-        .sb_set_reg                (sb_set_reg),
+        .sb_set_oh                 (sb_set_oh),
+        .sb_set_reg_w              (sb_set_reg_w),
         .pending_q                 (pending_q),
         .outstanding_tensor_q      (outstanding_tensor_q),
         .outstanding_copy_q        (outstanding_copy_q),
@@ -459,7 +457,7 @@ module synth_probe_issue_cluster (
                                   + 1 + WARP_W + 4            // fault face
                                   + 12 + 1 + 1 + LC_W + LC_W  // sidebands
                                   + 1 + WARP_W                // deactivation
-                                  + 1 + WARP_W + DEST_W       // sb set face
+                                  + NW + NW * DEST_W          // sb set face
                                   + 1 + WARP_W + 2 + 32 + 32  // §2.6 arm face
                                   + NW * NUM_REGS             // pending plane
                                   + 3 * NW * OS_W;            // counter files
@@ -489,7 +487,7 @@ module synth_probe_issue_cluster (
                           deact_valid_q, deact_warp_q,
                           ar_valid, ar_warp, ar_setrpc, ar_hold,
                           ar_pc, ar_imm,
-                          sb_set_en, sb_set_warp, sb_set_reg,
+                          sb_set_oh, sb_set_reg_w,
                           pending_q,
                           outstanding_tensor_q, outstanding_copy_q,
                           outstanding_lsu_q};

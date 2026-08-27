@@ -692,9 +692,8 @@ module sm_top #(
     logic                           unused_deact_valid_q;
     logic [WARP_W-1:0]              unused_deact_warp_q;
     logic [NUM_WARPS-1:0]           unused_bs_clear;
-    logic                           unused_sb_set_en;
-    logic [WARP_W-1:0]              unused_sb_set_warp;
-    logic [DEST_W-1:0]              unused_sb_set_reg;
+    logic [NUM_WARPS-1:0]           unused_sb_set_oh;
+    logic [NUM_WARPS-1:0][DEST_W-1:0] unused_sb_set_reg_w;
     logic [NUM_WARPS-1:0]           unused_rdz_clear;
     logic                           unused_fd_valid_q;
     logic [WARP_W-1:0]              unused_fd_warp_q;
@@ -856,9 +855,8 @@ module sm_top #(
         .deact_valid_q             (unused_deact_valid_q),
         .deact_warp_q              (unused_deact_warp_q),
         .bs_clear                  (unused_bs_clear),
-        .sb_set_en                 (unused_sb_set_en),
-        .sb_set_warp               (unused_sb_set_warp),
-        .sb_set_reg                (unused_sb_set_reg),
+        .sb_set_oh                 (unused_sb_set_oh),
+        .sb_set_reg_w              (unused_sb_set_reg_w),
         .pending_q                 (pending_q),
         .outstanding_tensor_q      (outstanding_tensor_q),
         .outstanding_copy_q        (outstanding_copy_q),
@@ -1146,7 +1144,7 @@ module sm_top #(
         ^{unused_was_frozen_q, unused_is_valid_q, unused_is_bundle_q,
           unused_shld_valid_q, unused_shld_deadline_q, unused_logical_cycle_q,
           unused_deact_valid_q, unused_deact_warp_q, unused_bs_clear,
-          unused_sb_set_en, unused_sb_set_warp, unused_sb_set_reg,
+          unused_sb_set_oh, unused_sb_set_reg_w,
           unused_rdz_clear, unused_fd_valid_q, unused_fd_warp_q,
           unused_fd_pc_q, unused_fd_instr_q, unused_fetch_busy_q,
           unused_pd_taken, unused_pd_next_pc, unused_skip_backpressure,

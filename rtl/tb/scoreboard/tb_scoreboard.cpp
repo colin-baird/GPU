@@ -51,6 +51,10 @@ using dispatch_tb::Rng;
 
 namespace {
 
+// DEST_W (dispatch_pkg): the width of one warp's slot in the per-warp
+// destination-register bus the set face carries.
+constexpr uint32_t kDestW = 5;
+
 uint32_t seed() {
     const char* env = std::getenv("RTL_TB_SEED");
     return env != nullptr ? static_cast<uint32_t>(std::atoi(env))
@@ -186,27 +190,34 @@ public:
         dut.eval();
     }
 
+    // Driver shim: the stimulus above names one warp per face, the way the
+    // producers do; the DUT takes each face per warp, one-hot or zero. A
+    // disarmed face drives an all-zero one-hot, and the register field is
+    // written into the armed warp's own slot (the others are don't-care by
+    // contract, and left at zero so the drive is reproducible).
+    static uint32_t warp_oh(bool en, uint32_t warp) {
+        return en ? (1u << warp) : 0u;
+    }
+
     void drive(const Stimulus& s) {
-        dut.sb_set_en = s.set_en;
-        dut.sb_set_warp = s.set_warp;
-        dut.sb_set_reg = s.set_reg;
+        dut.sb_set_oh = warp_oh(s.set_en, s.set_warp);
+        dut.sb_set_reg_w =
+            s.set_en ? (static_cast<uint64_t>(s.set_reg) << (kDestW * s.set_warp))
+                     : uint64_t{0};
 
         dut.cmt_valid_q = s.cmt_valid;
         dut.cmt_warp_q = s.cmt_warp;
         dut.cmt_dest_q = s.cmt_dest;
 
-        dut.tinc_en = s.tinc;
-        dut.tinc_warp = s.tinc_warp;
+        dut.tinc_oh = warp_oh(s.tinc, s.tinc_warp);
         dut.tcomp_valid = s.tdec;
         dut.tcomp_warp = s.tdec_warp;
 
-        dut.cinc_en = s.cinc;
-        dut.cinc_warp = s.cinc_warp;
+        dut.cinc_oh = warp_oh(s.cinc, s.cinc_warp);
         dut.ccomp_valid_q = s.cdec;
         dut.ccomp_warp_q = s.cdec_warp;
 
-        dut.linc_en = s.linc;
-        dut.linc_warp = s.linc_warp;
+        dut.linc_oh = warp_oh(s.linc, s.linc_warp);
         dut.gdec_valid = s.gdec;
         dut.gdec_warp = s.gdec_warp;
         dut.gxd_valid_q = s.gxd;

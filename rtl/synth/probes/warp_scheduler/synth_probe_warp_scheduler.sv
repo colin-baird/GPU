@@ -230,15 +230,11 @@ module synth_probe_warp_scheduler (
     // The pair's own four faces (§8): the scheduler writes, the scoreboard
     // publishes. They are internal here AND captured below — an internal wire
     // that is also observed cannot be optimized to its consumer's convenience.
-    logic                               sb_set_en;
-    logic [WARP_W-1:0]                  sb_set_warp;
-    logic [DEST_W-1:0]                  sb_set_reg;
-    logic                               tinc_en;
-    logic [WARP_W-1:0]                  tinc_warp;
-    logic                               cinc_en;
-    logic [WARP_W-1:0]                  cinc_warp;
-    logic                               linc_en;
-    logic [WARP_W-1:0]                  linc_warp;
+    logic [NW-1:0]                      sb_set_oh;
+    logic [NW-1:0][DEST_W-1:0]          sb_set_reg_w;
+    logic [NW-1:0]                      tinc_oh;
+    logic [NW-1:0]                      cinc_oh;
+    logic [NW-1:0]                      linc_oh;
     // The §2.6 arm face out (the ACT rank's export to `reconv_stack`).
     logic                               ar_valid;
     logic [WARP_W-1:0]                  ar_warp;
@@ -301,15 +297,11 @@ module synth_probe_warp_scheduler (
         .outstanding_tensor_q      (outstanding_tensor_q),
         .outstanding_copy_q        (outstanding_copy_q),
         .outstanding_lsu_q         (outstanding_lsu_q),
-        .sb_set_en                 (sb_set_en),
-        .sb_set_warp               (sb_set_warp),
-        .sb_set_reg                (sb_set_reg),
-        .tinc_en                   (tinc_en),
-        .tinc_warp                 (tinc_warp),
-        .cinc_en                   (cinc_en),
-        .cinc_warp                 (cinc_warp),
-        .linc_en                   (linc_en),
-        .linc_warp                 (linc_warp),
+        .sb_set_oh                 (sb_set_oh),
+        .sb_set_reg_w              (sb_set_reg_w),
+        .tinc_oh                   (tinc_oh),
+        .cinc_oh                   (cinc_oh),
+        .linc_oh                   (linc_oh),
         .is_valid_q                (is_valid_q),
         .is_bundle_q               (is_bundle_q),
         .tmrow_q                   (tmrow_q),
@@ -329,22 +321,18 @@ module synth_probe_warp_scheduler (
     ) u_sb (
         .clk                  (clk),
         .rst_n                (rst_n),
-        .sb_set_en            (sb_set_en),
-        .sb_set_warp          (sb_set_warp),
-        .sb_set_reg           (sb_set_reg),
+        .sb_set_oh            (sb_set_oh),
+        .sb_set_reg_w         (sb_set_reg_w),
         .cmt_valid_q          (cmt_v_q),
         .cmt_warp_q           (ctrl_r_q[F_CMTW +: WARP_W]),
         .cmt_dest_q           (ctrl_r_q[F_CMTD +: DEST_W]),
-        .tinc_en              (tinc_en),
-        .tinc_warp            (tinc_warp),
+        .tinc_oh              (tinc_oh),
         .tcomp_valid          (tcomp_v_q),
         .tcomp_warp           (ctrl_r_q[F_TCW +: WARP_W]),
-        .cinc_en              (cinc_en),
-        .cinc_warp            (cinc_warp),
+        .cinc_oh              (cinc_oh),
         .ccomp_valid_q        (ccomp_v_q),
         .ccomp_warp_q         (ctrl_r_q[F_CCW +: WARP_W]),
-        .linc_en              (linc_en),
-        .linc_warp            (linc_warp),
+        .linc_oh              (linc_oh),
         .gdec_valid           (gdec_v_q),
         .gdec_warp            (ctrl_r_q[F_GDW +: WARP_W]),
         .gxd_valid_q          (gxd_v_q),
@@ -370,9 +358,9 @@ module synth_probe_warp_scheduler (
                                   + 1 + LC_W + LC_W          // SHLD deadline
                                   + 1 + WARP_W + 4           // fault face
                                   + NW * OC_W                // diagnostics
-                                  + 1 + WARP_W + DEST_W      // sb set face
+                                  + NW + NW * DEST_W         // sb set face
                                   + 1 + WARP_W + 2 + 32 + 32 // §2.6 arm face
-                                  + 3 * (1 + WARP_W)         // the increments
+                                  + 3 * NW                   // the increments
                                   + NW * NUM_REGS            // pending plane
                                   + 3 * NW * OS_W;           // counter files
     logic [CAP_W-1:0] out_cap_q;
@@ -386,12 +374,12 @@ module synth_probe_warp_scheduler (
                           swb_valid_q, swb_deadline_q, logical_cycle_q,
                           pf_valid_q, pf_warp_q, pf_cause_q,
                           diag_q,
-                          sb_set_en, sb_set_warp, sb_set_reg,
+                          sb_set_oh, sb_set_reg_w,
                           ar_valid, ar_warp, ar_setrpc, ar_hold,
                           ar_pc, ar_imm,
-                          tinc_en, tinc_warp,
-                          cinc_en, cinc_warp,
-                          linc_en, linc_warp,
+                          tinc_oh,
+                          cinc_oh,
+                          linc_oh,
                           pending_q,
                           outstanding_tensor_q, outstanding_copy_q,
                           outstanding_lsu_q};

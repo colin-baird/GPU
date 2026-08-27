@@ -262,7 +262,7 @@
 // arrival or release, no side-state write — and the issue register HOLDS the
 // instruction already presented (clearing it would lose the issue, which is
 // exactly why the stall is global). The ACT rank's combinational faces
-// (`sb_set_en`, the three increments) are gated by the same freeze, so the
+// (`sb_set_oh`, the three increments) are gated by the same freeze, so the
 // winner record's effects land EXACTLY ONCE however long the stall runs.
 //
 // THE SCOREBOARD IS NOT FROZEN and this module never gates it: it is a
@@ -631,22 +631,24 @@ module warp_scheduler #(
 
     // ---- scoreboard write faces out (REGISTERED-forward style, §8) --------
     // Presented during the ACT cycle, latched by `scoreboard` at that cycle's
-    // edge. `sb_set_en` carries §8's whole arming rule EXCEPT the x0
-    // term (which is the scoreboard's): `has_rd && rd != 0`, minus the
+    // edge. EVERY FACE IS PER WARP AND ONE-HOT OR ZERO: the winner record
+    // already holds the warp as a one-hot, so each face is that one-hot ANDed
+    // with the winner's own registered verdict plane, and no encode of the
+    // warp id happens on any of them. `sb_set_reg_w[w]` is warp w's captured
+    // destination register, meaningful only where `sb_set_oh[w]` is set.
+    //
+    // `sb_set_oh` carries §8's whole arming rule EXCEPT the x0 term (which is
+    // the scoreboard's): `has_rd && rd != 0`, minus the
     // fully-inactive-GLOBAL-LOAD suppression, which is THIS module's one
-    // home. `linc_en` counts GLOBAL memory ops only — a shared op reaches
+    // home. `linc_oh` counts GLOBAL memory ops only — a shared op reaches
     // neither the coalescer nor the gather file — and is NOT suppressed by
     // the mask: the op really occupies a coalescer entry and entry-retire
     // really releases it.
-    output logic                                   sb_set_en,
-    output logic [issue_pkg::WARP_W-1:0]           sb_set_warp,
-    output logic [dispatch_pkg::DEST_W-1:0]        sb_set_reg,
-    output logic                                   tinc_en,
-    output logic [issue_pkg::WARP_W-1:0]           tinc_warp,
-    output logic                                   cinc_en,
-    output logic [issue_pkg::WARP_W-1:0]           cinc_warp,
-    output logic                                   linc_en,
-    output logic [issue_pkg::WARP_W-1:0]           linc_warp,
+    output logic [NUM_WARPS-1:0]                   sb_set_oh,
+    output logic [NUM_WARPS-1:0][dispatch_pkg::DEST_W-1:0] sb_set_reg_w,
+    output logic [NUM_WARPS-1:0]                   tinc_oh,
+    output logic [NUM_WARPS-1:0]                   cinc_oh,
+    output logic [NUM_WARPS-1:0]                   linc_oh,
 
     // ---- the issue face out (REGISTERED forward, §4.3/§4.4) ---------------
     // `opcol`'s input face, held frozen through a stall by this module's own
@@ -1034,9 +1036,10 @@ module warp_scheduler #(
     // One copy of the validity per warp, sharing `wr_valid_q`'s D-input, so
     // each warp's `act_w[gw]` reads a flop of its own instead of one
     // act-class node fanning to every warp (measured ~1.6 ns of wire on a
-    // fanout-108 net). `act_w` serves the two per-warp ACT-rank effects,
-    // `if_warp_oh` and `ecall_ret_set`, and nothing else: the SELECT rank's
-    // plane corrections read the one-hot and `wr_valid_q` unqualified (the
+    // fanout-108 net). `act_w` serves every per-warp ACT-rank effect —
+    // `if_warp_oh`, `ecall_ret_set`, and the four scoreboard write enables —
+    // and nothing else: the SELECT rank's plane corrections read the one-hot
+    // and `wr_valid_q` unqualified (the
     // argument is at the record-B corrections). dont_merge is LOAD-BEARING:
     // the copies are identical by construction and would otherwise be merged
     // back.
@@ -1141,29 +1144,22 @@ module warp_scheduler #(
     // started from a flop read; each consumer keeps the mux-after-compare
     // discipline (no derived fact feeds a carry chain).
     logic [RC_N-1:0]   rec_res_cls;
-    logic [DEST_W-1:0] rec_rd;
     logic [UC_N-1:0]   rec_arm;
     logic [PC_N-1:0]   rec_inc;
-    logic rec_dispatch, rec_set_arm, rec_linc, rec_fault, rec_fault_inv;
+    logic rec_dispatch, rec_fault, rec_fault_inv;
     always_comb begin
         rec_res_cls   = {RC_N{1'b0}};
-        rec_rd        = '0;
         rec_arm       = {UC_N{1'b0}};
         rec_inc       = {PC_N{1'b0}};
         rec_dispatch  = 1'b0;
-        rec_set_arm   = 1'b0;
-        rec_linc      = 1'b0;
         rec_fault     = 1'b0;
         rec_fault_inv = 1'b0;
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
             if (wr_sel_oh_q[w]) begin
                 rec_res_cls   = lvr_res_cls_q[w];
-                rec_rd        = lvr_rd_q[w];
                 rec_arm       = lvr_arm_q[w];
                 rec_inc       = lvr_inc_q[w];
                 rec_dispatch  = lvr_dispatch_q[w];
-                rec_set_arm   = lvr_set_arm_q[w];
-                rec_linc      = lvr_linc_q[w];
                 rec_fault     = lvr_fault_q[w];
                 rec_fault_inv = lvr_fault_inv_q[w];
             end
@@ -2201,8 +2197,9 @@ module warp_scheduler #(
         // old semantics exactly -- the one-hot, the validity and the planes
         // hold through it (no write without `run`) and the correction applies
         // on the first run cycle after, which is what the rank-gated qualifier
-        // used to say. `act_w` remains on the two per-warp effects that
-        // genuinely need the rank gate: `if_warp_oh` and `ecall_ret_set`.
+        // used to say. `act_w` remains on the per-warp effects that
+        // genuinely need the rank gate: `if_warp_oh`, `ecall_ret_set` and the
+        // scoreboard write faces.
         //
         // The same-warp half, resolved intra-face a rank ago: each term
         // applies exactly when B popped this warp, because that is when the
@@ -2972,19 +2969,37 @@ module warp_scheduler #(
     // Presented during the act cycle, latched by `scoreboard` at that cycle's
     // edge. Every one is gated by `run`, so a stall defers the effect rather
     // than repeating it.
-    assign sb_set_en   = act && rec_set_arm;
-    assign sb_set_warp = a_warp;
-    assign sb_set_reg  = rec_rd;
-
-    assign tinc_en   = act && rec_inc[PC_TEN];
-    assign tinc_warp = a_warp;
-    assign cinc_en   = act && rec_inc[PC_CPY];
-    assign cinc_warp = a_warp;
-    // The outstanding-LSU counter counts GLOBAL ops only and is NOT suppressed
-    // by an all-zero mask: the op really occupies a coalescer entry and
-    // entry-retire really releases it (§4.3, §8).
-    assign linc_en   = act && rec_linc;
-    assign linc_warp = a_warp;
+    //
+    // PER WARP, AND NEVER ENCODED. Each face is the winner one-hot ANDed with
+    // that warp's OWN registered verdict bit, so the record's warp identity
+    // reaches the scoreboard as the one-hot it already is and each row of the
+    // scoreboard sees a warp-local wire. The equivalence with a collected
+    // record is exact rather than approximate: the collected fact is
+    // `rec_x = |(wr_sel_oh_q & lvr_x_q)`, the rank gate is
+    // `act = run && wr_valid_q && !fl_flush`, and `act_w[w]` is the same
+    // expression over `wr_valid_x_q[w]` — a dont_merge replica sharing
+    // `wr_valid_q`'s D-input, so `act_w[w] == act` bit for bit. On the one
+    // cycle `wr_sel_oh_q[w]` is set, `act && rec_x` therefore equals
+    // `act_w[w] && lvr_x_q[w]`, and the encoded warp id `a_warp` equals w; on
+    // every other warp's bit, and on a cycle the one-hot is all-zero, both
+    // forms are zero. The register field rides beside the one-hot per warp
+    // for the same reason, so no 8:1 collection of `rd` survives.
+    generate
+    for (gw = 0; gw < NUM_WARPS; gw++) begin : g_sb_face
+        assign sb_set_oh[gw]    = act_w[gw] && wr_sel_oh_q[gw]
+                               && lvr_set_arm_q[gw];
+        assign sb_set_reg_w[gw] = lvr_rd_q[gw];
+        assign tinc_oh[gw]      = act_w[gw] && wr_sel_oh_q[gw]
+                               && lvr_inc_q[gw][PC_TEN];
+        assign cinc_oh[gw]      = act_w[gw] && wr_sel_oh_q[gw]
+                               && lvr_inc_q[gw][PC_CPY];
+        // The outstanding-LSU counter counts GLOBAL ops only and is NOT
+        // suppressed by an all-zero mask: the op really occupies a coalescer
+        // entry and entry-retire really releases it (§4.3, §8).
+        assign linc_oh[gw]      = act_w[gw] && wr_sel_oh_q[gw]
+                               && lvr_linc_q[gw];
+    end
+    endgenerate
 
     // ---- the binding writeback bitmap --------------------------------------
     // Shift toward bit 0 (retiring the cycle that has arrived), then set this

@@ -139,6 +139,37 @@ namespace {
 constexpr int kLanes = dispatch_tb::kLanes;
 constexpr int kNumRegs = dispatch_tb::kNumRegs;
 
+// DEST_W (dispatch_pkg): the width of one warp's slot in the per-warp
+// destination-register bus the §8 set face carries.
+constexpr uint32_t kDestW = 5;
+
+// ---- observation shim over the Verilated cluster ---------------------------
+// The node publishes §8's set face per warp — `sb_set_oh[w]` armed, with warp
+// w's destination in its own slot of `sb_set_reg_w` — because that is the
+// shape the scheduler produces and the scoreboard consumes. The checks below
+// read the face in (enable, warp, register) form, which is derived here off
+// every `eval()` so a check reads the settled cycle's value.
+struct ClusterDut : Vissue_cluster {
+    uint32_t sb_set_en = 0;
+    uint32_t sb_set_warp = 0;
+    uint32_t sb_set_reg = 0;
+
+    void eval() {
+        Vissue_cluster::eval();
+        sb_set_en = 0;
+        sb_set_warp = 0;
+        sb_set_reg = 0;
+        for (uint32_t w = 0; w < static_cast<uint32_t>(kNumWarps); w++) {
+            if (((sb_set_oh >> w) & 1u) != 0u) {
+                sb_set_en = 1;
+                sb_set_warp = w;
+                sb_set_reg = static_cast<uint32_t>(
+                    (sb_set_reg_w >> (kDestW * w)) & 0x1Fu);
+            }
+        }
+    }
+};
+
 // ---- §4.7 issue→writeback offsets (issue_pkg's, restated) ------------------
 // Measured from the ELIG cycle, which is `kEligLead` cycles before the pop the
 // TB observes.
@@ -247,7 +278,7 @@ struct InFlight {
 
 class Cluster {
 public:
-    Vissue_cluster d;
+    ClusterDut d;
     Rng rng;
 
     // ---- the front end this TB stands in for (D4) --------------------------
