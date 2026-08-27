@@ -1484,6 +1484,22 @@ use, with no collected `rec_rd` between the winner and any row — before or ins
 copy. That is the named follow-on; round 22's shape remains the adopted one. Reports:
 `rtl-warp-scheduler-r23`.
 
+**The raised-effort datapoint re-taken on the round-22 shape (2026-08-26): −1.619 (m40c) /
+−1.594 (100 °C), the best number of any fit in the campaign.** No RTL change; +0.31/+0.32 over the
+same netlist's standard fit and +0.22/+0.17 over round 18's raised-effort fit of the round-17
+netlist; 4,476 ALM / 8,116 regs; not the gate's basis. The census is balanced — the select
+recurrence's captures at −1.62/−1.60, the ELIG rank's scoreboard read at −1.52, the diagnostic
+capture at −1.45 — and the worst path is the loop at its logic floor: 8.0 ns over seven levels
+with **66 % of it interconnect**, the one-hot's 1.43 ns first hop (the fitter's own duplicate
+still carries 140 loads) and 1.9 ns of routing from the encoder into the arrival capture. **The
+campaign's two standing numbers are therefore −1.925 / −1.910 (standard fit, round 22) and
+−1.619 / −1.594 (raised effort), both red; the schedule-free logic levers are exhausted on the loop
+(rounds 10–22) and on the scoreboard read (round 23), and what remains is wire that scales with
+the fan of an 8-way decision.** Closure at 150 MHz on this width is a structure decision — a
+fourth rank (moves the §4.7 anchors and the sim's one-cycle decision), a narrower `NUM_WARPS`, or
+the informational posture the front end already carries — and the P44 refit, owed on every shape
+since round 10, is the composed number to make it on. Reports: `rtl-warp-scheduler-r22e`.
+
 **The front end's decode half: BUILT, TIMING PARKED RED, WINDOW OPEN (2026-08-18).**
 `rtl/core/decode_unit.sv`, `rtl/core/instr_buffer.sv` and `rtl/core/decode_cluster.sv` implement
 the §4.2 decode stage and the per-warp instruction buffers in full — the flat combinational
