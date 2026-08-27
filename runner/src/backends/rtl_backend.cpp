@@ -66,8 +66,11 @@ void print_register_state(const SmTopHarness& machine, uint32_t num_warps) {
 void print_panic_diagnostic(const SmTopHarness& machine) {
     const rtl_harness::PanicRecord& record = machine.panic();
     const uint32_t warp = record.warp;
-    const uint32_t pc = record.has_pc ? record.pc : machine.read_pc(warp);
-    std::cerr << "PANIC: warp=" << warp << " pc=0x" << std::hex << pc
+    // Without a PC in the record the next-fetch address is the nearest
+    // thing the machine holds: under sequential prefetch it runs ahead of
+    // the architectural PC, so it is labelled as what it is.
+    const uint32_t pc = record.has_pc ? record.pc : machine.read_next_fetch_pc(warp);
+    std::cerr << "PANIC: warp=" << warp << (record.has_pc ? " pc=0x" : " next_fetch_pc=0x") << std::hex << pc
               << " cause=0x" << record.cause << std::dec;
     if (!record.has_pc) {
         std::cerr << " pc_approx=1 (issue-side fault face publishes no PC; "

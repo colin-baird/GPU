@@ -277,8 +277,16 @@ inline Reference reference(const gpu_sim::DecodedInstruction& d, uint32_t pc) {
             break;
         // FENCE, SETRPC and CPSHAPE all dispatch as an ARITH ADD with
         // has_rd = 0 — an issue slot that produces nothing.
-        case InstructionType::FENCE:
         case InstructionType::SETRPC:
+            // SETRPC additionally carries the issue-stage side-state flag the
+            // reconvergence unit arms from (§2.6), which nothing downstream of
+            // decode could otherwise tell from a FENCE.
+            e.is_setrpc = true;
+            e.op = alu_op_word(kAluClsArith, 0, 0,
+                               static_cast<uint32_t>(gpu_sim::AluOp::ADD));
+            r.op_care = kOpCareArith;
+            break;
+        case InstructionType::FENCE:
         case InstructionType::COPY_SHAPE:
             e.op = alu_op_word(kAluClsArith, 0, 0,
                                static_cast<uint32_t>(gpu_sim::AluOp::ADD));

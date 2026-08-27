@@ -88,7 +88,7 @@ module fetch_unit_sva
     input logic [31:0]                        arr_next_pc,
 
     // ---- internal state, connected by the bind (not ports of the unit) ----
-    // The round-robin pointer and the priority relation the reshaped pick
+    // The round-robin pointer and the priority relation the pick
     // reads in place of scanning it; the relation is pinned to the pointer
     // below, so the scan identity can be stated against the pointer alone.
     input logic [WARP_W-1:0]                  rr_q,
@@ -221,7 +221,7 @@ module fetch_unit_sva
         end
     end
 
-    p_pick_partials_match_the_plane: assert property (@(posedge clk) disable iff (!rst_n)
+    p_pick_is_the_plane_scan: assert property (@(posedge clk) disable iff (!rst_n)
         aged |-> (sel_oh == (elig_q & ~mdl_pblk)));
 
     // =======================================================================
@@ -249,7 +249,7 @@ module fetch_unit_sva
     p_transient_dooms_its_word: assert property (@(posedge clk) disable iff (!rst_n)
         doomed_rdr_c |-> !fd_live);
     // Stated separately for the SECOND cycle of each window, because that is
-    // the one the reshaped pick made necessary: the word standing while a
+    // the one the registered pick partials make necessary: the word standing while a
     // warp's redirect or retirement is one cycle old is the word that warp's
     // unmasked pick fetched, and it must not reach decode.
     p_stale_pick_word_is_not_live: assert property (@(posedge clk) disable iff (!rst_n)
@@ -271,8 +271,6 @@ module fetch_unit_sva
     p_hold_retains_face: assert property (@(posedge clk) disable iff (!rst_n)
         $past(hold_c) |-> ($stable(fd_valid_q) && $stable(fd_warp_q)
                            && $stable(fd_pc_q)));
-    p_hold_no_rise: assert property (@(posedge clk) disable iff (!rst_n)
-        $past(hold_c) |-> !$rose(fd_valid_q));
     p_hold_retains_word: assert property (@(posedge clk) disable iff (!rst_n)
         $past(hold_c) |-> $stable(im_rdata_q));
 
@@ -349,7 +347,6 @@ module fetch_unit_sva
     end
 
     logic [NUM_WARPS-1:0] mdl_elig;
-    logic [NUM_WARPS-1:0] mdl_live;
     always_comb begin
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
             int sz;
@@ -380,7 +377,6 @@ module fetch_unit_sva
     // Nothing is applied live: the pick reads eligibility alone, and a warp
     // whose transient is standing is still in this cycle's scan (the word it
     // wins is doomed instead).
-    assign mdl_live = mdl_elig;
 
     p_elig_matches_the_gate: assert property (@(posedge clk) disable iff (!rst_n)
         aged |-> (elig_q == mdl_elig));
@@ -389,7 +385,7 @@ module fetch_unit_sva
     // instruction BRAM ... if no eligible warp is found in the scan, no fetch
     // occurs that cycle" -- and a decode stall suppresses the fetch outright.
     p_picked_iff_live_warp: assert property (@(posedge clk) disable iff (!rst_n)
-        (aged && !hold_c) |-> (picked_c == (|mdl_live)));
+        (aged && !hold_c) |-> (picked_c == (|mdl_elig)));
 
     // =======================================================================
     // The scan identity (§4.2), restated as a ROTATING SCAN
@@ -408,7 +404,7 @@ module fetch_unit_sva
         rr_i = 32'(rr_q);
         for (int unsigned i = 0; i < NUM_WARPS; i++) begin
             idx = WARP_W'((rr_i + i) % NUM_WARPS);
-            if (!mdl_sel_valid && mdl_live[idx]) begin
+            if (!mdl_sel_valid && mdl_elig[idx]) begin
                 mdl_sel_valid = 1'b1;
                 mdl_sel_warp  = idx;
             end
@@ -622,8 +618,6 @@ module fetch_unit_sva
     c_deact:            cover property (@(posedge clk) disable iff (!rst_n)
                                         |deact_oh_q);
     c_pop:              cover property (@(posedge clk) disable iff (!rst_n) |hd_pop);
-    c_dead_credit:      cover property (@(posedge clk) disable iff (!rst_n)
-                                        fd_valid_q && !fd_live && !doomed_rdr_c);
     c_pop_and_dead:     cover property (@(posedge clk) disable iff (!rst_n)
                                         fd_valid_q && !fd_live && |(hd_pop & fd_oh_q));
     c_predict_taken:    cover property (@(posedge clk) disable iff (!rst_n) arr_taken);

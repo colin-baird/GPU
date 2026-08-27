@@ -207,6 +207,7 @@ std::string first_difference(const Entry& want, const Entry& got,
     if (want.is_tensor_writer != got.is_tensor_writer) return "is_tensor_writer";
     if (want.is_cpasync != got.is_cpasync) return "is_cpasync";
     if (want.is_cpshape != got.is_cpshape) return "is_cpshape";
+    if (want.is_setrpc != got.is_setrpc) return "is_setrpc";
     if (want.is_tmemrd != got.is_tmemrd) return "is_tmemrd";
     if (want.is_load != got.is_load) return "is_load";
     if (want.is_store != got.is_store) return "is_store";

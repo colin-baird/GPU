@@ -48,7 +48,7 @@
 //
 //   THE PICK RANK reads `elig_q` — per-warp eligibility computed a cycle
 //   earlier and EXACT (ELIGIBILITY, below) — masks it with the two registered
-//   transients that must be applied live (`kill_oh_q`), and takes the first
+//   transients that must be applied live (`kill_win_oh`), and takes the first
 //   live warp in the current scan order as a one-hot. The one-hot steers ONE
 //   two-level AND-OR mux of the per-warp `nxt_q` flops onto `im_raddr`.
 //
@@ -401,7 +401,7 @@ module fetch_unit #(
     // ---- ECALL retirement in (REGISTERED forward, §6.5) -------------------
     // The retiring warp as a one-hot-or-zero. It clears the residency bit at
     // this cycle's edge; the same warp is masked out of this cycle's scan
-    // through `kill_oh_q`, which the producer forms from this and the
+    // through `kill_win_oh`, which is formed here from this and the
     // redirect together.
     input  logic [NUM_WARPS-1:0]               deact_oh_q,
 

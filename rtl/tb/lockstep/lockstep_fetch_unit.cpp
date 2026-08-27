@@ -141,7 +141,7 @@ class FrontEndLockstep {
 public:
     // `busy_duty` is the backpressure density in eighths, so a sweep of seeds
     // covers everything from an almost-free front end (where back-to-back
-    // same-warp fetch through the bypass dominates) to one that is stalled
+    // same-warp fetch through the sequential guess dominates) to one that is stalled
     // most cycles (where the hold and its guard dominate).
     FrontEndLockstep(uint32_t seed, uint32_t busy_duty, Mutation mutation)
         : imem_(4u * kWords), rng_(seed), busy_duty_(busy_duty),

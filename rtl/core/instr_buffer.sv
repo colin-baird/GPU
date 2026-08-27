@@ -30,8 +30,8 @@
 //   the cycle the vector stands, and the vector IS the per-warp flush enable,
 //   so no compare stands anywhere on that path.
 //
-//   §8 PRE-READ (a rank of its own). The plane read that used to happen at
-//   push time now happens a cycle earlier, off the fetch register, because
+//   §8 PRE-READ (a rank of its own). The plane read happens a cycle before
+//   the push, off the fetch register, because
 //   the decode rank puts two levels of masked OR between the rank's flops and
 //   the pushed entry's register fields and an indexed read of the plane
 //   behind those does not close. See THE PENDING-SOURCE BITS below.
@@ -190,7 +190,9 @@ module instr_buffer #(
     input  logic                                       clk,
     input  logic                                       rst_n,
 
-    // ---- decode push face in (REGISTERED forward, §4.2) --------------------
+    // ---- decode push face in (COMBINATIONAL forward, §4.2) -----------------
+    // Combinational off the decode rank's flops: these flops are the decode
+    // stage's output register, so the push face is the rank's second cycle.
     // One decoded instruction per cycle from the decode stage, naming the warp
     // it belongs to. Gated upstream by `full_q` below.
     input  logic [NUM_WARPS-1:0]                       push_oh,
@@ -260,13 +262,13 @@ module instr_buffer #(
     output logic [NUM_WARPS*issue_pkg::IB_PEND_W-1:0]  hd0_pend_q,
     output logic [NUM_WARPS*issue_pkg::IB_PEND_W-1:0]  hd1_pend_q,
 
-    // ---- decode backpressure out (REGISTERED forward, §4.2) ---------------
+    // ---- decode backpressure out (REGISTERED backward, §4.2) --------------
     // Committed per-warp fullness, read start-of-cycle by decode; a set bit
     // holds decode's pending entry and stalls fetch. No same-cycle pop credit
     // (header).
     output logic [NUM_WARPS-1:0]                       full_q,
 
-    // ---- committed occupancy out (REGISTERED forward, §4.2) ---------------
+    // ---- committed occupancy out (REGISTERED backward, §4.2) --------------
     // The whole per-warp valid array behind `full_q`, slot 0 = head, read
     // start-of-cycle by the fetch stage's eligibility scan under the same
     // no-credit rule as `full_q` itself (header): `full_q` is

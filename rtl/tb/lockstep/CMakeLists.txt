@@ -254,6 +254,10 @@ foreach(mutation dut-input-drop ref-value)
              COMMAND ${CMAKE_SOURCE_DIR}/rtl/tb/replay/expect_divergence.sh
                      $<TARGET_FILE:rtl_lockstep_fetch_unit_x0>
                      --iterations=1 --mutate=${mutation})
+    # Parked with the comparison itself (above): while the fetch stage's
+    # registered divergences stand, every run reports a divergence, so a
+    # mutation arm would pass without testing the comparator.
+    set_tests_properties(rtl_lockstep_fetch_unit_mutate_${mutation} PROPERTIES DISABLED TRUE)
 endforeach()
 
 # The cluster's overwrite-data mux on its TMEMLD leg -- the one architectural

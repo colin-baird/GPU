@@ -136,6 +136,7 @@ Entry unpack_entry(const uint32_t* words, int warp) {
         get_bits(words, b + issue_tb::kBIsTensorWriter, 1) != 0;
     e.is_cpasync = get_bits(words, b + issue_tb::kBIsCpasync, 1) != 0;
     e.is_cpshape = get_bits(words, b + issue_tb::kBIsCpshape, 1) != 0;
+    e.is_setrpc = get_bits(words, b + issue_tb::kBIsSetrpc, 1) != 0;
     e.is_tmemrd = get_bits(words, b + issue_tb::kBIsTmemrd, 1) != 0;
     e.is_load = get_bits(words, b + issue_tb::kBIsLoad, 1) != 0;
     e.is_store = get_bits(words, b + issue_tb::kBIsStore, 1) != 0;

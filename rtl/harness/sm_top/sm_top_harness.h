@@ -262,7 +262,7 @@ public:
     // The fetch stage's per-warp next-fetch address (`nxt_q`: the sequential
     // prefetch PC, corrected by taken arrivals and redirects), for diagnosing
     // a hang.
-    uint32_t read_pc(uint32_t warp) const;
+    uint32_t read_next_fetch_pc(uint32_t warp) const;
 
     uint64_t cycles() const { return cycle_; }
     const PanicRecord& panic() const { return panic_; }

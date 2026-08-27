@@ -466,7 +466,7 @@ module sm_outer_cluster #(
     // and masks `rc_clear` in the redirect's own cycle; `rdz_clear`, which
     // stands the next cycle when the veto is gone, is the clear that lands.
     // A non-redirecting resolve is untouched: its clear lands in its own
-    // cycle exactly as before.
+    // cycle.
     logic [NUM_WARPS-1:0] rdr_now_oh;
     logic [NUM_WARPS-1:0] rc_hold_eff;
     logic [NUM_WARPS-1:0] rc_clear_eff;

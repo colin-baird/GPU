@@ -400,7 +400,7 @@ module decode_unit #(
     // The pending slot's valid bit, read by fetch as a full stall.
     output logic                 busy_q,
 
-    // ---- in-flight one-hots out (REGISTERED forward, §4.2) ----------------
+    // ---- in-flight one-hots out (REGISTERED backward, §4.2) ---------------
     // The warp each staging slot holds THIS cycle, all-zero when the slot is
     // empty, for the §4.2 fetch scan. Bare flop outputs: the zero is
     // maintained at the D input, so no valid companion and no port-side AND
@@ -409,8 +409,8 @@ module decode_unit #(
     output logic [NUM_WARPS-1:0] pend_oh_q,
 
     // ---- backward control in ----------------------------------------------
-    // `full_q` is `instr_buffer`'s committed per-warp fullness (COMBINATIONAL
-    // backward); `rdr_oh_q` is the §4.2 branch redirect as a REGISTERED
+    // `full_q` is `instr_buffer`'s committed per-warp fullness (REGISTERED
+    // backward, a bare flop read start-of-cycle); `rdr_oh_q` is the §4.2 branch redirect as a REGISTERED
     // one-hot-or-zero, which drops the staged entries of the named warp in the
     // cycle it is asserted.
     input  logic [NUM_WARPS-1:0] full_q,

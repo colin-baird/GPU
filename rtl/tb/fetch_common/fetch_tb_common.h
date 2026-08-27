@@ -1,7 +1,7 @@
 // Shared helpers for the FETCH-side TB family (fetch_unit's smoke and L1
 // suites and the front-end lockstep): the RV32 control-flow encodings the
 // fetch stage's predecode discriminates, spec §4.2's static prediction policy
-// restated as a pure function, and the `occ_d` packing the eligibility gate
+// restated as a pure function, and the `occ_q` packing the eligibility gate
 // reads.
 //
 // EVERYTHING HERE IS HAND-DERIVED FROM THE SPEC, never from a DUT and never

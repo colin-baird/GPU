@@ -276,7 +276,7 @@ TEST_CASE("SmTopHarness: a store stride loop lands every word in external memory
     const auto wall_end = std::chrono::steady_clock::now();
     const uint64_t took = m.cycles() - before;
 
-    INFO("warp 2 pc " << std::hex << m.read_pc(warp));
+    INFO("warp 2 pc " << std::hex << m.read_next_fetch_pc(warp));
     REQUIRE(status == RunStatus::Completed);
     expect_clean(m);
     // The transport ran: a silent bus here would mean the stores never left the
@@ -341,7 +341,7 @@ TEST_CASE("SmTopHarness: a store/load round trip reads the neighbour lane's word
     m.preload_args(1u << warp, args_of(seed_base, out_base));
 
     m.launch(kTextBase, 1u << warp);
-    INFO("warp 5 pc " << std::hex << m.read_pc(warp));
+    INFO("warp 5 pc " << std::hex << m.read_next_fetch_pc(warp));
     REQUIRE(m.run(200000) == RunStatus::Completed);
     expect_clean(m);
     CHECK(m.avalon_reads() > 0u);
@@ -555,7 +555,7 @@ TEST_CASE("SmTopHarness: a kernel that never retires times out",
     // The warp is still spinning on its own two words: the fetch PC file holds
     // either the branch itself or the word after it, depending on where in the
     // redirect turnaround the budget expired.
-    const uint32_t pc = m.read_pc(warp);
+    const uint32_t pc = m.read_next_fetch_pc(warp);
     INFO("warp 1 pc " << std::hex << pc);
     CHECK((pc == kTextBase || pc == kTextBase + 4u));
     CHECK_FALSE(m.avalon_commanded());

@@ -347,9 +347,6 @@ public:
     uint32_t head0_pend(int warp) const {
         return (dut.hd0_pend_q >> (warp * 3)) & 7u;
     }
-    uint32_t head1_pend(int warp) const {
-        return (dut.hd1_pend_q >> (warp * 3)) & 7u;
-    }
 
     // The in-flight mirror's own state (contract point 7).
     bool rank_valid_ = false;

@@ -1,26 +1,27 @@
 #!/usr/bin/env bash
 # Submit the P46 FRONT-END fit probe (synth_probe_frontend_cluster:
 # fetch_unit + instr_mem + decode_cluster, wires only) to the Quartus worker.
-# THE QUESTION, in three parts: (a) STORAGE as an exact RULE — m10k == 8,
-# mlab == 0, dsp == 0 — where the eight blocks are the instruction image ALONE
-# (2048 x 32 = 65,536 bits at the M10K's 256-deep x32 simple-dual-port mode =
-# 8 x 8,192, 100% filled, the prim_ram_sdp pinned shape), so fewer than eight
-# means the image did not map and more than eight means something else
-# inferred memory behind the design's back — the PC file, the buffers and the
-# pending slot are all fabric by construction — either way a rule-2 violation
-# and a RED gate; (b) TIMING as a HARD gate — worst_setup_slack_ns >= 0 at
-# 150 MHz on the leaf-unit policy — where the honest prediction is NOT
-# positive, because the decode half inside this DUT is the shape parked at
-# -0.616 with its violating family unchanged, so the question this probe
-# actually decides is comparative: among the paths the composition ADDS, is
-# the next-PC bypass (imem rdata_q -> predecode -> +imm -> address mux -> RAM
-# address setup) the lead family, and does it displace the inherited decode
-# chain as the worst; (c) the FABRIC PRICE of the composed front end, read PER
-# ENTITY so the fetch half and the decode half separate. Predictions, the
-# flop-count arithmetic and the watch list with a remedy named for every entry
-# are pre-registered in expected.json BEFORE the run so the harvest can
-# falsify them.
-# Round history: round 1 pending.
+# THE QUESTION, in three parts: (a) STORAGE as an exact RULE -- m10k == 7,
+# mlab == 0, dsp == 0 -- where the seven blocks are the instruction image ALONE
+# (2048 x 32 = 65,536 bits; at 2,048 words the M10K's simple-dual-port mode is
+# x5, so the fitter slices the array by WIDTH: ceil(32 / 5) = 7), so fewer
+# means the image did not map and more means something else inferred memory
+# behind the design's back -- the address file, the decode rank, the pending
+# slot and the buffers are all fabric by construction -- either way a rule-2
+# violation and a RED gate; (b) TIMING as a HARD gate -- worst_setup_slack_ns
+# >= 0 at 150 MHz on the leaf-unit policy, standard effort, --parallel=1 --
+# which the front end's timing-closure campaign CLOSED (+0.067 / +0.130 with
+# no negative pair at either corner; the round ledger is in expected.json),
+# so a re-fit answers whether a change
+# to any member kept it closed and, if not, which family reopened; (c) the
+# FABRIC PRICE of the composed front end, read PER ENTITY so the fetch half,
+# the decode map and the buffers separate. The expectations and the reading
+# of a negative are in expected.json.
+# P46_JOB picks the job directory (a variant round fits beside the mainline
+# job rather than over it); SETUP_TCL picks a variant project setup from
+# frontend_cluster/ (setup_effort.tcl is the raised-effort placement
+# datapoint -- not the gate's basis):
+#   P46_JOB=rtl-frontend-cluster-rN SETUP_TCL=setup_effort.tcl ./submit_frontend_cluster.sh
 # Asynchrony is LOCAL: run this as a background task; poll with
 # ./worker_status.sh or: ssh quartus-vm 'tail -2 builds/rtl-frontend-cluster/run.log'
 # Poll AND harvest from within a SINGLE ssh session (the worker's observed
@@ -32,7 +33,8 @@
 #   ./harvest.sh rtl-frontend-cluster frontend_cluster frontend_cluster/expected.json
 set -euo pipefail
 RTL_DIR=$(cd "$(dirname "$0")/../.." && pwd)
-JOB=rtl-frontend-cluster
+JOB=${P46_JOB:-rtl-frontend-cluster}
+SETUP_TCL=${SETUP_TCL:-setup.tcl}
 REV=frontend_cluster
 TIMEOUT=${1:-5400}
 
@@ -52,8 +54,8 @@ rsync -a "${RTL_DIR}/core/dispatch_pkg.sv" \
          "${RTL_DIR}/core/decode_cluster.sv" \
          "${RTL_DIR}/core/frontend_cluster.sv" \
          "${RTL_DIR}/synth/probes/frontend_cluster/synth_probe_frontend_cluster.sv" \
-         "${RTL_DIR}/synth/probes/frontend_cluster/setup.tcl" \
          "${RTL_DIR}/synth/probes/common/clocks.sdc" \
          "${RTL_DIR}/synth/probes/common/report_paths.tcl" \
          quartus-vm:builds/${JOB}/
+rsync -a "${RTL_DIR}/synth/probes/frontend_cluster/${SETUP_TCL}" quartus-vm:builds/${JOB}/setup.tcl
 probe_launch "${JOB}" "${REV}" "${TIMEOUT}"

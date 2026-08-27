@@ -501,8 +501,8 @@ uint32_t SmTopHarness::read_gpr(uint32_t warp, uint32_t reg,
     return gprf_bank_[lane][warp * kNumRegs + reg];
 }
 
-uint32_t SmTopHarness::read_pc(uint32_t warp) const {
-    if (warp >= kNumWarps) throw std::runtime_error("read_pc index out of range");
+uint32_t SmTopHarness::read_next_fetch_pc(uint32_t warp) const {
+    if (warp >= kNumWarps) throw std::runtime_error("read_next_fetch_pc index out of range");
     return dut_.rootp->sm_top__DOT__u_outer__DOT__u_frontend__DOT__u_fetch__DOT__nxt_q
         [warp];
 }

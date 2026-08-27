@@ -153,9 +153,9 @@ inline void report_failure(const rtl_harness::SmTopHarness& machine,
         }
         std::fprintf(stderr, "\n");
     }
-    std::fprintf(stderr, "  fetch pc:");
+    std::fprintf(stderr, "  next fetch pc (the sequential-prefetch address file):");
     for (uint32_t w = 0; w < rtl_harness::SmTopHarness::kNumWarps; ++w) {
-        std::fprintf(stderr, " w%u=0x%x", w, machine.read_pc(w));
+        std::fprintf(stderr, " w%u=0x%x", w, machine.read_next_fetch_pc(w));
     }
     std::fprintf(stderr, "\n");
 }

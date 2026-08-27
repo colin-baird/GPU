@@ -118,7 +118,7 @@ module decode_cluster #(
     output logic [NUM_WARPS*issue_pkg::IB_PEND_W-1:0]  hd0_pend_q,
     output logic [NUM_WARPS*issue_pkg::IB_PEND_W-1:0]  hd1_pend_q,
 
-    // ---- buffer occupancy out (REGISTERED forward, §4.2) ------------------
+    // ---- buffer occupancy out (REGISTERED backward, §4.2) -----------------
     // Committed per-warp fullness — decode's own backpressure test, read
     // start-of-cycle.
     output logic [NUM_WARPS-1:0]                       ib_full_q,
