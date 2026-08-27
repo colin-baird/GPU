@@ -601,15 +601,11 @@ module reconv_stack #(
     // by construction — the property the per-warp MLAB exists to preserve.
     logic [NUM_WARPS-1:0] w_p_eq;      // top.rpc == the s1 rank's JOIN address
     logic [NUM_WARPS-1:0] w_top_bt;    // top.below_take
-    logic [NUM_WARPS-1:0] w_nxt_live;  // nxt is a LIVE parked group
     logic [NUM_WARPS-1:0][ENTRY_W-1:0] w_pushent;
     logic [NUM_WARPS-1:0][ENTRY_W-1:0] w_nxtref;    // MLAB refill data
-    // The top, and `nxt`, with the parked group SPENT (`other_mask` cleared)
-    // — the one mutation §2.6 makes to an entry that stays on the stack. The
-    // spent `nxt` is both what a pop-and-switch writes back to the MLAB and
-    // what it makes the new top.
+    // The top with its parked group SPENT (`other_mask` cleared) — the one
+    // mutation §2.6 makes to an entry that stays on the stack.
     logic [NUM_WARPS-1:0][ENTRY_W-1:0] w_topspent;
-    logic [NUM_WARPS-1:0][ENTRY_W-1:0] w_nxtspent;
     // Fields the non-per-warp blocks below read. Exported as plain vectors
     // for the same subset reason as the storage itself.
     logic [NUM_WARPS-1:0][LANES-1:0]   w_top_other;
@@ -638,7 +634,6 @@ module reconv_stack #(
         assign w_nxt_otherpc[gw]  = nxt_l.other_pc;
 
         assign w_top_bt[gw]  = top_l.below_take;
-        assign w_nxt_live[gw] = nxt_l.other_mask != {LANES{1'b0}};
         // The switch target this warp would answer with: selected HERE, off
         // this warp's own flag, so the s1 select is one 8:1 over 32 bits
         // rather than a flag fanned into thirty-two selects.
@@ -661,18 +656,14 @@ module reconv_stack #(
         assign push_l.below_take   = toplive_q[gw] && rpc_same;
         assign w_pushent[gw] = push_l;
 
-        // The top and `nxt`, spent. Built here so the state update never has
-        // to reach into an array element's member.
+        // The top, spent. Built here so the state update never has to reach
+        // into an array element's member.
         entry_t spent_l;
-        entry_t nxtspent_l;
         always_comb begin
-            spent_l               = top_l;
-            spent_l.other_mask    = '0;
-            nxtspent_l            = nxt_l;
-            nxtspent_l.other_mask = '0;
+            spent_l            = top_l;
+            spent_l.other_mask = '0;
         end
         assign w_topspent[gw] = spent_l;
-        assign w_nxtspent[gw] = nxtspent_l;
 
         // `nxt_l`'s rpc is never compared (`below_take` replaces it), and its
         // restore mask and run field are read on the POP path (`g_popped`),
@@ -810,6 +801,18 @@ module reconv_stack #(
         // A push writes the new top at `sp`; a switch marks the entry it
         // switched INTO spent, at `sp-1` (the top) or `sp-2` (the entry a pop
         // just exposed). A pop on its own writes nothing.
+        //
+        // The spent `nxt` is built HERE and again in `g_popped` on purpose:
+        // one shared value would be one node fanning to both the MLAB write
+        // and the cache's own D-inputs (a fit measured that sharing as a
+        // fan-out-65 node and −0.26 ns on the resolve-decode family); two
+        // copies let the fitter place each beside its consumer.
+        entry_t nxtspent_l;
+        always_comb begin
+            nxtspent_l            = entry_t'(nxt_q[gw]);
+            nxtspent_l.other_mask = '0;
+        end
+
         always_comb begin
             mem_wen[gw]   = 1'b0;
             mem_waddr[gw] = '0;
@@ -825,7 +828,7 @@ module reconv_stack #(
             end else if (w_popswitch[gw]) begin
                 mem_wen[gw]   = 1'b1;
                 mem_waddr[gw] = AD_W'(sp_q[gw] - SP_TWO);
-                mem_wdata[gw] = w_nxtspent[gw];
+                mem_wdata[gw] = nxtspent_l;
             end
         end
 
@@ -851,24 +854,24 @@ module reconv_stack #(
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_popped
         entry_t nxt_l;
+        entry_t newtop_l;
         assign nxt_l = entry_t'(nxt_q[gw]);
 
-        assign popped_top[gw] = w_popswitch[gw] ? w_nxtspent[gw] : nxt_q[gw];
+        always_comb begin
+            newtop_l = nxt_l;
+            if (w_popswitch[gw]) begin
+                newtop_l.other_mask = '0;
+            end
+        end
+        assign popped_top[gw] = newtop_l;
 
         // The exposed top's run: `1 + run_below` when it is spent — which a
         // switch makes it, and which it may already have been — else 0.
         assign popped_run[gw] =
-            (sp_q[gw] < SP_TWO)                     ? '0 :
-            (w_popswitch[gw] || !w_nxt_live[gw])    ? (RUN_ONE + nxt_l.run_below) :
-                                                      '0;
-
-        // Only `run_below` is read off this unpack; the rest of `nxt` travels
-        // as the packed vector above.
-        /* verilator lint_off UNUSEDSIGNAL */
-        logic unused_pop;
-        /* verilator lint_on UNUSEDSIGNAL */
-        assign unused_pop = ^{nxt_l.rpc, nxt_l.other_pc, nxt_l.other_mask,
-                              nxt_l.restore_mask, nxt_l.below_take};
+            (sp_q[gw] < SP_TWO)                       ? '0 :
+            (w_popswitch[gw]
+             || (nxt_l.other_mask == {LANES{1'b0}})) ? (RUN_ONE + nxt_l.run_below) :
+                                                       '0;
     end
     endgenerate
 
@@ -991,7 +994,8 @@ module reconv_stack #(
                 end else if (w_switch0[w]) begin
                     toplive_q[w] <= 1'b0;
                 end else if (w_pop[w]) begin
-                    toplive_q[w] <= !w_popswitch[w] && w_nxt_live[w];
+                    toplive_q[w] <= !w_popswitch[w]
+                                 && (w_nxt_other[w] != {LANES{1'b0}});
                 end
             end
         end
