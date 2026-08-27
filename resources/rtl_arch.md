@@ -5180,6 +5180,7 @@ laptop VM with no availability guarantee; a submitted-but-unharvested or unsubmi
 | `parse_fit.py` | parses a fit/STA summary pair into JSON and checks it against an `expected.json` of `eq`/`le`/`ge` constraints; nonzero exit on any violation. An `expect` key is informational only (a mismatch warns, never fails), which is how the assertion files carry their diagnosis prose beside the constraint. `--fit` yields `alm` / `registers` / `dsp` / `m10k` / `pins` / `fitter_status` from the fit SUMMARY; `--sta` yields `worst_setup_slack_ns` (worst across all clocks and corners). **`--fit-rpt` yields the LUTRAM keys `mlab` / `alm_memory` / `mlab_bits`**, which have no fit-summary line at all -- an MLAB is a LAB spent as memory, so it is counted in the ALM/LAB ledger and NOT under "Total RAM Blocks" (which counts M10K only). Keys appear only when their line is found, so passing `--fit-rpt` for a design with no LUTRAM is a harmless no-op |
 | `report_paths.tcl` | detailed setup-path reports for hot-spot analysis, emitted at BOTH slow 1100 mV corners: `<rev>.paths_full_<corner>.rpt` (top 100 paths, node-by-node) and `<rev>.paths_pairs_<corner>.rpt` (worst path per register pair, 5000 pairs), with `<corner>` = `m40c` or `100c`. Both, because neither is always the worst -- the script reported -40 C alone until the P22/P26 snipe rounds both bound at **100 C**, refuting the cold-corner premise. `<rev>.sta.summary` stays the authority on WHICH corner binds (it is multi-corner and is what `parse_fit.py` reads); these say WHERE, per corner, with the corner in the file name |
 | `choose_parallel.sh` | the occupancy → fit/STA `--parallel=N` ladder (worker doc rule 1; a non-empty override argument is returned verbatim). Run on the worker by the launcher from inside the flow's own flock, so the caller's lock is excluded from the count |
+| `harvest_remote.sh` | the harvest's worker-side half, run by `harvest.sh` as one command under the job's flow lock (non-blocking: a held lock is refusal exit 3 before anything happens). Requires the launcher's completion marker `.flow.done` with `status=0` (exit 74 none / 75 failed) and a complete, consistent report set (exit 76: missing report, STA summary older than the fit summary, or a report written after the marker), then streams the artifact set to stdout as a tar. Read-only on the worker; refreshed onto it at every harvest like `choose_parallel.sh` |
 
 ### Probes
 
@@ -5299,8 +5300,8 @@ exported as `QUARTUS_PARALLEL`, and recorded as `run.log`'s first line; `QUARTUS
 vary with N). Distinct job dirs run concurrently. `./worker_status.sh` lists every lock-held job
 with its current stage and `parallel=N`, read-only. Poll with it or
 `ssh quartus-vm 'tail -2 builds/<job>/run.log'`. `./harvest.sh <job> <rev> <expected.json>`
-rsyncs the four summary/full reports, `run.log` **and the per-corner `paths_*` reports** into
-`results/<job>/` (gitignored), deletes the remote `db/`, and runs `parse_fit.py` with `--fit`,
+pulls the four summary/full reports, `run.log`, the completion marker **and the per-corner
+`paths_*` reports** into `results/<job>/` (gitignored) and runs `parse_fit.py` with `--fit`,
 `--sta` **and `--fit-rpt`** against the expected
 file -- the full fit report is what carries the LUTRAM figures any probe with an `mlab` assertion
 needs, and it is a no-op for designs with none. Harvested numbers replace the
@@ -5311,7 +5312,14 @@ launched `--no-paths` simply has none, which is not an error. **The harvest keep
 round:** a re-fit writes the same file names, so any result set already in `results/<job>/` is moved
 to `results/<job>/prev-<stamp>/` (stamped with that round's own fit-summary time) and any older
 `prev-*` is deleted -- the round being compared against is precisely the one an in-place harvest
-would destroy.
+would destroy. **The harvest cannot run early and deletes nothing on the worker:** its remote half
+(`common/harvest_remote.sh`) runs under the job's flow lock non-blocking (held lock = refused,
+exit 3) and requires the completion marker the launcher writes as the flow's last act
+(`.flow.done`, `status=0`; none = 74, failed = 75, inconsistent report set = 76), while the launcher
+clears `db/`, the prior round's reports and the marker inside its own lock at the next submission.
+A harvest issued on a `fit.summary` sighting -- the fitter is done, the STA has not started -- used
+to delete `db/` under the running `quartus_sta` and destroy the round; the lock makes that a
+refusal. `./worker_gc.sh [days] [--dry-run]` reclaims `db/` from idle jobs older than the window.
 
 Submit scripts exist for `mult_pack` (which also takes an optional DSP-balancing cap), `ram_sdp`,
 `ram_be`, `ram_mlab`,

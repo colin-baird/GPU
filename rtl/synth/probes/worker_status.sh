@@ -2,7 +2,8 @@
 # Show what the Quartus worker has in flight: one line per job dir whose
 # .flow.lock is held (job, current stage resolved via the quartus process
 # whose cwd is that dir, the --parallel=N it launched at from run.log's first
-# line, last run.log line), then the raw process list.
+# line, last run.log line), then every idle job dir's completion marker,
+# then the raw process list.
 # Read-only -- touches nothing.
 # Usage: worker_status.sh
 set -euo pipefail
@@ -37,6 +38,15 @@ ssh -o BatchMode=yes -o ConnectTimeout=10 quartus-vm '
         fi
     done
     [ "$found" -eq 0 ] && echo "no lock-held flows"
+    # Finished flows carry the completion marker the launcher writes; status=0 is
+    # what harvest.sh requires (no marker on an idle dir = the flow died).
+    echo "--- finished flows (.flow.done, harvestable when status=0) ---"
+    for f in builds/*/.flow.done; do
+        [ -f "$f" ] || continue
+        d=$(dirname "$f")
+        flock -n "$d/.flow.lock" -c true 2>/dev/null || continue
+        printf "DONE      %-30s %s\n" "$(basename "$d")" "$(cat "$f")"
+    done
     echo "--- quartus processes (any origin, including pre-lock launches) ---"
     ps -eo pid,etime,args | grep -E "quartus_(sh|map|fit|sta)" | grep -v grep || echo "(none)"
 '

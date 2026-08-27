@@ -38,7 +38,25 @@
 #   - run.log is truncated only AFTER the lock is acquired, so a refused
 #     submission cannot clobber the in-flight flow's log.
 #
-# In-flight state is inspectable with ./worker_status.sh.
+#   - THE LAUNCHER OWNS EVERY DESTRUCTIVE STEP IN THE JOB DIR, and takes them
+#     inside its own lock, before the flow starts: db/, incremental_db/, the
+#     prior round's <rev>.*.rpt / <rev>.*.summary reports and the completion
+#     marker are all cleared there. harvest.sh is read-only on the worker. A
+#     harvest therefore cannot pull a database out from under a running STA
+#     (it used to: the fit summary lands minutes before the STA starts, and a
+#     harvest issued on seeing it deleted db/ under quartus_sta and destroyed
+#     the round), and a stale prior-round sta.summary can never sit beside a
+#     fresh fit.summary waiting to be misread as this round's.
+#
+#   - The flow's LAST act inside the lock is to write .flow.done
+#     (`status=<exit> finished=<utc> rev=<rev>`). harvest.sh requires it with
+#     status=0 (common/harvest_remote.sh), and takes the same lock non-blocking
+#     to read it, so a flow that is still running (lock held), or that was
+#     killed / timed out / lost its holder (no marker), or that failed
+#     (status!=0) is refused rather than harvested.
+#
+# In-flight state is inspectable with ./worker_status.sh; finished flows
+# show there with their marker.
 
 probe_check_worker() {
     ssh -o BatchMode=yes -o ConnectTimeout=10 quartus-vm 'quartus_sh --version' >/dev/null \
@@ -113,12 +131,15 @@ probe_launch_cmd() {
     # a missing or failing policy script falls back to the baseline 1 rather
     # than emitting a bare --parallel=), and the ${PROBE_PAR} token in the
     # body.
-    # run.log is created only after the lock is taken, and its first line
-    # records the N the flow ran at.
+    # Inside the lock, before the flow: the prior round's build state, reports
+    # and completion marker are cleared (the launcher is the ONLY thing that
+    # deletes in a job dir -- see the header), then run.log is created with
+    # the N the flow ran at as its first line. After the flow: the marker is
+    # written with the flow's exit status, and that status is the command's.
     # -E 73 makes lock-busy unambiguous: a failing flow exits with quartus's
     # own status (or timeout's 124), never 73.
     ssh -tt -o BatchMode=yes quartus-vm \
-        "cd builds/${job} && flock -n -E 73 .flow.lock -c 'export QUARTUS_PARALLEL=\$(sh ../.choose_parallel.sh .. ${QUARTUS_PARALLEL:-} || echo 1); echo parallel=\$QUARTUS_PARALLEL > run.log; timeout -k 30 ${timeout_s} sh -c \"${body}\" >> run.log 2>&1'" \
+        "cd builds/${job} && flock -n -E 73 .flow.lock -c 'export QUARTUS_PARALLEL=\$(sh ../.choose_parallel.sh .. ${QUARTUS_PARALLEL:-} || echo 1); rm -rf .flow.done db incremental_db ${rev}.*.rpt ${rev}.*.summary; echo parallel=\$QUARTUS_PARALLEL > run.log; timeout -k 30 ${timeout_s} sh -c \"${body}\" >> run.log 2>&1; rc=\$?; echo status=\$rc finished=\$(date -u +%Y-%m-%dT%H:%M:%SZ) rev=${rev} > .flow.done; exit \$rc'" \
         || { rc=$?; if [ "${rc}" -eq 73 ]; then
                  echo "job ${job} REFUSED: a flow already holds builds/${job}/.flow.lock (see ./worker_status.sh)"; exit 3;
              else

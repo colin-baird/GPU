@@ -158,15 +158,38 @@ the worst — P22 and P26 both bound at slow 1100 mV **100 C**, refuting the
 cold-corner premise the script used to carry. `<rev>.sta.summary` remains the
 authority on which corner binds; these say where.
 
-`harvest.sh` copies all of it — summary reports, `run.log` and the path
-reports — into `results/<job>/` (gitignored), deletes the remote `db/`, and
-runs `common/parse_fit.py` against the expected file (exit nonzero = assertion
-violated). A re-fit writes the same file names, so the harvest first moves any
-existing result set to `results/<job>/prev-<stamp>/` (stamped with that round's
-own fit-summary time) and deletes any older one: exactly one prior round is
-kept, which is what a round-over-round comparison needs. Harvested numbers
-replace the geometry estimates in `/resources/fpga_resource_budget.md`
-(estimate -> fit-confirmed) in the same change that records them.
+`harvest.sh` copies all of it — summary reports, `run.log`, the path
+reports and the flow's completion marker — into `results/<job>/` (gitignored)
+and runs `common/parse_fit.py` against the expected file (exit nonzero =
+assertion violated). A re-fit writes the same file names, so the harvest first
+moves any existing result set to `results/<job>/prev-<stamp>/` (stamped with
+that round's own fit-summary time) and deletes any older one: exactly one
+prior round is kept, which is what a round-over-round comparison needs.
+Harvested numbers replace the geometry estimates in
+`/resources/fpga_resource_budget.md` (estimate -> fit-confirmed) in the same
+change that records them.
+
+**A harvest cannot run early.** The pull is one remote command under the
+job's flow lock, non-blocking (`common/harvest_remote.sh`): while the flow
+holds the lock the harvest is refused (exit 3) and nothing is touched, exactly
+as a double submission is. Once the lock is free, the helper requires the
+completion marker the launcher writes as the flow's last act (`.flow.done`,
+`status=0`) and a complete, consistent report set — a flow that was killed,
+timed out or lost its holder (no marker: exit 74), failed (exit 75), or left
+a report set with a stale STA summary or a hand-run stage (exit 76) is refused
+with the reason. The harvest is **read-only on the worker**: `db/`, the prior
+round's reports and the marker are cleared by the launcher inside its own lock
+at the next submission, never by the harvest, so there is no step a
+too-early harvest could take that damages a running flow. (`fit.summary`
+appearing on the worker means the *fitter* finished, not the flow — the STA
+runs minutes later — and the job dir used to keep the prior round's
+`sta.summary` beside it; both misreadings destroyed rounds before the lock
+and the marker made them impossible.) `HARVEST_ALLOW_UNMARKED=1` waives only
+the marker's presence, for a round launched before the marker existed; the
+lock is never waived. `./worker_status.sh` lists in-flight flows and every
+idle job's marker; `./worker_gc.sh [days]` reclaims `db/` from idle jobs
+older than the window (default 7 days) — the disk cost of the read-only
+harvest.
 
 Escalation: a P1/P2 result of 2-per-block means the 256-MAC array needs
 128 DSP blocks on a 112-block device — a user decision (explicit 3-pack

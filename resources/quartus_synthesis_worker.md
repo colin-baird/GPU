@@ -73,9 +73,12 @@ Never block a session waiting for the VM to appear.
 to the VM have been observed serving time-shifted filesystem views — a poll
 from a second session reported a flow complete while the fit was still
 writing its `db/`, and a harvest issued on that phantom reading destroyed the
-run (`Can't find database file db/*.wrk`). Poll, verify stage completion, and
-harvest **from within a single ssh session**, or verify completion by reading
-the flow's own final log lines rather than by directory listing.
+run (`Can't find database file db/*.wrk`). Directory listings are therefore
+not evidence of completion; neither is `<rev>.fit.summary` (the fitter is done,
+the STA has not started) or a `<rev>.sta.summary` (the job dir kept the prior
+round's). `harvest.sh` no longer relies on either: it takes the job's flow lock
+(kernel-held on the VM, so immune to a stale view) and reads the flow's own
+completion marker in that same locked session — see rule 2's third hardening.
 
 ## Driving a synthesis job
 
@@ -94,7 +97,11 @@ ssh quartus-vm 'cd builds/<job> && timeout -k 30 3600 sh -c "\
 # quartus_map stays single-threaded (rule 1)
 # L0-only checks stop at: quartus_map <rev> --analysis_and_elab
 
-# 3. Pull reports back (never parse over the wire; keep local copies)
+# 3. Pull reports back (never parse over the wire; keep local copies) -- ONLY
+#    once the flow has returned. The probes' harvest.sh does this under the
+#    job's flow lock with the completion marker checked (rule 2); by hand,
+#    do the same, never on the strength of a report's presence:
+ssh quartus-vm 'cd builds/<job> && flock -n .flow.lock cat .flow.done'   # status=0 or do not pull
 rsync -a quartus-vm:builds/<job>/<rev>.{fit.summary,fit.rpt,sta.rpt,map.rpt} <local-dir>/
 # ... plus the per-corner setup-path reports, when the flow ran report_paths.tcl
 rsync -a 'quartus-vm:builds/<job>/<rev>.paths_*.rpt' <local-dir>/
@@ -109,7 +116,9 @@ of the harvest rather than an afterthought: `rtl/synth/probes/harvest.sh` pulls
 all of it, and sets the previous round aside under
 `results/<job>/prev-<stamp>/` before writing — a re-fit reuses every file name,
 and the round being compared against is exactly the one an in-place harvest
-would destroy. Exactly one prior round is kept.
+would destroy. Exactly one prior round is kept. The harvest is read-only on
+the worker and refused while the flow runs (rule 2); build state is cleared by
+the next submission, or by `probes/worker_gc.sh` for idle jobs.
 
 Full fits take minutes to tens of minutes under emulation, so they still run
 **asynchronously** per the tier-2 submit-and-poll discipline — but the asynchrony
@@ -209,6 +218,35 @@ Two hardenings, both from an observed collision (2026-08-01):
   state. `run.log` is truncated only after acquisition, so a refused attempt
   cannot clobber a live flow's log.
 
+A third hardening, from repeated destroyed rounds (the last on 2026-08-26): a
+harvest issued between the fitter finishing and the STA finishing deleted
+`db/` under the running `quartus_sta` — `fit.summary` appears minutes before
+the STA starts, the job dir kept the prior round's `sta.summary`, and the
+harvest deleted the database as a matter of course. Three mechanisms now make
+that impossible rather than merely forbidden:
+
+- **The launcher owns every destructive step, inside its lock, before the
+  flow starts:** `db/`, `incremental_db/`, the prior round's
+  `<rev>.*.rpt` / `<rev>.*.summary` and the completion marker are cleared
+  there. `harvest.sh` deletes nothing on the worker. A stale STA summary can
+  no longer sit beside a fresh fit summary.
+- **The harvest takes the same lock, non-blocking**, for its one remote
+  command (`probes/common/harvest_remote.sh`, refreshed onto the worker at
+  each harvest like `choose_parallel.sh`): a held lock is a refusal (exit 3),
+  kernel-enforced on the VM, so a time-shifted second-session view cannot
+  fool it either.
+- **The flow's last act inside the lock writes `builds/<job>/.flow.done`**
+  (`status=<flow exit> finished=<utc> rev=<rev>`), and the harvest requires
+  it with `status=0` in that same locked session, plus a complete report set
+  whose STA summary is not older than its fit summary and nothing written
+  after the marker. No marker (the flow was killed, timed out, or lost its
+  holder) is exit 74, a failed flow 75, an inconsistent set 76 — each with
+  the reason on stderr and the local results untouched.
+  `HARVEST_ALLOW_UNMARKED=1` waives only the marker's presence (a round
+  launched before the marker existed); the lock is never waived.
+  `probes/worker_status.sh` lists every idle job's marker beside the in-flight
+  flows.
+
 **Parallel jobs are supported across *distinct* job dirs**, and rule 1's
 occupancy policy sizes each flow's threads so the set fits the VM. Memory is
 what limits stacking: the unit probes peak at ~1–2 GB, the full-cluster and
@@ -239,11 +277,14 @@ time. Either form is fine as long as it is wrapped exactly as in Rule 2.
 The root disk was grown and is **no longer the constraint it was**: 125 GB
 total, ~60 GB used, ~60 GB free (51 %) as of 2026-07-30 — check with
 `ssh quartus-vm 'df -h /'` before assuming. Quartus `db/` and `incremental_db/`
-directories are still the only real space hogs (tens of MB to a few GB per job),
-and `harvest.sh` still deletes them after pulling reports; keeping a couple of
-in-flight jobs' build state around for a re-fit is now fine rather than
-reckless. Keep `~/builds/ssh-test/` (the provisioning smoke build) as the
-known-good reference.
+directories are still the only real space hogs (tens of MB to a few GB per job).
+`harvest.sh` does not delete them (it is read-only on the worker — rule 2); a
+job's build state is cleared by its next submission, and
+`probes/worker_gc.sh [days] [--dry-run]` reclaims it from idle jobs whose flow
+finished more than `days` ago (default 7), each deletion under the job's lock
+so an in-flight flow is skipped. Run it when `df -h /` says so. Keep
+`~/builds/ssh-test/` (the provisioning smoke build) as the known-good
+reference.
 
 A lone flow now runs at `--parallel=8` (rule 1), so a single big fit uses the
 VM's 8 vCPUs in the fitter and STA; concurrent jobs in separate
