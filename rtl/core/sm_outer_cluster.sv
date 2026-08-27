@@ -453,6 +453,29 @@ module sm_outer_cluster #(
     assign rdr_warp   = rdr_alu_valid ? alu_rdr_warp   : wk_rdr_warp;
     assign rdr_target = rdr_alu_valid ? alu_rdr_target : wk_rdr_target;
 
+    // THE SHADOW CLEAR FOLLOWS THE REGISTERED REDIRECT. `frontend_cluster`
+    // registers the redirect once at its boundary, so the buffer flush and
+    // `rdz_clear` land one cycle after the resolve. Every other clear of the
+    // branch shadow that can accompany a redirecting resolve — the stack's
+    // `rc_clear` on the completing pop of a walk that ends in a switch, and
+    // the ALU's own drain-pop clear when its counter finishes on the same
+    // cycle — must therefore be deferred to that registered clear too, or the
+    // scheduler would see the shadow fall a cycle before the buffer is
+    // flushed and issue one wrong-path instruction from the stale head. The
+    // redirected warp's one-hot vetoes the ALU-side clears through `rc_hold`
+    // and masks `rc_clear` in the redirect's own cycle; `rdz_clear`, which
+    // stands the next cycle when the veto is gone, is the clear that lands.
+    // A non-redirecting resolve is untouched: its clear lands in its own
+    // cycle exactly as before.
+    logic [NUM_WARPS-1:0] rdr_now_oh;
+    logic [NUM_WARPS-1:0] rc_hold_eff;
+    logic [NUM_WARPS-1:0] rc_clear_eff;
+
+    assign rdr_now_oh   = rdr_valid ? ({{(NUM_WARPS-1){1'b0}}, 1'b1} << rdr_warp)
+                                    : {NUM_WARPS{1'b0}};
+    assign rc_hold_eff  = rc_hold | rdr_now_oh;
+    assign rc_clear_eff = rc_clear & ~rdr_now_oh;
+
     // =========================================================================
     // The front end (§4.1/§4.2)
     // =========================================================================
@@ -530,8 +553,8 @@ module sm_outer_cluster #(
         .mask_q                    (mask_q),
         .hd_pop                    (hd_pop),
         .rdz_clear                 (rdz_clear),
-        .rc_hold                   (rc_hold),
-        .rc_clear                  (rc_clear),
+        .rc_hold                   (rc_hold_eff),
+        .rc_clear                  (rc_clear_eff),
         .panic_issue_inhibit       (panic_issue_inhibit),
         .fl_flush                  (fl_flush),
         .lch_valid                 (lch_valid),

@@ -28,4 +28,4 @@
 // state is until the producer commits.
 `verilator_config
 public_flat_rd -module "prim_ram_sdp" -var "mem_q"
-public_flat_rd -module "fetch_unit" -var "pc_q"
+public_flat_rd -module "fetch_unit" -var "nxt_q"

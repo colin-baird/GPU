@@ -259,7 +259,9 @@ public:
     // array still holds its old value.
     uint32_t read_gpr(uint32_t warp, uint32_t reg, uint32_t lane) const;
 
-    // The fetch stage's per-warp PC file, for diagnosing a hang.
+    // The fetch stage's per-warp next-fetch address (`nxt_q`: the sequential
+    // prefetch PC, corrected by taken arrivals and redirects), for diagnosing
+    // a hang.
     uint32_t read_pc(uint32_t warp) const;
 
     uint64_t cycles() const { return cycle_; }
