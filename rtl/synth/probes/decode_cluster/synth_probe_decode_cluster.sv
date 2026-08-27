@@ -52,19 +52,20 @@
 // placeable, a direct output capture rank with zero logic levels off the DUT
 // pins, and a two-level XOR fold a cycle later. EVERY output of the cluster
 // enters the capture rank — both head faces in full, both valid vectors,
-// `ib_full_q`, `busy_q` and the two fetch-scan exports (`ib_occ_q`,
-// `pend_oh_q`) — so no pin is trimmable and no gate can read zero for the
-// wrong reason. The two fetch-scan exports are pure fan-out of flops the DUT
-// already holds, so capturing them costs the harness 32 flops and the DUT
-// nothing; leaving them dangling would let the fitter trim them and would
-// price a face the machine really reads. The output face is wide and is
-// captured wide: nothing here is narrowed to flatter the number.
+// `ib_full_q`, `busy_q` and the three fetch-scan exports (`ib_occ_q`,
+// `dq_oh_q`, `pend_oh_q`) — so no pin is trimmable and no gate can read zero
+// for the wrong reason. The three fetch-scan exports are pure fan-out of
+// flops the DUT already holds, so capturing them costs the harness 40 flops
+// and the DUT nothing; leaving them dangling would let the fitter trim them
+// and would price a face the machine really reads.
 //
-// The backward-combinational inputs (`hd_pop`, `rdr_valid`/`rdr_warp`) are
-// driven from harness registers. That is the honest stand-in: their real
-// producers present them from registered state — the scheduler's issue
-// decision and the ALU's resolve rank — and the composed node is where they
-// are measured at their real sources.
+// The backward inputs (`hd_pop`, `rdr_oh_q`) are driven from harness
+// registers. That is the honest stand-in: their real producers present them
+// from registered state — the scheduler's issue decision and the front-end
+// boundary's redirect rank — and the composed node is where they are measured
+// at their real sources. `fd_live` is driven as its own parallel launch
+// beside `fd_valid_q`, which is what its producer does: it is the doom mask,
+// one level off the same register.
 //
 // THE §8 MAINTENANCE PORTS ARE PART OF THE PRICE. The buffer keeps three
 // pending bits beside every entry it holds and maintains them from the
@@ -77,7 +78,10 @@
 // `hd_pop` off a shift chain sets several bits at once, which the machine
 // never does but the buffer explicitly permits. That is deliberate: it puts
 // every warp's shift and write-select network in play on the same cycle, which
-// is the widest the write side can ever be.
+// is the widest the write side can ever be. `rdr_oh_q` and `fd_oh_q` come off
+// the same chain and are likewise not constrained to one hot: the DUT reads
+// each of them per warp as an AND against its own slot one-hot, so a
+// multi-bit vector only widens the cones the probe is pricing.
 module synth_probe_decode_cluster (
     input  logic clk,
     input  logic rst_n,
@@ -99,17 +103,18 @@ module synth_probe_decode_cluster (
 
     // ---- narrow stimulus: one control chain, disjoint slices per field -----
     localparam int unsigned F_FDW   = 0;
-    localparam int unsigned F_POP   = F_FDW + WARP_W;
-    localparam int unsigned F_RDRW  = F_POP + NW;
+    localparam int unsigned F_FDOH  = F_FDW + WARP_W;
+    localparam int unsigned F_POP   = F_FDOH + NW;
+    localparam int unsigned F_RDROH = F_POP + NW;
     // The §8 scoreboard ports the buffers maintain their per-entry pending
     // bits from: the arbiter's committed-writeback clear and the issue
     // stage's set face delayed one cycle, both narrow and both registered at
     // their real producers.
-    localparam int unsigned F_CMTW  = F_RDRW + WARP_W;
+    localparam int unsigned F_CMTW  = F_RDROH + NW;
     localparam int unsigned F_CMTD  = F_CMTW + WARP_W;
     localparam int unsigned F_SPW   = F_CMTD + DEST_W;
     localparam int unsigned F_SPR   = F_SPW  + WARP_W;
-    localparam int unsigned CTRL_W  = F_SPR  + DEST_W;            // 30
+    localparam int unsigned CTRL_W  = F_SPR  + DEST_W;            // 43
 
     logic [CTRL_W-1:0] ctrl_q;
 
@@ -117,7 +122,7 @@ module synth_probe_decode_cluster (
     // flop with a distinct D-function, never a chain member, so a valid and
     // the payload it qualifies are independently placeable.
     logic fd_valid_q;
-    logic rdr_valid_q;
+    logic fd_live_q;
     logic cmt_v_q;
     logic set_prev_v_q;
 
@@ -125,13 +130,13 @@ module synth_probe_decode_cluster (
         if (!rst_n) begin
             ctrl_q       <= '0;
             fd_valid_q   <= 1'b0;
-            rdr_valid_q  <= 1'b0;
+            fd_live_q    <= 1'b0;
             cmt_v_q      <= 1'b0;
             set_prev_v_q <= 1'b0;
         end else begin
             ctrl_q       <= {ctrl_q[CTRL_W-2:0], din};
             fd_valid_q   <= ctrl_q[1] ^ din;
-            rdr_valid_q  <= ctrl_q[5] ^ din;
+            fd_live_q    <= ctrl_q[5] ^ din;
             cmt_v_q      <= ctrl_q[7] ^ din;
             set_prev_v_q <= ctrl_q[9] ^ din;
         end
@@ -187,6 +192,7 @@ module synth_probe_decode_cluster (
     logic [NW*IB_W-1:0]    hd1_entry_q;
     logic [NW-1:0]         ib_full_q;
     logic [NW-1:0][IB_DEPTH-1:0] ib_occ_q;
+    logic [NW-1:0]         dq_oh_q;
     logic [NW-1:0]         pend_oh_q;
     logic [NW*PD_W-1:0]    hd0_pend_q;
     logic [NW*PD_W-1:0]    hd1_pend_q;
@@ -202,6 +208,8 @@ module synth_probe_decode_cluster (
         .clk         (clk),
         .rst_n       (rst_n),
         .fd_valid_q  (fd_valid_q),
+        .fd_live     (fd_live_q),
+        .fd_oh_q     (ctrl_r_q[F_FDOH +: NW]),
         .fd_warp_q   (ctrl_r_q[F_FDW +: WARP_W]),
         .fd_pc_q     (data_r_q[D_PC    +: 32]),
         .fd_instr_q  (data_r_q[D_INSTR +: 32]),
@@ -221,10 +229,10 @@ module synth_probe_decode_cluster (
         .hd1_pend_q  (hd1_pend_q),
         .ib_full_q   (ib_full_q),
         .ib_occ_q    (ib_occ_q),
+        .dq_oh_q     (dq_oh_q),
         .pend_oh_q   (pend_oh_q),
         .hd_pop      (ctrl_r_q[F_POP +: NW]),
-        .rdr_valid   (rdr_valid_q),
-        .rdr_warp    (ctrl_r_q[F_RDRW +: WARP_W])
+        .rdr_oh_q    (ctrl_r_q[F_RDROH +: NW])
     );
 
     // ---- output capture rank -----------------------------------------------
@@ -241,6 +249,7 @@ module synth_probe_decode_cluster (
                                   + NW * IB_W        // hd1_entry_q
                                   + NW               // ib_full_q
                                   + NW * IB_DEPTH    // ib_occ_q
+                                  + NW               // dq_oh_q
                                   + NW               // pend_oh_q
                                   + 2 * NW * PD_W;   // the two pend faces
     logic [CAP_W-1:0] out_cap_q;
@@ -251,7 +260,7 @@ module synth_probe_decode_cluster (
             out_cap_q <= {busy_q,
                           hd0_valid_q, hd0_entry_q,
                           hd1_valid_q, hd1_entry_q,
-                          ib_full_q, ib_occ_q, pend_oh_q,
+                          ib_full_q, ib_occ_q, dq_oh_q, pend_oh_q,
                           hd0_pend_q, hd1_pend_q};
         end
     end

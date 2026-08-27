@@ -15,9 +15,11 @@
 //
 // The contract points the arms below exist to pin:
 //
-//   1. ONE REGISTERED EDGE. A word standing on the fetch register during cycle
-//      N is an entry in the buffer at N's edge and is visible on the head face
-//      from N+1 -- never during N, and never later than N+1.
+//   1. TWO REGISTERED EDGES. A word standing on the fetch register during
+//      cycle N is captured by the decode rank at N's edge, is an entry in the
+//      buffer at N+1's edge, and is visible on the head face from N+2 --
+//      never earlier, and never later. The rank is a PIPELINE stage, not a
+//      bubble: consecutive words still enrol one per cycle.
 //
 //   2. THE DECODE MAP. One arm per instruction in the ISA with every field of
 //      the entry asserted, every illegal arm §4.8.3 defines, the §4.4 TMMA
@@ -42,13 +44,24 @@
 //      that unconditional: a stalled cycle is inert with respect to the fetch
 //      register no matter what the redirect frees inside it.
 //
-//   5. REDIRECT, SAME CYCLE. In the cycle `rdr_valid` names a warp, that
-//      warp's buffer is flushed, a pending entry of that warp is dropped, and
-//      a fetch word belonging to it is not decoded -- with no effect on any
-//      other warp, and with no registered slot anywhere on the path.
+//   5. REDIRECT, SAME CYCLE. In the cycle `rdr_oh_q` names a warp, that
+//      warp's buffer is flushed and BOTH of decode's staged entries of that
+//      warp -- the one in the rank and the one in the pending slot -- are
+//      dropped, with no effect on any other warp and with no registered slot
+//      anywhere inside the cluster. A fetch word doomed in the cycle it
+//      stands is masked by its PRODUCER, on `fd_live`, so it never enters the
+//      rank at all; the rank's own drop covers every later cycle.
 //
 //   6. ORDERING. A push and a pop of one warp compose in a single edge, and a
 //      flush of that warp beats both.
+//
+//   7. THE IN-FLIGHT EXPORTS. `dq_oh_q` and `pend_oh_q` name the warps the
+//      two staging slots hold and are ALL-ZERO when a slot is empty -- the
+//      fetch scan counts them against a warp's remaining room and reads them
+//      with no valid companion, so a stale bit is a warp that never becomes
+//      eligible again and a missing one is an instruction the scan does not
+//      know is coming. The driver mirrors both slots from the INPUTS alone
+//      and checks the pair on every cycle of every arm.
 #include "catch.hpp"
 
 #include "Vdecode_cluster.h"
@@ -274,21 +287,27 @@ public:
         tick();
         dut.rst_n = 1;
         dut.eval();
+        rank_valid_ = false;
+        rank_warp_ = 0;
+        pend_valid_ = false;
+        pend_warp_ = 0;
     }
 
     void idle_inputs() {
         dut.fd_valid_q = 0;
+        dut.fd_live = 0;
+        dut.fd_oh_q = 0;
         dut.fd_warp_q = 0;
         dut.fd_pc_q = 0;
         dut.fd_instr_q = 0;
         dut.hd_pop = 0;
-        dut.rdr_valid = 0;
-        dut.rdr_warp = 0;
-        // The §8 scoreboard ports the buffers maintain their per-entry pending
-        // bits from (`instr_buffer`'s header). Their producer is
-        // `issue_cluster`, which is not composed here, so they are held
-        // quiescent; nothing in this file reads the bits they feed.
-        for (int w = 0; w < 8; w++) dut.pending_q[w] = 0;
+        dut.rdr_oh_q = 0;
+        // The §8 scoreboard ports the pending bits are read and maintained
+        // from. The plane PERSISTS across cycles -- it is a register in the
+        // machine, not a per-cycle stimulus -- while the two narrow write
+        // ports are one-cycle pulses and idle here. Every arm but the pending
+        // -bit one leaves the plane at zero.
+        for (int w = 0; w < kNumWarps; w++) dut.pending_q[w] = plane[w];
         dut.cmt_valid_q = 0;
         dut.cmt_warp_q = 0;
         dut.cmt_dest_q = 0;
@@ -297,8 +316,54 @@ public:
         dut.set_prev_reg_q = 0;
     }
 
-    void present(uint32_t instr, uint32_t pc, int warp) {
+    // The committed §8 plane, one word per warp. Writing it takes effect
+    // immediately, which is what a register presenting its Q does.
+    uint32_t plane[kNumWarps] = {};
+
+    void set_plane(int warp, uint32_t word) {
+        plane[warp] = word;
+        dut.pending_q[warp] = word;
+        dut.eval();
+    }
+
+    // The scoreboard's clear port (this cycle's) and its set port delayed one
+    // cycle, exactly as `scoreboard` and `warp_scheduler` present them.
+    void set_clear(int warp, int reg) {
+        dut.cmt_valid_q = 1;
+        dut.cmt_warp_q = warp;
+        dut.cmt_dest_q = reg;
+        dut.eval();
+    }
+
+    void set_set_prev(int warp, int reg) {
+        dut.set_prev_valid_q = 1;
+        dut.set_prev_warp_q = warp;
+        dut.set_prev_reg_q = reg;
+        dut.eval();
+    }
+
+    // The three bits riding beside a head entry, in issue_pkg's IB_PEND_*
+    // order: bit 0 = rs1, bit 1 = rs2, bit 2 = rd.
+    uint32_t head0_pend(int warp) const {
+        return (dut.hd0_pend_q >> (warp * 3)) & 7u;
+    }
+    uint32_t head1_pend(int warp) const {
+        return (dut.hd1_pend_q >> (warp * 3)) & 7u;
+    }
+
+    // The in-flight mirror's own state (contract point 7).
+    bool rank_valid_ = false;
+    uint32_t rank_warp_ = 0;
+    bool pend_valid_ = false;
+    uint32_t pend_warp_ = 0;
+
+    // `live` is the producer's own doom mask: a fetch stage clears it for a
+    // word the redirect has invalidated, which is what keeps such a word out
+    // of the rank (contract point 5).
+    void present(uint32_t instr, uint32_t pc, int warp, bool live = true) {
         dut.fd_valid_q = 1;
+        dut.fd_live = live ? 1 : 0;
+        dut.fd_oh_q = static_cast<uint8_t>(1u << warp);
         dut.fd_warp_q = warp;
         dut.fd_pc_q = pc;
         dut.fd_instr_q = instr;
@@ -311,18 +376,60 @@ public:
     }
 
     void set_redirect(int warp) {
-        dut.rdr_valid = 1;
-        dut.rdr_warp = warp;
+        dut.rdr_oh_q = static_cast<uint8_t>(1u << warp);
         dut.eval();
     }
 
-    // Closes the cycle whose inputs are already standing: takes the edge, then
-    // idles the inputs and settles so the next cycle starts clean.
+    // Closes the cycle whose inputs are already standing: checks the in-flight
+    // exports against the mirror, takes the edge, then idles the inputs and
+    // settles so the next cycle starts clean.
     void step() {
         dut.eval();
+        check_inflight();
+        advance_inflight();
         tick();
         idle_inputs();
         dut.eval();
+    }
+
+    // ---- the in-flight mirror (contract point 7) --------------------------
+    // §4.2's flow, restated from the inputs this face already carries: the
+    // rank takes a live word on any cycle `busy_q` is clear and freezes on
+    // any cycle it stands; a rank entry whose warp the redirect names is
+    // dropped; a rank entry the buffer refuses moves to the pending slot,
+    // which holds it while the refusal persists. Nothing here reads the DUT's
+    // state -- only its inputs and its own `busy_q` / `ib_full_q` faces.
+    void check_inflight() const {
+        const uint32_t want_dq = rank_valid_ ? (1u << rank_warp_) : 0u;
+        const uint32_t want_pd = pend_valid_ ? (1u << pend_warp_) : 0u;
+        INFO("dq_oh_q / pend_oh_q");
+        CHECK(uint32_t(dut.dq_oh_q) == want_dq);
+        CHECK(uint32_t(dut.pend_oh_q) == want_pd);
+        // `busy_q` IS the pending slot's valid bit, so the export and the
+        // stall bit cannot disagree about whether the slot is occupied.
+        CHECK((dut.pend_oh_q != 0) == (dut.busy_q != 0));
+    }
+
+    void advance_inflight() {
+        const bool busy = dut.busy_q != 0;
+        const bool take = dut.fd_valid_q != 0 && dut.fd_live != 0 && !busy;
+        const bool rank_live =
+            rank_valid_ && ((dut.rdr_oh_q >> rank_warp_) & 1u) == 0u;
+        const bool pend_live =
+            pend_valid_ && ((dut.rdr_oh_q >> pend_warp_) & 1u) == 0u;
+        const bool rank_full =
+            rank_live && ((dut.ib_full_q >> rank_warp_) & 1u) != 0u;
+        const bool pend_full =
+            pend_live && ((dut.ib_full_q >> pend_warp_) & 1u) != 0u;
+        const bool pend_load = rank_live && !busy && rank_full;
+
+        const bool next_pend = (pend_live && pend_full) || pend_load;
+        const uint32_t next_pend_warp = pend_load ? rank_warp_ : pend_warp_;
+        pend_valid_ = next_pend;
+        pend_warp_ = next_pend_warp;
+
+        rank_warp_ = take ? uint32_t(dut.fd_warp_q) : rank_warp_;
+        rank_valid_ = busy ? rank_live : take;
     }
 
     // One idle cycle with nothing on the fetch register.
@@ -366,12 +473,15 @@ public:
     }
 
     // Presents one instruction on the fetch register for one cycle and lets
-    // the edge enrol it. The head face is checked BEFORE that edge, which is
+    // the two edges enrol it. The head face is checked before BOTH, which is
     // contract point 1: a combinational path from the fetch register to the
-    // face would fail here.
+    // face would fail on the first, and a rank that leaked its input forward
+    // would fail on the second.
     void feed(uint32_t instr, uint32_t pc, int warp) {
         const bool was_valid = head0_valid(warp);
         present(instr, pc, warp);
+        CHECK(head0_valid(warp) == was_valid);
+        step();
         CHECK(head0_valid(warp) == was_valid);
         step();
     }
@@ -1643,7 +1753,8 @@ TEST_CASE("decode: EBREAK and INVALID enrol like any other instruction",
     for (int i = 0; i < kDepth; i++) m.feed(addi, 0x10 + 4 * i, kWarp);
     REQUIRE(m.full(kWarp));
     m.present(bad, 0x100, kWarp);
-    m.step();
+    m.step();   // the word enters the rank
+    m.step();   // the rank's entry is refused into the pending slot
     REQUIRE(m.busy());
     m.set_pop(kWarp);
     m.step();
@@ -1661,10 +1772,168 @@ TEST_CASE("decode: EBREAK and INVALID enrol like any other instruction",
 }
 
 // ============================================================================
+// The §8 pending bits the decode stage forms for the pushed entry (§8, §4.3)
+// ============================================================================
+//
+// The read of the §8 pending plane happens a cycle before the push, in
+// `instr_buffer`'s pre-read rank, off the word's RAW register fields; decode
+// then applies the §4.5 FORM rules to what came back and maintains the answer
+// across its rank and its pending slot until the entry is pushed. What must
+// stand beside a head entry during cycle N is `(pending(N-1) & ~clr(N-1))` at
+// the entry's own three fields (`instr_buffer`'s header). These arms drive the
+// plane and both write ports directly and read the bits off the head face, so
+// they pin the halves of that path no other gate in this cluster can see: the
+// form pick, the carry through a stall, and the two write ports applied at the
+// push cycle rather than at the read.
+//
+// The plane word below is chosen so that every check is DISCRIMINATING rather
+// than merely consistent: it sets a bit for a register each form must NOT
+// read (31, which is what LUI's immediate leaves in the source-field bit
+// positions) and leaves clear a register a form must read.
+TEST_CASE("decode: the pending bits follow the decoded fields, not the encoded "
+          "ones", "[decode]") {
+    Model m;
+
+    // regs 5, 7, 8, 17 and 31 pending; 3, 9, 11 and 20 clear.
+    const uint32_t kPlane = (1u << 5) | (1u << 7) | (1u << 8) | (1u << 17) |
+                            (1u << 31);
+
+    SECTION("every form reads the fields the decode map produced") {
+        struct Case {
+            const char* what;
+            uint32_t instr;
+            uint32_t want;   // {rs1, rs2, rd} as bits 0,1,2
+        };
+        // ADD rd=5, rs1=8, rs2=9  -> pending(8)=1, pending(9)=0, pending(5)=1
+        // ADD rd=20, rs1=17, rs2=3 -> 1, 0, 0  (both fields in the HIGH half of
+        //   the register file, which is the half the pre-read defers)
+        // LUI rd=6 with an all-ones immediate -> the source-field bit positions
+        //   hold 31, which the map forces to x0; reading them would give 1, 1
+        // TMMA rd=7, rs1=3, rs2-field=11 -> the §4.4 field mux puts the
+        //   rd-FIELD register in rs2, so rs2 must read pending(7)=1, not
+        //   pending(11)=0
+        const std::vector<Case> cases = {
+            {"ADD (low half)", r_type(0x00, 9, 8, 0, 5, kOpcOp), 0b101},
+            {"ADD (high half)", r_type(0x00, 3, 17, 0, 20, kOpcOp), 0b001},
+            {"LUI (sources forced to x0)", u_type(0xFFFFFu, 6, kOpcLui), 0b000},
+            {"TMMA (rd field is source 2)",
+             r_type(0x00, 11, 3, 0, 7, kOpcTensor), 0b110},
+        };
+        for (const Case& c : cases) {
+            INFO(c.what);
+            for (int w : {0, 3, 7}) {
+                INFO("warp " << w);
+                m.reset();
+                // A DIFFERENT word per warp, so a read that ignored the warp
+                // select would answer with a neighbour's plane.
+                for (int k = 0; k < kNumWarps; k++) {
+                    m.set_plane(k, k == w ? kPlane : ~kPlane);
+                }
+                m.feed(c.instr, kPc, w);
+                REQUIRE(m.head0_valid(w));
+                CHECK(m.head0_pend(w) == c.want);
+            }
+        }
+    }
+
+    SECTION("a set and a clear at the PUSH cycle land on the pushed entry") {
+        // The pre-read happens a cycle early, so the two write ports of the
+        // push cycle itself have to be applied by decode. The plane is stepped
+        // with them so the stimulus obeys §8's own transition.
+        const int kWarp = 2;
+        const uint32_t add = r_type(0x00, 9, 8, 0, 5, kOpcOp);
+
+        // Baseline: nothing on either port.
+        m.reset();
+        m.set_plane(kWarp, kPlane);
+        m.feed(add, kPc, kWarp);
+        REQUIRE(m.head0_valid(kWarp));
+        CHECK(m.head0_pend(kWarp) == 0b101);
+
+        // A SET of rs2 (reg 9) delivered on the set-delayed port during the
+        // push cycle: pending(N) = (pending(N-1) & ~clr) | set, so the pushed
+        // entry must carry it even though the pre-read saw the bit clear.
+        m.reset();
+        m.set_plane(kWarp, kPlane);
+        m.present(add, kPc, kWarp);
+        m.step();                            // the word enters the rank
+        m.set_plane(kWarp, kPlane | (1u << 9));
+        m.set_set_prev(kWarp, 9);
+        m.step();                            // the push cycle
+        REQUIRE(m.head0_valid(kWarp));
+        CHECK(m.head0_pend(kWarp) == 0b111);
+
+        // A CLEAR of rd (reg 5) on the same cycle: the pushed entry must carry
+        // the cleared value, which the pre-read a cycle earlier did not see.
+        m.reset();
+        m.set_plane(kWarp, kPlane);
+        m.present(add, kPc, kWarp);
+        m.step();
+        m.set_clear(kWarp, 5);
+        m.step();
+        m.set_plane(kWarp, kPlane & ~(1u << 5));
+        REQUIRE(m.head0_valid(kWarp));
+        CHECK(m.head0_pend(kWarp) == 0b001);
+
+        // Neither port touches an entry of ANOTHER warp.
+        m.reset();
+        m.set_plane(kWarp, kPlane);
+        m.present(add, kPc, kWarp);
+        m.step();
+        m.set_clear((kWarp + 1) % kNumWarps, 5);
+        m.step();
+        REQUIRE(m.head0_valid(kWarp));
+        CHECK(m.head0_pend(kWarp) == 0b101);
+    }
+
+    SECTION("the bits survive the rank's freeze and the pending slot") {
+        // The long way round: the entry is refused into the pending slot and
+        // sits there for several cycles, during which the plane keeps moving.
+        // Its bits must arrive at the buffer describing the PUSH cycle, not
+        // the cycle the word was read.
+        const int kWarp = 4;
+        const uint32_t add = r_type(0x00, 9, 8, 0, 5, kOpcOp);
+        const uint32_t filler = i_type(1u, 1, 0, 1, kOpcOpImm);
+
+        m.reset();
+        m.set_plane(kWarp, kPlane);
+        for (int i = 0; i < kDepth; i++) m.feed(filler, 0x10 + 4 * i, kWarp);
+        REQUIRE(m.full(kWarp));
+
+        m.present(add, kPc, kWarp);
+        m.step();                            // the word enters the rank
+        m.step();                            // refused: the rank hands it over
+        REQUIRE(m.busy());
+
+        // Three held cycles, with a set of rs2 landing on the second of them.
+        m.idle();
+        m.set_plane(kWarp, kPlane | (1u << 9));
+        m.set_set_prev(kWarp, 9);
+        m.step();
+        m.idle();
+
+        // Release the warp and let the pending entry push.
+        m.set_pop(kWarp);
+        m.step();
+        m.idle(2);
+        REQUIRE(!m.busy());
+        REQUIRE(m.occupancy(kWarp) == kDepth);
+        // Pop the two fillers ahead of it and read the entry's own bits.
+        m.set_pop(kWarp);
+        m.step();
+        m.set_pop(kWarp);
+        m.step();
+        REQUIRE(m.head0_valid(kWarp));
+        CHECK(m.head0(kWarp).pc == kPc);
+        CHECK(m.head0_pend(kWarp) == 0b111);
+    }
+}
+
+// ============================================================================
 // Timing: one registered edge, backpressure, redirect, ordering (§4.2)
 // ============================================================================
 
-TEST_CASE("decode: the fetch register reaches the buffer in exactly one edge",
+TEST_CASE("decode: the fetch register reaches the buffer in exactly two edges",
           "[decode]") {
     Model m;
 
@@ -1672,9 +1941,9 @@ TEST_CASE("decode: the fetch register reaches the buffer in exactly one edge",
     const uint32_t addi = i_type(7u, 1, 0, 5, kOpcOpImm);
 
     // Cycle N: the word stands on the fetch register. Nothing may appear on
-    // the head face during N -- the buffer's flops ARE this stage's output
-    // register, so a combinational path from the fetch register to the face
-    // would give the scheduler an entry a cycle early.
+    // the head face during N -- the decode rank's flops stand between the two,
+    // so a combinational path from the fetch register to the face would give
+    // the scheduler an entry two cycles early.
     m.present(addi, 0x100, kWarp);
     CHECK(!m.head0_valid(kWarp));
     CHECK(m.occupancy(kWarp) == 0);
@@ -1686,7 +1955,16 @@ TEST_CASE("decode: the fetch register reaches the buffer in exactly one edge",
     m.dut.eval();
     CHECK(!m.head0_valid(kWarp));
 
-    // The edge enrols it, and it is visible from N+1 -- not N+2.
+    // Cycle N+1: the word is IN the rank, being decoded. Still nothing on the
+    // face -- a rank that passed its input through combinationally would put
+    // the entry in the buffer a cycle early and fail here.
+    m.step();
+    CHECK(!m.head0_valid(kWarp));
+    CHECK(m.occupancy(kWarp) == 0);
+    m.dut.eval();
+    CHECK(!m.head0_valid(kWarp));
+
+    // The second edge enrols it, and it is visible from N+2 -- not N+3.
     m.step();
     REQUIRE(m.head0_valid(kWarp));
     CHECK(m.head0(kWarp).pc == 0x100u);
@@ -1698,13 +1976,22 @@ TEST_CASE("decode: the fetch register reaches the buffer in exactly one edge",
     CHECK(m.occupancy(kWarp) == 1);
     CHECK(m.head0(kWarp).pc == 0x100u);
 
-    // An invalid fetch register enrols nothing at all.
+    // An invalid fetch register enrols nothing at all, however long it stands.
     m.idle_inputs();
     m.dut.fd_valid_q = 0;
     m.dut.fd_pc_q = 0x200;
     m.dut.fd_instr_q = addi;
     m.dut.fd_warp_q = kWarp;
     m.step();
+    m.idle(2);
+    CHECK(m.occupancy(kWarp) == 1);
+    CHECK(m.head0(kWarp).pc == 0x100u);
+
+    // Neither does a word whose producer has masked it live: `fd_valid_q`
+    // alone is not a take.
+    m.present(addi, 0x200, kWarp, /*live=*/false);
+    m.step();
+    m.idle(2);
     CHECK(m.occupancy(kWarp) == 1);
     CHECK(m.head0(kWarp).pc == 0x100u);
 }
@@ -1720,22 +2007,26 @@ TEST_CASE("decode: back-to-back words enrol one per cycle in program order",
     const uint32_t b = i_type(2u, 2, 0, 6, kOpcOpImm);
     const uint32_t c = i_type(3u, 3, 0, 7, kOpcOpImm);
 
+    // The words go in on consecutive cycles and come out on consecutive
+    // edges, one rank behind: the rank costs LATENCY, never throughput.
     m.present(a, 0x100, kWarp);
     m.step();
-    CHECK(m.occupancy(kWarp) == 1);
+    CHECK(m.occupancy(kWarp) == 0);
     m.present(b, 0x104, kWarp);
+    m.step();
+    CHECK(m.occupancy(kWarp) == 1);
+    m.present(c, 0x108, kWarp);
     m.step();
     CHECK(m.occupancy(kWarp) == 2);
     CHECK(m.head0(kWarp).pc == 0x100u);
     CHECK(m.head1(kWarp).pc == 0x104u);
-    m.present(c, 0x108, kWarp);
+
+    // Interleaving another warp changes nothing about this one.
+    m.present(a, 0x200, 1);
     m.step();
     CHECK(m.occupancy(kWarp) == 3);
     CHECK(m.full(kWarp));
     CHECK(!m.busy());
-
-    // Interleaving another warp changes nothing about this one.
-    m.present(a, 0x200, 1);
     m.step();
     CHECK(m.head0_valid(1));
     CHECK(m.head0(1).pc == 0x200u);
@@ -1758,25 +2049,32 @@ TEST_CASE("decode: busy_q is registered, not a function of this cycle's state",
     m.idle(2);
     CHECK(!m.busy());
 
-    // The refusal cycle. busy_q must not move mid-cycle in response to the
-    // fetch register, the buffer's fullness or the backward controls -- fetch
-    // reads a flop, and a combinational stall bit would both change the cycle
-    // fetch is stalled and put the buffer's fullness into fetch's timing path.
+    // The word's own cycle: it is not even in the rank yet, so nothing has
+    // been refused and busy_q cannot have moved.
     m.present(a, 0x1C, kWarp);
+    CHECK(!m.busy());
+    m.step();
+
+    // THE REFUSAL CYCLE. The rank holds the decoded entry and the buffer is
+    // full. busy_q must not move mid-cycle in response to the fetch register,
+    // the buffer's fullness or the backward controls -- fetch reads a flop,
+    // and a combinational stall bit would both change the cycle fetch is
+    // stalled and put the buffer's fullness into fetch's timing path. Every
+    // jiggle below is restored before the edge, so the edge sees the plain
+    // refusal.
     CHECK(!m.busy());
     m.dut.hd_pop = 1u << kWarp;
     m.dut.eval();
     CHECK(!m.busy());
     m.dut.hd_pop = 0;
-    m.dut.rdr_valid = 1;
-    m.dut.rdr_warp = kWarp;
+    m.dut.rdr_oh_q = static_cast<uint8_t>(1u << kWarp);
     m.dut.eval();
     CHECK(!m.busy());
-    m.dut.rdr_valid = 0;
-    m.dut.fd_valid_q = 0;
-    m.dut.eval();
-    CHECK(!m.busy());
+    m.dut.rdr_oh_q = 0;
     m.dut.fd_valid_q = 1;
+    m.dut.eval();
+    CHECK(!m.busy());
+    m.dut.fd_valid_q = 0;
     m.dut.eval();
     CHECK(!m.busy());
 
@@ -1813,8 +2111,10 @@ TEST_CASE("decode: a full buffer holds the entry pending and stalls fetch",
     REQUIRE(m.full(kWarp));
     REQUIRE(!m.busy());
 
-    // The refused word goes to the pending slot; busy_q rises at the edge.
+    // The refused word goes to the pending slot; busy_q rises at the edge of
+    // the REFUSAL cycle, which is the rank cycle after the word's own.
     m.present(d, 0x1C, kWarp);
+    m.step();
     m.step();
     CHECK(m.busy());
 
@@ -1872,6 +2172,7 @@ TEST_CASE("decode: the pending slot targets its own warp, not the fetch warp",
     REQUIRE(m.full(kFull));
 
     m.present(a, 0x99, kFull);
+    m.step();
     m.step();
     REQUIRE(m.busy());
 
@@ -1933,31 +2234,48 @@ TEST_CASE("decode: the redirect lands in the cycle it is asserted",
     for (int i = 0; i < kDepth; i++) m.feed(a, 0x40 + 4 * i, kWarp);
     m.present(a, 0x100, kWarp);
     m.step();
+    m.step();
     REQUIRE(m.busy());
     m.set_redirect(kWarp);
     m.step();
     CHECK(!m.busy());
     CHECK(m.occupancy(kWarp) == 0);
 
-    // A fetch word belonging to the redirected warp is not decoded, and that
-    // masking is same-cycle too: the word stands on the register during the
-    // redirect cycle and must leave no entry behind.
+    // A word belonging to the redirected warp leaves no entry behind, and the
+    // mask has two halves. (a) A word doomed in the cycle it STANDS is masked
+    // by its producer on `fd_live` and never enters the rank at all.
     m.feed(a, 0x60, kWarp);
     REQUIRE(m.occupancy(kWarp) == 1);
-    m.present(a, 0x64, kWarp);
+    m.present(a, 0x64, kWarp, /*live=*/false);
     m.set_redirect(kWarp);
     m.step();
     CHECK(m.occupancy(kWarp) == 0);
+    m.idle(3);
+    CHECK(m.occupancy(kWarp) == 0);
 
-    // The masking has to happen at the DECODE side, not only at the buffer's
-    // flush: when the redirected warp's buffer is full, an unmasked word would
-    // be captured by the pending slot, survive the flush that empties the
-    // buffer, and be pushed into the refilled warp a few cycles later -- a
-    // wrong-path instruction enrolled after its own redirect.
+    // (b) A word already IN the rank when the redirect fires is dropped there,
+    // in the cycle the one-hot stands -- the rank's own doom test, which is
+    // what the producer's mask cannot cover.
+    m.feed(a, 0x68, kWarp);
+    REQUIRE(m.occupancy(kWarp) == 1);
+    m.present(a, 0x6C, kWarp);
+    m.step();
+    m.set_redirect(kWarp);
+    m.step();
+    CHECK(m.occupancy(kWarp) == 0);
+    m.idle(3);
+    CHECK(m.occupancy(kWarp) == 0);
+
+    // The drop has to happen at the RANK, not only at the buffer's flush: when
+    // the redirected warp's buffer is full, an undropped entry would be
+    // captured by the pending slot, survive the flush that empties the buffer,
+    // and be pushed into the refilled warp a few cycles later -- a wrong-path
+    // instruction enrolled after its own redirect.
     m.reset();
     for (int i = 0; i < kDepth; i++) m.feed(a, 0x70 + 4 * i, kWarp);
     REQUIRE(m.full(kWarp));
     m.present(a, 0x80, kWarp);
+    m.step();
     m.set_redirect(kWarp);
     m.step();
     CHECK(!m.busy());
@@ -1979,6 +2297,7 @@ TEST_CASE("decode: a redirect touches only the warp it names", "[decode]") {
     m.feed(a, 0x64, kB);
     for (int i = 0; i < kDepth; i++) m.feed(a, 0x40 + 4 * i, kA);
     m.present(a, 0x100, kA);
+    m.step();
     m.step();
     REQUIRE(m.busy());
     REQUIRE(m.occupancy(kB) == 2);
@@ -2012,8 +2331,10 @@ TEST_CASE("decode: a redirect touches only the warp it names", "[decode]") {
     CHECK(!m.busy());                 // and the slot freed at that same edge
 
     // The held word, presented again by the still-conforming fetch stage, is
-    // enrolled on this edge -- the stall is gone and nothing else has changed.
+    // taken on this edge -- the stall is gone and nothing else has changed --
+    // and enrolled on the next.
     m.present(a, 0x70, kB);
+    m.step();
     m.step();
     CHECK(m.occupancy(kB) == 1);
     CHECK(m.head0(kB).pc == 0x70u);
@@ -2043,7 +2364,9 @@ TEST_CASE("decode: a push and a pop compose in one edge, and a flush beats "
 
     // Pop and push in the same cycle: the shift frees a slot and the push
     // lands in it, so the occupancy is unchanged and the order is preserved.
+    // The push is the RANK's, so the pop is presented on the rank's cycle.
     m.present(a, 0x18, kWarp);
+    m.step();
     m.set_pop(kWarp);
     m.step();
     CHECK(m.occupancy(kWarp) == 2);
@@ -2056,20 +2379,27 @@ TEST_CASE("decode: a push and a pop compose in one edge, and a flush beats "
     m.step();
     REQUIRE(m.occupancy(kWarp) == 1);
     m.present(a, 0x1C, kWarp);
+    m.step();
     m.set_pop(kWarp);
     m.step();
     CHECK(m.occupancy(kWarp) == 1);
     CHECK(m.head0(kWarp).pc == 0x1Cu);
 
-    // A flush in the same cycle as a push and a pop discards all three: the
-    // redirect means every instruction the warp holds is wrong-path, and the
-    // entry decode was about to push came from the same wrong path.
+    // A flush in the same cycle as a push and a pop discards all three, and
+    // the staged entry the push came from with them: the redirect means every
+    // instruction the warp holds is wrong-path, and the entry decode was about
+    // to push came from the same wrong path.
     m.feed(a, 0x20, kWarp);
     REQUIRE(m.occupancy(kWarp) == 2);
     m.present(a, 0x24, kWarp);
+    m.step();
     m.set_pop(kWarp);
     m.set_redirect(kWarp);
     m.step();
+    CHECK(m.occupancy(kWarp) == 0);
+    CHECK(!m.busy());
+    // ... and it is gone, not merely late.
+    m.idle(3);
     CHECK(m.occupancy(kWarp) == 0);
     CHECK(!m.busy());
 }
@@ -2115,11 +2445,16 @@ TEST_CASE("decode: the head face advances by exactly one per pop", "[decode]") {
         }
     }
 
-    // Drain whatever is left, then compare the popped sequence against the
-    // pushed one: same order, no loss, no duplication.
-    for (int i = 0; i < 8 && m.head0_valid(kWarp); i++) {
-        m.set_pop(kWarp);
-        got.push_back(m.head0(kWarp).pc);
+    // Drain whatever is left -- the rank and the pending slot included, which
+    // is why the loop runs until BOTH the face and the stall bit are clear --
+    // then compare the popped sequence against the pushed one: same order, no
+    // loss, no duplication.
+    m.idle(2);
+    for (int i = 0; i < 16 && (m.head0_valid(kWarp) || m.busy()); i++) {
+        if (m.head0_valid(kWarp)) {
+            m.set_pop(kWarp);
+            got.push_back(m.head0(kWarp).pc);
+        }
         m.step();
     }
     CHECK(got == want);
@@ -2149,6 +2484,7 @@ std::map<int, std::vector<uint32_t>> run_stream(
     std::map<int, std::vector<uint32_t>> popped;
     size_t next = 0;
     bool have = false;
+    int scan_ptr = 0;
     FetchWord cur{0, 0, 0};
 
     const int cycles = static_cast<int>(stream.size()) * 8 + 64;
@@ -2158,27 +2494,34 @@ std::map<int, std::vector<uint32_t>> run_stream(
             have = true;
         }
         m.idle_inputs();
-        if (have) m.present(cur.instr, cur.pc, cur.warp);
-
         const bool redirect = redirect_warp >= 0 && m.busy() && have &&
                               cur.warp != redirect_warp;
+        // A word of the redirected warp is doomed at the register: §4.2's
+        // "the in-flight fetch register is invalidated", which the producer
+        // expresses by clearing `fd_live`.
+        const bool doomed = redirect && cur.warp == redirect_warp;
+        if (have) m.present(cur.instr, cur.pc, cur.warp, /*live=*/!doomed);
         if (redirect) {
             m.set_redirect(redirect_warp);
             if (redirect_count != nullptr) (*redirect_count)++;
         }
 
-        // The consumer rotates its scan start, so no warp is starved into
-        // permanent fullness by a lower-numbered neighbour and the pending
-        // slot is claimed by whichever warp the stream is feeding hardest.
+        // The consumer scans from a pointer it advances PAST the warp it just
+        // popped -- §4.3's own loose round-robin. A scan start keyed on the
+        // cycle instead would find the lower-numbered of two adjacent
+        // populated warps on seven starts in eight, starve its neighbour into
+        // permanent fullness, and hand the pending slot to that neighbour
+        // rather than to the warp the stream feeds hardest.
         int pop_warp = -1;
         if (cycle % pop_period == 0) {
             for (int i = 0; i < kNumWarps; i++) {
-                const int w = (cycle + i) % kNumWarps;
+                const int w = (scan_ptr + i) % kNumWarps;
                 if (m.head0_valid(w) && !(redirect && w == redirect_warp)) {
                     pop_warp = w;
                     break;
                 }
             }
+            if (pop_warp >= 0) scan_ptr = (pop_warp + 1) % kNumWarps;
         }
         if (pop_warp >= 0) {
             m.set_pop(pop_warp);
@@ -2188,10 +2531,10 @@ std::map<int, std::vector<uint32_t>> run_stream(
         const bool was_busy = m.busy();
         m.step();
 
-        if (have && redirect && cur.warp == redirect_warp) {
+        if (have && doomed) {
             have = false;   // the redirect invalidated the fetch register
         } else if (have && !was_busy) {
-            have = false;   // decode consumed the word this cycle
+            have = false;   // decode took the word into its rank this cycle
         }
     }
     return popped;
@@ -2250,6 +2593,7 @@ void arm_stalled(Model& m, int pend, int other, int other_fill) {
     for (int i = 0; i < kDepth; i++) m.feed(a, 0x40 + 4 * i, pend);
     m.present(a, 0x100, pend);
     m.step();
+    m.step();
     REQUIRE(m.busy());
 }
 
@@ -2264,6 +2608,10 @@ Faces step_stalled(Model& m, int pend, int fetch_warp, int fill, int rdr,
     if (rdr >= 0) m.set_redirect(rdr);
     REQUIRE(m.busy());
     m.step();
+    // Settle before sampling: a word wrongly taken into the RANK is invisible
+    // on every exported face for one more cycle, so the counterfactual has to
+    // be read after the rank has had the chance to push it.
+    m.idle(2);
     return sample(m);
 }
 
@@ -2334,6 +2682,7 @@ TEST_CASE("decode: a redirect does not duplicate another warp's fetch word",
     // Refuse one word of the blocked warp so the pending slot is occupied.
     m.present(addi, 0x100, kBlocked);
     m.step();
+    m.step();
     REQUIRE(m.busy());
 
     // The redirect cycle: a word of the OTHER warp stands on the fetch
@@ -2344,8 +2693,9 @@ TEST_CASE("decode: a redirect does not duplicate another warp's fetch word",
     m.step();
 
     // A conforming fetch stage held its word across that stalled cycle, so it
-    // stands again now.
+    // stands again now, and reaches the buffer a rank cycle later.
     m.present(addi, 0x200, kOther);
+    m.step();
     m.step();
 
     INFO("hd0 pc = " << std::hex << m.head0(kOther).pc);
@@ -2500,6 +2850,7 @@ TEST_CASE("decode: reset clears every buffer and the pending slot",
     for (int i = 0; i < kDepth; i++) m.feed(addi, 0x10 + 4 * i, 6);
     m.feed(addi, 0x30, 0);
     m.present(addi, 0x40, 6);
+    m.step();
     m.step();
     REQUIRE(m.busy());
     REQUIRE(m.full(6));
