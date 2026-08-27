@@ -216,7 +216,7 @@ s0, while its branch/JOIN/walk/slot holds the shadow), so the 32-bit
 had a 32-bit compare plus an 8:1 select. Targets the −0.4 `s1_pc_q` →
 `s2_rpop_q` stragglers, which E does not touch.
 
-**What a negative means (pre-registered; see the round table for what the census actually said).** If r3e closes and r3ef does not, F's s0 select
+**What a negative means (pre-registered; see the round table for what the census actually said — both siblings refuted their pre-registered reading, one as placement spread, one as a real fan-out cost).** If r3e closes and r3ef does not, F's s0 select
 (`w_p_eq[s0_warp_q]`, 4 levels after the compare) is the new worst and F is
 dropped — E alone is the adoption. If neither closes and the census stays
 on `s2_nextpc_q`, the per-warp 32-bit select on `s1_warp_q` itself is the
@@ -233,4 +233,4 @@ per the round-2 pre-registration.
 | r2 (A+B+C+D) | `rtl-reconv-stack-r2` | **−0.501 / −0.439** | 3,751 / 4,933 (DUT 3,435 / —) | 56/0/0 exact; fast corner +2.81; **the whole round-1 family is gone — the MLAB refill cone is absent from the top 100**; 100/100 negative pairs land in `s2_nextpc_q` (98/100 m40c), launched from `top_q.other_mask` → the 32-bit zero-test → the `toplive` select on `s1_warp_q` (fan-out 108, 1.14 + 1.25 ns of route) → the 32-bit target mux: 6.5 ns data, 57 % wire; the two stragglers are `s1_pc_q` → the rpc compare → `s2_rpop_q` at −0.4 |
 | r3e (E) | `rtl-reconv-stack-r3e` | **+0.020 / +0.054** | 3,695 / 4,845 | **CLOSED, zero negative pairs at either corner**, hold +0.216, fast +2.74; 56/0/0 exact. `s2_nextpc_q` family gone; top-20 = the walk step and the resolve decode (`s2_join_q → jn_valid → w_switch0 → mem_wdata → MLAB write`, 6.1 ns, three ~1.2 ns route hops) at ≥ 0. **ADOPTED** |
 | r3ef (E+F) | `rtl-reconv-stack-r3ef` | −0.359 / −0.176 | 3,700 / 4,827 | 98 / 9 negative pairs — **not F's cone**: the same resolve-decode family as r3e's +0.02 (`s2_valid_q → jn_valid → w_switch0 → mem_wdata → top_q` sclr), i.e. ~0.4 ns placement spread on a family at the edge; F's own targets absent from both fits. F DROPPED (buys nothing, costs an argument) |
-| r4 (E + per-warp one-hot verdict) | `rtl-reconv-stack-r4` | (pending) | | margin experiment: `s2_*_oh_q[w]`, the step = one AND per slice; adopt over r3e only if ≥ r3e with the resolve-decode family out of the top-20 |
+| r4 (E + per-warp one-hot verdict) | `rtl-reconv-stack-r4` | −0.422 / −0.314 | 3,782 / 4,883 | **measured negative on its own target**: 35 / 23 negative pairs all on the one-hot verdict flops (`s2_sw0_oh_q` 17…), launched from `s1_warp_q` (fan-out 65) through the s1 selects (`Mux6`, 4 cells, ~4 ns of route) — the one-hot trades one warp compare at s2 for 8× the s1 cone's consumers, which the fitter cannot keep local. NOT adopted; r3e stands. Remaining margin lever on file: per-warp replicas of `jn_fire`/`w_switch0` (replica round) |
