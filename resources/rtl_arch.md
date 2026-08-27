@@ -3887,7 +3887,7 @@ is recovered exactly.
 COMMITTED state plus the record-A bypass, and lands the eligible-under-winner plane (the verdict
 pair merged with everything the concurrent decision could do to it), the per-entry class bits and
 the per-warp verdict planes; ALL the wide arithmetic is here (the scoreboard's indexed reads, the
-four occupancy adders and their cap compares, the counter threshold compares, the bitmap refuse
+four occupancy sums and their cap compares, the counter threshold compares, the bitmap refuse
 tests). During N+1 the SELECT rank reads each warp's eligibility as ONE AND-OR of the registered
 decision against that warp's plane row, applies the four LIVE terms,
 resolves the scan as two `prio_lowest_oh` encodes in warp order (over
@@ -4171,13 +4171,34 @@ rank writes the next-state array, which stands one shift and two ranks past the 
 pointer, no modular slot arithmetic, no wide indexed read. The divide's own refuse test reads the
 top bit and is STRUCTURALLY VACUOUS — nothing reserves further out than the divide itself — and is
 written out anyway because it is the §4.7 rule and costs one constant. The four occupancy gates are
-one construction -- committed depth plus the running in-transit count, compared against the cap at
-three thresholds with the in-flight increment selecting after the compares and one entry of margin
-demanded for the concurrent decision -- with the counts split per path (global vs shared) because
-the RTL producers publish per-path totals where the sim has one combined push counter. The TMEMRD
+one construction -- ONE SUM PER PATH (the producer's published depth plus the running in-transit
+count, at that path's OWN width), three CONSTANT COMPARES on that sum, the in-flight increment
+selecting among them after the compares, and one entry of margin demanded for the concurrent
+decision -- with the counts split per path (global vs shared) because the RTL producers publish
+per-path totals where the sim has one combined push counter. `base + k + 1 > cap` is
+`base >= cap − k`, so the three thresholds cost no chain of their own, and the compares are
+expanded into slice-OR / slice-AND logic (`ge_const`, a compare against a compile-time constant)
+rather than comparators, leaving the narrow sum as the only carry chain on any occupancy path. Each
+path is sized to the population IT can hold rather than to a width shared with the 128-deep tensor
+FIFO: the in-transit count is bounded by the gate that admits into it (an op is admitted only with
+room for itself, and exactly three records can act between an evaluation and that op's own commit),
+so the cap-4 paths sum and compare at three and four bits. In-transit weight above a path's width is
+unreachable and is ORed into the verdict anyway, which makes the narrowing self-guarding in the safe
+direction. The TMEMRD
 parity gate needs only the resolved row's LOW BIT, which is the XOR of the base's and the
 immediate's low bits, so the eight-wide scan carries no adder at all; the ACT rank forms the full
 row for the sideband, where it is one adder rather than eight.
+
+**The counter holds are the same discipline on the other side.** Every §2.5 / §2.7.3 / §5.2.1 hold
+is `counter + inc RELATION threshold`, where `inc` is the in-flight record's increment and the
+LATEST thing the ELIG rank reads (it carries the cycle's `run` through the record's warp one-hot).
+Each is therefore split into a magnitude compare of the COMMITTED counter against the threshold —
+both operands early, one a flop and one an instruction-buffer face field — with `inc` applied at the
+closing OR: `count + inc > imm` is `(count > imm) || (inc && count == imm)`, the intra-face form
+folds its own +1 into the threshold as `count + inc >= imm`, and the §5.2.1 budget's threshold is a
+constant, so its whole case analysis resolves at elaboration. The immediate is 12 bits and the
+counter narrower, so the compare is the counter's width under a zero test on the immediate's high
+bits. Nothing late enters a carry chain anywhere in the rank.
 
 **Fit status (P43, `rtl-warp-scheduler`).** Resources **0 M10K / 0 MLAB / 0 DSP EXACT** — the pair
 instantiates no wrapper — at **3,462 ALM / 7,240 registers**, fitter Successful. **TIMING IS RED:**

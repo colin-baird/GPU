@@ -859,10 +859,48 @@ module warp_scheduler #(
     localparam int unsigned IFT_W = $clog2(TENSOR_FIFO_DEPTH + 4) + 1;
     localparam logic [IFT_W-1:0] IFT_ONE = 1;
 
-    // ONE width for all four "committed depth + in-transit + 1 > cap"
-    // comparisons: two bits above the widest term either side can present, so
-    // no sum can alias and the four gates read identically.
-    localparam int unsigned OCC_W = ((TEN_SZ_W > IFT_W) ? TEN_SZ_W : IFT_W) + 2;
+    // ---- per-path occupancy geometry --------------------------------------
+    // Each gate compares one path's POPULATION — the producer's published
+    // depth plus this stage's own in-transit count — against that path's own
+    // cap, so each is sized to the population IT can hold instead of to one
+    // width shared with the 128-deep tensor FIFO.
+    //
+    // THE IN-TRANSIT COUNT IS BOUNDED BY THE GATE THAT READS IT — the same
+    // argument `IFT_W` is sized on, stated per path. An op is admitted only
+    // when the verdict read at its ELIG cycle is false, which is
+    // `published + in_transit <= cap - 2 - a_inc`; between that cycle and the
+    // op's own commit exactly three records can act — record A (counted by
+    // `a_inc`), the concurrent decision (covered by the margin verdict, or
+    // exactly by hd1's intra-face fold) and the op itself — so
+    // `in_transit <= cap` holds at every cycle on every path. The published
+    // depth is bounded by the producer's own depth parameter, which the cap
+    // mirrors. Two units of slack are carried on the in-transit term so the
+    // width does not sit on the proof's edge, and the truncation is guarded
+    // structurally besides (`ift_hi` at the gates).
+    localparam int unsigned OCC_CAP_LDST = LDST_FIFO_ENTRIES;
+    localparam int unsigned OCC_CAP_SMEM = SMEM_FIFO_DEPTH;
+    localparam int unsigned OCC_CAP_TEN  = TENSOR_FIFO_DEPTH;
+    localparam int unsigned OCC_CAP_CPY  = COPY_FIFO_DEPTH;
+
+    // What each producer publishes into the sum. `smem_unit` publishes a
+    // COMPLETION total rather than a depth, so the shared path's entire
+    // population lives in its in-transit count and it contributes nothing.
+    localparam int unsigned OCC_PUB_LDST = LDST_FIFO_ENTRIES;
+    localparam int unsigned OCC_PUB_SMEM = 0;
+    localparam int unsigned OCC_PUB_TEN  = TENSOR_FIFO_DEPTH;
+    localparam int unsigned OCC_PUB_CPY  = COPY_FIFO_DEPTH;
+
+    localparam int unsigned OCW_LDST = $clog2(OCC_PUB_LDST + OCC_CAP_LDST + 3);
+    localparam int unsigned OCW_SMEM = $clog2(OCC_PUB_SMEM + OCC_CAP_SMEM + 3);
+    localparam int unsigned OCW_TEN  = $clog2(OCC_PUB_TEN  + OCC_CAP_TEN  + 3);
+    localparam int unsigned OCW_CPY  = $clog2(OCC_PUB_CPY  + OCC_CAP_CPY  + 3);
+
+    // The widest of the four, and the width both operands of `ge_const` are
+    // carried at: a narrower path zero-extends into it, and the extra
+    // positions cost nothing because the constant is zero there.
+    localparam int unsigned OCW_A = (OCW_LDST > OCW_SMEM) ? OCW_LDST : OCW_SMEM;
+    localparam int unsigned OCW_B = (OCW_TEN  > OCW_CPY)  ? OCW_TEN  : OCW_CPY;
+    localparam int unsigned GE_W  = (OCW_A > OCW_B) ? OCW_A : OCW_B;
 
     // ---- width-explicit constants (no size casts outside them) ------------
     localparam logic [BM_LEN-1:0]    BM_ONE   = {{(BM_LEN-1){1'b0}}, 1'b1};
@@ -944,14 +982,39 @@ module warp_scheduler #(
     localparam logic [PRED_CD_W-1:0] PRED_CD_ONE = 1;
     localparam logic [PRED_CD_W-1:0] PRED_CD_POP = PRED_CD_W'(issue_pkg::POP_OFF_SHLD + 1);
 
-    // Threshold-test width: the 12-bit immediate and the counter, plus two
-    // bits so the constant-offset adds never wrap and the sign bit is the
-    // verdict (the counter must fit the immediate's width: the
-    // elaboration-time bound OUTSTANDING_W <= 12 the replication relies on).
-    localparam int unsigned TH_W = 14;
-    localparam logic [TH_W-1:0] TH_ONE        = 1;
-    localparam logic [TH_W-1:0] NEG_GATHER    = TH_W'(-(int'(GATHER_ENTRIES)));
-    localparam logic [TH_W-1:0] NEG_GATHER_M1 = TH_W'(-(int'(GATHER_ENTRIES) - 1));
+    // ---- the counter threshold tests, as compares -------------------------
+    // Every §2.5 / §2.7.3 / §5.2.1 hold is `counter + inc RELATION threshold`,
+    // where `inc` is record A's increment and is the LATEST thing the ELIG
+    // rank reads (it carries this cycle's `run` through `if_warp_oh`). Each
+    // test is therefore split so `inc` never enters a carry chain: the wide
+    // part is a magnitude compare of the COMMITTED counter against the
+    // threshold — both early — and `inc` joins at the final OR. The
+    // immediate-borne thresholds are 12 bits wide and the counter is
+    // strictly narrower (`OUTSTANDING_W` is 8), which is what makes the
+    // immediate's high slice a plain zero test; a counter as wide as the
+    // immediate would make that slice illegal, which is the intended
+    // elaboration failure.
+    //
+    // The §5.2.1 budget's threshold is the `GATHER_ENTRIES` CONSTANT, so its
+    // whole case analysis is an elaboration decision: a threshold at or below
+    // zero makes the compare constantly true, one above the counter's
+    // maximum constantly false, and an equality outside the counter's range
+    // never fires. hd0 tests `count + inc >= G`, hd1 the same at `G - 1`
+    // (its own +1 folded in).
+    localparam int GTH_G   = int'(GATHER_ENTRIES);
+    localparam int GTH_G1  = GTH_G - 1;
+    localparam int GTH_G2  = GTH_G - 2;
+    localparam int CNT_MAX = (1 << CNT_W) - 1;
+    localparam logic [CNT_W-1:0] GC_G  = CNT_W'(GTH_G  & CNT_MAX);
+    localparam logic [CNT_W-1:0] GC_G1 = CNT_W'(GTH_G1 & CNT_MAX);
+    localparam logic [CNT_W-1:0] GC_G2 = CNT_W'(GTH_G2 & CNT_MAX);
+    localparam logic LB0_TRUE = (GTH_G  <= 0);
+    localparam logic LB0_GE   = (GTH_G  >  0) && (GTH_G  <= CNT_MAX);
+    localparam logic LB0_EQ   = (GTH_G  >= 1) && (GTH_G1 <= CNT_MAX);
+    localparam logic LB1_TRUE = (GTH_G1 <= 0);
+    localparam logic LB1_GE   = (GTH_G1 >  0) && (GTH_G1 <= CNT_MAX);
+    localparam logic LB1_EQ   = (GTH_G1 >= 1) && (GTH_G2 <= CNT_MAX);
+
     localparam logic [LC_W-1:0]  LC_ONE   = 1;
 
     // The §4.3 reserved-WRITEBACK offset in the logical clock's width, stamped
@@ -1398,35 +1461,44 @@ module warp_scheduler #(
     // publishes a COMPLETION total, not a push total, so its in-transit term
     // spans the whole path — FIFO entries and the op the unit is serving alike
     // — and the committed depth is already inside it.
-    // The in-transit terms, zero-extended to the compare width (two bits
-    // wider than the widest sum so the constant-offset adds below never
-    // wrap): the FIFO's committed depth where the producer publishes one,
-    // plus this stage's own running in-transit counter.
-    localparam int unsigned OCX_W = OCC_W + 2;
-    logic [PC_N-1:0][OCX_W-1:0] occ_cnt_x;
-    logic [PC_N-1:0][OCX_W-1:0] occ_ift_x;
-    assign occ_cnt_x[PC_LDST] = {{(OCX_W-LST_SZ_W){1'b0}}, st_fifo_count_q};
-    assign occ_cnt_x[PC_SMEM] = '0;
-    assign occ_cnt_x[PC_TEN]  = {{(OCX_W-TEN_SZ_W){1'b0}}, ten_size_q};
-    assign occ_cnt_x[PC_CPY]  = {{(OCX_W-CPY_SZ_W){1'b0}}, cp_size_q};
-    generate
-    for (gk = 0; gk < int'(PC_N); gk++) begin : g_occ_ift
-        assign occ_ift_x[gk] = {{(OCX_W-IFT_W){1'b0}}, ift_q[gk]};
-    end
-    endgenerate
+
+    // `value >= c` for a COMPILE-TIME constant `c`, expanded into pure LUT
+    // logic instead of a comparator: walking the constant from the top, a bit
+    // the constant clears admits everything above it (one OR term against the
+    // running equal-prefix AND), and a bit the constant sets extends that
+    // AND. No carry propagates, so the verdicts sit one or two levels past
+    // the sum rather than on two more chained carries behind it. Both
+    // operands are carried at `GE_W`; a narrower path zero-extends, and those
+    // positions vanish because the constant is zero there. `c == 0` is
+    // constantly true, which is how a cap smaller than the threshold's offset
+    // keeps giving the "always full" verdict.
+    function automatic logic ge_const(input logic [GE_W-1:0] value,
+                                      input logic [GE_W-1:0] c);
+        logic eq;
+        logic hit;
+        begin
+            eq  = 1'b1;
+            hit = 1'b0;
+            for (int unsigned i = GE_W; i > 0; i--) begin
+                if (c[i-1]) begin
+                    eq = eq && value[i-1];
+                end else begin
+                    hit = hit || (eq && value[i-1]);
+                end
+            end
+            ge_const = hit || eq;
+        end
+    endfunction
 
     // The cap compares, at three thresholds — "the path is full for a
     // candidate on top of k more in-flight ops" for k = 0, 1, 2 — all three
-    // reading the committed in-transit terms in parallel. Each is ONE
-    // constant-offset add whose sign bit is the verdict: `base + k + 1 > cap`
-    // is `base - (cap - k) >= 0`, so the add folds the sum, the offset and
-    // the compare into a single carry chain (a sum, then serial +1s, then a
-    // compare measured ~4.4 ns of chained carry on this device). A cap
-    // smaller than k makes the constant negative and the verdict constantly
-    // true, which the sign argument still gives correctly at this width.
-    // `cp_full_q` is the producer's own verdict, ORed in as belt and braces:
-    // implied by the arithmetic at a matched COPY_FIFO_DEPTH, and still
-    // correct if the parameter ever drifts.
+    // reading the committed terms in parallel. ONE SUM PER PATH, at that
+    // path's own width, and the three verdicts are CONSTANT COMPARES on it:
+    // `base + k + 1 > cap` is `base >= cap - k`, so no threshold offset ever
+    // becomes a second carry chain behind the first. `cp_full_q` is the
+    // producer's own verdict, ORed in as belt and braces: implied by the
+    // arithmetic at a matched COPY_FIFO_DEPTH, and still correct if the
+    // parameter ever drifts.
     //
     // occ_full_ex: the EXACT candidate verdict given record A alone
     // (base + A + 1 > cap), A's registered bit selecting AFTER the compares.
@@ -1438,24 +1510,57 @@ module warp_scheduler #(
     logic [PC_N-1:0] occ_full_mg;
     generate
     for (gk = 0; gk < int'(PC_N); gk++) begin : g_occ
-        localparam int CAPK = (gk == int'(PC_LDST)) ? int'(LDST_FIFO_ENTRIES)
-                            : (gk == int'(PC_SMEM)) ? int'(SMEM_FIFO_DEPTH)
-                            : (gk == int'(PC_TEN))  ? int'(TENSOR_FIFO_DEPTH)
-                                                    : int'(COPY_FIFO_DEPTH);
-        // -(cap - k) in two's complement at the compare width, k = 0, 1, 2.
-        localparam logic [OCX_W-1:0] NT1 = OCX_W'(-(CAPK));
-        localparam logic [OCX_W-1:0] NT2 = OCX_W'(-(CAPK - 1));
-        localparam logic [OCX_W-1:0] NT3 = OCX_W'(-(CAPK - 2));
+        localparam int CAPK = (gk == int'(PC_LDST)) ? int'(OCC_CAP_LDST)
+                            : (gk == int'(PC_SMEM)) ? int'(OCC_CAP_SMEM)
+                            : (gk == int'(PC_TEN))  ? int'(OCC_CAP_TEN)
+                                                    : int'(OCC_CAP_CPY);
+        localparam int unsigned OCWK = (gk == int'(PC_LDST)) ? OCW_LDST
+                                     : (gk == int'(PC_SMEM)) ? OCW_SMEM
+                                     : (gk == int'(PC_TEN))  ? OCW_TEN
+                                                             : OCW_CPY;
+        // cap - k, clamped at zero: a cap smaller than the offset makes the
+        // verdict constantly true.
+        localparam logic [GE_W-1:0] TC1 = (CAPK     <= 0) ? {GE_W{1'b0}} : GE_W'(CAPK);
+        localparam logic [GE_W-1:0] TC2 = (CAPK - 1 <= 0) ? {GE_W{1'b0}} : GE_W'(CAPK - 1);
+        localparam logic [GE_W-1:0] TC3 = (CAPK - 2 <= 0) ? {GE_W{1'b0}} : GE_W'(CAPK - 2);
+
+        // What the producer publishes, at this path's width.
+        logic [OCWK-1:0] pub;
+        if (gk == int'(PC_LDST)) begin : g_pub_ldst
+            assign pub = {{(OCWK-LST_SZ_W){1'b0}}, st_fifo_count_q};
+        end else if (gk == int'(PC_TEN)) begin : g_pub_ten
+            assign pub = {{(OCWK-TEN_SZ_W){1'b0}}, ten_size_q};
+        end else if (gk == int'(PC_CPY)) begin : g_pub_cpy
+            assign pub = {{(OCWK-CPY_SZ_W){1'b0}}, cp_size_q};
+        end else begin : g_pub_smem
+            assign pub = '0;
+        end
+
+        // In-transit weight above this path's width is unreachable (the bound
+        // at `OCC_CAP_*`). Folding it in costs one OR of flop bits and makes
+        // the narrowing self-guarding: were the bound ever broken, the gate
+        // reports FULL, which is the safe direction.
+        logic ift_hi;
+        if (OCWK < IFT_W) begin : g_ift_hi
+            assign ift_hi = |ift_q[gk][IFT_W-1:OCWK];
+        end else begin : g_ift_flat
+            assign ift_hi = 1'b0;
+        end
+
+        logic [OCWK-1:0] pop;
+        logic [GE_W-1:0] pop_x;
+        assign pop = pub + ift_q[gk][OCWK-1:0];
+        always_comb begin
+            pop_x            = '0;
+            pop_x[OCWK-1:0]  = pop;
+        end
+
         logic extra;
-        logic [OCX_W-1:0] d1, d2, d3;
         logic gt1, gt2, gt3;
-        assign extra = (gk == int'(PC_CPY)) ? cp_full_q : 1'b0;
-        assign d1 = occ_cnt_x[gk] + occ_ift_x[gk] + NT1;
-        assign d2 = occ_cnt_x[gk] + occ_ift_x[gk] + NT2;
-        assign d3 = occ_cnt_x[gk] + occ_ift_x[gk] + NT3;
-        assign gt1 = !d1[OCX_W-1];
-        assign gt2 = !d2[OCX_W-1];
-        assign gt3 = !d3[OCX_W-1];
+        assign extra = ift_hi || ((gk == int'(PC_CPY)) ? cp_full_q : 1'b0);
+        assign gt1 = ge_const(pop_x, TC1);
+        assign gt2 = ge_const(pop_x, TC2);
+        assign gt3 = ge_const(pop_x, TC3);
         assign occ_full_ex[gk] = extra || (a_inc[gk] ? gt2 : gt1);
         assign occ_full_mg[gk] = extra || (a_inc[gk] ? gt3 : gt2);
     end
@@ -1619,22 +1724,25 @@ module warp_scheduler #(
         // Warp-LOCAL record-A terms read the per-warp PLANE, not the derived
         // AND-OR: under `if_warp_oh[gw]` the record's fact for this warp IS
         // `lvr_*_q[gw]` — the same three-flop AND the pre-split record read.
-        // The increment is NEVER pre-added: every threshold test below is one
-        // carry chain — `count + ~threshold + inc`, the increment as the
-        // chain's carry-in and the sign bit as the verdict — where a sum, a
-        // serial +1 and a compare measured three chained carries.
+        // The increment is NEVER pre-added, and it never enters a carry chain
+        // either: every threshold test below compares the COMMITTED counter
+        // against its threshold and applies `inc_*` at the closing OR. Both
+        // compare operands are early — a flop and an instruction-buffer face
+        // field — while `inc_*` carries this cycle's `run` through
+        // `if_warp_oh`, so a chain behind it would be a chain behind the
+        // whole record decode.
         logic inc_ten;
         logic inc_cpy;
         logic inc_lsu;
         assign inc_ten = if_warp_oh[gw] && lvr_inc_q[gw][PC_TEN];
         assign inc_cpy = if_warp_oh[gw] && lvr_inc_q[gw][PC_CPY];
         assign inc_lsu = if_warp_oh[gw] && lvr_linc_q[gw];
-        logic [TH_W-1:0] cnt_ten_x;
-        logic [TH_W-1:0] cnt_cpy_x;
-        logic [TH_W-1:0] cnt_lsu_x;
-        assign cnt_ten_x = {{(TH_W-CNT_W){1'b0}}, outstanding_tensor_q[gw]};
-        assign cnt_cpy_x = {{(TH_W-CNT_W){1'b0}}, outstanding_copy_q[gw]};
-        assign cnt_lsu_x = {{(TH_W-CNT_W){1'b0}}, outstanding_lsu_q[gw]};
+        logic [CNT_W-1:0] cnt_ten;
+        logic [CNT_W-1:0] cnt_cpy;
+        logic [CNT_W-1:0] cnt_lsu;
+        assign cnt_ten = outstanding_tensor_q[gw];
+        assign cnt_cpy = outstanding_copy_q[gw];
+        assign cnt_lsu = outstanding_lsu_q[gw];
 
         // hd0's own contributions, needed by hd1's intra-face bypass.
         logic          h0_set_arm;
@@ -1822,26 +1930,40 @@ module warp_scheduler #(
 
             // §2.5/§2.7.3: held while the warp's own counter is STRICTLY
             // greater than the unsigned 12-bit threshold; imm == 0 is the full
-            // drain. The counter is zero-extended to the immediate's width
-            // (OUTSTANDING_W is 8; a counter wider than 12 would make the
-            // replication illegal, which is the intended elaboration failure).
-            // `count + inc > imm` is `count + ~imm + inc >= 0` at TH_W bits
-            // (two's complement: ~imm is -imm-1), one chain with the
-            // increment as its carry-in.
-            logic [TH_W-1:0] d_twait;
-            logic [TH_W-1:0] d_cpwait;
-            logic [TH_W-1:0] d_lsu;
-            assign d_twait  = cnt_ten_x + ~{{(TH_W-12){1'b0}}, e.imm[11:0]}
-                            + {{(TH_W-1){1'b0}}, inc_ten};
-            assign d_cpwait = cnt_cpy_x + ~{{(TH_W-12){1'b0}}, e.imm[11:0]}
-                            + {{(TH_W-1){1'b0}}, inc_cpy};
-            // `count + inc >= GATHER_ENTRIES` is `count - GATHER_ENTRIES + inc >= 0`.
-            assign d_lsu    = cnt_lsu_x + NEG_GATHER
-                            + {{(TH_W-1){1'b0}}, inc_lsu};
+            // drain. `count + inc > imm` is `(count > imm) || (inc && count ==
+            // imm)`, which puts one magnitude compare of the counter against
+            // the immediate ahead of the increment instead of a chain behind
+            // it. The counter is narrower than the immediate, so the compare
+            // is the counter's width under a zero test on the immediate's
+            // high bits; at imm == 0 the pair reduces to `count != 0 || inc`,
+            // the full drain.
+            logic imm_hi_z;
+            logic [CNT_W-1:0] imm_lo;
+            assign imm_hi_z = (e.imm[11:CNT_W] == '0);
+            assign imm_lo   = e.imm[CNT_W-1:0];
+            logic th_ten_gt;
+            logic th_ten_eq;
+            logic th_cpy_gt;
+            logic th_cpy_eq;
+            assign th_ten_gt = imm_hi_z && (cnt_ten > imm_lo);
+            assign th_ten_eq = imm_hi_z && (cnt_ten == imm_lo);
+            assign th_cpy_gt = imm_hi_z && (cnt_cpy > imm_lo);
+            assign th_cpy_eq = imm_hi_z && (cnt_cpy == imm_lo);
             logic g_twait;
             logic g_cpwait;
-            assign g_twait  = e.is_twait  && !d_twait[TH_W-1];
-            assign g_cpwait = e.is_cpwait && !d_cpwait[TH_W-1];
+            assign g_twait  = e.is_twait
+                           && (th_ten_gt || (inc_ten && th_ten_eq));
+            assign g_cpwait = e.is_cpwait
+                           && (th_cpy_gt || (inc_cpy && th_cpy_eq));
+
+            // §5.2.1's per-warp budget, `count + inc >= GATHER_ENTRIES`, is
+            // the same shape against a constant: `count >= G`, or `count ==
+            // G - 1` with the increment. Both compares collapse at
+            // elaboration where the threshold leaves the counter's range.
+            logic th_lsu;
+            assign th_lsu = LB0_TRUE
+                         || (LB0_GE && (cnt_lsu >= GC_G))
+                         || (inc_lsu && LB0_EQ && (cnt_lsu == GC_G1));
 
             // The per-unit structural gate, MINUS the terms record B can flip
             // (the countdowns, the four occupancy verdicts and the SHLD
@@ -1863,7 +1985,7 @@ module warp_scheduler #(
                                 // cadence is shared by global and shared ops.
                                 g_struct = 1'b1;
                             end else if (glob && (GATHER_ENTRIES != 0)
-                                         && !d_lsu[TH_W-1]) begin
+                                         && th_lsu) begin
                                 // (1b) The warp's own §5.2.1 memory budget,
                                 // not the unit: held here so the successor
                                 // blocks only its own warp.
@@ -2003,25 +2125,41 @@ module warp_scheduler #(
                      && ((h0_rd == e1.rs1) || (h0_rd == e1.rs2)
                          || (h1_wb && (h0_rd == e1.rd)));
 
-        // hd0's own +1 folded into the threshold, off the chain's inputs:
-        // `count + inc + 1 > imm` is `count + ~(imm - 1) + inc >= 0`, and
-        // `imm - 1` is arithmetic on the entry field alone (early, and exact
-        // at imm == 0: ~(-1) is 0, so the test is `count + inc >= 0`, true).
-        logic [TH_W-1:0] imm1_m1;
-        logic [TH_W-1:0] d1_twait;
-        logic [TH_W-1:0] d1_cpwait;
-        logic [TH_W-1:0] d1_lsu;
-        assign imm1_m1  = {{(TH_W-12){1'b0}}, e1.imm[11:0]} - TH_ONE;
-        assign d1_twait  = cnt_ten_x + ~imm1_m1 + {{(TH_W-1){1'b0}}, inc_ten};
-        assign d1_cpwait = cnt_cpy_x + ~imm1_m1 + {{(TH_W-1){1'b0}}, inc_cpy};
-        assign d1_lsu    = cnt_lsu_x + NEG_GATHER_M1 + {{(TH_W-1){1'b0}}, inc_lsu};
+        // hd0's own +1 folded into the threshold, still with nothing late in
+        // a chain: `count + inc + 1 > imm` is `count + inc >= imm`, which is
+        // `(count >= imm) || (inc && count == imm - 1)`. `imm - 1` is
+        // arithmetic on the entry field alone, so it is as early as the
+        // immediate itself, and it is exact at imm == 0 — the 12-bit
+        // decrement wraps to all-ones, whose high bits are nonzero, so the
+        // equality term never fires and `count >= 0` carries the
+        // constantly-true edge the full drain needs.
+        logic [11:0] h1_imm;
+        logic [11:0] h1_imm_m1;
+        assign h1_imm    = e1.imm[11:0];
+        assign h1_imm_m1 = h1_imm - 12'd1;
+        logic h1_hi_z;
+        logic h1_m1_hi_z;
+        assign h1_hi_z    = (h1_imm[11:CNT_W]    == '0);
+        assign h1_m1_hi_z = (h1_imm_m1[11:CNT_W] == '0);
+        logic t1_ten_ge;
+        logic t1_ten_em1;
+        logic t1_cpy_ge;
+        logic t1_cpy_em1;
+        assign t1_ten_ge  = h1_hi_z    && (cnt_ten >= h1_imm[CNT_W-1:0]);
+        assign t1_ten_em1 = h1_m1_hi_z && (cnt_ten == h1_imm_m1[CNT_W-1:0]);
+        assign t1_cpy_ge  = h1_hi_z    && (cnt_cpy >= h1_imm[CNT_W-1:0]);
+        assign t1_cpy_em1 = h1_m1_hi_z && (cnt_cpy == h1_imm_m1[CNT_W-1:0]);
         logic sw_twait;
         logic sw_cpwait;
         logic sw_lsu;
-        assign sw_twait  = e1.is_twait  && h0_inc_ten && !d1_twait[TH_W-1];
-        assign sw_cpwait = e1.is_cpwait && h0_inc_cpy && !d1_cpwait[TH_W-1];
+        assign sw_twait  = e1.is_twait  && h0_inc_ten
+                        && (t1_ten_ge || (inc_ten && t1_ten_em1));
+        assign sw_cpwait = e1.is_cpwait && h0_inc_cpy
+                        && (t1_cpy_ge || (inc_cpy && t1_cpy_em1));
         assign sw_lsu    = h1_glob && h0_linc && (GATHER_ENTRIES != 0)
-                        && !d1_lsu[TH_W-1];
+                        && (LB1_TRUE
+                            || (LB1_GE && (cnt_lsu >= GC_G1))
+                            || (inc_lsu && LB1_EQ && (cnt_lsu == GC_G2)));
 
         assign sw_raw_d[gw]    = sw_raw;
         assign sw_twait_d[gw]  = sw_twait;
