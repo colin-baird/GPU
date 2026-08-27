@@ -112,11 +112,6 @@ module ws_sb_pair #(
     logic [issue_pkg::WARP_W-1:0] tinc_warp;
     logic [issue_pkg::WARP_W-1:0] cinc_warp;
 
-    // The scoreboard's per-warp read copy of the pending plane: internal, the
-    // scheduler's ELIG rank being its only reader. The master plane is the
-    // one this node publishes.
-    logic [NUM_WARPS-1:0][dispatch_pkg::NUM_REGS-1:0] pending_x_q;
-
     warp_scheduler #(
         .NUM_WARPS         (NUM_WARPS),
         .GATHER_ENTRIES    (GATHER_ENTRIES),
@@ -162,7 +157,7 @@ module ws_sb_pair #(
         .sm_completions_q          (sm_completions_q),
         .sm_store_path_quiescent_q (sm_store_path_quiescent_q),
         .par_conflict              (par_conflict),
-        .pending_x_q               (pending_x_q),
+        .pending_q                 (pending_q),
         .outstanding_tensor_q      (outstanding_tensor_q),
         .outstanding_copy_q        (outstanding_copy_q),
         .outstanding_lsu_q         (outstanding_lsu_q),
@@ -217,7 +212,6 @@ module ws_sb_pair #(
         .eret_valid_q         (eret_valid_q),
         .eret_warp_q          (eret_warp_q),
         .pending_q            (pending_q),
-        .pending_x_q          (pending_x_q),
         .outstanding_tensor_q (outstanding_tensor_q),
         .outstanding_copy_q   (outstanding_copy_q),
         .outstanding_lsu_q    (outstanding_lsu_q)

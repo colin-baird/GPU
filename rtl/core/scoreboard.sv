@@ -158,15 +158,6 @@ module scoreboard #(
     // threshold or the gather budget) — never a wire race with a producer.
     // Bit 0 of every pending word is a constant zero (see header).
     output logic [NUM_WARPS-1:0][NUM_REGS-1:0] pending_q,
-    // REGISTERED forward, same cycle and same value as `pending_q`: the READ
-    // COPY for the scheduler's ELIG rank. One replica row per warp, sharing
-    // the master's D-input, so the fitter can place each row beside the only
-    // cone that reads it — warp gw's six 32:1 index muxes (two face entries x
-    // rs1/rs2/rd) — while the master stays with its shared write decoders and
-    // the exports every other consumer reads. `dont_merge` is LOAD-BEARING:
-    // the two banks are bit-identical by construction and synthesis would
-    // otherwise fold them back into one bank beside the write side.
-    (* dont_merge *) output logic [NUM_WARPS-1:0][NUM_REGS-1:0] pending_x_q,
     output logic [NUM_WARPS-1:0][CNT_W-1:0]    outstanding_tensor_q,
     output logic [NUM_WARPS-1:0][CNT_W-1:0]    outstanding_copy_q,
     output logic [NUM_WARPS-1:0][CNT_W-1:0]    outstanding_lsu_q
@@ -225,27 +216,15 @@ module scoreboard #(
     // ineligible and cannot produce that set on the same cycle the bit is
     // being cleared — but the resolution is written down rather than left to
     // assignment order.
-    //
-    // The next value, factored out so the master bank and the scheduler's read
-    // copy take ONE D-cone between them: the clear-then-set network is built
-    // once and fans out to both, which is what makes the copy free of logic
-    // and identical bit for bit.
-    logic [NUM_WARPS-1:0][NUM_REGS-1:0] pending_d;
-    always_comb begin
-        for (int unsigned w = 0; w < NUM_WARPS; w++) begin
-            pending_d[w] =
-                (pending_q[w] & ~(clr_warp_oh[w] ? clr_reg_oh : {NUM_REGS{1'b0}}))
-                | (set_warp_oh[w] ? set_reg_oh : {NUM_REGS{1'b0}});
-        end
-    end
-
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            pending_q   <= '0;
-            pending_x_q <= '0;
+            pending_q <= '0;
         end else begin
-            pending_q   <= pending_d;
-            pending_x_q <= pending_d;
+            for (int unsigned w = 0; w < NUM_WARPS; w++) begin
+                pending_q[w] <=
+                    (pending_q[w] & ~(clr_warp_oh[w] ? clr_reg_oh : {NUM_REGS{1'b0}}))
+                    | (set_warp_oh[w] ? set_reg_oh : {NUM_REGS{1'b0}});
+            end
         end
     end
 

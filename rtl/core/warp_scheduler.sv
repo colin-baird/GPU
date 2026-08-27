@@ -418,7 +418,7 @@
 //     must be `hd0_*` of cycle N+1 whenever `hd_pop` pulses at N. A buffer
 //     holding one instruction presents it as hd0 with hd1 invalid.
 //   - UNUSED SOURCE FIELDS READ x0. The scoreboard RAW test indexes
-//     `pending_x_q[w]` with `rs1` and `rs2` unconditionally, exactly as `opcol`
+//     `pending_q[w]` with `rs1` and `rs2` unconditionally, exactly as `opcol`
 //     drives both GPRF read ports unconditionally (§4.4). Bit 0 of every
 //     warp's pending word is a constant zero, so an unused field set to x0
 //     reads harmlessly — and one set to anything else would false-block.
@@ -624,14 +624,7 @@ module warp_scheduler #(
     // ---- scoreboard query in (REGISTERED forward, §8) ---------------------
     // Committed planes. Every read below is a combinational index INTO
     // registered state, never a wire race with the producer.
-    //
-    // The pending plane arrives on the scoreboard's READ COPY, not its master
-    // bank: the copy is a per-warp replica sharing the master's D-input, and
-    // each of its rows is read by exactly one cone — warp gw's six 32:1 index
-    // muxes below — so the fitter is free to place the row beside that cone
-    // instead of beside the master's shared write decoders. The two banks
-    // hold the same value on the same cycle; nothing here may read the master.
-    input  logic [NUM_WARPS-1:0][dispatch_pkg::NUM_REGS-1:0] pending_x_q,
+    input  logic [NUM_WARPS-1:0][dispatch_pkg::NUM_REGS-1:0] pending_q,
     input  logic [NUM_WARPS-1:0][issue_pkg::OUTSTANDING_W-1:0] outstanding_tensor_q,
     input  logic [NUM_WARPS-1:0][issue_pkg::OUTSTANDING_W-1:0] outstanding_copy_q,
     input  logic [NUM_WARPS-1:0][issue_pkg::OUTSTANDING_W-1:0] outstanding_lsu_q,
@@ -1489,16 +1482,6 @@ module warp_scheduler #(
     // NOT here — they belong to the SELECT rank, where they are read at the
     // cycle they govern (module header).
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_blk_d;      // blocked, registered set
-    // THE SAME GATE, FLAT: the OR of exactly the terms the priority
-    // chain below refuses on, in the same sense. `ev_blk_d` and its
-    // diagnostic code are the ordered view — the code must name the FIRST
-    // gate that refuses (§4.3's order) — and this is the flat view, which
-    // is what the committed-eligible bit reads so its cone is one OR of
-    // gate terms rather than the chain's select network. THE TWO MUST
-    // AGREE: the flat OR is set exactly when the chain leaves
-    // `ev_blk_d` set, and the testbenches read the codes at every refusal
-    // site. Any term added to one view is added to the other.
-    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_blk_flat;
     logic [NUM_WARPS-1:0][FACE_D-1:0][issue_pkg::OUTCOME_W-1:0] ev_outc_d;
     logic [NUM_WARPS-1:0][FACE_D-1:0][RC4_N-1:0] ev_res4_d;
     logic [NUM_WARPS-1:0][FACE_D-1:0][UC_N-1:0]  ev_unit_d;
@@ -1721,9 +1704,9 @@ module warp_scheduler #(
             // constant zero. TMMA's rd-as-source already rides `rs2` (a
             // decode-side field mux, §4.4), so it needs no special case here.
             logic g_sb;
-            assign g_sb = pending_x_q[gw][e.rs1]
-                       || pending_x_q[gw][e.rs2]
-                       || (wb && pending_x_q[gw][e.rd])
+            assign g_sb = pending_q[gw][e.rs1]
+                       || pending_q[gw][e.rs2]
+                       || (wb && pending_q[gw][e.rd])
                        || (if_warp_oh[gw] && lvr_set_arm_q[gw]
                            && ((lvr_rd_q[gw] == e.rs1) || (lvr_rd_q[gw] == e.rs2)
                                || (wb && (lvr_rd_q[gw] == e.rd))));
@@ -1837,13 +1820,6 @@ module warp_scheduler #(
             // wins. The live half (active / barrier / shadow / parity) and the
             // record-B corrections are applied in the SELECT rank at the
             // positions their gates occupy in the sim's order.
-            //
-            // The flat view of the very same gate order: the four terms the
-            // chain refuses on, ORed. This is what `ev_ok_d` reads, so the
-            // scoreboard verdict reaches the committed-eligible bit through
-            // one OR instead of through the chain's coded select.
-            assign ev_blk_flat[gw][gk] = g_sb || g_twait || g_cpwait || g_struct;
-
             always_comb begin
                 ev_blk_d[gw][gk] = 1'b1;
                 if (g_sb) begin
@@ -1952,11 +1928,11 @@ module warp_scheduler #(
         // candidate unreservable, and an unreservable SHLD is not deferred, so
         // that term lives entirely in the plane (its declaration).
         assign ev_ok_d[gw][0] = ev_valid_d[gw][0]
-                             && !ev_blk_flat[gw][0]
+                             && !ev_blk_d[gw][0]
                              && !ev_occ_d[gw][0]
                              && !(ev_tsmem_d[gw][0] && !tsmem_ok_a_d);
         assign ev_ok_d[gw][1] = ev_valid_d[gw][1]
-                             && !ev_blk_flat[gw][1]
+                             && !ev_blk_d[gw][1]
                              && !ev_occ_d[gw][1]
                              && !(ev_tsmem_d[gw][1] && !tsmem_ok_a_d)
                              && !sw_raw && !sw_twait && !sw_cpwait && !sw_lsu;

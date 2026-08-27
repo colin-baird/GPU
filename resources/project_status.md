@@ -1470,6 +1470,20 @@ is read only by warp gw yet placed as one block, 35 columns from the cones — a
 raised-effort datapoint re-taken on this shape, then the P44 refit. Reports:
 `rtl-warp-scheduler-r19`, `-r20`, `-r21`, `-r22`.
 
+**Round 23 (2026-08-26): the scoreboard-read levers — MEASURED NEGATIVE, not adopted.** Two
+cycle-identical levers on round 22's binder: `ev_ok_d` from a flat OR of the gate terms rather than
+through the ordered outcome chain, and a `dont_merge` per-warp read copy of the pending rows
+(`pending_x_q`, sharing the master's D-cone) so placement could pull each row beside its one
+reading cone. **−2.582 / −2.576** against −1.925 / −1.910: the rows did move toward their cones —
+and dragged the shared **set-decode** chain (`wr_sel_oh_q → a_warp / rec_rd → 8 × 32 decoders →
+pending_d`) across the die with them, ~5 ns of wire on the write side into the replica, while the
+read family did not move. The RTL was reverted before landing; the record stands. What it teaches:
+the pending rows' tether is the central set decode, so locality has to start there — row gw set
+from `wr_sel_oh_q[gw] && decode(lvr_rd_q[gw])`, the warp-local plane read the ELIG bypasses already
+use, with no collected `rec_rd` between the winner and any row — before or instead of any read
+copy. That is the named follow-on; round 22's shape remains the adopted one. Reports:
+`rtl-warp-scheduler-r23`.
+
 **The front end's decode half: BUILT, TIMING PARKED RED, WINDOW OPEN (2026-08-18).**
 `rtl/core/decode_unit.sv`, `rtl/core/instr_buffer.sv` and `rtl/core/decode_cluster.sv` implement
 the §4.2 decode stage and the per-warp instruction buffers in full — the flat combinational
