@@ -50,9 +50,10 @@
 // THE TWO INTERNAL LOOPS BETWEEN THE MEMBERS, neither of them combinational
 // through both units:
 //
-//   THE PUSH FACE, decode -> buffer: `push_valid` / `push_warp` /
-//   `push_entry` and `push_pend_bits`, the last being the §8 triple of the
-//   entry being pushed. Decode forms it because only decode knows which of
+//   THE PUSH FACE, decode -> buffer: `push_oh` — the accept as a per-warp
+//   one-hot-or-zero, which is the buffer's write enable with no decode in
+//   between — plus `push_entry` and `push_pend_bits`, the last being the §8
+//   triple of the entry being pushed. Decode forms it because only decode knows which of
 //   its staging slots is pushing and what the form made of the word's
 //   register fields; the buffer supplies the raw plane read a cycle earlier.
 //
@@ -141,8 +142,7 @@ module decode_cluster #(
 );
 
     // ---- decode <-> buffer, the two internal faces (header) ---------------
-    logic                                  push_valid;
-    logic [WARP_W-1:0]                     push_warp;
+    logic [NUM_WARPS-1:0]                  push_oh;
     issue_pkg::ib_entry_t                  push_entry;
     logic [issue_pkg::IB_PEND_W-1:0]       push_pend_bits;
 
@@ -173,8 +173,7 @@ module decode_cluster #(
         .set_prev_valid_q (set_prev_valid_q),
         .set_prev_warp_q  (set_prev_warp_q),
         .set_prev_reg_q   (set_prev_reg_q),
-        .push_valid       (push_valid),
-        .push_warp        (push_warp),
+        .push_oh          (push_oh),
         .push_entry       (push_entry),
         .push_pend_bits   (push_pend_bits),
         .busy_q           (busy_q),
@@ -191,8 +190,7 @@ module decode_cluster #(
     ) u_instr_buffer (
         .clk              (clk),
         .rst_n            (rst_n),
-        .push_valid       (push_valid),
-        .push_warp        (push_warp),
+        .push_oh          (push_oh),
         .push_entry       (push_entry),
         .push_pend_bits   (push_pend_bits),
         .pending_q        (pending_q),

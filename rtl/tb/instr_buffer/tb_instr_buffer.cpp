@@ -368,8 +368,9 @@ public:
         uint32_t words[4] = {0, 0, 0, 0};
         issue_tb::pack_entry(words, 0, s.push_entry);
         for (int i = 0; i < 4; i++) dut.push_entry[i] = words[i];
-        dut.push_valid = s.push;
-        dut.push_warp = s.push_warp;
+        // The accept arrives already decoded, one-hot-or-zero.
+        dut.push_oh =
+            static_cast<uint8_t>(s.push ? (1u << s.push_warp) : 0u);
         // The §8 triple the decode stage forms and hands over with the entry:
         // `(pending(N) & ~clr(N))` at the entry's own three fields.
         dut.push_pend_bits = static_cast<uint8_t>(

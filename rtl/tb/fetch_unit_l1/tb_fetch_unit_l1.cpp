@@ -178,6 +178,8 @@ public:
         prev_pc_ = 0;
         prev_hold_ = false;
         prev2_hold_ = false;
+        rdr_oh_prev_ = 0;
+        deact_oh_prev_ = 0;
     }
 
     void write_word(uint32_t pc, uint32_t instr) { imem[word_index(pc)] = instr; }
@@ -190,7 +192,14 @@ public:
     uint32_t scan_ptr() const { return scan_ptr_; }
 
     bool hold() const { return dut.busy_q && dut.fd_live; }
-    bool doomed_rdr() const { return (dut.fd_oh_q & dut.rdr_oh_q) != 0; }
+    // The transient window: a redirect or a retirement dooms its warp's word
+    // for the cycle it stands AND the cycle after, because the pick is
+    // committed a cycle ahead and the warp is not masked out of it.
+    uint32_t kill_win() const {
+        return static_cast<uint32_t>(dut.rdr_oh_q) | rdr_oh_prev_ |
+               static_cast<uint32_t>(dut.deact_oh_q) | deact_oh_prev_;
+    }
+    bool doomed_rdr() const { return (dut.fd_oh_q & kill_win()) != 0; }
     // "The scan picked a warp this cycle."
     bool go() {
         dut.eval();
@@ -275,6 +284,7 @@ public:
         const bool rdr_valid = dut.rdr_valid_q != 0;
         const uint32_t rdr_oh = dut.rdr_oh_q;
         const uint32_t rdr_target = dut.rdr_tgt_q;
+        const uint32_t deact_oh_now = dut.deact_oh_q;
         const bool lch_valid = dut.lch_valid != 0;
         const uint32_t lch_warps = dut.lch_warps;
         const uint32_t lch_pc = dut.lch_pc;
@@ -308,6 +318,8 @@ public:
             }
         }
 
+        rdr_oh_prev_ = rdr_oh;
+        deact_oh_prev_ = deact_oh_now;
         prev2_hold_ = prev_hold_;
         prev_hold_ = was_hold;
         prev_live_ = this_live;
@@ -375,6 +387,8 @@ private:
     uint32_t prev_pc_ = 0;
     bool prev_hold_ = false;
     bool prev2_hold_ = false;
+    uint32_t rdr_oh_prev_ = 0;
+    uint32_t deact_oh_prev_ = 0;
 };
 
 // Fill a window of the image with distinguishable straight-line words.
@@ -606,10 +620,14 @@ TEST_CASE("FetchUnitL1: an empty or doomed fetch register refills through backpr
     m.dut.eval();
     // The doomed word was discarded, not enrolled.
     CHECK(m.count_enrolled(doomed_warp, doomed_pc) == 0);
-    // And the register holds the word fetched during the doomed cycle, which
-    // `busy_q` now holds once more.
+    // The register holds the word the doomed cycle's own pick fetched -- the
+    // redirected warp is not masked out of a scan already committed -- and
+    // that word is dead too, so `busy_q` has nothing to protect and does not
+    // hold.
     CHECK(m.dut.fd_valid_q == 1);
-    CHECK(m.dut.skip_backpressure == 1);
+    CHECK(m.dut.fd_warp_q == doomed_warp);
+    CHECK(m.dut.fd_live == 0);
+    CHECK(m.dut.skip_backpressure == 0);
 }
 
 // ===========================================================================
@@ -699,12 +717,71 @@ TEST_CASE("FetchUnitL1: a redirect on another warp does not lift a standing hold
     CHECK(m.dut.fd_pc_q == 0xB00u);
 }
 
-TEST_CASE("FetchUnitL1: a redirect on the warp being selected this cycle skips it",
+TEST_CASE("FetchUnitL1: the transient window is two cycles wide and warp-addressed",
+          "[rtl][fetch_unit][l1]") {
+    // The adversarial half of the two-cycle doom. Widening a transient to the
+    // cycle AFTER it stands is what retires the fetch its own unmasked pick
+    // issued — but it must catch nothing else, and there are exactly two other
+    // things it could wrongly catch:
+    //
+    //   (a) another warp's word standing in that second cycle. The doom is an
+    //       AND against the fetch register's one-hot, so a window bit belongs
+    //       to its own warp and to no other;
+    //   (b) a word HELD across the window. A held word cannot belong to the
+    //       transient's warp — the hold is guarded by `fd_live`, and that
+    //       warp's word was already dead in the first cycle — so a word that
+    //       survives the hold is somebody else's and must stay live.
+    //
+    // And the window must not be three cycles wide: the warp's own next fetch,
+    // issued from the resolved target, has to come through alive.
+    Fu m;
+    fill_straight(m, 0x3400, 16);
+    m.launch(0x22u, 0x3400);   // warps 1 and 5
+    m.step();
+    REQUIRE(m.dut.fd_valid_q == 1);
+    const uint32_t held = m.dut.fd_warp_q;
+    const uint32_t held_pc = m.dut.fd_pc_q;
+    const uint32_t other = (held == 1) ? 5u : 1u;
+
+    // Hold this warp's word, then redirect the OTHER warp.
+    m.dut.busy_q = 1;
+    fetch_tb::drive_redirect(m.dut, static_cast<int>(other), 0x3600);
+    m.dut.eval();
+    CHECK(m.dut.fd_live == 1);          // (a) not this warp's window bit
+    CHECK(m.dut.skip_backpressure == 1);
+    m.step();
+    fetch_tb::clear_redirect(m.dut);
+    m.dut.eval();
+    // The window's SECOND cycle now stands for `other`, and the register still
+    // holds the held word.
+    CHECK(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.fd_warp_q == held);
+    CHECK(m.dut.fd_pc_q == held_pc);
+    CHECK(m.dut.fd_live == 1);          // (b) a held word is never caught
+    CHECK(m.dut.skip_backpressure == 1);
+
+    // Release: the protected word is enrolled exactly once.
+    m.dut.busy_q = 0;
+    m.dut.eval();
+    m.step();
+    CHECK(m.count_enrolled(held, held_pc) == 1);
+
+    // And the redirected warp's first live word is its target, reached without
+    // a third cycle of doom.
+    REQUIRE(m.run_until_warp(other));
+    CHECK(m.dut.fd_pc_q == 0x3600u);
+    CHECK(m.dut.fd_live == 1);
+}
+
+TEST_CASE("FetchUnitL1: a redirect on the warp being selected this cycle costs that slot",
           "[rtl][fetch_unit][l1]") {
     // §4.2 point 4: "fetching for that warp resumes at the new PC on the NEXT
-    // round-robin slot". The buffer was just flushed and the PC reset, so the
-    // earliest correct-path fetch is next cycle — the redirected warp must
-    // lose a scan it would otherwise have won.
+    // round-robin slot". The pick for this cycle was committed before the
+    // redirect was known, so the redirected warp still WINS the scan it was
+    // going to win and issues one fetch from the address the redirect is
+    // replacing. That word is dead, so point 4 still holds where it counts --
+    // no word of that warp before the target is ever enrolled -- and the price
+    // is the slot itself: the warp behind it in scan order does not get it.
     Fu m;
     fill_straight(m, 0x900, 16);
     m.write_word(0xC00, addi(4, 4));
@@ -715,52 +792,67 @@ TEST_CASE("FetchUnitL1: a redirect on the warp being selected this cycle skips i
     fetch_tb::drive_redirect(m.dut, 1, 0xC00);
     m.dut.eval();
     CHECK(m.go());
+    CHECK(m.dut.im_raddr == word_index(0x900));   // warp 1's stale address
     m.step();
     fetch_tb::clear_redirect(m.dut);
     m.dut.eval();
-    // Warp 2, not warp 1: the winner is the next warp in scan order.
+    // Warp 1, and its word is dead. Warp 2 lost the slot.
     CHECK(m.dut.fd_valid_q == 1);
-    CHECK(m.dut.fd_warp_q == 2);
+    CHECK(m.dut.fd_warp_q == 1);
+    CHECK(m.dut.fd_live == 0);
+    CHECK(m.count_enrolled(1, 0x900u) == 0);
 
-    // And warp 1 resumes at the target when its slot comes round.
+    // And warp 1's first LIVE word is at the target.
     REQUIRE(m.run_until_warp(1));
     CHECK(m.dut.fd_pc_q == 0xC00u);
 }
 
-TEST_CASE("FetchUnitL1: a redirect on the only resident warp picks nobody that cycle",
+TEST_CASE("FetchUnitL1: a redirect on the only resident warp still fetches once, deadly",
           "[rtl][fetch_unit][l1]") {
-    // The same rule with no other warp to absorb the slot: the cycle must pick
-    // nobody rather than fetching the redirect target early.
+    // The same rule with no other warp to absorb the slot. The cycle fetches
+    // from the stale address rather than picking nobody, and that word is
+    // dead; what must NOT change is when the resolved target goes out, and it
+    // does not -- the redirect's PC write lands at the same edge it always
+    // did, so the target is the very next address.
     Fu m;
     fill_straight(m, 0xD00, 8);
     m.write_word(0xE00, addi(7, 7));
     m.launch(1u << 3, 0xD00);
     m.step();
     REQUIRE(m.dut.fd_valid_q == 1);
+    REQUIRE(m.dut.fd_pc_q == 0xD00u);
 
     fetch_tb::drive_redirect(m.dut, 3, 0xE00);
     m.dut.eval();
-    CHECK(m.go() == false);
-    CHECK(m.dut.skip_all_full == 1);
+    CHECK(m.dut.fd_live == 0);
+    CHECK(m.go());
+    CHECK(m.dut.skip_all_full == 0);
     CHECK(m.dut.skip_backpressure == 0);
+    CHECK(m.dut.im_raddr == word_index(0xD04));   // stale
     m.step();
     fetch_tb::clear_redirect(m.dut);
     m.dut.eval();
-    CHECK(m.dut.fd_valid_q == 0);
+    CHECK(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.fd_pc_q == 0xD04u);
+    CHECK(m.dut.fd_live == 0);
     // The next cycle fetches the resolved target — one cycle of shadow, not
     // two.
     CHECK(m.go());
     CHECK(m.dut.im_raddr == word_index(0xE00));
+    m.steps(2);
+    CHECK(m.count_enrolled(3, 0xD00u) == 0);
+    CHECK(m.count_enrolled(3, 0xD04u) == 0);
+    CHECK(m.count_enrolled(3, 0xE00u) == 1);
 }
 
 TEST_CASE("FetchUnitL1: a redirect coincident with the same warp's retirement",
           "[rtl][fetch_unit][l1]") {
     // Two independent transients naming one warp in one cycle: §4.2 point 3's
-    // redirect and §6.5's retirement pulse. Both mask the scan through the same
-    // merged kill one-hot and they must compose — the warp is skipped, the
-    // shadow clear still goes back (the scheduler's shadow bit is not the
-    // residency bit and must not be left set), and the residency bit clears at
-    // the edge.
+    // redirect and §6.5's retirement pulse. They must compose — the standing
+    // word and the one this cycle's already-committed pick fetches are both
+    // dead, the shadow clear still goes back (the scheduler's shadow bit is
+    // not the residency bit and must not be left set), and the residency bit
+    // clears at the edge.
     Fu m;
     fill_straight(m, 0xF00, 16);
     m.launch(0x14u, 0xF00);  // warps 2 and 4
@@ -773,16 +865,18 @@ TEST_CASE("FetchUnitL1: a redirect coincident with the same warp's retirement",
     fetch_tb::drive_deact(m.dut, static_cast<int>(fw));
     m.dut.eval();
     CHECK(static_cast<uint32_t>(m.dut.rdz_clear) == (1u << fw));
-    CHECK(static_cast<uint32_t>(m.dut.kill_oh_q) == (1u << fw));
     CHECK(m.go());
     m.step();
     fetch_tb::clear_redirect(m.dut);
     fetch_tb::clear_deact(m.dut);
     m.dut.eval();
     CHECK(m.dut.fd_valid_q == 1);
-    CHECK(m.dut.fd_warp_q == other);
+    CHECK(m.dut.fd_warp_q == fw);
+    CHECK(m.dut.fd_live == 0);
     CHECK(static_cast<uint32_t>(m.dut.active_q) == (1u << other));
-    // The retired warp is never fetched again.
+    // Nothing of the retired warp is ever ENROLLED, which is the claim that
+    // matters: it is out of the residency plane from this edge, and both words
+    // it had in flight were dead.
     m.steps(24);
     for (const auto& e : m.taken()) CHECK(e.first == other);
 }
@@ -905,18 +999,25 @@ TEST_CASE("FetchUnitL1: the round-robin pointer advances while no warp is reside
 
 TEST_CASE("FetchUnitL1: the round-robin pointer advances through a redirect-only cycle",
           "[rtl][fetch_unit][l1]") {
-    // A cycle whose only event is a redirect that masks the sole candidate:
-    // no fetch, no hold, and the pointer must still move.
+    // A cycle whose only event is a redirect on the scan's first candidate:
+    // that warp still wins the slot (its word is dead), and the pointer must
+    // move all the same.
     Fu m;
     fill_straight(m, 0x1900, 8);
     m.launch(0xFFu, 0x1900);
+    REQUIRE(m.scan_ptr() == 1u);
     fetch_tb::drive_redirect(m.dut, 1, 0x1900);
     m.dut.eval();
     m.step();
     fetch_tb::clear_redirect(m.dut);
     m.dut.eval();
-    // The pointer moved past warp 1 even though warp 1 was skipped, so warp 2
-    // wins now and warp 1 does not get a second chance until the wrap.
+    CHECK(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.fd_warp_q == 1);
+    CHECK(m.dut.fd_live == 0);
+    // The pointer moved on regardless, so the NEXT scan starts at warp 2 and
+    // warp 1 does not get a second chance until the wrap.
+    REQUIRE(m.scan_ptr() == 2u);
+    m.step();
     CHECK(m.dut.fd_valid_q == 1);
     CHECK(m.dut.fd_warp_q == 2);
 }
@@ -948,7 +1049,8 @@ TEST_CASE("FetchUnitL1: the pick is the pointer-order scan over every pointer an
     // enter), so the capacity gate itself removes just-picked warps from the
     // next cycle's eligible set and `occ_q` can no longer steer the live
     // vector independently of the pick. The pick's logic reads only `elig_q`,
-    // `kill_oh_q` and the pointer plane, none of which depends on the depth,
+    // the pointer plane and its precomputed partials, none of which depends on
+    // the depth,
     // and at every depth the bound checker still compares the plane against a
     // rotating scan on every cycle of every arm.
     if (kDepth < 3) return;
@@ -1552,13 +1654,15 @@ TEST_CASE("FetchUnitL1: a PC past the top of the image aliases into it",
 // CLAIM 10 — residency (§6.2 step 4, §6.5, §6.6) at its corners.
 // ===========================================================================
 
-TEST_CASE("FetchUnitL1: retiring the warp standing in the fetch register keeps its word",
+TEST_CASE("FetchUnitL1: retiring a warp discards the words it still has in flight",
           "[rtl][fetch_unit][l1]") {
-    // §6.5 excludes an inactive warp from the fetch round-robin — and says
-    // nothing about the word already fetched for it, because §4.2's only
-    // discard is the redirect flush. A retirement is therefore NOT a flush:
-    // the standing word is still enrolled, and the ECALL that retired the warp
-    // is by construction older than it.
+    // §6.5 excludes an inactive warp from the fetch round-robin. The word
+    // already fetched for it is dead code by construction — the ECALL that
+    // retired the warp is older than it, so nothing after that ECALL will ever
+    // execute — and so is the word this cycle's already-committed pick may
+    // still fetch for it. Both are discarded rather than enrolled, which is
+    // what keeps a terminated warp's buffer from carrying entries no scheduler
+    // will ever issue.
     Fu m;
     fill_straight(m, 0x2800, 16);
     m.launch(0x42u, 0x2800);  // warps 1 and 6
@@ -1570,19 +1674,20 @@ TEST_CASE("FetchUnitL1: retiring the warp standing in the fetch register keeps i
 
     fetch_tb::drive_deact(m.dut, static_cast<int>(w));
     m.dut.eval();
-    // The register is untouched by the retirement, and the word is enrolled.
+    // The register's Q is untouched by the retirement -- masking is at the
+    // consumers -- but the word it holds is no longer live.
     CHECK(m.dut.fd_valid_q == 1);
-    CHECK(m.dut.fd_live == 1);
+    CHECK(m.dut.fd_live == 0);
     CHECK(m.dut.fd_warp_q == w);
     CHECK(m.dut.fd_pc_q == pc);
     m.step();
     fetch_tb::clear_deact(m.dut);
     m.dut.eval();
-    CHECK(m.count_enrolled(w, pc) == 1);
+    CHECK(m.count_enrolled(w, pc) == 0);
     CHECK(static_cast<uint32_t>(m.dut.active_q) == (1u << other));
-    // But no further fetch for it, ever.
+    // Nothing of the retired warp is enrolled, then or ever.
     m.steps(30);
-    CHECK(m.count_enrolled(w, pc + 4u) == 0);
+    CHECK(m.walk(w).empty());
     m.check_straight_walk(other, 0x2800);
 }
 

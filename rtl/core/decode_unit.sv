@@ -16,12 +16,15 @@
 //   doom mask, low for a word the redirect or a squashed prefetch has
 //   invalidated, so a doomed word never enters this unit at all.
 //
-//   PUSH FACE OUT (the write port of `instr_buffer`, §4.2). `push_valid` /
-//   `push_warp` / `push_entry` / `push_pend_bits` are COMBINATIONAL off the
-//   `dq` rank and the pending slot, because the buffer's flops ARE this
-//   stage's output register: a word standing on `fd_instr_q` during cycle N
-//   is an `ib_entry_t` in the buffer at cycle N+1's edge. TWO registered
-//   edges — the rank and the buffer.
+//   PUSH FACE OUT (the write port of `instr_buffer`, §4.2). `push_oh` /
+//   `push_entry` / `push_pend_bits` are COMBINATIONAL off the `dq` rank and
+//   the pending slot, because the buffer's flops ARE this stage's output
+//   register: a word standing on `fd_instr_q` during cycle N is an
+//   `ib_entry_t` in the buffer at cycle N+1's edge. TWO registered edges —
+//   the rank and the buffer.
+//
+//   THE ACCEPT IS A ONE-HOT, not a valid plus a warp index, and that is a
+//   timing decision rather than a taste one — see THE PUSH ONE-HOT below.
 //
 //   FETCH-SCAN EXPORTS OUT. `busy_q` is the pending slot's valid bit read
 //   straight off the flop (REGISTERED backward). `dq_oh_q` / `pend_oh_q` are
@@ -127,6 +130,40 @@
 // rather than letting it push after the one-hot has fallen.
 //
 // ---------------------------------------------------------------------
+// THE PUSH ONE-HOT
+//
+// `push_oh[w]` is "this cycle's push lands in warp w's buffer", and it is ONE
+// adaptive LUT of five REGISTERED inputs:
+//
+//     push_oh[w] = (pend_oh_q[w] | (dq_oh_q[w] & ~busy_q))
+//                  & ~full_q[w] & ~rdr_oh_q[w]
+//
+// It is EXACT against the scalar form it replaces, term for term, because
+// both staging one-hots carry their own emptiness (THE IN-FLIGHT EXPORTS
+// below): `pend_oh_q[w]` asserts only when the slot is occupied AND its warp
+// is w, so under it `full_q[w]` IS `pend_full`, `rdr_oh_q[w]` IS the doom bit
+// `pend_live` tests, and the product is `push_pend` restricted to w. The `dq`
+// arm is the same statement under `!busy_q` (= `!pend_valid_q`), and the two
+// arms are DISJOINT because the first needs `pend_valid_q` set and the second
+// needs it clear, so `push_oh` is one-hot-or-zero by construction.
+//
+// WHY THE ONE-HOT IS THE POINT. The scalar form put a chain in front of every
+// entry flop in the buffer: an eight-wide AND-OR for the doom test, a scalar
+// accept, then a warp DECODE of that accept inside the buffer, then the write
+// select — four lookups and two wide fan-out hops on a path launched by the
+// registered redirect. The per-warp product answers the same question with no
+// reduction and no decode, because the question was already per warp: the
+// buffer's write select becomes `push_oh[w] & wr_oh[w][i]` directly, so the
+// redirect reaches an entry flop through TWO lookups. The eight-wide AND-OR
+// forms survive only where the bookkeeping genuinely needs a scalar —
+// `pend_valid_d` and `pend_load`, whose consumers are single flops.
+//
+// There is no `push_valid` and no `push_warp`. Nothing needs either: the
+// buffer's only reads of them were the decode this replaces, and the binary
+// warp index the §8 compares use is each slot's OWN `dq_warp_q` /
+// `pend_warp_q`, never the pushed one.
+//
+// ---------------------------------------------------------------------
 // THE IN-FLIGHT EXPORTS (§4.2 fetch eligibility)
 //
 // A held entry is one instruction already taken out of the stream and owed a
@@ -168,9 +205,9 @@
 // and doom reads in the body. The producer's contract that `fd_oh_q` is the
 // one-hot of `fd_warp_q` is what makes the rank's load arm exact in the same
 // way — the unit uses the one-hot for every per-warp answer and the binary
-// index only for `push_warp` and the §8 warp compares, so the two cannot
-// drift inside this unit, and a producer that broke the pairing would
-// under-count this rank in its own scan.
+// index only for the §8 warp compares, so the two cannot drift inside this
+// unit, and a producer that broke the pairing would under-count this rank in
+// its own scan.
 //
 // ---------------------------------------------------------------------
 // THE §8 PENDING BITS THAT RIDE WITH THE PUSHED ENTRY
@@ -355,8 +392,7 @@ module decode_unit #(
     // ---- instruction-buffer push face out (the buffer's write port) -------
     // Combinational off the rank and the pending slot; the buffer's flops are
     // this stage's output register (header).
-    output logic                             push_valid,
-    output logic [WARP_W-1:0]                push_warp,
+    output logic [NUM_WARPS-1:0]             push_oh,
     output issue_pkg::ib_entry_t             push_entry,
     output logic [issue_pkg::IB_PEND_W-1:0]  push_pend_bits,
 
@@ -629,8 +665,6 @@ module decode_unit #(
     logic pend_doom;
     logic pend_live;
     logic pend_full;
-    logic push_pend;     // the pending entry is accepted this cycle
-    logic push_fresh;    // the rank's entry is accepted this cycle
     logic pend_load;     // the rank's entry is refused and enters the slot
     logic pend_valid_d;
     logic dq_valid_d;
@@ -652,13 +686,17 @@ module decode_unit #(
     assign dq_live   = dq_valid_q   && !dq_doom;
     assign pend_live = pend_valid_q && !pend_doom;
 
-    // Each candidate meets its OWN fullness answer.
-    assign push_pend  = pend_live && !pend_full;
-    assign push_fresh = dq_live && !pend_valid_q && !dq_full;
     assign pend_load  = dq_live && !pend_valid_q &&  dq_full;
 
-    assign push_valid = push_pend || push_fresh;
-    assign push_warp  = pend_valid_q ? pend_warp_q : dq_warp_q;
+    // The push face's accept, per warp and in one lookup (header). The scalar
+    // `push_pend` / `push_fresh` pair this replaces is recoverable as
+    // `|push_oh`, and nothing needs it.
+    always_comb begin
+        for (int unsigned w = 0; w < NUM_WARPS; w++) begin
+            push_oh[w] = (pend_oh_q[w] | (dq_oh_q[w] & ~busy_q))
+                         & ~full_q[w] & ~rdr_oh_q[w];
+        end
+    end
 
     assign pend_valid_d = (pend_live && pend_full) || pend_load;
     // The rank drains in every cycle `busy_q` is clear and freezes in every
@@ -707,14 +745,45 @@ module decode_unit #(
     logic legal;
     logic dec_invalid;
 
-    assign legal = t_op_alu_q || t_op_md_q || t_opimm_i_q || t_opimm_sh_q ||
-                   t_lui_q || t_auipc_q || t_jal_q || t_jalr_q ||
-                   t_branch_q || t_load_q || t_store_q || t_fence_q ||
-                   t_ecall_q || t_ebreak_q || t_csr_q || t_tmma_q ||
-                   t_tmemrd_q || t_tmemz_q || t_twait_q || t_setrpc_q ||
-                   t_join_q || t_tlookup_q || t_sfu_q || t_barrier_q ||
-                   t_tmembase_q || t_shldw_q || t_tmemld_q || t_cpasync_q ||
-                   t_cpshape_q || t_cpwait_q || t_shst_q;
+    // `legal` IS THE OR OF THE 31 TERMS, IN TWO LEVELS AND NO MORE. Left to
+    // itself the synthesizer picks its own tree for a 31-input disjunction and
+    // is free to reach for whatever sub-OR of the same terms already exists —
+    // an IMMEDIATE SELECT, say, which is a two-term OR of the very same flops
+    // — and building on one of those costs a level that a balanced tree does
+    // not: the term arrives at a partial that was sized for a different job,
+    // and the partial arrives at another. So the partials are written HERE, at
+    // the width a six-input lookup holds, and KEPT, which is what stops the
+    // sharing: no group below is the same function as any select in the map,
+    // and the final disjunction reads six nodes. Two levels from the rank to
+    // `dec_invalid`, for every one of the 31 terms.
+    //
+    // The groups are the term list in source order, six then five, and their
+    // membership carries no meaning at all — the function is a disjunction and
+    // any partition of it computes the same thing. Six groups rather than five
+    // is what keeps EVERY group inside one lookup: five would need a group of
+    // seven, and one of six with a single-term partner would put a kept
+    // buffer in front of that term instead of a lookup it shares.
+    localparam int unsigned LEG_NGRP = 6;
+
+    (* keep = 1 *) logic [LEG_NGRP-1:0] legal_part;
+
+    assign legal_part[0] = t_op_alu_q || t_op_md_q || t_opimm_i_q ||
+                           t_opimm_sh_q || t_lui_q || t_auipc_q;
+    assign legal_part[1] = t_jal_q || t_jalr_q || t_branch_q || t_load_q ||
+                           t_store_q;
+    assign legal_part[2] = t_fence_q || t_ecall_q || t_ebreak_q || t_csr_q ||
+                           t_tmma_q;
+    assign legal_part[3] = t_tmemrd_q || t_tmemz_q || t_twait_q ||
+                           t_setrpc_q || t_join_q;
+    assign legal_part[4] = t_tlookup_q || t_sfu_q || t_barrier_q ||
+                           t_tmembase_q || t_shldw_q;
+    assign legal_part[5] = t_tmemld_q || t_cpasync_q || t_cpshape_q ||
+                           t_cpwait_q || t_shst_q;
+
+    assign legal = |legal_part;
+    // The complement rides INTO the consumers rather than standing as a
+    // lookup of its own: an inversion is free at a lookup's input, so
+    // `dec_invalid` and `legal` are the same second level.
     assign dec_invalid = !legal;
 
     // The ARITH function code. funct3 selects the base function and funct7

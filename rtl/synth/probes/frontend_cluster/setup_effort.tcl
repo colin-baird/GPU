@@ -39,7 +39,6 @@ set_global_assignment -name PHYSICAL_SYNTHESIS_EFFORT EXTRA
 set_global_assignment -name SYSTEMVERILOG_FILE dispatch_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE issue_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_sdp.sv
-set_global_assignment -name SYSTEMVERILOG_FILE prio_lowest_oh.sv
 set_global_assignment -name SYSTEMVERILOG_FILE fetch_unit.sv
 set_global_assignment -name SYSTEMVERILOG_FILE instr_mem.sv
 set_global_assignment -name SYSTEMVERILOG_FILE decode_unit.sv

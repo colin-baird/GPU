@@ -9,7 +9,11 @@
 // Three faces, each with its timing_discipline.md classification:
 //
 //   PUSH (REGISTERED forward, from decode). One entry per cycle, naming its
-//   target warp. It lands in the lowest free slot of that warp.
+//   target warp as a ONE-HOT-or-zero. It lands in the lowest free slot of
+//   that warp. The one-hot rather than a valid plus an index is decode's
+//   timing decision and this unit's gain: `push_oh` IS the per-warp write
+//   enable, so the accept reaches the write select with no decode in between
+//   (`decode_unit`'s header).
 //
 //   HEAD (REGISTERED forward, to the scheduler). TWO entries per warp —
 //   `hd0_*` the head, `hd1_*` the one behind it — because the issue path is
@@ -189,8 +193,7 @@ module instr_buffer #(
     // ---- decode push face in (REGISTERED forward, §4.2) --------------------
     // One decoded instruction per cycle from the decode stage, naming the warp
     // it belongs to. Gated upstream by `full_q` below.
-    input  logic                                       push_valid,
-    input  logic [WARP_W-1:0]                          push_warp,
+    input  logic [NUM_WARPS-1:0]                       push_oh,
     input  issue_pkg::ib_entry_t                       push_entry,
     // The §8 pending bits of the pushed entry's three register fields, formed
     // by the decode stage from this unit's own pre-read rank and maintained
@@ -335,9 +338,10 @@ module instr_buffer #(
     // a plain packed array rather than an array of structs.
     assign push_bits = push_entry;
 
-    assign push_here  = push_valid ? (WARP_ONE << push_warp)
-                                   : {NUM_WARPS{1'b0}};
-    // The redirect arrives already decoded, so the flush enable is the port.
+    // Both the accept and the redirect arrive already decoded, so each is the
+    // per-warp enable directly: no compare and no shift stands between either
+    // port and the flops it gates.
+    assign push_here  = push_oh;
     assign flush_here = flush_oh;
 
     // ---- the write select, with both pop cases precomputed ----------------

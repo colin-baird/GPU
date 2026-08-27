@@ -47,15 +47,15 @@
 //
 //     rdr_valid_q / rdr_oh_q / rdr_tgt_q   the redirect, one cycle late
 //     deact_oh_q                           the retirement, one cycle late
-//     kill_oh_q = rdr_oh_q | deact_oh_q    the two merged, for the fetch scan
 //
-// Every consumer downstream — the PC write, the doomed word, the scan mask,
-// the buffer flush, the pending drop, the residency clear — reads a flop, and
-// the fetch scan reads the merged one-hot so its pick is two lookup levels
-// deep. The price is stated plainly: the front end applies a redirect ONE
-// CYCLE AFTER the ALU asserts it. In that cycle the redirected warp may be
-// fetched once more from its stale PC; that word is doomed when the
-// registered redirect stands (fetch_unit's header), so it is never enrolled.
+// Every consumer downstream — the PC write, the doomed word, the buffer
+// flush, the pending drop, the residency clear — reads a flop. The price is
+// stated plainly: the front end applies a redirect ONE CYCLE AFTER the ALU
+// asserts it, and the fetch stage's pick is committed a further cycle ahead of
+// that, so the redirected (or retiring) warp may be fetched once more from its
+// stale PC while the registered transient stands. Every such word is doomed at
+// its arrival (fetch_unit's header), so none is ever enrolled; the cost is one
+// fetch slot, and only when that warp wins the pick in that cycle.
 // `rdz_clear` acquires the same registered timing — the scheduler sees the
 // branch shadow clear one cycle later than the resolve, which is
 // conservative: it keeps the warp out of issue for one extra cycle and
@@ -193,19 +193,16 @@ module frontend_cluster #(
     logic [NUM_WARPS-1:0] rdr_oh_q;
     logic [31:0]          rdr_tgt_q;
     logic [NUM_WARPS-1:0] deact_oh_q;
-    logic [NUM_WARPS-1:0] kill_oh_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             rdr_valid_q <= 1'b0;
             rdr_oh_q    <= '0;
             deact_oh_q  <= '0;
-            kill_oh_q   <= '0;
         end else begin
             rdr_valid_q <= rdr_valid;
             rdr_oh_q    <= rdr_oh_d;
             deact_oh_q  <= deact_oh_d;
-            kill_oh_q   <= rdr_oh_d | deact_oh_d;
         end
     end
 
@@ -246,7 +243,6 @@ module frontend_cluster #(
         .rdr_valid_q       (rdr_valid_q),
         .rdr_oh_q          (rdr_oh_q),
         .rdr_tgt_q         (rdr_tgt_q),
-        .kill_oh_q         (kill_oh_q),
         .rdz_clear         (rdz_clear),        // = rdr_oh_q
         .busy_q            (busy_q),
         .dq_oh_q           (dq_oh_q),

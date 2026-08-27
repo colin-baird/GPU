@@ -141,23 +141,12 @@ void tick(Dut& dut) {
     dut.eval();
 }
 
-// `kill_oh_q` is the producer's merge of the two transients that mask a warp
-// out of the scan of the cycle they stand on. The unit's contract is that it
-// equals their OR, so it is formed here from whatever the two one-hot pins
-// currently hold rather than at each driver.
-template <typename Dut>
-void refresh_kill(Dut& dut) {
-    dut.kill_oh_q = static_cast<std::decay_t<decltype(dut.kill_oh_q)>>(dut.rdr_oh_q |
-                                                        dut.deact_oh_q);
-}
-
 // The branch redirect, in its registered one-hot form.
 template <typename Dut>
 void drive_redirect(Dut& dut, int warp, uint32_t target) {
     dut.rdr_valid_q = 1;
     dut.rdr_oh_q = static_cast<std::decay_t<decltype(dut.rdr_oh_q)>>(1u << warp);
     dut.rdr_tgt_q = target;
-    refresh_kill(dut);
 }
 
 template <typename Dut>
@@ -165,20 +154,17 @@ void clear_redirect(Dut& dut) {
     dut.rdr_valid_q = 0;
     dut.rdr_oh_q = 0;
     dut.rdr_tgt_q = 0;
-    refresh_kill(dut);
 }
 
 // The ECALL retirement pulse (spec 6.5), in its registered one-hot form.
 template <typename Dut>
 void drive_deact(Dut& dut, int warp) {
     dut.deact_oh_q = static_cast<std::decay_t<decltype(dut.deact_oh_q)>>(1u << warp);
-    refresh_kill(dut);
 }
 
 template <typename Dut>
 void clear_deact(Dut& dut) {
     dut.deact_oh_q = 0;
-    refresh_kill(dut);
 }
 
 // Park every `fetch_unit` control input in its idle state. `occ_q` idles
@@ -193,7 +179,6 @@ void idle_fetch_pins(Dut& dut) {
     dut.rdr_valid_q = 0;
     dut.rdr_oh_q = 0;
     dut.rdr_tgt_q = 0;
-    dut.kill_oh_q = 0;
     dut.busy_q = 0;
     dut.dq_oh_q = 0;
     dut.pend_oh_q = 0;

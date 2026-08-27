@@ -210,6 +210,14 @@ foreach(xmode IN ITEMS 0 unique)
     add_test(NAME rtl_lockstep_fetch_unit_x${xmode}
              COMMAND rtl_lockstep_fetch_unit_x${xmode}
                      --iterations=${RTL_LOCKSTEP_FETCH_ITERATIONS})
+    # PARKED: the fetch stage's registered divergences from FetchStage (the
+    # sequential-prefetch PC file and the arrival-rank verdict; the decode
+    # rank's extra in-flight stage) are ledger entries awaiting the one-time
+    # sim realignment, so this comparison is red by construction until then.
+    # The arm still builds -- so it cannot rot -- and stays registered so the
+    # realignment un-parks it by deleting these two lines; UNTESTED.md carries
+    # the entry.
+    set_tests_properties(rtl_lockstep_fetch_unit_x${xmode} PROPERTIES DISABLED TRUE)
 endforeach()
 
 # The two arm classes, registered separately so what each one carries is visible

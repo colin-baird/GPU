@@ -62,7 +62,6 @@ module fetch_unit_sva
     input logic                               rdr_valid_q,
     input logic [NUM_WARPS-1:0]               rdr_oh_q,
     input logic [31:0]                        rdr_tgt_q,
-    input logic [NUM_WARPS-1:0]               kill_oh_q,
     input logic [NUM_WARPS-1:0]               rdz_clear,
 
     input logic                               busy_q,
@@ -93,9 +92,11 @@ module fetch_unit_sva
     // reads in place of scanning it; the relation is pinned to the pointer
     // below, so the scan identity can be stated against the pointer alone.
     input logic [WARP_W-1:0]                  rr_q,
-    input logic [NUM_WARPS-1:0][NUM_WARPS-1:0] prio_q,
     input logic [NUM_WARPS-1:0]               sel_oh,
-    input logic [NUM_WARPS-1:0]               elig_q
+    input logic [NUM_WARPS-1:0]               elig_q,
+    // §4.2's direction verdict, decoded at the image's own edge one cycle
+    // ahead of the word it describes.
+    input logic                               arr_taken_raw_q
 );
 
     localparam int unsigned AW = $clog2(IMEM_WORDS);
@@ -112,13 +113,31 @@ module fetch_unit_sva
     assign aged = (age_q == 2'd3);
 
     // ---- the boundary's derived terms, restated at the port ----------------
+    logic [NUM_WARPS-1:0] rdr_oh_p_q;
+    logic [NUM_WARPS-1:0] deact_oh_p_q;
+    logic [NUM_WARPS-1:0] kill_win_c;
     logic doomed_rdr_c;
     logic hold_c;
     logic picked_c;
     // The hold one cycle back, read by both the eligibility model (the fetch
     // term) and the arrival rank's qualifier.
     logic hold_p_q;
-    assign doomed_rdr_c = fd_valid_q && (|(fd_oh_q & rdr_oh_q));
+    // The two-cycle transient window, re-derived here rather than read out of
+    // the unit: a warp whose redirect or retirement stands is not masked out
+    // of the pick (the pick's inputs were committed before the transient was
+    // known), so BOTH the word already standing and the word that cycle's
+    // fetch may still issue have to be retired.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            rdr_oh_p_q   <= '0;
+            deact_oh_p_q <= '0;
+        end else begin
+            rdr_oh_p_q   <= rdr_oh_q;
+            deact_oh_p_q <= deact_oh_q;
+        end
+    end
+    assign kill_win_c   = rdr_oh_q | rdr_oh_p_q | deact_oh_q | deact_oh_p_q;
+    assign doomed_rdr_c = fd_valid_q && (|(fd_oh_q & kill_win_c));
     assign hold_c       = busy_q && fd_live;
     assign picked_c     = im_ren && !skip_all_full;
 
@@ -134,8 +153,6 @@ module fetch_unit_sva
     // The two transients that mask the scan arrive merged. If the merge were
     // wrong the unit would fetch a warp the machine has just redirected or
     // retired, and nothing else in this file would notice.
-    p_kill_is_the_merge: assert property (@(posedge clk) disable iff (!rst_n)
-        kill_oh_q == (rdr_oh_q | deact_oh_q));
     p_rdr_valid_matches_oh: assert property (@(posedge clk) disable iff (!rst_n)
         rdr_valid_q == (|rdr_oh_q));
     p_rdr_onehot0: assert property (@(posedge clk) disable iff (!rst_n)
@@ -171,9 +188,12 @@ module fetch_unit_sva
         fd_oh_q == fd_oh_model);
 
     // ---- the priority relation is the pointer's scan order -----------------
-    // `prio_q[w][v]` claims "v precedes w in this cycle's scan order". The
-    // model below computes each warp's scan POSITION by rotation and compares
-    // positions, which is the definition §4.2's scan is stated in.
+    // The pick reads `pblk_q[w]`, a REDUCTION of "somebody eligible precedes
+    // me" that was committed at the previous edge. The model below computes
+    // each warp's scan POSITION by rotation and compares positions, which is
+    // the definition §4.2's scan is stated in, and the reduction over it is
+    // then compared against the partials outright — a divergence would make
+    // the pick answer a scan order the pointer never had.
     logic [NUM_WARPS-1:0][NUM_WARPS-1:0] prio_model;
     always_comb begin
         int unsigned pos [NUM_WARPS];
@@ -188,8 +208,21 @@ module fetch_unit_sva
             end
         end
     end
-    p_prio_plane_is_the_scan_order: assert property (@(posedge clk) disable iff (!rst_n)
-        prio_q == prio_model);
+    // The pick's precomputed partials are not read here; the pick they feed is.
+    // `pblk_q[w]` is consumed ONLY as `elig_q[w] && !|pblk_q[w]` on the same
+    // cycle, so comparing that expression against the plane covers every way a
+    // partial can be wrong and observable, and it does so at the port the rest
+    // of the unit reads rather than at an internal the checker would have to
+    // be told the width of.
+    logic [NUM_WARPS-1:0] mdl_pblk;
+    always_comb begin
+        for (int unsigned w = 0; w < NUM_WARPS; w++) begin
+            mdl_pblk[w] = |(elig_q & prio_model[w]);
+        end
+    end
+
+    p_pick_partials_match_the_plane: assert property (@(posedge clk) disable iff (!rst_n)
+        aged |-> (sel_oh == (elig_q & ~mdl_pblk)));
 
     // =======================================================================
     // The skip / fetch partition and the hold's guard (§4.2)
@@ -213,8 +246,14 @@ module fetch_unit_sva
     p_rdz_is_the_redirect_onehot: assert property (@(posedge clk) disable iff (!rst_n)
         rdz_clear == rdr_oh_q);
     // A redirected warp's word standing in the fetch register is dead.
-    p_redirect_dooms_its_word: assert property (@(posedge clk) disable iff (!rst_n)
+    p_transient_dooms_its_word: assert property (@(posedge clk) disable iff (!rst_n)
         doomed_rdr_c |-> !fd_live);
+    // Stated separately for the SECOND cycle of each window, because that is
+    // the one the reshaped pick made necessary: the word standing while a
+    // warp's redirect or retirement is one cycle old is the word that warp's
+    // unmasked pick fetched, and it must not reach decode.
+    p_stale_pick_word_is_not_live: assert property (@(posedge clk) disable iff (!rst_n)
+        (|(fd_oh_q & (rdr_oh_p_q | deact_oh_p_q))) |-> !fd_live);
     // Liveness is a mask on the valid, never a source of one.
     p_live_implies_valid: assert property (@(posedge clk) disable iff (!rst_n)
         fd_live |-> fd_valid_q);
@@ -338,9 +377,10 @@ module fetch_unit_sva
                        && (rdr_p_q[w] || ((s_next + 1) <= int'(IB_DEPTH)));
         end
     end
-    // The two transients are applied live: §4.2 point 4's redirected warp and
-    // §6.5's retiring warp are both out of THIS cycle's scan.
-    assign mdl_live = mdl_elig & ~kill_oh_q;
+    // Nothing is applied live: the pick reads eligibility alone, and a warp
+    // whose transient is standing is still in this cycle's scan (the word it
+    // wins is doomed instead).
+    assign mdl_live = mdl_elig;
 
     p_elig_matches_the_gate: assert property (@(posedge clk) disable iff (!rst_n)
         aged |-> (elig_q == mdl_elig));
@@ -536,6 +576,16 @@ module fetch_unit_sva
     assign mdl_next  = !mdl_taken ? (prev_pc + 32'd4)
                      : mdl_is_jal ? (prev_pc + mdl_imm_j)
                                   : (prev_pc + mdl_imm_b);
+
+    // THE PRE-DECODED DIRECTION BIT IS PINNED TO THE WORD ITSELF. It is
+    // decoded from `im_rdata_q` a cycle before the same map could be applied
+    // to `arr_word_q`, so the two are the same function of the same bits at
+    // different ranks and a divergence between them would steer the PC file
+    // somewhere the exported verdict never claimed. `mdl_taken` here is this
+    // checker's own decode of the word that stood last cycle, so the pin is a
+    // comparison against an independent map rather than against the unit's.
+    p_taken_bit_matches_the_word: assert property (@(posedge clk) disable iff (!rst_n)
+        aged |-> (arr_taken_raw_q == mdl_taken));
 
     p_verdict_matches_model: assert property (@(posedge clk) disable iff (!rst_n)
         arr_stands |-> ((arr_taken == mdl_taken) && (arr_next_pc == mdl_next)));

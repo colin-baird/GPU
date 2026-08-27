@@ -376,55 +376,67 @@ TEST_CASE("FetchUnit: an empty or doomed fetch register refills while decode is 
     CHECK(m.dut.im_ren == 0);
 
     // A redirect on that warp dooms the word. The register is no longer live,
-    // so the stall lifts in the same cycle -- and the redirected warp is
-    // killed out of the scan, so the scan takes warp 7 instead.
+    // so the stall lifts in the same cycle. The redirected warp is NOT masked
+    // out of this cycle's scan -- the pick was committed before the redirect
+    // was known -- so it wins the slot it was already going to win and fetches
+    // once more from its stale address. That word is dead as well.
     fetch_tb::drive_redirect(m.dut, 2, 0x900);
     m.dut.eval();
     CHECK(m.dut.fd_live == 0);
     CHECK(m.dut.skip_backpressure == 0);
     CHECK(m.go());
     CHECK(m.dut.rdz_clear == (1u << 2));
-    CHECK(m.dut.im_raddr == m.word_addr(0x500));
+    CHECK(m.dut.im_raddr == m.word_addr(0x504));
     m.step();
     fetch_tb::clear_redirect(m.dut);
     m.dut.busy_q = 0;
     m.dut.eval();
     CHECK(m.dut.fd_valid_q == 1);
-    CHECK(m.dut.fd_warp_q == 7);
-    CHECK(m.dut.fd_pc_q == 0x500u);
+    CHECK(m.dut.fd_warp_q == 2);
+    CHECK(m.dut.fd_pc_q == 0x504u);
+    CHECK(m.dut.fd_live == 0);
 
-    // The redirect beat the doomed word's own PC update: warp 2 resumes at the
-    // resolved target, not at START_PC + 4.
+    // The redirect beat both dead words' PC updates: warp 2's first LIVE word
+    // is at the resolved target, not at START_PC + 4 and not at the stale
+    // address the redirect cycle fetched.
     int guard = 0;
-    while (!(m.dut.fd_valid_q && m.dut.fd_warp_q == 2) && guard++ < 32) m.step();
+    while (!(m.dut.fd_live && m.dut.fd_warp_q == 2) && guard++ < 32) m.step();
     REQUIRE(guard < 32);
     CHECK(m.dut.fd_pc_q == 0x900u);
 }
 
-TEST_CASE("FetchUnit: a redirect is same-cycle on the PC, the scan mask and the shadow clear",
+TEST_CASE("FetchUnit: a redirect dooms both the standing word and the stale fetch behind it",
           "[rtl][fetch_unit]") {
-    // Contract point 5, with the redirected warp the only resident one: the
-    // redirect must make it ineligible for its own cycle (its buffer was just
-    // flushed and its PC reset), so that cycle picks nobody at all.
+    // Contract point 5, with the redirected warp the only resident one. The
+    // pick for this cycle was committed before the redirect was known, so the
+    // warp still wins its slot and issues ONE more fetch from the address the
+    // redirect is replacing. Both that word and the one already standing are
+    // dead, and neither is ever enrolled; §4.2 point 4's "resumes at the new
+    // PC on the next round-robin slot" is met at the same cycle it always was.
     Fu m;
     m.launch(1u << 3, 0x600);
     m.step();
     REQUIRE(m.dut.fd_valid_q == 1);
     REQUIRE(m.dut.fd_warp_q == 3);
+    REQUIRE(m.dut.fd_pc_q == 0x600u);
 
     fetch_tb::drive_redirect(m.dut, 3, 0x740);
     m.dut.eval();
     CHECK(m.dut.rdz_clear == (1u << 3));
-    CHECK(m.go() == false);
-    CHECK(m.dut.skip_all_full == 1);
+    CHECK(m.dut.fd_live == 0);          // the standing word is dead
+    CHECK(m.go());                      // and the warp still wins the pick
+    CHECK(m.dut.skip_all_full == 0);
     CHECK(m.dut.skip_backpressure == 0);
+    CHECK(m.dut.im_raddr == m.word_addr(0x604));   // its stale address
     m.step();
     fetch_tb::clear_redirect(m.dut);
     m.dut.eval();
 
-    // Fetching resumes at the new PC on the next round-robin slot (§4.2
-    // point 4), and the doomed word left no trace.
-    CHECK(m.dut.fd_valid_q == 0);
+    // The stale fetch stands, dead too -- and the target goes out on this very
+    // cycle, so the target's own timing is unchanged.
+    CHECK(m.dut.fd_valid_q == 1);
+    CHECK(m.dut.fd_pc_q == 0x604u);
+    CHECK(m.dut.fd_live == 0);
     CHECK(m.dut.rdz_clear == 0u);
     CHECK(m.go());
     CHECK(m.dut.im_raddr == m.word_addr(0x740));
@@ -671,17 +683,19 @@ TEST_CASE("FetchUnit: a pop in the same cycle credits the warp a buffer slot",
 
 TEST_CASE("FetchUnit: residency is set by launch and cleared by the retirement pulse",
           "[rtl][fetch_unit]") {
-    // §6.2 step 4 and §6.5. The retirement is masked into the SAME cycle's
-    // scan, not only into the next cycle's residency: the pulse stands while
-    // the bit commits at the edge, so a fetch stage that read only the
-    // register would fetch one instruction too many.
+    // §6.2 step 4 and §6.5. The retirement clears the residency bit at its own
+    // edge, and the word the retiring warp still has in flight is dead: the
+    // ECALL that retired it is older than that word, so nothing after it will
+    // ever execute. The scan is NOT masked -- the pick was committed before
+    // the pulse was known -- so the retiring warp can still win one slot, and
+    // the word it fetches is dead too.
     Fu m;
     m.launch(0x03u, 0xD00);  // warps 0 and 1
     CHECK(m.dut.active_q == 0x03u);
     CHECK(m.dut.all_inactive == 0);
 
-    // Pointer is 1, so warp 1 would win. Retire it in the same cycle: the scan
-    // must skip it and take warp 0 instead.
+    // Pointer is 1, so warp 1 wins. Retire it in the same cycle: it still
+    // fetches, and the word it fetches is dead.
     fetch_tb::drive_deact(m.dut, 1);
     m.dut.eval();
     CHECK(m.go());
@@ -690,19 +704,24 @@ TEST_CASE("FetchUnit: residency is set by launch and cleared by the retirement p
     m.dut.eval();
     CHECK(m.dut.active_q == 0x01u);
     CHECK(m.dut.fd_valid_q == 1);
-    CHECK(m.dut.fd_warp_q == 0);
+    CHECK(m.dut.fd_warp_q == 1);
+    CHECK(m.dut.fd_live == 0);
 
-    // Retire the last one: nothing is resident, nothing is picked, and the
-    // §6.5 termination condition stands.
+    // Retire the last one. It is still in this cycle's scan, so it fetches
+    // once more -- and that word is dead as well, so nothing of either warp
+    // ever reaches decode.
     fetch_tb::drive_deact(m.dut, 0);
     m.dut.eval();
-    CHECK(m.go() == false);
-    CHECK(m.dut.skip_all_full == 1);
+    CHECK(m.go());
     m.step();
     fetch_tb::clear_deact(m.dut);
     m.dut.eval();
     CHECK(m.dut.active_q == 0u);
     CHECK(m.dut.all_inactive == 1);
+    CHECK(m.dut.fd_live == 0);
+    // From here nothing is resident, so nothing is picked at all.
+    CHECK(m.go() == false);
+    CHECK(m.dut.skip_all_full == 1);
 
     // A fresh launch brings a warp back.
     m.launch(1u << 4, 0xE00);

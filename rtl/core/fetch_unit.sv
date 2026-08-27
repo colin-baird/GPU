@@ -23,8 +23,13 @@
 //     late relative to the fabric flops, so a word leaving `im_rdata_q` must
 //     reach a capture flop within a couple of lookup levels. This module
 //     therefore captures the arriving word RAW — `arr_word_q <= im_rdata_q`,
-//     no enable, no decode, zero levels — and does every predecode from that
-//     flop on the following cycle. Nothing else reads `im_rdata_q`.
+//     no enable, no decode, zero levels — and does the immediates and the
+//     target adds from that flop on the following cycle. The single
+//     exception is §4.2's DIRECTION BIT (`arr_taken_raw_q`), decoded in two
+//     levels at the word's own edge because it is the term the squash, the
+//     hold, `fd_live`, the read enable and the eligibility precompute all
+//     stand behind; two levels is exactly the budget such a path has.
+//     Nothing else reads `im_rdata_q`.
 //
 //   - THE IMAGE'S ADDRESS MUST BE PRODUCED FROM FLOPS IN FOUR LEVELS. That is
 //     the whole reason the pick is a registered-eligibility plane rather than
@@ -49,7 +54,8 @@
 //
 //   THE ARRIVAL RANK captures the word standing on `im_rdata_q` beside the
 //   sideband that names it (`arr_word_q`, `arr_pc_q`, `arr_oh_q`,
-//   `arr_valid_q`), all raw. The NEXT cycle it predecodes that word, decides
+//   `arr_valid_q`) and, decoded from the same word, §4.2's direction bit
+//   (`arr_taken_raw_q`). The NEXT cycle it qualifies that bit into
 //   `arr_taken`, forms the target from `arr_pc_q` and the immediate, and
 //   writes the warp's `nxt_q` on a taken verdict.
 //
@@ -99,10 +105,21 @@
 //     which is why the fetch term is the pick and not the register's next
 //     state. (`fd_d[w] = hold ? fd_oh_q[w] : sel_oh[w]` would count the held
 //     word twice.)
-//   SQUASH (the register's word is discarded instead of loaded into the rank,
-//     THE FETCH LOOP below). T −1. `dead[w] = fd_oh_q[w] && doomed_spec`;
-//     because `fd_oh_q` is one-hot, a redirect-doomed word can only belong to
-//     the redirected warp, so this term needs no redirect case of its own.
+//   SQUASH (the register's word is discarded instead of loaded into the rank).
+//     T −1. `dead[w] = fd_oh_q[w] && doomed`, over the WHOLE doom — the
+//     sequential squash (THE FETCH LOOP below) and the transient window (THE
+//     DOOMED WORD below) alike, since a word that never enrolls must leave the
+//     count however it died. `fd_oh_q` is one-hot, so the reduction collapses:
+//     `fd_oh_q[w] && doomed` is `fd_oh_q[w] && (kill_win_oh[w] || doomed_spec)`.
+//
+//     The transient half of that term is load-bearing on exactly ONE cycle. On
+//     the redirect's own cycle the warp's gate is overridden to 0 (below), so
+//     nothing it says matters; on the cycle AFTER, the override is gone, the
+//     buffer and both decode slots are already empty, and the only thing left
+//     in the count is the dead word the redirect cycle fetched — without this
+//     term the warp would carry a phantom entry into the cycle after that. For
+//     a RETIRING warp the term never matters either way: `act_d` has already
+//     made it ineligible, so its count is never consulted again.
 //   REDIRECT (`rdr_oh_q[w]`). The buffer is flushed, the rank and slot entries
 //     for w are dropped, the register's word is doomed, and w is killed out of
 //     this cycle's scan so it cannot be fetched: T(N+1) = 0.
@@ -151,35 +168,54 @@
 // register counts even on the cycle it is discarded; the `dead` term is what
 // removes it, at the edge it actually leaves.
 //
-// ONLY THE TRANSIENTS ARE APPLIED LIVE. A redirect and a retirement must mask
-// their warp out of the scan of the cycle they stand on — §4.2 point 4's
-// "fetching for that warp resumes at the new PC on the next round-robin slot",
-// and §6.5's exclusion of a warp being retired — and neither is known a cycle
-// ahead. Both arrive already registered and already merged, as `kill_oh_q`,
-// so the live term is one AND: `live = elig_q & ~kill_oh_q`.
+// NOTHING IS APPLIED LIVE. The gate is entirely a flop: `elig_q` is what the
+// pick reads, and a redirect or a retirement standing on this cycle reaches
+// eligibility only through `elig_d`, i.e. from the NEXT cycle. §4.2 point 4's
+// "fetching for that warp resumes at the new PC on the next round-robin slot"
+// and §6.5's exclusion of a retiring warp are met at the level that matters —
+// no word of theirs is ever enrolled — rather than by masking the scan: the
+// one fetch such a warp can still win is doomed at its arrival (THE DOOMED
+// WORD).
 //
 // ---------------------------------------------------------------------
 // THE PICK IS A POINTER-PRIORITY PLANE, TWO LEVELS DEEP
 //
 // §4.2's scan starts at the round-robin pointer and takes the first eligible
 // warp at or past it, else the first eligible overall. Equivalently: it takes
-// the live warp of least SCAN POSITION, `pos(x) = (x - rr) mod NUM_WARPS`.
-// The plane states that order as a registered relation —
+// the eligible warp of least SCAN POSITION, `pos(x) = (x - rr) mod NUM_WARPS`.
+// That order is a relation —
 //
-//     prio_q[w][v] = "v precedes w in this cycle's scan order"
+//     prio_d[w][v] = "v precedes w in the next cycle's scan order"
 //                  = pos(v) < pos(w)
 //
-// — committed from `rr_d` beside the pointer itself, because the pointer's
-// next value is known a cycle ahead (it advances unconditionally). The pick
-// is then
+// — formed from `rr_d`, because the pointer's next value is known a cycle
+// ahead (it advances unconditionally). The scan is then "eligible, and no
+// eligible warp precedes me":
 //
-//     sel_oh[w] = live[w] & ~|(live & prio_q[w])
+//     sel_oh[w] = elig_q[w] & ~|(elig_q & precedes[w])
 //
-// which is one lookup rank of AND-OR partials and one lookup to combine them:
-// TWO levels from `elig_q`, with no encoder, no rotation and no second-chance
-// select in series behind the first. The result is one-hot or all-zero — two
-// live warps cannot both lack a live predecessor, because the relation is a
+// where `precedes[w]` is that relation a cycle on. The whole of the reduction
+// on the right is PRECOMPUTED: `elig_d` and `prio_d` are both available a
+// cycle early, so the AND-OR is evaluated then
+// and committed as `pblk_q[w]` — one partial per group of warps, each a
+// single lookup over three (eligible, precedes) pairs. What is left at the
+// pick is
+//
+//     sel_oh[w] = elig_q[w] & ~pblk_q[w][0] & ~pblk_q[w][1] & ...
+//
+// ONE lookup from flops, with no encoder, no rotation and no second-chance
+// select. The address mux behind it is two more, so the image's address is
+// reached in THREE levels. The result is one-hot or all-zero — two eligible
+// warps cannot both lack an eligible predecessor, because the relation is a
 // strict total order — and it is already in warp order for the address mux.
+//
+// THE TRANSIENTS ARE NOT IN THE PICK, and cannot be: `elig_q` and the
+// partials over it are committed before the cycle's redirect and retirement
+// are known. A warp being redirected or retired therefore still stands in the
+// scan for that one cycle and may win it, fetching from an address the same
+// cycle's write is about to replace. That word is dead, and THE DOOMED WORD
+// below is what retires it; the cost is one fetch slot, and only when the
+// warp actually wins the pick in that cycle.
 //
 // `sel_warp` encodes it to binary for the fetch register's sideband only; it
 // feeds a flop and nothing on the address path.
@@ -197,6 +233,13 @@
 //      redirect retires must not write the PC it predicted.
 //   3. TAKEN ARRIVAL. The arrival rank's verdict on w's own word.
 //   4. SEQUENTIAL. A fetch of w advances w's own flop by 4.
+//
+// The first three arms are EARLY — every term in them is a flop or one lookup
+// off one — and only the fourth stands behind this cycle's pick, so the three
+// are resolved into one value and one "any of them fired" bit in parallel with
+// the pick and the pick chooses between that and the increment in a single
+// lookup per bit. The register is always enabled and the retain case rides as
+// data, so the pick reaches a LUT input and never a clock-enable net.
 //
 // Arm 4 is the guess: at the moment a fetch is issued, the previous word of
 // that warp may still be in flight, so the only address available is the
@@ -241,11 +284,28 @@
 // ---------------------------------------------------------------------
 // THE DOOMED WORD
 //
-// `doomed_rdr = |(fd_oh_q & rdr_oh_q)`. A redirected warp's word standing in
-// the fetch register is dead: its buffer is being flushed and its PC reset in
-// this same cycle, so the word can never be enrolled. `fd_live` is the
-// exported "there is a word here worth taking" — `fd_valid_q` with both dooms
-// masked — and decode gates its own rank load on it.
+// A warp whose redirect or retirement is standing has TWO dead words to
+// retire, not one, because the transient is not in the pick (THE PICK above):
+// the word already in the fetch register, and the word the same cycle's fetch
+// may still have issued from the stale address. Both are covered by widening
+// each transient to a TWO-CYCLE WINDOW —
+//
+//     kill_win_oh = rdr_oh_q | rdr_oh_q2 | deact_oh_q | deact_oh_q2
+//     doomed_rdr  = |(fd_oh_q & kill_win_oh)
+//
+// where `rdr_oh_q2` / `deact_oh_q2` are the transients one cycle later. The
+// second cycle catches EXACTLY the fetch issued during the first and nothing
+// else: on the cycle `rdr_oh_q2[w]` stands, the register holds either the
+// word fetched while `rdr_oh_q[w]` stood — which is the wrong-path word, and
+// belongs to w only if w won that pick — or a word HELD from that cycle; and
+// a held word cannot be w's, because w's word then was doomed by the live
+// term and a doomed word is never held (the hold is guarded by `fd_live`).
+//
+// A redirected warp's word is dead because its buffer is being flushed and
+// its PC reset; a retiring warp's is dead because the ECALL that retired it is
+// older than the word, so nothing after it will ever execute (§6.5). `fd_live`
+// is the exported "there is a word here worth taking" — `fd_valid_q` with
+// every doom masked — and decode gates its own rank load on it.
 //
 // The fetch register's Q does NOT change mid-cycle. Masking at every consumer
 // is the synthesis-faithful encoding of "the committed slot is treated as
@@ -355,13 +415,6 @@ module fetch_unit #(
     input  logic [NUM_WARPS-1:0]               rdr_oh_q,
     input  logic [31:0]                        rdr_tgt_q,
 
-    // ---- scan kill in (REGISTERED forward, §4.2 point 4, §6.5) ------------
-    // The two transients that must mask a warp out of the scan of the cycle
-    // they stand on, merged by the producer so this module applies ONE term to
-    // the registered eligibility plane. CONTRACT: `kill_oh_q == rdr_oh_q |
-    // deact_oh_q`.
-    input  logic [NUM_WARPS-1:0]               kill_oh_q,
-
     // ---- branch-shadow clear out (REGISTERED forward, §4.3) ---------------
     // §4.2 point 3 ends with "and the `branch_in_flight` bit is cleared" as
     // part of the fetch stage's redirect apply, so the shadow clear is this
@@ -467,6 +520,12 @@ module fetch_unit #(
 
     localparam int unsigned AW = $clog2(IMEM_WORDS);
 
+    // The pick's precomputed partials are grouped so each is ONE lookup over
+    // three (eligible, precedes) pairs, and the pick that reads them is one
+    // lookup over the eligibility bit and the group count.
+    localparam int unsigned PGRP  = 3;
+    localparam int unsigned PGRPS = (NUM_WARPS + PGRP - 1) / PGRP;
+
     localparam logic [WARP_W:0]   RR_ONE = 1;
     localparam logic [WARP_W:0]   NW_X   = (WARP_W+1)'(NUM_WARPS);
     localparam logic [WARP_W-1:0] NW_S   = WARP_W'(NUM_WARPS);
@@ -484,15 +543,23 @@ module fetch_unit #(
     logic [NUM_WARPS-1:0][31:0]           nxt_q;
     // Per-warp eligibility for THIS cycle, computed last cycle and exact.
     logic [NUM_WARPS-1:0]                 elig_q;
-    // The round-robin pointer, and the scan order it induces, as a relation:
-    // `prio_q[w][v]` is "v precedes w". Both are committed from the pointer's
-    // next value, which is known a cycle ahead (it advances unconditionally).
+    // The round-robin pointer, committed from its own next value (it advances
+    // unconditionally, so that value is known a cycle ahead).
     logic [WARP_W-1:0]                    rr_q;
-    logic [NUM_WARPS-1:0][NUM_WARPS-1:0]  prio_q;
+    // The pick's "somebody ahead of me is eligible" partials, one per group of
+    // warps, committed from `elig_d` and `prio_d` (THE PICK in the header).
+    logic [NUM_WARPS-1:0][PGRPS-1:0]      pblk_q;
+    // The two transients, one cycle later, so each covers the two-cycle window
+    // THE DOOMED WORD describes.
+    logic [NUM_WARPS-1:0]                 rdr_oh_q2;
+    logic [NUM_WARPS-1:0]                 deact_oh_q2;
     // The arrival rank's raw capture of the word standing in the fetch
     // register, and the sideband that names it.
     logic [31:0]                          arr_word_q;
     logic [31:0]                          arr_pc_q;
+    // §4.2's direction verdict on that word, decoded at the image's own edge
+    // rather than a cycle behind it (the arrival rank, below).
+    logic                                 arr_taken_raw_q;
     logic [NUM_WARPS-1:0]                 arr_oh_q;
     logic                                 arr_valid_q;
     // "The word standing in the fetch register is NEW this cycle", so a held
@@ -514,9 +581,11 @@ module fetch_unit #(
     // The arrival rank: the raw capture (header)
     // =========================================================================
 
-    // Zero levels between the image's read register and these flops: no
-    // enable, no decode, no select. Everything about the word is decided from
-    // `arr_word_q` on the following cycle.
+    localparam logic [6:0] OPC_JAL    = 7'b1101111;
+    localparam logic [6:0] OPC_BRANCH = 7'b1100011;
+
+    // Zero levels between the image's read register and the word and sideband
+    // flops: no enable, no decode, no select.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             arr_valid_q <= 1'b0;
@@ -529,12 +598,39 @@ module fetch_unit #(
         end
     end
 
-    // no-reset: arr_word_q / arr_pc_q are consumed only through terms
-    // qualified by arr_valid_q (reset) — the taken verdict, the PC file's
-    // arrival write and the exported prediction alike.
+    // THE DIRECTION BIT IS CAPTURED WITH THE WORD, AND IT IS THE ONE THING
+    // THAT IS. §4.2's taken/not-taken verdict is the deepest consumer of the
+    // arriving word — it reaches the squash, the hold, `fd_live`, the image's
+    // read enable and the eligibility precompute — so decoding it a cycle
+    // later puts an opcode compare in front of all five. It is two lookup
+    // levels off the word, which is the whole budget an M10K-launched path
+    // has (header) and the same depth decode spends on its own form terms, so
+    // it is captured here and the five consumers read a flop.
+    //
+    // THE TARGET IS NOT, and the split is deliberate: the immediates and the
+    // adders behind them are wide and reach only `nxt_q` and `arr_next_pc`,
+    // both flop-to-flop, so they stay on the following cycle where the whole
+    // word is available and the depth is free.
+    //
+    // `arr_taken_raw_q` DUPLICATES the map applied to `arr_word_q` below, one
+    // cycle earlier on the same bits. The bound checker pins the two against
+    // each other outright, because a divergence between them would send the
+    // PC file somewhere the exported verdict never claimed.
+    logic arr_taken_raw;
+
+    assign arr_taken_raw =
+        ((im_rdata_q[6:0] == OPC_BRANCH)
+         && (im_rdata_q[14:12] != 3'h2) && (im_rdata_q[14:12] != 3'h3)
+         && im_rdata_q[31])
+        || (im_rdata_q[6:0] == OPC_JAL);
+
+    // no-reset: arr_word_q / arr_pc_q / arr_taken_raw_q are consumed only
+    // through terms qualified by arr_valid_q (reset) — the taken verdict, the
+    // PC file's arrival write and the exported prediction alike.
     always_ff @(posedge clk) begin
-        arr_word_q <= im_rdata_q;
-        arr_pc_q   <= fd_pc_q;
+        arr_word_q      <= im_rdata_q;
+        arr_pc_q        <= fd_pc_q;
+        arr_taken_raw_q <= arr_taken_raw;
     end
 
     // =========================================================================
@@ -550,26 +646,17 @@ module fetch_unit #(
     // `dec_predicted_taken` and to `StaticDirectionalBranchPredictor::
     // predict()`, LEGALITY QUALIFICATION INCLUDED.
 
-    localparam logic [6:0] OPC_JAL    = 7'b1101111;
-    localparam logic [6:0] OPC_BRANCH = 7'b1100011;
-
     logic [6:0] arr_opcode;
-    logic [2:0] arr_f3;
 
     assign arr_opcode = arr_word_q[6:0];
-    assign arr_f3     = arr_word_q[14:12];
 
-    // BRANCH reserves funct3 0x2 and 0x3 (§2.1): a reserved value decodes to
-    // INVALID, not to a branch, so it must predict NOT TAKEN. Without this
-    // qualification a reserved encoding with bit 31 set would redirect the PC
-    // to a garbage target that decode would never agree with.
-    logic arr_f3_br_ok;
-    logic arr_is_branch;
+    // Which immediate the target is built from. The DIRECTION question — is
+    // this word taken at all — was answered at the word's own edge (the raw
+    // capture above); all that is left here is which of the two scatters to
+    // add, and a taken word is a JAL or it is a legal backward branch.
     logic arr_is_jal;
 
-    assign arr_f3_br_ok  = (arr_f3 != 3'h2) && (arr_f3 != 3'h3);
-    assign arr_is_branch = (arr_opcode == OPC_BRANCH) && arr_f3_br_ok;
-    assign arr_is_jal    = (arr_opcode == OPC_JAL);
+    assign arr_is_jal = (arr_opcode == OPC_JAL);
 
     // The B- and J-format immediates (§2.1), both already byte-scaled.
     logic [31:0] arr_imm_b;
@@ -580,20 +667,26 @@ module fetch_unit #(
     assign arr_imm_j = {{11{arr_word_q[31]}}, arr_word_q[31], arr_word_q[19:12],
                         arr_word_q[20], arr_word_q[30:21], 1'b0};
 
-    // §4.2's fixed policy: a BACKWARD conditional branch is taken and a
-    // forward one is not — and the B-immediate's sign IS the instruction's
-    // sign bit, so the direction needs no adder. JAL is always taken. JALR is
-    // fall-through (its register-indirect target is unknown at fetch time and
-    // it is always mispredicted, resolved at execute). Every other word,
-    // `SETRPC` and `JOIN` and illegal encodings included, is fall-through.
-    logic        arr_br_taken;
+    // §4.2's fixed policy, applied at the raw capture above: a BACKWARD
+    // conditional branch is taken and a forward one is not — and the
+    // B-immediate's sign IS the instruction's sign bit, so the direction needs
+    // no adder. JAL is always taken. JALR is fall-through (its
+    // register-indirect target is unknown at fetch time and it is always
+    // mispredicted, resolved at execute). Every other word, `SETRPC` and
+    // `JOIN` and illegal encodings included, is fall-through. BRANCH reserves
+    // funct3 0x2 and 0x3 (§2.1): a reserved value decodes to INVALID, not to a
+    // branch, so it predicts NOT TAKEN however its sign bit is set —
+    // without that qualification a reserved encoding would redirect the PC to
+    // a garbage target decode would never agree with.
     logic [31:0] arr_p4;
     logic [31:0] arr_pb;
     logic [31:0] arr_pj;
     logic [31:0] arr_tgt;
 
-    assign arr_br_taken = arr_is_branch && arr_word_q[31];
-    assign arr_taken    = arr_valid_q && (arr_br_taken || arr_is_jal);
+    // The verdict itself is ONE AND off two flops: the direction bit was
+    // decoded at the word's own edge (the raw capture above) and this
+    // qualifies it with "there was a live new word behind it".
+    assign arr_taken    = arr_valid_q && arr_taken_raw_q;
 
     // Three adders side by side and ONE select behind them, rather than an
     // immediate select ahead of one adder: the select terms are opcode
@@ -609,10 +702,26 @@ module fetch_unit #(
     // The two dooms, the hold, and the image's read enable (header)
     // =========================================================================
 
-    logic doomed_rdr;
-    logic doomed_spec;
+    logic [NUM_WARPS-1:0] kill_win_oh;
+    logic                 doomed_rdr;
+    logic                 doomed_spec;
 
-    assign doomed_rdr  = |(fd_oh_q & rdr_oh_q);
+    // Each transient widened to the two-cycle window the header derives: the
+    // cycle it stands, and the cycle after, which is the one that catches the
+    // fetch the first cycle's unmasked pick may still have issued.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            rdr_oh_q2   <= '0;
+            deact_oh_q2 <= '0;
+        end else begin
+            rdr_oh_q2   <= rdr_oh_q;
+            deact_oh_q2 <= deact_oh_q;
+        end
+    end
+
+    assign kill_win_oh = rdr_oh_q | rdr_oh_q2 | deact_oh_q | deact_oh_q2;
+
+    assign doomed_rdr  = |(fd_oh_q & kill_win_oh);
     assign doomed_spec = (spec_q && arr_taken) || spec2_q;
 
     assign fd_live = fd_valid_q && !doomed_rdr && !doomed_spec;
@@ -698,7 +807,10 @@ module fetch_unit #(
         logic pop;
         logic dead;
         assign pop  = hd_pop[gw];
-        assign dead = fd_oh_q[gw] && doomed_spec;
+        // The whole doom, not the sequential squash alone (header). The
+        // one-hot collapses the reduction: this warp's word is transient-doomed
+        // exactly when this warp's own window bit stands.
+        assign dead = fd_oh_q[gw] && (kill_win_oh[gw] || doomed_spec);
 
         // A launch beats a retirement naming the same warp: a warp being
         // started must run. This expression IS `active_q`'s next state, and
@@ -738,15 +850,13 @@ module fetch_unit #(
     // The pick rank: the round-robin scan (§4.2, header)
     // =========================================================================
 
-    logic [NUM_WARPS-1:0] live;
-
-    assign live = elig_q & ~kill_oh_q;
-
+    // "Eligible, and no eligible warp precedes me" — with the right-hand side
+    // already reduced, one group at a time, at the previous edge. One lookup
+    // from flops (header). One-hot or all-zero, because `prio_d` is a strict
+    // total order and `pblk_q` is its faithful reduction.
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_pick
-        // "Live, and no live warp precedes me." One-hot or all-zero, because
-        // `prio_q` is a strict total order.
-        assign sel_oh[gw] = live[gw] && !(|(live & prio_q[gw]));
+        assign sel_oh[gw] = elig_q[gw] && !(|pblk_q[gw]);
     end
     endgenerate
 
@@ -855,32 +965,64 @@ module fetch_unit #(
 
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_warp_state
-        logic rdr_hit;
-        logic arr_hit;
-        logic seq_hit;
+        logic        rdr_hit;
+        logic        arr_hit;
+        logic        seq_hit;
+        logic        early_any;
+        logic [31:0] early_val;
+        logic [31:0] nxt_d;
 
         // `rdr_oh_q` is meaningful under `rdr_valid_q`, the same shape decode's
         // pending one-hot has under its valid.
         assign rdr_hit = rdr_valid_q && rdr_oh_q[gw];
         assign arr_hit = arr_taken && arr_oh_q[gw];
-        assign seq_hit = fetch_go && sel_oh[gw];
 
-        // Priority launch > redirect > taken arrival > sequential (header).
+        // THE PICK ALONE, NOT `fetch_go`. `fetch_go` is `!hold && |sel_oh`,
+        // and `sel_oh[gw]` already implies `|sel_oh`, so the reduction is
+        // redundant HERE — and it is not free: it is a wide OR with a fan-out
+        // net behind it, sitting between the pick and this warp's write. The
+        // sideband keeps `fetch_go`, where the reduction is the answer being
+        // asked for.
+        assign seq_hit = sel_oh[gw] && !hold;
+
+        // THE LATE TERM ENTERS LAST, AND THERE IS NO CLOCK ENABLE.
+        //
+        // The four arms are launch > redirect > taken arrival > sequential,
+        // exactly as an else-if chain reads them, but three of the four are
+        // EARLY — every term in them is a flop or one lookup off one — while
+        // the fourth stands behind this cycle's pick. So the three early arms
+        // are resolved into one value and one "did any of them fire" bit in
+        // parallel with the pick, and the pick then chooses between that value
+        // and this warp's own increment in a SINGLE lookup per bit, four
+        // inputs wide.
+        //
+        // The register is always enabled and the retain case is carried as
+        // data (`early_val` defaults to `nxt_q[gw]`), so no enable net exists
+        // for the pick to fan out across: the priority chain's own default is
+        // what a clock enable would otherwise have expressed.
+        //
+        // THE PRIORITY IS UNCHANGED, and the equivalence is exact:
+        //   - some early arm fires -> `early_val` is the highest-priority one
+        //     of them, and the sequential arm is suppressed by `!early_any`,
+        //     which is the else-if chain reaching that arm first;
+        //   - no early arm and a pick -> the increment, the chain's fourth arm;
+        //   - no early arm and no pick -> `early_val` is `nxt_q[gw]`, the
+        //     chain's fall-through retain.
+        assign early_any = lch_oh[gw] || rdr_hit || arr_hit;
+        assign early_val = lch_oh[gw] ? lch_pc
+                         : rdr_hit    ? rdr_tgt_q
+                         : arr_hit    ? arr_tgt
+                                      : nxt_q[gw];
+
+        assign nxt_d = (seq_hit && !early_any) ? (nxt_q[gw] + 32'd4)
+                                               : early_val;
+
         // The sequential increment is taken off this warp's OWN flop rather
         // than off the address mux's output, so it is a per-warp adder in
         // parallel with the pick and not a rank behind it.
         always_ff @(posedge clk) begin
-            if (!rst_n) begin
-                nxt_q[gw] <= 32'd0;
-            end else if (lch_oh[gw]) begin
-                nxt_q[gw] <= lch_pc;
-            end else if (rdr_hit) begin
-                nxt_q[gw] <= rdr_tgt_q;
-            end else if (arr_hit) begin
-                nxt_q[gw] <= arr_tgt;
-            end else if (seq_hit) begin
-                nxt_q[gw] <= nxt_q[gw] + 32'd4;
-            end
+            if (!rst_n) nxt_q[gw] <= 32'd0;
+            else        nxt_q[gw] <= nxt_d;
         end
     end
     endgenerate
@@ -903,10 +1045,10 @@ module fetch_unit #(
     // increment rather than a mask, so a non-power-of-two NUM_WARPS counts
     // correctly.
     //
-    // The plane is committed beside the pointer from the same next value, so
-    // the pick reads a relation rather than deriving one. Reset pairs with the
-    // pointer's: at pointer 0 the scan order is warp order, so a lower-numbered
-    // warp precedes a higher-numbered one.
+    // The scan order it induces is formed HERE, combinationally, and consumed
+    // only by the pick's precomputed partials below — nothing reads a
+    // registered plane, because the reduction over it is what gets registered
+    // instead.
     logic [WARP_W:0]                     rr_sum;
     logic [WARP_W-1:0]                   rr_wrap;
     logic [WARP_W-1:0]                   rr_d;
@@ -938,17 +1080,49 @@ module fetch_unit #(
     end
 
     always_ff @(posedge clk) begin
-        if (!rst_n) begin
-            rr_q <= '0;
-            for (int unsigned w = 0; w < NUM_WARPS; w++) begin
-                for (int unsigned v = 0; v < NUM_WARPS; v++) begin
-                    prio_q[w][v] <= (v < w);
+        if (!rst_n) rr_q <= '0;
+        else        rr_q <= rr_d;
+    end
+
+    // =========================================================================
+    // The pick's precomputed partials (§4.2, header)
+    // =========================================================================
+    //
+    // `pblk_q[w][g]` is "some warp of group g is eligible next cycle AND
+    // precedes w in next cycle's scan order". Both operands are known now —
+    // `elig_d` is this cycle's precompute and `prio_d` is formed from the
+    // pointer's next value — so the whole of the pick's reduction is done at
+    // this edge and the pick itself is one lookup over the group count plus
+    // this warp's own eligibility bit.
+    //
+    // The grouping is what keeps each partial to a single lookup: three
+    // (eligible, precedes) pairs is six inputs. `prio_d[w][w]` is false, so a
+    // warp's own group needs no exclusion — a warp never precedes itself.
+    //
+    // Reset ALL-CLEAR, pairing with `elig_q`'s: with nothing eligible, nothing
+    // blocks.
+    logic [NUM_WARPS-1:0][PGRPS-1:0] pblk_d;
+
+    generate
+    for (gw = 0; gw < NUM_WARPS; gw++) begin : g_pblk
+        for (gg = 0; gg < int'(PGRPS); gg++) begin : g_grp
+            localparam int unsigned V_LO = gg * PGRP;
+            localparam int unsigned V_HI = ((gg + 1) * PGRP < NUM_WARPS)
+                                         ? (gg + 1) * PGRP : NUM_WARPS;
+            always_comb begin
+                pblk_d[gw][gg] = 1'b0;
+                for (int unsigned v = V_LO; v < V_HI; v++) begin
+                    pblk_d[gw][gg] = pblk_d[gw][gg]
+                                   | (elig_d[v] && prio_d[gw][v]);
                 end
             end
-        end else begin
-            rr_q   <= rr_d;
-            prio_q <= prio_d;
         end
+    end
+    endgenerate
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) pblk_q <= '0;
+        else        pblk_q <= pblk_d;
     end
 
 endmodule
