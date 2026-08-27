@@ -211,6 +211,15 @@ Two hardenings, both from an observed collision (2026-08-01):
   the state this rule exists to prevent. A subsequent "retry" then launches a
   second flow into the same project directory; two flows interleaving writes
   in one `db/` invalidate both results.
+- **A killed local holder does NOT reap a running `quartus_fit` either (observed 2026-08-27).**
+  The hangup reaches the `flock` shell, which exits — RELEASING the lock and never
+  writing the marker — but not the fitter, because `timeout` runs its child in its
+  own process group. The P48 seed-2 retry ran 2:23 h to completion orphaned with
+  the lock free the whole time, so a re-submission into that job dir would have
+  cleared `db/` under it. Treat a stopped submit task as an in-flight flow:
+  `pgrep -af quartus_` on the worker before any re-submission to the same job, and
+  read such a flow's result from `run.log` (a finished-but-unmarked flow harvests
+  only with `HARVEST_ALLOW_UNMARKED=1`, and only once `pgrep` shows nothing).
 - **The flow runs under `flock` on `builds/<job>/.flow.lock`** (with
   `-E 73` so lock-busy is distinguishable from a failing flow), which turns
   that same-dir double launch into an immediate refusal. The lock is held by
