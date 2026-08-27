@@ -124,6 +124,13 @@ module issue_cluster #(
     input  logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd0_entry_q,
     input  logic [NUM_WARPS-1:0]                   hd1_valid_q,
     input  logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd1_entry_q,
+    // The §8 pending bits of each entry's three register fields, maintained
+    // by the buffer beside the entry (`instr_buffer`'s header) and read by
+    // the §4.3 RAW/WAW gate in place of an index into the pending plane. The
+    // plane, the arbiter's clear and this cluster's `set_prev_*_q` export are
+    // what the buffer maintains them from, and all three already leave here.
+    input  logic [NUM_WARPS*issue_pkg::IB_PEND_W-1:0] hd0_pend_q,
+    input  logic [NUM_WARPS*issue_pkg::IB_PEND_W-1:0] hd1_pend_q,
     input  logic [NUM_WARPS-1:0][dispatch_pkg::LANES-1:0] mask_q,
     // Buffer pop out (COMBINATIONAL backward): the selected warp's one-cycle
     // pulse, advancing that warp's pair by one; nothing pops on a frozen or
@@ -347,6 +354,12 @@ module issue_cluster #(
     output logic                                   sb_set_en,
     output logic [issue_pkg::WARP_W-1:0]           sb_set_warp,
     output logic [dispatch_pkg::DEST_W-1:0]        sb_set_reg,
+    // The same set face one cycle later (REGISTERED forward), the third of
+    // the three things `instr_buffer` maintains its per-entry pending bits
+    // from — the other two being `pending_q` below and the `cmt_*` clear.
+    output logic                                   set_prev_valid_q,
+    output logic [issue_pkg::WARP_W-1:0]           set_prev_warp_q,
+    output logic [dispatch_pkg::DEST_W-1:0]        set_prev_reg_q,
     output logic [NUM_WARPS-1:0][dispatch_pkg::NUM_REGS-1:0] pending_q,
     output logic [NUM_WARPS-1:0][issue_pkg::OUTSTANDING_W-1:0] outstanding_tensor_q,
     output logic [NUM_WARPS-1:0][issue_pkg::OUTSTANDING_W-1:0] outstanding_copy_q,
@@ -449,6 +462,8 @@ module issue_cluster #(
         .hd0_entry_q               (hd0_entry_q),
         .hd1_valid_q               (hd1_valid_q),
         .hd1_entry_q               (hd1_entry_q),
+        .hd0_pend_q                (hd0_pend_q),
+        .hd1_pend_q                (hd1_pend_q),
         .mask_q                    (mask_q),
         .hd_pop                    (hd_pop),
         .deact_valid_q             (deact_valid_q),
@@ -477,13 +492,15 @@ module issue_cluster #(
         .sm_completions_q          (sm_completions_q),
         .sm_store_path_quiescent_q (sm_store_path_quiescent_q),
         .par_conflict              (par_conflict),
-        .pending_q                 (pending_q),
         .outstanding_tensor_q      (outstanding_tensor_q),
         .outstanding_copy_q        (outstanding_copy_q),
         .outstanding_lsu_q         (outstanding_lsu_q),
         .sb_set_en                 (sb_set_en),
         .sb_set_warp               (sb_set_warp),
         .sb_set_reg                (sb_set_reg),
+        .set_prev_valid_q          (set_prev_valid_q),
+        .set_prev_warp_q           (set_prev_warp_q),
+        .set_prev_reg_q            (set_prev_reg_q),
         .tinc_en                   (tinc_en),
         .tinc_warp                 (tinc_warp),
         .cinc_en                   (cinc_en),

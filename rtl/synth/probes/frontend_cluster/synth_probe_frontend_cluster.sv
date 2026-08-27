@@ -74,6 +74,14 @@
 // yet. All four therefore arrive EARLY here and late in the machine; the
 // composed measurement is read against that stated expectation.
 //
+// THE §8 MAINTENANCE PORTS ARE PART OF THE PRICE. The buffers keep three
+// pending bits beside every entry they hold and maintain them from the
+// scoreboard's set and clear ports (`instr_buffer`'s header), so the probe
+// drives all three sources — the committed plane on the wide chain, the two
+// narrow ports on the control chain — and captures both exported faces. In
+// the machine those three arrive from `issue_cluster`, one cluster boundary
+// away and all three registered, which is what the harness ranks stand in for.
+//
 // `hd_pop` off a shift chain sets several bits at once, which the machine
 // never does but the buffer explicitly permits — it puts every warp's shift
 // and write-select network in play on the same cycle. `im_we` off the same
@@ -95,6 +103,9 @@ module synth_probe_frontend_cluster (
     localparam int unsigned NW       = issue_pkg::NUM_WARPS;      // 8
     localparam int unsigned WARP_W   = issue_pkg::WARP_W;         // 3
     localparam int unsigned IB_W     = issue_pkg::IB_ENTRY_W;     // 110
+    localparam int unsigned PD_W     = issue_pkg::IB_PEND_W;      // 3
+    localparam int unsigned DEST_W   = issue_pkg::DEST_W;         // 5
+    localparam int unsigned NUM_REGS = issue_pkg::NUM_REGS;       // 32
     localparam int unsigned IB_DEPTH = 3;                         // §4.2 default
     localparam int unsigned IM_WORDS = 2048;                      // §4.1 default
     localparam int unsigned IM_AW    = $clog2(IM_WORDS);          // 11
@@ -105,7 +116,15 @@ module synth_probe_frontend_cluster (
     localparam int unsigned F_POP    = F_IMWA + IM_AW;            // 19
     localparam int unsigned F_RDRW   = F_POP + NW;                // 27
     localparam int unsigned F_DEACTW = F_RDRW + WARP_W;           // 30
-    localparam int unsigned CTRL_W   = F_DEACTW + WARP_W;         // 33
+    // The §8 scoreboard ports the buffers maintain their per-entry pending
+    // bits from: the arbiter's committed-writeback clear and the issue
+    // stage's set face delayed one cycle, both narrow and both registered at
+    // their real producers.
+    localparam int unsigned F_CMTW   = F_DEACTW + WARP_W;         // 33
+    localparam int unsigned F_CMTD   = F_CMTW + WARP_W;           // 36
+    localparam int unsigned F_SPW    = F_CMTD + DEST_W;           // 41
+    localparam int unsigned F_SPR    = F_SPW + WARP_W;            // 44
+    localparam int unsigned CTRL_W   = F_SPR + DEST_W;            // 49
 
     logic [CTRL_W-1:0] ctrl_q;
 
@@ -116,6 +135,8 @@ module synth_probe_frontend_cluster (
     logic im_we_q;
     logic rdr_valid_q;
     logic deact_valid_q;
+    logic cmt_v_q;
+    logic set_prev_v_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -124,12 +145,16 @@ module synth_probe_frontend_cluster (
             im_we_q       <= 1'b0;
             rdr_valid_q   <= 1'b0;
             deact_valid_q <= 1'b0;
+            cmt_v_q       <= 1'b0;
+            set_prev_v_q  <= 1'b0;
         end else begin
             ctrl_q        <= {ctrl_q[CTRL_W-2:0], din};
             lch_valid_q   <= ctrl_q[1]  ^ din;
             im_we_q       <= ctrl_q[9]  ^ din;
             rdr_valid_q   <= ctrl_q[20] ^ din;
             deact_valid_q <= ctrl_q[28] ^ din;
+            cmt_v_q       <= ctrl_q[31] ^ din;
+            set_prev_v_q  <= ctrl_q[39] ^ din;
         end
     end
 
@@ -143,7 +168,11 @@ module synth_probe_frontend_cluster (
     localparam int unsigned D_LCHPC = 0;
     localparam int unsigned D_IMWD  = D_LCHPC + 32;               // 32
     localparam int unsigned D_RDRT  = D_IMWD + 32;                // 64
-    localparam int unsigned DATA_W  = D_RDRT + 32;                // 96
+    // The committed §8 pending plane, the buffers' ONE indexed read
+    // (`instr_buffer`'s header). Its real producer, the scoreboard's plane
+    // register, is a rank of freely placeable flops exactly like this one.
+    localparam int unsigned D_PEND  = D_RDRT + 32;                // 96
+    localparam int unsigned DATA_W  = D_PEND + NW * NUM_REGS;     // 352
 
     logic [DATA_W-1:0] data_q;
     always_ff @(posedge clk) begin
@@ -191,6 +220,11 @@ module synth_probe_frontend_cluster (
     logic [31:0]        pd_next_pc;
     logic               skip_backpressure;
     logic               skip_all_full;
+    logic [NW*PD_W-1:0] hd0_pend_q;
+    logic [NW*PD_W-1:0] hd1_pend_q;
+
+    logic [NW-1:0][NUM_REGS-1:0] pending_in;
+    assign pending_in = data_r_q[D_PEND +: NW * NUM_REGS];
 
     frontend_cluster #(
         .NUM_WARPS         (NW),
@@ -206,10 +240,19 @@ module synth_probe_frontend_cluster (
         .im_we             (im_we_q),
         .im_waddr          (ctrl_r_q[F_IMWA +: IM_AW]),
         .im_wdata          (data_r_q[D_IMWD +: 32]),
+        .pending_q         (pending_in),
+        .cmt_valid_q       (cmt_v_q),
+        .cmt_warp_q        (ctrl_r_q[F_CMTW +: WARP_W]),
+        .cmt_dest_q        (ctrl_r_q[F_CMTD +: DEST_W]),
+        .set_prev_valid_q  (set_prev_v_q),
+        .set_prev_warp_q   (ctrl_r_q[F_SPW +: WARP_W]),
+        .set_prev_reg_q    (ctrl_r_q[F_SPR +: DEST_W]),
         .hd0_valid_q       (hd0_valid_q),
         .hd0_entry_q       (hd0_entry_q),
         .hd1_valid_q       (hd1_valid_q),
         .hd1_entry_q       (hd1_entry_q),
+        .hd0_pend_q        (hd0_pend_q),
+        .hd1_pend_q        (hd1_pend_q),
         .ib_full_q         (ib_full_q),
         .hd_pop            (ctrl_r_q[F_POP +: NW]),
         .rdr_valid         (rdr_valid_q),
@@ -254,7 +297,8 @@ module synth_probe_frontend_cluster (
                                   + 1                // pd_taken
                                   + 32               // pd_next_pc
                                   + 1                // skip_backpressure
-                                  + 1;               // skip_all_full
+                                  + 1                // skip_all_full
+                                  + 2 * NW * PD_W;   // the two pend faces
     logic [CAP_W-1:0] out_cap_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -267,7 +311,8 @@ module synth_probe_frontend_cluster (
                           active_q, all_inactive,
                           fd_valid_q, fd_warp_q, fd_pc_q, fd_instr_q,
                           pd_taken, pd_next_pc,
-                          skip_backpressure, skip_all_full};
+                          skip_backpressure, skip_all_full,
+                          hd0_pend_q, hd1_pend_q};
         end
     end
 

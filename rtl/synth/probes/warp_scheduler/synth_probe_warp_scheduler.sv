@@ -46,6 +46,14 @@
 // scoreboard planes, which the scheduler also consumes internally — so no pin
 // is trimmable and no gate can read zero for the wrong reason.
 //
+// THE §8 PENDING PLANE HAS NO IN-PROBE READER. The issue stage's RAW/WAW
+// gate reads the per-entry `hd*_pend_q` bits the instruction buffer maintains
+// (`instr_buffer`'s header), and the buffer is one level out — so here the
+// pend face is stimulus off the input rank and `pending_q` reaches only the
+// capture rank, which is what keeps the scoreboard's plane in the netlist.
+// That is the honest shape for this probe: the plane's real consumer is a
+// neighbour, and P45/P46 price it where it lives.
+//
 // The backward inputs are driven from harness registers here. That is the
 // honest stand-in for all of them, and exact for `wb_stall_q`: the freeze is
 // REGISTERED backward, so its real driver IS a flop — one replica of
@@ -72,6 +80,7 @@ module synth_probe_warp_scheduler (
     localparam int unsigned IB_W     = issue_pkg::IB_ENTRY_W;     // 110
     localparam int unsigned OC_W     = issue_pkg::OUTCOME_W;      // 5
     localparam int unsigned OS_W     = issue_pkg::OUTSTANDING_W;  // 8
+    localparam int unsigned PD_W     = issue_pkg::IB_PEND_W;      // 3
 
     localparam int unsigned GATHER_ENTRIES    = 4;
     localparam int unsigned LDST_FIFO_ENTRIES = 4;
@@ -180,7 +189,13 @@ module synth_probe_warp_scheduler (
     localparam int unsigned D_HDE  = 0;
     localparam int unsigned D_HD1E = D_HDE  + NW * IB_W;           // 872
     localparam int unsigned D_MASK = D_HD1E + NW * IB_W;           // 1744
-    localparam int unsigned DATA_W = D_MASK + NW * LANES;          // 2000
+    // The §8 pending bits that ride beside each entry: the buffer's per-entry
+    // maintenance is one level out, so here they are stimulus like the entry
+    // vectors they belong to, in their own disjoint slices for the same reason
+    // (a shared body would let the fitter collapse the two entries' cones).
+    localparam int unsigned D_PD0  = D_MASK + NW * LANES;          // 2000
+    localparam int unsigned D_PD1  = D_PD0  + NW * PD_W;           // 2024
+    localparam int unsigned DATA_W = D_PD1  + NW * PD_W;           // 2048
 
     logic [DATA_W-1:0] data_q;
     always_ff @(posedge clk) begin
@@ -227,6 +242,13 @@ module synth_probe_warp_scheduler (
     logic [3:0]                         pf_cause_q;
     logic [NW-1:0][OC_W-1:0]            diag_q;
 
+    // The once-delayed set face the instruction buffers consume (§8): an
+    // output here, because the buffer that reads it is one level out — the
+    // capture rank below is what keeps it in the netlist.
+    logic                               set_prev_valid_q;
+    logic [WARP_W-1:0]                  set_prev_warp_q;
+    logic [DEST_W-1:0]                  set_prev_reg_q;
+
     // The pair's own four faces (§8): the scheduler writes, the scoreboard
     // publishes. They are internal here AND captured below — an internal wire
     // that is also observed cannot be optimized to its consumer's convenience.
@@ -267,6 +289,8 @@ module synth_probe_warp_scheduler (
         .hd0_entry_q               (data_r_q[D_HDE  +: NW*IB_W]),
         .hd1_valid_q               (ctrl_r_q[F_HD1V +: NW]),
         .hd1_entry_q               (data_r_q[D_HD1E +: NW*IB_W]),
+        .hd0_pend_q                (data_r_q[D_PD0  +: NW*PD_W]),
+        .hd1_pend_q                (data_r_q[D_PD1  +: NW*PD_W]),
         .mask_q                    (mask_in),
         .hd_pop                    (hd_pop),
         .deact_valid_q             (deact_v_q),
@@ -297,13 +321,15 @@ module synth_probe_warp_scheduler (
         .sm_completions_q          (ctrl_r_q[F_SCP +: SCP_W]),
         .sm_store_path_quiescent_q (sm_quiet_q),
         .par_conflict              (ctrl_r_q[F_PAR +: 2]),
-        .pending_q                 (pending_q),
         .outstanding_tensor_q      (outstanding_tensor_q),
         .outstanding_copy_q        (outstanding_copy_q),
         .outstanding_lsu_q         (outstanding_lsu_q),
         .sb_set_en                 (sb_set_en),
         .sb_set_warp               (sb_set_warp),
         .sb_set_reg                (sb_set_reg),
+        .set_prev_valid_q          (set_prev_valid_q),
+        .set_prev_warp_q           (set_prev_warp_q),
+        .set_prev_reg_q            (set_prev_reg_q),
         .tinc_en                   (tinc_en),
         .tinc_warp                 (tinc_warp),
         .cinc_en                   (cinc_en),
@@ -371,6 +397,7 @@ module synth_probe_warp_scheduler (
                                   + 1 + WARP_W + 4           // fault face
                                   + NW * OC_W                // diagnostics
                                   + 1 + WARP_W + DEST_W      // sb set face
+                                  + 1 + WARP_W + DEST_W      // its delayed twin
                                   + 1 + WARP_W + 2 + 32 + 32 // §2.6 arm face
                                   + 3 * (1 + WARP_W)         // the increments
                                   + NW * NUM_REGS            // pending plane
@@ -387,6 +414,7 @@ module synth_probe_warp_scheduler (
                           pf_valid_q, pf_warp_q, pf_cause_q,
                           diag_q,
                           sb_set_en, sb_set_warp, sb_set_reg,
+                          set_prev_valid_q, set_prev_warp_q, set_prev_reg_q,
                           ar_valid, ar_warp, ar_setrpc, ar_hold,
                           ar_pc, ar_imm,
                           tinc_en, tinc_warp,

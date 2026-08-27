@@ -24,7 +24,13 @@
 //   HEAD FACE OUT (REGISTERED forward, §4.2/§4.3). `hd0_*` / `hd1_*` are
 //   `instr_buffer`'s outputs unchanged, pin-for-pin `issue_cluster`'s head
 //   inputs including the warp-major flattening, so the two clusters compose by
-//   name with no adaptation. `ib_full_q` is the same buffer's committed
+//   name with no adaptation. `hd*_pend_q` rides with them: the §8 pending bit
+//   of each entry's three register fields, which the buffer maintains from the
+//   scoreboard ports arriving on this node's other issue-facing group.
+//
+//   SCOREBOARD SOURCE IN (REGISTERED forward, §8). `pending_q`, the `cmt_*`
+//   clear and the once-delayed `set_prev_*_q` set, all `issue_cluster`
+//   exports, all consumed by `instr_buffer` alone. `ib_full_q` is the same buffer's committed
 //   per-warp fullness and `ib_occ_q` the whole valid array it is the top bit
 //   of, both exported because the §4.2 fetch scan reads buffer occupancy to
 //   pick its next warp.
@@ -55,6 +61,21 @@ module decode_cluster #(
     input  logic [31:0]                                fd_pc_q,
     input  logic [31:0]                                fd_instr_q,
 
+    // ---- scoreboard pending source in (REGISTERED forward, §8) ------------
+    // `instr_buffer`'s three maintenance ports, passed straight through: the
+    // committed pending plane, the arbiter's committed-writeback clear, and
+    // the issue stage's set face delayed one cycle. Their producers all sit
+    // on the issue side, so this cluster's head face and this group flow in
+    // opposite directions across the same boundary — that is the point: the
+    // §4.3 RAW/WAW read moves to where the entry lives.
+    input  logic [NUM_WARPS-1:0][issue_pkg::NUM_REGS-1:0] pending_q,
+    input  logic                                       cmt_valid_q,
+    input  logic [WARP_W-1:0]                          cmt_warp_q,
+    input  logic [issue_pkg::DEST_W-1:0]               cmt_dest_q,
+    input  logic                                       set_prev_valid_q,
+    input  logic [WARP_W-1:0]                          set_prev_warp_q,
+    input  logic [issue_pkg::DEST_W-1:0]               set_prev_reg_q,
+
     // ---- decode backpressure out (REGISTERED forward, §4.2) ---------------
     output logic                                       busy_q,
 
@@ -65,6 +86,10 @@ module decode_cluster #(
     output logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd0_entry_q,
     output logic [NUM_WARPS-1:0]                       hd1_valid_q,
     output logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd1_entry_q,
+    // The §8 pending bits riding beside each head entry, flattened warp-major
+    // like the entry vectors and pin-for-pin `issue_cluster`'s inputs.
+    output logic [NUM_WARPS*issue_pkg::IB_PEND_W-1:0]  hd0_pend_q,
+    output logic [NUM_WARPS*issue_pkg::IB_PEND_W-1:0]  hd1_pend_q,
 
     // ---- buffer occupancy out (REGISTERED forward, §4.2) ------------------
     // Committed per-warp fullness, for the fetch stage's eligibility scan.
@@ -122,10 +147,19 @@ module decode_cluster #(
         .push_valid  (push_valid),
         .push_warp   (push_warp),
         .push_entry  (push_entry),
+        .pending_q   (pending_q),
+        .cmt_valid_q (cmt_valid_q),
+        .cmt_warp_q  (cmt_warp_q),
+        .cmt_dest_q  (cmt_dest_q),
+        .set_prev_valid_q (set_prev_valid_q),
+        .set_prev_warp_q  (set_prev_warp_q),
+        .set_prev_reg_q   (set_prev_reg_q),
         .hd0_valid_q (hd0_valid_q),
         .hd0_entry_q (hd0_entry_q),
         .hd1_valid_q (hd1_valid_q),
         .hd1_entry_q (hd1_entry_q),
+        .hd0_pend_q  (hd0_pend_q),
+        .hd1_pend_q  (hd1_pend_q),
         .full_q      (ib_full_q),
         .occ_q       (ib_occ_q),
         .hd_pop      (hd_pop),

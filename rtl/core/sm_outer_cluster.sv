@@ -370,6 +370,17 @@ module sm_outer_cluster #(
     // Warp w occupies bits [w*issue_pkg::IB_ENTRY_W +: issue_pkg::IB_ENTRY_W].
     logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd0_entry_q;
     logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd1_entry_q;
+    // The §8 pending bits riding beside each head entry (frontend -> issue),
+    // and the three ports the buffers maintain them from (issue -> frontend):
+    // the committed pending plane, the arbiter's clear, and the issue stage's
+    // set face delayed one cycle. This node is where the §4.3 RAW/WAW read
+    // closes — the loop crosses the same boundary in both directions, and
+    // every wire of it is a flop output (`instr_buffer`'s header).
+    logic [NUM_WARPS*issue_pkg::IB_PEND_W-1:0]  hd0_pend_q;
+    logic [NUM_WARPS*issue_pkg::IB_PEND_W-1:0]  hd1_pend_q;
+    logic                                       set_prev_valid_q;
+    logic [dispatch_pkg::WARP_W-1:0]            set_prev_warp_q;
+    logic [dispatch_pkg::DEST_W-1:0]            set_prev_reg_q;
 
     // ---- the §2.6 arm face (issue -> stack, INTERNAL) ----------------------
     logic                            ar_valid;
@@ -465,6 +476,15 @@ module sm_outer_cluster #(
         .hd0_entry_q       (hd0_entry_q),
         .hd1_valid_q       (hd1_valid_q),
         .hd1_entry_q       (hd1_entry_q),
+        .hd0_pend_q        (hd0_pend_q),
+        .hd1_pend_q        (hd1_pend_q),
+        .pending_q         (pending_q),
+        .cmt_valid_q       (cmt_valid_q),
+        .cmt_warp_q        (cmt_warp_q),
+        .cmt_dest_q        (cmt_dest_q),
+        .set_prev_valid_q  (set_prev_valid_q),
+        .set_prev_warp_q   (set_prev_warp_q),
+        .set_prev_reg_q    (set_prev_reg_q),
         .ib_full_q         (ib_full_q),
         .hd_pop            (hd_pop),
         .rdr_valid         (rdr_valid),
@@ -506,6 +526,8 @@ module sm_outer_cluster #(
         .hd0_entry_q               (hd0_entry_q),
         .hd1_valid_q               (hd1_valid_q),
         .hd1_entry_q               (hd1_entry_q),
+        .hd0_pend_q                (hd0_pend_q),
+        .hd1_pend_q                (hd1_pend_q),
         .mask_q                    (mask_q),
         .hd_pop                    (hd_pop),
         .rdz_clear                 (rdz_clear),
@@ -615,6 +637,9 @@ module sm_outer_cluster #(
         .sb_set_en                 (sb_set_en),
         .sb_set_warp               (sb_set_warp),
         .sb_set_reg                (sb_set_reg),
+        .set_prev_valid_q          (set_prev_valid_q),
+        .set_prev_warp_q           (set_prev_warp_q),
+        .set_prev_reg_q            (set_prev_reg_q),
         .pending_q                 (pending_q),
         .outstanding_tensor_q      (outstanding_tensor_q),
         .outstanding_copy_q        (outstanding_copy_q),

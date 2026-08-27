@@ -297,6 +297,19 @@ package issue_pkg;
     localparam int IB_ENTRY_W = 32 + UNIT_W + OP_W + 1 + DEST_W + DEST_W
                               + DEST_W + 32 + 1 + 16;   // 110
 
+    // ---- the pending-source face that rides beside an entry (§8, §4.3) ----
+    // Three bits per buffered entry — one per register field the §4.3 RAW/WAW
+    // conjunction reads — carrying that field's PENDING bit as the scoreboard
+    // has it committed. The instruction buffer maintains them incrementally
+    // from the scoreboard's single set and single clear port
+    // (`instr_buffer`'s header carries the induction), so the issue stage's
+    // eligibility read is a bare flop read of the face rather than three 32:1
+    // muxes into the pending plane. The field order is `ib_entry_t`'s.
+    localparam int IB_PEND_W   = 3;
+    localparam int IB_PEND_RS1 = 0;
+    localparam int IB_PEND_RS2 = 1;
+    localparam int IB_PEND_RD  = 2;
+
     // ---- per-warp issue diagnostic (TB observability) ----------------------
     // Why each warp did or did not issue on a cycle. Mirrors the sim's
     // SchedulerIssueOutcome (timing/warp_scheduler.h) VALUE FOR VALUE, in

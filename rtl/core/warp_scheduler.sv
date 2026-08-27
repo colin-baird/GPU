@@ -20,9 +20,9 @@
 //   during N    ELIG. Every warp's eligibility is evaluated for BOTH of its
 //               head-face entries, from COMMITTED state plus the in-flight
 //               bypass, producing a VERDICT PAIR per warp. All the wide
-//               arithmetic lives here: the scoreboard's indexed reads, the
-//               four occupancy sums and their cap compares, the counter
-//               threshold compares, the bitmap refuse tests.
+//               arithmetic lives here: the four occupancy sums and their cap
+//               compares, the counter threshold compares, the bitmap refuse
+//               tests. The §8 RAW/WAW read is NOT among them — see below.
 //   at N's edge the verdict pairs land, with the per-entry class bits and
 //               narrow record fields the later ranks need.
 //   during N+1  SELECT. Each warp's LIVE verdict is picked out of its pair
@@ -45,6 +45,19 @@
 //   during N+3  the issue face stands: `is_valid_q` + `is_bundle_q`, which
 //               `opcol` reads (opcol.sv:36-40) and holds frozen through a
 //               stall.
+//
+// THE §8 PENDING READ RIDES WITH THE ENTRY. This stage does NOT index the
+// scoreboard's pending plane. The instruction buffer keeps three bits beside
+// every entry it holds — the §8 PENDING bit of that entry's `rs1`, `rs2` and
+// `rd` — maintained incrementally from the scoreboard's single set port and
+// single clear port, and presents them on `hd*_pend_q` beside the entry
+// itself (`instr_buffer`'s header carries the contract and its induction).
+// What arrives is `pending(E-1) & ~clr(E-1)`; the set that landed on that same
+// edge is held HERE, per warp, in `set_prev_*_q`, and the OR of the two is
+// `pending(E)` exactly — §8's clear-then-set order is set-wins, which is what
+// an OR reproduces. The retiming is behaviour-free and buys the scan its
+// widest read back: three 32:1 muxes per face entry, forty-eight in the unit,
+// on the cone that is this stage's critical path.
 //
 // THE HEAD FACE IS TWO ENTRIES DEEP, AND THAT IS WHAT MAKES THIS LEGAL.
 // A rank boundary between reading an entry and selecting it means eligibility
@@ -417,11 +430,12 @@
 //   - THE FACE IS TWO DEEP AND ADVANCES BY ONE PER POP. `hd1_*` of cycle N
 //     must be `hd0_*` of cycle N+1 whenever `hd_pop` pulses at N. A buffer
 //     holding one instruction presents it as hd0 with hd1 invalid.
-//   - UNUSED SOURCE FIELDS READ x0. The scoreboard RAW test indexes
-//     `pending_q[w]` with `rs1` and `rs2` unconditionally, exactly as `opcol`
-//     drives both GPRF read ports unconditionally (§4.4). Bit 0 of every
-//     warp's pending word is a constant zero, so an unused field set to x0
-//     reads harmlessly — and one set to anything else would false-block.
+//   - UNUSED SOURCE FIELDS READ x0. The scoreboard RAW test reads the `rs1`
+//     and `rs2` pending bits unconditionally, exactly as `opcol` drives both
+//     GPRF read ports unconditionally (§4.4). Bit 0 of every warp's pending
+//     word is a constant zero and both scoreboard faces discard a register-0
+//     name, so an unused field set to x0 tracks zero forever and reads
+//     harmlessly — one set to anything else would false-block.
 //   - A SYSTEM-UNIT OP CARRIES has_rd = 0. Nothing here reserves a bitmap
 //     slot for UNIT_SYSTEM; §4.7 gives it no offset because it writes no
 //     register.
@@ -474,6 +488,15 @@ module warp_scheduler #(
     input  logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd0_entry_q,
     input  logic [NUM_WARPS-1:0]                   hd1_valid_q,
     input  logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd1_entry_q,
+    // The §8 PENDING bits of each entry's three register fields, maintained
+    // by the buffer beside the entry itself (`instr_buffer`'s header carries
+    // the contract and its induction) and flattened warp-major on the same
+    // footing as the entry vectors. What stands here during cycle E is
+    // `pending(E-1) & ~clr(E-1)`; the set that landed at that same edge is
+    // supplied by this module's own `set_prev_*_q` bank, so the OR of the two
+    // IS `pending(E)` — the plane read this face replaces.
+    input  logic [NUM_WARPS*issue_pkg::IB_PEND_W-1:0] hd0_pend_q,
+    input  logic [NUM_WARPS*issue_pkg::IB_PEND_W-1:0] hd1_pend_q,
 
     // Per-warp ACTIVE MASK in (REGISTERED forward). Its producer is
     // `reconv_stack` (§2.6), which owns the mask, the armed rpc and the
@@ -623,8 +646,10 @@ module warp_scheduler #(
 
     // ---- scoreboard query in (REGISTERED forward, §8) ---------------------
     // Committed planes. Every read below is a combinational index INTO
-    // registered state, never a wire race with the producer.
-    input  logic [NUM_WARPS-1:0][dispatch_pkg::NUM_REGS-1:0] pending_q,
+    // registered state, never a wire race with the producer. THE PENDING
+    // PLANE IS NOT HERE: §4.3's RAW/WAW read is served by the buffer's
+    // per-entry `hd*_pend_q` face instead, and the plane itself goes to the
+    // buffer, which is the only unit that still indexes it.
     input  logic [NUM_WARPS-1:0][issue_pkg::OUTSTANDING_W-1:0] outstanding_tensor_q,
     input  logic [NUM_WARPS-1:0][issue_pkg::OUTSTANDING_W-1:0] outstanding_copy_q,
     input  logic [NUM_WARPS-1:0][issue_pkg::OUTSTANDING_W-1:0] outstanding_lsu_q,
@@ -647,6 +672,17 @@ module warp_scheduler #(
     output logic [issue_pkg::WARP_W-1:0]           cinc_warp,
     output logic                                   linc_en,
     output logic [issue_pkg::WARP_W-1:0]           linc_warp,
+
+    // ---- the previous cycle's set face out (REGISTERED forward, §8) -------
+    // `sb_set_*` above, registered once. Its consumer is `instr_buffer`,
+    // which needs the set the scoreboard applied at the LAST edge to complete
+    // the pending bits it maintains (that module's header). It is the same
+    // registered fact this module's own per-warp `set_prev_*_q` bank holds,
+    // collected rather than warp-local because the buffer's compare is
+    // against a pushed entry whose warp is not known per-instance.
+    output logic                                   set_prev_valid_q,
+    output logic [issue_pkg::WARP_W-1:0]           set_prev_warp_q,
+    output logic [dispatch_pkg::DEST_W-1:0]        set_prev_reg_q,
 
     // ---- the issue face out (REGISTERED forward, §4.3/§4.4) ---------------
     // `opcol`'s input face, held frozen through a stall by this module's own
@@ -740,6 +776,10 @@ module warp_scheduler #(
     localparam int unsigned DEST_W   = dispatch_pkg::DEST_W;
     localparam int unsigned LANES    = dispatch_pkg::LANES;
     localparam int unsigned ENT_W    = issue_pkg::IB_ENTRY_W;
+    localparam int unsigned PEND_W   = issue_pkg::IB_PEND_W;
+    localparam int unsigned P_RS1    = issue_pkg::IB_PEND_RS1;
+    localparam int unsigned P_RS2    = issue_pkg::IB_PEND_RS2;
+    localparam int unsigned P_RD     = issue_pkg::IB_PEND_RD;
     localparam int unsigned CNT_W    = issue_pkg::OUTSTANDING_W;
     localparam int unsigned BM_LEN   = issue_pkg::BITMAP_LEN;      // 280
     localparam int unsigned BUNDLE_W = dispatch_pkg::BUNDLE_W;     // 128
@@ -1060,6 +1100,24 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0]             lvr_fault_q;
     logic [NUM_WARPS-1:0]             lvr_fault_inv_q;
 
+    // ---- the previous cycle's scoreboard set, held PER WARP ----------------
+    // The half of the §4.3 RAW/WAW read the buffer's per-entry pending bits
+    // deliberately leave out: the set that landed at the last edge. Held here
+    // rather than read back off the plane because the compare it feeds is
+    // WARP-LOCAL — warp w's candidate can only collide with a set naming warp
+    // w — so `set_prev_oh_q[gw]` is a plain flop read and the register
+    // compare is one 5-bit equality against a per-warp field, with nothing
+    // broadcast across the eight cones.
+    //
+    // The pair is provably the ACT rank's `sb_set_*` face, registered: that
+    // face is `act && rec_set_arm` / `a_warp` / `rec_rd`, and `rec_x` is
+    // `|(wr_sel_oh_q & lvr_x_q)` over a one-hot, so under `wr_sel_oh_q[w]`
+    // `rec_x == lvr_x_q[w]` and `a_warp == w`, while with no bit set the face
+    // is disarmed and every bit here is zero. `act_w[w]` is `act` (the
+    // validity replicas share one D-input).
+    logic [NUM_WARPS-1:0]             set_prev_oh_q;
+    logic [NUM_WARPS-1:0][DEST_W-1:0] set_prev_rd_q;
+
     // ---- act-rank state ----------------------------------------------------
     logic [BM_LEN-1:0]    bitmap_q;
     logic [CD_MUL_W-1:0]  busy_mul_q;
@@ -1107,6 +1165,7 @@ module warp_scheduler #(
     // net instead of failing.
     logic [NUM_WARPS-1:0][FACE_D-1:0][ENT_W-1:0] ent_face;
     logic [NUM_WARPS-1:0][FACE_D-1:0]            ent_valid;
+    logic [NUM_WARPS-1:0][FACE_D-1:0][PEND_W-1:0] ent_pend;
 
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_face
@@ -1114,6 +1173,8 @@ module warp_scheduler #(
         assign ent_face[gw][1]  = hd1_entry_q[gw*ENT_W +: ENT_W];
         assign ent_valid[gw][0] = hd0_valid_q[gw];
         assign ent_valid[gw][1] = hd1_valid_q[gw];
+        assign ent_pend[gw][0]  = hd0_pend_q[gw*PEND_W +: PEND_W];
+        assign ent_pend[gw][1]  = hd1_pend_q[gw*PEND_W +: PEND_W];
     end
     endgenerate
 
@@ -1703,10 +1764,33 @@ module warp_scheduler #(
             // what makes that safe, and bit 0 of every pending word is a
             // constant zero. TMMA's rd-as-source already rides `rs2` (a
             // decode-side field mux, §4.4), so it needs no special case here.
+            //
+            // THE COMMITTED HALF IS A FLOP READ, NOT A PLANE INDEX. `pd`
+            // stands for `pending(E-1) & ~clr(E-1)` at each of the three
+            // fields — the buffer maintained it beside the entry — and
+            // `set_prev_*_q` is the set the scoreboard applied at the E-1 -> E
+            // edge. Their OR is exactly `pending(E)[field]`: §8 commits
+            // CLEAR-THEN-SET, so a bit set and cleared on one edge ends SET,
+            // and an OR of "cleared committed value" with "the set" reproduces
+            // that resolution term for term. The record-A bypass below is
+            // unchanged and still supplies set(E) for the E+1 view.
+            logic [PEND_W-1:0] pd;
+            logic sp_w;
+            logic hit_rs1;
+            logic hit_rs2;
+            logic hit_rd;
+            assign pd   = ent_pend[gw][gk];
+            assign sp_w = set_prev_oh_q[gw];
+            assign hit_rs1 = pd[P_RS1]
+                          || (sp_w && (set_prev_rd_q[gw] == e.rs1));
+            assign hit_rs2 = pd[P_RS2]
+                          || (sp_w && (set_prev_rd_q[gw] == e.rs2));
+            assign hit_rd  = pd[P_RD]
+                          || (sp_w && (set_prev_rd_q[gw] == e.rd));
             logic g_sb;
-            assign g_sb = pending_q[gw][e.rs1]
-                       || pending_q[gw][e.rs2]
-                       || (wb && pending_q[gw][e.rd])
+            assign g_sb = hit_rs1
+                       || hit_rs2
+                       || (wb && hit_rd)
                        || (if_warp_oh[gw] && lvr_set_arm_q[gw]
                            && ((lvr_rd_q[gw] == e.rs1) || (lvr_rd_q[gw] == e.rs2)
                                || (wb && (lvr_rd_q[gw] == e.rd))));
@@ -2975,6 +3059,33 @@ module warp_scheduler #(
     assign sb_set_en   = act && rec_set_arm;
     assign sb_set_warp = a_warp;
     assign sb_set_reg  = rec_rd;
+
+    // The same face one cycle later, in both the forms its two consumers
+    // need: the per-warp bank the ELIG rank's RAW/WAW read conjoins, and the
+    // collected export `instr_buffer` completes its pending bits with. Both
+    // are UN-GATED by `run` — the scoreboard they describe commits un-gated
+    // (§8), and on a frozen or inhibited cycle `act` is low, so the face they
+    // register is empty and the bank clears itself for the next cycle.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            set_prev_oh_q    <= '0;
+            set_prev_valid_q <= 1'b0;
+        end else begin
+            for (int unsigned w = 0; w < NUM_WARPS; w++) begin
+                set_prev_oh_q[w] <= act_w[w] && wr_sel_oh_q[w]
+                                 && lvr_set_arm_q[w];
+            end
+            set_prev_valid_q <= sb_set_en;
+        end
+    end
+
+    // no-reset: `set_prev_rd_q[w]` is read only under `set_prev_oh_q[w]`
+    // (reset), and the exported pair only under `set_prev_valid_q` (reset).
+    always_ff @(posedge clk) begin
+        set_prev_rd_q    <= lvr_rd_q;
+        set_prev_warp_q  <= sb_set_warp;
+        set_prev_reg_q   <= sb_set_reg;
+    end
 
     assign tinc_en   = act && rec_inc[PC_TEN];
     assign tinc_warp = a_warp;

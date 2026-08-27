@@ -284,6 +284,17 @@ public:
         dut.hd_pop = 0;
         dut.rdr_valid = 0;
         dut.rdr_warp = 0;
+        // The §8 scoreboard ports the buffers maintain their per-entry pending
+        // bits from (`instr_buffer`'s header). Their producer is
+        // `issue_cluster`, which is not composed here, so they are held
+        // quiescent; nothing in this file reads the bits they feed.
+        for (int w = 0; w < 8; w++) dut.pending_q[w] = 0;
+        dut.cmt_valid_q = 0;
+        dut.cmt_warp_q = 0;
+        dut.cmt_dest_q = 0;
+        dut.set_prev_valid_q = 0;
+        dut.set_prev_warp_q = 0;
+        dut.set_prev_reg_q = 0;
     }
 
     void present(uint32_t instr, uint32_t pc, int warp) {

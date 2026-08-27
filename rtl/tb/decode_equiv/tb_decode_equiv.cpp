@@ -228,6 +228,16 @@ public:
         dut_.hd_pop = 0;
         dut_.rdr_valid = 0;
         dut_.rdr_warp = 0;
+        // The §8 scoreboard ports the buffers maintain their per-entry pending
+        // bits from (`instr_buffer`'s header): held quiescent, since this arm
+        // reads only the decoded entry payload.
+        for (int w = 0; w < 8; w++) dut_.pending_q[w] = 0;
+        dut_.cmt_valid_q = 0;
+        dut_.cmt_warp_q = 0;
+        dut_.cmt_dest_q = 0;
+        dut_.set_prev_valid_q = 0;
+        dut_.set_prev_warp_q = 0;
+        dut_.set_prev_reg_q = 0;
         dut_.rst_n = 0;
         tick();
         tick();

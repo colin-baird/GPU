@@ -67,6 +67,7 @@ module synth_probe_issue_cluster (
     localparam int unsigned NFIX      = dispatch_pkg::NUM_FIXED;   // 3
     localparam int unsigned JN_N_W    = dispatch_pkg::JOIN_N_W;    // 5
     localparam int unsigned IB_W      = issue_pkg::IB_ENTRY_W;     // 110
+    localparam int unsigned PD_W      = issue_pkg::IB_PEND_W;      // 3
     localparam int unsigned OC_W      = issue_pkg::OUTCOME_W;      // 5
     localparam int unsigned OS_W      = issue_pkg::OUTSTANDING_W;  // 8
 
@@ -201,7 +202,12 @@ module synth_probe_issue_cluster (
     localparam int unsigned D_WBR  = D_TMR  + OPERAND_W;
     localparam int unsigned D_SWB  = D_WBR  + OPERAND_W;
     localparam int unsigned D_PLD  = D_SWB  + OPERAND_W;
-    localparam int unsigned DATA_W = D_PLD  + 32;                  // 4232
+    // The §8 pending bits riding beside each head entry: the buffer that
+    // maintains them is one level out, so they are stimulus here, in disjoint
+    // slices for the same reason the two entry bodies are.
+    localparam int unsigned D_PD0  = D_PLD  + 32;                  // 4232
+    localparam int unsigned D_PD1  = D_PD0  + NW * PD_W;           // 4256
+    localparam int unsigned DATA_W = D_PD1  + NW * PD_W;           // 4280
 
     // The two un-composed fixed-client data faces ride a SECOND chain,
     // seeded from a different control tap: `multiply_unit`'s and
@@ -299,6 +305,9 @@ module synth_probe_issue_cluster (
     logic                           sb_set_en;
     logic [WARP_W-1:0]              sb_set_warp;
     logic [DEST_W-1:0]              sb_set_reg;
+    logic                           set_prev_valid_q;
+    logic [WARP_W-1:0]              set_prev_warp_q;
+    logic [DEST_W-1:0]              set_prev_reg_q;
     logic [NW-1:0][NUM_REGS-1:0]    pending_q;
     logic [NW-1:0][OS_W-1:0]        outstanding_tensor_q;
     logic [NW-1:0][OS_W-1:0]        outstanding_copy_q;
@@ -320,6 +329,8 @@ module synth_probe_issue_cluster (
         .hd0_entry_q               (data_r_q[D_HDE  +: NW*IB_W]),
         .hd1_valid_q               (ctrl_r_q[F_HD1V +: NW]),
         .hd1_entry_q               (data_r_q[D_HD1E +: NW*IB_W]),
+        .hd0_pend_q                (data_r_q[D_PD0  +: NW*PD_W]),
+        .hd1_pend_q                (data_r_q[D_PD1  +: NW*PD_W]),
         .mask_q                    (mask_in),
         .hd_pop                    (hd_pop),
         .rdz_clear                 (ctrl_r_q[F_RDZ +: NW]),
@@ -430,6 +441,9 @@ module synth_probe_issue_cluster (
         .sb_set_en                 (sb_set_en),
         .sb_set_warp               (sb_set_warp),
         .sb_set_reg                (sb_set_reg),
+        .set_prev_valid_q          (set_prev_valid_q),
+        .set_prev_warp_q           (set_prev_warp_q),
+        .set_prev_reg_q            (set_prev_reg_q),
         .pending_q                 (pending_q),
         .outstanding_tensor_q      (outstanding_tensor_q),
         .outstanding_copy_q        (outstanding_copy_q),
@@ -460,6 +474,7 @@ module synth_probe_issue_cluster (
                                   + 12 + 1 + 1 + LC_W + LC_W  // sidebands
                                   + 1 + WARP_W                // deactivation
                                   + 1 + WARP_W + DEST_W       // sb set face
+                                  + 1 + WARP_W + DEST_W       // its delayed twin
                                   + 1 + WARP_W + 2 + 32 + 32  // §2.6 arm face
                                   + NW * NUM_REGS             // pending plane
                                   + 3 * NW * OS_W;            // counter files
@@ -490,6 +505,7 @@ module synth_probe_issue_cluster (
                           ar_valid, ar_warp, ar_setrpc, ar_hold,
                           ar_pc, ar_imm,
                           sb_set_en, sb_set_warp, sb_set_reg,
+                          set_prev_valid_q, set_prev_warp_q, set_prev_reg_q,
                           pending_q,
                           outstanding_tensor_q, outstanding_copy_q,
                           outstanding_lsu_q};

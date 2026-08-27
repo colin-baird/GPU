@@ -45,6 +45,17 @@
 //
 //   5. PER-WARP INDEPENDENCE. Every face is warp-addressed; traffic on one
 //      warp changes nothing about any other, flushes included.
+//
+//   6. THE PENDING BITS RIDE WITH THEIR ENTRY. Beside every stored entry the
+//      buffer keeps the §8 PENDING bit of that entry's rs1, rs2 and rd,
+//      maintained from the scoreboard's single set port and single clear
+//      port. What must stand on `hd*_pend_q` during cycle N is
+//      `(pending(N-1) & ~clr(N-1))` at those three fields -- the committed
+//      word with the previous cycle's clear applied and WITHOUT its set,
+//      which the issue stage supplies from its own register. The driver
+//      below runs an independent model of that word and checks the exported
+//      bits against it on every cycle of every arm, so hold, shift and push
+//      are all covered wherever entries move at all.
 #include "catch.hpp"
 
 #include "Vinstr_buffer.h"
@@ -225,12 +236,80 @@ bool faces_equal(const Face& a, const Face& b) {
     return true;
 }
 
+// ---- the §8 scoreboard the pending bits track ------------------------------
+// An independent model of one pending word per warp under the scoreboard's own
+// transition (`pending' = (pending & ~clr) | set`, clear then set, register 0
+// discarded on both faces). The buffer takes three ports off it -- the
+// committed plane, this cycle's clear, and the PREVIOUS cycle's set -- and the
+// one-cycle asymmetry between the two write ports is the whole subtlety, so
+// the model presents them from separate slots rather than from one.
+
+struct SbPort {
+    bool valid = false;
+    uint32_t warp = 0;
+    uint32_t reg = 0;
+};
+
+struct SbModel {
+    uint32_t pend[kNumWarps] = {};    // pending(N), presented this cycle
+    uint32_t masked[kNumWarps] = {};  // pending(N-1) & ~clr(N-1)
+    SbPort set_prev;                  // set(N-1), presented this cycle
+    SbPort set_now;                   // set(N)
+    SbPort clr_now;                   // clr(N)
+    uint32_t lfsr = 0xACE1'2345u;
+
+    void reset() { *this = SbModel{}; }
+
+    uint32_t next_bits() {
+        lfsr = lfsr * 1664525u + 1013904223u;
+        return lfsr >> 8;
+    }
+
+    // One cycle of legal traffic on both write ports. Nothing here constrains
+    // the two against each other: the scoreboard composes a coincident set and
+    // clear of one bit as set-wins, and a set of an already-set bit or a clear
+    // of a clear one is a no-op, so every combination is in contract.
+    void pick() {
+        const uint32_t r = next_bits();
+        set_now.valid = (r & 3u) != 0u;
+        set_now.warp = (r >> 2) & 7u;
+        set_now.reg = (r >> 5) & 31u;
+        const uint32_t c = next_bits();
+        clr_now.valid = (c & 1u) != 0u;
+        clr_now.warp = (c >> 2) & 7u;
+        clr_now.reg = (c >> 5) & 31u;
+    }
+
+    // Take the edge: apply this cycle's clear, publish that as the value the
+    // NEXT cycle's face must carry, then fold this cycle's set into the
+    // committed word and hand it forward as the next cycle's `set_prev`.
+    void step() {
+        for (int w = 0; w < kNumWarps; w++) masked[w] = pend[w];
+        if (clr_now.valid && clr_now.reg != 0) {
+            masked[clr_now.warp] &= ~(1u << clr_now.reg);
+        }
+        for (int w = 0; w < kNumWarps; w++) pend[w] = masked[w];
+        if (set_now.valid && set_now.reg != 0) {
+            pend[set_now.warp] |= (1u << set_now.reg);
+        }
+        set_prev = set_now;
+    }
+};
+
+// The three bits that ride beside one entry, in `issue_pkg`'s IB_PEND_* field
+// order.
+uint32_t pend_bits(uint32_t word, const Entry& e) {
+    return (((word >> e.rs1) & 1u) << 0) | (((word >> e.rs2) & 1u) << 1) |
+           (((word >> e.rd) & 1u) << 2);
+}
+
 // ---- DUT driver + per-cycle checker ----------------------------------------
 
 class Model {
 public:
     Vinstr_buffer dut;
     Ref ref;
+    SbModel sb;
 
     Model() { reset(); }
 
@@ -238,7 +317,9 @@ public:
     // then settles with rst_n high before any cycle has been presented.
     void reset() {
         ref = Ref{};
+        sb.reset();
         drive(Stimulus{});
+        drive_sb();
         dut.rst_n = 0;
         tick();
         tick();
@@ -265,6 +346,37 @@ public:
         dut.hd_pop = s.pops;
         dut.flush_valid = s.flush;
         dut.flush_warp = s.flush_warp;
+    }
+
+    // The three scoreboard ports, presented exactly as `scoreboard` and
+    // `warp_scheduler` present them in the machine: the committed plane and
+    // this cycle's clear, plus the set face delayed by one cycle.
+    void drive_sb() {
+        for (int w = 0; w < kNumWarps; w++) dut.pending_q[w] = sb.pend[w];
+        dut.cmt_valid_q = sb.clr_now.valid ? 1 : 0;
+        dut.cmt_warp_q = sb.clr_now.warp;
+        dut.cmt_dest_q = sb.clr_now.reg;
+        dut.set_prev_valid_q = sb.set_prev.valid ? 1 : 0;
+        dut.set_prev_warp_q = sb.set_prev.warp;
+        dut.set_prev_reg_q = sb.set_prev.reg;
+    }
+
+    // The exported pending bits against the model, for every slot the face
+    // reports valid. An INVALID slot carries whatever its last occupant left
+    // (the buffer leaves entry data and its bits alone when a slot goes free),
+    // and nothing reads those -- validity gates every read of the face.
+    void check_pend(const Face& now) const {
+        for (int w = 0; w < kNumWarps; w++) {
+            INFO("warp " << w);
+            if (now.v0[w]) {
+                const uint32_t got = (dut.hd0_pend_q >> (w * 3)) & 7u;
+                CHECK(got == pend_bits(sb.masked[w], now.e0[w]));
+            }
+            if (now.v1[w]) {
+                const uint32_t got = (dut.hd1_pend_q >> (w * 3)) & 7u;
+                CHECK(got == pend_bits(sb.masked[w], now.e1[w]));
+            }
+        }
     }
 
     Face observed_face() const {
@@ -304,10 +416,13 @@ public:
     void step(const Stimulus& s) {
         check_stimulus_legal(s);
         drive(s);
+        sb.pick();
+        drive_sb();
         dut.eval();
 
         const Face now = observed_face();
         CHECK(faces_equal(now, ref.face()));
+        check_pend(now);
         CHECK(full() == ref.full_mask());
         for (int w = 0; w < kNumWarps; w++) {
             INFO("warp " << w);
@@ -330,6 +445,7 @@ public:
 
         tick();
         ref.apply(s);
+        sb.step();
         dut.eval();
     }
 

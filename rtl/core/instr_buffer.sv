@@ -70,6 +70,54 @@
 //     holds at least k entries", so a consumer that has to ask about room for
 //     more than one instruction asks with a bit index and no arithmetic.
 //
+// ---------------------------------------------------------------------
+// THE PENDING-SOURCE BITS THAT RIDE WITH EACH ENTRY (§8, §4.3)
+//
+// Beside every stored entry the buffer keeps three bits — one per register
+// field the §4.3 RAW/WAW conjunction reads (`rs1`, `rs2`, `rd`) — holding
+// that field's §8 PENDING bit. The issue stage's eligibility read is then a
+// bare read of the head face, where it was three 32:1 muxes into the
+// scoreboard's pending plane on the widest cone in the tree.
+//
+// THE CONTRACT, exactly. `pend_q[w][k][f]` during cycle t is
+//
+//     (pending(t-1) & ~clr(t-1)) [w][entry.f]
+//
+// — the scoreboard's pending word as committed at t-1, with the clear that
+// lands at the t-1 -> t edge applied, and WITHOUT the set that lands at that
+// same edge. The issue stage supplies the missing set itself: it holds the
+// previous cycle's set port per warp, and its `pend | set_prev` OR reproduces
+// the scoreboard's clear-then-set order (set wins) exactly.
+//
+// WHY IT CAN BE MAINTAINED AT ALL. The pending word moves through ONE set
+// port (one warp, one register per cycle) and ONE clear port; a slot's
+// contents move by hold, by shift-from-k+1, or by a push. So each bit is one
+// AND-OR of its own previous value against two register compares — three
+// slots by three fields per warp — and the only 32:1 read left in the unit is
+// the PUSHED entry's, a flop -> mux -> flop path with no late input.
+//
+// THE INDUCTION, all three cases, for a slot whose value at t satisfies the
+// contract:
+//
+//   HOLD   the slot's entry is unchanged, and
+//          pending(t) & ~clr(t) = ((pending(t-1) & ~clr(t-1)) | set(t-1))
+//                                 & ~clr(t)
+//                               = (pend_q(t) | set_prev(t)) & ~clr(t)
+//          which is `upd_k` below, with `set_prev` the set port of t-1.
+//   SHIFT  slot k takes slot k+1's entry, so it takes `upd_{k+1}` — the same
+//          expression evaluated against slot k+1's OWN fields.
+//   PUSH   the entry is new, so its bits are READ: `pending_q` presented
+//          during t IS pending(t), which already contains set(t-1), so the
+//          push read takes the clear and MUST NOT take `set_prev` — applying
+//          it would double-count the set already in the word.
+//
+// RESET zeroes the bits; a FLUSH leaves them, exactly as it leaves the entry
+// data, because validity gates every read of the face and a slot re-entering
+// the valid set is either pushed (read) or shifted into from a valid slot
+// (carried). Register 0 of every pending word is a constant zero and both
+// faces discard a register-0 name, so a field reading x0 tracks zero forever.
+//
+// ---------------------------------------------------------------------
 // `full_q` is COMMITTED state read start-of-cycle, with NO same-cycle pop
 // credit — a warp that is full at the start of a cycle reports full for that
 // whole cycle even if the scheduler pops it. That conservatism is the sim's
@@ -112,6 +160,26 @@ module instr_buffer #(
     input  logic [WARP_W-1:0]                          push_warp,
     input  issue_pkg::ib_entry_t                       push_entry,
 
+    // ---- scoreboard pending source in (§8) --------------------------------
+    // What the pending bits beside each entry are maintained from (header).
+    // `pending_q` is `scoreboard`'s committed plane, REGISTERED forward, read
+    // ONLY by the push path — one indexed read of the pushed warp's word.
+    input  logic [NUM_WARPS-1:0][issue_pkg::NUM_REGS-1:0] pending_q,
+    // The clear port EXACTLY as the scoreboard sees it (`wb_arbiter`'s
+    // committed-writeback pulse, REGISTERED forward), including the §7 x0
+    // discard the scoreboard applies to it: a clear naming register 0 is a
+    // no-op there and must be a no-op here.
+    input  logic                                       cmt_valid_q,
+    input  logic [WARP_W-1:0]                          cmt_warp_q,
+    input  logic [issue_pkg::DEST_W-1:0]               cmt_dest_q,
+    // The PREVIOUS cycle's set port (REGISTERED forward): the issue stage's
+    // `sb_set_*` face registered once, under the same x0 arm rule. It is the
+    // set the scoreboard applied at the last edge, which the contract above
+    // deliberately leaves out of `pend_q` and folds in here instead.
+    input  logic                                       set_prev_valid_q,
+    input  logic [WARP_W-1:0]                          set_prev_warp_q,
+    input  logic [issue_pkg::DEST_W-1:0]               set_prev_reg_q,
+
     // ---- two-deep head face out (REGISTERED forward, §4.2/§4.3) -----------
     // Pin-for-pin `issue_cluster`'s head-face inputs. Flattened warp-major:
     // warp w occupies bits [w*issue_pkg::IB_ENTRY_W +: issue_pkg::IB_ENTRY_W]
@@ -121,6 +189,13 @@ module instr_buffer #(
     output logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd0_entry_q,
     output logic [NUM_WARPS-1:0]                       hd1_valid_q,
     output logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd1_entry_q,
+    // The §8 pending bits of the two head entries' register fields, flattened
+    // warp-major on the same footing as the entry vectors: warp w occupies
+    // bits [w*issue_pkg::IB_PEND_W +: issue_pkg::IB_PEND_W], indexed by
+    // `issue_pkg::IB_PEND_RS1` / `_RS2` / `_RD`. Meaningful only while the
+    // matching valid bit is set, and read only together with its entry.
+    output logic [NUM_WARPS*issue_pkg::IB_PEND_W-1:0]  hd0_pend_q,
+    output logic [NUM_WARPS*issue_pkg::IB_PEND_W-1:0]  hd1_pend_q,
 
     // ---- decode backpressure out (REGISTERED forward, §4.2) ---------------
     // Committed per-warp fullness, read start-of-cycle by decode; a set bit
@@ -156,7 +231,13 @@ module instr_buffer #(
 );
 
     // Body aliases: qualify once (rtl_coding_standard.md § Imports).
-    localparam int unsigned ENT_W = issue_pkg::IB_ENTRY_W;
+    localparam int unsigned ENT_W  = issue_pkg::IB_ENTRY_W;
+    localparam int unsigned PEND_W = issue_pkg::IB_PEND_W;
+    localparam int unsigned P_RS1  = issue_pkg::IB_PEND_RS1;
+    localparam int unsigned P_RS2  = issue_pkg::IB_PEND_RS2;
+    localparam int unsigned P_RD   = issue_pkg::IB_PEND_RD;
+    localparam int unsigned REG_W  = issue_pkg::DEST_W;
+    localparam int unsigned NREGS  = issue_pkg::NUM_REGS;
 
     localparam logic [NUM_WARPS-1:0] WARP_ONE = {{(NUM_WARPS-1){1'b0}}, 1'b1};
 
@@ -165,6 +246,14 @@ module instr_buffer #(
     logic [NUM_WARPS-1:0][DEPTH-1:0][ENT_W-1:0] entry_q;
     logic [NUM_WARPS-1:0][DEPTH-1:0]            valid_d;
     logic [NUM_WARPS-1:0][DEPTH-1:0][ENT_W-1:0] entry_d;
+
+    // The §8 pending bits that ride with each stored entry (header), and the
+    // maintained value each slot would take if it held its entry: the shift
+    // and the hold both read this array, one slot apart.
+    logic [NUM_WARPS-1:0][DEPTH-1:0][PEND_W-1:0] pend_q;
+    logic [NUM_WARPS-1:0][DEPTH-1:0][PEND_W-1:0] pend_d;
+    logic [NUM_WARPS-1:0][DEPTH-1:0][PEND_W-1:0] pend_upd;
+    logic [PEND_W-1:0]                           pend_push;
 
     // The free-slot select, the post-shift valid image and the per-bit select
     // terms the next-state AND-OR reads.
@@ -254,6 +343,74 @@ module instr_buffer #(
         end
     end
 
+    // ---- the pending bits' maintenance (§8, header) -----------------------
+    // The two faces' x0 discards, mirroring `scoreboard`'s own arm rules
+    // (§7) pin for pin: a set or a clear naming register 0 is a no-op there,
+    // so it must be a no-op here or a field reading x0 would false-block.
+    logic set_arm;
+    logic clr_arm;
+    assign set_arm = set_prev_valid_q && (set_prev_reg_q != {REG_W{1'b0}});
+    assign clr_arm = cmt_valid_q      && (cmt_dest_q     != {REG_W{1'b0}});
+
+    logic [NUM_WARPS-1:0] set_here;
+    logic [NUM_WARPS-1:0] clr_here;
+    assign set_here = set_arm ? (WARP_ONE << set_prev_warp_q)
+                             : {NUM_WARPS{1'b0}};
+    assign clr_here = clr_arm ? (WARP_ONE << cmt_warp_q)
+                             : {NUM_WARPS{1'b0}};
+
+    // THE ONE INDEXED READ OF THE PENDING PLANE LEFT IN THE MACHINE: the
+    // pushed entry's three fields out of the pushed warp's committed word. It
+    // is a flop -> mux -> flop path with no late input, which is the whole
+    // point of moving the read here. `set_prev` is deliberately absent —
+    // `pending_q` presented this cycle ALREADY contains that set (header), and
+    // applying it again would be a double count.
+    logic [NREGS-1:0] push_word;
+    logic             push_clr_w;
+    assign push_word  = pending_q[push_warp];
+    assign push_clr_w = clr_arm && (cmt_warp_q == push_warp);
+    assign pend_push[P_RS1] = push_word[push_entry.rs1]
+                           && !(push_clr_w && (cmt_dest_q == push_entry.rs1));
+    assign pend_push[P_RS2] = push_word[push_entry.rs2]
+                           && !(push_clr_w && (cmt_dest_q == push_entry.rs2));
+    assign pend_push[P_RD]  = push_word[push_entry.rd]
+                           && !(push_clr_w && (cmt_dest_q == push_entry.rd));
+
+    // Per slot, the value its bits take if it keeps its entry: three compares
+    // of the slot's OWN fields against the two ports. A slot that shifts down
+    // takes the slot above's copy of this, which is why it is an array rather
+    // than folded into the next-state select.
+    logic [NUM_WARPS-1:0][DEPTH-1:0] unused_slot_bits;
+
+    genvar gpw;
+    genvar gpk;
+    generate
+    for (gpw = 0; gpw < NUM_WARPS; gpw++) begin : g_pend_w
+        for (gpk = 0; gpk < DEPTH; gpk++) begin : g_pend_k
+            // The slot's entry as a SCALAR struct: a member select of an
+            // ARRAY ELEMENT is outside the frontend-intersection subset
+            // (rtl_coding_standard.md § The subset is pinned empirically),
+            // and the fields no compare reads are sunk rather than waived.
+            issue_pkg::ib_entry_t se;
+            assign se = entry_q[gpw][gpk];
+            assign unused_slot_bits[gpw][gpk] = ^se;
+
+            assign pend_upd[gpw][gpk][P_RS1] =
+                (pend_q[gpw][gpk][P_RS1]
+                 || (set_here[gpw] && (set_prev_reg_q == se.rs1)))
+                && !(clr_here[gpw] && (cmt_dest_q == se.rs1));
+            assign pend_upd[gpw][gpk][P_RS2] =
+                (pend_q[gpw][gpk][P_RS2]
+                 || (set_here[gpw] && (set_prev_reg_q == se.rs2)))
+                && !(clr_here[gpw] && (cmt_dest_q == se.rs2));
+            assign pend_upd[gpw][gpk][P_RD] =
+                (pend_q[gpw][gpk][P_RD]
+                 || (set_here[gpw] && (set_prev_reg_q == se.rd)))
+                && !(clr_here[gpw] && (cmt_dest_q == se.rd));
+        end
+    end
+    endgenerate
+
     // ---- next state: ONE three-way one-hot select per bit -----------------
     // The header's same-cycle priority is carried by the select terms rather
     // than by statement order, which is what collapses the shift and the write
@@ -268,6 +425,7 @@ module instr_buffer #(
     always_comb begin
         valid_d = '0;
         entry_d = '0;
+        pend_d  = '0;
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
             for (int unsigned i = 0; i < DEPTH; i++) begin
                 valid_d[w][i] = ~flush_here[w] &
@@ -275,6 +433,17 @@ module instr_buffer #(
                 entry_d[w][i] = ({ENT_W{wr_sel[w][i]}}   & push_bits)
                               | ({ENT_W{mv_sel[w][i]}}   & mv_src[w][i])
                               | ({ENT_W{hold_sel[w][i]}} & entry_q[w][i]);
+                // The pending bits take the SAME three-way select as the
+                // entry they describe, so the two can never separate: a
+                // written slot takes the pushed read, a shifted slot takes
+                // slot i+1's maintained value, a held slot takes its own. The
+                // top slot's shift source is itself, exactly as `mv_src`
+                // leaves its data alone.
+                pend_d[w][i] = ({PEND_W{wr_sel[w][i]}}   & pend_push)
+                             | ({PEND_W{mv_sel[w][i]}}   & ((i == DEPTH - 1)
+                                                            ? pend_upd[w][i]
+                                                            : pend_upd[w][i+1]))
+                             | ({PEND_W{hold_sel[w][i]}} & pend_upd[w][i]);
             end
         end
     end
@@ -300,6 +469,17 @@ module instr_buffer #(
         end
     end
 
+    // The pending bits carry NO clock enable where `entry_q` carries one: the
+    // scoreboard commits UN-GATED (§8), so a slot's bits move on cycles the
+    // slot itself does not — through a freeze, and for every warp at once.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            pend_q <= '0;
+        end else begin
+            pend_q <= pend_d;
+        end
+    end
+
     // ---- the head face: bare flop reads, no selection ---------------------
     // The point of the shift structure. Slot 0 is the head and slot 1 the
     // entry behind it for every reachable state, so the face is fan-out.
@@ -310,6 +490,8 @@ module instr_buffer #(
         assign hd1_valid_q[gw]                = valid_q[gw][1];
         assign hd0_entry_q[gw*ENT_W +: ENT_W] = entry_q[gw][0];
         assign hd1_entry_q[gw*ENT_W +: ENT_W] = entry_q[gw][1];
+        assign hd0_pend_q[gw*PEND_W +: PEND_W] = pend_q[gw][0];
+        assign hd1_pend_q[gw*PEND_W +: PEND_W] = pend_q[gw][1];
         assign full_q[gw]                     = valid_q[gw][DEPTH-1];
     end
     endgenerate

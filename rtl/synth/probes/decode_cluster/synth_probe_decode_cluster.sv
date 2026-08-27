@@ -66,6 +66,14 @@
 // decision and the ALU's resolve rank — and the composed node is where they
 // are measured at their real sources.
 //
+// THE §8 MAINTENANCE PORTS ARE PART OF THE PRICE. The buffer keeps three
+// pending bits beside every entry it holds and maintains them from the
+// scoreboard's set and clear ports (`instr_buffer`'s header), so the probe
+// drives all three sources — the committed plane on the wide chain, the two
+// narrow ports on the control chain — and captures both exported faces. The
+// plane read is the unit's only indexed read and it lands on a flop input, so
+// pricing it here is pricing it where it lives.
+//
 // `hd_pop` off a shift chain sets several bits at once, which the machine
 // never does but the buffer explicitly permits. That is deliberate: it puts
 // every warp's shift and write-select network in play on the same cycle, which
@@ -84,13 +92,24 @@ module synth_probe_decode_cluster (
     localparam int unsigned NW       = issue_pkg::NUM_WARPS;      // 8
     localparam int unsigned WARP_W   = issue_pkg::WARP_W;         // 3
     localparam int unsigned IB_W     = issue_pkg::IB_ENTRY_W;     // 110
+    localparam int unsigned PD_W     = issue_pkg::IB_PEND_W;      // 3
+    localparam int unsigned DEST_W   = issue_pkg::DEST_W;         // 5
+    localparam int unsigned NUM_REGS = issue_pkg::NUM_REGS;       // 32
     localparam int unsigned IB_DEPTH = 3;                         // §4.2 default
 
     // ---- narrow stimulus: one control chain, disjoint slices per field -----
     localparam int unsigned F_FDW   = 0;
     localparam int unsigned F_POP   = F_FDW + WARP_W;
     localparam int unsigned F_RDRW  = F_POP + NW;
-    localparam int unsigned CTRL_W  = F_RDRW + WARP_W;            // 14
+    // The §8 scoreboard ports the buffers maintain their per-entry pending
+    // bits from: the arbiter's committed-writeback clear and the issue
+    // stage's set face delayed one cycle, both narrow and both registered at
+    // their real producers.
+    localparam int unsigned F_CMTW  = F_RDRW + WARP_W;
+    localparam int unsigned F_CMTD  = F_CMTW + WARP_W;
+    localparam int unsigned F_SPW   = F_CMTD + DEST_W;
+    localparam int unsigned F_SPR   = F_SPW  + WARP_W;
+    localparam int unsigned CTRL_W  = F_SPR  + DEST_W;            // 30
 
     logic [CTRL_W-1:0] ctrl_q;
 
@@ -99,16 +118,22 @@ module synth_probe_decode_cluster (
     // the payload it qualifies are independently placeable.
     logic fd_valid_q;
     logic rdr_valid_q;
+    logic cmt_v_q;
+    logic set_prev_v_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            ctrl_q      <= '0;
-            fd_valid_q  <= 1'b0;
-            rdr_valid_q <= 1'b0;
+            ctrl_q       <= '0;
+            fd_valid_q   <= 1'b0;
+            rdr_valid_q  <= 1'b0;
+            cmt_v_q      <= 1'b0;
+            set_prev_v_q <= 1'b0;
         end else begin
-            ctrl_q      <= {ctrl_q[CTRL_W-2:0], din};
-            fd_valid_q  <= ctrl_q[1] ^ din;
-            rdr_valid_q <= ctrl_q[5] ^ din;
+            ctrl_q       <= {ctrl_q[CTRL_W-2:0], din};
+            fd_valid_q   <= ctrl_q[1] ^ din;
+            rdr_valid_q  <= ctrl_q[5] ^ din;
+            cmt_v_q      <= ctrl_q[7] ^ din;
+            set_prev_v_q <= ctrl_q[9] ^ din;
         end
     end
 
@@ -120,7 +145,12 @@ module synth_probe_decode_cluster (
     // collapse cones that are genuinely separate.
     localparam int unsigned D_PC    = 0;
     localparam int unsigned D_INSTR = D_PC + 32;                  // 32
-    localparam int unsigned DATA_W  = D_INSTR + 32;               // 64
+    // The committed §8 pending plane. It is the buffer's ONE indexed read
+    // (`instr_buffer`'s header) and it is wide, so it rides the wide chain
+    // in its own slice — its real producer, the scoreboard's plane register,
+    // is a rank of freely placeable flops exactly like the input re-rank.
+    localparam int unsigned D_PEND  = D_INSTR + 32;               // 64
+    localparam int unsigned DATA_W  = D_PEND + NW * NUM_REGS;     // 320
 
     logic [DATA_W-1:0] data_q;
     always_ff @(posedge clk) begin
@@ -158,6 +188,11 @@ module synth_probe_decode_cluster (
     logic [NW-1:0]         ib_full_q;
     logic [NW-1:0][IB_DEPTH-1:0] ib_occ_q;
     logic [NW-1:0]         pend_oh_q;
+    logic [NW*PD_W-1:0]    hd0_pend_q;
+    logic [NW*PD_W-1:0]    hd1_pend_q;
+
+    logic [NW-1:0][NUM_REGS-1:0] pending_in;
+    assign pending_in = data_r_q[D_PEND +: NW * NUM_REGS];
 
     decode_cluster #(
         .NUM_WARPS   (NW),
@@ -170,11 +205,20 @@ module synth_probe_decode_cluster (
         .fd_warp_q   (ctrl_r_q[F_FDW +: WARP_W]),
         .fd_pc_q     (data_r_q[D_PC    +: 32]),
         .fd_instr_q  (data_r_q[D_INSTR +: 32]),
+        .pending_q   (pending_in),
+        .cmt_valid_q (cmt_v_q),
+        .cmt_warp_q  (ctrl_r_q[F_CMTW +: WARP_W]),
+        .cmt_dest_q  (ctrl_r_q[F_CMTD +: DEST_W]),
+        .set_prev_valid_q (set_prev_v_q),
+        .set_prev_warp_q  (ctrl_r_q[F_SPW +: WARP_W]),
+        .set_prev_reg_q   (ctrl_r_q[F_SPR +: DEST_W]),
         .busy_q      (busy_q),
         .hd0_valid_q (hd0_valid_q),
         .hd0_entry_q (hd0_entry_q),
         .hd1_valid_q (hd1_valid_q),
         .hd1_entry_q (hd1_entry_q),
+        .hd0_pend_q  (hd0_pend_q),
+        .hd1_pend_q  (hd1_pend_q),
         .ib_full_q   (ib_full_q),
         .ib_occ_q    (ib_occ_q),
         .pend_oh_q   (pend_oh_q),
@@ -197,7 +241,8 @@ module synth_probe_decode_cluster (
                                   + NW * IB_W        // hd1_entry_q
                                   + NW               // ib_full_q
                                   + NW * IB_DEPTH    // ib_occ_q
-                                  + NW;              // pend_oh_q
+                                  + NW               // pend_oh_q
+                                  + 2 * NW * PD_W;   // the two pend faces
     logic [CAP_W-1:0] out_cap_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -206,7 +251,8 @@ module synth_probe_decode_cluster (
             out_cap_q <= {busy_q,
                           hd0_valid_q, hd0_entry_q,
                           hd1_valid_q, hd1_entry_q,
-                          ib_full_q, ib_occ_q, pend_oh_q};
+                          ib_full_q, ib_occ_q, pend_oh_q,
+                          hd0_pend_q, hd1_pend_q};
         end
     end
 

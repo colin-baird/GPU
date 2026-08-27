@@ -245,6 +245,14 @@ struct InFlight {
     Entry e;
 };
 
+// The three §8 pending bits that ride beside one entry, out of a warp's
+// pending word: `instr_buffer`'s face packing (issue_pkg's IB_PEND_* field
+// order), which the TB stands in for here.
+uint32_t pend_bits(uint32_t word, const Entry& e) {
+    return (((word >> e.rs1) & 1u) << 0) | (((word >> e.rs2) & 1u) << 1) |
+           (((word >> e.rd) & 1u) << 2);
+}
+
 class Cluster {
 public:
     Vissue_cluster d;
@@ -267,6 +275,17 @@ public:
     // ---- the functional reference -----------------------------------------
     uint32_t regs_[kNumWarps][kLanes][kNumRegs] = {};
     bool pend_ref[kNumWarps][kNumRegs] = {};
+    // The §8 scoreboard, mirrored a second time in the shape the INSTRUCTION
+    // BUFFER keeps it. The buffer is not composed here, so the TB stands in
+    // for it and drives `hd*_pend_q` with exactly the value it would present:
+    // `pending(N-1) & ~clr(N-1)` at each entry's three register fields
+    // (`instr_buffer.sv`'s contract). The mirror takes its sets from the
+    // cluster's own observed `sb_set_*` face and its clears from its observed
+    // `cmt_*` pulse, one cycle apart — the set that lands at the N-1 -> N edge
+    // is deliberately left out, because the scheduler's own `set_prev`
+    // register is what supplies it.
+    uint32_t sb_mirror[kNumWarps] = {};  // pending(N) at the head of cycle N
+    uint32_t sb_masked[kNumWarps] = {};  // pending(N-1) & ~clr(N-1)
     std::deque<Packet> wbq[kNumWarps][kNumRegs];
     // The decision sitting in the issue stage's ACT rank (see InFlight).
     InFlight in_flight;
@@ -324,6 +343,8 @@ public:
     void zero_inputs() {
         d.hd0_valid_q = 0;
         d.hd1_valid_q = 0;
+        d.hd0_pend_q = 0;
+        d.hd1_pend_q = 0;
         for (int i = 0; i < kEntWords; i++) {
             d.hd0_entry_q[i] = 0;
             d.hd1_entry_q[i] = 0;
@@ -573,13 +594,23 @@ public:
         // output is stable before the combinational drive settles.
         const bool frozen = d.wb_stall_q != 0;
         face.clear();
+        uint32_t pend0 = 0;
+        uint32_t pend1 = 0;
         for (int w = 0; w < kNumWarps; w++) {
             const bool v0 = head_valid(w);
             const bool v1 = head_en[w] && pc[w] + 1 < prog[w].size();
             face.set(w, v0, v0 ? prog[w][pc[w]] : Entry(),
                      v1, v1 ? prog[w][pc[w] + 1] : Entry());
             d.mask_q[w] = warp_mask[w];
+            if (v0) {
+                pend0 |= pend_bits(sb_masked[w], prog[w][pc[w]]) << (w * 3);
+            }
+            if (v1) {
+                pend1 |= pend_bits(sb_masked[w], prog[w][pc[w] + 1]) << (w * 3);
+            }
         }
+        d.hd0_pend_q = pend0;
+        d.hd1_pend_q = pend1;
         if (have_prev) {
             const int bad = issue_tb::check_advance(prev_face, prev_pop, face);
             if (bad >= 0) {
@@ -839,6 +870,17 @@ public:
             if ((d.fx_take >> (i + 1)) & 1u) record_fixed_grant(i, o.frozen);
         }
         if ((d.fx_take & 1u) && o.frozen) alu_skid_drains++;
+
+        // Advance the buffer-side mirror over this cycle: clear first, save
+        // that value for the next cycle's face, then fold in this cycle's set.
+        // That is §8's clear-then-set order and the buffer's contract in one
+        // step, and the saved value is the one WITHOUT this cycle's set.
+        for (int w = 0; w < kNumWarps; w++) sb_masked[w] = sb_mirror[w];
+        if (clear) sb_masked[cmt_warp] &= ~(1u << cmt_dest);
+        for (int w = 0; w < kNumWarps; w++) sb_mirror[w] = sb_masked[w];
+        if (d.sb_set_en != 0 && d.sb_set_reg != 0) {
+            sb_mirror[d.sb_set_warp] |= (1u << d.sb_set_reg);
+        }
 
         // ---- the edge ------------------------------------------------------
         const bool sched_ran = d.wb_stall_q == 0 && d.panic_issue_inhibit == 0;

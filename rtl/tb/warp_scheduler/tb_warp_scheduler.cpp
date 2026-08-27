@@ -164,6 +164,14 @@ constexpr int kGatherEntries = 4;
 // and nothing issues that it would refuse.
 constexpr int kOccMarginFree = 2;
 
+// The three §8 pending bits that ride beside one entry, out of a warp's
+// pending word: `instr_buffer`'s face packing (issue_pkg's IB_PEND_* field
+// order), which the TB stands in for here.
+uint32_t pend_bits(uint32_t word, const Entry& e) {
+    return (((word >> e.rs1) & 1u) << 0) | (((word >> e.rs2) & 1u) << 1) |
+           (((word >> e.rd) & 1u) << 2);
+}
+
 // ---- the DUT driver --------------------------------------------------------
 
 class Pair {
@@ -180,6 +188,21 @@ public:
     bool sticky[kNumWarps] = {};
     Entry sticky_e[kNumWarps];
     uint32_t mask[kNumWarps] = {};
+
+    // ---- the §8 scoreboard, mirrored, because the TB IS the buffer --------
+    // In the machine the instruction buffer keeps three pending bits beside
+    // every entry it holds and presents them on `hd*_pend_q`; the buffer is
+    // not composed here, so the TB maintains the same value and drives the
+    // same face. The contract is `instr_buffer.sv`'s: what stands during
+    // cycle N is `pending(N-1) & ~clr(N-1)` at the entry's three register
+    // fields — the committed word with the PREVIOUS cycle's clear applied and
+    // WITHOUT its set, which the scheduler's own `set_prev` register supplies.
+    // Hence the one-cycle asymmetry below: the mirror takes its clears from
+    // the TB's own `cmt_*` drive of cycle N and its sets from the DUT's
+    // observed `sb_set_*` of cycle N, and the value SAVED for cycle N+1 is the
+    // one taken before that cycle's set is folded in.
+    uint32_t sb_mirror[kNumWarps] = {};  // pending(N) at the head of cycle N
+    uint32_t sb_masked[kNumWarps] = {};  // pending(N-1) & ~clr(N-1)
 
     Face face;        // what we presented this cycle
     Face prev_face;   // ... and the cycle before, for the advance obligation
@@ -211,6 +234,8 @@ public:
     void zero_inputs() {
         d.hd0_valid_q = 0;
         d.hd1_valid_q = 0;
+        d.hd0_pend_q = 0;
+        d.hd1_pend_q = 0;
         for (int i = 0; i < kEntWords; i++) {
             d.hd0_entry_q[i] = 0;
             d.hd1_entry_q[i] = 0;
@@ -326,12 +351,18 @@ public:
     // cycle.
     void settle() {
         face.clear();
+        uint32_t pend0 = 0;
+        uint32_t pend1 = 0;
         for (int w = 0; w < kNumWarps; w++) {
             const size_t n = buf[w].size();
             face.set(w, n >= 1, n >= 1 ? buf[w][0] : Entry(),
                      n >= 2, n >= 2 ? buf[w][1] : Entry());
             d.mask_q[w] = mask[w];
+            if (n >= 1) pend0 |= pend_bits(sb_masked[w], buf[w][0]) << (w * 3);
+            if (n >= 2) pend1 |= pend_bits(sb_masked[w], buf[w][1]) << (w * 3);
         }
+        d.hd0_pend_q = pend0;
+        d.hd1_pend_q = pend1;
         if (have_prev) {
             const int bad = check_advance(prev_face, prev_pop, face);
             if (bad >= 0) {
@@ -387,6 +418,18 @@ public:
         cap_cinc = d.cinc_en != 0;
         cap_linc = d.linc_en != 0;
         cap_linc_warp = d.linc_warp;
+
+        // Advance the mirror over this cycle: clear first, save that value
+        // for the next cycle's face, then fold in this cycle's set. That is
+        // §8's clear-then-set order and the buffer's contract in one step.
+        for (int w = 0; w < kNumWarps; w++) sb_masked[w] = sb_mirror[w];
+        if (d.cmt_valid_q != 0 && d.cmt_dest_q != 0) {
+            sb_masked[d.cmt_warp_q] &= ~(1u << d.cmt_dest_q);
+        }
+        for (int w = 0; w < kNumWarps; w++) sb_mirror[w] = sb_masked[w];
+        if (d.sb_set_en != 0 && d.sb_set_reg != 0) {
+            sb_mirror[d.sb_set_warp] |= (1u << d.sb_set_reg);
+        }
     }
 
     // Take the clock edge; the registered outputs now reflect the settled

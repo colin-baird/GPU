@@ -117,6 +117,18 @@ public:
         dut.rdr_target = 0;
         dut.deact_valid_q = 0;
         dut.deact_warp_q = 0;
+        // The §8 scoreboard ports the buffers maintain their per-entry pending
+        // bits from. Their producer is `issue_cluster`, which is not composed
+        // here; held quiescent, so every pending bit tracks zero and the head
+        // face's `hd*_pend_q` is a constant. `tb_instr_buffer` is where the
+        // maintenance itself is exercised.
+        for (int w = 0; w < kNumWarps; w++) dut.pending_q[w] = 0;
+        dut.cmt_valid_q = 0;
+        dut.cmt_warp_q = 0;
+        dut.cmt_dest_q = 0;
+        dut.set_prev_valid_q = 0;
+        dut.set_prev_warp_q = 0;
+        dut.set_prev_reg_q = 0;
     }
 
     // Loads the image through §4.1's load port and releases reset. The load
