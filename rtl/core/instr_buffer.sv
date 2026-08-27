@@ -71,12 +71,11 @@
 //     one-place shift does.
 //   - A warp holding one instruction presents it as `hd0` with `hd1`
 //     invalid; an empty warp presents both invalid.
-//   - `full_q` is slot DEPTH-1's valid bit, a bare flop output, and `occ_d`
-//     — the whole NEXT-STATE valid array, exported for the §4.2 fetch scan —
-//     is the same net that feeds those flops. Contiguity makes `occ_d[w][k-1]`
-//     mean exactly "warp w will hold at least k entries next cycle", so a
-//     consumer that has to ask about room for more than one instruction asks
-//     with a bit index and no arithmetic.
+//   - `full_q` is slot DEPTH-1's valid bit, a bare flop output, and `occ_q`
+//     — the whole valid array, exported for the §4.2 fetch scan — is the rest
+//     of the same flops. Contiguity makes `occ_q[w][k-1]` mean exactly "warp w
+//     holds at least k entries", so a consumer that has to ask about room for
+//     more than one instruction asks with a bit index and no arithmetic.
 //
 // ---------------------------------------------------------------------
 // THE PENDING-SOURCE BITS THAT RIDE WITH EACH ENTRY (§8, §4.3)
@@ -264,27 +263,21 @@ module instr_buffer #(
     // (header).
     output logic [NUM_WARPS-1:0]                       full_q,
 
-    // ---- next-state occupancy out (COMBINATIONAL, §4.2) -------------------
-    // The whole per-warp NEXT-STATE valid array, slot 0 = head: the same net
-    // that feeds `valid_q`, exported for the fetch stage's eligibility scan.
+    // ---- committed occupancy out (REGISTERED forward, §4.2) ---------------
+    // The whole per-warp valid array behind `full_q`, slot 0 = head, read
+    // start-of-cycle by the fetch stage's eligibility scan under the same
+    // no-credit rule as `full_q` itself (header): `full_q` is
+    // `occ_q[w][DEPTH-1]`.
     //
-    // The scan needs the array because it is asking a question `full_q`
-    // cannot answer. A warp can already be owed instructions that have left
-    // the stream and not yet reached a slot — one in decode's rank, one in
-    // its pending slot, one standing in the fetch register — and each of those
-    // will take a slot ahead of anything fetched now. The room test is
-    // therefore "at least DEPTH - n free", n being what is in flight to that
-    // warp, and the packed invariant turns it into the single bit
-    // `occ_d[w][DEPTH-1-n]`.
-    //
-    // It is the NEXT state rather than the committed one because the consumer
-    // computes its eligibility one cycle ahead: a scan deciding at cycle N
-    // what may be fetched at N+1 must read the occupancy N+1 will present,
-    // and every push and pop of cycle N is already in this net. `full_q`
-    // above stays COMMITTED — it is decode's backpressure test, which reads
-    // start-of-cycle state by §4.2 — so the two exports deliberately describe
-    // different cycles.
-    output logic [NUM_WARPS-1:0][DEPTH-1:0]            occ_d,
+    // The scan needs the rest of the array because it is asking a question
+    // `full_q` cannot answer. A warp can already be owed instructions that
+    // have left the stream and not yet reached a slot — one in decode's rank,
+    // one in its pending slot, one standing in the fetch register — and each
+    // of those will take a slot ahead of anything fetched now. The room test
+    // is therefore "at least DEPTH - n free", n being what is in flight to
+    // that warp, and the packed invariant turns it into the single bit
+    // `occ_q[w][DEPTH-1-n]`. `full_q` alone is the n = 0 case.
+    output logic [NUM_WARPS-1:0][DEPTH-1:0]            occ_q,
 
     // ---- backward control in (COMBINATIONAL backward) ---------------------
     // `hd_pop` is `issue_cluster`'s pop pulse — the warp the §4.3 scan
@@ -596,12 +589,10 @@ module instr_buffer #(
     end
     endgenerate
 
-    // The occupancy face is the next-state valid array itself: one net, no
-    // logic and no storage of its own, taken from the same expression that
-    // feeds every valid flop, so it cannot drift from what those flops take.
-    // `full_q` above reads the COMMITTED flops instead — a different cycle,
-    // deliberately, because decode's backpressure and the fetch scan ask
-    // different questions (port comments).
-    assign occ_d = valid_d;
+    // The occupancy face is the valid array itself: one net, no logic, no
+    // storage of its own. `full_q` above selects the top bit of the same
+    // flops rather than reading this port, so the two exports are the same
+    // state by construction and cannot drift apart.
+    assign occ_q = valid_q;
 
 endmodule

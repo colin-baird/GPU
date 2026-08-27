@@ -54,6 +54,14 @@
 //
 //   6. ORDERING. A push and a pop of one warp compose in a single edge, and a
 //      flush of that warp beats both.
+//
+//   7. THE IN-FLIGHT EXPORTS. `dq_oh_q` and `pend_oh_q` name the warps the
+//      two staging slots hold and are ALL-ZERO when a slot is empty -- the
+//      fetch scan counts them against a warp's remaining room and reads them
+//      with no valid companion, so a stale bit is a warp that never becomes
+//      eligible again and a missing one is an instruction the scan does not
+//      know is coming. The driver mirrors both slots from the INPUTS alone
+//      and checks the pair on every cycle of every arm.
 #include "catch.hpp"
 
 #include "Vdecode_cluster.h"
@@ -279,6 +287,10 @@ public:
         tick();
         dut.rst_n = 1;
         dut.eval();
+        rank_valid_ = false;
+        rank_warp_ = 0;
+        pend_valid_ = false;
+        pend_warp_ = 0;
     }
 
     void idle_inputs() {
@@ -339,6 +351,12 @@ public:
         return (dut.hd1_pend_q >> (warp * 3)) & 7u;
     }
 
+    // The in-flight mirror's own state (contract point 7).
+    bool rank_valid_ = false;
+    uint32_t rank_warp_ = 0;
+    bool pend_valid_ = false;
+    uint32_t pend_warp_ = 0;
+
     // `live` is the producer's own doom mask: a fetch stage clears it for a
     // word the redirect has invalidated, which is what keeps such a word out
     // of the rank (contract point 5).
@@ -362,13 +380,56 @@ public:
         dut.eval();
     }
 
-    // Closes the cycle whose inputs are already standing: takes the edge, then
-    // idles the inputs and settles so the next cycle starts clean.
+    // Closes the cycle whose inputs are already standing: checks the in-flight
+    // exports against the mirror, takes the edge, then idles the inputs and
+    // settles so the next cycle starts clean.
     void step() {
         dut.eval();
+        check_inflight();
+        advance_inflight();
         tick();
         idle_inputs();
         dut.eval();
+    }
+
+    // ---- the in-flight mirror (contract point 7) --------------------------
+    // §4.2's flow, restated from the inputs this face already carries: the
+    // rank takes a live word on any cycle `busy_q` is clear and freezes on
+    // any cycle it stands; a rank entry whose warp the redirect names is
+    // dropped; a rank entry the buffer refuses moves to the pending slot,
+    // which holds it while the refusal persists. Nothing here reads the DUT's
+    // state -- only its inputs and its own `busy_q` / `ib_full_q` faces.
+    void check_inflight() const {
+        const uint32_t want_dq = rank_valid_ ? (1u << rank_warp_) : 0u;
+        const uint32_t want_pd = pend_valid_ ? (1u << pend_warp_) : 0u;
+        INFO("dq_oh_q / pend_oh_q");
+        CHECK(uint32_t(dut.dq_oh_q) == want_dq);
+        CHECK(uint32_t(dut.pend_oh_q) == want_pd);
+        // `busy_q` IS the pending slot's valid bit, so the export and the
+        // stall bit cannot disagree about whether the slot is occupied.
+        CHECK((dut.pend_oh_q != 0) == (dut.busy_q != 0));
+    }
+
+    void advance_inflight() {
+        const bool busy = dut.busy_q != 0;
+        const bool take = dut.fd_valid_q != 0 && dut.fd_live != 0 && !busy;
+        const bool rank_live =
+            rank_valid_ && ((dut.rdr_oh_q >> rank_warp_) & 1u) == 0u;
+        const bool pend_live =
+            pend_valid_ && ((dut.rdr_oh_q >> pend_warp_) & 1u) == 0u;
+        const bool rank_full =
+            rank_live && ((dut.ib_full_q >> rank_warp_) & 1u) != 0u;
+        const bool pend_full =
+            pend_live && ((dut.ib_full_q >> pend_warp_) & 1u) != 0u;
+        const bool pend_load = rank_live && !busy && rank_full;
+
+        const bool next_pend = (pend_live && pend_full) || pend_load;
+        const uint32_t next_pend_warp = pend_load ? rank_warp_ : pend_warp_;
+        pend_valid_ = next_pend;
+        pend_warp_ = next_pend_warp;
+
+        rank_warp_ = take ? uint32_t(dut.fd_warp_q) : rank_warp_;
+        rank_valid_ = busy ? rank_live : take;
     }
 
     // One idle cycle with nothing on the fetch register.

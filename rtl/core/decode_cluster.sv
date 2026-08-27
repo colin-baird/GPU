@@ -18,15 +18,15 @@
 //   the word on `fd_instr_q` must be HELD, since decode does not consume one
 //   that cycle.
 //
-//   Facing that producer the other way are the three NEXT-STATE exports its
-//   own eligibility scan reads — `dq_oh_d` and `pend_oh_d`, the warps
-//   decode's two staging slots will hold on the following cycle, and
-//   `ib_occ_d`, the per-warp buffer valids the following cycle will present.
-//   All three describe cycle N+1 because a scan that computes eligibility at
-//   N for N+1 has to count the words already on their way to a warp against
-//   the room that warp's buffer will have left. `ib_full_q` beside them is
-//   COMMITTED state, because it answers a different question: decode's own
-//   §4.2 backpressure test, which reads start-of-cycle fullness.
+//   Facing that producer the other way are the three COMMITTED exports its
+//   own eligibility scan reads — `dq_oh_q` and `pend_oh_q`, the warps
+//   decode's two staging slots hold, all-zero when a slot is empty, and
+//   `ib_occ_q`, the per-warp buffer valids. A producer choosing which warp to
+//   fetch next has to count the words already on their way to a warp against
+//   the room that warp's buffer has left, and all three are bare flop
+//   outputs, so it reads a bit per warp with no logic between the register
+//   and the pin. `ib_full_q` beside them is the same state read for a
+//   different question: decode's own §4.2 backpressure test.
 //
 //   HEAD FACE OUT (REGISTERED forward, §4.2/§4.3). `hd0_*` / `hd1_*` are
 //   `instr_buffer`'s outputs unchanged, pin-for-pin `issue_cluster`'s head
@@ -122,18 +122,18 @@ module decode_cluster #(
     // start-of-cycle.
     output logic [NUM_WARPS-1:0]                       ib_full_q,
 
-    // ---- fetch-scan state out (COMBINATIONAL next-state, §4.2) ------------
-    // What the §4.2 eligibility scan reads, all of it describing the NEXT
-    // cycle (header). `ib_occ_d` is the buffer's next-state per-warp valid
-    // array, slot 0 = head — the scan indexes a lower slot for each
+    // ---- fetch-scan state out (REGISTERED forward, §4.2) ------------------
+    // What the §4.2 eligibility scan reads (header). `ib_occ_q` is the
+    // buffer's committed per-warp valid array, slot 0 = head, of which
+    // `ib_full_q` is bit IB_DEPTH-1 — the scan indexes a lower slot for each
     // instruction already in flight toward that warp (`instr_buffer`'s
-    // header). `dq_oh_d` and `pend_oh_d` name those in-flight instructions:
-    // the warps decode's rank and pending slot will hold next cycle, as
-    // one-hots so the scan reads a bit per warp, all-zero when the slot will
-    // be empty and therefore needing no valid companion.
-    output logic [NUM_WARPS-1:0][IB_DEPTH-1:0]         ib_occ_d,
-    output logic [NUM_WARPS-1:0]                       dq_oh_d,
-    output logic [NUM_WARPS-1:0]                       pend_oh_d,
+    // header). `dq_oh_q` and `pend_oh_q` name those in-flight instructions:
+    // the warps decode's rank and pending slot hold, as one-hots so the scan
+    // reads a bit per warp, all-zero when the slot is empty and therefore
+    // needing no valid companion.
+    output logic [NUM_WARPS-1:0][IB_DEPTH-1:0]         ib_occ_q,
+    output logic [NUM_WARPS-1:0]                       dq_oh_q,
+    output logic [NUM_WARPS-1:0]                       pend_oh_q,
 
     // ---- backward control in ----------------------------------------------
     input  logic [NUM_WARPS-1:0]                       hd_pop,
@@ -178,8 +178,8 @@ module decode_cluster #(
         .push_entry       (push_entry),
         .push_pend_bits   (push_pend_bits),
         .busy_q           (busy_q),
-        .dq_oh_d          (dq_oh_d),
-        .pend_oh_d        (pend_oh_d),
+        .dq_oh_q          (dq_oh_q),
+        .pend_oh_q        (pend_oh_q),
         .full_q           (ib_full_q),
         .rdr_oh_q         (rdr_oh_q)
     );
@@ -222,7 +222,7 @@ module decode_cluster #(
         .hd0_pend_q       (hd0_pend_q),
         .hd1_pend_q       (hd1_pend_q),
         .full_q           (ib_full_q),
-        .occ_d            (ib_occ_d),
+        .occ_q            (ib_occ_q),
         .hd_pop           (hd_pop),
         .flush_oh         (rdr_oh_q)
     );

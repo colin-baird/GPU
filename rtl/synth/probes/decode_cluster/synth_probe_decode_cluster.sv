@@ -52,19 +52,12 @@
 // placeable, a direct output capture rank with zero logic levels off the DUT
 // pins, and a two-level XOR fold a cycle later. EVERY output of the cluster
 // enters the capture rank — both head faces in full, both valid vectors,
-// `ib_full_q`, `busy_q` and the three NEXT-STATE fetch-scan exports
-// (`ib_occ_d`, `dq_oh_d`, `pend_oh_d`) — so no pin is trimmable and no gate
-// can read zero for the wrong reason.
-//
-// THE FETCH-SCAN EXPORTS ARE NOW LOGIC, NOT FAN-OUT, and capturing them is
-// therefore load-bearing rather than tidy. `ib_occ_d` is the buffer's
-// next-state valid array, so it carries the whole push/pop/flush select
-// network; `dq_oh_d` and `pend_oh_d` are decode's next-state staging
-// one-hots. Their real consumer is the fetch stage's registered eligibility
-// precompute, one adaptive-LUT level past this pin, so a capture rank
-// standing directly on them is the closest honest stand-in this node can
-// offer — and leaving them dangling would let the fitter trim the network the
-// machine really pays for.
+// `ib_full_q`, `busy_q` and the three fetch-scan exports (`ib_occ_q`,
+// `dq_oh_q`, `pend_oh_q`) — so no pin is trimmable and no gate can read zero
+// for the wrong reason. The three fetch-scan exports are pure fan-out of
+// flops the DUT already holds, so capturing them costs the harness 40 flops
+// and the DUT nothing; leaving them dangling would let the fitter trim them
+// and would price a face the machine really reads.
 //
 // The backward inputs (`hd_pop`, `rdr_oh_q`) are driven from harness
 // registers. That is the honest stand-in: their real producers present them
@@ -198,9 +191,9 @@ module synth_probe_decode_cluster (
     logic [NW-1:0]         hd1_valid_q;
     logic [NW*IB_W-1:0]    hd1_entry_q;
     logic [NW-1:0]         ib_full_q;
-    logic [NW-1:0][IB_DEPTH-1:0] ib_occ_d;
-    logic [NW-1:0]         dq_oh_d;
-    logic [NW-1:0]         pend_oh_d;
+    logic [NW-1:0][IB_DEPTH-1:0] ib_occ_q;
+    logic [NW-1:0]         dq_oh_q;
+    logic [NW-1:0]         pend_oh_q;
     logic [NW*PD_W-1:0]    hd0_pend_q;
     logic [NW*PD_W-1:0]    hd1_pend_q;
 
@@ -235,9 +228,9 @@ module synth_probe_decode_cluster (
         .hd0_pend_q  (hd0_pend_q),
         .hd1_pend_q  (hd1_pend_q),
         .ib_full_q   (ib_full_q),
-        .ib_occ_d    (ib_occ_d),
-        .dq_oh_d     (dq_oh_d),
-        .pend_oh_d   (pend_oh_d),
+        .ib_occ_q    (ib_occ_q),
+        .dq_oh_q     (dq_oh_q),
+        .pend_oh_q   (pend_oh_q),
         .hd_pop      (ctrl_r_q[F_POP +: NW]),
         .rdr_oh_q    (ctrl_r_q[F_RDROH +: NW])
     );
@@ -255,9 +248,9 @@ module synth_probe_decode_cluster (
                                   + NW               // hd1_valid_q
                                   + NW * IB_W        // hd1_entry_q
                                   + NW               // ib_full_q
-                                  + NW * IB_DEPTH    // ib_occ_d
-                                  + NW               // dq_oh_d
-                                  + NW               // pend_oh_d
+                                  + NW * IB_DEPTH    // ib_occ_q
+                                  + NW               // dq_oh_q
+                                  + NW               // pend_oh_q
                                   + 2 * NW * PD_W;   // the two pend faces
     logic [CAP_W-1:0] out_cap_q;
     always_ff @(posedge clk) begin
@@ -267,7 +260,7 @@ module synth_probe_decode_cluster (
             out_cap_q <= {busy_q,
                           hd0_valid_q, hd0_entry_q,
                           hd1_valid_q, hd1_entry_q,
-                          ib_full_q, ib_occ_d, dq_oh_d, pend_oh_d,
+                          ib_full_q, ib_occ_q, dq_oh_q, pend_oh_q,
                           hd0_pend_q, hd1_pend_q};
         end
     end

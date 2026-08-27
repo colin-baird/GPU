@@ -24,12 +24,11 @@
 //   edges — the rank and the buffer.
 //
 //   FETCH-SCAN EXPORTS OUT. `busy_q` is the pending slot's valid bit read
-//   straight off the flop (REGISTERED backward). `dq_oh_d` / `pend_oh_d` are
-//   COMBINATIONAL NEXT-STATE one-hots: the warp each staging slot will hold
-//   on the FOLLOWING cycle, which is what a fetch stage computing its
-//   eligibility one cycle ahead has to count. `fd_take` says this cycle's
-//   fetch word enters the rank, and is the enable of `instr_buffer`'s §8
-//   pre-read rank.
+//   straight off the flop (REGISTERED backward). `dq_oh_q` / `pend_oh_q` are
+//   REGISTERED one-hots-or-zero: the warp each staging slot holds THIS cycle,
+//   all-zero when the slot is empty, which is what the §4.2 fetch scan counts
+//   against a warp's remaining room. `fd_take` says this cycle's fetch word
+//   enters the rank, and is the enable of `instr_buffer`'s §8 pre-read rank.
 //
 //   §8 PRE-READ IN (REGISTERED forward, from `instr_buffer`). The pending
 //   bits of the word's three register fields, read out of the plane a cycle
@@ -128,30 +127,50 @@
 // rather than letting it push after the one-hot has fallen.
 //
 // ---------------------------------------------------------------------
-// NEXT-STATE IN-FLIGHT EXPORTS (§4.2 fetch eligibility)
+// THE IN-FLIGHT EXPORTS (§4.2 fetch eligibility)
 //
-// A fetch stage that computes eligibility at cycle N for cycle N+1 has to know
-// how many instructions will be in flight toward each warp at N+1, so the two
-// staging slots export the warp they will hold NEXT cycle, as one-hots, all
-// zero when the slot will be empty. Both are written per bit against the
-// slots' own one-hots, which turns each into ONE adaptive LUT:
+// A held entry is one instruction already taken out of the stream and owed a
+// buffer slot in its warp, so the fetch scan has to count it against that
+// warp's remaining room — and to count it, it has to know which warp. Both
+// staging slots therefore export their warp as a ONE-HOT, read per warp at
+// the head of the path that ends at the instruction image's address, where a
+// bit read is one lookup level cheaper than a decode.
 //
-//   dq_oh_d[w]   = busy_q ? (dq_oh_q[w] & dq_valid_q & ~rdr_oh_q[w])
-//                         : (fd_oh_q[w] & fd_new)
-//   pend_oh_d[w] = ~rdr_oh_q[w] & full_q[w]
-//                  & ((pend_oh_q[w] & pend_valid_q)
-//                     | (dq_oh_q[w] & dq_valid_q & ~pend_valid_q))
+// THE EXPORTS ARE THE REGISTERS THEMSELVES, with ZERO logic between flop and
+// pin, and that is the whole point of the encoding. An empty slot exports
+// all-zero rather than a stale one-hot qualified at the port, so the consumer
+// needs no valid companion and no AND of its own: emptiness is IN the vector.
+// The zero is maintained at the flop's D input, where it is free — the same
+// adaptive LUT that chooses between loading and holding writes the zero — so
+// the alternative, `dq_oh_reg_q & {NW{dq_valid_q}}`, would buy nothing and
+// cost the consumer a level it cannot afford. Per bit:
 //
-// The substitution that makes this exact is that `dq_oh_q` and `pend_oh_q`
-// are ONE-HOT while their valid bits stand: bit w of the one-hot is set only
-// for the slot's own warp, so `full_q[w]` under it IS that slot's fullness
-// answer and `rdr_oh_q[w]` IS its doom bit. `pend_oh_d` reads exactly
-// `pend_valid_d ? (pend_load ? dq_oh_q : pend_oh_q) : 0` term for term, with
-// the stale payload of an empty slot killed by its own valid bit. The
-// producer's contract that `fd_oh_q` is the one-hot of `fd_warp_q` is what
-// makes the fresh arm exact in the same way; the unit uses the one-hot for
-// every per-warp answer and the binary index only for `push_warp`, so the two
-// cannot drift inside this unit.
+//   dq_oh_q[w]   <= fd_take ? fd_oh_q[w]
+//                           : (busy_q & dq_oh_q[w] & ~rdr_oh_q[w])
+//   pend_oh_q[w] <= pend_load ? dq_oh_q[w]
+//                             : (pend_oh_q[w] & ~rdr_oh_q[w] & full_q[w])
+//
+// Five inputs each: one adaptive LUT per bit.
+//
+// THE INVARIANT `|dq_oh_q == dq_valid_q` (and `|pend_oh_q == busy_q`) is what
+// makes the zero encoding sound, and it holds term for term against the flow
+// above. The rank drains in every cycle `busy_q` is clear, so the hold arm is
+// gated on `busy_q`; while frozen it keeps its bit unless the redirect names
+// that warp, which is `dq_live`. The pending slot's hold arm is
+// `pend_live & pend_full`, which is `pend_oh_q[w] & ~rdr_oh_q[w] & full_q[w]`
+// exactly, and its load arm is `pend_load`, on which `pend_oh_q` is already
+// zero so the two arms cannot both contribute.
+//
+// The substitution that collapses each of these to one LUT is that both
+// vectors are ONE-HOT while non-zero: bit w is set only for the slot's own
+// warp, so `full_q[w]` under it IS that slot's fullness answer and
+// `rdr_oh_q[w]` IS its doom bit. The same substitution serves the fullness
+// and doom reads in the body. The producer's contract that `fd_oh_q` is the
+// one-hot of `fd_warp_q` is what makes the rank's load arm exact in the same
+// way — the unit uses the one-hot for every per-warp answer and the binary
+// index only for `push_warp` and the §8 warp compares, so the two cannot
+// drift inside this unit, and a producer that broke the pairing would
+// under-count this rank in its own scan.
 //
 // ---------------------------------------------------------------------
 // THE §8 PENDING BITS THAT RIDE WITH THE PUSHED ENTRY
@@ -345,11 +364,13 @@ module decode_unit #(
     // The pending slot's valid bit, read by fetch as a full stall.
     output logic                 busy_q,
 
-    // ---- next-state in-flight one-hots out (COMBINATIONAL, §4.2) ----------
-    // The warp each staging slot will hold NEXT cycle, all-zero if it will be
-    // empty, for a fetch scan whose eligibility is computed a cycle ahead.
-    output logic [NUM_WARPS-1:0] dq_oh_d,
-    output logic [NUM_WARPS-1:0] pend_oh_d,
+    // ---- in-flight one-hots out (REGISTERED forward, §4.2) ----------------
+    // The warp each staging slot holds THIS cycle, all-zero when the slot is
+    // empty, for the §4.2 fetch scan. Bare flop outputs: the zero is
+    // maintained at the D input, so no valid companion and no port-side AND
+    // stands between the register and the consumer (header).
+    output logic [NUM_WARPS-1:0] dq_oh_q,
+    output logic [NUM_WARPS-1:0] pend_oh_q,
 
     // ---- backward control in ----------------------------------------------
     // `full_q` is `instr_buffer`'s committed per-warp fullness (COMBINATIONAL
@@ -580,7 +601,6 @@ module decode_unit #(
     logic [31:7]          dq_word_q;
     logic [31:0]          dq_pc_q;
     logic [WARP_W-1:0]    dq_warp_q;
-    logic [NUM_WARPS-1:0] dq_oh_q;
 
     logic t_op_alu_q, t_op_md_q, t_opimm_i_q, t_opimm_sh_q, t_lui_q;
     logic t_auipc_q, t_jal_q, t_jalr_q, t_branch_q, t_load_q, t_store_q;
@@ -594,7 +614,6 @@ module decode_unit #(
     issue_pkg::ib_entry_t pend_entry_q;
     logic                 pend_valid_q;
     logic [WARP_W-1:0]    pend_warp_q;
-    logic [NUM_WARPS-1:0] pend_oh_q;
     logic [PEND_W-1:0]    pend_pb_q;      // §8 bits, DECODED fields
     logic [DEST_W-1:0]    pend_rs1_q;
     logic [DEST_W-1:0]    pend_rs2_q;
@@ -623,8 +642,8 @@ module decode_unit #(
     // slots' own one-hots, so each is a function of registered state alone and
     // the redirect selects BETWEEN two ready answers rather than standing
     // ahead of them. Reading `full_q` and `rdr_oh_q` through the same one-hot
-    // the exports use is also what keeps `dq_oh_d` / `pend_oh_d` exact term
-    // for term (header).
+    // the exports carry is also what lets each export be one adaptive LUT
+    // (header).
     assign dq_doom   = |(dq_oh_q   & rdr_oh_q);
     assign pend_doom = |(pend_oh_q & rdr_oh_q);
     assign dq_full   = |(dq_oh_q   & full_q);
@@ -647,17 +666,6 @@ module decode_unit #(
     assign dq_valid_d   = busy_q ? dq_live : fd_take;
 
     assign busy_q = pend_valid_q;
-
-    // ---- the next-state in-flight one-hots (header) ------------------------
-    always_comb begin
-        for (int unsigned w = 0; w < NUM_WARPS; w++) begin
-            dq_oh_d[w]   = busy_q ? (dq_oh_q[w] & dq_valid_q & ~rdr_oh_q[w])
-                                  : (fd_oh_q[w] & fd_new);
-            pend_oh_d[w] = ~rdr_oh_q[w] & full_q[w]
-                           & ((pend_oh_q[w] & pend_valid_q)
-                              | (dq_oh_q[w] & dq_valid_q & ~pend_valid_q));
-        end
-    end
 
     // =====================================================================
     // CYCLE 2 — the fields, each a masked OR over the registered form terms
@@ -1113,6 +1121,27 @@ module decode_unit #(
         end
     end
 
+    // The two exported one-hots. RESET rather than no-reset, because their
+    // ZERO is the encoding of an empty slot and a consumer reads it with no
+    // valid companion (header). Each bit is one adaptive LUT of five inputs,
+    // and the pair tracks `dq_valid_q` / `pend_valid_q` term for term — the
+    // header states that invariant and its proof.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            dq_oh_q   <= {NUM_WARPS{1'b0}};
+            pend_oh_q <= {NUM_WARPS{1'b0}};
+        end else begin
+            for (int unsigned w = 0; w < NUM_WARPS; w++) begin
+                dq_oh_q[w]   <= fd_take
+                              ? fd_oh_q[w]
+                              : (busy_q & dq_oh_q[w] & ~rdr_oh_q[w]);
+                pend_oh_q[w] <= pend_load
+                              ? dq_oh_q[w]
+                              : (pend_oh_q[w] & ~rdr_oh_q[w] & full_q[w]);
+            end
+        end
+    end
+
     // no-reset: the rank's payload is consumed only while dq_valid_q (reset)
     // is set, and its §8 pre-read only while dq_fresh_q (reset) is set too.
     always_ff @(posedge clk) begin
@@ -1120,7 +1149,6 @@ module decode_unit #(
             dq_word_q    <= fd_instr_q[31:7];
             dq_pc_q      <= fd_pc_q;
             dq_warp_q    <= fd_warp_q;
-            dq_oh_q      <= fd_oh_q;
             t_op_alu_q   <= t_op_alu;
             t_op_md_q    <= t_op_md;
             t_opimm_i_q  <= t_opimm_i;
@@ -1164,9 +1192,10 @@ module decode_unit #(
         end
     end
 
-    // no-reset: pend_entry_q / pend_warp_q / pend_oh_q / the §8 group are
-    // consumed only while pend_valid_q (reset) is set — the push mux, the doom
-    // and fullness reads and the fetch-scan export are all qualified by it.
+    // no-reset: pend_entry_q / pend_warp_q / the §8 group are consumed only
+    // while pend_valid_q (reset) is set — the push mux and the §8 warp
+    // compares are both qualified by it. (`pend_oh_q` is NOT in this group:
+    // it carries its own emptiness as a zero and is reset above.)
     // The slot takes a FRESH entry the buffer refused and holds what it has
     // whenever the buffer refuses that; a held entry is never rewritten with
     // itself, so the decoded entry reaches the slot directly rather than
@@ -1177,7 +1206,6 @@ module decode_unit #(
         if (pend_load) begin
             pend_entry_q <= dec_entry;
             pend_warp_q  <= dq_warp_q;
-            pend_oh_q    <= dq_oh_q;
             pend_pb_q    <= dq_push_pend;
             pend_rs1_q   <= dec_rs1;
             pend_rs2_q   <= dec_rs2;
