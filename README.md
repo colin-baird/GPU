@@ -98,6 +98,7 @@ tools/                      Developer tooling (Python)
   bench_compare.py            A/B benchmark comparison and history tracking
   lint_timing_naming.py       Cross-stage accessor-naming lint
   lint_no_plan_refs.py        No plan-doc references in source comments
+  quartus_compare.py          RTL fit-report census/diff: per-entity ALM/register/DSP tree and entity-by-entity delta between two harvested Quartus fits, with the DE-10 Nano gap line
   gpt2_model.py               GPT-2 124M fixed-point reference tool (numpy-only): float reference + fixed-point quant study + artifact/golden emitter
 
 resources/                  Design and simulator documentation

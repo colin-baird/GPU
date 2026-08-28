@@ -134,7 +134,11 @@ runs is a bug.
 Cycle counts are *defined* to match the timing model — do not use
 `tools/bench_compare.py` to evaluate an RTL change. The RTL evaluation axes are
 gate pass/fail, resource cost, and Fmax, via the fit-report comparator
-`tools/quartus_compare.py` **(planned)**.
+`tools/quartus_compare.py`: `summary` (headline totals, worst setup slack from
+the sibling STA summary, the DE-10 Nano gap line), `entity` (the fit report's
+per-entity table as a tree) and `diff` (entity-by-entity delta between two
+harvested fits, keyed on instance path so a re-pointed module is one row).
+It reads the reports `harvest.sh` pulls into `rtl/synth/probes/results/<job>/`.
 
 A timing-closure campaign on a unit follows
 [/resources/rtl_timing_closure_playbook.md](/resources/rtl_timing_closure_playbook.md):

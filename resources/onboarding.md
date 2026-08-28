@@ -91,6 +91,8 @@ tools/                     Developer tooling (Python)
                               --verify-logits also every step's int32 logits row)
   lint_timing_naming.py      Cross-stage accessor-naming lint (CTest: timing_naming_lint)
   lint_no_plan_refs.py       No plan-doc references in source comments (CTest: no_plan_refs_lint)
+  quartus_compare.py         RTL fit-report census/diff (summary / entity / diff over the reports
+                              harvest.sh pulls into rtl/synth/probes/results/<job>/)
   render_signal_diagram.py   Architecture-poster renderer (DOT/Mermaid/draw.io/SVG/PNG)
   diagram_extract_ast.py     libclang signal-flow extractor (default --source=ast)
 

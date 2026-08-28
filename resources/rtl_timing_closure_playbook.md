@@ -18,6 +18,10 @@ Physical authority and tooling are as `rtl/CLAUDE.md` and
 `resources/quartus_synthesis_worker.md` define them. Nothing here relaxes the
 Tier-1 gates or the primitive-wrapper rule.
 
+§11 applies the same loop to the **area** axis — the DE-10 Nano fit — with
+the contract additions, lever tiers and census that differ when the metric
+is ALMs rather than nanoseconds.
+
 ---
 
 ## 1. The shape of a campaign
@@ -116,7 +120,8 @@ that has a script.
    harvest, refit the base before the variant. Never compare a round against
    an older harvest: four unrelated commits cost the scheduler ~0.5 ns
    between harvests, and an unharvested result set was sitting on disk.
-3. **Read the report** (§4) and pick **one** lever (§5). Write down, before
+3. **Read the report** (§4; for the resource axis, `tools/quartus_compare.py`
+   per §11.3) and pick **one** lever (§5). Write down, before
    the fit, what the lever targets, the expected delta (bottom-up
    arithmetic per segment, honestly: "~7–8 ns against an 11.7 ns deficit —
    they do NOT close it"), and *what a negative result would mean* — the
@@ -567,6 +572,127 @@ The handover record for any of the three is the same: the census at both
 corners standard and raised, the recurrence definition, the lever ledger
 (keepers / refuted-with-layout / unspent-named), the pre-authorized budget
 spent vs remaining, and the composed probe's informational number.
+
+---
+
+## 11. The area campaign — the same loop, the other metric
+
+The DE-10 Nano target (5CSEBA6: 41,910 ALM / 112 DSP / 553 M10K) is the
+project's physical contract, and the composed SM's first fits on the A9 sit
+at ~76K ALM and 270 DSP (126 at the pressure-forced packing). An area
+campaign runs the loop of §3 with the census of §4 read for resources
+first and timing second. Everything above still binds — one lever per fit,
+same-tree same-N baselines, the census-first verdict, the worktree idiom,
+the doc-churn rule — with the following differences.
+
+### 11.1 The contract additions
+
+Settle these per target beside §2's list:
+
+1. **Two baselines, not one.** The unit's *standalone* probe number and
+   its *in-context* number from the composed fit's entity table
+   (`tools/quartus_compare.py entity <sm_top results> --match <inst>`).
+   They differ — synthesis merges across boundaries and the fitter
+   duplicates under pressure — and the campaign is scored on the composed
+   number; the standalone probe is the per-round instrument.
+2. **An area goal for the unit**, as a number derived from its share of the
+   device gap, written into `expected.json` as `"alm": {"le": N}` once the
+   first harvest has calibrated the standalone/in-context ratio; before
+   that, `"alm": {"expect": ...}` with the bottom-up arithmetic.
+3. **A timing floor the unit may give back.** Closed units at +0.1 have no
+   margin; a unit parked at a signed floor (the scratchpad's −1.2) keeps
+   it. Write the floor into `worst_setup_slack_ns.ge`; an area lever that
+   breaks the floor is a user decision, not an adoption.
+4. **The cycle-identity posture per lever class** (§11.2): Tier A is
+   cycle-identical by construction; Tier B changes throughput and is
+   priced in the simulator *before* any RTL is written.
+5. **The DSP line is settled first.** 126 > 112 at the forced packing is a
+   spec-level question (multiply unit sharing the array's blocks, or a
+   different array population) that no unit round answers; an area
+   campaign that ignores it lands an SM that still does not fit.
+
+### 11.2 Lever taxonomy for area
+
+- **Tier A — schedule-free, cycle-identical.**
+  1. *Flop storage → LUTRAM / block RAM.* Any `fifo_reg` or register file
+     whose DEPTH × WIDTH is in the thousands of bits is an MLAB ring
+     (`common/fifo_mlab`, `prim/prim_ram_mlab`) or an M10K structure
+     (`common/fifo_ram`, `prim/prim_ram_sdp`); the three FIFOs are
+     port-compatible by contract so the re-point is one identifier. The
+     MSHR/WRITE_Q conversion paid −4,826 composed ALM. Price the target
+     form honestly: an MLAB ring at DEPTH ≤ 32 costs ⌈WIDTH/20⌉ memory
+     LABs (10 ALMs each) plus a WIDTH-bit head register and its bypass
+     mux; a `fifo_ram` keeps three flopped slots outside the RAM and
+     saves nothing at DEPTH ≤ 4.
+  2. *Replication deletion.* `dont_merge` banks, `STALL_REPL`, kept
+     per-consumer copies and keep'd selects were bought for nanoseconds
+     during closure; where the family they served is no longer in the
+     worst-100, delete them and read the timing half of the census.
+  3. *Width trimming and encoding.* Fields carried wider than their range,
+     one-hots on non-critical paths, verdict registers that duplicate a
+     rank, shared decode across lanes.
+  4. *Fitter-duplication audits.* The composed fit's `~DUPLICATE` and
+     "Routing optimization registers" counts name structures the fitter
+     copies under pressure; a source-side `keep` on the one node it
+     wanted usually costs less than its copies.
+- **Tier B — throughput-changing (ledger items).** Lane narrowing with
+  sequential groups (the divide unit's 4 × 8 shape paid −61 %; the SFU's
+  2 × 16), phase-count changes in the scratchpad, beat-width changes in the
+  L1, streamer-width changes in the tensor stage. **Sim price first**: the
+  simulator is parameterized; `bench_compare.py` on the narrowed shape
+  answers "what does −N K ALM cost in IPC" in minutes. No RTL round starts
+  on a Tier-B lever without that number in the plan doc.
+- **Tier C — architectural parameters (the user's).** Resident warps, MSHR
+  count, `IB_DEPTH`, SIMT FIFO depth, gather-file entries — every one a
+  config knob with an existing sim price. The campaign implements a
+  decision; it does not make one.
+
+### 11.3 The census for area
+
+`tools/quartus_compare.py` is the instrument (rtl/CLAUDE.md rule 6):
+
+```
+tools/quartus_compare.py summary <results-dir>                 # totals + the A6 gap line
+tools/quartus_compare.py entity  <results-dir> --depth 3 --sort alm
+tools/quartus_compare.py diff    <base-results-dir> <new-results-dir>
+```
+
+Read, in this order: the headline (ALM needed, memory ALMs, registers,
+MLAB/M10K/DSP, and the slack from the sibling STA summary); the entity
+tree sorted by ALM to name the structure the round targets; after a fit,
+the entity diff, which keys on instance path so a re-pointed module shows
+as one row. A round's verdict is made on the *targeted entity's* delta
+first and the headline second — the same rule as §4.1, because the fitter
+moves a few hundred ALMs between untouched entities from fit to fit
+(placement spread on the resource axis), and a headline that moved −300
+while the target moved 0 is noise, not a lever.
+
+### 11.4 Adoption and ordering
+
+- **Adopt** when the targeted entity's ALM fell by the pre-registered
+  amount (or its structure left the fabric as predicted — an MLAB count,
+  a register count), the timing floor held at N=1, and every Tier-1 gate
+  is green. Headline-only adoption is refused for the same reason as in
+  timing: the fitter's own spread is ±300 ALM on a 10K unit.
+- **Composed re-fit at milestones.** Every ~5K ALM saved, or whenever a
+  lever touches a cluster boundary, refit the enclosing cluster probe and
+  eventually `sm_top`. Standalone savings can vanish in composition (the
+  reconv stack's replicas were re-merged by synthesis in context) or grow
+  (a deleted structure no longer forces duplication elsewhere).
+- **Order targets by ALM × plausibility, not ALM alone**, and put the
+  just-closed units last — they have no timing margin to give back.
+- **Parallelism**: units with no shared boundary run as independent
+  campaigns in separate worktrees with distinct job dirs; the worker's
+  cores set the ceiling at about three concurrent fits before harvests
+  start queuing.
+
+### 11.5 The honest ceiling
+
+A Tier-A-only campaign on the current SM is worth on the order of −10 to
+−15K ALM. The gap is −34K. If Tier B is off the table, say so at the
+contract stage and hand the user the Tier-C menu (fewer resident warps
+with its measured workload cost) rather than running peel rounds toward a
+number they cannot reach.
 
 ---
 
