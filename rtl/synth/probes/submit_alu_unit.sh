@@ -14,7 +14,9 @@
 #   ./harvest.sh rtl-alu-unit alu_unit alu_unit/expected.json
 set -euo pipefail
 RTL_DIR=$(cd "$(dirname "$0")/../.." && pwd)
-JOB=rtl-alu-unit
+# ALU_JOB=<job> overrides the job dir (round variants fit beside the baseline
+# in distinct dirs; the rev name and expected.json are unchanged).
+JOB=${ALU_JOB:-rtl-alu-unit}
 REV=alu_unit
 TIMEOUT=${1:-2400}
 
