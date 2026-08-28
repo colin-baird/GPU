@@ -47,7 +47,7 @@
 #   ./harvest.sh rtl-sm-top-a9 sm_top sm_top/expected.json
 set -euo pipefail
 RTL_DIR=$(cd "$(dirname "$0")/../.." && pwd)
-# JOB and SETUP_TCL may be overridden from the environment so two shapes of
+# JOB, SETUP_TCL and EXTRA_FILES may be overridden from the environment so two shapes of
 # the same node can fit IN PARALLEL in distinct job directories (each job dir
 # has its own lock, db/ and results/<job>/ target -- neither run can squash
 # the other). The setup file is staged into the job dir under the flow's
@@ -70,6 +70,12 @@ rsync -a $(grep -v '^#' "${RTL_DIR}/sm_top.f" | grep . \
          "${RTL_DIR}/synth/probes/sm_top/report_paths_c7.tcl" \
          quartus-vm:builds/${JOB}/
 rsync -a "${RTL_DIR}/synth/probes/sm_top/${SETUP_TCL}" quartus-vm:builds/${JOB}/setup.tcl
+# EXTRA_FILES: probe-only sources a setup variant adds beyond sm_top.f (the
+# synthesis-top wrapper sm_top_synth.sv for setup_noobs.tcl), space-separated
+# paths relative to synth/probes/sm_top/.
+for f in ${EXTRA_FILES:-}; do
+    rsync -a "${RTL_DIR}/synth/probes/sm_top/${f}" quartus-vm:builds/${JOB}/
+done
 # The paths pass runs the C7-corner variant (this device has no 100 C / -40 C
 # models), so the flow body is spelled out rather than delegated to
 # probe_launch's report_paths.tcl default.

@@ -12,6 +12,9 @@ questions an area or timing round asks of them:
 
 Usage:
     quartus_compare.py summary <fit.rpt | results-dir>...
+        (headline totals, worst setup slack, the routing line -- peak
+         interconnect total/H/V, the router's quit region from a sibling
+         run.log, virtual-pin cells -- and the DE-10 Nano gap)
     quartus_compare.py entity  <fit.rpt | results-dir> [--depth N] [--min-alm X]
                                [--match SUBSTR] [--sort alm|own|regs|dsp]
     quartus_compare.py diff    <base.fit.rpt | dir> <new.fit.rpt | dir>
@@ -109,6 +112,26 @@ def parse_headline(text, fit_rpt_path):
     out["top"] = m.group(1) if m else "?"
     m = re.search(r"Revision Name\s*;\s*(\S+)", text)
     out["rev"] = m.group(1) if m else "?"
+    # Routing pressure: the fitter's peak interconnect usage (total / H / V) is
+    # the number that separates a routed fit from a router quit -- the vertical
+    # channels saturate first around an M10K column stack -- and the virtual
+    # pins of a probe top are placed as real cells, so they are counted too.
+    m = re.search(r"Peak interconnect usage \(total/H/V\)\s*;\s*([\d.]+)%\s*/\s*([\d.]+)%\s*/\s*([\d.]+)%", text)
+    if m:
+        out["peak_interconnect"] = tuple(float(v) for v in m.groups())
+    m = re.search(r"Total virtual pins\s*;\s*([\d,]+)", text)
+    if m:
+        out["virtual_pins"] = _int(m.group(1))
+    m = re.search(r"ALMs containing virtual pins\s*;\s*([\d,]+)\s*/", text)
+    if m:
+        out["virtual_pin_alms"] = _int(m.group(1))
+    # The router's quit region, from the sibling run.log when the flow kept one.
+    log = os.path.join(os.path.dirname(fit_rpt_path), "run.log")
+    if os.path.exists(log):
+        m = re.search(r"peak interconnect usage is (\d+)% .* from location (\S+) to location (\S+)",
+                      open(log, errors="replace").read())
+        if m:
+            out["router_peak"] = (int(m.group(1)), m.group(2), m.group(3))
     # Worst setup slack from the sibling STA summary, when the flow got there.
     sta = re.sub(r"\.fit\.rpt$", ".sta.summary", fit_rpt_path)
     if os.path.exists(sta):
@@ -254,6 +277,19 @@ def print_summary(rep):
           f"  block bits {h.get('block_bits', 0):,}"
           + (f"  worst setup {h['worst_setup_slack_ns']:+.3f} ns"
              if "worst_setup_slack_ns" in h else "  (no STA summary)"))
+    if "peak_interconnect" in h or "virtual_pins" in h:
+        parts = []
+        if "peak_interconnect" in h:
+            t, hh, v = h["peak_interconnect"]
+            parts.append(f"peak interconnect {t:.1f}% (H {hh:.1f}% / V {v:.1f}%)")
+        if "router_peak" in h:
+            pk, a, b = h["router_peak"]
+            verb = "router quit at" if h.get("fitter_status") != "Successful" else "router peak est."
+            parts.append(f"{verb} {pk}% in {a}..{b}")
+        if "virtual_pins" in h:
+            parts.append(f"virtual pins {h['virtual_pins']:,}"
+                         + (f" in {h['virtual_pin_alms']:,} ALMs" if "virtual_pin_alms" in h else ""))
+        print("  " + "  ".join(parts))
     print("  " + gap_line(h))
 
 
