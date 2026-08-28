@@ -121,6 +121,7 @@ ssh quartus-vm 'tail -2 builds/rtl-mult-pack-n3/run.log'   # poll
 python3 ../../../tools/quartus_compare.py summary results/rtl-smem-n16b
 python3 ../../../tools/quartus_compare.py entity  results/rtl-sm-top-a9 --depth 3 --sort alm
 python3 ../../../tools/quartus_compare.py diff    results/rtl-smem-n16b results/rtl-smem-n16b-area1
+python3 ../../../tools/quartus_compare.py census  results/rtl-alu-unit        # endpoint families per corner
 ./harvest.sh rtl-mem-cluster mem_cluster mem_cluster/expected.json
 ./harvest.sh rtl-ram-be ram_be ram_be/expected.json
 ./harvest.sh rtl-l1-data-array l1_data_array l1_data_array/expected.json

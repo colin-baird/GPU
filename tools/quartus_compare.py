@@ -16,7 +16,13 @@ Usage:
                                [--match SUBSTR] [--sort alm|own|regs|dsp]
     quartus_compare.py diff    <base.fit.rpt | dir> <new.fit.rpt | dir>
                                [--depth N] [--min-delta X] [--match SUBSTR]
+    quartus_compare.py census  <results-dir | paths_pairs.rpt>... [--top N]
     ... [--json]
+
+`census` is the timing half of a round's verdict (rtl_timing_closure_playbook.md
+§4.1): for each `<rev>.paths_pairs_<corner>.rpt` it groups the worst pairs by
+ENDPOINT register with `[index]` and `~DUPLICATE` suffixes stripped, reporting
+each family's pair count and worst slack, plus the launch-register census.
 
 A results directory is accepted anywhere a report path is: the tool picks the
 single <rev>.fit.rpt inside it and, when present, the sibling <rev>.sta.summary
@@ -185,6 +191,43 @@ def load(path):
             "entities": parse_entities(text)}
 
 
+def parse_pairs(path):
+    """Family census of one paths_pairs report: (n, families, launches)."""
+    fam, launch, n = {}, {}, 0
+    for l in open(path, errors="replace").read().split("\n"):
+        if not l.startswith(";"):
+            continue
+        c = [x.strip() for x in l.split(";")]
+        if len(c) < 4:
+            continue
+        try:
+            slack = float(c[1])
+        except ValueError:
+            continue
+        dst = re.sub(r"~DUPLICATE.*", "", re.sub(r"\[\d+\]", "", c[3]))
+        src = re.sub(r"~.*", "", re.sub(r"\[\d+\]", "", c[2]))
+        cnt, worst = fam.get(dst, (0, slack))
+        fam[dst] = (cnt + 1, min(worst, slack))
+        launch[src] = launch.get(src, 0) + 1
+        n += 1
+    return n, fam, launch
+
+
+def census_paths(arg):
+    if os.path.isdir(arg):
+        return sorted(glob.glob(os.path.join(arg, "*.paths_pairs_*.rpt")))
+    return [arg]
+
+
+def print_census(path, top):
+    n, fam, launch = parse_pairs(path)
+    print(f"{path}: {n} pairs")
+    for d, (cnt, w) in sorted(fam.items(), key=lambda kv: kv[1][1])[:top]:
+        print(f"  {w:+8.3f}  x{cnt:<5} {d}")
+    heads = sorted(launch.items(), key=lambda kv: -kv[1])[:5]
+    print("  launches: " + ", ".join(f"{s.rsplit('|', 1)[-1]} x{c}" for s, c in heads))
+
+
 # --------------------------------------------------------------------------
 # Rendering
 # --------------------------------------------------------------------------
@@ -295,7 +338,10 @@ def main():
     d.add_argument("--depth", type=int, default=4)
     d.add_argument("--min-delta", type=float, default=25)
     d.add_argument("--match")
-    for p in (s, e, d):
+    c = sub.add_parser("census", help="endpoint-family census of paths_pairs reports")
+    c.add_argument("reports", nargs="+")
+    c.add_argument("--top", type=int, default=8)
+    for p in (s, e, d, c):
         p.add_argument("--json", action="store_true", help="machine-readable output")
     args = ap.parse_args()
 
@@ -314,6 +360,16 @@ def main():
             print_summary(rep)
             print()
             print_entities(rep, args.depth, args.min_alm, args.match, args.sort)
+    elif args.cmd == "census":
+        for arg in args.reports:
+            for path in census_paths(arg):
+                if args.json:
+                    n, fam, launch = parse_pairs(path)
+                    print(json.dumps({"path": path, "pairs": n,
+                                      "families": {k: {"pairs": v[0], "worst": v[1]} for k, v in fam.items()},
+                                      "launches": launch}, indent=2))
+                else:
+                    print_census(path, args.top)
     else:
         base, new = load(args.base), load(args.new)
         if args.json:

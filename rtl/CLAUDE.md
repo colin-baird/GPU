@@ -137,7 +137,8 @@ gate pass/fail, resource cost, and Fmax, via the fit-report comparator
 `tools/quartus_compare.py`: `summary` (headline totals, worst setup slack from
 the sibling STA summary, the DE-10 Nano gap line), `entity` (the fit report's
 per-entity table as a tree) and `diff` (entity-by-entity delta between two
-harvested fits, keyed on instance path so a re-pointed module is one row).
+harvested fits, keyed on instance path so a re-pointed module is one row) and
+`census` (the endpoint-family census of the `paths_pairs` reports, playbook §4.1).
 It reads the reports `harvest.sh` pulls into `rtl/synth/probes/results/<job>/`.
 
 A timing-closure campaign on a unit follows

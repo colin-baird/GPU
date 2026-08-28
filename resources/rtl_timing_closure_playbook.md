@@ -655,6 +655,7 @@ Settle these per target beside §2's list:
 tools/quartus_compare.py summary <results-dir>                 # totals + the A6 gap line
 tools/quartus_compare.py entity  <results-dir> --depth 3 --sort alm
 tools/quartus_compare.py diff    <base-results-dir> <new-results-dir>
+tools/quartus_compare.py census  <results-dir>                 # §4.1's family census, both corners
 ```
 
 Read, in this order: the headline (ALM needed, memory ALMs, registers,
