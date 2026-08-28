@@ -13,8 +13,11 @@
 # rtl/synth_probe_multiply_unit.f. Harvest with:
 #   ./harvest.sh rtl-multiply-unit multiply_unit multiply_unit/expected.json
 set -euo pipefail
-RTL_DIR=$(cd "$(dirname "$0")/../.." && pwd)
-JOB=rtl-multiply-unit
+# RTL_DIR and JOB may be overridden from the environment so a second tree
+# (a worktree at another commit — the same-tree A/B baseline the area
+# playbook requires) fits IN PARALLEL in its own job directory.
+RTL_DIR=${RTL_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}
+JOB=${JOB:-rtl-multiply-unit}
 REV=multiply_unit
 TIMEOUT=${1:-2400}
 

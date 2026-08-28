@@ -19,8 +19,11 @@
 # rtl/synth_probe_sfu_unit.f. Harvest with:
 #   ./harvest.sh rtl-sfu-unit sfu_unit sfu_unit/expected.json
 set -euo pipefail
-RTL_DIR=$(cd "$(dirname "$0")/../.." && pwd)
-JOB=rtl-sfu-unit
+# RTL_DIR and JOB may be overridden from the environment so a second tree
+# (a worktree at another commit — the same-tree A/B baseline the area
+# playbook requires) fits IN PARALLEL in its own job directory.
+RTL_DIR=${RTL_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}
+JOB=${JOB:-rtl-sfu-unit}
 REV=sfu_unit
 # 2400 (the leaf-unit default) is measured insufficient for this DUT: the
 # 8-M10K + 2-DSP + funnel-fabric netlist plus the P35-idiom harness spent
