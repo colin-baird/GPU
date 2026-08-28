@@ -3580,17 +3580,22 @@ exactly one op while the warp drains through in `GROUPS = 32/NUM_LANES` lane-gro
 scheduler's §4.3 iteration-latency countdown spaces MULTIPLY issues `GROUPS` apart; accept is
 unconditional, mirroring the sim — an unspaced accept clobbers the drain). **FEED**: the
 dispatch-face cycle sends lane-group 0 straight off the face into the lane multipliers' operand
-registers and captures lanes 4..31 plus the op sideband into the `cap_*` rank; a one-hot drain
-cursor (`dr_oh_q`, the tree's beat-counter idiom) then presents one captured group per cycle
-through a flat AND-OR (group 0's arm absent — its capture flops trim). Each lane operand extends
+registers and captures groups 1..7 GROUP-MAJOR into the `sh_a_q`/`sh_b_q` **shift ranks**
+(position k holds group k+1) plus the op sideband into the `cap_*` rank; every later unfrozen
+edge shifts the ranks one group toward position 0, so the drain reads position 0 straight into
+the lane operand registers — no group-select network, no cursor fan-out into the rank, each
+rank flop fed by its group-neighbour or the face. The one-hot drain cursor (`dr_oh_q`, the
+tree's beat-counter idiom) marks only the last group. Each lane operand extends
 into bit 32 per the §4.5 `op[1:0]` variant (`MUL`/`MULH` signed, `MULHSU` rs1-signed
 rs2-unsigned, `MULHU` unsigned), so one signed 33x33 `prim_mult33_s_p3` serves all four
 products. **MULT**: the wrapper's three register stages, shadowed by a three-deep
-valid/last/high/group pipe (`s1_*`/`s2_*`), with the completing op's warp/dest/mask/writes-back
-sideband delayed beside the last group (`cs1_*`..`cs3_*` — needed because the cap rank may be
-overwritten by the next accept one cycle after the last feed at the minimum spacing).
-**COLLECT**: the landing group's high-or-low product words write the group's slice of the fx
-rank; the last group's landing raises `fx_valid_q` for exactly one non-stalled cycle and
+valid/last/high pipe (`s1_*`/`s2_*`), with the completing op's warp/dest/mask/writes-back
+sideband delayed beside the last group (`cs1_*`..`cs3_*` — needed because the shift ranks may
+be overwritten by the next accept one cycle after the last feed at the minimum spacing).
+**COLLECT**: the fx rank is the mirror shift rank — the landing group's high-or-low product
+words enter at the top group position while the rank shifts one group down on every landing,
+so after the eight consecutive landings group g stands at lane-major position g (no per-group
+write enables, no landing-data fan-out); the last group's landing raises `fx_valid_q` for exactly one non-stalled cycle and
 latches the sideband. Schedule: the §4.7 offset form at the shipped shape is **13** =
 `STAGES(4) + 2 + (GROUPS-1)` — the four stages are the wrapper's three registers plus the fx
 rank. **Divergence-ledger entry D1 (USER-AUTHORIZED 2026-08-14) — ADOPTED at the same-day
@@ -3700,9 +3705,11 @@ shift base, fraction/index masks, the CLZ_NORM_EVEN half-index one-hot, the CLAM
 table base — so the file is 16 × 105 flops and the all-zero reset record is bit-for-bit the RAW
 decode of a zero word. **DSEL** (the face) is then a pure 16:1 mux over pre-decoded records by
 `op[4:1]` plus one variant-qualify AND per flag into the `op_*` rank, stable for the whole drain;
-group 0's operands go straight to `sel_q`, the rest of the warp into `cap_rs1_q`. **PRE-SELECT** steers groups 1..15 out
-of the capture rank under a one-hot drain cursor, borrowing the predecessor's S0 cycle (no
-schedule cost). **The unifying funnel** is what makes the rest pipelinable and is why the RTL
+group 0's operands go straight to `sel_q`, the rest of the warp GROUP-MAJOR into the `sh_q`
+**shift rank** (position k holds group k+1). **PRE-SELECT** is the rank shifting one group toward
+position 0 every unfrozen edge, so groups 1..15 stand at position 0 one per cycle, in order, and
+enter `sel_q` from there — no steer network, no cursor fan-out into the rank; the one-hot drain
+cursor marks only the last group — borrowing the predecessor's S0 cycle (no schedule cost). **The unifying funnel** is what makes the rest pipelinable and is why the RTL
 looks nothing like `sfu_eval.cpp`: every non-raw family reduces to ONE 32-bit bidirectional funnel
 shift of a prepared source, producing a word whose low half masks to the Q0.16-aligned fraction
 and whose high half masks to the segment index — per-op constant net for CLAMP/EXP_SPLIT/WRAP,
@@ -3721,10 +3728,13 @@ round bit (the `(v + 2^(R−1)) >> R == (v >> R) + v[R−1]` identity), pre-muxe
 registers the S7 arm one-hots; **S7 POST/COLLECT** is one flat AND-OR operand select into ONE
 shared 32-bit adder covering every fixup (deferred-round shift = `+roundbit`, ODD/half-wave negate
 = `~v+1`, GLU fold = `v + ~|x| + 1`, COMPL fold = `2^15 + ~v + 1`, LOG2 = `(e<<16) + interp`, pass
-= `+0`), with the RAW entry and the NORM_PACK exponent OR bypassing it, landing progressively in
-the group's slice of the result rank under per-(group, lane) `dont_merge` write-enable copies
-registered a stage ahead off the group-tag pipe (so each 32-bit slice's enable launches from a
-local flop; the shadow valid pipe is `v0..v6`, the collect enables standing in for the S7 rank). **No `cs*` completing-sideband chain** (unlike
+= `+0`), with the RAW entry and the NORM_PACK exponent OR bypassing it, landing at the TOP group
+position of the result **shift rank**, which shifts one group down on every landing (so after
+the sixteen consecutive landings group g stands at lane-major position g — no group identity,
+no per-group decode, no landing-data fan-out beyond the top slice) under per-(group, lane)
+`dont_merge` copies of the landing valid registered a stage ahead (so each 32-bit slice's shift
+enable launches from a local flop; the shadow valid pipe is `v0..v6`, the collect enables
+standing in for the S7 rank). **No `cs*` completing-sideband chain** (unlike
 `multiply_unit`): occupancy-spaced accept proves `cap_*_q` alive at the last landing edge with one
 cycle of margin, so S7 reads it directly. The `tl_*` load face is PROVISIONAL (TB-driven until the
 CSR/DMA loader lands; `alu_unit`'s `jn_*`/`tm_*` precedent) — words below the table depth write

@@ -21,11 +21,16 @@
 //     field split, no width subtract and no mask decode happens here — the
 //     face is a mux and an AND, plus the one term per shift-delta mask bit
 //     that THE SHIFT-AMOUNT SELECT moves off the lane cone. Group 0's
-//     operands go straight into sel_q; the rest of the warp and the op
-//     sideband go into the cap_* rank.
-//   PRE-SELECT — groups 1..GROUPS-1 are steered out of cap_rs1_q by the
-//     one-hot drain cursor into sel_q, one group per cycle. The steer
-//     borrows the predecessor group's S0 cycle, so it costs no schedule.
+//     operands go straight into sel_q; the rest of the warp goes
+//     GROUP-MAJOR into the sh_q SHIFT RANK (position k holds group k+1)
+//     and the op sideband into the cap_* rank.
+//   PRE-SELECT — the shift rank moves one group toward position 0 every
+//     cycle, so groups 1..GROUPS-1 stand at position 0 one per cycle, in
+//     order, and enter sel_q from there: no steer network between the
+//     captured operands and the lanes, no cursor fan-out into the rank,
+//     every rank flop fed by its group-neighbour or the face. The drain
+//     cursor marks only the last group. The move borrows the predecessor
+//     group's S0 cycle, so it costs no schedule.
 //   S0 PREP — per lane: the CLAMP conditional-complement magnitude with its
 //     domain compare running BESIDE the magnitude's increment rather than
 //     after it (see THE CLAMP MAGNITUDE), the u16 clip and the EXP_SPLIT
@@ -53,10 +58,12 @@
 //   S7 POST/COLLECT — ONE shared 32-bit adder over that registered operand
 //     triple covers every symmetry fixup, with the shift arm folded into the
 //     adder's input LUT; the raw and pack arms bypass it. The group's
-//     results land in the group's slice of the §4.7 result rank under
-//     REGISTERED per-slot write enables (see THE
-//     COLLECT ENABLES); the last group's landing marks the buffer valid and
-//     latches the warp/dest/mask sideband beside it.
+//     results enter the TOP group position of the §4.7 result SHIFT RANK
+//     while the rank shifts one group down, under REGISTERED per-slot
+//     enables (see THE COLLECT ENABLES), so after the GROUPS consecutive
+//     landings group g stands at lane-major position g; the last group's
+//     landing marks the buffer valid and latches the warp/dest/mask
+//     sideband beside it.
 //
 // THE UNIFYING FUNNEL (why the RTL looks nothing like the C model). Every
 // non-raw family reduces to one bidirectional funnel shift of a prepared
@@ -272,14 +279,19 @@
 // one-hot one: S7's select was a flat OR over arms, and moving a subset of
 // that OR across the register boundary leaves the same OR.
 //
-// THE COLLECT ENABLES. The result rank is OPERAND_W wide and every group's
-// landing writes one GRP_DATA_W slice of it, so the landing one-hot is a
-// few nets into a rank-wide set of loads. The group tag pipe therefore ends
-// one stage EARLY and the enables are registered from it, one dont_merge
-// copy per (group, lane) slot: each 32-bit slice takes its write enable from
-// a local flop at zero combinational depth, and the rank places freely. The
-// pipe is one stage shallower and the copies one stage deeper, so the
-// landing edge is unmoved.
+// THE COLLECT ENABLES. The result rank is OPERAND_W wide and shifts by one
+// GRP_DATA_W group on every landing (the landing group enters at the top,
+// every lower slice takes its neighbour one group up — no group identity,
+// no per-group decode, no landing-data fan-out beyond the top slice), so
+// the one landing valid is one net into a rank-wide set of loads. The
+// valid pipe therefore ends one stage EARLY and the enables are registered
+// from it, one dont_merge copy per (group, lane) slot: each 32-bit slice
+// takes its shift enable from a local flop at zero combinational depth, and
+// the rank places freely. The pipe is one stage shallower and the copies
+// one stage deeper, so the landing edge is unmoved. An op's GROUPS groups
+// land on GROUPS consecutive unfrozen edges (the feed is consecutive and
+// the lane pipe advances under the same enable), which is what puts group
+// g at position g when the last one lands.
 //
 // SCHEDULE (§4.7 offset form: GROUPS + STAGES + 4 = 28 at the 8-stage /
 // 2-lane shape this unit ships). Evaluate at N (the issue stage's ELIG
@@ -295,7 +307,7 @@
 //   D1 — the DSEL face cycle: the descriptor decode and the per-op constant
 //       derivation own a cycle of their own rather than sharing the first
 //       lane stage. §2.3.4's 5-stage pipe puts descriptor decode, the full
-//       PRE and the group steer in one cycle; the ALU and multiply
+//       PRE and the group select in one cycle; the ALU and multiply
 //       campaigns measured both halves of that cone red at 150 MHz.
 //   D2 — the PRE split S0/S1: the prep arithmetic (magnitude, clamp, phase
 //       fold, prefix leading-one) is separated from the normalize funnel.
@@ -335,8 +347,8 @@
 // once-per-op side effects, so it needs no previous-edge-frozen dedup.
 //
 // WRITEBACK FACE — one presented face over two ranks, no take pin (§4.7).
-// The result rank fx_*_q holds the completion: group slices land under
-// col_wen_x_q, fx_valid_q rises from col_last_q && cap_wb_q, and the rank is
+// The result rank fx_*_q holds the completion: group slices shift in under
+// col_en_x_q, fx_valid_q rises from col_last_q && cap_wb_q, and the rank is
 // overwritten on every unfrozen edge. The skid rank fxs_*_q copies the whole
 // result rank on every unfrozen edge, so it stands one cycle behind. Because
 // the stall is registered, a due result can be preempted by the LDST port on
@@ -493,9 +505,9 @@ module sfu_unit #(
     // The §2.3.2 fixed CLZ-family fraction width, in the field's own width.
     localparam logic [4:0]  CLZ_FW     = dispatch_pkg::SFU_CLZ_FW[4:0];
 
-    // Drain-cursor one-hot constants (GROUPS >= 2 by the header constraint).
-    localparam logic [GROUPS-1:0] GRP0_OH = {{(GROUPS-1){1'b0}}, 1'b1};
-    localparam logic [GROUPS-1:0] GRP1_OH = GRP0_OH << 1;
+    // Drain-cursor one-hot constant (GROUPS >= 2 by the header constraint):
+    // the cursor starts at group 1, group 0 being the face itself.
+    localparam logic [GROUPS-1:0] GRP1_OH = {{(GROUPS-2){1'b0}}, 1'b1, 1'b0};
 
     // §2.3.3 descriptor PRE / SYM / POST codes.
     localparam logic [3:0] PRE_RAW    = 4'd0;
@@ -1099,22 +1111,45 @@ module sfu_unit #(
         end
     end
 
-    // no-reset: the cap rank is only consumed while dr_act_q (reset) selects
-    // it, and its sideband only at the last group's S7, qualified by the
-    // shadow valid pipe (reset). Group 0's operand slice is never read from
-    // here (the face feeds group 0 directly) and trims away.
-    logic [OPERAND_W-1:0] cap_rs1_q;
+    // The op sideband captured at the face.
+    // no-reset: consumed only while dr_act_q (reset) drains, and at the
+    // last group's S7, qualified by the shadow valid pipe (reset).
     logic [WARP_W-1:0]    cap_warp_q;
     logic [DEST_W-1:0]    cap_dest_q;
     logic [LANES-1:0]     cap_mask_q;
     logic                 cap_wb_q;
     always_ff @(posedge clk) begin
         if (!wb_stall_q && take) begin
-            cap_rs1_q  <= dp_rs1_q;
             cap_warp_q <= dp_bundle_q.warp;
             cap_dest_q <= dp_bundle_q.rd;
             cap_mask_q <= dp_bundle_q.active_mask;
             cap_wb_q   <= face_wb;
+        end
+    end
+
+    // The operand SHIFT RANK, group-major: position k holds the group that
+    // feeds k+1 cycles after the face. The face loads groups 1..GROUPS-1
+    // (group 0 feeds straight off the face and is never stored); every
+    // other unfrozen edge shifts one group toward position 0, whether or
+    // not a drain is running — position 0 is only consumed while dr_act_q
+    // (reset) is high, and by then it holds exactly the cursor's group
+    // (group g stands at position 0 during the g-th cycle after the face).
+    // The top position takes nothing on a shift (a group-neighbour it does
+    // not have); it holds. Each flop's data input is therefore its
+    // neighbour one group up or the face slice — no select network, no
+    // cursor fan-out into the rank.
+    // no-reset: consumed only while dr_act_q (reset) drains, always loaded
+    // at the face that raised it.
+    logic [GROUPS-2:0][GRP_DATA_W-1:0] sh_q;
+    always_ff @(posedge clk) begin
+        if (!wb_stall_q) begin
+            for (int unsigned k = 0; k < GROUPS - 1; k++) begin
+                if (take) begin
+                    sh_q[k] <= dp_rs1_q[(k+1)*GRP_DATA_W +: GRP_DATA_W];
+                end else if (k < GROUPS - 2) begin
+                    sh_q[k] <= sh_q[k+1];
+                end
+            end
         end
     end
 
@@ -1124,26 +1159,12 @@ module sfu_unit #(
 
     logic                  feed_v;
     logic                  feed_last;
-    logic [GROUPS-1:0]     feed_grp_oh;
     logic [GRP_DATA_W-1:0] feed_sel;
 
-    // The drain read is a flat AND-OR under the one-hot cursor (group 0's
-    // arm intentionally absent — the face feeds it).
-    logic [GRP_DATA_W-1:0] drain_sel;
     always_comb begin
-        drain_sel = '0;
-        for (int unsigned g = 1; g < GROUPS; g++) begin
-            if (dr_oh_q[g]) begin
-                drain_sel = drain_sel | cap_rs1_q[g*GRP_DATA_W +: GRP_DATA_W];
-            end
-        end
-    end
-
-    always_comb begin
-        feed_v      = take || dr_act_q;
-        feed_last   = !take && dr_act_q && dr_oh_q[GROUPS-1];
-        feed_grp_oh = take ? GRP0_OH : dr_oh_q;
-        feed_sel    = take ? dp_rs1_q[0 +: GRP_DATA_W] : drain_sel;
+        feed_v    = take || dr_act_q;
+        feed_last = !take && dr_act_q && dr_oh_q[GROUPS-1];
+        feed_sel  = take ? dp_rs1_q[0 +: GRP_DATA_W] : sh_q[0];
     end
 
     // no-reset: consumed during S0 only, qualified by v0_q (reset).
@@ -1188,42 +1209,37 @@ module sfu_unit #(
         end
     end
 
-    // The landing group's one-hot and the completing flag, delayed beside
-    // the lane pipe so they stand during S6 — one stage AHEAD of the
-    // group's results, because the S7 result-rank enables are registered
-    // off them (see THE COLLECT ENABLES).
+    // The completing flag, delayed beside the lane pipe so it stands during
+    // S6 — one stage AHEAD of the group's results, because the S7
+    // result-rank enables are registered off the S6 valid (see THE COLLECT
+    // ENABLES).
     // no-reset (pipe_delay): qualified by v6_q (reset) at the only consumer.
-    logic [GROUPS:0] s6_tag;
+    logic s6_last;
     pipe_delay #(
-        .WIDTH (GROUPS + 1),
+        .WIDTH (1),
         .DEPTH (7)
-    ) u_grp_tag (
+    ) u_last_tag (
         .clk (clk),
         .en  (!wb_stall_q),
-        .d   ({feed_last, feed_grp_oh}),
-        .q   (s6_tag)
+        .d   (feed_last),
+        .q   (s6_last)
     );
 
-    logic              s6_last;
-    logic [GROUPS-1:0] s6_grp_oh;
-    assign s6_last   = s6_tag[GROUPS];
-    assign s6_grp_oh = s6_tag[GROUPS-1:0];
-
-    // The §4.7 result-rank write enables, standing during S7: one
-    // dont_merge copy per (group, lane) slot, all copies of a group sharing
+    // The §4.7 result-rank shift enables, standing during S7: one dont_merge
+    // copy of the landing valid per (group, lane) slot, all copies sharing
     // the D-input that an unmarked rank would merge back to one net. Each
     // 32-bit slice of the OPERAND_W rank then takes its enable from a local
     // flop with zero combinational depth. The completing flag needs no
     // replication — it gates fx_valid_q and the narrow warp/dest/mask latch.
     logic col_last_q;
-    (* dont_merge *) logic [GROUPS-1:0][NUM_LANES-1:0] col_wen_x_q;
+    (* dont_merge *) logic [GROUPS-1:0][NUM_LANES-1:0] col_en_x_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            col_wen_x_q <= '0;
-            col_last_q  <= 1'b0;
+            col_en_x_q <= '0;
+            col_last_q <= 1'b0;
         end else if (!wb_stall_q) begin
             for (int unsigned g = 0; g < GROUPS; g++) begin
-                col_wen_x_q[g] <= {NUM_LANES{v6_q && s6_grp_oh[g]}};
+                col_en_x_q[g] <= {NUM_LANES{v6_q}};
             end
             col_last_q <= v6_q && s6_last;
         end
@@ -1531,7 +1547,7 @@ module sfu_unit #(
         end
 
         // The raw entry rides to S7 untouched (the §2.3 bypass).
-        // no-reset (pipe_delay): qualified by col_wen_x_q (reset) at the
+        // no-reset (pipe_delay): qualified by col_en_x_q (reset) at the
         // consuming result-rank load.
         logic [WORD_W-1:0] s7_raw;
         pipe_delay #(
@@ -1674,7 +1690,7 @@ module sfu_unit #(
         assign s6_pack = {11'b0, s6_e, 16'b0} | s6_v;
 
         // The p6 rank: the adder's operands, not their sources. no-reset:
-        // consumed during S7 only, qualified by col_wen_x_q (reset) at the
+        // consumed during S7 only, qualified by col_en_x_q (reset) at the
         // result-rank load.
         logic [WORD_W-1:0] p6_a_q;
         logic [WORD_W-1:0] p6_b_q;
@@ -1752,15 +1768,23 @@ module sfu_unit #(
 
     // no-reset: fx data/sideband are only consumed while fx_valid_q (reset)
     // is high; group slices land as they drain and are complete before valid
-    // rises. cap_*_q is read directly here — see the header's
+    // rises. THE RESULT SHIFT RANK (header, THE COLLECT ENABLES): the
+    // landing enters at the top group position, every lower slice takes its
+    // neighbour one group up, each slot under its own enable copy.
+    // cap_*_q is read directly here — see the header's
     // no-completing-sideband-chain note.
     always_ff @(posedge clk) begin
         if (!wb_stall_q) begin
             for (int unsigned g = 0; g < GROUPS; g++) begin
                 for (int unsigned l = 0; l < NUM_LANES; l++) begin
-                    if (col_wen_x_q[g][l]) begin
-                        fx_data_q[(g*NUM_LANES + l)*WORD_W +: WORD_W]
-                            <= lane_res[l];
+                    if (col_en_x_q[g][l]) begin
+                        if (g == GROUPS - 1) begin
+                            fx_data_q[(g*NUM_LANES + l)*WORD_W +: WORD_W]
+                                <= lane_res[l];
+                        end else begin
+                            fx_data_q[(g*NUM_LANES + l)*WORD_W +: WORD_W]
+                                <= fx_data_q[((g+1)*NUM_LANES + l)*WORD_W +: WORD_W];
+                        end
                     end
                 end
             end

@@ -14,19 +14,27 @@
 // scheduler, would clobber the drain exactly as the sim's accept() would).
 //   FEED — the face cycle presents lane-group 0 straight off the dispatch
 //     face into the lane multipliers' operand registers and captures the
-//     remaining lanes + the op sideband into the cap_* rank; the drain
-//     cursor then presents one captured group per cycle. Each lane operand
-//     is extended into bit 32 per the op variant (§4.5 encoding: MUL/MULH
-//     signed, MULHSU rs1 signed x rs2 unsigned, MULHU unsigned) — one
-//     signed 33x33 multiply serves all four products.
+//     remaining groups + the op sideband: the operands land GROUP-MAJOR in
+//     the sh_* SHIFT RANKS (position k holds group k+1), and every later
+//     cycle the ranks shift one group toward position 0, so the drain reads
+//     position 0 straight into the lane operand registers — no group select
+//     stands between the captured operands and the multipliers, and every
+//     rank flop's only data input is its group-neighbour (or the face). The
+//     drain cursor marks only the last group. Each lane operand is extended
+//     into bit 32 per the op variant (§4.5 encoding: MUL/MULH signed, MULHSU
+//     rs1 signed x rs2 unsigned, MULHU unsigned) — one signed 33x33 multiply
+//     serves all four products.
 //   MULT — the three prim_mult33_s_p3 register stages (operand registers
 //     into the DSP input banks, partial-product registers into the DSP
 //     pipeline banks, and the fabric combined-product register that gives
 //     the 3-block partial combine its own cycle — the P36 round-1
 //     violator family).
-//   COLLECT — the group's high-or-low product words land in the group's
-//     slice of the §4.7 result rank; the last group's landing marks the
-//     buffer valid and latches the warp/dest/mask sideband beside it.
+//   COLLECT — the §4.7 result rank is the mirror shift rank: each landing
+//     group's high-or-low product words enter at the TOP group position
+//     while the rank shifts one group down, so after the GROUPS consecutive
+//     landings group g stands at lane-major position g with no per-group
+//     write enables or landing-data fan-out; the last group's landing marks
+//     the buffer valid and latches the warp/dest/mask sideband beside it.
 //
 // SCHEDULE (§4.7 offset form: STAGES + 4 + (GROUPS - 1) = 15 at the
 // 4-stage/4-lane shape this unit ships). Evaluate at N (the issue stage's
@@ -135,9 +143,9 @@ module multiply_unit #(
     localparam int unsigned GROUPS     = LANES / NUM_LANES;
     localparam int unsigned GRP_DATA_W = NUM_LANES * WORD_W;
 
-    // Drain-cursor one-hot constants (GROUPS >= 2 by the header constraint).
-    localparam logic [GROUPS-1:0] GRP0_OH = {{(GROUPS-1){1'b0}}, 1'b1};
-    localparam logic [GROUPS-1:0] GRP1_OH = GRP0_OH << 1;
+    // Drain-cursor one-hot constant (GROUPS >= 2 by the header constraint):
+    // the cursor starts at group 1, group 0 being the face itself.
+    localparam logic [GROUPS-1:0] GRP1_OH = {{(GROUPS-2){1'b0}}, 1'b1, 1'b0};
 
     // =========================================================================
     // Face decode (the FEED cycle for group 0)
@@ -185,12 +193,9 @@ module multiply_unit #(
         end
     end
 
-    // no-reset: the cap rank is only consumed while dr_act_q (reset) selects
-    // it, and its sideband only via the cs1/cs2 ranks qualified by the
-    // s1/s2 shadow valids (reset). Group 0's operand slices are never read
-    // from here (the face feeds group 0 directly) and trim away.
-    logic [OPERAND_W-1:0] cap_rs1_q;
-    logic [OPERAND_W-1:0] cap_rs2_q;
+    // The op sideband captured at the face.
+    // no-reset: consumed only while dr_act_q (reset) drains, and via the
+    // cs1/cs2 ranks qualified by the s1/s2 shadow valids (reset).
     logic                 cap_a_sgn_q;
     logic                 cap_b_sgn_q;
     logic                 cap_high_q;
@@ -200,8 +205,6 @@ module multiply_unit #(
     logic                 cap_wb_q;
     always_ff @(posedge clk) begin
         if (!wb_stall_q && take) begin
-            cap_rs1_q   <= dp_rs1_q;
-            cap_rs2_q   <= dp_rs2_q;
             cap_a_sgn_q <= face_a_sgn;
             cap_b_sgn_q <= face_b_sgn;
             cap_high_q  <= face_high;
@@ -212,8 +215,37 @@ module multiply_unit #(
         end
     end
 
+    // The operand SHIFT RANKS, group-major: position k holds the group that
+    // feeds k+1 cycles after the face. The face loads groups 1..GROUPS-1
+    // (group 0 feeds straight off the face and is never stored); every
+    // other unfrozen edge shifts one group toward position 0, whether or
+    // not a drain is running — position 0 is only consumed while dr_act_q
+    // (reset) is high, and by then it holds exactly the cursor's group
+    // (group g stands at position 0 during the g-th cycle after the face).
+    // The top position takes nothing on a shift (a group-neighbour it does
+    // not have); it holds. Each flop's data input is therefore its
+    // neighbour one group up or the face slice — no select network, no
+    // cursor fan-out into the rank.
+    // no-reset: consumed only while dr_act_q (reset) drains, always loaded
+    // at the face that raised it.
+    logic [GROUPS-2:0][GRP_DATA_W-1:0] sh_a_q;
+    logic [GROUPS-2:0][GRP_DATA_W-1:0] sh_b_q;
+    always_ff @(posedge clk) begin
+        if (!wb_stall_q) begin
+            for (int unsigned k = 0; k < GROUPS - 1; k++) begin
+                if (take) begin
+                    sh_a_q[k] <= dp_rs1_q[(k+1)*GRP_DATA_W +: GRP_DATA_W];
+                    sh_b_q[k] <= dp_rs2_q[(k+1)*GRP_DATA_W +: GRP_DATA_W];
+                end else if (k < GROUPS - 2) begin
+                    sh_a_q[k] <= sh_a_q[k+1];
+                    sh_b_q[k] <= sh_b_q[k+1];
+                end
+            end
+        end
+    end
+
     // =========================================================================
-    // FEED — group select (face group 0, else the drain cursor's group)
+    // FEED — face group 0, else the shift ranks' position 0
     // =========================================================================
 
     logic                  feed_v;
@@ -221,24 +253,8 @@ module multiply_unit #(
     logic                  feed_high;
     logic                  feed_a_sgn;
     logic                  feed_b_sgn;
-    logic [GROUPS-1:0]     feed_grp_oh;
     logic [GRP_DATA_W-1:0] feed_a;
     logic [GRP_DATA_W-1:0] feed_b;
-
-    // The drain read is a flat AND-OR under the one-hot cursor (group 0's
-    // arm intentionally absent — the face feeds it).
-    logic [GRP_DATA_W-1:0] drain_a;
-    logic [GRP_DATA_W-1:0] drain_b;
-    always_comb begin
-        drain_a = '0;
-        drain_b = '0;
-        for (int unsigned g = 1; g < GROUPS; g++) begin
-            if (dr_oh_q[g]) begin
-                drain_a = drain_a | cap_rs1_q[g*GRP_DATA_W +: GRP_DATA_W];
-                drain_b = drain_b | cap_rs2_q[g*GRP_DATA_W +: GRP_DATA_W];
-            end
-        end
-    end
 
     always_comb begin
         feed_v      = take || dr_act_q;
@@ -246,9 +262,8 @@ module multiply_unit #(
         feed_high   = take ? face_high  : cap_high_q;
         feed_a_sgn  = take ? face_a_sgn : cap_a_sgn_q;
         feed_b_sgn  = take ? face_b_sgn : cap_b_sgn_q;
-        feed_grp_oh = take ? GRP0_OH : dr_oh_q;
-        feed_a      = take ? dp_rs1_q[0 +: GRP_DATA_W] : drain_a;
-        feed_b      = take ? dp_rs2_q[0 +: GRP_DATA_W] : drain_b;
+        feed_a      = take ? dp_rs1_q[0 +: GRP_DATA_W] : sh_a_q[0];
+        feed_b      = take ? dp_rs2_q[0 +: GRP_DATA_W] : sh_b_q[0];
     end
 
     // =========================================================================
@@ -283,8 +298,9 @@ module multiply_unit #(
     end
     endgenerate
 
-    // Shadow of the wrapper's three register stages: which group (if any)
-    // sits at each stage, and the op controls its landing needs.
+    // Shadow of the wrapper's three register stages: whether a group sits
+    // at each stage, and the op controls its landing needs. The landing
+    // needs no group identity — the result rank shifts on every landing.
     logic              s1_v_q;
     logic              s2_v_q;
     logic              s3_v_q;
@@ -307,27 +323,21 @@ module multiply_unit #(
     logic              s1_high_q;
     logic              s2_high_q;
     logic              s3_high_q;
-    logic [GROUPS-1:0] s1_grp_oh_q;
-    logic [GROUPS-1:0] s2_grp_oh_q;
-    logic [GROUPS-1:0] s3_grp_oh_q;
     always_ff @(posedge clk) begin
         if (!wb_stall_q) begin
-            s1_last_q   <= feed_last;
-            s1_high_q   <= feed_high;
-            s1_grp_oh_q <= feed_grp_oh;
-            s2_last_q   <= s1_last_q;
-            s2_high_q   <= s1_high_q;
-            s2_grp_oh_q <= s1_grp_oh_q;
-            s3_last_q   <= s2_last_q;
-            s3_high_q   <= s2_high_q;
-            s3_grp_oh_q <= s2_grp_oh_q;
+            s1_last_q <= feed_last;
+            s1_high_q <= feed_high;
+            s2_last_q <= s1_last_q;
+            s2_high_q <= s1_high_q;
+            s3_last_q <= s2_last_q;
+            s3_high_q <= s2_high_q;
         end
     end
 
     // Completing-op sideband, delayed beside the last group so it arrives
-    // with the last products. The last group always feeds from the cap rank
-    // (GROUPS >= 2), and the cap rank may be overwritten by the next accept
-    // one cycle after the last feed — this three-rank delay is what keeps
+    // with the last products. The last group always feeds from the shift ranks
+    // (GROUPS >= 2), and the shift ranks may be overwritten by the next
+    // accept one cycle after the last feed — this three-rank delay is what keeps
     // the completing warp's sideband alive to the landing.
     // no-reset: cs1 is qualified by s1_v_q && s1_last_q, cs2 by
     // s2_v_q && s2_last_q, cs3 by s3_v_q && s3_last_q (all reset-qualified
@@ -401,13 +411,24 @@ module multiply_unit #(
 
     // no-reset: fx data/sideband are only consumed while fx_valid_q (reset)
     // is high; group slices land as they drain and are complete before
-    // valid rises.
+    // valid rises. THE RESULT SHIFT RANK: a landing enters at the top group
+    // position and every lower position takes its neighbour one group up.
+    // An op's GROUPS groups land on GROUPS consecutive unfrozen edges
+    // (the feed is consecutive and the wrapper pipes advance under the same
+    // enable), so at the last landing group g stands at lane-major position
+    // g. A following op's first landing shifts a presented result out at
+    // the edge that ends its presentation cycle — the edge the skid rank
+    // copies the pre-edge rank on (header, WRITEBACK FACE) — so the
+    // preempted entry survives exactly as a slice overwrite would leave it.
     always_ff @(posedge clk) begin
         if (!wb_stall_q) begin
             if (s3_v_q) begin
                 for (int unsigned g = 0; g < GROUPS; g++) begin
-                    if (s3_grp_oh_q[g]) begin
+                    if (g == GROUPS - 1) begin
                         fx_data_q[g*GRP_DATA_W +: GRP_DATA_W] <= col_data;
+                    end else begin
+                        fx_data_q[g*GRP_DATA_W +: GRP_DATA_W]
+                            <= fx_data_q[(g+1)*GRP_DATA_W +: GRP_DATA_W];
                     end
                 end
             end
