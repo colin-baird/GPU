@@ -34,6 +34,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_sdp.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_sdp_be.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prio_lowest_oh.sv
 set_global_assignment -name SYSTEMVERILOG_FILE butterfly_net.sv
+set_global_assignment -name SYSTEMVERILOG_FILE fifo_mlab.sv
 set_global_assignment -name SYSTEMVERILOG_FILE fifo_reg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE fifo_ram.sv
 set_global_assignment -name SYSTEMVERILOG_FILE l1_bank_array.sv

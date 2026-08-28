@@ -2,8 +2,9 @@
 # The design half is rtl/smem_unit.f verbatim, with the probe top appended.
 # Hand-synced to rtl/synth/probes/smem/setup.tcl until the generator lands.
 core/smem_pkg.sv
+prim/prim_ram_mlab.sv
 prim/prim_ram_sdp.sv
-common/fifo_reg.sv
+common/fifo_mlab.sv
 common/butterfly_net.sv
 core/smem_bank_array.sv
 core/smem_route_detect.sv

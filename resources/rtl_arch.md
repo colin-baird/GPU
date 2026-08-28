@@ -65,7 +65,7 @@ source sets.
 | `tensor_array.f`, `tensor_mem.f`, `tensor_cmd_fe.f`, `tensor_stage.f`, `tensor_seq.f`, `tensor_drain.f` | the six tensor units | each is its own transitive set |
 | `tensor_core_cluster.f` | `tensor_core_cluster` | the union of the six, deduped, in dependency order |
 | `smem_bank_array.f`, `smem_route_detect.f`, `smem_serial_drain.f` | the three SMEM leaf units | `smem_bank_array.f` pulls in `prim_ram_sdp`; all three carry `smem_pkg` and **not** `tensor_pkg` (the package layer is a forest -- see `core/smem_pkg.sv`) |
-| `smem_unit.f` | `smem_unit` | the union of the three leaves plus `common/fifo_reg` and `common/butterfly_net` |
+| `smem_unit.f` | `smem_unit` | the union of the three leaves plus `prim_ram_mlab`, `common/fifo_mlab` (the decoupling FIFO and its ring) and `common/butterfly_net` |
 | `tensor_smem_cluster.f` | `tensor_smem_cluster` | the union of `tensor_core_cluster.f` and `smem_unit.f`, deduped; the only list carrying **both** packages, which is legal because a top is a module (see `core/tensor_smem_cluster.sv`'s geometry guard) |
 | `l1_bank_array.f` | `l1_bank_array` | `prim_ram_sdp_be` then the bank array -- the L1's storage, no package |
 | `l1_data_array.f` | `l1_data_array` | `prim_ram_sdp_be`, `l1_bank_array`, `prim_ram_mlab` (the operand record's payload rows), then the unit; package-free -- the geometry travels as module parameters |
@@ -104,7 +104,7 @@ source sets.
 | `fetch_unit.f` | `fetch_unit` | `dispatch_pkg` then `issue_pkg` (for `NUM_WARPS` / `WARP_W`, carried as the pair every issue-side consumer sees), then the unit -- and nothing else. **No common member**: the round-robin scan is a registered pointer-priority plane whose "somebody ahead of me is eligible" partials are committed too, so the pick is ONE lookup off flops -- there is no lowest-set-bit encode left to share and no `prio_lowest_oh` instance remains anywhere in the front end. No prim either: the next-fetch address file (`nxt_q`) is 8 × 32 flops with four write arms, not a memory, so the unit alone is 0 M10K / 0 MLAB / 0 DSP |
 | `frontend_cluster.f` | `frontend_cluster` | the union of `fetch_unit.f`, `instr_mem.f` and `decode_cluster.f`, deduped, plus the node. It carries one prim (`prim_ram_sdp`, the image) and **no common member at all**: `common/prio_lowest_oh` was trimmed from this list and from `synth_probe_frontend_cluster.f` when the encoder-based scan left the unit, and nothing in the front end instantiates it. At the default image the whole cluster is **7 M10K / 0 MLAB / 0 DSP, FIT-CONFIRMED (P46, closed at round 6)**, every block of it the image |
 | `sm_outer_cluster.f` | `sm_outer_cluster` | the union of `frontend_cluster.f`, `issue_cluster.f`, `reconv_stack.f`, `multiply_unit.f` and `sfu_unit.f`, deduped, plus the node. Carries both issue-side packages, four prims (`prim_ram_sdp` for the GPRF replicas / the image / the SFU table, `prim_ram_mlab` for the eight stacks, `prim_mult33_s_p3` and `prim_mult18x2_s_p2` for the two DSP paths) and two commons (`prio_lowest_oh`, `pipe_delay`) |
-| `sm_top.f` | `sm_top` | the union of `sm_outer_cluster.f`, the four shim lists, `copy_mem_smem_cluster.f` and `tensor_core_cluster.f`, deduped, in dependency order -- **the whole synthesizable tree that exists today**: all five packages, six of the seven prim wrappers (every one but `prim_mult8_s`, superseded by its `_p2` form), five of the six commons (all but `fifo_mlab`, which has no consumer yet), then 53 `rtl/core/` modules. **69 files** |
+| `sm_top.f` | `sm_top` | the union of `sm_outer_cluster.f`, the four shim lists, `copy_mem_smem_cluster.f` and `tensor_core_cluster.f`, deduped, in dependency order -- **the whole synthesizable tree that exists today**: all five packages, six of the seven prim wrappers (every one but `prim_mult8_s`, superseded by its `_p2` form), all six commons, then 53 `rtl/core/` modules. **70 files** |
 | `synth_probe_*.f` (40) | the probe tops | the design's list verbatim plus the probe top appended. `synth_probe_gprf_opcol.f` is the one that merges two designs' lists by WIRING (the P24-style pair: `opcol` drives `gprf_file`'s read ports inside the probe top); `synth_probe_l1_mshr.f` merges two lists that share no wire (`l1_mshr` and `l1_pin_file` -- see its probe row); `synth_probe_mul_dsp_pressure.f` likewise merges `tensor_array.f` and `multiply_unit.f` with no wire between the two DUTs (the packing-pressure pair), and `synth_probe_dsp_pressure3.f` merges THREE -- `tensor_array.f` + `multiply_unit.f` + `sfu_unit.f`, deduping the shared `core/dispatch_pkg.sv` and `common/pipe_delay.sv` -- again with no wire between the DUTs |
 
 ### CMake integration
@@ -287,8 +287,11 @@ price badly -- a handful of very wide rows -- and it is the tree's named ALM-rec
 largest recoverable line items were wide-shallow flop files behind wide read muxes, and this wrapper
 is what they convert into. Consumers: `l1_mshr`'s metadata plane (two replicated
 control banks plus four payload columns), `lsu_coalescer`'s store-word bank behind the payload beat
-bus, `lsu_mem_if`'s WRITE_Q payload ring, and `l1_data_array`'s operand-record payload rows (4 x 256,
-written a row per cycle by the payload burst and read at the select stage's phase index).
+bus, `lsu_mem_if`'s WRITE_Q payload ring, `l1_data_array`'s operand-record payload rows (4 x 256,
+written a row per cycle by the payload burst and read at the select stage's phase index), and --
+through `common/fifo_mlab` rather than directly -- `smem_unit`'s SIMT decoupling FIFO ring
+(2,089 x 4 -- 103 MLABs as fit, the 64 never-read sub-word address bits trimmed to a
+2,025-bit ring).
 
 - **The asynchronous read is the whole reason it is a separate wrapper**, not a `prim_ram_sdp`
   parameterization. `rdata` is a continuous function of `raddr` and the array contents -- a
@@ -525,7 +528,7 @@ arithmetic (exact, because the difference is bounded by `DEPTH`). Every register
 | Structural invariant | array always compacted at the head end | `ram_cnt_q > 0 => skid_valid_q \|\| bus_valid_q` -- **the RAM is never entry #2**, which is what makes the 1-cycle pop-to-next-head promise hold (header section `Structure`) | `(wr_ptr_q - rd_ptr_q) mod DEPTH == size_q mod DEPTH` (the ring census); the ASYNCHRONOUS read is what makes pop-to-next-head 1 cycle with no skid at all -- the head register re-captures `ring[rd_ptr + pop]` every non-stalled cycle |
 | Constraints | -- | `DEPTH >= 4`; backing RAM rounded to `2**$clog2(DEPTH)` rows | `DEPTH` a power of two in 2..32 (pointer truncation wrap; one MLAB row bank) |
 | Wrapper use | none | `prim_ram_sdp` at `OUTPUT_REG=0` -- see the header's `STORAGE DISCIPLINE`, and its `rd_issue` rule that guarantees a bus datum is captured no later than the cycle a new read is accepted | `prim_ram_mlab` -- the asynchronous-read LUTRAM, `ceil(WIDTH/20)` MLABs at any legal depth |
-| Fit | no standalone probe; P8 confirms the in-flight instance stayed in flops | P7 (`rtl-fifo-ram`) HARVESTED 2026-07-31 -- 2 M10K / 0 DSP, 106 ALM / 191 regs, +0.968 ns | no standalone probe; the retired wide divide's P38 harvests are its fit datapoints -- the 1,064 x 32 ring mapped at exactly 54 MLABs in all seven rounds (the sibling is currently uninstantiated) |
+| Fit | no standalone probe; P8 confirms the in-flight instance stayed in flops | P7 (`rtl-fifo-ram`) HARVESTED 2026-07-31 -- 2 M10K / 0 DSP, 106 ALM / 191 regs, +0.968 ns | no standalone probe; the retired wide divide's P38 harvests are its fit datapoints -- the 1,064 x 32 ring mapped at exactly 54 MLABs in all seven rounds. The tree's live instance is `smem_unit`'s SIMT decoupling FIFO (2,089 x 4), whose 105-MLAB ring P14b asserts as an equality |
 
 Same-address read-during-write never occurs in `fifo_ram`: a read is issued only when the RAM is
 non-empty and the invariant bounds `ram_cnt_q` at `DEPTH-1`, so the pointers cannot coincide.
@@ -549,9 +552,11 @@ held apart by a **`(* keep = 1 *)`** attribute -- the net-level counterpart of t
 synthesis from common-subexpressioning the copies back into one net. Every band is bit-for-bit the
 same logic on the same cycle, so `EN_REPL` is invisible to the contract, to `fifo_reg_sva`, and to
 every TB. **Default 1 is the single net the module has always had**: band 0's copies are also what
-the occupancy counters read. `smem_unit`'s SIMT decoupling FIFO is the only instance that overrides
-it (`FIFO_EN_REPL` = 4, from the fan-out arithmetic recorded there); every other instance elaborates
-at the default and is untouched.
+the occupancy counters read. `fifo_mlab` carries the same knob over its own two head-capture nets
+(the capture enable and the bypass select, banded and `keep`-held identically), and the tree's only
+instance that overrides either is `smem_unit`'s SIMT decoupling FIFO on the `fifo_mlab` side
+(`FIFO_EN_REPL` = 4, from the fan-out arithmetic recorded there); every other instance of either
+module elaborates at the default and is untouched.
 
 ---
 
@@ -1270,7 +1275,8 @@ in exactly its distinct-word count of ELECTIONS -- two cycles each.
 ### `core/smem_unit.sv`
 
 The SM-facing scratchpad (spec §5.7). It owns the storage (one `smem_bank_array`), the SIMT
-decoupling FIFO (one `rtl/common/fifo_reg` at 4 x 2,089 b, `EN_REPL` = 4), the routability detector at that queue's
+decoupling FIFO (one `rtl/common/fifo_mlab` at 4 x 2,089 b, `EN_REPL` = 4 -- a 103-MLAB ring plus a
+flopped head), the routability detector at that queue's
 input with its verdict sidecar, the two `common/butterfly_net` instances that route one queued
 access to the banks, the word-serial drain that serializes an access the networks cannot route in
 one cycle, the two
@@ -1422,7 +1428,7 @@ copy engine's write port.
     other slot one equality against the read pointer), the same 116 bits of storage stays in fabric
     flops.
   - *Mirror pointers, not a shift.* `sc_wr_ptr_q` advances on every push and `sc_rd_ptr_q` on every
-    pop; `head_ctrl` is `sc_ctrl_q[sc_rd_ptr_q]`. The invariant is `fifo_reg`'s: the queue is
+    pop; `head_ctrl` is `sc_ctrl_q[sc_rd_ptr_q]`. The invariant is `fifo_mlab`'s: the queue is
     strictly in-order and a pop never moves its write side, so the *k*-th push and the *k*-th pop
     name the same slot on both sides and the mirrors cannot drift (`fifo_pushes_q`'s low bits are
     `sc_wr_ptr_q`, available as a cross-check). An elaboration guard holds `FIFO_DEPTH` to a power
@@ -1433,7 +1439,7 @@ copy engine's write port.
     push + 1** -- unchanged by the detector split, which reuses that cycle rather than adding one; the
     FIFO-admission `+1`, a registered divergence from the timing model (see `UNTESTED.md` and
     `project_status.md`). Everything downstream of the pop is unchanged. Quiescence needs no sidecar
-    term: `fifo_reg` registers head validity at the push edge, one cycle ahead of the ready bit, so
+    term: `fifo_mlab` registers head validity at the push edge, one cycle ahead of the ready bit, so
     a staged entry is already covered by the conservative queue term.
 - **`res_data_q`'s enables read only registers.** The 1,024-register result bank (32 lanes x 32 b,
   unaffected by the bank narrowing) is cleared on `just_popped_q` rather than on `fifo_pop`, keeping
@@ -1441,15 +1447,19 @@ copy engine's write port.
   Landing the clear a cycle late is safe at both ends: the earliest capture write is `t+3` (a fast
   load's `cap2` rank), and the previous access's result left through `wb_data_q` at its take,
   strictly before the pop that follows it.
-- **The queue's own enables are REPLICATED four ways** (`FIFO_EN_REPL` = 4, passed to `fifo_reg`'s
-  `EN_REPL`). Same problem class as the clause above, inside the FIFO rather than around it: a slot
-  is `FIFO_ENTRY_W` = 2,089 b, so one `ins_oh` bit selects push data against the shift source at
-  2,089 LUT inputs and one pop decision enables the shift on the three non-tail slots' 6,267 flops --
-  the routing tails P14 round 3 reported at −0.59..−0.51 ns with essentially no logic depth in them.
-  Four bands cut both to ~522 bits of load each, for four copies of a `CNT_W` decrement and a
-  `FIFO_DEPTH`-wide one-hot shift. Eight would halve it again at twice the replica count, which a
+- **The queue's storage is a LUTRAM ring, and its head-capture cone is REPLICATED four ways**
+  (`FIFO_EN_REPL` = 4, passed to `fifo_mlab`'s `EN_REPL`). The four entries live in one
+  `prim_ram_mlab` of 103 memory LABs (⌈2089/20⌉ = 105 by geometry; synthesis trims the 64 never-read
+  sub-word address bits to a 2,025-bit ring -- fit-confirmed 2026-08-27) at `FIFO_DEPTH` = 4 of each
+  block's 32 rows, and
+  only the head stands in flops. Same problem class as the clause above, inside the FIFO rather than
+  around it: the head register is `FIFO_ENTRY_W` = 2,089 b and two nets steer every bit of it -- the
+  capture enable and the bypass select that chooses `push_data` over the ring's asynchronous read --
+  the routing-tail shape P14 round 3 reported at −0.59..−0.51 ns with essentially no logic depth in
+  it. Four bands cut both to ~522 bits of load each, for four copies of a `CNT_W` occupancy compare
+  and a push qualifier. Eight would halve it again at twice the replica count, which a
   sub-nanosecond family does not ask for; `EN_REPL` is a parameter, so a re-probe can move it. The
-  replication is functionally invisible (`fifo_reg` § `EN_REPL`), so `tb_smem_unit` and the FIFO's
+  replication is functionally invisible (`fifo_mlab` § `EN_REPL`), so `tb_smem_unit` and the FIFO's
   own TB/SVA collateral are unchanged by it.
 - **The read side is one shared row plus enables.** A fast load reads THE PENDING PHASE's verdict row
   on every bank and un-permutes through the read network with the access's own controls (which
@@ -1545,7 +1555,12 @@ copy engine's write port.
   **GATE CLOSED at a user-set −1.2 ns slack floor under the 150 MHz overconstraint** (~127 MHz
   achieved; round 4: **8,936 ALM (−24.8% vs the 32-bank endpoint) / 16,037 regs / 32 M10K exact /
   0 DSP, slack −1.137** -- every targeted logic cone cleared, the residual in the fitter's
-  placement-noise band; 150 MHz closure re-opens at full-SM integration per the two-tier policy). See
+  placement-noise band; 150 MHz closure re-opens at full-SM integration per the two-tier policy).
+  The decoupling FIFO's move onto the LUTRAM ring was re-fit 2026-08-27 (job `rtl-smem-n16b-area1`,
+  `--parallel=1`, same-tree baseline 8,847 ALM / −1.933): **7,481 ALM / 10,042 regs / 32 M10K / 103 MLAB
+  / 0 DSP, slack −1.315** -- the entity 3,580 → 2,076 inside the pre-registered bracket, the baseline's
+  `entry_q` family gone, the floor still missed on the untouched E1 gather (`lw_word_q`); adopted on the
+  area census, the floor call the user's (`smem/expected.json`, `UNTESTED.md`). See
   `fpga_resource_budget.md` for the resource ledger, `rtl/synth/probes/README.md` for the
   round-by-round record, and `project_status.md` § RTL Bring-Up for the P13 campaign's closing
   verdict.
@@ -5236,7 +5251,7 @@ neutral" is a prediction to be measured rather than assumed.
 | P10 (**RE-FIT 2026-08-02 at the narrowed geometry: resources exact, 15,052 ALM; the 133 MHz gate fails on placement/fan-out families -- timing DEFERRED to integration-phase fit-effort work by user decision**) | `synth_probe_tensor_cluster` -- `rtl-tensor-cluster` | Resources pinned as equalities (54 M10K = 52 + 2, 112 DSP) because every part has been fit alone -- any other number means storage was inferred behind the design's back. **Timing is the question**: the sequencer -> stage combinational index leg, and P9's thin margin under cluster placement pressure. `SYNTH-PENDING` at the narrowed geometry |
 | P11 | `synth_probe_smem` -- `rtl-smem` | **FAILED, and the datapath it measured is retired.** The full-width single-cycle scatter came back at 42,701 / 41,910 ALM (102%, unplaceable) and the relation-matrix redesign placed at 27.1 K ALM (65%) but was UNROUTABLE at placement effort 2. Storage was free in both (32 M10K, 0 DSP). Its successor was the 32-bank fixed-mapping datapath, gated by P13 |
 | P13a / P13b (**RETIRED at round 5 -- the 32-bank scratchpad is superseded by the 16-bank phased geometry; P14 is the live campaign**) | `synth_probe_smem` -- one run per `ENG_WRITE_CLIENT` value | **Five rounds ran against the 32-bank fixed-mapping datapath.** Rounds 2-4 placed and routed cleanly with `m10k == 32` holding -- round 4 (P13b): 11,947 ALM / 17,768 regs / 0 DSP, slack **−1.634 ns**. **Round 5 (the campaign endpoint, 2026-08-02)** closed the round-4 residual (the detector's verdict cone into the FIFO record's verdict field) with a verdict sidecar, but the sidecar's unpacked `sc_ctrl_q[4]` array was itself inferred into a block RAM -- 33 M10K, failing `m10k == 32`, at 11,888 ALM / 17,755 regs / 0 DSP / **−1.114 ns**. That finding -- an unpacked array at a variable index is the memory-inference pattern -- is why the shipped scratchpad's sidecar is a flat packed vector with per-slot decoded-enable writes instead (`core/smem_unit.sv`). See the round-by-round record in `rtl/synth/probes/README.md` and the closing verdict in `project_status.md` § RTL Bring-Up |
-| P14a / P14b | `synth_probe_smem` at the 16-bank phased `smem_unit` -- one run per `ENG_WRITE_CLIENT` value, same GO/NO-GO structure as P13 | `rtl-smem-n16{a,b}`. `smem/expected.json`: `m10k == 32` (16 banks x 2 depth-cascaded blocks), DSP == 0, fitter Successful, setup slack >= 0. **GATE CLOSED 2026-08-02 at a user-set −1.2 ns slack floor under the 150 MHz overconstraint (~127 MHz): round 4 -- 8,936 ALM (−24.8% vs the 32-bank endpoint's 11,888) / 16,037 regs / 32 M10K exact / 0 DSP, slack −1.137, all assertions pass at the floor.** The round-1 questions all answered: the halved width did not close 150 MHz outright (four rounds cleared every targeted cone; the residual is placement noise, closure re-opens at full-SM integration), the flattened sidecar stayed in fabric flops, and the depth-cascaded bank pair held `m10k == 32`. Round-by-round record: `rtl/synth/probes/README.md` |
+| P14a / P14b | `synth_probe_smem` at the 16-bank phased `smem_unit` -- one run per `ENG_WRITE_CLIENT` value, same GO/NO-GO structure as P13 | `rtl-smem-n16{a,b}`. `smem/expected.json`: `m10k == 32` (16 banks x 2 depth-cascaded blocks), `mlab == 105` (the SIMT decoupling FIFO's ring, ⌈2089/20⌉ memory LABs -- the only LUTRAM in the design), DSP == 0, fitter Successful, setup slack >= 0. **GATE CLOSED 2026-08-02 at a user-set −1.2 ns slack floor under the 150 MHz overconstraint (~127 MHz): round 4 -- 8,936 ALM (−24.8% vs the 32-bank endpoint's 11,888) / 16,037 regs / 32 M10K exact / 0 DSP, slack −1.137, all assertions pass at the floor.** The round-1 questions all answered: the halved width did not close 150 MHz outright (four rounds cleared every targeted cone; the residual is placement noise, closure re-opens at full-SM integration), the flattened sidecar stayed in fabric flops, and the depth-cascaded bank pair held `m10k == 32`. **AREA ROUND 1 (2026-08-27, `rtl-smem-n16b-area1` vs a same-tree `rtl-smem-n16b` re-fit, both `--parallel=1`): the decoupling FIFO re-pointed `fifo_reg` → `fifo_mlab` -- 8,847 → 7,481 ALM (the entity 3,580 → 2,076), 16,016 → 10,042 regs, 103 MLAB / 1,030 memory ALMs (the geometric 105 less the 64 trimmed never-read sub-word bits), 32 M10K / 0 DSP exact, slack −1.933 → −1.315; the `entry_q` family retired, the E1 gather (`lw_word_q`) now binds below the −1.2 floor as it did before the lever at N=1 -- adopted on the area census, floor decision the user's.** Round-by-round record: `rtl/synth/probes/README.md` |
 | P12 (**STALE -- RE-FIT OWED** at the 16-bank geometry, after P14 and the P9/P10 re-fits land) | `synth_probe_tensor_smem_cluster` -- `rtl-tensor-smem-cluster` | Resources pinned as equalities: M10K == **86** (54 tensor + 32 scratchpad, unchanged in total by the narrowing), DSP == 112. Gated at **133 MHz** under the 150 MHz overconstraint (slack floor -0.833 in `expected.json`, local `clocks.sdc`), the P10 mechanism carried over. **Timing question**: the §5.7 streamer edge, a real cross-module route for the first time -- the fill address out into the banks' row decode, the 512-bit registered bank output back into the staging buffer's write fan-out, and the acquire/busy round trip -- plus whether 86 M10K + 112 DSP + ~48 K registers of placement pressure moves either half's critical path. `SYNTH-PENDING` |
 | P15 (**SUPERSEDED by P18** -- the datapath it measured is rebuilt as `l1_data_array`; its numbers stand as the compose-in-fabric baseline) | `synth_probe_line_port` (`line_port_net` at `BEAT_LANES = 8`) -- `rtl-line-port` | **ROUND 1 HARVESTED 2026-08-02: resources PASS, timing FAILS** -- 0 M10K / 0 DSP (rule 2 held), 9,553 ALM / 5,034 regs, slack **-6.18 ns** / TNS -14,958. The worst family launched entirely from the beat counter's two bits into `out_data_q`/`line_q` at ~11.8-12.2 ns: the `BEATS`:1 select over the wide operand record in series with the decode, the routing and the byte shaping. **ROUND 2 HARVESTED 2026-08-02:** the beat-group rank split (latency- and throughput-invariant) measured **9,739 ALM / 5,349 regs / 0 M10K / 0 DSP, slack -4.68 ns**; the rank cost exactly its register floor and the beat-counter family cleared, leaving the **gather read cone** as the worst (~10.6 ns as built). The campaign paused there pending the store-side architecture decision, which landed as compose-in-array (P16); the gather cone survives that rebuild unchanged and P18 is the resumed round 1 |
 | P18 | `synth_probe_l1_data_array` (`l1_data_array` at `BEAT_LANES = 8`, 256 lines x 128 B as 32 byte-enabled banks, with the compose tap loaded) -- `rtl-l1-data-array` | `l1_data_array/expected.json`: **M10K == 32**, DSP == 0, fitter Successful. **ROUND 1 HARVESTED 2026-08-05 -- ALL ASSERTIONS PASS: 32 M10K / 0 DSP / 8,638 ALM / 4,196 regs, slack -5.764 ns.** Both authored questions answered. (a) The storage, as a rule-2 assertion AND the wrapper's open AMBIGUITY 2: 32 x `prim_ram_sdp_be` 256x32 cost exactly 1 M10K each **with the output register bypassed** -- `byteena_a` survives it, no per-byte decomposition (P16 round 1's failure would have been 128 blocks at this scale) and no cross-block packing. (b) The logic, as the resumed lane<->line campaign: 8,638 vs P15's 9,739 ALM, register delta -1,153 -- the line register and its feedback loop were only ~1.1 K, so the byte-priority select, which compose-in-array keeps at full width, is the store compose's dominant cost. Timing is the campaign's open half: every top pair launched from the banks' flow-through read path into `out_data_q[*]` at ~9.4-9.7 ns data delay plus ~2.5 ns adverse block->fabric skew. **ROUND 2 SHIPPED 2026-08-05, RE-PROBE PENDING** (user call between the two +1-cycle remedies): banks to `OUTPUT_REG = 1` -- P16's fit-confirmed shape -- with the beat schedule shifted a cycle, so the result lands at `BEATS + 2` and the regrant moves to the penultimate fabric beat, leaving sustained throughput at one operation per `BEATS` cycles. It takes the flow-through Tco and its skew off the path at the source, and costs ~ +1,090 fabric registers of beat-pipeline staging (a fill's line source, the scatter write row, the operation controls and the result metadata) plus two `ROW_W` comparators in the `cmd_stall` cone. **ROUND 2 HARVESTED 2026-08-05 -- ALL ASSERTIONS PASS: 32 M10K / 0 DSP / 8,876 ALM / 5,359 regs, slack -4.192 ns**; the flow-through family cleared and the worst became the pure fabric gather cone. **ROUND 3 SHIPPED 2026-08-05, RE-PROBE PENDING** (user decision: take P15's rotate/extend rank): the fabric splits into FABRIC-A (word decode + one-hot AND-OR extraction + the whole store compose) and FABRIC-B (byte rotate + size/sign extend) across a narrow 330-flop mid-rank, at a further +1 cycle -- result at `BEATS + 3` -- with the regrant point, the cadence, the array-read lifetimes and the store turnaround unchanged. **ROUND 3 HARVESTED 2026-08-05 -- ALL PASS: 8,707 ALM / 5,647 regs, slack -2.540 ns; the gather cone CLEARED**, the store compose left as the worst family. **ROUND 4 (compose rank, user decision) HARVESTED 2026-08-05 -- ALL PASS: 8,890 ALM / 6,438 regs, slack -1.314 ns; the compose family CLEARED**, the rank held in fabric flops, the same-row/fill turnaround grown 2 -> 3 cycles as accepted. **ROUND 5 (the `SEL_TERM_LIVE` elaboration gate) HARVESTED 2026-08-05 -- ALL PASS: 8,910 ALM / 6,414 regs, slack -1.711 ns -- the closure evidence** (a smaller design 0.4 ns worse, violators rotated across unrelated shallow families: the placement-noise band). **GATE CLOSED 2026-08-05 (user decision): slack floor -2.0, asserted by `expected.json`; ~119 MHz achieved at the worst fit; 150 MHz closure re-opens at full-SM integration** Superseded by three later rounds, all harvested: the write-around narrowing 2026-08-08 (9,108 ALM / -1.712), the collision-contract AND-OR merge 2026-08-09 (9,608 / -1.204, area REFUTED at +519 entity ALM) and the **banked quarter walk 2026-08-09 -- 32 M10K / 0 MLAB / 0 DSP exact, probe 3,689 ALM / 5,106 regs, ENTITY 3,273.7 ALM / 4,372 comb ALUT (-5,791, -64%), slack -0.01 with ~2 ns of cushion over the floor and no violating path in the -40C report** (unit-section Fit block above for the full reading) |

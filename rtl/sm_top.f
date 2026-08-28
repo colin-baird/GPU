@@ -11,9 +11,10 @@
 # prim wrappers are each some member's storage or DSP path - prim_ram_sdp is the
 # GPRF's bank replicas, the instruction image, the SFU's table image, the L1's
 # arrays and TMEM's slices; prim_ram_sdp_be is the L1 data array's byte-enabled
-# banks; prim_ram_mlab is the reconvergence stacks, the MSHR file and the write
-# queue; prim_mult33_s_p3 / prim_mult18x2_s_p2 / prim_mult8_s_p2 are the
-# multiply unit's, the SFU's and the systolic array's DSP paths.
+# banks; prim_ram_mlab is the reconvergence stacks, the MSHR file, the write
+# queue and the scratchpad's SIMT decoupling FIFO ring; prim_mult33_s_p3 /
+# prim_mult18x2_s_p2 / prim_mult8_s_p2 are the multiply unit's, the SFU's and
+# the systolic array's DSP paths.
 core/dispatch_pkg.sv
 core/issue_pkg.sv
 core/lsu_pkg.sv
@@ -28,6 +29,7 @@ prim/prim_mult8_s_p2.sv
 common/prio_lowest_oh.sv
 common/pipe_delay.sv
 common/butterfly_net.sv
+common/fifo_mlab.sv
 common/fifo_reg.sv
 common/fifo_ram.sv
 core/gprf_file.sv

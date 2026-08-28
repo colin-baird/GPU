@@ -1,6 +1,6 @@
 // smem_unit — the SM-facing shared-memory scratchpad (spec §5.7). It owns the
 // storage (one smem_bank_array), the SIMT decoupling FIFO (one rtl/common
-// fifo_reg), the routability detector and the two butterfly networks that
+// fifo_mlab), the routability detector and the two butterfly networks that
 // route one queued warp access to the banks, the word-serial drain that
 // serializes an access the networks cannot route in one cycle, and the two
 // port-grant gates that hand the banks to the tensor streamer and the copy
@@ -136,7 +136,7 @@
 //
 // FIFO ADMISSION, ahead of everything below: an entry pushed at cycle p is
 // POPPABLE AT p+2 at the earliest. The entry itself is head-visible at p+1
-// (fifo_reg's registered head), but the pop also gates on the sidecar slot
+// (fifo_mlab's registered head), but the pop also gates on the sidecar slot
 // holding its verdict, and p+1 is the ARM CYCLE on which that verdict is
 // combined out of the detector's registered folds and written into the slot.
 // The whole schedule below is stated relative to the POP and is untouched by
@@ -369,7 +369,7 @@ module smem_unit #(
     input  logic                                              rst_n,
 
     // ---- SIMT push edge (REGISTERED forward: the AGU's flop outputs) -------
-    // fifo_push while fifo_full_q is ILLEGAL (the fifo_reg contract, carried
+    // fifo_push while fifo_full_q is ILLEGAL (the fifo_mlab contract, carried
     // up unguarded). fifo_size_q is the scheduler's occupancy gate.
     input  logic                                              fifo_push,
     input  smem_pkg::smem_fifo_entry_t                        fifo_entry,
@@ -592,8 +592,8 @@ module smem_unit #(
     // where they LAND decides whether the path closes: the fold cone ends at
     // the INTERMEDIATE rank below — ROUTE_PARTIAL_W flops the fitter can place
     // against the reductions that drive them — and not at a field of the
-    // 4 x 2,089 b queue array, whose slots are spread across the unit and sit
-    // behind the queue's own shift muxes. The few gates that turn the folds
+    // 4 x 2,089 b queue ring, whose write-data bits fan out across the 105
+    // memory LABs the ring is spread over. The few gates that turn the folds
     // into a verdict then run on the SIDECAR'S ARM CYCLE, in the slack the
     // admission distance already contained.
     logic [LANES*WIDX_W-1:0] push_lane_word;
@@ -618,11 +618,19 @@ module smem_unit #(
     // =====================================================================
     // The queue carries the BARE entry: the verdict travels beside it, in the
     // sidecar below, so the detector's cone never has to reach these slots.
+    //
+    // STORAGE FORM. The ring is one prim_ram_mlab of ceil(2089/20) = 105
+    // memory LABs, each holding FIFO_D = 4 of its 32 rows; the head is the
+    // only slot standing in flops, re-captured each cycle off the ring's
+    // asynchronous read port -- or straight from push_data on the empty-queue
+    // bypass, the one case where the slot being read is the slot being
+    // written. A record this wide at a depth this shallow is exactly the shape
+    // LUTRAM prices well and a flop file does not.
     logic               fifo_pop;
     logic               fifo_head_valid_q;
     logic [ENTRY_W-1:0] fifo_head_data_q;
 
-    // UNUSEDSIGNAL waiver: fifo_reg's free-running push counter serves
+    // UNUSEDSIGNAL waiver: fifo_mlab's free-running push counter serves
     // producers that compute in-flight totals; this unit gates on size_q and
     // full_q alone. Its low SC_PTR_W bits are also the sidecar's write pointer,
     // which is a cross-check on that mirror rather than a second copy of it.
@@ -630,19 +638,21 @@ module smem_unit #(
     logic [$clog2(FIFO_D+1):0] fifo_pushes_q;
     /* verilator lint_on UNUSEDSIGNAL */
 
-    // FIFO_EN_REPL: the entry-enable replication this queue asks for
-    // (fifo_reg's physical-only knob, behaviorally invisible at any value).
-    // The arithmetic that picks it: a slot is ENTRY_W = 2,089 bits, so a single
-    // ins_oh bit selects push data against the shift source at 2,089 LUT
-    // inputs, and a single pop decision enables the shift on the three
-    // non-tail slots' 6,267 flops. Four bands cut both to ~522 bits of load
-    // each — the step that brings the net into the range the fitter routes
-    // locally — for four copies of a CNT_W decrement and a FIFO_D-wide one-hot
-    // shift, a few ALMs. Eight bands would halve it again at twice the replica
-    // count, which the sub-nanosecond size of this family does not ask for.
+    // FIFO_EN_REPL: the head-capture replication this queue asks for
+    // (fifo_mlab's physical-only knob, behaviorally invisible at any value).
+    // The arithmetic that picks it: the head register is ENTRY_W = 2,089 bits
+    // and TWO nets steer every one of them — the capture enable (the queue is
+    // non-empty once this cycle resolves) and the bypass select (push_data
+    // against the ring's read port). Four bands split the head into that many
+    // equal-as-possible slices, each with its own `keep`-held copy of both
+    // cones, so each net drives ~522 loads instead of 2,089 — the step that
+    // brings them into the range the fitter routes locally — for four copies
+    // of a CNT_W occupancy compare and a push qualifier, a few ALMs. Eight
+    // bands would halve it again at twice the replica count, which the
+    // sub-nanosecond size of this family does not ask for.
     localparam int FIFO_EN_REPL = 4;
 
-    fifo_reg #(
+    fifo_mlab #(
         .WIDTH  (ENTRY_W),
         .DEPTH  (FIFO_D),
         .EN_REPL(FIFO_EN_REPL)
@@ -687,7 +697,7 @@ module smem_unit #(
     // reductions.
     //
     // THE ENTRY'S DIRECTION RIDES THE DET RANK (det_is_load_q) rather than
-    // being re-read from the queue: fifo_reg exposes its HEAD alone, and the
+    // being re-read from the queue: fifo_mlab exposes its HEAD alone, and the
     // slot being armed is not in general the head, so the pushed entry's
     // is_load bit has no other reader-visible source on the arm cycle.
     //
@@ -705,7 +715,7 @@ module smem_unit #(
     // THE MIRROR POINTERS. The sidecar is addressed by its own pair of
     // counters rather than by shifting alongside the queue: sc_wr_ptr_q
     // advances on every push, sc_rd_ptr_q on every pop. The invariant that
-    // makes that sound is fifo_reg's: the queue is strictly in-order and a pop
+    // makes that sound is fifo_mlab's: the queue is strictly in-order and a pop
     // never moves its write side, so the k-th push and the k-th pop name the
     // same slot on both sides and the mirrors cannot drift. (fifo_pushes_q's
     // low bits are sc_wr_ptr_q, available as a cross-check.) A push targets
@@ -1660,7 +1670,7 @@ module smem_unit #(
     // stable for the whole cycle, with no combinational path from any input.
     // Registering them would insert a cycle the sim does not have.
     // Quiescence needs no sidecar term: an entry whose verdict has not been
-    // announced yet is still HEAD-VALID, because fifo_reg registers head
+    // announced yet is still HEAD-VALID, because fifo_mlab registers head
     // validity at the push edge, one cycle ahead of the ready bit. The staged
     // cycle is therefore already covered by the conservative queue term.
     assign strm_port_busy_q       = busy_q &&  pend_is_load_q;

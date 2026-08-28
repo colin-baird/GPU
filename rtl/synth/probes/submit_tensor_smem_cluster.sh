@@ -3,7 +3,8 @@
 # Usage: submit_tensor_smem_cluster.sh [timeout-secs]   (default 14400)
 # The default timeout is the longest of any probe: this is the whole tensor
 # cluster (256 PEs over 112 DSP blocks + 54 M10K + the orchestrator) plus the
-# whole scratchpad (32 M10K + ~11.5 K FF), at full fitter effort.
+# whole scratchpad (32 M10K + 105 memory LABs + ~5.2 K FF), at full fitter
+# effort.
 # This script BLOCKS for the whole flow by design (resources/
 # quartus_synthesis_worker.md rule 2, via submit_common.sh: pty-holding ssh +
 # remote timeout under a per-job flock -- a second submission against this job
@@ -29,8 +30,10 @@ ssh quartus-vm "mkdir -p builds/${JOB}"
 rsync -a "${RTL_DIR}/core/tensor_pkg.sv" \
          "${RTL_DIR}/core/smem_pkg.sv" \
          "${RTL_DIR}/prim/prim_mult8_s_p2.sv" \
+         "${RTL_DIR}/prim/prim_ram_mlab.sv" \
          "${RTL_DIR}/prim/prim_ram_sdp.sv" \
          "${RTL_DIR}/common/pipe_delay.sv" \
+         "${RTL_DIR}/common/fifo_mlab.sv" \
          "${RTL_DIR}/common/fifo_reg.sv" \
          "${RTL_DIR}/common/butterfly_net.sv" \
          "${RTL_DIR}/common/fifo_ram.sv" \

@@ -9,8 +9,10 @@
 core/tensor_pkg.sv
 core/smem_pkg.sv
 prim/prim_mult8_s_p2.sv
+prim/prim_ram_mlab.sv
 prim/prim_ram_sdp.sv
 common/pipe_delay.sv
+common/fifo_mlab.sv
 common/fifo_reg.sv
 common/butterfly_net.sv
 common/fifo_ram.sv

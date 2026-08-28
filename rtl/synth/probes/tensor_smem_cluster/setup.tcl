@@ -23,8 +23,10 @@ set_global_assignment -name TOP_LEVEL_ENTITY synth_probe_tensor_smem_cluster
 set_global_assignment -name SYSTEMVERILOG_FILE tensor_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE smem_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_mult8_s_p2.sv
+set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_mlab.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_sdp.sv
 set_global_assignment -name SYSTEMVERILOG_FILE pipe_delay.sv
+set_global_assignment -name SYSTEMVERILOG_FILE fifo_mlab.sv
 set_global_assignment -name SYSTEMVERILOG_FILE fifo_reg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE butterfly_net.sv
 set_global_assignment -name SYSTEMVERILOG_FILE fifo_ram.sv

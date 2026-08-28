@@ -4,8 +4,9 @@
 # packages first, then prim -> common -> core). Hand-synced with any future
 # Quartus probe setup.tcl until the generator lands.
 core/smem_pkg.sv
+prim/prim_ram_mlab.sv
 prim/prim_ram_sdp.sv
-common/fifo_reg.sv
+common/fifo_mlab.sv
 common/butterfly_net.sv
 core/smem_bank_array.sv
 core/smem_route_detect.sv

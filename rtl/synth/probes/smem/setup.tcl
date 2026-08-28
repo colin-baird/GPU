@@ -32,8 +32,9 @@ set_global_assignment -name TOP_LEVEL_ENTITY synth_probe_smem
 set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
 set_global_assignment -name FITTER_AGGRESSIVE_ROUTABILITY_OPTIMIZATION ALWAYS
 set_global_assignment -name SYSTEMVERILOG_FILE smem_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_mlab.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_sdp.sv
-set_global_assignment -name SYSTEMVERILOG_FILE fifo_reg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE fifo_mlab.sv
 set_global_assignment -name SYSTEMVERILOG_FILE butterfly_net.sv
 set_global_assignment -name SYSTEMVERILOG_FILE smem_bank_array.sv
 set_global_assignment -name SYSTEMVERILOG_FILE smem_route_detect.sv
