@@ -10,9 +10,11 @@
 // limiter, §4.3).
 //   EX0 — face decode and the BROADCAST rank. It lands the operands —
 //     operand B WITH THE SRC2 SELECT ALREADY RESOLVED, so what the rank
-//     holds is the muxed operand, not rs2 beside a select — plus FOUR
-//     dont_merge-banded register copies of the remaining broadcast controls
-//     (imm, fn, cond, the jump select, the pc adders' results) into the e0_*
+//     holds is the muxed operand, not rs2 beside a select, and operand A
+//     BIT-REVERSED under an ARITH-class SLL, which is what lets EX1 run ONE
+//     shared right shifter per lane — plus FOUR dont_merge-banded register
+//     copies of the remaining broadcast controls (imm, fn, the SLL/SRA shift
+//     modes, cond, the jump select, the pc adders' results) into the e0_*
 //     rank; the stage exists to give the control/imm fan-out into 1,024 bits
 //     of datapath its own cycle (P35 rounds 3–6: ~9.5 ns of route from any
 //     launch topology). The rank also lands the FOUR BAND-PARTIAL JALR base
@@ -22,9 +24,10 @@
 //   EX1 — LANE COMPUTE. Every result CANDIDATE and every RAW compare is
 //     evaluated in parallel off BAND-LOCAL e0 flops — its datapath therefore
 //     starts from a band-local OPERAND, not from a mux — and each lands in
-//     its own e1_* rank slot: add/sub, the logic ops, the shifts, the
-//     band-copy pass-through (jump link / LUI / AUIPC), and the three
-//     compares. Nothing selects here; the fn/cond selects are PRE-DECODED
+//     its own e1_* rank slot: add/sub, the logic ops, the ONE shared shift
+//     (a single 33-bit arithmetic right shifter per lane serves SRL, SRA and
+//     — over EX0's reversed operand — SLL), the band-copy pass-through
+//     (jump link / LUI / AUIPC), and the three compares. Nothing selects here; the fn/cond selects are PRE-DECODED
 //     into banded one-hots and re-registered beside the candidates, so the
 //     wide fn result-select chain never stands behind the datapath that
 //     feeds it. The JALR target reduces and registers here too.
@@ -352,6 +355,46 @@ module alu_unit (
         end
     end
 
+    // Operand A, likewise resolved HERE: under an ARITH-class SLL the lane
+    // word is BIT-REVERSED on the way into the rank, which is the whole of
+    // the shared-shifter trick — SLL(a, s) == reverse(SRL(reverse(a), s)),
+    // so EX1 needs only the one right shifter (SRL/SRA share it directly
+    // through a fill bit) instead of a left shifter beside it.
+    //
+    // The reversal is CLASS-GATED, and the gate is LOAD-BEARING. Outside the
+    // arith class fn (op[3:0]) is a don't-care the unit is not entitled to
+    // assume any value of, while `a` is still a LIVE operand there: the
+    // branch class reads rs1 raw through the EX1 compares. An ungated
+    // reversal would corrupt a branch whose op[3:0] happened to read SLL.
+    //
+    // Reversing the rank itself is sound because e0_rs1_q has exactly ONE
+    // consumer: the lane operand `a`. Under an ARITH-class SLL every reader
+    // of `a` other than the shifter is a don't-care — the compares serve
+    // only the branch class and SLT/SLTU, and the addsub/logic/pass
+    // candidates are deselected by EX2's one-hot, which lands on SEL_SHIFT.
+    // The JALR base partials below read dp_rs1_q ahead of the rank, so they
+    // never see the reversed word.
+    //
+    // It lands in EX0 rather than EX1 because EX0 already carries a 2:1
+    // operand mux (opb) at this fan-out, while EX1's shift candidate is the
+    // unit's NEAREST timing family — a mux added there is spent where there
+    // is no slack to spend.
+    logic                 sll_rev;
+    logic [OPERAND_W-1:0] opa;
+    assign sll_rev = (cls == dispatch_pkg::ALU_CLS_ARITH)
+                     && (fn == dispatch_pkg::ALU_FN_SLL);
+
+    always_comb begin
+        opa = '0;
+        for (int unsigned i = 0; i < LANES; i++) begin
+            for (int unsigned k = 0; k < WORD_W; k++) begin
+                opa[i*WORD_W + k] = sll_rev
+                                        ? dp_rs1_q[i*WORD_W + (WORD_W - 1 - k)]
+                                        : dp_rs1_q[i*WORD_W + k];
+            end
+        end
+    end
+
     // TMEMRD row query, during EX0 — header note: the producer has the full
     // EX0→EX3 span for its read. The row is the ISSUE-RESOLVED effective row
     // off the sideband (§2.2/§2.5), never the bundle's raw literal.
@@ -416,6 +459,13 @@ module alu_unit (
     (* dont_merge *) logic [LANE_REPL-1:0][3:0]  e0_fn_x_q;
     (* dont_merge *) logic [LANE_REPL-1:0][2:0]  e0_cond_x_q;
     (* dont_merge *) logic [LANE_REPL-1:0]       e0_jmp_x_q;
+    // The two shift modes, pre-decoded band-local so EX1's shared shifter
+    // takes its fill bit and its output select from FLOPS — no fn compare
+    // stands in the shift path. Like e0_fn_x_q these are NOT class-gated:
+    // outside the arith class the shift candidate is discarded by EX2's
+    // one-hot, so a false SLL/SRA decode there is a don't-care.
+    (* dont_merge *) logic [LANE_REPL-1:0]       e0_sll_x_q;
+    (* dont_merge *) logic [LANE_REPL-1:0]       e0_sra_x_q;
 
     // The four JALR base partials. Deliberately NOT dont_merge and NOT named
     // with the _x_ infix: unlike the banded control copies above, these four
@@ -439,7 +489,7 @@ module alu_unit (
             e0_rd_q     <= dp_bundle_q.rd;
             e0_wb_q     <= dp_bundle_q.has_rd && (dp_bundle_q.rd != '0);
             e0_mask_q   <= dp_bundle_q.active_mask;
-            e0_rs1_q    <= dp_rs1_q;
+            e0_rs1_q    <= opa;
             e0_opb_q    <= opb;
             e0_branch_q <= is_branch;
             e0_jump_q   <= is_jump;
@@ -458,6 +508,8 @@ module alu_unit (
                 e0_fn_x_q[b]   <= fn;
                 e0_cond_x_q[b] <= cond;
                 e0_jmp_x_q[b]  <= is_jump;
+                e0_sll_x_q[b]  <= (fn == dispatch_pkg::ALU_FN_SLL);
+                e0_sra_x_q[b]  <= (fn == dispatch_pkg::ALU_FN_SRA);
             end
         end
     end
@@ -541,10 +593,6 @@ module alu_unit (
             logic [31:0] logic_l;
             logic [31:0] shift_l;
             logic [31:0] pass_l;
-            // Arithmetic right shift through a signed intermediate —
-            // replication/$signed is the portable spelling; apostrophe
-            // casts are outside the pinned subset (tensor_pe precedent).
-            logic signed [31:0] sra_l;
 
             assign a = e0_rs1_q[lane*WORD_W +: WORD_W];
             assign b = e0_opb_q[lane*WORD_W +: WORD_W];
@@ -557,7 +605,6 @@ module alu_unit (
             assign eq_v[lane]  = (a == b);
             assign lts_v[lane] = ($signed(a) < $signed(b));
             assign ltu_v[lane] = (a < b);
-            assign sra_l       = $signed(a) >>> b[4:0];
 
             assign addsub_l = (e0_fn_x_q[BAND] == dispatch_pkg::ALU_FN_SUB)
                                   ? (a - b) : (a + b);
@@ -570,12 +617,32 @@ module alu_unit (
                 endcase
             end
 
+            // ONE shifter per lane serves all three shifts. SRL and SRA are
+            // the same 33-bit arithmetic right shift under a fill bit; SLL
+            // is that shift bracketed by bit reversals — EX0 supplies the
+            // input reversal (see opa there), and the output reversal is the
+            // 2:1 select below. Level count on the shift candidate is the
+            // shifter plus one select, exactly what the three-way fn case it
+            // replaces cost. Both controls are band-local FLOPS, so no fn
+            // decode stands in this path. The shift amount is b[4:0] in both
+            // directions, and bit reversal is its own inverse, so the
+            // reversed path shifts by exactly the amount SLL asked for.
+            //
+            // Arithmetic right shift through a signed intermediate —
+            // $signed is the portable spelling; apostrophe casts are outside
+            // the pinned subset (tensor_pe precedent).
+            logic               sh_fill;
+            logic signed [32:0] sh_out;
+
+            assign sh_fill = e0_sra_x_q[BAND] && a[31];
+            assign sh_out  = $signed({sh_fill, a}) >>> b[4:0];
+
             always_comb begin
-                case (e0_fn_x_q[BAND])
-                    dispatch_pkg::ALU_FN_SRL: shift_l = a >> b[4:0];
-                    dispatch_pkg::ALU_FN_SRA: shift_l = sra_l;
-                    default:                  shift_l = a << b[4:0];
-                endcase
+                shift_l = '0;
+                for (int unsigned k = 0; k < WORD_W; k++) begin
+                    shift_l[k] = e0_sll_x_q[BAND] ? sh_out[WORD_W - 1 - k]
+                                                  : sh_out[k];
+                end
             end
 
             // The band-copy pass-through: the jump link and the two U-type
