@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Submit the P33 writeback-arbiter fit probe (synth_probe_wb_arbiter) to the
 # Quartus worker. THE QUESTION: what does the sec 4.7 six-source x 1,024-bit
-# one-hot winner mux actually cost in ALMs, and does it close 150 MHz
-# standalone? Resources are design rules (0 M10K / 0 MLAB / 0 DSP). Remedies
+# two-level one-hot winner mux actually cost in ALMs, and does it still close
+# 150 MHz standalone now that the write-port path carries the level-1/level-2
+# split (a routing lever: three arms, not six, reach the bank columns)? Resources are design rules (0 M10K / 0 MLAB / 0 DSP). Remedies
 # if the mux cone is red are pre-sketched in expected.json and are
 # schedule-free only — a mux RANK moves the sec 4.7 offset table and is a
 # user decision. Round history: round 1 pending.
@@ -13,7 +14,9 @@
 #   ./harvest.sh rtl-wb-arbiter wb_arbiter wb_arbiter/expected.json
 set -euo pipefail
 RTL_DIR=$(cd "$(dirname "$0")/../.." && pwd)
-JOB=rtl-wb-arbiter
+# WB_JOB=<job> overrides the job dir (round variants fit beside the baseline
+# in distinct dirs; the rev name and expected.json are unchanged).
+JOB=${WB_JOB:-rtl-wb-arbiter}
 REV=wb_arbiter
 TIMEOUT=${1:-2400}
 

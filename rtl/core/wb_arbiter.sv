@@ -68,6 +68,21 @@
 // cycle. The lattice drains the fixed first and the divide on the next
 // port-free cycle; neither can starve.
 //
+// THE WINNER FIELD MUX IS TWO-LEVEL, and the split is a placement statement,
+// not an arithmetic one. Level 1 merges the four faces that never reach the
+// register file directly — the three fixed units and the divide — into one
+// kept `fc_*` bundle, selected off those faces' own valids rather than off the
+// lattice, so the node carries no LDST dependence and the fitter is free to
+// place it among the execution units that drive it. Level 2 is a three-arm
+// one-hot AND-OR: gather, SMEM, and that one bundle. Only level 2's arms have
+// to reach the GPRF bank columns, so what converges on the write-port
+// neighbourhood is three 1,024-bit sources instead of six. The fields, the
+// grants, the lattice, the stall equation and the schedule are exactly what a
+// flat six-arm mux gives; only the netlist topology differs, which is the
+// quantity routing is decided by. The `keep` on `fc_*` is what makes it real —
+// unkept, synthesis folds the intermediate select back into the arms and the
+// fan-out re-converges.
+//
 // CLIENT FACES. Six, over the §4.7 source set:
 //   wbr_*  the gather file's load writeback — pin-for-pin
 //          lsu_gather_file's face (wbr_valid_q holds until wbr_accept;
@@ -237,22 +252,79 @@ module wb_arbiter #(
     endgenerate
     assign dv_nz = |dv_dest_q;
 
-    // ---- winner field mux: one-hot AND-OR over the six arms ----------------
-    // (the P33 watch cone: the arms' OPERAND_W into the write port).
+    // ---- winner field mux, level 1: the fixed-class bundle ------------------
+    // The three fixed faces and the divide face merge here, off their own
+    // faces under contract-derived one-hots rather than under the lattice, so
+    // this node has no dependence on the LDST faces and belongs physically
+    // beside the execution units that drive it.
+    //
+    // SOUNDNESS. `fx_valid` is one-hot-or-zero per logical cycle (the §4.3
+    // bitmap contract this module's lattice already rests on), so the three
+    // fixed arms never collide. The divide arm is admitted only when no fixed
+    // face is valid, which is exactly the only cycle the lattice can grant the
+    // divide: `w_div` carries `!fixed_present`, so `w_div` implies
+    // `fc_sel_dv`. Whenever the lattice grants fixed unit i, `fc_*` carries
+    // face i; whenever it grants the divide, `fc_*` carries the divide face.
+    // Level 2 therefore reads `fc_*` under one class winner term and produces
+    // the same fields a flat per-client mux would.
+    //
+    // THE `keep` IS LOAD-BEARING. Without it synthesis folds this select back
+    // into the individual arms, every arm's fan-out re-converges on the write
+    // port, and the two-level topology — the whole point, since only level 2's
+    // arms physically reach the GPRF bank columns — is gone from the netlist.
+    logic                                             fc_sel_dv;
+    (* keep = 1 *) logic [dispatch_pkg::WARP_W-1:0]    fc_warp;
+    (* keep = 1 *) logic [dispatch_pkg::DEST_W-1:0]    fc_dest;
+    (* keep = 1 *) logic [dispatch_pkg::LANES-1:0]     fc_mask;
+    (* keep = 1 *) logic [dispatch_pkg::OPERAND_W-1:0] fc_data;
+    logic                                             fc_arch;
+
+    assign fc_sel_dv = dv_valid_q && !fixed_present;
+    assign fc_arch   = (|(fx_valid & fx_nz)) || (fc_sel_dv && dv_nz);
+
+    always_comb begin
+        fc_warp = '0;
+        fc_dest = '0;
+        fc_mask = '0;
+        fc_data = '0;
+        for (int i = 0; i < dispatch_pkg::NUM_FIXED; i++) begin
+            if (fx_valid[i]) begin
+                fc_warp = fc_warp | fx_warp[i*dispatch_pkg::WARP_W +: dispatch_pkg::WARP_W];
+                fc_dest = fc_dest | fx_dest[i*dispatch_pkg::DEST_W +: dispatch_pkg::DEST_W];
+                fc_mask = fc_mask | fx_mask[i*dispatch_pkg::LANES +: dispatch_pkg::LANES];
+                fc_data = fc_data | fx_data[i*dispatch_pkg::OPERAND_W +: dispatch_pkg::OPERAND_W];
+            end
+        end
+        if (fc_sel_dv) begin
+            fc_warp = fc_warp | dv_warp_q;
+            fc_dest = fc_dest | dv_dest_q;
+            fc_mask = fc_mask | dv_mask_q;
+            fc_data = fc_data | dv_data_q;
+        end
+    end
+
+    // ---- winner field mux, level 2: one-hot AND-OR over the three arms ------
+    // (the P33 watch cone: these arms' OPERAND_W into the write port — they
+    // are the wires that end at the GPRF bank columns).
+    logic                               w_fc;
     logic                               win_valid;
     logic [dispatch_pkg::WARP_W-1:0]    win_warp;
     logic [dispatch_pkg::DEST_W-1:0]    win_dest;
     logic [dispatch_pkg::LANES-1:0]     win_mask;
     logic [dispatch_pkg::OPERAND_W-1:0] win_data;
 
+    // The fixed class's winner term. Its two disjuncts are mutually exclusive
+    // (`w_div` requires `!fixed_present`), and both are disjoint from
+    // `w_gather` / `w_smem` (both require `!ldst_present`).
+    assign w_fc = (|w_fixed) || w_div;
+
     // The write drive's enable: the winner exists AND its destination is
-    // architectural — the one-hot AND of each winner term with its client's
+    // architectural — the one-hot AND of each winner term with its arm's
     // pre-computed nonzero bit, still a single AND-OR level.
     logic win_arch;
     always_comb begin
-        win_valid = w_gather || w_smem || (|w_fixed) || w_div;
-        win_arch  = (w_gather && wbr_nz) || (w_smem && swb_nz)
-                    || (|(w_fixed & fx_nz)) || (w_div && dv_nz);
+        win_valid = w_gather || w_smem || w_fc;
+        win_arch  = (w_gather && wbr_nz) || (w_smem && swb_nz) || (w_fc && fc_arch);
         win_warp  = '0;
         win_dest  = '0;
         win_mask  = '0;
@@ -269,19 +341,11 @@ module wb_arbiter #(
             win_mask = win_mask | {dispatch_pkg::LANES{1'b1}};
             win_data = win_data | swb_data_q;
         end
-        for (int i = 0; i < dispatch_pkg::NUM_FIXED; i++) begin
-            if (w_fixed[i]) begin
-                win_warp = win_warp | fx_warp[i*dispatch_pkg::WARP_W +: dispatch_pkg::WARP_W];
-                win_dest = win_dest | fx_dest[i*dispatch_pkg::DEST_W +: dispatch_pkg::DEST_W];
-                win_mask = win_mask | fx_mask[i*dispatch_pkg::LANES +: dispatch_pkg::LANES];
-                win_data = win_data | fx_data[i*dispatch_pkg::OPERAND_W +: dispatch_pkg::OPERAND_W];
-            end
-        end
-        if (w_div) begin
-            win_warp = win_warp | dv_warp_q;
-            win_dest = win_dest | dv_dest_q;
-            win_mask = win_mask | dv_mask_q;
-            win_data = win_data | dv_data_q;
+        if (w_fc) begin
+            win_warp = win_warp | fc_warp;
+            win_dest = win_dest | fc_dest;
+            win_mask = win_mask | fc_mask;
+            win_data = win_data | fc_data;
         end
     end
 

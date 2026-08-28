@@ -1,10 +1,12 @@
 // synth_probe_wb_arbiter — standalone fit probe (P33) for the writeback
 // arbiter (spec sec 4.7): the single-winner priority lattice over the six
-// client faces, the one-hot AND-OR winner mux (~6 sources x 1,024 b into
-// the GPRF write drive — THE watch cone), the REGISTERED writeback stall
-// and its replica bank, and the registered cmt_*/was_frozen_q rank. The
-// sec 4.7 rank selection lives in the fixed units, which hand this module
-// one already-selected face each, so the lattice prices six arms.
+// client faces, the TWO-LEVEL one-hot AND-OR winner mux (level 1 merges the
+// four fixed-class faces into the kept fc_* bundle; level 2 is 3 sources x
+// 1,024 b into the GPRF write drive — THE watch cone), the REGISTERED
+// writeback stall and its replica bank, and the registered
+// cmt_*/was_frozen_q rank. The sec 4.7 rank selection lives in the fixed
+// units, which hand this module one already-selected face each, so the
+// lattice prices six arms over the two levels.
 //
 // WHAT THIS PROBE EXISTS TO ANSWER. Three things.
 //

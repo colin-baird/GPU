@@ -1,7 +1,8 @@
 # Quartus project setup for the WRITEBACK ARBITER fit probe (P33 —
-# `wb_arbiter` at the spec 4.7 shape: six client faces, the one-hot AND-OR
-# winner mux into the GPRF write drive, the combinational stall, the 42-bit
-# cmt rank).
+# `wb_arbiter` at the spec 4.7 shape: six client faces, the TWO-LEVEL one-hot
+# AND-OR winner mux into the GPRF write drive (four fixed-class faces merged
+# into the kept fc_* bundle, then three arms), the registered stall bank, the
+# 42-bit cmt rank).
 # Usage (on the worker, inside the job dir): quartus_sh -t setup.tcl
 # Sources are rsync'd flat; the file set is hand-synced to
 # rtl/synth_probe_wb_arbiter.f.

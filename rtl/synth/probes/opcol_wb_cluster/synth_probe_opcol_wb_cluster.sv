@@ -34,7 +34,8 @@
 // arbiter drives the write port) and P33's (every client face at a disjoint
 // offset of the data chain, so every winner-mux arm is a real independent
 // source; the fixed units select their own rank, so this composition sees
-// one face per fixed client and the mux prices six arms).
+// one face per fixed client, and the mux prices six arms across its two
+// levels).
 module synth_probe_opcol_wb_cluster (
     input  logic clk,
     input  logic rst_n,
