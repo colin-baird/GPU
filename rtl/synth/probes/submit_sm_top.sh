@@ -46,7 +46,10 @@
 # the A&E-only screen of 2026-08-22 on the A6). Harvest with:
 #   ./harvest.sh rtl-sm-top-a9 sm_top sm_top/expected.json
 set -euo pipefail
-RTL_DIR=$(cd "$(dirname "$0")/../.." && pwd)
+# RTL_DIR may be overridden so another tree (a worktree at a branch) fits
+# through this script; the .f list, the setup file and EXTRA_FILES all come
+# from that tree.
+RTL_DIR=${RTL_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}
 # JOB, SETUP_TCL and EXTRA_FILES may be overridden from the environment so two shapes of
 # the same node can fit IN PARALLEL in distinct job directories (each job dir
 # has its own lock, db/ and results/<job>/ target -- neither run can squash
