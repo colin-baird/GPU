@@ -129,7 +129,7 @@ constexpr uint32_t kGatherDest = 24;
 // bank this node passes through whole, and the floor its own elaboration guard
 // enforces. Every replica is a copy of one flop, so the only legal images are
 // all-zero and all-ones.
-constexpr int kStallRepl = 14;
+constexpr int kStallRepl = 25;
 constexpr uint32_t kStallBank = (1u << kStallRepl) - 1u;
 
 // ===========================================================================

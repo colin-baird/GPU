@@ -160,7 +160,7 @@ module sm_outer_cluster #(
     // map is absolute (header), so this is not a knob a node may narrow on its
     // own: the guard admits the collapsed single flop or a bank at least as
     // wide as this node's standalone default.
-    parameter int unsigned STALL_REPL        = 14
+    parameter int unsigned STALL_REPL        = 25
 ) (
     input  logic                                   clk,
     input  logic                                   rst_n,
@@ -412,6 +412,10 @@ module sm_outer_cluster #(
     localparam int unsigned WB_STALL_RECONV = 5;
     localparam int unsigned WB_STALL_MUL    = 6;
     localparam int unsigned WB_STALL_SFU    = 7;
+    // The two wide units' WB_SKID_REPL skid-select slices, past the ALU's
+    // (13..16) in the composition's absolute map.
+    localparam int unsigned WB_STALL_MUL_SKID = 17;
+    localparam int unsigned WB_STALL_SFU_SKID = 21;
 
     // Index selector: the absolute map above, or replica 0 when the bank has
     // collapsed to a single flop (header).
@@ -423,7 +427,7 @@ module sm_outer_cluster #(
     // slices its own indices and the tensor cluster's out of the same vector —
     // or it is the single collapsed flop. The floor is this node's standalone
     // width; every absolute index used at or below this level is inside it.
-    localparam int BAD_STALL_REPL = (STALL_REPL != 1 && STALL_REPL < 14) ? 1 : 0;
+    localparam int BAD_STALL_REPL = (STALL_REPL != 1 && STALL_REPL < 25) ? 1 : 0;
     generate
     if (BAD_STALL_REPL != 0) begin : g_stall_repl_guard
         sm_outer_cluster_stall_bank_must_cover_every_freeze_consumer u_static_assert ();
@@ -722,6 +726,20 @@ module sm_outer_cluster #(
     // the registered stall, each off its own replica — which is also what each
     // unit's face select is keyed on. Their `fx_*` faces fill the arbiter's two
     // remaining fixed-client slices.
+    // The wide units' skid-select slices of the bank, or the collapsed flop
+    // replicated when the bank is one bit.
+    logic [dispatch_pkg::WB_SKID_REPL-1:0] mul_stall_skid;
+    logic [dispatch_pkg::WB_SKID_REPL-1:0] sfu_stall_skid;
+    generate
+    if (STALL_REPL == 1) begin : g_skid_one
+        assign mul_stall_skid = {dispatch_pkg::WB_SKID_REPL{wb_stall_q[0]}};
+        assign sfu_stall_skid = {dispatch_pkg::WB_SKID_REPL{wb_stall_q[0]}};
+    end else begin : g_skid_bank
+        assign mul_stall_skid = wb_stall_q[WB_STALL_MUL_SKID +: dispatch_pkg::WB_SKID_REPL];
+        assign sfu_stall_skid = wb_stall_q[WB_STALL_SFU_SKID +: dispatch_pkg::WB_SKID_REPL];
+    end
+    endgenerate
+
 
     multiply_unit u_mul (
         .clk         (clk),
@@ -735,7 +753,8 @@ module sm_outer_cluster #(
         .fx_dest     (mul_fx_dest),
         .fx_mask     (mul_fx_mask),
         .fx_data     (mul_fx_data),
-        .wb_stall_q  (wb_stall_q[stall_idx(WB_STALL_MUL)])
+        .wb_stall_q      (wb_stall_q[stall_idx(WB_STALL_MUL)]),
+        .wb_stall_skid_q (mul_stall_skid)
     );
 
     sfu_unit u_sfu (
@@ -753,7 +772,8 @@ module sm_outer_cluster #(
         .fx_dest     (sfu_fx_dest),
         .fx_mask     (sfu_fx_mask),
         .fx_data     (sfu_fx_data),
-        .wb_stall_q  (wb_stall_q[stall_idx(WB_STALL_SFU)])
+        .wb_stall_q      (wb_stall_q[stall_idx(WB_STALL_SFU)]),
+        .wb_stall_skid_q (sfu_stall_skid)
     );
 
 endmodule

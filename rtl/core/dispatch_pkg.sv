@@ -72,6 +72,13 @@ package dispatch_pkg;
     localparam int GPRF_ADDR_W = WARP_W + DEST_W;        // 8
     // One warp-wide operand vector: lane i at [i*WORD_W +: WORD_W].
     localparam int OPERAND_W   = LANES * WORD_W;         // 1024
+    // The §4.7 freeze's skid-select replicas per wide fixed unit: the
+    // arbiter's stall bank carries this many extra copies for each of the
+    // ALU, multiply and SFU units, one per LANES/WB_SKID_REPL-lane band of
+    // the unit's presented writeback face, so no single replica steers the
+    // whole OPERAND_W-bit skid select. Physical only; every copy carries the
+    // same value on every cycle.
+    localparam int unsigned WB_SKID_REPL = 4;
 
     // ---- execution units (spec §4.5/§4.6) ----------------------------------
     // Mirrors the sim's ExecUnit enum order (gpu_sim/types.h) so trace-record

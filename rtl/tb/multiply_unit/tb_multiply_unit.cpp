@@ -165,6 +165,7 @@ void tick(Vmultiply_unit& dut) {
 // settles the face, which is combinational on it.
 void stall(Vmultiply_unit& dut, bool frozen) {
     dut.wb_stall_q = frozen ? 1 : 0;
+    dut.wb_stall_skid_q = frozen ? 0xF : 0;   // every replica carries the one stall
     dut.eval();
 }
 
@@ -172,6 +173,7 @@ void reset(Vmultiply_unit& dut) {
     dut.rst_n = 0;
     dut.dp_valid_q = 0;
     dut.wb_stall_q = 0;
+    dut.wb_stall_skid_q = 0;
     g_face_guard.reset();
     tick(dut);
     tick(dut);

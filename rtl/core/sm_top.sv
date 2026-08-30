@@ -287,7 +287,8 @@ module sm_top #(
     // 1, the collapsed single flop. Behaviourally identical either way: every
     // replica carries the same bit on every cycle.
     parameter int unsigned STALL_REPL =
-        13 + (tensor_pkg::TENSOR_ARRAY_DIM + 5
+        13 + 3 * dispatch_pkg::WB_SKID_REPL
+           + (tensor_pkg::TENSOR_ARRAY_DIM + 5
               + (2 * tensor_pkg::TENSOR_STAGE_PAIR_SLOTS + 1))
 ) (
     input  logic                                   clk,
@@ -598,13 +599,15 @@ module sm_top #(
     // `wb_arbiter`'s registered stall, one identical replica per freeze-domain
     // consumer in the whole composition. The index map is absolute: 0..4 are
     // `issue_cluster`'s, 5..7 `sm_outer_cluster`'s, 8..12 this node's scalar
-    // consumers, and 13 upward the tensor cluster's contiguous slice.
+    // consumers, 13..24 the three wide units' WB_SKID_REPL-wide skid-select
+    // slices (ALU, multiply, SFU), and 25 upward the tensor cluster's
+    // contiguous slice.
     localparam int unsigned WB_STALL_LSU_SHIM    = 8;
     localparam int unsigned WB_STALL_TENSOR_SHIM = 9;
     localparam int unsigned WB_STALL_COPY_SHIM   = 10;
     localparam int unsigned WB_STALL_COPY        = 11;
     localparam int unsigned WB_STALL_TMROW_RET   = 12;
-    localparam int unsigned WB_STALL_TENSOR      = 13;
+    localparam int unsigned WB_STALL_TENSOR      = 25;
 
     // The tensor cluster's slice width, and the bank width the whole map
     // needs. `tensor_core_cluster` guards the first against its own FREEZE

@@ -80,7 +80,7 @@ module synth_probe_issue_cluster (
     // The cluster's own replica count: one stall flop per in-cluster
     // freeze-domain consumer (`issue_cluster`'s default and its elaboration
     // floor). This probe is where that bank is priced.
-    localparam int unsigned STALL_REPL        = 14;
+    localparam int unsigned STALL_REPL        = 17;
 
     localparam int unsigned TSZ_W = $clog2(TENSOR_FIFO_DEPTH + 1);      // 8
     localparam int unsigned TPU_W = $clog2(TENSOR_FIFO_DEPTH + 1) + 1;  // 9

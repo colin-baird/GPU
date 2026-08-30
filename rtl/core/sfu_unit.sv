@@ -486,7 +486,14 @@ module sfu_unit #(
     // registered at its source and consumed here the cycle after the
     // equation was true; asserted = this cycle's edge is frozen, gating
     // every register and every enable).
-    input  logic                                   wb_stall_q
+    input  logic                                   wb_stall_q,
+    // The freeze's skid-select replicas (REGISTERED backward: WB_SKID_REPL
+    // more copies of the same one-rank stall, one per eight-lane band of the
+    // presented face). The data and mask selects read their band's copy so
+    // that no replica steers more than a band of the 1,024-bit face; the
+    // control fields read `wb_stall_q`. Same value on every cycle — invisible
+    // to the contract.
+    input  logic [dispatch_pkg::WB_SKID_REPL-1:0]  wb_stall_skid_q
 );
 
     // Geometry aliases (no import — the frontend-intersection subset,
@@ -1845,8 +1852,19 @@ module sfu_unit #(
     assign fx_valid_x = wb_stall_q ? fxs_valid_q : fx_valid_q;
     assign fx_warp_x  = wb_stall_q ? fxs_warp_q  : fx_warp_q;
     assign fx_dest_x  = wb_stall_q ? fxs_dest_q  : fx_dest_q;
-    assign fx_mask_x  = wb_stall_q ? fxs_mask_q  : fx_mask_q;
-    assign fx_data_x  = wb_stall_q ? fxs_data_q  : fx_data_q;
+    // The wide selects, one band per skid replica (the port's note).
+    localparam int unsigned SKID_BAND_MASK = dispatch_pkg::LANES     / dispatch_pkg::WB_SKID_REPL;
+    localparam int unsigned SKID_BAND_BITS = dispatch_pkg::OPERAND_W / dispatch_pkg::WB_SKID_REPL;
+    always_comb begin
+        for (int unsigned b = 0; b < dispatch_pkg::WB_SKID_REPL; b++) begin
+            fx_mask_x[b*SKID_BAND_MASK +: SKID_BAND_MASK] = wb_stall_skid_q[b]
+                ? fxs_mask_q[b*SKID_BAND_MASK +: SKID_BAND_MASK]
+                : fx_mask_q[b*SKID_BAND_MASK +: SKID_BAND_MASK];
+            fx_data_x[b*SKID_BAND_BITS +: SKID_BAND_BITS] = wb_stall_skid_q[b]
+                ? fxs_data_q[b*SKID_BAND_BITS +: SKID_BAND_BITS]
+                : fx_data_q[b*SKID_BAND_BITS +: SKID_BAND_BITS];
+        end
+    end
     assign fx_valid = fx_valid_x;
     assign fx_warp  = fx_warp_x;
     assign fx_dest  = fx_dest_x;

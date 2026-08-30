@@ -108,7 +108,7 @@ module issue_cluster #(
     // below pins would put a consumer's index out of range; 1 is the separate
     // legal shape, the collapsed single flop. Behaviourally identical for any
     // legal value — the replicas always carry the same bit.
-    parameter int unsigned STALL_REPL        = 14
+    parameter int unsigned STALL_REPL        = 17
 ) (
     input  logic                                   clk,
     input  logic                                   rst_n,
@@ -395,6 +395,11 @@ module issue_cluster #(
     localparam int unsigned WB_STALL_ALU   = 2;
     localparam int unsigned WB_STALL_DIV   = 3;
     localparam int unsigned WB_STALL_TMROW = 4;
+    // The ALU's WB_SKID_REPL skid-select replicas, a contiguous slice past
+    // the whole composition's scalar consumers (the map: 0..4 here, 5..7 and
+    // 17..24 `sm_outer_cluster`'s, 8..12 `sm_top`'s scalars, 13..16 this
+    // slice, 25 upward the tensor cluster's).
+    localparam int unsigned WB_STALL_ALU_SKID = 13;
 
     // Index selector: the absolute map above, or replica 0 when the bank has
     // collapsed to a single flop (header).
@@ -407,7 +412,7 @@ module issue_cluster #(
     // theirs out of the same vector — or it is the single collapsed flop.
     // The floor is this node's standalone width; every absolute index the
     // composition uses at or below this level is inside it.
-    localparam int BAD_STALL_REPL = (STALL_REPL != 1 && STALL_REPL < 14) ? 1 : 0;
+    localparam int BAD_STALL_REPL = (STALL_REPL != 1 && STALL_REPL < 17) ? 1 : 0;
     generate
     if (BAD_STALL_REPL != 0) begin : g_stall_repl_guard
         issue_cluster_stall_bank_must_cover_every_freeze_consumer u_static_assert ();
@@ -714,6 +719,17 @@ module issue_cluster #(
         .d   (tmrow_q),
         .q   (tmrow_dp_q)
     );
+    // The ALU's skid-select slice of the bank, or the collapsed flop
+    // replicated when the bank is one bit.
+    logic [dispatch_pkg::WB_SKID_REPL-1:0] alu_stall_skid;
+    generate
+    if (STALL_REPL == 1) begin : g_alu_skid_one
+        assign alu_stall_skid = {dispatch_pkg::WB_SKID_REPL{wb_stall_q[0]}};
+    end else begin : g_alu_skid_bank
+        assign alu_stall_skid = wb_stall_q[WB_STALL_ALU_SKID +: dispatch_pkg::WB_SKID_REPL];
+    end
+    endgenerate
+
 
     alu_unit u_alu (
         .clk                  (clk),
@@ -746,6 +762,7 @@ module issue_cluster #(
         .fx_mask              (alu_fx_mask),
         .fx_data              (alu_fx_data),
         .wb_stall_q           (wb_stall_q[stall_idx(WB_STALL_ALU)]),
+        .wb_stall_skid_q      (alu_stall_skid),
         .was_frozen_q         (was_frozen_q)
     );
 

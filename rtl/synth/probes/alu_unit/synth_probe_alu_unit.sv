@@ -196,6 +196,7 @@ module synth_probe_alu_unit (
         .fx_mask       (fx_mask),
         .fx_data       (fx_data),
         .wb_stall_q    (stall_q),
+        .wb_stall_skid_q ({dispatch_pkg::WB_SKID_REPL{stall_q}}),
         .was_frozen_q  (was_st_q)
     );
 

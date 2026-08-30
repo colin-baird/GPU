@@ -163,7 +163,8 @@ module synth_probe_dsp_pressure3 (
         .fx_dest     (m_fx_dest),
         .fx_mask     (m_fx_mask),
         .fx_data     (m_fx_data),
-        .wb_stall_q  (m_stall_q)
+        .wb_stall_q  (m_stall_q),
+        .wb_stall_skid_q ({dispatch_pkg::WB_SKID_REPL{m_stall_q}})
     );
 
     // ---- DUT 2: the SFU unit ------------------------------------------------
@@ -189,7 +190,8 @@ module synth_probe_dsp_pressure3 (
         .fx_dest     (s_fx_dest),
         .fx_mask     (s_fx_mask),
         .fx_data     (s_fx_data),
-        .wb_stall_q  (s_stall_q)
+        .wb_stall_q  (s_stall_q),
+        .wb_stall_skid_q ({dispatch_pkg::WB_SKID_REPL{s_stall_q}})
     );
 
     // ---- DUT 3: the tensor array -------------------------------------------

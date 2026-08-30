@@ -165,6 +165,7 @@ void reset(Valu_unit& dut) {
     dut.tmrow_dp_q = 0;
     dut.nwarps_q = kLaunchedWarps;
     dut.wb_stall_q = 0;
+    dut.wb_stall_skid_q = 0;
     dut.was_frozen_q = 0;
     tick(dut);
     tick(dut);
@@ -183,6 +184,7 @@ class FreezePair {
 
     void stand(bool frozen) {
         dut_->wb_stall_q = frozen ? 1 : 0;
+        dut_->wb_stall_skid_q = frozen ? 0xF : 0;   // every replica carries the one stall
         dut_->was_frozen_q = prev_ ? 1 : 0;
         prev_ = frozen;
     }

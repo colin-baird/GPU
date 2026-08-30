@@ -15,6 +15,14 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### The §4.7 stall bank grows twelve skid-select replicas (`WB_SKID_REPL` = 4 per wide unit: ALU, multiply, SFU each take a `wb_stall_skid_q` band vector for their 1,024-bit skid select) — physical only, SYNTH-PENDING on Quartus
+- **Date:** 2026-08-30
+- **Commit:** (this change)
+- **What changed:** `alu_unit` / `multiply_unit` / `sfu_unit` gain `wb_stall_skid_q[WB_SKID_REPL-1:0]`; the data and mask arms of their presented-face 2:1 (`fx_data_x`, `fx_mask_x`) read one replica per eight-lane band while the control fields keep `wb_stall_q`. The composition's absolute replica map gains indices 13..24 (`issue_cluster` default 14 → 17, `sm_outer_cluster` 14 → 25, `sm_top` 39 → 51; the tensor slice moves to 25). Every replica carries the same value on every cycle; the unit TBs drive all bits equal and every gate is green.
+- **Why untested (what is owed):** the whole-SM Vivado census's WB stall → GPRF write-port family (each replica steering a 1,000-load skid select, 0.9 ns on the first hop) motivated it; the Cyclone V effect — +12 flops, the units' skid mux fan-in split four ways — is unfitted.
+- **SYNTH-PENDING:** P35 / P36 / P40 (the three units), P44 (`issue_cluster`) and P48 (`sm_top`) same-tree re-fits against their pre-banding rounds: register count +4 per unit, the skid family no worse.
+- **Test priority:** low (physical only; the contract is unchanged)
+
 ### `fifo_mlab` head capture off a REGISTERED ring address (the pop steers the capture enable only), and the Vivado attribute port (`dont_touch` beside every `dont_merge` / `keep`) — cycle-identical, SYNTH-PENDING on Quartus
 - **Date:** 2026-08-30
 - **Commit:** (this change)

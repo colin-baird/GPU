@@ -182,7 +182,7 @@ constexpr int kEligLead = 1;
 // `issue_cluster`'s stall-replica bank width (its STALL_REPL default, which is
 // the composition's freeze-consumer count). Every bit is one flop's replica of
 // the same equation, so the whole bank is 0 or all-ones on every cycle.
-constexpr int kStallRepl = 14;
+constexpr int kStallRepl = 17;
 
 // ---- unit-local op encodings (dispatch_pkg's, restated) --------------------
 // ALU: op[9:8] = class (0 = ARITH), op[4] = second source is imm, op[3:0] =
