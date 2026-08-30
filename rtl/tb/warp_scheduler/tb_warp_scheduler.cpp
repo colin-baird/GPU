@@ -2290,8 +2290,10 @@ TEST_CASE("WarpScheduler: the release waits for the scratchpad store path to dra
           "[rtl][warp_scheduler]") {
     // §5.7's RTL note: the release must not outrun an arrived warp's SHSTs
     // draining toward the banks. The arrived bitmask alone does not provide
-    // it, so the release ANDs the unit's quiescence — LIVE, at the point of
-    // use, so the release fires on the very cycle the path goes quiet.
+    // it, so the release ANDs a ONE-CYCLE SAMPLE of the unit's quiescence
+    // pin: the release fires on the cycle AFTER the path goes quiet, never
+    // on the cycle itself (the sample is stale only in the safe direction —
+    // a store the pin covers was at the FIFO's head a cycle earlier).
     Pair p;
     p.d.sm_store_path_quiescent_q = 0;
     p.no_heads();
@@ -2306,8 +2308,13 @@ TEST_CASE("WarpScheduler: the release waits for the scratchpad store path to dra
     CHECK(p.popped() == false);
     for (int w = 0; w < kNumWarps; w++) DIAG_EXPECT(p, w, ISO_AT_BARRIER);
 
-    // The path drains; the release fires on that cycle's selection.
+    // The path drains. The cycle it does, the sampled pin still reads busy:
+    // no release. The cycle after, the sample has caught up and the release
+    // fires on that cycle's selection.
     p.d.sm_store_path_quiescent_q = 1;
+    p.cycle();
+    CHECK(p.popped() == false);
+    for (int w = 0; w < kNumWarps; w++) DIAG_EXPECT(p, w, ISO_AT_BARRIER);
     p.cycle();
     CHECK(p.popped());
 }

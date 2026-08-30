@@ -1665,8 +1665,8 @@ module warp_scheduler #(
     // The predicate is SM-GLOBAL and therefore stricter than §5.7 demands: it
     // waits on every warp's shared traffic, not just the candidate's own. That
     // is conservative in the safe direction, and it is the same wire the §4.9
-    // barrier release already reads, so the obligation costs no new producer
-    // face.
+    // barrier release reads (through a one-cycle sample of its own, argued at
+    // the release), so the obligation costs no new producer face.
     logic tsmem_ok_a_d;
     assign tsmem_ok_a_d = smem_path_empty_a && sm_store_path_quiescent_q;
 
@@ -2389,13 +2389,38 @@ module warp_scheduler #(
     // no select at all: the one-bit choice between the two polarities is a
     // 2:1 of three flops at the head of the cycle they describe (the same
     // value the select-then-register form produced, moved across the
-    // register so the release is no endpoint of the select recurrence). Only
-    // the §5.7 quiescence term stays live, because it is a producer's pin
-    // and not ours to predict — one AND at the point of use.
+    // register so the release is no endpoint of the select recurrence). The
+    // §5.7 quiescence term is a producer's pin and not ours to predict, so
+    // it is SAMPLED: the release reads the pin's value from the PREVIOUS
+    // cycle, one AND at the point of use off a flop of this stage's own.
+    //
+    // WHY ONE CYCLE OF STALENESS IS SOUND HERE. The pin exists for the
+    // served-and-write-pipe tail: a store the scratchpad has popped whose
+    // bank write is still walking `wr_pipe_q`. Any store in that tail on the
+    // release cycle E was head-valid, or being served, or in the pipe on
+    // E-1 — a store cannot enter the tail without first standing at the
+    // FIFO's head — so the sampled pin reads NON-quiescent for it and the
+    // release waits: the sample can be stale only in the safe direction
+    // for everything the pin covers. What the sample can miss is a store
+    // that ENTERS the FIFO on E itself, and that store is covered by the
+    // shared path's in-order FIFO, not by the pin: it issued before E, so
+    // every load a released warp issues from E+1 queues behind it and
+    // cannot read the banks ahead of its write. The cost is at most one
+    // cycle, only when the path goes quiescent on the very cycle the last
+    // warp's arrival completes the count.
+    logic sq_q;
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            sq_q <= 1'b0;
+        end else begin
+            sq_q <= sm_store_path_quiescent_q;
+        end
+    end
+
     logic rel_eq;
     logic barrier_release;
     assign rel_eq          = (|arr_oh_q) ? eq_arr_q : eq_noarr_q;
-    assign barrier_release = rel_eq && sm_store_path_quiescent_q;
+    assign barrier_release = rel_eq && sq_q;
 
     logic [NUM_WARPS-1:0] barrier_scan;
     assign barrier_scan = barrier_release ? {NUM_WARPS{1'b0}} : barrier_arrived_q;
