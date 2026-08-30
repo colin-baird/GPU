@@ -371,6 +371,7 @@ summary lines of the form `N Infos, 0 Warnings, 0 Critical Warnings and
 | `Killed` in `run.log`, `.flow.done` `status=137`, `journalctl -k` shows `Out of memory: Killed process … (vivado)` | Too many threads for the RAM: one ~3 GB helper process per thread under Rosetta | Re-run with `VIVADO_THREADS=1` or `2`; the 8-thread ladder is for unit probes |
 | Local submit task exits 137 after exactly 10 min, flow keeps running or dies with it | The agent harness caps a foreground/background Bash call at 10 min and kills the pty-holding `ssh` | Launch hours-long jobs detached: `setsid nohup ./submit_<x>.sh > <log> 2>&1 < /dev/null &`, then watch the worker's `run.log` |
 | Submission refused, exit 9 | Admission control: 2 Vivado flows already, or RAM below the floor | Wait, or `VIVADO_RAM_FLOOR_MB` if you know better |
+| `run.log` frozen at a 4 KiB boundary mid-line, local submit ends with `flow.sh: echo: I/O error`, `.flow.done` exists but is EMPTY | The VM's root disk is full (measured 2026-08-30: 22 GB of `/var/log/syslog` from a desktop app's error loop, not from the flows) — every write in the flow fails, including the marker's | `df -h ~` before launching a long job; free space (`sudo truncate -s 0 /var/log/syslog`, `journalctl --vacuum-size=…`) and re-submit. An empty marker is NOT a completion: the harvest refuses it (`status=0` is required), and a poll must test the marker's content, not its existence |
 
 ## Simulation
 
