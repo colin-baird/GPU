@@ -131,6 +131,11 @@ module tensor_stage_mut #(
     // candidate. str_ready is the start gate; str_ready_next3 is it THREE
     // cycles early, for the read-index lead the three-cycle read-out requires.
     output logic                                    str_valid,
+    // str_valid's QUEUED half — the admit queue's head-valid flop alone,
+    // without the same-cycle head-bypass. The sequencer's start-gap report
+    // reads it so that the SMEM request condition stays a function of
+    // committed state (tensor_seq's header, the TMEMZ derivation).
+    output logic                                    str_queued,
     output tensor_pkg::tensor_cmd_t                 str_cmd,
     output logic [$clog2(SLOTS)-1:0]                str_w_slot,
     output logic [$clog2(SLOTS)-1:0]                str_a_slot,
@@ -455,6 +460,7 @@ module tensor_stage_mut #(
     assign aq_pop       = str_take_fire && aq_head_valid_q;
 
     assign str_valid     = aq_head_valid_q || admit_bypass;
+    assign str_queued    = aq_head_valid_q;
     assign str_cmd       = aq_head_valid_q ? aq_cmd       : seq_cmd_q;
     assign str_w_slot    = aq_head_valid_q ? aq_slot      : w_alloc_q;
     // The pair slot addresses both stores; the port stays distinct because the

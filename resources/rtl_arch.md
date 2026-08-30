@@ -1038,7 +1038,13 @@ equal by construction the split is physical only: no contract in this node depen
   this edge -- pure wiring off the array's output flops, the only place the two widths meet.
 - **`start_gap` is the one cross-unit wire that exists only because these two units are composed** --
   each is self-consistent alone. See the header section `THE START-CURSOR GAP, AND WHY IT IS A
-  CLUSTER-LEVEL EDGE`.
+  CLUSTER-LEVEL EDGE`. Its TMEMZ take-cycle term reads `tensor_stage`'s `str_queued` (the admit
+  queue's head-valid flop -- `str_valid` without its same-cycle head-bypass) rather than
+  `str_valid`: a bypass-presented TMEMZ take goes unreported, and needs no report, because on that
+  cycle the op at the stage's arrival head is the bypassed TMEMZ itself and the TMEMLD request clause
+  the gap qualifies is already false. What the choice buys is that the SMEM request condition, and
+  therefore the scratchpad's combinational acquire wire, is a function of committed state rather
+  than of the stage's live admit cone (`tensor_seq`'s header, the per-class derivation).
 - **The overwrite-data mux is the node's only logic**: `tensor_drain` supplies a payload *selector*
   because the two sources sit on opposite sides of it -- an all-zero row for TMEMZ, the streamer's
   burst return for TMEMLD, composed into the full 1,024-bit TMEM row from `tensor_stage`'s held

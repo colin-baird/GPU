@@ -164,6 +164,7 @@ class Tb {
         dut_.rst_n = 0;
         dut_.stall = 0;
         dut_.str_valid = 0;
+        dut_.str_queued = 0;
         dut_.str_cmd = 0;
         dut_.str_w_slot = 0;
         dut_.str_a_slot = 0;
@@ -212,6 +213,9 @@ class Tb {
         const Comb want_comb = model_.comb(in, stall);
 
         dut_.str_valid = in.str_valid ? 1 : 0;
+        // The harness presents only QUEUED ops (there is no admit queue to
+        // bypass here), so the queued view is the valid view.
+        dut_.str_queued = in.str_valid ? 1 : 0;
         fifo_tb::assign_port(dut_.str_cmd, in.str_cmd.packed());
         dut_.str_w_slot = static_cast<uint8_t>(in.str_w_slot);
         dut_.str_a_slot = static_cast<uint8_t>(in.str_a_slot);

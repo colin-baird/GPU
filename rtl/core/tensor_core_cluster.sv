@@ -459,6 +459,7 @@ module tensor_core_cluster #(
 
     // ---- operand staging buffer + SMEM streamer ----------------------------
     logic                    str_valid;
+    logic                    str_queued;
     tensor_pkg::tensor_cmd_t str_cmd;
     logic [SLOT_W-1:0]       str_w_slot;
     logic [SLOT_W-1:0]       str_a_slot;
@@ -491,6 +492,7 @@ module tensor_core_cluster #(
         .seq_cmd_q         (seq_cmd_q),
         .inflight_full_q   (inflight_full_q),
         .str_valid         (str_valid),
+        .str_queued        (str_queued),
         .str_cmd           (str_cmd),
         .str_w_slot        (str_w_slot),
         .str_a_slot        (str_a_slot),
@@ -546,6 +548,7 @@ module tensor_core_cluster #(
         .clk            (clk),
         .rst_n          (rst_n),
         .str_valid      (str_valid),
+        .str_queued     (str_queued),
         .str_cmd        (str_cmd),
         .str_w_slot     (str_w_slot),
         .str_a_slot     (str_a_slot),

@@ -121,6 +121,12 @@ module tensor_seq_mut #(
     input  logic                                    str_valid,
     input  tensor_pkg::tensor_cmd_t                 str_cmd,
     /* verilator lint_on UNUSEDSIGNAL */
+    // The admitted-op view's QUEUED half (REGISTERED forward: tensor_stage's
+    // admit-queue head-valid flop): str_valid without its same-cycle
+    // head-bypass term. Read by `start_gap`'s TMEMZ clause alone, so that
+    // the SMEM request condition it qualifies is a function of committed
+    // state — see the per-class derivation in the header.
+    input  logic                                    str_queued,
     input  logic [$clog2(SLOTS)-1:0]                str_w_slot,
     input  logic [$clog2(SLOTS)-1:0]                str_a_slot,
     input  logic                                    str_ready_next3,
@@ -579,7 +585,8 @@ module tensor_seq_mut #(
     // disagreement with the timing model, which recomputes this condition on
     // every evaluate.
     assign start_gap = tmma_take
-                    || (cand_tmemz && move_go)
+                    || (str_queued && (str_cmd.op == tensor_pkg::TENSOR_OP_TMEMZ)
+                        && (comp_cnt_q <= COMP_LEAD))
                     || (|done_pipe_q);
 
     always_ff @(posedge clk) begin

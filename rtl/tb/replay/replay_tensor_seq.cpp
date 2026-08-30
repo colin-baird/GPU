@@ -184,6 +184,7 @@ struct Dut {
     void drive_view(bool valid, uint64_t cmd, unsigned w_slot, unsigned a_slot,
                     bool ready2) {
         core.str_valid = valid ? 1 : 0;
+        core.str_queued = valid ? 1 : 0;   // the trace's admitted view is the queued view
         core.str_cmd = cmd;
         core.str_w_slot = static_cast<uint8_t>(w_slot);
         core.str_a_slot = static_cast<uint8_t>(a_slot);

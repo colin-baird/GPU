@@ -250,6 +250,7 @@ ScenarioResult run_scenario(const Scenario& scenario, uint32_t seed,
 
     callbacks.drive = [&](Vtensor_seq& dut, const Inputs& in) {
         dut.str_valid = in.str_valid ? 1 : 0;
+        dut.str_queued = in.str_valid ? 1 : 0;   // no admit-queue bypass in this harness
         dut.str_cmd = in.str_cmd.packed();
         dut.str_w_slot = static_cast<uint8_t>(in.str_w_slot);
         dut.str_a_slot = static_cast<uint8_t>(in.str_a_slot);

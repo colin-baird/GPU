@@ -173,6 +173,7 @@ module synth_probe_tensor_stage (
 
     // ---- DUT --------------------------------------------------------------
     logic                str_valid;
+    logic                str_queued;
     tensor_pkg::tensor_cmd_t str_cmd;
     logic [SLOT_W-1:0]   str_w_slot;
     logic [SLOT_W-1:0]   str_a_slot;
@@ -208,6 +209,7 @@ module synth_probe_tensor_stage (
         .seq_cmd_q         (seq_cmd_q),
         .inflight_full_q   (inflight_full_q),
         .str_valid         (str_valid),
+        .str_queued        (str_queued),
         .str_cmd           (str_cmd),
         .str_w_slot        (str_w_slot),
         .str_a_slot        (str_a_slot),
@@ -248,7 +250,7 @@ module synth_probe_tensor_stage (
     // probe's own fold tree on top of the DUT's combinational cone. Folding
     // them in the same cycle added 2-3 ALM levels of pure harness artifact,
     // which is what the second P9 pass measured on the admission cone.
-    localparam int CTL_W = 4 + ADDR_W + 1 + CMD_W + 2*SLOT_W + 3;
+    localparam int CTL_W = 4 + ADDR_W + 2 + CMD_W + 2*SLOT_W + 3;   // str_valid + str_queued
     logic [CTL_W-1:0] ctl_cap_q;
 
     // Registered outputs and the wide data buses keep the partial-fold form:
@@ -268,7 +270,7 @@ module synth_probe_tensor_stage (
             fold_q      <= 1'b0;
         end else begin
             ctl_cap_q  <= {seq_take, smem_acquire, smem_req, smem_rd_en,
-                           smem_rd_addr, str_valid, str_cmd, str_w_slot,
+                           smem_rd_addr, str_valid, str_queued, str_cmd, str_w_slot,
                            str_a_slot, str_uses_slot, str_ready,
                            str_ready_next3};
             fold_w_q   <= ^w_rd_data_q;

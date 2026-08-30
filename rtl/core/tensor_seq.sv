@@ -161,6 +161,15 @@
 //            and its head-bypass can present the op BEHIND the TMMA, which
 //            without this term would raise a request the model does not.
 //   TMEMZ   — takes at its led commit S - r, so its window is r + 1 cycles.
+//            The take-cycle term reads `str_queued`, not `str_valid`: a
+//            TMEMZ presented through tensor_stage's head-bypass (admitted
+//            into an empty queue and taken on the same cycle) is NOT
+//            reported, and needs no report — on that cycle the op at the
+//            stage's arrival head IS the bypassed TMEMZ, so the TMEMLD
+//            request clause this gap qualifies is false already. Keying the
+//            term on the queued flop keeps the request condition off the
+//            stage's live admit cone, which is what its consumer (the
+//            scratchpad's combinational acquire wire) needs.
 //   TMEMLD — DELIBERATELY ABSENT. It commits only at comp_cnt_q == 0, so it
 //            takes at its own S; and on that cycle the model's cursor still
 //            names the TMEMLD itself, so the request must stay ASSERTED. That
@@ -306,6 +315,12 @@ module tensor_seq #(
     input  logic                                    str_valid,
     input  tensor_pkg::tensor_cmd_t                 str_cmd,
     /* verilator lint_on UNUSEDSIGNAL */
+    // The admitted-op view's QUEUED half (REGISTERED forward: tensor_stage's
+    // admit-queue head-valid flop): str_valid without its same-cycle
+    // head-bypass term. Read by `start_gap`'s TMEMZ clause alone, so that
+    // the SMEM request condition it qualifies is a function of committed
+    // state — see the per-class derivation in the header.
+    input  logic                                    str_queued,
     input  logic [$clog2(SLOTS)-1:0]                str_w_slot,
     input  logic [$clog2(SLOTS)-1:0]                str_a_slot,
     input  logic                                    str_ready_next3,
@@ -685,7 +700,8 @@ module tensor_seq #(
     // disagreement with the timing model, which recomputes this condition on
     // every evaluate.
     assign start_gap = tmma_take
-                    || (cand_tmemz && move_go)
+                    || (str_queued && (str_cmd.op == tensor_pkg::TENSOR_OP_TMEMZ)
+                        && (comp_cnt_q <= COMP_LEAD))
                     || (|done_pipe_q);
 
     always_ff @(posedge clk) begin
