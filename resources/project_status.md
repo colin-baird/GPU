@@ -434,9 +434,13 @@ sequential slices vs the concurrent 2-SM Verilated machine, byte-identical** (sl
 cycles, concurrent 2,208 — not comparable numbers, one machine vs two), plus the soc harness
 smoke (143 hand-derived assertions, both X modes) and the s15 five-CSR program in the default
 single-SM diff manifest. Physical posture is NON-STANDARD by user decision: the 2-SM top's
-declared home is **Vivado on xcku5p** (2× the SM ≈ 78 % LUT; the A6 cannot hold it), fit
-informational at the closed 3.25 ns — see `/UNTESTED.md` for the open window and the pending
-fit. Deliberately out of scope: multi-SM timing sim (slices are the golden; no cycle contract),
+declared home is **Vivado on xcku5p** (the A6 cannot hold it). **The fit is HARVESTED
+(vv-soc-top, 2026-08-30): the 2-SM machine ROUTES at 80 % LUT — 173,550 LUT / 162,594 FF
+(2× −276) / 262 BRAM tiles and 564 DSP48E2 both EXACTLY 2× the single SM / 0 URAM; timing
+informational at the campaign 3.2 ns over-constraint reads −0.502 ns (worst path 3.70 ns
+≈ 270 MHz, 2.9 % of endpoints failing, hold clean, no physopt), and the failing families are
+entirely the known single-SM residuals shifted ~0.2–0.3 ns by congestion — no new family,
+nothing cross-SM.** See `/UNTESTED.md` for the open exploration window. Deliberately out of scope: multi-SM timing sim (slices are the golden; no cycle contract),
 the inference-kernel port, any in-kernel cross-SM sync, and the per-SM port-widening splitter
 (committed direction, recorded in the spec and the F2 doc).
 
