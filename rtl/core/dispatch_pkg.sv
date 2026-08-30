@@ -80,6 +80,32 @@ package dispatch_pkg;
     // same value on every cycle.
     localparam int unsigned WB_SKID_REPL = 4;
 
+    // The banded skid select the three wide units share: band b of the
+    // presented face takes the skid rank when replica b of the stall is
+    // high, else the result rank. One form for the data and one for the
+    // mask, so the three units cannot drift apart.
+    function automatic logic [OPERAND_W-1:0] wb_skid_data(
+        input logic [WB_SKID_REPL-1:0] stall_skid,
+        input logic [OPERAND_W-1:0]    skid_rank,
+        input logic [OPERAND_W-1:0]    result_rank);
+        localparam int unsigned BAND = OPERAND_W / WB_SKID_REPL;
+        for (int unsigned b = 0; b < WB_SKID_REPL; b++) begin
+            wb_skid_data[b*BAND +: BAND] = stall_skid[b] ? skid_rank[b*BAND +: BAND]
+                                                         : result_rank[b*BAND +: BAND];
+        end
+    endfunction
+
+    function automatic logic [LANES-1:0] wb_skid_mask(
+        input logic [WB_SKID_REPL-1:0] stall_skid,
+        input logic [LANES-1:0]        skid_rank,
+        input logic [LANES-1:0]        result_rank);
+        localparam int unsigned BAND = LANES / WB_SKID_REPL;
+        for (int unsigned b = 0; b < WB_SKID_REPL; b++) begin
+            wb_skid_mask[b*BAND +: BAND] = stall_skid[b] ? skid_rank[b*BAND +: BAND]
+                                                         : result_rank[b*BAND +: BAND];
+        end
+    endfunction
+
     // ---- execution units (spec §4.5/§4.6) ----------------------------------
     // Mirrors the sim's ExecUnit enum order (gpu_sim/types.h) so trace-record
     // unit tokens, sim lockstep references, and this encoding agree by value.

@@ -498,19 +498,10 @@ module multiply_unit #(
     assign fx_valid_x = wb_stall_q ? fxs_valid_q : fx_valid_q;
     assign fx_warp_x  = wb_stall_q ? fxs_warp_q  : fx_warp_q;
     assign fx_dest_x  = wb_stall_q ? fxs_dest_q  : fx_dest_q;
-    // The wide selects, one band per skid replica (the port's note).
-    localparam int unsigned SKID_BAND_MASK = dispatch_pkg::LANES     / dispatch_pkg::WB_SKID_REPL;
-    localparam int unsigned SKID_BAND_BITS = dispatch_pkg::OPERAND_W / dispatch_pkg::WB_SKID_REPL;
-    always_comb begin
-        for (int unsigned b = 0; b < dispatch_pkg::WB_SKID_REPL; b++) begin
-            fx_mask_x[b*SKID_BAND_MASK +: SKID_BAND_MASK] = wb_stall_skid_q[b]
-                ? fxs_mask_q[b*SKID_BAND_MASK +: SKID_BAND_MASK]
-                : fx_mask_q[b*SKID_BAND_MASK +: SKID_BAND_MASK];
-            fx_data_x[b*SKID_BAND_BITS +: SKID_BAND_BITS] = wb_stall_skid_q[b]
-                ? fxs_data_q[b*SKID_BAND_BITS +: SKID_BAND_BITS]
-                : fx_data_q[b*SKID_BAND_BITS +: SKID_BAND_BITS];
-        end
-    end
+    // The wide selects, one band per skid replica (the port's note), in the
+    // package's one shared form.
+    assign fx_mask_x = dispatch_pkg::wb_skid_mask(wb_stall_skid_q, fxs_mask_q, fx_mask_q);
+    assign fx_data_x = dispatch_pkg::wb_skid_data(wb_stall_skid_q, fxs_data_q, fx_data_q);
     assign fx_valid = fx_valid_x;
     assign fx_warp  = fx_warp_x;
     assign fx_dest  = fx_dest_x;

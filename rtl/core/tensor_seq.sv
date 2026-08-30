@@ -466,11 +466,18 @@ module tensor_seq #(
     assign tmma_order_ok = prev_tmma_q ? (cad_cnt_q  <= CAD_LEAD)
                                        : (comp_cnt_q <= COMP_LEAD);
 
+    // The TMEMZ commit bound, the one predicate both the move gate and the
+    // start gap read (the gap keys it on the QUEUED view, the gate on the
+    // presented one — see the header's per-class derivation).
+    logic tmemz_lead_ok;
+    assign tmemz_lead_ok = (str_cmd.op == tensor_pkg::TENSOR_OP_TMEMZ)
+                        && (comp_cnt_q <= COMP_LEAD);
+
     logic tmma_go;
     logic move_go;
     assign tmma_go = cand_tmma && str_ready_next3 && tmma_order_ok
                   && !tmma_pend;
-    assign move_go = cand_tmemz  ? (comp_cnt_q <= COMP_LEAD)
+    assign move_go = cand_tmemz  ? tmemz_lead_ok
                    : cand_tmemld ? ((comp_cnt_q == '0) && smem_owned_q)
                                  : 1'b0;
 
@@ -700,8 +707,7 @@ module tensor_seq #(
     // disagreement with the timing model, which recomputes this condition on
     // every evaluate.
     assign start_gap = tmma_take
-                    || (str_queued && (str_cmd.op == tensor_pkg::TENSOR_OP_TMEMZ)
-                        && (comp_cnt_q <= COMP_LEAD))
+                    || (str_queued && tmemz_lead_ok)
                     || (|done_pipe_q);
 
     always_ff @(posedge clk) begin
