@@ -389,6 +389,9 @@ public:
     void idle_inputs() {
         dut.alloc_valid_q = 0;
         dut.alloc_line_addr_q = 0;
+        dut.alloc_line_addr_lo_q = 0;
+        dut.alloc_line_addr_hi_q = 0;
+        dut.alloc_line_sel_q = 0;
         dut.alloc_is_store_q = 0;
         for (int w = 0; w < kMetaWords; w++) dut.alloc_meta_q[w] = 0;
         dut.rel_valid_q = 0;
@@ -411,6 +414,11 @@ public:
         if (in.alloc) {
             dut.alloc_valid_q = 1;
             dut.alloc_line_addr_q = in.alloc_line & kLineAddrMask;
+            // The unmuxed pair carries the one line on both slots (a single
+            // client here); the seat picks slot 0.
+            dut.alloc_line_addr_lo_q = in.alloc_line & kLineAddrMask;
+            dut.alloc_line_addr_hi_q = in.alloc_line & kLineAddrMask;
+            dut.alloc_line_sel_q = 0;
             dut.alloc_is_store_q = in.alloc_is_store ? 1 : 0;
             for (int w = 0; w < kMetaWords; w++) {
                 dut.alloc_meta_q[w] = in.alloc_meta[static_cast<size_t>(w)];

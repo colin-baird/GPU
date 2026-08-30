@@ -175,6 +175,9 @@ module l1_cluster #(
     input  logic                                 cmd_valid_q,
     input  logic                                 cmd_is_store_q,
     input  logic [lsu_pkg::ADDR_W-$clog2(lsu_pkg::LINE_BYTES)-1:0] cmd_line_addr_q,
+    input  logic [lsu_pkg::ADDR_W-$clog2(lsu_pkg::LINE_BYTES)-1:0] cmd_line_addr_lo_q,
+    input  logic [lsu_pkg::ADDR_W-$clog2(lsu_pkg::LINE_BYTES)-1:0] cmd_line_addr_hi_q,
+    input  logic                                                   cmd_line_sel_q,
     input  logic [1:0]                           cmd_size_q,
     input  logic                                 cmd_signed_q,
     input  logic [LANES-1:0]                     cmd_mask_q,
@@ -364,6 +367,9 @@ module l1_cluster #(
     // ---- controller <-> MSHR file -------------------------------------------
     logic              ms_alloc_valid;
     logic [LADR_W-1:0] ms_alloc_line_addr;
+    logic [LADR_W-1:0] ms_alloc_line_addr_lo;
+    logic [LADR_W-1:0] ms_alloc_line_addr_hi;
+    logic              ms_alloc_line_sel;
     logic              ms_alloc_is_store;
     logic [META_CTL_W-1:0] ms_alloc_meta;
     logic                  ms_pay_wr_valid_q;
@@ -467,6 +473,9 @@ module l1_cluster #(
         .cmd_valid_q         (cmd_valid_q),
         .cmd_is_store_q      (cmd_is_store_q),
         .cmd_line_addr_q     (cmd_line_addr_q),
+        .cmd_line_addr_lo_q  (cmd_line_addr_lo_q),
+        .cmd_line_addr_hi_q  (cmd_line_addr_hi_q),
+        .cmd_line_sel_q      (cmd_line_sel_q),
         .cmd_size_q          (cmd_size_q),
         .cmd_signed_q        (cmd_signed_q),
         .cmd_mask_q          (cmd_mask_q),
@@ -504,6 +513,9 @@ module l1_cluster #(
         .pin_fl_pinned_q     (pin_fl_pinned_q),
         .ms_alloc_valid      (ms_alloc_valid),
         .ms_alloc_line_addr  (ms_alloc_line_addr),
+        .ms_alloc_line_addr_lo (ms_alloc_line_addr_lo),
+        .ms_alloc_line_addr_hi (ms_alloc_line_addr_hi),
+        .ms_alloc_line_sel   (ms_alloc_line_sel),
         .ms_alloc_is_store   (ms_alloc_is_store),
         .ms_alloc_meta       (ms_alloc_meta),
         .ms_pay_wr_valid_q   (ms_pay_wr_valid_q),
@@ -625,6 +637,9 @@ module l1_cluster #(
         .rst_n             (rst_n),
         .alloc_valid_q     (ms_alloc_valid),
         .alloc_line_addr_q (ms_alloc_line_addr),
+        .alloc_line_addr_lo_q (ms_alloc_line_addr_lo),
+        .alloc_line_addr_hi_q (ms_alloc_line_addr_hi),
+        .alloc_line_sel_q  (ms_alloc_line_sel),
         .alloc_is_store_q  (ms_alloc_is_store),
         .alloc_meta_q      (ms_alloc_meta),
         .pay_wr_valid_q    (ms_pay_wr_valid_q),

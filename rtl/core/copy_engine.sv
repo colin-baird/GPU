@@ -986,8 +986,12 @@ module copy_engine #(
     // every sixteenth row (spec §2.7.2). L*4 words is the band stride, a
     // shift — the whole reason the TILE layout costs no multiplier.
     logic [WADDR_W-1:0] fr_grp_step;
-    logic [WADDR_W-1:0] fr_dstw_next;
-    logic [WADDR_W-1:0] fr_grpw_next;
+    // Kept as named nodes: the two increments are computed off committed
+    // state and selected by the late `fr_load` / `row_pop`; a synthesizer
+    // that shares one carry chain across the select instead puts the issue
+    // verdict AHEAD of the adder. (`dont_touch` is the Vivado spelling.)
+    (* keep = 1, dont_touch = "yes" *) logic [WADDR_W-1:0] fr_dstw_next;
+    (* keep = 1, dont_touch = "yes" *) logic [WADDR_W-1:0] fr_grpw_next;
 
     assign fr_grp_step = fr_grpw_q + {{(WADDR_W-L_W-2){1'b0}}, hd_l, 2'b0};
 

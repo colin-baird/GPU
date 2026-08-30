@@ -335,6 +335,9 @@ module synth_probe_lsu_l1 (
     logic [SET_W-1:0]    pin_fl_q_set;
     logic                ms_alloc_valid;
     logic [LADR_W-1:0]   ms_alloc_line_addr;
+    logic [LADR_W-1:0]   ms_alloc_line_addr_lo;
+    logic [LADR_W-1:0]   ms_alloc_line_addr_hi;
+    logic                ms_alloc_line_sel;
     logic                ms_alloc_is_store;
     logic [META_CTL_W-1:0] ms_alloc_meta;
     logic                ms_pay_wr_valid_q;
@@ -382,6 +385,11 @@ module synth_probe_lsu_l1 (
         .cmd_valid_q         (cmd_v_q),
         .cmd_is_store_q      (cmd_st_q),
         .cmd_line_addr_q     (ctrl_q[F_LADR +: LADR_W]),
+        // The unmuxed pair: slot 0 the line, slot 1 its complement (a distinct
+        // comparator bank, as the composition has), the seat a stimulus bit.
+        .cmd_line_addr_lo_q  (ctrl_q[F_LADR +: LADR_W]),
+        .cmd_line_addr_hi_q  (~ctrl_q[F_LADR +: LADR_W]),
+        .cmd_line_sel_q      (ctrl_q[F_LADR]),
         .cmd_size_q          (ctrl_q[F_SIZE +: 2]),
         .cmd_signed_q        (cmd_sg_q),
         .cmd_mask_q          (ctrl_q[F_MASK +: LANES]),
@@ -419,6 +427,9 @@ module synth_probe_lsu_l1 (
         .pin_fl_pinned_q     (pin_flp_q),
         .ms_alloc_valid      (ms_alloc_valid),
         .ms_alloc_line_addr  (ms_alloc_line_addr),
+        .ms_alloc_line_addr_lo (ms_alloc_line_addr_lo),
+        .ms_alloc_line_addr_hi (ms_alloc_line_addr_hi),
+        .ms_alloc_line_sel   (ms_alloc_line_sel),
         .ms_alloc_is_store   (ms_alloc_is_store),
         .ms_alloc_meta       (ms_alloc_meta),
         .ms_pay_wr_valid_q   (ms_pay_wr_valid_q),
@@ -499,7 +510,8 @@ module synth_probe_lsu_l1 (
     localparam int unsigned NBCAP_W = 1 + 1 + 1 + SET_W + TAG_W
                                       + 1 + SET_W + TAG_W
                                       + 1 + SET_W + 1 + SET_W
-                                      + 1 + LADR_W + 1 + 1 + IDX_W + IDX_W + 1;
+                                      + 1 + LADR_W + 1 + 1 + IDX_W + IDX_W + 1
+                                      + 2 * LADR_W + 1;   // the unmuxed pair + seat
 
     logic [META_CTL_W-1:0] cap_meta_q;
     logic [WBEAT_W-1:0]    cap_pbeat_q;
@@ -563,6 +575,8 @@ module synth_probe_lsu_l1 (
                            pin_lu_q_valid, pin_lu_q_set,
                            pin_fl_q_valid, pin_fl_q_set,
                            ms_alloc_valid, ms_alloc_line_addr,
+                           ms_alloc_line_addr_lo, ms_alloc_line_addr_hi,
+                           ms_alloc_line_sel,
                            ms_alloc_is_store, ms_erd_req_valid, ms_erd_req_idx,
                            ms_pay_rd_idx,
                            mem_rd_resp_pop};

@@ -490,6 +490,9 @@ private:
         dut.cmd_valid_q = 0;
         dut.cmd_is_store_q = 0;
         dut.cmd_line_addr_q = 0;
+        dut.cmd_line_addr_lo_q = 0;
+        dut.cmd_line_addr_hi_q = 0;
+        dut.cmd_line_sel_q = 0;
         dut.cmd_size_q = 0;
         dut.cmd_signed_q = 0;
         dut.cmd_mask_q = 0;
@@ -559,6 +562,10 @@ private:
         dut.cmd_valid_q = 1;
         dut.cmd_is_store_q = cur_.is_store ? 1 : 0;
         dut.cmd_line_addr_q = cur_.line;
+        // The unmuxed pair carries the one line on both slots; seat = slot 0.
+        dut.cmd_line_addr_lo_q = cur_.line;
+        dut.cmd_line_addr_hi_q = cur_.line;
+        dut.cmd_line_sel_q = 0;
         dut.cmd_size_q = static_cast<uint8_t>(cur_.size);
         dut.cmd_signed_q = cur_.sgn ? 1 : 0;
         dut.cmd_mask_q = cur_.mask;

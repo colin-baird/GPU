@@ -203,6 +203,11 @@ module synth_probe_l1_cluster (
         .cmd_valid_q       (stim_q[F_CTL]),
         .cmd_is_store_q    (stim_q[F_CTL+1]),
         .cmd_line_addr_q   (stim_q[F_LADR +: LADR_W]),
+        // The unmuxed pair: slot 0 the line, slot 1 its complement (a distinct
+        // comparator bank, as the composition has), the seat a stimulus bit.
+        .cmd_line_addr_lo_q(stim_q[F_LADR +: LADR_W]),
+        .cmd_line_addr_hi_q(~stim_q[F_LADR +: LADR_W]),
+        .cmd_line_sel_q    (stim_q[F_LADR]),
         .cmd_size_q        (stim_q[F_SIZE +: 2]),
         .cmd_signed_q      (stim_q[F_CTL+2]),
         .cmd_mask_q        (stim_q[F_MASK +: LANES]),

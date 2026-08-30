@@ -689,6 +689,11 @@ module lsu_l1 #(
     input  logic                                 cmd_valid_q,
     input  logic                                 cmd_is_store_q,
     input  logic [ADDR_W-$clog2(LINE_BYTES)-1:0] cmd_line_addr_q,
+    // The coalescer's two slot lines and its seat, unmuxed (lsu_coalescer's
+    // port note): the live compares below run on both and select the verdict.
+    input  logic [ADDR_W-$clog2(LINE_BYTES)-1:0] cmd_line_addr_lo_q,
+    input  logic [ADDR_W-$clog2(LINE_BYTES)-1:0] cmd_line_addr_hi_q,
+    input  logic                                 cmd_line_sel_q,
     input  logic [1:0]                           cmd_size_q,
     input  logic                                 cmd_signed_q,
     input  logic [LANES-1:0]                     cmd_mask_q,
@@ -764,6 +769,11 @@ module lsu_l1 #(
     // -----------------------------------------------------------------
     output logic                                 ms_alloc_valid,
     output logic [ADDR_W-$clog2(LINE_BYTES)-1:0] ms_alloc_line_addr,
+    // The same line, unmuxed, for the MSHR's merge scan (the pair and seat
+    // above, passed through): the scan compares both and selects.
+    output logic [ADDR_W-$clog2(LINE_BYTES)-1:0] ms_alloc_line_addr_lo,
+    output logic [ADDR_W-$clog2(LINE_BYTES)-1:0] ms_alloc_line_addr_hi,
+    output logic                                 ms_alloc_line_sel,
     output logic                                 ms_alloc_is_store,
     // The CONTROL column only (§5.3.1's request record minus the store words).
     output logic [2+1+LANES+LANES*$clog2(LINE_WORDS*WORD_W/8)
@@ -1246,11 +1256,24 @@ module lsu_l1 #(
     // lands in slot 0 the exemption's own term is low anyway (a push reaches
     // slot 0 only after an accept, which clears `mem_wr_req_valid_q` on the same
     // edge).
-    assign wrec_blind_alias =
+    // Computed against BOTH of the coalescer's slot lines, the seat selecting
+    // the verdict: the three compares are the head of this unit's live cone,
+    // and a 2:1 ahead of them would put the seat's own select in series with
+    // every one (the coalescer's port note).
+    logic wrec_blind_alias_lo;
+    logic wrec_blind_alias_hi;
+    assign wrec_blind_alias_lo =
         (wrec_v_q[0] && !mem_wr_req_valid_q
-         && (wrec_line_q[0 +: LADR_W] == cmd_line_addr_q))
-        || (wrec_v_q[1] && (wrec_line_q[LADR_W +: LADR_W] == cmd_line_addr_q))
-        || (wrec_pend_q && (ar_line_q == cmd_line_addr_q));
+         && (wrec_line_q[0 +: LADR_W] == cmd_line_addr_lo_q))
+        || (wrec_v_q[1] && (wrec_line_q[LADR_W +: LADR_W] == cmd_line_addr_lo_q))
+        || (wrec_pend_q && (ar_line_q == cmd_line_addr_lo_q));
+    assign wrec_blind_alias_hi =
+        (wrec_v_q[0] && !mem_wr_req_valid_q
+         && (wrec_line_q[0 +: LADR_W] == cmd_line_addr_hi_q))
+        || (wrec_v_q[1] && (wrec_line_q[LADR_W +: LADR_W] == cmd_line_addr_hi_q))
+        || (wrec_pend_q && (ar_line_q == cmd_line_addr_hi_q));
+    assign wrec_blind_alias = cmd_line_sel_q ? wrec_blind_alias_hi
+                                             : wrec_blind_alias_lo;
 
     // ---- port requests, resolved at the RANK'S LOAD POINT -------------------
     // EVERY TERM IS A FUNCTION OF FLOPS ALONE. None reads `ar_cmd_stall` and
@@ -1458,7 +1481,10 @@ module lsu_l1 #(
                                  || ((act_kind_q == A_STMISS) && act_merge_q));
 
     assign ms_alloc_valid     = act_needs_alloc && !ms_alloc_full;
-    assign ms_alloc_line_addr = cmd_line_addr_q;
+    assign ms_alloc_line_addr    = cmd_line_addr_q;
+    assign ms_alloc_line_addr_lo = cmd_line_addr_lo_q;
+    assign ms_alloc_line_addr_hi = cmd_line_addr_hi_q;
+    assign ms_alloc_line_sel     = cmd_line_sel_q;
     assign ms_alloc_is_store  = cmd_is_store_q;
     assign ms_alloc_meta      = cmd_meta;
 

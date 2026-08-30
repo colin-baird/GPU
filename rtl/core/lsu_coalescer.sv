@@ -880,6 +880,16 @@ module lsu_coalescer #(
     output logic                                 cmd_valid_q,
     output logic                                 cmd_is_store_q,
     output logic [ADDR_W-$clog2(LINE_BYTES)-1:0] cmd_line_addr_q,
+    // The two slots' lines and the seat that selects between them, exported
+    // UNMUXED beside cmd_line_addr_q (`cmd_line_addr_q == cmd_line_sel_q ?
+    // cmd_line_addr_hi_q : cmd_line_addr_lo_q` on every cycle). A consumer
+    // whose live cone opens with a compare against the line — the cache's
+    // write-record aliases, the MSHR's merge scan — runs the compare on both
+    // slots and selects the VERDICT, so the seat's 2:1 stands behind the
+    // compare instead of ahead of it.
+    output logic [ADDR_W-$clog2(LINE_BYTES)-1:0] cmd_line_addr_lo_q,
+    output logic [ADDR_W-$clog2(LINE_BYTES)-1:0] cmd_line_addr_hi_q,
+    output logic                                 cmd_line_sel_q,
     output logic [1:0]                           cmd_size_q,
     output logic                                 cmd_signed_q,
     output logic [LANES-1:0]                     cmd_mask_q,
@@ -1736,6 +1746,9 @@ module lsu_coalescer #(
     assign cmd_size_q      = senior_sel_q ? meta_size_q[1]     : meta_size_q[0];
     assign cmd_signed_q    = senior_sel_q ? meta_signed_q[1]   : meta_signed_q[0];
     assign cmd_line_addr_q = senior_sel_q ? line_addr_q[1]     : line_addr_q[0];
+    assign cmd_line_addr_lo_q = line_addr_q[0];
+    assign cmd_line_addr_hi_q = line_addr_q[1];
+    assign cmd_line_sel_q     = senior_sel_q;
     assign cmd_mask_q      = senior_sel_q ? mask_q[1]          : mask_q[0];
     // THE TAG CONVENTION: {zeros, entry, warp}, unpacked by the gather file.
     assign cmd_tag_q       = {{(CLIENT_TAG_W-WARP_W-ENTRY_W){1'b0}},

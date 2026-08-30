@@ -15,6 +15,14 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### The coalescer exports its two slot lines UNMUXED (`cmd_line_addr_lo/hi_q` + `cmd_line_sel_q`) and the cache's live compares run on both and select the verdict — cycle-identical, SYNTH-PENDING on Quartus
+- **Date:** 2026-08-30
+- **Commit:** (this change)
+- **What changed:** `lsu_coalescer` adds the pair and the seat beside `cmd_line_addr_q`; `lsu_l1`'s write-record aliases and `l1_mshr`'s merge scan compare against both slot lines and let the seat select the verdict, so the seat's 2:1 stands behind the comparator banks instead of ahead of them (the whole-SM Vivado census's leading family at 2.9 ns opened with that 2:1 feeding the MSHR CAM). Every registered use keeps the muxed line. `copy_engine` also pins its front-row walker's precomputed increments (`fr_dstw_next` / `fr_grpw_next`) as kept nodes so the late issue verdict cannot be pushed ahead of the adder. TBs drive the pair as one line on both slots (a single client), probes drive slot 1 as the complement so the second bank is fitted at its real width.
+- **Why untested (what is owed):** the values are unchanged on every cycle (l1_mshr / lsu_l1 / l1_cluster / lsu_coalescer / copy_engine TBs and the RTL e2e gates); the Cyclone V cost — a second comparator bank in the MSHR (4 × 25 b) and the L1 (3 × 25 b) — is unfitted.
+- **SYNTH-PENDING:** P24 (`lsu_coalescer`), P25 (`lsu_l1`), P26 (`l1_mshr`), P27 (`lsu_cluster`) and P30 (`copy_engine`) same-tree re-fits against their pre-change rounds: ALM +a few tens, the yield family no worse.
+- **Test priority:** low (mechanically gated; physical verdict open)
+
 ### The §4.7 stall bank grows twelve skid-select replicas (`WB_SKID_REPL` = 4 per wide unit: ALU, multiply, SFU each take a `wb_stall_skid_q` band vector for their 1,024-bit skid select) — physical only, SYNTH-PENDING on Quartus
 - **Date:** 2026-08-30
 - **Commit:** (this change)

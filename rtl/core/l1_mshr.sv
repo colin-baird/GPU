@@ -382,6 +382,14 @@ module l1_mshr #(
     // Presented only while `alloc_full` is low; never refused.
     input  logic                                    alloc_valid_q,
     input  logic [ADDR_W-$clog2(LINE_BYTES)-1:0]    alloc_line_addr_q,
+    // The same line unmuxed — the coalescer's two slot lines and its seat
+    // (`alloc_line_addr_q == alloc_line_sel_q ? hi : lo`). The merge scan
+    // compares every entry against both and selects the verdict, so the
+    // seat's 2:1 stands behind the comparator bank, not ahead of it; every
+    // registered use of the line reads `alloc_line_addr_q`.
+    input  logic [ADDR_W-$clog2(LINE_BYTES)-1:0]    alloc_line_addr_lo_q,
+    input  logic [ADDR_W-$clog2(LINE_BYTES)-1:0]    alloc_line_addr_hi_q,
+    input  logic                                    alloc_line_sel_q,
     input  logic                                    alloc_is_store_q,
     input  logic [META_CTL_W-1:0]                   alloc_meta_q,
 
@@ -611,7 +619,9 @@ module l1_mshr #(
         tail_match = '0;
         for (int unsigned e = 0; e < NUM_MSHRS; e++) begin
             tail_match[e] = valid_q[e] && !next_valid_q[e] &&
-                            (line_addr_q[e*LADR_W +: LADR_W] == alloc_line_addr_q);
+                            (alloc_line_sel_q
+                             ? (line_addr_q[e*LADR_W +: LADR_W] == alloc_line_addr_hi_q)
+                             : (line_addr_q[e*LADR_W +: LADR_W] == alloc_line_addr_lo_q));
         end
     end
 

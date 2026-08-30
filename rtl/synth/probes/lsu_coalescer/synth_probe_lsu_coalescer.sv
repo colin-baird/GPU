@@ -230,6 +230,9 @@ module synth_probe_lsu_coalescer (
     logic                   cmd_valid_q;
     logic                   cmd_is_store_q;
     logic [LINE_ADDR_W-1:0] cmd_line_addr_q;
+    logic [LINE_ADDR_W-1:0] cmd_line_addr_lo_q;
+    logic [LINE_ADDR_W-1:0] cmd_line_addr_hi_q;
+    logic                   cmd_line_sel_q;
     logic [1:0]             cmd_size_q;
     logic                   cmd_signed_q;
     logic [LANES-1:0]       cmd_mask_q;
@@ -273,6 +276,9 @@ module synth_probe_lsu_coalescer (
         .cmd_valid_q    (cmd_valid_q),
         .cmd_is_store_q (cmd_is_store_q),
         .cmd_line_addr_q(cmd_line_addr_q),
+        .cmd_line_addr_lo_q(cmd_line_addr_lo_q),
+        .cmd_line_addr_hi_q(cmd_line_addr_hi_q),
+        .cmd_line_sel_q (cmd_line_sel_q),
         .cmd_size_q     (cmd_size_q),
         .cmd_signed_q   (cmd_signed_q),
         .cmd_mask_q     (cmd_mask_q),
@@ -302,6 +308,7 @@ module synth_probe_lsu_coalescer (
                                           + 1 + WARP_W + ENTRY_W
                                           + DEST_W + LANES           // claim
                                           + 1 + 1 + LINE_ADDR_W + 2 + 1
+                                          + 2 * LINE_ADDR_W + 1         // the unmuxed pair + seat
                                           + LANES + OFFV_W
                                           + CLIENT_TAG_W               // slot
                                           + 1 + WARP_W                 // store retire
@@ -317,6 +324,7 @@ module synth_probe_lsu_coalescer (
                        gcl_valid_q, gcl_warp_q, gcl_entry_q, gcl_dest_q,
                        gcl_mask_q,
                        cmd_valid_q, cmd_is_store_q, cmd_line_addr_q,
+                       cmd_line_addr_lo_q, cmd_line_addr_hi_q, cmd_line_sel_q,
                        cmd_size_q, cmd_signed_q, cmd_mask_q,
                        cmd_off_q, cmd_tag_q,
                        eret_valid_q, eret_warp_q,

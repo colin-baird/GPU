@@ -424,6 +424,9 @@ module lsu_cluster #(
     logic                        co_cmd_valid_q;
     logic                        co_cmd_is_store_q;
     logic [LADR_W-1:0]           co_cmd_line_addr_q;
+    logic [LADR_W-1:0]           co_cmd_line_addr_lo_q;
+    logic [LADR_W-1:0]           co_cmd_line_addr_hi_q;
+    logic                        co_cmd_line_sel_q;
     logic [1:0]                  co_cmd_size_q;
     logic                        co_cmd_signed_q;
     logic [LANES-1:0]            co_cmd_mask_q;
@@ -562,6 +565,9 @@ module lsu_cluster #(
         .cmd_valid_q    (co_cmd_valid_q),
         .cmd_is_store_q (co_cmd_is_store_q),
         .cmd_line_addr_q(co_cmd_line_addr_q),
+        .cmd_line_addr_lo_q(co_cmd_line_addr_lo_q),
+        .cmd_line_addr_hi_q(co_cmd_line_addr_hi_q),
+        .cmd_line_sel_q (co_cmd_line_sel_q),
         .cmd_size_q     (co_cmd_size_q),
         .cmd_signed_q   (co_cmd_signed_q),
         .cmd_mask_q     (co_cmd_mask_q),
@@ -595,6 +601,9 @@ module lsu_cluster #(
         .cmd_valid_q       (co_cmd_valid_q),
         .cmd_is_store_q    (co_cmd_is_store_q),
         .cmd_line_addr_q   (co_cmd_line_addr_q),
+        .cmd_line_addr_lo_q(co_cmd_line_addr_lo_q),
+        .cmd_line_addr_hi_q(co_cmd_line_addr_hi_q),
+        .cmd_line_sel_q    (co_cmd_line_sel_q),
         .cmd_size_q        (co_cmd_size_q),
         .cmd_signed_q      (co_cmd_signed_q),
         .cmd_mask_q        (co_cmd_mask_q),

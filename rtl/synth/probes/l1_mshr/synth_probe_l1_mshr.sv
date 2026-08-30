@@ -266,6 +266,12 @@ module synth_probe_l1_mshr (
         .rst_n             (rst_n),
         .alloc_valid_q     (alloc_req_q),
         .alloc_line_addr_q (ctrl_q[F_LADR +: LADR_W]),
+        // The unmuxed pair: slot 0 is the line, slot 1 its complement (a
+        // distinct comparator bank, as the composition has), the seat a
+        // stimulus bit — so the merge scan is fitted at its real width.
+        .alloc_line_addr_lo_q (ctrl_q[F_LADR +: LADR_W]),
+        .alloc_line_addr_hi_q (~ctrl_q[F_LADR +: LADR_W]),
+        .alloc_line_sel_q  (ctrl_q[F_LADR]),
         .alloc_is_store_q  (alloc_store_q),
         .alloc_meta_q      (wide_q[W_META +: META_CTL_W]),
         .pay_wr_valid_q    (pwr_req_q),
