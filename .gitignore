@@ -75,3 +75,7 @@ dramsim3epoch.json
 
 # Vivado probe harvests (reports copied from the synthesis worker)
 /rtl/synth/vivado/results/
+
+# gen_overlay.sh outputs (lane-width package overlays written for fit job
+# dirs; the generator is tracked, its outputs are not)
+rtl/synth/probes/sm_top/lanes/out*/
