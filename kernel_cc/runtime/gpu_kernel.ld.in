@@ -9,11 +9,22 @@
  *   IMEM [0,            @IMEM_BYTES@)   .text ONLY              (instruction BRAM)
  *   DMEM [0x00002000,   low MBs)        bench data buffers      (written by the bench)
  *   DMEM [0x03F00000,   0x03FC0000)     .rodata/.data/.bss      (kernel constants+globals)
- *   DMEM [0x03FC0000,   0x04000000)     per-lane stacks         (8*32*1KB = 256 KB)
+ *   DMEM [0x03FC0000,   0x04000000)     per-gwarp stacks        (8*32*1KB = 256 KB)
+ *
+ * The stack/spill arenas are keyed on the SM-GLOBAL warp index
+ * gwarp = sm_id*num_warps + warp_id (crt0, spec sec 6.8), and this template
+ * reserves EIGHT 32 KB gwarp blocks. That is the ABI's launch-shape bound:
+ *   num_sms * num_warps <= 8
+ * crt0's arena guard enforces it at runtime: a gwarp at or beyond
+ * __stack_gwarp_blocks (below) EBREAKs before touching its stack, so an
+ * over-shaped launch panics loudly instead of running gwarp blocks down
+ * through .bss/.data. A larger machine needs this region regrown, the
+ * symbol raised, and the ASSERT budget re-derived. On a single SM the
+ * bound is the familiar 8-warp maximum.
  *
  * The interleaved spill arena (tools/spill_interleave_pass.py) applies a
- * per-warp set-skew: warp w's arena base is dropped an extra w*1024 B (crt0
- * step 1c). Warp nw-1's window can therefore dip (MAX_WARPS-1)*1024 = 7168 B
+ * per-gwarp set-skew: gwarp w's arena base is dropped an extra w*1024 B
+ * (crt0). The last gwarp's window can therefore dip 7*1024 = 7168 B
  * below the stack region bottom (0x03FC0000) into the top of kernel-data DMEM;
  * the ASSERT below keeps the highest kernel-data symbol clear of that dip.
  *
@@ -56,11 +67,17 @@ SECTIONS
         __bss_end = .;
     } > DMEM
 
-    /* Top of 64 MB DMEM; per-warp 32 KB stack blocks descend from here.
+    /* Top of 64 MB DMEM; per-gwarp 32 KB stack blocks descend from here.
        ALIGN(128): the spill-interleave pass (tools/spill_interleave_pass.py)
        lays 32 lanes' copies of a slot into one 128 B line based at __stack_top;
        128 B alignment keeps every coalesced access on a single cache line. */
     __stack_top = ALIGN(0x04000000, 128);
+
+    /* The reserved gwarp-block count crt0's arena guard compares against:
+       a launch whose sm_id*num_warps + warp_id reaches this value EBREAKs
+       instead of running its stack through .bss. Must equal the stack
+       region's size / 32 KB. */
+    __stack_gwarp_blocks = 8;
 
     /DISCARD/ : { *(.comment) *(.note .note.*) *(.eh_frame) *(.riscv.attributes) }
 }

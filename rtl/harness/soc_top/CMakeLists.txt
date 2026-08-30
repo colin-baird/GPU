@@ -44,11 +44,13 @@ function(add_soc_top_harness_lib name xmode)
         ${RTL_ROOT}/harness/common
         ${RTL_ROOT}/tb/mem_common)
     target_link_libraries(${name} PUBLIC gpu_sim_lib)
+    # -GNUM_SMS pins the elaboration to the harness's kNumSms mirror; the
+    # cpp's static_assert beside the BFM pair holds the other end.
     verilate(${name}
              SOURCES ${SOC_TOP_FILES}
              TOP_MODULE soc_top
              PREFIX Vsoc_top
-             VERILATOR_ARGS -Wall --assert
+             VERILATOR_ARGS -Wall --assert -GNUM_SMS=2
                             --x-assign ${xmode} --x-initial ${xmode})
 endfunction()
 

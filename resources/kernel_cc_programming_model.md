@@ -125,7 +125,10 @@ way single-SM kernels partition with `warp_id`/`num_warps` — a strided loop or
 per-SM row-band ownership over the shared global address space. The runtime is
 already multi-SM safe: `crt0.S` keys the per-lane stack and the interleaved
 spill arena on the SM-global warp index `sm_id*num_warps + warp_id`, so no two
-SMs' stacks overlap. Within one launch, **writes must stay in the SM's own
+SMs' stacks overlap. The linker template reserves **eight** 32 KB gwarp
+blocks, so the launch shape is bounded by `num_sms × num_warps ≤ 8`; crt0's
+arena guard EBREAKs (panic) on a gwarp beyond the reservation rather than
+running its stack through `.bss`. Within one launch, **writes must stay in the SM's own
 output regions** (cross-SM overlapping writes are undefined, spec §5.4) and
 writable globals (`.bss`/`.data` stores) are cross-SM shared state — don't use
 them; reads of host-staged data are legal from any SM.

@@ -455,7 +455,9 @@ SimConfig SimConfig::from_json(const std::string& path) {
         }
 
         if (key == "num_warps") config.num_warps = num;
-        else if (key == "sm_id") config.sm_id = num;
+        // `sm_id` is deliberately NOT a key: the perf_sim slice loop assigns
+        // it 0..num_sms-1 itself, and every other backend straps it — an
+        // external value would be silently overwritten.
         else if (key == "num_sms") config.num_sms = num;
         else if (key == "instruction_mem_size_bytes") config.instruction_mem_size_bytes = num;
         else if (key == "instruction_buffer_depth") config.instruction_buffer_depth = num;
@@ -562,7 +564,6 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
         // those flags carry.
         const std::pair<const char*, uint32_t*> numeric_fields[] = {
             {"num_warps", &num_warps},
-            {"sm_id", &sm_id},
             {"num_sms", &num_sms},
             {"instruction_mem_size_bytes", &instruction_mem_size_bytes},
             {"instruction_buffer_depth", &instruction_buffer_depth},

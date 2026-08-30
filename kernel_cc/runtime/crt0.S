@@ -37,6 +37,15 @@ _start:
     csrr t1, 0xC00             # warp_id
     add  t3, t0, t1            # gwarp = sm_id*num_warps + warp_id
 
+    # Arena guard: the linker reserves __stack_gwarp_blocks 32 KB blocks; a
+    # gwarp at or beyond them would run its stack through .bss/.data, so an
+    # over-shaped launch (num_sms*num_warps too large for the map) EBREAKs
+    # here instead. Warp-uniform branch (gwarp is warp-uniform).
+    la   t0, __stack_gwarp_blocks
+    bltu t3, t0, 0f
+    ebreak
+0:
+
     # --- 1c. Per-lane stack: sp = __stack_top - (gwarp*32 + lane_id)*STACK_PER_LANE
     csrr t1, 0xC01             # lane_id
     slli t0, t3, 5            # gwarp * 32

@@ -120,8 +120,8 @@ if(TARGET multi_sm_partition_kernel)
                      --backend-b perf_sim)
 
     # The multi-SM cross-backend differential: the sequential-slice functional
-    # golden against the concurrent 2-SM Verilated machine. The plan's central
-    # multi-SM correctness gate.
+    # golden against the concurrent 2-SM Verilated machine — the multi-SM
+    # correctness gate.
     if(TARGET soc_top_harness)
         add_test(NAME rtl_e2e_soc_diff
                  COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/run_kernel_diff.sh

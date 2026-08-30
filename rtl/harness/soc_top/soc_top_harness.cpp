@@ -26,6 +26,11 @@ static_assert(SocTopHarness::kImemBytes == GPU_INSTR_MEM_BYTES,
               "the harness image size must match the build's instruction memory");
 static_assert(SocTopHarness::kSfuImageWords == gpu_sim::sfu::kImageWords,
               "the harness SFU image size must match the sim's");
+// The BFM pair, the view array's ctor uses, and bfm()'s 2:1 select are all
+// written for exactly two SMs (the CMake verilate() pins -GNUM_SMS=2 on the
+// RTL end); a wider machine must grow all three together.
+static_assert(SocTopHarness::kNumSms == 2,
+              "SocTopHarness's BFM pair is written for exactly two SMs");
 
 SocTopHarness::SocTopHarness(int fixed_mem_latency_cycles,
                              BackingStore* external_store)
@@ -36,10 +41,23 @@ SocTopHarness::SocTopHarness(int fixed_mem_latency_cycles,
 }
 
 #if defined(GPU_SIM_USE_DRAMSIM3)
+namespace {
+// Each SM's channel gets its own DRAMSim3 stats directory — the two memory
+// systems are independent, and one shared output_dir would interleave their
+// stats files.
+rtl_tb::RuntimeMode per_sm_mode(const rtl_tb::RuntimeMode& mode, uint32_t sm) {
+    rtl_tb::RuntimeMode out = mode;
+    if (!out.dram.config_path.empty() && !out.dram.output_dir.empty()) {
+        out.dram.output_dir += "-sm" + std::to_string(sm);
+    }
+    return out;
+}
+}  // namespace
+
 SocTopHarness::SocTopHarness(const rtl_tb::RuntimeMode& memory_model,
                              BackingStore* external_store)
-    : bfm0_(view_[0], memory_model),
-      bfm1_(view_[1], memory_model),
+    : bfm0_(view_[0], per_sm_mode(memory_model, 0)),
+      bfm1_(view_[1], per_sm_mode(memory_model, 1)),
       store_(external_store != nullptr ? external_store : &own_store_) {
     finish_construction();
 }
@@ -133,8 +151,12 @@ void SocTopHarness::bring_up() {
 }
 
 // §6.6's TMEM zero sweep, broadcast: one pulse starts every SM's sweep, and
-// completion is ALL busy bits clear (the SmTopHarness rationale carries over
-// per instance).
+// completion is ALL busy bits clear. It runs at bring-up because §6.6
+// attaches the sweep to CTRL.RESET, not CTRL.START — and though block RAM
+// powers up zero anyway, running it exercises every SM's port, proves each
+// sweep terminates, and keeps the harness from silently depending on
+// power-up state for a property the spec assigns to reset (the SmTopHarness
+// rationale, per instance).
 void SocTopHarness::tmem_zero_sweep() {
     dut_.zero_start = 1;
     step();
@@ -225,6 +247,8 @@ void SocTopHarness::preload_args(uint32_t warp_mask,
     for (uint32_t w = 0; w < kNumWarps; w++) {
         if (((warp_mask >> w) & 1u) == 0u) continue;
         for (uint32_t a = 0; a < kNumArgs; a++) {
+            // §6.3: ARG0..ARG5 -> x1..x6. `pl_reg == 0` is an input-contract
+            // violation, which the +1 makes structurally impossible.
             dut_.pl_we = 1;
             dut_.pl_warp = w;
             dut_.pl_reg = a + 1;
@@ -250,6 +274,9 @@ void SocTopHarness::launch(uint32_t start_pc, uint32_t warp_mask) {
     }
     if (!program_loaded_) throw std::runtime_error("launch before load_program");
     launched_ = true;
+    // The settle window carries no credit across the launch: the machine has
+    // been quiescent for the whole load sequence, and the pulse's effect is
+    // not visible until its own edge.
     settled_cycles_ = 0;
     dut_.lch_valid = (1u << kNumSms) - 1u;  // every SM, one shared PC/mask
     dut_.lch_pc = start_pc;
@@ -285,6 +312,10 @@ void SocTopHarness::step() {
     for (uint32_t s = 0; s < kNumSms; s++) bfm(s).post_edge();
     dut_.clk = 0;
     dut_.eval();
+    // Keep the views current at rest: on the sm_top path the BFM reads the
+    // LIVE DUT, so a slave model that ever consults a master output in
+    // drive() must not see last cycle's copy here.
+    pull_port_outputs();
     cycle_++;
 }
 
@@ -329,19 +360,22 @@ void SocTopHarness::observe_pre_edge() {
     }
 }
 
-// The SmTopHarness standing composition invariants, per SM.
+// The SmTopHarness standing composition invariants, per SM; every message
+// names the SM (the backend prints one RTL_INVARIANT line and exits, so the
+// SM index must ride in the text).
 void SocTopHarness::check_invariants() {
     if (!invariant_error_.empty()) return;
 
     for (uint32_t s = 0; s < kNumSms; s++) {
+        const std::string sm = "SM " + std::to_string(s) + ": ";
         const bool rdr_alu = ((dut_.rdr_alu_valid >> s) & 1u) != 0;
         const bool rdr_walk = ((dut_.rdr_walk_valid >> s) & 1u) != 0;
         const bool rdr = ((dut_.rdr_valid >> s) & 1u) != 0;
         if (rdr_alu && rdr_walk) {
-            fail("both redirect claimants asserted on one cycle");
+            fail(sm + "both redirect claimants asserted on one cycle");
         }
         if (rdr != (rdr_alu || rdr_walk)) {
-            fail("the merged redirect valid disagrees with its claimants");
+            fail(sm + "the merged redirect valid disagrees with its claimants");
         }
 
         const uint32_t fx_take =
@@ -351,10 +385,12 @@ void SocTopHarness::check_invariants() {
                            static_cast<int>((dut_.swb_take >> s) & 1u) +
                            __builtin_popcount(fx_take) +
                            static_cast<int>((dut_.dv_take >> s) & 1u);
-        if (grants > 1) fail("the writeback port granted more than one client");
+        if (grants > 1) {
+            fail(sm + "the writeback port granted more than one client");
+        }
         if (((dut_.gwb_valid_q >> s) & 1u) != 0 &&
             ((dut_.gwb_accept >> s) & 1u) == 0) {
-            fail("the gather file presented and did not win tier 1");
+            fail(sm + "the gather file presented and did not win tier 1");
         }
 
         const uint32_t pop =
@@ -364,11 +400,11 @@ void SocTopHarness::check_invariants() {
             (static_cast<uint32_t>(dut_.active_q) >> (kNumWarps * s)) &
             ((1u << kNumWarps) - 1u);
         if ((pop & (pop - 1u)) != 0u) {
-            fail("more than one warp popped its buffer in one cycle");
+            fail(sm + "more than one warp popped its buffer in one cycle");
         }
-        if ((pop & ~active) != 0u) fail("an INACTIVE warp issued");
+        if ((pop & ~active) != 0u) fail(sm + "an INACTIVE warp issued");
         if (((dut_.wb_stall_q >> s) & 1u) != 0 && pop != 0u) {
-            fail("a warp issued on a frozen cycle");
+            fail(sm + "a warp issued on a frozen cycle");
         }
     }
 }
@@ -393,7 +429,12 @@ void SocTopHarness::apply_accepted_beats(uint32_t sm) {
 
 // §6.5's multi-SM termination: EVERY SM's drain terms and pipeline faces
 // quiet, and EVERY port idle — the all-SMs-DONE join as one predicate. Any
-// SM's activity restarts the shared settle window.
+// SM's activity restarts the shared settle window, which is why the
+// single-SM kSettleCycles bound still covers N SMs: the window measures the
+// slowest straggler's tail, not a sum. `fx_valid` here is each SM's fixed
+// units' SELECTED face (§4.7): a live skid entry exists only on frozen
+// cycles, so on any cycle the machine could be quiescent an empty face means
+// both ranks are empty (the SmTopHarness rationale, per plane).
 bool SocTopHarness::machine_quiet() const {
     const uint32_t all_sms = (1u << kNumSms) - 1u;
     const bool sm_quiet =

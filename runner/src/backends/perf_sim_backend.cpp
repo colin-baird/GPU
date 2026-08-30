@@ -303,9 +303,9 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
         }
 
         if (model.is_panicked()) {
-            // Timing path now emits the same PANIC diagnostic the functional path
-            // does (defect D8b), flagging a drain-timeout if the drain hit
-            // MAX_DRAIN_CYCLES without quiescing (defect D9 — the stat is set by
+            // The timing path emits the same PANIC diagnostic the functional
+            // path does, flagging a drain-timeout when the drain hit
+            // MAX_DRAIN_CYCLES without quiescing (the stat is set by
             // PanicController::commit()).
             print_panic_diagnostic(model, stats.panic_drain_timeout);
             return runner_exit::PANIC;

@@ -158,6 +158,14 @@ int RtlBackend::run(const ProgramImage& image, SimConfig& config,
                   << SmTopHarness::kNumWarps << ")\n";
         return runner_exit::LOAD_CONFIG;
     }
+    // This machine is ONE SM (its sm_id/num_sms straps are tied 0 and 1); a
+    // multi-SM config silently running here would report num_sms = 1 to the
+    // kernel while perf_sim ran N slices — refuse it toward rtl_soc instead.
+    if (config.num_sms != 1) {
+        std::cerr << "Error: --num-sms=" << config.num_sms
+                  << " with the single-SM rtl backend (use --backend=rtl_soc)\n";
+        return runner_exit::LOAD_CONFIG;
+    }
     // The scratchpad is elaborated, not configured (sm_top_harness.h): a
     // config naming another geometry describes a different machine, and a
     // kernel staging map reaching above the DUT's top aliases silently
