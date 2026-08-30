@@ -145,9 +145,9 @@ module fifo_reg #(
     // expressions and merges them back into the single net the knob exists to
     // avoid. Band 0's copies are the ones the occupancy logic reads, so
     // EN_REPL = 1 leaves exactly one cone.
-    (* keep = 1 *) logic [EN_REPL-1:0] push_fire_x;
-    (* keep = 1 *) logic [EN_REPL-1:0] pop_fire_x;
-    (* keep = 1 *) logic [DEPTH-1:0]   ins_oh_x [EN_REPL];
+    (* keep = 1, dont_touch = "yes" *) logic [EN_REPL-1:0] push_fire_x;
+    (* keep = 1, dont_touch = "yes" *) logic [EN_REPL-1:0] pop_fire_x;
+    (* keep = 1, dont_touch = "yes" *) logic [DEPTH-1:0]   ins_oh_x [EN_REPL];
 
     generate
     for (gb = 0; gb < REPL_I; gb++) begin : g_en_band

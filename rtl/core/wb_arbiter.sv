@@ -206,7 +206,7 @@ module wb_arbiter #(
     // loser-holds). Consumed one cycle later, out of the replica bank.
     // Kept as a named node (header): the equation, not its replicas, is what
     // a physical assignment targets.
-    (* keep = 1 *) logic wb_stall_d;
+    (* keep = 1, dont_touch = "yes" *) logic wb_stall_d;
     assign wb_stall_d = ldst_present && (fixed_present || div_due);
 
     // ---- single-winner pick (the lattice) ----------------------------------
@@ -273,10 +273,10 @@ module wb_arbiter #(
     // port, and the two-level topology — the whole point, since only level 2's
     // arms physically reach the GPRF bank columns — is gone from the netlist.
     logic                                             fc_sel_dv;
-    (* keep = 1 *) logic [dispatch_pkg::WARP_W-1:0]    fc_warp;
-    (* keep = 1 *) logic [dispatch_pkg::DEST_W-1:0]    fc_dest;
-    (* keep = 1 *) logic [dispatch_pkg::LANES-1:0]     fc_mask;
-    (* keep = 1 *) logic [dispatch_pkg::OPERAND_W-1:0] fc_data;
+    (* keep = 1, dont_touch = "yes" *) logic [dispatch_pkg::WARP_W-1:0]    fc_warp;
+    (* keep = 1, dont_touch = "yes" *) logic [dispatch_pkg::DEST_W-1:0]    fc_dest;
+    (* keep = 1, dont_touch = "yes" *) logic [dispatch_pkg::LANES-1:0]     fc_mask;
+    (* keep = 1, dont_touch = "yes" *) logic [dispatch_pkg::OPERAND_W-1:0] fc_data;
     logic                                             fc_arch;
 
     assign fc_sel_dv = dv_valid_q && !fixed_present;
@@ -361,7 +361,7 @@ module wb_arbiter #(
     // back into a single flop by the attribute on the declaration, so the
     // freeze's fan-out is split at the source. All bits are identical every
     // cycle.
-    (* dont_merge *) logic [STALL_REPL-1:0] wb_stall_bank_q;
+    (* dont_merge, dont_touch = "yes" *) logic [STALL_REPL-1:0] wb_stall_bank_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin

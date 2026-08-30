@@ -453,19 +453,19 @@ module alu_unit (
     logic [1:0]                              e0_csrid_q;
     logic                                    e0_pred_q;
     logic                                    e0_immne4_q;
-    (* dont_merge *) logic [LANE_REPL-1:0][31:0] e0_imm_x_q;
-    (* dont_merge *) logic [LANE_REPL-1:0][31:0] e0_pci_x_q;
-    (* dont_merge *) logic [LANE_REPL-1:0][31:0] e0_pc4_x_q;
-    (* dont_merge *) logic [LANE_REPL-1:0][3:0]  e0_fn_x_q;
-    (* dont_merge *) logic [LANE_REPL-1:0][2:0]  e0_cond_x_q;
-    (* dont_merge *) logic [LANE_REPL-1:0]       e0_jmp_x_q;
+    (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0][31:0] e0_imm_x_q;
+    (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0][31:0] e0_pci_x_q;
+    (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0][31:0] e0_pc4_x_q;
+    (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0][3:0]  e0_fn_x_q;
+    (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0][2:0]  e0_cond_x_q;
+    (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0]       e0_jmp_x_q;
     // The two shift modes, pre-decoded band-local so EX1's shared shifter
     // takes its fill bit and its output select from FLOPS — no fn compare
     // stands in the shift path. Like e0_fn_x_q these are NOT class-gated:
     // outside the arith class the shift candidate is discarded by EX2's
     // one-hot, so a false SLL/SRA decode there is a don't-care.
-    (* dont_merge *) logic [LANE_REPL-1:0]       e0_sll_x_q;
-    (* dont_merge *) logic [LANE_REPL-1:0]       e0_sra_x_q;
+    (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0]       e0_sll_x_q;
+    (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0]       e0_sra_x_q;
 
     // The four JALR base partials. Deliberately NOT dont_merge and NOT named
     // with the _x_ infix: unlike the banded control copies above, these four
@@ -693,9 +693,9 @@ module alu_unit (
     // dont_merge argument as the EX0 copies: the four bands share a
     // D-input, so an unmarked rank collapses to one net and EX2's select
     // fans out from a single flop again.
-    (* dont_merge *) logic [LANE_REPL-1:0][SEL_W-1:0] e1_sel_x_q;
-    (* dont_merge *) logic [LANE_REPL-1:0]            e1_sltu_x_q;
-    (* dont_merge *) logic [LANE_REPL-1:0][2:0]       e1_cond_x_q;
+    (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0][SEL_W-1:0] e1_sel_x_q;
+    (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0]            e1_sltu_x_q;
+    (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0][2:0]       e1_cond_x_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -1093,11 +1093,11 @@ module alu_unit (
     // wires on the path into the arbiter and moves the select out of this
     // unit; kept, exactly one bundle leaves here and the 2:1 sits beside the
     // two registers it selects between.
-    (* keep = 1 *) logic                               fx_valid_x;
-    (* keep = 1 *) logic [dispatch_pkg::WARP_W-1:0]    fx_warp_x;
-    (* keep = 1 *) logic [dispatch_pkg::DEST_W-1:0]    fx_dest_x;
-    (* keep = 1 *) logic [dispatch_pkg::LANES-1:0]     fx_mask_x;
-    (* keep = 1 *) logic [dispatch_pkg::OPERAND_W-1:0] fx_data_x;
+    (* keep = 1, dont_touch = "yes" *) logic                               fx_valid_x;
+    (* keep = 1, dont_touch = "yes" *) logic [dispatch_pkg::WARP_W-1:0]    fx_warp_x;
+    (* keep = 1, dont_touch = "yes" *) logic [dispatch_pkg::DEST_W-1:0]    fx_dest_x;
+    (* keep = 1, dont_touch = "yes" *) logic [dispatch_pkg::LANES-1:0]     fx_mask_x;
+    (* keep = 1, dont_touch = "yes" *) logic [dispatch_pkg::OPERAND_W-1:0] fx_data_x;
     assign fx_valid_x = wb_stall_q ? fxs_valid_q : fx_valid_q;
     assign fx_warp_x  = wb_stall_q ? fxs_warp_q  : fx_warp_q;
     assign fx_dest_x  = wb_stall_q ? fxs_dest_q  : fx_dest_q;

@@ -35,6 +35,9 @@ part=${3:?}
 mode=${4:?}
 timeout_s=${5:?}
 threads_override=${6:-}
+# Physical-optimisation knob, carried in the environment by the launcher
+# (an empty positional would shift the argument list).
+physopt=${VV_PHYSOPT:-0}
 
 echo vivado > .flow.tool
 
@@ -43,7 +46,7 @@ threads=$(sh ../.vivado_admit.sh .. "${threads_override}") || exit 9
 rm -rf .flow.done .Xil "${rev}".*.rpt "${rev}".metrics.txt "${rev}".vivado.log
 
 {
-    echo "threads=${threads} rev=${rev} top=${top} part=${part} mode=${mode}"
+    echo "threads=${threads} rev=${rev} top=${top} part=${part} mode=${mode} physopt=${physopt}"
     echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 } > run.log
 
@@ -54,7 +57,7 @@ rm -rf .flow.done .Xil "${rev}".*.rpt "${rev}".metrics.txt "${rev}".vivado.log
 set +e
 timeout -k 30 "${timeout_s}" \
     vivado -mode batch -source build.tcl -nojournal -log "${rev}.vivado.log" \
-           -tclargs "${rev}" "${top}" "${part}" "${mode}" "${threads}" \
+           -tclargs "${rev}" "${top}" "${part}" "${mode}" "${threads}" "${physopt}" \
     >> run.log 2>&1
 rc=$?
 set -e

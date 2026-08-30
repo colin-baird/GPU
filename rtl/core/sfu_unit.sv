@@ -1232,7 +1232,7 @@ module sfu_unit #(
     // flop with zero combinational depth. The completing flag needs no
     // replication — it gates fx_valid_q and the narrow warp/dest/mask latch.
     logic col_last_q;
-    (* dont_merge *) logic [GROUPS-1:0][NUM_LANES-1:0] col_en_x_q;
+    (* dont_merge, dont_touch = "yes" *) logic [GROUPS-1:0][NUM_LANES-1:0] col_en_x_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             col_en_x_q <= '0;
@@ -1837,11 +1837,11 @@ module sfu_unit #(
     // wires on the path into the arbiter and moves the select out of this
     // unit; kept, exactly one bundle leaves here and the 2:1 sits beside the
     // two registers it selects between.
-    (* keep = 1 *) logic                               fx_valid_x;
-    (* keep = 1 *) logic [dispatch_pkg::WARP_W-1:0]    fx_warp_x;
-    (* keep = 1 *) logic [dispatch_pkg::DEST_W-1:0]    fx_dest_x;
-    (* keep = 1 *) logic [dispatch_pkg::LANES-1:0]     fx_mask_x;
-    (* keep = 1 *) logic [dispatch_pkg::OPERAND_W-1:0] fx_data_x;
+    (* keep = 1, dont_touch = "yes" *) logic                               fx_valid_x;
+    (* keep = 1, dont_touch = "yes" *) logic [dispatch_pkg::WARP_W-1:0]    fx_warp_x;
+    (* keep = 1, dont_touch = "yes" *) logic [dispatch_pkg::DEST_W-1:0]    fx_dest_x;
+    (* keep = 1, dont_touch = "yes" *) logic [dispatch_pkg::LANES-1:0]     fx_mask_x;
+    (* keep = 1, dont_touch = "yes" *) logic [dispatch_pkg::OPERAND_W-1:0] fx_data_x;
     assign fx_valid_x = wb_stall_q ? fxs_valid_q : fx_valid_q;
     assign fx_warp_x  = wb_stall_q ? fxs_warp_q  : fx_warp_q;
     assign fx_dest_x  = wb_stall_q ? fxs_dest_q  : fx_dest_q;

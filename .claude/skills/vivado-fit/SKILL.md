@@ -57,7 +57,10 @@ which is the authority for anything this file does not answer.
    VM (worker doc rule V1). `VIVADO_THREADS=1` is the safe whole-SM setting.
 
    Useful environment overrides: `VV_PART` (default `xcku5p-ffvb676-2-e`),
-   `VV_MODE` (`ooc` default / `top`), `VIVADO_THREADS` (pins the thread count),
+   `VV_MODE` (`ooc` default / `top`), `VV_XDC` (a different constraint file —
+   the whole-SM Fmax rounds use `sm_top/fmax.xdc`, 3.2 ns), `VV_PHYSOPT=1`
+   (`phys_opt_design` post-place and post-route; off by default so earlier
+   rounds stay comparable), `VIVADO_THREADS` (pins the thread count),
    `ALU_JOB`-style job overrides so a variant fits beside its baseline in a
    distinct job dir.
 

@@ -258,7 +258,7 @@ module divide_unit (
     // The remainder-select flag, one dont_merge copy per lane slot: it
     // steers every FIXUP result mux and the per-slot dzres_q loads, and the
     // replication localizes that fan-out the same way the steer registers do.
-    (* dont_merge *) logic [DLANES-1:0] cap_rem_q;
+    (* dont_merge, dont_touch = "yes" *) logic [DLANES-1:0] cap_rem_q;
     always_ff @(posedge clk) begin
         if (!wb_stall_q && take) begin
             rs1_q        <= dp_rs1_q;
@@ -384,7 +384,7 @@ module divide_unit (
     // that localizes a few-net-into-thousands-of-loads routing tail.
     // no-reset: consumed only at sel_load edges (reset), always loaded the
     // cycle before.
-    (* dont_merge *) logic [DLANES-1:0][DGROUPS-1:0] steer_oh_q;
+    (* dont_merge, dont_touch = "yes" *) logic [DLANES-1:0][DGROUPS-1:0] steer_oh_q;
     always_ff @(posedge clk) begin
         if (!wb_stall_q) begin
             for (int j = 0; j < int'(DLANES); j++) begin

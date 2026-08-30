@@ -15,6 +15,14 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### `fifo_mlab` head capture off a REGISTERED ring address (the pop steers the capture enable only), and the Vivado attribute port (`dont_touch` beside every `dont_merge` / `keep`) — cycle-identical, SYNTH-PENDING on Quartus
+- **Date:** 2026-08-30
+- **Commit:** (this change)
+- **What changed:** `common/fifo_mlab.sv` reads its ring at `rd_nxt_q` (the slot behind the head, a register) on every cycle and LOADS the head on a pop at occupancy >= 2 (from the ring) or when the push becomes the head (from `push_data`), holding otherwise; the `pop` — a COMBINATIONAL backward input whose cone is the consumer's — no longer reaches the LUTRAM read address or the data select, only the banded capture enable. The bound SVA re-expresses the same-address obligation for the new capture cycle and adds `cap_ptr == rd_ptr_q + 1`. Separately, every `(* dont_merge *)` register bank and `(* keep = 1 *)` net in the tree carries `dont_touch = "yes"` beside it (56 sites, 12 files, plus the `tensor_stage` `DONT_MERGE_REGISTER` altera_attribute), so the REGISTER replica banks the Quartus timing campaigns adopted survive Vivado, which ignores the Quartus spellings silently (on the plain `keep` nets the attribute keeps only the net's name; an equivalent combinational copy still merges there).
+- **Why untested (what is owed):** the FIFO change is proven cycle-identical by the sibling equivalence TB (`rtl_tb_fifo_equiv_*`: `fifo_reg` / `fifo_ram` / `fifo_mlab` trace-identical), the `fifo_mlab` scenario suite with the updated SVA in both X modes, the `smem_unit` TB and the RTL e2e gates — but its physical effect on the Cyclone V (the SMEM decoupling FIFO's 105-MLAB ring and the `strm_acquire`-to-head family) has not been fitted. The attribute port is ignored by Quartus by construction, and that claim is itself the standing SYNTH-PENDING item below.
+- **SYNTH-PENDING:** a same-tree Quartus re-fit of P14b/P31 (`smem_unit`) against its pre-change round — 105 MLABs exact, the head-capture family no worse — clears the FIFO half; the wrapper-probe pair named in the attribute entry below clears the attribute half.
+- **Test priority:** low (mechanically gated; the physical verdict is the only open question)
+
 ### Xilinx mapping attributes beside the Quartus ones in every `rtl/prim/` wrapper (`ram_style`, `use_dsp`), and `prim_ram_sdp_be`'s behavioral row reshaped flat
 - **Date:** 2026-08-30
 - **Commit:** (this change)

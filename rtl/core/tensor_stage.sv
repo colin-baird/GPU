@@ -1148,7 +1148,7 @@ module tensor_stage #(
     // so each drives one mux. The write enables read the same copies for the
     // group remap, one copy per logical group position. There is no other
     // copy: the key has no consumer on the read side at all.
-    (* altera_attribute = "-name DONT_MERGE_REGISTER ON" *)
+    (* altera_attribute = "-name DONT_MERGE_REGISTER ON", dont_touch = "yes" *)
     logic [SWZ_W-1:0]  fill_wr_key_x_q [CH_PER_FILL];
 
     logic [SWZ_W-1:0]  fill_wr_key_d;

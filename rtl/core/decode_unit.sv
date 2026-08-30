@@ -765,7 +765,7 @@ module decode_unit #(
     // buffer in front of that term instead of a lookup it shares.
     localparam int unsigned LEG_NGRP = 6;
 
-    (* keep = 1 *) logic [LEG_NGRP-1:0] legal_part;
+    (* keep = 1, dont_touch = "yes" *) logic [LEG_NGRP-1:0] legal_part;
 
     assign legal_part[0] = t_op_alu_q || t_op_md_q || t_opimm_i_q ||
                            t_opimm_sh_q || t_lui_q || t_auipc_q;

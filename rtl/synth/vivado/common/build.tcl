@@ -3,7 +3,7 @@
 # Runs ON THE WORKER, with the job directory as the working directory, from
 # common/flow.sh:
 #   vivado -mode batch -source build.tcl -nojournal -log <rev>.vivado.log \
-#          -tclargs <rev> <top> <part> <mode> <threads>
+#          -tclargs <rev> <top> <part> <mode> <threads> [physopt]
 #
 # It is the analogue of a probe's Quartus setup.tcl PLUS the map/fit/sta chain:
 # Vivado has no per-stage executables, so one Tcl script calls every stage
@@ -28,6 +28,13 @@ set top  [lindex $argv 1]
 set part [lindex $argv 2]
 set mode [lindex $argv 3]
 set thr  [lindex $argv 4]
+# Optional sixth argument (launcher knob VV_PHYSOPT): 1 runs phys_opt_design
+# after placement and again after routing. Off by default so a probe's
+# numbers stay comparable with the rounds already harvested; the Fmax rounds
+# turn it on. Cycle-neutral by construction -- it replicates, retimes across
+# nothing, and re-places high-fanout drivers; the netlist's behaviour is the
+# RTL's.
+set physopt [expr {[llength $argv] > 5 ? [lindex $argv 5] : 0}]
 set jd   [pwd]
 
 # Thread cap chosen at launch by common/admit.sh from the worker's occupancy
@@ -58,7 +65,14 @@ synth_design -top $top -part $part -mode $syn_mode -flatten_hierarchy rebuilt
 
 opt_design
 place_design
+if {$physopt} { phys_opt_design }
 route_design
+if {$physopt} { phys_opt_design }
+# The routed checkpoint, so a later session can open the design and query
+# paths the fixed report set does not carry (a family below the worst 100,
+# a fan-out census, a placement query) without re-running the flow. Not
+# harvested -- it stays on the worker beside the reports.
+write_checkpoint -force $jd/$rev.routed.dcp
 
 report_utilization                       -file $jd/$rev.util.rpt
 report_utilization -hierarchical -hierarchical_depth 6 \
@@ -73,7 +87,7 @@ report_timing_summary -delay_type min_max -max_paths 10 \
 # above already spans both and there is no -40 C / 100 C sweep to run. What
 # these two add is WHERE: the top 100 setup paths node by node, and one worst
 # path per endpoint for the family census.
-report_timing -setup -max_paths 100  -path_type full_clock_expanded \
+report_timing -setup -max_paths 300  -path_type full_clock_expanded \
                                          -file $jd/$rev.paths_full.rpt
 report_timing -setup -max_paths 5000 -nworst 1 -path_type summary \
                                          -file $jd/$rev.paths_pairs.rpt

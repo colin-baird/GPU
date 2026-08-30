@@ -1250,7 +1250,7 @@ module copy_engine #(
     localparam int unsigned LOAD_REPL = 4;
     localparam int unsigned BAND_RECS = BANKS / LOAD_REPL;   // 4
 
-    (* keep = 1 *) logic [LOAD_REPL-1:0] fmt_load_x;
+    (* keep = 1, dont_touch = "yes" *) logic [LOAD_REPL-1:0] fmt_load_x;
 
     // Band 0 also serves the consumers that are not per-record — the register
     // updates and `pend_last` — exactly as `fifo_reg`'s band 0 serves its

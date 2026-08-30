@@ -40,8 +40,7 @@ module fifo_mlab_sva #(
     input logic [$clog2(DEPTH)-1:0]   rd_ptr_q,
     input logic [$clog2(DEPTH)-1:0]   cap_ptr,
     input logic                       bypass,
-    input logic [WIDTH-1:0]           ring_rdata,
-    input logic [$clog2(DEPTH+1)-1:0] size_d
+    input logic [WIDTH-1:0]           ring_rdata
 );
 
     localparam int CNT_W  = $clog2(DEPTH + 1);
@@ -97,12 +96,17 @@ module fifo_mlab_sva #(
         (wr_ptr_q - rd_ptr_q) == size_q[PTR_W-1:0]);
 
     // Same-address read-during-write across prim_ram_mlab's two ports is
-    // UNDEFINED (wrapper artifact 4) and the value is CAPTURED into the head
-    // register every non-stalled cycle the queue stays non-empty. fifo_mlab
-    // states the collision case is exactly the bypass case, where the read is
-    // not captured.
+    // UNDEFINED (wrapper artifact 4). The read is CAPTURED into the head
+    // register only on a promote — a pop at occupancy >= 2 — so that is the
+    // one cycle a same-cycle push must not target the slot being read.
     p_no_captured_rdw_collision: assert property (@(posedge clk) disable iff (!rst_n)
-        (push_fire && (size_d != '0) && !bypass) |-> (cap_ptr != wr_ptr_q));
+        (push_fire && pop_fire && ({{(32-CNT_W){1'b0}}, size_q} >= 32'd2))
+            |-> (cap_ptr != wr_ptr_q));
+
+    // The read address is the slot behind the head on every cycle — a
+    // committed value, never steered by the pop.
+    p_cap_ptr_behind_head: assert property (@(posedge clk) disable iff (!rst_n)
+        cap_ptr == (rd_ptr_q + {{(PTR_W-1){1'b0}}, 1'b1}));
 
     // The bypass fires exactly when the pushed entry becomes the head — the
     // occupancy net of a same-cycle pop is zero.

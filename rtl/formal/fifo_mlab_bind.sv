@@ -23,6 +23,5 @@ bind fifo_mlab fifo_mlab_sva #(
     .rd_ptr_q    (rd_ptr_q),
     .cap_ptr     (cap_ptr),
     .bypass      (bypass),
-    .ring_rdata  (ring_rdata),
-    .size_d      (size_d)
+    .ring_rdata  (ring_rdata)
 );

@@ -887,7 +887,7 @@ module fetch_unit #(
     localparam int unsigned MUX_GRP  = 3;
     localparam int unsigned MUX_NGRP = (NUM_WARPS + MUX_GRP - 1) / MUX_GRP;
 
-    (* keep = 1 *) logic [MUX_NGRP-1:0][31:0] addr_part;
+    (* keep = 1, dont_touch = "yes" *) logic [MUX_NGRP-1:0][31:0] addr_part;
 
     generate
     for (gg = 0; gg < MUX_NGRP; gg++) begin : g_addr_part

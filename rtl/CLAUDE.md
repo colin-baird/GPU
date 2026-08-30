@@ -184,12 +184,16 @@ any gate:
   `ram_style` attribute ignored under a warning). The M10K/DSP columns of
   `fpga_resource_budget.md` are unchanged by construction; the Xilinx census
   lives in `rtl/synth/vivado/README.md`.
-- **Vendor attributes do not carry, silently.** `(* dont_merge *)` is a Quartus
-  attribute and Vivado ignores it without a warning, so every rank whose flops
-  share D inputs collapses — measured at the ALU probe as 13,422 FFs against
-  Quartus's 17,440 for the same sources. Read a Vivado number against the
-  netlist it actually measured, and expect the same for `keep`, `preserve` and
-  `dont_replicate`.
+- **Vendor attributes do not carry, silently.** `(* dont_merge *)` and
+  `(* keep *)` are Quartus spellings that Vivado ignores without a warning —
+  measured at the ALU probe as 13,422 FFs against Quartus's 17,440 for the
+  same sources — so every replica bank in the tree carries
+  `dont_touch = "yes"` beside them, and a new bank must too. The form
+  matters: `dont_touch` on a REGISTER keeps the replica under both tools; on a
+  NET it keeps only the net, and an equivalent combinational copy still
+  merges and returns as a LUT1 chain. A replica band that has to survive both
+  tools is a band of flops (the ALU `LANE_REPL` and `fifo_mlab` idiom). Read a
+  Vivado number against the netlist it actually measured.
 
 ## Unit bring-up ladder (incremental verification before end-to-end exists)
 

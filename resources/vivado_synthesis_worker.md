@@ -45,14 +45,18 @@ for the same sources, with zero LUTRAM/SRL: `(* dont_merge *)` is a Quartus
 attribute, **Vivado ignores it silently — no warning anywhere in the log** — so
 every rank whose flops share D inputs collapses. Here that was the probe
 harness's parallel input re-rank (~3.5 K flops) and the ALU's own `LANE_REPL=4`
-control bands (~400). The practical consequence is that a Vivado LUT number is
-a number for a slightly *different netlist*, and any fan-out banding a Quartus
-timing campaign adopted as a lever is physically absent. `(* dont_touch =
-"yes" *)` beside the existing attribute is the portable form — Vivado honours
-it, Quartus ignores it — but applying it edits sources shared with the Quartus
-flow and is port work, not flow work. Expect the same class for `keep`,
-`preserve`, `dont_replicate` and, most of all, the `rtl/prim/` wrappers'
-inference templates.
+control bands (~400). The tree's answer (the whole-SM Fmax campaign,
+`rtl/synth/vivado/README.md`) is `(* dont_touch = "yes" *)` beside every
+`dont_merge` / `keep` — Vivado honours it, Quartus ignores it — with one rule
+the campaign measured: **on a register it keeps the replica; on a net it keeps
+only the net**, so an equivalent combinational replica still merges at
+synthesis and is re-derived through a LUT1 chain (worse than no attribute),
+and a band that must survive both tools is a band of flops. A `dont_touch`
+register is also one `phys_opt_design` will not replicate on its own, which is
+the intent on a designed replica bank. Expect the silent-ignore class for
+every other vendor attribute — `preserve`, `dont_replicate`, `maxfan`, and
+most of all the `rtl/prim/` wrappers' inference templates, which is why each
+wrapper carries its Xilinx attribute beside the Quartus one.
 
 ## What is installed
 
@@ -131,13 +135,29 @@ read_xdc <job dir>/*.xdc
 synth_design -top $top -part $part -mode out_of_context -flatten_hierarchy rebuilt
 opt_design
 place_design
+[phys_opt_design]                                                     ;# VV_PHYSOPT=1 only
 route_design
+[phys_opt_design]                                                     ;# VV_PHYSOPT=1 only
+write_checkpoint <rev>.routed.dcp                                     ;# stays on the worker
 report_utilization / report_utilization -hierarchical / report_route_status
 report_timing_summary -delay_type min_max
-report_timing -setup -max_paths 100  -path_type full_clock_expanded   ;# where it fails
+report_timing -setup -max_paths 300  -path_type full_clock_expanded   ;# where it fails
 report_timing -setup -max_paths 5000 -nworst 1 -path_type summary     ;# the endpoint census
 <rev>.metrics.txt from get_property SLACK                             ;# the gate numbers
 ```
+
+`VV_PHYSOPT=1` on the submit adds `phys_opt_design` after placement and again
+after routing — Vivado's placement-aware fan-out replication, register
+re-placement and net re-routing on the failing paths. It is off by default so a
+probe's numbers stay comparable with the rounds harvested before the knob
+existed; the whole-SM Fmax rounds run with it on (`rtl/synth/vivado/README.md`
+records what it bought). It is cycle-neutral by construction — nothing it does
+changes the netlist's behaviour — and the knob rides the ssh environment into
+`flow.sh` rather than the positional list, whose last argument (the thread
+count) may legitimately be empty. The routed checkpoint is written on every
+run so a later session can open the design and query a path family the fixed
+report set does not carry (`open_checkpoint`, then `report_timing -from …`)
+without re-running the flow; it is not harvested.
 
 Five things about it are load-bearing:
 

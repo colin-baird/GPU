@@ -54,6 +54,11 @@ VV_MODE=${VV_MODE:-ooc}
 # The constraint file staged as the job dir's XDC. Probes take the shared
 # 150 MHz clocks.xdc; a design with real pins overrides it with its own.
 VV_XDC=${VV_XDC:-}
+# 1 adds phys_opt_design after place and after route (build.tcl). Default 0:
+# a probe's numbers stay comparable with the rounds already harvested. The
+# Fmax rounds set it; the knob rides the ssh environment because flow.sh's
+# positional list ends in an optional (possibly empty) thread count.
+VV_PHYSOPT=${VV_PHYSOPT:-0}
 
 vv_check_worker() {
     # `vivado -version` costs ~10-15 s of JIT Rosetta start-up, so the liveness
@@ -129,9 +134,9 @@ vv_launch() {
     # so a concurrent launch never reads a half-written copy.
     scp -q "${here}/common/admit.sh" "${VV_HOST}:builds/.vivado_admit.sh.$$" \
         && ssh -o BatchMode=yes "${VV_HOST}" "mv -f builds/.vivado_admit.sh.$$ builds/.vivado_admit.sh"
-    echo "job ${job} started (rev ${rev}, top ${top}, part ${VV_PART}, mode ${VV_MODE}, timeout ${timeout_s}s, threads ${VIVADO_THREADS:-by occupancy})"
+    echo "job ${job} started (rev ${rev}, top ${top}, part ${VV_PART}, mode ${VV_MODE}, timeout ${timeout_s}s, threads ${VIVADO_THREADS:-by occupancy}, physopt ${VV_PHYSOPT})"
     ssh -tt -o BatchMode=yes "${VV_HOST}" \
-        "cd builds/${job} && flock -n -E 73 .flow.lock sh flow.sh ${rev} ${top} ${VV_PART} ${VV_MODE} ${timeout_s} ${VIVADO_THREADS:-}" \
+        "cd builds/${job} && VV_PHYSOPT=${VV_PHYSOPT} flock -n -E 73 .flow.lock sh flow.sh ${rev} ${top} ${VV_PART} ${VV_MODE} ${timeout_s} ${VIVADO_THREADS:-}" \
         || { rc=$?; case ${rc} in
                  73) echo "job ${job} REFUSED: a flow already holds builds/${job}/.flow.lock (see ./worker_status.sh)"; exit 3 ;;
                  9)  echo "job ${job} REFUSED by admission control: too many Vivado flows, or not enough free RAM (see the reason above, and ./worker_status.sh)"; exit 9 ;;

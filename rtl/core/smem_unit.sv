@@ -621,11 +621,13 @@ module smem_unit #(
     //
     // STORAGE FORM. The ring is one prim_ram_mlab of ceil(2089/20) = 105
     // memory LABs, each holding FIFO_D = 4 of its 32 rows; the head is the
-    // only slot standing in flops, re-captured each cycle off the ring's
-    // asynchronous read port -- or straight from push_data on the empty-queue
-    // bypass, the one case where the slot being read is the slot being
-    // written. A record this wide at a depth this shallow is exactly the shape
-    // LUTRAM prices well and a flop file does not.
+    // only slot standing in flops. The ring is read at the slot behind the
+    // head (a register) on every cycle, and the head LOADS from that read on a
+    // pop at occupancy >= 2, from push_data when the push becomes the head
+    // (an empty queue, or a head popped this cycle with nothing behind it),
+    // and HOLDS otherwise -- so the pop steers only the head's enable, never
+    // the LUTRAM address. A record this wide at a depth this shallow is
+    // exactly the shape LUTRAM prices well and a flop file does not.
     logic               fifo_pop;
     logic               fifo_head_valid_q;
     logic [ENTRY_W-1:0] fifo_head_data_q;
@@ -641,16 +643,16 @@ module smem_unit #(
     // FIFO_EN_REPL: the head-capture replication this queue asks for
     // (fifo_mlab's physical-only knob, behaviorally invisible at any value).
     // The arithmetic that picks it: the head register is ENTRY_W = 2,089 bits
-    // and TWO nets steer every one of them — the capture enable (the queue is
-    // non-empty once this cycle resolves) and the bypass select (push_data
-    // against the ring's read port). Four bands split the head into that many
-    // equal-as-possible slices, each with its own `keep`-held copy of both
-    // cones, so each net drives ~522 loads instead of 2,089 — the step that
-    // brings them into the range the fitter routes locally — for four copies
-    // of a CNT_W occupancy compare and a push qualifier, a few ALMs. Eight
-    // bands would halve it again at twice the replica count, which the
-    // sub-nanosecond size of this family does not ask for.
-    localparam int FIFO_EN_REPL = 4;
+    // and two nets steer every one of them -- the capture enable (a bypass or
+    // a promote this cycle) and the arm select (push_data against the ring's
+    // read) -- a routing tail with almost no logic depth in it. Eight bands
+    // split the head into that many equal-as-possible slices, each with its
+    // own copy of both cones off three registered occupancy predicates of its
+    // own, so each net drives ~261 loads instead of 2,089: the range the
+    // fitter routes locally, and the width at which this family stops
+    // leading the whole-SM Fmax census. Cost: three flops and two LUTs per
+    // band.
+    localparam int FIFO_EN_REPL = 8;
 
     fifo_mlab #(
         .WIDTH  (ENTRY_W),

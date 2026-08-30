@@ -44,20 +44,29 @@
 // STRUCTURE. Every accepted entry is written into the ring at wr_ptr_q; the
 // head entry lives at rd_ptr_q AND is mirrored in the head_data_q register
 // (the ring keeps the head's slot until the pop advances rd_ptr_q past it —
-// nothing ever reads a popped slot again). Each non-stalled cycle the head
-// register re-captures the entry that will be the head next cycle:
+// nothing ever reads a popped slot again). The ring's asynchronous read port
+// is addressed by a REGISTER — rd_nxt_q, the slot BEHIND the head — on every
+// cycle, so the pop steers no address: the read is combinational
+// ([H]/prim_ram_mlab artifact 4) off a value that stood at the clock edge,
+// and its data is a function of committed state alone. The head register
+// LOADS on exactly two cycles and HOLDS on every other:
 //   - from `push_data` directly (the BYPASS) when this cycle's push lands in
 //     an otherwise-empty queue — i.e. occupancy net of a same-cycle pop is
-//     zero, which is exactly the case where the ring slot being read is the
-//     slot being written and prim_ram_mlab's same-address prohibition binds;
-//   - from the asynchronous read port at rd_ptr_q + pop_fire otherwise. The
-//     read is combinational ([H]/prim_ram_mlab artifact 4), so the captured
-//     value is the ring content this cycle and the boundary published to the
-//     consumer is still this module's own register.
-// The same-address obligation is discharged structurally: the non-bypass
-// capture reads an entry that survives this cycle's pop (occupancy after pop
-// >= 1), and the write targets the slot BEHIND the live entries, so the two
-// pointers coincide only in the bypass case — where the read is not captured.
+//     zero, which is exactly the case where the slot being read is (or is
+//     beside) the slot being written and prim_ram_mlab's same-address
+//     prohibition binds;
+//   - from the read port (the PROMOTE) when a pop retires the head at
+//     occupancy >= 2, so the slot behind it becomes the head.
+// The data select between the two arms reads `size_q` alone (the push is the
+// next head whenever the ring holds at most the head), so the pop — a
+// COMBINATIONAL backward input whose cone is the consumer's — reaches only
+// the capture ENABLE, one LUT ahead of the flop, never the LUTRAM address or
+// the data path. The same-address obligation is discharged structurally: the
+// PROMOTE reads the slot behind a head that had at least one entry behind
+// it, and the write targets the slot BEHIND the live entries, so the two
+// pointers coincide only when occupancy is 1 — where the read is never
+// captured (a same-cycle push at occupancy 1 either bypasses, with a pop, or
+// leaves the head standing, without one).
 //
 // FREEZE. Every register — head, pointers, counters — is enabled by
 // tick_en = !stall, and the ring write is gated by push_fire (itself
@@ -65,15 +74,14 @@
 // identically once the stall clears.
 //
 // EN_REPL — the head-capture fan-out knob (PHYSICAL ONLY, the fifo_reg
-// precedent). The capture enable (the queue stays non-empty this cycle) and
-// the bypass select steer EVERY head bit — at a wide WIDTH that is two nets
-// into a thousand-plus loads, a routing tail with almost no logic depth in
-// it. EN_REPL splits the head register into that many equal-as-possible
-// BANDS, each with its own `keep`-held copy of the capture-enable/bypass
-// cone derived from identical inputs. Band 0's copies are what the SVA
-// observes; every band is bit-for-bit the same logic on the same cycle, so
-// the knob is invisible to the contract and to every TB. Default 1 is the
-// single net the module has always had.
+// precedent). The capture enable (a bypass or a promote this cycle) and the
+// arm select (push versus ring) steer EVERY head bit — at a wide WIDTH that
+// is two nets into a thousand-plus loads, a routing tail with almost no
+// logic depth in it. EN_REPL splits the head register into that many
+// equal-as-possible BANDS, each with its own `keep`-held copy of the
+// enable/select cone off its own registered occupancy predicates. Every band
+// is bit-for-bit the same logic on the same cycle, so the knob is invisible to
+// the contract and to every TB. Default 1 is the single net the module has always had.
 module fifo_mlab #(
     parameter int unsigned WIDTH = 32,
     parameter int unsigned DEPTH = 16,  // power of two, 2..32 (see header)
@@ -148,6 +156,10 @@ module fifo_mlab #(
     // ---- pointers and occupancy --------------------------------------------
     logic [PTR_W-1:0] wr_ptr_q;
     logic [PTR_W-1:0] rd_ptr_q;
+    // The slot behind the head, kept as a register so the ring's read
+    // address is zero-logic off the clock edge: rd_nxt_q == rd_ptr_q + 1 on
+    // every cycle (both advance together on a pop).
+    logic [PTR_W-1:0] rd_nxt_q;
 
     logic [CNT_W-1:0] size_d;
     always_comb begin
@@ -167,6 +179,7 @@ module fifo_mlab #(
             pushes_q     <= '0;
             wr_ptr_q     <= '0;
             rd_ptr_q     <= '0;
+            rd_nxt_q     <= PTR_ONE;
         end else if (tick_en) begin
             head_valid_q <= (size_d != '0);
             size_q       <= size_d;
@@ -177,14 +190,14 @@ module fifo_mlab #(
             end
             if (pop_fire) begin
                 rd_ptr_q <= rd_ptr_q + PTR_ONE;
+                rd_nxt_q <= rd_nxt_q + PTR_ONE;
             end
         end
     end
 
     // ---- the ring ----------------------------------------------------------
     // Occupancy net of this cycle's pop; zero means a same-cycle push (if any)
-    // becomes the head — the bypass case, and the only case where the capture
-    // address could name the slot being written.
+    // becomes the head — the bypass case.
     logic [CNT_W-1:0] live_after_pop;
     assign live_after_pop = pop_fire ? (size_q - CNT_ONE) : size_q;
 
@@ -196,9 +209,9 @@ module fifo_mlab #(
     /* verilator lint_on UNUSEDSIGNAL */
     assign bypass = push_fire && (live_after_pop == '0);
 
-    // Next head's ring slot: the current head advances past a popped entry.
+    // The capture address: the slot behind the head, a register (above).
     logic [PTR_W-1:0] cap_ptr;
-    assign cap_ptr = pop_fire ? (rd_ptr_q + PTR_ONE) : rd_ptr_q;
+    assign cap_ptr = rd_nxt_q;
 
     logic [WIDTH-1:0] ring_rdata;
     prim_ram_mlab #(
@@ -215,15 +228,42 @@ module fifo_mlab #(
 
     // ---- the head register (the show-ahead capture) ------------------------
     // no-reset: head_data_q is only consumed under head_valid_q (reset). The
-    // capture enable admits every cycle the queue is non-empty after this
-    // cycle resolves — re-capturing an unmoved head reloads the identical ring
-    // word, and the bypass arm substitutes push_data exactly when the ring
-    // read would collide with the write (see STRUCTURE). The enable/select
-    // cone is replicated per EN_REPL band (`keep` is what stops synthesis
-    // from merging the copies back into the one net the knob exists to
-    // avoid); band 0's copies mirror the `bypass` net the SVA observes.
+    // head loads on a bypass (the push becomes the head) or a promote (a pop
+    // at occupancy >= 2 makes the slot behind the head the head) and holds
+    // otherwise; the arm is `take_push_x` — the ring holds at most the head,
+    // so a push accepted this cycle is the next head — which a promote never
+    // selects (it needs occupancy >= 2) and a bypass always does (it needs
+    // occupancy net of the pop to be zero, i.e. at most one entry standing).
+    //
+    // THE POP IS THE ONLY LATE INPUT, and it reaches exactly one LUT ahead of
+    // the head flops: the enable is `pop ? (push && size == 1 || size >= 2)
+    // : (push && size == 0)`, and the three occupancy predicates it reads are
+    // REGISTERED, one copy per EN_REPL band (written from size_d, so each
+    // describes this cycle's size_q). Registered copies rather than derived
+    // ones because a synthesizer merges equivalent combinational copies back
+    // into one driver and re-derives the kept nets through a buffer chain —
+    // Vivado does exactly that under `dont_touch` — whereas distinct flops
+    // held apart by `dont_merge` / `dont_touch` give every band a LUT no
+    // other band's is equivalent to. The unbanded `bypass` net above is what
+    // the SVA observes; every band's enable folds the same verdict.
+    (* dont_merge, dont_touch = "yes" *) logic [EN_REPL-1:0] eq0_x_q;  // size_q == 0
+    (* dont_merge, dont_touch = "yes" *) logic [EN_REPL-1:0] eq1_x_q;  // size_q == 1
+    (* dont_merge, dont_touch = "yes" *) logic [EN_REPL-1:0] ge2_x_q;  // size_q >= 2
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            eq0_x_q <= {EN_REPL{1'b1}};
+            eq1_x_q <= '0;
+            ge2_x_q <= '0;
+        end else if (tick_en) begin
+            eq0_x_q <= {EN_REPL{(size_d == '0)}};
+            eq1_x_q <= {EN_REPL{(size_d == CNT_ONE)}};
+            ge2_x_q <= {EN_REPL{(size_d[CNT_W-1:1] != '0)}};
+        end
+    end
+
     (* keep = 1 *) logic [EN_REPL-1:0] cap_en_x;
-    (* keep = 1 *) logic [EN_REPL-1:0] bypass_x;
+    (* keep = 1 *) logic [EN_REPL-1:0] take_push_x;
 
     genvar gb;
     generate
@@ -231,12 +271,13 @@ module fifo_mlab #(
         localparam int B_LSB = (gb * WIDTH_I) / REPL_I;
         localparam int B_W   = (((gb + 1) * WIDTH_I) / REPL_I) - B_LSB;
 
-        assign cap_en_x[gb] = tick_en && (size_d != '0);
-        assign bypass_x[gb] = push_fire && (live_after_pop == '0);
+        assign take_push_x[gb] = !ge2_x_q[gb];
+        assign cap_en_x[gb]    = tick_en &&
+            (pop ? ((push && eq1_x_q[gb]) || ge2_x_q[gb]) : (push && eq0_x_q[gb]));
 
         always_ff @(posedge clk) begin
             if (cap_en_x[gb]) begin
-                head_data_q[B_LSB +: B_W] <= bypass_x[gb]
+                head_data_q[B_LSB +: B_W] <= take_push_x[gb]
                     ? push_data[B_LSB +: B_W]
                     : ring_rdata[B_LSB +: B_W];
             end

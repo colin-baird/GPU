@@ -1161,7 +1161,7 @@ module warp_scheduler #(
     // argument is at the record-B corrections). dont_merge is LOAD-BEARING:
     // the copies are identical by construction and would otherwise be merged
     // back.
-    (* dont_merge *) logic [NUM_WARPS-1:0] wr_valid_x_q;
+    (* dont_merge, dont_touch = "yes" *) logic [NUM_WARPS-1:0] wr_valid_x_q;
     logic [NUM_WARPS-1:0] act_w;            // `act`, per warp
     logic [NUM_WARPS-1:0] wr_sel_oh_q;     // which one (the ACT rank's select)
 
@@ -2894,14 +2894,14 @@ module warp_scheduler #(
     // decision-vector / pop-history registers, the barrier arrival and the
     // shadow set (single ANDs), the release's per-warp late arrival and the
     // diagnostic's arrival capture — each one gate level.
-    (* keep = 1 *) logic [NUM_WARPS-1:0] sel_pop_k;   // -> `hd_pop`
-    (* keep = 1 *) logic [NUM_WARPS-1:0] sel_wr_k;    // -> `wr_sel_oh_q`
-    (* keep = 1 *) logic [NUM_WARPS-1:0] sel_ws_k;    // -> `wsel_q`
-    (* keep = 1 *) logic [NUM_WARPS-1:0] sel_pp_k;    // -> `pop_prev_q`
-    (* keep = 1 *) logic [NUM_WARPS-1:0] sel_arr_k;   // -> `arr_oh_q`
-    (* keep = 1 *) logic [NUM_WARPS-1:0] sel_bar_k;   // -> the arrival plane
-    (* keep = 1 *) logic [NUM_WARPS-1:0] sel_dga_k;   // -> `dg_arr_q`
-    (* keep = 1 *) logic [NUM_WARPS-1:0] sel_shd_k;   // -> the shadow set
+    (* keep = 1, dont_touch = "yes" *) logic [NUM_WARPS-1:0] sel_pop_k;   // -> `hd_pop`
+    (* keep = 1, dont_touch = "yes" *) logic [NUM_WARPS-1:0] sel_wr_k;    // -> `wr_sel_oh_q`
+    (* keep = 1, dont_touch = "yes" *) logic [NUM_WARPS-1:0] sel_ws_k;    // -> `wsel_q`
+    (* keep = 1, dont_touch = "yes" *) logic [NUM_WARPS-1:0] sel_pp_k;    // -> `pop_prev_q`
+    (* keep = 1, dont_touch = "yes" *) logic [NUM_WARPS-1:0] sel_arr_k;   // -> `arr_oh_q`
+    (* keep = 1, dont_touch = "yes" *) logic [NUM_WARPS-1:0] sel_bar_k;   // -> the arrival plane
+    (* keep = 1, dont_touch = "yes" *) logic [NUM_WARPS-1:0] sel_dga_k;   // -> `dg_arr_q`
+    (* keep = 1, dont_touch = "yes" *) logic [NUM_WARPS-1:0] sel_shd_k;   // -> the shadow set
     always_comb begin
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
             sel_pop_k[w] = pick_en && (pick_hi[w] || (!any_hi && pick_lo[w]));
@@ -2922,9 +2922,9 @@ module warp_scheduler #(
     // "Anything eligible", likewise one kept copy per capture: the
     // validity replica bank, the record's validity and (inverted, so the
     // flop's LUT absorbs the NOT) the decision vector's no-decision column.
-    (* keep = 1 *) logic [NUM_WARPS-1:0] any_x_k;     // -> `wr_valid_x_q`
-    (* keep = 1 *) logic                 any_wv_k;    // -> `wr_valid_q`
-    (* keep = 1 *) logic                 none_ws_k;   // -> `wsel_q[PK_NONE]`
+    (* keep = 1, dont_touch = "yes" *) logic [NUM_WARPS-1:0] any_x_k;     // -> `wr_valid_x_q`
+    (* keep = 1, dont_touch = "yes" *) logic                 any_wv_k;    // -> `wr_valid_q`
+    (* keep = 1, dont_touch = "yes" *) logic                 none_ws_k;   // -> `wsel_q[PK_NONE]`
     always_comb begin
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
             any_x_k[w] = |elig;

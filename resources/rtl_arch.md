@@ -529,18 +529,20 @@ arithmetic (exact, because the difference is bounded by `DEPTH`). Every register
 | | `fifo_reg` | `fifo_ram` | `fifo_mlab` |
 |---|---|---|---|
 | Storage | register file, compacted at the head by a shift | head + skid + RAM read bus, bulk in one `prim_ram_sdp` | head register + pointer ring, bulk in one `prim_ram_mlab` (every entry in the ring, the head's slot mirrored into the head register) |
-| Structural invariant | array always compacted at the head end | `ram_cnt_q > 0 => skid_valid_q \|\| bus_valid_q` -- **the RAM is never entry #2**, which is what makes the 1-cycle pop-to-next-head promise hold (header section `Structure`) | `(wr_ptr_q - rd_ptr_q) mod DEPTH == size_q mod DEPTH` (the ring census); the ASYNCHRONOUS read is what makes pop-to-next-head 1 cycle with no skid at all -- the head register re-captures `ring[rd_ptr + pop]` every non-stalled cycle |
+| Structural invariant | array always compacted at the head end | `ram_cnt_q > 0 => skid_valid_q \|\| bus_valid_q` -- **the RAM is never entry #2**, which is what makes the 1-cycle pop-to-next-head promise hold (header section `Structure`) | `(wr_ptr_q - rd_ptr_q) mod DEPTH == size_q mod DEPTH` (the ring census); the ASYNCHRONOUS read is what makes pop-to-next-head 1 cycle with no skid at all -- the ring is read at `rd_nxt_q` (the slot behind the head, a register: `rd_ptr_q + 1`) on every cycle, and the head register LOADS from it on a pop at occupancy >= 2 (the PROMOTE), from `push_data` when the push becomes the head (the BYPASS), and HOLDS otherwise; the pop reaches only the capture enable, never the LUTRAM address or the data select |
 | Constraints | -- | `DEPTH >= 4`; backing RAM rounded to `2**$clog2(DEPTH)` rows | `DEPTH` a power of two in 2..32 (pointer truncation wrap; one MLAB row bank) |
 | Wrapper use | none | `prim_ram_sdp` at `OUTPUT_REG=0` -- see the header's `STORAGE DISCIPLINE`, and its `rd_issue` rule that guarantees a bus datum is captured no later than the cycle a new read is accepted | `prim_ram_mlab` -- the asynchronous-read LUTRAM, `ceil(WIDTH/20)` MLABs at any legal depth |
 | Fit | no standalone probe; P8 confirms the in-flight instance stayed in flops | P7 (`rtl-fifo-ram`) HARVESTED 2026-07-31 -- 2 M10K / 0 DSP, 106 ALM / 191 regs, +0.968 ns | no standalone probe; the retired wide divide's P38 harvests are its fit datapoints -- the 1,064 x 32 ring mapped at exactly 54 MLABs in all seven rounds. The tree's live instance is `smem_unit`'s SIMT decoupling FIFO (2,089 x 4), whose 105-MLAB ring P14b asserts as an equality |
 
 Same-address read-during-write never occurs in `fifo_ram`: a read is issued only when the RAM is
 non-empty and the invariant bounds `ram_cnt_q` at `DEPTH-1`, so the pointers cannot coincide.
-`fifo_mlab` discharges `prim_ram_mlab`'s same-address obligation structurally instead: the captured
-read (`rd_ptr + pop`) always names an entry that survives this cycle's pop, the write lands behind
-the live span, and the one case the two pointers coincide — this cycle's push becoming the head of
-an otherwise-empty queue — is exactly the BYPASS arm, where the head register captures `push_data`
-and the ring read is presented-but-unused (the allowance the wrapper's artifact 4 grants).
+`fifo_mlab` discharges `prim_ram_mlab`'s same-address obligation structurally instead: the read is
+captured only on a PROMOTE (a pop at occupancy >= 2), when the slot behind the head holds a live
+entry and the write lands behind the live span, so the two pointers cannot coincide; the one
+occupancy at which they do coincide under a push (occupancy 1, the read address being the slot the
+push fills) is a cycle the head either takes `push_data` (with a pop: the BYPASS arm) or holds
+(without one), and the ring read is presented-but-unused (the allowance the wrapper's artifact 4
+grants).
 
 **`fifo_reg`'s `EN_REPL`: the entry-enable fan-out knob (physical only, `1 <= EN_REPL <= WIDTH`,
 elaboration-guarded).** The pop decision and the insertion one-hot steer EVERY entry flop --
@@ -556,10 +558,10 @@ held apart by a **`(* keep = 1 *)`** attribute -- the net-level counterpart of t
 synthesis from common-subexpressioning the copies back into one net. Every band is bit-for-bit the
 same logic on the same cycle, so `EN_REPL` is invisible to the contract, to `fifo_reg_sva`, and to
 every TB. **Default 1 is the single net the module has always had**: band 0's copies are also what
-the occupancy counters read. `fifo_mlab` carries the same knob over its own two head-capture nets
-(the capture enable and the bypass select, banded and `keep`-held identically), and the tree's only
+the occupancy counters read. `fifo_mlab` carries the same knob over its own head-capture nets
+(the capture enable and the push-versus-ring arm select, banded and `keep`-held identically), and the tree's only
 instance that overrides either is `smem_unit`'s SIMT decoupling FIFO on the `fifo_mlab` side
-(`FIFO_EN_REPL` = 4, from the fan-out arithmetic recorded there); every other instance of either
+(`FIFO_EN_REPL` = 8, from the fan-out arithmetic recorded there); every other instance of either
 module elaborates at the default and is untouched.
 
 ---
@@ -1451,20 +1453,21 @@ copy engine's write port.
   Landing the clear a cycle late is safe at both ends: the earliest capture write is `t+3` (a fast
   load's `cap2` rank), and the previous access's result left through `wb_data_q` at its take,
   strictly before the pop that follows it.
-- **The queue's storage is a LUTRAM ring, and its head-capture cone is REPLICATED four ways**
-  (`FIFO_EN_REPL` = 4, passed to `fifo_mlab`'s `EN_REPL`). The four entries live in one
+- **The queue's storage is a LUTRAM ring, and its head-capture cone is REPLICATED eight ways**
+  (`FIFO_EN_REPL` = 8, passed to `fifo_mlab`'s `EN_REPL`). The four entries live in one
   `prim_ram_mlab` of 103 memory LABs (⌈2089/20⌉ = 105 by geometry; synthesis trims the 64 never-read
   sub-word address bits to a 2,025-bit ring -- fit-confirmed 2026-08-27) at `FIFO_DEPTH` = 4 of each
-  block's 32 rows, and
-  only the head stands in flops. Same problem class as the clause above, inside the FIFO rather than
-  around it: the head register is `FIFO_ENTRY_W` = 2,089 b and two nets steer every bit of it -- the
-  capture enable and the bypass select that chooses `push_data` over the ring's asynchronous read --
-  the routing-tail shape P14 round 3 reported at −0.59..−0.51 ns with essentially no logic depth in
-  it. Four bands cut both to ~522 bits of load each, for four copies of a `CNT_W` occupancy compare
-  and a push qualifier. Eight would halve it again at twice the replica count, which a
-  sub-nanosecond family does not ask for; `EN_REPL` is a parameter, so a re-probe can move it. The
-  replication is functionally invisible (`fifo_mlab` § `EN_REPL`), so `tb_smem_unit` and the FIFO's
-  own TB/SVA collateral are unchanged by it.
+  block's 32 rows, and only the head stands in flops. The ring is read at the slot behind the head
+  (a register, `rd_nxt_q`) every cycle; the head loads from it on a pop at occupancy >= 2, from
+  `push_data` when the push becomes the head, and holds otherwise, so the pop reaches only the
+  head's enable. Same problem class as the clause above, inside the FIFO rather than around it: the
+  head register is `FIFO_ENTRY_W` = 2,089 b and two nets steer every bit of it -- the capture enable
+  and the push-versus-ring arm select -- the routing-tail shape P14 round 3 reported at
+  −0.59..−0.51 ns with essentially no logic depth in it. Eight bands cut both to ~261 bits of load
+  each, every band's cone off three registered occupancy predicates of its own (`eq0/eq1/ge2_x_q`,
+  held apart by `dont_merge` + `dont_touch`); `EN_REPL` is a parameter, so a re-probe can move it.
+  The replication is functionally invisible (`fifo_mlab` § `EN_REPL`), so `tb_smem_unit` and the
+  FIFO's own TB/SVA collateral are unchanged by it.
 - **The read side is one shared row plus enables.** A fast load reads THE PENDING PHASE's verdict row
   on every bank and un-permutes through the read network with the access's own controls (which
   deliver `bank(l)`'s word to lane *l*), so consecutive phases may name different rows; a slow load
