@@ -466,12 +466,19 @@ plain `keep` nets it keeps only the net's name), and
 `fifo_mlab`'s head capture off a REGISTERED ring address with per-band registered occupancy
 predicates (the pop reaches one LUT ahead of the head flops instead of the LUTRAM address; SMEM
 `FIFO_EN_REPL` 4 → 8; proven cycle-identical by the sibling-equivalence TB). Two levers measured
-NEGATIVE and were reverted (verdict register). What remains at 3.2 ns is route-bound broadcast (the
-WB stall into 64 GPRF write ports) and the issue loop's `wsel_q` → instruction-buffer path at 0.000;
-the next levers are cycle-level user calls (registering the quiescence term of `barrier_release`;
-acquiring the SMEM read port off the queued head only) — the round table and the attribute rules the
-campaign established are in `rtl/synth/vivado/README.md`. Quartus is untouched by construction and
-the `fifo_mlab` reshape is SYNTH-PENDING there (`/UNTESTED.md`).
+NEGATIVE and were reverted (verdict register). The campaign then ran to its plateau at the
+2.9 ns point: the approved corner-case changes (the barrier release samples the store-path-quiescence
+pin — at most one cycle of release latency, RTL-only; `tensor_seq`'s start-gap TMEMZ term reads the
+queued head — value-identical), the copy engine's read-window split (the late yield as the final
+select), the WB stall bank's twelve skid-select replicas (a NULL on Vivado, kept as the designed
+map), and the coalescer's unmuxed slot-line pair (the cache's live compares run on both, the seat
+selecting the verdict — its whole family left the census). Closing fit (`vv-sm-top-r11a`, the branch
+HEAD): worst path ~3.25 ns ≈ **308 MHz**, ~20 % over the clean tree's 258, every lever gated by the
+full RTL tier 1 and two consolidation reviews. What remains is cycle-level or architectural (the
+MSHR entry-side compare into the copy yield, the WB arbiter's OR into 64 BRAM write ports, the
+TMEMRD-parity live pick term, BRAM clock-to-out into far consumers) — user calls. The round table
+and the attribute rules are in `rtl/synth/vivado/README.md`. Quartus is untouched by construction;
+the reshapes' Quartus refits are SYNTH-PENDING (`/UNTESTED.md`).
 
 **THE SM'S OUTER LOOP CLOSES (2026-08-22).** `sm_outer_cluster` composes `frontend_cluster` + `issue_cluster` + `reconv_stack` + `multiply_unit` + `sfu_unit`, so a real RV32 program now runs fetch → decode → issue → operand collect → execute → writeback → redirect/retire → fetch with no model of any stage in the path. The node is wires apart from one piece of glue — §4.2's single redirect channel, where `alu_unit`'s EX3 redirect and `reconv_stack`'s deep-drain walk redirect meet for the first time and merge as a plain OR on the strength of the stack's own channel grant. LDST, SMEM, TENSOR and COPY remain outside, at pin-for-pin exports; there is no fit probe for the node, so every resource figure is derived and the composition is `SYNTH-PENDING`. **All five members are inside their own exploration windows** (P43/P44 and P46 parked timing-red, P47 red), so this is a smoke rung only — `tb/sm_outer_cluster/`, 13 cases / 152 assertions in both X modes, the first TB in the tree to run real programs. **It paid for itself on the first run: one high-severity `warp_scheduler` bug** — a redirect voided a warp's registered eligibility verdict in the same edge that freed its branch shadow, so the warp re-issued its own pre-flush head entry (a duplicate, or a wrong-path instruction) and corrupted architectural state. Unreachable from every unit-scope suite below, because all of them stand in for the front end with a model that never flushes. Fixed by `rdz_void_q`, adversarially verified (phasing exact, no cycle divergence vs the timing model — the fix restores equivalence). **The P43/P44 re-fits over the fix and the host-face pins are HARVESTED 2026-08-22: P43 0/0/0 exact at ALM 3,501, timing -4.66 vs the -4.405/-4.367 basis (the fix + pins price at ~0.25-0.3 ns, at the edge of the ±0.4 ns placement spread); P44 hard gates pass (64 M10K exact, ALM 19,498), informational -5.29 improved from -5.736 with the composition list still empty — closing P43 still closes P44. The parked-red posture is unchanged; the fix touches a unit whose campaign is PAUSED and is owed user sign-off.** Details in the Test-Yield Log and `resources/rtl_arch.md`.
 
