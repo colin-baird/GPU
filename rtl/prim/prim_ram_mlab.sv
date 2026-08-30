@@ -35,6 +35,9 @@
 //   2. Quartus mapping: the SAME text — Intel's MLAB inference template, the
 //      storage pinned by `ramstyle`. See MAPPING RATIONALE for why this is an
 //      inference template and what the pre-declared fallback is.
+//      Xilinx mapping (Vivado, rtl/CLAUDE.md rule 7): the same template,
+//      `ram_style = "distributed"` beside `ramstyle` pinning it to LUTRAM
+//      -- the CLB-memory analogue of the MLAB, asynchronous-read like it.
 //   3. Fit assertion: rtl/synth/probes/ram_mlab/ (probe P28, job rtl-ram-mlab)
 //      pins MLAB count == 32 / M10K == 0 / DSP == 0 / setup slack >= 0 for one
 //      640 x 4 instance — the consumer-like wide-shallow shape, where
@@ -384,7 +387,7 @@ module prim_ram_mlab #(
     // the fitter, not a performance hint (see MAPPING RATIONALE). The
     // attribute sits on the DECLARATION, never on a statement: the yosys
     // frontend rejects statement attributes (multi-frontend subset rule).
-    (* ramstyle = "MLAB, no_rw_check" *)
+    (* ramstyle = "MLAB, no_rw_check", ram_style = "distributed" *)
     logic [WIDTH-1:0] mem_q [DEPTH];
 
     // Power-up state, artifact 4: contents all-zero, which an unregistered

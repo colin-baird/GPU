@@ -15,6 +15,14 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### Xilinx mapping attributes beside the Quartus ones in every `rtl/prim/` wrapper (`ram_style`, `use_dsp`), and `prim_ram_sdp_be`'s behavioral row reshaped flat
+- **Date:** 2026-08-30
+- **Commit:** (this change)
+- **What changed:** each wrapper's storage/multiplier declaration now carries the Vivado steering attribute beside the Quartus one -- `ram_style = "block"` (`prim_ram_sdp`; the behavioral branch of `prim_ram_sdp_be`), `ram_style = "distributed"` (`prim_ram_mlab`), `use_dsp = "yes"` (`prim_mult8_s`, `prim_mult8_s_p2`, `prim_mult33_s_p3`, `prim_mult18x2_s_p2`) -- so the whole SM maps to block RAM / LUTRAM / DSP48E2 by intent under the Vivado flow (`rtl/synth/vivado/submit_sm_top.sh`). One text change beyond attributes: `prim_ram_sdp_be`'s behavioral branch (the one every non-Quartus frontend compiles, 33 instances) stores flat `WIDTH`-bit rows written by byte part-select instead of a packed `[LANES][8]` row -- the same bits under the same nonblocking writes, and the only shape Vivado infers a byte-enabled RAM from. Its four Verilator testbenches (both `OUTPUT_REG` values, both X modes), the L1 testbenches, the RTL e2e gates and the full regression sweep are green on it.
+- **Why untested (what is owed):** each tool ignores the other's attribute, so the Quartus netlist is unchanged by construction -- but "unknown attribute ignored" is a claim about Quartus Prime Lite 24.1std that only a fit can check.
+- **SYNTH-PENDING:** a same-tree Quartus re-fit of any wrapper probe pair (P5 `rtl-ram-sdp`, P28 `rtl-ram-mlab`, P41 `rtl-mult18x2` are the cheapest) against its pre-attribute round: identical M10K / MLAB / DSP counts and no new `Warning` class in `run.log` beyond the unrecognized-attribute notice clears this entry.
+- **Test priority:** low (attribute-only; the Quartus mapping is unchanged by construction)
+
 ### Group-major SHIFT RANKS in `multiply_unit` and `sfu_unit`: the narrow units' captured operands and their §4.7 result ranks are shift registers, not one-hot-selected files — exploration windows REOPENED for both units, cycle-identical, SYNTH-PENDING
 - **Date:** 2026-08-28
 - **Commit:** (this change)

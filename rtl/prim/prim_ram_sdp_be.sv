@@ -20,11 +20,19 @@
 // carries device constraints (below) the plain wrapper does not.
 //
 // Wrapper artifacts (rtl/CLAUDE.md rule 2):
-//   1. Behavioral model: the packed-byte-lane clocked process below, which is
-//      what the simulation and parse frontends take.
+//   1. Behavioral model: the flat-row byte-write clocked process below, taken
+//      by the simulation, parse and Vivado frontends.
 //   2. Quartus mapping: an EXPLICIT `altsyncram` instantiation with
 //      `byteena_a`, taken only by the Quartus frontend. See MAPPING RATIONALE
 //      immediately below for why this is not an inference template.
+//      Xilinx mapping (Vivado, rtl/CLAUDE.md rule 7): the BEHAVIORAL branch
+//      -- Vivado defines neither selector macro, so it synthesizes the
+//      behavioral text, whose FLAT-ROW byte-write shape is Xilinx's
+//      documented byte-write-enable idiom, with `ram_style = "block"` on
+//      the storage; one byte-enabled block RAM per instance. The packed
+//      byte-lane row Quartus split four ways is rejected by Vivado too, for
+//      a different reason: it is not recognized as a RAM at all (see the
+//      declaration below).
 //   3. Fit assertion: rtl/synth/probes/ram_be/ (job rtl-ram-be) pins
 //      1 M10K / 0 DSP / setup slack >= 0 for one 256x32 OUTPUT_REG=1
 //      instance — the same shape P5 pins for `prim_ram_sdp`, so the two
@@ -430,13 +438,21 @@ module prim_ram_sdp_be #(
     endgenerate
 `else
     // ------------------------------------------------------------------
-    // Artifact 1 — the behavioral model. Storage as an array of PACKED BYTE
-    // LANES, written lane by lane under `wben`. This is no longer a Quartus
-    // inference template (the fitter split it four ways; MAPPING RATIONALE),
-    // so the `ramstyle` attribute is gone with it: nothing here is
-    // synthesized. What the shape still buys is readability of the masking
-    // rule and a one-to-one correspondence with `byteena_a`.
-    logic [LANES-1:0][BYTE_W-1:0] mem_q [DEPTH];
+    // Artifact 1 — the behavioral model, and the XILINX MAPPING (rtl/CLAUDE.md
+    // rule 7): Vivado defines neither selector macro, so this is the branch
+    // it synthesizes. Storage is an array of FLAT WIDTH-bit rows, written
+    // one byte lane at a time under `wben` through a part-select — Xilinx's
+    // documented byte-write-enable idiom, which Vivado maps to one
+    // byte-enabled block RAM per instance. The shape is load-bearing for
+    // that mapping: a packed two-dimensional row (`[LANES-1:0][BYTE_W-1:0]`)
+    // reads identically but is NOT inferred as a RAM by Vivado ("incorrect
+    // usage", the `ram_style` attribute ignored under Synth 8-7186), which
+    // leaves the whole array in flops. Under Quartus this branch is not
+    // compiled at all (the fitter splits the byte-lane template four ways;
+    // MAPPING RATIONALE), so the `ramstyle` attribute is absent here and
+    // only the Vivado one is present.
+    (* ram_style = "block" *)
+    logic [WIDTH-1:0] mem_q [DEPTH];
 
     // Read-data register behind the registered address (M10K read path
     // stage 1; present whether or not the block's output register is used).
@@ -473,7 +489,7 @@ module prim_ram_sdp_be #(
     always_ff @(posedge clk) begin
         for (int unsigned b = 0; b < LANES; b++) begin
             if (wen && wben[b]) begin
-                mem_q[waddr][b] <= wdata[b*BYTE_W +: BYTE_W];
+                mem_q[waddr][b*BYTE_W +: BYTE_W] <= wdata[b*BYTE_W +: BYTE_W];
             end
         end
         if (ren) begin

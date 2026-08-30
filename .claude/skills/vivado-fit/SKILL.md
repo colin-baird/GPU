@@ -24,7 +24,7 @@ which is the authority for anything this file does not answer.
   unreachable, say so, log the run as `SYNTH-PENDING` in `/UNTESTED.md` per
   `rtl/CLAUDE.md` tier 2, and move on. Never block a session waiting for it.
 - **RAM, not CPU, is the constraint** — one Vivado invocation costs ~5 GB on a
-  15 GB VM shared with Quartus fits. Admission control enforces it; a refusal
+  16 GB VM shared with Quartus fits. Admission control enforces it; a refusal
   (exit 9) is the system working, not a bug to route around.
 
 ## Running an existing probe
@@ -40,6 +40,21 @@ which is the authority for anything this file does not answer.
    ```
    cd rtl/synth/vivado && ./submit_alu_unit.sh          # run_in_background
    ```
+
+   **A job longer than ten minutes must be launched DETACHED.** The harness
+   caps a Bash call at 10 min and kills it -- and a killed pty holder hangs up
+   the remote session. Unit probes finish inside that; the whole SM does not:
+
+   ```
+   VIVADO_THREADS=1 setsid nohup ./submit_sm_top.sh > <scratchpad>/vv-sm-top.log 2>&1 < /dev/null &
+   ```
+
+   then watch `run.log` on the worker (a Monitor on
+   `ssh quartus-vm 'tail -F builds/<job>/run.log'` filtered to `ERROR|Killed|
+   completed|Number of Unrouted Nets|^status=`). **Pin threads low on a big
+   job**: each synthesis thread is a ~4 GB helper process under Rosetta (2
+   threads = three processes = 12 GB), and 8 threads on the SM OOM-killed the
+   VM (worker doc rule V1). `VIVADO_THREADS=1` is the safe whole-SM setting.
 
    Useful environment overrides: `VV_PART` (default `xcku5p-ffvb676-2-e`),
    `VV_MODE` (`ooc` default / `top`), `VIVADO_THREADS` (pins the thread count),
@@ -92,11 +107,13 @@ assertion file.
 4. Pick the timeout from the unit's size. The ALU probe (~11K ALM under
    Quartus) uses 7200 s.
 
-**Units with `rtl/prim/` wrappers in them need the port first.** The wrappers'
-Quartus mappings are inference templates and `altsyncram`-class instantiations;
-until a Xilinx mapping exists, a probe containing one measures the absent port
-rather than the unit. Pure-logic units (no wrapper, no inferred RAM, no
-multiply) are the ones that work today.
+**Every `rtl/prim/` wrapper carries its Xilinx attribute beside the Quartus
+one** (`ram_style` / `use_dsp`), so units with wrappers map by intent -- the
+whole SM does (`submit_sm_top.sh`, probe V2). Read the synthesis log's
+`Block RAM: Final Mapping Report` / `Distributed RAM` / `DSP` tables for the
+census, and grep it for `Synth 8-7186` ("attribute ... ignored, not inferred
+as ram due to incorrect usage"): that is the signature of a storage shape
+Vivado will silently build from flops.
 
 ## When a run fails
 

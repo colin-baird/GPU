@@ -188,6 +188,8 @@ byte enables, so its mapping is an explicit `altsyncram` and its two artifacts a
 checkable against each other only by the fit. Adding, resizing, or re-mapping a wrapper updates
 `fpga_resource_budget.md` in the same changeset.
 
+**Artifact 2 has a Xilinx form beside the Quartus one (rule 7).** Every steering attribute is a pair on one declaration: `ram_style = "block"` beside `ramstyle = "M10K"`, `ram_style = "distributed"` beside `ramstyle = "MLAB, no_rw_check"`, `use_dsp = "yes"` beside `multstyle = "dsp"`. Each tool ignores the other's attribute, so the Quartus mapping is unchanged by construction and the Vivado flow (`rtl/synth/vivado/`) maps the same text to RAMB18/RAMB36, LUTRAM and DSP48E2 by intent. `prim_ram_sdp_be` is again the exception: Vivado defines neither selector macro, so it synthesizes the BEHAVIORAL branch, and that branch's shape had to become Xilinx's byte-write idiom -- a flat `WIDTH`-bit row written through a byte part-select, carrying the `ram_style` attribute. The packed byte-lane row Quartus refuted at P16 (split four ways) is refuted by Vivado for a different reason: it is not recognized as a RAM at all and lands in flops, the attribute ignored under a warning. Nothing in this Xilinx column converts to a Cyclone V number; its numbers live in `rtl/synth/vivado/README.md`.
+
 **Two storage technologies, chosen by width-per-row and by whether the read may cost a cycle.**
 `prim_ram_sdp` / `prim_ram_sdp_be` are M10K blocks: the block prices a word by its WIDTH (widest
 simple-dual-port mode x40), so a 1,300-bit record costs `ceil(1300/40)` = 33 blocks whatever the
@@ -5383,6 +5385,7 @@ silently, which collapsed ~3.9 K flops of banding on the ALU probe's first run.
 |------|---------|
 | `submit_common.sh` | the launcher -- pty-holding `ssh`, per-job `flock`, flat staging with `sources.f` written from the given compile order, the `vv-*` job-name rule (both tools share one `builds/` tree). The Quartus launch discipline unchanged; its header records the two deltas -- the flow body is a staged script rather than an interpolated command string, and parallelism is admission control rather than a ladder |
 | `submit_alu_unit.sh` | probe V1: the ALU unit, chosen for containing no `rtl/prim/` wrapper, no inferred RAM and no multiply, so it exercises the flow without depending on the absent Xilinx primitive port. Reads the probe top from `synth/probes/alu_unit/` unforked |
+| `submit_sm_top.sh` | probe V2: the WHOLE SM -- `rtl/sm_top.f` read directly as the compile order (packages, prim, common, core) plus the probe-only synthesis top `synth/probes/sm_top/sm_top_synth.sv` (unforked; the functional boundary, observability outputs unconnected). The clean tree: none of the Quartus probe's `setup_*.tcl` pins, relays or effort knobs exist in this flow. `SM_JOB` overrides the job dir; 8 h timeout |
 | `harvest.sh` | pulls the artifact set under the job's lock with the completion marker checked, rotates exactly one prior round into `prev-<stamp>/`, runs the assertion. Read-only on the worker; refusal codes 3/74/75/76 as the Quartus harvest |
 | `common/build.tcl` | THE FLOW: Quartus's `setup.tcl` + map + fit + sta + `report_paths.tcl` collapsed into one Tcl script, because Vivado has no per-stage executables. Out-of-context synthesis is the `VIRTUAL_PIN` analogue; slack is taken from `get_property SLACK`, never scraped from a report; `<rev>.metrics.txt` is the last statement, so its presence proves every stage ran. No corner sweep -- Vivado analyses slow and fast process corners together |
 | `common/flow.sh` | the worker-side body, run inside the job's lock: tool marker, admission, clear the prior round, `timeout -k 30`, `.flow.done` |
@@ -5392,6 +5395,7 @@ silently, which collapsed ~3.9 K flops of banding on the ALU probe's first run.
 | `common/clocks.xdc` | the same 150 MHz `create_clock` the Quartus flow's `clocks.sdc` carries, so both tools answer the same question. With no XDC, Vivado reports WNS 1e+30 and disables timing in the placer -- a red flag, never a pass |
 | `worker_status.sh` | symlink to `probes/worker_status.sh`, which shows both tools' in-flight flows, every completion marker, and free memory (the Vivado admission gate) |
 | `alu_unit/expected.json` | V1's assertions and its round record |
+| `sm_top/expected.json` | V2's assertions and round record: `impl_status` the one hard gate, `uram == 0` the one design rule, `bram_tile`/`dsp` at the device ceilings with the inference census in the prose, slack informational and unbracketed on first contact |
 
 ## Build and test entry points
 

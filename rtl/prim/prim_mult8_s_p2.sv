@@ -14,7 +14,10 @@
 //   2. Quartus mapping: registered-input/registered-output multiply steered
 //      to a DSP block by the multstyle attribute. Target mode: Cyclone V
 //      variable-precision DSP, 9x9 packing (three independent multipliers
-//      per block). NO "keep" barrier here, deliberately: prim_mult8_s needs
+//      per block). Xilinx mapping (Vivado, rtl/CLAUDE.md rule 7): the same
+//      text, steered to a DSP48E2 by `use_dsp`; the operand and product
+//      registers map into the block's A/B and P register banks.
+//      NO "keep" barrier here, deliberately: prim_mult8_s needs
 //      it to stop a downstream add from fusing into the (combinational)
 //      DSP cell, but in this wrapper the product REGISTER is the fusion
 //      barrier — a keep LUT between the multiplier and p_q would instead
@@ -54,7 +57,7 @@ module prim_mult8_s_p2 (
     // Attribute sits on the declaration, not the assign: the yosys frontend
     // rejects statement attributes (multi-frontend subset rule).
     // no-reset: datapath — see artifact 4 above.
-    (* multstyle = "dsp" *)
+    (* multstyle = "dsp", use_dsp = "yes" *)
     logic signed [15:0] p_q;
     always_ff @(posedge clk) begin
         if (en) begin

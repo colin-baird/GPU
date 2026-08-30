@@ -172,10 +172,18 @@ any gate:
   cell and a CLB LUT is a 6-input one; never state or imply a ratio. Register
   counts are the one row that should agree, and a Vivado shortfall there means
   flops were absorbed or trimmed, not that the mapping is clever.
-- **Rule 2's wrapper discipline is where a real port would start.** Every
-  `rtl/prim/` wrapper's artifact 2 is a Quartus mapping; until a Xilinx mapping
-  exists beside it, a Vivado job on a unit containing a wrapper measures the
-  absent port rather than the unit. Pure-logic units are what runs today.
+- **Rule 2's wrapper discipline is where the port lives.** Every `rtl/prim/`
+  wrapper carries its Xilinx steering attribute beside the Quartus one
+  (`ram_style` beside `ramstyle`, `use_dsp` beside `multstyle`; each tool
+  ignores the other's), so a unit containing a wrapper maps to block RAM /
+  LUTRAM / DSP48E2 by intent under Vivado and the whole SM builds through
+  `rtl/synth/vivado/submit_sm_top.sh`. `prim_ram_sdp_be` is the one wrapper
+  whose Vivado text differs from its Quartus text: Vivado reads the behavioral
+  branch, whose row shape is load-bearing for byte-write inference (a packed
+  two-dimensional row is NOT inferred as a RAM -- it lands in flops, with the
+  `ram_style` attribute ignored under a warning). The M10K/DSP columns of
+  `fpga_resource_budget.md` are unchanged by construction; the Xilinx census
+  lives in `rtl/synth/vivado/README.md`.
 - **Vendor attributes do not carry, silently.** `(* dont_merge *)` is a Quartus
   attribute and Vivado ignores it without a warning, so every rank whose flops
   share D inputs collapses — measured at the ALU probe as 13,422 FFs against

@@ -212,9 +212,25 @@ RAM is the constraint, and it is tighter than Quartus's:
 
 A *trivial* 4-stage 8-bit pipeline on `xcku5p` peaked at **4.96 GB RSS**: that
 is Vivado's baseline footprint for an UltraScale+ device, not the design's
-cost. On a 15 GB VM that is also hosting Quartus fits, an over-committed launch
+cost. On a 16 GB VM that is also hosting Quartus fits, an over-committed launch
 does not degrade — it OOM-kills something, and the something is as likely to be
 a whole-SM Quartus fit four hours in as it is to be the new flow.
+
+**And the ~5 GB is a PER-PROCESS figure, not a per-flow one.** `synth_design`
+at N threads forks helper processes, and under Rosetta every helper is a full
+x86 image with its own JIT state. The first whole-SM run (2026-08-30, 8
+threads by occupancy) ran as **five `vivado` processes of 2.7–3.1 GB each —
+15 GB of RSS on a 16 GB VM** — and the kernel OOM-killed it from inside
+technology mapping (and, nine seconds earlier, a bystander desktop process on
+the VM), while the flow's own `Memory (MB): peak` line still read 5.7 GB: that
+line reports one process. The re-run at `VIVADO_THREADS=2` ran as **three**
+processes of 3.7–4.5 GB (12 GB, 3.9 GB left at technology mapping) and
+survived: the helper count is about min(threads, 4) and each costs ~4 GB. So
+the thread count is a RAM decision: `admit.sh` caps its occupancy ladder at
+**1 + (MemAvailable − floor) / 4 GB** threads (`VIVADO_MB_PER_THREAD`
+overrides the estimate), which at 13.5 GB available is 2, not 8. A whole-SM
+job should pin `VIVADO_THREADS=1` rather than trust an estimate on a VM it
+shares; the wall-time cost of fewer threads is bounded, the OOM's is not.
 
 So `rtl/synth/vivado/common/admit.sh`, which the launcher runs on the worker
 from **inside the flow's own lock**, can **REFUSE** (exit 9) where Quartus's
@@ -227,7 +243,8 @@ from **inside the flow's own lock**, can **REFUSE** (exit 9) where Quartus's
   a big `quartus_fit` already holding several GB.
 
 Only if both admit does it pick a thread count, from total flows in flight
-across **both** tools (they share 8 vCPUs): 0 others → 8, 1 → 4, 2+ → 2.
+across **both** tools (they share 8 vCPUs): 0 others → 8, 1 → 4, 2+ → 2,
+then capped by free RAM at ~4 GB per thread beyond the first (above).
 `VIVADO_THREADS=<n>` on the submit pins it. The value lands as the first line
 of the job's `run.log` (`threads=N …`) and shows in `worker_status.sh`.
 
@@ -279,6 +296,9 @@ tools in one directory.
 ```sh
 cd rtl/synth/vivado
 ./submit_alu_unit.sh            # run as a LOCAL background task; blocks by design
+VIVADO_THREADS=1 setsid nohup ./submit_sm_top.sh > <scratchpad>/vv-sm-top.log 2>&1 < /dev/null &
+                                # the whole SM: DETACHED (an hours-long holder outlives
+                                # the harness's 10-min Bash cap only this way), 1 thread
 ./worker_status.sh              # or ../probes/worker_status.sh -- shows both tools
 ssh quartus-vm 'tail -3 builds/vv-alu-unit/run.log'
 ./harvest.sh vv-alu-unit alu_unit alu_unit/expected.json
@@ -328,6 +348,8 @@ summary lines of the form `N Infos, 0 Warnings, 0 Critical Warnings and
 | WNS `1e+30`; "Timing had been disabled during Placer" | No XDC read, so no clocks | Read an XDC; never quote that slack as a pass |
 | `NSTD-1` / `UCIO-1` errors at `write_bitstream` | No `IOSTANDARD`/`PACKAGE_PIN` | Add an XDC, or (smoke only) downgrade both to Warning |
 | Build dies / VM unresponsive | RAM exhaustion from concurrency | Rule V1; serialize |
+| `Killed` in `run.log`, `.flow.done` `status=137`, `journalctl -k` shows `Out of memory: Killed process … (vivado)` | Too many threads for the RAM: one ~3 GB helper process per thread under Rosetta | Re-run with `VIVADO_THREADS=1` or `2`; the 8-thread ladder is for unit probes |
+| Local submit task exits 137 after exactly 10 min, flow keeps running or dies with it | The agent harness caps a foreground/background Bash call at 10 min and kills the pty-holding `ssh` | Launch hours-long jobs detached: `setsid nohup ./submit_<x>.sh > <log> 2>&1 < /dev/null &`, then watch the worker's `run.log` |
 | Submission refused, exit 9 | Admission control: 2 Vivado flows already, or RAM below the floor | Wait, or `VIVADO_RAM_FLOOR_MB` if you know better |
 
 ## Simulation

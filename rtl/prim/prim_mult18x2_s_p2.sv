@@ -27,6 +27,10 @@
 //      attribute. No `keep` barrier: the sum is what the block computes,
 //      and a barrier between the multipliers and the adder would force the
 //      add into fabric — the opposite of what this wrapper sells.
+//      Xilinx mapping (Vivado, rtl/CLAUDE.md rule 7): the same text,
+//      steered to DSP48E2 blocks by `use_dsp`; whether the sum of two
+//      18x18 products cascades into one block pair or lands its adder in
+//      fabric is the Vivado probe's to measure.
 //   3. Fit assertion: rtl/synth/probes/mult18x2/ (P41) pins the
 //      per-instance cost at exactly 1 DSP block (0 M10K, 0 MLAB) and the
 //      150 MHz closure with both register banks absorbed by the block.
@@ -89,7 +93,7 @@ module prim_mult18x2_s_p2 (
     // Attribute sits on the declaration, not the assign: the yosys frontend
     // rejects statement attributes (multi-frontend subset rule).
     // no-reset: datapath — see artifact 4 above.
-    (* multstyle = "dsp" *)
+    (* multstyle = "dsp", use_dsp = "yes" *)
     logic signed [36:0] p_q;
     always_ff @(posedge clk) begin
         if (en) begin

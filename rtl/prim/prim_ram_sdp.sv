@@ -18,6 +18,9 @@
 //      the storage to an M10K rather than MLABs or fabric. The attribute
 //      sits on the DECLARATION, never on a statement: the yosys frontend
 //      rejects statement attributes (multi-frontend subset rule).
+//      Xilinx mapping (Vivado, rtl/CLAUDE.md rule 7): the same template,
+//      `ram_style = "block"` beside `ramstyle` pinning it to block RAM
+//      (RAMB18/RAMB36); each tool ignores the other's attribute.
 //   3. Fit assertion: rtl/synth/probes/ram_sdp/ (job rtl-ram-sdp) pins
 //      1 M10K / 0 DSP / setup slack >= 0 for one 256x32 OUTPUT_REG=1
 //      instance. SYNTH-PENDING until harvested.
@@ -130,7 +133,7 @@ module prim_ram_sdp #(
 
     // Storage. ramstyle steers the fitter to an M10K block (rather than
     // MLABs or registers) and is the whole point of the wrapper existing.
-    (* ramstyle = "M10K" *)
+    (* ramstyle = "M10K", ram_style = "block" *)
     logic [WIDTH-1:0] mem_q [DEPTH];
 
     // Read-data register behind the registered address (M10K read path

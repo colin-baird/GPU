@@ -437,6 +437,22 @@ findings**; timing/area fixup on the A6 target remains the explicitly deferred n
 each catching gate are in the Test-Yield Log; the section below records the composition steps in
 sequence.
 
+**THE CLEAN SM BUILDS AND ROUTES UNDER VIVADO (2026-08-30, second toolchain, NOT a gate — `rtl/CLAUDE.md`
+rule 7).** The unmodified `rtl/sm_top.f` tree (none of the P48 routing campaign's pins, relay read sets
+or effort knobs — those live only in the Quartus probe's `setup_*.tcl`) synthesizes, places and routes
+on a Kintex UltraScale+ `xcku5p-ffvb676-2-e` at the first corrected attempt: `impl_status` Successful,
+84,827 LUTs (39 % of the part) / 81,435 FFs / 131 block-RAM tiles (194 RAMB18 + 34 RAMB36, 27 %) /
+0 URAM / 282 DSP48E2 (15 %), and — informationally — **+0.441 ns setup at 150 MHz with 0 of 270,687
+endpoints failing**, with none of the `dont_merge` fan-out bands or kept nodes the Cyclone V timing
+campaigns adopted (Vivado ignores those attributes). Two port findings shipped with it: every `rtl/prim/`
+wrapper now carries its Xilinx steering attribute beside the Quartus one, and `prim_ram_sdp_be`'s
+behavioral text had to become a flat-row byte-write template (the packed-lane row is not a RAM to
+Vivado — every L1 bank silently became flops, the `ram_style` attribute ignored under a warning). Open Vivado-side findings (`tensor_pe`'s two-entry weight
+slot inferred as LUTRAM, `pipe_delay` chains absorbed into 439 SRLs, use-before-declaration in
+`warp_scheduler`/`copy_engine`) and the numbers' reading are in `rtl/synth/vivado/README.md`. No Cyclone
+V number changes: the Quartus mapping is unchanged by construction (refit SYNTH-PENDING in
+`/UNTESTED.md`), and nothing here converts to an A6 figure.
+
 **THE SM'S OUTER LOOP CLOSES (2026-08-22).** `sm_outer_cluster` composes `frontend_cluster` + `issue_cluster` + `reconv_stack` + `multiply_unit` + `sfu_unit`, so a real RV32 program now runs fetch → decode → issue → operand collect → execute → writeback → redirect/retire → fetch with no model of any stage in the path. The node is wires apart from one piece of glue — §4.2's single redirect channel, where `alu_unit`'s EX3 redirect and `reconv_stack`'s deep-drain walk redirect meet for the first time and merge as a plain OR on the strength of the stack's own channel grant. LDST, SMEM, TENSOR and COPY remain outside, at pin-for-pin exports; there is no fit probe for the node, so every resource figure is derived and the composition is `SYNTH-PENDING`. **All five members are inside their own exploration windows** (P43/P44 and P46 parked timing-red, P47 red), so this is a smoke rung only — `tb/sm_outer_cluster/`, 13 cases / 152 assertions in both X modes, the first TB in the tree to run real programs. **It paid for itself on the first run: one high-severity `warp_scheduler` bug** — a redirect voided a warp's registered eligibility verdict in the same edge that freed its branch shadow, so the warp re-issued its own pre-flush head entry (a duplicate, or a wrong-path instruction) and corrupted architectural state. Unreachable from every unit-scope suite below, because all of them stand in for the front end with a model that never flushes. Fixed by `rdz_void_q`, adversarially verified (phasing exact, no cycle divergence vs the timing model — the fix restores equivalence). **The P43/P44 re-fits over the fix and the host-face pins are HARVESTED 2026-08-22: P43 0/0/0 exact at ALM 3,501, timing -4.66 vs the -4.405/-4.367 basis (the fix + pins price at ~0.25-0.3 ns, at the edge of the ±0.4 ns placement spread); P44 hard gates pass (64 M10K exact, ALM 19,498), informational -5.29 improved from -5.736 with the composition list still empty — closing P43 still closes P44. The parked-red posture is unchanged; the fix touches a unit whose campaign is PAUSED and is owed user sign-off.** Details in the Test-Yield Log and `resources/rtl_arch.md`.
 
 **The full tensor cluster is landed**: six units (`tensor_cmd_fe`, `tensor_stage`, `tensor_seq`,
@@ -1771,7 +1787,7 @@ inference (UltraRAM and SRL classes Quartus cannot show us at all).
 every assertion passes:** routed Successful (0 unrouted, 0 routing errors), 0 BRAM / 0 URAM /
 0 LUTRAM-SRL / 0 DSP, +0.801 ns setup and +0.040 ns hold at 150 MHz, 12,374 LUTs (all logic,
 334 CARRY8) and 13,422 FFs, 4.5 minutes wall at 8 threads. The unit was chosen for containing no
-`rtl/prim/` wrapper, so the run measures the flow rather than the absent Xilinx primitive port.
+`rtl/prim/` wrapper, so the run measures the flow independently of the wrappers' mapping.
 
 **Standing finding — vendor attributes do not carry, silently.** The 13,422 FFs are 4,018 short of
 Quartus's 17,440 for the same sources, and with zero LUTRAM the cause is not SRL absorption:
@@ -1782,9 +1798,9 @@ a slightly different netlist, and the fan-out banding adopted as a Quartus timin
 physically absent there. The portable form is `(* dont_touch = "yes" *)` beside the existing
 attribute (Vivado honours it, Quartus ignores it); it is **unspent**, because it edits sources
 shared with the Quartus flow and belongs to a port rather than to the flow. Expect the same class
-for `keep`, `preserve`, `dont_replicate`, and most of all for the `rtl/prim/` wrappers' Quartus
-inference templates — **which is where a real Xilinx port would have to start.** No `rtl/prim/`
-wrapper has a Xilinx mapping today, so only pure-logic units can be probed.
+for `keep`, `preserve` and `dont_replicate`. The `rtl/prim/` wrappers' mapping attributes are the
+one class already ported: each carries its Xilinx form beside the Quartus one (see the whole-SM
+Vivado paragraph under RTL Bring-Up Status).
 
 **Resource counts do not convert.** An ALM is a fractured 8-input adaptive cell, a CLB LUT a
 6-input one; no ALM↔LUT ratio is stated anywhere in the flow and none should be inferred.

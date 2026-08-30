@@ -27,7 +27,10 @@
 //      add_lh_hl + mult_hh, three blocks; the operand registers map into
 //      the DSP input banks, p_q into the DSP pipeline banks as the partial
 //      registers, and s_q is the fabric register the partial combine
-//      closes into.
+//      closes into. Xilinx mapping (Vivado, rtl/CLAUDE.md rule 7): the
+//      same text, steered to DSP48E2 blocks by `use_dsp` (a 33x33 signed
+//      product decomposes over 27x18 blocks; the count is the Vivado
+//      probe's to measure, not this header's to assert).
 //   3. Fit assertion: rtl/synth/probes/multiply_unit/ (P36) pins the
 //      per-instance DSP cost in context (4 instances at the default
 //      multiply-unit shape) and the 150 MHz closure; the composed
@@ -64,7 +67,7 @@ module prim_mult33_s_p3 (
     // Attribute sits on the declaration, not the assign: the yosys frontend
     // rejects statement attributes (multi-frontend subset rule).
     // no-reset: datapath — see artifact 4 above.
-    (* multstyle = "dsp" *)
+    (* multstyle = "dsp", use_dsp = "yes" *)
     logic signed [65:0] p_q;
     always_ff @(posedge clk) begin
         if (en) begin

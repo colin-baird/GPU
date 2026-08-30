@@ -32,7 +32,7 @@
 #   - PARALLELISM IS NOT A LADDER, IT IS ADMISSION CONTROL. Quartus's
 #     choose_parallel.sh always launches, just with fewer threads. Vivado's
 #     common/admit.sh can REFUSE (exit 9): one invocation costs ~5 GB on a
-#     15 GB VM shared with Quartus fits, so an over-committed launch does not
+#     16 GB VM shared with Quartus fits, so an over-committed launch does not
 #     run slower, it OOM-kills a neighbour. At most two Vivado flows, and a
 #     free-RAM floor besides.
 #   - There is no quartus_map analogue to keep single-threaded: Vivado's
@@ -85,12 +85,27 @@ vv_refuse_if_locked() {
     fi
 }
 
+# vv_sources_from_f <path-to-.f>
+# Prints the .f list's entries as absolute paths, one per line, in the list's
+# order (which is the compile order): blank lines and `#` comments dropped,
+# leading/trailing whitespace trimmed, relative entries resolved against the
+# .f file's own directory. Use it wherever a probe's file set IS a tree list.
+vv_sources_from_f() {
+    local f=$1 dir; dir=$(cd "$(dirname "$f")" && pwd)
+    sed -e 's/[[:space:]]*#.*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$f" \
+        | grep . | sed "s|^\([^/]\)|${dir}/\1|"
+}
+
 # vv_stage <job> <source files...>
 # Ships the sources flat, writes sources.f from their basenames IN THE ORDER
 # GIVEN (packages first), and stages the flow scripts and the XDC.
 vv_stage() {
     local job=$1; shift
     local here; here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+    # Flat staging means two same-named files would silently clobber each
+    # other on the worker; a whole-tree list is where that can first happen.
+    local dups; dups=$(printf '%s\n' "$@" | xargs -n1 basename | sort | uniq -d)
+    [ -z "${dups}" ] || { echo "refusing to stage ${job}: duplicate basenames in the source list:"; echo "${dups}"; exit 4; }
     ssh -o BatchMode=yes "${VV_HOST}" "mkdir -p builds/${job}"
     rsync -a "$@" "${VV_HOST}:builds/${job}/"
     printf '%s\n' "$@" | xargs -n1 basename \

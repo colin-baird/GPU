@@ -6,7 +6,10 @@
 //   2. Quartus mapping: the same inference template, steered to a DSP block
 //      by the multstyle attribute. Target mode: Cyclone V variable-precision
 //      DSP, 9x9 packing (three independent multipliers per block — the
-//      fpga_resource_budget.md assumption under test).
+//      fpga_resource_budget.md assumption under test). Xilinx mapping
+//      (Vivado, second toolchain -- rtl/CLAUDE.md rule 7): the same text,
+//      steered to a DSP48E2 by `use_dsp`; each tool ignores the other's
+//      attribute.
 //   3. Fit assertion: rtl/synth/probes/mult_pack/ (P1: N=3 -> 1 DSP,
 //      P2: N=48 -> 16, P3: N=256 -> 86) pins the packing ratio; the
 //      tensor_array probe (P4) pins the in-context cost.
@@ -32,7 +35,7 @@ module prim_mult8_s (
     // V three-9x9 packing mode and caps at 2-per-block (256 MACs -> 128
     // blocks, unplaceable on the 112-block device); with the barrier the
     // full PE structure packs to 112/112 like a pure multiplier.
-    (* multstyle = "dsp", keep *)
+    (* multstyle = "dsp", use_dsp = "yes", keep *)
     logic signed [15:0] p_dsp;
     assign p_dsp = a * b;
     assign p = p_dsp;
