@@ -1751,6 +1751,44 @@ hold and the completion counter land in the SMEM unit's RTL, and the two new REG
 scheduler↔SMEM edges are inventory row 30 in `timing_discipline.md`. Targeted-test coverage
 is owed (`UNTESTED.md`); the flagship-table re-pin still rides the next closeout.
 
+### Vivado / Xilinx second toolchain (branch `vivado-xilinx-support`, 2026-08-30)
+
+The worker VM carries **Vivado ML Standard 2025.2.1** beside Quartus (Kintex UltraScale and
+UltraScale+; default part `xcku5p-ffvb676-2-e`), and `rtl/synth/vivado/` now drives it with the
+Quartus flow's launch discipline: pty-holding `ssh`, per-job `flock`, launcher-owned destruction,
+a completion marker the read-only harvest requires. Two things differ and both are documented as
+rules: the flow is **one Tcl script** (Vivado has no per-stage executables) with out-of-context
+synthesis standing in for `VIRTUAL_PIN`, and parallelism is **admission control, not a thread
+ladder** — one Vivado invocation costs ~5 GB on a 15 GB VM shared with Quartus fits, so
+`common/admit.sh` can refuse rather than OOM a neighbour. Reference: `resources/vivado_synthesis_worker.md`,
+the `vivado-fit` skill, `rtl/CLAUDE.md` rule 7.
+
+**This is not a gate and does not move one.** Quartus on the Cyclone V A6 remains the physical
+authority; a Vivado result closes nothing. What it buys is portability and a second opinion on
+inference (UltraRAM and SRL classes Quartus cannot show us at all).
+
+**Probe V1 (ALU unit, `vv-alu-unit`) round 1 harvested 2026-08-30 — the flow works end to end and
+every assertion passes:** routed Successful (0 unrouted, 0 routing errors), 0 BRAM / 0 URAM /
+0 LUTRAM-SRL / 0 DSP, +0.801 ns setup and +0.040 ns hold at 150 MHz, 12,374 LUTs (all logic,
+334 CARRY8) and 13,422 FFs, 4.5 minutes wall at 8 threads. The unit was chosen for containing no
+`rtl/prim/` wrapper, so the run measures the flow rather than the absent Xilinx primitive port.
+
+**Standing finding — vendor attributes do not carry, silently.** The 13,422 FFs are 4,018 short of
+Quartus's 17,440 for the same sources, and with zero LUTRAM the cause is not SRL absorption:
+`(* dont_merge *)` is a Quartus attribute and **Vivado ignores it with no warning**, so every rank
+whose flops share D inputs collapses — the probe harness's parallel input re-rank (~3.5 K flops) and
+the ALU's own `LANE_REPL=4` control bands (~400). Consequences: a Vivado LUT number is a number for
+a slightly different netlist, and the fan-out banding adopted as a Quartus timing lever is
+physically absent there. The portable form is `(* dont_touch = "yes" *)` beside the existing
+attribute (Vivado honours it, Quartus ignores it); it is **unspent**, because it edits sources
+shared with the Quartus flow and belongs to a port rather than to the flow. Expect the same class
+for `keep`, `preserve`, `dont_replicate`, and most of all for the `rtl/prim/` wrappers' Quartus
+inference templates — **which is where a real Xilinx port would have to start.** No `rtl/prim/`
+wrapper has a Xilinx mapping today, so only pure-logic units can be probed.
+
+**Resource counts do not convert.** An ALM is a fractured 8-input adaptive cell, a CLB LUT a
+6-input one; no ALM↔LUT ratio is stated anywhere in the flow and none should be inferred.
+
 ## RTL Test-Yield Log
 
 Evidence base for the settle-first test-authoring policy (`rtl/CLAUDE.md` § Test-authoring

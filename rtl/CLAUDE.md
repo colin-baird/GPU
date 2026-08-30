@@ -65,8 +65,11 @@ rtl/harness/  The Verilated full-SM harness library (SmTopHarness: load/launch/
               drain/readback over Vsm_top) -- consumed by the harness smoke and
               the runner RTL backend; never synthesized
 rtl/formal/   SVA property files + SymbiYosys configs (never synthesized)
-rtl/synth/    Quartus flow scripts (Tcl), project templates, and the standalone
-              per-primitive fit assertions
+rtl/synth/    Vendor flow scripts (Tcl), project templates, and the standalone
+              per-primitive fit assertions. `synth/probes/` is the Quartus
+              flow (Cyclone V, the physical authority); `synth/vivado/` is the
+              Xilinx-target peer -- same launch discipline, a different tool
+              and a different device, and NOT a gate (see rule 7)
 ```
 
 A per-file map of this tree lives in [/resources/rtl_arch.md](/resources/rtl_arch.md) —
@@ -145,6 +148,40 @@ A timing-closure campaign on a unit follows
 [/resources/rtl_timing_closure_playbook.md](/resources/rtl_timing_closure_playbook.md):
 the contract settled before round 1, the per-round loop, the census-first
 verdict, and the scheduled structural rounds.
+
+### 7. Vivado is a second opinion, never a second authority
+
+The worker VM also carries Vivado (Kintex UltraScale+, default part
+`xcku5p-ffvb676-2-e`) and the RTL tree can be run through it from
+`rtl/synth/vivado/` -- see
+[/resources/vivado_synthesis_worker.md](/resources/vivado_synthesis_worker.md)
+for the machine and the `vivado-fit` skill for the procedure. It does not move
+any gate:
+
+- **Quartus on the A6 remains the physical authority.** A Vivado result closes
+  nothing, unblocks nothing, and never supersedes a Quartus number. The 150 MHz
+  constraint is a Cyclone V target; a Kintex UltraScale+ -2 part meeting it is
+  not news.
+- **What it is for** is portability and mapping. RTL that only one vendor's
+  front end accepts has a vendor assumption in it, and a second synthesizer
+  finds that mechanically. The inference question rule 2 exists to police --
+  did storage or arithmetic appear that the design never asked for -- is worth
+  asking of two toolchains, and UltraRAM and SRL inference are classes Quartus
+  cannot show us at all.
+- **Resource counts do not convert.** An ALM is a fractured 8-input adaptive
+  cell and a CLB LUT is a 6-input one; never state or imply a ratio. Register
+  counts are the one row that should agree, and a Vivado shortfall there means
+  flops were absorbed or trimmed, not that the mapping is clever.
+- **Rule 2's wrapper discipline is where a real port would start.** Every
+  `rtl/prim/` wrapper's artifact 2 is a Quartus mapping; until a Xilinx mapping
+  exists beside it, a Vivado job on a unit containing a wrapper measures the
+  absent port rather than the unit. Pure-logic units are what runs today.
+- **Vendor attributes do not carry, silently.** `(* dont_merge *)` is a Quartus
+  attribute and Vivado ignores it without a warning, so every rank whose flops
+  share D inputs collapses — measured at the ALU probe as 13,422 FFs against
+  Quartus's 17,440 for the same sources. Read a Vivado number against the
+  netlist it actually measured, and expect the same for `keep`, `preserve` and
+  `dont_replicate`.
 
 ## Unit bring-up ladder (incremental verification before end-to-end exists)
 
@@ -252,7 +289,9 @@ and what fraction of bugs do they find that nothing else did.
   `rtl_e2e_backend_diff`) is part of tier 1. Hard gate: nothing lands red.
 - **Tier 2 — asynchronous, hours, remote worker.** L4 fit assertions and the
   full-design Quartus fit + STA on the synthesis worker
-  (`/resources/quartus_synthesis_worker.md`), via `tools/quartus_remote.py`
+  (`/resources/quartus_synthesis_worker.md`) — plus, on the same VM and the same
+  submit-and-poll discipline, the non-gating Vivado runs of rule 7
+  (`/resources/vivado_synthesis_worker.md`) — via `tools/quartus_remote.py`
   **(planned — the SSH transport and worker exist today; the wrapper does not)** —
   submit-and-poll, never block a session on it. Long Verilator runs (the
   bit-exact GPT-2 gates, once integration reaches them) and SymbiYosys property
@@ -269,6 +308,7 @@ and what fraction of bugs do they find that nothing else did.
 | New/changed RTL module with architectural behavior or interface | `gpu_architectural_spec.md` (in place, as at root) |
 | RTL file added, removed, renamed, or responsibilities changed | `/resources/rtl_arch.md` |
 | Wrapper in `rtl/prim/` added, resized, or re-mapped | `fpga_resource_budget.md` (estimate → fit-confirmed) |
+| Vivado flow scripts or a Vivado probe added/changed | `/resources/vivado_synthesis_worker.md` (the machine and the rules) and `rtl/synth/vivado/README.md` (the probe registry); `/resources/rtl_arch.md` as for any file added or renamed |
 | Intentional cycle-level divergence from the timing model | Flag to user first; then spec, and `timing_reference_traces.md` if the reference trace was the thing that was wrong |
 | Test authoring/update pass on an RTL unit, or an RTL bug found by any gate | Append to the RTL Test-Yield Log in `resources/project_status.md` (zero-yield entries included; every bug names the gate that caught it) |
 | A **(planned)** tool or harness piece lands | Remove its tag here; root `AGENTS.md` Key References if it ships a new doc |

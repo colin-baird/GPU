@@ -1,0 +1,373 @@
+# Vivado Synthesis Worker (Xilinx target)
+
+The **second toolchain** on the same worker VM that serves Quartus: AMD Vivado
+targeting Kintex UltraScale/UltraScale+, driven from the devcontainer over the
+same SSH alias. This document is the operator reference for it, and it is
+written as a **delta from [/resources/quartus_synthesis_worker.md](/resources/quartus_synthesis_worker.md)** —
+where a rule is the same it says so, where it differs it says why. Read that
+document first; everything it says about the machine, provisioning, mDNS
+availability and the submit-and-poll posture still applies unchanged.
+
+**Verified against the live install 2026-08-30.**
+
+## What this is for, and what it is not
+
+The project's target is the DE-10 Nano (Cyclone V SE 5CSEBA6) at 150 MHz.
+**Quartus on that device remains the physical authority** (`/rtl/CLAUDE.md`):
+resource gates, timing closure and the A6 fit verdict are Quartus numbers, and
+nothing here changes that. A green Vivado result closes nothing.
+
+What the Vivado path buys is a **second, independent mapping of the same RTL**:
+
+- **Portability as a gate.** RTL that only one vendor's front end will accept
+  is RTL with a vendor assumption in it. A second synthesizer reading the same
+  sources finds those assumptions mechanically.
+- **A second opinion on inference.** "Did anything land in a block RAM or a
+  DSP that has no business there" is the highest-value question the fit
+  probes ask, and asking it of two toolchains is strictly more than asking it
+  of one — UltraRAM and SRL inference are classes Quartus could not have shown
+  us at all.
+- **A path to a bigger device.** The whole-SM shape does not fit the A6 without
+  the lane/area work; `xcku5p` has room. A Vivado fit cannot answer an A6
+  question, but it can answer "does this compose and route at all" on a part
+  where routability is not the binding constraint.
+
+**Resource counts do not convert.** An ALM is a fractured 8-input adaptive
+cell; a CLB LUT is a 6-input one. There is no honest ALM↔LUT ratio, and none is
+implied anywhere in this flow. Registers are the one row that should agree,
+because flop count is design-determined — a Vivado FF count well below the
+Quartus register count means flops were absorbed (into SRLs) or trimmed, and
+the netlist being measured is not the one intended.
+
+**Vendor attributes do not carry, and the tool does not say so.** The first
+run of the ALU probe (2026-08-30) measured 13,422 FFs against Quartus's 17,440
+for the same sources, with zero LUTRAM/SRL: `(* dont_merge *)` is a Quartus
+attribute, **Vivado ignores it silently — no warning anywhere in the log** — so
+every rank whose flops share D inputs collapses. Here that was the probe
+harness's parallel input re-rank (~3.5 K flops) and the ALU's own `LANE_REPL=4`
+control bands (~400). The practical consequence is that a Vivado LUT number is
+a number for a slightly *different netlist*, and any fan-out banding a Quartus
+timing campaign adopted as a lever is physically absent. `(* dont_touch =
+"yes" *)` beside the existing attribute is the portable form — Vivado honours
+it, Quartus ignores it — but applying it edits sources shared with the Quartus
+flow and is port work, not flow work. Expect the same class for `keep`,
+`preserve`, `dont_replicate` and, most of all, the `rtl/prim/` wrappers'
+inference templates.
+
+## What is installed
+
+- **Vivado ML Standard 2025.2.1** at `~/Xilinx/2025.2.1/Vivado`. No license
+  file is needed.
+- Device families installed: **Kintex UltraScale** and **Kintex UltraScale+**.
+  104 parts across four devices: `xcku025`, `xcku035` (UltraScale),
+  `xcku3p`, `xcku5p` (UltraScale+). All free-tier.
+- **Default part: `xcku5p-ffvb676-2-e`** — the one with a verified end-to-end
+  synth → opt → place → route → bitstream run (`~/builds/ku5p-smoke/`, kept as
+  the known-good reference the way `~/builds/ssh-test/` is kept for Quartus).
+  Other `xcku5p` packages and speed grades exist; query them with
+  `get_parts xcku5p*` rather than guessing a part string. Override per job with
+  `VV_PART=<part>`.
+- **NOT installed:** Zynq UltraScale+ MPSoC, Artix, Spartan-7, Versal,
+  Zynq-7000. Adding a family is expensive and needs the user — see
+  § Adding a device family.
+
+### Version constraint — do not upgrade
+
+**Stay on 2025.2.1.** From 2026.1 AMD's tiered licensing makes the free BASIC
+tier Windows-only; 2025.2.1 is the last release that is free on Linux with no
+license file. Upgrading breaks the toolchain permanently. If a task implies a
+newer Vivado, stop and raise it with the user.
+
+## Launching the tools — the same wrapper rule, a different reason to obey it
+
+Identical principle to Quartus: **never invoke the AMD binaries directly, and
+never source the vendor environment script.** Parallels' `rosettad` AOT cache
+segfaults on these x86-64 binaries; the wrappers force pure-JIT Rosetta.
+
+Wrappers live in `~/.local/bin`, on the default PATH, beside the `quartus_*`
+ones:
+
+```
+vivado  xsdb  hw_server  cs_server  updatemem  bootgen  program_ftdi
+xvlog  xvhdl  xelab  xsim  xsc
+```
+
+Each wrapper does two things before exec'ing through `~/.local/bin/rosetta-noaot`:
+
+1. Prepends `~/vivado_install/shim` to PATH — a fake `uname` that rewrites
+   `aarch64` → `x86_64`, because AMD's shell scripts hard-fail on the real
+   value.
+2. Runs the binary via `rosetta-noaot`, which hides
+   `/var/cache/prlrosettad/uds` in a private mount namespace so Rosetta falls
+   back to JIT.
+
+**Do not `source ~/Xilinx/2025.2.1/Vivado/settings64.sh`.** That puts the raw
+binaries on PATH; direct binfmt execution goes through rosettad AOT and
+segfaults. `~/.bashrc` exports `~/.local/bin` before the interactive-shell early
+return, so `ssh quartus-vm vivado ...` works exactly as `ssh quartus-vm
+quartus_sh ...` does.
+
+**Start-up is slow under JIT Rosetta** — `vivado -version` costs ~10–15 s. That
+is why `submit_common.sh`'s liveness check tests for the wrapper's presence
+rather than running the tool: a broken wrapper fails in the flow with a log to
+say so, and no submission should pay a quarter minute to learn the VM is up.
+Do not read slow start-up as a hang.
+
+## The build flow — one Tcl script, not per-stage executables
+
+Vivado has no `quartus_map` / `quartus_fit` / `quartus_sta` equivalents. One
+binary runs a Tcl script that calls every stage **in-process**, so the stage
+split lives in the log rather than in the process list. Use **non-project
+mode** (no `.xpr`): it is the analogue of the scripted Quartus flow and avoids
+GUI project state.
+
+`rtl/synth/vivado/common/build.tcl` is that script, and it is the flow —
+`setup.tcl` plus `quartus_map && quartus_fit && quartus_sta && report_paths`
+collapsed into one file:
+
+```tcl
+read_verilog -sv <sources.f, absolute paths>
+read_xdc <job dir>/*.xdc
+synth_design -top $top -part $part -mode out_of_context -flatten_hierarchy rebuilt
+opt_design
+place_design
+route_design
+report_utilization / report_utilization -hierarchical / report_route_status
+report_timing_summary -delay_type min_max
+report_timing -setup -max_paths 100  -path_type full_clock_expanded   ;# where it fails
+report_timing -setup -max_paths 5000 -nworst 1 -path_type summary     ;# the endpoint census
+<rev>.metrics.txt from get_property SLACK                             ;# the gate numbers
+```
+
+Five things about it are load-bearing:
+
+- **`-mode out_of_context` is the analogue of Quartus `VIRTUAL_PIN`.** No I/O
+  buffers are inserted, so a probe top's ports cost no pins, impose no
+  `IOSTANDARD`/`PACKAGE_PIN` obligation, and leave their paths unconstrained
+  and therefore out of WNS. It also removes the `NSTD-1` / `UCIO-1` DRC pair
+  entirely, which is the failure a pinless design hits at `write_bitstream`.
+  (For a real design with a real XDC, use `VV_MODE=top` and let those DRCs
+  fail — that is what they are for. Downgrading them with
+  `set_property SEVERITY {Warning}` is a smoke-test-only move.)
+- **Nothing writes a bitstream.** No fit/STA probe needs one, and it costs
+  emulated wall time — the same reason the Quartus flow prefers the staged
+  chain over `quartus_sh --flow compile`.
+- **There is no corner sweep.** Quartus's `report_paths.tcl` loops slow −40 °C
+  and slow 100 °C because neither is reliably the worse. Vivado's timing engine
+  analyses the slow and fast process corners together off the speed file, so
+  `report_timing_summary -delay_type min_max` already spans both and one set of
+  path reports is the whole picture.
+- **Slack comes from the timing engine, not from a report.** `build.tcl` writes
+  `<rev>.metrics.txt` from `get_property SLACK [get_timing_paths …]`. A gate
+  turns on that number, and a report-layout change must not be able to move it
+  silently. Resource counts have no Tcl-property form and are parsed from
+  `report_utilization` by `common/parse_vivado.py`.
+- **`metrics.txt` is written by the script's last statement**, so its presence
+  is the proof that every stage ran — which is what the harvest checks in place
+  of the Quartus set's fit-summary/STA-summary ordering rule (one process
+  writes all of these, so that rule has no counterpart).
+
+### Constraints
+
+Vivado has no `.sdc`-by-convention pickup: constraints go in an **`.xdc`** that
+must be read explicitly. `common/clocks.xdc` carries the same 150 MHz
+`create_clock` the Quartus flow's `clocks.sdc` does, so both tools answer the
+same question.
+
+**With no XDC there are no clocks**, and the reports come back meaningless —
+WNS `1e+30`, and the placer prints `Timing had been disabled during Placer`.
+That is a red flag, never a pass. If a run's slack looks impossibly good, check
+that the XDC was read before quoting it.
+
+### The path rule (bites every time)
+
+**Vivado's Tcl does not expand `~`.** `write_bitstream ~/out/top.bit` fails with
+"output directory does not exist". Use absolute paths everywhere in `.tcl`
+files — sources, XDC and every output. `build.tcl` takes `[pwd]` (the job dir,
+absolute) at load time and routes every read and every `-file` through it.
+
+Outputs land wherever the script writes them: unlike Quartus there is no
+`output_files/` convention and no surprise about where the artifact appears.
+
+## Rule V1 — parallelism is ADMISSION CONTROL, not a thread ladder
+
+**This is the biggest operational difference from Quartus, and it is a RAM
+rule, not a CPU rule.**
+
+Vivado's multithreading is safe on this VM. There is **no** analogue of the
+`quartus_map` IPC/EINTR deadlock: `synth_design`'s helper-process launch works
+under Rosetta unmodified, with no shim and no interposer, so unlike the Quartus
+flow — where map stays single-threaded because Rosetta start-up costs more than
+the helpers save — **every Vivado stage runs at the chosen thread count.** The
+verified run used 7–8 processes/threads throughout, clean.
+
+RAM is the constraint, and it is tighter than Quartus's:
+
+| | Quartus | Vivado |
+|---|---|---|
+| scarce resource | CPU | **RAM** |
+| a flow that cannot get resources | runs with fewer threads | **must not start** |
+| per-invocation floor | ~1–2 GB unit probe, 3–7 GB whole-SM | **~5 GB minimum, before the design contributes anything** |
+| concurrency limit | ≤ 3 flows | **≤ 2 Vivado flows, and never beside a multi-core `quartus_map`** |
+
+A *trivial* 4-stage 8-bit pipeline on `xcku5p` peaked at **4.96 GB RSS**: that
+is Vivado's baseline footprint for an UltraScale+ device, not the design's
+cost. On a 15 GB VM that is also hosting Quartus fits, an over-committed launch
+does not degrade — it OOM-kills something, and the something is as likely to be
+a whole-SM Quartus fit four hours in as it is to be the new flow.
+
+So `rtl/synth/vivado/common/admit.sh`, which the launcher runs on the worker
+from **inside the flow's own lock**, can **REFUSE** (exit 9) where Quartus's
+`choose_parallel.sh` only ever chooses a smaller N:
+
+- at most **2** Vivado flows at once, counted by the `.flow.tool` marker
+  `flow.sh` writes into each job dir;
+- a **free-memory floor** (`MemAvailable`, default 6144 MB, override with
+  `VIVADO_RAM_FLOOR_MB`) — which is what catches the case the count cannot see:
+  a big `quartus_fit` already holding several GB.
+
+Only if both admit does it pick a thread count, from total flows in flight
+across **both** tools (they share 8 vCPUs): 0 others → 8, 1 → 4, 2+ → 2.
+`VIVADO_THREADS=<n>` on the submit pins it. The value lands as the first line
+of the job's `run.log` (`threads=N …`) and shows in `worker_status.sh`.
+
+Check `free -g` (or run `worker_status.sh`, which prints it) before launching a
+second build.
+
+## Rule V2 — the launch discipline is Quartus rule 2, unchanged
+
+pty-holding `ssh` + remote `timeout` under a per-job `flock`, never
+`nohup … &`. Every hardening the Quartus launcher carries was bought with real
+orphaned flows and destroyed rounds, and **none of them is Quartus-specific** —
+they are properties of driving a long job on a laptop VM over ssh. The Vivado
+launcher (`rtl/synth/vivado/submit_common.sh`) implements the same set:
+
+- the holder `ssh` allocates a pty (`-tt`), so a dead local holder hangs up the
+  remote session instead of orphaning the flow;
+- the flow runs under `flock -n -E 73 builds/<job>/.flow.lock`, so a second
+  submission against an in-flight job dir is refused (exit 3), never a silent
+  same-dir collision; distinct job dirs run concurrently, subject to rule V1;
+- the launcher owns **every** destructive step in the job dir and takes it
+  inside the lock before the flow starts; the harvest is read-only on the
+  worker;
+- the flow's last act inside the lock writes `.flow.done`
+  (`status=<exit> finished=<utc> rev=<rev>`), which the harvest requires with
+  `status=0`;
+- `run.log` is truncated only after the lock is acquired.
+
+The one shape difference: **the Vivado flow body is a script**
+(`common/flow.sh`, staged into the job dir and run as `sh flow.sh`) rather than
+a command string interpolated into the `ssh` line. It needs admission control,
+a marker file and a conditional exit inside the lock, and the Quartus
+launcher's own header names shipping a script as the sanctioned escape hatch
+for exactly that. A consequence worth knowing: none of the Quartus rules about
+keeping backticks, quotes and dollar signs out of a flow body apply here.
+
+The standing caveat carries over too: **a killed local holder does not reap a
+running tool.** `timeout` runs its child in its own process group, so the
+hangup reaches the `flock` shell — releasing the lock, writing no marker — and
+not the tool. Treat a stopped submit task as an in-flight flow: check
+`pgrep -af vivado` on the worker before re-submitting to the same job dir, and
+read such a flow's result from `run.log`.
+
+**Job names are `vv-*` by convention and the launcher enforces it.** Quartus and
+Vivado jobs share one `~/builds/` tree on one VM; a name collision would put two
+tools in one directory.
+
+## Driving a job
+
+```sh
+cd rtl/synth/vivado
+./submit_alu_unit.sh            # run as a LOCAL background task; blocks by design
+./worker_status.sh              # or ../probes/worker_status.sh -- shows both tools
+ssh quartus-vm 'tail -3 builds/vv-alu-unit/run.log'
+./harvest.sh vv-alu-unit alu_unit alu_unit/expected.json
+```
+
+The artifact set is `<rev>.metrics.txt`, `<rev>.util.rpt`,
+`<rev>.util_hier.rpt`, `<rev>.route.rpt`, `<rev>.timing.rpt`,
+`<rev>.paths_full.rpt`, `<rev>.paths_pairs.rpt`, `<rev>.vivado.log`, `run.log`
+and `.flow.done`. It lands in `rtl/synth/vivado/results/<job>/` (gitignored),
+with the previous round set aside under `prev-<stamp>/` — exactly one prior
+round is kept, because a re-fit reuses every file name and the round being
+compared against is the one an in-place harvest would destroy.
+
+`common/parse_vivado.py` then asserts the harvested numbers against the probe's
+`expected.json`, using the **same constraint vocabulary as the Quartus flow's
+`parse_fit.py`** — `eq` / `le` / `ge` for gates, `expect` for informational
+prose — so an assertion file reads the same whichever tool produced it. The
+keys are Xilinx keys: `lut`, `lut_logic`, `lut_mem`, `ff`, `carry8`,
+`bram_tile`, `bram36`, `bram18`, `uram`, `dsp`, `io`, plus
+`worst_setup_slack_ns`, `worst_hold_slack_ns` and `impl_status`.
+
+`impl_status` is the analogue of `fitter_status`: "Successful" only when the
+router left zero unrouted nets and zero nets with routing errors. It is the one
+hard gate — if it fails, no other number in the set means anything.
+
+### Checking a build by hand
+
+Exit code is meaningful (Vivado exits non-zero on Tcl errors) but is not
+sufficient. On `run.log` / `<rev>.vivado.log`:
+
+```sh
+grep -nE "^ERROR|CRITICAL WARNING|Number of Failed Nets|Number of Unrouted Nets|write_bitstream completed" run.log
+```
+
+A good run shows `Number of Failed Nets = 0`, `Number of Unrouted Nets = 0`,
+`Number of Node Overlaps = 0`, `DRC finished with 0 Errors`, and per-stage
+summary lines of the form `N Infos, 0 Warnings, 0 Critical Warnings and
+0 Errors`.
+
+### Failure modes specific to this VM
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Segfault immediately on launch | Binary run directly, not via the wrapper (rosettad AOT) | Use `~/.local/bin/vivado` |
+| `uname`-related "unsupported architecture" | Shim not on PATH | Use the wrapper; do not hand-roll the env |
+| "output directory does not exist" | `~` in a Tcl path | Absolute paths |
+| WNS `1e+30`; "Timing had been disabled during Placer" | No XDC read, so no clocks | Read an XDC; never quote that slack as a pass |
+| `NSTD-1` / `UCIO-1` errors at `write_bitstream` | No `IOSTANDARD`/`PACKAGE_PIN` | Add an XDC, or (smoke only) downgrade both to Warning |
+| Build dies / VM unresponsive | RAM exhaustion from concurrency | Rule V1; serialize |
+| Submission refused, exit 9 | Admission control: 2 Vivado flows already, or RAM below the floor | Wait, or `VIVADO_RAM_FLOOR_MB` if you know better |
+
+## Simulation
+
+`xvlog` / `xvhdl` (compile) → `xelab` (elaborate) → `xsim` (run) are wrapped in
+`~/.local/bin` and work as the standalone Vivado simulator would on x86. There
+is no Questa install here, so this is the vendor-simulator option if one is
+ever wanted. **It is not part of the validation tiers**: Verilator remains the
+correctness authority (`/rtl/CLAUDE.md`), and adding a vendor-simulator tier
+would be a user decision, not a convenience.
+
+## Adding a device family (only if asked — this is expensive)
+
+Same shape as adding a Quartus device family; the pitfalls differ.
+
+- **Use the INSTALLED xsetup, not the web installer:**
+  `~/Xilinx/.xinstall/2025.2.1/xsetup -b Add -c <config>`. The webinst copy
+  ignores the install registry in `Add` mode, plans a ~50 GB fresh install, and
+  fails its disk check even when the add would fit. The installed copy diffs
+  correctly (the Kintex US+ add was a 7.5 GB download, ~1 GB net).
+- A ready-made config for Zynq UltraScale+ MPSoC sits at
+  `~/.Xilinx/install_config_add_zynqmp.txt` (ZU7EV / ZCU104-106 are
+  free-licensed; expect 10+ GB download). **The user deliberately deferred this
+  install — confirm before running it.**
+- Needs the same env as Vivado itself (shim PATH + `rosetta-noaot`) **plus**:
+  ```
+  JAVA_TOOL_OPTIONS="-XX:+UnlockDiagnosticVMOptions -XX:-UseAESIntrinsics -XX:-UseAES -XX:-UseGHASHIntrinsics -XX:-UseSHA"
+  ```
+  Without it the bundled x86 JVM downloads at 48 KB/s (Rosetta emulates x86 AES
+  instructions pathologically slowly); with it, ~5 MB/s.
+- Requires a fresh auth token, which **only the user can generate**
+  (`xsetup -b AuthTokenGen`, AMD credentials, ~1 week validity, stored at
+  `~/.Xilinx/wi_authentication_key`). Do not attempt to authenticate.
+- xsetup prints "This is a fresh install." unconditionally — ignore it.
+- Disk: the base install is 49 GB. Check `df -h ~` first — the root disk is
+  125 GB and Quartus job state already occupies a large share of it.
+
+## JTAG / hardware
+
+`hw_server` and the FTDI tools are wrapped and `52-xilinx-*.rules` udev rules
+are installed, but **there is no UltraScale+ board attached** — the user's
+hardware is a Terasic DE10-Nano (Cyclone V, Quartus). Treat Vivado work as
+bitstream-generation-only unless the user says a Xilinx board is connected.

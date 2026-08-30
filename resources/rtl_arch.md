@@ -38,12 +38,14 @@ rtl/tb/                Verilator testbenches and the two harness libraries (neve
 rtl/harness/           Host-side driver LIBRARIES around a Verilated top -- the stand-in for the
                        absent CSR/DMA control plane, shared by testbenches and (later) a runner
                        RTL backend (never synthesized)
-rtl/synth/             Quartus flow scripts, probe tops, fit assertions, harvested reports
+rtl/synth/             Vendor flow scripts, probe tops, fit assertions, harvested reports --
+                       probes/ = Quartus (Cyclone V, the physical authority), vivado/ = the
+                       Xilinx-target peer (not a gate; rtl/CLAUDE.md rule 7)
 ```
 
 `.gitkeep` files hold the empty-at-creation directories (`prim/`, `common/`, `core/`, `formal/`,
-`tb/`, `synth/`). `rtl/synth/probes/results/` and any `build/` directory are gitignored -- harvested
-reports and local CMake scratch, not tracked sources.
+`tb/`, `synth/`). `rtl/synth/probes/results/`, `rtl/synth/vivado/results/` and any `build/` directory
+are gitignored -- harvested reports and local CMake scratch, not tracked sources.
 
 ---
 
@@ -5361,6 +5363,35 @@ except P31's, which reads its `.f` directly and so cannot drift from it; the `se
 obligation is unchanged everywhere.
 
 ---
+
+
+## `rtl/synth/vivado/` -- Vivado flow (Xilinx target)
+
+Tier 2 on the SAME worker VM as the Quartus flow, over the same ssh alias, with the same launch
+discipline -- and **not a gate**: Quartus on the Cyclone V A6 is the physical authority and a Vivado
+result closes nothing (`rtl/CLAUDE.md` rule 7). What it answers is portability and mapping. The
+machine, the tool and rules V1/V2 are in
+[/resources/vivado_synthesis_worker.md](/resources/vivado_synthesis_worker.md); the operator
+procedure is the `vivado-fit` skill; the probe registry and the standing findings are
+`rtl/synth/vivado/README.md`.
+
+**Resource counts do not convert** (an ALM is a fractured 8-input adaptive cell, a CLB LUT a 6-input
+one) and **vendor attributes do not carry**: `(* dont_merge *)` is Quartus-only and Vivado ignores it
+silently, which collapsed ~3.9 K flops of banding on the ALU probe's first run.
+
+| File | Purpose |
+|------|---------|
+| `submit_common.sh` | the launcher -- pty-holding `ssh`, per-job `flock`, flat staging with `sources.f` written from the given compile order, the `vv-*` job-name rule (both tools share one `builds/` tree). The Quartus launch discipline unchanged; its header records the two deltas -- the flow body is a staged script rather than an interpolated command string, and parallelism is admission control rather than a ladder |
+| `submit_alu_unit.sh` | probe V1: the ALU unit, chosen for containing no `rtl/prim/` wrapper, no inferred RAM and no multiply, so it exercises the flow without depending on the absent Xilinx primitive port. Reads the probe top from `synth/probes/alu_unit/` unforked |
+| `harvest.sh` | pulls the artifact set under the job's lock with the completion marker checked, rotates exactly one prior round into `prev-<stamp>/`, runs the assertion. Read-only on the worker; refusal codes 3/74/75/76 as the Quartus harvest |
+| `common/build.tcl` | THE FLOW: Quartus's `setup.tcl` + map + fit + sta + `report_paths.tcl` collapsed into one Tcl script, because Vivado has no per-stage executables. Out-of-context synthesis is the `VIRTUAL_PIN` analogue; slack is taken from `get_property SLACK`, never scraped from a report; `<rev>.metrics.txt` is the last statement, so its presence proves every stage ran. No corner sweep -- Vivado analyses slow and fast process corners together |
+| `common/flow.sh` | the worker-side body, run inside the job's lock: tool marker, admission, clear the prior round, `timeout -k 30`, `.flow.done` |
+| `common/admit.sh` | rule V1 -- **admission control**, not a thread ladder. At most 2 Vivado flows (counted by `.flow.tool`) and a `MemAvailable` floor, because one invocation costs ~5 GB on a 15 GB VM shared with Quartus fits; only then a thread count from occupancy across both tools |
+| `common/harvest_remote.sh` | the harvest's worker-side half: verifies the marker and the report set, streams a tar to stdout |
+| `common/parse_vivado.py` | reports -> JSON -> assertions in `parse_fit.py`'s vocabulary (`eq`/`le`/`ge` gates, `expect` prose) with Xilinx keys: `lut` / `lut_logic` / `lut_mem` / `ff` / `carry8` / `bram_tile` / `bram36` / `bram18` / `uram` / `dsp` / `io`, plus `worst_setup_slack_ns`, `worst_hold_slack_ns` and `impl_status` (the `fitter_status` analogue: Successful only at zero unrouted nets and zero routing errors) |
+| `common/clocks.xdc` | the same 150 MHz `create_clock` the Quartus flow's `clocks.sdc` carries, so both tools answer the same question. With no XDC, Vivado reports WNS 1e+30 and disables timing in the placer -- a red flag, never a pass |
+| `worker_status.sh` | symlink to `probes/worker_status.sh`, which shows both tools' in-flight flows, every completion marker, and free memory (the Vivado admission gate) |
+| `alu_unit/expected.json` | V1's assertions and its round record |
 
 ## Build and test entry points
 

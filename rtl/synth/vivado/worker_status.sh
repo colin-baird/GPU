@@ -1,0 +1,1 @@
+../probes/worker_status.sh

@@ -72,3 +72,6 @@ dramsim3epoch.json
 
 # Quartus probe harvests (reports copied from the synthesis worker)
 /rtl/synth/probes/results/
+
+# Vivado probe harvests (reports copied from the synthesis worker)
+/rtl/synth/vivado/results/
