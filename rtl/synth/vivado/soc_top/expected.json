@@ -1,0 +1,30 @@
+{
+  "impl_status": {
+    "eq": "Successful",
+    "expect": "The one HARD gate, and the job's question: does the 2-SM machine (soc_top = 2x the complete sm_top behind per-SM Avalon port planes, wires only) place and route on the xcku5p at ~78 % LUT utilization. The single SM routed with +0.441 ns at 150 MHz and 39 % LUT; doubling the tenants makes congestion, not logic, the risk. If the ROUTE fails (as opposed to timing), the fallback run is the same job at common/clocks.xdc (150 MHz) to keep the does-it-fit-at-all answer."
+  },
+  "bram_tile": {
+    "le": 480,
+    "expect": "Ceiling = the device (480 tiles). Prediction: exactly 2x the single-SM harvest, 262 tiles (2 x 131 = 2 x (194 RAMB18 + 34 RAMB36)), ~55 % of the device — soc_top adds wires only, so any per-SM row that is not twice its sm_top counterpart means the second instance elaborated differently, which is a finding."
+  },
+  "uram": {
+    "eq": 0,
+    "expect": "Design rule, as on the single-SM job: no wrapper asks for UltraRAM and ram_style = block steers away from it. Nonzero means inferred storage the design never asked for."
+  },
+  "lut_mem": {
+    "expect": "Prediction: 2x the single-SM 6,183 (5,744 LUTRAM + 439 SRL) = ~12.4K, same census doubled (the prim_ram_mlab instances, tensor_pe's w_slot_q, the pipe_delay SRL absorption)."
+  },
+  "dsp": {
+    "le": 1824,
+    "expect": "Ceiling = the device (1,824 DSP48E2). Prediction: exactly 2 x 282 = 564 (~31 %): per SM, tensor array 262 + multiply 16 + SFU 4. A shortfall means a multiply wrapper fell into fabric in one instance."
+  },
+  "worst_setup_slack_ns": {
+    "expect": "INFORMATIONAL BY DECISION (the plan's fit posture): the constraint is the single-SM Fmax campaign's 3.2 ns over-constraint unchanged, whose closed single-SM answer was -0.034 ns / 63 of 5,000 endpoints failing / worst path 3.23 ns (~309 MHz). The reading is BY FAMILY AND COUNT against that round (the campaign's +/-0.2 ns placement-spread lesson applies doubly at 78 % utilization): the SMs share no logic, so new families should be congestion-shaped (long routes between the two tenants' regions), not logic-shaped. No closure campaign hangs on this number."
+  },
+  "lut": {
+    "expect": "Prediction: ~2 x 84,827 = ~170K (~78 % of 216,960) — the binding resource and the reason this top's physical home is the xcku5p rather than any Cyclone V. Per-cluster rows should read as the single-SM harvest doubled under the g_sm[0]/g_sm[1] scopes."
+  },
+  "ff": {
+    "expect": "Prediction: ~2 x 81,435 = ~163K (~38 %). The one row that should track the design exactly at 2x; a larger shortfall than the single-SM job's (its merged dont_merge bands and 439 SRLs) means absorption changed between instances."
+  }
+}

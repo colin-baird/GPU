@@ -1,0 +1,14 @@
+# Multi-SM RTL differential manifest — kernels.manifest's format plus the
+# `sms` key (--num-sms on BOTH backends: perf_sim runs sequential per-SM
+# slices, rtl_soc runs the concurrent Verilated multi-SM machine).
+#
+# DELIBERATELY SEPARATE from the default manifest: the single-SM `rtl`
+# backend has no --num-sms, so an `sms=` entry must never migrate there. Every
+# kernel here obeys the multi-SM memory model (outputs disjoint per SM, inputs
+# read-only within the launch, no writable globals) — the condition under
+# which the sequential-slice golden equals the concurrent machine.
+
+# The multi-SM partition kernel (kernel_cc): per-SM row bands, copy-engine
+# staging + L1 loads + barriers per row, strap-keyed CSR witness words. Inputs
+# host-seeded; OUT = 32 rows x 128 B + 8 witness words (0x1020 bytes).
+name=multi_sm_partition  elf=${BUILD_DIR}/tests/rtl_e2e/multi_sm_partition_kernel.elf  warps=4  sms=2  args=0x100000,0x102000,0x104000,32  data=${MANIFEST_DIR}/data/multi_sm_a.bin@0x100000 data=${MANIFEST_DIR}/data/multi_sm_b.bin@0x102000  dump=0x104000:0x1020

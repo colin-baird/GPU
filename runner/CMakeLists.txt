@@ -24,6 +24,15 @@ if(TARGET sm_top_harness)
     target_link_libraries(runner_lib PRIVATE sm_top_harness)
 endif()
 
+# The multi-SM RTL backend rides on the Verilated soc harness the same way.
+# Both harness libraries carry their own Verilator model under a distinct
+# PREFIX (Vsm_top / Vsoc_top), so the two coexist in one link.
+if(TARGET soc_top_harness)
+    target_sources(runner_lib PRIVATE src/backends/rtl_soc_backend.cpp)
+    target_compile_definitions(runner_lib PRIVATE RUNNER_HAVE_RTL_SOC_BACKEND)
+    target_link_libraries(runner_lib PRIVATE soc_top_harness)
+endif()
+
 # Main executable
 add_executable(gpu_sim src/main.cpp)
 target_link_libraries(gpu_sim PRIVATE runner_lib)

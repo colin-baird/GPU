@@ -3,6 +3,9 @@
 #ifdef RUNNER_HAVE_RTL_BACKEND
 #include "runner/backends/rtl_backend.h"
 #endif
+#ifdef RUNNER_HAVE_RTL_SOC_BACKEND
+#include "runner/backends/rtl_soc_backend.h"
+#endif
 
 #include <iostream>
 
@@ -23,6 +26,16 @@ std::unique_ptr<Backend> create_backend(const std::string& name) {
     // instead of at a typo.
     if (name == "rtl") {
         std::cerr << "Error: rtl backend not built (requires Verilator)\n";
+        return nullptr;
+    }
+#endif
+#ifdef RUNNER_HAVE_RTL_SOC_BACKEND
+    if (name == "rtl_soc") {
+        return std::make_unique<RtlSocBackend>();
+    }
+#else
+    if (name == "rtl_soc") {
+        std::cerr << "Error: rtl_soc backend not built (requires Verilator)\n";
         return nullptr;
     }
 #endif

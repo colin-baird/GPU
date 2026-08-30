@@ -421,6 +421,25 @@ One line per standing verdict; the full argument is in the owning plan doc.
 
 ## RTL Bring-Up Status
 
+**THE MINIMAL MULTI-SM MACHINE IS UP (2026-08-30, spec §6.8).** `soc_top` = N× the complete
+`sm_top` behind per-SM external-memory ports — wires only, NO interconnect (the static
+per-channel-group topology the AWS F2 target sets, `resources/aws_f2_target.md`) — with the
+five-CSR identity set (0xC03 `sm_id` / 0xC04 `num_sms` straps), the SM-global crt0 arenas, the
+launch-boundary memory model (owned writes, L1 cleared at launch, all-SMs-DONE join), and the
+full host stack: `SocTopHarness` (N slave models over ONE shared store), the runner `rtl_soc`
+backend, and perf_sim's sequential per-SM-slice mode as the functional golden. **The central
+gate is green: `rtl_e2e_soc_diff` runs the `multi_sm_partition` kernel_cc kernel (per-SM row
+bands, copy-engine staging + L1 loads + per-row barriers, strap-keyed witness words) on the
+sequential slices vs the concurrent 2-SM Verilated machine, byte-identical** (slices 1,879
+cycles, concurrent 2,208 — not comparable numbers, one machine vs two), plus the soc harness
+smoke (143 hand-derived assertions, both X modes) and the s15 five-CSR program in the default
+single-SM diff manifest. Physical posture is NON-STANDARD by user decision: the 2-SM top's
+declared home is **Vivado on xcku5p** (2× the SM ≈ 78 % LUT; the A6 cannot hold it), fit
+informational at the closed 3.25 ns — see `/UNTESTED.md` for the open window and the pending
+fit. Deliberately out of scope: multi-SM timing sim (slices are the golden; no cycle contract),
+the inference-kernel port, any in-kernel cross-SM sync, and the per-SM port-widening splitter
+(committed direction, recorded in the spec and the F2 doc).
+
 **FULL-SM INTEGRATION COMPLETE, END-TO-END GATES STANDING (2026-08-22).** `sm_top` (69-file
 `.f`, the whole synthesizable tree) = `sm_outer_cluster` + the four dispatch shims
 (`lsu_dispatch`, `smem_front`, `tensor_dispatch`, `copy_dispatch` — combinational adapters
@@ -1843,6 +1862,7 @@ tests find bugs, and what fraction of bugs do they find that nothing else did?
 
 | Date | Unit | Event | Detail | Bugs found (gate that caught each) |
 |---|---|---|---|---|
+| 2026-08-30 | soc_top / SocTopHarness (`tb/soc_top_harness/`, `tests/rtl_e2e/multi_sm.manifest`) | **Multi-SM bring-up: the soc smoke and the multi-SM differential authored (window OPEN — smoke tier + the diff gate only, per settle-first).** The smoke's three arms (the identity-witness kernel with both ports' censuses and all 128 strap-keyed words checked; the ECALL-only join with both buses silent; EBREAK naming its SM), hand-derived from §2.1/§6.3–§6.5; the `multi_sm_partition` kernel_cc differential (perf_sim sequential slices vs the concurrent 2-SM machine, `sms=2` in its own manifest) plus a perf_sim-vs-perf_sim self-check. Deferred with the window: directed L1 scenarios, SVA, mutation arms, lockstep. | none — every gate green on the first full run of the composed machine |
 | 2026-08-30 | decode_unit / alu_unit (`tb/decode_unit/`, `tb/decode_equiv/`, `tb/alu_unit/`, `tests/rtl_e2e/`) | **Multi-SM bring-up: the §6.4 identity set grows to five (0xC03 `sm_id`, 0xC04 `num_sms` straps) and the CSR id widens to 3 bits.** `tb_decode_unit`'s exhaustive CSR-address legality sweep re-pinned to the 0xC00–0xC04 window; `decode_ref_map`'s id slice and care mask widened with the sim decoder (the exhaustive RTL-vs-sim equivalence gate re-proves the window mechanically); `tb_alu_unit`'s identity-CSR arm extended to all five ids with strap values deliberately unequal to the single-SM tie-offs (5/7, so a hardwired 0/1 fails); new e2e program `s15_csr_sm_identity` in the default diff manifest (both new planes stored with a nonzero bias so an unwritten plane cannot pass). crt0's stack/spill bases re-keyed on the SM-global warp index — a bit-identical no-op at sm_id 0, proven by the unchanged full suite. | none |
 | 2026-08-30 | alu_unit, multiply_unit, sfu_unit, issue_cluster, sm_outer_cluster (their `tb/` suites) | **Vivado Fmax campaign TB pass for the skid-select banding (windows OPEN/CLOSED as they stand, no new scenario collateral):** the three wide units' TBs drive the new `wb_stall_skid_q` band vector equal to `wb_stall_q` on every cycle; the two cluster TBs' bank-width constants follow the new `STALL_REPL` defaults (14 → 17 / 25) so their all-zero-or-all-ones replica check spans the whole bank. Every expectation otherwise unchanged. | none |
 | 2026-08-30 | warp_scheduler (`tb/warp_scheduler/`) | **Vivado Fmax campaign TB RETIME (window OPEN, no new scenario collateral): the barrier release's store-path-quiescence read is a one-cycle SAMPLE** — the spec-derived arm "the release waits for the scratchpad store path to drain" moves its release expectation one cycle later (the cycle the pin rises the sampled copy still reads busy; the release fires on the next), per the §5.7 RTL note as amended. Every other arm unchanged; `tb_issue_cluster`, `tb_sm_outer_cluster`, `tb_sm_top` and the RTL e2e gates unaffected (they hold the pin quiescent). | none |

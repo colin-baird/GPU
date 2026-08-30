@@ -178,11 +178,18 @@ the same launch flags (`--num-warps`, `--arg0`..`--arg5`, `--data`,
 `--lookup-table`, `--dump-mem`, `--max-cycles`), return the same exit codes and
 print the same register-dump text, so one command line works on either.
 
-- `perf_sim` (default) -- the C++ functional + timing models.
+- `perf_sim` (default) -- the C++ functional + timing models. With `--num-sms=N`
+  it runs a multi-SM kernel as N sequential per-SM slices over one persistent
+  memory (the launch-boundary model's functional golden; spec §6.8).
 - `rtl` -- the Verilated synthesizable SM (`rtl/core/sm_top.sv`), driven through
   the host-side harness in `rtl/harness/sm_top/`. Built only when Verilator is
   present at configure time; otherwise `--backend=rtl` reports
   `rtl backend not built (requires Verilator)` and exits 4.
+- `rtl_soc` -- the Verilated multi-SM machine (`rtl/core/soc_top.sv`, 2 SMs as
+  built): one broadcast image, all SMs launched together, one shared memory
+  behind per-SM ports, completion at the all-SMs-DONE join. Takes `--num-sms`
+  (must equal the elaborated count); no register dump. Same Verilator-presence
+  rule as `rtl`.
 
 ```bash
 # Run a program on the RTL

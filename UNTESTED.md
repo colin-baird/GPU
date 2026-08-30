@@ -15,6 +15,14 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### `soc_top` / `SocTopHarness` / `rtl_soc` — the multi-SM composition opens its exploration window (Vivado-only physical posture)
+- **Date:** 2026-08-30
+- **Commit:** (this change)
+- **What changed:** the multi-SM machine (spec §6.8): `rtl/core/soc_top.sv` (N× `sm_top`, wires only, per-SM Avalon port planes, broadcast load faces), `SocTopHarness` + its smoke suite, the `rtl_soc` runner backend, the perf_sim sequential-slice mode, and the `multi_sm_partition` kernel_cc differential (`rtl_e2e_soc_self_check` / `rtl_e2e_soc_diff`).
+- **Why untested (what is owed):** settle-first — the node is new and its physical shape unproven. Mechanical gates run (L0 + yosys smoke on `soc_top`, the harness smoke in both X modes, the two diff gates); deferred until the window closes: directed L1 scenarios beyond the smoke, SVA, mutation arms, any multi-SM lockstep, and a second multi-SM kernel shape. The per-SM port-widening splitter is a committed direction, unbuilt.
+- **SYNTH-PENDING (Vivado, NON-STANDARD POSTURE):** the `soc_top` fit is **Vivado on xcku5p only** — the multi-SM tree's declared physical home. **Quartus/A6 authority explicitly does not extend to the 2-SM top** (it cannot fit); rule 7's "Vivado closes nothing" is amended for this one top by user decision: the xcku5p route + census at the closed 3.25 ns constraint is the record, timing informational.
+- **Test priority:** medium (the window is open; the diff gate is the standing correctness net)
+
 ### The coalescer exports its two slot lines UNMUXED (`cmd_line_addr_lo/hi_q` + `cmd_line_sel_q`) and the cache's live compares run on both and select the verdict — cycle-identical, SYNTH-PENDING on Quartus
 - **Date:** 2026-08-30
 - **Commit:** (this change)

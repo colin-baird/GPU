@@ -96,3 +96,38 @@ if(TARGET sm_top_harness)
                      --backend=rtl
                      --sim=$<TARGET_FILE:gpu_sim>)
 endif()
+
+# ---- the multi-SM differential (multi_sm.manifest, `sms=` entries) ----------
+# The kernel is kernel_cc (the target benchmark language), built through
+# add_gpu_kernel; its ELF lands beside the .S programs' in this binary dir.
+include(${CMAKE_SOURCE_DIR}/kernel_cc/cmake/AddGpuKernel.cmake OPTIONAL)
+if(COMMAND add_gpu_kernel)
+    add_gpu_kernel(multi_sm_partition_kernel
+        SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/kernels/multi_sm_partition.c)
+endif()
+
+if(TARGET multi_sm_partition_kernel)
+    # Built with the .S programs (add_gpu_kernel targets are not ALL).
+    add_dependencies(rtl_e2e_programs multi_sm_partition_kernel)
+
+    # Self-check: perf_sim's sequential per-SM slices against themselves —
+    # proves the manifest, the kernel and the slice loop with no Verilator.
+    add_test(NAME rtl_e2e_soc_self_check
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/run_kernel_diff.sh
+                     --build-dir ${CMAKE_BINARY_DIR}
+                     --manifest ${CMAKE_CURRENT_SOURCE_DIR}/multi_sm.manifest
+                     --backend-a perf_sim
+                     --backend-b perf_sim)
+
+    # The multi-SM cross-backend differential: the sequential-slice functional
+    # golden against the concurrent 2-SM Verilated machine. The plan's central
+    # multi-SM correctness gate.
+    if(TARGET soc_top_harness)
+        add_test(NAME rtl_e2e_soc_diff
+                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/run_kernel_diff.sh
+                         --build-dir ${CMAKE_BINARY_DIR}
+                         --manifest ${CMAKE_CURRENT_SOURCE_DIR}/multi_sm.manifest
+                         --backend-a perf_sim
+                         --backend-b rtl_soc)
+    endif()
+endif()

@@ -235,72 +235,95 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
         }
     }
 
-    // Initialize kernel with final config
-    model.init_kernel(config);
+    // A multi-SM workload runs as num_sms SEQUENTIAL SLICES, one per sm_id,
+    // over the one persistent external memory — the §6.4/§6.5 launch-boundary
+    // model's functional golden. init_kernel() resets the per-SM architectural
+    // state (register file, TMEM, SMEM, warp masks) between slices exactly as
+    // it does between chained launches, while FlatMemory persists; for kernels
+    // obeying the multi-SM memory model (outputs disjoint per SM, inputs
+    // read-only within the launch), the final image is identical to the
+    // concurrent machine's. At the default num_sms = 1 this is one plain run.
+    const uint32_t num_sms = config.num_sms;
 
     if (config.functional_only) {
-        const int result = run_functional_only(model, config, max_cycles);
-        if (result != runner_exit::CLEAN) return result;
+        for (uint32_t sm = 0; sm < num_sms; ++sm) {
+            config.sm_id = sm;
+            if (num_sms > 1) {
+                std::cout << "=== SM slice " << sm << " of " << num_sms << " ===\n";
+            }
+            model.init_kernel(config);
+            const int result = run_functional_only(model, config, max_cycles);
+            if (result != runner_exit::CLEAN) return result;
+        }
         if (!write_memory_dumps(memory_dumps, byte_reader)) {
             return runner_exit::LOAD_CONFIG;
         }
-        return result;
+        return runner_exit::CLEAN;
     }
 
-    // Timing model execution
-    Stats stats;
-    TimingTraceOptions trace_options;
-    trace_options.output_path = trace_file_path;
-    trace_options.tensor_boundary_path = tensor_boundary_trace_path;
-    trace_options.memory_boundary_path = memory_boundary_trace_path;
-    trace_options.copy_boundary_path = copy_boundary_trace_path;
-    trace_options.issue_boundary_path = issue_boundary_trace_path;
-    TimingModel timing(config, model, stats, trace_options);
-    timing.run(max_cycles);
+    // Timing model execution: a fresh TimingModel and Stats per slice (the
+    // launch-sequencer convention). Boundary-trace paths name one file, so a
+    // multi-SM traced run keeps the LAST slice's capture.
+    for (uint32_t sm = 0; sm < num_sms; ++sm) {
+        config.sm_id = sm;
+        if (num_sms > 1) {
+            std::cout << "=== SM slice " << sm << " of " << num_sms << " ===\n";
+        }
+        model.init_kernel(config);
+        Stats stats;
+        TimingTraceOptions trace_options;
+        trace_options.output_path = trace_file_path;
+        trace_options.tensor_boundary_path = tensor_boundary_trace_path;
+        trace_options.memory_boundary_path = memory_boundary_trace_path;
+        trace_options.copy_boundary_path = copy_boundary_trace_path;
+        trace_options.issue_boundary_path = issue_boundary_trace_path;
+        TimingModel timing(config, model, stats, trace_options);
+        timing.run(max_cycles);
 
-    if (json_output) {
-        stats.report_json(std::cout, config.num_warps);
-    } else {
-        stats.report(std::cout, config.num_warps);
-    }
+        if (json_output) {
+            stats.report_json(std::cout, config.num_warps);
+        } else {
+            stats.report(std::cout, config.num_warps);
+        }
 
-    // Print register state for each warp (lane 0)
-    if (!json_output) {
-        std::cout << "\n--- Final Register State ---\n";
-        for (uint32_t w = 0; w < config.num_warps; ++w) {
-            std::cout << "Warp " << w << " (lane 0):\n";
-            for (int r = 0; r < 32; ++r) {
-                uint32_t val = model.register_file().read(w, 0, r);
-                if (val != 0) {
-                    std::cout << "  x" << r << " = 0x" << std::hex << val
-                              << " (" << std::dec << static_cast<int32_t>(val)
-                              << ")\n";
+        // Print register state for each warp (lane 0)
+        if (!json_output) {
+            std::cout << "\n--- Final Register State ---\n";
+            for (uint32_t w = 0; w < config.num_warps; ++w) {
+                std::cout << "Warp " << w << " (lane 0):\n";
+                for (int r = 0; r < 32; ++r) {
+                    uint32_t val = model.register_file().read(w, 0, r);
+                    if (val != 0) {
+                        std::cout << "  x" << r << " = 0x" << std::hex << val
+                                  << " (" << std::dec << static_cast<int32_t>(val)
+                                  << ")\n";
+                    }
                 }
             }
         }
-    }
 
-    if (model.is_panicked()) {
-        // Timing path now emits the same PANIC diagnostic the functional path
-        // does (defect D8b), flagging a drain-timeout if the drain hit
-        // MAX_DRAIN_CYCLES without quiescing (defect D9 — the stat is set by
-        // PanicController::commit()).
-        print_panic_diagnostic(model, stats.panic_drain_timeout);
-        return runner_exit::PANIC;
-    }
-
-    // Check if simulation ended due to max-cycle timeout rather than completion
-    bool all_done = true;
-    for (uint32_t w = 0; w < config.num_warps; ++w) {
-        if (model.is_warp_active(w)) {
-            all_done = false;
-            break;
+        if (model.is_panicked()) {
+            // Timing path now emits the same PANIC diagnostic the functional path
+            // does (defect D8b), flagging a drain-timeout if the drain hit
+            // MAX_DRAIN_CYCLES without quiescing (defect D9 — the stat is set by
+            // PanicController::commit()).
+            print_panic_diagnostic(model, stats.panic_drain_timeout);
+            return runner_exit::PANIC;
         }
-    }
-    if (!all_done) {
-        std::cerr << "Error: simulation did not complete (timeout or hang)\n";
-        return runner_exit::TIMEOUT;
-    }
+
+        // Check if simulation ended due to max-cycle timeout rather than completion
+        bool all_done = true;
+        for (uint32_t w = 0; w < config.num_warps; ++w) {
+            if (model.is_warp_active(w)) {
+                all_done = false;
+                break;
+            }
+        }
+        if (!all_done) {
+            std::cerr << "Error: simulation did not complete (timeout or hang)\n";
+            return runner_exit::TIMEOUT;
+        }
+    }  // per-sm_id slice
 
     if (!write_memory_dumps(memory_dumps, byte_reader)) {
         return runner_exit::LOAD_CONFIG;

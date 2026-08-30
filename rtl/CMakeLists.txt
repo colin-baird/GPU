@@ -3049,6 +3049,14 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME sm_top TOP sm_top FLIST sm_top.f)
 endif()
 
+# soc_top: NUM_SMS complete sm_top instances, wires only, one external
+# Avalon-MM port plane per SM (no interconnect -- the multi-SM memory
+# topology is static per-SM channel assignment). L0 gate here; the harness
+# and smoke live under rtl/harness/soc_top and rtl/tb/soc_top_harness.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME soc_top TOP soc_top FLIST soc_top.f)
+endif()
+
 if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
     # STRUCTURAL SMOKE only (rtl/CLAUDE.md's settle-first rule -- every member
     # is inside its own exploration window and this node opens one of its own).

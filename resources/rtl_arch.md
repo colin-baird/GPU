@@ -106,7 +106,8 @@ source sets.
 | `fetch_unit.f` | `fetch_unit` | `dispatch_pkg` then `issue_pkg` (for `NUM_WARPS` / `WARP_W`, carried as the pair every issue-side consumer sees), then the unit -- and nothing else. **No common member**: the round-robin scan is a registered pointer-priority plane whose "somebody ahead of me is eligible" partials are committed too, so the pick is ONE lookup off flops -- there is no lowest-set-bit encode left to share and no `prio_lowest_oh` instance remains anywhere in the front end. No prim either: the next-fetch address file (`nxt_q`) is 8 × 32 flops with four write arms, not a memory, so the unit alone is 0 M10K / 0 MLAB / 0 DSP |
 | `frontend_cluster.f` | `frontend_cluster` | the union of `fetch_unit.f`, `instr_mem.f` and `decode_cluster.f`, deduped, plus the node. It carries one prim (`prim_ram_sdp`, the image) and **no common member at all**: `common/prio_lowest_oh` was trimmed from this list and from `synth_probe_frontend_cluster.f` when the encoder-based scan left the unit, and nothing in the front end instantiates it. At the default image the whole cluster is **7 M10K / 0 MLAB / 0 DSP, FIT-CONFIRMED (P46, closed at round 6)**, every block of it the image |
 | `sm_outer_cluster.f` | `sm_outer_cluster` | the union of `frontend_cluster.f`, `issue_cluster.f`, `reconv_stack.f`, `multiply_unit.f` and `sfu_unit.f`, deduped, plus the node. Carries both issue-side packages, four prims (`prim_ram_sdp` for the GPRF replicas / the image / the SFU table, `prim_ram_mlab` for the eight stacks, `prim_mult33_s_p3` and `prim_mult18x2_s_p2` for the two DSP paths) and two commons (`prio_lowest_oh`, `pipe_delay`) |
-| `sm_top.f` | `sm_top` | the union of `sm_outer_cluster.f`, the four shim lists, `copy_mem_smem_cluster.f` and `tensor_core_cluster.f`, deduped, in dependency order -- **the whole synthesizable tree that exists today**: all five packages, six of the seven prim wrappers (every one but `prim_mult8_s`, superseded by its `_p2` form), all six commons, then 53 `rtl/core/` modules. **70 files** |
+| `sm_top.f` | `sm_top` | the union of `sm_outer_cluster.f`, the four shim lists, `copy_mem_smem_cluster.f` and `tensor_core_cluster.f`, deduped, in dependency order -- **the whole synthesizable single-SM tree**: all five packages, six of the seven prim wrappers (every one but `prim_mult8_s`, superseded by its `_p2` form), all six commons, then 53 `rtl/core/` modules. **70 files** |
+| `soc_top.f` | `soc_top` | `sm_top.f` verbatim plus `core/soc_top.sv` -- the multi-SM machine (spec §6.8) |
 | `synth_probe_*.f` (40) | the probe tops | the design's list verbatim plus the probe top appended. `synth_probe_gprf_opcol.f` is the one that merges two designs' lists by WIRING (the P24-style pair: `opcol` drives `gprf_file`'s read ports inside the probe top); `synth_probe_l1_mshr.f` merges two lists that share no wire (`l1_mshr` and `l1_pin_file` -- see its probe row); `synth_probe_mul_dsp_pressure.f` likewise merges `tensor_array.f` and `multiply_unit.f` with no wire between the two DUTs (the packing-pressure pair), and `synth_probe_dsp_pressure3.f` merges THREE -- `tensor_array.f` + `multiply_unit.f` + `sfu_unit.f`, deduping the shared `core/dispatch_pkg.sv` and `common/pipe_delay.sv` -- again with no wire between the DUTs |
 
 ### CMake integration
@@ -4943,6 +4944,22 @@ unchanged when that lands.
 
 ---
 
+### `core/soc_top.sv`
+
+**The multi-SM machine as one hierarchy node** (spec §6.8): `NUM_SMS` complete `sm_top`
+instances in a generate loop and NOTHING else — wires only, no memory interconnect. Each SM's
+§5.6.1 Avalon master leaves the node as its own per-SM port plane (the static per-channel-group
+topology; the seam the committed per-SM port-widening splitter drops into —
+`resources/aws_f2_target.md`), each instance's §6.4 `sm_id` strap is its generate index, the
+§6.2 load faces (`im_*`/`tl_*`/`pl_*`/`zero_start`) broadcast to every SM, `lch_valid` is
+per-SM with a shared PC/mask, and the status/panic/quiet-window faces re-export per-SM planes of
+exactly the harness-consumed subset (`sm_top_synth`'s lint-off drop covers the rest). One
+elaboration guard (`NUM_SMS` in [1, 255], the strap width). No sim mirror: the functional
+golden for a multi-SM run is the perf_sim backend's sequential per-SM slices, and cross-SM
+timing has no timing-model counterpart (deliberate — the multi-SM timing sim is out of scope).
+Fit status: Vivado xcku5p only (the multi-SM tree's declared physical home; Quartus/A6 authority
+does not extend here).
+
 ## `rtl/tb/` -- testbenches and harness libraries
 
 Never synthesized. Three layers: per-unit directed suites (L1), the workload trace replay library
@@ -5211,6 +5228,19 @@ counts are context, not a contract.
 
 **Throughput: ~95 K simulated cycles/s** (8 warps in a tight ALU loop, 500 K cycles, Release build),
 ~112 K on the shorter store-stride arm. The figure sizes the compliance-suite plan.
+
+### `harness/soc_top/`
+
+| File | Purpose |
+|------|---------|
+| `CMakeLists.txt` | Builds `soc_top_harness` / `soc_top_harness_xunique` — the `harness/sm_top/` pattern verbatim over `rtl/soc_top.f` at `PREFIX Vsoc_top` (distinct prefixes are what let one runner link both Verilated models). Registers the soc smoke suite (`rtl_soc_harness_smoke_x0` / `_xunique`) |
+| `soc_top_harness.h` / `.cpp` | `SocTopHarness`, the multi-SM peer of `SmTopHarness` (spec §6.8): broadcast load faces driven once, one launch pulse starting ALL SMs, completion at the all-SMs-DONE join (every SM's drain terms AND every port quiet, one shared settle window), first-panic-on-any-SM latched with its SM index, per-SM Avalon traffic censuses, and the standing composition invariants checked per SM per cycle. **N slave models, ONE store**: each per-SM port plane gets its own `avalon_slave.h` model (FIXED or DRAMSim3 — in DRAM mode that is one independent channel per SM, the static-partition topology at its smallest), all serving the one shared `BackingStore` (`harness/common/`). The BFM binds scalar `avl_*` names, so each model speaks to an `AvlPortView` — a plain struct with those names — and `step()` copies plane slices → views before the models observe and views → planes before the DUT evaluates. No GPR/fetch-PC probe (diagnostic-only in the single-SM harness; the multi-SM gates are memory compares). One launch per instance, as for `SmTopHarness` and for the same block-RAM reason |
+
+### `tb/soc_top_harness/`
+
+| File | Purpose |
+|------|---------|
+| `tb_soc_top_harness.cpp` | The multi-SM harness smoke (SMOKE tier — `soc_top` opens its own exploration window): the identity-witness kernel (every lane of every warp of every SM stores `(num_sms<<24)\|(sm_id<<16)\|(warp<<8)\|lane` at its SM-global thread slot — one broadcast image, the straps the only differentiator; both ports' write censuses and all 128 words checked), an ECALL-only kernel reaching the join with both buses silent, and EBREAK panicking the launch with the SM named. Every expectation hand-derived from §2.1/§6.3/§6.4/§6.5; both X modes |
 
 ---
 

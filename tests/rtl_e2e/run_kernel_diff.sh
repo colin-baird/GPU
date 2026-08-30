@@ -119,6 +119,7 @@ run_entry() {
     local -n _datas="$7"
     local lookup="$8"
     local -n _dumps="$9"
+    local sms="${10}"
 
     total=$((total + 1))
 
@@ -144,6 +145,10 @@ run_entry() {
     # between the two invocations is --backend and the dump destinations.
     local -a common=("$elf" "--num-warps=$(to_decimal "$warps")"
                      "--max-cycles=$(to_decimal "$max_cycles")")
+    # Multi-SM entries only: both backends take the same --num-sms, so the
+    # perf_sim side runs its sequential per-SM slices against the rtl_soc
+    # side's concurrent machine.
+    [[ -z "$sms" ]] || common+=("--num-sms=$(to_decimal "$sms")")
     local i=0
     local a
     for a in ${_args[@]+"${_args[@]}"}; do
@@ -248,7 +253,7 @@ while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
     line="${raw_line%%#*}"
     [[ -n "${line//[[:space:]]/}" ]] || continue
 
-    name=""; elf=""; warps=""; lookup=""; max_cycles="200000"; allow_zero="0"
+    name=""; elf=""; warps=""; lookup=""; max_cycles="200000"; allow_zero="0"; sms=""
     declare -a args=() datas=() dumps=()
 
     for field in $line; do
@@ -264,6 +269,7 @@ while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
             max_cycles) max_cycles="$value" ;;
             dump)       dumps+=("$value") ;;
             allow_zero) allow_zero="$value" ;;
+            sms)        sms="$value" ;;
             *) echo "Error: unknown manifest key '${key}' in: ${raw_line}" >&2; exit 2 ;;
         esac
     done
@@ -283,7 +289,7 @@ while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
     fi
 
     selected "$name" || continue
-    run_entry "$name" "$elf" "$warps" "$max_cycles" "$allow_zero" args datas "$lookup" dumps
+    run_entry "$name" "$elf" "$warps" "$max_cycles" "$allow_zero" args datas "$lookup" dumps "$sms"
 done < "$manifest"
 
 echo "SUMMARY total=${total} passed=${passed} failed=${failed}"

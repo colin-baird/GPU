@@ -1,0 +1,117 @@
+# AWS F2 Target — the VU47P, its HBM fabric, and the committed multi-SM mapping
+
+The eventual deployment target for the multi-SM machine is an AWS EC2 F2
+instance. This doc records what that silicon is, how its HBM reaches fabric
+logic, the multi-SM topology committed against it, and what porting work it
+implies — so the design decisions taken in the RTL tree (one external memory
+port per SM, static channel assignment, no interconnect) can be read against
+the platform that motivated them. Nothing here is a gate: the local fit
+target for the multi-SM tree is the Vivado worker's xcku5p (see
+`rtl/synth/vivado/README.md`), and Quartus on the Cyclone V A6 remains the
+project's physical authority for the single-SM tree (`rtl/CLAUDE.md` rule 7).
+
+## The silicon
+
+- Every F2 size carries the **AMD Virtex UltraScale+ HBM VU47P**; instance
+  sizes (f2.6xlarge / f2.12xlarge / f2.48xlarge) differ only in how many
+  FPGAs you get (1 / 2 / 8). There is no monolithic-die option: the VU47P is
+  an SSI package — **3 fabric SLRs** (~435K LUTs, ~672 BRAM36, ~3,008 DSPs
+  each; 1,303,680 LUT / 2,016 BRAM36 / 960 URAM / 9,024 DSP total) plus
+  **2× 8 GB HBM2e stacks** on the interposer.
+- The parts AWS ships are **-2 speed grade** (F1/VU9P precedent; unconfirmed
+  -3 stock exists). Our xcku5p-2 is the same 16 nm UltraScale+ fabric at the
+  same grade, so the closed ~3.25 ns worst path (~308 MHz) is a statement
+  about the fabric generation: expect **~275–295 MHz** after the shell's
+  floorplan slice and SSI clocking cost, i.e. the shell's 250 MHz clock
+  recipe closes with margin and a ~300 MHz recipe is seed-dependent.
+- The single SM (~85K LUTs) is ~20% of one SLR — it never crosses an SLR. A
+  multi-SM build is SLR-aware whether we like it or not: **~4 SMs per SLR**
+  with a pblock apiece and pipelined AXI register slices on the memory paths
+  down to SLR0 (latency the warp-switching SM hides architecturally).
+
+## The HBM fabric interface
+
+There is no soft memory controller: the HBM controllers and PHY are hardened
+at the bottom edge of SLR0. Fabric logic sees:
+
+- **32 pseudo-channels (PCs)**: each stack has 8 × 128-bit channels, each
+  split into two independent 64-bit PCs. Each PC owns a contiguous **512 MB**
+  slice of the 16 GB space and is worth **~14.4 GB/s** → **~460 GB/s**
+  aggregate.
+- **One AXI3 slave port per PC** into the fabric: 256-bit data, up to
+  450 MHz, 16-beat max bursts, limited ID reordering. AXI4 masters need a
+  protocol conversion (the HDK's `cl_hbm_axi4.sv` example: AXI4→AXI3 plus
+  the CDC from the shell's 250 MHz `clk_main_a0` into the 450 MHz
+  `axi_clk`).
+- **A hardened segmented crossbar** between the 32 ports and the 32 PCs:
+  eight 4×4 switch blocks joined by lateral links. Any port can address all
+  16 GB (global addressing), but full bandwidth is only reachable when each
+  port stays (mostly) within its own segment's PCs — cross-segment traffic
+  contends for the lateral links.
+- **On F2 the HBM IP lives in the custom-logic partition, not the shell**:
+  the CL instantiates the HBM IP and the 450 MHz MMCM (the
+  `cl_dram_hbm_dma` example is the canonical wiring), must connect the
+  shell's HBM monitor interfaces through, and routes the shell's `dma_pcis`
+  AXI into an HBM port itself for host access.
+
+## The committed multi-SM mapping
+
+The RTL tree's multi-SM topology (spec § Multi-SM; `rtl/core/soc_top.sv`) is
+shaped by this fabric:
+
+- **8 SMs, one switch segment each**: SM *s* is statically assigned PCs
+  4s..4s+3 — a contiguous 2 GB, ~57.5 GB/s channel group — and its §5.6.1
+  Avalon-MM master reaches only that group. **No memory interconnect
+  exists**; arbitration between SMs never happens, and every per-SM ordering
+  property §5.6.1 states carries over unchanged.
+- **One shared global address space** with owned-write regions by convention
+  (spec §5.4): reads are legal anywhere; bandwidth locality is achieved by
+  host **data placement** — read-shared data (weights) replicated per PC
+  group, per-launch argument pointers selecting the local copy (GPT-2 124M
+  ×8 ≈ 1 GB of the 16 GB). Cross-SM synchronization is the launch boundary
+  only (§6.5 all-SMs-DONE join).
+- **Port widening is a committed later step, not built**: today each SM
+  drives ONE port (~14.4 GB/s ceiling — well above the DDR3-modeled demand
+  the SM is tuned against). When bandwidth demands the full 4-PC slice, the
+  chosen mechanism is an **external per-SM 1:C splitter** at `soc_top`'s
+  per-SM port seam: routes whole bursts by address, restores per-SM issue
+  order with a ~12-line reorder buffer — chosen over reworking
+  `lsu_mem_if`'s issue-order-dependent response-address recovery
+  (`u_rd_issued`) inside a settled unit.
+- **F2-era work, out of scope for the local tree**: the Avalon→AXI3 adapter
+  and 250↔450 MHz CDC per port, shell integration (HBM IP instantiation,
+  monitor pass-through, `dma_pcis` host path), SLR pblocking, and the HDK's
+  pinned Vivado version.
+
+## Roofline (why 8 SMs, and what memory bandwidth buys)
+
+From the harvested per-SM numbers (84,827 LUT / 131 BRAM / 282 DSP; 256 INT8
+MACs/cycle) at 250/300 MHz:
+
+| SMs | VU47P LUT % | Peak INT8 GOPS @300 | Batch-1 decode @300 |
+|---|---|---|---|
+| 6 | 39 | 922 | **~920 (the HBM knee)** |
+| 8 | 52 | 1,229 | 920 |
+| 10 | 65 | 1,536 | 920 |
+| 12 | 78 | 1,843 | 920 |
+
+- LUTs and BRAM co-bind at ~15.4× raw; after a shell allowance and a ~75%
+  routable ceiling the minimum-effort answer is **8–10 SMs** (12 with
+  floorplanning; the 960 unused URAMs — moving L1/TMEM storage onto URAM —
+  are the cheapest relief on the BRAM axis).
+- **Batch-1 decode (GEMV, ~2 ops/byte)** hits the 460 GB/s roof at ~6 SMs;
+  beyond that, single-stream decode gains nothing (absolute ceiling: GPT-2
+  124M streams ~124 MB/token → ~3,700 tok/s aggregate at peak HBM).
+- **Batched ×16 decode (~32 ops/byte) and prefill are compute-bound at every
+  fittable count** — batching remains the whole decode-throughput game, as
+  the block-diagonal attention work established on the sim.
+- These are peak ceilings; the machine measures issue-bound at 0.66 IPC on
+  prefill, so achieved numbers sit a utilization factor below them, and a
+  simple single-port-per-SM design sustains a fraction of a PC group's
+  bandwidth (the ~0.55× no-CDC derate is what the port-widening step and the
+  450 MHz CDC exist to recover).
+
+Sources: AWS EC2 F2 instance page; AWS Shell Interface Specification (F2)
+and the F2 HDK (`cl_dram_hbm_dma` example) on github.com/aws/aws-fpga;
+AMD VU47P data sheet. Per-SM numbers: `resources/project_status.md` (Vivado
+whole-SM fit + Fmax campaign).

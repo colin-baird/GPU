@@ -37,6 +37,11 @@ add_subdirectory(sim)
 # Verilator is absent.
 add_subdirectory(rtl/harness/sm_top)
 
+# The Verilated multi-SM harness library (rtl/harness/soc_top/): the same
+# stand-in around rtl/core/soc_top.sv, for the runner rtl_soc backend and the
+# soc smoke suite. Same placement rationale as the single-SM harness.
+add_subdirectory(rtl/harness/soc_top)
+
 add_subdirectory(runner)
 add_subdirectory(rtl)
 

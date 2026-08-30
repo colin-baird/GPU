@@ -1,0 +1,222 @@
+#include "runner/backends/rtl_soc_backend.h"
+
+#include "runner/exit_codes.h"
+#include "runner/memory_dump.h"
+#include "soc_top_harness.h"
+
+#include <array>
+#include <cstdint>
+#include <exception>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace gpu_sim {
+
+namespace {
+
+using rtl_harness::SocRunStatus;
+using rtl_harness::SocTopHarness;
+
+// A hard default cycle budget, as the single-SM RTL backend keeps one: a
+// Verilated machine that wedges has no state that would end an unbounded run.
+constexpr uint64_t kDefaultMaxCycles = 5000000;
+
+// The multi-SM panic line: the single-SM `PANIC:` diagnostic with the SM
+// index in front. The soc harness carries no fetch-PC probe, so an issue-side
+// fault (whose face publishes no PC) reports no address at all.
+void print_panic_diagnostic(const SocTopHarness& machine) {
+    const rtl_harness::SocPanicRecord& record = machine.panic();
+    std::cerr << "PANIC: sm=" << record.sm << " warp=" << record.warp;
+    if (record.has_pc) {
+        std::cerr << " pc=0x" << std::hex << record.pc << std::dec;
+    }
+    std::cerr << " cause=0x" << std::hex << record.cause << std::dec;
+    if (!record.has_pc) {
+        std::cerr << " (issue-side fault face publishes no PC)";
+    }
+    std::cerr << "\n";
+}
+
+// A `--data=<file>@<addr>` host preload, as the single-SM backend parses it.
+bool apply_data_preload(SocTopHarness& machine, const std::string& spec) {
+    const auto at_pos = spec.find('@');
+    if (at_pos == std::string::npos) {
+        std::cerr << "Error: --data requires format <file>@<addr>\n";
+        return false;
+    }
+    const std::string data_path = spec.substr(0, at_pos);
+    uint32_t addr = 0;
+    try {
+        addr = static_cast<uint32_t>(
+            std::stoul(spec.substr(at_pos + 1), nullptr, 0));
+    } catch (const std::exception&) {
+        std::cerr << "Error: invalid address in --data: "
+                  << spec.substr(at_pos + 1) << "\n";
+        return false;
+    }
+    try {
+        machine.load_data(data_path, addr);
+    } catch (const std::exception& e) {
+        std::cerr << "Error loading data: " << e.what() << "\n";
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+int RtlSocBackend::run(const ProgramImage& image, SimConfig& config,
+                       int argc, char* argv[]) {
+    std::string lookup_table_path;
+    uint64_t max_cycles = 0;
+    std::vector<MemoryDumpSpec> memory_dumps;
+
+    // --functional-only is accepted and ignored, as on the single-SM RTL
+    // backend: one machine, no functional-only mode.
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg.substr(0, 11) == "--dump-mem=") {
+            MemoryDumpSpec spec;
+            if (!parse_memory_dump_spec(arg.substr(11),
+                                        config.external_memory_size_bytes,
+                                        spec)) {
+                return runner_exit::LOAD_CONFIG;
+            }
+            memory_dumps.push_back(spec);
+        } else if (arg.substr(0, 15) == "--lookup-table=") {
+            lookup_table_path = arg.substr(15);
+        } else if (arg.substr(0, 13) == "--max-cycles=") {
+            try {
+                max_cycles = std::stoull(arg.substr(13));
+            } catch (const std::exception&) {
+                std::cerr << "Error: invalid --max-cycles value: "
+                          << arg.substr(13) << "\n";
+                return runner_exit::LOAD_CONFIG;
+            }
+        }
+    }
+    if (max_cycles == 0) max_cycles = kDefaultMaxCycles;
+
+    // The Verilated NUM_SMS is elaborated, not configured; a config naming
+    // another count describes a machine this build does not hold.
+    if (config.num_sms != SocTopHarness::kNumSms) {
+        std::cerr << "Error: --num-sms=" << config.num_sms
+                  << " differs from the elaborated SM count ("
+                  << SocTopHarness::kNumSms << ")\n";
+        return runner_exit::LOAD_CONFIG;
+    }
+    if (config.num_warps == 0 || config.num_warps > SocTopHarness::kNumWarps) {
+        std::cerr << "Error: --num-warps=" << config.num_warps
+                  << " exceeds the elaborated warp count ("
+                  << SocTopHarness::kNumWarps << ")\n";
+        return runner_exit::LOAD_CONFIG;
+    }
+    // The scratchpad geometry refusal, as on the single-SM backend.
+    if (config.shared_mem_size_words != SocTopHarness::kSmemWords ||
+        config.shared_mem_banks != SocTopHarness::kSmemBanks) {
+        std::cerr << "Error: shared_mem_size_words=" << config.shared_mem_size_words
+                  << " x shared_mem_banks=" << config.shared_mem_banks
+                  << " differs from the elaborated scratchpad ("
+                  << SocTopHarness::kSmemWords << " words x "
+                  << SocTopHarness::kSmemBanks << " banks)\n";
+        return runner_exit::LOAD_CONFIG;
+    }
+    const uint32_t warp_mask = (config.num_warps >= 32)
+                                   ? 0xFFFFFFFFu
+                                   : ((1u << config.num_warps) - 1u);
+
+#if defined(GPU_SIM_USE_DRAMSIM3)
+    rtl_tb::RuntimeMode memory_model;
+    memory_model.fixed.delay =
+        static_cast<int>(config.external_memory_latency_cycles);
+    if (config.memory_backend == "dramsim3") {
+        if (config.dramsim3_config_path.empty()) {
+            std::cerr << "--memory-backend=dramsim3 requires a non-empty "
+                         "dramsim3_config_path\n";
+            return runner_exit::LOAD_CONFIG;
+        }
+        memory_model.dram.config_path = config.dramsim3_config_path;
+        memory_model.dram.output_dir = config.dramsim3_output_dir;
+        memory_model.dram.dram_clock_mhz = config.dram_clock_mhz;
+        memory_model.dram.fabric_clock_mhz = config.fpga_clock_mhz;
+    }
+    SocTopHarness machine(memory_model);
+#else
+    if (config.memory_backend == "dramsim3") {
+        std::cerr << "--memory-backend=dramsim3 with the rtl_soc backend: built "
+                     "without DRAMSim3\n";
+        return runner_exit::LOAD_CONFIG;
+    }
+    SocTopHarness machine(static_cast<int>(config.external_memory_latency_cycles));
+#endif
+
+    // §6.2 steps 1-3, broadcast: image, SFU image, host data, arguments.
+    try {
+        machine.load_program(image);
+    } catch (const std::exception& e) {
+        std::cerr << "Error loading program image: " << e.what() << "\n";
+        return runner_exit::LOAD_CONFIG;
+    }
+
+    if (config.start_pc == 0 && image.entry_pc != 0) {
+        config.start_pc = image.entry_pc;
+    }
+
+    if (!lookup_table_path.empty()) {
+        try {
+            machine.load_lookup_table(lookup_table_path);
+        } catch (const std::exception& e) {
+            std::cerr << "Error loading lookup table: " << e.what() << "\n";
+            return runner_exit::LOAD_CONFIG;
+        }
+    }
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg.substr(0, 7) == "--data=") {
+            if (!apply_data_preload(machine, arg.substr(7))) {
+                return runner_exit::LOAD_CONFIG;
+            }
+        }
+    }
+
+    std::array<uint32_t, SocTopHarness::kNumArgs> args{};
+    for (uint32_t a = 0; a < SocTopHarness::kNumArgs; ++a) {
+        args[a] = config.kernel_args[a];
+    }
+    machine.preload_args(warp_mask, args);
+
+    // §6.2 step 4 on every SM at once; the count reported is from the pulse.
+    const uint64_t launch_cycle = machine.cycles();
+    machine.launch(config.start_pc, warp_mask);
+    const SocRunStatus status = machine.run(max_cycles);
+
+    std::cout << "Total cycles:              "
+              << (machine.cycles() - launch_cycle) << "\n";
+
+    if (!machine.invariant_error().empty()) {
+        std::cerr << "RTL_INVARIANT: " << machine.invariant_error() << "\n";
+        return runner_exit::PANIC;
+    }
+
+    if (status == SocRunStatus::Panicked) {
+        print_panic_diagnostic(machine);
+        return runner_exit::PANIC;
+    }
+    if (status == SocRunStatus::Timeout) {
+        std::cerr << "Error: simulation did not complete (timeout or hang)\n";
+        return runner_exit::TIMEOUT;
+    }
+
+    const MemoryByteReader byte_reader = [&machine](uint32_t addr) {
+        return machine.read_mem(addr, 1)[0];
+    };
+    if (!write_memory_dumps(memory_dumps, byte_reader)) {
+        return runner_exit::LOAD_CONFIG;
+    }
+
+    return runner_exit::CLEAN;
+}
+
+} // namespace gpu_sim
