@@ -1061,7 +1061,7 @@ module copy_engine #(
     //   incremented is zero next cycle exactly when it is at the decrement's
     //   threshold: 1 if a response is landing, 0 if not.
     //
-    // THAT FACTORS `sel_inc` AND `sel_dec` OUT OF THE MUX ENTIRELY. Both are an
+    // THAT FACTORS THE INCREMENT AND DECREMENT SELECTS OUT OF THE MUX. Both are an
     // index equality against the entry number, so at the head they are a direct
     // compare against `rw_head_d` rather than a select over RWIN of them -- and
     // the increment term, the only one carrying `line_issue`, lands as a single
@@ -1587,9 +1587,11 @@ module copy_engine #(
             if (line_issue) begin
                 slot_alloc_q <= slot_alloc_q + {{(SLOT_W-1){1'b0}}, 1'b1};
             end
-            slot_cnt_q <= slot_cnt_q
-                        + (line_issue ? {{(SLOT_CNT_W-1){1'b0}}, 1'b1} : '0)
-                        - (row_pop    ? front_nlines : '0);
+            // Both arms off committed state; the late issue verdict selects.
+            slot_cnt_q <= line_issue
+                ? (slot_cnt_q + {{(SLOT_CNT_W-1){1'b0}}, 1'b1}
+                              - (row_pop ? front_nlines : '0))
+                : (slot_cnt_q - (row_pop ? front_nlines : '0));
         end
     end
 
@@ -1613,19 +1615,38 @@ module copy_engine #(
     for (gi = 0; gi < RWIN; gi++) begin : g_rwin
         localparam int unsigned IDX = gi;
         logic sel_push;
-        logic sel_inc;
         logic sel_dec;
 
         assign sel_push = rw_push    && (rw_tail_q     == IDX[RW_PTR_W-1:0]);
-        assign sel_inc  = line_issue && (issue_row_idx == IDX[RW_PTR_W-1:0]);
         assign sel_dec  = resp_fire  && (resp_row_idx  == IDX[RW_PTR_W-1:0]);
 
         // The entry's NEXT outstanding count, as a wire: the register below
         // assigns it, and the look-ahead readiness predicate reads it.
-        assign rw_out_d[gi*LN_W +: LN_W] =
-              (sel_push ? {LN_W{1'b0}} : rw_out_q[gi*LN_W +: LN_W])
-            + (sel_inc  ? {{(LN_W-1){1'b0}}, 1'b1} : {LN_W{1'b0}})
-            - (sel_dec  ? {{(LN_W-1){1'b0}}, 1'b1} : {LN_W{1'b0}});
+        //
+        // COMPUTED BOTH WAYS, WITH `line_issue` THE LAST SELECT. The issue
+        // verdict is the latest-arriving input this unit reads — it carries
+        // the cache's same-cycle claim on the read-request slot (the yield
+        // wire) through the MSHR's comparator bank — so it must not be an
+        // adder input with the zero/one compares behind it. The two arms
+        // below are functions of committed state and the response alone:
+        // `d_issue` is the count if this cycle's line issues (a push clears
+        // it, an increment names it, a decrement retires one), `d_hold` the
+        // count if it does not (the decrement alone). The wire, the register
+        // and both threshold flags select between them at the end; the
+        // increment select (`line_issue && issue_row_idx == IDX`) is folded
+        // into that final select rather than decoded on its own.
+        logic [LN_W-1:0] d_issue;
+        logic [LN_W-1:0] d_hold;
+        logic            push_if_issue;
+        logic            inc_if_issue;
+        assign push_if_issue = row_start && (rw_tail_q == IDX[RW_PTR_W-1:0]);
+        assign inc_if_issue  = (issue_row_idx == IDX[RW_PTR_W-1:0]);
+        assign d_issue = (push_if_issue ? {LN_W{1'b0}} : rw_out_q[gi*LN_W +: LN_W])
+                       + (inc_if_issue ? {{(LN_W-1){1'b0}}, 1'b1} : {LN_W{1'b0}})
+                       - (sel_dec      ? {{(LN_W-1){1'b0}}, 1'b1} : {LN_W{1'b0}});
+        assign d_hold  = rw_out_q[gi*LN_W +: LN_W]
+                       - (sel_dec      ? {{(LN_W-1){1'b0}}, 1'b1} : {LN_W{1'b0}});
+        assign rw_out_d[gi*LN_W +: LN_W] = line_issue ? d_issue : d_hold;
 
         always_ff @(posedge clk) begin
             if (!rst_n) begin
@@ -1634,9 +1655,10 @@ module copy_engine #(
                 rw_z1_q[gi]               <= 1'b0;
             end else if (!stall) begin
                 rw_out_q[gi*LN_W +: LN_W] <= rw_out_d[gi*LN_W +: LN_W];
-                rw_z0_q[gi] <= (rw_out_d[gi*LN_W +: LN_W] == '0);
-                rw_z1_q[gi] <= (rw_out_d[gi*LN_W +: LN_W]
-                                == {{(LN_W-1){1'b0}}, 1'b1});
+                rw_z0_q[gi] <= line_issue ? (d_issue == '0) : (d_hold == '0);
+                rw_z1_q[gi] <= line_issue
+                    ? (d_issue == {{(LN_W-1){1'b0}}, 1'b1})
+                    : (d_hold  == {{(LN_W-1){1'b0}}, 1'b1});
             end
         end
 
