@@ -345,6 +345,8 @@ module synth_probe_issue_cluster (
         .fl_flush                  (flush_q),
         .lch_valid                 (lch_v_q),
         .lch_warps                 (ctrl_r_q[F_LCHW +: NW]),
+        .sm_id                     (8'd0),
+        .num_sms                   (8'd1),
         .pl_we                     (plw_v_q),
         .pl_warp                   (ctrl_r_q[F_PLW +: WARP_W]),
         .pl_reg                    (ctrl_r_q[F_PLR +: DEST_W]),

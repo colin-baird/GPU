@@ -178,6 +178,11 @@ module synth_probe_alu_unit (
         .jn_drain_n    (jn_n_r_q),
         .tmrow_dp_q    (tmrow_r_q),
         .nwarps_q      (nwarps_r_q),
+        // Strap constants in deployment (soc_top tie-offs), so the probe
+        // ties them too — the fitter folding the two CSR mux arms IS the
+        // deployed shape.
+        .sm_id         (8'd0),
+        .num_sms       (8'd1),
         .tm_req        (tm_req),
         .tm_req_row    (tm_req_row),
         .tm_row        (data_r_q[D_TM +: OPERAND_W]),

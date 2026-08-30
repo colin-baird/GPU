@@ -1638,10 +1638,10 @@ TEST_CASE("decode: the SYSTEM and CSR legality rules", "[decode]") {
                       i_type(0xC01u, rs1, 2, 5, kOpcSystem));
     }
 
-    // The identity set is exactly 0xC00-0xC02; every other address is illegal,
+    // The identity set is exactly 0xC00-0xC04; every other address is illegal,
     // including the immediate neighbours on both sides.
     for (uint32_t addr = 0; addr < 0x1000u; addr++) {
-        const bool legal = (addr >= 0xC00u) && (addr <= 0xC02u);
+        const bool legal = (addr >= 0xC00u) && (addr <= 0xC04u);
         const uint32_t instr = i_type(addr, 0, 2, 5, kOpcSystem);
         const Entry e = decode_one(m, instr);
         INFO("CSR address 0x" << std::hex << addr);

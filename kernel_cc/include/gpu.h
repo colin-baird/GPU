@@ -160,13 +160,16 @@ extern "C" {
 #define GPU_CAT(a, b)  GPU_CAT2(a, b)
 
 /* ---------------------------------------------------------------------------
- * SIMT identity — read-only CSRs (0xC00 warp_id, 0xC01 lane_id, 0xC02 num_warps).
+ * SIMT identity — read-only CSRs (0xC00 warp_id, 0xC01 lane_id, 0xC02
+ * num_warps, 0xC03 sm_id, 0xC04 num_sms).
  * Non-volatile: the values are invariant for the kernel's lifetime, so the
  * compiler may hoist/CSE the reads (matches the hand-written "read once at top").
  * ------------------------------------------------------------------------- */
 GPU_INLINE uint32_t gpu_lane_id(void)   { uint32_t v; __asm__("csrr %0, 0xC01" : "=r"(v)); return v; }
 GPU_INLINE uint32_t gpu_warp_id(void)   { uint32_t v; __asm__("csrr %0, 0xC00" : "=r"(v)); return v; }
 GPU_INLINE uint32_t gpu_num_warps(void) { uint32_t v; __asm__("csrr %0, 0xC02" : "=r"(v)); return v; }
+GPU_INLINE uint32_t gpu_sm_id(void)     { uint32_t v; __asm__("csrr %0, 0xC03" : "=r"(v)); return v; }
+GPU_INLINE uint32_t gpu_num_sms(void)   { uint32_t v; __asm__("csrr %0, 0xC04" : "=r"(v)); return v; }
 
 /* Global thread id within the SM = warp_id * 32 + lane_id. */
 GPU_INLINE uint32_t gpu_global_thread_id(void) { return (gpu_warp_id() << 5) | gpu_lane_id(); }

@@ -93,6 +93,13 @@ struct SimConfig {
     // Warp configuration
     uint32_t num_warps = 4;
 
+    // §6.4 SM identity (multi-SM): this run's sm_id strap and the SM count.
+    // The single-SM timing model executes one SM; a multi-SM workload runs
+    // as num_sms sequential slices, one per sm_id, over one persistent
+    // memory image (the launch-boundary memory model).
+    uint32_t sm_id = 0;
+    uint32_t num_sms = 1;
+
     // Instruction memory (default 8 KB = 2048 instructions; -DGPU_INSTR_MEM_BYTES overrides)
     uint32_t instruction_mem_size_bytes = GPU_INSTR_MEM_BYTES;
 

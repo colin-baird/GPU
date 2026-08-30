@@ -146,6 +146,12 @@ void SimConfig::validate() const {
         throw std::invalid_argument("num_warps must be in [1, " +
                                     std::to_string(MAX_WARPS) + "]");
     }
+    if (num_sms < 1 || num_sms > 255) {
+        throw std::invalid_argument("num_sms must be in [1, 255]");
+    }
+    if (sm_id >= num_sms) {
+        throw std::invalid_argument("sm_id must be < num_sms");
+    }
     if (instruction_mem_size_bytes == 0 || instruction_mem_size_bytes % 4 != 0) {
         throw std::invalid_argument("instruction_mem_size_bytes must be a positive multiple of 4");
     }
@@ -449,6 +455,8 @@ SimConfig SimConfig::from_json(const std::string& path) {
         }
 
         if (key == "num_warps") config.num_warps = num;
+        else if (key == "sm_id") config.sm_id = num;
+        else if (key == "num_sms") config.num_sms = num;
         else if (key == "instruction_mem_size_bytes") config.instruction_mem_size_bytes = num;
         else if (key == "instruction_buffer_depth") config.instruction_buffer_depth = num;
         else if (key == "divergence_stack_depth") config.divergence_stack_depth = num;
@@ -554,6 +562,8 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
         // those flags carry.
         const std::pair<const char*, uint32_t*> numeric_fields[] = {
             {"num_warps", &num_warps},
+            {"sm_id", &sm_id},
+            {"num_sms", &num_sms},
             {"instruction_mem_size_bytes", &instruction_mem_size_bytes},
             {"instruction_buffer_depth", &instruction_buffer_depth},
             {"multiply_pipeline_stages", &multiply_pipeline_stages},

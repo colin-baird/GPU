@@ -165,6 +165,8 @@ public:
         d.lch_valid = 0;
         d.lch_pc = 0;
         d.lch_warps = 0;
+        d.sm_id = 0;
+        d.num_sms = 1;
         d.im_we = 0;
         d.im_waddr = 0;
         d.im_wdata = 0;

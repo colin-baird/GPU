@@ -46,6 +46,7 @@ function(add_sm_top_harness_lib name xmode)
     add_library(${name} STATIC sm_top_harness.cpp)
     target_include_directories(${name} PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}
+        ${RTL_ROOT}/harness/common
         ${RTL_ROOT}/tb/mem_common)
     target_link_libraries(${name} PUBLIC gpu_sim_lib)
     verilate(${name}

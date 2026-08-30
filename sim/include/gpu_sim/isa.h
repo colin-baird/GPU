@@ -318,6 +318,8 @@ inline uint32_t copy_row_lines(uint32_t row_src, uint32_t row_bytes,
 static constexpr uint16_t CSR_WARP_ID   = 0xC00;
 static constexpr uint16_t CSR_LANE_ID   = 0xC01;
 static constexpr uint16_t CSR_NUM_WARPS = 0xC02;
+static constexpr uint16_t CSR_SM_ID     = 0xC03;
+static constexpr uint16_t CSR_NUM_SMS   = 0xC04;
 
 // Instruction field extraction helpers
 inline uint32_t opcode(uint32_t instr)  { return instr & 0x7F; }

@@ -116,7 +116,19 @@ resident-warp count.
 | `gpu_warp_id()` | `blockIdx.x` | warp index in SM |
 | `gpu_num_warps()` | `gridDim.x` | resident warp count — the count this **launch** made resident (spec §6.4), not the SM's elaborated maximum, so `--num-warps=2` reads 2 |
 | — | `blockDim.x` | 32 (constant) |
-| `gpu_global_thread_id()` | — | `warp_id*32 + lane_id` |
+| `gpu_global_thread_id()` | — | `warp_id*32 + lane_id` (SM-local) |
+| `gpu_sm_id()` | — | this SM's index in a multi-SM configuration; 0 on a single SM (spec §6.4) |
+| `gpu_num_sms()` | — | the configuration's SM count; 1 on a single SM |
+
+Multi-SM kernels partition work with `gpu_sm_id()`/`gpu_num_sms()` exactly the
+way single-SM kernels partition with `warp_id`/`num_warps` — a strided loop or
+per-SM row-band ownership over the shared global address space. The runtime is
+already multi-SM safe: `crt0.S` keys the per-lane stack and the interleaved
+spill arena on the SM-global warp index `sm_id*num_warps + warp_id`, so no two
+SMs' stacks overlap. Within one launch, **writes must stay in the SM's own
+output regions** (cross-SM overlapping writes are undefined, spec §5.4) and
+writable globals (`.bss`/`.data` stores) are cross-SM shared state — don't use
+them; reads of host-staged data are legal from any SM.
 
 ### The residual uniformity contract
 

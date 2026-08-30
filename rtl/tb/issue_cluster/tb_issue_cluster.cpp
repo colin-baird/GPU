@@ -429,6 +429,8 @@ public:
         d.sfu_fx_dest = 0;
         d.sfu_fx_mask = 0;
         for (int i = 0; i < kLanes; i++) d.sfu_fx_data[i] = 0;
+        d.sm_id = 0;
+        d.num_sms = 1;
     }
 
     void reset() {

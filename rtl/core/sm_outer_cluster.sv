@@ -172,6 +172,10 @@ module sm_outer_cluster #(
     input  logic [31:0]                            lch_pc,
     input  logic [NUM_WARPS-1:0]                   lch_warps,
 
+    // ---- §6.4 SM identity straps in (constant per instance) ---------------
+    input  logic [7:0]                             sm_id,
+    input  logic [7:0]                             num_sms,
+
     // ---- program load in (REGISTERED forward, §4.1) -----------------------
     // `instr_mem`'s second port, "idle during execution" — the §6.7 DMA
     // engine's eventual face. Accepted unconditionally; no backpressure.
@@ -419,7 +423,13 @@ module sm_outer_cluster #(
 
     // Index selector: the absolute map above, or replica 0 when the bank has
     // collapsed to a single flop (header).
+    // The shared `stall_idx` spelling is deliberate across the cluster nodes
+    // (header: the map stays written the one way); the VARHIDDEN waiver
+    // covers the multi-SM elaboration, where this module-scope function
+    // nests under sm_top's identically named one.
+    /* verilator lint_off VARHIDDEN */
     function automatic int unsigned stall_idx(input int unsigned idx);
+    /* verilator lint_on VARHIDDEN */
         stall_idx = (STALL_REPL == 1) ? 0 : idx;
     endfunction
 
@@ -564,6 +574,8 @@ module sm_outer_cluster #(
         .fl_flush                  (fl_flush),
         .lch_valid                 (lch_valid),
         .lch_warps                 (lch_warps),
+        .sm_id                     (sm_id),
+        .num_sms                   (num_sms),
         .pl_we                     (pl_we),
         .pl_warp                   (pl_warp),
         .pl_reg                    (pl_reg),

@@ -38,37 +38,6 @@ std::vector<uint8_t> read_file(const std::string& path) {
 // ByteStore
 // ===========================================================================
 
-void ByteStore::write(uint32_t addr, const uint8_t* src, std::size_t len) {
-    for (std::size_t i = 0; i < len; i++) {
-        write_byte(addr + static_cast<uint32_t>(i), src[i]);
-    }
-}
-
-void ByteStore::read(uint32_t addr, uint8_t* dst, std::size_t len) const {
-    for (std::size_t i = 0; i < len; i++) {
-        dst[i] = read_byte(addr + static_cast<uint32_t>(i));
-    }
-}
-
-void ByteStore::write_byte(uint32_t addr, uint8_t value) {
-    std::vector<uint8_t>& page = pages_[addr >> kPageBits];
-    if (page.empty()) page.assign(kPageSize, 0);
-    page[addr & (kPageSize - 1)] = value;
-}
-
-uint8_t ByteStore::read_byte(uint32_t addr) const {
-    const auto it = pages_.find(addr >> kPageBits);
-    if (it == pages_.end()) return 0;
-    return it->second[addr & (kPageSize - 1)];
-}
-
-uint32_t ByteStore::read_word(uint32_t addr) const {
-    return static_cast<uint32_t>(read_byte(addr)) |
-           (static_cast<uint32_t>(read_byte(addr + 1)) << 8) |
-           (static_cast<uint32_t>(read_byte(addr + 2)) << 16) |
-           (static_cast<uint32_t>(read_byte(addr + 3)) << 24);
-}
-
 // ===========================================================================
 // Construction: reset, then §6.6's TMEM zero sweep
 // ===========================================================================
@@ -148,6 +117,8 @@ void SmTopHarness::idle_inputs() {
     dut_.lch_valid = 0;
     dut_.lch_pc = 0;
     dut_.lch_warps = 0;
+    dut_.sm_id = 0;
+    dut_.num_sms = 1;
     dut_.im_we = 0;
     dut_.im_waddr = 0;
     dut_.im_wdata = 0;

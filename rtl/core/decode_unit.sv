@@ -462,9 +462,9 @@ module decode_unit #(
     localparam logic [2:0] F3_PRIV  = 3'h0;   // ECALL / EBREAK
     localparam logic [2:0] F3_CSRRS = 3'h2;   // the one accepted CSR form
 
-    // The three §6.4 identity CSRs, 0xC00/0xC01/0xC02: the high ten address
-    // bits are common and the low two are the `ALU_CSR_*` id (§4.5).
-    localparam logic [9:0] CSR_ID_HI = 10'h300;
+    // The five §6.4 identity CSRs, 0xC00..0xC04: the high nine address
+    // bits are common and the low three are the `ALU_CSR_*` id (§4.5).
+    localparam logic [8:0] CSR_ID_HI = 9'h180;
 
     // ---- funct3, custom-0 (§2.2, §2.6) ------------------------------------
     localparam logic [2:0] F3_TMMA_LO = 3'h0;
@@ -556,8 +556,8 @@ module decode_unit #(
     assign sfu_rsv_lo  = ~|fd_instr_q[27:24];
     assign sys_imm_z   = (imm12 == 12'd0);
     assign sys_imm_one = (imm12 == 12'd1);
-    assign csr_hi_ok   = (imm12[11:2] == CSR_ID_HI);
-    assign csr_lo_ok   = (imm12[1:0] != 2'd3);
+    assign csr_hi_ok   = (imm12[11:3] == CSR_ID_HI);
+    assign csr_lo_ok   = (imm12[2:0] <= 3'd4);
     assign rs1_x0      = (fd_instr_q[19:15] == {DEST_W{1'b0}});
 
     // The legality-qualified form terms. One signal per decoded form, each
@@ -598,7 +598,7 @@ module decode_unit #(
     assign t_fence    = o_fence;
 
     // The accepted SYSTEM forms are ECALL, EBREAK, and CSRRS rd, csr, x0 on
-    // one of the three §6.4 identity registers (§4.8.3, §6.4).
+    // one of the five §6.4 identity registers (§4.8.3, §6.4).
     assign t_ecall    = o_system && (f3 == F3_PRIV) && sys_imm_z;
     assign t_ebreak   = o_system && (f3 == F3_PRIV) && sys_imm_one;
     assign t_csr      = o_system && (f3 == F3_CSRRS) && rs1_x0 &&
@@ -919,9 +919,9 @@ module decode_unit #(
     assign op_shldw_v  = {5'd0, 1'b1, 1'b0, q_f3};
     assign op_shst_v   = {5'd0, 1'b1, 1'b1, q_f3};
     // Every identity CSR reads a CONSTANT vector, so the op takes a writeback
-    // slot and no GPRF source; the id is the address's low two bits (§4.5).
-    assign op_csr_v    = {CLS_SPECIAL, 1'b0, dispatch_pkg::ALU_SP_CSR, 2'd0,
-                          dq_word_q[21:20]};
+    // slot and no GPRF source; the id is the address's low three bits (§4.5).
+    assign op_csr_v    = {CLS_SPECIAL, 1'b0, dispatch_pkg::ALU_SP_CSR, 1'b0,
+                          dq_word_q[22:20]};
     assign op_tmma_v   = {7'd0, (q_f3 == F3_TMMA_HI),
                           dispatch_pkg::TN_OP_TMMA};
     assign op_sfu_v    = {5'd0, dq_word_q[23:20], dispatch_pkg::SFU_V_SFU};

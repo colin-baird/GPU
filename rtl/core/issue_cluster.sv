@@ -161,6 +161,12 @@ module issue_cluster #(
     input  logic                                   lch_valid,
     input  logic [NUM_WARPS-1:0]                   lch_warps,
 
+    // ---- §6.4 SM identity straps in ---------------------------------------
+    // Constant per instance (soc_top ties sm_id to the instance index);
+    // passed through to `alu_unit`'s CSR constant mux.
+    input  logic [7:0]                             sm_id,
+    input  logic [7:0]                             num_sms,
+
     // ---- argument-preload face in (§6.3) ----------------------------------
     // The host control plane's pre-launch GPRF write: one whole-warp register
     // per pulse, the 32-bit value replicated to every lane (kernel arguments
@@ -403,7 +409,13 @@ module issue_cluster #(
 
     // Index selector: the absolute map above, or replica 0 when the bank has
     // collapsed to a single flop (header).
+    // The shared `stall_idx` spelling is deliberate across the cluster nodes
+    // (header: the map stays written the one way); the VARHIDDEN waiver
+    // covers the multi-SM elaboration, where this module-scope function
+    // nests under the outer clusters' identically named ones.
+    /* verilator lint_off VARHIDDEN */
     function automatic int unsigned stall_idx(input int unsigned idx);
+    /* verilator lint_on VARHIDDEN */
         stall_idx = (STALL_REPL == 1) ? 0 : idx;
     endfunction
 
@@ -744,6 +756,8 @@ module issue_cluster #(
         .jn_drain_n           (jn_drain_n),
         .tmrow_dp_q           (tmrow_dp_q),
         .nwarps_q             (nwarps_q),
+        .sm_id                (sm_id),
+        .num_sms              (num_sms),
         .tm_req               (tm_req),
         .tm_req_row           (tm_req_row),
         .tm_row               (tm_row),

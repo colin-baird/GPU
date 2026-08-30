@@ -82,6 +82,8 @@ module sm_top_synth (
         .lch_valid                 (lch_valid),
         .lch_pc                    (lch_pc),
         .lch_warps                 (lch_warps),
+        .sm_id                     (8'd0),
+        .num_sms                   (8'd1),
         .im_we                     (im_we),
         .im_waddr                  (im_waddr),
         .im_wdata                  (im_wdata),

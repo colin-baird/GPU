@@ -511,8 +511,9 @@ uint32_t structured_word(Rng& rng) {
 
     if (opc == 0x73u) {
         static const uint32_t kSysImm12[] = {0x000u, 0x001u, 0x002u, 0xC00u,
-                                             0xC01u, 0xC02u, 0xC03u, 0xBFFu};
-        if (rng.below(10) < 7) w = with_imm12(w, kSysImm12[rng.below(8)]);
+                                             0xC01u, 0xC02u, 0xC03u, 0xC04u,
+                                             0xC05u, 0xC07u, 0xBFFu};
+        if (rng.below(10) < 7) w = with_imm12(w, kSysImm12[rng.below(11)]);
         if (rng.below(10) < 6) w = with_rs1(w, 0);
     }
     if (opc == 0x2Bu && rng.below(2) == 0) {

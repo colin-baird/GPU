@@ -234,7 +234,8 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
             uint16_t csr = static_cast<uint16_t>((instruction >> 20) & 0xFFF);
             // Only accept known GPU identity CSRs
             if (csr == isa::CSR_WARP_ID || csr == isa::CSR_LANE_ID ||
-                csr == isa::CSR_NUM_WARPS) {
+                csr == isa::CSR_NUM_WARPS || csr == isa::CSR_SM_ID ||
+                csr == isa::CSR_NUM_SMS) {
                 d.type = InstructionType::CSR;
                 d.target_unit = ExecUnit::ALU;
                 d.has_rd = true;

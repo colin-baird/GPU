@@ -231,6 +231,14 @@ module alu_unit (
     // combinationally where the CSR vector is built.
     input  logic [dispatch_pkg::WARP_W:0]          nwarps_q,
 
+    // §6.4 `sm_id` / `num_sms` identity values in (strap constants: tied per
+    // instance by the composition — `soc_top` ties sm_id to the instance
+    // index; a single-SM top ties 0 and 1). Like `nwarps_q` they are
+    // constant for the whole kernel and read combinationally where the CSR
+    // vector is built.
+    input  logic [7:0]                             sm_id,
+    input  logic [7:0]                             num_sms,
+
     // Redirect out (§4.2/ledger D2): a one-cycle transient asserted during
     // EX3, registered ONCE at the front end's boundary (`frontend_cluster`)
     // — the flush, the PC write and `rdz_clear` land the cycle after.
@@ -305,7 +313,7 @@ module alu_unit (
     logic [2:0] cond;
     logic       src2_imm;
     logic [2:0] sp_sub;
-    logic [1:0] csr_id;
+    logic [2:0] csr_id;
     logic [3:0] fn;
     logic       is_branch;
     logic       is_jump;
@@ -320,7 +328,7 @@ module alu_unit (
     assign cond       = dp_bundle_q.op[6:4];
     assign src2_imm   = dp_bundle_q.op[4];
     assign sp_sub     = dp_bundle_q.op[6:4];
-    assign csr_id     = dp_bundle_q.op[1:0];
+    assign csr_id     = dp_bundle_q.op[2:0];
     assign fn         = dp_bundle_q.op[3:0];
     assign is_branch  = (cls == dispatch_pkg::ALU_CLS_BRANCH);
     assign is_jump    = (cls == dispatch_pkg::ALU_CLS_JUMP);
@@ -457,7 +465,7 @@ module alu_unit (
     logic                                    e0_tmemrd_q;
     logic                                    e0_join_q;
     logic                                    e0_csr_q;
-    logic [1:0]                              e0_csrid_q;
+    logic [2:0]                              e0_csrid_q;
     logic                                    e0_pred_q;
     logic                                    e0_immne4_q;
     (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0][31:0] e0_imm_x_q;
@@ -693,7 +701,7 @@ module alu_unit (
     logic                 e1_tmemrd_q;
     logic                 e1_join_q;
     logic                 e1_csr_q;
-    logic [1:0]           e1_csrid_q;
+    logic [2:0]           e1_csrid_q;
     logic                 e1_pred_q;
     logic                 e1_immne4_q;
     // The select controls re-registered band-local for EX2 — same
@@ -831,7 +839,7 @@ module alu_unit (
     logic                 e2_tmemrd_q;
     logic                 e2_join_q;
     logic                 e2_csr_q;
-    logic [1:0]           e2_csrid_q;
+    logic [2:0]           e2_csrid_q;
     logic                 e2_pred_q;
     logic                 e2_immne4_q;
 
@@ -1009,15 +1017,19 @@ module alu_unit (
     always_comb begin
         csr_v = '0;
         for (int unsigned i = 0; i < LANES; i++) begin
-            // The decode is TOTAL: the fourth id code is unencodable — a CSR
+            // The decode is TOTAL: id codes 5-7 are unencodable — a CSR
             // address outside the §6.4 identity set is an illegal
-            // instruction (§4.8.3) and never reaches dispatch — so it folds
+            // instruction (§4.8.3) and never reaches dispatch — so they fold
             // onto the warp_id arm.
             case (e2_csrid_q)
                 dispatch_pkg::ALU_CSR_LANE_ID:
                     csr_v[i*WORD_W +: LANE_IDX_W] = i[LANE_IDX_W-1:0];
                 dispatch_pkg::ALU_CSR_NUM_WARPS:
                     csr_v[i*WORD_W +: NWARPS_W]   = nwarps_q;
+                dispatch_pkg::ALU_CSR_SM_ID:
+                    csr_v[i*WORD_W +: 8]          = sm_id;
+                dispatch_pkg::ALU_CSR_NUM_SMS:
+                    csr_v[i*WORD_W +: 8]          = num_sms;
                 default:
                     csr_v[i*WORD_W +: WARP_W]     = e2_warp_q;
             endcase

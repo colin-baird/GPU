@@ -306,6 +306,12 @@ module sm_top #(
     input  logic [31:0]                            lch_pc,
     input  logic [NUM_WARPS-1:0]                   lch_warps,
 
+    // ---- §6.4 SM identity straps in (constant per instance) ---------------
+    // `soc_top` ties sm_id to the instance index and num_sms to NUM_SMS; a
+    // single-SM composition ties 0 and 1.
+    input  logic [7:0]                             sm_id,
+    input  logic [7:0]                             num_sms,
+
     // ---- program load in (REGISTERED forward, §4.1) -----------------------
     // `instr_mem`'s second port, idle during execution. No backpressure.
     input  logic                                   im_we,
@@ -781,6 +787,8 @@ module sm_top #(
         .lch_valid                 (lch_valid),
         .lch_pc                    (lch_pc),
         .lch_warps                 (lch_warps),
+        .sm_id                     (sm_id),
+        .num_sms                   (num_sms),
         .im_we                     (im_we),
         .im_waddr                  (im_waddr),
         .im_wdata                  (im_wdata),

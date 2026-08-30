@@ -3581,6 +3581,7 @@ another warp's same-cycle resolve. x0/no-rd ops (branches, `SETRPC`, `CPSHAPE`) 
 | JOIN outcome face in | `jn_valid`/`jn_outcome`/`jn_next_pc`/`jn_drain_n` — **PROVISIONAL** (the reconvergence-stack unit does not exist; TB-driven). Input contract: stands during every JOIN's EX3 (resolve) cycle — three cycles after the dispatch face — held through a stall re-presentation |
 | TMEMRD row face | `tmrow_dp_q` in (REGISTERED forward: the §2.2/§2.5 issue-resolved effective row `(tmem_base[warp] + imm12) & 0xFFF`, already delayed by the composition to stand aligned with the dispatch face); `tm_req`/`tm_req_row` out (COMBINATIONAL during EX0 — `tm_req_row` IS `tmrow_dp_q`, never the bundle's raw `imm`: §2.5 applies `TMEMBASE` to `TMEMRD` exactly as to the three writers, and §4.5 ships only the raw literal in `imm[11:0]`); `tm_row` in (row data during EX3 — the producer's window is EX0→EX3, three full cycles). The §4.3 parity schedule remains the tensor front end's at composition |
 | §6.4 `num_warps` in | `nwarps_q`, REGISTERED forward from `issue_cluster`'s launch latch — the LAUNCHED warp count (popcount of the §6.2 launch mask), not the elaborated `NUM_WARPS`. Kernel-constant, so it is read where the CSR constant vector is built rather than pipelined; the composition's reset value is the full geometry, which is what a standalone TB or fit probe that never pulses launch reads |
+| §6.4 `sm_id` / `num_sms` in | 8-bit STRAP CONSTANTS, threaded `sm_top` → `sm_outer_cluster` → `issue_cluster` → here and read at the CSR constant mux like `nwarps_q`. Tied per instance by the composition (`soc_top` ties sm_id to the generate index; a single-SM top and every fit probe tie 0 and 1 — the probes tie CONSTANTS deliberately, so the fitter folding the two mux arms is the deployed shape being priced). The CSR id is 3 bits (`op[2:0]`; ids 5–7 unencodable, folded onto the warp_id arm) |
 | Redirect out | `rdr_valid`/`rdr_warp`/`rdr_target`, COMBINATIONAL backward during EX3 (ledger D2; §4.2 same-cycle consumer = fetch/decode) — **PROVISIONAL** TB-observed |
 | Shadow clear out | `bs_clear[NUM_WARPS]`, COMBINATIONAL backward per-warp pulses; fires only on correct-prediction resolves (a flushed warp's clear rides the redirect consumer) — **PROVISIONAL** |
 | Divergence push out | `dv_push_*` ({warp, other_pc, other_mask, restore_mask}; the stack unit adds the armed rpc) — **PROVISIONAL** |
@@ -5147,6 +5148,12 @@ Registered from the ROOT `CMakeLists.txt` ahead of `runner/` (so a backend can l
 `sim/` (it links `gpu_sim_lib` for the program and §2.3.3 image parsers the `perf_sim` backend
 already uses). Verilator is never a hard dependency: absent it, the directory warns and returns,
 the `rtl/tb/replay/` pattern.
+
+### `harness/common/`
+
+| File | Purpose |
+|------|---------|
+| `backing_store.h` | The pluggable external-memory image behind a harness's Avalon slave(s), header-only: `BackingStore` (the interface — byte read/write plus the little-endian word read the beat model asks for) and `ByteStore` (the sparse 4 KiB-page map, unwritten bytes read zero). Lives outside any one harness because three consumers share it: `SmTopHarness`, `SocTopHarness` (whose per-SM ports all serve the ONE store — the shared global address space), and the runner's `FlatMemoryStore` adapter in `tests/common/rtl_launch_runner.h` |
 
 ### `harness/sm_top/`
 

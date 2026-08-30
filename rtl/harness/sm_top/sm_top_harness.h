@@ -49,12 +49,12 @@
 #include "Vsm_top.h"
 #include "Vsm_top___024root.h"
 #include "avalon_slave.h"
+#include "backing_store.h"
 #include "gpu_sim/elf_loader.h"
 
 #include <array>
 #include <cstdint>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace rtl_harness {
@@ -85,40 +85,9 @@ struct PanicRecord {
     uint32_t pc = 0;
 };
 
-// The external memory behind the Avalon slave, as the harness needs to see it:
-// byte-granular reads and writes plus the little-endian word read the beat
-// model asks for. It is an interface rather than a concrete class because the
-// memory a launch runs against is not always the harness's own — a host-driven
-// multi-launch chain shares ONE external memory across every launch and across
-// the host code between them, so the store has to be able to live outside the
-// instance (see `SmTopHarness`'s constructor).
-class BackingStore {
-public:
-    virtual ~BackingStore() = default;
-    virtual void write(uint32_t addr, const uint8_t* src, std::size_t len) = 0;
-    virtual void read(uint32_t addr, uint8_t* dst, std::size_t len) const = 0;
-    virtual void write_byte(uint32_t addr, uint8_t value) = 0;
-    // Little-endian 32-bit read, the width the Avalon beat model asks for.
-    virtual uint32_t read_word(uint32_t addr) const = 0;
-};
-
-// The harness's own external-memory image: a sparse byte map, so a kernel may
-// address the whole 32-bit space without the harness allocating it. Unwritten
-// bytes read as zero, which is the power-up state of the DRAM model the
-// simulator's `FixedLatencyMemory` presents too.
-class ByteStore final : public BackingStore {
-public:
-    void write(uint32_t addr, const uint8_t* src, std::size_t len) override;
-    void read(uint32_t addr, uint8_t* dst, std::size_t len) const override;
-    void write_byte(uint32_t addr, uint8_t value) override;
-    uint32_t read_word(uint32_t addr) const override;
-    uint8_t read_byte(uint32_t addr) const;
-
-private:
-    static constexpr uint32_t kPageBits = 12;
-    static constexpr uint32_t kPageSize = 1u << kPageBits;
-    std::unordered_map<uint32_t, std::vector<uint8_t>> pages_;
-};
+// `BackingStore` / `ByteStore` — the external memory behind the Avalon slave —
+// live in `rtl/harness/common/backing_store.h` (included above), shared with
+// the multi-SM harness and the runner's `FlatMemoryStore` adapter.
 
 class SmTopHarness {
 public:

@@ -830,6 +830,8 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                 case isa::CSR_WARP_ID:   result = warp_id;           break;
                 case isa::CSR_LANE_ID:   result = lane;              break;
                 case isa::CSR_NUM_WARPS: result = config_.num_warps; break;
+                case isa::CSR_SM_ID:     result = config_.sm_id;     break;
+                case isa::CSR_NUM_SMS:   result = config_.num_sms;   break;
                 default:                 result = 0;                  break;
             }
             break;

@@ -138,7 +138,7 @@ package dispatch_pkg;
     //            ARITH:  op[4] = second source is imm (I-type; shamt rides
     //            imm[4:0] for shift-immediates). JUMP: op[4] = is JALR.
     //            SPECIAL: the sub-op (ALU_SP_* below).
-    //   op[3:0]  ARITH function (alu_fn codes below). SPECIAL/CSR: op[1:0] is
+    //   op[3:0]  ARITH function (alu_fn codes below). SPECIAL/CSR: op[2:0] is
     //            the CSR id (ALU_CSR_* below). Other classes ignore it.
     typedef enum logic [1:0] {
         ALU_CLS_ARITH   = 2'd0,  // incl. LUI/AUIPC; SETRPC/CPSHAPE as ADD,
@@ -158,19 +158,22 @@ package dispatch_pkg;
     localparam logic [2:0] ALU_SP_JOIN   = 3'b001;
     localparam logic [2:0] ALU_SP_CSR    = 3'b010;
 
-    // CSR id under ALU_SP_CSR, op[1:0] — the low two bits of the §6.4 CSR
-    // address (0xC00/0xC01/0xC02), so decode slices it out of imm12 once the
+    // CSR id under ALU_SP_CSR, op[2:0] — the low three bits of the §6.4 CSR
+    // address (0xC00..0xC04), so decode slices it out of imm12 once the
     // address has passed its legality check (an unrecognized CSR, or any
     // CSRRS form with rs1 != x0, is an illegal instruction, §4.8.3).
     //
     // Every one of these is a CONSTANT VECTOR at the ALU, which is why the
     // read costs no operand and no GPRF port (has_rd = 1, rs1 = rs2 = x0):
-    // lane_id is the hardwired 0..31 lane index, num_warps is the NUM_WARPS
-    // localparam broadcast to every lane, and warp_id is the bundle's own
-    // `warp` field broadcast to every lane.
-    localparam logic [1:0] ALU_CSR_WARP_ID   = 2'd0;  // 0xC00
-    localparam logic [1:0] ALU_CSR_LANE_ID   = 2'd1;  // 0xC01
-    localparam logic [1:0] ALU_CSR_NUM_WARPS = 2'd2;  // 0xC02
+    // lane_id is the hardwired 0..31 lane index, num_warps is the launch's
+    // resident count broadcast to every lane, warp_id is the bundle's own
+    // `warp` field broadcast to every lane, and sm_id/num_sms are the SM's
+    // strap-constant identity pins.
+    localparam logic [2:0] ALU_CSR_WARP_ID   = 3'd0;  // 0xC00
+    localparam logic [2:0] ALU_CSR_LANE_ID   = 3'd1;  // 0xC01
+    localparam logic [2:0] ALU_CSR_NUM_WARPS = 3'd2;  // 0xC02
+    localparam logic [2:0] ALU_CSR_SM_ID     = 3'd3;  // 0xC03
+    localparam logic [2:0] ALU_CSR_NUM_SMS   = 3'd4;  // 0xC04
 
     // ARITH function codes 0-9 mirror the sim's AluOp enum by value
     // (gpu_sim/types.h); 10/11 extend it with the two U-type producers.

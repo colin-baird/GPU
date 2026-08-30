@@ -103,6 +103,8 @@ constexpr uint32_t kSpCsr = 2;
 constexpr uint32_t kCsrWarpId = 0;
 constexpr uint32_t kCsrLaneId = 1;
 constexpr uint32_t kCsrNumWarps = 2;
+constexpr uint32_t kCsrSmId = 3;
+constexpr uint32_t kCsrNumSms = 4;
 
 uint32_t op_special_sub(uint32_t sub, uint32_t low) {
     return (kClsSpecial << 8) | (sub << 4) | low;
@@ -118,6 +120,12 @@ uint32_t op_csr(uint32_t csr_id) { return op_special_sub(kSpCsr, csr_id); }
 // localparam must fail here.
 constexpr uint32_t kLaunchedWarps = 3;
 
+// The §6.4 sm_id/num_sms straps the cases below drive. Deliberately NOT the
+// single-SM tie-off values (0 and 1): a unit that hardwired either instead
+// of reading its pin must fail here.
+constexpr uint32_t kSmId = 5;
+constexpr uint32_t kNumSms = 7;
+
 // Hand-derived §6.4 identity-CSR reference: the word lane `lane` of warp
 // `warp` reads. Each is a constant at the ALU — no operand, no row face.
 uint32_t csr_ref(uint32_t csr_id, uint32_t warp, int lane) {
@@ -125,7 +133,9 @@ uint32_t csr_ref(uint32_t csr_id, uint32_t warp, int lane) {
         case kCsrWarpId:   return warp;
         case kCsrLaneId:   return static_cast<uint32_t>(lane);
         case kCsrNumWarps: return kLaunchedWarps;
-        default:           return 0;   // no fourth identity CSR exists
+        case kCsrSmId:     return kSmId;
+        case kCsrNumSms:   return kNumSms;
+        default:           return 0;   // ids 5-7 are unencodable
     }
 }
 
@@ -164,6 +174,8 @@ void reset(Valu_unit& dut) {
     dut.jn_valid = 0;
     dut.tmrow_dp_q = 0;
     dut.nwarps_q = kLaunchedWarps;
+    dut.sm_id = kSmId;
+    dut.num_sms = kNumSms;
     dut.wb_stall_q = 0;
     dut.wb_stall_skid_q = 0;
     dut.was_frozen_q = 0;
@@ -1233,7 +1245,7 @@ TEST_CASE("alu_unit: a freeze landing on a multi-merge resolve keeps the "
     CHECK(dut.bs_clear == 0);
 }
 
-TEST_CASE("alu_unit: the three identity CSRs read as constant vectors, "
+TEST_CASE("alu_unit: the five identity CSRs read as constant vectors, "
           "streamed at 1 op/cycle (§6.4)") {
     Valu_unit dut;
     reset(dut);
@@ -1252,9 +1264,10 @@ TEST_CASE("alu_unit: the three identity CSRs read as constant vectors, "
     };
     Exp pipe[4];   // pipe[0] = presenting this cycle; pipe[3] = in EX0
 
-    const uint32_t ids[3] = {kCsrWarpId, kCsrLaneId, kCsrNumWarps};
+    const uint32_t ids[5] = {kCsrWarpId, kCsrLaneId, kCsrNumWarps,
+                             kCsrSmId, kCsrNumSms};
     for (int rep = 0; rep < 8; rep++) {
-        for (uint32_t k = 0; k < 3; k++) {
+        for (uint32_t k = 0; k < 5; k++) {
             const uint32_t id = ids[k];
             Bundle b = alu_bundle(op_csr(id));
             b.warp = rng.below(dispatch_tb::kNumWarps);

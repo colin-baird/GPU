@@ -86,3 +86,8 @@ name=s13_csr_partial_launch  elf=${BUILD_DIR}/tests/rtl_e2e/s13_csr_partial_laun
 # row, right address, wrong bytes. The first region is the staged scratchpad,
 # the second the per-lane load accumulators that keep the miss traffic live.
 name=s14_cpasync_wbstall  elf=${BUILD_DIR}/tests/rtl_e2e/s14_cpasync_wbstall.elf  warps=8  args=0x30000,0x34000  data=${MANIFEST_DIR}/data/s14_source.bin@0x30000  dump=0x34000:0x4000 dump=0x38000:0x400
+
+# All five sec 6.4 identity CSRs, including the SM-identity straps: on a
+# single SM sm_id reads 0 and num_sms reads 1, both stored with a nonzero
+# bias so an unwritten plane cannot pass.
+name=s15_csr_sm_identity  elf=${BUILD_DIR}/tests/rtl_e2e/s15_csr_sm_identity.elf  warps=2  args=0x29000            dump=0x29000:0x500

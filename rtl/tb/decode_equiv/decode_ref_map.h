@@ -124,7 +124,7 @@ constexpr uint32_t kOpCareUpper = 0x30Fu;    // ARITH minus op[4]: LUI/AUIPC
 constexpr uint32_t kOpCareBranch = 0x3F0u;   // class, prediction, condition
 constexpr uint32_t kOpCareJump = 0x390u;     // class, prediction, is-JALR
 constexpr uint32_t kOpCareSpecial = 0x370u;  // class, sub-op
-constexpr uint32_t kOpCareCsr = 0x373u;      // ... plus the CSR id
+constexpr uint32_t kOpCareCsr = 0x377u;      // ... plus the 3-bit CSR id
 constexpr uint32_t kOpCareMuldiv = 0x003u;   // the variant
 constexpr uint32_t kOpCareLdst = 0x01Fu;     // size, unsigned, store, shared
 constexpr uint32_t kOpCareSfu = 0x01Fu;      // variant + function id
@@ -327,11 +327,11 @@ inline Reference reference(const gpu_sim::DecodedInstruction& d, uint32_t pc) {
             r.op_care = kOpCareSpecial;
             break;
         case InstructionType::CSR:
-            // The identity register's id is the CSR address's low two bits;
+            // The identity register's id is the CSR address's low three bits;
             // the value itself is a constant vector at the ALU, so the op
             // takes a writeback slot and no GPRF source. `imm` is 0.
             e.op = alu_op_word(kAluClsSpecial, 0, kAluSpCsr,
-                               d.csr_addr & 0x3u);
+                               d.csr_addr & 0x7u);
             r.op_care = kOpCareCsr;
             break;
 
