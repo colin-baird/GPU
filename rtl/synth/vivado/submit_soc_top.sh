@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
-# Submit the MULTI-SM probe (`soc_top`: NUM_SMS = 2 complete sm_top instances
-# behind per-SM Avalon port planes, wires only, spec §6.8) to the Vivado flow
-# on the worker VM.
+# Submit the MULTI-SM probe (`soc_top`: NUM_SMS = 2 complete sm_top instances,
+# one mem_port_splitter per SM behind per-channel Avalon port planes, and the
+# grid-barrier sync node, spec §6.8) to the Vivado flow on the worker VM.
 # Usage: submit_soc_top.sh [timeout-secs]   (default 28800)
 #
 # WHAT THIS JOB ANSWERS. Whether the 2-SM machine places and routes on the
 # xcku5p at ~78 % LUT utilization — the multi-SM tree's declared physical
 # home (the A6 cannot hold two SMs; rule 7's posture is amended for this one
-# top by user decision, /UNTESTED.md) — and the resource census at 2x: every
-# per-SM row should read as exactly twice the single-SM harvest (131 -> ~262
-# BRAM tiles, 282 -> 564 DSP48E2, ~85K -> ~170K LUT), because soc_top adds
-# WIRES ONLY. A row that is not 2x its sm_top counterpart means the second
-# instance elaborated differently, which is a finding. Timing at the
+# top by user decision, /UNTESTED.md) — and the resource census: every
+# SM-INTERNAL row should read as exactly twice the single-SM harvest
+# (282 -> 564 DSP48E2, ~85K LUT doubled), and the delta on top is the two
+# splitters' own cost — expect a small BRAM row above the bare 2x131 = 262
+# tiles (eight 48x256 fifo_ram beat queues, ~16 tiles predicted, see
+# mem_port_splitter/expected.json) plus their skid/presenter flops and the
+# sync node's handful. An SM-internal row that is not 2x its sm_top
+# counterpart means the second instance elaborated differently, which is a
+# finding; the splitter delta is the thing this round censuses. Timing at the
 # campaign's 3.2 ns over-constraint is INFORMATIONAL — read by endpoint
 # family + count against the single-SM round, never closed here.
 #

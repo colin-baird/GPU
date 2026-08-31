@@ -1,0 +1,32 @@
+{
+  "impl_status": {
+    "eq": "Successful",
+    "expect": "The only HARD gate on this job. The unit is small (a decode, four skids, two FIFO kinds, one presenter, one counter) and OOC has no pin limit for its ~3K boundary bits, so anything but Successful means the RTL itself did not survive a second front end -- the portability finding this flow exists to produce."
+  },
+  "bram_tile": {
+    "le": 16,
+    "expect": "Prediction: EXACTLY 16 tiles, all from the four per-channel beat FIFOs -- each is a `fifo_ram` over `prim_ram_sdp` (ram_style = block) at 48 deep x 256 wide, and 256 bits of width costs 4 RAMB36 in 72-bit SDP mode (or 8 RAMB18 in 36-bit mode, the same 4 tiles) with the 48-entry depth using a tenth of each block. 4 FIFOs x 4 tiles = 16. FEWER means a width-packing this prediction missed (interesting, benign); ZERO with `Synth 8-7186` in the synthesis log means the ram_style attribute was ignored and the queues fell to flops -- the wrapper-discipline finding, and the first thing to grep. MORE than 16 means storage was inferred behind the design's back."
+  },
+  "uram": {
+    "eq": 0,
+    "expect": "Design rule, as on every probe: no wrapper asks for UltraRAM and ram_style = block steers away from it. Nonzero means inferred storage the design never asked for."
+  },
+  "lut_mem": {
+    "eq": 0,
+    "expect": "No MLAB-class wrapper exists in this unit: the ticket queue is `fifo_reg` (flops by design, 12 x 2 b), the skids are flops, and the beat FIFOs are steered to block RAM. LUTRAM or SRL appearing means either the beat FIFOs missed block RAM (see bram_tile -- check Synth 8-7186 first) or a register chain collapsed into SRLs."
+  },
+  "dsp": {
+    "eq": 0,
+    "expect": "Design rule: the unit contains a decode, muxes, two small counters and a popcount over NUM_CHANNELS pulse wires -- no multiply anywhere. A DSP48 means arithmetic was inferred that should not have been."
+  },
+  "worst_setup_slack_ns": {
+    "ge": 0,
+    "expect": "Informational as a NUMBER (150 MHz on common/clocks.xdc; a Kintex UltraScale+ -2 part meeting it on a unit this small is not news and closes nothing -- and there is no Quartus reference at all, since this unit never enters the A6 build). One structural note to read alongside: `ch_waitrequest -> sk_room -> up_waitrequest` is a combinational path clean through the unit between two OOC boundary pins, so it is UNCONSTRAINED here and absent from this row -- its real timing question is asked only in the composed soc_top fit, where the SM's wrapper closes the loop."
+  },
+  "lut": {
+    "expect": "Measured, no bracket, and no Quartus counterpart exists to quote beside it (Vivado-only unit). Expectation of shape rather than number: the cost is the per-channel steering (a 4-way decode over ~330-bit command records), the presenter's one-hot 256-bit OR-mux, and the FIFO control -- order 1-2K LUTs. Dramatically more means a mux network the design did not ask for."
+  },
+  "ff": {
+    "expect": "Measured, no bracket. Estimate ~4-5K: the four command skids carry ~330 b of payload each (~1.3K), each fifo_ram's registered output path holds up to three 256-bit entries (~3K across the four), the presenter one 256-bit rank, and the ticket queue, beat counters and write counter the small remainder. A large shortfall against this estimate means ranks were merged or trimmed -- check the hierarchical report before quoting the LUT number, the vv-alu-unit lesson."
+  }
+}
