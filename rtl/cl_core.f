@@ -2,8 +2,9 @@
 # avl_axi3_bridge per (SM, channel); spec 5.6.2, 6.1-6.8 at soc scope,
 # resources/aws_f2_target.md for the platform it plugs into) - canonical
 # file list: soc_top.f verbatim, plus the F2 memory-path members
-# (prim_ram_sdp_dc / sync_2ff / fifo_async / avl_axi3_bridge), the two
-# control-plane blocks, and the top.
+# (prim_ram_sdp_dc / sync_2ff / fifo_async / avl_axi3_bridge), the control
+# plane, the two dma_pcis windows with their router and the shared-port mux,
+# and the top.
 core/dispatch_pkg.sv
 core/issue_pkg.sv
 core/lsu_pkg.sv
@@ -83,4 +84,7 @@ common/fifo_async.sv
 core/avl_axi3_bridge.sv
 core/soc_csr.sv
 core/load_bridge.sv
+core/load_router.sv
+core/host_data_bridge.sv
+core/hbm_port_mux.sv
 core/cl_core.sv

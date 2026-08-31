@@ -3347,6 +3347,12 @@ endif()
 if(BUILD_TESTS)
     add_rtl_unit(NAME soc_csr TOP soc_csr FLIST soc_csr.f)
     add_rtl_unit(NAME load_bridge TOP load_bridge FLIST load_bridge.f)
+    # The host<->HBM data path: the dma_pcis window demux, the data window
+    # itself, and the owner mux on the port it shares with SM 0 channel 0.
+    add_rtl_unit(NAME load_router TOP load_router FLIST load_router.f)
+    add_rtl_unit(NAME host_data_bridge TOP host_data_bridge
+                 FLIST host_data_bridge.f)
+    add_rtl_unit(NAME hbm_port_mux TOP hbm_port_mux FLIST hbm_port_mux.f)
     # The deployment shape (slice remap on) and the local-harness shape.
     add_rtl_unit(NAME cl_core TOP cl_core FLIST cl_core.f)
     add_rtl_unit(NAME cl_core_passthru TOP cl_core FLIST cl_core.f

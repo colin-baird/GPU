@@ -163,7 +163,8 @@ module avl_axi3_bridge #(
     // BRESP'd write burst — the splitter's ch_wr_complete input (A-I4).
     output logic                              wr_complete,
 
-    // Drain observable out (COMBINATIONAL over registered state, A-I7).
+    // Drain observable out (REGISTERED level, A-I7 — a flop, because one
+    // consumer crosses it into the AXI domain; see the export site).
     output logic                              idle,
 
     // Sticky AXI error observable out (REGISTERED forward, SM domain).
@@ -566,7 +567,27 @@ module avl_axi3_bridge #(
     // beat; owr_cnt_q covers a write from admission to its BRESP (the AW/W
     // crossings and the B event drain strictly inside that window);
     // wr_beat_q covers a burst mid-capture.
-    assign idle = (rd_beats_q == '0) && (owr_cnt_q == '0) && (wr_beat_q == '0);
+    //
+    // EXPORTED THROUGH A FLOP, deliberately. The level has two consumer
+    // classes: soc_csr's same-domain quiesce fold, and — on the one port the
+    // host data window shares — hbm_port_mux's sync_2ff crossing into the AXI
+    // domain. A multi-term combinational decode can glitch between edges, and
+    // an ASYNCHRONOUS sampling edge can land on the glitch (a hazard no
+    // zero-delay simulation exhibits), so the exported level is a single
+    // registered bit. The one-cycle report lag is conservative in the safe
+    // direction at every consumer: idle is reported late, never early.
+    logic idle_c;
+    logic idle_q;
+    assign idle_c = (rd_beats_q == '0) && (owr_cnt_q == '0) &&
+                    (wr_beat_q == '0);
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            idle_q <= 1'b1;
+        end else begin
+            idle_q <= idle_c;
+        end
+    end
+    assign idle = idle_q;
 
     // ---------------------------------------------------------------------
     // AXI faces (axi_clk domain — FIFO heads and constants only, A-I6)

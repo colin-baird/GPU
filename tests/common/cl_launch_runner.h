@@ -21,7 +21,12 @@
 // the reset sequence under the flagships' bit-exact stage goldens rather than
 // under a smoke test alone. The external memory is the model's own FlatMemory
 // (via `FlatMemoryStore`), so host code between launches reads exactly the bytes
-// the RTL wrote.
+// the RTL wrote. That sharing is the documented stand-in for a data path, not
+// the path itself: the hardware one is `ClCoreHarness::window_read` /
+// `window_write` — the §6.7 HBM data window, which the harness smoke covers on
+// one launch and the deployment runner will use for every transfer. A chain
+// here stays on the shared view because it costs nothing and the chains are
+// long.
 //
 // ONE CHAIN PER PROCESS is the contract that follows: the machine holds
 // architectural state, so it cannot be silently rebuilt for a second chain over

@@ -112,11 +112,23 @@ shaped by this fabric:
   (`rtl/core/avl_axi3_bridge.sv`, spec §5.6.2): the per-channel protocol
   bridge with the SM↔AXI clock crossing, the BRESP-driven `wr_complete`, the
   same-address read-after-write hold that AXI3 does not provide, and RREADY
-  held high behind a guaranteed-accept response crossing. The remaining
-  **F2-era work, out of scope for the local tree**: shell integration (HBM
-  IP instantiation, monitor pass-through, `dma_pcis` host path), SLR
-  pblocking, and the HDK's pinned Vivado version. The bring-up plan for all
-  of it is `project-plans/warmly-wading-whimbrel.md`.
+  held high behind a guaranteed-accept response crossing.
+- **The host's path to HBM is built too** (spec §6.7's F2 revision): the
+  `dma_pcis` face is decoded into two windows by `rtl/core/load_router.sv`
+  (address bit 36), the image-load window below it and a 16 GB **HBM data
+  window** above it (`rtl/core/host_data_bridge.sv`) that the host stages
+  inputs and reads results through. It shares SM 0 channel 0's pseudo-channel
+  port rather than claiming one of the 32 — the crossbar's global addressing
+  is what makes one port enough, and PCIe (~7 GB/s) is an order slower than
+  one port (~14.4 GB/s) so the sharing costs nothing — with
+  `rtl/core/hbm_port_mux.sv` handing the port over only at idle. Window
+  addresses are RAW 34-bit physical HBM bytes: the host translates through the
+  slice map it programmed, rather than the hardware translating twice.
+  The remaining **F2-era work, out of scope for the local tree**: shell
+  integration (HBM IP instantiation, monitor pass-through, wiring the shell's
+  own `dma_pcis` and `ocl` faces to the CL core), SLR pblocking, and the HDK's
+  pinned Vivado version. The bring-up plan for all of it is
+  `project-plans/warmly-wading-whimbrel.md`.
 
 ## Roofline (why 8 SMs, and what memory bandwidth buys)
 

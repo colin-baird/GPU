@@ -162,6 +162,18 @@ module soc_csr #(
     // the machine is idle and image loads / config writes are legal).
     output logic                                   cfg_allowed,
 
+    // HBM data-window gate out (COMBINATIONAL: consumer = host_data_bridge's
+    // admission screen — the port mux's grant is deliberately drain-driven
+    // and does not read it, see hbm_port_mux's header). High = the machine is
+    // NOT RUNNING, which is §6.7's "exclusive host access" rule keyed on the
+    // same state decode STATUS.BUSY uses — its complement, minus the reset
+    // sequence. DONE and PANICKED are deliberately included and `cfg_allowed`
+    // (IDLE only) would be wrong here: a launch's results are read back out
+    // of HBM while the machine sits in DONE, before any reset, and a panic
+    // post-mortem reads memory from PANICKED. The reset states are excluded
+    // so the §6.6 quiesce has a settled window to wait out.
+    output logic                                   host_allow,
+
     // Load-bridge error in (REGISTERED forward pulse: a load presented
     // while cfg_allowed was low, or naming an out-of-range word). Latched
     // into the sticky STATUS.LOAD_ERR bit.
@@ -197,6 +209,12 @@ module soc_csr #(
     // §5.6.2 bridge observables in, per (SM, channel).
     input  logic [NUM_SMS-1:0][NUM_CHANNELS-1:0]   bridge_idle,
     input  logic [NUM_SMS-1:0][NUM_CHANNELS-1:0]   bridge_err_q,
+
+    // The host data window's drain observable in (§6.7's F2 revision). It
+    // joins the quiesce fold for the same reason the bridges' do: an AXI
+    // operation in flight on real HBM cannot be abandoned, so a §6.6 reset
+    // waits for the host window too.
+    input  logic                                   host_data_idle,
 
     // Panic report planes in (§4.8.1).
     input  logic [NUM_SMS-1:0]                     pf_valid_q,
@@ -336,7 +354,7 @@ module soc_csr #(
     end
     endgenerate
     assign quiet_all        = &sm_quiet;
-    assign bridges_idle_all = &bridges_idle;
+    assign bridges_idle_all = (&bridges_idle) && host_data_idle;
 
     // First-fault pick: the lowest-indexed asserting SM, as a one-hot (the
     // rtl/common reuse rule), index restored by constant-masked OR.
@@ -576,6 +594,8 @@ module soc_csr #(
     assign fl_flush            = 1'b0;
 
     assign cfg_allowed = (state_q == CS_IDLE);
+    assign host_allow  = (state_q == CS_IDLE) || (state_q == CS_DONE) ||
+                         (state_q == CS_PANICKED);
 
     // The flat slice file restored to its (sm, channel, half) structure by
     // elaboration constants.

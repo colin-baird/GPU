@@ -128,6 +128,11 @@ public:
     // §5.6.2's AXI address width, the per-port field width in the packed
     // `hbm_*` planes.
     static constexpr uint32_t kAxiAddrW = 34;
+    // `cl_core`'s LD_WIN_BIT: the dma_pcis address bit that selects the HBM
+    // data window over the image-load window.
+    static constexpr uint32_t kWindowBit = 36;
+    // One dma beat, in bytes (the window's only legal AxSIZE).
+    static constexpr uint32_t kWindowBeatBytes = 64;
 
     // ---- the two clock domains --------------------------------------------
     //
@@ -191,8 +196,12 @@ public:
     // lane's table copy; the tail routes to the descriptor file.
     void load_lookup_table(const std::string& path);
 
-    // Host preload of an external-memory region. Not a §6 operation — the
-    // host stages data bytes directly, and locally that is the shared store.
+    // Host preload of an external-memory region through the MODEL-SHARED
+    // VIEW: it stores bytes straight into the backing store the AXI3 slave
+    // models serve. It is not a hardware path — `window_write()` below is the
+    // one the deployment host has — but it is the cheap one, and it is what a
+    // chain runner uses when its memory image is shared with a functional
+    // model anyway.
     void write_mem(uint32_t base_addr, const uint8_t* data, std::size_t len);
 
     // §6.3's ARG0–ARG5, held for the NEXT launch. They are not written to the
@@ -216,6 +225,25 @@ public:
     // the host-faithful cadence, and the reason the budget is generous. The
     // budget is measured in SLOW cycles elapsed since the launch write.
     ClRunStatus run(uint64_t max_slow_cycles);
+
+    // ---- the HBM data window (the host's own path to memory) ---------------
+    //
+    // §6.7's data window as revised for F2: dma_pcis bursts at
+    // `1 << kWindowBit`, carrying RAW physical HBM addresses (the §5.6.2 slice
+    // map is the host's to apply, and this elaboration runs SLICE_REMAP=0, so
+    // an address here is the SM's own byte address). This is THE HARDWARE PATH
+    // — the same bursts the `fpga` runner will issue over XDMA — where
+    // `write_mem`/`read_mem` are the model-shared view of the same bytes.
+    //
+    // Both are NON-CONST: they are real AXI bursts and advance the machine by
+    // however many cycles the transfer takes. Both are legal only while the
+    // machine is not running (IDLE, DONE or PANICKED — results are read back
+    // in DONE, before any reset); issued while BUSY the hardware answers
+    // SLVERR and the call latches an invariant error rather than throwing.
+    // Byte-granular: partial head and tail beats travel under WSTRB.
+    void window_write(uint32_t addr, const uint8_t* data, uint32_t len);
+    std::vector<uint8_t> window_read(uint32_t addr, uint32_t len);
+    uint32_t window_read_word(uint32_t addr);
 
     // ---- observation -------------------------------------------------------
 
@@ -272,6 +300,13 @@ private:
     void csr_write(uint32_t addr, uint32_t data);
     uint32_t load_burst(uint32_t window_addr, const std::vector<uint32_t>& words);
 
+    // One data-window burst: `beats` 64-byte beats from `addr` (which the
+    // caller has already aligned), with per-beat strobes for a write. Returns
+    // the BRESP / RRESP code; read data lands in `out`.
+    uint32_t window_write_burst(uint64_t addr, const uint8_t* data,
+                                const uint8_t* mask, uint32_t beats);
+    uint32_t window_read_burst(uint64_t addr, uint8_t* out, uint32_t beats);
+
     // §6.2's sequencing gate: brings the machine to IDLE, running the §6.6
     // reset sequence if it is anywhere else. The first statement of every
     // load / config / launch entry point.
@@ -314,6 +349,11 @@ private:
     bool ld_wready_s_ = false;
     bool ld_bvalid_s_ = false;
     uint32_t ld_bresp_s_ = 0;
+    bool ld_arready_s_ = false;
+    bool ld_rvalid_s_ = false;
+    bool ld_rlast_s_ = false;
+    uint32_t ld_rresp_s_ = 0;
+    std::array<uint32_t, 16> ld_rdata_s_ = {};
 
     uint64_t tick_ = 0;
     bool slow_q_ = false;

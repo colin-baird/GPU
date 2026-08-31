@@ -27,9 +27,19 @@
 //   PC readout; STATUS.PANIC with DONE) → RESET → the identity kernel
 //   again at a fresh base (full recovery).
 //
+// THE SECOND CAPABILITY IS THE HBM DATA WINDOW: the host stages a pattern
+// into HBM through the dma_pcis data window before a launch, a copy kernel
+// moves it, and the host reads the results back THROUGH THE SAME WINDOW —
+// the whole point of the path, since on the deployment target there is no
+// backdoor into memory. Its refusal arms (misaligned start, a burst spanning
+// out of the 16 GB window) check that an illegal command is consumed and
+// answered SLVERR rather than corrupting memory or hanging the interconnect.
+//
 // SMOKE TIER ONLY (rtl/CLAUDE.md's settle-first rule): cl_core opens its
 // own exploration window on top of its members'; the directed suites are
-// owed at settle.
+// owed at settle. In particular the mux's hold-until-idle semantics (a START
+// racing a host burst) get their directed test then — here the window is only
+// exercised where the host is meant to use it, before a launch and at DONE.
 #include "catch.hpp"
 
 #include "Vcl_core.h"
@@ -51,9 +61,16 @@ namespace {
 using rtl_tb::Axi3Config;
 using rtl_tb::Axi3PortView;
 using rtl_tb::Axi3Slave;
+using rtl_tb::add;
+using rtl_tb::csrrs;
 using rtl_tb::ebreak;
+using rtl_tb::ecall;
 using rtl_tb::identity_body;
 using rtl_tb::kTextBase;
+using rtl_tb::lw;
+using rtl_tb::mul;
+using rtl_tb::slli;
+using rtl_tb::sw;
 using rtl_tb::zero_witness_body;
 
 constexpr uint64_t kSlowPeriod = 18;  // 250 MHz
@@ -75,6 +92,7 @@ constexpr uint32_t kStatus = 0x004;
 constexpr uint32_t kNumWarpsReg = 0x008;
 constexpr uint32_t kStartPc = 0x00C;
 constexpr uint32_t kArg0 = 0x020;
+constexpr uint32_t kArg1 = 0x024;
 constexpr uint32_t kPanicSm = 0x040;
 constexpr uint32_t kPanicPc = 0x048;
 constexpr uint32_t kPanicCause = 0x04C;
@@ -95,6 +113,37 @@ constexpr uint32_t kStLoadErr = 1u << 6;
 // The load window's split (load_bridge's TL_SEL_BIT).
 constexpr uint32_t kSfuWindow = 1u << 20;
 
+// The dma_pcis window split (cl_core's LD_WIN_BIT): above it lies the 16 GB
+// HBM data window, whose addresses are RAW physical HBM bytes. This
+// elaboration runs SLICE_REMAP=0, so an AXI address IS the SM's own byte
+// address and the window and the kernels name the same bytes.
+constexpr uint64_t kDataWindow = 1ull << 36;
+constexpr uint32_t kWinBeatBytes = 64;
+constexpr uint32_t kWinBeatWords = kWinBeatBytes / 4;
+// The top of the 16 GB window, for the out-of-window arm.
+constexpr uint64_t kWindowTop = 1ull << 34;
+
+// A data-window read's answer.
+struct WindowRead {
+    uint32_t resp = 0;
+    std::vector<uint32_t> words;
+};
+
+// The copy kernel the round trip runs: every lane loads its own word from
+// ARG0 + gtid*4 and stores it to ARG1 + gtid*4. Assembled from §2.1's field
+// layouts, like every other body here.
+std::vector<uint32_t> copy_body() {
+    return {csrrs(10, rtl_tb::kCsrWarpId), csrrs(11, rtl_tb::kCsrLaneId),
+            csrrs(12, rtl_tb::kCsrNumWarps), csrrs(13, rtl_tb::kCsrSmId),
+            mul(15, 13, 12), add(15, 15, 10),
+            slli(16, 15, 5), add(16, 16, 11), slli(16, 16, 2),
+            add(17, 1, 16),      // src = ARG0 + gtid*4
+            add(18, 2, 16),      // dst = ARG1 + gtid*4
+            lw(19, 17, 0),
+            sw(19, 18, 0),
+            ecall()};
+}
+
 class Bench {
 public:
     Vcl_core dut;
@@ -108,6 +157,9 @@ public:
     uint32_t ocl_rdata_s = 0;
     bool ld_awready_s = false, ld_wready_s = false, ld_bvalid_s = false;
     uint32_t ld_bresp_s = 0;
+    bool ld_arready_s = false, ld_rvalid_s = false, ld_rlast_s = false;
+    uint32_t ld_rresp_s = 0;
+    std::array<uint32_t, kWinBeatWords> ld_rdata_s = {};
 
     Bench() {
         for (uint32_t p = 0; p < kPorts; p++) {
@@ -120,6 +172,12 @@ public:
             cfg.rd_latency = 2 + static_cast<int>(p) * 2;
             cfg.rd_gap_pct = 10;
             cfg.b_latency = 2 + static_cast<int>(p);
+            // Port 0 is the one the host data window shares with SM 0
+            // channel 0 through `hbm_port_mux`: its monitor takes the
+            // two-master ID rule (one ID at a time, changing only at zero
+            // outstanding) and the AXI3 burst shapes the window's chopper
+            // emits. The other seven stay strict.
+            cfg.muxed_port = (p == 0);
             slave.push_back(std::make_unique<Axi3Slave<Axi3PortView>>(
                 view[p], cfg, mem));
             slave[p]->quiesce_inputs();
@@ -225,6 +283,11 @@ public:
         ld_wready_s = dut.ld_wready != 0;
         ld_bvalid_s = dut.ld_bvalid != 0;
         ld_bresp_s = dut.ld_bresp;
+        ld_arready_s = dut.ld_arready != 0;
+        ld_rvalid_s = dut.ld_rvalid != 0;
+        ld_rlast_s = dut.ld_rlast != 0;
+        ld_rresp_s = dut.ld_rresp;
+        for (uint32_t w = 0; w < kWinBeatWords; w++) ld_rdata_s[w] = dut.ld_rdata[w];
     }
 
     // ---- the plane <-> view copies (`axi3_planes.h`, shared with the
@@ -323,6 +386,7 @@ public:
         }
         dut.ld_wvalid = 0;
         dut.ld_wlast = 0;
+        dut.ld_wstrb = 0;
 
         dut.ld_bready = 1;
         uint32_t resp = 0;
@@ -336,6 +400,102 @@ public:
         }
         dut.ld_bready = 0;
         return resp;
+    }
+
+    // ---- the host: blocking HBM data-window bursts ------------------------
+    //
+    // The path the deployment host uses to stage inputs and extract results:
+    // dma_pcis bursts above the window bit, carrying raw physical HBM
+    // addresses. `addr34` must be 64-byte aligned; a word count that does not
+    // fill the last beat travels under partial WSTRB, exactly as a host's
+    // would.
+    uint32_t data_write_burst(uint64_t addr34, const std::vector<uint32_t>& words) {
+        const uint32_t beats = static_cast<uint32_t>(
+            (words.size() + kWinBeatWords - 1) / kWinBeatWords);
+        REQUIRE(beats >= 1);
+        REQUIRE(beats <= 256);
+        dut.ld_awvalid = 1;
+        dut.ld_awaddr = kDataWindow | addr34;
+        dut.ld_awlen = static_cast<uint8_t>(beats - 1);
+        for (int g = 0; g < 400; g++) {
+            slow_cycle();
+            if (ld_awready_s) break;
+            REQUIRE(g < 399);
+        }
+        dut.ld_awvalid = 0;
+        dut.ld_awaddr = 0;
+
+        for (uint32_t b = 0; b < beats; b++) {
+            uint64_t strb = 0;
+            for (uint32_t w = 0; w < kWinBeatWords; w++) {
+                const std::size_t i =
+                    static_cast<std::size_t>(b) * kWinBeatWords + w;
+                dut.ld_wdata[w] = (i < words.size()) ? words[i] : 0;
+                if (i < words.size()) strb |= 0xFull << (w * 4);
+            }
+            dut.ld_wstrb = strb;
+            dut.ld_wlast = (b == beats - 1) ? 1 : 0;
+            dut.ld_wvalid = 1;
+            for (int g = 0; g < 4000; g++) {
+                slow_cycle();
+                if (ld_wready_s) break;
+                REQUIRE(g < 3999);
+            }
+        }
+        dut.ld_wvalid = 0;
+        dut.ld_wlast = 0;
+        dut.ld_wstrb = 0;
+
+        dut.ld_bready = 1;
+        uint32_t resp = 0;
+        for (int g = 0; g < 4000; g++) {
+            slow_cycle();
+            if (ld_bvalid_s) {
+                resp = ld_bresp_s;
+                break;
+            }
+            REQUIRE(g < 3999);
+        }
+        dut.ld_bready = 0;
+        return resp;
+    }
+
+    WindowRead data_read_burst(uint64_t addr34, uint32_t nwords) {
+        const uint32_t beats = (nwords + kWinBeatWords - 1) / kWinBeatWords;
+        REQUIRE(beats >= 1);
+        REQUIRE(beats <= 256);
+        dut.ld_arvalid = 1;
+        dut.ld_araddr = kDataWindow | addr34;
+        dut.ld_arlen = static_cast<uint8_t>(beats - 1);
+        for (int g = 0; g < 400; g++) {
+            slow_cycle();
+            if (ld_arready_s) break;
+            REQUIRE(g < 399);
+        }
+        dut.ld_arvalid = 0;
+        dut.ld_araddr = 0;
+
+        WindowRead out;
+        out.words.reserve(static_cast<std::size_t>(beats) * kWinBeatWords);
+        dut.ld_rready = 1;
+        uint32_t taken = 0;
+        for (int g = 0; g < 8000 && taken < beats; g++) {
+            slow_cycle();
+            if (!ld_rvalid_s) {
+                REQUIRE(g < 7999);
+                continue;
+            }
+            for (uint32_t w = 0; w < kWinBeatWords; w++) {
+                out.words.push_back(ld_rdata_s[w]);
+            }
+            if (ld_rresp_s > out.resp) out.resp = ld_rresp_s;
+            taken++;
+            REQUIRE(ld_rlast_s == (taken == beats));
+        }
+        dut.ld_rready = 0;
+        REQUIRE(taken == beats);
+        out.words.resize(nwords);
+        return out;
     }
 
     // Poll STATUS until the wanted bits are set (and BUSY behaves).
@@ -360,10 +520,11 @@ public:
     }
 
     // A full host launch: configure, START, wait DONE.
-    void run_kernel(uint32_t num_warps, uint32_t arg0) {
+    void run_kernel(uint32_t num_warps, uint32_t arg0, uint32_t arg1 = 0) {
         csr_write(kNumWarpsReg, num_warps);
         csr_write(kStartPc, kTextBase);
         csr_write(kArg0, arg0);
+        csr_write(kArg1, arg1);
         csr_write(kCtrl, 1);   // START
         const uint32_t st = poll_status_until(kStDone);
         REQUIRE((st & kStPanic) == 0);
@@ -485,4 +646,116 @@ TEST_CASE("cl_core: the host lifecycle chain — five launches on one "
     // The whole chain ends quiet: no AXI error latched anywhere, and every
     // port's monitor stayed clean throughout (checked per fast cycle).
     REQUIRE((b.csr_read(kStatus) & ~kStDone) == 0u);
+}
+
+TEST_CASE("cl_core: the HBM data window — host stages, kernel copies, host "
+          "extracts") {
+    Bench b;
+
+    // 2 KB of pattern staged through the data window BEFORE the launch, from
+    // a 64-byte-aligned but NOT 512-aligned base — the shape that makes the
+    // burst chopper's every arm run: one 32-beat dma burst becomes FIVE AXI3
+    // sub-bursts (448 B to the first 512-byte boundary = 14 beats, three
+    // full 16-beat sub-bursts, and a 2-beat tail), so the retirement walk
+    // (address advance, remaining-beat decrement, re-entering the command
+    // state) and the short first/last sub-burst shapes are all exercised, on
+    // this write and again on the read-backs below. A 512-aligned 512-byte
+    // burst would cover none of that — it is exactly one sub-burst.
+    constexpr uint64_t kSrc = 0x50040;
+    constexpr uint64_t kDst = 0x51040;
+    constexpr uint32_t kWarps = 8;
+    constexpr uint32_t kWords = kNumSms * kWarps * kLanes;   // 512 = 2 KB
+    std::vector<uint32_t> pattern(kWords);
+    for (uint32_t i = 0; i < kWords; i++) {
+        pattern[i] = 0xC0DE0000u | (i * 7u + 1u);
+    }
+    REQUIRE(b.data_write_burst(kSrc, pattern) == 0u);
+
+    // The window and the model-shared view name the same bytes: with
+    // SLICE_REMAP=0 the raw HBM address IS the SM byte address, which is what
+    // makes the kernel below able to read what the host just wrote.
+    for (uint32_t i = 0; i < kWords; i++) {
+        INFO("word " << i);
+        REQUIRE(b.read_mem_word(static_cast<uint32_t>(kSrc) + i * 4) == pattern[i]);
+    }
+
+    // The kernel copies src → dst, one word per lane. The launch is
+    // hand-rolled rather than run_kernel() so the window can be poked WHILE
+    // the machine is busy, between START and the DONE poll.
+    REQUIRE(b.load_burst(kTextBase, copy_body()) == 0u);
+    b.csr_write(kNumWarpsReg, kWarps);
+    b.csr_write(kStartPc, kTextBase);
+    b.csr_write(kArg0, static_cast<uint32_t>(kSrc));
+    b.csr_write(kArg1, static_cast<uint32_t>(kDst));
+    b.csr_write(kCtrl, 1);   // START
+
+    // While the machine runs, the ADMISSION screen is the sole hardware
+    // enforcement of §6.7's exclusive-access rule (the port mux's grant is
+    // deliberately drain-driven and checks no policy): a data-window command
+    // presented now is consumed, answered SLVERR, and reaches no memory.
+    constexpr uint64_t kScratch = 0x70000;
+    const uint32_t st_busy = b.csr_read(kStatus);
+    REQUIRE((st_busy & kStBusy) != 0u);   // the 512-lane copy far outlives the poke
+    REQUIRE(b.data_write_burst(kScratch, {0xDEADBEEFu}) == 2u);
+    REQUIRE(b.read_mem_word(static_cast<uint32_t>(kScratch)) == 0u);
+
+    const uint32_t st_done = b.poll_status_until(kStDone);
+    REQUIRE((st_done & kStPanic) == 0u);
+    REQUIRE((st_done & kStBusy) == 0u);
+
+    // Extraction over the window, issued as soon as the launch reports DONE:
+    // `host_allow` covers DONE precisely so results can be read back before
+    // any reset, and the mux hands the port over now that the SM's bridge is
+    // idle.
+    const WindowRead got = b.data_read_burst(kDst, kWords);
+    REQUIRE(got.resp == 0u);
+    REQUIRE(got.words.size() == kWords);
+    for (uint32_t i = 0; i < kWords; i++) {
+        INFO("word " << i);
+        REQUIRE(got.words[i] == pattern[i]);
+    }
+
+    // A window read agrees with the shared-map peek, byte for byte — the two
+    // views of one memory, one through the hardware path and one around it.
+    const WindowRead src_back = b.data_read_burst(kSrc, kWords);
+    REQUIRE(src_back.resp == 0u);
+    for (uint32_t i = 0; i < kWords; i++) {
+        INFO("word " << i);
+        REQUIRE(src_back.words[i] ==
+                b.read_mem_word(static_cast<uint32_t>(kSrc) + i * 4));
+    }
+
+    REQUIRE((b.csr_read(kStatus) & ~kStDone) == 0u);
+}
+
+TEST_CASE("cl_core: the data window refuses what it cannot honour") {
+    Bench b;
+
+    // Misaligned: the window's only beat width is 64 bytes, so a start that
+    // is not 64-byte aligned cannot be chopped into whole AXI beats. The
+    // burst is consumed (AXI forbids refusing mid-protocol) and answered
+    // SLVERR.
+    REQUIRE(b.data_write_burst(0x50004, {1, 2, 3, 4}) == 2u);
+
+    // Spanning out of the 16 GB window: the last 64 bytes of the map, with a
+    // second beat that would carry past the top.
+    REQUIRE(b.data_write_burst(kWindowTop - kWinBeatBytes,
+                               std::vector<uint32_t>(2 * kWinBeatWords, 0xAAu))
+            == 2u);
+
+    // A refused read is answered with the right number of beats and SLVERR,
+    // so the host interconnect never hangs on it.
+    const WindowRead bad = b.data_read_burst(0x50020, kWinBeatWords);
+    REQUIRE(bad.resp == 2u);
+
+    // Nothing reached memory and nothing latched: the machine is still IDLE
+    // and the sticky bits are clear (an illegal window op is not a LOAD_ERR —
+    // that bit belongs to the image window).
+    REQUIRE(b.read_mem_word(0x50000) == 0u);
+    REQUIRE(b.csr_read(kStatus) == 0u);
+
+    // The image window still behaves beside it, on the same widened face.
+    REQUIRE(b.load_burst(kTextBase, identity_body()) == 0u);
+    b.run_kernel(2, 0x60000);
+    b.check_identity_words(0x60000, 2);
 }

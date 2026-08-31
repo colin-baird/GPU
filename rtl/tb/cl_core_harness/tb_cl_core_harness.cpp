@@ -18,7 +18,10 @@
 //     nonzero witness word in every launched lane, and a zero readback is
 //     the sweep working;
 //   - the panic path and recovery: EBREAK reports through the §6.1.1 panic
-//     registers, and the next launch runs normally.
+//     registers, and the next launch runs normally;
+//   - RESULT EXTRACTION OVER THE HBM DATA WINDOW: launch 1's results are read
+//     back with `window_read`, the path the deployment host has, rather than
+//     out of the shared store the models sit on.
 //
 // EVERY EXPECTATION IS HAND-DERIVED from §2.1's field layouts, §6.1.1's
 // register map, §6.3's arguments and relaunch sweep, §6.4's identity CSRs and
@@ -74,6 +77,30 @@ uint32_t identity_word(uint32_t sm, uint32_t warp, uint32_t lane) {
     return (kNumSms << 24) | (sm << 16) | (warp << 8) | lane;
 }
 
+// The same check over the HBM DATA WINDOW — the extraction path the
+// deployment host has, where `read_mem` is the model-shared view of the same
+// bytes. One launch is verified this way so the library gate covers the
+// window, not just the store behind it.
+void check_identity_via_window(ClCoreHarness& m, uint32_t base) {
+    const uint32_t words = kNumSms * kWarps * kLanes;
+    const std::vector<uint8_t> bytes = m.window_read(base, words * 4);
+    REQUIRE(bytes.size() == words * 4);
+    for (uint32_t s = 0; s < kNumSms; s++) {
+        for (uint32_t w = 0; w < kWarps; w++) {
+            for (uint32_t lane = 0; lane < kLanes; lane++) {
+                const uint32_t gtid = ((s * kWarps + w) * kLanes) + lane;
+                const uint32_t got =
+                    static_cast<uint32_t>(bytes[gtid * 4]) |
+                    (static_cast<uint32_t>(bytes[gtid * 4 + 1]) << 8) |
+                    (static_cast<uint32_t>(bytes[gtid * 4 + 2]) << 16) |
+                    (static_cast<uint32_t>(bytes[gtid * 4 + 3]) << 24);
+                INFO("sm " << s << " warp " << w << " lane " << lane);
+                CHECK(got == identity_word(s, w, lane));
+            }
+        }
+    }
+}
+
 void check_identity(const ClCoreHarness& m, uint32_t base) {
     for (uint32_t s = 0; s < kNumSms; s++) {
         for (uint32_t w = 0; w < kWarps; w++) {
@@ -112,7 +139,12 @@ TEST_CASE("ClCoreHarness: four launches on one powered-up instance, over the "
     REQUIRE(m.run(kRunBudget) == ClRunStatus::Completed);
     INFO(m.invariant_error());
     REQUIRE(m.invariant_error().empty());
-    check_identity(m, kBase1);
+    // Read back through the data window — the host's own path — while the
+    // machine sits in DONE, which is exactly the state `host_allow` covers so
+    // that results can be extracted before any reset.
+    check_identity_via_window(m, kBase1);
+    INFO(m.invariant_error());
+    REQUIRE(m.invariant_error().empty());
     CHECK(m.kernel_cycles() > 0);
 
     // ---- launch 2: the §6.3 relaunch sweep, with NO explicit reset ---------

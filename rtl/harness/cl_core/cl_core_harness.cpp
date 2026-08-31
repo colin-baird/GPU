@@ -93,6 +93,11 @@ ClCoreHarness::ClCoreHarness(int fixed_mem_latency_cycles,
         cfg.rd_latency =
             fixed_mem_latency_cycles + kLatencySkewCycles * channel;
         cfg.b_latency = 2 + channel;
+        // Port 0 is the one the host data window shares with SM 0 channel 0
+        // through `hbm_port_mux`, so its monitor takes the two-master ID rule
+        // and the AXI3 burst shapes the window's chopper emits. Every other
+        // port stays strict.
+        cfg.muxed_port = (p == 0);
         bfm_.push_back(
             std::make_unique<rtl_tb::Axi3Slave<rtl_tb::Axi3PortView>>(view_[p],
                                                                       cfg));
@@ -187,6 +192,11 @@ void ClCoreHarness::sample_slow() {
     ld_wready_s_ = dut_.ld_wready != 0;
     ld_bvalid_s_ = dut_.ld_bvalid != 0;
     ld_bresp_s_ = dut_.ld_bresp;
+    ld_arready_s_ = dut_.ld_arready != 0;
+    ld_rvalid_s_ = dut_.ld_rvalid != 0;
+    ld_rlast_s_ = dut_.ld_rlast != 0;
+    ld_rresp_s_ = dut_.ld_rresp;
+    for (uint32_t w = 0; w < kBeatWords; w++) ld_rdata_s_[w] = dut_.ld_rdata[w];
 }
 
 void ClCoreHarness::quiesce_host() {
@@ -396,6 +406,7 @@ uint32_t ClCoreHarness::load_burst(uint32_t window_addr,
     }
     dut_.ld_wvalid = 0;
     dut_.ld_wlast = 0;
+    dut_.ld_wstrb = 0;
 
     dut_.ld_bready = 1;
     uint32_t resp = 0;
@@ -522,6 +533,189 @@ void ClCoreHarness::load_lookup_table(const std::string& path) {
 void ClCoreHarness::write_mem(uint32_t base_addr, const uint8_t* data,
                               std::size_t len) {
     store_->write(base_addr, data, len);
+}
+
+// ===========================================================================
+// The HBM data window
+//
+// The host's own path to external memory: dma_pcis bursts above the window
+// bit, chopped by `host_data_bridge` into AXI3 sub-bursts on the port it
+// shares with SM 0 channel 0. Byte granularity comes from WSTRB on the head
+// and tail beats; the middle of a transfer is fully strobed.
+// ===========================================================================
+
+uint32_t ClCoreHarness::window_write_burst(uint64_t addr, const uint8_t* data,
+                                           const uint8_t* mask,
+                                           uint32_t beats) {
+    dut_.ld_awvalid = 1;
+    dut_.ld_awaddr = (1ull << kWindowBit) | addr;
+    dut_.ld_awlen = static_cast<uint8_t>(beats - 1);
+    bool aw_done = false;
+    for (int g = 0; g < kHandshakeSlowCycles && !aw_done; g++) {
+        slow_cycle();
+        aw_done = ld_awready_s_;
+    }
+    dut_.ld_awvalid = 0;
+    dut_.ld_awaddr = 0;
+    if (!aw_done) {
+        fail("the data window's AW channel never became ready");
+        return 0;
+    }
+
+    for (uint32_t b = 0; b < beats; b++) {
+        const uint8_t* beat = data + static_cast<std::size_t>(b) * kWindowBeatBytes;
+        const uint8_t* mbeat = mask + static_cast<std::size_t>(b) * kWindowBeatBytes;
+        uint64_t strb = 0;
+        for (uint32_t w = 0; w < kBeatWords; w++) {
+            uint32_t word = 0;
+            for (uint32_t byte = 0; byte < 4; byte++) {
+                const uint32_t i = w * 4 + byte;
+                word |= static_cast<uint32_t>(beat[i]) << (8u * byte);
+                if (mbeat[i] != 0) strb |= 1ull << i;
+            }
+            dut_.ld_wdata[w] = word;
+        }
+        dut_.ld_wstrb = strb;
+        dut_.ld_wlast = (b == beats - 1) ? 1 : 0;
+        dut_.ld_wvalid = 1;
+        bool w_done = false;
+        for (int g = 0; g < kHandshakeSlowCycles && !w_done; g++) {
+            slow_cycle();
+            w_done = ld_wready_s_;
+        }
+        if (!w_done) {
+            dut_.ld_wvalid = 0;
+            dut_.ld_wlast = 0;
+            fail("the data window's W channel never took a beat");
+            return 0;
+        }
+    }
+    dut_.ld_wvalid = 0;
+    dut_.ld_wlast = 0;
+    dut_.ld_wstrb = 0;
+
+    dut_.ld_bready = 1;
+    uint32_t resp = 0;
+    bool b_done = false;
+    for (int g = 0; g < kHandshakeSlowCycles && !b_done; g++) {
+        slow_cycle();
+        if (ld_bvalid_s_) {
+            resp = ld_bresp_s_;
+            b_done = true;
+        }
+    }
+    dut_.ld_bready = 0;
+    if (!b_done) fail("the data window's B channel never answered a burst");
+    return resp;
+}
+
+uint32_t ClCoreHarness::window_read_burst(uint64_t addr, uint8_t* out,
+                                          uint32_t beats) {
+    dut_.ld_arvalid = 1;
+    dut_.ld_araddr = (1ull << kWindowBit) | addr;
+    dut_.ld_arlen = static_cast<uint8_t>(beats - 1);
+    bool ar_done = false;
+    for (int g = 0; g < kHandshakeSlowCycles && !ar_done; g++) {
+        slow_cycle();
+        ar_done = ld_arready_s_;
+    }
+    dut_.ld_arvalid = 0;
+    dut_.ld_araddr = 0;
+    if (!ar_done) {
+        fail("the data window's AR channel never became ready");
+        return 0;
+    }
+
+    dut_.ld_rready = 1;
+    uint32_t resp = 0;
+    uint32_t taken = 0;
+    for (int g = 0; g < kHandshakeSlowCycles && taken < beats; g++) {
+        slow_cycle();
+        if (!ld_rvalid_s_) continue;
+        for (uint32_t w = 0; w < kBeatWords; w++) {
+            const uint32_t word = ld_rdata_s_[w];
+            for (uint32_t byte = 0; byte < 4; byte++) {
+                out[static_cast<std::size_t>(taken) * kWindowBeatBytes +
+                    w * 4 + byte] = static_cast<uint8_t>(word >> (8u * byte));
+            }
+        }
+        if (ld_rresp_s_ > resp) resp = ld_rresp_s_;
+        const bool last = ld_rlast_s_;
+        taken++;
+        if (last && taken != beats) {
+            fail("the data window returned RLAST on the wrong beat");
+        }
+    }
+    dut_.ld_rready = 0;
+    if (taken != beats) fail("the data window's R channel never finished a burst");
+    return resp;
+}
+
+void ClCoreHarness::window_write(uint32_t addr, const uint8_t* data,
+                                 uint32_t len) {
+    if (len == 0) return;
+    const uint64_t lo = static_cast<uint64_t>(addr);
+    const uint64_t hi = lo + len;
+    const uint64_t base = lo & ~static_cast<uint64_t>(kWindowBeatBytes - 1);
+    const uint64_t top =
+        (hi + kWindowBeatBytes - 1) & ~static_cast<uint64_t>(kWindowBeatBytes - 1);
+    const uint64_t total = (top - base) / kWindowBeatBytes;
+
+    for (uint64_t first = 0; first < total; first += kMaxBurstBeats) {
+        const uint64_t left = total - first;
+        const uint32_t beats = static_cast<uint32_t>(
+            (left < kMaxBurstBeats) ? left : kMaxBurstBeats);
+        std::vector<uint8_t> buf(static_cast<std::size_t>(beats) * kWindowBeatBytes, 0);
+        std::vector<uint8_t> mask(buf.size(), 0);
+        const uint64_t burst_base = base + first * kWindowBeatBytes;
+        for (std::size_t i = 0; i < buf.size(); i++) {
+            const uint64_t a = burst_base + i;
+            if (a < lo || a >= hi) continue;
+            buf[i] = data[a - lo];
+            mask[i] = 1;
+        }
+        if (window_write_burst(burst_base, buf.data(), mask.data(), beats) != 0u) {
+            fail("the HBM data window answered a write with an error");
+            return;
+        }
+    }
+}
+
+std::vector<uint8_t> ClCoreHarness::window_read(uint32_t addr, uint32_t len) {
+    std::vector<uint8_t> out(len);
+    if (len == 0) return out;
+    const uint64_t lo = static_cast<uint64_t>(addr);
+    const uint64_t hi = lo + len;
+    const uint64_t base = lo & ~static_cast<uint64_t>(kWindowBeatBytes - 1);
+    const uint64_t top =
+        (hi + kWindowBeatBytes - 1) & ~static_cast<uint64_t>(kWindowBeatBytes - 1);
+    const uint64_t total = (top - base) / kWindowBeatBytes;
+
+    for (uint64_t first = 0; first < total; first += kMaxBurstBeats) {
+        const uint64_t left = total - first;
+        const uint32_t beats = static_cast<uint32_t>(
+            (left < kMaxBurstBeats) ? left : kMaxBurstBeats);
+        std::vector<uint8_t> buf(static_cast<std::size_t>(beats) * kWindowBeatBytes, 0);
+        const uint64_t burst_base = base + first * kWindowBeatBytes;
+        if (window_read_burst(burst_base, buf.data(), beats) != 0u) {
+            fail("the HBM data window answered a read with an error");
+            return out;
+        }
+        for (std::size_t i = 0; i < buf.size(); i++) {
+            const uint64_t a = burst_base + i;
+            if (a < lo || a >= hi) continue;
+            out[static_cast<std::size_t>(a - lo)] = buf[i];
+        }
+    }
+    return out;
+}
+
+uint32_t ClCoreHarness::window_read_word(uint32_t addr) {
+    const std::vector<uint8_t> bytes = window_read(addr, 4);
+    return static_cast<uint32_t>(bytes[0]) |
+           (static_cast<uint32_t>(bytes[1]) << 8) |
+           (static_cast<uint32_t>(bytes[2]) << 16) |
+           (static_cast<uint32_t>(bytes[3]) << 24);
 }
 
 void ClCoreHarness::preload_args(const std::array<uint32_t, kNumArgs>& args) {

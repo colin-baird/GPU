@@ -28,7 +28,15 @@
   decode), the whole §2.3.3 image survives reset as §6.6 states, and the CL runner loads it once
   per machine — every later SFU-using chain launch is a persistence witness. SYNTH-PENDING on
   the owed P40/P42 refits (mlab gates 0 → 9).
-- **Next**: the Vivado fits (F5), then Track D (vendor CL wrapper, HDK flow).
+- **B3 BUILT** (the last unbuilt piece of our own RTL): the §6.7 HBM data window — `load_router`
+  (two-window dma_pcis demux at bit 36), `host_data_bridge` (AXI4-512 ↔ AXI3-256 with the burst
+  chopper and admission-screened SLVERR discard), `hbm_port_mux` (drain-driven owner mux on
+  SM 0 channel 0's port; §6.7's exclusive-access rule enforced at admission). The round-trip
+  smoke stages data in and extracts results through the window; the BFM's `muxed_port` monitor
+  stands guard on the one-ID-in-flight property. Three review-caught arbitration/CDC defects
+  fixed pre-commit (Test-Yield Log). Windows OPEN, Vivado probes SYNTH-PENDING.
+- **Next**: the Vivado fits (F5), then Track D (vendor CL wrapper, HDK flow) — the wrapper now
+  reduces to the shell, the HBM IP + MMCM, and stock width-conversion into the data window.
 
 ## Goal
 

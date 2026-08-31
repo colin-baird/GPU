@@ -47,6 +47,9 @@ inline uint32_t or_(uint32_t rd, uint32_t rs1, uint32_t rs2) {
 inline uint32_t mul(uint32_t rd, uint32_t rs1, uint32_t rs2) {
     return r_type(0x01, rs2, rs1, 0, rd, 0x33);
 }
+inline uint32_t lw(uint32_t rd, uint32_t rs1, int32_t imm) {
+    return i_type(imm, rs1, 2, rd, 0x03);
+}
 inline uint32_t sw(uint32_t rs2, uint32_t rs1, int32_t imm) {
     return s_type(imm, rs2, rs1, 2, 0x23);
 }

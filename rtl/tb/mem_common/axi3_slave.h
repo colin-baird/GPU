@@ -37,22 +37,44 @@
 //     compare, on top of the monitor below.
 //
 // WHAT THE MODEL ENFORCES (first violation latched into `error`):
-//   - the A-I1 monitor: an AR whose line overlaps any write that is
+//   - the A-I1 monitor: an AR whose byte range overlaps any write that is
 //     accepted-but-not-yet-BRESP-handshaken is an ordering violation — the
 //     checkable form of "AXI3 promises nothing between a read and a prior
 //     write";
-//   - the A-I2 monitor: every AR/AW/W carries the single constant ID;
-//   - the A-I3 monitor: AxLEN == kBeats-1, AxSIZE == log2(beat bytes),
-//     AxBURST == INCR, line-aligned addresses;
+//   - the A-I2 monitor: the port's ID discipline, in one of TWO modes (below);
+//   - the A-I3 monitor: AxSIZE == log2(beat bytes), AxBURST == INCR, and the
+//     burst shape the port's mode allows;
 //   - the AXI valid-held rule: a valid channel's payload is stable and
 //     valid stays asserted until the handshake, on AR, AW and W;
 //   - WLAST exactly on a burst's final beat.
 //
+// THE TWO PORT MODES (`Axi3Config::muxed_port`, default false = STRICT):
+//
+//   STRICT — the ordinary port, driven by exactly one `avl_axi3_bridge`.
+//     A-I2 in its original form: ONE constant ID for the port's whole life,
+//     any other ID is a violation. A-I3 in its original form: every burst is
+//     one §5.6.1 line — AxLEN == kBeats-1 at a line-aligned address.
+//
+//   MUXED — the ONE port the host data window shares with SM 0 channel 0
+//     through `hbm_port_mux`. Two masters drive it, each with its own
+//     constant ID, and the mux hands the port over only at idle — so A-I2
+//     becomes: the ID may change ONLY while nothing is outstanding in either
+//     direction (no read job, no open or un-BRESP'd write). An ID change with
+//     anything in flight is still a violation, which is exactly the property
+//     the mux's grant rule is supposed to guarantee. A-I3 relaxes PER
+//     MASTER, keyed on the ID: a burst carrying `line_id` (the bridge's
+//     constant, all-zero) keeps the strict §5.6.1 line shape — sharing the
+//     port must not relax the bridge's own contract — while any other ID
+//     gets the AXI3 rules the host bridge's burst chopper obeys: 1..16
+//     beats, beat-aligned, INCR, no 4 KB boundary crossing. The other 31
+//     ports stay strict for every burst.
+//
 // LIMITS (documented, deliberate): one outstanding-ID universe — the model
 // asserts A-I2 rather than modeling per-ID reordering, because no ID
-// plurality exists above this seam; R bursts are returned whole (AXI3
-// permits read-data interleaving across IDs, which a one-ID port cannot
-// exhibit); write data interleaving (WID plurality) is likewise out.
+// plurality is ever IN FLIGHT at this seam, in either mode; R bursts are
+// returned whole (AXI3 permits read-data interleaving across IDs, which a
+// one-ID-at-a-time port cannot exhibit); write data interleaving (WID
+// plurality) is likewise out.
 #pragma once
 
 #include "avalon_slave.h"  // rtl_tb::pattern_word, kBeats, kAvlWords, ...
@@ -64,6 +86,7 @@
 #include <map>
 #include <random>
 #include <string>
+#include <vector>
 
 namespace rtl_tb {
 
@@ -73,6 +96,13 @@ struct Axi3Config {
     int rd_latency = 4;   // fast cycles from AR acceptance to first R beat
     int rd_gap_pct = 0;   // inter-beat gap density on R
     int b_latency = 4;    // fast cycles from burst completion to BRESP
+    // The port is shared by two masters through `hbm_port_mux` — see THE TWO
+    // PORT MODES in the header. Leave it false for every ordinary port.
+    bool muxed_port = false;
+    // On a muxed port: the LINE master's constant ID (`avl_axi3_bridge`
+    // drives all-zero). Its bursts keep the strict §5.6.1 line shape; only
+    // the other master's get the relaxed AXI3 rules.
+    uint32_t line_id = 0;
 };
 
 // The scalar AXI3 face for a DUT whose AXI ports are (SM, channel) PLANES
@@ -114,11 +144,13 @@ struct Axi3PortView {
     uint8_t  axi_bid = 0;
 };
 
-// One accepted write burst, exposed for TB censuses.
+// One accepted write burst, exposed for TB censuses. The burst is 1..16 beats
+// on a muxed port and always kBeats on a strict one, so the payload is sized
+// at capture rather than fixed.
 struct AcceptedWrite {
     uint64_t addr = 0;
-    std::array<uint32_t, kLineWords> data{};
-    std::array<uint32_t, kBeats> strb{};
+    std::vector<uint32_t> data;   // beats * kAvlWords words
+    std::vector<uint32_t> strb;   // one strobe word per beat
 };
 
 template <typename Dut>
@@ -172,8 +204,9 @@ public:
         [this](uint64_t addr) -> uint8_t {
             const auto it = mem.find(addr);
             if (it != mem.end()) return it->second;
-            // Every burst on this port is line-aligned (the A-I3 monitor), so
-            // a byte's line base, beat and word follow from its address.
+            // The background is a pure function of the BYTE address — its
+            // containing line base, beat and word — so it reads the same
+            // whatever burst shape reaches it.
             const uint64_t line_bytes =
                 static_cast<uint64_t>(kBeats) * kBeatBytes;
             const uint64_t off = addr % line_bytes;
@@ -230,7 +263,7 @@ public:
                     dut.axi_rdata[w] = job.line[static_cast<size_t>(
                         job.beat * kAvlWords + w)];
                 }
-                dut.axi_rlast = (job.beat == kBeats - 1) ? 1 : 0;
+                dut.axi_rlast = (job.beat == job.beats - 1) ? 1 : 0;
                 dut.axi_rid = static_cast<uint8_t>(id_value_);
                 dut.axi_rresp = 0;
             }
@@ -267,11 +300,11 @@ public:
         if (r_firing_ && dut.axi_rready) {
             RdJob& job = rd_jobs_.front();
             job.beat++;
-            if (job.beat == kBeats) rd_jobs_.pop_front();
+            if (job.beat == job.beats) rd_jobs_.pop_front();
         }
         if (b_firing_ && dut.axi_bready) {
             bresp_q_.pop_front();
-            outstanding_wr_lines_.pop_front();
+            outstanding_wr_.pop_front();
             bresps_sent++;
             inject_slverr_next_b = false;
         }
@@ -279,24 +312,36 @@ public:
     }
 
     // Outstanding-but-not-yet-BRESP-handshaken write count (TB assertions).
-    size_t writes_outstanding() const { return outstanding_wr_lines_.size(); }
+    size_t writes_outstanding() const { return outstanding_wr_.size(); }
 
 private:
     struct RdJob {
         uint64_t addr = 0;
         int latency = 0;
         int beat = 0;
-        std::array<uint32_t, kLineWords> line{};
+        int beats = 0;
+        std::vector<uint32_t> line;
     };
 
     // An open write burst: AW and W arrive independently (separate CDC
-    // FIFOs in the DUT), matched here oldest-first.
+    // FIFOs in the DUT), matched here oldest-first. The beat count comes from
+    // AWLEN when the AW has landed and from WLAST otherwise, so a leading W
+    // stream is still assembled correctly.
     struct WrBurst {
         bool have_aw = false;
         uint64_t addr = 0;
+        int beats_expected = 0;
+        bool w_closed = false;
         int beats = 0;
-        std::array<uint32_t, kLineWords> data{};
-        std::array<uint32_t, kBeats> strb{};
+        std::vector<uint32_t> data;
+        std::vector<uint32_t> strb;
+    };
+
+    // A write that has landed in memory but whose BRESP has not been
+    // handshaken: the byte range the A-I1 monitor screens reads against.
+    struct WrRange {
+        uint64_t lo = 0;
+        uint64_t hi = 0;   // exclusive
     };
 
     struct CmdSnap {
@@ -356,26 +401,52 @@ private:
     }
 
     void check_cmd_shape(const char* ch, const CmdSnap& s) {
-        if (s.len != static_cast<uint32_t>(kBeats - 1)) {
-            fail(std::string(ch) + ": AxLEN is not LINE_BEATS-1");
-        }
         if (s.size != log2u(kBeatBytes)) {
             fail(std::string(ch) + ": AxSIZE is not the beat width");
         }
         if (s.burst != 1u) fail(std::string(ch) + ": AxBURST is not INCR");
-        if ((s.addr % (static_cast<uint64_t>(kBeats) * kBeatBytes)) != 0) {
-            fail(std::string(ch) + ": address is not line-aligned");
+        if (cfg.muxed_port && s.id != cfg.line_id) {
+            // The HOST master's bursts (any ID but `line_id`): the AXI3 rules
+            // the burst chopper obeys, and nothing narrower. The line
+            // master's own bursts fall through to the strict branch — sharing
+            // the port must not relax the §5.6.1 line rule for the bridge.
+            if (s.len > 15u) fail(std::string(ch) + ": AxLEN exceeds AXI3's 16 beats");
+            if ((s.addr % kBeatBytes) != 0) {
+                fail(std::string(ch) + ": address is not beat-aligned");
+            }
+            const uint64_t bytes = static_cast<uint64_t>(s.len + 1u) * kBeatBytes;
+            if ((s.addr / 4096u) != ((s.addr + bytes - 1u) / 4096u)) {
+                fail(std::string(ch) + ": burst crosses a 4 KB boundary");
+            }
+        } else {
+            if (s.len != static_cast<uint32_t>(kBeats - 1)) {
+                fail(std::string(ch) + ": AxLEN is not LINE_BEATS-1");
+            }
+            if ((s.addr % (static_cast<uint64_t>(kBeats) * kBeatBytes)) != 0) {
+                fail(std::string(ch) + ": address is not line-aligned");
+            }
         }
         check_id(ch, s.id);
     }
 
-    // A-I2: one constant ID for everything on this port.
+    // Nothing outstanding in either direction — the only moment a muxed port
+    // may legally change hands, and so the only moment its ID may change.
+    bool port_quiet() const {
+        return rd_jobs_.empty() && open_writes_.empty() && bresp_q_.empty() &&
+               outstanding_wr_.empty();
+    }
+
+    // A-I2, in the mode this port was configured for (see THE TWO PORT MODES).
     void check_id(const char* ch, uint32_t id) {
         if (!id_seen_) {
             id_seen_ = true;
             id_value_ = id;
         } else if (id != id_value_) {
-            fail(std::string(ch) + ": more than one ID on this port");
+            if (cfg.muxed_port && port_quiet()) {
+                id_value_ = id;
+            } else {
+                fail(std::string(ch) + ": more than one ID on this port");
+            }
         }
     }
 
@@ -385,24 +456,24 @@ private:
         return r;
     }
 
-    uint64_t line_of(uint64_t addr) const {
-        return addr / (static_cast<uint64_t>(kBeats) * kBeatBytes);
-    }
-
     void accept_ar() {
         const CmdSnap s = snap_ar();
         check_cmd_shape("AR", s);
-        // The A-I1 monitor: no same-line write may be outstanding.
-        for (uint64_t l : outstanding_wr_lines_) {
-            if (l == line_of(s.addr)) {
-                fail("AR: read issued while a same-line write is outstanding "
+        const int beats = static_cast<int>(s.len) + 1;
+        const uint64_t hi = s.addr + static_cast<uint64_t>(beats) * kBeatBytes;
+        // The A-I1 monitor: no overlapping write may be outstanding.
+        for (const WrRange& r : outstanding_wr_) {
+            if (s.addr < r.hi && r.lo < hi) {
+                fail("AR: read issued while an overlapping write is outstanding "
                      "(A-I1 hold violated)");
             }
         }
         RdJob job;
         job.addr = s.addr;
+        job.beats = beats;
         job.latency = cfg.rd_latency + static_cast<int>(rng() % 4u);
-        for (int b = 0; b < kBeats; b++) {
+        job.line.resize(static_cast<size_t>(beats) * kAvlWords);
+        for (int b = 0; b < beats; b++) {
             for (int w = 0; w < kAvlWords; w++) {
                 job.line[static_cast<size_t>(b * kAvlWords + w)] =
                     read_word(s.addr, b, w);
@@ -415,12 +486,14 @@ private:
     void accept_aw() {
         const CmdSnap s = snap_aw();
         check_cmd_shape("AW", s);
+        const int beats = static_cast<int>(s.len) + 1;
         // Attach to the oldest AW-less open burst (leading W), else open.
         bool attached = false;
         for (WrBurst& b : open_writes_) {
             if (!b.have_aw) {
                 b.have_aw = true;
                 b.addr = s.addr;
+                b.beats_expected = beats;
                 attached = true;
                 break;
             }
@@ -429,6 +502,7 @@ private:
             WrBurst b;
             b.have_aw = true;
             b.addr = s.addr;
+            b.beats_expected = beats;
             open_writes_.push_back(b);
         }
         try_complete_write();
@@ -437,10 +511,11 @@ private:
     void accept_w() {
         const CmdSnap s = snap_w();
         check_id("W", s.id);
-        // Attach to the oldest beat-incomplete burst, else open one.
+        // Attach to the oldest burst whose W stream is still open, else open
+        // one (a leading W, before its AW).
         WrBurst* target = nullptr;
         for (WrBurst& b : open_writes_) {
-            if (b.beats < kBeats) {
+            if (!b.w_closed) {
                 target = &b;
                 break;
             }
@@ -449,16 +524,25 @@ private:
             open_writes_.push_back(WrBurst{});
             target = &open_writes_.back();
         }
-        const bool want_last = (target->beats == kBeats - 1);
-        if ((s.wlast != 0) != want_last) {
-            fail("W: WLAST not aligned with the burst's final beat");
+        if (target->have_aw) {
+            if (target->beats >= target->beats_expected) {
+                fail("W: more beats than AWLEN promised");
+                return;
+            }
+            const bool want_last = (target->beats == target->beats_expected - 1);
+            if ((s.wlast != 0) != want_last) {
+                fail("W: WLAST not aligned with the burst's final beat");
+            }
         }
+        target->data.resize(static_cast<size_t>(target->beats + 1) * kAvlWords);
+        target->strb.resize(static_cast<size_t>(target->beats + 1));
         for (int w = 0; w < kAvlWords; w++) {
             target->data[static_cast<size_t>(target->beats * kAvlWords + w)] =
                 s.wdata[static_cast<size_t>(w)];
         }
         target->strb[static_cast<size_t>(target->beats)] = s.wstrb;
         target->beats++;
+        if (s.wlast != 0) target->w_closed = true;
         try_complete_write();
     }
 
@@ -470,8 +554,13 @@ private:
     void try_complete_write() {
         while (!open_writes_.empty()) {
             WrBurst& b = open_writes_.front();
-            if (!b.have_aw || b.beats < kBeats) return;
-            for (int beat = 0; beat < kBeats; beat++) {
+            if (!b.have_aw || !b.w_closed) return;
+            if (b.beats != b.beats_expected) {
+                fail("W: beat count does not match AWLEN");
+                open_writes_.pop_front();
+                continue;
+            }
+            for (int beat = 0; beat < b.beats; beat++) {
                 for (uint32_t byte = 0; byte < kBeatBytes; byte++) {
                     if (((b.strb[static_cast<size_t>(beat)] >> byte) & 1u) == 0u) continue;
                     const uint32_t word =
@@ -486,7 +575,10 @@ private:
             rec.data = b.data;
             rec.strb = b.strb;
             completed_writes.push_back(rec);
-            outstanding_wr_lines_.push_back(line_of(b.addr));
+            WrRange range;
+            range.lo = b.addr;
+            range.hi = b.addr + static_cast<uint64_t>(b.beats) * kBeatBytes;
+            outstanding_wr_.push_back(range);
             bresp_q_.push_back(cycle_ + static_cast<uint64_t>(cfg.b_latency) +
                                (rng() % 3u));
             open_writes_.pop_front();
@@ -511,8 +603,8 @@ private:
 
     std::deque<RdJob> rd_jobs_;
     std::deque<WrBurst> open_writes_;
-    std::deque<uint64_t> bresp_q_;              // due cycles, in AW order
-    std::deque<uint64_t> outstanding_wr_lines_; // lines awaiting B handshake
+    std::deque<uint64_t> bresp_q_;        // due cycles, in AW order
+    std::deque<WrRange>  outstanding_wr_; // ranges awaiting a B handshake
 
     bool id_seen_ = false;
     uint32_t id_value_ = 0;
