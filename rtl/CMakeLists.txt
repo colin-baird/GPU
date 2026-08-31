@@ -3286,3 +3286,53 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
         add_test(NAME rtl_tb_sm_top_x${xmode} COMMAND ${_tb_smt})
     endforeach()
 endif()
+
+# --- The F2 memory path (spec 5.6.2): avl_axi3_bridge and its CDC members ---
+# The per-channel Avalon->AXI3 adapter below mem_port_splitter's channel
+# planes, plus the two new tree members it forces: the dual-clock RAM wrapper
+# (prim_ram_sdp_dc) and the Gray-pointer async FIFO (fifo_async) with its
+# sync_2ff crossings. Fit home is the Vivado xcku5p flow (the multi-SM tree);
+# none of these enter the single-SM Cyclone V build.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME prim_ram_sdp_dc TOP prim_ram_sdp_dc
+                 FLIST prim_ram_sdp_dc.f)
+    add_rtl_unit(NAME sync_2ff TOP sync_2ff FLIST sync_2ff.f)
+    add_rtl_unit(NAME fifo_async TOP fifo_async FLIST fifo_async.f)
+    # The narrowest consumer shape (the B-event crossing: WIDTH=1) takes the
+    # degenerate-width elaboration paths, so it must stay lint-clean too.
+    add_rtl_unit(NAME fifo_async_narrow TOP fifo_async FLIST fifo_async.f
+                 VFLAGS -GWIDTH=1 -GDEPTH=16)
+    # The deployment shape (slice remap on, 34-bit AXI addresses).
+    add_rtl_unit(NAME avl_axi3_bridge TOP avl_axi3_bridge
+                 FLIST avl_axi3_bridge.f)
+    # The local-harness shape: zero-extended passthrough addressing (the
+    # remap generate arm folds away; the slice ports become the unused sink).
+    add_rtl_unit(NAME avl_axi3_bridge_passthru TOP avl_axi3_bridge
+                 FLIST avl_axi3_bridge.f VFLAGS -GSLICE_REMAP=0)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # The bridge's bring-up smoke (rtl/CLAUDE.md's settle-first rule — the
+    # unit opens an exploration window; directed L1 + SVA + mutation arms are
+    # owed at settle). Every expectation is hand-derived from the module's
+    # stated contract A-I1..A-I7 and the AXI3 ordering rules — the unit has no
+    # sim counterpart. TWO REAL CLOCKS at the deployment ratio 250:450 (5:9),
+    # so the CDC crossings drift through every phase alignment. Built in the
+    # passthrough addressing shape (-GSLICE_REMAP=0): the TB's Avalon
+    # addresses reach the AXI3 slave model unchanged. Both X modes (rule 5).
+    rtl_read_filelist(_BRIDGE_FILES avl_axi3_bridge.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_brg tb_rtl_avl_axi3_bridge_x${xmode})
+        add_executable(${_tb_brg} tb/avl_axi3_bridge/tb_avl_axi3_bridge.cpp)
+        target_link_libraries(${_tb_brg} PRIVATE catch_main)
+        target_include_directories(${_tb_brg} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common)
+        verilate(${_tb_brg}
+                 SOURCES ${_BRIDGE_FILES}
+                 TOP_MODULE avl_axi3_bridge
+                 PREFIX Vavl_axi3_bridge
+                 VERILATOR_ARGS -Wall --assert -GSLICE_REMAP=0
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_avl_axi3_bridge_x${xmode} COMMAND ${_tb_brg})
+    endforeach()
+endif()

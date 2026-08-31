@@ -11,7 +11,13 @@ fit the DE-10 Nano?"
 > build this document budgets; their physical home is the Vivado xcku5p flow
 > (the splitter's standalone probe is owed — see `/UNTESTED.md` — and its
 > census will join `rtl/synth/vivado/README.md` when it lands). No row here
-> moves when they change.
+> moves when they change. The same scope rule covers the F2 memory-path units
+> (spec §5.6.2): `avl_axi3_bridge`, `common/fifo_async`, `common/sync_2ff`
+> and the **`prim/prim_ram_sdp_dc` wrapper** — the dual-clock wrapper has
+> ZERO Cyclone V instances, so contract rule 2's budget-update obligation for
+> a new wrapper is discharged by this note; its artifact-3 fit assertion is a
+> Vivado probe (SYNTH-PENDING, `/UNTESTED.md`) and its census likewise lands
+> in `rtl/synth/vivado/README.md`.
 
 > **Caveat — read first.** Every M10K count here — and every DSP-block count
 > in the [DSP budget](#dsp-budget) section below — is an **estimate from

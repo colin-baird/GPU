@@ -108,11 +108,15 @@ shaped by this fabric:
   release. **BRESP on the AXI3 port is the eventual pulse source** — the
   per-channel adapter's one job on the completion path; locally the harness
   slave models pulse at final-beat commit.
-- **F2-era work, out of scope for the local tree**: the Avalon→AXI3 adapter
-  and 250↔450 MHz CDC per channel below the splitter (with the BRESP-driven
-  `wr_complete` and RREADY-based response backpressure that come with them),
-  shell integration (HBM IP instantiation, monitor pass-through, `dma_pcis`
-  host path), SLR pblocking, and the HDK's pinned Vivado version.
+- **The Avalon→AXI3 adapter and CDC are now built in the local tree**
+  (`rtl/core/avl_axi3_bridge.sv`, spec §5.6.2): the per-channel protocol
+  bridge with the SM↔AXI clock crossing, the BRESP-driven `wr_complete`, the
+  same-address read-after-write hold that AXI3 does not provide, and RREADY
+  held high behind a guaranteed-accept response crossing. The remaining
+  **F2-era work, out of scope for the local tree**: shell integration (HBM
+  IP instantiation, monitor pass-through, `dma_pcis` host path), SLR
+  pblocking, and the HDK's pinned Vivado version. The bring-up plan for all
+  of it is `project-plans/warmly-wading-whimbrel.md`.
 
 ## Roofline (why 8 SMs, and what memory bandwidth buys)
 
