@@ -13,12 +13,20 @@
   PANIC_PC unavailable for issue-side faults (`UNTESTED.md`).
 - **Track C**: the slice-map CSRs and the bridge's remap arm are built (identity default);
   behavioral coverage of the remap shape is owed.
-- **Track F**: F1 (BFM) and F2 (`cl_core` + the host-faithful bench) built; F3's core is proven —
-  the `tb/cl_core/` lifecycle chain runs FIVE launches on one powered-up instance (relaunch,
-  GPR-zero witness, panic + recovery). Still owed: the GPT-2 chain dress rehearsal over this
-  surface (needs the harness-library/runner integration), F4's settle-phase collateral, F5 fits.
-- **Next**: the `cl_core` harness library + fpga-runner-shaped launch path (E1's local twin), the
-  Vivado fits (F5), then Track D (vendor CL wrapper, HDK flow).
+- **Track F**: F1 (BFM) and F2 (`cl_core` + the host-faithful bench) built; F3 is DONE through
+  its top rung — the `tb/cl_core/` lifecycle chain runs FIVE launches on one powered-up instance
+  (relaunch, GPR-zero witness, panic + recovery), and the DRESS REHEARSAL ran: all three flagship
+  GPT-2 synthetic chains (18 / 165 / 271 launches) bit-exact through one instance over the
+  CSR/load surface via `--rtl-cl`. Still owed: F4's settle-phase collateral, F5 fits, the
+  real-weights chains as explicit long runs.
+- **E1's local twin LANDED**: `rtl/harness/cl_core/` (`ClCoreHarness`, the persistent multi-launch
+  host driver at the NUM_SMS=1 elaboration) + `tests/common/cl_launch_runner.h` + the flagships'
+  `--rtl-cl` mode. The rehearsal found a second machine defect no status check could see:
+  `sfu_unit`'s descriptor file is cleared by `CTRL.RESET` against §6.6's persistence clause
+  (caught by the stage goldens alone; the runner reloads the SFU image per launch as the
+  workaround; un-reset `desc_q` vs amend §6.6 is an open user call, see `UNTESTED.md`).
+- **Next**: the Vivado fits (F5), then Track D (vendor CL wrapper, HDK flow); the desc_q/§6.6
+  resolution whenever the user rules.
 
 ## Goal
 

@@ -1452,14 +1452,32 @@ Same unset-environment convention.
 Setting `GPU_SIM_LAUNCH_DUMP=1` reduces the same idea to its smallest useful
 form: one line per launch, `LAUNCH <elf-path> cycles=<n> status=<ok|timeout|panic>`,
 carrying no `Stats` at all. It is emitted by **every launch runner**, not just
-`run_launch()` — the RTL runner (`tests/common/rtl_launch_runner.h`, selected by
-a GPT-2 flagship bench's `--rtl`) emits the identical line from the same helper,
-so a chain run on the simulator and the same chain run on the Verilated SM
-correlate launch for launch and their cycle columns diff directly. `status` is
-`panic` on an EBREAK/fault, `ok` when every resident warp drained, and `timeout`
-otherwise; on the RTL arm a launch that fails also prints an `RTL_LAUNCH_FAIL`
-block naming the harness's standing-invariant verdict, the latched panic record
-and every warp's fetch PC. Same unset-environment convention.
+`run_launch()` — both RTL runners emit the identical line from the same helper,
+so a chain run on the simulator and the same chain run on either Verilated
+machine correlate launch for launch and their cycle columns diff directly:
+
+| Runner | Selected by | `cycles` is |
+|--------|-------------|-------------|
+| `run_launch()` (`tests/common/launch_sequencer.h`) | the default | the timing model's `cycle_count()` |
+| `tests/common/rtl_launch_runner.h` | a GPT-2 flagship bench's `--rtl` | the harness's own count from the launch pulse, on a fresh `sm_top` instance per launch |
+| `tests/common/cl_launch_runner.h` | a GPT-2 flagship bench's `--rtl-cl` | the hardware `CYCLE_LO`/`CYCLE_HI` launch→DONE count, on one persistent `cl_core` instance for the whole chain |
+
+`status` is `panic` on an EBREAK/fault, `ok` when every resident warp drained,
+and `timeout` otherwise. A failed launch also prints a stderr failure block, one
+per RTL arm:
+
+- `--rtl` prints `RTL_LAUNCH_FAIL <verdict> <elf> cycles=<n>` followed by the
+  harness's standing-invariant verdict, the latched panic record and every
+  warp's fetch PC.
+- `--rtl-cl` prints `CL_LAUNCH_FAIL <verdict> <elf> kernel_cycles=<n>` followed
+  by the invariant verdict and the §6.1.1 panic record (`sm=`, `warp=`,
+  `cause=`, and `pc=` or `pc=none`). There is no fetch-PC line: that witness
+  comes from a Verilator observation probe, and the CL harness drives the host
+  surface only — as a deployment host does. Diagnose a hang on that arm by
+  re-running the same chain under `--rtl`.
+
+`<verdict>` is `PANIC`, `TIMEOUT` or `INVARIANT` on both. Same
+unset-environment convention.
 
 #### Memory system
 

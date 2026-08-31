@@ -1,0 +1,310 @@
+// ============================================================================
+// cl_launch_runner.h — the launch_sequencer.h launch runner that executes a
+// kernel on the Verilated F2 CL core (`rtl_harness::ClCoreHarness`) over the
+// §6.1/§6.7 host surface: CSR pokes on the AXI4-Lite face, images as load-window
+// write bursts, results out of the AXI3 slaves' one shared store.
+//
+// It is the LOCAL TWIN OF THE DEPLOYMENT RUNNER. Its sibling
+// (rtl_launch_runner.h) drives the bare `sm_top` faces a host will never see;
+// this one drives exactly the registers and windows the eventual on-device
+// runner drives, so every host-side sequencing rule the deployment path depends
+// on is exercised here first.
+//
+// ONE PERSISTENT MACHINE FOR THE WHOLE CHAIN — the opposite of the sibling, and
+// the capability under test. `SmTopHarness` is one-launch-per-instance because
+// nothing exists to restore §6.3's zeroed registers, so its runner constructs a
+// fresh harness per launch. `cl_core` has the control plane that does restore
+// them: `soc_csr`'s launch FSM sweeps x1–x31 for every launched warp on EVERY
+// launch, and `CTRL.RESET` runs the §6.6 quiesce → reset → TMEM-zero sequence.
+// So the runner constructs ONE machine and chains every launch of a
+// prefill/decode flagship through it, which puts relaunch, the GPR sweep and
+// the reset sequence under the flagships' bit-exact stage goldens rather than
+// under a smoke test alone. The external memory is the model's own FlatMemory
+// (via `FlatMemoryStore`), so host code between launches reads exactly the bytes
+// the RTL wrote.
+//
+// ONE CHAIN PER PROCESS is the contract that follows: the machine holds
+// architectural state, so it cannot be silently rebuilt for a second chain over
+// a different FlatMemory. A second chain is refused rather than served.
+//
+// Install it with `enable_cl_launches()`; everything downstream — run_launch,
+// run_sequence, and every chain helper built on them — is unchanged.
+//
+// Header-only, C++17. Compiled only where the `cl_core_harness` target exists
+// (Verilator is never a hard dependency of this repository).
+// ============================================================================
+#pragma once
+
+#include "gpu_sim/config.h"
+#include "gpu_sim/elf_loader.h"
+#include "gpu_sim/functional/functional_model.h"
+#include "gpu_sim/functional/memory.h"
+
+#include "cl_core_harness.h"
+#include "flat_memory_store.h"
+#include "launch_sequencer.h"
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace gpu_sim {
+
+// The §2.3.3 SFU image the machine is loaded with. Process-global for the same
+// reason the runner override is: a chain's launch steps carry no image path,
+// and the image is a machine-level constant for the whole chain rather than a
+// per-launch quantity. Empty (the default) skips the load, leaving every
+// descriptor zero — legal for a chain whose kernels use no SFU function.
+//
+// It is deliberately NOT the sibling runner's accessor: sharing one would make
+// either header drag in the other harness's build.
+inline std::string& cl_lookup_table_path() {
+    static std::string path;
+    return path;
+}
+inline void set_cl_lookup_table_path(std::string path) {
+    cl_lookup_table_path() = std::move(path);
+}
+
+namespace cl_launch_detail {
+
+// The CL core's cycle budget, as a multiple of the launch step's. It is larger
+// than the sibling runner's for four compounding reasons:
+//
+//   * everything that scale covers — the RTL transport carries structural pipe
+//     depth the timing model does not, and several units ship registered ranks
+//     beyond their sim mirrors, so an RTL run of a kernel takes measurably more
+//     cycles than the simulator's;
+//   * every external access additionally crosses the §5.6.2 Avalon→AXI3 bridge
+//     and its CDC, whose transport depth no sim-sized budget accounts for;
+//   * the per-channel latency skew is deliberate, so the slowest channel — not
+//     the nominal latency — sets a memory-bound kernel's pace; and
+//   * the budget clock is SLOW CYCLES SINCE THE LAUNCH WRITE, which includes
+//     the host's own AXI-Lite status polling, not just the kernel's execution.
+//
+// A budget is a hang detector, not a performance claim: it is sized so a
+// healthy kernel is never reported as a timeout.
+constexpr uint64_t kClCycleBudgetScale = 3;
+
+// The chain's ONE machine. It is process-global because the launch-runner seam
+// is: a `LaunchRunnerFn` is a plain function pointer carrying no state, while
+// the machine must outlive every launch in the chain.
+//
+// The harness BORROWS the store, so the store is declared first — the order a
+// destruction would have to follow.
+struct ClMachine {
+    std::unique_ptr<FlatMemoryStore> store;
+    std::unique_ptr<rtl_harness::ClCoreHarness> harness;
+    // The FlatMemory the store was bound to, kept for the one-chain-per-process
+    // check below.
+    const FlatMemory* memory = nullptr;
+};
+
+// The machine is deliberately NEVER DESTROYED. Verilator's context is its own
+// static singleton, and a Verilated model destroyed after it aborts the process
+// at exit ("bad/deleted VerilatedContext pointer") — the two teardown orders are
+// unspecified relative to each other. Nothing here holds a resource the OS does
+// not reclaim, so the machine is left standing instead of raced.
+inline ClMachine& cl_machine() {
+    static ClMachine* machine = new ClMachine();
+    return *machine;
+}
+
+// Everything a failed launch can say about itself, on one stderr block: the
+// harness's standing-invariant verdict (a violation means nothing read back
+// afterwards can be trusted) and the §6.1.1 panic registers.
+//
+// There is no per-warp fetch-PC dump here, unlike the sibling. That witness
+// comes from a Verilator observation probe into `fetch_unit`, and this harness
+// drives the host surface only — a deployment host has no such view either, so
+// a hang on this arm is diagnosed by re-running the same chain under `--rtl`.
+inline void report_failure(const rtl_harness::ClCoreHarness& machine,
+                           const std::string& elf_path,
+                           rtl_harness::ClRunStatus status,
+                           uint64_t kernel_cycles) {
+    // Timeout doubles as the invariant-error return, so the verdict is read off
+    // the error string first (`cl_core_harness.h`).
+    const bool invariant = !machine.invariant_error().empty();
+    const char* verdict =
+        status == rtl_harness::ClRunStatus::Panicked ? "PANIC"
+        : invariant                                  ? "INVARIANT"
+                                                     : "TIMEOUT";
+    std::fprintf(stderr, "CL_LAUNCH_FAIL %s %s kernel_cycles=%llu\n", verdict,
+                 elf_path.c_str(),
+                 static_cast<unsigned long long>(kernel_cycles));
+    if (invariant) {
+        std::fprintf(stderr, "  invariant: %s\n",
+                     machine.invariant_error().c_str());
+    }
+    const rtl_harness::ClPanicRecord& panic = machine.panic();
+    if (panic.valid) {
+        std::fprintf(stderr, "  panic: sm=%u warp=%u cause=0x%x", panic.sm,
+                     panic.warp, panic.cause);
+        // PANIC_PC has no pin on the issue-side fault face, so a zero PC means
+        // "no PC was published", never "the fault was at 0".
+        if (panic.has_pc) {
+            std::fprintf(stderr, " pc=0x%x", panic.pc);
+        } else {
+            std::fprintf(stderr, " pc=none");
+        }
+        std::fprintf(stderr, "\n");
+    }
+}
+
+}  // namespace cl_launch_detail
+
+// Runs ONE launch on the Verilated CL core against the model's persistent
+// FlatMemory. Signature-compatible with run_launch(), which is what makes it
+// installable through launch_runner_override().
+//
+// `config` is mutated exactly as run_launch() mutates it (start_pc from the
+// loaded ELF, kernel_args from the step) so a chain that reads either field
+// back sees the same thing on both machines. The functional model's own
+// per-launch state is NOT touched: on this arm the RTL holds the architectural
+// state, and the model is present only for its memory.
+//
+// `trace_options` has no counterpart here — the timing model's trace surface is
+// the simulator's, and `cl_core` publishes none of it.
+//
+// The returned `stats` stays default-constructed. The RTL exposes no §6
+// performance-counter plane, and a synthesized number would be indistinguishable
+// from a measured one at every consumer.
+inline LaunchResult run_launch_cl(FunctionalModel& model, SimConfig& config,
+                                  const LaunchStep& step,
+                                  const TimingTraceOptions& trace_options) {
+    using rtl_harness::ClCoreHarness;
+    using rtl_harness::ClRunStatus;
+    (void)trace_options;
+
+    if (config.num_warps == 0 || config.num_warps > ClCoreHarness::kNumWarps) {
+        throw std::runtime_error(
+            "run_launch_cl: num_warps=" + std::to_string(config.num_warps) +
+            " is outside the elaborated warp count (1.." +
+            std::to_string(ClCoreHarness::kNumWarps) + ")");
+    }
+    // The scratchpad is elaborated, not configured (cl_core_harness.h): a chain
+    // whose config names another geometry would run its kernels on a machine
+    // other than the one its simulator arm models, and a staging map reaching
+    // above the DUT's top aliases silently instead of faulting.
+    if (config.shared_mem_size_words != ClCoreHarness::kSmemWords ||
+        config.shared_mem_banks != ClCoreHarness::kSmemBanks) {
+        throw std::runtime_error(
+            "run_launch_cl: shared_mem_size_words=" +
+            std::to_string(config.shared_mem_size_words) +
+            " x shared_mem_banks=" + std::to_string(config.shared_mem_banks) +
+            " differs from the elaborated scratchpad (" +
+            std::to_string(ClCoreHarness::kSmemWords) + " words x " +
+            std::to_string(ClCoreHarness::kSmemBanks) + " banks)");
+    }
+    // `Axi3Slave` has no DRAM mode (cl_core_harness.h: there is no DRAMSim3
+    // constructor). Adding one is a memory-model change, not a runner option, so
+    // the request is refused rather than silently downgraded to fixed latency —
+    // which would report DRAM-backed numbers that were never measured.
+    if (config.memory_backend == "dramsim3") {
+        throw std::runtime_error(
+            "--memory-backend=dramsim3 is not supported with --rtl-cl: the AXI3 "
+            "slave model has no DRAM mode (cl_core_harness.h)");
+    }
+
+    cl_launch_detail::ClMachine& machine = cl_launch_detail::cl_machine();
+    if (machine.harness == nullptr) {
+        // The machine is powered up on the first launch of the chain, bound for
+        // its whole life to this model's memory.
+        machine.memory = &model.memory();
+        machine.store = std::make_unique<FlatMemoryStore>(model.memory());
+        machine.harness = std::make_unique<ClCoreHarness>(
+            static_cast<int>(config.external_memory_latency_cycles),
+            machine.store.get());
+        // Construction latches an ID/GEOM mismatch into the error string
+        // rather than throwing (cl_core_harness.h); surfacing it here, beside
+        // the geometry refusals above, turns a wrong machine into one clean
+        // message instead of a cascade of load failures.
+        if (!machine.harness->invariant_error().empty()) {
+            throw std::runtime_error("run_launch_cl: " +
+                                     machine.harness->invariant_error());
+        }
+    } else if (machine.memory != &model.memory()) {
+        // Rebuilding would discard the register file, the scratchpad, TMEM and
+        // both loaded images — the very state a persistent machine exists to
+        // carry — so a second chain in one process is refused, not served.
+        // (Pointer identity is the check, which relies on the benches keeping
+        // exactly one FunctionalModel alive per process — true of every
+        // current bench, whose run_real/run_synth split is an if/else. A
+        // second model REUSING a dead model's address would pass this guard.)
+        throw std::runtime_error(
+            "run_launch_cl: a second chain over a different FunctionalModel is "
+            "not supported — the CL core is one persistent machine per process");
+    }
+    ClCoreHarness& hw = *machine.harness;
+
+    // §6.2 steps 1-3. The harness's own sequencing gate brings the machine to
+    // IDLE ahead of every load / config / launch face, so no reset is issued
+    // here. load_program() routes segments below the instruction image into the
+    // load window's instruction sub-window and everything above it into the
+    // shared store — the same split the simulator's loader applies, so the
+    // model's own loader must NOT also run or the data segments would be
+    // written twice.
+    const ProgramImage image = load_program_image(step.elf_path);
+    hw.load_program(image);
+    config.start_pc = image.entry_pc;
+    config.kernel_args = step.kernel_args;
+    config.validate();
+
+    // EVERY LAUNCH. §6.6 says the lookup-table image persists across
+    // `CTRL.RESET`, and half of it does: the §2.3.3 table copies are block RAM
+    // with no reset port. The DESCRIPTOR TAIL is not — `sfu_unit`'s `desc_q` is
+    // a flop file that clears to the all-zero (RAW) slot on `rst_n`, which the
+    // reset sequence asserts. A machine that reloaded the image once would
+    // therefore evaluate every PWL family as a raw table read from the second
+    // launch on, so the image is reloaded ahead of each launch, after the load
+    // face's own IDLE gate has run the reset.
+    if (!cl_lookup_table_path().empty()) {
+        hw.load_lookup_table(cl_lookup_table_path());
+    }
+
+    std::array<uint32_t, ClCoreHarness::kNumArgs> args{};
+    for (uint32_t a = 0; a < ClCoreHarness::kNumArgs; ++a) {
+        args[a] = step.kernel_args[a];
+    }
+    hw.preload_args(args);
+
+    // §6.2 step 4. `launch()` takes a warp COUNT, not a mask: `soc_csr` derives
+    // the launch mask from NUM_WARPS (warp i launches iff i < NUM_WARPS), which
+    // is the contiguous low-warp set the simulator runs.
+    hw.launch(config.start_pc, config.num_warps);
+    const ClRunStatus status =
+        hw.run(step.max_cycles * cl_launch_detail::kClCycleBudgetScale);
+
+    LaunchResult result;
+    // CYCLE_LO/CYCLE_HI: the hardware's own launch→DONE count, which is the
+    // number the deployment host reports. The harness-side cycle count includes
+    // image loads and CSR polling and is a cost measure, not a kernel measure.
+    result.cycles = hw.kernel_cycles();
+    result.completed = status == ClRunStatus::Completed;
+    result.panicked = status == ClRunStatus::Panicked;
+
+    // A standing-invariant violation means the DUT or a slave model broke a
+    // contract the harness checks continuously, so a "Completed" verdict beside
+    // one is worthless. It surfaces as Timeout, so the string is what decides.
+    if (!hw.invariant_error().empty()) result.completed = false;
+    if (!result.ok()) {
+        cl_launch_detail::report_failure(hw, step.elf_path, status,
+                                         result.cycles);
+    }
+
+    dump_launch_line(step.elf_path, result);
+    return result;
+}
+
+// Installs run_launch_cl as the process's launch runner and names the SFU image
+// the machine is loaded with. Idempotent.
+inline void enable_cl_launches(const std::string& lookup_table_path) {
+    launch_runner_override() = &run_launch_cl;
+    set_cl_lookup_table_path(lookup_table_path);
+}
+
+}  // namespace gpu_sim

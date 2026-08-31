@@ -271,6 +271,14 @@ if(_gpt2_dbatch_ok)
         target_link_libraries(gpt2_decode_batch_cc_bench PRIVATE sm_top_harness)
         target_compile_definitions(gpt2_decode_batch_cc_bench PRIVATE GPT2_HAVE_RTL_LAUNCH=1)
     endif()
+    # --rtl-cl runs the whole chain on one Verilated CL core over its CSR /
+    # load-window host surface (tests/common/cl_launch_runner.h), the same
+    # conditional shape. The x0 library is the one a bench links; the X-unique
+    # variant serves the RTL tier gates.
+    if(TARGET cl_core_harness)
+        target_link_libraries(gpt2_decode_batch_cc_bench PRIVATE cl_core_harness)
+        target_compile_definitions(gpt2_decode_batch_cc_bench PRIVATE GPT2_HAVE_CL_LAUNCH=1)
+    endif()
 
     # Synthetic-small batched decode, always runs (no weights). d_model=128
     # (2 heads) -> matmul_shared's warp grid supports {1,2,4,8} but NOT 3 (see the
@@ -382,6 +390,14 @@ if(_gpt2_gen_ok)
     if(TARGET sm_top_harness)
         target_link_libraries(gpt2_decode_gen_cc_bench PRIVATE sm_top_harness)
         target_compile_definitions(gpt2_decode_gen_cc_bench PRIVATE GPT2_HAVE_RTL_LAUNCH=1)
+    endif()
+    # --rtl-cl runs the whole chain on one Verilated CL core over its CSR /
+    # load-window host surface (tests/common/cl_launch_runner.h), the same
+    # conditional shape. The x0 library is the one a bench links; the X-unique
+    # variant serves the RTL tier gates.
+    if(TARGET cl_core_harness)
+        target_link_libraries(gpt2_decode_gen_cc_bench PRIVATE cl_core_harness)
+        target_compile_definitions(gpt2_decode_gen_cc_bench PRIVATE GPT2_HAVE_CL_LAUNCH=1)
     endif()
 
     # Synthetic-small decode-loop generation, always runs (no weights). d_model=128

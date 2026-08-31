@@ -178,6 +178,8 @@ struct BatchOptions {
     bool no_tensor_attn = false;
     // Run every kernel launch on the Verilated SM instead of the timing model.
     bool rtl = false;
+    // Run the whole chain on one persistent Verilated CL core instead.
+    bool rtl_cl = false;
 };
 
 // Resolve the TENSOR arm. The crossover sweep found NO crossover: the
@@ -234,6 +236,8 @@ BatchOptions extract_batch_options(int& argc, char* argv[]) {
             bo.json = true;
         } else if (a == "--rtl") {
             bo.rtl = true;
+        } else if (a == "--rtl-cl") {
+            bo.rtl_cl = true;
         } else {
             argv[w++] = argv[i];
         }
@@ -1135,7 +1139,7 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
 int main(int argc, char* argv[]) {
     try {
         const BatchOptions bo = extract_batch_options(argc, argv);
-        if (!gpu_sim::apply_rtl_mode(bo.rtl, SFU_IMAGE_PATH)) {
+        if (!gpu_sim::apply_rtl_mode(bo.rtl, bo.rtl_cl, SFU_IMAGE_PATH)) {
             return kExitError;
         }
         const Options options = parse_options(argc, argv, GPT2_ARTIFACTS_DIR);

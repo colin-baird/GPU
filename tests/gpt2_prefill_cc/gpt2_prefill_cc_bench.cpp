@@ -141,6 +141,7 @@ struct PrefillArgs {
     int64_t expect_first = -1;    // real: expected argmax id (-1 = report only)
     bool json = false;            // emit one JSON object instead of the report
     bool rtl = false;             // run every launch on the Verilated SM
+    bool rtl_cl = false;          // run the whole chain on the Verilated CL core
 };
 
 // --json capture: the run fills these at its summary site; main() silences the
@@ -171,6 +172,8 @@ PrefillArgs extract_prefill_args(int& argc, char* argv[]) {
             a.json = true;
         } else if (s == "--rtl") {
             a.rtl = true;
+        } else if (s == "--rtl-cl") {
+            a.rtl_cl = true;
         } else {
             argv[w++] = argv[i];
         }
@@ -892,12 +895,14 @@ int main(int argc, char* argv[]) {
                           << "  --ref-logits=F     (real) int32[vocab_true] last-token logits reference\n"
                           << "  --expect-first=ID  (real) required argmax of the last-token logits\n"
                           << "  --json             emit one JSON metrics object instead of the report\n"
-                          << "  --rtl              run every kernel launch on the Verilated SM\n";
+                          << "  --rtl              run every kernel launch on the Verilated SM\n"
+                          << "  --rtl-cl           run the whole chain on one Verilated CL core\n";
                 break;   // parse_options prints the shared usage and exits
             }
         }
         const PrefillArgs prefill_args = extract_prefill_args(argc, argv);
-        if (!gpu_sim::apply_rtl_mode(prefill_args.rtl, SFU_IMAGE_PATH)) {
+        if (!gpu_sim::apply_rtl_mode(prefill_args.rtl, prefill_args.rtl_cl,
+                                     SFU_IMAGE_PATH)) {
             return kExitError;
         }
         const Options options = parse_options(argc, argv, GPT2_ARTIFACTS_DIR);

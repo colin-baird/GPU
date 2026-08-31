@@ -59,8 +59,9 @@ Current measured numbers, bottleneck rankings, standing caveats, and the registe
                                #   crt0 + linker template, the add_gpu_kernel() CMake helper;
                                #   examples/ holds the PRIMARY benchmark kernels
 /tests/                        # Backend-agnostic test suites
-  common/                        # Shared host-side helpers: launch sequencer (+ RTL launch runner — the
-                                 #   flagship benches' --rtl mode over the Verilated SM), weight-tile packer,
+  common/                        # Shared host-side helpers: launch sequencer (+ the two RTL launch runners —
+                                 #   the flagship benches' --rtl mode over the Verilated SM and --rtl-cl mode
+                                 #   over one persistent Verilated CL core), weight-tile packer,
                                  #   elementwise row-arg helpers, single-copy GPT-2 stage goldens, SFU fixtures,
                                  #   tensor boundary-capture env hook (per-launch trace dumps for RTL replay)
   riscv-isa/                     # Official RISC-V ISA compliance tests

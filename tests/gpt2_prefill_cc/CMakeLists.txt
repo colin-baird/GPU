@@ -209,6 +209,20 @@ if(_gpt2_prefill_ok)
         target_link_libraries(gpt2_prefill_cc_bench PRIVATE sm_top_harness)
         target_compile_definitions(gpt2_prefill_cc_bench PRIVATE GPT2_HAVE_RTL_LAUNCH=1)
     endif()
+    # --rtl-cl runs the whole chain on one Verilated CL core over its CSR /
+    # load-window host surface (tests/common/cl_launch_runner.h), the same
+    # conditional shape. The x0 library is the one a bench links; the X-unique
+    # variant serves the RTL tier gates.
+    if(TARGET cl_core_harness)
+        target_link_libraries(gpt2_prefill_cc_bench PRIVATE cl_core_harness)
+        target_compile_definitions(gpt2_prefill_cc_bench PRIVATE GPT2_HAVE_CL_LAUNCH=1)
+        # The launch-runner path's one standing per-commit gate: the synthetic
+        # chain (18 launches, no weights, ~20 s) bit-exact through ONE
+        # powered-up CL core over the CSR/load-window surface. The two decode
+        # chains stay run-on-demand — same path, 3-5x the wall time.
+        add_test(NAME gpt2_prefill_cc_synth_rtl_cl
+                 COMMAND gpt2_prefill_cc_bench --rtl-cl)
+    endif()
 
     # Synthetic-small end-to-end, always runs (no weights). d_model=128 (2 heads)
     # -> matmul_shared's N%(32*n_blocks) tiling supports {1,2,4,8} warps but NOT 3

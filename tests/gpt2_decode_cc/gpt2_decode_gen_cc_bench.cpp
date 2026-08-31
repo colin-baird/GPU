@@ -587,7 +587,11 @@ int main(int argc, char* argv[]) {
         // SMEM score/P budget would allow (see run_synth).
         const uint32_t t_max = extract_u32(argc, argv, "t-max", GPT2_DECODE_T_MAX);
         const bool json = extract_flag(argc, argv, "json");
-        if (!gpu_sim::apply_rtl_mode(extract_flag(argc, argv, "rtl"), SFU_IMAGE_PATH)) {
+        // Two statements, not two arguments: each extract_flag rewrites argc and
+        // argv, and argument evaluation order is unspecified.
+        const bool rtl = extract_flag(argc, argv, "rtl");
+        const bool rtl_cl = extract_flag(argc, argv, "rtl-cl");
+        if (!gpu_sim::apply_rtl_mode(rtl, rtl_cl, SFU_IMAGE_PATH)) {
             return kExitError;
         }
         const Options options = parse_options(argc, argv, GPT2_ARTIFACTS_DIR);

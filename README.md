@@ -233,6 +233,29 @@ DRAM mode is a **performance** instrument only. The fixed-latency mode remains
 the one every correctness gate runs in, because the lockstep and replay
 harnesses calibrate against a memory with a single latency constant.
 
+The same three benches also accept `--rtl-cl`, the second RTL arm: it runs the
+chain on the Verilated **CL core** (`rtl/core/cl_core.sv`, elaborated with
+`NUM_SMS=1`) driven the way a host drives it — CSR pokes on the AXI4-Lite face
+and images through the load window — so it exercises the launch surface the
+eventual FPGA runner will use. Two differences from `--rtl` matter:
+
+* **One persistent machine for the whole chain**, where `--rtl` builds a fresh
+  harness per launch. Relaunch, the per-launch GPR sweep and the `CTRL.RESET`
+  sequence are therefore under the bit-exact stage goldens, not just a smoke
+  test. One chain per process is the contract — a second chain over a different
+  model is refused rather than served silently on stale machine state.
+* **Fixed-latency memory only.** The AXI3 slave models have no DRAM mode, so
+  `--memory-backend=dramsim3` is refused with `--rtl-cl` instead of being
+  quietly downgraded.
+
+`--rtl` and `--rtl-cl` name two different machines and are mutually exclusive.
+`GPU_SIM_LAUNCH_DUMP=1` gives the same per-launch cycle line on both arms; under
+`--rtl-cl` the cycles are the hardware `CYCLE` register's launch→DONE count.
+
+```bash
+build/tests/gpt2_prefill_cc/gpt2_prefill_cc_bench --rtl-cl
+```
+
 ### Exit codes
 
 `gpu_sim` returns a distinct exit code per outcome so scripts can tell a panic

@@ -36,7 +36,9 @@
 #include "verilated.h"
 
 #include "avalon_slave.h"
+#include "axi3_planes.h"
 #include "axi3_slave.h"
+#include "rv32_witness_kernels.h"
 
 #include <array>
 #include <cstdint>
@@ -49,7 +51,10 @@ namespace {
 using rtl_tb::Axi3Config;
 using rtl_tb::Axi3PortView;
 using rtl_tb::Axi3Slave;
-using rtl_tb::kAvlWords;
+using rtl_tb::ebreak;
+using rtl_tb::identity_body;
+using rtl_tb::kTextBase;
+using rtl_tb::zero_witness_body;
 
 constexpr uint64_t kSlowPeriod = 18;  // 250 MHz
 constexpr uint64_t kFastPeriod = 10;  // 450 MHz
@@ -89,116 +94,6 @@ constexpr uint32_t kStLoadErr = 1u << 6;
 
 // The load window's split (load_bridge's TL_SEL_BIT).
 constexpr uint32_t kSfuWindow = 1u << 20;
-
-// ---- RV32 encodings, assembled from §2.1's field layouts -------------------
-
-uint32_t r_type(uint32_t f7, uint32_t rs2, uint32_t rs1, uint32_t f3,
-                uint32_t rd, uint32_t opc) {
-    return (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | opc;
-}
-uint32_t i_type(int32_t imm, uint32_t rs1, uint32_t f3, uint32_t rd,
-                uint32_t opc) {
-    return ((static_cast<uint32_t>(imm) & 0xFFFu) << 20) | (rs1 << 15) |
-           (f3 << 12) | (rd << 7) | opc;
-}
-uint32_t s_type(int32_t imm, uint32_t rs2, uint32_t rs1, uint32_t f3,
-                uint32_t opc) {
-    const uint32_t u = static_cast<uint32_t>(imm) & 0xFFFu;
-    return ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) |
-           ((u & 0x1Fu) << 7) | opc;
-}
-uint32_t slli(uint32_t rd, uint32_t rs1, uint32_t sh) {
-    return i_type(static_cast<int32_t>(sh), rs1, 1, rd, 0x13);
-}
-uint32_t add(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return r_type(0x00, rs2, rs1, 0, rd, 0x33);
-}
-uint32_t or_(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return r_type(0x00, rs2, rs1, 6, rd, 0x33);
-}
-uint32_t mul(uint32_t rd, uint32_t rs1, uint32_t rs2) {
-    return r_type(0x01, rs2, rs1, 0, rd, 0x33);
-}
-uint32_t sw(uint32_t rs2, uint32_t rs1, int32_t imm) {
-    return s_type(imm, rs2, rs1, 2, 0x23);
-}
-uint32_t ecall() { return 0x00000073u; }
-uint32_t ebreak() { return 0x00100073u; }
-uint32_t csrrs(uint32_t rd, uint32_t csr) {
-    return i_type(static_cast<int32_t>(csr), 0, 2, rd, 0x73);
-}
-constexpr uint32_t kCsrWarpId = 0xC00;
-constexpr uint32_t kCsrLaneId = 0xC01;
-constexpr uint32_t kCsrNumWarps = 0xC02;
-constexpr uint32_t kCsrSmId = 0xC03;
-constexpr uint32_t kCsrNumSms = 0xC04;
-
-constexpr uint32_t kTextBase = 0x100;
-
-// x16 := ARG0(x1) + gtid*4, the SM-global thread slot (§6.4).
-std::vector<uint32_t> gtid_addr_prefix() {
-    return {csrrs(10, kCsrWarpId), csrrs(11, kCsrLaneId),
-            csrrs(12, kCsrNumWarps), csrrs(13, kCsrSmId),
-            mul(15, 13, 12), add(15, 15, 10),
-            slli(16, 15, 5), add(16, 16, 11), slli(16, 16, 2),
-            add(16, 1, 16)};
-}
-
-// The identity witness (the soc-harness kernel): every lane stores
-// (num_sms<<24)|(sm<<16)|(warp<<8)|lane at its slot. Dirties x10–x18.
-std::vector<uint32_t> identity_body() {
-    std::vector<uint32_t> v = gtid_addr_prefix();
-    const std::vector<uint32_t> tail = {
-        csrrs(14, kCsrNumSms),
-        slli(17, 14, 24), slli(18, 13, 16), or_(17, 17, 18),
-        slli(18, 10, 8), or_(17, 17, 18), or_(17, 17, 11),
-        sw(17, 16, 0), ecall()};
-    v.insert(v.end(), tail.begin(), tail.end());
-    return v;
-}
-
-// The GPR-zero witness: stores x17 — which the PREVIOUS launch left holding
-// a nonzero witness word in every launched lane — without writing it. A
-// zero readback is the §6.3 relaunch sweep working; a witness word is a
-// relaunch inheriting the previous kernel's registers.
-std::vector<uint32_t> zero_witness_body() {
-    std::vector<uint32_t> v = gtid_addr_prefix();
-    v.push_back(sw(17, 16, 0));
-    v.push_back(ecall());
-    return v;
-}
-
-// ---- generic bit accessors over Verilator port storage ---------------------
-
-uint64_t get_bits(const uint32_t* w, uint32_t lsb, uint32_t width) {
-    uint64_t v = 0;
-    for (uint32_t i = 0; i < width; i++) {
-        const uint32_t b = lsb + i;
-        v |= static_cast<uint64_t>((w[b / 32] >> (b % 32)) & 1u) << i;
-    }
-    return v;
-}
-void set_bits(uint32_t* w, uint32_t lsb, uint32_t width, uint64_t v) {
-    for (uint32_t i = 0; i < width; i++) {
-        const uint32_t b = lsb + i;
-        if ((v >> i) & 1u) {
-            w[b / 32] |= 1u << (b % 32);
-        } else {
-            w[b / 32] &= ~(1u << (b % 32));
-        }
-    }
-}
-template <typename T>
-uint64_t get_scalar(const T& port, uint32_t lsb, uint32_t width) {
-    return (static_cast<uint64_t>(port) >> lsb) &
-           ((width >= 64) ? ~0ull : ((1ull << width) - 1ull));
-}
-template <typename T>
-void set_scalar(T& port, uint32_t lsb, uint32_t width, uint64_t v) {
-    const uint64_t m = ((width >= 64) ? ~0ull : ((1ull << width) - 1ull)) << lsb;
-    port = static_cast<T>((static_cast<uint64_t>(port) & ~m) |
-                          ((v << lsb) & m));
-}
 
 class Bench {
 public:
@@ -332,65 +227,11 @@ public:
         ld_bresp_s = dut.ld_bresp;
     }
 
-    // ---- the plane <-> view copies ---------------------------------------
-    void pull_planes() {
-        uint32_t* araddr = dut.hbm_araddr.data();
-        uint32_t* awaddr = dut.hbm_awaddr.data();
-        uint32_t* wdata = dut.hbm_wdata.data();
-        uint32_t* wstrb = dut.hbm_wstrb.data();
-        for (uint32_t p = 0; p < kPorts; p++) {
-            Axi3PortView& v = view[p];
-            v.axi_arvalid = static_cast<uint8_t>((dut.hbm_arvalid >> p) & 1u);
-            v.axi_araddr = get_bits(araddr, p * kAxiAddrW, kAxiAddrW);
-            v.axi_arlen = static_cast<uint8_t>(get_scalar(dut.hbm_arlen, p * 4, 4));
-            v.axi_arsize = static_cast<uint8_t>(get_scalar(dut.hbm_arsize, p * 3, 3));
-            v.axi_arburst = static_cast<uint8_t>(get_scalar(dut.hbm_arburst, p * 2, 2));
-            v.axi_arid = static_cast<uint8_t>(get_scalar(dut.hbm_arid, p * 6, 6));
-            v.axi_rready = static_cast<uint8_t>((dut.hbm_rready >> p) & 1u);
-            v.axi_awvalid = static_cast<uint8_t>((dut.hbm_awvalid >> p) & 1u);
-            v.axi_awaddr = get_bits(awaddr, p * kAxiAddrW, kAxiAddrW);
-            v.axi_awlen = static_cast<uint8_t>(get_scalar(dut.hbm_awlen, p * 4, 4));
-            v.axi_awsize = static_cast<uint8_t>(get_scalar(dut.hbm_awsize, p * 3, 3));
-            v.axi_awburst = static_cast<uint8_t>(get_scalar(dut.hbm_awburst, p * 2, 2));
-            v.axi_awid = static_cast<uint8_t>(get_scalar(dut.hbm_awid, p * 6, 6));
-            v.axi_wvalid = static_cast<uint8_t>((dut.hbm_wvalid >> p) & 1u);
-            for (uint32_t w = 0; w < static_cast<uint32_t>(kAvlWords); w++) {
-                v.axi_wdata[w] = wdata[p * kAvlWords + w];
-            }
-            v.axi_wstrb = wstrb[p];
-            v.axi_wlast = static_cast<uint8_t>((dut.hbm_wlast >> p) & 1u);
-            v.axi_wid = static_cast<uint8_t>(get_scalar(dut.hbm_wid, p * 6, 6));
-            v.axi_bready = static_cast<uint8_t>((dut.hbm_bready >> p) & 1u);
-        }
-    }
+    // ---- the plane <-> view copies (`axi3_planes.h`, shared with the
+    // CL-core harness — the packed-plane bit order is stated once) ----------
+    void pull_planes() { rtl_tb::pull_axi3_planes(dut, view, kAxiAddrW); }
 
-    void push_planes() {
-        uint32_t* rdata = dut.hbm_rdata.data();
-        uint32_t arready = 0, awready = 0, wready = 0, rvalid = 0, rlast = 0;
-        uint32_t bvalid = 0;
-        for (uint32_t p = 0; p < kPorts; p++) {
-            const Axi3PortView& v = view[p];
-            arready |= static_cast<uint32_t>(v.axi_arready & 1u) << p;
-            awready |= static_cast<uint32_t>(v.axi_awready & 1u) << p;
-            wready |= static_cast<uint32_t>(v.axi_wready & 1u) << p;
-            rvalid |= static_cast<uint32_t>(v.axi_rvalid & 1u) << p;
-            rlast |= static_cast<uint32_t>(v.axi_rlast & 1u) << p;
-            bvalid |= static_cast<uint32_t>(v.axi_bvalid & 1u) << p;
-            for (uint32_t w = 0; w < static_cast<uint32_t>(kAvlWords); w++) {
-                rdata[p * kAvlWords + w] = v.axi_rdata[w];
-            }
-            set_scalar(dut.hbm_rresp, p * 2, 2, v.axi_rresp);
-            set_scalar(dut.hbm_rid, p * 6, 6, v.axi_rid);
-            set_scalar(dut.hbm_bresp, p * 2, 2, v.axi_bresp);
-            set_scalar(dut.hbm_bid, p * 6, 6, v.axi_bid);
-        }
-        dut.hbm_arready = static_cast<uint8_t>(arready);
-        dut.hbm_awready = static_cast<uint8_t>(awready);
-        dut.hbm_wready = static_cast<uint8_t>(wready);
-        dut.hbm_rvalid = static_cast<uint8_t>(rvalid);
-        dut.hbm_rlast = static_cast<uint8_t>(rlast);
-        dut.hbm_bvalid = static_cast<uint8_t>(bvalid);
-    }
+    void push_planes() { rtl_tb::push_axi3_planes(dut, view); }
 
     // ---- the host: blocking AXI-Lite / load-window operations -------------
     uint32_t csr_read(uint32_t addr) {

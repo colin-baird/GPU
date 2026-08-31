@@ -42,6 +42,12 @@ add_subdirectory(rtl/harness/sm_top)
 # soc smoke suite. Same placement rationale as the single-SM harness.
 add_subdirectory(rtl/harness/soc_top)
 
+# The Verilated F2 CL-core harness library (rtl/harness/cl_core/): the host
+# itself rather than a stand-in — rtl/core/cl_core.sv carries its own control
+# plane, so the harness drives the two host faces and the AXI3 memory planes.
+# Same placement rationale as the other two.
+add_subdirectory(rtl/harness/cl_core)
+
 add_subdirectory(runner)
 add_subdirectory(rtl)
 

@@ -23,6 +23,12 @@
 //     (how a TB walks the RAW hold and the splitter-side admission gate to
 //     their bounds), and one-shot SLVERR injection for the sticky-error
 //     observable;
+//   - PLUGGABLE BYTES. The model's own `mem` map backs it by default, but
+//     every read and write inside it goes through a byte accessor pair
+//     (`byte_reader` / `byte_writer`, the `avalon_slave.h` `word_source`
+//     idiom at byte granularity), so a consumer whose memory image lives
+//     elsewhere — a harness serving several ports from one shared store —
+//     rebinds the pair instead of copying bytes around;
 //   - READ DATA SNAPSHOT AT AR ACCEPTANCE. Under A-I1 a read of a line
 //     reaches this port only after every prior same-line write completed,
 //     so acceptance-time data is the architecturally correct value — and
@@ -136,9 +142,9 @@ public:
     std::mt19937 rng;
 
     // The backing bytes behind this port: written by the master's bursts,
-    // consulted (over `word_source`) by every read. Owned by default, or
-    // bound to a bench-shared map by the second constructor. Declared
-    // before `mem` so the reference binds to constructed storage.
+    // consulted by every read, both through the accessors below. Owned by
+    // default, or bound to a bench-shared map by the second constructor.
+    // Declared before `mem` so the reference binds to constructed storage.
     std::map<uint64_t, uint8_t> own_mem_;
     std::map<uint64_t, uint8_t>& mem;
 
@@ -149,6 +155,35 @@ public:
         [](uint64_t addr, int beat, int word) {
             return pattern_word(static_cast<uint32_t>(addr), beat, word);
         };
+
+    // WHERE THE BYTES LIVE. Every read and every write inside the model goes
+    // through these two, and the defaults are `mem` above — a written byte
+    // over `word_source`'s background pattern on the read side, a plain map
+    // store on the write side — so a consumer that leaves them alone gets the
+    // model it always got. A consumer whose memory image lives OUTSIDE this
+    // model rebinds both (a harness serving every port from one shared
+    // `BackingStore`: the ports are independent models of one address space,
+    // and the store is where they meet), and `mem` then goes unused. The
+    // signature is byte-granular because that is the granularity the strobed
+    // write path and the beat read path have in common; the word-shaped
+    // `word_source` hook stays what it was, the background for bytes nothing
+    // has written.
+    std::function<uint8_t(uint64_t addr)> byte_reader =
+        [this](uint64_t addr) -> uint8_t {
+            const auto it = mem.find(addr);
+            if (it != mem.end()) return it->second;
+            // Every burst on this port is line-aligned (the A-I3 monitor), so
+            // a byte's line base, beat and word follow from its address.
+            const uint64_t line_bytes =
+                static_cast<uint64_t>(kBeats) * kBeatBytes;
+            const uint64_t off = addr % line_bytes;
+            const uint32_t pat =
+                word_source(addr - off, static_cast<int>(off / kBeatBytes),
+                            static_cast<int>((off % kBeatBytes) / 4u));
+            return static_cast<uint8_t>(pat >> (8u * (addr % 4u)));
+        };
+    std::function<void(uint64_t addr, uint8_t value)> byte_writer =
+        [this](uint64_t addr, uint8_t value) { mem[addr] = value; };
 
     bool b_stall = false;            // park scheduled BRESPs (TB knob)
     bool inject_slverr_next_b = false;  // one-shot error response
@@ -441,8 +476,9 @@ private:
                     if (((b.strb[static_cast<size_t>(beat)] >> byte) & 1u) == 0u) continue;
                     const uint32_t word =
                         b.data[static_cast<size_t>(beat * kAvlWords) + byte / 4u];
-                    mem[b.addr + static_cast<uint64_t>(beat) * kBeatBytes + byte] =
-                        static_cast<uint8_t>(word >> (8u * (byte % 4u)));
+                    byte_writer(
+                        b.addr + static_cast<uint64_t>(beat) * kBeatBytes + byte,
+                        static_cast<uint8_t>(word >> (8u * (byte % 4u))));
                 }
             }
             AcceptedWrite rec;
@@ -457,19 +493,14 @@ private:
         }
     }
 
-    // A word as a read observes it: written bytes over the background
-    // pattern.
+    // A word as a read observes it, byte by byte through `byte_reader`.
     uint32_t read_word(uint64_t addr, int beat, int word) {
-        const uint32_t pat = word_source(addr, beat, word);
+        const uint64_t base = addr +
+                              static_cast<uint64_t>(beat) * kBeatBytes +
+                              static_cast<uint64_t>(word) * 4u;
         uint32_t v = 0;
         for (uint32_t byte = 0; byte < 4; byte++) {
-            const uint64_t a = addr + static_cast<uint64_t>(beat) * kBeatBytes +
-                               static_cast<uint64_t>(word) * 4u + byte;
-            const auto it = mem.find(a);
-            const uint8_t x = (it != mem.end())
-                                  ? it->second
-                                  : static_cast<uint8_t>(pat >> (8u * byte));
-            v |= static_cast<uint32_t>(x) << (8u * byte);
+            v |= static_cast<uint32_t>(byte_reader(base + byte)) << (8u * byte);
         }
         return v;
     }
