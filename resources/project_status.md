@@ -483,8 +483,16 @@ splitter's `idle` folds into both §4.9.1 join arms and the exported drain predi
 `SocTopHarness` serves N×C skewed slave models (fixed mode: +7 cycles per channel index;
 DRAM mode: one DRAMSim3 engine per channel) so the reorder core is exercised on every
 composed run — `rtl_e2e_soc_diff` passes with `mismatched=0` under that skew, and the soc
-smoke's two-stripe arm asserts per SM that ≥2 channels carried both reads and writes. Exploration
-window OPEN, no L4 fit yet (see `/UNTESTED.md`); the soc xcku5p re-fit is owed.
+smoke's two-stripe arm asserts per SM that ≥2 channels carried both reads and writes. **Both
+tier-2 fits HARVESTED 2026-08-31**: the standalone L4 passes every pre-registered assertion
+(16 RAMB36 exactly as predicted — 4 per beat FIFO, `ram_style` honoured; 0 URAM/LUTRAM/DSP;
+3,314 LUT / 3,759 FF; +3.785 ns at 150 MHz), and the soc re-fit ROUTES at 83.5 % LUT with
+the census exact against the standalone probe (BRAM 262→294 = +2×16 RAMB36; FF +7,397 ≈
+2×3,759; every SM-internal row still 2× the single SM) and **zero splitter paths in the
+worst-5,000 timing pairs** — the informational −1.24 at the 3.2 ns over-constraint is the
+known single-SM residual families under higher congestion, nothing through the seam.
+Exploration window OPEN (see `/UNTESTED.md`): the deferred L1 property suite + SVA is the
+remaining owed item at settle.
 
 **FULL-SM INTEGRATION COMPLETE, END-TO-END GATES STANDING (2026-08-22).** `sm_top` (69-file
 `.f`, the whole synthesizable tree) = `sm_outer_cluster` + the four dispatch shims

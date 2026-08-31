@@ -10,10 +10,10 @@
 # top by user decision, /UNTESTED.md) — and the resource census: every
 # SM-INTERNAL row should read as exactly twice the single-SM harvest
 # (282 -> 564 DSP48E2, ~85K LUT doubled), and the delta on top is the two
-# splitters' own cost — expect a small BRAM row above the bare 2x131 = 262
-# tiles (eight 48x256 fifo_ram beat queues, ~16 tiles predicted, see
-# mem_port_splitter/expected.json) plus their skid/presenter flops and the
-# sync node's handful. An SM-internal row that is not 2x its sm_top
+# splitters' own cost — a BRAM row above the bare 2x131 = 262 tiles (eight
+# 48x256 fifo_ram beat queues at 4 RAMB36 each = 32 tiles, measured exact in
+# round 3 against the V4 standalone probe; see mem_port_splitter/expected.json)
+# plus their skid/presenter flops and the sync node's handful. An SM-internal row that is not 2x its sm_top
 # counterpart means the second instance elaborated differently, which is a
 # finding; the splitter delta is the thing this round censuses. Timing at the
 # campaign's 3.2 ns over-constraint is INFORMATIONAL — read by endpoint
