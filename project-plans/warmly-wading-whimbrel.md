@@ -1,5 +1,25 @@
 # Plan: F2 Host Interface + HBM Memory Path — the RTL bring-up to a live AWS demo
 
+## STATUS (2026-08-31): Tracks A and B built and smoke-verified; C partially built; D/E/F remain
+
+- **Track A LANDED** (commit `8f46c65`): `avl_axi3_bridge` with the full 450 MHz CDC
+  (`prim_ram_sdp_dc` + `sync_2ff` + `fifo_async` landed with it), spec §5.6.2 authored, the AXI3
+  slave BFM with the A-I1/A-I2 monitors, and the two-clock smoke — all contract points in, both X
+  modes green. A3 (the Vivado probe) is SYNTH-PENDING.
+- **Track B LANDED** (this change): B1 `soc_csr` (the §6.1.1 map, launch FSM with the GPR-zero
+  preload sweep, the hardware §6.5 join, first-fault latch, quiesce-gated reset — the whole B3
+  relaunch story folded in), B2 `load_bridge`. B3's host-HBM port mux is deferred to Track C1's
+  vendor wrapper (locally the bench writes the shared store directly). One export gap found:
+  PANIC_PC unavailable for issue-side faults (`UNTESTED.md`).
+- **Track C**: the slice-map CSRs and the bridge's remap arm are built (identity default);
+  behavioral coverage of the remap shape is owed.
+- **Track F**: F1 (BFM) and F2 (`cl_core` + the host-faithful bench) built; F3's core is proven —
+  the `tb/cl_core/` lifecycle chain runs FIVE launches on one powered-up instance (relaunch,
+  GPR-zero witness, panic + recovery). Still owed: the GPT-2 chain dress rehearsal over this
+  surface (needs the harness-library/runner integration), F4's settle-phase collateral, F5 fits.
+- **Next**: the `cl_core` harness library + fpga-runner-shaped launch path (E1's local twin), the
+  Vivado fits (F5), then Track D (vendor CL wrapper, HDK flow).
+
 ## Goal
 
 Take the multi-SM machine (`soc_top`: 8 `sm_top` instances, per-SM `mem_port_splitter`s, the

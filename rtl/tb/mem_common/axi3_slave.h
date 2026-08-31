@@ -69,6 +69,45 @@ struct Axi3Config {
     int b_latency = 4;    // fast cycles from burst completion to BRESP
 };
 
+// The scalar AXI3 face for a DUT whose AXI ports are (SM, channel) PLANES
+// rather than scalars (the SocTopHarness AvlPortView pattern): each port
+// gets an `Axi3Slave<Axi3PortView>` speaking to one of these, and the bench
+// copies plane slices → views before the models observe and views → planes
+// before the DUT evaluates. Field names are exactly the scalar port names
+// the model binds.
+struct Axi3PortView {
+    uint8_t  axi_arvalid = 0;
+    uint8_t  axi_arready = 0;
+    uint64_t axi_araddr = 0;
+    uint8_t  axi_arlen = 0;
+    uint8_t  axi_arsize = 0;
+    uint8_t  axi_arburst = 0;
+    uint8_t  axi_arid = 0;
+    uint8_t  axi_rvalid = 0;
+    uint8_t  axi_rready = 0;
+    uint32_t axi_rdata[kAvlWords] = {};
+    uint8_t  axi_rresp = 0;
+    uint8_t  axi_rlast = 0;
+    uint8_t  axi_rid = 0;
+    uint8_t  axi_awvalid = 0;
+    uint8_t  axi_awready = 0;
+    uint64_t axi_awaddr = 0;
+    uint8_t  axi_awlen = 0;
+    uint8_t  axi_awsize = 0;
+    uint8_t  axi_awburst = 0;
+    uint8_t  axi_awid = 0;
+    uint8_t  axi_wvalid = 0;
+    uint8_t  axi_wready = 0;
+    uint32_t axi_wdata[kAvlWords] = {};
+    uint32_t axi_wstrb = 0;
+    uint8_t  axi_wlast = 0;
+    uint8_t  axi_wid = 0;
+    uint8_t  axi_bvalid = 0;
+    uint8_t  axi_bready = 0;
+    uint8_t  axi_bresp = 0;
+    uint8_t  axi_bid = 0;
+};
+
 // One accepted write burst, exposed for TB censuses.
 struct AcceptedWrite {
     uint64_t addr = 0;
@@ -80,7 +119,14 @@ template <typename Dut>
 class Axi3Slave {
 public:
     Axi3Slave(Dut& dut_in, const Axi3Config& cfg_in)
-        : dut(dut_in), cfg(cfg_in), rng(cfg_in.seed) {}
+        : dut(dut_in), cfg(cfg_in), rng(cfg_in.seed), mem(own_mem_) {}
+
+    // A soc-level bench passes ONE shared map to every port — spec §6.8's
+    // shared global address space, made concrete exactly as the soc
+    // harness's one BackingStore behind every Avalon slave.
+    Axi3Slave(Dut& dut_in, const Axi3Config& cfg_in,
+              std::map<uint64_t, uint8_t>& shared_mem)
+        : dut(dut_in), cfg(cfg_in), rng(cfg_in.seed), mem(shared_mem) {}
 
     Axi3Slave(const Axi3Slave&) = delete;
     Axi3Slave& operator=(const Axi3Slave&) = delete;
@@ -89,10 +135,12 @@ public:
     Axi3Config cfg;
     std::mt19937 rng;
 
-    // The backing bytes this port owns: written by the master's bursts,
-    // consulted (over `word_source`) by every read. The TB reads it for its
-    // final memory compare.
-    std::map<uint64_t, uint8_t> mem;
+    // The backing bytes behind this port: written by the master's bursts,
+    // consulted (over `word_source`) by every read. Owned by default, or
+    // bound to a bench-shared map by the second constructor. Declared
+    // before `mem` so the reference binds to constructed storage.
+    std::map<uint64_t, uint8_t> own_mem_;
+    std::map<uint64_t, uint8_t>& mem;
 
     // Background pattern for bytes no write has touched (the avalon_slave
     // generator, truncated to its 32-bit signature — the local harness

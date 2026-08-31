@@ -3336,3 +3336,46 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
         add_test(NAME rtl_tb_avl_axi3_bridge_x${xmode} COMMAND ${_tb_brg})
     endforeach()
 endif()
+
+# --- The F2 control plane and CL core (spec 6.1-6.8 at soc scope) -----------
+# soc_csr (the AXI4-Lite CSR block: launch FSM with the GPR-zero preload
+# sweep, the hardware 6.5 all-SMs-DONE join, the first-fault latch, the
+# quiesce-gated 6.6 reset), load_bridge (the dma_pcis image-load window), and
+# cl_core (the whole CL minus the vendor shell: both control blocks + soc_top
+# + NUM_SMS x NUM_CHANNELS avl_axi3_bridge instances). Fit home: Vivado
+# xcku5p (none of this enters the Cyclone V build).
+if(BUILD_TESTS)
+    add_rtl_unit(NAME soc_csr TOP soc_csr FLIST soc_csr.f)
+    add_rtl_unit(NAME load_bridge TOP load_bridge FLIST load_bridge.f)
+    # The deployment shape (slice remap on) and the local-harness shape.
+    add_rtl_unit(NAME cl_core TOP cl_core FLIST cl_core.f)
+    add_rtl_unit(NAME cl_core_passthru TOP cl_core FLIST cl_core.f
+                 VFLAGS -GSLICE_REMAP=0)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # The cl_core lifecycle smoke (settle-first: the node opens its own
+    # exploration window). Drives the composition EXACTLY AS THE HOST WILL —
+    # ocl CSR pokes, dma_pcis load bursts, results from the AXI3 slaves' one
+    # shared store — and its headline arm is FIVE LAUNCHES ON ONE POWERED-UP
+    # INSTANCE (relaunch, GPR-zero witness, panic + recovery), the capability
+    # no fresh-instance-per-launch path could express. Two real clocks at the
+    # 5:9 deployment ratio; CH_SEL_LSB=12 so ordinary kernels span channels
+    # (the soc-harness precedent); passthrough addressing. Both X modes.
+    rtl_read_filelist(_CLCORE_FILES cl_core.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_clc tb_rtl_cl_core_x${xmode})
+        add_executable(${_tb_clc} tb/cl_core/tb_cl_core.cpp)
+        target_link_libraries(${_tb_clc} PRIVATE catch_main)
+        target_include_directories(${_tb_clc} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common)
+        verilate(${_tb_clc}
+                 SOURCES ${_CLCORE_FILES}
+                 TOP_MODULE cl_core
+                 PREFIX Vcl_core
+                 VERILATOR_ARGS -Wall --assert
+                                -GSLICE_REMAP=0 -GCH_SEL_LSB=12
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_cl_core_x${xmode} COMMAND ${_tb_clc})
+    endforeach()
+endif()

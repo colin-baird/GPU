@@ -1613,7 +1613,9 @@ The hazard extends **verbatim** to the copy engine's writes: a copy-engine row w
 
 The SM is controlled by an external host CPU (soft-core on FPGA or external processor) via a **memory-mapped control/status register (CSR) block** accessible over a simple bus (Avalon-MM slave or AXI4-Lite slave, matching the platform).
 
-> *Not modeled in the C++ simulator.* This entire section describes the **planned RTL host surface** — the CSR register map (§6.1), the CSR-driven launch handshake (§6.2), the `STATUS` register, `CTRL.RESET` (§6.6), the `PANIC_LANE` register, and the DMA engine (§6.7) **do not exist in the C++ performance simulator**. None of these CSRs, the DMA state machine, or a `TimingModel::reset()` path are implemented. Instead, the runner (`runner/src/backends/perf_sim_backend.cpp`) emulates kernel launch directly: it constructs a `FunctionalModel`, calls `load_image()` / `load_lookup_table()` (a synchronous `memcpy`-style load, not a DMA burst sequence), calls `init_kernel()` to preload arguments and PCs, constructs a `TimingModel`, and runs to completion while polling `FunctionalModel::is_warp_active()` / `is_panicked()` rather than a `STATUS` register. Panic diagnostics surface as `panic_warp` / `panic_pc` / `panic_cause` (no lane — see §4.8.3 and Appendix B.2). Reset is achieved by constructing a fresh model, not by a `CTRL.RESET` write. Treat §6 as the hardware-realization contract for when the host interface is built in RTL; the simulator's direct-call launch path is the current reality.
+> *Not modeled in the C++ simulator.* The CSRs, launch handshake, `STATUS`/`CTRL.RESET`, and the load path of this section **do not exist in the C++ performance simulator**. The runner (`runner/src/backends/perf_sim_backend.cpp`) emulates kernel launch directly: it constructs a `FunctionalModel`, calls `load_image()` / `load_lookup_table()` (a synchronous `memcpy`-style load), calls `init_kernel()` to preload arguments and PCs, constructs a `TimingModel`, and runs to completion while polling `FunctionalModel::is_warp_active()` / `is_panicked()` rather than a `STATUS` register. Panic diagnostics surface as `panic_warp` / `panic_pc` / `panic_cause` (no lane — see §4.8.3 and Appendix B.2). Reset is achieved by constructing a fresh model, not by a `CTRL.RESET` write.
+>
+> *RTL status.* The host control plane **is now built in RTL at soc scope, for the multi-SM/F2 tree**: `rtl/core/soc_csr.sv` (the §6.1.1 register map on an AXI4-Lite slave, the §6.2 launch FSM with the §6.3 GPR preload sweep, the §6.5 all-SMs-DONE join in hardware, the first-fault latch, and the quiesce-gated §6.6 reset sequence), `rtl/core/load_bridge.sv` (§6.7's F2 revision — the image-load window), and `rtl/core/cl_core.sv` (the composition: both control blocks + `soc_top` + the §5.6.2 bridges). The single-SM Cyclone V tree still has no control plane — its launch surface remains the harness-driven bare faces the RTL notes below describe, and the per-SM §6.1 map below remains the single-SM plan of record.
 
 ### 6.1 Control/Status Register Map
 
@@ -1632,6 +1634,24 @@ The SM is controlled by an external host CPU (soft-core on FPGA or external proc
 | 0x48   | `PANIC_PC`        | R   | Program counter of the instruction that triggered the panic. Undefined when `STATUS.PANIC` is not set. |
 | 0x4C   | `PANIC_CAUSE`     | R   | Cause code: software-defined via r31, or hardware-defined (see §4.8.3). Undefined when `STATUS.PANIC` is not set. |
 
+#### 6.1.1 Soc-scope CSR map (the F2 control plane — built)
+
+The multi-SM composition's control plane (`rtl/core/soc_csr.sv`, one AXI4-Lite slave on the shell's ocl interface) realizes this section at soc scope. Deltas from the per-SM map above: one register file controls **all** SMs (the launch is broadcast, §6.8); `DMA_*` is replaced by the §6.7 load window; `PANIC_SM` is added and `PANIC_LANE` dropped (no lane in the panic report — the simulator's own surface); geometry-discovery and observability registers are added. Word-aligned offsets:
+
+| Offset | Name | R/W | Description |
+|--------|------|-----|-------------|
+| 0x000 | `CTRL` | W | Bit 0 START (legal only from IDLE — after DONE/PANIC the host must RESET first; elsewhere sets `CFG_ERR`), bit 1 RESET (wins if both). |
+| 0x004 | `STATUS` | R | 0 BUSY, 1 DONE, 2 PANIC (implies DONE), 3 RESET_PENDING, 4 RESET_TIMEOUT (sticky — the quiesce never completed), 5 CFG_ERR (sticky), 6 LOAD_ERR (sticky), 7 AXI_ERR (live OR of the §5.6.2 bridges' sticky response-error flags). Sticky bits clear when a reset completes. |
+| 0x008 / 0x00C | `NUM_WARPS` / `START_PC` | RW | As §6.1; config-class writes are legal only from IDLE (else ignored + `CFG_ERR`). |
+| 0x020–0x034 | `ARG0`–`ARG5` | RW | As §6.1/§6.3. |
+| 0x040–0x04C | `PANIC_SM`, `PANIC_WARP`, `PANIC_PC`, `PANIC_CAUSE` | R | The first-fault latch (lowest SM index on the first asserting cycle). `PANIC_PC` is populated only for the walk-panic report face; an issue-side fault (EBREAK included) reads 0 — the SM's fault face exports no PC (gap logged in `UNTESTED.md`). |
+| 0x060 / 0x064 | `GBAR_READY` / `GBAR_CYCLES` | R | The live per-SM §4.9.1 ready plane, and cycles-since-launch with any SM presenting ready — the hung-at-a-grid-barrier diagnostic, host-visible. |
+| 0x068 / 0x06C | `CYCLE_LO` / `CYCLE_HI` | R | Launch→DONE cycle counter (frozen at DONE/PANIC) — how hardware numbers land in `project_status.md`. |
+| 0x070–0x07C | `ID`, `GEOM0`–`GEOM2` | R | `ID` = 32'h46324743; `GEOM0` = {LANES, NUM_CHANNELS, NUM_WARPS, NUM_SMS} bytes; `GEOM1` = IMEM words; `GEOM2` = SMEM words. Host software refuses a mismatched kernel map up front — the hardware form of the harness's geometry-refusal guard. |
+| 0x100 + 4·((sm·NUM_CHANNELS+ch)·2+half) | `SLICE[...]` | RW | The §5.6.2 slice map, identity-reset, IDLE-only writes. |
+
+**`STATUS.DONE` is the §6.5 join computed in hardware**: every SM's exported drain conjunction (the same terms the harness's `machine_quiet()` ANDs) plus every bridge's idle (§5.6.2 A-I7), held for a parameterized settle window of consecutive cycles (default 64) — the window is load-bearing, since `all_inactive` rises at the ECALL's dispatch, cycles before the last store reaches the bus.
+
 ### 6.2 Kernel Launch Sequence
 
 The sequence below is defined **from an idle SM**: every warp inactive, with no fetch in flight. Steps 1–4 assume that state — the program image is rewritten, the configuration registers are rewritten, and `CTRL.START` sets every named warp's PC in one action. Relaunching a warp that still has a fetch in flight is therefore outside this contract: the standing fetch's word would arrive after the launch and advance the freshly written PC. Reaching the idle state is what `CTRL.RESET` (§6.6) and `STATUS.DONE` (§6.5) are for.
@@ -1647,7 +1667,7 @@ The host follows this sequence to launch a kernel:
    - If `PANIC` is set: kernel panicked. Read `PANIC_WARP`, `PANIC_LANE`, `PANIC_PC`, and `PANIC_CAUSE` for diagnostics. Handle error (log, reset SM via `CTRL.RESET`, retry, etc.).
 6. **Read results:** Results are in external memory (written by store instructions during execution). The host reads them via the normal memory interface.
 
-> *RTL note — the launch face, ahead of the CSR block.* The control plane (§6.1's CSR file, §6.7's DMA engine) is not yet built in RTL; its SM-side attach points are. `CTRL.START`'s warp activation is a one-cycle `lch_valid` / `lch_pc` / `lch_warps` pulse consumed by both residency planes: `fetch_unit` sets the launched warps' PCs and residency bits, and `warp_scheduler` loads its residency plane with the launched set — so a configured warp count below the physical warp count leaves the remainder inactive and out of the §4.9 barrier-release count. Program load (`instr_mem`'s `im_*` write port) and the SFU image load (`sfu_unit`'s `tl_*` port) are the §6.7 DMA targets' write faces. All of these are harness-driven until the control plane lands.
+> *RTL note — the launch face.* `CTRL.START`'s warp activation is a one-cycle `lch_valid` / `lch_pc` / `lch_warps` pulse consumed by both residency planes: `fetch_unit` sets the launched warps' PCs and residency bits, and `warp_scheduler` loads its residency plane with the launched set — so a configured warp count below the physical warp count leaves the remainder inactive and out of the §4.9 barrier-release count. Program load (`instr_mem`'s `im_*` write port) and the SFU image load (`sfu_unit`'s `tl_*` port) are the load path's write faces. **In the multi-SM tree these faces are driven by the built control plane** — `soc_csr`'s launch FSM runs the §6.3 preload sweep (x1–x6 := ARGs, x7–x31 := 0, per launched warp over the `pl_*` face) and then pulses `lch_valid` to every SM; `load_bridge` drives the two image faces. In the single-SM tree they remain harness-driven.
 
 ### 6.3 Kernel Arguments
 
@@ -1656,7 +1676,7 @@ The host follows this sequence to launch a kernel:
 - Register **x0** remains hardwired to 0 per RV32I convention.
 - Registers x7–x31 are initialized to 0.
 
-> *RTL note — argument preload.* The pre-launch ARG writes land through `issue_cluster`'s `pl_we` / `pl_warp` / `pl_reg` / `pl_data` face: one whole-warp register per pulse, the 32-bit value replicated to all lanes, muxed ahead of the writeback arbiter's drive on `gprf_file`'s single write port. Legal only from machine-idle (§6.2's sequencing) and never with `pl_reg == 0` (the §7 x0 discard is the driver's). x7–x31's zero-init is structural — M10K power-up state — so only the six ARG writes are performed; a *reset does not restore it* (block RAM contents survive `rst_n`), which is why the RTL launch contract is one kernel per power-up until `CTRL.RESET`'s register-clearing story lands with the control plane.
+> *RTL note — argument preload, and the relaunch sweep.* The pre-launch ARG writes land through `issue_cluster`'s `pl_we` / `pl_warp` / `pl_reg` / `pl_data` face: one whole-warp register per pulse, the 32-bit value replicated to all lanes, muxed ahead of the writeback arbiter's drive on `gprf_file`'s single write port. Legal only from machine-idle (§6.2's sequencing) and never with `pl_reg == 0` (the §7 x0 discard is the driver's). x7–x31's zero-init is structural at power-up (M10K state) and a reset does not restore it (block RAM contents survive `rst_n`) — which is why **the built control plane's launch FSM sweeps x1–x31 for every launched warp on every launch** (`soc_csr`, ~NUM_WARPS×31 cycles): x1–x6 from the ARG registers, x7–x31 to zero. With the sweep, relaunch is correct on one powered-up machine; the harness-driven single-SM tree, which performs only the six ARG writes, retains the one-kernel-per-power-up contract.
 
 ### 6.4 Thread Identity
 
@@ -1712,6 +1732,8 @@ Writing 1 to `CTRL.RESET` resets the entire SM to its initial state:
 
 The SM is ready for a new kernel launch after reset completes.
 
+> *RTL note — the built reset sequence (soc scope).* `soc_csr` implements `CTRL.RESET` as a three-phase sequence: **QUIESCE** (assert `panic_issue_inhibit` to stop new issue if the machine was aborted mid-run, then wait for every §5.6.2 bridge's `idle` — an in-flight AXI read on real HBM cannot be abandoned, and a beat returning to a reset splitter would be misattributed by the next launch; a quiesce that never completes raises the sticky `RESET_TIMEOUT` status bit and holds, visibly, instead of proceeding), then **RESET** (assert `soc_top`'s `rst_n` for a parameterized hold — every flop-state item in the list above, L1 validity and splitter state included, clears here; the bridges are deliberately NOT reset, being idle), then **ZERO** (the TMEM sweep: pulse `zero_start` after the reset has released — a pulse inside reset would be dropped — and wait for every `tmem_zero_busy_q` to fall). GPR zeroing is not part of reset: it rides every launch's preload sweep (§6.3). `STATUS.RESET_PENDING` covers the whole sequence, and the sticky error bits clear at its completion.
+
 ### 6.7 DMA Engine
 
 A simple DMA engine transfers data from external memory into on-chip BRAMs (instruction BRAM or lookup table BRAM) before kernel launch. It is controlled by the host via the DMA CSRs (§6.1).
@@ -1737,6 +1759,8 @@ A simple DMA engine transfers data from external memory into on-chip BRAMs (inst
 - The DMA engine operates **only before kernel launch** and is idle during execution. There is no arbitration with the L1 cache for the external memory interface because the SM is not executing when DMA is active.
 - The 32-byte burst size keeps address logic simple (5-bit aligned offsets). Multiple bursts are issued sequentially until the full transfer is complete.
 - The DMA engine writes to the target BRAM's write port, which is otherwise idle at runtime (instruction BRAM and lookup table BRAM are read-only during execution).
+
+**The F2/multi-SM revision — the image-load window (built).** The engine above is the single-SM/DE-10 form, where the images already sit in the SM's own external memory. In the multi-SM composition a loader master would need its own memory port (or a mux into an SM's), while the host's DMA path already carries the bytes — so the F2 control plane replaces the engine with `rtl/core/load_bridge.sv`: an AXI4 write slave on the shell's `dma_pcis` decode that unpacks wide host write bursts directly onto the broadcast `im_*`/`tl_*` faces, one word per cycle, images never touching HBM. Window map: instruction word *w* at byte offset 4·*w*; SFU image word *w* at 0x100000 + 4·*w* (the §2.3.3 1024 + 16 words). Writes are legal only while the machine is idle (`STATUS.BUSY` low); a burst arriving otherwise is consumed and discarded with SLVERR and the sticky `LOAD_ERR` bit (AXI forbids refusing a burst mid-protocol), as is a burst of an unsupported shape. Partially-strobed words are silently skipped (how a host lands an image whose tail does not fill a beat); an out-of-range word index is dropped with the error bit. Reads of the window return zeros, only so a stray read cannot hang the interconnect.
 
 ### 6.8 Multi-SM Configuration
 
