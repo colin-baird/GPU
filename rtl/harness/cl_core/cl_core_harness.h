@@ -36,13 +36,10 @@
 // sticky error bit instead of an exception. Every load / config / launch
 // entry point therefore begins with `ensure_idle()`, which issues
 // `CTRL.RESET` and waits out the sequence when the machine is anywhere but
-// IDLE. What survives that reset is SPLIT: the instruction image and the
-// §2.3.3 table copies are block RAM with no reset port and persist (§6.6),
-// but the descriptor tail is `sfu_unit`'s `desc_q` flop file, which `rst_n`
-// clears to the all-zero RAW slot — so a caller whose kernels use any PWL
-// function must reload the SFU image after every reset, or every family
-// silently degrades to a raw table read. (§6.6 states persistence flatly;
-// the conflict is an open resolution logged in UNTESTED.md.)
+// IDLE. §6.6's persistence clause holds for the whole load surface: the
+// instruction image, the §2.3.3 table copies AND the descriptor file (a
+// reset-less prim_ram_mlab in `sfu_unit`) all survive the sequence, so a
+// caller reloads only what actually changed between launches.
 //
 // ---------------------------------------------------------------------
 // CYCLE COUNTS ARE CONTEXT, NOT A CONTRACT — the `SmTopHarness` stance,

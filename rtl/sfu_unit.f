@@ -5,6 +5,7 @@
 # until the generator lands.
 core/dispatch_pkg.sv
 prim/prim_ram_sdp.sv
+prim/prim_ram_mlab.sv
 prim/prim_mult18x2_s_p2.sv
 common/pipe_delay.sv
 core/sfu_unit.sv

@@ -122,7 +122,7 @@
 // five bits, and what the record holds is their CARRY VECTOR alone — the
 // constant k[j] pattern the mask XORs against is a literal the face folds
 // back in, which is what keeps a zero record field the decode of the all-zero
-// word (see RESET EQUIVALENCE). And the decode does not also
+// word (see ZERO EQUIVALENCE). And the decode does not also
 // pay the store's fan-out: a rank of its own stands between the decode and
 // the file (see THE LOAD FACE'S OWN CYCLE), so the decode drives that rank
 // and the following cycle drives the 16 slots.
@@ -130,9 +130,11 @@
 // variant bit qualifies the class and arm one-hots (a TLOOKUP forces the raw
 // path whatever the addressed descriptor says), and the raw base picks
 // between the descriptor's table base and the instruction's immediate.
-//   RESET EQUIVALENCE. The file resets to '0, which is exactly the record
-// the decoder produces for the all-zero (unconfigured) descriptor word, so
-// the §2.3.3 unconfigured-slot RAW behavior is preserved bit for bit: PRE
+//   ZERO EQUIVALENCE. The file powers up all-zero (the prim_ram_mlab
+// artifact-4 contract; there is deliberately no reset — see STORAGE), and
+// the all-zero slot is exactly the record the decoder produces for the
+// all-zero (unconfigured) descriptor word, so the §2.3.3 unconfigured-slot
+// RAW behavior is preserved bit for bit: PRE
 // field 0 IS PRE_RAW so the "not raw" bit is 0 and every class one-hot is 0;
 // with no class lit every arm one-hot, every SYM flag and the shift base are
 // 0; the fraction width is 0 so no bit of its mask meets fw >= 16 - i (the
@@ -417,12 +419,18 @@
 // STORAGE. Each lane owns a PRIVATE table copy (prim_ram_sdp,
 // OUTPUT_REG = 0) — the read ports are independent per lane and an M10K
 // cannot serve more than 1R+1W at this width, so replication is the only
-// mapping. The 16 descriptors are a flop file, not RAM: the face needs one
-// of them COMBINATIONALLY and they reset to zero, which is exactly the
-// model's unconfigured-descriptor state (an all-zero descriptor decodes as
-// RAW, spec §2.3.3). The file is PD_W bits per slot, not the raw 32: it
-// holds the decoded record, and nothing reads the raw word after the load
-// face (see WRITE-TIME DESCRIPTOR DECODE).
+// mapping. The 16 descriptors are a prim_ram_mlab, whose ASYNCHRONOUS read
+// serves the face's combinational need and whose LACK OF A RESET PORT is
+// itself load-bearing: the §2.3.3 image is host state, not machine state,
+// and §6.6 requires the whole of it — table copies AND descriptor tail — to
+// survive a reset so the host reloads only when the tables change. The
+// unconfigured-descriptor state rides the wrapper's power-up contract
+// instead of a reset: contents all-zero, and the all-zero record is the
+// decode of the all-zero word (see ZERO EQUIVALENCE), so an unloaded slot
+// decodes as RAW from power-up exactly as the model defines. The file is
+// PD_W bits per slot, not the raw 32: it holds the decoded record, and
+// nothing reads the raw word after the load face (see WRITE-TIME DESCRIPTOR
+// DECODE).
 //
 // DEGENERATE DESCRIPTORS. Field combinations the golden model itself leaves
 // undefined — a fraction width wider than 16 (F_IN below LOG2SEGS, or
@@ -749,7 +757,7 @@ module sfu_unit #(
     endgenerate
 
     // The decoded record, one per descriptor slot. Its zero value is the
-    // decode of the all-zero word — see RESET EQUIVALENCE in the header.
+    // decode of the all-zero word — see ZERO EQUIVALENCE in the header.
     localparam int unsigned PD_FLAGS_W = 16;
     localparam int unsigned PD_W = PD_FLAGS_W + 4 + 6 + 2 + 16 + 16 + 16
                                    + 19 + TBL_ADDR_W + 2*WORD_W;
@@ -799,19 +807,6 @@ module sfu_unit #(
     logic ld_desc;
     assign ld_desc = ld_addr_q[TBL_ADDR_W];
 
-    // Reset to zero: an all-zero descriptor decodes as RAW, which IS the
-    // §2.3.3 unconfigured-slot behavior (legacy TLOOKUP over the table
-    // region), so this power-up state is architecturally meaningful rather
-    // than qualified out.
-    logic [NUM_DESC-1:0][PD_W-1:0] desc_q;
-    always_ff @(posedge clk) begin
-        if (!rst_n) begin
-            desc_q <= '0;
-        end else if (ld_v_q && ld_desc) begin
-            desc_q[ld_addr_q[DESC_SEL_W-1:0]] <= ld_pd_q;
-        end
-    end
-
     logic                  tbl_wen;
     logic [TBL_ADDR_W-1:0] tbl_waddr;
     assign tbl_wen   = ld_v_q && !ld_desc;
@@ -833,7 +828,27 @@ module sfu_unit #(
     logic [PD_W-1:0]       face_pd;
     assign face_pwl = dp_bundle_q.op[0] == dispatch_pkg::SFU_V_SFU;
     assign face_fid = dp_bundle_q.op[4:1];
-    assign face_pd  = desc_q[face_fid];
+
+    // The descriptor file (see STORAGE in the header: asynchronous read for
+    // the face, no reset port so the loaded image survives `rst_n` per §6.6,
+    // power-up all-zero carrying the unconfigured-slot RAW decode). The
+    // wrapper's read-during-write input contract — never a CAPTURED read of
+    // the slot being written — is discharged structurally: descriptor writes
+    // come only from the §6.2 load face, which is machine-idle by contract,
+    // so no dispatch presents an SFU op whose `face_pd` is captured while
+    // `wen` is high (a stale `face_fid` may alias the written slot, and
+    // nothing looks at `rdata` on such a cycle).
+    prim_ram_mlab #(
+        .WIDTH(PD_W),
+        .DEPTH(NUM_DESC)
+    ) u_desc_file (
+        .clk  (clk),
+        .wen  (ld_v_q && ld_desc),
+        .waddr(ld_addr_q[DESC_SEL_W-1:0]),
+        .wdata(ld_pd_q),
+        .raddr(face_fid),
+        .rdata(face_pd)
+    );
 
     logic                  d_nraw;
     logic                  d_clamp;
@@ -1072,7 +1087,7 @@ module sfu_unit #(
     // exceeds any 16-bit operand, so those bases hold 2^16 and the compare is
     // constantly false. It is derived from op_fin_q for the same reason
     // isat_hi is — the record's zero value stays the decode of the all-zero
-    // word (see RESET EQUIVALENCE) — and it is lane-invariant, so one copy
+    // word (see ZERO EQUIVALENCE) — and it is lane-invariant, so one copy
     // serves the drain. The equivalence is machine-checked over all 16 F_IN
     // by all 65536 low halves.
     logic [16:0] i18_thr;

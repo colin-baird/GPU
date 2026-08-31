@@ -25,6 +25,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE prim_mult8_s_p2.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_mult33_s_p3.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_mult18x2_s_p2.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_sdp.sv
+set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_mlab.sv
 set_global_assignment -name SYSTEMVERILOG_FILE pipe_delay.sv
 set_global_assignment -name SYSTEMVERILOG_FILE tensor_pe.sv
 set_global_assignment -name SYSTEMVERILOG_FILE tensor_array.sv

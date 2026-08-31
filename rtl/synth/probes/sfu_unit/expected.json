@@ -1,11 +1,11 @@
 {
   "m10k": {
     "eq": 8,
-    "expect": "Each of the 2 lanes owns a PRIVATE 1024x32 segment-table copy (prim_ram_sdp, OUTPUT_REG 0), and an M10K at depth 1024 is x8 or x10 wide ([H] Table 2-6), so one copy stitches 4 blocks: 2 x 4 = 8, scaling NUM_LANES x 4. Replication is forced, not chosen \u2014 the read ports are independent per lane, and the block's true-dual-port mode tops out at 512x20, so the spec's 'one true-dual-port BRAM36' cannot map as written. Anything ABOVE 8 means the 16 descriptors (a flop file by design \u2014 the face needs one of them combinationally) or the 1,024-bit capture/result ranks were inferred into block RAM behind the design's back (rule 2). Anything BELOW 8 means the fitter packed same-control copies into shared blocks, the P6 mechanism \u2014 read the RAM summary before treating it as a win, because the copies' addresses are NOT the same signal."
+    "expect": "Each of the 2 lanes owns a PRIVATE 1024x32 segment-table copy (prim_ram_sdp, OUTPUT_REG 0), and an M10K at depth 1024 is x8 or x10 wide ([H] Table 2-6), so one copy stitches 4 blocks: 2 x 4 = 8, scaling NUM_LANES x 4. Replication is forced, not chosen \u2014 the read ports are independent per lane, and the block's true-dual-port mode tops out at 512x20, so the spec's 'one true-dual-port BRAM36' cannot map as written. Anything ABOVE 8 means the descriptor MLAB (which must stay LUTRAM: an M10K read is synchronous and cannot serve the DSEL face's combinational need) or the 1,024-bit capture/result ranks were inferred into block RAM behind the design's back (rule 2). Anything BELOW 8 means the fitter packed same-control copies into shared blocks, the P6 mechanism \u2014 read the RAM summary before treating it as a win, because the copies' addresses are NOT the same signal."
   },
   "mlab": {
-    "eq": 0,
-    "expect": "No LUTRAM anywhere: the only wide-shallow structures in this unit are the descriptor flop file (16 x 32, read combinationally at the face \u2014 an MLAB cannot serve that), the per-lane sideband delay lines (pipe_delay, which pins AUTO_SHIFT_REGISTER_RECOGNITION OFF precisely so the deeper ones do not become altshift_taps), and the capture/result ranks. Any MLAB is behind-the-back inference (rule 2) and names which of those three the fitter reinterpreted."
+    "eq": 9,
+    "expect": "The 16-descriptor file is a deliberate prim_ram_mlab (16 x 169 pre-decoded records): the MLAB's ASYNCHRONOUS read serves the DSEL face's combinational need, and its lack of a reset port is load-bearing -- the loaded image survives CTRL.RESET per spec 6.6, with the unconfigured-slot RAW state riding the wrapper's power-up-zero contract. 9 is the geometry rule: ceil(169/20) blocks at 32x20, depth 16 of 32 rows used; only this fit prices it, so a different exact count here is a stitch-mode reading (64x10 vs 32x20), not automatically an error -- read the RAM summary. ABOVE the descriptor file's stitch means something else (a sideband delay line or a capture/result rank) was reinterpreted as LUTRAM behind the design's back (rule 2); 0 means the file landed in flops and the ramstyle steer was ignored -- the reset-survival property still holds (no reset term exists) but the area win did not."
   },
   "dsp": {
     "eq": 2,
@@ -22,6 +22,6 @@
     "expect": "Measured, no bracket (the standing lesson: only a fit prices width). The unit trades a family-per-datapath evaluator for ONE 32-bit bidirectional funnel, ONE 35-bit arithmetic POST funnel and ONE shared 32-bit adder per lane, so the datapath is narrow and the ledger number is dominated by the 1,024-bit capture rank, the 1,024-bit result rank and the per-lane sideband delay lines rather than by arithmetic. Round 1 sets the reference."
   },
   "registers": {
-    "expect": "Measured, no bracket. Predicted envelope: 1,024 capture + 1,024 result rank + 512 descriptor flops + ~130 op_* rank + ~130 group-tag delay + per-lane (49 p0 + 47 x 6 sideband + 48 f16 + 96 raw + ~140 p6) x NUM_LANES, plus the ~5.5K harness chain and re-rank. A count materially above that means a rank was duplicated."
+    "expect": "Measured, no bracket. Predicted envelope: 1,024 capture + 1,024 result rank (the descriptor records live in the MLAB, not in flops) + ~130 op_* rank + ~130 group-tag delay + per-lane (49 p0 + 47 x 6 sideband + 48 f16 + 96 raw + ~140 p6) x NUM_LANES, plus the ~5.5K harness chain and re-rank. A count materially above that means a rank was duplicated."
   }
 }

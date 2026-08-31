@@ -22,11 +22,13 @@
 - **E1's local twin LANDED**: `rtl/harness/cl_core/` (`ClCoreHarness`, the persistent multi-launch
   host driver at the NUM_SMS=1 elaboration) + `tests/common/cl_launch_runner.h` + the flagships'
   `--rtl-cl` mode. The rehearsal found a second machine defect no status check could see:
-  `sfu_unit`'s descriptor file is cleared by `CTRL.RESET` against §6.6's persistence clause
-  (caught by the stage goldens alone; the runner reloads the SFU image per launch as the
-  workaround; un-reset `desc_q` vs amend §6.6 is an open user call, see `UNTESTED.md`).
-- **Next**: the Vivado fits (F5), then Track D (vendor CL wrapper, HDK flow); the desc_q/§6.6
-  resolution whenever the user rules.
+  `sfu_unit`'s descriptor file was cleared by `CTRL.RESET` against §6.6's persistence clause
+  (caught by the stage goldens alone). **RESOLVED by user ruling 2026-08-31**: the descriptor
+  file is now a reset-less `prim_ram_mlab` (async read for the face, power-up-zero = the RAW
+  decode), the whole §2.3.3 image survives reset as §6.6 states, and the CL runner loads it once
+  per machine — every later SFU-using chain launch is a persistence witness. SYNTH-PENDING on
+  the owed P40/P42 refits (mlab gates 0 → 9).
+- **Next**: the Vivado fits (F5), then Track D (vendor CL wrapper, HDK flow).
 
 ## Goal
 

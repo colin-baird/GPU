@@ -424,10 +424,9 @@ void ClCoreHarness::ensure_idle() {
     if ((st & blocking) == 0u) return;
 
     // §6.6's sequence: quiesce (every bridge idle) → soc reset → TMEM sweep.
-    // The instruction image and the SFU table copies survive it (block RAM,
-    // no reset port); the SFU DESCRIPTOR TAIL does not — `sfu_unit`'s
-    // `desc_q` flop file clears — so an SFU-using caller reloads the §2.3.3
-    // image after every reset (the file-header note).
+    // The instruction and §2.3.3 images survive it in full (block RAM and
+    // the reset-less descriptor MLAB alike), so a caller reloads only what
+    // changed.
     csr_write(kCtrl, kCtrlReset);
     for (int g = 0; g < kResetPolls; g++) {
         st = csr_read(kStatus);

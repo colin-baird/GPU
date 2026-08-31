@@ -10,6 +10,7 @@ prim/prim_mult8_s_p2.sv
 prim/prim_mult33_s_p3.sv
 prim/prim_mult18x2_s_p2.sv
 prim/prim_ram_sdp.sv
+prim/prim_ram_mlab.sv
 common/pipe_delay.sv
 core/tensor_pe.sv
 core/tensor_array.sv

@@ -102,6 +102,8 @@ struct ClMachine {
     // The FlatMemory the store was bound to, kept for the one-chain-per-process
     // check below.
     const FlatMemory* memory = nullptr;
+    // The §2.3.3 image is loaded once for the machine's whole life (below).
+    bool sfu_loaded = false;
 };
 
 // The machine is deliberately NEVER DESTROYED. Verilator's context is its own
@@ -254,16 +256,16 @@ inline LaunchResult run_launch_cl(FunctionalModel& model, SimConfig& config,
     config.kernel_args = step.kernel_args;
     config.validate();
 
-    // EVERY LAUNCH. §6.6 says the lookup-table image persists across
-    // `CTRL.RESET`, and half of it does: the §2.3.3 table copies are block RAM
-    // with no reset port. The DESCRIPTOR TAIL is not — `sfu_unit`'s `desc_q` is
-    // a flop file that clears to the all-zero (RAW) slot on `rst_n`, which the
-    // reset sequence asserts. A machine that reloaded the image once would
-    // therefore evaluate every PWL family as a raw table read from the second
-    // launch on, so the image is reloaded ahead of each launch, after the load
-    // face's own IDLE gate has run the reset.
-    if (!cl_lookup_table_path().empty()) {
+    // ONCE, for the machine's whole life: §6.6's persistence clause holds for
+    // the ENTIRE §2.3.3 image — the table copies (block RAM, no reset port)
+    // and the descriptor file (`sfu_unit`'s prim_ram_mlab, likewise
+    // reset-less) both ride out every `CTRL.RESET` the IDLE gate issues — so
+    // an image reloaded per launch would be a host that does not trust its
+    // machine. Loading once is also the arm under test: every SFU-using
+    // launch after the first is a witness that the image really persisted.
+    if (!machine.sfu_loaded && !cl_lookup_table_path().empty()) {
         hw.load_lookup_table(cl_lookup_table_path());
+        machine.sfu_loaded = true;
     }
 
     std::array<uint32_t, ClCoreHarness::kNumArgs> args{};

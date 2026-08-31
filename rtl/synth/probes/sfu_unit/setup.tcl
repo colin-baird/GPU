@@ -19,6 +19,7 @@ set_global_assignment -name TOP_LEVEL_ENTITY synth_probe_sfu_unit
 set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
 set_global_assignment -name SYSTEMVERILOG_FILE dispatch_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_sdp.sv
+set_global_assignment -name SYSTEMVERILOG_FILE prim_ram_mlab.sv
 set_global_assignment -name SYSTEMVERILOG_FILE prim_mult18x2_s_p2.sv
 set_global_assignment -name SYSTEMVERILOG_FILE pipe_delay.sv
 set_global_assignment -name SYSTEMVERILOG_FILE sfu_unit.sv

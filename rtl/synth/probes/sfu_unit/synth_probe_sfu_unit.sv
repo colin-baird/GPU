@@ -7,10 +7,12 @@
 //
 //   1. THE STORAGE MAPPING, as a design rule: M10K == 8 (each lane owns a
 //      private 1024x32 segment-table copy, and a 1024-deep M10K is x8/x10
-//      wide, so one copy stitches four blocks), MLAB == 0 (the 16
-//      descriptors are a flop file by design — any LUTRAM means the fitter
-//      inferred a memory out of them or out of the capture/result/skid
-//      ranks behind the design's back, a rule-2 concern), DSP == 2 (one
+//      wide, so one copy stitches four blocks), MLAB == 9 (the 16 x 169
+//      descriptor file is a deliberate prim_ram_mlab — async read for the
+//      DSEL face, reset-less so the image survives CTRL.RESET; 9 =
+//      ceil(169/20) by geometry — any LUTRAM beyond that stitch means the
+//      fitter reinterpreted the capture/result/skid ranks behind the
+//      design's back, a rule-2 concern), DSP == 2 (one
 //      prim_mult18x2_s_p2 per lane; a higher count means the sum-of-two
 //      decomposed into separate multiplies and a fabric add).
 //
