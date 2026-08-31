@@ -194,6 +194,38 @@ must be read explicitly. `common/clocks.xdc` carries the same 150 MHz
 `create_clock` the Quartus flow's `clocks.sdc` does, so both tools answer the
 same question.
 
+**A two-clock probe needs no flow change — only a different XDC.** The F2
+memory path crosses the SM/shell domain into the HBM ports' AXI domain, so its
+units have two clock ports, and `build.tcl` already reads whatever `VV_XDC`
+stages. `common/clocks_f2.xdc` is that file: two `create_clock`s at the
+**deployment periods** — `clk` 4.000 ns (250 MHz, the shell's `clk_main_a0`)
+and `axi_clk` 2.222 ns (450 MHz, the HBM pseudo-channel AXI3 ports) — plus one
+`set_clock_groups -asynchronous` between them. Three things about it are worth
+knowing before reading a result:
+
+- **The asynchronous group is load-bearing, not tidying.** The two domains meet
+  only through `common/fifo_async` Gray pointers and `common/sync_2ff` levels.
+  Timed as synchronous, every pointer bit and synchronizer input becomes a
+  cross-domain path with no defined phase relationship, and WNS fills with
+  paths that are false by construction while the real intra-domain families
+  sink out of sight.
+- **`create_clock` matches ports by literal name, and a miss is silent.** The
+  file assumes ports named `clk` and `axi_clk`; a top that names them anything
+  else (`prim_ram_sdp_dc`'s `wr_clk`/`rd_clk`) needs its own XDC beside its
+  probe directory, because an unclocked domain does not fail — it simply
+  vanishes from WNS, the same trap as running with no XDC at all.
+- **`metrics.txt` carries ONE clock and one slack.** `build.tcl` writes
+  `clock=` from `get_clocks`' first entry and `worst_setup_slack_ns` from the
+  worst path across *both* domains. Per-domain numbers come from the clock
+  summary and intra-clock tables in `<rev>.timing.rpt`, and a report must name
+  which constraint produced the number it quotes.
+
+`common/clocks_shell.xdc` is the single-clock companion — `clk` at 4.000 ns
+alone — for the soc-scope units that live entirely in the shell domain. Both
+files deliberately drop the 150 MHz figure: their units never enter the DE-10
+Nano build, so the deployment clock is the only period anyone will run them at,
+and `rtl/CLAUDE.md` rule 7's Quartus/A6 authority does not reach them.
+
 **With no XDC there are no clocks**, and the reports come back meaningless —
 WNS `1e+30`, and the placer prints `Timing had been disabled during Placer`.
 That is a red flag, never a pass. If a run's slack looks impossibly good, check
@@ -366,6 +398,7 @@ summary lines of the form `N Infos, 0 Warnings, 0 Critical Warnings and
 | `uname`-related "unsupported architecture" | Shim not on PATH | Use the wrapper; do not hand-roll the env |
 | "output directory does not exist" | `~` in a Tcl path | Absolute paths |
 | WNS `1e+30`; "Timing had been disabled during Placer" | No XDC read, so no clocks | Read an XDC; never quote that slack as a pass |
+| `worst_setup_slack_ns` EMPTY in `metrics.txt`; the Intra Clock Table has pulse-width rows but no setup row | Usually NOT an error: the design contains no register-to-register path in any constrained domain. Measured on the `prim_ram_sdp_dc` probe (2026-08-31) — a bare storage wrapper whose write port drives LUTRAM with no capture flop, whose one read register's source edge crosses domains and is correctly excluded by the asynchronous group, and whose outputs end at unconstrained OOC ports | Check the clock summary before concluding anything. Clocks listed at their stated periods = the constraints were read and there is genuinely nothing to time; report the structural reason rather than a number. Absent clocks = the no-XDC row above |
 | `NSTD-1` / `UCIO-1` errors at `write_bitstream` | No `IOSTANDARD`/`PACKAGE_PIN` | Add an XDC, or (smoke only) downgrade both to Warning |
 | Build dies / VM unresponsive | RAM exhaustion from concurrency | Rule V1; serialize |
 | `Killed` in `run.log`, `.flow.done` `status=137`, `journalctl -k` shows `Out of memory: Killed process … (vivado)` | Too many threads for the RAM: one ~3 GB helper process per thread under Rosetta | Re-run with `VIVADO_THREADS=1` or `2`; the 8-thread ladder is for unit probes |

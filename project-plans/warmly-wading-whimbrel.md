@@ -35,8 +35,18 @@
   smoke stages data in and extracts results through the window; the BFM's `muxed_port` monitor
   stands guard on the one-ID-in-flight property. Three review-caught arbitration/CDC defects
   fixed pre-commit (Test-Yield Log). Windows OPEN, Vivado probes SYNTH-PENDING.
-- **Next**: the Vivado fits (F5), then Track D (vendor CL wrapper, HDK flow) — the wrapper now
-  reduces to the shell, the HBM IP + MMCM, and stock width-conversion into the data window.
+- **F5 SEVEN OF EIGHT HARVESTED 2026-08-31** (xcku5p, every pre-registered assertion green on
+  first submission, zero inference surprises): **the §A3 verdict is in — `avl_axi3_bridge`
+  closes the fast domain at +0.476 ns against the 450 MHz HBM period** (remap arm, 0/3,266
+  endpoints), and `host_data_bridge`'s burst chopper closes IN the 450 MHz domain at +0.398 —
+  A-I6 made physical on the deployment fabric generation. `prim_ram_sdp_dc` maps to LUTRAM by
+  attribute; soc_csr/load_bridge/load_router/hbm_port_mux census-clean (the mux is 5 FFs exact).
+  The composed `cl_core` two-clock fit is IN FLIGHT (pre-registered capacity risk: ~95 % of the
+  stand-in device; a route failure there is informative, not an RTL failure — the target is the
+  far larger VU47P).
+- **Next**: harvest the composed `cl_core` fit, then Track D (vendor CL wrapper, HDK flow) — the
+  wrapper now reduces to the shell, the HBM IP + MMCM, and stock width-conversion into the data
+  window.
 
 ## Goal
 
