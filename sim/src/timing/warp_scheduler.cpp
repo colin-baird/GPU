@@ -109,7 +109,26 @@ WarpScheduler::WarpScheduler(uint32_t num_warps, WarpState* warps,
                    &bitmap_head_, &output_,
                    &diagnostics_, &ldst_issued_total_, &tensor_issued_total_,
                    &copy_issued_total_, &smem_issued_total_, &logical_cycle_,
-                   &smem_pred_free_, &smem_pred_valid_, &barrier_arrived_);
+                   &smem_pred_free_, &smem_pred_valid_, &barrier_arrived_,
+                   &gbar_arrived_);
+}
+
+bool WarpScheduler::current_gbar_all_arrived() const {
+    uint32_t active_count = 0;
+    uint32_t arrived_count = 0;
+    for (uint32_t w = 0; w < num_warps_; ++w) {
+        if (!warps_[w].active_.current()) continue;
+        ++active_count;
+        if (gbar_arrived_.current()[w]) ++arrived_count;
+    }
+    return active_count > 0 && arrived_count == active_count;
+}
+
+void WarpScheduler::release_gbarrier() {
+    // reset() writes T{} into both slots, which for std::array<bool> is
+    // all-false — the atomic clear the release requires.
+    gbar_arrived_.reset();
+    stats_.gbarrier_releases++;
 }
 
 bool WarpScheduler::smem_reservable(const DecodedInstruction& d,
@@ -373,6 +392,20 @@ void WarpScheduler::evaluate() {
         if (barrier_arrived_.next()[w]) {
             stats_.warp_stall_barrier[w]++;
             diagnostics_.next_mut()[w] = SchedulerIssueOutcome::AT_BARRIER;
+            continue;
+        }
+
+        // Parked-at-GRID-barrier gate (spec sec 4.9.1). The exact shape of the
+        // barrier gate above, and placed beside it for the same reason: a
+        // parked warp must never touch the downstream gates or their stall
+        // counters. The one difference is upstream — no release is computed at
+        // the top of this evaluate(), because the grid release is granted from
+        // outside the SM by release_gbarrier() between ticks. All warps parked
+        // therefore means no new work issues, and the pipeline drains on its
+        // own while the machine waits for the slowest SM.
+        if (gbar_arrived_.next()[w]) {
+            stats_.warp_stall_gbarrier[w]++;
+            diagnostics_.next_mut()[w] = SchedulerIssueOutcome::AT_GBARRIER;
             continue;
         }
 
@@ -761,6 +794,21 @@ void WarpScheduler::evaluate() {
         issue_consumed(selected_warp, selected_entry.decoded,
                        SchedulerIssueOutcome::AT_BARRIER);
         stats_.barrier_arrivals++;
+    } else if (has_selected_entry &&
+               selected_entry.decoded.type == InstructionType::GBARRIER) {
+        // ---- Grid-barrier arrival ------------------------------------------
+        // BARRIER's arrival arm exactly: the instruction occupies the cycle's
+        // single issue slot, is never dispatched, advances the architectural PC
+        // through a functional no-op, and parks the warp by setting its bit.
+        // What differs is the release — nothing in this scheduler clears the
+        // bit. The SM becomes READY once every resident warp has arrived and the
+        // pipeline has drained, and the machine grants the release to every
+        // ready SM together (spec sec 4.9.1).
+        func_model_.execute(selected_warp, selected_entry.pc);
+        gbar_arrived_.next_mut()[selected_warp] = true;
+        issue_consumed(selected_warp, selected_entry.decoded,
+                       SchedulerIssueOutcome::AT_GBARRIER);
+        stats_.gbarrier_arrivals++;
     } else if (has_selected_entry &&
                selected_entry.decoded.type == InstructionType::TWAIT) {
         // ---- TWAIT (producer-side drain) ------------------------------------

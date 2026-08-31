@@ -222,6 +222,7 @@ module copy_mem_smem_cluster #(
 
     // Status out (`lsu_cluster`'s group verbatim).
     output logic                             st_idle,
+    output logic                             st_mem_transport_idle,
     output logic [$clog2(FIFO_ENTRIES+1)-1:0] st_fifo_count_q,
     output logic [$clog2(FIFO_ENTRIES+1):0]  st_fifo_pushes_q,
     output logic [3:0]                       st_l1_stall_q,
@@ -474,6 +475,7 @@ module copy_mem_smem_cluster #(
         .wbr_data_q            (wbr_data_q),
         .wbr_accept            (wbr_accept),
         .st_idle               (st_idle),
+        .st_mem_transport_idle (st_mem_transport_idle),
         .st_fifo_count_q       (st_fifo_count_q),
         .st_fifo_pushes_q      (st_fifo_pushes_q),
         .st_l1_stall_q         (st_l1_stall_q),

@@ -49,8 +49,32 @@ public:
     // Advance one cycle. Returns true if simulation should continue.
     bool tick();
 
-    // Run to completion or max_cycles
-    void run(uint64_t max_cycles = 0);
+    // Why run() gave the machine back.
+    //   Finished          — every warp retired and the pipeline drained.
+    //   GbarReady         — this SM has reached a grid barrier and drained
+    //                       (spec sec 4.9.1); it stays parked until the caller
+    //                       grants release_gbarrier() and calls run() again.
+    //   CyclesExhausted   — the max_cycles budget ran out first.
+    // The budget is cumulative over every run() call on one TimingModel, so an
+    // SM rotated through many epochs is bounded by the same number a
+    // single-epoch run is.
+    enum class RunStatus { Finished, GbarReady, CyclesExhausted };
+
+    // Run to completion, to a grid barrier, or to max_cycles. At num_sms <= 1
+    // there is no grid to wait for, so a ready SM releases itself and run()
+    // never returns GbarReady — every single-SM caller sees the behavior it
+    // always had.
+    RunStatus run(uint64_t max_cycles = 0);
+
+    // True when this SM is ready to cross a grid barrier (spec sec 4.9.1):
+    // every resident warp has arrived at its GBARRIER and the SM is drained
+    // (the completion drain predicate, minus warp inactivity). All warps being
+    // parked is what makes the drain reachable — no new work can issue.
+    bool current_gbarrier_ready() const;
+
+    // Grant this SM the grid-barrier release: clear its arrival plane and count
+    // the release. Called between run() calls by whoever owns the grid join.
+    void release_gbarrier();
 
     uint64_t cycle_count() const { return cycle_; }
     // Post-commit state of the most recently completed tick. Materialized on

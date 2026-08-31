@@ -77,7 +77,8 @@
 //     overlapping the base vector (the P15/P23 idiom): it feeds the fill skid,
 //     a cone disjoint from address generation.
 //   - THE COMBINATIONAL OUTPUTS GET ZERO-LOGIC CAPTURE FLOPS: `st_idle`,
-//     `mem_rd_slot_staged` and the Avalon command group.
+//     `st_mem_transport_idle`, `mem_rd_slot_staged` and the Avalon command
+//     group.
 //   - THE OUTPUT FOLD IS PIPELINED in 128-bit partials over the writeback
 //     packet, the shared-memory beat record and the Avalon write word (the P9
 //     lesson: an unpipelined fold becomes the probe's own worst path).
@@ -166,6 +167,7 @@ module synth_probe_lsu_cluster (
     logic [LANES-1:0]    wbr_mask_q;
     logic [VEC_W-1:0]    wbr_data_q;
     logic                st_idle;
+    logic                st_mem_transport_idle;
     logic [FCNT_W-1:0]   st_fifo_count_q;
     logic [FCNT_W:0]     st_fifo_pushes_q;
     logic [3:0]          st_l1_stall_q;
@@ -246,6 +248,7 @@ module synth_probe_lsu_cluster (
         .wbr_data_q        (wbr_data_q),
         .wbr_accept        (stim_q[F_CTL+7]),
         .st_idle           (st_idle),
+        .st_mem_transport_idle(st_mem_transport_idle),
         .st_fifo_count_q   (st_fifo_count_q),
         .st_fifo_pushes_q  (st_fifo_pushes_q),
         .st_l1_stall_q     (st_l1_stall_q),
@@ -266,7 +269,7 @@ module synth_probe_lsu_cluster (
     // Stage 1a: zero-logic capture of the combinational outputs.
     logic [CMD_CAP_W-1:0] cap_cmd_q;
     logic [AVL_W-1:0]     cap_wdata_q;
-    logic [2:0]           cap_bwd_q;
+    logic [3:0]           cap_bwd_q;
 
     // Stage 1b: partial folds over the registered outputs.
     logic [WB_PARTS-1:0] fold_wb_q;
@@ -295,7 +298,8 @@ module synth_probe_lsu_cluster (
             cap_cmd_q   <= {avl_read, avl_write, avl_address, avl_burstcount,
                             avl_byteenable};
             cap_wdata_q <= avl_writedata;
-            cap_bwd_q   <= {st_idle, mem_rd_slot_staged, copy_rd_slot_staged};
+            cap_bwd_q   <= {st_idle, st_mem_transport_idle,
+                            mem_rd_slot_staged, copy_rd_slot_staged};
             for (int unsigned k = 0; k < WB_PARTS; k++) begin
                 fold_wb_q[k] <= ^wbr_data_q[k*PART_W +: PART_W];
             end

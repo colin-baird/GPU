@@ -434,12 +434,15 @@ void SocTopHarness::apply_accepted_beats(uint32_t sm) {
 // slowest straggler's tail, not a sum. `fx_valid` here is each SM's fixed
 // units' SELECTED face (§4.7): a live skid entry exists only on frozen
 // cycles, so on any cycle the machine could be quiescent an empty face means
-// both ranks are empty (the SmTopHarness rationale, per plane).
+// both ranks are empty (the SmTopHarness rationale, per plane). Each SM's
+// `mem_transport_idle` plane joins its `lsu_idle` plane for the same reason it
+// does in the single-SM harness: the cache half of §5.6.1 says nothing about
+// that SM's write buffer.
 bool SocTopHarness::machine_quiet() const {
     const uint32_t all_sms = (1u << kNumSms) - 1u;
     const bool sm_quiet =
         (dut_.all_inactive == all_sms) && (dut_.lsu_idle == all_sms) &&
-        (dut_.lsu_busy_q == 0) &&
+        (dut_.mem_transport_idle == all_sms) && (dut_.lsu_busy_q == 0) &&
         (dut_.smem_store_quiescent_q == all_sms) && (dut_.copy_busy_q == 0) &&
         (dut_.tensor_empty == all_sms) && (dut_.tmem_zero_busy_q == 0) &&
         (dut_.any_outstanding_tensor == 0) && (dut_.any_outstanding_copy == 0) &&

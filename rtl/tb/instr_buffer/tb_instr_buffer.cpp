@@ -125,6 +125,7 @@ Entry unpack_entry(const uint32_t* words, int warp) {
     e.imm = static_cast<uint32_t>(get_bits(words, b + issue_tb::kBImm, 32));
     e.predicted_taken = get_bits(words, b + issue_tb::kBPredTaken, 1) != 0;
     e.is_barrier = get_bits(words, b + issue_tb::kBIsBarrier, 1) != 0;
+    e.is_gbarrier = get_bits(words, b + issue_tb::kBIsGbarrier, 1) != 0;
     e.is_twait = get_bits(words, b + issue_tb::kBIsTwait, 1) != 0;
     e.is_cpwait = get_bits(words, b + issue_tb::kBIsCpwait, 1) != 0;
     e.is_tmembase = get_bits(words, b + issue_tb::kBIsTmembase, 1) != 0;

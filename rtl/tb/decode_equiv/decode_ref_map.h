@@ -110,6 +110,7 @@ constexpr uint32_t kSysTmembase = 3;
 constexpr uint32_t kSysEcall = 4;
 constexpr uint32_t kSysEbreak = 5;
 constexpr uint32_t kSysInvalid = 6;
+constexpr uint32_t kSysGbarrier = 7;
 
 constexpr uint32_t kTnOpTmma = 0;
 constexpr uint32_t kTnOpTmemld = 1;
@@ -224,9 +225,10 @@ inline Reference reference(const gpu_sim::DecodedInstruction& d, uint32_t pc) {
     // forms take the zero-extended `tmem_row` the sim parked outside it.
     e.imm = static_cast<uint32_t>(d.imm);
 
-    // The fifteen class flags, each the one-hot of its own decoded type
+    // The seventeen class flags, each the one-hot of its own decoded type
     // (issue_pkg.sv names the decode source of every one).
     e.is_barrier = d.type == InstructionType::BARRIER;
+    e.is_gbarrier = d.type == InstructionType::GBARRIER;
     e.is_twait = d.type == InstructionType::TWAIT;
     e.is_cpwait = d.type == InstructionType::COPY_WAIT;
     e.is_tmembase = d.type == InstructionType::TMEMBASE;
@@ -402,6 +404,10 @@ inline Reference reference(const gpu_sim::DecodedInstruction& d, uint32_t pc) {
         // the class code exists so a SYSTEM entry names its own instruction.
         case InstructionType::BARRIER:
             e.op = kSysBarrier;
+            r.op_care = kOpCareSystem;
+            break;
+        case InstructionType::GBARRIER:
+            e.op = kSysGbarrier;
             r.op_care = kOpCareSystem;
             break;
         case InstructionType::TWAIT:

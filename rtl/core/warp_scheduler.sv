@@ -1361,6 +1361,7 @@ module warp_scheduler #(
         assign unused_ce_sink = ^{ce.pc, ce.unit, ce.op, ce.has_rd, ce.rd,
                                   ce.rs1, ce.rs2, ce.imm[31:12],
                                   ce.predicted_taken, ce.is_barrier,
+                                  ce.is_gbarrier,
                                   ce.is_twait, ce.is_cpwait, ce.is_ebreak,
                                   ce.is_invalid,
                                   ce.shadow_setting, ce.is_tensor_writer,
@@ -1775,10 +1776,14 @@ module warp_scheduler #(
             // shape write is dispatch-side (§2.7.1; module header);
             // `is_setrpc` is read on the ACT rank alone, where the §2.6 arm
             // face is driven, and gates nothing here — SETRPC is an ordinary
-            // ALU op that never enters the branch shadow. `pc`,
+            // ALU op that never enters the branch shadow. `is_gbarrier` is
+            // decode-side only in this scheduler: the §4.9.1 grid-barrier
+            // arrival plane and its external release permit are not built
+            // here, so no gate reads the flag. `pc`,
             // `op`, `rs1`, `rs2` and `imm`'s upper bits ride the bundle out of
             // the CAPTURED copy in the ACT rank, never from here.
             assign unused_ent_bits[gw][gk] = e.predicted_taken ^ e.is_ecall
+                                           ^ e.is_gbarrier
                                            ^ e.is_cpshape ^ e.is_setrpc
                                            ^ (^e.pc) ^ (^e.op)
                                            ^ (^e.imm[31:12]);
@@ -2144,7 +2149,8 @@ module warp_scheduler #(
         // `g_ent[1]` instance above. Sunk rather than waived.
         logic unused_e1_sink;
         assign unused_e1_sink = ^{e1.pc, e1.op, e1.unit, e1.predicted_taken,
-                                  e1.is_barrier, e1.is_cpwait, e1.is_tmembase,
+                                  e1.is_barrier, e1.is_gbarrier,
+                                  e1.is_cpwait, e1.is_tmembase,
                                   e1.is_ebreak, e1.is_invalid, e1.is_ecall,
                                   e1.shadow_setting, e1.is_tensor_writer,
                                   e1.is_cpasync, e1.is_cpshape, e1.is_setrpc,
@@ -3320,7 +3326,8 @@ module warp_scheduler #(
     // class flag was consumed by the ELIG rank and rides the winner record as
     // a single bit instead. Sunk explicitly rather than waived.
     logic unused_ae_sink;
-    assign unused_ae_sink = ^{ae.predicted_taken, ae.is_barrier, ae.is_twait,
+    assign unused_ae_sink = ^{ae.predicted_taken, ae.is_barrier,
+                              ae.is_gbarrier, ae.is_twait,
                               ae.is_cpwait, ae.is_tmembase, ae.is_ebreak,
                               ae.is_invalid, ae.is_ecall, ae.shadow_setting,
                               ae.is_tensor_writer, ae.is_cpasync,

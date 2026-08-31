@@ -347,6 +347,40 @@
 // output survives as the transport's own honest report of its slot, which is
 // what `l1_cluster` re-exports for observation and what the equality
 // `cache_rd_req_valid_q == $past(copy_rd_slot_staged)` is checked against.
+//
+// ---------------------------------------------------------------------
+// THE TRANSPORT-IDLE OBSERVABLE (§5.6.1's other half)
+//
+// `transport_idle` reports that no external-memory transaction is held
+// anywhere in this unit. Five structures can hold one, and each contributes
+// its own term because none of them implies another:
+//
+//   1. The presenting client face — `rd_req_valid_q`, `wr_req_valid_q`. A
+//      request standing at the face this cycle is not yet in any queue here
+//      (the read push lands next edge, the write push lands next edge unless
+//      the buffer is full), so without these terms the reduction would read
+//      idle on the last cycle before the work arrives.
+//   2. The read request queue — a read staged and not yet submitted.
+//   3. The issued-read pairing queue — a read on the bus whose last beat has
+//      not returned. This is also what covers every fill beat of a live line:
+//      the queue pops on the LAST beat, so beats 0..LAST-1 and the cycle of
+//      the last beat all sit under a non-zero occupancy.
+//   4. The read-response metadata queue — a completed read the client has not
+//      popped. It becomes non-empty on the same edge `fill_beat_valid_q`
+//      presents the last beat, so the beat presentation needs no term of its
+//      own: term 3 covers it up to that edge and term 4 from it.
+//   5. The write buffer and the command register — `wr_q_size_q` for buffered
+//      records, `req_valid_q` for a command committed to the wrapper face. The
+//      two do not overlap at the tail: the head record pops at the PENULTIMATE
+//      beat, so the last beat of a burst is held by `req_valid_q` alone.
+//
+// WHAT A POSTED WRITE LEAVES UNOBSERVABLE. Avalon-MM posts writes and the
+// design synthesizes no write response (§5.6.1), so the last observable event
+// in a write's life is the wrapper accepting its final beat. `transport_idle`
+// therefore means "this SM has handed every write to the port and has no read
+// outstanding", which is what the port's own ordering rule turns into
+// visibility — it cannot mean "the bytes are in the DRAM array". A drain
+// predicate built on it inherits that boundary.
 module lsu_mem_if (
     input  logic                          clk,
     input  logic                          rst_n,
@@ -436,7 +470,24 @@ module lsu_mem_if (
     input  logic                          resp_beat_valid_q,
     input  logic [lsu_pkg::MEM_ID_W-1:0]  resp_id_q,
     input  logic [$clog2(lsu_pkg::LINE_BEATS)-1:0] resp_beat_idx_q,
-    input  logic [lsu_pkg::AVL_DATA_W-1:0] resp_data_q
+    input  logic [lsu_pkg::AVL_DATA_W-1:0] resp_data_q,
+
+    // -----------------------------------------------------------------
+    // Status out
+    // -----------------------------------------------------------------
+    // TRANSPORT IDLE — the §5.6.1 kernel-completion condition's TRANSPORT
+    // half, the half `lsu_l1`'s `st_idle_q` states it cannot see. Asserted
+    // when no external-memory transaction is held anywhere in this unit: see
+    // THE TRANSPORT-IDLE OBSERVABLE in the header for the term-by-term
+    // argument and for what a posted write leaves unobservable.
+    //
+    // COMBINATIONAL, and deliberately so, matching `lsu_cluster`'s `st_idle`
+    // (and carrying no `_q` suffix for the same reason): every term is a flop
+    // output — this unit's own occupancies and command register, and the
+    // client's two presenting valids — so registering the reduction would
+    // publish the condition a cycle after it became true and give a consumer
+    // that ANDs it with `st_idle` two different time bases.
+    output logic                          transport_idle
 );
 
     localparam int unsigned ADDR_W     = lsu_pkg::ADDR_W;
@@ -880,11 +931,23 @@ module lsu_mem_if (
     end
 
     // -----------------------------------------------------------------
+    // Transport idle (§5.6.1) — see THE TRANSPORT-IDLE OBSERVABLE
+    // -----------------------------------------------------------------
+    assign transport_idle = !rd_req_valid_q
+                            && !wr_req_valid_q
+                            && (rd_q_size_q    == '0)
+                            && (rd_iss_size_q  == '0)
+                            && (rd_meta_size_q == '0)
+                            && (wr_q_size_q    == '0)
+                            && !req_valid_q;
+
+    // -----------------------------------------------------------------
     // Occupancy outputs this transport does not read
     // -----------------------------------------------------------------
     // Every queue but the write queue (whose full_q IS wr_req_stall, and whose
     // size_q the screen's thermometer reads) is bounded by construction, so its
-    // occupancy outputs steer nothing. They are sunk here rather than left
+    // FULL and PUSH-TOTAL outputs steer nothing — the occupancies themselves
+    // are read by the idle reduction above. They are sunk here rather than left
     // dangling so the lint gate keeps its teeth everywhere else — the same
     // idiom mem_bus_wrapper uses.
     // The write address's low OFF_W bits join them: a line address has them
@@ -893,10 +956,10 @@ module lsu_mem_if (
     // for the occupancy, and the records are in the ring.
     logic unused_occupancy_sink;
     assign unused_occupancy_sink =
-          rd_q_full_q     && (|rd_q_size_q)     && (|rd_q_pushes_q)
-       && rd_iss_full_q   && (|rd_iss_size_q)   && (|rd_iss_pushes_q)
+          rd_q_full_q     && (|rd_q_pushes_q)
+       && rd_iss_full_q   && (|rd_iss_pushes_q)
        && rd_iss_head_valid_q
-       && rd_meta_full_q  && (|rd_meta_size_q)  && (|rd_meta_pushes_q)
+       && rd_meta_full_q  && (|rd_meta_pushes_q)
        && (|wr_q_pushes_q) && wr_q_ctl_head_q
        && (|wr_req_addr_q[OFF_W-1:0]);
 

@@ -88,9 +88,9 @@
 //     the drain away, tying it low would remove the acquire race the pop gate
 //     exists to resolve. The copy engine's grant is NOT a harness register —
 //     it is the DUT's own, which is the whole point of this composition.
-//   - THE COMBINATIONAL OUTPUTS GET ZERO-LOGIC CAPTURE FLOPS: `st_idle`, the
-//     two read-slot observables, the engine's acquire and record enable, and
-//     the whole Avalon command group.
+//   - THE COMBINATIONAL OUTPUTS GET ZERO-LOGIC CAPTURE FLOPS: `st_idle`,
+//     `st_mem_transport_idle`, the two read-slot observables, the engine's
+//     acquire and record enable, and the whole Avalon command group.
 //   - THE OUTPUT FOLD IS PIPELINED in 128-bit partials over the five wide
 //     buses (the P9 lesson: an unpipelined fold becomes the probe's own worst
 //     path).
@@ -204,6 +204,7 @@ module synth_probe_copy_mem_smem_cluster (
     logic [LANES-1:0]      wbr_mask_q;
     logic [VEC_W-1:0]      wbr_data_q;
     logic                  st_idle;
+    logic                  st_mem_transport_idle;
     logic [FCNT_W-1:0]     st_fifo_count_q;
     logic [FCNT_W:0]       st_fifo_pushes_q;
     logic [3:0]            st_l1_stall_q;
@@ -315,6 +316,7 @@ module synth_probe_copy_mem_smem_cluster (
         .wbr_data_q               (wbr_data_q),
         .wbr_accept               (wbr_accept),
         .st_idle                  (st_idle),
+        .st_mem_transport_idle    (st_mem_transport_idle),
         .st_fifo_count_q          (st_fifo_count_q),
         .st_fifo_pushes_q         (st_fifo_pushes_q),
         .st_l1_stall_q            (st_l1_stall_q),
@@ -365,7 +367,7 @@ module synth_probe_copy_mem_smem_cluster (
     // Stage 1a: zero-logic capture of the combinational outputs.
     logic [CMD_CAP_W-1:0] cap_cmd_q;
     logic [AVL_W-1:0]     cap_wdata_q;
-    logic [5:0]           cap_bwd_q;
+    logic [6:0]           cap_bwd_q;
 
     // Stage 1b: partial folds over the registered outputs.
     logic [WB_PARTS-1:0] fold_wb_q;
@@ -396,7 +398,8 @@ module synth_probe_copy_mem_smem_cluster (
             cap_cmd_q   <= {avl_read, avl_write, avl_address, avl_burstcount,
                             avl_byteenable};
             cap_wdata_q <= avl_writedata;
-            cap_bwd_q   <= {st_idle, mem_rd_slot_staged,
+            cap_bwd_q   <= {st_idle, st_mem_transport_idle,
+                            mem_rd_slot_staged,
                             obs_copy_rd_slot_staged, obs_copy_resp_pop,
                             obs_eng_cl_en, obs_eng_acquire};
             for (int unsigned k = 0; k < WB_PARTS; k++) begin

@@ -54,6 +54,7 @@ WarpRestReason scheduler_rest_reason(SchedulerIssueOutcome outcome) {
         case SchedulerIssueOutcome::UNIT_BUSY_COPY:    return WarpRestReason::WAIT_COPY_FIFO_FULL;
         case SchedulerIssueOutcome::BRANCH_SHADOW:     return WarpRestReason::WAIT_BRANCH_SHADOW;
         case SchedulerIssueOutcome::AT_BARRIER:        return WarpRestReason::WAIT_BARRIER;
+        case SchedulerIssueOutcome::AT_GBARRIER:       return WarpRestReason::WAIT_GBARRIER;
         case SchedulerIssueOutcome::AT_TWAIT:          return WarpRestReason::WAIT_TWAIT;
         case SchedulerIssueOutcome::AT_CPWAIT:         return WarpRestReason::WAIT_CPWAIT;
         case SchedulerIssueOutcome::TMEM_PORT_PARITY:  return WarpRestReason::WAIT_TMEM_PORT;
@@ -1327,14 +1328,49 @@ bool TimingModel::tick() {
     return true;
 }
 
-void TimingModel::run(uint64_t max_cycles) {
+bool TimingModel::current_gbarrier_ready() const {
+    return scheduler_->current_gbar_all_arrived() && pipeline_drained();
+}
+
+void TimingModel::release_gbarrier() {
+    scheduler_->release_gbarrier();
+    // Flash-invalidate L1 before any released warp can issue a load (spec
+    // §4.9.1): the preceding epoch's lines may have been overwritten by another
+    // SM, so a hit on one would serve a stale line. This is the launch path's
+    // cold-cache state, reached the same way — `reset()` — and it is sound
+    // precisely because readiness required the SM to be drained: the MSHR file,
+    // write buffer and transport this also clears are already empty, so the tag
+    // array is the only state that actually changes.
+    cache_->reset();
+}
+
+TimingModel::RunStatus TimingModel::run(uint64_t max_cycles) {
     while (tick()) {
+        // Grid-barrier hand-back (spec sec 4.9.1). A panicked SM is halting,
+        // not synchronizing: its warps may sit parked while the panic drain
+        // runs, and handing the machine back there would stall the grid on an
+        // SM that is never going to cross. Let the panic path run to its halt
+        // and report Finished, exactly as it did before the grid barrier
+        // existed.
+        if (!func_model_.is_panicked() && current_gbarrier_ready()) {
+            if (config_.num_sms <= 1) {
+                // No grid to join: the SM is the whole machine, so it grants
+                // itself the release and runs straight on.
+                release_gbarrier();
+            } else {
+                // The trace stays open — the caller releases this SM and calls
+                // run() again to continue the same simulation.
+                return RunStatus::GbarReady;
+            }
+        }
         if (max_cycles > 0 && cycle_ >= max_cycles) {
             std::cerr << "Timing model: max cycles reached (" << max_cycles << ")\n";
-            break;
+            finalize_trace();
+            return RunStatus::CyclesExhausted;
         }
     }
     finalize_trace();
+    return RunStatus::Finished;
 }
 
 CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
@@ -1385,6 +1421,11 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
         // from ordinary round-robin / frontend rest.
         if (warp.rest_reason == WarpRestReason::WAIT_BARRIER) {
             warp.state = WarpTraceState::AT_BARRIER;
+        }
+        // Same treatment on the grid-barrier plane: the at_gbarrier span's width
+        // is the arrival skew plus the wait on the slowest SM in the launch.
+        if (warp.rest_reason == WarpRestReason::WAIT_GBARRIER) {
+            warp.state = WarpTraceState::AT_GBARRIER;
         }
         if (!warps_[w].instr_buffer.is_empty()) {
             fill_from_decoded(warp, warps_[w].instr_buffer.front().pc,

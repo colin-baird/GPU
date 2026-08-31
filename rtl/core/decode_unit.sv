@@ -53,14 +53,14 @@
 // levels or not computed in cycle 1 at all.
 //
 //   CYCLE 1, off `fd_instr_q`: the decode KEY (opcode one-hots, funct3
-//   predicates, funct7 class compares, reserved-field zero tests) and the 31
+//   predicates, funct7 class compares, reserved-field zero tests) and the 32
 //   legality-qualified FORM TERMS `t_*` that read it. Key and term collapse
 //   into two levels of adaptive LUTs — no term reads more than the word — so
 //   the rank captures the terms, not the key. Nothing deeper is captured:
-//   `legal` is a 31-input OR (two more levels), every immediate select is an
+//   `legal` is a 32-input OR (two more levels), every immediate select is an
 //   OR of terms, and every field is a masked OR on top of that.
 //
-//   THE RANK `dq`: the 31 terms, the raw word bits the fields still need
+//   THE RANK `dq`: the 32 terms, the raw word bits the fields still need
 //   (`dq_word_q`, the instruction's own bit numbering, opcode excluded because
 //   the terms consume it whole), the PC, the warp as binary and as a one-hot,
 //   and the valid bit.
@@ -72,7 +72,7 @@
 //   two for the masked OR, one for the push mux, one for the buffer's write
 //   select.
 //
-// THE `dec_invalid` FOLD. `dec_invalid` is `!legal`, a 31-input OR, so it
+// THE `dec_invalid` FOLD. `dec_invalid` is `!legal`, a 32-input OR, so it
 // stands two levels after the rank — one level LATER than a masked field. The
 // four entry bits that take it as a term of their own would therefore be five
 // levels from the rank (OR at 2, masked OR at 3, push mux at 4, buffer write
@@ -487,6 +487,7 @@ module decode_unit #(
     localparam logic [2:0] F3_CPASYNC  = 3'h4;
     localparam logic [2:0] F3_CPSHAPE  = 3'h5;
     localparam logic [2:0] F3_CPWAIT   = 3'h6;
+    localparam logic [2:0] F3_GBARRIER = 3'h7;
 
     // =====================================================================
     // CYCLE 1 — the decode key and the legality-qualified form terms
@@ -570,8 +571,8 @@ module decode_unit #(
     logic t_ecall, t_ebreak, t_csr;
     logic t_tmma, t_tmemrd, t_tmemz, t_twait, t_setrpc, t_join;
     logic t_tlookup, t_sfu;
-    logic t_barrier, t_tmembase, t_shldw, t_tmemld, t_cpasync, t_cpshape;
-    logic t_cpwait, t_shst;
+    logic t_barrier, t_gbarrier, t_tmembase, t_shldw, t_tmemld, t_cpasync;
+    logic t_cpshape, t_cpwait, t_shst;
 
     // funct7 is checked on every R-type arm: a reserved value is an illegal
     // instruction, not a silently accepted ADD (§4.8.3). 0x20 is legal only on
@@ -623,6 +624,7 @@ module decode_unit #(
     assign t_cpasync  = o_shld && (f3 == F3_CPASYNC);
     assign t_cpshape  = o_shld && (f3 == F3_CPSHAPE);
     assign t_cpwait   = o_shld && (f3 == F3_CPWAIT);
+    assign t_gbarrier = o_shld && (f3 == F3_GBARRIER);
     assign t_shst     = o_shst && (f3 == F3_SHW);
 
     // =====================================================================
@@ -644,7 +646,7 @@ module decode_unit #(
     logic t_tmma_q, t_tmemrd_q, t_tmemz_q, t_twait_q, t_setrpc_q, t_join_q;
     logic t_tlookup_q, t_sfu_q;
     logic t_barrier_q, t_tmembase_q, t_shldw_q, t_tmemld_q, t_cpasync_q;
-    logic t_cpshape_q, t_cpwait_q, t_shst_q;
+    logic t_cpshape_q, t_cpwait_q, t_shst_q, t_gbarrier_q;
 
     // ---- the pending slot -------------------------------------------------
     issue_pkg::ib_entry_t pend_entry_q;
@@ -757,12 +759,13 @@ module decode_unit #(
     // and the final disjunction reads six nodes. Two levels from the rank to
     // `dec_invalid`, for every one of the 31 terms.
     //
-    // The groups are the term list in source order, six then five, and their
-    // membership carries no meaning at all — the function is a disjunction and
-    // any partition of it computes the same thing. Six groups rather than five
-    // is what keeps EVERY group inside one lookup: five would need a group of
-    // seven, and one of six with a single-term partner would put a kept
-    // buffer in front of that term instead of a lookup it shares.
+    // The groups are the term list in source order, six terms then five and a
+    // second six at the tail, and their membership carries no meaning at all —
+    // the function is a disjunction and any partition of it computes the same
+    // thing. Six groups rather than five is what keeps EVERY group inside one
+    // lookup: five would need a group of seven, and one of six with a
+    // single-term partner would put a kept buffer in front of that term
+    // instead of a lookup it shares.
     localparam int unsigned LEG_NGRP = 6;
 
     (* keep = 1, dont_touch = "yes" *) logic [LEG_NGRP-1:0] legal_part;
@@ -778,7 +781,7 @@ module decode_unit #(
     assign legal_part[4] = t_tlookup_q || t_sfu_q || t_barrier_q ||
                            t_tmembase_q || t_shldw_q;
     assign legal_part[5] = t_tmemld_q || t_cpasync_q || t_cpshape_q ||
-                           t_cpwait_q || t_shst_q;
+                           t_cpwait_q || t_shst_q || t_gbarrier_q;
 
     assign legal = |legal_part;
     // The complement rides INTO the consumers rather than standing as a
@@ -843,8 +846,8 @@ module decode_unit #(
     assign u_div    = t_op_md_q &&  q_f3[2];
     assign u_ldst   = t_load_q || t_store_q || t_shldw_q || t_shst_q;
     assign u_sfu    = t_tlookup_q || t_sfu_q;
-    assign u_system = t_barrier_q || t_twait_q || t_cpwait_q ||
-                      t_tmembase_q || t_ecall_q || t_ebreak_q;
+    assign u_system = t_barrier_q || t_gbarrier_q || t_twait_q ||
+                      t_cpwait_q || t_tmembase_q || t_ecall_q || t_ebreak_q;
     assign u_tensor = t_tmma_q || t_tmemz_q || t_tmemld_q;
     assign u_copy   = t_cpasync_q;
 
@@ -889,6 +892,8 @@ module decode_unit #(
                                              dispatch_pkg::SYS_OP_TMEMBASE};
     localparam logic [OP_W-1:0] OP_INV_C  = {7'd0,
                                              dispatch_pkg::SYS_OP_INVALID};
+    localparam logic [OP_W-1:0] OP_GBAR_C = {7'd0,
+                                             dispatch_pkg::SYS_OP_GBARRIER};
 
     logic [OP_W-1:0] op_arith_v, op_muldiv, op_branch_v;
     logic [OP_W-1:0] op_load_v, op_store_v, op_csr_v, op_tmma_v, op_sfu_v;
@@ -948,7 +953,8 @@ module decode_unit #(
                 | ({OP_W{t_cpwait_q}}   & OP_CPW_C)
                 | ({OP_W{t_tmembase_q}} & OP_TMB_C)
                 | ({OP_W{t_join_q}}     & OP_JOIN_C)
-                | ({OP_W{t_sfu_q}}      & op_sfu_v);
+                | ({OP_W{t_sfu_q}}      & op_sfu_v)
+                | ({OP_W{t_gbarrier_q}} & OP_GBAR_C);
 
     assign dec_op = op_p | ({OP_W{dec_invalid}} & OP_INV_C);
 
@@ -1037,6 +1043,7 @@ module decode_unit #(
         dec_entry.imm              = dec_imm;
         dec_entry.predicted_taken  = dec_predicted_taken;
         dec_entry.is_barrier       = t_barrier_q;
+        dec_entry.is_gbarrier      = t_gbarrier_q;
         dec_entry.is_twait         = t_twait_q;
         dec_entry.is_cpwait        = t_cpwait_q;
         dec_entry.is_tmembase      = t_tmembase_q;
@@ -1249,6 +1256,7 @@ module decode_unit #(
             t_cpshape_q  <= t_cpshape;
             t_cpwait_q   <= t_cpwait;
             t_shst_q     <= t_shst;
+            t_gbarrier_q <= t_gbarrier;
         end
     end
 

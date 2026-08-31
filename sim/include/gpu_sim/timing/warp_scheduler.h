@@ -65,6 +65,10 @@ enum class SchedulerIssueOutcome {
     UNIT_BUSY_TENSOR,
     UNIT_BUSY_COPY,
     AT_BARRIER,
+    // Parked on the GRID-barrier plane (spec sec 4.9.1). The scheduler never
+    // clears this one itself: the release is granted from outside the SM once
+    // every SM in the launch is ready.
+    AT_GBARRIER,
     AT_TWAIT,
     AT_CPWAIT,
     // TMEMRD held out of issue for one cycle because the TMEM accumulate read
@@ -254,6 +258,25 @@ public:
     const std::array<bool, MAX_WARPS>& current_barrier_arrived() const {
         return barrier_arrived_.current();
     }
+    // Committed per-warp GRID-barrier arrival bitmask (spec sec 4.9.1). The
+    // peer of current_barrier_arrived() on the plane the scheduler does not
+    // release itself.
+    const std::array<bool, MAX_WARPS>& current_gbar_arrived() const {
+        return gbar_arrived_.current();
+    }
+    // True when this SM has reached the grid barrier: at least one warp is
+    // resident and every resident warp has arrived. A fully retired SM answers
+    // false — it has left the grid join rather than reached it, and the
+    // completion predicate speaks for it instead. Reads committed state, so a
+    // caller between ticks sees the just-latched arrivals.
+    bool current_gbar_all_arrived() const;
+
+    // Grant this SM its grid-barrier release: clear every warp's arrival bit in
+    // one step and count the release. Called between ticks (never from inside
+    // an evaluate sweep), so BOTH register slots are cleared — the next tick's
+    // seed would otherwise copy the stale committed value back over the staged
+    // one, and the round-robin scan reads the staged slot.
+    void release_gbarrier();
 
     // DIV issue->accept->busy-observable travel window, in cycles.
     //
@@ -292,7 +315,7 @@ private:
     bool is_scoreboard_clear(WarpId warp, const DecodedInstruction& d) const;
     static SchedulerIssueOutcome unit_busy_outcome(ExecUnit unit);
 
-    // Common tail shared by every issue-consumed arm (BARRIER, TWAIT,
+    // Common tail shared by every issue-consumed arm (BARRIER, GBARRIER, TWAIT,
     // TMEMBASE, INVALID, EBREAK): pop the buffer, record the issue outcome in
     // the committed diagnostics, and count the issue. The per-arm
     // func_model_.execute() call stays at the call site (it is unconditional
@@ -568,6 +591,13 @@ private:
     // in lockstep. std::array<bool> default-constructs all-false, so reset_all()
     // re-zeroes both slots without an explicit initialize().
     Reg<std::array<bool, MAX_WARPS>> barrier_arrived_;
+
+    // Per-warp GRID-barrier arrival bitmask (spec sec 4.9.1). Set when warp w
+    // issues a GBARRIER and parks; the scheduler NEVER clears it on its own —
+    // release_gbarrier() is driven from outside the SM once every SM in the
+    // launch is ready. That is the whole difference from barrier_arrived_:
+    // same registered shape, same scan gate, a different release authority.
+    Reg<std::array<bool, MAX_WARPS>> gbar_arrived_;
 };
 
 } // namespace gpu_sim

@@ -309,20 +309,21 @@ package dispatch_pkg;
 
     // ---- SYSTEM unit-local op encoding (spec §4.5) -------------------------
     // The UNIT_SYSTEM routing set is the issue-consumed control ops plus the
-    // two fault members: BARRIER (custom-2 funct3 0x0, §2.5), TWAIT
-    // (custom-0 funct3 0x4, §2.2), CPWAIT (custom-2 funct3 0x6, §2.7.3),
-    // TMEMBASE (custom-2 funct3 0x1, §2.2), ECALL (§6.5), EBREAK and the
-    // no-legal-decode INVALID (§4.8.3). Field map:
-    //   op[2:0]  the class code (sys_op_e below); code 7 is unassigned.
+    // two fault members: BARRIER (custom-2 funct3 0x0, §2.5), GBARRIER
+    // (custom-2 funct3 0x7, §4.9.1), TWAIT (custom-0 funct3 0x4, §2.2), CPWAIT
+    // (custom-2 funct3 0x6, §2.7.3), TMEMBASE (custom-2 funct3 0x1, §2.2),
+    // ECALL (§6.5), EBREAK and the no-legal-decode INVALID (§4.8.3). Field map:
+    //   op[2:0]  the class code (sys_op_e below); all eight codes are assigned.
     //   op[9:3]  unused (zero at issue).
     //
     // NO CONSUMER READS THIS FIELD, and nothing may come to depend on it.
     // Every member but ECALL is consumed AT ISSUE off its own pre-decoded
-    // ib_entry_t flag (is_barrier / is_twait / is_cpwait / is_tmembase /
-    // is_ebreak / is_invalid) and is never dispatched to any unit; ECALL is
-    // the only member that reaches a face, and opcol identifies it as "the
-    // dispatched bundle whose unit is UNIT_SYSTEM" — a UNIT test, not an op
-    // test, which is sound precisely because no other member gets dispatched.
+    // ib_entry_t flag (is_barrier / is_gbarrier / is_twait / is_cpwait /
+    // is_tmembase / is_ebreak / is_invalid) and is never dispatched to any
+    // unit; ECALL is the only member that reaches a face, and opcol identifies
+    // it as "the dispatched bundle whose unit is UNIT_SYSTEM" — a UNIT test,
+    // not an op test, which is sound precisely because no other member gets
+    // dispatched.
     //
     // It is pinned anyway so that a SYSTEM bundle names its own instruction:
     // the boundary-trace and lockstep comparisons against the sim's
@@ -342,7 +343,8 @@ package dispatch_pkg;
         SYS_OP_TMEMBASE = 3'd3,
         SYS_OP_ECALL    = 3'd4,
         SYS_OP_EBREAK   = 3'd5,
-        SYS_OP_INVALID  = 3'd6
+        SYS_OP_INVALID  = 3'd6,
+        SYS_OP_GBARRIER = 3'd7
     } sys_op_e;
 
     // ---- TENSOR unit-local op encoding (spec §2.2/§4.5) --------------------

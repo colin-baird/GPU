@@ -557,6 +557,50 @@ __syncthreads();                 // all-warp BARRIER: pre-barrier stores visible
 uint32_t w = gpu_shld(base, 128);// gpr <- shmem[(base+128)>>2]
 ```
 
+### The grid barrier (`gpu_grid_sync()`)
+
+`__syncthreads()` joins the warps of **one** SM and orders the scratchpad.
+`gpu_grid_sync()` joins every warp of **every** SM in the launch and orders
+**global memory**:
+
+```c
+if (gpu_sm_id() == 0) { stage_the_shared_table(); }
+gpu_grid_sync();                 /* every SM now sees SM 0's stores */
+consume_the_shared_table();
+```
+
+Three things to hold onto.
+
+**It divides the launch into epochs.** On release, every global store any SM
+issued before the sync is visible to every SM after it (the release drains each
+SM's memory path and invalidates its L1). The cross-SM sharing rules apply
+*within* an epoch, not across one: in a single epoch two SMs must not write
+overlapping bytes with differing values, and an SM must not read what another
+wrote in that same epoch. Across the sync, both are fine — which is the whole
+point, and it is the only way one SM can consume another's output without
+ending the kernel.
+
+**It is a full-warp op and a program contract.** Executing it under a partial
+active mask is a fatal panic, so it must sit outside every divergent region —
+the `__syncthreads()` discipline, unchanged. And every SM must execute the
+**same sequence** of grid syncs or terminate; a mismatch (including one warp
+sitting at `__syncthreads()` while its siblings park at `gpu_grid_sync()`)
+hangs the launch and surfaces as a `--max-cycles` timeout. Structure it the
+same way you structure barriers: the same warp-uniform, *SM-uniform* loop nest
+in every role body, exactly one grid sync per iteration.
+
+**It costs a full SM drain.** An SM is not ready until every resident warp has
+arrived *and* its whole memory path is quiet — write buffer, MSHRs, the
+external interface, the copy engine, the tensor pipeline. That makes it far
+dearer than `__syncthreads()`, which gates issue and drains nothing, and far
+cheaper than the alternative it replaces: ending the kernel and relaunching.
+Budget it per phase boundary, not per inner-loop round.
+
+An SM whose warps have all retired drops out of the join, so a grid sync never
+waits on a finished SM. At `--num-sms=1` there is no grid to wait for and the
+one SM releases itself, so a kernel using `gpu_grid_sync()` runs unchanged on
+the single-SM machine.
+
 ### The asynchronous copy engine (global -> SMEM staging)
 
 There are **two** ways to get an operand tile from DRAM into the scratchpad.
@@ -998,6 +1042,7 @@ unchanged; you only need the full `emit` image once a kernel actually calls
 | `gpu_cp_wait()` | full drain of this warp's copies == `gpu_cp_wait_group(0)` | — |
 | `GPU_CP_SHAPE_PACK(rows, row_bytes, mode)` | pack the `gpu_cp_shape` word; `mode` is `GPU_CP_MODE_LINEAR` / `GPU_CP_MODE_TILE` | constant-folds |
 | `__syncthreads()` / `gpu_barrier()` | all-resident-warp barrier | — |
+| `gpu_grid_sync()` | grid-wide barrier across every SM of the launch; full-warp, orders global memory, costs a full SM drain | — |
 | `gpu_tlookup(base, imm)` | nonlinear-function table read | `imm` yes |
 | `gpu_sfu(fid, x)` / named wrappers (`gpu_exp2neg`, `gpu_recip`, `gpu_rsqrt`, `gpu_silu`, `gpu_gelu`, `gpu_sigmoid`, `gpu_tanh`, `gpu_log2`, `gpu_sin`, `gpu_cos`, `gpu_recip_norm`) | one-instruction PWL special function; see table above | `fid` yes |
 | `gpu_load_u32(addr)` / `gpu_store_u32(addr, v)` | global memory (real `lw`/`sw`) | no |

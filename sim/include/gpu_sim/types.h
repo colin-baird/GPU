@@ -74,6 +74,7 @@ enum class InstructionType : uint8_t {
     COPY_ASYNC,     // enqueue one 2D global->SMEM copy descriptor (custom-2 funct3=0x4)
     COPY_SHAPE,     // set the per-warp copy shape {S, R, L, mode} (custom-2 funct3=0x5)
     COPY_WAIT,      // wait_group on the outstanding-copy counter (custom-2 funct3=0x6)
+    GBARRIER,       // grid-wide cross-SM synchronization (custom-2 funct3=0x7); functional no-op
     INVALID
 };
 

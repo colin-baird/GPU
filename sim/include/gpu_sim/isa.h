@@ -110,10 +110,18 @@ static constexpr uint32_t FUNCT3_TMEMBASE = 0x1;
 //   CPWAIT imm12 (I-type): wait_group on the issuing warp's outstanding-copy
 //     counter — the warp is held while the counter is > imm12 (zero-extended);
 //     imm12 == 0 is the full drain. Issue-consumed exactly like TWAIT.
-// custom-2 funct3 0x7 remains reserved and decodes as INVALID.
 static constexpr uint32_t FUNCT3_CPASYNC = 0x4;
 static constexpr uint32_t FUNCT3_CPSHAPE = 0x5;
 static constexpr uint32_t FUNCT3_CPWAIT  = 0x6;
+
+// custom-2 (OP_SHLD) funct3 = 0x7: GBARRIER, the grid-wide synchronization
+// primitive that joins every SM of a multi-SM launch. Canonical form
+// `rd = x0, rs1 = x0, imm = 0`: no operands, no result, no architectural
+// register effect — like BARRIER it is a functional no-op whose whole meaning
+// is the issue-stage park and the machine-level release. Warp-uniform (a
+// partial active mask panics) and issue-consumed on ExecUnit::SYSTEM. This is
+// the last free custom-2 slot; the opcode group is now fully allocated.
+static constexpr uint32_t FUNCT3_GBARRIER = 0x7;
 
 // CPSHAPE packed-shape word layout (the rs2 operand): bits [15:0] row_bytes L,
 // bits [27:16] rows R, bits [31:28] mode. Mirrored kernel-side by

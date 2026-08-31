@@ -287,11 +287,19 @@ module l1_cluster #(
     // §5.6.1's kernel-completion condition, CACHE SIDE ONLY: no client attempt
     // in flight, no MSHR active, no fill staged or installing, no drain
     // pending and no write record held. The transport half of the condition
-    // ("the write buffer empty and the wrapper idle") has no observable on
-    // `lsu_mem_cluster`'s face, so it is not folded in here; the flush read
-    // that completes the sequence is host/launch machinery either way.
+    // travels BESIDE it as `mem_transport_idle` below rather than folded in:
+    // this pin's meaning is the cache's alone, and a consumer that wants the
+    // whole §5.6.1 condition ANDs the two. The flush read that completes the
+    // sequence is host/launch machinery either way.
     output logic                                 st_idle_q,
     output logic [3:0]                           st_stall_q,
+
+    // COMBINATIONAL from the transport (`lsu_mem_if`'s `transport_idle`,
+    // wires from there to here): no external-memory transaction is held in
+    // the transport — no read staged, submitted or unclaimed, no write
+    // buffered, and no command on the wrapper face. The §5.6.1 condition's
+    // transport half, and the term `st_idle_q` cannot see.
+    output logic                                 mem_transport_idle,
 
     // COMBINATIONAL backward from the transport: the shared read slot carries
     // a claim this cycle, from EITHER client (§5.3.4). An observability pin —
@@ -806,7 +814,8 @@ module l1_cluster #(
         .avl_byteenable    (avl_byteenable),
         .avl_waitrequest   (avl_waitrequest),
         .avl_readdatavalid (avl_readdatavalid),
-        .avl_readdata      (avl_readdata)
+        .avl_readdata      (avl_readdata),
+        .transport_idle    (mem_transport_idle)
     );
 
 endmodule

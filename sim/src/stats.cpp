@@ -13,7 +13,8 @@ const char* const kInstructionTypeNames[] = {
     "ALU_R", "ALU_I", "LUI", "AUIPC", "LOAD", "STORE", "BRANCH", "JAL", "JALR",
     "MUL", "DIV", "TMMA", "TLOOKUP", "SFU", "SHLD", "SHST", "TMEMLD", "TMEMRD",
     "TMEMZ", "TWAIT", "SETRPC", "JOIN", "ECALL", "EBREAK", "CSR", "FENCE",
-    "BARRIER", "TMEMBASE", "CPASYNC", "CPSHAPE", "CPWAIT", "INVALID"};
+    "BARRIER", "TMEMBASE", "CPASYNC", "CPSHAPE", "CPWAIT", "GBARRIER",
+    "INVALID"};
 static_assert(sizeof(kInstructionTypeNames) / sizeof(kInstructionTypeNames[0])
                   == Stats::kNumInstructionTypes,
               "instruction-type name table out of step with InstructionType");
@@ -59,7 +60,8 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
             << " stall_buffer_empty=" << warp_stall_buffer_empty[w]
             << " stall_branch_shadow=" << warp_stall_branch_shadow[w]
             << " stall_unit_busy=" << warp_stall_unit_busy[w]
-            << " stall_barrier=" << warp_stall_barrier[w] << "\n";
+            << " stall_barrier=" << warp_stall_barrier[w]
+            << " stall_gbarrier=" << warp_stall_gbarrier[w] << "\n";
     }
     out << "\n";
 
@@ -88,6 +90,8 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     }
     out << "Barrier arrivals:          " << barrier_arrivals << "\n";
     out << "Barrier releases:          " << barrier_releases << "\n";
+    out << "Grid-barrier arrivals:     " << gbarrier_arrivals << "\n";
+    out << "Grid-barrier releases:     " << gbarrier_releases << "\n";
     out << "Operand collector busy:    " << operand_collector_busy_cycles << "\n";
     out << "Branch predictions:        " << branch_predictions << "\n";
     out << "Branch mispredictions:     " << branch_mispredictions << "\n";
@@ -424,6 +428,8 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     }
     out << "  \"barrier_arrivals\": " << barrier_arrivals << ",\n";
     out << "  \"barrier_releases\": " << barrier_releases << ",\n";
+    out << "  \"gbarrier_arrivals\": " << gbarrier_arrivals << ",\n";
+    out << "  \"gbarrier_releases\": " << gbarrier_releases << ",\n";
 
     // Execution units
     auto emit_unit = [&](const char* prefix, const UnitStats& s) {
@@ -654,11 +660,13 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     emit_warp_array("warp_stall_branch_shadow", warp_stall_branch_shadow);
     emit_warp_array("warp_stall_unit_busy", warp_stall_unit_busy);
 
+    emit_warp_array("warp_stall_barrier", warp_stall_barrier);
+
     // Last field — no trailing comma
-    out << "  \"warp_stall_barrier\": [";
+    out << "  \"warp_stall_gbarrier\": [";
     for (uint32_t w = 0; w < num_warps; ++w) {
         if (w > 0) out << ", ";
-        out << warp_stall_barrier[w];
+        out << warp_stall_gbarrier[w];
     }
     out << "]\n";
 

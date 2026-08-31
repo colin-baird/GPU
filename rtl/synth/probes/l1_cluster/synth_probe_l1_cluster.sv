@@ -178,6 +178,7 @@ module synth_probe_l1_cluster (
     logic [BE_W-1:0]         avl_byteenable;
     logic                    st_idle_q;
     logic [3:0]              st_stall_q;
+    logic                    mem_transport_idle;
     logic                    mem_rd_slot_staged;
     logic                    copy_rd_slot_staged;
     logic                    cache_rd_req_valid_q;
@@ -252,6 +253,7 @@ module synth_probe_l1_cluster (
         .avl_readdata      (stim_q[F_RDAT +: AVL_W]),
         .st_idle_q         (st_idle_q),
         .st_stall_q        (st_stall_q),
+        .mem_transport_idle(mem_transport_idle),
         .mem_rd_slot_staged(mem_rd_slot_staged)
     );
 
@@ -264,7 +266,7 @@ module synth_probe_l1_cluster (
     // Stage 1a: zero-logic capture of the combinational outputs.
     logic [CMD_CAP_W-1:0] cap_cmd_q;
     logic [AVL_W-1:0]     cap_wdata_q;
-    logic [3:0]           cap_bwd_q;
+    logic [4:0]           cap_bwd_q;
 
     // Stage 1b: partial folds over the registered outputs.
     logic [WB_PARTS-1:0] fold_wb_q;
@@ -292,7 +294,7 @@ module synth_probe_l1_cluster (
                             avl_byteenable};
             cap_wdata_q <= avl_writedata;
             cap_bwd_q   <= {cmd_stall, cmd_dtake, mem_rd_slot_staged,
-                            copy_rd_slot_staged};
+                            copy_rd_slot_staged, mem_transport_idle};
             for (int unsigned k = 0; k < WB_PARTS; k++) begin
                 fold_wb_q[k] <= ^wbb_data_q[k*PART_W +: PART_W];
             end

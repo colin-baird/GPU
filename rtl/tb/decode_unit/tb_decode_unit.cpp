@@ -110,6 +110,7 @@ Entry unpack_entry(const uint32_t* words, int warp) {
     e.imm = static_cast<uint32_t>(get_bits(words, b + issue_tb::kBImm, 32));
     e.predicted_taken = get_bits(words, b + issue_tb::kBPredTaken, 1) != 0;
     e.is_barrier = get_bits(words, b + issue_tb::kBIsBarrier, 1) != 0;
+    e.is_gbarrier = get_bits(words, b + issue_tb::kBIsGbarrier, 1) != 0;
     e.is_twait = get_bits(words, b + issue_tb::kBIsTwait, 1) != 0;
     e.is_cpwait = get_bits(words, b + issue_tb::kBIsCpwait, 1) != 0;
     e.is_tmembase = get_bits(words, b + issue_tb::kBIsTmembase, 1) != 0;
@@ -1442,6 +1443,7 @@ TEST_CASE("decode: unused source fields are forced to x0", "[decode]") {
         {"SETRPC", b_type(-2, 0x1F, 0x1F, 5, kOpcTensor), false},
         {"JOIN", i_type(0xFFFu, 0x1F, 6, 0x1F, kOpcTensor), false},
         {"BARRIER", i_type(0xFFFu, 0x1F, 0, 0x1F, kOpcShld), false},
+        {"GBARRIER", i_type(0xFFFu, 0x1F, 7, 0x1F, kOpcShld), false},
         {"TMEMBASE", i_type(0xFFFu, 0x1F, 1, 0x1F, kOpcShld), false},
         {"CPWAIT", i_type(0xFFFu, 0x1F, 6, 0x1F, kOpcShld), false},
         {"illegal word", 0xFFFF'FFFFu, false},
@@ -1585,9 +1587,9 @@ TEST_CASE("decode: reserved funct3 values in every opcode that has one",
         // custom-1: TLOOKUP and SFU only; 0x2-0x7 reserved (§2.3).
         check_legality(m, "custom-1 funct3", i_type(0u, 8, f3, 7, kOpcSfu),
                        f3 <= 1u);
-        // custom-2: 0x0-0x6 assigned, 0x7 the only free point (§2.4, §2.7).
+        // custom-2: every funct3 value is assigned (§2.4, §2.7, §4.9.1).
         check_legality(m, "custom-2 funct3", i_type(4u, 7, f3, 5, kOpcShld),
-                       f3 != 7u);
+                       true);
         // custom-3: only the scratchpad store at 0x2; every other slot,
         // including the deleted 0x3, is reserved (§2.4).
         check_legality(m, "custom-3 funct3", s_type(4u, 9, 8, f3, kOpcShst),
@@ -1694,7 +1696,6 @@ TEST_CASE("decode: an illegal word routes inertly", "[decode]") {
         s_type(0xFFFu, 0x1F, 0x1F, 7, kOpcStore),   // an illegal store width
         r_type(0x7F, 0x1F, 0x1F, 0, 0x1F, kOpcOp),  // a reserved funct7
         i_type(0xFFFu, 0x1F, 7, 0x1F, kOpcTensor),  // custom-0 funct3 7
-        i_type(0xFFFu, 0x1F, 7, 0x1F, kOpcShld),    // custom-2 funct3 7
         s_type(0xFFFu, 0x1F, 0x1F, 3, kOpcShst),    // custom-3 funct3 3
         i_type(0x801u, 0x1F, 1, 0x1F, kOpcSfu),     // SFU reserved bits
         i_type(0x123u, 0x1F, 0, 0x1F, kOpcSystem),  // a reserved SYSTEM imm

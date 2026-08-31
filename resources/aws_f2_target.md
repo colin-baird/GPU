@@ -4,8 +4,8 @@ The eventual deployment target for the multi-SM machine is an AWS EC2 F2
 instance. This doc records what that silicon is, how its HBM reaches fabric
 logic, the multi-SM topology committed against it, and what porting work it
 implies — so the design decisions taken in the RTL tree (one external memory
-port per SM, static channel assignment, no interconnect) can be read against
-the platform that motivated them. Nothing here is a gate: the local fit
+port per SM, global reach with a default per-segment placement policy, no
+soft interconnect) can be read against the platform that motivated them. Nothing here is a gate: the local fit
 target for the multi-SM tree is the Vivado worker's xcku5p (see
 `rtl/synth/vivado/README.md`), and Quartus on the Cyclone V A6 remains the
 project's physical authority for the single-SM tree (`rtl/CLAUDE.md` rule 7).
@@ -59,25 +59,41 @@ at the bottom edge of SLR0. Fabric logic sees:
 The RTL tree's multi-SM topology (spec § Multi-SM; `rtl/core/soc_top.sv`) is
 shaped by this fabric:
 
-- **8 SMs, one switch segment each**: SM *s* is statically assigned PCs
-  4s..4s+3 — a contiguous 2 GB, ~57.5 GB/s channel group — and its §5.6.1
-  Avalon-MM master reaches only that group. **No memory interconnect
-  exists**; arbitration between SMs never happens, and every per-SM ordering
-  property §5.6.1 states carries over unchanged.
-- **One shared global address space** with owned-write regions by convention
-  (spec §5.4): reads are legal anywhere; bandwidth locality is achieved by
-  host **data placement** — read-shared data (weights) replicated per PC
-  group, per-launch argument pointers selecting the local copy (GPT-2 124M
-  ×8 ≈ 1 GB of the 16 GB). Cross-SM synchronization is the launch boundary
-  only (§6.5 all-SMs-DONE join).
+- **8 SMs, one port each, global reach**: every SM's §5.6.1 Avalon-MM master
+  addresses the **full 16 GB**. The hardened segmented crossbar is what
+  provides that — global addressing is a property of the platform's own
+  fabric, so **no soft memory interconnect exists** on our side; arbitration
+  between SMs never happens in our logic, and every per-SM ordering property
+  §5.6.1 states carries over unchanged as a per-port property.
+- **Placement is the performance policy, not the correctness model.** The
+  default mapping still puts SM *s* on the segment holding PCs 4s..4s+3 — a
+  contiguous 2 GB, ~57.5 GB/s channel group — because a port that stays
+  inside its own segment reaches full bandwidth while cross-segment traffic
+  contends for the lateral links. Bandwidth locality is therefore achieved by
+  host **data placement**, and replicating read-shared data (weights) per PC
+  group with per-launch argument pointers selecting the local copy (GPT-2
+  124M ×8 ≈ 1 GB of the 16 GB) is an **optional** optimization. A non-local
+  access is well-defined and merely slower.
+- **One shared global address space**, owned writes **per epoch** by
+  convention (spec §5.4, §6.8). Cross-SM synchronization has two points: the
+  launch boundary (§6.5 all-SMs-DONE join) and the **`GBARRIER` grid
+  barrier** (spec §4.9.1) — a drain-and-invalidate epoch boundary, mid-launch,
+  needing no memory hardware on this fabric beyond the sync node inside
+  `soc_top`.
 - **Port widening is a committed later step, not built**: today each SM
   drives ONE port (~14.4 GB/s ceiling — well above the DDR3-modeled demand
   the SM is tuned against). When bandwidth demands the full 4-PC slice, the
   chosen mechanism is an **external per-SM 1:C splitter** at `soc_top`'s
-  per-SM port seam: routes whole bursts by address, restores per-SM issue
-  order with a ~12-line reorder buffer — chosen over reworking
+  per-SM port seam: it routes whole bursts by address and restores per-SM
+  issue order with a ~12-line reorder buffer — chosen over reworking
   `lsu_mem_if`'s issue-order-dependent response-address recovery
-  (`u_rd_issued`) inside a settled unit.
+  (`u_rd_issued`) inside a settled unit. **The reorder buffer is required
+  whenever a port carries traffic to more than one PC**, not only when the
+  port is widened: whether the fan-out comes from widening to 4 PCs or from a
+  single port issuing to a non-local PC alongside its local ones, the
+  responses can return out of issue order and the same buffer at the same
+  seam is the mechanism that restores it. Global reach does not change the
+  seam or the fix; it changes when the fix becomes necessary.
 - **F2-era work, out of scope for the local tree**: the Avalon→AXI3 adapter
   and 250↔450 MHz CDC per port, shell integration (HBM IP instantiation,
   monitor pass-through, `dma_pcis` host path), SLR pblocking, and the HDK's
@@ -110,6 +126,15 @@ MACs/cycle) at 250/300 MHz:
   simple single-port-per-SM design sustains a fraction of a PC group's
   bandwidth (the ~0.55× no-CDC derate is what the port-widening step and the
   450 MHz CDC exist to recover).
+- **Non-local placement costs a further derate, and it is a number to
+  measure on hardware.** Any access a port makes outside its own segment
+  crosses the crossbar's lateral links and contends there; that applies to
+  whatever fraction of a kernel's traffic host placement leaves non-local,
+  and to `GBARRIER`-partitioned phases in which the owned region moves
+  between epochs. The derate is not derivable from the data sheet — the
+  lateral links' contention behaviour under our access pattern has to be
+  measured on an F2 instance — so treat every number in this table as a
+  local-placement ceiling until it is.
 
 Sources: AWS EC2 F2 instance page; AWS Shell Interface Specification (F2)
 and the F2 HDK (`cl_dram_hbm_dma` example) on github.com/aws/aws-fpga;

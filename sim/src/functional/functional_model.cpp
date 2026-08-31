@@ -19,12 +19,22 @@ static constexpr uint32_t FULL_ACTIVE_MASK =
     (WARP_SIZE >= 32) ? 0xFFFFFFFFu : ((1u << WARP_SIZE) - 1u);
 
 FunctionalModel::FunctionalModel(const SimConfig& config)
+    : FunctionalModel(config,
+                      std::make_shared<FlatMemory>(
+                          config.external_memory_size_bytes)) {}
+
+FunctionalModel::FunctionalModel(const SimConfig& config,
+                                 std::shared_ptr<FlatMemory> memory)
     : config_(config),
       tmem_(config.tmem_rows),
-      memory_(config.external_memory_size_bytes),
+      memory_(std::move(memory)),
       instr_mem_(config.instruction_mem_size_bytes),
       lookup_table_(config.lookup_table_entries),
       shared_mem_(config.shared_mem_size_words) {
+    if (memory_ == nullptr) {
+        throw std::invalid_argument(
+            "FunctionalModel: shared external memory must not be null");
+    }
     init_kernel(config);
 }
 
@@ -113,19 +123,19 @@ void FunctionalModel::latch_panic(WarpId warp, uint32_t pc, uint32_t cause) {
 uint32_t FunctionalModel::execute_load(MemOp op, uint32_t addr) {
     switch (op) {
         case MemOp::LB: {
-            int8_t val = static_cast<int8_t>(memory_.read8(addr));
+            int8_t val = static_cast<int8_t>(memory_->read8(addr));
             return static_cast<uint32_t>(static_cast<int32_t>(val));
         }
         case MemOp::LH: {
-            int16_t val = static_cast<int16_t>(memory_.read16(addr));
+            int16_t val = static_cast<int16_t>(memory_->read16(addr));
             return static_cast<uint32_t>(static_cast<int32_t>(val));
         }
         case MemOp::LW:
-            return memory_.read32(addr);
+            return memory_->read32(addr);
         case MemOp::LBU:
-            return static_cast<uint32_t>(memory_.read8(addr));
+            return static_cast<uint32_t>(memory_->read8(addr));
         case MemOp::LHU:
-            return static_cast<uint32_t>(memory_.read16(addr));
+            return static_cast<uint32_t>(memory_->read16(addr));
         default:
             return 0;
     }
@@ -133,9 +143,9 @@ uint32_t FunctionalModel::execute_load(MemOp op, uint32_t addr) {
 
 void FunctionalModel::execute_store(MemOp op, uint32_t addr, uint32_t data) {
     switch (op) {
-        case MemOp::SB: memory_.write8(addr, static_cast<uint8_t>(data)); break;
-        case MemOp::SH: memory_.write16(addr, static_cast<uint16_t>(data)); break;
-        case MemOp::SW: memory_.write32(addr, data); break;
+        case MemOp::SB: memory_->write8(addr, static_cast<uint8_t>(data)); break;
+        case MemOp::SH: memory_->write16(addr, static_cast<uint16_t>(data)); break;
+        case MemOp::SW: memory_->write32(addr, data); break;
         default: break;
     }
 }
@@ -258,7 +268,7 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
     const ArmedRpc armed = armed_rpc_[warp_id];
 
     // Uniform-only contract (spec sec 2.6): tensor ops, the copy-engine ops,
-    // BARRIER, and the whole-warp control ops (ECALL/EBREAK) require a full
+    // BARRIER, GBARRIER, and the whole-warp control ops (ECALL/EBREAK) require a full
     // active mask. A partial mask means a warp-uniform op was placed inside a
     // divergent region — a fatal error. TMEMRD is deliberately absent: it is
     // genuinely per-lane, and masked lanes simply do not read.
@@ -273,6 +283,7 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         case InstructionType::COPY_SHAPE:
         case InstructionType::COPY_WAIT:
         case InstructionType::BARRIER:
+        case InstructionType::GBARRIER:
         case InstructionType::ECALL:
         case InstructionType::EBREAK:
             latch_panic(warp_id, pc, isa::PANIC_PARTIAL_MASK_OP);
@@ -315,7 +326,7 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                 latch_panic(warp_id, pc, isa::PANIC_MISALIGNED);
                 return evt;
             }
-            if (!memory_.in_bounds(addr, size)) {
+            if (!memory_->in_bounds(addr, size)) {
                 latch_panic(warp_id, pc, isa::PANIC_MEM_OOB);
                 return evt;
             }
@@ -733,7 +744,7 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                                               static_cast<uint64_t>(r) * shape.stride;
                     src_in_bounds =
                         row_addr + shape.row_bytes <= 0xFFFFFFFFull &&
-                        memory_.in_bounds(static_cast<uint32_t>(row_addr),
+                        memory_->in_bounds(static_cast<uint32_t>(row_addr),
                                           shape.row_bytes);
                 }
                 if (!src_in_bounds) {
@@ -755,7 +766,7 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                                 ? isa::copy_tile_dest_addr(dest_base,
                                                            shape.row_bytes, r, j)
                                 : dest_base + r * shape.row_bytes + j;
-                        shared_mem_.write_byte(dest, memory_.read8(row_src + j));
+                        shared_mem_.write_byte(dest, memory_->read8(row_src + j));
                     }
                 }
             }
@@ -861,6 +872,15 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         // architectural state changes here. PC advance happens via the normal
         // issue-time execute() return.
         case InstructionType::BARRIER:
+            break;
+
+        // Grid-wide synchronization across every SM of the launch. Functionally
+        // a no-op for the same reason BARRIER is: the ordering it guarantees is
+        // enforced by the issue-stage park and the machine-level release, which
+        // together make issue order the execution order across the join. The
+        // epoch's memory visibility is a property of the release, not of this
+        // instruction's architectural effect.
+        case InstructionType::GBARRIER:
             break;
 
         case InstructionType::INVALID:

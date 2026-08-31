@@ -139,6 +139,7 @@ Entry unpack_entry(const uint32_t* words, int warp) {
     e.imm = static_cast<uint32_t>(get_bits(words, b + issue_tb::kBImm, 32));
     e.predicted_taken = get_bits(words, b + issue_tb::kBPredTaken, 1) != 0;
     e.is_barrier = get_bits(words, b + issue_tb::kBIsBarrier, 1) != 0;
+    e.is_gbarrier = get_bits(words, b + issue_tb::kBIsGbarrier, 1) != 0;
     e.is_twait = get_bits(words, b + issue_tb::kBIsTwait, 1) != 0;
     e.is_cpwait = get_bits(words, b + issue_tb::kBIsCpwait, 1) != 0;
     e.is_tmembase = get_bits(words, b + issue_tb::kBIsTmembase, 1) != 0;
@@ -172,7 +173,8 @@ std::string render_entry(const Entry& e) {
        << e.op << std::dec << " has_rd=" << e.has_rd << " rd=" << e.rd
        << " rs1=" << e.rs1 << " rs2=" << e.rs2 << " imm=" << hex32(e.imm)
        << " pt=" << e.predicted_taken << " flags="
-       << (e.is_barrier ? "BARRIER " : "") << (e.is_twait ? "TWAIT " : "")
+       << (e.is_barrier ? "BARRIER " : "")
+       << (e.is_gbarrier ? "GBARRIER " : "") << (e.is_twait ? "TWAIT " : "")
        << (e.is_cpwait ? "CPWAIT " : "") << (e.is_tmembase ? "TMEMBASE " : "")
        << (e.is_ebreak ? "EBREAK " : "") << (e.is_invalid ? "INVALID " : "")
        << (e.is_ecall ? "ECALL " : "") << (e.shadow_setting ? "SHADOW " : "")
@@ -197,6 +199,7 @@ std::string first_difference(const Entry& want, const Entry& got,
     if (want.imm != got.imm) return "imm";
     if (want.predicted_taken != got.predicted_taken) return "predicted_taken";
     if (want.is_barrier != got.is_barrier) return "is_barrier";
+    if (want.is_gbarrier != got.is_gbarrier) return "is_gbarrier";
     if (want.is_twait != got.is_twait) return "is_twait";
     if (want.is_cpwait != got.is_cpwait) return "is_cpwait";
     if (want.is_tmembase != got.is_tmembase) return "is_tmembase";
@@ -436,7 +439,8 @@ const NamedType kAllTypes[] = {
     DECODE_EQUIV_TYPE(SETRPC),       DECODE_EQUIV_TYPE(JOIN),
     DECODE_EQUIV_TYPE(ECALL),        DECODE_EQUIV_TYPE(EBREAK),
     DECODE_EQUIV_TYPE(CSR),          DECODE_EQUIV_TYPE(FENCE),
-    DECODE_EQUIV_TYPE(BARRIER),      DECODE_EQUIV_TYPE(TMEMBASE),
+    DECODE_EQUIV_TYPE(BARRIER),      DECODE_EQUIV_TYPE(GBARRIER),
+    DECODE_EQUIV_TYPE(TMEMBASE),
     DECODE_EQUIV_TYPE(COPY_ASYNC),   DECODE_EQUIV_TYPE(COPY_SHAPE),
     DECODE_EQUIV_TYPE(COPY_WAIT),    DECODE_EQUIV_TYPE(INVALID)};
 #undef DECODE_EQUIV_TYPE
@@ -474,7 +478,7 @@ constexpr uint32_t kLegalOpcodes[] = {
     0x73u,  // SYSTEM
     0x0Bu,  // custom-0: the tensor ops, TWAIT, SETRPC, JOIN
     0x2Bu,  // custom-1: TLOOKUP / SFU
-    0x5Bu,  // custom-2: BARRIER, TMEMBASE, SHLD, TMEMLD, the copy ops
+    0x5Bu,  // custom-2: BARRIER, TMEMBASE, SHLD, TMEMLD, the copy ops, GBARRIER
     0x7Bu   // custom-3: SHST
 };
 constexpr size_t kNumLegalOpcodes =

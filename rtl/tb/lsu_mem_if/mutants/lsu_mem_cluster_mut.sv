@@ -49,7 +49,11 @@ module lsu_mem_cluster_mut (
     output logic [lsu_pkg::AVL_BE_W-1:0]    avl_byteenable,
     input  logic                            avl_waitrequest,
     input  logic                            avl_readdatavalid,
-    input  logic [lsu_pkg::AVL_DATA_W-1:0]  avl_readdata
+    input  logic [lsu_pkg::AVL_DATA_W-1:0]  avl_readdata,
+
+    // ---- Status out (see lsu_mem_if) ---------------------------------
+    // COMBINATIONAL: no external-memory transaction is held in the transport.
+    output logic                            transport_idle
 );
 
     // The internal boundary: REGISTERED forward request (one write BEAT at a
@@ -105,7 +109,8 @@ module lsu_mem_cluster_mut (
         .resp_beat_valid_q (resp_beat_valid_q),
         .resp_id_q         (resp_id_q),
         .resp_beat_idx_q   (resp_beat_idx_q),
-        .resp_data_q       (resp_data_q)
+        .resp_data_q       (resp_data_q),
+        .transport_idle    (transport_idle)
     );
 
     mem_bus_wrapper u_bus (

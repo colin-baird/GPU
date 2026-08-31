@@ -404,7 +404,11 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
     //   SETRPC/JOIN precedent — its architectural effect happens in the
     //   functional model at issue); CPWAIT is issue-consumed on SYSTEM like
     //   TWAIT.
-    // funct3 0x7 decodes as INVALID (the one remaining reserved custom-2 slot).
+    // funct3 = FUNCT3_GBARRIER (0x7): GBARRIER, the grid-wide join across every
+    //   SM of a multi-SM launch (spec sec 4.9.1). Operand shape and routing are
+    //   BARRIER's exactly; it is warp-uniform and issue-consumed, and only the
+    //   arrival plane and the release authority differ. This slot completes the
+    //   custom-2 allocation.
     case isa::OP_SHLD:
         switch (f3) {
             case isa::FUNCT3_SHW:
@@ -480,8 +484,23 @@ DecodedInstruction Decoder::decode(uint32_t instruction) {
                 d.imm = static_cast<int32_t>(
                     static_cast<uint32_t>(isa::imm_i(instruction)) & 0xFFFu);
                 break;
+            case isa::FUNCT3_GBARRIER:
+                // GBARRIER: the grid-wide join. Same operand shape as BARRIER
+                // — no sources, no destination, no immediate — and the same
+                // ExecUnit::SYSTEM routing, so it passes the scheduler's
+                // structural gates harmlessly and is consumed at issue. The
+                // two differ only in the plane they park on and in who
+                // releases them: BARRIER's release is SM-local and automatic,
+                // GBARRIER's comes from outside the SM.
+                d.type = InstructionType::GBARRIER;
+                d.target_unit = ExecUnit::SYSTEM;
+                d.has_rd = false;
+                d.num_src_regs = 0;
+                break;
             default:
-                // funct3 = 0x7: the one remaining reserved custom-2 slot.
+                // custom-2 is fully allocated — all eight funct3 values name a
+                // form — so this arm only makes the switch total over the
+                // 32-bit funct3 expression.
                 d.type = InstructionType::INVALID;
                 break;
         }

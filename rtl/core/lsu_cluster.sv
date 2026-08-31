@@ -46,8 +46,10 @@
 //   - WRITEBACK REQUEST out (`wbr_*_q`, `wbr_accept` in): §4.7's writeback
 //     arbiter is `issue_cluster`'s (not composed here), and this is
 //     `lsu_gather_file`'s half of that boundary as §5.2.1 states it.
-//   - STATUS out. The composed quiescence condition plus the observables the
-//     absent neighbours will read (§4.3's issue gate reads the FIFO occupancy
+//   - STATUS out. The composed quiescence condition, the transport's own idle
+//     report carried out beside it (a wire from `lsu_mem_if`; the two are the
+//     cache and transport halves of §5.6.1 and are never folded into one pin),
+//     plus the observables the absent neighbours will read (§4.3's issue gate reads the FIFO occupancy
 //     AND its committed push total — the two together are the gate's in-flight
 //     arithmetic — and the two completion pulses the gather writeback does not
 //     carry: the coalescer's entry-retire (every store, and a seed-empty load)
@@ -307,11 +309,18 @@ module lsu_cluster #(
     // the condition a cycle after it became true. Carries no `_q` suffix for
     // exactly that reason (the `mem_rd_slot_staged` precedent).
     //
-    // It is a CACHE-SIDE condition in the same sense `l1_cluster`'s is: the
-    // transport's write buffer and the Avalon wrapper have no observable on
-    // `lsu_mem_cluster`'s face, so an accepted-but-undrained store burst is
-    // not folded in here.
+    // It is a CACHE-SIDE condition in the same sense `l1_cluster`'s is: an
+    // accepted-but-undrained store burst is the transport's, and it is
+    // reported separately on `st_mem_transport_idle` below rather than folded
+    // in here, so this pin keeps meaning exactly what its consumers already
+    // read it as.
     output logic                             st_idle,
+    // The §5.6.1 condition's TRANSPORT half, from `lsu_mem_if` by wires:
+    // nothing held in the external-memory transport — no read staged,
+    // submitted or unclaimed, no write buffered, and no command on the bus
+    // face. COMBINATIONAL, same classification and same reasons as `st_idle`,
+    // so the two compose on one time base.
+    output logic                             st_mem_transport_idle,
     // REGISTERED pass-throughs. `st_fifo_count_q` is §5.1's decoupling-FIFO
     // occupancy and `st_fifo_pushes_q` its entry-grain committed push total —
     // the pair §4.3's issue gate reads together, forming the in-transit
@@ -653,6 +662,7 @@ module lsu_cluster #(
         .avl_readdata      (avl_readdata),
         .st_idle_q         (l1_st_idle_q),
         .st_stall_q        (st_l1_stall_q),
+        .mem_transport_idle(st_mem_transport_idle),
         .mem_rd_slot_staged(mem_rd_slot_staged)
     );
 

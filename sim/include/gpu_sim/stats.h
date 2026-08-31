@@ -51,6 +51,11 @@ struct Stats {
     // Cycles a warp was parked at a BARRIER awaiting release. The spread across
     // warps is the arrival skew (early arrivers accumulate more parked cycles).
     std::array<uint64_t, MAX_WARPS> warp_stall_barrier{};
+    // Cycles a warp was parked at a GBARRIER awaiting the machine-level release.
+    // The peer of warp_stall_barrier on the grid-barrier plane; because the
+    // release comes from outside the SM, the spread here also carries the wait
+    // on the slowest SM in the grid.
+    std::array<uint64_t, MAX_WARPS> warp_stall_gbarrier{};
 
     // Pipeline
     uint64_t fetch_skip_count = 0;
@@ -106,6 +111,16 @@ struct Stats {
     // produces releases == N.
     uint64_t barrier_arrivals = 0;
     uint64_t barrier_releases = 0;
+
+    // Grid-barrier synchronization (cross-SM GBARRIER). gbarrier_arrivals counts
+    // GBARRIER instructions issued on THIS SM (one per warp per grid barrier
+    // reached); gbarrier_releases counts the releases this SM was granted. The
+    // release is not self-granted: an SM becomes ready (every resident warp
+    // arrived and the SM drained) and waits for the machine to release every
+    // ready SM together, so for a grid barrier crossed once by every warp
+    // arrivals == num_warps and releases == 1 on each SM.
+    uint64_t gbarrier_arrivals = 0;
+    uint64_t gbarrier_releases = 0;
 
     uint64_t operand_collector_busy_cycles = 0;
     uint64_t branch_predictions = 0;

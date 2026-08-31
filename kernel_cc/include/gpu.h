@@ -209,6 +209,18 @@ GPU_INLINE gpu_dim3 gpu_gridDim(void)   { gpu_dim3 d; d.x = gpu_num_warps(); d.y
 GPU_INLINE void __syncthreads(void) { __asm__ volatile(".insn i 0x5b, 0x0, x0, x0, 0" ::: "memory"); }
 GPU_INLINE void gpu_barrier(void)   { __syncthreads(); }
 
+/* Grid-wide barrier: joins every warp of every SM in the launch. On release,
+ * every global store any SM issued before the sync is visible to every SM
+ * after it -- the launch is divided into EPOCHS, and the cross-SM sharing
+ * rules hold within an epoch rather than across one. Full-warp op: executing
+ * it under a partial active mask is a fatal panic, so it must sit outside
+ * every divergent region. It is also a program contract -- every SM must
+ * execute the same sequence of grid syncs or terminate, and a mismatch hangs
+ * the launch. Cost is a full SM drain per SM: far cheaper than ending the
+ * kernel and relaunching, far dearer than __syncthreads(), which is SM-local
+ * and drains nothing. */
+GPU_INLINE void gpu_grid_sync(void) { __asm__ volatile(".insn i 0x5b, 0x7, x0, x0, 0" ::: "memory"); }
+
 /* ---------------------------------------------------------------------------
  * Tensor core (weight-stationary 16x16 systolic array -> TMEM). See the
  * hardware-truths block above for the async/drain/immediate-row contract.

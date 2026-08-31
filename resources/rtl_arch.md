@@ -2451,6 +2451,25 @@ writes (§5.6.1) and the cache keeps no per-write accounting.
 - **The read-over-write ordering-safety argument** (header, `WRAPPER-FACE ARBITRATION`) is why the
   reordering cannot break §5.4: a read that DOES overtake queued writes is, by the screen, a read of
   a different line, and cross-line order is not promised.
+- **`transport_idle` is the §5.6.1 condition's TRANSPORT half** -- the half `lsu_l1`'s `st_idle_q`
+  reports it cannot see. COMBINATIONAL (no `_q`, the `lsu_cluster` `st_idle` classification and its
+  reasons: every term is a flop output, so registering it would publish a cycle late and put a
+  consumer that ANDs it with `st_idle` on two time bases). Seven terms, one per structure that can
+  hold a transaction: neither presenting client valid (`rd_req_valid_q`, `wr_req_valid_q` -- a
+  request at the face lands in a queue only next edge, so without them the reduction reads idle on
+  the cycle before the work arrives), the read request queue, the issued-read pairing queue, the
+  read-response metadata queue, the write buffer's `wr_q_size_q`, and `req_valid_q`. Two terms are
+  deliberately absent because another covers them exactly: `fill_beat_valid_q` (the pairing queue
+  holds a line through its last beat, and the metadata queue is non-empty from the same edge the
+  last beat presents) and the beat presenter's `wbeat_q` (a live burst holds `req_valid_q`, which is
+  what covers the final beat after the head record pops at the PENULTIMATE one). **It cannot see
+  past the port:** Avalon posts writes and the design synthesizes no write response, so the last
+  observable event in a write's life is the wrapper accepting its final beat -- the signal means
+  "every write handed to the port, no read outstanding", never "the bytes are in the array". It is
+  wires from here to `sm_top` (`lsu_mem_cluster` / `l1_cluster` `mem_transport_idle` ->
+  `lsu_cluster` / `copy_mem_smem_cluster` `st_mem_transport_idle` -> `sm_top`/`soc_top`
+  `mem_transport_idle`), and is never folded into `st_idle` at any level: the cache and transport
+  halves stay separately reportable and a consumer that wants the whole condition ANDs them.
 - **Sim mirror:** `ExternalMemoryInterface` / `FixedLatencyMemory`
   (`sim/include/gpu_sim/timing/memory_interface.h`), accessor by accessor -- the mapping table is in
   the header. **One registered interpretation:** `rd_slot_staged` is post-flop here where the sim's
@@ -2539,7 +2558,7 @@ reads is a pipelined sub-unit here.
 | Write-through record | `mem_wr_req_data_q` / `_be_q` ARE the accumulator: the array's compose tap is merged in place across a scatter's tap run under the taps' own byte enables -- a later beat's byte REPLACES an earlier one's, matching the bank write port. The reason is **AGREEMENT, not a value rule** (§5.3.2): two beats of one store may name the same byte, and while §5.2 leaves that byte's VALUE undefined it does not license L1 and external memory holding DIFFERENT bytes there; the record and the line the same pass installed are two views of one store, so the record replays what the port actually did. A bitwise OR across beats would fabricate a byte the port never wrote and split the two views apart. The per-byte AND-OR WITHIN a beat is the merge itself and arrives already resolved in the tap's products. **The run is delimited by the ARRAY, not counted here:** `tap_run_q` is a single first-beat-detect flop (set by a run's first tap, cleared by its `tap_last` -- the RUN and not the grant arms it, because with two records in flight a successor's grant lands inside its predecessor's tap window) selecting the first beat's clear-what-it-does-not-name init, and the target slot goes valid on `ar_tap_valid_q && ar_tap_last_q`. The controller holds **no** beat arithmetic for the tap run, so the accumulate is correct for every walk length the port can run. `WRITE_BUFFER_FULL` is the transport's `wr_req_stall` read the cycle it would be staged. **TWO RECORD SLOTS, the transport's write slot being the head and `sh_*_q` the shadow.** A run whose face is clear accumulates straight into the head and is staged at G+N+4; a run whose face is still occupied takes the shadow and is handed over **wholesale** the first cycle the head drains -- a LOAD ENABLE on the head's flops, never a multiplexer, so nothing combinational reaches the transport's pins. The hand-off is in order, so records reach the port in scatter-grant order and §5.4's same-line ordering is untouched. Only ONE accumulation is ever live (grants are >= N apart, taps end at G+N+3), so the merge state stays single. Admission is the **record ledger** `wrec_v_q` / `wrec_line_q`, a two-deep in-order queue of reserved-but-not-accepted records' LINE ADDRESSES, popped at the transport's accept; a scatter is not requested while two reservations stand, and the occupancy is flops, so the rank's load cone never reaches the transport. **The reservation is taken at the SCATTER's rank load but the ledger entry arrives one edge later**, from `ar_line_q` rather than from the `ld_line` arbitration mux the load itself takes -- composed (P27) that mux's output reached the ledger through the data array's combinational `cmd_stall` and the load decision, a 6-level / 9.201 ns leg, and the re-source makes the ledger's write flop-to-flop. `wrec_pend_q` is the reservation for that one cycle and BOTH readers scan it, so nothing observes the gap: the admission gate counts it as occupancy, and §5.4's read hold compares it against `ar_line_q`, which holds the reserving command's line for exactly that cycle (a successor's rank load lands only on the edge that ends it). The pending bit cannot back up -- every cycle it is set, that cycle's edge pushes it. Two slots sustain one record per ceil((N+5)/2) cycles -- under the client face's own rate at every N, which is what takes the write path out of the store's period |
 | **§5.4 read hold** | The ledger's line addresses close the read-ordering screen's cache-side blind spot. §5.3.2's screen lives in the transport and sees a record only from the cycle the head slot publishes it, so a record still being composed from the tap, parked in the shadow slot, or merely reserved by a scatter in the rank is invisible to it — and a same-line miss allocating there would issue its external read past a write it must follow. The ALLOCATE (where the read is issued) therefore waits while a ledger entry the screen cannot yet see names the command's line: entry 1 always, entry 0 only while the head slot is not valid, because records reach the transport in order so entry 0 IS the head slot's record whenever the head slot is valid. The hold releases exactly as the screen takes over, and cannot wedge — records drain to the transport with no dependence on the client face. It holds the miss COMMAND where §5.3.2 holds a queued READ: inside the cache the read has no existence apart from its allocate |
 | MSHR release | Presented one cycle after EVERY drain's GRANT, not its completion, load and store alike -- the array latched the operand record at the grant, so the metadata is already consumed. A STORE secondary's drain is still reading its payload columns out of the MSHR through grant+3, which outlives the release, but that read cannot collide with a reallocation's write: the payload plane is column-banked per entry and the two walks are offset, the replay reading column t-grant at cycle t while an allocate at cycle A writes column t-A-1, so a same-{entry, column} coincidence would need A = grant-1 -- an allocate into an entry still valid at its own drain's grant, which the file never offers. Everything the release needs (index, last-member bit, line address) was captured into the command rank at its load. The candidate is blocked for three cycles after the rank takes it (rank holds it / release presented / candidate rank still pre-release), or the registered command would let the same entry drain twice. The chain pin rides the same release, because it protects the line's residency for the drain's ARRAY access, which the grant already committed. Its clear is suppressed by a chain-growth verdict that is an INDEX EQUALITY -- `l1_mshr`'s `alloc_tail_idx` (which entry a merging allocate would link onto) against the entry the rank is about to release, `$clog2(NUM_MSHRS)` bits off two registers. Three terms cover three cycle groups (this cycle, and the two the last-member bit was blind to), so the clear is qualified on the grant cycle itself as well as across the rank's wait |
-| Status out | `st_idle_q` (§5.6.1's kernel-completion condition, CACHE SIDE only -- see the flag below) and `st_stall_q[3:0]` (PORT_BUSY / MSHR_FULL / WRITE_BUFFER_FULL / fill-conflict, for the §5.3 counters) |
+| Status out | `st_idle_q` (§5.6.1's kernel-completion condition, CACHE SIDE only -- see the flag below), `mem_transport_idle` (COMBINATIONAL, `lsu_mem_if`'s `transport_idle` by wires: the same condition's TRANSPORT half, carried BESIDE `st_idle_q` and never folded into it) and `st_stall_q[3:0]` (PORT_BUSY / MSHR_FULL / WRITE_BUFFER_FULL / fill-conflict, for the §5.3 counters) |
 
 - **Every presented value is a REGISTERED value.** Each sub-unit input is one of this module's flops,
   a sibling's `*_q` output, or a pure slice of the client slot (the producer's flop output); the only
@@ -2612,9 +2631,9 @@ reads is a pipelined sub-unit here.
   store cadence was ordering the pair. It now carries `record_blinds_read`, the exact analogue,
   holding the allocate and counting `record_read_hold_cycles`.
 - **FLAGGED, not decided here:** launch-boundary invalidation stays reset-only (the spec defines no
-  invalidate operation), and `st_idle_q` carries only the cache half of §5.6.1's condition -- the
-  transport exposes no write-queue-empty or wrapper-idle observable, and adding one is an
-  `lsu_mem_if` contract change.
+  invalidate operation). `st_idle_q` still carries only the cache half of §5.6.1's condition, but
+  the transport half is no longer missing: `lsu_mem_if` exports `transport_idle`, which travels
+  beside this pin all the way to `sm_top` rather than being folded into it.
 - **Status / ladder:** L0 green (`rtl_lint_lsu_l1`, `rtl_lint_lsu_l1_eight`,
   `rtl_lint_lsu_l1_wide_beat`, `rtl_yosys_smoke_lsu_l1`); smoke TB landed (`tb/lsu_l1/`, 16 cases /
   1,090 assertions, both X modes -- the standalone stub suite); the settle-first window stays OPEN
@@ -2976,7 +2995,9 @@ The whole **LOAD/STORE UNIT** as one hierarchy node: `lsu_agen` + `lsu_addr_fifo
 `l1_cluster` (+ its seven members) + `lsu_gather_file`, wired into the single global-memory datapath
 spec §5.1--§5.3 / §5.6 describes -- a warp's operand vectors in at one edge, Avalon beats at the
 other, a 32-lane writeback packet back. **Wires only**: its sole piece of logic is the `st_idle`
-reduction, in the `l1_cluster` / `lsu_mem_cluster` / `tensor_core_cluster` tradition.
+reduction, in the `l1_cluster` / `lsu_mem_cluster` / `tensor_core_cluster` tradition. The
+transport's own `st_mem_transport_idle` crosses the node as a WIRE beside that reduction -- the two
+are the cache and transport halves of §5.6.1 and are never merged into one pin.
 
 - **Six faces cross the boundary.** DISPATCH / OPERAND COLLECT in (`op_*_q`, `busy_q` out) --
   PROVISIONAL, `lsu_agen`'s port group verbatim with its two producer-owned contracts restated; the
@@ -3788,10 +3809,12 @@ schedules against, and re-declares no bundle field encoding. Three parts:
   buffer the entry came from) and `active_mask` (per-warp divergence state, riding the head face as
   TB-supplied state until the reconvergence unit lands), plus the 1-bit static branch prediction
   (§4.2 — carried as a named bit rather than read out of `op[7]`, because the shadow-setting set
-  includes JOIN, whose ALU class does not use that bit) and **15 PRE-DECODED class flags**
-  (`is_barrier`, `is_twait`, `is_cpwait`, `is_tmembase`, `is_ebreak`, `is_invalid`, `is_ecall`,
-  `shadow_setting`, `is_tensor_writer`, `is_cpasync`, `is_cpshape`, `is_tmemrd`, `is_load`,
-  `is_store`, `is_shared`; `IB_ENTRY_W` = 109). The flags are decode-side work recorded here as the
+  includes JOIN, whose ALU class does not use that bit) and **17 PRE-DECODED class flags**
+  (`is_barrier`, `is_gbarrier`, `is_twait`, `is_cpwait`, `is_tmembase`, `is_ebreak`, `is_invalid`,
+  `is_ecall`, `shadow_setting`, `is_tensor_writer`, `is_cpasync`, `is_cpshape`, `is_setrpc`,
+  `is_tmemrd`, `is_load`, `is_store`, `is_shared`; `IB_ENTRY_W` = 111). `is_gbarrier` (§4.9.1) is
+  the one flag `warp_scheduler` does not yet read: decode produces it and the scheduler sinks it
+  explicitly, pending the grid-barrier arrival plane and its external release permit. The flags are decode-side work recorded here as the
   contract fetch/decode inherits: the eligibility scan is eight warps wide and every gate is a term
   of one conjunction, so re-deriving a class from an opcode at scan time would put a decoder inside
   that cone once per warp. Each field's comment names its decode source. `is_load`/`is_store` name
@@ -4442,7 +4465,7 @@ behind both is spec §2 (the ISA), §4.2 and §4.5 (the unit-local `op` encoding
 **The rank, and why the split falls where it does.** `fd_instr_q` is the instruction image's M10K
 read register: a path it launches affords about two lookup levels (see the header's
 `THE RANK, AND WHY THE SPLIT FALLS WHERE IT DOES`). Cycle 1 therefore computes off the raw word
-only the decode KEY and the 31 legality-qualified FORM TERMS `t_*` that read it -- two levels, and
+only the decode KEY and the 32 legality-qualified FORM TERMS `t_*` that read it -- two levels, and
 nothing deeper is captured. The rank `dq` holds those terms beside the word bits the fields still
 need (`dq_word_q`, bits 31:7 in the instruction's own numbering -- nothing past the terms reads the
 opcode), the PC, the warp as binary AND as a one-hot, and the valid. Cycle 2 forms the immediates,
@@ -4450,7 +4473,7 @@ opcode), the PC, the warp as binary AND as a one-hot, and the valid. Cycle 2 for
 then the pend/fresh push mux and the buffer's write select: **four levels from `dq_*` to `entry_q`**.
 
 The map is still **flat**: one-hot form terms and masked ORs, no mux chain and no post-decode
-override on any field's path. Two structures hold the depth. `legal` is the OR of the 31 terms in
+override on any field's path. Two structures hold the depth. `legal` is the OR of the 32 terms in
 **two levels and no more**, written as six `(* keep *)`-ed partials sized to a six-input lookup so
 synthesis cannot build the disjunction on top of an immediate select that happens to share terms.
 And `dec_invalid` (= `!legal`) stands one level later than a masked field, so the four entry bits a
@@ -4480,7 +4503,7 @@ No panic, no halt and no special deferral exists anywhere in this unit.
 | Redirect (§4.2 "Branch handling" point 3) | In the cycle `rdr_oh_q` stands it drops the `dq` entry AND the pending entry of its warp, and the same vector flushes that warp's buffer -- one cycle, one vector, no compare anywhere on the path. The doom mask is per slot and must be, because the one-hot stands for one cycle only: under `busy_q` the rank's hold term is `dq_live`, not `dq_valid_q`, so a redirect arriving while the rank is frozen kills the entry then and there rather than letting it push after the vector has fallen. A doomed FETCH word never reaches this unit -- `fd_live` is already masked |
 | Source zeroing (§7, §8) | `ib_entry_t` carries no source-count field and the scoreboard reads `rs1`/`rs2` unconditionally, excluding only x0, so every form whose source-field bit positions are really immediate bits -- `LUI`, `AUIPC`, `JAL`, the issue-consumed control ops, `FENCE`, and **every illegal word** -- leaves both at x0. The map defaults both fields to x0 and each arm opts in; the count that gates the sim's scoreboard check is that opt-in. §4.8.3 states the rule for the illegal case |
 | The one field mux (§4.4) | `TMMA` carries the **rd-field** register in `rs2` with `has_rd = 0` -- the weight scratchpad base. Decode-side, because no third GPRF read port exists and the operand collector has no TMMA case |
-| Storage | the two staging slots: the `dq` rank (31 form terms + `dq_word_q` 25 + PC 32 + warp 3 + one-hot 8 + valid + `dq_fresh_q` + 3 §8 bits = **104 flops**) and the pending slot (110-bit entry + warp 3 + one-hot 8 + valid + 3 §8 bits + three decoded 5-bit register ids = **140**), **244 flops** at the default geometry. No prim wrapper, no RAM, no arithmetic wider than a 5-bit register-id equality |
+| Storage | the two staging slots: the `dq` rank (32 form terms + `dq_word_q` 25 + PC 32 + warp 3 + one-hot 8 + valid + `dq_fresh_q` + 3 §8 bits = **105 flops**) and the pending slot (111-bit entry + warp 3 + one-hot 8 + valid + 3 §8 bits + three decoded 5-bit register ids = **141**), **246 flops** at the default geometry. No prim wrapper, no RAM, no arithmetic wider than a 5-bit register-id equality |
 
 ### `core/instr_buffer.sv`
 
@@ -4493,13 +4516,13 @@ one module here because the head face the scheduler consumes is a single flatten
 PACKED array whose slot 0 is always the head: a pop shifts every entry one place toward slot 0 and
 a push writes the lowest slot the shift leaves free. The head face is therefore a pure wire off
 slot 0's and slot 1's flops and the only selection network in the unit sits on the WRITE side. The
-alternative -- a pointer FIFO with a head index -- would put a `DEPTH`-to-1, 110-bit read mux
+alternative -- a pointer FIFO with a head index -- would put a `DEPTH`-to-1, 111-bit read mux
 between the storage and the head face, i.e. directly in front of the scheduler's eight-warp-wide
 eligibility conjunction, which is the issue stage's critical path and has no room for it (P43 is
 still red). Pushing the mux to the write side puts it on a path fed by a registered decode output
 whose only consumer is a flop input. The price is stated plainly: every entry flop of a warp is
 re-written on that warp's pop, so storage is `DEPTH * IB_ENTRY_W` flops per warp with a two-input
-mux apiece -- 8 x 3 x 110 = 2,640 entry flops plus 24 valid bits -- rather than a single-write
+mux apiece -- 8 x 3 x 111 = 2,664 entry flops plus 24 valid bits -- rather than a single-write
 RAM-like array.
 
 **The packed invariant** is what the structure buys. A warp's valid bits are always contiguous from
@@ -4843,7 +4866,7 @@ into the form its consumer's port declares.
 | Scratchpad streamer (§5.7, row 21(a)) | pin for pin: `smem_rd_en`/`smem_rd_addr` → `sm_strm_rd_en`/`sm_strm_rd_addr`, `sm_strm_rd_data_q` → `smem_rd_data_q`, `smem_owned_q` → `sm_strm_owned_q`, `smem_acquire` → `sm_strm_acquire`, `sm_strm_port_busy_q` → `smem_port_busy_q`. `smem_req` has no scratchpad-side port and is re-exported as an observable (the `tensor_smem_cluster` precedent) |
 | **THE FREEZE BANK** | The freeze is REGISTERED: `wb_arbiter` lands the §4.7 equation in a bank of identical one-rank replicas (`wb_stall_repl_q` at this level), so the whole domain holds its state at the edge ending the cycle AFTER the collision and the lag is covered inside the fixed units by their skid ranks. The bank is what makes the wire routable at whole-SM scale -- a combinational cone cannot be register-duplicated, a registered one can. The top-level `STALL_REPL` is **51** = `25 + TENSOR_STALL_REPL` (13 scalar consumers, then the three wide units' `WB_SKID_REPL` = 4 skid-select replicas apiece at 13..24), and the tensor term is itself `DIM + 5 + TS_STALL_REPL` = **26** (16 array rows, `tensor_cmd_fe`, `tensor_stage`'s `2*SLOTS + 1` = 5, `tensor_seq`, `tensor_drain`, `tensor_mem`'s 2). One replica per consumer, and one per clock-enable group of roughly 2K registers or fewer inside the tensor cluster, so no single flop drives more than the size class the fabric routes; every consumer takes exactly ONE index (a second rank anywhere would lag two cycles and break the depth the skid is sized for). This node holds the tail of a map whose head is `issue_cluster`'s header: **8** the LDST shim's dedup gate, **9** the TENSOR shim's gate and row-sideband rank, **10** the COPY shim's gate and marker rank, **11** the copy engine's `cp_stall`, **12** the TMEMRD return rank below, and **25..50** `tensor_core_cluster`'s `stall` as a CONTIGUOUS SLICE -- the cluster holds more frozen registers than the rest of the SM together, so it takes one replica per sub-unit and one per PE row rather than one for the whole cluster, and `tensor_stage` splits its own share further, one per tile store (`tensor_core_cluster`'s FREEZE map holds that inner assignment and `tensor_stage`'s the map inside it). The single-bit `wb_stall_q` export is replica 0 -- the index `opcol` takes -- so which one leaves the node is observability, not semantics. **`STALL_REPL == 1` is the other legal shape**, chosen by this parameter: one flop for the whole domain, carried by a dedicated high-fan-out distribution network instead of by replication. Every scalar index resolves to 0 through `stall_idx()` and the tensor slice becomes a fan-out of replica 0, so the map is written the one way and the collapse is a width choice made here; `wb_arbiter` keeps the stall EQUATION a named node in either shape, so a physical assignment can target the equation rather than its replicas. The asymmetry below is untouched by the choice |
 | **THE FREEZE ASYMMETRY (load-bearing)** | The bank reaches EXACTLY TWO whole-unit freezes from this node: `tensor_core_cluster`'s `stall` and the copy engine's `cp_stall`. `lsu_cluster` HAS NO FREEZE PORT (its producer spaces presentations; a synthesized freeze would drop queue entries mid-walk); `smem_unit` is STRUCTURALLY EXEMPT (§4.7's exemption bullet -- it is a loser-holds client of the same arbiter, so freezing it would deadlock the stall it is party to). The three remaining shims take `wb_stall_q` as a once-per-presentation DEDUP gate, not a freeze -- `!wb_stall_q` selects the one cycle of a held presentation on which the one-cycle push fires, a derivation indifferent to the registration because the face's producer keys on the same net -- and `smem_front` has no such pin at all because its input is already deduplicated by `lsu_dispatch`. The gather file's §5.2.1 x0 DROP is deliberately outside the freeze on the same principle: neither `lsu_cluster` nor `scoreboard` takes the stall, and the drop fires on frozen cycles (unlike the release, which cannot -- an arbiter that preempts a due writeback grants nothing to the gather file). Making the fan-out uniform in either direction is a bug, not a cleanup |
-| Harness port surface (the host control plane is still absent) | IN: `lch_valid`/`lch_pc`/`lch_warps` (§6.2), `im_we`/`im_waddr`/`im_wdata` (§4.1), `pl_we`/`pl_warp`/`pl_reg`/`pl_data` (§6.3), `tl_wen`/`tl_addr`/`tl_data` (§2.3.3), `zero_start` (§6.6's TMEM sweep -- carried rather than tied off, since its producer is the same absent control plane), `panic_issue_inhibit`/`fl_flush` (§4.8.1, PROVISIONAL, harness-tied low), and the Avalon slave side. OUT: the Avalon-MM master (§5.6.1), the §6.5/§6.6 status group (`active_q`, `all_inactive`, `lsu_idle`, `lsu_busy_q`, `smem_store_quiescent_q`, `copy_busy_q`, `tensor_empty`, `tmem_zero_busy_q`, the three `any_outstanding_*` bits + all four committed planes), the two panic REPORT faces (`pf_*`, `pn_*`), and the observability group (the dispatch face, the head/pop/`ib_full_q` vectors, `diag_q`, `mask_q`, the merged redirect + both claimants, the arbiter grants and `cmt_*`, the packed `fx_valid` client vector, the single-bit `wb_stall_q`, and the three cross-cluster observables) |
+| Harness port surface (the host control plane is still absent) | IN: `lch_valid`/`lch_pc`/`lch_warps` (§6.2), `im_we`/`im_waddr`/`im_wdata` (§4.1), `pl_we`/`pl_warp`/`pl_reg`/`pl_data` (§6.3), `tl_wen`/`tl_addr`/`tl_data` (§2.3.3), `zero_start` (§6.6's TMEM sweep -- carried rather than tied off, since its producer is the same absent control plane), `panic_issue_inhibit`/`fl_flush` (§4.8.1, PROVISIONAL, harness-tied low), and the Avalon slave side. OUT: the Avalon-MM master (§5.6.1), the §6.5/§6.6 status group (`active_q`, `all_inactive`, `lsu_idle`, `mem_transport_idle`, `lsu_busy_q`, `smem_store_quiescent_q`, `copy_busy_q`, `tensor_empty`, `tmem_zero_busy_q`, the three `any_outstanding_*` bits + all four committed planes), the two panic REPORT faces (`pf_*`, `pn_*`), and the observability group (the dispatch face, the head/pop/`ib_full_q` vectors, `diag_q`, `mask_q`, the merged redirect + both claimants, the arbiter grants and `cmt_*`, the packed `fx_valid` client vector, the single-bit `wb_stall_q`, and the three cross-cluster observables) |
 | Storage | the members', **no block of it this node's**: 72 M10K in the outer loop (the GPRF's 64 bank replicas + the 8-block image) plus the SFU's table/descriptor image, 135 M10K in the copy/memory/scratchpad cluster (P31, fit-confirmed), TMEM's `prim_ram_sdp` slices, `reconv_stack`'s 56 MLABs plus the MSHR/write-queue MLABs, and the multiply / SFU / systolic-array DSP paths |
 
 - **Ladder: L0 + STRUCTURAL SMOKE.** `tb/sm_top/` in both X modes, 5 scenarios / 105 assertions.
@@ -4953,7 +4976,8 @@ topology; the seam the committed per-SM port-widening splitter drops into —
 `resources/aws_f2_target.md`), each instance's §6.4 `sm_id` strap is its generate index, the
 §6.2 load faces (`im_*`/`tl_*`/`pl_*`/`zero_start`) broadcast to every SM, `lch_valid` is
 per-SM with a shared PC/mask, and the status/panic/quiet-window faces re-export per-SM planes of
-exactly the harness-consumed subset (`sm_top_synth`'s lint-off drop covers the rest). One
+exactly the harness-consumed subset (`sm_top_synth`'s lint-off drop covers the rest) -- including
+the `mem_transport_idle` plane beside `lsu_idle`, the two halves of each SM's §5.6.1 condition. One
 elaboration guard (`NUM_SMS` in [1, 255], the strap width). No sim mirror: the functional
 golden for a multi-SM run is the perf_sim backend's sequential per-SM slices, and cross-SM
 timing has no timing-model counterpart (deliberate — the multi-SM timing sim is out of scope).
@@ -5209,13 +5233,15 @@ assigns to reset.
 load-bearing. `all_inactive` is produced at the ECALL's DISPATCH (§6.5's RTL note), and two kinds of
 work outlive it: a fixed-latency result still in an execute pipe has not reached the register file,
 and a store the cache side has accepted has not necessarily reached the bus -- `lsu_cluster`'s
-`st_idle` is explicitly a CACHE-SIDE condition whose own header states that the transport's write
-buffer and the Avalon wrapper have no observable on the face it reduces. **Measured on the
+`st_idle` is explicitly a CACHE-SIDE condition, and the write buffer behind it is reported on its
+own pin (`mem_transport_idle`, `lsu_mem_if`'s `transport_idle` by wires). **Measured on the
 store-stride kernel, the last write command appears NINE cycles after `all_inactive` first rises.**
-So completion requires every term -- the SM status folds, the pipeline faces (`dp_valid_q`,
-`cmt_valid_q`, the four writeback client valids, `dv_busy_q`, `hd_pop`) and the bus (no command, no
-read job outstanding in the slave) -- to hold CONTINUOUSLY for the window; any one of them restarts
-it. Counting bus-quiet cycles INDEPENDENTLY of the SM's own quiescence is the wrong shape and passes
+So completion requires every term -- the SM status folds (`lsu_idle` AND `mem_transport_idle`, the
+two halves of §5.6.1, among them), the pipeline faces (`dp_valid_q`, `cmt_valid_q`, the four
+writeback client valids, `dv_busy_q`, `hd_pop`) and the bus (no command, no read job outstanding in
+the slave) -- to hold CONTINUOUSLY for the window; any one of them restarts it. The transport term
+strengthens the predicate without moving it: the settle window already covered every drain the
+corpus produces, and adding the term leaves all backend-diff and soc-diff cycle counts unchanged. Counting bus-quiet cycles INDEPENDENTLY of the SM's own quiescence is the wrong shape and passes
 a kernel whose last store is still in the write buffer, because the SM can fall quiet inside a
 stretch of bus silence that is merely the gap between two bursts. Both failure modes were observed
 before the predicate took this shape.

@@ -6,7 +6,7 @@
 //
 // The bit layout here mirrors rtl/core/issue_pkg.sv's packed struct and must
 // move with it. The struct is declared MSB-first (pc, unit, op, has_rd, rd,
-// rs1, rs2, imm, predicted_taken, then the fifteen class flags), so bit 0 is
+// rs1, rs2, imm, predicted_taken, then the seventeen class flags), so bit 0 is
 // the LAST declared field. The offsets below are LSB-first. `ib_entry_t` itself
 // is unchanged by the two-deep face — the face carries two of them per warp,
 // each in its own flat NUM_WARPS*IB_ENTRY_W vector.
@@ -22,8 +22,8 @@
 namespace issue_tb {
 
 constexpr int kNumWarps = 8;
-constexpr int kEntW = 110;      // issue_pkg::IB_ENTRY_W
-constexpr int kEntWords = 28;   // ceil(8 * 110 / 32)
+constexpr int kEntW = 111;      // issue_pkg::IB_ENTRY_W
+constexpr int kEntWords = 28;   // ceil(8 * 111 / 32)
 
 // ---- issue_pkg::issue_outcome_e, restated by value -------------------------
 enum Outcome : uint32_t {
@@ -65,16 +65,17 @@ enum : int {
     kBIsTmembase = 12,
     kBIsCpwait = 13,
     kBIsTwait = 14,
-    kBIsBarrier = 15,
-    kBPredTaken = 16,
-    kBImm = 17,
-    kBRs2 = 49,
-    kBRs1 = 54,
-    kBRd = 59,
-    kBHasRd = 64,
-    kBOp = 65,
-    kBUnit = 75,
-    kBPc = 78
+    kBIsGbarrier = 15,
+    kBIsBarrier = 16,
+    kBPredTaken = 17,
+    kBImm = 18,
+    kBRs2 = 50,
+    kBRs1 = 55,
+    kBRd = 60,
+    kBHasRd = 65,
+    kBOp = 66,
+    kBUnit = 76,
+    kBPc = 79
 };
 
 struct Entry {
@@ -88,6 +89,7 @@ struct Entry {
     uint32_t imm = 0;
     bool predicted_taken = false;
     bool is_barrier = false;
+    bool is_gbarrier = false;
     bool is_twait = false;
     bool is_cpwait = false;
     bool is_tmembase = false;
@@ -111,8 +113,8 @@ struct Entry {
 // engages opcol from one that does not — the issue stage's decide rank pops
 // the buffer for both, and only a dispatched decision reaches the issue face.
 inline bool is_consumed(const Entry& e) {
-    return e.is_barrier || e.is_twait || e.is_cpwait || e.is_tmembase ||
-           e.is_ebreak || e.is_invalid;
+    return e.is_barrier || e.is_gbarrier || e.is_twait || e.is_cpwait ||
+           e.is_tmembase || e.is_ebreak || e.is_invalid;
 }
 
 inline void put_bits(uint32_t* words, int lsb, int width, uint64_t value) {
@@ -139,6 +141,7 @@ inline void pack_entry(uint32_t* words, int warp, const Entry& e) {
     put_bits(words, b + kBImm, 32, e.imm);
     put_bits(words, b + kBPredTaken, 1, e.predicted_taken);
     put_bits(words, b + kBIsBarrier, 1, e.is_barrier);
+    put_bits(words, b + kBIsGbarrier, 1, e.is_gbarrier);
     put_bits(words, b + kBIsTwait, 1, e.is_twait);
     put_bits(words, b + kBIsCpwait, 1, e.is_cpwait);
     put_bits(words, b + kBIsTmembase, 1, e.is_tmembase);
@@ -176,7 +179,8 @@ inline bool same_entry(const Entry& a, const Entry& b) {
            a.has_rd == b.has_rd && a.rd == b.rd && a.rs1 == b.rs1 &&
            a.rs2 == b.rs2 && a.imm == b.imm &&
            a.predicted_taken == b.predicted_taken &&
-           a.is_barrier == b.is_barrier && a.is_twait == b.is_twait &&
+           a.is_barrier == b.is_barrier && a.is_gbarrier == b.is_gbarrier &&
+           a.is_twait == b.is_twait &&
            a.is_cpwait == b.is_cpwait && a.is_tmembase == b.is_tmembase &&
            a.is_ebreak == b.is_ebreak && a.is_invalid == b.is_invalid &&
            a.is_ecall == b.is_ecall && a.shadow_setting == b.shadow_setting &&
@@ -270,6 +274,13 @@ inline Entry barrier() {
     Entry e;
     e.unit = dispatch_tb::Unit::kSystem;
     e.is_barrier = true;
+    return e;
+}
+
+inline Entry gbarrier() {
+    Entry e;
+    e.unit = dispatch_tb::Unit::kSystem;
+    e.is_gbarrier = true;
     return e;
 }
 

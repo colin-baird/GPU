@@ -406,12 +406,15 @@ void SmTopHarness::apply_accepted_beats() {
 // long-latency structure holds work. The pipeline faces say nothing is in
 // flight between issue and the register file — needed because `all_inactive`
 // is produced at the ECALL's DISPATCH, several cycles before the last
-// arithmetic result commits. The bus terms say the transport is idle: no
-// command this cycle and no read job outstanding in the slave, which is the
-// only observable there is for the write buffer (`st_idle` excludes it).
+// arithmetic result commits. The bus terms say the port is quiet: no command
+// this cycle and no read job outstanding in the slave. `mem_transport_idle`
+// is the SM's own report on the structures behind that port — the write
+// buffer above all, which `lsu_idle` excludes — and the slave's job list
+// covers what a posted write leaves unobservable inside the SM.
 bool SmTopHarness::machine_quiet() const {
     const bool sm_quiet =
-        dut_.all_inactive && dut_.lsu_idle && !dut_.lsu_busy_q &&
+        dut_.all_inactive && dut_.lsu_idle && dut_.mem_transport_idle &&
+        !dut_.lsu_busy_q &&
         dut_.smem_store_quiescent_q && !dut_.copy_busy_q && dut_.tensor_empty &&
         !dut_.tmem_zero_busy_q && !dut_.any_outstanding_tensor &&
         !dut_.any_outstanding_copy && !dut_.any_outstanding_lsu;

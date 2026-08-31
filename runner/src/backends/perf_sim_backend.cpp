@@ -2,11 +2,13 @@
 #include "runner/exit_codes.h"
 #include "runner/memory_dump.h"
 #include "gpu_sim/elf_loader.h"
+#include "gpu_sim/functional/memory.h"
 #include "gpu_sim/timing/timing_model.h"
 #include "gpu_sim/timing/timing_trace.h"
 #include "gpu_sim/stats.h"
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 #include <cstring>
@@ -38,74 +40,9 @@ void print_panic_diagnostic(const FunctionalModel& model, bool drain_timed_out) 
     }
 }
 
-} // namespace
-
-void PerfSimBackend::load_image(FunctionalModel& model,
-                                const ProgramImage& image) {
-    load_image_into_model(model, image);
-}
-
-int PerfSimBackend::run_functional_only(FunctionalModel& model,
-                                        const SimConfig& config,
-                                        uint64_t max_cycles) {
-    uint32_t pcs[MAX_WARPS];
-    for (uint32_t w = 0; w < config.num_warps; ++w) {
-        pcs[w] = config.start_pc;
-    }
-
-    uint64_t total_instructions = 0;
-    uint64_t cycle = 0;
-
-    while (true) {
-        bool any_active = false;
-        for (uint32_t w = 0; w < config.num_warps; ++w) {
-            if (!model.is_warp_active(w)) continue;
-            any_active = true;
-
-            TraceEvent evt = model.execute(w, pcs[w]);
-            ++total_instructions;
-
-            // Per-instruction panic precision (contract §5, defect D5). Check
-            // immediately after THIS warp's execute() so no other warp executes
-            // after a fault, and the faulting warp's own PC is NOT advanced
-            // below (its committed state stays at PANIC_PC). This covers every
-            // fault source uniformly — EBREAK (r31 cause), illegal instruction
-            // (0x2), the divergence faults (0x3-0x6), and the memory / runaway-
-            // fetch faults (0x7 / 0x8) — matching the timing backend's
-            // (halts?, warp, pc, cause) outcome.
-            if (model.is_panicked()) {
-                // Functional backend has no timing drain, so no drain-timeout.
-                print_panic_diagnostic(model, /*drain_timed_out=*/false);
-                return runner_exit::PANIC;
-            }
-
-            // Divergence-aware PC advance (spec sec 2.6). A JOIN that pops a DIV
-            // entry redirects to the parked taken path; every other outcome
-            // (uniform branch, DIVERGE_PUSH continuing at fall-through, SETRPC,
-            // JOIN merge) advances via the scalar branch fields or falls through.
-            if (evt.div_outcome == DivergenceOutcome::JOIN_SWITCH) {
-                pcs[w] = evt.div_next_pc;
-            } else if (evt.is_branch && evt.branch_taken) {
-                pcs[w] = evt.branch_target;
-            } else {
-                pcs[w] += 4;
-            }
-        }
-
-        if (!any_active) break;
-
-        ++cycle;
-        if (max_cycles > 0 && cycle >= max_cycles) {
-            std::cerr << "Max cycles reached (" << max_cycles << ")\n";
-            break;
-        }
-    }
-
-    std::cout << "Functional simulation complete: " << total_instructions
-              << " instructions executed across " << config.num_warps
-              << " warps\n\n";
-
-    for (uint32_t w = 0; w < config.num_warps; ++w) {
+// The per-warp lane-0 register dump both paths print at the end of a run.
+void print_warp_registers(const FunctionalModel& model, uint32_t num_warps) {
+    for (uint32_t w = 0; w < num_warps; ++w) {
         std::cout << "Warp " << w << " registers (lane 0):\n";
         for (int r = 0; r < 32; ++r) {
             uint32_t val = model.register_file().read(w, 0, r);
@@ -116,18 +53,103 @@ int PerfSimBackend::run_functional_only(FunctionalModel& model,
             }
         }
     }
+}
 
-    // A panic returns runner_exit::PANIC immediately from inside the loop
-    // (per-instruction check above), so reaching here means the run either
-    // completed or timed out. Check for max-cycle timeout.
-    for (uint32_t w = 0; w < config.num_warps; ++w) {
-        if (model.is_warp_active(w)) {
-            std::cerr << "Error: functional simulation did not complete (timeout or hang)\n";
-            return runner_exit::TIMEOUT;
+// One SM's whole persistent state for the epoch rotation: private architectural
+// state and timing state, over the shared external memory the FunctionalModel
+// was constructed with.
+struct TimingSmContext {
+    SimConfig config;
+    std::unique_ptr<FunctionalModel> model;
+    Stats stats;
+    std::unique_ptr<TimingModel> timing;
+    bool finished = false;
+};
+
+} // namespace
+
+void PerfSimBackend::load_image(FunctionalModel& model,
+                                const ProgramImage& image) {
+    load_image_into_model(model, image);
+}
+
+PerfSimBackend::FunctionalStatus PerfSimBackend::run_functional_slice(
+    FunctionalModel& model, const SimConfig& config, uint64_t max_cycles,
+    FunctionalSmState& state) {
+    if (!state.started) {
+        for (uint32_t w = 0; w < config.num_warps; ++w) {
+            state.pcs[w] = config.start_pc;
         }
+        state.started = true;
     }
 
-    return runner_exit::CLEAN;
+    while (true) {
+        bool any_active = false;
+        bool any_runnable = false;
+        for (uint32_t w = 0; w < config.num_warps; ++w) {
+            if (!model.is_warp_active(w)) continue;
+            any_active = true;
+            // A warp parked at a grid barrier executes nothing further until
+            // the machine releases it — the functional-only mirror of the
+            // scheduler's park gate.
+            if (state.gbar_parked[w]) continue;
+            any_runnable = true;
+
+            TraceEvent evt = model.execute(w, state.pcs[w]);
+            ++state.total_instructions;
+
+            // Per-instruction panic precision (contract §5, defect D5). Check
+            // immediately after THIS warp's execute() so no other warp executes
+            // after a fault, and the faulting warp's own PC is NOT advanced
+            // below (its committed state stays at PANIC_PC). This covers every
+            // fault source uniformly — EBREAK (r31 cause), illegal instruction
+            // (0x2), the divergence faults (0x3-0x6), and the memory / runaway-
+            // fetch faults (0x7 / 0x8) — matching the timing backend's
+            // (halts?, warp, pc, cause) outcome.
+            if (model.is_panicked()) {
+                return FunctionalStatus::Panicked;
+            }
+
+            // GBARRIER is a functional no-op whose whole effect is the park
+            // (spec §4.9.1). Its PC advances below like any other fall-through
+            // instruction, so the warp resumes after it on release.
+            if (evt.decoded.type == InstructionType::GBARRIER) {
+                state.gbar_parked[w] = true;
+            }
+
+            // Divergence-aware PC advance (spec sec 2.6). A JOIN that pops a DIV
+            // entry redirects to the parked taken path; every other outcome
+            // (uniform branch, DIVERGE_PUSH continuing at fall-through, SETRPC,
+            // JOIN merge) advances via the scalar branch fields or falls through.
+            if (evt.div_outcome == DivergenceOutcome::JOIN_SWITCH) {
+                state.pcs[w] = evt.div_next_pc;
+            } else if (evt.is_branch && evt.branch_taken) {
+                state.pcs[w] = evt.branch_target;
+            } else {
+                state.pcs[w] += 4;
+            }
+        }
+
+        if (!any_active) return FunctionalStatus::Finished;
+
+        // Every live warp is parked: this SM has reached the grid barrier.
+        // There is no pipeline to drain on this path, so readiness is the park
+        // alone. At num_sms <= 1 there is no grid to wait for and the SM
+        // releases itself, which is what keeps a single-SM kernel using the
+        // intrinsic running unchanged.
+        if (!any_runnable) {
+            if (config.num_sms > 1) {
+                return FunctionalStatus::GbarReady;
+            }
+            state.gbar_parked.fill(false);
+        }
+
+        ++state.cycle;
+        if (max_cycles > 0 && state.cycle >= max_cycles) {
+            std::cerr << "Max cycles reached (" << max_cycles << ")\n";
+            return FunctionalStatus::CyclesExhausted;
+        }
+    }
 }
 
 int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
@@ -178,38 +200,51 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
         }
     }
 
-    // Create functional model and load program image
-    FunctionalModel model(config);
-    // The functional model arbitrates architectural state on both paths, so
-    // external memory reads the same whether the timing model ran or not.
-    const MemoryByteReader byte_reader = [&model](uint32_t addr) {
-        return model.memory().read8(addr);
-    };
-    try {
-        load_image(model, image);
-    } catch (const std::exception& e) {
-        std::cerr << "Error loading program image: " << e.what() << "\n";
-        return runner_exit::LOAD_CONFIG;
-    }
-
     if (config.start_pc == 0 && image.entry_pc != 0) {
         config.start_pc = image.entry_pc;
     }
 
-    // Load lookup table if specified
-    if (!lookup_table_path.empty()) {
+    // ONE external memory image for the whole grid. Every SM's FunctionalModel
+    // executes over it; all their other architectural state (registers, TMEM,
+    // SMEM, instruction memory, lookup table) is private. That is what makes
+    // the epoch model expressible at all: a store any SM makes lands in the one
+    // image, and a grid barrier is where the other SMs are allowed to see it
+    // (spec §4.9.1, §5.4).
+    auto shared_memory =
+        std::make_shared<FlatMemory>(config.external_memory_size_bytes);
+    const MemoryByteReader byte_reader = [shared_memory](uint32_t addr) {
+        return shared_memory->read8(addr);
+    };
+
+    const uint32_t num_sms = config.num_sms;
+
+    // Bring one SM's private state up: its own model over the shared image,
+    // then the program, lookup table and data files. The image's data segments
+    // and every --data file land in the shared memory, so each SM after the
+    // first rewrites bytes that are already there — idempotent, and it keeps
+    // one load path rather than two.
+    auto build_model = [&](uint32_t sm_id, SimConfig& sm_config,
+                           std::unique_ptr<FunctionalModel>& out) -> int {
+        sm_config = config;
+        sm_config.sm_id = sm_id;
+        out = std::make_unique<FunctionalModel>(sm_config, shared_memory);
         try {
-            load_lookup_table(model, lookup_table_path);
+            load_image(*out, image);
         } catch (const std::exception& e) {
-            std::cerr << "Error loading lookup table: " << e.what() << "\n";
+            std::cerr << "Error loading program image: " << e.what() << "\n";
             return runner_exit::LOAD_CONFIG;
         }
-    }
-
-    // Load data files from CLI (--data=<file>@<addr>)
-    for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg.substr(0, 7) == "--data=") {
+        if (!lookup_table_path.empty()) {
+            try {
+                load_lookup_table(*out, lookup_table_path);
+            } catch (const std::exception& e) {
+                std::cerr << "Error loading lookup table: " << e.what() << "\n";
+                return runner_exit::LOAD_CONFIG;
+            }
+        }
+        for (int i = 1; i < argc; ++i) {
+            std::string arg = argv[i];
+            if (arg.substr(0, 7) != "--data=") continue;
             std::string spec = arg.substr(7);
             auto at_pos = spec.find('@');
             if (at_pos == std::string::npos) {
@@ -227,72 +262,161 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
                 return runner_exit::LOAD_CONFIG;
             }
             try {
-                load_data(model, data_path, addr);
+                load_data(*out, data_path, addr);
             } catch (const std::exception& e) {
                 std::cerr << "Error loading data: " << e.what() << "\n";
                 return runner_exit::LOAD_CONFIG;
             }
         }
-    }
-
-    // A multi-SM workload runs as num_sms SEQUENTIAL SLICES, one per sm_id,
-    // over the one persistent external memory — the §6.4/§6.5 launch-boundary
-    // model's functional golden. init_kernel() resets the per-SM architectural
-    // state (register file, TMEM, SMEM, warp masks) between slices exactly as
-    // it does between chained launches, while FlatMemory persists; for kernels
-    // obeying the multi-SM memory model (outputs disjoint per SM, inputs
-    // read-only within the launch), the final image is identical to the
-    // concurrent machine's. At the default num_sms = 1 this is one plain run.
-    const uint32_t num_sms = config.num_sms;
+        return runner_exit::CLEAN;
+    };
 
     if (config.functional_only) {
+        std::vector<SimConfig> configs(num_sms);
+        std::vector<std::unique_ptr<FunctionalModel>> models(num_sms);
+        std::vector<FunctionalSmState> states(num_sms);
+        std::vector<bool> finished(num_sms, false);
         for (uint32_t sm = 0; sm < num_sms; ++sm) {
-            config.sm_id = sm;
+            const int status = build_model(sm, configs[sm], models[sm]);
+            if (status != runner_exit::CLEAN) return status;
+        }
+
+        // Epoch rotation. Each pass advances every unfinished SM until it
+        // finishes or parks the whole SM at the grid barrier; once no SM can
+        // make progress on its own, every ready SM is released together and the
+        // next epoch begins.
+        bool timed_out = false;
+        bool panicked = false;
+        uint32_t panicked_sm = 0;
+        while (!timed_out && !panicked) {
+            bool all_finished = true;
+            for (uint32_t sm = 0; sm < num_sms && !panicked; ++sm) {
+                if (finished[sm]) continue;
+                const FunctionalStatus status = run_functional_slice(
+                    *models[sm], configs[sm], max_cycles, states[sm]);
+                if (status == FunctionalStatus::Panicked) {
+                    // A panic on any SM halts the whole launch (spec §4.8.1).
+                    panicked = true;
+                    panicked_sm = sm;
+                } else if (status == FunctionalStatus::Finished) {
+                    finished[sm] = true;
+                } else if (status == FunctionalStatus::CyclesExhausted) {
+                    timed_out = true;
+                } else {
+                    all_finished = false;
+                }
+            }
+            if (panicked || timed_out || all_finished) break;
+            // Every SM that is not finished is parked and ready, so the grid
+            // barrier is satisfied: release them all and rotate again.
+            for (uint32_t sm = 0; sm < num_sms; ++sm) {
+                if (!finished[sm]) states[sm].gbar_parked.fill(false);
+            }
+        }
+
+        if (panicked) {
+            // Functional backend has no timing drain, so no drain-timeout.
+            print_panic_diagnostic(*models[panicked_sm],
+                                   /*drain_timed_out=*/false);
+            return runner_exit::PANIC;
+        }
+
+        for (uint32_t sm = 0; sm < num_sms; ++sm) {
             if (num_sms > 1) {
                 std::cout << "=== SM slice " << sm << " of " << num_sms << " ===\n";
             }
-            model.init_kernel(config);
-            const int result = run_functional_only(model, config, max_cycles);
-            if (result != runner_exit::CLEAN) return result;
+            std::cout << "Functional simulation complete: "
+                      << states[sm].total_instructions
+                      << " instructions executed across " << configs[sm].num_warps
+                      << " warps\n\n";
+            print_warp_registers(*models[sm], configs[sm].num_warps);
         }
+
+        // A panic returned runner_exit::PANIC above, so reaching here means the
+        // run either completed or timed out.
+        for (uint32_t sm = 0; sm < num_sms; ++sm) {
+            for (uint32_t w = 0; w < configs[sm].num_warps; ++w) {
+                if (models[sm]->is_warp_active(w)) {
+                    std::cerr << "Error: functional simulation did not complete (timeout or hang)\n";
+                    return runner_exit::TIMEOUT;
+                }
+            }
+        }
+
         if (!write_memory_dumps(memory_dumps, byte_reader)) {
             return runner_exit::LOAD_CONFIG;
         }
         return runner_exit::CLEAN;
     }
 
-    // Timing model execution: a fresh TimingModel and Stats per slice (the
-    // launch-sequencer convention). Boundary-trace paths name one file, so a
-    // multi-SM traced run keeps the LAST slice's capture.
+    // ---- Timing model: the same epoch rotation over persistent contexts -----
+    // Every SM keeps its TimingModel and Stats for the whole run, so a warp
+    // parked at a grid barrier stays parked in its own pipeline across the
+    // rotation rather than being rebuilt. Boundary-trace paths name ONE file,
+    // so a traced multi-SM run captures SM 0 only.
+    std::vector<std::unique_ptr<TimingSmContext>> contexts;
+    contexts.reserve(num_sms);
     for (uint32_t sm = 0; sm < num_sms; ++sm) {
-        config.sm_id = sm;
+        auto ctx = std::make_unique<TimingSmContext>();
+        const int status = build_model(sm, ctx->config, ctx->model);
+        if (status != runner_exit::CLEAN) return status;
+        TimingTraceOptions trace_options;
+        if (sm == 0) {
+            trace_options.output_path = trace_file_path;
+            trace_options.tensor_boundary_path = tensor_boundary_trace_path;
+            trace_options.memory_boundary_path = memory_boundary_trace_path;
+            trace_options.copy_boundary_path = copy_boundary_trace_path;
+            trace_options.issue_boundary_path = issue_boundary_trace_path;
+        }
+        ctx->timing = std::make_unique<TimingModel>(ctx->config, *ctx->model,
+                                                    ctx->stats, trace_options);
+        contexts.push_back(std::move(ctx));
+    }
+
+    bool panicked = false;
+    uint32_t panicked_sm = 0;
+    bool timed_out = false;
+    while (!panicked && !timed_out) {
+        bool all_finished = true;
+        for (uint32_t sm = 0; sm < num_sms && !panicked; ++sm) {
+            TimingSmContext& ctx = *contexts[sm];
+            if (ctx.finished) continue;
+            const TimingModel::RunStatus status = ctx.timing->run(max_cycles);
+            if (ctx.model->is_panicked()) {
+                // A panic on any SM halts the whole launch (spec §4.8.1); the
+                // rotation stops here and the remaining SMs stay where they are.
+                panicked = true;
+                panicked_sm = sm;
+            } else if (status == TimingModel::RunStatus::Finished) {
+                ctx.finished = true;
+            } else if (status == TimingModel::RunStatus::CyclesExhausted) {
+                timed_out = true;
+            } else {
+                all_finished = false;
+            }
+        }
+        if (panicked || timed_out || all_finished) break;
+        // Every unfinished SM is ready (that is the only status left), so the
+        // grid barrier is satisfied: release them all and rotate again.
+        for (uint32_t sm = 0; sm < num_sms; ++sm) {
+            if (!contexts[sm]->finished) contexts[sm]->timing->release_gbarrier();
+        }
+    }
+
+    for (uint32_t sm = 0; sm < num_sms; ++sm) {
+        TimingSmContext& ctx = *contexts[sm];
         if (num_sms > 1) {
             std::cout << "=== SM slice " << sm << " of " << num_sms << " ===\n";
         }
-        model.init_kernel(config);
-        Stats stats;
-        TimingTraceOptions trace_options;
-        trace_options.output_path = trace_file_path;
-        trace_options.tensor_boundary_path = tensor_boundary_trace_path;
-        trace_options.memory_boundary_path = memory_boundary_trace_path;
-        trace_options.copy_boundary_path = copy_boundary_trace_path;
-        trace_options.issue_boundary_path = issue_boundary_trace_path;
-        TimingModel timing(config, model, stats, trace_options);
-        timing.run(max_cycles);
-
         if (json_output) {
-            stats.report_json(std::cout, config.num_warps);
+            ctx.stats.report_json(std::cout, ctx.config.num_warps);
         } else {
-            stats.report(std::cout, config.num_warps);
-        }
-
-        // Print register state for each warp (lane 0)
-        if (!json_output) {
+            ctx.stats.report(std::cout, ctx.config.num_warps);
             std::cout << "\n--- Final Register State ---\n";
-            for (uint32_t w = 0; w < config.num_warps; ++w) {
+            for (uint32_t w = 0; w < ctx.config.num_warps; ++w) {
                 std::cout << "Warp " << w << " (lane 0):\n";
                 for (int r = 0; r < 32; ++r) {
-                    uint32_t val = model.register_file().read(w, 0, r);
+                    uint32_t val = ctx.model->register_file().read(w, 0, r);
                     if (val != 0) {
                         std::cout << "  x" << r << " = 0x" << std::hex << val
                                   << " (" << std::dec << static_cast<int32_t>(val)
@@ -301,29 +425,29 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
                 }
             }
         }
+    }
 
-        if (model.is_panicked()) {
-            // The timing path emits the same PANIC diagnostic the functional
-            // path does, flagging a drain-timeout when the drain hit
-            // MAX_DRAIN_CYCLES without quiescing (the stat is set by
-            // PanicController::commit()).
-            print_panic_diagnostic(model, stats.panic_drain_timeout);
-            return runner_exit::PANIC;
-        }
+    if (panicked) {
+        // The timing path emits the same PANIC diagnostic the functional
+        // path does, flagging a drain-timeout when the drain hit
+        // MAX_DRAIN_CYCLES without quiescing (the stat is set by
+        // PanicController::commit()).
+        print_panic_diagnostic(*contexts[panicked_sm]->model,
+                               contexts[panicked_sm]->stats.panic_drain_timeout);
+        return runner_exit::PANIC;
+    }
 
-        // Check if simulation ended due to max-cycle timeout rather than completion
-        bool all_done = true;
-        for (uint32_t w = 0; w < config.num_warps; ++w) {
-            if (model.is_warp_active(w)) {
-                all_done = false;
-                break;
+    // Anything short of every warp of every SM retired is a timeout or a hang —
+    // including the deadlock a mismatched grid-barrier sequence produces, which
+    // is a program error the spec surfaces exactly this way.
+    for (uint32_t sm = 0; sm < num_sms; ++sm) {
+        for (uint32_t w = 0; w < contexts[sm]->config.num_warps; ++w) {
+            if (contexts[sm]->model->is_warp_active(w)) {
+                std::cerr << "Error: simulation did not complete (timeout or hang)\n";
+                return runner_exit::TIMEOUT;
             }
         }
-        if (!all_done) {
-            std::cerr << "Error: simulation did not complete (timeout or hang)\n";
-            return runner_exit::TIMEOUT;
-        }
-    }  // per-sm_id slice
+    }
 
     if (!write_memory_dumps(memory_dumps, byte_reader)) {
         return runner_exit::LOAD_CONFIG;

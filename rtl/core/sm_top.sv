@@ -365,6 +365,14 @@ module sm_top #(
     output logic [NUM_WARPS-1:0]                   active_q,
     output logic                                   all_inactive,
     output logic                                   lsu_idle,
+    // §5.6.1's TRANSPORT half, beside `lsu_idle`'s cache half: no external-
+    // memory transaction is held in the SM's transport — no read staged,
+    // submitted or unclaimed, no write buffered, and no command on the Avalon
+    // face. COMBINATIONAL, as `lsu_idle` is. It cannot see past the port: a
+    // write is posted (§5.6.1 defines no write response), so this asserting
+    // means every write has been handed to the port, not that the bytes have
+    // landed in the array.
+    output logic                                   mem_transport_idle,
     output logic                                   lsu_busy_q,
     output logic                                   smem_store_quiescent_q,
     output logic                                   copy_busy_q,
@@ -1061,6 +1069,7 @@ module sm_top #(
         .wbr_data_q             (wbr_data_q),
         .wbr_accept             (gwb_accept),
         .st_idle                (lsu_idle),
+        .st_mem_transport_idle  (mem_transport_idle),
         .st_fifo_count_q        (st_fifo_count_q),
         .st_fifo_pushes_q       (st_fifo_pushes_q),
         .st_l1_stall_q          (unused_l1_stall_q),

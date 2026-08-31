@@ -630,10 +630,13 @@
 //     controller invents no invalidate port.
 //   - KERNEL-COMPLETION IDLE (§5.6.1). `st_idle_q` publishes the CACHE-SIDE
 //     half of the condition — no attempt in flight, no MSHR active, no fill
-//     staged, no drain pending, no write record held. The transport half
-//     ("the write buffer empty and the wrapper idle") has no observable on
-//     `lsu_mem_cluster`'s face, so it is not synthesized here; adding it is an
-//     `lsu_mem_if` port, which is a contract change for that unit.
+//     staged, no drain pending, no write record held. The TRANSPORT half is
+//     `lsu_mem_if`'s own `transport_idle` (the write buffer empty, no read
+//     staged, submitted or unclaimed, and no command on the wrapper face),
+//     which travels beside this pin as `st_mem_transport_idle` /
+//     `mem_transport_idle` up to `sm_top`. The two are never folded into one
+//     signal: this module reports only what it can see, and a consumer that
+//     wants the whole condition ANDs them.
 //
 // ---------------------------------------------------------------------
 // INPUT CONTRACTS (unguarded — the producer owns them)

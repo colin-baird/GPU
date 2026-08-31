@@ -6,6 +6,7 @@
 #include "gpu_sim/functional/tensor_memory.h"
 #include "gpu_sim/functional/memory.h"
 #include <array>
+#include <memory>
 #include <vector>
 
 namespace gpu_sim {
@@ -49,7 +50,16 @@ struct CopyShape {
 
 class FunctionalModel {
 public:
+    // Owning form: the model allocates its own external memory image, sized by
+    // config.external_memory_size_bytes.
     explicit FunctionalModel(const SimConfig& config);
+
+    // Shared form: the model executes over an external memory image it shares
+    // with peer models. Every other piece of architectural state — register
+    // file, TMEM, SMEM, instruction memory, lookup table, warp masks — stays
+    // private, so a grid of SMs is a grid of these over one global address
+    // space (spec sec 5.4, 6.8). `memory` must be non-null.
+    FunctionalModel(const SimConfig& config, std::shared_ptr<FlatMemory> memory);
 
     // Execute the instruction at the given PC for the given warp.
     // Updates register file and memory state. Returns a TraceEvent.
@@ -60,8 +70,8 @@ public:
     const FunctionalRegisterFile& register_file() const { return reg_file_; }
     FunctionalTensorMemory& tensor_memory() { return tmem_; }
     const FunctionalTensorMemory& tensor_memory() const { return tmem_; }
-    FlatMemory& memory() { return memory_; }
-    const FlatMemory& memory() const { return memory_; }
+    FlatMemory& memory() { return *memory_; }
+    const FlatMemory& memory() const { return *memory_; }
     InstructionMemory& instruction_memory() { return instr_mem_; }
     const InstructionMemory& instruction_memory() const { return instr_mem_; }
     LookupTable& lookup_table() { return lookup_table_; }
@@ -140,7 +150,13 @@ private:
     SimConfig config_;
     FunctionalRegisterFile reg_file_;
     FunctionalTensorMemory tmem_;
-    FlatMemory memory_;
+    // The external memory image. Held by shared_ptr so several models can
+    // execute over ONE image (the shared constructor above) while the ordinary
+    // owning constructor allocates a private one. A shared_ptr rather than a
+    // reference member because the model stays copy- and move-assignable — and
+    // note what that means: copying a model SHARES its image rather than
+    // duplicating it. Every call site assigns from a temporary, which moves.
+    std::shared_ptr<FlatMemory> memory_;
     InstructionMemory instr_mem_;
     LookupTable lookup_table_;
     SharedMemory shared_mem_;

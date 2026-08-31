@@ -67,9 +67,9 @@
 //     client presents, not of the circuit, so the probe does not model it. A
 //     violation would corrupt a simulation; it changes no gate here.
 //   - THE COMBINATIONAL OUTPUTS GET ZERO-LOGIC CAPTURE FLOPS. `wr_req_stall`,
-//     `rd_slot_staged` and the whole Avalon command group terminate in
-//     registers with nothing in between, so STA sees them without a fold tree
-//     hanging off the path being measured.
+//     `rd_slot_staged`, `transport_idle` and the whole Avalon command group
+//     terminate in registers with nothing in between, so STA sees them without
+//     a fold tree hanging off the path being measured.
 //   - THE OUTPUT FOLD IS PIPELINED, in 128-bit partials. A single 1,024-input
 //     XOR is ~10 LUT levels of pure harness artifact — the failure mode that
 //     cost P9 two fits.
@@ -142,6 +142,7 @@ module synth_probe_mem_cluster (
     logic [BC_W-1:0]     avl_burstcount;
     logic [AVL_W-1:0]    avl_writedata;
     logic [BE_W-1:0]     avl_byteenable;
+    logic                transport_idle;
 
     // The one legality gate, a single AND: a pop is qualified by its head.
     logic rd_resp_pop;
@@ -175,7 +176,8 @@ module synth_probe_mem_cluster (
         .avl_byteenable    (avl_byteenable),
         .avl_waitrequest   (stim_q[CTL_LSB+2]),
         .avl_readdatavalid (stim_q[CTL_LSB+3]),
-        .avl_readdata      (stim_q[RDATA_LSB +: AVL_W])
+        .avl_readdata      (stim_q[RDATA_LSB +: AVL_W]),
+        .transport_idle    (transport_idle)
     );
 
     // ---- output capture + fold --------------------------------------------
@@ -183,7 +185,7 @@ module synth_probe_mem_cluster (
     // combinationally.
     logic [CMD_CAP_W-1:0] cap_cmd_q;
     logic [AVL_W-1:0]     cap_wdata_q;
-    logic [1:0]           cap_bwd_q;
+    logic [2:0]           cap_bwd_q;
 
     // Stage 1b: partial folds over the registered outputs.
     logic [FILL_PARTS-1:0] fold_fill_q;
@@ -208,7 +210,7 @@ module synth_probe_mem_cluster (
             cap_cmd_q   <= {avl_read, avl_write, avl_address, avl_burstcount,
                             avl_byteenable};
             cap_wdata_q <= avl_writedata;
-            cap_bwd_q   <= {rd_slot_staged, wr_req_stall};
+            cap_bwd_q   <= {rd_slot_staged, wr_req_stall, transport_idle};
             for (int unsigned k = 0; k < FILL_PARTS; k++) begin
                 fold_fill_q[k] <= ^fill_beat_data_q[k*PART_W +: PART_W];
             end

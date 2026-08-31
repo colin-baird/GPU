@@ -221,6 +221,11 @@ package issue_pkg;
         // BARRIER, custom-2 funct3=0x0 (§2.5). Issue-consumed: the warp parks
         // until every active warp has arrived, then all release atomically.
         logic              is_barrier;
+        // GBARRIER, custom-2 funct3=0x7 (§4.9.1). Issue-consumed on a SECOND
+        // arrival plane: the warp parks exactly as at BARRIER, but nothing
+        // inside this SM clears the plane — release is granted from outside
+        // once every SM in the launch is ready.
+        logic              is_gbarrier;
         // TWAIT, custom-0 funct3=0x4 (§2.2). Ineligible while this warp's
         // outstanding-TENSOR counter is > imm; the counter's ONLY issue gate.
         logic              is_twait;
@@ -295,7 +300,7 @@ package issue_pkg;
     // Width of ib_entry_t, written as the field sum so it is usable in a
     // parameter position on every frontend (dispatch_pkg precedent).
     localparam int IB_ENTRY_W = 32 + UNIT_W + OP_W + 1 + DEST_W + DEST_W
-                              + DEST_W + 32 + 1 + 16;   // 110
+                              + DEST_W + 32 + 1 + 17;   // 111
 
     // ---- the pending-source face that rides beside an entry (§8, §4.3) ----
     // Three bits per buffered entry — one per register field the §4.3 RAW/WAW

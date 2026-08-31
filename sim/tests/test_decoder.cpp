@@ -574,20 +574,22 @@ TEST_CASE("Decoder: CPWAIT threshold is zero-extended, never sign-extended",
             == 0);
 }
 
-TEST_CASE("Decoder: custom-2 undefined funct3 is invalid", "[decoder][barrier]") {
+TEST_CASE("Decoder: custom-2 is fully allocated", "[decoder][barrier]") {
     // funct3 0x0 (BARRIER), 0x1 (TMEMBASE), 0x2 (SHLD), 0x3 (TMEMLD), 0x4
-    // (CPASYNC), 0x5 (CPSHAPE), and 0x6 (CPWAIT) are defined on custom-2. Only
-    // funct3 0x7 remains reserved and decodes as INVALID.
-    REQUIRE(Decoder::decode(i_type(0, 0, 0x7, 0, isa::OP_SHLD)).type
-            == InstructionType::INVALID);
-    // Guard against a silent regression the other way: the three claimed slots
-    // must NOT decode as INVALID.
+    // (CPASYNC), 0x5 (CPSHAPE), 0x6 (CPWAIT) and 0x7 (GBARRIER) are every slot
+    // on custom-2: no value of funct3 decodes as INVALID here.
     REQUIRE(Decoder::decode(i_type(0, 0, 0x4, 0, isa::OP_SHLD)).type
             == InstructionType::COPY_ASYNC);
     REQUIRE(Decoder::decode(i_type(0, 0, 0x5, 0, isa::OP_SHLD)).type
             == InstructionType::COPY_SHAPE);
     REQUIRE(Decoder::decode(i_type(0, 0, 0x6, 0, isa::OP_SHLD)).type
             == InstructionType::COPY_WAIT);
+    REQUIRE(Decoder::decode(i_type(0, 0, 0x7, 0, isa::OP_SHLD)).type
+            == InstructionType::GBARRIER);
+    for (uint32_t f3 = 0; f3 < 8; ++f3) {
+        REQUIRE(Decoder::decode(i_type(0, 0, f3, 0, isa::OP_SHLD)).type
+                != InstructionType::INVALID);
+    }
 }
 
 TEST_CASE("Decoder: custom-3 funct3=0x3 (the deleted SHSTA slot) is invalid",

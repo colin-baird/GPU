@@ -68,6 +68,10 @@ enum class WarpTraceState : uint8_t {
     WRITEBACK_WAIT,
     AT_REST,
     AT_BARRIER,
+    // Parked at a GBARRIER awaiting the machine-level release (spec sec 4.9.1).
+    // Distinct from AT_BARRIER because the wait spans the whole grid: the SM
+    // holds the warp until every SM in the launch is ready.
+    AT_GBARRIER,
     PANIC_DRAIN,
     RETIRED
 };
@@ -100,6 +104,9 @@ enum class WarpRestReason : uint8_t {
     WAIT_MEMORY_RESPONSE,
     WAIT_WRITEBACK,
     WAIT_BARRIER,
+    // Grid barrier (spec sec 4.9.1): the warp arrived at a GBARRIER and is held
+    // out of issue until the machine releases every ready SM together.
+    WAIT_GBARRIER,
     WAIT_TWAIT,
     WAIT_CPWAIT,
     // TMEM row-parity read-port gate (spec sec 4.3, 7.1): a TMEMRD candidate
