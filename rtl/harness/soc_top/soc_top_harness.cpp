@@ -20,35 +20,68 @@ std::vector<uint8_t> read_file(const std::string& path) {
                                 std::istreambuf_iterator<char>());
 }
 
+// A field of a packed plane Verilator widened into a word array. Only
+// `avl_burstcount` needs it: every other wide plane has 32-bit-multiple
+// elements and so is word-indexed directly. The second word is read only when
+// the field straddles a word boundary, and a field wholly inside the plane
+// that straddles one necessarily has that word — so no bound is needed.
+template <typename Wide>
+uint32_t plane_field(const Wide& v, uint32_t lsb, uint32_t width) {
+    const uint32_t word = lsb / 32u;
+    const uint32_t off = lsb % 32u;
+    uint32_t bits = v[word] >> off;
+    if (off != 0u && (32u - off) < width) bits |= v[word + 1u] << (32u - off);
+    return width >= 32u ? bits : (bits & ((1u << width) - 1u));
+}
+
 }  // namespace
 
 static_assert(SocTopHarness::kImemBytes == GPU_INSTR_MEM_BYTES,
               "the harness image size must match the build's instruction memory");
 static_assert(SocTopHarness::kSfuImageWords == gpu_sim::sfu::kImageWords,
               "the harness SFU image size must match the sim's");
-// The BFM pair, the view array's ctor uses, and bfm()'s 2:1 select are all
-// written for exactly two SMs (the CMake verilate() pins -GNUM_SMS=2 on the
-// RTL end); a wider machine must grow all three together.
+// The harness mirrors the DUT's elaborated geometry; the CMake verilate()
+// call pins -GNUM_SMS=2 and leaves NUM_CHANNELS at soc_top's default on the
+// RTL end. A machine of another shape must move both sides together.
 static_assert(SocTopHarness::kNumSms == 2,
-              "SocTopHarness's BFM pair is written for exactly two SMs");
+              "SocTopHarness mirrors the DUT's elaborated NUM_SMS");
+static_assert(SocTopHarness::kNumChannels == 4,
+              "SocTopHarness mirrors the DUT's elaborated NUM_CHANNELS");
 
 SocTopHarness::SocTopHarness(int fixed_mem_latency_cycles,
                              BackingStore* external_store)
-    : bfm0_(view_[0], rtl_tb::FixedLatencyMode{fixed_mem_latency_cycles}),
-      bfm1_(view_[1], rtl_tb::FixedLatencyMode{fixed_mem_latency_cycles}),
-      store_(external_store != nullptr ? external_store : &own_store_) {
+    : store_(external_store != nullptr ? external_store : &own_store_) {
+    // Channel c runs kLatencySkewCycles cycles slower than channel c-1, so a
+    // read issued to a slow channel is overtaken by a later read to a fast one
+    // and the splitter's reorder core is exercised on every composed run
+    // (header). Deterministic, so the run stays bit-reproducible.
+    for (uint32_t s = 0; s < kNumSms; s++) {
+        for (uint32_t c = 0; c < kNumChannels; c++) {
+            const int delay = fixed_mem_latency_cycles +
+                              kLatencySkewCycles * static_cast<int>(c);
+            bfm_.push_back(std::make_unique<rtl_tb::AvalonSlave<AvlPortView>>(
+                view_[port_index(s, c)], rtl_tb::FixedLatencyMode{delay}));
+        }
+    }
     finish_construction();
 }
 
 #if defined(GPU_SIM_USE_DRAMSIM3)
 namespace {
-// Each SM's channel gets its own DRAMSim3 stats directory — the two memory
-// systems are independent, and one shared output_dir would interleave their
-// stats files.
-rtl_tb::RuntimeMode per_sm_mode(const rtl_tb::RuntimeMode& mode, uint32_t sm) {
+// Every channel gets its own DRAMSim3 stats directory — the engines are
+// independent, and one shared output_dir would interleave their stats files.
+rtl_tb::RuntimeMode per_port_mode(const rtl_tb::RuntimeMode& mode, uint32_t sm,
+                                  uint32_t ch, int skew) {
     rtl_tb::RuntimeMode out = mode;
-    if (!out.dram.config_path.empty() && !out.dram.output_dir.empty()) {
-        out.dram.output_dir += "-sm" + std::to_string(sm);
+    if (!out.dram.config_path.empty()) {
+        if (!out.dram.output_dir.empty()) {
+            out.dram.output_dir +=
+                "-sm" + std::to_string(sm) + "-ch" + std::to_string(ch);
+        }
+    } else {
+        // Fixed fallback: carry the same per-channel skew the fixed-latency
+        // constructor uses, so the reorder core is live in either mode.
+        out.fixed.delay += skew;
     }
     return out;
 }
@@ -56,21 +89,30 @@ rtl_tb::RuntimeMode per_sm_mode(const rtl_tb::RuntimeMode& mode, uint32_t sm) {
 
 SocTopHarness::SocTopHarness(const rtl_tb::RuntimeMode& memory_model,
                              BackingStore* external_store)
-    : bfm0_(view_[0], per_sm_mode(memory_model, 0)),
-      bfm1_(view_[1], per_sm_mode(memory_model, 1)),
-      store_(external_store != nullptr ? external_store : &own_store_) {
+    : store_(external_store != nullptr ? external_store : &own_store_) {
+    // DRAM mode gives each channel its own engine — the per-SM channel group
+    // of the static-partition topology, made concrete. The skew is then the
+    // engines' own, and needs no injection.
+    for (uint32_t s = 0; s < kNumSms; s++) {
+        for (uint32_t c = 0; c < kNumChannels; c++) {
+            bfm_.push_back(std::make_unique<rtl_tb::AvalonSlave<AvlPortView>>(
+                view_[port_index(s, c)],
+                per_port_mode(memory_model, s, c,
+                              kLatencySkewCycles * static_cast<int>(c))));
+        }
+    }
     finish_construction();
 }
 #endif
 
 void SocTopHarness::finish_construction() {
-    for (uint32_t s = 0; s < kNumSms; s++) {
-        if (!bfm(s).error.empty()) throw std::runtime_error(bfm(s).error);
+    for (uint32_t p = 0; p < kNumPorts; p++) {
+        if (!bfm(p).error.empty()) throw std::runtime_error(bfm(p).error);
         // Every returned beat comes out of the ONE shared memory image (the
         // SmTopHarness rationale: this master writes what it later reads;
         // here additionally another SM's write-through must be readable, at
         // launch-boundary granularity).
-        bfm(s).word_source = [this](uint32_t addr, int beat, int word) {
+        bfm(p).word_source = [this](uint32_t addr, int beat, int word) {
             return store_->read_word(addr +
                                      static_cast<uint32_t>(beat) * rtl_tb::kBeatBytes +
                                      static_cast<uint32_t>(word) * 4u);
@@ -100,45 +142,50 @@ void SocTopHarness::idle_inputs() {
     dut_.fl_flush = 0;
 }
 
-// Plane -> view: the per-SM slices of the packed master-output planes.
+// Plane -> view: the per-port slices of the packed master-output planes. A
+// port's index is its bit position in the narrow planes and its element
+// position in the wide ones, because the RTL declares them
+// [NUM_SMS-1:0][NUM_CHANNELS-1:0] and the last index varies fastest.
 void SocTopHarness::pull_port_outputs() {
-    for (uint32_t s = 0; s < kNumSms; s++) {
-        AvlPortView& v = view_[s];
-        v.avl_read = static_cast<uint8_t>((dut_.avl_read >> s) & 1u);
-        v.avl_write = static_cast<uint8_t>((dut_.avl_write >> s) & 1u);
-        v.avl_address = static_cast<uint32_t>(dut_.avl_address >> (32u * s));
-        v.avl_burstcount =
-            static_cast<uint32_t>(dut_.avl_burstcount >> (kBurstW * s)) &
-            ((1u << kBurstW) - 1u);
-        v.avl_byteenable = static_cast<uint32_t>(dut_.avl_byteenable >> (32u * s));
+    for (uint32_t p = 0; p < kNumPorts; p++) {
+        AvlPortView& v = view_[p];
+        v.avl_read = static_cast<uint8_t>((dut_.avl_read >> p) & 1u);
+        v.avl_write = static_cast<uint8_t>((dut_.avl_write >> p) & 1u);
+        v.avl_address = dut_.avl_address[p];
+        v.avl_burstcount = plane_field(dut_.avl_burstcount, kBurstW * p, kBurstW);
+        v.avl_byteenable = dut_.avl_byteenable[p];
         for (int w = 0; w < rtl_tb::kAvlWords; w++) {
             v.avl_writedata[w] =
-                dut_.avl_writedata[s * static_cast<uint32_t>(rtl_tb::kAvlWords) +
+                dut_.avl_writedata[p * static_cast<uint32_t>(rtl_tb::kAvlWords) +
                                    static_cast<uint32_t>(w)];
         }
     }
 }
 
-// View -> plane: the slave-driven inputs the BFMs staged this cycle.
+// View -> plane: the slave-driven inputs the BFMs staged this cycle, plus the
+// write-completion sideband this cycle's pulse set.
 void SocTopHarness::push_port_inputs() {
     uint32_t waitreq = 0;
     uint32_t rdvalid = 0;
-    for (uint32_t s = 0; s < kNumSms; s++) {
-        const AvlPortView& v = view_[s];
-        waitreq |= static_cast<uint32_t>(v.avl_waitrequest & 1u) << s;
-        rdvalid |= static_cast<uint32_t>(v.avl_readdatavalid & 1u) << s;
+    uint32_t wrdone = 0;
+    for (uint32_t p = 0; p < kNumPorts; p++) {
+        const AvlPortView& v = view_[p];
+        waitreq |= static_cast<uint32_t>(v.avl_waitrequest & 1u) << p;
+        rdvalid |= static_cast<uint32_t>(v.avl_readdatavalid & 1u) << p;
+        wrdone |= static_cast<uint32_t>(wr_complete_pulse_[p] ? 1u : 0u) << p;
         for (int w = 0; w < rtl_tb::kAvlWords; w++) {
-            dut_.avl_readdata[s * static_cast<uint32_t>(rtl_tb::kAvlWords) +
+            dut_.avl_readdata[p * static_cast<uint32_t>(rtl_tb::kAvlWords) +
                               static_cast<uint32_t>(w)] = v.avl_readdata[w];
         }
     }
     dut_.avl_waitrequest = waitreq;
     dut_.avl_readdatavalid = rdvalid;
+    dut_.avl_wr_complete = wrdone;
 }
 
 void SocTopHarness::bring_up() {
     idle_inputs();
-    for (uint32_t s = 0; s < kNumSms; s++) bfm(s).quiesce_inputs();
+    for (uint32_t p = 0; p < kNumPorts; p++) bfm(p).quiesce_inputs();
     push_port_inputs();
     dut_.clk = 0;
     dut_.rst_n = 0;
@@ -288,9 +335,14 @@ void SocTopHarness::launch(uint32_t start_pc, uint32_t warp_mask) {
 }
 
 void SocTopHarness::step() {
+    // The completion sideband a beat accepted last cycle earned becomes this
+    // cycle's one-cycle pulse, so the splitter sees it as a registered input.
+    wr_complete_pulse_ = wr_complete_pending_;
+    wr_complete_pending_.fill(false);
+
     // Pre-eval: each slave stages this cycle's drives into its view, then the
     // views land on the planes together.
-    for (uint32_t s = 0; s < kNumSms; s++) bfm(s).drive();
+    for (uint32_t p = 0; p < kNumPorts; p++) bfm(p).drive();
     push_port_inputs();
     dut_.eval();
     pull_port_outputs();
@@ -299,17 +351,19 @@ void SocTopHarness::step() {
     check_invariants();
 
     // Post-eval, pre-edge: each port's command monitor and acceptance record.
-    for (uint32_t s = 0; s < kNumSms; s++) {
-        bfm(s).observe();
-        if (!bfm(s).error.empty()) {
-            fail("Avalon monitor (SM " + std::to_string(s) + "): " + bfm(s).error);
+    for (uint32_t p = 0; p < kNumPorts; p++) {
+        bfm(p).observe();
+        if (!bfm(p).error.empty()) {
+            fail("Avalon monitor (SM " + std::to_string(p / kNumChannels) +
+                 " channel " + std::to_string(p % kNumChannels) + "): " +
+                 bfm(p).error);
         }
-        apply_accepted_beats(s);
+        apply_accepted_beats(p);
     }
 
     dut_.clk = 1;
     dut_.eval();
-    for (uint32_t s = 0; s < kNumSms; s++) bfm(s).post_edge();
+    for (uint32_t p = 0; p < kNumPorts; p++) bfm(p).post_edge();
     dut_.clk = 0;
     dut_.eval();
     // Keep the views current at rest: on the sm_top path the BFM reads the
@@ -320,9 +374,9 @@ void SocTopHarness::step() {
 }
 
 void SocTopHarness::observe_pre_edge() {
-    for (uint32_t s = 0; s < kNumSms; s++) {
-        if (view_[s].avl_read) avalon_reads_[s]++;
-        if (view_[s].avl_write) avalon_writes_[s]++;
+    for (uint32_t p = 0; p < kNumPorts; p++) {
+        if (view_[p].avl_read) avalon_reads_[p]++;
+        if (view_[p].avl_write) avalon_writes_[p]++;
     }
     settled_cycles_ = machine_quiet() ? settled_cycles_ + 1 : 0;
     if (dut_.gbar_ready_q != 0) gbar_ready_cycles_++;
@@ -412,20 +466,25 @@ void SocTopHarness::check_invariants() {
 
 // Accepted write beats land in the ONE shared store, per port, under byte
 // enables — the SmTopHarness beat model with a per-port burst-beat counter.
-void SocTopHarness::apply_accepted_beats(uint32_t sm) {
-    for (const rtl_tb::AcceptedBeat& beat : bfm(sm).accepted) {
+// The burst's FINAL beat is the local commit point: the whole line's bytes are
+// in the store, so that is where the `avl_wr_complete` pulse is earned.
+void SocTopHarness::apply_accepted_beats(uint32_t port) {
+    for (const rtl_tb::AcceptedBeat& beat : bfm(port).accepted) {
         if (beat.is_read) continue;
-        const uint32_t base = beat.addr + write_beat_[sm] * rtl_tb::kBeatBytes;
+        const uint32_t base = beat.addr + write_beat_[port] * rtl_tb::kBeatBytes;
         for (uint32_t b = 0; b < rtl_tb::kBeatBytes; b++) {
             if (((beat.byteenable >> b) & 1u) == 0u) continue;
             const uint32_t word = beat.wdata[b / 4];
             store_->write_byte(base + b,
                                static_cast<uint8_t>(word >> (8u * (b % 4u))));
         }
-        write_beat_[sm] =
-            (write_beat_[sm] + 1u) % static_cast<uint32_t>(rtl_tb::kBeats);
+        const bool last_beat =
+            write_beat_[port] == static_cast<uint32_t>(rtl_tb::kBeats) - 1u;
+        write_beat_[port] =
+            (write_beat_[port] + 1u) % static_cast<uint32_t>(rtl_tb::kBeats);
+        if (last_beat) wr_complete_pending_[port] = true;
     }
-    bfm(sm).accepted.clear();
+    bfm(port).accepted.clear();
 }
 
 // §6.5's multi-SM termination: EVERY SM's drain terms and pipeline faces
@@ -439,6 +498,18 @@ void SocTopHarness::apply_accepted_beats(uint32_t sm) {
 // `mem_transport_idle` plane joins its `lsu_idle` plane for the same reason it
 // does in the single-SM harness: the cache half of §5.6.1 says nothing about
 // that SM's write buffer.
+//
+// THE PORT SEAM IS PART OF THE JOIN, AND HAS TO BE. An SM's DONE can rise
+// while one of its writes is still inside its `mem_port_splitter`: the SM's
+// own transport went idle when it handed the burst over, which now
+// under-counts the machine. Two terms close that. `mem_transport_idle` is the
+// SM's term ANDed with its splitter's `idle` (the RTL folds it at the seam),
+// which covers staged commands, queued return beats and posted writes the
+// channels have not yet completed; and `bus_quiet` below covers the slave
+// models themselves — no command up on any of the N x C ports, no read job
+// outstanding, and no write-completion pulse still owed to the splitter, which
+// would otherwise let the settle window start one cycle before the splitter's
+// counter can fall.
 bool SocTopHarness::machine_quiet() const {
     const uint32_t all_sms = (1u << kNumSms) - 1u;
     const bool sm_quiet =
@@ -454,8 +525,9 @@ bool SocTopHarness::machine_quiet() const {
         (dut_.fx_valid == 0) && (dut_.dv_valid_q == 0) &&
         (dut_.dv_busy_q == 0) && (dut_.hd_pop == 0);
     bool bus_quiet = (dut_.avl_read == 0) && (dut_.avl_write == 0);
-    for (uint32_t s = 0; s < kNumSms; s++) {
-        bus_quiet = bus_quiet && bfm(s).rd_jobs.empty();
+    for (uint32_t p = 0; p < kNumPorts; p++) {
+        bus_quiet = bus_quiet && bfm(p).rd_jobs.empty() &&
+                    !wr_complete_pulse_[p] && !wr_complete_pending_[p];
     }
     return sm_quiet && pipe_quiet && bus_quiet;
 }

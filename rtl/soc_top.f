@@ -1,7 +1,9 @@
-# soc_top (the multi-SM machine: NUM_SMS complete sm_top instances, wires
-# only, one external Avalon-MM port plane per SM -- no interconnect; spec
-# 5.6.1 per SM, 6.4/6.5 for the multi-SM launch model) - canonical file list.
-# sm_top.f verbatim, plus the spec 4.9.1 grid-barrier sync node and the top.
+# soc_top (the multi-SM machine: NUM_SMS complete sm_top instances, one
+# mem_port_splitter each, NUM_CHANNELS external Avalon-MM port planes per SM
+# -- no interconnect between SMs; spec 5.6.1 per channel, 6.8 for the port
+# widening, 6.4/6.5 for the multi-SM launch model) - canonical file list.
+# sm_top.f verbatim, plus the spec 4.9.1 grid-barrier sync node, the per-SM
+# port splitter and the top.
 #
 # This is the whole synthesizable tree that exists: every package, every prim
 # wrapper and every common block the SM uses appears exactly once below. The
@@ -83,4 +85,5 @@ core/tensor_drain.sv
 core/tensor_core_cluster.sv
 core/sm_top.sv
 core/gbar_sync_node.sv
+core/mem_port_splitter.sv
 core/soc_top.sv

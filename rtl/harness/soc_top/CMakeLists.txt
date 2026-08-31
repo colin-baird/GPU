@@ -45,12 +45,20 @@ function(add_soc_top_harness_lib name xmode)
         ${RTL_ROOT}/tb/mem_common)
     target_link_libraries(${name} PUBLIC gpu_sim_lib)
     # -GNUM_SMS pins the elaboration to the harness's kNumSms mirror; the
-    # cpp's static_assert beside the BFM pair holds the other end.
+    # cpp's static_asserts hold the other end for that and for NUM_CHANNELS,
+    # which keeps soc_top's default.
+    #
+    # -GCH_SEL_LSB=12 is a SIMULATION-ONLY override: the RTL default (29, the
+    # deployment target's 512 MB channel slices) would put every address an
+    # e2e kernel touches on channel 0, leaving the splitter's reorder core
+    # dead in every composed run. 4 KB stripes make ordinary kernels span all
+    # four channels, and 12 is far above $clog2(LINE_BYTES) so no burst
+    # straddles. Lint and fit elaborations keep the RTL defaults.
     verilate(${name}
              SOURCES ${SOC_TOP_FILES}
              TOP_MODULE soc_top
              PREFIX Vsoc_top
-             VERILATOR_ARGS -Wall --assert -GNUM_SMS=2
+             VERILATOR_ARGS -Wall --assert -GNUM_SMS=2 -GCH_SEL_LSB=12
                             --x-assign ${xmode} --x-initial ${xmode})
 endfunction()
 

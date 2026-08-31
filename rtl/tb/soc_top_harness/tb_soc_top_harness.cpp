@@ -64,6 +64,9 @@ uint32_t mul(uint32_t rd, uint32_t rs1, uint32_t rs2) {
 uint32_t sw(uint32_t rs2, uint32_t rs1, int32_t imm) {
     return s_type(imm, rs2, rs1, 2, 0x23);
 }
+uint32_t lw(uint32_t rd, uint32_t rs1, int32_t imm) {
+    return i_type(imm, rs1, 2, rd, 0x03);
+}
 uint32_t ecall() { return 0x00000073u; }
 uint32_t ebreak() { return 0x00100073u; }
 
@@ -168,6 +171,61 @@ TEST_CASE("SocTopHarness: both SMs run the broadcast image and their strap-keyed
             }
         }
     }
+}
+
+TEST_CASE("SocTopHarness: a two-stripe kernel drives at least two channels of "
+          "every SM's splitter, reads and writes both",
+          "[rtl][soc_top][harness]") {
+    // The multi-channel liveness witness. The harness build elaborates
+    // soc_top at CH_SEL_LSB = 12 (4 KB stripes) precisely so ordinary
+    // kernels span channels; this arm is the assertion that the override,
+    // the address decode and the per-channel slave models are actually LIVE
+    // -- were the whole seam inert (every command on one channel), every
+    // other gate would still pass and the reorder core would be dead code.
+    // Two words one stripe apart: 0x20000 -> channel (0x20 & 3) = 0, and
+    // +0x1000 -> channel 1. Every lane of both SMs stores the same value at
+    // the same addresses (the identical-value carve-out), then loads both
+    // back -- the loads are the read-side traffic, and their values ride the
+    // §5.4 same-address store->load guarantee through the splitter.
+    constexpr uint32_t kBase = 0x20000;
+    constexpr uint32_t kStripe = 0x1000;  // one channel stripe at CH_SEL_LSB=12
+    constexpr uint32_t kWitness = 0x5A5Au;
+
+    const std::vector<uint32_t> body = {
+        addi(2, 1, 0),                              // x2 = &stripe0 word
+        addi(3, 0, 1),
+        slli(3, 3, 12),                             // x3 = kStripe
+        add(4, 2, 3),                               // x4 = &stripe1 word
+        addi(5, 0, static_cast<int32_t>(kWitness & 0x7FFu)),
+        sw(5, 2, 0),
+        sw(5, 4, 0),
+        lw(6, 2, 0),
+        lw(7, 4, 0),
+        add(8, 6, 7),
+        ecall()};
+
+    SocTopHarness m;
+    m.load_program(image_of(body));
+    m.preload_args(1u, {kBase, 0, 0, 0, 0, 0});
+    m.launch(kTextBase, 1u);
+
+    REQUIRE(m.run(200000) == SocRunStatus::Completed);
+    expect_clean(m);
+
+    for (uint32_t s = 0; s < kNumSms; s++) {
+        INFO("SM " << s);
+        uint32_t ch_written = 0;
+        uint32_t ch_read = 0;
+        for (uint32_t c = 0; c < SocTopHarness::kNumChannels; c++) {
+            if (m.avalon_writes(s, c) > 0) ch_written++;
+            if (m.avalon_reads(s, c) > 0) ch_read++;
+        }
+        CHECK(ch_written >= 2);
+        CHECK(ch_read >= 2);
+    }
+
+    CHECK(m.read_mem_word(kBase) == (kWitness & 0x7FFu));
+    CHECK(m.read_mem_word(kBase + kStripe) == (kWitness & 0x7FFu));
 }
 
 TEST_CASE("SocTopHarness: an ECALL-only kernel reaches the all-SMs join with "

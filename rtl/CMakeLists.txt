@@ -3083,13 +3083,64 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
     endforeach()
 endif()
 
+# --- The per-SM port splitter (spec 6.8): mem_port_splitter -----------------
+# The 1:C external-memory splitter at soc_top's port seam: address-decoded
+# burst routing across C Avalon-MM channel planes plus the reorder core that
+# restores read-issue order before the SM's transport can see a beat.
+# Registered as one self-contained appended block (L0 gate + the directed smoke
+# TB in both X modes), the unit convention.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME mem_port_splitter TOP mem_port_splitter
+                 FLIST mem_port_splitter.f)
+    # The degenerate single-channel build folds the decode to a constant and
+    # takes a different elaboration path, so it must stay lint-clean too.
+    add_rtl_unit(NAME mem_port_splitter_one_channel TOP mem_port_splitter
+                 FLIST mem_port_splitter.f VFLAGS -GNUM_CHANNELS=1)
+    # The wide build moves the index width, the one-hot decode and the
+    # completion popcount together.
+    add_rtl_unit(NAME mem_port_splitter_eight TOP mem_port_splitter
+                 FLIST mem_port_splitter.f
+                 VFLAGS -GNUM_CHANNELS=8 -GCH_SEL_LSB=12)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # SMOKE coverage only (rtl/CLAUDE.md's settle-first rule -- the splitter
+    # opens its own exploration window). Every expectation is hand-derived
+    # from spec 5.6.1 and the module's stated invariants I1-I4, never read off
+    # the DUT and never off the simulator; the module has no sim counterpart
+    # at all. The full ladder (directed L1 + SVA over the property list, L2
+    # replay, L3 lockstep) is owed at settle. Both X modes (rule 5).
+    rtl_read_filelist(_SPLIT_FILES mem_port_splitter.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_split tb_rtl_mem_port_splitter_x${xmode})
+        add_executable(${_tb_split} tb/mem_port_splitter/tb_mem_port_splitter.cpp)
+        target_link_libraries(${_tb_split} PRIVATE catch_main)
+        target_include_directories(${_tb_split} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common)
+        # CH_SEL_LSB=7 is the tightest legal map (one line per stripe), which
+        # is what makes a short directed stimulus span all four channels.
+        verilate(${_tb_split}
+                 SOURCES ${_SPLIT_FILES}
+                 TOP_MODULE mem_port_splitter
+                 PREFIX Vmem_port_splitter
+                 VERILATOR_ARGS -Wall --assert -GNUM_CHANNELS=4 -GCH_SEL_LSB=7
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_mem_port_splitter_x${xmode} COMMAND ${_tb_split})
+    endforeach()
+endif()
+
 # soc_top: NUM_SMS complete sm_top instances plus the spec 4.9.1 grid-barrier
-# sync node (its only non-wire logic), one external Avalon-MM port plane per
-# SM (no interconnect -- the multi-SM memory topology is static per-SM channel
-# assignment). L0 gate here; the harness and smoke live under
-# rtl/harness/soc_top and rtl/tb/soc_top_harness.
+# sync node and one mem_port_splitter per SM (its only non-wire logic), with
+# NUM_CHANNELS external Avalon-MM port planes per SM (no interconnect between
+# SMs -- the multi-SM memory topology is static per-SM channel assignment).
+# L0 gate here; the harness and smoke live under rtl/harness/soc_top and
+# rtl/tb/soc_top_harness.
 if(BUILD_TESTS)
     add_rtl_unit(NAME soc_top TOP soc_top FLIST soc_top.f)
+    # The single-channel machine drops the splitter's decode to a constant and
+    # is the A/B sanity shape, so it must stay lint-clean too.
+    add_rtl_unit(NAME soc_top_one_channel TOP soc_top FLIST soc_top.f
+                 VFLAGS -GNUM_CHANNELS=1)
 endif()
 
 if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)

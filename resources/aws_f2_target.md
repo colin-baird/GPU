@@ -80,24 +80,39 @@ shaped by this fabric:
   barrier** (spec §4.9.1) — a drain-and-invalidate epoch boundary, mid-launch,
   needing no memory hardware on this fabric beyond the sync node inside
   `soc_top`.
-- **Port widening is a committed later step, not built**: today each SM
-  drives ONE port (~14.4 GB/s ceiling — well above the DDR3-modeled demand
-  the SM is tuned against). When bandwidth demands the full 4-PC slice, the
-  chosen mechanism is an **external per-SM 1:C splitter** at `soc_top`'s
-  per-SM port seam: it routes whole bursts by address and restores per-SM
-  issue order with a ~12-line reorder buffer — chosen over reworking
-  `lsu_mem_if`'s issue-order-dependent response-address recovery
-  (`u_rd_issued`) inside a settled unit. **The reorder buffer is required
+- **Port widening is an external per-SM splitter, and it is built**: an SM
+  drives ONE port unless the composition widens it (~14.4 GB/s ceiling — well
+  above the DDR3-modeled demand the SM is tuned against), and the widening
+  lives entirely outside the SM. `rtl/core/mem_port_splitter.sv` sits at
+  `soc_top`'s per-SM port seam as a **1:C splitter**: it routes whole bursts
+  by a pure address bit-field (`CH_SEL_LSB`, at the 512 MB PC-slice
+  granularity on this target, so same-line traffic always shares a channel
+  and a burst never straddles) and restores per-SM read-issue order at the SM
+  face — chosen over reworking `lsu_mem_if`'s issue-order-dependent
+  response-address recovery (`u_rd_issued`) inside a settled unit. The
+  reorder mechanism is a **ticket queue of channel indices** pushed in
+  read-acceptance order plus **per-channel line buffering sized to the SM's
+  12-read outstanding ceiling**; per-channel returns are already in order, so
+  no random-access reorder buffer exists. **The reorder mechanism is required
   whenever a port carries traffic to more than one PC**, not only when the
   port is widened: whether the fan-out comes from widening to 4 PCs or from a
   single port issuing to a non-local PC alongside its local ones, the
-  responses can return out of issue order and the same buffer at the same
-  seam is the mechanism that restores it. Global reach does not change the
-  seam or the fix; it changes when the fix becomes necessary.
+  responses can return out of issue order and the same mechanism at the same
+  seam is what restores it. Global reach does not change the seam or the fix;
+  it changes when the fix becomes necessary.
+- **Cross-channel write visibility is completion counting, not a flush
+  read**: spec §5.6.1's single-port flush read has no analogue once a port
+  fans out, so the splitter carries an outstanding-posted-write counter fed
+  by a per-channel `wr_complete` pulse, and its idle joins each SM's drain
+  predicate for both the §6.5 all-SMs-DONE join and the §4.9.1 `GBARRIER`
+  release. **BRESP on the AXI3 port is the eventual pulse source** — the
+  per-channel adapter's one job on the completion path; locally the harness
+  slave models pulse at final-beat commit.
 - **F2-era work, out of scope for the local tree**: the Avalon→AXI3 adapter
-  and 250↔450 MHz CDC per port, shell integration (HBM IP instantiation,
-  monitor pass-through, `dma_pcis` host path), SLR pblocking, and the HDK's
-  pinned Vivado version.
+  and 250↔450 MHz CDC per channel below the splitter (with the BRESP-driven
+  `wr_complete` and RREADY-based response backpressure that come with them),
+  shell integration (HBM IP instantiation, monitor pass-through, `dma_pcis`
+  host path), SLR pblocking, and the HDK's pinned Vivado version.
 
 ## Roofline (why 8 SMs, and what memory bandwidth buys)
 

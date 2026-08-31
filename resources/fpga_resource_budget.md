@@ -5,6 +5,14 @@ On-chip memory (M10K block) and DSP audit for the single-SM design, at the
 32 KB, L1 256 lines / 32 KB). This is the reference for "does the design still
 fit the DE-10 Nano?"
 
+> **Scope — multi-SM composition storage is outside this ledger.** The
+> `soc_top`-only units (the per-SM `mem_port_splitter` with its `fifo_ram`
+> beat queues and `fifo_reg` ticket queue) never enter the single-SM Cyclone V
+> build this document budgets; their physical home is the Vivado xcku5p flow
+> (the splitter's standalone probe is owed — see `/UNTESTED.md` — and its
+> census will join `rtl/synth/vivado/README.md` when it lands). No row here
+> moves when they change.
+
 > **Caveat — read first.** Every M10K count here — and every DSP-block count
 > in the [DSP budget](#dsp-budget) section below — is an **estimate from
 > block-geometry rules, not a Quartus fitter report.** The two M10K lines that

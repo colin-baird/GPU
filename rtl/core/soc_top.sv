@@ -5,14 +5,26 @@
 //
 // THE MEMORY TOPOLOGY IS THE WHOLE DESIGN (spec § Multi-SM). There is no
 // inter-SM fabric and no memory interconnect: each SM's §5.6.1 Avalon-MM
-// master leaves this node as its own external port plane, statically mapped
-// by the platform to its own memory channel group (on the HBM target, one
-// crossbar segment of pseudo-channels per SM). Every per-SM property §5.6.1
-// states — same-address ordering, in-order read returns, the write-buffer
-// screen — holds per port exactly as on a single SM; nothing here merges,
-// arbitrates, or reorders. Cross-SM memory semantics are therefore exactly
-// what §5.4 grants per EPOCH — an epoch running from launch, or from a
-// `GBARRIER` release, to the next release or the launch's end (§6.8).
+// master leaves this node through its OWN `mem_port_splitter` as NUM_CHANNELS
+// external port planes, statically mapped by the platform to that SM's memory
+// channel group (on the HBM target, one crossbar segment of pseudo-channels
+// per SM). Nothing here merges or arbitrates BETWEEN SMs: no SM's traffic ever
+// meets another's inside this node. Every per-SM property §5.6.1 states —
+// same-address ordering, in-order read returns, the write-buffer screen —
+// holds at each SM's upstream seam exactly as on a single SM, because the
+// splitter restores read-issue order before the SM sees a beat and keeps
+// same-line traffic on one channel (its I1/I2). Cross-SM memory semantics are
+// therefore exactly what §5.4 grants per EPOCH — an epoch running from launch,
+// or from a `GBARRIER` release, to the next release or the launch's end
+// (§6.8).
+//
+// THE SPLITTER IS IN THE DRAIN. `mem_port_splitter` holds in-flight state its
+// SM cannot observe (staged commands, queued return beats, posted writes that
+// have not yet completed), so its `idle` output is ANDed into that SM's
+// exported `mem_transport_idle` and into BOTH arms of the §4.9.1 join this
+// node drives — the drained arm and the ready arm. The fold happens here
+// because `sm_top` is unmodified: it reports its own transport, and this seam
+// reports the transport below it.
 //
 // THE ONE PIECE OF CROSS-SM LOGIC (§4.9.1, §6.8). `gbar_sync_node` joins the
 // grid barrier: every SM's `gbar_ready_q` (all resident warps parked on the grid
@@ -41,6 +53,14 @@ module soc_top #(
     // SM count. Each instance's sm_id strap is its generate index; the
     // elaborated ceiling comes from the 8-bit §6.4 strap width.
     parameter int unsigned NUM_SMS = 2,
+
+    // External memory channels PER SM (`mem_port_splitter`'s own defaults and
+    // elaboration guards apply). NUM_CHANNELS = 1 is the degenerate
+    // single-channel machine. CH_SEL_LSB names the address bit the channel
+    // field starts at — 29 is the deployment target's 512 MB slicing; a
+    // simulation build lowers it so ordinary kernels span channels.
+    parameter int unsigned NUM_CHANNELS = 4,
+    parameter int unsigned CH_SEL_LSB   = 29,
 
     // Pass-through geometry (sm_top's own defaults elsewhere).
     parameter int unsigned NUM_WARPS  = issue_pkg::NUM_WARPS,
@@ -86,17 +106,26 @@ module soc_top #(
     input  logic                                   fl_flush,
 
     // =====================================================================
-    // Per-SM Avalon-MM masters (§5.6.1) — one external port plane per SM
+    // Per-SM, per-channel Avalon-MM masters (§5.6.1) — NUM_CHANNELS external
+    // port planes per SM, downstream of that SM's `mem_port_splitter`
     // =====================================================================
-    output logic [NUM_SMS-1:0]                             avl_read,
-    output logic [NUM_SMS-1:0]                             avl_write,
-    output logic [NUM_SMS-1:0][lsu_pkg::ADDR_W-1:0]        avl_address,
-    output logic [NUM_SMS-1:0][lsu_pkg::BURSTCOUNT_W-1:0]  avl_burstcount,
-    output logic [NUM_SMS-1:0][lsu_pkg::AVL_DATA_W-1:0]    avl_writedata,
-    output logic [NUM_SMS-1:0][lsu_pkg::AVL_BE_W-1:0]      avl_byteenable,
-    input  logic [NUM_SMS-1:0]                             avl_waitrequest,
-    input  logic [NUM_SMS-1:0]                             avl_readdatavalid,
-    input  logic [NUM_SMS-1:0][lsu_pkg::AVL_DATA_W-1:0]    avl_readdata,
+    output logic [NUM_SMS-1:0][NUM_CHANNELS-1:0]                            avl_read,
+    output logic [NUM_SMS-1:0][NUM_CHANNELS-1:0]                            avl_write,
+    output logic [NUM_SMS-1:0][NUM_CHANNELS-1:0][lsu_pkg::ADDR_W-1:0]       avl_address,
+    output logic [NUM_SMS-1:0][NUM_CHANNELS-1:0][lsu_pkg::BURSTCOUNT_W-1:0] avl_burstcount,
+    output logic [NUM_SMS-1:0][NUM_CHANNELS-1:0][lsu_pkg::AVL_DATA_W-1:0]   avl_writedata,
+    output logic [NUM_SMS-1:0][NUM_CHANNELS-1:0][lsu_pkg::AVL_BE_W-1:0]     avl_byteenable,
+    input  logic [NUM_SMS-1:0][NUM_CHANNELS-1:0]                            avl_waitrequest,
+    input  logic [NUM_SMS-1:0][NUM_CHANNELS-1:0]                            avl_readdatavalid,
+    input  logic [NUM_SMS-1:0][NUM_CHANNELS-1:0][lsu_pkg::AVL_DATA_W-1:0]   avl_readdata,
+
+    // Per-channel write-completion sideband in (REGISTERED forward): one pulse
+    // per completed write burst on that channel. The seam an Avalon→AXI3
+    // adapter drives from BRESP; locally the harness slave models pulse it at
+    // final-beat commit. It is the whole of the cross-channel write-visibility
+    // observable (§5.6.1's flush-read paragraph is the SINGLE-port f2h
+    // attach's mechanism and does not apply here).
+    input  logic [NUM_SMS-1:0][NUM_CHANNELS-1:0]                            avl_wr_complete,
 
     // =====================================================================
     // Per-SM status out (§6.5/§6.6's drain predicates)
@@ -170,20 +199,57 @@ module soc_top #(
     // drain: `all_inactive` rises at the ECALL's dispatch, several cycles
     // before a retiring SM's last store reaches memory, so the node ANDs each
     // SM's own drain conjunction into it.
-    logic [NUM_SMS-1:0] gbar_drained_q;
+    //
+    // BOTH arms carry the splitter term. `sm_top`'s own `gbar_drained_q` and
+    // `gbar_ready_q` know nothing about the transport below this seam, and an
+    // epoch boundary that fired while a store still sat in a splitter would
+    // hand the next epoch a store that is not in memory yet — exactly the
+    // guarantee §4.9.1 exists to make. So the ready arm is ANDed here too,
+    // which only ever REMOVES cycles from a registered level: the node's
+    // re-arm handshake needs each SM's ready to fall after a release, and a
+    // conjunction cannot delay that fall.
+    logic [NUM_SMS-1:0] sm_gbar_ready_q;
+    logic [NUM_SMS-1:0] sm_gbar_drained_q;
+    logic [NUM_SMS-1:0] sm_mem_transport_idle;
+    logic [NUM_SMS-1:0] split_idle;
+
+    logic [NUM_SMS-1:0] gbar_ready_join;
+    logic [NUM_SMS-1:0] gbar_drained_join;
+
+    assign gbar_ready_join   = sm_gbar_ready_q   & split_idle;
+    assign gbar_drained_join = sm_gbar_drained_q & split_idle;
+
+    // The re-exported observability plane is the SM's own ready (the node's
+    // input before the fold is the SM-local §4.9.1 predicate, which is what a
+    // hang diagnosis wants to see); the fold is what the node joins on.
+    assign gbar_ready_q = sm_gbar_ready_q;
+
+    // §6.5's transport term, per SM, with the seam's own transport folded in.
+    assign mem_transport_idle = sm_mem_transport_idle & split_idle;
 
     gbar_sync_node #(
         .NUM_SMS (NUM_SMS)
     ) u_gbar (
         .clk          (clk),
         .rst_n        (rst_n),
-        .sm_ready_q   (gbar_ready_q),
+        .sm_ready_q   (gbar_ready_join),
         .sm_inactive  (all_inactive),
-        .sm_drained_q (gbar_drained_q),
+        .sm_drained_q (gbar_drained_join),
         .release_q    (gbar_release)
     );
 
     for (genvar s = 0; s < NUM_SMS; s++) begin : g_sm
+        // The SM's single §5.6.1 master face, upstream of its splitter.
+        logic                            sm_avl_read;
+        logic                            sm_avl_write;
+        logic [lsu_pkg::ADDR_W-1:0]      sm_avl_address;
+        logic [lsu_pkg::BURSTCOUNT_W-1:0] sm_avl_burstcount;
+        logic [lsu_pkg::AVL_DATA_W-1:0]  sm_avl_writedata;
+        logic [lsu_pkg::AVL_BE_W-1:0]    sm_avl_byteenable;
+        logic                            sm_avl_waitrequest;
+        logic                            sm_avl_readdatavalid;
+        logic [lsu_pkg::AVL_DATA_W-1:0]  sm_avl_readdata;
+
         /* verilator lint_off PINCONNECTEMPTY */
         sm_top #(
             .NUM_WARPS  (NUM_WARPS),
@@ -210,19 +276,19 @@ module soc_top #(
             .zero_start                (zero_start),
             .panic_issue_inhibit       (panic_issue_inhibit),
             .fl_flush                  (fl_flush),
-            .avl_read                  (avl_read[s]),
-            .avl_write                 (avl_write[s]),
-            .avl_address               (avl_address[s]),
-            .avl_burstcount            (avl_burstcount[s]),
-            .avl_writedata             (avl_writedata[s]),
-            .avl_byteenable            (avl_byteenable[s]),
-            .avl_waitrequest           (avl_waitrequest[s]),
-            .avl_readdatavalid         (avl_readdatavalid[s]),
-            .avl_readdata              (avl_readdata[s]),
+            .avl_read                  (sm_avl_read),
+            .avl_write                 (sm_avl_write),
+            .avl_address               (sm_avl_address),
+            .avl_burstcount            (sm_avl_burstcount),
+            .avl_writedata             (sm_avl_writedata),
+            .avl_byteenable            (sm_avl_byteenable),
+            .avl_waitrequest           (sm_avl_waitrequest),
+            .avl_readdatavalid         (sm_avl_readdatavalid),
+            .avl_readdata              (sm_avl_readdata),
             .active_q                  (active_q[s]),
             .all_inactive              (all_inactive[s]),
             .lsu_idle                  (lsu_idle[s]),
-            .mem_transport_idle        (mem_transport_idle[s]),
+            .mem_transport_idle        (sm_mem_transport_idle[s]),
             .lsu_busy_q                (lsu_busy_q[s]),
             .smem_store_quiescent_q    (smem_store_quiescent_q[s]),
             .copy_busy_q               (copy_busy_q[s]),
@@ -231,8 +297,8 @@ module soc_top #(
             .any_outstanding_tensor    (any_outstanding_tensor[s]),
             .any_outstanding_copy      (any_outstanding_copy[s]),
             .any_outstanding_lsu       (any_outstanding_lsu[s]),
-            .gbar_ready_q              (gbar_ready_q[s]),
-            .gbar_drained_q            (gbar_drained_q[s]),
+            .gbar_ready_q              (sm_gbar_ready_q[s]),
+            .gbar_drained_q            (sm_gbar_drained_q[s]),
             // Broadcast: one grant, every SM (`gbar_sync_node`'s header).
             .gbar_release              (gbar_release),
             .pending_q                 (),
@@ -281,6 +347,36 @@ module soc_top #(
             .obs_strm_req              ()
         );
         /* verilator lint_on PINCONNECTEMPTY */
+
+        // The SM's port seam: one splitter per SM, no cross-SM path through
+        // it. Its `idle` is what the two joins above fold in.
+        mem_port_splitter #(
+            .NUM_CHANNELS (NUM_CHANNELS),
+            .CH_SEL_LSB   (CH_SEL_LSB)
+        ) u_split (
+            .clk               (clk),
+            .rst_n             (rst_n),
+            .up_read           (sm_avl_read),
+            .up_write          (sm_avl_write),
+            .up_address        (sm_avl_address),
+            .up_burstcount     (sm_avl_burstcount),
+            .up_writedata      (sm_avl_writedata),
+            .up_byteenable     (sm_avl_byteenable),
+            .up_waitrequest    (sm_avl_waitrequest),
+            .up_readdatavalid  (sm_avl_readdatavalid),
+            .up_readdata       (sm_avl_readdata),
+            .ch_read           (avl_read[s]),
+            .ch_write          (avl_write[s]),
+            .ch_address        (avl_address[s]),
+            .ch_burstcount     (avl_burstcount[s]),
+            .ch_writedata      (avl_writedata[s]),
+            .ch_byteenable     (avl_byteenable[s]),
+            .ch_waitrequest    (avl_waitrequest[s]),
+            .ch_readdatavalid  (avl_readdatavalid[s]),
+            .ch_readdata       (avl_readdata[s]),
+            .ch_wr_complete    (avl_wr_complete[s]),
+            .idle              (split_idle[s])
+        );
     end
 
 endmodule
