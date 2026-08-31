@@ -100,18 +100,24 @@ module synth_probe_l1_tag_array (
     // see the header); two more flops off separate taps supply the request
     // levels, so the command and the install assert independently and the
     // same-set refusal fires for real.
+    // §4.9.1's flash invalidate takes a tap of its own for the same reason:
+    // it is the whole-vector clear, so it must be driven independently of the
+    // install or the valid vector's real cost is not measured.
     logic [STIM_W-1:0] stim_q;
     logic              cmd_req_q;
     logic              ins_req_q;
+    logic              inv_req_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             stim_q    <= '0;
             cmd_req_q <= 1'b0;
             ins_req_q <= 1'b0;
+            inv_req_q <= 1'b0;
         end else begin
             stim_q    <= {stim_q[STIM_W-2:0], din};
             cmd_req_q <= stim_q[STIM_W-1] ^ din;
             ins_req_q <= stim_q[STIM_W/2] ^ din;
+            inv_req_q <= stim_q[STIM_W/4] ^ din;
         end
     end
 
@@ -135,6 +141,7 @@ module synth_probe_l1_tag_array (
         .ins_valid_q    (ins_req_q),
         .ins_set_q      (stim_q[INS_SET_LSB +: SET_W]),
         .ins_tag_q      (stim_q[INS_TAG_LSB +: TAG_W]),
+        .flash_inv      (inv_req_q),
         .lu_valid_q     (lu_valid_q),
         .lu_hit_q       (lu_hit_q),
         .lu_line_valid_q(lu_line_valid_q),

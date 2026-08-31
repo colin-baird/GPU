@@ -192,13 +192,15 @@
 // and `lu_rtag_q` reconstructs the resident line address for §5.3.1's
 // pin-stall trace event.
 //
-// SPEC-SILENT: INVALIDATION OUTSIDE RESET. The spec defines no cache
-// invalidate operation, and neither §5.3/§5.3.1 nor the host interface says
-// whether L1 contents survive a kernel launch. This unit therefore clears the
-// vector on `rst_n` and NOWHERE ELSE, and has no invalidate port: inventing
-// one would be inventing a contract. If launch boundaries are later specified
-// to invalidate, the addition is one input clearing `valid_q` in a single
-// cycle — precisely the property this structure was chosen for.
+// INVALIDATION OUTSIDE RESET: THE EPOCH BOUNDARY, AND NOTHING ELSE. There is
+// still no cache invalidate INSTRUCTION — §5.3's RTL note is explicit that L1
+// validity is cleared by MECHANISMS, never by an ISA operation — and there are
+// exactly two of them: kernel launch (§6.8) and `GBARRIER` release (§4.9.1).
+// Reset covers the launch half under this harness's one-launch-per-power-up
+// contract; the release half is the `flash_inv` input below, which clears the
+// whole vector in a single cycle. That is precisely the property this
+// structure was chosen for, and it is the whole of the addition: one input,
+// one clear, no port, no sweep.
 //
 // ---------------------------------------------------------------------
 // AN INSTALL MAY TARGET AN ALREADY-VALID SET
@@ -278,6 +280,15 @@ module l1_tag_array #(
     input  logic [$clog2(LINES)-1:0]                                 ins_set_q,
     input  logic [ADDR_W-$clog2(LINES)-$clog2(LINE_BYTES)-1:0]       ins_tag_q,
 
+    // Flash invalidate in (REGISTERED forward, one cycle wide): §4.9.1's
+    // release event, which clears EVERY set's valid bit at this cycle's edge.
+    // It outranks a same-cycle install by construction — the release condition
+    // requires the SM to be drained, so no fill can be in flight when it
+    // arrives, and giving the epoch boundary the priority costs one term and
+    // removes the question. The tag RAM is untouched: a tag under a clear
+    // valid bit is unreadable, so nothing has to be rewritten.
+    input  logic                                                     flash_inv,
+
     // Lookup response out (REGISTERED forward). Valid for one cycle, TWO
     // cycles after the presentation cycle of an accepted lookup; responses
     // are in presentation order at one per cycle.
@@ -336,13 +347,13 @@ module l1_tag_array #(
     assign lookup_accept = cmd_valid_q && !cmd_stall;
 
     // ---- the valid vector --------------------------------------------------
-    // Fabric flops, so reset clears every line in one cycle (see THE VALID
-    // BITS ARE A FABRIC REGISTER VECTOR). Reset is the ONLY clear: the spec
-    // defines no invalidate operation, and this unit does not invent one.
+    // Fabric flops, so reset — and §4.9.1's release — clears every line in one
+    // cycle (see THE VALID BITS ARE A FABRIC REGISTER VECTOR). Those two are
+    // the only clears; there is no invalidate instruction.
     logic [LINES-1:0] valid_q;
 
     always_ff @(posedge clk) begin
-        if (!rst_n) begin
+        if (!rst_n || flash_inv) begin
             valid_q <= '0;
         end else if (ins_valid_q) begin
             valid_q[ins_set_q] <= 1'b1;

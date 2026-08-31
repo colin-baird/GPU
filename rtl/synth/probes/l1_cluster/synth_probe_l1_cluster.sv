@@ -147,11 +147,18 @@ module synth_probe_l1_cluster (
 
     logic [STIM_W-1:0] stim_q;
 
+
+    // §4.9.1's L1 flash invalidate, on a tap of its own so the whole-vector
+    // clear is exercised independently of the install (`l1_tag_array`'s valid
+    // vector is the structure it prices).
+    logic flash_inv_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            stim_q <= '0;
+            stim_q      <= '0;
+            flash_inv_q <= 1'b0;
         end else begin
-            stim_q <= {stim_q[STIM_W-2:0], din};
+            stim_q      <= {stim_q[STIM_W-2:0], din};
+            flash_inv_q <= stim_q[STIM_W/4] ^ din;
         end
     end
 
@@ -201,6 +208,7 @@ module synth_probe_l1_cluster (
     ) u_l1 (
         .clk               (clk),
         .rst_n             (rst_n),
+        .flash_inv         (flash_inv_q),
         .cmd_valid_q       (stim_q[F_CTL]),
         .cmd_is_store_q    (stim_q[F_CTL+1]),
         .cmd_line_addr_q   (stim_q[F_LADR +: LADR_W]),

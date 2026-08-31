@@ -139,6 +139,13 @@ module copy_mem_smem_cluster #(
     input  logic                             clk,
     input  logic                             rst_n,
 
+    // ---- §4.9.1 L1 flash invalidate in (REGISTERED forward, one cycle) ----
+    // The grid barrier's release event, forwarded verbatim to the tag array's
+    // valid vector (§5.3's RTL note: L1 validity is cleared by MECHANISMS —
+    // kernel launch and `GBARRIER` release — never by an ISA operation). Pure
+    // wire here.
+    input  logic                                            flash_inv,
+
     // =====================================================================
     // Copy engine edges (`copy_engine`'s ports, unchanged)
     // =====================================================================
@@ -429,6 +436,7 @@ module copy_mem_smem_cluster #(
     ) u_lsu (
         .clk                   (clk),
         .rst_n                 (rst_n),
+        .flash_inv             (flash_inv),
         .op_valid_q            (op_valid_q),
         .op_warp_q             (op_warp_q),
         .op_dest_q             (op_dest_q),

@@ -139,6 +139,17 @@ public:
     // §5.6.1 traffic census, per SM port.
     uint64_t avalon_reads(uint32_t sm) const { return avalon_reads_[sm]; }
     uint64_t avalon_writes(uint32_t sm) const { return avalon_writes_[sm]; }
+
+    // §4.9.1's per-SM ready plane, as `soc_top` re-exports the sync node's own
+    // input. Observability: a machine that hangs AT a grid barrier is
+    // distinguishable from one hung anywhere else by exactly this plane, and
+    // the join needs no driving here — `gbar_sync_node` is inside the DUT.
+    uint32_t gbar_ready_plane() const {
+        return static_cast<uint32_t>(dut_.gbar_ready_q);
+    }
+    // The number of cycles on which at least one SM presented ready. A launch
+    // whose kernel executes no `GBARRIER` must report zero.
+    uint64_t gbar_ready_cycles() const { return gbar_ready_cycles_; }
     bool avalon_commanded(uint32_t sm) const {
         return (avalon_reads_[sm] + avalon_writes_[sm]) != 0;
     }
@@ -179,6 +190,7 @@ private:
 
     uint64_t cycle_ = 0;
     uint64_t settled_cycles_ = 0;
+    uint64_t gbar_ready_cycles_ = 0;
     std::array<uint64_t, kNumSms> avalon_reads_ = {};
     std::array<uint64_t, kNumSms> avalon_writes_ = {};
     // Per-port beat position inside the current write burst (SmTopHarness's

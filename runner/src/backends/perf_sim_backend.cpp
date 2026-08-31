@@ -40,10 +40,15 @@ void print_panic_diagnostic(const FunctionalModel& model, bool drain_timed_out) 
     }
 }
 
-// The per-warp lane-0 register dump both paths print at the end of a run.
-void print_warp_registers(const FunctionalModel& model, uint32_t num_warps) {
+// The per-warp lane-0 register dump both result paths print at the end of a
+// run. The header text differs between them ("Warp N registers (lane 0)" on
+// the functional path, "Warp N (lane 0)" on the timing path) and each is a
+// stable output surface, so the infix is a parameter rather than a second
+// copy of the loop.
+void print_warp_registers(const FunctionalModel& model, uint32_t num_warps,
+                          const char* header_infix) {
     for (uint32_t w = 0; w < num_warps; ++w) {
-        std::cout << "Warp " << w << " registers (lane 0):\n";
+        std::cout << "Warp " << w << header_infix << " (lane 0):\n";
         for (int r = 0; r < 32; ++r) {
             uint32_t val = model.register_file().read(w, 0, r);
             if (val != 0) {
@@ -284,7 +289,9 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
         // Epoch rotation. Each pass advances every unfinished SM until it
         // finishes or parks the whole SM at the grid barrier; once no SM can
         // make progress on its own, every ready SM is released together and the
-        // next epoch begins.
+        // next epoch begins. Structural twin of the timing-path rotation below
+        // (only the step and release calls differ) — a rotation-policy change
+        // edits both.
         bool timed_out = false;
         bool panicked = false;
         uint32_t panicked_sm = 0;
@@ -329,7 +336,8 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
                       << states[sm].total_instructions
                       << " instructions executed across " << configs[sm].num_warps
                       << " warps\n\n";
-            print_warp_registers(*models[sm], configs[sm].num_warps);
+            print_warp_registers(*models[sm], configs[sm].num_warps,
+                                 " registers");
         }
 
         // A panic returned runner_exit::PANIC above, so reaching here means the
@@ -352,7 +360,9 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
     // ---- Timing model: the same epoch rotation over persistent contexts -----
     // Every SM keeps its TimingModel and Stats for the whole run, so a warp
     // parked at a grid barrier stays parked in its own pipeline across the
-    // rotation rather than being rebuilt. Boundary-trace paths name ONE file,
+    // rotation rather than being rebuilt. Structural twin of the functional
+    // rotation above (only the step and release calls differ) — a
+    // rotation-policy change edits both. Boundary-trace paths name ONE file,
     // so a traced multi-SM run captures SM 0 only.
     std::vector<std::unique_ptr<TimingSmContext>> contexts;
     contexts.reserve(num_sms);
@@ -413,17 +423,7 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
         } else {
             ctx.stats.report(std::cout, ctx.config.num_warps);
             std::cout << "\n--- Final Register State ---\n";
-            for (uint32_t w = 0; w < ctx.config.num_warps; ++w) {
-                std::cout << "Warp " << w << " (lane 0):\n";
-                for (int r = 0; r < 32; ++r) {
-                    uint32_t val = ctx.model->register_file().read(w, 0, r);
-                    if (val != 0) {
-                        std::cout << "  x" << r << " = 0x" << std::hex << val
-                                  << " (" << std::dec << static_cast<int32_t>(val)
-                                  << ")\n";
-                    }
-                }
-            }
+            print_warp_registers(*ctx.model, ctx.config.num_warps, "");
         }
     }
 

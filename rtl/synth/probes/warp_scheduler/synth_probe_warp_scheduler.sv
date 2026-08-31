@@ -144,6 +144,10 @@ module synth_probe_warp_scheduler (
     logic gdec_v_q;
     logic gxd_v_q;
     logic eret_v_q;
+    // §4.9.1's release grant, a parallel launch of its own: the plane clear it
+    // drives is not on the pick's tail, and a chain member would pin its
+    // placement to the chain.
+    logic gbar_rel_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -162,6 +166,7 @@ module synth_probe_warp_scheduler (
             gdec_v_q   <= 1'b0;
             gxd_v_q    <= 1'b0;
             eret_v_q   <= 1'b0;
+            gbar_rel_q <= 1'b0;
         end else begin
             ctrl_q     <= {ctrl_q[CTRL_W-2:0], din};
             deact_v_q  <= ctrl_q[1]  ^ din;
@@ -177,6 +182,7 @@ module synth_probe_warp_scheduler (
             ccomp_v_q  <= ctrl_q[19] ^ din;
             gdec_v_q   <= ctrl_q[21] ^ din;
             gxd_v_q    <= ctrl_q[27] ^ din;
+            gbar_rel_q <= ctrl_q[29] ^ din;
             eret_v_q   <= ctrl_q[23] ^ din;
         end
     end
@@ -241,6 +247,7 @@ module synth_probe_warp_scheduler (
     logic [WARP_W-1:0]                  pf_warp_q;
     logic [3:0]                         pf_cause_q;
     logic [NW-1:0][OC_W-1:0]            diag_q;
+    logic                               gbar_all_arrived_q;
 
     // The once-delayed set face the instruction buffers consume (§8): an
     // output here, because the buffer that reads it is one level out — the
@@ -297,6 +304,8 @@ module synth_probe_warp_scheduler (
         .rc_clear                  (ctrl_r_q[F_RCC +: NW]),
         .lch_valid                 (lch_v_q),
         .lch_warps                 (ctrl_r_q[F_LCHW +: NW]),
+        .gbar_all_arrived_q        (gbar_all_arrived_q),
+        .gbar_release              (gbar_rel_q),
         .ar_valid                  (ar_valid),
         .ar_warp                   (ar_warp),
         .ar_setrpc                 (ar_setrpc),
@@ -384,6 +393,7 @@ module synth_probe_warp_scheduler (
                                   + 1 + LC_W + LC_W          // SHLD deadline
                                   + 1 + WARP_W + 4           // fault face
                                   + NW * OC_W                // diagnostics
+                                  + 1                        // §4.9.1 ready
                                   + NW + NW * DEST_W         // sb set face
                                   + 1 + WARP_W + DEST_W       // its delayed set twin
                                   + 1 + WARP_W + 2 + 32 + 32 // §2.6 arm face
@@ -400,7 +410,7 @@ module synth_probe_warp_scheduler (
                           tmrow_q, cps_valid_q,
                           swb_valid_q, swb_deadline_q, logical_cycle_q,
                           pf_valid_q, pf_warp_q, pf_cause_q,
-                          diag_q,
+                          diag_q, gbar_all_arrived_q,
                           sb_set_oh, sb_set_reg_w,
                           set_prev_valid_q, set_prev_warp_q, set_prev_reg_q,
                           ar_valid, ar_warp, ar_setrpc, ar_hold,

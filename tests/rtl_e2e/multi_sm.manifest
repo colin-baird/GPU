@@ -12,3 +12,13 @@
 # staging + L1 loads + barriers per row, strap-keyed CSR witness words. Inputs
 # host-seeded; OUT = 32 rows x 128 B + 8 witness words (0x1020 bytes).
 name=multi_sm_partition  elf=${BUILD_DIR}/tests/rtl_e2e/multi_sm_partition_kernel.elf  warps=4  sms=2  args=0x100000,0x102000,0x104000,32  data=${MANIFEST_DIR}/data/multi_sm_a.bin@0x100000 data=${MANIFEST_DIR}/data/multi_sm_b.bin@0x102000  dump=0x104000:0x1020
+
+# The GBARRIER bring-up kernel (kernel_cc): three epochs separated by two grid
+# barriers, each epoch after the first reading the NEXT SM's band from the
+# epoch before it -- the cross-SM read that is undefined without the barrier.
+# Two barriers, so a sync node that double-fires or loses its second grant
+# fails here rather than silently. No host preload: epoch 1 computes P.
+# P/Q/R/S are 32 rows x 128 B each and S must start zeroed (host-untouched
+# external memory is); the compared regions are epoch 2's and epoch 3's
+# outputs, the second of which also witnesses the release's L1 invalidate.
+name=multi_sm_gbar  elf=${BUILD_DIR}/tests/rtl_e2e/multi_sm_gbar_kernel.elf  warps=4  sms=2  args=0x110000,0x112000,0x114000,0x116000,32  dump=0x112000:0x1000 dump=0x114000:0x1000

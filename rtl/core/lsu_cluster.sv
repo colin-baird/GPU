@@ -192,6 +192,13 @@ module lsu_cluster #(
     input  logic                             clk,
     input  logic                             rst_n,
 
+    // ---- §4.9.1 L1 flash invalidate in (REGISTERED forward, one cycle) ----
+    // The grid barrier's release event, forwarded verbatim to the tag array's
+    // valid vector (§5.3's RTL note: L1 validity is cleared by MECHANISMS —
+    // kernel launch and `GBARRIER` release — never by an ISA operation). Pure
+    // wire here.
+    input  logic                                            flash_inv,
+
     // -----------------------------------------------------------------
     // Dispatch / operand-collect face in (PROVISIONAL — see the header)
     // -----------------------------------------------------------------
@@ -607,6 +614,7 @@ module lsu_cluster #(
     ) u_l1 (
         .clk               (clk),
         .rst_n             (rst_n),
+        .flash_inv         (flash_inv),
         .cmd_valid_q       (co_cmd_valid_q),
         .cmd_is_store_q    (co_cmd_is_store_q),
         .cmd_line_addr_q   (co_cmd_line_addr_q),

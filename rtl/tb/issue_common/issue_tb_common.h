@@ -40,12 +40,13 @@ enum Outcome : uint32_t {
     ISO_UNIT_BUSY_TENSOR = 10,
     ISO_UNIT_BUSY_COPY = 11,
     ISO_AT_BARRIER = 12,
-    ISO_AT_TWAIT = 13,
-    ISO_AT_CPWAIT = 14,
-    ISO_TMEM_PORT_PARITY = 15,
-    ISO_READY_NOT_SELECTED = 16,
-    ISO_ISSUED = 17,
-    ISO_SMEM_STORE_DRAIN = 18
+    ISO_AT_GBARRIER = 13,
+    ISO_AT_TWAIT = 14,
+    ISO_AT_CPWAIT = 15,
+    ISO_TMEM_PORT_PARITY = 16,
+    ISO_READY_NOT_SELECTED = 17,
+    ISO_ISSUED = 18,
+    ISO_SMEM_STORE_DRAIN = 19
 };
 
 // ---- issue_pkg::ib_entry_t field offsets (LSB first) -----------------------

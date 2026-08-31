@@ -26,7 +26,8 @@ set(RTL_E2E_PROGRAMS
     s12_tensor_stage_visibility
     s13_csr_partial_launch
     s14_cpasync_wbstall
-    s15_csr_sm_identity)
+    s15_csr_sm_identity
+    s16_gbarrier)
 
 set(RTL_E2E_ELFS "")
 foreach(prog IN LISTS RTL_E2E_PROGRAMS)
@@ -104,11 +105,16 @@ include(${CMAKE_SOURCE_DIR}/kernel_cc/cmake/AddGpuKernel.cmake OPTIONAL)
 if(COMMAND add_gpu_kernel)
     add_gpu_kernel(multi_sm_partition_kernel
         SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/kernels/multi_sm_partition.c)
+    add_gpu_kernel(multi_sm_gbar_kernel
+        SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/kernels/multi_sm_gbar.c)
 endif()
 
 if(TARGET multi_sm_partition_kernel)
     # Built with the .S programs (add_gpu_kernel targets are not ALL).
     add_dependencies(rtl_e2e_programs multi_sm_partition_kernel)
+    if(TARGET multi_sm_gbar_kernel)
+        add_dependencies(rtl_e2e_programs multi_sm_gbar_kernel)
+    endif()
 
     # Self-check: perf_sim's sequential per-SM slices against themselves —
     # proves the manifest, the kernel and the slice loop with no Verilator.

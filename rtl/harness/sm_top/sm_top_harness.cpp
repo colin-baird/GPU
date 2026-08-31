@@ -130,6 +130,8 @@ void SmTopHarness::idle_inputs() {
     // which is the "no controller" posture the node's header names.
     dut_.panic_issue_inhibit = 0;
     dut_.fl_flush = 0;
+    // §4.9.1's release grant is driven by `step()`; it is idle everywhere else.
+    dut_.gbar_release = 0;
 }
 
 void SmTopHarness::bring_up() {
@@ -293,6 +295,13 @@ void SmTopHarness::launch(uint32_t start_pc, uint32_t warp_mask) {
 }
 
 void SmTopHarness::step() {
+    // §4.9.1: the grant this harness decided to make last cycle. Driving it
+    // BEFORE the eval is what makes the one-cycle delay real — the SM sees the
+    // release on the cycle after the one whose `gbar_ready_q` produced it.
+    dut_.gbar_release = gbar_pending_ ? 1 : 0;
+    if (gbar_pending_) gbar_releases_++;
+    gbar_pending_ = false;
+
     // Pre-eval: this cycle's slave-driven inputs.
     bfm_.drive();
     dut_.eval();
@@ -317,6 +326,20 @@ void SmTopHarness::observe_pre_edge() {
     if (dut_.avl_read) avalon_reads_++;
     if (dut_.avl_write) avalon_writes_++;
     settled_cycles_ = machine_quiet() ? settled_cycles_ + 1 : 0;
+
+    // §4.9.1's join, played by the platform (see `step()`'s declaration). The
+    // arm/re-arm is `gbar_sync_node`'s reduced to one SM: grant once when
+    // ready rises, and re-arm only once ready has been seen low again — which
+    // the SM guarantees for at least one cycle after every release, so a
+    // back-to-back `GBARRIER` cannot swallow the re-arm.
+    if (dut_.gbar_ready_q) {
+        if (gbar_armed_) {
+            gbar_pending_ = true;
+            gbar_armed_ = false;
+        }
+    } else {
+        gbar_armed_ = true;
+    }
 
     if (!panic_.valid) {
         // §4.8.1's two report faces. The issue-side face is checked first

@@ -151,6 +151,9 @@ module synth_probe_issue_cluster (
     logic sfx_v_q;
     logic lch_v_q;
     logic plw_v_q;
+    // §4.9.1's release grant: a parallel launch like every other single-bit
+    // face, so the plane clear it drives is freely placeable.
+    logic gbar_rel_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -171,6 +174,7 @@ module synth_probe_issue_cluster (
             sfx_v_q    <= 1'b0;
             lch_v_q    <= 1'b0;
             plw_v_q    <= 1'b0;
+            gbar_rel_q <= 1'b0;
         end else begin
             ctrl_q     <= {ctrl_q[CTRL_W-2:0], din};
             panic_q    <= ctrl_q[1]  ^ din;
@@ -189,6 +193,7 @@ module synth_probe_issue_cluster (
             sfx_v_q    <= ctrl_q[25] ^ din;
             lch_v_q    <= ctrl_q[27] ^ din;
             plw_v_q    <= ctrl_q[29] ^ din;
+            gbar_rel_q <= ctrl_q[33] ^ din;
         end
     end
 
@@ -292,6 +297,7 @@ module synth_probe_issue_cluster (
     logic                           is_valid_q;
     dispatch_pkg::dispatch_bundle_t is_bundle_q;
     logic [NW-1:0][OC_W-1:0]        diag_q;
+    logic                           gbar_all_arrived_q;
     logic                           pf_valid_q;
     logic [WARP_W-1:0]              pf_warp_q;
     logic [3:0]                     pf_cause_q;
@@ -345,6 +351,8 @@ module synth_probe_issue_cluster (
         .fl_flush                  (flush_q),
         .lch_valid                 (lch_v_q),
         .lch_warps                 (ctrl_r_q[F_LCHW +: NW]),
+        .gbar_all_arrived_q        (gbar_all_arrived_q),
+        .gbar_release              (gbar_rel_q),
         .sm_id                     (8'd0),
         .num_sms                   (8'd1),
         .pl_we                     (plw_v_q),
@@ -470,6 +478,7 @@ module synth_probe_issue_cluster (
                                   + 1 + STALL_REPL            // frozen/stall
                                   + 1 + BUNDLE_W              // issue face
                                   + NW * OC_W                 // diagnostics
+                                  + 1                         // §4.9.1 ready
                                   + 1 + WARP_W + 4            // fault face
                                   + 12 + 1 + 1 + LC_W + LC_W  // sidebands
                                   + 1 + WARP_W                // deactivation
@@ -497,7 +506,7 @@ module synth_probe_issue_cluster (
                           cmt_valid_q, cmt_warp_q, cmt_dest_q, cmt_mask_q,
                           was_frozen_q, wb_stall_q,
                           is_valid_q, BUNDLE_W'(is_bundle_q),
-                          diag_q,
+                          diag_q, gbar_all_arrived_q,
                           pf_valid_q, pf_warp_q, pf_cause_q,
                           tmrow_q, cps_valid_q, shld_valid_q, shld_deadline_q,
                           logical_cycle_q,

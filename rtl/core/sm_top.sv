@@ -344,6 +344,53 @@ module sm_top #(
     input  logic                                   fl_flush,
 
     // =====================================================================
+    // Grid barrier (§4.9.1) — the SM's two faces on the sync node
+    // =====================================================================
+
+    // ---- ready out (REGISTERED forward) -----------------------------------
+    // §4.9.1's SM-local ready condition, whole: every RESIDENT warp parked on
+    // the grid plane (`warp_scheduler`'s registered predicate) AND the §6.5
+    // drain predicate MINUS warp-inactivity — the write buffer, MSHRs and the
+    // external-memory interface idle, the shared-memory store path quiescent,
+    // the copy engine quiescent with no outstanding copies, the tensor
+    // pipeline empty with no outstanding tensor ops, and the TMEM zero sweep
+    // done. `all_inactive` is DELIBERATELY not a term: a parked warp is
+    // resident, and a fully retired SM joins the release condition through the
+    // composition's own `all_inactive` plane instead (§4.9.1's
+    // ready-or-retired).
+    //
+    // MONOTONE UNTIL RELEASE, by construction rather than by hysteresis: with
+    // every warp parked the SM issues nothing, so no drain term can go from
+    // quiet back to busy. Its ONE fall is the release's — see
+    // `warp_scheduler`'s `gbar_all_arrived_q`, which forces a low the cycle
+    // after a grant so the node can re-arm.
+    output logic                                   gbar_ready_q,
+
+    // ---- drain out (REGISTERED forward) -----------------------------------
+    // The SAME conjunction `gbar_ready_q` ANDs, exported on its own. §4.9.1's
+    // release condition is "every SM ready OR RETIRED", and retired there means
+    // §6.5 `DONE` — which includes the drain. `all_inactive` alone rises at the
+    // ECALL's DISPATCH, several cycles before the last store reaches external
+    // memory, so a node joining on `all_inactive` by itself could release
+    // before a retiring SM's bytes landed and let a released sibling read
+    // them stale. The sync node therefore ANDs this plane into its retired arm.
+    // §6.5's stated-once rule is respected: the conjunction has ONE home
+    // (`gbar_drained` below) and two consumers, each with its own output
+    // register, so both planes reach the node on the same schedule.
+    output logic                                   gbar_drained_q,
+
+    // ---- release in (REGISTERED forward, one cycle wide) ------------------
+    // The sync node's grant. It has TWO consumers and they are ONE event, not
+    // a sequence: the scheduler's plane clear and the L1 flash invalidate,
+    // driven off this same pin with no rank between them, so no released warp
+    // can race the invalidate (§4.9.1: "the clear and the invalidate are the
+    // release event, not a follow-on sequence"). In a single-SM composition
+    // the platform plays the node — `SmTopHarness` pulses this one cycle
+    // after it sees `gbar_ready_q` — which is what gives a standalone SM the
+    // num_sms == 1 self-release semantics with no special case in here.
+    input  logic                                   gbar_release,
+
+    // =====================================================================
     // Avalon-MM master (§5.6.1) — the external-memory attach
     // =====================================================================
     output logic                                   avl_read,
@@ -597,6 +644,9 @@ module sm_top #(
     logic                    drain_parity_q;
     logic [1:0]              par_conflict;
 
+    // ---- §4.9.1's SM-local all-arrived predicate (the scheduler's) ---------
+    logic                    gbar_all_arrived_q;
+
     // ---- the scoreboard completion edges -----------------------------------
     logic                    tcomp_valid;
     logic [WARP_W-1:0]       tcomp_warp;
@@ -773,6 +823,46 @@ module sm_top #(
     assign tensor_empty = (ten_size_q == '0);
 
     // =========================================================================
+    // §4.9.1's SM-local ready reduction
+    // =========================================================================
+    //
+    // The drain half is the §6.5 predicate family stated at ONE place — §6.5
+    // itself — minus the warp-inactivity term, and every operand below is this
+    // node's own internal status wire, the same one the corresponding output
+    // port exports. That identity is the point: a drain source added to §6.5's
+    // termination is added here by the same edit, which is what keeps the
+    // launch boundary and the epoch boundary from drifting apart.
+    //
+    // `gbar_drained` has TWO consumers and is stated once: the ready reduction
+    // here, and the `gbar_drained_q` export the sync node ANDs into its
+    // retired arm (§4.9.1's retired-means-DONE). Both take their own output
+    // register off this one node, so the two planes reach the node together.
+    //
+    // Registered on their way out, so the node reads committed levels; the AND
+    // is deliberately NOT freeze-gated, because both halves are committed
+    // state that cannot move on a frozen cycle anyway and because the release
+    // low the node re-arms on must keep its one-cycle width through every rank
+    // on the way (`warp_scheduler`'s `gbar_all_arrived_q`).
+    logic gbar_drained;
+    assign gbar_drained = lsu_idle && !lsu_busy_q && mem_transport_idle
+                       && smem_store_quiescent_q
+                       && !copy_busy_q
+                       && tensor_empty && !tmem_zero_busy_q
+                       && !any_outstanding_tensor
+                       && !any_outstanding_copy
+                       && !any_outstanding_lsu;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            gbar_ready_q   <= 1'b0;
+            gbar_drained_q <= 1'b0;
+        end else begin
+            gbar_ready_q   <= gbar_all_arrived_q && gbar_drained;
+            gbar_drained_q <= gbar_drained;
+        end
+    end
+
+    // =========================================================================
     // The SM's outer loop (§2.6, §4.1-§4.7, §8)
     // =========================================================================
 
@@ -795,6 +885,8 @@ module sm_top #(
         .lch_valid                 (lch_valid),
         .lch_pc                    (lch_pc),
         .lch_warps                 (lch_warps),
+        .gbar_all_arrived_q        (gbar_all_arrived_q),
+        .gbar_release              (gbar_release),
         .sm_id                     (sm_id),
         .num_sms                   (num_sms),
         .im_we                     (im_we),
@@ -1021,6 +1113,9 @@ module sm_top #(
     ) u_mem (
         .clk                    (clk),
         .rst_n                  (rst_n),
+        // §4.9.1's release event reaches the L1 valid vector straight off the
+        // input pin, on the same edge the scheduler's plane clear commits.
+        .flash_inv              (gbar_release),
         .cp_stall               (wb_stall_repl_q[stall_idx(WB_STALL_COPY)]),
         .cp_acc_valid_q         (cp_acc_valid_q),
         .cp_acc_warp_q          (cp_acc_warp_q),

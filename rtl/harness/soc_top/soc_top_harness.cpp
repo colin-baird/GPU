@@ -325,6 +325,7 @@ void SocTopHarness::observe_pre_edge() {
         if (view_[s].avl_write) avalon_writes_[s]++;
     }
     settled_cycles_ = machine_quiet() ? settled_cycles_ + 1 : 0;
+    if (dut_.gbar_ready_q != 0) gbar_ready_cycles_++;
 
     if (!panic_.valid) {
         // §4.8.1's two report faces, per SM; the first fault on ANY SM

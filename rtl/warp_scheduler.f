@@ -1,7 +1,8 @@
 # warp_scheduler unit (the spec 4.3 issue stage: the loose round-robin scan,
-# the issue bookkeeping, the branch shadow, the barrier park/release and the
-# per-warp side state) - canonical file list (packages first, then prim ->
-# common -> core). dispatch_pkg then issue_pkg, the two issue-side packages;
+# the issue bookkeeping, the branch shadow, the spec 4.9 barrier park/release,
+# the spec 4.9.1 grid-barrier plane and the per-warp side state) - canonical
+# file list (packages first, then prim -> common -> core). dispatch_pkg then
+# issue_pkg, the two issue-side packages;
 # common/prio_lowest_oh is the round-robin scan's first-eligible encode (the
 # rtl/common reuse rule - a private prefix-zero network would be a
 # review-blocking defect). No prim: this unit instantiates no storage wrapper,

@@ -2,7 +2,8 @@
 // scan, the whole of §4.3's issue bookkeeping (the per-unit spacing
 // countdowns, the binding writeback-slot bitmap, the four FIFO-occupancy
 // gates, the SHLD reserved-writeback gate), the §4.3 branch shadow, the §4.9
-// barrier park/release, the §4.8.1 fault-registration arms, and the §2.5
+// barrier park/release, §4.9.1's grid-barrier park and externally granted
+// release, the §4.8.1 fault-registration arms, and the §2.5
 // per-warp TMEM base. It produces the issue face `opcol` consumes (§4.4) and
 // the set/increment faces `scoreboard` consumes (§8). Sim mirror:
 // `WarpScheduler` (sim timing/warp_scheduler.cpp); the gate ORDER and the
@@ -130,7 +131,7 @@
 // orchestrator's published drain parity can claim a slice this stage already
 // judged free — so registering it early would be a correctness bug,
 // not a latency one. It is therefore evaluated LIVE in the SELECT rank, on a
-// parity bit the ELIG rank precomputed. `active_q`, the barrier arrival plane
+// parity bit the ELIG rank precomputed. `active_q`, the two arrival planes
 // and `shadow_q` are live in the SELECT rank too: each is one bit per warp,
 // each can go free -> blocked (an ECALL deactivation, an arrival, a shadow
 // set), and each is cheap enough to read at the point of use.
@@ -230,9 +231,9 @@
 //                       whenever hd0 is a TMEMBASE, falling back to the
 //                       A-corrected bit otherwise.
 //
-// Branch shadow, barrier arrival, the pop and the round-robin pointer are all
-// SELECT-rank writes read by the SELECT rank itself, so they need no bypass
-// term at all.
+// Branch shadow, both barrier arrivals, the pop and the round-robin pointer
+// are all SELECT-rank writes read by the SELECT rank itself, so they need no
+// bypass term at all.
 //
 // ---------------------------------------------------------------------
 // WHAT IS PRECOMPUTED, AND WHY IT COSTS NO CYCLE
@@ -287,7 +288,8 @@
 // itself — is the single freeze and it is TOTAL: on a frozen cycle nothing
 // in this module mutates — no rank evaluates, decides or acts, the bitmap does
 // not shift, no countdown decrements, no logical-cycle increment, no barrier
-// arrival or release, no side-state write — and the issue register HOLDS the
+// arrival or release on either plane, no side-state write — and the issue
+// register HOLDS the
 // instruction already presented (clearing it would lose the issue, which is
 // exactly why the stall is global). The ACT rank's combinational faces
 // (`sb_set_oh`, the three increments) are gated by the same freeze, so the
@@ -325,7 +327,8 @@
 // obligation today.
 //
 // FLUSH (§4.8.1 step 3, the D5 subset). `fl_flush` clears the SCHEDULING
-// state: shadow, barrier arrivals, the issue face and its sidebands, the
+// state: shadow, both barrier arrival planes (and any held grid-release
+// grant), the issue face and its sidebands, the
 // fault face, the diagnostics, the bitmap, the countdowns, the round-robin
 // pointer, the logical clock, the SHLD predictor, the registered verdict
 // pairs and the pop history. It deliberately does NOT clear:
@@ -347,9 +350,10 @@
 //     issue->accept window is likewise out of scope (D5).
 //
 // ---------------------------------------------------------------------
-// THE SCAN (the sim's gate order, warp_scheduler.cpp:347-723)
+// THE SCAN (the sim's gate order, WarpScheduler::evaluate())
 //
-//   inactive -> barrier-parked -> head-empty -> branch shadow -> scoreboard
+//   inactive -> barrier-parked -> grid-barrier-parked -> head-empty ->
+//   branch shadow -> scoreboard
 //   RAW/WAW -> TWAIT hold -> CPWAIT hold -> the per-unit structural gate ->
 //   TMEMRD row-parity -> the §5.7 shared-store RAW gate
 //
@@ -383,7 +387,8 @@
 //
 // An ISSUE-CONSUMED instruction occupies the cycle's single issue slot, pops
 // its buffer, and produces NO dispatch output, no bitmap reservation, no
-// countdown arming and no operand collection: BARRIER (parks the warp),
+// countdown arming and no operand collection: BARRIER (parks the warp on the
+// §4.9 plane), GBARRIER (parks it on §4.9.1's independent grid plane),
 // TWAIT and CPWAIT (once past their counter holds), TMEMBASE (latches the
 // per-warp base from imm12) and the two fault arms EBREAK / INVALID. `ECALL`
 // is NOT issue-consumed — it dispatches as a SYSTEM op and its warp
@@ -590,6 +595,35 @@ module warp_scheduler #(
     // as the stand-in for standalone harnesses that never pulse this face.
     input  logic                                   lch_valid,
     input  logic [NUM_WARPS-1:0]                   lch_warps,
+
+    // ---- §4.9.1 grid-barrier plane: ready out, release in -----------------
+    // The SECOND arrived plane's two external faces. `gbar_all_arrived_q` is
+    // this SM's half of the §4.9.1 ready condition — every RESIDENT warp
+    // parked on the grid plane — as a REGISTERED forward output; the drain
+    // half is `sm_top`'s, which ANDs it with the §6.5 predicates. `gbar_release`
+    // is the sync node's REGISTERED forward grant, which clears the whole plane
+    // in one atomic step.
+    //
+    // WHY THE READY IS COMPUTED FROM COMMITTED STATE AND NOT FROM §4.9's
+    // ONE-CYCLE-AHEAD PAIR. The barrier's `eq_arr_q`/`eq_noarr_q` precompute
+    // exists because ITS release is consumed in the same cycle it is computed,
+    // so the equality cannot sit behind the pick's tail. This one is exported
+    // through a register to a node a cycle away and the release latency is an
+    // unspecified small constant (§4.9.1), so the equality is taken off the
+    // COMMITTED plane and the COMMITTED residency — two popcounts hanging on
+    // flops, touching neither the pick cone nor the release recurrence.
+    //
+    // THE ONE FORCED LOW. A release consumed at edge E drives this output low
+    // for cycle E+1 unconditionally, whatever the plane refills to. Without
+    // it a warp whose next instruction is another `GBARRIER` (the back-to-back
+    // grid sync, reachable with a single resident warp) would re-arm the plane
+    // at the very edge the release cleared it, ready would never fall, and the
+    // sync node — which re-arms on seeing ready drop — would never fire again.
+    // The forced low is one cycle wide and every rank between here and the
+    // node is an ungated flop, so the node sees a low of exactly the same
+    // width.
+    output logic                                   gbar_all_arrived_q,
+    input  logic                                   gbar_release,
 
     // ---- panic control in -------------------------------------------------
     // `panic_issue_inhibit` COMBINATIONAL backward, top-of-cycle (row 23);
@@ -1055,6 +1089,18 @@ module warp_scheduler #(
     // ---- select-rank state -------------------------------------------------
     logic [NUM_WARPS-1:0]       active_q;
     logic [NUM_WARPS-1:0]       barrier_arrived_q;
+    // §4.9.1's SECOND arrived plane, independent of the one above: a warp
+    // arrived at `BARRIER` is not arrived at `GBARRIER`, and neither release
+    // condition observes the other's bits. Set at a `GBARRIER`'s issue exactly
+    // as `barrier_arrived_q` is set at a `BARRIER`'s; cleared ONLY by the
+    // external release grant (and by `fl_flush`, with the plane beside it).
+    logic [NUM_WARPS-1:0]       gbar_arrived_q;
+    // THE RELEASE GRANT, HELD ACROSS A FREEZE. The plane rides the `run` gate
+    // (§4.9.1's writeback-stall-freeze bullet), so a grant that lands on a
+    // frozen or panic-inhibited cycle must not be dropped: it latches here —
+    // a flop OUTSIDE the freeze — and is consumed on the first cycle `run`
+    // stands. The node's grant is one cycle wide, so nothing else holds it.
+    logic                       gbar_rel_pend_q;
     logic [NUM_WARPS-1:0]       shadow_q;
     // A REDIRECT VOIDED THIS WARP'S REGISTERED VERDICT. §4.2's redirect empties
     // the named warp's whole instruction buffer at the same edge it clears that
@@ -1696,6 +1742,7 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_fault_d;
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_fault_inv_d;
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_barrier_d;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_gbarrier_d;  // the §4.9.1 twin
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_shadow_set_d;
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_valid_d;
 
@@ -1776,14 +1823,10 @@ module warp_scheduler #(
             // shape write is dispatch-side (§2.7.1; module header);
             // `is_setrpc` is read on the ACT rank alone, where the §2.6 arm
             // face is driven, and gates nothing here — SETRPC is an ordinary
-            // ALU op that never enters the branch shadow. `is_gbarrier` is
-            // decode-side only in this scheduler: the §4.9.1 grid-barrier
-            // arrival plane and its external release permit are not built
-            // here, so no gate reads the flag. `pc`,
+            // ALU op that never enters the branch shadow. `pc`,
             // `op`, `rs1`, `rs2` and `imm`'s upper bits ride the bundle out of
             // the CAPTURED copy in the ACT rank, never from here.
             assign unused_ent_bits[gw][gk] = e.predicted_taken ^ e.is_ecall
-                                           ^ e.is_gbarrier
                                            ^ e.is_cpshape ^ e.is_setrpc
                                            ^ (^e.pc) ^ (^e.op)
                                            ^ (^e.imm[31:12]);
@@ -1805,7 +1848,8 @@ module warp_scheduler #(
             // robust to whatever `unit` decode puts on an INVALID.
             logic consumed;
             logic dispatch;
-            assign consumed = e.is_barrier || e.is_twait
+            assign consumed = e.is_barrier || e.is_gbarrier
+                           || e.is_twait
                            || e.is_cpwait  || e.is_tmembase
                            || e.is_ebreak  || e.is_invalid;
             assign dispatch = !consumed;
@@ -1829,6 +1873,7 @@ module warp_scheduler #(
             assign ev_rd_d[gw][gk]         = e.rd;
             assign ev_set_arm_d[gw][gk]    = dispatch && wb && !inactive_gload;
             assign ev_barrier_d[gw][gk]    = e.is_barrier;
+            assign ev_gbarrier_d[gw][gk]   = e.is_gbarrier;
             assign ev_shadow_set_d[gw][gk] = dispatch && e.shadow_setting;
             assign ev_fault_d[gw][gk]      = e.is_ebreak || e.is_invalid;
             assign ev_fault_inv_d[gw][gk]  = e.is_invalid;
@@ -2249,6 +2294,7 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_fault_q;
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_fault_inv_q;
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_barrier_q;
+    logic [NUM_WARPS-1:0][FACE_D-1:0] ev_gbarrier_q;
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_shadow_set_q;
     logic [NUM_WARPS-1:0][FACE_D-1:0] ev_valid_q;
     // THE COMMITTED-ELIGIBLE BIT, registered per entry, and the blocking plane
@@ -2322,6 +2368,7 @@ module warp_scheduler #(
             ev_fault_q      <= ev_fault_d;
             ev_fault_inv_q  <= ev_fault_inv_d;
             ev_barrier_q    <= ev_barrier_d;
+            ev_gbarrier_q   <= ev_gbarrier_d;
             ev_shadow_set_q <= ev_shadow_set_d;
         end
     end
@@ -2432,6 +2479,39 @@ module warp_scheduler #(
     assign barrier_scan = barrier_release ? {NUM_WARPS{1'b0}} : barrier_arrived_q;
 
     // =========================================================================
+    // Grid-barrier release consumption (§4.9.1) — SELECT rank
+    // =========================================================================
+    //
+    // NO LOCAL RELEASE EXISTS. The §4.9 block above computes its own release
+    // from this SM's counts; this plane has no such equation at all. Its only
+    // clear is the sync node's grant, and the whole of the machinery here is
+    // "hold the grant until a cycle the stage is running, then clear the plane
+    // in one atomic step" — the same single-atomic-clear that makes §4.9's
+    // barrier re-arm correctly for barriers in a loop.
+    //
+    // THE HOLD IS OUTSIDE THE FREEZE, THE CONSUMPTION IS INSIDE IT. §4.9.1
+    // rides the plane on the same gated commit as §4.9's, so on a frozen (or
+    // panic-inhibited) cycle it must neither mutate nor latch — but the grant
+    // is a one-cycle pulse from a node that cannot see this SM's freeze, so
+    // dropping it would park the whole grid forever. `gbar_rel_pend_q` is that
+    // flop: written on every cycle, `run` or not, and cleared by the take.
+    logic gbar_rel_take;
+    assign gbar_rel_take = (gbar_rel_pend_q || gbar_release) && run;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n || fl_flush) begin
+            // §4.8.1's flush clears the plane; a grant held across it would
+            // clear an empty plane on the far side, so it goes with it.
+            gbar_rel_pend_q <= 1'b0;
+        end else begin
+            gbar_rel_pend_q <= (gbar_rel_pend_q || gbar_release) && !gbar_rel_take;
+        end
+    end
+
+    logic [NUM_WARPS-1:0] gbar_scan;
+    assign gbar_scan = gbar_rel_take ? {NUM_WARPS{1'b0}} : gbar_arrived_q;
+
+    // =========================================================================
     // THE SELECT RANK
     // =========================================================================
 
@@ -2453,6 +2533,7 @@ module warp_scheduler #(
     logic [NUM_WARPS-1:0] lv_fault;
     logic [NUM_WARPS-1:0] lv_fault_inv;
     logic [NUM_WARPS-1:0] lv_barrier;
+    logic [NUM_WARPS-1:0] lv_gbarrier;
     logic [NUM_WARPS-1:0] lv_shadow_set;
     logic [NUM_WARPS-1:0] lv_blk_shld;
 
@@ -2495,6 +2576,7 @@ module warp_scheduler #(
         assign lv_fault[gw]      = k ? ev_fault_q[gw][1]      : ev_fault_q[gw][0];
         assign lv_fault_inv[gw]  = k ? ev_fault_inv_q[gw][1]  : ev_fault_inv_q[gw][0];
         assign lv_barrier[gw]    = k ? ev_barrier_q[gw][1]    : ev_barrier_q[gw][0];
+        assign lv_gbarrier[gw]   = k ? ev_gbarrier_q[gw][1]   : ev_gbarrier_q[gw][0];
         assign lv_shadow_set[gw] = k ? ev_shadow_set_q[gw][1] : ev_shadow_set_q[gw][0];
 
         // ---- the record-B corrections, all from registered class bits ------
@@ -2671,6 +2753,7 @@ module warp_scheduler #(
 
         assign elig_w = active_q[gw]
                      && !barrier_scan[gw]
+                     && !gbar_scan[gw]
                      && !rdz_void_q[gw]
                      && !shadow_q[gw]
                      && |(wsel_q & el_w)
@@ -2682,6 +2765,11 @@ module warp_scheduler #(
                 outc_w = issue_pkg::ISO_INACTIVE;
             end else if (barrier_scan[gw]) begin
                 outc_w = issue_pkg::ISO_AT_BARRIER;
+            end else if (gbar_scan[gw]) begin
+                // §4.9.1's park, at the position the sim's scan gives it:
+                // immediately behind the intra-SM barrier and ahead of every
+                // downstream gate, so a parked warp never touches them.
+                outc_w = issue_pkg::ISO_AT_GBARRIER;
             end else if (!v_valid || rdz_void_q[gw]) begin
                 // A voided verdict reports BUFFER_EMPTY because that is what
                 // the flush made true (see `rdz_void_q`'s declaration).
@@ -2932,6 +3020,12 @@ module warp_scheduler #(
     (* keep = 1, dont_touch = "yes" *) logic [NUM_WARPS-1:0] sel_arr_k;   // -> `arr_oh_q`
     (* keep = 1, dont_touch = "yes" *) logic [NUM_WARPS-1:0] sel_bar_k;   // -> the arrival plane
     (* keep = 1, dont_touch = "yes" *) logic [NUM_WARPS-1:0] sel_dga_k;   // -> `dg_arr_q`
+    // The §4.9.1 twins of the two barrier captures: the grid plane's arrival
+    // and its diagnostic. Separate kept copies for the same reason every other
+    // capture takes its own — a shared final LUT is a routed hop on the select
+    // recurrence, a fanout-1 one is packed into its flop.
+    (* keep = 1, dont_touch = "yes" *) logic [NUM_WARPS-1:0] sel_gbr_k;   // -> the grid plane
+    (* keep = 1, dont_touch = "yes" *) logic [NUM_WARPS-1:0] sel_dgg_k;   // -> `dg_garr_q`
     (* keep = 1, dont_touch = "yes" *) logic [NUM_WARPS-1:0] sel_shd_k;   // -> the shadow set
     always_comb begin
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
@@ -2944,6 +3038,10 @@ module warp_scheduler #(
             sel_bar_k[w] = pick_en && lv_barrier[w]
                         && (pick_hi[w] || (!any_hi && pick_lo[w]));
             sel_dga_k[w] = lv_barrier[w]
+                        && (pick_hi[w] || (!any_hi && pick_lo[w]));
+            sel_gbr_k[w] = pick_en && lv_gbarrier[w]
+                        && (pick_hi[w] || (!any_hi && pick_lo[w]));
+            sel_dgg_k[w] = lv_gbarrier[w]
                         && (pick_hi[w] || (!any_hi && pick_lo[w]));
             sel_shd_k[w] = run && lv_shadow_set[w]
                         && (pick_hi[w] || (!any_hi && pick_lo[w]));
@@ -2985,6 +3083,16 @@ module warp_scheduler #(
     assign arrived_d = fl_flush ? {NUM_WARPS{1'b0}}
                      : run     ? (barrier_scan | sel_bar_k)
                                : barrier_arrived_q;
+
+    // The §4.9.1 plane's next state, the same shape: release first, then this
+    // cycle's arrival, so a warp arriving on a release cycle stays parked for
+    // the next epoch. `run` is the freeze gate — on a frozen cycle the plane
+    // holds, and the grant that would have cleared it is held by
+    // `gbar_rel_pend_q` instead of being lost.
+    logic [NUM_WARPS-1:0] gbar_arrived_d;
+    assign gbar_arrived_d = fl_flush ? {NUM_WARPS{1'b0}}
+                          : run     ? (gbar_scan | sel_gbr_k)
+                                    : gbar_arrived_q;
 
     // The §4.9 release equality, both polarities early. `arr_base` is
     // `arrived_d` minus the winner's possible arrival — every term of it is a
@@ -3069,6 +3177,57 @@ module warp_scheduler #(
             barrier_arrived_q <= arrived_d;
         end
     end
+
+    // The §4.9.1 grid plane, beside it and independent of it.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            gbar_arrived_q <= '0;
+        end else begin
+            gbar_arrived_q <= gbar_arrived_d;
+        end
+    end
+
+    // THE SM-LOCAL ALL-ARRIVED PREDICATE (§4.9.1's first ready term). A pure
+    // function of two COMMITTED planes — the grid arrivals and the residency —
+    // registered once on its way out. Two 8-way popcounts and a compare
+    // hanging on flops: nothing of it reaches the pick cone, the select
+    // recurrence, or the §4.9 release equation.
+    //
+    // The comparison is `active_cnt > 0 && arrived == active`, not a subset
+    // test, for the reason §4.9's is: a warp deactivated while parked must
+    // leave both counts. The zero-active case is DELIBERATELY false here — a
+    // fully retired SM has left the grid join rather than reached it, and the
+    // composition supplies that arm from its own `all_inactive` plane
+    // (§4.9.1's ready-or-retired).
+    //
+    // `gbar_rel_take` forces it low for the cycle after a release: see the
+    // port declaration for why the sync node's re-arm depends on that low
+    // existing even when the plane refills at the same edge it cleared.
+    logic [WARP_W:0] gbar_arr_cnt;
+    logic [WARP_W:0] gbar_active_cnt;
+    always_comb begin
+        gbar_arr_cnt    = '0;
+        gbar_active_cnt = '0;
+        for (int unsigned w = 0; w < NUM_WARPS; w++) begin
+            if (gbar_arrived_q[w]) gbar_arr_cnt    = gbar_arr_cnt    + WCNT_ONE;
+            if (active_q[w])       gbar_active_cnt = gbar_active_cnt + WCNT_ONE;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            gbar_all_arrived_q <= 1'b0;
+        end else begin
+            gbar_all_arrived_q <= !gbar_rel_take
+                               && (gbar_active_cnt != '0)
+                               && (gbar_arr_cnt == gbar_active_cnt);
+        end
+    end
+
+    // gbar_all_arrived_q is cleared by rst_n but not by fl_flush: for the one
+    // cycle after a flush it can read the pre-flush plane. Tolerated — a flush
+    // outside reset accompanies a machine halt, and no release can be granted
+    // from a halted composition.
 
     // Branch shadow (§4.3, row 5). The inbound clears are un-gated (see the
     // header); the set is a select-rank write, likewise mux-free.
@@ -3175,18 +3334,32 @@ module warp_scheduler #(
     // report lags the decision by exactly one run cycle; a flush clears both.
     logic [NUM_WARPS-1:0][issue_pkg::OUTCOME_W-1:0] dg_outc_q;
     logic [NUM_WARPS-1:0]                           dg_arr_q;
+    logic [NUM_WARPS-1:0]                           dg_garr_q;
     always_ff @(posedge clk) begin
         if (!rst_n || fl_flush) begin
             dg_outc_q <= '0;
             dg_arr_q  <= '0;
+            dg_garr_q <= '0;
             diag_q    <= '0;
         end else if (run) begin
             dg_outc_q <= outc;
             dg_arr_q  <= sel_dga_k;
+            dg_garr_q <= sel_dgg_k;
             for (int unsigned w = 0; w < NUM_WARPS; w++) begin
                 if (wsel_q[w]) begin
-                    diag_q[w] <= dg_arr_q[w] ? issue_pkg::ISO_AT_BARRIER
-                                             : issue_pkg::ISO_ISSUED;
+                    // A grid arrival reports AT_GBARRIER for the same reason a
+                    // barrier arrival reports AT_BARRIER: the warp both issued
+                    // and parked, and that is the sim's label for the cycle.
+                    // The two arrival bits are disjoint — one instruction wins
+                    // the slot — so the priority between them is a tie-break
+                    // that never happens.
+                    if (dg_arr_q[w]) begin
+                        diag_q[w] <= issue_pkg::ISO_AT_BARRIER;
+                    end else if (dg_garr_q[w]) begin
+                        diag_q[w] <= issue_pkg::ISO_AT_GBARRIER;
+                    end else begin
+                        diag_q[w] <= issue_pkg::ISO_ISSUED;
+                    end
                 end else begin
                     diag_q[w] <= dg_outc_q[w];
                 end

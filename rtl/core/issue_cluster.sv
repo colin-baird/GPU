@@ -161,6 +161,15 @@ module issue_cluster #(
     input  logic                                   lch_valid,
     input  logic [NUM_WARPS-1:0]                   lch_warps,
 
+    // ---- §4.9.1 grid-barrier plane (wires to `warp_scheduler`) ------------
+    // `gbar_all_arrived_q` REGISTERED forward out (every resident warp parked
+    // on the grid plane); `gbar_release` REGISTERED forward in (the sync
+    // node's grant, which clears the plane atomically). This node adds no
+    // logic to either — the drain half of §4.9.1's ready condition is
+    // `sm_top`'s, where the §6.5 predicates live.
+    output logic                                   gbar_all_arrived_q,
+    input  logic                                   gbar_release,
+
     // ---- §6.4 SM identity straps in ---------------------------------------
     // Constant per instance (soc_top ties sm_id to the instance index);
     // passed through to `alu_unit`'s CSR constant mux.
@@ -521,6 +530,8 @@ module issue_cluster #(
         .set_prev_reg_q            (set_prev_reg_q),
         .lch_valid                 (lch_valid),
         .lch_warps                 (lch_warps),
+        .gbar_all_arrived_q        (gbar_all_arrived_q),
+        .gbar_release              (gbar_release),
         .is_valid_q                (is_valid_q),
         .is_bundle_q               (is_bundle_q),
         .tmrow_q                   (tmrow_q),

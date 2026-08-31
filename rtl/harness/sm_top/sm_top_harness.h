@@ -210,6 +210,17 @@ public:
 
     // One clock cycle, with the Avalon slave driven and every standing
     // invariant checked.
+    //
+    // IT ALSO PLAYS THE GRID BARRIER'S PLATFORM (§4.9.1). A standalone SM has
+    // no sync node, so this harness is the node: when it observes `gbar_ready_q`
+    // it drives `gbar_release` on the following cycle, which is exactly the
+    // num_sms == 1 self-release — an SM that is the whole machine grants
+    // itself the release, the same rule `TimingModel::run()` follows on the
+    // simulator side. Doing it here rather than in a caller gives every
+    // consumer of this class (the harness smoke, the runner's RTL backend, the
+    // multi-launch runner) the semantics with no RTL special case and no
+    // per-caller wiring. The arm/re-arm follows the node's: one grant per
+    // ready, and no second grant until ready has been seen low again.
     void step();
 
     // Steps until §6.5's termination stands, a panic latches, or the budget
@@ -245,6 +256,9 @@ public:
     // composition has for programs that touch no memory.
     uint64_t avalon_reads() const { return avalon_reads_; }
     uint64_t avalon_writes() const { return avalon_writes_; }
+    // How many §4.9.1 grid-barrier releases this harness granted — one per
+    // `GBARRIER` the kernel executed, since a single SM's join is itself.
+    uint64_t gbar_releases() const { return gbar_releases_; }
     bool avalon_commanded() const { return (avalon_reads_ + avalon_writes_) != 0; }
 
     // Escape hatch for a caller that needs a face this class does not expose.
@@ -290,6 +304,12 @@ private:
     uint32_t write_beat_ = 0;
     bool launched_ = false;
     bool program_loaded_ = false;
+    // §4.9.1's self-release state (see `step()`): `gbar_pending_` is the grant
+    // to drive on the next cycle, `gbar_armed_` the node's one-grant-per-epoch
+    // handshake.
+    bool gbar_pending_ = false;
+    bool gbar_armed_ = true;
+    uint64_t gbar_releases_ = 0;
     PanicRecord panic_;
     std::string invariant_error_;
 };

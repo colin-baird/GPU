@@ -323,8 +323,9 @@ package issue_pkg;
     // L3 lockstep. This enum is observability only — no gate reads it.
     //
     // The values in scan order: the warp is off (INACTIVE) or parked at a
-    // barrier (AT_BARRIER); it has no candidate (BUFFER_EMPTY); it is in a
-    // branch shadow (BRANCH_SHADOW); its candidate has a RAW/WAW conflict
+    // barrier (AT_BARRIER for §4.9's intra-SM plane, AT_GBARRIER for §4.9.1's
+    // grid plane); it has no candidate (BUFFER_EMPTY); it is in a branch
+    // shadow (BRANCH_SHADOW); its candidate has a RAW/WAW conflict
     // (SCOREBOARD); a counter hold is unmet (AT_TWAIT / AT_CPWAIT); a
     // structural resource refuses it (the UNIT_BUSY_* family, plus
     // LSU_OUTSTANDING for a warp whose own memory budget — not the unit — is
@@ -338,10 +339,10 @@ package issue_pkg;
     // path is quiescent, so a warp's staging SHSTs are in the banks before its
     // own operand fetch reads them. The functional model applies stores at
     // issue, so the timing model has no such gate and no counterpart code —
-    // which is exactly why this value is APPENDED at 18 rather than inserted:
-    // 0..17 stay value-for-value with `SchedulerIssueOutcome`, and a captured
-    // 18 says "a gate the timing model does not have refused this warp"
-    // instead of impersonating one that it does.
+    // which is exactly why this value is APPENDED past the mirror rather than
+    // inserted: 0..18 stay value-for-value with `SchedulerIssueOutcome`, and a
+    // captured 19 says "a gate the timing model does not have refused this
+    // warp" instead of impersonating one that it does.
     typedef enum logic [4:0] {
         ISO_INACTIVE           = 5'd0,
         ISO_BUFFER_EMPTY       = 5'd1,
@@ -356,12 +357,13 @@ package issue_pkg;
         ISO_UNIT_BUSY_TENSOR   = 5'd10,
         ISO_UNIT_BUSY_COPY     = 5'd11,
         ISO_AT_BARRIER         = 5'd12,
-        ISO_AT_TWAIT           = 5'd13,
-        ISO_AT_CPWAIT          = 5'd14,
-        ISO_TMEM_PORT_PARITY   = 5'd15,
-        ISO_READY_NOT_SELECTED = 5'd16,
-        ISO_ISSUED             = 5'd17,
-        ISO_SMEM_STORE_DRAIN   = 5'd18
+        ISO_AT_GBARRIER        = 5'd13,
+        ISO_AT_TWAIT           = 5'd14,
+        ISO_AT_CPWAIT          = 5'd15,
+        ISO_TMEM_PORT_PARITY   = 5'd16,
+        ISO_READY_NOT_SELECTED = 5'd17,
+        ISO_ISSUED             = 5'd18,
+        ISO_SMEM_STORE_DRAIN   = 5'd19
     } issue_outcome_e;
 
     localparam int OUTCOME_W = 5;

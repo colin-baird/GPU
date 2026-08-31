@@ -1,5 +1,7 @@
 // soc_top — the multi-SM machine as one hierarchy node: NUM_SMS complete
-// `sm_top` instances and NOTHING else. THIS NODE IS WIRES ONLY.
+// `sm_top` instances plus the §4.9.1 grid-barrier sync node. THAT NODE IS THE
+// ONLY NON-WIRE LOGIC HERE, and it touches no memory path: it ANDs the per-SM
+// ready-or-retired plane and broadcasts a registered release.
 //
 // THE MEMORY TOPOLOGY IS THE WHOLE DESIGN (spec § Multi-SM). There is no
 // inter-SM fabric and no memory interconnect: each SM's §5.6.1 Avalon-MM
@@ -9,8 +11,17 @@
 // states — same-address ordering, in-order read returns, the write-buffer
 // screen — holds per port exactly as on a single SM; nothing here merges,
 // arbitrates, or reorders. Cross-SM memory semantics are therefore exactly
-// what §5.4 grants: nothing, within a launch, beyond the launch-boundary
-// model (§6.5: all-SMs-DONE join, each SM's drain contract).
+// what §5.4 grants per EPOCH — an epoch running from launch, or from a
+// `GBARRIER` release, to the next release or the launch's end (§6.8).
+//
+// THE ONE PIECE OF CROSS-SM LOGIC (§4.9.1, §6.8). `gbar_sync_node` joins the
+// grid barrier: every SM's `gbar_ready_q` (all resident warps parked on the grid
+// plane AND that SM drained) and its retired drop-out (`all_inactive` AND that
+// SM's own drain — §4.9.1's DONE, not bare residency) go
+// in, and one registered release pulse comes back out to every SM, where it
+// clears the arrival plane and flash-invalidates the L1 as one event. Nothing
+// about it carries or arbitrates memory traffic; §5.6.1's per-port properties
+// are untouched.
 //
 // THE LOAD FACES ARE BROADCAST. One kernel image, one SFU image, one
 // argument set, one launch PC and warp mask serve every SM — per-SM
@@ -104,6 +115,15 @@ module soc_top #(
     output logic [NUM_SMS-1:0]                     any_outstanding_lsu,
 
     // =====================================================================
+    // Per-SM grid-barrier ready plane out (§4.9.1) — observability
+    // =====================================================================
+    // The node's own input, re-exported so the harness can watch the join
+    // (a machine that hangs at a grid barrier is distinguishable from one
+    // that hangs anywhere else by exactly this plane). No consumer in the
+    // design reads it back.
+    output logic [NUM_SMS-1:0]                     gbar_ready_q,
+
+    // =====================================================================
     // Per-SM panic report out (§4.8.1)
     // =====================================================================
     output logic [NUM_SMS-1:0]                     pf_valid_q,
@@ -141,6 +161,27 @@ module soc_top #(
     if (BAD_NUM_SMS != 0) begin : g_num_sms_guard
         $error("soc_top: NUM_SMS must be in [1, 255]");
     end
+
+    // =====================================================================
+    // The §4.9.1 grid-barrier sync node
+    // =====================================================================
+    logic gbar_release;
+    // §4.9.1's retired arm is ready-or-DONE, and DONE is §6.5's residency AND
+    // drain: `all_inactive` rises at the ECALL's dispatch, several cycles
+    // before a retiring SM's last store reaches memory, so the node ANDs each
+    // SM's own drain conjunction into it.
+    logic [NUM_SMS-1:0] gbar_drained_q;
+
+    gbar_sync_node #(
+        .NUM_SMS (NUM_SMS)
+    ) u_gbar (
+        .clk          (clk),
+        .rst_n        (rst_n),
+        .sm_ready_q   (gbar_ready_q),
+        .sm_inactive  (all_inactive),
+        .sm_drained_q (gbar_drained_q),
+        .release_q    (gbar_release)
+    );
 
     for (genvar s = 0; s < NUM_SMS; s++) begin : g_sm
         /* verilator lint_off PINCONNECTEMPTY */
@@ -190,6 +231,10 @@ module soc_top #(
             .any_outstanding_tensor    (any_outstanding_tensor[s]),
             .any_outstanding_copy      (any_outstanding_copy[s]),
             .any_outstanding_lsu       (any_outstanding_lsu[s]),
+            .gbar_ready_q              (gbar_ready_q[s]),
+            .gbar_drained_q            (gbar_drained_q[s]),
+            // Broadcast: one grant, every SM (`gbar_sync_node`'s header).
+            .gbar_release              (gbar_release),
             .pending_q                 (),
             .outstanding_tensor_q      (),
             .outstanding_copy_q        (),

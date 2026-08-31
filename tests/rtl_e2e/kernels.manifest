@@ -91,3 +91,11 @@ name=s14_cpasync_wbstall  elf=${BUILD_DIR}/tests/rtl_e2e/s14_cpasync_wbstall.elf
 # single SM sm_id reads 0 and num_sms reads 1, both stored with a nonzero
 # bias so an unwritten plane cannot pass.
 name=s15_csr_sm_identity  elf=${BUILD_DIR}/tests/rtl_e2e/s15_csr_sm_identity.elf  warps=2  args=0x29000            dump=0x29000:0x500
+
+# Two GRID barriers on a single SM: the num_sms == 1 self-release path (spec
+# sec 4.9.1) end to end, with eight warps rotating their slices past each
+# barrier so a warp that read its own writes -- or a stale L1 line the
+# release should have invalidated -- produces a different region. The second
+# barrier is the re-arm: a release that fires twice for one epoch, or one lost
+# because the arrival landed on a frozen cycle, hangs here.
+name=s16_gbarrier       elf=${BUILD_DIR}/tests/rtl_e2e/s16_gbarrier.elf       warps=8  args=0x2A000,0x2A400,0x2A800  dump=0x2A400:0x400 dump=0x2A800:0x400

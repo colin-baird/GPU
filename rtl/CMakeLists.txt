@@ -3049,10 +3049,45 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME sm_top TOP sm_top FLIST sm_top.f)
 endif()
 
-# soc_top: NUM_SMS complete sm_top instances, wires only, one external
-# Avalon-MM port plane per SM (no interconnect -- the multi-SM memory
-# topology is static per-SM channel assignment). L0 gate here; the harness
-# and smoke live under rtl/harness/soc_top and rtl/tb/soc_top_harness.
+# --- The grid-barrier join (spec 4.9.1): gbar_sync_node ----------------------
+# The AND over per-SM ready-or-retired and the registered release broadcast --
+# the whole of soc_top's cross-SM logic. Registered as one self-contained
+# appended block (L0 gate + the smoke TB in both X modes), the unit convention.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME gbar_sync_node TOP gbar_sync_node FLIST gbar_sync_node.f)
+    # A wider join changes the reduction, the sticky re-arm record and the
+    # guard's bound together, so that elaboration path must stay clean too.
+    add_rtl_unit(NAME gbar_sync_node_eight TOP gbar_sync_node
+                 FLIST gbar_sync_node.f VFLAGS -GNUM_SMS=8)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # SMOKE coverage only (rtl/CLAUDE.md's settle-first rule -- the grid
+    # barrier is inside its exploration window): the expectations are
+    # hand-derived from spec 4.9.1 and the module header, never from the DUT
+    # and never from the simulator. The full ladder (directed L1 + SVA, L2
+    # replay, L3 lockstep against the sim's epoch rotation) is owed at settle.
+    # Both X modes (rule 5).
+    rtl_read_filelist(_GBAR_FILES gbar_sync_node.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_gbar tb_rtl_gbar_sync_node_x${xmode})
+        add_executable(${_tb_gbar} tb/gbar_sync_node/tb_gbar_sync_node.cpp)
+        target_link_libraries(${_tb_gbar} PRIVATE catch_main)
+        verilate(${_tb_gbar}
+                 SOURCES ${_GBAR_FILES}
+                 TOP_MODULE gbar_sync_node
+                 PREFIX Vgbar_sync_node
+                 VERILATOR_ARGS -Wall --assert -GNUM_SMS=2
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_gbar_sync_node_x${xmode} COMMAND ${_tb_gbar})
+    endforeach()
+endif()
+
+# soc_top: NUM_SMS complete sm_top instances plus the spec 4.9.1 grid-barrier
+# sync node (its only non-wire logic), one external Avalon-MM port plane per
+# SM (no interconnect -- the multi-SM memory topology is static per-SM channel
+# assignment). L0 gate here; the harness and smoke live under
+# rtl/harness/soc_top and rtl/tb/soc_top_harness.
 if(BUILD_TESTS)
     add_rtl_unit(NAME soc_top TOP soc_top FLIST soc_top.f)
 endif()

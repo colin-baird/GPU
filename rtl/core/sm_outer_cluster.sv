@@ -172,6 +172,12 @@ module sm_outer_cluster #(
     input  logic [31:0]                            lch_pc,
     input  logic [NUM_WARPS-1:0]                   lch_warps,
 
+    // ---- §4.9.1 grid-barrier plane (wires to `issue_cluster`) -------------
+    // The scheduler's SM-local all-arrived predicate out and the sync node's
+    // release grant in, both REGISTERED forward and both pure wires here.
+    output logic                                   gbar_all_arrived_q,
+    input  logic                                   gbar_release,
+
     // ---- §6.4 SM identity straps in (constant per instance) ---------------
     input  logic [7:0]                             sm_id,
     input  logic [7:0]                             num_sms,
@@ -574,6 +580,8 @@ module sm_outer_cluster #(
         .fl_flush                  (fl_flush),
         .lch_valid                 (lch_valid),
         .lch_warps                 (lch_warps),
+        .gbar_all_arrived_q        (gbar_all_arrived_q),
+        .gbar_release              (gbar_release),
         .sm_id                     (sm_id),
         .num_sms                   (num_sms),
         .pl_we                     (pl_we),

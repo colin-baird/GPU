@@ -57,6 +57,10 @@ module ws_sb_pair #(
     output logic [31:0]                            ar_imm,
     input  logic                                   lch_valid,
     input  logic [NUM_WARPS-1:0]                   lch_warps,
+    // §4.9.1's grid-barrier faces, exported as this node's own so the TB can
+    // drive the release and read the SM-local all-arrived predicate.
+    output logic                                   gbar_all_arrived_q,
+    input  logic                                   gbar_release,
     input  logic                                   panic_issue_inhibit,
     input  logic                                   fl_flush,
 
@@ -191,6 +195,8 @@ module ws_sb_pair #(
         .ar_imm                    (ar_imm),
         .lch_valid                 (lch_valid),
         .lch_warps                 (lch_warps),
+        .gbar_all_arrived_q        (gbar_all_arrived_q),
+        .gbar_release              (gbar_release),
         .panic_issue_inhibit       (panic_issue_inhibit),
         .fl_flush                  (fl_flush),
         .dv_busy_q                 (dv_busy_q),

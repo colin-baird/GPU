@@ -38,6 +38,14 @@ module sm_top_synth (
     input  logic                                   panic_issue_inhibit,
     input  logic                                   fl_flush,
 
+    // §4.9.1's two grid-barrier faces. They are CONTROL-PLANE boundary, not
+    // observability: the ready is what the sync node reduces and the release
+    // is what clears the arrival plane and the L1 valid vector, so both stay
+    // real pins here — trimming either would delete the plane behind it.
+    output logic                                   gbar_ready_q,
+    output logic                                   gbar_drained_q,
+    input  logic                                   gbar_release,
+
     output logic                                   avl_read,
     output logic                                   avl_write,
     output logic [lsu_pkg::ADDR_W-1:0]             avl_address,
@@ -119,6 +127,9 @@ module sm_top_synth (
         .any_outstanding_tensor    (any_outstanding_tensor),
         .any_outstanding_copy      (any_outstanding_copy),
         .any_outstanding_lsu       (any_outstanding_lsu),
+        .gbar_ready_q              (gbar_ready_q),
+        .gbar_drained_q            (gbar_drained_q),
+        .gbar_release              (gbar_release),
         .pending_q                 (pending_q),
         .outstanding_tensor_q      (outstanding_tensor_q),
         .outstanding_copy_q        (outstanding_copy_q),
