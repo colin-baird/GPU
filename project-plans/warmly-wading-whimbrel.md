@@ -41,12 +41,16 @@
   endpoints), and `host_data_bridge`'s burst chopper closes IN the 450 MHz domain at +0.398 —
   A-I6 made physical on the deployment fabric generation. `prim_ram_sdp_dc` maps to LUTRAM by
   attribute; soc_csr/load_bridge/load_router/hbm_port_mux census-clean (the mux is 5 FFs exact).
-  The composed `cl_core` two-clock fit is IN FLIGHT (pre-registered capacity risk: ~95 % of the
-  stand-in device; a route failure there is informative, not an RTL failure — the target is the
-  far larger VU47P).
-- **Next**: harvest the composed `cl_core` fit, then Track D (vendor CL wrapper, HDK flow) — the
-  wrapper now reduces to the shell, the HBM IP + MMCM, and stock width-conversion into the data
-  window.
+  **The composed `cl_core` two-clock fit is HARVESTED — F5 is COMPLETE, 8/8**: the whole F2
+  custom logic routes as one netlist on the stand-in part (188,712 LUT = 87.0 % of the xcku5p,
+  0 unrouted; the ~95 % pre-registered risk resolved clean), the differential census exact
+  (bram 294 / dsp 564 = the soc_top round — the F2 apparatus adds zero block storage and zero
+  DSP, +7,483 LUT under the unit probes' standalone sum), `axi_clk` −0.034 over 10 endpoints at
+  87 % device pressure, and the slow domain's −0.683 led entirely by known SM memory-path
+  families under placement spread — no F2 logic in the 5,000-path worst set. 250 MHz on the
+  6×-larger VU47P is D2's SLR-pblock floorplanning question.
+- **Next**: Track D (vendor CL wrapper, HDK flow) — the wrapper now reduces to the shell, the
+  HBM IP + MMCM, and stock width-conversion into the data window.
 
 ## Goal
 
