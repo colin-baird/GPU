@@ -1,5 +1,15 @@
 # surely-reordering-sanderling — the per-SM multi-channel port splitter (`mem_port_splitter`)
 
+**CLOSED 2026-08-31.** Every work package landed: the unit + soc integration +
+skewed harness (commit `266996f`, full suite green, both soc diff gates
+`mismatched=0` under channel skew), the spec/platform/registry docs, both
+tier-2 fits harvested with the census exact and zero splitter paths in the
+composed worst families (`203a46e`), and the window-closing L1 ladder rebuild
+(SVA checker + directed suite + 7 mutation arms, zero-yield — the Test-Yield
+Log entry of 2026-08-31). L2/L3 are N/A by construction (no sim counterpart).
+Current state lives in `resources/project_status.md`; this document is the
+design-history record.
+
 **Scope:** the committed later step of the multi-SM memory topology
 (`resources/aws_f2_target.md`, spec §6.8 RTL note) — the external per-SM 1:C
 splitter at `soc_top`'s port seam that routes whole bursts by address across C
@@ -156,9 +166,12 @@ golden model is a trivial issue-order queue.
   while stalled; the skid never overwrites a held entry; upstream
   `waitrequest` asserted exactly when the target skid or admission gate
   blocks.
-- **P-WCNT**: counter += final-beat launches, −= completion pulses, never
-  negative (fatal assert), never exceeds `MAX_OUTSTANDING_WR`; admission gate
-  holds writes (and only writes) at the bound.
+- **P-WCNT**: counter += burst admissions (amended at implementation from
+  this plan's original final-beat-launch form — admission counting lets the
+  gate bound the counter exactly and is the stricter drain term; the spec
+  §6.8 note and the unit header carry the rationale), −= completion pulses,
+  never negative (fatal assert), never exceeds `MAX_OUTSTANDING_WR`;
+  admission gate holds writes (and only writes) at the bound.
 - **P-IDLE** (I4): `idle` ⇔ skids empty ∧ ticket FIFO empty ∧ counter zero ∧
   no burst mid-flight on either side; `idle` never glitches high while
   anything is outstanding.

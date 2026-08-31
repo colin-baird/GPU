@@ -236,7 +236,7 @@ if(BUILD_TESTS)
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         foreach(_unit IN ITEMS tensor_cmd_fe tensor_stage tensor_seq tensor_drain
-                              mem_bus_wrapper lsu_mem_if)
+                              mem_bus_wrapper lsu_mem_if mem_port_splitter)
             add_test(NAME rtl_mutant_drift_${_unit}
                      COMMAND ${Python3_EXECUTABLE}
                              ${CMAKE_CURRENT_SOURCE_DIR}/tb/mutant_drift_guard.py
@@ -3104,12 +3104,21 @@ if(BUILD_TESTS)
 endif()
 
 if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
-    # SMOKE coverage only (rtl/CLAUDE.md's settle-first rule -- the splitter
-    # opens its own exploration window). Every expectation is hand-derived
-    # from spec 5.6.1 and the module's stated invariants I1-I4, never read off
-    # the DUT and never off the simulator; the module has no sim counterpart
-    # at all. The full ladder (directed L1 + SVA over the property list, L2
-    # replay, L3 lockstep) is owed at settle. Both X modes (rule 5).
+    # The bring-up smoke sweep, kept beside the directed suite below. Every
+    # expectation is hand-derived from spec 5.6.1, 6.8 and the module's stated
+    # invariants I1-I4, never read off the DUT and never off the simulator; the
+    # module has no sim counterpart at all. Both X modes (rule 5).
+    #
+    # The SVA checker is bound in here too: the smoke's storm-mode slave models
+    # reach latency skews the directed scenarios do not, and every property in
+    # the checker is an every-cycle invariant that should hold under them.
+    set(SPLITTER_SVA
+        ${CMAKE_CURRENT_SOURCE_DIR}/formal/mem_port_splitter_sva.sv
+        ${CMAKE_CURRENT_SOURCE_DIR}/formal/mem_port_splitter_bind.sv
+        ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_reg_sva.sv
+        ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_reg_bind.sv
+        ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_ram_sva.sv
+        ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_ram_bind.sv)
     rtl_read_filelist(_SPLIT_FILES mem_port_splitter.f)
     foreach(xmode IN ITEMS 0 unique)
         set(_tb_split tb_rtl_mem_port_splitter_x${xmode})
@@ -3120,13 +3129,119 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
         # CH_SEL_LSB=7 is the tightest legal map (one line per stripe), which
         # is what makes a short directed stimulus span all four channels.
         verilate(${_tb_split}
-                 SOURCES ${_SPLIT_FILES}
+                 SOURCES ${_SPLIT_FILES} ${SPLITTER_SVA}
                  TOP_MODULE mem_port_splitter
                  PREFIX Vmem_port_splitter
                  VERILATOR_ARGS -Wall --assert -GNUM_CHANNELS=4 -GCH_SEL_LSB=7
                                 --x-assign ${xmode} --x-initial ${xmode})
         add_test(NAME rtl_tb_mem_port_splitter_x${xmode} COMMAND ${_tb_split})
     endforeach()
+
+    # The directed L1 suite for the settled splitter: the claims the smoke
+    # sweep only checked as streams -- the presenter's cut-through latency and
+    # its work-conserving rate stated against absolute cycles, a younger read
+    # on a fast channel held behind an older ticket, a stalled channel that
+    # holds its command without blocking another, the admission gate walked to
+    # its bound with reads still flowing past it, and the guaranteed-accept
+    # worst case (MAX_READ_IDS-1 lines buffered in ONE beat FIFO). The bench
+    # additionally checks up_waitrequest, the staged command, routing and
+    # `idle` as equalities on EVERY cycle of every scenario.
+    #
+    # Two elaborations in one binary: the four-channel soc shape and the
+    # degenerate single-channel build the parameter list declares legal, whose
+    # decode folds to a constant and whose reorder core never reorders. The SVA
+    # checker is bound into both. Both X modes (rule 5).
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_splitd tb_rtl_mem_port_splitter_directed_x${xmode})
+        add_executable(${_tb_splitd}
+                       tb/mem_port_splitter/tb_mem_port_splitter_directed.cpp)
+        target_link_libraries(${_tb_splitd} PRIVATE catch_main)
+        target_include_directories(${_tb_splitd} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_port_splitter)
+        verilate(${_tb_splitd}
+                 SOURCES ${_SPLIT_FILES} ${SPLITTER_SVA}
+                 TOP_MODULE mem_port_splitter
+                 PREFIX Vmem_port_splitter
+                 VERILATOR_ARGS -Wall --assert -GNUM_CHANNELS=4 -GCH_SEL_LSB=7
+                                --x-assign ${xmode} --x-initial ${xmode})
+        verilate(${_tb_splitd}
+                 SOURCES ${_SPLIT_FILES} ${SPLITTER_SVA}
+                 TOP_MODULE mem_port_splitter
+                 PREFIX Vmem_port_splitter_one
+                 VERILATOR_ARGS -Wall --assert -GNUM_CHANNELS=1 -GCH_SEL_LSB=7
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_mem_port_splitter_directed_x${xmode}
+                 COMMAND ${_tb_splitd})
+    endforeach()
+
+    # The L1 mutation gate. Each arm builds a deliberately broken copy of the
+    # unit (tb/mem_port_splitter/mutants/) against the SAME scenarios and
+    # requires the named one to FAIL -- without these, a suite that checked
+    # nothing would look exactly like a suite that checked everything. No SVA is
+    # bound in: the question is whether the SCENARIO catches the defect, and a
+    # bound property aborting first would not answer it.
+    set(SPLITTER_MUT_FILES ${_SPLIT_FILES})
+    list(REMOVE_ITEM SPLITTER_MUT_FILES
+         ${CMAKE_CURRENT_SOURCE_DIR}/core/mem_port_splitter.sv)
+    list(APPEND SPLITTER_MUT_FILES
+         ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_port_splitter/mutants/mem_port_splitter_mut.sv)
+    # Each arm names the scenario that expresses its own clause. NO_WR_HOLD,
+    # ADMIT_EVERY_BEAT and IDLE_NO_WR share the gate scenario, one clause each:
+    # it is the only place completions are withheld, which is what makes the
+    # bound, the counted quantity and the drain term observable at all.
+    set(SPLITTER_MUTATIONS CH_DECODE_SHIFT SKID_ROOM_ANY NO_WR_HOLD
+                           ADMIT_EVERY_BEAT PRESENT_ANY_CHANNEL
+                           TICKET_POP_EARLY IDLE_NO_WR)
+    set(SPLITTER_MUT_SCENARIOS
+        "MemPortSplitter: a stalled channel holds its command and never blocks another channel (mutant)"
+        "MemPortSplitter: a stalled channel holds its command and never blocks another channel (mutant)"
+        "MemPortSplitter: the write-admission gate holds only a new burst at the bound and never a read (mutant)"
+        "MemPortSplitter: the write-admission gate holds only a new burst at the bound and never a read (mutant)"
+        "MemPortSplitter: a later read on a fast channel never overtakes an older one (mutant)"
+        "MemPortSplitter: forty-four beats buffered on one channel behind an older ticket are all presented in order (mutant)"
+        "MemPortSplitter: the write-admission gate holds only a new burst at the bound and never a read (mutant)")
+    list(LENGTH SPLITTER_MUTATIONS _split_mut_n)
+    math(EXPR _split_mut_last "${_split_mut_n} - 1")
+    foreach(_i RANGE ${_split_mut_last})
+        list(GET SPLITTER_MUTATIONS ${_i} _mut)
+        list(GET SPLITTER_MUT_SCENARIOS ${_i} _scenario)
+        string(TOLOWER ${_mut} _mut_lc)
+        set(_tb tb_rtl_mem_port_splitter_mut_${_mut_lc})
+        add_executable(${_tb} tb/mem_port_splitter/tb_mem_port_splitter_mutant.cpp)
+        target_link_libraries(${_tb} PRIVATE catch_main)
+        target_include_directories(${_tb} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_port_splitter)
+        verilate(${_tb}
+                 SOURCES ${SPLITTER_MUT_FILES}
+                 TOP_MODULE mem_port_splitter_mut
+                 PREFIX Vmem_port_splitter_mut
+                 VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS} -DMUT_${_mut}
+                                -GNUM_CHANNELS=4 -GCH_SEL_LSB=7)
+        add_test(NAME rtl_tb_mem_port_splitter_mutate_${_mut_lc}
+                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tb/tensor_cmd_fe/expect_tb_failure.sh
+                         $<TARGET_FILE:${_tb}> ${_scenario})
+    endforeach()
+
+    # The mutants' baseline: the same copy with NO mutation define, which is
+    # behaviorally the unit. It must PASS the same scenarios -- otherwise a
+    # mutation arm's failure could be copy drift rather than the defect the arm
+    # exists to inject, and every expect-fail above would be vacuous.
+    add_executable(tb_rtl_mem_port_splitter_mut_baseline
+                   tb/mem_port_splitter/tb_mem_port_splitter_mutant.cpp)
+    target_link_libraries(tb_rtl_mem_port_splitter_mut_baseline PRIVATE catch_main)
+    target_include_directories(tb_rtl_mem_port_splitter_mut_baseline PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common
+        ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_port_splitter)
+    verilate(tb_rtl_mem_port_splitter_mut_baseline
+             SOURCES ${SPLITTER_MUT_FILES}
+             TOP_MODULE mem_port_splitter_mut
+             PREFIX Vmem_port_splitter_mut
+             VERILATOR_ARGS -Wall ${RTL_MUT_WAIVERS}
+                            -GNUM_CHANNELS=4 -GCH_SEL_LSB=7)
+    add_test(NAME rtl_tb_mem_port_splitter_mutant_baseline
+             COMMAND tb_rtl_mem_port_splitter_mut_baseline)
 endif()
 
 # soc_top: NUM_SMS complete sm_top instances plus the spec 4.9.1 grid-barrier
