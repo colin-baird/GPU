@@ -181,21 +181,13 @@ add_cells_to_pblock pblock_CL_SLR0 [get_cells [list \
 
 ###############################################################################
 # The CDC clock groups -- this file replaces small_shell_cl_pnr_user.xdc when
-# copied in, so it must carry the same block that file does (see that file's
-# header for why implementation, not synthesis, is where these provably
-# bind: the OOC synth stage cannot see the MMCM's output clock).
+# copied in, so it must carry the same block that file does. STRAIGHT-LINE
+# ONLY: read_xdc's parser rejects `if` with a CRITICAL WARNING and skips the
+# block, so a guarded constraint here is an inert one; the non-quiet
+# get_clocks is the loud-failure guard (see the no-floorplan file's header
+# for the full story).
 ###############################################################################
-set cl_fast_clk [get_clocks -quiet clk_out1_cl_hbm_mmcm]
-if {[llength $cl_fast_clk] == 0} {
-  set cl_fast_clk [get_clocks -quiet -of_objects \
-      [get_pins -quiet -hierarchical -regexp {.*/HBM_WRAPPER_I/HBM_MMCM_I/.*CLKOUT0}]]
-}
-if {[llength $cl_fast_clk] == 0} {
-  send_msg_id {cl_gpu_soc-pnr 1-1} ERROR \
-      "450 MHz MMCM output clock not found: the CDC clock groups would be silently absent and every async-FIFO crossing would be timed synchronously"
-} else {
-  set_clock_groups -asynchronous \
-      -group [get_clocks clk_main_a0] \
-      -group [get_clocks clk_hbm_ref] \
-      -group $cl_fast_clk
-}
+set_clock_groups -asynchronous \
+    -group [get_clocks clk_main_a0] \
+    -group [get_clocks clk_hbm_ref] \
+    -group [get_clocks clk_out1_cl_hbm_mmcm]
