@@ -65,6 +65,18 @@ Changes that passed regression but have not yet received targeted test coverage.
   deployment elaboration by any toolchain) and on the XSIM shell-wiring smoke
   (`verif/tests/test_gpu_smoke.sv`); the first DCP round also settles whether the stub port
   shapes matched the generated IP netlists.
+- **First 2-SM DCP round (2026-09-01): flow plumbing PROVEN, timing round VOID.** The whole flow
+  ran end to end on the real `xcvu47p` — elaboration at 2 SMs, IP stitching, PR link into the
+  shell checkpoint, route, AFI tarball — with the census reconciling against the xcku5p composed
+  fit (201,261 LUT / 298 BRAM / 564 DSP whole-design including the shell partition; DSP exactly
+  equal, zero inference surprises). The timing result was discarded: the CDC clock groups were
+  silently absent at implementation (the synthesis-stage XDC's guarded lookups cannot see inside
+  the black-boxed MMCM, so they no-op'd), ~120K impossible 450↔250 crossings were timed at a
+  0.44 ns requirement, and a checkpoint re-analysis with the groups applied showed both domains
+  wrecked intra-clock by the distorted place-and-route (−3.2 ns at 15 % utilization, where the
+  same logic closes on the smaller xcku5p). The groups now live in the pnr-stage constraint
+  files with a hard ERROR on lookup failure; the rebuilt 2-SM round is the constraint fix's
+  validation gate before the 8-SM round spends its hours.
 - **Test priority:** high (shell wiring is exactly what a paid F2 hour must not be spent
   debugging; the DCP + XSIM rounds are the coverage).
 

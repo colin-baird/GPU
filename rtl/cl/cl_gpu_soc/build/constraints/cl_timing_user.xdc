@@ -82,6 +82,13 @@ if {[llength $ddr_ram_clk] > 0 && [llength $ddr_rd_do] > 0} {
 # through an async FIFO or a reset synchronizer. Declaring the groups is what
 # keeps the tool from trying to time a 250-to-450 launch/capture that the RTL
 # never relies on. This is the HDK example's grouping, unchanged.
+#
+# BEST-EFFORT AT THIS STAGE ONLY. At out-of-context CL synthesis the MMCM is
+# a black box, so the generated-clock lookup above can miss and this block
+# then groups only the two shell clocks. The AUTHORITATIVE application is the
+# same group block in small_shell_cl_pnr_user.xdc, read at implementation
+# where the stitched netlist provably carries the MMCM's output clock and a
+# miss is an ERROR rather than a quiet no-op.
 set cl_async_groups {}
 if {[llength $cl_clk_main] > 0} {
   lappend cl_async_groups "-group $cl_clk_main"

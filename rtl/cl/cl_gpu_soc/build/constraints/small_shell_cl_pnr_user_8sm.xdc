@@ -2,9 +2,10 @@
 # The 8-SM floorplan for cl_gpu_soc on small_shell.
 #
 # NOT READ BY THE FLOW AS IT STANDS. The flow reads
-# ${SHELL_MODE}_cl_pnr_user.xdc, i.e. small_shell_cl_pnr_user.xdc, which is
-# deliberately empty. To build the 8-SM shape with this floorplan, copy this
-# file over that one:
+# ${SHELL_MODE}_cl_pnr_user.xdc, i.e. small_shell_cl_pnr_user.xdc, which
+# carries no floorplan (only the CDC clock groups every build needs — see its
+# header). To build the 8-SM shape with this floorplan, copy this file over
+# that one:
 #
 #     cp build/constraints/small_shell_cl_pnr_user_8sm.xdc \
 #        build/constraints/small_shell_cl_pnr_user.xdc
@@ -177,3 +178,24 @@ add_cells_to_pblock pblock_CL_SLR0 [get_cells [list \
 #     SLR0 rides these, and pinning them would defeat the point.
 #   WRAPPER/CL/AXI4_REG_SLC_PCIS_0/_1 -- the dma_pcis descent, same reason.
 #   WRAPPER/CL/SH_DDR -- no controller is built at DDR_PRESENT = 0.
+
+###############################################################################
+# The CDC clock groups -- this file replaces small_shell_cl_pnr_user.xdc when
+# copied in, so it must carry the same block that file does (see that file's
+# header for why implementation, not synthesis, is where these provably
+# bind: the OOC synth stage cannot see the MMCM's output clock).
+###############################################################################
+set cl_fast_clk [get_clocks -quiet clk_out1_cl_hbm_mmcm]
+if {[llength $cl_fast_clk] == 0} {
+  set cl_fast_clk [get_clocks -quiet -of_objects \
+      [get_pins -quiet -hierarchical -regexp {.*/HBM_WRAPPER_I/HBM_MMCM_I/.*CLKOUT0}]]
+}
+if {[llength $cl_fast_clk] == 0} {
+  send_msg_id {cl_gpu_soc-pnr 1-1} ERROR \
+      "450 MHz MMCM output clock not found: the CDC clock groups would be silently absent and every async-FIFO crossing would be timed synchronously"
+} else {
+  set_clock_groups -asynchronous \
+      -group [get_clocks clk_main_a0] \
+      -group [get_clocks clk_hbm_ref] \
+      -group $cl_fast_clk
+}

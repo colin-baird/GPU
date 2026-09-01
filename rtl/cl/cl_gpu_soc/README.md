@@ -110,11 +110,15 @@ cd $CL_DIR/build/scripts
 
 ### Floorplan
 
-`build/constraints/small_shell_cl_pnr_user.xdc` is the file the flow reads and
-it is **empty**: the plumbing-proof build runs with no user floorplan, so the
-first numbers measure the tool's own placement. The 8-SM floorplan is
-`small_shell_cl_pnr_user_8sm.xdc`; copy it over the empty file for that build
-and restore the empty file afterwards.
+`build/constraints/small_shell_cl_pnr_user.xdc` is the file the flow reads at
+implementation and it carries **no floorplan** — only the CDC clock groups,
+which must live here rather than in the synthesis-stage timing file (see its
+header: at out-of-context synthesis the MMCM is a black box, the guarded
+lookups no-op, and a routed checkpoint without the groups times every
+async-FIFO crossing synchronously and lets ~120K impossible cross-domain
+paths distort place-and-route). The 8-SM floorplan is
+`small_shell_cl_pnr_user_8sm.xdc`, which carries the same clock-group block;
+copy it over the no-floorplan file for that build and restore it afterwards.
 
 ### SM count
 

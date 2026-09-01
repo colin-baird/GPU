@@ -98,3 +98,4 @@ rtl/synth/probes/sm_top/lanes/out*/
 /rtl/cl/*/verif/sim/
 /rtl/cl/*/verif/scripts/*.log
 /rtl/cl/*/verif/scripts/*.jou
+rtl/cl/cl_gpu_soc/results/
