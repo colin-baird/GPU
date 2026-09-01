@@ -60,7 +60,9 @@ rtl/                       Synthesizable SystemVerilog SM (RTL effort; rtl/CLAUD
                            tree contract, resources/rtl_coding_standard.md the style guide).
                            prim/ = device-primitive wrappers, common/ = generic building
                            blocks, core/ = SM logic, tb/ = Verilator TBs, formal/ = SVA,
-                           synth/probes/ = remote Quartus fit assertions. The tier-1 gates
+                           synth/probes/ = remote Quartus fit assertions, cl/ = AWS F2
+                           custom-logic packages (stock HDK CL_DIRs -- the one place vendor
+                           IP is instantiated). The tier-1 gates
                            register as CTests (rtl_lint_*, rtl_yosys_smoke_*, rtl_tb_*), so
                            the ordinary check target covers them; the devcontainer ships
                            Verilator/yosys on PATH at /opt/oss-cad-suite/bin

@@ -71,6 +71,14 @@
 //   obligation — L1 validity included — through the one reset path, instead
 //   of duplicating clear logic at launch.
 //
+//   START is additionally gated on `hbm_ready`: the memory behind the §5.6.2
+//   bridges must have finished its own initialization before the first fetch
+//   leaves an SM. A START while the input is low is refused exactly as a
+//   malformed configuration is — sticky CFG_ERR, no state change — so the
+//   host reads one bit (STATUS.HBM_READY) to see why and retries. The block
+//   is deliberately NOT held in reset until then: the control plane must
+//   answer host reads through the whole initialization window.
+//
 // ---------------------------------------------------------------------
 // REGISTER MAP (word-aligned; reads of unmapped addresses return 0, writes
 // to unmapped or read-only addresses are accepted and ignored; config-class
@@ -79,7 +87,8 @@
 //   0x000 CTRL        W   bit0 START, bit1 RESET (RESET wins if both)
 //   0x004 STATUS      R   0 BUSY, 1 DONE, 2 PANIC, 3 RESET_PENDING,
 //                         4 RESET_TIMEOUT*, 5 CFG_ERR*, 6 LOAD_ERR*,
-//                         7 AXI_ERR (live OR of the bridges' sticky flags)
+//                         7 AXI_ERR (live OR of the bridges' sticky flags),
+//                         8 HBM_READY (live, the `hbm_ready` input)
 //                         (* = sticky, cleared when a reset completes)
 //   0x008 NUM_WARPS   RW  launched warp count, 1..NUM_WARPS (§6.2 step 3)
 //   0x00C START_PC    RW
@@ -142,6 +151,14 @@ module soc_csr #(
     input  logic                                   s_rready,
     output logic [31:0]                            s_rdata,
     output logic [1:0]                             s_rresp,
+
+    // =====================================================================
+    // Platform readiness in (LEVEL, already synchronized into this domain by
+    // the composition's wrapper): the external memory's initialization-done.
+    // Read back as STATUS.HBM_READY and required for START. Tied 1 wherever
+    // the memory behind the §5.6.2 planes needs no initialization.
+    // =====================================================================
+    input  logic                                   hbm_ready,
 
     // =====================================================================
     // soc_top control faces out (§6.2's broadcast surface)
@@ -401,6 +418,12 @@ module soc_csr #(
     logic launch_cfg_ok;
     assign launch_cfg_ok = (num_warps_q != 32'd0) && (num_warps_q <= NW_MAX32);
 
+    // Both refusal terms folded: a malformed warp count and a memory that has
+    // not finished initializing are refused identically (sticky CFG_ERR, no
+    // state change), so the FSM reads one predicate.
+    logic launch_allowed;
+    assign launch_allowed = launch_cfg_ok && hbm_ready;
+
     logic preload_last;
     assign preload_last = (plr_q == PLR_LAST) &&
                           ((plw_ext + 32'd1) >= num_warps_q);
@@ -411,7 +434,7 @@ module soc_csr #(
             CS_IDLE: begin
                 if (reset_cmd_q) begin
                     state_d = CS_QUIESCE;
-                end else if (start_cmd_q && launch_cfg_ok) begin
+                end else if (start_cmd_q && launch_allowed) begin
                     state_d = CS_PRELOAD;
                 end
             end
@@ -656,6 +679,7 @@ module soc_csr #(
         status_w[5] = cfg_err_q;
         status_w[6] = load_err_sticky_q;
         status_w[7] = |{bridge_err_q};
+        status_w[8] = hbm_ready;
     end
 
     logic [31:0] rd_mux;
@@ -738,8 +762,12 @@ module soc_csr #(
                         reset_cmd_q <= 1'b1;
                     end else if (w_data_q[0]) begin
                         if (state_q == CS_IDLE) begin
-                            start_cmd_q <= 1'b1;
-                            if (!launch_cfg_ok) begin
+                            // Latch the command and the verdict in the same
+                            // cycle: a refused START must never launch, even
+                            // if launch_allowed (an external level via
+                            // hbm_ready) rises before the FSM re-samples it.
+                            start_cmd_q <= launch_allowed;
+                            if (!launch_allowed) begin
                                 cfg_err_q <= 1'b1;
                             end
                         end else begin

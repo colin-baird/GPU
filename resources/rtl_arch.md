@@ -43,11 +43,15 @@ rtl/harness/           Host-side driver LIBRARIES around a Verilated top -- the 
 rtl/synth/             Vendor flow scripts, probe tops, fit assertions, harvested reports --
                        probes/ = Quartus (Cyclone V, the physical authority), vivado/ = the
                        Xilinx-target peer (not a gate; rtl/CLAUDE.md rule 7)
+rtl/cl/                AWS F2 custom-logic packages, each shaped as a stock HDK CL_DIR. The one
+                       place vendor IP is instantiated -- the shell boundary, the HBM IP and the
+                       AXI register slices around cl_core (rtl/CLAUDE.md rule 2 stops here)
 ```
 
 `.gitkeep` files hold the empty-at-creation directories (`prim/`, `common/`, `core/`, `formal/`,
-`tb/`, `synth/`). `rtl/synth/probes/results/`, `rtl/synth/vivado/results/` and any `build/` directory
-are gitignored -- harvested reports and local CMake scratch, not tracked sources.
+`tb/`, `synth/`). `rtl/synth/probes/results/`, `rtl/synth/vivado/results/`, the HDK flow's output
+directories under `rtl/cl/*/build/` and `rtl/cl/*/verif/sim/`, and any `build/` directory are
+gitignored -- harvested reports, vendor build artifacts and local CMake scratch, not tracked sources.
 
 ---
 
@@ -5209,7 +5213,12 @@ header, exercised by `tb/cl_core/`. The load-bearing pieces:
   that makes RELAUNCH correct — x1..x6 := ARGs, x7..x31 := 0 for every launched warp over the
   broadcast `pl_*` face (§6.3's zero-init is power-up-only in silicon), ~NUM_WARPS×31 cycles;
   LAUNCH is one broadcast `lch_valid` pulse. START is legal ONLY from IDLE (post-reset) — the
-  contract that routes every §6.6 clearing obligation through the one reset path.
+  contract that routes every §6.6 clearing obligation through the one reset path — **and only
+  while the `hbm_ready` input stands**, the external memory's already-synchronized
+  initialization-done, which also reads back as STATUS.HBM_READY (bit 8). Both refusals share
+  one posture: sticky CFG_ERR, no state change. The block is never held in reset for the init
+  window — the ocl face must answer host reads throughout it, which is exactly why readiness is
+  an input here rather than a reset gate above. Local compositions tie the input 1.
 - **DONE is the §6.5 join in hardware**: per SM, the same drain terms `SocTopHarness::
   machine_quiet()` ANDs (the status folds, the pipeline faces, `fx_valid`, `hd_pop`) plus every
   §5.6.2 bridge's idle, held for SETTLE_CYCLES (64) consecutive cycles — the harness's settle
@@ -5333,9 +5342,17 @@ on the SM 0 channel 0 port the host window shares. It exports the ocl AXI4-Lite 
 master planes in the AXI clock domain. WIRING ONLY except reset distribution: `soc_top` runs on
 soc_csr's quiesce-gated `soc_rst_n` while the bridges, the windows and the control block run on
 the power-on `rst_n` — a §6.6 reset must not reset anything whose in-flight AXI traffic is what
-the quiesce waits out. On the deployment target a thin vendor wrapper adds only the shell and the
+the quiesce waits out. One further scalar input, `hbm_ready`, passes straight to `soc_csr`: the
+external memory's initialization-done, already synchronized into the `clk` domain by the
+composition above (on the deployment target, the HBM IP's `apb_complete`), gating CTRL.START and
+reading back as STATUS.HBM_READY. The core is deliberately NOT held in reset until it rises, so
+the ocl face answers host reads through the whole init window; every local driver ties it 1.
+On the deployment target a thin vendor wrapper adds only the shell and the
 HBM IP + MMCM; locally `tb/cl_core/` drives the two host faces exactly as the fpga runner will.
-Window OPEN, Vivado-home.
+Window OPEN, Vivado-home. Lint-gated at three shapes: the default, the passthrough-addressing
+harness shape, and the **deployment shape** (`cl_core_deploy`, `-GNUM_SMS=8 -GLD_ID_W=16` — the
+eight-SM elaboration and the shell's 16-bit dma_pcis IDs, an L0-only gate since an 8-SM
+Verilation is a tier-2 cost).
 
 ## `rtl/tb/` -- testbenches and harness libraries
 
@@ -5904,6 +5921,48 @@ silently, which collapsed ~3.9 K flops of banding on the ALU probe's first run.
 | `ram_sdp_dc/expected.json`, `ram_sdp_dc/clocks.xdc` | V8's assertions and round record -- the wrapper's standing LUTRAM assertion (`bram_tile == 0`, `lut_mem >= 1`, `ff` ~256 as the sharpest cross-check; zero LUTRAM with a 16K-flop `ff` row is the `Synth 8-7186` signature) -- and the port-specific XDC: `wr_clk`/`rd_clk` BOTH at the fast 2.222 ns, because the wrapper is instantiated in both crossing directions |
 | `soc_csr/expected.json`, `load_bridge/expected.json`, `load_router/expected.json` | V9-V11's assertions: `bram_tile`/`lut_mem`/`dsp` all zero by design rule (no storage wrapper exists in any of the three), slack a sanity gate at the 250 MHz shell clock. `lut_mem` is the row that moves if anything does -- for `soc_csr` an indexed register array collapsing to distributed RAM (the `tensor_pe` w_slot_q class), for the two window units an SRL absorption of a reset-free beat chain |
 | `hbm_port_mux/expected.json`, `hbm_port_mux/clocks.xdc` | V12's assertions and its single fast-domain XDC: everything zero (the node is muxes, one owner register and two synchronizers), `ff` ~5 as the sharp check, slack at 450 MHz a sanity gate on a unit where meeting it is not news |
+
+---
+
+## `rtl/cl/` -- AWS F2 custom-logic packages (the vendor flow)
+
+One subdirectory per CL, each shaped **exactly as an AWS HDK `CL_DIR`** (`design/`,
+`build/scripts`, `build/constraints`, `verif/`) so the stock flow consumes it unmodified: the tree is
+rsynced to the build host and `CL_DIR` points at the copy. This is the one place in the repository
+where vendor IP is instantiated -- `rtl/CLAUDE.md` rule 2's primitive-wrapper discipline stops at
+this directory's edge, which is the whole reason the wrapper lives here and not in `rtl/core/`, and
+what keeps the Verilator build and the Vivado build sharing one portable core.
+
+The platform is `resources/aws_f2_target.md`; the per-package operating instructions are the CL's own
+`README.md`.
+
+### `cl/cl_gpu_soc/`
+
+The deployment CL: `cl_core` (spec §6.1 control plane, §6.7 image window, §6.8 host data window,
+§5.6.2 memory path) inside the F2 small_shell boundary and the HBM IP.
+
+| File | Purpose |
+|------|---------|
+| `README.md` | the package's operating instructions: the local lint gate, source-list regeneration, the build-host build and simulation invocations, the floorplan swap, and what is deliberately absent |
+| `design/cl_gpu_soc.sv` | THE SHELL BOUNDARY, wiring only. `` `include "cl_ports.vh" ``; per-consumer `xpm_cdc_async_rst` + `lib_pipe` reset ladders off `rst_main_n`; the FLR register-and-ack; the `cl_sh_id0/1` straps; tie-offs for pcim, sda, irq, dma-full, status, the PCIe EP/RP test transceivers and virtual JTAG; `sh_ddr` at `DDR_PRESENT = 0` with the shell's DDR stat bus answered; `cl_gpu_hbm_wrapper` at `NUM_OF_AXI_PORTS = NUM_SMS x 4`, `AXI4_INTERFACE = 0`, fed `clk_hbm_ref` and exporting the shell's HBM monitor APB; `cl_core` at `NUM_SMS` = `` `CL_NUM_SMS ``, `LD_ID_W = 16`, on `clk_main_a0` with the wrapper's 450 MHz domain for the AXI planes; ocl -> the CSR face on the low 12 address bits; dma_pcis -> two `axi_register_slice` stages -> the `ld` face; each plane (s, c) -> one `cl_axi3_256b_reg_slice` -> HBM IP port 4s+c; `vled[0]` = HBM ready |
+| `design/cl_gpu_hbm_wrapper.sv` | THE HBM IP's wrapper, and this CL's own rather than the HDK's, because neither HDK file is correct against the shipped IP. The shared `cl_hbm_mmcm.xci` is a ONE-OUTPUT MMCM taking 100 MHz in (`PRIM_IN_FREQ = 100`, `NUM_OUT_CLKS = 1`, `CLKOUT2_USED = false`), while the generic `hdk/common/lib/hbm_wrapper.sv` drives it from the 250 MHz shell clock and reads a second output off it -- neither pin exists on the generated netlist. This file takes the generic wrapper's 32-port body and its 1:1 `AXI_ii` index mapping (NOT the examples' 1-port `15 - g` reversal) together with the `cl_dram_hbm_dma` example's clocking, reset ladder and monitor-APB export: `clk_hbm_ref` is the IP's reference AND APB clock, the MMCM's single output is the 450 MHz AXI clock, and the reset chain is rooted in the reference domain and cascades into the AXI domain. Provenance of each part is in its header |
+| `design/cl_gpu_soc_defines.vh` | `` `CL_NAME ``, `` `DISABLE_VJTAG_DEBUG ``, and the `` `CL_NUM_SMS `` strap (ifndef-default 8; simulation overrides it to 1) |
+| `design/cl_id_defines.vh` | `` `CL_SH_ID0 `` / `` `CL_SH_ID1 ``. The build script regexes this file into the AFI manifest, so the literal `32'hXXXX_YYYY` form is load-bearing |
+| `build/scripts/aws_build_dcp_from_cl.py`, `build_all.tcl` | the HDK's own scripts, copied byte-identical (each CL_DIR carries its own copy by convention) |
+| `build/scripts/build_level_1_cl.tcl` | the HDK's link/implement script with ONE adaptation: the 2025.1 HBM `DONT_TOUCH` workaround's `get_cells` path follows this CL's hierarchy (`WRAPPER/CL/HBM_WRAPPER_I/HBM_CORE_I/inst`), not the example's. The guard is an `llength` test, so a stale path would no-op silently rather than fail |
+| `build/scripts/synth_cl_gpu_soc.tcl` | out-of-context CL synthesis: the flow's common header, a glob of the post-encryption sources, and only the `.xci` set this CL uses (`cl_hbm`, `cl_hbm_mmcm`, `cl_ddr4`, `axi_register_slice`, `cl_axi3_256b_reg_slice`). No SmartConnect BDs, no DDR interconnect, no clock converters, no ILA/VIO. Also the SM-count hook: with `CL_NUM_SMS` set in the environment it validates the value against 1..8 and passes `-verilog_define CL_NUM_SMS=<n>`, which wins over the ifndef-guarded default -- so the smaller plumbing-proof rounds need no source edit |
+| `build/scripts/gen_encrypt_tcl.py` | GENERATOR: rewrites `encrypt.tcl` and `verif/scripts/top.xsim.f` from `rtl/cl_core.f` plus `design/`, so the `.f` file stays the single canonical source list. `--check` fails if either output is stale. Also enforces that the flattened post-encryption directory has no basename collision |
+| `build/scripts/encrypt.tcl` | GENERATED. The build's source-copy list, entirely ours, named relative to `$CL_DIR` (`$CL_DIR/../..` is `rtl/`). No AWS library file is copied: everything the CL needs from the HDK is in the flow's synthesis header's fixed list, and the HBM wrapper is a design/ file |
+| `build/constraints/cl_timing_user.xdc` | the generated 450 MHz clock on the HBM wrapper's MMCM -- **master `clk_hbm_ref`**, on the MMCME4_ADV primitive's **`CLKOUT0`** pin (the clocking wizard's `clk_out1`, the IP's only output; constraining `CLKOUT1` would match nothing and leave the fast domain unclocked) -- plus the MMCM clock-enable and FIFO/LUTRAM false paths and the three-way asynchronous clock group over `clk_main_a0` / `clk_hbm_ref` / `clk_hbm_axi`. This is the HDK example's proven constraint with our hierarchy paths. Every lookup is `-quiet` and `llength`-guarded so the file resolves at both OOC synthesis and implementation instead of erroring at whichever it was not written for |
+| `build/constraints/cl_synth_user.xdc` | empty -- the wrapper is wiring and needs no synthesis property |
+| `build/constraints/small_shell_cl_pnr_user.xdc` | THE FILE THE FLOW READS, and empty on purpose: the plumbing-proof build runs with no user floorplan so its numbers measure the tool's own placement |
+| `build/constraints/small_shell_cl_pnr_user_8sm.xdc` | the 8-SM floorplan, swapped in by copying it over the file above. Nested `pblock_CL_SLR0/1/2` under the shell's `pblock_CL`: SLR0 takes SMs 0-1, the control plane, both windows and the HBM wrapper (it is the least free SLR and carries the memory and host attachments), SLR1 SMs 2-4, SLR2 SMs 5-7 and the barrier node. Each SM's four `avl_axi3_bridge` instances are pblocked WITH that SM; the AXI3 and dma_pcis register slices are left free, because the 450 MHz descent to SLR0 is exactly what rides them |
+| `verif/lint.sh` | the package's tier-1 gate: `verilator --lint-only -Wall` over both design files, the real `rtl/cl_core.f` sources, the real HDK library sources (`interfaces.sv`, `lib_pipe.sv`), and the IP stubs. Takes the HDK clone from `AWS_FPGA_REPO_DIR`; CTest-registered (`rtl_lint_cl_gpu_soc_sms8`/`_sms1` + the filelist freshness check) only where a clone exists. Run it at both `CL_NUM_SMS` shapes |
+| `verif/stubs/*.sv` | blackbox stubs for the Xilinx IP and the two encrypted HDK sources (`cl_hbm`, `cl_hbm_mmcm`, `axi_register_slice`, `cl_axi3_256b_reg_slice`, `xpm_cdc_async_rst`, `sh_ddr`, `sync`). Lint scaffolding only -- never synthesized, and never used on the build host, where XSIM resolves the real IP. Each port list MIRRORS SHIPPED REALITY: `cl_hbm` is transcribed from our wrapper's instantiation (monitor pins included) and `cl_hbm_mmcm` is the one-output shape of the generated `.xci`, so a wrapper that asks the IP for a pin it does not have fails here rather than on the build host |
+| `verif/stubs/hdk_waivers.vlt` | the lint waivers: BY PATH for the HDK sources and the stubs, and BY NAMED RULE (UNUSEDPARAM / UNOPTFLAT / ALWCOMBORDER / PROCASSINIT) for `design/cl_gpu_hbm_wrapper.sv`, whose body is transcribed HDK code. Naming the rules rather than the file keeps a warning class the HDK sources do not already produce failing the gate, and keeps a faithful transcription cheap. `-Wall` stays in full force for `cl_gpu_soc.sv` and the whole core |
+| `verif/scripts/Makefile`, `Makefile.tests`, `waves.tcl` | the HDK simulation makefiles. The Makefile exports `DONT_GENERATE_FILE_LIST=1`: the HDK's own list generator globs only `$CL_DIR/design` and would drop the core |
+| `verif/scripts/top.xsim.f` | GENERATED. The simulation compile list, at `CL_NUM_SMS = 1` |
+| `verif/tests/test_gpu_smoke.sv` | the shell-wiring smoke test on the `sh_bfm`: power up at clock recipe A1, poll `STATUS.HBM_READY`, read the identity and geometry straps over ocl, land an image-load-window burst and check the sticky `LOAD_ERR` stayed clear, then write and read back one beat through the HBM data window (`+no_hbm_data` drops that last step). It checks WIRING -- every behaviour behind the two faces already has its own gate in `rtl/tb/` |
 
 ## Build and test entry points
 

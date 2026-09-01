@@ -54,6 +54,14 @@ module cl_core #(
     input  logic axi_clk,    // the HBM AXI domain
     input  logic axi_rst_n,
 
+    // The memory's initialization-done, already synchronized into the `clk`
+    // domain by the composition above (on the deployment target, the HBM IP's
+    // `apb_complete`). Read back as STATUS.HBM_READY and required for
+    // CTRL.START (§6.1.1); tie 1 where the memory needs no initialization.
+    // This core is deliberately NOT held in reset until it rises — the ocl
+    // control face must answer host reads throughout the init window.
+    input  logic hbm_ready,
+
     // =====================================================================
     // ocl: AXI4-Lite → soc_csr
     // =====================================================================
@@ -349,6 +357,7 @@ module cl_core #(
         .s_rready               (ocl_rready),
         .s_rdata                (ocl_rdata),
         .s_rresp                (ocl_rresp),
+        .hbm_ready              (hbm_ready),
         .soc_rst_n              (soc_rst_n),
         .lch_valid              (lch_valid),
         .lch_pc                 (lch_pc),

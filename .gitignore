@@ -80,3 +80,21 @@ dramsim3epoch.json
 # gen_overlay.sh outputs (lane-width package overlays written for fit job
 # dirs; the generator is tracked, its outputs are not)
 rtl/synth/probes/sm_top/lanes/out*/
+
+# AWS HDK CL packages (rtl/cl/<cl>/). A CL_DIR keeps TRACKED sources under
+# build/ -- the flow scripts and the XDC -- which the repo-wide **/build/ rule
+# above would otherwise hide, so re-include the directory first and then
+# ignore only what the vendor flow writes into it. None of those outputs are
+# inputs to anything.
+!/rtl/cl/*/build/
+/rtl/cl/*/build/checkpoints/
+/rtl/cl/*/build/reports/
+/rtl/cl/*/build/src_post_encryption/
+/rtl/cl/*/build/to_aws/
+/rtl/cl/*/build/constraints/generated_cl_clocks_aws.xdc
+/rtl/cl/*/build/scripts/*.log
+/rtl/cl/*/build/scripts/*.jou
+/rtl/cl/*/build/scripts/.Xil/
+/rtl/cl/*/verif/sim/
+/rtl/cl/*/verif/scripts/*.log
+/rtl/cl/*/verif/scripts/*.jou

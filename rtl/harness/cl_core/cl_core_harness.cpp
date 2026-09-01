@@ -233,6 +233,10 @@ void ClCoreHarness::bring_up() {
     for (uint32_t p = 0; p < kNumPorts; p++) bfm(p).quiesce_inputs();
     quiesce_host();
     push_planes();
+    // The AXI3 slave models need no initialization, so readiness stands high
+    // for the life of the instance. A Verilated input defaults to 0, which
+    // would refuse every launch this class drives.
+    dut_.hbm_ready = 1;
     dut_.rst_n = 0;
     dut_.axi_rst_n = 0;
     dut_.clk = 0;

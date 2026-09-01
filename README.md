@@ -48,6 +48,11 @@ rtl/                        Synthesizable SystemVerilog SM (rtl/CLAUDE.md is the
                             via GPU_SIM_{TENSOR,MEM,COPY,ISSUE}_BOUNDARY_TRACE[_LAUNCH] env vars) and tb/lockstep/
                             runs constrained-random lockstep cosim. Tier-1 gates run in ctest as
                             rtl_lint_* / rtl_yosys_smoke_* / rtl_tb_* / rtl_replay_* / rtl_lockstep_*
+  cl/                       AWS F2 custom-logic packages, each shaped as a stock HDK CL_DIR
+                            (design/, build/scripts, build/constraints, verif/) so the vendor flow
+                            consumes it unmodified. cl_gpu_soc/ wraps rtl/core/cl_core.sv in the F2
+                            small_shell boundary and the HBM IP -- the only place vendor IP is
+                            instantiated. Its verif/lint.sh is the local gate; see its README.md
 
 kernel_cc/                  CUDA-flavored C/C++ kernel frontend (compiles to RISC-V ELF)
   include/gpu.h               Intrinsics: identity CSRs, CUDA aliases, tensor-core/shared-mem/barrier

@@ -70,6 +70,13 @@ rtl/synth/    Vendor flow scripts (Tcl), project templates, and the standalone
               flow (Cyclone V, the physical authority); `synth/vivado/` is the
               Xilinx-target peer -- same launch discipline, a different tool
               and a different device, and NOT a gate (see rule 7)
+rtl/cl/       The AWS F2 vendor CL package (`cl_gpu_soc/`, an HDK CL_DIR:
+              design/build/verif) -- the one place vendor shell/HBM IP wiring
+              lives, wrapping `rtl/core/cl_core.sv`. Exempt by location from
+              the rule-2 wrapper discipline (it IS the vendor seam); never
+              enters the Verilator core builds -- its gate is its own
+              stub-based lint (`cl_gpu_soc/verif/lint.sh`) plus the HDK flow
+              on the F2 build host (resources/aws_f2_target.md)
 ```
 
 A per-file map of this tree lives in [/resources/rtl_arch.md](/resources/rtl_arch.md) —

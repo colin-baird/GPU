@@ -49,10 +49,25 @@ at the bottom edge of SLR0. Fabric logic sees:
   port stays (mostly) within its own segment's PCs — cross-segment traffic
   contends for the lateral links.
 - **On F2 the HBM IP lives in the custom-logic partition, not the shell**:
-  the CL instantiates the HBM IP and the 450 MHz MMCM (the
-  `cl_dram_hbm_dma` example is the canonical wiring), must connect the
-  shell's HBM monitor interfaces through, and routes the shell's `dma_pcis`
-  AXI into an HBM port itself for host access.
+  the CL instantiates the HBM IP and the 450 MHz MMCM, and routes the shell's
+  `dma_pcis` AXI into an HBM port itself for host access.
+- **The HDK's generic HBM wrapper is bit-rotted against the IP it ships
+  beside — do not use it.** `hdk/common/lib/hbm_wrapper.sv` drives
+  `cl_hbm_mmcm` from the 250 MHz `clk_main_a0` and reads a *second* output
+  off it for the APB domain, but the shared `cl_hbm_mmcm.xci` the HDK
+  generates is a **one-output MMCM taking 100 MHz in and producing 450 MHz**
+  (`PRIM_IN_FREQ = 100`, `NUM_OUT_CLKS = 1`, `CLKOUT2_USED = false`), so
+  neither pin exists on the generated netlist. The clocking that matches is
+  the per-example *private* wrappers': the shell's own 100 MHz `clk_hbm_ref`
+  is the IP's reference **and** APB clock, and the MMCM's single output is
+  the 450 MHz AXI clock. Those wrappers are 1-port, so
+  `rtl/cl/cl_gpu_soc/design/cl_gpu_hbm_wrapper.sv` combines the two: the
+  generic body's 32 ports and its **1:1 `AXI_ii` index mapping** (the
+  examples' 1-port wrapper reverses the index — check this before trusting
+  any plane-to-pseudo-channel affinity), the example's clocking and reset
+  ladder, and the example's monitor-APB export so the shell keeps HBM
+  thermal and health visibility. The 450 MHz generated clock's master is
+  therefore `clk_hbm_ref`, on the MMCM primitive's `CLKOUT0` pin.
 
 ## The committed multi-SM mapping
 
@@ -119,16 +134,56 @@ shaped by this fabric:
   window** above it (`rtl/core/host_data_bridge.sv`) that the host stages
   inputs and reads results through. It shares SM 0 channel 0's pseudo-channel
   port rather than claiming one of the 32 — the crossbar's global addressing
-  is what makes one port enough, and PCIe (~7 GB/s) is an order slower than
-  one port (~14.4 GB/s) so the sharing costs nothing — with
+  is what makes one port enough, and the host side of that path is far slower
+  than one port's ~14.4 GB/s either way (see **The host path** below) — with
   `rtl/core/hbm_port_mux.sv` handing the port over only at idle. Window
   addresses are RAW 34-bit physical HBM bytes: the host translates through the
   slice map it programmed, rather than the hardware translating twice.
-  The remaining **F2-era work, out of scope for the local tree**: shell
-  integration (HBM IP instantiation, monitor pass-through, wiring the shell's
-  own `dma_pcis` and `ocl` faces to the CL core), SLR pblocking, and the HDK's
-  pinned Vivado version. The bring-up plan for all of it is
-  `project-plans/warmly-wading-whimbrel.md`.
+- **The vendor CL package is built too**: `rtl/cl/cl_gpu_soc/` wraps
+  `cl_core` in the small_shell boundary and the HBM IP, shaped as a stock HDK
+  `CL_DIR` (see `resources/rtl_arch.md` § `rtl/cl/`). Shell integration is
+  therefore no longer out of scope — what remains ahead of it is a build-host
+  DCP build (the plumbing proof at a small SM count, then the 8-SM shape with
+  the SLR floorplan the package already carries), the XSIM shell-wiring smoke,
+  and the AFI. The open physical question is whether 250 MHz closes per domain
+  under SSI partitioning at the 8-SM shape; the xcku5p composed fit
+  (−0.034 fast / −0.683 slow at 87 % pressure) says plausible, not proven. The
+  bring-up plan is `project-plans/warmly-wading-whimbrel.md`.
+
+## The host path (no DMA engine on this shell)
+
+**small_shell has no DMA engine behind `dma_pcis`.** BAR4 is a **128 GiB
+host-mapped window** onto the CL, not a descriptor-driven DMA target, and the
+earlier "PCIe ~7 GB/s" framing in this document was wrong about what the host
+side of the path is. In practice:
+
+- **Staging into HBM is write-combined mapped CPU stores** through the BAR4
+  window (`fpga_pci` / a WC mapping). That is fast enough for the ~124–186 MB
+  weight image and for per-launch inputs, and it is what the HBM data window
+  is sized against.
+- **Reading results back is mapped reads, and mapped reads are slow per
+  word** — each is a round-trip PCIe read, not a streamed burst. Per-token
+  decode readback is small enough not to care; bulk extraction (prefill
+  logits, a memory verification sweep) is the case where this bites, and the
+  answer is a host-software one.
+- The fabric-side ceiling of the data window is separately below either
+  figure: the slow-side splitter takes a 512-bit beat every third cycle,
+  ~5.3 GB/s at 250 MHz. Staging is host-paced and burst-length-bound, so this
+  has not been the binding constraint; a skid on the splitter is the named
+  lever if it ever is.
+
+## Simulation caveat: XSIM and the HBM model
+
+The HDK pins its own HBM example test to VCS, on the grounds that XSIM does
+not support HBM — a note dating from Vivado 2022.1. The 2.3.4 RC's simulation
+makefiles **do** copy XSIM-specific HBM model configuration
+(`verif/include/xsim_hbm/xpm_internal_config*`) into the simulation directory,
+so the pin looks stale on this release, but XSIM-with-HBM on Vivado 2025.2 is
+**unverified until a run says otherwise**. The shell-wiring smoke test is
+written to degrade rather than depend on it: `+no_hbm_data` drops the one step
+that needs a working memory model and keeps the control-plane and image-window
+checks, which cover every piece of shell wiring except the HBM IP's own pin
+hookup.
 
 ## Roofline (why 8 SMs, and what memory bandwidth buys)
 

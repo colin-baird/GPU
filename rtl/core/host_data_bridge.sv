@@ -50,11 +50,13 @@
 // ONE SUB-BURST OUTSTANDING AT A TIME: the next AW/AR waits for the previous
 // sub-burst's BRESP or final R beat. This is simplicity over bandwidth, and
 // the window's job is staging, not streaming. Note the fabric-side ceiling is
-// NOT the PCIe figure: the slow-side splitter takes a 512-bit beat every
-// third cycle (take, push-low, push-high — `s_wready` waits for the previous
-// beat to fully split), ~5.3 GB/s at 250 MHz, below PCIe's ~7 GB/s. A skid
-// on the splitter is the named lever if staging bandwidth ever matters;
-// today every consumer is host-paced and burst-length-bound.
+// not the limiter: the slow-side splitter takes a 512-bit beat every third
+// cycle (take, push-low, push-high — `s_wready` waits for the previous beat
+// to fully split), ~5.3 GB/s at 250 MHz, while the host side of dma_pcis on
+// the deployment shell is a mapped BAR window (write-combined stores in, slow
+// mapped reads out — no DMA engine; resources/aws_f2_target.md), an order
+// below that. A skid on the splitter is the named lever if staging bandwidth
+// ever matters; today every consumer is host-paced and burst-length-bound.
 //
 // The port carries a CONSTANT AXI ID distinct from the `avl_axi3_bridge`'s
 // (which drives all-zero), so the shared port sees exactly one ID at a time

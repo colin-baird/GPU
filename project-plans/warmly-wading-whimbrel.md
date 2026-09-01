@@ -263,22 +263,200 @@ within one launch.
 
 ## Track D — shell integration (the CL, the HDK, the AFI)
 
-- **D1** `cl_gpu_soc.sv` (name per HDK convention): instantiates the F2 shell interfaces, the HBM
-  IP + its 450 MHz MMCM (the `cl_dram_hbm_dma` example is the canonical wiring), shell HBM monitor
-  pass-through, the dma_pcis decode (HBM window / load window), `soc_csr` on ocl, `soc_top`, the
-  32 bridges, tie-offs for unused shell faces. Clocking: `clk_main_a0` (250) is the SM/soc domain
-  — the SM closed ~308 MHz on the xcku5p, so 250 carries margin even after the shell's floorplan
-  slice; `axi_clk` (450) from the MMCM feeds only the bridges' fast sides and the HBM IP.
-- **D2** HDK build flow: the pinned HDK Vivado version (checked against the worker's 2025.2.1 at
-  implementation — VU47P device support/license on the worker is an open question; the fallback is
-  building the DCP on the AWS FPGA Developer AMI, a cheap non-F2 instance), SLR pblocks (~4 SMs
-  per SLR, pipelined AXI register slices on the SLR0 memory paths — latency the warp-switching SM
-  hides), the 250 MHz timing recipe first (the shell's own recipe; a ~300 MHz recipe is a later,
-  seed-dependent lever).
-- **D3** The XSIM co-simulation smoke (the one HDK sim): CSR ID-register read over the shell BFM,
-  a dma_pcis HBM write/readback, and — if runtime permits — a 1-SM store-pattern kernel. Its job
-  is shell *wiring* (resets, clock hookup, monitor pass-through, address decode), not our RTL's
-  behavior, which Track F owns.
+### Ground truth (build-host inspection 2026-08-31, `~/aws-fpga` F2 HDK RC 2.3.4, shell `small_shell=0x10212415`, device `xcvu47p-fsvh2892-2-e`)
+
+The detailed execution plan below is grounded by direct inspection of the HDK clone on the build
+host, where the reference `cl_dram_hbm_dma` DCP already built green in ~1:01 at the default
+A1/B2/C0/H2 recipes. What the inspection established:
+
+- **The CL boundary is a flat port list**, one include
+  (`$HDK_SHELL_DIR/design/interfaces/cl_ports.vh`); no SV interfaces. The top's name is free
+  (the build takes `--cl`, the sim takes `` `CL_NAME ``); the CL directory's basename must equal
+  the top module name.
+- **small_shell is the only supported mode** (`aws_build_dcp_from_cl.py` rejects `xdma_shell`
+  per HDK errata) and provides both faces we need: `ocl_cl_*` AXI4-Lite (32-bit address, AppPF
+  BAR0) and `sh_cl_dma_pcis_*` AXI4-512 (64-bit address, **16-bit IDs**, AppPF BAR4). Both are
+  synchronous to `clk_main_a0`, which is 250 MHz in every A recipe.
+- **There is no DMA engine behind dma_pcis on the small shell.** BAR4 is a 128 GiB host-mapped
+  window; bulk data moves as mapped CPU stores/loads (`fpga_pci` / write-combining), not
+  descriptor DMA. This revises the plan's "PCIe ~7 GB/s" assumption — consequences recorded at
+  the end of this track and executed in Track E.
+- **The HBM IP lives in the CL** (`cl_hbm`, `xilinx.com:ip:hbm:1.0`, `.xci` in the HDK's shared
+  `cl_ip` project): 2 stacks, both switches enabled (global 16 GiB addressing), all 32 AXI3
+  ports — 256-bit data, 34-bit address, 6-bit IDs, 4-bit AxLEN, fixed AxSIZE = 5, **no WID pin**
+  (write interleave depth 1 — our bridges' WID is dropped at the wrapper), per-port
+  `WDATA_PARITY` input tied 0. **ECC correction is OFF in the shipped config** — the A-I3
+  masked-write posture holds as configured; keep it. The 450 MHz `axi_clk` comes from the CL's
+  own `cl_hbm_mmcm` fed by the shell's 100 MHz `clk_hbm_ref`; `apb_complete_0/1` are the
+  init-done signals, and the IP's monitor APB is exported up to the shell's `hbm_apb_*` ports.
+- **`hdk/common/lib/hbm_wrapper.sv` is a generic N-port wrapper, and it is BIT-ROTTED against
+  the shipped IP** (found at implementation): its body carries the 1:1 `AXI_ii` index mapping and
+  the 32-port wiring we want (the examples' private 1-port wrappers reverse stack-0 indices,
+  `g → 15−g`), but its clocking expects a 250 MHz-fed two-output MMCM while the shipped
+  `cl_hbm_mmcm.xci` is 100 MHz-in / one 450 MHz output, and its `cl_hbm` instantiation omits the
+  18 monitor-APB pins the shell wants exported. **The shipped design therefore carries a private
+  `design/cl_gpu_hbm_wrapper.sv`**: the generic wrapper's 32-port body + the example's proven
+  clocking (`cl_hbm_mmcm` fed from `clk_hbm_ref`) and reset ladder + the monitor-APB export.
+  `cl_mem_perf` remains the floorplan precedent (`small_shell_cl_pnr_user.xdc`); the timing-XDC
+  template is `cl_dram_hbm_dma`'s (`cl_mem_perf`'s has no generated clock — its MMCM is
+  external).
+- **Mandatory even if unused**: `sh_ddr` instantiated with `DDR_PRESENT = 0` (plus its pins and
+  stat bus), `cl_sh_id0/1` driven from `design/cl_id_defines.vh` in the literal
+  `32'hXXXX_YYYY` format (the build script regexes that exact file into the AFI manifest), and
+  the FLR done handshake. Tie-off templates exist beside `cl_ports.vh` for every unused face
+  (pcim, sda, irq, dma-full, status).
+- **Build flow**: `aws_build_dcp_from_cl.py --cl <name> --mode small_shell` from
+  `$CL_DIR/build/scripts`; the CL is a partial-reconfiguration partition (`WRAPPER/CL`) linked
+  into the pre-routed shell checkpoint; synthesis is out-of-context with
+  `-keep_equivalent_registers`; user constraint slots are `build/constraints/cl_synth_user.xdc`,
+  `cl_timing_user.xdc` (where the example creates the generated 450 MHz clock on the MMCM output
+  and declares the async groups), and `${SHELL_MODE}_cl_pnr_user.xdc` (nested per-SLR pblocks
+  under the shell's `pblock_CL`, which spans all of SLR2 plus carve-outs of SLR1/SLR0; the HBM
+  stacks attach at the bottom of SLR0). `--flow BuildAll` produces the
+  `to_aws/…Developer_CL.tar` for `create-fpga-image`. Optional knobs the script exposes:
+  `--place SSI_SpreadLogic_high`, `--phy_opt/--route AggressiveExplore`, `--no-encrypt`.
+- **Sim flow**: XSIM-default `verif/` tree; tests are SV modules on the `sh_bfm`
+  (`tb.power_up(.clk_recipe_a(...))`, `poke_ocl/peek_ocl`, `poke/peek` on `PORT_DMA_PCIS`,
+  HBM-stat peeks, `power_down`), run via `make <test>` in `verif/scripts`. **The HDK pins its own
+  HBM test to VCS** ("XSIM does not support HBM" as of 2022.1); XSIM-with-HBM on Vivado 2025.2
+  is unverified, so D3 carries a stand-in fallback. First run pays a one-time
+  `compile_simlib`.
+
+### D0 — local prerequisites (tree work, no build host)
+
+1. **The 8-SM elaboration gate.** Nothing has ever elaborated `cl_core` at `NUM_SMS = 8` — the
+   composed F5 fit and `tb_cl_core` run at the default 2, the harness at 1; only the bare
+   `gbar_sync_node` TB has seen 8. Add a `-GNUM_SMS=8` Verilator lint target (tier 1) so the D2
+   round-1 build is not the first 8-SM elaboration in the project's history. A run-once 8-SM
+   `tb_cl_core` identity-witness case (tier 2, hours-scale Verilation) is the optional stronger
+   arm, scheduled before the round-1 DCP if Verilation cost proves tolerable.
+2. **`soc_csr` gains an `hbm_ready` input** (the one cl_core-tree edit this track wants):
+   surfaced as a STATUS bit and gating START (a START while ~hbm_ready is refused with the
+   existing CFG_ERR posture), tied 1 in every local bench so no local gate changes behavior.
+   Rationale: the wrapper must not hold `cl_core` in reset until HBM init (the ocl face would be
+   dead and host pokes would time out), so init-done must be host-visible through the one CSR
+   surface. Spec §6.1.1 updated in the same changeset. (Fallback if this edit is refused: a
+   vendor-land ocl address splitter with a tiny read-only status block, the example's OCL 0x300
+   idiom — rejected by default because it forks the control plane into unagated CL-dir RTL.)
+3. **AxSIZE audit**: confirm `avl_axi3_bridge` and `host_data_bridge` drive AxSIZE = 3'd5 on
+   every command (the IP's size is fixed at 32 bytes/beat). Mechanical read, no expected change.
+4. **`LD_ID_W = 16` elaboration check**: the shell's pcis IDs are 16-bit; `load_router` /
+   `load_bridge` / `host_data_bridge` are reflect-only on IDs, so this should be a pure
+   parameter bump at the `cl_core` instantiation — verify by lint at 16.
+
+### D1 — the CL package: `rtl/cl/cl_gpu_soc/`
+
+A new `rtl/cl/` directory holding the one CL, shaped exactly as an HDK CL_DIR (`design/`,
+`build/scripts`, `build/constraints`, `verif/`) so the stock flow consumes it unmodified: the
+tree is rsynced to the build host and `CL_DIR` points at the copy. Skeleton seeded from the
+HDK's `create_new_cl.py` (template rename), then rewritten. Contents:
+
+- **`design/cl_gpu_soc.sv`** — wiring only, every contract already lives in a `cl_core` member:
+  - `` `include "cl_ports.vh" ``; the example's reset idiom (`xpm_cdc_async_rst` per consumer off
+    `rst_main_n`, `lib_pipe` staging); the FLR register-and-ack idiom; `cl_sh_id0/1`; tie-offs
+    from the shipped templates (pcim, sda, irq, dma-full, status0-2); `sh_ddr` with
+    `DDR_PRESENT = 0`; vled = `{…, hbm_ready}`.
+  - The private `cl_gpu_hbm_wrapper` (see the ground-truth bullet on the generic wrapper's
+    bit-rot): the generic 32-port body, the example's clocking (`cl_hbm_mmcm` inside the
+    wrapper, 100 MHz `clk_hbm_ref` → 450 MHz `axi_clk`) and reset ladder, the APB monitor
+    exported → `hbm_apb_*`, `apb_complete` → synced `hbm_ready`.
+  - `cl_core` at `NUM_SMS = 8`, `clk = clk_main_a0`, `axi_clk` from the MMCM, `LD_ID_W = 16`,
+    `hbm_ready` wired; `rst_n` from the synced shell reset (NOT gated on HBM init — D0.2 is the
+    replacement); `axi_rst_n` from the wrapper's AXI-domain reset chain.
+  - **ocl** → `soc_csr` face directly (low 12 address bits; aliasing above 4 KB is accepted and
+    documented — one master, our own host software).
+  - **dma_pcis** → two `axi_register_slice` stages (the example's SLR-descent idiom) → the `ld`
+    face. No SmartConnect, no width conversion — the faces already match at 512 bits, and
+    `LD_WIN_BIT = 36` already splits BAR4 exactly where the example's own address map puts HBM
+    (bit 36 = the 64 GiB line).
+  - **The 32 AXI3 planes** → one `cl_axi3_256b_reg_slice` per plane (450 MHz domain, timing
+    insurance and the SLR-crossing vehicle) → the wrapper's port arrays, plane (s, c) → IP
+    port 4s+c (the 1:1 mapping the private wrapper's generic body carries). WID dropped,
+    `WDATA_PARITY` tied 0.
+- **`design/cl_gpu_soc_defines.vh`** (`` `define CL_NAME cl_gpu_soc ``, `DISABLE_VJTAG_DEBUG`
+  initially, and a define-driven `NUM_SMS` override hook for the D3 1-SM sim elaboration) and
+  **`design/cl_id_defines.vh`** (proposed `32'hF00D_1D0F` / `32'h1D51_FEDC` — vendor 0x1D0F
+  requires device 0xF000–0xF0FF; the ID pair is a user call, and Track E's `fpga_pci` attach
+  matches on it).
+- **`build/scripts/`**: template copies with `synth_cl_gpu_soc.tcl` reading our sources plus
+  only the `.xci` set we use (`cl_hbm`, `cl_hbm_mmcm`, `cl_ddr4`, the register slices);
+  **`encrypt.tcl`'s file list is GENERATED from `rtl/cl_core.f`** by a small script committed
+  beside it, so the `.f` stays the single canonical list (a hand-maintained second list is the
+  bug class the `.f` convention exists to kill). `--no-encrypt` posture.
+- **`build/constraints/`**: `cl_timing_user.xdc` = the `clocks_f2.xdc` story translated
+  (`create_generated_clock` on the MMCM CLKOUT0 + the asynchronous groups, per the example);
+  `small_shell_cl_pnr_user.xdc` = the D2 pblocks; `cl_synth_user.xdc` empty.
+- **Verification posture**: Verilator lint against a shallow local clone of the HDK at the same
+  RC (for `cl_ports.vh`, `interfaces.sv`, `lib_pipe.sv`) with sim-only blackbox stubs for the
+  Xilinx IPs under `verif/stubs/`; a wiring review; then Vivado elaboration on the build host
+  before any long round. No behavioral collateral is authored for the wrapper — it is wiring,
+  and every behavior is owned by an already-gated member (the `cl_core` comment's contract).
+- **Docs in the same changeset**: `rtl_arch.md` entries for every new file; `aws_f2_target.md`
+  corrected (the no-DMA BAR4 reality and its bandwidth consequence, the XSIM/HBM caveat, the
+  "F2-era work, out of scope" list moved into scope); `README.md`/`onboarding.md` for the new
+  top-level `rtl/cl/` directory.
+
+### D2 — the DCP build (the one open physical question)
+
+- **Round 0 — plumbing proof**: `NUM_SMS = 2` (the validated config, ~190K LUT ≈ 15% of the
+  VU47P), no user pblocks. Proves the file list, IP generation, PR link, constraint hookup and
+  tarball end to end for ~1–2 h of build-host time, and harvests a clean utilization + per-domain
+  timing baseline. `impl_status == Successful` is the gate; timing at 15% utilization is not news.
+- **Round 1 — the question**: `NUM_SMS = 8` with the SLR pblocks. Pre-registered census
+  expectations: LUT ~760K (~58%), BRAM ~1,180 of 2,016 (~59%), DSP ~2,256 of 9,024 (~25%),
+  URAM 0. The pre-registered question: **does 250 MHz close per-domain under SSI
+  partitioning** — the xcku5p composed fit (−0.034 fast / −0.683 slow at 87% pressure) says
+  plausible, not proven. Pblock scheme (templates: the example's nested
+  `pblock_CL_SLR0/1/2` + `cl_mem_perf`'s): SLR0 (the shell carve-out and the HBM attach — the
+  least free SLR) takes 2 SMs plus the control plane, the two windows, the mux and those SMs'
+  bridges; SLR1 takes 3 SMs; SLR2 (fully ours) takes 3 SMs; **each SM's four bridges are
+  pblocked with their SM**, and the 450 MHz descent to SLR0 rides the per-plane AXI3 register
+  slices (stages added per boundary hop as needed — ready/valid latency the warp-switching SM
+  hides architecturally).
+- **Verdict discipline**: the playbook's census-first read, per-domain rows quoted separately
+  (the composed-fit precedent), never a single WNS headline.
+- **Pre-named escalation levers, in order**: (i) pblock rebalance and the script's own knobs
+  (`--place SSI_SpreadLogic_high`, AggressiveExplore phys_opt/route); (ii) more register-slice
+  stages on the 450 MHz crossings; (iii) SM count 8 → 6 — the roofline says batch-1 decode is
+  already at the HBM knee at 6 and batched ×16 loses 25% of peak: a user call; (iv) pipelining
+  the 250 MHz broadcast faces (`im_*`/`pl_*`/`lch_*` to far-SLR SMs) inside `cl_core` — a
+  cycle-affecting tree change and therefore a user call plus a divergence-register entry per the
+  standing rule.
+- **AFI**: `--flow BuildAll` tarball → S3 → `create-fpga-image` from the devcontainer's
+  credentials (the permission classifier blocks that call — the user runs it via `!`), exactly
+  the path the reference dry-run already proved.
+
+### D3 — the XSIM co-sim smoke (shell wiring, not behavior)
+
+- `verif/tests/test_gpu_smoke.sv` on the `sh_bfm`, at a **1-SM sim elaboration** from the start
+  (the define hook in `cl_gpu_soc_defines.vh` — 8-SM XSIM is presumed impractical, and shell
+  wiring is SM-count-independent): `power_up(A1)` → poll `hbm_ready` through the CSR → ocl
+  ID/geometry reads → an image-window burst with a LOAD_ERR-clean check and the while-BUSY
+  refusal arm → a data-window write/readback round trip → (runtime permitting) the 1-SM
+  store-pattern kernel.
+- **The XSIM/HBM ladder**: (1) the real HBM model on 2025.2 (the HDK's VCS pin dates from
+  2022.1 — re-check first); (2) if XSIM still cannot: a behavioral AXI3 slave stand-in for
+  `hbm_wrapper` under a sim define — this still proves every piece of shell wiring except the
+  HBM IP pin hookup, which round 0's elaboration plus the wrapper's HDK-proven internals cover;
+  (3) minimum acceptable: the CSR + image-window smoke with the data-window round trip dropped.
+- Budget one `compile_simlib` first run; the smoke itself is sized to minutes-to-an-hour.
+
+### Sequencing and gates
+
+D0 (local, tier 1) → D1 (author + lint + build-host elaboration) → D2 round 0, with D3 authored
+in parallel → D3 green → D2 round 1 → AFI. The build host is stopped between sessions; nothing
+in this track spends an F2 hour. Hard gates: D0's 8-SM lint before round 1; round 0's
+`impl_status` before round 1; D3 green before the first AFI load (the ladder's step-1
+prerequisite).
+
+### Consequence for Track E (recorded here, executed there)
+
+No DMA engine means host staging is write-combined mapped-BAR4 stores (fine for the ~124–186 MB
+weight image and per-launch inputs) and **results readback is mapped reads — slow per word**.
+Per-token decode readback is small; bulk extraction (prefill logits, memtest verify) may need
+restructuring or simply measuring first. The `aws_f2_target.md` "~PCIe 7 GB/s" line is wrong
+for small_shell and is corrected in D1's doc pass; E1's runner uses `fpga_pci` mapped access
+from the start.
 
 ## Track E — host software
 
@@ -358,15 +536,21 @@ on the meter that Verilator could have caught).
 - **HBM partial-write cost** (A-I3): ECC-off + DM masking assumed free; litmus at ladder step 2.
   Fallback is the same as the Avalon clause: per-touched-run bursts, bridge-local.
 - **450 MHz closure** on the bridge fast domain (A-I6 is the mitigation; F5 the early warning).
-- **Worker Vivado vs HDK pin / VU47P license** (D2): resolved before any AFI work; Developer AMI
-  is the fallback build host.
+- **Worker Vivado vs HDK pin / VU47P license** (D2): RESOLVED — the Developer-AMI build host is
+  live with Vivado 2025.2 licensed for the VU47P, and the reference `cl_dram_hbm_dma` DCP built
+  green there in ~1:01.
 - **Launch-chain overhead on hardware**: per-launch CSR+DMA+poll cost over PCIe is unmeasured;
   if it dominates decode tok/s, batching more work per launch is the lever (a kernel-side call,
   out of this plan's scope — measure first at ladder step 5).
 - **Slice-map complexity**: if implementation pressure argues for it, the identity-only fallback
   (no remap CSRs, 4 GB total) still carries the whole demo — the remap is severable.
-- **XSIM feasibility at 8 SMs** (D3): the smoke runs a 1-SM configuration if the 8-SM sim is
-  impractically slow; shell wiring is SM-count-independent.
+- **XSIM feasibility** (D3): the smoke runs a 1-SM configuration from the start (shell wiring is
+  SM-count-independent), and the sharper risk found at inspection is **XSIM vs the HBM sim
+  model** — the HDK pins its own HBM test to VCS as of Vivado 2022.1; the D3 ladder's behavioral
+  stand-in is the fallback.
+- **Host bandwidth without a DMA engine** (small_shell reality, Track E): mapped-BAR4
+  write-combined staging and slow mapped readback replace the assumed ~7 GB/s DMA path; measured
+  at ladder step 2 before it can gate anything.
 
 ## Out of scope
 

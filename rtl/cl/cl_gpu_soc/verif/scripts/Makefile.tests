@@ -1,0 +1,5 @@
+# Test targets. Each sets $TEST to the module name of a file in
+# $CL_DIR/verif/tests and runs the compile-and-run target.
+
+test_gpu_smoke: TEST=test_gpu_smoke
+test_gpu_smoke: all

@@ -1,0 +1,50 @@
+// Lint waivers for the CL wrapper's L0 gate, scoped BY PATH to
+// sources we do not own: the AWS HDK library files and the blackbox stubs
+// for Xilinx IP. Never widen these to a bare `lint_off` -- -Wall must stay
+// in force for cl_gpu_soc.sv and the whole cl_core tree, which is the point
+// of the gate.
+`verilator_config
+
+// ---------------------------------------------------------------------
+// AWS HDK library sources: interfaces.sv, lib_pipe.sv and the shell's
+// cl_ports.vh. Written to Vivado's tolerances, not Verilator's -Wall.
+// ---------------------------------------------------------------------
+lint_off -file "*/aws-fpga/hdk/*"
+
+// ---------------------------------------------------------------------
+// Blackbox stubs. A stub is a port list; unused ports, undriven outputs
+// and unread parameters are what a stub IS.
+// ---------------------------------------------------------------------
+lint_off -file "*/cl/cl_gpu_soc/verif/stubs/*"
+
+// ---------------------------------------------------------------------
+// design/cl_gpu_hbm_wrapper.sv is TRANSCRIBED HDK code -- the AXI struct
+// plumbing and the cl_hbm pin list are the HDK's generic wrapper's, the
+// clocking and reset ladder the example wrapper's -- so it inherits their
+// style, not -Wall's. Waived BY NAMED RULE rather than by file, so a
+// warning class the HDK sources do not already produce still fails the
+// gate, and so that keeping the body a faithful transcription of the
+// upstream file stays cheap:
+//   UNUSEDPARAM   the DEF_AW* qualifiers feed the AXI4_INTERFACE == 1 arm,
+//                 which this CL does not elaborate (its planes are AXI3).
+//   UNOPTFLAT     both directions of each AXI port are written through one
+//                 struct array in a single always_comb, which reads as a
+//                 combinational cycle through the array as a whole.
+//   ALWCOMBORDER  the same block, same cause.
+//   PROCASSINIT   the HDK idiom of a declaration initializer on a signal
+//                 that a process later drives (power-up state for a flop).
+// ---------------------------------------------------------------------
+lint_off -rule UNUSEDPARAM  -file "*/cl/cl_gpu_soc/design/cl_gpu_hbm_wrapper.sv"
+lint_off -rule UNOPTFLAT    -file "*/cl/cl_gpu_soc/design/cl_gpu_hbm_wrapper.sv"
+lint_off -rule ALWCOMBORDER -file "*/cl/cl_gpu_soc/design/cl_gpu_hbm_wrapper.sv"
+lint_off -rule PROCASSINIT  -file "*/cl/cl_gpu_soc/design/cl_gpu_hbm_wrapper.sv"
+
+// ---------------------------------------------------------------------
+// PINCONNECTEMPTY, in the two design files only: leaving an IP's unused
+// output pin explicitly empty is the HDK's own idiom, and it is the
+// readable form -- naming a hundred dead nets to satisfy the check would
+// hide which pins are deliberately unused. Scoped by file rather than
+// passed as a global -Wno flag so the rule stays in force everywhere else.
+// ---------------------------------------------------------------------
+lint_off -rule PINCONNECTEMPTY -file "*/cl/cl_gpu_soc/design/cl_gpu_hbm_wrapper.sv"
+lint_off -rule PINCONNECTEMPTY -file "*/cl/cl_gpu_soc/design/cl_gpu_soc.sv"

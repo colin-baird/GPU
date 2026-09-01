@@ -109,6 +109,11 @@ constexpr uint32_t kStPanic = 1u << 2;
 constexpr uint32_t kStRstPend = 1u << 3;
 constexpr uint32_t kStCfgErr = 1u << 5;
 constexpr uint32_t kStLoadErr = 1u << 6;
+// The readiness input is tied high for this bench, so a quiet STATUS word is
+// this bit and nothing else — every "the machine is clean here" check reads
+// it back, which is what makes the bit's live path witnessed rather than
+// merely present.
+constexpr uint32_t kStHbmReady = 1u << 8;
 
 // The load window's split (load_bridge's TL_SEL_BIT).
 constexpr uint32_t kSfuWindow = 1u << 20;
@@ -184,6 +189,10 @@ public:
         }
         quiesce_host();
         push_planes();
+        // The memory model behind the AXI3 planes needs no initialization, so
+        // the readiness input stands high for the whole run. A Verilated input
+        // defaults to 0, which would refuse every CTRL.START.
+        dut.hbm_ready = 1;
         dut.rst_n = 0;
         dut.axi_rst_n = 0;
         dut.clk = 0;
@@ -577,7 +586,7 @@ TEST_CASE("cl_core: the host lifecycle chain — five launches on one "
     REQUIRE(((geom0 >> 24) & 0xFFu) == kLanes);
     REQUIRE(b.csr_read(kGeom1) == kImemWords);
     REQUIRE(b.csr_read(kGeom2) == 8192u);
-    REQUIRE(b.csr_read(kStatus) == 0u);
+    REQUIRE(b.csr_read(kStatus) == kStHbmReady);
 
     // ---- launch 1: the identity witness -----------------------------------
     // The SFU sub-window is driven too (no architectural readback exists
@@ -604,7 +613,7 @@ TEST_CASE("cl_core: the host lifecycle chain — five launches on one "
 
     // ---- RESET: quiesce → soc reset → TMEM sweep; stickies clear ----------
     b.host_reset();
-    REQUIRE(b.csr_read(kStatus) == 0u);
+    REQUIRE(b.csr_read(kStatus) == kStHbmReady);
 
     // The image survived the reset (§6.6: IMEM persists): launch 2 runs the
     // GPR-ZERO WITNESS without reloading anything but the program under
@@ -637,7 +646,7 @@ TEST_CASE("cl_core: the host lifecycle chain — five launches on one "
 
     // ---- recovery: RESET, reload, run the identity kernel again -----------
     b.host_reset();
-    REQUIRE(b.csr_read(kStatus) == 0u);
+    REQUIRE(b.csr_read(kStatus) == kStHbmReady);
     constexpr uint32_t kBase3 = 0x40000;
     REQUIRE(b.load_burst(kTextBase, identity_body()) == 0u);
     b.run_kernel(kWarps, kBase3);
@@ -645,7 +654,7 @@ TEST_CASE("cl_core: the host lifecycle chain — five launches on one "
 
     // The whole chain ends quiet: no AXI error latched anywhere, and every
     // port's monitor stayed clean throughout (checked per fast cycle).
-    REQUIRE((b.csr_read(kStatus) & ~kStDone) == 0u);
+    REQUIRE((b.csr_read(kStatus) & ~kStDone) == kStHbmReady);
 }
 
 TEST_CASE("cl_core: the HBM data window — host stages, kernel copies, host "
@@ -725,7 +734,7 @@ TEST_CASE("cl_core: the HBM data window — host stages, kernel copies, host "
                 b.read_mem_word(static_cast<uint32_t>(kSrc) + i * 4));
     }
 
-    REQUIRE((b.csr_read(kStatus) & ~kStDone) == 0u);
+    REQUIRE((b.csr_read(kStatus) & ~kStDone) == kStHbmReady);
 }
 
 TEST_CASE("cl_core: the data window refuses what it cannot honour") {
@@ -752,7 +761,7 @@ TEST_CASE("cl_core: the data window refuses what it cannot honour") {
     // and the sticky bits are clear (an illegal window op is not a LOAD_ERR —
     // that bit belongs to the image window).
     REQUIRE(b.read_mem_word(0x50000) == 0u);
-    REQUIRE(b.csr_read(kStatus) == 0u);
+    REQUIRE(b.csr_read(kStatus) == kStHbmReady);
 
     // The image window still behaves beside it, on the same widened face.
     REQUIRE(b.load_burst(kTextBase, identity_body()) == 0u);

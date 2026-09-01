@@ -3357,6 +3357,37 @@ if(BUILD_TESTS)
     add_rtl_unit(NAME cl_core TOP cl_core FLIST cl_core.f)
     add_rtl_unit(NAME cl_core_passthru TOP cl_core FLIST cl_core.f
                  VFLAGS -GSLICE_REMAP=0)
+    # The deployment elaboration: eight SMs (the committed one-segment-per-SM
+    # mapping) and the shell's 16-bit dma_pcis IDs. Every other registration
+    # of this top elaborates at two SMs or one, and the window blocks are
+    # reflect-only on IDs, so the shape the deployment wrapper instantiates
+    # gets its own L0 gate rather than first elaborating inside a vendor
+    # build. Lint only — an 8-SM Verilation is a tier-2 cost.
+    add_rtl_unit(NAME cl_core_deploy TOP cl_core FLIST cl_core.f
+                 VFLAGS -GNUM_SMS=8 -GLD_ID_W=16)
+
+    # The F2 vendor CL wrapper's stub-based lint (rtl/cl/cl_gpu_soc/) needs
+    # the aws-fpga HDK sources beside the stubs, so it registers only where a
+    # clone exists — AWS_FPGA_REPO_DIR, or the default clone location. The
+    # wrapper never enters the Verilator core builds; this lint plus the HDK
+    # flow on the build host are its entire gate set (rtl/CLAUDE.md layout
+    # note for rtl/cl/).
+    if(DEFINED ENV{AWS_FPGA_REPO_DIR})
+        set(_aws_fpga_dir "$ENV{AWS_FPGA_REPO_DIR}")
+    else()
+        set(_aws_fpga_dir "$ENV{HOME}/aws-fpga")
+    endif()
+    if(EXISTS "${_aws_fpga_dir}/hdk/common/shell_stable/design/interfaces/cl_ports.vh")
+        foreach(_cl_sms 8 1)
+            add_test(NAME rtl_lint_cl_gpu_soc_sms${_cl_sms}
+                     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/cl/cl_gpu_soc/verif/lint.sh
+                             -DCL_NUM_SMS=${_cl_sms})
+            set_tests_properties(rtl_lint_cl_gpu_soc_sms${_cl_sms} PROPERTIES
+                ENVIRONMENT "AWS_FPGA_REPO_DIR=${_aws_fpga_dir}")
+        endforeach()
+        add_test(NAME rtl_cl_gpu_soc_filelist_fresh
+                 COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/cl/cl_gpu_soc/build/scripts/gen_encrypt_tcl.py --check)
+    endif()
 endif()
 
 if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
