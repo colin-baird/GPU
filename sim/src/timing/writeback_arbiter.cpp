@@ -70,6 +70,16 @@ void WritebackArbiter::evaluate() {
     // following cycle — so the arbiter's sweep position is no longer what
     // makes the stall readable; see next_busy() and the boundary-trace window
     // for the two reasons it still runs first.
+    // The scoreboard clear rides the REGISTERED commit pulse (spec sec 4.7,
+    // sec 8): the port winner of LAST cycle stands in entry_.current() -- the
+    // committed decision, the hardware's cmt_* face -- and the scoreboard
+    // latches its clear at THIS cycle's edge, so the issue stage's evaluation
+    // sees the register free two cycles after the grant. The x0 rule is the
+    // scoreboard's: a dest of 0 is never pending and clears nothing.
+    if (const auto& committed = entry_.current();
+        committed.has_value() && committed->dest_reg != 0) {
+        scoreboard_.clear_pending(committed->warp_id, committed->dest_reg);
+    }
     entry_.set_next(std::nullopt);
     // Top-of-evaluate reset convention for the wires.
     writeback_stall_event_.reset();
@@ -179,10 +189,9 @@ void WritebackArbiter::evaluate() {
 
     if (winner != nullptr) {
         WritebackEntry entry = winner->consume_result();
+        // The grant registers into entry_; its scoreboard clear is applied
+        // from the committed rank at the top of next cycle's evaluate().
         entry_.set_next(entry);
-        if (entry.dest_reg != 0) {
-            scoreboard_.clear_pending(entry.warp_id, entry.dest_reg);
-        }
         // Attribute an LDST-over-due preemption to the scratchpad path when
         // the winning LDST-typed source was the SharedMemoryUnit (spec sec
         // 4.7 / 5.7): the shared-memory completion presents at its natural

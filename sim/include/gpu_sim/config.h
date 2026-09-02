@@ -156,6 +156,15 @@ struct SimConfig {
 
     // Pipeline
     uint32_t instruction_buffer_depth = 3;
+    // The value both round-robin pointers -- the fetch stage's (sec 4.2) and
+    // the issue stage's (sec 4.3) -- hold on the first cycle after launch,
+    // modulo MAX_WARPS (the physical warp count both pointers walk; a partial
+    // launch leaves the unlaunched warps inactive and skipped). In hardware
+    // the pointers free-run from reset, so the phase a launch lands on is a
+    // platform property: the sm_top harness's launch lands
+    // (2052 + image words + 6 x launched warps + the TMEM zero sweep) cycles
+    // after reset. 0 = both scans start at warp 0.
+    uint32_t rr_launch_phase = 0;
     // 4 = the RTL multiply_unit's shipped depth: the wrapper's operand,
     // partial-product and fabric combined-product registers plus the result
     // rank (spec §4.6 — the 3-stage form does not close 150 MHz).

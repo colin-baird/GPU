@@ -672,11 +672,15 @@ TEST_CASE("Writeback skid: a held fixed result and a due divide coincide only wh
     REQUIRE(h.stats.divide_reserved_drain_count == 1);
     REQUIRE(h.stats.divide_opportunistic_drain_count == 0);
     REQUIRE_FALSE(div.current_has_result());    // slot cleared on the grant
-    REQUIRE_FALSE(h.scoreboard.current_pending(0, 9));
+    // The grant has registered into the arbiter's committed entry; its
+    // scoreboard clear is staged from that rank at the next evaluate (spec
+    // sec 4.7, sec 8), so r9 still reads pending on the grant cycle.
+    REQUIRE(h.scoreboard.current_pending(0, 9));
 
-    // ---- Cycle N+3: nothing re-presents -----------------------------------
+    // ---- Cycle N+3: nothing re-presents; the divide's clear lands ---------
     wb = composed_step();
     REQUIRE_FALSE(wb.has_value());
+    REQUIRE_FALSE(h.scoreboard.current_pending(0, 9));
     REQUIRE(h.stats.divide_reserved_drain_count == 1);
     REQUIRE(h.stats.fixed_writeback_preempted_cycles == 1);
     REQUIRE(h.stats.writeback_frozen_cycles == 1);

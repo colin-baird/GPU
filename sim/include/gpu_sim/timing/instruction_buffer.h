@@ -45,6 +45,11 @@ public:
     uint32_t size() const { return static_cast<uint32_t>(entries_.current_size()); }
     uint32_t capacity() const { return max_depth_; }
     const BufferEntry& front() const { return entries_.current_front(); }
+    // The i-th oldest committed entry (0 = front()). The scheduler's
+    // eligibility rank reads the entry BEHIND the head for a warp whose head
+    // the same cycle's selection is popping -- the two-entry head face of
+    // spec sec 4.2 -- so the buffer must present at least two entries.
+    const BufferEntry& entry(std::size_t i) const { return entries_.current()[i]; }
 
     // Production: stage a push intent. Applied at commit() (subject to a
     // same-cycle flush request, which discards it). Capacity-checked

@@ -19,10 +19,12 @@ class WritebackArbiter;
 // (resolve + the result buffer). The model carries the accepted input down a
 // three-deep register pipe (ex0_* -> ex1_* -> ex2_*) and runs the resolution
 // / writeback logic on the op that has reached EX3 — so a result reaches the
-// arbiter at issue + 6 (kIssueToWritebackOffset[ALU]), the redirect asserts
-// three cycles after the op's dispatch-face cycle, and the branch shadow
-// spans the five registered issue->resolve edges. Throughput is unchanged:
-// one op may enter every cycle, four in flight.
+// arbiter at evaluation + 8 (kIssueToWritebackOffset[ALU]: the issue stage's
+// four registered edges from the cycle its scan judges the op, then EX0..EX3
+// and the edge to the arbiter), the redirect asserts three cycles after the
+// op's dispatch-face cycle, and the branch shadow spans the five registered
+// issue-face->resolve edges. Throughput is unchanged: one op may enter every
+// cycle, four in flight.
 class ALUUnit : public ExecutionUnit, public RegisteredStage {
 public:
     explicit ALUUnit(Stats& stats) : stats_(stats) {

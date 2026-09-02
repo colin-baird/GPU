@@ -110,16 +110,17 @@ private:
     static constexpr uint32_t kMaxGroupIterations = kDivideLatency;
 
     // Logical-clock offset from accept to the buffered result's reserved-slot
-    // deadline. Derivation (1-warp, no-stall trace, issue @L, per-warp
-    // compute count K):
-    //   L   : scheduler issues          L+1 : opcoll pulls
-    //   L+2 : accept()/face (logical index n) — sets cycles_remaining=K+2,
+    // deadline. Derivation (1-warp, no-stall trace, the issue stage judges
+    // the op @L, per-warp compute count K):
+    //   L   : the scan judges the op      L+1 : it is selected
+    //   L+2 : the act rank publishes it   L+3 : opcoll pulls the issue face
+    //   L+4 : accept()/face (logical index n) — sets cycles_remaining=K+2,
     //         same-cycle decrements to K+1
-    //   L+K+3 : compute occupancy ends (the face cycle, the operand SELECT
+    //   L+K+5 : compute occupancy ends (the face cycle, the operand SELECT
     //         cycle, then per-group INIT + iterations + FIXUP summed over
     //         active groups); the PUSH stage is loaded
-    //   L+K+4 : result lands in the completion slot (committed)
-    //   L + kDivideWorstCompute + 5 = L + kIssueToWritebackOffset[DIVIDE] :
+    //   L+K+6 : result lands in the completion slot (committed)
+    //   L + kDivideWorstCompute + 7 = L + kIssueToWritebackOffset[DIVIDE] :
     //         reserved writeback slot (the cycle the arbiter consumes).
     // The arbiter reads current_writeback_due() at cycle D using
     // logical_cycle_.current() = n(D-1). For the worst case

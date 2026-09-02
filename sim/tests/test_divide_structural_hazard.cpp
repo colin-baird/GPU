@@ -6,7 +6,7 @@
 // DivideUnit::current_busy() [FULL occupancy: compute, the completion PUSH
 // stage, and a buffered result awaiting its drain] OR the
 // kDivideTravelWindow countdown"). §4.7 establishes that the divide reserves
-// a worst-case writeback slot at issue + kDivideWorstCompute + 4 (collision
+// a worst-case writeback slot at issue + kDivideWorstCompute + 7 (collision
 // prevention), and that a buffered result KEEPS the unit busy — no completion
 // overlap: a second divide enters only after the first result drains.
 //
@@ -89,7 +89,10 @@ struct SchedFixture {
         warps[warp].instr_buffer.push(e);
     }
 
-    // One scheduler step. Returns true if an instruction issued this cycle.
+    // One scheduler step. Returns true if an instruction stands on the issue
+    // FACE this cycle. The issue stage is three registered ranks deep (spec
+    // §4.3): a candidate judged at the ELIG of step k is picked at the SELECT
+    // of step k+1 and published on the face by the ACT of step k+2.
     // Applies the scheduler's staged instr-buffer pop via the per-warp
     // instr_buffer.commit() (driven from TimingModel::tick() in production) so
     // an issued instruction is removed and the next one becomes the buffer
@@ -115,15 +118,17 @@ struct SchedFixture {
 
 TEST_CASE("WarpScheduler: second DIV blocked for exactly the travel window",
           "[divide][scheduler]") {
-    // Issue DIV #1 at cycle N. The scheduler arms unit_busy_[DIVIDE] =
-    // kDivideTravelWindow = 3 at issue (committed end of N). Decrement-then-
-    // check ordering (§4.3): at N+1 the gate sees 3-1=2 (>0, block), at N+2
-    // sees 1 (block), at N+3 sees 0 (release). So DIV #2 must be blocked on
-    // exactly 2 cycles (N+1, N+2) and issue on N+3 = issue cycle + 3.
+    // DIV #1's candidate is evaluated at cycle E. The window covers exactly the
+    // cycles a DIV needs to travel from that evaluation to the point the unit's
+    // busy wire is observable: E+1 SELECT (the countdown is armed here), E+2
+    // ACT, E+3 the issue face, E+4 the unit accept, E+5 busy readable. So the
+    // ELIG evaluations at E+1..E+4 are refused and E+5 is admitted, putting
+    // DIV #2's pick at E+6 and its face at E+7 —
+    // kDivideTravelWindow = 5 cycles after DIV #1's face.
     //
-    // If kDivideTravelWindow were 2: release would be at N+2 (one fewer block).
-    // If it were 4: release would be at N+4 (one extra block). Either off-by-
-    // one changes the measured release offset below.
+    // If kDivideTravelWindow were 4: the release would come one cycle early,
+    // before the busy wire is observable. If it were 6: one refusal too many.
+    // Either off-by-one changes both measured quantities below.
     SchedFixture f(1);
     // No DivideUnit wired -> busy term is false; the travel window is the sole
     // gate, isolating it cleanly.
@@ -133,25 +138,41 @@ TEST_CASE("WarpScheduler: second DIV blocked for exactly the travel window",
     f.push_div(0, 0, /*rd=*/5, /*rs1=*/0, /*rs2=*/0);
     f.push_div(0, 4, /*rd=*/6, /*rs1=*/0, /*rs2=*/0);
 
-    // Cycle N: DIV #1 issues.
-    REQUIRE(f.step());  // issued
+    // DIV #1 traverses the three issue ranks: ELIG, SELECT, then the face.
+    REQUIRE_FALSE(f.step());  // ELIG judges DIV #1
+    REQUIRE_FALSE(f.step());  // SELECT picks it
+    REQUIRE(f.step());        // ACT publishes it on the issue face
     REQUIRE(f.scheduler->current_output()->decoded.target_unit == ExecUnit::DIVIDE);
+    // DIV #2's first refusal (judged at the ELIG of the previous step) is
+    // attributed here, at its SELECT (§4.3 diagnostics are taken at the cycle
+    // the decision is taken).
+    REQUIRE(f.scheduler->current_diagnostics()[0] ==
+            SchedulerIssueOutcome::UNIT_BUSY_DIVIDE);
+    uint32_t blocked_diagnostics = 1;
 
-    // Now probe the next cycles for when DIV #2 issues.
+    // Now probe the next cycles for when DIV #2 reaches the face.
     int first_issue_offset = -1;
-    for (uint32_t offset = 1; offset <= 6; ++offset) {
+    for (uint32_t offset = 1; offset <= 8; ++offset) {
         const bool issued = f.step();
         if (issued) {
-            first_issue_offset = offset;
+            first_issue_offset = static_cast<int>(offset);
             break;
         }
-        // While blocked, the diagnostic must be UNIT_BUSY_DIVIDE.
-        REQUIRE(f.scheduler->current_diagnostics()[0] ==
-                SchedulerIssueOutcome::UNIT_BUSY_DIVIDE);
+        if (f.scheduler->current_diagnostics()[0] ==
+            SchedulerIssueOutcome::UNIT_BUSY_DIVIDE) {
+            ++blocked_diagnostics;
+        }
     }
-    // Spec-derived expectation: release at N+3.
+    // Spec-derived expectation: the two faces stand kDivideTravelWindow apart.
     CAPTURE(first_issue_offset);
-    REQUIRE(first_issue_offset == 3);
+    REQUIRE(first_issue_offset == static_cast<int>(
+                                      WarpScheduler::kDivideTravelWindow));
+    // Exactly the refused evaluations E+1..E+4 — one short of the window —
+    // each diagnosed and counted at its own SELECT.
+    REQUIRE(blocked_diagnostics == WarpScheduler::kDivideTravelWindow - 1);
+    REQUIRE(f.stats.scheduler_unit_busy_stall_cycles[
+                exec_unit_index(ExecUnit::DIVIDE)] ==
+            WarpScheduler::kDivideTravelWindow - 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -184,6 +205,10 @@ TEST_CASE("WarpScheduler: DIV blocked while the wired divide unit is busy",
     f.scheduler->evaluate();
     f.scheduler->commit();
     f.scoreboard.commit();
+
+    // The ELIG of that evaluate judges the DIV and registers the refusal; the
+    // SELECT of the next cycle is where it is attributed (§4.3, §6).
+    REQUIRE_FALSE(f.step());
 
     REQUIRE_FALSE(f.scheduler->current_output().has_value());
     REQUIRE(f.scheduler->current_diagnostics()[0] ==
@@ -239,6 +264,10 @@ TEST_CASE("WarpScheduler: a divide with a BUFFERED result still blocks issue",
     f.scheduler->evaluate();
     f.scheduler->commit();
     f.scoreboard.commit();
+
+    // The ELIG of that evaluate judges the DIV and registers the refusal; the
+    // SELECT of the next cycle is where it is attributed (§4.3, §6).
+    REQUIRE_FALSE(f.step());
 
     // The new DIV is BLOCKED (buffered result -> busy -> UNIT_BUSY_DIVIDE).
     REQUIRE_FALSE(f.scheduler->current_output().has_value());

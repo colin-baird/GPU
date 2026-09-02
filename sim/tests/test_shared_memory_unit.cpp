@@ -1344,8 +1344,12 @@ TEST_CASE("SharedMemoryUnit: wins the port over a due fixed writeback (gather "
     // The writeback that landed was the SHLD (dest 5), not the ALU.
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 5);
-    // SHLD's scoreboard pending cleared; the ALU's is still pending (deferred).
-    REQUIRE_FALSE(scoreboard.current_pending(0, 5));
+    // The grant has only registered into the committed entry: its scoreboard
+    // clear is staged from that rank at the arbiter's next evaluate (spec sec
+    // 4.7, sec 8), so both bits still read pending here. The ALU's is pending
+    // because its writeback is deferred, the SHLD's because the clear is one
+    // cycle behind the grant.
+    REQUIRE(scoreboard.current_pending(0, 5));
     REQUIRE(scoreboard.current_pending(0, 7));
     // The displaced ALU writeback was NOT consumed -- it still has its result.
     REQUIRE(fixed_stub.current_has_result());
@@ -1366,8 +1370,19 @@ TEST_CASE("SharedMemoryUnit: wins the port over a due fixed writeback (gather "
 
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 7);
-    REQUIRE_FALSE(scoreboard.current_pending(0, 7));
+    // The SHLD's clear lands on this cycle (two after its grant); the ALU's
+    // grant is only registering now.
+    REQUIRE_FALSE(scoreboard.current_pending(0, 5));
+    REQUIRE(scoreboard.current_pending(0, 7));
     REQUIRE_FALSE(fixed_stub.current_has_result());  // consumed this cycle
+
+    // ---- One more arbiter cycle: the ALU's clear lands, port idle ---------
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    arbiter.commit();
+    scoreboard.commit();
+    REQUIRE_FALSE(scoreboard.current_pending(0, 7));
+    REQUIRE_FALSE(arbiter.current_committed_entry().has_value());
 }
 
 // ---------------------------------------------------------------------------

@@ -1,11 +1,11 @@
 # memory-boundary-trace v1
 CONFIG num_mshrs=4 copy_engine_max_inflight=8 write_buffer_depth=4 cache_line_size_bytes=128 external_memory_latency_cycles=17 memory_backend=fixed
 ANCHOR real=1
-MEM_RD_REQ 23 2 0
-MEM_RD_REQ 34 6 1
-MEM_RD_RESP 41 2 0
-MEM_RD_REQ 45 10 2
-MEM_RD_RESP 54 6 1
-MEM_RD_RESP 67 10 2
-MEM_WR_REQ 94 2
-MEM_WR_ACK 112 2
+MEM_RD_REQ 25 2 0
+MEM_RD_REQ 36 6 1
+MEM_RD_RESP 43 2 0
+MEM_RD_REQ 47 10 2
+MEM_RD_RESP 56 6 1
+MEM_RD_RESP 69 10 2
+MEM_WR_REQ 99 2
+MEM_WR_ACK 117 2

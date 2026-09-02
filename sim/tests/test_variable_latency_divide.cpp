@@ -570,7 +570,11 @@ TEST_CASE("WritebackArbiter: a buffered divide does NOT preempt a fixed unit",
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->source_unit == ExecUnit::ALU);
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 6);
-    REQUIRE_FALSE(scoreboard.current_pending(0, 6));  // ALU cleared
+    // The scoreboard clear rides the arbiter's COMMITTED entry (spec §4.7,
+    // §8): the grant stands in that entry on the grant cycle and the clear is
+    // staged from it at the top of the arbiter's NEXT evaluate, so the ALU's
+    // destination is still pending here.
+    REQUIRE(scoreboard.current_pending(0, 6));
     REQUIRE(scoreboard.current_pending(0, 5));         // DIV still pending (buffered)
     REQUIRE(div.current_has_result());                 // divide retained in its slot
     REQUIRE(stats.fixed_writeback_preempted_cycles == 0);
@@ -579,6 +583,24 @@ TEST_CASE("WritebackArbiter: a buffered divide does NOT preempt a fixed unit",
     // contended cycle would freeze the domain here.
     REQUIRE_FALSE(arbiter.current_writeback_stalled());
     REQUIRE(stats.writeback_frozen_cycles == 0);
+
+    // One cycle on: the staged clear commits, so the ALU's destination reads
+    // free two cycles after its grant. The port is idle now, so the still-not-
+    // due divide takes it opportunistically — and ITS clear rides the same
+    // two-cycle path, leaving x5 pending here.
+    alu.seed_next();
+    div.seed_next();
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    alu.evaluate();
+    div.evaluate();
+    arbiter.commit();
+    alu.commit();
+    div.commit();
+    scoreboard.commit();
+    REQUIRE_FALSE(scoreboard.current_pending(0, 6));  // ALU cleared
+    REQUIRE(scoreboard.current_pending(0, 5));
+    REQUIRE(stats.fixed_writeback_preempted_cycles == 0);
 }
 
 TEST_CASE("WritebackArbiter: an idle port opportunistically drains a buffered divide",
@@ -622,13 +644,26 @@ TEST_CASE("WritebackArbiter: an idle port opportunistically drains a buffered di
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->source_unit == ExecUnit::DIVIDE);
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 5);
-    REQUIRE_FALSE(scoreboard.current_pending(0, 5));  // cleared on the early drain
+    REQUIRE(scoreboard.current_pending(0, 5));         // clear rides the committed grant
     REQUIRE_FALSE(div.current_has_result());           // slot drained
     REQUIRE(stats.divide_opportunistic_drain_count == 1);
     REQUIRE(stats.divide_reserved_drain_count == 0);
     // No equation fired, so no freeze lands on the following cycle either.
     REQUIRE_FALSE(arbiter.current_writeback_stalled());
     REQUIRE(stats.writeback_frozen_cycles == 0);
+
+    // The clear is staged from the committed grant at the top of the next
+    // evaluate (spec §4.7, §8), so the destination reads free two cycles
+    // after the drain — and the drain is still counted exactly once.
+    div.seed_next();
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    div.evaluate();
+    arbiter.commit();
+    div.commit();
+    scoreboard.commit();
+    REQUIRE_FALSE(scoreboard.current_pending(0, 5));  // cleared on the early drain
+    REQUIRE(stats.divide_opportunistic_drain_count == 1);
 }
 
 TEST_CASE("WritebackArbiter: load preempts a DUE divide (the only remaining stall)",
@@ -689,7 +724,7 @@ TEST_CASE("WritebackArbiter: load preempts a DUE divide (the only remaining stal
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->source_unit == ExecUnit::LDST);
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 7);
-    REQUIRE_FALSE(scoreboard.current_pending(0, 7));    // load cleared
+    REQUIRE(scoreboard.current_pending(0, 7));           // clear rides the committed grant
     REQUIRE(scoreboard.current_pending(0, 5));           // DIV still pending
     REQUIRE(div.current_has_result());                   // DIV retained
     REQUIRE(div.current_writeback_due());                // still due
@@ -710,7 +745,10 @@ TEST_CASE("WritebackArbiter: load preempts a DUE divide (the only remaining stal
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->source_unit == ExecUnit::DIVIDE);
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 5);
-    REQUIRE_FALSE(scoreboard.current_pending(0, 5));
+    // The load's clear — staged from the committed grant of cycle N — lands
+    // here; the divide's own clear rides this cycle's grant and lands at N+2.
+    REQUIRE_FALSE(scoreboard.current_pending(0, 7));
+    REQUIRE(scoreboard.current_pending(0, 5));
     REQUIRE(stats.divide_reserved_drain_count == 1);     // drained at reserved slot
     REQUIRE(stats.fixed_writeback_preempted_cycles == 1);
     // The slot cleared ON the frozen cycle — the freeze exemption.
@@ -729,6 +767,7 @@ TEST_CASE("WritebackArbiter: load preempts a DUE divide (the only remaining stal
     div.commit();
     scoreboard.commit();
     REQUIRE_FALSE(arbiter.current_committed_entry().has_value());
+    REQUIRE_FALSE(scoreboard.current_pending(0, 5));     // the divide's clear lands here
     REQUIRE(stats.divide_reserved_drain_count == 1);     // still exactly one
     REQUIRE(stats.divide_opportunistic_drain_count == 0);
     // One frozen cycle per arbitration event, by construction.
@@ -737,24 +776,26 @@ TEST_CASE("WritebackArbiter: load preempts a DUE divide (the only remaining stal
 
 // ---------------------------------------------------------------------------
 // T7 — DIVIDE is back in the fixed-latency writeback-offset/bitmap helpers
-// (it reserves a worst-case slot at issue + kDivideWorstCompute + 4).
+// (it reserves a worst-case slot at issue + kDivideWorstCompute + 7).
 // ---------------------------------------------------------------------------
 
 TEST_CASE("Writeback offset: DIVIDE reserves a worst-case slot, included in bitmap",
           "[divide][timing]") {
-    // Spec §4.7 offset table: "Divide — kDivideWorstCompute + 4 — reserved
-    // worst-case slot." The offset is the two REGISTERED issue-path edges to
-    // the face, the worst-case K+1 compute occupancy including the face, the
-    // PUSH stage, and the remaining registered edge to the arbiter. So
-    // compute_issue_to_writeback_offset(DIVIDE) == kDivideWorstCompute + 4
-    // (= 276), and the bitmap length is the max over ALU/MUL/TLOOKUP AND
-    // DIVIDE — the divide's 276 dominates.
+    // Spec §4.7 offset table: "Divide — kDivideWorstCompute + 7 — reserved
+    // worst-case slot," anchored at the issue stage's evaluation cycle. The
+    // offset is the `kIssuePathEdges` REGISTERED edges from the evaluation to
+    // the unit accept, the worst-case K+2 compute occupancy including the face
+    // and the operand SELECT cycle, the PUSH stage, and the remaining
+    // registered edge to the arbiter. So
+    // compute_issue_to_writeback_offset(DIVIDE) == kDivideWorstCompute + 7
+    // (= 279), and the bitmap length is the max over ALU/MUL/TLOOKUP AND
+    // DIVIDE — the divide's 279 dominates.
     REQUIRE(compute_issue_to_writeback_offset(ExecUnit::DIVIDE) ==
-            kDivideWorstCompute + 5);
+            kDivideWorstCompute + 7);
     REQUIRE(compute_issue_to_writeback_offset(ExecUnit::LDST) == 0);
 
-    // The bitmap is 1 + max over ALU/MUL/DIVIDE/TLOOKUP. DIVIDE's 276
-    // dominates, so the length is 1 + 276 = 277. (The TENSOR orchestrator has
+    // The bitmap is 1 + max over ALU/MUL/DIVIDE/TLOOKUP. DIVIDE's 279
+    // dominates, so the length is 1 + 279 = 280. (The TENSOR orchestrator has
     // offset 0 and is NOT part of the bitmap max(): TMMA/TMEMLD/TMEMZ are
     // entirely off-arbiter and reserve no GPRF slot at all.)
     const uint32_t alu_off = compute_issue_to_writeback_offset(ExecUnit::ALU, kMulPipelineStages, kNumMultiplyLanes);
@@ -763,5 +804,6 @@ TEST_CASE("Writeback offset: DIVIDE reserves a worst-case slot, included in bitm
     const uint32_t tlookup_off = compute_issue_to_writeback_offset(ExecUnit::SFU, kMulPipelineStages, kNumMultiplyLanes);
     const uint32_t expected_len = 1 + std::max({alu_off, mul_off, div_off, tlookup_off});
     REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes) == expected_len);
-    REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes) == 1 + kDivideWorstCompute + 5);
+    REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes) ==
+            1 + kDivideWorstCompute + 7);
 }

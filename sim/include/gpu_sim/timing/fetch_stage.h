@@ -62,6 +62,13 @@ public:
     FetchStage(uint32_t num_warps, WarpState* warps,
                const InstructionMemory& imem, BranchPredictor& predictor, Stats& stats);
 
+    // The round-robin pointer's value on the first cycle after launch
+    // (SimConfig::rr_launch_phase, modulo MAX_WARPS). Applied by reset().
+    void set_rr_launch_phase(uint32_t phase) {
+        rr_launch_phase_ = phase % MAX_WARPS;
+        rr_pointer_.initialize(rr_launch_phase_);
+    }
+
     void evaluate() override;
     void commit() override;
     void reset() override;
@@ -185,7 +192,8 @@ private:
     // latches it. FetchStage is not seeded (it has no seed_next() — see
     // TimingModel::tick()), which is faithful because evaluate() stages
     // every register below on every code path each cycle.
-    Reg<uint32_t> rr_pointer_;
+    Reg<uint32_t> rr_pointer_;   // over MAX_WARPS, the physical warp count
+    uint32_t rr_launch_phase_ = 0;  // config: the pointer's value on the first cycle
 
     // Fetch->decode REGISTERED output slot. evaluate() stages next via
     // set_next(); commit() latches it into the committed slot that

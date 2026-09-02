@@ -428,8 +428,11 @@ TEST_CASE("TmemParityGate: with a competing warp the deferral stays inside the "
         CHECK(deferral <= kDim + 1);
         // The machine absorbs it: the competitor issued in the skipped slots,
         // so the whole run grew by at most the number of skipped turns -- far
-        // less than the deferral the TMEMRD itself saw.
-        CHECK(deferred.total_cycles - control.total_cycles <= gate);
+        // less than the deferral the TMEMRD itself saw, and the re-ordering of
+        // the two warps' turns can leave the deferred arm the shorter run.
+        // Written as an upper bound on the deferred arm rather than a
+        // difference: both counts are unsigned.
+        CHECK(deferred.total_cycles <= control.total_cycles + gate);
     }
 
     CHECK(gated_cases > 0);

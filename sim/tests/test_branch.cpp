@@ -235,6 +235,19 @@ TEST_CASE("Branch: scheduler gates re-issue while branch is in flight", "[branch
     // FIFO gate treats an absent ldst as an empty FIFO).
     scheduler.set_dependencies(&scoreboard, &branch_tracker, nullptr);
 
+    // The shadow is a LIVE term of the SELECT rank, not an eligibility gate
+    // (spec §4.3): the first evaluate's ELIG rank judges the ADDI and registers
+    // an eligible verdict, and the SELECT rank of the NEXT evaluate is where
+    // the shadow refuses it — which is also where the refusal is diagnosed and
+    // counted (§4.3 attribution at the cycle the decision is taken).
+    scoreboard.seed_next();
+    branch_tracker.seed_next();
+    scheduler.evaluate();
+    scheduler.commit();
+    scoreboard.commit();
+    branch_tracker.commit();
+    REQUIRE_FALSE(scheduler.current_act_output().has_value());
+
     scoreboard.seed_next();
     branch_tracker.seed_next();
     scheduler.evaluate();
@@ -244,6 +257,7 @@ TEST_CASE("Branch: scheduler gates re-issue while branch is in flight", "[branch
 
     // Gate must block issue even though buffer is non-empty, scoreboard is
     // clear, opcoll is free, and the target unit is ready.
+    REQUIRE_FALSE(scheduler.current_act_output().has_value());
     REQUIRE_FALSE(scheduler.current_output().has_value());
     REQUIRE(scheduler.current_diagnostics()[0] == SchedulerIssueOutcome::BRANCH_SHADOW);
     REQUIRE(stats.warp_stall_branch_shadow[0] == 1);
@@ -268,18 +282,29 @@ TEST_CASE("Branch: scheduler gates re-issue while branch is in flight", "[branch
     // instr_buffer.commit() to apply it (bypass-tick() fixture pattern).
     warps[0].instr_buffer.commit();
 
-    // Now the follow-up ADDI must issue.
-    REQUIRE(scheduler.current_output().has_value());
+    // Now the follow-up ADDI must be PICKED: the SELECT rank takes it, pops
+    // the buffer, counts it, and hands it to the ACT rank — which publishes it
+    // on the issue face one cycle later.
+    REQUIRE(scheduler.current_act_output().has_value());
     REQUIRE(scheduler.current_diagnostics()[0] == SchedulerIssueOutcome::ISSUED);
     REQUIRE(stats.warp_stall_branch_shadow[0] == 1);  // unchanged
     REQUIRE(stats.total_instructions_issued == 1);
     REQUIRE(warps[0].instr_buffer.is_empty());
 
+    scoreboard.seed_next();
+    branch_tracker.seed_next();
+    scheduler.evaluate();
+    scheduler.commit();
+    scoreboard.commit();
+    branch_tracker.commit();
+    REQUIRE(scheduler.current_output().has_value());
+    REQUIRE(stats.total_instructions_issued == 1);  // published, not re-picked
+
     // Self-check: if the `if (branch_tracker_.current_in_flight(w))` block in
-    // warp_scheduler.cpp were removed, the first evaluate() would issue
-    // the ADDI (output has_value, ISSUED diagnostic, instructions_issued == 1,
-    // warp_stall_branch_shadow == 0) — every one of the first-phase
-    // REQUIREs would fail.
+    // warp_scheduler.cpp were removed, the second evaluate()'s SELECT rank
+    // would pick the ADDI (act output has_value, ISSUED diagnostic,
+    // instructions_issued == 1, warp_stall_branch_shadow == 0) — every one of
+    // the first-phase REQUIREs would fail.
 }
 
 TEST_CASE("Branch: no branches => branch-shadow counter stays zero", "[branch][timing]") {

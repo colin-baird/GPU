@@ -228,16 +228,17 @@ TEST_CASE("TwaitWaitGroup: TWAIT N with exactly N ops outstanding issues immedia
 // ---------------------------------------------------------------------------
 // CLAIM 1 (release timing) + CLAIM 3 (partial release, NOT a full drain):
 // with N+1 ops outstanding, `TWAIT N` holds while `counter > N` and releases
-// on the EXACT cycle the counter falls to N -- i.e. one cycle after the FIRST
-// completion (the scheduler reads the scoreboard's committed, registered
-// counter, so release == completion + 1). It must NOT wait for the remaining
+// off the FIRST completion, not the last -- two cycles after it. The gate is
+// judged in the issue stage's ELIG rank against the scoreboard's committed,
+// registered counter and acted on by the SELECT rank the cycle after (spec
+// sec 4.3), so release == completion + 2. It must NOT wait for the remaining
 // N ops. The two trailing completions land AFTER release, proving N ops were
 // still genuinely outstanding when the TWAIT issued (the partial-release
 // coverage gap the implementor flagged).
 //
 // This is the assertion that separates wait_group(N) from a full drain-to-
-// zero TWAIT: a full-drain implementation would release at completions[2]+1,
-// not completions[0]+1.
+// zero TWAIT: a full-drain implementation would release off completions[2],
+// not completions[0].
 // ---------------------------------------------------------------------------
 TEST_CASE("TwaitWaitGroup: TWAIT N with N+1 outstanding releases on the cycle the "
           "counter falls to N, with N ops still in flight (partial drain)",
@@ -264,10 +265,11 @@ TEST_CASE("TwaitWaitGroup: TWAIT N with N+1 outstanding releases on the cycle th
     REQUIRE(release.has_value());
 
     // Release is pinned to the FIRST completion (counter 3 -> 2), NOT the
-    // last. The scheduler observes the registered counter one cycle later, so
-    // release == completions[0] + 1 exactly. A full-drain regression would
-    // land this at completions[2] + 1.
-    REQUIRE(*release == completions[0] + 1);
+    // last. The ELIG rank observes the registered counter one cycle after the
+    // decrement commits and the SELECT rank picks the cycle after that, so
+    // release == completions[0] + 2 exactly. A full-drain regression would
+    // land this off completions[2].
+    REQUIRE(*release == completions[0] + 2);
 
     // Partial-release evidence: the remaining N = 2 completions occur strictly
     // AFTER the TWAIT released -- those two ops were still outstanding when the

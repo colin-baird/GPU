@@ -1235,19 +1235,23 @@ TEST_CASE("SfuUnit: get_type returns ExecUnit::SFU", "[timing][sfu]") {
     REQUIRE(tlookup.get_type() == ExecUnit::SFU);
 }
 
-TEST_CASE("LdStUnit: a walk occupies BEATS + 1 cycles and pushes on the cycle after",
+TEST_CASE("LdStUnit: the select rank holds a walk for BEATS cycles and the push "
+          "lands two cycles later",
           "[timing]") {
     Stats stats;
-    // 32 AGUs over WARP_SIZE lanes: BEATS = 1, so occupancy is 2 cycles and
-    // the entry reaches the FIFO on the third.
-    LdStUnit ldst(32, 4, stats);
+    // 8 AGUs over WARP_SIZE lanes: BEATS = 4, so the select rank is occupied
+    // for four cycles, the drain runs in its own rank on the fifth, and the
+    // entry reaches the FIFO on the sixth (spec sec 4.3, sec 5.1).
+    LdStUnit ldst(8, 4, stats);
     // The addr-gen FIFO is a cross-stage RegFifo owned by TimingModel in
     // production; here we provide a local one and drive its commit explicitly
     // per fixture-pattern.
     RegFifo<AddrGenFIFOEntry> addr_gen_fifo;
     ldst.set_addr_gen_fifo(&addr_gen_fifo);
-    REQUIRE(ldst.current_addr_gen_beats() == 1u);
-    REQUIRE(ldst.current_addr_gen_latency() == 2u);
+    REQUIRE(ldst.current_addr_gen_beats() == 4u);
+    // The accept cadence is BEATS, not BEATS + 1: the drain cycle has a rank
+    // of its own and does not hold the select rank.
+    REQUIRE(ldst.current_addr_gen_latency() == 4u);
 
     auto op = make_issue_output(i_type(0, 1, isa::FUNCT3_LW, 5, isa::OP_LOAD));
     op.trace.is_load = true;
@@ -1258,29 +1262,50 @@ TEST_CASE("LdStUnit: a walk occupies BEATS + 1 cycles and pushes on the cycle af
         addr_gen_fifo.commit();
     };
 
-    // Cycle A: the gate passes and the walk's only select rides this cycle.
+    // Cycle A: the gate passes and the walk's first beat select rides this
+    // cycle, leaving BEATS - 1 selects owed.
     ldst.accept(DispatchInput{op.decoded, op.trace, op.warp_id, op.pc}, 1);
     step();
     REQUIRE(ldst.current_busy());
+    REQUIRE(ldst.current_cycles_remaining() == 3u);
     REQUIRE(ldst.current_fifo_empty());
 
-    // Cycle A+1 is the drain: the add rank finishes alone, the unit frees, and
-    // the entry stands on the push face — but has not been pushed yet.
+    // Cycles A+1 and A+2: two more beat selects, the unit still occupied.
+    step();
+    REQUIRE(ldst.current_busy());
+    REQUIRE(ldst.current_cycles_remaining() == 2u);
+    step();
+    REQUIRE(ldst.current_busy());
+    REQUIRE(ldst.current_cycles_remaining() == 1u);
+
+    // Cycle A+3: the last beat select. The entry leaves for the drain rank and
+    // the select rank frees on this very edge — that is what makes the accept
+    // cadence BEATS. A unit that held the select rank through the drain would
+    // still be busy here.
     step();
     REQUIRE_FALSE(ldst.current_busy());
+    REQUIRE(ldst.current_push_pending());
     REQUIRE(ldst.current_fifo_empty());
 
-    // Cycle A+2: the push lands. A unit that pushed on its last busy cycle
-    // would have shown the entry one cycle early above.
+    // Cycle A+4 is the drain: the add rank finishes alone and the entry moves
+    // to the push face — but has not been pushed yet.
+    step();
+    REQUIRE(ldst.current_push_pending());
+    REQUIRE(ldst.current_fifo_empty());
+
+    // Cycle A+5: the push lands. A unit that pushed on its last busy cycle
+    // would have shown the entry two cycles early above.
     step();
     REQUIRE_FALSE(ldst.current_fifo_empty());
+    REQUIRE_FALSE(ldst.current_push_pending());
 }
 
 TEST_CASE("LdStUnit: a full address FIFO holds the walk unstarted until a pop",
           "[timing]") {
     Stats stats;
-    // Depth 1, so the second operation finds the queue full. BEATS = 1.
-    LdStUnit ldst(32, 1, stats);
+    // Depth 1, so the second operation finds the queue full. Eight AGUs give
+    // BEATS = 4, so the walk that follows the gate opening is observable.
+    LdStUnit ldst(8, 1, stats);
     RegFifo<AddrGenFIFOEntry> addr_gen_fifo;
     ldst.set_addr_gen_fifo(&addr_gen_fifo);
     auto first = make_issue_output(i_type(0, 1, isa::FUNCT3_LW, 5, isa::OP_LOAD));
@@ -1294,11 +1319,16 @@ TEST_CASE("LdStUnit: a full address FIFO holds the walk unstarted until a pop",
         addr_gen_fifo.commit();
     };
 
-    // The first operation walks, frees the unit, and pushes a cycle later.
+    // The first operation walks its four beats, frees the select rank, and
+    // pushes two cycles after that.
     ldst.accept(DispatchInput{first.decoded, first.trace, first.warp_id, first.pc}, 1);
     step();
     step();
+    step();
+    step();
     REQUIRE_FALSE(ldst.current_busy());
+    step();
+    REQUIRE(ldst.current_fifo_empty());
     step();
     REQUIRE_FALSE(ldst.current_fifo_empty());
 
@@ -1306,7 +1336,7 @@ TEST_CASE("LdStUnit: a full address FIFO holds the walk unstarted until a pop",
     // admission gate holds it with its walk UNSTARTED — the property that
     // makes the push face guaranteed-accept. A gate placed after the walk
     // instead would show the countdown running here.
-    ldst.accept(DispatchInput{second.decoded, second.trace, second.warp_id, second.pc}, 2);
+    ldst.accept(DispatchInput{second.decoded, second.trace, second.warp_id, second.pc}, 6);
     step();
     REQUIRE(ldst.current_busy());
     REQUIRE(ldst.current_gate_held());
@@ -1324,13 +1354,20 @@ TEST_CASE("LdStUnit: a full address FIFO holds the walk unstarted until a pop",
     REQUIRE(ldst.current_fifo_empty());
     REQUIRE(ldst.current_gate_held());
 
-    // Next tick: the gate sees an empty committed FIFO and the walk starts.
+    // Next tick: the gate sees an empty committed FIFO and the walk starts,
+    // owing BEATS - 1 further selects.
     step();
     REQUIRE(ldst.current_busy());
     REQUIRE_FALSE(ldst.current_gate_held());
-    // Drain cycle, then the push.
+    REQUIRE(ldst.current_cycles_remaining() == 3u);
+    // The remaining three beat selects free the select rank...
+    step();
+    step();
     step();
     REQUIRE_FALSE(ldst.current_busy());
+    REQUIRE(ldst.current_fifo_empty());
+    // ...then the drain cycle, then the push.
+    step();
     REQUIRE(ldst.current_fifo_empty());
     step();
     REQUIRE_FALSE(ldst.current_fifo_empty());
@@ -1492,7 +1529,11 @@ TEST_CASE("WritebackArbiter: fixed-priority load preempts a fixed-latency unit",
     // stall equation — which is REGISTERED, so the freeze lands on the NEXT
     // cycle (spec sec 4.7). The equation is observable only as a delta on
     // Stats::fixed_writeback_preempted_cycles during the arbitration cycle;
-    // the freeze as current_writeback_stalled() on the cycle after.
+    // the freeze as current_writeback_stalled() on the cycle after. The
+    // scoreboard clear runs on its own registered rank: a grant at cycle G
+    // registers into the arbiter's committed entry and its clear is staged
+    // from that rank at the top of the next evaluate, so the register reads
+    // free from G+2 (spec sec 4.7, sec 8).
     Stats stats;
     Scoreboard scoreboard;
     WritebackArbiter arbiter(scoreboard, stats);
@@ -1524,7 +1565,7 @@ TEST_CASE("WritebackArbiter: fixed-priority load preempts a fixed-latency unit",
     scoreboard.commit();
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 6);  // load retired
-    REQUIRE_FALSE(scoreboard.current_pending(0, 6));
+    REQUIRE(scoreboard.current_pending(0, 6));                  // clear rides the next evaluate
     REQUIRE(scoreboard.current_pending(0, 5));                  // ALU still pending
 
     // Cycle 1: the freeze lands here. The writeback PORT is outside the freeze
@@ -1539,11 +1580,18 @@ TEST_CASE("WritebackArbiter: fixed-priority load preempts a fixed-latency unit",
     scoreboard.commit();
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 5);
-    REQUIRE_FALSE(scoreboard.current_pending(0, 5));
+    REQUIRE_FALSE(scoreboard.current_pending(0, 6));       // the load's clear lands here
+    REQUIRE(scoreboard.current_pending(0, 5));             // this grant's clear is next cycle
     REQUIRE(stats.fixed_writeback_preempted_cycles == 1);  // no second event
 
-    // Cycle 2: nothing contends, so the registered stall de-asserts.
+    // Cycle 2: nothing contends, so the registered stall de-asserts, and the
+    // fixed drain's clear lands on this idle cycle.
     REQUIRE_FALSE(arbiter.current_writeback_stalled());
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    arbiter.commit();
+    scoreboard.commit();
+    REQUIRE_FALSE(scoreboard.current_pending(0, 5));
     // Exactly one frozen cycle per arbitration event, by construction.
     REQUIRE(stats.writeback_frozen_cycles == 1);
 }
@@ -1602,7 +1650,10 @@ TEST_CASE("WritebackArbiter: first-registered LDST source wins; loser holds and 
     REQUIRE(arbiter.current_committed_entry().has_value());
     // Deterministic: the FIRST registered source wins.
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 5);
-    REQUIRE_FALSE(scoreboard.current_pending(0, 5));
+    // Both bits are still pending: the grant registers here and its clear is
+    // staged from the committed rank at the next evaluate (spec sec 4.7,
+    // sec 8).
+    REQUIRE(scoreboard.current_pending(0, 5));
     REQUIRE(scoreboard.current_pending(0, 6));  // second still pending
     // No global writeback stall: a load contending with another load is not a
     // DUE fixed-writeback preemption. Only fixed-vs-load preemption raises
@@ -1624,10 +1675,17 @@ TEST_CASE("WritebackArbiter: first-registered LDST source wins; loser holds and 
     scoreboard.commit();
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 6);
-    REQUIRE_FALSE(scoreboard.current_pending(0, 6));
+    REQUIRE_FALSE(scoreboard.current_pending(0, 5));  // the winner's clear lands here
+    REQUIRE(scoreboard.current_pending(0, 6));        // the loser's follows next cycle
     REQUIRE_FALSE(second_source.current_has_result());
-    // One cycle past the last contention: still no freeze anywhere.
+    // One cycle past the last contention: still no freeze anywhere, and the
+    // loser's clear lands on this idle cycle.
     REQUIRE_FALSE(arbiter.current_writeback_stalled());
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    arbiter.commit();
+    scoreboard.commit();
+    REQUIRE_FALSE(scoreboard.current_pending(0, 6));
     REQUIRE(stats.writeback_frozen_cycles == 0);
 }
 
@@ -1658,6 +1716,11 @@ TEST_CASE("WritebackArbiter: fixed-priority drains one fixed-latency source per 
     std::array<Step, 3> steps{{{&alu, 10, ExecUnit::ALU},
                                {&mul, 11, ExecUnit::MULTIPLY},
                                {&div, 12, ExecUnit::DIVIDE}}};
+    // The scoreboard clear runs one rank behind the grant (spec sec 4.7,
+    // sec 8): each drain's register goes free on the FOLLOWING cycle, so the
+    // loop checks the previous step's clear beside this step's grant.
+    uint8_t previous_reg = 0;
+    bool has_previous = false;
     for (const auto& step : steps) {
         step.src->set_result(0, step.reg);
         REQUIRE_FALSE(arbiter.current_writeback_stalled());  // no load contending
@@ -1667,11 +1730,22 @@ TEST_CASE("WritebackArbiter: fixed-priority drains one fixed-latency source per 
         scoreboard.commit();
         REQUIRE(arbiter.current_committed_entry().has_value());
         REQUIRE(arbiter.current_committed_entry()->source_unit == step.unit);
-        REQUIRE_FALSE(scoreboard.current_pending(0, step.reg));
+        REQUIRE(scoreboard.current_pending(0, step.reg));
+        if (has_previous) {
+            REQUIRE_FALSE(scoreboard.current_pending(0, previous_reg));
+        }
+        previous_reg = step.reg;
+        has_previous = true;
     }
     // One cycle past the last drain: the registered rank of the final cycle is
-    // checked too, so a spurious stall cannot hide at the end of the loop.
+    // checked too, so a spurious stall cannot hide at the end of the loop, and
+    // the last drain's clear lands on this idle cycle.
     REQUIRE_FALSE(arbiter.current_writeback_stalled());
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    arbiter.commit();
+    scoreboard.commit();
+    REQUIRE_FALSE(scoreboard.current_pending(0, previous_reg));
     REQUIRE(stats.fixed_writeback_preempted_cycles == 0);
     REQUIRE(stats.writeback_frozen_cycles == 0);
 }
@@ -1704,10 +1778,19 @@ TEST_CASE("WritebackArbiter: fixed-priority scan picks the one ready fixed sourc
 
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->source_unit == ExecUnit::DIVIDE);
-    REQUIRE_FALSE(scoreboard.current_pending(0, 20));
+    // The grant registers here; its clear is staged from the committed rank at
+    // the next evaluate (spec sec 4.7, sec 8).
+    REQUIRE(scoreboard.current_pending(0, 20));
+
     // No load contended, so no equation fired — checked on the following cycle,
-    // which is where a registered stall would land.
+    // which is where a registered stall would land. That cycle also stages the
+    // grant's clear.
     REQUIRE_FALSE(arbiter.current_writeback_stalled());
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    arbiter.commit();
+    scoreboard.commit();
+    REQUIRE_FALSE(scoreboard.current_pending(0, 20));
     REQUIRE(stats.writeback_frozen_cycles == 0);
 }
 
@@ -2003,29 +2086,51 @@ TEST_CASE("Depth-3 buffer sustains exactly 3 issues across a full fetch stall",
     // ldst null -> the LDST FIFO gate sees an empty FIFO.
     scheduler.set_dependencies(&scoreboard, &branch_tracker, nullptr);
 
-    // No fetch is running — buffer will not be refilled. Three evaluate()
-    // cycles must each produce an ISSUED, and the fourth must report
-    // BUFFER_EMPTY with no issue.
-    for (uint32_t cycle = 0; cycle < 3; ++cycle) {
+    auto step = [&]() {
         scoreboard.seed_next();
         scheduler.evaluate();
         scheduler.commit();
         // The scheduler stages the pop; drive the per-warp
         // instr_buffer.commit() to apply it (bypass-tick() fixture pattern).
         warps[0].instr_buffer.commit();
-        REQUIRE(scheduler.current_output().has_value());
-        REQUIRE(scheduler.current_diagnostics()[0] == SchedulerIssueOutcome::ISSUED);
-    }
-    REQUIRE(stats.total_instructions_issued == 3);
-    REQUIRE(stats.warp_stall_buffer_empty[0] == 0);
+    };
 
-    scoreboard.seed_next();
-    scheduler.evaluate();
-    scheduler.commit();
-    warps[0].instr_buffer.commit();
+    // The issue stage is three ranks deep (spec sec 4.3): the ELIG rank of one
+    // cycle judges the candidate the SELECT rank of the next picks, and the
+    // ACT rank of the third puts the pick on the issue face. This first cycle
+    // is the warm-up ELIG — its SELECT reads the reset verdict rank, so it
+    // reports BUFFER_EMPTY before any candidate has been judged. The
+    // starvation this test is about is the count that lands once the buffered
+    // entries are gone, so it is measured as a delta from here.
+    step();
     REQUIRE_FALSE(scheduler.current_output().has_value());
+    REQUIRE(stats.total_instructions_issued == 0);
+    const uint64_t starved_before = stats.warp_stall_buffer_empty[0];
+
+    // No fetch is running — the buffer will not be refilled. Three SELECT
+    // cycles must each produce an ISSUED, one per buffered entry, and the
+    // fourth must report BUFFER_EMPTY with no issue.
+    for (uint32_t cycle = 0; cycle < 3; ++cycle) {
+        step();
+        REQUIRE(stats.total_instructions_issued == cycle + 1);
+        REQUIRE(scheduler.current_diagnostics()[0] == SchedulerIssueOutcome::ISSUED);
+        // The face carries the PREVIOUS pick, so it is still empty on the
+        // first of the three.
+        REQUIRE(scheduler.current_output().has_value() == (cycle > 0));
+    }
+    REQUIRE(stats.warp_stall_buffer_empty[0] == starved_before);
+
+    // The fourth SELECT starves; the face still carries the third pick's ACT.
+    step();
+    REQUIRE(stats.total_instructions_issued == 3);
+    REQUIRE(scheduler.current_output().has_value());
     REQUIRE(scheduler.current_diagnostics()[0] == SchedulerIssueOutcome::BUFFER_EMPTY);
-    REQUIRE(stats.warp_stall_buffer_empty[0] == 1);
+    REQUIRE(stats.warp_stall_buffer_empty[0] == starved_before + 1);
+
+    // One cycle later the face drains too and nothing follows it.
+    step();
+    REQUIRE_FALSE(scheduler.current_output().has_value());
+    REQUIRE(stats.total_instructions_issued == 3);
 }
 
 TEST_CASE("Depth-1 buffer starves immediately after one issue under fetch stall",
@@ -2056,22 +2161,42 @@ TEST_CASE("Depth-1 buffer starves immediately after one issue under fetch stall"
     // ldst null -> the LDST FIFO gate sees an empty FIFO.
     scheduler.set_dependencies(&scoreboard, &branch_tracker, nullptr);
 
-    scoreboard.seed_next();
-    scheduler.evaluate();
-    scheduler.commit();
-    // Apply the scheduler's staged buffer pop via the per-warp
-    // instr_buffer.commit() (bypass-tick() fixture pattern).
-    warps[0].instr_buffer.commit();
+    auto step = [&]() {
+        scoreboard.seed_next();
+        scheduler.evaluate();
+        scheduler.commit();
+        // Apply the scheduler's staged buffer pop via the per-warp
+        // instr_buffer.commit() (bypass-tick() fixture pattern).
+        warps[0].instr_buffer.commit();
+    };
+
+    // The warm-up ELIG cycle judges the single buffered entry; its SELECT
+    // reads the reset verdict rank and reports BUFFER_EMPTY, so the starvation
+    // proper is measured as a delta from here (spec sec 4.3's three-rank issue
+    // stage).
+    step();
+    REQUIRE_FALSE(scheduler.current_output().has_value());
+    REQUIRE(stats.total_instructions_issued == 0);
+    const uint64_t starved_before = stats.warp_stall_buffer_empty[0];
+
+    // The SELECT picks the one entry; its ACT reaches the face a cycle later.
+    step();
+    REQUIRE(stats.total_instructions_issued == 1);
+    REQUIRE(scheduler.current_diagnostics()[0] == SchedulerIssueOutcome::ISSUED);
+    REQUIRE_FALSE(scheduler.current_output().has_value());
+
+    // The very next SELECT starves — one issue is all a depth-1 buffer holds —
+    // while the face carries that pick's ACT.
+    step();
     REQUIRE(scheduler.current_output().has_value());
     REQUIRE(stats.total_instructions_issued == 1);
-
-    scoreboard.seed_next();
-    scheduler.evaluate();
-    scheduler.commit();
-    warps[0].instr_buffer.commit();
-    REQUIRE_FALSE(scheduler.current_output().has_value());
     REQUIRE(scheduler.current_diagnostics()[0] == SchedulerIssueOutcome::BUFFER_EMPTY);
-    REQUIRE(stats.warp_stall_buffer_empty[0] == 1);
+    REQUIRE(stats.warp_stall_buffer_empty[0] == starved_before + 1);
+
+    // And nothing follows it onto the face.
+    step();
+    REQUIRE_FALSE(scheduler.current_output().has_value());
+    REQUIRE(stats.total_instructions_issued == 1);
 }
 
 // NOTE: under the fault-registration contract (spec §4.8, contract §1) EBREAK
@@ -2135,9 +2260,10 @@ TEST_CASE("LdStUnit: a presentation held across a writeback freeze is consumed "
     LdstFreezeDriver drv(stats);
     OperandCollector opcoll(stats);
     opcoll.set_writeback_arbiter(&drv.arbiter);  // its face holds when frozen
-    // 32 AGUs over WARP_SIZE lanes: BEATS = 1, so a walk occupies 2 cycles
-    // (select, drain) and the entry reaches the FIFO on the third.
-    LdStUnit ldst(32, 4, stats);
+    // 8 AGUs over WARP_SIZE lanes: BEATS = 4, so the walk spans four select
+    // cycles, the drain runs in its own rank on the fifth, and the entry
+    // reaches the FIFO on the sixth.
+    LdStUnit ldst(8, 4, stats);
     RegFifo<AddrGenFIFOEntry> addr_gen_fifo;
     ldst.set_addr_gen_fifo(&addr_gen_fifo);
     ldst.set_operand_collector(&opcoll);
@@ -2183,26 +2309,44 @@ TEST_CASE("LdStUnit: a presentation held across a writeback freeze is consumed "
     REQUIRE_FALSE(ldst.current_busy());
 
     // Cycle 3 is the last cycle of the hold (stall low): the take fires, the
-    // face advances, and the walk's select cycle rides this cycle. A collision
-    // armed here freezes cycle 4, the drain cycle.
+    // face advances, and the walk's first beat select rides this cycle. A
+    // collision armed here freezes cycle 4, the walk's second select.
     cycle(/*collide=*/true, /*do_accept=*/false);
     REQUIRE(drv.arbiter.current_writeback_stalled());  // cycle 4 is frozen
     REQUIRE_FALSE(opcoll.current_output().has_value());
     REQUIRE(ldst.current_busy());
+    REQUIRE(ldst.current_cycles_remaining() == 3u);
     REQUIRE(stats.ldst_stats.instructions == 1u);
 
-    // Cycle 4 (frozen): the drain completes anyway -- the unit frees and the
-    // entry stands on the push face. A unit that froze its walk would still
-    // be busy here. Another collision freezes cycle 5, the push cycle.
+    // Cycles 4 and 5 (both frozen): the beat selects advance anyway -- a unit
+    // that froze its walk would show the same countdown on each of them.
     cycle(/*collide=*/true, /*do_accept=*/false);
     REQUIRE(drv.arbiter.current_writeback_stalled());  // cycle 5 is frozen
+    REQUIRE(ldst.current_busy());
+    REQUIRE(ldst.current_cycles_remaining() == 2u);
+    cycle(/*collide=*/true, /*do_accept=*/false);
+    REQUIRE(drv.arbiter.current_writeback_stalled());  // cycle 6 is frozen
+    REQUIRE(ldst.current_busy());
+    REQUIRE(ldst.current_cycles_remaining() == 1u);
+
+    // Cycle 6 (frozen): the last beat select hands the entry to the drain rank
+    // and frees the select rank. Another collision freezes cycle 7.
+    cycle(/*collide=*/true, /*do_accept=*/false);
+    REQUIRE(drv.arbiter.current_writeback_stalled());  // cycle 7 is frozen
     REQUIRE_FALSE(ldst.current_busy());
     REQUIRE(ldst.current_push_pending());
     REQUIRE(ldst.current_fifo_empty());
 
-    // Cycle 5 (frozen): the push lands and the global push count follows it.
+    // Cycle 7 (frozen): the drain completes and the entry stands on the push
+    // face. Another collision freezes cycle 8, the push cycle.
+    cycle(/*collide=*/true, /*do_accept=*/false);
+    REQUIRE(drv.arbiter.current_writeback_stalled());  // cycle 8 is frozen
+    REQUIRE(ldst.current_push_pending());
+    REQUIRE(ldst.current_fifo_empty());
+
+    // Cycle 8 (frozen): the push lands and the global push count follows it.
     cycle(/*collide=*/false, /*do_accept=*/false);
-    REQUIRE_FALSE(drv.arbiter.current_writeback_stalled());  // cycle 6 runs
+    REQUIRE_FALSE(drv.arbiter.current_writeback_stalled());  // cycle 9 runs
     REQUIRE_FALSE(ldst.current_fifo_empty());
     REQUIRE(ldst.current_fifo_total_pushes() == 1u);
     REQUIRE_FALSE(ldst.current_push_pending());

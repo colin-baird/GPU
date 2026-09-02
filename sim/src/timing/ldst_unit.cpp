@@ -7,14 +7,15 @@ LdStUnit::LdStUnit(uint32_t num_ldst_units, uint32_t fifo_depth,
                    uint32_t shared_fifo_depth, Stats& stats)
     : num_ldst_units_(num_ldst_units), fifo_depth_(fifo_depth),
       shared_fifo_depth_(shared_fifo_depth), stats_(stats) {
-    register_state(&busy_, &walk_left_, &pending_entry_, &push_slot_,
-                   &fifo_total_pushes_);
+    register_state(&busy_, &walk_left_, &pending_entry_, &drain_slot_,
+                   &push_slot_, &fifo_total_pushes_);
 }
 
 void LdStUnit::accept(const DispatchInput& input, uint64_t cycle) {
     // Writes only into the staged slot. The walk is not armed here: the
     // admission gate below runs first, and only a passing gate starts the
-    // BEATS + LSU_AGEN_DRAIN_CYCLES countdown.
+    // BEATS-cycle countdown. A predecessor in its drain cycle is untouched:
+    // it left the select rank for the drain rank at the previous edge.
     busy_.set_next(true);
     walk_left_.set_next(0);
 
@@ -63,11 +64,15 @@ void LdStUnit::evaluate() {
     // ldst_stats.busy_cycles is incremented at commit().
     busy_this_cycle_.drive(busy_.next());
 
-    // The push slot as it stands at the top of the cycle. The walk below may
-    // refill it; reading it here keeps the two events one cycle apart, which
-    // is exactly the pipeline shape (the entry the drain cycle completes is
-    // pushed on the following cycle).
+    // The push slot and the drain rank as they stand at the top of the cycle.
+    // The walk below may refill the drain rank; reading both here keeps the
+    // ranks one cycle apart, which is exactly the pipeline shape: the entry
+    // that leaves the walk spends the next cycle draining, the one after that
+    // on the push face, and is pushed on the third.
     const AddrGenFIFOEntry push_now = push_slot_.next();
+    const AddrGenFIFOEntry drain_now = drain_slot_.next();
+    push_slot_.set_next(drain_now);
+    drain_slot_.next_mut().valid = false;
 
     // Cross-stage push target selection. The AGU is shared between global
     // LD/ST and shared-memory SHLD/SHST -- it does the same rs1+imm address
@@ -83,7 +88,6 @@ void LdStUnit::evaluate() {
         return e.trace.is_shared_load || e.trace.is_shared_store;
     };
 
-    bool push_consumed = false;
     if (push_now.valid) {
         const bool is_shared = target_is_shared(push_now);
         RegFifo<AddrGenFIFOEntry>* target_fifo =
@@ -107,7 +111,6 @@ void LdStUnit::evaluate() {
         if (!is_shared) {
             push_staged_this_cycle_.drive(true);
         }
-        push_consumed = true;
     }
 
     if (busy_.next()) {
@@ -115,11 +118,12 @@ void LdStUnit::evaluate() {
             // ADMISSION GATE, BEFORE THE WALK. An operation presented while
             // its target FIFO has no free entry is held with its walk not yet
             // started; a walk, once started, runs to completion with no
-            // backpressure. The occupancy read counts the entry standing in
-            // the push slot, which already holds a FIFO entry (an entry is
-            // outstanding from its first beat push, not from its meta push) --
-            // without that term the operation accepted on the cycle its
-            // predecessor's meta lands would be admitted one entry too many.
+            // backpressure. The occupancy read counts the entries standing in
+            // the drain rank and the push slot, which already hold FIFO
+            // entries (an entry is outstanding from its first beat push, not
+            // from its meta push) -- without those terms the operation
+            // accepted on its predecessor's drain cycle would be admitted one
+            // entry too many.
             const bool is_shared = target_is_shared(pending_entry_.next());
             RegFifo<AddrGenFIFOEntry>* target_fifo =
                 is_shared ? shared_mem_fifo_ : addr_gen_fifo_;
@@ -128,8 +132,8 @@ void LdStUnit::evaluate() {
             const std::size_t queued =
                 target_fifo != nullptr ? target_fifo->current_size() : 0;
             const std::size_t in_push_slot =
-                (push_now.valid && target_is_shared(push_now) == is_shared) ? 1
-                                                                            : 0;
+                ((push_now.valid && target_is_shared(push_now) == is_shared) ? 1 : 0) +
+                ((drain_now.valid && target_is_shared(drain_now) == is_shared) ? 1 : 0);
             if (queued + in_push_slot < target_depth) {
                 walk_left_.set_next(current_addr_gen_latency());
             }
@@ -137,18 +141,15 @@ void LdStUnit::evaluate() {
         if (walk_left_.next() > 0) {
             walk_left_.next_mut()--;
             if (walk_left_.next() == 0) {
-                // The drain cycle has ended: the final beat record and the
-                // entry's meta stand on the push face, and the unit is free
-                // for the next operation on the very next cycle.
-                push_slot_.set_next(pending_entry_.next());
+                // The last beat select has run: the entry moves to the drain
+                // rank, where the add rank finishes it next cycle, and the
+                // select rank is free for the next operation on that very
+                // cycle (the BEATS accept cadence).
+                drain_slot_.set_next(pending_entry_.next());
                 pending_entry_.next_mut().valid = false;
                 busy_.set_next(false);
-                return;
             }
         }
-    }
-    if (push_consumed) {
-        push_slot_.next_mut().valid = false;
     }
 }
 

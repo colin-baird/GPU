@@ -92,6 +92,12 @@ struct IssueFixture {
 
     // One scheduler cycle in TimingModel's own phase order: seed, evaluate,
     // commit, apply the staged buffer pop, flip the scoreboard last.
+    //
+    // The issue stage is three ranks deep (spec sec 4.3): a candidate pushed
+    // before step k is judged by the ELIG rank at step k, PICKED by the SELECT
+    // rank at step k+1 -- where every stage-owned effect lands, the pending-bit
+    // set and the LSU-outstanding increment among them -- and published onto
+    // the issue face by the ACT rank at step k+2.
     void step() {
         scoreboard.seed_next();
         scheduler->evaluate();
@@ -134,8 +140,12 @@ TEST_CASE("WarpScheduler: a global load with live lanes claims its pending bit a
     IssueFixture f;
     f.load_and_push(0, 0, LW(5, 0, 0));
 
-    f.step();
+    f.step();  // ELIG judges the load
+    f.step();  // SELECT picks it: the set and the increment land here
+    REQUIRE(f.scoreboard.current_pending(0, 5));
+    REQUIRE(f.scoreboard.current_outstanding_lsu(0) == 1);
 
+    f.step();  // ACT publishes it onto the issue face
     REQUIRE(f.scheduler->current_output().has_value());
     REQUIRE(f.scheduler->current_output()->decoded.target_unit == ExecUnit::LDST);
     REQUIRE(f.scoreboard.current_pending(0, 5));
@@ -154,8 +164,12 @@ TEST_CASE("WarpScheduler: a shared load claims its pending bit and no "
     IssueFixture f;
     f.load_and_push(0, 0, encode_shld(6, 0, 0));
 
-    f.step();
+    f.step();  // ELIG judges the load
+    f.step();  // SELECT picks it: the set lands here, the counter does not
+    REQUIRE(f.scoreboard.current_pending(0, 6));
+    REQUIRE(f.scoreboard.current_outstanding_lsu(0) == 0);
 
+    f.step();  // ACT publishes it onto the issue face
     REQUIRE(f.scheduler->current_output().has_value());
     REQUIRE(f.scheduler->current_output()->decoded.type
             == InstructionType::SHARED_LOAD);
@@ -174,8 +188,12 @@ TEST_CASE("WarpScheduler: a global store claims an LSU-outstanding slot and no "
     IssueFixture f;
     f.load_and_push(0, 0, SW(/*rs2=*/2, /*rs1=*/0, 0));
 
-    f.step();
+    f.step();  // ELIG judges the store
+    f.step();  // SELECT picks it: the counter claims a slot, no bit is set
+    REQUIRE(f.no_pending(0));
+    REQUIRE(f.scoreboard.current_outstanding_lsu(0) == 1);
 
+    f.step();  // ACT publishes it onto the issue face
     REQUIRE(f.scheduler->current_output().has_value());
     REQUIRE(f.scheduler->current_output()->decoded.type == InstructionType::STORE);
     REQUIRE(f.no_pending(0));
@@ -194,8 +212,12 @@ TEST_CASE("WarpScheduler: an x0-destination global load claims an LSU-outstandin
     IssueFixture f;
     f.load_and_push(0, 0, LW(0, 0, 0));
 
-    f.step();
+    f.step();  // ELIG judges the load
+    f.step();  // SELECT picks it: the counter claims a slot, no bit is set
+    REQUIRE(f.no_pending(0));
+    REQUIRE(f.scoreboard.current_outstanding_lsu(0) == 1);
 
+    f.step();  // ACT publishes it onto the issue face
     REQUIRE(f.scheduler->current_output().has_value());
     REQUIRE(f.no_pending(0));
     REQUIRE(f.scoreboard.current_outstanding_lsu(0) == 1);
@@ -318,9 +340,12 @@ TEST_CASE("WarpScheduler: a same-rd successor is WAW-blocked until the arbiter "
           "commits the clear, and then claims the bit itself",
           "[scheduler][scoreboard][writeback][timing]") {
     // Three writers of the same register, back to back. §8's WAW rule holds
-    // each successor until the predecessor's write commits, and the release is
-    // REGISTERED — "1 cycle after scoreboard clear" — so the freed successor
-    // issues on the cycle AFTER the arbiter's commit, never on it.
+    // each successor until the predecessor's write commits, and the release
+    // rides two REGISTERED ranks: the arbiter's grant at cycle G stands in its
+    // committed entry at G, the clear is staged from that committed rank at
+    // G+1, so the successor's ELIG rank first reads the register free at G+2
+    // and the SELECT rank picks it at G+3 (§4.7, §8). The freed successor
+    // never issues on the grant cycle itself.
     //
     // The third writer is the load-bearing arm. It proves the release freed
     // exactly one writer: the successor that issues must claim the bit for
@@ -368,14 +393,29 @@ TEST_CASE("WarpScheduler: a same-rd successor is WAW-blocked until the arbiter "
     f.load_and_push(0, 4, ADDI(5, 0, 2));
     f.load_and_push(0, 8, ADDI(5, 0, 3));
 
-    // Cycle 1: the first writer issues and claims x5.
+    // Cycle 1: the ELIG rank judges the first writer; nothing has been picked.
+    cycle(false);
+    REQUIRE(f.stats.total_instructions_issued == 0);
+    REQUIRE(f.no_pending(0));
+
+    // Cycle 2: the SELECT rank picks it and claims x5. The ELIG rank running
+    // beside the pick judges the second writer against the freshly staged bit
+    // (§4.3's intra-face fold), so the successor is already refused here.
+    cycle(false);
+    REQUIRE(f.stats.total_instructions_issued == 1);
+    REQUIRE(f.scoreboard.current_pending(0, 5));
+
+    // Cycle 3: the first writer stands on the issue face while the SELECT rank
+    // consumes the second writer's refusal.
     cycle(false);
     REQUIRE(f.scheduler->current_output().has_value());
     REQUIRE(f.scheduler->current_output()->pc == 0);
-    REQUIRE(f.scoreboard.current_pending(0, 5));
+    REQUIRE(f.scheduler->current_diagnostics()[0]
+            == SchedulerIssueOutcome::SCOREBOARD);
 
-    // Cycles 2-3: the second writer is held. The block is a standing gate read
-    // from committed state, not a verdict cached at first sight of the hazard.
+    // Cycles 4-5: the second writer stays held. The block is a standing gate
+    // read from committed state, not a verdict cached at first sight of the
+    // hazard.
     for (int i = 0; i < 2; ++i) {
         cycle(false);
         REQUIRE_FALSE(f.scheduler->current_output().has_value());
@@ -385,27 +425,48 @@ TEST_CASE("WarpScheduler: a same-rd successor is WAW-blocked until the arbiter "
     }
     REQUIRE(f.stats.total_instructions_issued == 1);
 
-    // Cycle 4: the first writer's writeback commits. The clear is staged this
-    // cycle and flips with the scoreboard, so the scheduler — which read
-    // committed state at its own evaluate — still sees the hazard and issues
-    // nothing. This is §8's registered clear: the bit is gone AFTER the cycle,
-    // and the successor's eligibility is a NEXT-cycle fact.
+    // Cycle 6 (the grant, G): the first writer's writeback wins the port and
+    // registers into the arbiter's committed entry. The clear is driven FROM
+    // that committed rank, so the bit is still set at the end of this cycle.
     cycle(true);
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 5);
-    REQUIRE_FALSE(f.scoreboard.current_pending(0, 5));
+    REQUIRE(f.scoreboard.current_pending(0, 5));
     REQUIRE(f.stats.total_instructions_issued == 1);
 
-    // Cycle 5: the successor issues — one cycle after the clear, §8's minimum
-    // read-after-write latency — and claims x5 for itself.
+    // Cycle 7 (G+1): the arbiter stages the clear off its committed entry and
+    // it flips with the scoreboard. The scheduler read committed state at its
+    // own evaluate, so both ranks still see the hazard.
+    cycle(false);
+    REQUIRE_FALSE(f.scoreboard.current_pending(0, 5));
+    REQUIRE(f.scheduler->current_diagnostics()[0]
+            == SchedulerIssueOutcome::SCOREBOARD);
+    REQUIRE(f.stats.total_instructions_issued == 1);
+
+    // Cycle 8 (G+2): the ELIG rank is the first to read the register free; the
+    // SELECT rank is still consuming the verdict judged before the clear.
+    cycle(false);
+    REQUIRE(f.scheduler->current_diagnostics()[0]
+            == SchedulerIssueOutcome::SCOREBOARD);
+    REQUIRE(f.stats.total_instructions_issued == 1);
+
+    // Cycle 9 (G+3): the successor is picked — §8's minimum read-after-write
+    // latency measured across the two registered ranks — and claims x5 for
+    // itself, so the third writer is refused by the ELIG rank beside it.
+    cycle(false);
+    REQUIRE(f.stats.total_instructions_issued == 2);
+    REQUIRE(f.scoreboard.current_pending(0, 5));
+
+    // Cycle 10: the successor stands on the issue face. One clear released one
+    // writer; the released writer re-armed the hazard, so the third writer is
+    // refused from here on.
     cycle(false);
     REQUIRE(f.scheduler->current_output().has_value());
     REQUIRE(f.scheduler->current_output()->pc == 4);
-    REQUIRE(f.scoreboard.current_pending(0, 5));
-    REQUIRE(f.stats.total_instructions_issued == 2);
+    REQUIRE(f.scheduler->current_diagnostics()[0]
+            == SchedulerIssueOutcome::SCOREBOARD);
 
-    // Cycle 6: the third writer is blocked by the SECOND writer's own bit. One
-    // clear released one writer; the released writer re-armed the hazard.
+    // Cycle 11: the third writer is blocked by the SECOND writer's own bit.
     cycle(false);
     REQUIRE_FALSE(f.scheduler->current_output().has_value());
     REQUIRE(f.scheduler->current_diagnostics()[0]

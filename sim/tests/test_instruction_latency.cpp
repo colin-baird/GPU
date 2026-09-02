@@ -132,10 +132,13 @@ WbObservation run_and_capture(const std::vector<uint32_t>& program,
 
 TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets",
           "[timing][latency]") {
-    // A unit's scheduler-issue -> writeback offset is its measured execute
-    // latency plus the fixed scheduler->opcoll->unit front-pipeline transit:
-    // two REGISTERED forward edges.
-    constexpr uint32_t kFrontPipelineTransit = 2;
+    // A unit's issue -> writeback offset (spec §4.7) is anchored at the issue
+    // stage's ELIGIBILITY evaluation cycle, while `WritebackEntry.issue_cycle`
+    // is stamped where the unit ACCEPTS the op -- `kIssuePathEdges` REGISTERED
+    // edges later (evaluate -> select -> act -> operand collect -> unit
+    // accept, spec §4.3). The offset is therefore the measured execute latency
+    // plus that fixed front-pipeline transit.
+    constexpr uint32_t kFrontPipelineTransit = kIssuePathEdges;
 
     const SimConfig defaults;  // multiply_pipeline_stages default (3)
 
@@ -149,11 +152,11 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
     // measured writeback latency data-dependent (the early-out drains its
     // completion slot opportunistically), so the latency+transit identity used
     // for the fixed units does NOT apply to it. The divide still RESERVES a
-    // worst-case bitmap slot at issue + (kDivideWorstCompute + 5) — the
+    // worst-case bitmap slot at issue + (kDivideWorstCompute + 7) — the
     // worst-case K+2 compute occupancy of the 8-group narrow schedule (the
     // face and operand-SELECT cycles included) plus the PUSH completion
-    // stage on the reserved-slot schedule, exercised in
-    // the divide-specific block below —
+    // stage, carried back to the evaluation cycle across the issue path,
+    // exercised in the divide-specific block below —
     // but a data-dependent op cannot be pinned to a single fixed offset here.
     // Its latency is exercised separately below.
     const std::vector<Case> cases = {
@@ -192,7 +195,7 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
     }
 
     // DIVIDE reserves a WORST-CASE writeback slot at issue +
-    // (kDivideWorstCompute + 5) so it never preempts a fixed unit; the
+    // (kDivideWorstCompute + 7) so it never preempts a fixed unit; the
     // early-finished result drains OPPORTUNISTICALLY from the completion slot
     // into an idle writeback cycle. In this single-warp/idle-port probe the
     // opportunistic drain lands at the earliest cycle the slot is occupied.
@@ -207,12 +210,12 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
     // the dividend — the default 0/0 program would be a K = 24 divide. We set
     // the dividend EXPLICITLY and pin two deterministic points. The
     // reserved-slot offset is the largest fixed offset
-    // (= kDivideWorstCompute + 5, the worst-case K+2 occupancy plus the PUSH
-    // stage on the reserved-slot schedule):
+    // (= kDivideWorstCompute + 7, the worst-case K+2 occupancy plus the PUSH
+    // stage, measured from the evaluation cycle):
     REQUIRE(compute_issue_to_writeback_offset(
                 ExecUnit::DIVIDE, defaults.multiply_pipeline_stages,
                 defaults.num_multiply_lanes) ==
-            kDivideWorstCompute + 5);
+            kDivideWorstCompute + 7);
 
     // (a) Mid-value dividend pins the actual formula (not just the clamp
     //     ceiling): ADDI x1, x0, 100 -> dividend 100, msb(100)=6 -> 7
@@ -241,8 +244,8 @@ TEST_CASE("Instruction latency: fixed-latency pipelines match writeback offsets"
     //     case). At the ceiling the opportunistic drain and the reserved slot
     //     coincide in the unit's own timeline: K = worst leaves no slack,
     //     which is why this endpoint measures kDivideWorstCompute + 3 while
-    //     the reserved-slot offset above (issue-relative, two front-pipeline
-    //     edges earlier) is kDivideWorstCompute + 5.
+    //     the reserved-slot offset above (anchored at the evaluation cycle,
+    //     kIssuePathEdges earlier) is kDivideWorstCompute + 7.
     {
         const WbObservation div_obs = run_and_capture(
             {encode_lui(1, 0x80000u), encode_div(5, 1, 2), encode_ecall()},
@@ -271,7 +274,10 @@ TEST_CASE("Instruction latency: configured multiply depth changes writeback offs
     REQUIRE(latency == kConfiguredMulStages +
             (compute_multiply_drain_groups(kNumMultiplyLanes) - 1));
 
-    constexpr uint32_t kFrontPipelineTransit = 2;
+    // The offset is anchored at the evaluation cycle, the stamped
+    // issue_cycle at the unit accept: `kIssuePathEdges` registered edges apart
+    // (spec §4.3).
+    constexpr uint32_t kFrontPipelineTransit = kIssuePathEdges;
     const uint32_t runtime_offset = compute_issue_to_writeback_offset(
         ExecUnit::MULTIPLY, kConfiguredMulStages, kNumMultiplyLanes);
     REQUIRE(runtime_offset == latency + kFrontPipelineTransit);
@@ -322,19 +328,21 @@ TEST_CASE("Instruction latency: configured multiply lane count changes writeback
 
 TEST_CASE("Instruction latency: issue and operand-collection cycles are accounted for",
           "[timing][latency]") {
-    // The test above folds the scheduler->opcoll->unit front pipeline into a
-    // +2 constant. This case opens that constant up and confirms the two
-    // front-end cycles are genuinely spent where expected:
+    // The test above folds the issue path into the `kIssuePathEdges` constant.
+    // This case opens that constant up and confirms the front-end cycles are
+    // genuinely spent where expected:
     //
     //   front_span := issue_to_writeback_offset - (committed - issue_cycle)
-    //              == 1  (the single REGISTERED scheduler->opcoll issue edge)
+    //              == kIssueStageRanks  (the issue stage's REGISTERED ranks)
     //               + operand-collection cycles  (measured, not assumed)
     //
     // The operand-collection cycles are read directly from
-    // Stats::operand_collector_busy_cycles. The issue stage is a single
-    // REGISTERED handoff — the scheduler never holds an issued instruction for
-    // more than one cycle — so its contribution is the irreducible "1" above,
+    // Stats::operand_collector_busy_cycles. The issue stage is three
+    // REGISTERED ranks deep — eligibility, selection, action (spec §4.3) — so
+    // a candidate judged at cycle E reaches the dispatch face at E+3 and the
+    // unit accepts at E+4; the stage's contribution is that fixed rank count,
     // isolated here as (front_span - operand-collection cycles).
+    constexpr uint64_t kIssueStageRanks = kIssuePathEdges - 1;
 
     // A program of just [ECALL] isolates the trailing ECALL's own one-cycle
     // operand-collection occupancy, which is subtracted from every
@@ -350,16 +358,17 @@ TEST_CASE("Instruction latency: issue and operand-collection cycles are accounte
         uint64_t expected_operand_collect_cycles;
     };
     // DIVIDE is excluded: the front-span decomposition below relies on a fixed
-    // execute latency (offset - exec_span = 1 + opcoll cycles). DIVIDE does
-    // reserve a worst-case writeback offset of kDivideWorstCompute + 4
-    // (= 276), but its actual execute latency is data-dependent (the radix-2
-    // early-out over sequential lane-groups), so the fixed front-span
+    // execute latency (offset - exec_span = kIssueStageRanks + opcoll cycles).
+    // DIVIDE does reserve a worst-case writeback offset of
+    // kDivideWorstCompute + 7 (= 279), but its actual execute latency is
+    // data-dependent (the radix-2 early-out over sequential lane-groups), so
+    // the fixed front-span
     // identity does not apply to it. Its operand-collection cost is the same
     // 1 cycle as the other 2-operand ops; the variable execute latency and
     // the reserved-slot drain are covered elsewhere.
     //
     // TMEMRD (spec §2.2.1/§4.6) retires as an ordinary ALU-path source with a
-    // normal writeback-bitmap reservation (offset 6, identical to ADDI) --
+    // normal writeback-bitmap reservation (offset 8, identical to ADDI) --
     // spent exactly ONE operand-collection cycle (it has no GPRF sources at
     // all, num_src_regs==0).
     const std::vector<Case> cases = {
@@ -381,18 +390,19 @@ TEST_CASE("Instruction latency: issue and operand-collection cycles are accounte
         REQUIRE(operand_collect == c.expected_operand_collect_cycles);
 
         // (2) Decompose the front pipeline: issue->writeback offset minus the
-        // measured unit-accept->writeback span is the issue->unit-accept span,
-        // which must equal one issue edge plus the measured opcoll cycles.
+        // measured unit-accept->writeback span is the evaluate->unit-accept
+        // span, which must equal the issue stage's registered ranks plus the
+        // measured opcoll cycles.
         const uint32_t offset =
             compute_issue_to_writeback_offset(c.unit);
         const uint64_t exec_span = obs.commit_cycle - obs.entry.issue_cycle;
         REQUIRE(offset > exec_span);
         const uint64_t front_span = offset - exec_span;
-        REQUIRE(front_span == 1 + operand_collect);
+        REQUIRE(front_span == kIssueStageRanks + operand_collect);
 
-        // (3) The issue stage itself is exactly one cycle — a single
-        // REGISTERED scheduler->opcoll handoff, isolated from the opcoll span.
-        REQUIRE(front_span - operand_collect == 1);
+        // (3) The issue stage itself is exactly three cycles — the ELIG,
+        // SELECT and ACT ranks (spec §4.3) — isolated from the opcoll span.
+        REQUIRE(front_span - operand_collect == kIssueStageRanks);
     }
 
     // (4) End-to-end punchline (timing claim T3): TENSOR (TMMA/TMEMLD/TMEMZ)
@@ -402,7 +412,7 @@ TEST_CASE("Instruction latency: issue and operand-collection cycles are accounte
     // reserved-slot offset).
     REQUIRE(compute_issue_to_writeback_offset(ExecUnit::TENSOR) == 0);
     REQUIRE(compute_issue_to_writeback_offset(ExecUnit::MULTIPLY) ==
-            kMulPipelineStages + 2 +
+            kMulPipelineStages + kIssuePathEdges +
             (compute_multiply_drain_groups(kNumMultiplyLanes) - 1));
 }
 
@@ -425,20 +435,22 @@ TEST_CASE("Instruction latency: consecutive LDST issues are spaced by the addr-g
           "[timing][latency][ldst]") {
     // Spec §4.3 ("Per-unit structural-hazard countdown"): "LDST uses this
     // countdown for the runtime addr-gen occupancy": its address-generation
-    // stage holds exactly one op and LdStUnit::accept() overwrites it
+    // select rank holds exactly one op and LdStUnit::accept() overwrites it
     // unconditionally, so consecutive LDST issues must be spaced. §5.1 sets
-    // that occupancy at BEATS + 1, where BEATS = ceil(WARP_SIZE /
-    // num_ldst_units) is the beat walk and the extra cycle is the select->add
-    // rank's drain. With the default num_ldst_units = 8 and WARP_SIZE = 32 the
-    // spacing is ceil(32/8) + 1 = 5 cycles.
+    // the ACCEPT CADENCE at BEATS = ceil(WARP_SIZE / num_ldst_units), the beat
+    // walk: the drain cycle that follows the walk runs in a rank of its own,
+    // so the successor is accepted on the predecessor's drain cycle and the
+    // two walks overlap by that one cycle. With the default num_ldst_units = 8
+    // and WARP_SIZE = 32 the spacing is ceil(32/8) = 4 cycles.
     //
     // This runs two INDEPENDENT loads back-to-back (distinct destination
     // registers, no RAW/WAW, both sourced from the always-ready x0, distinct
     // cache lines) through the full TimingModel and measures the spacing
     // between their issues via the issue_cycle stamped on each load's committed
     // writeback. That stamp is the LdStUnit accept cycle (ldst_unit.cpp:
-    // pe.issue_cycle = cycle); both loads traverse the identical +2 REGISTERED
-    // scheduler->opcoll->unit front pipeline, so the DIFFERENCE of the two
+    // pe.issue_cycle = cycle); both loads traverse the identical
+    // `kIssuePathEdges` REGISTERED evaluate->select->act->opcoll->unit front
+    // pipeline, so the DIFFERENCE of the two
     // accept cycles equals the difference of the two scheduler-issue cycles —
     // exactly the addr-gen spacing. Nothing else can widen it here: the
     // gather/coalescing serialization happens downstream at COALESCING time
@@ -503,7 +515,7 @@ TEST_CASE("Instruction latency: consecutive LDST issues are spaced by the addr-g
         return out;
     };
 
-    SECTION("default num_ldst_units = 8 -> spacing 5") {
+    SECTION("default num_ldst_units = 8 -> spacing 4") {
         const TwoLoad d = run_two_loads(8);
 
         // (d) Both loads must actually retire. A clobbered addr-gen slot (the
@@ -515,40 +527,40 @@ TEST_CASE("Instruction latency: consecutive LDST issues are spaced by the addr-g
         REQUIRE(d.e5.source_unit == ExecUnit::LDST);
         REQUIRE(d.e6.source_unit == ExecUnit::LDST);
 
-        // (a) The second load issues exactly ceil(32/8) + 1 = 5 cycles after
-        //     the first — the addr-gen occupancy, expressed as the difference
+        // (a) The second load issues exactly ceil(32/8) = 4 cycles after the
+        //     first — the addr-gen accept cadence, expressed as the difference
         //     of the two stamped accept cycles (equal to the scheduler-issue
         //     spacing; see the block comment).
         const uint64_t spacing = d.e6.issue_cycle - d.e5.issue_cycle;
-        REQUIRE(spacing == 5u);
-        // Formula, not literal: BEATS + the drain rank.
-        REQUIRE(spacing == (WARP_SIZE + 8u - 1u) / 8u + LSU_AGEN_DRAIN_CYCLES);
+        REQUIRE(spacing == 4u);
+        // Formula, not literal: the beat walk.
+        REQUIRE(spacing == (WARP_SIZE + 8u - 1u) / 8u);
 
-        // (b) Stall attribution: the second load is blocked on cycles T+1..T+4
-        //     (spacing - 1 = 4 cycles) and is charged to the LDST unit-busy
+        // (b) Stall attribution: the second load is blocked on cycles T+1..T+3
+        //     (spacing - 1 = 3 cycles) and is charged to the LDST unit-busy
         //     counter each of those cycles. Nothing else stalls on unit-busy
         //     here, so the two counters agree exactly.
-        REQUIRE(d.ldst_unit_busy_stall == 4u);
-        REQUIRE(d.warp_stall_unit_busy == 4u);
+        REQUIRE(d.ldst_unit_busy_stall == 3u);
+        REQUIRE(d.warp_stall_unit_busy == 3u);
     }
 
-    SECTION("adversarial: num_ldst_units = 16 -> spacing shrinks to 3") {
-        // (c) The spacing follows ceil(WARP_SIZE / num_ldst_units) + 1, not a
-        //     hardcoded 5. Doubling the AGU count halves the walk to
-        //     ceil(32/16) = 2 beats; the drain rank is one cycle whatever the
-        //     width, so the spacing and the stall window shrink to 3 and 2.
-        //     This section fails if the countdown were pinned to a constant, or
-        //     if the drain cycle were folded into the beat count.
+    SECTION("adversarial: num_ldst_units = 16 -> spacing shrinks to 2") {
+        // (c) The spacing follows ceil(WARP_SIZE / num_ldst_units), not a
+        //     hardcoded 4. Doubling the AGU count halves the walk to
+        //     ceil(32/16) = 2 beats, so the spacing and the stall window shrink
+        //     to 2 and 1. This section fails if the countdown were pinned to a
+        //     constant, or if the drain rank were charged to the accept
+        //     cadence.
         const TwoLoad w = run_two_loads(16);
 
         REQUIRE(w.seen5);
         REQUIRE(w.seen6);
 
         const uint64_t spacing = w.e6.issue_cycle - w.e5.issue_cycle;
-        REQUIRE(spacing == 3u);
-        REQUIRE(spacing == (WARP_SIZE + 16u - 1u) / 16u + LSU_AGEN_DRAIN_CYCLES);
-        REQUIRE(w.ldst_unit_busy_stall == 2u);  // spacing - 1
-        REQUIRE(w.warp_stall_unit_busy == 2u);
+        REQUIRE(spacing == 2u);
+        REQUIRE(spacing == (WARP_SIZE + 16u - 1u) / 16u);
+        REQUIRE(w.ldst_unit_busy_stall == 1u);  // spacing - 1
+        REQUIRE(w.warp_stall_unit_busy == 1u);
     }
 }
 

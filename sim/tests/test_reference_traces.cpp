@@ -7,12 +7,16 @@
 // quantity is captured/reported rather than hard-asserted, and the robust
 // (P1-independent) invariant is the REQUIRE.
 //
-// Cycle-axis note (validated by test_instruction_latency.cpp): a WritebackEntry
-// stamps issue_cycle at UNIT-ACCEPT = scheduler_issue + 1 (sched->opcoll) +
-// operand_collect_cycles. For 2-operand ops that is scheduler_issue + 2. Issue
-// *differences* between two such ops therefore equal their scheduler-issue
-// differences exactly, independent of the absolute first-issue cycle (the
-// reference's flagged P1 ambiguity). Group-A/B relative checks use that fact.
+// Cycle-axis note (spec sec 4.3/4.7; the reference doc's P1): every absolute
+// cycle in the reference is anchored on an instruction's ELIG cycle E -- the
+// evaluation whose verdict the issue stage's SELECT rank consumes. The stage
+// is three ranks deep: ELIG @E -> SELECT (the pick, the pop, the scoreboard
+// set) @E+1 -> ACT @E+2 -> the issue face / operand collect @E+3 -> UNIT
+// ACCEPT @E+4. A WritebackEntry stamps issue_cycle at that unit accept, so
+// every stamp below is E + 4 and stamp *differences* between two ops equal
+// their ELIG differences exactly. The stamped span commit_cycle - issue_cycle
+// is the unit's own datapath depth measured from its accept (ALU 4), which
+// the issue stage's depth does not touch.
 
 #include "catch.hpp"
 
@@ -225,16 +229,16 @@ constexpr uint32_t F_FULL_MASK = 0xFFFFFFFFu;
 // Because of the mandatory leading CSRRS, this skeleton's absolute cycles are
 // NOT simply the doc's F1 numbers plus one back-to-back issue slot: BLT
 // genuinely READS x1 (rs1), which CSRRS just wrote, so it is a true RAW
-// consumer (spec sec 4.2/A1's scoreboard rule: with a 4-stage ALU producer
-// the write commits at producer_issue+6 and its scoreboard clear is visible
-// at producer_issue+7, so a dependent cannot issue before that), not merely
-// "one extra independent op ahead of SETRPC". SETRPC sits between them but
-// does not read x1, so it covers only 1 of the 7 required cycles -- BLT is
-// held to CSRRS_issue+7, not CSRRS_issue+2. SETRPC issues at
-// scheduler-cycle 4 (doc: 3, +1, unaffected -- it doesn't read x1), but BLT
-// (T_br) issues at scheduler-cycle 10 (doc: 4, +6, RAW-bound, not +1). Every
-// DP2/DP3/DP4 relative offset (+10 flush refill, +6 correct-resolve bubble,
-// +1 back-to-back) composes exactly as pinned from that corrected T_br=11
+// consumer (spec sec 4.7/8, doc A1: with a 4-stage ALU producer the write
+// commits at producer_E+8 and its scoreboard clear is visible to the ELIG
+// scan at producer_E+10, so a dependent cannot be judged eligible before
+// that), not merely "one extra independent op ahead of SETRPC". SETRPC sits
+// between them but does not read x1, so it covers only 1 of the 10 required
+// cycles -- BLT is held to CSRRS_E+10, not CSRRS_E+2. SETRPC is judged at
+// ELIG 5 (doc: 4, +1, unaffected -- it doesn't read x1), but BLT (T_br) is
+// judged at ELIG 14 (doc: 5, +9, RAW-bound, not +1). Every DP2/DP3/DP4
+// relative offset (+12 flush refill, +7 correct-resolve bubble, +1
+// back-to-back) composes exactly as pinned from that corrected T_br=14
 // anchor -- validated against F2's literal doc-exact numbers below, where x1
 // comes from kernel_args (pre-existing state, never "issued", so BLT there
 // has no RAW wait at all and matches the doc's T_br=5 verbatim).
@@ -340,25 +344,48 @@ TEST_CASE("RefTrace calibration: first-issue cycle and independent spacing", "[r
     REQUIRE(b);
     REQUIRE(c);
 
-    // P1: scheduler_issue of I0 = issue_cycle - 2 (2-operand front transit).
-    // Reference predicts scheduler_issue == 4 (fetch @1, fetch register @2,
-    // decode rank @3, buffer and issue @4), i.e. stamped issue_cycle == 6.
+    // P1: I0's ELIG = issue_cycle - 4 (the four issue-path edges, file header
+    // note). Reference predicts ELIG == 4 (fetch @1, fetch register @2,
+    // decode rank @3, buffer and evaluation @4; pick @5, ACT @6, face @7),
+    // i.e. stamped issue_cycle == 8.
     CAPTURE(a->issue_cycle, a->commit_cycle);
-    CHECK(a->issue_cycle == 6);  // flagged ambiguity #1 — reports actual if it differs
+    CHECK(a->issue_cycle == 8);  // flagged ambiguity #1 — reports actual if it differs
 
-    // Back-to-back independent ALU ops issue one cycle apart.
+    // Back-to-back independent ALU ops are judged one cycle apart.
     CHECK(b->issue_cycle - a->issue_cycle == 1);
     CHECK(c->issue_cycle - b->issue_cycle == 1);
 
-    // P2 spot: ALU issue->writeback offset = (commit-issue) + 2 == 6. The
-    // stamp is the unit-accept cycle (scheduler_issue + 2), so adding the 2
-    // recovers the scheduler-relative offset: 2 registered issue-path edges
-    // plus the ALU's own 4 pipeline stages (EX0/EX1/EX2/EX3, spec sec 4.6).
-    CHECK((a->commit_cycle - a->issue_cycle) + 2 == 6);
+    // P2 spot: ALU ELIG->writeback offset = (commit-issue) + 4 == 8. The
+    // stamp is the unit-accept cycle (ELIG + 4), so adding the 4 recovers the
+    // ELIG-relative offset: the four registered issue-path edges plus the
+    // ALU's own 4 pipeline stages (EX0/EX1/EX2/EX3, spec sec 4.6).
+    CHECK((a->commit_cycle - a->issue_cycle) + 4 == 8);
+}
+
+TEST_CASE("RefTrace calibration: a lone streaming warp issues 3 of every 5 cycles",
+          "[reftrace][calib]") {
+    // P1's steady-state cadence. Spec sec 4.2's depth-3 capacity gate counts
+    // the buffer's COMMITTED occupancy plus the two in-flight slots (fetch
+    // register, decode rank), and the pop lands at the SELECT edge -- one
+    // cycle after the ELIG that judged the head -- so the judged head is still
+    // counted on its pick cycle and the gate closes for two cycles per period:
+    // fetches at 1,2,3 / 6,7,8 / 11,... -> ELIG at 4,5,6 / 9,10,11 / 14 ->
+    // stamps 8,9,10 / 13,14,15 / 18. A gate that read a same-cycle pop credit
+    // would close for one cycle and give 3 of 4 instead.
+    PipeRun r(1);
+    r.run({ADDI(5, 0, 1), ADDI(6, 0, 2), ADDI(7, 0, 3), ADDI(8, 0, 4),
+           ADDI(9, 0, 5), ADDI(10, 0, 6), ADDI(11, 0, 7), ECALL()});
+    const uint64_t expected[7] = {8, 9, 10, 13, 14, 15, 18};
+    for (uint32_t i = 0; i < 7; ++i) {
+        const WbRec* w = r.first(0, 5 + i);
+        REQUIRE(w);
+        CAPTURE(i, w->issue_cycle);
+        CHECK(w->issue_cycle == expected[i]);
+    }
 }
 
 // =============================== Group A =====================================
-TEST_CASE("RefTrace A1: RAW ALU->ALU stalls dependent by 7 issue cycles", "[reftrace][scoreboard]") {
+TEST_CASE("RefTrace A1: RAW ALU->ALU stalls dependent by 10 issue cycles", "[reftrace][scoreboard]") {
     PipeRun r(1);
     r.run({ADD(5, 1, 2), ADD(6, 5, 3), ECALL()});
     const WbRec* p = r.first(0, 5);
@@ -366,10 +393,14 @@ TEST_CASE("RefTrace A1: RAW ALU->ALU stalls dependent by 7 issue cycles", "[reft
     REQUIRE(p);
     REQUIRE(d);
     CAPTURE(p->issue_cycle, d->issue_cycle);
-    CHECK(d->issue_cycle - p->issue_cycle == 7);  // T_d - T_p = 3 + ExecLat(ALU=4)
+    // E_d - E_p = 6 + ExecLat(ALU=4): the four issue-path edges to the
+    // producer's accept, its four stages, the arbiter's registered committed
+    // pulse and the scoreboard's own latch (the clear is visible to the ELIG
+    // scan two cycles after the consume, spec sec 4.7/8; doc P3).
+    CHECK(d->issue_cycle - p->issue_cycle == 10);
 }
 
-TEST_CASE("RefTrace A2: RAW MUL->ALU stalls dependent by 14 issue cycles", "[reftrace][scoreboard]") {
+TEST_CASE("RefTrace A2: RAW MUL->ALU stalls dependent by 17 issue cycles", "[reftrace][scoreboard]") {
     PipeRun r(1);
     r.run({MUL(5, 1, 2), ADD(6, 5, 3), ECALL()});
     const WbRec* p = r.first(0, 5);
@@ -377,24 +408,25 @@ TEST_CASE("RefTrace A2: RAW MUL->ALU stalls dependent by 14 issue cycles", "[ref
     REQUIRE(p);
     REQUIRE(d);
     CAPTURE(p->issue_cycle, d->issue_cycle);
-    // 3 + ExecLat(MUL) where ExecLat = STAGES(4) + the 4-lane drain tail
+    // 6 + ExecLat(MUL) where ExecLat = STAGES(4) + the 4-lane drain tail
     // (ceil(32/4) - 1 = 7) = 11 (reference doc P2/A2).
-    CHECK(d->issue_cycle - p->issue_cycle == 14);
+    CHECK(d->issue_cycle - p->issue_cycle == 17);
 }
 
-TEST_CASE("RefTrace A3: RAW DIV->ALU stalls dependent by 277 issue cycles", "[reftrace][scoreboard]") {
+TEST_CASE("RefTrace A3: RAW DIV->ALU stalls dependent by 281 issue cycles", "[reftrace][scoreboard]") {
     PipeRun r(1);
     // DECOUPLED-WRITEBACK NARROW DIVIDE (spec §4.6/§4.7). Make the worst case
     // EXPLICIT: signed DIV of INT_MIN / 1 -> 32 iterations in every one of
     // the 8 lane-groups (all lanes share the dividend), so
-    // K = 8 * (32 + 2) = kDivideWorstCompute = 272. Compute occupies the face
-    // and SELECT cycles plus the K group-schedule cycles, and the finished
-    // rank then traverses the PUSH completion stage, so the slot load is
-    // committed at L+276. For the WORST-CASE divide there is no opportunistic
-    // window — the result is DUE at its reserved slot L+277 the moment it
-    // appears, so it drains at L+277 exactly.
-    // Scoreboard clears @L+277, visible @L+278, dependent issues @L+278:
-    // spacing = kDivideWorstCompute + 6 = 278.
+    // K = 8 * (32 + 2) = kDivideWorstCompute = 272. The divide is accepted at
+    // E+4; compute occupies the face and SELECT cycles plus the K
+    // group-schedule cycles, and the finished rank then traverses the PUSH
+    // completion stage, so the slot load is committed at E+278. For the
+    // WORST-CASE divide there is no opportunistic window — the result is DUE
+    // at its reserved slot E+279 the moment it appears, so it drains at
+    // E+279 exactly. The clear is visible to the ELIG scan two cycles after
+    // the consume (doc P3), so the dependent is judged @E+281:
+    // spacing = kDivideWorstCompute + 9 = 281.
     r.config.kernel_args[0] = 0x80000000u;  // x1 = INT_MIN
     r.config.kernel_args[1] = 1;            // x2 = 1
     r.run({DIV(5, 1, 2), ADD(6, 5, 3), ECALL()});
@@ -403,7 +435,7 @@ TEST_CASE("RefTrace A3: RAW DIV->ALU stalls dependent by 277 issue cycles", "[re
     REQUIRE(p);
     REQUIRE(d);
     CAPTURE(p->issue_cycle, d->issue_cycle);
-    CHECK(d->issue_cycle - p->issue_cycle == kDivideWorstCompute + 6);
+    CHECK(d->issue_cycle - p->issue_cycle == kDivideWorstCompute + 9);
 }
 
 TEST_CASE("RefTrace A4: WAW asymmetric latency holds second writer + no reorder", "[reftrace][scoreboard]") {
@@ -423,13 +455,15 @@ TEST_CASE("RefTrace A4: WAW asymmetric latency holds second writer + no reorder"
     // DECOUPLED-WRITEBACK NARROW DIVIDE (spec §4.6/§4.7). DIV x5 = 10/2:
     // signed DIV uses the dividend magnitude. |10| = 0b1010 -> msb 3; 4
     // iterations per lane-group (divisor ignored), so K = 8 * (4 + 2) = 48.
-    // The face and SELECT cycles, the group schedule, and the PUSH completion
-    // stage commit the slot load at L+52 and, with a SINGLE warp and an
-    // otherwise-idle writeback port (the dependent ADD is WAW-stalled), the
-    // result drains OPPORTUNISTICALLY at L+53 — the earliest the slot is
-    // occupied, well before the reserved slot L+277. This preserves the
-    // early-exit latency, so the WAW dependent-issue spacing is K + 6 = 54.
-    CHECK(addw->issue_cycle - divw->issue_cycle == 54);    // WAW held to the clear
+    // The divide is accepted at E+4; the face and SELECT cycles, the group
+    // schedule, and the PUSH completion stage commit the slot load at E+54
+    // and, with a SINGLE warp and an otherwise-idle writeback port (the
+    // dependent ADD is WAW-stalled), the result drains OPPORTUNISTICALLY at
+    // E+55 — the earliest the slot is occupied, well before the reserved slot
+    // E+279. This preserves the early-exit latency; the clear reaches the
+    // ELIG scan two cycles later (doc P3), so the WAW dependent-issue spacing
+    // is K + 9 = 57.
+    CHECK(addw->issue_cycle - divw->issue_cycle == 57);    // WAW held to the clear
     CHECK(divw->commit_cycle < addw->commit_cycle);        // program order preserved
     CHECK(r.reg(0, 0, 5) == 10);                           // final value = ADD (last writer)
 }
@@ -473,8 +507,13 @@ TEST_CASE("RefTrace A8: two warps' divides serialize on the single DIVIDE unit",
     // divisor ignored) -> K = kDivideWorstCompute = 272. The second warp's
     // divide is structurally blocked on the single DivideUnit
     // (current_busy() is FULL occupancy — compute, the PUSH stage, and the
-    // buffered result, spec §4.6) until the first's result DRAINS through
-    // the writeback port, so warp-switching does NOT overlap them at all.
+    // buffered result, spec §4.6; the ELIG->accept travel window
+    // kDivideTravelWindow covers the evaluations before busy_ is readable)
+    // until the first's result DRAINS through the writeback port, so
+    // warp-switching does NOT overlap them at all. For these operands the
+    // drain is the reserved slot E+279, the busy wire reads clear at E+280
+    // and that evaluation admits the second divide: stamps K + 8 apart (doc
+    // A8); the bound asserted here is the operand-independent floor.
     r.config.kernel_args[0] = 0x80000000u;  // x1 = INT_MIN
     r.config.kernel_args[1] = 1;            // x2 = 1
     r.run({DIV(5, 1, 2), ECALL()});
@@ -511,14 +550,38 @@ TEST_CASE("RefTrace B2: forward taken mispredict flushes; redirect timing", "[re
     CHECK(r.stats.branch_predictions == 1);
     CHECK(r.reg(0, 0, 22) == 42);
     CHECK(r.reg(0, 0, 21) == 0);
-    // P4: the branch resolves in the ALU's final stage (EX3), five registered
-    // edges after issue, and the front end registers the redirect once before
-    // applying it, so a mispredict's first correct-path issue is T+10
-    // (resolve T+5 -> registered apply/flush T+6 -> redirected fetch T+7 ->
-    // fetch register T+8 -> decode rank T+9 -> buffer and issue T+10).
-    // `pre` issues at T-1, so (tgt.issue - pre.issue) == 11.
+    // P4: the branch resolves in the ALU's final stage (EX3), seven cycles
+    // after its ELIG (the four issue-path edges to EX0, then EX1/EX2/EX3),
+    // and the front end registers the redirect once before applying it, so
+    // a mispredict's first correct-path ELIG is T+12 (resolve T+7 ->
+    // registered apply/flush T+8 -> redirected fetch T+9 -> fetch register
+    // T+10 -> decode rank T+11 -> buffer and evaluation T+12). `pre` is
+    // judged at T-1, so (tgt.issue - pre.issue) == 13.
     CAPTURE(pre->issue_cycle, tgt->issue_cycle);
-    CHECK(tgt->issue_cycle - pre->issue_cycle == 11);
+    CHECK(tgt->issue_cycle - pre->issue_cycle == 13);
+}
+
+TEST_CASE("RefTrace B3: JAL predicted-taken and correct; target issues 7 after the JAL",
+          "[reftrace][branch]") {
+    PipeRun r(1);
+    // 0:JAL x1,+8 (-> idx 2)  1:ADDI x21 (skipped)  2:ADDI x23 (target)  3:ECALL
+    r.run({JAL(1, 8), ADDI(21, 0, 21), ADDI(23, 0, 23), ECALL()});
+    const WbRec* jal = r.first(0, 1);   // JAL writes the return address to x1
+    const WbRec* tgt = r.first(0, 23);
+    REQUIRE(jal);
+    REQUIRE(tgt);
+    CHECK(r.first(0, 21) == nullptr);   // the skipped word never retires
+    CHECK(r.stats.branch_flushes == 0);
+    CHECK(r.stats.branch_mispredictions == 0);
+    CHECK(r.reg(0, 0, 1) == 4);         // PC+4 of the JAL at PC 0
+    CHECK(r.reg(0, 0, 23) == 23);
+    // P4 correct prediction: the JAL's ELIG T -> EX3 resolve T+7 clears the
+    // shadow -> the SELECT at T+8 sees it clear and picks the target, whose
+    // verdict the ELIG rank registered at T+7 (the shadow is a SELECT-rank
+    // live term, not an evaluation gate). The target's E is therefore T+7:
+    // stamps 7 apart (doc B3), one less than a re-evaluation would cost.
+    CAPTURE(jal->issue_cycle, tgt->issue_cycle);
+    CHECK(tgt->issue_cycle - jal->issue_cycle == 7);
 }
 
 TEST_CASE("RefTrace B-loop: backward-taken predicted; single exit mispredict", "[reftrace][branch]") {
@@ -548,10 +611,10 @@ TEST_CASE("RefTrace B4: JALR always mispredicts; redirect timing", "[reftrace][b
     CHECK(r.stats.branch_predictions == 1);
     CHECK(r.reg(0, 0, 23) == 23);
     CHECK(r.reg(0, 0, 2) == 4);  // PC+4 of JALR at PC 0
-    // P4: JALR issue T -> EX3 resolve T+5 -> registered apply T+6 -> target
-    // issue T+10 => diff 10.
+    // P4: JALR ELIG T -> EX3 resolve T+7 -> registered apply T+8 -> target
+    // ELIG T+12 => diff 12.
     CAPTURE(jalr->issue_cycle, tgt->issue_cycle);
-    CHECK(tgt->issue_cycle - jalr->issue_cycle == 10);
+    CHECK(tgt->issue_cycle - jalr->issue_cycle == 12);
 }
 
 // =============================== Group D =====================================
@@ -564,9 +627,18 @@ TEST_CASE("RefTrace D1: load-use; dependent stalls until gather writeback", "[re
     REQUIRE(l);
     REQUIRE(d);
     const uint64_t load_latency = l->commit_cycle - l->issue_cycle;
-    CAPTURE(load_latency, l->commit_cycle, d->issue_cycle);
+    CAPTURE(load_latency, l->issue_cycle, l->commit_cycle, d->issue_cycle);
     CHECK(load_latency >= 17);                    // variable, >= external memory latency
     CHECK(d->issue_cycle > l->commit_cycle);      // dependent issues after load commits (clear-via-gather)
+    // Doc D1, the cold-line form at the banked pin: the load's ELIG 4 ->
+    // LD/ST accept (the stamp) 8 -> cache accepts A+13 = 21 -> the P5.3 fill
+    // chain -> request stands and the arbiter commits @67 (accept + 59) ->
+    // clear visible to the ELIG scan @69 (commit + 2, doc P3) -> the
+    // dependent is judged @69 and accepted (stamped) @73.
+    CHECK(l->issue_cycle == 8);
+    CHECK(l->commit_cycle == 67);
+    CHECK(d->issue_cycle == 73);
+    CHECK(d->issue_cycle == l->commit_cycle + 6);
     CHECK(r.stats.load_misses >= 1);              // first-touch miss
     CHECK(r.stats.load_hits == 0);
     CHECK(r.stats.unique_lines_histogram[0] >= 1);  // fully-coalesced load
@@ -607,33 +679,34 @@ TEST_CASE("RefTrace C-same-line: the 2nd same-line load chains; one external rea
 // tensor test files (test_tensor_orchestrator.cpp, test_twait_interlock.cpp,
 // test_smem_stream_arbitration.cpp, test_tensor_backpressure.cpp) already
 // cover the RELATIVE claims from the reference doc's Group E (steady-state
-// 16-cycle back-to-back spacing; the TMEMZ-after-TMMA completion+1 identity;
+// 16-cycle back-to-back spacing; the TMEMZ-after-TMMA completion+2 identity;
 // SMEM ownership releasing at stream end, not completion) via issue-cycle
 // deltas that are immune to any frontend-depth offset. The three cases below
 // are the reference-trace-style ABSOLUTE-cycle claims that aren't exercised
-// elsewhere -- tied to P1's fixed first-issue cycle (4), matching this
-// file's Group A/B/D convention.
+// elsewhere -- tied to P1's ELIG anchor (the first evaluation at 4, the unit
+// accept at 8), matching this file's Group A/B/D convention.
 
 TEST_CASE("RefTrace E1 (Group E sec 'single TMMA from idle'): TMMA completion "
           "absolute cycle from a clean single-warp launch",
           "[reftrace][tensor]") {
-    // T=4 (P1, clean single-warp launch) -> unit-input/accept A=T+2=6 (P2's
-    // generic issue->unit-input offset applies to TENSOR identically to
+    // E=4 (P1, clean single-warp launch) -> unit-input/accept A=E+4=8 (P2's
+    // generic ELIG->unit-input offset applies to TENSOR identically to
     // every other unit -- TMMA completes operand collection in 1 cycle,
     // sec 4.4) -> SMEM ownership grant condition (SharedMemoryUnit
     // committed-busy false AND an op needs SMEM) true @A (SharedMemoryUnit
-    // idle from launch) -> grant COMMITTED @A+2=8 (sec 5.7: REGISTERED grant,
-    // staged @7, readable @8) -> the operand staging buffer's fill is DECIDED
-    // @8 (sec 4.6.1's decide/act split: the decision claims the slot and
+    // idle from launch) -> grant COMMITTED @A+1=9 (sec 5.7: REGISTERED grant,
+    // staged @8, readable @9) -> the operand staging buffer's fill is DECIDED
+    // @10 (sec 4.6.1's decide/act split: the decision claims the slot and
     // latches the fill descriptor, driving no scratchpad address) -> its 4
-    // bank-row reads run on cycles 9..12 (a 256-B tile is two 128-B aligned
+    // bank-row reads run on cycles 11..14 (a 256-B tile is two 128-B aligned
     // bank-row reads, and A and B are fetched on SEPARATE cycles; this is a
     // COLD start so the A tile is not resident and both operands are fetched)
-    // -> operands resident, weight-stream start S = 13
+    // -> operands resident, weight-stream start S = 15
     // (sec 4.6.1's start gate: the stream begins only once both operands are
     // fully resident) -> completion = S + array_dim +
     // (array_input_stage_depth + 2*array_dim + mac_pipeline_depth)
-    // + tmem_rmw_pipeline_depth = S+55 = 68
+    // + tmem_rmw_pipeline_depth = S+55 = 70 (= A + 62: the whole chain past
+    // the accept is independent of the issue stage's depth)
     // (sec 4.6.1's pinned formula, array_dim=16; completion fires the cycle
     // the op's FINAL TMEM WRITE IS PRESENTED, and TMMA's `+=` writeback is a
     // 3-stage read-modify-write against the row-parity TMEM slices behind the
@@ -644,25 +717,25 @@ TEST_CASE("RefTrace E1 (Group E sec 'single TMMA from idle'): TMMA completion "
     auto c = tmma_completion_cycle({TMMA_LO(0, 0, 5), TWAIT(), ECALL()}, 1, 0);
     REQUIRE(c.has_value());
     CAPTURE(*c);
-    CHECK(*c == 68);
+    CHECK(*c == 70);
 }
 
-TEST_CASE("RefTrace E2 (Group E sec 'TMEMRD: ungated, ordinary ALU offset-6'): "
+TEST_CASE("RefTrace E2 (Group E sec 'TMEMRD: ungated, ordinary ALU offset-8'): "
           "TMEMRD issues in program order at a nonzero outstanding count, and "
           "TWAIT is what orders it",
           "[reftrace][tensor]") {
     // Doc E4(a) -- NO GATE. The outstanding-tensor counter gates TWAIT and
     // nothing else (sec 4.3/8), so a TMEMRD following a TMMA issues on the
-    // very next scheduler cycle rather than waiting for the completion. Row
+    // very next evaluation cycle rather than waiting for the completion. Row
     // 40 is disjoint from the 16 rows TMMA row 5 sweeps (5..20), so the read
     // is contract-legal (sec 7.1) -- which is exactly why it is observable:
     // the same trace on row 5 would be an UNPREDICTABLE read and the hazard
     // checker would abort the run.
     //
-    //   TMMA scheduler-issue   = 4  (P1, clean single-warp launch)
-    //   TMEMRD scheduler-issue = 5  (P1 back-to-back independent spacing)
-    //   TMEMRD unit-accept/EX0 = 7  (P2, scheduler_issue + 2)
-    //   TMEMRD arbiter-consume = 11 (ALU ExecLatency 4: EX0/EX1/EX2/EX3)
+    //   TMMA ELIG              = 4  (P1, clean single-warp launch)
+    //   TMEMRD ELIG            = 5  (P1 back-to-back independent spacing)
+    //   TMEMRD unit-accept/EX0 = 9  (P2, ELIG + 4)
+    //   TMEMRD arbiter-consume = 13 (ALU ExecLatency 4: EX0/EX1/EX2/EX3)
     PipeRun ungated(1);
     ungated.run({TMMA_LO(0, 0, 5), TMEMRD(10, 40), ECALL()});
     const WbRec* ug = ungated.first(0, 10);
@@ -672,24 +745,26 @@ TEST_CASE("RefTrace E2 (Group E sec 'TMEMRD: ungated, ordinary ALU offset-6'): "
     // The stamp is the unit-accept (EX0) cycle and the commit is EX3 + 1, so
     // the stamped span is exactly the ALU's four pipeline stages.
     CHECK(ug->commit_cycle - ug->issue_cycle == 4);
-    CHECK(ug->issue_cycle == 7);
+    CHECK(ug->issue_cycle == 9);
     // The read really did happen with the TMMA still in flight (had a gate
     // survived, this would be 0 and issue_cycle would sit ~30 cycles later).
     CHECK(ungated.stats.tmemrd_issued_nonzero_count == 1);
     CHECK(ungated.stats.tmemrd_hazard_violations == 0);
     // The one STRUCTURAL gate a TMEMRD does carry (sec 4.3/7.1's row-parity
     // TMEM read port) is inert here: the port is claimed in the ALU's first
-    // stage, EX0 = cycle 7, and the TMMA's accumulate-read window is
-    // [completion-18, completion-3] = [50, 65]. Nothing was deferred, so the
+    // stage, EX0 = cycle 9 (the SELECT at 6 queries the drain's parity with
+    // lookahead 3 = that cycle), and the TMMA's accumulate-read window is
+    // [completion-18, completion-3] = [52, 67]. Nothing was deferred, so the
     // ungated issue cycle above is the unqualified one.
     CHECK(ungated.stats.tmemrd_parity_gate_cycles == 0);
 
     // Doc E4(b) -- the SOFTWARE drain. The contract-conformant readback is
-    // {TMMA; TWAIT; TMEMRD}: TWAIT releases and is issue-consumed at
-    // completion+1 (E3/E5 -- the orchestrator's backward decrement writes the
-    // counter's next_ state at the completion cycle and the double-buffered
-    // scoreboard makes it visible the cycle after), so the TMEMRD behind it
-    // issues at completion+2 and its stamped unit-accept is completion+4.
+    // {TMMA; TWAIT; TMEMRD}: TWAIT is judged eligible at completion+1 (E3/E5
+    // -- the orchestrator's backward decrement writes the counter's next_
+    // state at the completion cycle and the double-buffered scoreboard makes
+    // it visible the cycle after) and picked/issue-consumed at completion+2;
+    // the ELIG rank running alongside that pick judges the TMEMRD behind it,
+    // so its ELIG is completion+2 and its stamped unit-accept completion+6.
     const std::vector<uint32_t> drained = {TMMA_LO(0, 0, 5), TWAIT(),
                                            TMEMRD(10, 5), ECALL()};
     auto completion = tmma_completion_cycle(drained, 1, 0);
@@ -702,7 +777,7 @@ TEST_CASE("RefTrace E2 (Group E sec 'TMEMRD: ungated, ordinary ALU offset-6'): "
     CAPTURE(*completion, rd->issue_cycle, rd->commit_cycle);
     CHECK(rd->source_unit == ExecUnit::ALU);
     CHECK(rd->commit_cycle - rd->issue_cycle == 4);  // the EX0/EX1/EX2/EX3 span
-    CHECK(rd->issue_cycle == *completion + 2 + 2);
+    CHECK(rd->issue_cycle == *completion + 2 + 4);
     // Drained before the read: neither checker counter fires, and the read is
     // past the accumulate window entirely, so the parity gate is inert too.
     CHECK(r.stats.tmemrd_issued_nonzero_count == 0);
@@ -724,15 +799,15 @@ TEST_CASE("RefTrace E3 (Group E sec 'TWAIT consumed at issue'): TWAIT releases "
     REQUIRE(after);
     CAPTURE(*completion, after->issue_cycle);
 
-    // TWAIT is issue-consumed (a functional no-op, sec 2.5/4.3): it becomes
+    // TWAIT is issue-consumed (a functional no-op, sec 2.5/4.3): it is judged
     // eligible at completion+1 (registered scoreboard read -- the same
     // completion+1 identity used throughout the dedicated tensor test
-    // files' twait_release_cycle helper) and issues that same cycle,
-    // immediately advancing the PC with no dispatch output. The next
-    // (independent) instruction issues the following cycle, completion+2,
-    // whose stamped issue_cycle (unit-accept, 2-operand ALU op) is
-    // scheduler_issue+2 = completion+4.
-    CHECK(after->issue_cycle == *completion + 4);
+    // files' twait_release_cycle helper) and picked at completion+2,
+    // advancing the PC with no dispatch output. The next (independent)
+    // instruction is judged by the ELIG rank that runs alongside that pick,
+    // at completion+2, so its stamped issue_cycle (unit-accept, 2-operand
+    // ALU op) is ELIG+4 = completion+6.
+    CHECK(after->issue_cycle == *completion + 6);
 }
 
 // =============================== Group F =====================================
@@ -744,17 +819,19 @@ TEST_CASE("RefTrace E3 (Group E sec 'TWAIT consumed at issue'): TWAIT releases "
 //
 // Shared derivation used throughout (validated against F2's literal doc-exact
 // numbers below, which need no extra setup instructions and so measure the
-// doc's absolute cycles directly):
-//   - correctly-resolved branch/JAL/JOIN (no flush): next_issue = this_issue + 6
-//     (5-cycle single-warp shadow bubble + 1 issue slot -- DP4/DP5/P4-correct;
-//     the shadow spans the five registered edges from issue to the EX3 resolve).
-//   - flushed branch/JOIN_SWITCH/mispredict: next_issue = this_issue + 10
-//     (full refill -- DP2/DP3/P4-mispredict: EX3 resolve at +5, the front
-//     end's registered apply +6, redirected fetch +7, fetch register +8,
-//     decode rank +9, buffer and issue +10).
-//   - back-to-back independent ops: next_issue = this_issue + 1 (P1/A6).
-// A WritebackEntry's stamped issue_cycle (unit-accept) is scheduler_issue + 2
-// for the 2-operand-class ALU ops used as markers here (file header note).
+// doc's absolute cycles directly); every cycle is an ELIG cycle E:
+//   - correctly-resolved branch/JAL/JOIN (no flush): next_E = this_E + 7
+//     (EX3 resolve at +7 clears the shadow; the SELECT at +8 sees it clear
+//     and picks the next instruction, whose verdict the ELIG rank registered
+//     at +7 -- DP4/DP5/P4-correct; the shadow is a SELECT-rank live term).
+//   - flushed branch/JOIN_SWITCH/mispredict: next_E = this_E + 12
+//     (full refill -- DP2/DP3/P4-mispredict: EX3 resolve at +7, the front
+//     end's registered apply +8, redirected fetch +9, fetch register +10,
+//     decode rank +11, buffer and evaluation +12).
+//   - back-to-back independent ops: next_E = this_E + 1 (P1/A6).
+//   - a RAW consumer of an ALU producer: consumer_E = producer_E + 10 (A1).
+// A WritebackEntry's stamped issue_cycle (unit-accept) is E + 4 for the
+// 2-operand-class ALU ops used as markers here (file header note).
 
 TEST_CASE("RefTrace F1: divergent forward if/else -- reconvergence, flush/"
           "mispredict counts, two-phase JOIN (SWITCH then MERGE)",
@@ -775,29 +852,29 @@ TEST_CASE("RefTrace F1: divergent forward if/else -- reconvergence, flush/"
 
     // DP2: CSRRS@4, SETRPC@5 (doesn't read x1, back-to-back). BLT DOES read
     // x1 (rs1) -- a genuine RAW consumer of CSRRS's write, held to
-    // CSRRS_issue+7 = 11 (A1's scoreboard rule through the 4-stage ALU), not
-    // the naive back-to-back +2 = 6; SETRPC's one intervening independent
-    // slot only covers 1 of the 7 required cycles. So T_br=11 (see
-    // build_f1_shape()'s comment). Divergent -> flush -> refill; first
-    // narrowed-path ("if A") issue = T_br+10 = 21 (stamped unit-accept =
-    // scheduler_issue+2 = 23).
-    CHECK(if_a->issue_cycle == 23);
-    // Independent back-to-back "if B" (scheduler_issue 22, stamped 24).
-    CHECK(if_b->issue_cycle == 24);
-    // DP3: JAL issues @23 (scheduler_issue, back-to-back after if B).
-    // JOIN#1 issues @ JAL_issue+6 = 29 (JAL is a correctly-predicted
-    // unconditional jump: 5-cycle single-warp shadow bubble, no flush).
-    // JOIN_SWITCH -> flush -> refill; first switched-path ("else C") issue =
-    // JOIN#1_issue+10 = 39 (stamped 41). This is the timing-sensitive proof
-    // that the JOIN actually redirected to the parked group's other_pc: if
-    // the timing model failed to implement JOIN_SWITCH's flush+redirect
-    // (e.g. treated JOIN as a plain no-op or stubbed its resolve latency to
-    // 0), "else C" would either never execute at all or issue at a
-    // materially different cycle.
-    CHECK(else_c->issue_cycle == 41);
-    // DP4: JOIN#2 issues @ else_C_issue+1 = 40 (back-to-back). JOIN_MERGE ->
-    // no flush; reconverged "next" issues @ JOIN#2_issue+6 = 46 (stamped 48).
-    CHECK(next->issue_cycle == 48);
+    // CSRRS_E+10 = 14 (A1's scoreboard rule through the 4-stage ALU and the
+    // arbiter's registered pulse), not the naive back-to-back +2 = 6;
+    // SETRPC's one intervening independent slot only covers 1 of the 10
+    // required cycles. So T_br=14 (see build_f1_shape()'s comment).
+    // Divergent -> flush -> refill; first narrowed-path ("if A") ELIG =
+    // T_br+12 = 26 (stamped unit-accept = E+4 = 30).
+    CHECK(if_a->issue_cycle == 30);
+    // Independent back-to-back "if B" (ELIG 27, stamped 31).
+    CHECK(if_b->issue_cycle == 31);
+    // DP3: JAL is judged @28 (back-to-back after if B). JOIN#1 is judged @
+    // JAL_E+7 = 35 (JAL is a correctly-predicted unconditional jump: the
+    // shadow clears at its EX3 resolve @35 and the SELECT @36 picks the
+    // JOIN, no flush). JOIN_SWITCH -> flush -> refill; first switched-path
+    // ("else C") ELIG = JOIN#1_E+12 = 47 (stamped 51). This is the
+    // timing-sensitive proof that the JOIN actually redirected to the parked
+    // group's other_pc: if the timing model failed to implement
+    // JOIN_SWITCH's flush+redirect (e.g. treated JOIN as a plain no-op or
+    // stubbed its resolve latency to 0), "else C" would either never execute
+    // at all or issue at a materially different cycle.
+    CHECK(else_c->issue_cycle == 51);
+    // DP4: JOIN#2 is judged @ else_C_E+1 = 48 (back-to-back). JOIN_MERGE ->
+    // no flush; reconverged "next" ELIG = JOIN#2_E+7 = 55 (stamped 59).
+    CHECK(next->issue_cycle == 59);
 
     // branch_flushes: the divergent BLT (DP2) + JOIN_SWITCH (DP3) = 2. The
     // JAL (correctly predicted taken) and JOIN_MERGE (correctly resolved, no
@@ -831,7 +908,7 @@ TEST_CASE("RefTrace F1: divergent forward if/else -- reconvergence, flush/"
 }
 
 TEST_CASE("RefTrace F2: uniform not-taken through the instrumented shape -- "
-          "instrument-all overhead exact (reconverged @24 vs bare @17)",
+          "instrument-all overhead exact (reconverged @28 vs bare @20)",
           "[reftrace][divergence]") {
     PipeRun instrumented(1);
     instrumented.config.kernel_args[0] = 999;  // x1 (>= threshold -> not-taken)
@@ -849,25 +926,26 @@ TEST_CASE("RefTrace F2: uniform not-taken through the instrumented shape -- "
     REQUIRE(bare_next);
     CAPTURE(inst_next->issue_cycle, bare_next->issue_cycle);
 
-    // Doc-exact absolute cycles (this skeleton needs no CSRRS -- a uniform
-    // condition is achievable directly from kernel_args, see
+    // Doc-exact absolute ELIG cycles (this skeleton needs no CSRRS -- a
+    // uniform condition is achievable directly from kernel_args, see
     // build_f2_instrumented()'s comment): SETRPC@4, BLT(uniform not-taken,
-    // DP5)@5 -> EX3 resolve @10, correct -> "if A"@11 -> "if B"@12 -> JAL@13
-    // -> JOIN(empty stack, DP4 no-op)@19 -> reconverged "next"@25 (stamped
-    // 27). Bare: BLT@4 -> "if A"@10 -> "if B"@11 -> JAL@12 -> "next"@18
-    // (stamped 20).
-    CHECK(inst_next->issue_cycle == 27);
-    CHECK(bare_next->issue_cycle == 20);
+    // DP5)@5 -> EX3 resolve @12, correct -> "if A"@12 -> "if B"@13 -> JAL@14
+    // -> JOIN(empty stack, DP4 no-op)@21 -> reconverged "next"@28 (stamped
+    // 32). Bare: BLT@4 -> "if A"@11 -> "if B"@12 -> JAL@13 -> "next"@20
+    // (stamped 24).
+    CHECK(inst_next->issue_cycle == 32);
+    CHECK(bare_next->issue_cycle == 24);
 
-    // The 7-cycle delta = SETRPC's own issue slot (+1) + JOIN's issue slot
-    // (+1) + JOIN's 5-cycle shadow bubble (+5, the five registered edges
-    // between issue and the EX3 resolve) -- irreducible even though JOIN
-    // never redirects here (it always enters the shadow at issue, spec sec
-    // 2.6 policy note 4). A 0-cycle-stubbed JOIN shadow would collapse this
-    // to a 2-cycle delta, not 7 -- this is the timing-sensitive assertion
-    // (values alone would pass trivially under the oracle: the architectural
-    // result is identical either way).
-    CHECK(inst_next->issue_cycle - bare_next->issue_cycle == 7);
+    // The 8-cycle delta = SETRPC's own issue slot (+1) + JOIN's issue slot
+    // (+1) + JOIN's 6-cycle shadow bubble (+6: the pick at E+1 sets the
+    // shadow, the EX3 resolve at E+7 clears it, the SELECTs E+2..E+7 are
+    // refused) -- irreducible even though JOIN never redirects here (it
+    // always enters the shadow at issue, spec sec 2.6 policy note 4). A
+    // 0-cycle-stubbed JOIN shadow would collapse this to a 2-cycle delta,
+    // not 8 -- this is the timing-sensitive assertion (values alone would
+    // pass trivially under the oracle: the architectural result is identical
+    // either way).
+    CHECK(inst_next->issue_cycle - bare_next->issue_cycle == 8);
 
     CHECK(instrumented.stats.branch_flushes == 0);
     CHECK(instrumented.stats.branch_mispredictions == 0);
@@ -899,20 +977,20 @@ TEST_CASE("RefTrace F1 negative control: uniform runtime condition through a "
 
     // BLT still READS x1 (rs1) as its own operand even though it resolves
     // not-taken -- the RAW dependency on CSRRS's write is about the operand
-    // read, not the branch direction, so T_br=10 here too (see the F1 test's
+    // read, not the branch direction, so T_br=14 here too (see the F1 test's
     // comment / build_f1_shape()'s comment for the derivation). Expected via
-    // the same +6/+1 "correct resolve" formula used throughout this file:
-    // CSRRS@4, SETRPC@5, BLT(T_br=11, correct, uniform not-taken) ->
-    // "if A"@T_br+6=17 -> "if B"@18 -> JAL@19 -> JOIN(empty stack, no-op)
-    // @JAL_issue+6=25 -> "next"@JOIN_issue+6=31 (stamped 33).
-    CHECK(next->issue_cycle == 33);
+    // the same +7/+1 "correct resolve" formula used throughout this file:
+    // CSRRS@4, SETRPC@5, BLT(T_br=14, correct, uniform not-taken) ->
+    // "if A"@T_br+7=21 -> "if B"@22 -> JAL@23 -> JOIN(empty stack, no-op)
+    // @JAL_E+7=30 -> "next"@JOIN_E+7=37 (stamped 41).
+    CHECK(next->issue_cycle == 41);
 
     // Cross-check against F2's OWN instrumented number. F2's BLT reads x1
     // from kernel_args (pre-existing state that was never "issued" by a
     // dynamic instruction), so it has NO RAW wait at all and matches the
     // doc's literal T_br=5; this skeleton's BLT reads a CSRRS-produced x1
-    // and is RAW-bound to CSRRS_issue+7=11, six cycles later than F2's
-    // T_br=5. That +6 is the entire structural difference between the two
+    // and is RAW-bound to CSRRS_E+10=14, nine cycles later than F2's
+    // T_br=5. That +9 is the entire structural difference between the two
     // skeletons (one mandatory setup instruction, whose consumer must wait
     // out the full scoreboard latency rather than just occupy an issue
     // slot); confirming it holds exactly is the guard against divergence
@@ -925,7 +1003,7 @@ TEST_CASE("RefTrace F1 negative control: uniform runtime condition through a "
     const WbRec* f2_next = f2.first(0, 13);
     REQUIRE(f2_next);
     CAPTURE(f2_next->issue_cycle);
-    CHECK(next->issue_cycle == f2_next->issue_cycle + 6);
+    CHECK(next->issue_cycle == f2_next->issue_cycle + 9);
 }
 
 // ---------------------------------------------------------------------------
@@ -1088,20 +1166,21 @@ TEST_CASE("RefTrace F3: nested 2-deep divergence -- spot timing "
     CAPTURE(inner_if->issue_cycle, outer_else->issue_cycle, next->issue_cycle);
 
     // Doc's F3 chain, with bne_o's T_bro corrected from the naive
-    // "+1 back-to-back" to the RAW-bound CSRRS_issue+7=11 (bne_o reads x1;
+    // "+1 back-to-back" to the RAW-bound CSRRS_E+10=14 (bne_o reads x1;
     // see the F1 test's comment / build_f1_shape()'s comment for why this
     // dominates over SETRPC's single intervening independent slot).
     // bne_i, unlike bne_o, has NO additional RAW wait -- by the time it
     // executes, CSRRS's write resolved many cycles earlier, so it issues
-    // back-to-back right after SETRPC Ji like an ordinary independent op:
-    // SETRPC Jo@5, bne_o(T_bro=11, RAW-bound) (DP2 +10 flush) -> SETRPC Ji@21,
-    // bne_i@22 (DP2 +10 flush) -> inner_if@32 (=bne_i+10) -> j Ji@33 ->
-    // JOIN(Ji)#1@39 (=j Ji+6) (DP3 +10 flush) -> inner_else@49 (=JOIN1+10) ->
-    // JOIN(Ji)#2@50 -> j Jo@56 (=JOIN2+6) -> JOIN(Jo)#1@62 (DP3 +10 flush) ->
-    // outer_else@72 (=JOIN1_Jo+10) -> JOIN(Jo)#2@73 -> next@79 (stamped 81).
-    CHECK(inner_if->issue_cycle == 34);    // scheduler_issue 32, stamped +2
-    CHECK(outer_else->issue_cycle == 74);  // scheduler_issue 72, stamped +2
-    CHECK(next->issue_cycle == 81);        // scheduler_issue 79, stamped +2
+    // back-to-back right after SETRPC Ji like an ordinary independent op
+    // (ELIG cycles throughout):
+    // SETRPC Jo@5, bne_o(T_bro=14, RAW-bound) (DP2 +12 flush) -> SETRPC Ji@26,
+    // bne_i@27 (DP2 +12 flush) -> inner_if@39 (=bne_i+12) -> j Ji@40 ->
+    // JOIN(Ji)#1@47 (=j Ji+7) (DP3 +12 flush) -> inner_else@59 (=JOIN1+12) ->
+    // JOIN(Ji)#2@60 -> j Jo@67 (=JOIN2+7) -> JOIN(Jo)#1@74 (DP3 +12 flush) ->
+    // outer_else@86 (=JOIN1_Jo+12) -> JOIN(Jo)#2@87 -> next@94 (stamped 98).
+    CHECK(inner_if->issue_cycle == 43);    // ELIG 39, stamped +4
+    CHECK(outer_else->issue_cycle == 90);  // ELIG 86, stamped +4
+    CHECK(next->issue_cycle == 98);        // ELIG 94, stamped +4
 
     // Two divergent branches (bne_o, bne_i) + two JOIN_SWITCHes = 4, exactly
     // as the doc pins ("branch_flushes += 4"). The two JOIN_MERGEs and the
@@ -1204,20 +1283,20 @@ TEST_CASE("RefTrace F4: two-warp interleave -- W1 absorbs W0's divergence "
 }
 
 // ---------------------------------------------------------------------------
-// F5 -- divergent loop-exit (lane-varying trip count). The reference's own
-// program abstracts away a loop-carried RAW dependency: "loop: ADD body;
-// SETRPC exit; bne notdone,loop" reads the just-written counter four
-// instructions earlier than the scoreboard's RAW latency allows (an ALU
-// producer's clear is visible at producer_issue+7, spec sec 4.2/A1), so the
-// exit branch stalls +5 cycles beyond what the doc's idealized numbers
-// assume. This variant keeps a REAL per-lane trip count (lanes P=0-15 run 2
-// iterations, Q=16-31 run 1) and pads the loop body with two independent
-// filler instructions between the counter write and SETRPC/branch, moving
-// the branch's natural back-to-back slot from producer_issue+2 to
-// producer_issue+4 -- four of the seven RAW cycles. The remaining three are
-// a genuine stall, so the padded loop's branch issues at producer_issue+7.
-// That term sits entirely in the loop body and leaves the DP2/DP3/
-// P4-mispredict refill arithmetic under test untouched.
+// F5 -- divergent loop-exit (lane-varying trip count). The reference's
+// program carries a loop-carried RAW dependency: "loop: ADD body; SETRPC
+// exit; bne notdone,loop" reads the just-written counter, so the exit
+// branch is RAW-bound to the body's scoreboard clear (an ALU producer's
+// clear is visible to the ELIG scan at producer_E+10, spec sec 4.7/8, doc
+// A1), not to its back-to-back slot. This variant keeps a REAL per-lane trip
+// count (lanes P=0-15 run 2 iterations, Q=16-31 run 1) and pads the loop
+// body with two independent filler instructions between the counter write
+// and SETRPC/branch; after each flush refill the lone warp is on the
+// three-of-five fetch cadence (doc P1), so the padded body's SETRPC lands at
+// body+5 and the branch's natural slot at body+6 -- but the branch is
+// RAW-bound to body+10 either way. That term sits entirely in the loop body
+// and leaves the DP2/DP3/P4-mispredict refill arithmetic under test
+// untouched.
 //
 // Because a real trip counter also needs a one-time per-lane init (CSRRS
 // lane_id -> SLT -> ADDI, itself a short RAW chain with its own, uninteresting
@@ -1329,28 +1408,28 @@ TEST_CASE("RefTrace F5: divergent loop-exit -- key-cycle relative offsets "
 
     // DP2 + DP3 chain, anchored on the MEASURED first-iteration body cycle
     // (sidesteps hand-deriving the one-time CSRRS->SLT->ADDI setup chain's
-    // own stall, which is not part of this scenario's claim): body(B1) ->
-    // filler1(B1+1) -> filler2(B1+2) -> SETRPC(B1+3) -> bne#1(B1+7: the two
-    // fillers cover four of the seven cycles the counter's RAW clear needs,
-    // so the branch waits the remaining three past its back-to-back slot at
-    // B1+4) -> DIVERGENT flush -> JOIN(exit)#1 issues @ bne1+10 = B1+17 ->
-    // JOIN_SWITCH flush -> iter2 body issues @ JOIN1+10 = B1+27.
+    // own stall, which is not part of this scenario's claim; ELIG cycles):
+    // body(B1) -> filler1(B1+1) -> filler2(B1+2) -> SETRPC (B1+3, or B1+5 on
+    // the three-of-five cadence after a refill) -> bne#1(B1+10: the
+    // counter's RAW clear, not the back-to-back slot, binds) -> DIVERGENT
+    // flush -> JOIN(exit)#1 is judged @ bne1+12 = B1+22 -> JOIN_SWITCH flush
+    // -> iter2 body is judged @ JOIN1+12 = B1+34.
     // This is the direct, timing-sensitive proof of the DP2+DP3 refill: a
     // 0-cycle-stubbed flush (or a missing redirect) would make iter2's body
-    // issue back-to-back or not at all, never exactly 27 cycles later.
-    CHECK(b2 == b1 + 27);
+    // issue back-to-back or not at all, never exactly 34 cycles later.
+    CHECK(b2 == b1 + 34);
 
     const WbRec* next = r.first(0, 20);
     REQUIRE(next);
     CAPTURE(next->issue_cycle);
-    // iter2: body(B2) -> filler1'(B2+1) -> filler2'(B2+2) -> SETRPC'(B2+3)
-    // -> bne#2(B2+7, the same RAW-bound slot as bne#1). bne#2 is a UNIFORM
+    // iter2: body(B2) -> filler1'(B2+1) -> filler2'(B2+2) -> SETRPC'(B2+5)
+    // -> bne#2(B2+10, the same RAW-bound slot as bne#1). bne#2 is a UNIFORM
     // backward branch predicted taken (static direction predictor) but
     // architecturally not-taken (the remaining P lanes now agree: exit) --
-    // an ordinary P4 direction misprediction, +10 refill -> JOIN(exit)#2
-    // issues @ bne2+10 = B2+17. JOIN_MERGE (no flush) -> reconverged "next"
-    // issues @ JOIN2+6 = B2+23.
-    CHECK(next->issue_cycle == b2 + 23);
+    // an ordinary P4 direction misprediction, +12 refill -> JOIN(exit)#2
+    // is judged @ bne2+12 = B2+22. JOIN_MERGE (no flush) -> reconverged
+    // "next" is judged @ JOIN2+7 = B2+29.
+    CHECK(next->issue_cycle == b2 + 29);
 
     // branch_flushes += 3: the divergent bne#1 (DP2), the JOIN_SWITCH (DP3),
     // and the ordinary uniform loop-exit mispredict bne#2 (P4) -- exactly as
@@ -1467,13 +1546,14 @@ TEST_CASE("RefTrace F5-multi: iterative JOIN multi-merge charges one cycle per "
     // second stack pop) relative to the N=1 control.
     CHECK(n2_delta == n1_delta + 1);
 
-    // Absolute deltas per the DP4/P4 formula (last body B -> filler1 B+1 ->
-    // filler2 B+2 -> SETRPC B+3 -> bne B+7 (the counter's RAW clear, not the
-    // back-to-back slot, binds; uniform, predicted-taken but actually
-    // not-taken -> P4 mispredict +10) -> JOIN B+17 -> JOIN_MERGE: N=1
-    // resolves +6 -> next B+23; N=2 holds one extra pop -> next B+24).
-    CHECK(n1_delta == 23);
-    CHECK(n2_delta == 24);
+    // Absolute deltas per the DP4/P4 formula (ELIG cycles; last body B ->
+    // filler1 B+1 -> filler2 B+2 -> SETRPC B+5 -> bne B+10 (the counter's
+    // RAW clear, not the back-to-back slot, binds; uniform, predicted-taken
+    // but actually not-taken -> P4 mispredict +12) -> JOIN B+22 ->
+    // JOIN_MERGE: N=1 resolves +7 -> next B+29; N=2 holds one extra pop ->
+    // next B+30).
+    CHECK(n1_delta == 29);
+    CHECK(n2_delta == 30);
 
     // Both runs fully reconverge (every lane reaches "next").
     for (uint32_t lane = 0; lane < 32; ++lane) {

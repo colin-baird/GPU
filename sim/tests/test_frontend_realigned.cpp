@@ -3,11 +3,15 @@
 //
 //   1. The decode rank: a word standing in the fetch register during cycle N
 //      is in its buffer at N+2, not N+1.
-//   2. The buffer-capacity gate over three in-flight slots caps a single
-//      streaming warp at 0.75 words per cycle at depth 3; depth 4 restores
-//      1.00.
+//   2. A buffer slot's five-cycle refill loop (fetch -> buffer at +3, the
+//      pick and its pop at +4, the freed slot visible to the capacity gate at
+//      +5) caps a lone streaming warp at depth/5 words per cycle: three issues
+//      in every five at depth 3, four in every five at depth 4, one per cycle
+//      from depth 5 up.
 //   3. Sequential prefetch with squash: a taken JAL on a lone warp costs two
-//      dead fetch slots, none when other warps fill them.
+//      dead fetch slots while the buffer has room, fewer once the capacity
+//      gate takes them back, and fewer again when other warps are eligible to
+//      spend them.
 //   4. A merge-then-switch through a spent run of N >= 2 charges N cycles
 //      more than a plain switch (the walk, then the registered slot); a run
 //      of 1 is a plain switch.
@@ -48,7 +52,7 @@ namespace {
 struct WbRec {
     uint32_t warp_id = 0;
     uint32_t dest_reg = 0;
-    uint64_t issue_cycle = 0;  // stamped at unit-accept (scheduler issue + 2)
+    uint64_t issue_cycle = 0;  // stamped at unit accept (the evaluation + 4)
 };
 
 struct PipeRun {
@@ -233,41 +237,47 @@ TEST_CASE("Front end: a fetched word reaches its buffer two cycles after it stan
 }
 
 // ---------------------------------------------------------------------------
-// 2. The depth-3 streaming cap.
+// 2. The streaming cap: depth/5 words per cycle for a lone warp.
 // ---------------------------------------------------------------------------
-TEST_CASE("Front end: a lone streaming warp issues on three of every four cycles at "
-          "depth 3 and on every cycle at depth 4",
+TEST_CASE("Front end: a lone streaming warp issues three of every five cycles at "
+          "depth 3 and four of every five at depth 4",
           "[timing][frontend]") {
     // 24 independent ADDIs into distinct registers, then ECALL. Every stamped
-    // issue_cycle is scheduler_issue + 2 (the calibration convention).
+    // issue_cycle is the unit accept, kIssuePathEdges = 4 registered edges
+    // after the evaluation that judged the op (spec §4.3).
     constexpr uint32_t kOps = 24;
     std::vector<uint32_t> prog;
     for (uint32_t i = 0; i < kOps; ++i) prog.push_back(ADDI(5 + i, 0, static_cast<int32_t>(i + 1)));
     prog.push_back(ECALL());
 
-    SECTION("depth 3: the fourth cycle of every four fetches nothing") {
+    SECTION("depth 3: three issues in every five cycles") {
         PipeRun r(1, 3);
         r.run(prog);
-        // P1: the first instruction issues at 4 (stamped 6). With the head
-        // popping every cycle, one word sits in each of the three in-flight
-        // slots (fetch register, decode rank, buffer) on every fourth cycle,
-        // so that cycle fetches nothing and the scheduler starves three
-        // cycles later: issue(i) = 4 + i + floor(i / 3).
+        // The first instruction is judged at 4 and accepted at 8 (§4.2's
+        // anchors: buffer @4, ELIG @4, SELECT @5, ACT @6, face @7, accept @8).
+        // A buffer slot's word is fetched at c, reaches the buffer at c+3, is
+        // picked and popped at c+4, and the freed slot is visible to the
+        // capacity gate at c+5 — a five-cycle refill loop per slot, so three
+        // slots sustain three issues in every five cycles and the other two
+        // cycles fetch nothing: issue(i) = 8 + i + 2 * floor(i / 3).
         for (uint32_t i = 0; i < kOps; ++i) {
             const WbRec* w = r.first(0, 5 + i);
             REQUIRE(w);
             CAPTURE(i, w->issue_cycle);
-            CHECK(w->issue_cycle == 6 + i + i / 3);
+            CHECK(w->issue_cycle == 8 + i + 2 * (i / 3));
         }
     }
-    SECTION("depth 4: one issue per cycle") {
+    SECTION("depth 4: four issues in every five cycles") {
+        // One more slot in the same five-cycle loop buys exactly one more
+        // issue per five cycles: issue(i) = 8 + i + floor(i / 4). A depth that
+        // covers the whole loop (5) would issue every cycle.
         PipeRun r(1, 4);
         r.run(prog);
         for (uint32_t i = 0; i < kOps; ++i) {
             const WbRec* w = r.first(0, 5 + i);
             REQUIRE(w);
             CAPTURE(i, w->issue_cycle);
-            CHECK(w->issue_cycle == 6 + i);
+            CHECK(w->issue_cycle == 8 + i + i / 4);
         }
     }
 }
@@ -276,7 +286,7 @@ TEST_CASE("Front end: a lone streaming warp issues on three of every four cycles
 // 3. Sequential prefetch with squash.
 // ---------------------------------------------------------------------------
 TEST_CASE("Front end: a taken JAL squashes two sequential-guess fetches on a lone "
-          "warp and none when other warps fill the slots",
+          "warp and fewer when other warps fill the slots",
           "[timing][frontend]") {
     // Four JALs, each hopping over one word; every warp runs the same
     // program. Word index: 0 JAL->2, 1 (skipped), 2 JAL->4, 3, 4 JAL->6, 5,
@@ -301,30 +311,39 @@ TEST_CASE("Front end: a taken JAL squashes two sequential-guess fetches on a lon
         CHECK(r.stats.fetch_squashed_words == 2);
         CHECK(r.stats.branch_flushes == 0);
     }
-    SECTION("one warp, four JALs: the capacity gate takes back a dead slot once "
-            "the shadow has filled the buffer") {
+    SECTION("one warp, four JALs: the capacity gate takes back the dead slots "
+            "once the shadow has filled the buffer") {
         PipeRun r(1);
         r.run(prog);
         REQUIRE(r.reg(0, 0, 20) == 0);
         REQUIRE(r.reg(0, 0, 21) == 7);
         // JAL0 (fetched @1, stands @2) and JAL1 (fetched @4, stands @5) each
-        // find both dead slots open: the buffer is empty or draining. JAL0
-        // issues @4 and its shadow holds issue until @10, so by the time
-        // JAL2 stands (@8) the buffer holds JAL1 and the in-flight count
-        // reaches 3 at A+1 — that slot fetches nothing, and JAL2 costs one
-        // dead word; JAL3 (stands @11, JAL2 still buffered behind JAL1's
-        // shadow) likewise. 2 + 2 + 1 + 1.
-        CHECK(r.stats.fetch_squashed_words == 6);
+        // find both dead slots open: the buffer is empty or draining, so the
+        // sequential guess and the guess behind it are both spent and squashed
+        // (@3/@4 and @6/@7). By JAL2 the buffer holds the words the three-rank
+        // issue stage has not consumed yet, so the capacity gate takes the
+        // second dead slot back (@9 squashes one word, the slot behind it
+        // fetches nothing); JAL3 finds both of its slots gated. 2 + 2 + 1 + 0.
+        CHECK(r.stats.fetch_squashed_words == 5);
         CHECK(r.stats.branch_flushes == 0);
     }
-    SECTION("three warps: the corrected PC is ready before the warp's next slot") {
+    SECTION("three warps: the dead slots go to warps that are still eligible "
+            "to fetch") {
         PipeRun r(3);
         r.run(prog);
         for (uint32_t w = 0; w < 3; ++w) {
             REQUIRE(r.reg(w, 0, 20) == 0);
             REQUIRE(r.reg(w, 0, 21) == 7);
         }
-        CHECK(r.stats.fetch_squashed_words == 0);
+        // While every warp's buffer has room, the round-robin hands each dead
+        // slot to another warp and the corrected PC is ready before the warp's
+        // own next slot: the first JAL of every warp costs nothing. Once the
+        // buffers fill, the warps whose buffers are full are skipped and the
+        // pointer comes back to the redirecting warp inside the redirect's
+        // two-cycle window, so the later JALs do spend dead slots — still well
+        // below three lone warps' cost.
+        CHECK(r.stats.fetch_squashed_words == 9);
+        CHECK(r.stats.fetch_squashed_words < 3 * 5);
         CHECK(r.stats.branch_flushes == 0);
     }
 }
@@ -386,7 +405,7 @@ TEST_CASE("Reconvergence stack: a merge-then-switch through a spent run of two "
           "charges the two pops and the registered slot; a run of one is a plain "
           "switch",
           "[timing][divergence]") {
-    SECTION("run of 2: the switched path issues JOIN + 12") {
+    SECTION("run of 2: the switched path issues JOIN + 14") {
         PipeRun r(1);
         r.config.kernel_args[1] = 8;   // x2: E1 parks lanes 0-7
         r.config.kernel_args[2] = 24;  // x3: E2 parks lanes 8-23
@@ -410,17 +429,19 @@ TEST_CASE("Reconvergence stack: a merge-then-switch through a spent run of two "
         REQUIRE(x11);
         REQUIRE(x12);
         CAPTURE(x11->issue_cycle, x12->issue_cycle);
-        // x11 @B -> JAL @B+1 (back-to-back) -> JOIN @B+7 (the JAL resolves
-        // correctly at +5, the shadow clears +6). That JOIN pops E4 and E2
-        // (both spent) and finds E1 live: a run of 2. The resolve cycle
-        // takes the first pop, the walk the second (+1), the switch's
-        // redirect leaves the registered slot the cycle after (+2), the
-        // front end applies it (+3), and the refill lands the first
-        // switched-path issue at JOIN + 12 = B+19 — two cycles behind a
-        // plain switch's JOIN + 10.
-        CHECK(x12->issue_cycle - x11->issue_cycle == 19);
+        // x11 @B -> JAL @B+1 (back-to-back) -> JOIN @B+8: the JAL is accepted
+        // four registered edges after the evaluation that picked it (spec
+        // §4.3), so it resolves correctly at EX3 seven cycles after that
+        // evaluation and its shadow clears the cycle after, which is where the
+        // JOIN is picked. That JOIN pops E4 and E2 (both spent) and finds E1
+        // live: a run of 2. The resolve cycle takes the first pop, the walk
+        // the second (+1), the switch's redirect leaves the registered slot
+        // the cycle after (+2), the front end applies it (+3), and the refill
+        // lands the first switched-path issue at JOIN + 14 = B+22 — two cycles
+        // behind a plain switch's JOIN + 12.
+        CHECK(x12->issue_cycle - x11->issue_cycle == 22);
     }
-    SECTION("run of 1: the switched path issues JOIN + 10") {
+    SECTION("run of 1: the switched path issues JOIN + 12") {
         PipeRun r(1);
         r.config.kernel_args[1] = 8;   // x2: E1 parks lanes 0-7
         r.config.kernel_args[2] = 24;  // x3: E2 parks lanes 8-23
@@ -439,9 +460,9 @@ TEST_CASE("Reconvergence stack: a merge-then-switch through a spent run of two "
         REQUIRE(x10);
         REQUIRE(x12);
         CAPTURE(x10->issue_cycle, x12->issue_cycle);
-        // x10 @B -> JAL @B+1 -> JOIN @B+7 pops E2 (spent) and switches into
-        // E1 in the resolve cycle itself: JOIN + 10 = B+17.
-        CHECK(x12->issue_cycle - x10->issue_cycle == 17);
+        // x10 @B -> JAL @B+1 -> JOIN @B+8 pops E2 (spent) and switches into
+        // E1 in the resolve cycle itself: JOIN + 12 = B+20.
+        CHECK(x12->issue_cycle - x10->issue_cycle == 20);
     }
 }
 

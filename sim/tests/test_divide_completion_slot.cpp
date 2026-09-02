@@ -576,7 +576,13 @@ TEST_CASE("WritebackArbiter: due divide drains when neither load nor fixed conte
     REQUIRE(drain_cycle > 0);
     REQUIRE(h.stats.divide_reserved_drain_count == 1);       // RESERVED tier
     REQUIRE(h.stats.divide_opportunistic_drain_count == 0);
+    // The scoreboard clear rides the arbiter's COMMITTED grant (spec §4.7,
+    // §8): it is staged at the top of the arbiter's next evaluate, so the
+    // destination reads free two cycles after the drain.
+    REQUIRE(h.scoreboard.current_pending(0, 5));
+    h.step();
     REQUIRE_FALSE(h.scoreboard.current_pending(0, 5));
+    REQUIRE(h.stats.divide_reserved_drain_count == 1);       // still exactly one
 }
 
 TEST_CASE("WritebackArbiter: load beats a DUE divide; the held divide drains on "
@@ -659,11 +665,16 @@ TEST_CASE("WritebackArbiter: load beats a DUE divide; the held divide drains on 
     REQUIRE(h.stats.writeback_frozen_cycles == 1);            // exactly one freeze
     REQUIRE(h.stats.divide_reserved_drain_count == 1);        // drained reserved, once
     REQUIRE(h.stats.divide_opportunistic_drain_count == 0);
-    REQUIRE_FALSE(h.scoreboard.current_pending(0, 5));
     // The completion-slot clear is exempt from the freeze, so the slot is
     // empty even though the domain was frozen when the grant landed.
     REQUIRE_FALSE(h.div.current_has_result());
     REQUIRE_FALSE(h.div.current_busy());
+    // The SCOREBOARD clear is not exempt from anything — it simply rides the
+    // committed grant (spec §4.7, §8) and lands one cycle after it.
+    REQUIRE(h.scoreboard.current_pending(0, 5));
+    h.step();
+    REQUIRE_FALSE(h.scoreboard.current_pending(0, 5));
+    REQUIRE(h.stats.divide_reserved_drain_count == 1);        // still exactly one
 }
 
 TEST_CASE("WritebackArbiter: a fixed writeback drains alongside a NON-due divide with NO stall (tier 2)",
@@ -731,7 +742,10 @@ TEST_CASE("WritebackArbiter: a fixed writeback drains alongside a NON-due divide
 
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->source_unit == ExecUnit::ALU);
-    REQUIRE_FALSE(scoreboard.current_pending(0, 6));   // ALU cleared
+    // Both destinations still read pending: a clear rides the arbiter's
+    // COMMITTED grant and is staged at the top of its next evaluate (spec
+    // §4.7, §8).
+    REQUIRE(scoreboard.current_pending(0, 6));
     REQUIRE(scoreboard.current_pending(0, 5));          // divide still pending
     REQUIRE(div.current_has_result());                  // divide retained
     REQUIRE(stats.fixed_writeback_preempted_cycles == 0);
@@ -741,6 +755,24 @@ TEST_CASE("WritebackArbiter: a fixed writeback drains alongside a NON-due divide
     // cycle, so it is checked there.
     REQUIRE_FALSE(arbiter.current_writeback_stalled());
     REQUIRE(stats.writeback_frozen_cycles == 0);
+
+    // One cycle on, the ALU's staged clear commits. The port is idle now, so
+    // the still-not-due divide takes it opportunistically — the tier-4 drain,
+    // which is exactly what did NOT happen on the contended cycle above.
+    alu.seed_next();
+    div.seed_next();
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    alu.evaluate();
+    div.evaluate();
+    arbiter.commit();
+    alu.commit();
+    div.commit();
+    scoreboard.commit();
+    REQUIRE_FALSE(scoreboard.current_pending(0, 6));   // ALU cleared
+    REQUIRE(scoreboard.current_pending(0, 5));          // the divide's own clear rides its grant
+    REQUIRE(stats.fixed_writeback_preempted_cycles == 0);
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());
 }
 
 // ===========================================================================

@@ -183,6 +183,10 @@ Run `./build/runner/gpu_sim --help` for the full CLI.
 the same launch flags (`--num-warps`, `--arg0`..`--arg5`, `--data`,
 `--lookup-table`, `--dump-mem`, `--max-cycles`), return the same exit codes and
 print the same register-dump text, so one command line works on either.
+`--rr-launch-phase=N` (perf_sim only; the RTL ignores it) seeds both round-robin
+pointers with the value they hold on the first cycle after launch, mod 8 — in
+hardware they free-run from reset, so a sim-vs-RTL issue-stream comparison passes
+the phase the RTL harness's launch landed on (spec §4.3).
 
 - `perf_sim` (default) -- the C++ functional + timing models. With `--num-sms=N`
   it runs a multi-SM kernel as N timing models in lockstep on one machine clock
