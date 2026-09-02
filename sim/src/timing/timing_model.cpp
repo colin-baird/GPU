@@ -235,6 +235,9 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
         owned_mem_if_ = make_external_memory(config, stats);
         mem_if_ = owned_mem_if_.get();
     }
+    if (config.num_sms <= 1) {
+        self_node_ = std::make_unique<GbarSyncNode>(1);
+    }
 #ifdef GPU_SIM_USE_DRAMSIM3
     // A single-port DRAMSim3 backend stages its chunk pushes and per-tick
     // pops on the TimingModel-owned cross-stage request FIFO; a splitter's
@@ -720,6 +723,11 @@ bool TimingModel::tick() {
     cycle_++;
     stats_.total_cycles = cycle_;
 
+    // The single-SM grid join: the grant standing at the pin this cycle is
+    // consumed before anything evaluates, exactly where the lockstep machine
+    // consumes its node's (multi_sm_machine.cpp step 1).
+    consume_self_gbar_release();
+
     // MEMORY boundary capture: open the cycle's staging window. The memory
     // ordering unit is never frozen by the writeback stall, so this cycle
     // number is the record's own time base -- the stream has no logical clock
@@ -888,6 +896,7 @@ bool TimingModel::tick() {
         if (memory_boundary_trace_) memory_boundary_trace_->commit_cycle();
 
         record_cycle_trace(false);
+        step_self_gbar_join();
 
         if (panic_->is_done()) {
             return false;
@@ -1346,6 +1355,7 @@ bool TimingModel::tick() {
         trace_cycle();
     }
     record_cycle_trace(panic_triggered_this_tick);
+    step_self_gbar_join();
 
     // §6.5's DONE at soc scope: the SM's own drain (pipeline_drained reads
     // the port's SM-face idle) AND the port seam's — posted writes past the
@@ -1415,24 +1425,52 @@ void TimingModel::release_gbarrier() {
     cache_->reset();
 }
 
+void TimingModel::consume_self_gbar_release() {
+    if (self_node_ == nullptr) return;
+    // A panicked SM is halting, not synchronizing: its warps may sit parked
+    // while the panic drain runs, and a grant there would clear a plane of a
+    // machine that is never going to cross.
+    if (self_node_->current_release() && !func_model_.is_panicked()) {
+        release_gbarrier();
+    }
+    // The parked / ready-wait census the lockstep machine keeps per SM, read
+    // from the state the tick starts from — after the grant, so the
+    // consuming cycle is not counted as parked.
+    if (scheduler_->current_gbar_all_arrived()) {
+        stats_.gbarrier_parked_cycles++;
+        if (self_face_.current_ready()) stats_.gbarrier_ready_wait_cycles++;
+    }
+}
+
+void TimingModel::step_self_gbar_join() {
+    if (self_node_ == nullptr) return;
+    // The join's registered ranks in the lockstep machine's order: the node
+    // over last cycle's captured face, then the face over this cycle's
+    // committed planes. The single port's seam idle is its own idle, which
+    // the drain conjunction already reads.
+    std::vector<GbarSyncNode::Inputs> in(1);
+    in[0].ready = self_face_.current_ready();
+    in[0].drained = self_face_.current_drained();
+    in[0].inactive = all_warps_done();
+    self_node_->step(in);
+    GbarSmFace::Inputs fi;
+    fi.all_arrived = scheduler_->current_gbar_all_arrived();
+    fi.drained = gbarrier_drained();
+    fi.release_taken = self_node_->current_release();
+    self_face_.step(fi);
+}
+
 TimingModel::RunStatus TimingModel::run(uint64_t max_cycles) {
     while (tick()) {
-        // Grid-barrier hand-back (spec sec 4.9.1). A panicked SM is halting,
-        // not synchronizing: its warps may sit parked while the panic drain
-        // runs, and handing the machine back there would stall the grid on an
-        // SM that is never going to cross. Let the panic path run to its halt
-        // and report Finished, exactly as it did before the grid barrier
-        // existed.
-        if (!func_model_.is_panicked() && current_gbarrier_ready()) {
-            if (config_.num_sms <= 1) {
-                // No grid to join: the SM is the whole machine, so it grants
-                // itself the release and runs straight on.
-                release_gbarrier();
-            } else {
-                // The trace stays open — the caller releases this SM and calls
-                // run() again to continue the same simulation.
-                return RunStatus::GbarReady;
-            }
+        // Grid-barrier hand-back (spec sec 4.9.1) in a multi-SM run driven
+        // through run(): the trace stays open — the caller releases this SM
+        // and calls run() again to continue the same simulation. A single SM
+        // owns its join inside tick() and never hands back. A panicked SM is
+        // halting, not synchronizing: its warps may sit parked while the
+        // panic drain runs, and handing the machine back there would stall
+        // the grid on an SM that is never going to cross.
+        if (config_.num_sms > 1 && !func_model_.is_panicked() && current_gbarrier_ready()) {
+            return RunStatus::GbarReady;
         }
         if (max_cycles > 0 && cycle_ >= max_cycles) {
             std::cerr << "Timing model: max cycles reached (" << max_cycles << ")\n";

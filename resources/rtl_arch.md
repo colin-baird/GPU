@@ -5605,12 +5605,14 @@ would inherit the previous kernel's registers and both images. §6.6's `CTRL.RES
 that would restore them and its control plane does not exist. A fresh instance is the reset.
 
 **IT ALSO PLAYS THE GRID BARRIER'S PLATFORM (§4.9.1).** A standalone SM has no sync node, so
-`step()` is the node: when it observes `gbar_ready_q` it drives `gbar_release` on the following
-cycle, which is exactly the `num_sms == 1` self-release — an SM that is the whole machine grants
-itself the release, the rule `TimingModel::run()` follows on the simulator side. The arm/re-arm is
-`gbar_sync_node`'s reduced to one SM (one grant per ready, no second grant until ready has been
-seen low again), and it lives here rather than in a caller so every consumer of the class gets the
-semantics with no RTL special case and no per-caller wiring. `gbar_releases()` reports the count —
+`step()` is the node — `gbar_sync_node` at `NUM_SMS = 1`, rank for rank: `gbar_ready_q` is captured
+into the node's registered input rank (`gbar_rdy_q_`) on the cycle it stands, the fire is decided on
+that rank the cycle after, and `gbar_release` is driven the cycle after that (the release register,
+wired straight to the pin as `soc_top` wires it), so a `GBARRIER` picked at N with the SM drained is
+consumed at N+5 — the composed node's count, and the count `TimingModel`'s single-SM join charges on
+the simulator side. The arm/re-arm is the node's (one grant per ready, no second grant until the
+rank has read ready low again), and it lives here rather than in a caller so every consumer of the
+class gets the semantics with no RTL special case and no per-caller wiring. `gbar_releases()` reports the count —
 one per `GBARRIER` the kernel executed. Note the completion predicate is untouched by any of this:
 a PARKED warp is resident, so `all_inactive` is false at a barrier and `run()` cannot mistake a
 grid barrier for the end of the kernel.

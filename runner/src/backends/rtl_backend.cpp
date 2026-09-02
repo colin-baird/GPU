@@ -171,6 +171,10 @@ void trace_cycle(const SmTopHarness& machine, uint64_t launch_cycle) {
     } else {
         std::cerr << " wb=--";
     }
+    // The Avalon port's command this cycle (spec §5.6.1): a read command or
+    // one beat of a write burst standing at the port -- what the transport's
+    // record cadence and the port's own burst cadence are read from.
+    std::cerr << " avl=" << (dut.avl_write ? "W" : dut.avl_read ? "R" : "-");
     std::cerr << "\n";
 }
 

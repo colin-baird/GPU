@@ -468,8 +468,15 @@ std::unique_ptr<ExternalMemoryInterface> make_external_memory(
                 "with -DGPU_SIM_USE_DRAMSIM3=ON (currently OFF)");
 #endif
         }
+        // The single port's posted write completes at its burst's final beat
+        // (§5.6.1), a small constant unrelated to the read latency, and the
+        // burst holds the port for its LINE_BEATS cycles.
+        const uint32_t line_beats =
+            config.cache_line_size_bytes / config.dramsim3_bytes_per_burst;
         return std::make_unique<FixedLatencyMemory>(config.external_memory_latency_cycles,
-                                                    stats);
+                                                    stats,
+                                                    config.external_memory_write_complete_cycles,
+                                                    line_beats);
     }
 
     const uint32_t nch = config.mem_channels_per_sm;

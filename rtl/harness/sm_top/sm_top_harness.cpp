@@ -359,9 +359,9 @@ void SmTopHarness::launch(uint32_t start_pc, uint32_t warp_mask) {
 }
 
 void SmTopHarness::step() {
-    // §4.9.1: the grant this harness decided to make last cycle. Driving it
-    // BEFORE the eval is what makes the one-cycle delay real — the SM sees the
-    // release on the cycle after the one whose `gbar_ready_q` produced it.
+    // §4.9.1: the grant this harness decided to make last cycle (the node's
+    // release register). Driving it BEFORE the eval is what makes the rank
+    // real — the SM sees the release on the cycle after the fire.
     dut_.gbar_release = gbar_pending_ ? 1 : 0;
     if (gbar_pending_) gbar_releases_++;
     gbar_pending_ = false;
@@ -392,12 +392,16 @@ void SmTopHarness::observe_pre_edge() {
     if (dut_.avl_write) avalon_writes_++;
     settled_cycles_ = machine_quiet() ? settled_cycles_ + 1 : 0;
 
-    // §4.9.1's join, played by the platform (see `step()`'s declaration). The
-    // arm/re-arm is `gbar_sync_node`'s reduced to one SM: grant once when
-    // ready rises, and re-arm only once ready has been seen low again — which
-    // the SM guarantees for at least one cycle after every release, so a
-    // back-to-back `GBARRIER` cannot swallow the re-arm.
-    if (dut_.gbar_ready_q) {
+    // §4.9.1's join, played by the platform (see `step()`'s declaration):
+    // `gbar_sync_node` reduced to one SM, on the node's own ranks. The fire
+    // is decided on the input rank captured LAST cycle (`rdy_q`), and the
+    // grant it stages is driven next cycle (`release_q`), so the pin sees the
+    // release two cycles after `gbar_ready_q` first stands — the composed
+    // node's count. The arm/re-arm is the node's: grant once when the rank
+    // reads ready, and re-arm only once the rank has read ready low again —
+    // which the SM guarantees for at least one cycle after every release, so
+    // a back-to-back `GBARRIER` cannot swallow the re-arm.
+    if (gbar_rdy_q_) {
         if (gbar_armed_) {
             gbar_pending_ = true;
             gbar_armed_ = false;
@@ -405,6 +409,7 @@ void SmTopHarness::observe_pre_edge() {
     } else {
         gbar_armed_ = true;
     }
+    gbar_rdy_q_ = dut_.gbar_ready_q != 0;
 
     if (!panic_.valid) {
         // §4.8.1's two report faces. The issue-side face is checked first

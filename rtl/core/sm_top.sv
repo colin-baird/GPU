@@ -385,8 +385,9 @@ module sm_top #(
     // driven off this same pin with no rank between them, so no released warp
     // can race the invalidate (§4.9.1: "the clear and the invalidate are the
     // release event, not a follow-on sequence"). In a single-SM composition
-    // the platform plays the node — `SmTopHarness` pulses this one cycle
-    // after it sees `gbar_ready_q` — which is what gives a standalone SM the
+    // the platform plays the node — `SmTopHarness` runs `gbar_sync_node`'s
+    // ranks (input rank, fire, release register), so this pin rises two
+    // cycles after `gbar_ready_q` — which is what gives a standalone SM the
     // num_sms == 1 self-release semantics with no special case in here.
     input  logic                                   gbar_release,
 

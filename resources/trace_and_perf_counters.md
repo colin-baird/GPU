@@ -161,7 +161,7 @@ from [`runner/src/backends/rtl_backend.cpp`](../runner/src/backends/rtl_backend.
 (cycle 1 is the pulse cycle; the host load sequence before it is not traced):
 
 ```
-cycle=NNNNNN issue=Wx[,Wy] dispatch=Wz:<unit>[:xR]:pc=0xPPPP wb=Ww:xR
+cycle=NNNNNN issue=Wx[,Wy] dispatch=Wz:<unit>[:xR]:pc=0xPPPP wb=Ww:xR avl=R|W|-
 ```
 
 | Token | Meaning |
@@ -169,6 +169,7 @@ cycle=NNNNNN issue=Wx[,Wy] dispatch=Wz:<unit>[:xR]:pc=0xPPPP wb=Ww:xR
 | `issue=Wx` / `issue=--` | The warps whose instruction-buffer head popped this cycle (`sm_top.hd_pop`) — the RTL's issue event. |
 | `dispatch=Wz:<unit>[:xR]:pc=0x…` / `dispatch=--` | The dispatch face (`dp_valid_q` / `dp_bundle_q`): warp, execution unit (`alu`, `mul`, `div`, `ldst`, `sfu`, `sys`, `tensor`, `copy`), destination register when the bundle has one, and the instruction's PC. |
 | `wb=Ww:xR` / `wb=--` | The writeback arbiter's committed entry this cycle (`cmt_valid_q` / `cmt_warp_q` / `cmt_dest_q`), the same event the perf_sim line's `wb=` reports. |
+| `avl=R` / `avl=W` / `avl=-` | The Avalon port's command this cycle (spec §5.6.1): a read command (`avl_read`) or one beat of a write burst (`avl_write`) standing at the port, `-` when idle. Four consecutive `W` cycles are one write burst; the gaps between bursts are the transport's record cadence, which is how the RTL's store-path cadence is read against the perf_sim `MEM_WR_REQ` stream. |
 
 The two lines are read together to compare one instruction's issue-to-writeback
 latency across the machines — which is how the whole-SM memory calibration in
@@ -1404,7 +1405,7 @@ uses the same field names; the text report groups them under labeled headings.
 | `scheduler_lsu_outstanding_stall_cycles` | Scalar. Counts scheduler scans where a **global** memory op was refused by the per-warp LSU-outstanding gate (spec §4.3) — the warp already held `gather_entries` entries in the LSU. Another finer breakdown of `warp_stall_unit_busy[]`; surfaced as `WAIT_LSU_OUTSTANDING`. A large value against a small `gather_buffer_stall_cycles` says the budget, not the coalescer, is what bounds the warp's memory parallelism. |
 | `barrier_arrivals` | `BARRIER` instructions issued — one per warp per barrier reached (§4.9). For a single all-warp barrier this equals the resident warp count; in an N-iteration loop it is N × warps. |
 | `barrier_releases` | Barrier release broadcasts — one each time every resident warp has arrived and the parked warps are freed. One per satisfied barrier (N for an N-iteration loop). |
-| `gbarrier_parked_cycles` | Machine cycles this SM spent with every resident warp parked at a `GBARRIER` — from the last arrival through the cycle before the release is consumed, so its own drain, the wait for the other SMs and the sync node's release latency all land here. Counted by the lockstep multi-SM driver (`MultiSmMachine`); zero on a single-SM run, whose self-release is immediate. |
+| `gbarrier_parked_cycles` | Machine cycles this SM spent with every resident warp parked at a `GBARRIER` — from the last arrival through the cycle before the release is consumed, so its own drain, the wait for the other SMs and the sync node's release latency all land here. Counted by the lockstep multi-SM driver (`MultiSmMachine`) and, at `num_sms = 1`, by the timing model's own join (`TimingModel::consume_self_gbar_release()`): a single SM is charged its sync node's ranks too. |
 | `gbarrier_ready_wait_cycles` | The subset of `gbarrier_parked_cycles` on which the SM's exported ready stood (all-arrived **and** drained): the cross-SM wait proper plus the node's registered ranks — three cycles even when this SM is the last to arrive. |
 | `gbarrier_arrivals` | `GBARRIER` instructions issued on **this SM** — one per warp per grid barrier reached (§4.9.1). |
 | `gbarrier_releases` | Grid releases this SM was granted. Unlike `barrier_releases` the SM does not self-grant: it becomes ready (all resident warps arrived **and** the SM drained) and the machine releases every ready SM together. One per grid barrier crossed. At `--num-sms=1` the SM is the whole machine and grants itself the release, so a single-SM kernel using `gpu_grid_sync()` still reports arrivals and releases. |
