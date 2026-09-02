@@ -201,7 +201,16 @@ Outputs:
 
 # Emit structured Chrome/Perfetto trace
 ./build/runner/gpu_sim program.elf --trace-file=trace.json
+
+# Multi-SM lockstep timing: N timing models on one machine clock over one shared memory
+./build/runner/gpu_sim program.elf --num-sms=2
+
+# The Verilated RTL backends (built when Verilator is found): one SM, or the N-SM soc
+./build/runner/gpu_sim program.elf --backend=rtl
+./build/runner/gpu_sim program.elf --backend=rtl_soc --num-sms=2
 ```
+
+The RTL backends print `Kernel cycles (launch to quiet):` beside `Total cycles:` — the count to compare against `perf_sim`'s. For the sim-vs-RTL tooling — `--rtl-mem-delay`, `--issue-boundary-trace` on the rtl backend, `tools/issue_stream_diff.py` and `tests/rtl_e2e/run_issue_diff.sh` / `run_kernel_diff.sh` — see the README's backend section.
 
 For the complete reference on trace generation (track layout, event schema, Perfetto workflow) and the full `Stats` performance-counter catalog, see [`/resources/trace_and_perf_counters.md`](trace_and_perf_counters.md).
 
