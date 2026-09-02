@@ -123,6 +123,9 @@ private:
     // writeback port: a parked SM drains those on its own, and the ready
     // reduction does not wait for them.
     bool gbarrier_drained() const;
+    // A picked memory-class op not yet at its unit (act rank, issue face,
+    // operand collector) -- the §4.9.1 drain term's in-transit half.
+    bool memory_op_in_transit() const;
     // True iff every warp's outstanding-tensor counter (spec sec 4.3, 8) is
     // zero. Consulted by both drain queries so a program can never finish
     // with an in-flight TMMA/TMEMLD/TMEMZ whose completion (and backward

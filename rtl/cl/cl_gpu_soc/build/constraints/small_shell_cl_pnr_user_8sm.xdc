@@ -13,23 +13,35 @@
 # and restore the empty file afterwards. Keeping the two apart is what lets
 # the unfloorplanned build stay reproducible.
 #
-# THE SCHEME. Three nested pblocks under the shell's own pblock_CL, one per
-# SLR, holding 2 / 3 / 3 SMs:
+# THE SCHEME: NARROW THE CROSSING, WIDEN IN SLR0. Three nested pblocks under
+# the shell's own pblock_CL, one per SLR, holding 2 / 3 / 3 SMs -- and EVERY
+# SM's `mem_port_splitter` and all four of its `avl_axi3_bridge` instances in
+# SLR0 beside the HBM, wherever the SM itself lives:
 #
-#   SLR0  SMs 0-1, their splitters, all four bridges of each, the control
-#         plane (CSR, both dma_pcis windows, the window router) and the HBM
-#         wrapper. SLR0 is the least free SLR -- the shell carves into it and
-#         the HBM stacks attach at its bottom -- so it takes the fewest SMs
-#         and everything that must sit near the memory or the host faces.
-#   SLR1  SMs 2-4 with their splitters and bridges.
-#   SLR2  SMs 5-7 with their splitters and bridges, plus the global-barrier
-#         sync node. SLR2 is entirely ours.
+#   SLR0  SMs 0-1, ALL EIGHT splitters, ALL 32 bridges, the control plane
+#         (CSR, both dma_pcis windows, the window router) and the HBM
+#         wrapper. Everything 450 MHz is SLR0-local by construction.
+#   SLR1  SMs 2-4 (the SM cells only).
+#   SLR2  SMs 5-7 plus the global-barrier sync node. SLR2 is entirely ours.
 #
-# Each SM's four `avl_axi3_bridge` instances are pblocked WITH THAT SM: the
-# bridge's 250 MHz side is the SM's own memory plane, and only its 450 MHz
-# FIFO read side has to reach SLR0. That descent rides the per-plane AXI3
-# register slices, which are deliberately left unconstrained so the placer
-# can spread them along the path.
+# WHY: what must physically reach SLR0 is the HBM at its bottom edge. With
+# splitter+bridges beside their SM, a remote SM sends FOUR ~680-wire AXI3
+# planes down (24 planes for 6 remote SMs ~ 16K SLLs; measured demand 29.7K
+# against 23,040 physical at the SLR0/SLR1 boundary -- the partition with
+# per-SM bridges does not place, and free placement places but does not
+# route, 7,537 node overlaps). With the widening below the boundary, a
+# remote SM crosses with its ONE pre-splitter Avalon port (~590 wires,
+# ~4.6x less), and the crossing traffic drops to ~3.5K SLLs for all six.
+#
+# THE ONE AT-RISK WIRE of this scheme is the pre-splitter port's
+# combinational-backward `avl_waitrequest`, which now crosses an SLR inside
+# its same-cycle window. Timing here is informational; if that cone reads
+# red, the named remedy is the registered-stall + skid idiom at the
+# sm_top<->splitter seam (the registered writeback-stall precedent).
+#
+# The per-plane AXI3 register slices are left unconstrained (they sit
+# between SLR0 cells now, so they land there anyway); the dma_pcis register
+# slices likewise.
 #
 # The clock-region geometry below is the HDK example floorplan's, unchanged:
 # it is a property of this shell on this device, not of our design.
@@ -48,23 +60,8 @@ set_property parent pblock_CL [get_pblocks pblock_CL_SLR2]
 add_cells_to_pblock pblock_CL_SLR2 [get_cells [list \
     WRAPPER/CL/CL_CORE_I/u_soc/u_gbar \
     WRAPPER/CL/CL_CORE_I/u_soc/g_sm[5].u_sm \
-    WRAPPER/CL/CL_CORE_I/u_soc/g_sm[5].u_split \
     WRAPPER/CL/CL_CORE_I/u_soc/g_sm[6].u_sm \
-    WRAPPER/CL/CL_CORE_I/u_soc/g_sm[6].u_split \
-    WRAPPER/CL/CL_CORE_I/u_soc/g_sm[7].u_sm \
-    WRAPPER/CL/CL_CORE_I/u_soc/g_sm[7].u_split \
-    WRAPPER/CL/CL_CORE_I/g_sm[5].g_ch[0].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[5].g_ch[1].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[5].g_ch[2].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[5].g_ch[3].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[6].g_ch[0].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[6].g_ch[1].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[6].g_ch[2].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[6].g_ch[3].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[7].g_ch[0].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[7].g_ch[1].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[7].g_ch[2].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[7].g_ch[3].u_bridge ]]
+    WRAPPER/CL/CL_CORE_I/u_soc/g_sm[7].u_sm ]]
 
 ###############################################################################
 # Child pblock in SLR1 -- SMs 2-4
@@ -92,23 +89,8 @@ set_property parent pblock_CL [get_pblocks pblock_CL_SLR1]
 
 add_cells_to_pblock pblock_CL_SLR1 [get_cells [list \
     WRAPPER/CL/CL_CORE_I/u_soc/g_sm[2].u_sm \
-    WRAPPER/CL/CL_CORE_I/u_soc/g_sm[2].u_split \
     WRAPPER/CL/CL_CORE_I/u_soc/g_sm[3].u_sm \
-    WRAPPER/CL/CL_CORE_I/u_soc/g_sm[3].u_split \
-    WRAPPER/CL/CL_CORE_I/u_soc/g_sm[4].u_sm \
-    WRAPPER/CL/CL_CORE_I/u_soc/g_sm[4].u_split \
-    WRAPPER/CL/CL_CORE_I/g_sm[2].g_ch[0].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[2].g_ch[1].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[2].g_ch[2].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[2].g_ch[3].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[3].g_ch[0].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[3].g_ch[1].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[3].g_ch[2].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[3].g_ch[3].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[4].g_ch[0].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[4].g_ch[1].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[4].g_ch[2].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[4].g_ch[3].u_bridge ]]
+    WRAPPER/CL/CL_CORE_I/u_soc/g_sm[4].u_sm ]]
 
 ###############################################################################
 # Child pblock in SLR0 -- SMs 0-1, the control plane, the windows, the HBM
@@ -153,7 +135,8 @@ set_property parent pblock_CL [get_pblocks pblock_CL_SLR0]
 
 # The host data window's AXI3 master shares SM 0 channel 0's port through
 # g_host_shared.u_mux, which is inside SM 0's bridge generate and therefore
-# already lands here with it.
+# already lands here with it. EVERY SM's splitter and all 32 bridges are
+# here regardless of where the SM lives -- the narrow-crossing scheme.
 add_cells_to_pblock pblock_CL_SLR0 [get_cells [list \
     WRAPPER/CL/HBM_WRAPPER_I \
     WRAPPER/CL/CL_CORE_I/u_csr \
@@ -161,17 +144,11 @@ add_cells_to_pblock pblock_CL_SLR0 [get_cells [list \
     WRAPPER/CL/CL_CORE_I/u_load \
     WRAPPER/CL/CL_CORE_I/u_host_data \
     WRAPPER/CL/CL_CORE_I/u_soc/g_sm[0].u_sm \
-    WRAPPER/CL/CL_CORE_I/u_soc/g_sm[0].u_split \
-    WRAPPER/CL/CL_CORE_I/u_soc/g_sm[1].u_sm \
-    WRAPPER/CL/CL_CORE_I/u_soc/g_sm[1].u_split \
-    WRAPPER/CL/CL_CORE_I/g_sm[0].g_ch[0].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[0].g_ch[1].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[0].g_ch[2].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[0].g_ch[3].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[1].g_ch[0].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[1].g_ch[1].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[1].g_ch[2].u_bridge \
-    WRAPPER/CL/CL_CORE_I/g_sm[1].g_ch[3].u_bridge ]]
+    WRAPPER/CL/CL_CORE_I/u_soc/g_sm[1].u_sm ]]
+add_cells_to_pblock pblock_CL_SLR0 \
+    [get_cells -hierarchical -regexp {WRAPPER/CL/CL_CORE_I/u_soc/g_sm\[[0-7]\]\.u_split}]
+add_cells_to_pblock pblock_CL_SLR0 \
+    [get_cells -hierarchical -regexp {WRAPPER/CL/CL_CORE_I/g_sm\[[0-7]\]\.g_ch\[[0-3]\]\.u_bridge}]
 
 # Left unconstrained on purpose:
 #   WRAPPER/CL/g_sm[*].g_ch[*].AXI3_REG_SLC_HBM -- the 450 MHz descent to

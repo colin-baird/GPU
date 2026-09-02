@@ -419,7 +419,11 @@ HDK's `create_new_cl.py` (template rename), then rewritten. Contents:
   failure — the 2/3/3 hand partition demands 29.7K SLR0↔SLR1 SLLs against 23,040 physical,
   driven by every remote SM's four ~680-wire AXI3 planes descending to the HBM):
   (i) drop the hand partition and let the SSI placer choose the cut (free placement, the
-  script's knobs — `--place SSI_SpreadLogic_high`, AggressiveExplore — as seasoning);
+  script's knobs — `--place SSI_SpreadLogic_high`, AggressiveExplore — as seasoning) —
+  **EXHAUSTED 2026-09-02: free placement PLACES the 8-SM design (1h43m, a legal SLR cut
+  exists) but routing fails with 7,537 node overlaps**, conflicts pressed into the shell's
+  static region around the dma_pcis corridor — congestion, not partition feasibility, is the
+  binding constraint;
   (ii) **narrow the crossing, widen in SLR0** (user direction): pblock every SM's
   `mem_port_splitter` + its four bridges + the whole 450 MHz apparatus into SLR0 with the HBM,
   so a remote SM crosses the boundary with its single ~590-wire pre-splitter §5.6.1 port
@@ -427,7 +431,11 @@ HDK's `create_new_cl.py` (template rename), then rewritten. Contents:
   450 domain becomes SLR0-local). Zero RTL delta in its first form — the instances already sit
   at the right seams; the one at-risk wire is the port's combinational-backward `waitrequest`
   crossing the SLR, and if that cone reads red the fix is the fit-proven registered-stall +
-  skid idiom at the sm_top↔splitter seam (a logged divergence per the standing policy);
+  skid idiom at the sm_top↔splitter seam (a logged divergence per the standing policy).
+  **STAGED, UNRUN**: `small_shell_cl_pnr_user_8sm.xdc` now implements this scheme; the next
+  build is implementation-only against the archived 8-SM synthesis checkpoint (tag
+  `2026_09_01-193000` in the build host's `~/gpu/rtl/.../build/checkpoints/`, launch via
+  `~/gpu/run_cl_impl.sh` after swapping the pnr file in);
   (iii) more register-slice stages on 450 MHz descent paths that remain;
   (iv) SM count 8 → 6 — last resort, a user call (batch-1 decode is at the HBM knee at 6;
   batched ×16 loses 25% of peak);

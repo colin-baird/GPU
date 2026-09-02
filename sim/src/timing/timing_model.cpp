@@ -1360,8 +1360,29 @@ bool TimingModel::tick() {
     return true;
 }
 
+// A memory-class op (LDST, tensor, copy) that has been picked but has not
+// yet reached its unit -- on the scheduler's act rank, on the issue face, or
+// held in the operand collector -- is in flight for the §4.9.1 drain term
+// exactly as the RTL's dispatch-face busy is: a grid barrier consumed the
+// cycle after such an op must not read the memory path idle and invalidate
+// the L1 under a fill that has not yet been requested.
+bool TimingModel::memory_op_in_transit() const {
+    auto is_memory_op = [](const DecodedInstruction& d) {
+        return d.target_unit == ExecUnit::LDST || d.target_unit == ExecUnit::TENSOR ||
+               d.target_unit == ExecUnit::COPY;
+    };
+    const auto& act = scheduler_->current_act_output();
+    if (act.has_value() && is_memory_op(act->decoded)) return true;
+    const auto& face = scheduler_->current_output();
+    if (face.has_value() && is_memory_op(face->decoded)) return true;
+    const auto& held = opcoll_->current_output();
+    if (held.has_value() && is_memory_op(held->decoded)) return true;
+    return opcoll_->current_busy();
+}
+
 bool TimingModel::gbarrier_drained() const {
-    return !tensor_->current_busy() && tensor_counters_drained() &&
+    return !memory_op_in_transit() &&
+           !tensor_->current_busy() && tensor_counters_drained() &&
            !copy_engine_->current_busy() && copy_counters_drained() &&
            !ldst_->current_busy() && !ldst_->current_push_pending() &&
            ldst_->current_fifo_empty() &&
