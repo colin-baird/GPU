@@ -1,12 +1,14 @@
 # Multi-SM RTL differential manifest — kernels.manifest's format plus the
-# `sms` key (--num-sms on BOTH backends: perf_sim runs sequential per-SM
-# slices, rtl_soc runs the concurrent Verilated multi-SM machine).
+# `sms` key (--num-sms on BOTH backends: perf_sim runs its N timing models in
+# lockstep behind per-SM port splitters, rtl_soc runs the concurrent
+# Verilated multi-SM machine; both report the machine's cycle count first).
 #
 # DELIBERATELY SEPARATE from the default manifest: the single-SM `rtl`
 # backend has no --num-sms, so an `sms=` entry must never migrate there. Every
-# kernel here obeys the multi-SM memory model (outputs disjoint per SM, inputs
-# read-only within the launch, no writable globals) — the condition under
-# which the sequential-slice golden equals the concurrent machine.
+# kernel here obeys the multi-SM memory model (outputs disjoint per SM within
+# an epoch, inputs read-only within the epoch, no writable globals) — the
+# condition under which perf_sim's functional-only epoch rotation equals the
+# concurrent machine on final memory.
 
 # The multi-SM partition kernel (kernel_cc): per-SM row bands, copy-engine
 # staging + L1 loads + barriers per row, strap-keyed CSR witness words. Inputs
@@ -22,3 +24,13 @@ name=multi_sm_partition  elf=${BUILD_DIR}/tests/rtl_e2e/multi_sm_partition_kerne
 # external memory is); the compared regions are epoch 2's and epoch 3's
 # outputs, the second of which also witnesses the release's L1 invalidate.
 name=multi_sm_gbar  elf=${BUILD_DIR}/tests/rtl_e2e/multi_sm_gbar_kernel.elf  warps=4  sms=2  args=0x110000,0x112000,0x114000,0x116000,32  dump=0x112000:0x1000 dump=0x114000:0x1000
+
+# The port-splitter stress kernel (kernel_cc): every warp walks its band
+# channel-stripe fastest, so consecutive accesses rotate through all four
+# channels — a read to the slowest channel is always followed by one to the
+# fastest, whose return must wait behind it at the seam — and epoch 1's 32
+# write-arounds per warp are posted across every channel with a grid sync
+# right behind them, so the release waits on the seam's posted-write count.
+# Three epochs, two grid syncs; epoch 3 walks the stripes in reverse. P/Q/R
+# are 256 rows x 128 B; the compared regions are Q and R.
+name=multi_sm_split  elf=${BUILD_DIR}/tests/rtl_e2e/multi_sm_split_kernel.elf  warps=4  sms=2  args=0x120000,0x128000,0x130000,256  dump=0x128000:0x8000 dump=0x130000:0x8000

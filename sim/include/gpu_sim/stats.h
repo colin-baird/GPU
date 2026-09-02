@@ -128,6 +128,17 @@ struct Stats {
     // arrivals == num_warps and releases == 1 on each SM.
     uint64_t gbarrier_arrivals = 0;
     uint64_t gbarrier_releases = 0;
+    // Cycles this SM spent with every resident warp parked at a GBARRIER —
+    // from the last arrival through the cycle before the release is
+    // consumed, so the SM's own drain, the wait for the other SMs and the
+    // sync node's release latency all land here. Counted by the lockstep
+    // multi-SM driver, which ticks a parked SM through real machine cycles;
+    // zero on a single-SM run, whose self-release is immediate.
+    uint64_t gbarrier_parked_cycles = 0;
+    // The subset of those cycles on which the SM was presenting ready to the
+    // sync node (all-arrived AND drained): the cross-SM wait proper plus the
+    // node's registered ranks.
+    uint64_t gbarrier_ready_wait_cycles = 0;
 
     uint64_t operand_collector_busy_cycles = 0;
     uint64_t branch_predictions = 0;

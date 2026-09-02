@@ -160,6 +160,7 @@ NEXT_PREFIX_COMMITTED_ALIASES: dict[str, str] = {
 MODULE_NAME_REWRITE: dict[str, str] = {
     "FixedLatencyMemory":    "ExternalMemoryInterface",
     "DRAMSim3Memory":        "ExternalMemoryInterface",
+    "MemPortSplitter":       "ExternalMemoryInterface",
     "QueuedWritebackSource": "LoadGatherBufferFile",
 }
 
@@ -190,6 +191,7 @@ TIMING_MODULES: set[str] = {
     "ExternalMemoryInterface",
     "FixedLatencyMemory",
     "DRAMSim3Memory",
+    "MemPortSplitter",
     "WritebackArbiter",
     "PanicController",
     "TimingModel",

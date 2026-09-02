@@ -22,6 +22,7 @@
 #include "gpu_sim/timing/writeback_arbiter.h"
 #include "gpu_sim/timing/memory_interface.h"
 #include "gpu_sim/timing/dramsim3_memory.h"
+#include "gpu_sim/timing/mem_port_splitter.h"
 #include "gpu_sim/timing/cache.h"
 #include "gpu_sim/timing/coalescing_unit.h"
 #include "gpu_sim/timing/copy_boundary_trace.h"
@@ -44,6 +45,16 @@ class TimingModel {
 public:
     TimingModel(const SimConfig& config, FunctionalModel& func_model, Stats& stats,
                 TimingTraceOptions trace_options = {});
+    // The same model over an EXTERNALLY OWNED external-memory backend: the
+    // multi-SM driver builds each SM's port (its splitter over its channel
+    // backends) itself so the composition can read the seam's idle and, on
+    // a shared memory fabric, wire several SMs' channels onto one fabric.
+    // The backend must outlive the model; the model still owns the
+    // cross-stage response queues it wires into it. A null pointer selects
+    // the model's own backend from the configuration.
+    TimingModel(const SimConfig& config, FunctionalModel& func_model, Stats& stats,
+                ExternalMemoryInterface* external_memory,
+                TimingTraceOptions trace_options = {});
     ~TimingModel();
 
     // Advance one cycle. Returns true if simulation should continue.
@@ -63,7 +74,9 @@ public:
     // Run to completion, to a grid barrier, or to max_cycles. At num_sms <= 1
     // there is no grid to wait for, so a ready SM releases itself and run()
     // never returns GbarReady — every single-SM caller sees the behavior it
-    // always had.
+    // always had. The multi-SM machine does not use run(): it ticks every
+    // SM in lockstep (multi_sm_machine.h) and grants releases through the
+    // sync node's registered ranks.
     RunStatus run(uint64_t max_cycles = 0);
 
     // True when this SM is ready to cross a grid barrier (spec sec 4.9.1):
@@ -71,9 +84,16 @@ public:
     // (the completion drain predicate, minus warp inactivity). All warps being
     // parked is what makes the drain reachable — no new work can issue.
     bool current_gbarrier_ready() const;
+    // The two terms of that predicate on their own, for the composition's
+    // export face (gbar_sync_node.h), which registers them one rank apart.
+    bool current_gbarrier_all_arrived() const;
+    bool current_gbarrier_drained() const { return gbarrier_drained(); }
+    // Every warp of this SM retired — the sync node's drop-out plane.
+    bool current_all_warps_inactive() const { return all_warps_done(); }
 
     // Grant this SM the grid-barrier release: clear its arrival plane and count
-    // the release. Called between run() calls by whoever owns the grid join.
+    // the release. Called between ticks by whoever owns the grid join — the
+    // lockstep driver on the cycle the node's grant stands at the SM's pin.
     void release_gbarrier();
 
     uint64_t cycle_count() const { return cycle_; }
@@ -97,6 +117,12 @@ private:
 
     bool pipeline_drained() const;
     bool execution_units_drained() const;
+    // §4.9.1's drained term: §6.5's DONE predicate minus warp inactivity —
+    // the memory path, the scratchpad store path, the copy engine and the
+    // tensor pipeline. NOT the fixed-latency execution units or the
+    // writeback port: a parked SM drains those on its own, and the ready
+    // reduction does not wait for them.
+    bool gbarrier_drained() const;
     // True iff every warp's outstanding-tensor counter (spec sec 4.3, 8) is
     // zero. Consulted by both drain queries so a program can never finish
     // with an in-flight TMMA/TMEMLD/TMEMZ whose completion (and backward
@@ -177,8 +203,11 @@ private:
     // source alongside the global gather-buffer file.
     std::unique_ptr<SharedMemoryUnit> shared_mem_unit_;
 
-    // Memory system
-    std::unique_ptr<ExternalMemoryInterface> mem_if_;
+    // Memory system. The backend is either owned here (built from the
+    // configuration) or borrowed from the caller (the multi-SM driver);
+    // every use goes through the one pointer.
+    std::unique_ptr<ExternalMemoryInterface> owned_mem_if_;
+    ExternalMemoryInterface* mem_if_ = nullptr;  // back-pointer: the SM's port, owned here or by the multi-SM driver
     std::unique_ptr<LoadGatherBufferFile> gather_file_;
     std::unique_ptr<L1Cache> cache_;
     std::unique_ptr<CoalescingUnit> coalescing_;

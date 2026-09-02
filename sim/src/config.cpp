@@ -141,6 +141,41 @@ std::string l1_bank_packing_env_default() {
     return "phased";
 }
 
+// A comma-separated list of unsigned values ("25,32,39,46"), with a JSON
+// array's brackets and any whitespace tolerated. An empty list is legal and
+// means "derive".
+static std::vector<uint32_t> parse_uint_list(const std::string& key,
+                                             const std::string& raw) {
+    std::vector<uint32_t> out;
+    std::string text;
+    for (char ch : raw) {
+        if (ch == '[' || ch == ']' || ch == ' ' || ch == '\t') continue;
+        text.push_back(ch);
+    }
+    std::stringstream ss(text);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (item.empty()) continue;
+        try {
+            out.push_back(static_cast<uint32_t>(std::stoul(item)));
+        } catch (const std::exception&) {
+            throw std::invalid_argument("Invalid numeric list value for \"" + key +
+                                        "\": " + raw);
+        }
+    }
+    return out;
+}
+
+std::vector<uint32_t> SimConfig::mem_channel_latencies() const {
+    if (!mem_channel_latency_cycles.empty()) return mem_channel_latency_cycles;
+    std::vector<uint32_t> out(mem_channels_per_sm);
+    for (uint32_t c = 0; c < mem_channels_per_sm; ++c) {
+        out[c] = external_memory_latency_cycles + mem_channel_latency_offset_cycles +
+                 mem_channel_latency_skew_cycles * c;
+    }
+    return out;
+}
+
 void SimConfig::validate() const {
     if (num_warps < 1 || num_warps > MAX_WARPS) {
         throw std::invalid_argument("num_warps must be in [1, " +
@@ -326,6 +361,43 @@ void SimConfig::validate() const {
     if (external_memory_size_bytes < 1024) {
         throw std::invalid_argument("external_memory_size_bytes must be >= 1024");
     }
+    if (mem_channels_per_sm < 1 || mem_channels_per_sm > 64 ||
+        (mem_channels_per_sm & (mem_channels_per_sm - 1)) != 0) {
+        throw std::invalid_argument(
+            "mem_channels_per_sm must be a power of two in [1, 64]");
+    }
+    {
+        uint32_t line_bits = 0;
+        while ((1u << line_bits) < cache_line_size_bytes) ++line_bits;
+        uint32_t sel_bits = 0;
+        while ((1u << sel_bits) < mem_channels_per_sm) ++sel_bits;
+        if (mem_ch_sel_lsb < line_bits) {
+            throw std::invalid_argument(
+                "mem_ch_sel_lsb must be >= log2(cache_line_size_bytes)");
+        }
+        if (mem_ch_sel_lsb + sel_bits > 32) {
+            throw std::invalid_argument(
+                "mem_ch_sel_lsb + log2(mem_channels_per_sm) must be <= 32");
+        }
+    }
+    if (!mem_channel_latency_cycles.empty() &&
+        mem_channel_latency_cycles.size() != mem_channels_per_sm) {
+        throw std::invalid_argument(
+            "mem_channel_latency_cycles must name exactly mem_channels_per_sm entries");
+    }
+    for (uint32_t l : mem_channel_latency_cycles) {
+        if (l < 1) {
+            throw std::invalid_argument("mem_channel_latency_cycles entries must be >= 1");
+        }
+    }
+    if (mem_channel_write_complete_cycles < 1) {
+        throw std::invalid_argument("mem_channel_write_complete_cycles must be >= 1");
+    }
+    if (mem_splitter_max_outstanding_writes < 1 ||
+        mem_splitter_max_outstanding_writes < mem_channels_per_sm) {
+        throw std::invalid_argument(
+            "mem_splitter_max_outstanding_writes must be >= mem_channels_per_sm and >= 1");
+    }
     if (memory_backend != "fixed" && memory_backend != "dramsim3") {
         throw std::invalid_argument(
             "memory_backend must be one of {\"fixed\", \"dramsim3\"} (got \"" +
@@ -430,6 +502,11 @@ SimConfig SimConfig::from_json(const std::string& path) {
         if (key == "l1_bank_packing") { config.l1_bank_packing = val; continue; }
         if (key == "dramsim3_config_path") { config.dramsim3_config_path = val; continue; }
         if (key == "dramsim3_output_dir") { config.dramsim3_output_dir = val; continue; }
+        // List fields (comma-separated; a JSON array's brackets are tolerated)
+        if (key == "mem_channel_latency_cycles") {
+            config.mem_channel_latency_cycles = parse_uint_list(key, val);
+            continue;
+        }
 
         // Floating-point fields
         if (key == "fpga_clock_mhz" || key == "dram_clock_mhz") {
@@ -492,6 +569,12 @@ SimConfig SimConfig::from_json(const std::string& path) {
         else if (key == "shared_mem_bram_latency_cycles") config.shared_mem_bram_latency_cycles = num;
         else if (key == "external_memory_latency_cycles") config.external_memory_latency_cycles = num;
         else if (key == "external_memory_size_bytes") config.external_memory_size_bytes = num;
+        else if (key == "mem_channels_per_sm") config.mem_channels_per_sm = num;
+        else if (key == "mem_ch_sel_lsb") config.mem_ch_sel_lsb = num;
+        else if (key == "mem_channel_latency_skew_cycles") config.mem_channel_latency_skew_cycles = num;
+        else if (key == "mem_channel_latency_offset_cycles") config.mem_channel_latency_offset_cycles = num;
+        else if (key == "mem_channel_write_complete_cycles") config.mem_channel_write_complete_cycles = num;
+        else if (key == "mem_splitter_max_outstanding_writes") config.mem_splitter_max_outstanding_writes = num;
         else if (key == "dramsim3_request_fifo_depth") config.dramsim3_request_fifo_depth = num;
         else if (key == "dramsim3_bytes_per_burst") config.dramsim3_bytes_per_burst = num;
         else if (key == "dramsim3_write_commit_latency_tck") config.dramsim3_write_commit_latency_tck = num;
@@ -540,6 +623,10 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
         if (key == "l1_bank_packing") { l1_bank_packing = val; continue; }
         if (key == "dramsim3_config_path") { dramsim3_config_path = val; continue; }
         if (key == "dramsim3_output_dir") { dramsim3_output_dir = val; continue; }
+        if (key == "mem_channel_latency_cycles") {
+            mem_channel_latency_cycles = parse_uint_list(key, val);
+            continue;
+        }
 
         // Floating-point fields
         if (key == "fpga_clock_mhz" || key == "dram_clock_mhz") {
@@ -596,6 +683,12 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
             {"shared_mem_bram_latency_cycles", &shared_mem_bram_latency_cycles},
             {"external_memory_latency_cycles", &external_memory_latency_cycles},
             {"external_memory_size_bytes", &external_memory_size_bytes},
+            {"mem_channels_per_sm", &mem_channels_per_sm},
+            {"mem_ch_sel_lsb", &mem_ch_sel_lsb},
+            {"mem_channel_latency_skew_cycles", &mem_channel_latency_skew_cycles},
+            {"mem_channel_latency_offset_cycles", &mem_channel_latency_offset_cycles},
+            {"mem_channel_write_complete_cycles", &mem_channel_write_complete_cycles},
+            {"mem_splitter_max_outstanding_writes", &mem_splitter_max_outstanding_writes},
             {"dramsim3_request_fifo_depth", &dramsim3_request_fifo_depth},
             {"dramsim3_bytes_per_burst", &dramsim3_bytes_per_burst},
             {"dramsim3_write_commit_latency_tck", &dramsim3_write_commit_latency_tck},
