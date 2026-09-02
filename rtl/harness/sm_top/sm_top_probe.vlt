@@ -29,3 +29,30 @@
 `verilator_config
 public_flat_rd -module "prim_ram_sdp" -var "mem_q"
 public_flat_rd -module "fetch_unit" -var "nxt_q"
+
+// The ISSUE/WRITEBACK boundary-capture stream (`SmTopHarness::
+// set_issue_boundary_trace`, the RTL twin of the simulator's
+// `--issue-boundary-trace`). The harness records the scheduler's issue face --
+// the `is_valid_q` / `is_bundle_q` rank `opcol` latches, the same presentation
+// cycle the simulator's OperandCollector records -- and the writeback
+// arbiter's per-client presentation fields, so a port grant seen on
+// `sm_top`'s exported take signals can be written out WITH the winner's warp,
+// destination and mask on the grant cycle itself rather than one cycle later
+// off the registered `cmt_*` pulse. `sm_top` sinks the issue face into an
+// unused-net reduction and exports only the grants, so the two are read here
+// at `issue_cluster`'s exported face (the scheduler's own rank, one
+// module up, where Verilator keeps the net as a flat root symbol) and at the
+// arbiter's inputs. Read-only, harness build only, as above.
+public_flat_rd -module "issue_cluster" -var "is_valid_q"
+public_flat_rd -module "issue_cluster" -var "is_bundle_q"
+public_flat_rd -module "wb_arbiter" -var "fx_warp"
+public_flat_rd -module "wb_arbiter" -var "fx_dest"
+public_flat_rd -module "wb_arbiter" -var "fx_mask"
+public_flat_rd -module "wb_arbiter" -var "dv_warp_q"
+public_flat_rd -module "wb_arbiter" -var "dv_dest_q"
+public_flat_rd -module "wb_arbiter" -var "dv_mask_q"
+public_flat_rd -module "wb_arbiter" -var "wbr_warp_q"
+public_flat_rd -module "wb_arbiter" -var "wbr_dest_q"
+public_flat_rd -module "wb_arbiter" -var "wbr_mask_q"
+public_flat_rd -module "wb_arbiter" -var "swb_warp_q"
+public_flat_rd -module "wb_arbiter" -var "swb_dest_q"

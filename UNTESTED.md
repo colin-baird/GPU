@@ -15,6 +15,14 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### RTL-side ISSUE/WRITEBACK boundary stream (`SmTopHarness::set_issue_boundary_trace`, `--backend=rtl --issue-boundary-trace`): the emitter has no test of its own
+- **Date:** 2026-09-01
+- **Commit:** (this change)
+- **What changed:** the sm_top harness writes the §4.8 ISSUE / WB / WB_STALL stream from the Verilated SM (probe markings on `issue_cluster`'s issue face and `wb_arbiter`'s client inputs in `sm_top_probe.vlt`; the simulator's own `IssueBoundaryTraceWriter` does the formatting), the runner's RTL backend accepts the perf_sim flag, and `tools/issue_stream_diff.py` + `tests/rtl_e2e/run_issue_diff.sh` compare the two backends' streams.
+- **Why untested:** the comparator and driver are covered by `rtl_e2e_issue_diff_self_check` (perf_sim against itself must report zero divergence on every manifest entry), but nothing checks the RTL emitter's field extraction against an independent reference — a bundle bit-slice error (`dispatch_bundle_t` is read by hand-computed bit positions), a wrong client index in the `WB` mapping, or a mis-timed `ISSUE` (one rank off) would all show up only as a plausible-looking divergence in the sim-vs-RTL report. The first cross-backend runs are the de facto check: on the demonstrated programs every ISSUE's (warp, pc, unit, has_rd, rd, mask) matched the sim's record for record, every WB's (client, unit, warp, rd) matched, and the per-unit issue→writeback latencies read off the RTL stream (ALU 5, MULTIPLY 12, SFU 25, DIVIDE 262/269) equal the sim's — consistent with the bundle slices and client indices being right, but not a check against an independent reference.
+- **What would close it:** a harness smoke arm that runs one straight-line program with the trace on and checks the recorded `ISSUE` pcs/units against the program's own instruction list and each `WB` against `cmt_*` one cycle later.
+- **Test priority:** medium.
+
 ### Registered §4.7 writeback stall (sim + RTL + spec co-change): the arbiter's stall is one replicated flop stage consumed a cycle late, with a skid rank at each fixed unit — windows REOPENED for `wb_arbiter`, `alu_unit`, `multiply_unit`, `sfu_unit`, `divide_unit`; every fit on the old shape is SYNTH-PENDING
 - **Date:** 2026-08-24
 - **Commit:** (this change)

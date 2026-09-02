@@ -63,6 +63,19 @@ add_test(NAME rtl_e2e_self_check
                  --backend-a perf_sim
                  --backend-b perf_sim)
 
+# The issue-stream differential's self-check: perf_sim on both sides through
+# run_issue_diff.sh and tools/issue_stream_diff.py must report zero divergence
+# on every entry. It proves the driver, the comparator's parser/alignment/
+# sequence matching and the trace's determinism; the cross-backend form
+# (--backend-b rtl) is a DIAGNOSTIC for the sim-vs-RTL realignment work, not
+# a gate, because the two schedules are not yet cycle-identical.
+add_test(NAME rtl_e2e_issue_diff_self_check
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/run_issue_diff.sh
+                 --build-dir ${CMAKE_BINARY_DIR}
+                 --backend-a perf_sim
+                 --backend-b perf_sim
+                 --quiet)
+
 # The cross-backend differential: perf_sim against the RTL backend, over the
 # WHOLE manifest — every bring-up program byte-compared between the timing
 # model and the Verilated SM. This is the gate the whole tree exists for.

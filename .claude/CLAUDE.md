@@ -64,7 +64,8 @@ Current measured numbers, bottleneck rankings, standing caveats, and the registe
   riscv-isa/                     # Official RISC-V ISA compliance tests
   synthetic/                     # Targeted spec-edge kernels
   rtl_e2e/                       # RTL end-to-end differential: hand-written .S bring-up programs, the
-                                 #   manifest, and run_kernel_diff.sh (backend-vs-backend --dump-mem compare)
+                                 #   manifest, run_kernel_diff.sh (backend-vs-backend --dump-mem compare) and
+                                 #   run_issue_diff.sh (backend-vs-backend issue/writeback stream compare)
   divergence_pass/  spill_interleave_pass/   # Toolchain-pass fixtures + expected snapshots
   *_cc/                          # C-primary workload benches (a paired non-_cc dir is the hand-written .S
                                  #   reference baseline). Flagships: gpt2_prefill_cc/ (12-layer prefill at
@@ -75,7 +76,8 @@ Current measured numbers, bottleneck rankings, standing caveats, and the registe
 /tools/                        # Developer tooling: the divergence + spill-interleave asm passes and their
                                #   harnesses, bench_compare.py, the GPT-2 reference model + drivers
                                #   (gpt2_model.py, gpt2_generate.py, gpt2_prefill_ref.py), sfu_tablegen.py,
-                               #   the timing-naming lint and signal-diagram extractors/renderer
+                               #   the timing-naming lint and signal-diagram extractors/renderer,
+                               #   issue_stream_diff.py (the sim-vs-RTL issue/writeback stream comparator)
 /rtl/                          # Synthesizable SystemVerilog SM — governed by rtl/CLAUDE.md (rtl/AGENTS.md
                                #   is a symlink); per-unit status in resources/project_status.md
 /resources/                    # All design and simulator documentation (see Key References)

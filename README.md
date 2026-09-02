@@ -90,7 +90,7 @@ tests/                      Benchmarks and ISA test flows
   gpt2_decode_cc/             GPT-2 autoregressive decode: the pinned tile-major KV-cache map (K, V, and the K^T mirror the tensor decode-attention arm streams; runtime depth), gpt2_decode_step_cc_bench (one step, all 111 stage gates), gpt2_decode_gen_cc_bench (N-token greedy generation vs the fixed-point free-running trace), gpt2_decode_batch_cc_bench (batched lockstep decode of B streams with real/synth independence gates and prefill memoization), and gpt2_generate_cc_bench (arbitrary-prompt generation, driven text-in/text-out by tools/gpt2_generate.py). Shared step/prefill/synth-fixture headers keep the benches drift-free
   attention_decode_cc/        Variable-T single-row decode attention: one launch = one layer's heads (x B lockstep streams in the AD_BATCHED arm) for the new token at runtime KV depth up to 1024. Three bit-identical builds — looped, AD_BATCHED, and the AD_TENSOR default (both matmuls on the tensor core) — swept bit-exact across T_cur/warps/B in CI
   synthetic/                  Targeted spec-edge kernels
-  rtl_e2e/                    RTL end-to-end differential collateral: tiny hand-written .S bring-up programs (programs/), the manifest naming each program's warp count, arguments and result regions, and run_kernel_diff.sh, which runs every entry once per backend with byte-identical command lines and compares the --dump-mem captures byte for byte
+  rtl_e2e/                    RTL end-to-end differential collateral: tiny hand-written .S bring-up programs (programs/), the manifest naming each program's warp count, arguments and result regions, and run_kernel_diff.sh, which runs every entry once per backend with byte-identical command lines and compares the --dump-mem captures byte for byte; run_issue_diff.sh does the same with --issue-boundary-trace and hands the two streams to tools/issue_stream_diff.py, which localizes where the sim's and the RTL's schedules first diverge
 
 tools/                      Developer tooling (Python)
   divergence_pass.py          Warp-divergence assembly instrumentation pass (SETRPC/JOIN insertion)
@@ -98,6 +98,7 @@ tools/                      Developer tooling (Python)
   bench_compare.py            A/B benchmark comparison and history tracking
   lint_timing_naming.py       Cross-stage accessor-naming lint
   lint_no_plan_refs.py        No plan-doc references in source comments
+  issue_stream_diff.py        Sim-vs-RTL issue/writeback stream comparator: first divergence, per-warp per-unit drift
   gpt2_model.py               GPT-2 124M fixed-point reference tool (numpy-only): float reference + fixed-point quant study + artifact/golden emitter
 
 resources/                  Design and simulator documentation
@@ -200,6 +201,18 @@ captured memory regions byte for byte:
 
 ```bash
 bash tests/rtl_e2e/run_kernel_diff.sh --build-dir build --backend-b rtl
+```
+
+When the bytes agree but the cycle counts do not, the issue-stream
+differential says where the two schedules first part: both backends accept
+`--issue-boundary-trace=<path>` (the same ISSUE / WB / WB_STALL record
+format), and the comparator aligns the two files on their first issue and
+reports the first divergence with context plus the per-warp, per-unit drift
+and the issue→writeback latency of each machine per unit:
+
+```bash
+bash tests/rtl_e2e/run_issue_diff.sh --build-dir build --test s3_load_store --out-dir /tmp/isd
+python3 tools/issue_stream_diff.py /tmp/isd/s3_load_store.a.trace /tmp/isd/s3_load_store.b.trace
 ```
 
 The three flagship GPT-2 benches (`gpt2_prefill_cc_bench`,
@@ -468,7 +481,7 @@ The simulator configuration lives in `SimConfig` and can be supplied from JSON p
 - `--tensor-boundary-trace=<path>` (TENSOR boundary-capture record file for RTL replay/lockstep harnesses)
 - `--memory-boundary-trace=<path>` (MEMORY boundary-capture record file — the L1 ↔ external-memory boundary, same purpose)
 - `--copy-boundary-trace=<path>` (COPY boundary-capture record file — the async global→SMEM copy engine's accept / line-issue / write-port / completion boundary, same purpose)
-- `--issue-boundary-trace=<path>` (ISSUE/WRITEBACK boundary-capture record file — the issue→operand-collect edge and the writeback arbiter's port decisions, same purpose)
+- `--issue-boundary-trace=<path>` (ISSUE/WRITEBACK boundary-capture record file — the issue→operand-collect edge and the writeback arbiter's port decisions, same purpose; also accepted by `--backend=rtl`, which writes the same record format from the Verilated SM)
 - `--json`
 - `--arg0=<N>` through `--arg5=<N>` (parsed as **base ten** — a `0x`-prefixed value silently reads as 0)
 - `--dump-mem=<file>@<addr>:<len>` (repeatable; after a CLEAN run, writes `len` raw bytes of external memory from `addr` to `file`. A panic or timeout writes nothing, and a malformed or out-of-range spec is rejected before the run starts with exit code 4 rather than producing a truncated file. `addr` and `len` accept decimal or `0x` hex.)

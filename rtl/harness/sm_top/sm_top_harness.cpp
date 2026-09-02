@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
+#include <type_traits>
 
 namespace rtl_harness {
 namespace {
@@ -24,6 +25,56 @@ static_assert(SmTopHarness::kImemBytes == GPU_INSTR_MEM_BYTES,
               "sm_top's IMEM_WORDS default and GPU_INSTR_MEM_BYTES disagree");
 static_assert(SmTopHarness::kSfuImageWords == gpu_sim::sfu::kImageWords,
               "the SFU load loop and the image decode disagree on the image size");
+
+// The scheduler's pinned default geometry, as the ISSUE/WRITEBACK boundary
+// stream's CONFIG line reports it. The RTL elaborates these as package
+// localparams (issue_pkg / dispatch_pkg) rather than reading them from a
+// config, so the harness restates them here; a comparator checks this line
+// against the simulator's before comparing records.
+constexpr uint32_t kMultiplyPipelineStages = 4;  // issue_pkg WB_OFF_MULTIPLY
+constexpr uint32_t kNumMultiplyLanes = 4;        // issue_pkg SPACING_MULTIPLY
+constexpr uint32_t kNumSfuLanes = 2;             // dispatch_pkg SFU_LANES
+constexpr uint32_t kWritebackBitmapLen = 280;    // issue_pkg BITMAP_LEN
+
+// Bit-field reads off a Verilated signal, in the two representations the
+// probed signals take: a plain integer for anything up to 64 bits, and
+// Verilator's word array for wider vectors (the 128-bit dispatch bundle, the
+// three fixed clients' concatenated masks). `lsb`/`width` are the
+// SystemVerilog bit positions; a field never spans more than 32 bits.
+template <typename T>
+uint32_t bits_of(const T& value, unsigned lsb, unsigned width) {
+    static_assert(std::is_integral<T>::value, "integral signal expected");
+    const uint64_t mask = (width >= 32) ? 0xFFFFFFFFull : ((1ull << width) - 1ull);
+    return static_cast<uint32_t>((static_cast<uint64_t>(value) >> lsb) & mask);
+}
+
+template <std::size_t N>
+uint32_t bits_of(const VlWide<N>& value, unsigned lsb, unsigned width) {
+    const uint64_t mask = (width >= 32) ? 0xFFFFFFFFull : ((1ull << width) - 1ull);
+    const unsigned word = lsb / 32u;
+    const unsigned shift = lsb % 32u;
+    uint64_t window = value[word];
+    if (word + 1 < N) window |= static_cast<uint64_t>(value[word + 1]) << 32;
+    return static_cast<uint32_t>((window >> shift) & mask);
+}
+
+// `dispatch_pkg::exec_unit_e` by value -> the simulator's ExecUnit token. The
+// two enumerations are declared in the same order, but the mapping is written
+// out so a re-numbering on either side is a compile-visible edit here rather
+// than a silently mislabelled record.
+gpu_sim::ExecUnit exec_unit_of(uint32_t code) {
+    switch (code) {
+        case 0: return gpu_sim::ExecUnit::ALU;
+        case 1: return gpu_sim::ExecUnit::MULTIPLY;
+        case 2: return gpu_sim::ExecUnit::DIVIDE;
+        case 3: return gpu_sim::ExecUnit::LDST;
+        case 4: return gpu_sim::ExecUnit::SFU;
+        case 5: return gpu_sim::ExecUnit::SYSTEM;
+        case 6: return gpu_sim::ExecUnit::TENSOR;
+        case 7: return gpu_sim::ExecUnit::COPY;
+        default: return gpu_sim::ExecUnit::NONE;
+    }
+}
 
 std::vector<uint8_t> read_file(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
@@ -304,6 +355,18 @@ void SmTopHarness::preload_args(uint32_t warp_mask,
 // Launch and run
 // ===========================================================================
 
+void SmTopHarness::set_issue_boundary_trace(const std::string& path) {
+    if (launched_) throw std::runtime_error("set_issue_boundary_trace after launch");
+    gpu_sim::IssueBoundaryTraceConfig config;
+    config.num_warps = kNumWarps;
+    config.warp_size = kLanes;
+    config.multiply_pipeline_stages = kMultiplyPipelineStages;
+    config.num_multiply_lanes = kNumMultiplyLanes;
+    config.num_sfu_lanes = kNumSfuLanes;
+    config.writeback_bitmap_len = kWritebackBitmapLen;
+    issue_trace_ = std::make_unique<gpu_sim::IssueBoundaryTraceWriter>(path, config);
+}
+
 void SmTopHarness::launch(uint32_t start_pc, uint32_t warp_mask) {
     if (launched_) {
         throw std::runtime_error(
@@ -312,6 +375,7 @@ void SmTopHarness::launch(uint32_t start_pc, uint32_t warp_mask) {
     }
     if (!program_loaded_) throw std::runtime_error("launch before load_program");
     launched_ = true;
+    launch_cycle_ = cycle_;
     // The settle window carries no credit across the launch: the machine has
     // been quiescent for the whole load sequence, and the pulse's effect is not
     // visible until its own edge.
@@ -332,6 +396,7 @@ void SmTopHarness::step() {
 
     observe_pre_edge();
     check_invariants();
+    if (launched_ && issue_trace_) trace_issue_boundary();
 
     // Post-eval, pre-edge: the command monitor and the acceptance record.
     bfm_.observe();
@@ -373,6 +438,84 @@ void SmTopHarness::observe_pre_edge() {
             panic_.pc = dut_.pn_pc;
         }
     }
+}
+
+// One record cycle of the ISSUE/WRITEBACK boundary stream, read pre-edge.
+// Every signal here is either a register standing for the whole cycle
+// (`is_valid_q`, `is_bundle_q`, `wb_stall_q`, the clients' `*_q` faces) or a
+// grant combinationally derived from such registers (`fx_take` and its
+// peers), so the pre-edge read is the cycle's settled value.
+//
+// The record cycle counts from the launch pulse's step (0), which is where the
+// runner's "Total cycles" count starts too; the simulator counts from its own
+// tick 1 with no launch handshake, so a comparator anchors the two streams on
+// their first ISSUE rather than trusting either origin.
+void SmTopHarness::trace_issue_boundary() {
+    using gpu_sim::ExecUnit;
+    using Writer = gpu_sim::IssueBoundaryTraceWriter;
+    const auto& r = *dut_.rootp;
+    const uint64_t cycle = cycle_ - launch_cycle_;
+
+    issue_trace_->begin(cycle);
+    issue_trace_->begin_cycle(cycle);
+
+    const bool frozen = dut_.wb_stall_q != 0;
+
+    // ISSUE. `dispatch_pkg::dispatch_bundle_t`, MSB first: warp[127:125]
+    // pc[124:93] unit[92:90] op[89:80] has_rd[79] rd[78:74] rs1[73:69]
+    // rs2[68:64] imm[63:32] active_mask[31:0].
+    if (r.sm_top__DOT__u_outer__DOT__u_issue__DOT__is_valid_q && !frozen) {
+        const auto& b = r.sm_top__DOT__u_outer__DOT__u_issue__DOT__is_bundle_q;
+        issue_trace_->stage_issue(
+            bits_of(b, 125, 3), bits_of(b, 93, 32), exec_unit_of(bits_of(b, 90, 3)),
+            bits_of(b, 79, 1) != 0, bits_of(b, 74, 5), bits_of(b, 69, 5),
+            bits_of(b, 64, 5), bits_of(b, 0, 32));
+    }
+
+    // WB. The arbiter's registration indices are the simulator's
+    // (`TimingModel`'s add_source order): 0 ALU, 1 MULTIPLY, 2 DIVIDE, 3 SFU,
+    // 4 gather file, 5 SMEM unit. `sm_top`'s grant vector `fx_take` is
+    // indexed by dispatch_pkg's FIXED_ALU / FIXED_MUL / FIXED_SFU = 0 / 1 / 2.
+    if (dut_.gwb_accept) {
+        issue_trace_->stage_wb(
+            4, ExecUnit::LDST, Writer::WbTier::LDST,
+            r.sm_top__DOT__u_outer__DOT__u_issue__DOT__u_wb_arbiter__DOT__wbr_warp_q,
+            r.sm_top__DOT__u_outer__DOT__u_issue__DOT__u_wb_arbiter__DOT__wbr_dest_q,
+            r.sm_top__DOT__u_outer__DOT__u_issue__DOT__u_wb_arbiter__DOT__wbr_mask_q);
+    } else if (dut_.swb_take) {
+        issue_trace_->stage_wb(
+            5, ExecUnit::LDST, Writer::WbTier::LDST,
+            r.sm_top__DOT__u_outer__DOT__u_issue__DOT__u_wb_arbiter__DOT__swb_warp_q,
+            r.sm_top__DOT__u_outer__DOT__u_issue__DOT__u_wb_arbiter__DOT__swb_dest_q,
+            0xFFFFFFFFu);
+    } else if (dut_.fx_take != 0) {
+        static constexpr uint32_t kSrcIdx[3] = {0, 1, 3};
+        static constexpr ExecUnit kUnit[3] = {ExecUnit::ALU, ExecUnit::MULTIPLY,
+                                              ExecUnit::SFU};
+        const auto& fx_warp =
+            r.sm_top__DOT__u_outer__DOT__u_issue__DOT__u_wb_arbiter__DOT__fx_warp;
+        const auto& fx_dest =
+            r.sm_top__DOT__u_outer__DOT__u_issue__DOT__u_wb_arbiter__DOT__fx_dest;
+        const auto& fx_mask =
+            r.sm_top__DOT__u_outer__DOT__u_issue__DOT__u_wb_arbiter__DOT__fx_mask;
+        for (unsigned i = 0; i < 3; i++) {
+            if (((dut_.fx_take >> i) & 1u) == 0u) continue;
+            issue_trace_->stage_wb(kSrcIdx[i], kUnit[i], Writer::WbTier::FIXED,
+                                   bits_of(fx_warp, i * 3u, 3),
+                                   bits_of(fx_dest, i * 5u, 5),
+                                   bits_of(fx_mask, i * 32u, 32));
+        }
+    } else if (dut_.dv_take) {
+        issue_trace_->stage_wb(
+            2, ExecUnit::DIVIDE,
+            dut_.dv_due_q ? Writer::WbTier::DIV_DUE : Writer::WbTier::DIV_OPP,
+            r.sm_top__DOT__u_outer__DOT__u_issue__DOT__u_wb_arbiter__DOT__dv_warp_q,
+            r.sm_top__DOT__u_outer__DOT__u_issue__DOT__u_wb_arbiter__DOT__dv_dest_q,
+            r.sm_top__DOT__u_outer__DOT__u_issue__DOT__u_wb_arbiter__DOT__dv_mask_q);
+    }
+
+    if (frozen) issue_trace_->stage_wb_stall();
+    issue_trace_->commit_cycle();
 }
 
 // The standing composition invariants, checked on every cycle of every run.
