@@ -283,6 +283,19 @@ struct Stats {
     // the complement of read_screen_hold_cycles: the screen covers the window a
     // write sits in the write buffer, this covers the window past submission.
     uint64_t external_read_order_hold_cycles = 0;
+    // The F2 HBM path (memory_backend "hbm_f2", the simulator's mirror of
+    // spec §5.6.2). Per pseudo-channel, this SM's line reads, line writes
+    // and the AXI beats they carried, keyed by the slice map's verdict;
+    // the accesses whose pseudo-channel lies outside the port's crossbar
+    // segment; and the cycles a command stood refused at a bridge face
+    // (`avl_waitrequest`), with the same-address read-after-write hold's
+    // share of them.
+    std::array<uint64_t, 32> hbm_pc_reads{};
+    std::array<uint64_t, 32> hbm_pc_writes{};
+    std::array<uint64_t, 32> hbm_pc_beats{};
+    uint64_t hbm_nonlocal_accesses = 0;
+    uint64_t hbm_bridge_stall_cycles = 0;
+    uint64_t hbm_bridge_raw_hold_cycles = 0;
     // Shared lane<->line network (spec §5.3.1 Port model). Beats spent
     // moving data across the lane/line boundary: one per beat, so an
     // operation contributes its own granted beat count -- the phased

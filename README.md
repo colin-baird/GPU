@@ -189,7 +189,10 @@ print the same register-dump text, so one command line works on either.
   over one shared memory, each behind its own port splitter (spec §6.8), with
   the grid barrier joined by the §4.9.1 sync node's registered ranks; the first
   `Total cycles:` line is the machine's wall clock and a per-SM report follows
-  for each SM. `--functional-only` runs the same kernel as N sequential per-SM
+  for each SM. With `--memory-backend=hbm_f2` the splitters' channels are the
+  F2 bridge models on one shared HBM fabric (spec §5.6.2's simulator mirror),
+  and the machine block also reports the wall time per simulated cycle and the
+  per-pseudo-channel traffic. `--functional-only` runs the same kernel as N sequential per-SM
   epoch slices (the memory-image golden).
 - `rtl` -- the Verilated synthesizable SM (`rtl/core/sm_top.sv`), driven through
   the host-side harness in `rtl/harness/sm_top/`. Built only when Verilator is
@@ -533,8 +536,9 @@ The simulator configuration lives in `SimConfig` and can be supplied from JSON p
 - `--arg0=<N>` through `--arg5=<N>` (parsed as **base ten** — a `0x`-prefixed value silently reads as 0)
 - `--dump-mem=<file>@<addr>:<len>` (repeatable; after a CLEAN run, writes `len` raw bytes of external memory from `addr` to `file`. A panic or timeout writes nothing, and a malformed or out-of-range spec is rejected before the run starts with exit code 4 rather than producing a truncated file. `addr` and `len` accept decimal or `0x` hex.)
 - `--start-pc=<N>`
-- `--memory-backend=<fixed|dramsim3>` (default `fixed` for the runner; benchmarks default to `dramsim3`)
+- `--memory-backend=<fixed|dramsim3|hbm_f2>` (default `fixed` for the runner; benchmarks default to `dramsim3`). `hbm_f2` is the AWS F2 deployment path (spec §5.6.2): the per-SM port splitter over Avalon→AXI3 bridge models on one shared HBM fabric — register slices, the HBM IP's ports, the 32 pseudo-channels as one DRAMSim3 engine at 900 MHz — built at every SM count. Naming it sets `--fpga-clock-mhz` to 250 and `--dram-clock-mhz` to 900 unless given.
 - `--dramsim3-config-path=<file.ini>` (required when `--memory-backend=dramsim3`)
+- `--hbm-config-path=<file.ini>` (the pseudo-channel model; default `sim/configs/dram/HBM2E_F2_x64_pc.ini`), `--hbm-fabric-model=<dramsim3|axi_fixed>` (`axi_fixed` = a per-port fixed-latency AXI3 slave, the Verilated CL core's twin), `--axi-clock-mhz=<MHz>` (450), `--hbm-channels-per-sm=<N>` (4), `--hbm-ch-sel-lsb=<bit>` (29, the 512 MB pseudo-channel grain; 12 stripes a small footprint across channels), `--hbm-slice-map=<local|identity>` (`local` = SM *s* on pseudo-channels 4s..4s+3, the committed placement; `identity` = the control plane's reset default), `--hbm-dram-channels=<N>` (32; fewer tick faster), `--hbm-reg-slice-axi=<0|1>`, `--hbm-bridge-{ar,aw,w}-depth=<N>` (4/4/8), `--hbm-cdc-latency-cycles=<N>` (4), `--hbm-ip-read-latency-axi=<N>` (0), `--hbm-ip-write-resp-latency-axi=<N>` (1), `--hbm-xbar-nonlocal-penalty-axi=<N>` (0), `--hbm-axi-fixed-{read,bresp}-{latency,skew}-axi=<N>` (17/7, 2/1) — the `hbm_ip_*` and `nonlocal` values are unmeasured stand-ins until an F2 instance calibrates them (`UNTESTED.md`)
 - `--fpga-clock-mhz=<MHz>` (default 150; GPT-2 prefill/decode-step benches only). Sets the DRAM:fabric tick ratio for the `dramsim3` backend and the clock the bench's tokens/s line is computed at. Compute-side cycle counts are clock-invariant, so lowering it shortens memory latency *measured in fabric cycles* without changing the work — the knob for asking what a slower, more closeable fabric clock would buy. It has no effect under the `fixed` backend, whose `external_memory_latency_cycles` is a fabric-cycle constant.
 - `--shared-mem-size-words=<N>` (default 8192 = 32 KB; size of the per-SM scratchpad)
 - `--shared-mem-fifo-depth=<N>` (default 4; depth of the second decoupling FIFO between the AGU and `SharedMemoryUnit`)

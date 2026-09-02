@@ -3,6 +3,7 @@
 #include "gpu_sim/functional/functional_model.h"
 #include "gpu_sim/stats.h"
 #include "gpu_sim/timing/gbar_sync_node.h"
+#include "gpu_sim/timing/machine_fabric.h"
 #include "gpu_sim/timing/memory_interface.h"
 #include "gpu_sim/timing/timing_model.h"
 
@@ -31,7 +32,8 @@ struct MultiSmSlot {
 //      SM consumes it before ticking — clears its grid plane and
 //      flash-invalidates its L1 — so its released warps are eligible in the
 //      same cycle, as the scheduler's scan is.
-//   2. Every unfinished SM ticks cycle t.
+//   2. Every unfinished SM ticks cycle t; a registered shared memory fabric
+//      then advances through the cycle (everything past the port seams).
 //   3. The node evaluates over the ranks it captured last cycle and captures
 //      this cycle's exported planes (each SM's ready and drained ANDed with
 //      its port's seam idle, and its all-warps-inactive plane); then each
@@ -50,6 +52,10 @@ public:
 
     explicit MultiSmMachine(std::vector<MultiSmSlot> sms);
 
+    // A memory fabric shared by every SM (the F2 HBM path), stepped once
+    // per machine cycle after every SM has ticked. Borrowed; optional.
+    void set_fabric(MachineFabric* fabric) { fabric_ = fabric; }
+
     // One machine cycle. Returns false once nothing is left to tick.
     bool tick();
     // Run until every SM is finished, a panic drained, or max_cycles machine
@@ -67,6 +73,7 @@ private:
     std::vector<bool> finished_;     // sim-instrumentation: per-SM DONE latch
     std::vector<GbarSmFace> faces_;  // timing-naming-allow: container of state-holding sub-objects stepped by tick()
     GbarSyncNode node_;
+    MachineFabric* fabric_ = nullptr;  // back-pointer: the shared fabric, stepped after the SMs
     uint64_t cycle_ = 0;             // sim-instrumentation
     bool panicked_ = false;          // sim-instrumentation
     uint32_t panicked_sm_ = 0;       // sim-instrumentation

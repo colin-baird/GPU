@@ -1,5 +1,7 @@
 #include "gpu_sim/timing/mem_port_splitter.h"
 
+#include "gpu_sim/timing/hbm_f2.h"
+
 #include <algorithm>
 #include <stdexcept>
 #include <string>
@@ -387,6 +389,15 @@ void MemPortSplitter::evaluate_fabric() {
 
 void MemPortSplitter::evaluate_dram() {
     for (auto& ch : channels_) ch->evaluate_dram();
+    // The fabric this splitter owns advances through the cycle its
+    // channels just pushed into — the position the multi-SM machine steps
+    // a shared fabric at.
+    if (step_fabric_ && fabric_) fabric_->tick_after_sm_cycle();
+}
+
+void MemPortSplitter::attach_fabric(std::shared_ptr<HbmFabric> fabric, bool step_it) {
+    fabric_ = std::move(fabric);
+    step_fabric_ = step_it;
 }
 
 void MemPortSplitter::commit() {
@@ -416,8 +427,34 @@ void MemPortSplitter::reset() {
 // The factory
 // ---------------------------------------------------------------------------
 
-std::unique_ptr<ExternalMemoryInterface> make_external_memory(const SimConfig& config,
-                                                              Stats& stats) {
+std::unique_ptr<ExternalMemoryInterface> make_external_memory(
+    const SimConfig& config, Stats& stats, std::shared_ptr<HbmFabric> shared_fabric) {
+    if (config.memory_backend == "hbm_f2") {
+        // The F2 path: the splitter over one bridge model per channel, all
+        // of them on one fabric. The single-SM attach keeps the splitter
+        // (the CL core has one per SM at NUM_SMS = 1 too), and a fabric
+        // nobody else steps is stepped here.
+        const bool own_fabric = (shared_fabric == nullptr);
+        std::shared_ptr<HbmFabric> fabric =
+            own_fabric ? std::make_shared<HbmFabric>(config) : std::move(shared_fabric);
+        const uint32_t nch = config.hbm_channels_per_sm;
+        std::vector<std::unique_ptr<ExternalMemoryInterface>> channels;
+        channels.reserve(nch);
+        for (uint32_t c = 0; c < nch; ++c) {
+            channels.push_back(std::make_unique<HbmF2Channel>(
+                fabric, config.sm_id * nch + c, hbm_slice_base(config, config.sm_id, c),
+                stats));
+        }
+        MemPortSplitter::Params params;
+        params.num_channels = nch;
+        params.ch_sel_lsb = config.hbm_ch_sel_lsb;
+        params.line_bytes = config.cache_line_size_bytes;
+        params.line_beats = config.cache_line_size_bytes / config.dramsim3_bytes_per_burst;
+        params.max_outstanding_writes = config.mem_splitter_max_outstanding_writes;
+        auto splitter = std::make_unique<MemPortSplitter>(params, std::move(channels));
+        splitter->attach_fabric(std::move(fabric), own_fabric);
+        return splitter;
+    }
     const bool dram = config.memory_backend == "dramsim3";
     // The single-SM attach has no splitter (sm_top's port is the bus
     // wrapper's), and one channel is the single port.

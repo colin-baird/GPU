@@ -42,6 +42,7 @@ add_library(gpu_sim_lib
     src/timing/memory_boundary_trace.cpp
     src/timing/memory_interface.cpp
     src/timing/mem_port_splitter.cpp
+    src/timing/hbm_f2.cpp
     src/timing/gbar_sync_node.cpp
     src/timing/multi_sm_machine.cpp
     src/timing/panic_controller.cpp
@@ -97,6 +98,11 @@ if(GPU_SIM_USE_DRAMSIM3)
     target_link_libraries(gpu_sim_lib PUBLIC dramsim3)
     target_compile_definitions(gpu_sim_lib PUBLIC GPU_SIM_USE_DRAMSIM3=1)
 endif()
+# The F2 HBM path's pseudo-channel ini: the compiled-in default for
+# SimConfig::hbm_config_path (the axi_fixed fabric model needs no engine, so
+# the source itself builds with or without DRAMSim3).
+target_compile_definitions(gpu_sim_lib PUBLIC
+    GPU_SIM_HBM_F2_INI_PATH="${CMAKE_CURRENT_SOURCE_DIR}/configs/dram/HBM2E_F2_x64_pc.ini")
 
 # Tests
 option(BUILD_TESTS "Build tests" ON)
