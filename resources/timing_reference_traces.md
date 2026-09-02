@@ -70,8 +70,9 @@ Converting a trace between the pins is substitution, not re-derivation. `N`
 enters §5.3's schedule in exactly three places — a crossing's result lands at
 `grant + N + 3`, a store's write record is staged at `grant + N + 4`, and a
 fill's install completes at `grant + N_fill + 3` — plus the client-face
-cadences (`N + 2` for a port-consuming load, `N + 6` for a store). Every other
-constant in P5 is `N`-independent. A request whose lanes straddle a quarter
+cadence, `max(6, N)` for any port-consuming command, load or store (the face's
+own six-cycle recurrence, bounded below by the port's `N`-cycle regrant). Every
+other constant in P5 is `N`-independent. A request whose lanes straddle a quarter
 within one phase costs more, up to the 16-beat dense worst case; no trace here
 uses one, and the per-shape charge is pinned at unit level by
 `sim/tests/test_l1_bank_cost.cpp` (the walk's own beat count) and
@@ -426,11 +427,14 @@ after that pick. An `x0`-destined load pays none of this — it is dropped at
 |---|---|
 | `R` | the compose tap stages the masked store record into the write buffer |
 | `R+1` | the entry is **committed** — resident, and visible to the read-ordering screen — and its drain is staged into the transport's registered write slot (the screen's scan includes an entry whose drain was already staged this cycle) |
-| `R+2` | the memory interface admits the write |
+| `R+2` | the memory interface admits the write — the transport's command register (§5.6); the burst's first beat stands at the port on `R+3` |
+| `R+5` | the burst's final beat is accepted: the write completes, and the port is free for the next record (a queued record drains on `R+6`, admitted `R+7`) |
+| `R+6` | the completion is consumed; the interface reads idle from here (the RTL's `transport_idle`) |
 
-On the `fixed` backend `next_request_stall` is hardwired clear and the buffer
-drains one entry per cycle, so **an entry's residency window is exactly the one
-cycle `R+1`** and the buffer's occupancy never exceeds 1.
+On the `fixed` backend the only backward stall is the burst's port occupancy
+(`R+2 .. R+5`), so a lone entry's residency window is exactly the one cycle
+`R+1`; a stream of records drains one per **five** cycles, and the buffer
+absorbs the difference between that and the cache's own record cadence.
 
 **P5.6 — Client-face cadences (§5.2, §5.3).**
 
@@ -446,11 +450,11 @@ cycle `R+1`** and the buffer's occupancy never exceeds 1.
 - **Across entries, distinct warps**, the successor's unload and first election
   already ran underneath the incumbent, so it is accepted the cycle after the
   incumbent's retire (`grant+1 = C+5`, or `allocate+1 = C+4`) or at the client
-  face's own cadence — `N+2` port-consuming, `N+2` store (the two-record write
-  path: a record occupies a slot for `N+5` cycles and the two slots sustain one
-  per `ceil((N+5)/2)`, under `N+2` at every `N`, so the record path no longer
-  sets a store's period), `5` allocate-only — whichever is later. Banked pin:
-  **6 / 6 / 5**. One-beat anchor: **5 / 5 / 5**.
+  face's own cadence — `max(6, N)` port-consuming, load and store alike (the
+  two-record write path: a record occupies a slot for `N+5` cycles and the two
+  slots sustain one per `ceil((N+5)/2)`, at or under that cadence at every `N`,
+  so the record path does not set a store's period), `5` allocate-only —
+  whichever is later. Banked pin: **6 / 6 / 5**. One-beat anchor: **5 / 5 / 5**.
 - **Consecutive entries of the same warp** serialize at **12**: the whole
   turnaround stacks on the attempt window (outcome `C+5`, then `BEATS` unload
   beats, ELECT, MATCH and the command edge).
@@ -2699,11 +2703,11 @@ reference **fixed a choice**. Status after running the comparison:
    member's grant cycle plus `line_port_wait_drain_cycles`. **Open.**
 
    **New: the sustained-rate formulas below the design point (P5.6).** §5.3's
-   client-face rates are `N`-linear (`N+2` for port-consuming commands, stores
-   included since the two-record store path — the superseded store rate was
-   `N+6`) and calibrated at the shipped four-beat geometry; at the one-beat
-   anchor they fall under the attempt pipeline itself, and the spec does not
-   state the clamp. The reference takes the pipeline as the floor. Only the
+   client-face rate is `max(6, N)` for port-consuming commands, stores
+   included (the two-record store path keeps the record path out of the
+   store's period), calibrated at the shipped four-beat geometry; at the
+   one-beat anchor the six-cycle recurrence is the attempt pipeline itself, so
+   the clamp is the rule's own floor. Only the
    regression anchor is affected — at `N = 4` the two readings coincide.
    **Open (anchor-only).**
 7. **MSHR free → reuse (C6).** **COVERED + a test-only judgment call

@@ -26,6 +26,7 @@
 #include "gpu_sim/timing/cache.h"
 #include "gpu_sim/timing/coalescing_unit.h"
 #include "gpu_sim/timing/copy_boundary_trace.h"
+#include "gpu_sim/timing/gbar_sync_node.h"
 #include "gpu_sim/timing/issue_boundary_trace.h"
 #include "gpu_sim/timing/ideal_ldst_path.h"
 #include "gpu_sim/timing/load_gather_buffer.h"
@@ -72,11 +73,11 @@ public:
     enum class RunStatus { Finished, GbarReady, CyclesExhausted };
 
     // Run to completion, to a grid barrier, or to max_cycles. At num_sms <= 1
-    // there is no grid to wait for, so a ready SM releases itself and run()
-    // never returns GbarReady — every single-SM caller sees the behavior it
-    // always had. The multi-SM machine does not use run(): it ticks every
-    // SM in lockstep (multi_sm_machine.h) and grants releases through the
-    // sync node's registered ranks.
+    // the SM is the whole machine and plays its own sync node inside tick()
+    // (spec sec 4.9.1: the same GbarSmFace + GbarSyncNode ranks the lockstep
+    // machine steps, reduced to one SM), so run() never returns GbarReady.
+    // The multi-SM machine does not use run(): it ticks every SM in lockstep
+    // (multi_sm_machine.h) and grants releases through its own node.
     RunStatus run(uint64_t max_cycles = 0);
 
     // True when this SM is ready to cross a grid barrier (spec sec 4.9.1):
@@ -93,8 +94,12 @@ public:
 
     // Grant this SM the grid-barrier release: clear its arrival plane and count
     // the release. Called between ticks by whoever owns the grid join — the
-    // lockstep driver on the cycle the node's grant stands at the SM's pin.
+    // lockstep driver on the cycle the node's grant stands at the SM's pin,
+    // or tick() itself from the single-SM node below.
     void release_gbarrier();
+    // The single-SM composition's own sync node (nullptr at num_sms > 1,
+    // where the lockstep machine owns the join).
+    const GbarSyncNode* current_self_gbar_node() const { return self_node_.get(); }
 
     uint64_t cycle_count() const { return cycle_; }
     // Post-commit state of the most recently completed tick. Materialized on
@@ -181,6 +186,18 @@ private:
     std::unique_ptr<DecodeStage> decode_;
     std::unique_ptr<WarpScheduler> scheduler_;
     std::unique_ptr<OperandCollector> opcoll_;
+
+    // The single-SM grid-barrier join (spec sec 4.9.1). A lone SM still sits
+    // behind a sync node in the composition (`soc_top` at NUM_SMS = 1, the
+    // CL core), so the self-release is charged the node's ranks exactly as
+    // the lockstep machine charges them: the SM's export face, the node's
+    // registered input rank, its release register and the pin. Built only at
+    // num_sms <= 1; stepped at the end of every tick, its grant consumed at
+    // the top of the next.
+    GbarSmFace self_face_;
+    std::unique_ptr<GbarSyncNode> self_node_;
+    void consume_self_gbar_release();
+    void step_self_gbar_join();
 
     // Execution units
     std::unique_ptr<ALUUnit> alu_;

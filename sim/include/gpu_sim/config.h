@@ -450,6 +450,17 @@ struct SimConfig {
     // the suite under both backends and recompute if the suite or DDR3 config
     // changes materially.
     uint32_t external_memory_latency_cycles = 17;
+    // Cycles from a write's admission at the single port to its completion.
+    // Avalon-MM posts writes (§5.6.1): a write is complete when the wrapper
+    // accepts its burst's final beat, and the SM-side transport is idle the
+    // cycle after. The fixed backend's admission stands for the transport's
+    // command register (the cache's write buffer is the transport's write
+    // queue, its drain the queue's hand-off), so the completion follows the
+    // admission by the wrapper's command rank plus the burst's remaining
+    // beats: LINE_BEATS = 4 cycles, independent of the read latency. The
+    // same burst holds the port for those four cycles, so writes leave the
+    // single port one burst per five cycles (§5.6).
+    uint32_t external_memory_write_complete_cycles = 4;
     uint32_t external_memory_size_bytes = 64 * 1024 * 1024;  // 64 MB
 
     // External-memory backend selection.

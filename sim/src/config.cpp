@@ -393,6 +393,9 @@ void SimConfig::validate() const {
     if (mem_channel_write_complete_cycles < 1) {
         throw std::invalid_argument("mem_channel_write_complete_cycles must be >= 1");
     }
+    if (external_memory_write_complete_cycles < 1) {
+        throw std::invalid_argument("external_memory_write_complete_cycles must be >= 1");
+    }
     if (mem_splitter_max_outstanding_writes < 1 ||
         mem_splitter_max_outstanding_writes < mem_channels_per_sm) {
         throw std::invalid_argument(
@@ -674,6 +677,7 @@ SimConfig SimConfig::from_json(const std::string& path) {
         else if (key == "shared_mem_banks") config.shared_mem_banks = num;
         else if (key == "shared_mem_bram_latency_cycles") config.shared_mem_bram_latency_cycles = num;
         else if (key == "external_memory_latency_cycles") config.external_memory_latency_cycles = num;
+        else if (key == "external_memory_write_complete_cycles") config.external_memory_write_complete_cycles = num;
         else if (key == "external_memory_size_bytes") config.external_memory_size_bytes = num;
         else if (key == "mem_channels_per_sm") config.mem_channels_per_sm = num;
         else if (key == "mem_ch_sel_lsb") config.mem_ch_sel_lsb = num;
@@ -802,6 +806,7 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
             {"shared_mem_banks", &shared_mem_banks},
             {"shared_mem_bram_latency_cycles", &shared_mem_bram_latency_cycles},
             {"external_memory_latency_cycles", &external_memory_latency_cycles},
+            {"external_memory_write_complete_cycles", &external_memory_write_complete_cycles},
             {"external_memory_size_bytes", &external_memory_size_bytes},
             {"mem_channels_per_sm", &mem_channels_per_sm},
             {"mem_ch_sel_lsb", &mem_ch_sel_lsb},

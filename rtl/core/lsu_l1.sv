@@ -559,21 +559,24 @@
 //        (1) and the ARRAY COMMAND RANK (1). Three more are `l1_data_array`'s
 //        own +3. The walk (N) is the beat count both machines compute from
 //        the same lane mask.
-//   S-B  CLIENT CADENCE. One command per N+2 cycles for a port-consuming
-//        command (6 at the beat floor; the port's own ceiling is N). The
-//        attempt is retired at the array GRANT rather than at the rank's load,
-//        because a bounce is still possible after the load and only the
-//        client slot can be re-presented. A second client slot upstream would
-//        let a lookup start while the previous presentation waits.
+//   S-B  CLIENT CADENCE. One command per max(6, N) cycles for a port-consuming
+//        command: the outcome is registered off the grant (grant+1), the
+//        producer re-presents at grant+2, and the successor's own grant waits
+//        on the port's N-cycle regrant — six for every N up to the six-beat
+//        spread, N above it. The attempt is retired at the array GRANT rather
+//        than at the rank's load, because a bounce is still possible after
+//        the load and only the client slot can be re-presented. A second
+//        client slot upstream would let a lookup start while the previous
+//        presentation waits.
 //   S-C  MISS ACCEPTANCE. A miss resolves at C+3 (the allocate) and the read
 //        request stands at C+4. The rank does not lengthen this path — an
 //        allocate never enters it, and `l1_mshr` issues the request off its
 //        own allocate.
-//   S-D  STORE CADENCE. One store per N+2 cycles — the SAME figure as any
-//        other port-consuming command, so the store's period is S-B's. The
-//        two record slots (THE WRITE-THROUGH PATH above) are what keep the
-//        write path off the store's period: they sustain one record per
-//        ceil((N+5)/2) cycles, under the client face's rate at every N.
+//   S-D  STORE CADENCE. One store per max(6, N) cycles — the SAME figure as
+//        any other port-consuming command, so the store's period is S-B's.
+//        The two record slots (THE WRITE-THROUGH PATH above) are what keep
+//        the write path off the store's period: they sustain one record per
+//        ceil((N+5)/2) cycles, at or under the client face's rate at every N.
 //   S-E  FILL DELIVERY. Install granted B+5, install complete B+12, primary
 //        GATHER granted B+13, lanes written B+N+16 — the install-then-replay
 //        shape, with its exact constants (the install's own four beats are

@@ -121,9 +121,13 @@ constexpr uint32_t L1_MSHR_RELEASE_LAG_CYCLES = 1;
 // registered off the C+3 allocate and the producer re-presents at C+4, so the
 // client face retires one such command every five cycles.
 constexpr uint32_t L1_CLIENT_ALLOC_CADENCE_CYCLES = 5;
-// A port-consuming command retires one per N+2 cycles — one command is in
+// A port-consuming command's outcome is registered off its grant (grant+1)
+// and the producer re-presents the cycle after (grant+2): one command is in
 // flight, and a bounce is still possible after the rank's load, so a second
-// cannot be admitted behind it.
+// cannot be admitted behind it. The client face therefore recurs every
+// GRANT_LATENCY + 2 = 6 cycles whatever the operation's N; the lane<->line
+// port's own N-cycle regrant, tested at the successor's grant, is what bounds
+// the cadence at max(6, N).
 constexpr uint32_t L1_CLIENT_PORT_CADENCE_TRAIL_CYCLES = 2;
 // Write-through record slots (§5.3.2's RTL note). A record occupies a slot
 // from its scatter's grant to the cycle the transport accepts it — N+5 cycles,
@@ -477,7 +481,7 @@ private:
     void accept_client_act(const ClientAct& act);
     // Cycles the client face stays busy after this command's grant, from its
     // accept-to-accept cadence.
-    uint32_t client_post_grant_hold(uint32_t beats) const;
+    uint32_t client_post_grant_hold() const;
     // Bid the in-flight act for the network; it re-bids every cycle until its
     // resource is won.
     void grant_client_act();

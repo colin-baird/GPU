@@ -68,6 +68,11 @@ constexpr uint32_t kCacheSize = 32768;
 // pops it the following cycle. The two REGISTERED hops cancel to exactly one
 // extra cycle over the raw latency.
 constexpr uint64_t kReqToPopSpacing = kMemLatency + 1;
+// A write completes at its burst's final beat, not at the read latency (spec
+// §5.6.1's posted write): LINE_BEATS = 4 cycles after the backend admits it,
+// plus the same registered admission and consumer pop as a read.
+constexpr uint64_t kWriteCompleteCycles = 4;
+constexpr uint64_t kWriteReqToAckSpacing = kWriteCompleteCycles + 1;
 
 // Load base address. Bank-row irrelevant here; what matters is that the three
 // loads below land on three distinct, non-adjacent cache lines so their line
@@ -433,10 +438,11 @@ TEST_CASE("Memory boundary trace: write-through requests pair with acks",
     REQUIRE(acks.size() == wreqs.size());
     REQUIRE(wreqs[0].line_addr == kLoadBase / kLineSize);
     REQUIRE(acks[0].line_addr == wreqs[0].line_addr);
-    REQUIRE(acks[0].cycle == wreqs[0].cycle + kReqToPopSpacing);
+    REQUIRE(acks[0].cycle == wreqs[0].cycle + kWriteReqToAckSpacing);
 
-    // The fixed-latency backend's in-flight queue is unbounded, so its
-    // backward stall wire is never asserted and no drain is ever held.
+    // The fixed-latency backend's only backward stall is the write port's
+    // burst occupancy; a lone write holds nothing behind it, so no drain is
+    // ever held.
     REQUIRE(records_of(trace, "MEM_REQ_STALL").empty());
     std::remove(path.c_str());
 }
@@ -573,6 +579,8 @@ TEST_CASE("Memory boundary trace: a held drain emits a stall and defers the "
 
     REQUIRE(acks.size() == 1);
     REQUIRE(acks[0].line_addr == kStoreLine);
+    // The stallable fixture backend is the fixture form: no port model, a
+    // write completing at the read latency.
     REQUIRE(acks[0].cycle == wreqs[0].cycle + kReqToPopSpacing);
     std::remove(path.c_str());
 }

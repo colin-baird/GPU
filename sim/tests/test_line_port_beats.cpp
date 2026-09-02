@@ -122,7 +122,7 @@ struct PortFixture {
     // is granted the network at C + L1_CLIENT_GRANT_LATENCY_CYCLES, the array
     // answers a GATHER grant BEATS+3 cycles later and stages a store's
     // write-through record BEATS+4 later, and the client face retires one
-    // port-consuming load per BEATS+2 cycles and one store per BEATS+6.
+    // port-consuming command per max(6, BEATS) cycles, load and store alike.
     uint32_t beats = 0;
     uint32_t grant_to_gather() const { return beats + L1_ARRAY_RESULT_TRAIL_CYCLES; }
     uint32_t grant_to_record() const { return beats + L1_STORE_RECORD_TRAIL_CYCLES; }
@@ -132,16 +132,21 @@ struct PortFixture {
     uint32_t accept_to_record() const {
         return L1_CLIENT_GRANT_LATENCY_CYCLES + grant_to_record();
     }
+    // The client face's own recurrence — the outcome registered at grant+1,
+    // the re-presentation at grant+2, so six cycles from accept to accept —
+    // bounded below by the port's own N-cycle regrant at the successor's
+    // grant: max(6, N), the same for every port-consuming command (spec §5.3
+    // Sustained rates). A face that held for N+2 would pace a six-beat
+    // command at eight.
     uint32_t load_cadence() const {
-        return std::max(beats + L1_CLIENT_PORT_CADENCE_TRAIL_CYCLES,
-                        L1_CLIENT_GRANT_LATENCY_CYCLES + 1);
+        return std::max(L1_CLIENT_GRANT_LATENCY_CYCLES + L1_CLIENT_PORT_CADENCE_TRAIL_CYCLES,
+                        beats);
     }
-    // A store paces at the SAME N+2 as any other port-consuming command
-    // (rtl/core/lsu_l1.sv, THE SIX TIMELINES / Sustained rates: "one client
-    // command per 6 cycles when it consumes the port at the floor ... one
-    // STORE at that same 6"). The two write-through record slots sustain one
-    // record per ceil((N+5)/2) cycles, which is under N+2 at every N, so the
-    // record path does not set a store's period.
+    // A store paces at the SAME max(6, N) as any other port-consuming command
+    // (rtl/core/lsu_l1.sv, THE SIX TIMELINES / Sustained rates). The two
+    // write-through record slots sustain one record per ceil((N+5)/2)
+    // cycles, at or under that cadence at every N, so the record path does
+    // not set a store's period.
     uint32_t store_cadence() const { return load_cadence(); }
 
     explicit PortFixture(uint32_t beat_lanes = NARROW_LANES,
@@ -338,7 +343,7 @@ std::array<uint32_t, WARP_SIZE> two_line_addresses() {
 // WARP_SIZE / line_port_beat_lanes cycles, and nothing is charged on the
 // cycles between the command's accept and the array command rank's grant. The
 // client face is the tighter of the two resources: one command is in flight,
-// so it retires one port-consuming load per BEATS + 2 cycles -- inside the
+// so it retires one port-consuming load per max(6, BEATS) cycles -- inside the
 // previous grant's own occupancy, not after it.
 //
 // A sequencer that charged from the accept rather than the grant would show
@@ -540,7 +545,7 @@ TEST_CASE("Cache line port: a store stream sustains one operation per its own ca
         return std::make_pair(accepts, f.store_cadence());
     };
 
-    SECTION("narrow network: exactly BEATS+6 cycles between accepts") {
+    SECTION("narrow network: exactly six cycles between accepts") {
         const auto measured = accept_gaps(NARROW_LANES, 64);
         const auto& accepts = measured.first;
         REQUIRE(accepts.size() >= 4);
@@ -1506,11 +1511,13 @@ TEST_CASE("Cache line port: a banked command charges its packing floored at the 
         return accepts;
     };
 
-    // A store's accept-to-accept cadence is its own charged beats plus the
-    // client face's port trail — the same N+2 a load pays (lsu_l1.sv
-    // Sustained rates) — so the charge is what the spacing measures.
+    // A store's sustained accept-to-accept cadence is max(6, N): the client
+    // face's six-cycle recurrence, or the charged beats when the port's own
+    // regrant is the later of the two (lsu_l1.sv Sustained rates) — so above
+    // six beats the charge is what the steady-state spacing measures.
     auto store_cadence_for = [](uint32_t charged_beats) {
-        return charged_beats + L1_CLIENT_PORT_CADENCE_TRAIL_CYCLES;
+        return std::max(L1_CLIENT_GRANT_LATENCY_CYCLES + L1_CLIENT_PORT_CADENCE_TRAIL_CYCLES,
+                        charged_beats);
     };
     SECTION("a sub-floor packing charges the unconditional four beats") {
         const auto accepts = accept_gaps(/*cost=*/1, 64);
@@ -1521,8 +1528,13 @@ TEST_CASE("Cache line port: a banked command charges its packing floored at the 
     }
     SECTION("a 7-beat fragmented packing charges every beat") {
         const auto accepts = accept_gaps(/*cost=*/7, 80);
-        REQUIRE(accepts.size() >= 3);
-        for (size_t i = 1; i < accepts.size(); ++i) {
+        REQUIRE(accepts.size() >= 4);
+        // The first successor is accepted on the face's six-cycle recurrence
+        // and then waits at its grant for the seven-beat port; every accept
+        // after it lands one full charge behind the previous grant.
+        REQUIRE(accepts[1] - accepts[0] == L1_CLIENT_GRANT_LATENCY_CYCLES +
+                                               L1_CLIENT_PORT_CADENCE_TRAIL_CYCLES);
+        for (size_t i = 2; i < accepts.size(); ++i) {
             REQUIRE(accepts[i] - accepts[i - 1] == store_cadence_for(7u));
         }
     }

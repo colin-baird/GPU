@@ -3,9 +3,10 @@
 namespace gpu_sim {
 
 FixedLatencyMemory::FixedLatencyMemory(uint32_t latency, Stats& stats,
-                                       uint32_t write_latency)
+                                       uint32_t write_latency, uint32_t write_port_hold)
     : latency_(latency),
       write_latency_(write_latency == 0 ? latency : write_latency),
+      write_port_hold_(write_port_hold),
       stats_(stats) {
     // The REGISTERED request slots are PulseReg<PendingMemoryRequest>.
     // Enrolled in register_state so commit_all() / reset_all() drive them
@@ -19,7 +20,7 @@ FixedLatencyMemory::FixedLatencyMemory(uint32_t latency, Stats& stats,
     // write-ack queues are TimingModel-owned cross-stage RegFifos wired via
     // set_response_queues and committed in
     // TimingModel::commit_cross_stage_fifos() — never enrolled here.
-    register_state(&read_request_, &write_request_, &in_flight_);
+    register_state(&read_request_, &write_request_, &in_flight_, &wr_port_left_);
 }
 
 bool FixedLatencyMemory::submit_read(uint32_t line_addr, uint32_t mshr_id) {
@@ -80,6 +81,17 @@ void FixedLatencyMemory::evaluate_fabric() {
     // per-entry cycles_remaining decrement and the head-pop on completion
     // run in place on next_mut(). commit_all() flips at end of tick.
     auto& in_flight = in_flight_.next_mut();
+    // The write port's burst occupancy: this cycle spends one beat of the
+    // burst in progress, and a write admitted this cycle starts its own. The
+    // stall the producer reads this cycle is the post-admission occupancy,
+    // which is what holds the next record until the cycle the last beat is
+    // accepted (the transport takes the next record on that cycle, so it is
+    // admitted here the cycle after).
+    uint32_t port_left = wr_port_left_.current();
+    if (port_left > 0) --port_left;
+    if (write_request_.current().valid) port_left = write_port_hold_;
+    wr_port_left_.set_next(port_left);
+    request_stall_.drive(port_left > 0);
     if (read_request_.current().valid) {
         const auto& cr = read_request_.current();
         MemoryRequest req;
@@ -156,6 +168,7 @@ void FixedLatencyMemory::reset() {
     // including in_flight_'s Reg<std::deque>. The cross-stage response /
     // write-ack RegFifos are owned by TimingModel and reset there.
     reset_all();
+    request_stall_.reset();
 }
 
 } // namespace gpu_sim

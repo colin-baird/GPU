@@ -304,18 +304,20 @@ void L1Cache::accept_client_act(const ClientAct& act) {
     client_act_.set_next(staged);
 }
 
-uint32_t L1Cache::client_post_grant_hold(uint32_t beats) const {
-    // Accept-to-accept cadence: N+2 for EVERY port-consuming command, store
-    // and load alike. The store's record path does not set its period: the two
-    // record slots sustain one record per ceil((N+5)/2) cycles, under N+2 at
-    // every N, so the face's cadence is the only term (§5.3.2's RTL note). The act's own grant sits L1_CLIENT_GRANT_LATENCY_CYCLES past
-    // the accept and the face is still busy on the grant cycle itself, so what
-    // is left to hold is the cadence minus those five cycles. At the
-    // degenerate one-beat network the pipeline is already longer than the
-    // cadence, and the face frees the cycle after the grant.
-    const uint32_t cadence = beats + L1_CLIENT_PORT_CADENCE_TRAIL_CYCLES;
-    const uint32_t consumed = L1_CLIENT_GRANT_LATENCY_CYCLES + 1;
-    return cadence > consumed ? cadence - consumed : 0u;
+uint32_t L1Cache::client_post_grant_hold() const {
+    // The client face's own recurrence, the same for EVERY port-consuming
+    // command, store and load alike: the attempt's outcome is registered off
+    // the grant and lands at grant+1, and the producer re-presents at grant+2,
+    // so the face is busy on the grant cycle and the one after it — a
+    // structural hold that does not scale with the operation's N. The
+    // successor then bids for the network at its own grant, where
+    // line_port_free() applies the port's N-cycle regrant, so the sustained
+    // accept-to-accept cadence is max(GRANT_LATENCY + 2, N) = max(6, N) — six
+    // for every operation up to the six-beat spread, N above it. The store's
+    // record path does not set its period either: the two record slots
+    // sustain one record per ceil((N+5)/2) cycles, at or under that cadence
+    // at every N (§5.3.2's RTL note).
+    return L1_CLIENT_PORT_CADENCE_TRAIL_CYCLES - 1;
 }
 
 void L1Cache::publish_outcome(CacheAttemptDisposition disposition,
@@ -562,7 +564,7 @@ bool L1Cache::process_load(uint32_t addr, uint32_t warp_id, uint32_t lane_mask,
         act.gather_entry = gather_entry;
         act.lane_mask = lane_mask;
         act.values = results;
-        act.post_grant_hold = client_post_grant_hold(act.beats);
+        act.post_grant_hold = client_post_grant_hold();
         act.issue_cycle = issue_cycle;
         accept_client_act(act);
         stats_.cache_hits++;
@@ -696,7 +698,7 @@ bool L1Cache::process_store(uint32_t line_addr, uint32_t warp_id, uint64_t issue
         act.warp_id = warp_id;
         act.is_store = true;
         act.issue_cycle = issue_cycle;
-        act.post_grant_hold = client_post_grant_hold(act.beats);
+        act.post_grant_hold = client_post_grant_hold();
         accept_client_act(act);
         if (resident) {
             stats_.cache_hits++;

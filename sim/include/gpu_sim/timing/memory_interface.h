@@ -209,11 +209,22 @@ class FixedLatencyMemory : public ExternalMemoryInterface, public RegisteredStag
 public:
     // `latency` is the read fill latency; `write_latency` the cycles from a
     // write's admission to its completion — 0 means the read latency (the
-    // single-port default). A per-channel slave behind a port splitter
-    // completes a posted write when it accepts the burst's final beat,
-    // which is a small constant unrelated to the read path (spec §6.8), so
-    // the channel form sets the two apart.
-    FixedLatencyMemory(uint32_t latency, Stats& stats, uint32_t write_latency = 0);
+    // test-fixture default). Avalon-MM posts writes (spec §5.6.1): a write
+    // is complete when the port accepts its burst's final beat, a small
+    // constant unrelated to the read path. The single port's admission
+    // stands for the SM-side transport's command register, so its write
+    // completes `LINE_BEATS` cycles later (the wrapper's command rank plus
+    // the beats after the first); a per-channel slave behind a port
+    // splitter completes one its own constant after admission (spec §6.8).
+    // `write_port_hold` is the burst's occupancy of the single port: for
+    // that many cycles from a write's admission the backward stall holds
+    // the next write in the producer's buffer, so writes leave the port one
+    // burst per `write_port_hold + 1` cycles — the transport's own cadence
+    // (the next record is taken on the cycle the last beat is accepted). 0
+    // means an unoccupied port (one write per cycle: the fixture and
+    // splitter-channel form, where the splitter models the face itself).
+    FixedLatencyMemory(uint32_t latency, Stats& stats, uint32_t write_latency = 0,
+                       uint32_t write_port_hold = 0);
 
     // Single-clock backend — all work happens in evaluate_fabric();
     // evaluate_dram() is a no-op. Keeps the surface uniform across backends.
@@ -235,12 +246,11 @@ public:
     // REGISTERED forward request path.
     void set_next_read_request(uint32_t line_addr, uint32_t mshr_id) override;
     void set_next_write_request(uint32_t line_addr) override;
-    // Wraps the always-false stall in a Wire<bool> for consistency with
-    // the DRAMSim3 backend and every other COMBINATIONAL-backward stall in
-    // the timing model. The wire is default-constructed (value() == false)
-    // and never driven — the FixedLatencyMemory in_flight_ deque is
-    // unbounded, so the producer half has no condition under which it
-    // would assert.
+    // The COMBINATIONAL backward stall: asserted while a write burst holds
+    // the port (`write_port_hold` cycles from its admission), false
+    // otherwise — the in_flight_ deque itself is unbounded. Driven by
+    // evaluate_fabric(), which runs before the cache's write-buffer drain
+    // in the tick order, so the drain reads this cycle's occupancy.
     bool next_request_stall() const override { return request_stall_.value(); }
     // Same-cycle peek at the staged read-request slot (spec §5.3.4). The
     // PulseReg defaults to T{} every cycle, so `next().valid` is exactly
@@ -279,7 +289,7 @@ public:
         return mem_write_acks_ ? mem_write_acks_->current_size() : 0u;
     }
     bool is_idle() const override {
-        return in_flight_.current().empty()
+        return in_flight_.current().empty() && wr_port_left_.current() == 0
                && (!mem_responses_ || mem_responses_->current_empty())
                && (!mem_write_acks_ || mem_write_acks_->current_empty())
                && !read_request_.current().valid && !read_request_.next().valid
@@ -291,9 +301,15 @@ public:
     }
 
 private:
-    uint32_t latency_;        // config
-    uint32_t write_latency_;  // config
-    Stats& stats_;            // config (back-pointer)
+    uint32_t latency_;          // config
+    uint32_t write_latency_;    // config
+    uint32_t write_port_hold_;  // config
+    Stats& stats_;              // config (back-pointer)
+    // Cycles the current write burst still holds the port, counting this
+    // cycle's beat: loaded with write_port_hold_ at a write's admission and
+    // decremented once per cycle. Registered so the stall it drives is a
+    // committed level the producer reads.
+    Reg<uint32_t> wr_port_left_;
     // Internal in-flight queue. Mutated only by FixedLatencyMemory; no
     // cross-class consumer. Wrapped as Reg<std::deque<T>> and enrolled in
     // this stage's RegisteredStage (ungated — FixedLatencyMemory has no
@@ -317,12 +333,10 @@ private:
     // set_next_*_request during its evaluate.
     PulseReg<PendingMemoryRequest> read_request_;
     PulseReg<PendingMemoryRequest> write_request_;
-    // COMBINATIONAL backward stall. FixedLatencyMemory has an unbounded
-    // in_flight_ deque, so this wire is never driven — its default
-    // value() == false matches the unconditional `return false`. Kept on
-    // this backend (rather than on the abstract base) so the abstract
-    // surface stays primitive-free and every backend owns its own stall
-    // producer-side wire.
+    // COMBINATIONAL backward stall: the write port's occupancy, driven every
+    // evaluate_fabric() (false with an unoccupied port). Kept on this backend
+    // (rather than on the abstract base) so the abstract surface stays
+    // primitive-free and every backend owns its own stall producer-side wire.
     Wire<bool> request_stall_;
 };
 

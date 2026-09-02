@@ -253,15 +253,19 @@ public:
     // invariant checked.
     //
     // IT ALSO PLAYS THE GRID BARRIER'S PLATFORM (§4.9.1). A standalone SM has
-    // no sync node, so this harness is the node: when it observes `gbar_ready_q`
-    // it drives `gbar_release` on the following cycle, which is exactly the
-    // num_sms == 1 self-release — an SM that is the whole machine grants
-    // itself the release, the same rule `TimingModel::run()` follows on the
+    // no sync node, so this harness is the node — `gbar_sync_node` at
+    // NUM_SMS = 1, rank for rank: `gbar_ready_q` is captured into the node's
+    // registered input rank on the cycle it stands, the fire is decided on
+    // that rank the cycle after, and `gbar_release` is driven the cycle after
+    // that (the node's release register, wired straight to the pin as
+    // `soc_top` wires it). A `GBARRIER` picked in cycle N with everything
+    // drained is therefore consumed at N+5, the count the composed node
+    // charges and the one `TimingModel`'s single-SM join charges on the
     // simulator side. Doing it here rather than in a caller gives every
     // consumer of this class (the harness smoke, the runner's RTL backend, the
     // multi-launch runner) the semantics with no RTL special case and no
     // per-caller wiring. The arm/re-arm follows the node's: one grant per
-    // ready, and no second grant until ready has been seen low again.
+    // ready, and no second grant until the rank has read ready low again.
     void step();
 
     // Steps until §6.5's termination stands, a panic latches, or the budget
@@ -349,9 +353,12 @@ private:
     uint32_t write_beat_ = 0;
     bool launched_ = false;
     bool program_loaded_ = false;
-    // §4.9.1's self-release state (see `step()`): `gbar_pending_` is the grant
-    // to drive on the next cycle, `gbar_armed_` the node's one-grant-per-epoch
+    // §4.9.1's self-release state (see `step()`): `gbar_rdy_q_` is the node's
+    // registered input rank (`gbar_ready_q` as captured last cycle),
+    // `gbar_pending_` the grant to drive on the next cycle (the node's
+    // release register), `gbar_armed_` the node's one-grant-per-epoch
     // handshake.
+    bool gbar_rdy_q_ = false;
     bool gbar_pending_ = false;
     bool gbar_armed_ = true;
     uint64_t gbar_releases_ = 0;
