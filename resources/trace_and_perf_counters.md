@@ -38,7 +38,7 @@ All tracing flags are parsed by the runner. Source of truth:
 
 | Flag | Channel | Effect |
 |------|---------|--------|
-| `--trace` | text trace | Enables the per-cycle pipeline text trace on `stderr`. Boolean alias that routes through `SimConfig::apply_cli_overrides` and sets `SimConfig::trace_enabled = true`. |
+| `--trace` | text trace | Enables the per-cycle pipeline text trace on `stderr`. Boolean alias that routes through `SimConfig::apply_cli_overrides` and sets `SimConfig::trace_enabled = true`. Honoured by `perf_sim` (§2.3) and by the `rtl` backend (§2.4, a different line off the Verilated SM's observability ports); `rtl_soc` ignores it. |
 | `--trace-text` | text trace | Alias for `--trace`. |
 | `--trace-file=<path>` | structured trace | Writes a Chrome-format JSON trace to `<path>`. Consumed by `PerfSimBackend::run` into `TimingTraceOptions::output_path`, which the `TimingModel` constructor uses to instantiate a `ChromeTraceWriter`. |
 | `--tensor-boundary-trace=<path>` | boundary capture | Writes the TENSOR boundary-capture record file to `<path>` (schema: §4). Consumed by `PerfSimBackend::run` into `TimingTraceOptions::tensor_boundary_path`, which the `TimingModel` constructor uses to instantiate a `TensorBoundaryTraceWriter` and back-point it into `TensorUnit`. Absent the flag no writer is constructed and the unit's hooks are null checks — behavior, counters, and cycle counts are bit-identical to an unflagged run. |
@@ -47,6 +47,7 @@ All tracing flags are parsed by the runner. Source of truth:
 | `--issue-boundary-trace=<path>` | boundary capture | Writes the ISSUE/WRITEBACK boundary-capture record file to `<path>` (schema: §4.8). Consumed by `PerfSimBackend::run` into `TimingTraceOptions::issue_boundary_path`, which the `TimingModel` constructor uses to instantiate an `IssueBoundaryTraceWriter` and back-point it into BOTH producers — `OperandCollector` (ISSUE records) and `WritebackArbiter` (WB / WB_STALL records). Absent the flag no writer is constructed and every hook is a null check — behavior, counters, and cycle counts are bit-identical to an unflagged run. Independent of the other three boundary flags: any subset. |
 | `--json` | perf counters | Switches end-of-run stats from the human-readable text format to machine-parseable JSON (written to `stdout`). |
 | `--max-cycles=<N>` | (lifecycle) | Bounds simulation; any partially written trace file is still finalized on shutdown. |
+| `--rtl-mem-delay=<N>` | (rtl / rtl_soc only) | Calibration experiment knob: the FIXED-mode Avalon slave's delay (command acceptance to the first returned beat; channel 0's on `rtl_soc`) in place of the value derived from `external_memory_latency_cycles` by the whole-SM rule in `rtl/tb/mem_common/avalon_slave.h` (`sm_fixed_delay_for_sim_latency`, delay = L − 6). Must be ≥ 1. Not a `SimConfig` field: `perf_sim` rejects nothing and ignores it. |
 | `--functional-only` | (lifecycle) | Skips the timing model entirely. Disables both the text trace and structured trace (neither is produced without a `TimingModel`). |
 | `--tmemrd-hazard-fatal=<true\|false>` | perf counters | Whether a detected same-warp `TMEMRD` hazard (`tmemrd_hazard_violations`, §6.3 Tensor core) aborts the run with an immediate `std::runtime_error`, or is merely counted. Sets `SimConfig::tmemrd_hazard_fatal`; also settable as `"tmemrd_hazard_fatal": false` in a JSON config. **Default ON** — hardware has no *ordering* gate on `TMEMRD` (spec §4.3: the outstanding-tensor counter gates `TWAIT` only; `TMEMRD`'s one gate is the structural row-parity read-port gate, which confers no ordering), so a pending-row read is a kernel bug that would corrupt silently on RTL, and a development simulator fails loudly. Pass `=false` (or `=0`) only to measure a violating kernel instead of stopping at the first read; the counter always counts either way. |
 
@@ -151,6 +152,29 @@ Field semantics:
 The text trace is deliberately minimal. Anything finer-grained (stall reasons,
 individual MSHR activity, leader-election lane drain, pipeline contents
 per stage) belongs in the structured trace.
+
+### 2.4 The `rtl` backend's line
+
+`--backend=rtl --trace` prints the Verilated SM's peer of the line above,
+from [`runner/src/backends/rtl_backend.cpp`](../runner/src/backends/rtl_backend.cpp)
+(`trace_cycle()`), one line per cycle on `stderr` from the launch pulse
+(cycle 1 is the pulse cycle; the host load sequence before it is not traced):
+
+```
+cycle=NNNNNN issue=Wx[,Wy] dispatch=Wz:<unit>[:xR]:pc=0xPPPP wb=Ww:xR
+```
+
+| Token | Meaning |
+|-------|---------|
+| `issue=Wx` / `issue=--` | The warps whose instruction-buffer head popped this cycle (`sm_top.hd_pop`) — the RTL's issue event. |
+| `dispatch=Wz:<unit>[:xR]:pc=0x…` / `dispatch=--` | The dispatch face (`dp_valid_q` / `dp_bundle_q`): warp, execution unit (`alu`, `mul`, `div`, `ldst`, `sfu`, `sys`, `tensor`, `copy`), destination register when the bundle has one, and the instruction's PC. |
+| `wb=Ww:xR` / `wb=--` | The writeback arbiter's committed entry this cycle (`cmt_valid_q` / `cmt_warp_q` / `cmt_dest_q`), the same event the perf_sim line's `wb=` reports. |
+
+The two lines are read together to compare one instruction's issue-to-writeback
+latency across the machines — which is how the whole-SM memory calibration in
+`avalon_slave.h` was measured. There is no fetch, operand-collector or unit-busy
+column: `sm_top` publishes no such face, and the harness observes rather than
+probes. A traced run ends on the same cycle as an untraced one.
 
 ---
 
@@ -1450,17 +1474,26 @@ for attributing a multi-launch chain that never prints `Stats`. `wa_st_miss`,
 Same unset-environment convention.
 
 Setting `GPU_SIM_LAUNCH_DUMP=1` reduces the same idea to its smallest useful
-form: one line per launch, `LAUNCH <elf-path> cycles=<n> status=<ok|timeout|panic>`,
+form: one line per launch,
+`LAUNCH <elf-path> cycles=<n> kernel_cycles=<n> status=<ok|timeout|panic>`,
 carrying no `Stats` at all. It is emitted by **every launch runner**, not just
 `run_launch()` — both RTL runners emit the identical line from the same helper,
 so a chain run on the simulator and the same chain run on either Verilated
-machine correlate launch for launch and their cycle columns diff directly:
+machine correlate launch for launch. `cycles` is the runner's whole count and
+`kernel_cycles` (`LaunchResult::kernel_cycles`) is that count with any
+completion-detection window taken off — the column to diff across machines:
 
-| Runner | Selected by | `cycles` is |
-|--------|-------------|-------------|
-| `run_launch()` (`tests/common/launch_sequencer.h`) | the default | the timing model's `cycle_count()` |
-| `tests/common/rtl_launch_runner.h` | a GPT-2 flagship bench's `--rtl` | the harness's own count from the launch pulse, on a fresh `sm_top` instance per launch |
-| `tests/common/cl_launch_runner.h` | a GPT-2 flagship bench's `--rtl-cl` | the hardware `CYCLE_LO`/`CYCLE_HI` launch→DONE count, on one persistent `cl_core` instance for the whole chain |
+| Runner | Selected by | `cycles` is | `kernel_cycles` is |
+|--------|-------------|-------------|--------------------|
+| `run_launch()` (`tests/common/launch_sequencer.h`) | the default | the timing model's `cycle_count()` | the same number |
+| `tests/common/rtl_launch_runner.h` | a GPT-2 flagship bench's `--rtl` | the harness's own count from the launch pulse, on a fresh `sm_top` instance per launch, INCLUDING its §6.5 settle window (`SmTopHarness::kSettleCycles`, 64 quiet cycles) | `cycles` less the settle window on a completed launch (the launch pulse through the last busy cycle); `cycles` itself when the launch never settled |
+| `tests/common/cl_launch_runner.h` | a GPT-2 flagship bench's `--rtl-cl` | the hardware `CYCLE_LO`/`CYCLE_HI` launch→DONE count, on one persistent `cl_core` instance for the whole chain | the same number (the hardware's own DONE settle window is inside the CYCLE count and is not the harness's to remove) |
+
+On the `--rtl` arm the external memory is the FIXED-mode Avalon slave at the
+delay `rtl_tb::sm_fixed_delay_for_sim_latency` derives from the chain's
+`external_memory_latency_cycles` (`avalon_slave.h`: delay = L − 6, measured so a
+global load's external round trip costs the same cycles on both machines), the
+same conversion the runner's `--backend=rtl` makes.
 
 `status` is `panic` on an EBREAK/fault, `ok` when every resident warp drained,
 and `timeout` otherwise. A failed launch also prints a stderr failure block, one

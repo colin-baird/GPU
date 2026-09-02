@@ -118,11 +118,17 @@ public:
     static constexpr uint32_t kSfuImageWords = 1040;
     // §6.5's settle window, as SmTopHarness derives it (its header note).
     static constexpr uint64_t kSettleCycles = 64;
+    // The sim's latency and the slave delay derived from it, as SmTopHarness.
     static constexpr int kDefaultMemLatencyCycles = 17;
+    static constexpr int kDefaultFixedDelayCycles =
+        rtl_tb::sm_fixed_delay_for_sim_latency(kDefaultMemLatencyCycles);
 
     // `external_store` as for SmTopHarness: null means the instance's own
     // zero-filled ByteStore; non-null is BORROWED and shared by every port.
-    explicit SocTopHarness(int fixed_mem_latency_cycles = kDefaultMemLatencyCycles,
+    // `fixed_mem_delay_cycles` is channel 0's slave delay (acceptance to the
+    // first beat), not a sim latency — convert a `SimConfig` latency through
+    // `rtl_tb::sm_fixed_delay_for_sim_latency` first, as SmTopHarness.
+    explicit SocTopHarness(int fixed_mem_delay_cycles = kDefaultFixedDelayCycles,
                            BackingStore* external_store = nullptr);
 #if defined(GPU_SIM_USE_DRAMSIM3)
     // Run-time memory-model choice, as for SmTopHarness. Every (SM, channel)

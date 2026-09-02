@@ -19,8 +19,15 @@
 #
 # Output is machine-readable:
 #   RESULT name=<n> status=<pass|fail|missing> backend_a=<a> backend_b=<b> \
-#          regions=<N> mismatched=<N> cycles_a=<N|na> cycles_b=<N|na>
+#          regions=<N> mismatched=<N> cycles_a=<N|na> cycles_b=<N|na> \
+#          cycles_a_adj=<N|na> cycles_b_adj=<N|na>
 #   SUMMARY total=<N> passed=<N> failed=<N>
+# `cycles_*` is each backend's `Total cycles:`; `cycles_*_adj` is its
+# `Kernel cycles (launch to quiet):` line where the backend prints one (the
+# RTL backends: the count from the launch pulse with the harness's settle
+# window taken off) and otherwise its `Total cycles:` again (perf_sim, whose
+# count has no window). The `_adj` pair is the one to compare across
+# machines.
 # Failing entries additionally emit both backends' raw output between
 # BEGIN_RAW/END_RAW markers. Exit status is nonzero if any entry failed.
 
@@ -136,7 +143,7 @@ run_entry() {
         done
     fi
     if [[ -n "$missing" ]]; then
-        echo "RESULT name=${name} status=missing backend_a=${backend_a} backend_b=${backend_b} regions=${#_dumps[@]} mismatched=0 cycles_a=na cycles_b=na"
+        echo "RESULT name=${name} status=missing backend_a=${backend_a} backend_b=${backend_b} regions=${#_dumps[@]} mismatched=0 cycles_a=na cycles_b=na cycles_a_adj=na cycles_b_adj=na"
         echo "  missing input: ${missing}"
         return 0
     fi
@@ -160,7 +167,7 @@ run_entry() {
     done
     [[ -z "$lookup" ]] || common+=("--lookup-table=${lookup}")
 
-    local -a codes=() outs=() cycles=()
+    local -a codes=() outs=() cycles=() cycles_adj=()
     local side backend
     for side in a b; do
         if [[ "$side" == "a" ]]; then backend="$backend_a"; else backend="$backend_b"; fi
@@ -176,9 +183,11 @@ run_entry() {
         "${cmd[@]}" >"$out_file" 2>&1 || code=$?
         codes+=("$code")
         outs+=("$out_file")
-        local cyc
+        local cyc adj
         cyc="$(awk '/^Total cycles:/ { print $3; exit }' "$out_file")"
         cycles+=("${cyc:-na}")
+        adj="$(awk '/^Kernel cycles \(launch to quiet\):/ { print $6; exit }' "$out_file")"
+        cycles_adj+=("${adj:-${cyc:-na}}")
     done
 
     local regions="${#_dumps[@]}"
@@ -216,7 +225,7 @@ run_entry() {
     local status="pass"
     if [[ "$mismatched" -ne 0 ]]; then status="fail"; fi
 
-    echo "RESULT name=${name} status=${status} backend_a=${backend_a} backend_b=${backend_b} regions=${regions} mismatched=${mismatched} cycles_a=${cycles[0]} cycles_b=${cycles[1]}"
+    echo "RESULT name=${name} status=${status} backend_a=${backend_a} backend_b=${backend_b} regions=${regions} mismatched=${mismatched} cycles_a=${cycles[0]} cycles_b=${cycles[1]} cycles_a_adj=${cycles_adj[0]} cycles_b_adj=${cycles_adj[1]}"
 
     if [[ "$status" == "fail" ]]; then
         failed=$((failed + 1))

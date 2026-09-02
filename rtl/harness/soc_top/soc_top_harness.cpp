@@ -48,7 +48,7 @@ static_assert(SocTopHarness::kNumSms == 2,
 static_assert(SocTopHarness::kNumChannels == 4,
               "SocTopHarness mirrors the DUT's elaborated NUM_CHANNELS");
 
-SocTopHarness::SocTopHarness(int fixed_mem_latency_cycles,
+SocTopHarness::SocTopHarness(int fixed_mem_delay_cycles,
                              BackingStore* external_store)
     : store_(external_store != nullptr ? external_store : &own_store_) {
     // Channel c runs kLatencySkewCycles cycles slower than channel c-1, so a
@@ -57,7 +57,7 @@ SocTopHarness::SocTopHarness(int fixed_mem_latency_cycles,
     // (header). Deterministic, so the run stays bit-reproducible.
     for (uint32_t s = 0; s < kNumSms; s++) {
         for (uint32_t c = 0; c < kNumChannels; c++) {
-            const int delay = fixed_mem_latency_cycles +
+            const int delay = fixed_mem_delay_cycles +
                               kLatencySkewCycles * static_cast<int>(c);
             bfm_.push_back(std::make_unique<rtl_tb::AvalonSlave<AvlPortView>>(
                 view_[port_index(s, c)], rtl_tb::FixedLatencyMode{delay}));

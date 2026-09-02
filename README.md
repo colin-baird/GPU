@@ -203,10 +203,17 @@ print the same register-dump text, so one command line works on either.
 ```
 
 Differences to expect from `--backend=rtl`: `--functional-only` is accepted and
-ignored (hardware has no functional-only mode), `Total cycles:` is counted from
-the launch pulse and is **not** the timing model's number, and one kernel launch
-per process is the contract (block RAM survives reset, so the harness rejects a
-second launch).
+ignored (hardware has no functional-only mode); `Total cycles:` is counted from
+the launch pulse and includes the harness's 64-cycle completion settle window,
+so a completed run also prints `Kernel cycles (launch to quiet):` — the same
+count with the window taken off, the line to put beside the timing model's
+number (still **not** the timing model's number: the RTL ships registered ranks
+the sim does not); the external memory is a fixed-latency slave calibrated from
+`external_memory_latency_cycles` so a global load costs the same memory cycles
+on both machines (`--rtl-mem-delay=<N>` overrides the derived delay for
+calibration experiments); `--trace` prints the RTL's own per-cycle
+issue/dispatch/writeback line; and one kernel launch per process is the
+contract (block RAM survives reset, so the harness rejects a second launch).
 
 The cross-backend differential runs the same programs on both and compares the
 captured memory regions byte for byte:

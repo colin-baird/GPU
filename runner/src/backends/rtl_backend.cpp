@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <exception>
+#include <iomanip>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -112,12 +113,91 @@ bool apply_data_preload(SmTopHarness& machine, const std::string& spec) {
     return true;
 }
 
+// The per-cycle text trace under `--trace`, the RTL peer of the timing model's
+// `TimingModel::trace_cycle()` line: one line per cycle on stderr, numbered
+// from the launch pulse (cycle 1 is the pulse cycle), carrying the three
+// events the DUT's observability face publishes — the warps whose instruction
+// buffer head popped this cycle (an issue), the dispatch face's bundle
+// (warp, unit, destination, PC), and the writeback arbiter's committed entry
+// (warp, destination). It is what a sim-vs-RTL comparison of one
+// instruction's issue-to-writeback latency reads on this side.
+const char* unit_name(uint32_t unit) {
+    switch (unit) {
+        case 0: return "alu";
+        case 1: return "mul";
+        case 2: return "div";
+        case 3: return "ldst";
+        case 4: return "sfu";
+        case 5: return "sys";
+        case 6: return "tensor";
+        case 7: return "copy";
+        default: return "?";
+    }
+}
+
+void trace_cycle(const SmTopHarness& machine, uint64_t launch_cycle) {
+    const Vsm_top& dut = machine.dut();
+    std::cerr << "cycle=" << std::setw(6) << (machine.cycles() - launch_cycle);
+    std::cerr << " issue=";
+    bool any = false;
+    for (uint32_t w = 0; w < SmTopHarness::kNumWarps; ++w) {
+        if ((dut.hd_pop >> w) & 1u) {
+            std::cerr << (any ? ",W" : "W") << w;
+            any = true;
+        }
+    }
+    if (!any) std::cerr << "--";
+    if (dut.dp_valid_q) {
+        // dispatch_pkg::dispatch_bundle_t, packed MSB-first:
+        // {warp[3], pc[32], unit[3], op[10], has_rd, rd[5], rs1[5], rs2[5],
+        //  imm[32], active_mask[32]} = 128 bits, read as four 32-bit words
+        // with word 0 the least significant.
+        const uint32_t w2 = dut.dp_bundle_q[2];
+        const uint32_t w3 = dut.dp_bundle_q[3];
+        const uint32_t rd = (w2 >> 10) & 0x1Fu;
+        const bool has_rd = ((w2 >> 15) & 1u) != 0;
+        const uint32_t unit = (w2 >> 26) & 0x7u;
+        const uint32_t pc = (w2 >> 29) | (w3 << 3);
+        const uint32_t warp = (w3 >> 29) & 0x7u;
+        std::cerr << " dispatch=W" << warp << ":" << unit_name(unit);
+        if (has_rd) std::cerr << ":x" << rd;
+        std::cerr << ":pc=0x" << std::hex << pc << std::dec;
+    } else {
+        std::cerr << " dispatch=--";
+    }
+    if (dut.cmt_valid_q) {
+        std::cerr << " wb=W" << static_cast<uint32_t>(dut.cmt_warp_q) << ":x"
+                  << static_cast<uint32_t>(dut.cmt_dest_q);
+    } else {
+        std::cerr << " wb=--";
+    }
+    std::cerr << "\n";
+}
+
+// `SmTopHarness::run()` with the trace line after every step — the same
+// termination tests in the same order, so a traced run ends on the same cycle
+// as an untraced one.
+RunStatus run_traced(SmTopHarness& machine, uint64_t max_cycles,
+                     uint64_t launch_cycle) {
+    for (uint64_t i = 0; i < max_cycles; i++) {
+        if (machine.panic().valid) return RunStatus::Panicked;
+        if (machine.drained()) return RunStatus::Completed;
+        machine.step();
+        trace_cycle(machine, launch_cycle);
+    }
+    if (machine.panic().valid) return RunStatus::Panicked;
+    return machine.drained() ? RunStatus::Completed : RunStatus::Timeout;
+}
+
 } // namespace
 
 int RtlBackend::run(const ProgramImage& image, SimConfig& config,
                     int argc, char* argv[]) {
     std::string lookup_table_path;
     uint64_t max_cycles = 0;
+    // The calibration EXPERIMENT knob: an explicit slave delay in place of the
+    // one derived from the simulator's latency. 0 = derive (the default).
+    int mem_delay_override = 0;
     std::vector<MemoryDumpSpec> memory_dumps;
 
     // --functional-only is ACCEPTED AND IGNORED. There is no functional-only
@@ -146,6 +226,17 @@ int RtlBackend::run(const ProgramImage& image, SimConfig& config,
             } catch (const std::exception&) {
                 std::cerr << "Error: invalid --max-cycles value: "
                           << arg.substr(13) << "\n";
+                return runner_exit::LOAD_CONFIG;
+            }
+        } else if (arg.substr(0, 16) == "--rtl-mem-delay=") {
+            try {
+                mem_delay_override = std::stoi(arg.substr(16));
+            } catch (const std::exception&) {
+                mem_delay_override = 0;
+            }
+            if (mem_delay_override < 1) {
+                std::cerr << "Error: invalid --rtl-mem-delay value: "
+                          << arg.substr(16) << " (a cycle count >= 1)\n";
                 return runner_exit::LOAD_CONFIG;
             }
         }
@@ -191,10 +282,14 @@ int RtlBackend::run(const ProgramImage& image, SimConfig& config,
     // See sm_top_harness.h on why that still does not make cycle counts
     // comparable. `--memory-backend=dramsim3` puts DRAMSim3 behind the Avalon
     // port instead, the same device the timing model's backend models.
+    const int fixed_delay =
+        mem_delay_override > 0
+            ? mem_delay_override
+            : rtl_tb::sm_fixed_delay_for_sim_latency(
+                  config.external_memory_latency_cycles);
 #if defined(GPU_SIM_USE_DRAMSIM3)
     rtl_tb::RuntimeMode memory_model;
-    memory_model.fixed.delay =
-        static_cast<int>(config.external_memory_latency_cycles);
+    memory_model.fixed.delay = fixed_delay;
     if (config.memory_backend == "dramsim3") {
         if (config.dramsim3_config_path.empty()) {
             std::cerr << "--memory-backend=dramsim3 requires a non-empty "
@@ -213,7 +308,7 @@ int RtlBackend::run(const ProgramImage& image, SimConfig& config,
                      "without DRAMSim3\n";
         return runner_exit::LOAD_CONFIG;
     }
-    SmTopHarness machine(static_cast<int>(config.external_memory_latency_cycles));
+    SmTopHarness machine(fixed_delay);
 #endif
 
     // §6.2 steps 1-3, in order: image, SFU image, host data, arguments.
@@ -262,10 +357,25 @@ int RtlBackend::run(const ProgramImage& image, SimConfig& config,
     // their sim mirrors.
     const uint64_t launch_cycle = machine.cycles();
     machine.launch(config.start_pc, warp_mask);
-    const RunStatus status = machine.run(max_cycles);
+    if (config.trace_enabled) trace_cycle(machine, launch_cycle);
+    const RunStatus status = config.trace_enabled
+                                 ? run_traced(machine, max_cycles, launch_cycle)
+                                 : machine.run(max_cycles);
 
+    // `Total cycles:` is the harness's whole count from the launch pulse,
+    // settle window included, and stays as it is for every consumer that
+    // scrapes it. `Kernel cycles (launch to quiet):` is the same count with
+    // §6.5's settle window taken off — the launch pulse cycle through the last
+    // cycle on which anything in the machine was still busy — which is the
+    // number to put beside the timing model's, whose count ends on the first
+    // cycle the pipeline is provably drained with no window on top.
     std::cout << "Total cycles:              "
               << (machine.cycles() - launch_cycle) << "\n";
+    if (status == RunStatus::Completed) {
+        std::cout << "Kernel cycles (launch to quiet): "
+                  << (machine.cycles() - launch_cycle - SmTopHarness::kSettleCycles)
+                  << "\n";
+    }
 
     // A standing-invariant violation means the DUT broke a contract the harness
     // enforces on every edge, so nothing read back afterwards can be trusted —

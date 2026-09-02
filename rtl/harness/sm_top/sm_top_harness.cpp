@@ -57,9 +57,9 @@ std::vector<uint8_t> read_file(const std::string& path) {
                   n),                                                          \
          __KET____DOT__u_bank_a__DOT__mem_q)[0])
 
-SmTopHarness::SmTopHarness(int fixed_mem_latency_cycles,
+SmTopHarness::SmTopHarness(int fixed_mem_delay_cycles,
                            BackingStore* external_store)
-    : bfm_(dut_, rtl_tb::FixedLatencyMode{fixed_mem_latency_cycles}),
+    : bfm_(dut_, rtl_tb::FixedLatencyMode{fixed_mem_delay_cycles}),
       store_(external_store != nullptr ? external_store : &own_store_) {
     finish_construction();
 }

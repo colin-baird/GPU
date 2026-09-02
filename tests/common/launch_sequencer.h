@@ -58,7 +58,16 @@ struct LaunchStep {
 struct LaunchResult {
     bool completed = false;
     bool panicked = false;
+    // The runner's whole count for the launch. On the simulator that is the
+    // timing model's cycle_count(); on the Verilated SM it is the harness's
+    // count from the launch pulse INCLUDING §6.5's settle window; on the CL
+    // core it is the hardware's own launch-to-DONE count.
     uint64_t cycles = 0;
+    // The launch-to-quiet count: `cycles` with any completion-detection
+    // window taken off, so it is the field to put beside the simulator's
+    // `cycles` (they are the same number on the simulator itself). Equal to
+    // `cycles` wherever the runner has no such window.
+    uint64_t kernel_cycles = 0;
     Stats stats;
 
     // A launch "succeeded" iff it drained without panicking.
@@ -85,16 +94,19 @@ inline LaunchRunnerFn& launch_runner_override() {
 
 // Optional per-launch cycle line (stderr, machine-parsable): set
 // GPU_SIM_LAUNCH_DUMP=1 to emit one line per launch naming the ELF, the cycle
-// count and the verdict. Every launch runner emits the SAME line, so two runs
-// of one chain on two machines correlate launch for launch.
+// count, the launch-to-quiet count and the verdict. Every launch runner emits
+// the SAME line, so two runs of one chain on two machines correlate launch for
+// launch; `kernel_cycles` is the column to diff across machines.
 inline void dump_launch_line(const std::string& elf_path, const LaunchResult& result) {
     const char* dump = std::getenv("GPU_SIM_LAUNCH_DUMP");
     if (dump == nullptr || dump[0] != '1') return;
     const char* status = result.panicked ? "panic"
                        : result.completed ? "ok"
                                           : "timeout";
-    std::fprintf(stderr, "LAUNCH %s cycles=%llu status=%s\n", elf_path.c_str(),
-                 static_cast<unsigned long long>(result.cycles), status);
+    std::fprintf(stderr, "LAUNCH %s cycles=%llu kernel_cycles=%llu status=%s\n",
+                 elf_path.c_str(),
+                 static_cast<unsigned long long>(result.cycles),
+                 static_cast<unsigned long long>(result.kernel_cycles), status);
 }
 
 // Runs ONE launch against a persistent model. Mutates `config` in place
@@ -130,6 +142,7 @@ inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
     TimingModel timing(config, model, result.stats, launch_trace);
     timing.run(step.max_cycles);
     result.cycles = timing.cycle_count();
+    result.kernel_cycles = result.cycles;
 
     result.completed = true;
     for (uint32_t warp = 0; warp < config.num_warps; ++warp) {

@@ -94,6 +94,53 @@ constexpr uint32_t kBeatBytes = static_cast<uint32_t>(kAvlWords) * 4u;
 // LINE_BEATS + 1 cycles), measured by the lockstep's write probe.
 constexpr uint64_t kStructReadDepth = 9;
 
+// THE WHOLE-SM CALIBRATION — the rule for a FIXED-mode slave behind `sm_top`
+// / `soc_top` (the runner's rtl / rtl_soc backends, the benches' `--rtl` launch
+// runner, the harness defaults): the delay that makes the external memory
+// cost a global load the SAME on the Verilated SM as on the timing model at
+// `SimConfig::external_memory_latency_cycles = L`.
+//
+// It is NOT the lockstep rule above, and the difference is where the
+// reference stops. The lockstep compares `lsu_mem_cluster` against the sim's
+// `FixedLatencyMemory` object ALONE, at that cluster's client face, where the
+// RTL is `kStructReadDepth` deeper than the object; the whole SM compares the
+// composed load path against the sim's composed load path, where the sim's
+// own cache-side model already charges two of those nine (the read screen's
+// warm-up cycle and the transport-admission cycle,
+// `sim/tests/test_memory_path_composed_timing.cpp`). Net at the SM: request
+// path +3 (read-queue rank, registered screen verdict, wrapper command
+// hand-off), return path +3 (beats 1..3 of the four-beat line, against the
+// sim's one-cycle response) — the two transport divergences the verdict
+// register accepts — so the round trip a MISS pays over a HIT is `delay + 20`
+// cycles on the RTL against `L + 14` on the sim. Equal at delay = L - 6.
+//
+// MEASURED on the Verilated `sm_top` (a one-warp program: a cold `lw`, a
+// dependent `add`, then a `lw` of the same line — issue = the instruction
+// buffer's head pop, writeback = the arbiter's commit), at the sim's default
+// L = 17:
+//
+//     issue -> writeback         sim    rtl @ delay 17   rtl @ delay 11
+//     ALU op                       6          8                8
+//     load HIT                    30         32               32
+//     load MISS (cold)            61         69               63
+//     MISS - HIT                  31         37               31
+//
+// At delay 11 the memory's share (MISS - HIT) is identical, and what remains
+// is a uniform +2 on EVERY instruction — the front end's registered issue
+// ranks (issue to dispatch is 3 cycles here, 1 in the sim) — which is a
+// front-end divergence the memory delay must not be used to hide. The
+// composed cluster's pinned equalities say the same thing at their own face:
+// `tb/lsu_cluster/`'s cold-miss writeback at a delay of 8 stands at 56 against
+// the sim's 50 at L = 8, hit 28 against 28.
+//
+// A delay below 1 is not representable (see `FixedLatencyMode`), so the
+// smallest L this rule can honour is kSmFixedDelayOffset + 1.
+constexpr uint64_t kSmFixedDelayOffset = 6;
+constexpr int sm_fixed_delay_for_sim_latency(uint32_t latency) {
+    const uint64_t l = latency;
+    return static_cast<int>(l > kSmFixedDelayOffset ? l - kSmFixedDelayOffset : 1u);
+}
+
 // Deterministic beat data: word w of beat b of the line at addr.
 inline uint32_t pattern_word(uint32_t addr, int beat, int word) {
     uint32_t x = addr ^ (static_cast<uint32_t>(beat) << 8)

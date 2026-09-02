@@ -3,6 +3,12 @@
 // kernel on the Verilated full-SM RTL (`rtl_harness::SmTopHarness`) instead of
 // on the simulator's timing model.
 //
+// The launch reports two cycle numbers (`LaunchResult`): `cycles`, the
+// harness's whole count from the launch pulse, and `kernel_cycles`, that count
+// less the harness's §6.5 settle window — the one to put beside the
+// simulator's. The slave's delay is derived from the sim's latency by the
+// whole-SM calibration rule in `avalon_slave.h`.
+//
 // A host-driven multi-launch chain (the GPT-2 prefill/decode flagships) runs a
 // long list of kernels over ONE persistent external memory, with host code
 // reading and rewriting that memory between launches. Two facts make the RTL a
@@ -165,10 +171,13 @@ inline LaunchResult run_launch_rtl(FunctionalModel& model, SimConfig& config,
     // model reads, so `--memory-backend=dramsim3` means one device on both
     // machines. FIXED is the default and stays the mode every correctness gate
     // runs in; DRAM mode is a performance instrument (see `avalon_slave.h`).
+    // The slave delay derived from the sim's latency by the whole-SM rule
+    // (avalon_slave.h) — the same conversion the runner's RTL backend makes.
+    const int fixed_delay = rtl_tb::sm_fixed_delay_for_sim_latency(
+        config.external_memory_latency_cycles);
 #if defined(GPU_SIM_USE_DRAMSIM3)
     rtl_tb::RuntimeMode memory_model;
-    memory_model.fixed.delay =
-        static_cast<int>(config.external_memory_latency_cycles);
+    memory_model.fixed.delay = fixed_delay;
     if (config.memory_backend == "dramsim3") {
         if (config.dramsim3_config_path.empty()) {
             throw std::runtime_error(
@@ -186,8 +195,7 @@ inline LaunchResult run_launch_rtl(FunctionalModel& model, SimConfig& config,
         throw std::runtime_error(
             "--memory-backend=dramsim3 with --rtl: built without DRAMSim3");
     }
-    SmTopHarness machine(
-        static_cast<int>(config.external_memory_latency_cycles), &store);
+    SmTopHarness machine(fixed_delay, &store);
 #endif
 
     // §6.2 steps 1-3. load_program() routes segments below the instruction
@@ -222,6 +230,13 @@ inline LaunchResult run_launch_rtl(FunctionalModel& model, SimConfig& config,
     LaunchResult result;
     result.cycles = machine.cycles() - launch_cycle;
     result.completed = status == RunStatus::Completed;
+    // The count from the pulse less §6.5's settle window — the last cycle on
+    // which anything was still busy — is the number beside the simulator's,
+    // whose count ends on the first drained cycle with no window on top. A
+    // run that never settled has no such point; report the whole count.
+    result.kernel_cycles = result.completed
+                               ? result.cycles - SmTopHarness::kSettleCycles
+                               : result.cycles;
     result.panicked = status == RunStatus::Panicked;
 
     // A standing-invariant violation means the DUT broke a contract the harness

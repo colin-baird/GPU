@@ -36,14 +36,21 @@
 // ---------------------------------------------------------------------
 // CYCLE COUNTS ARE NOT THE SIMULATOR'S.
 //
-// The external-memory model here is the shared Avalon slave in FIXED mode at
-// the simulator's own `SimConfig::external_memory_latency_cycles`, but that
-// makes the two memories comparable, NOT identical: the RTL transport carries
-// structural pipe depth the timing model does not (`avalon_slave.h`'s
-// `kStructReadDepth`), and several units ship deliberate registered ranks
-// beyond their sim mirrors. Use this harness for ARCHITECTURAL results — the
-// bytes in memory, the values in registers, the completion verdict. Cycle
-// counts it reports are context, not a contract.
+// The external-memory model here is the shared Avalon slave in FIXED mode,
+// its delay derived from the simulator's `SimConfig::external_memory_latency_cycles`
+// by the whole-SM rule in `avalon_slave.h` (`sm_fixed_delay_for_sim_latency`:
+// delay = L - 6, measured so that a global load's miss-over-hit round trip is
+// the same number of cycles on both machines). That makes the MEMORY cost
+// equal, not the totals: several units ship deliberate registered ranks beyond
+// their sim mirrors (the front end's issue-to-dispatch is 3 cycles here
+// against the sim's 1), a posted write occupies the bus for a whole burst,
+// and §6.5's completion is a settle WINDOW (`kSettleCycles`) on top of the
+// last busy cycle where the sim's count ends on the first drained one. Use
+// this harness for ARCHITECTURAL results — the bytes in memory, the values in
+// registers, the completion verdict. The count to put beside the sim's is
+// `cycles()` from the launch pulse LESS `kSettleCycles` (the runner's
+// `Kernel cycles (launch to quiet):` line); even that is context, not a
+// contract.
 #pragma once
 
 #include "Vsm_top.h"
@@ -135,10 +142,14 @@ public:
     // slack besides.
     static constexpr uint64_t kSettleCycles = 64;
 
-    // Matches `SimConfig::external_memory_latency_cycles` so the two memories
-    // are the same nominal cost. See the file header on why that does not make
-    // the cycle counts comparable.
+    // `SimConfig::external_memory_latency_cycles`, the SIM's latency. The
+    // slave's delay is derived from it by the whole-SM rule in
+    // `avalon_slave.h` (`sm_fixed_delay_for_sim_latency`), which is what
+    // makes a global load cost the same external-memory cycles on both
+    // machines; see the file header on what still keeps the totals apart.
     static constexpr int kDefaultMemLatencyCycles = 17;
+    static constexpr int kDefaultFixedDelayCycles =
+        rtl_tb::sm_fixed_delay_for_sim_latency(kDefaultMemLatencyCycles);
 
     // `external_store` is the memory this launch runs against. Null — the
     // default — means the instance's own `ByteStore`, so a single-launch
@@ -150,7 +161,11 @@ public:
     // above) over external memory that persists across the whole chain,
     // exactly as the simulator's persistent `FlatMemory` behaves under a
     // fresh `TimingModel` per launch.
-    explicit SmTopHarness(int fixed_mem_latency_cycles = kDefaultMemLatencyCycles,
+    // `fixed_mem_delay_cycles` is the slave's own delay (`FixedLatencyMode`:
+    // command acceptance to the first returned beat), NOT a sim latency — a
+    // caller holding a `SimConfig` converts through
+    // `rtl_tb::sm_fixed_delay_for_sim_latency` first.
+    explicit SmTopHarness(int fixed_mem_delay_cycles = kDefaultFixedDelayCycles,
                           BackingStore* external_store = nullptr);
 
 #if defined(GPU_SIM_USE_DRAMSIM3)

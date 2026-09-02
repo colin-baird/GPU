@@ -70,6 +70,9 @@ int RtlSocBackend::run(const ProgramImage& image, SimConfig& config,
                        int argc, char* argv[]) {
     std::string lookup_table_path;
     uint64_t max_cycles = 0;
+    // The calibration EXPERIMENT knob, as on the single-SM backend: an
+    // explicit channel-0 slave delay in place of the derived one. 0 = derive.
+    int mem_delay_override = 0;
     std::vector<MemoryDumpSpec> memory_dumps;
 
     // --functional-only is accepted and ignored, as on the single-SM RTL
@@ -92,6 +95,17 @@ int RtlSocBackend::run(const ProgramImage& image, SimConfig& config,
             } catch (const std::exception&) {
                 std::cerr << "Error: invalid --max-cycles value: "
                           << arg.substr(13) << "\n";
+                return runner_exit::LOAD_CONFIG;
+            }
+        } else if (arg.substr(0, 16) == "--rtl-mem-delay=") {
+            try {
+                mem_delay_override = std::stoi(arg.substr(16));
+            } catch (const std::exception&) {
+                mem_delay_override = 0;
+            }
+            if (mem_delay_override < 1) {
+                std::cerr << "Error: invalid --rtl-mem-delay value: "
+                          << arg.substr(16) << " (a cycle count >= 1)\n";
                 return runner_exit::LOAD_CONFIG;
             }
         }
@@ -126,10 +140,16 @@ int RtlSocBackend::run(const ProgramImage& image, SimConfig& config,
                                    ? 0xFFFFFFFFu
                                    : ((1u << config.num_warps) - 1u);
 
+    // Channel 0's slave delay, derived from the sim's latency by the whole-SM
+    // rule (avalon_slave.h); the harness skews channels 1.. from it.
+    const int fixed_delay =
+        mem_delay_override > 0
+            ? mem_delay_override
+            : rtl_tb::sm_fixed_delay_for_sim_latency(
+                  config.external_memory_latency_cycles);
 #if defined(GPU_SIM_USE_DRAMSIM3)
     rtl_tb::RuntimeMode memory_model;
-    memory_model.fixed.delay =
-        static_cast<int>(config.external_memory_latency_cycles);
+    memory_model.fixed.delay = fixed_delay;
     if (config.memory_backend == "dramsim3") {
         if (config.dramsim3_config_path.empty()) {
             std::cerr << "--memory-backend=dramsim3 requires a non-empty "
@@ -148,7 +168,7 @@ int RtlSocBackend::run(const ProgramImage& image, SimConfig& config,
                      "without DRAMSim3\n";
         return runner_exit::LOAD_CONFIG;
     }
-    SocTopHarness machine(static_cast<int>(config.external_memory_latency_cycles));
+    SocTopHarness machine(fixed_delay);
 #endif
 
     // §6.2 steps 1-3, broadcast: image, SFU image, host data, arguments.
@@ -192,8 +212,16 @@ int RtlSocBackend::run(const ProgramImage& image, SimConfig& config,
     machine.launch(config.start_pc, warp_mask);
     const SocRunStatus status = machine.run(max_cycles);
 
+    // `Total cycles:` keeps the whole count from the pulse, settle window
+    // included; `Kernel cycles (launch to quiet):` takes §6.5's window off, as
+    // the single-SM backend does.
     std::cout << "Total cycles:              "
               << (machine.cycles() - launch_cycle) << "\n";
+    if (status == SocRunStatus::Completed) {
+        std::cout << "Kernel cycles (launch to quiet): "
+                  << (machine.cycles() - launch_cycle - SocTopHarness::kSettleCycles)
+                  << "\n";
+    }
 
     if (!machine.invariant_error().empty()) {
         std::cerr << "RTL_INVARIANT: " << machine.invariant_error() << "\n";

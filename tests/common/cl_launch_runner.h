@@ -291,6 +291,10 @@ inline LaunchResult run_launch_cl(FunctionalModel& model, SimConfig& config,
     // number the deployment host reports. The harness-side cycle count includes
     // image loads and CSR polling and is a cost measure, not a kernel measure.
     result.cycles = hw.kernel_cycles();
+    // The hardware's DONE already stands at the end of `soc_csr`'s own settle
+    // window, which the CYCLE count includes; there is no harness window to
+    // take off, so the two fields are one number here.
+    result.kernel_cycles = result.cycles;
     result.completed = status == ClRunStatus::Completed;
     result.panicked = status == ClRunStatus::Panicked;
 
