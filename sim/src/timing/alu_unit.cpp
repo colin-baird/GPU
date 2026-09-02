@@ -81,27 +81,40 @@ void ALUUnit::evaluate() {
     // freezes in lockstep with the rest of the pipeline.
     const bool frozen = frozen_this_cycle_.value();
 
-    // ---- JOIN multi-merge iterative drain: advance the countdown ----------
-    // (spec sec 2.6/4.2.) A JOIN_MERGE that drained N>=2 stack entries armed
-    // this countdown on its first resolve cycle (below); here we pop one
-    // modelled entry per cycle. These Regs are not seeded via seed_all(), so we
-    // carry current_ -> next_ explicitly. On a frozen cycle the drain HOLDS (no
-    // decrement, no shadow-clear) -- matching the gated commit() that freezes
-    // the ALU -- so the total drain length and the once-only shadow clear are
-    // both preserved across the freeze. join_merges was already counted (once)
-    // on the first resolve, so it is never re-counted here.
-    uint32_t drain_remaining = join_drain_remaining_.current();
-    const uint32_t drain_warp = join_drain_warp_.current();
-    if (drain_remaining > 0 && !frozen) {
-        --drain_remaining;
-        if (drain_remaining == 0 && branch_tracker_ != nullptr) {
-            // Final pop: the merge has fully reconverged -- clear the branch
-            // shadow now (deferred from the first resolve cycle).
-            branch_tracker_->note_resolved_correctly(drain_warp);
+    // ---- the per-warp drain walks (spec sec 2.6/4.2): advance ------------
+    // A JOIN whose resolve popped a spent run of N>=2 stack entries armed its
+    // warp's walk on its resolve cycle (below); here every walking warp pops
+    // one modelled entry. These Regs are not seeded via seed_all(), so the
+    // committed values are copied and re-staged explicitly. On a frozen cycle
+    // every walk HOLDS (no pop, no shadow-clear, no slot load) -- matching
+    // the gated commit() that freezes the ALU -- so the total drain length
+    // and the once-only completion are both preserved across the freeze.
+    // The EX3 block below overrides the entries of a warp whose JOIN resolves
+    // this cycle; that warp cannot be walking, because its shadow spans the
+    // walk and no younger instruction of it can reach EX3 meanwhile.
+    std::array<uint32_t, MAX_WARPS> walk_left = walk_left_.current();
+    std::array<bool, MAX_WARPS> walk_switch = walk_switch_.current();
+    std::array<uint32_t, MAX_WARPS> walk_pc = walk_pc_.current();
+    std::array<bool, MAX_WARPS> slot_valid = slot_valid_.current();
+    std::array<uint32_t, MAX_WARPS> slot_pc = slot_pc_.current();
+    if (!frozen) {
+        for (uint32_t w = 0; w < MAX_WARPS; ++w) {
+            if (walk_left[w] == 0) continue;
+            --walk_left[w];
+            if (walk_left[w] != 0) continue;
+            // Final pop. A switch-ending walk landed on a live entry: the
+            // switch's redirect is owed and captured in the warp's slot; the
+            // shadow stays set until the front end applies it. A merge-ending
+            // walk has fully reconverged -- clear the shadow now (deferred
+            // from the resolve cycle).
+            if (walk_switch[w]) {
+                slot_valid[w] = true;
+                slot_pc[w] = walk_pc[w];
+            } else if (branch_tracker_ != nullptr) {
+                branch_tracker_->note_resolved_correctly(w);
+            }
         }
     }
-    join_drain_remaining_.set_next(drain_remaining);
-    join_drain_warp_.set_next(drain_warp);
 
     // EX3: resolve + writeback for the op that has traversed the pipe —
     // committed state, three cycles behind its dispatch-face cycle (the RTL's
@@ -249,17 +262,18 @@ void ALUUnit::evaluate() {
             // crediting branch_flushes — with the deferred shadow-clear handled
             // by FetchStage::apply_redirect. JOIN_MERGE / JOIN_NOP resolve like
             // a correctly-predicted (fall-through) branch: no flush, shadow
-            // cleared here. A multi-merge (several same-rpc entries) is drained
-            // atomically by the functional model at execute; the timing model
-            // charges the RAM-backed reconvergence stack's cost of one cycle per
-            // drained entry (spec sec 2.6/4.2). For an N-entry merge, join_merges
-            // is counted once here (first resolve) but the shadow-clear is
-            // DEFERRED to the drain countdown above -- it pops one entry per
-            // cycle and clears the shadow on the final pop, holding the JOIN N-1
-            // extra cycles. N<=1 clears the shadow here immediately,
-            // bit-identical to the pre-drain single-cycle merge. JOIN is not a
-            // predicted-direction branch: it never touches the branch predictor
-            // or branch_predictions.
+            // cleared here. The spent run a JOIN pops (several same-rpc
+            // entries) is drained atomically by the functional model at
+            // execute; the timing model charges the RAM-backed reconvergence
+            // stack's cost of one cycle per popped entry (spec sec 2.6/4.2).
+            // For a run of N>=2, join_merges (or join_switches) is counted
+            // once here (first resolve) and the completion is DEFERRED to the
+            // warp's walk above -- it pops one entry per cycle, holding the
+            // JOIN N-1 extra cycles, and on the final pop clears the shadow
+            // (a merge) or loads the redirect slot (a merge-then-switch).
+            // N<=1 completes here immediately, bit-identical to a single-pop
+            // resolve. JOIN is not a predicted-direction branch: it never
+            // touches the branch predictor or branch_predictions.
             //
             // The three JOIN Stats counters (join_switches/join_merges/
             // join_nops) are unconditional -- they partition every JOIN
@@ -272,33 +286,40 @@ void ALUUnit::evaluate() {
             // join_merges++ and the arm fire exactly once even when a freeze
             // holds opcoll and re-presents the same JOIN next cycle. The arm
             // commits UNCONDITIONALLY (see commit()), so a freeze coinciding
-            // with the first resolve cycle does not drop it; and the drain
+            // with the first resolve cycle does not drop it; and the walk
             // advance above is gated on the same freeze sample, so the deferred
-            // shadow-clear also fires exactly once. This mirrors how a
+            // completion also fires exactly once. This mirrors how a
             // single-cycle branch/merge's side effects already survive a
             // freeze.
+            // The spent run this JOIN popped (spec sec 2.6). N>=2 models the
+            // RAM stack's N sequential pops: the resolve cycle takes the
+            // first and the warp's walk owes N-1 more, one per unfrozen
+            // cycle. Walks are per warp, so a second multi-merge resolving
+            // while another warp walks is charged its own full run.
+            const uint32_t n = in.trace.join_entries_drained;
             if (div == DivergenceOutcome::JOIN_SWITCH) {
-                RedirectRequest req;
-                req.valid = true;
-                req.warp_id = in.warp_id;
-                req.target_pc = in.trace.div_next_pc;  // parked group other_pc
-                next_redirect_.drive(req);
                 stats_.branch_flushes++;
                 stats_.join_switches++;
+                if (n >= 2) {
+                    // Merge-then-switch through a run of two or more: the
+                    // switch's redirect leaves the stack's registered slot
+                    // after the walk's final pop, not this cycle.
+                    walk_left[in.warp_id] = n - 1;
+                    walk_switch[in.warp_id] = true;
+                    walk_pc[in.warp_id] = in.trace.div_next_pc;  // parked group other_pc
+                } else {
+                    RedirectRequest req;
+                    req.valid = true;
+                    req.warp_id = in.warp_id;
+                    req.target_pc = in.trace.div_next_pc;  // parked group other_pc
+                    next_redirect_.drive(req);
+                }
             } else if (div == DivergenceOutcome::JOIN_MERGE) {
                 stats_.join_merges++;
-                // N>=2: model the RAM stack's N sequential pops by holding the
-                // JOIN N-1 extra cycles. Arm the countdown and DEFER the
-                // shadow-clear to its final pop. A drain already in flight
-                // (rare multi-warp overlap of two multi-merges at the single
-                // ALU drain slot) is not clobbered: this merge falls back to a
-                // one-cycle resolve (clears its shadow now) -- a minor timing
-                // under-count, never a hang or a corrupted in-flight drain.
-                const uint32_t n = in.trace.join_entries_drained;
-                const bool drain_in_flight = join_drain_remaining_.current() > 0;
-                if (n >= 2 && !drain_in_flight) {
-                    join_drain_remaining_.set_next(n - 1);
-                    join_drain_warp_.set_next(in.warp_id);
+                if (n >= 2) {
+                    // DEFER the shadow-clear to the walk's final pop.
+                    walk_left[in.warp_id] = n - 1;
+                    walk_switch[in.warp_id] = false;
                 } else if (branch_tracker_) {
                     branch_tracker_->note_resolved_correctly(in.warp_id);
                 }
@@ -311,22 +332,53 @@ void ALUUnit::evaluate() {
         }
     }
 
+    // ---- the redirect slots: present behind the ALU's own claim -------------
+    // The single redirect channel (spec sec 2.6/4.2): this cycle's resolve
+    // redirect claims it; otherwise the lowest-indexed COMMITTED pending slot
+    // goes out (a slot loaded this cycle presents from the next). The grant
+    // is not freeze-gated -- the front end that registers it is outside the
+    // freeze domain, and the ALU's own claim already fires on a first-
+    // presentation frozen cycle. A slot not granted simply holds, its warp's
+    // shadow with it.
+    if (!next_redirect_.value().valid) {
+        for (uint32_t w = 0; w < MAX_WARPS; ++w) {
+            if (!slot_valid_.current()[w]) continue;
+            RedirectRequest req;
+            req.valid = true;
+            req.warp_id = w;
+            req.target_pc = slot_pc_.current()[w];
+            next_redirect_.drive(req);
+            slot_valid[w] = false;
+            break;
+        }
+    }
+    walk_left_.set_next(walk_left);
+    walk_switch_.set_next(walk_switch);
+    walk_pc_.set_next(walk_pc);
+    slot_valid_.set_next(slot_valid);
+    slot_pc_.set_next(slot_pc);
+
     // The accept wire is single-tick: clear it so the next tick's staging
     // reflects that tick's accept (or its absence).
     accepted_this_tick_.reset();
 }
 
 void ALUUnit::commit() {
-    // JOIN multi-merge drain Regs commit UNCONDITIONALLY -- ahead of the
-    // freeze self-gate below and NOT via commit_all(). The drain's advance is
+    // The drain-walk and redirect-slot Regs commit UNCONDITIONALLY -- ahead of
+    // the freeze self-gate below and NOT via commit_all(). A walk's advance is
     // gated on the freeze sample inside evaluate() (so it holds on a frozen
-    // cycle), but the Reg itself must latch every cycle so the first-cycle arm
-    // survives a freeze that lands on the JOIN's resolve cycle; routing it
-    // through the gated commit_all() would drop the staged arm and hang the
-    // warp. On a held (frozen) cycle evaluate() re-stages current_ -> next_
-    // unchanged, so this unconditional flip is idempotent.
-    join_drain_remaining_.commit();
-    join_drain_warp_.commit();
+    // cycle), but the Regs must latch every cycle so the first-cycle arm
+    // survives a freeze that lands on the JOIN's resolve cycle, and so a
+    // slot's grant (ungated, like the front end that consumes it) retires on
+    // the cycle it goes out; routing them through the gated commit_all() would
+    // drop the staged arm and hang the warp. On a held (frozen) cycle
+    // evaluate() re-stages current_ -> next_ unchanged, so this unconditional
+    // flip is idempotent.
+    walk_left_.commit();
+    walk_switch_.commit();
+    walk_pc_.commit();
+    slot_valid_.commit();
+    slot_pc_.commit();
 
     // Freeze self-gate, reading the sample evaluate() took at the top of this
     // same tick -- never the arbiter directly, so this stage's commit is
@@ -365,8 +417,11 @@ void ALUUnit::reset() {
     frozen_this_cycle_.reset();
     // Not enrolled in register_state, so reset explicitly (matches the
     // unconditional commit in commit()).
-    join_drain_remaining_.reset();
-    join_drain_warp_.reset();
+    walk_left_.reset();
+    walk_switch_.reset();
+    walk_pc_.reset();
+    slot_valid_.reset();
+    slot_pc_.reset();
 }
 
 bool ALUUnit::branch_mispredicted(const DispatchInput& input) {

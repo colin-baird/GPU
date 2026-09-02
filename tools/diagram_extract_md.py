@@ -238,12 +238,13 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
     ],
     # Row 12: misprediction redirect. `ALUUnit::evaluate` asserts the
     # `next_redirect_` transient (branch resolution lives in the ALU);
-    # `FetchStage::evaluate` and `DecodeStage::evaluate` read
-    # `alu->next_redirect()` the same cycle and apply the flush.
-    # COMBINATIONAL backward.
+    # `FetchStage::evaluate` reads `alu->next_redirect()` the same cycle
+    # and registers it once at the front end's boundary; the flush is
+    # applied the next cycle, and DecodeStage reads that REGISTERED copy
+    # (`fetch_.current_redirect()`, folded into row 1's fetch->decode
+    # forward edge). COMBINATIONAL backward into fetch only.
     12: [
         ("ALUUnit", "FetchStage",  "COMBINATIONAL", "redirect"),
-        ("ALUUnit", "DecodeStage", "COMBINATIONAL", "redirect"),
     ],
     # Row 13 is the panic-flush cascade: PanicController triggers flush()
     # on scheduler / opcoll / gather buffer / writeback arbiter at the
@@ -309,7 +310,8 @@ ROW_OVERRIDES: dict[int, list[tuple[str, str, str, str]]] = {
     # Row 18: TimingModel-owned ECALL retirement Wire. TimingModel::tick()
     # reads opcoll_->current_output() and drives `deactivation_request_`
     # for the retiring warp; FetchStage::evaluate reads the wire via the
-    # nullptr-tolerant back-pointer to mask warp eligibility same-cycle.
+    # nullptr-tolerant back-pointer and registers it once at the front
+    # end's boundary (applied the next cycle).
     18: [
         ("TimingModel", "FetchStage", "COMBINATIONAL", "deactivation"),
     ],

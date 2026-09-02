@@ -69,6 +69,8 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     out << "Fetch skips:               " << fetch_skip_count << "\n";
     out << "  Backpressure:            " << fetch_skip_backpressure << "\n";
     out << "  All buffers full:        " << fetch_skip_all_full << "\n";
+    out << "Fetch doomed words:        " << fetch_doomed_words << "\n";
+    out << "Fetch squashed words:      " << fetch_squashed_words << "\n";
     out << "Scheduler idle cycles:     " << scheduler_idle_cycles << "\n";
     out << "  Frontend stall:          " << scheduler_frontend_stall_cycles << "\n";
     out << "  Backend stall:           " << scheduler_stall_backend_cycles << "\n";
@@ -391,6 +393,8 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     out << "  \"fetch_skip_count\": " << fetch_skip_count << ",\n";
     out << "  \"fetch_skip_backpressure\": " << fetch_skip_backpressure << ",\n";
     out << "  \"fetch_skip_all_full\": " << fetch_skip_all_full << ",\n";
+    out << "  \"fetch_doomed_words\": " << fetch_doomed_words << ",\n";
+    out << "  \"fetch_squashed_words\": " << fetch_squashed_words << ",\n";
     out << "  \"scheduler_idle_cycles\": " << scheduler_idle_cycles << ",\n";
     out << "  \"scheduler_frontend_stall_cycles\": " << scheduler_frontend_stall_cycles << ",\n";
     out << "  \"scheduler_stall_backend_cycles\": " << scheduler_stall_backend_cycles << ",\n";

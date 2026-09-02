@@ -257,7 +257,7 @@ are exhaustively enumerated in
 | `WarpTraceState` | Meaning |
 |------------------|---------|
 | `FETCH` | Warp owns the committed fetch output this cycle. |
-| `DECODE_PENDING` | Decode is holding a staged instruction for this warp (either because the buffer is full or the staged entry has not yet committed). |
+| `DECODE_PENDING` | Decode is holding a staged instruction for this warp — in its rank (decoded, pushed at the end of this cycle) or in its pending slot (a push the full buffer refused, retried until it lands). |
 | `OPERAND_COLLECT` | Warp is resident in the operand collector. |
 | `EXECUTE_ALU` | An ALU instruction for this warp occupies one of the ALU pipeline's registered stages (EX1, EX2 or EX3 — spec §4.6's 4-stage ALU). |
 | `EXECUTE_MUL` | This warp has one or more entries in the multiplier pipeline snapshot. |
@@ -1393,6 +1393,8 @@ uses the same field names; the text report groups them under labeled headings.
 | `fetch_skip_count` | Total cycles the fetch stage produced no output. |
 | `fetch_skip_backpressure` | Subset: fetch stalled because decode had not consumed the previous fetch output. |
 | `fetch_skip_all_full` | Subset: fetch stalled because every warp's instruction buffer was at capacity. |
+| `fetch_doomed_words` | Words fetched for a warp during the two-cycle window of its registered redirect or retirement (the resolve cycle and the apply cycle, spec §4.2) — dead at their arrival, never enrolled. Each is a fetch slot spent on a wrong-path word. |
+| `fetch_squashed_words` | Words fetched off the sequential guess behind a taken branch or `JAL` of the same warp before the arrival rank corrected the PC (the prefetch squash, spec §4.2) — dead at their arrival, never enrolled. Up to two per taken word on a single streaming warp; zero when other warps fill those slots. |
 | `scheduler_idle_cycles` | Cycles the scheduler issued no instruction. |
 | `scheduler_frontend_stall_cycles` | Subset: at least one active warp had an empty buffer. |
 | `scheduler_stall_backend_cycles` | Subset: all active warps had buffered instructions but none could issue. |

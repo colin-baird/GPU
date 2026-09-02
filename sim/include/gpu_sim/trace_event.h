@@ -71,15 +71,17 @@ struct TraceEvent {
     uint32_t active_mask = 0xFFFFFFFFu;
     DivergenceOutcome div_outcome = DivergenceOutcome::NONE;
     Address div_next_pc = 0;
-    // Number of parked-group stack entries a single JOIN drained via MERGE in
-    // this one execution (spec sec 2.6). The functional model drains all
-    // matching spent entries atomically at execute and stamps the count here;
-    // the timing model reads it to charge the RAM-backed reconvergence stack's
-    // one-cycle-per-pop cost -- a JOIN_MERGE of N entries holds the ALU N-1
-    // extra cycles at resolve, so N=1 (every non-ragged merge) stays
-    // single-cycle. Only set on the JOIN_MERGE path; 0 for every other
-    // outcome (a JOIN_SWITCH that merged some entries en route re-charges
-    // them when the switched-to path re-executes the JOIN and merges).
+    // Number of spent parked-group stack entries a single JOIN popped in this
+    // one execution (spec sec 2.6). The functional model drains all matching
+    // spent entries atomically at execute and stamps the count here; the
+    // timing model reads it to charge the RAM-backed reconvergence stack's
+    // one-cycle-per-pop cost. On JOIN_MERGE it is the whole merged run: a
+    // merge of N entries holds the ALU N-1 extra cycles at resolve, so N=1
+    // (every non-ragged merge) stays single-cycle. On JOIN_SWITCH it is the
+    // spent run popped BEFORE the switch (0 for a switch into the top): a
+    // run of two or more is walked one pop per cycle and the switch's
+    // redirect leaves the stack's registered slot behind the walk, a run of
+    // one resolves like a plain switch. 0 for every other outcome.
     uint32_t join_entries_drained = 0;
 
     // Control flow

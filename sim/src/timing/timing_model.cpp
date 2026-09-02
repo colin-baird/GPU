@@ -166,8 +166,9 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     fetch_ = std::make_unique<FetchStage>(config.num_warps, warps_.data(),
                                           func_model.instruction_memory(),
                                           *branch_predictor_, stats);
-    // Wire the per-warp ECALL deactivation request so fetch's eligibility
-    // check observes the in-tick deactivation combinationally.
+    // Wire the per-warp ECALL deactivation request; fetch registers it once
+    // at the front end's boundary and applies the registered copy (spec
+    // §4.2: the retiring warp may still win one more, doomed, fetch).
     fetch_->set_deactivation_request(&deactivation_request_);
     // Wire the per-warp instruction-buffer flush-request Wire so
     // fetch.apply_redirect() defers the flush to the per-warp
@@ -190,15 +191,16 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     // COMBINATIONAL-backward redirect (next_redirect()) and clears
     // branch_in_flight directly into the tracker's next_ for
     // correctly-predicted branches; for mispredicts the ALU defers the
-    // clear and fetch.evaluate() does it (note_redirect_applied) when
-    // applying the redirect. fetch and decode read the ALU's
-    // next_redirect() at the top of their own evaluate() — the
-    // back-to-front sweep runs the ALU first — and apply the flush the same
-    // cycle the branch resolves.
+    // clear and fetch does it (note_redirect_applied) when applying the
+    // redirect. Fetch registers the ALU's next_redirect() once at the front
+    // end's boundary (read at its own evaluate() — the back-to-front sweep
+    // runs the ALU first) and applies it the NEXT cycle; decode reads that
+    // registered copy (fetch_->current_redirect()), so the flush, the PC
+    // write and the staging-slot drops all land together, one cycle after
+    // the resolve (spec §4.2).
     alu_->set_branch_tracker(&branch_tracker_);
     alu_->set_branch_predictor(branch_predictor_.get());
     fetch_->set_alu(alu_.get());
-    decode_->set_alu(alu_.get());
     mul_ = std::make_unique<MultiplyUnit>(config.multiply_pipeline_stages, stats,
                                           config.num_multiply_lanes);
     tensor_ = std::make_unique<TensorUnit>(config.tensor_array_dim,
@@ -736,7 +738,8 @@ bool TimingModel::tick() {
     // Per-warp ECALL deactivation Wire — top-of-tick de-assert
     // (next_redirect_ convention). On a stalled re-evaluation the wire
     // re-asserts when the ECALL path re-fires below; on cycles with no
-    // ECALL retirement it stays de-asserted and fetch's mask is a no-op.
+    // ECALL retirement it stays de-asserted and the copy fetch registers
+    // of it is clear.
     deactivation_request_.reset();
     // Per-warp instruction-buffer flush-request Wire — top-of-tick
     // de-assert. FetchStage::apply_redirect() drives bits during its
@@ -1162,14 +1165,15 @@ bool TimingModel::tick() {
     // a no-op).
     //
     // active_ is Reg<bool>. Stage the deactivation via set_next(false) so
-    // commit() flips it at the cycle boundary. The same-cycle
-    // fetch.evaluate() reads current_ (still true on this cycle), so an
-    // additional combinational signal is required to mask the retiring
-    // warp from the fetch eligibility scan within this same tick. That is
-    // the deactivation_request_ Wire (reset at top-of-tick, driven here on
-    // the retiring warp's bit). On a writeback-stalled cycle the wire is
-    // reset at the next tick's top and re-driven from the still-pending
-    // opcoll output — idempotent.
+    // commit() flips it at the cycle boundary (the scheduler's residency
+    // view). The front end takes the same event through the
+    // deactivation_request_ Wire (reset at top-of-tick, driven here on the
+    // retiring warp's bit), which fetch registers once at its boundary and
+    // applies a cycle later — so the retiring warp stays in the fetch scan
+    // through this cycle and the next, and any word it wins is doomed
+    // (spec §4.2). On a writeback-stalled cycle the wire is reset at the
+    // next tick's top and re-driven from the still-pending opcoll output —
+    // idempotent.
     if (const auto& dispatched = opcoll_->current_output()) {
         if (dispatched->decoded.target_unit == ExecUnit::SYSTEM &&
             dispatched->trace.is_ecall) {
@@ -1488,6 +1492,11 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
         set_warp(pending->warp_id, WarpTraceState::DECODE_PENDING, WarpRestReason::NONE,
                  pending->pc, pending->decoded.raw, pending->decoded.target_unit,
                  pending->decoded.rd);
+    }
+    if (const auto* rank = decode_->current_rank_entry()) {
+        set_warp(rank->warp_id, WarpTraceState::DECODE_PENDING, WarpRestReason::NONE,
+                 rank->pc, rank->decoded.raw, rank->decoded.target_unit,
+                 rank->decoded.rd);
     }
 
     if (const auto* issue = opcoll_->current_instruction()) {

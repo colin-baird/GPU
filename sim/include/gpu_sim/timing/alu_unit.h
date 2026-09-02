@@ -6,6 +6,7 @@
 #include "gpu_sim/timing/branch_shadow_tracker.h"
 #include "gpu_sim/timing/reg.h"
 #include "gpu_sim/stats.h"
+#include <array>
 #include <optional>
 
 namespace gpu_sim {
@@ -212,26 +213,40 @@ private:
     // Test-only override; when set, evaluate() reads it into next_redirect_.
     std::optional<RedirectRequest> redirect_override_;  // test-only-override
 
-    // JOIN multi-merge iterative drain (spec sec 2.6 / 4.2). A JOIN_MERGE that
-    // drains N parked-group stack entries models N sequential pops of the
-    // RAM-backed per-warp reconvergence stack, so the ALU holds the resolve for
-    // N-1 extra cycles: join_merges is counted (and, for N>=2, the shadow-clear
-    // is DEFERRED) on the first resolve cycle, then join_drain_remaining_ counts
-    // down one entry per cycle and note_resolved_correctly() clears the shadow
-    // on the final pop. N<=1 (every non-ragged merge) arms nothing and is
-    // bit-identical to the pre-drain single-cycle merge.
+    // The per-warp reconvergence-stack drain walks and redirect slots (spec
+    // sec 2.6 / 4.2). A JOIN whose resolve pops a spent run of N >= 2 entries
+    // models the RAM-backed per-warp stack's N sequential pops: the resolve
+    // cycle takes the first, and the warp's walk owes the remaining N-1, one
+    // per unfrozen cycle (`walk_left_`). A merge-ending walk clears the
+    // warp's branch shadow on its final pop; a switch-ending walk
+    // (`walk_switch_`, target `walk_pc_`) instead loads the warp's REGISTERED
+    // redirect slot (`slot_valid_` / `slot_pc_`) on that pop, and the slot
+    // presents on the single redirect channel the cycle after — behind the
+    // ALU's own resolve-cycle redirect, lowest warp index first — holding
+    // until granted. The shadow stays set across the whole walk and the
+    // slot's wait; the front end's registered apply of the granted redirect
+    // is what clears it. Walks are per warp, so two warps' drains never
+    // contend and a second multi-merge arriving during another warp's walk
+    // is charged its full run. N <= 1 (every non-ragged merge, and a
+    // merge-then-switch of a single spent entry) arms nothing and resolves
+    // in the one EX3 cycle.
     //
-    // These two Regs are NOT enrolled in register_state (so commit_all() does
+    // These Regs are NOT enrolled in register_state (so commit_all() does
     // not touch them) and are committed UNCONDITIONALLY by commit(), ahead of
-    // its freeze self-gate. That is deliberate: the drain's ADVANCE is
+    // its freeze self-gate. That is deliberate: the walk's ADVANCE is
     // separately gated on frozen_this_cycle_ inside evaluate() (so it freezes
-    // in lockstep with the rest of the pipeline), while committing the Reg
-    // unconditionally is what lets the first-cycle arm SURVIVE a freeze that
-    // coincides with the JOIN's resolve cycle -- a freeze-gated commit_all()
-    // would drop the staged arm and hang the warp. evaluate() re-derives next_
-    // from current_ every cycle, so no seed_next() is required.
-    Reg<uint32_t> join_drain_remaining_{0};  // timing-naming-allow: committed unconditionally by commit() (see member comment), deliberately NOT enrolled in register_state so the freeze-gated commit_all() cannot drop the first-cycle drain arm
-    Reg<uint32_t> join_drain_warp_{0};  // timing-naming-allow: companion to join_drain_remaining_; unconditional commit, see member comment
+    // in lockstep with the rest of the pipeline) and the slot's grant is not
+    // gated at all (the front end that consumes it is outside the freeze
+    // domain), while committing the Regs unconditionally is what lets the
+    // first-cycle arm SURVIVE a freeze that coincides with the JOIN's resolve
+    // cycle -- a freeze-gated commit_all() would drop the staged arm and hang
+    // the warp. evaluate() re-derives next_ from current_ every cycle, so no
+    // seed_next() is required.
+    Reg<std::array<uint32_t, MAX_WARPS>> walk_left_;  // timing-naming-allow: committed unconditionally by commit() (see member comment), deliberately NOT enrolled in register_state so the freeze-gated commit_all() cannot drop the first-cycle walk arm
+    Reg<std::array<bool, MAX_WARPS>> walk_switch_;    // timing-naming-allow: companion to walk_left_; unconditional commit, see member comment
+    Reg<std::array<uint32_t, MAX_WARPS>> walk_pc_;    // timing-naming-allow: companion to walk_left_; unconditional commit, see member comment
+    Reg<std::array<bool, MAX_WARPS>> slot_valid_;     // timing-naming-allow: the per-warp redirect slot; unconditional commit, see member comment
+    Reg<std::array<uint32_t, MAX_WARPS>> slot_pc_;    // timing-naming-allow: companion to slot_valid_; unconditional commit, see member comment
 
     // Once-per-branch dedup for the side-effects above reads
     // `wb_arbiter_->current_was_frozen_last_cycle()` — a REGISTERED backward

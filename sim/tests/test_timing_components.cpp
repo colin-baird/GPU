@@ -95,12 +95,11 @@ TEST_CASE("FetchStage: redirect flushes buffered state for a warp", "[timing]") 
     warps[0].commit();
 
     REQUIRE(fetch.current_output().has_value());
-    // The redirect is COMBINATIONAL-backward and applied at the top of
-    // evaluate() (not commit()). Drive the same flush by setting the redirect
-    // override and running an evaluate()/commit() pair — exactly how production
-    // code applies a redirect (fetch reads alu->next_redirect() at the top of
-    // its evaluate()). evaluate() applies the flush; commit() flips the
-    // (now-empty) output register.
+    // The redirect is COMBINATIONAL-backward out of the ALU and REGISTERED
+    // once at the front end's boundary (spec §4.2): the cycle the override
+    // stands, fetch only captures it — nothing is flushed, the PC is not
+    // written — and the flush lands on the following cycle from the
+    // registered copy. Cycle A: the transient is driven and captured.
     fetch.set_redirect_request_override(true, 0, 16);
     flush_wire.reset();
     warps[0].seed_next();
@@ -109,10 +108,39 @@ TEST_CASE("FetchStage: redirect flushes buffered state for a warp", "[timing]") 
     warps[0].instr_buffer.commit(flush_wire.value()[0]);
     warps[0].commit();
     fetch.clear_redirect_request_override();
+    REQUIRE(warps[0].pc_.current() == 4);   // the sequential guess, untouched
+    REQUIRE_FALSE(warps[0].instr_buffer.is_empty());
+    REQUIRE_FALSE(flush_wire.value()[0]);
 
-    REQUIRE_FALSE(fetch.current_output().has_value());
+    // Cycle B: the registered redirect applies — PC written, buffer flushed.
+    // The scan does not see the transient, so the warp is still picked this
+    // cycle from its stale PC (4): that word stands in the register but is
+    // doomed, never live.
+    flush_wire.reset();
+    warps[0].seed_next();
+    fetch.evaluate();
+    fetch.commit();
+    warps[0].instr_buffer.commit(flush_wire.value()[0]);
+    warps[0].commit();
+
     REQUIRE(warps[0].pc_.current() == 16);
     REQUIRE(warps[0].instr_buffer.is_empty());
+    REQUIRE(fetch.current_output().has_value());
+    REQUIRE(fetch.current_output()->pc == 4);
+    REQUIRE_FALSE(fetch.current_output_live());
+
+    // Cycle C: the doomed word leaves the register and the first fetch from
+    // the redirect target issues.
+    flush_wire.reset();
+    warps[0].seed_next();
+    fetch.evaluate();
+    fetch.commit();
+    warps[0].instr_buffer.commit(flush_wire.value()[0]);
+    warps[0].commit();
+    REQUIRE(stats.fetch_doomed_words == 1);
+    REQUIRE(fetch.current_output().has_value());
+    REQUIRE(fetch.current_output()->pc == 16);
+    REQUIRE(fetch.current_output_live());
 }
 
 TEST_CASE("FetchStage: backward branch prediction steers the warp PC", "[timing]") {
@@ -126,15 +154,49 @@ TEST_CASE("FetchStage: backward branch prediction steers the warp PC", "[timing]
     warps[0].reset(0x100);
 
     FetchStage fetch(1, warps.data(), imem, predictor, stats);
-    warps[0].seed_next();
-    fetch.evaluate();
-    fetch.commit();
-    warps[0].commit();
+    auto tick = [&]() {
+        warps[0].seed_next();
+        fetch.evaluate();
+        fetch.commit();
+        warps[0].commit();
+    };
 
+    // Cycle 1: the branch word is fetched; the PC takes the sequential guess
+    // (spec §4.2) — the word is not available in the cycle its fetch is
+    // decided.
+    tick();
     REQUIRE(fetch.current_output().has_value());
     REQUIRE(fetch.current_output()->prediction.predicted_taken);
     REQUIRE(fetch.current_output()->prediction.predicted_target == 0x0F8);
+    REQUIRE(warps[0].pc_.current() == 0x104);
+
+    // Cycle 2: the word stands in the register (its arrival is captured);
+    // the warp is re-picked off the guess (0x104) — that word is dead.
+    tick();
+    REQUIRE(warps[0].pc_.current() == 0x108);
+    REQUIRE(fetch.current_output()->pc == 0x104);
+
+    // Cycle 3: the arrival rank writes the predicted target; the second
+    // guess (0x108) is fetched and is dead too; the word from cycle 2 is
+    // squashed here.
+    tick();
     REQUIRE(warps[0].pc_.current() == 0x0F8);
+    REQUIRE_FALSE(fetch.current_output_live());
+    REQUIRE(stats.fetch_squashed_words == 1);
+
+    // Cycle 4: the target is fetched and stands live from this edge; the
+    // cycle-3 guess is squashed.
+    tick();
+    REQUIRE(fetch.current_output()->pc == 0x0F8);
+    REQUIRE(fetch.current_output_live());
+    REQUIRE(stats.fetch_squashed_words == 2);
+
+    // Cycle 5: sequential streaming resumes from the target; nothing else
+    // is squashed.
+    tick();
+    REQUIRE(fetch.current_output()->pc == 0x0FC);
+    REQUIRE(fetch.current_output_live());
+    REQUIRE(stats.fetch_squashed_words == 2);
 }
 
 TEST_CASE("DecodeStage: EBREAK enrolls into the buffer like any instruction",
@@ -161,11 +223,20 @@ TEST_CASE("DecodeStage: EBREAK enrolls into the buffer like any instruction",
     warps[0].commit();
 
     DecodeStage decode(warps.data(), fetch);
+    // Decode is one registered rank (spec §4.2): the first cycle loads the
+    // word into the rank, the second pushes it. decode.evaluate() stages
+    // the push via instr_buffer.stage_push(); the per-warp commit (driven
+    // from TimingModel::tick() in production) applies it. Drive it directly
+    // here.
+    decode.seed_next();
     decode.evaluate();
     decode.commit();
-    // decode.evaluate() stages the push via instr_buffer.stage_push(); the
-    // per-warp commit (driven from TimingModel::tick() in production) applies
-    // it. Drive it directly here.
+    warps[0].instr_buffer.commit();
+    REQUIRE(warps[0].instr_buffer.is_empty());
+    REQUIRE(decode.current_rank_warp() == std::optional<uint32_t>(0));
+    decode.seed_next();
+    decode.evaluate();
+    decode.commit();
     warps[0].instr_buffer.commit();
 
     // The EBREAK is now a normal buffer entry — no side-channel, no special
@@ -196,15 +267,21 @@ TEST_CASE("DecodeStage: redirect drops carried-forward pending decode", "[timing
 
     DecodeStage decode(warps.data(), fetch);
     // The buffer-full check lives in decode.evaluate() (not decode.commit()).
-    // Fill the buffer BEFORE decode.evaluate() so the staged push fails and
-    // pending carries forward in next_pending_ — the exact state a mispredict
-    // redirect must invalidate.
+    // Fill the buffer BEFORE the rank's push cycle so the push is refused
+    // and the entry moves into the pending slot — the exact state a
+    // mispredict redirect must invalidate. The first decode cycle only loads
+    // the rank (spec §4.2); the second is the refused push.
     warps[0].instr_buffer.push(BufferEntry{});
     warps[0].instr_buffer.push(BufferEntry{});
     decode.seed_next();
     decode.evaluate();
     decode.commit();
-    REQUIRE(decode.current_pending_warp().has_value());  // carried forward
+    REQUIRE(decode.current_rank_warp().has_value());
+    REQUIRE_FALSE(decode.current_pending_warp().has_value());
+    decode.seed_next();
+    decode.evaluate();
+    decode.commit();
+    REQUIRE(decode.current_pending_warp().has_value());  // refused, pending
     REQUIRE(warps[0].instr_buffer.size() == 2);
 
     // Clear the fetch output so the invalidating decode.evaluate() does not
@@ -220,10 +297,11 @@ TEST_CASE("DecodeStage: redirect drops carried-forward pending decode", "[timing
     warps[0].commit();
     REQUIRE_FALSE(fetch.current_output().has_value());
 
-    // The redirect-invalidate runs at the top of evaluate() (reading the ALU's
-    // COMBINATIONAL-backward next_redirect(), here driven by the test
-    // override). It drops the carried-forward next_pending_ entry for the
-    // redirected warp before commit() would push it.
+    // The redirect-invalidate runs at the top of evaluate(), reading the
+    // redirect the front end registered last cycle (fetch's
+    // current_redirect(), here driven by the test override, which stands in
+    // for the registered copy and so applies THIS cycle). It drops the
+    // pending entry for the redirected warp before commit() would push it.
     decode.set_redirect_request_override(true, 0);
     decode.seed_next();
     decode.evaluate();
