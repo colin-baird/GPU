@@ -271,6 +271,7 @@ int run_real(const Options& opt, const PrefillArgs& ga) {
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;
     config.fpga_clock_mhz = opt.fpga_clock_mhz;
+    apply_sim_overrides(config, opt);
     config.validate();
     FunctionalModel model(config);
     load_data(model, bin, AB);
@@ -661,6 +662,7 @@ int run_synth(const Options& opt, const PrefillArgs& ga) {
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;
     config.fpga_clock_mhz = opt.fpga_clock_mhz;
+    apply_sim_overrides(config, opt);
     config.validate();
     FunctionalModel model(config);
     load_lookup_table(model, SFU_IMAGE_PATH);

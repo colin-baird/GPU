@@ -56,6 +56,9 @@ bool MultiSmMachine::tick() {
             finished_[s] = true;
         }
     }
+    // The shared fabric advances through the cycle every SM just ticked:
+    // its AXI-domain ticks see the commands every SM pushed at this edge.
+    if (fabric_ != nullptr) fabric_->tick_after_sm_cycle();
 
     // 3. The join's registered ranks: the node over last cycle's captured
     //    planes, then the capture of this cycle's, then each export face.

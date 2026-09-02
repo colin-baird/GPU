@@ -3,11 +3,13 @@
 #include "runner/memory_dump.h"
 #include "gpu_sim/elf_loader.h"
 #include "gpu_sim/functional/memory.h"
+#include "gpu_sim/timing/hbm_f2.h"
 #include "gpu_sim/timing/mem_port_splitter.h"
 #include "gpu_sim/timing/multi_sm_machine.h"
 #include "gpu_sim/timing/timing_model.h"
 #include "gpu_sim/timing/timing_trace.h"
 #include "gpu_sim/stats.h"
+#include <chrono>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -378,6 +380,18 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
     // SM 0 only.
     std::vector<std::unique_ptr<TimingSmContext>> contexts;
     contexts.reserve(num_sms);
+    // The F2 HBM path's fabric is shared by every SM's channels and stepped
+    // by the machine once per cycle after every SM; a single SM's splitter
+    // builds and steps its own.
+    std::shared_ptr<HbmFabric> hbm_fabric;
+    if (num_sms > 1 && config.memory_backend == "hbm_f2") {
+        try {
+            hbm_fabric = std::make_shared<HbmFabric>(config);
+        } catch (const std::exception& e) {
+            std::cerr << "Config error: " << e.what() << "\n";
+            return runner_exit::LOAD_CONFIG;
+        }
+    }
     for (uint32_t sm = 0; sm < num_sms; ++sm) {
         auto ctx = std::make_unique<TimingSmContext>();
         const int status = build_model(sm, ctx->config, ctx->model);
@@ -392,7 +406,7 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
         }
         if (num_sms > 1) {
             try {
-                ctx->memory = make_external_memory(ctx->config, ctx->stats);
+                ctx->memory = make_external_memory(ctx->config, ctx->stats, hbm_fabric);
             } catch (const std::exception& e) {
                 std::cerr << "Config error: " << e.what() << "\n";
                 return runner_exit::LOAD_CONFIG;
@@ -427,7 +441,11 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
             slots[sm].stats = &contexts[sm]->stats;
         }
         MultiSmMachine machine(std::move(slots));
+        machine.set_fabric(hbm_fabric.get());
+        const auto wall_start = std::chrono::steady_clock::now();
         const MultiSmMachine::Status status = machine.run(max_cycles);
+        const double wall_seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - wall_start).count();
         if (status == MultiSmMachine::Status::Panicked) {
             // A panic on any SM halts the whole launch (spec §4.8.1); the
             // faulting SM drained alone and the others stopped where they were.
@@ -441,15 +459,30 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
         // number a concurrent multi-SM machine reports. The per-SM reports
         // follow, each SM's cycles being the machine cycle it reached DONE.
         std::cout << "=== Machine: " << num_sms << " SMs in lockstep ===\n";
+        // The wall clock per simulated machine cycle is the tick cost of the
+        // whole machine — the SMs and, under hbm_f2, the shared fabric's
+        // AXI and DRAM ticks — the number a backend's cost is judged by.
+        const double wall_us_per_cycle =
+            machine.cycle_count() > 0 ? wall_seconds * 1e6 / static_cast<double>(machine.cycle_count())
+                                      : 0.0;
         if (json_output) {
             std::cout << "{\n  \"machine_total_cycles\": " << machine.cycle_count()
                       << ",\n  \"num_sms\": " << num_sms
                       << ",\n  \"gbarrier_releases\": " << machine.node().release_count()
-                      << "\n}\n";
+                      << ",\n  \"wall_seconds\": " << wall_seconds
+                      << ",\n  \"wall_us_per_cycle\": " << wall_us_per_cycle;
+            if (hbm_fabric) {
+                std::cout << ",\n";
+                hbm_fabric->report_json(std::cout);
+            }
+            std::cout << "\n}\n";
         } else {
             std::cout << "Total cycles:              " << machine.cycle_count() << "\n";
-            std::cout << "Grid-barrier releases:     " << machine.node().release_count()
-                      << "\n\n";
+            std::cout << "Grid-barrier releases:     " << machine.node().release_count() << "\n";
+            std::cout << "Wall time:                 " << wall_seconds << " s ("
+                      << wall_us_per_cycle << " us/cycle)\n";
+            if (hbm_fabric) hbm_fabric->report(std::cout);
+            std::cout << "\n";
         }
     }
 

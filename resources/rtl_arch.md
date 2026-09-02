@@ -5154,8 +5154,11 @@ F2 memory path's seam: upstream an exact §5.6.1 Avalon-MM slave (the mirror of 
 `mem_port_splitter` downstream channel plane, in the SM's clock domain), downstream an AXI3 master
 in the AXI port's domain (the deployment target's HBM pseudo-channel port at up to 450 MHz).
 Nothing above the seam changes — the splitter, `mem_bus_wrapper` and `lsu_mem_if` are unaware the
-attach is AXI. **NO SIM COUNTERPART** (the splitter posture, one seam further down): the
-reference is the documented contract A-I1..A-I7, exercised by `tb/mem_common/axi3_slave.h`.
+attach is AXI. The reference is the documented contract A-I1..A-I7, exercised by
+`tb/mem_common/axi3_slave.h`; the C++ timing model carries the same contract as the `hbm_f2`
+backend's per-channel `HbmF2Channel` (spec §5.6's *F2 HBM path in the simulator*), which pins the
+crossings' arithmetic and the bridge's admission rules cycle for cycle — the composed RTL gates
+still compare memory images, not cycles.
 
 | Contract point | Value |
 |---|---|

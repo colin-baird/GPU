@@ -398,10 +398,94 @@ void SimConfig::validate() const {
         throw std::invalid_argument(
             "mem_splitter_max_outstanding_writes must be >= mem_channels_per_sm and >= 1");
     }
-    if (memory_backend != "fixed" && memory_backend != "dramsim3") {
+    if (memory_backend != "fixed" && memory_backend != "dramsim3" &&
+        memory_backend != "hbm_f2") {
         throw std::invalid_argument(
-            "memory_backend must be one of {\"fixed\", \"dramsim3\"} (got \"" +
+            "memory_backend must be one of {\"fixed\", \"dramsim3\", \"hbm_f2\"} (got \"" +
             memory_backend + "\")");
+    }
+    if (axi_clock_mhz <= 0.0) {
+        throw std::invalid_argument("axi_clock_mhz must be > 0");
+    }
+    if (hbm_fabric_model != "dramsim3" && hbm_fabric_model != "axi_fixed") {
+        throw std::invalid_argument(
+            "hbm_fabric_model must be one of {\"dramsim3\", \"axi_fixed\"} (got \"" +
+            hbm_fabric_model + "\")");
+    }
+    if (hbm_slice_map != "local" && hbm_slice_map != "identity") {
+        throw std::invalid_argument(
+            "hbm_slice_map must be one of {\"local\", \"identity\"} (got \"" +
+            hbm_slice_map + "\")");
+    }
+    if (hbm_channels_per_sm < 1 || hbm_channels_per_sm > 32 ||
+        !is_power_of_two(hbm_channels_per_sm)) {
+        throw std::invalid_argument(
+            "hbm_channels_per_sm must be a power of two in [1, 32]");
+    }
+    if (hbm_dram_channels < 1 || hbm_dram_channels > 32 ||
+        !is_power_of_two(hbm_dram_channels)) {
+        throw std::invalid_argument(
+            "hbm_dram_channels must be a power of two in [1, 32]");
+    }
+    if (hbm_reg_slice_axi > 1) {
+        throw std::invalid_argument("hbm_reg_slice_axi must be 0 or 1");
+    }
+    if (hbm_bridge_ar_depth < 1 || hbm_bridge_aw_depth < 1 || hbm_bridge_w_depth < 1) {
+        throw std::invalid_argument("hbm_bridge_*_depth must be >= 1");
+    }
+    if (hbm_cdc_latency_cycles < 2) {
+        throw std::invalid_argument(
+            "hbm_cdc_latency_cycles must be >= 2 (the synchronizer's two edges)");
+    }
+    if (memory_backend == "hbm_f2") {
+        uint32_t line_bits = 0;
+        while ((1u << line_bits) < cache_line_size_bytes) ++line_bits;
+        uint32_t sel_bits = 0;
+        while ((1u << sel_bits) < hbm_channels_per_sm) ++sel_bits;
+        if (hbm_ch_sel_lsb < line_bits) {
+            throw std::invalid_argument(
+                "hbm_ch_sel_lsb must be >= log2(cache_line_size_bytes)");
+        }
+        if (hbm_ch_sel_lsb + sel_bits > 32) {
+            throw std::invalid_argument(
+                "hbm_ch_sel_lsb + log2(hbm_channels_per_sm) must be <= 32");
+        }
+        if (cache_line_size_bytes / dramsim3_bytes_per_burst > 16) {
+            throw std::invalid_argument(
+                "hbm_f2: a line must be at most 16 beats (the AXI3 burst cap)");
+        }
+        if (mem_splitter_max_outstanding_writes < hbm_channels_per_sm) {
+            throw std::invalid_argument(
+                "mem_splitter_max_outstanding_writes must be >= hbm_channels_per_sm");
+        }
+        // Every pseudo-channel the slice map names must exist in the engine.
+        uint32_t max_pc = 0;
+        if (hbm_slice_map == "identity") {
+            max_pc = hbm_channels_per_sm * 2 - 1;
+        } else {
+            for (uint32_t s = 0; s < num_sms; ++s) {
+                const uint32_t pc = (hbm_channels_per_sm * s + hbm_channels_per_sm - 1) % 32u;
+                if (pc > max_pc) max_pc = pc;
+            }
+        }
+        if (max_pc >= hbm_dram_channels) {
+            throw std::invalid_argument(
+                "hbm_dram_channels (" + std::to_string(hbm_dram_channels) +
+                ") must exceed the highest pseudo-channel the slice map names (" +
+                std::to_string(max_pc) + ")");
+        }
+        if (hbm_fabric_model == "dramsim3") {
+            if (hbm_config_path.empty()) {
+                throw std::invalid_argument(
+                    "memory_backend=\"hbm_f2\" with hbm_fabric_model=\"dramsim3\" "
+                    "requires a non-empty hbm_config_path");
+            }
+#ifndef GPU_SIM_USE_DRAMSIM3
+            throw std::invalid_argument(
+                "memory_backend=\"hbm_f2\" with hbm_fabric_model=\"dramsim3\" requires "
+                "the simulator to be built with -DGPU_SIM_USE_DRAMSIM3=ON (currently OFF)");
+#endif
+        }
     }
     if (fpga_clock_mhz <= 0.0) {
         throw std::invalid_argument("fpga_clock_mhz must be > 0");
@@ -465,6 +549,8 @@ SimConfig SimConfig::from_json(const std::string& path) {
     }
 
     SimConfig config;
+    bool fpga_named = false;
+    bool dram_named = false;
     std::string line;
     while (std::getline(file, line)) {
         line = trim(line);
@@ -502,6 +588,9 @@ SimConfig SimConfig::from_json(const std::string& path) {
         if (key == "l1_bank_packing") { config.l1_bank_packing = val; continue; }
         if (key == "dramsim3_config_path") { config.dramsim3_config_path = val; continue; }
         if (key == "dramsim3_output_dir") { config.dramsim3_output_dir = val; continue; }
+        if (key == "hbm_config_path") { config.hbm_config_path = val; continue; }
+        if (key == "hbm_fabric_model") { config.hbm_fabric_model = val; continue; }
+        if (key == "hbm_slice_map") { config.hbm_slice_map = val; continue; }
         // List fields (comma-separated; a JSON array's brackets are tolerated)
         if (key == "mem_channel_latency_cycles") {
             config.mem_channel_latency_cycles = parse_uint_list(key, val);
@@ -509,7 +598,7 @@ SimConfig SimConfig::from_json(const std::string& path) {
         }
 
         // Floating-point fields
-        if (key == "fpga_clock_mhz" || key == "dram_clock_mhz") {
+        if (key == "fpga_clock_mhz" || key == "dram_clock_mhz" || key == "axi_clock_mhz") {
             double d;
             try {
                 d = std::stod(val);
@@ -517,8 +606,9 @@ SimConfig SimConfig::from_json(const std::string& path) {
                 throw std::invalid_argument(
                     "Invalid numeric value for \"" + key + "\": " + val);
             }
-            if (key == "fpga_clock_mhz") config.fpga_clock_mhz = d;
-            else config.dram_clock_mhz = d;
+            if (key == "fpga_clock_mhz") { config.fpga_clock_mhz = d; fpga_named = true; }
+            else if (key == "dram_clock_mhz") { config.dram_clock_mhz = d; dram_named = true; }
+            else config.axi_clock_mhz = d;
             continue;
         }
 
@@ -536,6 +626,21 @@ SimConfig SimConfig::from_json(const std::string& path) {
         // it 0..num_sms-1 itself, and every other backend straps it — an
         // external value would be silently overwritten.
         else if (key == "num_sms") config.num_sms = num;
+        else if (key == "hbm_channels_per_sm") config.hbm_channels_per_sm = num;
+        else if (key == "hbm_ch_sel_lsb") config.hbm_ch_sel_lsb = num;
+        else if (key == "hbm_dram_channels") config.hbm_dram_channels = num;
+        else if (key == "hbm_reg_slice_axi") config.hbm_reg_slice_axi = num;
+        else if (key == "hbm_bridge_ar_depth") config.hbm_bridge_ar_depth = num;
+        else if (key == "hbm_bridge_aw_depth") config.hbm_bridge_aw_depth = num;
+        else if (key == "hbm_bridge_w_depth") config.hbm_bridge_w_depth = num;
+        else if (key == "hbm_cdc_latency_cycles") config.hbm_cdc_latency_cycles = num;
+        else if (key == "hbm_ip_read_latency_axi") config.hbm_ip_read_latency_axi = num;
+        else if (key == "hbm_ip_write_resp_latency_axi") config.hbm_ip_write_resp_latency_axi = num;
+        else if (key == "hbm_xbar_nonlocal_penalty_axi") config.hbm_xbar_nonlocal_penalty_axi = num;
+        else if (key == "hbm_axi_fixed_read_latency_axi") config.hbm_axi_fixed_read_latency_axi = num;
+        else if (key == "hbm_axi_fixed_read_skew_axi") config.hbm_axi_fixed_read_skew_axi = num;
+        else if (key == "hbm_axi_fixed_bresp_latency_axi") config.hbm_axi_fixed_bresp_latency_axi = num;
+        else if (key == "hbm_axi_fixed_bresp_skew_axi") config.hbm_axi_fixed_bresp_skew_axi = num;
         else if (key == "instruction_mem_size_bytes") config.instruction_mem_size_bytes = num;
         else if (key == "instruction_buffer_depth") config.instruction_buffer_depth = num;
         else if (key == "divergence_stack_depth") config.divergence_stack_depth = num;
@@ -587,10 +692,19 @@ SimConfig SimConfig::from_json(const std::string& path) {
         else if (key == "arg5") config.kernel_args[5] = num;
     }
 
+    config.apply_hbm_f2_clock_defaults(fpga_named, dram_named);
     return config;
 }
 
+void SimConfig::apply_hbm_f2_clock_defaults(bool fpga_named, bool dram_named) {
+    if (memory_backend != "hbm_f2") return;
+    if (!fpga_named) fpga_clock_mhz = 250.0;
+    if (!dram_named) dram_clock_mhz = 900.0;
+}
+
 void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
+    bool fpga_named = false;
+    bool dram_named = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg.substr(0, 2) != "--") continue;
@@ -623,13 +737,16 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
         if (key == "l1_bank_packing") { l1_bank_packing = val; continue; }
         if (key == "dramsim3_config_path") { dramsim3_config_path = val; continue; }
         if (key == "dramsim3_output_dir") { dramsim3_output_dir = val; continue; }
+        if (key == "hbm_config_path") { hbm_config_path = val; continue; }
+        if (key == "hbm_fabric_model") { hbm_fabric_model = val; continue; }
+        if (key == "hbm_slice_map") { hbm_slice_map = val; continue; }
         if (key == "mem_channel_latency_cycles") {
             mem_channel_latency_cycles = parse_uint_list(key, val);
             continue;
         }
 
         // Floating-point fields
-        if (key == "fpga_clock_mhz" || key == "dram_clock_mhz") {
+        if (key == "fpga_clock_mhz" || key == "dram_clock_mhz" || key == "axi_clock_mhz") {
             double d;
             try {
                 d = std::stod(val);
@@ -637,8 +754,9 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
                 throw std::invalid_argument(
                     "Invalid numeric value for --" + key + ": " + val);
             }
-            if (key == "fpga_clock_mhz") fpga_clock_mhz = d;
-            else dram_clock_mhz = d;
+            if (key == "fpga_clock_mhz") { fpga_clock_mhz = d; fpga_named = true; }
+            else if (key == "dram_clock_mhz") { dram_clock_mhz = d; dram_named = true; }
+            else axi_clock_mhz = d;
             continue;
         }
 
@@ -692,6 +810,21 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
             {"dramsim3_request_fifo_depth", &dramsim3_request_fifo_depth},
             {"dramsim3_bytes_per_burst", &dramsim3_bytes_per_burst},
             {"dramsim3_write_commit_latency_tck", &dramsim3_write_commit_latency_tck},
+            {"hbm_channels_per_sm", &hbm_channels_per_sm},
+            {"hbm_ch_sel_lsb", &hbm_ch_sel_lsb},
+            {"hbm_dram_channels", &hbm_dram_channels},
+            {"hbm_reg_slice_axi", &hbm_reg_slice_axi},
+            {"hbm_bridge_ar_depth", &hbm_bridge_ar_depth},
+            {"hbm_bridge_aw_depth", &hbm_bridge_aw_depth},
+            {"hbm_bridge_w_depth", &hbm_bridge_w_depth},
+            {"hbm_cdc_latency_cycles", &hbm_cdc_latency_cycles},
+            {"hbm_ip_read_latency_axi", &hbm_ip_read_latency_axi},
+            {"hbm_ip_write_resp_latency_axi", &hbm_ip_write_resp_latency_axi},
+            {"hbm_xbar_nonlocal_penalty_axi", &hbm_xbar_nonlocal_penalty_axi},
+            {"hbm_axi_fixed_read_latency_axi", &hbm_axi_fixed_read_latency_axi},
+            {"hbm_axi_fixed_read_skew_axi", &hbm_axi_fixed_read_skew_axi},
+            {"hbm_axi_fixed_bresp_latency_axi", &hbm_axi_fixed_bresp_latency_axi},
+            {"hbm_axi_fixed_bresp_skew_axi", &hbm_axi_fixed_bresp_skew_axi},
             {"start_pc", &start_pc},
             {"divergence_stack_depth", &divergence_stack_depth},
             {"arg0", &kernel_args[0]},
@@ -714,6 +847,7 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
                 "Invalid numeric value for --" + key + ": " + val);
         }
     }
+    apply_hbm_f2_clock_defaults(fpga_named, dram_named);
 }
 
 } // namespace gpu_sim

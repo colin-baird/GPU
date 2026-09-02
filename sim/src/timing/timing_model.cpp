@@ -1315,7 +1315,13 @@ bool TimingModel::tick() {
     }
     record_cycle_trace(panic_triggered_this_tick);
 
-    if (all_warps_done() && pipeline_drained()) {
+    // §6.5's DONE at soc scope: the SM's own drain (pipeline_drained reads
+    // the port's SM-face idle) AND the port seam's — posted writes past the
+    // seam completed. A single-port backend's seam idle is its idle, so the
+    // single-SM attach is unchanged; behind a splitter this is the term the
+    // multi-SM machine reads too, so a lone SM over the F2 path drains the
+    // same way the CL core's DONE join does.
+    if (all_warps_done() && pipeline_drained() && mem_if_->current_port_idle()) {
         return false;
     }
 

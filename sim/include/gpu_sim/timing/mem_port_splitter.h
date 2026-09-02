@@ -13,6 +13,8 @@
 
 namespace gpu_sim {
 
+class HbmFabric;
+
 // The per-SM external-memory port splitter (spec §6.8's RTL note, the seam
 // `soc_top` places between each SM's single §5.6.1 master and its
 // NUM_CHANNELS channel planes). Sits behind the same `ExternalMemoryInterface`
@@ -134,6 +136,12 @@ public:
     void keep_channel_configs(std::vector<std::unique_ptr<SimConfig>> configs) {
         channel_configs_ = std::move(configs);
     }
+    // The F2 HBM fabric the channels share (timing/hbm_f2.h). A splitter
+    // that built the fabric itself — the single-SM attach, where no machine
+    // exists to step it — steps it after its channels' halves each cycle;
+    // a fabric handed in by the multi-SM driver is stepped by the machine.
+    void attach_fabric(std::shared_ptr<HbmFabric> fabric, bool step_it);
+    HbmFabric* fabric() const { return fabric_.get(); }  // timing-naming-allow: the shared fabric, not a value
 
 private:
     // A read's place in the issue-order record: the channel it went to and
@@ -165,8 +173,10 @@ private:
     uint32_t sel_shift_;      // config: line_addr >> sel_shift_ yields the channel field
     uint32_t sel_mask_;       // config
 
-    // Declared before the channels so it is destroyed after them.
+    // Declared before the channels so they are destroyed after them.
     std::vector<std::unique_ptr<SimConfig>> channel_configs_;         // config
+    std::shared_ptr<HbmFabric> fabric_;                               // config: the shared F2 fabric, when the channels are its
+    bool step_fabric_ = false;                                        // config
     std::vector<std::unique_ptr<ExternalMemoryInterface>> channels_;  // config: the owned channel backends
     // Per-channel completion queues and CDC request FIFOs, owned here so a
     // channel's cross-stage traffic commits with the splitter (the
@@ -208,7 +218,14 @@ private:
 // stats under `dramsim3_output_dir` suffixed with the SM and channel index,
 // as the Verilated harness does. The returned single-port DRAMSim3 backend
 // still needs its CDC request FIFO wired by the owner (TimingModel).
-std::unique_ptr<ExternalMemoryInterface> make_external_memory(const SimConfig& config,
-                                                              Stats& stats);
+//
+// The "hbm_f2" backend is the exception to the single-SM rule: the F2 CL
+// core carries the splitter and the bridges at every SM count, so the
+// factory builds the splitter over `hbm_channels_per_sm` `HbmF2Channel`s at
+// any count, over `shared_fabric` when the multi-SM driver hands one in
+// (the driver then steps it) and over a fabric of its own otherwise.
+std::unique_ptr<ExternalMemoryInterface> make_external_memory(
+    const SimConfig& config, Stats& stats,
+    std::shared_ptr<HbmFabric> shared_fabric = nullptr);
 
 } // namespace gpu_sim

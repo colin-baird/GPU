@@ -172,6 +172,24 @@ side of the path is. In practice:
   has not been the binding constraint; a skid on the splitter is the named
   lever if it ever is.
 
+## Simulating it (the C++ perf sim's `hbm_f2` backend)
+
+The memory path above is modeled in the performance simulator as
+`--memory-backend=hbm_f2` (spec §5.6's *F2 HBM path in the simulator*;
+`sim/src/timing/hbm_f2.cpp`): the per-SM splitter over one Avalon→AXI3
+bridge model per channel — the RTL's crossing depths, RAW ring and slice map —
+on one fabric every SM's channels share, with the CL package's register
+slices, the HBM IP's ports and the 32 pseudo-channels as one DRAMSim3 engine
+(`sim/configs/dram/HBM2E_F2_x64_pc.ini`, one 512 MB 64-bit BL-4 channel per
+PC) at 450 / 900 MHz behind a 250 MHz SM clock. The default slice map is the
+committed placement above (SM *s* on PCs 4s..4s+3), so
+`gpu_sim ... --num-sms=8 --memory-backend=hbm_f2` measures the 8-SM shape's
+memory behaviour, per-PC traffic included, ahead of any F2 hour. The two
+numbers only an instance can supply — the controller's own read latency
+beyond the DRAM model's and the crossbar's lateral-link cost — are knobs
+that default to zero (`hbm_ip_read_latency_axi`,
+`hbm_xbar_nonlocal_penalty_axi`; `UNTESTED.md` lists what to calibrate).
+
 ## Simulation caveat: XSIM and the HBM model
 
 The HDK pins its own HBM example test to VCS, on the grounds that XSIM does

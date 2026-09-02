@@ -14,6 +14,12 @@
 #define GPU_INSTR_MEM_BYTES 8192
 #endif
 
+// The compiled-in default for SimConfig::hbm_config_path (the tree's own
+// HBM2e pseudo-channel ini); the build sets it to the source path.
+#ifndef GPU_SIM_HBM_F2_INI_PATH
+#define GPU_SIM_HBM_F2_INI_PATH ""
+#endif
+
 namespace gpu_sim {
 
 // Environment seed for SimConfig::shared_mem_fixed_mapping: true (the
@@ -473,6 +479,67 @@ struct SimConfig {
     // capacity bound, where it stays a safe over-estimate.
     uint32_t    dramsim3_write_commit_latency_tck = 30;
 
+    // ---- The F2 HBM memory path (memory_backend "hbm_f2") ----------------
+    // The deployment target's memory path behind the per-SM port splitter
+    // (spec §5.6.2's simulator mirror, timing/hbm_f2.h): one Avalon->AXI3
+    // bridge model per channel with its two clock crossings, one shared
+    // fabric — the CL package's per-plane register slices, the HBM IP's
+    // ports and the pseudo-channels as one DRAMSim3 engine. Selecting it on
+    // the command line or in a JSON config sets fpga_clock_mhz to 250 and
+    // dram_clock_mhz to 900 (the shell's SM clock and HBM2e's 1800 MT/s)
+    // unless either is named explicitly; the `fixed` and `dramsim3`
+    // defaults above are untouched. The splitter is built at every SM
+    // count, the single-SM CL core included.
+    //
+    // The pseudo-channel model ini (the HBM2e shape: 32 x 512 MB, 64-bit,
+    // BL 4). The compiled-in default is the tree's own file.
+    std::string hbm_config_path = GPU_SIM_HBM_F2_INI_PATH;
+    // "dramsim3" — the pseudo-channels as a DRAMSim3 engine (the deployment
+    // model); "axi_fixed" — a per-port fixed-latency AXI3 slave, the
+    // calibration twin of the Verilated CL core's slave models.
+    std::string hbm_fabric_model = "dramsim3";
+    double      axi_clock_mhz = 450.0;             // the HBM IP's AXI clock
+    // The port splitter's shape on this target: channels per SM and the
+    // address bit the channel field starts at (29 = the 512 MB
+    // pseudo-channel slices, the deployment default; 12 stripes a small
+    // footprint across channels, the local Verilated build's shape).
+    uint32_t    hbm_channels_per_sm = 4;
+    uint32_t    hbm_ch_sel_lsb = 29;
+    // The §5.6.2 slice map: "local" places SM s on pseudo-channels
+    // hbm_channels_per_sm * s + c (the committed deployment placement, both
+    // halves of a channel on the same pseudo-channel); "identity" is the
+    // control plane's reset default, half * channels + c for every SM.
+    std::string hbm_slice_map = "local";
+    // Pseudo-channels the DRAM engine instantiates (a power of two; every
+    // pseudo-channel the slice map names must exist). Fewer channels tick
+    // faster; 32 is the device.
+    uint32_t    hbm_dram_channels = 32;
+    // AXI-domain register slices per direction between the bridge and the
+    // IP (the CL package's one slice per plane); 0 for a bridge wired
+    // straight to a slave, as the Verilated CL core is.
+    uint32_t    hbm_reg_slice_axi = 1;
+    // The bridge's command crossings (rtl/core/avl_axi3_bridge.sv: AR 4,
+    // AW 4, W 8) and the crossing latency in destination cycles (fifo_async:
+    // 2 synchronizer edges + 1 RAM read + 1 capture).
+    uint32_t    hbm_bridge_ar_depth = 4;
+    uint32_t    hbm_bridge_aw_depth = 4;
+    uint32_t    hbm_bridge_w_depth = 8;
+    uint32_t    hbm_cdc_latency_cycles = 4;
+    // UNMEASURED: AXI ticks the HBM controller adds beyond the DRAM
+    // engine's own timing from a returned column to its R beat, and from a
+    // burst's last accepted chunk to its BRESP.
+    uint32_t    hbm_ip_read_latency_axi = 0;
+    uint32_t    hbm_ip_write_resp_latency_axi = 1;
+    // UNMEASURED: the segmented crossbar's lateral-link cost, added to every
+    // command whose pseudo-channel lies outside its port's 4-port segment.
+    uint32_t    hbm_xbar_nonlocal_penalty_axi = 0;
+    // The axi_fixed model's per-port slave: first R beat base + skew * c
+    // AXI ticks after the AR, BRESP base + skew * c after the burst.
+    uint32_t    hbm_axi_fixed_read_latency_axi = 17;
+    uint32_t    hbm_axi_fixed_read_skew_axi = 7;
+    uint32_t    hbm_axi_fixed_bresp_latency_axi = 2;
+    uint32_t    hbm_axi_fixed_bresp_skew_axi = 1;
+
     // Kernel arguments — loaded into x1..x6 of every lane at kernel launch.
     std::array<uint32_t, 6> kernel_args{};
     uint32_t start_pc = 0;
@@ -499,6 +566,12 @@ struct SimConfig {
 
     static SimConfig from_json(const std::string& path);
     void apply_cli_overrides(int argc, char* argv[]);
+
+private:
+    // The hbm_f2 clock rule shared by both parsers: once the backend is
+    // named, an unnamed fpga_clock_mhz becomes 250 and an unnamed
+    // dram_clock_mhz 900.
+    void apply_hbm_f2_clock_defaults(bool fpga_named, bool dram_named);
 };
 
 } // namespace gpu_sim

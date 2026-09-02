@@ -229,6 +229,20 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     out << "Chain close retry cycles:  " << chain_close_retry_cycles << "\n";
     out << "Read screen hold cycles:   " << read_screen_hold_cycles << "\n";
     out << "Port order hold cycles:    " << external_read_order_hold_cycles << "\n";
+    {
+        uint64_t hbm_accesses = 0;
+        for (uint32_t pc = 0; pc < 32; ++pc) hbm_accesses += hbm_pc_reads[pc] + hbm_pc_writes[pc];
+        if (hbm_accesses > 0) {
+            out << "HBM bridge stall cycles:   " << hbm_bridge_stall_cycles
+                << " (RAW hold " << hbm_bridge_raw_hold_cycles << ")\n";
+            out << "HBM non-local accesses:    " << hbm_nonlocal_accesses << "\n";
+            for (uint32_t pc = 0; pc < 32; ++pc) {
+                if (hbm_pc_reads[pc] == 0 && hbm_pc_writes[pc] == 0) continue;
+                out << "  HBM PC " << std::setw(2) << pc << ":              reads=" << hbm_pc_reads[pc]
+                    << " writes=" << hbm_pc_writes[pc] << " beats=" << hbm_pc_beats[pc] << "\n";
+            }
+        }
+    }
     out << "Line port busy cycles:     " << line_port_busy_cycles << "\n";
     out << "Line port wait (fill):     " << line_port_wait_fill_cycles << "\n";
     out << "Line port wait (drain):    " << line_port_wait_drain_cycles << "\n";
@@ -480,6 +494,20 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     out << "  \"external_memory_writes\": " << external_memory_writes << ",\n";
     out << "  \"external_read_latency_total\": " << external_read_latency_total << ",\n";
     out << "  \"external_read_latency_count\": " << external_read_latency_count << ",\n";
+    auto emit_pc_array = [&](const char* name, const std::array<uint64_t, 32>& a) {
+        out << "  \"" << name << "\": [";
+        for (uint32_t pc = 0; pc < 32; ++pc) {
+            if (pc > 0) out << ", ";
+            out << a[pc];
+        }
+        out << "],\n";
+    };
+    emit_pc_array("hbm_pc_reads", hbm_pc_reads);
+    emit_pc_array("hbm_pc_writes", hbm_pc_writes);
+    emit_pc_array("hbm_pc_beats", hbm_pc_beats);
+    out << "  \"hbm_nonlocal_accesses\": " << hbm_nonlocal_accesses << ",\n";
+    out << "  \"hbm_bridge_stall_cycles\": " << hbm_bridge_stall_cycles << ",\n";
+    out << "  \"hbm_bridge_raw_hold_cycles\": " << hbm_bridge_raw_hold_cycles << ",\n";
     out << "  \"total_load_latency\": " << total_load_latency << ",\n";
     out << "  \"total_loads_completed\": " << total_loads_completed << ",\n";
     out << "  \"gather_buffer_stall_cycles\": " << gather_buffer_stall_cycles << ",\n";

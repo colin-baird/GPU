@@ -108,11 +108,32 @@ struct Options {
     // counts are clock-invariant.
     double fpga_clock_mhz = 150.0;
     std::string artifacts_dir;
+    // Every memory-path knob the bench does not interpret itself — the
+    // `--hbm-*` family, `--mem-*`, `--dram-clock-mhz`, `--axi-clock-mhz` —
+    // passed through verbatim to SimConfig::apply_cli_overrides by
+    // apply_sim_overrides(), together with the backend and clock the bench
+    // did parse, so the hbm_f2 clock rule applies here exactly as on the
+    // runner.
+    std::vector<std::string> sim_overrides;
 };
+
+// Apply the pass-through knobs (and the parsed backend / clock / ini path)
+// onto a SimConfig the bench has otherwise filled in.
+inline void apply_sim_overrides(SimConfig& config, const Options& opt) {
+    std::vector<std::string> args;
+    args.push_back("bench");
+    args.push_back("--memory-backend=" + opt.memory_backend);
+    for (const std::string& a : opt.sim_overrides) args.push_back(a);
+    std::vector<char*> argv;
+    argv.reserve(args.size());
+    for (std::string& a : args) argv.push_back(a.data());
+    config.apply_cli_overrides(static_cast<int>(argv.size()), argv.data());
+}
 
 inline Options parse_options(int argc, char* argv[], const char* default_artifacts_dir) {
     Options o;
     o.artifacts_dir = default_artifacts_dir;
+    bool fpga_clock_named = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--help") {
@@ -121,6 +142,8 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
                       << "         [--memory-backend=<fixed|dramsim3>] [--dramsim3-config-path=<file>]\n"
                       << "         [--artifacts-dir=<dir>] [--shadow-matmul] [--wspec-matmul] [--no-wspec-matmul]\n"
                       << "         [--decomposed-attn] [--fpga-clock-mhz=<MHz>]\n"
+                      << "         [--memory-backend=hbm_f2 [--hbm-*=<v>] [--mem-*=<v>]\n"
+                      << "          [--dram-clock-mhz=<MHz>] [--axi-clock-mhz=<MHz>]]\n"
                       << "  --no-wspec-matmul: the data-parallel matmul oracle — reverts every\n"
                       << "    warp-specialized matmul slot (the chain matmuls AND the narrow-M\n"
                       << "    lm_head/decode slot) to its bit-identical data-parallel build.\n";
@@ -143,14 +166,23 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
             o.memory_backend = arg.substr(17);
         } else if (arg.rfind("--fpga-clock-mhz=", 0) == 0) {
             o.fpga_clock_mhz = std::stod(arg.substr(17));
+            fpga_clock_named = true;
+            o.sim_overrides.push_back(arg);
         } else if (arg.rfind("--dramsim3-config-path=", 0) == 0) {
             o.dramsim3_config_path = arg.substr(23);
         } else if (arg.rfind("--artifacts-dir=", 0) == 0) {
             o.artifacts_dir = arg.substr(16);
+        } else if (arg.rfind("--hbm-", 0) == 0 || arg.rfind("--mem-", 0) == 0 ||
+                   arg.rfind("--dram-clock-mhz=", 0) == 0 ||
+                   arg.rfind("--axi-clock-mhz=", 0) == 0) {
+            o.sim_overrides.push_back(arg);
         } else {
             throw std::invalid_argument("unknown argument: " + arg);
         }
     }
+    // The hbm_f2 clock rule, for the tokens/s line: the deployment SM clock
+    // unless one was named.
+    if (o.memory_backend == "hbm_f2" && !fpga_clock_named) o.fpga_clock_mhz = 250.0;
     // matmul_shared tiles the warp grid only at {1,2,3,4,8}.
     const bool ok = o.num_warps == 1 || o.num_warps == 2 || o.num_warps == 3 ||
                     o.num_warps == 4 || o.num_warps == 8;
