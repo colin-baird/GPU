@@ -140,23 +140,21 @@
 // holding its verdict, and p+1 is the ARM CYCLE on which that verdict is
 // combined out of the detector's registered folds and written into the slot.
 // The whole schedule below is stated relative to the POP and is untouched by
-// this; the admission distance is the only observable the sidecar moves.
+// this; the admission distance is the only observable the sidecar moves, and
+// SharedMemoryUnit admits at the same p+2.
 //
 // The sim fixes WHERE in an occupancy each observable edge lands, and every
-// edge below sits exactly where its accessors put it. The SERVICE COUNTS are
-// where the two differ, and only partly: the sim charges PHASES for any fast
-// access and W for a slow one (sim n = fast ? PHASES : W), where this unit
-// takes the four counts above.
+// edge below sits exactly where its accessors put it. The four service
+// counts are the shared contract — SharedMemoryUnit charges the same four
+// (its class comment carries the same table) — and the rank behind each
+// count is named here so a reader can find it in the datapath:
 //
-//   access      this unit   divergence vs the sim
-//   ----------  ----------  ---------------------------------------------
-//   fast store  PHASES      none — converges exactly
-//   fast load   PHASES + 1  +1            the read network's cut
-//   slow store  2*W + 2     +(W + 2)      two-cycle election, two ranks
-//   slow load   2*W + 3     +(W + 3)      the same, plus the read cut
-//
-// Each divergence is a registered pipeline rank the sim's realignment folds
-// back into one charge model.
+//   access      n            the ranks behind the count
+//   ----------  -----------  ---------------------------------------------
+//   fast store  PHASES       one bank presentation per phase
+//   fast load   PHASES + 1   the phases, then the read network's cut
+//   slow store  2*W + 2      W two-cycle elections, then two delivery ranks
+//   slow load   2*W + 3      the same, plus the read network's cut
 //
 // Let t be the cycle a pop fires and n the access's service-cycle count above.
 // The spec charges an occupancy of shared_mem_bram_latency_cycles + n; the

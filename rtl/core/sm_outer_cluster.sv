@@ -17,10 +17,11 @@
 //   - THE HEAD FACE HAS A REAL PRODUCER. §4.2's two-deep advance contract
 //     ("hd1 of a popping cycle is hd0 of the next") was a rule each TB had to
 //     honour by construction; it is now `instr_buffer`'s shift structure.
-//   - THE REDIRECT CLOSES. `alu_unit`'s EX3 redirect reaches the PC file, the
-//     buffer flush and the pending-entry drop in its own cycle, and
+//   - THE REDIRECT CLOSES. `alu_unit`'s EX3 redirect reaches
+//     `frontend_cluster`'s boundary register in its own cycle and the PC
+//     file, the buffer flush and the pending-entry drop the cycle after, and
 //     `fetch_unit`'s `rdz_clear` answer reaches the scheduler's shadow
-//     tracker in that same cycle. Neither end is TB-driven any more.
+//     tracker on that same apply cycle. Neither end is TB-driven any more.
 //   - THE DIVERGENCE STATE IS REAL. `reconv_stack` answers every `JOIN` and
 //     takes every divergent branch's push, so the per-warp active mask the
 //     scheduler stamps on each issued bundle is §2.6's mask and not a
@@ -83,7 +84,7 @@
 //
 //   - `issue_cluster`'s `rdr_*`, which is `alu_unit`'s EX3 transient: a
 //     mispredicted branch, a jump, or a `JOIN_SWITCH`.
-//   - `reconv_stack`'s `rdr_*`, the ledger-D1 deep-drain redirect a walk
+//   - `reconv_stack`'s `rdr_*`, the deep-drain redirect a walk
 //     owes from the final pop of a >= 2-entry merge that ends at a live
 //     parked group, presented from the stack's registered slot the cycle
 //     after that pop.

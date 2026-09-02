@@ -133,13 +133,18 @@ package issue_pkg;
                                            // the actual drain is usually far
                                            // earlier and opportunistic (§4.6)
     // A reservable SHLD claims the deterministic scratchpad-path slot: the
-    // §4.3 fast-path distance (13 at the default geometry — 4 + ceil(32/8) +
-    // 1 + bram latency + 32/banks + 1) PLUS one hold-margin cycle. The margin
-    // is what makes the slot robust rather than knife-edge: the SMEM unit is
-    // exempt from the §4.7 freeze while the bitmap is not, so a stall
-    // elapsing mid-flight skews arrival by ±1 and the margin turns every
-    // reachable skew into early-or-on-time, which the unit's deadline hold
-    // absorbs.
+    // §4.3 fast-path COMPLETION distance — the pop distance below (9) + the
+    // BRAM-latency capture (1) + the fast load's service count (32/banks +
+    // the read network's cut = 3) + the result present (1) = 14 at the
+    // default geometry, which is the sim's `smem_wb_offset_` and the cycle
+    // `smem_unit`'s `wb_valid_q` first reads high for a load popped at the
+    // pop distance. There is no hold margin and no unit holds a result to a
+    // deadline: the SMEM unit presents every SHLD when it completes, and
+    // the reservation is what keeps the arbiter slot free when it does. The
+    // SMEM unit is exempt from the §4.7 freeze while the bitmap is not, so a
+    // stall elapsing mid-flight can land a result off its slot; it is then
+    // presented as it stands and arbitrated as an LDST-typed source (§4.7),
+    // on both machines.
     localparam int WB_OFF_SHLD     = 14;
 
     // The SHLD fast-path POP distance: elig->accept (4 — the three-rank
@@ -334,15 +339,15 @@ package issue_pkg;
     // lost the round-robin scan (READY_NOT_SELECTED). Exactly one warp per
     // cycle can report ISSUED.
     //
-    // SMEM_STORE_DRAIN IS RTL-ONLY AND SITS PAST THE MIRROR. It is the §5.7
-    // RAW gate: a TMMA/TMEMLD held out of issue until the shared-memory store
-    // path is quiescent, so a warp's staging SHSTs are in the banks before its
-    // own operand fetch reads them. The functional model applies stores at
-    // issue, so the timing model has no such gate and no counterpart code —
-    // which is exactly why this value is APPENDED past the mirror rather than
-    // inserted: 0..18 stay value-for-value with `SchedulerIssueOutcome`, and a
-    // captured 19 says "a gate the timing model does not have refused this
-    // warp" instead of impersonating one that it does.
+    // SMEM_STORE_DRAIN SITS PAST ISSUED, ON BOTH MACHINES. It is the §5.7
+    // RAW gate: a TMMA/TMEMLD held out of issue until nothing this stage
+    // issued to the shared path is still in transit AND the shared-memory
+    // store path is quiescent, so a warp's staging SHSTs are in the banks
+    // before its own operand fetch reads them. The timing model carries the
+    // same two-term gate and reports it as
+    // `SchedulerIssueOutcome::SMEM_STORE_DRAIN`, appended past ISSUED there
+    // too, so the enum stays value-for-value end to end: 0..18 in the sim's
+    // declaration order and 19 for this gate at both ends.
     typedef enum logic [4:0] {
         ISO_INACTIVE           = 5'd0,
         ISO_BUFFER_EMPTY       = 5'd1,

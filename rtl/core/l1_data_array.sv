@@ -440,16 +440,15 @@
 // charges — `l1_fixed_phase_beat_count` in sim/src/timing/coalescing_unit.cpp
 // computes this unit's N from the same lane mask and the same quarter bits, so
 // occupancy matches beat for beat. `out_valid_q` is asserted N + 3 cycles after
-// the grant cycle, FOR ALL THREE OPERATIONS, where the timing model's apply
-// lands N cycles after it. A writer's completion pulse rides that same
-// schedule even though its final array write landed one cycle earlier, at
-// G+N+2: one uniform schedule is worth more to the consumer than a
+// the grant cycle, FOR ALL THREE OPERATIONS, and the timing model applies at
+// the same G+N+3 (`L1_ARRAY_RESULT_TRAIL_CYCLES`). A writer's completion pulse
+// rides that same schedule even though its final array write landed one cycle
+// earlier, at G+N+2: one uniform schedule is worth more to the consumer than a
 // per-operation one, and the ordering guarantee is carried by the grant rule,
 // not by when the pulse arrives.
-// SUSTAINED THROUGHPUT MATCHES (one operation per its own N cycles) except for
-// the three-cycle writer -> same-row-reader turnaround above, which the timing
-// model does not have at all; LATENCY IS THREE CYCLES LONGER. Both
-// divergences are registered rather than absorbed silently. The three latency
+// SUSTAINED THROUGHPUT is one operation per its own N cycles, except for the
+// three-cycle writer -> same-row-reader turnaround above, which the timing
+// model charges as `L1_ROW_TURNAROUND_TRAIL_CYCLES`. The three latency
 // cycles are one each: the select stage (the command carries a full line, 32
 // lane words and 32 byte offsets, and routing all three into a 32:1 select
 // fabric in the producer's own cycle would put the producer's address path and
@@ -457,9 +456,9 @@
 // gather cone's launch inside the M10K instead of paying a flow-through read's
 // Tco and its block->fabric clock skew; and the FABRIC-A/FABRIC-B cut, which
 // halves both of the per-direction cones described above. THE STORE PATH COSTS
-// THE SIM'S ONE GRANT AND NO MORE: the write-through record comes off the
-// compose tap of the pass that produced it, so a store is one port operation
-// here exactly as it is there.
+// ONE GRANT AND NO MORE: the write-through record comes off the compose tap of
+// the pass that produced it, so a store is one port operation on both
+// machines.
 //
 // ---------------------------------------------------------------------
 // WHAT IS ONE COPY AND WHAT IS PER-DIRECTION

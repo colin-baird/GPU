@@ -48,7 +48,7 @@
 //   the issued bundle's `active_mask` and §8's fully-inactive-global-load
 //   suppression.
 //
-//   DEEP-DRAIN REDIRECT OUT (REGISTERED forward, §4.2; ledger D1). The walk's
+//   DEEP-DRAIN REDIRECT OUT (REGISTERED forward, §4.2; W1 below). The walk's
 //   switch-ending final pop lands its redirect in a per-warp SLOT and the slot
 //   presents on the first cycle the ALU is not redirecting — see THE
 //   REDIRECT SLOT below.
@@ -196,8 +196,8 @@
 //
 // §4.2 carries ONE redirect per cycle end to end: one warp's PC write, one
 // buffer flush, one pending-entry drop, registered once at the front end's
-// boundary. The walk gives this unit a redirect producer of its own (ledger
-// D1's final-pop switch), and two collisions follow that the resolve faces'
+// boundary. The walk gives this unit a redirect producer of its own (W1's
+// final-pop switch), and two collisions follow that the resolve faces'
 // one-op-per-cycle exclusivity does NOT cover, because a walk is decoupled
 // from the ALU pipe:
 //
@@ -225,7 +225,7 @@
 // mask update are decided from this unit's own flops, and `rdr_busy` reaches
 // only the slot's present/clear (one gate). SECOND, the walk's redirect lands
 // one cycle after its pop — registered, as the front end's boundary register
-// already makes every redirect — which is one more cycle on a path ledger D1
+// already makes every redirect — which is one more cycle on a path W1
 // already prices per pop. Deferral is BOUNDED, not merely fair: each walking
 // warp claims the channel at most once (its walk then ends), and a warp whose
 // redirect claims a cycle is then absent from EX3 for its whole
@@ -272,49 +272,46 @@
 // loop, so it is checked rather than assumed.
 //
 // ---------------------------------------------------------------------
-// REGISTERED DIVERGENCES vs THE TIMING MODEL (the standing small-divergence
-// policy; realigned once at this unit's convergence)
+// THE WALK, THE MASK AND THE HOLD (the contract this unit and the timing
+// model share — `ALUUnit`'s per-warp `walk_left_` / `walk_switch_` and its
+// registered redirect slot are the sim's form of the three)
 //
-//   D1  A SPENT RUN OF >= 2 THAT TERMINATES IN A SWITCH costs `run` cycles
-//       here — plus the redirect slot's own cycle and any cycles it waits for
-//       the channel (header) — and ONE cycle in the timing model. The
-//       functional model reports merge-then-switch as JOIN_SWITCH with
-//       `join_entries_drained` left at 0 (functional_model.cpp:969-970), so
-//       the sim charges one cycle whatever the run length. This unit cannot:
-//       everything below `nxt_q` is in the MLAB and pops one per cycle. The
-//       ALU is told JN_MERGE with `jn_drain_n = run`, holds the shadow run-1
-//       cycles, and this unit asserts the redirect itself, from the slot,
-//       after the final pop when the walk ends at a live entry.
+//   W1  A SPENT RUN OF >= 2 THAT TERMINATES IN A SWITCH costs `run` cycles —
+//       plus the redirect slot's own cycle and any cycles it waits for the
+//       channel (header). Everything below `nxt_q` is in the MLAB and pops
+//       one per cycle: the ALU is told JN_MERGE with `jn_drain_n = run`,
+//       holds the shadow run-1 cycles, and this unit asserts the redirect
+//       itself, from the slot, after the final pop when the walk ends at a
+//       live entry. The functional model reports the spent run of a
+//       JOIN_SWITCH (`join_entries_drained`) and the timing model's ALU walks
+//       it per warp, one pop per unfrozen cycle, with the same registered
+//       slot presenting behind its own resolve-cycle redirect.
 //
-//       run == 1 — the ordinary ragged-loop iteration — is NOT affected: it
-//       resolves in one cycle off `nxt_q` and matches the sim exactly. Reaching
-//       run >= 2 needs a switched-into group to re-diverge at its own rpc.
+//       run == 1 — the ordinary ragged-loop iteration — resolves in one cycle
+//       off `nxt_q`. Reaching run >= 2 needs a switched-into group to
+//       re-diverge at its own rpc.
 //
-//       The divergence is in the conservative direction and the SIM is the
-//       optimistic side: §2.6 itself says the RAM-backed stack costs one cycle
-//       per pop and then declines to charge it on the switch path. Realignment
-//       should move the sim, not this unit.
-//
-//   D2  THE MASK UPDATE IS REGISTERED. The new active mask lands at the end of
+//   W2  THE MASK UPDATE IS REGISTERED. The new active mask lands at the end of
 //       the resolve cycle and the scheduler sees it from the next, where the
-//       functional model updates it atomically at execute. This is not new
-//       ground — `dv_push` already worked this way and `mask_q` is declared
-//       REGISTERED forward into the scheduler — and it is sound because the
-//       warp is in its branch shadow across the whole window.
+//       functional model updates it atomically at execute. `dv_push` works the
+//       same way and `mask_q` is declared REGISTERED forward into the
+//       scheduler; it is sound because the warp is in its branch shadow across
+//       the whole window, so no consumer can read the mask in between.
 //
-//   D3  `rc_hold` HAS NO SIM COUNTERPART. `alu_unit`'s drain counter falls back
-//       to a one-cycle resolve when a second multi-merge arrives while a drain
-//       is in flight ("a minor timing under-count, never a hang"). In the sim
-//       that is only a timing under-count, because the functional model already
-//       drained the stack atomically. Here it would clear the shadow of a warp
-//       whose stack has NOT finished popping — an architectural hole, not a
-//       timing one. `rc_hold` + `rc_clear` close it: a per-warp COMBINATIONAL
-//       veto on the shadow clear while that warp owes further drain cycles,
-//       and a matching pulse on the cycle the drain finishes. BOTH halves are
-//       needed — a veto alone would swallow the fallback's only clear and hang
-//       the warp (see the port comment). Neither costs a term in the §4.3
-//       eligibility scan: they qualify the clear at the shadow tracker's D
-//       input, not the pick network.
+//   W3  `rc_hold` / `rc_clear`: THE SHADOW STAYS SET FOR THE WHOLE WALK.
+//       `alu_unit`'s drain counter falls back to a one-cycle resolve when a
+//       second multi-merge arrives while a drain is in flight; on its own that
+//       fallback would clear the shadow of a warp whose stack has NOT finished
+//       popping — an architectural hole, not a timing one. `rc_hold` +
+//       `rc_clear` close it: a per-warp COMBINATIONAL veto on the shadow clear
+//       while that warp owes further drain cycles, and a matching pulse on the
+//       cycle the drain finishes. BOTH halves are needed — a veto alone would
+//       swallow the fallback's only clear and hang the warp (see the port
+//       comment). The timing model's per-warp walk keeps the shadow set until
+//       its final pop and charges a second multi-merge its full run, which is
+//       the same observable. Neither costs a term in the §4.3 eligibility
+//       scan: they qualify the clear at the shadow tracker's D input, not the
+//       pick network.
 module reconv_stack #(
     parameter int unsigned NUM_WARPS = dispatch_pkg::NUM_WARPS,
 
@@ -430,7 +427,7 @@ module reconv_stack #(
     output logic [NUM_WARPS-1:0]                   rc_hold,
     output logic [NUM_WARPS-1:0]                   rc_clear,
 
-    // ---- deep-drain redirect out (REGISTERED forward, §4.2; ledger D1) ----
+    // ---- deep-drain redirect out (REGISTERED forward, §4.2; W1) -----------
     // Presented from a per-warp slot loaded by the final pop of a >= 2-entry
     // walk that ends at a live entry, from the first cycle `rdr_busy` is low
     // (the header's slot: `rdr_valid` is a flop bank qualified by one gate).
@@ -579,7 +576,7 @@ module reconv_stack #(
     // zero-test fanned to the eight slices' selects.
     logic [NUM_WARPS-1:0]              toplive_q;
 
-    // The walk (ledger D1): per warp, because each warp owns its own MLAB and
+    // The walk (W1): per warp, because each warp owns its own MLAB and
     // two walks never contend. `wk_left_q` counts the pops still owed AFTER the
     // resolve cycle's own first pop. The walk needs no copy of the JOIN's
     // address: every entry it pops is spent and tagged with it by the
@@ -1001,7 +998,7 @@ module reconv_stack #(
         end
     end
 
-    // ---- the drain walk (ledger D1) ----------------------------------------
+    // ---- the drain walk (W1) -----------------------------------------------
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             wk_active_q <= '0;
@@ -1096,13 +1093,13 @@ module reconv_stack #(
             // same JOIN (§2.6's ragged-loop iteration, which the functional
             // model calls JOIN_SWITCH and charges one cycle): a SWITCH.
             // Otherwise a merge whose run the ALU holds the shadow for; at
-            // run >= 2 the walk finishes the drain (ledger D1).
+            // run >= 2 the walk finishes the drain (W1).
             jn_outcome = s2_switch_q ? dispatch_pkg::JN_SWITCH
                                      : dispatch_pkg::JN_MERGE;
         end
     end
 
-    // The shadow-clear veto and its matching late clear (ledger D3; the port
+    // The shadow-clear veto and its matching late clear (W3; the port
     // comment carries the argument). `rc_hold` covers every cycle with drain
     // work still owed after it — the resolve cycle of a deep drain, every
     // walk cycle that is not the COMPLETING pop (frozen edges included), the
@@ -1138,7 +1135,7 @@ module reconv_stack #(
         end
     end
 
-    // The deep-drain redirect (ledger D1), from the granted slot: the walk's
+    // The deep-drain redirect (W1), from the granted slot: the walk's
     // final pop landed on a live entry, so this JOIN is architecturally a
     // SWITCH whose target the ALU was never told. A run == 1
     // merge-then-switch went out on the JOIN answer above and does not appear

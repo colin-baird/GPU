@@ -305,31 +305,33 @@
 // N+GROUPS+12 = N+28, where the arbiter consumes it. The unit's occupancy
 // is GROUPS + STAGES = 24.
 //
-// DIVERGENCE LEDGER (the standing small-divergence policy).
-//   D1 — the DSEL face cycle: the descriptor decode and the per-op constant
-//       derivation own a cycle of their own rather than sharing the first
-//       lane stage. §2.3.4's 5-stage pipe puts descriptor decode, the full
-//       PRE and the group select in one cycle; the ALU and multiply
-//       campaigns measured both halves of that cone red at 150 MHz.
-//   D2 — the PRE split S0/S1: the prep arithmetic (magnitude, clamp, phase
-//       fold, prefix leading-one) is separated from the normalize funnel.
-//   D3 — the POST split S6/S7: the barrel shift is separated from the final
-//       adder and result select.
-//   Together: SFU_PIPE_DEPTH 5 → 8, per-warp occupancy 21 → GROUPS + 8
-//       (= 24), §4.7 issue→writeback offset 23 → GROUPS + 10 (= 26). The
-//       group-drain cadence (GROUPS cycles of accept spacing) is unchanged;
-//       only the completion offset and the occupancy moved.
-//   D4 — out-of-range table reads WRAP to the low table-address bits. The
-//       address into the segment table is always those bits, with no range
-//       check, no flag and no zero mask anywhere; the model's
-//       LookupTable::read returns 0 for an index at or above the table
-//       depth, and spec §2.3.3 describes the same. No workload issues an
-//       out-of-range lookup, and the check would cost a compare and a mask
-//       on the address path's only cycle.
-// Ledger state: D1-D4 OPEN — sim (sfu::SFU_PIPE_DEPTH, the occupancy and
-// offset tables, LookupTable::read) and spec §2.3.3/§2.3.4/§4.3/§4.6/§4.7
-// carry the 5/21/23 shape and the zero-fill read; realignment is owed at
-// this unit's convergence, together with the reference traces.
+// THE PIPE'S SHAPE AND THE TABLE-READ BOUNDARY (spec §2.3.3/§2.3.4/§4.3/
+// §4.6/§4.7; sim sfu::SFU_PIPE_DEPTH, compute_sfu_occupancy and the §4.7
+// offset table, LookupTable::read). The RTL, the timing model and the spec
+// carry ONE shape; the four points below were decided in this unit for
+// timing reasons and are recorded here because each is a rank the lane
+// pipe would not otherwise have.
+//   - The DSEL face cycle: the descriptor decode and the per-op constant
+//     derivation own a cycle of their own rather than sharing the first
+//     lane stage (descriptor decode, the full PRE and the group select in
+//     one cycle measure red at 150 MHz in both halves, on the ALU and
+//     multiply campaigns' evidence).
+//   - The PRE split S0/S1: the prep arithmetic (magnitude, clamp, phase
+//     fold, prefix leading-one) is separated from the normalize funnel.
+//   - The POST split S6/S7: the barrel shift is separated from the final
+//     adder and result select.
+//   Together: SFU_PIPE_DEPTH = 8, per-warp occupancy GROUPS + 8 (= 24), and
+//   §4.7's issue→writeback offset GROUPS + 10 (= 26; the SCHEDULE above
+//   states the same landing from this unit's ELIG anchor). The group-drain
+//   cadence (GROUPS cycles of accept spacing) is set by the lane count
+//   alone.
+//   - Out-of-range table reads WRAP to the low table-address bits. The
+//     address into the segment table is always those bits, with no range
+//     check, no flag and no zero mask anywhere; the model's
+//     LookupTable::read indexes modulo the table depth and spec §2.3.3
+//     states the wrap. No workload issues an out-of-range lookup, and a
+//     check would cost a compare and a mask on the address path's only
+//     cycle.
 //
 // SELF-SELECT (§4.5 pull model). The unit acts iff dp_valid_q and
 // dp_bundle_q.unit == dispatch_pkg::UNIT_SFU. No accept backpressure.
