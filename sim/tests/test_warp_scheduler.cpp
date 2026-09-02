@@ -4,6 +4,9 @@
 #include "gpu_sim/timing/scoreboard.h"
 #include "gpu_sim/timing/branch_shadow_tracker.h"
 #include "gpu_sim/timing/tensor_unit.h"
+#include "gpu_sim/timing/ldst_unit.h"
+#include "gpu_sim/timing/reg.h"
+#include "gpu_sim/timing/shared_memory_unit.h"
 #include "gpu_sim/functional/functional_model.h"
 #include "gpu_sim/decoder.h"
 #include "gpu_sim/isa.h"
@@ -944,4 +947,245 @@ TEST_CASE("WarpScheduler: BARRIER release freezes on a writeback-stalled cycle",
     REQUIRE(f.stats.barrier_releases == 1);
     REQUIRE(f.arrived_count() == 0);
     REQUIRE_FALSE(f.scheduler->current_barrier_arrived()[0]);
+}
+
+// ===========================================================================
+// The scratchpad store-path gates (spec §4.3 / §4.9 / §5.7): a real
+// SharedMemoryUnit is wired to the scheduler and driven beside it, so the two
+// committed-state reads the scheduler makes -- the unit's completion total and
+// its store-path quiescence -- carry real values.
+// ===========================================================================
+
+namespace {
+
+// A stand-alone SharedMemoryUnit plus the cross-stage FIFO it pops from, ticked
+// in the production order relative to the scheduler (unit first, then the
+// scheduler reads its committed state).
+struct SmemSide {
+    Stats stats;
+    RegFifo<AddrGenFIFOEntry> fifo;
+    SharedMemoryUnit unit{/*num_banks=*/16, /*bram_latency_cycles=*/1, stats};
+
+    SmemSide() { unit.set_shared_mem_fifo(&fifo); }
+
+    // A contiguous 32-lane SHST: a fast store (2 phases at 16 banks).
+    void queue_store() {
+        AddrGenFIFOEntry e;
+        e.valid = true;
+        e.warp_id = 1;
+        e.trace.warp_id = 1;
+        e.trace.is_shared_store = true;
+        e.trace.active_mask = 0xFFFFFFFFu;
+        for (uint32_t l = 0; l < WARP_SIZE; ++l) e.trace.mem_addresses[l] = l * 4;
+        fifo.stage_push(e);
+        fifo.commit();
+    }
+
+    void tick() {
+        unit.seed_next();
+        unit.evaluate();
+        unit.commit();
+        fifo.commit();
+    }
+};
+
+uint32_t encode_shst(uint32_t rs2, uint32_t rs1, int32_t imm) {
+    return s_type(imm, rs2, rs1, isa::FUNCT3_SHW, isa::OP_SHST);
+}
+
+}  // namespace
+
+TEST_CASE("WarpScheduler: the shared-store RAW gate holds a TMMA until the "
+          "scratchpad store path is quiescent",
+          "[scheduler][tensor][smem]") {
+    // Spec §5.7 (same-warp staging RAW) / §4.3: a TMMA is ineligible while
+    // the SharedMemoryUnit's store path is not quiescent -- here a queued
+    // SHST from another warp, then its service, then the landing cycle after
+    // it. Every refused scan reports SMEM_STORE_DRAIN and counts one
+    // smem_store_drain_stall_cycles; the TMMA issues on the first scan that
+    // reads the path quiescent. A scheduler without the gate issues on the
+    // first scan and never counts.
+    SchedulerFixture f(1);
+    SmemSide smem;
+    f.scheduler->set_shared_mem_unit(&smem.unit);
+
+    // The SHST issues through the scheduler (so its in-transit count sees
+    // one shared op outstanding) and is then delivered into the unit's queue
+    // by hand, standing in for the address-generation walk.
+    f.load_and_push(0, 0, encode_shst(/*rs2=*/5, /*rs1=*/0, 0));
+    f.load_and_push(0, 4, encode_tmma_lo(5, 6, 1));
+    f.step();
+    REQUIRE(f.scheduler->current_output().has_value());
+    REQUIRE(f.scheduler->current_output()->decoded.type
+            == InstructionType::SHARED_STORE);
+    smem.queue_store();
+    REQUIRE_FALSE(smem.unit.current_store_path_quiescent());
+
+    uint32_t refused = 0;
+    while (!smem.unit.current_store_path_quiescent()) {
+        f.step();
+        REQUIRE_FALSE(f.scheduler->current_output().has_value());
+        REQUIRE(f.scheduler->current_diagnostics()[0]
+                == SchedulerIssueOutcome::SMEM_STORE_DRAIN);
+        ++refused;
+        REQUIRE(refused < 20);
+        smem.tick();
+    }
+    // Queued (head visible), popped, 3 service cycles, one landing cycle: the
+    // path was non-quiescent for exactly six scheduler scans.
+    REQUIRE(refused == 6);
+    REQUIRE(f.stats.smem_store_drain_stall_cycles == refused);
+    REQUIRE(f.stats.warp_stall_unit_busy[0] == refused);
+    REQUIRE(smem.unit.current_completions_total() == 1);  // the in-transit term is clear too
+
+    f.step();
+    REQUIRE(f.scheduler->current_output().has_value());
+    REQUIRE(f.scheduler->current_output()->decoded.type == InstructionType::TMMA);
+    REQUIRE(f.scheduler->current_diagnostics()[0] == SchedulerIssueOutcome::ISSUED);
+    REQUIRE(f.stats.smem_store_drain_stall_cycles == refused);
+}
+
+TEST_CASE("WarpScheduler: the shared-store RAW gate's in-transit term refuses a "
+          "TMMA behind this stage's own SHST even while the unit reads quiescent",
+          "[scheduler][tensor][smem]") {
+    // Spec §5.7: the quiescence read alone is stale-permissive across the
+    // window between an SHST's issue and its arrival at the unit, so the gate
+    // also requires every shared op this stage issued to have completed
+    // (smem_issued_total_ against the unit's completion total). The fixture
+    // has no address-generation stage, so the issued SHST never reaches the
+    // unit and the path reads QUIESCENT throughout -- only the in-transit
+    // term can refuse the TMMA, and it must keep refusing until a completion
+    // is counted. TMEMZ reads no scratchpad and is never gated.
+    SchedulerFixture f(1);
+    SmemSide smem;
+    f.scheduler->set_shared_mem_unit(&smem.unit);
+    REQUIRE(smem.unit.current_store_path_quiescent());
+
+    f.load_and_push(0, 0, encode_shst(/*rs2=*/5, /*rs1=*/0, 0));
+    f.load_and_push(0, 4, encode_tmma_lo(5, 6, 1));
+
+    f.step();  // the SHST issues (the LDST FIFO gate sees an unwired, empty FIFO)
+    REQUIRE(f.scheduler->current_output().has_value());
+    REQUIRE(f.scheduler->current_output()->decoded.type
+            == InstructionType::SHARED_STORE);
+
+    for (int k = 0; k < 4; ++k) {
+        f.step();
+        REQUIRE_FALSE(f.scheduler->current_output().has_value());
+        REQUIRE(f.scheduler->current_diagnostics()[0]
+                == SchedulerIssueOutcome::SMEM_STORE_DRAIN);
+    }
+    REQUIRE(f.stats.smem_store_drain_stall_cycles == 4);
+
+    // Complete the store at the unit (queue, admit, pop, serve, land): the
+    // completion total catches up with the issued total and the TMMA issues
+    // on the first scan after the path also reads quiescent.
+    smem.queue_store();
+    while (smem.unit.current_completions_total() == 0) smem.tick();
+    while (!smem.unit.current_store_path_quiescent()) smem.tick();
+    f.step();
+    REQUIRE(f.scheduler->current_output().has_value());
+    REQUIRE(f.scheduler->current_output()->decoded.type == InstructionType::TMMA);
+}
+
+TEST_CASE("WarpScheduler: the BARRIER release waits for the scratchpad store path "
+          "to be quiescent",
+          "[scheduler][barrier][smem]") {
+    // Spec §4.9 / §5.7 Synchronization: with every resident warp arrived, the
+    // release is withheld while the SharedMemoryUnit's store path is
+    // non-quiescent (a SHST queued, in service, or landing) and each such
+    // cycle counts one barrier_smem_drain_hold_cycles; it fires on the first
+    // cycle the path reads quiescent. A scheduler releasing on the arrival
+    // count alone releases on the first all-arrived cycle and never counts.
+    SchedulerFixture f(2);
+    SmemSide smem;
+    f.scheduler->set_shared_mem_unit(&smem.unit);
+    for (uint32_t w = 0; w < 2; ++w) {
+        f.load_and_push(w, 0, encode_barrier());
+        f.load_and_push(w, 4, ADDI(5, 0, 7));
+    }
+    smem.queue_store();
+
+    f.step();  // warp A arrives
+    smem.tick();
+    f.step();  // warp B arrives -- all arrived, but the store is in service
+    smem.tick();
+    REQUIRE(f.arrived_count() == 2);
+    REQUIRE(f.stats.barrier_releases == 0);
+
+    uint32_t held = 0;
+    while (!smem.unit.current_store_path_quiescent()) {
+        f.step();
+        REQUIRE(f.stats.barrier_releases == 0);
+        REQUIRE(f.arrived_count() == 2);
+        REQUIRE_FALSE(f.scheduler->current_output().has_value());
+        ++held;
+        REQUIRE(held < 20);
+        smem.tick();
+    }
+    REQUIRE(held > 0);
+    REQUIRE(f.stats.barrier_smem_drain_hold_cycles == held);
+
+    // Quiescent: the release fires and a released warp issues its ADDI.
+    f.step();
+    REQUIRE(f.stats.barrier_releases == 1);
+    REQUIRE(f.arrived_count() == 0);
+    REQUIRE(f.scheduler->current_output().has_value());
+    REQUIRE(f.scheduler->current_output()->decoded.type == InstructionType::ALU_I);
+    REQUIRE(f.stats.barrier_smem_drain_hold_cycles == held);
+}
+
+TEST_CASE("WarpScheduler: a reserved SHLD's completion is classified in, before "
+          "or after its slot against the scheduler's logical clock",
+          "[scheduler][smem][writeback]") {
+    // Spec §4.3: the SharedMemoryUnit holds nothing to the reserved slot; it
+    // reads the scheduler's committed logical clock only to count the
+    // completion as a hit (present cycle == deadline), early (before it --
+    // the freeze-skew case) or late. The present cycle is the unit's
+    // completion-evaluate clock read + 2. Three entries, one per verdict,
+    // driven with the scheduler idle so its clock advances one per step.
+    struct Case { int64_t deadline_offset; const char* name; };
+    const std::array<Case, 3> cases = {Case{0, "hit"}, Case{+3, "early"},
+                                       Case{-2, "late"}};
+    for (const auto& c : cases) {
+        SECTION(c.name) {
+            SchedulerFixture f(1);
+            SmemSide smem;
+            smem.unit.set_scheduler(f.scheduler.get());
+            // Advance the clock past zero so a negative offset stays meaningful.
+            for (int k = 0; k < 5; ++k) f.step();
+
+            AddrGenFIFOEntry e;
+            e.valid = true;
+            e.warp_id = 0;
+            e.dest_reg = 5;
+            e.trace.warp_id = 0;
+            e.trace.is_shared_load = true;
+            e.trace.active_mask = 0xFFFFFFFFu;
+            e.trace.decoded.rd = 5;
+            e.trace.decoded.has_rd = true;
+            for (uint32_t l = 0; l < WARP_SIZE; ++l) e.trace.mem_addresses[l] = l * 4;
+            // The completion evaluate is the sixth tick from now (head
+            // visible, pop, 4 -> 3 -> 2 -> 1 -> 0): its clock read is the
+            // committed value after five more scheduler steps.
+            const uint64_t clock_at_completion =
+                f.scheduler->current_logical_cycle() + 5;
+            e.smem_wb_deadline = static_cast<uint64_t>(
+                static_cast<int64_t>(clock_at_completion + 2) + c.deadline_offset);
+            smem.fifo.stage_push(e);
+            smem.fifo.commit();
+
+            for (int k = 0; k < 6; ++k) {
+                smem.tick();
+                f.step();
+            }
+            REQUIRE(smem.unit.current_has_result());  // presented, never held
+            const bool hit = c.deadline_offset == 0;
+            const bool early = c.deadline_offset > 0;
+            const bool late = c.deadline_offset < 0;
+            REQUIRE(smem.stats.smem_wb_reserved_hits == (hit ? 1u : 0u));
+            REQUIRE(smem.stats.smem_wb_reserved_early == (early ? 1u : 0u));
+            REQUIRE(smem.stats.smem_wb_reserved_late == (late ? 1u : 0u));
+        }
+    }
 }

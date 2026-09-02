@@ -24,8 +24,12 @@
 //     load/store row asymmetry, out-of-family rejection (rotation,
 //     row-straddling stride-1, degree-2), active-mask exclusion, and the
 //     word-serial cost (broadcast merge, group merge, divergent mask).
-//   * `SharedMemoryUnit` occupancy = bram_latency + degree for degree in
-//     {1,2,4,8,16,32}; result NOT visible before the last cycle.
+//   * `SharedMemoryUnit` occupancy = bram_latency + the four-count service
+//     charge (fast store PHASES, fast load PHASES + 1, slow store 2W + 2, slow
+//     load 2W + 3); legacy charge = bram_latency + degree for degree in
+//     {1,2,4,8,16,32}; result NOT visible before the last cycle; a pushed
+//     entry pops at push + 2 at the earliest; the store path reads quiescent
+//     one cycle after a store frees the unit.
 //   * Stats: shared_mem_loads / shared_mem_stores / shared_mem_bank_conflicts
 //     (= sigma(degree-1)) / shared_mem_conflict_histogram[degree-1] increment
 //     exactly per access at FIFO pop, on the correct counter.
@@ -530,10 +534,20 @@ struct ShUnitFixture {
     }
 
     // Stage a push onto the cross-stage FIFO and commit it so the unit's
-    // committed-read sees the entry next evaluate.
+    // committed-read sees the entry next evaluate. That next evaluate is the
+    // entry's HEAD-VISIBLE cycle (push + 1), on which the unit does not pop:
+    // spec §5.7 admits an entry at push + 2 at the earliest.
     void push(const AddrGenFIFOEntry& e) {
         fifo.stage_push(e);
         fifo.commit();
+    }
+
+    // push() plus the head-visible cycle, so the caller's next tick() is the
+    // entry's earliest pop cycle. For an IDLE unit only: the tick advances
+    // any in-flight access too.
+    void push_armed(const AddrGenFIFOEntry& e) {
+        push(e);
+        tick();
     }
 
     // Run one tick of the unit + FIFO commit; mirrors the production
@@ -548,28 +562,44 @@ struct ShUnitFixture {
 
 }  // namespace
 
-TEST_CASE("SharedMemoryUnit: SHLD occupancy = bram_latency + degree (degree 1)",
+TEST_CASE("SharedMemoryUnit: fast SHLD occupancy = bram_latency + PHASES + 1 "
+          "(one phase at 32 banks, plus the read network's cut)",
           "[shared_memory][timing]") {
-    // Claim 1 / 3: a conflict-free (broadcast) SHLD spends bram_latency + 1
-    // cycles in the unit. Default bram_latency = 1 -> 2 cycles total before
-    // current_has_result() becomes true. Result must NOT appear earlier.
+    // Claim (spec §5.7 four service counts): a broadcast SHLD is fast, so it
+    // spends bram_latency + (WARP_SIZE/banks + 1) cycles in the unit -- one
+    // service cycle per lane phase (1 at 32 banks) plus the read network's
+    // pipeline cut that every LOAD pays. Default bram_latency = 1 -> 3 cycles
+    // before current_has_result() becomes true. Result must NOT appear
+    // earlier.
     ShUnitFixture f;
     f.push(make_shared_entry(0, /*rd=*/5, /*is_load=*/true,
                              all_same_word(7)));
 
-    // Tick 1: idle -> pop FIFO entry, arm cycles_remaining_ = 1 + 1 = 2.
+    // Tick 1: head visible (push + 1) -- the admission rule holds the pop.
+    f.tick();
+    REQUIRE_FALSE(f.unit.busy());
+    REQUIRE(f.fifo.current_size() == 1);
+
+    // Tick 2: idle -> pop FIFO entry, arm cycles_remaining_ = 1 + 2 = 3.
+    f.tick();
+    REQUIRE(f.unit.busy());
+    REQUIRE(f.unit.current_cycles_remaining() == 3);
+    REQUIRE_FALSE(f.unit.current_has_result());
+
+    // Tick 3: cycles_remaining_ 3 -> 2; result not yet ready.
     f.tick();
     REQUIRE(f.unit.busy());
     REQUIRE(f.unit.current_cycles_remaining() == 2);
     REQUIRE_FALSE(f.unit.current_has_result());
 
-    // Tick 2: cycles_remaining_ 2 -> 1; result not yet ready.
+    // Tick 4: 2 -> 1; the banks have presented, the routed word is still in
+    // the read network's cut.
     f.tick();
     REQUIRE(f.unit.busy());
     REQUIRE(f.unit.current_cycles_remaining() == 1);
     REQUIRE_FALSE(f.unit.current_has_result());
 
-    // Tick 3: cycles_remaining_ 1 -> 0; on the SAME evaluate the result
+    // Tick 5: cycles_remaining_ 1 -> 0; on the SAME evaluate the result
     // buffer is populated. After commit, current_has_result() is true.
     f.tick();
     REQUIRE(f.unit.busy());
@@ -594,9 +624,9 @@ TEST_CASE("SharedMemoryUnit: SHLD occupancy = bram_latency + degree, varied degr
             ShUnitFixture f(kDefaultBanks, c.bram_lat, /*fixed_mapping=*/false);
             auto addrs = (c.degree == 1) ? stride1_words()
                                           : k_way_conflict(c.degree, kDefaultBanks);
-            f.push(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, addrs));
+            f.push_armed(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, addrs));
 
-            // Tick 1: pop; arm cycles_remaining_ = bram_lat + degree.
+            // Tick 1 (push + 2): pop; arm cycles_remaining_ = bram_lat + degree.
             f.tick();
             REQUIRE(f.unit.busy());
             REQUIRE(f.unit.current_cycles_remaining() == c.bram_lat + c.degree);
@@ -624,16 +654,17 @@ TEST_CASE("SharedMemoryUnit: SHLD occupancy = bram_latency + degree, varied degr
 TEST_CASE("SharedMemoryUnit: SHLD occupancy with non-default bram_latency",
           "[shared_memory][timing]") {
     // Claim 1: bram_latency_cycles is additive, not redundant. Compare
-    // bram_lat==1 vs bram_lat==4 with the same degree -> 3 extra cycles.
+    // bram_lat==1 vs bram_lat==4 with the same fast-load service count (one
+    // phase + the read cut = 2 at 32 banks) -> 3 extra cycles.
     ShUnitFixture f1(kDefaultBanks, /*bram_lat=*/1);
     ShUnitFixture f4(kDefaultBanks, /*bram_lat=*/4);
-    f1.push(make_shared_entry(0, 5, true, stride1_words()));
-    f4.push(make_shared_entry(0, 5, true, stride1_words()));
+    f1.push_armed(make_shared_entry(0, 5, true, stride1_words()));
+    f4.push_armed(make_shared_entry(0, 5, true, stride1_words()));
 
     f1.tick();
     f4.tick();
-    REQUIRE(f1.unit.current_cycles_remaining() == 2);  // 1 + 1
-    REQUIRE(f4.unit.current_cycles_remaining() == 5);  // 4 + 1
+    REQUIRE(f1.unit.current_cycles_remaining() == 3);  // 1 + 2
+    REQUIRE(f4.unit.current_cycles_remaining() == 6);  // 4 + 2
 }
 
 TEST_CASE("SharedMemoryUnit: cycles_remaining / drain latency reflects the "
@@ -647,38 +678,43 @@ TEST_CASE("SharedMemoryUnit: cycles_remaining / drain latency reflects the "
     for (uint32_t i = 16; i < 32; ++i) a[i] = ((i - 15) * 32) << 2;
     constexpr uint32_t BROADCAST_MASK = 0x0000FFFFu;
 
-    // Masked case: degree 1 -> cycles_remaining = bram_lat(1) + 1 = 2. A
-    // would-fail-if-stubbed check: if the unit still seeded the drain with
-    // the full mask, this would read 18 instead.
+    // Masked case: a broadcast over the active lanes is a FAST load ->
+    // cycles_remaining = bram_lat(1) + (1 phase + read cut) = 3. A
+    // would-fail-if-stubbed check: if the unit still seeded the detector
+    // with the full mask, this would read 38 instead.
     {
         ShUnitFixture f;
-        f.push(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, a, BROADCAST_MASK));
+        f.push_armed(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, a, BROADCAST_MASK));
         f.tick();
         REQUIRE(f.unit.busy());
-        REQUIRE(f.unit.current_cycles_remaining() == 2);
+        REQUIRE(f.unit.current_cycles_remaining() == 3);
     }
-    // Contrast, full mask: degree 17 -> cycles_remaining = 1 + 17 = 18.
+    // Contrast, full mask: rows differ within the phase, so the load is
+    // word-serial over its 17 distinct words -> slow load 2*17 + 3 = 37
+    // service cycles; cycles_remaining = 1 + 37 = 38.
     {
         ShUnitFixture f;
-        f.push(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, a, 0xFFFFFFFFu));
+        f.push_armed(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, a, 0xFFFFFFFFu));
         f.tick();
         REQUIRE(f.unit.busy());
-        REQUIRE(f.unit.current_cycles_remaining() == 18);
+        REQUIRE(f.unit.current_cycles_remaining() == 38);
     }
 }
 
 TEST_CASE("SharedMemoryUnit: SHST occupies cycles then frees, no writeback",
           "[shared_memory][timing]") {
     // For a store, the unit just occupies the cycles then releases. A SHST
-    // never presents a writeback even after the cycle countdown elapses.
+    // never presents a writeback even after the cycle countdown elapses. A
+    // fast store pays no read cut: one phase at 32 banks -> 1 + 1 = 2.
     ShUnitFixture f;
-    f.push(make_shared_entry(0, /*rd=*/0, /*is_load=*/false,
-                             stride1_words()));
+    f.push_armed(make_shared_entry(0, /*rd=*/0, /*is_load=*/false,
+                                   stride1_words()));
 
     f.tick();  // pop
     REQUIRE(f.unit.busy());
-    REQUIRE(f.unit.current_cycles_remaining() == 2);  // bram_lat 1 + deg 1
+    REQUIRE(f.unit.current_cycles_remaining() == 2);  // bram_lat 1 + 1 phase
     REQUIRE_FALSE(f.unit.current_has_result());
+    REQUIRE_FALSE(f.unit.current_store_path_quiescent());
 
     f.tick();  // count down
     REQUIRE(f.unit.busy());
@@ -688,6 +724,11 @@ TEST_CASE("SharedMemoryUnit: SHST occupies cycles then frees, no writeback",
     f.tick();  // drain completes; busy released same cycle (no held result)
     REQUIRE_FALSE(f.unit.busy());
     REQUIRE_FALSE(f.unit.current_has_result());
+    // The last presented record is still landing on the bank write ports
+    // (spec §5.7): the store path reads quiescent only from the next cycle.
+    REQUIRE_FALSE(f.unit.current_store_path_quiescent());
+    f.tick();
+    REQUIRE(f.unit.current_store_path_quiescent());
 }
 
 // ---------------------------------------------------------------------------
@@ -699,14 +740,14 @@ TEST_CASE("SharedMemoryUnit: shared_mem_loads / stores increment exactly per acc
     ShUnitFixture f;
 
     // Push a SHLD; pop -> shared_mem_loads = 1, shared_mem_stores = 0.
-    f.push(make_shared_entry(0, 5, /*is_load=*/true, stride1_words()));
+    f.push_armed(make_shared_entry(0, 5, /*is_load=*/true, stride1_words()));
     f.tick();
     REQUIRE(f.stats.shared_mem_loads == 1);
     REQUIRE(f.stats.shared_mem_stores == 0);
 
-    // Drain the first load: bram_lat 1 + deg 1 = 2 cycles to result, then
-    // arbiter would consume - but we don't have one. Manually drive
-    // next_release_ by calling consume_result() and tick.
+    // Drain the first load: bram_lat 1 + (1 phase + read cut) = 3 cycles to
+    // result, then arbiter would consume - but we don't have one. Manually
+    // drive next_release_ by calling consume_result() and tick.
     while (!f.unit.current_has_result()) {
         f.tick();
     }
@@ -716,7 +757,7 @@ TEST_CASE("SharedMemoryUnit: shared_mem_loads / stores increment exactly per acc
     REQUIRE_FALSE(f.unit.busy());
 
     // Push a SHST; pop -> shared_mem_loads still 1, shared_mem_stores = 1.
-    f.push(make_shared_entry(0, 0, /*is_load=*/false, stride1_words()));
+    f.push_armed(make_shared_entry(0, 0, /*is_load=*/false, stride1_words()));
     f.tick();
     REQUIRE(f.stats.shared_mem_loads == 1);
     REQUIRE(f.stats.shared_mem_stores == 1);
@@ -729,7 +770,7 @@ TEST_CASE("SharedMemoryUnit: shared_mem_bank_conflicts = sigma(degree - 1)",
     ShUnitFixture f;
 
     // Access 1: degree 1 -> +0.
-    f.push(make_shared_entry(0, 5, true, stride1_words()));
+    f.push_armed(make_shared_entry(0, 5, true, stride1_words()));
     f.tick();
     REQUIRE(f.stats.shared_mem_bank_conflicts == 0);
     // Drain so the next push can pop.
@@ -738,7 +779,7 @@ TEST_CASE("SharedMemoryUnit: shared_mem_bank_conflicts = sigma(degree - 1)",
     f.tick();
 
     // Access 2: degree 4 -> +3 (cumulative 3).
-    f.push(make_shared_entry(0, 5, true, k_way_conflict(4, kDefaultBanks)));
+    f.push_armed(make_shared_entry(0, 5, true, k_way_conflict(4, kDefaultBanks)));
     f.tick();
     REQUIRE(f.stats.shared_mem_bank_conflicts == 3);
     while (!f.unit.current_has_result()) f.tick();
@@ -746,7 +787,7 @@ TEST_CASE("SharedMemoryUnit: shared_mem_bank_conflicts = sigma(degree - 1)",
     f.tick();
 
     // Access 3: degree 32 -> +31 (cumulative 34).
-    f.push(make_shared_entry(0, 5, true, all_one_bank_distinct(kDefaultBanks)));
+    f.push_armed(make_shared_entry(0, 5, true, all_one_bank_distinct(kDefaultBanks)));
     f.tick();
     REQUIRE(f.stats.shared_mem_bank_conflicts == 3 + 31);
 }
@@ -758,7 +799,7 @@ TEST_CASE("SharedMemoryUnit: shared_mem_conflict_histogram[degree - 1] increment
     ShUnitFixture f;
 
     // degree 1.
-    f.push(make_shared_entry(0, 5, true, stride1_words()));
+    f.push_armed(make_shared_entry(0, 5, true, stride1_words()));
     f.tick();
     REQUIRE(f.stats.shared_mem_conflict_histogram[0] == 1);
     while (!f.unit.current_has_result()) f.tick();
@@ -766,7 +807,7 @@ TEST_CASE("SharedMemoryUnit: shared_mem_conflict_histogram[degree - 1] increment
     f.tick();
 
     // degree 8 -> bucket[7].
-    f.push(make_shared_entry(0, 5, true, k_way_conflict(8, kDefaultBanks)));
+    f.push_armed(make_shared_entry(0, 5, true, k_way_conflict(8, kDefaultBanks)));
     f.tick();
     REQUIRE(f.stats.shared_mem_conflict_histogram[7] == 1);
     while (!f.unit.current_has_result()) f.tick();
@@ -774,7 +815,7 @@ TEST_CASE("SharedMemoryUnit: shared_mem_conflict_histogram[degree - 1] increment
     f.tick();
 
     // degree 32 -> bucket[31].
-    f.push(make_shared_entry(0, 5, true, all_one_bank_distinct(kDefaultBanks)));
+    f.push_armed(make_shared_entry(0, 5, true, all_one_bank_distinct(kDefaultBanks)));
     f.tick();
     REQUIRE(f.stats.shared_mem_conflict_histogram[31] == 1);
 
@@ -797,7 +838,7 @@ TEST_CASE("SharedMemoryUnit: conflict histogram indexes the masked degree, "
     constexpr uint32_t BROADCAST_MASK = 0x0000FFFFu;
 
     ShUnitFixture f;
-    f.push(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, a, BROADCAST_MASK));
+    f.push_armed(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, a, BROADCAST_MASK));
     f.tick(); // pop: degree computed and recorded at pop
     // Masked degree 1 -> bucket[0]; the full-mask degree (17 -> bucket[16])
     // must NOT have been touched.
@@ -816,16 +857,21 @@ TEST_CASE("SharedMemoryUnit: x0-destined SHLD drained, dropped without writeback
     // still occurs on the BRAM, the stats still increment) but does NOT
     // present a result to the arbiter, and loads_dropped_x0 increments.
     ShUnitFixture f;
-    f.push(make_shared_entry(0, /*rd=*/0, /*is_load=*/true,
-                             stride1_words()));
+    f.push_armed(make_shared_entry(0, /*rd=*/0, /*is_load=*/true,
+                                   stride1_words()));
 
-    f.tick();  // pop: shared_mem_loads + 1, cycles_remaining_ = 2
+    f.tick();  // pop: shared_mem_loads + 1, cycles_remaining_ = 1 + (1 + 1) = 3
     REQUIRE(f.stats.shared_mem_loads == 1);
     REQUIRE(f.stats.loads_dropped_x0 == 0);
     REQUIRE(f.unit.busy());
-    REQUIRE(f.unit.current_cycles_remaining() == 2);
+    REQUIRE(f.unit.current_cycles_remaining() == 3);
 
-    f.tick();  // 2 -> 1
+    f.tick();  // 3 -> 2
+    REQUIRE_FALSE(f.unit.current_has_result());
+    REQUIRE(f.stats.loads_dropped_x0 == 0);
+    REQUIRE(f.unit.busy());
+
+    f.tick();  // 2 -> 1 (the read network's cut)
     REQUIRE_FALSE(f.unit.current_has_result());
     REQUIRE(f.stats.loads_dropped_x0 == 0);
     REQUIRE(f.unit.busy());
@@ -843,19 +889,20 @@ TEST_CASE("SharedMemoryUnit: x0-destined SHLD drained, dropped without writeback
 TEST_CASE("SharedMemoryUnit: x0 SHLD with bank conflicts still drains full cycles",
           "[shared_memory][timing]") {
     // x0 drop is observed at completion, not at pop. A conflict-heavy x0 SHLD
-    // must still occupy bram_latency + degree cycles before draining.
+    // must still occupy its full word-serial drain before dropping: 32
+    // distinct words -> slow load 2*32 + 3 = 67 service cycles, + 1 BRAM.
     ShUnitFixture f;
-    f.push(make_shared_entry(0, /*rd=*/0, /*is_load=*/true,
-                             all_one_bank_distinct(kDefaultBanks)));
+    f.push_armed(make_shared_entry(0, /*rd=*/0, /*is_load=*/true,
+                                   all_one_bank_distinct(kDefaultBanks)));
 
-    f.tick();  // pop; cycles_remaining_ = 1 + 32 = 33
-    REQUIRE(f.unit.current_cycles_remaining() == 33);
+    f.tick();  // pop; cycles_remaining_ = 1 + 67 = 68
+    REQUIRE(f.unit.current_cycles_remaining() == 68);
     REQUIRE(f.stats.loads_dropped_x0 == 0);
 
-    // Drive through 33 drain ticks; loads_dropped_x0 must NOT increment until
+    // Drive through 68 drain ticks; loads_dropped_x0 must NOT increment until
     // the final tick decrements cycles_remaining from 1 -> 0 and the x0 branch
     // fires. busy stays true across the entire window.
-    for (uint32_t i = 0; i < 33; ++i) {
+    for (uint32_t i = 0; i < 68; ++i) {
         REQUIRE(f.stats.loads_dropped_x0 == 0);
         REQUIRE(f.unit.busy());
         f.tick();
@@ -883,9 +930,13 @@ TEST_CASE("SharedMemoryUnit: load result is held until consume_result()",
     // holding the first's result.
     f.push(make_shared_entry(0, 6, true, stride1_words()));
 
-    // Tick 1: pop first entry, arm cycles_remaining_ = 2 (bram 1 + deg 1).
-    // Tick 2: drain 2 -> 1.
-    // Tick 3: drain 1 -> 0; SAME tick populates result_buffer_.
+    // Tick 1: the head is visible for the first time -- no pop (push + 1).
+    // Tick 2: pop first entry, arm cycles_remaining_ = 3 (bram 1 + phase 1 +
+    //         the read cut).
+    // Tick 3: drain 3 -> 2.   Tick 4: 2 -> 1.
+    // Tick 5: drain 1 -> 0; SAME tick populates result_buffer_.
+    f.tick();
+    f.tick();
     f.tick();
     f.tick();
     f.tick();
@@ -908,10 +959,12 @@ TEST_CASE("SharedMemoryUnit: load result is held until consume_result()",
     REQUIRE_FALSE(f.unit.busy());
     REQUIRE_FALSE(f.unit.current_has_result());
 
-    // Tick again - the unit pops the second entry and arms its countdown.
+    // Tick again - the unit pops the second entry and arms its countdown. The
+    // second entry has stood at the head since the first one popped, so its
+    // admission cycle is long past.
     f.tick();
     REQUIRE(f.unit.busy());
-    REQUIRE(f.unit.current_cycles_remaining() == 2);
+    REQUIRE(f.unit.current_cycles_remaining() == 3);
     REQUIRE(f.stats.shared_mem_loads == 2);
 }
 
@@ -992,11 +1045,16 @@ TEST_CASE("SharedMemoryUnit: idle-pop on writeback-stall cycle does NOT lose "
     arbiter.add_source(&unit);
 
     // The SHLD entry that will be popped on the frozen cycle. all_same_word
-    // -> degree 1, so cycles_remaining_ arms to bram_latency (1) + degree
-    // (1) = 2. It is pushed only after the collision cycle below, so the pop
-    // cannot happen anywhere but on the frozen cycle.
+    // -> a fast load, so cycles_remaining_ arms to bram_latency (1) + one
+    // phase + the read cut = 3. It is pushed so that it becomes head-visible
+    // on the collision cycle (push + 1, where §5.7's admission rule holds the
+    // pop) and poppable exactly on the frozen cycle (push + 2), so the pop
+    // cannot happen anywhere else.
     const auto entry = make_shared_entry(/*warp_id=*/0, /*rd=*/5,
                                          /*is_load=*/true, all_same_word(7));
+    shared_fifo.stage_push(entry);
+    shared_fifo.commit();
+    REQUIRE(shared_fifo.current_size() == 1);
 
     // Engineer the collision: gather presents an LDST result, ALU presents a
     // fixed-latency result. Arbiter picks gather (LDST winner); ALU is
@@ -1016,8 +1074,9 @@ TEST_CASE("SharedMemoryUnit: idle-pop on writeback-stall cycle does NOT lose "
     scoreboard.commit();
 
     // ---- Collision cycle: raises the equation, freezes the NEXT cycle -----
-    // The unit's FIFO is still empty here, so this cycle costs the unit
-    // nothing and the pop under test lands on the frozen cycle below.
+    // The SHLD is head-visible for the first time here, so the admission
+    // rule keeps the unit idle and the pop under test lands on the frozen
+    // cycle below.
     unit.seed_next();
     scoreboard.seed_next();
     arbiter.evaluate();
@@ -1032,10 +1091,7 @@ TEST_CASE("SharedMemoryUnit: idle-pop on writeback-stall cycle does NOT lose "
     arbiter.commit();
     scoreboard.commit();
     shared_fifo.commit();
-
-    // The addr-gen walk delivers the SHLD into the shared FIFO.
-    shared_fifo.stage_push(entry);
-    shared_fifo.commit();
+    REQUIRE_FALSE(unit.busy());
     REQUIRE(shared_fifo.current_size() == 1);
 
     // ---- Frozen cycle (mirrors the relevant slice of TimingModel::tick) ---
@@ -1066,7 +1122,7 @@ TEST_CASE("SharedMemoryUnit: idle-pop on writeback-stall cycle does NOT lose "
     // the unit's internal state).
     REQUIRE(unit.busy());
     REQUIRE(unit.current_cycles_remaining() ==
-            kDefaultBramLatency + 1);  // bram_latency + degree(1)
+            kDefaultBramLatency + 2);  // bram_latency + one phase + read cut
     REQUIRE(unit.active_warp().has_value());
     REQUIRE(*unit.active_warp() == 0);
     REQUIRE(unit.pending_entry() != nullptr);
@@ -1110,14 +1166,18 @@ TEST_CASE("SharedMemoryUnit: held-result on writeback-stall cycle keeps draining
     shared_fifo.stage_push(entry);
     shared_fifo.commit();
 
-    // Tick once with NO stall to pop the entry and arm cycles_remaining_ =
-    // bram_latency (1) + degree (32) = 33.
-    unit.seed_next();
-    unit.evaluate();
-    unit.commit();
-    shared_fifo.commit();
+    // Tick twice with NO stall -- the head-visible cycle, then the pop -- to
+    // arm cycles_remaining_ = bram_latency (1) + the word-serial load count
+    // over 32 distinct words (2*32 + 3 = 67) = 68.
+    for (int k = 0; k < 2; ++k) {
+        unit.seed_next();
+        unit.evaluate();
+        unit.commit();
+        shared_fifo.commit();
+    }
     REQUIRE(unit.busy());
-    REQUIRE(unit.current_cycles_remaining() == kDefaultBramLatency + WARP_SIZE);
+    REQUIRE(unit.current_cycles_remaining() ==
+            kDefaultBramLatency + 2 * WARP_SIZE + 3);
 
     // Now drive the collision (gather + fixed both present) and, on the cycle
     // it freezes, check that the unit decrements cycles_remaining_ exactly
@@ -1219,8 +1279,9 @@ TEST_CASE("SharedMemoryUnit: wins the port over a due fixed writeback (gather "
     arbiter.add_source(&unit);
 
     // Drive a conflict-free SHLD (dest=5) to a HELD result without any arbiter
-    // consume: degree 1 -> cycles_remaining_ = bram(1) + 1 = 2, so three ticks
-    // (pop, 2->1, 1->0 + populate result_buffer_).
+    // consume: a fast load -> cycles_remaining_ = bram(1) + 1 phase + the
+    // read cut = 3, so five ticks (head visible, pop, 3->2, 2->1, 1->0 +
+    // populate result_buffer_).
     shared_fifo.stage_push(make_shared_entry(/*warp=*/0, /*rd=*/5,
                                              /*is_load=*/true, stride1_words()));
     shared_fifo.commit();
@@ -1230,9 +1291,7 @@ TEST_CASE("SharedMemoryUnit: wins the port over a due fixed writeback (gather "
         unit.commit();
         shared_fifo.commit();
     };
-    drive_unit();
-    drive_unit();
-    drive_unit();
+    for (int k = 0; k < 5; ++k) drive_unit();
     REQUIRE(unit.current_has_result());
 
     // Enqueue the contending due fixed (ALU) writeback, plus a one-shot
@@ -1395,19 +1454,21 @@ void require_drains_in(ShUnitFixture& f, uint32_t total_cycles) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// Claim: a butterfly-routable access occupies bram_latency + WARP_SIZE/banks
-// cycles -- ONE bank cycle per lane phase (spec §5.7 fast-path bullet, "A
-// fast access occupies the unit for WARP_SIZE / banks service cycles").
+// Claim: a butterfly-routable STORE occupies bram_latency + WARP_SIZE/banks
+// cycles -- ONE bank cycle per lane phase -- and a butterfly-routable LOAD
+// one more, the read network's pipeline cut (spec §5.7 "four service
+// counts": fast store PHASES, fast load PHASES + 1).
 //
 // The same contiguous vector is fast at every geometry, so the charge is a
-// pure readout of the phase count: 32 banks -> 1+1 = 2, 16 banks -> 1+2 = 3,
-// 8 banks -> 1+4 = 5. A fast path stubbed to a single service cycle
-// (occupancy 2 everywhere) fails the 16- and 8-bank sections; a fast path
-// stubbed to 0 cycles fails all three.
+// pure readout of the phase count: stores 32 banks -> 1+1 = 2, 16 banks ->
+// 1+2 = 3, 8 banks -> 1+4 = 5; loads one more at each. A fast path stubbed
+// to a single service cycle fails the 16- and 8-bank sections; a model that
+// charged loads and stores alike fails every load section.
 // ---------------------------------------------------------------------------
-TEST_CASE("SharedMemoryUnit: phased fast charge = bram_latency + WARP_SIZE/banks",
+TEST_CASE("SharedMemoryUnit: phased fast charge = bram_latency + WARP_SIZE/banks "
+          "for a store, + 1 more for a load",
           "[shared_memory][timing]") {
-    struct Case { uint32_t banks; uint32_t service_cycles; };
+    struct Case { uint32_t banks; uint32_t phases; };
     const std::array<Case, 3> cases = {Case{32, 1}, Case{16, 2}, Case{8, 4}};
     for (const auto& c : cases) {
         SECTION(std::string("banks=") + std::to_string(c.banks)) {
@@ -1418,23 +1479,150 @@ TEST_CASE("SharedMemoryUnit: phased fast charge = bram_latency + WARP_SIZE/banks
             REQUIRE(smem_fixed_mapping_fast_path(addrs, c.banks, 0xFFFFFFFFu, true));
             REQUIRE(smem_fixed_mapping_fast_path(addrs, c.banks, 0xFFFFFFFFu, false));
 
-            const uint32_t expected = kDefaultBramLatency + c.service_cycles;
+            const uint32_t expected_store = kDefaultBramLatency + c.phases;
+            const uint32_t expected_load = expected_store + 1;
 
             ShUnitFixture fl(c.banks, kDefaultBramLatency, /*fixed_mapping=*/true);
-            fl.push(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, addrs));
+            fl.push_armed(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, addrs));
             fl.tick();
             REQUIRE(fl.unit.busy());
-            REQUIRE(fl.unit.current_cycles_remaining() == expected);
-            require_drains_in(fl, expected);
+            REQUIRE(fl.unit.current_cycles_remaining() == expected_load);
+            require_drains_in(fl, expected_load);
 
-            // A store on the same vector is charged the identical phase count
+            // A store on the same vector is charged the phase count alone
             // (the bijective arm), and frees busy_ without a writeback.
             ShUnitFixture fs(c.banks, kDefaultBramLatency, /*fixed_mapping=*/true);
-            fs.push(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, addrs));
+            fs.push_armed(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, addrs));
             fs.tick();
-            REQUIRE(fs.unit.current_cycles_remaining() == expected);
+            REQUIRE(fs.unit.current_cycles_remaining() == expected_store);
+            for (uint32_t i = 0; i < expected_store; ++i) {
+                REQUIRE(fs.unit.busy());
+                fs.tick();
+            }
+            REQUIRE_FALSE(fs.unit.busy());
+            REQUIRE_FALSE(fs.unit.current_has_result());
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Claim: the two word-serial counts. A slow access serves one DISTINCT WORD
+// per two-cycle election and then spends two delivery ranks before its last
+// bank access, so a slow STORE costs 2W + 2 service cycles and a slow LOAD
+// 2W + 3 -- the read network's cut again (spec §5.7 "four service counts").
+//
+// The forced-bit pair vector is routable but breaks the per-phase row rule
+// in both directions, with W = 8 distinct words: store 1 + 18 = 19, load
+// 1 + 19 = 20. A drain priced at W (one word per cycle) reads 9 / 9 and
+// fails both; one that priced the election but not the ranks reads 17 / 18.
+// ---------------------------------------------------------------------------
+TEST_CASE("SharedMemoryUnit: word-serial charge = bram_latency + 2W + 2 for a "
+          "store, 2W + 3 for a load",
+          "[shared_memory][timing]") {
+    const auto addrs = forced_bit_pair_words();
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(addrs, 16, 0xFFFFFFFFu, false));
+    REQUIRE_FALSE(smem_fixed_mapping_fast_path(addrs, 16, 0xFFFFFFFFu, true));
+    REQUIRE(smem_distinct_word_count(addrs, 16) == 8);
+
+    ShUnitFixture fs(16, kDefaultBramLatency, /*fixed_mapping=*/true);
+    fs.push_armed(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, addrs));
+    fs.tick();
+    REQUIRE(fs.unit.current_cycles_remaining() == kDefaultBramLatency + 2 * 8 + 2);
+    for (uint32_t i = 0; i < kDefaultBramLatency + 2 * 8 + 2; ++i) {
+        REQUIRE(fs.unit.busy());
+        fs.tick();
+    }
+    REQUIRE_FALSE(fs.unit.busy());
+
+    ShUnitFixture fl(16, kDefaultBramLatency, /*fixed_mapping=*/true);
+    fl.push_armed(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, addrs));
+    fl.tick();
+    REQUIRE(fl.unit.current_cycles_remaining() == kDefaultBramLatency + 2 * 8 + 3);
+    require_drains_in(fl, kDefaultBramLatency + 2 * 8 + 3);
+}
+
+// ---------------------------------------------------------------------------
+// Claim: FIFO admission at push + 2 (spec §5.7). An entry pushed at cycle p
+// is head-visible at p + 1 and poppable at p + 2 at the earliest, whatever
+// the unit was doing; an entry queued behind an in-flight access, which has
+// stood at the head for longer than that by the time the unit frees, pops on
+// the first idle cycle. A model that popped the head the cycle it appeared
+// would take the first entry one tick early.
+// ---------------------------------------------------------------------------
+TEST_CASE("SharedMemoryUnit: a pushed entry pops at push + 2, never at push + 1",
+          "[shared_memory][timing]") {
+    ShUnitFixture f(16, kDefaultBramLatency, /*fixed_mapping=*/true);
+    f.push(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, contiguous_words(0)));
+
+    // push + 1: head-visible, held.
+    f.tick();
+    REQUIRE_FALSE(f.unit.busy());
+    REQUIRE(f.fifo.current_size() == 1);
+    REQUIRE(f.stats.shared_mem_stores == 0);
+    // push + 2: popped.
+    f.tick();
+    REQUIRE(f.unit.busy());
+    REQUIRE(f.fifo.current_empty());
+    REQUIRE(f.stats.shared_mem_stores == 1);
+
+    // A second entry pushed while the first is in service (fast store: busy
+    // for 1 + 2 = 3 cycles from the pop) pops on the first idle cycle -- its
+    // own admission distance elapsed under the predecessor's occupancy.
+    f.push(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, contiguous_words(32)));
+    f.tick();  // 3 -> 2
+    f.tick();  // 2 -> 1
+    REQUIRE(f.unit.busy());
+    f.tick();  // 1 -> 0: the first store frees the unit
+    REQUIRE_FALSE(f.unit.busy());
+    REQUIRE(f.stats.shared_mem_stores == 1);
+    f.tick();  // idle -> the second entry pops
+    REQUIRE(f.unit.busy());
+    REQUIRE(f.stats.shared_mem_stores == 2);
+}
+
+// ---------------------------------------------------------------------------
+// Claim: store-path quiescence (spec §5.7). The predicate reads false while
+// any entry is queued (a load head included -- the in-order FIFO can hide a
+// store behind it), while a store is in service, and for ONE cycle after the
+// store frees the unit (its last record is still landing on the bank write
+// ports); a load in service on an empty queue leaves it true.
+// ---------------------------------------------------------------------------
+TEST_CASE("SharedMemoryUnit: store_path_quiescent tracks the queue, the store in "
+          "service, and the landing cycle after it",
+          "[shared_memory][timing]") {
+    ShUnitFixture f(16, kDefaultBramLatency, /*fixed_mapping=*/true);
+    REQUIRE(f.unit.current_store_path_quiescent());
+
+    // A queued LOAD counts: the queue term is direction-blind.
+    f.push(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, contiguous_words(0)));
+    REQUIRE_FALSE(f.unit.current_store_path_quiescent());
+    f.tick();  // head-visible
+    f.tick();  // pop: a load in service on an empty queue is quiescent
+    REQUIRE(f.unit.busy());
+    REQUIRE(f.unit.current_store_path_quiescent());
+    while (!f.unit.current_has_result()) f.tick();
+    (void)f.unit.consume_result();
+    f.tick();
+    REQUIRE_FALSE(f.unit.busy());
+
+    // A store: non-quiescent from the push, through the service, and for one
+    // cycle past busy_ clearing.
+    f.push(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, contiguous_words(0)));
+    REQUIRE_FALSE(f.unit.current_store_path_quiescent());
+    f.tick();  // head-visible
+    REQUIRE_FALSE(f.unit.current_store_path_quiescent());
+    f.tick();  // pop, cycles_remaining = 3
+    REQUIRE(f.unit.busy());
+    REQUIRE_FALSE(f.unit.current_store_path_quiescent());
+    f.tick();  // 3 -> 2
+    f.tick();  // 2 -> 1
+    REQUIRE(f.unit.busy());
+    REQUIRE_FALSE(f.unit.current_store_path_quiescent());
+    f.tick();  // 1 -> 0: busy_ clears, the last record is still in flight
+    REQUIRE_FALSE(f.unit.busy());
+    REQUIRE_FALSE(f.unit.current_store_path_quiescent());
+    f.tick();  // landed
+    REQUIRE(f.unit.current_store_path_quiescent());
 }
 
 // ---------------------------------------------------------------------------
@@ -1487,12 +1675,14 @@ TEST_CASE("smem_fixed_mapping_fast_path: 16-bank rows differing within a phase "
     REQUIRE_FALSE(smem_fixed_mapping_fast_path(addrs, 16, 0xFFFFFFFFu, false));
     REQUIRE(smem_distinct_word_count(addrs, 16) == WARP_SIZE);
 
-    // Occupancy is the distinct-word count, not the phase count: 1 + 32 = 33.
+    // Occupancy is the word-serial load count over 32 distinct words, not the
+    // phase count: 1 + (2*32 + 3) = 68.
     ShUnitFixture f(16, kDefaultBramLatency, /*fixed_mapping=*/true);
-    f.push(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, addrs));
+    f.push_armed(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, addrs));
     f.tick();
-    REQUIRE(f.unit.current_cycles_remaining() == kDefaultBramLatency + WARP_SIZE);
-    require_drains_in(f, kDefaultBramLatency + WARP_SIZE);
+    REQUIRE(f.unit.current_cycles_remaining() ==
+            kDefaultBramLatency + 2 * WARP_SIZE + 3);
+    require_drains_in(f, kDefaultBramLatency + 2 * WARP_SIZE + 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -1518,7 +1708,7 @@ TEST_CASE("smem_fixed_mapping_fast_path: 16-bank stride-1 store is bijective "
     REQUIRE(smem_access_pattern(addrs, 16) == Stats::SmemAccessPattern::IDENTITY);
 
     ShUnitFixture f(16, kDefaultBramLatency, /*fixed_mapping=*/true);
-    f.push(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, addrs));
+    f.push_armed(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, addrs));
     f.tick();
     // 1 + 2 phases. A degree-driven charge would read 1 + 2 as well, so the
     // discriminating assertion is the predicate above plus the word-serial
@@ -1535,7 +1725,7 @@ TEST_CASE("smem_fixed_mapping_fast_path: 16-bank stride-1 store is bijective "
 // This is the 16-bank analogue of the 32-bank "force-bit multi-row store is
 // slow" case above, and it is the one that separates the fixed-mapping charge
 // from the legacy charge numerically: legacy prices it at 1 + degree(1) = 2,
-// the phased datapath at 1 + distinct_words(8) = 9.
+// the phased datapath at 1 + (2 * distinct_words(8) + 2) = 19.
 // ---------------------------------------------------------------------------
 TEST_CASE("smem_fixed_mapping_fast_path: 16-bank forced-bit store with an "
           "intra-phase row break is word-serial",
@@ -1548,9 +1738,9 @@ TEST_CASE("smem_fixed_mapping_fast_path: 16-bank forced-bit store with an "
     REQUIRE(smem_access_pattern(addrs, 16) == Stats::SmemAccessPattern::MULTI_ROW);
 
     ShUnitFixture f(16, kDefaultBramLatency, /*fixed_mapping=*/true);
-    f.push(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, addrs));
+    f.push_armed(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, addrs));
     f.tick();
-    REQUIRE(f.unit.current_cycles_remaining() == kDefaultBramLatency + 8);
+    REQUIRE(f.unit.current_cycles_remaining() == kDefaultBramLatency + 2 * 8 + 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -1569,15 +1759,16 @@ TEST_CASE("smem_fixed_mapping_fast_path: 16-bank alternating-row identity is "
     REQUIRE(smem_distinct_word_count(addrs, 16) == 16);
 
     ShUnitFixture fs(16, kDefaultBramLatency, /*fixed_mapping=*/true);
-    fs.push(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, addrs));
+    fs.push_armed(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, addrs));
     fs.tick();
     REQUIRE(fs.unit.current_cycles_remaining() == kDefaultBramLatency + 2);
 
+    // The load is word-serial over its 16 distinct words: 2*16 + 3 = 35.
     ShUnitFixture fl(16, kDefaultBramLatency, /*fixed_mapping=*/true);
-    fl.push(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, addrs));
+    fl.push_armed(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, addrs));
     fl.tick();
-    REQUIRE(fl.unit.current_cycles_remaining() == kDefaultBramLatency + 16);
-    require_drains_in(fl, kDefaultBramLatency + 16);
+    REQUIRE(fl.unit.current_cycles_remaining() == kDefaultBramLatency + 2 * 16 + 3);
+    require_drains_in(fl, kDefaultBramLatency + 2 * 16 + 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -1618,9 +1809,11 @@ TEST_CASE("smem_access_pattern: a bank collision counts only within a phase",
     REQUIRE(smem_distinct_word_count(perturbed, 16) == WARP_SIZE);
 
     ShUnitFixture f(16, kDefaultBramLatency, /*fixed_mapping=*/true);
-    f.push(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, perturbed));
+    f.push_armed(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, perturbed));
     f.tick();
-    REQUIRE(f.unit.current_cycles_remaining() == kDefaultBramLatency + WARP_SIZE);
+    // 32 distinct words, word-serial as a load: 1 + (2*32 + 3).
+    REQUIRE(f.unit.current_cycles_remaining() ==
+            kDefaultBramLatency + 2 * WARP_SIZE + 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -1683,9 +1876,9 @@ TEST_CASE("smem_access_pattern: per-phase buckets at 16 banks",
 // disagree there.
 //
 // The forced-bit pair vector is the separator: degree 1 (legacy prices it at
-// bram_latency + 1) versus 8 distinct words (the datapath prices it at
-// bram_latency + 8). A single shared charge path would return the same number
-// for both fixtures.
+// bram_latency + 1) versus 8 distinct words (the datapath prices a store at
+// bram_latency + 2*8 + 2). A single shared charge path would return the same
+// number for both fixtures.
 // ---------------------------------------------------------------------------
 TEST_CASE("SharedMemoryUnit: the legacy degree charge and the phased charge "
           "disagree at 16 banks",
@@ -1693,14 +1886,14 @@ TEST_CASE("SharedMemoryUnit: the legacy degree charge and the phased charge "
     const auto addrs = forced_bit_pair_words();
 
     ShUnitFixture legacy(16, kDefaultBramLatency, /*fixed_mapping=*/false);
-    legacy.push(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, addrs));
+    legacy.push_armed(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, addrs));
     legacy.tick();
     REQUIRE(legacy.unit.current_cycles_remaining() == kDefaultBramLatency + 1);
 
     ShUnitFixture phased(16, kDefaultBramLatency, /*fixed_mapping=*/true);
-    phased.push(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, addrs));
+    phased.push_armed(make_shared_entry(0, /*rd=*/0, /*is_load=*/false, addrs));
     phased.tick();
-    REQUIRE(phased.unit.current_cycles_remaining() == kDefaultBramLatency + 8);
+    REQUIRE(phased.unit.current_cycles_remaining() == kDefaultBramLatency + 2 * 8 + 2);
 
     // Both fixtures record the same prospective split regardless of which
     // charge is in force (spec §5.7: the three helpers are the single source
@@ -1714,8 +1907,104 @@ TEST_CASE("SharedMemoryUnit: the legacy degree charge and the phased charge "
     // both modes, where the legacy charge (degree 2) and the phased charge
     // (2 service cycles) happen to coincide.
     ShUnitFixture fast(16, kDefaultBramLatency, /*fixed_mapping=*/true);
-    fast.push(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, contiguous_words(0)));
+    fast.push_armed(make_shared_entry(0, /*rd=*/5, /*is_load=*/true, contiguous_words(0)));
     fast.tick();
     REQUIRE(fast.stats.shared_mem_fixed_fast_accesses == 1);
     REQUIRE(fast.stats.shared_mem_fixed_slow_accesses == 0);
+}
+
+// ---------------------------------------------------------------------------
+// Claim (spec §4.3 / §4.7 / §5.7): a RESERVED SHLD is not held to its slot.
+// The unit presents a completed load at its natural completion whatever the
+// deadline stamped on it says, and the arbiter ranks it as an LDST-typed
+// source: presented beside a due fixed writeback it takes the port, the fixed
+// entry is preempted, the writeback-stall equation fires, and the preemption
+// is attributed to the scratchpad path (smem_writeback_preempt_cycles). A
+// model that withheld the result until its deadline would leave the fixed
+// entry uncontested here and both counters at zero.
+// ---------------------------------------------------------------------------
+TEST_CASE("SharedMemoryUnit: a reserved SHLD completing before its slot presents "
+          "at once and preempts a due fixed writeback",
+          "[shared_memory][writeback][timing]") {
+    Stats stats;
+    Scoreboard scoreboard;
+    WritebackArbiter arbiter(scoreboard, stats);
+
+    QueuedWritebackSource gather_stub(ExecUnit::LDST);  // registered first, EMPTY
+    QueuedWritebackSource fixed_stub(ExecUnit::ALU);    // the due fixed writeback
+
+    RegFifo<AddrGenFIFOEntry> shared_fifo;
+    SharedMemoryUnit unit(16, kDefaultBramLatency, stats);
+    unit.set_shared_mem_fifo(&shared_fifo);
+    arbiter.add_source(&gather_stub);
+    arbiter.add_source(&fixed_stub);
+    arbiter.add_source(&unit);
+
+    // A reserved load whose slot is far in the future (the deadline is in
+    // the scheduler's logical clock; no scheduler is wired, so nothing can
+    // even read it -- the point is that nothing needs to).
+    auto entry = make_shared_entry(/*warp=*/0, /*rd=*/5, /*is_load=*/true,
+                                   contiguous_words(0));
+    entry.smem_wb_deadline = 1000;
+    shared_fifo.stage_push(entry);
+    shared_fifo.commit();
+
+    auto drive_unit = [&]() {
+        unit.seed_next();
+        unit.evaluate();
+        unit.commit();
+        shared_fifo.commit();
+    };
+    // Head visible, pop (1 + 2 phases + read cut = 4), 4->3, 3->2, 2->1.
+    for (int k = 0; k < 5; ++k) drive_unit();
+    REQUIRE(unit.busy());
+    REQUIRE_FALSE(unit.current_has_result());
+    drive_unit();  // 1->0: the result is presented at natural completion
+    REQUIRE(unit.current_has_result());
+
+    // A due fixed writeback contends on the same cycle.
+    WritebackEntry alu_entry;
+    alu_entry.valid = true;
+    alu_entry.warp_id = 0;
+    alu_entry.dest_reg = 7;
+    alu_entry.source_unit = ExecUnit::ALU;
+    fixed_stub.enqueue(alu_entry);
+    scoreboard.seed_next();
+    scoreboard.set_pending(0, 5);
+    scoreboard.set_pending(0, 7);
+    scoreboard.commit();
+
+    unit.seed_next();
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    // The SHLD won the port over the due fixed entry: the equation fired and
+    // is attributed to the scratchpad.
+    REQUIRE(stats.fixed_writeback_preempted_cycles == 1);
+    REQUIRE(stats.smem_writeback_preempt_cycles == 1);
+    REQUIRE_FALSE(arbiter.current_writeback_stalled());  // registered: lands next cycle
+    unit.evaluate();
+    unit.commit();
+    arbiter.commit();
+    scoreboard.commit();
+    shared_fifo.commit();
+    REQUIRE(arbiter.current_committed_entry().has_value());
+    REQUIRE(arbiter.current_committed_entry()->dest_reg == 5);
+    REQUIRE(arbiter.current_committed_entry()->from_scratchpad);
+    REQUIRE_FALSE(unit.current_has_result());  // consumed exactly once
+    REQUIRE(fixed_stub.current_has_result());  // the loser holds
+
+    // The freeze lands on the following cycle and the held fixed entry drains
+    // into the now-free port (the port is outside the freeze domain).
+    unit.seed_next();
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    REQUIRE(arbiter.current_writeback_stalled());
+    REQUIRE(stats.writeback_frozen_cycles == 1);
+    REQUIRE(stats.fixed_writeback_preempted_cycles == 1);  // no second event
+    unit.evaluate();
+    unit.commit();
+    arbiter.commit();
+    scoreboard.commit();
+    REQUIRE(arbiter.current_committed_entry()->dest_reg == 7);
+    REQUIRE_FALSE(arbiter.current_committed_entry()->from_scratchpad);
 }

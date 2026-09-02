@@ -41,8 +41,9 @@ struct AddrGenFIFOEntry {
     TraceEvent trace;  // Contains addresses, store data, etc.
     uint64_t issue_cycle = 0;
     // SHLD reserved-writeback deadline (logical cycles; 0 = unreserved),
-    // read by the SharedMemoryUnit at pop to hold the completed result for
-    // its reserved port slot (sec 4.7).
+    // read by the SharedMemoryUnit at completion to classify the result as
+    // in / before / after its reserved port slot (sec 4.3 instrumentation);
+    // the unit holds nothing against it.
     uint64_t smem_wb_deadline = 0;
 };
 

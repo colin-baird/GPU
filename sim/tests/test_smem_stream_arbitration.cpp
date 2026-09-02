@@ -16,9 +16,11 @@
 //     released at STREAM END, not completion" -- the streamer's own file
 //     header comment: "a TMMA's drain phase... touches only TMEM... frees
 //     the scratchpad the cycle after its last activation read").
-//   * gpu_architectural_spec.md sec 5.7 ("Bank-conflict serialization":
-//     per-warp SharedMemoryUnit occupancy = shared_mem_bram_latency_cycles
-//     + bank_conflict_degree).
+//   * gpu_architectural_spec.md sec 5.7 (the phased fixed bank->slot
+//     service: per-warp SharedMemoryUnit occupancy =
+//     shared_mem_bram_latency_cycles + one of the four service counts --
+//     fast store PHASES, fast load PHASES + 1, slow store 2W + 2, slow load
+//     2W + 3 -- and FIFO admission at push + 2).
 //
 // See test_tensor_orchestrator.cpp's file header for the general
 // observability notes (Stats + per-cycle WarpRestReason/pc snapshots are
@@ -272,16 +274,16 @@ TEST_CASE("SmemStreamArbitration: a bank-conflict-heavy SHLD delays a following 
     };
 
     // Stride 4B: lane L -> word L -> bank L & 15, both phases bijective and
-    // row-uniform (phase 0 reads row 0, phase 1 row 1) -> fast, 2 service
-    // cycles.
+    // row-uniform (phase 0 reads row 0, phase 1 row 1) -> fast load, 2
+    // phases + the read cut = 3 service cycles.
     uint64_t free_completion = run_case(4);
     // Stride 128B: lane L -> word L*32 -> bank 0 for every lane with 32
     // distinct words. Routable (every bank bit force-able) but the rows
-    // differ within each phase, so the load takes the word-serial drain: 32
-    // service cycles. Extra occupancy = 32 - 2 = 30.
+    // differ within each phase, so the load takes the word-serial drain:
+    // 2*32 + 3 = 67 service cycles. Extra occupancy = 67 - 3 = 64.
     uint64_t heavy_completion = run_case(128);
 
-    REQUIRE(heavy_completion - free_completion == 30);
+    REQUIRE(heavy_completion - free_completion == 64);
 }
 
 // ---------------------------------------------------------------------------
@@ -545,9 +547,10 @@ AddrGenFIFOEntry make_shld_entry() {
 }
 
 // stride_bytes controls the bank-conflict degree against the fixture's 16
-// banks: stride 4 -> lane L hits bank L&15 (conflict-free, degree 1);
-// stride 64 -> word L*16 -> bank 0 for every lane, 32 distinct words ->
-// degree 32 (occupancy 1 + 32 = 33 with bram_latency 1).
+// banks: stride 4 -> lane L hits bank L&15 (conflict-free, a fast store at
+// 2 phases); stride 64 -> word L*16 -> bank 0 for every lane, 32 distinct
+// words -> the word-serial store drain, 2*32 + 2 = 66 service cycles
+// (occupancy 1 + 66 = 67 with bram_latency 1).
 AddrGenFIFOEntry make_shst_entry(uint32_t stride_bytes = 4) {
     AddrGenFIFOEntry e;
     e.valid = true;
@@ -570,21 +573,24 @@ TEST_CASE("SmemStreamArbitration: SharedMemoryUnit does not pop a new entry "
           "[tensor][smem][unit]") {
     RaceFixture f;
 
-    // Cycle 1: a TMMA lands in the tensor FIFO (staged push; committed at
-    // end of cycle) and an SHLD lands in the shared-memory FIFO. Neither
-    // side can act on either yet -- both reads are committed-state.
+    // Cycle 0: an SHLD lands in the shared-memory FIFO (staged push;
+    // committed at end of cycle). Cycle 1: it is head-visible -- spec sec
+    // 5.7 admits it at push + 2, so the unit cannot pop it yet -- and a TMMA
+    // lands in the tensor FIFO. Neither side can act on either yet -- both
+    // reads are committed-state.
     const DispatchInput tmma = make_tmma_input();
     f.fifo.stage_push(make_shld_entry());
+    f.tick();
     f.tick(&tmma);
     REQUIRE(f.tensor_unit.current_busy());          // TMMA committed
-    REQUIRE(f.fifo.current_size() == 1);            // SHLD committed
+    REQUIRE(f.fifo.current_size() == 1);            // SHLD committed, admitted
     REQUIRE_FALSE(f.tensor_unit.current_smem_owned());
     REQUIRE_FALSE(f.shared_unit.current_busy());
 
     // Cycle 2 -- the constructed coincidence: the streamer sees the
     // SharedMemoryUnit committed-idle and stages the grant; the
-    // SharedMemoryUnit sees a committed SHLD at its FIFO head and the
-    // committed grant still false. Without the acquire wire both would
+    // SharedMemoryUnit sees a committed, admitted SHLD at its FIFO head and
+    // the committed grant still false. Without the acquire wire both would
     // start. The wire must make the SharedMemoryUnit defer.
     f.tick();
     CHECK(f.tensor_unit.current_smem_owned());
@@ -614,12 +620,14 @@ TEST_CASE("SmemStreamArbitration: no tensor SMEM demand leaves the "
           "SharedMemoryUnit pop path unaffected",
           "[tensor][smem][unit]") {
     // Sanity complement: with no tensor op queued, the acquire wire never
-    // asserts and the SHLD pops on its first eligible cycle.
+    // asserts and the SHLD pops on its first eligible cycle -- push + 2.
     RaceFixture f;
     f.fifo.stage_push(make_shld_entry());
     f.tick();                                   // SHLD commits into the FIFO
     REQUIRE(f.fifo.current_size() == 1);
-    f.tick();                                   // idle-pop cycle
+    f.tick();                                   // head-visible (push + 1)
+    CHECK_FALSE(f.shared_unit.current_busy());
+    f.tick();                                   // idle-pop cycle (push + 2)
     CHECK(f.shared_unit.current_busy());
     CHECK(f.fifo.current_empty());
 }
@@ -636,14 +644,17 @@ TEST_CASE("SmemStreamArbitration: dual-port -- a SHST pops and drains while the 
           "[tensor][smem][unit][dualport]") {
     RaceFixture f(/*dual_port=*/true);
 
-    // Cycle 1: a TMMA lands in the tensor FIFO and a SHST lands in the
-    // shared-memory FIFO (both committed at end of cycle).
+    // Cycle 0: a SHST lands in the shared-memory FIFO. Cycle 1: it is
+    // head-visible (admission at push + 2, spec sec 5.7) and a TMMA lands in
+    // the tensor FIFO (both committed at end of cycle).
     const DispatchInput tmma = make_tmma_input();
     f.fifo.stage_push(make_shst_entry());
+    f.tick();
     f.tick(&tmma);
     REQUIRE(f.tensor_unit.current_busy());
     REQUIRE(f.fifo.current_size() == 1);
     REQUIRE_FALSE(f.tensor_unit.current_smem_owned());
+    REQUIRE_FALSE(f.shared_unit.current_busy());
 
     // Cycle 2 -- the acquisition cycle: the streamer stages the grant AND
     // the SHST pops in the same cycle. Both are legal: the write ports are
@@ -684,10 +695,12 @@ TEST_CASE("SmemStreamArbitration: single-port -- a SHST is blocked for the whole
 
     const DispatchInput tmma = make_tmma_input();
     f.fifo.stage_push(make_shst_entry());
-    f.tick(&tmma);
+    f.tick();          // the store commits; head-visible next cycle
+    f.tick(&tmma);     // admitted from the cycle after this one
     REQUIRE(f.fifo.current_size() == 1);
 
-    // Acquisition cycle: grant staged, SHST pop deferred.
+    // Acquisition cycle: grant staged, SHST pop deferred (it is admitted
+    // this cycle, so only the grant holds it).
     f.tick();
     CHECK(f.tensor_unit.current_smem_owned());
     CHECK_FALSE(f.shared_unit.current_busy());
@@ -783,6 +796,7 @@ TEST_CASE("SmemStreamArbitration: an in-flight SHST does not delay the grant "
         }
         f.fifo.stage_push(entry);
         f.tick();                    // entry commits into the FIFO
+        f.tick();                    // head-visible (admission at push + 2)
         f.tick();                    // idle-pop: the access starts draining
         REQUIRE(f.shared_unit.current_busy());
 
@@ -813,14 +827,14 @@ TEST_CASE("SmemStreamArbitration: an in-flight SHST does not delay the grant "
     auto [dual_load_ticks, dual_load_overlap] =
         acquire_delay(/*dual_port=*/true, /*in_flight_is_load=*/true);
 
-    // Dual-port + in-flight store: granted immediately (the store's ~30
+    // Dual-port + in-flight store: granted immediately (the store's ~60
     // remaining drain cycles do not gate the read ports) and the store is
     // still draining when the stream starts -- the actual overlap.
     CHECK(dual_store_ticks <= 2);
     CHECK(dual_store_overlap);
 
     // Single-port + in-flight store: the grant waits out the store's full
-    // 33-cycle occupancy.
+    // 67-cycle occupancy.
     CHECK(single_store_ticks >= 25);
     CHECK_FALSE(single_store_overlap);
 
@@ -831,33 +845,34 @@ TEST_CASE("SmemStreamArbitration: an in-flight SHST does not delay the grant "
 }
 
 // ---------------------------------------------------------------------------
-// Bank-conflict serialization is unchanged for an overlapped store (spec
-// sec 5.7: "its full bank-conflict serialization applies unchanged"): a
-// degree-32 SHST popped during the owned window occupies the unit for
-// 1 + 32 = 33 cycles and records the same conflict stats as an uncontended
-// one.
+// Word-serial serialization is unchanged for an overlapped store (spec sec
+// 5.7: "its full bank-conflict serialization applies unchanged"): a
+// 32-distinct-word SHST popped during the owned window occupies the unit
+// for 1 + (2*32 + 2) = 67 cycles and records the same conflict stats as an
+// uncontended one.
 // ---------------------------------------------------------------------------
 TEST_CASE("SmemStreamArbitration: dual-port -- an overlapped SHST still pays its "
-          "full bank-conflict occupancy",
+          "full word-serial occupancy",
           "[tensor][smem][unit][dualport]") {
     RaceFixture f(/*dual_port=*/true);
 
     const DispatchInput tmma = make_tmma_input();
-    f.fifo.stage_push(make_shst_entry(/*stride_bytes=*/64));  // degree 32
-    f.tick(&tmma);
-    f.tick();  // acquisition + store pop
+    f.fifo.stage_push(make_shst_entry(/*stride_bytes=*/64));  // 32 distinct words
+    f.tick();          // the store commits
+    f.tick(&tmma);     // head-visible; admitted from the next cycle
+    f.tick();          // acquisition + store pop
     REQUIRE(f.tensor_unit.current_smem_owned());
     REQUIRE(f.shared_unit.current_busy());
     CHECK(f.stats.shared_mem_stores_during_stream == 1);
     CHECK(f.stats.shared_mem_bank_conflicts == 31);
     CHECK(f.stats.shared_mem_conflict_histogram[31] == 1);
 
-    // Occupancy = bram_latency(1) + degree(32) = 33 cycles of busy_,
-    // counted from the pop's commit.
+    // Occupancy = bram_latency(1) + slow store (2*32 + 2 = 66) = 67 cycles
+    // of busy_, counted from the pop's commit.
     int busy_cycles = 1;  // the pop cycle itself committed busy_ = true
     for (int i = 0; i < 100 && f.shared_unit.current_busy(); ++i) {
         f.tick();
         if (f.shared_unit.current_busy()) ++busy_cycles;
     }
-    CHECK(busy_cycles == 33);
+    CHECK(busy_cycles == 67);
 }

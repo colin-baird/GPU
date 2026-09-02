@@ -46,6 +46,7 @@ const char* to_string(WarpRestReason reason) {
         case WarpRestReason::WAIT_MEMORY_RESPONSE: return "wait_memory_response";
         case WarpRestReason::WAIT_WRITEBACK:       return "wait_writeback";
         case WarpRestReason::WAIT_BARRIER:         return "wait_barrier";
+        case WarpRestReason::WAIT_SMEM_STORE_DRAIN: return "wait_smem_store_drain";
         case WarpRestReason::WAIT_TWAIT:           return "wait_twait";
         case WarpRestReason::WAIT_CPWAIT:          return "wait_cpwait";
         case WarpRestReason::WAIT_TMEM_PORT:       return "wait_tmem_port";

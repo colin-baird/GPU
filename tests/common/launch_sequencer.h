@@ -157,6 +157,33 @@ inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
         std::fprintf(stderr, "\n");
     }
 
+    // Optional per-launch scratchpad-path dump (stderr, machine-parsable): set
+    // GPU_SIM_SMEM_DUMP=1 to emit one line per launch with the writeback
+    // freeze, SHLD reservation, shared-store RAW gate and barrier-release
+    // counters (spec sec 4.3 / 4.7 / 4.9 / 5.7), for attributing a chain's
+    // scratchpad timing per kernel without the harness printing full Stats.
+    if (const char* dump = std::getenv("GPU_SIM_SMEM_DUMP");
+        dump != nullptr && dump[0] == '1') {
+        const Stats& s = result.stats;
+        std::fprintf(stderr,
+                     "SMEM %s cycles=%llu frozen=%llu preempt=%llu smem_preempt=%llu "
+                     "reserved=%llu hits=%llu early=%llu late=%llu deferral=%llu "
+                     "store_drain=%llu barrier_hold=%llu barrier_releases=%llu\n",
+                     step.elf_path.c_str(),
+                     static_cast<unsigned long long>(result.cycles),
+                     static_cast<unsigned long long>(s.writeback_frozen_cycles),
+                     static_cast<unsigned long long>(s.fixed_writeback_preempted_cycles),
+                     static_cast<unsigned long long>(s.smem_writeback_preempt_cycles),
+                     static_cast<unsigned long long>(s.smem_wb_reserved),
+                     static_cast<unsigned long long>(s.smem_wb_reserved_hits),
+                     static_cast<unsigned long long>(s.smem_wb_reserved_early),
+                     static_cast<unsigned long long>(s.smem_wb_reserved_late),
+                     static_cast<unsigned long long>(s.smem_wb_reserve_deferral_cycles),
+                     static_cast<unsigned long long>(s.smem_store_drain_stall_cycles),
+                     static_cast<unsigned long long>(s.barrier_smem_drain_hold_cycles),
+                     static_cast<unsigned long long>(s.barrier_releases));
+    }
+
     // Optional per-launch instruction-mix dump (stderr, machine-parsable): set
     // GPU_SIM_MIX_DUMP=1 to emit one line per launch carrying the issue-time
     // mix histograms, so a multi-launch chain can be attributed per kernel

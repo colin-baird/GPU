@@ -471,13 +471,16 @@ TEST_CASE("CopyEngine: a denied write port pins residency at the budget and "
     DeniedPortFixture f;
 
     // Cycle 1: the store enters the scratchpad FIFO and the copy descriptor is
-    // accepted. Cycle 2: the store pops -- long before the engine's first row
-    // is ready -- and owns the write ports for kBramLatency + kDenyDegree
-    // cycles, while the engine issues its first line read.
+    // accepted. Cycle 2: the store is head-visible (spec sec 5.7 admits it at
+    // push + 2). Cycle 3: the store pops -- long before the engine's first
+    // row is ready -- and owns the write ports for its word-serial drain
+    // (kBramLatency + 2 * kDenyDegree + 2 cycles), while the engine issues
+    // its first line read.
     f.push_smem(make_conflicting_store(/*warp_id=*/1, kDenyDegree));
     const DispatchInput d =
         CopyFixture::make_desc(0, 0x1000, 0x0000, kLine, kRows, kLine);
     f.tick(&d);
+    f.tick();
     f.tick();
     REQUIRE(f.smem.current_write_port_busy());
 

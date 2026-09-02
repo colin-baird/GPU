@@ -199,3 +199,56 @@ TEST_CASE("Barrier integration: re-arms across a counted loop",
     REQUIRE(f.stats.barrier_releases == kIters);
     REQUIRE(f.stats.barrier_arrivals == kIters * kWarps);
 }
+
+// ---------------------------------------------------------------------------
+// The release waits for the scratchpad (spec §4.9 / §5.7 Synchronization): the
+// producer's SHST is still queued, in service or landing on the bank write
+// ports when the last warp arrives, so the release is withheld for those
+// cycles and every one of them is counted. A release on the arrival count
+// alone would leave the counter at zero. The value check is the marquee
+// test's; here the claim is the withheld release itself.
+//
+// The producer's store is word-serial (every lane a distinct word in one
+// bank: 2*32 + 2 service cycles, spec §5.7), so the store path stays
+// non-quiescent for some 70 cycles after the store reaches the unit, and the
+// consumer warp is padded so that it arrives inside that window rather than
+// while the store is still in the address-generation walk (which the release
+// cannot see and need not: every post-barrier SHLD queues behind it in the
+// same in-order path).
+// ---------------------------------------------------------------------------
+TEST_CASE("Barrier integration: the release is withheld while the producer's "
+          "SHST is still reaching the banks",
+          "[integration][barrier][shared_memory]") {
+    BarrierFixture f(2);
+    f.load_program({
+        CSRRS(6, isa::CSR_WARP_ID),  // 0x00
+        CSRRS(7, isa::CSR_LANE_ID),  // 0x04
+        SLLI(8, 7, 6),               // 0x08: x8 = lane * 64 -- one bank, 32 words
+        ADDI(5, 0, 0x123),           // 0x0C
+        BNE(6, 0, 0x0C),             // 0x10: warp 1 -> 0x1C (skips the SHST)
+        SHST(5, 8, 32),              // 0x14: warp 0's store; lane 0 writes byte 32
+        JAL(0, 0x14),                // 0x18: warp 0 -> 0x2C, over the padding
+        ADDI(11, 0, 1),              // 0x1C: warp 1 padding, arrives late
+        ADDI(12, 0, 2),              // 0x20
+        ADDI(13, 0, 3),              // 0x24
+        ADDI(14, 0, 4),              // 0x28
+        BARRIER(),                   // 0x2C
+        SHLD(7, 0, 32),              // 0x30: both warps read lane 0's word
+        ADDI(10, 7, 0),              // 0x34
+        ECALL(),                     // 0x38
+    });
+
+    uint64_t cycles = f.run(/*max_cycles=*/50000);
+    REQUIRE(cycles < 50000);
+    REQUIRE(f.stats.barrier_arrivals == 2);
+    REQUIRE(f.stats.barrier_releases == 1);
+    for (uint32_t lane = 0; lane < WARP_SIZE; ++lane) {
+        REQUIRE(f.reg(1, lane, 10) == 0x123);
+        REQUIRE(f.reg(0, lane, 10) == 0x123);
+    }
+    // The last arrival lands while the SHST is still queued, in its
+    // word-serial service, or landing, so the release was withheld at least
+    // once and for no longer than the store's whole path.
+    REQUIRE(f.stats.barrier_smem_drain_hold_cycles > 0);
+    REQUIRE(f.stats.barrier_smem_drain_hold_cycles < 96);
+}

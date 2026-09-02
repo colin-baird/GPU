@@ -263,7 +263,14 @@ SharedMemoryUnit::SharedMemoryUnit(uint32_t num_banks,
       fixed_mapping_(fixed_mapping),
       stats_(stats) {
     register_state(&busy_, &cycles_remaining_, &pending_entry_,
-                   &result_buffer_, &completions_total_);
+                   &result_buffer_, &completions_total_, &head_armed_,
+                   &store_landing_);
+}
+
+bool SharedMemoryUnit::fifo_committed_empty() const {
+    return ldst_ != nullptr
+               ? ldst_->current_shared_fifo_empty()
+               : (shared_mem_fifo_ == nullptr || shared_mem_fifo_->current_empty());
 }
 
 void SharedMemoryUnit::evaluate() {
@@ -276,16 +283,32 @@ void SharedMemoryUnit::evaluate() {
     //     sweep-position #1 -- this unit's evaluate() runs later, so an
     //     already-consumed result must not be re-presented to the arbiter on
     //     this same cycle.
-    //  2. Otherwise, if busy_, decrement cycles_remaining_ once per
-    //     non-frozen cycle. When it reaches 0:
+    //  2. Otherwise, if busy_, decrement cycles_remaining_ once per cycle
+    //     (this unit never freezes). When it reaches 0:
     //       - for a SHLD, populate result_buffer_ with the 32-lane result the
     //         functional model precomputed; busy_ stays true until the
     //         arbiter consumes it (visible next cycle via current_has_result).
-    //       - for a SHST, free busy_ immediately.
-    //  3. Otherwise (idle), pop one entry from shared_mem_fifo_ and arm
-    //     cycles_remaining_ = bram_latency + bank_conflict_degree (or, under
-    //     fixed_mapping_, + the fixed bank->slot charge: 1 for a
-    //     butterfly-routable access, else its distinct-word count).
+    //       - for a SHST, free busy_ immediately and arm the store landing
+    //         shadow.
+    //  3. Otherwise (idle), pop one entry from shared_mem_fifo_ -- provided
+    //     it has stood at the head for a full cycle (FIFO admission at
+    //     push + 2, the class comment) -- and arm cycles_remaining_ =
+    //     bram_latency + the four-count service charge (or, under the legacy
+    //     charge, + bank_conflict_degree).
+
+    // The store landing shadow runs down every cycle (spec sec 5.7: a
+    // presented store record reaches the bank write ports two cycles later,
+    // one cycle past the occupancy that presented it).
+    if (store_landing_.next() > 0) {
+        store_landing_.next_mut()--;
+    }
+
+    // FIFO admission (spec sec 5.7): the head is armed for the NEXT cycle iff
+    // it stands there un-popped through this one. A pop below overrides
+    // this with false, so the successor head spends a cycle unarmed exactly
+    // as a freshly pushed entry does.
+    const bool fifo_empty = fifo_committed_empty();
+    head_armed_.set_next(!fifo_empty);
 
     // If a load result is in flight and the arbiter has just consumed it
     // (next_release_ driven in this same tick), keep busy_ as-is here --
@@ -322,28 +345,29 @@ void SharedMemoryUnit::evaluate() {
                     wb.issue_cycle = entry.issue_cycle;
                     // busy_ stays true while result is held; commit() applies
                     // the release when next_release_ is driven by the arbiter.
-                    // Reserved-SHLD schedule instrumentation: the earliest
-                    // present cycle, in the scheduler's clock, is the
+                    // The result is a scratchpad completion for the arbiter's
+                    // preemption accounting (smem_writeback_preempt_cycles).
+                    wb.from_scratchpad = true;
+                    // Reserved-SHLD schedule instrumentation (spec sec 4.3):
+                    // the present cycle, in the scheduler's clock, is the
                     // committed value read here + 2 (this cycle's commit,
-                    // then the committed-read present edge). At or before
-                    // the deadline = the result drains into exactly its
-                    // reserved slot, the hold in current_has_result()
-                    // absorbing any earliness (the hold-margin cycle, plus
-                    // any freeze that elapsed while the exempt datapath
-                    // kept going); past it = the reservation was missed
-                    // (bank conflict, streamer/queue delay) and the result
-                    // falls back to the preempting drain.
+                    // then the committed-read present edge). Equal to the
+                    // deadline = the result drains into exactly its reserved
+                    // slot; earlier = a freeze elapsed while this exempt
+                    // datapath kept draining, so the result presents in a
+                    // slot the bitmap did not protect and may preempt a due
+                    // fixed writeback; later = the reservation was missed
+                    // (bank conflict, streamer/queue delay) and the slot
+                    // expired unused. Nothing is held in any case.
                     if (entry.smem_wb_deadline != 0 && scheduler_ != nullptr) {
-                        const uint64_t earliest =
+                        const uint64_t present =
                             scheduler_->current_logical_cycle() + 2;
-                        if (earliest == entry.smem_wb_deadline) {
+                        if (present == entry.smem_wb_deadline) {
                             stats_.smem_wb_reserved_hits++;
-                        } else if (earliest > entry.smem_wb_deadline) {
+                        } else if (present > entry.smem_wb_deadline) {
                             stats_.smem_wb_reserved_late++;
                         } else {
-                            stats_.smem_wb_reserved_hits++;
-                            stats_.smem_wb_reserved_hold_cycles +=
-                                entry.smem_wb_deadline - earliest;
+                            stats_.smem_wb_reserved_early++;
                         }
                     }
                 } else {
@@ -361,10 +385,15 @@ void SharedMemoryUnit::evaluate() {
                     pending_entry_.next_mut().valid = false;
                 }
             } else {
-                // SHST: no writeback. Free busy_ immediately.
+                // SHST: no writeback. Free busy_ immediately. The store's
+                // last presented record is still in flight toward the bank
+                // write ports for one cycle past this occupancy (spec sec
+                // 5.7) -- arm the landing shadow so the store path reads
+                // non-quiescent on the cycle after busy_ clears.
                 completions_total_.next_mut()++;
                 busy_.set_next(false);
                 pending_entry_.next_mut().valid = false;
+                store_landing_.set_next(1);
             }
         }
         return;
@@ -422,11 +451,14 @@ void SharedMemoryUnit::evaluate() {
     // shape CoalescingUnit uses against LdStUnit's global FIFO. ldst_ may
     // be null in unit tests; in that case fall through to direct RegFifo
     // access (the FIFO is committed by TimingModel either way).
-    const bool fifo_empty =
-        ldst_ != nullptr
-            ? ldst_->current_shared_fifo_empty()
-            : (shared_mem_fifo_ == nullptr || shared_mem_fifo_->current_empty());
     if (fifo_empty) {
+        return;
+    }
+    // FIFO admission (spec sec 5.7): an entry is poppable at push + 2 at the
+    // earliest -- head-visible at push + 1, its routability verdict standing
+    // beside it from push + 2. A head that only became visible this cycle
+    // waits one more.
+    if (!head_armed_.current()) {
         return;
     }
     const auto& front =
@@ -456,30 +488,39 @@ void SharedMemoryUnit::evaluate() {
     if (shared_mem_fifo_ != nullptr) {
         shared_mem_fifo_->stage_pop();
     }
+    // The successor head (if any) spends the next cycle unarmed: a pop
+    // consumes the head's standing verdict, and the entry behind it has to
+    // stand as head for a cycle of its own before it may pop.
+    head_armed_.set_next(false);
 
     pending_entry_.set_next(front);
     busy_.set_next(true);
     const uint32_t degree =
         bank_conflict_degree(front.trace.mem_addresses, num_banks_, front.trace.active_mask);
     // Fixed bank->slot datapath model (config shared_mem_fixed_mapping, the
-    // architectural default): a butterfly-routable access is served in one
-    // bank cycle per lane phase -- WARP_SIZE / num_banks cycles, low phase
-    // first -- and anything else word-serially at one distinct word per
-    // cycle. Both predicates are pure and evaluated on every pop so the
-    // counters below report the split regardless of which charge is in
-    // force.
+    // architectural default), spec sec 5.7's FOUR service counts: a
+    // butterfly-routable access presents one bank access per lane phase --
+    // WARP_SIZE / num_banks cycles, low phase first -- and anything else
+    // runs the word-serial drain, whose every distinct word costs a
+    // two-cycle election followed by two delivery ranks (2W + 2). A LOAD of
+    // either kind costs ONE MORE cycle than the store on the same schedule:
+    // the read network carries a pipeline cut, so its routed words land a
+    // cycle after the banks present them. Both predicates are pure and
+    // evaluated on every pop so the counters below report the split
+    // regardless of which charge is in force.
     const uint32_t service_phases = WARP_SIZE / num_banks_;
     const bool fixed_fast = smem_fixed_mapping_fast_path(
         front.trace.mem_addresses, num_banks_, front.trace.active_mask,
         front.trace.is_shared_load);
-    const uint32_t fixed_slow_cycles =
+    const uint32_t fixed_slow_words =
         fixed_fast ? 0
                    : smem_distinct_word_count(front.trace.mem_addresses,
                                               num_banks_,
                                               front.trace.active_mask);
-    const uint32_t occupancy =
-        fixed_mapping_ ? (fixed_fast ? service_phases : fixed_slow_cycles)
-                       : degree;
+    const uint32_t read_cut = front.trace.is_shared_load ? 1 : 0;
+    const uint32_t fixed_service =
+        (fixed_fast ? service_phases : (2 * fixed_slow_words + 2)) + read_cut;
+    const uint32_t occupancy = fixed_mapping_ ? fixed_service : degree;
     cycles_remaining_.set_next(bram_latency_cycles_ + occupancy);
 
     // Per-op stats (recorded once at pop). The histogram index is degree - 1
@@ -515,7 +556,7 @@ void SharedMemoryUnit::evaluate() {
         stats_.shared_mem_fixed_fast_accesses++;
     } else {
         stats_.shared_mem_fixed_slow_accesses++;
-        stats_.shared_mem_fixed_slow_cycles += fixed_slow_cycles;
+        stats_.shared_mem_fixed_slow_cycles += fixed_slow_words;
     }
 }
 
@@ -558,17 +599,6 @@ void SharedMemoryUnit::commit() {
     commit_all();
 }
 
-void SharedMemoryUnit::flush() {
-    // Direct both-slot write (Reg::initialize): flush() runs at the panic
-    // cascade's commit boundary, outside the seed/evaluate/commit sequence,
-    // so a staged-only clear could be lost to the next seed_all().
-    AddrGenFIFOEntry entry = pending_entry_.current();
-    if (entry.smem_wb_deadline != 0) {
-        entry.smem_wb_deadline = 0;
-        pending_entry_.initialize(entry);
-    }
-}
-
 void SharedMemoryUnit::reset() {
     reset_all();
     next_release_.reset();
@@ -577,25 +607,22 @@ void SharedMemoryUnit::reset() {
 }
 
 bool SharedMemoryUnit::current_has_result() const {
-    // REGISTERED unit->arbiter edge: returns true iff the committed result
-    // buffer holds a valid load result awaiting writeback -- AND, for a
-    // reserved SHLD (sec 4.7), its reserved slot has arrived: the result is
-    // withheld from the arbiter until the logical cycle it was scheduled to
-    // drain, so it lands in its collision-free bitmap slot instead of
-    // preempting a due fixed writeback. An unreserved (deadline 0) or late
-    // result presents immediately and preempts a due fixed writeback.
-    if (!result_buffer_.current().valid) {
-        return false;
-    }
-    const uint64_t deadline = pending_entry_.current().smem_wb_deadline;
-    if (deadline == 0 || scheduler_ == nullptr) {
-        return true;
-    }
-    // The scheduler's committed clock read during the arbiter's evaluate of
-    // wall cycle T carries the logical index of T-1; presenting when it
-    // reaches deadline-1 lands the writeback exactly on the deadline's
-    // logical cycle -- the bitmap slot the reservation protects.
-    return scheduler_->current_logical_cycle() + 1 >= deadline;
+    // REGISTERED unit->arbiter edge: true iff the committed result buffer
+    // holds a valid load result awaiting writeback. A completed SHLD
+    // presents at its natural completion whether or not it was reserved
+    // (spec sec 4.7): the reservation fixes where an undisturbed completion
+    // lands, and nothing here holds a result back.
+    return result_buffer_.current().valid;
+}
+
+bool SharedMemoryUnit::current_store_path_quiescent() const {
+    // Spec sec 5.7: nothing queued (a load head can hide a store behind it,
+    // so any entry counts), no store being served, and no presented store
+    // record still in flight toward the bank write ports.
+    const bool store_in_service =
+        busy_.current() && !pending_entry_.current().trace.is_shared_load;
+    return fifo_committed_empty() && !store_in_service &&
+           store_landing_.current() == 0;
 }
 
 WritebackEntry SharedMemoryUnit::consume_result() {

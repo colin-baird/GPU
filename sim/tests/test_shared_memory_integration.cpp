@@ -400,12 +400,13 @@ TEST_CASE("Shared memory integration: 32-way bank conflict serializes "
     REQUIRE(stats_conflict.shared_mem_bank_conflicts ==
             static_cast<uint64_t>(WARP_SIZE - 1) * kNumAccesses);
 
-    // Hand-derived timing claim: per-access cost differs by exactly 30
+    // Hand-derived timing claim: per-access cost differs by exactly 64
     // cycles at the default 16-bank geometry — the all-same-bank load is
-    // word-serial (32 distinct words) while the stride-1 load is fast at
-    // WARP_SIZE/banks = 2 service cycles; bram_latency cancels. Across
+    // word-serial over 32 distinct words (2*32 + 3 = 67 service cycles,
+    // spec §5.7's slow-load count) while the stride-1 load is fast at
+    // WARP_SIZE/banks + 1 = 3 service cycles; bram_latency cancels. Across
     // kNumAccesses serialized warp-accesses, the expected cycle-count delta
-    // is `30 * kNumAccesses`. The kernels share their entire pipeline-fill /
+    // is `64 * kNumAccesses`. The kernels share their entire pipeline-fill /
     // drain envelope, so the delta is the only moving piece.
     //
     // We allow a small wobble band to absorb writeback-arbiter contention
@@ -415,10 +416,12 @@ TEST_CASE("Shared memory integration: 32-way bank conflict serializes "
     // The band is tight enough to fail loudly on a degree-stubbed regression
     // (which would give delta ~= 0).
     const uint64_t cycle_delta = cycles_conflict - cycles_free;
-    const uint64_t expected_delta = static_cast<uint64_t>(WARP_SIZE - 2) * kNumAccesses;
-    // Tolerance: ±25% (=> ±30 cycles for the 120-cycle nominal delta) — plenty
-    // to absorb constant-offset wobble but well below the 120-cycle nominal,
-    // so a stubbed-to-zero conflict drain (delta ~= 0) fails the lower bound.
+    const uint64_t slow_load_service = 2 * WARP_SIZE + 3;
+    const uint64_t fast_load_service = WARP_SIZE / 16 + 1;
+    const uint64_t expected_delta = (slow_load_service - fast_load_service) * kNumAccesses;
+    // Tolerance: ±25% (=> ±256 cycles for the 1024-cycle nominal delta) —
+    // plenty to absorb constant-offset wobble but well below the nominal, so
+    // a stubbed-to-zero conflict drain (delta ~= 0) fails the lower bound.
     const uint64_t lower = (expected_delta * 3) / 4;
     const uint64_t upper = (expected_delta * 5) / 4;
     INFO("cycles_free=" << cycles_free << " cycles_conflict=" << cycles_conflict

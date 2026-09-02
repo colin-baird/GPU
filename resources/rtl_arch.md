@@ -3782,10 +3782,11 @@ schedules against, and re-declares no bundle field encoding. Three parts:
 - **`issue_outcome_e`** — the per-warp diagnostic, mirroring the sim's `SchedulerIssueOutcome`
   (`timing/warp_scheduler.h`) VALUE FOR VALUE in declaration order for its first 18 values (0..17,
   `ISO_` prefix), so a diagnostic captured from the RTL and one from the timing model compare
-  directly at L2 replay and L3 lockstep. `ISO_SMEM_STORE_DRAIN` (18) is APPENDED past the mirror:
-  it is §5.7's RTL-only RAW gate, which the timing model has no counterpart for, so a captured 18
-  says "a gate the timing model does not have refused this warp" instead of impersonating one it
-  does. Observability only — no gate reads it.
+  directly at L2 replay and L3 lockstep. `ISO_SMEM_STORE_DRAIN` (18) is APPENDED past the mirror,
+  and the timing model appends its `SMEM_STORE_DRAIN` at the same position: it is §5.7's RAW gate,
+  which both machines carry (the sim's from the `SharedMemoryUnit`'s `current_store_path_quiescent()`
+  and its own in-transit count), so a captured 18 compares directly too. Observability only — no
+  gate reads it.
 
 Geometry constants restate `dispatch_pkg`'s copies (package-forest rule); `WB_OFF_SFU` and
 `WB_OFF_DIVIDE` are pinned numerically with their derivations from `SFU_OCCUPANCY` / `DIV_WC_COMPUTE`
@@ -4230,7 +4231,7 @@ on a flop-only interior change — so P44's standing numbers describe an earlier
 | The same set face, delayed one cycle, out | `set_prev_valid_q`/`set_prev_warp_q`/`set_prev_reg_q`, REGISTERED forward — the set the scoreboard applied at the LAST edge, consumed by `instr_buffer` to complete the pending bits it maintains. The stage holds the same fact a second time PER WARP (`set_prev_oh_q` / `set_prev_rd_q`) for its own §4.3 read, because that compare is warp-local and must stay a plain flop read; the per-warp bank is provably the collected face under `wr_sel_oh_q`'s one-hot, and both banks are un-gated by the freeze because the scoreboard they describe is |
 | Scoreboard query in | the three outstanding planes, REGISTERED forward; every read is a combinational index INTO registered state. **THE PENDING PLANE IS NOT A PORT OF THIS MODULE.** §4.3's RAW/WAW read arrives on `hd0_pend_q`/`hd1_pend_q` beside the entries themselves — three bits per entry, the §8 pending bit of its `rs1`/`rs2`/`rd`, which `instr_buffer` maintains incrementally (its section carries the induction). What the face carries at ELIG cycle E is `pending(E-1) & ~clr(E-1)`; the set that landed at that same edge comes from this module's own `set_prev_*_q` bank, and the OR of the two is `pending(E)` exactly, because §8 commits clear-then-set and set-wins is what an OR reproduces. Behaviour-free retiming: it takes three 32:1 muxes per face entry (48 in the unit) off the widest cone in the stage |
 | Occupancy pins in | `dv_busy_q` (row 4); `ten_size_q`/`ten_pushes_q`; `cp_size_q`/`cp_pushes_q`/`cp_full_q` (the engine's own full flag ORed in as producer-authoritative belt and braces); `st_fifo_count_q`/`st_fifo_pushes_q`; `sm_fifo_size_q`/`sm_completions_q` (row 30a) |
-| Barrier release | `arrived_count == active_count > 0` **AND** `sm_store_path_quiescent_q` — the §5.7 AND is an RTL-ONLY, spec-mandated term (the sim satisfies §5.7's store-visibility guarantee trivially and carries no such term), so an RTL release can land later than the sim's whenever the store path is busy at the release cycle |
+| Barrier release | `arrived_count == active_count > 0` **AND** `sm_store_path_quiescent_q` — the §5.7 AND, spec-mandated; the sim's `WarpScheduler` ANDs the same predicate (`SharedMemoryUnit::current_store_path_quiescent()`, counting withheld cycles in `barrier_smem_drain_hold_cycles`), so the two release schedules agree whenever their store paths do |
 | TMEM parity in | `par_conflict[1:0]` — the orchestrator's published 2-ahead drain-read parity, indexed by the candidate's own resolved row parity. **PROVISIONAL**: the lookahead pin does not exist on `tensor_cmd_fe` yet |
 | Shadow clears in | `bs_clear` (the ALU's correct-resolve, a real pin at composition) and `rdz_clear` (fetch's redirect-applied — **PROVISIONAL**), COMBINATIONAL backward, both exempt from the freeze |
 | Residency in | `deact_valid_q`/`deact_warp_q` — ECALL's §6.5 retirement. **PROVISIONAL**: `opcol` gains the face at composition. Reset is ALL-ACTIVE (kernel-launch residency is the host interface's) and `fl_flush` does not touch it |

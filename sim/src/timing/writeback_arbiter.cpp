@@ -183,6 +183,13 @@ void WritebackArbiter::evaluate() {
         if (entry.dest_reg != 0) {
             scoreboard_.clear_pending(entry.warp_id, entry.dest_reg);
         }
+        // Attribute an LDST-over-due preemption to the scratchpad path when
+        // the winning LDST-typed source was the SharedMemoryUnit (spec sec
+        // 4.7 / 5.7): the shared-memory completion presents at its natural
+        // completion and preempts exactly as the gather buffer does.
+        if (writeback_stall_event_.value() && entry.from_scratchpad) {
+            stats_.smem_writeback_preempt_cycles++;
+        }
         // Drive the busy_ Wire when a winner was picked.
         busy_.drive(true);
         if (reserved_divide_drain) {

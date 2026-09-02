@@ -103,19 +103,43 @@ uint32_t smem_distinct_word_count(
     uint32_t active_mask = 0xFFFFFFFFu);
 
 // Per-SM scratchpad backend. Pops one AddrGenFIFOEntry from the cross-stage
-// shared_mem_fifo_ at a time, runs the bank-parallel residual-mask drain
-// (cycles = max distinct words per bank, broadcast-aware) plus a fixed BRAM
-// latency, then either presents a 32-lane gather-style load writeback to the
-// WritebackArbiter (SHLD) or simply releases the slot (SHST). Models the
-// CoalescingUnit's residual-mask loop pattern but keyed on bank instead of
-// cache line.
+// shared_mem_fifo_ at a time, charges the phased fixed bank->slot datapath's
+// service cycles (spec sec 5.7) plus the BRAM latency, then either presents a
+// 32-lane gather-style load writeback to the WritebackArbiter (SHLD) or
+// simply releases the slot (SHST).
+//
+// THE SERVICE SCHEDULE (spec sec 5.7). Let t be the cycle the pop is staged
+// and n the access's service count. The occupancy is bram_latency + n; the
+// result of a load is first visible to the arbiter at t + n + 2 and a store
+// (or an x0 load) frees the unit for a successor pop at t + n + 2. FOUR
+// service counts, with PHASES = WARP_SIZE / num_banks and W the access's
+// distinct-word count:
+//   fast store  n = PHASES        one bank presentation per lane phase
+//   fast load   n = PHASES + 1    the phases, then the read network's
+//                                 pipeline cut (every load costs one more
+//                                 cycle than the store on the same schedule)
+//   slow store  n = 2W + 2        W two-cycle word elections, then two
+//                                 delivery ranks before the bank access
+//   slow load   n = 2W + 3        the same, plus the read network's cut
+// (2, 3, 2W+2, 2W+3 at the 16-bank default.) The legacy conflict-degree
+// charge (fixed_mapping = false) keeps its single bram_latency + degree
+// count and is A/B-only.
+//
+// FIFO ADMISSION: an entry pushed at cycle p is head-visible at p + 1 and
+// POPPABLE at p + 2 at the earliest — the routability verdict that travels
+// beside the queue is combined on the cycle after the push, so the head's
+// controls must have stood for one full cycle before the pop that loads
+// them. Modelled by head_armed_ below.
 //
 // Single in-flight by design: the unit does not pop a second entry until the
 // first's result is fully consumed by the arbiter (loads) or its occupancy
-// countdown elapses (stores). This is the same hold-on-stall discipline used
-// by the other execution units; one in-flight result register suffices
-// because the functional model already computed the 32-lane result on
-// SHLD execute, so there is no per-lane gather-buffer file to maintain.
+// countdown elapses (stores). One in-flight result register suffices because
+// the functional model already computed the 32-lane result on SHLD execute,
+// so there is no per-lane gather-buffer file to maintain. A completed SHLD
+// presents at its natural completion and re-presents until the arbiter takes
+// it (loser-holds against the gather buffer); there is no deadline hold — a
+// reserved load (spec sec 4.3) lands in its reserved slot exactly when
+// undisturbed, and otherwise preempts like any LDST-typed source.
 class SharedMemoryUnit : public ExecutionUnit, public RegisteredStage {
 public:
     // `dual_port` selects simple-dual-port (1R1W) banks (spec sec 5.7,
@@ -171,22 +195,29 @@ public:
     void commit() override;
     void reset() override;
 
-    // Panic-flush hook (spec sec 4.8): clears the reserved-SHLD deadline on
-    // any in-flight entry so its held result presents immediately during the
-    // drain. The scheduler's flush resets the logical clock the deadline was
-    // stamped in, so an uncleared deadline would hold the result (and the
-    // unit's busy_) against a restarted clock for ~deadline cycles, stalling
-    // the drain into its timeout. The entry itself is NOT dropped -- the
-    // unit's in-flight access completes naturally during the drain, like the
-    // tensor and copy engines' work (and unlike the flushed gather file).
-    void flush();
-
     // REGISTERED unit->arbiter edge. A completed SHLD result is held in
-    // result_buffer_ until the arbiter consumes it; consume_result() is a
-    // pure read for the held buffer (same shape as the ALU/MUL/TLOOKUP fixed
-    // units). SHST occupies cycles but never produces a writeback.
+    // result_buffer_ from its natural completion until the arbiter consumes
+    // it; consume_result() is a pure read for the held buffer (same shape as
+    // the ALU/MUL/TLOOKUP fixed units). SHST occupies cycles but never
+    // produces a writeback. No reservation-driven hold exists: a reserved
+    // SHLD (spec sec 4.3) whose completion lands before its reserved slot --
+    // a writeback-stall freeze elapsed while this freeze-exempt unit kept
+    // draining -- presents early and preempts a due fixed writeback exactly
+    // as an unreserved one does (sec 4.7).
     bool current_has_result() const override;
     WritebackEntry consume_result() override;
+
+    // REGISTERED committed read of the SIMT STORE path's quiescence (spec sec
+    // 5.7): no SHLD/SHST is queued (any queued entry counts -- the in-order
+    // FIFO can hide a store behind a load head), no store is being served,
+    // and no presented store record is still in flight toward the bank write
+    // ports (a record lands two cycles after the unit presents it, so the
+    // path stays non-quiescent for one cycle after a store frees busy_). The
+    // scheduler ANDs this into the sec 4.9 barrier release and, together
+    // with its own shared-path in-transit count, into the sec 5.7 RAW gate
+    // that holds a TMMA/TMEMLD out of issue until staging stores have
+    // reached the banks. A zero-logic function of committed state.
+    bool current_store_path_quiescent() const;
 
     // The unit's writeback source-type. Returns LDST so the arbiter
     // classifies the SharedMemoryUnit alongside the load gather buffer file
@@ -228,10 +259,11 @@ public:
     }
     // Back-pointer to the WarpScheduler, used ONLY to read its committed
     // logical (non-frozen) cycle counter -- the clock every reserved-SHLD
-    // deadline is stamped in. Reading the stamping clock directly (rather
-    // than running a unit-local twin) makes the deadline compare drift-proof
-    // by construction. nullptr-tolerant for unit tests (no scheduler =>
-    // deadlines never hold; entries carry deadline 0 there anyway).
+    // deadline is stamped in -- for the smem_wb_reserved_hits / _early /
+    // _late instrumentation: the counters say whether a reserved load's
+    // completion landed in, before, or after its reserved slot. Nothing the
+    // unit does depends on the compare. nullptr-tolerant for unit tests (no
+    // scheduler => the counters stay silent).
     void set_scheduler(const class WarpScheduler* scheduler) {
         scheduler_ = scheduler;
     }
@@ -287,19 +319,35 @@ private:
     // Iterative carry-forward state. busy_ is true between pop and the cycle
     // result_buffer_.valid is consumed (loads) or cycles_remaining_ elapses
     // (stores). cycles_remaining_ holds the remaining drain cycles
-    // (bram_latency + bank_conflict_degree; bram_latency + the fixed
-    // bank->slot charge under fixed_mapping_). pending_entry_ records the
-    // warp/decoded/trace metadata; result_buffer_ is populated for loads
-    // when cycles_remaining_ reaches 0.
+    // (bram_latency + the four-count service charge under fixed_mapping_;
+    // bram_latency + bank_conflict_degree under the legacy charge).
+    // pending_entry_ records the warp/decoded/trace metadata; result_buffer_
+    // is populated for loads when cycles_remaining_ reaches 0.
     Reg<bool> busy_;
     Reg<uint32_t> cycles_remaining_;
     Reg<AddrGenFIFOEntry> pending_entry_;
     Reg<WritebackEntry> result_buffer_;
     // Monotonic completion-event count (see current_completions_total()).
-    // The reserved-SHLD deadline itself rides
-    // pending_entry_.smem_wb_deadline (0 = unreserved) and is compared
-    // against the scheduler's clock via scheduler_.
+    // pending_entry_.smem_wb_deadline (0 = unreserved) is the reserved-SHLD
+    // instrumentation stamp, compared against the scheduler's clock via
+    // scheduler_ when the result is built.
     Reg<uint64_t> completions_total_;
+    // FIFO admission (the class comment): true iff the committed FIFO head
+    // was already the head on the previous cycle -- the head's routability
+    // verdict has stood for a full cycle and the entry may pop. Staged every
+    // evaluate as "the head survives this cycle un-popped"; a fresh push, or
+    // the head just popped, leaves the next head unarmed for one cycle. With
+    // one access in flight and n >= PHASES this is observably identical to
+    // a per-slot ready bit set one cycle after each push: the only pop it
+    // ever delays is one that would otherwise fire at push + 1.
+    Reg<bool> head_armed_;
+    // Store landing shadow (current_store_path_quiescent()): the cycles a
+    // finished store's last presented record is still in flight toward the
+    // bank write ports after busy_ has cleared. Armed to 1 by a store's
+    // completion, decremented once per evaluate, so the path reads
+    // non-quiescent on the first cycle after the store frees the unit and
+    // quiescent from the next.
+    Reg<uint32_t> store_landing_;
 
     // Per-cycle staged release wire driven by consume_result() when the
     // arbiter takes the load result; commit() reads .value() and applies the
@@ -307,6 +355,11 @@ private:
     // LoadGatherBufferFile / DivideUnit "release/drain via backward wire"
     // pattern so consume_result() is a pure read.
     Wire<bool> next_release_;
+
+    // Committed emptiness of the cross-stage shared-memory FIFO, read through
+    // LdStUnit's REGISTERED accessor when the producer is wired and through
+    // the RegFifo itself otherwise (unit tests); an unwired FIFO is empty.
+    bool fifo_committed_empty() const;
 
     RegFifo<AddrGenFIFOEntry>* shared_mem_fifo_ = nullptr;  // back-pointer
     LdStUnit* ldst_ = nullptr;                              // back-pointer

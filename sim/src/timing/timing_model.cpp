@@ -57,6 +57,7 @@ WarpRestReason scheduler_rest_reason(SchedulerIssueOutcome outcome) {
         case SchedulerIssueOutcome::AT_TWAIT:          return WarpRestReason::WAIT_TWAIT;
         case SchedulerIssueOutcome::AT_CPWAIT:         return WarpRestReason::WAIT_CPWAIT;
         case SchedulerIssueOutcome::TMEM_PORT_PARITY:  return WarpRestReason::WAIT_TMEM_PORT;
+        case SchedulerIssueOutcome::SMEM_STORE_DRAIN:  return WarpRestReason::WAIT_SMEM_STORE_DRAIN;
         case SchedulerIssueOutcome::READY_NOT_SELECTED:return WarpRestReason::WAIT_ROUND_ROBIN;
         default:                                       return WarpRestReason::NONE;
     }
@@ -391,25 +392,33 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     // SHLD reserved-writeback path (sec 4.7): the scheduler reads the shared
     // unit's completion count for the path-empty precondition, and both
     // sides' logical clocks gate on the arbiter's stall wire. The fast-path
-    // issue->writeback distance: issue->opcoll->accept (2) + the addr-gen
-    // walk to the shared-FIFO push (ceil(WARP_SIZE / num_ldst_units) beats)
-    // + the committed-FIFO pop (1) + the drain (BRAM latency +
-    // WARP_SIZE / num_banks lane phases) + the result-present edge (1).
+    // issue->writeback distance is the pop distance derived below + the
+    // drain (BRAM latency + the fast LOAD's service count: WARP_SIZE /
+    // num_banks lane phases plus the read network's cut, spec sec 5.7) + the
+    // result-present edge (1). The scheduler and the unit read the same
+    // SharedMemoryUnit for the sec 5.7 store-path quiescence the barrier
+    // release and the TMMA/TMEMLD RAW gate consume.
     scheduler_->set_shared_mem_unit(shared_mem_unit_.get());
     shared_mem_unit_->set_scheduler(scheduler_.get());
     {
         const uint32_t agen_beats = ldst_->current_addr_gen_beats();
-        const uint32_t smem_pop_offset = 3 + agen_beats;
-        // +1 natural-path terms, +1 HOLD MARGIN: the reserved slot sits one
-        // cycle past the natural completion, so a result skewed by a global
-        // freeze elapsing in the freeze-exempt drain arrives early-or-on-time
-        // and the deadline hold aligns it INTO its protected slot. (The hold
-        // can absorb earliness but not lateness; without the margin a single
-        // freeze in the window lands the writeback one cycle past its slot,
-        // which re-preempts and self-sustains.)
+        // issue->accept (2) + the AGU's occupancy (the addr-gen beats plus
+        // the drain cycle of its two-rank walk, spec sec 5.1) + the push
+        // cycle (the entry the drain cycle completes is pushed on the
+        // following cycle, LdStUnit::evaluate) + the scratchpad's admission
+        // (a pushed entry is head-visible the cycle after the push and
+        // poppable the cycle after that, spec sec 5.7) = 9 at the default
+        // geometry. Re-derive if the AGU's push cycle moves.
+        const uint32_t smem_pop_offset = 2 + (agen_beats + 1) + 1 + 1;
+        const uint32_t fast_load_service = WARP_SIZE / config.shared_mem_banks + 1;
+        // The reserved slot IS the undisturbed natural completion -- there is
+        // no hold margin and no hold (spec sec 4.3): a completion skewed
+        // early by a freeze elapsing in the freeze-exempt drain presents in a
+        // slot the bitmap did not protect and preempts like any LDST-typed
+        // source.
         scheduler_->set_smem_wb_offset(
             smem_pop_offset + config.shared_mem_bram_latency_cycles +
-                WARP_SIZE / config.shared_mem_banks + 2,
+                fast_load_service + 1,
             smem_pop_offset);
     }
     // Panic issue-inhibit (defect D2): the scheduler reads this
@@ -1297,10 +1306,10 @@ bool TimingModel::tick() {
         opcoll_->flush();
         gather_file_->flush();
         wb_arbiter_->flush();
-        // Clears any reserved-SHLD deadline hold (the scheduler flush just
-        // reset the clock it compares against); the unit's in-flight access
-        // itself still completes during the drain.
-        shared_mem_unit_->flush();
+        // The SharedMemoryUnit is not flushed: its in-flight access completes
+        // naturally during the drain, like the tensor and copy engines' work
+        // (and unlike the flushed gather file), and it holds nothing against
+        // the scheduler's clock.
         branch_tracker_.reset();
         // The cross-stage AGU FIFOs (addr_gen_fifo_ and shared_mem_fifo_) are
         // intentionally NOT cleared here. The panic controller's step-2 drain
