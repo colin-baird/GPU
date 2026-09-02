@@ -146,8 +146,9 @@ run_entry() {
     local -a common=("$elf" "--num-warps=$(to_decimal "$warps")"
                      "--max-cycles=$(to_decimal "$max_cycles")")
     # Multi-SM entries only: both backends take the same --num-sms, so the
-    # perf_sim side runs its sequential per-SM slices against the rtl_soc
-    # side's concurrent machine.
+    # perf_sim side runs its lockstep multi-SM machine against the rtl_soc
+    # side's concurrent Verilated one; the first "Total cycles:" line each
+    # prints is its machine's wall clock.
     [[ -z "$sms" ]] || common+=("--num-sms=$(to_decimal "$sms")")
     local i=0
     local a

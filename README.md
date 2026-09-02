@@ -184,8 +184,12 @@ the same launch flags (`--num-warps`, `--arg0`..`--arg5`, `--data`,
 print the same register-dump text, so one command line works on either.
 
 - `perf_sim` (default) -- the C++ functional + timing models. With `--num-sms=N`
-  it runs a multi-SM kernel as N sequential per-SM slices over one persistent
-  memory (the launch-boundary model's functional golden; spec §6.8).
+  it runs a multi-SM kernel as N timing models in lockstep on one machine clock
+  over one shared memory, each behind its own port splitter (spec §6.8), with
+  the grid barrier joined by the §4.9.1 sync node's registered ranks; the first
+  `Total cycles:` line is the machine's wall clock and a per-SM report follows
+  for each SM. `--functional-only` runs the same kernel as N sequential per-SM
+  epoch slices (the memory-image golden).
 - `rtl` -- the Verilated synthesizable SM (`rtl/core/sm_top.sv`), driven through
   the host-side harness in `rtl/harness/sm_top/`. Built only when Verilator is
   present at configure time; otherwise `--backend=rtl` reports

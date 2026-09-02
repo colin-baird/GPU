@@ -3,6 +3,8 @@
 #include "runner/memory_dump.h"
 #include "gpu_sim/elf_loader.h"
 #include "gpu_sim/functional/memory.h"
+#include "gpu_sim/timing/mem_port_splitter.h"
+#include "gpu_sim/timing/multi_sm_machine.h"
 #include "gpu_sim/timing/timing_model.h"
 #include "gpu_sim/timing/timing_trace.h"
 #include "gpu_sim/stats.h"
@@ -60,15 +62,18 @@ void print_warp_registers(const FunctionalModel& model, uint32_t num_warps,
     }
 }
 
-// One SM's whole persistent state for the epoch rotation: private architectural
+// One SM's whole persistent state on the timing path: private architectural
 // state and timing state, over the shared external memory the FunctionalModel
-// was constructed with.
+// was constructed with. In a multi-SM machine the SM's external-memory port
+// (its splitter over its channel backends) is built here so the lockstep
+// driver can read the seam; it is declared before the timing model that
+// borrows it so it outlives it.
 struct TimingSmContext {
     SimConfig config;
     std::unique_ptr<FunctionalModel> model;
     Stats stats;
+    std::unique_ptr<ExternalMemoryInterface> memory;
     std::unique_ptr<TimingModel> timing;
-    bool finished = false;
 };
 
 } // namespace
@@ -286,12 +291,13 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
             if (status != runner_exit::CLEAN) return status;
         }
 
-        // Epoch rotation. Each pass advances every unfinished SM until it
-        // finishes or parks the whole SM at the grid barrier; once no SM can
-        // make progress on its own, every ready SM is released together and the
-        // next epoch begins. Structural twin of the timing-path rotation below
-        // (only the step and release calls differ) — a rotation-policy change
-        // edits both.
+        // Epoch rotation — the memory-image golden. Each pass advances every
+        // unfinished SM until it finishes or parks the whole SM at the grid
+        // barrier; once no SM can make progress on its own, every ready SM is
+        // released together and the next epoch begins. The timing path below
+        // does not rotate: it runs the SMs in lockstep. The two agree on the
+        // final image by the epoch model's construction, which is what makes
+        // this path the functional golden for the concurrent machine.
         bool timed_out = false;
         bool panicked = false;
         uint32_t panicked_sm = 0;
@@ -357,13 +363,19 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
         return runner_exit::CLEAN;
     }
 
-    // ---- Timing model: the same epoch rotation over persistent contexts -----
-    // Every SM keeps its TimingModel and Stats for the whole run, so a warp
-    // parked at a grid barrier stays parked in its own pipeline across the
-    // rotation rather than being rebuilt. Structural twin of the functional
-    // rotation above (only the step and release calls differ) — a
-    // rotation-policy change edits both. Boundary-trace paths name ONE file,
-    // so a traced multi-SM run captures SM 0 only.
+    // ---- Timing model ------------------------------------------------------
+    // One SM runs its TimingModel to completion on its own clock. N SMs run
+    // in LOCKSTEP: one machine clock ticks every SM each cycle and the
+    // §4.9.1 sync node joins their grid barriers through registered ranks
+    // (MultiSmMachine), so a parked SM spends real machine cycles waiting and
+    // the machine's cycle count is the launch's wall clock. Each SM's port
+    // is built here — its splitter over its channel backends (spec §6.8) —
+    // and handed to its TimingModel, so the driver can read the seam's idle.
+    // The functional-only path above keeps the sequential epoch rotation:
+    // it is the memory-image golden, and epoch-serialized slices equal the
+    // concurrent machine on final memory by the epoch model's construction.
+    // Boundary-trace paths name ONE file, so a traced multi-SM run captures
+    // SM 0 only.
     std::vector<std::unique_ptr<TimingSmContext>> contexts;
     contexts.reserve(num_sms);
     for (uint32_t sm = 0; sm < num_sms; ++sm) {
@@ -378,45 +390,73 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
             trace_options.copy_boundary_path = copy_boundary_trace_path;
             trace_options.issue_boundary_path = issue_boundary_trace_path;
         }
-        ctx->timing = std::make_unique<TimingModel>(ctx->config, *ctx->model,
-                                                    ctx->stats, trace_options);
+        if (num_sms > 1) {
+            try {
+                ctx->memory = make_external_memory(ctx->config, ctx->stats);
+            } catch (const std::exception& e) {
+                std::cerr << "Config error: " << e.what() << "\n";
+                return runner_exit::LOAD_CONFIG;
+            }
+            ctx->timing = std::make_unique<TimingModel>(ctx->config, *ctx->model,
+                                                        ctx->stats, ctx->memory.get(),
+                                                        trace_options);
+        } else {
+            ctx->timing = std::make_unique<TimingModel>(ctx->config, *ctx->model,
+                                                        ctx->stats, trace_options);
+        }
         contexts.push_back(std::move(ctx));
     }
 
     bool panicked = false;
     uint32_t panicked_sm = 0;
     bool timed_out = false;
-    while (!panicked && !timed_out) {
-        bool all_finished = true;
-        for (uint32_t sm = 0; sm < num_sms && !panicked; ++sm) {
-            TimingSmContext& ctx = *contexts[sm];
-            if (ctx.finished) continue;
-            const TimingModel::RunStatus status = ctx.timing->run(max_cycles);
-            if (ctx.model->is_panicked()) {
-                // A panic on any SM halts the whole launch (spec §4.8.1); the
-                // rotation stops here and the remaining SMs stay where they are.
-                panicked = true;
-                panicked_sm = sm;
-            } else if (status == TimingModel::RunStatus::Finished) {
-                ctx.finished = true;
-            } else if (status == TimingModel::RunStatus::CyclesExhausted) {
-                timed_out = true;
-            } else {
-                all_finished = false;
-            }
+    if (num_sms == 1) {
+        TimingSmContext& ctx = *contexts[0];
+        const TimingModel::RunStatus status = ctx.timing->run(max_cycles);
+        if (ctx.model->is_panicked()) {
+            panicked = true;
+        } else if (status == TimingModel::RunStatus::CyclesExhausted) {
+            timed_out = true;
         }
-        if (panicked || timed_out || all_finished) break;
-        // Every unfinished SM is ready (that is the only status left), so the
-        // grid barrier is satisfied: release them all and rotate again.
+    } else {
+        std::vector<MultiSmSlot> slots(num_sms);
         for (uint32_t sm = 0; sm < num_sms; ++sm) {
-            if (!contexts[sm]->finished) contexts[sm]->timing->release_gbarrier();
+            slots[sm].timing = contexts[sm]->timing.get();
+            slots[sm].model = contexts[sm]->model.get();
+            slots[sm].memory = contexts[sm]->memory.get();
+            slots[sm].stats = &contexts[sm]->stats;
+        }
+        MultiSmMachine machine(std::move(slots));
+        const MultiSmMachine::Status status = machine.run(max_cycles);
+        if (status == MultiSmMachine::Status::Panicked) {
+            // A panic on any SM halts the whole launch (spec §4.8.1); the
+            // faulting SM drained alone and the others stopped where they were.
+            panicked = true;
+            panicked_sm = machine.panicked_sm();
+        } else if (status == MultiSmMachine::Status::CyclesExhausted) {
+            std::cerr << "Timing model: max cycles reached (" << max_cycles << ")\n";
+            timed_out = true;
+        }
+        // The machine's own count comes first: the launch's wall clock, the
+        // number a concurrent multi-SM machine reports. The per-SM reports
+        // follow, each SM's cycles being the machine cycle it reached DONE.
+        std::cout << "=== Machine: " << num_sms << " SMs in lockstep ===\n";
+        if (json_output) {
+            std::cout << "{\n  \"machine_total_cycles\": " << machine.cycle_count()
+                      << ",\n  \"num_sms\": " << num_sms
+                      << ",\n  \"gbarrier_releases\": " << machine.node().release_count()
+                      << "\n}\n";
+        } else {
+            std::cout << "Total cycles:              " << machine.cycle_count() << "\n";
+            std::cout << "Grid-barrier releases:     " << machine.node().release_count()
+                      << "\n\n";
         }
     }
 
     for (uint32_t sm = 0; sm < num_sms; ++sm) {
         TimingSmContext& ctx = *contexts[sm];
         if (num_sms > 1) {
-            std::cout << "=== SM slice " << sm << " of " << num_sms << " ===\n";
+            std::cout << "=== SM " << sm << " of " << num_sms << " ===\n";
         }
         if (json_output) {
             ctx.stats.report_json(std::cout, ctx.config.num_warps);

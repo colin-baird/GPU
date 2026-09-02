@@ -92,6 +92,8 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     out << "Barrier releases:          " << barrier_releases << "\n";
     out << "Grid-barrier arrivals:     " << gbarrier_arrivals << "\n";
     out << "Grid-barrier releases:     " << gbarrier_releases << "\n";
+    out << "Grid-barrier parked cycles: " << gbarrier_parked_cycles << "\n";
+    out << "Grid-barrier ready wait:   " << gbarrier_ready_wait_cycles << "\n";
     out << "Operand collector busy:    " << operand_collector_busy_cycles << "\n";
     out << "Branch predictions:        " << branch_predictions << "\n";
     out << "Branch mispredictions:     " << branch_mispredictions << "\n";
@@ -430,6 +432,8 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     out << "  \"barrier_releases\": " << barrier_releases << ",\n";
     out << "  \"gbarrier_arrivals\": " << gbarrier_arrivals << ",\n";
     out << "  \"gbarrier_releases\": " << gbarrier_releases << ",\n";
+    out << "  \"gbarrier_parked_cycles\": " << gbarrier_parked_cycles << ",\n";
+    out << "  \"gbarrier_ready_wait_cycles\": " << gbarrier_ready_wait_cycles << ",\n";
 
     // Execution units
     auto emit_unit = [&](const char* prefix, const UnitStats& s) {

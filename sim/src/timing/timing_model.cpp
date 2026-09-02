@@ -146,6 +146,7 @@ TraceArgs instruction_args(uint64_t cycle, uint32_t warp_id, uint32_t pc,
 } // namespace
 
 TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, Stats& stats,
+                         ExternalMemoryInterface* external_memory,
                          TimingTraceOptions trace_options)
     : config_(config), func_model_(func_model), stats_(stats),
       trace_options_(std::move(trace_options)),
@@ -221,23 +222,20 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
         config.shared_mem_banks, config.shared_mem_bram_latency_cycles, stats,
         config.shared_mem_dual_port, config.shared_mem_fixed_mapping);
 
-    if (config.memory_backend == "dramsim3") {
-#ifdef GPU_SIM_USE_DRAMSIM3
-        auto ds3 = std::make_unique<DRAMSim3Memory>(config, stats);
-        // Wire the cross-stage request FIFO into the DRAMSim3 backend so the
-        // fabric stage stages chunk pushes and the DRAM stage stages
-        // per-tick pops on the TimingModel-owned slot.
-        ds3->set_request_fifo(&dramsim3_request_fifo_);
-        mem_if_ = std::move(ds3);
-#else
-        throw std::invalid_argument(
-            "memory_backend=\"dramsim3\" requires the simulator to be built "
-            "with -DGPU_SIM_USE_DRAMSIM3=ON (currently OFF)");
-#endif
+    if (external_memory != nullptr) {
+        mem_if_ = external_memory;
     } else {
-        mem_if_ = std::make_unique<FixedLatencyMemory>(
-            config.external_memory_latency_cycles, stats);
+        owned_mem_if_ = make_external_memory(config, stats);
+        mem_if_ = owned_mem_if_.get();
     }
+#ifdef GPU_SIM_USE_DRAMSIM3
+    // A single-port DRAMSim3 backend stages its chunk pushes and per-tick
+    // pops on the TimingModel-owned cross-stage request FIFO; a splitter's
+    // channels carry their own.
+    if (auto* ds3 = dynamic_cast<DRAMSim3Memory*>(mem_if_)) {
+        ds3->set_request_fifo(&dramsim3_request_fifo_);
+    }
+#endif
     // Wire the TimingModel-owned cross-stage response / write-ack FIFOs into
     // the backend. Both backends route their completion path through these
     // RegFifos (DRAMSim3 uses the same slots, surfacing CDC traversal
@@ -316,7 +314,7 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     // issuing warp's outstanding-copy counter directly (spec sec 4.6.2, 8).
     copy_engine_->set_scoreboard(&scoreboard_);
     // Shared external-memory transport, id-range client (spec sec 5.3.4).
-    copy_engine_->set_memory_interface(mem_if_.get());
+    copy_engine_->set_memory_interface(mem_if_);
     div_->set_operand_collector(opcoll_.get());
     div_->set_writeback_arbiter(wb_arbiter_.get());
     div_->set_sim_cycle(&cycle_);
@@ -536,6 +534,13 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     initialize_trace_writer();
 }
 
+// The owned-backend form delegates to the general one. Defined after the
+// general constructor: the signal-diagram extractor reads the FIRST
+// constructor definition for its wiring pass.
+TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, Stats& stats,
+                         TimingTraceOptions trace_options)
+    : TimingModel(config, func_model, stats, nullptr, std::move(trace_options)) {}
+
 TimingModel::~TimingModel() {
     finalize_trace();
 }
@@ -596,30 +601,10 @@ bool TimingModel::copy_counters_drained() const {
 }
 
 bool TimingModel::pipeline_drained() const {
-    return !opcoll_->current_busy() &&
-           !alu_->current_busy() && !alu_->current_has_result() &&
-           !mul_->current_busy() && !mul_->current_has_result() &&
-           !tensor_->current_busy() && tensor_counters_drained() &&
-           !copy_engine_->current_busy() && copy_counters_drained() &&
-           !div_->current_busy() && !div_->current_post_pending() &&
-           !div_->current_has_result() &&
-           !sfu_->current_busy() && !sfu_->current_has_result() &&
-           !ldst_->current_busy() && !ldst_->current_push_pending() &&
-           ldst_->current_fifo_empty() &&
-           !shared_mem_unit_->current_busy() &&
-           !shared_mem_unit_->current_has_result() &&
-           shared_mem_fifo_.current_empty() &&
-           coalescing_->is_idle() &&
-           (!ideal_ldst_ || ideal_ldst_->is_idle()) &&
-           // A gather writeback request trails its buffer's completion by
-           // LSU_GATHER_WB_REQUEST_CYCLES (§5.2.1), and the cache and the
-           // coalescing unit can both read idle inside that window — so the
-           // gather file has to be asked directly or a load still in flight
-           // would count as drained.
-           !gather_file_->current_file_busy() &&
-           cache_->is_idle() &&
-           mem_if_->is_idle() &&
-           !wb_arbiter_->next_busy();
+    // §6.5's DONE drain predicate minus warp inactivity: the execution
+    // units and the writeback port, plus the memory-side conjunction the
+    // grid barrier reads on its own (gbarrier_drained()).
+    return execution_units_drained() && gbarrier_drained();
 }
 
 bool TimingModel::execution_units_drained() const {
@@ -1328,8 +1313,26 @@ bool TimingModel::tick() {
     return true;
 }
 
+bool TimingModel::gbarrier_drained() const {
+    return !tensor_->current_busy() && tensor_counters_drained() &&
+           !copy_engine_->current_busy() && copy_counters_drained() &&
+           !ldst_->current_busy() && !ldst_->current_push_pending() &&
+           ldst_->current_fifo_empty() &&
+           !shared_mem_unit_->current_busy() &&
+           shared_mem_fifo_.current_empty() &&
+           coalescing_->is_idle() &&
+           (!ideal_ldst_ || ideal_ldst_->is_idle()) &&
+           !gather_file_->current_file_busy() &&
+           cache_->is_idle() &&
+           mem_if_->is_idle();
+}
+
 bool TimingModel::current_gbarrier_ready() const {
-    return scheduler_->current_gbar_all_arrived() && pipeline_drained();
+    return scheduler_->current_gbar_all_arrived() && gbarrier_drained();
+}
+
+bool TimingModel::current_gbarrier_all_arrived() const {
+    return scheduler_->current_gbar_all_arrived();
 }
 
 void TimingModel::release_gbarrier() {

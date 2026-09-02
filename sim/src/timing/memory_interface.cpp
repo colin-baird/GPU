@@ -2,8 +2,11 @@
 
 namespace gpu_sim {
 
-FixedLatencyMemory::FixedLatencyMemory(uint32_t latency, Stats& stats)
-    : latency_(latency), stats_(stats) {
+FixedLatencyMemory::FixedLatencyMemory(uint32_t latency, Stats& stats,
+                                       uint32_t write_latency)
+    : latency_(latency),
+      write_latency_(write_latency == 0 ? latency : write_latency),
+      stats_(stats) {
     // The REGISTERED request slots are PulseReg<PendingMemoryRequest>.
     // Enrolled in register_state so commit_all() / reset_all() drive them
     // uniformly. FixedLatencyMemory is NOT in TimingModel::tick()'s seed
@@ -43,7 +46,7 @@ bool FixedLatencyMemory::submit_write(uint32_t line_addr) {
     req.line_addr = line_addr;
     req.mshr_id = 0;
     req.is_write = true;
-    req.cycles_remaining = latency_;
+    req.cycles_remaining = write_latency_;
     in_flight_.next_mut().push_back(req);
     stats_.external_memory_writes++;
     return true;
@@ -92,7 +95,7 @@ void FixedLatencyMemory::evaluate_fabric() {
         req.line_addr = cw.line_addr;
         req.mshr_id = 0;
         req.is_write = true;
-        req.cycles_remaining = latency_;
+        req.cycles_remaining = write_latency_;
         in_flight.push_back(req);
     }
 
@@ -100,8 +103,17 @@ void FixedLatencyMemory::evaluate_fabric() {
         req.cycles_remaining--;
     }
 
-    while (!in_flight.empty() && in_flight.front().cycles_remaining == 0) {
-        auto& req = in_flight.front();
+    // Every entry whose countdown reached zero completes this cycle, in
+    // admission order. With one latency for both kinds the queue completes
+    // strictly from the head; a shorter write latency lets a posted write
+    // complete past an older read still counting down, which is the posted
+    // write's contract and never reorders reads among themselves.
+    for (auto it = in_flight.begin(); it != in_flight.end();) {
+        if (it->cycles_remaining != 0) {
+            ++it;
+            continue;
+        }
+        const MemoryRequest& req = *it;
         MemoryResponse resp;
         resp.line_addr = req.line_addr;
         resp.mshr_id = req.mshr_id;
@@ -121,7 +133,7 @@ void FixedLatencyMemory::evaluate_fabric() {
             stats_.external_read_latency_count++;
             if (mem_responses_) mem_responses_->stage_push(resp);
         }
-        in_flight.pop_front();
+        it = in_flight.erase(it);
     }
 }
 

@@ -210,6 +210,7 @@ EXCLUDED_FROM_HIERARCHY: set[str] = {"QueuedWritebackSource"}
 TYPE_REWRITE: dict[str, str] = {
     "FixedLatencyMemory":      "ExternalMemoryInterface",
     "DRAMSim3Memory":          "ExternalMemoryInterface",
+    "MemPortSplitter":         "ExternalMemoryInterface",
     "QueuedWritebackSource":   "LoadGatherBufferFile",
 }
 

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <stdexcept>
+#include <vector>
 
 // Size of the instruction BRAM in bytes. Overridable at build time via
 // -DGPU_INSTR_MEM_BYTES so the simulator and the kernel_cc linker script
@@ -95,10 +96,54 @@ struct SimConfig {
 
     // §6.4 SM identity (multi-SM): this run's sm_id strap and the SM count.
     // The single-SM timing model executes one SM; a multi-SM workload runs
-    // as num_sms sequential slices, one per sm_id, over one persistent
-    // memory image (the launch-boundary memory model).
+    // num_sms timing models in lockstep — one machine clock, one shared
+    // memory image, the §4.9.1 sync node joining their grid barriers — while
+    // the functional-only path runs them as sequential epoch slices.
     uint32_t sm_id = 0;
     uint32_t num_sms = 1;
+
+    // ---- The per-SM external-memory port seam (spec §6.8) ----------------
+    // In a multi-SM machine every SM's port fans out through its own port
+    // splitter across mem_channels_per_sm channel backends, channel =
+    // byte_address[mem_ch_sel_lsb +: log2(channels)]. A single SM has no
+    // splitter (its port is the bus wrapper's own attach), and one channel is
+    // the single port, so both leave the single-SM timing untouched.
+    //
+    // The defaults mirror the Verilated multi-SM machine the multi-SM
+    // differential runs against: four channels per SM at 4 KB stripes
+    // (`soc_top`'s simulation build sets CH_SEL_LSB = 12 so ordinary kernels
+    // span channels; its deployment default is 29, the HBM target's 512 MB
+    // pseudo-channel slices), each channel's slave model skewed
+    // mem_channel_latency_skew_cycles slower than the one before it so the
+    // splitter's reorder core is live on every run.
+    uint32_t mem_channels_per_sm = 4;
+    uint32_t mem_ch_sel_lsb = 12;
+    uint32_t mem_channel_latency_skew_cycles = 7;
+    // A calibration term added to every derived channel latency. The
+    // simulator's latency is the whole request-to-completion figure, while
+    // the Verilated harness's FIXED slave delay is the slave's alone, with
+    // the SM-side transport's structural depth on top; the calibrated
+    // harness derives its slave delay as L - 6 so the composed figure equals
+    // the simulator's L, and then this term is 0. A harness that hands the
+    // slave L verbatim shows every external read 6 cycles slower than the
+    // simulator, which this term mirrors at 6.
+    uint32_t mem_channel_latency_offset_cycles = 0;
+    // Explicit per-channel read latencies (simulator units). Empty derives
+    // external_memory_latency_cycles + offset + skew * c per channel;
+    // non-empty must name exactly mem_channels_per_sm entries.
+    std::vector<uint32_t> mem_channel_latency_cycles;
+    // Cycles from a write's admission at a channel to its completion pulse.
+    // A local slave completes a posted write when it accepts the burst's
+    // final beat — unrelated to the read latency — and a burst is four
+    // beats, so the completion follows admission by the burst length less
+    // the admission beat.
+    uint32_t mem_channel_write_complete_cycles = 3;
+    // The splitter's posted-write admission bound (`MAX_OUTSTANDING_WR`).
+    uint32_t mem_splitter_max_outstanding_writes = 16;
+
+    // The per-channel read latency list the splitter's channels are built
+    // at: the explicit list when given, else the derived one.
+    std::vector<uint32_t> mem_channel_latencies() const;
 
     // Instruction memory (default 8 KB = 2048 instructions; -DGPU_INSTR_MEM_BYTES overrides)
     uint32_t instruction_mem_size_bytes = GPU_INSTR_MEM_BYTES;

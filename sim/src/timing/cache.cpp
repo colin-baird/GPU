@@ -1036,7 +1036,7 @@ void L1Cache::drain_write_buffer() {
     // MATCH. Letting a write in during a head's warm-up would grant the
     // channel on the strength of a verdict that has not been computed.
     if (read_holds_port_.value()) return;
-    if (mem_if_.next_request_stall()) {
+    if (mem_if_.next_write_request_stall(write_buffer_.current_front())) {
         // The boundary capture records the stall where it bites -- a pending
         // drain held by the backward wire -- not merely where it is asserted.
         mem_if_.trace_request_stall();

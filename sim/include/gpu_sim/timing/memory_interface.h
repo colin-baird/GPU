@@ -85,6 +85,17 @@ public:
     // Cache reads same-cycle (cache.evaluate runs before mem_if.evaluate
     // in tick order; cache reads the value mem_if produced last cycle).
     virtual bool next_request_stall() const = 0;
+    // The same backward stall, qualified by the line the write would name.
+    // A single-port backend has one stall for every address; a backend that
+    // fans one port across channels (spec §6.8's port splitter) stalls a
+    // write only when the channel that line maps to cannot take it, or when
+    // its posted-write bound holds every new burst. The cache asks this form
+    // for its write-buffer head; the address-blind form remains the
+    // backends' own stall producer.
+    virtual bool next_write_request_stall(uint32_t line_addr) const {
+        (void)line_addr;
+        return next_request_stall();
+    }
     // COMBINATIONAL backward peek at THIS cycle's read-request slot: true
     // once a requester has staged a read into it. There is exactly one
     // registered read-request slot per cycle and two clients share it
@@ -123,7 +134,16 @@ public:
     virtual void stage_write_ack_pop() = 0;
     virtual size_t write_ack_count() const = 0;
 
+    // Idle as the SM sees its port: no request staged, no read outstanding,
+    // no completion waiting to be consumed. This is the term the SM-local
+    // drain predicates read (§6.5's DONE, §4.9.1's grid-barrier ready).
     virtual bool is_idle() const = 0;
+    // Idle including the state a port seam holds beyond the SM's view —
+    // spec §6.8's splitter idle: posted writes the channels have not yet
+    // completed, staged commands, queued return beats. The multi-SM
+    // composition ANDs this into the per-SM drain at the seam. A backend
+    // with no seam state of its own is fully idle exactly when it is idle.
+    virtual bool current_port_idle() const { return is_idle(); }
     virtual size_t in_flight_count() const = 0;
     virtual size_t response_count() const = 0;
 
@@ -187,7 +207,13 @@ protected:
 // cycle boundary (next cycle's evaluate sees the committed survivors).
 class FixedLatencyMemory : public ExternalMemoryInterface, public RegisteredStage {
 public:
-    FixedLatencyMemory(uint32_t latency, Stats& stats);
+    // `latency` is the read fill latency; `write_latency` the cycles from a
+    // write's admission to its completion — 0 means the read latency (the
+    // single-port default). A per-channel slave behind a port splitter
+    // completes a posted write when it accepts the burst's final beat,
+    // which is a small constant unrelated to the read path (spec §6.8), so
+    // the channel form sets the two apart.
+    FixedLatencyMemory(uint32_t latency, Stats& stats, uint32_t write_latency = 0);
 
     // Single-clock backend — all work happens in evaluate_fabric();
     // evaluate_dram() is a no-op. Keeps the surface uniform across backends.
@@ -265,8 +291,9 @@ public:
     }
 
 private:
-    uint32_t latency_;  // config
-    Stats& stats_;      // config (back-pointer)
+    uint32_t latency_;        // config
+    uint32_t write_latency_;  // config
+    Stats& stats_;            // config (back-pointer)
     // Internal in-flight queue. Mutated only by FixedLatencyMemory; no
     // cross-class consumer. Wrapped as Reg<std::deque<T>> and enrolled in
     // this stage's RegisteredStage (ungated — FixedLatencyMemory has no

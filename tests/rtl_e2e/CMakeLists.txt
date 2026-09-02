@@ -107,6 +107,8 @@ if(COMMAND add_gpu_kernel)
         SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/kernels/multi_sm_partition.c)
     add_gpu_kernel(multi_sm_gbar_kernel
         SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/kernels/multi_sm_gbar.c)
+    add_gpu_kernel(multi_sm_split_kernel
+        SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/kernels/multi_sm_split.c)
 endif()
 
 if(TARGET multi_sm_partition_kernel)
@@ -114,6 +116,9 @@ if(TARGET multi_sm_partition_kernel)
     add_dependencies(rtl_e2e_programs multi_sm_partition_kernel)
     if(TARGET multi_sm_gbar_kernel)
         add_dependencies(rtl_e2e_programs multi_sm_gbar_kernel)
+    endif()
+    if(TARGET multi_sm_split_kernel)
+        add_dependencies(rtl_e2e_programs multi_sm_split_kernel)
     endif()
 
     # Self-check: perf_sim's sequential per-SM slices against themselves —
