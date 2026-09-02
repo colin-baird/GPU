@@ -4,13 +4,16 @@
 // pseudo-channel AXI3 slave port (the F2 target's hardened fabric interface,
 // `resources/aws_f2_target.md`), in the AXI port's own clock domain.
 //
-// NO SIM COUNTERPART (the `mem_bus_wrapper` / `mem_port_splitter` posture).
-// Nothing in the C++ model mirrors this module; its reference is the
-// documented contract below, exercised by the tb/mem_common AXI3 slave
-// model, which is written from the AXI3 ordering rules and never from
-// observed DUT behavior. Latency through the bridge is a registered
-// divergence by construction (two async FIFO crossings); the composed gates
-// compare memory images, not cycles.
+// SIM COUNTERPART: the timing model's `HbmF2Channel` (`sim/src/timing/
+// hbm_f2.cpp`, behind `memory_backend = hbm_f2`) mirrors this module's
+// contract points — the crossing depths, the RAW ring released at BRESP, the
+// slice map, and `fifo_async`'s destination-cycle arithmetic at the SM:AXI
+// clock ratio — so the bridge's latency is a shared schedule, not a
+// divergence. The module's reference remains the documented contract below,
+// exercised by the tb/mem_common AXI3 slave model, which is written from the
+// AXI3 ordering rules and never from observed DUT behavior; the composed
+// RTL gates compare memory images, and the cycle comparison against the
+// Verilated CL core runs the sim's `axi_fixed` fabric twin of that slave.
 //
 // ---------------------------------------------------------------------
 // THE CONTRACT POINTS (spec §5.6.2)
