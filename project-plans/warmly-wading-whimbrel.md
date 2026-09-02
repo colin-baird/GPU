@@ -415,13 +415,24 @@ HDK's `create_new_cl.py` (template rename), then rewritten. Contents:
   hides architecturally).
 - **Verdict discipline**: the playbook's census-first read, per-domain rows quoted separately
   (the composed-fit precedent), never a single WNS headline.
-- **Pre-named escalation levers, in order**: (i) pblock rebalance and the script's own knobs
-  (`--place SSI_SpreadLogic_high`, AggressiveExplore phys_opt/route); (ii) more register-slice
-  stages on the 450 MHz crossings; (iii) SM count 8 → 6 — the roofline says batch-1 decode is
-  already at the HBM knee at 6 and batched ×16 loses 25% of peak: a user call; (iv) pipelining
-  the 250 MHz broadcast faces (`im_*`/`pl_*`/`lch_*` to far-SLR SMs) inside `cl_core` — a
-  cycle-affecting tree change and therefore a user call plus a divergence-register entry per the
-  standing rule.
+- **Pre-named escalation levers, in order** (reordered 2026-09-01 after the first 8-SM placer
+  failure — the 2/3/3 hand partition demands 29.7K SLR0↔SLR1 SLLs against 23,040 physical,
+  driven by every remote SM's four ~680-wire AXI3 planes descending to the HBM):
+  (i) drop the hand partition and let the SSI placer choose the cut (free placement, the
+  script's knobs — `--place SSI_SpreadLogic_high`, AggressiveExplore — as seasoning);
+  (ii) **narrow the crossing, widen in SLR0** (user direction): pblock every SM's
+  `mem_port_splitter` + its four bridges + the whole 450 MHz apparatus into SLR0 with the HBM,
+  so a remote SM crosses the boundary with its single ~590-wire pre-splitter §5.6.1 port
+  instead of 2,700 wires of post-splitter planes (~4.6× less memory-path SLL demand, and the
+  450 domain becomes SLR0-local). Zero RTL delta in its first form — the instances already sit
+  at the right seams; the one at-risk wire is the port's combinational-backward `waitrequest`
+  crossing the SLR, and if that cone reads red the fix is the fit-proven registered-stall +
+  skid idiom at the sm_top↔splitter seam (a logged divergence per the standing policy);
+  (iii) more register-slice stages on 450 MHz descent paths that remain;
+  (iv) SM count 8 → 6 — last resort, a user call (batch-1 decode is at the HBM knee at 6;
+  batched ×16 loses 25% of peak);
+  (v) pipelining the 250 MHz broadcast faces inside `cl_core` — cycle-affecting, user call +
+  divergence-register entry.
 - **AFI**: `--flow BuildAll` tarball → S3 → `create-fpga-image` from the devcontainer's
   credentials (the permission classifier blocks that call — the user runs it via `!`), exactly
   the path the reference dry-run already proved.
