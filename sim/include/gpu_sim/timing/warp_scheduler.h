@@ -16,7 +16,9 @@ namespace gpu_sim {
 
 // Forward decls. The scheduler retains a non-owning pointer to LdStUnit so it
 // can read the REGISTERED FIFO-occupancy accessors (current_fifo_size /
-// current_fifo_total_pushes) for the LDST issue gate. Unit availability for
+// current_fifo_total_pushes for the global path, the shared FIFO's capacity
+// for the shared path, whose population is counted against the
+// SharedMemoryUnit's completion total) for the LDST issue gates. Unit availability for
 // fixed-latency units is predicted scheduler-side from issue history
 // (unit_busy_ countdowns + the writeback bitmap), so no execution-unit
 // pointers are held. It retains a WritebackArbiter pointer to read
@@ -487,9 +489,12 @@ private:
     // gate is the only reader of the outstanding-tensor counter (see the
     // TWAIT issue-consumed path; TMEMRD has no gate of its own).
 
-    // LDST FIFO-occupancy accounting: a scheduler-side monotonic count of ops
-    // ever issued to LDST. The in-transit population is the difference
-    // (ldst_issued_total_ - ldst_->current_fifo_total_pushes()).
+    // Global-path occupancy accounting: a scheduler-side monotonic count of
+    // GLOBAL ops ever issued to LDST (shared-memory ops count on
+    // smem_issued_total_ below instead, spec sec 4.3). The in-transit
+    // population is the difference
+    // (ldst_issued_total_ - ldst_->current_fifo_total_pushes()), the latter
+    // counting global pushes only.
     //
     // Wrapped as Reg<uint32_t>. Both the in-flight-gate read at evaluate()
     // and the issue-time increment live inside the same evaluate() — the
@@ -522,14 +527,18 @@ private:
     // writeback-bitmap reservation -- the engine is off-arbiter.
     Reg<uint64_t> copy_issued_total_;
 
-    // Shared-memory path occupancy accounting for the SHLD reserved-writeback
-    // gate: the twin of the counters above against the SharedMemoryUnit's
-    // current_completions_total() (which counts every completion event -- a
-    // consumed SHLD writeback, an x0-drop, a finished SHST). The shared path
-    // is empty iff (smem_issued_total_ - completions) == 0, which is the
-    // precondition for the fast-path distance smem_wb_offset_ to be exact.
-    // Counts every SHLD/SHST issue (stores and x0 loads occupy the
-    // single-in-flight unit even though they never reserve).
+    // Shared-path occupancy accounting: the twin of the counters above
+    // against the SharedMemoryUnit's current_completions_total() (which
+    // counts every completion event -- a consumed SHLD writeback, an
+    // x0-drop, a finished SHST). The difference (smem_issued_total_ -
+    // completions) is the shared path's whole population -- FIFO entries and
+    // the op the unit is serving alike -- and serves two gates (spec sec
+    // 4.3): the shared-FIFO occupancy gate compares it against the shared
+    // FIFO's capacity, and the SHLD reserved-writeback gate's path-empty
+    // test is its zero check (the precondition for the fast-path distance
+    // smem_wb_offset_ to be exact). Counts every SHLD/SHST issue (stores and
+    // x0 loads occupy the single-in-flight unit even though they never
+    // reserve).
     Reg<uint64_t> smem_issued_total_;
 
     // Logical (non-frozen) cycle counter for the SHLD reserved-writeback

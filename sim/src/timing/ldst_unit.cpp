@@ -34,15 +34,23 @@ void LdStUnit::accept(const DispatchInput& input, uint64_t cycle) {
 
 void LdStUnit::evaluate() {
     // Sample the arbiter's REGISTERED writeback stall ONCE, at the top of the
-    // cycle (spec sec 4.7). Both the push gate below and commit() read this
-    // sample, so the two can never disagree and neither depends on the
-    // arbiter's sweep position.
+    // cycle (spec sec 4.7). The LDST unit is OUTSIDE the freeze domain: its
+    // entire share of the freeze is the dispatch shim's consume-once gate
+    // below. The operand collector's output face holds under the stall, so
+    // one presentation can stand for several consecutive cycles; the shim
+    // consumes it on the one cycle of the hold on which the stall is low (the
+    // last one -- the cycle the face advances). Nothing else in this unit
+    // reads the sample: the walk, the push, the FIFO accounting and commit()
+    // all advance on a frozen cycle exactly as on any other.
     frozen_this_cycle_.drive((wb_arbiter_ != nullptr) &&
                              wb_arbiter_->current_writeback_stalled());
 
     // REGISTERED opcoll->unit edge via the pull model. Read opcoll's
-    // committed output and self-select by target_unit.
-    if (opcoll_ != nullptr) {
+    // committed output and self-select by target_unit, gated on the stall so
+    // a held presentation is taken exactly once (the RTL shim's
+    // `take = sel && !wb_stall_q`). An ungated accept would re-run on every
+    // held cycle and reset the walk of the operation it had already started.
+    if (opcoll_ != nullptr && !frozen_this_cycle_.value()) {
         const auto& dispatched = opcoll_->current_output();
         if (dispatched && dispatched->decoded.target_unit == ExecUnit::LDST) {
             accept(*dispatched, sim_cycle_ != nullptr ? *sim_cycle_ : 0);
@@ -60,7 +68,6 @@ void LdStUnit::evaluate() {
     // is exactly the pipeline shape (the entry the drain cycle completes is
     // pushed on the following cycle).
     const AddrGenFIFOEntry push_now = push_slot_.next();
-    const bool frozen = frozen_this_cycle_.value();
 
     // Cross-stage push target selection. The AGU is shared between global
     // LD/ST and shared-memory SHLD/SHST -- it does the same rs1+imm address
@@ -81,30 +88,26 @@ void LdStUnit::evaluate() {
         const bool is_shared = target_is_shared(push_now);
         RegFifo<AddrGenFIFOEntry>* target_fifo =
             is_shared ? shared_mem_fifo_ : addr_gen_fifo_;
-        // Stage the push on the selected TimingModel-owned RegFifo
-        // conditioned on the freeze -- the literal simulator translation of the
-        // RTL `wr_en && !wb_stall_q` AND-gate. On a frozen cycle stage_push is
-        // skipped, this stage's commit_all() also early-returns, and the
-        // producer's pipeline registers (busy_/walk_left_/pending_entry_/
-        // push_slot_) hold; the next-cycle evaluate() re-stages the push
-        // identically. The push itself is GUARANTEED-ACCEPT otherwise: the
-        // admission gate below reserved this entry's slot before its walk
-        // started and this stage is the FIFO's only producer, so the queue can
-        // only have shrunk since.
-        if (!frozen) {
-            if (target_fifo != nullptr) {
-                target_fifo->stage_push(push_now);
-            }
-            // push_staged_this_cycle_ counts pushes onto EITHER FIFO --
-            // fifo_total_pushes_ is the combined monotonic push count the
-            // scheduler's LDST FIFO-occupancy gate reads to derive the
-            // in-transit population (issued - pushed). Combined accounting
-            // keeps the gate conservative for both FIFOs (the scheduler
-            // decides per-FIFO depth gating using the per-FIFO size accessors
-            // separately).
-            push_staged_this_cycle_.drive(true);
-            push_consumed = true;
+        // Stage the push on the selected TimingModel-owned RegFifo. The push
+        // is unconditional and GUARANTEED-ACCEPT: the admission gate below
+        // reserved this entry's slot before its walk started and this stage
+        // is the FIFO's only producer, so the queue can only have shrunk
+        // since; and the writeback stall does not reach it (this unit is
+        // outside the freeze domain, spec sec 4.7).
+        if (target_fifo != nullptr) {
+            target_fifo->stage_push(push_now);
         }
+        // fifo_total_pushes_ counts GLOBAL pushes only: it is the global
+        // path's term of the scheduler's per-path in-transit accounting
+        // (spec sec 4.3), the twin of the RTL address FIFO's push total. The
+        // shared path is accounted separately, against the shared-memory
+        // unit's completion total, so a shared push must not move this
+        // counter -- it would make the global gate see a phantom push and
+        // admit one entry too many.
+        if (!is_shared) {
+            push_staged_this_cycle_.drive(true);
+        }
+        push_consumed = true;
     }
 
     if (busy_.next()) {
@@ -150,19 +153,11 @@ void LdStUnit::evaluate() {
 }
 
 void LdStUnit::commit() {
-    // Freeze self-gate, reading the sample evaluate() took at the top of this
-    // same tick. LdStUnit is one of the issue/execute units that hold on a
-    // frozen cycle: no commit_all() flip, no fifo_total_pushes_
-    // staged-increment, so the next tick's seed_next()+evaluate() re-stages the
-    // push identically. Coalescing (ungated) may still pop from the cross-stage
-    // FIFO this cycle via the TimingModel-owned commit pass, which simply
-    // shrinks it; the held push lands on the resumed cycle. Note that
-    // push_staged_this_cycle_ is gated at evaluate() on the same sample, so on
-    // a frozen cycle this wire is naturally de-asserted (the producer never
-    // staged the push).
-    if (frozen_this_cycle_.value()) {
-        return;
-    }
+    // NO freeze gate (spec sec 4.7): the LDST unit is outside the writeback
+    // freeze domain, so its registers flip on every cycle. A frozen cycle is
+    // an ordinary cycle here -- the walk advances, a finished entry pushes,
+    // and the push counter follows the push. Only the accept() in evaluate()
+    // is gated, and only so that a held presentation is consumed once.
 
     // Both per-cycle flags are consumed and cleared at commit() so a commit()
     // not preceded by an evaluate() never re-counts a stale flag.
@@ -176,19 +171,17 @@ void LdStUnit::commit() {
     accepted_this_cycle_.reset();
 
     // The push lands at the cross-stage FIFO commit pass (TimingModel-owned,
-    // ungated, sequenced after this commit). Advance the monotonic push
-    // counter in lockstep with the push intent — the gating ensures
-    // push_staged_this_cycle_ was driven iff the cross-stage commit pass
-    // will apply the push to the queue. The scheduler's LDST FIFO-occupancy
-    // gate reads current_fifo_total_pushes() on the next tick (back-to-front
-    // sweep: scheduler.evaluate is sequenced after this commit).
+    // ungated, sequenced after this commit). Advance the global push counter
+    // in lockstep with the push intent -- push_staged_this_cycle_ was driven
+    // iff the cross-stage commit pass will apply a GLOBAL push to the queue.
+    // The scheduler's global FIFO-occupancy gate reads
+    // current_fifo_total_pushes() on the next tick (back-to-front sweep:
+    // scheduler.evaluate is sequenced after this commit).
     //
     // fifo_total_pushes_ is Reg<uint32_t>. Stage the increment via
     // set_next() / next() (intra-stage staged self-read — commit() is the
     // sole producer). The staged value is latched by commit_all() below,
-    // atomically with this stage's other Regs. The Wire-gated conditional
-    // and the writeback-stall early-return above together preserve the
-    // commit-time-increment gating.
+    // atomically with this stage's other Regs.
     if (push_staged_this_cycle_.value()) {
         fifo_total_pushes_.set_next(fifo_total_pushes_.next() + 1);
     }

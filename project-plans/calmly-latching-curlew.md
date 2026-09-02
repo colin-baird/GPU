@@ -179,7 +179,7 @@ Everything else in §0 is stated as decided; say so if you want any of D1–D12 
 - Dedup idiom B (fire on the last cycle of the hold, one idiom tree-wide with the shims; kills the stale re-presented `jn_*` footgun at `reconv_stack.sv:305-310`) — candidate simplification, re-phases redirects.
 - `tensor_mem` `zero_start` hold-until-accepted (a pulse on a frozen cycle is dropped; unreachable today since the sweep runs from machine-idle) — SVA assumption or one-flop hold.
 - COPY exemption from the freeze entirely (every crossing tolerates it) — only if P30's re-fit still shows the enable fan-out binding.
-- Q1(b): the sim `LdStUnit` freeze-posture divergence — register in the divergence ledger (`project_status.md`) in WP-D; fix before the owed LSU L2/L3 collateral.
+- Q1(b): the sim `LdStUnit` freeze-posture divergence — register in the divergence ledger (`project_status.md`) in WP-D; fix before the owed LSU L2/L3 collateral. **Resolved 2026-09-01:** the sim adopted the RTL posture (only `accept()` gated on the registered stall; walk, pushes and push counter ungated), with a directed Catch2 case in `sim/tests/test_timing_components.cpp`.
 - Physical: if P48 r4 shows the replica bank insufficient, the global-network variant on the `s` net into the replicas is the pre-named alternative (owner, 2026-08-24).
 
 ## 9. Edge inventory (final verdicts)

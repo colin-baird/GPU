@@ -4,6 +4,7 @@
 #include "gpu_sim/timing/scoreboard.h"
 #include "gpu_sim/timing/branch_shadow_tracker.h"
 #include "gpu_sim/timing/tensor_unit.h"
+#include "gpu_sim/timing/ldst_unit.h"
 #include "gpu_sim/functional/functional_model.h"
 #include "gpu_sim/decoder.h"
 #include "gpu_sim/isa.h"
@@ -944,4 +945,81 @@ TEST_CASE("WarpScheduler: BARRIER release freezes on a writeback-stalled cycle",
     REQUIRE(f.stats.barrier_releases == 1);
     REQUIRE(f.arrived_count() == 0);
     REQUIRE_FALSE(f.scheduler->current_barrier_arrived()[0]);
+}
+
+// SHLD rd, imm(rs1) — custom-2 funct3=0x2, the shared-memory word load.
+static uint32_t encode_shld(uint32_t rd, uint32_t rs1, int32_t imm) {
+    return i_type(imm, rs1, isa::FUNCT3_SHW, rd, isa::OP_SHLD);
+}
+
+// Step until the scheduler's committed output carries `type`, or `bound`
+// steps elapse without it.
+static bool step_until_issued(SchedulerFixture& f, InstructionType type,
+                              uint32_t bound) {
+    for (uint32_t i = 0; i < bound; ++i) {
+        f.step();
+        const auto& out = f.scheduler->current_output();
+        if (out.has_value() && out->decoded.type == type) return true;
+    }
+    return false;
+}
+
+// Per-path occupancy accounting (spec §4.3). Depth-1 FIFOs on a fixture with
+// no operand collector, so nothing ever drains into the LdStUnit: one issued
+// op saturates ITS path for the rest of the test. The bound of 8 steps covers
+// the LDST addr-gen spacing countdown (2 cycles at 32 AGUs) with margin.
+TEST_CASE("WarpScheduler: per-path occupancy -- a full global address FIFO does "
+          "not refuse a shared-memory op",
+          "[scheduler][ldst]") {
+    SchedulerFixture f(1);
+    LdStUnit ldst(/*num_ldst_units=*/32, /*fifo_depth=*/1,
+                  /*shared_fifo_depth=*/1, f.stats);
+    f.scheduler->set_dependencies(&f.scoreboard, &f.branch_tracker, &ldst);
+
+    f.load_and_push(0, 0, LW(5, 0, 0));
+    f.load_and_push(0, 4, encode_shld(6, 0, 0));
+
+    // The global op issues and fills the global path (1 in transit, cap 1).
+    f.step();
+    REQUIRE(f.scheduler->current_output().has_value());
+    REQUIRE(f.scheduler->current_output()->decoded.type == InstructionType::LOAD);
+
+    // The shared op waits only for the spacing countdown: a global-path
+    // population charged against the shared path would refuse it forever.
+    REQUIRE(step_until_issued(f, InstructionType::SHARED_LOAD, 8));
+    REQUIRE(f.stats.scheduler_ldst_fifo_full_stall_cycles == 0);
+
+    // The shared path is now full in its own right: a second shared op is
+    // refused by the shared gate.
+    f.load_and_push(0, 8, encode_shld(7, 0, 0));
+    REQUIRE_FALSE(step_until_issued(f, InstructionType::SHARED_LOAD, 8));
+    REQUIRE(f.stats.scheduler_ldst_fifo_full_stall_cycles > 0);
+}
+
+TEST_CASE("WarpScheduler: per-path occupancy -- a full shared-memory path does "
+          "not refuse a global op",
+          "[scheduler][ldst]") {
+    SchedulerFixture f(1);
+    LdStUnit ldst(/*num_ldst_units=*/32, /*fifo_depth=*/1,
+                  /*shared_fifo_depth=*/1, f.stats);
+    f.scheduler->set_dependencies(&f.scoreboard, &f.branch_tracker, &ldst);
+
+    f.load_and_push(0, 0, encode_shld(6, 0, 0));
+    f.load_and_push(0, 4, LW(5, 0, 0));
+
+    // The shared op issues and fills the shared path (1 in transit, cap 1).
+    f.step();
+    REQUIRE(f.scheduler->current_output().has_value());
+    REQUIRE(f.scheduler->current_output()->decoded.type ==
+            InstructionType::SHARED_LOAD);
+
+    // The global op waits only for the spacing countdown.
+    REQUIRE(step_until_issued(f, InstructionType::LOAD, 8));
+    REQUIRE(f.stats.scheduler_ldst_fifo_full_stall_cycles == 0);
+
+    // The global path is now full in its own right: a second global op is
+    // refused by the global gate.
+    f.load_and_push(0, 8, LW(7, 0, 0));
+    REQUIRE_FALSE(step_until_issued(f, InstructionType::LOAD, 8));
+    REQUIRE(f.stats.scheduler_ldst_fifo_full_stall_cycles > 0);
 }

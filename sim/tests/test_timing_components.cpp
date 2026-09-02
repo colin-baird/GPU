@@ -2004,3 +2004,176 @@ TEST_CASE("Depth-1 buffer starves immediately after one issue under fetch stall"
 // and buffer-full backpressure tests above; wrong-path / issue-time EBREAK
 // panic coverage belongs to the panic test suite.
 
+namespace {
+
+// A minimal writeback-stall driver (spec sec 4.7): an LDST-typed source and a
+// fixed-latency source presenting on the same cycle raise the stall equation,
+// which the arbiter REGISTERS -- the freeze lands on the FOLLOWING cycle.
+struct LdstFreezeDriver {
+    Scoreboard scoreboard;
+    WritebackArbiter arbiter;
+    QueuedWritebackSource load_src{ExecUnit::LDST};
+    QueuedWritebackSource fixed_src{ExecUnit::ALU};
+
+    explicit LdstFreezeDriver(Stats& stats) : arbiter(scoreboard, stats) {
+        // Registration order is the arbiter's LDST tie-break: the load is
+        // the port winner and the fixed unit the preempted loser.
+        arbiter.add_source(&load_src);
+        arbiter.add_source(&fixed_src);
+    }
+
+    // Arm a collision for THIS cycle's arbiter.evaluate(); the resulting
+    // freeze is observed by every consumer on the NEXT cycle.
+    void arm(bool collide) {
+        if (!collide) return;
+        if (fixed_src.queue_depth() == 0) {
+            WritebackEntry fixed;
+            fixed.valid = true;
+            fixed.dest_reg = 0;
+            fixed.source_unit = ExecUnit::ALU;
+            fixed_src.enqueue(fixed);
+        }
+        WritebackEntry load;
+        load.valid = true;
+        load.dest_reg = 0;
+        load.source_unit = ExecUnit::LDST;
+        load_src.enqueue(load);
+    }
+};
+
+}  // namespace
+
+TEST_CASE("LdStUnit: a presentation held across a writeback freeze is consumed "
+          "once, and the walk, the push and the push count advance on frozen "
+          "cycles",
+          "[timing][contention][ldst]") {
+    // Spec sec 4.7: the LDST unit's entire share of the freeze is the dispatch
+    // shim's consume-once gate. The operand collector's face holds under the
+    // registered stall, so a presentation spans several cycles and must be
+    // taken exactly once -- on the last cycle of the hold, when the stall is
+    // low. Everything past the shim (the address walk, the FIFO push, the
+    // push counter) is outside the freeze domain and runs on frozen cycles.
+    Stats stats;
+    LdstFreezeDriver drv(stats);
+    OperandCollector opcoll(stats);
+    opcoll.set_writeback_arbiter(&drv.arbiter);  // its face holds when frozen
+    // 32 AGUs over WARP_SIZE lanes: BEATS = 1, so a walk occupies 2 cycles
+    // (select, drain) and the entry reaches the FIFO on the third.
+    LdStUnit ldst(32, 4, stats);
+    RegFifo<AddrGenFIFOEntry> addr_gen_fifo;
+    ldst.set_addr_gen_fifo(&addr_gen_fifo);
+    ldst.set_operand_collector(&opcoll);
+    ldst.set_writeback_arbiter(&drv.arbiter);
+
+    auto issue = make_issue_output(LW(5, 0, 0));
+    issue.trace.is_load = true;
+
+    // One cycle in TimingModel's order: the arbiter computes (and registers)
+    // its verdict first; the consumers read last cycle's committed verdict.
+    // current_writeback_stalled() read AFTER a cycle is therefore the level
+    // the NEXT cycle consumes as its freeze.
+    auto cycle = [&](bool collide, bool do_accept) {
+        drv.arm(collide);
+        drv.arbiter.evaluate();
+        opcoll.seed_next();
+        ldst.seed_next();
+        if (do_accept) opcoll.accept(issue);
+        ldst.evaluate();   // reads opcoll's COMMITTED output
+        opcoll.evaluate();
+        ldst.commit();
+        opcoll.commit();
+        addr_gen_fifo.commit();
+        drv.arbiter.commit();
+    };
+
+    // Cycle 0: the LDST op lands on the operand collector's face; a collision
+    // is armed, so cycle 1 is frozen.
+    cycle(/*collide=*/true, /*do_accept=*/true);
+    REQUIRE(drv.arbiter.current_writeback_stalled());  // cycle 1 is frozen
+    REQUIRE(opcoll.current_output().has_value());
+    REQUIRE_FALSE(ldst.current_busy());
+
+    // Cycles 1 and 2 are frozen: the face holds and the shim does NOT take.
+    // An ungated accept here would restart the walk on every held cycle.
+    cycle(/*collide=*/true, /*do_accept=*/false);
+    REQUIRE(drv.arbiter.current_writeback_stalled());  // cycle 2 is frozen
+    REQUIRE(opcoll.current_output().has_value());
+    REQUIRE_FALSE(ldst.current_busy());
+    cycle(/*collide=*/false, /*do_accept=*/false);
+    REQUIRE_FALSE(drv.arbiter.current_writeback_stalled());  // cycle 3 runs
+    REQUIRE(opcoll.current_output().has_value());
+    REQUIRE_FALSE(ldst.current_busy());
+
+    // Cycle 3 is the last cycle of the hold (stall low): the take fires, the
+    // face advances, and the walk's select cycle rides this cycle. A collision
+    // armed here freezes cycle 4, the drain cycle.
+    cycle(/*collide=*/true, /*do_accept=*/false);
+    REQUIRE(drv.arbiter.current_writeback_stalled());  // cycle 4 is frozen
+    REQUIRE_FALSE(opcoll.current_output().has_value());
+    REQUIRE(ldst.current_busy());
+    REQUIRE(stats.ldst_stats.instructions == 1u);
+
+    // Cycle 4 (frozen): the drain completes anyway -- the unit frees and the
+    // entry stands on the push face. A unit that froze its walk would still
+    // be busy here. Another collision freezes cycle 5, the push cycle.
+    cycle(/*collide=*/true, /*do_accept=*/false);
+    REQUIRE(drv.arbiter.current_writeback_stalled());  // cycle 5 is frozen
+    REQUIRE_FALSE(ldst.current_busy());
+    REQUIRE(ldst.current_push_pending());
+    REQUIRE(ldst.current_fifo_empty());
+
+    // Cycle 5 (frozen): the push lands and the global push count follows it.
+    cycle(/*collide=*/false, /*do_accept=*/false);
+    REQUIRE_FALSE(drv.arbiter.current_writeback_stalled());  // cycle 6 runs
+    REQUIRE_FALSE(ldst.current_fifo_empty());
+    REQUIRE(ldst.current_fifo_total_pushes() == 1u);
+    REQUIRE_FALSE(ldst.current_push_pending());
+
+    // Nothing was taken twice: one instruction, one entry, one push.
+    cycle(/*collide=*/false, /*do_accept=*/false);
+    REQUIRE(stats.ldst_stats.instructions == 1u);
+    REQUIRE(addr_gen_fifo.current_size() == 1u);
+    REQUIRE(ldst.current_fifo_total_pushes() == 1u);
+}
+
+TEST_CASE("LdStUnit: a shared-memory push does not advance the global push "
+          "count",
+          "[timing][ldst]") {
+    // Spec sec 4.3: the global path's in-transit term is (issued to the
+    // global path - GLOBAL pushes). A shared push counted here would let the
+    // scheduler admit one global entry too many.
+    Stats stats;
+    LdStUnit ldst(32, 4, 4, stats);
+    RegFifo<AddrGenFIFOEntry> addr_gen_fifo;
+    RegFifo<AddrGenFIFOEntry> shared_fifo;
+    ldst.set_addr_gen_fifo(&addr_gen_fifo);
+    ldst.set_shared_mem_fifo(&shared_fifo);
+
+    auto shld = make_issue_output(
+        i_type(0, 0, isa::FUNCT3_SHW, 6, isa::OP_SHLD));
+    shld.trace.is_shared_load = true;
+    auto lw = make_issue_output(LW(5, 0, 0));
+    lw.trace.is_load = true;
+
+    auto step = [&]() {
+        ldst.evaluate();
+        ldst.commit();
+        addr_gen_fifo.commit();
+        shared_fifo.commit();
+    };
+
+    ldst.accept(DispatchInput{shld.decoded, shld.trace, shld.warp_id, shld.pc}, 1);
+    step();
+    step();
+    step();
+    REQUIRE(shared_fifo.current_size() == 1u);
+    REQUIRE(ldst.current_fifo_total_pushes() == 0u);
+
+    ldst.accept(DispatchInput{lw.decoded, lw.trace, lw.warp_id, lw.pc}, 4);
+    step();
+    step();
+    step();
+    REQUIRE(addr_gen_fifo.current_size() == 1u);
+    REQUIRE(ldst.current_fifo_total_pushes() == 1u);
+}
+
