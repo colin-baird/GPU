@@ -1194,9 +1194,9 @@ staging site.
   `wb_stall_q` cycle-for-cycle.
 - **Schedule equalities**: for an `ALU`-unit `ISSUE` at cycle `c` with
   `has_rd` and `rd != 0`, the matching `WB FIXED` appears at `c + 5`
-  (opcol-latch to arbiter-consume — the §4.7 issue→consume offset 6 minus the
-  scheduler edge the `ISSUE` record already sits past), displaced only by the
-  cycles the port was actually withheld. Note that a `WB_STALL` cycle does NOT
+  (opcol-latch to arbiter-consume — the §4.7 evaluate→consume offset 8 minus the
+  three issue-stage edges the `ISSUE` record already sits past), displaced only
+  by the cycles the port was actually withheld. Note that a `WB_STALL` cycle does NOT
   displace the port: the preempted entry drains from the producing unit's skid
   rank on the first cycle the LDST source releases the port, so the port
   schedule across a stall is cycle-for-cycle what it is without one (§4.7); it
@@ -1665,7 +1665,7 @@ For the self-contained multi-launch benches (whose harnesses aggregate cycles th
 | `smem_wb_reserved` | Shared loads that claimed a writeback-bitmap slot at issue under the SHLD reserved-writeback gate (spec §4.3): the fast-path predicate held (path empty, or every in-flight shared op a reserved load on schedule) and the slot was free. |
 | `smem_wb_reserved_hits` | Reserved shared loads whose completion presented in exactly the reserved slot — the undisturbed fast path, which the bitmap protects. |
 | `smem_wb_reserved_early` | Reserved shared loads whose completion presented BEFORE the reserved slot: a writeback-stall freeze elapsed between issue and completion while the freeze-exempt scratchpad kept draining, so the result landed in a slot the bitmap never protected (spec §4.3). Each is a preemption candidate; nothing holds it to the slot. |
-| `smem_wb_reserved_late` | Reserved shared loads that MISSED their slot (a bank conflict, streamer read-port ownership, or queueing the issue-time predicate could not see) and fell back to the preempting drain. Every late load left an expired bitmap slot unused; a persistently high ratio against `smem_wb_reserved` means the fast-path distance no longer matches the configured scratchpad geometry. |
+| `smem_wb_reserved_late` | Reserved shared loads that MISSED their slot and fell back to the preempting drain. Every late load left an expired bitmap slot unused. At the shipped constants **every** reserved load is late: the slot claimed sits at evaluate + 14 while the undisturbed completion lands at evaluate + 16 (spec §4.3, the as-built `WB_OFF_SHLD` anchoring), so this counter equals `smem_wb_reserved` and `smem_wb_reserved_hits` stays 0 until the hardware's constants move; a bank conflict, streamer read-port ownership or queueing adds to the lateness. |
 | `smem_wb_reserve_deferral_cycles` | Scheduler scans in which a reservable SHLD was deferred because its slot was already claimed — the one-cycle single-warp issue cost that replaces a whole-machine writeback-stall freeze. |
 | `smem_store_drain_stall_cycles` | Scheduler scans in which a `TMMA`/`TMEMLD` was refused by the §5.7 shared-store RAW gate: a shared op the issue stage put on the scratchpad path had not completed at the `SharedMemoryUnit`, or the unit's store path was not quiescent (an entry queued, a store in service, or a store record still landing on the banks), so the candidate's staging `SHST`s might not yet be in the banks. Surfaced as `WAIT_SMEM_STORE_DRAIN`; a finer breakdown of `warp_stall_unit_busy[]`. |
 | `barrier_smem_drain_hold_cycles` | Cycles on which every resident warp had arrived at the `BARRIER` but the release was withheld because the scratchpad's store path was not quiescent (spec §4.9/§5.7) — an arrived warp's `SHST` was still queued, draining, or landing. One barrier that waits N cycles for its producer's store adds N. |

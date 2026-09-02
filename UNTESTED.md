@@ -15,6 +15,15 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### Three-rank issue stage in the timing model (evaluate → select → act), the arbiter-registered scoreboard clear, the AGU accept cadence and the launch pointer phase — the residual sim-vs-RTL issue-stream divergences are owned elsewhere
+
+- **Date:** 2026-09-01
+- **Commit:** (this change)
+- **What changed:** `WarpScheduler::evaluate()` is the spec §4.3 three-rank stage (`act_rank` / `select_rank` / `elig_rank`; `verdict_`, `act_`, `sq_q_`, `prod_prev_`); every §4.7 offset moved +2 (ALU 8, MUL 15, SFU 28, DIV 279, bitmap 280), `kDivideTravelWindow` 5, `kTmemrdExecuteLookahead` 3, the four FIFO gates carry the +2 occupancy margin, the one-cycle-behind in-transit term and the global first-beat straddle (`LdStUnit::current_fifo_entries_opening()`); the writeback arbiter applies the scoreboard clear from its committed entry (visible two cycles after the grant); `LdStUnit` gained the drain rank `drain_slot_` so its accept cadence is `BEATS` = 4; both round-robin pointers walk `MAX_WARPS` and start at `SimConfig::rr_launch_phase` (`--rr-launch-phase`).
+- **Why it is untested:** the directed cases in `sim/tests/test_issue_ranks.cpp` and the re-pinned suites cover the stage's own contract; what has no test is the **residual** against the RTL that `tools/issue_stream_diff.py` still reports on the `tests/rtl_e2e` manifest after this change — s6/s13/s15 (the third of three back-to-back global stores issues 5 cycles earlier in the sim: the coalescer's entry pop cadence against the addr-FIFO occupancy under 12-line and full-plane stores), s7/s16/s10 (the same FIFO-gate reopening one cycle earlier under eight warps of stores, which then rotates the pick order), s9/s14 (the copy engine's descriptor completion and CPWAIT release ~25–40 cycles earlier in the sim). Each of those sits in a producer's cadence (LSU coalescer, copy engine), not in the issue stage, and is the next realignment item's evidence rather than this one's.
+- **What that leaves uncovered:** the reserved-`SHLD` slot at evaluate + 14 against the completion at evaluate + 16 is mirrored as built (every reserved load counts `smem_wb_reserved_late`) and is an open RTL item, not a tested property; the launch-phase recipe (`2 + 257 + 2048 + words + 1040·[lookup] + 6·warps + 1` mod 8) is verified only by the six manifest entries whose first picks it reproduces.
+- **Test priority:** medium — an LSU-cluster realignment pass on the coalescer pop cadence closes s6/s13/s15 and very likely s7/s10/s16; a copy-engine pass closes s9/s14.
+
 ### RTL-vs-sim harness calibration: the whole-SM FIXED-slave delay rule, the `Kernel cycles (launch to quiet):` / `kernel_cycles` pair, the `rtl` backend's `--trace` line and `--rtl-mem-delay` — instrumentation with no tests of its own
 - **Date:** 2026-09-01
 - **Commit:** (this change)

@@ -124,7 +124,7 @@ void FetchStage::evaluate() {
         spec2_.set_next(false);
         stats_.fetch_skip_count++;
         stats_.fetch_skip_backpressure++;
-        rr_pointer_.set_next((rr_pointer_.current() + 1) % num_warps_);
+        rr_pointer_.set_next((rr_pointer_.current() + 1) % MAX_WARPS);
         return;
     }
 
@@ -152,9 +152,12 @@ void FetchStage::evaluate() {
     // the retiring warp as resident through that one cycle for the same
     // reason (the deactivation reached `active_` a cycle before it reaches
     // the registered copy this stage applies).
+    // The scan walks the PHYSICAL warp count (spec sec 4.2): an unlaunched
+    // warp is simply not resident and is skipped like a retired one.
     bool fetched = false;
-    for (uint32_t i = 0; i < num_warps_; ++i) {
-        uint32_t w = (rr_pointer_.current() + i) % num_warps_;
+    for (uint32_t i = 0; i < MAX_WARPS; ++i) {
+        uint32_t w = (rr_pointer_.current() + i) % MAX_WARPS;
+        if (w >= num_warps_) continue;
         const bool resident = warps_[w].active_.current() || deact_q_.current()[w];
         if (!resident) continue;
         auto& buf = warps_[w].instr_buffer;
@@ -208,9 +211,10 @@ void FetchStage::evaluate() {
         stats_.fetch_skip_all_full++;
     }
 
-    // Pointer always advances to (original + 1), regardless of which warp was
-    // fetched. The advanced value is staged and latched by commit().
-    rr_pointer_.set_next((rr_pointer_.current() + 1) % num_warps_);
+    // Pointer always advances to (original + 1) over the physical warp
+    // count, regardless of which warp was fetched. The advanced value is
+    // staged and latched by commit().
+    rr_pointer_.set_next((rr_pointer_.current() + 1) % MAX_WARPS);
 }
 
 void FetchStage::commit() {
@@ -229,6 +233,10 @@ void FetchStage::reset() {
     // register and the doom windows -> clear, the arrival rank and squash
     // marks -> clear).
     reset_all();
+    // The round-robin pointer starts at the launch phase (spec sec 4.2: the
+    // pointer free-runs from reset in hardware, so the value a launch lands
+    // on is a platform property, SimConfig::rr_launch_phase).
+    rr_pointer_.initialize(rr_launch_phase_);
     has_pending_override_ = false;
     decode_pending_warp_override_ = std::nullopt;
     has_ready_override_ = false;

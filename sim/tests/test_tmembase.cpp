@@ -577,6 +577,12 @@ struct SchedulerFixture {
         entry.pc = pc;
         warps[warp].instr_buffer.push(entry);
     }
+    // One scheduler cycle. The issue stage is three ranks deep (spec sec
+    // 4.3): a candidate pushed before step k is JUDGED by the ELIG rank at
+    // step k, PICKED by the SELECT rank at step k+1 (where the buffer pop,
+    // the functional execute, total_instructions_issued and the committed
+    // diagnostic all land), and PUBLISHED onto the issue face by the ACT rank
+    // at step k+2 (current_output()).
     void step() {
         scoreboard.seed_next();
         scheduler->evaluate();
@@ -601,7 +607,10 @@ TEST_CASE("WarpScheduler: TMEMBASE is issue-consumed -- no dispatch, no park, IS
     SchedulerFixture f(1);
     f.load_and_push(0, 0, encode_tmembase(64));
 
-    f.step();
+    f.step();  // ELIG judges it; nothing is decided yet
+    REQUIRE(f.stats.total_instructions_issued == 0);
+
+    f.step();  // SELECT consumes it
     REQUIRE_FALSE(f.scheduler->current_output().has_value());       // no dispatch
     REQUIRE(f.scheduler->current_diagnostics()[0] == SchedulerIssueOutcome::ISSUED);
     REQUIRE(f.stats.total_instructions_issued == 1);                // occupies the slot
@@ -609,26 +618,39 @@ TEST_CASE("WarpScheduler: TMEMBASE is issue-consumed -- no dispatch, no park, IS
     REQUIRE(f.stats.barrier_arrivals == 0);
     REQUIRE(f.stats.warp_stall_unit_busy[0] == 0);                  // no structural gate
     REQUIRE(f.warps[0].instr_buffer.is_empty());                   // retired (buffer popped)
+    // An issue-consumed op leaves no record for the ACT rank to publish, so
+    // the face stays empty on the cycle a dispatched op would have reached it.
+    REQUIRE_FALSE(f.scheduler->current_act_output().has_value());
+    f.step();
+    REQUIRE_FALSE(f.scheduler->current_output().has_value());
 }
 
 TEST_CASE("WarpScheduler: TMEMBASE does not park the warp -- the next op issues immediately",
           "[scheduler][tensor][tmembase]") {
     // Unlike BARRIER, TMEMBASE does not park the warp: it remains issue-eligible
-    // the very next cycle. TMEMBASE then ADDI: cycle 0 consumes TMEMBASE (no
-    // output), cycle 1 dispatches the ADDI. If TMEMBASE parked the warp, the
+    // on the very next SELECT. The ELIG rank that runs beside the TMEMBASE's
+    // pick judges the entry BEHIND the popped head (spec sec 4.3's intra-face
+    // fold), so the ADDI is picked the cycle after the TMEMBASE and reaches
+    // the issue face two cycles after that. If TMEMBASE parked the warp, the
     // ADDI would never issue.
     SchedulerFixture f(1);
     f.load_and_push(0, 0, encode_tmembase(64));
     f.load_and_push(0, 4, encode_addi(5, 0, 42));
 
-    f.step();  // cycle 0: TMEMBASE consumed
+    f.step();  // ELIG judges the TMEMBASE
+
+    f.step();  // SELECT consumes the TMEMBASE; ELIG judges the ADDI behind it
     REQUIRE_FALSE(f.scheduler->current_output().has_value());
     REQUIRE(f.scheduler->current_diagnostics()[0] == SchedulerIssueOutcome::ISSUED);
+    REQUIRE(f.stats.total_instructions_issued == 1);
 
-    f.step();  // cycle 1: ADDI dispatches -- proves the warp was not parked
+    f.step();  // SELECT picks the ADDI -- proves the warp was not parked
+    REQUIRE(f.scheduler->current_diagnostics()[0] == SchedulerIssueOutcome::ISSUED);
+    REQUIRE(f.stats.total_instructions_issued == 2);
+
+    f.step();  // ACT publishes the ADDI onto the issue face
     REQUIRE(f.scheduler->current_output().has_value());
     REQUIRE(f.scheduler->current_output()->decoded.type == InstructionType::ALU_I);
-    REQUIRE(f.stats.total_instructions_issued == 2);
 }
 
 TEST_CASE("WarpScheduler: TMEMBASE has no scan-time gate -- issues with tensor ops outstanding",
@@ -647,7 +669,8 @@ TEST_CASE("WarpScheduler: TMEMBASE has no scan-time gate -- issues with tensor o
     REQUIRE(f.scoreboard.current_outstanding_tensor(0) == 1);
 
     f.load_and_push(0, 0, encode_tmembase(96));
-    f.step();
+    f.step();  // ELIG judges it -- the outstanding-tensor counter gates nothing
+    f.step();  // SELECT consumes it
 
     REQUIRE(f.scheduler->current_diagnostics()[0] == SchedulerIssueOutcome::ISSUED);
     REQUIRE(f.stats.total_instructions_issued == 1);
@@ -662,13 +685,22 @@ TEST_CASE("WarpScheduler: back-to-back TMEMBASE issue one per cycle (arms no uni
     // stream of TMEMBASEs must issue at 1/cycle with no self-inflicted
     // structural stall. If TMEMBASE armed a unit-busy countdown on its SYSTEM
     // routing, or reserved a writeback slot, the second issue would stall.
+    //
+    // The stream runs one TMEMBASE behind the pushes: the ELIG rank judges the
+    // entry pushed this step and the SELECT rank picks the one judged last
+    // step, so every step after the first carries an ISSUED diagnostic and the
+    // stream needs one trailing step to consume the last push.
     SchedulerFixture f(1);
     constexpr uint32_t kCount = 6;
     for (uint32_t i = 0; i < kCount; ++i) {
         f.load_and_push(0, i * 4, encode_tmembase(static_cast<int32_t>(i)));
         f.step();
-        REQUIRE(f.scheduler->current_diagnostics()[0] == SchedulerIssueOutcome::ISSUED);
+        if (i > 0) {
+            REQUIRE(f.scheduler->current_diagnostics()[0] == SchedulerIssueOutcome::ISSUED);
+        }
     }
+    f.step();  // the last push's SELECT
+    REQUIRE(f.scheduler->current_diagnostics()[0] == SchedulerIssueOutcome::ISSUED);
     REQUIRE(f.stats.total_instructions_issued == kCount);
     REQUIRE(f.stats.warp_stall_unit_busy[0] == 0);
     for (uint32_t u = 0; u < f.stats.scheduler_unit_busy_stall_cycles.size(); ++u)

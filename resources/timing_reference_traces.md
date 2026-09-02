@@ -40,9 +40,10 @@ Unless a scenario overrides it:
 | cache line / policy | 128 B, direct-mapped, write-through + **no-write-allocate (write-around)**; read misses allocate, store misses allocate only as secondaries onto an in-flight same-line fill | §5.3 |
 | MSHRs | 4 | §5.3.1 |
 | `line_port_beat_lanes` | Group C: 32 with `l1_banked_line_port = false` — the degenerate one-beat anchor. Group D: the shipped banked quarter port, 8 lanes/beat. See the pin note below | §5.3, §5.3.1 |
-| `num_ldst_units` | 8 → addr-gen latency `ceil(32/8)=4` | §4.3, §5.1 |
+| `num_ldst_units` | 8 → addr-gen walk `ceil(32/8)=4` beats; the AGU accepts one entry every 4 cycles (its drain cycle runs in a rank of its own) | §4.3, §5.1 |
 | instruction-buffer depth | 3 | §4.2 |
-| front end | three registered edges from the image's address to the buffer (fetch register, decode rank, buffer); the ALU's redirect and the ECALL retirement registered ONCE at the front end's boundary and applied the cycle after; sequential prefetch with squash | §4.2 |
+| front end | three registered edges from the image's address to the buffer (fetch register, decode rank, buffer); the ALU's redirect and the ECALL retirement registered ONCE at the front end's boundary and applied the cycle after; sequential prefetch with squash; the capacity gate reads **committed** buffer occupancy | §4.2 |
+| issue stage | three ranks — **ELIG** (the evaluation that judges every warp's candidate from committed state plus the pick in flight), **SELECT** (the round-robin pick over the registered verdicts ANDed with the live terms: residency, the barrier planes, the branch shadow, the `TMEMRD` parity gate, the buffer being empty now; the pop and every issue-side side effect land here), **ACT** (publishes the picked record onto the issue face). The face stands the cycle after ACT and the unit accepts the cycle after that | §4.3, §4.7 |
 | warp size | 32 lanes | §3 |
 
 Registers `x1`–`x6` are preloaded kernel arguments and `x7`–`x31 = 0` at launch
@@ -83,28 +84,75 @@ FILL > secondary drain > HIT regrant priority) rather than re-derived per trace.
 
 These are the foundation. Audit them first — every table is built on them.
 
-### P1 — First-issue cycle (clean single-warp launch)
+### P1 — First-issue cycle (clean single-warp launch) and the ELIG anchor
 
-Fetch I0 @1; the word stands in the fetch register @2 and loads the decode
-rank; the rank pushes @3 (buffer occupant committed at end of cycle 3); the
-warp scheduler issues I0 @**4** — three registered edges from the image's
-address to the buffer (§4.2). The frontend then delivers one decoded
-instruction per cycle, but a **single** streaming warp is capped by §4.2's
-capacity gate at depth 3: with the head popping every cycle, the fourth cycle
-of every four finds one word in each of the three in-flight slots (fetch
-register, decode rank, buffer) and fetches nothing, so the scheduler starves
-three cycles later. Back-to-back **independent** ops on one warp therefore
-issue @4, @5, @6, @8, @9, @10, @12, … — three of every four cycles (the
-scheduler runs last in the evaluate sweep and pops the buffer head). Where a
+**The anchor.** Every absolute cycle in this document is anchored on an
+instruction's **evaluation cycle `E`** — the cycle §4.3's ELIG rank judges it
+as a candidate. The issue stage is three ranks deep, so a candidate judged at
+`E` is picked at `E+1` (SELECT: the pop, the functional execute, the scoreboard
+set, the counters and `total_instructions_issued` all land here), published at
+`E+2` (ACT), stands on the issue face at `E+3` (the operand collector reads it
+there, and the `ISSUE` boundary-trace record carries this cycle), and is
+accepted by its unit at `E+4` — the cycle a `WritebackEntry` stamps as
+`issue_cycle`:
+
+```
+E      ELIG    the scan judges the candidate (committed state + the pick in flight)
+E+1    SELECT  the pick: pop, execute, scoreboard set, counters, issued total
+E+2    ACT     the picked record is published
+E+3    face    current_output() stands; operand collect; the ISSUE trace record
+E+4    accept  the unit takes it — the stamped issue_cycle (opcol at E+3)
+```
+
+"Issues at `E`" throughout this document means "is judged at ELIG `E`"; the
+stamped `issue_cycle` is always `E+4`, and every §4.7 offset is measured from
+`E`. Issue *differences* between two ops are therefore ELIG differences, and
+the stamped span `commit − issue_cycle` is the datapath depth measured from
+the unit's accept (ALU 4), unchanged by how deep the issue stage is.
+
+**The clean launch.** Fetch I0 @1; the word stands in the fetch register @2
+and loads the decode rank; the rank pushes @3 (buffer occupant committed at
+end of cycle 3); the buffer holds I0 @4 and the ELIG rank judges it that
+cycle — three registered edges from the image's address to the buffer (§4.2)
+— so I0's `E = 4`: picked @5, published @6, on the face @7, accepted @**8**
+(stamped `issue_cycle` 8). The first `ISSUE` face record is at cycle 7.
+
+**Steady-state cadence of a lone streaming warp.** The frontend delivers one
+decoded instruction per cycle, capped per warp by §4.2's capacity gate at
+depth 3, which counts the buffer's **committed** occupancy plus the two
+in-flight slots (fetch register, decode rank) and refuses a fetch when that
+count reaches 3. The pop lands at the SELECT edge — one cycle after the ELIG
+that judged the entry — so the head the scan judges at `E` is still counted
+by the gate during `E` **and** `E+1`. Walking the gate by hand for
+back-to-back independent ops:
+
+| Cycle | fetch register / decode rank / buffer (committed) | gate count | fetch | ELIG |
+|---|---|---|---|---|
+| 1–3 | — | 0, 1, 2 | I0, I1, I2 | — |
+| 4 | I2 / I1 / {I0} | 3 | closed | I0 |
+| 5 | — / I2 / {I0, I1} (I0's pop lands at this edge) | 3 | closed | I1 |
+| 6 | — / — / {I1, I2} | 2 | I3 | I2 |
+| 7 | I3 / — / {I2} | 2 | I4 | — |
+| 8 | I4 / I3 / {} | 2 | I5 | — |
+| 9 | I5 / I4 / {I3} | 3 | closed | I3 |
+| 10 | — / I5 / {I3, I4} | 3 | closed | I4 |
+| 11 | — / — / {I4, I5} | 2 | I6 | I5 |
+
+The gate closes for **two** cycles per period (the judged head is still
+committed occupancy on its pick cycle), so a lone warp fetches three words,
+idles two, and issues **3 of every 5 cycles**: ELIG @4, @5, @6, @9, @10, @11,
+@14, … — faces @7, @8, @9, @12, @13, @14, … and stamps @8, @9, @10, @13, @14,
+@15, @18, …. With two or more ready warps the stage issues 1/cycle. Where a
 scenario's own instruction count is short enough not to reach the fourth
-slot, or a shadow/RAW wait re-fills the buffer, the naive +1 spacing holds.
+slot, or a shadow/RAW wait re-fills the buffer, the naive +1 spacing holds:
+the fourth op of a run lands at `E+5` of the first, not `E+3`.
 
 ### P2 — Issue → writeback-arbiter-consume offset
 
-For an op issued at cycle `T`:
+For an op judged at ELIG cycle `E`:
 
 ```
-arbiter_consume(T) = T + 2 + ExecLatency
+arbiter_consume(E) = E + 4 + ExecLatency
     ExecLatency = 4 (ALU, CSR reads) | 24 (TLOOKUP / SFU)
         ALU: a FOUR-STAGE fully pipelined unit (spec sec 4.6) — EX0 (operand
         /control broadcast rank), EX1 (lane compute: every result candidate
@@ -133,112 +181,140 @@ arbiter_consume(T) = T + 2 + ExecLatency
         and the operand SELECT cycle), and the finished rank then traverses
         the divide's single PUSH completion stage (§4.6) into its ONE
         completion slot. The divide reserves a worst-case writeback slot at
-        T + (272 + 5) = T + 277, but drains its completion slot
+        E + (272 + 7) = E + 279, but drains its completion slot
         OPPORTUNISTICALLY into any idle writeback cycle; the unit stays BUSY
         until the drain (no completion overlap). With a SINGLE warp / idle
         port, the opportunistic drain lands at the first cycle the slot is
-        occupied = T + 5 + K (the same observable as a variable
+        occupied = E + 7 + K (the same observable as a variable
         arbiter-consume), so for those traces ExecLatency = K + 3. For the
         WORST case K=272 there is no opportunistic window: the result is DUE
-        at its reserved slot the moment it appears, draining at T + 277
-        (= T + 5 + 272), i.e. ExecLatency = 275 either way.
+        at its reserved slot the moment it appears, draining at E + 279
+        (= E + 7 + 272), i.e. ExecLatency = 275 either way.
 ```
 
-Cycle positions: issue @T → operand-collect @T+1 → unit input @T+2 → execute →
-arbiter consumes the result per the formula. On the ALU the execute span is
-itself four cycles, so the chain reads issue @T → operand-collect @T+1 →
-**EX0 @T+2** → **EX1 @T+3** → **EX2 @T+4** → **EX3 @T+5** (resolution,
-redirect assertion, `JOIN` outcome consumption) → **arbiter consumes @T+6**.
-This reproduces the spec's offset table (§4.7) exactly:
+Cycle positions: ELIG @E → SELECT @E+1 → ACT @E+2 → face / operand-collect
+@E+3 → unit input @E+4 → execute → arbiter consumes the result per the
+formula. On the ALU the execute span is itself four cycles, so the chain reads
+ELIG @E → pick @E+1 → ACT @E+2 → operand-collect @E+3 → **EX0 @E+4** (the
+accept, the stamped `issue_cycle`) → **EX1 @E+5** → **EX2 @E+6** →
+**EX3 @E+7** (resolution, redirect assertion, `JOIN` outcome consumption) →
+**arbiter consumes @E+8**. This reproduces the spec's offset table (§4.7)
+exactly:
 
-| Unit | Spec offset (§4.7) | `2 + ExecLatency` |
-|---|---|---|
-| ALU / CSR (also `TMEMRD`) | 6 | 2+4 |
-| Multiply | STAGES + 2 + (groups−1) = 13 | 2+11 |
-| Divide (reserved slot at issue+277; opportunistic early drain) | 277 (reserved); actual = 5 + K | 2 + (K + 3) (worst 277) |
-| TLOOKUP / SFU | 26 | 2+24 |
-| SHLD, reserved fast path (§4.3, §5.1, §5.7) | 14 | 2 + 5 (addr-gen walk + drain) + 2 (push, admission) + (1 BRAM + 3 fast-load service) + 1 (present) |
+| Unit | Spec offset (§4.7), from ELIG | `4 + ExecLatency` | from the stamp (`E+4`) |
+|---|---|---|---|
+| ALU / CSR (also `TMEMRD`) | 8 | 4+4 | 4 |
+| Multiply | STAGES + 4 + (groups−1) = 15 | 4+11 | 11 |
+| Divide (reserved slot at E+279; opportunistic early drain) | 279 (reserved); actual = 7 + K | 4 + (K + 3) (worst 279) | K + 3 |
+| TLOOKUP / SFU | 28 | 4+24 | 24 |
+| SHLD, reserved fast path (§4.3, §5.1, §5.7) | **14** is the bitmap slot claimed; the completion lands at **16** = 4 (ELIG→accept) + 5 (addr-gen walk + drain) + 2 (push, admission) + (1 BRAM + 3 fast-load service) + 1 (present) | — | 12 |
 
 The `SHLD` row is derived from §5.1's and §5.7's schedules rather than from
-`2 + ExecLatency`: issue @`T` → LD/ST accept @`T+2` → the AGU's walk
-occupies `T+2..T+6` (four beats and the drain cycle of its two-rank walk,
+`4 + ExecLatency`: ELIG @`E` → LD/ST accept @`E+4` → the AGU's walk
+occupies `E+4..E+8` (four beats and the drain cycle of its two-rank walk,
 §5.1's occupancy `ceil(32/8) + 1 = 5`) → the completed entry is pushed
-into `shared_mem_fifo_` @`T+7` and is head-visible @`T+8` → §5.7's
-admission rule (poppable at push + 2) puts the pop @`T+9` → a fast load's
+into `shared_mem_fifo_` @`E+9` and is head-visible @`E+10` → §5.7's
+admission rule (poppable at push + 2) puts the pop @`E+11` → a fast load's
 `n = PHASES + 1 = 3` service cycles plus the 1-cycle BRAM latency → the
-result first presented @`t + n + 2 = T+14`, which is the bitmap slot the
-reservation claims. The slot **is** the natural completion: there is no
-hold margin and the unit holds nothing, so a writeback-stall freeze
-elapsing anywhere inside `[T, T+14)` — the bitmap freezes, the scratchpad
-does not — lands the completion one logical cycle early per frozen cycle
-and it preempts like any LDST-typed source (D2).
+result first presented @`t + n + 2 = E+16`. The bitmap slot a reservable
+`SHLD` claims is `E+14` (§4.3), **two cycles ahead of that natural
+completion**: the slot is what the bitmap excludes fixed writebacks from, not
+where the result lands, so the completion is presented at `E+16` and preempts
+like any LDST-typed source (D2, §4.7). The unit holds nothing, so a
+writeback-stall freeze elapsing anywhere inside `[E, E+16)` — the bitmap
+freezes, the scratchpad does not — lands the completion one logical cycle
+early per frozen cycle.
 
-Three registered forward edges (`scheduler→opcoll→unit→arbiter`); the
-operand-collector occupancy and the unit's own internal stage boundaries
-contribute the remainder (§4.7, timing_discipline row 7). For the ALU that
-remainder is exactly the three boundaries EX0→EX1→EX2→EX3, which is the whole
-of its offset `6 = 3 + 3`. `TMMA`/`TMEMLD`/`TMEMZ` present **no** entry here — they are off-arbiter
+Four registered forward edges on the issue path (`ELIG→SELECT→ACT→face→accept`,
+the operand collector's single cycle being one of them) plus the unit→arbiter
+edge; the unit's own internal stage boundaries contribute the remainder (§4.7,
+timing_discipline row 7). For the ALU that remainder is exactly the three
+boundaries EX0→EX1→EX2→EX3, which is the whole of its offset `8 = 4 + 3 + 1`.
+Measured from the unit's accept the datapath depths are what they are on any
+issue-stage depth: ALU 4, multiply `STAGES + (groups − 1)`, SFU its
+occupancy, divide `K + 3`. `TMMA`/`TMEMLD`/`TMEMZ` present **no** entry here — they are off-arbiter
 (§4.6.1, §4.7) and their completion timing is governed entirely by the tensor
 orchestrator's own schedule, not this table. See Group E below. `TMEMRD` is the
 one TMEM-adjacent op that *does* retire through this table, as an ordinary
-ALU-path op (§4.7) — see E2.
+ALU-path op (§4.7) — see E4.
 
-**Re-derivation note (4-stage ALU).** §4.6/§4.7 specify a **4-stage, fully
-pipelined** unit (EX0/EX1/EX2/EX3) with the offset **6** and branch resolution
-in EX3, so P2, P3's ALU-producer gap, P4's resolve cycle and every scenario
-downstream of them were **re-derived** with those constants — the arithmetic
-redone from the primitives, not transcribed from the simulator. Per this
-document's clean-room discipline that makes them a re-derivation against a
-changed spec, not independent evidence for the constant: the constant's evidence
-is the RTL datapath's stage count, cited in §4.6. Throughput is untouched (1
-op/cycle), so nothing that depends on ALU *rate* rather than ALU *depth* moves —
-and neither do the MUL/DIV/SFU/LDST offsets or any memory-path cycle.
+**Which constants carry evidence.** §4.6/§4.7 specify a **4-stage, fully
+pipelined** ALU (EX0/EX1/EX2/EX3) with branch resolution in EX3, and a
+three-rank issue stage (§4.3) whose four issue-path edges are the `+4` in every
+row above. P2, P3's producer gaps, P4's resolve cycle and every scenario
+downstream of them are derived with those constants — the arithmetic done from
+the primitives, not transcribed from the simulator. Per this document's
+clean-room discipline that makes them a derivation against the spec, not
+independent evidence for the constants: the constants' evidence is the RTL
+datapath's stage count (§4.6) and the RTL issue stage's rank count (§4.3).
+Throughput is untouched (1 op/cycle), so nothing that depends on ALU *rate*
+rather than ALU *depth* moves.
 
 ### P3 — Scoreboard set/clear visibility (§4.7, §8)
 
-- `set_pending(rd)` — written by the scheduler at issue `T`, committed end of
-  `T`, **visible to the scheduler's eligibility scan from `T+1`**.
-- `clear_pending(rd)` — written by the arbiter at `arbiter_consume(T)`, committed
-  end of that cycle, **visible from the next cycle** (double-buffered scoreboard,
-  cleared on *commit*, not when the unit buffer becomes valid).
-- ⇒ A dependent (RAW **or** WAW) op becomes eligible at
-  `clear_visible = arbiter_consume(T) + 1 = T + 3 + ExecLatency`, and (single
-  warp, nothing else competing) issues that cycle. For an **ALU producer** that
-  is `T + 7` (`T+6` commit, `+1` clear visibility) — the same-warp RAW/WAW gap
-  through the scoreboard.
+- `set_pending(rd)` — staged by the SELECT rank at the pick `E+1`, committed
+  end of `E+1`, **visible to the ELIG scan from `E+2`**. The ELIG rank that
+  runs concurrently with the pick already folds the pick's own set into its
+  judgement of the same warp's next entry, so a same-warp dependent is never
+  judged eligible against a stale plane.
+- `clear_pending(rd)` — the arbiter consumes the result at `G =
+  arbiter_consume(E)`; its decision registers into the committed writeback
+  pulse that stands during `G+1`; the double-buffered scoreboard clears the
+  bit in its next buffer during `G+1` and commits it at the end of that
+  cycle, so the clear is **visible to the ELIG scan from `G+2`** (§4.7 —
+  cleared on *commit* through two registered edges, not when the unit buffer
+  becomes valid).
+- ⇒ A dependent (RAW **or** WAW) op is judged eligible at
+  `clear_visible = arbiter_consume(E) + 2 = E + 6 + ExecLatency`, and (single
+  warp, nothing else competing) issues at that ELIG: picked at `+3`, on the
+  face at `+5`, stamped at `+6` past the consume. For an **ALU producer** that
+  is `E + 10` (`E+8` consume, `+2` clear visibility) — the same-warp RAW/WAW
+  gap through the scoreboard, and the ELIG-to-ELIG distance the stamped
+  `issue_cycle`s reproduce (stamps 10 apart). For a **MUL producer** it is
+  `E + 17`; for a **DIV producer** `E + 9 + K` (worst case `E + 281`).
 
 The scoreboard tracks **RAW** (source pending) and **WAW** (destination
 pending). It does **not** track WAR (§8). `x0` is never tracked (§7).
 
 ### P4 — Branch resolution / redirect (§4.2, §4.3; rows 5/12/17)
 
-Branch/JAL/JALR issued @T sets `branch_in_flight` (visible @T+1; warp ineligible
-while set). Resolution is the ALU's **final** pipeline stage, EX3 (§4.2, §4.6),
-which is **five registered edges after issue** — issue @T → operand collect
-@T+1 → EX0 @T+2 → EX1 @T+3 → EX2 @T+4 → EX3 @**T+5**. The `RedirectRequest` is
-asserted from EX3 as a **combinational-backward** wire; the front end
-registers it **once** at its boundary (§4.2 misprediction step 1) and applies
-it the cycle after.
+A branch/JAL/JALR judged at ELIG `T` is picked at `T+1`, and the pick sets
+`branch_in_flight` (a per-warp bit the SELECT rank reads **live** — it is not
+an ELIG term — so it is seen set from the SELECT at `T+2`; the warp cannot be
+picked while it is set). Resolution is the ALU's **final** pipeline stage, EX3
+(§4.2, §4.6), which is **seven cycles after the ELIG** — ELIG @T → pick @T+1 →
+ACT @T+2 → operand collect @T+3 → EX0 @T+4 → EX1 @T+5 → EX2 @T+6 → EX3
+@**T+7**. The `RedirectRequest` is asserted from EX3 as a
+**combinational-backward** wire; the front end registers it **once** at its
+boundary (§4.2 misprediction step 1) and applies it the cycle after.
 
-- **Correct prediction:** ALU clears the shadow @T+5 (REGISTERED → scheduler
-  observes the clear @T+6). No flush. Warp ineligible @T+1 … @T+5; eligible
-  @**T+6**. `branch_flushes += 0`.
-- **Misprediction:** the redirect is registered @T+5 and applied @T+6 —
-  instruction buffer flushed, PC ← actual next PC, the word standing in the
-  fetch register doomed, and the shadow bit cleared *by fetch* (so the
-  scheduler still sees it set through @T+6, cleared @T+7). Redirected fetch
-  @T+7 → fetch register @T+8 → decode rank @T+9 → buffer @T+10 → first
-  correct-path issue @**T+10**. `branch_flushes += 1`,
-  `branch_mispredictions += 1`. The redirected warp stays in the fetch scan
-  during @T+5 and @T+6 and may win either slot from its stale PC; those words
-  are doomed at their arrival and cost nothing on a lone warp (it has nothing
-  else to fetch).
+- **Correct prediction:** the ALU clears the shadow @T+7 (REGISTERED → the
+  SELECT at T+8 sees it clear). No flush. The word behind the branch is
+  judged by the ELIG rank regardless of the shadow — at ELIG `T+7` it holds a
+  verdict already — so the SELECT at `T+8` picks it the first cycle the
+  shadow reads clear: **the shadow instruction's `E` is `T+7`**, its pick
+  `T+8`, its stamp `T+11`. The warp is refused at the SELECTs `T+2 … T+7`
+  (six cycles). `branch_flushes += 0`. A correct-resolve spacing is therefore
+  **7** ELIG-to-ELIG, one less than a re-judgement would cost, because the
+  shadow is consumed live by the pick rather than by the scan.
+- **Misprediction:** the redirect is registered @T+7 and applied @T+8 —
+  instruction buffer flushed at that edge, PC ← actual next PC, the word
+  standing in the fetch register doomed, and the shadow bit cleared *by fetch*
+  (visible @T+9; the SELECTs from `T+9` find the buffer empty anyway — the
+  flush voids any verdict the ELIG rank registered for the discarded head).
+  Redirected fetch @T+9 → fetch register @T+10 → decode rank @T+11 → buffer
+  @T+12 → first correct-path ELIG @**T+12**, stamp `T+16`. `branch_flushes
+  += 1`, `branch_mispredictions += 1`. The redirected warp stays in the fetch
+  scan during @T+7 and @T+8 and may win either slot from its stale PC; those
+  words are doomed at their arrival and cost nothing on a lone warp (it has
+  nothing else to fetch).
 
 The redirect-application, refetch, decode and re-issue distances *after* the
 resolve are fixed by the front end alone; every branch-resolve-dependent
-distance in this document therefore decomposes as the issue→EX3 resolve span
-(five registered edges, §4.2) plus that fixed five-cycle front-end tail
-(registered apply, fetch, fetch register, decode rank, buffer).
+distance in this document therefore decomposes as the ELIG→EX3 resolve span
+(the four issue-path edges plus the ALU's three internal boundaries, §4.3/§4.6)
+plus that fixed five-cycle front-end tail (registered apply, fetch, fetch
+register, decode rank, buffer).
 
 Static policy (§4.2): backward conditional = taken; forward conditional =
 not-taken; `JAL` = taken to `PC+imm` (always correct); `JALR` = predicted
@@ -263,7 +339,7 @@ committed result is readable the cycle after** (§11 Principle 7).
 
 | Cycle | Event |
 |---|---|
-| `A` | the LD/ST unit accepts the op (`A = T + 2` for an op issued at `T`, P2) |
+| `A` | the LD/ST unit accepts the op (`A = E + 4` for an op judged at ELIG `E`, P2; the AGU accepts one entry every `BEATS = 4` cycles, its drain cycle running in a rank of its own, so back-to-back global LDST issues from one warp space at 4) |
 | `A .. A+BEATS-1` | the beat selects, one lane slice per cycle |
 | `A+BEATS` | the drain cycle — the walk's occupancy is `BEATS + 1` |
 | `A+BEATS+1` | the final beat record, carrying the entry's meta, reaches the decoupling FIFO |
@@ -412,30 +488,40 @@ I0: ADD x5, x1, x2     # writes x5
 I1: ADD x6, x5, x3     # reads x5  (RAW)
 ```
 
-`ExecLatency(ALU)=4` (EX0/EX1/EX2/EX3). I0 issue @4 (P1); `set x5` visible @5;
-`arbiter_consume=4+2+4=10`; `clear x5` visible @11. I1 is buffered @5 but sees x5
-pending @5…@10 → stalls; issues @11 (P3).
+`ExecLatency(ALU)=4` (EX0/EX1/EX2/EX3). I0 `E=4` (P1): picked @5 (`set x5`
+committed end of 5, visible @6); `arbiter_consume=4+4+4=12`; `clear x5`
+visible to the scan @14 (P3). I1 is buffered @5 and is first judged at ELIG
+@5 — with I0's set already folded in — and sees x5 pending @5…@13 → stalls;
+judged eligible @**14**, picked @15, accepted @18.
 
-| Cycle | Fetch | Register → rank → buf | Issue | Opcoll | ALU pipe | Arbiter | Scoreboard |
-|---|---|---|---|---|---|---|---|
-| 1 | I0 | — | — | — | — | — | — |
-| 2 | I1 | I0 in the fetch register | — | — | — | — | — |
-| 3 | I2 | I0 in the rank → buf; I1 in the register | — | — | — | — | — |
-| 4 | — | I1 in the rank → buf | **I0** | — | — | — | set x5 (vis 5) |
-| 5 | — | — | — (I1 RAW-stall) | I0 | — | — | x5 pending |
-| 6 | — | — | — (stall) | — | I0 EX0 | — | x5 pending |
-| 7 | — | — | — (stall) | — | I0 EX1 | — | x5 pending |
-| 8 | — | — | — (stall) | — | I0 EX2 | — | x5 pending |
-| 9 | — | — | — (stall) | — | I0 EX3 | — | x5 pending |
-| 10 | — | — | — (stall) | — | — | I0 → WB; clear x5 (vis 11) | |
-| 11 | — | — | **I1** | — | — | — | set x6 (vis 12) |
-| 12 | — | — | — | I1 | — | — | |
-| 13–16 | — | — | — | — | I1 EX0/EX1/EX2/EX3 | — | |
-| 17 | — | — | — | — | — | I1 → WB; clear x6 | |
+| Cycle | Fetch | Register → rank → buf | ELIG | SELECT / ACT | Face / opcoll | ALU pipe | Arbiter | Scoreboard |
+|---|---|---|---|---|---|---|---|---|
+| 1 | I0 | — | — | — | — | — | — | — |
+| 2 | I1 | I0 in the fetch register | — | — | — | — | — | — |
+| 3 | I2 | I0 in the rank → buf; I1 in the register | — | — | — | — | — | — |
+| 4 | — (gate closed) | I1 in the rank → buf | **I0** eligible | — | — | — | — | — |
+| 5 | — | — | I1: RAW (I0's set folded in) | **pick I0** | — | — | — | set x5 (vis 6) |
+| 6 | — | — | I1: RAW | ACT I0 | — | — | — | x5 pending |
+| 7 | — | — | I1: RAW | — | I0 on the face; opcoll | — | — | x5 pending |
+| 8 | — | — | I1: RAW | — | — | I0 EX0 (stamp 8) | — | x5 pending |
+| 9 | — | — | I1: RAW | — | — | I0 EX1 | — | x5 pending |
+| 10 | — | — | I1: RAW | — | — | I0 EX2 | — | x5 pending |
+| 11 | — | — | I1: RAW | — | — | I0 EX3 | — | x5 pending |
+| 12 | — | — | I1: RAW | — | — | — | I0 → WB (consume); pulse registers | x5 pending |
+| 13 | — | — | I1: RAW | — | — | — | committed pulse stands | clear x5 staged (vis 14) |
+| 14 | — | — | **I1** eligible | — | — | — | — | x5 clear |
+| 15 | — | — | — | **pick I1** | — | — | — | set x6 (vis 16) |
+| 16 | — | — | — | ACT I1 | — | — | — | |
+| 17 | — | — | — | — | I1 on the face; opcoll | — | — | |
+| 18–21 | — | — | — | — | — | I1 EX0/EX1/EX2/EX3 (stamp 18) | — | |
+| 22 | — | — | — | — | — | — | I1 → WB; clear x6 (vis 24) | |
 
-**Observables:** I1 issue cycle = 11; RAW stall = 6 cycles; `total_instructions_issued`
-= 2 by cycle 11. Committed `CycleTraceSnapshot`: warp rests on a scoreboard/RAW
-reason cycles 5–10.
+**Observables:** I1 `E` = 14 (stamped `issue_cycle` 18 against I0's 8 — 10
+apart); RAW stall = 9 refused evaluations (@5–@13); `total_instructions_issued`
+= 2 from the pick @15. Committed `CycleTraceSnapshot`: warp rests on a
+scoreboard/RAW reason at the SELECTs @6–@14 (a stall is attributed at the
+SELECT that consumes the refusing verdict, one cycle after the ELIG that
+judged it).
 
 ### A2 — RAW, MUL → ALU *(exact)*
 
@@ -444,12 +530,13 @@ I0: MUL x5, x1, x2
 I1: ADD x6, x5, x3     # RAW
 ```
 
-`ExecLatency(MUL) = STAGES + (ceil(32/LANES) - 1) = 4 + 7 = 11`. I0 @4;
-`arbiter_consume=4+2+11=17`; `clear x5` visible @18. I1 issues @**18**. (The
-4-lane front end drains the warp over unit cycles 6-13; the last group exits
-the 4-stage pipeline @16; result consumed @17.)
+`ExecLatency(MUL) = STAGES + (ceil(32/LANES) - 1) = 4 + 7 = 11`. I0 `E=4`;
+`arbiter_consume=4+4+11=19`; `clear x5` visible @21. I1 issues at ELIG
+@**21** (stamp 25). (The 4-lane front end drains the warp over unit cycles
+8–15; the last group exits the 4-stage pipeline @18; result consumed @19.)
 
-**Observables:** I1 issue cycle = 18; RAW stall = 13 cycles; per-unit MUL count = 1.
+**Observables:** I1 `E` = 21; stamps 17 apart; RAW stall = 16 refused
+evaluations; per-unit MUL count = 1.
 
 ### A3 — RAW, DIV → ALU *(exact)*
 
@@ -462,25 +549,26 @@ Divide is decoupled compute/writeback on the 4-lane narrow datapath (§4.6);
 this trace pins `x1=INT_MIN, x2=1` so every lane's dividend has 32 significant
 bits and each of the 8 lane-groups computes its **worst case** of 32
 iterations (`msb(|INT_MIN|)=31` → `31+1=32`, divisor-independent):
-`K = 8·(32+2) = 272`. Hand-derivation (I0 issued @4):
+`K = 8·(32+2) = 272`. Hand-derivation (I0 at ELIG @4):
 
-- accept @6 (issue @4 → opcoll @5 → unit @6); the face and SELECT cycles and
-  the 8-group INIT/iteration/FIXUP schedule span @6–@279 (K+2 = 274 cycles),
-  the PUSH completion stage follows @280, and the slot load is committed at
-  end of @280 — the arbiter, reading committed state, sees the slot occupied
-  @281.
+- accept @8 (ELIG @4 → pick @5 → ACT @6 → opcoll @7 → unit @8); the face
+  and SELECT cycles and the 8-group INIT/iteration/FIXUP schedule span
+  @8–@281 (K+2 = 274 cycles), the PUSH completion stage follows @282, and
+  the slot load is committed at end of @282 — the arbiter, reading committed
+  state, sees the slot occupied @283.
 - For the worst case there is **no opportunistic window**: the reserved slot
-  is `issue + 277 = 281`, and the result's deadline has arrived the moment it
-  appears, so it is **due** @281 and drains at its reserved slot @281
-  (`arbiter_consume = 4 + 2 + 275 = 281`).
-- `clear x5` visible @282. I1 issues @**282**.
+  is `E + 279 = 283`, and the result's deadline has arrived the moment it
+  appears, so it is **due** @283 and drains at its reserved slot @283
+  (`arbiter_consume = 4 + 4 + 275 = 283`).
+- `clear x5` visible @285. I1 issues at ELIG @**285** (stamp 289).
 
 With a smaller dividend the result finishes earlier and drains
 **opportunistically** into the idle port, so the RAW stall shrinks
 proportionally (see A4, where dividend `10` → 4 iterations per group, `K=48`,
-and the opportunistic drain lands at issue+5+48).
+and the opportunistic drain lands at `E+7+48`).
 
-**Observables:** I1 issue cycle = 282; RAW stall = 278 cycles; per-unit DIV count = 1.
+**Observables:** I1 `E` = 285; stamps 281 apart (`K + 9`); RAW stall = 280
+refused evaluations; per-unit DIV count = 1.
 
 ### A4 — WAW, asymmetric latency *(exact)*
 
@@ -490,35 +578,36 @@ I1: ADD x5, x3, x4     # independent sources, same destination x5  (WAW)
 ```
 
 `10/2`: `msb(|10|)=3` → `3+1=4` iterations in each of the 8 lane-groups
-(divisor-independent), `K = 8·(4+2) = 48`. Hand-derivation (I0 issued @4,
+(divisor-independent), `K = 8·(4+2) = 48`. Hand-derivation (I0 at ELIG @4,
 decoupled compute/writeback §4.6):
 
-- accept @6; the face and SELECT cycles and the group schedule span @6–@55
-  (K+2 = 50 cycles), the PUSH completion stage follows @56, and the slot load
-  is committed at end of @56, so the arbiter sees the slot occupied @57.
-- The reserved slot is `issue + 277 = 281`, far away, so the result is NOT
-  yet due @57. But the writeback port is **idle** (single warp; the dependent
+- accept @8; the face and SELECT cycles and the group schedule span @8–@57
+  (K+2 = 50 cycles), the PUSH completion stage follows @58, and the slot load
+  is committed at end of @58, so the arbiter sees the slot occupied @59.
+- The reserved slot is `E + 279 = 283`, far away, so the result is NOT
+  yet due @59. But the writeback port is **idle** (single warp; the dependent
   ADD is WAW-stalled on x5, ECALL writes nothing), so the arbiter
-  **opportunistically drains** the slot @57 — the earliest cycle it is
-  occupied. This is `arbiter_consume = 4 + 2 + 51 = 57`.
-- `set x5` visible @5; `clear x5` visible @58. I1's sources `x3,x4` are not
+  **opportunistically drains** the slot @59 — the earliest cycle it is
+  occupied. This is `arbiter_consume = 4 + 4 + 51 = 59 = E + 7 + K`.
+- `set x5` visible @6; `clear x5` visible @61. I1's sources `x3,x4` are not
   pending, **but its destination `x5` is pending** (WAW), so issue is held until
-  x5 clears: I1 issues @**58** (not @5).
+  x5 clears: I1 issues at ELIG @**61** (stamp 65; not @5).
 
-**Why it matters (§4.6, §8):** without the WAW guard the ALU `ADD` would issue
-@5 and reserve `arbiter_consume(5)=11`, while the divide's opportunistic drain
-is first ready at `7+K` — and the group schedule's floor (`K ≥ 24` for any
-fully-active warp) puts that after @11 for **every** dividend, so §4.7's
-priority lattice gives the *reserved* fixed writeback the port — the `ADD`
-would write x5 first and the `DIV` drain behind it, the two writes retiring
-**out of program order** and corrupting x5. The scoreboard's destination
-check prevents the second writer from issuing while the first is outstanding.
-(The opportunistic drain preserves the early-exit latency: the WAW dependent
-wakes at the divide's ACTUAL drain @57, not at its worst-case reserved slot
-@281.)
+**Why it matters (§4.6, §8):** without the WAW guard the ALU `ADD` would be
+judged eligible @5 and reserve `arbiter_consume(5)=13`, while the divide's
+opportunistic drain is first ready at `E+7+K` — and the group schedule's
+floor (`K ≥ 24` for any fully-active warp) puts that at `35` or later, after
+@13 for **every** dividend, so §4.7's priority lattice gives the *reserved*
+fixed writeback the port — the `ADD` would write x5 first and the `DIV`
+drain behind it, the two writes retiring **out of program order** and
+corrupting x5. The scoreboard's destination check prevents the second writer
+from issuing while the first is outstanding. (The opportunistic drain
+preserves the early-exit latency: the WAW dependent wakes at the divide's
+ACTUAL drain @59, not at its worst-case reserved slot @283.)
 
-**Observables:** I1 issue cycle = 58; final architected `x5` = the `ADD`'s result
-(program-order-last writer), confirming no reordering.
+**Observables:** I1 `E` = 61 (stamps 57 apart, `K + 9`); final architected
+`x5` = the `ADD`'s result (program-order-last writer), confirming no
+reordering.
 
 ### A5 — WAR is not a hazard *(exact, negative control)*
 
@@ -529,13 +618,14 @@ I1: ADD x1, x3, x4     # writes x1  (WAR vs I0's read of x1)
 
 `x1` is a preloaded arg with no in-flight write, so it is **not** scoreboard-pending;
 the scoreboard does not track WAR (§8). I1's sources `x3,x4` are not pending and
-its destination `x1` is not pending → I1 issues @**5**, no stall.
+its destination `x1` is not pending → I1 issues at ELIG @**5** (stamp 9), no
+stall.
 
 Correctness still holds without WAR tracking: in-order issue means I0 reads `x1`
-at its operand-collect (@5) before I1 writes `x1` at `arbiter_consume(5)=11`.
+at its operand-collect (@7) before I1 writes `x1` at `arbiter_consume(5)=13`.
 
-**Observables:** I1 issue cycle = 5; zero stall cycles; `branch_flushes`
-untouched.
+**Observables:** I1 `E` = 5 (stamps 1 apart); zero stall cycles;
+`branch_flushes` untouched.
 
 ### A6 — Independent ops, no false stalls *(exact, negative control)*
 
@@ -545,14 +635,16 @@ I1: ADD x6, x3, x4
 I2: ADD x7, x1, x3
 ```
 
-All independent. Issue @4, @5, @6; `arbiter_consume` @10, @11, @12 (three distinct
-cycles — the ALU is fully pipelined, so ops in flight retire on consecutive
-cycles and the scheduler's writeback bitmap sees no fixed-vs-fixed collision,
-§4.7). Clears @11, @12, @13. (A fourth independent op would issue @8, not @7:
-§4.2's capacity gate leaves a lone streaming warp's fourth slot empty — P1.)
+All independent. ELIG @4, @5, @6 (stamps 8, 9, 10); `arbiter_consume` @12,
+@13, @14 (three distinct cycles — the ALU is fully pipelined, so ops in flight
+retire on consecutive cycles and the scheduler's writeback bitmap sees no
+fixed-vs-fixed collision, §4.7). Clears visible @14, @15, @16. (A fourth
+independent op would be judged @9, not @7: §4.2's capacity gate, read against
+committed occupancy while the pop lands at the SELECT edge, leaves a lone
+streaming warp two empty slots in every five — P1.)
 
-**Observables:** issue cycles 4,5,6; zero stalls; confirms the scoreboard does
-not over-stall.
+**Observables:** ELIG cycles 4,5,6 (stamps 8,9,10); zero stalls; confirms the
+scoreboard does not over-stall.
 
 ### A7 — Latency hiding via warp switching *(2W, spot)*
 
@@ -562,24 +654,26 @@ W1: ADD x10,x1,x2 ; ADD x11,x10,x3 ; ... ; ECALL    # independent ALU chain (no 
 ```
 
 While W0 is blocked (its `DIV` is outstanding and the dependent `ADD` is
-RAW-stalled on x5 for up to ~278 cycles for a worst-case divide whose result
+RAW-stalled on x5 for up to ~281 cycles for a worst-case divide whose result
 drains at its reserved slot, A3), the scheduler issues **W1's ALU ops** in the
 otherwise-idle issue slots. The divide latency is *hidden* by W1 work rather
 than idled (§11 Principle 4). Note: W1's ALU writebacks compete with W0's divide
-for the writeback port. Because the divide reserves its slot at `issue + 277` and
+for the writeback port. Because the divide reserves its slot at `E + 279` and
 does **not** preempt a fixed unit, an ALU writeback never triggers a
 divide-induced stall; the divide simply waits in its completion slot, draining
 opportunistically whenever the port has slack or at its reserved slot otherwise.
 
-**Observables (spot):** W0.`DIV` issues @4; W1 ALU ops occupy issue slots across
-the divide window; `total_cycles` is materially less than the sum of the two
-warps run alone. The divide unit itself is **not** shared productively here — see
-A8 for why a *second divide* would not overlap.
+**Observables (spot):** W0.`DIV` is judged at ELIG @4 (with two warps at launch
+phase 0 the SELECT at 5 scans from pointer 4 and wraps to warp 0 first, §4.3);
+W1 ALU ops occupy issue slots across the divide window; `total_cycles` is
+materially less than the sum of the two warps run alone. The divide unit
+itself is **not** shared productively here — see A8 for why a *second divide*
+would not overlap.
 
 ### A8 — Structural hazard on the non-pipelined divide unit *(2W, spot)*
 
 ```
-W0: DIV x5, x1, x2     # x1 = INT_MIN, x2 = 1 -> K = 272; issues @4
+W0: DIV x5, x1, x2     # x1 = INT_MIN, x2 = 1 -> K = 272; ELIG @4
 W1: DIV x15,x1, x2     # wants the single DIVIDE unit
 ```
 
@@ -587,20 +681,24 @@ W1: DIV x15,x1, x2     # wants the single DIVIDE unit
 scheduler blocks a second DIV while the divide unit reports busy — a backward
 busy signal (`current_busy()`, **full occupancy**: compute, the PUSH
 completion stage, and the buffered result awaiting its writeback drain,
-§4.6) plus a small issue→accept travel window (`kDivideTravelWindow=3`,
-§4.3). This trace pins `INT_MIN/1` so W0's divide runs the full
-`K = 272`-cycle group schedule. W0's divide occupies the unit from issue @4
-until its result drains at the reserved slot @280 (A3 — the worst case has
-no opportunistic window); W1's divide is therefore **structurally blocked**
-until that drain, issuing at ≈ cycle **281** for these worst-case operands.
+§4.6), read as committed state by the ELIG rank — plus an issue→accept travel
+window (`kDivideTravelWindow = 5`, §4.3): W0's divide is accepted at `E+4`
+and its `busy_` is first readable at `E+5`, so the evaluations `E+1 … E+4`
+are refused by the window and every later one by the wire. This trace pins
+`INT_MIN/1` so W0's divide runs the full `K = 272`-cycle group schedule. W0's
+divide occupies the unit from its ELIG @4 until its result drains at the
+reserved slot @283 (A3 — the worst case has no opportunistic window); the
+busy wire falls with that drain and reads clear from @284, which is the first
+evaluation that admits W1's divide: it is judged eligible @284, picked @285,
+accepted @**288** — `E_W1 − E_W0 = 280 = K + 8` for these worst-case operands.
 The two divides **serialize** end-to-end; warp-switching cannot hide latency
 through the single-slot unit. (Because the latency is operand-dependent, the
 test asserts the serialization as a lower bound,
 `W1.issue - W0.issue ≥ 272`, rather than an exact cycle.)
 
-**Observables (spot):** W1.`DIV` issue ≈ 281 (operand-dependent); two divides
-serialized (not overlapped); per-unit DIV count = 2 over ≈ 2×278 cycles for
-these worst-case operands.
+**Observables (spot):** W1.`DIV` `E` ≈ 284 (stamp 288; operand-dependent);
+two divides serialized (not overlapped); per-unit DIV count = 2 over ≈ 2×281
+cycles for these worst-case operands.
 
 ---
 
@@ -621,22 +719,25 @@ these worst-case operands.
 0x08 I2: BNE  x1, x0, 0x04    # backward → predicted TAKEN; first iter x1=2 ≠ 0 → actually taken
 ```
 
-I0 @4, I1 @5, I2(branch) @**12** (T=12 — I2 reads `x1`, which I1 writes, so it
-is RAW-bound to I1+7 per A1, not the back-to-back slot). Predicted taken
-(backward): the branch word's prediction corrects the warp's PC one cycle
-after it stands in the fetch register (§4.2), so fetch resumes at 0x04
-speculatively; the two sequential-guess words behind it are squashed.
-`branch_in_flight` set, visible @13. The branch reaches EX3 @T+5=17: taken ==
-predicted → correct, shadow cleared @17 (scheduler sees @18). **No flush.**
+I0 `E`=4, I1 `E`=5, I2(branch) `E`=**15** (T=15 — I2 reads `x1`, which I1
+writes, so it is RAW-bound to I1+10 per A1, not the back-to-back slot).
+Predicted taken (backward): the branch word's prediction corrects the warp's
+PC one cycle after it stands in the fetch register (§4.2), so fetch resumes
+at 0x04 speculatively; the two sequential-guess words behind it are
+squashed. The branch is picked @16, which sets `branch_in_flight` (seen by
+the SELECT from @17). The branch reaches EX3 @T+7=22: taken == predicted →
+correct, shadow cleared @22 (the SELECT sees it clear @23). **No flush.**
 
-The warp is ineligible @13 … @17 (shadow); the speculatively-fetched (and
-correct) 0x04 sits buffered. Warp eligible @18 → next iteration's I1 issues
-@**18** (= T+6).
+The warp is refused at the SELECTs @17 … @22 (shadow); the
+speculatively-fetched (and correct) 0x04 sits buffered, judged eligible by
+the ELIG rank @22. The SELECT @23 picks it → next iteration's I1 issues at
+`E`=**22** (= T+7), stamped 26.
 
 **Observables:** `branch_flushes = 0`; `branch_mispredictions = 0`;
-`branch_predictions = 1`; 5-cycle single-warp issue bubble (no other warp to
-fill it); committed snapshot shows the warp resting on a branch-shadow reason
-@13–@17; `fetch_squashed_words = 2` per taken pass.
+`branch_predictions = 1`; 6-cycle single-warp issue bubble between the two
+picks (@16, @23; no other warp to fill it); committed snapshot shows the warp
+resting on a branch-shadow reason @17–@22; `fetch_squashed_words = 2` per
+taken pass.
 
 ### B2 — Mispredicted forward branch (taken) *(exact)*
 
@@ -648,41 +749,47 @@ I2: ADDI x2, x0, 1        # fall-through = wrong path
 target: ADDI x3, x0, 9
 ```
 
-I0 @4, I1(branch) @5 (T=5). Predicted not-taken → fetch keeps fetching the
-fall-through (I2, …) which is buffered but blocked from issue by the shadow.
-The branch reaches EX3 @T+5=10, detects the mispredict and asserts the
-redirect @10; the front end registers it. @11 fetch applies it: flushes the
-buffer, sets PC ← `target`, and clears the shadow (scheduler sees set through
-@11, clear @12). Redirected fetch @12 → fetch register @13 → decode rank @14 →
-buffer @15 → first correct-path issue @**15** (= T+10).
+I0 `E`=4, I1(branch) `E`=5 (T=5), picked @6. Predicted not-taken → fetch
+keeps fetching the fall-through (I2, …) which is buffered but blocked from
+the pick by the shadow. The branch reaches EX3 @T+7=12, detects the
+mispredict and asserts the redirect @12; the front end registers it. @13
+fetch applies it: flushes the buffer, sets PC ← `target`, and clears the
+shadow (the SELECT sees it set through @13, clear @14 — and the buffer empty
+from @14 in any case). Redirected fetch @14 → fetch register @15 → decode
+rank @16 → buffer @17 → first correct-path `E`=**17** (= T+12), picked @18,
+stamped 21.
 
-| Cycle | Fetch | Issue | Branch/redirect |
+| Cycle | Fetch | Issue stage | Branch/redirect |
 |---|---|---|---|
 | 1 | I0 | — | — |
 | 2 | I1 (branch) | — | — |
 | 3 | I2 (fall-through, wrong) | — | — |
-| 4 | — (three in flight) | I0 | — |
-| 5 | I3 (wrong) | **I1 (branch)** | shadow set (vis 6) |
-| 6 | I4 (wrong) | — (shadow) | branch in operand collect |
-| 7 | — (three in flight) | — (shadow) | branch in EX0 |
-| 8 | — | — (shadow) | branch in EX1 |
-| 9 | — | — (shadow) | branch in EX2 |
-| 10 | — | — (shadow) | **EX3 resolve → mispredict**; redirect asserted, registered at the front end |
-| 11 | — (buffer full; nothing doomed) | — (shadow) | **apply**: flush; PC←target; shadow clear staged (vis 12) |
-| 12 | target | — | — |
-| 13 | target+4 | — | target in the fetch register |
-| 14 | target+8 | — | target in the decode rank |
-| 15 | — | **target issues** | buffer ← target (committed end of 14) |
+| 4 | — (three in flight) | ELIG I0 | — |
+| 5 | — (I0's pop lands at this edge; still counted) | pick I0; ELIG I1 | — |
+| 6 | I3 (wrong) | **pick I1 (branch)**; ELIG I2 | shadow set (seen from 7) |
+| 7 | I4 (wrong) | ACT I1; SELECT refused (shadow) | — |
+| 8 | — (gate closed) | — (shadow) | branch on the face; operand collect |
+| 9 | — | — (shadow) | branch in EX0 |
+| 10 | — | — (shadow) | branch in EX1 |
+| 11 | — | — (shadow) | branch in EX2 |
+| 12 | — | — (shadow) | **EX3 resolve → mispredict**; redirect asserted, registered at the front end |
+| 13 | — (buffer full; nothing doomed) | — (shadow) | **apply**: flush; PC←target; shadow clear staged (seen 14) |
+| 14 | target | — (buffer empty) | — |
+| 15 | target+4 | — | target in the fetch register |
+| 16 | target+8 | — | target in the decode rank |
+| 17 | — | **ELIG target** | buffer ← target (committed end of 16) |
+| 18 | — | pick target | — |
+| 19–21 | — | ACT; face; accept (stamp 21) | — |
 
-The wrong-path fetches at 5–6 fill the depth-3 gate (nothing is issuing), so
-fetch idles from 7 until the flush; the exact cycle the buffer saturates is not
-load-bearing, because every wrong-path entry is discarded @11 regardless. On a
-lone warp the redirected warp wins no doomed fetch during @10–@11 because its
+The wrong-path fetches at 6–7 fill the depth-3 gate (nothing is popping), so
+fetch idles from 8 until the flush; the exact cycle the buffer saturates is not
+load-bearing, because every wrong-path entry is discarded @13 regardless. On a
+lone warp the redirected warp wins no doomed fetch during @12–@13 because its
 gate is already closed.
 
 **Observables:** `branch_flushes = 1`; `branch_mispredictions = 1`; first
-redirected issue @15; no wrong-path instruction ever issues (the shadow blocked
-them, then the flush discarded them).
+redirected `E` = 17 (stamp 21, 13 after I0's 8); no wrong-path instruction
+ever issues (the shadow blocked them, then the flush discarded them).
 
 ### B3 — JAL, predicted-taken and correct *(exact)*
 
@@ -692,23 +799,27 @@ I0: JAL x1, target    # predicted taken to PC+imm (always correct); writes x1 = 
 target: ...
 ```
 
-JAL @4 (T=4). Predicted taken: the JAL word is fetched @1, stands in the fetch
-register @2, its arrival corrects the PC @3, and fetch goes to `target` @4
-(correct) — the guesses fetched @2 and @3 are squashed (§4.2). Shadow set
-visible @5; JAL writes `x1` so `set x1` visible @5 too. The JAL reaches EX3
-@T+5=9: direct target == predicted → correct, no flush, shadow cleared @9 (vis
-@10). The return-address writeback: `arbiter_consume(4)=10`, `clear x1` visible
-@11. Warp eligible @10 → `target` issues @**10** (= T+6; the target word has
-been buffered since @7).
+JAL `E`=4 (T=4), picked @5. Predicted taken: the JAL word is fetched @1,
+stands in the fetch register @2, its arrival corrects the PC @3, and fetch
+goes to `target` @4 (correct) — the guesses fetched @2 and @3 are squashed
+(§4.2). The pick sets the shadow (seen from @6) and stages `set x1` (visible
+@6 too). The JAL reaches EX3 @T+7=11: direct target == predicted → correct, no
+flush, shadow cleared @11 (the SELECT sees it clear @12). The return-address
+writeback: `arbiter_consume(4)=12`, `clear x1` visible to the scan @14.
+The `target` word has been buffered since @7 and holds a verdict from ELIG
+@11, so the SELECT @12 picks it → `target` issues at `E`=**11** (= T+7),
+stamped 15.
 
 The two events coincide by construction rather than by accident: resolution is
-EX3 and the writeback is the cycle after it, so the cycle the scheduler first
-sees the shadow cleared (@10) is exactly the cycle the return-address writeback
-commits; only the scoreboard clear trails, by its one registered cycle.
+EX3 and the writeback is the cycle after it, so the cycle the SELECT first
+sees the shadow cleared (@12) is exactly the cycle the return-address writeback
+commits; only the scoreboard clear trails, by the arbiter's registered pulse
+and the scoreboard's own latch (two cycles).
 
 **Observables:** `branch_flushes = 0`; `fetch_squashed_words = 2`; `x1`
-scoreboard-pending @5–10, cleared @11; a `target`-side instruction that reads
-`x1` would RAW-stall until @11.
+scoreboard-pending @6–13, clear visible @14; a `target`-side instruction that
+reads `x1` would RAW-stall until ELIG @14 (a non-reader issues at @11: stamps
+7 apart from the JAL's).
 
 ### B4 — JALR, always mispredicted *(exact)*
 
@@ -716,15 +827,16 @@ scoreboard-pending @5–10, cleared @11; a `target`-side instruction that reads
 I0: JALR x2, x1, 0    # x1 = preloaded target address; predicted fall-through PC+4 → always mispredict
 ```
 
-JALR @4 (T=4). Predicted fall-through → fetch continues PC+4 (wrong). Shadow set
-visible @5; writes `x2`. The JALR reaches EX3 @T+5=9: actual target `x1+0 ≠
-PC+4` → **mispredict**, redirect asserted @9 and registered; fetch flush + PC ←
-`x1` @10, shadow clear visible @11. Redirected fetch @11 → fetch register @12 →
-decode rank @13 → buffer @14 → first target issue @**14** (= T+10).
+JALR `E`=4 (T=4), picked @5. Predicted fall-through → fetch continues PC+4
+(wrong). Shadow set (seen from @6); writes `x2`. The JALR reaches EX3
+@T+7=11: actual target `x1+0 ≠ PC+4` → **mispredict**, redirect asserted @11
+and registered; fetch flush + PC ← `x1` @12, shadow clear seen @13.
+Redirected fetch @13 → fetch register @14 → decode rank @15 → buffer @16 →
+first target `E`=**16** (= T+12), stamped 20.
 
 **Observables:** `branch_flushes = 1`; `branch_mispredictions = 1`; redirect
-target = `x1+imm`; first target issue @14. (JALR is mispredicted **every** time
-by policy — a useful always-on flush probe.)
+target = `x1+imm`; first target `E` = 16 (stamps 12 apart). (JALR is
+mispredicted **every** time by policy — a useful always-on flush probe.)
 
 ### B5 — Once-per-branch dedup across a writeback freeze *(2W, spot)*
 
@@ -1197,41 +1309,44 @@ I0: LW  x5, 0(x1)     # x1 preloaded base; all 32 lanes in one resident line (co
 I1: ADD x6, x5, x3    # RAW load-use on x5
 ```
 
-LW issues @4; `set x5` visible @5. The load is **variable-latency** — its
-scoreboard clear is driven by the gather buffer's writeback (§5.2.1, §8), **not**
-by a fixed P2 offset. Every hop is now pinned by P5, front end included:
+LW `E`=4, picked @5; `set x5` visible @6. The load is **variable-latency** —
+its scoreboard clear is driven by the gather buffer's writeback (§5.2.1, §8),
+**not** by a fixed P2 offset. Every hop is pinned by P5, front end included:
 
 | Phase | Cycle | Note |
 |---|---|---|
-| issue | 4 | set x5 pending |
-| operand-collect | 5 | reads the base register |
-| LD/ST accept (`A`) | 6 | P2's issue → unit-input offset |
-| addr-gen walk | 6–9 | the four beat selects, `BEATS = ceil(32/8)` (§5.1) |
-| addr-gen drain | 10 | occupancy is `BEATS + 1` |
-| meta reaches the FIFO | 11 | the final beat record carries it |
-| meta head visible (`X`) | 12 | show-ahead FIFO; the coalescer's start decision rides it |
-| unload beats | 13–16 | the last pops the meta and arms the gather claim (visible 17) |
-| ELECT / MATCH | 17 / 18 | one line request for the whole warp |
-| cache accepts (`C`) | 19 | `C = A + 13` |
-| verdict / act / grant | 21 / 22 / 23 | tag hit, disposition registered, network granted |
-| lanes written | 30 | `C+N+7`, all 32 slots visible atomically |
-| completion readable; pick | 31 | registered per-buffer level |
-| **writeback request stands; arbiter commits** | 34 | `W+4`; clear x5 visible @35 |
-| dependent I1 issues | **35** | RAW released |
+| ELIG | 4 | judged eligible |
+| pick (SELECT) | 5 | set x5 pending (visible 6) |
+| ACT / face | 6 / 7 | operand collect reads the base register @7 |
+| LD/ST accept (`A`) | 8 | P2's ELIG → unit-input offset (`E+4`); the stamped `issue_cycle` |
+| addr-gen walk | 8–11 | the four beat selects, `BEATS = ceil(32/8)` (§5.1) |
+| addr-gen drain | 12 | occupancy is `BEATS + 1` |
+| meta reaches the FIFO | 13 | the final beat record carries it |
+| meta head visible (`X`) | 14 | show-ahead FIFO; the coalescer's start decision rides it |
+| unload beats | 15–18 | the last pops the meta and arms the gather claim (visible 19) |
+| ELECT / MATCH | 19 / 20 | one line request for the whole warp |
+| cache accepts (`C`) | 21 | `C = A + 13` |
+| verdict / act / grant | 23 / 24 / 25 | tag hit, disposition registered, network granted |
+| lanes written | 32 | `C+N+7`, all 32 slots visible atomically |
+| completion readable; pick | 33 | registered per-buffer level |
+| **writeback request stands; arbiter commits** | 36 | `W+4`; the committed pulse stands @37; clear x5 visible to the scan @38 |
+| dependent I1 judged eligible | **38** | RAW released (P3: consume + 2); picked @39, accepted @42 |
 
-**Observables:** issue → dependent-issue = **31** cycles for a hit; the load's
-scoreboard clear is tied to the gather writeback, not to any fixed offset;
-committed snapshot shows the warp resting on a load-use RAW reason through the
-whole window. The front end is **13 of those cycles before the cache is even
-addressed** (`A → C`), which is the single largest term at a hit and the reason a
-hit's issue-to-use latency is dominated by address generation and election
-rather than by the array.
+**Observables:** ELIG → dependent ELIG = **34** cycles for a hit (stamps 8 →
+42); the load's scoreboard clear is tied to the gather writeback, not to any
+fixed offset; committed snapshot shows the warp resting on a load-use RAW
+reason through the whole window. The front end is **13 of those cycles before
+the cache is even addressed** (`A → C`), which is the single largest term at
+a hit and the reason a hit's issue-to-use latency is dominated by address
+generation and election rather than by the array; the four issue-path edges
+ahead of the accept and the two behind the commit add six more.
 
 **The same trace on a cold line** — the shape the full-pipeline harness actually
 runs, since a first touch cannot hit — replaces the `C+N+7` row with P5.3's fill
-chain: allocate @22, read on the face @24, `B` @41, install granted @46, tag
-installs @53, the primary's replay granted @54, its lanes written @61, request
-stands and the arbiter commits @**65**, clear visible @66, dependent issues @66.
+chain: allocate @24, read on the face @26, `B` @43, install granted @48, tag
+installs @55, the primary's replay granted @56, its lanes written @63, request
+stands and the arbiter commits @**67**, clear visible @69, dependent judged
+eligible @69 (stamped 73).
 A miss therefore costs `MEM_LATENCY + 14` = 31 cycles more than the hit, of which
 `MEM_LATENCY` is the backend and 14 is the install/replay split plus the read's
 publish and warm-up.
@@ -1255,9 +1370,9 @@ writeback follows from the result rank at `N+2`. The port schedule is unchanged;
 what moved is which cycle the domain sits out.
 
 **Construction sketch.** The load's writeback cycle is no longer soft: a
-coalesced **hit** issued at `Tload` stands its request — and is consumed by the
-arbiter — at `Tload + 30` (D1), so aligning it against an ALU op
-(`arbiter_consume = Tfix + 5`) means issuing the ALU op at `Tfix = Tload + 25`.
+coalesced **hit** judged at `Tload` stands its request — and is consumed by the
+arbiter — at `Tload + 32` (D1), so aligning it against an ALU op
+(`arbiter_consume = Tfix + 8`) means judging the ALU op at `Tfix = Tload + 24`.
 Aligning against a **miss** additionally needs `MEM_LATENCY` in the arithmetic
 and is not worth the fragility; the hit form is the deterministic one.
 
@@ -1373,7 +1488,8 @@ writeback is a **read-modify-write** (it is `+=`), so a row exiting the array
 is not yet a row written: its old value is read on the exit cycle and the sum
 is presented `R = tmem_rmw_pipeline_depth = 3` cycles later, against the
 row-parity TMEM slices of §7.1. Completion therefore moved `S + 51` →
-`S + 54`, and the concrete instantiation's absolute completion `62` → **65**.
+`S + 54`, and the concrete instantiation's absolute completion with it, by
+the same three cycles.
 This is again a **pure additive shift**: no hop of the chain below moves,
 `S` is unchanged, the steady-state cadence stays 16 (E2 is untouched
 numerically — a rigid feed-forward shift moves both completions equally), and
@@ -1392,7 +1508,8 @@ a **pure additive shift**, leaving the cadence, the beat runs and every
 DECIDE cycle and the reads that follow it, which moves every fill read (and
 hence residency, and hence a residency-bound start) one cycle later while
 leaving admission timing alone — so the concrete chain below gains one cycle at
-the fill and its absolute completion goes `65` → **67**. As with the earlier
+the fill, and its absolute completion with it (it stands at `A + 62` for an
+accept at `A`, **70** at the clean-launch anchor). As with the earlier
 passes, this is a **re-derivation against a changed spec, not independent
 evidence** for either constant.
 
@@ -1400,34 +1517,35 @@ evidence** for either constant.
 hops, each tied to a spec sentence; the two the prose does not pin are
 flagged.
 
-1. **Issue (P1).** Clean single-warp launch: `TMMA` issues at scheduler cycle
-   `T = 3`.
+1. **Issue (P1).** Clean single-warp launch: `TMMA` is judged at ELIG
+   `E = 4`, picked @5, published @6, on the face @7.
 2. **Accept (§4.4, P2).** `TMMA` completes operand collection in the same
    1 cycle as any other op (no third GPRF port, no extra opcoll cycle), so by
-   P2's generic `issue → opcoll → unit-input` offset the orchestrator accepts
-   it into the FIFO at `A = T + 2 = 5`.
+   P2's generic `ELIG → face → unit-input` offset the orchestrator accepts
+   it into the FIFO at `A = E + 4 = 8`. Everything from here on is anchored
+   on `A`: the issue stage's depth reaches the orchestrator only through the
+   accept cycle.
 3. **Request (§5.7).** The streamer "requests the grant only when it has a
    fill to run (or a `TMEMLD` burst to issue)" and, before asserting it,
    "reads the `SharedMemoryUnit`'s **committed** stream-port-busy state
    (`current_stream_port_busy()`)". From an idle SM that predicate is
    trivially false, so the request condition is first true the same cycle the
-   op is accepted: `X = A = 5`. **FLAGGED (E-a)** — this equates the
+   op is accepted: `X = A = 8`. **FLAGGED (E-a)** — this equates the
    FIFO-accept cycle with the earliest cycle the orchestrator's own fill logic
    can see the entry, an intra-unit sequencing detail §11's cross-*stage*
    discipline doesn't separately pin.
 4. **Grant (§5.7).** A REGISTERED grant (`Reg<bool>`, "one cycle to acquire,
    one cycle to release"): staged during `X`, committed (readable) at
-   `X + 1 = 6`. §5.7's COMBINATIONAL backward acquire wire
+   `X + 1 = 9`. §5.7's COMBINATIONAL backward acquire wire
    (`next_smem_acquire`) closes the one-cycle acquisition race during the
    evaluate of `X` itself and costs no cycle.
 5. **Fill decision (§4.6.1, decide/act split).** "Deciding that a fill starts
    ... is a wide decision cone. *Acting* on it drives the scratchpad address
    port. The two are split by a register." The decision needs the grant, so it
-   lands at `7`. **FLAGGED (E-b)** — §5.7's "one acquire cycle plus the fill's
+   lands at `10`. **FLAGGED (E-b)** — §5.7's "one acquire cycle plus the fill's
    own cycles" pins the window's width but not whether the counted acquire
-   cycle is `X` (decision at `6`) or `X+1` (decision at `7`); this reference
-   takes the two-hop reading, the same hop count the pre-buffer revision of
-   this scenario used for grant → stream start.
+   cycle is `X` (decision at `9`) or `X+1` (decision at `10`); this reference
+   takes the two-hop reading.
 6. **Fill reads (§4.6.1, operand staging buffer).** The array is *not* fed from
    the scratchpad: the streamer fills the buffer with "aligned bank-row reads"
    of `shared_mem_banks × 4` bytes — this trace is derived at
@@ -1437,42 +1555,43 @@ flagged.
    fetched on **separate cycles**, never concurrently". Every fill fetches
    both tiles, giving a **4-cycle fill** at this geometry (8 at the 16-bank
    default), presented "on consecutive cycles from the cycle after its
-   decision": reads at `8, 9, 10, 11`.
+   decision": reads at `11, 12, 13, 14`.
 7. **Stream start — the start gate (§4.6.1).** "A `TMMA`'s weight stream may
    only **begin** once **both** of its operands are fully resident in the
    buffer", and §4.6.1's lookahead identity places that at
    `S = F + 1 + max(fill_reads, readout_depth)` for a fill decided at `F` —
-   `7 + 1 + max(4, 3) = 12`. The read-out depth does not bind at this geometry
+   `10 + 1 + max(4, 3) = 15`. The read-out depth does not bind at this geometry
    (the clamp is inactive), so this is just "one cycle past the last read":
-   the last read retires at the end of cycle 11, so full residency is committed
-   state from 12 (§11 Principle 7's registered read). (A forwarding path letting
-   the array consume a row on the cycle its read retires would give `S = 11`;
+   the last read retires at the end of cycle 14, so full residency is committed
+   state from 15 (§11 Principle 7's registered read). (A forwarding path letting
+   the array consume a row on the cycle its read retires would give `S = 14`;
    §4.6.1 offers none, and its framing of the fill as a *start gate* rather than
    a mid-stream stall reads as a residency test, not a bypass.)
 8. **Array and completion (§4.6.1, pinned).** Unchanged by the buffer — the
    symbolic identity above applies from `S`.
 
 ```
-T = 3        TMMA scheduler-issue (P1)
-A = 5        orchestrator FIFO accept (P2)
-X = 5        SMEM grant requested (fill pending, read ports free)  [FLAG E-a]
-6            grant committed
-7            staging fill DECIDED (slot claimed, no scratchpad read) [FLAG E-b]
-8  .. 11     staging fill reads: 4 aligned bank rows (B: 2, then A: 2)
-S = 12       weight-stream start (both operands resident)
-12 .. 27     weight stream
-13 .. 28     activation stream (a_start = S+1)
-49 .. 64     output rows exit the array; accumulate READ addresses presented
-52 .. 67     accumulated WRITEs presented (R = 3 behind)
-67           completion: S + 55
+E = 4        TMMA ELIG (P1); picked 5, face 7
+A = 8        orchestrator FIFO accept (P2: E + 4)
+X = 8        SMEM grant requested (fill pending, read ports free)  [FLAG E-a]
+9            grant committed
+10           staging fill DECIDED (slot claimed, no scratchpad read) [FLAG E-b]
+11 .. 14     staging fill reads: 4 aligned bank rows (B: 2, then A: 2)
+S = 15       weight-stream start (both operands resident)
+15 .. 30     weight stream
+16 .. 31     activation stream (a_start = S+1)
+52 .. 67     output rows exit the array; accumulate READ addresses presented
+55 .. 70     accumulated WRITEs presented (R = 3 behind)
+70           completion: S + 55
 ```
 
-So `S = T + 9` and completion `= T + 64 = 67`. The staging buffer costs this
-scenario the fill's **decide cycle plus its 4 reads** against the pre-buffer
-chain (`S = T + 4`); no other term in the identity moves.
-The completion cycle pins the composite `accept → fill decision = 2`,
-`decision → first read = 1` and `last read → S = 1`, not the internal split
-flags E-a and E-b argue over (§ Group E preamble).
+So `S = A + 7 = E + 11` and completion `= A + 62 = E + 66 = 70`. The
+staging buffer costs this scenario the fill's **decide cycle plus its 4
+reads** against a chain that streamed straight from the scratchpad
+(`S = A + 2`); no other term in the identity moves. The completion cycle
+pins the composite `accept → fill decision = 2`, `decision → first read = 1`
+and `last read → S = 1`, not the internal split flags E-a and E-b argue over
+(§ Group E preamble).
 
 *Corollary (not an observable of this program).* The fill length is a
 constant of the geometry, so this offset does not vary with the operand bases:
@@ -1481,7 +1600,7 @@ a second `TMMA` sharing the first's activation base costs the same 4 reads
 rather than by its own fill.
 
 **Observable:** the `TMMA`'s completion cycle — the cycle `tensor_mma_count`
-increments — is **67** for `{TMMA_LO; TWAIT; ECALL}` issued from a clean
+increments — is **70** for `{TMMA_LO; TWAIT; ECALL}` issued from a clean
 single-warp launch.
 
 ### E2 — Back-to-back TMMA pair: steady-state +16 *(exact, relative)*
@@ -1548,10 +1667,10 @@ re-added here. The consecutive-move corollary is observable in a boundary
 capture over a `TMEMZ` run (`GPU_SIM_TENSOR_BOUNDARY_TRACE`), where successive
 `COMPLETION`/`TMEM_OVW` records land on adjacent cycles.
 
-### E4 — TMEMRD: counter-ungated, ordinary ALU offset-6 *(exact)*
+### E4 — TMEMRD: counter-ungated, ordinary ALU offset-8 *(exact)*
 
 `TMEMRD` executes on the `ALU` as an ordinary fixed-latency op — the ALU's
-4-cycle `ExecLatency`, offset 6 from P2's table, identical to any other ALU op
+4-cycle `ExecLatency`, offset 8 from P2's table, identical to any other ALU op
 (§4.7) — and it carries **no counter-driven issue gate** (§4.3): the per-warp
 outstanding-tensor counter gates `TWAIT` and nothing else. Ordering a
 `TMEMRD` against the issuing warp's own queued TMEM writes is software's
@@ -1559,32 +1678,34 @@ outstanding-tensor counter gates `TWAIT` and nothing else. Ordering a
 UNPREDICTABLE (§7.1), which is a *data* contract with no timing content.
 There are therefore two derivations, and both are pinned by spec text alone.
 
-**Re-derivation note (2026-07-30).** §4.3 now gives `TMEMRD` one **structural**
-issue gate that did not exist when this scenario was written: TMEM is banked
-into two row-parity slices and the `TMMA` accumulate read-modify-write owns one
-parity's read port per drain cycle, so a `TMEMRD` whose row parity would
-collide at the cycle it claims that port — its **EX0** cycle, `issue + 2`, the
-ALU's first stage (§4.3) — is held out of issue for that cycle (§4.3, §7.1).
-**Both derivations below are numerically unchanged in their issue cycles**, and
-the reason is checkable from E1's chain rather than assumed: with `T = 3` the
-`TMMA`'s accumulate-read window is `[S+37, S+52] = [49, 64]`, while (a)'s
-`TMEMRD` claims its read port at EX0 = cycle 6 (scheduler issue 4 → operand
-collect 5 → EX0 6) and (b)'s claims it past the completion entirely —
-neither is inside any accumulate window, so the gate is inert in both and the
-issue cycles stand as derived. Nothing about the gate is *evidenced* by this
-scenario; a program that does exercise it is a separate observable
-(`tmemrd_parity_gate_cycles`), not derived here.
+**The one structural gate, and why it is inert here.** §4.3 gives `TMEMRD`
+one **structural** issue gate: TMEM is banked into two row-parity slices and
+the `TMMA` accumulate read-modify-write owns one parity's read port per drain
+cycle, so a `TMEMRD` whose row parity would collide at the cycle it claims
+that port — its **EX0** cycle, `E + 4`, the ALU's first stage (§4.3) — is
+held out of the pick for that cycle. The gate is a SELECT-rank live term
+queried with lookahead `k = 3` (§4.3: the SELECT at `E+1` asks which parity
+the drain reads at `E+1+3 = E+4`, exactly the candidate's EX0). **Both
+derivations below are numerically unaffected by it**, and the reason is
+checkable from E1's chain rather than assumed: with `E = 4` the `TMMA`'s
+accumulate-read window is `[S+37, S+52] = [52, 67]`, while (a)'s `TMEMRD`
+claims its read port at EX0 = cycle 9 (ELIG 5 → face 8 → EX0 9) and (b)'s
+claims it past the completion entirely — neither is inside any accumulate
+window, so the gate is inert in both and the issue cycles stand as derived.
+Nothing about the gate is *evidenced* by this scenario; a program that does
+exercise it is a separate observable (`tmemrd_parity_gate_cycles`), not
+derived here.
 
 **(a) No counter gate — the read issues in program order.** With nothing else in the
-warp's way, a `TMEMRD` following a `TMMA` issues on the next scheduler cycle
+warp's way, a `TMEMRD` following a `TMMA` is judged on the next ELIG cycle
 (P1's back-to-back independent-issue spacing of 1), *regardless* of the
 `TMMA`'s outstanding count:
 
 ```
-scheduler_issue(TMMA)   = T          (= 3 on a clean single-warp launch, P1)
-scheduler_issue(TMEMRD) = T + 1
-unit-input / EX0 (P2)   = T + 3
-arbiter-consume         = T + 7      (ALU ExecLatency = 4: EX0/EX1/EX2/EX3)
+ELIG(TMMA)              = E          (= 4 on a clean single-warp launch, P1)
+ELIG(TMEMRD)            = E + 1
+unit-input / EX0 (P2)   = E + 5      (the stamped issue_cycle: 9)
+arbiter-consume         = E + 9      (ALU ExecLatency = 4: EX0/EX1/EX2/EX3; 13)
 ```
 
 For this to be a *legal* program the `TMEMRD` must name a row disjoint from
@@ -1593,58 +1714,60 @@ the 16 rows the `TMMA` sweeps (§7.1) — e.g. `TMMA` at row 5 (rows 5–20) and
 without the simulator's hazard checker aborting the run.
 
 **(b) With the software drain — `TWAIT` supplies the ordering.** The
-contract-conformant readback is `{TMMA; TWAIT; TMEMRD}`. `TWAIT` releases at
-`C + 1` per E5 (`C` = the last outstanding op's completion; the
+contract-conformant readback is `{TMMA; TWAIT; TMEMRD}`. `TWAIT` is judged
+eligible at `C + 1` per E5 (`C` = the last outstanding op's completion; the
 orchestrator's backward decrement writes the counter's `next_` state at `C`
-and the double-buffered scoreboard makes it visible at `C+1`, §4.6.1/§8) and
-is issue-consumed that same cycle, so the `TMEMRD` behind it issues the
-following cycle:
+and the double-buffered scoreboard makes it visible at `C+1`, §4.6.1/§8),
+picked and issue-consumed at `C + 2`; the ELIG rank running alongside that
+pick judges the entry behind it, so the `TMEMRD` is judged the cycle after
+the `TWAIT`:
 
 ```
-scheduler_issue(TWAIT)  = C + 1
-scheduler_issue(TMEMRD) = C + 2
-unit-input / EX0 (P2)   = C + 4
-arbiter-consume         = C + 8      (ALU ExecLatency = 4)
+ELIG(TWAIT)             = C + 1      (picked C + 2)
+ELIG(TMEMRD)            = C + 2      (picked C + 3)
+unit-input / EX0 (P2)   = C + 6      (the stamped issue_cycle)
+arbiter-consume         = C + 10     (ALU ExecLatency = 4)
 ```
 
 **Observable:** (a) for `{TMMA_LO row 5; TMEMRD row 40; ECALL}` the
-`TMEMRD`'s stamped `issue_cycle` is `TMMA_issue + 3` — it does *not* wait
-for the completion, which is the whole content of the gate's deletion; (b)
-for `{TMMA_LO row 5; TWAIT; TMEMRD row 5; ECALL}` the stamped `issue_cycle`
-is `completion + 4`. In both, `commit_cycle - issue_cycle == 4` — the stamp is
-the unit-accept cycle (`scheduler_issue + 2`) and the commit is
-`scheduler_issue + 6`, so the stamped span is the ALU's own four pipeline
-stages — and `source_unit == ALU`: the "ordinary ALU op" claim, independent of
-any ordering mechanism.
+`TMEMRD`'s stamped `issue_cycle` is `ELIG(TMMA) + 5 = 9` — it does *not*
+wait for the completion, which is the whole content of the gate's absence;
+(b) for `{TMMA_LO row 5; TWAIT; TMEMRD row 5; ECALL}` the stamped
+`issue_cycle` is `completion + 6`. In both, `commit_cycle - issue_cycle == 4`
+— the stamp is the unit-accept cycle (`E + 4`) and the commit is `E + 8`, so
+the stamped span is the ALU's own four pipeline stages — and
+`source_unit == ALU`: the "ordinary ALU op" claim, independent of any
+ordering mechanism.
 
-### E5 — TWAIT: consumed at issue the first cycle the counter reads 0 *(exact)*
+### E5 — TWAIT: consumed at the first pick after the counter reads 0 *(exact)*
 
 `TWAIT` carries the counter's *only* eligibility rule (§2.5: "`TWAIT imm` is
 ineligible while the counter is `> imm`"; `imm = 0` is the full drain — E4(b)
 reuses this release cycle), and it is issue-consumed (§4.3/§4.9
 gate, like `BARRIER`) rather than dispatched — no operand collection, no
-execution unit, no writeback slot. Given the last outstanding op completes
-at `C`:
+execution unit, no writeback slot, no face record. Given the last outstanding
+op completes at `C`:
 
 ```
-scheduler_issue(TWAIT) = C + 1     (issues the same cycle it becomes eligible)
+ELIG(TWAIT) = C + 1     (the first evaluation at which the committed counter reads 0)
+pick        = C + 2     (issue-consumed here; the buffer pops at this edge)
 ```
 
-The next (independent, already-buffered) instruction can then issue the
-following cycle, `C + 2`; its own unit-accept (2-operand ALU op, P2) is
-`C + 2 + 2 = C + 4`.
+The next (independent, already-buffered) instruction is judged by the ELIG
+rank that runs alongside the `TWAIT`'s pick, at `C + 2`, and is picked at
+`C + 3`; its own unit-accept (2-operand ALU op, P2) is `C + 2 + 4 = C + 6`.
 
 **Concrete instantiation** (`{TMMA_LO; TWAIT; ADDI; ECALL}`, single warp,
-clean launch): `C = 67` (E1, unperturbed — `TWAIT`/`ADDI` neither touch SMEM
+clean launch): `C = 70` (E1, unperturbed — `TWAIT`/`ADDI` neither touch SMEM
 nor enter the tensor FIFO, so they perturb neither the preceding `TMMA`'s
 staging fill nor its array schedule). The `ADDI`'s stamped
-`issue_cycle = 71 = C+4`.
+`issue_cycle = 76 = C+6`.
 
 **Observable:** the first independent instruction after `TWAIT` has stamped
-`issue_cycle == completion + 4`. (Directly corroborates the dedicated tensor
+`issue_cycle == completion + 6`. (Directly corroborates the dedicated tensor
 suite's `twait_release_cycle == completion + 1` convention — E5 just carries
-that one cycle further through an ordinary dependent ALU op to get an
-arbiter-observable number.)
+that one cycle further through an ordinary dependent ALU op and the four
+issue-path edges to get an arbiter-observable number.)
 
 ### E6 — SMEM ownership: grant, the fill window, and release-before-the-stream *(exact, one flagged hop)*
 
@@ -1687,11 +1810,12 @@ Three separate claims, all from §5.7/§4.6.1:
    that become startable back-to-back keep the grant without yielding (§5.7),
    so the bound is one fill *run*, not one fill.
 
-**Concrete instantiation** (single `TMMA` from idle, `T = 3`): `X = A = 5`
-(E1) → grant committed `6` → fill decided `7` → fill reads `8..11` → release
-`12`, the same cycle the weight stream starts → weight `12..27`, activation
-`13..28` → completion `67` (E1). Ownership is held for exactly **6** cycles
-(`6..11`), against a 55-cycle array-plus-accumulate latency and a 16-cycle
+**Concrete instantiation** (single `TMMA` from idle, `E = 4`, `A = 8`):
+`X = A = 8` (E1) → grant committed `9` → fill decided `10` → fill reads
+`11..14` → release `15`, the same cycle the weight stream starts → weight
+`15..30`, activation `16..31` → completion `70` (E1). Ownership is held for
+exactly **6** cycles (`9..14`), against a 55-cycle array-plus-accumulate
+latency and a 16-cycle
 steady-state tile period — where the pre-buffer design held it for the whole
 `array_dim + 1 = 17`-cycle stream window.
 
@@ -1788,50 +1912,55 @@ see the flags at the end of this group for the resulting spec-text conflict):
 ### Divergence primitives (DP1–DP5)
 
 These extend **P4** (branch resolution / redirect). Cycle offsets are relative to
-the primitive's issue cycle `T`.
+the primitive's ELIG cycle `T`.
 
-- **DP1 — `SETRPC` (ALU-like arm, no shadow).** Issue @`T`; the next instruction
-  issues @`T+1` (back-to-back, like any independent ALU op). Arms `rpc` at its ALU
-  resolve — EX3, @`T+5` — visible @`T+6` (mask/stack visibility = P4 redirect
-  timing). No redirect, no flush, no shadow. Because `SETRPC` sits immediately
-  before its branch, its resolve (@`T+5`) is exactly one cycle *before* the
-  branch's resolve (@`T+1+5`) — the two ops occupy adjacent slots of the same
-  pipeline, so the lead is a property of the pipe, not of the latency — and `rpc`
-  is always armed in time. *(Flagged: the exact arm-visibility sub-cycle — fixed to
-  registered visible-next-cycle.)*
-- **DP2 — divergent conditional branch.** Issue @`T` (`branch_in_flight` vis @`T+1`,
-  warp ineligible); the branch resolves in EX3 @`T+5` → push `E`, `active &= ~taken`,
-  **flush** + redirect to fall-through, registered at the front end and applied
-  @`T+6`. Redirected fetch @`T+7` → fetch register @`T+8` → decode rank @`T+9` →
-  buffer @`T+10` → **first narrowed-path issue @`T+10`**. `branch_flushes += 1`.
-  Offsets identical to P4 mispredict; flushes even when statically predicted
-  not-taken (policy note 3).
-- **DP3 — `JOIN_SWITCH`** (`TOS.rpc == A`, `other_mask != 0`). Issue @`T` enters the
-  shadow (vis @`T+1`); resolves in EX3 @`T+5` → **flush** + redirect to `other_pc`
-  (applied @`T+6`), `active ← other_mask`, entry retained with `other_mask ← 0`.
-  **First switched-path issue @`T+10`.** `branch_flushes += 1`. = P4 mispredict.
+- **DP1 — `SETRPC` (ALU-like arm, no shadow).** ELIG @`T`; the next instruction
+  is judged @`T+1` (back-to-back, like any independent ALU op). Arms `rpc` at
+  its ALU resolve — EX3, @`T+7` — visible @`T+8` (mask/stack visibility = P4
+  redirect timing). No redirect, no flush, no shadow. Because `SETRPC` sits
+  immediately before its branch, its resolve (@`T+7`) is exactly one cycle
+  *before* the branch's resolve (@`T+1+7`) — the two ops occupy adjacent
+  slots of the same pipeline, so the lead is a property of the pipe, not of
+  the latency — and `rpc` is always armed in time. *(Flagged: the exact
+  arm-visibility sub-cycle — fixed to registered visible-next-cycle.)*
+- **DP2 — divergent conditional branch.** ELIG @`T` (picked @`T+1`,
+  `branch_in_flight` seen by the SELECT from @`T+2`; the warp cannot be
+  picked); the branch resolves in EX3 @`T+7` → push `E`, `active &= ~taken`,
+  **flush** + redirect to fall-through, registered at the front end and
+  applied @`T+8`. Redirected fetch @`T+9` → fetch register @`T+10` → decode
+  rank @`T+11` → buffer @`T+12` → **first narrowed-path ELIG @`T+12`**.
+  `branch_flushes += 1`. Offsets identical to P4 mispredict; flushes even
+  when statically predicted not-taken (policy note 3).
+- **DP3 — `JOIN_SWITCH`** (`TOS.rpc == A`, `other_mask != 0`). ELIG @`T`, the
+  pick @`T+1` enters the shadow; resolves in EX3 @`T+7` → **flush** +
+  redirect to `other_pc` (applied @`T+8`), `active ← other_mask`, entry
+  retained with `other_mask ← 0`. **First switched-path ELIG @`T+12`.**
+  `branch_flushes += 1`. = P4 mispredict.
   A switch reached through a spent run of **N ≥ 2** same-`rpc` entries (a
   parked group that re-diverged at its own `rpc`, §2.6) pops the run first —
   the resolve cycle takes one pop and the warp's drain walk the other N−1 —
   and its redirect leaves the stack's registered slot the cycle after the
   walk's final pop, behind the ALU's own redirect if one claims that cycle:
-  **first switched-path issue @`T+10+N`** plus any channel wait, the shadow
+  **first switched-path ELIG @`T+12+N`** plus any channel wait, the shadow
   held throughout. A run of 1 is the plain switch above.
 - **DP4 — `JOIN_MERGE` / `JOIN` no-op** (`TOS.rpc == A` & `other_mask == 0`, restoring
   `restore_mask` and popping — draining further same-`rpc` entries in the same resolve
-  [**FLAGGED**]; **or** stack empty / `TOS.rpc != A`, a pure no-op). Issue @`T` enters
-  the shadow (vis @`T+1`); resolves in EX3 @`T+5` correct (fall-through predicted),
-  **no flush**, shadow cleared @`T+5` (scheduler sees @`T+6`). **Next issue @`T+6`.**
-  `branch_flushes += 0`. = P4 correct-prediction — a 5-cycle single-warp shadow
-  bubble, hidden by warp-switching with ≥2 resident warps. A multi-merge popping
-  `N` entries holds the ALU `N−1` extra cycles **from the EX3 resolve** (the
-  resolve pops one, the warp's own drain walk the rest, one per unfrozen
-  cycle), pushing each of the numbers above out by `N−1`. Walks are per warp:
-  a second warp's multi-merge resolving during the first's walk is charged its
-  own full run.
-- **DP5 — uniform branch under `SETRPC`.** = P4 verbatim (correct → +0; mispredict →
-  +flush). No stack entry, no mask change. The `SETRPC` (DP1) and `JOIN` (DP4 no-op)
-  contribute only their own issue slots and the `JOIN` shadow bubble.
+  [**FLAGGED**]; **or** stack empty / `TOS.rpc != A`, a pure no-op). ELIG @`T`,
+  the pick @`T+1` enters the shadow; resolves in EX3 @`T+7` correct
+  (fall-through predicted), **no flush**, shadow cleared @`T+7` (the SELECT
+  sees it clear @`T+8` and picks the next instruction, whose verdict the ELIG
+  rank registered @`T+7`). **Next ELIG @`T+7`** (its pick @`T+8`).
+  `branch_flushes += 0`. = P4 correct-prediction — a 6-cycle single-warp
+  shadow bubble between the two picks, hidden by warp-switching with ≥2
+  resident warps. A multi-merge popping `N` entries holds the ALU `N−1`
+  extra cycles **from the EX3 resolve** (the resolve pops one, the warp's own
+  drain walk the rest, one per unfrozen cycle), pushing each of the numbers
+  above out by `N−1`. Walks are per warp: a second warp's multi-merge
+  resolving during the first's walk is charged its own full run.
+- **DP5 — uniform branch under `SETRPC`.** = P4 verbatim (correct → +7 to the
+  next ELIG; mispredict → +12). No stack entry, no mask change. The `SETRPC`
+  (DP1) and `JOIN` (DP4 no-op) contribute only their own issue slots and the
+  `JOIN` shadow bubble.
 
 ---
 
@@ -1850,54 +1979,59 @@ the primitive's issue cycle `T`.
 
 Masks: `M = 0xFFFF_FFFF` (all lanes); take-the-else lanes (condition true)
 `T = 0x0000_FFFF`; if-side `Mif = ~T = 0xFFFF_0000`; else-side `Melse = T =
-0x0000_FFFF`. Branch issue cycle `T_br = 5`; JOIN#1 issue `T_j1 = 23`.
+0x0000_FFFF`. Branch ELIG `T_br = 5`; JOIN#1 ELIG `T_j1 = 26`. (`x1`/`x2` are
+preloaded here; a shape that computes the lane condition with a leading
+`CSRRS` moves `T_br` to the RAW slot behind it — `CSRRS + 10` per A1 — and
+every later cycle by the same amount, see the comparison table.)
 
-| Cycle | Fetch | Issue | Mask@issue | Divergence / redirect event |
+| Cycle | Fetch | ELIG (pick the cycle after) | Mask@issue | Divergence / redirect event |
 |---|---|---|---|---|
 | 1 | I0 `SETRPC`(0x00) | — | — | |
 | 2 | I1 `bne`(0x04) | — | — | I0 in the fetch register |
 | 3 | I2(0x08, pred n/t) | — | — | I0 in the decode rank; I1 in the register |
-| 4 | — (three in flight) | I0 `SETRPC` | M | arms `rpc=0x18` @resolve 9 (vis 10); no shadow (DP1) |
-| 5 | I3(0x0c) | I1 `bne` | M | branch `T_br=5`; fwd pred not-taken; shadow set (vis 6) |
-| 6 | I4 `j`(0x10) | — (shadow) | — | `bne` in operand collect |
-| 7 | — (three in flight) | — (shadow) | — | `bne` in EX0 |
-| 8 | — | — (shadow) | — | `bne` in EX1; the `j`'s arrival corrects the PC to 0x18 (unused: the gate is closed) |
-| 9 | — | — (shadow) | — | `bne` in EX2; `SETRPC` resolves @9 — one cycle ahead of its branch, as DP1 requires |
-| 10 | — | — (shadow) | — | `bne` resolves in EX3 @10 **DIVERGENT** (DP2): push `E{rpc 0x18, other_pc 0x14, other_mask T, restore M}`; `active←Mif`; redirect fall-through 0x08 asserted, registered at the front end; `branch_flushes+1` |
-| 11 | — (flush) | — (shadow) | — | the registered redirect applies: buffer flushed, PC←0x08; shadow cleared by fetch (vis 12) |
-| 12 | 0x08 I2 (if A) | — | — | redirected fetch |
-| 13 | 0x0c I3 (if B) | — | — | I2 in the fetch register |
-| 14 | 0x10 I4 `j` | — | — | I2 in the decode rank |
-| 15 | — (three in flight) | I2 (if A) | **Mif** | first narrowed-path issue `= T_br+10` |
-| 16 | 0x14 (guess; squashed) | I3 (if B) | **Mif** | the `j`'s arrival corrects the PC to 0x18 |
-| 17 | 0x18 I6 `JOIN` | I4 `j` (JAL) | Mif | JAL pred-taken→0x18; shadow (vis 18) |
-| 18 | 0x1c I7 | — (shadow) | — | JAL in operand collect |
-| 19–21 | 0x20; — | — (shadow) | — | JAL walks EX0 / EX1 / EX2 |
-| 22 | — | — (shadow) | — | JAL resolves @22 correct; no flush; clear vis 23 |
-| 23 | — | I6 `JOIN` #1 | Mif | `T_j1=23`; enters shadow (vis 24); `TOS=E`, `rpc` matches |
-| 24–27 | — | — (shadow) | — | `JOIN` walks operand-collect / EX0 / EX1 / EX2 |
-| 28 | — | — (shadow) | — | `JOIN` resolves in EX3 @28 **JOIN_SWITCH** (`other_mask=T≠0`, DP3): redirect `other_pc 0x14` registered; `active←Melse`; `E.other_mask←0` (entry retained); `branch_flushes+1` |
-| 29 | — (flush) | — (shadow) | — | the registered redirect applies; clear vis 30 |
-| 30 | 0x14 I5 (else C) | — | — | redirected fetch |
-| 31 | 0x18 I6 `JOIN` | — | — | |
-| 32 | 0x1c I7 | — | — | |
-| 33 | — | I5 (else C) | **Melse** | first switched-path issue `= T_j1+10` |
-| 34 | 0x20 | I6 `JOIN` #2 | Melse | JOIN `T=34`; enters shadow (vis 35); `TOS=E` |
-| 35–38 | — | — (shadow) | — | `JOIN` walks operand-collect / EX0 / EX1 / EX2 |
-| 39 | — | — (shadow) | — | `JOIN` resolves in EX3 @39 **JOIN_MERGE** (`other_mask=0`, DP4): `active←restore M`; pop `E`; no flush; clear vis 40 |
-| 40 | — | I7 (next) | **M** | reconverged (full mask) |
+| 4 | — (three in flight) | I0 `SETRPC` | M | arms `rpc=0x18` @resolve 11 (vis 12); no shadow (DP1) |
+| 5 | — (I0's pop lands at this edge) | I1 `bne` | M | branch `T_br=5`; fwd pred not-taken; picked @6, shadow seen from 7 |
+| 6 | I3(0x0c) | — (I2 judged; the SELECT @7 refuses it: shadow) | — | `SETRPC` published |
+| 7 | I4 `j`(0x10) | — (shadow) | — | `bne` published; `SETRPC` on the face |
+| 8 | — (three in flight) | — (shadow) | — | `bne` on the face; `SETRPC` in EX0 |
+| 9 | — | — (shadow) | — | `bne` in EX0; the `j`'s arrival corrects the PC to 0x18 (unused: the gate is closed) |
+| 10 | — | — (shadow) | — | `bne` in EX1 |
+| 11 | — | — (shadow) | — | `bne` in EX2; `SETRPC` resolves @11 — one cycle ahead of its branch, as DP1 requires |
+| 12 | — | — (shadow) | — | `bne` resolves in EX3 @12 **DIVERGENT** (DP2): push `E{rpc 0x18, other_pc 0x14, other_mask T, restore M}`; `active←Mif`; redirect fall-through 0x08 asserted, registered at the front end; `branch_flushes+1` |
+| 13 | — (flush) | — (shadow) | — | the registered redirect applies: buffer flushed, PC←0x08; shadow cleared by fetch (seen 14) |
+| 14 | 0x08 I2 (if A) | — | — | redirected fetch |
+| 15 | 0x0c I3 (if B) | — | — | I2 in the fetch register |
+| 16 | 0x10 I4 `j` | — | — | I2 in the decode rank |
+| 17 | — (three in flight) | I2 (if A) | **Mif** | first narrowed-path ELIG `= T_br+12` |
+| 18 | — (I2's pop lands at this edge; the `j`'s arrival corrects the PC to 0x18) | I3 (if B) | **Mif** | |
+| 19 | 0x18 I6 `JOIN` | I4 `j` (JAL) | Mif | JAL pred-taken→0x18; picked @20, shadow seen from 21 |
+| 20 | 0x1c I7 | — (shadow) | — | JAL published |
+| 21 | 0x20 | — (shadow) | — | JAL on the face |
+| 22–25 | — | — (shadow) | — | JAL walks EX0 / EX1 / EX2 / EX3: resolves @26 correct |
+| 26 | — | I6 `JOIN` #1 | Mif | `T_j1=26` (= JAL+7: its verdict stands from this ELIG, the SELECT @27 sees the shadow clear); `TOS=E`, `rpc` matches |
+| 27–32 | — | — (shadow) | — | `JOIN` picked @27; walks ACT / face / EX0 / EX1 / EX2 |
+| 33 | — | — (shadow) | — | `JOIN` resolves in EX3 @33 **JOIN_SWITCH** (`other_mask=T≠0`, DP3): redirect `other_pc 0x14` registered; `active←Melse`; `E.other_mask←0` (entry retained); `branch_flushes+1` |
+| 34 | — (flush) | — (shadow) | — | the registered redirect applies; shadow clear seen 35 |
+| 35 | 0x14 I5 (else C) | — | — | redirected fetch |
+| 36 | 0x18 I6 `JOIN` | — | — | |
+| 37 | 0x1c I7 | — | — | |
+| 38 | — | I5 (else C) | **Melse** | first switched-path ELIG `= T_j1+12` |
+| 39 | — | I6 `JOIN` #2 | Melse | JOIN `T=39`; picked @40 (shadow seen from 41); `TOS=E` |
+| 40–45 | 0x20; — | — (shadow) | — | `JOIN` walks ACT / face / EX0 / EX1 / EX2 |
+| 46 | — | I7 (next) | **M** | `JOIN` resolves in EX3 @46 **JOIN_MERGE** (`other_mask=0`, DP4): `active←restore M`; pop `E`; no flush; the SELECT @47 picks the reconverged I7 (full mask) |
 
-The JAL's own chain is the DP-arithmetic spelled out once: issued @17, EX3 @22,
-shadow clear visible @23, so the `JOIN` behind it issues @23 = `17 + 6` — a
-correct-resolve spacing, not a flush.
+The JAL's own chain is the DP-arithmetic spelled out once: ELIG @19, EX3 @26,
+shadow clear seen by the SELECT @27, so the `JOIN` behind it issues at ELIG
+@26 = `19 + 7` — a correct-resolve spacing, not a flush.
 
-**Observables:** the reconverged instruction issues @**40**; `branch_flushes += 2`
-(the divergent `bne` and the `JOIN_SWITCH`); peak stack depth **1** (a single entry,
-retained across the switch, popped at the merge); the `JOIN` static instruction is
-issued **twice** (SWITCH then MERGE); mask sequence `M → Mif → Melse → M`. The
-divergent path costs **15 cycles** over the uniform pass of the same binary (F2's
-@25): **4** for the divergent `bne`'s flush against F2's correct resolve
-(`T_br+10` vs `T_br+6`), and **11** downstream of the shared `JOIN` — 10 for the
+**Observables:** the reconverged instruction issues at ELIG @**46** (stamp
+50); `branch_flushes += 2` (the divergent `bne` and the `JOIN_SWITCH`); peak
+stack depth **1** (a single entry, retained across the switch, popped at the
+merge); the `JOIN` static instruction is issued **twice** (SWITCH then
+MERGE); mask sequence `M → Mif → Melse → M`. The divergent path costs **18
+cycles** over the uniform pass of the same binary (F2's @28): **5** for the
+divergent `bne`'s flush against F2's correct resolve (`T_br+12` vs
+`T_br+7`), and **13** downstream of the shared `JOIN` — 12 for the
 `JOIN_SWITCH` refill plus 1 for the second `JOIN`'s issue slot, against the
 single correct resolve F2 pays there.
 
@@ -1908,25 +2042,26 @@ through). Per DP5 the branch is pure P4 (correctly predicted not-taken → no fl
 `SETRPC` arms `rpc` harmlessly; the `JOIN` sees an **empty stack** → no-op (DP4). The
 else body is never fetched.
 
-| Cycle | Issue | Mask | Event |
+| ELIG cycle | Instruction | Mask | Event |
 |---|---|---|---|
 | 4 | I0 `SETRPC` | M | arms `rpc` (no effect); no shadow |
-| 5 | I1 `bne` | M | uniform, fwd pred not-taken; shadow vis 6 |
-| 10 | — (shadow) | — | `bne` resolves in EX3 @10 **correct** (DP5); no flush; no push; no mask change; clear vis 11 |
-| 11 | I2 (if A) | M | `= T_br+6` |
-| 12 | I3 (if B) | M | |
-| 13 | I4 `j` (JAL) | M | pred-taken 0x18; shadow vis 14 |
-| 18 | — | — | JAL resolves @18 correct; clear vis 19 |
-| 19 | I6 `JOIN` | M | `T=19`; enters shadow (vis 20); stack empty |
-| 24 | — (shadow) | — | `JOIN` resolves in EX3 @24 **no-op** — like a correctly-predicted branch (DP4); no flush; clear vis 25 |
-| 25 | I7 (next) | M | reconverged |
+| 5 | I1 `bne` | M | uniform, fwd pred not-taken; picked @6, shadow seen from 7 |
+| 12 | — (shadow) | — | `bne` resolves in EX3 @12 **correct** (DP5); no flush; no push; no mask change; the SELECT @13 sees the shadow clear |
+| 12 | I2 (if A) | M | `= T_br+7` (verdict from ELIG 12, picked @13) |
+| 13 | I3 (if B) | M | |
+| 14 | I4 `j` (JAL) | M | pred-taken 0x18; picked @15, shadow seen from 16 |
+| 21 | — | — | JAL resolves @21 correct; the SELECT @22 sees the shadow clear |
+| 21 | I6 `JOIN` | M | `T=21`; picked @22 (shadow seen from 23); stack empty |
+| 28 | — (shadow) | — | `JOIN` resolves in EX3 @28 **no-op** — like a correctly-predicted branch (DP4); no flush |
+| 28 | I7 (next) | M | reconverged; picked @29, stamped 32 |
 
-**Bare comparison** (identical code with the `SETRPC`/`JOIN` removed): `bne` issues
-@4 (P1), correct @9, `if A`@10, `if B`@11, `j`@12, `next`@**18**.
+**Bare comparison** (identical code with the `SETRPC`/`JOIN` removed): `bne`
+ELIG @4 (P1), correct @11, `if A`@11, `if B`@12, `j`@13, `next`@**20**
+(stamped 24).
 
-**Overhead of instrument-all on a uniform branch = 7 single-warp cycles** (25 − 18):
-`SETRPC`'s issue slot (+1) + the `JOIN`'s issue slot (+1) + the `JOIN`'s 5-cycle
-shadow bubble (+5). The five shadow cycles are the *only* part that vanishes with
+**Overhead of instrument-all on a uniform branch = 8 single-warp cycles** (28 − 20):
+`SETRPC`'s issue slot (+1) + the `JOIN`'s issue slot (+1) + the `JOIN`'s 6-cycle
+shadow bubble (+6). The six shadow cycles are the *only* part that vanishes with
 warp-switching (≥2 resident warps), leaving the **irreducible cost of exactly 2
 extra dynamic instructions** per instrumented branch region — matching §2.6's
 "two cheap instructions per instrumented branch region." The `JOIN` shadow is the
@@ -1967,15 +2102,16 @@ Stack over time (top = rightmost); `Eo = {rpc 0x28, To, restore M}`,
 | outer_else … `JOIN(Jo)` #2 **MERGE** (pop `Eo`) | `[]` | M (reconverged) |
 
 **Pop order `Ei` then `Eo` (LIFO); peak depth 2** — one entry per open divergent
-region (contrast the stale two-entry-per-region spec text; see flags). Key issue
-cycles (each divergent branch and each `JOIN_SWITCH` is a DP2/DP3 **+10** refill;
-each `JOIN_MERGE` and each `j` a correct EX3 resolve, so the instruction behind
-it issues **+6**): `SETRPC Jo`@4, `bne_o`@5 → `SETRPC Ji`@15, `bne_i`@16 →
-`inner_if`@26, `j Ji`@27 → `JOIN(Ji)#1`@33 → `inner_else`@43, `JOIN(Ji)#2`@44 →
-`j Jo`@50 → `JOIN(Jo)#1`@56 → `outer_else`@66, `JOIN(Jo)#2`@67 → **next @73**.
+region (contrast the stale two-entry-per-region spec text; see flags). Key ELIG
+cycles (each divergent branch and each `JOIN_SWITCH` is a DP2/DP3 **+12**
+refill; each `JOIN_MERGE` and each `j` a correct EX3 resolve, so the
+instruction behind it issues **+7**): `SETRPC Jo`@4, `bne_o`@5 →
+`SETRPC Ji`@17, `bne_i`@18 → `inner_if`@30, `j Ji`@31 → `JOIN(Ji)#1`@38 →
+`inner_else`@50, `JOIN(Ji)#2`@51 → `j Jo`@58 → `JOIN(Jo)#1`@65 →
+`outer_else`@77, `JOIN(Jo)#2`@78 → **next @85**.
 Four sub-paths serialized; `branch_flushes += 4` (two divergent branches, two
 switches). *(Cycles tagged spot — the full frontend interleave is intricate; the
-stack contents and the +10/+6 offsets are the exact invariants.)*
+stack contents and the +12/+7 offsets are the exact invariants.)*
 
 **Multi-merge note (flagged).** This shape uses **distinct** reconvergence PCs
 (`Ji ≠ Jo`), so no single `JOIN` resolve drains more than one entry. Two divergent
@@ -1991,15 +2127,15 @@ W0: the F1 divergent if/else (SETRPC; bne DIVERGENT; if A,B; j; else C; JOIN×2)
 W1: a long chain of independent ALU ops (no branches, no divergence)
 ```
 
-W0's divergent region (issue cycles 3–35, F1) contains **24** idle issue slots — the
-DP2 refill (bne @4 → if A @12, idle @5–11), the JAL shadow (@15–19), the DP3 refill
-(JOIN#1 @20 → else C @28, idle @21–27), and the second `JOIN`'s shadow (@30–34);
-the deeper ALU widens every one of those windows by 1. The loose round-robin
-scheduler (§4.3) finds **W1 eligible** on every cycle W0 is in a shadow or refill
-window and issues W1's ALU ops into those slots.
+W0's divergent region (ELIG cycles 4–46, F1) contains **34** idle issue slots —
+the DP2 refill (bne @5 → if A @17, idle @6–16), the JAL shadow (@20–25), the
+DP3 refill (JOIN#1 @26 → else C @38, idle @27–37), and the second `JOIN`'s
+shadow (@40–45). The loose round-robin scheduler (§4.3) finds **W1 eligible**
+on every cycle W0 is in a shadow or refill window and issues W1's ALU ops into
+those slots.
 
 **Observables (spot):** W0's divergence **serialization latency is hidden** by W1 —
-`total_cycles ≪ (W0-alone 32) + (W1-alone)`, exactly the A7 latency-hiding story
+`total_cycles ≪ (W0-alone) + (W1-alone)`, exactly the A7 latency-hiding story
 (§11 Principle 4) applied to divergence instead of a divide. During W0's diverged
 window a new **active-lane-occupancy** counter reads `popcount(Mif)` then
 `popcount(Melse)` (< 32) while W1 contributes full-mask occupancy; the aggregate SM
@@ -2012,7 +2148,7 @@ interleave alignment requires tuning W1's chain length (cf. A7/B5) — the invar
 Do-while loop; lanes `Q` run **1** iteration, lanes `P` run **2** (`M = P ∪ Q`).
 
 ```
-0x00 loop: ADD body
+0x00 loop: ADD body        # writes the trip counter the bne reads
 0x04 SETRPC exit(0x0c)     # arm rpc = exit   (per-iteration; arm-only ⇒ benign, see below)
 0x08 bne notdone, loop     # backward (0x00); taken = continue = notdone
 0x0c exit: JOIN            # A = 0x0c
@@ -2035,51 +2171,42 @@ continuing lanes) — so `Q` is **parked** (inactive, held in `E.restore_mask = 
 from `JOIN`#1 until `JOIN`#2 restores the full mask. Reconvergence is exactly at the
 loop exit.
 
-Key issue cycles (per-iteration `SETRPC`, hazard-free body — see the resolution
-note below): `body`@4, `SETRPC`@5, `bne#1`@6 (DIVERGENT, DP2 +10 flush → exit) →
-`JOIN#1`@16 (SWITCH, DP3 +10 flush → loop) → `body`@26, `SETRPC`@27, `bne#2`@28
-(uniform backward, pred-taken **mispredict** → exit, P4 +10) → `JOIN#2`@38
-(MERGE, DP4 +6 no-flush shadow) → **next @44**. `branch_flushes += 3`
-(divergent `bne#1`, `JOIN_SWITCH`, and the ordinary uniform loop-exit mispredict
-`bne#2`); peak stack depth **1**; only the *diverging* iteration pushes — the second
-(uniform) iteration touches the stack not at all.
+Key ELIG cycles (per-iteration `SETRPC`): `body`@4, `SETRPC`@5, `bne#1`@**14**
+— the `bne` reads the counter the `body` just wrote, so it is RAW-bound to
+`body + 10` (A1), not to its back-to-back slot — (DIVERGENT, DP2 +12 flush →
+exit) → `JOIN#1`@26 (SWITCH, DP3 +12 flush → loop) → `body`@38, `SETRPC`@39,
+`bne#2`@48 (`body + 10` again; uniform backward, pred-taken **mispredict** →
+exit, P4 +12) → `JOIN#2`@60 (MERGE, DP4 +7 no-flush shadow) → **next @67**.
+The relative chain the scenario claims is therefore `bne = body + 10`,
+`JOIN#1 = bne#1 + 12`, iter-2 `body = JOIN#1 + 12` (i.e. `body + 34`),
+`bne#2 = body' + 10`, `JOIN#2 = bne#2 + 12`, `next = JOIN#2 + 7` (i.e.
+`body' + 29`). `branch_flushes += 3` (divergent `bne#1`, `JOIN_SWITCH`, and
+the ordinary uniform loop-exit mispredict `bne#2`); peak stack depth **1**;
+only the *diverging* iteration pushes — the second (uniform) iteration
+touches the stack not at all.
 
-> **Resolution (against the simulator) — loop-carried-RAW correction.** The
-> absolute cycles just above (`body@4, SETRPC@5, bne#1@6`, i.e. `bne` at
-> `body+2`) silently assume a **hazard-free loop body**: they contradict this
-> document's own **A1 RAW primitive**, under which the `bne`, which reads the
-> counter the `body` just wrote, cannot issue until `producer_issue + 7`
-> (`body+7`), not `body+2`. The idealized numbers would therefore under-count the
-> exit branch by **+5 cycles** per iteration on the literal three-instruction
-> loop. The measured transcription (`RefTrace F5`,
-> `sim/tests/test_reference_traces.cpp`) pads the body with **two independent
-> filler instructions** between the counter write and `SETRPC`/`bne`, which moves
-> the `bne`'s natural back-to-back slot from `body+2` to `body+4`. Against the
-> 4-stage ALU's 7-cycle scoreboard distance those two fillers cover four of the
-> seven cycles and the branch still waits **three**, so the padded loop's exit
-> branch lands at `bne = body+7` — the RAW clear, not the back-to-back slot, is
-> the binding term. That is a term on the *loop body*, not on this scenario's
-> divergence claims, and it leaves every DP2/DP3/P4 refill arithmetic untouched.
-> The relative chain the scenario actually claims is therefore:
-> `bne#1 = body+7`, `JOIN#1 = bne#1+10` (DP2→DP3 refill), iter-2
-> `body = JOIN#1+10`, `bne#2 = body+7`, `JOIN#2 = bne#2+10` (P4 mispredict),
-> `next = JOIN#2+6` (DP4) — i.e. `iter2_body = body+27` and
-> `next = iter2_body+23`. (The padded body's `SETRPC` issues at `body+4`, not
-> `body+3`: the refill after each flush leaves the lone warp on §4.2's
-> three-of-four cadence, and the fourth cycle of the first four is the empty
-> one — but the branch is RAW-bound to `body+7` either way.) Because the
-> setup chain (`CSRRS→SLT→ADDI`) has its own
-> one-time RAW stalls, the test anchors on the *measured* first-body cycle and
-> asserts every later cycle as a **delta**, rather than hand-deriving an absolute
-> loop-start cycle. The `+5` correction is folded in here so this section no
-> longer contradicts A1.
+> **Measured transcription (`RefTrace F5`, `sim/tests/test_reference_traces.cpp`).**
+> The test pads the body with **two independent filler instructions** between
+> the counter write and `SETRPC`/`bne` (so that the loop carries a real
+> per-lane trip counter without the branch's RAW wait dominating the shape).
+> After each flush refill the lone warp is on §4.2's three-of-five cadence, so
+> the padded body's `SETRPC` lands at `body + 5` and the `bne`'s natural slot
+> at `body + 6` — but the branch is RAW-bound to `body + 10` either way: the
+> counter's clear, not the back-to-back slot, is the binding term. That is a
+> term on the *loop body*, not on this scenario's divergence claims, and it
+> leaves every DP2/DP3/P4 refill offset untouched, so the padded loop's chain
+> is the one above verbatim: `iter2_body = body + 34`, `next = iter2_body +
+> 29`. Because the setup chain (`CSRRS→SLT→ADDI`) has its own one-time RAW
+> stalls, the test anchors on the *measured* first-body cycle and asserts every
+> later cycle as a **delta**, rather than hand-deriving an absolute loop-start
+> cycle.
 
 **Per-iteration `SETRPC` is benign under v3.** Because `SETRPC` only *arms* a
 register (no push), re-executing it every iteration merely re-writes `rpc = exit`;
-the stack never over-fills. (Under the earlier two-entry `SYNC`/`DIV` scheme a
+the stack never over-fills. (Under a two-entry `SYNC`/`DIV` scheme a
 per-iteration `SETRPC` would push a fresh `SYNC` each pass and mis-reconverge, which
-would have forced preheader-only placement — the armed-rpc scheme removes that
-constraint. This is a genuine functional-correctness improvement of v3 worth calling
+would force preheader-only placement — the armed-rpc scheme removes that
+constraint. This is a genuine functional-correctness property of v3 worth calling
 out.) A **3-group** trip-count spread (e.g. 1/2/3 iterations) would make `bne`
 diverge on two successive iterations, pushing **two** same-`rpc` entries and
 triggering the multi-merge drain at loop exit — see flags.
@@ -2130,7 +2257,8 @@ inline rather than left open:
    cost is charged on the switch path: a `JOIN_SWITCH` reached through a spent
    run of N ≥ 2 walks the run and its redirect leaves the stack's registered
    slot behind the walk (DP3; `test_frontend_realigned.cpp` pins the run-2
-   switch at `JOIN + 12` against the plain switch's `JOIN + 10`).
+   switch two cycles behind the plain switch, `JOIN + 14` against
+   `JOIN + 12`).
 6. **Two-warp exact interleave (F4).** **RESOLVED — spot invariant, matched.** Still
    spot by nature (the absolute schedule depends on W1's chain length and the
    round-robin phase); the contracted invariant "W0's divergence bubbles are absorbed
@@ -2156,43 +2284,48 @@ change from earlier drafts: a fault is registered at **issue** (the functional
 P1/P2 exactly like any issue, and the panic-controller hops follow from the
 one-REGISTERED-cycle observation edge.
 
-### G1 — Committed EBREAK: issue-register → observe → inhibit/flush → drain → halt *(registration hops exact; drain spot)*
+### G1 — Committed EBREAK: pick-register → observe → inhibit/flush → drain → halt *(registration hops exact; drain spot)*
 
 ```
 I0: ADDI x31, x0, 0xAB   # panic cause into r31
 I1: EBREAK               # PC = 0x04
 ```
 
-`num_warps = 1`. Per P1, I0 issues @4 (the functional `execute()` writes
-`x31 = 0xAB` at that same issue event), and I1 (EBREAK) issues @**5**. EBREAK is
-**issue-consumed** like `BARRIER` (§4.9): the scheduler runs `execute()` for it —
-which reads `r31` lane 0 (= `0xAB`, already written by I0's issue) and latches the
-panic `{warp = 0, pc = 0x04, cause = 0xAB}` — pops the buffer, and produces **no**
-operand-collector output, engages no execution unit, reserves no writeback slot.
-`is_panicked()` is now set (latched during @5's issue).
+`num_warps = 1`. Per P1, I0 is judged @4 and picked @5 (the functional
+`execute()` writes `x31 = 0xAB` at that pick), and I1 (EBREAK) is judged
+@5 and picked @**6**. EBREAK is **issue-consumed** like `BARRIER` (§4.9):
+the SELECT rank runs `execute()` for it — which reads `r31` lane 0
+(= `0xAB`, already written by I0's pick) and latches the panic
+`{warp = 0, pc = 0x04, cause = 0xAB}` — pops the buffer, and produces **no**
+face record, engages no execution unit, reserves no writeback slot.
+`is_panicked()` is now set (latched during @6's pick). The fault registers at
+the pick, `E + 1`, because that is the event the functional model executes
+at (§4.8.4 point 1).
 
 The observation edge is REGISTERED (one cycle, like P3's scoreboard visibility):
-the fault latched during @5 is observed at the **top of @6**, which fires
+the fault latched during @6 is observed at the **top of @7**, which fires
 `trigger_functional(0, 0x04, 0xAB)`, drives the `panic_issue_inhibit_` wire, and
 arms `pending_panic_flush_`.
 
-| Cycle | Issue | Panic FSM / control |
+| Cycle | Issue stage | Panic FSM / control |
 |---|---|---|
-| 4 | I0 (writes x31=0xAB) | — |
-| 5 | **I1 EBREAK** → `execute()` latches panic {w0, 0x04, 0xAB}; issue-consumed | `is_panicked()` set this cycle |
-| 6 | **— (inhibited)** | top-of-tick: observe `is_panicked()` → `trigger_functional`; drive issue-inhibit (nothing issues); arm flush. Commit @6: scheduler/opcoll/gather/wb `flush()` + branch-tracker reset; FSM `active_←true` (vis @7) |
-| 7–10 | (panic branch — no scheduler) | FSM **drain** (step 2): poll `execution_units_drained()`; I0 is still inside the ALU pipe — accepted @6, EX3 @9, `arbiter_consume(4)=10` (P2) |
-| 11 | (panic branch) | drained → advance toward halt |
-| 12… | (panic branch) | mark all warps inactive; `done_`; `STATUS.PANIC` + `STATUS.DONE` set together |
+| 4 | ELIG I0 | — |
+| 5 | pick I0 (writes x31=0xAB); ELIG I1 | — |
+| 6 | **pick I1 EBREAK** → `execute()` latches panic {w0, 0x04, 0xAB}; issue-consumed | `is_panicked()` set this cycle |
+| 7 | **— (inhibited: no rank runs)** | top-of-tick: observe `is_panicked()` → `trigger_functional`; drive issue-inhibit (nothing is picked or published); arm flush. Commit @7: scheduler/opcoll/gather/wb `flush()` + branch-tracker reset (the verdict, the picked record and the issue face are dropped, the pointer rewound); FSM `active_←true` (vis @8) |
+| 8–12 | (panic branch — no scheduler) | FSM **drain** (step 2): poll `execution_units_drained()`; I0 is still inside the ALU pipe — on the face @7 ahead of the flush's commit, accepted @8, EX3 @11, `arbiter_consume(4)=12` (P2) |
+| 13 | (panic branch) | drained → advance toward halt |
+| 14… | (panic branch) | mark all warps inactive; `done_`; `STATUS.PANIC` + `STATUS.DONE` set together |
 
-**Observables (exact):** EBREAK issues @5; `PANIC_WARP = 0`, `PANIC_PC = 0x04`,
-`PANIC_CAUSE = 0xAB`, `PANIC_LANE = 0`. **No instruction issues after @5** — the
-inhibit wire makes @6 an empty issue slot (contract §4.8.4 point 3a; the
-boundary-cycle commit window is closed). The registration→observation gap is
-exactly **1 cycle**.
+**Observables (exact):** EBREAK is picked @6; `PANIC_WARP = 0`, `PANIC_PC =
+0x04`, `PANIC_CAUSE = 0xAB`, `PANIC_LANE = 0`. **No instruction is picked after
+@6** — the inhibit wire makes @7 an empty pick slot (contract §4.8.4 point 3a;
+the boundary-cycle commit window is closed), and the flush at @7's commit drops
+whatever the ELIG rank judged alongside the EBREAK's pick. The registration →
+observation gap is exactly **1 cycle**.
 
 **Observables (spot):** drain completes within a small bounded number of cycles
-(≤ `MAX_DRAIN_CYCLES = 32`, here just the ALU writeback of I0); `STATUS.DONE` and
+(≤ `MAX_DRAIN_CYCLES`, here just the ALU writeback of I0); `STATUS.DONE` and
 `STATUS.PANIC` are asserted on the same cycle; the run terminates well under any
 sane cycle cap. The exact drain length depends on the in-flight ALU interleave
 and is a *finding to triage*, not a fixed reference number.
@@ -2206,14 +2339,15 @@ I0: JALR x0, x1, 0    # ret; predicted fall-through → EBREAK fetched speculati
 I1: EBREAK            # wrong path (the ret actually redirects elsewhere)
 ```
 
-The branch-shadow issue gate (§4.3) holds warp 0 out of issue while the `JALR` is
-unresolved, so the EBREAK **cannot issue** in the shadow — and the deeper ALU
-widens that shadow rather than narrowing it. The ALU resolves the `JALR` in EX3
-@T+5 and redirects; fetch flushes the buffer (B4), discarding the EBREAK.
-It **never issues, never executes, never latches a panic** — no spurious halt at
-any warp count (contract §4.8.4 point 2). This is exactly the defect the
-issue-registration design removes: the earlier decode-registered EBREAK fired a
-panic from this wrong-path position before the branch could resolve.
+The branch-shadow live term (§4.3) holds warp 0 out of the pick while the
+`JALR` is unresolved, so the EBREAK **cannot be picked** in the shadow — the
+ELIG rank may judge it eligible, but the SELECT refuses it every cycle until
+the resolve. The ALU resolves the `JALR` in EX3 @T+7 and redirects; fetch
+flushes the buffer @T+8 (B4), discarding the EBREAK. It **never issues, never
+executes, never latches a panic** — no spurious halt at any warp count
+(contract §4.8.4 point 2). This is exactly the defect issue-registration
+removes: a decode-registered EBREAK would fire a panic from this wrong-path
+position before the branch could resolve.
 
 ### G2 — Normal ECALL termination → DONE *(retirement hops exact; DONE-visibility spot)*
 
@@ -2222,33 +2356,37 @@ I0: ADDI x1, x0, 7
 I1: ECALL               # retires warp 0; last resident warp → SM done
 ```
 
-`num_warps = 1`. I0 issues @4, I1 (ECALL) issues @**5**. Unlike EBREAK/BARRIER,
-`ECALL` is **not** issue-consumed: it flows to operand collection (§4.9 contrast),
-and the whole-warp retirement is applied off the operand collector's committed
-output. The functional `execute()` at @5 marks the warp inactive functionally;
-the timing-model retirement lags by the REGISTERED scheduler→opcoll edge, and
-the front end registers the retirement once more at its own boundary (§4.2,
-§6.5).
+`num_warps = 1`. I0 is judged @4 (picked @5), I1 (ECALL) is judged @**5** and
+picked @**6**. Unlike EBREAK/BARRIER, `ECALL` is **not** issue-consumed: it
+flows through ACT to the face and to operand collection (§4.9 contrast), and
+the whole-warp retirement is applied off the operand collector's committed
+output. The functional `execute()` at the pick @6 marks the warp inactive
+functionally; the timing-model retirement lags by the issue-path edges
+(ACT, the face, the collector's own rank), and the front end registers the
+retirement once more at its own boundary (§4.2, §6.5).
 
-| Cycle | Issue | Retirement / control |
+| Cycle | Issue stage | Retirement / control |
 |---|---|---|
-| 4 | I0 | — |
-| 5 | **I1 ECALL** → `execute()` sets `is_ecall`, warp inactive (functional) | scheduler output = ECALL (committed end @5) |
-| 6 | — | opcoll pulls scheduler output (ECALL); opcoll output committed end @6 |
-| 7 | — | ECALL-retirement step reads opcoll output → `active_.set_next(false)` + `deactivation_request_` driven; `active_` committed false end @7 (the scheduler's residency); fetch registers the request — warp 0 still stands in the fetch scan |
-| 8 | — | the registered retirement stands at the front end: warp 0's word in the fetch register (if any) is doomed; it stands in the scan one last time; fetch's residency drops end @8 |
-| 9 | — | warp 0 out of the fetch scan; the word fetched @8 (if any) is doomed at its arrival |
+| 4 | ELIG I0 | — |
+| 5 | pick I0; ELIG I1 | — |
+| 6 | **pick I1 ECALL** → `execute()` sets `is_ecall`, warp inactive (functional) | — |
+| 7 | ACT publishes the ECALL | the words fetched ahead of the ECALL, if any are already buffered, may be picked and issue-consumed here and at @8/@9 under §4.8's carve-out; none produces a face record |
+| 8 | ECALL on the face (`E + 3`) | opcoll pulls it; opcoll output committed end @8 |
+| 9 | — | ECALL-retirement step reads the opcoll output (`E + 4`) → `active_.set_next(false)` + `deactivation_request_` driven; `active_` committed false end @9 — the SELECT's residency term reads the warp inactive from @**10** (`E + 5`); fetch registers the request — warp 0 still stands in the fetch scan |
+| 10 | — | the registered retirement stands at the front end: warp 0's word in the fetch register (if any) is doomed; it stands in the scan one last time; fetch's residency drops end @10 |
+| 11 | — | warp 0 out of the fetch scan; the word fetched @10 (if any) is doomed at its arrival |
 
 **Termination.** At the end of a tick, the SM halts when `all_warps_done()` **and**
-`pipeline_drained()` both hold (spec §4.7 / §6.5). Once warp 0 is inactive (@7) and
-I0's ALU writeback (`arbiter_consume(4)=10`) has drained, the SM raises
-`STATUS.DONE`.
+`pipeline_drained()` both hold (spec §4.7 / §6.5). Once warp 0 is inactive
+(committed end @9) and I0's ALU writeback (`arbiter_consume(4)=12`) has
+drained, the SM raises `STATUS.DONE`.
 
-**Observables (exact):** ECALL issues @5; the warp is functionally inactive at @5
-and timing-inactive (committed) at @7; no instruction past the ECALL issues — a
-word fetched past the `ECALL` that reaches the buffer at or after @8 is never
-issued (the warp is inactive to the scheduler), and any fetched @7 or @8 is
-doomed at the front end.
+**Observables (exact):** ECALL is picked @6 (its face @8); the warp is
+functionally inactive from @6 and timing-inactive (committed) from @10; no
+instruction past the ECALL reaches a unit — a word fetched past the `ECALL`
+that reaches the buffer at or after @10 is never picked (the warp is inactive to
+the SELECT rank), any picked at @7–@9 is issue-consumed without a face record,
+and any fetched @9 or @10 is doomed at the front end.
 
 **Observables (spot):** `STATUS.DONE` asserts once the frontend/backend and the
 memory subsystem are all idle. **DONE memory guarantee (contract §4.8.4 point 6):**
@@ -2269,44 +2407,41 @@ The exact DONE cycle depends on the memory-edge accounting (P5) and is spot.
 ## Comparison against the simulator (results)
 
 Wired up in two test files on the default `fixed` backend:
-`sim/tests/test_reference_traces.cpp` (full-pipeline groups A, B, D, E) and
+`sim/tests/test_reference_traces.cpp` (full-pipeline groups A, B, D, E, F) and
 `sim/tests/test_reference_memory_traces.cpp` (subsystem-direct group C,
 ticking coalescing→cache→memory-interface→gather one cycle at a time in the
 exact `TimingModel::tick()` order), with the memory groups additionally checked
 against `sim/tests/test_memory_path_composed_timing.cpp`, whose four composed
-pins run the same chain at the shipped banked port. Groups A and B matched the
-reference with **no divergence**. The memory groups (P5, C, D) are derived from
-§5.1–§5.6.1's normative schedules and match on every edge, at both line-port
-pins; two hops in P5 were **fixed by reading rather than derived free** and are
-recorded as flags, not as measurements — see
+pins run the same chain at the shipped banked port. Every full-pipeline
+number below is derived at the ELIG anchor of P1 (first evaluation @4, stamped
+`issue_cycle = E + 4`) and compared against the stamped `issue_cycle`s
+`PipeRun` records. Groups A, B, D, E and F match the reference with **no
+divergence**. The memory groups (P5, C, D) are derived from §5.1–§5.6.1's
+normative schedules and match on every edge, at both line-port pins; two hops
+in P5 were **fixed by reading rather than derived free** and are recorded as
+flags, not as measurements — see
 [Ambiguities — resolution](#ambiguities--resolution-against-the-simulator).
 Group E's three absolute-cycle cases (E1/E4/E5) match, including the two
 flagged sub-cycle hops (the FIFO-accept/SMEM-request intra-unit timing and
-the accept→grant→fill-decision two-hop reading). Their absolute numbers have
-moved four times since the original blind match — the staging buffer's cold
-4-cycle fill (`C` 40 → 44), the RTL-measured in-array latency `L` 17 → 35
-(44 → 62), the accumulate read-modify-write depth behind the array (62 → 65),
-and the array's beat-bus input stage together with the fill's decide/act split
-(65 → **67**) — and each time were **re-derived after** the spec change rather
-than blind, so the flags are recorded as "consistent with the simulator" rather
-than resolved by it; see the resolution note. Only the last moved a *hop* in
-the chain, and it moved exactly one: the fill's decision and its first read are
-now separate cycles. Everything else is an additive shift on the completion
-cycle alone. Highlights, with measured actuals:
+the accept→grant→fill-decision two-hop reading); their chain is anchored on
+the orchestrator's accept cycle `A = E + 4`, and everything from `A` on is
+independent of the issue stage's depth. Highlights, with measured actuals:
 
 | Check | Reference | Measured | Verdict |
 |---|---|---|---|
-| First scheduler-issue cycle (P1) | 4 | 4 (stamped `issue_cycle` 6) | ✅ exact |
-| Independent-issue spacing (short runs; a lone streaming warp is capped at 3 of 4 cycles by §4.2's gate, `test_frontend_realigned.cpp`) | 1/cycle | 1/cycle | ✅ |
-| ALU issue→writeback offset (P2) | 6 | 6 | ✅ |
-| A1 RAW ALU→ALU stall (issue diff) | 7 | 7 | ✅ |
-| A2 RAW MUL→ALU (4-lane drain tail, `3 + ExecLat(4+7)`) | 14 | 14 | ✅ |
-| A3 RAW DIV→ALU (`INT_MIN/1` → K = 272, reserved-slot drain @issue+277) | 278 | 278 | ✅ |
-| A4 WAW hold; final `x5` (no reorder) (`10/2` → K = 48, opportunistic drain @issue+53) | 54; ADD-last | 54; ADD-last | ✅ |
-| A5 WAR not tracked (issue diff) | 1 | 1 | ✅ |
-| A8 second-divide issue (serialized end-to-end on the single-slot unit, `INT_MIN/1`) | ≥ 272 (operand-dependent) | ≈ issue+278 for worst-case operands | ✅ |
-| B2 forward-taken redirect (issue diff) | 11 (`T+10`) | 11 | ✅ exact |
-| B4 JALR always-mispredict redirect | 10 (`T+10`) | 10 | ✅ exact |
+| First evaluation / stamped `issue_cycle` (P1) | ELIG 4 → stamp 8 | 8 (commit 12) | ✅ exact |
+| Lone streaming warp's cadence (P1: §4.2's gate against committed occupancy, the pop at the SELECT edge) | 3 of every 5 — stamps 8, 9, 10, 13, 14, 15, 18 | 8, 9, 10, 13, 14, 15, 18 | ✅ exact |
+| Independent-issue spacing (short runs) | 1/cycle | 1/cycle | ✅ |
+| ALU ELIG→writeback offset (P2); stamped span `commit − issue_cycle` | 8; 4 | 8; 4 | ✅ |
+| A1 RAW ALU→ALU (stamp diff = ELIG diff) | 10 | 10 | ✅ |
+| A2 RAW MUL→ALU (4-lane drain tail, `6 + ExecLat(4+7)`) | 17 | 17 | ✅ |
+| A3 RAW DIV→ALU (`INT_MIN/1` → K = 272, reserved-slot drain @E+279) | 281 | 281 | ✅ |
+| A4 WAW hold; final `x5` (no reorder) (`10/2` → K = 48, opportunistic drain @E+55) | 57; ADD-last | 57; ADD-last | ✅ |
+| A5 WAR not tracked (stamp diff) | 1 | 1 | ✅ |
+| A8 second-divide issue (serialized end-to-end on the single-slot unit, `INT_MIN/1`; busy falls with the drain, travel window 5) | ≥ 272 (≈ K + 8 = 280, operand-dependent) | 280 | ✅ |
+| B2 forward-taken redirect (stamp diff from the op ahead of the branch) | 13 (`T+12` from the branch) | 13 | ✅ exact |
+| B3 JAL correct, target behind the shadow (stamp diff) | 7 (`T+7`) | 7 | ✅ exact |
+| B4 JALR always-mispredict redirect | 12 (`T+12`) | 12 | ✅ exact |
 | B-loop predictions / mispred / flush | 5 / 1 / 1 | 5 / 1 / 1 | ✅ |
 | P5.1 front end, LD/ST accept → cache accepts | 13 | 13 | ✅ exact |
 | C1 coalesced-**hit** cmd → writeback request (`N+11`) | 12 | 12 | ✅ exact |
@@ -2324,11 +2459,20 @@ cycle alone. Highlights, with measured actuals:
 | C5b written-around store: external reads; MSHRs allocated | 0; 0 | 0; 0 | ✅ |
 | C5c `read_screen_hold_cycles`, minimal store→load pair | 0 | 0 | ✅ |
 | C6 5th distinct miss stalls `MSHR_FULL`; one read per unique line | yes; yes | yes; yes | ✅ |
+| D1 cold miss, the load's stamp / arbiter commit / dependent's stamp (banked) | 8 / 67 / 73 | 8 / 67 / 73 | ✅ exact |
 | D1 cold miss, LD/ST accept → arbiter commit (banked) | 59 | 59 | ✅ exact |
-| D1 dependent issue after the gather writeback | commit+1 | commit+1 | ✅ |
-| E1 single-TMMA completion from idle (`T=4`) | 68 | 68 | ✅ exact (re-derived post-staging-buffer, then after the `L`, accumulate-RMW, input-stage and decide/act changes — see resolution 8 — and the front end's `T=4`) |
-| E4(b) `TMEMRD` unit-accept after the `TWAIT` drain / stamped commit−issue span | `C+4`; 4 | `C+4`=72; 4 | ✅ |
-| E5 first post-`TWAIT` dependent issue | `C+4` | `C+4`=72 | ✅ |
+| D1 dependent judged after the gather writeback | commit+2 (stamped commit+6) | commit+6 stamped | ✅ |
+| E1 single-TMMA completion from idle (`E=4`, `A=8`) | 70 | 70 | ✅ exact (chain anchored on the accept; the flagged hops are E-a/E-b, see resolution 8) |
+| E4(a) `TMEMRD` behind a `TMMA`, counter-ungated: stamp / span | `ELIG(TMMA)+5` = 9; 4 | 9; 4 | ✅ |
+| E4(b) `TMEMRD` unit-accept after the `TWAIT` drain / stamped commit−issue span | `C+6`; 4 | `C+6`=76; 4 | ✅ |
+| E5 first post-`TWAIT` dependent stamp | `C+6` | `C+6`=76 | ✅ |
+| F1 (the `CSRRS`-led shape: `T_br = CSRRS+10 = 14`) if A / if B / else C / next stamps | 30 / 31 / 51 / 59 | 30 / 31 / 51 / 59 | ✅ exact |
+| F1 flushes / mispredicts / predictions | 2 / 0 / 2 | 2 / 0 / 2 | ✅ |
+| F2 instrumented next / bare next stamps; overhead | 32 / 24; 8 | 32 / 24; 8 | ✅ exact |
+| F1 negative control (uniform condition, `CSRRS`-led): next stamp; vs F2 | 41; +9 | 41; +9 | ✅ exact |
+| F3 (`CSRRS`-led) inner_if / outer_else / next stamps; flushes | 43 / 90 / 98; 4 | 43 / 90 / 98; 4 | ✅ |
+| F5 iter-2 body − iter-1 body; next − iter-2 body | 34; 29 | 34; 29 | ✅ exact |
+| F5-multi exit-merge tail, N=1 / N=2 | 29 / 30 | 29 / 30 | ✅ exact |
 
 **Where the memory numbers come from.** The Group C rows are the subsystem
 harness's milestones at the one-beat anchor; its cycle origin coincides with this
@@ -2343,9 +2487,11 @@ accept: client face 14, external read 18, write-through 27, hit writeback reques
 28, miss writeback request 50 — the last two under the same
 one-less-than-readable convention. The cadence rows are
 `test_coalescer_two_slot.cpp`'s. D1 is the full-pipeline run: the load's stamped
-`issue_cycle` (its unit accept) 6, its arbiter commit 65, the dependent's stamped
-`issue_cycle` 68 — none of them ALU-depth-dependent: the load's clear is driven
-by the gather writeback, and the dependent's stamp is its own unit accept.
+`issue_cycle` (its unit accept) 8, its arbiter commit 67, the dependent's stamped
+`issue_cycle` 73 — none of them ALU-depth-dependent: the load's clear is driven
+by the gather writeback, and the dependent's stamp is its own unit accept, four
+issue-path edges after the evaluation that admitted it (which is itself two
+cycles after the commit).
 
 **What is still derivation-only.** C4a and C4b are not measured as whole traces
 — their structural facts (one external read per line, chain order, the
@@ -2398,12 +2544,12 @@ counters are cited only where a scenario calls them out.
 | C5c | external write admitted before the external read (`C+N+10` vs `C'+5`); MSHRs allocated=1 with nothing pinned; `read_screen_hold_cycles`=0 on this shape; post-store load value |
 | C6 | `MSHR_FULL` stall window (act → the first drain's release + 1); one external read per unique line |
 | C7 | the hit path refused for the occupant's `N`; the `line_port_wait_*` counter of whichever path lost ≥ 1; priority not re-decided after the rank's load |
-| D1 | dependent issue cycle = arbiter commit + 1; clear-via-gather (not a fixed offset); front end = 13 of the total |
+| D1 | dependent judged eligible at arbiter commit + 2 (stamped commit + 6); clear-via-gather (not a fixed offset); front end = 13 of the total |
 | D2 | `fixed_writeback_preempted_cycles≥1`; `total_cycles` +1; frozen-cycle issue gap |
 | E1 | absolute `TMMA` completion cycle from idle (`tensor_mma_count` delta) |
 | E2, E3 | relative completion spacing/identity — covered by the dedicated tensor suite, not re-added here |
-| E4 | `TMEMRD` stamped `issue_cycle` ((a) `TMMA_issue+3`, counter-ungated; (b) completion+4 behind the `TWAIT` drain); `commit_cycle - issue_cycle` (ordinary ALU offset); `tmemrd_parity_gate_cycles == 0` in both (neither read falls inside an accumulate window, §4.3 gate inert) |
-| E5 | first post-`TWAIT` dependent op's stamped `issue_cycle` (= completion+4) |
+| E4 | `TMEMRD` stamped `issue_cycle` ((a) `ELIG(TMMA)+5`, counter-ungated; (b) completion+6 behind the `TWAIT` drain); `commit_cycle - issue_cycle` (ordinary ALU offset); `tmemrd_parity_gate_cycles == 0` in both (neither read falls inside an accumulate window, §4.3 gate inert) |
+| E5 | first post-`TWAIT` dependent op's stamped `issue_cycle` (= completion+6) |
 | E6 | SMEM grant/fill-window timing (`tensor_stream_smem_blocked_cycles`) — covered by the dedicated `test_smem_stream_arbitration.cpp` suite, not re-added here |
 
 ---
@@ -2413,38 +2559,62 @@ counters are cited only where a scenario calls them out.
 Each was a point where the spec under-determines a sub-cycle boundary and the
 reference **fixed a choice**. Status after running the comparison:
 
-1. **First-issue cycle (P1).** **RESOLVED — matched.** Measured scheduler-issue
-   of the first instruction = 4 (stamped `issue_cycle` 6): fetch @1, the fetch
-   register @2, the decode rank @3, the buffer @4 — the front end's three
-   registered edges (§4.2). The reference's absolute cycles are derived from
-   that anchor.
+1. **First-issue cycle and the anchor (P1).** **RESOLVED — matched.** The
+   first instruction is judged at ELIG 4 and its stamped `issue_cycle` is 8:
+   fetch @1, the fetch register @2, the decode rank @3, the buffer @4 — the
+   front end's three registered edges (§4.2) — then the issue stage's SELECT
+   @5, ACT @6, the face @7 and the unit accept @8 (§4.3). **The anchor of every
+   absolute cycle here is the ELIG cycle**, the evaluation whose verdict the
+   pick consumes; the stamped cycle sits four registered edges behind it.
+   Relative to a machine whose scan, pick and face were a single cycle, three
+   things sit later on the axis and nothing else does: the two extra ranks
+   on the issue path (SELECT and ACT, so every stamp and every unit-relative
+   event is `+2` from its ELIG), and the writeback arbiter's registered
+   committed pulse ahead of the scoreboard's own latch, which puts a
+   dependent's evaluation at `consume + 2` rather than `consume + 1`
+   (§4.7/§8 — the RAW gaps in Group A are `+3` from a single-cycle
+   scan's, the redirect distances in Groups B and F `+2`, and a
+   correct-resolve spacing `+1`, because the shadow is consumed by the pick
+   rather than re-judged by the scan). Everything anchored on a unit's accept
+   cycle — the whole of P5, Group C, the E-group chain from the orchestrator's
+   accept — is untouched by the depth of the issue stage. The lone-warp
+   streaming cadence (3 of 5) follows from the same two facts: the capacity
+   gate reads committed occupancy and the pop lands at the SELECT edge, so
+   the judged head is counted for one cycle longer than a same-cycle pop
+   would count it. All of it is measured exactly (`RefTrace calibration`).
 4. **Non-pipelined divide structural-hazard gate (A8).** **RESOLVED — matched
    (mechanism updated for the no-overlap narrow divide).** The scheduler
    blocks a second DIV on the divide unit's backward busy signal
    (`current_busy()`, **full occupancy** — held from accept until the buffered
    result drains through the writeback port, §4.6) plus a travel window
-   `kDivideTravelWindow = 3` (the issue→accept transit before `busy_` is
-   observable; derivation: issue @N → opcoll pull @N+1 → accept sets `busy_`
-   @N+2 → observable @N+3, so the window is exactly 3). For the pinned
-   worst-case operands (`INT_MIN/1`, `K = 272`) the second divide issues at
-   ≈ `issue + 278`; the test asserts the serialization as a lower bound
-   (`≥ kDivideWorstCompute = 272`) because the latency is operand-dependent.
-   Two same-unit divides serialize end-to-end on the single-slot unit.
+   `kDivideTravelWindow = 5` (the ELIG→accept transit before `busy_` is
+   observable; derivation: ELIG @E → pick @E+1 → ACT @E+2 → face @E+3 →
+   accept sets `busy_` @E+4 → readable by the ELIG rank @E+5, so the
+   evaluations `E+1 … E+4` are refused by the window and every later one by
+   the wire). For the pinned worst-case operands (`INT_MIN/1`, `K = 272`)
+   the busy wire falls with the reserved-slot drain at `E + 279` and reads
+   clear at `E + 280`, which is the evaluation that admits the second
+   divide: measured stamps 280 apart (`K + 8`); the test asserts the
+   serialization as a lower bound (`≥ kDivideWorstCompute = 272`) because
+   the latency is operand-dependent. Two same-unit divides serialize
+   end-to-end on the single-slot unit.
 
    **Divide reserved-slot vs opportunistic drain (A3/A4).** **RESOLVED —
    matched.** The decoupled writeback preserves the early-exit drain timing
    for the single-warp/idle-port reference traces: a `K`-cycle divide loads
-   its completion slot at `issue + 4 + K` and, with an idle port, drains
-   OPPORTUNISTICALLY the moment the slot is occupied
-   (`arbiter_consume = issue + 5 + K`). A4 (`K=48`) drains @issue+53 (early,
-   far before its reserved slot @issue+277), giving the WAW spacing 54. A3
-   (`K=272`, the worst case) has no opportunistic window — the result is due
-   at its reserved slot the instant it appears, draining @issue+277, giving
-   the RAW spacing 278. The seed/deadline constant
-   (`kDeadlineOffset = kDivideWorstCompute + 2 = 274`, the accept→reserved-
-   slot logical-clock offset) was derived cycle-by-cycle and cross-checked at
-   both endpoints (K=24 → 248 slots of opportunistic window; K=272 → due at
-   load). The measured A3/A4 cycles match the hand-derivation exactly.
+   its completion slot at `E + 6 + K` (accept `E+4`, compute occupancy
+   `K + 2`, the push stage) and, with an idle port, drains OPPORTUNISTICALLY
+   the moment the slot is occupied (`arbiter_consume = E + 7 + K`); the
+   dependent is judged two cycles after that (P3), so the spacing is
+   `K + 9`. A4 (`K=48`) drains @E+55 (early, far before its reserved slot
+   @E+279), giving the WAW spacing 57. A3 (`K=272`, the worst case) has no
+   opportunistic window — the result is due at its reserved slot the instant
+   it appears, draining @E+279, giving the RAW spacing 281. The seed/deadline
+   constant (`kDeadlineOffset = kDivideWorstCompute + 2 = 274`, the
+   accept→reserved-slot logical-clock offset) is derived cycle-by-cycle and
+   cross-checked at both endpoints (K=24 → 248 slots of opportunistic
+   window; K=272 → due at load). The measured A3/A4 cycles match the
+   hand-derivation exactly.
 2, 3. **Memory miss latency (P5's cache↔memory edges).** **RESOLVED — the
    schedule is normative now, and it matches.** §5.3's controller schedule and
    §5.6.1's screen warm-up pin what used to be estimated: the MSHR file acts at
@@ -2590,8 +2760,9 @@ reference **fixed a choice**. Status after running the comparison:
    35 → 36) and, uniquely among these changes, one genuine extra *hop*: the
    fill's decide/act split, which separates the decision from its first read
    and moves residency (not admission) one cycle later. Together those land on
-   **67**, which is what `RefTrace E1` asserts today, with `RefTrace E2`/`E3`
-   (doc E4/E5) chaining off the same `C` at `C+4 = 71`. That agreement is
+   `A + 62` for an accept at `A` — **70** at the ELIG anchor (`E = 4`,
+   `A = 8`), which is what `RefTrace E1` asserts, with `RefTrace E2`/`E3`
+   (doc E4/E5) chaining off the same `C` at `C+6 = 76`. That agreement is
    real but was *not* obtained blind, so flags E-a and E-b are recorded as
    **consistent with the simulator**, not as independently resolved by it;
    the original blind match on the pre-buffer chain remains the stronger

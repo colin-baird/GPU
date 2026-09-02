@@ -398,38 +398,48 @@ TEST_CASE("WarpScheduler: a TWAIT-parked warp issues one cycle after the tensor 
           "[scheduler][tensor][scoreboard][timing]") {
     // §8's clear timing, read through the one gate the outstanding-tensor
     // counter drives: `TWAIT imm` is ineligible while the counter is `> imm`.
-    // The counter is REGISTERED, so a completion on cycle N frees the warp on
-    // N+1. §8 additionally holds that a writeback stall on cycle N does not
+    // The counter is REGISTERED and the issue stage judges it in its ELIG rank
+    // one cycle before the SELECT rank that acts on the verdict (spec sec 4.3),
+    // so a completion on cycle N frees the warp at ELIG N+1 and issues it on
+    // N+2. §8 additionally holds that a writeback stall on cycle N does not
     // move that: the scoreboard commits un-gated, so the decrement lands on N
     // regardless, and the scheduler — which is frozen on N and would not have
-    // issued there anyway — issues on N+1 exactly as in the unstalled case.
+    // issued there anyway — issues on N+2 exactly as in the unstalled case.
     //
-    // Deferring the decrement into the unfreeze would deliver it on N+1 and
-    // make it visible on N+2, costing the warp a cycle. That is the only
-    // difference between the two runs below, and it is a full cycle wide.
+    // Deferring the decrement into the unfreeze would deliver it a cycle later
+    // and push the issue to N+3. That is the only difference between the two
+    // runs below, and it is a full cycle wide.
 
-    // Reference: no stall. Find the issue cycle.
+    // Reference: no stall. Find the completion and the issue cycle.
     uint64_t clean_issue_cycle = 0;
+    uint64_t clean_completion_cycle = 0;
     {
         TwaitObserver obs;
         for (uint64_t cycle = 1; cycle <= kCycleBudget; ++cycle) {
             obs.run_cycle(false);
+            if (clean_completion_cycle == 0 &&
+                obs.scoreboard.current_outstanding_tensor(0) == 0) {
+                clean_completion_cycle = cycle;
+            }
             if (obs.stats.total_instructions_issued == 1) {
                 clean_issue_cycle = cycle;
                 break;
             }
-            REQUIRE(obs.scheduler->current_diagnostics()[0]
-                    == SchedulerIssueOutcome::AT_TWAIT);
+            // The SELECT rank consumes the verdict its ELIG rank registered
+            // the cycle before, so the very first cycle carries the reset
+            // verdict (no candidate had been judged yet) rather than the gate.
+            if (cycle > 1) {
+                REQUIRE(obs.scheduler->current_diagnostics()[0]
+                        == SchedulerIssueOutcome::AT_TWAIT);
+            }
         }
-        REQUIRE(clean_issue_cycle > 1);
-        // The completion landed the cycle before — the counter was still
-        // nonzero on every earlier cycle, which is what held the warp.
+        REQUIRE(clean_completion_cycle > 1);
         REQUIRE(obs.scoreboard.current_outstanding_tensor(0) == 0);
+        // Two registered ranks between the counter's commit and the issue.
+        REQUIRE(clean_issue_cycle == clean_completion_cycle + 2);
     }
 
-    // The completion cycle is the one immediately before the issue: the
-    // counter's visibility is what releases the warp.
-    const uint64_t completion_cycle = clean_issue_cycle - 1;
+    const uint64_t completion_cycle = clean_completion_cycle;
     // The collision has to be raised on the cycle before the one it freezes.
     REQUIRE(completion_cycle > 1);
 
@@ -443,8 +453,10 @@ TEST_CASE("WarpScheduler: a TWAIT-parked warp issues one cycle after the tensor 
         INFO("cycle " << cycle);
         REQUIRE_FALSE(frozen);
         REQUIRE(obs.stats.total_instructions_issued == 0);
-        REQUIRE(obs.scheduler->current_diagnostics()[0]
-                == SchedulerIssueOutcome::AT_TWAIT);
+        if (cycle > 1) {
+            REQUIRE(obs.scheduler->current_diagnostics()[0]
+                    == SchedulerIssueOutcome::AT_TWAIT);
+        }
         REQUIRE(obs.scoreboard.current_outstanding_tensor(0) == 1);
     }
 
@@ -455,11 +467,19 @@ TEST_CASE("WarpScheduler: a TWAIT-parked warp issues one cycle after the tensor 
     REQUIRE(obs.stats.total_instructions_issued == 0);
     REQUIRE(obs.scoreboard.current_outstanding_tensor(0) == 0);
 
-    // The very next cycle, running: the warp issues — the same cycle the
-    // clean run issued on, so the freeze cost it nothing.
+    // The unfreeze cycle: the ELIG rank reads the committed zero and admits
+    // the TWAIT, while the SELECT rank is still consuming the verdict the
+    // freeze held.
+    REQUIRE_FALSE(obs.run_cycle(/*collide=*/false));
+    REQUIRE(obs.stats.total_instructions_issued == 0);
+    REQUIRE(obs.scheduler->current_diagnostics()[0]
+            == SchedulerIssueOutcome::AT_TWAIT);
+
+    // One cycle later the SELECT rank picks it — the same cycle the clean run
+    // issued on, so the freeze cost it nothing.
     REQUIRE_FALSE(obs.run_cycle(/*collide=*/false));
     REQUIRE(obs.stats.total_instructions_issued == 1);
-    REQUIRE(completion_cycle + 1 == clean_issue_cycle);
+    REQUIRE(completion_cycle + 2 == clean_issue_cycle);
 }
 
 // ---------------------------------------------------------------------------

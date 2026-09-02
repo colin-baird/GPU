@@ -243,15 +243,15 @@ TEST_CASE("TensorOrchestrator: two warps' TMMAs complete in issue (arrival) orde
 
     // Exactly two TMMAs completed, and the raw completion-cycle list agrees
     // with the TWAIT-based release cycles (two independent instruments on
-    // the same events). The scheduler's TWAIT eligibility check reads the
-    // scoreboard's COMMITTED counter (a registered read), so the earliest a
-    // warp can be observed issuing its now-eligible TWAIT is the cycle
-    // AFTER the completion that cleared the counter -- release == completion
-    // + 1, not completion itself.
+    // the same events). The TWAIT eligibility check reads the scoreboard's
+    // COMMITTED counter in the issue stage's ELIG rank, one cycle after the
+    // completion that cleared it, and the SELECT rank acts on that verdict
+    // the cycle after (spec sec 4.3) -- so release == completion + 2, never
+    // the completion cycle itself.
     auto completions = tmma_completion_cycles(r);
     REQUIRE(completions.size() == 2);
-    REQUIRE(completions[0] + 1 == *release0);
-    REQUIRE(completions[1] + 1 == *release1);
+    REQUIRE(completions[0] + 2 == *release0);
+    REQUIRE(completions[1] + 2 == *release1);
 }
 
 TEST_CASE("TensorOrchestrator: completion order follows arrival order, not warp id",
@@ -534,10 +534,10 @@ TEST_CASE("TensorOrchestrator: a warp's counter is independent of another warp's
 
     // Warp 0 is queued first (lower id issues first) -> its single TMMA is
     // the FIRST completion in the whole run, and its TWAIT release lines up
-    // with that first completion (+1, registered scoreboard read -- see the
-    // first test in this file) -- NOT with warp 1's last (4th) completion.
-    REQUIRE(*release0 == completions.front() + 1);
-    REQUIRE(*release1 == completions.back() + 1);
+    // with that first completion (+2 across the ELIG and SELECT ranks -- see
+    // the first test in this file) -- NOT with warp 1's last (4th) completion.
+    REQUIRE(*release0 == completions.front() + 2);
+    REQUIRE(*release1 == completions.back() + 2);
     REQUIRE(*release0 < *release1);
 }
 

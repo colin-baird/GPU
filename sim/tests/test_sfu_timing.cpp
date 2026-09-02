@@ -3,7 +3,7 @@
 // These bind the timing claims that the pre-rework TLookupUnit tests in
 // test_timing_components.cpp do NOT already cover:
 //   - lane-count scaling of the per-warp occupancy and writeback offset,
-//   - the writeback-bitmap length invariant (DIV's 277 dominates -> 278),
+//   - the writeback-bitmap length invariant (DIV's 279 dominates -> 280),
 //   - the per-function instruction-stat mapping (TLOOKUP -> [0], SFU -> [fid]),
 //   - stat accounting gated at commit() (once per accept / per busy cycle).
 //
@@ -79,41 +79,45 @@ TEST_CASE("SfuUnit: 4-lane config occupies 16 cycles (not the default 24)", "[ti
 }
 
 TEST_CASE("SfuUnit: issue->writeback offset scales with lane count", "[timing][sfu]") {
-    // Offset = occupancy + 2 (the two remaining REGISTERED forward edges).
+    // Offset = occupancy + kIssuePathEdges: the four REGISTERED edges of the
+    // issue path (evaluate -> select -> act -> operand collect -> unit accept,
+    // spec sec 4.3) carry the reservation from the evaluation cycle the
+    // scheduler anchors on to the unit's accept, and the occupancy already
+    // ends at the arbiter's face.
     REQUIRE(compute_issue_to_writeback_offset(
-                ExecUnit::SFU, kMulPipelineStages, kNumMultiplyLanes, 2) == 26u);
+                ExecUnit::SFU, kMulPipelineStages, kNumMultiplyLanes, 2) == 28u);
     REQUIRE(compute_issue_to_writeback_offset(
-                ExecUnit::SFU, kMulPipelineStages, kNumMultiplyLanes, 4) == 18u);
+                ExecUnit::SFU, kMulPipelineStages, kNumMultiplyLanes, 4) == 20u);
     // Raw TLOOKUP shares the unified pipeline, so its offset is the SFU offset,
-    // 26 at the default.
-    REQUIRE(compute_issue_to_writeback_offset(ExecUnit::SFU) == 26u);
+    // 28 at the default.
+    REQUIRE(compute_issue_to_writeback_offset(ExecUnit::SFU) == 28u);
 }
 
 // ---------------------------------------------------------------------------
 // Writeback-bitmap length invariant (spec §4.6/§4.7: DIV reserves at issue +
-// (kDivideWorstCompute + 5) = 277 — the two issue-path edges to the face, the
+// (kDivideWorstCompute + 7) = 279 — the four issue-path edges to the face, the
 // worst-case K+2 compute occupancy of the 8-group narrow schedule (SELECT
 // cycle included), the PUSH completion stage, and the edge to the arbiter —
-// so 277+1 dominates and the circular bitmap length is 278; the SFU offset is
-// 26 at the default 2 lanes and 42 at its widest (1 lane: 32 groups + 8 + 2),
+// so 279+1 dominates and the circular bitmap length is 280; the SFU offset is
+// 28 at the default 2 lanes and 44 at its widest (1 lane: 32 groups + 8 + 4),
 // so no legal lane count reaches the DIV reservation. A regression that let the
 // SFU offset set the length would change this.
 // ---------------------------------------------------------------------------
 TEST_CASE("SfuUnit: writeback bitmap length is DIV-dominated", "[timing][sfu]") {
     REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes, 2) ==
-            kDivideWorstCompute + 6);
-    REQUIRE(kWritebackBitmapLen == kDivideWorstCompute + 6);
+            kDivideWorstCompute + 8);
+    REQUIRE(kWritebackBitmapLen == kDivideWorstCompute + 8);
     // SFU's reservation is strictly below the DIV reservation, so it cannot set
     // the length.
     REQUIRE(compute_issue_to_writeback_offset(
                 ExecUnit::SFU, kMulPipelineStages, kNumMultiplyLanes, 2) <
             compute_issue_to_writeback_offset(
                 ExecUnit::DIVIDE, kMulPipelineStages, kNumMultiplyLanes, 2));
-    // The narrowest legal SFU (1 lane, 32 groups + 8 = offset 42) is still far
+    // The narrowest legal SFU (1 lane, 32 groups + 8 = offset 44) is still far
     // below DIV, so the length is lane-count-invariant across the divisors of
     // WARP_SIZE.
     REQUIRE(compute_issue_to_writeback_offset(
-                ExecUnit::SFU, kMulPipelineStages, kNumMultiplyLanes, 1) == 42u);
+                ExecUnit::SFU, kMulPipelineStages, kNumMultiplyLanes, 1) == 44u);
     REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes, 1) ==
             compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes, 2));
     REQUIRE(compute_writeback_bitmap_len(kMulPipelineStages, kNumMultiplyLanes, 2) ==

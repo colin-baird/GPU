@@ -44,7 +44,7 @@ constexpr uint32_t kExecUnitCount = 8;  // ALU..COPY
 // (groups with no active lane are skipped at zero cost; a warp with no
 // active group degenerates to K = 3). The divide DOES reserve a WORST-CASE
 // writeback slot at issue + kIssueToWritebackOffset[DIVIDE]
-// (= kDivideWorstCompute + 5 — the worst-case K+2 compute occupancy incl.
+// (= kDivideWorstCompute + 7 — the four issue-path edges, then the worst-case K+2 compute occupancy incl.
 // the accept/face cycle and the operand SELECT cycle, plus the completion
 // PUSH stage, plus the remaining
 // registered edge to the arbiter), exactly as a fixed-latency unit does: the
@@ -167,26 +167,31 @@ constexpr std::array<uint32_t, kExecUnitCount> kUnitIterationLatency = [] {
 }();
 
 // Issue -> writeback distance per unit, in cycles for the default
-// configuration. Every forward edge on the scheduler->opcoll->unit->arbiter
-// path is REGISTERED, contributing 3 cycles of pipeline depth across the
-// chain. The live scheduler uses compute_issue_to_writeback_offset(unit,
-// configured_mul_depth); this default table is retained for tests that
-// explicitly bind the default. TMEMRD runs on the ALU (offset 6, an ordinary
-// GPRF writeback); TMMA/TMEMLD/TMEMZ run on the TENSOR orchestrator, which is
-// entirely off-arbiter (spec sec 4.6.1, 4.7) and reserves NO GPRF bitmap slot
-// (offset 0) — its completion timing is governed by the orchestrator's own
-// stream/FIFO schedule, not a reserved-slot offset.
+// configuration, anchored at the ISSUE STAGE'S EVALUATION CYCLE (the cycle the
+// §4.3 scan judges the candidate). The issue stage is three registered ranks
+// deep -- eligibility, selection, action -- and the dispatch face stands four
+// registered edges after the evaluation (evaluate -> select -> act/issue face
+// -> operand collect -> unit accept), so every offset below is those edges
+// plus the unit's own datapath depth. The live scheduler uses
+// compute_issue_to_writeback_offset(unit, configured_mul_depth); this default
+// table is retained for tests that explicitly bind the default. TMEMRD runs on
+// the ALU (offset 8, an ordinary GPRF writeback); TMMA/TMEMLD/TMEMZ run on the
+// TENSOR orchestrator, which is entirely off-arbiter (spec sec 4.6.1, 4.7) and
+// reserves NO GPRF bitmap slot (offset 0) -- its completion timing is governed
+// by the orchestrator's own stream/FIFO schedule, not a reserved-slot offset.
+constexpr uint32_t kIssuePathEdges = 4;   // evaluate -> select -> act -> opcol -> accept
+
 constexpr std::array<uint32_t, kExecUnitCount> kIssueToWritebackOffset = [] {
     std::array<uint32_t, kExecUnitCount> t{};
-    t[exec_unit_index(ExecUnit::ALU)]      = 6;                      // 3 pipe stages + 3
-                                                                     // REGISTERED edges
-                                                                     // (the RTL EX0/EX1/
-                                                                     // EX2/EX3 shape)
-    t[exec_unit_index(ExecUnit::MULTIPLY)] =                         // (stages-1) + 3
-        kMulPipelineStages + 2 +                                     //   + lane-drain tail:
+    t[exec_unit_index(ExecUnit::ALU)]      = 8;                      // 3 pipe boundaries + 4
+                                                                     // issue-path edges + the
+                                                                     // unit->arbiter edge (the
+                                                                     // RTL EX0/EX1/EX2/EX3 shape)
+    t[exec_unit_index(ExecUnit::MULTIPLY)] =                         // stages + 4
+        kMulPipelineStages + kIssuePathEdges +                       //   + lane-drain tail:
         (compute_multiply_drain_groups(kNumMultiplyLanes) - 1);      //   last group enters
                                                                      //   (groups-1) late
-    t[exec_unit_index(ExecUnit::DIVIDE)]   = kDivideWorstCompute + 5; // worst-case
+    t[exec_unit_index(ExecUnit::DIVIDE)]   = kDivideWorstCompute + 7; // worst-case
                                                                      // reserved slot;
                                                                      // exact
                                                                      // derivation at
@@ -195,8 +200,8 @@ constexpr std::array<uint32_t, kExecUnitCount> kIssueToWritebackOffset = [] {
                                                                      // DIVIDE case
                                                                      // below
     t[exec_unit_index(ExecUnit::LDST)]     = 0;                      // never reserves
-    t[exec_unit_index(ExecUnit::SFU)]      =                         // occupancy + 2
-        compute_sfu_occupancy(kNumSfuLanes) + 2;                     //   (= 24 + 2 = 26)
+    t[exec_unit_index(ExecUnit::SFU)]      =                         // occupancy + 4
+        compute_sfu_occupancy(kNumSfuLanes) + kIssuePathEdges;       //   (= 24 + 4 = 28)
     t[exec_unit_index(ExecUnit::SYSTEM)]   = 0;                      // no writeback
     t[exec_unit_index(ExecUnit::TENSOR)]   = 0;                      // off-arbiter
                                                                      // orchestrator;
@@ -217,38 +222,38 @@ inline constexpr uint32_t compute_issue_to_writeback_offset(
         case ExecUnit::ALU:
             // The ALU is a 4-stage pipeline (EX0 broadcast/decode, EX1 lane
             // compute, EX2 select/reduce, EX3 resolve/writeback — spec sec
-            // 4.6): 3 internal stage boundaries + the 3 REGISTERED edges of
-            // the issue path. Fully pipelined — the offset is depth, never
-            // spacing.
-            offset = 6;
+            // 4.6): 3 internal stage boundaries + the 4 REGISTERED edges of
+            // the issue path + the unit->arbiter edge. Fully pipelined — the
+            // offset is depth, never spacing.
+            offset = 3 + kIssuePathEdges + 1;
             break;
         case ExecUnit::MULTIPLY:
             // The last of the ceil(WARP_SIZE/lanes) lane-groups enters the
             // multiply pipeline (groups - 1) cycles after accept, so the
             // full-warp result completes that much after a warp-wide unit's
             // stages-deep offset.
-            offset = multiply_pipeline_stages + 2 +
+            offset = multiply_pipeline_stages + kIssuePathEdges +
                      (compute_multiply_drain_groups(num_multiply_lanes) - 1);
             break;
         case ExecUnit::SFU:
-            // The SFU reserves a writeback slot at issue + (occupancy + 2): the
-            // runtime per-warp occupancy plus the two remaining REGISTERED
-            // forward edges. Structural relationship preserved from the pre-
-            // rework TLOOKUP (occupancy + 2). See compute_sfu_occupancy.
-            offset = compute_sfu_occupancy(num_sfu_lanes) + 2;
+            // The SFU reserves a writeback slot at issue + (occupancy + 4): the
+            // runtime per-warp occupancy plus the four REGISTERED issue-path
+            // edges (the occupancy already ends at the arbiter's face). See
+            // compute_sfu_occupancy.
+            offset = compute_sfu_occupancy(num_sfu_lanes) + kIssuePathEdges;
             break;
         case ExecUnit::DIVIDE:
             // The divide reserves a WORST-CASE writeback slot at issue so it
             // never preempts a fixed unit; an early-finished result drains
             // opportunistically (or here at the latest) from the unit's
-            // single completion buffer. Derivation (issue @L): the face
-            // accepts at L+2 (two registered issue-path edges), compute
+            // single completion buffer. Derivation (evaluate @L): the face
+            // accepts at L+4 (the four registered issue-path edges), compute
             // occupies K+2 cycles including the face and the operand SELECT
             // cycle (K = per-group INIT + iterations + FIXUP, summed over
             // active groups), the PUSH stage loads the completion buffer at
-            // L+K+4, and the arbiter can consume it from L+K+5 — so the
-            // worst case is kDivideWorstCompute + 5. See divide_unit.h.
-            offset = kDivideWorstCompute + 5;
+            // L+K+6, and the arbiter can consume it from L+K+7 — so the
+            // worst case is kDivideWorstCompute + 7. See divide_unit.h.
+            offset = kDivideWorstCompute + 3 + kIssuePathEdges;
             break;
         case ExecUnit::TENSOR:
             // The TENSOR orchestrator (TMMA/TMEMLD/TMEMZ) is entirely

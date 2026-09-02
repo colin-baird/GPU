@@ -16,7 +16,8 @@ namespace gpu_sim {
 
 // Forward decls. The scheduler retains a non-owning pointer to LdStUnit so it
 // can read the REGISTERED FIFO-occupancy accessors (current_fifo_size /
-// current_fifo_total_pushes for the global path, the shared FIFO's capacity
+// current_fifo_total_pushes / current_fifo_entries_opening for the global
+// path, the shared FIFO's capacity
 // for the shared path, whose population is counted against the
 // SharedMemoryUnit's completion total) for the LDST issue gates. Unit availability for
 // fixed-latency units is predicted scheduler-side from issue history
@@ -109,9 +110,10 @@ public:
     void reset() override;
 
     // Panic flush hook. Called from TimingModel::tick() at the commit-phase
-    // boundary when the panic signal becomes active. Currently delegates to
-    // reset(); kept as a separate name so the call site reads as a
-    // panic-cascade event rather than a state reset.
+    // boundary when the panic signal becomes active: reset(), plus the
+    // round-robin pointer rewound to 0 -- the flush is the one event besides
+    // reset that rewinds the issue pointer, while the fetch pointer, outside
+    // the cascade, keeps running (spec sec 4.8.1).
     void flush();
 
     // TimingModel calls this once at construction with the scoreboard,
@@ -186,14 +188,14 @@ public:
     void set_shared_mem_unit(const SharedMemoryUnit* smem) { smem_unit_ = smem; }
     // Fast-path SHLD schedule constants (0 disables the reserved-writeback
     // path entirely, the unit-test default). TimingModel computes both from
-    // config. wb_offset is the reserved issue->writeback distance, which is
-    // exactly the fast-path completion distance: the pop distance below +
-    // drain (bram latency + the fast LOAD's WARP_SIZE/num_banks phases + the
-    // read network's cut) + result present (1) = 14 at the default geometry
-    // (spec sec 4.3/4.7); there is no hold margin and the unit holds
-    // nothing. pop_offset is the issue->unit-pop distance (issue->accept (2)
-    // + the addr-gen beats and their drain cycle (5) + the push (1) + the
-    // scratchpad's admission (1) = 9 at defaults), used
+    // config. wb_offset is the reserved evaluate->writeback slot the bitmap
+    // claims (14 at the default geometry, spec sec 4.3/4.7) -- AS BUILT it
+    // is two cycles before the fast-path completion (16): the hardware
+    // derives both constants as if anchored at its act rank, so a reserved
+    // load lands after its slot and retires through the preempting drain,
+    // and the unit holds nothing. pop_offset is the evaluate->unit-pop
+    // distance the same derivation gives (9 at defaults; the pop itself
+    // lands at 11), used
     // by the pipelined-reservation predicate: a load whose pop lands after
     // the previous reserved load frees the unit runs the fast path
     // back-to-back without queueing, so the path being non-empty does NOT
@@ -260,10 +262,22 @@ public:
         writeback_bitmap_.next_mut()[bitmap_slot(offset)] = unit;
     }
 
-    // REGISTERED scheduler->opcoll output. current_output() returns the
-    // committed slot; the OperandCollector pulls it at the top of its
-    // evaluate(). evaluate() continues to write next_output_.
+    // REGISTERED scheduler->opcoll output: the ISSUE FACE, standing two
+    // cycles after the selection that produced it (select -> act -> face).
+    // current_output() returns the committed slot; the OperandCollector pulls
+    // it at the top of its evaluate().
     const std::optional<IssueOutput>& current_output() const { return output_.current(); }
+    // The committed SELECT->ACT rank: the record selected last cycle, which
+    // the ACT rank publishes onto the issue face this cycle. Read by the
+    // panic-flush counter compensation (it is one of the three in-flight
+    // slots the flush drops) and by tests that pin the rank timing.
+    const std::optional<IssueOutput>& current_act_output() const { return act_.current(); }
+    // The round-robin pointer's value on the first cycle after launch
+    // (SimConfig::rr_launch_phase, modulo MAX_WARPS). Applied by reset().
+    void set_rr_launch_phase(uint32_t phase) {
+        rr_launch_phase_ = phase % MAX_WARPS;
+        rr_pointer_.initialize(rr_launch_phase_);
+    }
     const std::array<SchedulerIssueOutcome, MAX_WARPS>& current_diagnostics() const {
         return diagnostics_.current();
     }
@@ -293,41 +307,118 @@ public:
     // one, and the round-robin scan reads the staged slot.
     void release_gbarrier();
 
-    // DIV issue->accept->busy-observable travel window, in cycles.
+    // DIV evaluate->accept->busy-observable travel window, in cycles (spec
+    // sec 4.3).
     //
     // DIVIDE is variable-latency, so the scheduler cannot predict its drain
     // with a compile-time countdown; instead it polls the divide unit's
     // backward busy wire (current_busy()). But that wire is not yet observable
-    // for the first few cycles after issue, while the op travels the
-    // REGISTERED forward edges scheduler->opcoll->unit. Derivation (issue at
-    // cycle N):
-    //   N   : scheduler issues; writes next_output_, committed end of N.
-    //   N+1 : opcoll pulls scheduler.current_output(); committed end of N+1.
-    //   N+2 : divide_unit pulls opcoll.current_output(), calls accept(),
-    //         sets busy_.set_next(true); committed end of N+2.
-    //   N+3 : busy_.current() is finally observable true -> the busy gate
+    // while the op travels the REGISTERED edges of the issue path. Derivation
+    // (candidate evaluated at cycle N):
+    //   N   : ELIG judges the candidate.
+    //   N+1 : SELECT picks it; the countdown is armed here.
+    //   N+2 : ACT publishes the issue face (committed end of N+2).
+    //   N+3 : opcoll pulls scheduler.current_output(); committed end of N+3.
+    //   N+4 : divide_unit pulls opcoll.current_output(), calls accept(),
+    //         sets busy_.set_next(true); committed end of N+4.
+    //   N+5 : busy_.current() is finally observable true -> the busy gate
     //         takes over.
-    // So the busy wire is blind during N+1 and N+2 (two cycles). The
-    // unit_busy_[DIVIDE] countdown is decremented at the top of each
-    // evaluate() before the gate check, so arming it to TRAVEL at issue makes
-    // the gate see TRAVEL-1 at N+1, TRAVEL-2 at N+2, TRAVEL-3 at N+3. We need
-    // it >0 at N+1 and N+2 (block) and <=0 at N+3 (hand off to the busy
-    // gate): TRAVEL>=3 and TRAVEL<=3 => TRAVEL == 3. This is the exact value;
-    // it is also the safe value (a smaller window would let a second DIV
-    // reach the single-slot unit before busy is observable, clobbering an
-    // in-flight result).
-    static constexpr uint32_t kDivideTravelWindow = 3;
+    // The window therefore covers the evaluations at N+1..N+4 and hands off
+    // at N+5. The countdown is armed at the SELECT (one cycle after the
+    // evaluation the window counts from) with kDivideTravelWindow - 1 and
+    // decremented at the top of every later evaluate() before the gate reads
+    // it: 4 at N+1, 3 at N+2, 2 at N+3, 1 at N+4, 0 at N+5. Exact and
+    // load-bearing: a smaller window would let a second DIV reach the
+    // single-slot unit before busy is observable, clobbering an in-flight
+    // result.
+    static constexpr uint32_t kDivideTravelWindow = 5;
 
-    // Cycles from a TMEMRD's ISSUE to the cycle it actually reads TMEM: the
-    // two REGISTERED forward edges issue -> operand collect -> the ALU's
-    // first execute stage EX0 (spec sec 7.1 pins the TMEM read to the execute
-    // stage; the row must stand by the EX3 resolve). The lookahead
-    // the parity issue gate projects onto the orchestrator's accumulate-read
-    // schedule.
-    static constexpr uint32_t kTmemrdExecuteLookahead = 2;
+    // Cycles from a TMEMRD's SELECTION to the cycle it actually reads TMEM:
+    // the three REGISTERED edges select -> act/issue face -> operand collect
+    // -> the ALU's first execute stage EX0 (spec sec 7.1 pins the TMEM read
+    // to the execute stage; the row must stand by the EX3 resolve). The
+    // row-parity gate is the one producer term evaluated LIVE in the SELECT
+    // rank (spec sec 4.3), so this is the lookahead it projects onto the
+    // orchestrator's accumulate-read schedule.
+    static constexpr uint32_t kTmemrdExecuteLookahead = 3;
 
 private:
-    bool is_scoreboard_clear(WarpId warp, const DecodedInstruction& d) const;
+    // The fine-grained stall counter a refused verdict credits, beside the
+    // SchedulerIssueOutcome it reports (several outcomes share a code but
+    // not a counter).
+    enum class StallBin {
+        NONE,
+        UNIT_COUNTDOWN,          // scheduler_unit_busy_stall_cycles[unit]
+        WRITEBACK_CONTENTION,    // scheduler_writeback_contention_stall_cycles[unit]
+        LDST_FIFO_FULL,          // scheduler_ldst_fifo_full_stall_cycles
+        SHLD_DEFERRAL,           // smem_wb_reserve_deferral_cycles
+        TENSOR_FIFO_FULL,        // tensor_fifo_full_stall_cycles
+        COPY_FIFO_FULL,          // copy_fifo_full_stall_cycles
+        LSU_OUTSTANDING,         // scheduler_lsu_outstanding_stall_cycles
+        SMEM_STORE_DRAIN         // smem_store_drain_stall_cycles
+    };
+
+    // The ELIG rank's REGISTERED per-warp verdict (spec sec 4.3): the
+    // candidate the SELECT rank may pick next cycle, judged against every
+    // gate this stage owns plus the producer-freed terms as they stood at
+    // the evaluation. The live terms (residency, the barrier planes, the
+    // branch shadow, the TMEMRD row parity) are NOT in it; SELECT reads them
+    // at the point of use.
+    struct IssueVerdict {
+        bool has_entry = false;     // the face held a candidate at all
+        bool eligible = false;      // passed every registered gate
+        uint32_t pc = 0;            // the candidate's PC (a self-check at SELECT)
+        SchedulerIssueOutcome outcome = SchedulerIssueOutcome::BUFFER_EMPTY;
+        StallBin bin = StallBin::NONE;
+        ExecUnit unit = ExecUnit::NONE;   // for the per-unit stall counters
+        bool shld_reserve = false;  // a reservable SHLD whose slot is free
+    };
+
+    // What this cycle's SELECT decided -- record B for the ELIG rank that
+    // runs after it in the same evaluate(). Every stage-owned effect of the
+    // pick is already in the staged registers by then; these are the
+    // WARP-LOCAL facts the popped warp's next entry must be judged against
+    // (the intra-face fold of spec sec 4.3) and the path class the occupancy
+    // margin needs.
+    struct PickEffects {
+        bool valid = false;
+        uint32_t warp = 0;
+        uint32_t set_rd = 0;        // GPRF pending bit armed (0 = none)
+        bool tensor_inc = false;
+        bool copy_inc = false;
+        bool lsu_inc = false;
+        bool path_global = false;
+        bool path_shared = false;
+        bool path_tensor = false;
+        bool path_copy = false;
+    };
+
+    // The three ranks of one evaluate(), in sweep order: ACT publishes last
+    // cycle's selection onto the issue face; SELECT consumes the verdicts
+    // registered last cycle and picks; ELIG judges next cycle's candidates
+    // with the pick's effects already staged.
+    void act_rank();
+    PickEffects select_rank();
+    void elig_rank(const PickEffects& picked);
+    // Credit the stall counters for a warp whose registered verdict refused
+    // it (called at SELECT, once per cycle the refusal stands).
+    void count_verdict_stall(WarpId warp, const IssueVerdict& v);
+    // The spec sec 4.3 occupancy margin: room the candidate must leave in a
+    // FIFO beyond itself. The ELIG rank runs after the pick and reads totals
+    // that already carry it, so the margin reproduces the hardware's
+    // blindness to that concurrent pick rather than covering one of its own:
+    // one entry when the pick is knowable to the hardware's verdict -- it
+    // popped the candidate's own warp (the intra-face fold), or it took this
+    // very path (its increment is exactly the unseen take) -- and two
+    // otherwise.
+    static uint32_t occupancy_margin(bool own_warp, bool pick_took_path) {
+        return (own_warp || pick_took_path) ? 1 : 2;
+    }
+
+    // RAW/WAW against the scoreboard's committed plane, plus one register
+    // (`extra_pending_rd`, 0 = none) this cycle's pick armed for the same warp.
+    bool is_scoreboard_clear(WarpId warp, const DecodedInstruction& d,
+                             uint32_t extra_pending_rd) const;
     static SchedulerIssueOutcome unit_busy_outcome(ExecUnit unit);
 
     // Common tail shared by every issue-consumed arm (BARRIER, GBARRIER, TWAIT,
@@ -361,7 +452,7 @@ private:
     // from the functional model rather than a shadow copy so the scheduler
     // cannot drift from the base actually latched -- TMEMBASE is
     // issue-consumed and at most one instruction issues per cycle, so the base
-    // seen during the eligibility scan is the one this instruction's execute
+    // seen at the selection is the one this instruction's execute
     // will use. Shared by the TMEMRD parity issue gate and the observation-only
     // hazard checker so the two cannot disagree about which row is meant.
     uint32_t resolved_tmem_row(WarpId warp, const DecodedInstruction& d) const;
@@ -445,9 +536,40 @@ private:
     // evaluate() does not mutate next and the gated commit_all() does not
     // flip, so the cycle is genuinely frozen.
 
-    // Round-robin warp pointer. Advances one slot per non-frozen cycle at the
-    // end of evaluate(); the issue scan begins at (rr_pointer + i) % num_warps.
+    // Round-robin warp pointer over the PHYSICAL warp count (MAX_WARPS; a
+    // warp at or past num_warps_ is skipped as inactive). Advances one slot
+    // per non-frozen cycle at the end of evaluate(); the SELECT rank's scan
+    // begins at (rr_pointer + i) % MAX_WARPS. Starts at rr_launch_phase_.
     Reg<uint32_t> rr_pointer_;
+    uint32_t rr_launch_phase_ = 0;  // config
+
+    // The ELIG rank's registered verdicts (see IssueVerdict): written by
+    // elig_rank() at the end of cycle N, consumed by select_rank() at N+1.
+    // Frozen with the rest of the stage.
+    Reg<std::array<IssueVerdict, MAX_WARPS>> verdict_;
+    // The SELECT->ACT rank: the record picked at N, published onto output_
+    // (the issue face) at N+1, so the face stands at N+2.
+    Reg<std::optional<IssueOutput>> act_;
+    // The scratchpad store-path quiescence pin as it stood LAST cycle -- the
+    // sample the sec 4.9 barrier release ANDs in. Updated on every cycle,
+    // frozen or not (the scratchpad is outside the freeze domain), so
+    // commit() commits it ahead of the freeze gate.
+    Reg<bool> sq_q_;
+    // The four producers' free-running totals as they stood LAST cycle. The
+    // in-transit population of each path is a running counter in hardware,
+    // decremented when the producer's total CHANGES, and that change is
+    // detected against a registered copy of the total -- so every in-transit
+    // term the ELIG rank reads is the issued total minus the producer's total
+    // of one cycle ago (spec sec 4.3). Sampled and committed on every cycle,
+    // frozen or not, like sq_q_: the producers keep advancing through a
+    // stall and the counters follow them.
+    struct ProducerTotals {
+        uint32_t ldst_pushes = 0;
+        uint64_t smem_completions = 0;
+        uint64_t tensor_pushes = 0;
+        uint64_t copy_pushes = 0;
+    };
+    Reg<ProducerTotals> prod_prev_;
 
     // Per-unit structural-hazard countdown. Set to the unit's iteration
     // latency when an op is issued to it; decremented once per non-frozen

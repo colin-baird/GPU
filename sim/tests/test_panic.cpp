@@ -251,10 +251,12 @@ TEST_CASE("PanicController: reset clears state", "[panic]") {
 //     flush; its completion fires in the first drain cycles and its
 //     decrement must LATCH (the seed/commit pair in the panic branch).
 //   * bubbles == 0: the TMEMZ is still in the issue->accept travel window
-//     (the scheduler/opcoll committed output slots) when the panic flush
-//     drops it -- it never reaches the unit, so its issue-time increment
-//     must be compensated at flush (the pending_panic_flush_ decrement
-//     block staged before the trigger tick's scoreboard commit).
+//     -- four REGISTERED edges from the pick to the unit accept, spanning
+//     the scheduler's ACT rank, its issue face and the opcoll's output slot
+//     (spec sec 4.3) -- when the panic flush drops it, so it never reaches
+//     the unit and its issue-time increment must be compensated at flush,
+//     exactly once per dropped op (the pending_panic_flush_ decrement block
+//     staged before the trigger tick's scoreboard commit).
 // Either omission forces the full-window escape hatch, comfortably outside
 // the +12-cycle tolerance asserted here.
 // ---------------------------------------------------------------------------

@@ -185,6 +185,10 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
         config.num_sfu_lanes, config.tmemrd_hazard_fatal);
     opcoll_ = std::make_unique<OperandCollector>(stats);
     fetch_->set_branch_tracker(&branch_tracker_);
+    // Both round-robin pointers start at the launch phase (spec sec 4.2 /
+    // 4.3; SimConfig::rr_launch_phase).
+    fetch_->set_rr_launch_phase(config.rr_launch_phase);
+    scheduler_->set_rr_launch_phase(config.rr_launch_phase);
 
     alu_ = std::make_unique<ALUUnit>(stats);
     // Branch resolution lives in ALUUnit. The ALU asserts a
@@ -405,20 +409,25 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     shared_mem_unit_->set_scheduler(scheduler_.get());
     {
         const uint32_t agen_beats = ldst_->current_addr_gen_beats();
-        // issue->accept (2) + the AGU's occupancy (the addr-gen beats plus
-        // the drain cycle of its two-rank walk, spec sec 5.1) + the push
-        // cycle (the entry the drain cycle completes is pushed on the
-        // following cycle, LdStUnit::evaluate) + the scratchpad's admission
+        // The SHLD reservation constants AS BUILT (spec sec 4.3): the
+        // issue stage derives them as if anchored at its act rank, two
+        // cycles after the evaluation cycle every other offset is anchored
+        // at, so the leading term is 2 where the fast path itself takes
+        // kIssuePathEdges (4) to the accept. The sum -- that 2 + the AGU's
+        // occupancy (the addr-gen beats plus the drain cycle of its two-rank
+        // walk, spec sec 5.1) + the push cycle + the scratchpad's admission
         // (a pushed entry is head-visible the cycle after the push and
-        // poppable the cycle after that, spec sec 5.7) = 9 at the default
-        // geometry. Re-derive if the AGU's push cycle moves.
+        // poppable the cycle after that, spec sec 5.7) -- is 9 at the default
+        // geometry, and the reserved slot below is likewise two cycles
+        // before the undisturbed completion (14 against 16): every reserved
+        // load lands late, preempts, and counts smem_wb_reserved_late. The
+        // constants mirror the hardware's; do not re-anchor them here.
         const uint32_t smem_pop_offset = 2 + (agen_beats + 1) + 1 + 1;
         const uint32_t fast_load_service = WARP_SIZE / config.shared_mem_banks + 1;
-        // The reserved slot IS the undisturbed natural completion -- there is
-        // no hold margin and no hold (spec sec 4.3): a completion skewed
-        // early by a freeze elapsing in the freeze-exempt drain presents in a
-        // slot the bitmap did not protect and preempts like any LDST-typed
-        // source.
+        // There is no hold margin and no hold (spec sec 4.3): a completion
+        // presents at its natural completion, two cycles after this slot,
+        // and preempts like any LDST-typed source; the slot still refuses
+        // any fixed op whose writeback would land on it.
         scheduler_->set_smem_wb_offset(
             smem_pop_offset + config.shared_mem_bram_latency_cycles +
                 fast_load_service + 1,
@@ -901,6 +910,11 @@ bool TimingModel::tick() {
         return true;
     }
 
+    // The freeze level of THIS tick (the arbiter's registered stall, spec sec
+    // 4.7), sampled before any commit flips it: the panic-flush compensation
+    // below needs to know whether the issue face was pulled this tick.
+    const bool frozen_tick = wb_arbiter_->current_writeback_stalled();
+
     scoreboard_.seed_next();
     // REGISTERED branch-shadow tracker: seed next_ from current_ so
     // unmodified slots carry forward; scheduler.evaluate() reads current_
@@ -1260,8 +1274,21 @@ bool TimingModel::tick() {
     // accepted are no longer in these slots — post-commit, each slot holds
     // only the not-yet-consumed op — so no completion double-decrements.)
     if (pending_panic_flush_.value()) {
+        // Three slots hold an op past its pick and short of the unit: the
+        // scheduler's SELECT->ACT rank, its issue face, and the opcoll's
+        // output register. The face and the opcoll's output are ONE record
+        // on an unfrozen tick -- the collector pulled the face this tick and
+        // the record it held before was accepted by its unit this same tick
+        // -- so the face is compensated separately only when the tick was
+        // frozen (nothing pulled, nothing accepted: three distinct records).
+        const bool face_is_distinct = frozen_tick;
+        if (const auto& picked = scheduler_->current_act_output();
+            picked && picked->decoded.target_unit == ExecUnit::TENSOR) {
+            scoreboard_.decrement_outstanding_tensor(picked->warp_id);
+        }
         if (const auto& issued = scheduler_->current_output();
-            issued && issued->decoded.target_unit == ExecUnit::TENSOR) {
+            face_is_distinct && issued &&
+            issued->decoded.target_unit == ExecUnit::TENSOR) {
             scoreboard_.decrement_outstanding_tensor(issued->warp_id);
         }
         if (const auto& dispatched = opcoll_->current_output();
@@ -1273,8 +1300,13 @@ bool TimingModel::tick() {
         // still in the issue->accept travel window is dropped by the flush
         // cascade and never reaches the engine. Without this the counter
         // leaks and copy_counters_drained() can never see zero.
+        if (const auto& picked = scheduler_->current_act_output();
+            picked && picked->decoded.target_unit == ExecUnit::COPY) {
+            scoreboard_.decrement_outstanding_copy(picked->warp_id);
+        }
         if (const auto& issued = scheduler_->current_output();
-            issued && issued->decoded.target_unit == ExecUnit::COPY) {
+            face_is_distinct && issued &&
+            issued->decoded.target_unit == ExecUnit::COPY) {
             scoreboard_.decrement_outstanding_copy(issued->warp_id);
         }
         if (const auto& dispatched = opcoll_->current_output();

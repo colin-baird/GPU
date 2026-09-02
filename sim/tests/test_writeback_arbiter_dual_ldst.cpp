@@ -22,6 +22,15 @@
 // contention so a spuriously registered stall cannot hide behind the end of
 // the test.
 //
+// THE SCOREBOARD CLEAR IS TWO CYCLES BEHIND THE GRANT (spec sec 4.7, sec 8).
+// A grant at cycle G registers into the arbiter's committed entry at G's edge
+// and the clear is staged from that committed rank at the top of the arbiter's
+// NEXT evaluate, so current_pending() reads false only from G+2. Every pending
+// assertion below therefore names the cycle it belongs to as well: the
+// winner's register is still pending on its own grant cycle, and a test whose
+// last grant is its last cycle runs one extra arbiter cycle to observe the
+// clear.
+//
 // These tests bind to that invariant. Each would FAIL on a last-wins
 // scan or on an impl that raises the writeback stall for LDST-vs-LDST.
 
@@ -86,14 +95,26 @@ TEST_CASE("WritebackArbiter: two LDST sources -> first registered wins, no doubl
 
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 1);  // first wins
-    REQUIRE_FALSE(scoreboard.current_pending(0, 1));            // first cleared
-    REQUIRE(scoreboard.current_pending(0, 2));                  // second still pending
+    // The grant has only registered: both bits are still pending on the grant
+    // cycle itself.
+    REQUIRE(scoreboard.current_pending(0, 1));
+    REQUIRE(scoreboard.current_pending(0, 2));
 
     // Loser was NOT consumed (consume_result() is a pure read; its result
     // remains in the queue, visible next cycle).
     REQUIRE(second.current_has_result());
     REQUIRE(arbiter.ready_source_count() == 1);
     REQUIRE(stats.fixed_writeback_preempted_cycles == 0);
+
+    // The next arbiter cycle stages the winner's clear from the committed
+    // rank; the loser takes the port here, its own clear one cycle behind
+    // again.
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    arbiter.commit();
+    scoreboard.commit();
+    REQUIRE_FALSE(scoreboard.current_pending(0, 1));  // first cleared
+    REQUIRE(scoreboard.current_pending(0, 2));        // second's grant just registered
 }
 
 TEST_CASE("WritebackArbiter: registration order alone determines winner (swap test)",
@@ -246,7 +267,9 @@ TEST_CASE("WritebackArbiter: LDST + due fixed writeback STILL raises the stall, 
     // Load winner is ldst_a (first-registered LDST), NOT alu.
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 12);
-    REQUIRE_FALSE(scoreboard.current_pending(0, 12));
+    // The winner's clear is staged from the committed rank at the next
+    // evaluate, so every bit is still pending here.
+    REQUIRE(scoreboard.current_pending(0, 12));
     // ALU and second LDST both still have results: ALU was preempted (it's
     // not a stub-quirk: alu.consume_result() was not called), ldst_b held.
     REQUIRE(alu.current_has_result());
@@ -264,6 +287,9 @@ TEST_CASE("WritebackArbiter: LDST + due fixed writeback STILL raises the stall, 
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 13);  // ldst_b
     REQUIRE(alu.current_has_result());                           // preempted again
     REQUIRE(stats.fixed_writeback_preempted_cycles == 2);
+    // Cycle 0's grant clears here; cycle 1's has only registered.
+    REQUIRE_FALSE(scoreboard.current_pending(0, 12));
+    REQUIRE(scoreboard.current_pending(0, 13));
 
     // ---- Cycle 2: still frozen (the cycle-1 event registered), but the port
     // is free -- the held fixed writeback drains HERE, on a frozen cycle.
@@ -274,12 +300,21 @@ TEST_CASE("WritebackArbiter: LDST + due fixed writeback STILL raises the stall, 
     scoreboard.commit();
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 11);  // the ALU loser
-    REQUIRE_FALSE(scoreboard.current_pending(0, 11));
+    REQUIRE_FALSE(scoreboard.current_pending(0, 13));            // cycle 1's grant
+    REQUIRE(scoreboard.current_pending(0, 11));                  // this grant, still registering
     REQUIRE_FALSE(alu.current_has_result());
     REQUIRE(stats.fixed_writeback_preempted_cycles == 2);        // no new event
 
     // ---- Cycle 3: nothing contends, so the freeze de-asserts --------------
     REQUIRE_FALSE(arbiter.current_writeback_stalled());
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    arbiter.commit();
+    scoreboard.commit();
+    // The fixed drain's clear lands on this idle cycle, two cycles after its
+    // grant, and nothing else moved.
+    REQUIRE_FALSE(scoreboard.current_pending(0, 11));
+    REQUIRE_FALSE(arbiter.current_committed_entry().has_value());
     // One frozen cycle per arbitration event, by construction.
     REQUIRE(stats.writeback_frozen_cycles == stats.fixed_writeback_preempted_cycles);
 }
@@ -312,9 +347,20 @@ TEST_CASE("WritebackArbiter: scoreboard clears for exactly ONE warp/reg per cycl
     arbiter.commit();
     scoreboard.commit();
 
-    // Winner = a (first registered) -> (warp 0, reg 7) cleared.
+    // Winner = a (first registered). Its grant has registered into the
+    // committed entry; no bit has moved yet.
+    REQUIRE(scoreboard.current_pending(0, 7));
+    REQUIRE(scoreboard.current_pending(1, 8));
+
+    // The next evaluate stages exactly the committed winner's clear:
+    // (warp 0, reg 7) goes free while the loser's bit -- whose own grant is
+    // only registering now -- stays set. A clear driven from both sources
+    // would drop both bits on this one cycle.
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    arbiter.commit();
+    scoreboard.commit();
     REQUIRE_FALSE(scoreboard.current_pending(0, 7));
-    // Loser b's (warp 1, reg 8) MUST still be pending.
     REQUIRE(scoreboard.current_pending(1, 8));
 }
 
@@ -354,12 +400,21 @@ TEST_CASE("WritebackArbiter: loser retires the very next cycle with no stall",
     scoreboard.commit();
     REQUIRE(arbiter.current_committed_entry().has_value());
     REQUIRE(arbiter.current_committed_entry()->dest_reg == 21);
-    REQUIRE_FALSE(scoreboard.current_pending(0, 21));
+    // This cycle also stages cycle N's winner's clear; the loser's own bit
+    // follows one cycle later.
+    REQUIRE_FALSE(scoreboard.current_pending(0, 20));
+    REQUIRE(scoreboard.current_pending(0, 21));
     REQUIRE_FALSE(second.current_has_result());
 
     // One cycle past the last retirement: the registered rank of cycle N+1 is
-    // checked too, so a spurious stall cannot hide at the end of the test.
+    // checked too, so a spurious stall cannot hide at the end of the test, and
+    // the loser's clear lands on this idle cycle.
     REQUIRE_FALSE(arbiter.current_writeback_stalled());
+    scoreboard.seed_next();
+    arbiter.evaluate();
+    arbiter.commit();
+    scoreboard.commit();
+    REQUIRE_FALSE(scoreboard.current_pending(0, 21));
     REQUIRE(stats.writeback_frozen_cycles == 0);
     REQUIRE(stats.fixed_writeback_preempted_cycles == 0);
 }

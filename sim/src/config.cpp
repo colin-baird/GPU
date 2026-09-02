@@ -461,6 +461,7 @@ SimConfig SimConfig::from_json(const std::string& path) {
         else if (key == "num_sms") config.num_sms = num;
         else if (key == "instruction_mem_size_bytes") config.instruction_mem_size_bytes = num;
         else if (key == "instruction_buffer_depth") config.instruction_buffer_depth = num;
+        else if (key == "rr_launch_phase") config.rr_launch_phase = num;
         else if (key == "divergence_stack_depth") config.divergence_stack_depth = num;
         else if (key == "multiply_pipeline_stages") config.multiply_pipeline_stages = num;
         else if (key == "num_multiply_lanes") config.num_multiply_lanes = num;
@@ -567,6 +568,7 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
             {"num_sms", &num_sms},
             {"instruction_mem_size_bytes", &instruction_mem_size_bytes},
             {"instruction_buffer_depth", &instruction_buffer_depth},
+            {"rr_launch_phase", &rr_launch_phase},
             {"multiply_pipeline_stages", &multiply_pipeline_stages},
             {"num_multiply_lanes", &num_multiply_lanes},
             {"num_sfu_lanes", &num_sfu_lanes},

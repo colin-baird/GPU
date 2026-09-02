@@ -14,7 +14,8 @@
 //   * sim/src/timing/tensor_unit.cpp's accept(): "assert(fifo_.current_size()
 //     + fifo_.pushes_staged() < fifo_depth_ ...)" -- the hard proof-by-crash
 //     that the scheduler's gate must never let more than depth ops reach the
-//     unit; exercised directly by the depth=1 back-to-back-issue test below.
+//     unit; exercised directly by the tightest-depth back-to-back-issue test
+//     below.
 //
 // See test_tensor_orchestrator.cpp's file header for the observability notes
 // (no direct Scoreboard/TensorUnit access through TimingModel; Stats +
@@ -240,24 +241,30 @@ TEST_CASE("TensorBackpressure: tensor_fifo_depth is pooled across warps, not "
 // (spec sec 4.3: "This event-driven accounting subsumes the issue->FIFO
 // travel window -- there is no separate countdown").
 //
-// With tensor_fifo_depth=1 and two TMMAs issued back-to-back (no
-// intervening instruction), a naive gate that checked ONLY the FIFO's
-// already-landed size (rather than issued-but-not-yet-pushed count) would
-// let the second TMMA through before the first has registered in the FIFO,
-// and TensorUnit::accept()'s overflow assert
-// (fifo_.current_size() + fifo_.pushes_staged() < fifo_depth_) would abort
-// the process in a debug build. This test's primary value is simply
-// EXERCISING that tight back-to-back-issue timing under depth=1 without
-// crashing; the stall-cycle and completion-count checks are corroborating
-// evidence that the gate actually engaged rather than silently no-op'ing.
+// The gate carries the sec 4.3 occupancy MARGIN: it refuses when
+// population + margin > depth, with margin 1 when the concurrent pick popped
+// the candidate's own warp (or took this same path) and 2 otherwise. A
+// depth-2 FIFO is therefore the tightest one a single warp can stream tensor
+// ops through, and it admits exactly two before refusing -- which is what
+// makes it the tight case: the second TMMA is judged while the first is still
+// in transit between issue and the FIFO push, so a naive gate that checked
+// ONLY the FIFO's already-landed size (rather than the issued-but-not-yet-
+// pushed count) would admit the third as well, and TensorUnit::accept()'s
+// overflow assert (fifo_.current_size() + fifo_.pushes_staged() < fifo_depth_)
+// would abort the process in a debug build. This test's primary value is
+// simply EXERCISING that tight back-to-back-issue timing without crashing;
+// the stall-cycle and completion-count checks are corroborating evidence that
+// the gate actually engaged rather than silently no-op'ing.
 // ---------------------------------------------------------------------------
-TEST_CASE("TensorBackpressure: back-to-back issue under tensor_fifo_depth=1 does not "
-          "overflow the FIFO (issue-to-accept travel window)",
+TEST_CASE("TensorBackpressure: back-to-back issue at the tightest streamable "
+          "tensor_fifo_depth does not overflow the FIFO (issue-to-accept travel "
+          "window)",
           "[integration][tensor]") {
-    TensorFixture f(1, /*fifo_depth=*/1);
+    TensorFixture f(1, /*fifo_depth=*/2);
     f.load_program({
         TMMA_LO(0, 0, 0),
         TMMA_LO(0, 0, 1),  // issued the very next cycle -- no data hazard to space them
+        TMMA_LO(0, 0, 2),  // one past the margin: refused until the FIFO drains
         TWAIT(),
         ECALL(),
     });
@@ -265,7 +272,7 @@ TEST_CASE("TensorBackpressure: back-to-back issue under tensor_fifo_depth=1 does
     RunResult r = run_and_record(f.config, f.model, f.stats, 5000);
     REQUIRE(r.completed);  // did not crash and did not deadlock
     REQUIRE(f.stats.tensor_fifo_full_stall_cycles > 0);
-    REQUIRE(f.stats.tensor_mma_count == 2);
+    REQUIRE(f.stats.tensor_mma_count == 3);
 }
 
 // ---------------------------------------------------------------------------
