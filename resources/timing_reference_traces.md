@@ -1213,6 +1213,14 @@ arbiter — at `Tload + 30` (D1), so aligning it against an ALU op
 Aligning against a **miss** additionally needs `MEM_LATENCY` in the arithmetic
 and is not worth the fragility; the hit form is the deterministic one.
 
+**What does not freeze.** The LDST unit is outside the domain (§4.7): its
+share of the freeze is the dispatch shim's consume-once gate, so an LDST op the
+frozen operand collector holds across `N+1` is accepted on the first unfrozen
+cycle, while an address walk already in flight, a finished entry's FIFO push,
+the coalescing unit, the cache and the gather file all advance through `N+1`
+as on any other cycle. A load mid-walk at `N+1` therefore reaches its FIFO on
+the same real cycle it would have without the stall.
+
 **Observables (spot):** `fixed_writeback_preempted_cycles ≥ 1` and
 `writeback_frozen_cycles` equal to it (one frozen cycle per event); `total_cycles`
 is exactly 1 greater than the same workload with the collision removed; on the

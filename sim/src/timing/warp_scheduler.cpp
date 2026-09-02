@@ -531,45 +531,57 @@ void WarpScheduler::evaluate() {
                 diagnostics_.next_mut()[w] = SchedulerIssueOutcome::LSU_OUTSTANDING;
                 continue;
             }
-            // (2) FIFO-occupancy accounting: the in-transit population is the
-            // difference of two monotonic counters. (issued - pushed) is the
-            // count issued to LDST but not yet in either AGU FIFO; adding the
-            // selected FIFO's current depth gives the exact count of ops that
-            // will occupy a slot of THAT FIFO. The push counter is COMBINED
-            // across both LDST FIFOs, so (issued - pushed) is conservative for
-            // both -- it can only OVER-count, never overflow a FIFO. ldst_
-            // may be null in unit tests => treat the FIFO and the push
-            // counter as empty.
+            // (2) PER-PATH occupancy accounting (spec sec 4.3). The global
+            // address-generation path and the shared-memory path each carry
+            // their own in-transit term, so traffic on one path never
+            // refuses an issue to the other:
             //
-            // The FIFO target is chosen by decoded.type: SHLD/SHST gate against
-            // the shared-memory FIFO size/capacity, everything else against
-            // the global addr-gen FIFO. The shared and global instructions
-            // both enter this branch via target_unit == LDST, and the
-            // unit_busy_[LDST] addr-gen-spacing countdown (gate 1 above) is
-            // SHARED between them -- the AGU's single pending_entry_ holds
-            // one op of either type, so spacing is correctly enforced.
+            //   global: population = the addr-gen FIFO's committed depth +
+            //           (ldst_issued_total_ - the FIFO's committed GLOBAL
+            //           push total); the difference is the count issued to
+            //           the global path but not yet pushed.
+            //   shared: population = smem_issued_total_ - the shared-memory
+            //           unit's committed COMPLETION total. The unit publishes
+            //           completions, not pushes, so this one term spans the
+            //           whole path -- FIFO entries and the op the unit is
+            //           serving alike -- and no committed depth is added.
+            //
+            // Each population is compared against its own FIFO's capacity.
+            // ldst_ may be null in unit tests => no cap, gate skipped; a null
+            // smem_unit_ reads as zero completions.
+            //
+            // The shared and global instructions both enter this branch via
+            // target_unit == LDST, and the unit_busy_[LDST] addr-gen-spacing
+            // countdown (gate 1 above) is SHARED between them -- the AGU's
+            // single pending_entry_ holds one op of either type, so spacing
+            // is correctly enforced.
             const bool issue_is_shared =
                 decoded.type == InstructionType::SHARED_LOAD ||
                 decoded.type == InstructionType::SHARED_STORE;
-            const uint32_t fifo_size =
-                ldst_ ? (issue_is_shared ? ldst_->current_shared_fifo_size()
-                                         : ldst_->current_fifo_size()) : 0;
-            const uint32_t fifo_pushes =
-                ldst_ ? ldst_->current_fifo_total_pushes() : 0;
-            const uint32_t fifo_depth =
-                ldst_ ? (issue_is_shared
-                             ? ldst_->current_shared_fifo_capacity()
-                             : ldst_->current_fifo_capacity()) : 0;
-            // Read .next() — an intra-stage staged self-read of the
-            // same-tick value. After seed_all() at top-of-tick .next() equals
-            // .current() (committed). If an earlier iteration of this same
-            // evaluate() already issued an LDST op, .next() returns the
-            // staged post-increment value, which is exactly the right
-            // semantics: an issue this cycle counts against the FIFO-occupancy
-            // cap on the very next candidate's gate check.
-            const uint32_t in_flight =
-                ldst_issued_total_.next() - fifo_pushes;
-            if (fifo_depth != 0 && fifo_size + in_flight + 1 > fifo_depth) {
+            // Read .next() on the issued totals — an intra-stage staged
+            // self-read of the same-tick value. After seed_all() at
+            // top-of-tick .next() equals .current() (committed). If an
+            // earlier iteration of this same evaluate() already issued to
+            // the path, .next() returns the staged post-increment value,
+            // which is exactly the right semantics: an issue this cycle
+            // counts against the cap on the very next candidate's gate check.
+            uint32_t population = 0;
+            uint32_t fifo_depth = 0;
+            if (issue_is_shared) {
+                const uint64_t completions =
+                    smem_unit_ ? smem_unit_->current_completions_total() : 0;
+                population = static_cast<uint32_t>(
+                    smem_issued_total_.next() - completions);
+                fifo_depth = ldst_ ? ldst_->current_shared_fifo_capacity() : 0;
+            } else {
+                const uint32_t fifo_size = ldst_ ? ldst_->current_fifo_size() : 0;
+                const uint32_t fifo_pushes =
+                    ldst_ ? ldst_->current_fifo_total_pushes() : 0;
+                population =
+                    fifo_size + (ldst_issued_total_.next() - fifo_pushes);
+                fifo_depth = ldst_ ? ldst_->current_fifo_capacity() : 0;
+            }
+            if (fifo_depth != 0 && population + 1 > fifo_depth) {
                 stats_.warp_stall_unit_busy[w]++;
                 stats_.scheduler_ldst_fifo_full_stall_cycles++;
                 diagnostics_.next_mut()[w] = SchedulerIssueOutcome::UNIT_BUSY_LDST;
@@ -1000,10 +1012,16 @@ void WarpScheduler::evaluate() {
                 // unpredictable until it fully drains.
                 smem_pred_valid_.set_next(false);
             }
+            // Per-path issued totals (spec sec 4.3): a shared op counts on
+            // the shared path only, a global op on the global path only.
+            // Each total is one path's in-transit term, so crediting an op
+            // to both would refuse the other path's issue for an entry it
+            // will never hold.
             if (is_shared_op) {
                 smem_issued_total_.set_next(smem_issued_total_.next() + 1);
+            } else {
+                ldst_issued_total_.set_next(ldst_issued_total_.next() + 1);
             }
-            ldst_issued_total_.set_next(ldst_issued_total_.next() + 1);
             // The per-warp LSU-outstanding counter (spec sec 4.3) counts only
             // GLOBAL ops: a shared-memory op takes the scratchpad FIFO and
             // reaches neither the coalescing unit nor the gather file, so it

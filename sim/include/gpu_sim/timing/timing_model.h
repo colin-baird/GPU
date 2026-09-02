@@ -276,16 +276,13 @@ private:
     Wire<std::array<bool, MAX_WARPS>> instr_buffer_flush_request_;
     // Cross-stage addr-gen FIFO. The FIFO is a peer of LdStUnit (producer)
     // and CoalescingUnit (consumer), not a member of either stage.
-    // LdStUnit::evaluate() stages the push gated on its top-of-evaluate sample
-    // of wb_arbiter_->current_writeback_stalled() (the literal simulator
-    // translation of the RTL `wr_en && !wb_stall_q` AND-gate);
+    // LdStUnit::evaluate() stages the push unconditionally when a finished
+    // entry stands on its push face (the LDST unit is outside the writeback
+    // freeze domain, spec §4.7, so a frozen cycle pushes like any other);
     // CoalescingUnit::evaluate() stages the pop unconditionally on its pop
     // decision. The FIFO is committed in a dedicated ungated cross-stage
     // FIFO commit pass at the bottom of tick() — NEVER enrolled in either
-    // stage's gated commit_all(). On a frozen cycle: the producer's pipeline
-    // registers hold (LdStUnit's commit_all() is gated), the cross-stage
-    // commit pass still runs and applies any staged pop; the held push
-    // lands on the resumed cycle. Borrowed pattern: WarpState[] is owned
+    // stage's commit_all(). Borrowed pattern: WarpState[] is owned
     // by TimingModel and passed by reference.
     RegFifo<AddrGenFIFOEntry> addr_gen_fifo_;  // timing-naming-allow: cross-stage FIFO committed by commit_cross_stage_fifos() (dedicated ungated pass, distinct from any per-stage commit_all). The cross-stage role precludes enrollment in a stage's RegisteredStage; the dedicated pass is the lifecycle owner.
     // SECOND cross-stage AGU FIFO: peer of LdStUnit (producer; routed by the

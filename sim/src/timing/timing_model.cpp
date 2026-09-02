@@ -1278,13 +1278,9 @@ bool TimingModel::tick() {
     // cycle.
     branch_tracker_.commit();
     // Ungated cross-stage FIFO commit pass. Applies the addr-gen FIFO's
-    // pop-then-push atomically; the producer's writeback-stall gating
-    // happens at LdStUnit::evaluate-time (stage_push gated on the sampled
-    // registered stall) and at LdStUnit::commit-time (gated commit_all()
-    // freezes the producer's pipeline registers on a frozen cycle), so on a
-    // frozen cycle the held push naturally re-stages next cycle. The FIFO itself is
-    // never frozen — its clock-enable lives at the evaluate-side
-    // stage_push AND-gate, not at this commit.
+    // pop-then-push atomically. Neither the FIFOs nor their producer
+    // (LdStUnit) nor their consumers are in the writeback freeze domain
+    // (spec §4.7): a frozen cycle pushes and pops like any other.
     commit_cross_stage_fifos();
 
     // Panic-flush cascade at the commit-phase boundary.

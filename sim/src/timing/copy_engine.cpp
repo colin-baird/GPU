@@ -105,7 +105,7 @@ void CopyEngine::evaluate() {
     // on a frozen cycle would apply while the matching bookkeeping was
     // discarded -- the shared_mem_fifo_ loss bug in miniature. The freeze is
     // therefore applied at the TOP OF EVALUATE (the literal RTL
-    // `wr_en && !wb_stall_q` AND-gate, the LdStUnit precedent) rather than only
+    // `wr_en && !wb_stall_q` AND-gate) rather than only
     // at commit: on a frozen cycle nothing is staged anywhere, no row advances,
     // no completion fires, and the committed grant simply holds -- so the
     // cycle re-evaluates identically once the freeze clears.

@@ -36,10 +36,10 @@
 //     The derivation is indifferent to the stall being REGISTERED: the face's
 //     producer (`opcol`) and this consumer key on the same net, so the cycle
 //     the face advances is by construction the cycle the gate opens.
-//   - T+k is the cycle the SIM consumes on: every unit's `commit()` early-
-//     returns while `current_writeback_stalled()`, so a frozen tick's staged
-//     accept is discarded and re-run identically the following tick. The
-//     effective accept lands on the unfrozen cycle.
+//   - T+k is the cycle the SIM consumes on: `LdStUnit::evaluate()` gates its
+//     `accept()` on `!current_writeback_stalled()` and nothing else in that
+//     unit reads the stall, so the accept lands on the unfrozen cycle while
+//     the walk behind it runs on.
 //   - It is also the cycle every composed unit consumes on: `alu_unit`'s and
 //     `multiply_unit`'s capture ranks are `if (!wb_stall_q && take)`, and
 //     `opcol` itself advances on the same term. The scheduler's own `run` is

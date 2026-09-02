@@ -107,15 +107,12 @@ public:
 
     // Cross-stage addr-gen FIFO accessors. The FIFO lives on TimingModel
     // and is committed in its dedicated ungated cross-stage commit pass.
-    // LdStUnit::evaluate() stages the push gated on its top-of-evaluate sample
-    // of wb_arbiter_->current_writeback_stalled() (the literal simulator
-    // translation of the RTL `wr_en && !wb_stall_q` AND-gate);
+    // LdStUnit::evaluate() stages the push unconditionally when a finished
+    // entry stands on the push face (admission was settled before the walk,
+    // and this unit is outside the writeback freeze domain, spec sec 4.7);
     // CoalescingUnit::evaluate() stages the pop unconditionally on its pop
     // decision. Both intents apply atomically pop-then-push at the
-    // cross-stage commit pass. On a frozen cycle: the producer's pipeline
-    // registers hold (LdStUnit's own commit_all() is gated and early-
-    // returns), so its push is naturally re-staged on the resumed cycle;
-    // the consumer's pop still applies, draining the FIFO normally.
+    // cross-stage commit pass, on frozen cycles like any other.
     //
     // The accessors below are kept as delegating reads of the back-pointed
     // FIFO for compatibility with the many external callers (scheduler,
@@ -210,13 +207,14 @@ public:
         return current_addr_gen_beats() + LSU_AGEN_DRAIN_CYCLES;
     }
 
-    // REGISTERED monotonic count of ops ever pushed into the addr-gen FIFO,
-    // incremented at the commit-phase push (the same event
-    // current_fifo_size() reflects). The scheduler's LDST FIFO-occupancy
-    // gate computes the in-transit population as
-    // (ldst_issued_total_ - current_fifo_total_pushes()); see warp_scheduler.
-    // This accessor returns the committed slot for the scheduler's
-    // cross-stage REGISTERED read.
+    // REGISTERED monotonic count of ops ever pushed into the GLOBAL addr-gen
+    // FIFO (shared-memory pushes do not count), incremented at the
+    // commit-phase push (the same event current_fifo_size() reflects). The
+    // scheduler's global-path occupancy gate computes the in-transit
+    // population as (ldst_issued_total_ - current_fifo_total_pushes()); the
+    // shared path is accounted separately against the shared-memory unit's
+    // completion total (spec sec 4.3). This accessor returns the committed
+    // slot for the scheduler's cross-stage REGISTERED read.
     uint32_t current_fifo_total_pushes() const { return fifo_total_pushes_.current(); }
 
 private:
@@ -253,23 +251,21 @@ private:
     // pointer is null (unit-test paths). const-after-construction sentinel —
     // not state, just a return-by-reference target for the nullptr branch.
     const std::deque<AddrGenFIFOEntry> empty_fifo_view_{};  // config
-    // Monotonic push counter. Incremented in commit() on the cycle the
-    // staged push lands in the cross-stage addr-gen FIFO — the same cycle
-    // the op becomes visible to consumers via current_fifo_size(). The
-    // gating is consistent: LdStUnit::evaluate() conditions stage_push on the
-    // freeze sample (the RTL wr_en mask), and LdStUnit::commit() is
-    // itself gated on that same sample, so push_staged_this_cycle_ is
-    // driven iff the FIFO will receive the push at the cross-stage commit
-    // pass that runs after this stage's commit.
+    // Monotonic GLOBAL push counter. Incremented in commit() on the cycle
+    // the staged global push lands in the cross-stage addr-gen FIFO — the
+    // same cycle the op becomes visible to consumers via
+    // current_fifo_size(). push_staged_this_cycle_ is driven iff the global
+    // FIFO will receive a push at the cross-stage commit pass that runs
+    // after this stage's commit; a shared-memory push leaves it undriven.
     //
-    // The increment runs inside this stage's freeze-gated commit
-    // body (before commit_all() flips the other Regs), so the staged
-    // increment lands atomically with the rest of this stage's commit. It
-    // is then read cross-stage by WarpScheduler::evaluate() on the NEXT
-    // tick via current_fifo_total_pushes() — a REGISTERED cross-stage read
-    // (scheduler upstream of LDST, see warp_scheduler.h). The sole
-    // same-evaluate self-read in commit() reads .next() (intra-stage
-    // staged self-read; commit() is the sole producer).
+    // The increment runs inside this stage's commit body (before
+    // commit_all() flips the other Regs), so the staged increment lands
+    // atomically with the rest of this stage's commit. It is then read
+    // cross-stage by WarpScheduler::evaluate() on the NEXT tick via
+    // current_fifo_total_pushes() — a REGISTERED cross-stage read (scheduler
+    // upstream of LDST, see warp_scheduler.h). The sole same-evaluate
+    // self-read in commit() reads .next() (intra-stage staged self-read;
+    // commit() is the sole producer).
     Reg<uint32_t> fifo_total_pushes_;
 
     // Per-cycle scratch flags for Stats relocation. evaluate() assigns
@@ -279,17 +275,16 @@ private:
     Wire<bool> busy_this_cycle_;
     Wire<bool> accepted_this_cycle_;
     // This cycle's sample of the arbiter's REGISTERED writeback stall, taken
-    // ONCE at the top of evaluate() (spec sec 4.7). Both the evaluate-time push
-    // gate and the commit() self-gate read this sample, so the two can never
-    // disagree and neither depends on the arbiter's sweep position.
+    // ONCE at the top of evaluate() (spec sec 4.7). Its ONLY reader is the
+    // dispatch-side accept gate: the unit is outside the freeze domain, so
+    // the walk, the pushes and commit() never consult it. The sample exists
+    // so a presentation the operand collector holds across a stall is
+    // consumed exactly once, on the last cycle of the hold.
     Wire<bool> frozen_this_cycle_;
     // Per-cycle Wire tracking whether evaluate() staged a push onto the
-    // cross-stage addr-gen FIFO. Consumed at commit() to advance
-    // fifo_total_pushes_ in lockstep with the push application (commit is
-    // gated on the same freeze sample as the evaluate-time stage_push,
-    // so the gating is automatic — if the stage's commit_all() doesn't run,
-    // the Wire's de-assert is irrelevant because the counter increment is
-    // skipped along with the commit).
+    // cross-stage GLOBAL addr-gen FIFO (a shared-memory push leaves it
+    // undriven). Consumed at commit() to advance fifo_total_pushes_ in
+    // lockstep with the push application.
     Wire<bool> push_staged_this_cycle_;
 
     // Nullptr-tolerant back-pointers for unit tests.
