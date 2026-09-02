@@ -587,21 +587,38 @@ struct Stats {
     // are counted separately because they name different cycles, and the
     // issue-boundary trace's WB_STALL record marks this one.
     uint64_t writeback_frozen_cycles = 0;
+    // The subset of fixed_writeback_preempted_cycles whose preemptor was the
+    // SharedMemoryUnit's SHLD completion rather than the global gather
+    // buffer (sec 4.7, 5.7): every reserved load that arrives early or late
+    // against its slot, and every unreserved one, preempts like any
+    // LDST-typed source. The freeze it costs is the same one-cycle
+    // writeback_frozen_cycles entry.
+    uint64_t smem_writeback_preempt_cycles = 0;
     // SHLD reserved-writeback path (sec 4.3/4.7). reserved: fast-path shared
     // loads that claimed a writeback-bitmap slot at issue. hits: reserved
-    // loads whose completion landed at (or was held to) exactly the reserved
-    // slot. late: reserved loads that missed the slot (bank conflict,
-    // streamer ownership, queue delay) and fell back to the preempting
-    // drain. hold_cycles: cycles completed-early results were withheld
-    // (global-freeze skew absorption). reserve_deferral_cycles: scheduler
-    // scans in which a reservable SHLD was deferred because its slot was
-    // already claimed -- the 1-cycle issue-side cost that replaces a global
-    // freeze.
+    // loads whose completion presented in exactly the reserved slot. early:
+    // reserved loads that presented BEFORE their slot -- a writeback-stall
+    // freeze elapsed while the freeze-exempt scratchpad kept draining, so the
+    // result landed in a slot the bitmap never protected. late: reserved
+    // loads that missed the slot (bank conflict, streamer ownership, queue
+    // delay) and left it unused. reserve_deferral_cycles: scheduler scans in
+    // which a reservable SHLD was deferred because its slot was already
+    // claimed -- the 1-cycle issue-side cost that replaces a global freeze.
     uint64_t smem_wb_reserved = 0;
     uint64_t smem_wb_reserved_hits = 0;
+    uint64_t smem_wb_reserved_early = 0;
     uint64_t smem_wb_reserved_late = 0;
-    uint64_t smem_wb_reserved_hold_cycles = 0;
     uint64_t smem_wb_reserve_deferral_cycles = 0;
+    // Scheduler scans in which a TMMA/TMEMLD was refused by the sec 5.7
+    // shared-store RAW gate: a shared op this stage issued has not completed
+    // at the SharedMemoryUnit, or the unit's store path is not quiescent, so
+    // the candidate's own staging SHSTs may not have reached the banks yet.
+    uint64_t smem_store_drain_stall_cycles = 0;
+    // Cycles on which every resident warp had arrived at the BARRIER but the
+    // release was withheld because the scratchpad's store path was not yet
+    // quiescent (sec 4.9, 5.7): an arrived warp's SHST was still queued,
+    // draining, or landing on the banks.
+    uint64_t barrier_smem_drain_hold_cycles = 0;
     // Divides that drained from the completion slot into an otherwise-idle
     // writeback cycle BEFORE their reserved slot (the early-exit latency win).
     uint64_t divide_opportunistic_drain_count = 0;

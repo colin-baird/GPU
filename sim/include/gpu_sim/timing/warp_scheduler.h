@@ -41,11 +41,11 @@ struct IssueOutput {
     BranchPrediction prediction;
     // SHLD reserved-writeback deadline in logical (non-frozen) cycles; 0 =
     // unreserved. Stamped at issue when the scheduler claims a
-    // writeback-bitmap slot for a fast-path shared load (sec 4.7); carried
-    // through the operand collector and addr-gen into the SharedMemoryUnit,
-    // which holds the completed result until the deadline so it drains into
-    // its reserved (collision-free) port slot instead of preempting a due
-    // fixed writeback.
+    // writeback-bitmap slot for a fast-path shared load (sec 4.3/4.7);
+    // carried through the operand collector and addr-gen into the
+    // SharedMemoryUnit, which uses it ONLY to classify the completion as
+    // in / before / after its reserved slot (the smem_wb_reserved_* counters)
+    // -- the unit presents at natural completion and holds nothing.
     uint64_t smem_wb_deadline = 0;
 };
 
@@ -78,7 +78,14 @@ enum class SchedulerIssueOutcome {
     // 4.3, 7.1). A structural PORT gate, not a wait on a counter.
     TMEM_PORT_PARITY,
     READY_NOT_SELECTED,
-    ISSUED
+    ISSUED,
+    // TMMA/TMEMLD held out of issue by the sec 5.7 shared-store RAW gate: a
+    // shared op this stage issued has not completed at the SharedMemoryUnit,
+    // or the unit's store path is not yet quiescent, so the candidate's own
+    // staging SHSTs may not have reached the banks. Appended past ISSUED so
+    // the values 0..ISSUED stay value-for-value with the RTL's outcome
+    // encoding, which appends this gate at the same position.
+    SMEM_STORE_DRAIN
 };
 
 class WarpScheduler : public PipelineStage, public RegisteredStage {
@@ -165,28 +172,34 @@ public:
     // treated as never full (the empty-FIFO default convention).
     void set_copy_engine(CopyEngine* copy_engine) { copy_engine_ = copy_engine; }
 
-    // Wire the SharedMemoryUnit for the SHLD reserved-writeback path (sec
-    // 4.7): the reservation gate reads its REGISTERED
-    // current_completions_total() for the shared-path-empty test
-    // (smem_issued_total_ == completions), the exact twin of the
-    // LDST/tensor FIFO occupancy accounting. Null in unit tests => the
-    // population reads as smem_issued_total_, so with the offset also unset
-    // (0) no reservation is ever attempted.
+    // Wire the SharedMemoryUnit. Three gates read it, all REGISTERED
+    // committed-state reads: the SHLD reserved-writeback gate (sec 4.7)
+    // reads current_completions_total() for the shared-path-empty test
+    // (smem_issued_total_ == completions), the exact twin of the LDST/tensor
+    // FIFO occupancy accounting; the sec 5.7 shared-store RAW gate reads the
+    // same test ANDed with current_store_path_quiescent() before letting a
+    // TMMA/TMEMLD issue; and the sec 4.9 barrier release ANDs
+    // current_store_path_quiescent() into its all-arrived condition. Null in
+    // unit tests => the path reads empty and quiescent (no reservation is
+    // attempted with the offset also unset, the RAW gate passes, the barrier
+    // releases on arrival alone).
     void set_shared_mem_unit(const SharedMemoryUnit* smem) { smem_unit_ = smem; }
     // Fast-path SHLD schedule constants (0 disables the reserved-writeback
     // path entirely, the unit-test default). TimingModel computes both from
-    // config. wb_offset is the reserved issue->writeback distance: the
-    // fast-path completion distance -- issue->accept (2) + addr-gen beats +
-    // FIFO pop (1) + drain (bram latency + WARP_SIZE/num_banks phases) +
-    // result present (1) -- PLUS the one-cycle hold margin (12 at the
-    // default geometry; spec sec 4.3). pop_offset is the issue->unit-pop
-    // distance (issue->accept (2) + beats + pop (1) = 7 at defaults), used
+    // config. wb_offset is the reserved issue->writeback distance, which is
+    // exactly the fast-path completion distance: the pop distance below +
+    // drain (bram latency + the fast LOAD's WARP_SIZE/num_banks phases + the
+    // read network's cut) + result present (1) = 14 at the default geometry
+    // (spec sec 4.3/4.7); there is no hold margin and the unit holds
+    // nothing. pop_offset is the issue->unit-pop distance (issue->accept (2)
+    // + the addr-gen beats and their drain cycle (5) + the push (1) + the
+    // scratchpad's admission (1) = 9 at defaults), used
     // by the pipelined-reservation predicate: a load whose pop lands after
     // the previous reserved load frees the unit runs the fast path
     // back-to-back without queueing, so the path being non-empty does NOT
     // forfeit the reservation. A load that slips anyway (bank conflict,
-    // streamer ownership) misses its slot and falls back to the preempting
-    // drain.
+    // streamer ownership, a freeze skewing it early) lands off its slot and
+    // preempts like any LDST-typed source.
     void set_smem_wb_offset(uint32_t wb_offset, uint32_t pop_offset) {
         smem_wb_offset_ = wb_offset;
         smem_pop_offset_ = pop_offset;

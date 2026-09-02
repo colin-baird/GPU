@@ -364,10 +364,13 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
     out << "--- Writeback ---\n";
     out << "Fixed WB preempted cycles: " << fixed_writeback_preempted_cycles << "\n";
     out << "WB frozen cycles:          " << writeback_frozen_cycles << "\n";
+    out << "SMEM WB preempt cycles:    " << smem_writeback_preempt_cycles << "\n";
     out << "SHLD reserved WB: " << smem_wb_reserved << " (hits "
-        << smem_wb_reserved_hits << ", late " << smem_wb_reserved_late
-        << ", hold cycles " << smem_wb_reserved_hold_cycles
+        << smem_wb_reserved_hits << ", early " << smem_wb_reserved_early
+        << ", late " << smem_wb_reserved_late
         << ", deferral cycles " << smem_wb_reserve_deferral_cycles << ")\n";
+    out << "SMEM store-drain stall:    " << smem_store_drain_stall_cycles << "\n";
+    out << "Barrier SMEM-drain hold:   " << barrier_smem_drain_hold_cycles << "\n";
     out << "Divide opportunistic drains: " << divide_opportunistic_drain_count << "\n";
     out << "Divide reserved-slot drains: " << divide_reserved_drain_count << "\n";
 }
@@ -631,13 +634,18 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
         << fixed_writeback_preempted_cycles << ",\n";
     out << "  \"writeback_frozen_cycles\": " << writeback_frozen_cycles
         << ",\n";
+    out << "  \"smem_writeback_preempt_cycles\": "
+        << smem_writeback_preempt_cycles << ",\n";
     out << "  \"smem_wb_reserved\": " << smem_wb_reserved << ",\n";
     out << "  \"smem_wb_reserved_hits\": " << smem_wb_reserved_hits << ",\n";
+    out << "  \"smem_wb_reserved_early\": " << smem_wb_reserved_early << ",\n";
     out << "  \"smem_wb_reserved_late\": " << smem_wb_reserved_late << ",\n";
-    out << "  \"smem_wb_reserved_hold_cycles\": "
-        << smem_wb_reserved_hold_cycles << ",\n";
     out << "  \"smem_wb_reserve_deferral_cycles\": "
         << smem_wb_reserve_deferral_cycles << ",\n";
+    out << "  \"smem_store_drain_stall_cycles\": "
+        << smem_store_drain_stall_cycles << ",\n";
+    out << "  \"barrier_smem_drain_hold_cycles\": "
+        << barrier_smem_drain_hold_cycles << ",\n";
     out << "  \"divide_opportunistic_drain_count\": "
         << divide_opportunistic_drain_count << ",\n";
     out << "  \"divide_reserved_drain_count\": "

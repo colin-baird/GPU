@@ -112,7 +112,12 @@ enum class WarpRestReason : uint8_t {
     // TMEM row-parity read-port gate (spec sec 4.3, 7.1): a TMEMRD candidate
     // held out of issue for a cycle because the TMMA accumulate read active at
     // its execute cycle targets the same row-parity TMEM slice.
-    WAIT_TMEM_PORT
+    WAIT_TMEM_PORT,
+    // Shared-store RAW gate (spec sec 4.3, 5.7): a TMMA/TMEMLD held out of
+    // issue until every shared op the issue stage put on the scratchpad path
+    // has completed and the unit's store path is quiescent, so its staging
+    // SHSTs are in the banks before its operand fetch reads them.
+    WAIT_SMEM_STORE_DRAIN
 };
 
 struct WarpTraceSnapshot {

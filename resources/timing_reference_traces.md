@@ -148,6 +148,21 @@ This reproduces the spec's offset table (§4.7) exactly:
 | Multiply | STAGES + 2 + (groups−1) = 13 | 2+11 |
 | Divide (reserved slot at issue+277; opportunistic early drain) | 277 (reserved); actual = 5 + K | 2 + (K + 3) (worst 277) |
 | TLOOKUP / SFU | 26 | 2+24 |
+| SHLD, reserved fast path (§4.3, §5.1, §5.7) | 14 | 2 + 5 (addr-gen walk + drain) + 2 (push, admission) + (1 BRAM + 3 fast-load service) + 1 (present) |
+
+The `SHLD` row is derived from §5.1's and §5.7's schedules rather than from
+`2 + ExecLatency`: issue @`T` → LD/ST accept @`T+2` → the AGU's walk
+occupies `T+2..T+6` (four beats and the drain cycle of its two-rank walk,
+§5.1's occupancy `ceil(32/8) + 1 = 5`) → the completed entry is pushed
+into `shared_mem_fifo_` @`T+7` and is head-visible @`T+8` → §5.7's
+admission rule (poppable at push + 2) puts the pop @`T+9` → a fast load's
+`n = PHASES + 1 = 3` service cycles plus the 1-cycle BRAM latency → the
+result first presented @`t + n + 2 = T+14`, which is the bitmap slot the
+reservation claims. The slot **is** the natural completion: there is no
+hold margin and the unit holds nothing, so a writeback-stall freeze
+elapsing anywhere inside `[T, T+14)` — the bitmap freezes, the scratchpad
+does not — lands the completion one logical cycle early per frozen cycle
+and it preempts like any LDST-typed source (D2).
 
 Three registered forward edges (`scheduler→opcoll→unit→arbiter`); the
 operand-collector occupancy and the unit's own internal stage boundaries

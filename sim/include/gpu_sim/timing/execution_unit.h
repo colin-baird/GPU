@@ -322,6 +322,12 @@ struct WritebackEntry {
     // Defaults to the full 32-lane mask so a uniform (divergence-free) binary
     // is bit-identical to the pre-divergence model.
     uint32_t active_mask = 0xFFFFFFFFu;
+    // True for a SharedMemoryUnit (SHLD) completion (spec sec 5.7). Both
+    // LDST-typed writeback sources present source_unit == LDST; the arbiter
+    // uses this to attribute a preemption of a due reserved-slot writeback
+    // to the scratchpad path (smem_writeback_preempt_cycles) rather than to
+    // the global gather buffer.
+    bool from_scratchpad = false;
 };
 
 // COMBINATIONAL-backward branch-redirect signal. The producer (ALUUnit)

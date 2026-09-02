@@ -221,22 +221,27 @@ TEST_CASE("CopyWriteArbitration: the engine's grant withholds a queued SHST "
 // write-port-busy predicate before asserting the acquire (spec sec 5.7). A
 // model that acquired unconditionally would truncate the drain.
 //
-// The store is given conflict degree 8, so it occupies the write ports for
-// kBramLatency + 8 = 9 cycles. It pops long before the engine's line returns,
-// so the engine's grant must be delayed until the drain finishes.
+// The store names 8 distinct words in one bank, so the rows differ within a
+// phase and it takes the word-serial drain: it occupies the write ports for
+// kBramLatency + (2*8 + 2) = 19 cycles (spec sec 5.7's slow-store count). It
+// pops long before the engine's line returns, so the engine's grant must be
+// delayed until the drain finishes.
 // ---------------------------------------------------------------------------
 TEST_CASE("CopyWriteArbitration: an in-flight SHST serialization drains before "
           "the engine acquires",
           "[copy][smem][arbitration]") {
     constexpr uint32_t kDegree = 8;
+    constexpr uint32_t kSlowStoreService = 2 * kDegree + 2;
     ArbFixture f;
     // Queue the store first so it is mid-drain when the engine wants in.
     f.push_smem(make_shared_entry(1, /*is_load=*/false, kDegree));
     const DispatchInput d = ArbFixture::make_desc(0, 0x1000, 1, kLine);
     f.tick(&d);   // cycle 1: descriptor accepted; the store commits into the FIFO
+    f.tick();     // cycle 2: the store is head-visible (admission at push + 2)
+    REQUIRE(f.stats.shared_mem_stores == 0);
 
-    // Cycle 2: the store pops and begins its (kBramLatency + kDegree)-cycle
-    // drain; the engine issues its line read the same cycle.
+    // Cycle 3: the store pops and begins its (kBramLatency +
+    // kSlowStoreService)-cycle drain; the engine's line read is in flight.
     f.tick();
     REQUIRE(f.stats.shared_mem_stores == 1);
     REQUIRE(f.smem.current_write_port_busy());
@@ -250,7 +255,7 @@ TEST_CASE("CopyWriteArbitration: an in-flight SHST serialization drains before "
         f.tick();
         ++drain_cycles;
     }
-    CHECK(drain_cycles == kBramLatency + kDegree);
+    CHECK(drain_cycles == kBramLatency + kSlowStoreService);
     CHECK_FALSE(f.smem.current_write_port_busy());
 
     // Now the engine may take the ports and complete.
@@ -279,7 +284,10 @@ TEST_CASE("CopyWriteArbitration: SHLD pops are unaffected by the engine's "
     REQUIRE(f.run_to_grant() != 0);
 
     f.push_smem(make_shared_entry(1, /*is_load=*/true, /*degree=*/1));
-    // Two ticks: one for the push to commit, one for the pop under the grant.
+    // Three ticks: one for the push to commit, the head-visible cycle
+    // (admission at push + 2, spec sec 5.7), then the pop under the grant.
+    f.tick();
+    REQUIRE(f.engine.current_smem_write_owned());
     f.tick();
     REQUIRE(f.engine.current_smem_write_owned());
     f.tick();
