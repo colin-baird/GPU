@@ -772,13 +772,16 @@ TEST_CASE("Integration: statistics are collected", "[integration]") {
     f.run();
 
     REQUIRE(f.stats.total_cycles > 0);
-    // 3 ALU + 1 ECALL, plus ONE INVALID op silently retired (spec §4.8.3):
-    // with instruction_buffer_depth=2, fetch runs one word past ECALL into
-    // zeroed (unprogrammed) instruction memory before ECALL's deactivation
-    // is observed; the scheduler issues that INVALID op (target_unit=NONE
-    // reserves no structural/writeback slot, spec §4.3) exactly once before
-    // the warp goes inactive.
-    REQUIRE(f.stats.total_instructions_issued == 5);
+    // 3 ALU + 1 ECALL, and NO INVALID op issued: with
+    // instruction_buffer_depth=2, fetch runs past ECALL into zeroed
+    // (unprogrammed) instruction memory before ECALL's deactivation is
+    // observed, but the decode rank (spec §4.2) lands the first INVALID word
+    // in the buffer on the very cycle the warp goes inactive (ECALL issue +3:
+    // opcoll, then the retirement), so the scheduler never issues it. A
+    // front end that pushed a word straight from the fetch register would
+    // land it one cycle earlier and issue one INVALID (silently retired,
+    // spec §4.8.3) — that is the count this pins against.
+    REQUIRE(f.stats.total_instructions_issued == 4);
     REQUIRE(f.stats.alu_stats.instructions >= 3);
 }
 

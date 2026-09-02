@@ -156,11 +156,19 @@ TEST_CASE("Frontend: a redirect-dropped pending decode must not re-consume the "
     f.warps[0].instr_buffer.push(BufferEntry{});
     REQUIRE(f.warps[0].instr_buffer.is_full());
 
-    // Cycle 2: decode consumes warp 0's word, cannot push, goes pending.
+    // Cycle 2: decode loads warp 0's word into its rank (spec §4.2's one
+    // registered decode rank); nothing is pending yet.
+    f.tick();
+    REQUIRE(f.decode->current_rank_warp() == std::optional<uint32_t>(0));
+    REQUIRE(f.decode->current_pending_warp() == std::nullopt);
+
+    // Cycle 3: the rank's push is refused (buffer full) — the entry moves
+    // into the pending slot, which is the backpressure fetch reads from the
+    // next cycle on.
     f.tick();
     REQUIRE(f.decode->current_pending_warp() == std::optional<uint32_t>(0));
 
-    // Cycle 3: warp 1 becomes eligible; fetch parks its word in the
+    // Cycle 4: warp 1 becomes eligible; fetch parks its word in the
     // fetch->decode register while decode is still pending on warp 0.
     f.warps[1].active_.initialize(true);
     f.tick();
@@ -169,30 +177,42 @@ TEST_CASE("Frontend: a redirect-dropped pending decode must not re-consume the "
     REQUIRE(f.fetch->current_output()->warp_id == 1);
     REQUIRE(f.fetch->current_output()->pc == kWarp1Pc);
 
-    // Cycle 4: warp 0's branch resolves as a mispredict. Both stages read the
-    // same COMBINATIONAL-backward redirect (driven here through the test hooks
-    // that stand in for alu->next_redirect()).
+    // Cycle 5: warp 0's branch resolves as a mispredict. Fetch captures the
+    // COMBINATIONAL-backward transient into its boundary register (the test
+    // hook stands in for alu->next_redirect()); nothing is applied yet, and
+    // fetch holds warp 1's word against decode's committed busy bit.
     const uint64_t backpressure_before = f.stats.fetch_skip_backpressure;
     f.fetch->set_redirect_request_override(true, 0, 0x080);
-    f.decode->set_redirect_request_override(true, 0);
     f.tick();
     f.fetch->clear_redirect_request_override();
-    f.decode->clear_redirect_request_override();
-
-    // Fetch held warp 1's word: it read decode's committed busy bit, which the
-    // redirect-invalidate does not clear until the cycle boundary.
     REQUIRE(f.stats.fetch_skip_backpressure == backpressure_before + 1);
+    REQUIRE(f.decode->current_pending_warp() == std::optional<uint32_t>(0));
+    REQUIRE_FALSE(f.warps[0].instr_buffer.is_empty());
+
+    // Cycle 6: the registered redirect applies at both stages from the same
+    // committed copy: fetch flushes warp 0's buffer, decode drops its pending
+    // entry. Fetch still read decode's committed busy bit — which the drop
+    // does not clear until the cycle boundary — so it held warp 1's word
+    // again rather than presenting it a second time.
+    f.tick();
+    REQUIRE(f.stats.fetch_skip_backpressure == backpressure_before + 2);
     REQUIRE(f.fetch->current_output().has_value());
     REQUIRE(f.fetch->current_output()->pc == kWarp1Pc);
     // Decode dropped its pending entry and enrolled nothing: its committed
     // busy bit — the bit fetch read when it decided to hold — stands for the
     // whole cycle, so the held word cannot be consumed behind the hold.
     REQUIRE(f.decode->current_pending_warp() == std::nullopt);
+    REQUIRE(f.decode->current_rank_warp() == std::nullopt);
     REQUIRE(f.warps[1].instr_buffer.is_empty());
     REQUIRE(f.warps[0].instr_buffer.is_empty());  // flushed by the redirect
+    REQUIRE(f.warps[0].pc_.current() == 0x080);
 
-    // Cycle 5: the held word is still in the fetch->decode register and
-    // decode's pending slot is empty — this is the cycle that enrolls it.
+    // Cycle 7: the held word is still in the fetch->decode register and
+    // decode's pending slot is empty — this is the cycle that loads it into
+    // the rank; cycle 8 pushes it.
+    f.tick();
+    REQUIRE(f.decode->current_rank_warp() == std::optional<uint32_t>(1));
+    REQUIRE(f.warps[1].instr_buffer.is_empty());
     f.tick();
     REQUIRE(f.warps[1].instr_buffer.size() == 1);
     REQUIRE(f.warps[1].instr_buffer.front().pc == kWarp1Pc);

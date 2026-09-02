@@ -990,6 +990,14 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         }
         if (did_switch) {
             evt.div_outcome = DivergenceOutcome::JOIN_SWITCH;
+            // The spent run popped BEFORE the switch (0 for a switch into
+            // the top). The timing model charges the RAM-backed stack's
+            // one-cycle-per-pop cost for a run of two or more and defers the
+            // switch's redirect behind the walk (spec sec 2.6); a run of one
+            // resolves in the same cycle as a plain switch. Functional
+            // semantics are UNCHANGED -- the drain above is still atomic;
+            // this is a timing hint only.
+            evt.join_entries_drained = merged_entries;
         } else if (did_merge) {
             evt.div_outcome = DivergenceOutcome::JOIN_MERGE;
             evt.div_next_pc = pc + 4;  // reconverged; fall through

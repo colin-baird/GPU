@@ -8,7 +8,8 @@ namespace gpu_sim {
 FetchStage::FetchStage(uint32_t num_warps, WarpState* warps,
                        const InstructionMemory& imem, BranchPredictor& predictor, Stats& stats)
     : num_warps_(num_warps), warps_(warps), imem_(imem), predictor_(predictor), stats_(stats) {
-    register_state(&rr_pointer_, &output_);
+    register_state(&rr_pointer_, &output_, &redirect_q_, &redirect_q2_, &deact_q_,
+                   &deact_q2_, &arr_, &fd_new_, &spec_, &spec2_);
 }
 
 bool FetchStage::query_decode_ready() const {
@@ -23,45 +24,104 @@ std::optional<uint32_t> FetchStage::query_decode_pending_warp() const {
     return std::nullopt;
 }
 
+std::optional<uint32_t> FetchStage::query_decode_rank_warp() const {
+    if (decode_) return decode_->current_rank_warp();
+    return std::nullopt;
+}
+
+bool FetchStage::transient_dooms(uint32_t warp_id) const {
+    // The two-cycle doom window of each registered transient: the cycle the
+    // registered copy stands (the word already in the register, fetched in
+    // the resolve cycle) and the cycle after (the word the apply cycle's
+    // unmasked scan may still have fetched from the stale PC).
+    return redirect_q_.current().targets(warp_id) ||
+           (redirect_q2_.current().has_value() && *redirect_q2_.current() == warp_id) ||
+           deact_q_.current()[warp_id] || deact_q2_.current()[warp_id];
+}
+
+bool FetchStage::current_output_live() const {
+    const auto& out = output_.current();
+    if (!out.has_value()) return false;
+    const Arrival& arr = arr_.current();
+    const bool arr_taken = arr.valid && arr.taken;
+    // A fetch issued off the sequential guess while its own warp's word was
+    // arriving is dead if that word turned out taken (`spec_`); one issued
+    // while a taken arrival for its warp was being resolved read the stale
+    // address and is dead too (`spec2_`).
+    const bool doomed_spec = (spec_.current() && arr_taken) || spec2_.current();
+    return !transient_dooms(out->warp_id) && !doomed_spec;
+}
+
 void FetchStage::evaluate() {
-    // Apply the COMBINATIONAL-backward redirect at the top of evaluate().
-    // The ALU resolved the branch earlier in this same tick (the
-    // back-to-front sweep runs execution units before the frontend), so
-    // alu_->next_redirect() carries this cycle's fresh transient. The
-    // test-only override takes precedence for isolated FetchStage tests.
-    // apply_redirect() mutates committed warp PC and buffer state and clears
-    // the staged output slot; the committed output slot is NOT touched mid-
-    // cycle (Q does not change between clock edges). The READY/STALL gate
-    // and the eligibility scan below combinationally mask the redirected
-    // warp so the residual committed output is treated as cleared for this
-    // cycle's decisions; decode applies the same combinational mask when
-    // reading fetch.current_output(). The redirected warp is also skipped
-    // by the fetch scan (its buffer was just flushed, PC reset).
-    RedirectRequest req;
+    // ---- the transients, registered once at this boundary -----------------
+    // The ALU resolved its branch earlier in this same tick (the back-to-front
+    // sweep runs execution units before the frontend), so alu_->next_redirect()
+    // carries this cycle's fresh transient. It is staged into the boundary
+    // register here and APPLIED next cycle; what this cycle applies is the
+    // committed copy, last cycle's transient.
+    RedirectRequest req_now;
     if (redirect_override_) {
-        req = *redirect_override_;
+        req_now = *redirect_override_;
     } else if (alu_) {
-        req = alu_->next_redirect();
+        req_now = alu_->next_redirect();
     }
+    redirect_q_.set_next(req_now);
+    const RedirectRequest& req = redirect_q_.current();
+    redirect_q2_.set_next(req.valid ? std::optional<uint32_t>(req.warp_id)
+                                    : std::nullopt);
+
+    std::array<bool, MAX_WARPS> deact_now{};
+    if (deactivation_request_) deact_now = deactivation_request_->value();
+    deact_q_.set_next(deact_now);
+    deact_q2_.set_next(deact_q_.current());
+
+    // ---- the standing word: its doom, and the hold -------------------------
+    // Q does not change mid-cycle. A doomed word is masked at every consumer
+    // (here and in decode) rather than cleared; it leaves the register at
+    // this edge, because a doomed word is never held.
+    const auto& out = output_.current();
+    const Arrival& arr = arr_.current();
+    const bool arr_taken = arr.valid && arr.taken;
+    const bool live = current_output_live();
+    if (out.has_value() && !live) {
+        if (transient_dooms(out->warp_id)) {
+            stats_.fetch_doomed_words++;
+        } else {
+            stats_.fetch_squashed_words++;
+        }
+    }
+    // READY/STALL gate: a LIVE word decode cannot take this cycle is held
+    // (the register retains); an empty or doomed register is refilled even
+    // while decode is busy, because there is nothing in it to lose.
+    const bool hold = live && !query_decode_ready();
+
+    // ---- the PC file's early arms: redirect > taken arrival ---------------
+    // The redirect beats the arrival by construction: the word the same
+    // redirect retires must not write the PC it predicted.
     if (req.valid) {
         apply_redirect(req.warp_id, req.target_pc);
     }
+    if (arr_taken && !req.targets(arr.warp_id)) {
+        warps_[arr.warp_id].pc_.set_next(arr.target);
+    }
 
-    // READY/STALL gate: if last cycle's output is still in the committed
-    // output slot and decode is not ready to consume it this cycle, hold the
-    // output (carry it into the staged slot) and do not fetch a new
-    // instruction.
-    //
-    // Combinational redirect mask: a current_ output whose warp matches this
-    // cycle's redirect is doomed — its buffer was flushed, its PC reset, and
-    // decode will combinationally gate its read of fetch.current_output()
-    // against the same redirect signal. Treat the slot as cleared for the
-    // gate's purposes so the hold path doesn't re-stage the doomed value.
-    const bool decode_ready = query_decode_ready();
-    const bool current_is_doomed =
-        output_.current().has_value() && req.targets(output_.current()->warp_id);
-    if (output_.current().has_value() && !current_is_doomed && !decode_ready) {
+    // ---- the arrival rank for next cycle -----------------------------------
+    // Captured once per word: a live word that is NEW in the register this
+    // cycle. A held word's arrival is not captured a second time.
+    Arrival next_arr;
+    if (live && fd_new_.current()) {
+        next_arr.valid = true;
+        next_arr.warp_id = out->warp_id;
+        next_arr.taken = out->prediction.predicted_taken;
+        next_arr.target = out->prediction.predicted_target;
+    }
+    arr_.set_next(next_arr);
+    fd_new_.set_next(!hold);
+
+    if (hold) {
         output_.seed();  // retain — REGISTERED hold (next_ = current_, dirty-aware)
+        spec_.set_next(false);
+        spec2_.set_next(false);
         stats_.fetch_skip_count++;
         stats_.fetch_skip_backpressure++;
         rr_pointer_.set_next((rr_pointer_.current() + 1) % num_warps_);
@@ -71,74 +131,79 @@ void FetchStage::evaluate() {
     output_.set_next(std::nullopt);
 
     const std::optional<uint32_t> decode_pending_warp = query_decode_pending_warp();
+    const std::optional<uint32_t> decode_rank_warp = query_decode_rank_warp();
+    const std::optional<uint32_t>& redirect_last_cycle = redirect_q2_.current();
 
-    // Scan forward from the RR pointer to find the first eligible warp.
-    // A warp is ineligible if pushing this cycle's pick would land in a full
-    // buffer once *all* upstream in-flight instructions targeting that warp
-    // commit. Two slots can already hold an instruction destined for w:
-    //   1. decode.pending_  — will push at end of this cycle.
-    //   2. fetch.output_ (committed) — held in the fetch→decode register;
-    //      decode will pull it next cycle and push it the cycle after.
-    // The new pick adds a third push, so the eligibility check must reserve
-    // a slot for each of the three. Missing the committed-output term causes
-    // head-of-line decode stalls when the scheduler is backend-bound (e.g.
-    // LDST saturated): fetch picks the same warp twice in a row, the second
-    // push fails, decode goes pending, and fetch backpressures every cycle
-    // until the warp drains.
-    // Same combinational mask as the READY/STALL gate above: a current_
-    // output whose warp matches this cycle's redirect is doomed and won't
-    // commit to decode, so it doesn't claim a buffer slot in the eligibility
-    // scan's inflight_to_w accounting.
-    const std::optional<uint32_t> current_output_warp =
-        (output_.current().has_value() && !current_is_doomed)
-            ? std::optional<uint32_t>(output_.current()->warp_id)
-            : std::nullopt;
-
+    // Scan forward from the RR pointer to find the first eligible warp
+    // (spec §4.2). A warp is ineligible if pushing this cycle's pick would
+    // land in a full buffer once every upstream in-flight instruction
+    // targeting that warp commits. Three slots can already hold a word
+    // destined for w: decode's rank, decode's pending slot, and the fetch
+    // register — the last counted as a SLOT whether or not its word is
+    // doomed; the doomed word leaves the count at the edge it leaves the
+    // register. Missing any term lets fetch pick the same warp again before
+    // the earlier word lands, so the push fails, decode goes pending, and
+    // fetch backpressures until the warp drains.
+    //
+    // The transients are NOT in the scan. A warp being redirected or retired
+    // still stands in it for the cycle its registered copy stands and may win
+    // it, fetching from an address the same cycle's write is about to
+    // replace; that word is doomed at its arrival. The residency term reads
+    // the retiring warp as resident through that one cycle for the same
+    // reason (the deactivation reached `active_` a cycle before it reaches
+    // the registered copy this stage applies).
     bool fetched = false;
     for (uint32_t i = 0; i < num_warps_; ++i) {
         uint32_t w = (rr_pointer_.current() + i) % num_warps_;
-        // Skip the warp that was redirected this cycle. Its buffer was just
-        // flushed and its PC reset to the resolved target; the earliest a
-        // correct-path fetch may issue for it is the NEXT cycle (the
-        // mispredict shadow: resolve+flush N -> fetch N+1).
-        if (req.targets(w)) continue;
+        const bool resident = warps_[w].active_.current() || deact_q_.current()[w];
+        if (!resident) continue;
         auto& buf = warps_[w].instr_buffer;
         uint32_t inflight_to_w = 0;
+        if (decode_rank_warp.has_value() && *decode_rank_warp == w) inflight_to_w++;
         if (decode_pending_warp.has_value() && *decode_pending_warp == w) inflight_to_w++;
-        if (current_output_warp.has_value() && *current_output_warp == w) inflight_to_w++;
-        const bool will_be_full = buf.is_full() ||
-            (buf.size() + inflight_to_w + 1 > buf.capacity());
-        // active_ is Reg<bool>; committed read via .current(). The
-        // ECALL-retirement path runs earlier in this same tick and drives
-        // next_=false; the deactivation_request_ Wire combinationally
-        // forwards that intent so the deactivated warp is masked out the
-        // same cycle (the staged-false becomes visible via .current() at the
-        // next cycle's commit boundary).
-        const bool deactivating =
-            deactivation_request_ && (*deactivation_request_).value()[w];
-        if (warps_[w].active_.current() && !deactivating && !will_be_full) {
-            uint32_t pc = warps_[w].pc_.current();
-            FetchOutput out;
-            // Speculative fetch: a wrong-path or past-end PC is normal
-            // speculation and must never fault (spec §4.8). read_relaxed()
-            // returns 0x0 (INVALID) for an out-of-range PC; only the committed-
-            // path fetch in FunctionalModel::execute() turns a runaway PC into a
-            // panic (cause 0x8).
-            out.raw_instruction = imem_.read_relaxed(pc);
-            out.warp_id = w;
-            out.pc = pc;
-            out.prediction = predictor_.predict(pc, out.raw_instruction);
-            output_.set_next(out);
-            // pc_ is the sole-writer Reg for this stage: stage next-cycle's PC.
-            warps_[w].pc_.set_next(out.prediction.predicted_taken
-                                       ? out.prediction.predicted_target
-                                       : (pc + 4));
-            fetched = true;
-            break;
+        if (out.has_value() && out->warp_id == w) inflight_to_w++;
+        // A warp whose registered redirect stood last cycle had its buffer
+        // flushed and both decode slots dropped at that edge; the only word
+        // the count can still hold for it is the dead one the apply cycle
+        // fetched, so it is eligible regardless of the count.
+        const bool flushed_last_cycle =
+            redirect_last_cycle.has_value() && *redirect_last_cycle == w;
+        const bool will_be_full =
+            !flushed_last_cycle &&
+            (buf.is_full() || (buf.size() + inflight_to_w + 1 > buf.capacity()));
+        if (will_be_full) continue;
+
+        const uint32_t pc = warps_[w].pc_.current();
+        FetchOutput fo;
+        // Speculative fetch: a wrong-path or past-end PC is normal
+        // speculation and must never fault (spec §4.8). read_relaxed()
+        // returns 0x0 (INVALID) for an out-of-range PC; only the committed-
+        // path fetch in FunctionalModel::execute() turns a runaway PC into a
+        // panic (cause 0x8).
+        fo.raw_instruction = imem_.read_relaxed(pc);
+        fo.warp_id = w;
+        fo.pc = pc;
+        fo.prediction = predictor_.predict(pc, fo.raw_instruction);
+        output_.set_next(fo);
+        // The sequential guess: at the moment a fetch is issued, the previous
+        // word of that warp may still be in flight, so the only address
+        // available is pc + 4. The arrival rank corrects it a cycle after the
+        // word stands. An early arm firing for this warp this cycle (the
+        // redirect, a taken arrival) wins over the guess.
+        const bool early_arm = req.targets(w) || (arr_taken && arr.warp_id == w);
+        if (!early_arm) {
+            warps_[w].pc_.set_next(pc + 4);
         }
+        // The squash marks for the word just fetched.
+        spec_.set_next(out.has_value() && out->warp_id == w);
+        spec2_.set_next(arr_taken && arr.warp_id == w);
+        fetched = true;
+        break;
     }
 
     if (!fetched) {
+        spec_.set_next(false);
+        spec2_.set_next(false);
         stats_.fetch_skip_count++;
         stats_.fetch_skip_all_full++;
     }
@@ -149,18 +214,20 @@ void FetchStage::evaluate() {
 }
 
 void FetchStage::commit() {
-    // The output slot is REGISTERED: evaluate() has already encoded the
-    // hold-vs-advance decision into the staged slot (carrying current forward
-    // when backpressured, producing nullopt or a fresh fetch otherwise) and
-    // staged the advanced rr_pointer_. The redirect-apply runs in evaluate()
-    // — it reads the ALU's COMBINATIONAL-backward next_redirect() the same
-    // cycle the branch resolves. commit() only latches the REGISTERED state.
+    // Every register is REGISTERED: evaluate() has already encoded the
+    // hold-vs-advance decision into the staged output slot (carrying current
+    // forward when backpressured, producing nullopt or a fresh fetch
+    // otherwise), staged the boundary register from this cycle's transient,
+    // and staged the arrival rank, the squash marks and the advanced
+    // rr_pointer_. commit() only latches.
     commit_all();
 }
 
 void FetchStage::reset() {
-    // reset_all() clears both the committed and staged slots of rr_pointer_
-    // and output_ (rr_pointer_ -> 0, output_ -> nullopt).
+    // reset_all() clears both the committed and staged slots of every
+    // enrolled register (rr_pointer_ -> 0, output_ -> nullopt, the boundary
+    // register and the doom windows -> clear, the arrival rank and squash
+    // marks -> clear).
     reset_all();
     has_pending_override_ = false;
     decode_pending_warp_override_ = std::nullopt;
@@ -170,9 +237,10 @@ void FetchStage::reset() {
 }
 
 void FetchStage::apply_redirect(uint32_t warp_id, uint32_t target_pc) {
-    // pc_ is Reg<uint32_t>; stage next-cycle's PC. The redirected warp is
-    // also skipped by the eligibility scan above (via req.targets(w)), so no
-    // fetch this cycle reads the staged value before commit() flips it.
+    // pc_ is Reg<uint32_t>; stage next-cycle's PC. A fetch of this warp in
+    // this same cycle reads the committed (stale) value and is doomed at its
+    // arrival by the second cycle of the doom window; the sequential arm is
+    // suppressed for it so this write stands.
     warps_[warp_id].pc_.set_next(target_pc);
     // Drive the per-warp instruction-buffer flush-request Wire; the
     // per-warp instr_buffer.commit() at the end of this tick's commit phase
@@ -183,36 +251,20 @@ void FetchStage::apply_redirect(uint32_t warp_id, uint32_t target_pc) {
     //
     // A test fixture that omits the setter sees the flush become a no-op —
     // matching the uniform nullptr-tolerance setter convention documented in
-    // `timing_discipline.md` § Setter nullptr-tolerance (the same shape as
-    // `set_addr_gen_fifo`, `set_response_queues`,
-    // `set_deactivation_request`). Fixtures that exercise redirect-flush
-    // behavior must wire the Wire and drive the per-warp
-    // instr_buffer.commit(flush_bit) themselves.
+    // `timing_discipline.md` § Setter nullptr-tolerance. Fixtures that
+    // exercise redirect-flush behavior must wire the Wire and drive the
+    // per-warp instr_buffer.commit(flush_bit) themselves.
     if (instr_buffer_flush_request_ != nullptr) {
         auto bits = instr_buffer_flush_request_->value();
         bits[warp_id] = true;
         instr_buffer_flush_request_->drive(bits);
     }
-    // else: no-op — nullptr-tolerant per the uniform setter convention.
-    // Invalidate any in-flight fetch for this warp. The staged-slot clear
-    // suffices: the rest of evaluate() either re-stages (advance path) or holds
-    // current_ (the gate further down masks the redirected warp so the doomed
-    // committed output is treated as cleared and the hold path is skipped).
-    // The committed slot is *not* modified here — Q does not change between
-    // clock edges. Downstream consumers (decode) combinationally gate their
-    // read of output_.current() against the same redirect Wire (the
-    // synthesis-faithful encoding of "consumer sees the slot as cleared
-    // mid-cycle"). The committed slot rolls to nullopt or the new fetch at
-    // this cycle's commit boundary.
-    if (output_.next() && output_.next()->warp_id == warp_id) {
-        output_.next_mut() = std::nullopt;
-    }
-    // Clear branch_in_flight in the tracker's next_ slot at the same moment
-    // we apply the redirect-flush. Through the cycle where the redirect is
-    // applied, the scheduler must still see current_branch_in_flight==true
-    // so it does not issue a shadow instruction from the soon-to-be-flushed
-    // buffer. branch_tracker.commit() at end-of-cycle then makes
-    // current_=false visible to next cycle's scheduler.
+    // Clear branch_in_flight in the tracker's next_ slot on the cycle the
+    // flush lands. Through this cycle the scheduler still sees
+    // current_branch_in_flight==true, so it does not issue a shadow
+    // instruction from the buffer being flushed; branch_tracker.commit() at
+    // end-of-cycle then makes current_=false visible to next cycle's
+    // scheduler.
     if (branch_tracker_) {
         branch_tracker_->note_redirect_applied(warp_id);
     }

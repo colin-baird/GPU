@@ -61,6 +61,13 @@ struct Stats {
     uint64_t fetch_skip_count = 0;
     uint64_t fetch_skip_backpressure = 0;   // fetch stalled: decode hasn't consumed previous output
     uint64_t fetch_skip_all_full = 0;        // fetch stalled: all warp instruction buffers at capacity
+    // Words that left the fetch register without ever being enrolled
+    // (spec sec 4.2): fetched during the two-cycle window of a registered
+    // redirect or retirement (the resolve cycle and the apply cycle), and
+    // fetched off the sequential guess behind a taken word (the prefetch
+    // squash). Each is a fetch slot spent on a dead word.
+    uint64_t fetch_doomed_words = 0;
+    uint64_t fetch_squashed_words = 0;
     uint64_t scheduler_idle_cycles = 0;
     uint64_t scheduler_frontend_stall_cycles = 0;  // idle: ≥1 active warp has empty buffer
     uint64_t scheduler_stall_backend_cycles = 0;   // idle: all active warps have instructions but can't issue
