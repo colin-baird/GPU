@@ -24,10 +24,11 @@
 // Sim mirror: `L1Cache` (sim/src/timing/cache.cpp) — `process_load`,
 // `process_store`, `handle_responses` / `complete_fill`,
 // `drain_secondary_chain_head`, and the tick-order that realizes the sim's
-// FILL > secondary drain > HIT priority. The sim resolves all of it inside one
-// tick against `tags_.current()`; here every one of those reads is a pipelined
-// sub-unit with a published schedule, and the DIVERGENCES that follow are
-// enumerated below rather than absorbed.
+// FILL > secondary drain > HIT priority. Here every one of those reads is a
+// pipelined sub-unit with a published schedule, and the timing model's
+// `L1Cache` runs the same schedule (cache.h's `L1_*` constants); the terms
+// that schedule is made of are enumerated below (THE CONTROLLER'S SCHEDULE
+// TERMS) rather than left implicit.
 //
 // ---------------------------------------------------------------------
 // THE ONE STRUCTURAL RULE: EVERY PRESENTED VALUE IS A REGISTERED VALUE
@@ -199,7 +200,7 @@
 // happen after that load is committed, so the slot must stay presentable
 // until the array grant retires it (see MEMORYLESS above). The cost is a
 // client acceptance cadence of 6 cycles for a port-consuming command against
-// the port's own 4-cycle regrant — one of the registered divergences below.
+// the port's own 4-cycle regrant — schedule term S-B below.
 //
 // ---------------------------------------------------------------------
 // RESIDENCY IS NOT THE HIT CONDITION (§5.4 *Guaranteed*)
@@ -548,42 +549,36 @@
 // where the record path's rate is above the port's), one fill install per line.
 //
 // ---------------------------------------------------------------------
-// REGISTERED DIVERGENCES vs THE TIMING MODEL (the standing small-divergence
-// policy — every one is stated, none absorbed)
+// THE CONTROLLER'S SCHEDULE TERMS (the contract this controller and the
+// timing model share — cache.h's `L1_*` constants and `L1Cache`'s pipeline
+// carry the same numbers; each term was decided here and is stated so that
+// nothing in the schedule is implicit)
 //
-//   D-A  LOAD HIT LATENCY. C -> C+N+7, where the model applies at C+N. Four
-//        cycles are control: the tag array's registered verdict (2),
-//        this module's registered disposition (1) and the ARRAY COMMAND RANK
-//        (1). Three more are `l1_data_array`'s own registered +3. THE
-//        DIVERGENCE IS THE SEVEN, NOT THE N: the walk itself is the model's.
-//   D-B  CLIENT CADENCE. One command per 6 cycles for a port-consuming command
-//        at the beat floor (the model consumes one per cycle; the port's own
-//        ceiling is N). The attempt is retired at the array GRANT rather than at
-//        the rank's load, because a bounce is still possible after the load
-//        and only the client slot can be re-presented. Remedy if it matters: a
-//        second client slot upstream, so a lookup can start while the previous
-//        presentation waits.
-//   D-C  MISS ACCEPTANCE. A miss resolves at C+3 (the allocate) and the read
-//        request stands at C+4, against the model's same-tick allocate. The
-//        rank does not lengthen this path — an allocate never enters it. The
-//        miss->fetch path itself carries no divergence past that point:
-//        `l1_mshr` issues the request off its own allocate.
-//   D-D  STORE CADENCE. One store per 6 cycles at the beat floor — the SAME
-//        figure as any other port-consuming command, so the store's period is
-//        D-B's and the write path no longer carries a divergence of its own.
-//        The two record slots (THE WRITE-THROUGH PATH above) are what removed
-//        it: they sustain one record per ceil((N+5)/2) cycles, under the client
-//        face's rate at every N. The model still prices a store at N+6, the
-//        realignment of the single-slot shape, and its variant arm measures
-//        N+1; the RTL's remaining cycle against that arm is the client face's
-//        outcome-at-grant (D-B), not the record path.
-//   D-E  FILL DELIVERY. Install granted B+5, install complete B+12, primary
+//   S-A  LOAD HIT LATENCY. C -> C+N+7. Four cycles are control: the tag
+//        array's registered verdict (2), this module's registered disposition
+//        (1) and the ARRAY COMMAND RANK (1). Three more are `l1_data_array`'s
+//        own +3. The walk (N) is the beat count both machines compute from
+//        the same lane mask.
+//   S-B  CLIENT CADENCE. One command per N+2 cycles for a port-consuming
+//        command (6 at the beat floor; the port's own ceiling is N). The
+//        attempt is retired at the array GRANT rather than at the rank's load,
+//        because a bounce is still possible after the load and only the
+//        client slot can be re-presented. A second client slot upstream would
+//        let a lookup start while the previous presentation waits.
+//   S-C  MISS ACCEPTANCE. A miss resolves at C+3 (the allocate) and the read
+//        request stands at C+4. The rank does not lengthen this path — an
+//        allocate never enters it, and `l1_mshr` issues the request off its
+//        own allocate.
+//   S-D  STORE CADENCE. One store per N+2 cycles — the SAME figure as any
+//        other port-consuming command, so the store's period is S-B's. The
+//        two record slots (THE WRITE-THROUGH PATH above) are what keep the
+//        write path off the store's period: they sustain one record per
+//        ceil((N+5)/2) cycles, under the client face's rate at every N.
+//   S-E  FILL DELIVERY. Install granted B+5, install complete B+12, primary
 //        GATHER granted B+13, lanes written B+N+16 — the install-then-replay
-//        shape `l1_data_array`'s entry registered, here with its exact
-//        constants (the install's own four are exact; the replay's N is the
-//        primary's lanes). The model delivers the line in the fill's own port
-//        operation.
-//   D-F  CHAIN DRAIN. One member per ITS OWN N cycles: the rank adds a cycle of
+//        shape, with its exact constants (the install's own four beats are
+//        exact; the replay's N is the primary's lanes).
+//   S-F  CHAIN DRAIN. One member per ITS OWN N cycles: the rank adds a cycle of
 //        LATENCY to each drain, not a cycle of PERIOD, because the candidate's
 //        promotion (3 cycles behind a grant) and the port's regrant (N cycles)
 //        still gate the successor, and the rank's load overlaps both. A chain of
@@ -591,35 +586,34 @@
 //        it is drain-paced rather than face-paced, so the record path's
 //        ceil((N+5)/2) becomes the binding term and members drain one per 5
 //        cycles instead of 4. From N = 5 upward the port's own N binds again.
-//   D-G  EVERY INSTALL PINS. §5.3.1's narrowed rule; the sim still pins only a
-//        CHAINED fill (`complete_fill`: `pinned = next_in_chain != INVALID`).
-//        The spec is the contract (rule 1) and the pin is load-bearing for
-//        data correctness in the split install/delivery shape, so the RTL pins
-//        every install and the model is realigned.
-//   D-H  THE SIM'S `fill_installed_set_` is a same-tick wire; here the
-//        equivalent refusal is `l1_tag_array`'s `cmd_stall` for a command
-//        presented on the install cycle, TAG_STALE for one already in flight,
-//        and the same-row fill interlock for one waiting on the port. The
-//        window is wider by the attempt's length.
-//   D-I  RESIDENT SECONDARIES. §5.4 *Guaranteed* requires every later same-line
+//   S-G  EVERY INSTALL PINS (§5.3.1's narrowed rule). The pin is load-bearing
+//        for data correctness in the split install/delivery shape — the
+//        installed line is the only copy of the fetched data until the
+//        primary's own drain has read it — so it is set off the registered
+//        install grant, chained fill or not, with the same chain-growth
+//        suppression on the clear (`L1Cache` sets `pinned` at the same grant).
+//   S-H  A COMMAND RACING AN INSTALL IS REFUSED AND RE-PRESENTED. Here that is
+//        `l1_tag_array`'s `cmd_stall` for a command presented on the install
+//        cycle, TAG_STALE for one already in flight, and the same-row fill
+//        interlock for one waiting on the port; the timing model's refusal is
+//        its same-tick `fill_installed_set_` wire plus a live-tail re-read at
+//        the allocate. The mechanisms differ, the schedule does not — a
+//        refused command retries one cycle later on both machines.
+//   S-I  RESIDENT SECONDARIES. §5.4 *Guaranteed* requires every later same-line
 //        access to chain behind the fill "whether the load finds the line
-//        already resident"; this module implements that (RESIDENCY IS NOT THE
-//        HIT CONDITION above), and the model serves a resident access on
-//        residency alone (`L1Cache::process_load` / `process_store` take the hit
-//        path off the tag verdict with no chain test). The spec is the contract
-//        (rule 1), so the divergence is the MODEL's and is realigned there; the
-//        cycle consequence is that an access the model prices as a hit is priced
-//        here at its chain turn. It costs entries, not just cycles — a run of
+//        already resident"; both machines implement it (RESIDENCY IS NOT THE
+//        HIT CONDITION above; `L1Cache::process_load` / `process_store` take
+//        the same fork), so a resident access over a live chain is priced at
+//        its chain turn. It costs entries, not just cycles — a run of
 //        same-line accesses over a live chain occupies one MSHR each.
-//   D-J  THE READ HOLD BEHIND AN IN-CACHE RECORD. §5.3.2's read-ordering screen
+//   S-J  THE READ HOLD BEHIND AN IN-CACHE RECORD. §5.3.2's read-ordering screen
 //        lives in the transport and can only see a record the head slot has
 //        published, so this module holds a miss's ALLOCATE — and with it the
 //        external read it issues — while a record the screen cannot yet see
-//        names the same line (THE RECORD LEDGER'S OTHER JOB). The model needs no
-//        such hold: its screen sits inside `L1Cache`, on the same side of the
-//        boundary as the record, so nothing is ever invisible to it. The
-//        divergence is a hold of at most the record's compose run, on a
-//        same-line miss behind a store only.
+//        names the same line (THE RECORD LEDGER'S OTHER JOB). The timing
+//        model's `record_blinds_read` is the same hold over the same window:
+//        a same-line miss behind a store, for at most the record's compose
+//        run.
 //
 // ---------------------------------------------------------------------
 // SPEC-SILENT / FLAGGED, NOT DECIDED HERE

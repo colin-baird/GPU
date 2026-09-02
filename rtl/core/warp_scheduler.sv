@@ -357,11 +357,10 @@
 //   RAW/WAW -> TWAIT hold -> CPWAIT hold -> the per-unit structural gate ->
 //   TMEMRD row-parity -> the §5.7 shared-store RAW gate
 //
-// The last of those is RTL-ONLY and has no position in the sim's order because
-// the sim has no such gate: its functional model applies stores at issue, so
-// §5.7's RAW grant is free there and must be built here. It sits last, past
-// every gate the two machines share, so no shared refusal changes its reported
-// outcome. See `tsmem_ok_a_d` for the gate and its soundness argument.
+// The last of those sits last on both machines (the sim reports it as
+// SMEM_STORE_DRAIN, past every other gate), so no other refusal changes its
+// reported outcome. See `tsmem_ok_a_d` for the gate and its soundness
+// argument.
 //
 // and the first eligible warp in round-robin order wins. All eight warps'
 // conjunctions are evaluated in PARALLEL here where the sim walks them in a
@@ -2425,12 +2424,13 @@ module warp_scheduler #(
     // `active_count > 0 && arrived_count == active_count`, which differs from
     // `arrived ⊇ active` if a warp is ever deactivated while parked.
     //
-    // THE §5.7 AND IS AN RTL-ONLY TERM AND IS SPEC-MANDATED. §5.7's
-    // synchronization note makes it an obligation on the synthesized scheduler
-    // that a barrier not release while an arrived warp's SHSTs are still
-    // draining toward the banks — the arrived bitmask does not provide that by
-    // itself. The simulator satisfies the guarantee trivially (its functional
-    // model applies stores at issue) and carries no such term.
+    // THE §5.7 AND IS SPEC-MANDATED, AND BOTH MACHINES CARRY IT. §5.7's
+    // synchronization note makes it an obligation on the scheduler that a
+    // barrier not release while an arrived warp's SHSTs are still draining
+    // toward the banks — the arrived bitmask does not provide that by itself.
+    // The timing model ANDs the same committed quiescence
+    // (`SharedMemoryUnit::current_store_path_quiescent()`) into its
+    // all-arrived condition.
     //
     // THE POPCOUNT EQUALITY IS PRECOMPUTED ONE CYCLE AHEAD, IN BOTH
     // POLARITIES. The only next-state term a register cannot supply is the

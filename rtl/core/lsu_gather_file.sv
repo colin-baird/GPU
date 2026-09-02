@@ -6,8 +6,9 @@
 //
 // Sim mirror: `LoadGatherBufferFile` (sim/include/gpu_sim/timing/
 // load_gather_buffer.h). The architectural state is the same set of fields
-// §5.2.1 tabulates; the two places this unit deliberately departs from the
-// timing model are named under DIVERGENCES below.
+// §5.2.1 tabulates; the two schedule points this unit's storage imposes, and
+// which the timing model charges identically, are named under THE TWO
+// SCHEDULE POINTS below.
 //
 // ---------------------------------------------------------------------
 // A BUFFER IS A (WARP, ENTRY) PAIR, AND THE ENTRY IS THE ONLY ROUTING KEY
@@ -192,7 +193,7 @@
 // which names rows and not warps, so a warp with several completions queued
 // takes its turns interleaved with everyone else's rather than in a block. It
 // occupies A CYCLE OF ITS OWN: the winner is registered before the read address
-// and the winner's metadata mux read it (see divergence 1).
+// and the winner's metadata mux read it (see schedule point 1).
 //
 // The pick is written as a MASKED-PRIORITY select: thin the candidates to the
 // rows at or after the pointer and take the lowest set bit, or, if that set is
@@ -259,16 +260,17 @@
 // edges it did, so the drop still fires at T and the pick still runs at T.
 //
 // ---------------------------------------------------------------------
-// DIVERGENCES FROM THE TIMING MODEL (registered, not silent)
+// THE TWO SCHEDULE POINTS (this unit's storage imposes them; the timing model
+// charges the same two — `LSU_GATHER_WB_REQUEST_CYCLES` and its registered
+// busy read)
 //
-//   1. COMPLETION -> WRITEBACK REQUEST IS +3 CYCLES. The sim raises its
-//      writeback the same tick a buffer fills, because its values are a plain
-//      array and its selection is free. Here the values are in block RAM at
-//      OUTPUT_REG=1 and the round-robin selection is a pipeline stage, so the
-//      sequence is: cycle T the completion is visible in `cand_q` and the
-//      WINNER IS PICKED; T+1 the read is issued from the registered winner;
-//      T+2 the read is in flight; T+3 `wbr_valid_q` rises with `wbr_data_q`
-//      already stable. The valid is sequenced behind the read deliberately —
+//   1. COMPLETION -> WRITEBACK REQUEST IS +3 CYCLES. The values are in block
+//      RAM at OUTPUT_REG=1 and the round-robin selection is a pipeline stage,
+//      so the sequence is: cycle T the completion is visible in `cand_q` and
+//      the WINNER IS PICKED; T+1 the read is issued from the registered
+//      winner; T+2 the read is in flight; T+3 `wbr_valid_q` rises with
+//      `wbr_data_q` already stable. The valid is sequenced behind the read
+//      deliberately —
 //      the data face is the RAM's own output register, not a copy of it, which
 //      is what keeps 1,024 bits of flops out of this unit. That works because
 //      the wrapper promises `rdata_q` HOLDS while `ren` is low, and no second
@@ -286,11 +288,12 @@
 //      selection.
 //   2. THE CLAIM IS NOT FORWARDED COMBINATIONALLY. `gb_busy_q` is a flop
 //      output, so a claim is visible to the coalescer the cycle AFTER it is
-//      taken; the sim forwards it within the tick. The producer contract
-//      ("a claim never targets a busy (warp, entry)") is what makes the
-//      difference unobservable: the coalescer issues one claim and then waits.
+//      taken; the sim's `LoadGatherBufferFile` publishes its busy level the
+//      same way (a REGISTERED read). The producer contract ("a claim never
+//      targets a busy (warp, entry)") is what makes the placement
+//      unobservable: the coalescer issues one claim and then waits.
 //
-//   WHAT IS NOT A DIVERGENCE: WRITEBACKS ACROSS ONE WARP'S ENTRIES MAY COMPLETE
+//   NOT A SCHEDULE POINT: WRITEBACKS ACROSS ONE WARP'S ENTRIES MAY COMPLETE
 //   OUT OF ORDER. §5.2.1 retains ordering WITHIN an entry — every fill of a
 //   buffer lands before its writeback — and imposes none ACROSS a warp's
 //   entries: a warp's second load can retire before its first if the first

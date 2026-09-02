@@ -8,9 +8,9 @@
 // `cycles_remaining_` counts ceil(LANES / units) cycles before the entry
 // reaches the FIFO. This unit is that countdown made structural: the count IS
 // the beat walk, and the entry reaches the FIFO a beat at a time instead of
-// whole. Occupancy is BEATS + 1 cycles — the sim's ceil(LANES / units) plus the
-// one drain cycle the select→add pipeline below costs (divergence, registered
-// under THE TWO-STAGE WALK).
+// whole. Occupancy is BEATS + 1 cycles — ceil(LANES / units) select cycles
+// plus the one drain cycle the select→add pipeline below costs, which the sim
+// charges as `LSU_AGEN_DRAIN_CYCLES` (see THE TWO-STAGE WALK).
 //
 // ---------------------------------------------------------------------
 // WHAT THIS UNIT OWNS, AND WHAT IT DELIBERATELY DOES NOT
@@ -111,20 +111,21 @@
 // window, and hand the FIFO a partial entry to account for. The gate is one
 // registered bit read once per operation.
 //
-// DIVERGENCES FROM THE SIM (registered, not silent)
+// THE TWO SCHEDULE POINTS THE TIMING MODEL SHARES (`LdStUnit`)
 //
-//   A1  WHERE THE STALL LANDS. The sim completes address generation and then
-//       retries the FIFO push while full, so its stall lands AFTER the walk;
-//       this unit's lands BEFORE it. Unbackpressured behavior is identical;
-//       under backpressure the sim holds a finished entry and this unit holds
-//       an unstarted one. Neither loses the operation.
-//   A2  OCCUPANCY IS BEATS + 1, NOT BEATS. The sim's `cycles_remaining_` is
-//       ceil(LANES / units) = BEATS; this unit adds the select→add pipeline's
-//       one drain cycle (see THE TWO-STAGE WALK), so an operation occupies the
-//       AGU for BEATS + 1 cycles and `busy_q` spans BEATS of them. The
-//       back-to-back accept CADENCE is unchanged at BEATS — successive walks
-//       share the drain cycle — so the extra cycle is pure latency, and it buys
-//       the 150 MHz closure the one-rank form did not reach.
+//   A1  WHERE THE STALL LANDS. An operation presented while the target FIFO
+//       has no free entry is held BEFORE the walk starts — never mid-beat,
+//       never after a finished walk. `LdStUnit` holds the same way: its walk
+//       is armed only once its admission gate passes. Unbackpressured
+//       behavior is a plain BEATS-beat walk; under backpressure the operation
+//       waits unstarted, and nothing is lost.
+//   A2  OCCUPANCY IS BEATS + 1, NOT BEATS. ceil(LANES / units) = BEATS select
+//       cycles plus the select→add pipeline's one drain cycle (see THE
+//       TWO-STAGE WALK; the sim's `LSU_AGEN_DRAIN_CYCLES`), so an operation
+//       occupies the AGU for BEATS + 1 cycles and `busy_q` spans BEATS of
+//       them. The back-to-back accept CADENCE is BEATS — successive walks
+//       share the drain cycle — so the extra cycle is pure latency, and it is
+//       what bought the 150 MHz closure the one-rank form did not reach.
 //
 // ---------------------------------------------------------------------
 // CHANNEL CONTRACTS (timing_discipline.md classification in the port list)

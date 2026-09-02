@@ -1464,8 +1464,8 @@ copy engine's write port.
     `cap2_serve_q`, the same bookkeeping one cycle on, where the routed words actually arrive and
     `res_data_q` is written. `cap_bank_q` has no counterpart there: it steered the route at the
     network's INPUT and travels through the cut with its payload. That one rank is the whole of the
-    load-vs-store occupancy fork, and it is a **registered divergence from the timing model** (see
-    `UNTESTED.md` and `project_status.md`).
+    load-vs-store occupancy fork, and it is the `+1` the timing model's fast-load (`PHASES + 1`)
+    and slow-load (`2W + 3`) service counts carry (§5.7).
 - **`store_path_quiescent_q` carries `wr_pipe_q`**, a `WNET_LAT`-deep (2) shift register set on every
   cycle SIMT store records are presented to the write network. Quiescence is a claim about the BANK
   PORTS and the occupancy stops short of them, so the predicate is `no queued entry && no draining
@@ -1516,8 +1516,8 @@ copy engine's write port.
     cycle's slot write itself (same edge, same enable) and cleared by the pop that consumes the slot,
     and `fifo_pop` gains `&& sc_ready_q[sc_rd_ptr_q]`. So **a head is poppable at push + 2, never at
     push + 1** -- unchanged by the detector split, which reuses that cycle rather than adding one; the
-    FIFO-admission `+1`, a registered divergence from the timing model (see `UNTESTED.md` and
-    `project_status.md`). Everything downstream of the pop is unchanged. Quiescence needs no sidecar
+    FIFO-admission `+1`, which the timing model charges the same way (an entry pushed at `p` is
+    poppable at `p + 2`). Everything downstream of the pop is unchanged. Quiescence needs no sidecar
     term: `fifo_mlab` registers head validity at the push edge, one cycle ahead of the ready bit, so
     a staged entry is already covered by the conservative queue term.
 - **`res_data_q`'s enables read only registers.** The 1,024-register result bank (32 lanes x 32 b,
@@ -1884,21 +1884,19 @@ as three operations on one command port:
 - **`butterfly_net` is not reusable here.** It routes `2**STAGES` positions under GLOBAL per-stage
   controls, so its family is XOR permutations and broadcast/merge collapses over a square position
   set; this unit needs per-lane arbitrary selects over a rectangular 8 x 8 mapping.
-- **TWO registered divergences vs the sim, not absorbed:** (1) **latency +3** -- the result lands
-  `N + 3` cycles after the grant where the timing model applies at `N`, uniformly for all
+- **TWO schedule terms the timing model charges identically** (`L1_ARRAY_RESULT_TRAIL_CYCLES`,
+  `L1_ROW_TURNAROUND_TRAIL_CYCLES` in `cache.h`): (1) **latency +3** -- the result lands
+  `N + 3` cycles after the grant, uniformly for all
   three operations. One cycle is the select stage (routing a full line, 32 lane words and 32 byte
   offsets into a 32:1 select fabric in the producer's own cycle would put the producer's address
   path and this fabric in one period), one is the banks' output register, which keeps the gather
   cone launching from inside the M10K, and one is the FABRIC-A/FABRIC-B cut, which halves both
   per-direction cones.
   (2) **the write turnaround** -- three cycles on a writer -> same-row-reader handoff (store or
-  fill; the fill-behind-store arm no longer exists, both writers sharing one write window), which the
-  timing model does not have at all, and which is the price of a single-ported array rather than a
-  fabric register. **The WALK itself is not a divergence** -- `N` is the model's own charge, computed
-  from the same lane mask and quarter bits -- so throughput is exact (one operation per its own `N`
-  cycles), and a different-row reader behind a writer pays nothing. Both divergences are resolved --
-  absorbed into the sim, or removed from the RTL -- at the unit's convergence, per the standing
-  small-divergence policy.
+  fill; the fill-behind-store arm no longer exists, both writers sharing one write window), the price
+  of a single-ported array rather than a fabric register. **The WALK is the same charge on both
+  machines** -- `N` is computed from the same lane mask and quarter bits -- so throughput is one
+  operation per its own `N` cycles, and a different-row reader behind a writer pays nothing.
 - **§5.3.2's write-through payload is settled, and it is the compose tap.** The record the write
   buffer holds is the masked store record the tap publishes beat by beat, so there is no second port
   grant and no read-back of the line the store just composed -- the store costs the sim's one grant.
@@ -1921,9 +1919,10 @@ as three operations on one command port:
   plus the mechanical smoke gate `rtl/CLAUDE.md` § Test-authoring timing requires per new module:
   `tb/l1_data_array/` (both X modes). The unit's **exploration window, REOPENED by the banked
   reshape, has had its FIT half discharged** -- P18 harvested 2026-08-09 and the ALM verdict
-  accepted by the user (Fit block below) -- but it stays OPEN for the remaining two conditions, the
-  full ladder rebuild (directed walk suite, SVA, mutation gates, L3 lockstep) and the one-time sim
-  realignment, with an `UNTESTED.md` entry open for as long as the window is. Two lint variants cover the elaboration paths the default
+  accepted by the user (Fit block below) and the sim realignment done (the model charges the array's
+  schedule) -- but it stays OPEN for the remaining condition, the
+  full ladder rebuild (directed walk suite, SVA, mutation gates, L3 lockstep),
+  with an `UNTESTED.md` entry open for as long as the window is. Two lint variants cover the elaboration paths the default
   does not: `_one_beat` the degenerate `BEAT_LANES = LANES` shape (single-entry phase one-hot,
   zero-width replications in the one-hot constants; it cannot satisfy the quarter guard, so it
   carries `BANKED = 0` by construction), and `_unbanked` the unconditional whole-line port at the
@@ -2103,11 +2102,10 @@ their chains, the pins, the write buffer and the line data all live above or bes
   is written back (write-through), and nothing above this unit needs to prevent it: a write in
   flight pins no line, because §5.4's same-address ordering closes at the external port rather than
   by residency (§5.3.2's read-ordering screen, §5.6.1's same-port rule).
-- **Registered divergence vs the timing model:** the sim resolves a tag lookup in the cycle the
-  command is consumed (a data-free `Reg<vector<CacheTag>>` read); the RTL publishes the verdict two
-  cycles later. Whether that becomes a cycle of L1 hit latency is a CACHE-CONTROLLER question (the
-  controller's own pipeline may absorb it), so it is registered here and decided at the controller
-  step, not absorbed silently.
+- **The two-cycle verdict is the timing model's schedule too:** `L1Cache` presents the lookup at
+  `C` and reads its verdict at `C+2` (`L1_ACT_LATENCY_CYCLES` counts the disposition register
+  behind it), so the two cycles are part of the shared load-hit latency (`C+N+7`, the controller's
+  schedule term S-A), not a difference between the machines.
 - **Status / ladder:** L0 green (`rtl_lint_l1_tag_array`, `rtl_yosys_smoke_l1_tag_array`); L1
   SMOKE only -- `tb/l1_tag_array/`, both `--x-assign` modes -- under the open settle-first window;
   L2/L3 pending a cache controller and a boundary capture at this edge; **L4 SYNTH-PENDING (P19)**.
@@ -2263,16 +2261,16 @@ all** -- a fetched line never enters this unit; the beats in flight live in `l1_
   a 4-deep file of very wide records is an MLAB/M10K PACKING risk (now a deliberate MLAB mapping,
   gated as `mlab == 130`), a 256-entry set-indexed vector is the P13 INFERENCE class, and one
   assertion over both could not say which fired.
-- **Registered divergences vs the timing model** (both to be absorbed or accepted at the controller
-  step, per the standing small-divergence policy): the ENTRY READ costs a cycle the sim's direct
-  `current_at()` does not (combinational forward data out of a module is forbidden, and putting the
-  4:1 mux in the controller would only move it); and the DRAIN CANDIDATE is published one cycle
-  behind the file, so a secondary that becomes head at N is offered at N+1. The candidate carries the
-  whole record precisely so a chain still drains at one entry per cycle once offered -- a read round
-  trip per entry would have halved that, which is the throughput the sim has.
-- **Registered divergence added with the streamed fill:** the primary's release moves from its
-  install to its drain completion, so MSHR occupancy -- and the `MSHR_FULL` window with it -- is
-  wider than the timing model's by the install-to-drain-completion distance.
+- **Two schedule terms the timing model charges identically** (`cache.h`'s fill and drain
+  constants): the ENTRY READ costs a cycle (combinational forward data out of a module is forbidden,
+  and putting the 4:1 mux in the controller would only move it; the model's fill FSM has the line
+  address at `B+1` for the same reason); and the DRAIN CANDIDATE is published one cycle behind the
+  file, so a secondary that becomes head at N is offered at N+1 (the model's candidate promotion).
+  The candidate carries the whole record precisely so a chain still drains at one entry per cycle
+  once offered -- a read round trip per entry would have halved that.
+- **The primary's release is at its drain, not its install,** on both machines: an entry is
+  released one cycle after its drain's grant (`L1_MSHR_RELEASE_LAG_CYCLES`), so MSHR occupancy --
+  and the `MSHR_FULL` window with it -- spans the install-to-drain distance.
 - **Fit (P20, composed with `l1_pin_file`).** The MLAB round HARVESTED 2026-08-09 -- **all
   assertions pass: mlab == 130 exact (two banks of `ceil(1299/20)` = 65), 1,300 ALMs used for memory,
   0 M10K, 0 DSP, 2,538 ALM / 1,838 registers total, setup slack +0.461 ns.** Against round 3's
@@ -2318,8 +2316,8 @@ else.
   it. Deadlock-free: the pin that defers the head clears when its chain has drained, and neither
   that chain's drains nor its primary's install needs anything from the beats stuck behind the head
   -- they need the array's command port and the tag array, neither of which the parked fill holds.
-  It delays installs; it cannot wedge them. This is a **registered divergence**: the sim installs
-  ready fills in any order across MSHRs.
+  It delays installs; it cannot wedge them. The timing model holds its `pending_fill_` the same
+  way: a second response is not taken until the current install completes.
 - **Why the beats park here and not in the MSHR file.** The alternative is `NUM_MSHRS` whole-line
   fabric registers (4,096 flops) which additionally force the line to exist at full width -- the
   exact shape the quarter-line datapath exists not to build.
@@ -2497,8 +2495,8 @@ writes (§5.6.1) and the cache keeps no per-write accounting.
   property of the live SET, which the queue's shift permutes but does not change). `screen_valid_q`
   clears on every read-queue pop and sets one cycle after a head is present, so a verdict is never
   read against a head other than its own -- at the cost of **one warm-up cycle per read head**
-  (+1 on every read submission, a registered divergence vs the timing model, which screens
-  combinationally and cache-side). **A warming-up read is not overtaken:** a write goes only when
+  (+1 on every read submission; the timing model registers its screen verdict the same way, on the
+  cache side of the boundary -- §5.6.1). **A warming-up read is not overtaken:** a write goes only when
   there is no read head at all or the head carries a valid MATCH verdict, so strict reads-first
   survives at the price of one idle port cycle. The header's freeze argument is why a late verdict
   is only ever conservative -- the set of buffered writes aliasing a queued L1 read is frozen at the
@@ -2582,13 +2580,12 @@ writes (§5.6.1) and the cache keeps no per-write accounting.
   against the sim's unbounded one per cycle and a stall wire that is never driven;
   **D3** read return bandwidth is one line per `LINE_BEATS` cycles against the sim's one per cycle.
   Reads are otherwise EXACT up to the screen's warm-up cycle below.
-- **A fourth divergence, rooted in the screen rather than the backend model:** the registered verdict
-  costs one warm-up cycle per read head, so the composed structural read depth is **9** cycles
-  (client stage -> metadata head) where the sim's combinational cache-side screen implies 8. A bus
-  model at delay `(L + 1) - 9` reproduces the sim's `L + 1` head latency cycle for cycle. Sustained
-  cadence is unaffected -- the read command period at the Avalon face stays 2 cycles and the return
-  period stays `LINE_BEATS` -- so the shift is a one-time +1 on each read's submission, not a
-  bandwidth loss.
+- **The screen's warm-up is a shared charge, placed differently:** the registered verdict costs
+  one warm-up cycle per read head on both machines (§5.6.1), the RTL's inside the transport and the
+  timing model's inside `L1Cache` ahead of its request slot; the composed structural read depth is
+  **9** cycles (client stage -> metadata head), and a bus model at delay `(L + 1) - 9` puts the two
+  metadata heads on the same cycle. Sustained cadence is unaffected -- the read command period at
+  the Avalon face stays 2 cycles and the return period stays `LINE_BEATS`.
 
 ### `core/lsu_mem_cluster.sv`
 
@@ -2815,11 +2812,12 @@ at a time instead of whole.
   already queued ahead of any later entry's, which is what lets the coalescer pop `BEATS` beats
   unconditionally with no per-beat valid check. Put the meta first and the implication runs
   backwards. See `core/lsu_addr_fifo.sv`, where the invariant is load-bearing.
-- **Registered divergences vs the timing model** (header sections `A1` / `A2`): the sim retries a
-  FULL FIFO after finishing address generation, so its stall lands AFTER the walk where this unit's
-  lands BEFORE it (unbackpressured behavior is identical; neither loses the operation); and
-  occupancy is **BEATS + 1, not BEATS** -- the select->add rank's drain cycle, which is latency
-  rather than throughput and is what bought the 150 MHz closure the one-rank form did not reach.
+- **Two schedule points the timing model shares** (header sections `A1` / `A2`): an operation
+  presented while the target FIFO has no free entry is held BEFORE the walk starts (`LdStUnit` arms
+  its walk only once its admission gate passes; neither machine loses the operation); and
+  occupancy is **BEATS + 1, not BEATS** -- the select->add rank's drain cycle
+  (`LSU_AGEN_DRAIN_CYCLES`), which is latency rather than throughput and is what bought the
+  150 MHz closure the one-rank form did not reach.
   The accept CADENCE stays at BEATS, since successive walks share that drain cycle.
 - **Status / ladder:** L0 (`rtl_lint_lsu_agen`, `rtl_lint_lsu_agen_wide_beat`,
   `rtl_yosys_smoke_lsu_agen`); L1 **SMOKE only** -- `tb/lsu_agen/`, both `--x-assign` modes -- under
@@ -3037,13 +3035,14 @@ FLAT ROW `{warp, entry}` = `warp * ENTRIES + entry`, and nothing in the unit dis
   read; the only reachable collisions are mixed-address, which the wrapper defines fully. The held
   presentation is the RAM's own output register with `ren` low, so later beats writing other rows
   cannot disturb it.
-- **Registered divergences vs the timing model:** completion -> writeback request is **+3 cycles**
-  (T the completion is visible and the winner is picked, T+1 the read is issued off the registered
-  winner, T+2 in flight, T+3 `wbr_valid_q` with data already stable) where the sim raises its
-  writeback the same tick a buffer fills -- the values being in block RAM at `OUTPUT_REG=1` and the
+- **Two schedule points the timing model charges identically:** completion -> writeback request is
+  **+3 cycles** (T the completion is visible and the winner is picked, T+1 the read is issued off the
+  registered winner, T+2 in flight, T+3 `wbr_valid_q` with data already stable; the sim's
+  `LSU_GATHER_WB_REQUEST_CYCLES`) -- the values being in block RAM at `OUTPUT_REG=1` and the
   pick being a pipeline stage; and the CLAIM IS NOT FORWARDED COMBINATIONALLY, `gb_busy_q` being a
-  flop output where the sim forwards within the tick (unobservable under the producer contract, the
-  coalescer issuing one claim and then waiting). **NOT a divergence:** writebacks across one warp's
+  flop output that the sim reads as a REGISTERED level too (unobservable under the producer
+  contract either way, the coalescer issuing one claim and then waiting). **NOT a schedule point:**
+  writebacks across one warp's
   entries may complete out of order -- §5.2.1 retains ordering only WITHIN an entry, and the WAW
   gate makes concurrent entries of one warp name distinct `rd`, so two packets can never race for
   one register-file target.
@@ -3852,10 +3851,12 @@ cycle of margin, so S7 reads it directly. The `tl_*` load face is PROVISIONAL (T
 CSR/DMA loader lands; `alu_unit`'s `jn_*`/`tm_*` precedent) — words below the table depth write
 every lane copy, words at or above it route to the descriptor file through a one-cycle load rank
 (the write-time decode runs across its own cycle, so every `tl_*` write lands +1; the face has no
-architectural timing contract), and a load concurrent with a drain is UNDEFINED. Ledger **D1–D3 OPEN** (the DSEL face cycle, the S0/S1 PRE split, the S6/S7
-POST split: `SFU_PIPE_DEPTH` 5 → 8, occupancy 21 → `GROUPS + 8` = 24, §4.7 offset 23 →
-`GROUPS + 10` = 26) and **D4 OPEN** (out-of-range table reads WRAP rather than returning zero);
-sim and spec §2.3.3/§2.3.4/§4.3/§4.6/§4.7 realign at convergence. Sim mirror: `sfu_evaluate`
+architectural timing contract), and a load concurrent with a drain is UNDEFINED. The pipe's shape is
+the shared one: the DSEL face cycle, the S0/S1 PRE split and the S6/S7 POST split give
+`SFU_PIPE_DEPTH` = 8, occupancy `GROUPS + 8` = 24 and the §4.7 offset `GROUPS + 10` = 26 in the RTL,
+the sim (`sfu::SFU_PIPE_DEPTH`, `compute_sfu_occupancy`) and spec §2.3.4/§4.6/§4.7 alike, and
+out-of-range table reads WRAP on both machines (`LookupTable::read` indexes modulo the depth, spec
+§2.3.3). Sim mirror: `sfu_evaluate`
 (`sim/src/functional/sfu_eval.cpp`, the bit-exact value model) and the SFU occupancy model.
 
 ### `core/issue_pkg.sv`
@@ -3985,11 +3986,11 @@ which is the shape a RAM cannot serve. Sim mirror: `WarpScheduler`
 (`sim/src/timing/warp_scheduler.cpp`) -- the gate ORDER (:347-723) and the issue-consumed /
 dispatched split are that object's, edge for edge.
 
-**The §5.7 shared-store RAW gate (`tsmem_ok_a_d`, RTL-ONLY).** §5.7 grants that a warp's staging
+**The §5.7 shared-store RAW gate (`tsmem_ok_a_d`).** §5.7 grants that a warp's staging
 `SHST`s are visible to its own later `TMMA`/`TMEMLD` operand fetch on program order alone, and names
-the synthesized scheduler as the place that pays for it — the functional model applies stores at
-issue, so the timing model has no counterpart gate and the RTL's extra refusals are a registered
-CONSERVATIVE cycle divergence. A candidate of the scratchpad-reading tensor class (TMMA and TMEMLD;
+the scheduler as the place that pays for it; the timing model carries the same two-term gate and
+reports its refusals as `SchedulerIssueOutcome::SMEM_STORE_DRAIN`. A candidate of the
+scratchpad-reading tensor class (TMMA and TMEMLD;
 `TMEMZ` writes a zero row and `TMEMRD` reads TMEM, so neither is gated) is ineligible unless BOTH
 terms hold, and neither alone is sound. `sm_store_path_quiescent_q` — `smem_unit`'s committed-state
 answer for the current cycle — covers the tail nothing else can see, an op already counted complete
@@ -4407,9 +4408,9 @@ on a flop-only interior change — so P44's standing numbers describe an earlier
 | Fault face out | `pf_valid_q`/`pf_warp_q`/`pf_cause_q`, REGISTERED, **PROVISIONAL** (the panic controller is D5-deferred). §4.8.3 hardware cause 0x2 for INVALID; 0x0 for EBREAK, which is NOT the architectural cause — §4.8.2 has the controller read `r31` lane 0 from the GPRF, a port this stage does not have |
 | Panic control in | `panic_issue_inhibit` (COMBINATIONAL, top-of-cycle, row 23) and `fl_flush` (REGISTERED). An inhibited cycle mutates nothing but the logical clock and HOLDS the issue face, mirroring the sim — the controller's same-cycle flush is what discards it (§4.8.1 steps 2-3 are one cycle), which is a TB-legality obligation while the controller is deferred |
 | Flush scope (D5) | Clears the scheduling state (shadow, barrier, the WINNER RECORD, issue face + sidebands, fault face, diagnostics, bitmap, countdowns, pointer, logical clock, predictor) — clearing the record is what stops a decision taken in the §4.8.1 boundary window from ever acting. Does NOT clear `active_q` (§4.8.1 step 6 is the controller's, after the drain), `tmem_base_q` (§6.6's launch clear), or THE FOUR ISSUED TOTALS — no RTL producer has a flush port, so clearing one half of a modular pair would corrupt the difference for the rest of the run (a deliberate deviation from the sim's full `reset()`) |
-| Diagnostics out | `diag_q` (`[NUM_WARPS-1:0][4:0]`, `issue_pkg::issue_outcome_e`), REGISTERED — observability only, value-comparable with the sim's `current_diagnostics()` for codes 0..18 **one cycle later than the decision's own effects** (cycle N reports at edge N+2: the scan's raw verdicts — every warp's outcome, `hd_pop`, `win_arr` — register in the pick cycle as `dg_*_q` and the code is one LUT of flops the cycle after, so the diagnostic stays out of the select recurrence, whose tail binder it was; both ranks advance under `run`, a flush clears both); code 19 (`ISO_SMEM_STORE_DRAIN`) is §5.7's RTL-only gate and has no sim counterpart |
+| Diagnostics out | `diag_q` (`[NUM_WARPS-1:0][4:0]`, `issue_pkg::issue_outcome_e`), REGISTERED — observability only, value-comparable with the sim's `current_diagnostics()` for codes 0..18 **one cycle later than the decision's own effects** (cycle N reports at edge N+2: the scan's raw verdicts — every warp's outcome, `hd_pop`, `win_arr` — register in the pick cycle as `dg_*_q` and the code is one LUT of flops the cycle after, so the diagnostic stays out of the select recurrence, whose tail binder it was; both ranks advance under `run`, a flush clears both); code 19 (`ISO_SMEM_STORE_DRAIN`) is §5.7's RAW gate, appended past `ISSUED` at both ends so it is value-comparable too |
 | Decode contracts inherited | unused source fields read x0 (both pending bits are read unconditionally, as `opcol` drives both GPRF ports unconditionally; bit 0 of every pending word is a constant zero and both scoreboard faces discard a register-0 name, so an x0 field tracks zero forever); a UNIT_SYSTEM op carries `has_rd = 0`; TWAIT/CPWAIT immediates are zero-extended into `imm[11:0]` |
-| Ledgered divergences | (1) the global occupancy gate is up to ONE ENTRY more conservative than the sim's mid-walk, because `st_fifo_count_q` opens an entry at its first beat push while `st_fifo_pushes_q` counts at the meta push; (2) the shared gate is likewise up to one entry more conservative, its in-transit term being measured from completions rather than pushes; (3) the §5.7 barrier-release AND has no sim counterpart, and neither does §5.7's shared-store RAW issue gate on `TMMA`/`TMEMLD` (both are RTL-only obligations the functional model's apply-at-issue store semantics make free); (4) **the one-entry conservative margin on all four occupancy gates** (above) — user-approved, spec §4.3, conservative-only and deadlock-free, with the sim realignment gated on timing closure plus sign-off; (5) every gate a PRODUCER frees is honored one cycle late, always in the refusing direction, because eligibility registers a rank early |
+| Ledgered divergences | (1) the global occupancy gate is up to ONE ENTRY more conservative than the sim's mid-walk, because `st_fifo_count_q` opens an entry at its first beat push while `st_fifo_pushes_q` counts at the meta push; (2) the shared gate is likewise up to one entry more conservative, its in-transit term being measured from completions rather than pushes; (3) the §5.7 barrier-release AND and the §5.7 shared-store RAW issue gate on `TMMA`/`TMEMLD` are both carried by the timing model as well (`current_store_path_quiescent()` ANDed into its all-arrived condition; the two-term RAW gate reported as `SMEM_STORE_DRAIN`), so neither is a divergence; (4) **the one-entry conservative margin on all four occupancy gates** (above) — user-approved, spec §4.3, conservative-only and deadlock-free, with the sim realignment gated on timing closure plus sign-off; (5) every gate a PRODUCER frees is honored one cycle late, always in the refusing direction, because eligibility registers a rank early |
 
 ### `core/reconv_stack.sv`
 
@@ -4482,11 +4483,15 @@ ALU's (the two faces compose as a plain OR), and `rdr_busy` reaches nothing but 
 reads no ALU transient. Merge-ending final pops load no slot and never wait; deferral is bounded
 (each walk claims once, and a claiming warp then leaves resolve for its whole refill window).
 
-DIVERGENCE LEDGER: **D1** — a spent run of ≥ 2 that terminates in a switch costs `run` cycles here
-(plus the redirect slot's cycle and any cycles it waits for the channel) and one in the timing model, which reports
-merge-then-switch as `JOIN_SWITCH` with
-`join_entries_drained` at zero; run == 1 matches exactly. **D2** — the mask update is registered
-(the `dv_push` precedent). **D3** — the `rc_hold` / `rc_clear` pair has no sim counterpart.
+THE WALK, THE MASK AND THE HOLD (shared with the timing model's `ALUUnit`, whose per-warp
+`walk_left_` / `walk_switch_` and registered redirect slot are the same three): **W1** — a spent run
+of ≥ 2 that terminates in a switch costs `run` cycles (plus the redirect slot's cycle and any cycles
+it waits for the channel) on both machines; the functional model reports the spent run of a
+`JOIN_SWITCH` and the sim's ALU walks it one pop per unfrozen cycle; run == 1 resolves in one cycle.
+**W2** — the mask update is registered (the `dv_push` precedent), unobservable under the branch
+shadow. **W3** — the `rc_hold` / `rc_clear` pair keeps the shadow set for the whole walk; the sim's
+per-warp walk clears the shadow on its final pop and charges a second multi-merge its full run,
+the same observable.
 
 ### `core/issue_cluster.sv`
 
@@ -4758,7 +4763,7 @@ so the fetch loop is closed by sequential prefetch and a squash instead of a byp
 | NOT frozen by the writeback stall | §4.2 says so outright and the timing model runs `fetch_->evaluate()`/`commit()` unconditionally, so there is no `wb_stall_q` input and adding one would be a divergence -- a frozen front end would drop the redirect apply of a branch resolving into a stalled cycle. The §4.7 stall reaches this unit only indirectly, as decode backpressure once the buffers back up |
 | Speculation never faults | a wrong-path or past-the-end PC is ordinary speculation (§4.2, §4.8.4): no fault port, no range check. `instr_mem` takes the low word-index bits, so a past-the-end PC ALIASES within the image; an illegal word reaching the committed path panics at ISSUE as cause `0x2` |
 | Storage | fabric only: `nxt_q` (`NUM_WARPS × 32` = 256), the pick's registered partials `pblk_q` (`NUM_WARPS × PGRPS` = 24), `elig_q` (8), the residency bits (8), `rr_q` (3), the two one-cycle-later transient copies `rdr_oh_q2` / `deact_oh_q2` that widen the doom window (16), the arrival rank (`arr_word_q` 32 + `arr_pc_q` 32 + `arr_oh_q` 8 + `arr_valid_q` + `arr_taken_raw_q` + `fd_new_q` = 75), the two squash marks (2) and the sideband flops including the one-hot `fd_oh_q` (44) -- **436 flops exactly** at the default geometry, because the unit holds no instruction word. 0 M10K / 0 MLAB / 0 DSP |
-| Registered divergences from the timing model (realignment OWED) | **D1** the redirect and the retirement are registered once at the front-end boundary, so the flush, the address write, the doomed word and `rdz_clear` all land one cycle after the ALU asserts (+1 cycle of mispredict refill). **D3** sequential prefetch replaces the same-cycle next-PC bypass: a same-warp re-pick while its own word is arriving fetches `pc + 4` and is squashed if that word predicts taken, so the target is fetchable two cycles after the arrival. **D5** `im_ren = !hold` -- the image is read on every non-held cycle and a word landing with nothing picked is marked absent; pin-visible, no cycle effect at any face. **D1-ext** the pick reads registered partials, so a warp is NOT masked in the cycle its own registered transient stands: it may win that slot once and the word is doomed. **D6** the word standing in the fetch register when the registered retirement stands is doomed rather than enrolled (the timing model enrols it; everything after the retiring `ECALL` is dead code, §6.5, so the entry is inert). Each is priced and carried in `UNTESTED.md` and `resources/project_status.md`; §4.2 still describes the same-cycle redirect and the combinational image read, and is updated at the realignment with the owner's sign-off |
+| The schedule the timing model shares (`FetchStage`) | **D1** the redirect and the retirement are registered once at the front-end boundary, so the flush, the address write, the doomed word and `rdz_clear` all land one cycle after the ALU asserts (+1 cycle of mispredict refill; the sim's `redirect_q_` / `deact_q_` and their two-cycle doom windows). **D3** sequential prefetch replaces the same-cycle next-PC bypass: a same-warp re-pick while its own word is arriving fetches `pc + 4` and is squashed if that word predicts taken, so the target is fetchable two cycles after the arrival (the sim's arrival rank `arr_` and its `spec_` / `spec2_` squash marks). **D5** `im_ren = !hold` -- the image is read on every non-held cycle and a word landing with nothing picked is marked absent; pin-visible, no cycle effect at any face. **D1-ext** the pick reads registered partials, so a warp is NOT masked in the cycle its own registered transient stands: it may win that slot once and the word is doomed (the sim's scan reads committed eligibility the same way). **D6** the word standing in the fetch register when the registered retirement stands is doomed rather than enrolled on both machines (everything after the retiring `ECALL` is dead code, §6.5). §4.2 describes the registered redirect and the prefetch-with-squash image read |
 
 - **Ladder: L0 + SMOKE + L1 + SVA, with L2 owed and L3 PARKED.** The exploration window is
   OPEN (`UNTESTED.md`), but unusually for a unit in one, the authoring rungs are discharged:
@@ -4768,12 +4773,11 @@ so the fetch loop is closed by sequential prefetch and a squash instead of a byp
   structure-coupled, and re-pinned rather than re-derived as the shape changed.
   **L2 workload trace replay is owed and is blocked on a capture that does not exist** (the
   sim-side boundary traces are tensor, issue, copy and memory). **L3 is PARKED**:
-  `tb/lockstep/lockstep_fetch_unit.cpp` is still BUILT but its ctest is DISABLED, because the two
-  sides now close the fetch loop differently (the model reads the image combinationally and updates
-  a warp's PC in the tick it fetches; this unit guesses `pc + 4` and corrects a cycle after the
-  word arrives), so it is **red by construction until the sim realignment**; its two mutation
-  ctests pass VACUOUSLY meanwhile (the comparison already diverges, so a mutant diverges too).
-  Un-parking it is part of the realignment.
+  `tb/lockstep/lockstep_fetch_unit.cpp` is still BUILT but its ctest is DISABLED: it was parked
+  while the two sides closed the fetch loop differently, and now that `FetchStage` guesses `pc + 4`
+  and corrects at its arrival rank exactly as this unit does, re-deriving the comparison against the
+  realigned model and un-parking the ctest is the owed step; its two mutation ctests pass VACUOUSLY
+  while it stays parked (the comparison is not run, so a mutant cannot be told apart).
 - **Fit: P46 CLOSED (2026-08-27) -- resources are rules and hold (0 M10K / 0 MLAB / 0 DSP for
   this entity), and the composed probe closes the 150 MHz leaf gate at +0.067 ns (100 °C) /
   +0.130 (m40c) with ZERO negative pairs of 5,000 at either corner.** This entity's own cost at
@@ -4792,8 +4796,8 @@ so the fetch loop is closed by sequential prefetch and a squash instead of a byp
   prefetch with squash is what replaced it. **(3)** What the unit spends its budget on is stated in
   the header and measured: an image-launched capture must land within two lookup levels, and the
   address must be reached from flops in no more than four (this shape reaches it in three).
-  **The exploration window stays OPEN** until the one-time sim realignment of the divergence row
-  above is done; the fit half of the settle rule is discharged.
+  **The exploration window stays OPEN** for the ladder rungs still owed above (the L2 capture, the
+  parked L3); the fit half of the settle rule and the sim realignment are both discharged.
 
 ### `core/frontend_cluster.sv`
 
@@ -4815,8 +4819,9 @@ may be fetched once more from its stale address; every such word is doomed at it
 fetch unit widens each transient to a two-cycle doom window for exactly that reason -- so none is
 ever enrolled. `rdz_clear` acquires the same
 registered timing, which keeps the warp out of issue for one extra cycle and nothing else. The
-timing model applies the redirect in the resolve cycle, so this stage is a registered cycle-level
-divergence from it, taken so that no combinational redirect cone reaches the instruction image's
+timing model registers the redirect and the retirement at the same boundary (`FetchStage`'s
+`redirect_q_` / `deact_q_`) and applies them a cycle after the resolve; the register is here so that
+no combinational redirect cone reaches the instruction image's
 address. **It must remain the only registered slot on the redirect path**: a producer that registered
 its own redirect ahead of this node would put two cycles on it.
 
@@ -4839,7 +4844,8 @@ its own redirect ahead of this node would put two cycles on it.
   top (see its ladder note), which is also the only top where the §4.2 backpressure hold is
   presentable -- see the unreachability row above. **Owed:** L2 replay at the node's boundaries,
   and a cluster-scope lockstep against `FetchStage` + `DecodeStage` + `InstructionBuffer` together;
-  the unit-scope fetch lockstep is parked (ctest DISABLED, still built) until the sim realignment.
+  the unit-scope fetch lockstep is parked (ctest DISABLED, still built) pending its re-derivation
+  against the realigned `FetchStage`.
 - **Fit: P46 CLOSED 2026-08-27 -- storage is a rule and holds, and the 150 MHz leaf gate is MET.**
   This node is the campaign's DUT (`rtl/synth/probes/frontend_cluster/`, job
   `rtl-frontend-cluster`), gated at 150 MHz leaf posture, standard effort, `--parallel=1`, with
@@ -4856,9 +4862,9 @@ its own redirect ahead of this node would put two cycles on it.
   `project-plans/gamely-gating-gannet.md`; the full round ledger, the census at the closed shape,
   the per-entity decomposition and the divergence ledger live in `resources/project_status.md`,
   the P46 row of `rtl/synth/probes/README.md` and the probe's own `expected.json`. **The
-  exploration window stays OPEN** until the one-time sim realignment: the ladder rungs above and
+  exploration window stays OPEN** for the ladder rungs above and
   the `SYNTH-PENDING` re-fits the reshaped faces owe (P45 on the new decode shape; P48 / the
-  whole SM on the changed `sm_outer_cluster`) are what remains.
+  whole SM on the changed `sm_outer_cluster`); the sim realignment is discharged.
 
 ### `core/sm_outer_cluster.sv`
 
@@ -4898,7 +4904,7 @@ effect has to fire on the first cycle of a hold in both.
 
 | Contract point | Value |
 |---|---|
-| THE GLUE: §4.2's single redirect channel | Two producers meet here for the first time -- `issue_cluster`'s `rdr_*` (`alu_unit`'s EX3 transient: a mispredict, a jump, or a `JOIN_SWITCH`) and `reconv_stack`'s `rdr_*` (the ledger-D1 deep-drain redirect a walk owes from the final pop of a ≥ 2-entry merge ending at a live parked group, presented from the stack's registered slot the cycle after that pop). They merge as a **plain OR** because they are disjoint by construction, and the construction is the stack's own registered redirect slot: `rdr_busy` is wired to the ALU's `rdr_valid`, so a slot holding a walk's redirect does not present while that stands (`rc_hold` spanning every pending cycle), and the slots present one warp at a time. The merge is written as a priority select whose priority arm can never actually arbitrate -- the ALU is named first because it is the side with no deferral mechanism. Both claimants' valids (`rdr_alu_valid` / `rdr_walk_valid`) leave the node so the invariant is assertable |
+| THE GLUE: §4.2's single redirect channel | Two producers meet here for the first time -- `issue_cluster`'s `rdr_*` (`alu_unit`'s EX3 transient: a mispredict, a jump, or a `JOIN_SWITCH`) and `reconv_stack`'s `rdr_*` (the deep-drain redirect a walk owes from the final pop of a ≥ 2-entry merge ending at a live parked group, presented from the stack's registered slot the cycle after that pop). They merge as a **plain OR** because they are disjoint by construction, and the construction is the stack's own registered redirect slot: `rdr_busy` is wired to the ALU's `rdr_valid`, so a slot holding a walk's redirect does not present while that stands (`rc_hold` spanning every pending cycle), and the slots present one warp at a time. The merge is written as a priority select whose priority arm can never actually arbitrate -- the ALU is named first because it is the side with no deferral mechanism. Both claimants' valids (`rdr_alu_valid` / `rdr_walk_valid`) leave the node so the invariant is assertable |
 | The shadow clear FOLLOWS the registered redirect | `frontend_cluster` registers the redirect once at its boundary, so the buffer flush and `rdz_clear` land one cycle after the resolve. Every OTHER clear of the branch shadow that can accompany a redirecting resolve -- the stack's `rc_clear` on the completing pop of a walk that ends in a switch, and the ALU's own drain-pop clear when its counter finishes on the same cycle -- must therefore be deferred onto that registered clear, or the scheduler would see the shadow fall a cycle before the buffer is flushed and issue one wrong-path instruction from the stale head. The glue is two lines: `rdr_now_oh` is the resolving warp's one-hot, `rc_hold_eff = rc_hold \| rdr_now_oh` vetoes the ALU-side clears for the redirect's own cycle and `rc_clear_eff = rc_clear & ~rdr_now_oh` masks the stack's, and `rdz_clear` -- which stands the next cycle, when the veto is gone -- is the clear that lands. A NON-redirecting resolve is untouched: its clear lands in its own cycle exactly as before |
 | Launch fan-out (§6.2 step 4) | One `lch_valid`/`lch_pc`/`lch_warps` pulse, THREE consumers: `fetch_unit`'s PC file and residency, `warp_scheduler`'s residency plane, and `reconv_stack`'s per-warp mask/arm/stack reset. A PARTIAL launch is what makes the fan-out load-bearing -- an unlaunched warp must be absent from both the fetch scan and §4.9's barrier-release target, and one pulse to three consumers is what makes those answers agree. Note the two residency copies apply the pulse differently (set vs. replace); see `fetch_unit`'s header |
 | Internal edges | head face (`hd0/hd1_valid_q` + entries + `hd0/hd1_pend_q` + `ib_full_q`) → issue, `hd_pop` back; the §8 pending source (`pending_q`, `cmt_*`, `set_prev_*_q`) → the front end, which is where the §4.3 RAW/WAW read CLOSES: the buffers maintain the pending bits that ride with each entry, and this node is the only place the loop's two directions meet. Every wire of it is a flop output, so there is no cycle in the logic; `rdz_clear` → issue's shadow tracker; `reconv_stack`'s `mask_q` → the scheduler; issue's `ar_*` arm face → the stack; issue's `dv_push*` → the stack; the stack's `jn_*` answer → `alu_unit`; `rc_hold`/`rc_clear` → the scheduler's shadow clear, through the `rc_hold_eff` / `rc_clear_eff` deferral above; the dispatch face + `wb_stall_q[5]` + `was_frozen_q` → the stack's shadow pipe; `wb_stall_q[6]`/`[7]` → the multiply and SFU ranks; the two units' `fx_*` faces → `issue_cluster`'s `mul_*`/`sfu_*` passthroughs; `deact_*` → BOTH residency copies; the dispatch face → `multiply_unit` and `sfu_unit` (§4.5 self-select), their `fx_*` → the arbiter's `FIXED_MUL` / `FIXED_SFU` slices |
@@ -5529,7 +5535,7 @@ stimulus, and compares every declared output every cycle.
 | `lockstep_storms.h` / `.cpp` | The constrained-random generators. **Each storm owns a piece of legality** and re-checks what it emitted before handing it over. Every storm is seeded and consumes only its own engine, so seed + iteration count names a run exactly. The stall storm's separate "schedule-event" density knob is what turns *schedule jitter x stall coincidence* from a hope into a guarantee. |
 | `lockstep_tensor_{array,mem,cmd_fe,stage,seq,drain}.cpp` | One per unit. Each reuses the same contract model its L1 suite uses -- one statement of the contract, checked from two directions -- except `tensor_array` (a cycle-stepped state machine restating the boundary contract) and `tensor_mem` (`FunctionalTensorMemory` wrapped in a presented-write timing model). `tensor_drain` carries a **second** reference for the §4.3 status alone: a port of the sim's own `accumulate_read_parity()` predicate. |
 | `lockstep_lsu_mem_if.cpp` | the reference is **the sim's `FixedLatencyMemory` object itself**, stepped one cycle at a time in `TimingModel::tick()`'s order with the response/write-ack `RegFifo`s the timing model owns held by the harness. The first of the two L3s that do NOT use `LockstepHarness`: this boundary has no `stall` wire on either side (the memory ordering unit is exempt from the writeback freeze, and `lsu_mem_cluster` has no such port), so it runs its own cycle loop and reuses the harness's vocabulary rather than inventing a freeze neither implementation has. **Compared surface** = the data-free one the sim has (`MemoryResponse` carries no payload): metadata head valid/id/`line_addr` and `wr_req_stall`; the line payload is assembled from the fill BEATS by id and checked against the slave model's pattern, its only reference; and the write path retires **at the bus**, each burst's first accepted beat naming the oldest write the client staged, which is no-loss, no-duplication and in-order in one check. **Three surfaces are EXCLUDED with a stated rationale rather than compared through a shim.** (1) The sim's write-completion channel: `ExternalMemoryInterface` still carries `current_has_write_ack()` / `stage_write_ack_pop()` and the fixed backend still completes a write after its full latency, but the RTL has no ack channel at all (§5.6.1 posts writes), so there is nothing to compare it against -- the harness DRAINS the reference's ack queue every cycle, because that is how the sim's own client steps it, and checks only that the drained stream is the sim's issue order, which is a self-check on the harness. (2) `wr_req_be_q`: `set_next_write_request(line_addr)` carries an address and nothing else, so the harness drives a constant full mask. (3) The read-ordering screen: both implementations carry the transport form (a queued read warms up one cycle while its registered any-match verdict against the write buffer is computed), but the sim's copy (`L1Cache`'s `read_queue_`/`read_screen_valid_`) sits UPSTREAM of this boundary object, so an overlapping read still never reaches `ExternalMemoryInterface`; the stimulus therefore draws reads and writes from DISJOINT line spaces, which is the input space the composed machine produces, and the screen is covered instead by the directed suite's same-line arbitration case and by `p_screened_read_yields`. **Two arm classes.** LEGALITY-BOUNDED arms cap the request schedule at `LINE_BEATS + 2` cycles apart -- past which neither the command engine nor the return channel ever queues -- and are an exact cycle-for-cycle green lockstep. UNCONSTRAINED arms remove the cap and measure D2 and D3 (see `core/lsu_mem_if.sv`'s ladder note), asserting each one's shape rather than failing on it; D1 does not exist, having gone with the ack channel. **D4 was a fourth registered divergence of a different kind** -- not a bandwidth gap but the screen's WARM-UP cycle -- and it is ADOPTED: the timing model now registers its screen verdict too and charges the same +1 per read submission (§5.6.1), on the cache side of this boundary where the RTL's sits inside the transport. The calibration still absorbs that placement difference into the BFM delay so both sides' metadata heads coincide cycle for cycle, and the probe asserts the depth so a change in the warm-up fails the gate instead of being silently re-absorbed. Directed probes re-derive the constants a lockstep cannot pin, since both sides could be wrong the same way: the structural read depth (9 cycles, measured at the minimum BFM delay), the calibrated head latency against the sim's `L + 1`, the first `wr_req_stall` cycle under a continuous write client (`WRITE_Q_DEPTH` = 4, the head-hold pop point), the sustained write period (`LINE_BEATS + 1` = 5) and the sustained read return period (`LINE_BEATS` = 4). A posted write has no head to time, so there is no write-latency probe. |
-| `lockstep_fetch_unit.cpp`, `fetch_unit_probe.vlt` | **PARKED, and red by construction until the sim realignment.** The reference is the sim's `FetchStage` object itself, stepped one cycle at a time through its test hooks (`set_decode_ready_override` / `set_decode_pending_warp_override` / `set_redirect_request_override` and the deactivation `Wire`) with the per-warp `WarpState` regs and instruction buffers held by the harness. The comparison is STRICT EQUALITY with no tolerance -- the fetch→decode register (valid, warp, PC, word), every warp's next-fetch address, every warp's residency bit, and the arrival rank's verdict against the model's prediction for the word that stood LAST cycle -- over a constrained-random drive: random buffer occupancy, backpressure storms, redirects (including onto the warp standing in the fetch register and onto the warp the scan is about to select), retirements, launches, and an image full of branches, JALs, JALRs and illegal words. **THE TWO SIDES NOW CLOSE THE FETCH LOOP DIFFERENTLY, and the strictness is what reports it.** The timing model reads the image combinationally and updates a warp's PC in the same tick it fetches; the RTL reads through a one-cycle image, guesses `pc + 4` for the next fetch of that warp, and corrects the guess a cycle after the word arrives, squashing the fetches issued off the stale value. There is no RTL value that means the same thing as the model's `pc_` in the window between the guess and the correction, and no per-cycle allowance would make one: the difference is a property of the two designs, not of the harness, so the file is maintained to COMPILE against the unit's current ports while **its ctest is DISABLED** (`set_tests_properties(... DISABLED TRUE)` in `tb/lockstep/CMakeLists.txt`), and its divergence report is the record of where the two descriptions part company. The sim is realigned ONCE, at the campaign's convergence -- which has now happened, so **un-parking this rung is an item of the owed realignment** -- and the parked state is carried in `UNTESTED.md`. `fetch_unit_probe.vlt` makes `nxt_q` readable in this build only -- no RTL edit; the round-robin pointer is deliberately left opaque, since its contract is about which warp is selected. Structurally it is the second L3 that does NOT use `LockstepHarness` -- `fetch_unit` has no `stall` pin, and its absence is architectural (§4.2's front end is not frozen by the writeback stall) -- so it runs its own cycle loop, exactly as the memory arm does. Everything else this directory shares it shares: registration by `add_rtl_lockstep_exe` in `tb/lockstep/CMakeLists.txt`, the `--seed` / `--iterations` / `--mutate` command line, the `RTL_LOCKSTEP_SCALE` multiplier, the one-line first-divergence report, and the two comparator-side non-vacuity mutations (`rtl_lockstep_fetch_unit_mutate_{dut-input-drop,ref-value}`, run under `expect_divergence.sh`, so a comparator that had stopped comparing fails the build -- **while the rung is parked they pass VACUOUSLY**, since the un-mutated comparison already diverges, and they mean nothing again until it is un-parked); the two freeze-keyed mutations do not apply here and are REFUSED with a message rather than accepted as silent no-ops, the memory arm's precedent. The DUT-side mutation record the L1 row carries was taken against an earlier shape of this unit and is not a standing gate for either rung |
+| `lockstep_fetch_unit.cpp`, `fetch_unit_probe.vlt` | **PARKED; re-derivation against the realigned `FetchStage` is owed.** The reference is the sim's `FetchStage` object itself, stepped one cycle at a time through its test hooks (`set_decode_ready_override` / `set_decode_pending_warp_override` / `set_redirect_request_override` and the deactivation `Wire`) with the per-warp `WarpState` regs and instruction buffers held by the harness. The comparison is STRICT EQUALITY with no tolerance -- the fetch→decode register (valid, warp, PC, word), every warp's next-fetch address, every warp's residency bit, and the arrival rank's verdict against the model's prediction for the word that stood LAST cycle -- over a constrained-random drive: random buffer occupancy, backpressure storms, redirects (including onto the warp standing in the fetch register and onto the warp the scan is about to select), retirements, launches, and an image full of branches, JALs, JALRs and illegal words. **THE RUNG WAS PARKED WHEN THE TWO SIDES CLOSED THE FETCH LOOP DIFFERENTLY**: the model then read the image combinationally and updated a warp's PC in the same tick it fetched, while the RTL reads through a one-cycle image, guesses `pc + 4` for the next fetch of that warp, and corrects the guess a cycle after the word arrives, squashing the fetches issued off the stale value -- so no RTL value meant what the model's `pc_` meant in the guess-to-correction window, and the file was kept to COMPILE against the unit's current ports while **its ctest is DISABLED** (`set_tests_properties(... DISABLED TRUE)` in `tb/lockstep/CMakeLists.txt`). `FetchStage` now runs the same prefetch-with-squash schedule (its arrival rank and squash marks), so the comparison can be re-derived against it; **un-parking this rung is the owed step**. `fetch_unit_probe.vlt` makes `nxt_q` readable in this build only -- no RTL edit; the round-robin pointer is deliberately left opaque, since its contract is about which warp is selected. Structurally it is the second L3 that does NOT use `LockstepHarness` -- `fetch_unit` has no `stall` pin, and its absence is architectural (§4.2's front end is not frozen by the writeback stall) -- so it runs its own cycle loop, exactly as the memory arm does. Everything else this directory shares it shares: registration by `add_rtl_lockstep_exe` in `tb/lockstep/CMakeLists.txt`, the `--seed` / `--iterations` / `--mutate` command line, the `RTL_LOCKSTEP_SCALE` multiplier, the one-line first-divergence report, and the two comparator-side non-vacuity mutations (`rtl_lockstep_fetch_unit_mutate_{dut-input-drop,ref-value}`, run under `expect_divergence.sh`, so a comparator that had stopped comparing fails the build -- **while the rung is parked they pass VACUOUSLY**, since the un-mutated comparison already diverges, and they mean nothing again until it is un-parked); the two freeze-keyed mutations do not apply here and are REFUSED with a message rather than accepted as silent no-ops, the memory arm's precedent. The DUT-side mutation record the L1 row carries was taken against an earlier shape of this unit and is not a standing gate for either rung |
 | `lockstep_tensor_cluster.cpp` | The reference is **the sim's `TensorUnit` object itself**, stepped one logical cycle at a time -- only possible at cluster scope, because no sub-unit boundary has a counterpart in it. **SMEM and TMEM bank counts are decoupled types**, not one shared constant: `SMEM_BANKS` = 16 (`tensor_pkg::SMEM_BANKS`) sizes the scratchpad-side `SmemRow` and the TMEMLD `BURST_BEATS` = `TMEM_COLS / SMEM_BANKS` = 2, while `TMEM_COLS` = `gpu_sim::TMEM_BANKS` = 32 (unchanged by the narrowing) sizes the TMEM-side `Row32` -- the fixture would silently alias the two if it read one width for both. Adds directed schedule probes that measure four absolute-cycle invariants from the spec's constants alone (a lockstep against the sim cannot pin them: both sides could be wrong the same way). |
 | `CMakeLists.txt` | Builds `rtl_lockstep_support` and one executable per (unit, x-mode). Tier-1 iteration counts are per-unit (a 256-PE grid and a 64-slice RAM differ by orders of magnitude in per-iteration cost) and all scale by the `RTL_LOCKSTEP_SCALE` cache variable, so a nightly sweep cranks the same binaries. |
 

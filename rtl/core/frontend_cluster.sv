@@ -59,15 +59,17 @@
 // `rdz_clear` acquires the same registered timing — the scheduler sees the
 // branch shadow clear one cycle later than the resolve, which is
 // conservative: it keeps the warp out of issue for one extra cycle and
-// nothing else. The timing model applies the redirect in the resolve cycle;
-// this stage is a registered cycle-level divergence from it, taken so that no
-// combinational redirect cone reaches the instruction image's address.
+// nothing else. The timing model registers the redirect and the retirement
+// at the same boundary (`FetchStage`'s `redirect_q_` / `deact_q_`) and applies
+// them a cycle after the resolve, with the same two-cycle doom window; the
+// register is here so that no combinational redirect cone reaches the
+// instruction image's address.
 //
 // The register is the ONLY one this node adds, and it is the only registered
 // slot on the ALU's redirect path: a producer that registered its own
 // redirect before this node would put two cycles on every mispredict. The
-// ONE deliberate exception is `reconv_stack`'s deep-drain redirect (ledger
-// D1's walk), which leaves that unit from a registered slot of its own —
+// ONE deliberate exception is `reconv_stack`'s deep-drain redirect (the
+// walk's), which leaves that unit from a registered slot of its own —
 // two cycles on a path already priced per popped entry, taken so the walk
 // never reads the ALU's same-cycle transient.
 //

@@ -151,12 +151,13 @@
 // software race, bounded by the copy-completion primitive (§2.7.3), and §5.4
 // lists the non-guarantee explicitly.
 //
-// SIM DIVERGENCE. The timing model applies the screen combinationally and on
-// the other side of this boundary — inside `L1Cache`, which holds the miss
-// command rather than the transport holding a queued read — so it charges no
-// warm-up cycle. An RTL read submission is therefore one cycle later than the
-// model's (§5.6, RTL note); the model is realigned once, with the rest of the
-// memory path, at cache-controller convergence.
+// THE SCREEN'S PLACEMENT. The timing model carries the same registered
+// verdict and the same one-cycle warm-up per read head (§5.6.1; every read
+// submission is +1 on both machines), but on the cache side of this boundary
+// — `L1Cache`'s own read queue and screen flops, ahead of its request slot —
+// where here it sits in the transport behind the queued read. The harness
+// calibration absorbs that placement into the bus model's delay so the two
+// metadata heads coincide cycle for cycle (`tb/mem_common/avalon_slave.h`).
 //
 // PROGRESS. A screened read always yields to a write, and the queue drains in
 // FIFO order, so the matching entries reach the port and the read follows: the
