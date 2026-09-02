@@ -194,6 +194,7 @@ RunStatus run_traced(SmTopHarness& machine, uint64_t max_cycles,
 int RtlBackend::run(const ProgramImage& image, SimConfig& config,
                     int argc, char* argv[]) {
     std::string lookup_table_path;
+    std::string issue_boundary_trace_path;
     uint64_t max_cycles = 0;
     // The calibration EXPERIMENT knob: an explicit slave delay in place of the
     // one derived from the simulator's latency. 0 = derive (the default).
@@ -220,6 +221,12 @@ int RtlBackend::run(const ProgramImage& image, SimConfig& config,
             memory_dumps.push_back(spec);
         } else if (arg.substr(0, 15) == "--lookup-table=") {
             lookup_table_path = arg.substr(15);
+        } else if (arg.substr(0, 23) == "--issue-boundary-trace=") {
+            // The perf_sim backend's flag, same spelling, same record format
+            // (trace_and_perf_counters.md sec 4.8): the harness writes the
+            // RTL's issue/writeback schedule so tools/issue_stream_diff.py
+            // can compare the two machines record for record.
+            issue_boundary_trace_path = arg.substr(23);
         } else if (arg.substr(0, 13) == "--max-cycles=") {
             try {
                 max_cycles = std::stoull(arg.substr(13));
@@ -346,6 +353,9 @@ int RtlBackend::run(const ProgramImage& image, SimConfig& config,
         args[a] = config.kernel_args[a];
     }
     machine.preload_args(warp_mask, args);
+    if (!issue_boundary_trace_path.empty()) {
+        machine.set_issue_boundary_trace(issue_boundary_trace_path);
+    }
 
     // §6.2 step 4. The harness counts from construction, and everything before
     // this point is the host load sequence — a §4.1 image fill, the §2.3.3 SFU

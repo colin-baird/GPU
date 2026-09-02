@@ -1147,6 +1147,11 @@ Workload benches reach the capture through
 `GPU_SIM_ISSUE_BOUNDARY_TRACE=<prefix>` (§1.0.1,
 [`tests/common/issue_boundary_capture.h`](../tests/common/issue_boundary_capture.h)).
 
+The runner's RTL backend (`--backend=rtl`) accepts the **same flag** and writes
+the **same stream** from the Verilated SM — §4.8.7 — so one command line with
+only `--backend` swapped yields the two files `tools/issue_stream_diff.py`
+compares.
+
 #### 4.8.3 File format
 
 Line-oriented text, space-separated fields, deterministic: two runs of the
@@ -1172,7 +1177,7 @@ staging site.
 
 | Record | Fields | Meaning |
 |--------|--------|---------|
-| `ISSUE <cycle> <warp> <pc> <unit> <has_rd> <rd> <rs1> <rs2> <mask>` | unit ∈ ALU/MULTIPLY/DIVIDE/LDST/SFU/SYSTEM/TENSOR/COPY; `has_rd` 0/1; `rd`/`rs1`/`rs2` architectural register indices; `mask` the 32-bit active mask in decimal | The op the operand collector **latched** this cycle — i.e. the scheduler-face presentation cycle, one cycle after the scheduler's issue decision (`N+1` for an issue at `N`). `rs1`/`rs2` are the two resolved GPRF read addresses the §4.4 uniform single-cycle gather reads: for `TMMA` the `rs2` field carries the rd-field source (§4.4's decode-side field mux), and 0-/1-operand ops carry `0` in the unused slots. |
+| `ISSUE <cycle> <warp> <pc> <unit> <has_rd> <rd> <rs1> <rs2> <mask>` | unit ∈ ALU/MULTIPLY/DIVIDE/LDST/SFU/SYSTEM/TENSOR/COPY; `has_rd` 0/1; `rd`/`rs1`/`rs2` architectural register indices; `mask` the 32-bit active mask in decimal | The op the operand collector **latched** this cycle — i.e. the scheduler-face presentation cycle, one cycle after the scheduler's issue decision (`N+1` for an issue at `N`). `rs1`/`rs2` are the two resolved GPRF read addresses the §4.4 uniform single-cycle gather reads: for `TMMA` the `rs2` field carries the rd-field source (§4.4's decode-side field mux). For every other op the two fields are the **raw encoding fields** `instr[19:15]` / `instr[24:20]` as `Decoder::decode()` fills them — so an I-type shift's `rs2` slot carries the shamt, a CSR read's the CSR-number bits, a `LUI`'s both slots carry immediate bits — since the gather reads those two addresses regardless of whether the op consumes them (the RTL's decode zeros an unused source field instead; see §4.8.7). |
 | `WB <cycle> <src_idx> <unit> <tier> <warp> <rd> <mask>` | `src_idx` the arbiter registration index (0 ALU, 1 MULTIPLY, 2 DIVIDE, 3 SFU, 4 gather file, 5 SharedMemoryUnit — `TimingModel`'s `add_source` order); `tier` ∈ LDST/FIXED/DIV_DUE/DIV_OPP | The port winner **consumed** this cycle (spec §4.7 priority lattice). `rd != 0` implies the scoreboard pending bit for `(warp, rd)` clears visibly on the next cycle (§8). `tier` names the winning lattice tier: `LDST` for either LDST-typed source (disambiguated by `src_idx`), `FIXED` for a ready fixed unit, `DIV_DUE` for a reserved-slot divide drain, `DIV_OPP` for an opportunistic one. |
 | `WB_STALL <cycle>` | — | The freeze domain held at the edge ending this cycle: the arbiter's REGISTERED writeback stall is high (spec §4.7). It marks the FROZEN cycle, one after the arbitration cycle on which an LDST-typed source took the port while a due reserved-slot writeback had to hold — the equation is never raised on LDST-vs-LDST contention, and the arbitration event itself is counted by `fixed_writeback_preempted_cycles`, not recorded here. Same meaning as the TENSOR/COPY `STALL` records and the RTL's `wb_stall_q`: exactly the cycles on which no `ISSUE` can land and every freeze-domain register holds. The port itself keeps working on these cycles, so a `WB` record may share the cycle. |
 
@@ -1222,6 +1227,76 @@ GPU_SIM_ISSUE_BOUNDARY_TRACE=<prefix> \
 
 Like the COPY golden it lives next to the bench that produces it and is
 toolchain-sensitive: its cycle numbers come from a compiled RISC-V kernel.
+
+#### 4.8.7 The RTL side: the same stream from the Verilated SM
+
+`gpu_sim --backend=rtl --issue-boundary-trace=<path>` writes this stream from
+the RTL through `SmTopHarness::set_issue_boundary_trace()`
+([`rtl/harness/sm_top/sm_top_harness.h`](../rtl/harness/sm_top/sm_top_harness.h)).
+The harness instantiates the simulator's own `IssueBoundaryTraceWriter`, so
+the header and every record are byte-for-byte the §4.8.3/§4.8.4 format; what
+differs is where the fields come from and what the cycle field counts.
+
+**Sampling.** Once per harness `step()`, pre-edge — the instant the standing
+invariants sample — after the launch pulse. Observation only: the probe
+markings in `sm_top_probe.vlt` are all `public_flat_rd`, and no RTL under
+`rtl/core/` changes.
+
+| Record | RTL source | Correspondence |
+|--------|-----------|----------------|
+| `ISSUE` | `issue_cluster`'s exported issue face `is_valid_q` / `is_bundle_q` (the scheduler's ACT-rank register `opcol` reads), recorded on a cycle where `is_valid_q && !wb_stall_q`. Fields are the `dispatch_bundle_t` fields: `warp`, `pc`, `unit`, `has_rd`, `rd`, `rs1`, `rs2`, `active_mask`. | The presentation cycle `opcol` latches — the same event the sim's `OperandCollector::commit()` stages. A face held through a freeze records once, on the cycle it is taken, as the sim's stall-gated commit does. |
+| `WB` | The arbiter's grant this cycle — `gwb_accept` (src 4, tier `LDST`), `swb_take` (src 5, `LDST`), `fx_take[0/1/2]` (src 0 ALU / 1 MULTIPLY / 3 SFU, `FIXED`), `dv_take` (src 2, `DIV_DUE` when `dv_due_q` else `DIV_OPP`) — with `warp` / `rd` / `mask` read from the presenting client's face at `wb_arbiter`'s inputs (`wbr_*`, `swb_*`, `fx_*`, `dv_*`). | The consume cycle, as in the sim (the registered `cmt_*` pulse is one cycle later and is not used). **The SMEM client presents no mask** — the arbiter writes every lane — so a src-5 `WB` carries the full mask on the RTL side while the sim records the op's active mask; pass `--ignore-field mask` to the comparator when that difference is not the question. |
+| `WB_STALL` | `wb_stall_q` high. | The frozen cycle, exactly as the sim's record. |
+
+**CONFIG** restates the RTL's pinned default geometry (`issue_pkg` /
+`dispatch_pkg`: 8 warps, 32 lanes, 4 multiply stages, 4 multiply lanes, 2 SFU
+lanes, bitmap 280); the comparator prints a warning when the sim's line
+differs, since then the two files describe different machines.
+
+**Cycle origin.** The RTL's cycle field counts from the launch step (the cycle
+`lch_valid` is high is cycle 0, the origin of the runner's `Total cycles:`
+too); the sim's counts from its own tick 1 with no launch handshake. The two
+origins are therefore aligned EMPIRICALLY: `tools/issue_stream_diff.py`
+anchors on the first `ISSUE` of the sim's first-issuing warp, matched to that
+warp's first `ISSUE` on the RTL side (or takes `--offset N`), reports the
+offset, and reports every RTL cycle normalized. On the bring-up programs the
+offset is +3 for a single-warp launch (the RTL's first issue lands on cycle
+7 after the launch step, the sim's on its tick 4). The RTL run also carries a settle tail after its
+last event (`SmTopHarness::kSettleCycles`), so the comparator reports the
+last-event delta beside the raw total-cycle delta.
+
+**Known representational differences** (visible as `field` divergences,
+not schedule differences): the sim's `ISSUE` `rs1`/`rs2` are the raw encoding
+fields (§4.8.4) while the RTL's `dispatch_bundle_t` carries `0` for a source
+the op does not read (`slli`, `lui`, CSR reads, …); the SMEM client's `WB`
+mask (above). `--ignore-field rs1 --ignore-field rs2 --ignore-field mask`
+silences both.
+
+**The comparator.** `tools/issue_stream_diff.py <sim.trace> <rtl.trace>`
+matches the streams by SEQUENCE, not by cycle. An event's identity is
+`(warp, pc, unit)` for `ISSUE` and `(client, unit, warp, rd)` for `WB`: per
+warp, the k-th event must have the same identity (else an **identity**
+divergence, which ends that warp's matched prefix) and lands at some drift
+(**timing**); the remaining fields (`has_rd`, `rd`, `rs1`, `rs2`, `mask`,
+`tier`) are compared on every matched pair and a difference is a **field**
+divergence that does not break the match. The cross-warp issue order is
+checked separately (**order** — a scheduler picking a different warp), and a
+side with more events of a kind is a **count** divergence; `WB_STALL` counts
+and cycles are compared directly. Note that the per-warp `WB` match is
+order-sensitive, so two units' results retiring in swapped order is reported
+as an identity divergence on the `WB` stream. It prints the first divergence
+with ±N records of context from both files, an event census, the per-unit
+issue→writeback latency histograms of both sides, per-warp per-unit issue and
+writeback drift (first/last/min/max), the gap growth grouped by the unit of
+the previous issue (where a constant `+k` per instruction class shows at a
+glance), a drift-over-time sample per warp, and the totals; exit 0 on exact
+agreement, 1 on any divergence, 2 on a parse or usage error; `--json` writes
+the summary for tooling. The driver
+`tests/rtl_e2e/run_issue_diff.sh` runs manifest entries on two backends with
+the flag and invokes the comparator (`--out-dir` keeps the traces and
+reports); its perf_sim-vs-perf_sim self-check is the CTest
+`rtl_e2e_issue_diff_self_check`, and the cross-backend form is a diagnostic
+for the realignment work rather than a gate.
 
 ---
 

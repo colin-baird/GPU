@@ -58,9 +58,11 @@
 #include "avalon_slave.h"
 #include "backing_store.h"
 #include "gpu_sim/elf_loader.h"
+#include "gpu_sim/timing/issue_boundary_trace.h"
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -220,6 +222,30 @@ public:
 
     // ---- launch and run ----------------------------------------------------
 
+    // The ISSUE/WRITEBACK boundary-capture stream, written in the simulator's
+    // own `--issue-boundary-trace` format (`resources/trace_and_perf_counters.md`
+    // §4.8) so the two schedules can be compared record for record
+    // (`tools/issue_stream_diff.py`). Pre-launch only; the stream runs from
+    // the launch step (record cycle 0 = the cycle `lch_valid` is high) to the
+    // last step of `run()`, settle tail included. Observation only: nothing
+    // here drives the DUT.
+    //
+    // What each record reads (all pre-edge, the same instant the standing
+    // invariants sample):
+    //   ISSUE     the scheduler's issue face standing on a NON-frozen cycle
+    //             (`is_valid_q && !wb_stall_q`) -- the presentation `opcol`
+    //             latches, which is the cycle the simulator's OperandCollector
+    //             records. A face held through a stall records once, on the
+    //             cycle it is finally taken, exactly as the sim's stall-gated
+    //             commit does.
+    //   WB        the arbiter's grant this cycle (`gwb_accept` / `swb_take` /
+    //             `fx_take` / `dv_take`), with the winner's warp, destination
+    //             and mask read from the presenting client's own face. The
+    //             SMEM client presents no mask; the arbiter writes every lane,
+    //             so its record carries the full mask.
+    //   WB_STALL  `wb_stall_q` high: the frozen cycle, as in the sim.
+    void set_issue_boundary_trace(const std::string& path);
+
     // §6.2 step 4: one `lch_valid` pulse. Legal once per instance.
     void launch(uint32_t start_pc, uint32_t warp_mask);
 
@@ -290,6 +316,7 @@ private:
     void write_image_word(uint32_t word_index, uint32_t value);
     void check_invariants();
     void observe_pre_edge();
+    void trace_issue_boundary();
     void apply_accepted_beats();
     void fail(const std::string& why);
 
@@ -309,6 +336,9 @@ private:
     const uint32_t* gprf_bank_[kLanes] = {};
 
     uint64_t cycle_ = 0;
+    // The harness cycle on which the launch pulse stood -- the origin of the
+    // boundary stream's cycle field.
+    uint64_t launch_cycle_ = 0;
     uint64_t settled_cycles_ = 0;
     uint64_t avalon_reads_ = 0;
     uint64_t avalon_writes_ = 0;
@@ -327,6 +357,8 @@ private:
     uint64_t gbar_releases_ = 0;
     PanicRecord panic_;
     std::string invariant_error_;
+    // Null unless `set_issue_boundary_trace` was called.
+    std::unique_ptr<gpu_sim::IssueBoundaryTraceWriter> issue_trace_;
 };
 
 }  // namespace rtl_harness
