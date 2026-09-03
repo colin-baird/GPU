@@ -116,9 +116,24 @@ which must live here rather than in the synthesis-stage timing file (see its
 header: at out-of-context synthesis the MMCM is a black box, the guarded
 lookups no-op, and a routed checkpoint without the groups times every
 async-FIFO crossing synchronously and lets ~120K impossible cross-domain
-paths distort place-and-route). The 8-SM floorplan is
-`small_shell_cl_pnr_user_8sm.xdc`, which carries the same clock-group block;
-copy it over the no-floorplan file for that build and restore it afterwards.
+paths distort place-and-route). The floorplans are
+`small_shell_cl_pnr_user_6sm.xdc` (2 / 2 / 2 SMs per SLR, the shape the
+device supports — see below) and `small_shell_cl_pnr_user_8sm.xdc` (2 / 3 / 3,
+kept as the record of the shape that does not route); both carry the same
+clock-group block. Copy the one you want over the no-floorplan file for that
+build and restore it afterwards. Both pin every SM's `mem_port_splitter`, the
+far end of its `mem_port_link` (`u_link/u_far`) and its four bridges into
+SLR0 beside the HBM and leave the link's register ranks free, so every wire
+that crosses a die boundary is flop-to-flop and the placer can spread the
+ranks one per boundary.
+
+**Why six.** The 8-SM shape is capacity-bound on the VU47P, not
+crossing-bound: the checkpoint analysis of 2026-09-03 (the verdict register
+in `resources/project_status.md`) found the CL's usable fabric 96 % slice-
+occupied at 55–62 % nominal LUT utilization — the SM netlist packs at
+5.1–6.4 LUTs per used slice — with the router failing inside one SM's
+copy/SMEM/tensor hub at 100 % local occupancy. Any 8-SM assignment needs a
+3-SM die; two SMs per die is what the fabric supports.
 
 ### SM count
 
@@ -136,8 +151,9 @@ four channels per SM) and passes `-verilog_define CL_NUM_SMS=<n>`, which wins
 over the ifndef-guarded default. Unset it for the 8-SM build. Simulation runs
 at 1, set in the generated `verif/scripts/top.xsim.f`.
 
-Note the 8-SM floorplan names each SM's cells explicitly, so it belongs with
-`CL_NUM_SMS` unset; a smaller elaboration wants the empty pnr file.
+Note each floorplan names its SMs' cells explicitly, so the 6-SM file
+belongs with `CL_NUM_SMS=6` and the 8-SM file with it unset; any other
+elaboration wants the empty pnr file.
 
 ## Simulation
 

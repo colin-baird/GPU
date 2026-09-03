@@ -5,9 +5,9 @@
 //
 // THE MEMORY TOPOLOGY IS THE WHOLE DESIGN (spec § Multi-SM). There is no
 // inter-SM fabric and no memory interconnect: each SM's §5.6.1 Avalon-MM
-// master leaves this node through its OWN `mem_port_splitter` as NUM_CHANNELS
-// external port planes, statically mapped by the platform to that SM's memory
-// channel group (on the HBM target, one crossbar segment of pseudo-channels
+// master leaves this node through its OWN `mem_port_link` and
+// `mem_port_splitter` as NUM_CHANNELS external port planes, statically
+// mapped by the platform to that SM's memory channel group (on the HBM target, one crossbar segment of pseudo-channels
 // per SM). Nothing here merges or arbitrates BETWEEN SMs: no SM's traffic ever
 // meets another's inside this node. Every per-SM property §5.6.1 states —
 // same-address ordering, in-order read returns, the write-buffer screen —
@@ -18,13 +18,18 @@
 // or from a `GBARRIER` release, to the next release or the launch's end
 // (§6.8).
 //
-// THE SPLITTER IS IN THE DRAIN. `mem_port_splitter` holds in-flight state its
-// SM cannot observe (staged commands, queued return beats, posted writes that
-// have not yet completed), so its `idle` output is ANDed into that SM's
-// exported `mem_transport_idle` and into BOTH arms of the §4.9.1 join this
-// node drives — the drained arm and the ready arm. The fold happens here
-// because `sm_top` is unmodified: it reports its own transport, and this seam
-// reports the transport below it.
+// THE SEAM IS IN THE DRAIN. Between each SM and its splitter sits one
+// `mem_port_link` — register ranks in both directions and a far-end command
+// FIFO, so that every wire between the SM and the splitter is flop-to-flop
+// (the crossing shape a multi-die placement needs) at a latency that is the
+// same for every SM. The link and the splitter both hold in-flight state
+// their SM cannot observe (commands in the ranks and the FIFO, staged
+// commands, queued return beats, posted writes that have not yet completed),
+// so both `idle` outputs are ANDed into that SM's exported
+// `mem_transport_idle` and into BOTH arms of the §4.9.1 join this node
+// drives — the drained arm and the ready arm. The fold happens here because
+// `sm_top` is unmodified: it reports its own transport, and this seam reports
+// the transport below it.
 //
 // THE ONE PIECE OF CROSS-SM LOGIC (§4.9.1, §6.8). `gbar_sync_node` joins the
 // grid barrier: every SM's `gbar_ready_q` (all resident warps parked on the grid
@@ -61,6 +66,13 @@ module soc_top #(
     // simulation build lowers it so ordinary kernels span channels.
     parameter int unsigned NUM_CHANNELS = 4,
     parameter int unsigned CH_SEL_LSB   = 29,
+    // The per-SM port link (mem_port_link): register ranks per direction
+    // between each SM and its splitter, and the far-end FIFO that absorbs
+    // the round trip. One value for every SM -- the seam's latency is
+    // uniform across the machine by construction.
+    parameter int unsigned LINK_STAGES     = 2,
+    parameter int unsigned LINK_FIFO_DEPTH = 16,
+    parameter int unsigned LINK_STOP_AT    = 10,
 
     // Pass-through geometry (sm_top's own defaults elsewhere).
     parameter int unsigned NUM_WARPS  = issue_pkg::NUM_WARPS,
@@ -212,12 +224,17 @@ module soc_top #(
     logic [NUM_SMS-1:0] sm_gbar_drained_q;
     logic [NUM_SMS-1:0] sm_mem_transport_idle;
     logic [NUM_SMS-1:0] split_idle;
+    logic [NUM_SMS-1:0] link_idle;
+    // The seam's whole in-flight population: the link's ranks and FIFO plus
+    // the splitter's staging, tickets and posted-write count.
+    logic [NUM_SMS-1:0] seam_idle;
+    assign seam_idle = split_idle & link_idle;
 
     logic [NUM_SMS-1:0] gbar_ready_join;
     logic [NUM_SMS-1:0] gbar_drained_join;
 
-    assign gbar_ready_join   = sm_gbar_ready_q   & split_idle;
-    assign gbar_drained_join = sm_gbar_drained_q & split_idle;
+    assign gbar_ready_join   = sm_gbar_ready_q   & seam_idle;
+    assign gbar_drained_join = sm_gbar_drained_q & seam_idle;
 
     // The re-exported observability plane is the SM's own ready (the node's
     // input before the fold is the SM-local §4.9.1 predicate, which is what a
@@ -225,7 +242,7 @@ module soc_top #(
     assign gbar_ready_q = sm_gbar_ready_q;
 
     // §6.5's transport term, per SM, with the seam's own transport folded in.
-    assign mem_transport_idle = sm_mem_transport_idle & split_idle;
+    assign mem_transport_idle = sm_mem_transport_idle & seam_idle;
 
     gbar_sync_node #(
         .NUM_SMS (NUM_SMS)
@@ -348,23 +365,65 @@ module soc_top #(
         );
         /* verilator lint_on PINCONNECTEMPTY */
 
-        // The SM's port seam: one splitter per SM, no cross-SM path through
-        // it. Its `idle` is what the two joins above fold in.
+        // The SM's port seam, two units deep: the pipelined link (register
+        // ranks in both directions, so every wire between the SM and the
+        // splitter is flop-to-flop and a multi-die placement can spread the
+        // ranks across the boundary) and then the splitter. Both `idle`s are
+        // what the joins above fold in. The link's latency is the same for
+        // every SM by construction (one STAGES for all).
+        logic                            lk_avl_read;
+        logic                            lk_avl_write;
+        logic [lsu_pkg::ADDR_W-1:0]      lk_avl_address;
+        logic [lsu_pkg::BURSTCOUNT_W-1:0] lk_avl_burstcount;
+        logic [lsu_pkg::AVL_DATA_W-1:0]  lk_avl_writedata;
+        logic [lsu_pkg::AVL_BE_W-1:0]    lk_avl_byteenable;
+        logic                            lk_avl_waitrequest;
+        logic                            lk_avl_readdatavalid;
+        logic [lsu_pkg::AVL_DATA_W-1:0]  lk_avl_readdata;
+
+        mem_port_link #(
+            .STAGES     (LINK_STAGES),
+            .FIFO_DEPTH (LINK_FIFO_DEPTH),
+            .STOP_AT    (LINK_STOP_AT)
+        ) u_link (
+            .clk              (clk),
+            .rst_n            (rst_n),
+            .up_read          (sm_avl_read),
+            .up_write         (sm_avl_write),
+            .up_address       (sm_avl_address),
+            .up_burstcount    (sm_avl_burstcount),
+            .up_writedata     (sm_avl_writedata),
+            .up_byteenable    (sm_avl_byteenable),
+            .up_waitrequest   (sm_avl_waitrequest),
+            .up_readdatavalid (sm_avl_readdatavalid),
+            .up_readdata      (sm_avl_readdata),
+            .dn_read          (lk_avl_read),
+            .dn_write         (lk_avl_write),
+            .dn_address       (lk_avl_address),
+            .dn_burstcount    (lk_avl_burstcount),
+            .dn_writedata     (lk_avl_writedata),
+            .dn_byteenable    (lk_avl_byteenable),
+            .dn_waitrequest   (lk_avl_waitrequest),
+            .dn_readdatavalid (lk_avl_readdatavalid),
+            .dn_readdata      (lk_avl_readdata),
+            .idle             (link_idle[s])
+        );
+
         mem_port_splitter #(
             .NUM_CHANNELS (NUM_CHANNELS),
             .CH_SEL_LSB   (CH_SEL_LSB)
         ) u_split (
             .clk               (clk),
             .rst_n             (rst_n),
-            .up_read           (sm_avl_read),
-            .up_write          (sm_avl_write),
-            .up_address        (sm_avl_address),
-            .up_burstcount     (sm_avl_burstcount),
-            .up_writedata      (sm_avl_writedata),
-            .up_byteenable     (sm_avl_byteenable),
-            .up_waitrequest    (sm_avl_waitrequest),
-            .up_readdatavalid  (sm_avl_readdatavalid),
-            .up_readdata       (sm_avl_readdata),
+            .up_read           (lk_avl_read),
+            .up_write          (lk_avl_write),
+            .up_address        (lk_avl_address),
+            .up_burstcount     (lk_avl_burstcount),
+            .up_writedata      (lk_avl_writedata),
+            .up_byteenable     (lk_avl_byteenable),
+            .up_waitrequest    (lk_avl_waitrequest),
+            .up_readdatavalid  (lk_avl_readdatavalid),
+            .up_readdata       (lk_avl_readdata),
             .ch_read           (avl_read[s]),
             .ch_write          (avl_write[s]),
             .ch_address        (avl_address[s]),

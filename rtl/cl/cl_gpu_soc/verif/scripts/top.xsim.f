@@ -98,6 +98,8 @@ ${CL_DIR}/../../core/tensor_core_cluster.sv
 ${CL_DIR}/../../core/sm_top.sv
 ${CL_DIR}/../../core/gbar_sync_node.sv
 ${CL_DIR}/../../core/mem_port_splitter.sv
+${CL_DIR}/../../core/mem_port_link_far.sv
+${CL_DIR}/../../core/mem_port_link.sv
 ${CL_DIR}/../../core/soc_top.sv
 ${CL_DIR}/../../prim/prim_ram_sdp_dc.sv
 ${CL_DIR}/../../common/sync_2ff.sv

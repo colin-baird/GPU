@@ -84,6 +84,10 @@ package lsu_pkg;
     localparam int unsigned AVL_BE_W     = AVL_DATA_W / 8;  // 32
     localparam int unsigned LINE_BEATS   = LINE_W / AVL_DATA_W;  // 4
     localparam int unsigned BURSTCOUNT_W = 11;
+    // One Avalon command beat as a packed vector -- {write, address,
+    // burstcount, writedata, byteenable} -- the entry the port link carries
+    // through its ranks and stores in its FIFO.
+    localparam int unsigned AVL_CMD_ENTRY_W = 1 + ADDR_W + BURSTCOUNT_W + AVL_DATA_W + AVL_BE_W;  // 332
 
 endpackage
 /* verilator lint_on UNUSEDPARAM */

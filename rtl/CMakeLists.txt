@@ -3083,6 +3083,46 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
     endforeach()
 endif()
 
+# --- The per-SM pipelined port link (spec 6.8): mem_port_link ---------------
+# The register ranks between each SM and its splitter: STAGES flops per
+# direction, a registered stop in place of the seam's combinational
+# waitrequest, and the far end's command FIFO that absorbs the round trip.
+# Registered as one self-contained block (L0 gates at the default, the
+# single-stage and a deeper elaboration, plus the directed TB in both X
+# modes), the unit convention.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME mem_port_link TOP mem_port_link FLIST mem_port_link.f)
+    add_rtl_unit(NAME mem_port_link_one_stage TOP mem_port_link
+                 FLIST mem_port_link.f VFLAGS -GSTAGES=1 -GFIFO_DEPTH=8 -GSTOP_AT=4)
+    add_rtl_unit(NAME mem_port_link_three_stage TOP mem_port_link
+                 FLIST mem_port_link.f VFLAGS -GSTAGES=3 -GSTOP_AT=8)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    # Every expectation is hand-derived from the module header's latency and
+    # headroom claims and from spec 5.6.1, never read off the DUT. The
+    # fifo_mlab checker is bound in: the link's FIFO sees the stale-stop
+    # occupancy profile no other instance produces. Both X modes (rule 5).
+    set(LINK_SVA
+        ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_mlab_sva.sv
+        ${CMAKE_CURRENT_SOURCE_DIR}/formal/fifo_mlab_bind.sv)
+    rtl_read_filelist(_LINK_FILES mem_port_link.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_link tb_rtl_mem_port_link_x${xmode})
+        add_executable(${_tb_link} tb/mem_port_link/tb_mem_port_link.cpp)
+        target_link_libraries(${_tb_link} PRIVATE catch_main)
+        target_include_directories(${_tb_link} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common)
+        verilate(${_tb_link}
+                 SOURCES ${_LINK_FILES} ${LINK_SVA}
+                 TOP_MODULE mem_port_link
+                 PREFIX Vmem_port_link
+                 VERILATOR_ARGS -Wall --assert
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_mem_port_link_x${xmode} COMMAND ${_tb_link})
+    endforeach()
+endif()
+
 # --- The per-SM port splitter (spec 6.8): mem_port_splitter -----------------
 # The 1:C external-memory splitter at soc_top's port seam: address-decoded
 # burst routing across C Avalon-MM channel planes plus the reorder core that

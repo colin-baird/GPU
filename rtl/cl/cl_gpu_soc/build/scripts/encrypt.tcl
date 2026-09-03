@@ -92,6 +92,8 @@ file copy -force $CL_DIR/../../core/tensor_core_cluster.sv   $src_post_enc_dir
 file copy -force $CL_DIR/../../core/sm_top.sv                $src_post_enc_dir
 file copy -force $CL_DIR/../../core/gbar_sync_node.sv        $src_post_enc_dir
 file copy -force $CL_DIR/../../core/mem_port_splitter.sv     $src_post_enc_dir
+file copy -force $CL_DIR/../../core/mem_port_link_far.sv     $src_post_enc_dir
+file copy -force $CL_DIR/../../core/mem_port_link.sv         $src_post_enc_dir
 file copy -force $CL_DIR/../../core/soc_top.sv               $src_post_enc_dir
 file copy -force $CL_DIR/../../prim/prim_ram_sdp_dc.sv       $src_post_enc_dir
 file copy -force $CL_DIR/../../common/sync_2ff.sv            $src_post_enc_dir

@@ -115,7 +115,8 @@ source sets.
 | `sm_top.f` | `sm_top` | the union of `sm_outer_cluster.f`, the four shim lists, `copy_mem_smem_cluster.f` and `tensor_core_cluster.f`, deduped, in dependency order -- **the whole synthesizable single-SM tree**: all five packages, six of the seven prim wrappers (every one but `prim_mult8_s`, superseded by its `_p2` form), all six commons, then 53 `rtl/core/` modules. **70 files** |
 | `gbar_sync_node.f` | `gbar_sync_node` | the unit alone -- no package, no prim, no common. 0 M10K / 0 MLAB / 0 DSP by construction |
 | `mem_port_splitter.f` | `mem_port_splitter` | `lsu_pkg` first (the read-id ceiling, the line geometry and the Avalon widths the seam is stated in), then the two `rtl/common/` queues it instantiates -- `fifo_reg` for the ticket queue (12 x 2 b) and `fifo_ram`, with its `prim_ram_sdp` storage, for the per-channel beat queues (48 entries at the default, past `fifo_mlab`'s 32-row ceiling) -- then the unit |
-| `soc_top.f` | `soc_top` | `sm_top.f` verbatim plus `core/mem_port_splitter.sv`, `core/gbar_sync_node.sv` and `core/soc_top.sv` -- the multi-SM machine (spec §6.8), its §4.9.1 grid-barrier join and the per-SM port splitter. The splitter adds exactly ONE file: `sm_top.f` already carries `lsu_pkg`, both FIFO members and `prim_ram_sdp` |
+| `mem_port_link.f` | `mem_port_link` | `lsu_pkg` first (the Avalon widths the seam is stated in), then `prim_ram_mlab` and `fifo_mlab` (the far end's 16-deep command FIFO), then the far half `core/mem_port_link_far.sv` and the unit `core/mem_port_link.sv` |
+| `soc_top.f` | `soc_top` | `sm_top.f` verbatim plus `core/mem_port_splitter.sv`, `core/mem_port_link_far.sv`, `core/mem_port_link.sv`, `core/gbar_sync_node.sv` and `core/soc_top.sv` -- the multi-SM machine (spec §6.8), its §4.9.1 grid-barrier join, the per-SM port splitter and the pipelined link in front of it. The seam units add only their own files: `sm_top.f` already carries `lsu_pkg`, every FIFO member, `prim_ram_sdp` and `prim_ram_mlab` |
 | `prim_ram_sdp_dc.f` | `prim_ram_sdp_dc` | the dual-clock wrapper alone |
 | `sync_2ff.f` | `sync_2ff` | the synchronizer alone -- no package, no prim |
 | `fifo_async.f` | `fifo_async` | `prim_ram_sdp_dc` (the storage) then `sync_2ff` (the two pointer crossings) then the FIFO |
@@ -5147,6 +5148,38 @@ in-order return stream.
   the xcku5p -- this module never enters the single-SM Cyclone V build, so the A6 M10K/DSP ledger
   is untouched.
 
+### `core/mem_port_link.sv` and `core/mem_port_link_far.sv`
+
+**The per-SM pipelined Avalon-MM link at `soc_top`'s port seam** (spec §6.8's RTL note), one
+instance per SM between the SM's §5.6.1 master face and its `mem_port_splitter`, in the SM clock
+domain. It exists for the multi-die deployment part: the only SM-to-splitter wires that close
+timing across a die boundary are register-to-register with no logic on them, and the bare seam's
+combinational-backward `waitrequest` is exactly the wire that cannot be (the free-placement 8-SM
+VU47P round's worst path: −6.9 ns, 90 % route, splitter in SLR0 to an L1 in SLR2). The unit is two
+files because the floorplan pins only half of it: `mem_port_link` holds the register ranks and
+is left free so a placer can spread them one per boundary; `mem_port_link_far` holds the command
+FIFO, the stop flag and both capture ranks and is pinned beside the splitter (`u_link/u_far` in
+the CL floorplans).
+
+| Contract point | Value |
+|---|---|
+| Forward | Rank 0 captures the SM's command on its acceptance edge (the same edge the SM's transport advances on), then `STAGES − 1` pure ranks, then the far end's capture rank and its `fifo_mlab` (16 × 332 b). The FIFO head IS the command presented to the splitter, so it holds across stalled cycles as Avalon requires; commands and write beats pass in order at one per cycle. Latency SM-accept → splitter-presented = `STAGES + 2` = 4 cycles |
+| Backward -- the registered stop | `stop_q` is registered off the occupancy the FIFO will hold after the cycle's push and pop, at `STOP_AT` (10); it reaches the SM as `up_waitrequest` through `STAGES` pure ranks, i.e. stale by `STAGES + 1` cycles. The headroom guard `FIFO_DEPTH ≥ STOP_AT + 2·STAGES + 1` (elaboration-checked) holds the `STAGES + 1` commands already in flight plus the `STAGES` the SM still sends, so push-while-full is structurally impossible and every command the SM counts as accepted is accepted: the §5.6.1 contract inside the SM is untouched. The bound is exact -- against a stall that never clears the SM is stopped after exactly 15 accepted beats at the defaults |
+| Response | The far end's capture rank then `STAGES` pure ranks; guaranteed-accept (the splitter's presenter already is), no flow control. Latency splitter-presented → SM = `STAGES + 1` = 3 cycles |
+| `idle` (the drain fold) | Low exactly while a command sits in any rank or the FIFO or a response beat in any return rank; ANDed at the `soc_top` seam beside the splitter's `idle` into both grid-barrier join arms and `mem_transport_idle`. A read outstanding at the splitter is the splitter's ticket (and the SM's MSHR), not the link's -- between the splitter's acceptance and its return the link is genuinely empty and says so |
+| Uniformity | One `STAGES` for every SM, a `soc_top` parameter (`LINK_STAGES` / `LINK_FIFO_DEPTH` / `LINK_STOP_AT`): no SM's memory latency depends on where it is placed. The Verilator gates and the CL build elaborate the same value |
+| Latency | +4 cycles on every command and write burst, +3 on every response versus the bare seam -- a REGISTERED divergence the timing model does not mirror (the perf sim's `MemPortSplitter` mirror stops at the splitter; the soc-level diff gates compare memory images) |
+
+- **NO SIM COUNTERPART** -- the `mem_port_splitter` posture: the reference is the documented contract,
+  exercised against the shared `AvalonSlave` model.
+- **Ladder: window OPEN (new unit, 2026-09-03).** L0 (lint at `STAGES` ∈ {1, 2, 3} + the yosys parse
+  smoke over `mem_port_link.f`); L1 = `tb/mem_port_link/tb_mem_port_link.cpp` in both X modes with
+  the `fifo_mlab` SVA bound in (conservation and order under a storm slave, both latencies
+  cycle-exact, the headroom bound exact with delivery after release, the two idle windows,
+  reset-quiet); L2/L3 N/A by construction as for the splitter; L4 = the 6-SM VU47P build
+  (`SYNTH-PENDING`, `UNTESTED.md`), then the xcku5p `soc_top` probe re-fit. No mutation arms and
+  no SVA of the link's own claims yet.
+
 ### `core/avl_axi3_bridge.sv`
 
 **The per-channel Avalon→AXI3 protocol adapter with clock domain crossing** (spec §5.6.2), the
@@ -5208,7 +5241,7 @@ elaboration guard of its own (`NUM_SMS` in [1, 255], the strap width); the chann
 golden for a multi-SM run is the perf_sim backend's sequential per-SM slices, and cross-SM
 timing has no timing-model counterpart (deliberate — the multi-SM timing sim is out of scope).
 Fit status: Vivado xcku5p only (the multi-SM tree's declared physical home; Quartus/A6 authority
-does not extend here).
+does not extend here). Each SM's master face reaches its splitter through one `mem_port_link` (above), whose `idle` is folded into the drain joins beside the splitter's; the link's `STAGES` is one `soc_top` parameter for every SM.
 
 ### `core/soc_csr.sv`
 
@@ -5989,7 +6022,8 @@ The deployment CL: `cl_core` (spec §6.1 control plane, §6.7 image window, §6.
 | `build/constraints/cl_timing_user.xdc` | the generated 450 MHz clock on the HBM wrapper's MMCM -- **master `clk_hbm_ref`**, on the MMCME4_ADV primitive's **`CLKOUT0`** pin (the clocking wizard's `clk_out1`, the IP's only output; constraining `CLKOUT1` would match nothing and leave the fast domain unclocked) -- plus the MMCM clock-enable and FIFO/LUTRAM false paths and the three-way asynchronous clock group over `clk_main_a0` / `clk_hbm_ref` / `clk_hbm_axi`. This is the HDK example's proven constraint with our hierarchy paths. Every lookup is `-quiet` and `llength`-guarded so the file resolves at both OOC synthesis and implementation instead of erroring at whichever it was not written for |
 | `build/constraints/cl_synth_user.xdc` | empty -- the wrapper is wiring and needs no synthesis property |
 | `build/constraints/small_shell_cl_pnr_user.xdc` | THE FILE THE FLOW READS, and empty on purpose: the plumbing-proof build runs with no user floorplan so its numbers measure the tool's own placement |
-| `build/constraints/small_shell_cl_pnr_user_8sm.xdc` | the 8-SM floorplan, swapped in by copying it over the file above. Nested `pblock_CL_SLR0/1/2` under the shell's `pblock_CL`: SLR0 takes SMs 0-1, the control plane, both windows and the HBM wrapper (it is the least free SLR and carries the memory and host attachments), SLR1 SMs 2-4, SLR2 SMs 5-7 and the barrier node. Each SM's four `avl_axi3_bridge` instances are pblocked WITH that SM; the AXI3 and dma_pcis register slices are left free, because the 450 MHz descent to SLR0 is exactly what rides them |
+| `build/constraints/small_shell_cl_pnr_user_6sm.xdc` | THE DEPLOYMENT FLOORPLAN, swapped in by copying it over the file above with `CL_NUM_SMS=6`. Nested `pblock_CL_SLR0/1/2` under the shell's `pblock_CL`: SLR0 takes SMs 0-1, the control plane, both windows, the HBM wrapper AND every SM's `mem_port_splitter`, `mem_port_link` far end (`u_link/u_far`) and four `avl_axi3_bridge` instances — the narrow-crossing scheme, so a remote SM crosses the die boundary only through its link's ranks, flop-to-flop in both directions, and the 450 MHz domain is SLR0-local; SLR1 SMs 2-3; SLR2 SMs 4-5 and the barrier node. The link's ranks, the AXI3 and the dma_pcis register slices are left free on purpose (the placer spreads them one per boundary). Six because eight is capacity-bound on this device (the verdict register) |
+| `build/constraints/small_shell_cl_pnr_user_8sm.xdc` | the 8-SM floorplan (2 / 3 / 3, the same narrow-crossing scheme minus the link far ends), kept as the record of the shape that does not route: the free placer already produced its topology in round 1b and failed on per-die slice capacity, not on the crossing |
 | `verif/lint.sh` | the package's tier-1 gate: `verilator --lint-only -Wall` over both design files, the real `rtl/cl_core.f` sources, the real HDK library sources (`interfaces.sv`, `lib_pipe.sv`), and the IP stubs. Takes the HDK clone from `AWS_FPGA_REPO_DIR`; CTest-registered (`rtl_lint_cl_gpu_soc_sms8`/`_sms1` + the filelist freshness check) only where a clone exists. Run it at both `CL_NUM_SMS` shapes |
 | `verif/stubs/*.sv` | blackbox stubs for the Xilinx IP and the two encrypted HDK sources (`cl_hbm`, `cl_hbm_mmcm`, `axi_register_slice`, `cl_axi3_256b_reg_slice`, `xpm_cdc_async_rst`, `sh_ddr`, `sync`). Lint scaffolding only -- never synthesized, and never used on the build host, where XSIM resolves the real IP. Each port list MIRRORS SHIPPED REALITY: `cl_hbm` is transcribed from our wrapper's instantiation (monitor pins included) and `cl_hbm_mmcm` is the one-output shape of the generated `.xci`, so a wrapper that asks the IP for a pin it does not have fails here rather than on the build host |
 | `verif/stubs/hdk_waivers.vlt` | the lint waivers: BY PATH for the HDK sources and the stubs, and BY NAMED RULE (UNUSEDPARAM / UNOPTFLAT / ALWCOMBORDER / PROCASSINIT) for `design/cl_gpu_hbm_wrapper.sv`, whose body is transcribed HDK code. Naming the rules rather than the file keeps a warning class the HDK sources do not already produce failing the gate, and keeps a faithful transcription cheap. `-Wall` stays in full force for `cl_gpu_soc.sv` and the whole core |

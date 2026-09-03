@@ -77,6 +77,8 @@ core/tensor_core_cluster.sv
 core/sm_top.sv
 core/gbar_sync_node.sv
 core/mem_port_splitter.sv
+core/mem_port_link_far.sv
+core/mem_port_link.sv
 core/soc_top.sv
 prim/prim_ram_sdp_dc.sv
 common/sync_2ff.sv

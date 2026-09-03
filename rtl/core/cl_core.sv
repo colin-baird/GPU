@@ -32,6 +32,10 @@ module cl_core #(
     parameter int unsigned NUM_SMS      = 2,
     parameter int unsigned NUM_CHANNELS = 4,
     parameter int unsigned CH_SEL_LSB   = 29,
+    // The per-SM port link (soc_top's LINK_*): one value for every SM.
+    parameter int unsigned LINK_STAGES     = 2,
+    parameter int unsigned LINK_FIFO_DEPTH = 16,
+    parameter int unsigned LINK_STOP_AT    = 10,
     parameter int unsigned AXI_ADDR_W   = 34,
     parameter int unsigned AXI_ID_W     = 6,
     parameter int unsigned SLICE_REMAP  = 1,
@@ -635,11 +639,14 @@ module cl_core #(
     // ---------------------------------------------------------------------
     soc_top #(
         .NUM_SMS      (NUM_SMS),
-        .NUM_CHANNELS (NUM_CHANNELS),
-        .CH_SEL_LSB   (CH_SEL_LSB),
-        .NUM_WARPS    (NUM_WARPS),
-        .WARP_W       (WARP_W),
-        .IMEM_WORDS   (IMEM_WORDS)
+        .NUM_CHANNELS    (NUM_CHANNELS),
+        .CH_SEL_LSB      (CH_SEL_LSB),
+        .LINK_STAGES     (LINK_STAGES),
+        .LINK_FIFO_DEPTH (LINK_FIFO_DEPTH),
+        .LINK_STOP_AT    (LINK_STOP_AT),
+        .NUM_WARPS       (NUM_WARPS),
+        .WARP_W          (WARP_W),
+        .IMEM_WORDS      (IMEM_WORDS)
     ) u_soc (
         .clk                    (clk),
         .rst_n                  (soc_rst_n),

@@ -142,13 +142,21 @@ shaped by this fabric:
 - **The vendor CL package is built too**: `rtl/cl/cl_gpu_soc/` wraps
   `cl_core` in the small_shell boundary and the HBM IP, shaped as a stock HDK
   `CL_DIR` (see `resources/rtl_arch.md` § `rtl/cl/`). Shell integration is
-  therefore no longer out of scope — what remains ahead of it is a build-host
-  DCP build (the plumbing proof at a small SM count, then the 8-SM shape with
-  the SLR floorplan the package already carries), the XSIM shell-wiring smoke,
-  and the AFI. The open physical question is whether 250 MHz closes per domain
-  under SSI partitioning at the 8-SM shape; the xcku5p composed fit
-  (−0.034 fast / −0.683 slow at 87 % pressure) says plausible, not proven. The
-  bring-up plan is `project-plans/warmly-wading-whimbrel.md`.
+  therefore no longer out of scope. The 2-SM plumbing proof routed on the
+  VU47P (2026-09-01); **the 8-SM shape does not** — capacity, not crossing:
+  eight SMs occupy 96 % of the CL's usable slices at 55–62 % nominal LUT
+  utilization (the SM netlist packs at 5.1–6.4 LUTs per used slice), any
+  8-SM assignment needs a 3-SM die, and the router fails inside one SM's
+  copy/SMEM/tensor hub (the checkpoint analysis of 2026-09-03; verdict
+  register in `resources/project_status.md`). **The deployment shape is
+  therefore six SMs, 2 / 2 / 2 per SLR**, with every SM's splitter, the far
+  end of its `mem_port_link` and its four bridges in SLR0 beside the HBM
+  (`small_shell_cl_pnr_user_6sm.xdc`); the link makes every SM-to-splitter
+  wire flop-to-flop in both directions at a latency that is the same for
+  every SM. The 32-port static map below still describes the port plane; six
+  SMs consume 24 of the 32 pseudo-channel ports. What remains is the 6-SM
+  DCP build, the XSIM shell-wiring smoke, and the AFI. The bring-up plan is
+  `project-plans/warmly-wading-whimbrel.md`.
 
 ## The host path (no DMA engine on this shell)
 
