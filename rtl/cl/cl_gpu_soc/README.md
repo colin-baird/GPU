@@ -126,7 +126,10 @@ build and restore it afterwards. The 6-SM file pins every SM's `mem_port_splitte
 (`u_ctl_in_far` / `u_ctl_out_far`), its four bridges and the grid-barrier
 node into SLR0 beside the HBM and the CSR, and leaves every pipe's free ranks
 unconstrained, so every wire that crosses a die boundary is flop-to-flop and
-the placer can spread the ranks one per boundary.
+the placer can spread the ranks one per boundary. The two host descents from
+the shell (dma_pcis through two `axi_register_slice` stages, ocl through two
+`axi_register_slice_light` stages) are pinned one slice per side of the
+SLR1/SLR0 boundary, the shell's masters being SLR1 logic.
 
 **Why six.** The 8-SM shape is capacity-bound on the VU47P, not
 crossing-bound: the checkpoint analysis of 2026-09-03 (the verdict register

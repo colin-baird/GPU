@@ -40,10 +40,11 @@ read_ip [ list \
   ${HDK_IP_SRC_DIR}/cl_ddr4/cl_ddr4.xci
 ]
 
-## AXI register slices: two AXI4-512 stages on the dma_pcis descent, one
-## AXI3-256 stage per HBM plane.
+## AXI register slices: two AXI4-512 stages on the dma_pcis descent, two
+## AXI4-Lite stages on the ocl descent, one AXI3-256 stage per HBM plane.
 read_ip [ list \
   ${HDK_IP_SRC_DIR}/axi_register_slice/axi_register_slice.xci \
+  ${HDK_IP_SRC_DIR}/axi_register_slice_light/axi_register_slice_light.xci \
   ${HDK_IP_SRC_DIR}/cl_axi3_256b_reg_slice/cl_axi3_256b_reg_slice.xci
 ]
 

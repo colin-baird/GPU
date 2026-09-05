@@ -155,7 +155,11 @@ shaped by this fabric:
   wire flop-to-flop in both directions at a latency that is the same for
   every SM. The per-SM control-plane pipes do the same for every
   other wire between an SM and the control plane (the CSR, the load faces,
-  the barrier node), the SM's reset included. The 32-port static map below still describes the port plane; six
+  the barrier node), the SM's reset included, and no reset net crosses a
+  die boundary (each pipe carries its own reset down an in-band ladder; the
+  memory link's near ranks reset from the SM's pipelined copy). The two host
+  descents from the shell's die (dma_pcis, ocl) each cross through two
+  register slices pinned one per side. The 32-port static map below still describes the port plane; six
   SMs consume 24 of the 32 pseudo-channel ports. What remains is the 6-SM
   DCP build, the XSIM shell-wiring smoke, and the AFI. The bring-up plan is
   `project-plans/warmly-wading-whimbrel.md`.

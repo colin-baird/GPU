@@ -53,8 +53,11 @@
 # timing.
 #
 # The per-plane AXI3 register slices are left unconstrained (they sit
-# between SLR0 cells now, so they land there anyway); the dma_pcis register
-# slices likewise.
+# between SLR0 cells now, so they land there anyway). The two host descents
+# (dma_pcis, ocl) are pinned one slice per side of the SLR1/SLR0 boundary:
+# the shell's masters are SLR1 logic and the window blocks and the CSR are
+# SLR0, and a slice left free can land on the wrong side and put a
+# combinational ready on the crossing wire.
 #
 # The clock-region geometry below is the HDK example floorplan's, unchanged:
 # it is a property of this shell on this device, not of our design.
@@ -98,9 +101,15 @@ set_property SNAPPING_MODE ON [get_pblocks pblock_CL_SLR1]
 
 set_property parent pblock_CL [get_pblocks pblock_CL_SLR1]
 
+# The shell-side halves of the two host descents sit here with the shell's
+# I/O shim (the ocl and dma_pcis masters are SLR1 logic): slice 0 of each
+# pair in SLR1, slice 1 in SLR0, so both directions of each crossing --
+# the slices' registered ready outputs included -- are flop-to-flop.
 add_cells_to_pblock pblock_CL_SLR1 [get_cells [list \
     WRAPPER/CL/CL_CORE_I/u_soc/g_sm[2].u_sm \
-    WRAPPER/CL/CL_CORE_I/u_soc/g_sm[3].u_sm ]]
+    WRAPPER/CL/CL_CORE_I/u_soc/g_sm[3].u_sm \
+    WRAPPER/CL/AXIL_REG_SLC_OCL_0 \
+    WRAPPER/CL/AXI4_REG_SLC_PCIS_0 ]]
 
 ###############################################################################
 # Child pblock in SLR0 -- SMs 0-1, the control plane, the windows, the HBM
@@ -152,6 +161,8 @@ set_property parent pblock_CL [get_pblocks pblock_CL_SLR0]
 # (u_ctl_in / u_ctl_out) stay unconstrained on purpose.
 add_cells_to_pblock pblock_CL_SLR0 [get_cells [list \
     WRAPPER/CL/HBM_WRAPPER_I \
+    WRAPPER/CL/AXIL_REG_SLC_OCL_1 \
+    WRAPPER/CL/AXI4_REG_SLC_PCIS_1 \
     WRAPPER/CL/CL_CORE_I/u_soc/u_gbar \
     WRAPPER/CL/CL_CORE_I/u_csr \
     WRAPPER/CL/CL_CORE_I/u_ld_router \
@@ -171,7 +182,6 @@ add_cells_to_pblock pblock_CL_SLR0 \
 # Left unconstrained on purpose:
 #   WRAPPER/CL/g_sm[*].g_ch[*].AXI3_REG_SLC_HBM -- the 450 MHz descent to
 #     SLR0 rides these, and pinning them would defeat the point.
-#   WRAPPER/CL/AXI4_REG_SLC_PCIS_0/_1 -- the dma_pcis descent, same reason.
 #   WRAPPER/CL/SH_DDR -- no controller is built at DDR_PRESENT = 0.
 
 ###############################################################################

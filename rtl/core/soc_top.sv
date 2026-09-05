@@ -238,7 +238,9 @@ module soc_top #(
     // LINK_STAGES free ranks -- LINK_STAGES + 1 cycles each way, the same
     // for every SM, so no SM's launch, load, reset or status timing depends
     // on where it is placed. The pipes ride `ctl_rst_n`, never the reset
-    // they carry.
+    // they carry, and each rank's reset pin is driven by the pipe's own
+    // reset ladder on its die (`ctrl_pipe`'s in-band reset), so the only
+    // nets that cross a boundary in this seam are the ranks' data wires.
     //
     // THE DRAIN FOLD IS EVALUATED AT THE CONTROL-PLANE END, COHERENTLY. The
     // seam's own in-flight terms (the memory link's far end and the splitter,
@@ -267,25 +269,70 @@ module soc_top #(
     // not a convenience; it is what makes every CSR-issued order hold.
     localparam int unsigned CTL_STAGES = LINK_STAGES;
     localparam int unsigned IM_AW = $clog2(IMEM_WORDS);
-    localparam int unsigned CTL_IN_W =
-        1 + 1 + 32 + NUM_WARPS                                   // rst_n, lch_valid, lch_pc, lch_warps
-        + 1 + IM_AW + 32                                         // im_we, im_waddr, im_wdata
-        + 1 + dispatch_pkg::WARP_W + dispatch_pkg::DEST_W + dispatch_pkg::WORD_W  // pl_*
-        + 1 + dispatch_pkg::SFU_LD_ADDR_W + dispatch_pkg::WORD_W  // tl_*
-        + 1 + 1 + 1                                              // zero_start, panic_issue_inhibit, fl_flush
-        + 1;                                                     // gbar_release
-    localparam int unsigned CTL_OUT_W =
-        NUM_WARPS + 1 + 1 + 1                                    // active_q, all_inactive, lsu_idle, mem_transport_idle
-        + 1 + 1 + 1 + 1 + 1                                      // lsu_busy_q, smem_store_quiescent_q, copy_busy_q, tensor_empty, tmem_zero_busy_q
-        + 1 + 1 + 1                                              // any_outstanding_{tensor,copy,lsu}
-        + 1 + 1                                                  // gbar_ready_q, gbar_drained_q
-        + 1 + issue_pkg::WARP_W + 4                              // pf_*
-        + 1 + dispatch_pkg::WARP_W + 32 + 4                      // pn_*
-        + 1 + 1 + 1 + 1 + 1 + 1                                  // dp_valid_q, cmt_valid_q, gwb_valid_q, gwb_accept, swb_valid_q, swb_take
-        + dispatch_pkg::NUM_FIXED + dispatch_pkg::NUM_FIXED      // fx_valid, fx_take
-        + 1 + 1 + 1                                              // dv_valid_q, dv_busy_q, dv_take
-        + NUM_WARPS                                              // hd_pop
-        + 1 + 1 + 1 + 1;                                         // rdr_valid, rdr_alu_valid, rdr_walk_valid, wb_stall_q
+
+    // The two pipe words, as packed structs so the pack and the unpack are
+    // the same declaration: a field cannot be transposed against another of
+    // the same width, which a hand-written concatenation pair would let
+    // through every lint.
+    typedef struct packed {
+        logic                                   rst_n;
+        logic                                   lch_valid;
+        logic [31:0]                            lch_pc;
+        logic [NUM_WARPS-1:0]                   lch_warps;
+        logic                                   im_we;
+        logic [IM_AW-1:0]                       im_waddr;
+        logic [31:0]                            im_wdata;
+        logic                                   pl_we;
+        logic [dispatch_pkg::WARP_W-1:0]        pl_warp;
+        logic [dispatch_pkg::DEST_W-1:0]        pl_reg;
+        logic [dispatch_pkg::WORD_W-1:0]        pl_data;
+        logic                                   tl_wen;
+        logic [dispatch_pkg::SFU_LD_ADDR_W-1:0] tl_addr;
+        logic [dispatch_pkg::WORD_W-1:0]        tl_data;
+        logic                                   zero_start;
+        logic                                   panic_issue_inhibit;
+        logic                                   fl_flush;
+        logic                                   gbar_release;
+    } ctl_in_t;
+    typedef struct packed {
+        logic [NUM_WARPS-1:0]                   active_q;
+        logic                                   all_inactive;
+        logic                                   lsu_idle;
+        logic                                   mem_transport_idle;
+        logic                                   lsu_busy_q;
+        logic                                   smem_store_quiescent_q;
+        logic                                   copy_busy_q;
+        logic                                   tensor_empty;
+        logic                                   tmem_zero_busy_q;
+        logic                                   any_outstanding_tensor;
+        logic                                   any_outstanding_copy;
+        logic                                   any_outstanding_lsu;
+        logic                                   gbar_ready_q;
+        logic                                   gbar_drained_q;
+        logic                                   pf_valid_q;
+        logic [issue_pkg::WARP_W-1:0]           pf_warp_q;
+        logic [3:0]                             pf_cause_q;
+        logic                                   pn_valid;
+        logic [dispatch_pkg::WARP_W-1:0]        pn_warp;
+        logic [31:0]                            pn_pc;
+        logic [3:0]                             pn_cause;
+        logic                                   dp_valid_q;
+        logic                                   cmt_valid_q;
+        logic                                   gwb_valid_q;
+        logic                                   gwb_accept;
+        logic                                   swb_valid_q;
+        logic                                   swb_take;
+        logic [dispatch_pkg::NUM_FIXED-1:0]     fx_valid;
+        logic [dispatch_pkg::NUM_FIXED-1:0]     fx_take;
+        logic                                   dv_valid_q;
+        logic                                   dv_busy_q;
+        logic                                   dv_take;
+        logic [NUM_WARPS-1:0]                   hd_pop;
+        logic                                   rdr_valid;
+        logic                                   rdr_alu_valid;
+        logic                                   rdr_walk_valid;
+        logic                                   wb_stall_q;
+    } ctl_out_t;
 
     // =====================================================================
     // The §4.9.1 grid-barrier sync node (on the control-plane die)
@@ -349,45 +396,39 @@ module soc_top #(
         // reach its own SM's die, and a shared chain would put one rank's
         // fan-out across every boundary at once. The CL synthesis keeps
         // equivalent registers, so the copies survive.
-        logic [CTL_IN_W-1:0] ctl_in_d;
-        logic [CTL_IN_W-1:0] ctl_in_far_q;
-        logic [CTL_IN_W-1:0] ctl_in_q;
-        assign ctl_in_d = {rst_n, lch_valid[s], lch_pc, lch_warps,
-                           im_we, im_waddr, im_wdata,
-                           pl_we, pl_warp, pl_reg, pl_data,
-                           tl_wen, tl_addr, tl_data,
-                           zero_start, panic_issue_inhibit, fl_flush,
-                           gbar_release};
+        ctl_in_t ctl_in_d;
+        ctl_in_t ctl_in_far_q;
+        ctl_in_t ctl_in_q;
+        always_comb begin
+            ctl_in_d.rst_n               = rst_n;
+            ctl_in_d.lch_valid           = lch_valid[s];
+            ctl_in_d.lch_pc              = lch_pc;
+            ctl_in_d.lch_warps           = lch_warps;
+            ctl_in_d.im_we               = im_we;
+            ctl_in_d.im_waddr            = im_waddr;
+            ctl_in_d.im_wdata            = im_wdata;
+            ctl_in_d.pl_we               = pl_we;
+            ctl_in_d.pl_warp             = pl_warp;
+            ctl_in_d.pl_reg              = pl_reg;
+            ctl_in_d.pl_data             = pl_data;
+            ctl_in_d.tl_wen              = tl_wen;
+            ctl_in_d.tl_addr             = tl_addr;
+            ctl_in_d.tl_data             = tl_data;
+            ctl_in_d.zero_start          = zero_start;
+            ctl_in_d.panic_issue_inhibit = panic_issue_inhibit;
+            ctl_in_d.fl_flush            = fl_flush;
+            ctl_in_d.gbar_release        = gbar_release;
+        end
 
-        ctrl_pipe #(.WIDTH (CTL_IN_W), .DEPTH (1)) u_ctl_in_far (
+        ctrl_pipe #(.WIDTH ($bits(ctl_in_d)), .DEPTH (1)) u_ctl_in_far (
             .clk (clk), .rst_n (ctl_rst_n), .d (ctl_in_d), .q (ctl_in_far_q));
-        ctrl_pipe #(.WIDTH (CTL_IN_W), .DEPTH (CTL_STAGES)) u_ctl_in (
+        ctrl_pipe #(.WIDTH ($bits(ctl_in_d)), .DEPTH (CTL_STAGES)) u_ctl_in (
             .clk (clk), .rst_n (ctl_rst_n), .d (ctl_in_far_q), .q (ctl_in_q));
 
-        logic                                   sm_rst_n;
-        logic                                   sm_lch_valid;
-        logic [31:0]                            sm_lch_pc;
-        logic [NUM_WARPS-1:0]                   sm_lch_warps;
-        logic                                   sm_im_we;
-        logic [IM_AW-1:0]                       sm_im_waddr;
-        logic [31:0]                            sm_im_wdata;
-        logic                                   sm_pl_we;
-        logic [dispatch_pkg::WARP_W-1:0]        sm_pl_warp;
-        logic [dispatch_pkg::DEST_W-1:0]        sm_pl_reg;
-        logic [dispatch_pkg::WORD_W-1:0]        sm_pl_data;
-        logic                                   sm_tl_wen;
-        logic [dispatch_pkg::SFU_LD_ADDR_W-1:0] sm_tl_addr;
-        logic [dispatch_pkg::WORD_W-1:0]        sm_tl_data;
-        logic                                   sm_zero_start;
-        logic                                   sm_panic_issue_inhibit;
-        logic                                   sm_fl_flush;
-        logic                                   sm_gbar_release;
-        assign {sm_rst_n, sm_lch_valid, sm_lch_pc, sm_lch_warps,
-                sm_im_we, sm_im_waddr, sm_im_wdata,
-                sm_pl_we, sm_pl_warp, sm_pl_reg, sm_pl_data,
-                sm_tl_wen, sm_tl_addr, sm_tl_data,
-                sm_zero_start, sm_panic_issue_inhibit, sm_fl_flush,
-                sm_gbar_release} = ctl_in_q;
+        // The SM's reset as it arrives on the SM's die: the SM's own, and the
+        // memory link's near ranks' (no reset net crosses to reach them).
+        logic sm_rst_n;
+        assign sm_rst_n = ctl_in_q.rst_n;
 
         // -----------------------------------------------------------------
         // The SM, on its pipelined reset
@@ -404,43 +445,7 @@ module soc_top #(
         logic [lsu_pkg::AVL_DATA_W-1:0]  sm_avl_readdata;
 
         // The SM's status and observability planes, before the outbound pipe.
-        logic [NUM_WARPS-1:0]                   sm_active_q;
-        logic                                   sm_all_inactive;
-        logic                                   sm_lsu_idle;
-        logic                                   sm_mem_transport_idle;
-        logic                                   sm_lsu_busy_q;
-        logic                                   sm_smem_store_quiescent_q;
-        logic                                   sm_copy_busy_q;
-        logic                                   sm_tensor_empty;
-        logic                                   sm_tmem_zero_busy_q;
-        logic                                   sm_any_outstanding_tensor;
-        logic                                   sm_any_outstanding_copy;
-        logic                                   sm_any_outstanding_lsu;
-        logic                                   sm_gbar_ready_q;
-        logic                                   sm_gbar_drained_q;
-        logic                                   sm_pf_valid_q;
-        logic [issue_pkg::WARP_W-1:0]           sm_pf_warp_q;
-        logic [3:0]                             sm_pf_cause_q;
-        logic                                   sm_pn_valid;
-        logic [dispatch_pkg::WARP_W-1:0]        sm_pn_warp;
-        logic [31:0]                            sm_pn_pc;
-        logic [3:0]                             sm_pn_cause;
-        logic                                   sm_dp_valid_q;
-        logic                                   sm_cmt_valid_q;
-        logic                                   sm_gwb_valid_q;
-        logic                                   sm_gwb_accept;
-        logic                                   sm_swb_valid_q;
-        logic                                   sm_swb_take;
-        logic [dispatch_pkg::NUM_FIXED-1:0]     sm_fx_valid;
-        logic [dispatch_pkg::NUM_FIXED-1:0]     sm_fx_take;
-        logic                                   sm_dv_valid_q;
-        logic                                   sm_dv_busy_q;
-        logic                                   sm_dv_take;
-        logic [NUM_WARPS-1:0]                   sm_hd_pop;
-        logic                                   sm_rdr_valid;
-        logic                                   sm_rdr_alu_valid;
-        logic                                   sm_rdr_walk_valid;
-        logic                                   sm_wb_stall_q;
+        ctl_out_t ctl_out_d;
 
         /* verilator lint_off PINCONNECTEMPTY */
         sm_top #(
@@ -450,24 +455,24 @@ module soc_top #(
         ) u_sm (
             .clk                       (clk),
             .rst_n                     (sm_rst_n),
-            .lch_valid                 (sm_lch_valid),
-            .lch_pc                    (sm_lch_pc),
-            .lch_warps                 (sm_lch_warps),
+            .lch_valid                 (ctl_in_q.lch_valid),
+            .lch_pc                    (ctl_in_q.lch_pc),
+            .lch_warps                 (ctl_in_q.lch_warps),
             .sm_id                     (8'(s)),
             .num_sms                   (8'(NUM_SMS)),
-            .im_we                     (sm_im_we),
-            .im_waddr                  (sm_im_waddr),
-            .im_wdata                  (sm_im_wdata),
-            .pl_we                     (sm_pl_we),
-            .pl_warp                   (sm_pl_warp),
-            .pl_reg                    (sm_pl_reg),
-            .pl_data                   (sm_pl_data),
-            .tl_wen                    (sm_tl_wen),
-            .tl_addr                   (sm_tl_addr),
-            .tl_data                   (sm_tl_data),
-            .zero_start                (sm_zero_start),
-            .panic_issue_inhibit       (sm_panic_issue_inhibit),
-            .fl_flush                  (sm_fl_flush),
+            .im_we                     (ctl_in_q.im_we),
+            .im_waddr                  (ctl_in_q.im_waddr),
+            .im_wdata                  (ctl_in_q.im_wdata),
+            .pl_we                     (ctl_in_q.pl_we),
+            .pl_warp                   (ctl_in_q.pl_warp),
+            .pl_reg                    (ctl_in_q.pl_reg),
+            .pl_data                   (ctl_in_q.pl_data),
+            .tl_wen                    (ctl_in_q.tl_wen),
+            .tl_addr                   (ctl_in_q.tl_addr),
+            .tl_data                   (ctl_in_q.tl_data),
+            .zero_start                (ctl_in_q.zero_start),
+            .panic_issue_inhibit       (ctl_in_q.panic_issue_inhibit),
+            .fl_flush                  (ctl_in_q.fl_flush),
             .avl_read                  (sm_avl_read),
             .avl_write                 (sm_avl_write),
             .avl_address               (sm_avl_address),
@@ -477,63 +482,63 @@ module soc_top #(
             .avl_waitrequest           (sm_avl_waitrequest),
             .avl_readdatavalid         (sm_avl_readdatavalid),
             .avl_readdata              (sm_avl_readdata),
-            .active_q                  (sm_active_q),
-            .all_inactive              (sm_all_inactive),
-            .lsu_idle                  (sm_lsu_idle),
-            .mem_transport_idle        (sm_mem_transport_idle),
-            .lsu_busy_q                (sm_lsu_busy_q),
-            .smem_store_quiescent_q    (sm_smem_store_quiescent_q),
-            .copy_busy_q               (sm_copy_busy_q),
-            .tensor_empty              (sm_tensor_empty),
-            .tmem_zero_busy_q          (sm_tmem_zero_busy_q),
-            .any_outstanding_tensor    (sm_any_outstanding_tensor),
-            .any_outstanding_copy      (sm_any_outstanding_copy),
-            .any_outstanding_lsu       (sm_any_outstanding_lsu),
-            .gbar_ready_q              (sm_gbar_ready_q),
-            .gbar_drained_q            (sm_gbar_drained_q),
+            .active_q                  (ctl_out_d.active_q),
+            .all_inactive              (ctl_out_d.all_inactive),
+            .lsu_idle                  (ctl_out_d.lsu_idle),
+            .mem_transport_idle        (ctl_out_d.mem_transport_idle),
+            .lsu_busy_q                (ctl_out_d.lsu_busy_q),
+            .smem_store_quiescent_q    (ctl_out_d.smem_store_quiescent_q),
+            .copy_busy_q               (ctl_out_d.copy_busy_q),
+            .tensor_empty              (ctl_out_d.tensor_empty),
+            .tmem_zero_busy_q          (ctl_out_d.tmem_zero_busy_q),
+            .any_outstanding_tensor    (ctl_out_d.any_outstanding_tensor),
+            .any_outstanding_copy      (ctl_out_d.any_outstanding_copy),
+            .any_outstanding_lsu       (ctl_out_d.any_outstanding_lsu),
+            .gbar_ready_q              (ctl_out_d.gbar_ready_q),
+            .gbar_drained_q            (ctl_out_d.gbar_drained_q),
             // The node's grant, this SM's copy through its inbound pipe.
-            .gbar_release              (sm_gbar_release),
+            .gbar_release              (ctl_in_q.gbar_release),
             .pending_q                 (),
             .outstanding_tensor_q      (),
             .outstanding_copy_q        (),
             .outstanding_lsu_q         (),
-            .pf_valid_q                (sm_pf_valid_q),
-            .pf_warp_q                 (sm_pf_warp_q),
-            .pf_cause_q                (sm_pf_cause_q),
-            .pn_valid                  (sm_pn_valid),
-            .pn_warp                   (sm_pn_warp),
-            .pn_pc                     (sm_pn_pc),
-            .pn_cause                  (sm_pn_cause),
-            .dp_valid_q                (sm_dp_valid_q),
+            .pf_valid_q                (ctl_out_d.pf_valid_q),
+            .pf_warp_q                 (ctl_out_d.pf_warp_q),
+            .pf_cause_q                (ctl_out_d.pf_cause_q),
+            .pn_valid                  (ctl_out_d.pn_valid),
+            .pn_warp                   (ctl_out_d.pn_warp),
+            .pn_pc                     (ctl_out_d.pn_pc),
+            .pn_cause                  (ctl_out_d.pn_cause),
+            .dp_valid_q                (ctl_out_d.dp_valid_q),
             .dp_bundle_q               (),
             .dp_op_a_q                 (),
             .dp_op_b_q                 (),
             .hd0_valid_q               (),
             .hd1_valid_q               (),
-            .hd_pop                    (sm_hd_pop),
+            .hd_pop                    (ctl_out_d.hd_pop),
             .ib_full_q                 (),
             .diag_q                    (),
             .mask_q                    (),
-            .rdr_valid                 (sm_rdr_valid),
+            .rdr_valid                 (ctl_out_d.rdr_valid),
             .rdr_warp                  (),
             .rdr_target                (),
-            .rdr_alu_valid             (sm_rdr_alu_valid),
-            .rdr_walk_valid            (sm_rdr_walk_valid),
-            .fx_valid                  (sm_fx_valid),
-            .fx_take                   (sm_fx_take),
-            .dv_valid_q                (sm_dv_valid_q),
+            .rdr_alu_valid             (ctl_out_d.rdr_alu_valid),
+            .rdr_walk_valid            (ctl_out_d.rdr_walk_valid),
+            .fx_valid                  (ctl_out_d.fx_valid),
+            .fx_take                   (ctl_out_d.fx_take),
+            .dv_valid_q                (ctl_out_d.dv_valid_q),
             .dv_due_q                  (),
-            .dv_take                   (sm_dv_take),
-            .dv_busy_q                 (sm_dv_busy_q),
-            .gwb_valid_q               (sm_gwb_valid_q),
-            .gwb_accept                (sm_gwb_accept),
-            .swb_valid_q               (sm_swb_valid_q),
-            .swb_take                  (sm_swb_take),
-            .cmt_valid_q               (sm_cmt_valid_q),
+            .dv_take                   (ctl_out_d.dv_take),
+            .dv_busy_q                 (ctl_out_d.dv_busy_q),
+            .gwb_valid_q               (ctl_out_d.gwb_valid_q),
+            .gwb_accept                (ctl_out_d.gwb_accept),
+            .swb_valid_q               (ctl_out_d.swb_valid_q),
+            .swb_take                  (ctl_out_d.swb_take),
+            .cmt_valid_q               (ctl_out_d.cmt_valid_q),
             .cmt_warp_q                (),
             .cmt_dest_q                (),
             .cmt_mask_q                (),
-            .wb_stall_q                (sm_wb_stall_q),
+            .wb_stall_q                (ctl_out_d.wb_stall_q),
             .obs_tmemrd_stall          (),
             .obs_tmemrd_data_valid_q   (),
             .obs_strm_req              ()
@@ -543,47 +548,64 @@ module soc_top #(
         // -----------------------------------------------------------------
         // Outbound status pipe: this SM's planes to the control plane
         // -----------------------------------------------------------------
-        logic [CTL_OUT_W-1:0] ctl_out_d;
-        logic [CTL_OUT_W-1:0] ctl_out_q;
-        logic [CTL_OUT_W-1:0] ctl_out_far_q;
-        assign ctl_out_d = {sm_active_q, sm_all_inactive, sm_lsu_idle, sm_mem_transport_idle,
-                            sm_lsu_busy_q, sm_smem_store_quiescent_q, sm_copy_busy_q,
-                            sm_tensor_empty, sm_tmem_zero_busy_q,
-                            sm_any_outstanding_tensor, sm_any_outstanding_copy, sm_any_outstanding_lsu,
-                            sm_gbar_ready_q, sm_gbar_drained_q,
-                            sm_pf_valid_q, sm_pf_warp_q, sm_pf_cause_q,
-                            sm_pn_valid, sm_pn_warp, sm_pn_pc, sm_pn_cause,
-                            sm_dp_valid_q, sm_cmt_valid_q, sm_gwb_valid_q, sm_gwb_accept,
-                            sm_swb_valid_q, sm_swb_take, sm_fx_valid, sm_fx_take,
-                            sm_dv_valid_q, sm_dv_busy_q, sm_dv_take, sm_hd_pop,
-                            sm_rdr_valid, sm_rdr_alu_valid, sm_rdr_walk_valid, sm_wb_stall_q};
+        ctl_out_t ctl_out_q;
+        ctl_out_t ctl_out_far_q;
 
-        ctrl_pipe #(.WIDTH (CTL_OUT_W), .DEPTH (CTL_STAGES)) u_ctl_out (
+        ctrl_pipe #(.WIDTH ($bits(ctl_out_d)), .DEPTH (CTL_STAGES)) u_ctl_out (
             .clk (clk), .rst_n (ctl_rst_n), .d (ctl_out_d), .q (ctl_out_q));
-        ctrl_pipe #(.WIDTH (CTL_OUT_W), .DEPTH (1)) u_ctl_out_far (
+        ctrl_pipe #(.WIDTH ($bits(ctl_out_d)), .DEPTH (1)) u_ctl_out_far (
             .clk (clk), .rst_n (ctl_rst_n), .d (ctl_out_q), .q (ctl_out_far_q));
 
-        assign {active_q[s], all_inactive[s], lsu_idle[s], smp_mem_transport_idle[s],
-                lsu_busy_q[s], smem_store_quiescent_q[s], copy_busy_q[s],
-                tensor_empty[s], tmem_zero_busy_q[s],
-                any_outstanding_tensor[s], any_outstanding_copy[s], any_outstanding_lsu[s],
-                smp_gbar_ready_q[s], smp_gbar_drained_q[s],
-                pf_valid_q[s], pf_warp_q[s], pf_cause_q[s],
-                pn_valid[s], pn_warp[s], pn_pc[s], pn_cause[s],
-                dp_valid_q[s], cmt_valid_q[s], gwb_valid_q[s], gwb_accept[s],
-                swb_valid_q[s], swb_take[s], fx_valid[s], fx_take[s],
-                dv_valid_q[s], dv_busy_q[s], dv_take[s], hd_pop[s],
-                rdr_valid[s], rdr_alu_valid[s], rdr_walk_valid[s], wb_stall_q[s]} = ctl_out_far_q;
+        always_comb begin
+            active_q[s]               = ctl_out_far_q.active_q;
+            all_inactive[s]           = ctl_out_far_q.all_inactive;
+            lsu_idle[s]               = ctl_out_far_q.lsu_idle;
+            smp_mem_transport_idle[s] = ctl_out_far_q.mem_transport_idle;
+            lsu_busy_q[s]             = ctl_out_far_q.lsu_busy_q;
+            smem_store_quiescent_q[s] = ctl_out_far_q.smem_store_quiescent_q;
+            copy_busy_q[s]            = ctl_out_far_q.copy_busy_q;
+            tensor_empty[s]           = ctl_out_far_q.tensor_empty;
+            tmem_zero_busy_q[s]       = ctl_out_far_q.tmem_zero_busy_q;
+            any_outstanding_tensor[s] = ctl_out_far_q.any_outstanding_tensor;
+            any_outstanding_copy[s]   = ctl_out_far_q.any_outstanding_copy;
+            any_outstanding_lsu[s]    = ctl_out_far_q.any_outstanding_lsu;
+            smp_gbar_ready_q[s]       = ctl_out_far_q.gbar_ready_q;
+            smp_gbar_drained_q[s]     = ctl_out_far_q.gbar_drained_q;
+            pf_valid_q[s]             = ctl_out_far_q.pf_valid_q;
+            pf_warp_q[s]              = ctl_out_far_q.pf_warp_q;
+            pf_cause_q[s]             = ctl_out_far_q.pf_cause_q;
+            pn_valid[s]               = ctl_out_far_q.pn_valid;
+            pn_warp[s]                = ctl_out_far_q.pn_warp;
+            pn_pc[s]                  = ctl_out_far_q.pn_pc;
+            pn_cause[s]               = ctl_out_far_q.pn_cause;
+            dp_valid_q[s]             = ctl_out_far_q.dp_valid_q;
+            cmt_valid_q[s]            = ctl_out_far_q.cmt_valid_q;
+            gwb_valid_q[s]            = ctl_out_far_q.gwb_valid_q;
+            gwb_accept[s]             = ctl_out_far_q.gwb_accept;
+            swb_valid_q[s]            = ctl_out_far_q.swb_valid_q;
+            swb_take[s]               = ctl_out_far_q.swb_take;
+            fx_valid[s]               = ctl_out_far_q.fx_valid;
+            fx_take[s]                = ctl_out_far_q.fx_take;
+            dv_valid_q[s]             = ctl_out_far_q.dv_valid_q;
+            dv_busy_q[s]              = ctl_out_far_q.dv_busy_q;
+            dv_take[s]                = ctl_out_far_q.dv_take;
+            hd_pop[s]                 = ctl_out_far_q.hd_pop;
+            rdr_valid[s]              = ctl_out_far_q.rdr_valid;
+            rdr_alu_valid[s]          = ctl_out_far_q.rdr_alu_valid;
+            rdr_walk_valid[s]         = ctl_out_far_q.rdr_walk_valid;
+            wb_stall_q[s]             = ctl_out_far_q.wb_stall_q;
+        end
 
         // -----------------------------------------------------------------
         // The port seam, two units deep: the pipelined memory link and then
-        // the splitter. Both live on `rst_n` directly (the control-plane
-        // reset, not the SM's pipelined copy): they leave reset ahead of
-        // their SM and enter it ahead of their SM, and both orders are safe
-        // -- the SM sends nothing while in reset, and the CSR's quiesce
-        // waits for every SM's `mem_transport_idle` (this fold: the SM's
-        // transport, the link's far end and the splitter) before it asserts
-        // reset, so nothing is travelling toward the seam when it lands.
+        // the splitter. Each half resets from its own die's reset -- the
+        // link's near ranks from the SM's pipelined reset (`sm_rst_n`), the
+        // far end and the splitter from `rst_n` directly -- so no reset net
+        // crosses to reach a rank. The two halves fall and rise CTL_STAGES +
+        // 1 cycles apart; why both orders are safe is argued once, in
+        // `mem_port_link`'s header (TWO RESETS, ONE PER DIE), and rests on
+        // the CSR's quiesce waiting for every SM's `mem_transport_idle`
+        // (this fold) before it asserts reset.
         // -----------------------------------------------------------------
         logic                            lk_avl_read;
         logic                            lk_avl_write;
@@ -603,6 +625,7 @@ module soc_top #(
         ) u_link (
             .clk              (clk),
             .rst_n            (rst_n),
+            .near_rst_n       (sm_rst_n),
             .up_read          (sm_avl_read),
             .up_write         (sm_avl_write),
             .up_address       (sm_avl_address),

@@ -46,6 +46,7 @@ STUB_FILES=(
   "${CL_DIR}/verif/stubs/sync.sv"
   "${CL_DIR}/verif/stubs/xpm_cdc_async_rst.sv"
   "${CL_DIR}/verif/stubs/axi_register_slice.sv"
+  "${CL_DIR}/verif/stubs/axi_register_slice_light.sv"
   "${CL_DIR}/verif/stubs/cl_axi3_256b_reg_slice.sv"
 )
 

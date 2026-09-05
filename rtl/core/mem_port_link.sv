@@ -50,6 +50,17 @@
 // Rank 0 sits with the SM by data dependence (its inputs are the SM's
 // flops). Only `u_far` needs naming in a floorplan.
 //
+// TWO RESETS, ONE PER DIE. The far end resets from `rst_n`, the machine's
+// reset on the far die; the near ranks reset from `near_rst_n`, the SM's
+// own reset as it arrives on the SM's die (in `soc_top`, the last rank of
+// that SM's inbound control pipe), so no reset net crosses a boundary to
+// reach a rank. The two fall and rise a few cycles apart and both orders
+// are safe: the machine's quiesce drains the seam before the reset falls
+// (nothing is travelling when the far end resets, and a near rank still
+// holding a beat forwards it into a far end in reset, where it is dropped
+// together with the SM that sent it); on release the far end wakes first
+// and sees near ranks still in reset, i.e. nothing.
+//
 // `far_idle` is the design's drain term: the far end's population (its
 // capture rank, the FIFO, its response capture), ANDed at the `soc_top` seam
 // beside the splitter's `idle` into the SM's drain predicates (§6.5 DONE and
@@ -68,7 +79,8 @@ module mem_port_link #(
     parameter int unsigned STOP_AT    = 10
 ) (
     input  logic                             clk,
-    input  logic                             rst_n,
+    input  logic                             rst_n,       // the far end's
+    input  logic                             near_rst_n,  // the ranks here
 
     // Upstream Avalon-MM slave face (the SM's §5.6.1 master).
     input  logic                             up_read,
@@ -132,7 +144,7 @@ module mem_port_link #(
 
     // Rank 0: the acceptance capture.
     always_ff @(posedge clk) begin
-        if (!rst_n) begin
+        if (!near_rst_n) begin
             fwd_valid_q[0] <= 1'b0;
         end else begin
             fwd_valid_q[0] <= up_accept;
@@ -153,7 +165,7 @@ module mem_port_link #(
     generate
     for (genvar gs = 1; gs < STAGES; gs++) begin : g_fwd
         always_ff @(posedge clk) begin
-            if (!rst_n) begin
+            if (!near_rst_n) begin
                 fwd_valid_q[gs] <= 1'b0;
             end else begin
                 fwd_valid_q[gs] <= fwd_valid_q[gs-1];
@@ -205,7 +217,7 @@ module mem_port_link #(
     generate
     for (genvar gb = 1; gb <= STAGES; gb++) begin : g_bwd
         always_ff @(posedge clk) begin
-            if (!rst_n) begin
+            if (!near_rst_n) begin
                 bwd[gb] <= 1'b0;
             end else begin
                 bwd[gb] <= bwd[gb-1];
@@ -227,7 +239,7 @@ module mem_port_link #(
     generate
     for (genvar gr = 1; gr <= STAGES; gr++) begin : g_rsp
         always_ff @(posedge clk) begin
-            if (!rst_n) begin
+            if (!near_rst_n) begin
                 rsp_valid[gr] <= 1'b0;
             end else begin
                 rsp_valid[gr] <= rsp_valid[gr-1];

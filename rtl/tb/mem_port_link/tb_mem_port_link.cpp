@@ -17,7 +17,9 @@
 // returns), FIXED mode for the cycle-exact latency claims, and a stall that
 // never clears for the headroom bound.
 //
-// WHAT IT CHECKS (each a claim of the module header):
+// WHAT IT CHECKS (each a claim of the module header; the header's two-reset
+// ordering is soc_top's composition claim and is NOT checked here -- the
+// bench ties near_rst_n to rst_n):
 //   - conservation and order: every accepted upstream command reaches the
 //     slave in the same order with the same address, burst shape, data and
 //     enables, and every enabled byte of every write lands in the reference
@@ -137,7 +139,10 @@ public:
         for (int w = 0; w < kAvlWords; w++) dut.up_writedata[w] = 0;
         slave->quiesce_inputs();
         push_inputs();
+        // One reset for both dies here: the two-reset ordering is soc_top's
+        // composition claim, argued in the module header, not a unit claim.
         dut.rst_n = 0;
+        dut.near_rst_n = 0;
         dut.clk = 0;
         dut.eval();
         for (int i = 0; i < 4; i++) {
@@ -145,6 +150,7 @@ public:
             dut.clk = 0; dut.eval();
         }
         dut.rst_n = 1;
+        dut.near_rst_n = 1;
         dut.eval();
         pull_outputs();
     }

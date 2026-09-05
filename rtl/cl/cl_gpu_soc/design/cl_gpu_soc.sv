@@ -28,10 +28,15 @@
 //     planes on the wrapper's 450 MHz domain.
 //
 // THE TWO HOST FACES.
-//   ocl (AppPF BAR0, AXI4-Lite) reaches `soc_csr` directly. Only the low
-//   12 address bits are carried, so the 4 KB register file ALIASES
-//   throughout BAR0 — accepted deliberately: there is exactly one master
-//   on this face and it is our own host software.
+//   ocl (AppPF BAR0, AXI4-Lite) reaches `soc_csr` through two
+//   `axi_register_slice_light` stages, the same SLR-descent idiom as
+//   dma_pcis: the shell's ocl master sits on the die above the control
+//   plane's, and one slice per side of the boundary makes both directions
+//   of the crossing flop-to-flop (a single slice would leave one
+//   direction's ready as a LUT on the crossing wire). Only the low 12
+//   address bits are carried, so the 4 KB register file ALIASES throughout
+//   BAR0 — accepted deliberately: there is exactly one master on this face
+//   and it is our own host software.
 //   dma_pcis (AppPF BAR4, AXI4-512) reaches `cl_core`'s `ld` face through
 //   two `axi_register_slice` stages, the HDK's SLR-descent idiom. There is
 //   no DMA engine behind BAR4 on this shell — it is a host-mapped window,
@@ -84,7 +89,11 @@ module cl_gpu_soc
   // ---------------------------------------------------------------------
   // Resets. The shell's rst_main_n is asynchronous to everything; each
   // consumer gets its own synchronizer plus a pipe stage ladder, the HDK
-  // idiom, so no single reset net has to reach across the die.
+  // idiom, so no single reset net has to reach across the die. The two
+  // host descents get one ladder PER SLICE: the floorplan pins slice 0 of
+  // each pair on the shell's die and slice 1 on the control plane's, so a
+  // shared ladder would be the crossing reset net the descent exists to
+  // remove.
   // ---------------------------------------------------------------------
   logic core_rst_n_sync;
   logic core_rst_n;
@@ -92,8 +101,14 @@ module cl_gpu_soc
   logic ddr_rst_n;
   logic hbm_rst_n_sync;
   logic hbm_rst_n;
-  logic pcis_rst_n_sync;
-  logic pcis_rst_n;
+  logic pcis0_rst_n_sync;
+  logic pcis0_rst_n;
+  logic pcis1_rst_n_sync;
+  logic pcis1_rst_n;
+  logic ocl0_rst_n_sync;
+  logic ocl0_rst_n;
+  logic ocl1_rst_n_sync;
+  logic ocl1_rst_n;
 
   xpm_cdc_async_rst CDC_ASYNC_RST_N_CORE
   (
@@ -116,11 +131,29 @@ module cl_gpu_soc
     .dest_arst              (hbm_rst_n_sync           )
   );
 
-  xpm_cdc_async_rst CDC_ASYNC_RST_N_PCIS
+  xpm_cdc_async_rst CDC_ASYNC_RST_N_PCIS0
   (
     .src_arst               (rst_main_n               ),
     .dest_clk               (clk_main_a0              ),
-    .dest_arst              (pcis_rst_n_sync          )
+    .dest_arst              (pcis0_rst_n_sync         )
+  );
+  xpm_cdc_async_rst CDC_ASYNC_RST_N_PCIS1
+  (
+    .src_arst               (rst_main_n               ),
+    .dest_clk               (clk_main_a0              ),
+    .dest_arst              (pcis1_rst_n_sync         )
+  );
+  xpm_cdc_async_rst CDC_ASYNC_RST_N_OCL0
+  (
+    .src_arst               (rst_main_n               ),
+    .dest_clk               (clk_main_a0              ),
+    .dest_arst              (ocl0_rst_n_sync          )
+  );
+  xpm_cdc_async_rst CDC_ASYNC_RST_N_OCL1
+  (
+    .src_arst               (rst_main_n               ),
+    .dest_clk               (clk_main_a0              ),
+    .dest_arst              (ocl1_rst_n_sync          )
   );
 
   lib_pipe #(.WIDTH(1), .STAGES(4)) PIPE_RST_N_CORE
@@ -132,8 +165,17 @@ module cl_gpu_soc
   lib_pipe #(.WIDTH(1), .STAGES(4)) PIPE_RST_N_HBM
   (.clk(clk_main_a0), .rst_n(1'b1), .in_bus(hbm_rst_n_sync), .out_bus(hbm_rst_n));
 
-  lib_pipe #(.WIDTH(1), .STAGES(4)) PIPE_RST_N_PCIS
-  (.clk(clk_main_a0), .rst_n(1'b1), .in_bus(pcis_rst_n_sync), .out_bus(pcis_rst_n));
+  lib_pipe #(.WIDTH(1), .STAGES(4)) PIPE_RST_N_PCIS0
+  (.clk(clk_main_a0), .rst_n(1'b1), .in_bus(pcis0_rst_n_sync), .out_bus(pcis0_rst_n));
+
+  lib_pipe #(.WIDTH(1), .STAGES(4)) PIPE_RST_N_PCIS1
+  (.clk(clk_main_a0), .rst_n(1'b1), .in_bus(pcis1_rst_n_sync), .out_bus(pcis1_rst_n));
+
+  lib_pipe #(.WIDTH(1), .STAGES(4)) PIPE_RST_N_OCL0
+  (.clk(clk_main_a0), .rst_n(1'b1), .in_bus(ocl0_rst_n_sync), .out_bus(ocl0_rst_n));
+
+  lib_pipe #(.WIDTH(1), .STAGES(4)) PIPE_RST_N_OCL1
+  (.clk(clk_main_a0), .rst_n(1'b1), .in_bus(ocl1_rst_n_sync), .out_bus(ocl1_rst_n));
 
   // ---------------------------------------------------------------------
   // Globals: PCIe ID straps, virtual LEDs, status, DMA-full
@@ -529,10 +571,131 @@ module cl_gpu_soc
   logic               pcis1_rvalid;
   logic               pcis1_rready;
 
+  // ---------------------------------------------------------------------
+  // ocl: two AXI4-Lite register slices, shell -> slice 0 -> slice 1 -> CSR
+  // ---------------------------------------------------------------------
+  logic        ocl0_awvalid;
+  logic        ocl0_awready;
+  logic [31:0] ocl0_awaddr;
+  logic        ocl0_wvalid;
+  logic        ocl0_wready;
+  logic [31:0] ocl0_wdata;
+  logic [3:0]  ocl0_wstrb;
+  logic        ocl0_bvalid;
+  logic        ocl0_bready;
+  logic [1:0]  ocl0_bresp;
+  logic        ocl0_arvalid;
+  logic        ocl0_arready;
+  logic [31:0] ocl0_araddr;
+  logic        ocl0_rvalid;
+  logic        ocl0_rready;
+  logic [31:0] ocl0_rdata;
+  logic [1:0]  ocl0_rresp;
+
+  logic        ocl1_awvalid;
+  logic        ocl1_awready;
+  logic [31:0] ocl1_awaddr;
+  logic        ocl1_wvalid;
+  logic        ocl1_wready;
+  logic [31:0] ocl1_wdata;
+  logic [3:0]  ocl1_wstrb;
+  logic        ocl1_bvalid;
+  logic        ocl1_bready;
+  logic [1:0]  ocl1_bresp;
+  logic        ocl1_arvalid;
+  logic        ocl1_arready;
+  logic [31:0] ocl1_araddr;
+  logic        ocl1_rvalid;
+  logic        ocl1_rready;
+  logic [31:0] ocl1_rdata;
+  logic [1:0]  ocl1_rresp;
+
+  axi_register_slice_light AXIL_REG_SLC_OCL_0
+  (
+    .aclk                   (clk_main_a0              ),
+    .aresetn                (ocl0_rst_n                ),
+    .s_axi_awaddr           (ocl_cl_awaddr            ),
+    .s_axi_awvalid          (ocl_cl_awvalid           ),
+    .s_axi_awready          (cl_ocl_awready           ),
+    .s_axi_wdata            (ocl_cl_wdata             ),
+    .s_axi_wstrb            (ocl_cl_wstrb             ),
+    .s_axi_wvalid           (ocl_cl_wvalid            ),
+    .s_axi_wready           (cl_ocl_wready            ),
+    .s_axi_bresp            (cl_ocl_bresp             ),
+    .s_axi_bvalid           (cl_ocl_bvalid            ),
+    .s_axi_bready           (ocl_cl_bready            ),
+    .s_axi_araddr           (ocl_cl_araddr            ),
+    .s_axi_arvalid          (ocl_cl_arvalid           ),
+    .s_axi_arready          (cl_ocl_arready           ),
+    .s_axi_rdata            (cl_ocl_rdata             ),
+    .s_axi_rresp            (cl_ocl_rresp             ),
+    .s_axi_rvalid           (cl_ocl_rvalid            ),
+    .s_axi_rready           (ocl_cl_rready            ),
+
+    .m_axi_awaddr           (ocl0_awaddr              ),
+    .m_axi_awvalid          (ocl0_awvalid             ),
+    .m_axi_awready          (ocl0_awready             ),
+    .m_axi_wdata            (ocl0_wdata               ),
+    .m_axi_wstrb            (ocl0_wstrb               ),
+    .m_axi_wvalid           (ocl0_wvalid              ),
+    .m_axi_wready           (ocl0_wready              ),
+    .m_axi_bresp            (ocl0_bresp               ),
+    .m_axi_bvalid           (ocl0_bvalid              ),
+    .m_axi_bready           (ocl0_bready              ),
+    .m_axi_araddr           (ocl0_araddr              ),
+    .m_axi_arvalid          (ocl0_arvalid             ),
+    .m_axi_arready          (ocl0_arready             ),
+    .m_axi_rdata            (ocl0_rdata               ),
+    .m_axi_rresp            (ocl0_rresp               ),
+    .m_axi_rvalid           (ocl0_rvalid              ),
+    .m_axi_rready           (ocl0_rready              )
+  );
+
+  axi_register_slice_light AXIL_REG_SLC_OCL_1
+  (
+    .aclk                   (clk_main_a0              ),
+    .aresetn                (ocl1_rst_n                ),
+    .s_axi_awaddr           (ocl0_awaddr              ),
+    .s_axi_awvalid          (ocl0_awvalid             ),
+    .s_axi_awready          (ocl0_awready             ),
+    .s_axi_wdata            (ocl0_wdata               ),
+    .s_axi_wstrb            (ocl0_wstrb               ),
+    .s_axi_wvalid           (ocl0_wvalid              ),
+    .s_axi_wready           (ocl0_wready              ),
+    .s_axi_bresp            (ocl0_bresp               ),
+    .s_axi_bvalid           (ocl0_bvalid              ),
+    .s_axi_bready           (ocl0_bready              ),
+    .s_axi_araddr           (ocl0_araddr              ),
+    .s_axi_arvalid          (ocl0_arvalid             ),
+    .s_axi_arready          (ocl0_arready             ),
+    .s_axi_rdata            (ocl0_rdata               ),
+    .s_axi_rresp            (ocl0_rresp               ),
+    .s_axi_rvalid           (ocl0_rvalid              ),
+    .s_axi_rready           (ocl0_rready              ),
+
+    .m_axi_awaddr           (ocl1_awaddr              ),
+    .m_axi_awvalid          (ocl1_awvalid             ),
+    .m_axi_awready          (ocl1_awready             ),
+    .m_axi_wdata            (ocl1_wdata               ),
+    .m_axi_wstrb            (ocl1_wstrb               ),
+    .m_axi_wvalid           (ocl1_wvalid              ),
+    .m_axi_wready           (ocl1_wready              ),
+    .m_axi_bresp            (ocl1_bresp               ),
+    .m_axi_bvalid           (ocl1_bvalid              ),
+    .m_axi_bready           (ocl1_bready              ),
+    .m_axi_araddr           (ocl1_araddr              ),
+    .m_axi_arvalid          (ocl1_arvalid             ),
+    .m_axi_arready          (ocl1_arready             ),
+    .m_axi_rdata            (ocl1_rdata               ),
+    .m_axi_rresp            (ocl1_rresp               ),
+    .m_axi_rvalid           (ocl1_rvalid              ),
+    .m_axi_rready           (ocl1_rready              )
+  );
+
   axi_register_slice AXI4_REG_SLC_PCIS_0
   (
     .aclk                   (clk_main_a0              ),
-    .aresetn                (pcis_rst_n               ),
+    .aresetn                (pcis0_rst_n               ),
     .s_axi_awid             (sh_cl_dma_pcis_awid      ),
     .s_axi_awaddr           (sh_cl_dma_pcis_awaddr    ),
     .s_axi_awlen            (sh_cl_dma_pcis_awlen     ),
@@ -620,7 +783,7 @@ module cl_gpu_soc
   axi_register_slice AXI4_REG_SLC_PCIS_1
   (
     .aclk                   (clk_main_a0              ),
-    .aresetn                (pcis_rst_n               ),
+    .aresetn                (pcis1_rst_n               ),
     .s_axi_awid             (pcis0_awid               ),
     .s_axi_awaddr           (pcis0_awaddr             ),
     .s_axi_awlen            (pcis0_awlen              ),
@@ -758,23 +921,23 @@ module cl_gpu_soc
     // ocl: the low 12 bits only. BAR0 is far larger than the 4 KB register
     // file, so the file aliases every 4 KB above it. Accepted: one master,
     // our own software.
-    .ocl_awvalid            (ocl_cl_awvalid           ),
-    .ocl_awready            (cl_ocl_awready           ),
-    .ocl_awaddr             (ocl_cl_awaddr[11:0]      ),
-    .ocl_wvalid             (ocl_cl_wvalid            ),
-    .ocl_wready             (cl_ocl_wready            ),
-    .ocl_wdata              (ocl_cl_wdata             ),
-    .ocl_wstrb              (ocl_cl_wstrb             ),
-    .ocl_bvalid             (cl_ocl_bvalid            ),
-    .ocl_bready             (ocl_cl_bready            ),
-    .ocl_bresp              (cl_ocl_bresp             ),
-    .ocl_arvalid            (ocl_cl_arvalid           ),
-    .ocl_arready            (cl_ocl_arready           ),
-    .ocl_araddr             (ocl_cl_araddr[11:0]      ),
-    .ocl_rvalid             (cl_ocl_rvalid            ),
-    .ocl_rready             (ocl_cl_rready            ),
-    .ocl_rdata              (cl_ocl_rdata             ),
-    .ocl_rresp              (cl_ocl_rresp             ),
+    .ocl_awvalid            (ocl1_awvalid             ),
+    .ocl_awready            (ocl1_awready             ),
+    .ocl_awaddr             (ocl1_awaddr[11:0]        ),
+    .ocl_wvalid             (ocl1_wvalid              ),
+    .ocl_wready             (ocl1_wready              ),
+    .ocl_wdata              (ocl1_wdata               ),
+    .ocl_wstrb              (ocl1_wstrb               ),
+    .ocl_bvalid             (ocl1_bvalid              ),
+    .ocl_bready             (ocl1_bready              ),
+    .ocl_bresp              (ocl1_bresp               ),
+    .ocl_arvalid            (ocl1_arvalid             ),
+    .ocl_arready            (ocl1_arready             ),
+    .ocl_araddr             (ocl1_araddr[11:0]        ),
+    .ocl_rvalid             (ocl1_rvalid              ),
+    .ocl_rready             (ocl1_rready              ),
+    .ocl_rdata              (ocl1_rdata               ),
+    .ocl_rresp              (ocl1_rresp               ),
 
     .ld_awvalid             (pcis1_awvalid            ),
     .ld_awready             (pcis1_awready            ),
@@ -963,7 +1126,7 @@ module cl_gpu_soc
                          sh_cl_dma_pcis_arprot, sh_cl_dma_pcis_arqos,
                          sh_cl_dma_pcis_aruser,
                          ocl_cl_awuser, ocl_cl_aruser,
-                         ocl_cl_awaddr[31:12], ocl_cl_araddr[31:12],
+                         ocl1_awaddr[31:12], ocl1_araddr[31:12],
                          sda_cl_awaddr, sda_cl_awvalid, sda_cl_wdata,
                          sda_cl_wstrb, sda_cl_wvalid, sda_cl_bready,
                          sda_cl_araddr, sda_cl_arvalid, sda_cl_rready,
