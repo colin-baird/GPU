@@ -160,8 +160,11 @@ shaped by this fabric:
   memory link's near ranks reset from the SM's pipelined copy). The two host
   descents from the shell's die (dma_pcis, ocl) each cross through two
   register slices pinned one per side. The 32-port static map below still describes the port plane; six
-  SMs consume 24 of the 32 pseudo-channel ports. What remains is the 6-SM
-  DCP build, the XSIM shell-wiring smoke, and the AFI. The bring-up plan is
+  SMs consume 24 of the 32 pseudo-channel ports. The 6-SM DCP routed on
+  2026-09-05 (worst −1.343 ns at 250 MHz, hold clean, one of the 400 worst
+  paths leaving an SM; `resources/project_status.md`'s verdict register). What
+  remains is closing the last 1.3 ns (intra-SM and the SLR0 seam hand-off),
+  the XSIM shell-wiring smoke, and the AFI. The bring-up plan is
   `project-plans/warmly-wading-whimbrel.md`.
 
 ## The host path (no DMA engine on this shell)
