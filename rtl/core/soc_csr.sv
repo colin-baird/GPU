@@ -53,9 +53,11 @@
 // THE RESET SEQUENCE (§6.6, quiesce-gated per §5.6.2 A-I7)
 //
 //   QUIESCE first: `panic_issue_inhibit` is asserted (stopping new issue if
-//   the machine was aborted mid-run) and the FSM waits for EVERY bridge's
-//   `idle` — an in-flight AXI read on real HBM cannot be abandoned, and a
-//   beat returning to a reset splitter would be misattributed by the next
+//   the machine was aborted mid-run) and the FSM waits for EVERY SM's
+//   `mem_transport_idle` (its transport plus its port seam: the memory
+//   link's far end and the splitter) and for EVERY bridge's `idle` — an
+//   in-flight AXI read on real HBM cannot be abandoned, and a beat
+//   returning to a reset splitter would be misattributed by the next
 //   launch. Only then is `soc_rst_n` asserted (RST_HOLD_CYCLES), covering
 //   every §6.6 item that is flop state (warps, planes, pipeline, L1
 //   validity, splitter state); the bridges are NOT reset — they are idle.
@@ -124,6 +126,14 @@ module soc_csr #(
     // kSettleCycles, in hardware).
     parameter int unsigned SETTLE_CYCLES   = 64,
     parameter int unsigned RST_HOLD_CYCLES = 8,
+    // ZERO's guard: cycles after the zero_start pulse before the busy bits
+    // are trusted to have risen. It must cover the pulse's travel to the SMs
+    // plus the busy plane's travel back (soc_top's control pipes, one
+    // LINK_STAGES + 1 each way) plus the sweep's own start latency; the
+    // composition sizes it from LINK_STAGES with margin. The default is the
+    // bare minimum for LINK_STAGES = 2 (2 * 3 + 1) and is only reached by
+    // stand-alone lint; every composition passes its own value.
+    parameter int unsigned ZERO_GUARD_CYCLES = 7,
     // QUIESCE cycles before the sticky timeout bit raises.
     parameter int unsigned QUIESCE_TIMEOUT = 1 << 20
 ) (
@@ -337,8 +347,10 @@ module soc_csr #(
     logic [63:0]         cycles_q;
     logic [31:0]         gbar_cycles_q;
     logic                zero_started_q;
-    logic [2:0]          zcnt_q;
-    localparam logic [2:0] ZCNT_LAST = 3'd7;
+    localparam int unsigned ZCNT_W = $clog2(ZERO_GUARD_CYCLES + 1);
+    logic [ZCNT_W-1:0]   zcnt_q;
+    localparam logic [ZCNT_W-1:0] ZCNT_LAST = ZERO_GUARD_CYCLES[ZCNT_W-1:0];
+    localparam logic [ZCNT_W-1:0] ZCNT_ONE  = {{(ZCNT_W-1){1'b0}}, 1'b1};
 
     // Panic latch.
     logic              panic_seen_q;
@@ -451,7 +463,10 @@ module soc_csr #(
             end
             CS_DONE:     if (reset_cmd_q) state_d = CS_QUIESCE;
             CS_PANICKED: if (reset_cmd_q) state_d = CS_QUIESCE;
-            CS_QUIESCE:  if (bridges_idle_all) state_d = CS_RESET;
+            // The seam term: every SM's transport AND its port seam (the
+            // memory link's far end and the splitter) quiet, so nothing is
+            // still travelling toward a bridge when the reset lands.
+            CS_QUIESCE:  if (bridges_idle_all && (&mem_transport_idle)) state_d = CS_RESET;
             CS_RESET:    if (rstc_q == RSTC_LAST) state_d = CS_ZERO;
             CS_ZERO: begin
                 // The pulse fires on ZERO's first cycle (after soc_rst_n has
@@ -545,7 +560,7 @@ module soc_csr #(
                     zero_started_q <= 1'b1;
                 end
                 if (zcnt_q != ZCNT_LAST) begin
-                    zcnt_q <= zcnt_q + 3'd1;
+                    zcnt_q <= zcnt_q + ZCNT_ONE;
                 end
             end
         end

@@ -4,7 +4,9 @@
 //
 // no-reset: contents are only architecturally consumed when the parent's
 // reset-qualified valid pipeline marks the corresponding slot live; parents
-// must gate consumption on such a qualifier.
+// must gate consumption on such a qualifier. A chain that must carry CONTROL
+// (pulses, levels, a reset) with every rank a defined zero out of reset is
+// `ctrl_pipe`, not this module.
 module pipe_delay #(
     parameter int WIDTH = 8,
     parameter int DEPTH = 1

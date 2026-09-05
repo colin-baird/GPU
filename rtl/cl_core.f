@@ -20,6 +20,7 @@ common/prio_lowest_oh.sv
 common/pipe_delay.sv
 common/butterfly_net.sv
 common/fifo_mlab.sv
+common/ctrl_pipe.sv
 common/fifo_reg.sv
 common/fifo_ram.sv
 core/gprf_file.sv

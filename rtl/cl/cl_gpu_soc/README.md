@@ -121,11 +121,12 @@ paths distort place-and-route). The floorplans are
 device supports — see below) and `small_shell_cl_pnr_user_8sm.xdc` (2 / 3 / 3,
 kept as the record of the shape that does not route); both carry the same
 clock-group block. Copy the one you want over the no-floorplan file for that
-build and restore it afterwards. Both pin every SM's `mem_port_splitter`, the
-far end of its `mem_port_link` (`u_link/u_far`) and its four bridges into
-SLR0 beside the HBM and leave the link's register ranks free, so every wire
-that crosses a die boundary is flop-to-flop and the placer can spread the
-ranks one per boundary.
+build and restore it afterwards. The 6-SM file pins every SM's `mem_port_splitter`, the far end of its
+`mem_port_link` (`u_link/u_far`), the far ends of its control-plane pipes
+(`u_ctl_in_far` / `u_ctl_out_far`), its four bridges and the grid-barrier
+node into SLR0 beside the HBM and the CSR, and leaves every pipe's free ranks
+unconstrained, so every wire that crosses a die boundary is flop-to-flop and
+the placer can spread the ranks one per boundary.
 
 **Why six.** The 8-SM shape is capacity-bound on the VU47P, not
 crossing-bound: the checkpoint analysis of 2026-09-03 (the verdict register

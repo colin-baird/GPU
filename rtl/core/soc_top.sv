@@ -1,7 +1,20 @@
 // soc_top — the multi-SM machine as one hierarchy node: NUM_SMS complete
-// `sm_top` instances plus the §4.9.1 grid-barrier sync node. THAT NODE IS THE
-// ONLY NON-WIRE LOGIC HERE, and it touches no memory path: it ANDs the per-SM
-// ready-or-retired plane and broadcasts a registered release.
+// `sm_top` instances, each behind its own port seam (memory link + splitter)
+// and its own control-plane pipe pair, plus the §4.9.1 grid-barrier sync
+// node. The node is the only cross-SM logic, and it touches no memory path:
+// it ANDs the per-SM ready-or-retired plane and broadcasts a registered
+// release. Everything else here is per-SM transport.
+//
+// EVERY WIRE BETWEEN AN SM AND THE REST OF THE MACHINE IS FLOP-TO-FLOP. On
+// the multi-die deployment part the SMs sit on different dies from the
+// control plane and the memory attach, and the only die crossings that
+// close timing are register to register with no logic on the wire. So each
+// SM's memory port goes through `mem_port_link` (register ranks both ways, a
+// registered stop) and each SM's control faces -- launch, loads, preload,
+// flush, inhibit, its reset, the barrier grant inbound; every status and
+// observability plane outbound -- go through a `ctrl_pipe` pair. The latency
+// is LINK_STAGES + 1 cycles each way for every SM: no SM's timing depends on
+// where it is placed.
 //
 // THE MEMORY TOPOLOGY IS THE WHOLE DESIGN (spec § Multi-SM). There is no
 // inter-SM fabric and no memory interconnect: each SM's §5.6.1 Avalon-MM
@@ -18,18 +31,21 @@
 // or from a `GBARRIER` release, to the next release or the launch's end
 // (§6.8).
 //
-// THE SEAM IS IN THE DRAIN. Between each SM and its splitter sits one
-// `mem_port_link` — register ranks in both directions and a far-end command
-// FIFO, so that every wire between the SM and the splitter is flop-to-flop
-// (the crossing shape a multi-die placement needs) at a latency that is the
-// same for every SM. The link and the splitter both hold in-flight state
-// their SM cannot observe (commands in the ranks and the FIFO, staged
-// commands, queued return beats, posted writes that have not yet completed),
-// so both `idle` outputs are ANDed into that SM's exported
+// THE SEAM IS IN THE DRAIN. The memory link's far end and the splitter hold
+// in-flight state their SM cannot observe (a command in the far capture or
+// the FIFO, staged commands, queued return beats, posted writes that have
+// not yet completed), so their idle terms are ANDed into that SM's exported
 // `mem_transport_idle` and into BOTH arms of the §4.9.1 join this node
-// drives — the drained arm and the ready arm. The fold happens here because
+// drives — the drained arm and the ready arm. Return beats still in the
+// link's near ranks are NOT in those terms: every consumer of the fold (the
+// CSR's quiet predicate, both barrier arms, the harness's quiet test) also
+// carries the SM's own outstanding-read terms, which stay busy until the
+// beat has landed — `mem_transport_idle` alone is the command path's term,
+// not a whole-seam quiet. The fold happens here because
 // `sm_top` is unmodified: it reports its own transport, and this seam reports
-// the transport below it.
+// the transport below it. With the SM's terms arriving through a pipe, the
+// fold is made coherent by depth: the outbound pipe is exactly as deep as
+// the link's forward travel (the argument at the fold below).
 //
 // THE ONE PIECE OF CROSS-SM LOGIC (§4.9.1, §6.8). `gbar_sync_node` joins the
 // grid barrier: every SM's `gbar_ready_q` (all resident warps parked on the grid
@@ -80,10 +96,17 @@ module soc_top #(
     parameter int unsigned IMEM_WORDS = 2048
 ) (
     input  logic                                   clk,
+    // The machine's reset (the CSR's quiesce-gated `soc_rst_n` on the F2
+    // target). It reaches each SM through that SM's inbound control pipe,
+    // delayed like every other control input, so reset release and the
+    // loads and launch that follow it keep their order at every SM.
     input  logic                                   rst_n,
+    // The seam pipes' own reset: always-on (the CL's reset), never the
+    // signal the pipes carry. A harness ties it to `rst_n`.
+    input  logic                                   ctl_rst_n,
 
     // =====================================================================
-    // Host control plane (harness-driven — no CSR block / DMA engine yet)
+    // Host control plane (the CSR and load faces in `cl_core`, or a harness)
     // =====================================================================
 
     // ---- kernel launch in (REGISTERED forward, §6.2 step 4) ---------------
@@ -160,8 +183,8 @@ module soc_top #(
     // =====================================================================
     // The node's own input, re-exported so the harness can watch the join
     // (a machine that hangs at a grid barrier is distinguishable from one
-    // that hangs anywhere else by exactly this plane). No consumer in the
-    // design reads it back.
+    // that hangs anywhere else by exactly this plane). No consumer inside
+    // this node reads it back (the CSR's GBAR_CYCLES counter does).
     output logic [NUM_SMS-1:0]                     gbar_ready_q,
 
     // =====================================================================
@@ -204,7 +227,68 @@ module soc_top #(
     end
 
     // =====================================================================
-    // The §4.9.1 grid-barrier sync node
+    // The control-plane seam: one pipe pair per SM
+    // =====================================================================
+    // Every signal between the control plane (the CSR, the load faces, the
+    // grid-barrier sync node -- all on the memory die of the deployment part)
+    // and an SM crosses through a register chain in each direction, so that
+    // every crossing wire is driven by a flop and consumed by a flop. Each
+    // direction is a DEPTH = 1 capture rank at the control-plane end
+    // (`u_ctl_in_far` / `u_ctl_out_far`, the halves a floorplan pins) plus
+    // LINK_STAGES free ranks -- LINK_STAGES + 1 cycles each way, the same
+    // for every SM, so no SM's launch, load, reset or status timing depends
+    // on where it is placed. The pipes ride `ctl_rst_n`, never the reset
+    // they carry.
+    //
+    // THE DRAIN FOLD IS EVALUATED AT THE CONTROL-PLANE END, COHERENTLY. The
+    // seam's own in-flight terms (the memory link's far end and the splitter,
+    // both on that die) are ANDed live with the SM's pipelined idle terms.
+    // The outbound pipe is exactly as deep as the memory link's forward travel
+    // (both LINK_STAGES + 1), so by the time an SM's idle snapshot arrives,
+    // every command the SM had handed over before that snapshot has reached
+    // the link's far end and is visible to the live terms: a command accepted
+    // at cycle t is in the far capture at t + LINK_STAGES + 1, and an SM idle
+    // at t' was busy through the acceptance of everything it sent, so
+    // idle(t') arriving at t' + LINK_STAGES + 1 finds every such command
+    // already in the far end or beyond (the SM cannot report idle on its own
+    // acceptance cycle: its transport holds the registered command until it
+    // is taken, so the snapshot is at least one cycle later still). Nothing
+    // is ever nowhere. "Forward travel" here is to the far end's capture
+    // rank (STAGES + 1); the splitter's pin sees the command one cycle
+    // later still (the link's STAGES + 2 latency). The depth equality is
+    // the load-bearing coupling: CTL_STAGES is defined AS LINK_STAGES below,
+    // not as a free parameter, so the two cannot drift apart.
+    //
+    // ONE MORE ORDER THE SHARED CHAIN KEEPS: the CSR issues the TMEM zero
+    // pulse on the very cycle it releases the machine's reset, and the pulse
+    // survives only because the reset bit rides the same pipe word — both
+    // rise together at the SM, and the sweep engine's synchronous reset
+    // takes its else-branch on that edge. Carrying the reset in the chain is
+    // not a convenience; it is what makes every CSR-issued order hold.
+    localparam int unsigned CTL_STAGES = LINK_STAGES;
+    localparam int unsigned IM_AW = $clog2(IMEM_WORDS);
+    localparam int unsigned CTL_IN_W =
+        1 + 1 + 32 + NUM_WARPS                                   // rst_n, lch_valid, lch_pc, lch_warps
+        + 1 + IM_AW + 32                                         // im_we, im_waddr, im_wdata
+        + 1 + dispatch_pkg::WARP_W + dispatch_pkg::DEST_W + dispatch_pkg::WORD_W  // pl_*
+        + 1 + dispatch_pkg::SFU_LD_ADDR_W + dispatch_pkg::WORD_W  // tl_*
+        + 1 + 1 + 1                                              // zero_start, panic_issue_inhibit, fl_flush
+        + 1;                                                     // gbar_release
+    localparam int unsigned CTL_OUT_W =
+        NUM_WARPS + 1 + 1 + 1                                    // active_q, all_inactive, lsu_idle, mem_transport_idle
+        + 1 + 1 + 1 + 1 + 1                                      // lsu_busy_q, smem_store_quiescent_q, copy_busy_q, tensor_empty, tmem_zero_busy_q
+        + 1 + 1 + 1                                              // any_outstanding_{tensor,copy,lsu}
+        + 1 + 1                                                  // gbar_ready_q, gbar_drained_q
+        + 1 + issue_pkg::WARP_W + 4                              // pf_*
+        + 1 + dispatch_pkg::WARP_W + 32 + 4                      // pn_*
+        + 1 + 1 + 1 + 1 + 1 + 1                                  // dp_valid_q, cmt_valid_q, gwb_valid_q, gwb_accept, swb_valid_q, swb_take
+        + dispatch_pkg::NUM_FIXED + dispatch_pkg::NUM_FIXED      // fx_valid, fx_take
+        + 1 + 1 + 1                                              // dv_valid_q, dv_busy_q, dv_take
+        + NUM_WARPS                                              // hd_pop
+        + 1 + 1 + 1 + 1;                                         // rdr_valid, rdr_alu_valid, rdr_walk_valid, wb_stall_q
+
+    // =====================================================================
+    // The §4.9.1 grid-barrier sync node (on the control-plane die)
     // =====================================================================
     logic gbar_release;
     // §4.9.1's retired arm is ready-or-DONE, and DONE is §6.5's residency AND
@@ -212,37 +296,38 @@ module soc_top #(
     // before a retiring SM's last store reaches memory, so the node ANDs each
     // SM's own drain conjunction into it.
     //
-    // BOTH arms carry the splitter term. `sm_top`'s own `gbar_drained_q` and
+    // BOTH arms carry the seam term. `sm_top`'s own `gbar_drained_q` and
     // `gbar_ready_q` know nothing about the transport below this seam, and an
     // epoch boundary that fired while a store still sat in a splitter would
     // hand the next epoch a store that is not in memory yet — exactly the
     // guarantee §4.9.1 exists to make. So the ready arm is ANDed here too,
     // which only ever REMOVES cycles from a registered level: the node's
     // re-arm handshake needs each SM's ready to fall after a release, and a
-    // conjunction cannot delay that fall.
-    logic [NUM_SMS-1:0] sm_gbar_ready_q;
-    logic [NUM_SMS-1:0] sm_gbar_drained_q;
-    logic [NUM_SMS-1:0] sm_mem_transport_idle;
+    // conjunction cannot delay that fall. The SM terms arrive through the
+    // outbound pipe; the seam terms are live (the fold argument above).
+    logic [NUM_SMS-1:0] smp_gbar_ready_q;        // the SM's ready, pipelined
+    logic [NUM_SMS-1:0] smp_gbar_drained_q;      // the SM's drain, pipelined
+    logic [NUM_SMS-1:0] smp_mem_transport_idle;  // the SM's transport idle, pipelined
     logic [NUM_SMS-1:0] split_idle;
-    logic [NUM_SMS-1:0] link_idle;
-    // The seam's whole in-flight population: the link's ranks and FIFO plus
-    // the splitter's staging, tickets and posted-write count.
-    logic [NUM_SMS-1:0] seam_idle;
-    assign seam_idle = split_idle & link_idle;
+    logic [NUM_SMS-1:0] link_far_idle;
+    // The seam's in-flight population on this die: the memory link's far
+    // end (its capture rank, FIFO and response capture) plus the splitter's
+    // staging, tickets and posted-write count.
+    logic [NUM_SMS-1:0] seam_far_idle;
+    assign seam_far_idle = split_idle & link_far_idle;
 
     logic [NUM_SMS-1:0] gbar_ready_join;
     logic [NUM_SMS-1:0] gbar_drained_join;
-
-    assign gbar_ready_join   = sm_gbar_ready_q   & seam_idle;
-    assign gbar_drained_join = sm_gbar_drained_q & seam_idle;
+    assign gbar_ready_join   = smp_gbar_ready_q   & seam_far_idle;
+    assign gbar_drained_join = smp_gbar_drained_q & seam_far_idle;
 
     // The re-exported observability plane is the SM's own ready (the node's
     // input before the fold is the SM-local §4.9.1 predicate, which is what a
     // hang diagnosis wants to see); the fold is what the node joins on.
-    assign gbar_ready_q = sm_gbar_ready_q;
+    assign gbar_ready_q = smp_gbar_ready_q;
 
     // §6.5's transport term, per SM, with the seam's own transport folded in.
-    assign mem_transport_idle = sm_mem_transport_idle & seam_idle;
+    assign mem_transport_idle = smp_mem_transport_idle & seam_far_idle;
 
     gbar_sync_node #(
         .NUM_SMS (NUM_SMS)
@@ -256,7 +341,58 @@ module soc_top #(
     );
 
     for (genvar s = 0; s < NUM_SMS; s++) begin : g_sm
-        // The SM's single §5.6.1 master face, upstream of its splitter.
+        // -----------------------------------------------------------------
+        // Inbound control pipe: the control plane's faces to this SM
+        // -----------------------------------------------------------------
+        // The broadcast faces (loads, preload, zero, flush, the grant, the
+        // reset) are replicated once per SM ON PURPOSE: each chain has to
+        // reach its own SM's die, and a shared chain would put one rank's
+        // fan-out across every boundary at once. The CL synthesis keeps
+        // equivalent registers, so the copies survive.
+        logic [CTL_IN_W-1:0] ctl_in_d;
+        logic [CTL_IN_W-1:0] ctl_in_far_q;
+        logic [CTL_IN_W-1:0] ctl_in_q;
+        assign ctl_in_d = {rst_n, lch_valid[s], lch_pc, lch_warps,
+                           im_we, im_waddr, im_wdata,
+                           pl_we, pl_warp, pl_reg, pl_data,
+                           tl_wen, tl_addr, tl_data,
+                           zero_start, panic_issue_inhibit, fl_flush,
+                           gbar_release};
+
+        ctrl_pipe #(.WIDTH (CTL_IN_W), .DEPTH (1)) u_ctl_in_far (
+            .clk (clk), .rst_n (ctl_rst_n), .d (ctl_in_d), .q (ctl_in_far_q));
+        ctrl_pipe #(.WIDTH (CTL_IN_W), .DEPTH (CTL_STAGES)) u_ctl_in (
+            .clk (clk), .rst_n (ctl_rst_n), .d (ctl_in_far_q), .q (ctl_in_q));
+
+        logic                                   sm_rst_n;
+        logic                                   sm_lch_valid;
+        logic [31:0]                            sm_lch_pc;
+        logic [NUM_WARPS-1:0]                   sm_lch_warps;
+        logic                                   sm_im_we;
+        logic [IM_AW-1:0]                       sm_im_waddr;
+        logic [31:0]                            sm_im_wdata;
+        logic                                   sm_pl_we;
+        logic [dispatch_pkg::WARP_W-1:0]        sm_pl_warp;
+        logic [dispatch_pkg::DEST_W-1:0]        sm_pl_reg;
+        logic [dispatch_pkg::WORD_W-1:0]        sm_pl_data;
+        logic                                   sm_tl_wen;
+        logic [dispatch_pkg::SFU_LD_ADDR_W-1:0] sm_tl_addr;
+        logic [dispatch_pkg::WORD_W-1:0]        sm_tl_data;
+        logic                                   sm_zero_start;
+        logic                                   sm_panic_issue_inhibit;
+        logic                                   sm_fl_flush;
+        logic                                   sm_gbar_release;
+        assign {sm_rst_n, sm_lch_valid, sm_lch_pc, sm_lch_warps,
+                sm_im_we, sm_im_waddr, sm_im_wdata,
+                sm_pl_we, sm_pl_warp, sm_pl_reg, sm_pl_data,
+                sm_tl_wen, sm_tl_addr, sm_tl_data,
+                sm_zero_start, sm_panic_issue_inhibit, sm_fl_flush,
+                sm_gbar_release} = ctl_in_q;
+
+        // -----------------------------------------------------------------
+        // The SM, on its pipelined reset
+        // -----------------------------------------------------------------
+        // The SM's single §5.6.1 master face, upstream of its seam.
         logic                            sm_avl_read;
         logic                            sm_avl_write;
         logic [lsu_pkg::ADDR_W-1:0]      sm_avl_address;
@@ -267,6 +403,45 @@ module soc_top #(
         logic                            sm_avl_readdatavalid;
         logic [lsu_pkg::AVL_DATA_W-1:0]  sm_avl_readdata;
 
+        // The SM's status and observability planes, before the outbound pipe.
+        logic [NUM_WARPS-1:0]                   sm_active_q;
+        logic                                   sm_all_inactive;
+        logic                                   sm_lsu_idle;
+        logic                                   sm_mem_transport_idle;
+        logic                                   sm_lsu_busy_q;
+        logic                                   sm_smem_store_quiescent_q;
+        logic                                   sm_copy_busy_q;
+        logic                                   sm_tensor_empty;
+        logic                                   sm_tmem_zero_busy_q;
+        logic                                   sm_any_outstanding_tensor;
+        logic                                   sm_any_outstanding_copy;
+        logic                                   sm_any_outstanding_lsu;
+        logic                                   sm_gbar_ready_q;
+        logic                                   sm_gbar_drained_q;
+        logic                                   sm_pf_valid_q;
+        logic [issue_pkg::WARP_W-1:0]           sm_pf_warp_q;
+        logic [3:0]                             sm_pf_cause_q;
+        logic                                   sm_pn_valid;
+        logic [dispatch_pkg::WARP_W-1:0]        sm_pn_warp;
+        logic [31:0]                            sm_pn_pc;
+        logic [3:0]                             sm_pn_cause;
+        logic                                   sm_dp_valid_q;
+        logic                                   sm_cmt_valid_q;
+        logic                                   sm_gwb_valid_q;
+        logic                                   sm_gwb_accept;
+        logic                                   sm_swb_valid_q;
+        logic                                   sm_swb_take;
+        logic [dispatch_pkg::NUM_FIXED-1:0]     sm_fx_valid;
+        logic [dispatch_pkg::NUM_FIXED-1:0]     sm_fx_take;
+        logic                                   sm_dv_valid_q;
+        logic                                   sm_dv_busy_q;
+        logic                                   sm_dv_take;
+        logic [NUM_WARPS-1:0]                   sm_hd_pop;
+        logic                                   sm_rdr_valid;
+        logic                                   sm_rdr_alu_valid;
+        logic                                   sm_rdr_walk_valid;
+        logic                                   sm_wb_stall_q;
+
         /* verilator lint_off PINCONNECTEMPTY */
         sm_top #(
             .NUM_WARPS  (NUM_WARPS),
@@ -274,25 +449,25 @@ module soc_top #(
             .IMEM_WORDS (IMEM_WORDS)
         ) u_sm (
             .clk                       (clk),
-            .rst_n                     (rst_n),
-            .lch_valid                 (lch_valid[s]),
-            .lch_pc                    (lch_pc),
-            .lch_warps                 (lch_warps),
+            .rst_n                     (sm_rst_n),
+            .lch_valid                 (sm_lch_valid),
+            .lch_pc                    (sm_lch_pc),
+            .lch_warps                 (sm_lch_warps),
             .sm_id                     (8'(s)),
             .num_sms                   (8'(NUM_SMS)),
-            .im_we                     (im_we),
-            .im_waddr                  (im_waddr),
-            .im_wdata                  (im_wdata),
-            .pl_we                     (pl_we),
-            .pl_warp                   (pl_warp),
-            .pl_reg                    (pl_reg),
-            .pl_data                   (pl_data),
-            .tl_wen                    (tl_wen),
-            .tl_addr                   (tl_addr),
-            .tl_data                   (tl_data),
-            .zero_start                (zero_start),
-            .panic_issue_inhibit       (panic_issue_inhibit),
-            .fl_flush                  (fl_flush),
+            .im_we                     (sm_im_we),
+            .im_waddr                  (sm_im_waddr),
+            .im_wdata                  (sm_im_wdata),
+            .pl_we                     (sm_pl_we),
+            .pl_warp                   (sm_pl_warp),
+            .pl_reg                    (sm_pl_reg),
+            .pl_data                   (sm_pl_data),
+            .tl_wen                    (sm_tl_wen),
+            .tl_addr                   (sm_tl_addr),
+            .tl_data                   (sm_tl_data),
+            .zero_start                (sm_zero_start),
+            .panic_issue_inhibit       (sm_panic_issue_inhibit),
+            .fl_flush                  (sm_fl_flush),
             .avl_read                  (sm_avl_read),
             .avl_write                 (sm_avl_write),
             .avl_address               (sm_avl_address),
@@ -302,75 +477,114 @@ module soc_top #(
             .avl_waitrequest           (sm_avl_waitrequest),
             .avl_readdatavalid         (sm_avl_readdatavalid),
             .avl_readdata              (sm_avl_readdata),
-            .active_q                  (active_q[s]),
-            .all_inactive              (all_inactive[s]),
-            .lsu_idle                  (lsu_idle[s]),
-            .mem_transport_idle        (sm_mem_transport_idle[s]),
-            .lsu_busy_q                (lsu_busy_q[s]),
-            .smem_store_quiescent_q    (smem_store_quiescent_q[s]),
-            .copy_busy_q               (copy_busy_q[s]),
-            .tensor_empty              (tensor_empty[s]),
-            .tmem_zero_busy_q          (tmem_zero_busy_q[s]),
-            .any_outstanding_tensor    (any_outstanding_tensor[s]),
-            .any_outstanding_copy      (any_outstanding_copy[s]),
-            .any_outstanding_lsu       (any_outstanding_lsu[s]),
-            .gbar_ready_q              (sm_gbar_ready_q[s]),
-            .gbar_drained_q            (sm_gbar_drained_q[s]),
-            // Broadcast: one grant, every SM (`gbar_sync_node`'s header).
-            .gbar_release              (gbar_release),
+            .active_q                  (sm_active_q),
+            .all_inactive              (sm_all_inactive),
+            .lsu_idle                  (sm_lsu_idle),
+            .mem_transport_idle        (sm_mem_transport_idle),
+            .lsu_busy_q                (sm_lsu_busy_q),
+            .smem_store_quiescent_q    (sm_smem_store_quiescent_q),
+            .copy_busy_q               (sm_copy_busy_q),
+            .tensor_empty              (sm_tensor_empty),
+            .tmem_zero_busy_q          (sm_tmem_zero_busy_q),
+            .any_outstanding_tensor    (sm_any_outstanding_tensor),
+            .any_outstanding_copy      (sm_any_outstanding_copy),
+            .any_outstanding_lsu       (sm_any_outstanding_lsu),
+            .gbar_ready_q              (sm_gbar_ready_q),
+            .gbar_drained_q            (sm_gbar_drained_q),
+            // The node's grant, this SM's copy through its inbound pipe.
+            .gbar_release              (sm_gbar_release),
             .pending_q                 (),
             .outstanding_tensor_q      (),
             .outstanding_copy_q        (),
             .outstanding_lsu_q         (),
-            .pf_valid_q                (pf_valid_q[s]),
-            .pf_warp_q                 (pf_warp_q[s]),
-            .pf_cause_q                (pf_cause_q[s]),
-            .pn_valid                  (pn_valid[s]),
-            .pn_warp                   (pn_warp[s]),
-            .pn_pc                     (pn_pc[s]),
-            .pn_cause                  (pn_cause[s]),
-            .dp_valid_q                (dp_valid_q[s]),
+            .pf_valid_q                (sm_pf_valid_q),
+            .pf_warp_q                 (sm_pf_warp_q),
+            .pf_cause_q                (sm_pf_cause_q),
+            .pn_valid                  (sm_pn_valid),
+            .pn_warp                   (sm_pn_warp),
+            .pn_pc                     (sm_pn_pc),
+            .pn_cause                  (sm_pn_cause),
+            .dp_valid_q                (sm_dp_valid_q),
             .dp_bundle_q               (),
             .dp_op_a_q                 (),
             .dp_op_b_q                 (),
             .hd0_valid_q               (),
             .hd1_valid_q               (),
-            .hd_pop                    (hd_pop[s]),
+            .hd_pop                    (sm_hd_pop),
             .ib_full_q                 (),
             .diag_q                    (),
             .mask_q                    (),
-            .rdr_valid                 (rdr_valid[s]),
+            .rdr_valid                 (sm_rdr_valid),
             .rdr_warp                  (),
             .rdr_target                (),
-            .rdr_alu_valid             (rdr_alu_valid[s]),
-            .rdr_walk_valid            (rdr_walk_valid[s]),
-            .fx_valid                  (fx_valid[s]),
-            .fx_take                   (fx_take[s]),
-            .dv_valid_q                (dv_valid_q[s]),
+            .rdr_alu_valid             (sm_rdr_alu_valid),
+            .rdr_walk_valid            (sm_rdr_walk_valid),
+            .fx_valid                  (sm_fx_valid),
+            .fx_take                   (sm_fx_take),
+            .dv_valid_q                (sm_dv_valid_q),
             .dv_due_q                  (),
-            .dv_take                   (dv_take[s]),
-            .dv_busy_q                 (dv_busy_q[s]),
-            .gwb_valid_q               (gwb_valid_q[s]),
-            .gwb_accept                (gwb_accept[s]),
-            .swb_valid_q               (swb_valid_q[s]),
-            .swb_take                  (swb_take[s]),
-            .cmt_valid_q               (cmt_valid_q[s]),
+            .dv_take                   (sm_dv_take),
+            .dv_busy_q                 (sm_dv_busy_q),
+            .gwb_valid_q               (sm_gwb_valid_q),
+            .gwb_accept                (sm_gwb_accept),
+            .swb_valid_q               (sm_swb_valid_q),
+            .swb_take                  (sm_swb_take),
+            .cmt_valid_q               (sm_cmt_valid_q),
             .cmt_warp_q                (),
             .cmt_dest_q                (),
             .cmt_mask_q                (),
-            .wb_stall_q                (wb_stall_q[s]),
+            .wb_stall_q                (sm_wb_stall_q),
             .obs_tmemrd_stall          (),
             .obs_tmemrd_data_valid_q   (),
             .obs_strm_req              ()
         );
         /* verilator lint_on PINCONNECTEMPTY */
 
-        // The SM's port seam, two units deep: the pipelined link (register
-        // ranks in both directions, so every wire between the SM and the
-        // splitter is flop-to-flop and a multi-die placement can spread the
-        // ranks across the boundary) and then the splitter. Both `idle`s are
-        // what the joins above fold in. The link's latency is the same for
-        // every SM by construction (one STAGES for all).
+        // -----------------------------------------------------------------
+        // Outbound status pipe: this SM's planes to the control plane
+        // -----------------------------------------------------------------
+        logic [CTL_OUT_W-1:0] ctl_out_d;
+        logic [CTL_OUT_W-1:0] ctl_out_q;
+        logic [CTL_OUT_W-1:0] ctl_out_far_q;
+        assign ctl_out_d = {sm_active_q, sm_all_inactive, sm_lsu_idle, sm_mem_transport_idle,
+                            sm_lsu_busy_q, sm_smem_store_quiescent_q, sm_copy_busy_q,
+                            sm_tensor_empty, sm_tmem_zero_busy_q,
+                            sm_any_outstanding_tensor, sm_any_outstanding_copy, sm_any_outstanding_lsu,
+                            sm_gbar_ready_q, sm_gbar_drained_q,
+                            sm_pf_valid_q, sm_pf_warp_q, sm_pf_cause_q,
+                            sm_pn_valid, sm_pn_warp, sm_pn_pc, sm_pn_cause,
+                            sm_dp_valid_q, sm_cmt_valid_q, sm_gwb_valid_q, sm_gwb_accept,
+                            sm_swb_valid_q, sm_swb_take, sm_fx_valid, sm_fx_take,
+                            sm_dv_valid_q, sm_dv_busy_q, sm_dv_take, sm_hd_pop,
+                            sm_rdr_valid, sm_rdr_alu_valid, sm_rdr_walk_valid, sm_wb_stall_q};
+
+        ctrl_pipe #(.WIDTH (CTL_OUT_W), .DEPTH (CTL_STAGES)) u_ctl_out (
+            .clk (clk), .rst_n (ctl_rst_n), .d (ctl_out_d), .q (ctl_out_q));
+        ctrl_pipe #(.WIDTH (CTL_OUT_W), .DEPTH (1)) u_ctl_out_far (
+            .clk (clk), .rst_n (ctl_rst_n), .d (ctl_out_q), .q (ctl_out_far_q));
+
+        assign {active_q[s], all_inactive[s], lsu_idle[s], smp_mem_transport_idle[s],
+                lsu_busy_q[s], smem_store_quiescent_q[s], copy_busy_q[s],
+                tensor_empty[s], tmem_zero_busy_q[s],
+                any_outstanding_tensor[s], any_outstanding_copy[s], any_outstanding_lsu[s],
+                smp_gbar_ready_q[s], smp_gbar_drained_q[s],
+                pf_valid_q[s], pf_warp_q[s], pf_cause_q[s],
+                pn_valid[s], pn_warp[s], pn_pc[s], pn_cause[s],
+                dp_valid_q[s], cmt_valid_q[s], gwb_valid_q[s], gwb_accept[s],
+                swb_valid_q[s], swb_take[s], fx_valid[s], fx_take[s],
+                dv_valid_q[s], dv_busy_q[s], dv_take[s], hd_pop[s],
+                rdr_valid[s], rdr_alu_valid[s], rdr_walk_valid[s], wb_stall_q[s]} = ctl_out_far_q;
+
+        // -----------------------------------------------------------------
+        // The port seam, two units deep: the pipelined memory link and then
+        // the splitter. Both live on `rst_n` directly (the control-plane
+        // reset, not the SM's pipelined copy): they leave reset ahead of
+        // their SM and enter it ahead of their SM, and both orders are safe
+        // -- the SM sends nothing while in reset, and the CSR's quiesce
+        // waits for every SM's `mem_transport_idle` (this fold: the SM's
+        // transport, the link's far end and the splitter) before it asserts
+        // reset, so nothing is travelling toward the seam when it lands.
+        // -----------------------------------------------------------------
         logic                            lk_avl_read;
         logic                            lk_avl_write;
         logic [lsu_pkg::ADDR_W-1:0]      lk_avl_address;
@@ -381,6 +595,7 @@ module soc_top #(
         logic                            lk_avl_readdatavalid;
         logic [lsu_pkg::AVL_DATA_W-1:0]  lk_avl_readdata;
 
+        /* verilator lint_off PINCONNECTEMPTY */
         mem_port_link #(
             .STAGES     (LINK_STAGES),
             .FIFO_DEPTH (LINK_FIFO_DEPTH),
@@ -406,8 +621,11 @@ module soc_top #(
             .dn_waitrequest   (lk_avl_waitrequest),
             .dn_readdatavalid (lk_avl_readdatavalid),
             .dn_readdata      (lk_avl_readdata),
-            .idle             (link_idle[s])
+            // The whole-link idle spans both dies; the fold uses far_idle.
+            .idle             (),
+            .far_idle         (link_far_idle[s])
         );
+        /* verilator lint_on PINCONNECTEMPTY */
 
         mem_port_splitter #(
             .NUM_CHANNELS (NUM_CHANNELS),

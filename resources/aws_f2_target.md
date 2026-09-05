@@ -153,7 +153,9 @@ shaped by this fabric:
   end of its `mem_port_link` and its four bridges in SLR0 beside the HBM
   (`small_shell_cl_pnr_user_6sm.xdc`); the link makes every SM-to-splitter
   wire flop-to-flop in both directions at a latency that is the same for
-  every SM. The 32-port static map below still describes the port plane; six
+  every SM. The per-SM control-plane pipes do the same for every
+  other wire between an SM and the control plane (the CSR, the load faces,
+  the barrier node), the SM's reset included. The 32-port static map below still describes the port plane; six
   SMs consume 24 of the 32 pseudo-channel ports. What remains is the 6-SM
   DCP build, the XSIM shell-wiring smoke, and the AFI. The bring-up plan is
   `project-plans/warmly-wading-whimbrel.md`.

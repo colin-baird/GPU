@@ -188,10 +188,15 @@ void SocTopHarness::bring_up() {
     for (uint32_t p = 0; p < kNumPorts; p++) bfm(p).quiesce_inputs();
     push_port_inputs();
     dut_.clk = 0;
+    // The seam pipes' reset rides with the machine's here: the harness has
+    // no separate always-on reset, and tying them makes the SMs' pipelined
+    // reset release LINK_STAGES + 1 cycles after this one.
     dut_.rst_n = 0;
+    dut_.ctl_rst_n = 0;
     dut_.eval();
     for (int i = 0; i < 4; i++) step();
     dut_.rst_n = 1;
+    dut_.ctl_rst_n = 1;
     dut_.eval();
     for (int i = 0; i < 2; i++) step();
     tmem_zero_sweep();
@@ -208,6 +213,17 @@ void SocTopHarness::tmem_zero_sweep() {
     dut_.zero_start = 1;
     step();
     dut_.zero_start = 0;
+    // The pulse reaches the SMs through their inbound control pipes and the
+    // busy plane returns through the outbound ones, so the sweep is not
+    // visible for several cycles: wait for the busy bits to RISE (bounded)
+    // before waiting for them to fall, or the loop would return on its first
+    // poll and the sweep would run unobserved.
+    bool rose = false;
+    for (uint64_t i = 0; i < 64; i++) {
+        if (dut_.tmem_zero_busy_q != 0) { rose = true; break; }
+        step();
+    }
+    if (!rose) throw std::runtime_error("the TMEM zero sweep never started");
     for (uint64_t i = 0; i < 4096; i++) {
         if (dut_.tmem_zero_busy_q == 0) return;
         step();
@@ -322,8 +338,12 @@ void SocTopHarness::launch(uint32_t start_pc, uint32_t warp_mask) {
     if (!program_loaded_) throw std::runtime_error("launch before load_program");
     launched_ = true;
     // The settle window carries no credit across the launch: the machine has
-    // been quiescent for the whole load sequence, and the pulse's effect is
-    // not visible until its own edge.
+    // been quiescent for the whole load sequence, and the pulse takes
+    // LINK_STAGES + 1 cycles to reach the SMs and their activity the same to
+    // come back, so the machine still reads quiet for ~2 * (LINK_STAGES + 1)
+    // cycles after this edge. kSettleCycles (64) covers that with margin,
+    // which is what keeps the quiet test from declaring DONE on a launch
+    // that has not been seen yet.
     settled_cycles_ = 0;
     dut_.lch_valid = (1u << kNumSms) - 1u;  // every SM, one shared PC/mask
     dut_.lch_pc = start_pc;
@@ -503,9 +523,12 @@ void SocTopHarness::apply_accepted_beats(uint32_t port) {
 // while one of its writes is still inside its `mem_port_splitter`: the SM's
 // own transport went idle when it handed the burst over, which now
 // under-counts the machine. Two terms close that. `mem_transport_idle` is the
-// SM's term ANDed with its splitter's `idle` (the RTL folds it at the seam),
-// which covers staged commands, queued return beats and posted writes the
-// channels have not yet completed; and `bus_quiet` below covers the slave
+// SM's own term, LINK_STAGES + 1 cycles stale through its outbound control
+// pipe, ANDed at the seam with the memory link's `far_idle` and its
+// splitter's `idle` -- staged commands, queued return beats and posted writes
+// the channels have not yet completed (return beats still in the link's near
+// ranks are covered by the SM's own outstanding-read terms, which the same
+// pipe carries); and `bus_quiet` below covers the slave
 // models themselves — no command up on any of the N x C ports, no read job
 // outstanding, and no write-completion pulse still owed to the splitter, which
 // would otherwise let the settle window start one cycle before the splitter's

@@ -24,7 +24,9 @@
 // grant rule in `hbm_port_mux`, the ordering contract in `avl_axi3_bridge`,
 // the machine in `soc_top`. The one piece of logic here is reset
 // distribution: `soc_top` runs on `soc_csr`'s quiesce-gated `soc_rst_n`
-// (§6.6), while the bridges and the CSR/load/window blocks run on the
+// (§6.6) and carries it to each SM through its control pipe, whose ranks
+// ride the power-on `rst_n` as `ctl_rst_n` (a pipe must not be reset by the
+// reset it carries); the bridges and the CSR/load/window blocks run on the
 // power-on `rst_n` — a §6.6 reset must NOT reset anything whose in-flight AXI
 // traffic is the very thing the quiesce waits out (§5.6.2 A-I7, and the host
 // window's `idle` beside it).
@@ -340,7 +342,11 @@ module cl_core #(
         .NUM_WARPS     (NUM_WARPS),
         .IMEM_WORDS    (IMEM_WORDS),
         .BASE_W        (BASE_W),
-        .SETTLE_CYCLES (SETTLE_CYCLES)
+        .SETTLE_CYCLES (SETTLE_CYCLES),
+        // The pulse's travel out plus the busy plane's travel back through
+        // soc_top's control pipes, plus the sweep's own start latency (1) and
+        // margin.
+        .ZERO_GUARD_CYCLES (2 * (LINK_STAGES + 1) + 4)
     ) u_csr (
         .clk                    (clk),
         .rst_n                  (rst_n),
@@ -650,6 +656,9 @@ module cl_core #(
     ) u_soc (
         .clk                    (clk),
         .rst_n                  (soc_rst_n),
+        // The seam pipes ride the CL's own reset: they carry soc_rst_n to
+        // each SM and must not be reset by what they carry.
+        .ctl_rst_n              (rst_n),
         .lch_valid              (lch_valid),
         .lch_pc                 (lch_pc),
         .lch_warps              (lch_warps),

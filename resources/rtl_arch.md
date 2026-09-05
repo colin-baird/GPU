@@ -69,7 +69,7 @@ source sets.
 | File list | Top | Notes |
 |-----------|-----|-------|
 | `prim_mult8_s.f`, `prim_mult8_s_p2.f`, `prim_ram_sdp.f`, `prim_ram_sdp_be.f`, `prim_ram_mlab.f` | the five wrappers | standalone -- each is a single file with no package |
-| `pipe_delay.f`, `fifo_reg.f`, `fifo_ram.f`, `fifo_mlab.f`, `butterfly_net.f`, `prio_lowest_oh.f` | the six common blocks | `fifo_ram.f` pulls in `prim_ram_sdp` and `fifo_mlab.f` pulls in `prim_ram_mlab`; `butterfly_net.f` and `prio_lowest_oh.f` are single files, package-free |
+| `pipe_delay.f`, `ctrl_pipe.f`, `fifo_reg.f`, `fifo_ram.f`, `fifo_mlab.f`, `butterfly_net.f`, `prio_lowest_oh.f` | the seven common blocks | `fifo_ram.f` pulls in `prim_ram_sdp` and `fifo_mlab.f` pulls in `prim_ram_mlab`; `butterfly_net.f` and `prio_lowest_oh.f` are single files, package-free |
 | `tensor_array.f`, `tensor_mem.f`, `tensor_cmd_fe.f`, `tensor_stage.f`, `tensor_seq.f`, `tensor_drain.f` | the six tensor units | each is its own transitive set |
 | `tensor_core_cluster.f` | `tensor_core_cluster` | the union of the six, deduped, in dependency order |
 | `smem_bank_array.f`, `smem_route_detect.f`, `smem_serial_drain.f` | the three SMEM leaf units | `smem_bank_array.f` pulls in `prim_ram_sdp`; all three carry `smem_pkg` and **not** `tensor_pkg` (the package layer is a forest -- see `core/smem_pkg.sv`) |
@@ -116,7 +116,7 @@ source sets.
 | `gbar_sync_node.f` | `gbar_sync_node` | the unit alone -- no package, no prim, no common. 0 M10K / 0 MLAB / 0 DSP by construction |
 | `mem_port_splitter.f` | `mem_port_splitter` | `lsu_pkg` first (the read-id ceiling, the line geometry and the Avalon widths the seam is stated in), then the two `rtl/common/` queues it instantiates -- `fifo_reg` for the ticket queue (12 x 2 b) and `fifo_ram`, with its `prim_ram_sdp` storage, for the per-channel beat queues (48 entries at the default, past `fifo_mlab`'s 32-row ceiling) -- then the unit |
 | `mem_port_link.f` | `mem_port_link` | `lsu_pkg` first (the Avalon widths the seam is stated in), then `prim_ram_mlab` and `fifo_mlab` (the far end's 16-deep command FIFO), then the far half `core/mem_port_link_far.sv` and the unit `core/mem_port_link.sv` |
-| `soc_top.f` | `soc_top` | `sm_top.f` verbatim plus `core/mem_port_splitter.sv`, `core/mem_port_link_far.sv`, `core/mem_port_link.sv`, `core/gbar_sync_node.sv` and `core/soc_top.sv` -- the multi-SM machine (spec §6.8), its §4.9.1 grid-barrier join, the per-SM port splitter and the pipelined link in front of it. The seam units add only their own files: `sm_top.f` already carries `lsu_pkg`, every FIFO member, `prim_ram_sdp` and `prim_ram_mlab` |
+| `soc_top.f` | `soc_top` | `sm_top.f` verbatim plus `common/ctrl_pipe.sv`, `core/mem_port_splitter.sv`, `core/mem_port_link_far.sv`, `core/mem_port_link.sv`, `core/gbar_sync_node.sv` and `core/soc_top.sv` -- the multi-SM machine (spec §6.8), its §4.9.1 grid-barrier join, the per-SM port splitter, the pipelined memory link in front of it and the per-SM control-plane pipe pair. The seam units add only their own files: `sm_top.f` already carries `lsu_pkg`, every FIFO member, `prim_ram_sdp` and `prim_ram_mlab` |
 | `prim_ram_sdp_dc.f` | `prim_ram_sdp_dc` | the dual-clock wrapper alone |
 | `sync_2ff.f` | `sync_2ff` | the synchronizer alone -- no package, no prim |
 | `fifo_async.f` | `fifo_async` | `prim_ram_sdp_dc` (the storage) then `sync_2ff` (the two pointer crossings) then the FIFO |
@@ -5078,6 +5078,19 @@ unchanged when that lands.
 
 ---
 
+### `common/ctrl_pipe.sv`
+
+**The DEPTH-rank register chain with a synchronous active-low reset on every rank**: `q` reproduces
+`d` after DEPTH cycles and reads zero in reset and for DEPTH cycles after release. The control
+plane's die-crossing building block in `soc_top` -- pulses, levels, addresses and an SM's reset all
+pass through in shape, each delayed by the same DEPTH, so ordering among everything one chain carries
+is preserved exactly. Distinct from `pipe_delay` (enable-gated, reset-less datapath delay) because
+every bit here IS control and must be a defined zero out of reset. No logic between ranks, so a chain
+spanning die boundaries can have one rank per boundary at the boundary's register columns; a parent
+pins one rank by instantiating a DEPTH = 1 chain for it. L0 at DEPTH 1 and 3; L1 =
+`tb/ctrl_pipe/tb_ctrl_pipe.cpp` (latency exact, every rank clears in reset, a mid-stream reset drops
+the contents), both X modes.
+
 ### `core/gbar_sync_node.sv`
 
 **The §4.9.1 grid-barrier join**, and the whole of the cross-SM logic in the multi-SM composition:
@@ -5085,7 +5098,7 @@ an AND over every SM's ready-or-retired signal and a registered release broadcas
 memory path, no storage wrapper — three flops per SM plus a two-state handshake, so 0 M10K / 0 MLAB
 / 0 DSP by construction. Instantiated once by `soc_top`. **No sim mirror:** the simulator's epoch
 rotation performs the join in the host loop (`perf_sim_backend`), not in a modelled node, and
-§4.9.1's simulator note is explicit that cross-SM wait cycles are not modelled at all.
+§4.9.1's simulator note is explicit that cross-SM wait cycles are not modelled at all. In `soc_top` its per-SM inputs arrive through the outbound control pipes (ready and drained ANDed at the control-plane end with the live seam terms) and its release reaches each SM through that SM's inbound pipe, so the round trip carries `2 · (LINK_STAGES + 1)` more cycles than the node alone -- the same for every SM, and unconstrained by §4.9.1.
 
 | Contract point | Value |
 |---|---|
@@ -5166,7 +5179,7 @@ the CL floorplans).
 | Forward | Rank 0 captures the SM's command on its acceptance edge (the same edge the SM's transport advances on), then `STAGES − 1` pure ranks, then the far end's capture rank and its `fifo_mlab` (16 × 332 b). The FIFO head IS the command presented to the splitter, so it holds across stalled cycles as Avalon requires; commands and write beats pass in order at one per cycle. Latency SM-accept → splitter-presented = `STAGES + 2` = 4 cycles |
 | Backward -- the registered stop | `stop_q` is registered off the occupancy the FIFO will hold after the cycle's push and pop, at `STOP_AT` (10); it reaches the SM as `up_waitrequest` through `STAGES` pure ranks, i.e. stale by `STAGES + 1` cycles. The headroom guard `FIFO_DEPTH ≥ STOP_AT + 2·STAGES + 1` (elaboration-checked) holds the `STAGES + 1` commands already in flight plus the `STAGES` the SM still sends, so push-while-full is structurally impossible and every command the SM counts as accepted is accepted: the §5.6.1 contract inside the SM is untouched. The bound is exact -- against a stall that never clears the SM is stopped after exactly 15 accepted beats at the defaults |
 | Response | The far end's capture rank then `STAGES` pure ranks; guaranteed-accept (the splitter's presenter already is), no flow control. Latency splitter-presented → SM = `STAGES + 1` = 3 cycles |
-| `idle` (the drain fold) | Low exactly while a command sits in any rank or the FIFO or a response beat in any return rank; ANDed at the `soc_top` seam beside the splitter's `idle` into both grid-barrier join arms and `mem_transport_idle`. A read outstanding at the splitter is the splitter's ticket (and the SM's MSHR), not the link's -- between the splitter's acceptance and its return the link is genuinely empty and says so |
+| `far_idle` (the drain fold) and `idle` | `far_idle` is low while the far end holds anything (its capture rank, the FIFO, its response capture) and is the term ANDed at the `soc_top` seam beside the splitter's `idle` into both grid-barrier join arms and `mem_transport_idle`; the near ranks are covered by depth (the SM's own idle reaches the seam through a control pipe as deep as the forward ranks). `idle` is the whole link -- low while a command sits in any rank or the FIFO or a response beat in any return rank -- the testbench's observable, unconnected in `soc_top`. A read outstanding at the splitter is the splitter's ticket (and the SM's MSHR), not the link's -- between the splitter's acceptance and its return the link is genuinely empty and says so |
 | Uniformity | One `STAGES` for every SM, a `soc_top` parameter (`LINK_STAGES` / `LINK_FIFO_DEPTH` / `LINK_STOP_AT`): no SM's memory latency depends on where it is placed. The Verilator gates and the CL build elaborate the same value |
 | Latency | +4 cycles on every command and write burst, +3 on every response versus the bare seam -- a REGISTERED divergence the timing model does not mirror (the perf sim's `MemPortSplitter` mirror stops at the splitter; the soc-level diff gates compare memory images) |
 
@@ -5214,34 +5227,45 @@ still compare memory images, not cycles.
 ### `core/soc_top.sv`
 
 **The multi-SM machine as one hierarchy node** (spec §6.8): `NUM_SMS` complete `sm_top`
-instances in a generate loop, one `mem_port_splitter` per SM, and the §4.9.1 sync node — **the
-splitter and the node are the only non-wire logic here**, and neither is an interconnect: the
-splitter is per SM and fans one port out, the node carries no memory traffic at all, and there is
-still nothing arbitrating between SMs. Each SM's §5.6.1 Avalon master reaches the top level
-THROUGH its splitter, so the port planes carry a channel dimension —
+instances in a generate loop, each behind its own port seam (one `mem_port_link` then one
+`mem_port_splitter`) and its own control-plane pipe pair (`ctrl_pipe`), and the §4.9.1 sync node —
+**the seams and the node are the only non-wire logic here**, and none of it is an interconnect: the
+seams are per SM (the link pipelines one port, the splitter fans it out), the node carries no
+memory traffic at all, and there is still nothing arbitrating between SMs. Each SM's §5.6.1 Avalon
+master reaches the top level THROUGH its link and splitter, so the port planes carry a channel dimension —
 `avl_*[NUM_SMS-1:0][NUM_CHANNELS-1:0]` out, with an `avl_wr_complete[NUM_SMS-1:0][NUM_CHANNELS-1:0]`
 pulse plane in (the seam's write-visibility observable; `resources/aws_f2_target.md` for the
-deployment mapping it serves). Each splitter's `idle` is ANDed into that SM's exported
-`mem_transport_idle` and into BOTH per-SM inputs the sync node joins on — the ready arm and the
-drained arm (`sm_top` computes ready internally, so a drained-arm-only fold would let a release
-fire with a store still in the splitter) — which is what keeps §6.5's DONE join and §4.9.1's
-release honest once a port fans out. Each instance's §6.4 `sm_id` strap is its generate index, the
+deployment mapping it serves). Each seam's terms (the link's `far_idle` and the splitter's `idle`)
+are ANDed into that SM's exported `mem_transport_idle` and into BOTH per-SM inputs the sync node
+joins on — the ready arm and the drained arm (`sm_top` computes ready internally, so a
+drained-arm-only fold would let a release fire with a store still in the splitter) — which is what
+keeps §6.5's DONE join and §4.9.1's release honest once a port fans out. The fold is evaluated at
+the control-plane end from the SM's terms as they arrive through its outbound pipe; it is coherent
+because that pipe is exactly as deep as the link's forward ranks (a command the SM handed over is
+always in the far end by the time the SM's idle snapshot arrives). Each instance's §6.4 `sm_id` strap is its generate index, the
 §6.2 load faces (`im_*`/`tl_*`/`pl_*`/`zero_start`) broadcast to every SM, `lch_valid` is
 per-SM with a shared PC/mask, and the status/panic/quiet-window faces re-export per-SM planes of
 exactly the harness-consumed subset (`sm_top_synth`'s lint-off drop covers the rest) -- including
 the `mem_transport_idle` plane beside `lsu_idle`, the two halves of each SM's §5.6.1 condition, and
 the `gbar_ready_q` plane (§4.9.1), re-exported as observability so a harness can tell a machine hung
 AT a grid barrier from one hung anywhere else (the exported plane is each SM's own raw predicate,
-BEFORE the splitter fold). The node takes the two splitter-folded joins (ready `&` splitter idle,
-drained `&` splitter idle) and `all_inactive` — ready, plus the
-two halves of §4.9.1's DONE drop-out — and returns one broadcast `gbar_release`
-to every instance. One
+BEFORE the seam fold). The node, on the control-plane die, takes the two seam-folded joins (ready
+`&` seam idle, drained `&` seam idle) and `all_inactive` — ready, plus the two halves of §4.9.1's
+DONE drop-out — and returns one `gbar_release`, which reaches every instance through its inbound
+pipe. One
 elaboration guard of its own (`NUM_SMS` in [1, 255], the strap width); the channel parameters
 (`NUM_CHANNELS`, `CH_SEL_LSB`) pass through to each splitter, which carries their guards. No sim mirror: the functional
 golden for a multi-SM run is the perf_sim backend's sequential per-SM slices, and cross-SM
 timing has no timing-model counterpart (deliberate — the multi-SM timing sim is out of scope).
 Fit status: Vivado xcku5p only (the multi-SM tree's declared physical home; Quartus/A6 authority
-does not extend here). Each SM's master face reaches its splitter through one `mem_port_link` (above), whose `idle` is folded into the drain joins beside the splitter's; the link's `STAGES` is one `soc_top` parameter for every SM.
+does not extend here). The control pipes: each SM's control faces -- launch, loads, preload, flush,
+inhibit, its reset and the barrier grant inbound; every status and observability plane outbound --
+cross through one `ctrl_pipe` pair (a pinned capture rank at the control-plane end plus
+`LINK_STAGES` free ranks each way, `LINK_STAGES + 1` cycles per direction), so every wire between
+an SM and the rest of the machine is flop-to-flop at one latency for every SM. The broadcast faces
+are replicated per SM on purpose (each chain reaches its own die). `LINK_STAGES` is one `soc_top`
+parameter for every SM, and the pipes ride a separate always-on `ctl_rst_n`, never the reset they
+carry.
 
 ### `core/soc_csr.sv`
 
@@ -5394,7 +5418,7 @@ HBM IP + MMCM; locally `tb/cl_core/` drives the two host faces exactly as the fp
 Window OPEN, Vivado-home. Lint-gated at three shapes: the default, the passthrough-addressing
 harness shape, and the **deployment shape** (`cl_core_deploy`, `-GNUM_SMS=8 -GLD_ID_W=16` — the
 eight-SM elaboration and the shell's 16-bit dma_pcis IDs, an L0-only gate since an 8-SM
-Verilation is a tier-2 cost).
+Verilation is a tier-2 cost). It hands `soc_top` two resets: `soc_rst_n` (the CSR's quiesce-gated machine reset, which each SM receives through its inbound control pipe) and the CL's own `rst_n` as `ctl_rst_n` for the seam pipes themselves.
 
 ## `rtl/tb/` -- testbenches and harness libraries
 
@@ -6022,8 +6046,8 @@ The deployment CL: `cl_core` (spec §6.1 control plane, §6.7 image window, §6.
 | `build/constraints/cl_timing_user.xdc` | the generated 450 MHz clock on the HBM wrapper's MMCM -- **master `clk_hbm_ref`**, on the MMCME4_ADV primitive's **`CLKOUT0`** pin (the clocking wizard's `clk_out1`, the IP's only output; constraining `CLKOUT1` would match nothing and leave the fast domain unclocked) -- plus the MMCM clock-enable and FIFO/LUTRAM false paths and the three-way asynchronous clock group over `clk_main_a0` / `clk_hbm_ref` / `clk_hbm_axi`. This is the HDK example's proven constraint with our hierarchy paths. Every lookup is `-quiet` and `llength`-guarded so the file resolves at both OOC synthesis and implementation instead of erroring at whichever it was not written for |
 | `build/constraints/cl_synth_user.xdc` | empty -- the wrapper is wiring and needs no synthesis property |
 | `build/constraints/small_shell_cl_pnr_user.xdc` | THE FILE THE FLOW READS, and empty on purpose: the plumbing-proof build runs with no user floorplan so its numbers measure the tool's own placement |
-| `build/constraints/small_shell_cl_pnr_user_6sm.xdc` | THE DEPLOYMENT FLOORPLAN, swapped in by copying it over the file above with `CL_NUM_SMS=6`. Nested `pblock_CL_SLR0/1/2` under the shell's `pblock_CL`: SLR0 takes SMs 0-1, the control plane, both windows, the HBM wrapper AND every SM's `mem_port_splitter`, `mem_port_link` far end (`u_link/u_far`) and four `avl_axi3_bridge` instances — the narrow-crossing scheme, so a remote SM crosses the die boundary only through its link's ranks, flop-to-flop in both directions, and the 450 MHz domain is SLR0-local; SLR1 SMs 2-3; SLR2 SMs 4-5 and the barrier node. The link's ranks, the AXI3 and the dma_pcis register slices are left free on purpose (the placer spreads them one per boundary). Six because eight is capacity-bound on this device (the verdict register) |
-| `build/constraints/small_shell_cl_pnr_user_8sm.xdc` | the 8-SM floorplan (2 / 3 / 3, the same narrow-crossing scheme minus the link far ends), kept as the record of the shape that does not route: the free placer already produced its topology in round 1b and failed on per-die slice capacity, not on the crossing |
+| `build/constraints/small_shell_cl_pnr_user_6sm.xdc` | THE DEPLOYMENT FLOORPLAN, swapped in by copying it over the file above with `CL_NUM_SMS=6`. Nested `pblock_CL_SLR0/1/2` under the shell's `pblock_CL`: SLR0 takes SMs 0-1, the control plane (CSR, windows, router, the grid-barrier node), the HBM wrapper AND every SM's `mem_port_splitter`, `mem_port_link` far end (`u_link/u_far`), control-pipe far ends (`u_ctl_in_far` / `u_ctl_out_far`) and four `avl_axi3_bridge` instances — the narrow-crossing scheme, so a remote SM crosses the die boundary only through its links' ranks, flop-to-flop in both directions, and the 450 MHz domain is SLR0-local; SLR1 SMs 2-3; SLR2 SMs 4-5. The links' ranks, the AXI3 and the dma_pcis register slices are left free on purpose (the placer spreads them one per boundary). Six because eight is capacity-bound on this device (the verdict register) |
+| `build/constraints/small_shell_cl_pnr_user_8sm.xdc` | the 8-SM floorplan (2 / 3 / 3; splitters and bridges in SLR0, the barrier node in SLR2, no link or control-pipe far ends -- it predates both links), kept as the record of the shape that does not route: the free placer already produced its topology in round 1b and failed on per-die slice capacity, not on the crossing |
 | `verif/lint.sh` | the package's tier-1 gate: `verilator --lint-only -Wall` over both design files, the real `rtl/cl_core.f` sources, the real HDK library sources (`interfaces.sv`, `lib_pipe.sv`), and the IP stubs. Takes the HDK clone from `AWS_FPGA_REPO_DIR`; CTest-registered (`rtl_lint_cl_gpu_soc_sms8`/`_sms1` + the filelist freshness check) only where a clone exists. Run it at both `CL_NUM_SMS` shapes |
 | `verif/stubs/*.sv` | blackbox stubs for the Xilinx IP and the two encrypted HDK sources (`cl_hbm`, `cl_hbm_mmcm`, `axi_register_slice`, `cl_axi3_256b_reg_slice`, `xpm_cdc_async_rst`, `sh_ddr`, `sync`). Lint scaffolding only -- never synthesized, and never used on the build host, where XSIM resolves the real IP. Each port list MIRRORS SHIPPED REALITY: `cl_hbm` is transcribed from our wrapper's instantiation (monitor pins included) and `cl_hbm_mmcm` is the one-output shape of the generated `.xci`, so a wrapper that asks the IP for a pin it does not have fails here rather than on the build host |
 | `verif/stubs/hdk_waivers.vlt` | the lint waivers: BY PATH for the HDK sources and the stubs, and BY NAMED RULE (UNUSEDPARAM / UNOPTFLAT / ALWCOMBORDER / PROCASSINIT) for `design/cl_gpu_hbm_wrapper.sv`, whose body is transcribed HDK code. Naming the rules rather than the file keeps a warning class the HDK sources do not already produce failing the gate, and keeps a faithful transcription cheap. `-Wall` stays in full force for `cl_gpu_soc.sv` and the whole core |

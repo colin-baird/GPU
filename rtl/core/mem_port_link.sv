@@ -50,15 +50,18 @@
 // Rank 0 sits with the SM by data dependence (its inputs are the SM's
 // flops). Only `u_far` needs naming in a floorplan.
 //
-// `idle` folds this link's in-flight population into the SM's drain
-// predicates (§6.5 DONE and §4.9.1's ready/drained arms), exactly as the
-// splitter's does: every command the SM handed over is in rank 0 from the
-// acceptance edge onward, so there is no cycle on which the SM looks quiet
-// and the command is nowhere. The population is commands in the ranks and
-// the FIFO and response beats in the return ranks — NOT reads outstanding at
-// the splitter, which are the splitter's tickets (and the SM's own MSHRs);
-// between the splitter's acceptance of a read and its return this link is
-// genuinely empty and says so.
+// `far_idle` is the design's drain term: the far end's population (its
+// capture rank, the FIFO, its response capture), ANDed at the `soc_top` seam
+// beside the splitter's `idle` into the SM's drain predicates (§6.5 DONE and
+// §4.9.1's ready/drained arms). The near ranks are deliberately NOT in it:
+// they sit on the SM's die, and `soc_top` makes the fold coherent by depth
+// instead (the SM's own idle reaches the far die through a pipe exactly as
+// deep as the forward ranks, so a command in a near rank is always covered
+// by an SM idle that has not arrived yet). `idle` is the whole link, both
+// dies -- the testbench's observable. Neither term counts reads outstanding
+// at the splitter, which are the splitter's tickets (and the SM's own
+// MSHRs); between the splitter's acceptance of a read and its return this
+// link is genuinely empty and says so.
 module mem_port_link #(
     parameter int unsigned STAGES     = 2,    // pipe ranks per direction, >= 1
     parameter int unsigned FIFO_DEPTH = 16,   // power of two, 2..32
@@ -91,8 +94,14 @@ module mem_port_link #(
     input  logic                             dn_readdatavalid,
     input  logic [lsu_pkg::AVL_DATA_W-1:0]   dn_readdata,
 
-    // Drain term (COMBINATIONAL over registered occupancy).
-    output logic                             idle
+    // Drain terms (COMBINATIONAL over registered occupancy). `idle` is the
+    // whole link, spanning both dies -- the testbench's observable, not a
+    // design term. `far_idle` is the far end alone (its capture rank, its
+    // FIFO, its response capture): the term soc_top's drain fold, evaluated
+    // on the far end's die, combines with the SM's own idle pipelined to it
+    // (the fold's coherence argument there).
+    output logic                             idle,
+    output logic                             far_idle
 );
     localparam int unsigned DATA_W  = lsu_pkg::AVL_DATA_W;
     localparam int unsigned ENTRY_W = lsu_pkg::AVL_CMD_ENTRY_W;
@@ -163,8 +172,6 @@ module mem_port_link #(
     logic              far_stop_q;
     logic              far_resp_valid_q;
     logic [DATA_W-1:0] far_resp_data_q;
-    logic              far_idle;
-
     mem_port_link_far #(
         .FIFO_DEPTH (FIFO_DEPTH),
         .STOP_AT    (STOP_AT)

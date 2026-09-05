@@ -35,6 +35,7 @@ file copy -force $CL_DIR/../../common/prio_lowest_oh.sv      $src_post_enc_dir
 file copy -force $CL_DIR/../../common/pipe_delay.sv          $src_post_enc_dir
 file copy -force $CL_DIR/../../common/butterfly_net.sv       $src_post_enc_dir
 file copy -force $CL_DIR/../../common/fifo_mlab.sv           $src_post_enc_dir
+file copy -force $CL_DIR/../../common/ctrl_pipe.sv           $src_post_enc_dir
 file copy -force $CL_DIR/../../common/fifo_reg.sv            $src_post_enc_dir
 file copy -force $CL_DIR/../../common/fifo_ram.sv            $src_post_enc_dir
 file copy -force $CL_DIR/../../core/gprf_file.sv             $src_post_enc_dir

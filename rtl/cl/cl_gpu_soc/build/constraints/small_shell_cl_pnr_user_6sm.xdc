@@ -21,16 +21,18 @@
 #
 # THE SCHEME: NARROW THE CROSSING, WIDEN IN SLR0. Three nested pblocks under
 # the shell's own pblock_CL, one per SLR, holding 2 / 2 / 2 SMs -- and EVERY
-# SM's `mem_port_splitter`, the far end of its `mem_port_link` and all four
-# of its `avl_axi3_bridge` instances in SLR0 beside the HBM, wherever the SM
-# itself lives:
+# SM's `mem_port_splitter`, the far end of its `mem_port_link`, the far ends
+# of its two control-plane pipes and all four of its `avl_axi3_bridge`
+# instances in SLR0 beside the HBM and the CSR, wherever the SM itself
+# lives:
 #
-#   SLR0  SMs 0-1, ALL SIX splitters, ALL SIX link far ends, ALL 24 bridges,
-#         the control plane (CSR, both dma_pcis windows, the window router)
-#         and the HBM wrapper. Everything 450 MHz is SLR0-local by
-#         construction.
+#   SLR0  SMs 0-1, ALL SIX splitters, ALL SIX memory-link far ends, ALL 24
+#         bridges, the control plane (CSR, both dma_pcis windows, the window
+#         router, the grid-barrier sync node) and the HBM wrapper, plus every
+#         SM's control-plane pipe far ends (u_ctl_in_far / u_ctl_out_far).
+#         Everything 450 MHz is SLR0-local by construction.
 #   SLR1  SMs 2-3 (the SM cells only).
-#   SLR2  SMs 4-5 plus the global-barrier sync node.
+#   SLR2  SMs 4-5.
 #
 # THE CROSSING IS FLOP-TO-FLOP IN BOTH DIRECTIONS. A remote SM's port
 # reaches SLR0 through its `mem_port_link`: STAGES register ranks per
@@ -39,10 +41,16 @@
 # flop -- the combinational-backward `avl_waitrequest` of the bare seam
 # (the worst path of the free-placement 8-SM round: -6.9 ns, 90 % route,
 # splitter SLR0 to L1 SLR2) is now a registered stop that reaches the SM
-# after the return ranks. The link's ranks are deliberately LEFT FREE so the
-# placer can spread them one per boundary; only `u_far` is pinned. The
-# link's latency is the same for every SM (one STAGES for all), so pinning
-# changes nothing about any SM's memory timing.
+# after the return ranks. Every OTHER wire between an SM and the machine --
+# launch, loads, preload, flush, inhibit, reset and the barrier grant in;
+# every status plane out -- crosses the same way through the SM's
+# `ctrl_pipe` pair (the 6-SM round's worst placed paths were exactly these:
+# SM status into the CSR's settle counter, the CSR's preload mux merged into
+# remote SMs' GPRF write cones). The ranks of both the link and the pipes
+# are deliberately LEFT FREE so the placer can spread them one per
+# boundary; only the far ends are pinned. Every latency is the same for
+# every SM (one STAGES for all), so pinning changes nothing about any SM's
+# timing.
 #
 # The per-plane AXI3 register slices are left unconstrained (they sit
 # between SLR0 cells now, so they land there anyway); the dma_pcis register
@@ -53,7 +61,7 @@
 ###############################################################################
 
 ###############################################################################
-# Child pblock in SLR2 -- SMs 4-5 and the barrier node
+# Child pblock in SLR2 -- SMs 4-5
 ###############################################################################
 create_pblock pblock_CL_SLR2
 
@@ -63,7 +71,6 @@ resize_pblock pblock_CL_SLR2 -add {CLOCKREGION_X0Y8:CLOCKREGION_X7Y11}
 set_property parent pblock_CL [get_pblocks pblock_CL_SLR2]
 
 add_cells_to_pblock pblock_CL_SLR2 [get_cells [list \
-    WRAPPER/CL/CL_CORE_I/u_soc/u_gbar \
     WRAPPER/CL/CL_CORE_I/u_soc/g_sm[4].u_sm \
     WRAPPER/CL/CL_CORE_I/u_soc/g_sm[5].u_sm ]]
 
@@ -138,12 +145,14 @@ set_property parent pblock_CL [get_pblocks pblock_CL_SLR0]
 
 # The host data window's AXI3 master shares SM 0 channel 0's port through
 # g_host_shared.u_mux, which is inside SM 0's bridge generate and therefore
-# already lands here with it. EVERY SM's splitter, every link far end and
-# all 24 bridges are here regardless of where the SM lives -- the
-# narrow-crossing scheme. The link's ranks (everything in u_link that is
-# not u_far) stay unconstrained on purpose.
+# already lands here with it. EVERY SM's splitter, every link far end, every
+# control-pipe far end, the barrier node and all 24 bridges are here
+# regardless of where the SM lives -- the narrow-crossing scheme. The link's
+# ranks (everything in u_link that is not u_far) and the pipes' free ranks
+# (u_ctl_in / u_ctl_out) stay unconstrained on purpose.
 add_cells_to_pblock pblock_CL_SLR0 [get_cells [list \
     WRAPPER/CL/HBM_WRAPPER_I \
+    WRAPPER/CL/CL_CORE_I/u_soc/u_gbar \
     WRAPPER/CL/CL_CORE_I/u_csr \
     WRAPPER/CL/CL_CORE_I/u_ld_router \
     WRAPPER/CL/CL_CORE_I/u_load \
@@ -154,6 +163,8 @@ add_cells_to_pblock pblock_CL_SLR0 \
     [get_cells -hierarchical -regexp {WRAPPER/CL/CL_CORE_I/u_soc/g_sm\[[0-5]\]\.u_split}]
 add_cells_to_pblock pblock_CL_SLR0 \
     [get_cells -hierarchical -regexp {WRAPPER/CL/CL_CORE_I/u_soc/g_sm\[[0-5]\]\.u_link/u_far}]
+add_cells_to_pblock pblock_CL_SLR0 \
+    [get_cells -hierarchical -regexp {WRAPPER/CL/CL_CORE_I/u_soc/g_sm\[[0-5]\]\.u_ctl_(in|out)_far}]
 add_cells_to_pblock pblock_CL_SLR0 \
     [get_cells -hierarchical -regexp {WRAPPER/CL/CL_CORE_I/g_sm\[[0-5]\]\.g_ch\[[0-3]\]\.u_bridge}]
 

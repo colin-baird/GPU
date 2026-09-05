@@ -3083,6 +3083,33 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
     endforeach()
 endif()
 
+# --- The control-plane register chain: ctrl_pipe -----------------------------
+# The DEPTH-rank synchronously-reset register chain every die-crossing
+# control signal rides in soc_top (rtl/common/). L0 at DEPTH 1 and 3 plus a
+# directed TB (latency exact, reset clears every rank, ordering preserved),
+# both X modes.
+if(BUILD_TESTS)
+    add_rtl_unit(NAME ctrl_pipe TOP ctrl_pipe FLIST ctrl_pipe.f)
+    add_rtl_unit(NAME ctrl_pipe_three TOP ctrl_pipe FLIST ctrl_pipe.f
+                 VFLAGS -GDEPTH=3 -GWIDTH=40)
+endif()
+
+if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
+    rtl_read_filelist(_CTLP_FILES ctrl_pipe.f)
+    foreach(xmode IN ITEMS 0 unique)
+        set(_tb_ctlp tb_rtl_ctrl_pipe_x${xmode})
+        add_executable(${_tb_ctlp} tb/ctrl_pipe/tb_ctrl_pipe.cpp)
+        target_link_libraries(${_tb_ctlp} PRIVATE catch_main)
+        verilate(${_tb_ctlp}
+                 SOURCES ${_CTLP_FILES}
+                 TOP_MODULE ctrl_pipe
+                 PREFIX Vctrl_pipe
+                 VERILATOR_ARGS -Wall --assert -GWIDTH=16 -GDEPTH=3
+                                --x-assign ${xmode} --x-initial ${xmode})
+        add_test(NAME rtl_tb_ctrl_pipe_x${xmode} COMMAND ${_tb_ctlp})
+    endforeach()
+endif()
+
 # --- The per-SM pipelined port link (spec 6.8): mem_port_link ---------------
 # The register ranks between each SM and its splitter: STAGES flops per
 # direction, a registered stop in place of the seam's combinational
