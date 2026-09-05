@@ -256,10 +256,12 @@ module soc_top #(
     // acceptance cycle: its transport holds the registered command until it
     // is taken, so the snapshot is at least one cycle later still). Nothing
     // is ever nowhere. "Forward travel" here is to the far end's capture
-    // rank (STAGES + 1); the splitter's pin sees the command one cycle
-    // later still (the link's STAGES + 2 latency). The depth equality is
-    // the load-bearing coupling: CTL_STAGES is defined AS LINK_STAGES below,
-    // not as a free parameter, so the two cannot drift apart.
+    // rank (STAGES + 1); the splitter's pin sees the command two cycles
+    // later still (the link's STAGES + 3 latency, through the far end's
+    // FIFO and presentation register, both inside far_idle). The depth
+    // equality is the load-bearing coupling: CTL_STAGES is defined AS
+    // LINK_STAGES below, not as a free parameter, so the two cannot drift
+    // apart.
     //
     // ONE MORE ORDER THE SHARED CHAIN KEEPS: the CSR issues the TMEM zero
     // pulse on the very cycle it releases the machine's reset, and the pulse
@@ -358,8 +360,8 @@ module soc_top #(
     logic [NUM_SMS-1:0] split_idle;
     logic [NUM_SMS-1:0] link_far_idle;
     // The seam's in-flight population on this die: the memory link's far
-    // end (its capture rank, FIFO and response capture) plus the splitter's
-    // staging, tickets and posted-write count.
+    // end (its capture rank, FIFO, skid and presentation, and response
+    // capture) plus the splitter's staging, tickets and posted-write count.
     logic [NUM_SMS-1:0] seam_far_idle;
     assign seam_far_idle = split_idle & link_far_idle;
 

@@ -21,17 +21,28 @@
 // transport was written against (§5.6.1: hold until `!waitrequest`, advance
 // on acceptance) holds unchanged, at a stale ready.
 //
-// DOWNSTREAM FACE. The FIFO head IS the command presented to the splitter:
-// a registered show-ahead head that changes only on a pop, so the address,
-// data and enables hold across every stalled cycle exactly as Avalon
-// requires. A write burst's beats are consecutive FIFO entries, and a
-// bubble between them (a stale stop landing mid-burst drains the FIFO
-// before the SM resumes) is legal at the splitter: its burst position
-// advances only on acceptance.
+// DOWNSTREAM FACE: A REGISTERED PRESENTATION WITH A ONE-ENTRY SKID. The
+// command the splitter sees is `pr_*_q`, a register loaded from the FIFO
+// head, with `sk_*_q` one spare entry behind it. The FIFO is popped
+// whenever the skid is empty — a decision made on REGISTERED terms only —
+// and the popped entry lands in the presentation register if that is free
+// or being accepted, in the skid otherwise. The splitter's combinational
+// `dn_waitrequest` therefore terminates on two register enables, never on
+// the FIFO's pop: the splitter's admission cone (its skid room, its
+// write-hold, its ticket occupancy) and the FIFO's pop-side logic are two
+// separate paths with a flop between them, where a head-is-the-presentation
+// face made them one ten-level cone. The presentation register changes only
+// when the splitter accepts it or it was empty, so the address, data and
+// enables hold across every stalled cycle exactly as Avalon requires; the
+// order FIFO -> skid -> presentation is strict, and a write burst's beats
+// stay consecutive with a bubble between them legal at the splitter (its
+// burst position advances only on acceptance). One cycle of forward
+// latency is the price.
 //
 // `idle` is a combinational AND over REGISTERED occupancy only: the capture
-// rank empty, the FIFO empty, the response capture rank empty. It folds into
-// the SM's drain predicates through `mem_port_link`.
+// rank empty, the FIFO empty, the skid and the presentation empty, the
+// response capture rank empty. It folds into the SM's drain predicates
+// through `mem_port_link`.
 module mem_port_link_far #(
     parameter int unsigned FIFO_DEPTH = 16,   // power of two, 2..32 (fifo_mlab)
     parameter int unsigned STOP_AT    = 10    // stop once occupancy would reach this
@@ -56,7 +67,8 @@ module mem_port_link_far #(
     output logic [lsu_pkg::AVL_DATA_W-1:0]   dn_writedata,
     output logic [lsu_pkg::AVL_BE_W-1:0]     dn_byteenable,
     // Backward control in (COMBINATIONAL: producer = the splitter, consumer =
-    // the FIFO pop; terminates here, never on a crossing wire).
+    // the presentation and skid register enables -- never the FIFO pop;
+    // terminates here, never on a crossing wire).
     input  logic                             dn_waitrequest,
     // Response in (REGISTERED forward: the splitter's presentation register).
     input  logic                             dn_readdatavalid,
@@ -150,24 +162,70 @@ module mem_port_link_far #(
     end
 
     // ---------------------------------------------------------------------
-    // Downstream face: the FIFO head, popped on acceptance
+    // Downstream face: presentation register + one-entry skid
     // ---------------------------------------------------------------------
-    logic              hd_write;
-    logic [ADDR_W-1:0] hd_address;
-    logic [BC_W-1:0]   hd_burstcount;
-    logic [DATA_W-1:0] hd_writedata;
-    logic [BE_W-1:0]   hd_byteenable;
-    assign {hd_write, hd_address, hd_burstcount, hd_writedata, hd_byteenable} = fq_head_q;
+    logic               pr_valid_q;
+    logic [ENTRY_W-1:0] pr_entry_q;
+    logic               sk_valid_q;
+    logic [ENTRY_W-1:0] sk_entry_q;
 
-    assign dn_read       = fq_head_valid_q && !hd_write;
-    assign dn_write      = fq_head_valid_q &&  hd_write;
-    assign dn_address    = hd_address;
-    assign dn_burstcount = hd_burstcount;
+    // The pop reads registered terms only: the FIFO's head valid and the
+    // skid's occupancy. Never `dn_waitrequest`.
+    assign fq_pop = fq_head_valid_q && !sk_valid_q;
+
+    // Acceptance is the one term that reads the splitter's stall, and it
+    // steers only the two registers below.
+    logic pr_accept;
+    assign pr_accept = pr_valid_q && !dn_waitrequest;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            pr_valid_q <= 1'b0;
+            sk_valid_q <= 1'b0;
+        end else if (sk_valid_q) begin
+            // The skid holds the next entry; no pop this cycle. It advances
+            // into the presentation on acceptance.
+            if (pr_accept) begin
+                pr_valid_q <= 1'b1;
+                sk_valid_q <= 1'b0;
+            end
+        end else if (!pr_valid_q || pr_accept) begin
+            // The presentation is free (or freeing): the popped entry, if
+            // any, goes straight in.
+            pr_valid_q <= fq_pop;
+        end else begin
+            // Stalled with an entry popped this cycle: park it in the skid.
+            sk_valid_q <= fq_pop;
+        end
+    end
+
+    // no-reset: each register is consumed only under its valid (reset
+    // above) and loaded in full whenever that valid is set.
+    always_ff @(posedge clk) begin
+        if (sk_valid_q) begin
+            if (pr_accept) pr_entry_q <= sk_entry_q;
+        end else if (!pr_valid_q || pr_accept) begin
+            pr_entry_q <= fq_head_q;
+        end else begin
+            sk_entry_q <= fq_head_q;
+        end
+    end
+
+    logic              pr_write;
+    logic [ADDR_W-1:0] pr_address;
+    logic [BC_W-1:0]   pr_burstcount;
+    logic [DATA_W-1:0] pr_writedata;
+    logic [BE_W-1:0]   pr_byteenable;
+    assign {pr_write, pr_address, pr_burstcount, pr_writedata, pr_byteenable} = pr_entry_q;
+
+    assign dn_read       = pr_valid_q && !pr_write;
+    assign dn_write      = pr_valid_q &&  pr_write;
+    assign dn_address    = pr_address;
+    assign dn_burstcount = pr_burstcount;
     // Outside a write the data lane parks at zero and the enables at all
     // ones, both constants, exactly as mem_bus_wrapper's idle face does.
-    assign dn_writedata  = dn_write ? hd_writedata  : '0;
-    assign dn_byteenable = dn_write ? hd_byteenable : '1;
-    assign fq_pop        = fq_head_valid_q && !dn_waitrequest;
+    assign dn_writedata  = dn_write ? pr_writedata  : '0;
+    assign dn_byteenable = dn_write ? pr_byteenable : '1;
 
     // ---------------------------------------------------------------------
     // Response capture rank: the crossing leaves from here
@@ -185,6 +243,7 @@ module mem_port_link_far #(
         resp_data_q <= dn_readdata;
     end
 
-    assign idle = !cap_valid_q && !fq_head_valid_q && !resp_valid_q;
+    assign idle = !cap_valid_q && !fq_head_valid_q && !sk_valid_q && !pr_valid_q
+                  && !resp_valid_q;
 
 endmodule

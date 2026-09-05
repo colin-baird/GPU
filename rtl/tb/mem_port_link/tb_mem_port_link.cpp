@@ -24,12 +24,15 @@
 //     slave in the same order with the same address, burst shape, data and
 //     enables, and every enabled byte of every write lands in the reference
 //     memory at the address the burst named;
-//   - forward latency: SM-accept -> splitter-presented is STAGES + 2 cycles;
+//   - forward latency: SM-accept -> splitter-presented is STAGES + 3 cycles
+//     (the far end's presentation register is the last stage);
 //   - response latency: splitter-presented -> SM is STAGES + 1 cycles;
 //   - the headroom bound: against a stall that never clears the SM is stopped
-//     after EXACTLY STOP_AT + 2 * STAGES + 1 accepted beats, and every one of
-//     them is delivered once the stall clears (an overflow would drop or
-//     duplicate a beat, which the conservation check would catch);
+//     after EXACTLY STOP_AT + 2 * STAGES + 1 + 2 accepted beats -- the FIFO's
+//     bound plus the two entries the far end's presentation register and
+//     skid pop out of it before the stall is seen -- and every one of them is
+//     delivered once the stall clears (an overflow would drop or duplicate a
+//     beat, which the conservation check would catch);
 //   - `idle`: low exactly while a command or a response beat is inside the
 //     link (the forward window after an acceptance, the response window
 //     around a return) and high in between — a read outstanding at the
@@ -66,6 +69,9 @@ constexpr uint32_t kFifoDepth = 16;  // the DUT's default FIFO_DEPTH
 constexpr uint32_t kStopAt = 10;     // the DUT's default STOP_AT
 // The module header's bound: accepted beats before the stall reaches the SM.
 constexpr uint32_t kHeadroomBound = kStopAt + 2u * kStages + 1u;
+// Beats the SM gets accepted against a stall that never clears: the FIFO's
+// bound plus the presentation register and the skid downstream of it.
+constexpr uint32_t kStoppedBeats = kHeadroomBound + 2u;
 static_assert(kHeadroomBound < kFifoDepth,
               "the default parameters must leave the FIFO one short of full");
 
@@ -392,7 +398,7 @@ TEST_CASE("mem_port_link: an interleaved read/write mix under a stalling slave "
     CHECK(b.dut.idle == 1);
 }
 
-TEST_CASE("mem_port_link: forward latency is STAGES + 2 and response latency "
+TEST_CASE("mem_port_link: forward latency is STAGES + 3 and response latency "
           "is STAGES + 1, cycle-exact against a fixed-latency slave",
           "[rtl][mem_port_link]") {
     constexpr int kDelay = 5;
@@ -405,7 +411,7 @@ TEST_CASE("mem_port_link: forward latency is STAGES + 2 and response latency "
     b.quiesce(2000);
     // SM-accept -> splitter-presented.
     REQUIRE(b.last_dn_present_cycle >= 0);
-    CHECK(b.last_dn_present_cycle - t_accept == static_cast<int64_t>(kStages) + 2);
+    CHECK(b.last_dn_present_cycle - t_accept == static_cast<int64_t>(kStages) + 3);
     // The FIXED slave answers `kDelay` after the downstream acceptance, which
     // is the presentation cycle (no waitrequest in this mode).
     REQUIRE(b.last_dn_resp_cycle >= 0);
@@ -433,14 +439,15 @@ TEST_CASE("mem_port_link: a never-stalling slave streams one beat per cycle "
 }
 
 TEST_CASE("mem_port_link: against a stall that never clears the SM is stopped "
-          "after exactly STOP_AT + 2*STAGES + 1 beats, all delivered once it clears",
+          "after exactly STOP_AT + 2*STAGES + 1 + 2 beats, all delivered once it clears",
           "[rtl][mem_port_link]") {
     Bench b(false, 3, 100);  // STORM at 100 %: waitrequest every cycle
     std::mt19937 rng(0x5EEDu);
     std::vector<WriteRec> recs;
     for (uint32_t i = 0; i < 5; i++) recs.push_back(make_write(rng, line_addr(i)));
     // Stream bursts until the stale stop reaches the master: the count of
-    // accepted beats at that point is the header's bound, exactly.
+    // accepted beats at that point is the FIFO's bound plus the two entries
+    // the presentation register and the skid took out of it, exactly.
     uint32_t accepted = 0;
     size_t r = 0;
     int held_beat = 0;
@@ -450,7 +457,7 @@ TEST_CASE("mem_port_link: against a stall that never clears the SM is stopped "
         if (got < kBeats) { held_beat = got; break; }
     }
     REQUIRE(r < recs.size());
-    CHECK(accepted == kHeadroomBound);
+    CHECK(accepted == kStoppedBeats);
     CHECK(b.dn_cmds_accepted == 0u);
     CHECK(b.dut.up_waitrequest == 1);
     CHECK(b.dut.idle == 0);
@@ -474,11 +481,12 @@ TEST_CASE("mem_port_link: idle is low exactly while a command or a response "
     b.issue_read(line_addr(7));
     // The acceptance edge is the capture edge: no gap.
     CHECK(b.dut.idle == 0);
-    // Forward window: rank 0, rank 1, the far capture, the FIFO head — until
-    // the slave takes the command. STAGES + 2 cycles.
+    // Forward window: rank 0, rank 1, the far capture, the FIFO head, the
+    // presentation register — until the slave takes the command. STAGES + 3
+    // cycles.
     int low = 0;
     for (int guard = 0; guard < 200 && !b.dut.idle; guard++) { b.tick(); low++; }
-    CHECK(low == static_cast<int>(kStages + 2));
+    CHECK(low == static_cast<int>(kStages + 3));
     // Between the splitter's acceptance and its response nothing is inside
     // the link: the outstanding read is the splitter's ticket (and the SM's
     // MSHR), not this link's, so idle is HIGH for the slave's delay.

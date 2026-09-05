@@ -18,14 +18,14 @@
 //   up_* (slave, the SM's master) ──rank0──rank1──…──> [mem_port_link_far]
 //        ▲                                                │  capture rank,
 //        │ up_waitrequest = bwd rank STAGES-1             │  command FIFO,
-//        └────────────────── bwd ranks <── stop_q ────────┘  stop flag,
-//   up_readdatavalid <── resp ranks <── resp_*_q ─────────┘  resp capture
+//        └────────────────── bwd ranks <── stop_q ────────┘  skid + presentation,
+//   up_readdatavalid <── resp ranks <── resp_*_q ─────────┘  stop flag, resp capture
 //
 //   - FORWARD: rank 0 captures the SM's command on the cycle the SM sees
 //     `!up_waitrequest` (the acceptance edge — the same edge the SM's
 //     transport advances on), then STAGES-1 pure ranks, then the far end's
-//     capture rank and FIFO. Forward latency SM-accept → splitter-presented
-//     is STAGES + 2 cycles.
+//     capture rank, FIFO and presentation register. Forward latency
+//     SM-accept → splitter-presented is STAGES + 3 cycles.
 //   - BACKWARD: the far end's registered `stop_q` through STAGES pure ranks;
 //     the last rank IS `up_waitrequest`. The SM sees a stop STAGES + 1
 //     cycles after the FIFO occupancy that raised it.
@@ -41,9 +41,11 @@
 //     FIFO_DEPTH >= STOP_AT + 2 * STAGES + 1        (elaboration-guarded)
 //
 // so `push` while full is structurally impossible and every command the SM
-// counts as accepted is accepted. The bound is exact: with the splitter
-// stalled indefinitely the SM is stopped after exactly STOP_AT + 2 * STAGES
-// + 1 accepted commands.
+// counts as accepted is accepted. The bound is exact for the FIFO; the SM
+// itself is stopped after STOP_AT + 2 * STAGES + 1 + 2 accepted commands
+// against a splitter stalled indefinitely, the two extra being the entries
+// the far end's presentation register and skid pop out of the FIFO before
+// the stall is seen (they are downstream of the FIFO and never push back).
 //
 // PLACEMENT CONTRACT. The far end (`u_far`) is pinned with the splitter; the
 // ranks here are left free so a placer can spread them one per die boundary.
@@ -62,7 +64,8 @@
 // and sees near ranks still in reset, i.e. nothing.
 //
 // `far_idle` is the design's drain term: the far end's population (its
-// capture rank, the FIFO, its response capture), ANDed at the `soc_top` seam
+// capture rank, the FIFO, its skid and presentation, its response capture),
+// ANDed at the `soc_top` seam
 // beside the splitter's `idle` into the SM's drain predicates (§6.5 DONE and
 // §4.9.1's ready/drained arms). The near ranks are deliberately NOT in it:
 // they sit on the SM's die, and `soc_top` makes the fold coherent by depth
@@ -109,7 +112,8 @@ module mem_port_link #(
     // Drain terms (COMBINATIONAL over registered occupancy). `idle` is the
     // whole link, spanning both dies -- the testbench's observable, not a
     // design term. `far_idle` is the far end alone (its capture rank, its
-    // FIFO, its response capture): the term soc_top's drain fold, evaluated
+    // FIFO, its skid and presentation, its response capture): the term
+    // soc_top's drain fold, evaluated
     // on the far end's die, combines with the SM's own idle pipelined to it
     // (the fold's coherence argument there).
     output logic                             idle,
