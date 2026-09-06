@@ -76,6 +76,8 @@ module mem_port_link_far #(
 
     // Response out (REGISTERED forward: a capture rank, the crossing wire).
     output logic                             resp_valid_q,
+    (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF",
+       shreg_extract = "no", srl_style = "register" *)
     output logic [lsu_pkg::AVL_DATA_W-1:0]   resp_data_q,
 
     // Drain term (COMBINATIONAL over registered occupancy).
@@ -95,6 +97,10 @@ module mem_port_link_far #(
     // Forward capture rank: the crossing lands here.
     // ---------------------------------------------------------------------
     logic               cap_valid_q;
+    // Both capture ranks pinned to fabric flops (the link's rank chains are
+    // SRL-shaped otherwise; see mem_port_link).
+    (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF",
+       shreg_extract = "no", srl_style = "register" *)
     logic [ENTRY_W-1:0] cap_entry_q;
 
     always_ff @(posedge clk) begin

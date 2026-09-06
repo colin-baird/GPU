@@ -142,6 +142,13 @@ module mem_port_link #(
     // Forward ranks
     // ---------------------------------------------------------------------
     logic [STAGES-1:0]              fwd_valid_q;
+    // Pinned to fabric flops in both toolchains: a reset-less, enable-less
+    // rank chain is exactly what a synthesizer folds into a shift-register
+    // primitive (Vivado: one SRL per bit, measured on the response ranks),
+    // which collapses the one-rank-per-boundary placement into a single
+    // cell at one end of the crossing.
+    (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF",
+       shreg_extract = "no", srl_style = "register" *)
     logic [STAGES-1:0][ENTRY_W-1:0] fwd_entry_q;
 
     logic up_accept;
@@ -237,6 +244,8 @@ module mem_port_link #(
     // Response ranks: resp_*_q -> ... -> up_readdatavalid / up_readdata
     // ---------------------------------------------------------------------
     logic [STAGES:0]             rsp_valid;
+    (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF",
+       shreg_extract = "no", srl_style = "register" *)
     logic [STAGES:0][DATA_W-1:0] rsp_data;
     assign rsp_valid[0] = far_resp_valid_q;
     assign rsp_data[0]  = far_resp_data_q;
