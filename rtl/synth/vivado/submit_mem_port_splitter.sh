@@ -12,11 +12,11 @@
 # steer it -- the four per-channel beat FIFOs are `fifo_ram` over
 # `prim_ram_sdp` (`ram_style = block`), so block RAM by intent, with a
 # `Synth 8-7186` grep telling us if a shape fell to flops instead; and
-# (3) the census of the seam's one through-path -- `ch_waitrequest` ->
-# `sk_room` -> `up_waitrequest` is combinational clean through the unit
-# between two boundary pins (the module header's backward-wire contract), so
-# in OOC it is unconstrained and shows up in the unconstrained-endpoint
-# report, not the slack row.
+# (3) the census of the seam's backward path -- `up_waitrequest` is a
+# REGISTERED flop (the input skid's occupancy), so `ch_waitrequest` ->
+# `sk_room` now ends on the unit's own registers and the OOC
+# unconstrained-endpoint census of a boundary-to-boundary through-path
+# should come back EMPTY (it was one path when the stop was combinational).
 #
 # THE TOP IS mem_port_splitter ITSELF (the soc_top precedent): its boundary is
 # already the functional-faces-only set -- an Avalon slave up, NUM_CHANNELS

@@ -129,7 +129,11 @@ unconstrained, so every wire that crosses a die boundary is flop-to-flop and
 the placer can spread the ranks one per boundary. The two host descents from
 the shell (dma_pcis through two `axi_register_slice` stages, ocl through two
 `axi_register_slice_light` stages) are pinned one slice per side of the
-SLR1/SLR0 boundary, the shell's masters being SLR1 logic.
+SLR1/SLR0 boundary, the shell's masters being SLR1 logic. Two further files
+serve the 2-SM placement experiment (`CL_NUM_SMS=2`): `small_shell_cl_pnr_user_2sm_slr2.xdc`
+forces both SMs into SLR2 with the whole seam and control plane in SLR0 and
+constrains nothing inside the die; `small_shell_cl_pnr_user_2sm_slr2_compact.xdc`
+adds a half-die rectangle per SM under the SLR2 pblock.
 
 **Why six.** The 8-SM shape is capacity-bound on the VU47P, not
 crossing-bound: the checkpoint analysis of 2026-09-03 (the verdict register

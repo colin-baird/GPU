@@ -38,10 +38,10 @@
 # reaches SLR0 through its `mem_port_link`: STAGES register ranks per
 # direction between the SM's master face and the pinned far end, so every
 # wire that crosses a die boundary is driven by a flop and consumed by a
-# flop -- the combinational-backward `avl_waitrequest` of the bare seam
-# (the worst path of the free-placement 8-SM round: -6.9 ns, 90 % route,
-# splitter SLR0 to L1 SLR2) is now a registered stop that reaches the SM
-# after the return ranks. Every OTHER wire between an SM and the machine --
+# flop -- the SM's `avl_waitrequest` is a stop registered at the far end
+# that reaches the SM through the return ranks (a bare seam's stop, the
+# worst path of the free-placement 8-SM round at -6.9 ns and 90 % route
+# from SLR0 into an L1 in SLR2, has no rank per boundary to ride). Every OTHER wire between an SM and the machine --
 # launch, loads, preload, flush, inhibit, reset and the barrier grant in;
 # every status plane out -- crosses the same way through the SM's
 # `ctrl_pipe` pair (the 6-SM round's worst placed paths were exactly these:

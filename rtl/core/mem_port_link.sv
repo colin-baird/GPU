@@ -1,10 +1,11 @@
 // mem_port_link — the per-SM pipelined Avalon-MM link at `soc_top`'s port
 // seam (spec §6.8), between an SM's §5.6.1 master face and its
-// `mem_port_splitter`. It turns the seam's combinational-backward
-// `waitrequest` into a REGISTERED backward stop with `STAGES` ranks in each
-// direction, so that every wire between the SM and the splitter is driven
-// by a flop and consumed by a flop — the only crossing shape that closes
-// timing between the dies of a multi-die part (`resources/aws_f2_target.md`).
+// `mem_port_splitter`. It puts `STAGES` register ranks in each direction
+// between the two, one per die boundary, behind a far-end FIFO that absorbs
+// the stale stop, so that every wire between the SM and the splitter is
+// driven by a flop and consumed by a flop with no logic on the crossing —
+// the only crossing shape that closes timing between the dies of a
+// multi-die part (`resources/aws_f2_target.md`).
 //
 // NO SIM COUNTERPART (the `mem_port_splitter` posture). The added latency is
 // a registered divergence from the timing model, and it is UNIFORM: every

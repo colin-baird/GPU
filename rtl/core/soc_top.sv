@@ -43,9 +43,12 @@
 // beat has landed — `mem_transport_idle` alone is the command path's term,
 // not a whole-seam quiet. The fold happens here because
 // `sm_top` is unmodified: it reports its own transport, and this seam reports
-// the transport below it. With the SM's terms arriving through a pipe, the
-// fold is made coherent by depth: the outbound pipe is exactly as deep as
-// the link's forward travel (the argument at the fold below).
+// the transport below it. The seam's terms are registered once before the
+// AND, so every input of the fold is a flop; with the SM's terms arriving
+// through a pipe, the fold is made coherent by depth: the outbound pipe is
+// exactly as deep as the link's forward travel, and the one cycle that
+// depth leaves spare is what the register spends (the argument at the fold
+// below).
 //
 // THE ONE PIECE OF CROSS-SM LOGIC (§4.9.1, §6.8). `gbar_sync_node` joins the
 // grid barrier: every SM's `gbar_ready_q` (all resident warps parked on the grid
@@ -244,24 +247,59 @@ module soc_top #(
     //
     // THE DRAIN FOLD IS EVALUATED AT THE CONTROL-PLANE END, COHERENTLY. The
     // seam's own in-flight terms (the memory link's far end and the splitter,
-    // both on that die) are ANDed live with the SM's pipelined idle terms.
-    // The outbound pipe is exactly as deep as the memory link's forward travel
-    // (both LINK_STAGES + 1), so by the time an SM's idle snapshot arrives,
-    // every command the SM had handed over before that snapshot has reached
-    // the link's far end and is visible to the live terms: a command accepted
-    // at cycle t is in the far capture at t + LINK_STAGES + 1, and an SM idle
-    // at t' was busy through the acceptance of everything it sent, so
-    // idle(t') arriving at t' + LINK_STAGES + 1 finds every such command
-    // already in the far end or beyond (the SM cannot report idle on its own
-    // acceptance cycle: its transport holds the registered command until it
-    // is taken, so the snapshot is at least one cycle later still). Nothing
-    // is ever nowhere. "Forward travel" here is to the far end's capture
-    // rank (STAGES + 1); the splitter's pin sees the command two cycles
-    // later still (the link's STAGES + 3 latency, through the far end's
-    // FIFO and presentation register, both inside far_idle). The depth
-    // equality is the load-bearing coupling: CTL_STAGES is defined AS
-    // LINK_STAGES below, not as a free parameter, so the two cannot drift
-    // apart.
+    // both on that die) are registered once per SM (`seam_far_idle_q`), and
+    // that flop is ANDed with the SM's pipelined idle terms — so every
+    // consumer of the fold (the CSR's settle counter and its quiesce gate,
+    // the sync node's two join arms) reads the seam through a register, never
+    // through the splitter's ticket and counter reductions. The fold is
+    // coherent because the two terms can never both read idle while a
+    // command is anywhere between the SM's transport and the seam's
+    // registered state. Count it for a write's final beat accepted at the
+    // SM's port face in cycle t — the case that binds: a read keeps the SM's
+    // own idle low until its last response beat lands, long after the seam
+    // has seen it (`lsu_mem_if`'s issued-read queue, pushed on the command's
+    // take and popped at the last beat).
+    //
+    //   - The SM's transport holds the registered command (`lsu_mem_if`'s
+    //     `req_valid_q`) until `mem_bus_wrapper` accepts the final beat, and
+    //     `mem_transport_idle` is combinational over that state, so it is low
+    //     through t and can first read idle in t + 1. The outbound pipe is
+    //     CTL_STAGES + 1 ranks deep, so that snapshot stands at the fold in
+    //     t + CTL_STAGES + 2 at the earliest (t + 4 at the default); the
+    //     SM's ready and drained exports are registered once more inside
+    //     `sm_top` and arrive a cycle later still.
+    //   - The link's rank 0 captures the beat on the acceptance edge: it is
+    //     in rank 0 during t + 1, in the last near rank during
+    //     t + LINK_STAGES, and in the far end's capture rank during
+    //     t + LINK_STAGES + 1 (t + 3) — from which cycle on, without a gap,
+    //     it is inside state that `far_idle` or the splitter's `idle` covers
+    //     until the write completes (the far end hands it over on the edge
+    //     the splitter's staging captures it, and the splitter counts it
+    //     posted until the channel's completion pulse).
+    //   - `seam_far_idle_q` in cycle c is the live term of c - 1. On the
+    //     earliest cycle the SM's snapshot can read idle, c = t + CTL_STAGES
+    //     + 2, it reports the seam as of t + LINK_STAGES + 1 — the very cycle
+    //     the beat reached the far capture — and reads busy on every cycle
+    //     after until the write is complete. The AND is low. Nothing is ever
+    //     nowhere.
+    //
+    // The margin is exactly one cycle and the register spends it: a live
+    // seam term could tolerate a snapshot one cycle earlier, a registered one
+    // cannot, and the SM cannot produce one (it never reports idle on its own
+    // acceptance cycle). The depth equality remains the load-bearing
+    // coupling: CTL_STAGES is defined AS LINK_STAGES below, not as a free
+    // parameter, so the two cannot drift apart. "Forward travel" here is to
+    // the far end's capture rank (STAGES + 1); the splitter's pin sees the
+    // command two cycles later still (the link's STAGES + 3 latency, through
+    // the far end's FIFO and presentation register, both inside far_idle).
+    // The register's price is one cycle on the seam's RISING idle: when the
+    // seam is the last thing to go quiet (a posted write's completion pulse
+    // landing after the SM's own terms have arrived), the CSR and the node
+    // see it a cycle later than the live term would show it. A seam term
+    // that reads stale-busy only ever delays a rising level, which every
+    // consumer tolerates: the settle window is a debounce, and the node's
+    // handshake needs only each SM's ready to FALL after a release, which a
+    // conjunction cannot delay.
     //
     // ONE MORE ORDER THE SHARED CHAIN KEEPS: the CSR issues the TMEM zero
     // pulse on the very cycle it releases the machine's reset, and the pulse
@@ -353,7 +391,8 @@ module soc_top #(
     // which only ever REMOVES cycles from a registered level: the node's
     // re-arm handshake needs each SM's ready to fall after a release, and a
     // conjunction cannot delay that fall. The SM terms arrive through the
-    // outbound pipe; the seam terms are live (the fold argument above).
+    // outbound pipe; the seam terms through one register, `seam_far_idle_q`
+    // (the fold argument above).
     logic [NUM_SMS-1:0] smp_gbar_ready_q;        // the SM's ready, pipelined
     logic [NUM_SMS-1:0] smp_gbar_drained_q;      // the SM's drain, pipelined
     logic [NUM_SMS-1:0] smp_mem_transport_idle;  // the SM's transport idle, pipelined
@@ -362,13 +401,28 @@ module soc_top #(
     // The seam's in-flight population on this die: the memory link's far
     // end (its capture rank, FIFO, skid and presentation, and response
     // capture) plus the splitter's staging, tickets and posted-write count.
+    // Both are combinational reductions over registered occupancy; the
+    // register below is the only thing any consumer reads. It resets with
+    // the units it samples (`rst_n`, the far die's reset) and resets to
+    // BUSY: the posture of the outbound pipe's ranks, whose zero reads as
+    // busy on every idle plane, so the fold reports nothing idle before it
+    // has sampled something.
     logic [NUM_SMS-1:0] seam_far_idle;
+    logic [NUM_SMS-1:0] seam_far_idle_q;
     assign seam_far_idle = split_idle & link_far_idle;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            seam_far_idle_q <= '0;
+        end else begin
+            seam_far_idle_q <= seam_far_idle;
+        end
+    end
 
     logic [NUM_SMS-1:0] gbar_ready_join;
     logic [NUM_SMS-1:0] gbar_drained_join;
-    assign gbar_ready_join   = smp_gbar_ready_q   & seam_far_idle;
-    assign gbar_drained_join = smp_gbar_drained_q & seam_far_idle;
+    assign gbar_ready_join   = smp_gbar_ready_q   & seam_far_idle_q;
+    assign gbar_drained_join = smp_gbar_drained_q & seam_far_idle_q;
 
     // The re-exported observability plane is the SM's own ready (the node's
     // input before the fold is the SM-local §4.9.1 predicate, which is what a
@@ -376,7 +430,7 @@ module soc_top #(
     assign gbar_ready_q = smp_gbar_ready_q;
 
     // §6.5's transport term, per SM, with the seam's own transport folded in.
-    assign mem_transport_idle = smp_mem_transport_idle & seam_far_idle;
+    assign mem_transport_idle = smp_mem_transport_idle & seam_far_idle_q;
 
     gbar_sync_node #(
         .NUM_SMS (NUM_SMS)

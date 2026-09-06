@@ -37,7 +37,9 @@ namespace gpu_sim {
 // tick likewise, and turns each crossing into an ordered delay line with the
 // FIFO's own arithmetic: a push at one domain's edge is a head in the other
 // domain after that domain's 2 synchronizer edges + 1 RAM read + 1 capture
-// (`hbm_cdc_latency_cycles`, 4), coincident edges not counting, and the
+// (`hbm_cdc_latency_cycles`, 4 -- the RTL's `fifo_async` now takes one
+// more destination edge for its registered non-empty term, a standing
+// divergence until the model is realigned), coincident edges not counting, and the
 // heads that follow sustain one per destination cycle. The +0..1 cycle of
 // phase the RTL shows per crossing therefore falls out of the edge
 // arithmetic rather than being a knob.

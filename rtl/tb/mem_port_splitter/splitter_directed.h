@@ -17,9 +17,12 @@
 // WHAT THE BENCH CHECKS ON EVERY CYCLE OF EVERY SCENARIO (so a scenario only
 // has to CREATE a situation, never to remember to check it):
 //
-//   - `up_waitrequest` as an EXACT equality against a shadow of target-skid
-//     room and the write-admission gate — a spurious stall and a missing stall
-//     both fail (§5.6.1, §6.8's admission gate).
+//   - `up_waitrequest` as an EXACT equality against a shadow of the INPUT
+//     SKID — the one-entry slot behind the unit's REGISTERED stop, occupied
+//     exactly when a beat taken at the face was refused by the admission rule
+//     (target-skid room, the write-admission gate) evaluated on the beat at
+//     hand — so a spurious stall, a missing stall and a stall on the wrong
+//     cycle all fail (§5.6.1, §6.8's admission gate, §4.7's registered form).
 //   - every downstream command against the record upstream handed over for that
 //     channel: fields unchanged, on the channel its address names, held stable
 //     across a refused cycle, and a write burst's beats contiguous on it
@@ -32,9 +35,12 @@
 //
 // The cycle-exact claims the SVA checker deliberately leaves here are the
 // scenarios below: the presenter's cut-through latency and its work-conserving
-// no-gap rate, the admission gate walked to its bound with reads still flowing
-// past it, and the guaranteed-accept worst case (44 beats buffered on one
-// channel behind an older ticket).
+// no-gap rate, the registered stop's one-cycle lag on both edges (a refused
+// beat parks and the stop rises the cycle after; the parked beat is admitted
+// the cycle its channel frees and the stop falls the cycle after that), the
+// admission gate walked to its bound with reads still flowing past it, and the
+// guaranteed-accept worst case (44 beats buffered on one channel behind an
+// older ticket).
 #pragma once
 
 #include "catch.hpp"
@@ -122,6 +128,14 @@ public:
     std::map<uint32_t, uint8_t> want_mem;
 
     // ---- the shadow of everything the module holds -------------------------
+    // The input skid behind the REGISTERED stop: a beat taken at the face
+    // that the admission rule refused, waiting to be admitted first.
+    bool sh_in_occ = false;
+    bool sh_in_wr = false;
+    uint32_t sh_in_addr = 0;
+    uint32_t sh_in_bc = 0;
+    uint32_t sh_in_be = 0;
+    std::array<uint32_t, kAvlWords> sh_in_data = {};
     uint32_t sh_occ = 0;  // per-channel skid occupancy, one bit each
     std::array<bool, NCH> sh_wr = {};
     std::array<uint32_t, NCH> sh_addr = {};
@@ -130,7 +144,10 @@ public:
     std::array<std::array<uint32_t, kAvlWords>, NCH> sh_data = {};
     std::array<uint32_t, NCH> sh_dn_beat = {};
     std::array<uint32_t, NCH> sh_dn_addr = {};
-    uint32_t sh_up_beat = 0;
+    // The write-burst position AT ADMISSION into a channel skid — the one the
+    // gate and the counter are stated against. (The master's own position is
+    // one beat ahead of it exactly while a beat is parked.)
+    uint32_t sh_adm_beat = 0;
     uint32_t sh_wr_cnt = 0;
 
     // What the pre-edge eval showed this cycle. `last` is the previous tick's,
@@ -295,22 +312,16 @@ public:
     }
 
     // ---- the standing per-cycle checks --------------------------------------
-    bool expect_waitrequest() const {
-        if (!(dut.up_read || dut.up_write)) return false;
-        const int c = channel_of(dut.up_address);
-        const bool occupied = ((sh_occ >> c) & 1u) != 0u;
-        const bool unloading = occupied && ((wait_mask >> c) & 1u) == 0u;
-        const bool room = !occupied || unloading;
-        const bool wr_hold = dut.up_write && sh_up_beat == 0u
-                             && sh_wr_cnt == kMaxOutstandingWr;
-        return !room || wr_hold;
-    }
+    // The stop is a flop: exactly "the input skid holds a beat". Whether the
+    // beat at hand is admitted this cycle is settled in advance().
+    bool expect_waitrequest() const { return sh_in_occ; }
 
     bool shadow_idle() const {
+        if (sh_in_occ) return false;
         if (sh_occ != 0u) return false;
         if (!issue_order.empty()) return false;
         if (sh_wr_cnt != 0u) return false;
-        if (sh_up_beat != 0u) return false;
+        if (sh_adm_beat != 0u) return false;
         return true;
     }
 
@@ -433,39 +444,68 @@ public:
             if (job.beat == kBeats) ch_reads[c].pop_front();
         }
 
-        // The request path's shadow.
-        const int tc = channel_of(dut.up_address);
+        // The request path's shadow: the admission rule (room in the target
+        // skid, the write-admission gate on a new burst's beat 0) evaluated on
+        // the BEAT AT HAND — the parked beat while there is one, else the live
+        // face — in strict order, at most one admission per cycle.
+        const bool bh_valid = sh_in_occ || s.up_cmd;
+        const bool bh_wr = sh_in_occ ? sh_in_wr : (dut.up_write != 0);
+        const uint32_t bh_addr = sh_in_occ ? sh_in_addr : dut.up_address;
+        const int tc = channel_of(bh_addr);
+        const bool occupied = ((sh_occ >> tc) & 1u) != 0u;
+        const bool unloading = occupied && ((wait_mask >> tc) & 1u) == 0u;
+        const bool room = !occupied || unloading;
+        const bool wr_hold = bh_wr && sh_adm_beat == 0u
+                             && sh_wr_cnt == kMaxOutstandingWr;
+        const bool admit = bh_valid && room && !wr_hold;
         for (int c = 0; c < NCH; c++) {
-            const bool load = s.accepted && (c == tc);
+            const bool load = admit && (c == tc);
             const bool unload = (((sh_occ >> c) & 1u) != 0u)
                                 && ((wait_mask >> c) & 1u) == 0u;
             if (load) {
                 sh_occ |= 1u << c;
-                sh_wr[c] = dut.up_write != 0;
-                sh_addr[c] = dut.up_address;
-                sh_bc[c] = dut.up_burstcount;
-                sh_be[c] = dut.up_byteenable;
+                sh_wr[c] = bh_wr;
+                sh_addr[c] = bh_addr;
+                sh_bc[c] = sh_in_occ ? sh_in_bc : dut.up_burstcount;
+                sh_be[c] = sh_in_occ ? sh_in_be : dut.up_byteenable;
                 for (int w = 0; w < kAvlWords; w++) {
-                    sh_data[c][w] = dut.up_writedata[w];
+                    sh_data[c][w] = sh_in_occ ? sh_in_data[static_cast<size_t>(w)]
+                                              : dut.up_writedata[w];
                 }
             } else if (unload) {
                 sh_occ &= ~(1u << c);
             }
         }
 
-        // The upstream burst position and the write counter (§6.8: the count is
-        // of ADMISSIONS — a burst is outstanding from the cycle its first beat
-        // is accepted from the SM).
+        // The input skid: a beat taken at the face but not admitted parks;
+        // the parked beat leaves on admission. A live beat is only ever taken
+        // while the skid is empty (the stop is its occupancy).
+        if (sh_in_occ) {
+            if (admit) sh_in_occ = false;
+        } else if (s.accepted && !admit) {
+            sh_in_occ = true;
+            sh_in_wr = dut.up_write != 0;
+            sh_in_addr = dut.up_address;
+            sh_in_bc = dut.up_burstcount;
+            sh_in_be = dut.up_byteenable;
+            for (int w = 0; w < kAvlWords; w++) {
+                sh_in_data[static_cast<size_t>(w)] = dut.up_writedata[w];
+            }
+        }
+
+        // The admission burst position and the write counter (§6.8: the count
+        // is of ADMISSIONS — a burst is outstanding from the cycle its first
+        // beat is admitted into its channel's skid).
         uint32_t dec = 0;
         for (int c = 0; c < NCH; c++) {
             if (((wc_mask >> c) & 1u) != 0u) dec++;
         }
         REQUIRE(sh_wr_cnt >= dec);
-        const bool admit = s.accepted && dut.up_write && sh_up_beat == 0u;
-        sh_wr_cnt = sh_wr_cnt - dec + (admit ? 1u : 0u);
+        const bool wr_admit = admit && bh_wr && sh_adm_beat == 0u;
+        sh_wr_cnt = sh_wr_cnt - dec + (wr_admit ? 1u : 0u);
         REQUIRE(sh_wr_cnt <= kMaxOutstandingWr);
-        if (s.accepted && dut.up_write) {
-            sh_up_beat = (sh_up_beat + 1u) % static_cast<uint32_t>(kBeats);
+        if (admit && bh_wr) {
+            sh_adm_beat = (sh_adm_beat + 1u) % static_cast<uint32_t>(kBeats);
         }
 
         prev_wait_mask = wait_mask;
@@ -778,8 +818,12 @@ void scenario_head_of_line_order() {
 // A stalled channel must hold its command unchanged and must NOT stall a
 // request bound elsewhere — cross-channel overlap is the entire point of
 // widening. The complementary half is that a SECOND request to the stalled
-// channel is refused: `up_waitrequest` is the target channel's room, not a
-// global busy bit. Both halves are cycle-level claims about the backward wire.
+// channel is taken at the face (the stop is REGISTERED and low) but parks in
+// the input skid, and from the next cycle `up_waitrequest` stands — against
+// whatever the master presents next, even a request bound for an idle
+// channel, because the input skid is strictly ordered — until the stalled
+// channel frees; the stop then falls one cycle after the parked beat is
+// admitted. All of it is cycle-level claims about the backward wire.
 // =========================================================================
 template <typename Dut, int NCH>
 void scenario_route_and_skid_backpressure() {
@@ -806,25 +850,43 @@ void scenario_route_and_skid_backpressure() {
     b.up_cmds_accepted++;
     b.clear_cmd();
 
-    // A SECOND request to channel 0 is refused for as long as the channel
-    // stalls — and the refusal is exactly the skid's, since the write counter
-    // is at zero.
+    // A SECOND request to channel 0 is taken at the face at once — the stop
+    // is low, and a beat presented while it is low is always taken — but its
+    // channel has no room, so it parks in the input skid. The refusal is
+    // exactly the skid's, since the write counter is at zero.
     const uint32_t a0b = line_addr(0, 1, NCH);
     b.set_read(a0b);
+    b.tick();
+    CHECK(b.last.accepted);
+    CHECK_FALSE(b.last.up_wait);
+    b.issue_order.push_back(a0b);
+    b.up_cmds_accepted++;
+    // From the next cycle `up_waitrequest` stands for as long as channel 0
+    // stalls, and it refuses a THIRD request bound for the IDLE channel 1:
+    // the parked beat is admitted before any live beat, so nothing is
+    // admitted past it — channel 1 stays empty throughout.
+    const uint32_t a1b = line_addr(1, 1, NCH);
+    b.set_read(a1b);
     for (int i = 0; i < 24; i++) {
         b.tick();
         CHECK_FALSE(b.last.accepted);
-        CHECK(b.dut.up_waitrequest == 1);
+        CHECK(b.last.up_wait);
+        CHECK((b.last.read_bits & 2u) == 0u);
     }
-    // Releasing the channel takes the standing command and then the held one.
+    CHECK(b.ch_cmds[0] == 0u);
+    // Releasing the channel at cycle R takes the standing command downstream
+    // at R and admits the parked one into the freed slot on that same cycle;
+    // the stop falls at R+1, and the held third request is taken at R+1.
     b.wait_mask = 0;
-    bool taken = false;
-    for (int i = 0; i < 8 && !taken; i++) {
-        b.tick();
-        if (b.last.accepted) taken = true;
-    }
-    CHECK(taken);
-    b.issue_order.push_back(a0b);
+    b.tick();
+    CHECK_FALSE(b.last.accepted);
+    CHECK(b.last.up_wait);
+    CHECK(b.ch_cmds[0] == 1u);
+    b.tick();
+    CHECK(b.last.accepted);
+    CHECK_FALSE(b.last.up_wait);
+    CHECK((b.last.read_bits & 1u) == 1u);
+    b.issue_order.push_back(a1b);
     b.up_cmds_accepted++;
     b.clear_cmd();
 
@@ -839,7 +901,7 @@ void scenario_route_and_skid_backpressure() {
     b.quiesce(4000);
     CHECK(b.dut.idle == 1);
     CHECK(b.issue_order.empty());
-    CHECK(b.presented_beats == 3u * static_cast<uint64_t>(kBeats));
+    CHECK(b.presented_beats == 4u * static_cast<uint64_t>(kBeats));
     // Conservation: every accepted upstream command left on exactly one
     // channel, and every enabled byte reached the channel its address named.
     uint64_t down = 0;
@@ -858,11 +920,14 @@ void scenario_route_and_skid_backpressure() {
 //   (b) READS ARE UNAFFECTED — the gate is a write-admission gate, and a read
 //       offered with the counter AT the bound is taken and returned normally.
 //       This is the arm the smoke sweep does not check;
-//   (c) at the bound a NEW burst's beat 0 is refused, and stays refused while
-//       completions are withheld, with `idle` low throughout;
+//   (c) at the bound a NEW burst's beat 0 is taken at the face (the stop is
+//       REGISTERED and low) but not admitted: it parks in the input skid,
+//       uncounted, and from the next cycle the stop stands against beat 1 for
+//       as long as completions are withheld, with `idle` low throughout;
 //   (d) a burst already streaming is never refused by the gate: an Avalon burst
 //       cannot be abandoned, so beats 1..3 of the burst admitted AT the bound
-//       must be taken.
+//       must be taken — beat 1 the cycle the stop falls, the rest one per
+//       cycle behind it.
 // =========================================================================
 template <typename Dut, int NCH>
 void scenario_write_gate_bound() {
@@ -901,38 +966,59 @@ void scenario_write_gate_bound() {
     CHECK(b.issue_order.empty());
     CHECK(b.sh_wr_cnt == kMaxOutstandingWr);
 
-    // (c) The next burst's FIRST beat is refused, and the refusal is the gate's:
-    // every channel is idle and every slot empty, so there is no skid excuse.
+    // (c) The next burst's FIRST beat is taken at the face — the stop is low —
+    // but the gate refuses to admit it, so it parks in the input skid and the
+    // counter does not move. The refusal is the gate's: every channel is idle
+    // and every slot empty, so there is no skid excuse. From the next cycle
+    // the stop stands against beat 1, which the master now holds, for as long
+    // as completions are withheld; nothing reaches a channel meanwhile.
     const WriteRec blocked = make_write(rng, line_addr(0, 99, NCH));
     b.set_write_beat(blocked, 0);
+    b.tick();
+    REQUIRE(b.last.accepted);
+    REQUIRE_FALSE(b.last.up_wait);
+    b.note_written(blocked, 0);
+    b.up_cmds_accepted++;
+    CHECK(b.sh_wr_cnt == kMaxOutstandingWr);
+    b.set_write_beat(blocked, 1);
     for (int i = 0; i < 40; i++) {
         b.tick();
         REQUIRE_FALSE(b.last.accepted);
-        REQUIRE(b.dut.up_waitrequest == 1);
+        REQUIRE(b.last.up_wait);
         REQUIRE_FALSE(b.last.idle);
+        REQUIRE(b.last.write_bits == 0u);
     }
+    CHECK(b.sh_wr_cnt == kMaxOutstandingWr);
 
-    // Releasing ONE completion drops the count to MAX-1 and the burst is
-    // admitted.
+    // Releasing ONE completion at cycle P drops the count to MAX-1 at P's
+    // edge (the counter is registered, so the parked beat 0 is still held at
+    // P); beat 0 is admitted from the input skid at P+1 and counted, back at
+    // the bound; the stop falls at P+2 and beat 1 is taken then, with beat 0
+    // standing on its channel.
     int completed = -1;
     for (int c = 0; c < NCH && completed < 0; c++) {
         if (b.wr_owed[c] != 0u) completed = c;
     }
     REQUIRE(completed >= 0);
     b.complete_write(completed);
-    bool admitted = false;
-    for (int i = 0; i < 16 && !admitted; i++) {
-        b.tick();
-        if (b.last.accepted) admitted = true;
-    }
-    CHECK(admitted);
-    b.note_written(blocked, 0);
+    b.tick();
+    REQUIRE_FALSE(b.last.accepted);
+    REQUIRE(b.last.up_wait);
+    b.tick();
+    REQUIRE_FALSE(b.last.accepted);
+    REQUIRE(b.last.up_wait);
+    b.tick();
+    REQUIRE(b.last.accepted);
+    REQUIRE_FALSE(b.last.up_wait);
+    REQUIRE((b.last.write_bits & 1u) == 1u);
+    b.note_written(blocked, 1);
     b.up_cmds_accepted++;
     CHECK(b.sh_wr_cnt == kMaxOutstandingWr);
 
-    // (d) The rest of the burst goes through with the counter AT the bound: a
-    // gate that tested the counter without the beat-0 term would deadlock here.
-    for (int beat = 1; beat < kBeats; beat++) {
+    // (d) The rest of the burst goes through with the counter AT the bound, one
+    // beat per cycle: a gate that tested the counter without the beat-0 term
+    // would deadlock here.
+    for (int beat = 2; beat < kBeats; beat++) {
         b.set_write_beat(blocked, beat);
         b.tick();
         REQUIRE(b.last.accepted);

@@ -33,7 +33,7 @@
 //                           counter's $clog2(MAX+1) width stops bounding it and
 //                           a channel that never completes wraps the count
 //                           instead of becoming visible backpressure (§6.8).
-//   MUT_ADMIT_EVERY_BEAT    The counter counts every accepted write BEAT rather
+//   MUT_ADMIT_EVERY_BEAT    The counter counts every admitted write BEAT rather
 //                           than the burst's admission, so it reaches the bound
 //                           after a quarter of the bursts it is sized for. The
 //                           gate still works — it just fires against the wrong
@@ -65,7 +65,7 @@ module mem_port_splitter_mut #(
     // with a reorder core that never reorders).
     parameter int unsigned NUM_CHANNELS = 4,
 
-    // Channel = up_address[CH_SEL_LSB +: $clog2(NUM_CHANNELS)]. The default
+    // Channel = address[CH_SEL_LSB +: $clog2(NUM_CHANNELS)]. The default
     // 29 is the 512 MB slicing of the deployment target's channel map; a
     // simulation build sets it low enough that ordinary kernels span channels.
     parameter int unsigned CH_SEL_LSB = 29,
@@ -94,9 +94,10 @@ module mem_port_splitter_mut #(
     input  logic [lsu_pkg::AVL_DATA_W-1:0]                   up_writedata,
     input  logic [lsu_pkg::AVL_BE_W-1:0]                     up_byteenable,
 
-    // Backward control out (COMBINATIONAL: producer = this module, consumer =
-    // the SM's `mem_bus_wrapper`; asserted = this cycle's command or beat is
-    // refused and must be held).
+    // Backward control out (REGISTERED backward: a flop — "the input skid
+    // holds a beat" — consumed by the SM's `mem_bus_wrapper` or the link's
+    // far end; asserted = this cycle's command or beat is refused and must be
+    // held. Low means the beat presented this cycle IS taken.)
     output logic                                             up_waitrequest,
 
     // Response out (REGISTERED forward, guaranteed-accept: Avalon-MM has no
@@ -205,33 +206,70 @@ module mem_port_splitter_mut #(
     genvar gc;
 
     // =====================================================================
-    // Request path: address decode, per-channel skid, upstream admission
+    // Request path: the input skid, the beat at hand, address decode,
+    // admission, the per-channel skids
     // =====================================================================
 
-    // The channel-select field. At NUM_CHANNELS = 1 the decode is a constant,
-    // which is what keeps the degenerate build's logic identical in shape.
-    logic [CH_W-1:0] up_ch;
+    // The one-entry input skid behind the registered stop. Holds the beat
+    // taken from the face during the stop's one-cycle lag, and is the whole
+    // of `up_waitrequest`.
+    logic              in_valid_q;
+    logic              in_write_q;
+    logic [ADDR_W-1:0] in_addr_q;
+    logic [BC_W-1:0]   in_bc_q;
+    logic [DATA_W-1:0] in_data_q;
+    logic [BE_W-1:0]   in_be_q;
+
+    assign up_waitrequest = in_valid_q;
+
+    // A beat on the live face while the stop is low IS taken this cycle: it
+    // either admits straight through or parks in the input skid.
+    logic up_cmd;
+    logic up_accept;
+    assign up_cmd    = up_read || up_write;
+    assign up_accept = up_cmd && !in_valid_q;
+
+    // The beat at hand: the parked beat while there is one (strict order),
+    // else the live face.
+    logic              bh_valid;
+    logic              bh_write;
+    logic [ADDR_W-1:0] bh_addr;
+    logic [BC_W-1:0]   bh_bc;
+    logic [DATA_W-1:0] bh_data;
+    logic [BE_W-1:0]   bh_be;
+
+    assign bh_valid = in_valid_q || up_cmd;
+    assign bh_write = in_valid_q ? in_write_q : up_write;
+    assign bh_addr  = in_valid_q ? in_addr_q  : up_address;
+    assign bh_bc    = in_valid_q ? in_bc_q    : up_burstcount;
+    assign bh_data  = in_valid_q ? in_data_q  : up_writedata;
+    assign bh_be    = in_valid_q ? in_be_q    : up_byteenable;
+
+    // The channel-select field of the beat at hand. At NUM_CHANNELS = 1 the
+    // decode is a constant, which is what keeps the degenerate build's logic
+    // identical in shape.
+    logic [CH_W-1:0] bh_ch;
     generate
     if (NUM_CHANNELS > 1) begin : g_ch_decode
 `ifdef MUT_CH_DECODE_SHIFT
-        assign up_ch = up_address[CH_SEL_LSB + 1 +: CH_W];
+        assign bh_ch = bh_addr[CH_SEL_LSB + 1 +: CH_W];
 `else
-        assign up_ch = up_address[CH_SEL_LSB +: CH_W];
+        assign bh_ch = bh_addr[CH_SEL_LSB +: CH_W];
 `endif
     end else begin : g_ch_decode_single
-        assign up_ch = '0;
+        assign bh_ch = '0;
     end
     endgenerate
 
     // One-hot of the target channel. Everything downstream selects by masking
     // with this rather than by indexing, so the degenerate single-channel
     // build needs no special case anywhere else.
-    logic [NUM_CHANNELS-1:0] up_ch_oh;
+    logic [NUM_CHANNELS-1:0] bh_ch_oh;
     generate
     for (gc = 0; gc < NUM_CHANNELS; gc++) begin : g_ch_oh
         localparam int unsigned GC_I  = gc;
         localparam logic [CH_W-1:0] GC_ID = GC_I[CH_W-1:0];
-        assign up_ch_oh[gc] = (up_ch == GC_ID);
+        assign bh_ch_oh[gc] = (bh_ch == GC_ID);
     end
     endgenerate
 
@@ -245,34 +283,62 @@ module mem_port_splitter_mut #(
     logic [NUM_CHANNELS-1:0]                sk_accept;
     logic [NUM_CHANNELS-1:0]                sk_load;
 
-    // Upstream write-burst position. Only the beat at position zero is a NEW
-    // burst, which is what the admission gate tests: a burst already streaming
-    // must be allowed to finish (an Avalon burst cannot be abandoned).
+    // Write-burst position AT ADMISSION. Only the beat at position zero is a
+    // NEW burst, which is what the admission gate tests: a burst already
+    // streaming must be allowed to finish (an Avalon burst cannot be
+    // abandoned). Because admission order is strict, the beat at hand —
+    // parked or live — is always the beat at this position.
     logic [BEAT_W-1:0]   up_beat_q;
     logic [WR_CNT_W-1:0] wr_out_q;
 
-    logic up_cmd;
     logic sk_room;
     logic wr_hold;
-    logic up_accept;
+    logic bh_admit;
+    logic in_load;
 
-    assign up_cmd  = up_read || up_write;
     // Room in the TARGET channel's skid: it is empty, or it unloads this
-    // cycle. A request bound elsewhere is unaffected by a stalled channel.
+    // cycle. A beat bound elsewhere is unaffected by a stalled channel.
 `ifdef MUT_SKID_ROOM_ANY
-    assign sk_room = |(~sk_valid_q | sk_accept);
+    assign sk_room  = |(~sk_valid_q | sk_accept);
 `else
-    assign sk_room = |(up_ch_oh & (~sk_valid_q | sk_accept));
+    assign sk_room  = |(bh_ch_oh & (~sk_valid_q | sk_accept));
 `endif
 `ifdef MUT_NO_WR_HOLD
-    assign wr_hold = 1'b0;
+    assign wr_hold  = 1'b0;
 `else
-    assign wr_hold = up_write && (up_beat_q == '0) && (wr_out_q == WR_MAX);
+    assign wr_hold  = bh_write && (up_beat_q == '0) && (wr_out_q == WR_MAX);
 `endif
 
-    assign up_waitrequest = up_cmd && (!sk_room || wr_hold);
-    assign up_accept      = up_cmd && !up_waitrequest;
-    assign sk_load        = {NUM_CHANNELS{up_accept}} & up_ch_oh;
+    assign bh_admit = bh_valid && sk_room && !wr_hold;
+    assign sk_load  = {NUM_CHANNELS{bh_admit}} & bh_ch_oh;
+    // A live beat taken but not admitted parks; a parked beat leaves on
+    // admission. The two never coincide: while the skid is occupied the live
+    // face is not taken.
+    assign in_load  = up_accept && !bh_admit;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            in_valid_q <= 1'b0;
+            in_write_q <= 1'b0;
+        end else if (in_load) begin
+            in_valid_q <= 1'b1;
+            in_write_q <= up_write;
+        end else if (bh_admit) begin
+            in_valid_q <= 1'b0;
+        end
+    end
+
+    // no-reset: the input-skid payload is only consumed while in_valid_q
+    // (reset above) is set, and every capture loads it in full. A capture can
+    // only fire while the slot is empty, so a held entry is never overwritten.
+    always_ff @(posedge clk) begin
+        if (in_load) begin
+            in_addr_q <= up_address;
+            in_bc_q   <= up_burstcount;
+            in_data_q <= up_writedata;
+            in_be_q   <= up_byteenable;
+        end
+    end
 
     generate
     for (gc = 0; gc < NUM_CHANNELS; gc++) begin : g_channel
@@ -294,7 +360,7 @@ module mem_port_splitter_mut #(
                 sk_write_q[gc] <= 1'b0;
             end else if (sk_load[gc]) begin
                 sk_valid_q[gc] <= 1'b1;
-                sk_write_q[gc] <= up_write;
+                sk_write_q[gc] <= bh_write;
             end else if (sk_accept[gc]) begin
                 sk_valid_q[gc] <= 1'b0;
             end
@@ -306,10 +372,10 @@ module mem_port_splitter_mut #(
         // held entry is never overwritten.
         always_ff @(posedge clk) begin
             if (sk_load[gc]) begin
-                sk_addr_q[gc] <= up_address;
-                sk_bc_q[gc]   <= up_burstcount;
-                sk_data_q[gc] <= up_writedata;
-                sk_be_q[gc]   <= up_byteenable;
+                sk_addr_q[gc] <= bh_addr;
+                sk_bc_q[gc]   <= bh_bc;
+                sk_data_q[gc] <= bh_data;
+                sk_be_q[gc]   <= bh_be;
             end
         end
     end
@@ -318,7 +384,7 @@ module mem_port_splitter_mut #(
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             up_beat_q <= '0;
-        end else if (up_accept && up_write) begin
+        end else if (bh_admit && bh_write) begin
             up_beat_q <= (up_beat_q == BEAT_LAST) ? '0 : up_beat_q + BEAT_ONE;
         end
     end
@@ -327,7 +393,7 @@ module mem_port_splitter_mut #(
     // The issue-order record (I1)
     // =====================================================================
     logic rd_accept;
-    assign rd_accept = up_accept && up_read;
+    assign rd_accept = bh_admit && !bh_write;
 
     logic            tk_head_valid_q;
     logic [CH_W-1:0] tk_head_data_q;
@@ -346,7 +412,7 @@ module mem_port_splitter_mut #(
         .clk          (clk),
         .rst_n        (rst_n),
         .push         (rd_accept),
-        .push_data    (up_ch),
+        .push_data    (bh_ch),
         .head_valid_q (tk_head_valid_q),
         .head_data_q  (tk_head_data_q),
         .full_q       (tk_full_q),
@@ -463,9 +529,9 @@ module mem_port_splitter_mut #(
     // =====================================================================
     logic wr_admit;
 `ifdef MUT_ADMIT_EVERY_BEAT
-    assign wr_admit = up_accept && up_write;
+    assign wr_admit = bh_admit && bh_write;
 `else
-    assign wr_admit = up_accept && up_write && (up_beat_q == '0);
+    assign wr_admit = bh_admit && bh_write && (up_beat_q == '0);
 `endif
 
     // Completion pulses may coincide across channels, so the decrement is a
@@ -505,11 +571,11 @@ module mem_port_splitter_mut #(
     // The drain observable (I4) — combinational over registered state only
     // =====================================================================
 `ifdef MUT_IDLE_NO_WR
-    assign idle = (sk_valid_q == '0) && !tk_head_valid_q
+    assign idle = !in_valid_q && (sk_valid_q == '0) && !tk_head_valid_q
                   && !pres_valid_q && (up_beat_q == '0);
 `else
-    assign idle = (sk_valid_q == '0) && !tk_head_valid_q && (wr_out_q == '0)
-                  && !pres_valid_q && (up_beat_q == '0);
+    assign idle = !in_valid_q && (sk_valid_q == '0) && !tk_head_valid_q
+                  && (wr_out_q == '0) && !pres_valid_q && (up_beat_q == '0);
 `endif
 
 endmodule

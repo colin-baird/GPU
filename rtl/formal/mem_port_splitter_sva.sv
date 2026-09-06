@@ -30,8 +30,12 @@
 //     byte-enables all ones, every downstream command output held unchanged
 //     across a cycle its `ch_waitrequest` refused, and — the one backward wire
 //     the SM sees — `up_waitrequest` as an EXACT equality against the checker's
-//     own shadow of target-skid room and the write-admission gate, so a
-//     spurious stall and a missing stall both fail.
+//     own shadow of the INPUT SKID: the one-entry slot behind the unit's
+//     REGISTERED stop, occupied exactly when a beat taken at the face was
+//     refused by the admission rule (target-slot room, the write-admission
+//     gate) evaluated on the beat at hand, and emptied when that beat is
+//     admitted. A spurious stall and a missing stall both fail, and so does
+//     a stop that arrives on the wrong cycle.
 //   * THE WRITE COUNTER at the seam (§6.8): incremented at upstream ADMISSION —
 //     the burst's first accepted beat — decremented by the per-channel
 //     completion pulses, never above `MAX_OUTSTANDING_WR` (which is the gate's
@@ -43,11 +47,14 @@
 //     no-gap half the drain fold rests on: a cycle with an upstream acceptance
 //     is followed by a cycle with `idle` low.
 //
-// The checker reads NO internal state. Its shadows — skid occupancy and payload,
-// the ticket queue, the per-channel beat queues, the write counter, the two beat
-// positions — are derived from the two port faces alone, so this is an
-// independent statement of the contract rather than a transcription of the
-// implementation.
+// The checker reads NO internal state, though its input-skid and admission
+// shadows are a transcription of the unit's own admission rule (an error
+// both share is caught only by the face-only properties and the directed
+// cycle claims, not by the exactness property). Its shadows — input-skid and channel-slot
+// occupancy and payload, the ticket queue, the per-channel beat queues, the
+// write counter, the face and admission burst positions — are derived from the
+// two port faces alone, so this is an independent statement of the contract
+// rather than a transcription of the implementation.
 //
 // a_* are ASSUMPTIONS on the drivers: the by-construction legalities the unit's
 // header declares and deliberately leaves unguarded. p_* are the unit's
@@ -114,35 +121,64 @@ module mem_port_splitter_sva #(
     // =====================================================================
     logic up_cmd;
     logic up_accept;
-    logic rd_accept;
     assign up_cmd    = up_read || up_write;
+    // Face acceptance: the beat the master counts as taken. The unit's
+    // obligation is that this beat is then in a channel slot or in the input
+    // skid from the next cycle on.
     assign up_accept = up_cmd && !up_waitrequest;
-    assign rd_accept = up_accept && up_read;
 
-    // The channel the address names. The degenerate single-channel build has no
-    // select field at all, so the decode is a constant there — the same shape
-    // the unit's own elaboration takes.
-    logic [CH_W-1:0] up_ch;
+    // =====================================================================
+    // Shadow of the input skid — the one-entry slot behind the REGISTERED
+    // stop. Loaded on a face acceptance the admission rule refused, emptied
+    // when its beat is admitted; its occupancy IS the expected stop.
+    // =====================================================================
+    logic              sh_in_occ_q;
+    logic              sh_in_wr_q;
+    logic [ADDR_W-1:0] sh_in_addr_q;
+    logic [BC_W-1:0]   sh_in_bc_q;
+    logic [DATA_W-1:0] sh_in_data_q;
+    logic [BE_W-1:0]   sh_in_be_q;
+
+    // The beat at hand: the parked beat while there is one, else the live
+    // face — the strict order the contract states.
+    logic              sh_bh_valid;
+    logic              sh_bh_wr;
+    logic [ADDR_W-1:0] sh_bh_addr;
+    logic [BC_W-1:0]   sh_bh_bc;
+    logic [DATA_W-1:0] sh_bh_data;
+    logic [BE_W-1:0]   sh_bh_be;
+    assign sh_bh_valid = sh_in_occ_q || up_cmd;
+    assign sh_bh_wr    = sh_in_occ_q ? sh_in_wr_q   : up_write;
+    assign sh_bh_addr  = sh_in_occ_q ? sh_in_addr_q : up_address;
+    assign sh_bh_bc    = sh_in_occ_q ? sh_in_bc_q   : up_burstcount;
+    assign sh_bh_data  = sh_in_occ_q ? sh_in_data_q : up_writedata;
+    assign sh_bh_be    = sh_in_occ_q ? sh_in_be_q   : up_byteenable;
+
+    // The channel the beat at hand names. The degenerate single-channel build
+    // has no select field at all, so the decode is a constant there — the
+    // same shape the unit's own elaboration takes.
+    logic [CH_W-1:0] sh_bh_ch;
     generate
     if (NUM_CHANNELS > 1) begin : g_sva_decode
-        assign up_ch = up_address[CH_SEL_LSB +: CH_W];
+        assign sh_bh_ch = sh_bh_addr[CH_SEL_LSB +: CH_W];
     end else begin : g_sva_decode_single
-        assign up_ch = '0;
+        assign sh_bh_ch = '0;
     end
     endgenerate
 
-    logic [NUM_CHANNELS-1:0] up_ch_oh;
+    logic [NUM_CHANNELS-1:0] sh_bh_ch_oh;
     always_comb begin
         for (int unsigned i = 0; i < NUM_CHANNELS; i++) begin
-            up_ch_oh[i] = (int'(up_ch) == int'(i));
+            sh_bh_ch_oh[i] = (int'(sh_bh_ch) == int'(i));
         end
     end
 
     // =====================================================================
-    // Shadow of the request path: one 1-deep slot per channel, loaded on an
-    // upstream acceptance bound for that channel and unloaded on a downstream
-    // acceptance. Occupancy is counted from the two faces' handshakes; nothing
-    // about the unit's own skid registers enters here.
+    // Shadow of the channel slots: one 1-deep slot per channel, loaded when
+    // the beat at hand is admitted for that channel and unloaded on a
+    // downstream acceptance. Occupancy is counted from the two faces'
+    // handshakes and the checker's own admission rule; nothing about the
+    // unit's own registers enters here.
     // =====================================================================
     logic [NUM_CHANNELS-1:0]               sh_occ_q;
     logic [NUM_CHANNELS-1:0]               sh_wr_q;
@@ -154,11 +190,61 @@ module mem_port_splitter_sva #(
     // A downstream acceptance, as the checker models it: the slot holds a
     // command and the channel did not refuse it this cycle.
     logic [NUM_CHANNELS-1:0] sh_dn_accept;
-    logic [NUM_CHANNELS-1:0] sh_load;
     always_comb begin
         for (int unsigned c = 0; c < NUM_CHANNELS; c++) begin
             sh_dn_accept[c] = sh_occ_q[c] && !ch_waitrequest[c];
-            sh_load[c]      = up_accept && up_ch_oh[c];
+        end
+    end
+
+    // The admission rule, evaluated on the beat at hand over the checker's
+    // own shadows: room in the target slot (empty, or unloading this cycle)
+    // and the write-admission gate on a new burst's beat 0. The two burst
+    // positions and the counter it reads are kept below.
+    logic [31:0] sh_adm_beat_q;
+    logic [31:0] sh_wr_cnt_q;
+    logic sh_room;
+    logic sh_wr_hold;
+    logic sh_admit;
+    logic sh_rd_admit;
+    logic sh_in_load;
+    always_comb begin
+        sh_room = 1'b0;
+        for (int unsigned c = 0; c < NUM_CHANNELS; c++) begin
+            if (sh_bh_ch_oh[c] && (!sh_occ_q[c] || sh_dn_accept[c])) sh_room = 1'b1;
+        end
+        sh_wr_hold = sh_bh_wr && (sh_adm_beat_q == 32'd0)
+                     && (int'(sh_wr_cnt_q) == WR_MAX_I);
+    end
+    assign sh_admit    = sh_bh_valid && sh_room && !sh_wr_hold;
+    assign sh_rd_admit = sh_admit && !sh_bh_wr;
+    // A beat taken at the face but not admitted parks in the input skid.
+    assign sh_in_load  = up_accept && !sh_admit;
+
+    logic [NUM_CHANNELS-1:0] sh_load;
+    always_comb begin
+        for (int unsigned c = 0; c < NUM_CHANNELS; c++) begin
+            sh_load[c] = sh_admit && sh_bh_ch_oh[c];
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            sh_in_occ_q <= 1'b0;
+            sh_in_wr_q  <= 1'b0;
+        end else if (sh_in_load) begin
+            sh_in_occ_q <= 1'b1;
+            sh_in_wr_q  <= up_write;
+        end else if (sh_admit) begin
+            sh_in_occ_q <= 1'b0;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (sh_in_load) begin
+            sh_in_addr_q <= up_address;
+            sh_in_bc_q   <= up_burstcount;
+            sh_in_data_q <= up_writedata;
+            sh_in_be_q   <= up_byteenable;
         end
     end
 
@@ -170,7 +256,7 @@ module mem_port_splitter_sva #(
             for (int unsigned c = 0; c < NUM_CHANNELS; c++) begin
                 if (sh_load[c]) begin
                     sh_occ_q[c] <= 1'b1;
-                    sh_wr_q[c]  <= up_write;
+                    sh_wr_q[c]  <= sh_bh_wr;
                 end else if (sh_dn_accept[c]) begin
                     sh_occ_q[c] <= 1'b0;
                 end
@@ -181,16 +267,21 @@ module mem_port_splitter_sva #(
     always_ff @(posedge clk) begin
         for (int unsigned c = 0; c < NUM_CHANNELS; c++) begin
             if (sh_load[c]) begin
-                sh_addr_q[c] <= up_address;
-                sh_bc_q[c]   <= up_burstcount;
-                sh_data_q[c] <= up_writedata;
-                sh_be_q[c]   <= up_byteenable;
+                sh_addr_q[c] <= sh_bh_addr;
+                sh_bc_q[c]   <= sh_bh_bc;
+                sh_data_q[c] <= sh_bh_data;
+                sh_be_q[c]   <= sh_bh_be;
             end
         end
     end
 
-    // The upstream burst position, from the acceptances alone: beat 0 of a
-    // burst is a NEW burst, every other beat belongs to one already streaming.
+    // Two burst positions. The FACE position is the master's view, from the
+    // face acceptances alone — the assumptions on the master are stated
+    // against it. The ADMISSION position advances when a write beat is
+    // admitted into a channel slot — the gate and the counter are stated
+    // against it, because a beat 0 taken during the stop's lag waits in the
+    // input skid uncounted until it is admitted. Beat 0 of a burst is a NEW
+    // burst, every other beat belongs to one already streaming.
     logic [31:0] sh_up_beat_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -198,6 +289,15 @@ module mem_port_splitter_sva #(
         end else if (up_accept && up_write) begin
             sh_up_beat_q <= (int'(sh_up_beat_q) == LAST_I) ? 32'd0
                                                            : sh_up_beat_q + 32'd1;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            sh_adm_beat_q <= 32'd0;
+        end else if (sh_admit && sh_bh_wr) begin
+            sh_adm_beat_q <= (int'(sh_adm_beat_q) == LAST_I) ? 32'd0
+                                                             : sh_adm_beat_q + 32'd1;
         end
     end
 
@@ -228,9 +328,10 @@ module mem_port_splitter_sva #(
     // =====================================================================
     // Shadow of the response path: the reorder model.
     //
-    // The ticket queue records the CHANNEL of every accepted upstream read, in
-    // acceptance order — that order IS the issue order the SM's attribution
-    // rests on. Each channel's beat queue records its returns in arrival order,
+    // The ticket queue records the CHANNEL of every admitted upstream read, in
+    // admission order — which is face-acceptance order, the input skid being
+    // strictly ordered ahead of the live face, and that order IS the issue
+    // order the SM's attribution rests on. Each channel's beat queue records its returns in arrival order,
     // which per channel is issue order restricted to that channel. The beat the
     // splitter owes upstream next is therefore the head of the HEAD TICKET's
     // channel queue, and nothing else.
@@ -276,10 +377,10 @@ module mem_port_splitter_sva #(
             sh_tk_cnt_q   <= 32'd0;
             sh_beat_idx_q <= 32'd0;
         end else begin
-            if (rd_accept) begin
-                sh_tk[(sh_tk_head_q + sh_tk_cnt_q) % TK_MOD] <= up_ch;
+            if (sh_rd_admit) begin
+                sh_tk[(sh_tk_head_q + sh_tk_cnt_q) % TK_MOD] <= sh_bh_ch;
             end
-            sh_tk_cnt_q <= sh_tk_cnt_q + (rd_accept ? 32'd1 : 32'd0)
+            sh_tk_cnt_q <= sh_tk_cnt_q + (sh_rd_admit ? 32'd1 : 32'd0)
                                        - (sh_tk_pop ? 32'd1 : 32'd0);
             if (sh_tk_pop) begin
                 sh_tk_head_q <= (sh_tk_head_q + 32'd1) % TK_MOD;
@@ -323,7 +424,7 @@ module mem_port_splitter_sva #(
     // Shadow of the outstanding-posted-write counter (§6.8: ADMISSION counting)
     // =====================================================================
     logic sh_wr_admit;
-    assign sh_wr_admit = up_accept && up_write && (sh_up_beat_q == 32'd0);
+    assign sh_wr_admit = sh_admit && sh_bh_wr && (sh_adm_beat_q == 32'd0);
 
     logic [31:0] sh_wr_dec;
     always_comb begin
@@ -333,7 +434,6 @@ module mem_port_splitter_sva #(
         end
     end
 
-    logic [31:0] sh_wr_cnt_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             sh_wr_cnt_q <= 32'd0;
@@ -384,25 +484,16 @@ module mem_port_splitter_sva #(
     // =====================================================================
     // Expected backward wire and expected idle
     // =====================================================================
-    logic sh_room;
-    logic sh_wr_hold;
+    // The stop is a flop: exactly "the input skid holds a beat".
     logic sh_exp_waitrequest;
-    always_comb begin
-        sh_room = 1'b0;
-        for (int unsigned c = 0; c < NUM_CHANNELS; c++) begin
-            if (up_ch_oh[c] && (!sh_occ_q[c] || sh_dn_accept[c])) sh_room = 1'b1;
-        end
-        sh_wr_hold = up_write && (sh_up_beat_q == 32'd0)
-                     && (int'(sh_wr_cnt_q) == WR_MAX_I);
-        sh_exp_waitrequest = up_cmd && (!sh_room || sh_wr_hold);
-    end
+    assign sh_exp_waitrequest = sh_in_occ_q;
 
-    // Everything the module holds that the SM cannot see: a staged command, a
-    // read accepted but not yet fully presented, an admitted write not yet
-    // completed, a burst mid-capture upstream.
+    // Everything the module holds that the SM cannot see: a beat parked in
+    // the input skid, a staged command, a read admitted but not yet fully
+    // presented, an admitted write not yet completed, a burst mid-admission.
     logic sh_idle;
-    assign sh_idle = (sh_occ_q == '0) && (sh_tk_cnt_q == 32'd0)
-                     && (sh_wr_cnt_q == 32'd0) && (sh_up_beat_q == 32'd0);
+    assign sh_idle = !sh_in_occ_q && (sh_occ_q == '0) && (sh_tk_cnt_q == 32'd0)
+                     && (sh_wr_cnt_q == 32'd0) && (sh_adm_beat_q == 32'd0);
 
     // =====================================================================
     // Per-channel obligation flags. A for-loop over the channels reduces each
@@ -508,7 +599,8 @@ module mem_port_splitter_sva #(
     // =====================================================================
 
     // The upstream master holds a refused command, header and payload alike:
-    // the other half of the COMBINATIONAL-backward contract, and without it a
+    // the master's half of the §5.6.1 contract (the stop being REGISTERED
+    // changes which beat is refused, never the hold rule), and without it a
     // splitter that captured nothing would look like one that captured the
     // right thing.
     a_up_cmd_held_under_wait: assume property (@(posedge clk)
@@ -626,14 +718,22 @@ module mem_port_splitter_sva #(
     // The backward wire (§5.6.1) — the one control output the SM sees
     // =====================================================================
 
-    // AN EQUALITY, not an implication: `up_waitrequest` is exactly "the target
-    // channel's slot has no room, or the admission gate holds a new burst",
-    // computed over the checker's own shadows. A spurious stall and a missing
-    // stall both fail, and a stall that blocked a request bound for an idle
-    // channel fails with them.
+    // AN EQUALITY, not an implication: `up_waitrequest` is exactly "the input
+    // skid holds a beat" — a beat taken at the face on an earlier cycle that
+    // the admission rule (the target channel's slot has no room, or the
+    // admission gate holds a new burst) has refused since, computed over the
+    // checker's own shadows. A spurious stall, a missing stall and a stall
+    // on the wrong cycle all fail, and so does a beat parked while its
+    // channel had room.
     p_up_waitrequest_exact: assert property (@(posedge clk)
         disable iff (!rst_n)
         up_waitrequest == sh_exp_waitrequest);
+    // The REGISTERED form, from the face alone: a stop only ever stands the
+    // cycle after a beat was taken at the face, or continues a standing one.
+    // A beat presented while the stop is low is therefore always taken.
+    p_stop_follows_acceptance: assert property (@(posedge clk)
+        disable iff (!rst_n)
+        up_waitrequest |-> ($past(up_accept) || $past(up_waitrequest)));
     p_up_waitrequest_no_x: assert property (@(posedge clk) disable iff (!rst_n)
         !$isunknown(up_waitrequest));
 
@@ -651,21 +751,25 @@ module mem_port_splitter_sva #(
     p_wr_counter_no_underflow: assert property (@(posedge clk)
         disable iff (!rst_n)
         sh_wr_cnt_q >= sh_wr_dec);
-    // The gate holds a NEW burst at the bound...
+    // The gate holds a NEW burst at the bound: the beat 0 at hand is not
+    // admitted, so it stands in the input skid — and the stop stands with it
+    // — on the next cycle...
     p_wr_gate_holds_at_bound: assert property (@(posedge clk)
         disable iff (!rst_n)
-        (up_write && (sh_up_beat_q == 32'd0)
-         && (int'(sh_wr_cnt_q) == WR_MAX_I)) |-> up_waitrequest);
+        (sh_bh_valid && sh_bh_wr && (sh_adm_beat_q == 32'd0)
+         && (int'(sh_wr_cnt_q) == WR_MAX_I)) |=> up_waitrequest);
     // ...and never a beat of a burst already streaming: an Avalon burst cannot
     // be abandoned, so a mid-burst beat may only ever be refused by its own
-    // channel's backpressure.
+    // channel's backpressure. With room it is admitted this cycle, and the
+    // input skid is empty — the stop low — on the next.
     p_wr_gate_never_mid_burst: assert property (@(posedge clk)
         disable iff (!rst_n)
-        (up_write && (sh_up_beat_q != 32'd0) && sh_room) |-> !up_waitrequest);
+        (sh_bh_valid && sh_bh_wr && (sh_adm_beat_q != 32'd0) && sh_room)
+            |=> !up_waitrequest);
     // A read is never gated by the write counter, at the bound or anywhere
     // else: the gate is a write-admission gate and reads keep flowing past it.
     p_read_never_gated: assert property (@(posedge clk) disable iff (!rst_n)
-        (up_read && sh_room) |-> !up_waitrequest);
+        (sh_bh_valid && !sh_bh_wr && sh_room) |=> !up_waitrequest);
 
     // =====================================================================
     // `idle` (I4)
@@ -710,15 +814,21 @@ module mem_port_splitter_sva #(
     c_wr_counter_at_bound: cover property (@(posedge clk) disable iff (!rst_n)
         int'(sh_wr_cnt_q) == WR_MAX_I);
     c_gate_refused: cover property (@(posedge clk) disable iff (!rst_n)
-        up_waitrequest && sh_wr_hold);
+        sh_bh_valid && sh_wr_hold);
     c_skid_refused: cover property (@(posedge clk) disable iff (!rst_n)
-        up_cmd && up_waitrequest && !sh_room);
-    // A request accepted while ANOTHER channel is stalled — cross-channel
+        sh_bh_valid && !sh_room);
+    // A beat taken at the face during the stop's lag and parked, then
+    // admitted from the input skid: the registered form's whole mechanism.
+    c_beat_parked: cover property (@(posedge clk) disable iff (!rst_n)
+        up_accept && !sh_admit);
+    c_parked_beat_admitted: cover property (@(posedge clk) disable iff (!rst_n)
+        sh_in_occ_q && sh_admit);
+    // A beat admitted while ANOTHER channel is stalled — cross-channel
     // overlap is the whole point of widening, and a splitter that stalled
     // globally would never cover this.
     c_accept_past_stalled_channel: cover property (@(posedge clk)
         disable iff (!rst_n)
-        up_accept && (|(sh_occ_q & ch_waitrequest & ~up_ch_oh)));
+        sh_admit && (|(sh_occ_q & ch_waitrequest & ~sh_bh_ch_oh)));
     // A beat queue holding more than one line: the buffering the guaranteed-
     // accept sizing argument exists for.
     c_beat_queue_multi_line: cover property (@(posedge clk)

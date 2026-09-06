@@ -37,9 +37,10 @@
 //        is a pure address bit-field at a granularity no smaller than a line
 //        (elaboration-guarded below), so a burst can never straddle; and the
 //        per-channel command sequence is a subsequence of upstream arrival
-//        order, because each channel's only staging is one 1-deep skid that
-//        loads and unloads in order. §5.4's store→load guarantee therefore
-//        carries per channel exactly as it did per port.
+//        order, because the only staging in front of a channel is the
+//        strictly-ordered input skid and that channel's own 1-deep skid,
+//        each of which loads and unloads in order. §5.4's store→load
+//        guarantee therefore carries per channel exactly as it did per port.
 //   I3 — CROSS-CHANNEL REORDERING TOUCHES ONLY DIFFERENT-LINE TRAFFIC, whose
 //        mutual order §5.4 does not promise. Same legality argument the
 //        transport's read-ordering screen already uses.
@@ -53,30 +54,71 @@
 // ---------------------------------------------------------------------
 // STRUCTURE
 //
-//   up_* (slave) ──decode──> [skid]────> ch_*[0]      (master planes)
-//                            [skid]────> ch_*[1]
-//                              ...
-//        ▲                                  │
-//        │            ┌── ticket FIFO ──┐   │
-//   presenter <───────┤  beat FIFO[c]   │<──┘  ch_readdatavalid/readdata
-//                     └─────────────────┘
+//   up_* (slave) ──> [input skid] ──decode/admit──> [skid]────> ch_*[0]
+//        ▲    (registered stop)                     [skid]────> ch_*[1]
+//        │                                            ...          │
+//        │            ┌── ticket FIFO ──┐                          │
+//   presenter <───────┤  beat FIFO[c]   │<─────────────────────────┘
+//                     └─────────────────┘        ch_readdatavalid/readdata
 //
 // REQUEST PATH. The upstream face is already serialized (`mem_bus_wrapper`
 // runs one command engine: a read is one command cycle, a write is a
-// LINE_BEATS-beat burst), so the request side is an address decode plus a
-// 1-deep skid per channel. The skid is what decouples a `waitrequest`-ing
-// channel from a request bound elsewhere — cross-channel overlap is the whole
-// point of widening. Upstream `waitrequest` asserts only when the TARGET
-// channel's skid is occupied and stalled, or when the write-admission gate
-// holds a new burst.
+// LINE_BEATS-beat burst), so the request side is an admission decision — an
+// address decode plus room in the target channel's 1-deep skid — in front of
+// one skid per channel. The channel skid is what decouples a
+// `waitrequest`-ing channel from a request bound elsewhere — cross-channel
+// overlap is the whole point of widening.
+//
+// THE UPSTREAM STOP IS REGISTERED BACKWARD, WITH A ONE-ENTRY INPUT SKID (the
+// spec §4.7 form of a backward edge whose combinational cone would not
+// route: the admission cone reaches through a channel's `waitrequest` —
+// on the deployment target, the bridge's posted-write address compare — and
+// this module's upstream master is the link's far-end presentation register,
+// whose 332-bit enables must not hang off it). `up_waitrequest` is a flop:
+// exactly "the input skid holds a beat". The contract at the face:
+//
+//   - A BEAT PRESENTED WHILE `up_waitrequest` IS LOW IS ALWAYS ACCEPTED THAT
+//     CYCLE (Avalon: the master samples `waitrequest` on the cycle it
+//     presents). It is either admitted straight into its channel's skid or,
+//     if the admission rule refused it, parked in the input skid — and
+//     `up_waitrequest` rises for the next cycle.
+//   - THE BEAT AT HAND is the input-skid entry while one is held, else the
+//     live face. The admission rule (room in the target channel's skid, the
+//     write-admission gate) is evaluated on the beat at hand, and the order is
+//     strict: a parked beat is admitted before any live beat, and a live beat
+//     presented while the stop is high is held by the master, not taken. At
+//     most one beat is admitted per cycle.
+//   - THE STOP FALLS the cycle after the parked beat is admitted, and the
+//     beat the master has been holding is accepted on that cycle.
+//
+// LATENCY. On the unstalled path nothing is added: a live beat admitted at
+// cycle T is on its channel's face at T+1, exactly as a beat that never met
+// the input skid. Backward, a refusal is OBSERVED ONE CYCLE LATE — the master
+// sees the stop on the cycle after the refused beat, against the beat it
+// presents next — and the input skid is what absorbs the beat taken during
+// that lag. Once the refusal clears, the throughput is one beat per cycle
+// again from the cycle the stop falls. A write burst's beats therefore stay
+// consecutive with bubbles between them legal, and the beat parked in the
+// input skid is simply the next beat of the same burst, one cycle behind
+// the master's view of it.
+//
+// EVERYTHING ELSE IS EVALUATED AT ADMISSION, NOT AT THE FACE. The write-burst
+// position `up_beat_q` advances when a write beat is admitted into a channel
+// skid, so the beat at hand — parked or live — always stands at position
+// `up_beat_q`; the write-admission gate tests that position on the beat at
+// hand; the ticket FIFO is pushed when a read is admitted, which is arrival
+// order because admission order is strict; and the posted-write counter
+// counts admissions.
 //
 // RESPONSE PATH — THE REORDER CORE. Per-channel returns are themselves in
 // order (the local slave contract; on AXI3 a single ARID per port), so no
 // random-access reorder buffer exists. Three pieces:
 //
-//   1. TICKET FIFO — depth TICKET_DEPTH, entry = channel index, pushed at
-//      UPSTREAM read-command acceptance. That acceptance IS the issue order,
-//      and the splitter never sees or needs a read id.
+//   1. TICKET FIFO — depth TICKET_DEPTH, entry = channel index, pushed when
+//      a read is ADMITTED into its channel's skid. Admission order is the
+//      face's arrival order (the input skid is strictly ordered ahead of the
+//      live face), so that push order IS the issue order, and the splitter
+//      never sees or needs a read id.
 //   2. PER-CHANNEL BEAT FIFOs — AVL_DATA_W wide, RESP_FIFO_LINES × LINE_BEATS
 //      deep. Beats land in arrival order, which per channel is issue order
 //      restricted to that channel, so FIFO position alone attributes a beat to
@@ -100,35 +142,40 @@
 //
 // THE COUNTER COUNTS ADMISSIONS, NOT DOWNSTREAM LAUNCHES, and that choice is
 // load-bearing for the width. A burst is counted from the cycle its FIRST beat
-// is accepted UPSTREAM — the cycle the SM hands the write over — and the
+// is ADMITTED into its channel's skid — the cycle the SM hands the write over,
+// or the cycle a beat 0 parked in the input skid gets through — and the
 // admission gate refuses a new burst while the count stands at
 // MAX_OUTSTANDING_WR, so `wr_out_q` is bounded by MAX_OUTSTANDING_WR exactly
 // and its $clog2(MAX_OUTSTANDING_WR+1) width is tight. Counting at the
-// downstream final beat instead would leave up to C bursts in the skids
-// uncounted at the moment the gate is tested, letting the count run to
-// MAX_OUTSTANDING_WR + C - 1. Admission counting is also the stricter drain
-// term: a write is outstanding from the moment it enters this module.
+// downstream final beat instead would leave up to C bursts in the channel
+// skids uncounted at the moment the gate is tested, letting the count run to
+// MAX_OUTSTANDING_WR + C - 1; counting at the face instead would let a beat 0
+// taken during the stop's lag push the count past the bound. A beat 0 held by
+// the gate waits in the input skid, where `idle` sees it. Admission counting
+// is also the stricter drain term: a write is outstanding from the moment it
+// enters a channel skid.
 //
 // ---------------------------------------------------------------------
 // `idle` AND WHY ANDING IT INTO THE DRAIN HAS NO GAP WINDOW (I4)
 //
-// `idle` is a combinational AND over REGISTERED occupancy only: skids empty,
-// ticket FIFO empty, write counter zero, presenter empty, and no upstream
-// write burst mid-capture. (Beat-FIFO emptiness needs no term of its own: a
-// ticket is popped only at its read's LAST presented beat, so an empty ticket
-// FIFO implies every returned beat has already been presented.)
+// `idle` is a combinational AND over REGISTERED occupancy only: input skid
+// empty, channel skids empty, ticket FIFO empty, write counter zero, presenter
+// empty, and no write burst mid-admission. (Beat-FIFO emptiness needs no term
+// of its own: a ticket is popped only at its read's LAST presented beat, so an
+// empty ticket FIFO implies every returned beat has already been presented.)
 //
 // The ordering argument the fold rests on: every piece of traffic the SM has
 // handed over is inside this module's REGISTERED state strictly before
 // `sm_top`'s own drain exports can rise. `mem_bus_wrapper` stays busy — and
 // `mem_transport_idle` therefore stays low — until its command or final write
 // beat is accepted, and that acceptance is the very edge at which this
-// module's ticket FIFO or skid captures it. There is no cycle on which the SM
-// looks quiet and the traffic is nowhere: the write counter is already
-// non-zero from the burst's first beat, and the skid emptying edge is the
-// same edge that would have retired it. ANDing `idle` into the per-SM drain
-// predicate is therefore a strengthening with no window between the two
-// terms.
+// module's input skid, channel skid or ticket FIFO captures it. There is no
+// cycle on which the SM looks quiet and the traffic is nowhere: a beat is in
+// the input skid or a channel skid from the edge it was taken, the write
+// counter is non-zero from the burst's first admitted beat, and the skid
+// emptying edge is the same edge that would have retired it. ANDing `idle`
+// into the per-SM drain predicate is therefore a strengthening with no window
+// between the two terms.
 //
 // ---------------------------------------------------------------------
 // QUEUE SIZING (why the response side is guaranteed-accept)
@@ -153,10 +200,14 @@
 //     `mem_bus_wrapper` drives `avl_address` from a command register captured
 //     once per burst, so decoding the channel from the address on every beat
 //     names one channel for the whole burst — which is what makes I2's
-//     "a burst never straddles" a property of the map alone.
+//     "a burst never straddles" a property of the map alone. (Every beat
+//     carries its own address through the input skid, so the decode of a
+//     parked beat is the decode of the beat the master presented.)
 //   - THE UPSTREAM MASTER ISSUES NO COMMAND MID-BURST. The wrapper's engine is
 //     in MBW_WRITE until the final beat is accepted, so `up_read` can never
-//     interleave into a burst and the upstream beat counter is unambiguous.
+//     interleave into a burst; a read that follows a burst's final beat may
+//     stand on the live face while that beat is still parked, and strict
+//     admission order keeps `up_beat_q` unambiguous.
 //   - AT MOST MAX_READ_IDS READS OUTSTANDING, so the ticket FIFO is never
 //     pushed while full and a beat FIFO is never pushed while full.
 //   - `ch_wr_complete[c]` ONLY EVER ANSWERS A BURST THIS MODULE LAUNCHED on
@@ -175,7 +226,7 @@ module mem_port_splitter #(
     // with a reorder core that never reorders).
     parameter int unsigned NUM_CHANNELS = 4,
 
-    // Channel = up_address[CH_SEL_LSB +: $clog2(NUM_CHANNELS)]. The default
+    // Channel = address[CH_SEL_LSB +: $clog2(NUM_CHANNELS)]. The default
     // 29 is the 512 MB slicing of the deployment target's channel map; a
     // simulation build sets it low enough that ordinary kernels span channels.
     parameter int unsigned CH_SEL_LSB = 29,
@@ -204,9 +255,10 @@ module mem_port_splitter #(
     input  logic [lsu_pkg::AVL_DATA_W-1:0]                   up_writedata,
     input  logic [lsu_pkg::AVL_BE_W-1:0]                     up_byteenable,
 
-    // Backward control out (COMBINATIONAL: producer = this module, consumer =
-    // the SM's `mem_bus_wrapper`; asserted = this cycle's command or beat is
-    // refused and must be held).
+    // Backward control out (REGISTERED backward: a flop — "the input skid
+    // holds a beat" — consumed by the SM's `mem_bus_wrapper` or the link's
+    // far end; asserted = this cycle's command or beat is refused and must be
+    // held. Low means the beat presented this cycle IS taken.)
     output logic                                             up_waitrequest,
 
     // Response out (REGISTERED forward, guaranteed-accept: Avalon-MM has no
@@ -315,29 +367,66 @@ module mem_port_splitter #(
     genvar gc;
 
     // =====================================================================
-    // Request path: address decode, per-channel skid, upstream admission
+    // Request path: the input skid, the beat at hand, address decode,
+    // admission, the per-channel skids
     // =====================================================================
 
-    // The channel-select field. At NUM_CHANNELS = 1 the decode is a constant,
-    // which is what keeps the degenerate build's logic identical in shape.
-    logic [CH_W-1:0] up_ch;
+    // The one-entry input skid behind the registered stop. Holds the beat
+    // taken from the face during the stop's one-cycle lag, and is the whole
+    // of `up_waitrequest`.
+    logic              in_valid_q;
+    logic              in_write_q;
+    logic [ADDR_W-1:0] in_addr_q;
+    logic [BC_W-1:0]   in_bc_q;
+    logic [DATA_W-1:0] in_data_q;
+    logic [BE_W-1:0]   in_be_q;
+
+    assign up_waitrequest = in_valid_q;
+
+    // A beat on the live face while the stop is low IS taken this cycle: it
+    // either admits straight through or parks in the input skid.
+    logic up_cmd;
+    logic up_accept;
+    assign up_cmd    = up_read || up_write;
+    assign up_accept = up_cmd && !in_valid_q;
+
+    // The beat at hand: the parked beat while there is one (strict order),
+    // else the live face.
+    logic              bh_valid;
+    logic              bh_write;
+    logic [ADDR_W-1:0] bh_addr;
+    logic [BC_W-1:0]   bh_bc;
+    logic [DATA_W-1:0] bh_data;
+    logic [BE_W-1:0]   bh_be;
+
+    assign bh_valid = in_valid_q || up_cmd;
+    assign bh_write = in_valid_q ? in_write_q : up_write;
+    assign bh_addr  = in_valid_q ? in_addr_q  : up_address;
+    assign bh_bc    = in_valid_q ? in_bc_q    : up_burstcount;
+    assign bh_data  = in_valid_q ? in_data_q  : up_writedata;
+    assign bh_be    = in_valid_q ? in_be_q    : up_byteenable;
+
+    // The channel-select field of the beat at hand. At NUM_CHANNELS = 1 the
+    // decode is a constant, which is what keeps the degenerate build's logic
+    // identical in shape.
+    logic [CH_W-1:0] bh_ch;
     generate
     if (NUM_CHANNELS > 1) begin : g_ch_decode
-        assign up_ch = up_address[CH_SEL_LSB +: CH_W];
+        assign bh_ch = bh_addr[CH_SEL_LSB +: CH_W];
     end else begin : g_ch_decode_single
-        assign up_ch = '0;
+        assign bh_ch = '0;
     end
     endgenerate
 
     // One-hot of the target channel. Everything downstream selects by masking
     // with this rather than by indexing, so the degenerate single-channel
     // build needs no special case anywhere else.
-    logic [NUM_CHANNELS-1:0] up_ch_oh;
+    logic [NUM_CHANNELS-1:0] bh_ch_oh;
     generate
     for (gc = 0; gc < NUM_CHANNELS; gc++) begin : g_ch_oh
         localparam int unsigned GC_I  = gc;
         localparam logic [CH_W-1:0] GC_ID = GC_I[CH_W-1:0];
-        assign up_ch_oh[gc] = (up_ch == GC_ID);
+        assign bh_ch_oh[gc] = (bh_ch == GC_ID);
     end
     endgenerate
 
@@ -351,26 +440,54 @@ module mem_port_splitter #(
     logic [NUM_CHANNELS-1:0]                sk_accept;
     logic [NUM_CHANNELS-1:0]                sk_load;
 
-    // Upstream write-burst position. Only the beat at position zero is a NEW
-    // burst, which is what the admission gate tests: a burst already streaming
-    // must be allowed to finish (an Avalon burst cannot be abandoned).
+    // Write-burst position AT ADMISSION. Only the beat at position zero is a
+    // NEW burst, which is what the admission gate tests: a burst already
+    // streaming must be allowed to finish (an Avalon burst cannot be
+    // abandoned). Because admission order is strict, the beat at hand —
+    // parked or live — is always the beat at this position.
     logic [BEAT_W-1:0]   up_beat_q;
     logic [WR_CNT_W-1:0] wr_out_q;
 
-    logic up_cmd;
     logic sk_room;
     logic wr_hold;
-    logic up_accept;
+    logic bh_admit;
+    logic in_load;
 
-    assign up_cmd  = up_read || up_write;
     // Room in the TARGET channel's skid: it is empty, or it unloads this
-    // cycle. A request bound elsewhere is unaffected by a stalled channel.
-    assign sk_room = |(up_ch_oh & (~sk_valid_q | sk_accept));
-    assign wr_hold = up_write && (up_beat_q == '0) && (wr_out_q == WR_MAX);
+    // cycle. A beat bound elsewhere is unaffected by a stalled channel.
+    assign sk_room  = |(bh_ch_oh & (~sk_valid_q | sk_accept));
+    assign wr_hold  = bh_write && (up_beat_q == '0) && (wr_out_q == WR_MAX);
 
-    assign up_waitrequest = up_cmd && (!sk_room || wr_hold);
-    assign up_accept      = up_cmd && !up_waitrequest;
-    assign sk_load        = {NUM_CHANNELS{up_accept}} & up_ch_oh;
+    assign bh_admit = bh_valid && sk_room && !wr_hold;
+    assign sk_load  = {NUM_CHANNELS{bh_admit}} & bh_ch_oh;
+    // A live beat taken but not admitted parks; a parked beat leaves on
+    // admission. The two never coincide: while the skid is occupied the live
+    // face is not taken.
+    assign in_load  = up_accept && !bh_admit;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            in_valid_q <= 1'b0;
+            in_write_q <= 1'b0;
+        end else if (in_load) begin
+            in_valid_q <= 1'b1;
+            in_write_q <= up_write;
+        end else if (bh_admit) begin
+            in_valid_q <= 1'b0;
+        end
+    end
+
+    // no-reset: the input-skid payload is only consumed while in_valid_q
+    // (reset above) is set, and every capture loads it in full. A capture can
+    // only fire while the slot is empty, so a held entry is never overwritten.
+    always_ff @(posedge clk) begin
+        if (in_load) begin
+            in_addr_q <= up_address;
+            in_bc_q   <= up_burstcount;
+            in_data_q <= up_writedata;
+            in_be_q   <= up_byteenable;
+        end
+    end
 
     generate
     for (gc = 0; gc < NUM_CHANNELS; gc++) begin : g_channel
@@ -392,7 +509,7 @@ module mem_port_splitter #(
                 sk_write_q[gc] <= 1'b0;
             end else if (sk_load[gc]) begin
                 sk_valid_q[gc] <= 1'b1;
-                sk_write_q[gc] <= up_write;
+                sk_write_q[gc] <= bh_write;
             end else if (sk_accept[gc]) begin
                 sk_valid_q[gc] <= 1'b0;
             end
@@ -404,10 +521,10 @@ module mem_port_splitter #(
         // held entry is never overwritten.
         always_ff @(posedge clk) begin
             if (sk_load[gc]) begin
-                sk_addr_q[gc] <= up_address;
-                sk_bc_q[gc]   <= up_burstcount;
-                sk_data_q[gc] <= up_writedata;
-                sk_be_q[gc]   <= up_byteenable;
+                sk_addr_q[gc] <= bh_addr;
+                sk_bc_q[gc]   <= bh_bc;
+                sk_data_q[gc] <= bh_data;
+                sk_be_q[gc]   <= bh_be;
             end
         end
     end
@@ -416,7 +533,7 @@ module mem_port_splitter #(
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             up_beat_q <= '0;
-        end else if (up_accept && up_write) begin
+        end else if (bh_admit && bh_write) begin
             up_beat_q <= (up_beat_q == BEAT_LAST) ? '0 : up_beat_q + BEAT_ONE;
         end
     end
@@ -425,7 +542,7 @@ module mem_port_splitter #(
     // The issue-order record (I1)
     // =====================================================================
     logic rd_accept;
-    assign rd_accept = up_accept && up_read;
+    assign rd_accept = bh_admit && !bh_write;
 
     logic            tk_head_valid_q;
     logic [CH_W-1:0] tk_head_data_q;
@@ -444,7 +561,7 @@ module mem_port_splitter #(
         .clk          (clk),
         .rst_n        (rst_n),
         .push         (rd_accept),
-        .push_data    (up_ch),
+        .push_data    (bh_ch),
         .head_valid_q (tk_head_valid_q),
         .head_data_q  (tk_head_data_q),
         .full_q       (tk_full_q),
@@ -552,7 +669,7 @@ module mem_port_splitter #(
     // Outstanding posted writes
     // =====================================================================
     logic wr_admit;
-    assign wr_admit = up_accept && up_write && (up_beat_q == '0);
+    assign wr_admit = bh_admit && bh_write && (up_beat_q == '0);
 
     // Completion pulses may coincide across channels, so the decrement is a
     // popcount. The guard above keeps MAX_OUTSTANDING_WR >= NUM_CHANNELS, so
@@ -590,7 +707,7 @@ module mem_port_splitter #(
     // =====================================================================
     // The drain observable (I4) — combinational over registered state only
     // =====================================================================
-    assign idle = (sk_valid_q == '0) && !tk_head_valid_q && (wr_out_q == '0)
-                  && !pres_valid_q && (up_beat_q == '0);
+    assign idle = !in_valid_q && (sk_valid_q == '0) && !tk_head_valid_q
+                  && (wr_out_q == '0) && !pres_valid_q && (up_beat_q == '0);
 
 endmodule

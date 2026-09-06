@@ -22,12 +22,31 @@
 //   - Pop-to-next-head is 1 rd_clk cycle at occupancy >= 2 in the output
 //     path, sustaining one entry per rd_clk cycle when the RAM has data —
 //     the read pipeline (RAM read bus -> head) refills behind every pop.
-//   - Push-to-head visibility is ~4 rd_clk cycles when empty: the write
-//     pointer crosses the 2-flop synchronizer (2), the RAM read issues (1),
-//     the bus datum is captured into the head (1). CROSSING LATENCY IS NOT
-//     A CONTRACT POINT — consumers state throughput and ordering claims
-//     only.
+//   - Push-to-head visibility is ~5 rd_clk cycles when empty: the write
+//     pointer crosses the 2-flop synchronizer (2), the registered non-empty
+//     term takes it (1), the RAM read issues (1), the bus datum is captured
+//     into the head (1). CROSSING LATENCY IS NOT A CONTRACT POINT —
+//     consumers state throughput and ordering claims only.
 //   - Strictly first-in-first-out; entries never reorder.
+//
+// THE REGISTERED NON-EMPTY TERM (read domain). The synchronizer's output
+// feeds exactly one flop: `nonempty_q`, the comparison of the crossed write
+// Gray against the read pointer's NEXT-state Gray (`rgray_d`, so a read
+// issued this cycle is already subtracted). Everything wide hangs off that
+// flop and its registered companions — the RAM read enable (the storage
+// wrapper's WIDTH-bit read-register clock enable), the pointer advance, the
+// bus/head valid bits — never off the synchronizer-plus-compare cone. The
+// term is never optimistic: `nonempty_q` asserts only when the pointer the
+// read side holds NOW was strictly behind the crossed write image one edge
+// earlier, and that image only ever advances, so the entry at `rbin_q` is
+// covered by a write whose pointer crossed at least three read-domain
+// register stages before the RAM is read. Its staleness — one edge on top
+// of the synchronizer's two — only ever makes the FIFO look emptier than
+// it is, which is the same conservative direction as the crossing itself
+// (a stale "empty" delays the head by one cycle; it can never present an
+// entry that is not there). Throughput is unaffected: while entries are in
+// the RAM the term holds high and the read pipeline sustains one entry per
+// rd_clk cycle.
 //
 // INTERFACE LEGALITY (undefined behavior, deliberately unguarded — the
 // fifo_reg posture; the producer/consumer must make both structurally
@@ -55,7 +74,7 @@
 // The dual-clock cross-domain access contract (a read of an entry is
 // defined only when the covering write-pointer value has crossed the
 // synchronizer) is satisfied by construction: the read side never advances
-// `rbin_q` past `wgray_sync`'s image.
+// `rbin_q` past the image `wgray_sync` held one edge earlier.
 module fifo_async #(
     parameter int unsigned WIDTH = 32,
     // Capacity in entries. Power of two, >= 4 (the Gray full/empty
@@ -150,6 +169,7 @@ module fifo_async #(
     // Read domain: crossed write pointer, the bus -> head output path
     // ---------------------------------------------------------------------
     logic [PW-1:0] wgray_sync;
+    logic          nonempty_q;
     logic          bus_valid_q;
 
     sync_2ff #(
@@ -161,25 +181,33 @@ module fifo_async #(
         .q2_q  (wgray_sync)
     );
 
-    logic ram_nonempty;
+    // The read issue and the head capture are driven from flops only (plus
+    // the consumer's `pop`); the crossed pointer reaches nothing but
+    // `nonempty_q` below.
     logic cap;
     logic rd_issue;
-    assign ram_nonempty = (rgray_q != wgray_sync);
-    assign cap          = bus_valid_q && (!head_valid_q || pop);
-    assign rd_issue     = ram_nonempty && (!bus_valid_q || cap);
+    assign cap      = bus_valid_q && (!head_valid_q || pop);
+    assign rd_issue = nonempty_q && (!bus_valid_q || cap);
 
     logic [PW-1:0] rbin_d;
-    assign rbin_d = rd_issue ? (rbin_q + PTR_ONE) : rbin_q;
+    logic [PW-1:0] rgray_d;
+    assign rbin_d  = rd_issue ? (rbin_q + PTR_ONE) : rbin_q;
+    assign rgray_d = (rbin_d >> 1) ^ rbin_d;
 
+    // The Gray non-empty test against the NEXT read pointer (see header):
+    // a read issued this cycle is already subtracted, so the registered term
+    // can never assert for an entry the read side has consumed.
     always_ff @(posedge rd_clk) begin
         if (!rd_rst_n) begin
             rbin_q       <= '0;
             rgray_q      <= '0;
+            nonempty_q   <= 1'b0;
             bus_valid_q  <= 1'b0;
             head_valid_q <= 1'b0;
         end else begin
             rbin_q       <= rbin_d;
-            rgray_q      <= (rbin_d >> 1) ^ rbin_d;
+            rgray_q      <= rgray_d;
+            nonempty_q   <= (rgray_d != wgray_sync);
             bus_valid_q  <= rd_issue || (bus_valid_q && !cap);
             head_valid_q <= (head_valid_q && !pop) || cap;
         end

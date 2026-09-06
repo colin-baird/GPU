@@ -26,12 +26,11 @@
 // head, with `sk_*_q` one spare entry behind it. The FIFO is popped
 // whenever the skid is empty — a decision made on REGISTERED terms only —
 // and the popped entry lands in the presentation register if that is free
-// or being accepted, in the skid otherwise. The splitter's combinational
-// `dn_waitrequest` therefore terminates on two register enables, never on
-// the FIFO's pop: the splitter's admission cone (its skid room, its
-// write-hold, its ticket occupancy) and the FIFO's pop-side logic are two
-// separate paths with a flop between them, where a head-is-the-presentation
-// face made them one ten-level cone. The presentation register changes only
+// or being accepted, in the skid otherwise. The splitter's `dn_waitrequest`
+// (REGISTERED backward: its input-skid occupancy, a flop) therefore steers
+// two register enables and nothing else, and the FIFO's pop-side logic is a
+// separate flop-to-flop path: a head-is-the-presentation face with the pop
+// reading the stall would make the two one cone. The presentation register changes only
 // when the splitter accepts it or it was empty, so the address, data and
 // enables hold across every stalled cycle exactly as Avalon requires; the
 // order FIFO -> skid -> presentation is strict, and a write burst's beats
@@ -66,9 +65,10 @@ module mem_port_link_far #(
     output logic [lsu_pkg::BURSTCOUNT_W-1:0] dn_burstcount,
     output logic [lsu_pkg::AVL_DATA_W-1:0]   dn_writedata,
     output logic [lsu_pkg::AVL_BE_W-1:0]     dn_byteenable,
-    // Backward control in (COMBINATIONAL: producer = the splitter, consumer =
-    // the presentation and skid register enables -- never the FIFO pop;
-    // terminates here, never on a crossing wire).
+    // Backward control in (REGISTERED backward: the splitter's input-skid
+    // occupancy, a flop; consumer = the presentation and skid register
+    // enables -- never the FIFO pop; terminates here, never on a crossing
+    // wire).
     input  logic                             dn_waitrequest,
     // Response in (REGISTERED forward: the splitter's presentation register).
     input  logic                             dn_readdatavalid,

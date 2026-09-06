@@ -27,9 +27,11 @@
 //     is dropped or duplicated.
 //   - writes: every byte the master wrote under its enables is in the
 //     reference memory, at the address the burst named.
-//   - the admission gate: with completions withheld, a new write burst is
-//     refused at exactly MAX_OUTSTANDING_WR outstanding; releasing the
-//     completions lets it through.
+//   - the admission gate: with completions withheld, a new write burst's
+//     beat 0 is taken at the face (the stop is REGISTERED and low) but held
+//     in the input skid at exactly MAX_OUTSTANDING_WR outstanding, and the
+//     stop stands against beat 1 from the next cycle; releasing the
+//     completions lets the burst through.
 //   - `idle`: low while anything is outstanding, high after quiesce.
 //   - the Avalon hold rule on both faces (the slave models' own monitor covers
 //     the downstream side; the bench's held command covers the upstream one).
@@ -441,22 +443,29 @@ TEST_CASE("mem_port_splitter: the write-admission gate holds a new burst at the 
     }
     CHECK(b.dut.idle == 0);
 
-    // The next burst's FIRST beat must be refused: the bound is reached and no
-    // completion has been returned.
+    // The next burst's FIRST beat is taken at the face — the stop is
+    // registered and low — but must not be admitted: the bound is reached and
+    // no completion has been returned, so it parks in the input skid and the
+    // stop stands against beat 1 from the next cycle on.
     const WriteRec blocked = make_write(rng, line_addr(kMaxOutstandingWr));
     b.dut.up_read = 0;
     b.dut.up_write = 1;
     b.dut.up_address = blocked.addr;
     b.dut.up_burstcount = kBeats;
     b.present_beat(blocked, 0);
+    b.tick();
+    REQUIRE(b.up_accepted);
+    b.note_written(blocked, 0);
+    b.up_cmds_accepted++;
+    b.present_beat(blocked, 1);
     for (int i = 0; i < 64; i++) {
         b.tick();
         REQUIRE_FALSE(b.up_accepted);
+        REQUIRE(b.dut.up_waitrequest == 1);
     }
-    CHECK(b.dut.up_waitrequest == 1);
 
-    // Releasing the parked completions unblocks it, and the burst then plays
-    // out normally.
+    // Releasing the parked completions admits the parked beat 0 and the stop
+    // falls; the burst then plays out normally from beat 1.
     b.withhold = false;
     bool admitted = false;
     for (int i = 0; i < 256 && !admitted; i++) {
@@ -465,9 +474,9 @@ TEST_CASE("mem_port_splitter: the write-admission gate holds a new burst at the 
     }
     CHECK(admitted);
     // Finish the burst so the bench leaves the face clean.
-    b.note_written(blocked, 0);
+    b.note_written(blocked, 1);
     b.up_cmds_accepted++;
-    for (int beat = 1; beat < kBeats; beat++) {
+    for (int beat = 2; beat < kBeats; beat++) {
         b.present_beat(blocked, beat);
         bool taken = false;
         for (int i = 0; i < 256 && !taken; i++) {
