@@ -20,19 +20,17 @@
 # the empty file afterwards.
 ###############################################################################
 
-create_pblock pblock_CL_SLR2
+# No die-level pblock here: each SM's rectangle is a direct child of the
+# shell's pblock_CL, exactly as the 6-SM file's per-die pblocks are. A
+# rectangle nested under a die-level pblock is re-snapped by the tool
+# (SNAPPING_MODE = NESTED) into ranges that lose the SLICE type and fail
+# DRC HDPR-18; a clock-region pblock parented to pblock_CL keeps every
+# resource type of its regions.
 
-# Complete CRs in SLR2
-resize_pblock pblock_CL_SLR2 -add {CLOCKREGION_X0Y8:CLOCKREGION_X7Y11}
-
-set_property parent pblock_CL [get_pblocks pblock_CL_SLR2]
-
-# The SM cells are assigned to the nested per-SM rectangles below, which
-# keeps them inside this die by nesting (a cell has one pblock).
 
 ###############################################################################
-# Compact placement: one half-die rectangle per SM, nested under the SLR2
-# pblock. 16 clock regions (~27K slices) per SM against the ~14-17K an SM
+# Compact placement: one half-die rectangle per SM in SLR2, each a direct
+# child of pblock_CL. 16 clock regions (~27K slices) per SM against the ~14-17K an SM
 # occupies -- 55-65 % fill, well under the density at which the SM's
 # copy/SMEM/tensor hub congested (100 % local at three SMs per die), and far
 # tighter than a whole die to roam. The point is the route length of the
@@ -42,13 +40,13 @@ set_property parent pblock_CL [get_pblocks pblock_CL_SLR2]
 ###############################################################################
 create_pblock pblock_SM0
 resize_pblock pblock_SM0 -add {CLOCKREGION_X0Y8:CLOCKREGION_X3Y11}
-set_property parent pblock_CL_SLR2 [get_pblocks pblock_SM0]
+set_property parent pblock_CL [get_pblocks pblock_SM0]
 add_cells_to_pblock pblock_SM0 [get_cells [list \
     WRAPPER/CL/CL_CORE_I/u_soc/g_sm[0].u_sm ]]
 
 create_pblock pblock_SM1
 resize_pblock pblock_SM1 -add {CLOCKREGION_X4Y8:CLOCKREGION_X7Y11}
-set_property parent pblock_CL_SLR2 [get_pblocks pblock_SM1]
+set_property parent pblock_CL [get_pblocks pblock_SM1]
 add_cells_to_pblock pblock_SM1 [get_cells [list \
     WRAPPER/CL/CL_CORE_I/u_soc/g_sm[1].u_sm ]]
 
