@@ -9,7 +9,7 @@
 
 ## 1. Overview
 
-A single streaming multiprocessor (SM) executing SIMT warps of 32 threads, using the **RV32IM** instruction set with two custom extensions — a weight-stationary systolic tensor core (SMEM-fed, TMEM-backed, async multi-outstanding) for INT8×INT8→INT32 tile matrix-multiply-accumulate, and a programmable piecewise-linear Special Function Unit (`SFU`, with a raw `TLOOKUP` mode) for nonlinear-function approximation. The design is integer-only, targeting quantized neural network inference workloads. The architecture is modeled loosely on NVIDIA SM concepts but simplified for FPGA feasibility.
+A streaming multiprocessor (SM), composed N-wide over one shared address space (§6.8), executing SIMT warps of 32 threads, using the **RV32IM** instruction set with two custom extensions — a weight-stationary systolic tensor core (SMEM-fed, TMEM-backed, async multi-outstanding) for INT8×INT8→INT32 tile matrix-multiply-accumulate, and a programmable piecewise-linear Special Function Unit (`SFU`, with a raw `TLOOKUP` mode) for nonlinear-function approximation. The design is integer-only, targeting quantized neural network inference workloads. The architecture is modeled loosely on NVIDIA SM concepts but simplified for FPGA feasibility.
 
 **Pipeline:** Fetch → Decode → Issue (Warp Scheduler) → Operand Collect → Dispatch → Execute → Writeback
 
@@ -1416,7 +1416,7 @@ See §4.1. Instruction memory is a preloaded BRAM, separate from the data memory
 
 ### 5.6 External Memory Interface
 
-The SM connects to external memory (DDR3 on the DE-10 Nano FPGA board; DDR4 is a future port) to serve L1 data cache misses and write-through traffic.
+The SM connects to external memory to serve L1 data cache misses and write-through traffic. On the deployment target, the AWS F2's HBM2e, each SM's port reaches memory through §5.6.2's pseudo-channel bridge. The single-SM Avalon attach of §5.6.1 was specified against the DE-10 Nano's DDR3, which the `dramsim3` backend still models.
 
 **Bus protocol:** Avalon Memory-Mapped for Phase 1, attaching to the Cyclone V HPS SDRAM controller through the **FPGA-to-HPS SDRAM interface** (`f2h_sdram`) as a single **256-bit bidirectional Avalon-MM port** — see §5.6.1 for the researched attach contract. The interface is isolated behind a **bus wrapper module** (`mem_bus_wrapper`) so the protocol can be swapped (e.g., to AXI4 for Xilinx) by replacing only the wrapper, with no changes to SM-internal logic.
 
@@ -1930,8 +1930,9 @@ A dedicated **SM-global** output memory backs the tensor core (§2.2, §4.6.1) �
 
 ### 9.3 Practical Constraints
 
-- Memory bandwidth is the dominant bottleneck for inference. A 1B-parameter INT8 model requires ~1 GB of weight storage.
-- Realistic FPGA demo targets: 100M–300M parameter models.
+- **Capacity bounds model size.** An INT8 model needs ~1 GB of weight storage per billion parameters. The F2 deployment target's 16 GB of HBM therefore holds a model of up to ~8B parameters together with its KV cache. One SM names a 4 GB window of eight 512 MB slices (the §5.6.2 slice map). Under the default placement 2 GB of it is local to the SM's own pseudo-channel group (§6.8), so a model larger than one window is tensor-parallel across SMs by construction (§6.8's owned-write partitioning), and a per-SM shard of up to 2 GB streams without crossing the crossbar's lateral links.
+- **Batch-1 decode is bound by the tensor array's weight feed, not by memory bandwidth.** A `TMMA` consumes one `tensor_array_dim`² = 256 B weight tile per `tensor_array_dim` = 16 cycles in steady state (§4.6.1, *Array feed cadence*), whatever the number of useful streamed rows. An SM therefore ingests at most 16 B of weights per cycle: 4.0 GB/s at the F2 shell's 250 MHz clock, 4.8 GB/s at 300 MHz, against the ~57.5 GB/s its four pseudo-channels supply. Batch-1 decode time is proportional to the model's weight bytes divided by the SM count. Batching up to `tensor_array_dim` streams fills the streamed rows with the same weight bytes, multiplying decode throughput at constant weight traffic; batched decode and prefill are compute-bound.
+- **Target models.** GPT-2 124M is the shipped flagship. The next target is the Llama/Qwen3 architecture class (RMSNorm, RoPE, SwiGLU, grouped-query attention) at 4B–8B parameters on the multi-SM F2 machine.
 
 ---
 

@@ -1,7 +1,7 @@
 # AWS F2 Target — the VU47P, its HBM fabric, and the committed multi-SM mapping
 
-The eventual deployment target for the multi-SM machine is an AWS EC2 F2
-instance. This doc records what that silicon is, how its HBM reaches fabric
+The primary bring-up and deployment target for the multi-SM machine is an
+AWS EC2 F2 instance (the DE-10 Nano is no longer a deployment target). This doc records what that silicon is, how its HBM reaches fabric
 logic, the multi-SM topology committed against it, and what porting work it
 implies — so the design decisions taken in the RTL tree (one external memory
 port per SM, global reach with a default per-segment placement policy, no
@@ -220,28 +220,40 @@ that needs a working memory model and keeps the control-plane and image-window
 checks, which cover every piece of shell wiring except the HBM IP's own pin
 hookup.
 
-## Roofline (why 8 SMs, and what memory bandwidth buys)
+## Roofline (SM count versus area, and the weight feed)
 
 From the harvested per-SM numbers (84,827 LUT / 131 BRAM / 282 DSP; 256 INT8
 MACs/cycle) at 250/300 MHz:
 
-| SMs | VU47P LUT % | Peak INT8 GOPS @300 | Batch-1 decode @300 |
-|---|---|---|---|
-| 6 | 39 | 922 | **~920 (the HBM knee)** |
-| 8 | 52 | 1,229 | 920 |
-| 10 | 65 | 1,536 | 920 |
-| 12 | 78 | 1,843 | 920 |
+| SMs | VU47P LUT % | Peak INT8 GOPS @300 | Batch-1 decode weight feed @300 | Share of the 460 GB/s roof |
+|---|---|---|---|---|
+| 6 | 39 | 922 | 28.8 GB/s (~58 GOPS) | 6 % |
+| 8 | 52 | 1,229 | 38.4 GB/s (~77 GOPS) | 8 % |
+| 10 | 65 | 1,536 | 48.0 GB/s (~96 GOPS) | 10 % |
+| 12 | 78 | 1,843 | 57.6 GB/s (~115 GOPS) | 13 % |
 
 - LUTs and BRAM co-bind at ~15.4× raw; after a shell allowance and a ~75%
   routable ceiling the minimum-effort answer is **8–10 SMs** (12 with
   floorplanning; the 960 unused URAMs — moving L1/TMEM storage onto URAM —
   are the cheapest relief on the BRAM axis).
-- **Batch-1 decode (GEMV, ~2 ops/byte)** hits the 460 GB/s roof at ~6 SMs;
-  beyond that, single-stream decode gains nothing (absolute ceiling: GPT-2
-  124M streams ~124 MB/token → ~3,700 tok/s aggregate at peak HBM).
-- **Batched ×16 decode (~32 ops/byte) and prefill are compute-bound at every
-  fittable count** — batching remains the whole decode-throughput game, as
-  the block-diagonal attention work established on the sim.
+- **Batch-1 decode (GEMV) is bound by the tensor array's weight feed, not by
+  HBM, at every fittable SM count**: 16 B of weights per cycle per SM, 4.8 GB/s
+  at 300 MHz against the ~57.5 GB/s its four pseudo-channels supply (the
+  argument is spec §9.3). Single-stream decode scales linearly with SM count
+  and never reaches the HBM roof. Its ceiling for a model of W weight bytes is
+  N · 16 B · f / W tokens/s before kernel efficiency: at 8 SMs and 300 MHz,
+  ~310 tok/s for GPT-2 124M and ~4.8 tok/s for an INT8 8B model.
+- **Batched ×16 decode and prefill are compute-bound at every fittable
+  count.** Batching reuses each weight tile across up to 16 streamed rows,
+  which is 16× the work at the same weight traffic, so B=16 aggregate
+  throughput approaches 16× batch-1. Batching remains the whole
+  decode-throughput game, as the block-diagonal attention work established on
+  the sim.
+- **HBM bandwidth beyond the weight feed is headroom.** It serves KV-cache
+  and activation traffic and the non-local derate below. It is also what a
+  wider array (32×32: 4× the MACs, 2× the weight bytes per cycle) or a second
+  array per SM would draw on. That is the hardware lever for batch-1 decode on
+  this platform, and DSP count prices it.
 - These are peak ceilings; the machine measures issue-bound at 0.66 IPC on
   prefill, so achieved numbers sit a utilization factor below them, and a
   simple single-port-per-SM design sustains a fraction of a PC group's

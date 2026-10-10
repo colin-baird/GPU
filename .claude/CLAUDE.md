@@ -4,15 +4,17 @@
 
 ## What This Is
 
-A from-scratch GPU design in Verilog targeting FPGA synthesis and simulation. The goal is a single streaming multiprocessor (SM) that executes SIMT warps of 32 threads using the RISC-V RV32IM ISA with custom extensions, ultimately running quantized LLM inference (INT8×INT8 → INT32 accumulate).
+A from-scratch GPU design in Verilog targeting FPGA synthesis and simulation: streaming multiprocessors (SMs) that execute SIMT warps of 32 threads using the RISC-V RV32IM ISA with custom extensions, composed N-wide over one shared HBM address space, running quantized LLM inference (INT8×INT8 → INT32 accumulate).
 
-The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA feasibility: integer-only arithmetic, single SM. What exists today:
+**Platform.** The primary bring-up and deployment target is an AWS EC2 F2 instance: the VU47P with 16 GB of HBM2e, 6–8 SMs ([/resources/aws_f2_target.md](/resources/aws_f2_target.md)). The DE-10 Nano is no longer a deployment target. Its DDR3 survives as the `dramsim3` simulator backend, and Quartus on the Cyclone V remains the RTL tree's single-SM physical authority (`rtl/CLAUDE.md` rule 7) until that designation is revisited.
 
-- **A cycle-accurate C++ performance simulator** (functional + timing models) and backend runner, with fixed-latency and DRAMSim3 (DE-10 Nano DDR3-800) external-memory backends.
+The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA feasibility: integer-only arithmetic, no L2 or coherence between SMs. What exists today:
+
+- **A cycle-accurate C++ performance simulator** (functional + timing models, single-SM and N-SM lockstep) and backend runner, with fixed-latency, DRAMSim3 (DE-10 Nano DDR3-800) and F2 HBM fabric (`hbm_f2`) external-memory backends.
 - **The full custom ISA, modeled end-to-end:** tensor core (TMMA/TMEM/TWAIT), SFU special functions, shared-memory scratchpad + all-warp BARRIER, warp divergence (SETRPC/JOIN with an automatic instrumentation pass), and an asynchronous global→SMEM copy engine.
 - **A CUDA-flavored C kernel frontend** (`kernel_cc/`) — the target language for all benchmark kernels.
 - **End-to-end GPT-2 124M inference on the simulator, bit-exact vs. the fixed-point reference model:** real-weights prefill at any prompt length 1–1024, autoregressive greedy decode through a runtime-depth KV cache, and batched lockstep decode of up to 16 streams with tensor-core decode attention (flagship benches: `tests/gpt2_prefill_cc/`, `tests/gpt2_decode_cc/`).
-- **The start of the synthesizable RTL tree** (`/rtl/`): the tensor-core systolic array and TMEM, timing-closed at 150 MHz on the Cyclone V target, with the simulator realigned to RTL-true latencies.
+- **The synthesizable RTL tree** (`/rtl/`): the whole SM, the multi-SM `soc_top` (per-SM port splitters, the grid-barrier sync node), and the F2 custom-logic package (HBM bridge with clock crossing, host windows, shell wrapper), with the simulator realigned to the RTL as built. Per-unit fit and routing status lives in `resources/project_status.md`.
 
 Current measured numbers, bottleneck rankings, standing caveats, and the register of measured-negative/superseded verdicts live in [/resources/project_status.md](/resources/project_status.md) — the current-state synthesis, rewritten in place at every plan closeout. Design history lives in the plan docs under `/project-plans/` (`archived/` once closed). Do not accrete project narrative into this file.
 
@@ -42,7 +44,7 @@ Current measured numbers, bottleneck rankings, standing caveats, and the registe
 - **Timing Reference Traces:** [/resources/timing_reference_traces.md](/resources/timing_reference_traces.md) — clean-room, hand-calculated cycle-by-cycle reference traces (scoreboard conflicts, branch redirection, memory timing) derived from the spec alone, for judging timing-model fidelity. Independent yardstick: the simulator is compared against it, with sub-cycle ambiguities flagged rather than matched.
 - **Quartus Synthesis Worker:** [/resources/quartus_synthesis_worker.md](/resources/quartus_synthesis_worker.md) — the remote Quartus VM (Prime Lite 24.1std, Cyclone V, SSH alias `quartus-vm` from the devcontainer) that runs fit/STA jobs for the RTL effort: provisioning chain, liveness check, job-directory convention, availability caveats
 - **Vivado Synthesis Worker:** [/resources/vivado_synthesis_worker.md](/resources/vivado_synthesis_worker.md) — the SECOND toolchain on that same VM (Vivado ML Standard 2025.2.1, Kintex UltraScale/UltraScale+, default part `xcku5p-ffvb676-2-e`), written as a delta from the Quartus worker doc: the Rosetta wrapper rule, the one-Tcl-script build flow and its out-of-context probe mode, rule V1 (parallelism is RAM admission control, not a thread ladder), and what a Vivado number does and does not mean when Quartus on the A6 is the physical authority. The operator procedure is the `vivado-fit` skill
-- **AWS F2 Target:** [/resources/aws_f2_target.md](/resources/aws_f2_target.md) — the eventual multi-SM deployment platform: the VU47P (3 SLRs, 2× HBM2e), the 32-pseudo-channel AXI3 HBM fabric and its segmented crossbar, the committed 8-SM one-segment-per-SM static mapping with the shared-address/owned-write memory model, the deferred per-SM port-widening splitter, the F2-era porting work (Avalon→AXI3 + CDC, shell integration), and the SM-count roofline. Informational — the local multi-SM fit target is the Vivado worker's xcku5p, and no F2 result gates anything
+- **AWS F2 Target:** [/resources/aws_f2_target.md](/resources/aws_f2_target.md) — the primary multi-SM bring-up and deployment platform: the VU47P (3 SLRs, 2× HBM2e), the 32-pseudo-channel AXI3 HBM fabric and its segmented crossbar, the committed 8-SM one-segment-per-SM static mapping with the shared-address/owned-write memory model, the deferred per-SM port-widening splitter, the F2-era porting work (Avalon→AXI3 + CDC, shell integration), and the SM-count roofline (batch-1 decode bound by the tensor array's weight feed, not by HBM). Not a gate — the local multi-SM fit target is the Vivado worker's xcku5p, and no F2 result gates anything
 - **Untested Changes Log:** [/UNTESTED.md](/UNTESTED.md) — tracker for changes that passed regression but lack targeted test coverage
 - **Onboarding Guide:** [/resources/onboarding.md](/resources/onboarding.md) — introduction to the project, codebase map, build/test/run instructions, and workflow overview for new contributors
 - **Refactor Workflow:** [/resources/refactor_workflow.md](/resources/refactor_workflow.md) — phased checklist for behavior-preserving multi-step refactors (regression-as-contract, consolidation review, no test-authoring round).
@@ -102,7 +104,7 @@ Build from the project root: `cmake -B build && cmake --build build -j8`
 
 ## Target Workload
 
-Quantized LLM inference: INT8 weights × INT8 activations with INT32 accumulation for matrix operations, ROM lookup tables with software interpolation for nonlinear functions (softmax, GELU, SiLU, layer norm). Realistic demo targets are 100M–300M parameter models.
+Quantized LLM inference: INT8 weights × INT8 activations with INT32 accumulation for matrix operations, and the SFU's hardware piecewise-linear evaluation for nonlinear functions (softmax, GELU, SiLU, RMSNorm/LayerNorm, RoPE). The shipped flagship is GPT-2 124M. The next target is a Llama/Qwen3-class model at 4B–8B parameters on the multi-SM F2 machine (bring-up plan: [/project-plans/boldly-scaling-skua.md](/project-plans/boldly-scaling-skua.md)). The size and speed envelope is spec §9.3: HBM capacity bounds model size, and the tensor array's weight feed, not HBM bandwidth, bounds batch-1 decode.
 
 ---
 

@@ -1,8 +1,8 @@
 # FPGA GPU Accelerator
 
-This repository contains a from-scratch GPU design aimed at FPGA implementation, plus a C++ performance simulator and runner used to execute and benchmark kernels today. The target machine is a single streaming multiprocessor (SM) that executes 32-thread SIMT warps using RV32IM plus custom instructions for quantized LLM inference.
+This repository contains a from-scratch GPU design aimed at FPGA implementation, plus a C++ performance simulator and runner used to execute and benchmark kernels today. The target machine is a set of streaming multiprocessors (SMs) that execute 32-thread SIMT warps using RV32IM plus custom instructions for quantized LLM inference. They are composed N-wide over one shared HBM address space, and the primary deployment platform is an AWS F2 instance.
 
-The architecture is loosely inspired by an NVIDIA SM, but constrained for FPGA feasibility: integer-only arithmetic, a single SM, a small per-SM shared-memory scratchpad with an all-warp `BARRIER`, and hardware warp-divergence support (active mask + reconvergence stack) rather than a full SIMT divergence stack hierarchy.
+The architecture is loosely inspired by an NVIDIA SM, but constrained for FPGA feasibility: integer-only arithmetic, no L2 or coherence between SMs, a small per-SM shared-memory scratchpad with an all-warp `BARRIER`, and hardware warp-divergence support (active mask + reconvergence stack) rather than a full SIMT divergence stack hierarchy.
 
 ## Current Scope
 
@@ -273,7 +273,7 @@ The same three benches also accept `--rtl-cl`, the second RTL arm: it runs the
 chain on the Verilated **CL core** (`rtl/core/cl_core.sv`, elaborated with
 `NUM_SMS=1`) driven the way a host drives it — CSR pokes on the AXI4-Lite face
 and images through the load window — so it exercises the launch surface the
-eventual FPGA runner will use. Two differences from `--rtl` matter:
+F2 runner will use. Two differences from `--rtl` matter:
 
 * **One persistent machine for the whole chain**, where `--rtl` builds a fresh
   harness per launch. Relaunch, the per-launch GPR sweep and the `CTRL.RESET`
@@ -565,7 +565,7 @@ Structured trace output written via `--trace-file` is suitable for Chrome trace 
 
 ## Target Workload
 
-The design is aimed at quantized LLM inference: `INT8 x INT8 -> INT32` accumulation for matrix-heavy kernels, with lookup-table-assisted nonlinear functions such as softmax, GELU, SiLU, and layer norm. The intended demo range is roughly 100M-300M parameter models.
+The design is aimed at quantized LLM inference: `INT8 x INT8 -> INT32` accumulation for matrix-heavy kernels, with the SFU's piecewise-linear evaluation for nonlinear functions such as softmax, GELU, SiLU, RMSNorm/LayerNorm and RoPE. The primary platform is an AWS F2 instance with 6-8 SMs and 16 GB of HBM (see [resources/aws_f2_target.md](resources/aws_f2_target.md)). GPT-2 124M is the shipped flagship; the next target is a Llama/Qwen3-class model at 4B-8B parameters (bring-up plan: [project-plans/boldly-scaling-skua.md](project-plans/boldly-scaling-skua.md); size and speed envelope: spec §9.3).
 
 ### Tensor Core Programming Model
 
