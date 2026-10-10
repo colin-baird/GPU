@@ -341,6 +341,21 @@ void SimConfig::validate() const {
             "copy_engine_max_inflight must be a power of two (the copy "
             "engine's line-buffer ring pointer wraps on its own carry in RTL)");
     }
+    if (static_cast<uint64_t>(num_mshrs) + copy_engine_max_inflight >
+        (uint64_t{1} << kMemReadIdBits)) {
+        // The L1's [0, num_mshrs) and the copy engine's
+        // [num_mshrs, num_mshrs + copy_engine_max_inflight) share one
+        // kMemReadIdBits-wide id field (spec sec 5.3.4). Past it the RTL
+        // wraps an id onto another requester's -- a misrouted line, not a
+        // fault -- so the model refuses the configuration instead.
+        throw std::invalid_argument(
+            "num_mshrs + copy_engine_max_inflight (" +
+            std::to_string(static_cast<uint64_t>(num_mshrs) +
+                           copy_engine_max_inflight) +
+            ") must be <= 2^kMemReadIdBits = " +
+            std::to_string(uint64_t{1} << kMemReadIdBits) +
+            " (the transport's read-id field, spec sec 5.3.4)");
+    }
     if (shared_mem_size_words < 1) {
         throw std::invalid_argument("shared_mem_size_words must be >= 1");
     }

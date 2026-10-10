@@ -195,7 +195,7 @@ using rtl_tb::kLineWords;
 // SimConfig's defaults below so the two cannot drift silently.
 constexpr uint32_t kLineBeats = static_cast<uint32_t>(kBeats);  // LINE_BEATS
 constexpr uint32_t kWriteQDepth = 4;                            // WRITE_Q_DEPTH
-constexpr uint32_t kMaxReadIds = 12;                            // MAX_READ_IDS
+constexpr uint32_t kMaxReadIds = 20;                            // MAX_READ_IDS
 
 // The RTL's structural read depth, derived in the header and re-derived
 // empirically by probe_calibration(). There is no write counterpart any more:

@@ -115,7 +115,7 @@ module synth_probe_lsu_cluster (
     localparam int unsigned BREC_W = 2 * AGEN_BEAT_LANES * WORD_W; // 512
     localparam int unsigned META_W = LANES + 1 + 2 + 1 + DEST_W + WARP_W;  // 44
     localparam int unsigned FCNT_W = $clog2(FIFO_ENTRIES + 1);     // 3
-    localparam int unsigned MEM_ID_W   = lsu_pkg::MEM_ID_W;        // 4
+    localparam int unsigned MEM_ID_W   = lsu_pkg::MEM_ID_W;        // 5
     localparam int unsigned BEAT_IDX_W = $clog2(lsu_pkg::LINE_BEATS);  // 2
 
     // ---- stimulus -----------------------------------------------------------

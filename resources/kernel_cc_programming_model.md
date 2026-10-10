@@ -666,9 +666,9 @@ a runtime panic (cause `0xB`) at the `gpu_cp_async` and copies nothing:
   write conflict-free)
 - **a row must fit the engine's line buffers**: the cache lines covering one row,
   `⌈((gsrc + r·S) mod 128 + L) / 128⌉`, may not exceed `copy_engine_max_inflight`
-  (8) for any row `r`. The engine holds *all* of a row's line buffers until the
+  (16) for any row `r`. The engine holds *all* of a row's line buffers until the
   row has landed whole and been written, so a longer row could never assemble.
-  At the defaults that is **`L ≤ 900`** for any alignment (`L ≤ 1024` when `gsrc`
+  At the defaults that is **`L ≤ 1924`** for any alignment (`L ≤ 2048` when `gsrc`
   and `S` are line multiples). Stage more than that as **more rows**, not a
   longer one: `R` contiguous 256 B rows at `S = L = 256` copy byte-for-byte what
   one `R·256` row would, and pipeline across rows besides

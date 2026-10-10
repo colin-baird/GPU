@@ -86,7 +86,7 @@ module synth_probe_mem_cluster (
 );
 
     localparam int unsigned ADDR_W = lsu_pkg::ADDR_W;      // 32
-    localparam int unsigned ID_W   = lsu_pkg::MEM_ID_W;    // 4
+    localparam int unsigned ID_W   = lsu_pkg::MEM_ID_W;    // 5
     localparam int unsigned LINE_W = lsu_pkg::LINE_W;      // 1024
     localparam int unsigned AVL_W  = lsu_pkg::AVL_DATA_W;  // 256
     localparam int unsigned BE_W   = lsu_pkg::AVL_BE_W;    // 32

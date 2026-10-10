@@ -50,7 +50,7 @@ TEST_CASE("SimConfig: default values for memory-backend knobs", "[config]") {
     CHECK(c.dramsim3_output_dir == "/tmp/dramsim3");
     CHECK(c.fpga_clock_mhz == Approx(150.0));
     CHECK(c.dram_clock_mhz == Approx(400.0));
-    CHECK(c.dramsim3_request_fifo_depth == 64u);
+    CHECK(c.dramsim3_request_fifo_depth == 96u);
     CHECK(c.dramsim3_bytes_per_burst == 32u);
     REQUIRE_NOTHROW(c.validate());
 }
@@ -80,7 +80,7 @@ TEST_CASE("SimConfig::from_json parses all DRAMSim3 knobs", "[config]") {
         "dramsim3_output_dir": "/tmp/dramsim3-test",
         "fpga_clock_mhz": 200.0,
         "dram_clock_mhz": 533.3,
-        "dramsim3_request_fifo_depth": 64,
+        "dramsim3_request_fifo_depth": 96,
         "dramsim3_bytes_per_burst": 32
     })";
     const std::string path = write_temp_json(json);
@@ -93,7 +93,7 @@ TEST_CASE("SimConfig::from_json parses all DRAMSim3 knobs", "[config]") {
     CHECK(c.dramsim3_output_dir == "/tmp/dramsim3-test");
     CHECK(c.fpga_clock_mhz == Approx(200.0));
     CHECK(c.dram_clock_mhz == Approx(533.3));
-    CHECK(c.dramsim3_request_fifo_depth == 64u);
+    CHECK(c.dramsim3_request_fifo_depth == 96u);
     CHECK(c.dramsim3_bytes_per_burst == 32u);
     REQUIRE_NOTHROW(c.validate());
 }
@@ -131,12 +131,12 @@ TEST_CASE("SimConfig::validate rejects undersized DRAMSim3 request FIFO",
     SimConfig c;
     c.memory_backend = "dramsim3";
     // (num_mshrs + copy_engine_max_inflight + write_buffer_depth) *
-    // chunks_per_line = (4+8+4)*4 = 64.
+    // chunks_per_line = (4+16+4)*4 = 96.
     c.dramsim3_request_fifo_depth = 32;
     REQUIRE_THROWS_AS(c.validate(), std::invalid_argument);
 
     // Exactly the minimum is acceptable.
-    c.dramsim3_request_fifo_depth = 64;
+    c.dramsim3_request_fifo_depth = 96;
     REQUIRE_NOTHROW(c.validate());
 
     // The check is gated on memory_backend; under "fixed" it doesn't fire.
@@ -154,7 +154,7 @@ TEST_CASE("SimConfig::apply_cli_overrides sets DRAMSim3 knobs", "[config]") {
         "--dramsim3-output-dir=/tmp/out",
         "--fpga-clock-mhz=120.5",
         "--dram-clock-mhz=800.0",
-        "--dramsim3-request-fifo-depth=64",
+        "--dramsim3-request-fifo-depth=96",
         "--dramsim3-bytes-per-burst=32",
     });
 
@@ -166,7 +166,7 @@ TEST_CASE("SimConfig::apply_cli_overrides sets DRAMSim3 knobs", "[config]") {
     CHECK(c.dramsim3_output_dir == "/tmp/out");
     CHECK(c.fpga_clock_mhz == Approx(120.5));
     CHECK(c.dram_clock_mhz == Approx(800.0));
-    CHECK(c.dramsim3_request_fifo_depth == 64u);
+    CHECK(c.dramsim3_request_fifo_depth == 96u);
     CHECK(c.dramsim3_bytes_per_burst == 32u);
     REQUIRE_NOTHROW(c.validate());
 }
@@ -218,6 +218,49 @@ TEST_CASE("SimConfig: tensor_fifo_depth capped at 255 (8-bit outstanding "
     CHECK_THROWS_AS(c.validate(), std::invalid_argument);
     c.tensor_fifo_depth = 0;
     CHECK_THROWS_AS(c.validate(), std::invalid_argument);
+}
+
+TEST_CASE("SimConfig::validate bounds the read-id budget by the transport's "
+          "id field",
+          "[config][copy]") {
+    // Spec sec 5.3.4: the L1 owns ids [0, num_mshrs) and the copy engine
+    // [num_mshrs, num_mshrs + copy_engine_max_inflight), both carried in the
+    // one kMemReadIdBits-wide field the RTL transport is built with. A sum
+    // past 2^kMemReadIdBits would wrap an id onto the other requester's range
+    // in hardware, so the model must refuse it rather than run it.
+    const uint32_t ids = 1u << SimConfig::kMemReadIdBits;
+    using Catch::Matchers::Contains;
+
+    SimConfig defaults;
+    REQUIRE_NOTHROW(defaults.validate());
+    CHECK(defaults.num_mshrs + defaults.copy_engine_max_inflight <= ids);
+
+    SECTION("a budget that exactly fills the field is legal") {
+        SimConfig c;
+        c.num_mshrs = ids / 2;
+        c.copy_engine_max_inflight = ids / 2;
+        CHECK_NOTHROW(c.validate());
+    }
+    SECTION("one id past the field is rejected through the MSHR term") {
+        SimConfig c;
+        c.num_mshrs = ids / 2 + 1;
+        c.copy_engine_max_inflight = ids / 2;
+        CHECK_THROWS_WITH(c.validate(), Contains("kMemReadIdBits"));
+    }
+    SECTION("a line-buffer budget as wide as the field leaves no MSHR ids") {
+        SimConfig c;
+        c.num_mshrs = 1;
+        c.copy_engine_max_inflight = ids;
+        CHECK_THROWS_WITH(c.validate(), Contains("kMemReadIdBits"));
+    }
+    SECTION("the sum is not computed in a width that can wrap") {
+        // 0xFFFFFFFF + 1 wraps to 0 in uint32_t, which a 32-bit sum would
+        // accept as fitting.
+        SimConfig c;
+        c.num_mshrs = 0xFFFFFFFFu;
+        c.copy_engine_max_inflight = 1;
+        CHECK_THROWS_WITH(c.validate(), Contains("kMemReadIdBits"));
+    }
 }
 
 TEST_CASE("SimConfig::validate rejects num_sfu_lanes that does not divide WARP_SIZE",

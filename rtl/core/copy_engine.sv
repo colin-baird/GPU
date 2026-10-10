@@ -282,8 +282,8 @@
 //     COPY_MAX_INFLIGHT, because a row is written only once it has landed
 //     WHOLE and its buffers are held until it does. The worst word-aligned
 //     offset is LINE_BYTES - 4, so the bound is L <= COPY_MAX_INFLIGHT *
-//     LINE_BYTES - (LINE_BYTES - 4) = 900 bytes at the shipped geometry
-//     (ceil((124 + 900) / 128) = 8 exactly). This is a DESCRIPTOR-LEGALITY
+//     LINE_BYTES - (LINE_BYTES - 4) = 1924 bytes at the shipped geometry
+//     (ceil((124 + 1924) / 128) = 16 exactly). This is a DESCRIPTOR-LEGALITY
 //     rule, spec §2.7.2: the issue-stage PANIC_COPY_DESC gate rejects a
 //     violating descriptor over the worst row offset, so no such descriptor
 //     reaches this unit and the bound is unguarded here for the same reason
@@ -508,9 +508,9 @@ module copy_engine #(
     // ---- geometry, aliased once ------------------------------------------
     localparam int unsigned WARP_W     = lsu_pkg::WARP_W;             // 3
     localparam int unsigned ADDR_W     = lsu_pkg::ADDR_W;             // 32
-    localparam int unsigned ID_W       = lsu_pkg::MEM_ID_W;           // 4
+    localparam int unsigned ID_W       = lsu_pkg::MEM_ID_W;           // 5
     localparam int unsigned NUM_MSHRS  = lsu_pkg::NUM_MSHRS;          // 4
-    localparam int unsigned SLOTS      = lsu_pkg::COPY_MAX_INFLIGHT;  // 8
+    localparam int unsigned SLOTS      = lsu_pkg::COPY_MAX_INFLIGHT;  // 16
     localparam int unsigned LINE_BYTES = lsu_pkg::LINE_BYTES;         // 128
     localparam int unsigned BEATS      = lsu_pkg::LINE_BEATS;         // 4
     localparam int unsigned AVL_W      = lsu_pkg::AVL_DATA_W;         // 256
@@ -534,25 +534,25 @@ module copy_engine #(
     localparam int unsigned HALF_SEL_W = $clog2(BANKS);               // 4
 
     // Line-buffer file: one entry per HALF LINE.
-    localparam int unsigned ENT_DEPTH  = SLOTS * 2;                   // 16
-    localparam int unsigned ENT_AW     = $clog2(ENT_DEPTH);           // 4
-    localparam int unsigned SLOT_W     = $clog2(SLOTS);               // 3
-    localparam int unsigned SLOT_CNT_W = $clog2(SLOTS + 1);           // 4
+    localparam int unsigned ENT_DEPTH  = SLOTS * 2;                   // 32
+    localparam int unsigned ENT_AW     = $clog2(ENT_DEPTH);           // 5
+    localparam int unsigned SLOT_W     = $clog2(SLOTS);               // 4
+    localparam int unsigned SLOT_CNT_W = $clog2(SLOTS + 1);           // 5
 
     // Row window (divergence D5): COPY_MAX_INFLIGHT + 1 started-but-unwritten
     // rows. One more than the line budget, so the walker is bounded by the
     // buffers rather than by the window in every reachable state.
-    localparam int unsigned RWIN       = SLOTS + 1;                   // 9
-    localparam int unsigned RW_PTR_W   = $clog2(RWIN);                // 4
-    localparam int unsigned RW_CNT_W   = $clog2(RWIN + 1);            // 4
-    localparam int unsigned LN_W       = SLOT_CNT_W;                  // 4
+    localparam int unsigned RWIN       = SLOTS + 1;                   // 17
+    localparam int unsigned RW_PTR_W   = $clog2(RWIN);                // 5
+    localparam int unsigned RW_CNT_W   = $clog2(RWIN + 1);            // 5
+    localparam int unsigned LN_W       = SLOT_CNT_W;                  // 5
 
     // Descriptor field widths (spec §2.7.1's packed shape).
     localparam int unsigned L_W        = 16;
     localparam int unsigned R_W        = 12;
     localparam int unsigned MODE_W     = 4;
     localparam int unsigned WORDS_W    = L_W - 2;                     // 14
-    localparam int unsigned HALVES_W   = $clog2(2*SLOTS + 1);         // 5
+    localparam int unsigned HALVES_W   = $clog2(2*SLOTS + 1);         // 6
 
     // The formatter's staging geometry. A destination word address matters
     // only through SM_WORD_W bits (bank + row) plus an out-of-range verdict, so
@@ -627,6 +627,18 @@ module copy_engine #(
     end
     if (SLOTS != (1 << SLOT_W)) begin : g_slot_guard
         copy_engine_inflight_depth_must_be_a_power_of_two u_static_assert ();
+    end
+    // The whole id space must fit the transport's id field (spec §5.3.4):
+    // the L1's [0, NUM_MSHRS) and this unit's [NUM_MSHRS, NUM_MSHRS + SLOTS).
+    // Every id expression here is ID_W bits wide — ID_BASE is NUM_MSHRS
+    // sliced to ID_W, a request id is ID_BASE + slot, a response's slot is
+    // id - ID_BASE — so a budget past 2**ID_W would wrap an id onto an MSHR's
+    // (or truncate ID_BASE itself) and misroute lines silently. Holding this
+    // bound also makes ID_W > SLOT_W, which the range-escape check on the
+    // slot difference's high bits relies on.
+    if ((NUM_MSHRS < 1) || ((NUM_MSHRS + SLOTS) > (1 << ID_W))) begin : g_id_space_guard
+        copy_engine_read_id_space_must_fit_the_transport_id_field
+            u_static_assert ();
     end
     if (FIFO_DEPTH < 4) begin : g_fifo_guard
         copy_engine_command_fifo_needs_at_least_four_entries u_static_assert ();

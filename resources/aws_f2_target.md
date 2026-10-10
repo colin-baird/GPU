@@ -119,7 +119,8 @@ shaped by this fabric:
   response-address recovery (`u_rd_issued`) inside a settled unit. The
   reorder mechanism is a **ticket queue of channel indices** pushed in
   read-acceptance order plus **per-channel line buffering sized to the SM's
-  12-read outstanding ceiling**; per-channel returns are already in order, so
+  outstanding-read ceiling** (`MAX_READ_IDS`, 20 reads: 4 MSHRs + 16 copy
+  line buffers); per-channel returns are already in order, so
   no random-access reorder buffer exists. **The reorder mechanism is required
   whenever a port carries traffic to more than one PC**, not only when the
   port is widened: whether the fan-out comes from widening to 4 PCs or from a

@@ -166,7 +166,7 @@ module synth_probe_copy_engine (
 
     localparam int unsigned WARP_W   = lsu_pkg::WARP_W;                   // 3
     localparam int unsigned ADDR_W   = lsu_pkg::ADDR_W;                   // 32
-    localparam int unsigned ID_W     = lsu_pkg::MEM_ID_W;                 // 4
+    localparam int unsigned ID_W     = lsu_pkg::MEM_ID_W;                 // 5
     localparam int unsigned BIDX_W   = $clog2(lsu_pkg::LINE_BEATS);       // 2
     localparam int unsigned AVL_W    = lsu_pkg::AVL_DATA_W;               // 256
 

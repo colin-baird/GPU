@@ -15,6 +15,16 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### The read-id budget at 20 (`COPY_MAX_INFLIGHT` 16, `MEM_ID_W` derived = 5) — SYNTH-PENDING
+
+- **Date:** 2026-10-09
+- **Commit:** (this change)
+- **What changed:** the copy engine's line-buffer budget grows from 8 to 16 in RTL (`lsu_pkg::COPY_MAX_INFLIGHT`) and sim (`copy_engine_max_inflight`), so `MAX_READ_IDS` is 20 and the transport's read-id field `MEM_ID_W` is DERIVED as `$clog2(MAX_READ_IDS)` = 5 (it was a hand-pinned 4 that only a comment tied to the budget). Everything sized from `MAX_READ_IDS` follows: `lsu_mem_if`'s three read-side `fifo_reg` queues (20 deep, 37/32/37 b), `mem_bus_wrapper`'s pending-id queue (20 × 5 b), the copy engine's line-buffer file (16 lanes × `prim_ram_sdp` 32 × 32), 4-bit slot ring, 17-entry row window and 16 × 5 b slot→row map, the splitter's ticket FIFO (20) and per-channel beat `fifo_ram` (80 × 256 b, was 48), and the bridge's response crossing (`fifo_async` 128 × 256 b, was 64). New guards: `copy_engine`'s `g_id_space_guard` (`NUM_MSHRS >= 1`, `NUM_MSHRS + COPY_MAX_INFLIGHT <= 2**MEM_ID_W`) and `SimConfig::validate()` rejecting `num_mshrs + copy_engine_max_inflight > 2^kMemReadIdBits` (5). §2.7.2's row bound widens to L ≤ 1924; the DRAMSim3 request-FIFO default is 96.
+- **Covered now:** `test_config`'s id-field case (exactly full accepted, one past rejected through either term, no 32-bit wrap); every existing unit TB, mutant arm, drift guard, `lsu_mem_if` replay and lockstep, the composed L1/LSU/copy/sm_top TBs, the SM/soc/CL harness smokes and the `rtl_e2e` families at the new shape (TB mirror constants moved: `kMaxReadIds` 20, `kSlots` 16, `kMemIds` 32).
+- **Not covered:** no directed scenario holds all 20 ids in flight with 16 resident copy lines at composed scope; the RTL id-space guard's firing was checked by hand (a temporary package edit), not by a ctest; the widened 1924-byte row bound has no functional-model case at the default geometry (`test_copy_functional` pins its tables to an 8-buffer file); `tests/synthetic/copy_engine_smoke/copy_boundary_golden.trace` is a stale, unread artifact (its OP_ACCEPT cycle and now its CONFIG line and id range disagree with the tree).
+- **SYNTH-PENDING:** P30 `copy_engine` (M10K expected to stay 18 — a 32-deep lane is still one block — ALM/registers will rise from the doubled slot bookkeeping and the 17-entry row window; probe prose still describes DEPTH 16 / a 9-entry window), P31 `copy_mem_smem_cluster`, P17/P23/P27 (the transport's queues, ~+0.9 K flops), P48 whole SM; Vivado `mem_port_splitter` (bram_tile prediction 16 unchanged; prose says 48 deep / 12 × 2 b), `avl_axi3_bridge` (u_resp LUTRAM roughly doubles; prose says 256 b × 64), `cl_core`, and the F2 6-SM build.
+- **Test priority:** medium
+
 ### Multi-SM kernel ABI fixes without a multi-SM gate above two SMs: the 64-gwarp stack reservation, the gwarp-keyed attention-decode scratch, and the decode benches' `hbm_f2` pass-through
 
 - **Date:** 2026-10-09

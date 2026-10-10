@@ -39,10 +39,10 @@
 namespace copy_ref {
 
 // Geometry, restated from the shipped defaults rather than read from a DUT:
-// lsu_pkg (NUM_MSHRS 4, COPY_MAX_INFLIGHT 8, LINE_BYTES 128, LINE_BEATS 4,
+// lsu_pkg (NUM_MSHRS 4, COPY_MAX_INFLIGHT 16, LINE_BYTES 128, LINE_BEATS 4,
 // AVL_DATA_W 256) and smem_pkg (BANKS 16, WREC_W 42, OOB_BYTES 32768).
 constexpr uint32_t kNumMshrs = 4;
-constexpr uint32_t kSlots = 8;
+constexpr uint32_t kSlots = 16;
 constexpr uint32_t kLineBytes = 128;
 constexpr uint32_t kLineWords = kLineBytes / 4;
 constexpr uint32_t kBeats = 4;

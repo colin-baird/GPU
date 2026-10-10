@@ -278,7 +278,7 @@ public:
         }
     }
 
-    static constexpr std::size_t kMaxReadIds = 12;  // lsu_pkg::MAX_READ_IDS
+    static constexpr std::size_t kMaxReadIds = 20;  // lsu_pkg::MAX_READ_IDS
     void issue_read(uint32_t addr) {
         for (int guard = 0; guard < 20000; guard++) {
             if (issue_order.size() < kMaxReadIds) break;

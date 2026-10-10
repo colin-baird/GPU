@@ -63,14 +63,14 @@ namespace {
 
 // ---------------------------------------------------------------------------
 // Geometry, restated from lsu_pkg's shipped defaults rather than read from the
-// DUT: NUM_MSHRS 4, MEM_ID_W 4, LINE_BEATS 4, DATA_W 256. Hence IDX_W 2,
+// DUT: NUM_MSHRS 4, MEM_ID_W 5, LINE_BEATS 4, DATA_W 256. Hence IDX_W 2,
 // BEAT_W 2, and DEPTH = NUM_MSHRS * LINE_BEATS = 16 — the structural ceiling,
 // which is why `full_q` is unreachable and why nothing here ever pushes past
 // it (a push while full is ILLEGAL at the `fifo_ram` boundary).
 // ---------------------------------------------------------------------------
 constexpr uint32_t kNumMshrs = 4;
 constexpr uint32_t kLineBeats = 4;
-constexpr uint32_t kMemIds = 16;  // 1 << MEM_ID_W
+constexpr uint32_t kMemIds = 32;  // 1 << MEM_ID_W
 constexpr size_t kDepth = 16;
 constexpr int kDataWords = 8;  // 256 b presented by Verilator as 8 x uint32_t
 

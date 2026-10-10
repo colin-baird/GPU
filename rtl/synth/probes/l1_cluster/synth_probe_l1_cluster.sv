@@ -120,7 +120,7 @@ module synth_probe_l1_cluster (
     localparam int unsigned OFFV_W = LANES * OFF_W;                   // 224
     localparam int unsigned PAYV_W = LANES * WORD_W;                  // 1024
     localparam int unsigned WBEAT_W = BEAT_LANES * WORD_W;            // 256
-    localparam int unsigned MEM_ID_W  = lsu_pkg::MEM_ID_W;            // 4
+    localparam int unsigned MEM_ID_W  = lsu_pkg::MEM_ID_W;            // 5
     localparam int unsigned BEAT_IDX_W = $clog2(lsu_pkg::LINE_BEATS); // 2
 
     // ---- stimulus -----------------------------------------------------------

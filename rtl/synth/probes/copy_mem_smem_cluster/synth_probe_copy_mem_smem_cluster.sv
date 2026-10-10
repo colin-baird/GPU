@@ -116,7 +116,7 @@ module synth_probe_copy_mem_smem_cluster (
     localparam int unsigned AVL_W   = lsu_pkg::AVL_DATA_W;             // 256
     localparam int unsigned BE_W    = lsu_pkg::AVL_BE_W;               // 32
     localparam int unsigned BC_W    = lsu_pkg::BURSTCOUNT_W;           // 11
-    localparam int unsigned MEM_ID_W = lsu_pkg::MEM_ID_W;              // 4
+    localparam int unsigned MEM_ID_W = lsu_pkg::MEM_ID_W;              // 5
     localparam int unsigned VEC_W   = LANES * WORD_W;                  // 1024
     localparam int unsigned BREC_W  = 2 * 8 * WORD_W;                  // 512
     localparam int unsigned META_W  = LANES + 1 + 2 + 1 + DEST_W + WARP_W;  // 44

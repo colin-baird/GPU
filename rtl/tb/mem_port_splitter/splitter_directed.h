@@ -70,7 +70,7 @@ using rtl_tb::pattern_word;
 // the real master never exceeds it and both splitter queues are sized to it.
 // The bench honours the same bound — pushing past it is the interface violation
 // the ticket FIFO deliberately does not absorb.
-constexpr uint32_t kMaxReadIds = 12;
+constexpr uint32_t kMaxReadIds = 20;
 // The unit's MAX_OUTSTANDING_WR default: the admission-gate bound.
 constexpr uint32_t kMaxOutstandingWr = 16;
 // lsu_pkg::BURSTCOUNT_W, the per-channel field width in the packed plane.

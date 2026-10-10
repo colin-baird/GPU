@@ -60,6 +60,10 @@ SimConfig make_config(uint32_t num_warps = 1) {
     SimConfig c;
     c.num_warps = num_warps;
     c.start_pc = 0;
+    // The covering-line tables below are derived at an eight-buffer file
+    // (see "covering-line geometry"), pinned here rather than inherited from
+    // the SimConfig default so the tables stay exact if the default moves.
+    c.copy_engine_max_inflight = 8;
     return c;
 }
 
@@ -91,7 +95,7 @@ uint32_t ref_tile_dest(uint32_t dest_base, uint32_t row_bytes, uint32_t r,
 
 // --- covering-line geometry -------------------------------------------------
 // The "a row fits the line-buffer file" rule (spec sec 2.7.2) is evaluated
-// against the DEFAULT geometry these fixtures run at: cache_line_size_bytes =
+// against the geometry these fixtures pin in make_config(): cache_line_size_bytes =
 // 128 and copy_engine_max_inflight = 8. A row is legal iff
 //   ceil((offset_in_line + L) / 128) <= 8   <=>   offset_in_line + L <= 1024,
 // where offset_in_line = (G + r*S) mod 128 for EVERY row r. The worst
@@ -109,7 +113,7 @@ constexpr uint32_t kMaxLAtWorstOffset = 900;   // 124 + 900 == 1024
 constexpr uint32_t kMaxLAtLineAligned = 1024;  //   0 + 1024 == 1024
 
 // The tables are only meaningful at the geometry they were derived for.
-void require_default_geometry(const SimConfig& c) {
+void require_fixture_geometry(const SimConfig& c) {
     REQUIRE(c.cache_line_size_bytes == kLineBytes);
     REQUIRE(c.copy_engine_max_inflight == kInflightBudget);
 }
@@ -481,7 +485,7 @@ TEST_CASE("CopyEngine ISA: illegal descriptors panic with cause 0xB",
         {"TILE L = 912 at offset 124",
          1024, 16, 912, isa::COPY_MODE_TILE, kGWorstOffset, 0x1000},
     };
-    require_default_geometry(make_config());
+    require_fixture_geometry(make_config());
     for (const Case& c : cases) {
         INFO("descriptor violation: " << c.name);
         CopyFixture f(c.gsrc, c.sdst, c.stride, c.rows, c.row_bytes, c.mode,
@@ -528,7 +532,7 @@ TEST_CASE("CopyEngine ISA: the row-length rule faults at the CPASYNC with no "
     //      31 rows x 904 B into the scratchpad before faulting. Zero bytes may
     //      appear anywhere.
     auto config = make_config();
-    require_default_geometry(config);
+    require_fixture_geometry(config);
     config.kernel_args[0] = 4;                       // x1 = S
     config.kernel_args[1] = isa::pack_copy_shape(32, kMaxLAtWorstOffset + 4,
                                                  isa::COPY_MODE_LINEAR);  // x2
@@ -636,7 +640,7 @@ TEST_CASE("CopyEngine ISA: legal boundary descriptors do NOT panic",
         {"TILE L = 896 at offset 124",
          1024, 16, 896, isa::COPY_MODE_TILE, kGWorstOffset, 0x1000},
     };
-    require_default_geometry(make_config());
+    require_fixture_geometry(make_config());
     for (const Case& c : cases) {
         INFO("legal descriptor: " << c.name);
         CopyFixture f(c.gsrc, c.sdst, c.stride, c.rows, c.row_bytes, c.mode,
@@ -651,7 +655,7 @@ TEST_CASE("CopyEngine ISA: the row-length bound scales with the geometry",
     // "It scales with both parameters" (spec sec 2.7.2). The rule is
     // ceil((offset + L) / cache_line_size_bytes) <= copy_engine_max_inflight,
     // not a hard-coded 900/1024 -- so a build with a SMALLER buffer file
-    // rejects rows the default geometry admits, at exactly the shrunken bound.
+    // rejects rows the fixture geometry admits, at exactly the shrunken bound.
     // A check written against the default numbers would pass every case above
     // and fail every one here.
     struct Case { uint32_t inflight, row_bytes; bool legal; };
@@ -659,7 +663,7 @@ TEST_CASE("CopyEngine ISA: the row-length bound scales with the geometry",
         // Two 128-B buffers: a line-aligned row may be 256 B, no more.
         {2, 256, true},
         {2, 260, false},
-        // The length the DEFAULT eight-buffer file accepts is far past it.
+        // The length the fixtures' eight-buffer file accepts is far past it.
         {2, kMaxLAtLineAligned, false},
         // Four buffers: the bound doubles again, and 260 becomes legal.
         {4, 260, true},

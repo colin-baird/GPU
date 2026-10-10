@@ -28,7 +28,7 @@
 // The sim's `MemoryResponse` carries no line data (the timing model is
 // tag-only), so it has no counterpart for `fill_beat_*` — see THE METADATA /
 // DATA SPLIT below, which is what lets this transport match the sim's data-free
-// queue contract without buffering 12 KB of line payload. The sim's separate
+// queue contract without buffering MAX_READ_IDS whole lines of payload. The sim's separate
 // write-completion channel has no counterpart either: Avalon-MM posts writes,
 // so the design synthesizes no write response (§5.6.1) and the cache keeps no
 // per-write accounting (§5.3.1 — a write pins nothing).
@@ -212,7 +212,7 @@
 //      copy-range head, the engine pops it), and pops when it acts. A head the
 //      client leaves alone stays put, including across the deferred-fill window
 //      of §5.3.4. One entry per COMPLETED READ, pushed by the read's LAST beat.
-//      12 entries x 36 bits is 432 flops.
+//      20 entries x 37 bits is 740 flops.
 //
 //   2. LINE DATA is NOT QUEUED, AND NEVER EXISTS AT LINE WIDTH HERE. Each
 //      AVL_DATA_W beat the wrapper presents is forwarded once, registered,
@@ -222,7 +222,7 @@
 //      next cycle. Clients capture beats into the per-id storage they already
 //      own (the L1's fill staging, §5.3.1; copy-engine line buffers, §4.6.2),
 //      which is where the data has to end up regardless. Queueing whole lines
-//      here would cost MAX_READ_IDS x 1,024 = 12,288 flops of pure duplication;
+//      here would cost MAX_READ_IDS x 1,024 = 20,480 flops of pure duplication;
 //      re-assembling one would cost a further 1,024 for a line that is
 //      immediately taken apart again.
 //
@@ -275,9 +275,9 @@
 // ---------------------------------------------------------------------
 // QUEUE SIZING ARGUMENTS
 //
-//   - Internal read queue, DEPTH = MAX_READ_IDS (12). The id-uniqueness ceiling
+//   - Internal read queue, DEPTH = MAX_READ_IDS (20). The id-uniqueness ceiling
 //     above. Exact, not conservative.
-//   - Issued-read-address queue, DEPTH = MAX_READ_IDS (12). Holds one entry per
+//   - Issued-read-address queue, DEPTH = MAX_READ_IDS (20). Holds one entry per
 //     read the wrapper has taken but not yet returned — a subset of the same
 //     ceiling. This queue exists because the wrapper's response channel carries
 //     {id, data} and NOT the address (deliberately: the wrapper is the protocol
@@ -286,7 +286,7 @@
 //     strictly in issue order (§5.6.1: the MPFE restores per-port order), which
 //     is the same property the wrapper's own pending-id queue rests on, so the
 //     pairing is head-to-head with no tag matching.
-//   - Response-metadata queue, DEPTH = MAX_READ_IDS (12). Same ceiling; this is
+//   - Response-metadata queue, DEPTH = MAX_READ_IDS (20). Same ceiling; this is
 //     the sim's documented response-queue bound (§5.6, "Read response queue").
 //   - Write queue, DEPTH = WRITE_Q_DEPTH (4). The restated `write_buffer_depth`
 //     (§5.3.2) — this queue IS the write buffer. `wr_req_stall` is its

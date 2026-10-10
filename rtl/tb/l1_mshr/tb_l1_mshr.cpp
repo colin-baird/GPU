@@ -68,7 +68,7 @@ namespace {
 // ---------------------------------------------------------------------------
 // Geometry, restated from the module header / shipped defaults rather than
 // read from the DUT: NUM_MSHRS 4, ADDR_W 32, LINE_BYTES 128 (a 25-bit line
-// address), MEM_ID_W 4, LINE_BEATS 4, META_CTL_W 275, PAY_BEAT_W 256,
+// address), MEM_ID_W 5, LINE_BEATS 4, META_CTL_W 275, PAY_BEAT_W 256,
 // PAY_COLS 4.
 // ---------------------------------------------------------------------------
 constexpr int kEntries = 4;

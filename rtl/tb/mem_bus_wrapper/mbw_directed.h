@@ -56,7 +56,7 @@ using rtl_tb::kLineWords;
 
 // lsu_pkg::MAX_READ_IDS — the §5.3.4 id ceiling the pending-read queue is sized
 // to exactly.
-constexpr int kMaxReadIds = 12;
+constexpr int kMaxReadIds = 20;
 
 // One staged write: the whole line plus a per-beat enable mask, which is the
 // shape the §5.3.2 masked store record has on the way out.
@@ -630,7 +630,7 @@ inline void scenario_read_beats_with_gaps() {
 // that line's own id and its own quarters.
 template <typename Dut>
 inline void scenario_pending_queue_at_depth() {
-    // A delay long enough that every one of the 12 commands is issued before
+    // A delay long enough that every one of the kMaxReadIds commands is issued before
     // the first line comes back: the queue is genuinely full, not merely busy.
     Bench<Dut> bench(/*delay=*/48);
     std::vector<uint32_t> addrs;

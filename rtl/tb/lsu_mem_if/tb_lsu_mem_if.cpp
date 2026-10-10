@@ -61,7 +61,7 @@ using rtl_tb::kBeats;
 using rtl_tb::kBeAll;
 using rtl_tb::kLineWords;
 
-constexpr int kMaxReadIds = 12;    // lsu_pkg::MAX_READ_IDS
+constexpr int kMaxReadIds = 20;    // lsu_pkg::MAX_READ_IDS
 constexpr int kWriteQDepth = 4;    // lsu_pkg::WRITE_Q_DEPTH
 
 // One staged write: the §5.3.2 masked store record.

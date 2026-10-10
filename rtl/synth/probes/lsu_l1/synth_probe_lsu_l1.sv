@@ -128,7 +128,7 @@ module synth_probe_lsu_l1 (
     localparam int unsigned ADDR_W     = lsu_pkg::ADDR_W;            // 32
     localparam int unsigned LINE_BYTES = lsu_pkg::LINE_BYTES;        // 128
     localparam int unsigned NUM_MSHRS  = lsu_pkg::NUM_MSHRS;         // 4
-    localparam int unsigned MEM_ID_W   = lsu_pkg::MEM_ID_W;          // 4
+    localparam int unsigned MEM_ID_W   = lsu_pkg::MEM_ID_W;          // 5
     localparam int unsigned LINE_BEATS = lsu_pkg::LINE_BEATS;        // 4
 
     localparam int unsigned SET_W   = $clog2(LINES);                 // 8

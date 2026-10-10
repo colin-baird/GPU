@@ -2386,8 +2386,10 @@ and knows nothing about MSHRs, chains, tags, lines or the transport's queues. Si
 ### `core/lsu_pkg.sv`
 
 Global-memory-path constants (spec §5.3 / §5.3.4 / §5.6 / §5.6.1): the fixed 128-byte line
-geometry, the external-memory transport's read-id space (`NUM_MSHRS` 4 + `COPY_MAX_INFLIGHT` 8 =
-`MAX_READ_IDS` 12, mirroring the sim's `num_mshrs` / `copy_engine_max_inflight` by name), the two
+geometry, the external-memory transport's read-id space (`NUM_MSHRS` 4 + `COPY_MAX_INFLIGHT` 16 =
+`MAX_READ_IDS` 20, mirroring the sim's `num_mshrs` / `copy_engine_max_inflight` by name, with the id
+field `MEM_ID_W` DERIVED as `$clog2(MAX_READ_IDS)` = 5 so no budget can outgrow it -- the sim restates
+the shipped width as `SimConfig::kMemReadIdBits` and its `validate()` refuses a budget past it), the two
 restated write-path depth (`WRITE_Q_DEPTH` 4 = the sim's `write_buffer_depth`, the depth of the
 §5.3.2 write buffer in masked store records, with a header note naming the spec paragraph that is
 the shared source of truth), and the
@@ -3199,8 +3201,8 @@ nothing at the writeback arbiter and writing no GPRF.
 | Completion out | `comp_valid_q` / `comp_warp_q`, REGISTERED one-cycle pulse, <=1/cycle, strictly in FIFO ARRIVAL ORDER -- §4.6.2's RTL obligation, which `CPWAIT imm > 0` infers and which has NO functional-simulator symptom. NOT gated by `stall`: its consumer, the scoreboard's outstanding-copy counter, is outside the writeback-stall freeze |
 | Drain out | `busy_q` -- a queued descriptor, a started row, or a resident line (§4.6.2 Drain / §6.5). A zero-logic function of committed state |
 
-- **The line-buffer file, and why it is per-lane.** `COPY_MAX_INFLIGHT` buffers of `LINE_BYTES`, as
-  `BANKS` per-word lanes of `prim_ram_sdp` at `DEPTH = 2 * COPY_MAX_INFLIGHT`; an ENTRY is a HALF
+- **The line-buffer file, and why it is per-lane.** `COPY_MAX_INFLIGHT` (16) buffers of `LINE_BYTES`, as
+  `BANKS` per-word lanes of `prim_ram_sdp` at `DEPTH = 2 * COPY_MAX_INFLIGHT` (32); an ENTRY is a HALF
   LINE addressed `{slot, half}`. A beat writes `AVL_DATA_W / WORD_W = BANKS/2` lanes (even beats the
   low half of a bank row, odd beats the high half, plain word writes); one entry read presents
   `BANKS` words = a whole bank-row group in one cycle, which is what sustains §5.7's
@@ -3350,10 +3352,16 @@ nothing at the writeback arbiter and writing no GPRF.
 - **The row-length bound is a DESCRIPTOR-LEGALITY rule, enforced at issue:** a row's covering line
   count must not exceed `COPY_MAX_INFLIGHT`, because a row is written only once it has landed WHOLE
   and its buffers are held until it does. The worst word-aligned offset is `LINE_BYTES - 4`, so the
-  bound is `L <= COPY_MAX_INFLIGHT * LINE_BYTES - (LINE_BYTES - 4)` = **900 bytes** at the shipped
-  geometry (`ceil((124 + 900) / 128) = 8` exactly). Spec §2.7.2 carries it as a legality row and the
+  bound is `L <= COPY_MAX_INFLIGHT * LINE_BYTES - (LINE_BYTES - 4)` = **1924 bytes** at the shipped
+  geometry (`ceil((124 + 1924) / 128) = 16` exactly). Spec §2.7.2 carries it as a legality row and the
   functional model rejects a violating descriptor with `PANIC_COPY_DESC` over the worst row, so this
   unit assumes it exactly as it assumes the alignment rules.
+- **The id space is elaboration-guarded** (`g_id_space_guard`): `NUM_MSHRS >= 1` and `NUM_MSHRS +
+  COPY_MAX_INFLIGHT <= 2**MEM_ID_W`. Every id expression in the unit is `MEM_ID_W` bits wide -- the
+  range base is `NUM_MSHRS` sliced to that width, a request id is base + slot, a response's slot is
+  id - base -- so a budget past the field would wrap a copy id onto an MSHR's and misroute lines
+  silently. With `MEM_ID_W` derived from `MAX_READ_IDS` the guard holds by construction; it stands for
+  a package edit that pins the width by hand.
 - **Status / ladder:** L0 (`rtl_lint_copy_engine`, `rtl_lint_copy_engine_single_port`,
   `rtl_lint_copy_engine_shallow_fifo`, `rtl_yosys_smoke_copy_engine`, plus the probe top's own
   `rtl_lint_synth_probe_copy_engine` / `rtl_yosys_smoke_synth_probe_copy_engine`); L1 **SMOKE only** --
@@ -5161,7 +5169,7 @@ in-order return stream.
 | Response path -- the reorder core | Three pieces, and no random-access reorder buffer anywhere: a **ticket FIFO** (`fifo_reg`, depth `TICKET_DEPTH`, entry = channel index) pushed in upstream read-acceptance order, which is the issue-order record -- the splitter never sees or needs a read id; **per-channel beat FIFOs** (`fifo_ram`, `AVL_DATA_W` wide, `RESP_FIFO_LINES x LINE_BEATS` deep), one per channel because up to `NUM_CHANNELS` returns can land at once; and a **presenter** that reads the ticket head, drains that channel's FIFO at <= 1 beat/cycle through one presentation register (cut-through), and pops the ticket on the final beat. One beat/cycle upstream is no new ceiling -- the SM face is one inbound beat per cycle already |
 | Why the response side is deadlock-free | At the default `RESP_FIFO_LINES` = `MAX_READ_IDS` the beat FIFOs are **guaranteed-accept**: the worst case is every outstanding read landing on one channel while an older ticket is pending elsewhere, and sizing to it removes response-side backpressure entirely. With no cross-channel wait anywhere, the presenter loop is trivially live. A smaller depth needs real response backpressure and is deferred to the AXI3 era (RREADY) |
 | Write completion (the seam's visibility observable) | One outstanding-posted-write counter: incremented at burst ADMISSION -- the cycle the burst's first beat is admitted into its channel's skid (the cycle it is taken at the face, or the cycle a parked beat 0 gets through), which is what lets the gate bound the counter exactly (a downstream-launch count would leave up to `NUM_CHANNELS` staged bursts uncounted at the gate; a face count would let a beat 0 taken during the stop's lag cross the bound) and is the stricter drain term -- decremented by the `wr_complete` pulses -- a POPCOUNT over the channels, since up to `NUM_CHANNELS` may pulse on one cycle -- composing same-cycle increment and decrement in the staged value (the scoreboard-counter idiom). An **admission gate** holds a new write burst while the counter is at `MAX_OUTSTANDING_WR`, which bounds the counter width and turns an adapter that never completes into visible backpressure rather than a silent wrap |
-| Parameters | `NUM_CHANNELS` (4; power of two, 1 legal as a degenerate pass-through), `CH_SEL_LSB` (29 = the 512 MB PC slices of the deployment map; the local Verilated build overrides it low so the e2e kernels actually span channels), `TICKET_DEPTH` (`lsu_pkg::MAX_READ_IDS` = 12, the exact ceiling -- read ids are unique while outstanding), `RESP_FIFO_LINES` (12 per channel), `MAX_OUTSTANDING_WR` (16). Both queue depths are elaboration-guarded at `>= MAX_READ_IDS`: the FIFOs push unguarded, so an under-sized queue would silently overflow into misattributed fills |
+| Parameters | `NUM_CHANNELS` (4; power of two, 1 legal as a degenerate pass-through), `CH_SEL_LSB` (29 = the 512 MB PC slices of the deployment map; the local Verilated build overrides it low so the e2e kernels actually span channels), `TICKET_DEPTH` (`lsu_pkg::MAX_READ_IDS` = 20, the exact ceiling -- read ids are unique while outstanding), `RESP_FIFO_LINES` (20 per channel, so an 80-beat `fifo_ram` per channel), `MAX_OUTSTANDING_WR` (16). Both queue depths are elaboration-guarded at `>= MAX_READ_IDS`: the FIFOs push unguarded, so an under-sized queue would silently overflow into misattributed fills |
 | Latency | ~1 cycle outbound (the command skid; the input skid adds nothing on the unstalled path) and ~1-2 inbound (the beat FIFO's registered head plus the presentation register) versus a direct wire-through seam, plus the registered stop's one-cycle lag on a refusal -- a REGISTERED small divergence, since the perf sim stays single-port; the soc-level diff gates compare memory images rather than cycles |
 | Reset / panic posture | Reset abandons splitter state, `mem_bus_wrapper`'s contract verbatim: legal under the one-launch-per-power-up harness contract, and a future persistent control plane must observe `idle` before relaunching |
 
@@ -5232,7 +5240,7 @@ still compare memory images, not cycles.
 | **A-I2 — one constant ID per port** | All reads on one ARID, all writes on one AWID: the AXI same-ID rules return R beats in AR order and complete writes in AW order, which is what the splitter's I1 premise and A-I1's in-order ring rest on |
 | **A-I3 — burst mapping** | One line burst = one INCR burst of `LINE_BEATS` beats (AxLEN=3, AxSIZE=5); per-beat Avalon byteenables map 1:1 onto WSTRB. ECC OFF on the deployment HBM (DM masking, no RMW) — board litmus at bring-up, fallback pre-declared (per-touched-run bursts, bridge-local) |
 | **A-I4 — wr_complete = BRESP** | The splitter's `ch_wr_complete` pulse is a B handshake crossed back (the event-only B FIFO), one pulse per burst, ≤1 per SM cycle |
-| **A-I5 — guaranteed-accept response path** | RREADY tied high; the response crossing is sized `RESP_FIFO_LINES >= MAX_READ_IDS` lines (elab-guarded) — the ceiling on beats every outstanding read can produce, since an id is held until its beats reach the SM. The splitter's sizing argument, carried down; no response backpressure exists |
+| **A-I5 — guaranteed-accept response path** | RREADY tied high; the response crossing is sized `RESP_FIFO_LINES >= MAX_READ_IDS` lines (elab-guarded; 20 lines = 80 beats at the shipped budget, rounded up to `fifo_async`'s power of two, 128) — the ceiling on beats every outstanding read can produce, since an id is held until its beats reach the SM. The splitter's sizing argument, carried down; no response backpressure exists |
 | **A-I6 — the fast domain is FIFO-to-register only** | 450 MHz on a −2 UltraScale+ part is ~2.2 ns: the AXI domain holds five `fifo_async` port faces and the handshake wires. The RAW ring, gates, address extension and counters all live in the SM domain |
 | **A-I7 — idle** | No read beats owed (`rd_beats_q`), no write un-BRESP'd (`owr_cnt_q`), no burst mid-capture (`wr_beat_q`) — ANDed at the soc seam into the same three drain consumers as the splitter's idle, and the quiesce predicate a control-plane reset must observe first (an in-flight AXI read cannot be abandoned) |
 | Address extension | `SLICE_REMAP=1` (deployment): `axi_addr = {slice_base[addr[31]], addr[28:0]}` — the channel's two 512 MB halves at host-programmed PC-slice bases; `slice_base` is quasi-static (writable only while idle, the control plane's gate), so it crosses no domain. `SLICE_REMAP=0` (the local harness build): zero-extension |

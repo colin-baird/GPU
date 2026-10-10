@@ -68,7 +68,7 @@ Options parse_options(int argc, char* argv[]) {
                 << " [--descriptors=N] [--rows=R] [--row-bytes=L] [--stride=S]\n"
                    "         (a row must fit the engine's line buffers: the cache lines it\n"
                    "          covers may not exceed --copy-engine-inflight, spec 2.7.2 --\n"
-                   "          L <= 900 at the 8-buffer default, and the sweep must raise the\n"
+                   "          L <= 1924 at the 16-buffer default, and the sweep must raise the\n"
                    "          budget before it raises L)\n"
                    "         [--num-warps=N] [--copy-engine-inflight=N] [--num-mshrs=N]\n"
                    "                            (inflight must be a power of two)\n"

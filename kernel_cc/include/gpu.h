@@ -378,7 +378,7 @@ GPU_INLINE void gpu_twait_group(int n) {
  *   mode must be LINEAR or TILE (other values are reserved);
  *   a ROW must fit the engine's line buffers -- the cache lines it covers,
  *   ceil(((gsrc + r*S) mod 128 + L) / 128), may not exceed
- *   copy_engine_max_inflight (8) for any row r, i.e. L <= 900 at any alignment.
+ *   copy_engine_max_inflight (16) for any row r, i.e. L <= 1924 at any alignment.
  *   The engine holds every one of a row's buffers until the row has landed
  *   whole, so stage a longer run as MORE ROWS: R rows of 256 B at S = L = 256
  *   copy byte-for-byte what one R*256 row would.

@@ -100,7 +100,7 @@
 // obligation on this node's driver at settle):
 //   - `cp_acc_valid_q` while `cp_fifo_full_q` is illegal, and the descriptor is
 //     LEGAL by spec §2.7.2 with a row that fits the line-buffer file
-//     (L <= 900 bytes at the shipped geometry — `copy_engine`'s INPUT
+//     (L <= 1924 bytes at the shipped geometry — `copy_engine`'s INPUT
 //     CONTRACTS).
 //   - `sm_fifo_push` while `sm_fifo_full_q`, and `sm_wb_take` while
 //     `!sm_wb_valid_q`, are illegal; `sm_fifo_entry.active_mask` is non-zero.

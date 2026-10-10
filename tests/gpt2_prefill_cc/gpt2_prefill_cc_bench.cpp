@@ -62,6 +62,7 @@
 #include "attention_head_params.h"
 #include "gpt2_prefill_chain.h"
 #include "gpt2_prefill_synth.h"
+#include "gpu_memory_map.h"   // the kernel runtime region the host must keep clear of
 #include "requant_epilog_params.h"
 
 #include <algorithm>
@@ -82,7 +83,6 @@
 #include "gpt2_manifest.h"
 #include "gpt2_layer_consts.h"
 #include "gpt2_prefill_layout.h"
-#include "gpu_memory_map.h"   // the kernel runtime region the host must keep clear of
 #endif
 
 #ifndef LAYERNORM_FULL_ELF

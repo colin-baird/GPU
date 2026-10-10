@@ -401,7 +401,15 @@ struct SimConfig {
     // term in the DRAMSim3 request-FIFO capacity bound (spec sec 5.6).
     // validate() enforces >= 1 and a power of two (the buffers are allocated
     // from a ring whose RTL pointer wraps on its own carry).
-    uint32_t copy_engine_max_inflight = 8;
+    uint32_t copy_engine_max_inflight = 16;
+    // Width of the transport's read-id field (spec sec 5.3.4, sec 5.6 signal
+    // table `mem_req_id`). RESTATES the RTL's lsu_pkg::MEM_ID_W at the
+    // shipped budget: the two id ranges above share this one field, so
+    // validate() rejects num_mshrs + copy_engine_max_inflight above
+    // 2^kMemReadIdBits -- a wider budget would alias ids in the RTL (the copy
+    // engine recovers its slot as id - num_mshrs in this width) rather than
+    // fail.
+    static constexpr uint32_t kMemReadIdBits = 5;
 
     // Shared memory (scratchpad)
     // The per-SM scratchpad backing SHLD/SHST. Word-only, 4-byte aligned;
@@ -476,8 +484,8 @@ struct SimConfig {
     // (num_mshrs + copy_engine_max_inflight + write_buffer_depth) *
     // chunks_per_line (spec sec 5.6). validate() rejects any value below this
     // minimum. The default IS that minimum, computed from the three clients'
-    // own defaults (4 MSHRs + 8 copy-engine line buffers + the write-buffer
-    // depth, chunked by 4 = 64 at stock settings) so a swept
+    // own defaults (4 MSHRs + 16 copy-engine line buffers + the write-buffer
+    // depth, chunked by 4 = 96 at stock settings) so a swept
     // write_buffer_depth carries the request FIFO with it. Sizing larger than
     // the minimum is wasteful -- the three clients together cannot produce
     // more outstanding chunks than the architectural sum.

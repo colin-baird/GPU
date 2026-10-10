@@ -46,7 +46,7 @@ module synth_probe_l1_fill_skid (
     localparam int unsigned IDX_W  = 2;   // $clog2(lsu_pkg::NUM_MSHRS)
     localparam int unsigned BEAT_W = 2;   // $clog2(lsu_pkg::LINE_BEATS)
     localparam int unsigned DATA_W = 256; // lsu_pkg::AVL_DATA_W
-    localparam int unsigned ID_W   = 4;   // lsu_pkg::MEM_ID_W
+    localparam int unsigned ID_W   = 5;   // lsu_pkg::MEM_ID_W
 
     // ---- stimulus ----------------------------------------------------------
     // One data-width shifter for the beat payload plus a small control/field

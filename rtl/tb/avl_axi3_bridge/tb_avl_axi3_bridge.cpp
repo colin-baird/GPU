@@ -71,7 +71,7 @@ constexpr uint64_t kSlowPeriod = 18;  // 250 MHz
 constexpr uint64_t kFastPeriod = 10;  // 450 MHz
 constexpr uint32_t kLineBytes = static_cast<uint32_t>(kBeats) * kBeatBytes;
 constexpr uint32_t kMaxOutstandingWr = 16;  // the DUT default
-constexpr std::size_t kMaxReadIds = 12;     // lsu_pkg::MAX_READ_IDS
+constexpr std::size_t kMaxReadIds = 20;     // lsu_pkg::MAX_READ_IDS
 
 struct PendingRead {
     uint32_t addr = 0;

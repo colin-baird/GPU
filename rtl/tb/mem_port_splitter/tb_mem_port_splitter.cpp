@@ -275,7 +275,7 @@ public:
     // real master never exceeds it and the splitter's queues are sized to it.
     // The bench honours the same bound — pushing past it is the interface
     // violation the ticket FIFO deliberately does not absorb.
-    static constexpr std::size_t kMaxReadIds = 12;
+    static constexpr std::size_t kMaxReadIds = 20;
 
     void issue_read(uint32_t addr) {
         for (int guard = 0; guard < 20000; guard++) {

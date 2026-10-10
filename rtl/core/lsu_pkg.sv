@@ -40,10 +40,17 @@ package lsu_pkg;
     // change to either is a change to both, and MAX_READ_IDS is the
     // architectural ceiling on simultaneously outstanding reads — the depth
     // every pending-read structure in the transport is sized to.
+    //
+    // MEM_ID_W is DERIVED from that ceiling, so no budget can outgrow the id
+    // field: an id wider than the field would wrap onto another requester's
+    // range and misroute its line. The sim restates the shipped width as
+    // SimConfig::kMemReadIdBits and its validate() refuses any budget past
+    // it; copy_engine re-checks the bound at elaboration, beside the id
+    // arithmetic it protects.
     localparam int unsigned NUM_MSHRS         = 4;
-    localparam int unsigned COPY_MAX_INFLIGHT = 8;
-    localparam int unsigned MAX_READ_IDS      = NUM_MSHRS + COPY_MAX_INFLIGHT;
-    localparam int unsigned MEM_ID_W          = 4;         // >= clog2(MAX_READ_IDS)
+    localparam int unsigned COPY_MAX_INFLIGHT = 16;
+    localparam int unsigned MAX_READ_IDS      = NUM_MSHRS + COPY_MAX_INFLIGHT;  // 20
+    localparam int unsigned MEM_ID_W          = $clog2(MAX_READ_IDS);           // 5
 
     // ---------------------------------------------------------------------
     // Write-path queue depth (spec §5.3.2)
