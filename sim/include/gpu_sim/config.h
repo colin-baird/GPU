@@ -11,7 +11,7 @@
 // (kernel_cc/runtime/gpu_kernel.ld.in) stay in lockstep — both are fed from the
 // GPU_INSTR_MEM_BYTES CMake cache variable. See resources/kernel_cc_programming_model.md.
 #ifndef GPU_INSTR_MEM_BYTES
-#define GPU_INSTR_MEM_BYTES 8192
+#define GPU_INSTR_MEM_BYTES 32768
 #endif
 
 // The compiled-in default for SimConfig::hbm_config_path (the tree's own
@@ -151,7 +151,7 @@ struct SimConfig {
     // at: the explicit list when given, else the derived one.
     std::vector<uint32_t> mem_channel_latencies() const;
 
-    // Instruction memory (default 8 KB = 2048 instructions; -DGPU_INSTR_MEM_BYTES overrides)
+    // Instruction memory (default 32 KB = 8192 instructions; -DGPU_INSTR_MEM_BYTES overrides)
     uint32_t instruction_mem_size_bytes = GPU_INSTR_MEM_BYTES;
 
     // Pipeline

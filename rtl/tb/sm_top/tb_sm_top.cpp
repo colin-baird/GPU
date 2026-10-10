@@ -81,7 +81,7 @@ namespace {
 
 constexpr int kNumWarps = 8;
 constexpr int kLanes = dispatch_tb::kLanes;
-constexpr int kWords = 2048;        // §4.1's default image, in RV32 words
+constexpr int kWords = 8192;        // §4.1's default image, in RV32 words
 constexpr int kAvlWords = 8;        // lsu_pkg::AVL_DATA_W / 32
 
 // ---- RV32 encodings, from §2.1's field layouts -----------------------------

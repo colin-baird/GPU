@@ -1079,8 +1079,9 @@ pseudo-channel slice, which the multi-SM placement maps identically on every SM
 - **`.text` only in IMEM.** Any `.rodata` the compiler emits is read by `lw`, so
   it must live in data memory — the linker places it high in DMEM, never in the
   low instruction window (a low `.rodata` would be unreadable by loads).
-- **`.text` budget.** Only code occupies the 8 KB instruction BRAM; both example
-  kernels are far under the 2048-instruction limit. The cap is a single
+- **`.text` budget.** Only code occupies the 32 KB instruction BRAM (8192
+  instructions); every kernel in the tree is far under it — a matmul is 4–6 KB —
+  so a layer's kernel set fits one image together. The cap is a single
   build-time value, `GPU_INSTR_MEM_BYTES` (CMake cache var → both the linker
   `@IMEM_BYTES@` and `SimConfig::instruction_mem_size_bytes`); raise it only if a
   kernel overflows (the linker errors rather than silently overrunning), and note
@@ -1193,7 +1194,8 @@ implements this behind `MM_SHADOW_EPILOG=1`; the three mechanics generalize.
 
 **Address the second parity with a negative row literal, not a second code
 body.** TMEM rows are compile-time literals, so a two-region kernel naively
-needs two copies of every TMEM-touching block — unaffordable in an 8 KB IMEM.
+needs two copies of every TMEM-touching block — instruction memory the rest of
+a layer's kernel set, sharing the one image, should not have to give up.
 Instead, keep the base register pointed at the parity you are *accumulating*
 (which is also the one the next epilog *reads*, so the round loop, the `TMEMZ`
 zeroing and the entire epilog keep literals `0..N-1` unchanged), and give only
@@ -1698,9 +1700,9 @@ spill-interleave pass those uniform spills coalesce to a single 128-byte line
 (`unique_lines_histogram[31]` drops from ~332 to 0 at the default shape), so the
 prefill shape now sits within ~2.4% of the hand-written assembly. Also note
 IMEM: the eight
-per-warp switch arms put the C port at ~6.7 KB of the 8 KB instruction
-memory — inlining the remaining cold helpers into the arms does not fit, but
-with spills coalesced this is no longer the dominant residual cost. Both ports
+per-warp switch arms put the C port at ~6.7 KB of the 32 KB instruction
+memory — inlining the remaining cold helpers into the arms would fit the image
+now, but with spills coalesced this is no longer the dominant residual cost. Both ports
 are correct on every shape and warp count tested (`--num-warps` 1..8,
 including non-power-
 of-two).

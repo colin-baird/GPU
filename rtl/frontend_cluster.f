@@ -9,10 +9,10 @@
 # prim_ram_sdp, because the instruction image is storage and storage lives in
 # a wrapper (contract rule 2). No common member: the fetch scan is a registered
 # priority plane read by a two-level pick, not the shared encoder. At the
-# default 2048 x 32 image this cluster is 7 M10K / 0 MLAB / 0 DSP (the M10K's
-# x5 simple-dual-port mode at 2,048 words slices the array by width) - every
-# block of it the image, since decode, the buffers and the address file are
-# all flops.
+# default 8192 x 32 image this cluster is 32 M10K / 0 MLAB / 0 DSP by the
+# width-slicing rule (the M10K's 8K x 1 simple-dual-port mode at 8,192 words;
+# a geometry estimate until a fit agrees) - every block of it the image, since
+# decode, the buffers and the address file are all flops.
 core/dispatch_pkg.sv
 core/issue_pkg.sv
 prim/prim_ram_sdp.sv

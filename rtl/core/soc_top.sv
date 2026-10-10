@@ -96,7 +96,7 @@ module soc_top #(
     // Pass-through geometry (sm_top's own defaults elsewhere).
     parameter int unsigned NUM_WARPS  = issue_pkg::NUM_WARPS,
     parameter int unsigned WARP_W     = issue_pkg::WARP_W,
-    parameter int unsigned IMEM_WORDS = 2048
+    parameter int unsigned IMEM_WORDS = 8192
 ) (
     input  logic                                   clk,
     // The machine's reset (the CSR's quiesce-gated `soc_rst_n` on the F2

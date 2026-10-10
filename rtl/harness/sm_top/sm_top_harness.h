@@ -101,7 +101,7 @@ struct PanicRecord {
 class SmTopHarness {
 public:
     // §4.1's image, as `sm_top`'s IMEM_WORDS default declares it.
-    static constexpr uint32_t kImemWords = 2048;
+    static constexpr uint32_t kImemWords = 8192;
     static constexpr uint32_t kImemBytes = kImemWords * 4;
     // §3's resident-warp count and §2.6's lane count, as the DUT elaborates.
     static constexpr uint32_t kNumWarps = 8;

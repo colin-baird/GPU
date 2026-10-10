@@ -99,10 +99,10 @@ using fetch_tb::predict_next;
 using fetch_tb::predict_taken;
 
 // The cluster's defaults: spec §3's warp count, §4.2's buffer depth, §4.1's
-// 8 KB image.
+// 32 KB image.
 constexpr int kNumWarps = 8;
 constexpr int kDepth = 3;
-constexpr int kWords = 2048;
+constexpr int kWords = 8192;
 
 // ---- head-face readout ------------------------------------------------------
 // The entry layout is `issue_pkg::ib_entry_t`'s, whose field offsets the shared

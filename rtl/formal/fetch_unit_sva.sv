@@ -48,7 +48,7 @@ module fetch_unit_sva
     import issue_pkg::*;
 #(
     parameter int unsigned IB_DEPTH   = 3,
-    parameter int unsigned IMEM_WORDS = 2048
+    parameter int unsigned IMEM_WORDS = 8192
 ) (
     input logic                               clk,
     input logic                               rst_n,

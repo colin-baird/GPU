@@ -118,7 +118,7 @@ using rtl_lockstep::report_divergence;
 
 constexpr int kNumWarps = 8;
 constexpr int kDepth = 3;          // fetch_unit's IB_DEPTH default (§4.2)
-constexpr int kWords = 2048;       // fetch_unit's IMEM_WORDS default (§4.1)
+constexpr int kWords = 8192;       // fetch_unit's IMEM_WORDS default (§4.1)
 
 // The window random control flow may live in and target, and the guard regions
 // around it. See resolution 2 in the header: with immediates bounded by

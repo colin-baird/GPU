@@ -12,11 +12,15 @@ endif()
 
 set(GPU_MAX_WARPS "8" CACHE STRING "Maximum resident warps per SM (compile-time array bound)")
 
-# Instruction-BRAM size. Single source of truth shared by the simulator
-# (SimConfig::instruction_mem_size_bytes, via a compile definition in sim/) and
-# the kernel_cc linker script (configured below). Raising it costs target-FPGA
-# BRAM, so do it deliberately; see resources/kernel_cc_programming_model.md.
-set(GPU_INSTR_MEM_BYTES "8192" CACHE STRING "Instruction memory size in bytes")
+# Instruction-BRAM size (spec §4.1, default 32 KB = 8192 instructions). Single
+# source of truth shared by the simulator (SimConfig::instruction_mem_size_bytes,
+# via a compile definition in sim/), the kernel_cc linker script (configured
+# below), and the RTL harnesses, which static_assert their elaborated
+# IMEM_WORDS against it. Raising it costs target-FPGA BRAM, so do it
+# deliberately; see resources/kernel_cc_programming_model.md. A build
+# directory configured before a change of this default keeps its cached value:
+# reconfigure with -DGPU_INSTR_MEM_BYTES=<bytes> (or drop the cache entry).
+set(GPU_INSTR_MEM_BYTES "32768" CACHE STRING "Instruction memory size in bytes")
 
 # kernel_cc: CUDA-flavored C/C++ kernel authoring frontend (compiles to RISC-V
 # ELF via riscv-gcc; see resources/kernel_cc_programming_model.md). Configure the

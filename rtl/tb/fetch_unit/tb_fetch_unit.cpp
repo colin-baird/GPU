@@ -112,10 +112,10 @@ using fetch_tb::predict_next;
 using fetch_tb::predict_taken;
 
 // fetch_unit's defaults: spec §3's warp count, §4.2's buffer depth, §4.1's
-// 8 KB image.
+// 32 KB image.
 constexpr int kNumWarps = 8;
 constexpr int kDepth = 3;
-constexpr int kWords = 2048;
+constexpr int kWords = 8192;
 
 uint32_t occ_of(int warp, int entries) {
     return fetch_tb::occ_of(warp, entries, kDepth);

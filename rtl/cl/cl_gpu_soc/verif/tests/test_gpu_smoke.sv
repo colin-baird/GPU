@@ -49,7 +49,7 @@ module test_gpu_smoke();
    localparam logic [31:0] EXP_ID    = 32'h4632_4743;   // "F2GC"
    // GEOM0 = {LANES, NUM_CHANNELS, NUM_WARPS, NUM_SMS}, one byte each.
    localparam logic [31:0] EXP_GEOM0 = {8'd32, 8'd4, 8'd8, 8'd1};
-   localparam logic [31:0] EXP_GEOM1 = 32'd2048;        // IMEM words
+   localparam logic [31:0] EXP_GEOM1 = 32'd8192;        // IMEM words
    localparam logic [31:0] EXP_GEOM2 = 32'd8192;        // SMEM words
 
    // ---------------------------------------------------------------------

@@ -41,7 +41,7 @@
 module load_bridge #(
     parameter int unsigned DATA_W     = 512,   // the dma_pcis width
     parameter int unsigned ID_W       = 6,
-    parameter int unsigned IMEM_WORDS = 2048
+    parameter int unsigned IMEM_WORDS = 8192
 ) (
     input  logic                          clk,
     input  logic                          rst_n,

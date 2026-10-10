@@ -81,26 +81,24 @@
 // ---------------------------------------------------------------------
 // RESOURCE PREDICTION (falsifiable, stated before the fit)
 //
-// At the §4.1 default of `WORDS = 2048`: 2048 x 32 = 65,536 storage bits.
-// `prim_ram_sdp`'s pinned shape is 256 x 32 in simple-dual-port mode, which
-// is one M10K at 8,192 of its 10,240 bits — the ×32 SDP mode is 256 deep
-// (CV-52002 Table 2-7), so depth is what the fitter must cascade. 65,536 /
-// 8,192 = 8, and the fill is 100% at every block, so:
+// At the §4.1 default of `WORDS = 8192`: 8192 x 32 = 262,144 storage bits.
+// A deep image is sliced by WIDTH, not cascaded by depth (the rule the
+// 2048-word fit established: at 2,048 deep the M10K's simple-dual-port mode
+// is x5 and the image took ceil(32 / 5) = 7 blocks). At 8,192 deep the mode is
+// 8K x 1 (CV-52002 Table 2-6), so each block carries one bit of every word:
 //
-//     8 M10K, 0 MLAB, 0 DSP.
+//     32 M10K, 0 MLAB, 0 DSP — every block 100% filled.
 //
-// This matches the IMEM row of resources/fpga_resource_budget.md (2048 × 32b
-// / 8 KB / 8 blocks / 100%) exactly, which is the point: that row is a
-// geometry estimate until a fit report agrees with it, and this instantiation
-// is what makes it checkable. Any other block count from the fit falsifies
-// either the estimate or this instantiation, and the depth cascade is the
-// first thing to look at.
+// This matches the IMEM row of resources/fpga_resource_budget.md, which is a
+// geometry estimate at this depth until a fit report agrees with it. The
+// width slicing replicates the 13-bit read address into all 32 blocks, so
+// the fetch stage's address fan-out is the timing question the fit answers.
 module instr_mem #(
-    // Instruction words held. §4.1's default 8 KB image = 2048 RV32 words.
+    // Instruction words held. §4.1's default 32 KB image = 8192 RV32 words.
     // Need not be a power of two; the address width follows $clog2 either
     // way, and a non-power-of-two image simply leaves the tail of the top
     // block unaddressable.
-    parameter int unsigned WORDS = 2048
+    parameter int unsigned WORDS = 8192
 ) (
     input  logic                      clk,
 

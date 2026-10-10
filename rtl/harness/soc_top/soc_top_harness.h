@@ -105,7 +105,7 @@ public:
     // Per-channel fixed-latency skew (header: the reorder core must be live).
     static constexpr int kLatencySkewCycles = 7;
     // Per-SM geometry, as for SmTopHarness (the DUT's elaborated packages).
-    static constexpr uint32_t kImemWords = 2048;
+    static constexpr uint32_t kImemWords = 8192;
     static constexpr uint32_t kImemBytes = kImemWords * 4;
     static constexpr uint32_t kNumWarps = 8;
     static constexpr uint32_t kLanes = 32;

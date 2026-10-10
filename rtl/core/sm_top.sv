@@ -259,7 +259,7 @@ module sm_top #(
 
     // §4.2's per-warp instruction-buffer depth and §4.1's image size.
     parameter int unsigned IB_DEPTH   = 3,
-    parameter int unsigned IMEM_WORDS = 2048,
+    parameter int unsigned IMEM_WORDS = 8192,
 
     // §2.6's `divergence_stack_depth` (a power of two >= 2).
     parameter int unsigned RECONV_DEPTH = 32,

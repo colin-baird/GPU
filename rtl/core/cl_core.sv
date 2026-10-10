@@ -50,7 +50,7 @@ module cl_core #(
     // The host window's constant AXI ID on the shared port. Distinct from the
     // bridges' zero, so a port trace names its owner.
     parameter int unsigned HOST_AXI_ID  = 1,
-    parameter int unsigned IMEM_WORDS   = 2048,
+    parameter int unsigned IMEM_WORDS   = 8192,
     parameter int unsigned NUM_WARPS    = issue_pkg::NUM_WARPS,
     parameter int unsigned WARP_W       = issue_pkg::WARP_W,
     parameter int unsigned SETTLE_CYCLES = 64

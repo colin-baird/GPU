@@ -84,7 +84,7 @@ module sm_top_synth (
 
     /* verilator lint_off PINCONNECTEMPTY */
     sm_top #(
-        .IMEM_WORDS (2048)
+        .IMEM_WORDS (8192)
     ) u_sm (
         .clk                       (clk),
         .rst_n                     (rst_n),

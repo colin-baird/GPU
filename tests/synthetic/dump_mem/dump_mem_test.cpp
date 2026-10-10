@@ -74,7 +74,7 @@ uint32_t EBREAK() { return i_type(1, 0, 0, 0, isa::OP_SYSTEM); }
 uint32_t JAL(uint32_t rd, int32_t off) { return j_type(off, rd, isa::OP_JAL); }
 
 // ---- the two result regions this harness's kernels publish -----------------
-// Both sit above the 8 KB instruction BRAM window, so a store cannot land on
+// Both sit above the 32 KB instruction BRAM window, so a store cannot land on
 // the program image. The values are ADDI-immediate sized (12-bit signed) so
 // each word is one ADDI + one SW with no upper-immediate math.
 constexpr uint32_t kRegionA = 0x20000;  // LUI immediate 0x20

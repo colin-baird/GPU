@@ -130,7 +130,8 @@
 //
 // NO LOGIC LIVES HERE beyond the three redirect-merge assignments and the
 // unused-output sinks. Storage is the members': 64 M10K (`gprf_file`'s bank
-// replicas) + 8 M10K (`instr_mem`'s image at the default 2048 words) + the
+// replicas) + `instr_mem`'s image (32 M10K at the default 8192 words, a
+// geometry estimate) + the
 // SFU's table/descriptor image, plus `reconv_stack`'s 56 MLABs and the SFU's
 // own MLAB/DSP cost — no block of it this node's.
 module sm_outer_cluster #(
@@ -141,7 +142,7 @@ module sm_outer_cluster #(
     // forwarded to `frontend_cluster` (whose header states why the buffer
     // depth is structurally shared inside it).
     parameter int unsigned IB_DEPTH   = 3,
-    parameter int unsigned IMEM_WORDS = 2048,
+    parameter int unsigned IMEM_WORDS = 8192,
 
     // §2.6's `divergence_stack_depth` (a power of two >= 2, `prim_ram_mlab`'s
     // rule); 32 is the SimConfig default.

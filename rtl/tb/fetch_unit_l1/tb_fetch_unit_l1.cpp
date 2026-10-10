@@ -128,10 +128,10 @@ using fetch_tb::predict_taken;
 #define FETCH_L1_IB_DEPTH 3
 #endif
 
-// Spec §3's warp count, the build's §4.2 buffer depth, §4.1's 8 KB image.
+// Spec §3's warp count, the build's §4.2 buffer depth, §4.1's 32 KB image.
 constexpr int kNumWarps = 8;
 constexpr int kDepth = FETCH_L1_IB_DEPTH;
-constexpr int kWords = 2048;
+constexpr int kWords = 8192;
 constexpr uint32_t kTopPc = 4u * (kWords - 1);
 
 uint32_t occ_of(int warp, int entries) {
@@ -1640,14 +1640,16 @@ TEST_CASE("FetchUnitL1: a PC past the top of the image aliases into it",
     CHECK(m.dut.arr_next_pc == kTopPc + 4u);
 
     // A taken JAL far past the end aliases the same way.
+    constexpr uint32_t kPastTopPc = 4u * kWords;
     Fu n;
-    n.write_word(0x2000, jal(0x100));
-    n.launch(1u << 0, 0x2000);
+    n.write_word(kPastTopPc, jal(0x100));
+    n.launch(1u << 0, kPastTopPc);
     n.step();
     REQUIRE(n.dut.fd_valid_q == 1);
-    // 0x2000 aliases to word 0, so the word fetched is whatever word 0 holds;
-    // the PC the register carries is still the full 0x2000.
-    CHECK(n.dut.fd_pc_q == 0x2000u);
+    // One image past the top aliases to word 0, so the word fetched is
+    // whatever word 0 holds; the PC the register carries is still the full
+    // past-the-top value.
+    CHECK(n.dut.fd_pc_q == kPastTopPc);
 }
 
 // ===========================================================================

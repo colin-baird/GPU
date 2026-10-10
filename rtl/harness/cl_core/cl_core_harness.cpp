@@ -4,6 +4,7 @@
 #include "gpu_sim/sfu_descriptor.h"
 
 #include <stdexcept>
+#include <utility>
 
 namespace rtl_harness {
 namespace {
@@ -71,8 +72,6 @@ static_assert(ClCoreHarness::kNumChannels == 4,
               "ClCoreHarness mirrors the DUT's elaborated NUM_CHANNELS");
 static_assert(ClCoreHarness::kImemWords % kBeatWords == 0,
               "the instruction image must fill whole load-window beats");
-static_assert(ClCoreHarness::kImemWords / kBeatWords <= kMaxBurstBeats,
-              "the instruction image must fit one load-window burst");
 
 ClCoreHarness::ClCoreHarness(int fixed_mem_latency_cycles,
                              BackingStore* external_store)
@@ -479,9 +478,8 @@ void ClCoreHarness::check_sticky() {
 // ===========================================================================
 
 void ClCoreHarness::load_program(const gpu_sim::ProgramImage& image) {
-    ensure_idle();
-
     std::vector<uint32_t> words(kImemWords, kNopWord);
+    uint32_t extent = 0;   // words, one past the program's last image word
     for (const gpu_sim::ProgramSegment& seg : image.segments) {
         if (seg.data.empty()) continue;
         const uint32_t base = static_cast<uint32_t>(seg.vaddr);
@@ -506,14 +504,36 @@ void ClCoreHarness::load_program(const gpu_sim::ProgramImage& image) {
                 (static_cast<uint32_t>(seg.data[off + 3]) << 24);
             words[(base + static_cast<uint32_t>(off)) >> 2] = word;
         }
+        const uint32_t end_word = static_cast<uint32_t>(
+            (base + seg.data.size() + 3u) >> 2);
+        if (end_word > extent) extent = end_word;
     }
+    extent = (extent + kBeatWords - 1u) / kBeatWords * kBeatWords;
 
-    if (load_burst(0, words) != 0u) {
-        fail("the instruction-image load burst was answered with an error");
-        return;
+    // The image the machine already holds is not reloaded, and the machine
+    // stays where it is — DONE included, which is what lets the next launch
+    // take the relaunch path (header).
+    if (program_loaded_ && words == image_) return;
+
+    // Image writes are legal only from IDLE.
+    ensure_idle();
+    const uint32_t top = !program_loaded_ ? kImemWords
+                         : (extent > image_extent_words_) ? extent
+                                                          : image_extent_words_;
+    const uint32_t burst_words = kMaxBurstBeats * kBeatWords;
+    for (uint32_t first = 0; first < top; first += burst_words) {
+        const uint32_t last = (first + burst_words < top) ? first + burst_words : top;
+        const std::vector<uint32_t> chunk(words.begin() + first, words.begin() + last);
+        if (load_burst(first * 4u, chunk) != 0u) {
+            fail("the instruction-image load burst was answered with an error");
+            return;
+        }
     }
     check_sticky();
+    image_ = std::move(words);
+    image_extent_words_ = extent;
     program_loaded_ = true;
+    image_loads_++;
 }
 
 void ClCoreHarness::load_lookup_table(const std::string& path) {
@@ -735,21 +755,38 @@ void ClCoreHarness::launch(uint32_t start_pc, uint32_t num_warps) {
     if (num_warps == 0 || num_warps > kNumWarps) {
         throw std::runtime_error("launch warp count is not 1..NUM_WARPS");
     }
-    ensure_idle();
+    // §6.1.1's relaunch: START from a DONE that carries no panic and no
+    // sticky error. Any other state goes through the reset sequence first.
+    const uint32_t not_clean = kStBusy | kStPanic | kStRstPend | kStRstTimeout |
+                               kStCfgErr | kStLoadErr;
+    const uint32_t st = csr_read(kStatus);
+    const bool relaunch = ((st & kStDone) != 0u) && ((st & not_clean) == 0u);
+    if (!relaunch) ensure_idle();
 
     csr_write(kNumWarpsReg, num_warps);
     csr_write(kStartPc, start_pc);
     for (uint32_t a = 0; a < kNumArgs; a++) {
         csr_write(kArg0 + 4u * a, args_[a]);
     }
-    // Every write above is config-class and so legal only from IDLE; a sticky
-    // CFG_ERR here means the machine was not where `ensure_idle()` left it.
+    // Every write above is a launch-register write, legal from IDLE and DONE;
+    // a sticky CFG_ERR here means the machine was in neither.
     check_sticky();
 
     panic_ = ClPanicRecord{};
     csr_write(kCtrl, kCtrlStart);
     launch_cycle_ = slow_cycles_;
     launches_++;
+    if (!relaunch) return;
+    relaunches_++;
+    // From DONE, a STATUS read that raced the START could still report the
+    // PREVIOUS launch's completion, so `run()` may trust DONE only once it
+    // has been seen to fall. Waiting for that here also proves the START was
+    // taken: a refused one leaves DONE standing beside a sticky CFG_ERR.
+    for (int g = 0; g < kResetPolls; g++) {
+        if ((csr_read(kStatus) & kStDone) == 0u) return;
+        if (!invariant_error_.empty()) return;
+    }
+    fail("a START from DONE was never taken");
 }
 
 ClRunStatus ClCoreHarness::run(uint64_t max_slow_cycles) {

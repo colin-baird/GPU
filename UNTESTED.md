@@ -15,6 +15,14 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### F2 control plane: the START-from-DONE relaunch, the PANICKED issue inhibit, and the 32 KB instruction image — SYNTH-PENDING
+
+- **Date:** 2026-10-10
+- **Commit:** (this change)
+- **What changed:** `soc_csr` gains a RELAUNCH state (START from DONE → `soc_rst_n` held RST_HOLD_CYCLES → PRELOAD → LAUNCH, no QUIESCE, no TMEM sweep; launch registers writable in DONE; slice map and image window stay IDLE-only; START from PANICKED refused) and asserts `panic_issue_inhibit` throughout PANICKED (§6.8: a fault on any SM halts every SM). `ClCoreHarness` skips an unchanged image and relaunches from a clean DONE. The §4.1 image default goes 2048 → 8192 words (`GPU_INSTR_MEM_BYTES` 32768) in every RTL default, the harnesses, the probes and the sim; riscv-isa `.data` moved to 0x100000. Verified by three new `tb/cl_core/` cases (relaunch with new args + GPR-zero witness + L1-staleness witness + image-change-through-RESET; START refused while RUNNING / from PANICKED; the panic halt, SM 1's `hd_pop` frozen within 2·(LINK_STAGES+1) of the inhibit via a TB-only .vlt probe — mutation-checked), a same-image relaunch arm in the CL-harness smoke, and `gpt2_prefill_cc_synth_rtl_cl` bit-exact with 2 relaunches among its 18 launches.
+- **Why untested (what is owed):** SYNTH-PENDING — (1) P46 (`frontend_cluster`): the image is now 32 M10K by geometry estimate (8K×1 width slicing), the 13-bit read address fanning to 32 blocks where 7 closed timing at +0.067; the m10k gate is re-pinned to 32 and the timing gate is expected at risk; (2) P48/`sm_top` probe (`.IMEM_WORDS(8192)`) and the Vivado `sm_top` / `cl_core` probes (2Kx32 → 8Kx32 instruction image, +6 BRAM36 per SM expected); (3) the `soc_csr` V9 census refit (one state, two decode terms). Directed coverage owed at the control plane's settle: RELAUNCH's reset-to-PRELOAD ordering at the SM (preload writes on the first cycle out of reset), a host-window burst in flight across a relaunch, the relaunch from DONE with a sticky LOAD_ERR/CFG_ERR standing (refused by the harness, accepted by the hardware), and a fault arriving in the cycle the settle window completes.
+- **Test priority:** high (the relaunch is now on every same-ELF launch of the flagship CL chains, and the image-size refit can reopen the front end's closed timing).
+
 ### The read-id budget at 20 (`COPY_MAX_INFLIGHT` 16, `MEM_ID_W` derived = 5) — SYNTH-PENDING
 
 - **Date:** 2026-10-09

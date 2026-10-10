@@ -381,8 +381,8 @@ module fetch_unit #(
     // depth of the `instr_buffer` whose `occ_q` arrives here — the threshold
     // selects are indexed from it.
     parameter int unsigned IB_DEPTH   = 3,
-    // §4.1's instruction-image size in RV32 words (default 2048 = 8 KB).
-    parameter int unsigned IMEM_WORDS = 2048
+    // §4.1's instruction-image size in RV32 words (default 8192 = 32 KB).
+    parameter int unsigned IMEM_WORDS = 8192
 ) (
     input  logic clk,
     input  logic rst_n,

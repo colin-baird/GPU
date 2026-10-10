@@ -1,0 +1,13 @@
+// Observation probes for tb_cl_core.
+//
+// The §6.8 panic-halt arm has to show that the SMs which did NOT fault stop
+// issuing once the control plane's issue inhibit reaches them. `cl_core`
+// exports no issue observable — the per-SM `hd_pop` plane (the scheduler's
+// issue pops, carried back through each SM's outbound control pipe) and the
+// CSR's `panic_issue_inhibit` are internal nets between `soc_top` and
+// `soc_csr`. They are made readable here, in this testbench's build only,
+// through a Verilator configuration file rather than an edit to the RTL:
+// nothing under rtl/core/ changes, and the synthesized design is untouched.
+`verilator_config
+public_flat_rd -module "cl_core" -var "hd_pop"
+public_flat_rd -module "cl_core" -var "panic_issue_inhibit"

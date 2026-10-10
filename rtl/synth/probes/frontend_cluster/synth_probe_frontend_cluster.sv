@@ -18,13 +18,14 @@
 //
 // WHAT THIS PROBE EXISTS TO ANSWER. Three things.
 //
-//   1. THE STORAGE, as an exact RULE: M10K == 8, MLAB == 0, DSP == 0. The
-//      eight blocks are the instruction image ALONE. 2048 x 32 = 65,536 bits;
-//      `prim_ram_sdp`'s pinned shape is the M10K's 256-deep x32 simple-dual-
-//      port mode at 8,192 bits per block (fit-confirmed on the wrapper's own
-//      standalone probe), so depth is what cascades: 65,536 / 8,192 = 8, every
-//      block 100% filled. FEWER than eight means the image did not map the way
-//      the wrapper says it does. MORE than eight means something else inferred
+//   1. THE STORAGE, as an exact RULE: M10K == 32, MLAB == 0, DSP == 0. The
+//      blocks are the instruction image ALONE. 8192 x 32 = 262,144 bits; a
+//      deep image is sliced by WIDTH (the rule the 2048-word image's fit
+//      established at ceil(32 / 5) = 7), and at 8,192 deep the M10K's simple-
+//      dual-port mode is 8K x 1, so 32 blocks each carry one bit of every
+//      word, every block 100% filled (a geometry estimate until a fit at this
+//      depth agrees). FEWER means the image did not map the way the wrapper
+//      says it does. MORE means something else inferred
 //      memory behind the design's back — the PC file, the buffers, the pending
 //      slot — and every one of those is fabric BY CONSTRUCTION (the head face
 //      is sixteen simultaneous addressless reads; the PC file is read through
@@ -107,8 +108,8 @@ module synth_probe_frontend_cluster (
     localparam int unsigned DEST_W   = issue_pkg::DEST_W;         // 5
     localparam int unsigned NUM_REGS = issue_pkg::NUM_REGS;       // 32
     localparam int unsigned IB_DEPTH = 3;                         // §4.2 default
-    localparam int unsigned IM_WORDS = 2048;                      // §4.1 default
-    localparam int unsigned IM_AW    = $clog2(IM_WORDS);          // 11
+    localparam int unsigned IM_WORDS = 8192;                      // §4.1 default
+    localparam int unsigned IM_AW    = $clog2(IM_WORDS);          // 13
 
     // ---- narrow stimulus: one control chain, disjoint slices per field -----
     localparam int unsigned F_LCHW   = 0;

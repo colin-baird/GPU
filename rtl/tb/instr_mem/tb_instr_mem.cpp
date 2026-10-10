@@ -21,7 +21,7 @@
 //      loaded decodes to `INVALID` -- the same answer the sim's
 //      `read_relaxed()` gives for an out-of-range fetch. The whole image is
 //      swept, because the wrapper's own TB proves this at 256 deep and this
-//      instantiation is 2048 deep across a fitter-cascaded set of blocks.
+//      instantiation is 8192 deep across a fitter-sliced set of blocks.
 //
 //   2. THE READ IS ONE CYCLE, AND ZERO IS NOT ALLOWED. A word appears on
 //      `rdata_q` the cycle AFTER its address is presented, and must NOT be
@@ -62,8 +62,8 @@
 
 namespace {
 
-// instr_mem's WORDS default: spec §4.1's 8 KB image = 2048 RV32 words.
-constexpr int kWords = 2048;
+// instr_mem's WORDS default: spec §4.1's 32 KB image = 8192 RV32 words.
+constexpr int kWords = 8192;
 // prim_ram_sdp artifact 4, OUTPUT_REG=0: a read accepted at an edge presents
 // its word one cycle later.
 constexpr int kReadLatency = 1;

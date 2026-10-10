@@ -10,13 +10,15 @@
 //   - the geometry mirrors hold against the DUT's own ID/GEOM registers
 //     (construction checks them and latches an error if they disagree);
 //   - `load_program`'s image composition is real — a NOP-filled image with
-//     the kernel's segment overlaid, sent as ONE burst;
+//     the kernel's segment overlaid, sent in load-window bursts;
 //   - MULTI-LAUNCH, the contract that separates this harness from its two
-//     siblings: four launches on one powered-up instance, with the machine
-//     brought back to IDLE automatically between them. Launch 2 is the §6.3
+//     siblings: five launches on one powered-up instance. Launches 1–4 each
+//     change the image, so the machine is brought back to IDLE through the
+//     reset sequence automatically between them. Launch 2 is the §6.3
 //     relaunch-sweep witness — it stores x17, which launch 1 left holding a
 //     nonzero witness word in every launched lane, and a zero readback is
-//     the sweep working;
+//     the sweep working. Launch 5 repeats launch 4's image, so it takes the
+//     START-from-DONE relaunch with no reload and no reset;
 //   - the panic path and recovery: EBREAK reports through the §6.1.1 panic
 //     registers, and the next launch runs normally;
 //   - RESULT EXTRACTION OVER THE HBM DATA WINDOW: launch 1's results are read
@@ -116,7 +118,7 @@ void check_identity(const ClCoreHarness& m, uint32_t base) {
 
 }  // namespace
 
-TEST_CASE("ClCoreHarness: four launches on one powered-up instance, over the "
+TEST_CASE("ClCoreHarness: five launches on one powered-up instance, over the "
           "host's own CSR and load-window surface",
           "[rtl][cl_core][harness]") {
     ClCoreHarness m;
@@ -148,9 +150,9 @@ TEST_CASE("ClCoreHarness: four launches on one powered-up instance, over the "
     CHECK(m.kernel_cycles() > 0);
 
     // ---- launch 2: the §6.3 relaunch sweep, with NO explicit reset ---------
-    // The machine is sitting in DONE, where §6.2 refuses loads and config
-    // writes outright; the harness's own sequencing gate is what brings it
-    // back to IDLE, and this arm is that path under test. The kernel stores
+    // The machine is sitting in DONE, where §6.1.1 refuses image loads; the
+    // harness's own sequencing gate is what brings it back to IDLE for the
+    // new image, and this arm is that path under test. The kernel stores
     // x17 WITHOUT WRITING IT — launch 1 left a nonzero witness word there in
     // every launched lane — so a zero readback is the launch FSM's GPR sweep
     // working and a witness word is a relaunch inheriting the last kernel's
@@ -196,4 +198,22 @@ TEST_CASE("ClCoreHarness: four launches on one powered-up instance, over the "
     INFO(m.invariant_error());
     CHECK(m.invariant_error().empty());
     CHECK(m.launches() == 4);
+    CHECK(m.relaunches() == 0);
+    CHECK(m.image_loads() == 4);
+
+    // ---- launch 5: the same image again — the START-from-DONE relaunch -----
+    // `load_program` finds the image the machine already holds and leaves
+    // the machine in DONE, and `launch` starts from there: no reload and no
+    // reset, with the new ARG0 honoured.
+    constexpr uint32_t kBase4 = 0x48000;
+    m.load_program(image_of(identity_body()));
+    m.preload_args({kBase4, 0, 0, 0, 0, 0});
+    m.launch(kTextBase, kWarps);
+    REQUIRE(m.run(kRunBudget) == ClRunStatus::Completed);
+    check_identity(m, kBase4);
+    CHECK(m.launches() == 5);
+    CHECK(m.relaunches() == 1);
+    CHECK(m.image_loads() == 4);
+    INFO(m.invariant_error());
+    CHECK(m.invariant_error().empty());
 }

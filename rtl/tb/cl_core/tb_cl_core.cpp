@@ -18,14 +18,27 @@
 //
 //   geometry discovery → identity-witness kernel (2 SMs × 2 warps × 32
 //   lanes, strap-keyed stores through the splitters and bridges into the
-//   one shared store) → the config gates while DONE (a load and a START
-//   both refused with their sticky bits) → CTRL.RESET (quiesce → soc reset
+//   one shared store) → the config gates while DONE (a load and a slice-map
+//   write both refused with their sticky bits) → CTRL.RESET (quiesce → soc reset
 //   → TMEM sweep) with the stickies cleared → the GPR-ZERO WITNESS kernel
 //   (stores x17, which launch 1 dirtied to a nonzero witness word in every
 //   lane — a zero readback is the §6.3 relaunch sweep working, a witness
 //   word is it broken) → RESET → an EBREAK kernel (first-fault latch: SM,
 //   PC readout; STATUS.PANIC with DONE) → RESET → the identity kernel
 //   again at a fresh base (full recovery).
+//
+// THE RELAUNCH ARMS cover §6.1.1's START from DONE: a second launch of the
+// same image with new arguments and no reset — its GPRs re-swept, its L1
+// invalidated (it reads data the host rewrote through the data window after
+// the first launch had cached it) — and the refusals around it: START while
+// RUNNING and START from PANICKED both set CFG_ERR and change nothing, and a
+// changed image still goes through RESET.
+//
+// THE PANIC-HALT ARM covers §6.8's "a panic on ANY SM halts the whole
+// launch": SM 0 faults at once while SM 1 spins in an endless store loop, and
+// SM 1's issue pops (read through a Verilator configuration probe, never an
+// RTL edit) must stop within the control pipes' round trip of the inhibit
+// leaving the CSR, and stay stopped.
 //
 // THE SECOND CAPABILITY IS THE HBM DATA WINDOW: the host stages a pattern
 // into HBM through the dma_pcis data window before a launch, a copy kernel
@@ -43,6 +56,7 @@
 #include "catch.hpp"
 
 #include "Vcl_core.h"
+#include "Vcl_core___024root.h"
 #include "verilated.h"
 
 #include "avalon_slave.h"
@@ -83,8 +97,12 @@ constexpr uint32_t kNumCh = 4;
 constexpr uint32_t kPorts = kNumSms * kNumCh;
 constexpr uint32_t kNumWarps = 8;
 constexpr uint32_t kLanes = 32;
-constexpr uint32_t kImemWords = 2048;
+constexpr uint32_t kImemWords = 8192;
 constexpr uint32_t kAxiAddrW = 34;
+
+// soc_top's control-pipe depth (cl_core's LINK_STAGES default): every control
+// face crosses LINK_STAGES + 1 ranks each way between the CSR and an SM.
+constexpr uint32_t kLinkStages = 2;
 
 // soc_csr's register map.
 constexpr uint32_t kCtrl = 0x000;
@@ -93,6 +111,7 @@ constexpr uint32_t kNumWarpsReg = 0x008;
 constexpr uint32_t kStartPc = 0x00C;
 constexpr uint32_t kArg0 = 0x020;
 constexpr uint32_t kArg1 = 0x024;
+constexpr uint32_t kArg2 = 0x028;
 constexpr uint32_t kPanicSm = 0x040;
 constexpr uint32_t kPanicPc = 0x048;
 constexpr uint32_t kPanicCause = 0x04C;
@@ -102,6 +121,7 @@ constexpr uint32_t kIdReg = 0x070;
 constexpr uint32_t kGeom0 = 0x074;
 constexpr uint32_t kGeom1 = 0x078;
 constexpr uint32_t kGeom2 = 0x07C;
+constexpr uint32_t kSlice0 = 0x100;
 
 constexpr uint32_t kStBusy = 1u << 0;
 constexpr uint32_t kStDone = 1u << 1;
@@ -147,6 +167,63 @@ std::vector<uint32_t> copy_body() {
             lw(19, 17, 0),
             sw(19, 18, 0),
             ecall()};
+}
+
+// A conditional branch and a jump, from §2.1's B- and J-type layouts.
+uint32_t b_type(int32_t off, uint32_t rs2, uint32_t rs1, uint32_t f3) {
+    const uint32_t u = static_cast<uint32_t>(off) & 0x1FFFu;
+    return (((u >> 12) & 1u) << 31) | (((u >> 5) & 0x3Fu) << 25) | (rs2 << 20) |
+           (rs1 << 15) | (f3 << 12) | (((u >> 1) & 0xFu) << 8) |
+           (((u >> 11) & 1u) << 7) | 0x63u;
+}
+uint32_t bne(uint32_t rs1, uint32_t rs2, int32_t off) {
+    return b_type(off, rs2, rs1, 1);
+}
+uint32_t jal0(int32_t off) {
+    const uint32_t u = static_cast<uint32_t>(off) & 0x1FFFFFu;
+    return (((u >> 20) & 1u) << 31) | (((u >> 1) & 0x3FFu) << 21) |
+           (((u >> 11) & 1u) << 20) | (((u >> 12) & 0xFFu) << 12) | 0x6Fu;
+}
+uint32_t addi(uint32_t rd, uint32_t rs1, int32_t imm) {
+    return rtl_tb::i_type(imm, rs1, 0, rd, 0x13);
+}
+
+// The relaunch kernel: the copy body plus a GPR-zero witness. Each lane first
+// stores x20 — which this kernel writes only AFTER that store, to the nonzero
+// source address — at ARG2 + gtid*4, then copies its word from ARG0 to ARG1.
+// A zero witness on a relaunch is the PRELOAD sweep running on the START
+// from DONE; the source address there is a relaunch inheriting the previous
+// launch's registers.
+std::vector<uint32_t> relaunch_body() {
+    return {csrrs(10, rtl_tb::kCsrWarpId), csrrs(11, rtl_tb::kCsrLaneId),
+            csrrs(12, rtl_tb::kCsrNumWarps), csrrs(13, rtl_tb::kCsrSmId),
+            mul(15, 13, 12), add(15, 15, 10),
+            slli(16, 15, 5), add(16, 16, 11), slli(16, 16, 2),
+            add(17, 1, 16),      // src     = ARG0 + gtid*4
+            add(18, 2, 16),      // dst     = ARG1 + gtid*4
+            add(21, 3, 16),      // witness = ARG2 + gtid*4
+            sw(20, 21, 0),
+            lw(19, 17, 0),
+            sw(19, 18, 0),
+            add(20, 17, 0),      // dirty x20 for the next launch's witness
+            ecall()};
+}
+
+// The panic-halt kernel, launched with ONE warp per SM: SM 0 counts down 200
+// iterations and then executes EBREAK; every other SM spins forever, storing
+// an incrementing counter to ARG0 + 4*sm_id — well under way by the time the
+// fault lands. Nothing but the panic halt can stop the spinning SMs.
+std::vector<uint32_t> spin_body() {
+    return {csrrs(13, rtl_tb::kCsrSmId),
+            slli(14, 13, 2), add(14, 1, 14),   // slot = ARG0 + 4*sm_id
+            bne(13, 0, 20),                    // SM != 0: to the spin loop
+            addi(15, 0, 200),                  // SM 0: countdown ...
+            addi(15, 15, -1),
+            bne(15, 0, -4),
+            ebreak(),                          // ... then fault
+            addi(20, 20, 1),                   // spin: counter++
+            sw(20, 14, 0),
+            jal0(-8)};
 }
 
 class Bench {
@@ -281,7 +358,40 @@ public:
         }
     }
 
+    // The panic-halt observables (cl_core_probe.vlt), sampled at every slow
+    // edge: the CSR's issue inhibit and SM 1's issue pops, both at the CSR
+    // end of the control pipes. `halt_cycle` is the first slow cycle the
+    // inhibit stood; pops are counted before it and, separately, from
+    // `kHaltWindow` cycles after it — the latest cycle by which a pop issued
+    // before the inhibit reached SM 1 can have travelled back.
+    static constexpr uint64_t kHaltWindow = 2 * (kLinkStages + 1);
+    uint64_t slow_count = 0;
+    bool halt_seen = false;
+    uint64_t halt_cycle = 0;
+    uint64_t sm1_pops_before = 0;
+    uint64_t sm1_pops_late = 0;
+
+    void sample_probes() {
+        slow_count++;
+        const bool inhibit =
+            dut.rootp->cl_core__DOT__panic_issue_inhibit != 0;
+        const uint32_t sm1_pop =
+            (static_cast<uint32_t>(dut.rootp->cl_core__DOT__hd_pop) >>
+             kNumWarps) & ((1u << kNumWarps) - 1u);
+        if (inhibit && !halt_seen) {
+            halt_seen = true;
+            halt_cycle = slow_count;
+        }
+        const uint32_t n = static_cast<uint32_t>(__builtin_popcount(sm1_pop));
+        if (!halt_seen) {
+            sm1_pops_before += n;
+        } else if (slow_count >= halt_cycle + kHaltWindow) {
+            sm1_pops_late += n;
+        }
+    }
+
     void sample_slow() {
+        sample_probes();
         ocl_awready_s = dut.ocl_awready != 0;
         ocl_wready_s = dut.ocl_wready != 0;
         ocl_bvalid_s = dut.ocl_bvalid != 0;
@@ -540,6 +650,23 @@ public:
         REQUIRE((st & kStBusy) == 0);
     }
 
+    // A relaunch-kernel launch from wherever the machine stands (IDLE or
+    // DONE): configure, START, wait DONE. From DONE the START is taken only
+    // after STATUS.DONE has been seen to fall, so a stale DONE cannot pass.
+    void run_relaunch_kernel(uint32_t src, uint32_t dst, uint32_t wit) {
+        csr_write(kNumWarpsReg, 2);
+        csr_write(kStartPc, kTextBase);
+        csr_write(kArg0, src);
+        csr_write(kArg1, dst);
+        csr_write(kArg2, wit);
+        csr_write(kCtrl, 1);   // START
+        const uint32_t st = csr_read(kStatus);
+        REQUIRE((st & (kStDone | kStRstPend | kStCfgErr)) == 0u);
+        REQUIRE((st & kStBusy) != 0u);
+        const uint32_t done = poll_status_until(kStDone);
+        REQUIRE((done & (kStPanic | kStBusy | kStCfgErr | kStRstPend)) == 0u);
+    }
+
     // CTRL.RESET and wait for the sequence (quiesce → reset → sweep) to
     // finish.
     void host_reset() {
@@ -602,10 +729,12 @@ TEST_CASE("cl_core: the host lifecycle chain — five launches on one "
     REQUIRE(b.csr_read(kGbarCycles) == 0u);   // no grid barrier in the kernel
 
     // ---- the config gates while DONE (not IDLE) ---------------------------
-    // A load is consumed but discarded with SLVERR + the sticky LOAD_ERR; a
-    // START is refused with the sticky CFG_ERR; neither disturbs DONE.
+    // An image load is consumed but discarded with SLVERR + the sticky
+    // LOAD_ERR; a slice-map write is refused with the sticky CFG_ERR (both
+    // stay IDLE-only — a changed image or map rides a reset); neither
+    // disturbs DONE.
     REQUIRE(b.load_burst(kTextBase, {ebreak()}) == 2u);   // SLVERR
-    b.csr_write(kCtrl, 1);                                 // START outside IDLE
+    b.csr_write(kSlice0, 1);                               // slice write in DONE
     uint32_t st = b.csr_read(kStatus);
     REQUIRE((st & kStDone) != 0);
     REQUIRE((st & kStLoadErr) != 0);
@@ -764,6 +893,171 @@ TEST_CASE("cl_core: the data window refuses what it cannot honour") {
     REQUIRE(b.csr_read(kStatus) == kStHbmReady);
 
     // The image window still behaves beside it, on the same widened face.
+    REQUIRE(b.load_burst(kTextBase, identity_body()) == 0u);
+    b.run_kernel(2, 0x60000);
+    b.check_identity_words(0x60000, 2);
+}
+
+TEST_CASE("cl_core: START from DONE relaunches the same image — new "
+          "arguments, re-swept GPRs, an invalidated L1, no reset") {
+    Bench b;
+
+    constexpr uint32_t kWarps = 2;
+    constexpr uint32_t kWords = kNumSms * kWarps * kLanes;   // 128 lanes
+    constexpr uint64_t kSrc = 0x50000;
+    constexpr uint32_t kDst1 = 0x52000;
+    constexpr uint32_t kDst2 = 0x54000;
+    constexpr uint32_t kWit1 = 0x56000;
+    constexpr uint32_t kWit2 = 0x58000;
+
+    std::vector<uint32_t> first(kWords);
+    std::vector<uint32_t> second(kWords);
+    for (uint32_t i = 0; i < kWords; i++) {
+        first[i] = 0xA1000000u | i;
+        second[i] = 0xB2000000u | (i * 3u);
+    }
+
+    // ---- launch 1, from IDLE ----------------------------------------------
+    REQUIRE(b.data_write_burst(kSrc, first) == 0u);
+    REQUIRE(b.load_burst(kTextBase, relaunch_body()) == 0u);
+    b.run_relaunch_kernel(static_cast<uint32_t>(kSrc), kDst1, kWit1);
+    for (uint32_t i = 0; i < kWords; i++) {
+        INFO("word " << i);
+        REQUIRE(b.read_mem_word(kDst1 + i * 4) == first[i]);
+        REQUIRE(b.read_mem_word(kWit1 + i * 4) == 0u);
+    }
+
+    // ---- the host rewrites the source while the machine sits in DONE ------
+    // Launch 1 left every source line valid in its SM's L1 (loads allocate;
+    // the stores went around the cache to other lines). The data window is
+    // legal in DONE, and it writes HBM, not the L1.
+    REQUIRE(b.data_write_burst(kSrc, second) == 0u);
+
+    // ---- launch 2: START from DONE, no CTRL.RESET anywhere ----------------
+    // The launch registers are writable in DONE; the START is taken (BUSY,
+    // no CFG_ERR, no RESET_PENDING — the reset sequence never ran). The copy
+    // must deliver the REWRITTEN words: a stale L1 would hand back launch 1's.
+    // The witness must read zero: launch 1 left x20 holding its source
+    // address in every lane, so only the relaunch's own PRELOAD sweep clears
+    // it.
+    b.run_relaunch_kernel(static_cast<uint32_t>(kSrc), kDst2, kWit2);
+    for (uint32_t i = 0; i < kWords; i++) {
+        INFO("word " << i);
+        REQUIRE(b.read_mem_word(kDst2 + i * 4) == second[i]);
+        REQUIRE(b.read_mem_word(kWit2 + i * 4) == 0u);
+    }
+    // Launch 1's results are untouched — launch 2 honoured its own ARG1.
+    for (uint32_t i = 0; i < kWords; i++) {
+        INFO("word " << i);
+        REQUIRE(b.read_mem_word(kDst1 + i * 4) == first[i]);
+    }
+    REQUIRE(b.csr_read(kCycleLo) > 0u);
+    REQUIRE((b.csr_read(kStatus) & ~kStDone) == kStHbmReady);
+
+    // ---- a changed image still goes through RESET -------------------------
+    // The image window stays IDLE-only: from DONE the load is refused, and
+    // the host resets (the image persists, §6.6) before loading the new one.
+    REQUIRE(b.load_burst(kTextBase, identity_body()) == 2u);   // SLVERR
+    REQUIRE((b.csr_read(kStatus) & kStLoadErr) != 0u);
+    b.host_reset();
+    REQUIRE(b.csr_read(kStatus) == kStHbmReady);
+    constexpr uint32_t kBase = 0x60000;
+    REQUIRE(b.load_burst(kTextBase, identity_body()) == 0u);
+    b.run_kernel(kWarps, kBase);
+    b.check_identity_words(kBase, kWarps);
+    REQUIRE((b.csr_read(kStatus) & ~kStDone) == kStHbmReady);
+}
+
+TEST_CASE("cl_core: START is refused while RUNNING and from PANICKED") {
+    Bench b;
+
+    // ---- START while RUNNING: CFG_ERR, and the running kernel is unharmed --
+    constexpr uint32_t kWarps = 8;
+    constexpr uint32_t kWords = kNumSms * kWarps * kLanes;
+    constexpr uint64_t kSrc = 0x50040;
+    constexpr uint32_t kDst = 0x52040;
+    std::vector<uint32_t> pattern(kWords);
+    for (uint32_t i = 0; i < kWords; i++) pattern[i] = 0x5EED0000u | i;
+    REQUIRE(b.data_write_burst(kSrc, pattern) == 0u);
+    REQUIRE(b.load_burst(kTextBase, copy_body()) == 0u);
+    b.csr_write(kNumWarpsReg, kWarps);
+    b.csr_write(kStartPc, kTextBase);
+    b.csr_write(kArg0, static_cast<uint32_t>(kSrc));
+    b.csr_write(kArg1, kDst);
+    b.csr_write(kCtrl, 1);   // START
+    REQUIRE((b.csr_read(kStatus) & kStBusy) != 0u);
+    b.csr_write(kCtrl, 1);   // a second START while the first runs
+    uint32_t st = b.csr_read(kStatus);
+    REQUIRE((st & kStCfgErr) != 0u);
+    st = b.poll_status_until(kStDone);
+    REQUIRE((st & kStPanic) == 0u);
+    for (uint32_t i = 0; i < kWords; i++) {
+        INFO("word " << i);
+        REQUIRE(b.read_mem_word(kDst + i * 4) == pattern[i]);
+    }
+    b.host_reset();   // clears the sticky CFG_ERR
+    REQUIRE(b.csr_read(kStatus) == kStHbmReady);
+
+    // ---- START from PANICKED: CFG_ERR, the machine stays PANICKED ----------
+    REQUIRE(b.load_burst(kTextBase, {ebreak()}) == 0u);
+    b.csr_write(kNumWarpsReg, 2);
+    b.csr_write(kStartPc, kTextBase);
+    b.csr_write(kCtrl, 1);
+    st = b.poll_status_until(kStDone | kStPanic);
+    REQUIRE((st & kStCfgErr) == 0u);
+    b.csr_write(kCtrl, 1);   // relaunch attempt with the panic latched
+    st = b.csr_read(kStatus);
+    REQUIRE((st & kStCfgErr) != 0u);
+    REQUIRE((st & (kStDone | kStPanic)) == (kStDone | kStPanic));
+    REQUIRE((st & kStBusy) == 0u);
+    // The launch registers are not writable from PANICKED either.
+    const uint32_t arg0_before = b.csr_read(kArg0);
+    b.csr_write(kArg0, arg0_before ^ 0x1234u);
+    REQUIRE(b.csr_read(kArg0) == arg0_before);
+
+    // ---- recovery goes through RESET --------------------------------------
+    b.host_reset();
+    REQUIRE(b.csr_read(kStatus) == kStHbmReady);
+    REQUIRE(b.load_burst(kTextBase, identity_body()) == 0u);
+    b.run_kernel(2, 0x60000);
+    b.check_identity_words(0x60000, 2);
+}
+
+TEST_CASE("cl_core: a panic on one SM halts issue on the others") {
+    Bench b;
+
+    // One warp per SM: SM 0 faults after a short countdown, SM 1 spins in an
+    // endless store loop that only the §6.8 halt can stop.
+    constexpr uint32_t kSlots = 0x50000;
+    REQUIRE(b.load_burst(kTextBase, spin_body()) == 0u);
+    b.csr_write(kNumWarpsReg, 1);
+    b.csr_write(kStartPc, kTextBase);
+    b.csr_write(kArg0, kSlots);
+    b.csr_write(kCtrl, 1);
+    const uint32_t st = b.poll_status_until(kStDone | kStPanic);
+    REQUIRE((st & kStBusy) == 0u);
+    REQUIRE(b.csr_read(kPanicSm) == 0u);
+
+    // The inhibit rose when the CSR entered PANICKED, and SM 1 had been
+    // issuing until then — it was mid-kernel when the fault landed.
+    REQUIRE(b.halt_seen);
+    REQUIRE(b.sm1_pops_before > 0u);
+
+    // Long after the halt: not one SM 1 pop at the CSR end past the control
+    // pipes' round trip, and — once the stores SM 1 issued before the halt
+    // have drained (the inhibit stops issue, not the memory pipeline) — its
+    // counter in memory is frozen.
+    for (int i = 0; i < 2000; i++) b.slow_cycle();
+    const uint32_t frozen = b.read_mem_word(kSlots + 4);
+    REQUIRE(frozen != 0u);
+    for (int i = 0; i < 4000; i++) b.slow_cycle();
+    REQUIRE(b.sm1_pops_late == 0u);
+    REQUIRE(b.read_mem_word(kSlots + 4) == frozen);
+    REQUIRE(b.read_mem_word(kSlots) == 0u);   // SM 0 never stored
+
+    // A reset from PANICKED quiesces and recovers the machine.
+    b.host_reset();
+    REQUIRE(b.csr_read(kStatus) == kStHbmReady);
     REQUIRE(b.load_burst(kTextBase, identity_body()) == 0u);
     b.run_kernel(2, 0x60000);
     b.check_identity_words(0x60000, 2);

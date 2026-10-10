@@ -2756,9 +2756,10 @@ endif()
 # The preloaded instruction BRAM and its load-time write port. Registered as
 # one self-contained appended block (L0 gate + the smoke TB in both X modes),
 # the frontend's convention. Storage lives in a wrapper (contract rule 2): one
-# prim_ram_sdp at OUTPUT_REG=0, so the default 2048 x 32 shape is
-# 8 M10K / 0 MLAB / 0 DSP -- the fpga_resource_budget.md IMEM row, which P46
-# is what will confirm.
+# prim_ram_sdp at OUTPUT_REG=0, so the default 8192 x 32 shape is
+# 32 M10K / 0 MLAB / 0 DSP by the width-slicing rule -- the
+# fpga_resource_budget.md IMEM row, an estimate at this depth until P46's
+# refit confirms it.
 if(BUILD_TESTS)
     add_rtl_unit(NAME instr_mem TOP instr_mem FLIST instr_mem.f)
 endif()
@@ -2794,7 +2795,7 @@ endif()
 # decode_cluster to make the whole front end one node. Registered as one
 # self-contained appended block (L0 gates for both tops + smoke TBs in both X
 # modes), the frontend's convention. fetch_unit on its own is pure logic and
-# flops (0 M10K / 0 MLAB / 0 DSP); the cluster carries the image's 8 M10K and
+# flops (0 M10K / 0 MLAB / 0 DSP); the cluster carries the image's M10K and
 # nothing else.
 if(BUILD_TESTS)
     add_rtl_unit(NAME fetch_unit TOP fetch_unit FLIST fetch_unit.f)
@@ -3462,7 +3463,9 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
     # exploration window). Drives the composition EXACTLY AS THE HOST WILL —
     # ocl CSR pokes, dma_pcis load bursts, results from the AXI3 slaves' one
     # shared store — and its headline arm is FIVE LAUNCHES ON ONE POWERED-UP
-    # INSTANCE (relaunch, GPR-zero witness, panic + recovery), the capability
+    # INSTANCE (reset-path relaunch, GPR-zero witness, panic + recovery), with
+    # the START-from-DONE relaunch and the panic halt of the non-faulting SMs
+    # in arms of their own, the capability
     # no fresh-instance-per-launch path could express. Two real clocks at the
     # 5:9 deployment ratio; CH_SEL_LSB=12 so ordinary kernels span channels
     # (the soc-harness precedent); passthrough addressing. Both X modes.
@@ -3473,8 +3476,12 @@ if(BUILD_TESTS AND VERILATOR_BIN AND verilator_FOUND)
         target_link_libraries(${_tb_clc} PRIVATE catch_main)
         target_include_directories(${_tb_clc} PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/tb/mem_common)
+        # The .vlt makes the per-SM issue-pop plane and the CSR's issue
+        # inhibit readable in this build alone, for the panic-halt arm --
+        # nothing under rtl/core/ changes (see the file's own header).
         verilate(${_tb_clc}
                  SOURCES ${_CLCORE_FILES}
+                         ${CMAKE_CURRENT_SOURCE_DIR}/tb/cl_core/cl_core_probe.vlt
                  TOP_MODULE cl_core
                  PREFIX Vcl_core
                  VERILATOR_ARGS -Wall --assert

@@ -17,9 +17,12 @@
 // them: `soc_csr`'s launch FSM sweeps x1–x31 for every launched warp on EVERY
 // launch, and `CTRL.RESET` runs the §6.6 quiesce → reset → TMEM-zero sequence.
 // So the runner constructs ONE machine and chains every launch of a
-// prefill/decode flagship through it, which puts relaunch, the GPR sweep and
-// the reset sequence under the flagships' bit-exact stage goldens rather than
-// under a smoke test alone. The external memory is the model's own FlatMemory
+// prefill/decode flagship through it, which puts both launch paths, the GPR
+// sweep and the reset sequence under the flagships' bit-exact stage goldens
+// rather than under a smoke test alone: a launch whose ELF repeats the
+// previous launch's takes §6.2's START-from-DONE relaunch (no image reload,
+// no CTRL.RESET), and one that changes the image goes through the reset
+// sequence first — `ClCoreHarness` picks. The external memory is the model's own FlatMemory
 // (via `FlatMemoryStore`), so host code between launches reads exactly the bytes
 // the RTL wrote. That sharing is the documented stand-in for a data path, not
 // the path itself: the hardware one is `ClCoreHarness::window_read` /
@@ -248,11 +251,13 @@ inline LaunchResult run_launch_cl(FunctionalModel& model, SimConfig& config,
     }
     ClCoreHarness& hw = *machine.harness;
 
-    // §6.2 steps 1-3. The harness's own sequencing gate brings the machine to
-    // IDLE ahead of every load / config / launch face, so no reset is issued
-    // here. load_program() routes segments below the instruction image into the
-    // load window's instruction sub-window and everything above it into the
-    // shared store — the same split the simulator's loader applies, so the
+    // §6.2 steps 1-3. The harness's own sequencing decides between the two
+    // launch paths, so no reset is issued here: load_program() leaves an
+    // unchanged image where it is (the machine stays in DONE and the launch
+    // below relaunches from there), and resets before writing a changed one.
+    // It routes segments below the instruction image into the load window's
+    // instruction sub-window and everything above it into the shared store on
+    // every call — the same split the simulator's loader applies, so the
     // model's own loader must NOT also run or the data segments would be
     // written twice.
     const ProgramImage image = load_program_image(step.elf_path);

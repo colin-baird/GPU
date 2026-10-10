@@ -31,15 +31,27 @@
 // through it as it likes.
 //
 // The sequencing rule that follows is easy to get wrong, so it is enforced
-// here rather than left to callers: §6.2 makes loads and config-class writes
-// legal only from IDLE, and a machine sitting in DONE refuses them with a
-// sticky error bit instead of an exception. Every load / config / launch
-// entry point therefore begins with `ensure_idle()`, which issues
-// `CTRL.RESET` and waits out the sequence when the machine is anywhere but
-// IDLE. §6.6's persistence clause holds for the whole load surface: the
-// instruction image, the §2.3.3 table copies AND the descriptor file (a
-// reset-less prim_ram_mlab in `sfu_unit`) all survive the sequence, so a
-// caller reloads only what actually changed between launches.
+// here rather than left to callers. §6.1.1 gives a launch two starting
+// points: IDLE, and DONE (the RELAUNCH — same image, same slice map, the L1
+// invalidated and the GPRs re-swept by the control plane itself). Image loads
+// and slice writes stay legal only from IDLE, and a machine sitting anywhere
+// else refuses them with a sticky error bit instead of an exception. So:
+//
+//   - `load_program()` compares the composed image with the one the machine
+//     already holds. An unchanged image is not reloaded and leaves the
+//     machine where it is; a changed one is loaded after `ensure_idle()`,
+//     which issues `CTRL.RESET` and waits out the sequence when the machine
+//     is anywhere but IDLE.
+//   - `launch()` relaunches straight from a clean DONE (no panic, no sticky
+//     error) and otherwise goes through `ensure_idle()` first.
+//
+// A chain that launches one program repeatedly therefore runs every launch
+// after the first through the relaunch path, and a chain that alternates
+// programs runs each launch through the reset path. §6.6's persistence clause
+// holds for the whole load surface: the instruction image, the §2.3.3 table
+// copies AND the descriptor file (a reset-less prim_ram_mlab in `sfu_unit`)
+// all survive the reset sequence, so a caller reloads only what actually
+// changed between launches.
 //
 // ---------------------------------------------------------------------
 // CYCLE COUNTS ARE CONTEXT, NOT A CONTRACT — the `SmTopHarness` stance,
@@ -114,7 +126,7 @@ public:
     static constexpr uint32_t kNumWarps = 8;
     static constexpr uint32_t kLanes = 32;
     // §4.1's image, as `cl_core`'s IMEM_WORDS default declares it.
-    static constexpr uint32_t kImemWords = 2048;
+    static constexpr uint32_t kImemWords = 8192;
     static constexpr uint32_t kImemBytes = kImemWords * 4;
     // §5.7's scratchpad geometry as `smem_pkg` elaborates it — a PACKAGE
     // constant, not a launch-time quantity, and GEOM2 is where the host reads
@@ -181,14 +193,21 @@ public:
 
     // ---- load faces (§6.2 steps 1–3, over the dma_pcis load window) --------
 
-    // §6.2 step 1, as ONE load-window write burst. The whole `kImemWords`
-    // image is composed locally first: filled with a canonical NOP (an
-    // unwritten word reads as 0x00000000, which is an INVALID encoding, §2.1,
-    // and a speculative fetch past the end of a program would panic on it),
-    // then every segment lying below the image top overlaid on it. Segments
-    // above the image top are the host's DATA-window role and go straight
-    // into the backing store — on the deployment target those bytes reach HBM
-    // over the shell's own DMA path, never through this window.
+    // §6.2 step 1, over the load window. The whole `kImemWords` image is
+    // composed locally first: filled with a canonical NOP (an unwritten word
+    // reads as 0x00000000, which is an INVALID encoding, §2.1, and a
+    // speculative fetch past the end of a program would panic on it), then
+    // every segment lying below the image top overlaid on it. Segments above
+    // the image top are the host's DATA-window role and go straight into the
+    // backing store on every call — on the deployment target those bytes
+    // reach HBM over the shell's own DMA path, never through this window.
+    //
+    // The image is written only when it differs from the one the machine
+    // holds (header), and then only as far as it needs to be: the FIRST load
+    // writes all `kImemWords` words, so every word past any program is a NOP
+    // from then on, and each later load writes up to the larger of its own
+    // extent and the previous one's, which re-NOPs whatever the previous
+    // program left beyond the new one. Bursts are at most 256 beats.
     void load_program(const gpu_sim::ProgramImage& image);
 
     // §6.2 step 2: the raw §2.3.3 image, word for word, as one burst at the
@@ -211,9 +230,9 @@ public:
 
     // ---- launch and run ----------------------------------------------------
 
-    // §6.2 steps 3–4. Brings the machine to IDLE if it is not there already
-    // (see the header's multi-launch note), writes NUM_WARPS, START_PC and
-    // ARG0–ARG5, then `CTRL.START`.
+    // §6.2 steps 3–4. Relaunches from a clean DONE, and otherwise brings the
+    // machine to IDLE first (see the header's multi-launch note); then writes
+    // NUM_WARPS, START_PC and ARG0–ARG5 and `CTRL.START`.
     //
     // `num_warps` is a COUNT, 1..kNumWarps — `soc_csr` derives the launch
     // mask from it (warp i launches iff i < NUM_WARPS), which is why this
@@ -268,8 +287,13 @@ public:
     // not running the checks.
     const std::string& invariant_error() const { return invariant_error_; }
 
-    // How many launches this instance has started.
+    // How many launches this instance has started, and how many of those
+    // started from DONE through the relaunch path rather than from IDLE.
     uint64_t launches() const { return launches_; }
+    uint64_t relaunches() const { return relaunches_; }
+    // How many times the instruction image was (re)written through the load
+    // window.
+    uint64_t image_loads() const { return image_loads_; }
 
     // Escape hatch for a caller that needs a face this class does not expose.
     // Reading is safe at any point; driving inputs is the harness's job.
@@ -361,7 +385,15 @@ private:
     uint64_t slow_cycles_ = 0;
     uint64_t launch_cycle_ = 0;
     uint64_t launches_ = 0;
+    uint64_t relaunches_ = 0;
+    uint64_t image_loads_ = 0;
     bool program_loaded_ = false;
+    // The instruction image the machine holds (valid once `program_loaded_`),
+    // and how many leading words of it belong to the program that put it
+    // there, rounded up to whole load-window beats — everything past that
+    // extent is the NOP fill.
+    std::vector<uint32_t> image_;
+    uint32_t image_extent_words_ = 0;
     std::array<uint32_t, kNumArgs> args_ = {};
     ClPanicRecord panic_;
     std::string invariant_error_;

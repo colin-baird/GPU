@@ -7,7 +7,7 @@
 #
 # Every prim wrapper the SM's outer loop uses appears here, and each is the
 # whole of one member's storage: prim_ram_sdp is gprf_file's bank replicas
-# (64 M10K), instr_mem's image (8 M10K at the default 2048 words) and the
+# (64 M10K), instr_mem's image (32 M10K at the default 8192 words) and the
 # SFU's table/descriptor image; prim_ram_mlab is reconv_stack's eight per-warp
 # stacks (56 MLABs); prim_mult33_s_p3 and prim_mult18x2_s_p2 are the multiply
 # unit's and the SFU's DSP paths. The commons are prio_lowest_oh (the fetch

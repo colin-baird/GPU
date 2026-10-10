@@ -18,9 +18,10 @@
 // THE LAUNCH SEQUENCE (§6.2 at soc scope)
 //
 //   IDLE ──START──> PRELOAD ──> LAUNCH ──> RUNNING ──quiet──> DONE
-//                                             │ panic
-//                                             v
-//                                          PANICKED
+//                      ^                      │ panic             │
+//                      │                      v                   │
+//                      │                   PANICKED               │
+//                      └── RELAUNCH <──START (relaunch) ──────────┘
 //   {IDLE,DONE,PANICKED,RUNNING} ──RESET──> QUIESCE ──> RESET ──> ZERO ──> IDLE
 //
 //   - PRELOAD is the GPR sweep that makes RELAUNCH correct: §6.3's "x7–x31
@@ -31,6 +32,20 @@
 //     reg 0) holds by construction here.
 //   - LAUNCH is one `lch_valid` pulse to every SM with the shared
 //     START_PC / warp mask.
+//   - RELAUNCH is a START from DONE: `soc_rst_n` is held for RST_HOLD_CYCLES
+//     and the FSM goes straight on to PRELOAD — the reset sequence's RESET
+//     phase with neither its QUIESCE nor its ZERO. DONE already IS the
+//     quiesced state (its join holds every SM's transport, seam and bridges
+//     idle across the settle window, and nothing issues in DONE), so there is
+//     nothing to wait out; and §6.2 promises a launch no zeroed TMEM (§6.6
+//     zeroes it on CTRL.RESET only), so the sweep is skipped. The reset is
+//     what a launch from DONE needs and the launch pulse cannot give: the
+//     L1's validity, and the front end's per-warp state — the instruction
+//     buffers keep the fetch-ahead padding behind each warp's terminating
+//     ECALL (§4.8.3's illegal-instruction note), and a launch that only
+//     rewrote the PCs would issue it first. Block-RAM state rides it out
+//     untouched: the instruction and SFU images, TMEM, the scratchpad, and
+//     the GPRs, which PRELOAD re-sweeps.
 //   - DONE is the §6.5 join computed in hardware: every SM's exported drain
 //     conjunction — `SocTopHarness::machine_quiet()`'s terms, with ONE
 //     substitution: the harness's bus-quiet term (no presented command, no
@@ -67,11 +82,16 @@
 //   visible, never silent. IMEM/SFU images persist across the sequence
 //   (§6.6), so a host relaunching the same kernel skips the reload.
 //
-//   START is legal ONLY from IDLE: after DONE or PANIC the host must write
-//   CTRL.RESET before the next START (a START anywhere else sets the sticky
-//   CFG_ERR bit and does nothing). That contract routes every §6.6 clearing
-//   obligation — L1 validity included — through the one reset path, instead
-//   of duplicating clear logic at launch.
+//   START is legal from IDLE and from DONE (the relaunch above) and nowhere
+//   else: a START while PRELOAD/LAUNCH/RUNNING, from PANICKED, or during the
+//   reset sequence sets the sticky CFG_ERR bit and does nothing. After a panic
+//   the host must write CTRL.RESET first — the faulting launch abandoned its
+//   in-flight state (§4.8.1), which only the reset sequence clears. The
+//   relaunch keeps the image and the slice map of the launch that reached
+//   DONE: both stay IDLE-only, so a changed image or map goes through RESET
+//   (the image persists across it, §6.6). NUM_WARPS, START_PC and ARG0–5 are
+//   writable in DONE as well as IDLE, since nothing reads them between DONE
+//   and the next PRELOAD.
 //
 //   START is additionally gated on `hbm_ready`: the memory behind the §5.6.2
 //   bridges must have finished its own initialization before the first fetch
@@ -82,11 +102,25 @@
 //   answer host reads through the whole initialization window.
 //
 // ---------------------------------------------------------------------
-// REGISTER MAP (word-aligned; reads of unmapped addresses return 0, writes
-// to unmapped or read-only addresses are accepted and ignored; config-class
-// writes outside IDLE are ignored and set CFG_ERR)
+// THE PANIC HALT (§6.8: a fault on ANY SM halts the whole launch)
 //
-//   0x000 CTRL        W   bit0 START, bit1 RESET (RESET wins if both)
+//   `panic_issue_inhibit` stands for the whole of PANICKED as well as
+//   QUIESCE, so the SMs that did not fault stop issuing while the host reads
+//   post-mortem state out of HBM through the data window. It is a registered
+//   state decode, so it leaves this block the cycle after the first fault is
+//   seen here and reaches every SM through its inbound control pipe. A RESET
+//   from PANICKED keeps it through QUIESCE; it drops in RESET together with
+//   `soc_rst_n` falling, and both ride the same pipe word, so no SM sees the
+//   inhibit fall before its reset rises.
+//
+// ---------------------------------------------------------------------
+// REGISTER MAP (word-aligned; reads of unmapped addresses return 0, writes
+// to unmapped or read-only addresses are accepted and ignored; NUM_WARPS /
+// START_PC / ARG writes outside IDLE and DONE, and slice writes outside IDLE,
+// are ignored and set CFG_ERR)
+//
+//   0x000 CTRL        W   bit0 START (from IDLE or DONE), bit1 RESET (RESET
+//                         wins if both)
 //   0x004 STATUS      R   0 BUSY, 1 DONE, 2 PANIC, 3 RESET_PENDING,
 //                         4 RESET_TIMEOUT*, 5 CFG_ERR*, 6 LOAD_ERR*,
 //                         7 AXI_ERR (live OR of the bridges' sticky flags),
@@ -118,7 +152,7 @@ module soc_csr #(
     parameter int unsigned NUM_SMS      = 2,
     parameter int unsigned NUM_CHANNELS = 4,
     parameter int unsigned NUM_WARPS    = issue_pkg::NUM_WARPS,
-    parameter int unsigned IMEM_WORDS   = 2048,
+    parameter int unsigned IMEM_WORDS   = 8192,
     parameter int unsigned SMEM_WORDS   = smem_pkg::SIZE_WORDS,
     // §5.6.2 slice-base width (AXI_ADDR_W - 29).
     parameter int unsigned BASE_W       = 5,
@@ -186,7 +220,7 @@ module soc_csr #(
     output logic                                   fl_flush,
 
     // Config-window gate out (COMBINATIONAL: consumer = load_bridge; high =
-    // the machine is idle and image loads / config writes are legal).
+    // the machine is idle and image loads are legal).
     output logic                                   cfg_allowed,
 
     // HBM data-window gate out (COMBINATIONAL: consumer = host_data_bridge's
@@ -309,7 +343,8 @@ module soc_csr #(
         CS_PANICKED,
         CS_QUIESCE,
         CS_RESET,
-        CS_ZERO
+        CS_ZERO,
+        CS_RELAUNCH
     } csr_state_e;
 
     csr_state_e state_q;
@@ -461,7 +496,16 @@ module soc_csr #(
                     state_d = CS_DONE;
                 end
             end
-            CS_DONE:     if (reset_cmd_q) state_d = CS_QUIESCE;
+            // The relaunch: START from DONE (its verdict already folded into
+            // the command at the write, as in IDLE).
+            CS_DONE: begin
+                if (reset_cmd_q) begin
+                    state_d = CS_QUIESCE;
+                end else if (start_cmd_q) begin
+                    state_d = CS_RELAUNCH;
+                end
+            end
+            CS_RELAUNCH: if (rstc_q == RSTC_LAST) state_d = CS_PRELOAD;
             CS_PANICKED: if (reset_cmd_q) state_d = CS_QUIESCE;
             // The seam term: every SM's transport AND its port seam (the
             // memory link's far end and the splitter) quiet, so nothing is
@@ -506,7 +550,7 @@ module soc_csr #(
 
             // The preload sweep: registers x1..x31 per warp, warps
             // 0..num_warps-1.
-            if (state_q == CS_IDLE) begin
+            if ((state_q == CS_IDLE) || (state_q == CS_RELAUNCH)) begin
                 plw_q <= '0;
                 plr_q <= PLR_ONE;
             end else if (state_q == CS_PRELOAD) begin
@@ -538,7 +582,8 @@ module soc_csr #(
             end
 
             // Reset hold, quiesce timeout, sweep bookkeeping.
-            rstc_q <= (state_q == CS_RESET) ? (rstc_q + RSTC_ONE) : '0;
+            rstc_q <= ((state_q == CS_RESET) || (state_q == CS_RELAUNCH)) ?
+                      (rstc_q + RSTC_ONE) : '0;
             if (state_q == CS_QUIESCE) begin
                 if (qto_q != QTO_LAST) begin
                     qto_q <= qto_q + QTO_ONE;
@@ -596,7 +641,8 @@ module soc_csr #(
     // ---------------------------------------------------------------------
     // Control faces out
     // ---------------------------------------------------------------------
-    assign soc_rst_n = rst_n && (state_q != CS_RESET);
+    assign soc_rst_n = rst_n && (state_q != CS_RESET) &&
+                       (state_q != CS_RELAUNCH);
 
     logic [NUM_WARPS-1:0] warp_mask;
     logic [31:0] wm_idx;
@@ -625,7 +671,8 @@ module soc_csr #(
 
     assign zero_start = (state_q == CS_ZERO) && !zero_started_q;
 
-    assign panic_issue_inhibit = (state_q == CS_QUIESCE);
+    assign panic_issue_inhibit = (state_q == CS_QUIESCE) ||
+                                 (state_q == CS_PANICKED);
     // The §4.8.1 flush control is PROVISIONAL on the SM side and has no
     // host-visible consumer yet; the reset sequence's soc_rst_n covers what
     // a flush would.
@@ -679,13 +726,20 @@ module soc_csr #(
     assign wr_is_slice = (aw_addr_q[11:8] == 4'h1) &&
                          ({26'd0, aw_addr_q[7:2]} < SLICE_REGS[31:0]);
 
+    // The config-write gate: the launch registers are writable while the
+    // machine sits in IDLE or DONE (a relaunch reads them at its PRELOAD);
+    // the slice map only in IDLE, so a changed map always rides a reset.
+    logic cfg_wr_ok;
+    assign cfg_wr_ok = (state_q == CS_IDLE) ||
+                       ((state_q == CS_DONE) && !wr_is_slice);
+
     // The STATUS word and the read mux (combinational; registered into
     // r_data_q at the AR handshake).
     logic [31:0] status_w;
     always_comb begin
         status_w = '0;
-        status_w[0] = (state_q == CS_PRELOAD) || (state_q == CS_LAUNCH) ||
-                      (state_q == CS_RUNNING);
+        status_w[0] = (state_q == CS_RELAUNCH) || (state_q == CS_PRELOAD) ||
+                      (state_q == CS_LAUNCH) || (state_q == CS_RUNNING);
         status_w[1] = (state_q == CS_DONE) || (state_q == CS_PANICKED);
         status_w[2] = (state_q == CS_PANICKED);
         status_w[3] = (state_q == CS_QUIESCE) || (state_q == CS_RESET) ||
@@ -776,7 +830,7 @@ module soc_csr #(
                     if (w_data_q[1]) begin
                         reset_cmd_q <= 1'b1;
                     end else if (w_data_q[0]) begin
-                        if (state_q == CS_IDLE) begin
+                        if ((state_q == CS_IDLE) || (state_q == CS_DONE)) begin
                             // Latch the command and the verdict in the same
                             // cycle: a refused START must never launch, even
                             // if launch_allowed (an external level via
@@ -786,11 +840,11 @@ module soc_csr #(
                                 cfg_err_q <= 1'b1;
                             end
                         end else begin
-                            cfg_err_q <= 1'b1;   // START outside IDLE
+                            cfg_err_q <= 1'b1;   // START outside IDLE/DONE
                         end
                     end
                 end else if (wr_is_cfg || wr_is_slice) begin
-                    if (state_q != CS_IDLE) begin
+                    if (!cfg_wr_ok) begin
                         cfg_err_q <= 1'b1;       // config write while busy
                     end else begin
                         case (aw_addr_q)
