@@ -25,9 +25,11 @@ project's physical authority for the single-SM tree (`rtl/CLAUDE.md` rule 7).
   floorplan slice and SSI clocking cost, i.e. the shell's 250 MHz clock
   recipe closes with margin and a ~300 MHz recipe is seed-dependent.
 - The single SM (~85K LUTs) is ~20% of one SLR — it never crosses an SLR. A
-  multi-SM build is SLR-aware whether we like it or not: **~4 SMs per SLR**
-  with a pblock apiece and pipelined AXI register slices on the memory paths
-  down to SLR0 (latency the warp-switching SM hides architecturally).
+  multi-SM build is SLR-aware whether we like it or not: by LUT count ~4 SMs
+  fit an SLR, but packing density caps the deployment shape at **2 SMs per
+  SLR** (see *The committed multi-SM mapping*), with pipelined register
+  ranks on the memory paths down to SLR0 (latency the warp-switching SM hides
+  architecturally).
 
 ## The HBM fabric interface
 
@@ -104,8 +106,10 @@ shaped by this fabric:
   needing no memory hardware on this fabric beyond the sync node inside
   `soc_top`.
 - **Port widening is an external per-SM splitter, and it is built**: an SM
-  drives ONE port unless the composition widens it (~14.4 GB/s ceiling — well
-  above the DDR3-modeled demand the SM is tuned against), and the widening
+  drives ONE port unless the composition widens it (one pseudo-channel's
+  ~14.4 GB/s already exceeds the SM's own 32 B/cycle face, 8 GB/s at
+  250 MHz, so widening buys locality and concurrency, not per-SM bandwidth;
+  see *Roofline*), and the widening
   lives entirely outside the SM. `rtl/core/mem_port_splitter.sv` sits at
   `soc_top`'s per-SM port seam as a **1:C splitter**: it routes whole bursts
   by a pure address bit-field (`CH_SEL_LSB`, at the 512 MB PC-slice
@@ -178,24 +182,34 @@ shaped by this fabric:
 ## The host path (no DMA engine on this shell)
 
 **small_shell has no DMA engine behind `dma_pcis`.** BAR4 is a **128 GiB
-host-mapped window** onto the CL, not a descriptor-driven DMA target, and the
-earlier "PCIe ~7 GB/s" framing in this document was wrong about what the host
-side of the path is. In practice:
+host-mapped window** onto the CL, not a descriptor-driven DMA target; there is
+no multi-GB/s streamed PCIe path in either direction. In practice:
 
 - **Staging into HBM is write-combined mapped CPU stores** through the BAR4
-  window (`fpga_pci` / a WC mapping). That is fast enough for the ~124–186 MB
-  weight image and for per-launch inputs, and it is what the HBM data window
-  is sized against.
-- **Reading results back is mapped reads, and mapped reads are slow per
-  word** — each is a round-trip PCIe read, not a streamed burst. Per-token
-  decode readback is small enough not to care; bulk extraction (prefill
-  logits, a memory verification sweep) is the case where this bites, and the
-  answer is a host-software one.
-- The fabric-side ceiling of the data window is separately below either
-  figure: the slow-side splitter takes a 512-bit beat every third cycle,
-  ~5.3 GB/s at 250 MHz. Staging is host-paced and burst-length-bound, so this
-  has not been the binding constraint; a skid on the splitter is the named
-  lever if it ever is.
+  window (`fpga_pci` / a WC mapping). That is fast enough for a weight image
+  (a one-time load, seconds for GPT-2's ~124–186 MB, up to a minute for a
+  multi-GB model) and for per-launch inputs, and it is what the HBM data
+  window is sized against.
+- **Reading results back is mapped reads, one PCIe round trip per word, of
+  order 40 MB/s** (an estimate until ladder step 2 of
+  `project-plans/warmly-wading-whimbrel.md` measures it). That is slow enough
+  to shape the decode loop: a host-side argmax over a 151,936-entry int32
+  logit vector (~608 KB) would cost ~14–15 ms per stream per token, a third
+  of a whole Qwen3-0.6B batch-1 token at the roofline below. **Everything the
+  host reads per token must shrink to the token ids** — the argmax and every
+  other per-token reduction run on the device. Bulk extraction (prefill
+  logits, a memory verification sweep) is a host-software problem.
+- **The data window is closed while the machine runs.** `host_data_bridge`
+  refuses every command (SLVERR, nothing reaches HBM) unless the control
+  plane's `host_allow` level is high, which it is only while the launch FSM is
+  idle, done or panicked (spec §6.7's admission gate). No host staging or
+  readback overlaps a launch: each token's id readback and the next launch's
+  inputs sit serially between launches.
+- The fabric side of the data window has its own ceiling: the slow-side
+  splitter takes a 512-bit beat every third
+  cycle, ~5.3 GB/s at 250 MHz. Staging is host-paced and burst-length-bound,
+  so this has not been the binding constraint; a skid on the splitter is the
+  named lever if it ever is.
 
 ## Simulating it (the C++ perf sim's `hbm_f2` backend)
 
@@ -215,6 +229,10 @@ numbers only an instance can supply — the controller's own read latency
 beyond the DRAM model's and the crossbar's lateral-link cost — are knobs
 that default to zero (`hbm_ip_read_latency_axi`,
 `hbm_xbar_nonlocal_penalty_axi`; `UNTESTED.md` lists what to calibrate).
+The controller latency matters more than any bandwidth figure: it sets the
+round trip the SM's outstanding-read budget is divided by, and with it
+whether decode is bound by the array feed or by memory-level parallelism
+(see *Roofline*).
 
 ## Simulation caveat: XSIM and the HBM model
 
@@ -229,46 +247,133 @@ that needs a working memory model and keeps the control-plane and image-window
 checks, which cover every piece of shell wiring except the HBM IP's own pin
 hookup.
 
-## Roofline (SM count versus area, and the weight feed)
+## Roofline (SM count versus area, the port, and the decode bounds)
 
 From the harvested per-SM numbers (84,827 LUT / 131 BRAM / 282 DSP; 256 INT8
-MACs/cycle) at 250/300 MHz:
+MACs/cycle; one 256-bit memory port at one beat per cycle) at the shell's
+250 MHz (a closed ~300 MHz recipe would scale every rate by 1.2):
 
-| SMs | VU47P LUT % | Peak INT8 GOPS @300 | Batch-1 decode weight feed @300 | Share of the 460 GB/s roof |
-|---|---|---|---|---|
-| 6 | 39 | 922 | 28.8 GB/s (~58 GOPS) | 6 % |
-| 8 | 52 | 1,229 | 38.4 GB/s (~77 GOPS) | 8 % |
-| 10 | 65 | 1,536 | 48.0 GB/s (~96 GOPS) | 10 % |
-| 12 | 78 | 1,843 | 57.6 GB/s (~115 GOPS) | 13 % |
+| SMs | VU47P LUT % | Peak INT8 GOPS | Port ceiling (N × 32 B/cycle) | Batch-1 weight feed (N × 16 B/cycle) | Feed share of the 460 GB/s roof |
+|---|---|---|---|---|---|
+| 6 | 39 | 768 | 48 GB/s | 24 GB/s | 5 % |
+| 8 | 52 | 1,024 | 64 GB/s | 32 GB/s | 7 % |
+| 10 | 65 | 1,280 | 80 GB/s | 40 GB/s | 9 % |
+| 12 | 78 | 1,536 | 96 GB/s | 48 GB/s | 10 % |
 
-- LUTs and BRAM co-bind at ~15.4× raw; after a shell allowance and a ~75%
-  routable ceiling the minimum-effort answer is **8–10 SMs** (12 with
-  floorplanning; the 960 unused URAMs — moving L1/TMEM storage onto URAM —
-  are the cheapest relief on the BRAM axis).
-- **Batch-1 decode (GEMV) is bound by the tensor array's weight feed, not by
-  HBM, at every fittable SM count**: 16 B of weights per cycle per SM, 4.8 GB/s
-  at 300 MHz against the ~57.5 GB/s its four pseudo-channels supply (the
-  argument is spec §9.3). Single-stream decode scales linearly with SM count
-  and never reaches the HBM roof. Its ceiling for a model of W weight bytes is
-  N · 16 B · f / W tokens/s before kernel efficiency: at the deployment shape's
-  6 SMs and 300 MHz, ~230 tok/s for GPT-2 124M and ~3.6 tok/s for an INT8 8B
-  model.
-- **Batched ×16 decode and prefill are compute-bound at every fittable
-  count.** Batching reuses each weight tile across up to 16 streamed rows,
-  which is 16× the work at the same weight traffic, so B=16 aggregate
-  throughput approaches 16× batch-1. Batching remains the whole
-  decode-throughput game, as the block-diagonal attention work established on
-  the sim.
-- **HBM bandwidth beyond the weight feed is headroom.** It serves KV-cache
-  and activation traffic and the non-local derate below. It is also what a
-  wider array (32×32: 4× the MACs, 2× the weight bytes per cycle) or a second
-  array per SM would draw on. That is the hardware lever for batch-1 decode on
-  this platform, and DSP count prices it.
-- These are peak ceilings; the machine measures issue-bound at 0.66 IPC on
-  prefill, so achieved numbers sit a utilization factor below them, and a
-  simple single-port-per-SM design sustains a fraction of a PC group's
-  bandwidth (the ~0.55× no-CDC derate is what the port-widening step and the
-  450 MHz CDC exist to recover).
+- **Area.** LUTs and BRAM co-bind at ~15.4× raw, and a geometry estimate
+  (shell allowance, ~75 % routable ceiling) suggested 8–10 SMs. The routed
+  answer is **6**: 8 SMs are capacity-bound at 96 % slice occupancy (see *The
+  committed multi-SM mapping*), so the rows past 6 describe area the part
+  does not deliver at this SM's packing density. The 960 unused URAMs —
+  moving L1/TMEM storage onto URAM — are the cheapest relief on the BRAM axis.
+- **The SM's memory face is one port at 32 B/cycle, 8 GB/s at 250 MHz**
+  (spec §5.6, one beat per cycle; `rtl/core/lsu_pkg.sv` `AVL_DATA_W` = 256).
+  That holds however many pseudo-channels the splitter fans the port out to:
+  one pseudo-channel (~14.4 GB/s) already exceeds it, and the four of the
+  SM's segment (~57.5 GB/s) buy locality and concurrency, never more than
+  32 B/cycle into the SM. Aggregate HBM bandwidth is not a term in any bound
+  below; the port, the array feed and the outstanding-read budget are.
+- **Batch-1 decode (GEMV) is bound by `min(array feed, memory-level-parallelism
+  supply)` per SM** (the argument is spec §9.3).
+  - *Array feed:* 16 B of weights per cycle per SM, whatever the number of
+    useful rows. Decode moves ~18.4 B/cycle through the port to sustain it —
+    16 B of weights, ~2 B of activation re-staging, ~0.4 B of results — ~60 %
+    of the face.
+  - *Supply:* weights reach the scratchpad only through the copy engine, so
+    the supply is at most `outstanding × 128 B / loaded round trip` (Little's
+    law), with `outstanding` the engine's line buffers. The engine walks one
+    descriptor at a time, so the measured supply sits below that bound and
+    rises with descriptor length as well as buffer count. Measured on
+    `hbm_f2` against the controller-latency knob (copy engine alone, B/cycle):
+
+    | `hbm_ip_read_latency_axi` (450 MHz cycles) | 0 | 45 | 90 | 180 |
+    |---|---|---|---|---|
+    | loaded round trip (SM cycles) | 35 | 62 | 88 | 143 |
+    | supply, 8 line buffers, 16-row descriptors | 18.7 | 12.5 | 9.4 | 6.3 |
+    | supply, 16 line buffers, 64-row descriptors | 22.8 | 20.8 | 16.7 | 12.5 |
+    | array feed reachable (≈ supply / 18.4, capped at 100 %), 8 / 16-row | 100 % | 68 % | 51 % | 34 % |
+    | array feed reachable, 16 / 64-row | 100 % | 100 % | 91 % | 68 % |
+
+    Knob 45 adds ~100 ns, the plausible real controller point from published
+    U280 HBM microbenchmarks. **It is an assumption until an instance measures
+    it**, and the knob defaults to zero. At that point the 8-buffer,
+    16-row-descriptor shape is supply-bound at about two thirds of the array
+    feed. The 16-buffer, 64-row shape is array-feed-bound up to ~45 and
+    within 10 % of it at 90.
+  - The ceiling for a model reading W weight bytes per token is
+    N · 16 B · f · min(1, supply / 18.4) / W tokens/s before kernel
+    efficiency: at 6 SMs and 250 MHz with the feed covered, ~190 tok/s for
+    GPT-2 124M and ~3.2 tok/s for Qwen3-8B (7.57 GB read per token).
+    Single-stream decode scales linearly with SM count.
+- **Batched decode is bound by the weight pass plus the KV feed, not by
+  compute.** Batching reuses each weight tile across up to 16 streamed rows,
+  so the weight pass costs the same at B = 16 as at B = 1. Attention does not
+  amortize that way:
+  - Distinct streams have distinct KV caches, so attention is block-diagonal
+    per (KV head, stream). In the shipped tensor decode-attention arm the
+    Kᵀ-mirror and V tiles are the `TMMA`'s weight operand
+    (`kernel_cc/examples/attention_decode_kernel.c`, the score and context
+    `TMMA`s), consumed at the same 16 B/cycle (spec §4.6.1, *Array feed
+    cadence*). Only G of each tile's 16 rows are useful, G being the query
+    heads per KV head: 1 for GPT-2, 2 at Qwen3-0.6B, 4 at 4B/8B.
+  - A query-stationary orientation moves K to the activation stream at the
+    same 16 B/cycle. The reserved reuse-resident-weights flag (spec §10) does
+    not help either, because no two consecutive attention `TMMA`s share a
+    weight tile.
+  - The attention bound is therefore the KV bytes an SM holds over 16 B/cycle.
+    It reproduces the recorded GPT-2 tensor-attention floor of 1,769,472
+    cycles/step at B = 16, T = 96 exactly.
+  - The KV stream is a copy-engine stream too, so the supply term above caps
+    it the same way.
+- **Per-token roofline for the Qwen3 ladder at the deployment shape** (6 SMs,
+  250 MHz, 16 B/cycle/SM, the supply assumed to cover the feed). Per SM,
+  `cycles ≈ [1.03 · W / 6 + crit · B · T · KV_tok] / 16 / η`.
+  - 1.03 is the weight tiles' deal imbalance across 6 SMs.
+  - `KV_tok` is the KV bytes per token per stream, L · 8 KV heads · 128 · 2:
+    57,344 B at 0.6B and 73,728 B at 4B/8B.
+  - `crit` is the critical SM's share of the attention units: 2 of 8 heads at
+    B = 1, and 22 of 128 (KV head, stream) blocks at B = 16.
+  - η = 0.65 (the measured GPT-2 decode kernel runs at ~0.69) applies to both
+    terms.
+
+  | Model | B | KV GB/step, T = 512 / 1K / 4K | weight Mcyc/SM (η = 1) | attention Mcyc on the critical SM (η = 1), T = 512 / 1K / 4K | tok/s, weights only | tok/s with attention, T = 512 / 1K / 4K |
+  |---|---|---|---|---|---|---|
+  | 0.6B | 1 | .029 / .059 / .235 | 6.4 | 0.46 / 0.92 / 3.67 | 25.4 | 23.7 / 22.2 / 16.1 |
+  | 0.6B | 16 | .47 / .94 / 3.76 | 6.4 | 5.05 / 10.1 / 40.4 | 407 | 227 / 158 / 56 |
+  | 4B | 1 | .038 / .075 / .302 | 43.2 | 0.59 / 1.18 / 4.72 | 3.8 | 3.7 / 3.7 / 3.4 |
+  | 4B | 16 | .60 / 1.21 / 4.83 | 43.2 | 6.5 / 13.0 / 51.9 | 60.2 | 52 / 46 / 27 |
+  | 8B | 1 | as 4B | 81.2 | 0.59 / 1.18 / 4.72 | 2.0 | 2.0 / 2.0 / 1.9 |
+  | 8B | 16 | as 4B | 81.2 | 6.5 / 13.0 / 51.9 | 32.0 | 30 / 28 / 20 (T = 4K does not fit, below) |
+
+  - **Crossover.** Attention equals the weight pass at B = 1 beyond
+    T ≈ 7.1K / 37K / 70K (0.6B / 4B / 8B), and at B = 16 beyond
+    T ≈ 650 / 3.4K / 6.4K. Batch-1 attention at 4B/8B stays ≤ 11 % of the
+    step at 4K.
+  - **B = 16 throughput falls with context.** That is the decode-throughput
+    game on this machine: batching still multiplies throughput, but by
+    ~10–15× over batch-1 at T = 512 in the table and only ~3.5–8× at 4K
+    (0.6B and 4B).
+  - **Capacity.** At 8B, B = 16, T = 4K the cache needs ~2.5 GB per SM with
+    the Kᵀ mirror (~2.1 GB without) and 15.4 GB in total, which does not fit
+    the 16 GB. The highest B = 16 context at 8B is ≈ 2.4K positions with the
+    mirror and ~3.6K without. 4B at B = 16, T = 4K fits.
+- **The wider-array lever is a faster weight load with a variable-N `TMMA`
+  plus a wider port, not DSPs alone.** A 32×32 array draws ~37 B/cycle of
+  operands at decode, past the 32 B/cycle face, so more MACs per SM without a
+  wider port buy nothing at batch 1. At batch 1 the array's time is its
+  weight-load cadence — one tile row per cycle, with a fixed 16-row
+  activation stream even for one useful row (spec §10, *Variable tile
+  height*). The batch-1 lever therefore has three parts:
+  - a weight load that ingests faster than one row per cycle;
+  - a `TMMA` whose activation stream is as short as its useful rows;
+  - a port and an outstanding-read budget that can feed it.
+  DSP count prices only the MAC side. The same lever raises the KV feed that
+  bounds batched decode, because KV rides the same stream.
+- **These are peak ceilings.** The machine measures issue-bound at 0.66 IPC
+  on prefill, so achieved numbers sit a utilization factor below them. The
+  450 MHz CDC lets each pseudo-channel port run at its own rate, so the
+  channels behind one SM never bind below the SM's face; it does not raise
+  the face.
 - **Non-local placement costs a further derate, and it is a number to
   measure on hardware.** Any access a port makes outside its own segment
   crosses the crossbar's lateral links and contends there; that applies to
@@ -276,8 +381,9 @@ MACs/cycle) at 250/300 MHz:
   and to `GBARRIER`-partitioned phases in which the owned region moves
   between epochs. The derate is not derivable from the data sheet — the
   lateral links' contention behaviour under our access pattern has to be
-  measured on an F2 instance — so treat every number in this table as a
-  local-placement ceiling until it is.
+  measured on an F2 instance — so treat every number in this section as a
+  local-placement ceiling until it is. A non-local access also lengthens the
+  round trip, which lowers the supply term above.
 
 Sources: AWS EC2 F2 instance page; AWS Shell Interface Specification (F2)
 and the F2 HDK (`cl_dram_hbm_dma` example) on github.com/aws/aws-fpga;

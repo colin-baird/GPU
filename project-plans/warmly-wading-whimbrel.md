@@ -146,7 +146,8 @@ splitter's master), 250 MHz. Downstream face: AXI3 master, 256-bit data, 450 MHz
   Avalon `byteenable` maps 1:1 onto per-beat `WSTRB`; every write remains a masked whole-line
   burst (§5.3.2's written-around stores). **HBM ECC is left OFF** so DM-pin masking keeps partial
   writes free of read-modify-write — the same sourced-semantics posture as the f2h_sdram
-  byteenable clause, with a board-level litmus at bring-up (ladder step 3).
+  byteenable clause, with a board-level litmus at bring-up (ladder step 2, and its multi-SM
+  case at step 4).
 - **A-I4 — `wr_complete` = BRESP.** The pulse the splitter's outstanding-posted-write counter
   decrements on is `b_valid && b_ready`, crossed back to 250 MHz. This lands the seam's design
   intent from spec §6.8 ("BRESP on the AXI3 port is the eventual pulse source") — locally the
@@ -540,8 +541,18 @@ from the start.
 2. **First F2 hour**: load AFI; CSR ID/geometry reads; HBM memtest through the data window
    (includes the WSTRB partial-write litmus, A-I3).
 3. **Single kernel**: image load; 1-SM-config store-pattern + identity-witness kernel; readback.
-4. **Multi-SM**: the 8-SM identity witness (straps + shared space); a GBARRIER kernel; the panic
-   path (EBREAK → PANIC_SM readout → RESET → relaunch).
+4. **Multi-SM**: the 6-SM identity witness (straps + shared space); a GBARRIER kernel; the panic
+   path (EBREAK → PANIC_SM readout → RESET → relaunch); and two memory-model litmus tests the
+   simulator and the RTL harness cannot answer, because both model them as assumptions:
+   - **BRESP cross-port visibility.** SM A writes a region, `GBARRIER`, SM B reads the same
+     lines through a pseudo-channel that is not local to it, many iterations with rotating
+     owners and addresses. Spec §5.4's epoch guarantee rests on BRESP meaning "visible to every
+     other port through the crossbar", not "accepted by this port's controller".
+     `tests/rtl_e2e/kernels/multi_sm_gbar.c` is nearly this kernel (rotating owner, cross-SM
+     reads across two barriers); it needs the reads placed non-local and an iteration loop.
+   - **Multi-SM DM-mask litmus.** Two SMs write byte-disjoint bytes of the same 128-B lines in
+     one epoch, `GBARRIER`, and every byte is checked. It passes only if the controller applies
+     WSTRB with DM masking rather than read-modify-write (A-I3, spec §5.4).
 5. **Suites**: riscv-isa compliance + synthetic suite via the `--fpga` runner; benchmark suite
    with measured numbers vs simulator into `project_status.md`.
 6. **GPT-2**: prefill bit-exact vs the fixed-point reference; then the batched-decode demo (E3),
@@ -553,7 +564,17 @@ on the meter that Verilator could have caught).
 ## Risks and open questions
 
 - **HBM partial-write cost** (A-I3): ECC-off + DM masking assumed free; litmus at ladder step 2.
-  Fallback is the same as the Avalon clause: per-touched-run bursts, bridge-local.
+  Fallback is the same as the Avalon clause: per-touched-run bursts, bridge-local. **The
+  multi-SM case is a correctness risk, not only a cost:** if the controller ever merges a
+  partial write by read-modify-write, byte-disjoint writes from two SMs into one line in one
+  epoch lose an update, which the epoch model (spec §5.4) treats as safe. Per-touched-run
+  bursts do not fix that case; it is the ladder step-4 DM-mask litmus.
+- **BRESP visibility across ports.** The splitter's completion counting, the drain both sync-node
+  arms wait on, and so every cross-SM handoff assume BRESP means the write is visible to every
+  other port through the hardened crossbar. The sim's `hbm_f2` fabric and the RTL harness share
+  that assumption, so no local gate can catch a violation; ladder step 4's litmus is the only
+  check. If it fails, the epoch model needs a different completion anchor — a design decision,
+  not a bridge-local fix.
 - **450 MHz closure** on the bridge fast domain (A-I6 is the mitigation; F5 the early warning).
 - **Worker Vivado vs HDK pin / VU47P license** (D2): RESOLVED — the Developer-AMI build host is
   live with Vivado 2025.2 licensed for the VU47P, and the reference `cl_dram_hbm_dma` DCP built

@@ -9,6 +9,12 @@ designed for 6. Phase 0 (quantization
 feasibility) is the first step and needs no machine changes. The open decisions are listed under
 **Decisions owed** and none blocks Phase 0.
 
+Revised the same day after the pre-bring-up architecture review: the envelope now carries the
+SM's 32 B/cycle port face, the memory-level-parallelism term and the attention KV feed (batched
+decode is KV-feed-bound, not compute-bound); the batch-1 chunked softmax split is exact, which
+resolves Decisions owed #3; the all-reduce is priced per batch and gains a reduce-scatter lever;
+host readback is ~40 MB/s mapped reads, so the device returns token ids only.
+
 ## Goal
 
 Run a modern open-weights LLM several billion parameters in size end-to-end on the multi-SM
@@ -28,23 +34,43 @@ GPT-2 124M remains the regression flagship throughout; nothing here retires it.
 
 ### The machine envelope
 
-Two properties of the machine, not the model's popularity, decide the choice. Spec §9.3 is the
-argument's home, and `resources/aws_f2_target.md` § Roofline has the per-SM-count numbers:
+Three properties of the machine, not the model's popularity, decide the choice. Spec §9.3 is the
+argument's home, and `resources/aws_f2_target.md` § Roofline has the numbers, the measured
+memory-level-parallelism table and the full per-token roofline:
 
-1. **Batch-1 decode is bound by the tensor array's weight feed (16 B/cycle per SM), not by HBM.**
-   Decode time ≈ weight bytes / (N_SM · 16 B · f · η). The measured GPT-2 decode kernel runs at
-   η ≈ 0.69: 11.2M cycles per token for ~124 MB of weights on DDR3. **Capability per weight byte
-   is therefore the figure of merit.** Batching up to 16 streams is 16× the work at the same weight
-   traffic.
-2. **Capacity, not bandwidth, sets the size ceiling.** 16 GB of HBM holds the INT8 weights, the
+1. **Batch-1 decode is bound by `min(array feed, memory-level-parallelism supply)` per SM, not
+   by HBM bandwidth.** The array ingests at most 16 B of weights per cycle per SM; decode moves
+   ~18.4 B/cycle through the SM's one 32 B/cycle port to sustain that (weights, activation
+   re-staging, results). Weights stream only through the copy engine, whose supply is bounded by
+   `outstanding × 128 B / loaded round trip`. Measured on `hbm_f2` at the plausible real
+   controller latency (`hbm_ip_read_latency_axi` = 45, ~100 ns — an assumption to measure on the
+   instance), 8 line buffers with 16-row descriptors supply 12.5 B/cycle (supply-bound at ~68 %
+   of the feed), and 16 line buffers with 64-row descriptors supply 20.8 B/cycle (feed-bound).
+   With the feed covered, decode time ≈ weight bytes / (N_SM · 16 B · f · η). The measured GPT-2
+   decode kernel runs at η ≈ 0.69: 11.2M cycles per token for ~124 MB of weights on DDR3.
+   **Capability per weight byte is therefore the figure of merit at batch 1.**
+2. **Batched decode is bound by the weight pass plus the KV feed, not by compute.** Batching up
+   to 16 streams is 16× the projection work at the same weight traffic, but attention is
+   block-diagonal per (KV head, stream), and the shipped tensor decode-attention arm streams each
+   KV block as the `TMMA`'s weight operand at the same 16 B/cycle, with only G of 16 rows useful.
+   The attention term is KV bytes / 16 B/cycle per SM, it grows with B · T, and at B = 16 it
+   overtakes the weight pass beyond T ≈ 650 / 3.4K / 6.4K (0.6B / 4B / 8B). No orientation
+   escapes it (a query-stationary form moves K to the activation stream at the same rate), and
+   the reserved reuse-resident-weights flag (spec §10) does not help (no two consecutive
+   attention `TMMA`s share a weight tile).
+3. **Capacity, not bandwidth, sets the size ceiling.** 16 GB of HBM holds the INT8 weights, the
    KV cache (plus the decode-attention Kᵀ mirror) and the activation and exchange buffers. One SM
-   names a 4 GB window of eight 512 MB slices, of which 2 GB is local to its own pseudo-channel
-   group under the default placement. A multi-GB model is therefore tensor-parallel across SMs.
-   Per-SM weight shards fit inside the 2 GB local half at every rung (~1.3 GB at 8B on 6 SMs),
-   so weight traffic stays off the crossbar's lateral links. Six SMs own 24 of the 32
+   names a 4 GB window of eight 512 MB slices: under the placement convention (spec §6.8) 1.5 GB
+   of it is private-local (three lower-half slices on its own pseudo-channel group) and 2.5 GB is
+   shared (slice 0 and the upper half). A multi-GB model is therefore tensor-parallel across SMs.
+   Per-SM weight shards fit inside the 1.5 GB private slices at every rung (~1.3 GB at 8B on
+   6 SMs), so weight traffic stays off the crossbar's lateral links. Six SMs own 24 of the 32
    pseudo-channels (12 GB). The other 8 pseudo-channels (4 GB) belong to no SM's segment and
    are the natural home for the shared slices: exchange slots, the embedding table, inputs and
-   outputs.
+   outputs. **At 8B the KV cache, not the weights, is the capacity limit at batch 16:** B = 16,
+   T = 4K needs ~2.5 GB per SM with the Kᵀ mirror (~2.1 GB without) and 15.4 GB in total, which
+   does not fit. The highest B = 16 context at 8B is ≈ 2.4K with the mirror and ~3.6K without;
+   4B at B = 16, T = 4K fits.
 
 ### The ladder
 
@@ -59,18 +85,28 @@ Configs are from memory and **Phase 0's first task is to verify each against the
 
 Every matmul dimension is a multiple of 16, so nothing pads on the array.
 
-**Expected throughput** below is from the weight-feed formula with η = 0.65 for decode, and from
-peak MACs with 50 % utilization for prefill. The GPT-2 prefill measures ~48 % on one SM. These are
-upper bounds that exclude attention, which grows with context, so they are not measurements.
+**Expected throughput** below is the per-token roofline of `resources/aws_f2_target.md`
+§ Roofline: 6 SMs at the shell's 250 MHz, 16 B/cycle per SM, η = 0.65 applied to both the weight
+pass (with a 1.03 tile-imbalance factor) and the attention KV feed (the critical SM's share: 2 of
+8 KV heads at B = 1, 22 of 128 (KV head, stream) blocks at B = 16). It assumes the copy supply
+covers the ~18.4 B/cycle decode needs; at a slower real controller, scale by supply / 18.4.
+Prefill is from peak MACs at 50 % utilization (the GPT-2 prefill measures ~48 % on one SM),
+before the exchange cost Phase 3.2 prices. These are upper bounds, not measurements. The 6-SM
+build routed at 250 MHz at −1.343 ns and is not yet closed; a ~300 MHz recipe (seed-dependent)
+would scale every figure by 1.2.
 
-The 250 MHz column is the shell's clock recipe; the 6-SM build routed there at −1.343 ns and is
-not yet closed. The 300 MHz column is the seed-dependent ceiling the fabric generation suggests:
-
-| | batch-1 decode, 6 SM @ 250 | batch-1 decode, 6 SM @ 300 | B=16 aggregate (≤16×) | prefill, 6 SM @ 250 |
+| | B | decode tok/s, weights only | decode tok/s with attention, T = 512 / 1K / 4K | prefill tok/s |
 |---|---|---|---|---|
-| Qwen3-0.6B | ~26 tok/s | ~31 tok/s | ≤ ~420–500 tok/s | ~430 tok/s |
-| Qwen3-4B | ~3.9 tok/s | ~4.7 tok/s | ≤ ~60–75 tok/s | ~50 tok/s |
-| Qwen3-8B | ~2.1 tok/s | ~2.5 tok/s | ≤ ~33–40 tok/s | ~28 tok/s |
+| Qwen3-0.6B | 1 | 25.4 | 23.7 / 22.2 / 16.1 | ~430 |
+| Qwen3-0.6B | 16 | 407 | 227 / 158 / 56 | |
+| Qwen3-4B | 1 | 3.8 | 3.7 / 3.7 / 3.4 | ~50 |
+| Qwen3-4B | 16 | 60.2 | 52 / 46 / 27 | |
+| Qwen3-8B | 1 | 2.0 | 2.0 / 2.0 / 1.9 | ~28 |
+| Qwen3-8B | 16 | 32.0 | 30 / 28 / 20 — but T = 4K does not fit; ≈ 2.4K is the B = 16 context ceiling | |
+
+Batch-1 is weight-bound at every rung (attention ≤ 11 % of a 4B/8B step at 4K); batched
+throughput falls steeply with context, most at 0.6B, where B = 16 attention passes the weight
+pass at T ≈ 650.
 
 ### Why Qwen3 over the alternatives
 
@@ -171,9 +207,12 @@ against the Phase 0 reference on synthetic weights at 0.6B dimensions:
 - **1.3** SwiGLU FFN: gate/up into TMEM LO/HI halves, `SILU` × up epilog, requant, `down`.
 - **1.4** GQA attention:
   - prefill, head_dim 128, causal;
-  - decode, as a G-row tensor tile per KV head at batch-1 and G·B rows at batch B. This
-    generalizes the shipped tensor decode-attention arm. Keep the block-diagonal rule:
-    per-(KV head, stream) blocks, never a cross-stream shared-K GEMM.
+  - decode, as a G-row tensor tile per (KV head, stream) block at every batch size: one block
+    at batch-1, B blocks at batch B. This generalizes the shipped tensor decode-attention arm.
+    Keep the block-diagonal rule: distinct streams have distinct KV, so the G query rows of
+    different streams never share a tile (no G·B packing, no cross-stream shared-K GEMM). The
+    KV block is the `TMMA`'s weight operand, so this kernel's cost is its KV bytes at
+    16 B/cycle (the envelope's attention term).
 - **1.5** Large-vocab LM head GEMV and the two-level argmax. Argmax is host-side in the GPT-2
   benches today.
 - **1.6 Move the host-side chain steps on device.** The GPT-2 chain does several steps on the host
@@ -184,8 +223,13 @@ against the Phase 0 reference on synthetic weights at 0.6B dimensions:
   - the Kᵀ mirror maintenance;
   - the argmax.
 
-  At 4B on F2 every one of these would be a per-layer PCIe round trip through a ~5 GB/s window.
-  Each becomes a kernel, or is folded into an epilog: KV append and head split into the QKV
+  On F2 none of them can stay on the host. The HBM data window is refused while the machine
+  runs (`rtl/core/host_data_bridge.sv`, spec §6.7's admission gate), so every host step is a
+  launch boundary; and host reads are mapped PCIe reads of order 40 MB/s, one round trip per
+  word (`resources/aws_f2_target.md` § The host path). Host-side argmax alone over 152K int32
+  logits would cost ~14–15 ms per stream per token — a third of a 0.6B batch-1 token, and more
+  than half of a B = 16 4B step across 16 streams. **Everything the host reads per token must
+  shrink to the token ids.** Each step becomes a kernel, or is folded into an epilog: KV append and head split into the QKV
   epilog, embedding gather into the first-layer prologue. Each is gated bit-exact like any other
   stage. This also makes the simulator's cycle counts honest.
 - **Dimension parameterization.** The shipped kernels hardcode GPT-2 widths: `LN_DMODEL`/`RA_COLS`
@@ -245,15 +289,23 @@ chains in the suite.
   - **Attention is partitioned by work unit, and the KV cache lives with its unit's owner SM.**
     - **At batch B, a unit is one (KV head, stream) block** (the block-diagonal form the shipped
       batched arm already uses). There are 8B units dealt round-robin: even at B ∈ {3, 6, 9, 12,
-      15}, and 22/22/21/21/21/21 at B = 16, about 5 % imbalance.
+      15}, and 22/22/21/21/21/21 at B = 16, about 3 % imbalance.
     - **At batch 1, a unit is one whole KV head**, dealt 2/2/1/1/1/1. That doubles the attention
       time on two SMs, which costs little while attention is a small share of a short-context
       decode step. It is exact against today's reference.
-    - The balanced alternative is to split each head's sequence into chunks across SMs and merge
-      partial softmaxes. That is **not** automatically bit-exact: the fixed-point rescale of a
-      partial sum by its chunk max does not commute with summation. It is adopted only if the
-      measured attention share warrants it, and it needs the reference model to define the chunked
-      combine first.
+    - **The balanced alternative — a sequence-split (chunked) softmax — is also exact**, for the
+      shipped two-pass form, with no reference-model change. In that form p is a function of the
+      global row max and the score alone (`ad_column_p` in
+      `kernel_cc/examples/attention_decode_kernel.c`), and the denominator and the context
+      numerators are int32 sums. So the split is: pass 1 (scores and the chunk max) per chunk
+      on each SM → max all-reduce (`GBARRIER`) → pass 2 (p, the int32 denominator and context
+      partials) per chunk → int32 (den, ctx) all-reduce (`GBARRIER`) → the epilog on the owner.
+      Integer sums are order-independent, so the result is bit-identical to the single-SM
+      reference. It removes the 2/2/1/1/1/1 imbalance (the critical SM's share falls from 2/8 to
+      1/6 of the heads, a third off the attention term) for +2 `GBARRIER`s per layer. By the
+      envelope's roofline that is worth ~14 % at 0.6B, T = 4K (16.1 → ~18.4 tok/s) and ~3 % at 4B;
+      at B = 16 the block deal is already within 3 % of balanced, so the split is a batch-1
+      lever only.
   - **Moving Q/K/V from the projection owner to the attention owner** is a small all-gather
     (q + 2·kv bytes × B per layer, ~6 KB × B at 8B), so there are **three exchanges per layer**.
   - Integer addition is associative, so the reduced partials are **bit-identical** to the
@@ -262,12 +314,21 @@ chains in the suite.
 - **3.2 The exchange.**
   - Two all-reduces per layer, after `o_proj` and after `down`. Each SM writes its INT32 partial
     `[B × hidden]` to an owned slot, `GBARRIER`, then every SM reads all N partials and computes
-    residual + RMSNorm redundantly. That is N × hidden × 4 B per token per SM: 96 KB at 8B on
-    6 SMs, negligible.
+    residual + RMSNorm redundantly. Each SM reads N × B × hidden × 4 B per all-reduce, through
+    its 4 MSHRs (SIMT loads, not the copy engine). That is negligible at B = 1 (~0.75 % of a 4B
+    token) but **~12 % of a B = 16 step and 5–11 % of a 1K-token prefill**, and the redundant
+    all-reduce + RMSNorm on every SM is the B = 16 SIMT tail (7–54 % of a 4B layer's weight
+    pass).
+  - **Reduce-scatter is the lever:** each SM sums only its hidden/6 slice of the N partials,
+    the SMs exchange per-row partial sums of squares, and each normalizes and publishes its own
+    slice. That cuts the exchange read ~5× and the redundant norm work 6×, for one extra
+    `GBARRIER` per norm. Integer sums of squares are order-independent, so it stays
+    bit-exact as long as the per-element norm arithmetic is unchanged. Build the all-reduce first (simplest to gate), then measure.
   - Slots are **ping-ponged by layer parity**. A §5.4 epoch forbids reading another SM's
     same-epoch writes, and the next layer's writes land in the same epoch as this layer's reads.
-  - Three exchanges per layer is about 108 barriers per token at 36 layers. Price them on the lockstep machine; the estimate is
-    under 1 % of a token.
+  - Three exchanges per layer is about 108 barriers per token at 36 layers; reduce-scatter adds
+    two per layer (one per norm) and the batch-1 chunked softmax two more. Price them on the
+    lockstep machine; the estimate for the base three is under 1 % of a token.
 - **3.3 Placement.** A host memory map declaring per-SM slices (weight shard, KV, private arenas)
   and shared slices (exchange slots, embedding table, inputs and outputs), programmed through the
   slice-map CSRs per launch (spec §5.6.2, §6.8 placement policy).
@@ -280,7 +341,8 @@ chains in the suite.
     would have given SMs 1–5 an unloaded copy of their own `.rodata` (constants, jump tables) —
     the image is loaded once. Capacity per SM is therefore 1.5 GB private-local plus 2.5 GB
     shared; 8B's ~1.3 GB shard fits the private slices, and KV beyond them goes to shared
-    slices at the lateral-link derate.
+    slices at the lateral-link derate. At 8B the KV cache sets the batch × context ceiling
+    (B = 16 reaches ≈ 2.4K positions with the Kᵀ mirror, ~3.6K without; envelope item 3).
 - **3.4 Run it** under `hbm_f2` at N = 2, 3, 6 on Qwen3-0.6B. Gate: bit-exact against Phase 2
   and the reference.
 **Exit:** 0.6B bit-exact at N = 2/3/6 with the slice-mapped placement; GBARRIER and exchange cost
@@ -319,7 +381,9 @@ one 32-bit space**, so 4B needs this phase as much as 8B does.
     gates.
 - **4.4 4B in the simulator** at N = 6: truncated gates bit-exact; one full-depth
   functional long run producing the reference's greedy tokens.
-- **4.5 8B in the simulator** where the workstation allows (see the note below).
+- **4.5 8B in the simulator** where the workstation allows (see the note below). The B = 16
+  configuration is capped at ≈ 2.4K context with the Kᵀ mirror (~3.6K without); 4B at B = 16
+  runs the full 4K.
 
 **Workstation note.** The devcontainer has 13 GB of RAM and ~26 GB of free disk. That is enough
 for 0.6B and tight for 4B: the BF16 download is ~8 GB, the INT8 image 4 GB, and a 4 GB+ in-RAM
@@ -333,41 +397,64 @@ greedy-exact on one full-depth functional run.
 ### Phase 5 — On the F2 instance
 
 This depends on the F2 host-interface bring-up (`project-plans/warmly-wading-whimbrel.md`,
-Tracks D/E: the shell integration, the `--fpga` launch runner, the HBM data window loader).
+Tracks D/E: the shell integration, the `--fpga` launch runner, the HBM data window loader), and
+its multi-SM memory litmus steps (BRESP cross-port visibility and byte-disjoint writes from two
+SMs into one line, ladder step 4) must pass before any multi-SM result here counts.
+
+The host path shapes the decode loop. Host reads are mapped PCIe reads of order 40 MB/s, and the
+HBM data window is closed while the machine runs (`resources/aws_f2_target.md` § The host path),
+so per token the host does nothing but read B token ids after the launch chain finishes and stage
+the next ids before the next one starts. Phase 1.6 is a prerequisite, not an optimization: any
+per-token readback larger than the ids (logits above all) dominates the token time.
 
 - **5.1** The 0.6B chain on hardware against the simulator's stage goldens, through the same
   sequencer as `--rtl-cl`.
 - **5.2** The weight loader for multi-GB images through the HBM data window, per the Phase 3
-  memory map, with readback verify. Host-side staging bandwidth (~5 GB/s ceiling on the window)
-  makes a 4–8 GB image a seconds-to-a-minute load. It is staged once and reused across prompts.
+  memory map. Staging is write-combined stores (~5.3 GB/s fabric ceiling on the window), so a
+  4–8 GB image is a seconds-to-a-minute load, staged once and reused across prompts. Verify it
+  on the device (a checksum kernel), not by reading it back: mapped readback at ~40 MB/s would
+  take ~25 s per GB, minutes for the whole image.
 - **5.3** The 4B demo driver: prompt in, greedy tokens streamed out, batch-1 and batched ×16,
-  printing tok/s against the envelope table.
-- **5.4** 8B, if Phase 4.5 and capacity allow.
+  printing tok/s against the envelope table. The only per-token host read is the B token ids.
+- **5.4** 8B, if Phase 4.5 allows; batched ×16 at ≈ 2.4K context at most (capacity).
 
 **Exit:** a live Qwen3-4B generation on F2 matching the simulator token for token.
 
 ### Phase 6 — Performance, after correctness
 
 These are levers, not commitments:
-- GQA tile packing in batched decode (G·B rows per KV head);
+- the reduce-scatter norm exchange (Phase 3.2): ~5× less exchange read and 6× less redundant norm
+  work at B = 16, for one extra `GBARRIER` per norm;
+- the batch-1 chunked softmax split (Phase 3.1): exact, +2 `GBARRIER`s per layer, ~14 % at 0.6B
+  T = 4K and ~3 % at 4B;
 - fusing RoPE and QK-norm into the QKV epilog;
 - overlapping the exchange with the next layer's weight staging;
 - long-context softmax rescaling;
 - kernel-side Kᵀ mirror maintenance, which is host-maintained at zero simulated cost today, a
   standing caveat.
 
-The machine-side lever this plan surfaces is a **wider tensor array** (32×32 or two arrays per
-SM). It would draw on the ~14× HBM headroom per SM. It is outside this plan's scope and would be
-its own decision priced in DSPs.
+(GQA tile packing across streams — G·B query rows sharing one KV tile — is not a lever: distinct
+streams have distinct KV, so it violates the block-diagonal rule.)
+
+The machine-side lever this plan surfaces is **a faster weight load with a variable-N `TMMA`
+plus a wider SM port** (`resources/aws_f2_target.md` § Roofline). A wider array alone does not
+pay: a 32×32 array draws ~37 B/cycle of operands at decode, past the SM's one 32 B/cycle port,
+and at batch 1 the array's time is its weight-load cadence, not its MAC count. The lever also
+raises the KV feed that bounds batched decode, since KV rides the same stream. A deeper
+outstanding-read budget is its companion if the real controller latency proves long. It is
+outside this plan's scope and would be its own decision, priced in port width, outstanding
+reads and DSPs together.
 
 ## Decisions owed (user)
 
 1. **Model family.** Qwen3 (recommended) or Llama-3.1/3.2. Phase 0 can run both at the 0.6B/1B
    rung if wanted.
 2. **The quality bar** in 0.4 (proposed: ≤ 3 % perplexity, ≤ 1 point tasks).
-3. **Batch-1 attention balance** (Phase 3.1): accept the whole-head 2/2/1/1/1/1 deal, which is
-   exact today, or require the chunked-softmax merge from the start, which needs a reference-model
-   change.
+3. **Batch-1 attention balance** (Phase 3.1) — now resolvable on cost alone, because both forms
+   are bit-exact against today's reference with no reference-model change: the whole-head
+   2/2/1/1/1/1 deal (no extra barriers) or the chunked-softmax split (+2 `GBARRIER`s per layer,
+   ~14 % at 0.6B T = 4K, ~3 % at 4B). Recommended: ship the whole-head deal first, so the
+   Phase 3 gate tests one partition, and add the split as a Phase 6 lever.
 4. **Where the 4B/8B reference and long simulator runs live** (Phase 4 workstation note).
 5. **Physical-authority re-designation** (the standing caveat in `resources/project_status.md`).
    This plan touches no RTL and does not depend on it.
@@ -394,12 +481,27 @@ its own decision priced in DSPs.
   mitigation; full-depth runs are explicit long runs only.
 - **The 8 KV heads ↔ 6 SMs mismatch.** Resolved by decoupling attention from the projection
   partition (Phase 3.1). The residual is batch-1 attention imbalance, plus a third exchange per
-  layer.
+  layer; the imbalance has an exact fix (the chunked softmax split) if it is ever worth two
+  barriers per layer.
 - **gwarp stack reservation.** Resolved 2026-10-09 (64 blocks); see Phase 3.0.
 - **Host-side steps hidden in today's chain.** Embedding, head split/merge, KV append, the Kᵀ
-  mirror and argmax are zero-cost host work in the GPT-2 benches, and they would be per-layer PCIe
-  round trips on F2. Phase 1.6 moves them on device, and until then the simulator's cycle counts
-  flatter the chain.
+  mirror and argmax are zero-cost host work in the GPT-2 benches. On F2 each would be a launch
+  boundary plus mapped reads at ~40 MB/s (host-side argmax alone ~14–15 ms per stream per token).
+  Phase 1.6 moves them on device, and until then the simulator's cycle counts flatter the chain.
+- **Controller latency and memory-level parallelism.** Batch-1 decode is array-feed-bound only
+  while the copy engine's outstanding reads cover the loaded round trip. At the assumed ~100 ns
+  controller point the 16-buffer, 64-row-descriptor shape covers it; at twice that it reaches
+  ~91 % of the feed and at four times ~68 %. The real latency is unmeasured until an instance
+  hour; every decode number in the envelope inherits that assumption.
+- **Batched decode is KV-feed-bound.** B = 16 throughput falls with context (0.6B: 227 → 56
+  tok/s from T = 512 to 4K). The ×16 demo should quote its context length.
+- **8B capacity.** At B = 16 the KV cache, not the weights, caps 8B at ≈ 2.4K context with the
+  Kᵀ mirror.
+- **Multi-SM memory assumptions untested on silicon.** The exchange and every epoch handoff rest
+  on BRESP meaning cross-port visibility through the hardened crossbar, and byte-disjoint writes
+  from two SMs into one line rest on ECC-off DM masking (spec §5.4). Both are litmus steps on the
+  F2 bring-up ladder (`project-plans/warmly-wading-whimbrel.md`, step 4); a failure there blocks
+  Phase 3's partitions on hardware.
 - **Long-context fixed-point.** The softmax denominator overflows near 32K. Out of the first cut
   (4K context).
 
@@ -408,7 +510,8 @@ its own decision priced in DSPs.
 - INT4/INT2 weights, which help capacity only on this array.
 - MoE models.
 - Floating point.
-- A wider tensor array or a second array (named as the follow-on lever).
+- A faster weight load, a variable-N `TMMA`, a wider SM port or a wider array (named as the
+  follow-on lever).
 - Speculative decoding.
 - Contexts beyond 16K.
 - Any RTL change. If Phase 5 finds a machine defect it is fixed under the F2 bring-up plan's rules.
