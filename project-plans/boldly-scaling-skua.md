@@ -3,7 +3,9 @@
 ## STATUS (2026-10-09): OPENED — nothing executed
 
 Plan written at the user's request after the platform reframing: the DE-10 Nano is dropped, and the
-AWS F2 node (6–8 SMs, 16 GB of HBM2e) is the primary bring-up target. Phase 0 (quantization
+AWS F2 node is the primary bring-up target: **6 SMs**, two per SLR, with 16 GB of HBM2e. 8 SMs are
+capacity-bound on the VU47P (`resources/aws_f2_target.md`), so every partition in this plan is
+designed for 6. Phase 0 (quantization
 feasibility) is the first step and needs no machine changes. The open decisions are listed under
 **Decisions owed** and none blocks Phase 0.
 
@@ -38,9 +40,11 @@ argument's home, and `resources/aws_f2_target.md` § Roofline has the per-SM-cou
    KV cache (plus the decode-attention Kᵀ mirror) and the activation and exchange buffers. One SM
    names a 4 GB window of eight 512 MB slices, of which 2 GB is local to its own pseudo-channel
    group under the default placement. A multi-GB model is therefore tensor-parallel across SMs.
-   Per-SM weight shards fit inside the 2 GB local half at every rung: ~1 GB at 8B / 8 SMs,
-   ~1.3 GB at 6 SMs. Weight traffic therefore stays off the crossbar's lateral links. KV, private
-   arenas and the shared exchange slices take the other half.
+   Per-SM weight shards fit inside the 2 GB local half at every rung (~1.3 GB at 8B on 6 SMs),
+   so weight traffic stays off the crossbar's lateral links. Six SMs own 24 of the 32
+   pseudo-channels (12 GB). The other 8 pseudo-channels (4 GB) belong to no SM's segment and
+   are the natural home for the shared slices: exchange slots, the embedding table, inputs and
+   outputs.
 
 ### The ladder
 
@@ -57,21 +61,25 @@ Every matmul dimension is a multiple of 16, so nothing pads on the array.
 
 **Expected throughput** below is from the weight-feed formula with η = 0.65 for decode, and from
 peak MACs with 50 % utilization for prefill. The GPT-2 prefill measures ~48 % on one SM. These are
-upper bounds that exclude attention, which grows with context, so they are not measurements:
+upper bounds that exclude attention, which grows with context, so they are not measurements.
 
-| | batch-1 decode, 6 SM @ 250 | batch-1 decode, 8 SM @ 300 | B=16 aggregate (≤16×) | prefill, 6 SM @ 250 |
+The 250 MHz column is the shell's clock recipe; the 6-SM build routed there at −1.343 ns and is
+not yet closed. The 300 MHz column is the seed-dependent ceiling the fabric generation suggests:
+
+| | batch-1 decode, 6 SM @ 250 | batch-1 decode, 6 SM @ 300 | B=16 aggregate (≤16×) | prefill, 6 SM @ 250 |
 |---|---|---|---|---|
-| Qwen3-0.6B | ~26 tok/s | ~42 tok/s | ≤ ~420–670 tok/s | ~430 tok/s |
-| Qwen3-4B | ~3.9 tok/s | ~6.2 tok/s | ≤ ~60–100 tok/s | ~50 tok/s |
-| Qwen3-8B | ~2.1 tok/s | ~3.3 tok/s | ≤ ~33–53 tok/s | ~28 tok/s |
+| Qwen3-0.6B | ~26 tok/s | ~31 tok/s | ≤ ~420–500 tok/s | ~430 tok/s |
+| Qwen3-4B | ~3.9 tok/s | ~4.7 tok/s | ≤ ~60–75 tok/s | ~50 tok/s |
+| Qwen3-8B | ~2.1 tok/s | ~2.5 tok/s | ≤ ~33–40 tok/s | ~28 tok/s |
 
 ### Why Qwen3 over the alternatives
 
 - **Capability per byte.** Qwen3-4B is in the capability class of 7–8B models of the previous
   generation at half the bytes, and on this machine half the bytes is twice the decode speed.
 - **One architecture at every rung.** Head dim is 128 everywhere, with GQA and **8 KV heads at
-  every size**. The attention kernels are written once, and 8 KV heads map one per SM onto the
-  committed 8-SM placement.
+  every size**. The attention kernels and the 6-SM attention partition (Phase 3.1) are written
+  once. The 8 KV heads do not divide evenly over 6 SMs. That is true of nearly every current GQA
+  model, so it is not a reason to prefer one family over another.
 - **License.** Apache-2.0 and ungated.
 - **Llama-3.1-8B** is the main alternative: the most-studied INT8 W8A8 baseline, with a 128K
   vocabulary and no QK-norm. It is about half the decode speed of Qwen3-4B for comparable
@@ -213,46 +221,63 @@ chains in the suite.
 
 - **3.0 Prerequisites, all on the host/toolchain side.**
   - **The gwarp stack reservation.** `crt0.S` keys stacks on the SM-global warp index, and the
-    linker template reserves 8 blocks, so **num_sms × num_warps ≤ 8**: 2 SMs get 4 warps, 6–8 SMs
-    get one. That blocks every useful N. It is the standing caveat in `project_status.md`.
+    linker template reserves 8 blocks, so **num_sms × num_warps ≤ 8**: 2 SMs get 4 warps, and the
+    6-SM target gets **one warp per SM**. That blocks every useful N. It is the standing caveat in `project_status.md`.
   - **A multi-SM launch sequencer.** `tests/common/launch_sequencer.h` is single-SM, and N-SM runs
     are reachable today only through the runner's `--num-sms`. The multi-SM sequencer plays the
     same stage chain over `MultiSmMachine` and the `rtl_soc`/CL launch runners, with per-launch
     slice-map programming.
-- **3.1 The decomposition (Megatron-style, integer-exact).**
-  - QKV is column-parallel by KV-head group: SM *s* owns KV head(s) *s* and their G query heads.
-    Attention, QK-norm and RoPE are SM-local, and the KV cache for owned heads is SM-local.
-  - `o_proj` is row-parallel, producing INT32 partial sums.
-  - `gate`/`up` are column-parallel over FFN width, and `down` is row-parallel, producing INT32
-    partials. Shards are whole 128-column matmul tiles: 3072 / 8 = 384 and 12288 / 8 = 1536 split
-    evenly. **4B's 9728 = 76 tiles does not**, so it splits 10/9 tiles per SM (uneven shards, a few
-    percent of imbalance), as does the vocab (1,187 tiles).
-  - The LM head is column-parallel over vocab, followed by the cross-SM argmax.
+- **3.1 The decomposition (Megatron-style, integer-exact), designed for 6 SMs.** The 8 KV heads do
+  not divide over 6 SMs, so the **projection partition and the attention partition are
+  decoupled**. Each is balanced on its own terms.
+  - **Projections are column- or row-parallel in whole 128-column matmul tiles, dealt as evenly as
+    the tile count allows.**
+    - QKV is column-parallel: 32 tiles at 0.6B → 6/6/5/5/5/5.
+    - `o_proj` is row-parallel, producing INT32 partials.
+    - `gate`/`up` are column-parallel: 3072 = 24 tiles → 4 each; 12288 = 96 tiles → 16 each.
+      **4B's 9728 = 76 tiles → 13/13/13/13/12/12.**
+    - `down` is row-parallel, producing INT32 partials.
+    - The LM head is column-parallel over vocab (1,187 tiles → 198/197), followed by a cross-SM
+      argmax.
+  - **Attention is partitioned by work unit, and the KV cache lives with its unit's owner SM.**
+    - **At batch B, a unit is one (KV head, stream) block** (the block-diagonal form the shipped
+      batched arm already uses). There are 8B units dealt round-robin: even at B ∈ {3, 6, 9, 12,
+      15}, and 22/22/21/21/21/21 at B = 16, about 5 % imbalance.
+    - **At batch 1, a unit is one whole KV head**, dealt 2/2/1/1/1/1. That doubles the attention
+      time on two SMs, which costs little while attention is a small share of a short-context
+      decode step. It is exact against today's reference.
+    - The balanced alternative is to split each head's sequence into chunks across SMs and merge
+      partial softmaxes. That is **not** automatically bit-exact: the fixed-point rescale of a
+      partial sum by its chunk max does not commute with summation. It is adopted only if the
+      measured attention share warrants it, and it needs the reference model to define the chunked
+      combine first.
+  - **Moving Q/K/V from the projection owner to the attention owner** is a small all-gather
+    (q + 2·kv bytes × B per layer, ~6 KB × B at 8B), so there are **three exchanges per layer**.
   - Integer addition is associative, so the reduced partials are **bit-identical** to the
-    single-SM reference whatever the SM count or order. Bit-exactness against the Phase 2 single-SM
-    run is the gate.
+    single-SM reference whatever the SM count or order. Bit-exactness against the Phase 2
+    single-SM run is the gate.
 - **3.2 The exchange.**
   - Two all-reduces per layer, after `o_proj` and after `down`. Each SM writes its INT32 partial
     `[B × hidden]` to an owned slot, `GBARRIER`, then every SM reads all N partials and computes
-    residual + RMSNorm redundantly. That is N × hidden × 4 B per token per SM: 128 KB at 8B /
-    8 SMs, negligible.
+    residual + RMSNorm redundantly. That is N × hidden × 4 B per token per SM: 96 KB at 8B on
+    6 SMs, negligible.
   - Slots are **ping-ponged by layer parity**. A §5.4 epoch forbids reading another SM's
     same-epoch writes, and the next layer's writes land in the same epoch as this layer's reads.
-  - About 72 barriers per token at 36 layers. Price them on the lockstep machine; the estimate is
+  - Three exchanges per layer is about 108 barriers per token at 36 layers. Price them on the lockstep machine; the estimate is
     under 1 % of a token.
 - **3.3 Placement.** A host memory map declaring per-SM slices (weight shard, KV, private arenas)
   and shared slices (exchange slots, embedding table, inputs and outputs), programmed through the
   slice-map CSRs per launch (spec §5.6.2, §6.8 placement policy).
-- **3.4 Run it** under `hbm_f2` at N = 2, 4, 8 on Qwen3-0.6B. Gate: bit-exact against Phase 2
+  - **The proposed shape:** each SM's lower half (`addr[31]` = 0) on its own four pseudo-channels
+    (2 GB local, private), and its upper half on the 8 unowned pseudo-channels, mapped
+    **identically on every SM** (shared).
+  - **Do not deploy the simulator's `local` default as is.** It puts both halves of a channel on
+    the same pseudo-channel. That is harmless for timing, because the simulator's bytes are one
+    flat image, but on hardware the upper 2 GB of each window would alias the lower 2 GB. The
+    simulator gains this placement as a named slice map alongside `local`/`identity`.
+- **3.4 Run it** under `hbm_f2` at N = 2, 3, 6 on Qwen3-0.6B. Gate: bit-exact against Phase 2
   and the reference.
-- **The 6-SM question.** 8 KV heads do not divide over 6 SMs. Candidates:
-  - 4 attention-owning SMs, with the other two taking a larger FFN share;
-  - sequence-split decode attention for the remainder heads;
-  - 8 SMs.
-
-  This is a decision for the user, owed with the SM-count routing outcome.
-
-**Exit:** 0.6B bit-exact at N = 2/4/8 with the slice-mapped placement; GBARRIER and exchange cost
+**Exit:** 0.6B bit-exact at N = 2/3/6 with the slice-mapped placement; GBARRIER and exchange cost
 measured.
 
 ### Phase 4 — Beyond 4 GB: the functional slice map, then 4B and 8B in the simulator
@@ -286,7 +311,7 @@ one 32-bit space**, so 4B needs this phase as much as 8B does.
     tens of minutes on `hbm_f2`, and ~2 minutes for a 2-layer truncated gate. Re-measure at the
     start of this phase. A fixed-latency or `axi_fixed` fabric is the fast arm for functional
     gates.
-- **4.4 4B in the simulator** at N = 6 and 8: truncated gates bit-exact; one full-depth
+- **4.4 4B in the simulator** at N = 6: truncated gates bit-exact; one full-depth
   functional long run producing the reference's greedy tokens.
 - **4.5 8B in the simulator** where the workstation allows (see the note below).
 
@@ -334,7 +359,9 @@ its own decision priced in DSPs.
 1. **Model family.** Qwen3 (recommended) or Llama-3.1/3.2. Phase 0 can run both at the 0.6B/1B
    rung if wanted.
 2. **The quality bar** in 0.4 (proposed: ≤ 3 % perplexity, ≤ 1 point tasks).
-3. **6-SM attention mapping** (Phase 3), or committing to 8 SMs, owed with the routing outcome.
+3. **Batch-1 attention balance** (Phase 3.1): accept the whole-head 2/2/1/1/1/1 deal, which is
+   exact today, or require the chunked-softmax merge from the start, which needs a reference-model
+   change.
 4. **Where the 4B/8B reference and long simulator runs live** (Phase 4 workstation note).
 5. **Physical-authority re-designation** (the standing caveat in `resources/project_status.md`).
    This plan touches no RTL and does not depend on it.
@@ -359,7 +386,9 @@ its own decision priced in DSPs.
   contract.
 - **Validation cost.** Hours per token at 4B cycle-accurate. Truncated-depth gates are the
   mitigation; full-depth runs are explicit long runs only.
-- **The 8 KV heads ↔ 6 SMs mismatch.**
+- **The 8 KV heads ↔ 6 SMs mismatch.** Resolved by decoupling attention from the projection
+  partition (Phase 3.1). The residual is batch-1 attention imbalance, plus a third exchange per
+  layer.
 - **gwarp stack reservation.** Eight SMs above one warp each are blocked today by the kernel_cc
   per-warp stack arena keyed on the SM-global warp index (`project_status.md` standing caveat).
   Phase 3 at N = 8 with full warps needs that fixed first.

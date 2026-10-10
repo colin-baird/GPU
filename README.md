@@ -565,7 +565,7 @@ Structured trace output written via `--trace-file` is suitable for Chrome trace 
 
 ## Target Workload
 
-The design is aimed at quantized LLM inference: `INT8 x INT8 -> INT32` accumulation for matrix-heavy kernels, with the SFU's piecewise-linear evaluation for nonlinear functions such as softmax, GELU, SiLU, RMSNorm/LayerNorm and RoPE. The primary platform is an AWS F2 instance with 6-8 SMs and 16 GB of HBM (see [resources/aws_f2_target.md](resources/aws_f2_target.md)). GPT-2 124M is the shipped flagship; the next target is a Llama/Qwen3-class model at 4B-8B parameters (bring-up plan: [project-plans/boldly-scaling-skua.md](project-plans/boldly-scaling-skua.md); size and speed envelope: spec §9.3).
+The design is aimed at quantized LLM inference: `INT8 x INT8 -> INT32` accumulation for matrix-heavy kernels, with the SFU's piecewise-linear evaluation for nonlinear functions such as softmax, GELU, SiLU, RMSNorm/LayerNorm and RoPE. The primary platform is an AWS F2 instance with 6 SMs and 16 GB of HBM (see [resources/aws_f2_target.md](resources/aws_f2_target.md)). GPT-2 124M is the shipped flagship; the next target is a Llama/Qwen3-class model at 4B-8B parameters (bring-up plan: [project-plans/boldly-scaling-skua.md](project-plans/boldly-scaling-skua.md); size and speed envelope: spec §9.3).
 
 ### Tensor Core Programming Model
 

@@ -74,7 +74,8 @@ at the bottom edge of SLR0. Fabric logic sees:
 The RTL tree's multi-SM topology (spec § Multi-SM; `rtl/core/soc_top.sv`) is
 shaped by this fabric:
 
-- **8 SMs, one port each, global reach**: every SM's §5.6.1 Avalon-MM master
+- **One port per SM, global reach** (the 32-port map below has room for 8
+  SMs; the deployment shape is 6, see *Porting work* below): every SM's §5.6.1 Avalon-MM master
   addresses the **full 16 GB**. The hardened segmented crossbar is what
   provides that — global addressing is a property of the platform's own
   fabric, so **no soft memory interconnect exists** on our side; arbitration
@@ -200,8 +201,8 @@ slices, the HBM IP's ports and the 32 pseudo-channels as one DRAMSim3 engine
 (`sim/configs/dram/HBM2E_F2_x64_pc.ini`, one 512 MB 64-bit BL-4 channel per
 PC) at 450 / 900 MHz behind a 250 MHz SM clock. The default slice map is the
 committed placement above (SM *s* on PCs 4s..4s+3), so
-`gpu_sim ... --num-sms=8 --memory-backend=hbm_f2` measures the 8-SM shape's
-memory behaviour, per-PC traffic included, ahead of any F2 hour. The two
+`gpu_sim ... --num-sms=6 --memory-backend=hbm_f2` measures the deployment
+shape's memory behaviour, per-PC traffic included, ahead of any F2 hour. The two
 numbers only an instance can supply — the controller's own read latency
 beyond the DRAM model's and the crossbar's lateral-link cost — are knobs
 that default to zero (`hbm_ip_read_latency_axi`,
@@ -241,8 +242,9 @@ MACs/cycle) at 250/300 MHz:
   at 300 MHz against the ~57.5 GB/s its four pseudo-channels supply (the
   argument is spec §9.3). Single-stream decode scales linearly with SM count
   and never reaches the HBM roof. Its ceiling for a model of W weight bytes is
-  N · 16 B · f / W tokens/s before kernel efficiency: at 8 SMs and 300 MHz,
-  ~310 tok/s for GPT-2 124M and ~4.8 tok/s for an INT8 8B model.
+  N · 16 B · f / W tokens/s before kernel efficiency: at the deployment shape's
+  6 SMs and 300 MHz, ~230 tok/s for GPT-2 124M and ~3.6 tok/s for an INT8 8B
+  model.
 - **Batched ×16 decode and prefill are compute-bound at every fittable
   count.** Batching reuses each weight tile across up to 16 streamed rows,
   which is 16× the work at the same weight traffic, so B=16 aggregate
