@@ -70,7 +70,8 @@ constexpr int32_t kScoreM = 4096;
 constexpr uint32_t kScoreS = 11;
 
 // Synthetic memory map (default 64 MB config; well clear of the kernel's
-// .data/stacks which the linker pins to [0x03F00000, 0x04000000)).
+// .data/stacks, which the linker pins to [GPU_KERNEL_RUNTIME_BASE,
+// GPU_STACK_TOP) per kernel_cc/runtime/gpu_memory_map.h).
 constexpr uint32_t kScoresBase = 0x00100000u;   // int32 [64][64] = 16 KB
 constexpr uint32_t kPBase = 0x00200000u;        // int8  [64][64] = 4 KB
 constexpr uint32_t kDenBase = 0x00210000u;      // int32 [64]     = 256 B

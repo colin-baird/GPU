@@ -372,19 +372,33 @@ TEST_CASE("HbmF2: the RAW ring holds a same-line read until the write's BRESP",
 
 TEST_CASE("HbmF2: the slice map places both halves of a channel", "[hbm_f2][address]") {
     SimConfig cfg = hbm_config("axi_fixed", 3);
-    // Local: SM s channel c on pseudo-channel 4s + c, both halves.
-    CHECK(hbm_slice_base(cfg, 0, 0) == std::array<uint32_t, 2>{0, 0});
-    CHECK(hbm_slice_base(cfg, 2, 1) == std::array<uint32_t, 2>{9, 9});
+    // Local at three SMs: slice 0 (channel 0, lower half) is shared on the
+    // first unowned pseudo-channel, 12; every other lower half is private on
+    // 4s + c; the upper halves are shared on 13..16.
+    CHECK(hbm_slice_base(cfg, 0, 0) == std::array<uint32_t, 2>{12, 13});
+    CHECK(hbm_slice_base(cfg, 2, 0) == std::array<uint32_t, 2>{12, 13});
+    CHECK(hbm_slice_base(cfg, 2, 1) == std::array<uint32_t, 2>{9, 14});
+    CHECK(hbm_slice_base(cfg, 1, 3) == std::array<uint32_t, 2>{7, 16});
+    // Six SMs: the shared slices sit on 24.. (the deployment shape).
+    SimConfig six = hbm_config("axi_fixed", 6);
+    CHECK(hbm_slice_base(six, 5, 0) == std::array<uint32_t, 2>{24, 25});
+    CHECK(hbm_slice_base(six, 5, 3) == std::array<uint32_t, 2>{23, 28});
+    // Eight SMs own every segment, so the shared slices wrap onto SM 0's.
+    SimConfig eight = hbm_config("axi_fixed", 8);
+    CHECK(hbm_slice_base(eight, 7, 0) == std::array<uint32_t, 2>{0, 1});
+    // A lone SM shares with nobody: local == identity.
+    SimConfig one = hbm_config("axi_fixed", 1);
+    CHECK(hbm_slice_base(one, 0, 2) == std::array<uint32_t, 2>{2, 6});
     cfg.hbm_slice_map = "identity";
     cfg.validate();
     CHECK(hbm_slice_base(cfg, 2, 1) == std::array<uint32_t, 2>{1, 5});
     CHECK(hbm_slice_base(cfg, 0, 3) == std::array<uint32_t, 2>{3, 7});
     // The extension: {slice_base[addr[31]], addr[28:0]}.
-    ChannelBench b(hbm_config("axi_fixed", 3), 9);  // SM 2, channel 1 -> PC 9
+    ChannelBench b(hbm_config("axi_fixed", 3), 9);  // SM 2, channel 1 -> PC 9 / 14
     const uint32_t low_line = 0x1000u / 128u;
     const uint32_t high_line = 0x80001000u / 128u;
     CHECK(b.ch->axi_address_of(low_line) == ((uint64_t{9} << 29) | 0x1000u));
-    CHECK(b.ch->axi_address_of(high_line) == ((uint64_t{9} << 29) | 0x1000u));
+    CHECK(b.ch->axi_address_of(high_line) == ((uint64_t{14} << 29) | 0x1000u));
     CHECK(b.fabric->pseudo_channel_of(b.ch->axi_address_of(low_line)) == 9);
     // Port 9 sits in crossbar segment 2 with pseudo-channels 8..11: local.
     CHECK_FALSE(b.fabric->current_is_nonlocal(9, b.ch->axi_address_of(low_line)));
@@ -417,12 +431,12 @@ TEST_CASE("HbmF2: the non-local penalty delays a command on the way to the IP",
 #ifdef GPU_SIM_USE_DRAMSIM3
 TEST_CASE("HbmFabric: DRAM completions are demuxed to the port that issued them",
           "[hbm_f2][dramsim3]") {
-    // Two SMs, the local map: SM 0 channel 0 is port 0 on pseudo-channel 0,
-    // SM 1 channel 0 is port 4 on pseudo-channel 4. Both read the same
-    // SM-local line at once; each gets its own completion, and the traffic
-    // census attributes one read to each pseudo-channel.
+    // Two SMs, the local map, a PRIVATE channel: SM 0 channel 1 is port 1 on
+    // pseudo-channel 1, SM 1 channel 1 is port 5 on pseudo-channel 5. Both
+    // read the same SM-local line at once; each gets its own completion, and
+    // the traffic census attributes one read to each pseudo-channel.
     SimConfig cfg = hbm_config("dramsim3", 2, "demux");
-    cfg.hbm_dram_channels = 8;
+    cfg.hbm_dram_channels = 16;  // slice 0 is shared on pseudo-channel 8
     cfg.validate();
     auto fabric = std::make_shared<HbmFabric>(cfg);
     Stats s0;
@@ -431,8 +445,8 @@ TEST_CASE("HbmFabric: DRAM completions are demuxed to the port that issued them"
     RegFifo<MemoryResponse> r1;
     RegFifo<MemoryResponse> a0;
     RegFifo<MemoryResponse> a1;
-    HbmF2Channel c0(fabric, 0, hbm_slice_base(cfg, 0, 0), s0);
-    HbmF2Channel c1(fabric, 4, hbm_slice_base(cfg, 1, 0), s1);
+    HbmF2Channel c0(fabric, 1, hbm_slice_base(cfg, 0, 1), s0);
+    HbmF2Channel c1(fabric, 5, hbm_slice_base(cfg, 1, 1), s1);
     c0.set_response_queues(&r0, &a0);
     c1.set_response_queues(&r1, &a1);
     c0.set_next_read_request(77, 3);
@@ -465,11 +479,11 @@ TEST_CASE("HbmFabric: DRAM completions are demuxed to the port that issued them"
     // ACT + CAS + burst of the ini.
     CHECK(seen0 > 14);
     CHECK(seen0 == seen1);
-    CHECK(fabric->pc_traffic()[0].reads == 1);
-    CHECK(fabric->pc_traffic()[4].reads == 1);
-    CHECK(fabric->pc_traffic()[0].beats == 4);
-    CHECK(s0.hbm_pc_reads[0] == 1);
-    CHECK(s1.hbm_pc_reads[4] == 1);
+    CHECK(fabric->pc_traffic()[1].reads == 1);
+    CHECK(fabric->pc_traffic()[5].reads == 1);
+    CHECK(fabric->pc_traffic()[1].beats == 4);
+    CHECK(s0.hbm_pc_reads[1] == 1);
+    CHECK(s1.hbm_pc_reads[5] == 1);
     CHECK(fabric->dram_ticks() == 2 * fabric->axi_ticks());
 }
 
@@ -554,12 +568,31 @@ TEST_CASE("HbmF2: configuration — validation and the hbm_f2 clock defaults", "
         d = hbm_config("axi_fixed");
         d.hbm_dram_channels = 3;
         CHECK_THROWS_AS(d.validate(), std::invalid_argument);
-        // Eight SMs on the local map need pseudo-channel 31.
+        // Only ADDRESSABLE slices bind the engine's channel count: at the
+        // 64 MB default footprint eight SMs touch slice 0 alone (shared on
+        // pseudo-channel 0), but a footprint reaching channel 3's lower slice
+        // (1.5 GB and up) names SM 7's pseudo-channel 31.
         d = hbm_config("axi_fixed", 8);
+        d.hbm_dram_channels = 16;
+        d.validate();
+        d.external_memory_size_bytes = 0x60000080u;
+        CHECK_THROWS_AS(d.validate(), std::invalid_argument);
+        d.hbm_dram_channels = 32;
+        d.validate();
+        // Six SMs share slice 0 on pseudo-channel 24, so even the default
+        // footprint needs the whole device.
+        d = hbm_config("axi_fixed", 6);
         d.hbm_dram_channels = 16;
         CHECK_THROWS_AS(d.validate(), std::invalid_argument);
         d.hbm_dram_channels = 32;
-        REQUIRE_NOTHROW(d.validate());
+        d.validate();
+        // The local map is defined at the slice grain: a striped multi-SM
+        // footprint cannot share slice 0 and is refused.
+        d = hbm_config("axi_fixed", 2);
+        d.hbm_ch_sel_lsb = 12;
+        CHECK_THROWS_AS(d.validate(), std::invalid_argument);
+        d.hbm_slice_map = "identity";
+        d.validate();
         d = hbm_config("axi_fixed");
         d.hbm_reg_slice_axi = 2;
         CHECK_THROWS_AS(d.validate(), std::invalid_argument);

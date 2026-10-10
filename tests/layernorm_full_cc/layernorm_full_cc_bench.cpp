@@ -89,7 +89,8 @@ constexpr uint32_t kDModel = LN_DMODEL;   // 768
 constexpr uint8_t kFidRsqrt = LN_SFU_FID_RSQRT;  // 3
 
 // Synthetic-mode memory map (default 64 MB config; well clear of the kernel's
-// .data/stacks which the linker script pins to [0x03F00000, 0x04000000)).
+// .data/stacks, which the linker script pins to [GPU_KERNEL_RUNTIME_BASE,
+// GPU_STACK_TOP) per kernel_cc/runtime/gpu_memory_map.h).
 constexpr uint32_t kSynXBase = 0x00100000u;   // int16 [64][768] = 96 KB
 constexpr uint32_t kSynMlnBase = 0x00200000u; // int32 [768]
 constexpr uint32_t kSynBqBase = 0x00210000u;  // int32 [768]

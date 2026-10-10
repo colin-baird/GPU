@@ -20,11 +20,37 @@ set(GPU_INSTR_MEM_BYTES "8192" CACHE STRING "Instruction memory size in bytes")
 
 # kernel_cc: CUDA-flavored C/C++ kernel authoring frontend (compiles to RISC-V
 # ELF via riscv-gcc; see resources/kernel_cc_programming_model.md). Configure the
-# linker script with the IMEM size, then expose the add_gpu_kernel() helper.
+# linker script with the IMEM size and the runtime data-memory map, then expose
+# the add_gpu_kernel() helper.
 set(KERNEL_CC_DIR ${CMAKE_SOURCE_DIR}/kernel_cc)
 set(GPU_KERNEL_LD ${CMAKE_BINARY_DIR}/gpu_kernel.ld)
 set(IMEM_BYTES ${GPU_INSTR_MEM_BYTES})
+
+# The runtime data-memory map (the .rodata/.data/.bss region and the per-gwarp
+# stack reservation) is defined ONCE, in kernel_cc/runtime/gpu_memory_map.h,
+# which the host benches include to keep their data clear of it. The linker
+# script is configured from the same #defines, so the two cannot drift.
+set(GPU_MEMORY_MAP_H ${KERNEL_CC_DIR}/runtime/gpu_memory_map.h)
+function(gpu_memory_map_value NAME OUT_VAR)
+    file(STRINGS ${GPU_MEMORY_MAP_H} _line
+         REGEX "^#define[ \t]+${NAME}[ \t]+(0x[0-9A-Fa-f]+|[0-9]+)u?")
+    if(NOT _line MATCHES "^#define[ \t]+${NAME}[ \t]+(0x[0-9A-Fa-f]+|[0-9]+)")
+        message(FATAL_ERROR "gpu_memory_map.h: no literal #define for ${NAME}")
+    endif()
+    set(${OUT_VAR} ${CMAKE_MATCH_1} PARENT_SCOPE)
+endfunction()
+gpu_memory_map_value(GPU_KERNEL_RUNTIME_BASE RUNTIME_BASE)
+gpu_memory_map_value(GPU_STACK_TOP           STACK_TOP)
+gpu_memory_map_value(GPU_STACK_GWARP_BLOCKS  STACK_GWARP_BLOCKS)
+gpu_memory_map_value(GPU_STACK_BLOCK_BYTES   STACK_BLOCK_BYTES)
+gpu_memory_map_value(GPU_STACK_SKEW_BYTES    STACK_SKEW_BYTES)
+math(EXPR STACK_BOTTOM "${STACK_TOP} - ${STACK_GWARP_BLOCKS} * ${STACK_BLOCK_BYTES}"
+     OUTPUT_FORMAT HEXADECIMAL)
+math(EXPR RUNTIME_DATA_BYTES "${STACK_BOTTOM} - ${RUNTIME_BASE}" OUTPUT_FORMAT HEXADECIMAL)
+math(EXPR STACK_SKEW_DIP "(${STACK_GWARP_BLOCKS} - 1) * ${STACK_SKEW_BYTES}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${GPU_MEMORY_MAP_H})
 configure_file(${KERNEL_CC_DIR}/runtime/gpu_kernel.ld.in ${GPU_KERNEL_LD} @ONLY)
+include_directories(${KERNEL_CC_DIR}/runtime)  # gpu_memory_map.h for host-side code
 include(${KERNEL_CC_DIR}/cmake/AddGpuKernel.cmake)
 
 add_subdirectory(sim)

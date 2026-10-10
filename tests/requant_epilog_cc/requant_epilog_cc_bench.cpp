@@ -57,7 +57,7 @@ constexpr int kExitMismatch = 4;
 constexpr uint32_t kRows = 64u;      // default row count (GPT-2 prefill T)
 
 // DRAM map (synthetic 64 MB config; clear of the kernel .data/stacks pinned to
-// [0x03F00000, 0x04000000)).
+// [GPU_KERNEL_RUNTIME_BASE, GPU_STACK_TOP) (kernel_cc/runtime/gpu_memory_map.h)).
 constexpr uint32_t kCBase = 0x00100000u;   // int32 [64][N]  (<= 786432 B)
 constexpr uint32_t kYBase = 0x00200000u;   // int8  [64][N]
 constexpr uint32_t kBiasBase = 0x00240000u;

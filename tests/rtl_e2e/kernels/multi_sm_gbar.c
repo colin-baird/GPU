@@ -48,7 +48,7 @@
  * conditions under which perf_sim's epoch-rotated per-SM slices equal the
  * concurrent machine.
  *
- * CONTRACT: rows % (num_sms * num_warps) == 0, and num_sms * num_warps <= 8
+ * CONTRACT: rows % (num_sms * num_warps) == 0, and num_sms * num_warps <= 64
  * (the linker template's gwarp-block reservation, as for every multi-SM
  * kernel).
  *

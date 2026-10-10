@@ -84,6 +84,7 @@
 #include "attention_decode_params.h"
 #include "gpt2_decode_layout.h"
 #include "gpt2_prefill_chain.h"
+#include "gpu_memory_map.h"
 #include "requant_epilog_params.h"
 
 #include <cstdint>
@@ -173,11 +174,14 @@ static_assert(GPT2_DECODE_MAX_STREAMS <= kMPadNarrow,
               "GPT2_DECODE_MAX_STREAMS must fit the narrow-M A-tile row count "
               "(kMPadNarrow); a larger batch needs the M=32/64 matmul builds");
 
-// The score/P scratch region is sized for GPT2_AD_MAX_WARPS rows (a dual-language
-// macro, so it cannot name the simulator's own constant); the kernel indexes it by
-// warp id, so it must cover every resident warp the machine can have.
+// The score/P scratch region is sized for GPT2_AD_MAX_GWARPS rows (dual-language
+// macros, so they cannot name the simulator's own constants); the kernel indexes
+// it by the SM-global warp index, so it must cover every gwarp the runtime's
+// stack reservation admits -- crt0's arena guard is what bounds the index.
 static_assert(GPT2_AD_MAX_WARPS >= MAX_WARPS,
               "the attention_decode score/P scratch must hold one row per resident warp");
+static_assert(GPT2_AD_MAX_GWARPS >= GPU_STACK_GWARP_BLOCKS,
+              "the attention_decode score/P scratch must hold one row per reserved gwarp");
 
 // ---- buffers (reused prefill scratch) ---------------------------------------
 // All fields are 64-row buffers, dense row-major with pitch == the natural width
@@ -215,9 +219,9 @@ struct DecodeModel {
     uint32_t C, QKV_N, FF, vocab_pad, vocab_true, n_head, hd, t_max;
     uint32_t kv_base;           // pinned KV cache base of STREAM 0
     // attention_decode's per-warp score/P DRAM scratch (runtime KV depth).
-    // `ad_scratch` is the region base -- warp w's score row is
-    // ad_scratch + w*ad_row_stride and its P row
-    // ad_scratch + (GPT2_AD_MAX_WARPS + w)*ad_row_stride. Sized/placed by the
+    // `ad_scratch` is the region base -- SM-global warp g's score row is
+    // ad_scratch + g*ad_row_stride and its P row
+    // ad_scratch + (GPT2_AD_MAX_GWARPS + g)*ad_row_stride. Sized/placed by the
     // caller through gpt2_ad_scratch_base / gpt2_ad_row_stride so one helper pair
     // serves the pinned real map and the synth bump arena alike.
     uint32_t ad_scratch, ad_row_stride;
@@ -435,7 +439,7 @@ inline std::vector<uint32_t> run_decode_step_batched(
     mem.write32(b.attn_params + AD_PARAM_HEAD_STRIDE, gpt2_kv_head_stride(M.hd, M.t_max));
     mem.write32(b.attn_params + AD_PARAM_SCORE_BASE, M.ad_scratch);
     mem.write32(b.attn_params + AD_PARAM_P_BASE,
-                M.ad_scratch + GPT2_AD_MAX_WARPS * M.ad_row_stride);
+                M.ad_scratch + GPT2_AD_MAX_GWARPS * M.ad_row_stride);
     mem.write32(b.attn_params + AD_PARAM_ROW_STRIDE, M.ad_row_stride);
 
     // ---- embedding: host-gather wte_q[fed_s] (i16) + wpe_q[t_prev] (i8) into

@@ -50,7 +50,7 @@ _start:
     csrr t1, 0xC01             # lane_id
     slli t0, t3, 5            # gwarp * 32
     add  t0, t0, t1           # flat_lane = gwarp*32 + lane_id
-    li   t2, 1024             # STACK_PER_LANE (bytes); keep in sync with the .ld
+    li   t2, 1024             # STACK_PER_LANE (bytes); mirrors gpu_memory_map.h
     mul  t0, t0, t2
     la   sp, __stack_top
     sub  sp, sp, t0
@@ -68,7 +68,12 @@ _start:
     #        so without the skew all warps' copies of spill slot k alias to the
     #        same set and round-robin execution thrashes it at ~100% miss. The
     #        1024 B skew (>= the 8-line hot-frame span) puts each warp's frame
-    #        in disjoint sets.
+    #        in disjoint sets. It is keyed on the GLOBAL index, not the SM-local
+    #        warp id: a skew that is monotone in gwarp keeps every arena below
+    #        its predecessor's, whereas a local key would reset to 0 at each SM
+    #        boundary and let one SM's last warp dip into the next SM's warp 0.
+    #        The linker reserves the resulting (blocks-1)*1024 dip below the
+    #        stack region (gpu_memory_map.h).
     csrr t1, 0xC01             # lane_id
     slli t0, t3, 15           # gwarp * 32768
     slli t1, t1, 2            # lane_id * 4

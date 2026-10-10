@@ -43,8 +43,12 @@
  *      one word is the whole depth parameterization.
  *
  *   2. The per-warp score and P rows live in DRAM scratch, not SMEM: warp w's
- *      rows are score_base + w*row_stride and p_base + w*row_stride (params
- *      words). SMEM keeps ONLY the 32-word reduction row, whose size is
+ *      rows are score_base + g*row_stride and p_base + g*row_stride (params
+ *      words), where g = sm_id*num_warps + w is the SM-GLOBAL warp index: on
+ *      a multi-SM launch every SM's warps run this kernel in one memory
+ *      epoch, and a warp-local key would have warp w of every SM write the
+ *      same DRAM row (undefined under spec §5.4). SMEM keeps ONLY the 32-word
+ *      reduction row (per SM, so warp-local), whose size is
  *      depth-independent, so SMEM occupancy is a constant 128 B/warp at any T —
  *      a SMEM-resident score/P row (T_MAX int32 each per warp) would instead
  *      make the 32 KB scratchpad the T ceiling.
@@ -635,8 +639,9 @@ int kernel_main(uint32_t qkv_base, uint32_t k_base, uint32_t v_base,
     const uint32_t warp = gpu_warp_id();
     const uint32_t lane = gpu_lane_id();
     const uint32_t nw = gpu_num_warps();
+    const uint32_t gwarp = gpu_sm_id() * nw + warp;   /* SM-global row key */
     const uint32_t score_row =
-        gpu_load_u32(params_base + AD_PARAM_SCORE_BASE) + warp * row_stride;
+        gpu_load_u32(params_base + AD_PARAM_SCORE_BASE) + gwarp * row_stride;
     /* Per-warp private regions (see the SMEM map). */
     const uint32_t slot = ADT_SMEM_STAGE_OFF + warp * ADT_SMEM_STAGE_PER_WARP;
     const uint32_t qa = ADT_SMEM_QA_OFF + warp * ADT_SMEM_QA_PER_WARP;
@@ -709,13 +714,14 @@ int kernel_main(uint32_t qkv_base, uint32_t k_base, uint32_t v_base,
      * score/P rows (words [8..11]). */
     const uint32_t head_stride = gpu_load_u32(params_base + AD_PARAM_HEAD_STRIDE);
     const uint32_t row_stride = gpu_load_u32(params_base + AD_PARAM_ROW_STRIDE);
-    const uint32_t score_row =
-        gpu_load_u32(params_base + AD_PARAM_SCORE_BASE) + gpu_warp_id() * row_stride;
-    const uint32_t p_row =
-        gpu_load_u32(params_base + AD_PARAM_P_BASE) + gpu_warp_id() * row_stride;
-
     const uint32_t warp = gpu_warp_id();
     const uint32_t nw = gpu_num_warps();
+    const uint32_t gwarp = gpu_sm_id() * nw + warp;   /* SM-global row key */
+    const uint32_t score_row =
+        gpu_load_u32(params_base + AD_PARAM_SCORE_BASE) + gwarp * row_stride;
+    const uint32_t p_row =
+        gpu_load_u32(params_base + AD_PARAM_P_BASE) + gwarp * row_stride;
+
     const uint32_t n_unit = AD_N_HEAD * n_stream;      /* flattened work space  */
     const uint32_t num_waves = (n_unit + nw - 1u) / nw;  /* uniform across warps */
 
@@ -753,13 +759,14 @@ int kernel_main(uint32_t qkv_base, uint32_t k_base, uint32_t v_base,
     /* Runtime KV depth (words [8..11]); see the header comment. */
     const uint32_t head_stride = gpu_load_u32(params_base + AD_PARAM_HEAD_STRIDE);
     const uint32_t row_stride = gpu_load_u32(params_base + AD_PARAM_ROW_STRIDE);
-    const uint32_t score_row =
-        gpu_load_u32(params_base + AD_PARAM_SCORE_BASE) + gpu_warp_id() * row_stride;
-    const uint32_t p_row =
-        gpu_load_u32(params_base + AD_PARAM_P_BASE) + gpu_warp_id() * row_stride;
-
     const uint32_t warp = gpu_warp_id();
     const uint32_t nw = gpu_num_warps();
+    const uint32_t gwarp = gpu_sm_id() * nw + warp;   /* SM-global row key */
+    const uint32_t score_row =
+        gpu_load_u32(params_base + AD_PARAM_SCORE_BASE) + gwarp * row_stride;
+    const uint32_t p_row =
+        gpu_load_u32(params_base + AD_PARAM_P_BASE) + gwarp * row_stride;
+
     const uint32_t num_waves = (AD_N_HEAD + nw - 1u) / nw;
 
     for (uint32_t wave = 0u; wave < num_waves; ++wave) {

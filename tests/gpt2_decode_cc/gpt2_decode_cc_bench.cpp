@@ -56,6 +56,7 @@
 #include "gpt2_manifest.h"
 #include "gpt2_layer_consts.h"
 #include "gpt2_prefill_layout.h"
+#include "gpu_memory_map.h"   // the kernel runtime region the host must keep clear of
 #endif
 
 #ifndef LAYERNORM_FULL_ELF
@@ -210,6 +211,8 @@ int run_real(const Options& opt) {
     config.external_memory_size_bytes = GPT2_MEM_BYTES;
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;
+    config.fpga_clock_mhz = opt.fpga_clock_mhz;
+    apply_sim_overrides(config, opt);
     config.validate();
     FunctionalModel model(config);
     load_data(model, bin, AB);
@@ -332,12 +335,14 @@ int run_synth(const Options& opt) {
     config.num_warps = opt.num_warps;
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;
+    config.fpga_clock_mhz = opt.fpga_clock_mhz;
+    apply_sim_overrides(config, opt);
     config.validate();
     FunctionalModel model(config);
     load_lookup_table(model, SFU_IMAGE_PATH);
     auto& mem = model.memory();
 
-    // --- DRAM map (64 MB config; clear of kernel .data/stacks @ [0x03F00000)) ---
+    // --- DRAM map (64 MB config; clear of the kernel runtime region at GPU_KERNEL_RUNTIME_BASE) ---
     // The weight/constant images (and their host mirrors) come from the shared
     // synth fixture, which allocates them in this same bump arena. This bench
     // has no lm_head and no embedding, hence with_head=false.
@@ -354,7 +359,7 @@ int run_synth(const Options& opt) {
     // KV cache: NL layers x (K block + V block), int8 [NHEAD][T_MAX][HD], from the
     // synth bench's own bump arena (NOT GPT2_KV_BASE, which is for the 512 MiB map).
     const uint32_t kv_base = alloc(NL * gpt2_kv_layer_stride(NHEAD, HD, T_MAX));
-    if (p >= 0x03F00000u) {
+    if (p >= GPU_KERNEL_RUNTIME_BASE) {
         std::cerr << "synth: scratch (" << p << ") collides with kernel stacks\n";
         return kExitError;
     }

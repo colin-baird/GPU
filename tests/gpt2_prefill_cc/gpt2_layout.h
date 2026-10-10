@@ -14,11 +14,12 @@
  *   [0x00000000, 0x04000000)  LEGACY 64 MB MAP — UNTOUCHED.
  *                             Kernel code (IMEM is separate), bench data
  *                             buffers, kernel .rodata/.data/.bss, and the
- *                             per-lane stacks all live here exactly as before
- *                             (the kernel_cc linker script places .data/stacks
- *                             at [0x03F00000, 0x04000000); __stack_top ==
- *                             0x04000000 and stacks GROW DOWN from it, so the
- *                             artifact region below never collides with them).
+ *                             per-lane stacks all live here (the kernel_cc
+ *                             linker script places .data/stacks at
+ *                             [GPU_KERNEL_RUNTIME_BASE, GPU_STACK_TOP), see
+ *                             kernel_cc/runtime/gpu_memory_map.h; stacks GROW
+ *                             DOWN from GPU_STACK_TOP, so the artifact region
+ *                             below never collides with them).
  *   [0x04000000, scratch)     ARTIFACT BLOB — gpt2_artifacts.bin loaded here
  *                             via load_data() (164,355,840 bytes of int8
  *                             weights, biases, and (M,s)/LN constants). The

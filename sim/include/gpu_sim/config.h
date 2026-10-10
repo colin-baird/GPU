@@ -525,14 +525,19 @@ struct SimConfig {
     // footprint across channels, the local Verilated build's shape).
     uint32_t    hbm_channels_per_sm = 4;
     uint32_t    hbm_ch_sel_lsb = 29;
-    // The §5.6.2 slice map: "local" places SM s on pseudo-channels
-    // hbm_channels_per_sm * s + c (the committed deployment placement, both
-    // halves of a channel on the same pseudo-channel); "identity" is the
-    // control plane's reset default, half * channels + c for every SM.
+    // The §5.6.2 slice map: "local" is the committed deployment placement
+    // (spec §6.8) -- SM s's lower-half slices on its own segment,
+    // hbm_channels_per_sm * s + c, except slice 0 (channel 0, lower half),
+    // which holds the kernel runtime image and is mapped identically on every
+    // SM, on the first pseudo-channel no SM's segment owns, with the upper
+    // halves shared on the pseudo-channels after it; "identity" is the
+    // control plane's reset default, half * channels + c for every SM. At one
+    // SM the two coincide. "local" is defined at the pseudo-channel slice
+    // grain, so a multi-SM run under it requires hbm_ch_sel_lsb == 29.
     std::string hbm_slice_map = "local";
     // Pseudo-channels the DRAM engine instantiates (a power of two; every
-    // pseudo-channel the slice map names must exist). Fewer channels tick
-    // faster; 32 is the device.
+    // pseudo-channel the slice map names for a slice the functional memory
+    // can address must exist). Fewer channels tick faster; 32 is the device.
     uint32_t    hbm_dram_channels = 32;
     // AXI-domain register slices per direction between the bridge and the
     // IP (the CL package's one slice per plane); 0 for a bridge wired

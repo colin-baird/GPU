@@ -28,8 +28,10 @@ spill becomes a 1-line coalesced access instead of a 32-line scatter. The
 extra -w*1024 is a per-warp set-skew: the 32768 B warp stride is congruent to
 0 mod the direct-mapped L1 set span, so without it every warp's copy of slot k
 aliases to the same set; the 1024 B skew moves each warp's frame to disjoint
-sets. It is applied by crt0's tp init; the tp-relative rewrite rules below are
-unaffected.
+sets. `w` is the SM-global warp index (sm_id*num_warps + warp_id) for both the
+block and the skew, so the skew is monotone across SM boundaries and no two
+arenas overlap. It is applied by crt0's tp init; the tp-relative rewrite rules
+below are unaffected.
 
 `sp` remains a *virtual* stack pointer (dead reckoning only, never
 dereferenced after the rewrite). A reserved register `tp` carries the
@@ -51,7 +53,7 @@ For `addi sp, sp, IMM` (sp,sp form only): keep it, then append the tp mirror
   * IMM*32 fits imm12:  `addi tp, tp, IMM*32`
   * else:               `li gp, IMM*32` ; `add tp, tp, gp`
 
-crt0 initialises `tp = __stack_top - warp_id*32768 - warp_id*1024 - 128 +
+crt0 initialises `tp = __stack_top - gwarp*32768 - gwarp*1024 - 128 +
 lane_id*4` unconditionally (harmless if the pass bails; see `crt0.S`).
 
 The mapping is a pure function of the virtual address, so cross-function

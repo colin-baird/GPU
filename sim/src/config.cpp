@@ -1,4 +1,5 @@
 #include "gpu_sim/config.h"
+#include "gpu_sim/timing/hbm_f2.h"
 #include <fstream>
 #include <sstream>
 #include <cstring>
@@ -461,21 +462,33 @@ void SimConfig::validate() const {
             throw std::invalid_argument(
                 "mem_splitter_max_outstanding_writes must be >= hbm_channels_per_sm");
         }
-        // Every pseudo-channel the slice map names must exist in the engine.
+        if (hbm_slice_map == "local" && num_sms > 1 && hbm_ch_sel_lsb != 29) {
+            throw std::invalid_argument(
+                "hbm_slice_map=\"local\" places whole 512 MB slices (spec sec 6.8), so a "
+                "multi-SM run under it requires hbm_ch_sel_lsb == 29");
+        }
+        // Every pseudo-channel the slice map names for a slice the machine can
+        // ADDRESS must exist in the engine. A slice is addressable when its
+        // lowest SM-side address lies inside the functional memory: channel
+        // c's slices start at c << hbm_ch_sel_lsb, the upper halves at 2 GB --
+        // so the 64 MB default footprint needs only slice 0's pseudo-channel.
         uint32_t max_pc = 0;
-        if (hbm_slice_map == "identity") {
-            max_pc = hbm_channels_per_sm * 2 - 1;
-        } else {
-            for (uint32_t s = 0; s < num_sms; ++s) {
-                const uint32_t pc = (hbm_channels_per_sm * s + hbm_channels_per_sm - 1) % 32u;
-                if (pc > max_pc) max_pc = pc;
+        for (uint32_t s = 0; s < num_sms; ++s) {
+            for (uint32_t c = 0; c < hbm_channels_per_sm; ++c) {
+                const std::array<uint32_t, 2> base = hbm_slice_base(*this, s, c);
+                for (uint32_t half = 0; half < 2; ++half) {
+                    const uint64_t lowest =
+                        (uint64_t{half} << 31) + (uint64_t{c} << hbm_ch_sel_lsb);
+                    if (lowest >= external_memory_size_bytes) continue;
+                    max_pc = std::max(max_pc, base[half]);
+                }
             }
         }
         if (max_pc >= hbm_dram_channels) {
             throw std::invalid_argument(
                 "hbm_dram_channels (" + std::to_string(hbm_dram_channels) +
-                ") must exceed the highest pseudo-channel the slice map names (" +
-                std::to_string(max_pc) + ")");
+                ") must exceed the highest pseudo-channel the slice map names for an "
+                "addressable slice (" + std::to_string(max_pc) + ")");
         }
         if (hbm_fabric_model == "dramsim3") {
             if (hbm_config_path.empty()) {

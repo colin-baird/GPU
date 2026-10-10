@@ -82,6 +82,7 @@
 #include "gpt2_manifest.h"
 #include "gpt2_layer_consts.h"
 #include "gpt2_prefill_layout.h"
+#include "gpu_memory_map.h"   // the kernel runtime region the host must keep clear of
 #endif
 
 #ifndef LAYERNORM_FULL_ELF
@@ -608,7 +609,7 @@ int run_synth(const Options& opt, const PrefillArgs& ga) {
     }
     const LookupTable sfu = load_lookup_table_image(SFU_IMAGE_PATH);
 
-    // --- DRAM map (64 MB config; clear of kernel .data/stacks @ [0x03F00000,...)) ---
+    // --- DRAM map (64 MB config; clear of the kernel runtime region at GPU_KERNEL_RUNTIME_BASE) ---
     uint32_t p = 0x00100000u;
     auto alloc = [&](uint32_t bytes) { uint32_t b = p; p += (bytes + 127u) & ~127u; return b; };
     // transposed weights (per layer) + lm_head
@@ -649,10 +650,10 @@ int run_synth(const Options& opt, const PrefillArgs& ga) {
         alloc(HD * TPN), alloc(TPN * HD), alloc(TPM * TPN * 4),
         alloc(TPM * TPN), alloc(TPM * 4), alloc(TPM * HD * 4)};
     // All scratch is bump-allocated from 0x00100000 upward; the kernel_cc linker
-    // pins code/.data/stacks to [0x03F00000, 0x04000000), so keep the DEFAULT
+    // pins .data/stacks to [GPU_KERNEL_RUNTIME_BASE, GPU_STACK_TOP), so keep the DEFAULT
     // 64 MB external memory (shrinking it below the stack region panics every
     // kernel). The synth footprint (~2 MB) sits far below the stacks.
-    if (p >= 0x03F00000u) {
+    if (p >= GPU_KERNEL_RUNTIME_BASE) {
         std::cerr << "synth: scratch (" << p << ") collides with kernel stacks\n";
         return kExitError;
     }

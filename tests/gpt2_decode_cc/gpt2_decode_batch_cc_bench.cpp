@@ -125,6 +125,7 @@
 #include "gpt2_layer_consts.h"
 #include "gpt2_prefill_layout.h"
 #include "gpt2_decode_prefill.h"   // shared real-weight prefill (weights, embed, blocks, head)
+#include "gpu_memory_map.h"   // the kernel runtime region the host must keep clear of
 #endif
 
 // The shared decode-bench ELF fallbacks (block stages, the t1 == 1-row
@@ -516,6 +517,7 @@ int run_real(const Options& opt, const BatchOptions& bo) {
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;
     config.fpga_clock_mhz = opt.fpga_clock_mhz;
+    apply_sim_overrides(config, opt);
     config.validate();
     FunctionalModel model(config);
     load_data(model, bin, AB);
@@ -812,12 +814,13 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;
     config.fpga_clock_mhz = opt.fpga_clock_mhz;
+    apply_sim_overrides(config, opt);
     config.validate();
     FunctionalModel model(config);
     load_lookup_table(model, SFU_IMAGE_PATH);
     auto& mem = model.memory();
 
-    // --- DRAM map (64 MB config; clear of kernel stacks @ [0x03F00000)) ---
+    // --- DRAM map (64 MB config; clear of the kernel runtime region at GPU_KERNEL_RUNTIME_BASE) ---
     // The weight/constant/embedding images (and their host mirrors) come from
     // the shared synth fixture, which allocates them in this same bump arena.
     uint32_t p = 0x00100000u;
@@ -842,8 +845,8 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
     const uint32_t kv_base = alloc((B + 1u) * kv_stride);
     // attention_decode's per-warp score/P rows (DRAM; see gpt2_decode_layout.h).
     const uint32_t ad_row_stride = gpt2_ad_row_stride(T_MAX);
-    const uint32_t ad_scratch = alloc(gpt2_ad_scratch_bytes(T_MAX, GPT2_AD_MAX_WARPS));
-    if (p >= 0x03F00000u) {
+    const uint32_t ad_scratch = alloc(gpt2_ad_scratch_bytes(T_MAX, GPT2_AD_MAX_GWARPS));
+    if (p >= GPU_KERNEL_RUNTIME_BASE) {
         std::cerr << "synth: scratch (" << p << ") collides with kernel stacks\n";
         return kExitError;
     }

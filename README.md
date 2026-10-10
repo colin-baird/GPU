@@ -56,14 +56,18 @@ rtl/                        Synthesizable SystemVerilog SM (rtl/CLAUDE.md is the
 
 kernel_cc/                  CUDA-flavored C/C++ kernel frontend (compiles to RISC-V ELF)
   include/gpu.h               Intrinsics: identity CSRs, CUDA aliases, tensor-core/shared-mem/barrier
-  runtime/                    crt0.S (arg capture + per-lane stack), gpu_kernel.ld.in (linker template)
+  runtime/                    crt0.S (arg capture + per-lane stack), gpu_kernel.ld.in (linker template),
+                              gpu_memory_map.h (the runtime data map: one home, substituted into the
+                              linker script by CMake and included by the host benches)
   cmake/                      AddGpuKernel.cmake (add_gpu_kernel() helper)
   examples/                   Worked C kernels (gemv, matmul_legacy + matmul_gemm + matmul_narrow + mm_common.h, gemv_ragged, fused_linear_activation,
                               softmax_row, embedding_gather, layernorm_lite, mlp_forward, layernorm_full,
                               softmax_causal, attention_head, requant_epilog, resid_add16)
 
 tests/                      Benchmarks and ISA test flows
-  common/                     Shared kernel .S assets (tensor ISA .insn macros + tile staging)
+  common/                     Shared kernel .S assets (tensor ISA .insn macros + tile staging) and
+                              host-side helpers (launch sequencer, goldens, sim_overrides.h: the
+                              --hbm-*/--mem-*/clock pass-through every bench applies)
   riscv-isa/                  RISC-V ISA compliance build/run scripts
   matmul/                     Matmul kernel + benchmark harness
   matmul_shared/              Companion tensor-core matmul (fully commented cooperative K-strip kernel) + harness
@@ -542,7 +546,7 @@ The simulator configuration lives in `SimConfig` and can be supplied from JSON p
 - `--start-pc=<N>`
 - `--memory-backend=<fixed|dramsim3|hbm_f2>` (default `fixed` for the runner; benchmarks default to `dramsim3`). `hbm_f2` is the AWS F2 deployment path (spec §5.6.2): the per-SM port splitter over Avalon→AXI3 bridge models on one shared HBM fabric — register slices, the HBM IP's ports, the 32 pseudo-channels as one DRAMSim3 engine at 900 MHz — built at every SM count. Naming it sets `--fpga-clock-mhz` to 250 and `--dram-clock-mhz` to 900 unless given.
 - `--dramsim3-config-path=<file.ini>` (required when `--memory-backend=dramsim3`)
-- `--hbm-config-path=<file.ini>` (the pseudo-channel model; default `sim/configs/dram/HBM2E_F2_x64_pc.ini`), `--hbm-fabric-model=<dramsim3|axi_fixed>` (`axi_fixed` = a per-port fixed-latency AXI3 slave, the Verilated CL core's twin), `--axi-clock-mhz=<MHz>` (450), `--hbm-channels-per-sm=<N>` (4), `--hbm-ch-sel-lsb=<bit>` (29, the 512 MB pseudo-channel grain; 12 stripes a small footprint across channels), `--hbm-slice-map=<local|identity>` (`local` = SM *s* on pseudo-channels 4s..4s+3, the committed placement; `identity` = the control plane's reset default), `--hbm-dram-channels=<N>` (32; fewer tick faster), `--hbm-reg-slice-axi=<0|1>`, `--hbm-bridge-{ar,aw,w}-depth=<N>` (4/4/8), `--hbm-cdc-latency-cycles=<N>` (4), `--hbm-ip-read-latency-axi=<N>` (0), `--hbm-ip-write-resp-latency-axi=<N>` (1), `--hbm-xbar-nonlocal-penalty-axi=<N>` (0), `--hbm-axi-fixed-{read,bresp}-{latency,skew}-axi=<N>` (17/7, 2/1) — the `hbm_ip_*` and `nonlocal` values are unmeasured stand-ins until an F2 instance calibrates them (`UNTESTED.md`)
+- `--hbm-config-path=<file.ini>` (the pseudo-channel model; default `sim/configs/dram/HBM2E_F2_x64_pc.ini`), `--hbm-fabric-model=<dramsim3|axi_fixed>` (`axi_fixed` = a per-port fixed-latency AXI3 slave, the Verilated CL core's twin), `--axi-clock-mhz=<MHz>` (450), `--hbm-channels-per-sm=<N>` (4), `--hbm-ch-sel-lsb=<bit>` (29, the 512 MB pseudo-channel grain; 12 stripes a small footprint across channels), `--hbm-slice-map=<local|identity>` (`local` = the committed placement: SM *s*'s private slices on pseudo-channels 4s+1..4s+3 and slice 0 shared on the first unowned pseudo-channel, identical on every SM, per spec §6.8; `identity` = the control plane's reset default; the two coincide at one SM), `--hbm-dram-channels=<N>` (32; fewer tick faster), `--hbm-reg-slice-axi=<0|1>`, `--hbm-bridge-{ar,aw,w}-depth=<N>` (4/4/8), `--hbm-cdc-latency-cycles=<N>` (4), `--hbm-ip-read-latency-axi=<N>` (0), `--hbm-ip-write-resp-latency-axi=<N>` (1), `--hbm-xbar-nonlocal-penalty-axi=<N>` (0), `--hbm-axi-fixed-{read,bresp}-{latency,skew}-axi=<N>` (17/7, 2/1) — the `hbm_ip_*` and `nonlocal` values are unmeasured stand-ins until an F2 instance calibrates them (`UNTESTED.md`)
 - `--fpga-clock-mhz=<MHz>` (default 150; GPT-2 prefill/decode-step benches only). Sets the DRAM:fabric tick ratio for the `dramsim3` backend and the clock the bench's tokens/s line is computed at. Compute-side cycle counts are clock-invariant, so lowering it shortens memory latency *measured in fabric cycles* without changing the work — the knob for asking what a slower, more closeable fabric clock would buy. It has no effect under the `fixed` backend, whose `external_memory_latency_cycles` is a fabric-cycle constant.
 - `--shared-mem-size-words=<N>` (default 8192 = 32 KB; size of the per-SM scratchpad)
 - `--shared-mem-fifo-depth=<N>` (default 4; depth of the second decoupling FIFO between the AGU and `SharedMemoryUnit`)

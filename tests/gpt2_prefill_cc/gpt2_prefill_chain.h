@@ -27,6 +27,7 @@
 
 #include "../common/elementwise_row_args.h"
 #include "../common/launch_sequencer.h"
+#include "../common/sim_overrides.h"
 #include "../matmul_shared_cc/matmul_fused_params.h"
 #include "attention_head_params.h"
 #include "gpt2_attn_decomposed.h"
@@ -108,26 +109,18 @@ struct Options {
     // counts are clock-invariant.
     double fpga_clock_mhz = 150.0;
     std::string artifacts_dir;
-    // Every memory-path knob the bench does not interpret itself — the
-    // `--hbm-*` family, `--mem-*`, `--dram-clock-mhz`, `--axi-clock-mhz` —
-    // passed through verbatim to SimConfig::apply_cli_overrides by
-    // apply_sim_overrides(), together with the backend and clock the bench
-    // did parse, so the hbm_f2 clock rule applies here exactly as on the
-    // runner.
+    // Every memory-path knob the bench does not interpret itself (the
+    // is_sim_override_arg() set: `--hbm-*`, `--mem-*`, the clock flags),
+    // replayed through SimConfig::apply_cli_overrides by apply_sim_overrides()
+    // with the parsed backend, so the hbm_f2 clock rule applies here exactly
+    // as on the runner.
     std::vector<std::string> sim_overrides;
 };
 
-// Apply the pass-through knobs (and the parsed backend / clock / ini path)
-// onto a SimConfig the bench has otherwise filled in.
+// Apply the pass-through knobs (and the parsed backend) onto a SimConfig the
+// bench has otherwise filled in.
 inline void apply_sim_overrides(SimConfig& config, const Options& opt) {
-    std::vector<std::string> args;
-    args.push_back("bench");
-    args.push_back("--memory-backend=" + opt.memory_backend);
-    for (const std::string& a : opt.sim_overrides) args.push_back(a);
-    std::vector<char*> argv;
-    argv.reserve(args.size());
-    for (std::string& a : args) argv.push_back(a.data());
-    config.apply_cli_overrides(static_cast<int>(argv.size()), argv.data());
+    gpu_sim::apply_sim_overrides(config, opt.memory_backend, opt.sim_overrides);
 }
 
 inline Options parse_options(int argc, char* argv[], const char* default_artifacts_dir) {
@@ -172,9 +165,7 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
             o.dramsim3_config_path = arg.substr(23);
         } else if (arg.rfind("--artifacts-dir=", 0) == 0) {
             o.artifacts_dir = arg.substr(16);
-        } else if (arg.rfind("--hbm-", 0) == 0 || arg.rfind("--mem-", 0) == 0 ||
-                   arg.rfind("--dram-clock-mhz=", 0) == 0 ||
-                   arg.rfind("--axi-clock-mhz=", 0) == 0) {
+        } else if (is_sim_override_arg(arg)) {
             o.sim_overrides.push_back(arg);
         } else {
             throw std::invalid_argument("unknown argument: " + arg);
@@ -292,7 +283,8 @@ inline MatmulElfs matmul_elfs(const Options& opt) {
                 MATMUL_FUSED_RESID_SHADOW_ELF};
     }
     // NARROW-M SLOT. The warp-specialized 16x128 build (matmul_narrow.c: 1
-    // steering + 3 fleet warps) is the DRAMSim3 default; it needs exactly 4
+    // steering + 3 fleet warps) is the default on every modelled-memory backend
+    // (dramsim3 and hbm_f2 alike); it needs exactly 4
     // resident warps, which is what its callers launch it with whenever the
     // chain's own grid has at least 4 (below that the slot is unreachable —
     // the callers fall back to the 64-row build). The selection is
@@ -305,7 +297,7 @@ inline MatmulElfs matmul_elfs(const Options& opt) {
     // bit-identical data-parallel oracle on every backend.
     const char* narrow =
         (!opt.no_wspec_matmul && opt.num_warps >= 4u &&
-         opt.memory_backend == "dramsim3") ? MATMUL_NARROW_ELF : MATMUL_MT16_ELF;
+         opt.memory_backend != "fixed") ? MATMUL_NARROW_ELF : MATMUL_MT16_ELF;
     if (opt.wspec_matmul) {
         return {MATMUL_SHARED_WSPEC_ELF, narrow,
                 MATMUL_FUSED_PLAIN_WSPEC_ELF, MATMUL_FUSED_GELU_WSPEC_ELF,

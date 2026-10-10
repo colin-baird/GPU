@@ -57,11 +57,18 @@ HbmF2Params HbmF2Params::from_config(const SimConfig& config) {
 std::array<uint32_t, 2> hbm_slice_base(const SimConfig& config, uint32_t sm_id,
                                        uint32_t channel) {
     const uint32_t nch = config.hbm_channels_per_sm;
-    if (config.hbm_slice_map == "identity") {
+    // A lone SM shares with nobody: its own segment IS the identity map.
+    if (config.hbm_slice_map == "identity" || config.num_sms == 1) {
         return {channel, nch + channel};
     }
-    const uint32_t pc = (nch * sm_id + channel) % 32u;
-    return {pc, pc};
+    // "local" (SimConfig::hbm_slice_map): private lower halves on the SM's
+    // own segment, slice 0 and the upper halves shared on the first unowned
+    // pseudo-channel and the ones after it (wrapping onto SM 0's at a full
+    // 8-SM port plane).
+    const uint32_t shared = (nch * config.num_sms) % 32u;
+    const uint32_t lower = channel == 0 ? shared : (nch * sm_id + channel) % 32u;
+    const uint32_t upper = (shared + 1u + channel) % 32u;
+    return {lower, upper};
 }
 
 // ===========================================================================

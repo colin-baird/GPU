@@ -21,7 +21,7 @@
  * disjoint per (sm, warp), and there are no writable globals.
  *
  * CONTRACT: rows % (num_sms * num_warps) == 0 (uniform barrier counts), and
- * num_sms * num_warps <= 8 (the linker template's stack-arena sizing for the
+ * num_sms * num_warps <= 64 (the linker template's stack-arena sizing for the
  * SM-global warp index).
  *
  * Kernel arguments (x1..x6):

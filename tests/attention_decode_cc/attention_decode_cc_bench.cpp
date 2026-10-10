@@ -48,6 +48,7 @@
 #include "../common/launch_sequencer.h"
 #include "attention_decode_params.h"
 #include "gpt2_decode_layout.h"
+#include "gpu_memory_map.h"   // the kernel runtime region the host must keep clear of
 
 #include <cstdint>
 #include <exception>
@@ -116,15 +117,15 @@ constexpr uint32_t kMaxStreams = GPT2_DECODE_MAX_STREAMS;
 // One point's device map, bump-allocated at run time because every region's size
 // depends on the point's cache depth (12 heads x 1024 positions x 64 = 786,432 B
 // per K block per stream). The default 64 MB config's kernel .data/stacks are
-// pinned to [0x03F00000, 0x04000000), so the arena runs from 1 MB up to that
-// mark. Both arms share the map; the single-stream arm simply uses stream 0's
+// pinned to [GPU_KERNEL_RUNTIME_BASE, GPU_STACK_TOP) (gpu_memory_map.h), so the
+// arena runs from 1 MB up to that base. Both arms share the map; the single-stream arm simply uses stream 0's
 // regions.
 struct PointMap {
     uint32_t qkv, k, v, kt, ctx, params, cxm, ad_scratch, ad_row_stride, end;
 };
 
 constexpr uint32_t kArenaBase = 0x00100000u;
-constexpr uint32_t kArenaEnd = 0x03F00000u;
+constexpr uint32_t kArenaEnd = GPU_KERNEL_RUNTIME_BASE;
 
 PointMap make_point_map(uint32_t n_head, uint32_t n_stream, uint32_t t_max) {
     uint32_t p = kArenaBase;
@@ -139,7 +140,7 @@ PointMap make_point_map(uint32_t n_head, uint32_t n_stream, uint32_t t_max) {
     m.params = alloc(AD_PARAM_BYTES_TENSOR);
     m.cxm = alloc(n_head * kHD * 4u);
     m.ad_row_stride = gpt2_ad_row_stride(t_max);
-    m.ad_scratch = alloc(gpt2_ad_scratch_bytes(t_max, GPT2_AD_MAX_WARPS));
+    m.ad_scratch = alloc(gpt2_ad_scratch_bytes(t_max, GPT2_AD_MAX_GWARPS));
     const uint32_t block = gpt2_kv_block_bytes(n_head, kHD, t_max);
     m.k = alloc(n_stream * block);
     m.v = alloc(n_stream * block);
@@ -412,7 +413,7 @@ bool run_point(const Options& options, const Config& cfg, uint32_t t_cur,
                            gpt2_kv_head_stride(kHD, t_max));
     model.memory().write32(params_base + AD_PARAM_SCORE_BASE, map.ad_scratch);
     model.memory().write32(params_base + AD_PARAM_P_BASE,
-                           map.ad_scratch + GPT2_AD_MAX_WARPS * map.ad_row_stride);
+                           map.ad_scratch + GPT2_AD_MAX_GWARPS * map.ad_row_stride);
     model.memory().write32(params_base + AD_PARAM_ROW_STRIDE, map.ad_row_stride);
     for (uint32_t c = 0; c < ctx_cols; ++c) {
         model.memory().write32(cxm_base + c * 4u, static_cast<uint32_t>(cx_m[c]));

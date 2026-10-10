@@ -63,7 +63,7 @@ constexpr uint32_t kRowsDefault = 64u;   // the GPT-2 prefill T
 constexpr uint8_t kFidRecipNorm = static_cast<uint8_t>(ACE_SFU_FID_RECIP_NORM);
 
 // DRAM map (default 64 MB config; clear of the kernel .data/stacks pinned to
-// [0x03F00000, 0x04000000)).
+// [GPU_KERNEL_RUNTIME_BASE, GPU_STACK_TOP) (kernel_cc/runtime/gpu_memory_map.h)).
 constexpr uint32_t kCBase = 0x00100000u;     // int32 [rows][64]
 constexpr uint32_t kDenBase = 0x00200000u;   // int32 [rows]
 constexpr uint32_t kCtxBase = 0x00210000u;   // int8  [rows][64]

@@ -45,8 +45,9 @@ Algorithm:
      need no SETRPC/JOIN. Lane-varying (taint) sources: `csrr rd, 0xC01`
      (lane id); every memory load (`lw/lh/lhu/lb/lbu`, including per-lane
      stack reloads); and `sp` itself (per-lane stack pointer, so any
-     sp-derived value is tainted). Uniform sources: `csrr 0xC00`/`0xC02`
-     (warp id / num warps), immediates / `lui` / `auipc`, and the a0-a5
+     sp-derived value is tainted). Uniform sources: `csrr 0xC00`/`0xC02`/
+     `0xC03`/`0xC04` (warp id / num warps / sm id / num SMs), immediates /
+     `lui` / `auipc`, and the a0-a5
      kernel-ABI launch args at function entry. Propagation: a destination is
      tainted iff any source register is; `call` conservatively taints all
      caller-saved registers (a0-a7, t0-t6, ra) AND every tracked stack
@@ -615,9 +616,11 @@ REG_ALIASES["fp"] = "s0"  # frame-pointer alias for x8/s0
 ALL_REGS = frozenset(_ABI_ORDER)
 
 # CSR numbers (gpu.h identity CSRs). 0xC01 is the per-lane id (lane-varying);
-# 0xC00 (warp id) and 0xC02 (num warps) are warp-uniform. Compared
-# case-insensitively.
-UNIFORM_CSRS = frozenset({"0xc00", "0xc02"})
+# 0xC00 (warp id), 0xC02 (num warps), 0xC03 (sm id) and 0xC04 (num SMs) are
+# warp-uniform -- the last two are per-SM straps, constant for the launch
+# (spec sec 6.4), so a per-SM partition bound must not taint the loop that
+# uses it. Compared case-insensitively.
+UNIFORM_CSRS = frozenset({"0xc00", "0xc02", "0xc03", "0xc04"})
 # Memory loads: every form is a per-lane taint SOURCE. Under a divergent
 # mask each active lane loads its own address (spec §2.6 masked lane loop),
 # so a value read from memory -- including a per-lane stack reload -- must be

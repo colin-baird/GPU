@@ -102,7 +102,7 @@ constexpr uint8_t kFidExp2Neg = static_cast<uint8_t>(ATTN_SFU_FID_EXP2NEG);     
 constexpr uint8_t kFidRecipNorm = static_cast<uint8_t>(ATTN_SFU_FID_RECIP_NORM);   // 11
 
 // Synthetic memory map (default 64 MB config; clear of the kernel .data/stacks
-// pinned to [0x03F00000, 0x04000000)).
+// pinned to [GPU_KERNEL_RUNTIME_BASE, GPU_STACK_TOP) (kernel_cc/runtime/gpu_memory_map.h)).
 constexpr uint32_t kQBase = 0x00100000u;   // int8 [64][64] = 4 KB
 constexpr uint32_t kKBase = 0x00101000u;
 constexpr uint32_t kVBase = 0x00102000u;

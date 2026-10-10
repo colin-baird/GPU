@@ -38,7 +38,7 @@
  * full active mask (§2.5), and every loop bound is warp-uniform.
  *
  * CONTRACT: rows / num_sms == 128 (one 32-row stripe per channel, four
- * channels), 32 % num_warps == 0, and num_sms * num_warps <= 8 (the linker
+ * channels), 32 % num_warps == 0, and num_sms * num_warps <= 64 (the linker
  * template's gwarp-block reservation). The stripe arithmetic is shifts and
  * masks on purpose: a runtime divide inside these loops would hand the
  * iterative divider the whole kernel's cycle count.

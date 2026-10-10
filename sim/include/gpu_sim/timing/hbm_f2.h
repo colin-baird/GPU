@@ -410,10 +410,8 @@ private:
 };
 
 // The slice map for one channel of one SM: the pseudo-channel base of each
-// 512 MB half. "local" places SM s's channel c on pseudo-channel
-// channels_per_sm * s + c for both halves (the committed deployment
-// placement); "identity" is the control plane's reset default,
-// half * channels_per_sm + c, the same for every SM.
+// 512 MB half under SimConfig::hbm_slice_map ("local" / "identity"; the
+// placements are described at that field).
 std::array<uint32_t, 2> hbm_slice_base(const SimConfig& config, uint32_t sm_id,
                                        uint32_t channel);
 

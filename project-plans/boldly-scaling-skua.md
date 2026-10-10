@@ -220,9 +220,12 @@ chains in the suite.
 ### Phase 3 — Tensor parallelism across SMs (0.6B, simulator)
 
 - **3.0 Prerequisites, all on the host/toolchain side.**
-  - **The gwarp stack reservation.** `crt0.S` keys stacks on the SM-global warp index, and the
-    linker template reserves 8 blocks, so **num_sms × num_warps ≤ 8**: 2 SMs get 4 warps, and the
-    6-SM target gets **one warp per SM**. That blocks every useful N. It is the standing caveat in `project_status.md`.
+  - **The gwarp stack reservation — DONE (2026-10-09).** The linker template now reserves 64
+    blocks (8 SMs × 8 warps, `kernel_cc/runtime/gpu_memory_map.h`), so every shape the RTL
+    elaborates runs at full warps. Also done the same day: the attention-decode score/P scratch
+    is keyed on the SM-global warp index (it was warp-local, so N SMs would have written one row
+    inside a single epoch), and the divergence pass treats `sm_id`/`num_sms` as warp-uniform (a
+    per-SM shard bound no longer instruments the loop that uses it).
   - **A multi-SM launch sequencer.** `tests/common/launch_sequencer.h` is single-SM, and N-SM runs
     are reachable today only through the runner's `--num-sms`. The multi-SM sequencer plays the
     same stage chain over `MultiSmMachine` and the `rtl_soc`/CL launch runners, with per-launch
@@ -268,13 +271,16 @@ chains in the suite.
 - **3.3 Placement.** A host memory map declaring per-SM slices (weight shard, KV, private arenas)
   and shared slices (exchange slots, embedding table, inputs and outputs), programmed through the
   slice-map CSRs per launch (spec §5.6.2, §6.8 placement policy).
-  - **The proposed shape:** each SM's lower half (`addr[31]` = 0) on its own four pseudo-channels
-    (2 GB local, private), and its upper half on the 8 unowned pseudo-channels, mapped
-    **identically on every SM** (shared).
-  - **Do not deploy the simulator's `local` default as is.** It puts both halves of a channel on
-    the same pseudo-channel. That is harmless for timing, because the simulator's bytes are one
-    flat image, but on hardware the upper 2 GB of each window would alias the lower 2 GB. The
-    simulator gains this placement as a named slice map alongside `local`/`identity`.
+  - **The shape (spec §6.8, and the simulator's `local` map since 2026-10-09):** slice 0 of
+    every window (channel 0's lower 512 MB, where the broadcast program image's data segment,
+    the stack arenas and the default bench footprint live) is **shared**, mapped identically on
+    every SM to the first unowned pseudo-channel (24); the other three lower-half slices are
+    **private** on the SM's own segment (1.5 GB local per SM); the upper half is shared on
+    pseudo-channels 25–28. An earlier draft of this plan put the whole lower half private, which
+    would have given SMs 1–5 an unloaded copy of their own `.rodata` (constants, jump tables) —
+    the image is loaded once. Capacity per SM is therefore 1.5 GB private-local plus 2.5 GB
+    shared; 8B's ~1.3 GB shard fits the private slices, and KV beyond them goes to shared
+    slices at the lateral-link derate.
 - **3.4 Run it** under `hbm_f2` at N = 2, 3, 6 on Qwen3-0.6B. Gate: bit-exact against Phase 2
   and the reference.
 **Exit:** 0.6B bit-exact at N = 2/3/6 with the slice-mapped placement; GBARRIER and exchange cost
@@ -389,9 +395,7 @@ its own decision priced in DSPs.
 - **The 8 KV heads ↔ 6 SMs mismatch.** Resolved by decoupling attention from the projection
   partition (Phase 3.1). The residual is batch-1 attention imbalance, plus a third exchange per
   layer.
-- **gwarp stack reservation.** Eight SMs above one warp each are blocked today by the kernel_cc
-  per-warp stack arena keyed on the SM-global warp index (`project_status.md` standing caveat).
-  Phase 3 at N = 8 with full warps needs that fixed first.
+- **gwarp stack reservation.** Resolved 2026-10-09 (64 blocks); see Phase 3.0.
 - **Host-side steps hidden in today's chain.** Embedding, head split/merge, KV append, the Kᵀ
   mirror and argmax are zero-cost host work in the GPT-2 benches, and they would be per-layer PCIe
   round trips on F2. Phase 1.6 moves them on device, and until then the simulator's cycle counts

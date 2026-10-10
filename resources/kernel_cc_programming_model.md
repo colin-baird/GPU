@@ -125,13 +125,20 @@ way single-SM kernels partition with `warp_id`/`num_warps` — a strided loop or
 per-SM row-band ownership over the shared global address space. The runtime is
 already multi-SM safe: `crt0.S` keys the per-lane stack and the interleaved
 spill arena on the SM-global warp index `sm_id*num_warps + warp_id`, so no two
-SMs' stacks overlap. The linker template reserves **eight** 32 KB gwarp
-blocks, so the launch shape is bounded by `num_sms × num_warps ≤ 8`; crt0's
+SMs' stacks overlap. The linker template reserves **64** 32 KB gwarp blocks
+(8 SMs × 8 warps, every shape the RTL elaborates; `kernel_cc/runtime/gpu_memory_map.h`),
+so the launch shape is bounded by `num_sms × num_warps ≤ 64`; crt0's
 arena guard EBREAKs (panic) on a gwarp beyond the reservation rather than
 running its stack through `.bss`. Within one launch, **writes must stay in the SM's own
 output regions** (cross-SM overlapping writes are undefined, spec §5.4) and
 writable globals (`.bss`/`.data` stores) are cross-SM shared state — don't use
-them; reads of host-staged data are legal from any SM.
+them; reads of host-staged data are legal from any SM. **Any per-warp DRAM
+scratch a kernel carves out must be keyed on the SM-global warp index**, never
+on `warp_id` alone: on N SMs, warp *w* of every SM runs the same code in the
+same epoch, and a warp-local key makes them all write one row (the
+attention-decode score/P rows are the shipped example). `gpu_sm_id()` and
+`gpu_num_sms()` are warp-uniform to the divergence pass, so a per-SM shard
+bound costs no instrumentation.
 
 ### The residual uniformity contract
 
@@ -1058,9 +1065,16 @@ The linker script enforces the split:
 ```
 IMEM [0, GPU_INSTR_MEM_BYTES)  .text ONLY                (instruction BRAM)
 DMEM [0x00002000, low MBs)     bench data buffers        (written by the bench, not the loader)
-DMEM [0x03F00000, 0x03FC0000)  .rodata/.data/.bss        (kernel constants + globals, 768 KB)
-DMEM [0x03FC0000, 0x04000000)  per-lane stacks           (8 warps * 32 lanes * 1 KB = 256 KB)
+DMEM [0x03D00000, 0x03E00000)  .rodata/.data/.bss        (kernel constants + globals, 1 MB)
+DMEM [0x03E00000, 0x04000000)  per-gwarp stacks          (64 gwarps * 32 lanes * 1 KB = 2 MB)
 ```
+
+The runtime region's numbers live in one place, `kernel_cc/runtime/gpu_memory_map.h`
+(`GPU_KERNEL_RUNTIME_BASE`, `GPU_STACK_TOP`, `GPU_STACK_GWARP_BLOCKS`, …): CMake
+substitutes them into the linker script, and host benches include the header to
+keep their data below the region. The whole map sits inside the first 512 MB
+pseudo-channel slice, which the multi-SM placement maps identically on every SM
+(spec §6.8).
 
 - **`.text` only in IMEM.** Any `.rodata` the compiler emits is read by `lw`, so
   it must live in data memory — the linker places it high in DMEM, never in the
@@ -1359,8 +1373,8 @@ cache lines** — a spill would cost roughly **32× a recompute**.
 `add_gpu_kernel()` runs an automatic assembly pass
 (`tools/spill_interleave_pass.py`) *before* the divergence pass that
 reinterprets each warp's 32 KB stack block as an **interleaved arena**: virtual
-stack word *k* of lane *l* (warp *w*) lives at
-`T_w − w*1024 − (k+1)*128 + l*4` (with `T_w = __stack_top − w*32768`), so all 32
+stack word *k* of lane *l* (SM-global warp *w* = `sm_id*num_warps + warp_id`)
+lives at `T_w − w*1024 − (k+1)*128 + l*4` (with `T_w = __stack_top − w*32768`), so all 32
 lanes' copies of one slot form a single 128-byte line. Every `off(sp)`
 spill/reload is rewritten to be relative to a reserved cursor register (`tp`, the
 physical address of the word at virtual `sp`; `gp` is scratch), leaving `sp` as a
@@ -1372,7 +1386,8 @@ The `− w*1024` term is a **per-warp set-skew**. The warp stack stride 32768 is
 congruent to 0 modulo the direct-mapped L1's set span, so without the skew every
 warp's copy of spill slot *k* aliases to the *same* cache set — round-robin
 warp execution then thrashes that set at ~100% miss regardless of L1 capacity.
-Skewing each warp's arena base down by `w*1024` (≥ the 8-line hot-frame span)
+Skewing each warp's arena base down by `w*1024` (≥ the 8-line hot-frame span;
+monotone in the global index, so arenas never overlap across SM boundaries)
 lands the warps' frames in disjoint sets, converting those cross-warp
 conflict misses into hits. The skew is a pure `tp`-init change in `crt0`; the
 rewrite rules stay `tp`-relative and unchanged.

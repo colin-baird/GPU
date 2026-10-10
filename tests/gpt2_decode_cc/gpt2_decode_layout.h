@@ -346,19 +346,25 @@ static inline uint32_t gpt2_kv_stream_bytes(uint32_t n_layer, uint32_t n_head,
  * at deeper T; DRAM is what lets t_max be a runtime value up to
  * GPT2_DECODE_T_CEILING. The region is laid out as
  *
- *     score rows : warp w at score_base + w * row_stride
- *     P rows     : warp w at p_base     + w * row_stride,
- *     p_base == score_base + MAX_WARPS * row_stride
+ *     score rows : gwarp g at score_base + g * row_stride
+ *     P rows     : gwarp g at p_base     + g * row_stride,
+ *     p_base == score_base + MAX_GWARPS * row_stride
  *
- * so the whole region is 2 * MAX_WARPS * row_stride and grows LINEARLY in the
- * depth rather than quadratically in anything: 64 KB even at the T = 1024
- * ceiling, i.e. negligible against the KV cache itself. The rows are strictly
- * per-warp (a warp reads back only what it wrote), which is why the eviction
- * needs no barrier beyond the two the kernel already has.
+ * keyed on the SM-GLOBAL warp index g = sm_id * num_warps + warp_id, so the
+ * warps of every SM in a multi-SM launch own disjoint rows (a warp-local key
+ * would have warp w of every SM write one row inside a single memory epoch,
+ * undefined under spec §5.4). The whole region is 2 * MAX_GWARPS * row_stride
+ * and grows LINEARLY in the depth rather than quadratically in anything:
+ * 512 KB even at the T = 1024 ceiling, i.e. negligible against the KV cache
+ * itself. The rows are strictly per-warp (a warp reads back only what it
+ * wrote), which is why the eviction needs no barrier beyond the two the kernel
+ * already has.
  *
- * `warps` is the RESIDENT warp count the region must serve; hosts pass the
- * hardware maximum so one region serves every --num-warps. */
+ * `gwarps` is the gwarp count the region must serve; hosts pass the hardware
+ * maximum (GPT2_AD_MAX_GWARPS) so one region serves every launch shape. */
 #define GPT2_AD_MAX_WARPS 8u
+#define GPT2_AD_MAX_SMS 8u
+#define GPT2_AD_MAX_GWARPS (GPT2_AD_MAX_SMS * GPT2_AD_MAX_WARPS)
 
 /* Bytes between consecutive warps' rows: 4*t_max rounded up to a 128-B line so
  * two warps never share a cache line (and every row base stays aligned). */
@@ -366,9 +372,9 @@ static inline uint32_t gpt2_ad_row_stride(uint32_t t_max) {
     return (t_max * 4u + 127u) & ~127u;
 }
 
-/* Whole score+P scratch extent for `warps` resident warps at depth t_max. */
-static inline uint32_t gpt2_ad_scratch_bytes(uint32_t t_max, uint32_t warps) {
-    return 2u * warps * gpt2_ad_row_stride(t_max);
+/* Whole score+P scratch extent for `gwarps` SM-global warps at depth t_max. */
+static inline uint32_t gpt2_ad_scratch_bytes(uint32_t t_max, uint32_t gwarps) {
+    return 2u * gwarps * gpt2_ad_row_stride(t_max);
 }
 
 /* Where the scratch goes: immediately above the batch's KV caches, 128-B
@@ -408,7 +414,7 @@ static inline int gpt2_kv_budget_fits(uint32_t kv_base, uint32_t n_stream,
     const uint64_t stream = gpt2_kv_stream_bytes(n_layer, n_head, head_dim, t_max);
     const uint64_t end = (uint64_t)kv_base + (uint64_t)n_stream * stream;
     const uint64_t aligned = (end + 127u) & ~(uint64_t)127u;
-    return aligned + gpt2_ad_scratch_bytes(t_max, GPT2_AD_MAX_WARPS) <= mem_bytes;
+    return aligned + gpt2_ad_scratch_bytes(t_max, GPT2_AD_MAX_GWARPS) <= mem_bytes;
 }
 
 /* --- fixed-geometry convenience wrapper (real pinned config) --------------- */

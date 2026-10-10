@@ -26,6 +26,7 @@
 // Exit codes: 0 ok, 1 error, 2 incomplete, 3 panic, 4 verify mismatch.
 // ============================================================================
 #include "gpu_sim/config.h"
+#include "../common/sim_overrides.h"
 #include "gpu_sim/elf_loader.h"
 #include "gpu_sim/functional/functional_model.h"
 #include "gpu_sim/stats.h"
@@ -57,7 +58,7 @@ constexpr int kExitPanic = 3;
 constexpr int kExitMismatch = 4;
 
 // DRAM map (256 MiB config). Reads stay below the kernel .data/stack window
-// [0x03F00000, 0x04000000); int32 outputs sit above it.
+// [GPU_KERNEL_RUNTIME_BASE, GPU_STACK_TOP) (kernel_cc/runtime/gpu_memory_map.h); int32 outputs sit above it.
 constexpr uint32_t kABase = 0x00100000u;   // int8 A[64][K] (row 0 == x[1][K])
 constexpr uint32_t kWBase = 0x00400000u;   // int8 W[K][N]  (== matmul_shared B)
 constexpr uint32_t kCBase = 0x04000000u;   // int32 C[64][N] (matmul path)
@@ -88,6 +89,9 @@ struct Options {
     bool measure = false;
     std::string memory_backend = "fixed";
     std::string dramsim3_config_path;
+    // The is_sim_override_arg() set (`--hbm-*`, `--mem-*`, the clock flags),
+    // replayed onto the SimConfig by apply_sim_overrides().
+    std::vector<std::string> sim_overrides;
 };
 
 Options parse_options(int argc, char* argv[]) {
@@ -97,7 +101,9 @@ Options parse_options(int argc, char* argv[]) {
         if (arg == "--help") {
             std::cerr << "Usage: " << argv[0]
                       << " [--measure] [--num-warps=N] [--max-cycles=N] [--json]\n"
-                      << "         [--memory-backend=<fixed|dramsim3>] [--dramsim3-config-path=<file>]\n";
+                      << "         [--memory-backend=<fixed|dramsim3|hbm_f2>] [--dramsim3-config-path=<file>]\n"
+                      << "         [--fpga-clock-mhz=<MHz>] [--hbm-*=<v>] [--mem-*=<v>]\n"
+                      << "         [--dram-clock-mhz=<MHz>] [--axi-clock-mhz=<MHz>]\n";
             std::exit(0);
         } else if (arg == "--measure") {
             o.measure = true;
@@ -111,6 +117,8 @@ Options parse_options(int argc, char* argv[]) {
             o.memory_backend = arg.substr(17);
         } else if (arg.rfind("--dramsim3-config-path=", 0) == 0) {
             o.dramsim3_config_path = arg.substr(23);
+        } else if (is_sim_override_arg(arg)) {
+            o.sim_overrides.push_back(arg);
         } else {
             throw std::invalid_argument("unknown argument: " + arg);
         }
@@ -184,6 +192,7 @@ SimConfig make_config(const Options& o) {
     config.external_memory_size_bytes = kMemBytes;
     config.memory_backend = o.memory_backend;
     config.dramsim3_config_path = o.dramsim3_config_path;
+    apply_sim_overrides(config, o.memory_backend, o.sim_overrides);
     config.validate();
     return config;
 }

@@ -4,29 +4,32 @@
  * @IMEM_BYTES@ is substituted at CMake configure time from GPU_INSTR_MEM_BYTES,
  * the SAME value that feeds SimConfig::instruction_mem_size_bytes, so the linker
  * and the simulator can never disagree about where instruction memory ends.
+ * Every other number below is substituted from kernel_cc/runtime/gpu_memory_map.h,
+ * the single home of the runtime data-memory map that the host benches include.
  *
  * Memory map (see resources/kernel_cc_programming_model.md):
  *   IMEM [0,            @IMEM_BYTES@)   .text ONLY              (instruction BRAM)
  *   DMEM [0x00002000,   low MBs)        bench data buffers      (written by the bench)
- *   DMEM [0x03F00000,   0x03FC0000)     .rodata/.data/.bss      (kernel constants+globals)
- *   DMEM [0x03FC0000,   0x04000000)     per-gwarp stacks        (8*32*1KB = 256 KB)
+ *   DMEM [@RUNTIME_BASE@, @STACK_BOTTOM@)  .rodata/.data/.bss  (kernel constants+globals)
+ *   DMEM [@STACK_BOTTOM@, @STACK_TOP@)     per-gwarp stacks    (@STACK_GWARP_BLOCKS@ * @STACK_BLOCK_BYTES@ B)
  *
  * The stack/spill arenas are keyed on the SM-GLOBAL warp index
  * gwarp = sm_id*num_warps + warp_id (crt0, spec sec 6.8), and this template
- * reserves EIGHT 32 KB gwarp blocks. That is the ABI's launch-shape bound:
- *   num_sms * num_warps <= 8
+ * reserves @STACK_GWARP_BLOCKS@ 32 KB gwarp blocks — one per warp of the
+ * largest machine the RTL elaborates (8 SMs x 8 warps). That is the ABI's
+ * launch-shape bound:
+ *   num_sms * num_warps <= @STACK_GWARP_BLOCKS@
  * crt0's arena guard enforces it at runtime: a gwarp at or beyond
  * __stack_gwarp_blocks (below) EBREAKs before touching its stack, so an
  * over-shaped launch panics loudly instead of running gwarp blocks down
- * through .bss/.data. A larger machine needs this region regrown, the
- * symbol raised, and the ASSERT budget re-derived. On a single SM the
- * bound is the familiar 8-warp maximum.
+ * through .bss/.data. A larger machine regrows the region in gpu_memory_map.h.
  *
  * The interleaved spill arena (tools/spill_interleave_pass.py) applies a
- * per-gwarp set-skew: gwarp w's arena base is dropped an extra w*1024 B
- * (crt0). The last gwarp's window can therefore dip 7*1024 = 7168 B
- * below the stack region bottom (0x03FC0000) into the top of kernel-data DMEM;
- * the ASSERT below keeps the highest kernel-data symbol clear of that dip.
+ * per-gwarp set-skew: gwarp g's arena base is dropped an extra g*1024 B
+ * (crt0), monotone in g so no two arenas overlap. The last gwarp's window can
+ * therefore dip @STACK_SKEW_DIP@ B below the stack region bottom (@STACK_BOTTOM@)
+ * into the top of kernel-data DMEM; the ASSERT below keeps the highest
+ * kernel-data symbol clear of that dip.
  *
  * The ELF loader routes a segment to instruction BRAM iff vaddr < instr_mem_end,
  * else to data memory. A `lw` reads data memory, NOT instruction BRAM, so any
@@ -38,7 +41,7 @@ ENTRY(_start)
 MEMORY
 {
     IMEM (rx) : ORIGIN = 0x00000000, LENGTH = @IMEM_BYTES@      /* == instruction_mem_size_bytes */
-    DMEM (rw) : ORIGIN = 0x03F00000, LENGTH = 0x000C0000        /* 768 KB; per-lane stacks sit above */
+    DMEM (rw) : ORIGIN = @RUNTIME_BASE@, LENGTH = @RUNTIME_DATA_BYTES@  /* kernel data; per-lane stacks sit above */
 }
 
 SECTIONS
@@ -51,7 +54,7 @@ SECTIONS
     } > IMEM
 
     /* Everything read/written by load/store instructions -> high data memory. */
-    . = 0x03F00000;
+    . = @RUNTIME_BASE@;
     .rodata : {
         *(.rodata .rodata.*)
         *(.srodata .srodata.*)
@@ -67,24 +70,24 @@ SECTIONS
         __bss_end = .;
     } > DMEM
 
-    /* Top of 64 MB DMEM; per-gwarp 32 KB stack blocks descend from here.
+    /* Top of the 64 MB DMEM; per-gwarp 32 KB stack blocks descend from here.
        ALIGN(128): the spill-interleave pass (tools/spill_interleave_pass.py)
        lays 32 lanes' copies of a slot into one 128 B line based at __stack_top;
        128 B alignment keeps every coalesced access on a single cache line. */
-    __stack_top = ALIGN(0x04000000, 128);
+    __stack_top = ALIGN(@STACK_TOP@, 128);
 
     /* The reserved gwarp-block count crt0's arena guard compares against:
        a launch whose sm_id*num_warps + warp_id reaches this value EBREAKs
-       instead of running its stack through .bss. Must equal the stack
-       region's size / 32 KB. */
-    __stack_gwarp_blocks = 8;
+       instead of running its stack through .bss. Equals the stack region's
+       size / 32 KB (gpu_memory_map.h). */
+    __stack_gwarp_blocks = @STACK_GWARP_BLOCKS@;
 
     /DISCARD/ : { *(.comment) *(.note .note.*) *(.eh_frame) *(.riscv.attributes) }
 }
 
 /* Skew-dip guard; see the memory-map comment at the top of this file for the
-   7168 B derivation (7168 encodes MAX_WARPS=8 — revisit if that grows). Guards
+   derivation ((GPU_STACK_GWARP_BLOCKS - 1) * GPU_STACK_SKEW_BYTES). Guards
    script-placed sections only: __bss_end is the last placed output section, so
    a writable ORPHAN section (none exist under -ffreestanding today) would be
    laid above it by ld's orphan heuristics, inside the reserved dip, unguarded. */
-ASSERT(__bss_end <= 0x03FC0000 - 7168, "kernel data overruns the per-warp skewed spill arena (needs 7168 B clear below 0x03FC0000)")
+ASSERT(__bss_end <= @STACK_BOTTOM@ - @STACK_SKEW_DIP@, "kernel data overruns the per-warp skewed spill arena (needs the skew dip clear below the stack region)")

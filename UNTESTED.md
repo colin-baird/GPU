@@ -15,6 +15,15 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### Multi-SM kernel ABI fixes without a multi-SM gate above two SMs: the 64-gwarp stack reservation, the gwarp-keyed attention-decode scratch, and the decode benches' `hbm_f2` pass-through
+
+- **Date:** 2026-10-09
+- **Commit:** (this change)
+- **What changed:** (1) `kernel_cc/runtime/gpu_memory_map.h` is the single home of the runtime data map, substituted into `gpu_kernel.ld.in` by CMake and included by the host benches: 64 gwarp stack blocks (was 8), the data region at `0x03D00000`, and the skew dip the linker reserves sized for all 64 gwarps (the set-skew stays keyed on the global index, so arenas never overlap across SM boundaries). (2) `attention_decode_kernel.c` keys its score/P DRAM rows on `sm_id*num_warps + warp_id`; `gpt2_decode_layout.h` sizes the region for `GPT2_AD_MAX_GWARPS` = 64. (3) `tools/divergence_pass.py` treats CSRs 0xC03/0xC04 as warp-uniform. (4) The GPT-2 decode benches and `gemv_scalar_cc_bench` apply `apply_sim_overrides()` / the `--hbm-*` pass-through, and the narrow-M matmul is selected on every non-`fixed` backend. (5) The simulator's `local` slice map shares slice 0 on the first unowned pseudo-channel (spec §6.8); `validate()` requires `hbm_ch_sel_lsb == 29` for a multi-SM `local` run and demands only the pseudo-channels of addressable slices.
+- **Covered now:** `test_hbm_f2` (the map at 1/3/6/8 SMs, the addressable-slice channel bound, the striped-multi-SM refusal); the multi-SM differential at 2 SMs × 4 warps (`rtl_e2e_soc_diff`, perf_sim vs the Verilated 2-SM machine) on the regrown arena; every single-SM bench; the divergence/spill pass snapshots are unchanged (no fixture reads CSR 0xC03/0xC04, so the uniform-set change has no snapshot coverage either). Exercised by hand, not by a gate: `multi_sm_gbar` at 6 × 8 and 8 × 8 warps (final memory identical to the 2 × 4 run) and at 9 × 8 (crt0's guard panics at `pc=0x34`); `gpt2_decode_gen_cc_bench` under `hbm_f2` now moves with `--hbm-ip-read-latency-axi` (2,467,081 → 2,742,858 cycles at knob 0 → 90) where it was flat before.
+- **Why untested:** no ctest launches more than two SMs (the Verilated soc harness is a 2-SM build) and none runs the attention-decode or decode-chain benches multi-SM or under `hbm_f2`, so the gwarp-keyed scratch at N > 1, the arena above 8 gwarps, and the `hbm_f2` decode path have no automated gate. The multi-SM launch sequencer the Llama/Qwen3 plan's Phase 3.0 builds is the natural home for all three.
+- **Test priority:** medium
+
 ### The per-SM pipelined port link (`mem_port_link` + `mem_port_link_far`) and the per-SM control-plane pipe pair (`ctrl_pipe`) at soc_top's seam — SYNTH-PENDING
 
 - **Date:** 2026-09-03

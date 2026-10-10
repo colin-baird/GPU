@@ -89,7 +89,14 @@ shaped by this fabric:
   host **data placement**, and replicating read-shared data (weights) per PC
   group with per-launch argument pointers selecting the local copy (GPT-2
   124M ×8 ≈ 1 GB of the 16 GB) is an **optional** optimization. A non-local
-  access is well-defined and merely slower.
+  access is well-defined and merely slower. The one placement the runtime ABI
+  fixes: **slice 0 of every SM's window (channel 0's lower 512 MB) is mapped
+  to the same pseudo-channel on every SM**, because the broadcast program
+  image's data segment and the default bench footprint live there and are
+  loaded once (spec §6.8); the six-SM shape puts it on PC 24, the first
+  pseudo-channel no SM's segment owns; private placement applies to the
+  other three lower-half slices (1.5 GB local per SM), and the upper half is
+  shared on the pseudo-channels after it.
 - **One shared global address space**, owned writes **per epoch** by
   convention (spec §5.4, §6.8). Cross-SM synchronization has two points: the
   launch boundary (§6.5 all-SMs-DONE join) and the **`GBARRIER` grid
@@ -200,7 +207,8 @@ on one fabric every SM's channels share, with the CL package's register
 slices, the HBM IP's ports and the 32 pseudo-channels as one DRAMSim3 engine
 (`sim/configs/dram/HBM2E_F2_x64_pc.ini`, one 512 MB 64-bit BL-4 channel per
 PC) at 450 / 900 MHz behind a 250 MHz SM clock. The default slice map is the
-committed placement above (SM *s* on PCs 4s..4s+3), so
+committed placement above (SM *s*'s private slices on PCs 4s+1..4s+3, slice
+0 and the upper half shared on PC 24 and up), so
 `gpu_sim ... --num-sms=6 --memory-backend=hbm_f2` measures the deployment
 shape's memory behaviour, per-PC traffic included, ahead of any F2 hour. The two
 numbers only an instance can supply — the controller's own read latency
