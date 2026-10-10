@@ -710,8 +710,18 @@ staging layer is descriptors, with the old routines kept behind
    regardless of `L` (matmul_shared keeps 8 slots / 2,048 B per group even when
    only `2·n_blocks` slots are used at `num_warps < 4`), issue **`R = 16`**
    descriptors — one per group — and the term is identically zero, leaving the
-   group stride entirely to your own destination address. Descriptor issue is
-   one instruction; do not contort a layout to fold groups into one descriptor.
+   group stride entirely to your own destination address. Where the term
+   already *equals* your group stride — matmul_shared's 8-slot groups at
+   `L = 128` — one tall descriptor writes byte-for-byte what the `R = 16`
+   sequence would, and in a fetch-bound loop it is worth taking: the engine
+   walks only the head descriptor of its FIFO and starts the next only after
+   the head's last row is written (spec §4.6.2), so every descriptor boundary
+   drains the line reads in flight. The warp-specialized matmul shapes stage
+   each B round as one `{R = 64, L = 128}` descriptor for exactly this reason
+   (`mm_stage_b_single`). In an issue-bound loop the merge buys nothing and any
+   runtime shape selection it needs costs issue slots — the data-parallel
+   `matmul_legacy.c` keeps `R = 16` — so do not contort a layout to fold
+   groups.
 2. **Round-robin the descriptors over the warps** (`for (i = warp; i < n;
    i += nw)`), the same partition the SIMT passes used. It keeps per-warp
    outstanding counts and command-FIFO occupancy low, and no warp becomes a

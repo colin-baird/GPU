@@ -11,7 +11,7 @@
  * data-parallel MM_MT16 arm of matmul_legacy.c serves that M today at a 16x128
  * SM tile, but it pays two collective barriers per K-strip round and runs its
  * writeback with the array idle. This file keeps the MT16 TILE GEOMETRY EXACTLY
- * — same descriptors, same swizzle, same bytes fetched per round — widens the B
+ * — same tile layout, same swizzle, same bytes fetched per round — widens the B
  * staging region from two parities to three, and replaces the
  * barriered data-parallel loop with the role split of the warp-specialized
  * shape, so the epilog of SM tile N-1 executes inside the array window of SM
@@ -53,8 +53,9 @@
  *     (tile slots 0..3; slots 4..7 are never read), so A staging stays a single
  *     code path.
  *   - B region [4,096, 28,672): THREE 8,192-B parities at 4,096 / 12,288 /
- *     20,480, each holding one round's 64 k-rows x 128 N-bytes as FOUR
- *     {R=16, L=128, S=n} descriptors, k-tile group t at +t*2,048. B advances
+ *     20,480, each holding one round's 64 k-rows x 128 N-bytes, staged as
+ *     ONE {R=64, L=128, S=n} descriptor whose TILE group term (r>>4)*2,048
+ *     puts k-tile group t at +t*2,048 (mm_stage_b_single). B advances
  *     one parity per round, so the parity written for round r+2 is the one
  *     round r-1 read — the one-round slack that makes the full-overlap loop
  *     below sound (see ROUND-LOOP STAGING DEPTH).
@@ -154,8 +155,9 @@
  *       in-order descriptor completion (spec 5.7) makes those D exactly the
  *       newest D — so everything older, round r's staging included, has landed
  *       in the scratchpad. D is thus the descriptor count enqueued AFTER round
- *       r's, which at the top of round r is round r+1's batch alone: 4 for a
- *       B-only round, 5 when that round also opens an A super-strip. This warp
+ *       r's, which at the top of round r is round r+1's batch alone: 1 for a
+ *       B-only round (one R=64 B descriptor), 2 when that round also opens an
+ *       A super-strip. This warp
  *       is the only enqueuer and the only consumer, so no BARRIER_vis promotion
  *       is needed, and D is a compile-time literal per round flavor as the
  *       intrinsic's "i" constraint requires.
@@ -431,12 +433,13 @@ GPU_NOINLINE void mm_nw_steer(uint32_t a_base, uint32_t b_base,
                 if (kb + 64u < k) {
                     /* Round r+1's descriptors are the only ones enqueued after
                      * round r's, and in-order completion (spec 5.7) makes the
-                     * threshold exact: 4 for a B-only round, 5 when round r+1
-                     * also opens an A super-strip — which is when r is odd. */
+                     * threshold exact: 1 for a B-only round (its one R=64 B
+                     * descriptor), 2 when round r+1 also opens an A
+                     * super-strip — which is when r is odd. */
                     if ((kb & 64u) != 0u) {
-                        gpu_cp_wait_group(5);
+                        gpu_cp_wait_group(2);
                     } else {
-                        gpu_cp_wait_group(4);
+                        gpu_cp_wait_group(1);
                     }
                 } else {
                     /* Last round: nothing was enqueued after its staging, so

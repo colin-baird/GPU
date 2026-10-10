@@ -34,7 +34,7 @@
  *
  * SMEM MAP (32,768 B, EXACTLY FULL at 8 warps): two independently ping-ponged
  * regions with decoupled parities. Both regions are GROUPED so that the 8
- * tiles one staging descriptor fills occupy one contiguous 2,048-B
+ * tiles one 16-row staging group fills occupy one contiguous 2,048-B
  * run of 8 consecutive 256-B tile slots -- which, combined with the ISA's
  * intra-tile XOR row swizzle (gpu_tile_swz in gpu.h; T = (tile_base>>8)&7 =
  * the tile's index within its group here), makes every staged row
@@ -61,19 +61,40 @@
  *
  * STAGING IS COPY-ENGINE DESCRIPTORS (spec 2.7 / 4.6.2), not SIMT loads+SHSTs.
  * Every staging move this kernel makes is a plain 2D-strided read of a row-major
- * source into the SWIZZLED GROUPED TILE layout, i.e. exactly one CPASYNC TILE
- * descriptor {R rows, L row-bytes, global row stride S} per destination GROUP:
+ * source into the SWIZZLED GROUPED TILE layout, i.e. a CPASYNC TILE descriptor
+ * {R rows, L row-bytes, global row stride S} covering one or more consecutive
+ * 16-row destination GROUPS. The TILE address function places row r's group at
+ * D + (r>>4)*(L/16)*256, so the descriptor's own group stride is L*16 bytes.
+ *   R = 16 PER GROUP (the cooperative routines below). One descriptor per
+ *   group, whose group term (r>>4)*(L/16)*256 is identically zero, so the
+ *   kernel's group stride stays its own business — the SAME code covers every
+ *   n_blocks (whose groups keep the 8-slot 2,048-B stride even though only
+ *   2*n_blocks slots are used), the ragged L = 64 tail, and the MM_MT16 A
+ *   layout (groups 4,096 B apart):
  *   - A: one descriptor per 16-row M-row-group -> {R=16, L=128, S=k},
  *        source G = a_base + (m_row + 16g)*k + kb, destination D = the group's
  *        2,048-B run of 8 tile slots. A super-strip is m_t/16 such descriptors
  *        (4 at 8 warps, 2 at 1-4 warps, m_bands at MM_MT16).
  *   - B: one descriptor per 16-k-row k-tile group -> {R=16, L=N_t, S=n},
  *        source G = b_base + (kb + 16t)*n + n_col, destination D = dst + t*2048.
- *        A round is always 4 such descriptors (64 k-rows). R=16 (rather than one
- *        R=64 descriptor) is what makes the SAME code cover n_blocks < 4, whose
- *        groups keep the 8-slot 2,048-B stride even though only 2*n_blocks slots
- *        are used: with R=16 the descriptor's group term (r>>4)*(L/16)*256 is
- *        identically zero, so the kernel's group stride stays its own business.
+ *        A round is always 4 such descriptors (64 k-rows).
+ *   ONE DESCRIPTOR PER STAGING MOVE (the single-issuer routines of the
+ *   warp-specialized shapes). At L = 128 the descriptor's group stride is
+ *   8*256 = 2,048 B — exactly this map's own group stride (8 tile slots per
+ *   group) — so row r of one tall descriptor reads source row G + r*S and
+ *   lands at within-group row r&15 of group r>>4, byte-for-byte where the
+ *   (r>>4)-th R = 16 descriptor at D + (r>>4)*2048 would have put it: the tall
+ *   descriptor IS the R = 16 sequence, merged. A round's B is ONE
+ *   {R=64, L=128, S=n} (mm_stage_b_single) and a full 64-row A super-strip of
+ *   matmul_gemm.c ONE {R=64, L=128, S=k}. Merging matters for supply, not
+ *   correctness: the engine walks only the head descriptor of its FIFO and
+ *   starts the next only after the head's last row is written (spec 4.6.2),
+ *   so every descriptor boundary drains its line reads to zero. The
+ *   warp-specialized shapes are the ones whose round period the fetch bounds,
+ *   so they take the merged form; the data-parallel shape is issue-bound, and
+ *   there the merge measured a 0.1-0.7% net loss (its runtime full/tail and
+ *   n_blocks shape selection costs issue slots the refills never cost), so it
+ *   keeps R = 16.
  * The TILE address function is exactly the SIMT staging walk (MM_SIMT_STAGE
  * below) in closed form (spec 2.7.2), so the destination bytes it writes are
  * identical to the SIMT path's — the swizzle, the grouping, and the degree-1
@@ -95,12 +116,15 @@
  * rests on the barrier, not on who issued.
  *
  * RAGGED K-TAIL: K % 64 == 0 is the contract. When K % 128 == 64 the last
- * super-strip is a HALF (64 K-columns, one round), which is the SAME descriptor
- * with L = 64 instead of 128: legal (L % 16 == 0), it spans tile slots 0..3 of
- * each group (the low K-half; the high half is never read), and the engine
- * writes whole rows under its own port grant, so the tail stages at bank-
- * conflict degree 1 like everything else.
- * L is the ONLY thing that differs, so A staging is a single code path.
+ * super-strip is a HALF (64 K-columns, one round), which is the SAME per-group
+ * descriptor with L = 64 instead of 128: legal (L % 16 == 0), it spans tile
+ * slots 0..3 of each group (the low K-half; the high half is never read), and
+ * the engine writes whole rows under its own port grant, so the tail stages at
+ * bank-conflict degree 1 like everything else. In the cooperative routine L is
+ * the ONLY thing that differs, so A staging is a single code path. Its group
+ * stride (64*16 = 1,024 B) is not the map's, so a merged R = 64 tail would
+ * misplace groups 1..3: matmul_gemm.c's single-issuer A keeps four R = 16
+ * descriptors for the tail.
  *
  * SIMT-STAGING TOGGLE: building with MM_SIMT_STAGE=1 restores the original
  * cooperative load+gpu_shst staging routines verbatim (mm_stage_a /
@@ -441,8 +465,14 @@ GPU_INLINE void mm_stage_a_auto(uint32_t a_base, uint32_t m_row, uint32_t k,
 #define MM_A_GROUP_STRIDE 2048u
 #endif
 
-/* Shape word with row_bytes left at 0, to be OR-ed with the runtime L. */
+/* Shape words with row_bytes left at 0, to be OR-ed with the runtime L.
+ * MM_TILE_R16 is one 16-row group per descriptor (group term identically
+ * zero). MM_TILE_R64 covers four groups in one descriptor and is used only at
+ * L = 128, where its group term (r>>4)*(L/16)*256 = (r>>4)*2,048 is exactly
+ * the map's group stride (see the file header, ONE DESCRIPTOR PER STAGING
+ * MOVE). */
 #define MM_TILE_R16 GPU_CP_SHAPE_PACK(16u, 0u, GPU_CP_MODE_TILE)
+#define MM_TILE_R64 GPU_CP_SHAPE_PACK(64u, 0u, GPU_CP_MODE_TILE)
 
 /* Cooperative A staging: enqueue this warp's share of the m_t/16 TILE
  * descriptors that fill one A super-strip at parity base `dst`, `kb` being the
@@ -493,26 +523,19 @@ GPU_INLINE void mm_stage_b(uint32_t b_base, uint32_t n_col, uint32_t n,
 }
 
 #if MM_WARP_SPEC
-/* SINGLE-ISSUER B staging: all four TILE descriptors of one round (one per
- * 16-k-row group, 2,048 B apart), L = N_t = 128 B. The round-robin stride of
- * the cooperative mm_stage_b collapses away because a warp-specialized shape
- * has exactly one issuer, so the four descriptors are unrolled and the counter
- * loop disappears. Every warp-specialized shape stages B this way — its SM
- * tile is 128 columns wide whatever its M — so the routine lives here rather
- * than in either shape's file. NOINLINE and UNROLLED: at two call sites per
- * tile the call is free, one copy of the body is ~750 B smaller than four
- * inlined ones, and dropping the counter loop removes a branch the divergence
- * pass cannot prove uniform (its bound is reloaded from the spill arena, and
- * every load is a taint source). */
+/* SINGLE-ISSUER B staging: one round's 64 k-rows x 128 B as ONE TILE
+ * descriptor {R = 64, L = 128, S = n}, its four 16-k-row groups landing
+ * 2,048 B apart through the TILE group term (MM_TILE_R64) — byte-for-byte the
+ * four R = 16 descriptors at dst + t*2048, without the three engine refills
+ * their boundaries cost. Every warp-specialized shape stages B this way — its
+ * SM tile is 128 columns wide whatever its M — so the routine lives here
+ * rather than in either shape's file. NOINLINE: at two call sites per tile the
+ * call is free, and the descriptor's address arithmetic stays out of the
+ * round loop's register allocation. */
 GPU_NOINLINE void mm_stage_b_single(uint32_t b_base, uint32_t n_col, uint32_t n,
                                     uint32_t kb, uint32_t dst) {
-    const uint32_t g_step = n << 4;                 /* 16 k-rows */
-    gpu_cp_shape(n, MM_TILE_R16 | 128u);
-    const uint32_t g = b_base + kb * n + n_col;
-    gpu_cp_async(g, dst);
-    gpu_cp_async(g + g_step, dst + 2048u);
-    gpu_cp_async(g + 2u * g_step, dst + 4096u);
-    gpu_cp_async(g + 3u * g_step, dst + 6144u);
+    gpu_cp_shape(n, MM_TILE_R64 | 128u);
+    gpu_cp_async(b_base + kb * n + n_col, dst);
 }
 #endif  /* MM_WARP_SPEC */
 

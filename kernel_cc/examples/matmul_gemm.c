@@ -165,26 +165,32 @@
  * — see the WAR argument in the file header. Tie any change to MM_WS_ATILE. */
 #define MM_WS_ROUND_OPS 128
 
-/* Steering-warp A staging: enqueue ALL FOUR TILE descriptors of one A
- * super-strip (one per 16-row M-row-group, MM_A_GROUP_STRIDE apart). Same
- * descriptor shape as the cooperative mm_stage_a_auto — L = 128 for a full
- * super-strip, L = 64 for the ragged K%128==64 tail — with the round-robin
- * stride collapsed away because there is only one issuer. NOINLINE and
- * UNROLLED: at two call sites per tile the call is free, one copy of the body
- * is ~750 B smaller than four inlined ones, and dropping the counter loop
- * removes a branch the divergence pass cannot prove uniform (its bound is
- * reloaded from the spill arena, and every load is a taint source). */
+/* Steering-warp A staging: enqueue the descriptors of one A super-strip
+ * (four 16-row M-row-groups, MM_A_GROUP_STRIDE apart). A full super-strip
+ * (L = 128) is ONE descriptor {R = 64, L = 128, S = k}: its TILE group term
+ * (r>>4)*2,048 lands each 16-row group exactly MM_A_GROUP_STRIDE further on,
+ * byte-for-byte where the cooperative mm_stage_a_auto's per-group R = 16
+ * descriptors put it, with no engine refill between groups (see ONE
+ * DESCRIPTOR PER STAGING MOVE in mm_common.h). The ragged K%128==64 tail
+ * (L = 64, group stride 1,024 B) is the cooperative form unrolled: four
+ * {R = 16, L = 64} descriptors, one per group. The full/tail branch tests only
+ * this function's own arguments, which the divergence pass proves uniform, so
+ * it carries no SETRPC/JOIN. NOINLINE: at two call sites per tile the call is
+ * free, and the body exists once. */
 GPU_NOINLINE void mm_ws_stage_a(uint32_t a_base, uint32_t m_row, uint32_t k,
                                 uint32_t kb, uint32_t dst) {
-    const uint32_t row_bytes = gpu_select((k - kb) >> 7, 128u, 64u);
+    const uint32_t g = a_base + m_row * k + kb;
+    if ((k - kb) >> 7) {
+        gpu_cp_shape(k, MM_TILE_R64 | 128u);
+        gpu_cp_async(g, dst);
+        return;
+    }
     const uint32_t g_step = k << 4;                 /* 16 M-rows */
-    gpu_cp_shape(k, MM_TILE_R16 | row_bytes);
-    uint32_t g = a_base + m_row * k + kb;
-    uint32_t d = dst;
-    gpu_cp_async(g, d);
-    gpu_cp_async(g + g_step, d + MM_A_GROUP_STRIDE);
-    gpu_cp_async(g + 2u * g_step, d + 2u * MM_A_GROUP_STRIDE);
-    gpu_cp_async(g + 3u * g_step, d + 3u * MM_A_GROUP_STRIDE);
+    gpu_cp_shape(k, MM_TILE_R16 | 64u);
+    gpu_cp_async(g, dst);
+    gpu_cp_async(g + g_step, dst + MM_A_GROUP_STRIDE);
+    gpu_cp_async(g + 2u * g_step, dst + 2u * MM_A_GROUP_STRIDE);
+    gpu_cp_async(g + 3u * g_step, dst + 3u * MM_A_GROUP_STRIDE);
 }
 
 /* Round-0 operands of the SM tile at (m_row, n_col): super-strip 0 and the

@@ -11,6 +11,7 @@
 #include <numeric>
 #include <ostream>
 #include <stdexcept>
+#include <unistd.h>
 
 namespace gpu_sim {
 
@@ -180,7 +181,11 @@ HbmFabric::~HbmFabric() {
 std::string HbmFabric::materialize_ini() const {
     // The engine reads its ini itself; the channel count is the one field
     // the configuration owns, so a copy with that line rewritten is placed
-    // beside the engine's output.
+    // beside the engine's output. The copy is named per process: the output
+    // directory is shared by every run on the machine, and two concurrent
+    // runs rewriting one file truncate it under each other, after which the
+    // engine silently falls back to its default geometry and the timing
+    // changes (a parallel ctest or benchmark sweep is exactly that case).
     std::ifstream in(params_.ini_path);
     if (!in.is_open()) {
         throw std::invalid_argument("HbmFabric: cannot open hbm_config_path " +
@@ -188,8 +193,9 @@ std::string HbmFabric::materialize_ini() const {
     }
     std::error_code ec;
     std::filesystem::create_directories(params_.output_dir, ec);
-    const std::string out_path =
-        params_.output_dir + "/hbm_f2_" + std::to_string(params_.dram_channels) + "ch.ini";
+    const std::string out_path = params_.output_dir + "/hbm_f2_" +
+                                 std::to_string(params_.dram_channels) + "ch_pid" +
+                                 std::to_string(static_cast<long>(::getpid())) + ".ini";
     std::ofstream out(out_path);
     if (!out.is_open()) {
         throw std::runtime_error("HbmFabric: cannot write " + out_path);
@@ -218,6 +224,9 @@ void HbmFabric::build_memory_system() {
     auto wcb = [](uint64_t) {};
     mem_ = dramsim3::GetMemorySystem(ini, params_.output_dir, std::move(rcb),
                                      std::move(wcb));
+    // The engine has parsed its copy; nothing reads it again.
+    std::error_code ec;
+    std::filesystem::remove(ini, ec);
 #else
     throw std::invalid_argument(
         "HbmFabric: hbm_fabric_model=\"dramsim3\" requires -DGPU_SIM_USE_DRAMSIM3=ON");
