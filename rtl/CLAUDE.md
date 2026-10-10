@@ -6,22 +6,33 @@
 > specific authority. `rtl/AGENTS.md` is a symlink to this file, mirroring the
 > root convention.
 
-## Status: kickoff
+## Status
 
-The RTL effort is at kickoff. Items tagged **(planned)** below do not exist yet.
-If a rule references a planned tool or script, treat it as unavailable and say so
-in your report — never improvise a substitute flow. Remove each **(planned)** tag
-in the same changeset that lands the real thing. One exception now exists: the
-remote Quartus worker is live (`/resources/quartus_synthesis_worker.md`), so
-while `tools/quartus_remote.py` is still missing, direct SSH-driven Quartus runs
-ARE permitted — but only following that doc's job-directory convention, so the
-eventual wrapper can adopt them unchanged.
+The whole SM (`sm_top`) is composed and runs the end-to-end gates; the multi-SM
+`soc_top` (per-SM port splitters and links, the grid-barrier sync node) and the
+F2 custom-logic package (`rtl/cl/`) build on it. The verification harness stack —
+boundary-trace replay, lockstep cosim, the Verilated SM and CL harnesses, the
+runner RTL backend — is in place. Per-unit fit, timing and exploration-window
+status lives in `resources/project_status.md` and `/UNTESTED.md`, not here.
+
+Anything tagged **(planned)** in this file does not exist yet: treat it as
+unavailable and say so in your report — never improvise a substitute flow.
+Remove the tag in the same changeset that lands the real thing.
 
 ## What this tree is
 
-The synthesizable SystemVerilog implementation of the single-SM GPU defined by
-`/resources/gpu_architectural_spec.md`, targeting the DE-10 Nano (Cyclone V SE
-5CSEBA6, I7 speed grade) at 150 MHz.
+The synthesizable SystemVerilog implementation of the GPU defined by
+`/resources/gpu_architectural_spec.md`: the SM, the multi-SM SoC, and the AWS F2
+custom-logic wrapper. Two physical targets, with different roles:
+
+- **The single SM on the Cyclone V SE 5CSEBA6 (A6, I7) at 150 MHz** — the
+  physical authority's device. Unit probes fit there; whole-SM fits run on the
+  larger A9 of the same family, and their routing status and the A6 area gap
+  are tracked in `resources/project_status.md`.
+- **The multi-SM SoC on the AWS F2's VU47P** — the deployment platform
+  (`/resources/aws_f2_target.md`): 6 SMs, two per SLR, on the shell's 250 MHz
+  clock with the HBM side at 450 MHz. Its builds run on the F2 build host and
+  gate nothing; the local multi-SM fit target is the Vivado worker's xcku5p.
 
 **Two authorities:**
 
@@ -34,9 +45,9 @@ The synthesizable SystemVerilog implementation of the single-SM GPU defined by
   Yosys 0.67, SymbiYosys with z3/yices/boolector/bitwuzla, plus gtkwave and
   iverilog), on PATH at `/opt/oss-cad-suite/bin`.
 - **Quartus is the physical authority** — resource fit and static timing analysis,
-  run on the remote synthesis worker. The worker is **provisioned and reachable**:
-  a Quartus Prime Lite 24.1std VM with Cyclone V support, driven over SSH as
-  `quartus-vm` from the devcontainer — see
+  run on the remote synthesis worker: a Quartus Prime Lite 24.1std VM with
+  Cyclone V support, driven over SSH as `quartus-vm` through the launchers in
+  `rtl/synth/probes/` (the `quartus-fit` skill) — see
   [/resources/quartus_synthesis_worker.md](/resources/quartus_synthesis_worker.md)
   for access, the job-directory convention, and availability caveats. The geometry
   estimates in `/resources/fpga_resource_budget.md` are hypotheses; only a fit
@@ -204,19 +215,21 @@ any gate:
 
 ## Unit bring-up ladder (incremental verification before end-to-end exists)
 
-The end-to-end gates (RISC-V compliance, the bit-exact GPT-2 suite) only light up
-once the full SM and the runner RTL backend exist — they are the TOP of the
-ladder, not the foundation. Until then, every unit is verified in isolation
-against the two references that already exist: the **spec** (directed TBs + SVA)
-and the **C++ timing model** (trace replay and lockstep cosim). The sim's stage
-boundaries mirror RTL module boundaries (rule 4), which is what makes the second
-reference usable at unit granularity.
+The end-to-end gates (RISC-V compliance, the cross-backend kernel diffs, the
+bit-exact GPT-2 runs over `--rtl` / `--rtl-cl`) are the TOP of the ladder, not
+its foundation: they exercise the composed SM, and a unit bug they catch is
+expensive to localize. Every unit is therefore also verified in isolation
+against two references: the **spec** (directed TBs + SVA) and the **C++ timing
+model** (trace replay and lockstep cosim). The sim's stage boundaries mirror RTL
+module boundaries (rule 4), which is what makes the second reference usable at
+unit granularity.
 
 Every unit climbs the same five rungs. A unit is DONE when all five pass; each
 rung is mechanical, so the ladder is an agent-executable definition of done:
 
-- **L0 — lint + elaboration.** `verilator --lint-only -Wall`; Quartus Analysis &
-  Elaboration on the worker once available.
+- **L0 — lint + elaboration.** `verilator --lint-only -Wall` and the yosys
+  parse smoke (`rtl_lint_*`, `rtl_yosys_smoke_*`); Quartus Analysis &
+  Elaboration on the worker as part of the unit's first fit.
 - **L1 — spec-derived checks.** Directed TB + SVA properties written from the
   spec and `timing_discipline.md`'s boundary contract for this unit (handshake
   no-loss/no-dup, reset, X-discipline, arbitration). Authored adversarially
@@ -238,8 +251,9 @@ rung is mechanical, so the ladder is an agent-executable definition of done:
   stimulus — backpressure storms, full FIFOs, simultaneous contention the
   workloads never produce — and compares cycle by cycle.
 - **L4 — physical.** The standalone fit assertion (exact resources + Fmax in
-  isolation) on the remote worker; the unit stays `SYNTH-PENDING` until the
-  result is collected.
+  isolation) on the remote worker (`rtl/synth/probes/<unit>/expected.json`,
+  the `quartus-fit` skill); the unit stays `SYNTH-PENDING` until the result is
+  harvested.
 
 `rtl/prim/` wrappers are the exception on L2/L3: their reference is not the
 timing model but their own documented primitive semantics (wrapper artifact 4),
@@ -252,9 +266,10 @@ than pick an interpretation.
 
 **Integration repeats the ladder at cluster boundaries** — e.g., issue +
 scoreboard + operand collect as one DUT, replayed and lockstepped at the
-cluster's outer edges — with clusters growing until the full SM is the DUT. At
-that point the runner RTL backend turns on and the end-to-end gates take over as
-the standing regression.
+cluster's outer edges — up to the full SM, where the runner RTL backend and the
+end-to-end gates are the standing regression, and on to the multi-SM `soc_top`
+and the CL core (`cl_core`), whose harness smokes and soc end-to-end diffs run
+in tier 1.
 
 **The harness stack (landed):** the boundary trace capture (sim-side), the
 replay harness (`rtl/tb/replay/`), and the lockstep cosim wrapper
@@ -302,20 +317,25 @@ and what fraction of bugs do they find that nothing else did.
 
 ## Validation tiers
 
-- **Tier 1 — per-commit, local, minutes.** L0 across the tree, plus L1–L3 for
-  every unit (or cluster) the changeset touches. Full-SM integration
-  exists, and the fast RTL-backend gate subset (`rtl_e2e_compliance`,
-  `rtl_e2e_backend_diff`) is part of tier 1. Hard gate: nothing lands red.
-- **Tier 2 — asynchronous, hours, remote worker.** L4 fit assertions and the
-  full-design Quartus fit + STA on the synthesis worker
-  (`/resources/quartus_synthesis_worker.md`) — plus, on the same VM and the same
-  submit-and-poll discipline, the non-gating Vivado runs of rule 7
-  (`/resources/vivado_synthesis_worker.md`) — via `tools/quartus_remote.py`
-  **(planned — the SSH transport and worker exist today; the wrapper does not)** —
-  submit-and-poll, never block a session on it. Long Verilator runs (the
-  bit-exact GPT-2 gates, once integration reaches them) and SymbiYosys property
-  runs are also tier 2: run them when explicitly requested or nightly, not
-  per-commit.
+- **Tier 1 — per-commit, local, minutes.** All of it is ctest inside
+  `cmake --build build --target check`: L0 across the tree (including the F2
+  package's stub lint, `rtl_lint_cl_gpu_soc_sms*`), L1–L3 for every unit and
+  cluster (`rtl_tb_*`, `rtl_mutant_*`, `rtl_replay_*`, `rtl_lockstep_*`), the
+  SM / SoC / CL harness smokes (`rtl_harness_*`, `rtl_soc_*`, `rtl_cl_*`), and
+  the fast RTL-backend gate subset (`rtl_e2e_*`). Scope a
+  unit with `ctest -R '^rtl_.*<unit>'` while iterating; the full `check` is the
+  gate. Hard gate: nothing lands red.
+- **Tier 2 — asynchronous, hours, remote.** L4 fit assertions and the
+  whole-SM Quartus fit + STA on the synthesis worker via the
+  `rtl/synth/probes/` launchers and `harvest.sh` (the `quartus-fit` skill,
+  `/resources/quartus_synthesis_worker.md`); on the same VM and under the same
+  submit-and-poll discipline, the non-gating Vivado runs of rule 7 (the
+  `vivado-fit` skill); and, on the F2 build host, the non-gating HDK builds of
+  the CL package (the `f2-build` skill). Submit-and-poll; never block a session
+  on any of them. Long runs — a flagship bench's real-weights `--rtl` /
+  `--rtl-cl` arm, and the `real_long` sweeps behind `check-long` — are also
+  tier 2: run them when the user asks, never as a default gate. (The
+  synthetic-weight `*_synth_rtl*` chains are short and sit in tier 1.)
 - A change that passed tier 1 but has not yet seen tier 2 is logged in
   `/UNTESTED.md` with a `SYNTH-PENDING` tag; the next tier-2 result clears the
   entry or escalates it.
@@ -330,4 +350,6 @@ and what fraction of bugs do they find that nothing else did.
 | Vivado flow scripts or a Vivado probe added/changed | `/resources/vivado_synthesis_worker.md` (the machine and the rules) and `rtl/synth/vivado/README.md` (the probe registry); `/resources/rtl_arch.md` as for any file added or renamed |
 | Intentional cycle-level divergence from the timing model | Flag to user first; then spec, and `timing_reference_traces.md` if the reference trace was the thing that was wrong |
 | Test authoring/update pass on an RTL unit, or an RTL bug found by any gate | Append to the RTL Test-Yield Log in `resources/project_status.md` (zero-yield entries included; every bug names the gate that caught it) |
+| Quartus probe launchers, `harvest.sh`, or the worker flow changed | `/resources/quartus_synthesis_worker.md` and the `quartus-fit` skill |
+| CL package build scripts, floorplans, or the build-host recipe changed | `rtl/cl/cl_gpu_soc/README.md` and the `f2-build` skill |
 | A **(planned)** tool or harness piece lands | Remove its tag here; root `AGENTS.md` Key References if it ships a new doc |

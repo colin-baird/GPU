@@ -64,7 +64,7 @@ For each phase:
    phase fits.
 2. **Validate.** Build + regression + benchmark delta:
    - `cmake -B build && cmake --build build -j8` (must succeed)
-   - `ctest -j8` from `build/` (all tests pass)
+   - `cmake --build build --target check` (all tests pass)
    - `python3 tools/bench_compare.py --baseline <baseline-sha>` (deltas zero
      or matching the documented list)
 3. **Commit.** One phase = one commit. Bundle implementation + spec updates
@@ -81,11 +81,11 @@ Review diffs from <phase-1-parent>..HEAD. Report duplication, dead code,
 and accumulated cruft per your checklist. Report only — do not fix.
 ```
 
-The agent defaults to `sonnet`, which is fine for the periodic mid-refactor
-sweeps. **For the final pre-commit review of a large refactor, override to
-`opus` via the `model` parameter on the Agent call** — that pass is the last
-chance to catch subtle semantic-equivalence and intentional-vs-accidental
-duplication issues before the refactor ships.
+The agent runs on `opus`; `sonnet` is enough for a small periodic
+mid-refactor sweep. **For the final pre-commit review of a large refactor,
+override to `fable` via the `model` parameter on the Agent call** — that pass
+is the last chance to catch subtle semantic-equivalence and
+intentional-vs-accidental duplication issues before the refactor ships.
 
 The agent reads the range with `git log -p` / `git diff` and reports findings
 in three buckets: drift risk, dead code, API sprawl. Orchestrator decides

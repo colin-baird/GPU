@@ -4,8 +4,8 @@
 Reads the Claude Code hook payload from stdin and writes a single JSONL
 line per hook firing:
 
-  * PreToolUse        -> kind="start"  (includes full tool_input for later
-                                        classification by the summarizer)
+  * PreToolUse        -> kind="start"  (includes tool_input, long strings
+                                        clipped, for the summarizer)
   * PostToolUse       -> kind="end"
   * Stop              -> kind="stop"
   * UserPromptSubmit  -> kind="submit"
@@ -27,6 +27,22 @@ from pathlib import Path
 # logs into e.g. rtl/.claude/logs/.
 PROJECT_DIR = str(Path(__file__).resolve().parents[2])
 LOG_FILE = Path(PROJECT_DIR) / ".claude" / "logs" / "tool_timing.jsonl"
+
+
+# Long string fields (a Write's content, an Edit's old/new strings, an Agent
+# prompt) are clipped: the summarizer classifies on a command's or prompt's
+# head, and full payloads would grow the log by the size of every file written.
+MAX_FIELD_CHARS = 2000
+
+
+def _clip(value):
+    if isinstance(value, str) and len(value) > MAX_FIELD_CHARS:
+        return value[:MAX_FIELD_CHARS] + f"...[{len(value) - MAX_FIELD_CHARS} chars clipped]"
+    if isinstance(value, dict):
+        return {k: _clip(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clip(v) for v in value]
+    return value
 
 
 def main() -> int:
@@ -58,7 +74,7 @@ def main() -> int:
     if "tool_use_id" in payload:
         record["tool_use_id"] = payload["tool_use_id"]
     if kind == "start":
-        record["input"] = payload.get("tool_input", {})
+        record["input"] = _clip(payload.get("tool_input", {}))
     if kind in ("subagent_start", "subagent_stop"):
         # Dump unknown payload fields so subagent->parent linkage can be
         # discovered empirically. Inspect with:

@@ -60,7 +60,7 @@ Settle these **in the plan doc** before the first fit. Every one of them was
 needed by the scheduler campaign, and the ones settled late cost rounds.
 
 1. **Gate posture per probe.** Leaf unit: 150 MHz *hard*, standard effort,
-   `--parallel=1`. Composed cluster: resources hard, timing *informational*
+   `--parallel=1` (`QUARTUS_PARALLEL=1` in the submit script's environment). Composed cluster: resources hard, timing *informational*
    (the P23/P27/P34/P44 precedent). Write it in `expected.json`.
 2. **The cycle-identity contract.** The default lever class is
    *cycle-identical*: every TB passes unchanged in both `--x-assign` modes
@@ -140,8 +140,9 @@ that has a script.
    both X modes with the *exact* expected pass strings; the full `rtl_`
    ctest subset (`-LE real_long`). Nothing submits red.
 6. **Submit to a variant job dir** (`P43_JOB=rtl-warp-scheduler-rN` on the
-   submit script — every probe should carry this override), `--parallel=1`
-   for any number that will be compared. The submit script blocks until the
+   submit script — every probe should carry this override; add it to a
+   script that lacks one), `QUARTUS_PARALLEL=1` (→ `--parallel=1`) for any
+   number that will be compared. The submit script blocks until the
    flow returns; run it in the background and watch for the launcher's
    `.flow.done` (or its own "finished" line). Pipeline the loop: write round
    N+1's RTL while round N fits.

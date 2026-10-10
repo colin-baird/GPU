@@ -110,27 +110,38 @@ Quantized LLM inference: INT8 weights × INT8 activations with INT32 accumulatio
 
 ## Agent Definitions
 
-Agent prompts live in `.claude/agents/`. Each agent has a focused responsibility and strict boundaries on what it may and may not do.
+Agent prompts live in `.claude/agents/`; operator procedures live as skills in `.claude/skills/`. Each agent has a focused responsibility and boundaries on what it may modify. The read-only agents carry `disallowedTools: Write, Edit, NotebookEdit` in their frontmatter, so the boundary is enforced for file edits, not only stated. Each agent's frontmatter `model` is the default it is actually used at; override per call only when the task warrants it.
 
-| Agent | File | Responsibility |
-|-------|------|---------------|
-| **Implementation** | [`.claude/agents/implement.md`](.claude/agents/implement.md) | Writes code and updates the architectural spec. Does not test or benchmark. |
-| **Validation** | [`.claude/agents/validate.md`](.claude/agents/validate.md) | Builds, runs regression suite, runs benchmarks, runs A/B benchmark comparisons. For `/rtl/` changes, runs both RTL validation tiers (synchronous Verilator gates; submit-and-poll Quartus fit/STA). Reports structured results. Does not modify code. |
-| **Test Authoring** | [`.claude/agents/test-author.md`](.claude/agents/test-author.md) | Writes targeted Catch2 tests — and, for `/rtl/` changes, module testbenches and SVA properties — adversarially against the spec. Does not modify implementation code. |
-| **Consolidation Review** | [`.claude/agents/consolidation-reviewer.md`](.claude/agents/consolidation-reviewer.md) | Reads recent diffs over a git range and reports duplication, dead code, and accumulated cruft. Does not modify code. Used before final commits of large or multi-iteration changes. |
-| **Documentation Auditor** | [`.claude/agents/doc-auditor.md`](.claude/agents/doc-auditor.md) | Audits one doc section against the current code and reports severity-tagged misalignments. Read-only — returns findings, writes nothing. Dispatched by the `doc-alignment-audit` skill. |
+| Agent | File | Model | Responsibility |
+|-------|------|-------|---------------|
+| **Implementation** | [`.claude/agents/implement.md`](.claude/agents/implement.md) | opus | Writes C++, SystemVerilog and kernel_cc code and updates the docs the trigger table requires. Verifies its own work with the build plus the targeted tests and lint for what it touched. Does not author tests, run the full regression, or benchmark. |
+| **Test Authoring** | [`.claude/agents/test-author.md`](.claude/agents/test-author.md) | opus | Writes targeted Catch2 tests — and, for `/rtl/` changes, module testbenches, SVA properties and mutation arms — adversarially against the spec. Does not modify implementation code. |
+| **Consolidation Review** | [`.claude/agents/consolidation-reviewer.md`](.claude/agents/consolidation-reviewer.md) | opus | Reads diffs over a git range and reports duplication, dead code, and accumulated cruft — sim, RTL, testbenches, build files and doc prose. Read-only. Used before final commits of large or multi-iteration changes. |
+| **Adversarial Review** | [`.claude/agents/adversarial-reviewer.md`](.claude/agents/adversarial-reviewer.md) | fable | Hunts for correctness risks no mechanical gate can catch — shared sim/RTL errors, unsound invariants, cross-unit hangs, wrapper-semantics mismatches, doc claims the code does not honour — and reports each with a concrete failure scenario. Read-only. |
+| **Documentation Auditor** | [`.claude/agents/doc-auditor.md`](.claude/agents/doc-auditor.md) | opus | Audits one doc section against the current code and reports severity-tagged misalignments. Read-only — returns findings, writes nothing. Dispatched by the `doc-alignment-audit` skill. |
+
+### Running the gates
+
+There is no validation agent: the orchestrator runs the gates directly, because they are mechanical and their pass/fail needs no model judgment. Dispatch a gate run to a background sub-agent only to keep a long log out of the main context, and then ask it for the summary lines and the failures verbatim, not an interpretation.
+
+- **Build:** `cmake -B build && cmake --build build -j8`.
+- **Regression (the hard gate):** `cmake --build build --target check` — `ctest -j`, CPU count capped at 8, excludes the `real_long` label. `check-long` runs only on explicit user request and is never a gate. A single test: `ctest --test-dir build -R <name> --output-on-failure`.
+- **RTL tier 1** is ctest too, all inside `check` (the test families per ladder rung are listed in `rtl/CLAUDE.md` § Validation tiers). Scope a unit with `-R '^rtl_.*<unit>'` while iterating. If a Verilated link fails with `undefined reference to V<top>___024root___eval`, the generated class list is stale — remove the `V*.dir` directories whose `.cmake` disagrees with their `.json` and reconfigure.
+- **RTL tier 2** (asynchronous, remote, never blocks a session): the `quartus-fit` skill (the physical authority), the `vivado-fit` skill (second opinion, not a gate), the `f2-build` skill (F2 HDK builds, not a gate). A change past tier 1 without a harvested tier-2 result gets a `SYNTH-PENDING` entry in `UNTESTED.md`. RTL changes are judged on gate pass/fail, resources and Fmax, never on `bench_compare.py` cycle deltas.
+- **Benchmarks:** `bash ./tests/run_workload_benchmarks.sh --build-dir build`; A/B with `python3 tools/bench_compare.py --baseline <git-ref>` (on an uncommitted tree, clear `tools/.bench_history.db` first or the cached baseline produces phantom deltas). Consume the `RESULT` / `SUMMARY` lines.
+- Any command expected to run past ~10 minutes goes in the background (`run_in_background`, or `setsid nohup … &` for remote-flow holders); the foreground Bash cap kills it otherwise.
 
 ## Orchestration Model
 
-**Default: single-agent.** Handle user requests directly in the main conversation. Dispatch sub-agents when the task genuinely benefits from them — parallel or well-partitioned implementation, independent validation, adversarial test authoring, wide read-only audits — and shape the staffing to fit the task. There is no fixed dispatch sequence: which agents to use, in what order, at what parallelism, and with which models is a per-task judgment. The agent definitions above are the standing toolbox; their responsibility boundaries (who may modify code, who only reports) always hold.
+**Default: single-agent.** Handle user requests directly in the main conversation. Dispatch sub-agents when the task genuinely benefits from them — parallel or well-partitioned implementation, adversarial test authoring, adversarial review, wide read-only audits — and shape the staffing to fit the task. There is no fixed dispatch sequence: which agents to use, in what order, at what parallelism, and with which models is a per-task judgment. The agent definitions above are the standing toolbox; their responsibility boundaries (who may modify code, who only reports) always hold.
 
-Staffing heuristics that have worked here: cheaper models for well-specified mechanical implementation; mechanical gates (build, regression, lint) rather than model judgment for verification wherever a gate exists; the strongest model reserved for adversarial review of risks no gate can catch.
+Staffing heuristics that have worked here: cheaper models for well-specified mechanical implementation; mechanical gates (build, regression, lint) rather than model judgment for verification wherever a gate exists, and never a second model review layered over a solid mechanical gate; the strongest model (`fable`, the adversarial-reviewer) reserved for risks no gate can catch. Parallel implementers that edit overlapping trees run with `isolation: worktree` (worktrees branch from the current `HEAD`, per `worktree.baseRef` in `.claude/settings.json`).
 
 Whatever the staffing, these decision rules are non-negotiable:
 
 - **Regression hard gate.** All regressions must pass before benchmarking, before the next phase, and before any commit. A red gate means fix or revert — never proceed past it.
 - **Escalate rather than loop.** If a fix would require changing the architectural spec, redesigning an interface, or the root cause is still ambiguous after two fix attempts, escalate to the user with the failing evidence and a diagnosis — do not attempt a third fix autonomously.
-- **Consolidation review before large commits.** Before the final commit of any change that accumulated across 2+ fix iterations, ships ≥ 200 lines of net diff, or touches ≥ 5 files, dispatch the consolidation-reviewer over the change's full diff range (override its model upward for ≥ 500-line or multi-iteration work — that pass is the last chance to catch subtle semantic-equivalence issues).
+- **Consolidation review before large commits.** Before the final commit of any change that accumulated across 2+ fix iterations, ships ≥ 200 lines of net diff, or touches ≥ 5 files, dispatch the consolidation-reviewer over the change's full diff range (it runs on `opus`; override to `fable` for ≥ 500-line or multi-iteration work — that pass is the last chance to catch subtle semantic-equivalence issues).
 - **Enumerate timing claims when dispatching test-author.** For changes that make or modify timing claims (latencies, throughput/pipelining, arbitration priorities, ordering rules, stall/eligibility gates, counter increment timing), list each claim — with its spec section and the file/function holding the logic — in the dispatch prompt. A missing entry usually means a missing test. If the change makes no timing claims, say so explicitly.
 - **RTL test authoring waits for a settled microarchitecture.** For units under `/rtl/` in active microarchitectural iteration, substantial test authoring (directed L1 suites, SVA, mutation arms, lockstep models) is deferred until the unit settles (timing closed + fit harvested + sim realignment done); mechanical gates and existing collateral keep running throughout, and the unit carries an `UNTESTED.md` entry while the window is open. Every authoring/update pass — and every RTL bug found by any gate — is logged in the RTL Test-Yield Log in `resources/project_status.md`, zero-yield passes included. Full rule: `rtl/CLAUDE.md` § Test-authoring timing.
 
@@ -138,7 +149,13 @@ For **behavior-preserving multi-phase refactors** (regression-as-contract, no ne
 
 For **auditing documentation alignment** — checking the docs against the current code, either comprehensively or scoped to what changed since a git ref — follow the `doc-alignment-audit` skill (`.claude/skills/doc-alignment-audit/SKILL.md`). It dispatches read-only `doc-auditor` sub-agents, so invoke it only when the user asks to audit / validate / check doc alignment or to re-check docs after a code update. It reports findings into `audit_findings/`; it does not edit docs — resolutions are a separate, user-approved pass under the Documentation Sync rules.
 
+For **adversarial review** — a changeset whose risks are semantic rather than mechanically gated (a new invariant or contract, a cross-unit handshake, a primitive-wrapper semantics claim, a sim/RTL realignment, a soundness argument in a kernel) — dispatch the `adversarial-reviewer` with the diff range and the specific risks you want attacked. Review findings are leads, not verdicts: confirm each against the code (or with a test) before acting on it. Skip it where a mechanical gate already covers the risk.
+
+For **Quartus fits on the synthesis worker** — an L4 fit assertion, a whole-SM fit/STA, a timing- or area-campaign round, harvesting a finished fit — follow the `quartus-fit` skill (`.claude/skills/quartus-fit/SKILL.md`). Quartus on the Cyclone V is the physical authority (`rtl/CLAUDE.md` rule 7); campaigns run under `resources/rtl_timing_closure_playbook.md`.
+
 For **running RTL through Vivado on the worker VM** — a Xilinx/UltraScale fit, a second-toolchain check on some RTL, a portability check of the tree against a non-Altera synthesizer — follow the `vivado-fit` skill (`.claude/skills/vivado-fit/SKILL.md`). It is tier 2 and it is **not a gate**: Quartus on the Cyclone V A6 remains the physical authority (`rtl/CLAUDE.md` rule 7), and a Vivado result closes nothing. The machine and its rules are `resources/vivado_synthesis_worker.md`.
+
+For **F2 builds of the multi-SM custom-logic package** (`rtl/cl/cl_gpu_soc/` through the AWS HDK on the F2 build host) — follow the `f2-build` skill (`.claude/skills/f2-build/SKILL.md`). It is not a gate, and the build host is billed while running: start it only for a task that needs it, and stop it before the session ends.
 
 The rules below (documentation verification, commit ownership, doc sync) apply regardless of staffing — direct work and sub-agent work alike.
 
@@ -183,6 +200,15 @@ Each kind of content has exactly one home: architecture → `gpu_architectural_s
 | `resources/refactor_workflow.md` | Phased checklist for behavior-preserving multi-step refactors | Orchestrator |
 | `resources/rtl_timing_closure_playbook.md` | Repeatable procedure for RTL timing-closure campaigns: contract, round loop, report census, lever taxonomy, pivot triggers, staffing, failure modes | Orchestrator |
 | `resources/kernel_cc_programming_model.md` | Writing kernels in CUDA-flavored C/C++ (the kernel_cc frontend): intrinsics, residual uniformity contract, ABI, `add_gpu_kernel()`, performance levers | Implementation agent (writes); orchestrator (verifies) |
+| `resources/timing_discipline.md` | Cross-stage signaling discipline and the per-boundary inventory | Implementation agent (writes); orchestrator (verifies) |
+| `resources/timing_reference_traces.md` | Clean-room hand-calculated cycle traces derived from the spec | Orchestrator (re-derived from the spec, never from sim output) |
+| `resources/cpp_coding_standard.md`, `resources/rtl_coding_standard.md` | C++ and SystemVerilog style rules | Orchestrator |
+| `rtl/CLAUDE.md` | The RTL tree contract: authorities, wrapper discipline, bring-up ladder, validation tiers, RTL doc triggers | Orchestrator |
+| `resources/rtl_arch.md` | Every file in `/rtl/`: contract points, sim mirror, fit status, `.f`/CMake conventions | Implementation agent (writes); orchestrator (verifies) |
+| `resources/fpga_resource_budget.md` | M10K/DSP ledger for the `rtl/prim/` wrappers (estimate → fit-confirmed) | Implementation agent (writes); orchestrator (verifies) |
+| `resources/quartus_synthesis_worker.md`, `resources/vivado_synthesis_worker.md`, `rtl/synth/vivado/README.md` | The synthesis worker VM, its two toolchains, and the Vivado probe registry | Orchestrator |
+| `resources/aws_f2_target.md`, `rtl/cl/cl_gpu_soc/README.md` | The F2 platform, memory mapping and roofline; the CL package | Orchestrator |
+| `.claude/agents/*.md`, `.claude/skills/*/SKILL.md` | Agent definitions and operator procedures | Orchestrator |
 | `README.md` | Quick-start reference: features, layout, build, run, test, benchmark instructions | Orchestrator |
 | `AGENTS.md` | Project context, agent definitions, orchestration workflow, documentation rules | Orchestrator |
 | `UNTESTED.md` | Changes that passed regression but lack targeted test coverage | Orchestrator |
@@ -200,7 +226,7 @@ Each kind of content has exactly one home: architecture → `gpu_architectural_s
 | New feature or capability visible to users (new CLI flags, new execution mode, new benchmark) | `README.md`, `resources/onboarding.md` if it affects workflow |
 | New documentation artifact created | `AGENTS.md` Key References |
 | Any change under `/rtl/` | The RTL trigger additions in `/rtl/CLAUDE.md` apply **in addition to** this table (spec for architectural behavior, `fpga_resource_budget.md` for `rtl/prim/` wrapper changes, `SYNTH-PENDING` entries in `UNTESTED.md` for changes awaiting a Quartus fit) |
-| Agent prompt or workflow rule changed | `AGENTS.md` |
+| Agent prompt or workflow rule changed | `AGENTS.md` (the agent table and orchestration rules); a script, flag or path an agent or skill cites changed → that agent/skill file |
 | New cross-stage accessor in the timing model | Lint passes (`tools/lint_timing_naming.py`, enforced via CTest target `timing_naming_lint`); signal diagram snapshot remains green (`signal_diagram_ast_snapshot`) |
 | Change kept without targeted tests | Add entry to `UNTESTED.md` |
 | Targeted tests committed for a logged change | Remove entry from `UNTESTED.md` |

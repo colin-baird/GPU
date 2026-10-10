@@ -4,9 +4,11 @@ The remote machine that serves as the **physical authority** for the RTL effort
 (`/rtl/CLAUDE.md` — resource fit and static timing analysis). It is a Quartus
 installation reachable over SSH from the devcontainer; this document is the
 operator reference for what it is, how access is provisioned, and how to drive
-it. The submit-and-poll wrapper `tools/quartus_remote.py` and the fit-report
-comparator `tools/quartus_compare.py` remain **(planned)** — when they land they
-will be thin clients of the transport described here, and this doc stays the
+it. The submit-and-poll launchers are the per-probe scripts in
+`rtl/synth/probes/` (`submit_<unit>.sh` over `submit_common.sh`, with
+`harvest.sh` and `worker_status.sh`), and the fit-report comparator is
+`tools/quartus_compare.py`; both are clients of the transport described here.
+The operator procedure is the `quartus-fit` skill; this doc stays the
 reference for the machine itself.
 
 ## What the worker is
@@ -303,7 +305,8 @@ in core placement; 1.66× at four threads on this VM).
 
 ## Relationship to the RTL validation tiers
 
-This transport is what `/rtl/CLAUDE.md` tier 2 runs on. The standing rule there
-still applies: the canonical tier-2 entry point is `tools/quartus_remote.py`
-**(planned)**; until it exists, remote Quartus runs are ad-hoc and should follow
-the job-directory convention above so the wrapper can adopt them unchanged.
+This transport is what `/rtl/CLAUDE.md` tier 2 runs on. The tier-2 entry
+points are the `rtl/synth/probes/submit_*.sh` launchers and `harvest.sh`,
+driven per the `quartus-fit` skill; a new probe copies the closest launcher
+and keeps the job-directory convention above, rather than invoking Quartus
+over SSH by hand.

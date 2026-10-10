@@ -1,6 +1,9 @@
-{ 
+{
     "plansDirectory": "./project-plans",
     "attribution": {
         "commit": ""
+    },
+    "worktree": {
+        "baseRef": "head"
     }
- }
+}

@@ -46,7 +46,7 @@ Treat the result as "docs that definitely touch this." Then **expand by judgment
 ### 1. Resolve scope
 
 - **Targeted:** run the git commands above. Produce a list of `(doc, section, code files)` audit units covering every doc plausibly affected by the change. When uncertain whether a doc is affected, **include it** — over-selection costs an extra auditor; under-selection silently misses drift. State in your plan which docs you pulled in and why (e.g. "`timing_discipline.md` because `sim/src/timing/*.cpp` changed").
-- **Comprehensive:** the audit units are every section of every doc in the registry below.
+- **Comprehensive:** the audit units are every section of every doc in the `CLAUDE.md` Document registry (which includes the RTL docs, `rtl/CLAUDE.md`, and the agent and skill files).
 
 Map code areas to docs using `CLAUDE.md`'s registry/trigger table. As a rule of thumb for this repo:
 
@@ -60,6 +60,15 @@ Map code areas to docs using `CLAUDE.md`'s registry/trigger table. As a rule of 
 | `runner/**`, new flags, new modes | `perf_sim_arch.md`, `README.md`, `resources/onboarding.md` |
 | new/removed top-level dir, new tool | `AGENTS.md`, `README.md`, `resources/onboarding.md` |
 | `sim/tests/**`, `tests/**` | `perf_sim_arch.md` (Tests table) |
+| `rtl/**` (any file added/removed/renamed/re-scoped, `.f` lists, `rtl/CMakeLists.txt`) | `rtl_arch.md`, `rtl/CLAUDE.md` (layout, ladder, tiers) |
+| `rtl/core/**` behavior or interfaces | `gpu_architectural_spec.md` (the section the unit implements — check its sim-only / RTL-only disclaimers), `timing_discipline.md` |
+| `rtl/prim/**` | `fpga_resource_budget.md`, `rtl_arch.md`, `rtl_coding_standard.md` (wrapper conventions) |
+| `rtl/synth/probes/**`, `tools/quartus_compare.py` | `quartus_synthesis_worker.md`, `rtl_timing_closure_playbook.md`, the `quartus-fit` skill |
+| `rtl/synth/vivado/**` | `vivado_synthesis_worker.md`, `rtl/synth/vivado/README.md`, the `vivado-fit` skill |
+| `rtl/cl/**`, the `hbm_f2` backend, multi-SM sim | `aws_f2_target.md`, `rtl/cl/cl_gpu_soc/README.md`, the `f2-build` skill, spec §5.6 / §9.3 |
+| `kernel_cc/**`, `tests/*_cc/**`, toolchain passes in `tools/` | `kernel_cc_programming_model.md`, `README.md` (bench list) |
+| any measured number, verdict or status claim touched | `resources/project_status.md`, `UNTESTED.md` |
+| `.claude/agents/**`, `.claude/skills/**`, scripts or flags they cite | the agent/skill files themselves, `AGENTS.md` agent table |
 
 ### 2. Partition into audit units
 
@@ -112,4 +121,4 @@ Summarize to the user: counts by severity, the highest-impact items, and what's 
 
 ## Not in scope (deferred)
 
-CI gating, git hooks, and machine-readable (`findings.json`) output are intentionally **not** part of this skill. If unattended/CI enforcement is ever wanted, the natural graduation is a Workflow script that encodes this same partition→dispatch→synthesize shape with schema'd outputs and exit codes — this skill is the spec it would implement. Until then, this is an on-demand, human-in-the-loop capability.
+CI gating, git hooks, and machine-readable (`findings.json`) output are intentionally **not** part of this skill. If unattended or very wide enforcement is ever wanted, the natural graduation is a Workflow tool script (it requires the user's explicit opt-in to multi-agent orchestration) that encodes this same partition→dispatch→synthesize shape with schema'd outputs — this skill is the spec it would implement. Until then, this is an on-demand, human-in-the-loop capability.

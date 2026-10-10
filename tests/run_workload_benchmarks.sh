@@ -19,7 +19,7 @@ usage() {
 Usage: ./tests/run_workload_benchmarks.sh [--build-dir <dir>] [--bench <name>]... [--fixed-memory] [--jobs <N>] [-- <benchmark args>...]
 
 Runs the canonical workload benchmark suite and emits structured RESULT lines
-for the validation agent to summarize.
+for automation and gate runs to summarize.
 
 By default the suite runs against the DRAMSim3 backend with the DE-10 Nano
 DDR3-800 config (sim/configs/dram/DDR3_4Gb_x16_800.ini). Pass --fixed-memory
@@ -179,7 +179,7 @@ fi
 # report is assembled from it afterwards in benchmark_specs order, so the
 # RESULT / BEGIN_RAW / SUMMARY stream is byte-identical to the serial sweep's
 # regardless of who finishes first. Consumers (tools/bench_compare.py, the
-# validation agent) parse that order.
+# gate-running automation) parse that order.
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/workload_bench.XXXXXX")"
 cleanup() { rm -rf "$work_dir"; }
 trap cleanup EXIT

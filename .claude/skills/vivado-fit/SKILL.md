@@ -12,8 +12,10 @@ which is the authority for anything this file does not answer.
 
 ## Know this before you start
 
-- **This is tier 2 and it is not a gate.** Quartus on the DE-10 Nano's Cyclone V
-  A6 is the project's physical authority (`rtl/CLAUDE.md`). A Vivado result
+- **This is tier 2 and it is not a gate.** Quartus on the Cyclone V A6 is the
+  RTL tree's single-SM physical authority (`rtl/CLAUDE.md` rule 7; the
+  `quartus-fit` skill). F2 builds of the multi-SM package on the VU47P are a
+  different flow on a different host (the `f2-build` skill). A Vivado result
   closes nothing, unblocks nothing, and never supersedes a Quartus number. What
   it answers is portability and mapping: does this RTL read and route under a
   second synthesizer, and did anything land in a BRAM/DSP/SRL that should not
