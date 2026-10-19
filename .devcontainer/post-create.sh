@@ -40,6 +40,19 @@ SSHCFG
   chmod 600 /home/dev/.ssh/config
 fi
 
+# Claude desktop app SSH access (see the "SSH server" block in the Dockerfile).
+# The host key and the desktop client's public key live on the host under
+# ~/.claude-state/gpu-sim/sshd, bind-mounted read-only at ~/.sshd-host. sshd
+# requires a root-owned 0600 host key and a user-owned authorized_keys, which
+# the mount cannot provide, so install copies. The client private key stays on
+# the host (~/.claude-state/gpu-sim/desktop-client).
+if [ -d /home/dev/.sshd-host ]; then
+  sudo install -o root -g root -m 600 /home/dev/.sshd-host/ssh_host_ed25519_key /etc/ssh/ssh_host_ed25519_key
+  mkdir -p /home/dev/.ssh
+  chmod 700 /home/dev/.ssh
+  install -m 600 /home/dev/.sshd-host/authorized_keys /home/dev/.ssh/authorized_keys
+fi
+
 # Build the simulator.
 rm -rf build
 cmake -B build

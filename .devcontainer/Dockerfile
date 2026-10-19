@@ -34,9 +34,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # compiler headers.
 # openssh-client/rsync: drive Quartus synthesis on the Parallels VM as a remote
 # build server (see .devcontainer/post-create.sh for the ~/.ssh setup).
+# openssh-server: lets the Claude desktop app run sessions inside this container
+# as an SSH environment (see the "SSH server" block at the end of this file).
 RUN apt-get update && apt-get install -y --no-install-recommends \
   build-essential \
   openssh-client \
+  openssh-server \
   rsync \
   clang-18 \
   cmake \
@@ -130,3 +133,24 @@ RUN curl -fsSL https://bun.sh/install | bash && \
   printf '#!/usr/bin/env bash\nexec bun run "$HOME/.bun/install/global/node_modules/ccusage/dist/cli.js" "$@"\n' \
     > /home/$USERNAME/.bun/bin/ccusage && \
   chmod +x /home/$USERNAME/.bun/bin/ccusage
+
+# --- SSH server for the Claude desktop app ---
+# Nothing listens on a port: the host's ~/.ssh/config entry (gpu-devcontainer)
+# uses a ProxyCommand that runs `sshd -i` through `docker exec`, one sshd per
+# connection. The package-generated host keys are deleted; post-create.sh
+# installs a host-persisted key instead so known_hosts survives rebuilds.
+# sshd hands sessions a clean environment, not the image ENV, so the toolchain
+# variables above are copied into /etc/environment (read by pam_env).
+# CLAUDE_CONFIG_DIR comes from devcontainer.json's containerEnv, which the
+# build cannot see, so it is written literally; without it Claude reads
+# ~/.claude.json instead of the bind-mounted ~/.claude/.claude.json.
+USER root
+RUN mkdir -p /run/sshd && rm -f /etc/ssh/ssh_host_* && \
+  printf 'HostKey /etc/ssh/ssh_host_ed25519_key\nAllowUsers %s\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n' \
+    "$USERNAME" > /etc/ssh/sshd_config.d/devcontainer.conf && \
+  { for v in PATH LIBCLANG_LIBRARY_PATH CLANG_RESOURCE_DIR BUN_INSTALL DEVCONTAINER TZ SHELL EDITOR VISUAL; do \
+      printf '%s="%s"\n' "$v" "$(printenv "$v")"; \
+    done; \
+    printf 'CLAUDE_CONFIG_DIR="/home/%s/.claude"\n' "$USERNAME"; \
+  } > /etc/environment
+USER $USERNAME
