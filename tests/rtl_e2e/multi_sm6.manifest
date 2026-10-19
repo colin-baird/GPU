@@ -1,0 +1,32 @@
+# Multi-SM RTL differential manifest, six SMs — the deployment shape
+# (resources/aws_f2_target.md). multi_sm.manifest's format and posture, run by
+# rtl_e2e_soc6_diff (the functional-only epoch-rotation golden against the
+# six-SM Verilated machine) and by rtl_e2e_soc6_timing_diff /
+# rtl_e2e_soc6_hbm_diff (the same golden against perf_sim's lockstep six-SM
+# timing machine over fixed-latency channels and over the F2 HBM fabric).
+#
+# Most entries run 8 warps per SM, so the SM-global warp index crt0 keys the
+# stack arenas on reaches 47 — six SMs' worth of arenas live at once, far past
+# the eight a single SM uses. Every kernel reads its shape from the identity
+# CSRs, so these are the 2-SM manifest's ELFs with shape-scaled arguments.
+
+# The partition kernel at 6 x 8: 48 rows (one per gwarp), so the 4 KB input
+# images are each loaded twice to fill the 6 KB bands. OUT = 48 rows x 128 B
+# + 48 witness words.
+name=multi_sm6_partition  elf=${BUILD_DIR}/tests/rtl_e2e/multi_sm_partition_kernel.elf  warps=8  sms=6  args=0x100000,0x102000,0x104000,48  data=${MANIFEST_DIR}/data/multi_sm_a.bin@0x100000 data=${MANIFEST_DIR}/data/multi_sm_a.bin@0x101000 data=${MANIFEST_DIR}/data/multi_sm_b.bin@0x102000 data=${MANIFEST_DIR}/data/multi_sm_b.bin@0x103000  dump=0x104000:0x18C0
+
+# The GBARRIER kernel at 6 x 8 and 6 x 4 (rows = 48 and 24, a multiple of
+# NS * NW): two releases of a six-way join, each epoch reading the NEXT SM's
+# band — the rotation wraps from SM 5 to SM 0.
+name=multi_sm6_gbar  elf=${BUILD_DIR}/tests/rtl_e2e/multi_sm_gbar_kernel.elf  warps=8  sms=6  args=0x110000,0x112000,0x114000,0x116000,48  dump=0x112000:0x1800 dump=0x114000:0x1800
+name=multi_sm6_gbar_w4  elf=${BUILD_DIR}/tests/rtl_e2e/multi_sm_gbar_kernel.elf  warps=4  sms=6  args=0x110000,0x112000,0x114000,0x116000,24  dump=0x112000:0xC00 dump=0x114000:0xC00
+
+# The port-splitter stress kernel at 6 x 8: its contract is 128 rows per SM,
+# so 768 rows (96 KB per region); P/Q/R are spaced 128 KB apart.
+name=multi_sm6_split  elf=${BUILD_DIR}/tests/rtl_e2e/multi_sm_split_kernel.elf  warps=8  sms=6  args=0x140000,0x160000,0x180000,768  dump=0x160000:0x18000 dump=0x180000:0x18000
+
+# The exchange kernel at 6 x 8 (48 gwarps: C is 96 KB) and 6 x 4 (24 gwarps).
+# Six SMs' byte shares interleave in every Y line (byte b is SM b % 6's), and
+# every all-gather folds six SMs' lines.
+name=multi_sm6_exchange  elf=${BUILD_DIR}/tests/rtl_e2e/multi_sm_exchange_kernel.elf  warps=8  sms=6  args=0x200000,0x210000,0x238000  data=${MANIFEST_DIR}/data/multi_sm_a.bin@0x200000 data=${MANIFEST_DIR}/data/multi_sm_b.bin@0x201000  dump=0x210000:0x18000 dump=0x238000:0x8000
+name=multi_sm6_exchange_w4  elf=${BUILD_DIR}/tests/rtl_e2e/multi_sm_exchange_kernel.elf  warps=4  sms=6  args=0x200000,0x210000,0x238000  data=${MANIFEST_DIR}/data/multi_sm_a.bin@0x200000 data=${MANIFEST_DIR}/data/multi_sm_b.bin@0x201000  dump=0x210000:0xC000 dump=0x238000:0x8000

@@ -3,19 +3,24 @@
 # RTL end-to-end differential driver.
 #
 # Runs every manifest entry once per backend with byte-identical command lines
-# -- apart from --backend and the dump destinations -- and compares the named
-# external-memory regions byte for byte. The regions, not the cycle counts, are
-# the verdict: cycles are reported as context only.
+# -- apart from --backend, the dump destinations and any per-side --extra-a /
+# --extra-b arguments -- and compares the named external-memory regions byte
+# for byte. The regions, not the cycle counts, are the verdict: cycles are
+# reported as context only.
 #
 # Usage:
 #   run_kernel_diff.sh --build-dir <dir> [--manifest <file>]
 #                      [--backend-a <name>] [--backend-b <name>]
+#                      [--extra-a <arg>]... [--extra-b <arg>]...
 #                      [--test <name>]... [--keep-temp]
 #
 # Defaults: --backend-a perf_sim, --backend-b rtl, the manifest beside this
 # script. Passing --backend-b perf_sim is SELF-CHECK mode: the same backend on
 # both sides, which validates the harness (and the programs) with no RTL
-# backend present.
+# backend present. --extra-a / --extra-b append one runner argument to that
+# side's command line only (repeatable), which is how one backend is diffed
+# against itself under different flags -- e.g. perf_sim --functional-only, the
+# multi-SM epoch-rotation golden, against perf_sim's lockstep timing machine.
 #
 # Output is machine-readable:
 #   RESULT name=<n> status=<pass|fail|missing> backend_a=<a> backend_b=<b> \
@@ -39,11 +44,12 @@ backend_a="perf_sim"
 backend_b="rtl"
 keep_temp=0
 declare -a filters=()
+declare -a extra_a=() extra_b=()
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
-    sed -n '3,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '3,37p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -56,6 +62,10 @@ while [[ $# -gt 0 ]]; do
         --backend-a=*) backend_a="${1#*=}"; shift ;;
         --backend-b)  backend_b="$2"; shift 2 ;;
         --backend-b=*) backend_b="${1#*=}"; shift ;;
+        --extra-a)    extra_a+=("$2"); shift 2 ;;
+        --extra-a=*)  extra_a+=("${1#*=}"); shift ;;
+        --extra-b)    extra_b+=("$2"); shift 2 ;;
+        --extra-b=*)  extra_b+=("${1#*=}"); shift ;;
         --test)       filters+=("$2"); shift 2 ;;
         --test=*)     filters+=("${1#*=}"); shift ;;
         --keep-temp)  keep_temp=1; shift ;;
@@ -149,13 +159,13 @@ run_entry() {
     fi
 
     # The command line both backends share, built once so the only difference
-    # between the two invocations is --backend and the dump destinations.
+    # between the two invocations is --backend, the dump destinations and any
+    # --extra-a / --extra-b arguments.
     local -a common=("$elf" "--num-warps=$(to_decimal "$warps")"
                      "--max-cycles=$(to_decimal "$max_cycles")")
-    # Multi-SM entries only: both backends take the same --num-sms, so the
-    # perf_sim side runs its lockstep multi-SM machine against the rtl_soc
-    # side's concurrent Verilated one; the first "Total cycles:" line each
-    # prints is its machine's wall clock.
+    # Multi-SM entries only: both backends take the same --num-sms. The cycle
+    # fields are context, not compared: each side's first "Total cycles:"
+    # line, or na on a --functional-only side, which prints none.
     [[ -z "$sms" ]] || common+=("--num-sms=$(to_decimal "$sms")")
     local i=0
     local a
@@ -171,8 +181,15 @@ run_entry() {
     local -a codes=() outs=() cycles=() cycles_adj=()
     local side backend
     for side in a b; do
-        if [[ "$side" == "a" ]]; then backend="$backend_a"; else backend="$backend_b"; fi
-        local -a cmd=("$runner" "${common[@]}" "--backend=${backend}")
+        local -a cmd=("$runner" "${common[@]}")
+        if [[ "$side" == "a" ]]; then
+            backend="$backend_a"
+            cmd+=(${extra_a[@]+"${extra_a[@]}"})
+        else
+            backend="$backend_b"
+            cmd+=(${extra_b[@]+"${extra_b[@]}"})
+        fi
+        cmd+=("--backend=${backend}")
         local k=0
         local region
         for region in "${_dumps[@]}"; do

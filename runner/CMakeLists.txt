@@ -1,14 +1,21 @@
 cmake_minimum_required(VERSION 3.16)
 
-# Runner library (backend abstraction + concrete backends)
-add_library(runner_lib
-    src/backend.cpp
+# The perf_sim backend and the memory-dump face: everything the runner needs
+# that does not ride on a Verilated harness, so a simulator test can link the
+# backend without building the RTL machines.
+add_library(runner_perf_sim
     src/memory_dump.cpp
     src/backends/perf_sim_backend.cpp
 )
+target_include_directories(runner_perf_sim PUBLIC include)
+target_link_libraries(runner_perf_sim PUBLIC gpu_sim_lib)
 
-target_include_directories(runner_lib PUBLIC include)
-target_link_libraries(runner_lib PUBLIC gpu_sim_lib)
+# Runner library (backend abstraction + the RTL backends)
+add_library(runner_lib
+    src/backend.cpp
+)
+
+target_link_libraries(runner_lib PUBLIC runner_perf_sim)
 
 # The RTL backend rides on the Verilated full-SM harness, which
 # rtl/harness/sm_top builds only when Verilator is present. Without it the
@@ -31,6 +38,12 @@ if(TARGET soc_top_harness)
     target_sources(runner_lib PRIVATE src/backends/rtl_soc_backend.cpp)
     target_compile_definitions(runner_lib PRIVATE RUNNER_HAVE_RTL_SOC_BACKEND)
     target_link_libraries(runner_lib PRIVATE soc_top_harness)
+    # The six-SM elaboration rides beside it under its own Vsoc_top6 prefix;
+    # the backend picks the machine whose count --num-sms names.
+    if(TARGET soc_top6_harness)
+        target_compile_definitions(runner_lib PRIVATE RUNNER_HAVE_RTL_SOC6_BACKEND)
+        target_link_libraries(runner_lib PRIVATE soc_top6_harness)
+    endif()
 endif()
 
 # Main executable

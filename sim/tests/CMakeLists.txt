@@ -129,13 +129,9 @@ endif()
 
 # Reset-versus-launch state (spec sec 6.6). Drives the host-side launch
 # sequencer (tests/common/launch_sequencer.h) and the perf_sim backend's
-# multi-SM epoch rotation and lockstep machine. The backend's two sources are
-# compiled in directly rather than linking runner_lib, which carries the
-# Verilated SM and soc harnesses this test does not need.
+# multi-SM epoch rotation and lockstep machine (runner_perf_sim: the backend
+# without the Verilated harnesses).
 add_gpu_test(test_launch_state test_launch_state.cpp)
-target_sources(test_launch_state PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../runner/src/backends/perf_sim_backend.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../runner/src/memory_dump.cpp)
+target_link_libraries(test_launch_state PRIVATE runner_perf_sim)
 target_include_directories(test_launch_state PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../tests/common
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../runner/include)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../tests/common)

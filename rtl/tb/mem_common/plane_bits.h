@@ -3,16 +3,17 @@
 // rather than scalars.
 //
 // Verilator gives a packed port one of two shapes depending on its width: a
-// scalar integer up to 64 bits, or a word array (`VlWide`) above that. A
-// consumer slicing per-port fields out of such a port needs both forms, and
-// which one it gets is a width accident of the elaborated geometry — so the
-// two live side by side here and a caller picks by the port's storage, not by
-// what the field means.
+// scalar integer up to 64 bits, or a word array (`VlWide`) above that. Which
+// one a port gets is a width accident of the elaborated geometry, so a reader
+// whose geometry varies calls `plane_bits`, which picks the form from the
+// port's C++ type at compile time. The two forms underneath stay callable on
+// their own for a consumer that holds a raw word pointer or writes a field.
 //
 // Header-only and testbench-only; nothing here is ever synthesized.
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 namespace rtl_tb {
 
@@ -38,6 +39,17 @@ void set_scalar(T& port, uint32_t lsb, uint32_t width, uint64_t v) {
     const uint64_t m = ((width >= 64) ? ~0ull : ((1ull << width) - 1ull)) << lsb;
     port = static_cast<T>((static_cast<uint64_t>(port) & ~m) |
                           ((v << lsb) & m));
+}
+
+// A field of up to 64 bits of a packed port, whatever storage Verilator gave
+// it: a scalar is shifted whole, a word array is read through its words.
+template <typename Plane>
+uint64_t plane_bits(const Plane& plane, uint32_t lsb, uint32_t width) {
+    if constexpr (std::is_integral_v<Plane>) {
+        return get_scalar(plane, lsb, width);
+    } else {
+        return get_bits(plane.data(), lsb, width);
+    }
 }
 
 }  // namespace rtl_tb

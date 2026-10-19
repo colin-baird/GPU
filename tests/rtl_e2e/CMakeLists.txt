@@ -55,15 +55,22 @@ endforeach()
 
 add_custom_target(rtl_e2e_programs ALL DEPENDS ${RTL_E2E_ELFS})
 
+# Every memory-image differential runs through run_kernel_diff.sh against this
+# build; the arguments after the test name pick the manifest and the backends.
+function(add_kernel_diff_test name)
+    add_test(NAME ${name}
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/run_kernel_diff.sh
+                     --build-dir ${CMAKE_BINARY_DIR}
+                     ${ARGN})
+endfunction()
+
 # Self-check mode: perf_sim on both sides of the differential. It proves the
 # harness, the manifest and the programs themselves -- every entry runs clean
 # and every dumped region is non-empty -- with no RTL backend present. The same
 # driver takes --backend-b rtl once that backend lands.
-add_test(NAME rtl_e2e_self_check
-         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/run_kernel_diff.sh
-                 --build-dir ${CMAKE_BINARY_DIR}
-                 --backend-a perf_sim
-                 --backend-b perf_sim)
+add_kernel_diff_test(rtl_e2e_self_check
+    --backend-a perf_sim
+    --backend-b perf_sim)
 
 # The issue-stream differential's self-check: perf_sim on both sides through
 # run_issue_diff.sh and tools/issue_stream_diff.py must report zero divergence
@@ -82,11 +89,9 @@ add_test(NAME rtl_e2e_issue_diff_self_check
 # WHOLE manifest — every bring-up program byte-compared between the timing
 # model and the Verilated SM. This is the gate the whole tree exists for.
 if(TARGET sm_top_harness)
-    add_test(NAME rtl_e2e_backend_diff
-             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/run_kernel_diff.sh
-                     --build-dir ${CMAKE_BINARY_DIR}
-                     --backend-a perf_sim
-                     --backend-b rtl)
+    add_kernel_diff_test(rtl_e2e_backend_diff
+        --backend-a perf_sim
+        --backend-b rtl)
 
     # The scratchpad-geometry refusal: the DUT elaborates §5.7's scratchpad
     # as a package constant, so a config naming another size (or bank count)
@@ -111,47 +116,72 @@ if(TARGET sm_top_harness)
                      --sim=$<TARGET_FILE:gpu_sim>)
 endif()
 
-# ---- the multi-SM differential (multi_sm.manifest, `sms=` entries) ----------
-# The kernel is kernel_cc (the target benchmark language), built through
-# add_gpu_kernel; its ELF lands beside the .S programs' in this binary dir.
+# ---- the multi-SM differentials (multi_sm*.manifest, `sms=` entries) --------
+# The kernels are kernel_cc (the target benchmark language), built through
+# add_gpu_kernel; their ELFs land beside the .S programs' in this binary dir.
+# One ELF per kernel serves every SM count: the shape is read from the
+# sm_id / num_sms / num_warps CSRs, and the manifests pick it.
+set(RTL_E2E_MULTI_SM_KERNELS
+    multi_sm_partition
+    multi_sm_gbar
+    multi_sm_split
+    multi_sm_exchange)
+
 include(${CMAKE_SOURCE_DIR}/kernel_cc/cmake/AddGpuKernel.cmake OPTIONAL)
 if(COMMAND add_gpu_kernel)
-    add_gpu_kernel(multi_sm_partition_kernel
-        SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/kernels/multi_sm_partition.c)
-    add_gpu_kernel(multi_sm_gbar_kernel
-        SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/kernels/multi_sm_gbar.c)
-    add_gpu_kernel(multi_sm_split_kernel
-        SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/kernels/multi_sm_split.c)
-endif()
+    foreach(kernel IN LISTS RTL_E2E_MULTI_SM_KERNELS)
+        add_gpu_kernel(${kernel}_kernel
+            SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/kernels/${kernel}.c)
+        # Built with the .S programs (add_gpu_kernel targets are not ALL).
+        add_dependencies(rtl_e2e_programs ${kernel}_kernel)
+    endforeach()
 
-if(TARGET multi_sm_partition_kernel)
-    # Built with the .S programs (add_gpu_kernel targets are not ALL).
-    add_dependencies(rtl_e2e_programs multi_sm_partition_kernel)
-    if(TARGET multi_sm_gbar_kernel)
-        add_dependencies(rtl_e2e_programs multi_sm_gbar_kernel)
-    endif()
-    if(TARGET multi_sm_split_kernel)
-        add_dependencies(rtl_e2e_programs multi_sm_split_kernel)
-    endif()
+    set(_multi_sm2 ${CMAKE_CURRENT_SOURCE_DIR}/multi_sm.manifest)
+    set(_multi_sm6 ${CMAKE_CURRENT_SOURCE_DIR}/multi_sm6.manifest)
 
-    # Self-check: perf_sim's sequential per-SM slices against themselves —
-    # proves the manifest, the kernel and the slice loop with no Verilator.
-    add_test(NAME rtl_e2e_soc_self_check
-             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/run_kernel_diff.sh
-                     --build-dir ${CMAKE_BINARY_DIR}
-                     --manifest ${CMAKE_CURRENT_SOURCE_DIR}/multi_sm.manifest
-                     --backend-a perf_sim
-                     --backend-b perf_sim)
+    # The timing machine against the memory-image golden, 2 SMs, no
+    # Verilator: perf_sim --functional-only runs the SMs as sequential
+    # per-epoch slices (the golden), the other side the lockstep N-SM timing
+    # machine behind its port splitters. The memory image is the functional
+    # model's either way, but the lockstep machine interleaves the SMs'
+    # functional execution by its own schedule, so an epoch the timing
+    # machine released early (a store or a read on the wrong side of a grid
+    # barrier) diverges here. Also proves the manifest and the kernels.
+    add_kernel_diff_test(rtl_e2e_soc_self_check
+        --manifest ${_multi_sm2}
+        --backend-a perf_sim --extra-a --functional-only
+        --backend-b perf_sim)
 
-    # The multi-SM cross-backend differential: the sequential-slice functional
-    # golden against the concurrent 2-SM Verilated machine — the multi-SM
-    # correctness gate.
+    # The same cross-check at the six-SM deployment shape, once over the
+    # fixed-latency channels and once over the F2 HBM fabric (hbm_f2: the
+    # shared 32-pseudo-channel engine and the bridge's read-after-write
+    # holds, the timing that most reorders the SMs' traffic).
+    add_kernel_diff_test(rtl_e2e_soc6_timing_diff
+        --manifest ${_multi_sm6}
+        --backend-a perf_sim --extra-a --functional-only
+        --backend-b perf_sim)
+    add_kernel_diff_test(rtl_e2e_soc6_hbm_diff
+        --manifest ${_multi_sm6}
+        --backend-a perf_sim --extra-a --functional-only
+        --backend-b perf_sim --extra-b --memory-backend=hbm_f2)
+
+    # The multi-SM cross-backend differentials — the multi-SM correctness
+    # gates. At 2 SMs: perf_sim's lockstep timing machine against the
+    # concurrent Verilated machine (whose RESULT lines also put the two
+    # machines' cycle counts side by side). At the six-SM deployment shape:
+    # the epoch-rotation golden against the six-SM Verilated machine.
+    # rtl_e2e_soc6_timing_diff checks the six-SM lockstep machine against the
+    # same golden, so the six-SM RTL is covered against it transitively.
     if(TARGET soc_top_harness)
-        add_test(NAME rtl_e2e_soc_diff
-                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/run_kernel_diff.sh
-                         --build-dir ${CMAKE_BINARY_DIR}
-                         --manifest ${CMAKE_CURRENT_SOURCE_DIR}/multi_sm.manifest
-                         --backend-a perf_sim
-                         --backend-b rtl_soc)
+        add_kernel_diff_test(rtl_e2e_soc_diff
+            --manifest ${_multi_sm2}
+            --backend-a perf_sim
+            --backend-b rtl_soc)
+    endif()
+    if(TARGET soc_top6_harness)
+        add_kernel_diff_test(rtl_e2e_soc6_diff
+            --manifest ${_multi_sm6}
+            --backend-a perf_sim --extra-a --functional-only
+            --backend-b rtl_soc)
     endif()
 endif()

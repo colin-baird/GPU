@@ -99,7 +99,7 @@ tests/                      Benchmarks and ISA test flows
   gpt2_decode_cc/             GPT-2 autoregressive decode: the pinned tile-major KV-cache map (K, V, and the K^T mirror the tensor decode-attention arm streams; runtime depth), gpt2_decode_step_cc_bench (one step, all 111 stage gates), gpt2_decode_gen_cc_bench (N-token greedy generation vs the fixed-point free-running trace), gpt2_decode_batch_cc_bench (batched lockstep decode of B streams with real/synth independence gates and prefill memoization), and gpt2_generate_cc_bench (arbitrary-prompt generation, driven text-in/text-out by tools/gpt2_generate.py). Shared step/prefill/synth-fixture headers keep the benches drift-free
   attention_decode_cc/        Variable-T single-row decode attention: one launch = one layer's heads (x B lockstep streams in the AD_BATCHED arm) for the new token at runtime KV depth up to 1024. Three bit-identical builds — looped, AD_BATCHED, and the AD_TENSOR default (both matmuls on the tensor core) — swept bit-exact across T_cur/warps/B in CI
   synthetic/                  Targeted spec-edge kernels
-  rtl_e2e/                    RTL end-to-end differential collateral: tiny hand-written .S bring-up programs (programs/), the manifest naming each program's warp count, arguments and result regions, and run_kernel_diff.sh, which runs every entry once per backend with byte-identical command lines and compares the --dump-mem captures byte for byte; run_issue_diff.sh does the same with --issue-boundary-trace and hands the two streams to tools/issue_stream_diff.py, which localizes where the sim's and the RTL's schedules first diverge
+  rtl_e2e/                    RTL end-to-end differential collateral: tiny hand-written .S bring-up programs (programs/), the manifest naming each program's warp count, arguments and result regions, the multi-SM kernel_cc kernels (kernels/) and their manifests (multi_sm.manifest at 2 SMs, multi_sm6.manifest at 6), and run_kernel_diff.sh, which runs every entry once per backend with byte-identical command lines (plus per-side --extra-a / --extra-b arguments, e.g. perf_sim --functional-only against perf_sim's lockstep machine) and compares the --dump-mem captures byte for byte; run_issue_diff.sh does the same with --issue-boundary-trace and hands the two streams to tools/issue_stream_diff.py, which localizes where the sim's and the RTL's schedules first diverge
 
 tools/                      Developer tooling (Python)
   divergence_pass.py          Warp-divergence assembly instrumentation pass (SETRPC/JOIN insertion)
@@ -206,11 +206,11 @@ the phase the RTL harness's launch landed on (spec §4.3).
   the host-side harness in `rtl/harness/sm_top/`. Built only when Verilator is
   present at configure time; otherwise `--backend=rtl` reports
   `rtl backend not built (requires Verilator)` and exits 4.
-- `rtl_soc` -- the Verilated multi-SM machine (`rtl/core/soc_top.sv`, 2 SMs as
-  built): one broadcast image, all SMs launched together, one shared memory
-  behind per-SM ports, completion at the all-SMs-DONE join. Takes `--num-sms`
-  (must equal the elaborated count); no register dump. Same Verilator-presence
-  rule as `rtl`.
+- `rtl_soc` -- the Verilated multi-SM machine (`rtl/core/soc_top.sv`, built
+  at 2 SMs and at the six-SM deployment shape): one broadcast image, all SMs
+  launched together, one shared memory behind per-SM ports, completion at the
+  all-SMs-DONE join. `--num-sms` picks the elaboration (2 or 6; any other count
+  is refused); no register dump. Same Verilator-presence rule as `rtl`.
 
 ```bash
 # Run a program on the RTL

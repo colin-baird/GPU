@@ -205,7 +205,7 @@ Outputs:
 # Multi-SM lockstep timing: N timing models on one machine clock over one shared memory
 ./build/runner/gpu_sim program.elf --num-sms=2
 
-# The Verilated RTL backends (built when Verilator is found): one SM, or the N-SM soc
+# The Verilated RTL backends (built when Verilator is found): one SM, or the soc at 2 or 6 SMs
 ./build/runner/gpu_sim program.elf --backend=rtl
 ./build/runner/gpu_sim program.elf --backend=rtl_soc --num-sms=2
 ```

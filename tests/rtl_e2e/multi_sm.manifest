@@ -1,7 +1,11 @@
-# Multi-SM RTL differential manifest — kernels.manifest's format plus the
-# `sms` key (--num-sms on BOTH backends: perf_sim runs its N timing models in
-# lockstep behind per-SM port splitters, rtl_soc runs the concurrent
-# Verilated multi-SM machine; both report the machine's cycle count first).
+# Multi-SM RTL differential manifest, 2 SMs — kernels.manifest's format plus
+# the `sms` key (--num-sms on BOTH sides: perf_sim runs its N timing models in
+# lockstep behind per-SM port splitters, or with --functional-only its
+# sequential per-epoch slices, the memory-image golden; rtl_soc runs the
+# concurrent Verilated machine elaborated at that count; the timing sides
+# report the machine's cycle count first). Which pair of sides an entry runs
+# under is the ctest's choice (tests/rtl_e2e/CMakeLists.txt); the six-SM
+# deployment shape's entries are multi_sm6.manifest.
 #
 # DELIBERATELY SEPARATE from the default manifest: the single-SM `rtl`
 # backend has no --num-sms, so an `sms=` entry must never migrate there. Every
@@ -34,3 +38,14 @@ name=multi_sm_gbar  elf=${BUILD_DIR}/tests/rtl_e2e/multi_sm_gbar_kernel.elf  war
 # Three epochs, two grid syncs; epoch 3 walks the stripes in reverse. P/Q/R
 # are 256 rows x 128 B; the compared regions are Q and R.
 name=multi_sm_split  elf=${BUILD_DIR}/tests/rtl_e2e/multi_sm_split_kernel.elf  warps=4  sms=2  args=0x120000,0x128000,0x130000,256  dump=0x128000:0x8000 dump=0x130000:0x8000
+
+# The exchange kernel (kernel_cc): copy-engine TILE staging + TMMA + TMEMRD per
+# warp, then three grid-barrier epochs of cross-SM all-gathers, byte-disjoint
+# stores from every SM into the same Y lines, lane-varying control flow,
+# .rodata loads, and per-lane stack words checked across every barrier (the
+# kernel panics on a failed absolute check — see its header for what each
+# epoch breaks). A/B inputs host-seeded; the compared regions are C (2 KB per
+# gwarp) and the whole 32 KB window (X0, X1, Y, STATUS, OUT). Run at 4 and 8
+# warps so every TMEM-base arm of the kernel's set-once switch executes.
+name=multi_sm_exchange  elf=${BUILD_DIR}/tests/rtl_e2e/multi_sm_exchange_kernel.elf  warps=4  sms=2  args=0x200000,0x210000,0x238000  data=${MANIFEST_DIR}/data/multi_sm_a.bin@0x200000 data=${MANIFEST_DIR}/data/multi_sm_b.bin@0x201000  dump=0x210000:0x4000 dump=0x238000:0x8000
+name=multi_sm_exchange_w8  elf=${BUILD_DIR}/tests/rtl_e2e/multi_sm_exchange_kernel.elf  warps=8  sms=2  args=0x200000,0x210000,0x238000  data=${MANIFEST_DIR}/data/multi_sm_a.bin@0x200000 data=${MANIFEST_DIR}/data/multi_sm_b.bin@0x201000  dump=0x210000:0x8000 dump=0x238000:0x8000

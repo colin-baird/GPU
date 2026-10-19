@@ -41,9 +41,20 @@
 // reason: block RAM contents survive `rst_n` and the register-clearing
 // `CTRL.RESET` does not exist. Construct, load, launch, run, read back,
 // destroy.
+//
+// ONE DRIVER, SEVERAL ELABORATIONS. The SM count is elaborated, not
+// configured, so each machine shape is its own Verilated model under its own
+// PREFIX and the driver is a template over that model and its count:
+// `SocTopHarness` is the 2-SM machine (`Vsoc_top`), `SocTopHarness6` the
+// six-SM deployment shape (`Vsoc_top6`, resources/aws_f2_target.md). The
+// member definitions live in `soc_top_harness_impl.h`; each elaboration's
+// library explicitly instantiates its one shape in a translation unit that
+// includes that model's header, so a consumer of this header needs neither
+// model's header to construct a machine. The instantiated count and the
+// model's `-GNUM_SMS` agree by construction: one CMake argument feeds both
+// the verilate() call and SOC_TOP_ELAB_NUM_SMS.
 #pragma once
 
-#include "Vsoc_top.h"
 #include "avalon_slave.h"
 #include "backing_store.h"
 #include "gpu_sim/elf_loader.h"
@@ -77,7 +88,7 @@ struct SocPanicRecord {
 };
 
 // The scalar Avalon face `rtl_tb::AvalonSlave` expects, as a plain struct.
-// One instance per (SM, channel) port; `SocTopHarness::step()` is the only
+// One instance per (SM, channel) port; `SocTopHarnessT::step()` is the only
 // reader and writer besides the BFM.
 struct AvlPortView {
     // Master outputs (harness copies DUT plane -> view; BFM reads).
@@ -93,10 +104,13 @@ struct AvlPortView {
     uint32_t avl_readdata[rtl_tb::kAvlWords] = {};
 };
 
-class SocTopHarness {
+template <typename Vtop, uint32_t NumSms>
+class SocTopHarnessT {
 public:
-    // The Verilated `soc_top`'s elaborated SM count (its NUM_SMS default).
-    static constexpr uint32_t kNumSms = 2;
+    // The Verilated `soc_top`'s elaborated SM count (the `-GNUM_SMS` its
+    // library's verilate() call passes, from the same CMake argument as the
+    // instantiation's count).
+    static constexpr uint32_t kNumSms = NumSms;
     // The elaborated per-SM channel count (`soc_top`'s NUM_CHANNELS default,
     // which the CMake `verilate()` call leaves alone; only CH_SEL_LSB is
     // overridden for simulation, so kernels span channels).
@@ -128,20 +142,20 @@ public:
     // `fixed_mem_delay_cycles` is channel 0's slave delay (acceptance to the
     // first beat), not a sim latency — convert a `SimConfig` latency through
     // `rtl_tb::sm_fixed_delay_for_sim_latency` first, as SmTopHarness.
-    explicit SocTopHarness(int fixed_mem_delay_cycles = kDefaultFixedDelayCycles,
-                           BackingStore* external_store = nullptr);
+    explicit SocTopHarnessT(int fixed_mem_delay_cycles = kDefaultFixedDelayCycles,
+                            BackingStore* external_store = nullptr);
 #if defined(GPU_SIM_USE_DRAMSIM3)
     // Run-time memory-model choice, as for SmTopHarness. Every (SM, channel)
     // port gets its OWN slave in the named mode — in DRAM mode that is one
     // independent DRAMSim3 engine per channel, which is the static-partition
     // topology's per-SM channel GROUP made concrete.
-    explicit SocTopHarness(const rtl_tb::RuntimeMode& memory_model,
-                           BackingStore* external_store = nullptr);
+    explicit SocTopHarnessT(const rtl_tb::RuntimeMode& memory_model,
+                            BackingStore* external_store = nullptr);
 #endif
-    ~SocTopHarness();
+    ~SocTopHarnessT();
 
-    SocTopHarness(const SocTopHarness&) = delete;
-    SocTopHarness& operator=(const SocTopHarness&) = delete;
+    SocTopHarnessT(const SocTopHarnessT&) = delete;
+    SocTopHarnessT& operator=(const SocTopHarnessT&) = delete;
 
     // ---- load faces (§6.2 steps 1–3; broadcast — every SM gets the image) --
     void load_program(const gpu_sim::ProgramImage& image);
@@ -182,9 +196,7 @@ public:
     // Observability: a machine that hangs AT a grid barrier is
     // distinguishable from one hung anywhere else by exactly this plane, and
     // the join needs no driving here — `gbar_sync_node` is inside the DUT.
-    uint32_t gbar_ready_plane() const {
-        return static_cast<uint32_t>(dut_.gbar_ready_q);
-    }
+    uint32_t gbar_ready_plane() const;
     // The number of cycles on which at least one SM presented ready. A launch
     // whose kernel executes no `GBARRIER` must report zero.
     uint64_t gbar_ready_cycles() const { return gbar_ready_cycles_; }
@@ -192,7 +204,7 @@ public:
         return (avalon_reads(sm) + avalon_writes(sm)) != 0;
     }
 
-    const Vsoc_top& dut() const { return dut_; }
+    const Vtop& dut() const { return *dut_; }
 
 private:
     static constexpr uint32_t port_index(uint32_t sm, uint32_t ch) {
@@ -220,7 +232,9 @@ private:
     void pull_port_outputs();
     void push_port_inputs();
 
-    Vsoc_top dut_;
+    // Heap-held so this header compiles against a forward declaration of
+    // the model (header note): only the instantiating TU sees its layout.
+    std::unique_ptr<Vtop> dut_;
     std::array<AvlPortView, kNumPorts> view_;
     // One slave model per (SM, channel) port. AvalonSlave is neither movable
     // nor copyable — the DRAMSim3 read callback captures `this` — so the
@@ -251,5 +265,22 @@ private:
     SocPanicRecord panic_;
     std::string invariant_error_;
 };
+
+}  // namespace rtl_harness
+
+// The elaborated shapes. Each is instantiated once, in its own library
+// (rtl/harness/soc_top/CMakeLists.txt); everywhere else the extern
+// declarations keep the member definitions from being instantiated against a
+// model whose header is not included.
+class Vsoc_top;
+class Vsoc_top6;
+
+namespace rtl_harness {
+
+using SocTopHarness = SocTopHarnessT<Vsoc_top, 2>;
+using SocTopHarness6 = SocTopHarnessT<Vsoc_top6, 6>;
+
+extern template class SocTopHarnessT<Vsoc_top, 2>;
+extern template class SocTopHarnessT<Vsoc_top6, 6>;
 
 }  // namespace rtl_harness

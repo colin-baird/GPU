@@ -12,17 +12,22 @@ namespace gpu_sim {
 //
 // Presents the perf_sim launch surface (`--num-warps` per SM, `--argN`,
 // `--data`, `--lookup-table`, `--dump-mem`, `--max-cycles`) plus `--num-sms`,
-// which must equal the Verilated NUM_SMS. Its differential partner is the
-// perf_sim backend's sequential per-SM-slice mode (the same --num-sms flag):
-// for kernels obeying the multi-SM memory model — outputs disjoint per SM,
-// inputs read-only within the launch — the two produce identical memory
-// images, which is the tests/rtl_e2e multi-SM diff gate.
+// which selects the Verilated machine: NUM_SMS is elaborated, so each built
+// SM count is its own model (2, and the six-SM deployment shape when its
+// harness library is built) and any other count is refused. Its differential
+// partner is the perf_sim backend at the same --num-sms, either its lockstep
+// timing machine or its functional-only epoch rotation: for kernels obeying
+// the multi-SM memory model — owned writes per epoch, no reads of another
+// SM's same-epoch stores — all three produce identical memory images, which
+// is what the tests/rtl_e2e multi-SM diff gates check.
 //
 // No register-state dump: the multi-SM harness carries no GPR probe, and the
 // diff gate's verdict is the memory compare.
 //
 // Compiled only when the Verilated soc harness target exists (see
-// runner/CMakeLists.txt); without Verilator the name is not registered.
+// runner/CMakeLists.txt); without Verilator the name is not registered. The
+// six-SM machine is compiled in when `soc_top6_harness` exists
+// (RUNNER_HAVE_RTL_SOC6_BACKEND).
 class RtlSocBackend : public Backend {
 public:
     int run(const ProgramImage& image, SimConfig& config,
