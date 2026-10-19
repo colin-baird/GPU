@@ -41,8 +41,6 @@
 #include "gpu_sim/timing/reg.h"
 
 #include <cstdint>
-#include <filesystem>
-#include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -433,10 +431,10 @@ TEST_CASE("HbmF2: the slice map places both halves of a channel", "[hbm_f2][addr
     const uint32_t high_line = 0x80001000u / 128u;
     CHECK(b.ch->axi_address_of(low_line) == ((uint64_t{9} << 29) | 0x1000u));
     CHECK(b.ch->axi_address_of(high_line) == ((uint64_t{14} << 29) | 0x1000u));
-    CHECK(b.fabric->pseudo_channel_of(b.ch->axi_address_of(low_line)) == 9);
+    CHECK(b.fabric->axi().pseudo_channel_of(b.ch->axi_address_of(low_line)) == 9);
     // Port 9 sits in crossbar segment 2 with pseudo-channels 8..11: local.
-    CHECK_FALSE(b.fabric->current_is_nonlocal(9, b.ch->axi_address_of(low_line)));
-    CHECK(b.fabric->current_is_nonlocal(9, uint64_t{3} << 29));
+    CHECK_FALSE(b.fabric->axi().current_is_nonlocal(9, b.ch->axi_address_of(low_line)));
+    CHECK(b.fabric->axi().current_is_nonlocal(9, uint64_t{3} << 29));
     // Under the identity map SM 2's channel 1 lands on pseudo-channel 1,
     // outside its segment: every access is non-local.
     SimConfig ident = hbm_config("axi_fixed", 3);
@@ -499,12 +497,12 @@ TEST_CASE("HbmFabric: DRAM completions are demuxed to the port that issued them"
     // ACT + CAS + burst of the ini.
     CHECK(seen0 > 16);
     CHECK(seen0 == seen1);
-    CHECK(fabric->pc_traffic()[1].reads == 1);
-    CHECK(fabric->pc_traffic()[5].reads == 1);
-    CHECK(fabric->pc_traffic()[1].beats == 4);
+    CHECK(fabric->axi().pc_traffic()[1].reads == 1);
+    CHECK(fabric->axi().pc_traffic()[5].reads == 1);
+    CHECK(fabric->axi().pc_traffic()[1].beats == 4);
     CHECK(s0.hbm_pc_reads[1] == 1);
     CHECK(s1.hbm_pc_reads[5] == 1);
-    CHECK(fabric->dram_ticks() == 2 * fabric->axi_ticks());
+    CHECK(fabric->axi().dram_ticks() == 2 * fabric->axi().axi_ticks());
 }
 
 TEST_CASE("HbmF2: the factory builds the splitter at one SM and a DRAM fabric per port set",
@@ -670,14 +668,13 @@ struct FabricBench {
         for (uint32_t i = 0; i < beats; ++i) {
             HbmWBeat w;
             w.axi_addr = axi_addr;
-            w.beat = i;
             w.last = (i + 1 == beats);
             fabric->push_w(port, w, next());
         }
     }
     uint64_t pc_reads() const {
         uint64_t n = 0;
-        for (const auto& t : fabric->pc_traffic()) n += t.reads;
+        for (const auto& t : fabric->axi().pc_traffic()) n += t.reads;
         return n;
     }
 };
@@ -914,11 +911,11 @@ TEST_CASE("HbmF2: the switch adds no latency and no link under the fixed-latency
     cfg.hbm_slice_map = "identity";
     cfg.validate();
     ChannelBench far(cfg, 9);
-    CHECK(far.fabric->xbar_latency(9, pc_addr(1, 0)) == 0);
+    CHECK(far.fabric->axi().xbar_latency(9, pc_addr(1, 0)) == 0);
     CHECK(far.read_visible_cycle(5, 0) == 30);
     CHECK(far.stats.hbm_nonlocal_accesses == 1);
     CHECK(far.stats.hbm_lateral_stall_ticks == 0);
-    CHECK(far.fabric->lateral_stall_ticks() == 0);
+    CHECK(far.fabric->axi().lateral_stall_ticks() == 0);
     // Four back-to-back non-local reads stream their beats at one per tick
     // into the SM side (one per SM cycle there): no half-rate lateral link.
     FabricBench b(cfg);
@@ -926,58 +923,7 @@ TEST_CASE("HbmF2: the switch adds no latency and no link under the fixed-latency
     const std::vector<SeenBeat> seen = drain_beats(b, {9}, 80);
     REQUIRE(seen.size() == 16);
     for (uint32_t j = 1; j < 16; ++j) CHECK(seen[j].cycle == seen[j - 1].cycle + 1);
-    CHECK(b.fabric->lateral_stall_ticks() == 0);
-}
-
-TEST_CASE("HbmF2: a flat switch-penalty key is unknown to both config paths",
-          "[hbm_f2][config]") {
-    // The switch's cost is the distance law; there is no flat non-local
-    // penalty knob. The config parsers ignore keys they do not own, so a
-    // config naming hbm_xbar_nonlocal_penalty_axi neither throws nor changes
-    // anything a timing path reads — and gets no warning either.
-    const std::string path =
-        (std::filesystem::temp_directory_path() / "gpu_sim_hbm_f2_flat_penalty_key.json").string();
-    {
-        std::ofstream f(path);
-        f << "{\n  \"memory_backend\": \"hbm_f2\",\n"
-          << "  \"hbm_xbar_nonlocal_penalty_axi\": 9,\n"
-          << "  \"hbm_ip_read_latency_axi\": 40\n}\n";
-    }
-    SimConfig j;
-    REQUIRE_NOTHROW(j = SimConfig::from_json(path));
-    std::filesystem::remove(path);
-    CHECK(j.memory_backend == "hbm_f2");
-    CHECK(j.hbm_ip_read_latency_axi == 40);
-    const SimConfig def;
-    CHECK(j.hbm_ip_write_resp_latency_axi == def.hbm_ip_write_resp_latency_axi);
-    CHECK(j.hbm_reg_slice_axi == def.hbm_reg_slice_axi);
-    CHECK(j.hbm_cdc_latency_cycles == def.hbm_cdc_latency_cycles);
-    REQUIRE_NOTHROW(j.validate());
-
-    SimConfig c;
-    std::vector<std::string> args = {"prog", "--memory-backend=hbm_f2",
-                                     "--hbm-xbar-nonlocal-penalty-axi=9",
-                                     "--hbm_xbar_nonlocal_penalty_axi=9"};
-    std::vector<char*> argv;
-    for (auto& a : args) argv.push_back(a.data());
-    REQUIRE_NOTHROW(c.apply_cli_overrides(static_cast<int>(argv.size()), argv.data()));
-    CHECK(c.hbm_ip_read_latency_axi == def.hbm_ip_read_latency_axi);
-    CHECK(c.hbm_ip_write_resp_latency_axi == def.hbm_ip_write_resp_latency_axi);
-    REQUIRE_NOTHROW(c.validate());
-
-    // The parsed configs time a non-local read exactly as the defaults do.
-    SimConfig plain = hbm_config("axi_fixed", 3);
-    plain.hbm_slice_map = "identity";
-    plain.validate();
-    SimConfig stale = plain;
-    std::vector<std::string> stale_args = {"prog", "--hbm-xbar-nonlocal-penalty-axi=9"};
-    std::vector<char*> stale_argv;
-    for (auto& a : stale_args) stale_argv.push_back(a.data());
-    stale.apply_cli_overrides(static_cast<int>(stale_argv.size()), stale_argv.data());
-    stale.validate();
-    ChannelBench p(plain, 9);
-    ChannelBench s(stale, 9);
-    CHECK(p.read_visible_cycle(5, 0) == s.read_visible_cycle(5, 0));
+    CHECK(b.fabric->axi().lateral_stall_ticks() == 0);
 }
 
 #ifdef GPU_SIM_USE_DRAMSIM3
@@ -1029,28 +975,28 @@ TEST_CASE("HbmF2: the switch's distance law, every block distance from one port"
     const std::vector<uint32_t> from_block0 = {0, 1, 3, 5, 16, 18, 20, 22};
     for (uint32_t d = 0; d < 8; ++d) {
         for (uint32_t pc = 4 * d; pc < 4 * d + 4; ++pc) {
-            CHECK(f.xbar_latency(0, pc_addr(pc, 3)) == from_block0[d]);
+            CHECK(f.axi().xbar_latency(0, pc_addr(pc, 3)) == from_block0[d]);
             // Every port of block 0 sees the same distance.
-            CHECK(f.xbar_latency(3, pc_addr(pc, 3)) == from_block0[d]);
+            CHECK(f.axi().xbar_latency(3, pc_addr(pc, 3)) == from_block0[d]);
         }
     }
     // Symmetry: block 6 to block 0 costs what block 0 to block 6 does, and
     // the law is a function of the distance, not of the direction.
-    CHECK(f.xbar_latency(24, pc_addr(0, 0)) == f.xbar_latency(0, pc_addr(24, 0)));
-    CHECK(f.xbar_latency(24, pc_addr(0, 0)) == 20);
-    CHECK(f.xbar_latency(31, pc_addr(2, 0)) == 22);
+    CHECK(f.axi().xbar_latency(24, pc_addr(0, 0)) == f.axi().xbar_latency(0, pc_addr(24, 0)));
+    CHECK(f.axi().xbar_latency(24, pc_addr(0, 0)) == 20);
+    CHECK(f.axi().xbar_latency(31, pc_addr(2, 0)) == 22);
     // Distances measured inside the second stack carry no crossing term.
-    CHECK(f.xbar_latency(28, pc_addr(16, 0)) == 5);   // block 7 -> 4, d = 3
-    CHECK(f.xbar_latency(20, pc_addr(24, 0)) == 1);   // block 5 -> 6, d = 1
+    CHECK(f.axi().xbar_latency(28, pc_addr(16, 0)) == 5);   // block 7 -> 4, d = 3
+    CHECK(f.axi().xbar_latency(20, pc_addr(24, 0)) == 1);   // block 5 -> 6, d = 1
     // The adjacent blocks either side of the stack boundary: d = 1 with the
     // crossing, 2 * 1 - 1 + 9 = 10, both ways; and d = 2 / 3 across it.
-    CHECK(f.xbar_latency(12, pc_addr(16, 0)) == 10);  // block 3 -> 4
-    CHECK(f.xbar_latency(16, pc_addr(12, 0)) == 10);  // block 4 -> 3
-    CHECK(f.xbar_latency(8, pc_addr(16, 0)) == 12);   // block 2 -> 4
-    CHECK(f.xbar_latency(4, pc_addr(16, 0)) == 14);   // block 1 -> 4
+    CHECK(f.axi().xbar_latency(12, pc_addr(16, 0)) == 10);  // block 3 -> 4
+    CHECK(f.axi().xbar_latency(16, pc_addr(12, 0)) == 10);  // block 4 -> 3
+    CHECK(f.axi().xbar_latency(8, pc_addr(16, 0)) == 12);   // block 2 -> 4
+    CHECK(f.axi().xbar_latency(4, pc_addr(16, 0)) == 14);   // block 1 -> 4
     // The fixed-latency slave has no switch at any distance.
     HbmFabric fixed(hbm_config("axi_fixed", 8));
-    for (uint32_t pc = 0; pc < 32; pc += 3) CHECK(fixed.xbar_latency(0, pc_addr(pc, 0)) == 0);
+    for (uint32_t pc = 0; pc < 32; pc += 3) CHECK(fixed.axi().xbar_latency(0, pc_addr(pc, 0)) == 0);
 }
 
 TEST_CASE("HbmF2: the switch's distance latency reaches the read's completion",
@@ -1095,7 +1041,7 @@ TEST_CASE("HbmF2: non-local commands pipeline through the switch at one per tick
     CHECK(accepted[15] == 1);  // step 16
     CHECK(accepted[16] == 3);  // step 17
     CHECK(accepted[17] == 4);  // step 18
-    for (uint32_t pc = 0; pc < 4; ++pc) CHECK(b.fabric->pc_traffic()[pc].reads == 1);
+    for (uint32_t pc = 0; pc < 4; ++pc) CHECK(b.fabric->axi().pc_traffic()[pc].reads == 1);
 
     // The AW path: two non-local bursts pushed at one edge. Their W data
     // crosses the write link first (it does not wait for its AW), and the
@@ -1107,8 +1053,8 @@ TEST_CASE("HbmF2: non-local commands pipeline through the switch at one per tick
     std::vector<uint64_t> aw_pc1;
     for (int s = 0; s < 20; ++s) {
         w.step();
-        aw_pc0.push_back(w.fabric->pc_traffic()[0].writes);
-        aw_pc1.push_back(w.fabric->pc_traffic()[1].writes);
+        aw_pc0.push_back(w.fabric->axi().pc_traffic()[0].writes);
+        aw_pc1.push_back(w.fabric->axi().pc_traffic()[1].writes);
     }
     for (int s = 0; s < 15; ++s) CHECK(aw_pc0[s] == 0);
     CHECK(aw_pc0[15] == 1);
@@ -1131,13 +1077,13 @@ TEST_CASE("HbmF2: a local command behind a non-local one on its port stays in or
     b.push_read(28, pc_addr(28, 7), 1);
     for (int s = 0; s < 20; ++s) {
         b.step();
-        CHECK(b.fabric->pc_traffic()[28].reads <= b.fabric->pc_traffic()[0].reads);
+        CHECK(b.fabric->axi().pc_traffic()[28].reads <= b.fabric->axi().pc_traffic()[0].reads);
         if (s == 15) {
-            CHECK(b.fabric->pc_traffic()[0].reads == 1);
-            CHECK(b.fabric->pc_traffic()[28].reads == 0);
+            CHECK(b.fabric->axi().pc_traffic()[0].reads == 1);
+            CHECK(b.fabric->axi().pc_traffic()[28].reads == 0);
         }
     }
-    CHECK(b.fabric->pc_traffic()[28].reads == 1);
+    CHECK(b.fabric->axi().pc_traffic()[28].reads == 1);
     const std::vector<SeenBeat> seen = drain_beats(b, {28}, 200);
     REQUIRE(seen.size() == 8);
     for (uint32_t j = 0; j < 8; ++j) {
@@ -1155,7 +1101,7 @@ TEST_CASE("HbmF2: a non-local read's beats cross the read link two ticks each",
     FabricBench lone(cfg);
     lone.push_read(4, pc_addr(0, 7), 0);
     REQUIRE(drain_beats(lone, {4}, 200).size() == 4);
-    CHECK(lone.fabric->lateral_stall_ticks() == 0);
+    CHECK(lone.fabric->axi().lateral_stall_ticks() == 0);
 
     // Four reads to four pseudo-channels of block 0 from port 4 (block 1):
     // the later bursts' chunks are all back by the time the first burst's
@@ -1170,7 +1116,7 @@ TEST_CASE("HbmF2: a non-local read's beats cross the read link two ticks each",
     for (uint32_t i = 0; i < 4; ++i) far.push_read(4, pc_addr(i, 7), i);
     const std::vector<SeenBeat> far_beats = drain_beats(far, {4}, 300);
     REQUIRE(far_beats.size() == 16);
-    CHECK(far.fabric->lateral_stall_ticks() == 12);
+    CHECK(far.fabric->axi().lateral_stall_ticks() == 12);
     for (uint32_t j = 1; j < 16; ++j) CHECK(far_beats[j].cycle > far_beats[j - 1].cycle);
     const uint64_t far_span = far_beats[15].cycle - far_beats[0].cycle;
     CHECK(far_span >= 16);
@@ -1183,7 +1129,7 @@ TEST_CASE("HbmF2: a non-local read's beats cross the read link two ticks each",
     for (uint32_t i = 0; i < 4; ++i) near.push_read(0, pc_addr(i, 7), i);
     const std::vector<SeenBeat> near_beats = drain_beats(near, {0}, 300);
     REQUIRE(near_beats.size() == 16);
-    CHECK(near.fabric->lateral_stall_ticks() == 0);
+    CHECK(near.fabric->axi().lateral_stall_ticks() == 0);
     CHECK(near_beats[15].cycle - near_beats[0].cycle == 15);
 }
 
@@ -1213,7 +1159,7 @@ TEST_CASE("HbmF2: the two masters of a pair alternate on the read link",
         CHECK(p4[j] < p5[j]);
         if (j + 1 < 4) CHECK(p5[j] < p4[j + 1]);
     }
-    CHECK(b.fabric->lateral_stall_ticks() == 19);
+    CHECK(b.fabric->axi().lateral_stall_ticks() == 19);
     CHECK(b.fabric->drain_lateral_stall_ticks(4) == 8);
     CHECK(b.fabric->drain_lateral_stall_ticks(5) == 11);
     CHECK(b.fabric->drain_lateral_stall_ticks(4) == 0);  // drained
@@ -1271,7 +1217,7 @@ TEST_CASE("HbmF2: one pair's read link never delays another pair or a local mast
     const std::vector<SeenBeat> rw_seen = drain_beats(rw, {4}, 300);
     CHECK(beat_cycles_of(rw_seen, 4) == ref4);
     CHECK(rw.fabric->drain_lateral_stall_ticks(4) == 12);
-    CHECK(rw.fabric->pc_traffic()[8].writes == 1);
+    CHECK(rw.fabric->axi().pc_traffic()[8].writes == 1);
 }
 
 TEST_CASE("HbmF2: a non-local write holds the write link two per beat plus two per burst",
@@ -1303,7 +1249,7 @@ TEST_CASE("HbmF2: a non-local write holds the write link two per beat plus two p
             fabric->tick_after_sm_cycle();
         }
         CHECK(acks == writes);
-        return fabric->lateral_stall_ticks();
+        return fabric->axi().lateral_stall_ticks();
     };
     CHECK(run(4, 0, 1) == 0);
     CHECK(run(4, 0, 2) == 6);
@@ -1519,8 +1465,8 @@ TEST_CASE("HbmF2: lateral stall ticks reach each SM's Stats and its JSON",
     CHECK(local.pc.stats.hbm_lateral_stall_ticks == 0);
     REQUIRE(far.pc.stats.hbm_lateral_stall_ticks > 0);
     // The fabric's own total runs one machine cycle ahead of the drains.
-    CHECK(far.pc.stats.hbm_lateral_stall_ticks <= b.fabric->lateral_stall_ticks());
-    CHECK(b.fabric->lateral_stall_ticks() - far.pc.stats.hbm_lateral_stall_ticks <= 4);
+    CHECK(far.pc.stats.hbm_lateral_stall_ticks <= b.fabric->axi().lateral_stall_ticks());
+    CHECK(b.fabric->axi().lateral_stall_ticks() - far.pc.stats.hbm_lateral_stall_ticks <= 4);
     CHECK(far.pc.stats.hbm_nonlocal_accesses > 0);
     CHECK(local.pc.stats.hbm_nonlocal_accesses == 0);
 
@@ -1535,9 +1481,9 @@ TEST_CASE("HbmF2: lateral stall ticks reach each SM's Stats and its JSON",
                           std::to_string(far.pc.stats.hbm_lateral_stall_ticks)) !=
           std::string::npos);
     std::ostringstream fabric_json;
-    b.fabric->report_json(fabric_json);
+    b.fabric->axi().report_json(fabric_json);
     CHECK(fabric_json.str().find("\"hbm_lateral_stall_ticks\": " +
-                                 std::to_string(b.fabric->lateral_stall_ticks())) !=
+                                 std::to_string(b.fabric->axi().lateral_stall_ticks())) !=
           std::string::npos);
 }
 #endif

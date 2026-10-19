@@ -16,8 +16,9 @@
 // It is a LIBRARY, not a testbench: it links `gpu_sim_lib` for the program /
 // SFU-image parsers, carries no Catch2 dependency, and reports contract
 // violations as strings for its caller to judge. Its consumers are the
-// harness smoke suite (`rtl/tb/cl_core_harness/`) and a launch-sequencer
-// runner that chains the flagship kernels over this same surface.
+// harness smoke suite (`rtl/tb/cl_core_harness/`), a launch-sequencer runner
+// that chains the flagship kernels over this same surface, and the runner's
+// `rtl_cl` backend.
 //
 // ---------------------------------------------------------------------
 // MULTI-LAUNCH IS THE CONTRACT — the opposite of both siblings.
@@ -55,21 +56,62 @@
 //
 // ---------------------------------------------------------------------
 // CYCLE COUNTS ARE CONTEXT, NOT A CONTRACT — the `SmTopHarness` stance,
-// unchanged. The AXI3 slave models run at the simulator's own nominal
-// external-memory latency, which makes the two memories comparable and not
-// identical: the RTL transport carries structural pipe depth the timing model
-// does not, and several units ship deliberate registered ranks beyond their
-// sim mirrors. Use this harness for ARCHITECTURAL results — the bytes in
+// unchanged. In FIXED mode the AXI3 slave models run at the simulator's own
+// nominal external-memory latency, which makes the two memories comparable and
+// not identical: the RTL transport carries structural pipe depth the timing
+// model does not, and several units ship deliberate registered ranks beyond
+// their sim mirrors. Use this harness for ARCHITECTURAL results — the bytes in
 // memory, the completion verdict, the panic report. `kernel_cycles()` is the
 // hardware's own launch→DONE count and is the number worth reporting; the
 // harness-side `cycles()` is a wall-clock-ish slow-domain tick count that
 // includes the host's own CSR polling.
+//
+// ---------------------------------------------------------------------
+// TWO ELABORATIONS, ONE DRIVER. The SM count is elaborated, not configured,
+// so each machine shape is its own Verilated model under its own PREFIX and
+// the driver is a template over that model and its count (the `SocTopHarnessT`
+// idiom): `ClCoreHarness` is the 1-SM machine (`Vcl_core`), the launch
+// sequencer's chains run on it; `ClCoreHarness2` the 2-SM one
+// (`Vcl_core_sms2`), the multi-SM e2e kernels' machine. The member
+// definitions live in `cl_core_harness_impl.h`; each elaboration's library
+// explicitly instantiates its one shape in a translation unit that includes
+// that model's header, so a consumer of this header needs neither model's
+// header to construct a machine. The instantiated count and the model's
+// `-GNUM_SMS` agree by construction: one CMake argument feeds both.
+//
+// ---------------------------------------------------------------------
+// TWO MEMORY MODES, ONE SET OF SLAVES.
+//
+//   FIXED — each port's `Axi3Slave` times itself: a fixed read latency
+//     skewed per channel plus seeded jitter, a short BRESP delay.
+//   HBM FABRIC — the simulator's own F2 fabric model behind the RTL bridges'
+//     AXI faces (`gpu_sim::HbmAxiFaces` over `gpu_sim::HbmAxiFabric`, the one
+//     implementation the `hbm_f2` memory backend runs too): the CL package's
+//     register slices, the HBM IP's ports and switch, the controller
+//     latencies and the DRAMSim3 pseudo-channel engine under
+//     `hbm_fabric_model = "dramsim3"` — or that model's jitter-free
+//     fixed-latency slave under `"axi_fixed"`. Each `Axi3Slave` then runs
+//     under EXTERNAL TIMING (axi3_slave.h): the fabric decides every ready
+//     and every R / B tick, and the slave keeps the bytes and every protocol
+//     monitor.
+//
+// THE ADDRESS MAP under this elaboration (CH_SEL_LSB = 12, SLICE_REMAP = 0) is
+// not the deployment's: the bridges zero-extend the SM byte address, so the
+// pseudo-channel an access lands on is SM address bits [31:29] — pseudo-
+// channel 0 for everything below 512 MB, from every port. SM s channel c is
+// HBM port 4s + c, so at two SMs SM 0's ports sit in pseudo-channel 0's own
+// switch block and SM 1's one block away (the switch's distance latency and
+// its lateral links apply to them). The simulator run that matches it names
+// the same map: `--memory-backend=hbm_f2 --hbm-slice-map=passthrough
+// --hbm-ch-sel-lsb=12`, which HBM fabric mode requires of the config it is
+// given (a config naming another map describes another machine).
 #pragma once
 
-#include "Vcl_core.h"
 #include "axi3_slave.h"
 #include "backing_store.h"
+#include "gpu_sim/config.h"
 #include "gpu_sim/elf_loader.h"
+#include "gpu_sim/timing/hbm_f2.h"
 
 #include <array>
 #include <cstdint>
@@ -104,7 +146,10 @@ struct ClPanicRecord {
     uint32_t pc = 0;
 };
 
-class ClCoreHarness {
+// `Vtop` is the Verilated class of an elaboration whose NUM_SMS is `NumSms`
+// (TWO ELABORATIONS, header).
+template <typename Vtop, uint32_t NumSms>
+class ClCoreHarnessT {
 public:
     // ---- geometry mirrors (checked against the DUT at construction) --------
     //
@@ -113,12 +158,12 @@ public:
     // that is not the one the map was built for (§6.1.1). A mismatch latches
     // an invariant error rather than being silently tolerated.
 
-    // The elaborated SM count. ONE, and deliberately: `CTRL.START` launches
-    // every SM at once with one shared PC and warp mask, while the launch
-    // sequencer's chains are single-SM kernels — so a wider elaboration would
-    // run N copies of a kernel written for one, at N times the simulation
-    // cost. This is the AWS ladder's 1-SM config.
-    static constexpr uint32_t kNumSms = 1;
+    // The elaborated SM count. `CTRL.START` launches every SM at once with
+    // one shared PC and warp mask, so the launch sequencer's single-SM chains
+    // run on the 1-SM elaboration (a wider one would run N copies of a kernel
+    // written for one, at N times the simulation cost) and the multi-SM
+    // kernels on the 2-SM one.
+    static constexpr uint32_t kNumSms = NumSms;
     // The per-SM channel count (`cl_core`'s NUM_CHANNELS default).
     static constexpr uint32_t kNumChannels = 4;
     static constexpr uint32_t kNumPorts = kNumSms * kNumChannels;
@@ -140,6 +185,9 @@ public:
     // §5.6.2's AXI address width, the per-port field width in the packed
     // `hbm_*` planes.
     static constexpr uint32_t kAxiAddrW = 34;
+    // The splitter's channel-select bit as these elaborations pin it
+    // (-GCH_SEL_LSB, CMakeLists.txt): 4 KB channel stripes.
+    static constexpr uint32_t kChSelLsb = 12;
     // `cl_core`'s LD_WIN_BIT: the dma_pcis address bit that selects the HBM
     // data window over the image-load window.
     static constexpr uint32_t kWindowBit = 36;
@@ -167,13 +215,17 @@ public:
     // of it makes the cycle counts comparable.
     static constexpr int kDefaultMemLatencyCycles = 17;
 
-    // `fixed_mem_latency_cycles` sets channel 0's read latency; channel c
-    // runs `kLatencySkewCycles` cycles slower than channel c-1.
+    // `fixed_mem_latency_cycles` sets channel 0's read latency in FIXED
+    // mode; channel c runs `kLatencySkewCycles` cycles slower than channel
+    // c-1.
     //
-    // There is NO DRAMSim3 constructor, unlike both siblings: `Axi3Slave` has
-    // no DRAM mode. Its reference is the AXI3 ordering rules and the bridge's
-    // stated contract, and a DRAM engine would have to be added to that model
-    // first — a memory-model change, not a harness one.
+    // `hbm_config` non-null selects HBM FABRIC mode (header) and is the
+    // fabric's configuration — the `hbm_*` keys, the DRAM clock and the
+    // DRAMSim3 output directory of the same `SimConfig` a matched simulator
+    // run uses. It must describe this machine: `num_sms` = kNumSms,
+    // `hbm_channels_per_sm` = kNumChannels, 128 B lines of 32 B beats,
+    // `hbm_slice_map = "passthrough"` and `hbm_ch_sel_lsb` = kChSelLsb;
+    // anything else throws std::invalid_argument. The pointer is not kept.
     //
     // `external_store` is the memory this instance runs against. Null — the
     // default — means the instance's own `ByteStore`, so a caller gets a
@@ -184,12 +236,13 @@ public:
     // store — the shared global address space of §5.4/§6.8, and under
     // `SLICE_REMAP=0` the AXI address IS the SM byte address, so the store is
     // the flat SM address space with no remapping in between.
-    explicit ClCoreHarness(int fixed_mem_latency_cycles = kDefaultMemLatencyCycles,
-                           BackingStore* external_store = nullptr);
-    ~ClCoreHarness();
+    explicit ClCoreHarnessT(int fixed_mem_latency_cycles = kDefaultMemLatencyCycles,
+                            BackingStore* external_store = nullptr,
+                            const gpu_sim::SimConfig* hbm_config = nullptr);
+    ~ClCoreHarnessT();
 
-    ClCoreHarness(const ClCoreHarness&) = delete;
-    ClCoreHarness& operator=(const ClCoreHarness&) = delete;
+    ClCoreHarnessT(const ClCoreHarnessT&) = delete;
+    ClCoreHarnessT& operator=(const ClCoreHarnessT&) = delete;
 
     // ---- load faces (§6.2 steps 1–3, over the dma_pcis load window) --------
 
@@ -220,8 +273,10 @@ public:
     // models serve. It is not a hardware path — `window_write()` below is the
     // one the deployment host has — but it is the cheap one, and it is what a
     // chain runner uses when its memory image is shared with a functional
-    // model anyway.
-    void write_mem(uint32_t base_addr, const uint8_t* data, std::size_t len);
+    // model anyway. The file form loads a whole binary at `base_addr` (the
+    // runner's `--data=<file>@<addr>`), as the sibling harnesses' does.
+    void load_data(const std::string& path, uint32_t base_addr);
+    void load_data(uint32_t base_addr, const uint8_t* data, std::size_t len);
 
     // §6.3's ARG0–ARG5, held for the NEXT launch. They are not written to the
     // CSRs here: config-class writes are legal only from IDLE, and `launch()`
@@ -252,7 +307,7 @@ public:
     // map is the host's to apply, and this elaboration runs SLICE_REMAP=0, so
     // an address here is the SM's own byte address). This is THE HARDWARE PATH
     // — the same bursts the `fpga` runner will issue over XDMA — where
-    // `write_mem`/`read_mem` are the model-shared view of the same bytes.
+    // `load_data`/`read_mem` are the model-shared view of the same bytes.
     //
     // Both are NON-CONST: they are real AXI bursts and advance the machine by
     // however many cycles the transfer takes. Both are legal only while the
@@ -295,9 +350,15 @@ public:
     // window.
     uint64_t image_loads() const { return image_loads_; }
 
+    // HBM FABRIC mode's fabric (its traffic census and report), null in
+    // FIXED mode.
+    const gpu_sim::HbmAxiFabric* hbm_fabric() const {
+        return hbm_ ? &hbm_->fabric() : nullptr;
+    }
+
     // Escape hatch for a caller that needs a face this class does not expose.
     // Reading is safe at any point; driving inputs is the harness's job.
-    const Vcl_core& dut() const { return dut_; }
+    const Vtop& dut() const { return *dut_; }
 
 private:
     // The tick at which one of the two clock levels next changes. Ticks
@@ -318,6 +379,9 @@ private:
     // Plane <-> view copies around each eval.
     void pull_planes();
     void push_planes();
+    // HBM FABRIC mode, once per AXI tick between the two: the fabric's
+    // verdict on what the bridges present, into each slave's external timing.
+    void drive_hbm();
 
     // The host's blocking AXI-Lite / load-window primitives.
     uint32_t csr_read(uint32_t addr);
@@ -347,8 +411,15 @@ private:
 
     void fail(const std::string& why);
 
-    Vcl_core dut_;
+    // Held by pointer so a consumer of this header needs no Verilated header.
+    std::unique_ptr<Vtop> dut_;
     std::array<rtl_tb::Axi3PortView, kNumPorts> view_;
+    // HBM FABRIC mode only (null in FIXED mode): the fabric, its per-tick
+    // face records and the external timing each slave reads.
+    std::unique_ptr<gpu_sim::HbmAxiFaces> hbm_;
+    std::vector<gpu_sim::HbmAxiFaces::Presented> hbm_in_;
+    std::vector<gpu_sim::HbmAxiFaces::Driven> hbm_out_;
+    std::array<rtl_tb::Axi3ExternalTiming, kNumPorts> hbm_timing_ = {};
     // One slave model per channel port. `Axi3Slave` is neither movable nor
     // copyable, so the models live in the heap and only pointers sit here.
     std::vector<std::unique_ptr<rtl_tb::Axi3Slave<rtl_tb::Axi3PortView>>> bfm_;
@@ -398,5 +469,24 @@ private:
     ClPanicRecord panic_;
     std::string invariant_error_;
 };
+
+}  // namespace rtl_harness
+
+// The elaborated shapes. Each is instantiated once, in its own library
+// (rtl/harness/cl_core/CMakeLists.txt: `cl_core_harness` /
+// `cl_core_harness_xunique` and `cl_core_harness_sms2`); everywhere else the
+// extern declarations keep the member definitions from being instantiated
+// against a model whose header is not included. A consumer links the library
+// whose alias it uses.
+class Vcl_core;
+class Vcl_core_sms2;
+
+namespace rtl_harness {
+
+using ClCoreHarness = ClCoreHarnessT<Vcl_core, 1>;
+using ClCoreHarness2 = ClCoreHarnessT<Vcl_core_sms2, 2>;
+
+extern template class ClCoreHarnessT<Vcl_core, 1>;
+extern template class ClCoreHarnessT<Vcl_core_sms2, 2>;
 
 }  // namespace rtl_harness

@@ -183,10 +183,12 @@ Run `./build/runner/gpu_sim --help` for the full CLI.
 
 ### Execution backends
 
-`--backend=<name>` selects the machine the program runs on. Both backends accept
+`--backend=<name>` selects the machine the program runs on. Every backend accepts
 the same launch flags (`--num-warps`, `--arg0`..`--arg5`, `--data`,
-`--lookup-table`, `--dump-mem`, `--max-cycles`), return the same exit codes and
-print the same register-dump text, so one command line works on either.
+`--lookup-table`, `--dump-mem`, `--max-cycles`) and returns the same exit codes,
+so one command line works on any of them; `perf_sim` and `rtl` also print the
+same register-dump text (the multi-SM `rtl_soc` and `rtl_cl` carry no GPR probe
+and print none).
 `--rr-launch-phase=N` (perf_sim only; the RTL ignores it) seeds both round-robin
 pointers with the value they hold on the first cycle after launch, mod 8 — in
 hardware they free-run from reset, so a sim-vs-RTL issue-stream comparison passes
@@ -211,6 +213,17 @@ the phase the RTL harness's launch landed on (spec §4.3).
   launched together, one shared memory behind per-SM ports, completion at the
   all-SMs-DONE join. `--num-sms` picks the elaboration (2 or 6; any other count
   is refused); no register dump. Same Verilator-presence rule as `rtl`.
+- `rtl_cl` -- the Verilated F2 CL core (`rtl/core/cl_core.sv`: the CSR control
+  plane, the load windows, the multi-SM machine and the per-channel Avalon→AXI3
+  bridges with their clock crossings), driven over its host surface
+  (`rtl/harness/cl_core/`). `--num-sms` picks the elaboration, 1 or 2. Memory:
+  `--memory-backend=fixed` (the default) is the harness's own fixed-latency AXI3
+  slaves; `--memory-backend=hbm_f2` puts the simulator's HBM fabric (switch,
+  controller latencies, DRAMSim3 pseudo-channels — or its `axi_fixed` slave)
+  behind the RTL bridges, and requires the elaboration's address map,
+  `--hbm-slice-map=passthrough --hbm-ch-sel-lsb=12` (every access below 512 MB on
+  pseudo-channel 0). `Total cycles:` is the hardware CYCLE register; no register
+  dump. Same Verilator-presence rule as `rtl`.
 
 ```bash
 # Run a program on the RTL
@@ -237,6 +250,21 @@ captured memory regions byte for byte:
 ```bash
 bash tests/rtl_e2e/run_kernel_diff.sh --build-dir build --backend-b rtl
 ```
+
+Naming one memory model for the simulator and the CL core alike takes the same
+flags on both sides (`--extra-a` / `--extra-b` append per side):
+
+```bash
+bash tests/rtl_e2e/run_kernel_diff.sh --build-dir build \
+    --manifest tests/rtl_e2e/multi_sm.manifest --backend-b rtl_cl \
+    --extra-a --memory-backend=hbm_f2 --extra-b --memory-backend=hbm_f2 \
+    --extra-a --hbm-slice-map=passthrough --extra-b --hbm-slice-map=passthrough \
+    --extra-a --hbm-ch-sel-lsb=12 --extra-b --hbm-ch-sel-lsb=12 \
+    --extra-a --hbm-dram-channels=1 --extra-b --hbm-dram-channels=1
+```
+
+(`--hbm-dram-channels=1` is only a speed knob: under that map every access
+lands on pseudo-channel 0, so one engine channel times the run identically.)
 
 When the bytes agree but the cycle counts do not, the issue-stream
 differential says where the two schedules first part: both backends accept
@@ -284,9 +312,12 @@ F2 runner will use. Two differences from `--rtl` matter:
   sequence are therefore under the bit-exact stage goldens, not just a smoke
   test. One chain per process is the contract — a second chain over a different
   model is refused rather than served silently on stale machine state.
-* **Fixed-latency memory only.** The AXI3 slave models have no DRAM mode, so
-  `--memory-backend=dramsim3` is refused with `--rtl-cl` instead of being
-  quietly downgraded.
+* **The memory is the F2 path's.** The default is the harness's fixed-latency
+  AXI3 slaves; `--memory-backend=hbm_f2 --hbm-slice-map=passthrough
+  --hbm-ch-sel-lsb=12` puts the simulator's HBM fabric behind the RTL bridges
+  (the same flags give the matching simulator run). The DDR3 model has no AXI
+  form, so `--memory-backend=dramsim3` is refused with `--rtl-cl` instead of
+  being quietly downgraded.
 
 `--rtl` and `--rtl-cl` name two different machines and are mutually exclusive.
 `GPU_SIM_LAUNCH_DUMP=1` gives the same per-launch cycle line on both arms; under

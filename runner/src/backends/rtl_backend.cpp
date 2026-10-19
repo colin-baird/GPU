@@ -1,5 +1,6 @@
 #include "runner/backends/rtl_backend.h"
 
+#include "rtl_backend_common.h"
 #include "runner/exit_codes.h"
 #include "runner/memory_dump.h"
 #include "sm_top_harness.h"
@@ -18,15 +19,6 @@ namespace {
 
 using rtl_harness::RunStatus;
 using rtl_harness::SmTopHarness;
-
-// `SmTopHarness::run()` takes a hard cycle budget rather than the perf_sim
-// backend's "0 means unlimited": a Verilated machine that wedges has no
-// architectural state to inspect that would end the loop, so an unbounded run
-// is an unbounded hang. When the command line names no --max-cycles, this bound
-// stands in — large enough that no program the RTL can currently execute
-// reaches it, small enough that a wedge is reported in tens of seconds rather
-// than never.
-constexpr uint64_t kDefaultMaxCycles = 5000000;
 
 // The lane every register dump reports, matching the perf_sim backend's.
 constexpr uint32_t kDumpLane = 0;
@@ -83,34 +75,6 @@ void print_panic_diagnostic(const SmTopHarness& machine) {
         const uint32_t val = (r == 0) ? 0u : machine.read_gpr(warp, r, kDumpLane);
         std::cout << "  x" << r << " = 0x" << std::hex << val << std::dec << "\n";
     }
-}
-
-// A `--data=<file>@<addr>` host preload. Returns false after printing its own
-// diagnostic; the address parse matches the perf_sim backend's (std::stoul
-// base 0, so decimal and 0x both work).
-bool apply_data_preload(SmTopHarness& machine, const std::string& spec) {
-    const auto at_pos = spec.find('@');
-    if (at_pos == std::string::npos) {
-        std::cerr << "Error: --data requires format <file>@<addr>\n";
-        return false;
-    }
-    const std::string data_path = spec.substr(0, at_pos);
-    uint32_t addr = 0;
-    try {
-        addr = static_cast<uint32_t>(
-            std::stoul(spec.substr(at_pos + 1), nullptr, 0));
-    } catch (const std::exception&) {
-        std::cerr << "Error: invalid address in --data: "
-                  << spec.substr(at_pos + 1) << "\n";
-        return false;
-    }
-    try {
-        machine.load_data(data_path, addr);
-    } catch (const std::exception& e) {
-        std::cerr << "Error loading data: " << e.what() << "\n";
-        return false;
-    }
-    return true;
 }
 
 // The per-cycle text trace under `--trace`, the RTL peer of the timing model's
@@ -197,68 +161,27 @@ RunStatus run_traced(SmTopHarness& machine, uint64_t max_cycles,
 
 int RtlBackend::run(const ProgramImage& image, SimConfig& config,
                     int argc, char* argv[]) {
-    std::string lookup_table_path;
+    rtl_backend::RtlRunOptions options;
     std::string issue_boundary_trace_path;
-    uint64_t max_cycles = 0;
-    // The calibration EXPERIMENT knob: an explicit slave delay in place of the
-    // one derived from the simulator's latency. 0 = derive (the default).
+    // The calibration EXPERIMENT knob (rtl_backend::parse_rtl_mem_delay).
     int mem_delay_override = 0;
-    std::vector<MemoryDumpSpec> memory_dumps;
-
-    // --functional-only is ACCEPTED AND IGNORED. There is no functional-only
-    // mode here: `sm_top` is one machine, and the thing the flag selects in the
-    // perf_sim backend — the functional model without the timing model — has no
-    // counterpart in hardware. Ignoring rather than rejecting it is what lets
-    // the RISC-V compliance driver, which passes the flag unconditionally, run
-    // this backend on the same command line as perf_sim; the flag only ever
-    // selected how a program was executed, never what it computes, so the
-    // compliance verdict (exit code plus gp) is unaffected.
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        if (arg.substr(0, 11) == "--dump-mem=") {
-            MemoryDumpSpec spec;
-            if (!parse_memory_dump_spec(arg.substr(11),
-                                        config.external_memory_size_bytes,
-                                        spec)) {
-                return runner_exit::LOAD_CONFIG;
-            }
-            memory_dumps.push_back(spec);
-        } else if (arg.substr(0, 15) == "--lookup-table=") {
-            lookup_table_path = arg.substr(15);
-        } else if (arg.substr(0, 23) == "--issue-boundary-trace=") {
+    const auto extra_flag = [&](const std::string& arg) {
+        if (arg.substr(0, 23) == "--issue-boundary-trace=") {
             // The perf_sim backend's flag, same spelling, same record format
             // (trace_and_perf_counters.md sec 4.8): the harness writes the
             // RTL's issue/writeback schedule so tools/issue_stream_diff.py
             // can compare the two machines record for record.
             issue_boundary_trace_path = arg.substr(23);
-        } else if (arg.substr(0, 13) == "--max-cycles=") {
-            try {
-                max_cycles = std::stoull(arg.substr(13));
-            } catch (const std::exception&) {
-                std::cerr << "Error: invalid --max-cycles value: "
-                          << arg.substr(13) << "\n";
-                return runner_exit::LOAD_CONFIG;
-            }
-        } else if (arg.substr(0, 16) == "--rtl-mem-delay=") {
-            try {
-                mem_delay_override = std::stoi(arg.substr(16));
-            } catch (const std::exception&) {
-                mem_delay_override = 0;
-            }
-            if (mem_delay_override < 1) {
-                std::cerr << "Error: invalid --rtl-mem-delay value: "
-                          << arg.substr(16) << " (a cycle count >= 1)\n";
-                return runner_exit::LOAD_CONFIG;
-            }
+            return true;
         }
-    }
-    if (max_cycles == 0) max_cycles = kDefaultMaxCycles;
-
-    if (config.num_warps == 0 || config.num_warps > SmTopHarness::kNumWarps) {
-        std::cerr << "Error: --num-warps=" << config.num_warps
-                  << " exceeds the elaborated warp count ("
-                  << SmTopHarness::kNumWarps << ")\n";
+        return rtl_backend::parse_rtl_mem_delay(arg, mem_delay_override);
+    };
+    if (!rtl_backend::parse_rtl_run_options(argc, argv, config, options, extra_flag)) {
         return runner_exit::LOAD_CONFIG;
+    }
+
+    if (const int refused = rtl_backend::refuse_elaboration_mismatch<SmTopHarness>(config)) {
+        return refused;
     }
     // This machine is ONE SM (its sm_id/num_sms straps are tied 0 and 1); a
     // multi-SM config silently running here would report num_sms = 1 to the
@@ -266,19 +189,6 @@ int RtlBackend::run(const ProgramImage& image, SimConfig& config,
     if (config.num_sms != 1) {
         std::cerr << "Error: --num-sms=" << config.num_sms
                   << " with the single-SM rtl backend (use --backend=rtl_soc)\n";
-        return runner_exit::LOAD_CONFIG;
-    }
-    // The scratchpad is elaborated, not configured (sm_top_harness.h): a
-    // config naming another geometry describes a different machine, and a
-    // kernel staging map reaching above the DUT's top aliases silently
-    // instead of faulting.
-    if (config.shared_mem_size_words != SmTopHarness::kSmemWords ||
-        config.shared_mem_banks != SmTopHarness::kSmemBanks) {
-        std::cerr << "Error: shared_mem_size_words=" << config.shared_mem_size_words
-                  << " x shared_mem_banks=" << config.shared_mem_banks
-                  << " differs from the elaborated scratchpad ("
-                  << SmTopHarness::kSmemWords << " words x "
-                  << SmTopHarness::kSmemBanks << " banks)\n";
         return runner_exit::LOAD_CONFIG;
     }
     // §6.2's CTRL.START names an arbitrary warp set; the runner's --num-warps
@@ -334,21 +244,18 @@ int RtlBackend::run(const ProgramImage& image, SimConfig& config,
         config.start_pc = image.entry_pc;
     }
 
-    if (!lookup_table_path.empty()) {
+    if (!options.lookup_table_path.empty()) {
         try {
-            machine.load_lookup_table(lookup_table_path);
+            machine.load_lookup_table(options.lookup_table_path);
         } catch (const std::exception& e) {
             std::cerr << "Error loading lookup table: " << e.what() << "\n";
             return runner_exit::LOAD_CONFIG;
         }
     }
 
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        if (arg.substr(0, 7) == "--data=") {
-            if (!apply_data_preload(machine, arg.substr(7))) {
-                return runner_exit::LOAD_CONFIG;
-            }
+    for (const std::string& spec : options.data_preloads) {
+        if (!rtl_backend::apply_data_preload(machine, spec)) {
+            return runner_exit::LOAD_CONFIG;
         }
     }
 
@@ -373,8 +280,8 @@ int RtlBackend::run(const ProgramImage& image, SimConfig& config,
     machine.launch(config.start_pc, warp_mask);
     if (config.trace_enabled) trace_cycle(machine, launch_cycle);
     const RunStatus status = config.trace_enabled
-                                 ? run_traced(machine, max_cycles, launch_cycle)
-                                 : machine.run(max_cycles);
+                                 ? run_traced(machine, options.max_cycles, launch_cycle)
+                                 : machine.run(options.max_cycles);
 
     // `Total cycles:` is the harness's whole count from the launch pulse,
     // settle window included, and stays as it is for every consumer that
@@ -391,34 +298,10 @@ int RtlBackend::run(const ProgramImage& image, SimConfig& config,
                   << "\n";
     }
 
-    // A standing-invariant violation means the DUT broke a contract the harness
-    // enforces on every edge, so nothing read back afterwards can be trusted —
-    // including a "Completed" verdict. Report it and write no dumps.
-    if (!machine.invariant_error().empty()) {
-        std::cerr << "RTL_INVARIANT: " << machine.invariant_error() << "\n";
-        return runner_exit::PANIC;
-    }
-
-    if (status == RunStatus::Panicked) {
-        print_panic_diagnostic(machine);
-        return runner_exit::PANIC;
-    }
-    if (status == RunStatus::Timeout) {
-        print_register_state(machine, config.num_warps);
-        std::cerr << "Error: simulation did not complete (timeout or hang)\n";
-        return runner_exit::TIMEOUT;
-    }
-
-    print_register_state(machine, config.num_warps);
-
-    const MemoryByteReader byte_reader = [&machine](uint32_t addr) {
-        return machine.read_mem(addr, 1)[0];
-    };
-    if (!write_memory_dumps(memory_dumps, byte_reader)) {
-        return runner_exit::LOAD_CONFIG;
-    }
-
-    return runner_exit::CLEAN;
+    // The register state is printed on a timeout and on completion alike.
+    return rtl_backend::finish_run(
+        machine, status, options.memory_dumps, [&] { print_panic_diagnostic(machine); },
+        [&] { print_register_state(machine, config.num_warps); });
 }
 
 } // namespace gpu_sim

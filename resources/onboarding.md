@@ -205,12 +205,16 @@ Outputs:
 # Multi-SM lockstep timing: N timing models on one machine clock over one shared memory
 ./build/runner/gpu_sim program.elf --num-sms=2
 
-# The Verilated RTL backends (built when Verilator is found): one SM, or the soc at 2 or 6 SMs
+# The Verilated RTL backends (built when Verilator is found): one SM, the soc at 2 or 6 SMs,
+# or the F2 CL core (1 or 2 SMs; --memory-backend=hbm_f2 puts the simulator's HBM fabric
+# behind it)
 ./build/runner/gpu_sim program.elf --backend=rtl
 ./build/runner/gpu_sim program.elf --backend=rtl_soc --num-sms=2
+./build/runner/gpu_sim program.elf --backend=rtl_cl --num-sms=2 --memory-backend=hbm_f2 \
+    --hbm-slice-map=passthrough --hbm-ch-sel-lsb=12
 ```
 
-The RTL backends print `Kernel cycles (launch to quiet):` beside `Total cycles:` — the count to compare against `perf_sim`'s. For the sim-vs-RTL tooling — `--rtl-mem-delay`, `--issue-boundary-trace` on the rtl backend, `tools/issue_stream_diff.py` and `tests/rtl_e2e/run_issue_diff.sh` / `run_kernel_diff.sh` — see the README's backend section.
+The `rtl` and `rtl_soc` backends print `Kernel cycles (launch to quiet):` beside `Total cycles:` — the count to compare against `perf_sim`'s; `rtl_cl`'s `Total cycles:` is the hardware CYCLE register. For the sim-vs-RTL tooling — `--rtl-mem-delay`, `--issue-boundary-trace` on the rtl backend, `tools/issue_stream_diff.py` and `tests/rtl_e2e/run_issue_diff.sh` / `run_kernel_diff.sh` — see the README's backend section.
 
 For the complete reference on trace generation (track layout, event schema, Perfetto workflow) and the full `Stats` performance-counter catalog, see [`/resources/trace_and_perf_counters.md`](trace_and_perf_counters.md).
 

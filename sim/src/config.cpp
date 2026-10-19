@@ -431,9 +431,10 @@ void SimConfig::validate() const {
             "hbm_fabric_model must be one of {\"dramsim3\", \"axi_fixed\"} (got \"" +
             hbm_fabric_model + "\")");
     }
-    if (hbm_slice_map != "local" && hbm_slice_map != "identity") {
+    if (hbm_slice_map != "local" && hbm_slice_map != "identity" &&
+        hbm_slice_map != "passthrough") {
         throw std::invalid_argument(
-            "hbm_slice_map must be one of {\"local\", \"identity\"} (got \"" +
+            "hbm_slice_map must be one of {\"local\", \"identity\", \"passthrough\"} (got \"" +
             hbm_slice_map + "\")");
     }
     if (hbm_channels_per_sm < 1 || hbm_channels_per_sm > 32 ||
@@ -488,7 +489,13 @@ void SimConfig::validate() const {
         // c's slices start at c << hbm_ch_sel_lsb, the upper halves at 2 GB --
         // so the 64 MB default footprint needs only slice 0's pseudo-channel.
         uint32_t max_pc = 0;
-        for (uint32_t s = 0; s < num_sms; ++s) {
+        if (hbm_slice_map == "passthrough") {
+            // The SM address is the AXI address: its bits [31:29] name the
+            // pseudo-channel.
+            max_pc = static_cast<uint32_t>(
+                (uint64_t{external_memory_size_bytes} - 1u) >> 29);
+        }
+        for (uint32_t s = 0; s < num_sms && hbm_slice_map != "passthrough"; ++s) {
             for (uint32_t c = 0; c < hbm_channels_per_sm; ++c) {
                 const std::array<uint32_t, 2> base = hbm_slice_base(*this, s, c);
                 for (uint32_t half = 0; half < 2; ++half) {

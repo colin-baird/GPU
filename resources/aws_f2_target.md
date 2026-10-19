@@ -292,6 +292,27 @@ that needs a working memory model and keeps the control-plane and image-window
 checks, which cover every piece of shell wiring except the HBM IP's own pin
 hookup.
 
+**The F2 setup in Verilator, without XSIM.** The vendor HBM model is not
+needed to run our own RTL against HBM timing. The Verilated CL-core harness
+(`rtl/harness/cl_core/`) runs `cl_core` — `soc_csr`, the load windows,
+`soc_top` and the per-channel Avalon→AXI3 bridges with their real clock
+crossings, at the 250 : 450 MHz ratio — at one or two SMs, and in its HBM
+fabric mode puts the simulator's own fabric behind the bridges' AXI faces: the
+CL package's register slice, the HBM IP's ports and switch (distance latency
+and lateral links), the controller latencies and the DRAMSim3 pseudo-channels
+of *Calibration basis*, one implementation shared with `hbm_f2`. That is
+multi-SM + the real bridge/CDC + HBM timing in one harness, reached as
+`gpu_sim --backend=rtl_cl --num-sms=<1|2> --memory-backend=hbm_f2
+--hbm-slice-map=passthrough --hbm-ch-sel-lsb=12` or a flagship bench's
+`--rtl-cl --memory-backend=hbm_f2 …`. What it is not: the deployment address
+map — the harness elaboration is `SLICE_REMAP = 0`, `CH_SEL_LSB = 12`, so
+every access below 512 MB lands on pseudo-channel 0 from every port and the
+committed placement above is not exercised (at two SMs, SM 1's ports sit one
+switch block from that channel and pay the switch's distance and lateral
+links); the shell, the vendor IP's own logic and the two SLR crossings of the
+6-SM floorplan are not in it; and the fabric is the calibrated model, not the
+hardened controller.
+
 ## Roofline (SM count versus area, the port, and the decode bounds)
 
 From the harvested per-SM numbers (84,827 LUT / 131 BRAM / 282 DSP; 256 INT8

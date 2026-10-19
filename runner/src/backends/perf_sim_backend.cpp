@@ -473,7 +473,7 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
                       << ",\n  \"wall_us_per_cycle\": " << wall_us_per_cycle;
             if (hbm_fabric) {
                 std::cout << ",\n";
-                hbm_fabric->report_json(std::cout);
+                hbm_fabric->axi().report_json(std::cout);
             }
             std::cout << "\n}\n";
         } else {
@@ -481,7 +481,7 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
             std::cout << "Grid-barrier releases:     " << machine.node().release_count() << "\n";
             std::cout << "Wall time:                 " << wall_seconds << " s ("
                       << wall_us_per_cycle << " us/cycle)\n";
-            if (hbm_fabric) hbm_fabric->report(std::cout);
+            if (hbm_fabric) hbm_fabric->axi().report(std::cout);
             std::cout << "\n";
         }
     }

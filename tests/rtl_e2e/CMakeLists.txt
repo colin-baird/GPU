@@ -64,6 +64,19 @@ function(add_kernel_diff_test name)
                      ${ARGN})
 endfunction()
 
+# The memory flags of the CL core's HBM fabric arms, named identically on both
+# sides: the simulator's hbm_f2 fabric under the CL harness elaboration's
+# address map (SLICE_REMAP=0, CH_SEL_LSB=12), and one engine channel, since
+# every access below 512 MB lands on pseudo-channel 0 under that map.
+set(_cl_hbm_flags --memory-backend=hbm_f2 --hbm-slice-map=passthrough
+                  --hbm-ch-sel-lsb=12 --hbm-dram-channels=1)
+set(_cl_hbm_extra_a "")
+set(_cl_hbm_extra_b "")
+foreach(_flag IN LISTS _cl_hbm_flags)
+    list(APPEND _cl_hbm_extra_a --extra-a ${_flag})
+    list(APPEND _cl_hbm_extra_b --extra-b ${_flag})
+endforeach()
+
 # Self-check mode: perf_sim on both sides of the differential. It proves the
 # harness, the manifest and the programs themselves -- every entry runs clean
 # and every dumped region is non-empty -- with no RTL backend present. The same
@@ -97,14 +110,49 @@ if(TARGET sm_top_harness)
     # as a package constant, so a config naming another size (or bank count)
     # must be refused up front rather than run on a machine whose narrow
     # address fields would alias a larger staging map onto the low region.
-    # PASS_REGULAR_EXPRESSION makes the refusal message the contract; the
-    # exit code (LOAD_CONFIG) is checked by the shell wrapper.
+    # The run must exit LOAD_CONFIG (4) AND print the refusal; both are
+    # checked in the shell, since a PASS_REGULAR_EXPRESSION property alone
+    # would ignore the exit code.
     add_test(NAME rtl_e2e_smem_geometry_refused
              COMMAND bash -c
-                 "$<TARGET_FILE:gpu_sim> --backend=rtl --shared-mem-size-words=10240 \
-                  ${CMAKE_CURRENT_BINARY_DIR}/s2_store_stride.elf; test $? -eq 4")
-    set_tests_properties(rtl_e2e_smem_geometry_refused PROPERTIES
-        PASS_REGULAR_EXPRESSION "differs from the elaborated scratchpad")
+                 "out=$($<TARGET_FILE:gpu_sim> --backend=rtl --shared-mem-size-words=10240 \
+                  ${CMAKE_CURRENT_BINARY_DIR}/s2_store_stride.elf 2>&1); rc=$?; \
+                  printf '%s\\n' \"$out\"; \
+                  test $rc -eq 4 && grep -qF -- 'differs from the elaborated scratchpad' <<< \"$out\"")
+
+    # The bring-up programs on the 1-SM F2 CL core with the simulator's HBM
+    # fabric behind its bridges (`--backend=rtl_cl --memory-backend=hbm_f2`,
+    # the elaboration's address map named on both sides; see rtl_e2e_cl_*
+    # below): the HBM fabric mode's smoke, every program byte-compared.
+    if(TARGET cl_core_harness_sms2 AND GPU_SIM_USE_DRAMSIM3)
+        add_kernel_diff_test(rtl_e2e_cl_hbm_smoke
+            --backend-a perf_sim ${_cl_hbm_extra_a}
+            --backend-b rtl_cl ${_cl_hbm_extra_b})
+
+        # The HBM fabric mode's address-map refusal: the elaboration's bridges
+        # are SLICE_REMAP=0 and its splitters CH_SEL_LSB=12, so a config naming
+        # another map would time every access on pseudo-channels the RTL never
+        # addresses. Each arm must exit LOAD_CONFIG (4) AND name the flags to
+        # pass; both are checked in the shell, since a PASS_REGULAR_EXPRESSION
+        # property alone would ignore the exit code.
+        set(_cl_hbm_refusals
+            "default_map|--memory-backend=hbm_f2|--hbm-slice-map=passthrough --hbm-ch-sel-lsb=12"
+            "deploy_lsb|--memory-backend=hbm_f2 --hbm-slice-map=passthrough|--hbm-slice-map=passthrough --hbm-ch-sel-lsb=12"
+            "identity_map|--memory-backend=hbm_f2 --hbm-slice-map=identity --hbm-ch-sel-lsb=12|--hbm-slice-map=passthrough --hbm-ch-sel-lsb=12"
+            "channels|--memory-backend=hbm_f2 --hbm-slice-map=passthrough --hbm-ch-sel-lsb=12 --hbm-channels-per-sm=2|--hbm-channels-per-sm=4")
+        foreach(_refusal IN LISTS _cl_hbm_refusals)
+            string(REPLACE "|" ";" _parts "${_refusal}")
+            list(GET _parts 0 _name)
+            list(GET _parts 1 _flags)
+            list(GET _parts 2 _named)
+            add_test(NAME rtl_e2e_cl_hbm_refused_${_name}
+                     COMMAND bash -c
+                         "out=$($<TARGET_FILE:gpu_sim> --backend=rtl_cl ${_flags} \
+                          ${CMAKE_CURRENT_BINARY_DIR}/s2_store_stride.elf 2>&1); rc=$?; \
+                          printf '%s\\n' \"$out\"; \
+                          test $rc -eq 4 && grep -qF -- '${_named}' <<< \"$out\"")
+        endforeach()
+    endif()
 
     # The RISC-V compliance sweep on the RTL backend (rv32ui + rv32um, 46
     # ELFs, ~3 s wall): the fast RTL-backend gate subset of tier 1. Requires
@@ -183,5 +231,26 @@ if(COMMAND add_gpu_kernel)
             --manifest ${_multi_sm6}
             --backend-a perf_sim --extra-a --functional-only
             --backend-b rtl_soc)
+    endif()
+
+    # The same golden against the 2-SM F2 CL core (`--backend=rtl_cl`): the
+    # concurrent machine behind its control plane, the real Avalon->AXI3
+    # bridges and their clock crossings — once over the harness's own
+    # fixed-latency slaves, once over the simulator's HBM fabric (switch,
+    # controller latencies, DRAMSim3 pseudo-channels) behind the bridges' AXI
+    # faces. The fabric arm names the elaboration's address map on both sides,
+    # and one engine channel: every access below 512 MB lands on
+    # pseudo-channel 0 under that map.
+    if(TARGET cl_core_harness_sms2)
+        add_kernel_diff_test(rtl_e2e_cl_diff
+            --manifest ${_multi_sm2}
+            --backend-a perf_sim
+            --backend-b rtl_cl)
+        if(GPU_SIM_USE_DRAMSIM3)
+            add_kernel_diff_test(rtl_e2e_cl_hbm_diff
+                --manifest ${_multi_sm2}
+                --backend-a perf_sim ${_cl_hbm_extra_a}
+                --backend-b rtl_cl ${_cl_hbm_extra_b})
+        endif()
     endif()
 endif()

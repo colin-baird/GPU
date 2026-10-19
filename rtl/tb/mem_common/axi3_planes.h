@@ -8,10 +8,13 @@
 // own, and it lives HERE ONCE: a divergence between two hand-held copies of it
 // would be a silent mis-wire (every field still reads plausible bytes), not a
 // compile error. Verilator gives a plane a scalar or a word array depending on
-// its total width — an accident of the elaborated geometry — so the accessor
-// shape per field (`get_bits` over `.data()` vs `get_scalar`) is chosen for
-// the widest plane any current consumer elaborates; a geometry that pushes a
-// scalar plane past 64 bits fails to compile here rather than misreading.
+// its total width — an accident of the elaborated geometry — so every field
+// the master drives is read through `plane_bits`, which picks the form from
+// the plane's C++ type and so serves every elaboration (the CL harness builds
+// two), except the whole-word data and strobe planes, which are word arrays
+// at every elaboration and are read word by word. The slave-driven write side
+// still names its forms: a geometry that pushes one of those scalar planes
+// past 64 bits fails to compile here rather than misreading.
 //
 // Consumers: `tb/cl_core/` (the composed lifecycle smoke) and
 // `harness/cl_core/` (the CL-core harness library).
@@ -41,42 +44,38 @@ constexpr uint32_t kAxi3IdW = 6;
 template <typename Dut, std::size_t N>
 void pull_axi3_planes(Dut& dut, std::array<Axi3PortView, N>& view,
                       uint32_t axi_addr_w) {
-    const uint32_t* araddr = dut.hbm_araddr.data();
-    const uint32_t* awaddr = dut.hbm_awaddr.data();
     const uint32_t* wdata = dut.hbm_wdata.data();
     const uint32_t* wstrb = dut.hbm_wstrb.data();
     for (uint32_t p = 0; p < static_cast<uint32_t>(N); p++) {
         Axi3PortView& v = view[p];
-        v.axi_arvalid = static_cast<uint8_t>((dut.hbm_arvalid >> p) & 1u);
-        v.axi_araddr = get_bits(araddr, p * axi_addr_w, axi_addr_w);
-        v.axi_arlen = static_cast<uint8_t>(
-            get_scalar(dut.hbm_arlen, p * kAxi3LenW, kAxi3LenW));
-        v.axi_arsize = static_cast<uint8_t>(
-            get_scalar(dut.hbm_arsize, p * kAxi3SizeW, kAxi3SizeW));
-        v.axi_arburst = static_cast<uint8_t>(
-            get_scalar(dut.hbm_arburst, p * kAxi3BurstW, kAxi3BurstW));
-        v.axi_arid = static_cast<uint8_t>(
-            get_scalar(dut.hbm_arid, p * kAxi3IdW, kAxi3IdW));
-        v.axi_rready = static_cast<uint8_t>((dut.hbm_rready >> p) & 1u);
-        v.axi_awvalid = static_cast<uint8_t>((dut.hbm_awvalid >> p) & 1u);
-        v.axi_awaddr = get_bits(awaddr, p * axi_addr_w, axi_addr_w);
-        v.axi_awlen = static_cast<uint8_t>(
-            get_scalar(dut.hbm_awlen, p * kAxi3LenW, kAxi3LenW));
-        v.axi_awsize = static_cast<uint8_t>(
-            get_scalar(dut.hbm_awsize, p * kAxi3SizeW, kAxi3SizeW));
-        v.axi_awburst = static_cast<uint8_t>(
-            get_scalar(dut.hbm_awburst, p * kAxi3BurstW, kAxi3BurstW));
-        v.axi_awid = static_cast<uint8_t>(
-            get_scalar(dut.hbm_awid, p * kAxi3IdW, kAxi3IdW));
-        v.axi_wvalid = static_cast<uint8_t>((dut.hbm_wvalid >> p) & 1u);
+        v.axi_arvalid = static_cast<uint8_t>(plane_bits(dut.hbm_arvalid, p, 1));
+        v.axi_araddr = plane_bits(dut.hbm_araddr, p * axi_addr_w, axi_addr_w);
+        v.axi_arlen = static_cast<uint8_t>(plane_bits(dut.hbm_arlen, p * kAxi3LenW, kAxi3LenW));
+        v.axi_arsize =
+            static_cast<uint8_t>(plane_bits(dut.hbm_arsize, p * kAxi3SizeW, kAxi3SizeW));
+        v.axi_arburst =
+            static_cast<uint8_t>(plane_bits(dut.hbm_arburst, p * kAxi3BurstW, kAxi3BurstW));
+        v.axi_arid = static_cast<uint8_t>(plane_bits(dut.hbm_arid, p * kAxi3IdW, kAxi3IdW));
+        v.axi_rready = static_cast<uint8_t>(plane_bits(dut.hbm_rready, p, 1));
+        v.axi_awvalid = static_cast<uint8_t>(plane_bits(dut.hbm_awvalid, p, 1));
+        v.axi_awaddr = plane_bits(dut.hbm_awaddr, p * axi_addr_w, axi_addr_w);
+        v.axi_awlen = static_cast<uint8_t>(plane_bits(dut.hbm_awlen, p * kAxi3LenW, kAxi3LenW));
+        v.axi_awsize =
+            static_cast<uint8_t>(plane_bits(dut.hbm_awsize, p * kAxi3SizeW, kAxi3SizeW));
+        v.axi_awburst =
+            static_cast<uint8_t>(plane_bits(dut.hbm_awburst, p * kAxi3BurstW, kAxi3BurstW));
+        v.axi_awid = static_cast<uint8_t>(plane_bits(dut.hbm_awid, p * kAxi3IdW, kAxi3IdW));
+        v.axi_wvalid = static_cast<uint8_t>(plane_bits(dut.hbm_wvalid, p, 1));
+        // Whole-word fields, word-indexed (the planes are wider than 64 bits
+        // at every elaboration, and a bit-serial read here would run on every
+        // fast edge of a flagship chain).
         for (uint32_t w = 0; w < static_cast<uint32_t>(kAvlWords); w++) {
             v.axi_wdata[w] = wdata[p * static_cast<uint32_t>(kAvlWords) + w];
         }
         v.axi_wstrb = wstrb[p];
-        v.axi_wlast = static_cast<uint8_t>((dut.hbm_wlast >> p) & 1u);
-        v.axi_wid = static_cast<uint8_t>(
-            get_scalar(dut.hbm_wid, p * kAxi3IdW, kAxi3IdW));
-        v.axi_bready = static_cast<uint8_t>((dut.hbm_bready >> p) & 1u);
+        v.axi_wlast = static_cast<uint8_t>(plane_bits(dut.hbm_wlast, p, 1));
+        v.axi_wid = static_cast<uint8_t>(plane_bits(dut.hbm_wid, p * kAxi3IdW, kAxi3IdW));
+        v.axi_bready = static_cast<uint8_t>(plane_bits(dut.hbm_bready, p, 1));
     }
 }
 

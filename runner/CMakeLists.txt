@@ -46,6 +46,14 @@ if(TARGET soc_top_harness)
     endif()
 endif()
 
+# The F2 CL-core RTL backend rides on both CL-core harness elaborations (1 and
+# 2 SMs, model classes Vcl_core / Vcl_core_sms2), x0 variants as above.
+if(TARGET cl_core_harness AND TARGET cl_core_harness_sms2)
+    target_sources(runner_lib PRIVATE src/backends/rtl_cl_backend.cpp)
+    target_compile_definitions(runner_lib PRIVATE RUNNER_HAVE_RTL_CL_BACKEND)
+    target_link_libraries(runner_lib PRIVATE cl_core_harness cl_core_harness_sms2)
+endif()
+
 # Main executable
 add_executable(gpu_sim src/main.cpp)
 target_link_libraries(gpu_sim PRIVATE runner_lib)

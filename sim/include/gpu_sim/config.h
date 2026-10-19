@@ -542,14 +542,18 @@ struct SimConfig {
     // control plane's reset default, half * channels + c for every SM. At one
     // SM the two coincide. "local" is defined at the pseudo-channel slice
     // grain, so a multi-SM run under it requires hbm_ch_sel_lsb == 29.
+    // "passthrough" is the bridge's SLICE_REMAP = 0 build, the Verilated CL
+    // core's: the AXI address is the SM address zero-extended, so SM address
+    // bits [31:29] name the pseudo-channel (0 below 512 MB).
     std::string hbm_slice_map = "local";
     // Pseudo-channels the DRAM engine instantiates (a power of two; every
     // pseudo-channel the slice map names for a slice the functional memory
     // can address must exist). Fewer channels tick faster; 32 is the device.
     uint32_t    hbm_dram_channels = 32;
     // AXI-domain register slices per direction between the bridge and the
-    // IP (the CL package's one slice per plane); 0 for a bridge wired
-    // straight to a slave, as the Verilated CL core is.
+    // IP (the CL package's one slice per plane, outside the Verilated CL
+    // core; its harness's HBM fabric mode models it from this knob); 0 for a
+    // bridge wired straight to a slave.
     uint32_t    hbm_reg_slice_axi = 1;
     // The bridge's command crossings (rtl/core/avl_axi3_bridge.sv: AR 4,
     // AW 4, W 8) and the crossing latency in destination cycles (fifo_async:
@@ -561,12 +565,8 @@ struct SimConfig {
     uint32_t    hbm_cdc_latency_cycles = 5;
     // AXI ticks the HBM controller adds beyond the DRAM engine's own timing
     // from a returned column to its R beat, and from a burst's last accepted
-    // chunk to its BRESP. The read figure is calibrated against published
-    // lone-read latencies of the same hardened controller and switch
-    // (resources/aws_f2_target.md, Calibration basis: the model's local
-    // page-hit / closed / miss read lands on 55 / 62 / 69 AXI cycles); the
-    // write-response figure has no public measurement and is set equal to
-    // it, an assumption.
+    // chunk to its BRESP. The read figure is calibrated, the write-response
+    // figure an assumption (resources/aws_f2_target.md, Calibration basis).
     uint32_t    hbm_ip_read_latency_axi = 43;
     uint32_t    hbm_ip_write_resp_latency_axi = 43;
     // The axi_fixed model's per-port slave: first R beat base + skew * c

@@ -69,6 +69,22 @@
 //     beats, beat-aligned, INCR, no 4 KB boundary crossing. The other 31
 //     ports stay strict for every burst.
 //
+// EXTERNAL TIMING (`external`, default null = the model's own engine). A
+// consumer whose timing comes from another model — the CL-core harness's
+// HBM fabric mode, where the simulator's HBM fabric (`gpu_sim::HbmAxiFaces`)
+// decides every port's readies and response ticks — points `external` at a
+// per-port `Axi3ExternalTiming` it refreshes before each `drive()`. The model
+// then takes WHEN from it and keeps everything else: the readies are the
+// external ones, an R beat goes out exactly when `r_fire` says (and must be
+// the beat the oldest accepted read owes next, index and RLAST alike), a
+// BRESP exactly when `b_fire` says (oldest completed burst first); the
+// latency, gap and jitter knobs and `b_stall` go unused. The bytes, the
+// snapshot-at-AR read data and every monitor below are unchanged, and the
+// external model's own consistency is checked too: a fire with nothing owed,
+// a beat out of step with the read it belongs to, or a fired beat the master
+// does not take (the external model assumes the bridge's constant
+// RREADY / BREADY) latches `error` like any other violation.
+//
 // LIMITS (documented, deliberate): one outstanding-ID universe — the model
 // asserts A-I2 rather than modeling per-ID reordering, because no ID
 // plurality is ever IN FLIGHT at this seam, in either mode; R bursts are
@@ -103,6 +119,19 @@ struct Axi3Config {
     // drives all-zero). Its bursts keep the strict §5.6.1 line shape; only
     // the other master's get the relaxed AXI3 rules.
     uint32_t line_id = 0;
+};
+
+// One port's timing for one cycle under EXTERNAL TIMING (header): the
+// readies to drive, and whether to present the next R beat (`r_beat` is its
+// index within the burst, `r_last` its RLAST) and the next BRESP.
+struct Axi3ExternalTiming {
+    bool ar_ready = false;
+    bool aw_ready = false;
+    bool w_ready = false;
+    bool r_fire = false;
+    uint32_t r_beat = 0;
+    bool r_last = false;
+    bool b_fire = false;
 };
 
 // The scalar AXI3 face for a DUT whose AXI ports are (SM, channel) PLANES
@@ -218,6 +247,9 @@ public:
     std::function<void(uint64_t addr, uint8_t value)> byte_writer =
         [this](uint64_t addr, uint8_t value) { mem[addr] = value; };
 
+    // EXTERNAL TIMING (header): null runs the model's own engine.
+    const Axi3ExternalTiming* external = nullptr;
+
     bool b_stall = false;            // park scheduled BRESPs (TB knob)
     bool inject_slverr_next_b = false;  // one-shot error response
 
@@ -244,6 +276,10 @@ public:
 
     // Pre-eval: this cycle's slave-driven inputs.
     void drive() {
+        if (external != nullptr) {
+            drive_external();
+            return;
+        }
         ar_ready_ = !pct(cfg.ready_pct);
         aw_ready_ = !pct(cfg.ready_pct);
         w_ready_  = !pct(cfg.ready_pct);
@@ -301,12 +337,16 @@ public:
             RdJob& job = rd_jobs_.front();
             job.beat++;
             if (job.beat == job.beats) rd_jobs_.pop_front();
+        } else if (r_firing_ && external != nullptr) {
+            fail("R: the master refused an externally timed beat");
         }
         if (b_firing_ && dut.axi_bready) {
             bresp_q_.pop_front();
             outstanding_wr_.pop_front();
             bresps_sent++;
             inject_slverr_next_b = false;
+        } else if (b_firing_ && external != nullptr) {
+            fail("B: the master refused an externally timed response");
         }
         cycle_++;
     }
@@ -356,6 +396,53 @@ private:
                    wstrb == o.wstrb && wlast == o.wlast;
         }
     };
+
+    // drive() under EXTERNAL TIMING: the readies and the response ticks come
+    // from `external`; what a fired beat carries comes from the model.
+    void drive_external() {
+        const Axi3ExternalTiming& t = *external;
+        ar_ready_ = t.ar_ready;
+        aw_ready_ = t.aw_ready;
+        w_ready_ = t.w_ready;
+        dut.axi_arready = ar_ready_ ? 1 : 0;
+        dut.axi_awready = aw_ready_ ? 1 : 0;
+        dut.axi_wready = w_ready_ ? 1 : 0;
+
+        r_firing_ = false;
+        if (t.r_fire) {
+            if (rd_jobs_.empty()) {
+                fail("R: externally timed beat with no accepted read owing one");
+            } else {
+                const RdJob& job = rd_jobs_.front();
+                const bool last = (job.beat == job.beats - 1);
+                if (static_cast<uint32_t>(job.beat) != t.r_beat || last != t.r_last) {
+                    fail("R: externally timed beat out of step with the read it "
+                         "belongs to");
+                }
+                r_firing_ = true;
+                for (int w = 0; w < kAvlWords; w++) {
+                    dut.axi_rdata[w] = job.line[static_cast<size_t>(
+                        job.beat * kAvlWords + w)];
+                }
+                dut.axi_rlast = last ? 1 : 0;
+                dut.axi_rid = static_cast<uint8_t>(id_value_);
+                dut.axi_rresp = 0;
+            }
+        }
+        dut.axi_rvalid = r_firing_ ? 1 : 0;
+
+        b_firing_ = false;
+        if (t.b_fire) {
+            if (bresp_q_.empty()) {
+                fail("B: externally timed response with no completed burst owing one");
+            } else {
+                b_firing_ = true;
+                dut.axi_bid = static_cast<uint8_t>(id_value_);
+                dut.axi_bresp = inject_slverr_next_b ? 2 : 0;
+            }
+        }
+        dut.axi_bvalid = b_firing_ ? 1 : 0;
+    }
 
     CmdSnap snap_ar() {
         CmdSnap s;

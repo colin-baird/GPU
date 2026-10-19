@@ -6,6 +6,9 @@
 #ifdef RUNNER_HAVE_RTL_SOC_BACKEND
 #include "runner/backends/rtl_soc_backend.h"
 #endif
+#ifdef RUNNER_HAVE_RTL_CL_BACKEND
+#include "runner/backends/rtl_cl_backend.h"
+#endif
 
 #include <iostream>
 
@@ -36,6 +39,16 @@ std::unique_ptr<Backend> create_backend(const std::string& name) {
 #else
     if (name == "rtl_soc") {
         std::cerr << "Error: rtl_soc backend not built (requires Verilator)\n";
+        return nullptr;
+    }
+#endif
+#ifdef RUNNER_HAVE_RTL_CL_BACKEND
+    if (name == "rtl_cl") {
+        return std::make_unique<RtlClBackend>();
+    }
+#else
+    if (name == "rtl_cl") {
+        std::cerr << "Error: rtl_cl backend not built (requires Verilator)\n";
         return nullptr;
     }
 #endif

@@ -210,14 +210,17 @@ inline LaunchResult run_launch_cl(FunctionalModel& model, SimConfig& config,
             std::to_string(ClCoreHarness::kSmemWords) + " words x " +
             std::to_string(ClCoreHarness::kSmemBanks) + " banks)");
     }
-    // `Axi3Slave` has no DRAM mode (cl_core_harness.h: there is no DRAMSim3
-    // constructor). Adding one is a memory-model change, not a runner option, so
-    // the request is refused rather than silently downgraded to fixed latency —
-    // which would report DRAM-backed numbers that were never measured.
+    // The CL core's memory is the F2 HBM path: `--memory-backend=hbm_f2` puts
+    // the simulator's own HBM fabric behind the RTL bridges' AXI faces
+    // (cl_core_harness.h, HBM FABRIC mode), the default `fixed` the harness's
+    // own fixed-latency slaves. The DDR3 model has no AXI-face form, so it is
+    // refused rather than silently downgraded to fixed latency — which would
+    // report DRAM-backed numbers that were never measured.
     if (config.memory_backend == "dramsim3") {
         throw std::runtime_error(
-            "--memory-backend=dramsim3 is not supported with --rtl-cl: the AXI3 "
-            "slave model has no DRAM mode (cl_core_harness.h)");
+            "--memory-backend=dramsim3 is not supported with --rtl-cl: the CL core's "
+            "memory is the F2 HBM path (use --memory-backend=hbm_f2 "
+            "--hbm-slice-map=passthrough --hbm-ch-sel-lsb=12)");
     }
 
     cl_launch_detail::ClMachine& machine = cl_launch_detail::cl_machine();
@@ -228,7 +231,8 @@ inline LaunchResult run_launch_cl(FunctionalModel& model, SimConfig& config,
         machine.store = std::make_unique<FlatMemoryStore>(model.memory());
         machine.harness = std::make_unique<ClCoreHarness>(
             static_cast<int>(config.external_memory_latency_cycles),
-            machine.store.get());
+            machine.store.get(),
+            config.memory_backend == "hbm_f2" ? &config : nullptr);
         // Construction latches an ID/GEOM mismatch into the error string
         // rather than throwing (cl_core_harness.h); surfacing it here, beside
         // the geometry refusals above, turns a wrong machine into one clean

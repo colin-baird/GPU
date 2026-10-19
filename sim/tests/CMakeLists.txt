@@ -63,6 +63,11 @@ add_gpu_test(test_multi_sm_machine test_multi_sm_machine.cpp)
 add_gpu_test(test_gbarrier_single_sm test_gbarrier_single_sm.cpp)
 add_gpu_test(test_fixed_memory_port test_fixed_memory_port.cpp)
 add_gpu_test(test_hbm_f2 test_hbm_f2.cpp)
+# The HBM fabric's AXI faces, and the shared AXI3 slave model's external
+# timing that the CL-core harness pairs with them (a header-only model over a
+# plain port-view struct, so no Verilated build is involved).
+add_gpu_test(test_hbm_axi_faces test_hbm_axi_faces.cpp)
+target_include_directories(test_hbm_axi_faces PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../rtl/tb/mem_common")
 add_gpu_test(test_writeback_arbiter_dual_ldst test_writeback_arbiter_dual_ldst.cpp)
 add_gpu_test(test_writeback_skid test_writeback_skid.cpp)
 add_gpu_test(test_tensor_orchestrator test_tensor_orchestrator.cpp)
