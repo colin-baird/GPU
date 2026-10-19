@@ -198,12 +198,19 @@ private:
 // -- there is no architectural fault path for the scratchpad; the SFU segment
 // table is clamp-tolerant too, but its out-of-range READS wrap rather than
 // returning 0, because its address path is a bare BRAM address).
-// The store has no kernel-arg seed: starts zeroed and
-// is cleared on reset/init.
+// The store has no kernel-arg seed and no architectural initial value: neither
+// CTRL.RESET nor a kernel launch clears it (spec sec 6.6), so a kernel may read
+// only bytes it wrote during the same launch. Construction and poison() fill
+// every word with kPoisonWord rather than zero, so a kernel that reads
+// unwritten scratchpad sees an obviously wrong value instead of a lucky zero.
 class SharedMemory {
 public:
+    // The fill for every word whose contents are undefined to a kernel. Every
+    // byte is non-zero, so an INT8 tile operand read from it is non-zero too.
+    static constexpr uint32_t kPoisonWord = 0xDEADBEEFu;
+
     explicit SharedMemory(uint32_t num_words)
-        : words_(num_words, 0) {}
+        : words_(num_words, kPoisonWord) {}
 
     uint32_t num_words() const { return static_cast<uint32_t>(words_.size()); }
 
@@ -248,8 +255,8 @@ public:
         words_[word_idx] = (words_[word_idx] & mask) | (static_cast<uint32_t>(value) << shift);
     }
 
-    void reset() {
-        std::fill(words_.begin(), words_.end(), 0u);
+    void poison() {
+        std::fill(words_.begin(), words_.end(), kPoisonWord);
     }
 
     // Bulk access for tests / future host-side seeding.

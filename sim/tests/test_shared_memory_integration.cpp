@@ -161,8 +161,9 @@ TEST_CASE("Shared memory integration: store-then-load same warp", "[integration]
 // and stores what it observed into a per-warp result register.
 //
 // Race-free design: warp 1 polls (SHLD-then-BEQ-zero loop) until it sees a
-// non-zero value at the agreed-upon address. The scratchpad starts zeroed
-// (SharedMemory::reset() in init), so the poll is unambiguous: the only way
+// non-zero value at the agreed-upon address. The scratchpad has no defined
+// launch value (spec 6.6), so the host zeroes the slot before the run; the
+// poll is then unambiguous: the only way
 // warp 1 sees non-zero is to have observed warp 0's SHST. No ordering is
 // assumed about scheduler ticks; the loop tolerates arbitrary delays.
 //
@@ -231,6 +232,7 @@ TEST_CASE("Shared memory integration: cross-warp visibility (per-SM scope)",
         SHST(5, 1, 32),                           // 0x1C: shmem[x1+32] = x5
         ECALL(),                                   // 0x20: ECALL (writer done)
     });
+    f.model.shared_memory().write32(32, 0);  // the rendezvous slot starts empty
 
     uint64_t cycles = f.run(50000);
 

@@ -47,12 +47,10 @@ void FunctionalModel::init_kernel(const SimConfig& config) {
     sequence_counter_ = 0;
     div_stack_peak_ = 0;
 
-    // TMEM has no kernel-argument seeding; it starts cleared on every kernel
-    // launch (spec sec 6.6).
-    tmem_.reset();
-    // The per-SM scratchpad has no kernel-argument seeding either; it starts
-    // cleared so a SHLD before any SHST returns 0.
-    shared_mem_.reset();
+    // TMEM and the scratchpad are NOT touched: TMEM is zeroed by CTRL.RESET
+    // only and persists across launches, and the scratchpad is cleared by
+    // neither (spec sec 6.6). Both carry the previous launch's contents into
+    // this one, exactly as the hardware's block RAMs do.
 
     for (uint32_t w = 0; w < MAX_WARPS; ++w) {
         // Every warp starts fully converged: all 32 lanes active, no armed rpc,
@@ -61,8 +59,8 @@ void FunctionalModel::init_kernel(const SimConfig& config) {
         armed_rpc_[w] = ArmedRpc{};
         div_stack_[w].clear();
         // Per-warp TMEM base resets to 0 on every kernel launch (spec sec 2.2,
-        // 6.6), alongside the TMEM clear above, so a binary that never issues
-        // TMEMBASE addresses rows exactly as it did pre-TMEMBASE.
+        // 6.6), so a binary that never issues TMEMBASE addresses rows exactly
+        // as the literal imm12 even after a launch that moved its base.
         tmem_base_[w] = 0;
         // Per-warp copy shape resets to the all-zero (illegal) descriptor on
         // every kernel launch, so a CPASYNC before the launch's first CPSHAPE
@@ -77,10 +75,12 @@ void FunctionalModel::init_kernel(const SimConfig& config) {
     }
 }
 
+// CTRL.RESET (spec sec 6.6). TMEM is zeroed; the scratchpad's contents are
+// undefined after a reset, which the model makes visible by poisoning it.
 void FunctionalModel::reset() {
     reg_file_.reset();
     tmem_.reset();
-    shared_mem_.reset();
+    shared_mem_.poison();
     panicked_ = false;
     panic_warp_ = 0;
     panic_cause_ = 0;

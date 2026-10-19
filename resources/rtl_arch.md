@@ -4029,6 +4029,8 @@ already refused. The predicate is SM-global (it waits on every warp's shared tra
 plane with the launched warp set through `active_d` — so the same-cycle §4.9 barrier-release count
 already sees it, and a configured warp count below `NUM_WARPS` leaves the remainder out of that
 count; reset stays all-active as the stand-in for standalone harnesses that never pulse the face.
+The same pulse clears every warp's `tmem_base_q` (as `rst_n` does), so a kernel that never issues
+TMEMBASE resolves its rows as the bare literal after a launch that moved its base (§6.6).
 `cps_valid_q` rides beside the issue face marking a dispatched CPSHAPE — which on the dispatch
 face is an ordinary no-`rd` ALU op — for the copy dispatch shim's per-warp shape file (the
 `tmrow_q` mould; registered here on the issue edge, owed ONE composition rank —
@@ -5730,15 +5732,18 @@ grid barrier for the end of the kernel.
 runner that a GPT-2 flagship bench installs under `--rtl`, giving every launch in the chain a fresh
 instance over one borrowed `FlatMemory`-backed store. That third consumer is why the store became
 pluggable; it needs nothing else the other two do not already use, because a fresh instance per
-launch is precisely what the simulator's own per-launch semantics are (fresh `TimingModel`, cleared
-register file / TMEM / scratchpad / divergence state, persistent external memory). The per-launch
+launch covers what the simulator re-establishes per launch (fresh `TimingModel`, re-seeded register
+file and divergence state, persistent external memory). It is stricter than a relaunch: TMEM and the
+scratchpad persist across launches on hardware and in the simulator's chain (§6.6), while a fresh
+instance starts both at power-up zero, so this runner cannot expose a kernel that leans on zeroed
+on-chip state at launch -- the simulator chain and the CL core's relaunch can. The per-launch
 `LAUNCH` line both runners emit under `GPU_SIM_LAUNCH_DUMP=1` -- the direct sim-vs-RTL correlation
 -- is specified in `trace_and_perf_counters.md`.
 
 **The §6.6 zero sweep runs at BRING-UP, not at launch.** §6.6 attaches "Tensor Memory (TMEM) is
 zeroed" to `CTRL.RESET`; the two per-warp registers that clear on both events (the copy shape
 register and the TMEM base register) say "both on reset and on every kernel launch" explicitly and
-the TMEM bullet does not. Construction plus reset is this harness's stand-in for `CTRL.RESET`, so
+the TMEM bullet states that `CTRL.RESET` is the only event that zeroes TMEM. Construction plus reset is this harness's stand-in for `CTRL.RESET`, so
 the sweep belongs there. It is redundant for correctness -- TMEM is block RAM and powers up zeroed
 -- and kept anyway, so the harness does not silently rest on power-up state for a property the spec
 assigns to reset.

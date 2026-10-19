@@ -105,10 +105,15 @@ public:
     // that could drift from TMEMBASE.
     uint16_t tmem_base(WarpId warp) const { return tmem_base_[warp]; }
 
-    // Initialize all warps for kernel launch
+    // Kernel launch (spec sec 6.2): seeds the register file, marks the
+    // launched warps active, and clears the per-launch architectural state
+    // (divergence state, TMEM base, copy shape, panic latch). TMEM and the
+    // scratchpad persist from the previous launch (spec sec 6.6).
     void init_kernel(const SimConfig& config);
 
-    // Reset all state
+    // CTRL.RESET (spec sec 6.6): every warp inactive, TMEM zeroed, the
+    // per-warp registers cleared, and the scratchpad poisoned (its contents
+    // are undefined after a reset; SharedMemory::kPoisonWord).
     void reset();
 
     // Per-warp active mask accessor (spec sec 2.6). Architectural state, exactly

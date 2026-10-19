@@ -236,6 +236,7 @@ void Stats::report(std::ostream& out, uint32_t num_warps) const {
             out << "HBM bridge stall cycles:   " << hbm_bridge_stall_cycles
                 << " (RAW hold " << hbm_bridge_raw_hold_cycles << ")\n";
             out << "HBM non-local accesses:    " << hbm_nonlocal_accesses << "\n";
+            out << "HBM lateral stall ticks:   " << hbm_lateral_stall_ticks << "\n";
             for (uint32_t pc = 0; pc < 32; ++pc) {
                 if (hbm_pc_reads[pc] == 0 && hbm_pc_writes[pc] == 0) continue;
                 out << "  HBM PC " << std::setw(2) << pc << ":              reads=" << hbm_pc_reads[pc]
@@ -508,6 +509,7 @@ void Stats::report_json(std::ostream& out, uint32_t num_warps) const {
     out << "  \"hbm_nonlocal_accesses\": " << hbm_nonlocal_accesses << ",\n";
     out << "  \"hbm_bridge_stall_cycles\": " << hbm_bridge_stall_cycles << ",\n";
     out << "  \"hbm_bridge_raw_hold_cycles\": " << hbm_bridge_raw_hold_cycles << ",\n";
+    out << "  \"hbm_lateral_stall_ticks\": " << hbm_lateral_stall_ticks << ",\n";
     out << "  \"total_load_latency\": " << total_load_latency << ",\n";
     out << "  \"total_loads_completed\": " << total_loads_completed << ",\n";
     out << "  \"gather_buffer_stall_cycles\": " << gather_buffer_stall_cycles << ",\n";

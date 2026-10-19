@@ -287,15 +287,18 @@ struct Stats {
     // spec §5.6.2). Per pseudo-channel, this SM's line reads, line writes
     // and the AXI beats they carried, keyed by the slice map's verdict;
     // the accesses whose pseudo-channel lies outside the port's crossbar
-    // segment; and the cycles a command stood refused at a bridge face
+    // segment; the cycles a command stood refused at a bridge face
     // (`avl_waitrequest`), with the same-address read-after-write hold's
-    // share of them.
+    // share of them; and the AXI ticks a non-local R beat or W beat of this
+    // SM's ports stood ready but was held off its master pair's lateral
+    // crossbar link (busy, or granted to the pair's other master).
     std::array<uint64_t, 32> hbm_pc_reads{};
     std::array<uint64_t, 32> hbm_pc_writes{};
     std::array<uint64_t, 32> hbm_pc_beats{};
     uint64_t hbm_nonlocal_accesses = 0;
     uint64_t hbm_bridge_stall_cycles = 0;
     uint64_t hbm_bridge_raw_hold_cycles = 0;
+    uint64_t hbm_lateral_stall_ticks = 0;
     // Shared lane<->line network (spec §5.3.1 Port model). Beats spent
     // moving data across the lane/line boundary: one per beat, so an
     // operation contributes its own granted beat count -- the phased

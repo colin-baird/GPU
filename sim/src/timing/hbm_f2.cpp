@@ -15,6 +15,26 @@
 
 namespace gpu_sim {
 
+namespace {
+
+// The global-addressing switch (resources/aws_f2_target.md, Calibration
+// basis). Lone-read latency over local, page hit, AXI port group to
+// pseudo-channel 0, published for the hardened switch of the same family:
+// +1 / +3 / +5 at one to three blocks, +16 / +18 / +20 / +22 at four to
+// seven, where the path crosses to the other stack -- `2d - 1` per block
+// distance d plus 9 for the stack crossing, every point exact.
+constexpr uint32_t kXbarTicksPerBlock = 2;
+constexpr uint32_t kXbarStackCrossTicks = 9;
+constexpr uint32_t kXbarBlocksPerStack = 4;
+// The lateral links run at half the port rate: an R beat holds its link two
+// ticks, and a write burst two per W beat plus two for the master switch
+// (the published write efficiencies -- 24.9 / 33.3 / 39.9 / 44.4 / 47 % at
+// 1 / 2 / 4 / 8 / 16 beats -- are beats / (2 * beats + 2)).
+constexpr int64_t kLateralTicksPerBeat = 2;
+constexpr int64_t kLateralWriteBurstTicks = 2;
+
+} // namespace
+
 // ===========================================================================
 // Parameters
 // ===========================================================================
@@ -42,7 +62,6 @@ HbmF2Params HbmF2Params::from_config(const SimConfig& config) {
     p.reg_slice = config.hbm_reg_slice_axi;
     p.ip_read_latency = config.hbm_ip_read_latency_axi;
     p.ip_write_resp_latency = config.hbm_ip_write_resp_latency_axi;
-    p.nonlocal_penalty = config.hbm_xbar_nonlocal_penalty_axi;
     p.max_outstanding_writes = config.mem_splitter_max_outstanding_writes;
     p.dram_channels = config.hbm_dram_channels;
     p.axi_fixed = (config.hbm_fabric_model == "axi_fixed");
@@ -160,6 +179,10 @@ void HbmFabric::push_to_sm(HbmCdcToSm<T>& x, const T& payload, int64_t k) {
 HbmFabric::HbmFabric(const SimConfig& config)
     : params_(HbmF2Params::from_config(config)),
       ports_(params_.num_ports),
+      r_links_((params_.num_ports + 1) / 2),
+      w_links_((params_.num_ports + 1) / 2),
+      link_want_(params_.num_ports, 0),
+      link_grant_(params_.num_ports, 0),
       pc_traffic_(32) {
     if (params_.beats < 1 || params_.beats > 16) {
         throw std::invalid_argument("HbmFabric: a line must be 1..16 beats");
@@ -238,10 +261,30 @@ uint32_t HbmFabric::pseudo_channel_of(uint64_t axi_addr) const {
 }
 
 bool HbmFabric::current_is_nonlocal(uint32_t port, uint64_t axi_addr) const {
-    // The hardened crossbar is eight 4x4 blocks: a port reaches the four
+    // The hardened switch is eight 4x4 blocks: a port reaches the four
     // pseudo-channels of its own block directly, everything else over the
     // lateral links.
     return (pseudo_channel_of(axi_addr) / 4u) != (port / 4u);
+}
+
+uint32_t HbmFabric::xbar_latency(uint32_t port, uint64_t axi_addr) const {
+    if (params_.axi_fixed) return 0;
+    const uint32_t src = port / 4u;
+    const uint32_t dst = pseudo_channel_of(axi_addr) / 4u;
+    if (src == dst) return 0;
+    const uint32_t d = src > dst ? src - dst : dst - src;
+    const bool cross = (src / kXbarBlocksPerStack) != (dst / kXbarBlocksPerStack);
+    return kXbarTicksPerBlock * d - 1u + (cross ? kXbarStackCrossTicks : 0u);
+}
+
+bool HbmFabric::lateral(uint32_t port, uint64_t axi_addr) const {
+    return !params_.axi_fixed && current_is_nonlocal(port, axi_addr);
+}
+
+uint64_t HbmFabric::drain_lateral_stall_ticks(uint32_t port) {
+    const uint64_t n = ports_[port].lateral_stalls;
+    ports_[port].lateral_stalls = 0;
+    return n;
 }
 
 uint32_t HbmFabric::read_latency_for(uint32_t port) const {
@@ -365,7 +408,79 @@ void HbmFabric::on_read_complete(uint64_t addr) {
     }
 }
 
+// The read beat the port's head burst owes next is due at the IP's R face
+// this tick: its chunk has returned, the controller's latency has passed (the
+// DRAM model's only: the fixed slave's latency is its whole figure) and the
+// port's previous beat went out on an earlier tick.
+bool HbmFabric::r_beat_due(const Port& p, int64_t k) const {
+    if (p.reads.empty()) return false;
+    const ReadBurst& r = p.reads.front();
+    const uint32_t i = r.beats_sent;
+    const int64_t ctrl = params_.axi_fixed ? 0 : static_cast<int64_t>(params_.ip_read_latency);
+    return i < params_.beats && r.chunk_done[i] >= 0 && k >= r.chunk_done[i] + 1 + ctrl &&
+           k >= p.last_r_tick + 1;
+}
+
+bool HbmFabric::w_beat_ready(const Port& p, uint32_t port, int64_t k) const {
+    if (!p.w_path.empty()) return p.w_path.front().ready <= k;
+    return params_.reg_slice == 0 && head_valid(p.w, k) &&
+           xbar_latency(port, p.w.q[p.w.popped - p.w.erased].payload.axi_addr) == 0;
+}
+
+const HbmWBeat& HbmFabric::w_beat_peek(const Port& p) const {
+    if (!p.w_path.empty()) return p.w_path.front().payload;
+    return p.w.q[p.w.popped - p.w.erased].payload;
+}
+
+// The IP can take a W beat: some burst's data stream is open, or a new
+// burst can open (two bursts' data at most ahead of the DRAM queue).
+bool HbmFabric::w_has_room(const Port& p) const {
+    for (const WriteBurst& b : p.writes) {
+        if (b.beats < params_.beats) return true;
+    }
+    return p.writes.size() < 2;
+}
+
+// One tick's grants on one direction's lateral links from the requests in
+// `link_want_`: a free link goes to its lone requester, or to the pair
+// member that did not hold it last when both wait; a requester left without
+// a grant stalls this tick.
+void HbmFabric::arbitrate_links(std::vector<LateralLink>& links, int64_t k) {
+    for (uint32_t l = 0; l < links.size(); ++l) {
+        const uint32_t a = 2 * l;
+        const uint32_t b = a + 1;
+        const bool wa = link_want_[a] != 0;
+        const bool wb = b < params_.num_ports && link_want_[b] != 0;
+        link_grant_[a] = 0;
+        if (b < params_.num_ports) link_grant_[b] = 0;
+        if (!wa && !wb) continue;
+        uint32_t g = wa ? a : b;
+        if (links[l].free_tick > k) {
+            g = params_.num_ports;  // nobody
+        } else if (wa && wb) {
+            g = (links[l].last_owner == a) ? b : a;
+        }
+        for (uint32_t i : {a, b}) {
+            if (i >= params_.num_ports || link_want_[i] == 0) continue;
+            if (i == g) {
+                link_grant_[i] = 1;
+            } else {
+                ports_[i].lateral_stalls++;
+                lateral_stalls_++;
+            }
+        }
+    }
+}
+
 void HbmFabric::run_axi_tick(int64_t k) {
+    // The write-direction links, ahead of the IP's W face: a port asks for
+    // its link when a non-local W beat stands ready and the IP has room.
+    for (uint32_t i = 0; i < params_.num_ports; ++i) {
+        const Port& p = ports_[i];
+        link_want_[i] = w_beat_ready(p, i, k) && w_has_room(p) &&
+                        lateral(i, w_beat_peek(p).axi_addr);
+    }
+    arbitrate_links(w_links_, k);
     for (uint32_t i = 0; i < params_.num_ports; ++i) {
         Port& p = ports_[i];
         ip_accept(p, i, k);
@@ -381,6 +496,13 @@ void HbmFabric::run_axi_tick(int64_t k) {
         }
 #endif
     }
+    // The read-direction links, ahead of the IP's R face: a port asks for
+    // its link when a beat for a non-local burst is due.
+    for (uint32_t i = 0; i < params_.num_ports; ++i) {
+        const Port& p = ports_[i];
+        link_want_[i] = r_beat_due(p, k) && lateral(i, p.reads.front().cmd.axi_addr);
+    }
+    arbitrate_links(r_links_, k);
     for (uint32_t i = 0; i < params_.num_ports; ++i) {
         Port& p = ports_[i];
         ip_return(p, i, k);
@@ -388,54 +510,53 @@ void HbmFabric::run_axi_tick(int64_t k) {
     }
 }
 
-// The IP's command faces at tick k: the AR / AW / W standing at the
-// register slice (or, with no slice, at the crossing's head) is taken when
-// the IP can queue it.
+// The IP's command faces at tick k: the AR / AW at the end of its slice and
+// switch path (or, with neither, at the crossing's head) and the W beat at
+// its slice (or head) are taken when the IP can queue them; a non-local W
+// beat also needs this tick's grant of its master pair's write link.
 void HbmFabric::ip_accept(Port& p, uint32_t port, int64_t k) {
     const bool sliced = params_.reg_slice != 0;
 
-    // A source's readiness: through the slice when there is one, else the
-    // crossing head itself (held `penalty` ticks for a non-local command).
+    // A command's readiness: the oldest entry on its path, else -- with no
+    // slice and no switch latency to pay -- the crossing head itself.
     auto ar_ready = [&]() -> bool {
-        if (sliced) return p.ar_slice.has_value() && p.ar_slice_ready <= k;
-        if (!head_valid(p.ar, k)) return false;
-        const auto& e = p.ar.q[p.ar.popped - p.ar.erased];
-        const int64_t since = std::max(e.issue_tick + 2, p.ar.last_pop_tick + 1);
-        const int64_t pen = current_is_nonlocal(port, e.payload.axi_addr) ? params_.nonlocal_penalty : 0;
-        return k >= since + pen;
+        if (!p.ar_path.empty()) return p.ar_path.front().ready <= k;
+        return !sliced && head_valid(p.ar, k) &&
+               xbar_latency(port, p.ar.q[p.ar.popped - p.ar.erased].payload.axi_addr) == 0;
+    };
+    auto ar_peek = [&]() -> const HbmArCmd& {
+        if (!p.ar_path.empty()) return p.ar_path.front().payload;
+        return p.ar.q[p.ar.popped - p.ar.erased].payload;
     };
     auto ar_take = [&]() -> HbmArCmd {
-        if (sliced) {
-            HbmArCmd c = *p.ar_slice;
-            p.ar_slice.reset();
+        if (!p.ar_path.empty()) {
+            HbmArCmd c = p.ar_path.front().payload;
+            p.ar_path.pop_front();
             return c;
         }
         return pop_cdc(p.ar, k);
     };
     auto aw_ready = [&]() -> bool {
-        if (sliced) return p.aw_slice.has_value() && p.aw_slice_ready <= k;
-        if (!head_valid(p.aw, k)) return false;
-        const auto& e = p.aw.q[p.aw.popped - p.aw.erased];
-        const int64_t since = std::max(e.issue_tick + 2, p.aw.last_pop_tick + 1);
-        const int64_t pen = current_is_nonlocal(port, e.payload.axi_addr) ? params_.nonlocal_penalty : 0;
-        return k >= since + pen;
+        if (!p.aw_path.empty()) return p.aw_path.front().ready <= k;
+        return !sliced && head_valid(p.aw, k) &&
+               xbar_latency(port, p.aw.q[p.aw.popped - p.aw.erased].payload.axi_addr) == 0;
+    };
+    auto aw_peek = [&]() -> const HbmAwCmd& {
+        if (!p.aw_path.empty()) return p.aw_path.front().payload;
+        return p.aw.q[p.aw.popped - p.aw.erased].payload;
     };
     auto aw_take = [&]() -> HbmAwCmd {
-        if (sliced) {
-            HbmAwCmd c = *p.aw_slice;
-            p.aw_slice.reset();
+        if (!p.aw_path.empty()) {
+            HbmAwCmd c = p.aw_path.front().payload;
+            p.aw_path.pop_front();
             return c;
         }
         return pop_cdc(p.aw, k);
     };
-    auto w_ready = [&]() -> bool {
-        if (sliced) return p.w_slice.has_value() && p.w_slice_ready <= k;
-        return head_valid(p.w, k);
-    };
     auto w_take = [&]() -> HbmWBeat {
-        if (sliced) {
-            HbmWBeat b = *p.w_slice;
-            p.w_slice.reset();
+        if (!p.w_path.empty()) {
+            HbmWBeat b = p.w_path.front().payload;
+            p.w_path.pop_front();
             return b;
         }
         return pop_cdc(p.w, k);
@@ -445,8 +566,7 @@ void HbmFabric::ip_accept(Port& p, uint32_t port, int64_t k) {
     // engine has not all queued yet.
     if (ar_ready()) {
         const bool tail_open = !p.reads.empty() && p.reads.back().chunks_issued < params_.beats;
-        HbmArCmd peek = sliced ? *p.ar_slice : p.ar.q[p.ar.popped - p.ar.erased].payload;
-        if (!tail_open && dram_will_accept(peek.axi_addr, false)) {
+        if (!tail_open && dram_will_accept(ar_peek().axi_addr, false)) {
             HbmArCmd c = ar_take();
             ReadBurst r;
             r.cmd = c;
@@ -469,15 +589,15 @@ void HbmFabric::ip_accept(Port& p, uint32_t port, int64_t k) {
 
     // AW: attaches to the oldest burst whose data led its address, else
     // opens a burst; the IP holds at most two bursts' data ahead of the DRAM
-    // queue (UNMEASURED: the controller's write-data buffering).
+    // queue (a model constant: the controller's write-data buffering is not
+    // published).
     if (aw_ready()) {
         WriteBurst* leading = nullptr;
         for (WriteBurst& b : p.writes) {
             if (!b.have_aw) { leading = &b; break; }
         }
-        HbmAwCmd peek = sliced ? *p.aw_slice : p.aw.q[p.aw.popped - p.aw.erased].payload;
         const bool room = leading != nullptr || p.writes.size() < 2;
-        if (room && dram_will_accept(peek.axi_addr, true)) {
+        if (room && dram_will_accept(aw_peek().axi_addr, true)) {
             HbmAwCmd c = aw_take();
             if (leading == nullptr) {
                 WriteBurst b;
@@ -496,23 +616,32 @@ void HbmFabric::ip_accept(Port& p, uint32_t port, int64_t k) {
         }
     }
 
-    // W: one beat per tick into the oldest burst whose data stream is open.
-    if (w_ready()) {
-        WriteBurst* target = nullptr;
-        for (WriteBurst& b : p.writes) {
-            if (b.beats < params_.beats) { target = &b; break; }
-        }
-        if (target == nullptr && p.writes.size() < 2) {
-            WriteBurst b;
-            b.beat_tick.fill(-1);
-            p.writes.push_back(b);
-            target = &p.writes.back();
-        }
-        if (target != nullptr) {
-            HbmWBeat beat = w_take();
+    // W: one beat per tick into the oldest burst whose data stream is open
+    // (the AW above never changes whether one is: it opens a burst only
+    // when fewer than two are held, which already leaves the W face room).
+    // A non-local beat crosses its pair's write link, which it holds for
+    // two ticks, and the burst's last beat two more.
+    if (w_beat_ready(p, port, k) && w_has_room(p)) {
+        const bool over_link = lateral(port, w_beat_peek(p).axi_addr);
+        if (!over_link || link_grant_[port] != 0) {
+            WriteBurst* target = nullptr;
+            for (WriteBurst& b : p.writes) {
+                if (b.beats < params_.beats) { target = &b; break; }
+            }
+            if (target == nullptr) {
+                WriteBurst b;
+                b.beat_tick.fill(-1);
+                p.writes.push_back(b);
+                target = &p.writes.back();
+            }
+            const HbmWBeat beat = w_take();
             target->beat_tick[target->beats] = k;
             target->beats++;
-            (void)beat;
+            if (over_link) {
+                LateralLink& link = w_links_[port / 2];
+                link.free_tick = k + kLateralTicksPerBeat + (beat.last ? kLateralWriteBurstTicks : 0);
+                link.last_owner = port;
+            }
         }
     }
 }
@@ -555,15 +684,15 @@ void HbmFabric::ip_issue_chunks(Port& p, uint32_t port, int64_t k) {
 }
 
 // The IP's response faces at tick k: one R beat and one B per port per
-// tick, in order, through the return slice into the bridge's crossings.
+// tick, in order, through the return slice into the bridge's crossings. A
+// beat for a non-local burst also needs this tick's grant of its master
+// pair's read link, which it then holds for two ticks.
 void HbmFabric::ip_return(Port& p, uint32_t port, int64_t k) {
-    (void)port;
-    if (!p.reads.empty()) {
+    if (r_beat_due(p, k)) {
         ReadBurst& r = p.reads.front();
-        const uint32_t i = r.beats_sent;
-        if (i < params_.beats && r.chunk_done[i] >= 0 &&
-            k >= r.chunk_done[i] + 1 + static_cast<int64_t>(params_.ip_read_latency) &&
-            k >= p.last_r_tick + 1) {
+        const bool over_link = lateral(port, r.cmd.axi_addr);
+        if (!over_link || link_grant_[port] != 0) {
+            const uint32_t i = r.beats_sent;
             HbmRBeat beat;
             beat.mshr_id = r.cmd.mshr_id;
             beat.line_addr = r.cmd.line_addr;
@@ -571,6 +700,11 @@ void HbmFabric::ip_return(Port& p, uint32_t port, int64_t k) {
             beat.last = (i + 1 == params_.beats);
             push_to_sm(p.r_out, beat, k + static_cast<int64_t>(params_.reg_slice));
             p.last_r_tick = k;
+            if (over_link) {
+                LateralLink& link = r_links_[port / 2];
+                link.free_tick = k + kLateralTicksPerBeat;
+                link.last_owner = port;
+            }
             r.beats_sent++;
             if (r.beats_sent == params_.beats) p.reads.pop_front();
         }
@@ -581,25 +715,32 @@ void HbmFabric::ip_return(Port& p, uint32_t port, int64_t k) {
     }
 }
 
-// The crossings' AXI side at tick k: heads handed into free register
-// slices, then the RAM-read bookkeeping behind this tick's pops.
+// The crossings' AXI side at tick k: heads handed into their slice and
+// switch paths (an AR or AW enters while its path holds fewer entries than
+// the slice plus its own switch latency, so a local command waits for the
+// one-entry slice and a non-local one streams through the pipeline), then
+// the RAM-read bookkeeping behind this tick's pops.
 void HbmFabric::cross_commands(Port& p, uint32_t port, int64_t k) {
-    if (params_.reg_slice != 0) {
-        if (!p.ar_slice.has_value() && head_valid(p.ar, k)) {
-            HbmArCmd c = pop_cdc(p.ar, k);
-            const int64_t pen = current_is_nonlocal(port, c.axi_addr) ? params_.nonlocal_penalty : 0;
-            p.ar_slice = c;
-            p.ar_slice_ready = k + static_cast<int64_t>(params_.reg_slice) + pen;
+    const uint32_t slice = params_.reg_slice;
+    if (head_valid(p.ar, k)) {
+        const uint32_t lat =
+            slice + xbar_latency(port, p.ar.q[p.ar.popped - p.ar.erased].payload.axi_addr);
+        if (lat > 0 && p.ar_path.size() < lat) {
+            p.ar_path.push_back({pop_cdc(p.ar, k), k + static_cast<int64_t>(lat)});
         }
-        if (!p.aw_slice.has_value() && head_valid(p.aw, k)) {
-            HbmAwCmd c = pop_cdc(p.aw, k);
-            const int64_t pen = current_is_nonlocal(port, c.axi_addr) ? params_.nonlocal_penalty : 0;
-            p.aw_slice = c;
-            p.aw_slice_ready = k + static_cast<int64_t>(params_.reg_slice) + pen;
+    }
+    if (head_valid(p.aw, k)) {
+        const uint32_t lat =
+            slice + xbar_latency(port, p.aw.q[p.aw.popped - p.aw.erased].payload.axi_addr);
+        if (lat > 0 && p.aw_path.size() < lat) {
+            p.aw_path.push_back({pop_cdc(p.aw, k), k + static_cast<int64_t>(lat)});
         }
-        if (!p.w_slice.has_value() && head_valid(p.w, k)) {
-            p.w_slice = pop_cdc(p.w, k);
-            p.w_slice_ready = k + static_cast<int64_t>(params_.reg_slice);
+    }
+    if (head_valid(p.w, k)) {
+        const uint32_t lat =
+            slice + xbar_latency(port, p.w.q[p.w.popped - p.w.erased].payload.axi_addr);
+        if (lat > 0 && p.w_path.size() < lat) {
+            p.w_path.push_back({pop_cdc(p.w, k), k + static_cast<int64_t>(lat)});
         }
     }
     issue_cdc(p.ar, k);
@@ -613,7 +754,8 @@ void HbmFabric::report(std::ostream& out) const {
     out << "HBM fabric (" << (params_.axi_fixed ? "axi_fixed" : "dramsim3") << "): "
         << params_.num_ports << " ports, " << params_.dram_channels
         << " pseudo-channels, " << axi_tick_ << " AXI ticks, " << dram_ticks_
-        << " DRAM ticks, " << ip_refusals_ << " IP refusals\n";
+        << " DRAM ticks, " << ip_refusals_ << " IP refusals, " << lateral_stalls_
+        << " lateral-link stall ticks\n";
     for (uint32_t pc = 0; pc < pc_traffic_.size(); ++pc) {
         const PcTraffic& t = pc_traffic_[pc];
         if (t.reads == 0 && t.writes == 0) continue;
@@ -627,6 +769,7 @@ void HbmFabric::report_json(std::ostream& out) const {
         << "\",\n  \"hbm_axi_ticks\": " << axi_tick_
         << ",\n  \"hbm_dram_ticks\": " << dram_ticks_
         << ",\n  \"hbm_ip_refusal_ticks\": " << ip_refusals_
+        << ",\n  \"hbm_lateral_stall_ticks\": " << lateral_stalls_
         << ",\n  \"hbm_pc_reads\": [";
     for (uint32_t pc = 0; pc < pc_traffic_.size(); ++pc) {
         if (pc > 0) out << ", ";
@@ -727,6 +870,7 @@ void HbmF2Channel::evaluate_fabric() {
     sm_cycle_++;
     const uint64_t X = sm_cycle_;
     request_stall_.reset();
+    stats_.hbm_lateral_stall_ticks += fabric_->drain_lateral_stall_ticks(port_);
 
     // 1. Reads whose last beat stood at the face last cycle complete now
     //    (the transport's metadata push rides the last beat's register).
@@ -847,6 +991,7 @@ void HbmF2Channel::evaluate_fabric() {
                     if (fabric_->current_is_nonlocal(port_, axi_addr)) stats_.hbm_nonlocal_accesses++;
                 }
                 HbmWBeat beat;
+                beat.axi_addr = axi_addr;
                 beat.beat = b;
                 beat.last = (b + 1 == beats_);
                 fabric_->push_w(port_, beat, X);

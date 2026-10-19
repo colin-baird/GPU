@@ -12,11 +12,19 @@
 // What init_kernel() DOES reset on every launch (so callers do not have to):
 //   * the register file (re-seeded with this launch's kernel_args),
 //   * the per-warp active mask + armed-rpc + divergence stacks,
-//   * Tensor Memory (TMEM), cleared,
-//   * SharedMemory (the SHLD/SHST scratchpad), cleared.
-// What it does NOT touch: FlatMemory (external DRAM) — it persists. The L1 data
-// cache lives in the TimingModel, so a fresh TimingModel per launch also starts
-// the cache cold; because the cache is write-through, resident FlatMemory is
+//   * the per-warp TMEM base and copy shape registers.
+// What it does NOT touch — the state spec sec 6.6 carries across a launch:
+//   * FlatMemory (external DRAM),
+//   * Tensor Memory (TMEM): zeroed only when the model is built or reset(),
+//     so a launch sees the previous launch's rows, as on hardware,
+//   * SharedMemory (the scratchpad): poisoned when the model is built or
+//     reset(), then carried launch to launch; its contents are undefined to
+//     a kernel that did not write them this launch.
+// The persistent model is therefore the multi-launch relaunch the hardware
+// performs: a kernel that leans on zeroed TMEM or scratchpad at launch fails
+// here as it would on the device. The L1 data cache lives in the TimingModel,
+// so a fresh TimingModel per launch starts the cache cold (sec 6.8's launch
+// boundary); because the cache is write-through, resident FlatMemory is
 // already coherent with anything a prior launch stored.
 //
 // Header-only, C++17.
@@ -121,7 +129,7 @@ inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
     }
     // load_program returns the ELF entry point; init_kernel then re-seeds the
     // register file and clears per-launch state (see the header comment) while
-    // FlatMemory is left untouched.
+    // FlatMemory, TMEM and the scratchpad are left untouched.
     config.start_pc = load_program(model, step.elf_path);
     config.kernel_args = step.kernel_args;
     config.validate();

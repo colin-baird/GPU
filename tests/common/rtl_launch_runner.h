@@ -14,12 +14,18 @@
 // reading and rewriting that memory between launches. Two facts make the RTL a
 // drop-in for the simulator's per-launch execution:
 //
-//   * The simulator gives every launch a fresh TimingModel and clears the
-//     register file, TMEM, SMEM and the divergence state (init_kernel), while
-//     FlatMemory persists. A FRESH SmTopHarness per launch is exactly that:
-//     its instruction image, SFU image, register file and TMEM all start from
-//     the prim wrappers' zero power-up state (the one-launch-per-instance rule
-//     in sm_top_harness.h), and nothing else survives construction.
+//   * The simulator gives every launch a fresh TimingModel and re-seeds the
+//     register file and the divergence state (init_kernel), while FlatMemory
+//     persists. A FRESH SmTopHarness per launch covers that: its instruction
+//     image, SFU image, register file and TMEM all start from the prim
+//     wrappers' zero power-up state (the one-launch-per-instance rule in
+//     sm_top_harness.h), and nothing else survives construction. It is
+//     STRICTER than a relaunch, not equal to one: TMEM and the scratchpad
+//     persist across launches on hardware (spec sec 6.6) and in the
+//     simulator's chain, but start at power-up zero on every launch here, so
+//     this path cannot reveal a kernel that leans on zeroed on-chip state at
+//     launch. The simulator's persistent model and the CL core's relaunch
+//     (cl_launch_runner.h) are the paths that can.
 //   * The external memory the chain persists is the harness's borrowed
 //     BackingStore, which `FlatMemoryStore` (flat_memory_store.h) points
 //     straight at the model's FlatMemory. Host code between launches therefore

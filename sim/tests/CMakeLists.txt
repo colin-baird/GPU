@@ -126,3 +126,16 @@ if(GPU_SIM_USE_DRAMSIM3)
     target_compile_definitions(test_dramsim3_memory PRIVATE
         DRAMSIM3_TEST_INI_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../configs/dram/DDR3_4Gb_x16_800.ini")
 endif()
+
+# Reset-versus-launch state (spec sec 6.6). Drives the host-side launch
+# sequencer (tests/common/launch_sequencer.h) and the perf_sim backend's
+# multi-SM epoch rotation and lockstep machine. The backend's two sources are
+# compiled in directly rather than linking runner_lib, which carries the
+# Verilated SM and soc harnesses this test does not need.
+add_gpu_test(test_launch_state test_launch_state.cpp)
+target_sources(test_launch_state PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../runner/src/backends/perf_sim_backend.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../runner/src/memory_dump.cpp)
+target_include_directories(test_launch_state PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../tests/common
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../runner/include)

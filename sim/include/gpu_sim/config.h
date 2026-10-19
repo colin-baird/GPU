@@ -15,7 +15,7 @@
 #endif
 
 // The compiled-in default for SimConfig::hbm_config_path (the tree's own
-// HBM2e pseudo-channel ini); the build sets it to the source path.
+// HBM2 pseudo-channel ini); the build sets it to the source path.
 #ifndef GPU_SIM_HBM_F2_INI_PATH
 #define GPU_SIM_HBM_F2_INI_PATH ""
 #endif
@@ -514,12 +514,12 @@ struct SimConfig {
     // fabric — the CL package's per-plane register slices, the HBM IP's
     // ports and the pseudo-channels as one DRAMSim3 engine. Selecting it on
     // the command line or in a JSON config sets fpga_clock_mhz to 250 and
-    // dram_clock_mhz to 900 (the shell's SM clock and HBM2e's 1800 MT/s)
+    // dram_clock_mhz to 900 (the shell's SM clock and the HBM2 stacks' 1800 MT/s)
     // unless either is named explicitly; the `fixed` and `dramsim3`
     // defaults above are untouched. The splitter is built at every SM
     // count, the single-SM CL core included.
     //
-    // The pseudo-channel model ini (the HBM2e shape: 32 x 512 MB, 64-bit,
+    // The pseudo-channel model ini (the HBM2 shape: 32 x 512 MB, 64-bit,
     // BL 4). The compiled-in default is the tree's own file.
     std::string hbm_config_path = GPU_SIM_HBM_F2_INI_PATH;
     // "dramsim3" — the pseudo-channels as a DRAMSim3 engine (the deployment
@@ -553,19 +553,22 @@ struct SimConfig {
     uint32_t    hbm_reg_slice_axi = 1;
     // The bridge's command crossings (rtl/core/avl_axi3_bridge.sv: AR 4,
     // AW 4, W 8) and the crossing latency in destination cycles (fifo_async:
-    // 2 synchronizer edges + 1 RAM read + 1 capture).
+    // 2 synchronizer edges + 1 registered non-empty + 1 RAM read + 1
+    // capture).
     uint32_t    hbm_bridge_ar_depth = 4;
     uint32_t    hbm_bridge_aw_depth = 4;
     uint32_t    hbm_bridge_w_depth = 8;
-    uint32_t    hbm_cdc_latency_cycles = 4;
-    // UNMEASURED: AXI ticks the HBM controller adds beyond the DRAM
-    // engine's own timing from a returned column to its R beat, and from a
-    // burst's last accepted chunk to its BRESP.
-    uint32_t    hbm_ip_read_latency_axi = 0;
-    uint32_t    hbm_ip_write_resp_latency_axi = 1;
-    // UNMEASURED: the segmented crossbar's lateral-link cost, added to every
-    // command whose pseudo-channel lies outside its port's 4-port segment.
-    uint32_t    hbm_xbar_nonlocal_penalty_axi = 0;
+    uint32_t    hbm_cdc_latency_cycles = 5;
+    // AXI ticks the HBM controller adds beyond the DRAM engine's own timing
+    // from a returned column to its R beat, and from a burst's last accepted
+    // chunk to its BRESP. The read figure is calibrated against published
+    // lone-read latencies of the same hardened controller and switch
+    // (resources/aws_f2_target.md, Calibration basis: the model's local
+    // page-hit / closed / miss read lands on 55 / 62 / 69 AXI cycles); the
+    // write-response figure has no public measurement and is set equal to
+    // it, an assumption.
+    uint32_t    hbm_ip_read_latency_axi = 43;
+    uint32_t    hbm_ip_write_resp_latency_axi = 43;
     // The axi_fixed model's per-port slave: first R beat base + skew * c
     // AXI ticks after the AR, BRESP base + skew * c after the burst.
     uint32_t    hbm_axi_fixed_read_latency_axi = 17;

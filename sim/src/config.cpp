@@ -454,7 +454,7 @@ void SimConfig::validate() const {
     }
     if (hbm_cdc_latency_cycles < 2) {
         throw std::invalid_argument(
-            "hbm_cdc_latency_cycles must be >= 2 (the synchronizer's two edges)");
+            "hbm_cdc_latency_cycles must be >= 2 (the RAM read and the head capture)");
     }
     if (memory_backend == "hbm_f2") {
         uint32_t line_bits = 0;
@@ -667,7 +667,6 @@ SimConfig SimConfig::from_json(const std::string& path) {
         else if (key == "hbm_cdc_latency_cycles") config.hbm_cdc_latency_cycles = num;
         else if (key == "hbm_ip_read_latency_axi") config.hbm_ip_read_latency_axi = num;
         else if (key == "hbm_ip_write_resp_latency_axi") config.hbm_ip_write_resp_latency_axi = num;
-        else if (key == "hbm_xbar_nonlocal_penalty_axi") config.hbm_xbar_nonlocal_penalty_axi = num;
         else if (key == "hbm_axi_fixed_read_latency_axi") config.hbm_axi_fixed_read_latency_axi = num;
         else if (key == "hbm_axi_fixed_read_skew_axi") config.hbm_axi_fixed_read_skew_axi = num;
         else if (key == "hbm_axi_fixed_bresp_latency_axi") config.hbm_axi_fixed_bresp_latency_axi = num;
@@ -855,7 +854,6 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
             {"hbm_cdc_latency_cycles", &hbm_cdc_latency_cycles},
             {"hbm_ip_read_latency_axi", &hbm_ip_read_latency_axi},
             {"hbm_ip_write_resp_latency_axi", &hbm_ip_write_resp_latency_axi},
-            {"hbm_xbar_nonlocal_penalty_axi", &hbm_xbar_nonlocal_penalty_axi},
             {"hbm_axi_fixed_read_latency_axi", &hbm_axi_fixed_read_latency_axi},
             {"hbm_axi_fixed_read_skew_axi", &hbm_axi_fixed_read_skew_axi},
             {"hbm_axi_fixed_bresp_latency_axi", &hbm_axi_fixed_bresp_latency_axi},

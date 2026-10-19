@@ -503,7 +503,7 @@ TEST_CASE("TMEMBASE: reset()/launch clears the base", "[functional][tensor][tmem
         model.execute(0, 4);
         REQUIRE(model.tensor_memory().read(64, 0) == 7000);
 
-        // Relaunch: base, TMEM and SMEM all clear.
+        // Relaunch: the base clears; TMEM and SMEM persist (spec sec 6.6).
         model.init_kernel(config);
         for (uint32_t c = 0; c < TMEM_BANKS; ++c)
             model.shared_memory().write32(smem + 4 * c, 8000 + c);
@@ -524,7 +524,7 @@ TEST_CASE("TMEMBASE: reset()/launch clears the base", "[functional][tensor][tmem
         model.instruction_memory().write(0, encode_tmembase(64));
         model.execute(0, 0);
 
-        model.reset();  // active_mask restored to full, base cleared, TMEM/SMEM wiped
+        model.reset();  // active_mask restored to full, base cleared, TMEM zeroed
         for (uint32_t c = 0; c < TMEM_BANKS; ++c)
             model.shared_memory().write32(4 * c, 9000 + c);
 

@@ -334,8 +334,8 @@
 // pairs and the pop history. It deliberately does NOT clear:
 //   - `active_q` — warp residency is not scheduling state; §4.8.1 step 6
 //     marks warps inactive after the DRAIN, and that is the controller's.
-//   - `tmem_base_q` — architectural per-warp state cleared at CTRL.RESET /
-//     kernel launch (§6.6), not by a pipeline flush.
+//   - `tmem_base_q` — architectural per-warp state cleared by `rst_n` and
+//     by the launch face (§6.6), not by a pipeline flush.
 //   - the captured head face, which is refreshed every cycle and read only
 //     under a valid winner record (the flush clears the record).
 //   - THE FOUR IN-FLIGHT COUNTS. The sim's flush is a full reset and clears
@@ -588,10 +588,11 @@ module warp_scheduler #(
     // ---- launch face in (§6.2) --------------------------------------------
     // The host launch pulse: loads the residency plane with the launched warp
     // set, so a configured warp count below NUM_WARPS leaves the rest inactive
-    // and out of the §4.9 barrier-release count (§6.5). Asserted only from
-    // machine-idle — the §6.2 sequencing contract — so it never races a
-    // deactivation or an in-flight barrier. The all-active reset value remains
-    // as the stand-in for standalone harnesses that never pulse this face.
+    // and out of the §4.9 barrier-release count (§6.5), and clears every
+    // warp's TMEM base (§6.6). Asserted only from machine-idle — the §6.2
+    // sequencing contract — so it never races a deactivation, an in-flight
+    // barrier or a TMEMBASE. The all-active reset value remains as the
+    // stand-in for standalone harnesses that never pulse this face.
     input  logic                                   lch_valid,
     input  logic [NUM_WARPS-1:0]                   lch_warps,
 
@@ -3276,14 +3277,18 @@ module warp_scheduler #(
     // and data are `tb_wr_en`/`tb_imm`, the same wires the ELIG parity bypass
     // reads, and the enable is deliberately ungated (idempotent; see the
     // record-facts block).
-    // no-reset: read only through the per-warp row resolution, whose consumers
-    // (the TMEMRD parity gate and the tensor-writer sideband) are qualified by
-    // a head entry that the kernel's own TMEMBASE precedes; §6.6's launch
-    // clear is the host interface's.
+    // §6.6 clears every warp's base on reset AND on every kernel launch, so a
+    // kernel that never issues TMEMBASE resolves rows as the bare literal
+    // even when the previous launch left a base behind: the launch face
+    // clears it beside the residency plane. The launch is legal only from
+    // machine-idle (§6.2), so it never meets a TMEMBASE record effect; the
+    // clear takes priority regardless.
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_tmembase
         always_ff @(posedge clk) begin
-            if (tb_wr_en[gw]) begin
+            if (!rst_n || lch_valid) begin
+                tmem_base_q[gw] <= '0;
+            end else if (tb_wr_en[gw]) begin
                 tmem_base_q[gw] <= tb_imm[gw];
             end
         end

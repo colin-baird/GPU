@@ -102,7 +102,7 @@ endif()
 # SimConfig::hbm_config_path (the axi_fixed fabric model needs no engine, so
 # the source itself builds with or without DRAMSim3).
 target_compile_definitions(gpu_sim_lib PUBLIC
-    GPU_SIM_HBM_F2_INI_PATH="${CMAKE_CURRENT_SOURCE_DIR}/configs/dram/HBM2E_F2_x64_pc.ini")
+    GPU_SIM_HBM_F2_INI_PATH="${CMAKE_CURRENT_SOURCE_DIR}/configs/dram/HBM2_F2_x64_pc.ini")
 
 # Tests
 option(BUILD_TESTS "Build tests" ON)

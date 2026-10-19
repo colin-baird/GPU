@@ -3,7 +3,7 @@
 ## STATUS (2026-10-09): OPENED — nothing executed
 
 Plan written at the user's request after the platform reframing: the DE-10 Nano is dropped, and the
-AWS F2 node is the primary bring-up target: **6 SMs**, two per SLR, with 16 GB of HBM2e. 8 SMs are
+AWS F2 node is the primary bring-up target: **6 SMs**, two per SLR, with 16 GB of HBM2. 8 SMs are
 capacity-bound on the VU47P (`resources/aws_f2_target.md`), so every partition in this plan is
 designed for 6. Phase 0 (quantization
 feasibility) is the first step and needs no machine changes. The open decisions are listed under

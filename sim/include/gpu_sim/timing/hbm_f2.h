@@ -25,9 +25,9 @@ namespace gpu_sim {
 // (`rtl/core/avl_axi3_bridge.sv`) in the SM's clock domain, and one
 // `HbmFabric` shared by every channel of every SM plays everything past the
 // bridge's AXI faces — the per-plane register slices of the CL package, the
-// HBM IP's 32 pseudo-channel ports and the DRAM behind them (one DRAMSim3
-// engine with one channel per pseudo-channel), all on the 450 MHz AXI clock
-// and the 900 MHz DRAM clock.
+// HBM IP's 32 pseudo-channel ports and the switch between them, and the DRAM
+// behind them (one DRAMSim3 engine with one channel per pseudo-channel), all
+// on the 450 MHz AXI clock and the 900 MHz DRAM clock.
 //
 // TWO CLOCK DOMAINS, ONE INTEGER TIME BASE. The SM domain and the AXI domain
 // are asynchronous in the RTL, crossed by `common/fifo_async` in both
@@ -35,11 +35,10 @@ namespace gpu_sim {
 // are whole numbers (250 MHz : 450 MHz is 9 : 5, the CL harness's 18 : 10),
 // numbers every SM cycle by the time of the edge that ends it and every AXI
 // tick likewise, and turns each crossing into an ordered delay line with the
-// FIFO's own arithmetic: a push at one domain's edge is a head in the other
-// domain after that domain's 2 synchronizer edges + 1 RAM read + 1 capture
-// (`hbm_cdc_latency_cycles`, 4 -- the RTL's `fifo_async` now takes one
-// more destination edge for its registered non-empty term, a standing
-// divergence until the model is realigned), coincident edges not counting, and the
+// FIFO's own arithmetic (`rtl/common/fifo_async.sv`): a push at one domain's
+// edge is a head in the other domain after that domain's 2 synchronizer
+// edges + 1 registered non-empty edge + 1 RAM read + 1 capture
+// (`hbm_cdc_latency_cycles`, 5), coincident edges not counting, and the
 // heads that follow sustain one per destination cycle. The +0..1 cycle of
 // phase the RTL shows per crossing therefore falls out of the edge
 // arithmetic rather than being a knob.
@@ -50,12 +49,14 @@ namespace gpu_sim {
 //   N+1   the splitter's request rank
 //   N+2   the command stands at the bridge face; accepted, the AR is
 //         pushed into the crossing at this cycle's end edge (W)
-//   AXI   the AR is a head 4 AXI edges after W (visible in the 5th tick),
-//         popped there; one register slice (`hbm_reg_slice_axi`); the IP
+//   AXI   the AR is a head 5 AXI edges after W (visible in the 6th tick),
+//         popped there; one register slice (`hbm_reg_slice_axi`), plus the
+//         switch's distance latency for a non-local pseudo-channel; the IP
 //         issues the four 32 B column transactions to the pseudo-channel;
 //         each returned chunk becomes an R beat `hbm_ip_read_latency_axi`+1
-//         ticks later, beats at one per tick in burst order, the slice again
-//   SM    each R beat is a head 4 SM edges after its push, one per cycle;
+//         ticks later, beats at one per tick in burst order (one per two
+//         ticks over a lateral link), the slice again
+//   SM    each R beat is a head 5 SM edges after its push, one per cycle;
 //         the read completes the cycle after its last beat stood at the face
 //         and the splitter presents it two cycles later (§5.6's +2).
 //
@@ -68,8 +69,31 @@ namespace gpu_sim {
 // beat-in-burst counter (A-I7's idle) — lives in the channel; the fabric
 // carries the crossings' AXI-side pointers because it owns the AXI ticks.
 //
+// THE SWITCH (the HBM IP's global-addressing AXI switch: eight 4x4 blocks
+// of four ports and four pseudo-channels each, blocks 0-3 on one stack and
+// 4-7 on the other; resources/aws_f2_target.md, Calibration basis). A port
+// reaches its own block's pseudo-channels directly. A command to a
+// pseudo-channel `d` blocks away pays `2d - 1` AXI ticks, plus 9 when the
+// path crosses between the stacks, on its way to the IP (the published
+// distance table of the same switch, reproduced exactly); the delay is a
+// pipeline, not an occupancy, so non-local commands still stream one per
+// tick. Its data crosses the lateral links: each block has two, one shared
+// by its ports {4b, 4b+1} and one by {4b+2, 4b+3} (the hardware has such a
+// pair toward each neighbour; the model keeps one whichever way the path
+// leaves), each at half the port rate -- an R beat returning to a non-local requester holds its pair's
+// read-direction link for 2 ticks, a non-local write burst holds the
+// write-direction link for 2 ticks per W beat plus 2 per burst (the
+// published write efficiencies by burst size, reproduced exactly), and the
+// pair's two masters alternate when both wait. Only the requesting port's
+// own block is modeled: contention on intermediate hops and the convergence
+// of several blocks' traffic into one destination block are not (their
+// links' combined ~2 x 7.2 GB/s roughly coincides with the target
+// pseudo-channel's own ~13 GB/s ceiling, which the DRAM model does bind).
+// The switch belongs to the deployment fabric only: the "axi_fixed" slave
+// below has none, as the Verilated CL core's slaves have none.
+//
 // THE FABRIC'S TWO MODELS (`hbm_fabric_model`):
-//   "dramsim3"  — the HBM2e pseudo-channels are one DRAMSim3 MemorySystem
+//   "dramsim3"  — the HBM2 pseudo-channels are one DRAMSim3 MemorySystem
 //                 with `hbm_dram_channels` channels of 512 MB, 64-bit, BL 4
 //                 (one transaction = one 256-bit AXI beat) under the
 //                 `chrorabgbaco` mapping that makes the pseudo-channel
@@ -80,8 +104,9 @@ namespace gpu_sim {
 //                 `rtl/tb/mem_common/axi3_slave.h` without its jitter): the
 //                 first R beat `hbm_axi_fixed_read_latency_axi + skew * c`
 //                 ticks after the AR, BRESP `hbm_axi_fixed_bresp_latency_axi
-//                 + skew * c` after the burst's completion. The calibration
-//                 twin of the `cl_core` harness.
+//                 + skew * c` after the burst's completion, with no
+//                 controller latency and no switch. The calibration twin of
+//                 the `cl_core` harness.
 
 // One outbound command crossing (SM -> AXI): the fifo_async arithmetic in
 // tick units, shared by the AR, AW and W crossings of a port.
@@ -125,9 +150,22 @@ struct HbmAwCmd {
     uint32_t line_addr = 0;
 };
 struct HbmWBeat {
+    // The burst's destination. The switch routes W data by the AW it
+    // follows in order (one ID per port); the model carries the address on
+    // the beat so the lateral-link decision needs no AW lookahead.
+    uint64_t axi_addr = 0;
     uint32_t beat = 0;
     bool last = false;
 };
+
+// An entry on its way through a register slice and the switch: taken at
+// the IP from its ready tick, in order.
+template <typename T>
+struct HbmStaged {
+    T payload{};
+    int64_t ready = 0;
+};
+
 struct HbmRBeat {
     uint32_t mshr_id = 0;
     uint32_t line_addr = 0;
@@ -146,14 +184,13 @@ struct HbmF2Params {
     uint32_t sm_period = 9;        // in the common time unit
     uint32_t axi_period = 5;
     double dram_per_axi = 2.0;
-    uint32_t cdc_latency = 4;
+    uint32_t cdc_latency = 5;
     uint32_t ar_depth = 4;
     uint32_t aw_depth = 4;
     uint32_t w_depth = 8;
     uint32_t reg_slice = 1;
-    uint32_t ip_read_latency = 0;
-    uint32_t ip_write_resp_latency = 1;
-    uint32_t nonlocal_penalty = 0;
+    uint32_t ip_read_latency = 43;
+    uint32_t ip_write_resp_latency = 43;
     uint32_t max_outstanding_writes = 16;
     uint32_t dram_channels = 32;
     bool axi_fixed = false;
@@ -210,7 +247,14 @@ public:
     void reset_port(uint32_t port);
 
     uint32_t pseudo_channel_of(uint64_t axi_addr) const;
+    // The pseudo-channel lies outside the port's own 4x4 switch block.
     bool current_is_nonlocal(uint32_t port, uint64_t axi_addr) const;
+    // The switch's added latency in AXI ticks from the port to the
+    // pseudo-channel `axi_addr` names (0 locally and under "axi_fixed").
+    uint32_t xbar_latency(uint32_t port, uint64_t axi_addr) const;  // timing-naming-allow: the pure distance law
+    // Lateral-link stall ticks charged to `port` since the last call (the
+    // channel folds them into its SM's Stats).
+    uint64_t drain_lateral_stall_ticks(uint32_t port);  // timing-naming-allow: sim-instrumentation
 
     // ---- the report -------------------------------------------------------
     struct PcTraffic {
@@ -223,6 +267,7 @@ public:
     uint64_t dram_ticks() const { return dram_ticks_; }  // timing-naming-allow: report counter
     uint64_t sm_cycles() const { return sm_cycle_; }     // timing-naming-allow: report counter
     uint64_t ip_refusal_ticks() const { return ip_refusals_; }  // timing-naming-allow: report counter
+    uint64_t lateral_stall_ticks() const { return lateral_stalls_; }  // timing-naming-allow: report counter
     void report(std::ostream& out) const;
     void report_json(std::ostream& out) const;
 
@@ -247,12 +292,14 @@ private:
         HbmCdcToAxi<HbmArCmd> ar;
         HbmCdcToAxi<HbmAwCmd> aw;
         HbmCdcToAxi<HbmWBeat> w;
-        std::optional<HbmArCmd> ar_slice;
-        int64_t ar_slice_ready = 0;
-        std::optional<HbmAwCmd> aw_slice;
-        int64_t aw_slice_ready = 0;
-        std::optional<HbmWBeat> w_slice;
-        int64_t w_slice_ready = 0;
+        // The AR / AW / W register slice and, for non-local traffic, the
+        // switch's pipeline behind it: at most `hbm_reg_slice_axi` + the
+        // entry's switch latency entries in flight, so local traffic keeps
+        // the one-entry slice and non-local traffic still streams one per
+        // tick. W data crosses the same switch hops as its AW.
+        std::deque<HbmStaged<HbmArCmd>> ar_path;
+        std::deque<HbmStaged<HbmAwCmd>> aw_path;
+        std::deque<HbmStaged<HbmWBeat>> w_path;
         std::deque<ReadBurst> reads;
         std::deque<WriteBurst> writes;
         int64_t last_r_tick = -1;
@@ -261,6 +308,13 @@ private:
         HbmCdcToSm<uint8_t> b_out;
         uint64_t next_seq = 0;
         uint64_t pending_dram_chunks = 0;
+        uint64_t lateral_stalls = 0;      // not yet drained into the SM's Stats
+    };
+    // One lateral link of one direction: the shared path of the master pair
+    // {2l, 2l+1} out of (writes) or back into (reads) block l / 2.
+    struct LateralLink {
+        int64_t free_tick = 0;
+        uint32_t last_owner = 0;
     };
     struct Waiter {
         uint32_t port = 0;
@@ -282,6 +336,12 @@ private:
     void push_to_sm(HbmCdcToSm<T>& x, const T& payload, int64_t k);
 
     void run_axi_tick(int64_t k);
+    bool lateral(uint32_t port, uint64_t axi_addr) const;
+    bool r_beat_due(const Port& p, int64_t k) const;
+    bool w_beat_ready(const Port& p, uint32_t port, int64_t k) const;
+    const HbmWBeat& w_beat_peek(const Port& p) const;
+    bool w_has_room(const Port& p) const;
+    void arbitrate_links(std::vector<LateralLink>& links, int64_t k);
     void ip_accept(Port& p, uint32_t port, int64_t k);
     void ip_issue_chunks(Port& p, uint32_t port, int64_t k);
     void ip_return(Port& p, uint32_t port, int64_t k);
@@ -296,6 +356,10 @@ private:
 
     HbmF2Params params_;                       // config
     std::vector<Port> ports_;                  // timing-naming-allow: the AXI-domain event queues, timestamped
+    std::vector<LateralLink> r_links_;         // timing-naming-allow: AXI-domain link reservations, timestamped
+    std::vector<LateralLink> w_links_;         // timing-naming-allow: AXI-domain link reservations, timestamped
+    std::vector<uint8_t> link_want_;           // timing-naming-allow: this tick's link requests, per port
+    std::vector<uint8_t> link_grant_;          // timing-naming-allow: this tick's link grants, per port
     dramsim3::MemorySystem* mem_ = nullptr;    // config (the DRAM engine; deleted in the destructor)
     std::unordered_map<uint64_t, std::deque<Waiter>> waiters_;  // timing-naming-allow: DRAM completion demux, keyed by chunk address
     uint64_t sm_cycle_ = 0;                    // timing-naming-allow: machine cycles ticked so far
@@ -303,6 +367,7 @@ private:
     double dram_phase_ = 0.0;                  // timing-naming-allow: the AXI->DRAM clock accumulator
     uint64_t dram_ticks_ = 0;                  // sim-instrumentation
     uint64_t ip_refusals_ = 0;                 // sim-instrumentation
+    uint64_t lateral_stalls_ = 0;              // sim-instrumentation
     std::vector<PcTraffic> pc_traffic_;        // sim-instrumentation
 };
 

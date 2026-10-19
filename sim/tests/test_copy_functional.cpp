@@ -78,6 +78,12 @@ uint32_t lane_range_mask(uint32_t lo, uint32_t hi) {
 uint8_t pattern(uint32_t addr) {
     return static_cast<uint8_t>((addr * 31u + 7u) | 1u);
 }
+
+// The value an untouched scratchpad byte holds: the model's power-up poison
+// (SharedMemory::kPoisonWord), since nothing clears the scratchpad (spec 6.6).
+uint8_t untouched(uint32_t addr) {
+    return static_cast<uint8_t>(SharedMemory::kPoisonWord >> ((addr & 3u) * 8u));
+}
 void fill_global(FlatMemory& mem, uint32_t base, uint32_t bytes) {
     for (uint32_t i = 0; i < bytes; ++i) mem.write8(base + i, pattern(base + i));
 }
@@ -169,8 +175,9 @@ TEST_CASE("CopyEngine ISA: LINEAR copy packs strided global rows contiguously",
     }
     // The skipped half of every source row must NOT appear anywhere in the
     // destination extent, and the byte just past the destination is untouched.
-    REQUIRE(f.model.shared_memory().read_byte(kSdst + kRows * kRowBytes) == 0);
-    REQUIRE(f.model.shared_memory().read_byte(kSdst - 1) == 0);
+    const uint32_t past_end = kSdst + kRows * kRowBytes;
+    REQUIRE(f.model.shared_memory().read_byte(past_end) == untouched(past_end));
+    REQUIRE(f.model.shared_memory().read_byte(kSdst - 1) == untouched(kSdst - 1));
 }
 
 TEST_CASE("CopyEngine ISA: LINEAR single-row minimum descriptor (R=1, L=4)",
@@ -184,7 +191,7 @@ TEST_CASE("CopyEngine ISA: LINEAR single-row minimum descriptor (R=1, L=4)",
     for (uint32_t j = 0; j < 4; ++j) {
         REQUIRE(f.model.shared_memory().read_byte(kSdst + j) == pattern(kGsrc + j));
     }
-    REQUIRE(f.model.shared_memory().read_byte(kSdst + 4) == 0);
+    REQUIRE(f.model.shared_memory().read_byte(kSdst + 4) == untouched(kSdst + 4));
 }
 
 // ===========================================================================
@@ -336,7 +343,7 @@ TEST_CASE("CopyEngine ISA: CPSHAPE is snapshotted at CPASYNC, not applied "
     }
     // Byte 16 would have been written had shape B (4x16 = 64 bytes) been
     // applied retroactively.
-    REQUIRE(model.shared_memory().read_byte(kD1 + 16) == 0);
+    REQUIRE(model.shared_memory().read_byte(kD1 + 16) == untouched(kD1 + 16));
     // Copy #2 used shape B: 4 rows x 16 bytes, still at the stride-8 CPSHAPE A
     // left in rs1 (only the packed word changed), so the source rows overlap.
     for (uint32_t r = 0; r < 4; ++r) {
@@ -345,7 +352,7 @@ TEST_CASE("CopyEngine ISA: CPSHAPE is snapshotted at CPASYNC, not applied "
                     == pattern(kGsrc + r * 8 + j));
         }
     }
-    REQUIRE(model.shared_memory().read_byte(kD2 + 64) == 0);
+    REQUIRE(model.shared_memory().read_byte(kD2 + 64) == untouched(kD2 + 64));
 }
 
 TEST_CASE("CopyEngine ISA: copy shape is per-warp and does not cross-talk",
@@ -374,12 +381,12 @@ TEST_CASE("CopyEngine ISA: copy shape is per-warp and does not cross-talk",
 
     // Warp 0's copy stayed 4 bytes; warp 1's shape did not leak into it.
     REQUIRE(model.shared_memory().read_byte(kD0 + 3) == pattern(kGsrc + 3));
-    REQUIRE(model.shared_memory().read_byte(kD0 + 4) == 0);
+    REQUIRE(model.shared_memory().read_byte(kD0 + 4) == untouched(kD0 + 4));
     // Warp 1 copied 8 rows x 32 bytes at stride 4 (overlapping source rows --
     // legal, and it proves warp 1 used its OWN shape, not warp 0's 1x4).
     REQUIRE(model.shared_memory().read_byte(kD1 + 8 * 32 - 1)
             == pattern(kGsrc + 7 * 4 + 31));
-    REQUIRE(model.shared_memory().read_byte(kD1 + 8 * 32) == 0);
+    REQUIRE(model.shared_memory().read_byte(kD1 + 8 * 32) == untouched(kD1 + 8 * 32));
 }
 
 TEST_CASE("CopyEngine ISA: init_kernel()/reset() clears the copy shape",
@@ -507,7 +514,7 @@ TEST_CASE("CopyEngine ISA: a panicking descriptor writes nothing",
     f.run();
     REQUIRE(f.model.panic_cause() == isa::PANIC_COPY_DESC);
     for (uint32_t i = 0; i < 512; ++i) {
-        REQUIRE(f.model.shared_memory().read_byte(i) == 0);
+        REQUIRE(f.model.shared_memory().read_byte(i) == untouched(i));
     }
 }
 
@@ -559,10 +566,10 @@ TEST_CASE("CopyEngine ISA: the row-length rule faults at the CPASYNC with no "
     CHECK(evt.copy_src_base == kGLineAligned);
     CHECK(evt.copy_row_stride == 4);
 
-    // Claim 2: the WHOLE scratchpad is still at its launch value -- no prefix
+    // Claim 2: the WHOLE scratchpad is still at its power-up value -- no prefix
     // row, no partial row, no first word.
     for (uint32_t w = 0; w < model.shared_memory().num_words(); ++w) {
-        REQUIRE(model.shared_memory().read32(w * 4) == 0);
+        REQUIRE(model.shared_memory().read32(w * 4) == SharedMemory::kPoisonWord);
     }
     // And no architectural side effect anywhere else: CPASYNC has no rd, so
     // every register still holds its launch argument (x1..x4) or zero.
@@ -717,7 +724,7 @@ TEST_CASE("CopyEngine ISA: out-of-bounds source panics with cause 0x7 and "
     REQUIRE(model.panic_cause() == isa::PANIC_MEM_OOB);
     REQUIRE(model.panic_pc() == 4);
     for (uint32_t i = 0; i < 512; ++i) {
-        REQUIRE(model.shared_memory().read_byte(0x100 + i) == 0);
+        REQUIRE(model.shared_memory().read_byte(0x100 + i) == untouched(0x100 + i));
     }
 }
 
@@ -760,7 +767,7 @@ TEST_CASE("CopyEngine ISA: partial active mask panics (cause 0x3)",
         REQUIRE(model.panic_cause() == isa::PANIC_PARTIAL_MASK_OP);
         REQUIRE(model.panic_pc() == 16);
         // The op's architectural effect is suppressed too: nothing copied.
-        REQUIRE(model.shared_memory().read_byte(0x100) == 0);
+        REQUIRE(model.shared_memory().read_byte(0x100) == untouched(0x100));
     }
 }
 
@@ -797,7 +804,7 @@ TEST_CASE("CopyEngine ISA: CPWAIT is an architectural no-op",
     for (uint32_t j = 0; j < 4; ++j) {
         REQUIRE(model.shared_memory().read_byte(kSdst + j) == pattern(kGsrc + j));
     }
-    REQUIRE(model.shared_memory().read_byte(kSdst + 4) == 0);
+    REQUIRE(model.shared_memory().read_byte(kSdst + 4) == untouched(kSdst + 4));
     for (uint32_t r = 1; r < NUM_REGS; ++r) {
         // No GPRF write anywhere on the CPWAIT path (r1..r6 keep their launch
         // arguments, r7+ stay zero).

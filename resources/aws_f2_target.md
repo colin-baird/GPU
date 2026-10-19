@@ -17,7 +17,8 @@ project's physical authority for the single-SM tree (`rtl/CLAUDE.md` rule 7).
   FPGAs you get (1 / 2 / 8). There is no monolithic-die option: the VU47P is
   an SSI package — **3 fabric SLRs** (~435K LUTs, ~672 BRAM36, ~3,008 DSPs
   each; 1,303,680 LUT / 2,016 BRAM36 / 960 URAM / 9,024 DSP total) plus
-  **2× 8 GB HBM2e stacks** on the interposer.
+  **2× 8 GB HBM2 stacks** on the interposer (eight-high; the HDK's HBM IP
+  configuration runs them at 900 MHz / 1800 MT/s).
 - The parts AWS ships are **-2 speed grade** (F1/VU9P precedent; unconfirmed
   -3 stock exists). Our xcku5p-2 is the same 16 nm UltraScale+ fabric at the
   same grade, so the closed ~3.25 ns worst path (~308 MHz) is a statement
@@ -46,10 +47,17 @@ at the bottom edge of SLR0. Fabric logic sees:
   the CDC from the shell's 250 MHz `clk_main_a0` into the 450 MHz
   `axi_clk`).
 - **A hardened segmented crossbar** between the 32 ports and the 32 PCs:
-  eight 4×4 switch blocks joined by lateral links. Any port can address all
-  16 GB (global addressing), but full bandwidth is only reachable when each
-  port stays (mostly) within its own segment's PCs — cross-segment traffic
-  contends for the lateral links.
+  eight 4×4 switch blocks (four per stack) joined by lateral links. Any port
+  can address all 16 GB (global addressing, enabled in the HDK's IP
+  configuration), but full bandwidth is only reachable when each port stays
+  (mostly) within its own segment's PCs. Each block has two lateral links
+  per neighbour, one shared by masters M0/M1 and one by M2/M3, and a shared
+  link carries at most half the port rate; a non-local access also pays a
+  latency that grows with block distance and jumps at the stack boundary
+  (*Calibration basis* below has the measured figures). With global
+  addressing a master must wait for BRESP before issuing an access that
+  depends on a write (AMD PG276) — the property spec §5.4's grid-barrier
+  drain relies on.
 - **On F2 the HBM IP lives in the custom-logic partition, not the shell**:
   the CL instantiates the HBM IP and the 450 MHz MMCM, and routes the shell's
   `dma_pcis` AXI into an HBM port itself for host access.
@@ -220,20 +228,56 @@ The memory path above is modeled in the performance simulator as
 bridge model per channel — the RTL's crossing depths, RAW ring and slice map —
 on one fabric every SM's channels share, with the CL package's register
 slices, the HBM IP's ports and the 32 pseudo-channels as one DRAMSim3 engine
-(`sim/configs/dram/HBM2E_F2_x64_pc.ini`, one 512 MB 64-bit BL-4 channel per
+(`sim/configs/dram/HBM2_F2_x64_pc.ini`, one 512 MB 64-bit BL-4 channel per
 PC) at 450 / 900 MHz behind a 250 MHz SM clock. The default slice map is the
 committed placement above (SM *s*'s private slices on PCs 4s+1..4s+3, slice
 0 and the upper half shared on PC 24 and up), so
 `gpu_sim ... --num-sms=6 --memory-backend=hbm_f2` measures the deployment
-shape's memory behaviour, per-PC traffic included, ahead of any F2 hour. The two
-numbers only an instance can supply — the controller's own read latency
-beyond the DRAM model's and the crossbar's lateral-link cost — are knobs
-that default to zero (`hbm_ip_read_latency_axi`,
-`hbm_xbar_nonlocal_penalty_axi`; `UNTESTED.md` lists what to calibrate).
-The controller latency matters more than any bandwidth figure: it sets the
-round trip the SM's outstanding-read budget is divided by, and with it
-whether decode is bound by the array feed or by memory-level parallelism
-(see *Roofline*).
+shape's memory behaviour, per-PC traffic included, ahead of any F2 hour. The
+controller's read latency (`hbm_ip_read_latency_axi` = 43 AXI cycles), the
+switch's distance latency and its lateral-link throughput are calibrated
+against published measurements of the same hardened controller and switch,
+and the bandwidth-setting DRAM timings are corroborated by them; the write
+response latency is an assumption (*Calibration basis*). The controller
+latency matters more than any bandwidth figure: it sets the round trip the
+SM's outstanding-read budget is divided by, and with it whether decode is
+bound by the array feed or by memory-level parallelism (see *Roofline*).
+
+### Calibration basis
+
+No F2 instance has measured this memory path yet. The model's values rest on
+four sources:
+
+| Ref | Source | What it measures or states |
+|---|---|---|
+| S1 | Wang et al., *Shuhai: Benchmarking High Bandwidth Memory on FPGAs*, FCCM 2020 (arXiv 2005.04324) | Alveo U280, the same hardened HBM controller and AXI switch as the VU47P. Lone-read latency in 450 MHz AXI cycles, one read in flight, idle controller, by page state and by switch distance; sequential per-PC throughput |
+| S2 | Choi et al., *When HLS Meets FPGA HBM*, 2020 (arXiv 2010.06075) | Per-PC sequential throughput on the same controller |
+| S3 | AMD PG276 (AXI HBM controller), *System-Level Considerations* and *Lateral AXI Switch Access Throughput Loss* | The switch's lateral-link structure and throughput loss; the 12-entry command queue and 64-entry AXI reorder queue; the BRESP-before-dependent-access rule under global addressing |
+| S4 | The AWS HDK's own IP configurations, `cl_hbm.xci` and `cl_axi3_256b_reg_slice.xci` (aws-fpga-resources, `Vivado_2025.2-hdk/common/ip`) | Switch enabled (`USER_SWITCH_ENABLE_00/01`); 900 MHz / 1800 MT/s; `REF_CMD_PERIOD` 0x0DB6 = 3,510 tCK; data mask on, ECC correction off; eight-high stacks; reorder queue and look-ahead precharge/activate on, `CLOSE_PAGE_REORDER` false (open page); every register-slice channel registered (`REG_AR/AW/W/R/B` = 1) |
+
+| Model value | Setting | Basis | Status |
+|---|---|---|---|
+| Controller read latency (`hbm_ip_read_latency_axi`) | 43 AXI cycles | S1, switch enabled, local channel: page hit / closed / miss 55 / 62 / 69. The model's lone read at 43 lands on 52.7 / 64.2 / 71.3 (each the axi_fixed-equivalent AR-to-data latency, averaged over the five SM:AXI phases) | Calibrated, residuals −2.3 / +2.2 / +2.3. The model's hit-to-closed step is ~11.5 cycles against S1's 7 (DRAMSim3 charges command overhead on an activation beyond tRCD), so no single value fits all three; S1's own engine registers (1–3 cycles) sit inside its numbers, so the model is pessimistic by about that much |
+| Switch distance latency | `2d − 1` AXI cycles at block distance d ≥ 1, +9 when the path crosses between stacks (blocks 0–3 / 4–7); paid by the AR, the AW and the write data alike | S1's distance table, page hit: +1 / +3 / +5 at one to three blocks, +16 / +18 / +20 / +22 at four to seven — every published point reproduced exactly; the model measures +0.7 / +2.4 / +4.4 / +15.8 / +18.0 / +20.1 / +22.1 | Measured in one direction only (port groups toward HBM channel 0, so the stack crossing always coincides with d ≥ 4): symmetry is assumed, and the crossing term for paths that cross at d = 1–3 (block 3 ↔ 4 = 10, 2 → 4 = 12, 1 → 4 = 14) is extrapolation — "+9 when d ≥ 4" fits the published data equally well. Write data paying the distance is physical reasoning (it crosses the same hops), not a measurement: S1 measured reads only |
+| Lateral-link throughput | An R beat to a non-local requester holds its master pair's read link 2 ticks; a non-local write holds the pair's write link 2 per W beat plus 2 per burst; the pair's masters alternate | S3: two links per neighbour, M0/M1 and M2/M3 sharing one each, 50 % of full bandwidth; write efficiency 24.9 / 33.3 / 39.9 / 44.4 / 47 % at 32 / 64 / 128 / 256 / 512 B bursts, which `beats / (2·beats + 2)` reproduces exactly. The model: two ports of one pair streaming non-local reads sustain 7.20 GB/s together (50.0 % of the 14.4 GB/s port face), the same pair writing 128 B lines 5.76 GB/s (40.0 %) | Reads: only the 50 % statement is published (no per-burst overhead modeled). The hardware has a pair of links toward each neighbour; the model keeps one per master pair and direction whichever way the path leaves, so a block whose non-local traffic leaves both ways is charged pessimistically. Only the requesting port's own block is modeled: contention on intermediate hops and several blocks converging into one destination block are not — that block's two links (~2 × 7.2 GB/s) roughly coincide with the target pseudo-channel's own ceiling, which the DRAM model binds |
+| Per-PC bandwidth (the ini's tCCD_S with BL 4) | One sequential read stream into one PC: 13.16 GB/s on the model | S1 13.27 GB/s, S2 12.9–13.1 GB/s | Corroborated |
+| Clock, refresh interval, page policy | tCK 1.111 ns, tREFI 3,510, open page | S4 | From the deployed IP's configuration |
+| Register slices (`hbm_reg_slice_axi`) | 1 per direction | S4 (`REG_* = 1`); `rtl/cl/cl_gpu_soc/design/cl_gpu_soc.sv` instantiates it | From the deployed IP's configuration |
+| Write response latency (`hbm_ip_write_resp_latency_axi`) | 43 AXI cycles after the burst's last accepted chunk | None published; set equal to the read-path controller overhead | **Assumption** — the weakest value in the model, pessimistic-leaning |
+| Remaining DRAM timings (CL, CWL, tRCD, tRP, tRAS, tRFC, tRRD, tWTR, tFAW, tWR, tRTP) | JESD235 nominals | Validated only indirectly, through the read-latency calibration and the bandwidth match | tRCD / tRP kept at 13 although S1's 7-cycle steps imply ~14 tCK (the activation residual above) |
+| Queue depths; the IP's write-data buffering | DRAMSim3 per-bank queues (8 commands, 32 transactions); two bursts of W data per port ahead of the DRAM queue | S3 gives the IP's 12-entry command queue and 64-entry reorder queue, a different structure | Unmeasured |
+| The eight-high stack's two stack IDs per PC | One rank of 16 banks | S4 (`USER_STACK_8HI`) | Two ranks (rows halved) measured and not adopted: under the `chrorabgbaco` mapping the rank bit is address bit 28, so a footprint under 256 MB per PC uses one rank and pays only the second rank's refresh; the sequential stream fell to 12.91 GB/s and four row-conflicting streams to 9.90 from 11.64 GB/s; where the controller places the stack ID is not published |
+| SM / AXI clock phase at reset | Edges aligned at time 0 | The CL harness's convention | Unmeasured; moves a crossing by 0..1 cycle |
+
+**Still unmeasured:** the write response latency; contention on multi-hop
+lateral paths and at a destination block several blocks converge on; how much
+of S1's latency is its own engine; the controller's queue structure. **The
+first instance-hour task** is therefore to run the HDK's `cl_mem_perf`
+example (`hdk/cl/examples/cl_mem_perf`), whose kernel registers
+`RD_LATENCY_REG` / `WR_LATENCY_REG` measure the read and the write-response
+latency on the instance, at a local and a far port, and the two spec §5.4
+litmus tests (byte-disjoint cross-SM writes to one line under ECC-off DM
+masking; a write's BRESP meaning visibility from every other port).
 
 ## Simulation caveat: XSIM and the HBM model
 
@@ -287,20 +331,22 @@ MACs/cycle; one 256-bit memory port at one beat per cycle) at the shell's
     rises with descriptor length as well as buffer count. Measured on
     `hbm_f2` against the controller-latency knob (copy engine alone, B/cycle):
 
-    | `hbm_ip_read_latency_axi` (450 MHz cycles) | 0 | 45 | 90 | 180 |
+    | `hbm_ip_read_latency_axi` (450 MHz cycles) | 0 | **43 (default)** | 90 | 180 |
     |---|---|---|---|---|
-    | loaded round trip (SM cycles) | 35 | 62 | 88 | 143 |
-    | supply, 8 line buffers, 16-row descriptors | 18.7 | 12.5 | 9.4 | 6.3 |
-    | supply, 16 line buffers, 64-row descriptors | 22.8 | 20.8 | 16.7 | 12.5 |
-    | array feed reachable (≈ supply / 18.4, capped at 100 %), 8 / 16-row | 100 % | 68 % | 51 % | 34 % |
-    | array feed reachable, 16 / 64-row | 100 % | 100 % | 91 % | 68 % |
+    | loaded round trip (SM cycles), 8 / 16-row | 36 | 62 | 89 | 143 |
+    | supply, 8 line buffers, 16-row descriptors | 17.7 | 12.5 | 9.4 | 6.3 |
+    | supply, 16 line buffers, 64-row descriptors | 22.9 | 20.8 | 16.7 | 12.1 |
+    | array feed reachable (≈ supply / 18.4, capped at 100 %), 8 / 16-row | 96 % | 68 % | 51 % | 34 % |
+    | array feed reachable, 16 / 64-row | 100 % | 100 % | 91 % | 66 % |
 
-    Knob 45 adds ~100 ns, the plausible real controller point from published
-    U280 HBM microbenchmarks. **It is an assumption until an instance measures
-    it**, and the knob defaults to zero. At that point the 8-buffer,
-    16-row-descriptor shape is supply-bound at about two thirds of the array
-    feed. The 16-buffer, 64-row shape is array-feed-bound up to ~45 and
-    within 10 % of it at 90.
+    (`copy_bw_cc`'s kernel through `gpu_sim --memory-backend=hbm_f2`, one SM,
+    8 warps, 1 MB in 128 B rows at a 128 B stride, 8,192 line reads.) The
+    default 43 is the controller latency calibrated against published lone-read
+    latencies of the same controller (*Calibration basis*); the column is
+    still a calibration against another board, not an F2 measurement. At it
+    the 8-buffer, 16-row-descriptor shape is supply-bound at about two thirds
+    of the array feed, and the 16-buffer, 64-row shape is array-feed-bound
+    with the default and within 10 % of it at 90.
   - The ceiling for a model reading W weight bytes per token is
     N · 16 B · f · min(1, supply / 18.4) / W tokens/s before kernel
     efficiency: at 6 SMs and 250 MHz with the feed covered, ~190 tok/s for

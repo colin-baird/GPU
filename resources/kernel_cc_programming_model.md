@@ -1100,6 +1100,19 @@ pseudo-channel slice, which the multi-SM placement maps identically on every SM
   gives each (warp,lane) its own 1 KB stack slice (`sp = __stack_top −
   flat_lane*1024`). This is why spills are *correct* — but also why they are
   *expensive* (see below).
+- **TMEM and shared memory are not cleared at launch** (spec §6.6, §5.7, §7.1).
+  TMEM is zeroed only by `CTRL.RESET`; every launch — including a host chain's
+  relaunch of the next kernel — sees the rows exactly as the previous kernel
+  left them. A kernel therefore initializes every TMEM row it accumulates into
+  (`gpu_tmemz`, or `gpu_tmemld` of a bias) before its first `gpu_tmma_*`, and
+  never reads a row it has not written in this launch. The scratchpad's
+  contents at launch are **undefined**: read only SMEM bytes this launch wrote
+  (`gpu_shst` or a copy-engine row). The per-warp TMEM base (`gpu_set_tmem_base`)
+  and the copy shape *are* cleared on every launch. The simulator enforces the
+  contract by construction rather than by a checker: its scratchpad starts as
+  the poison word `0xDEADBEEF`, and its TMEM carries the previous launch's sums
+  into the next launch of a chain, so a kernel that leans on zero-initialized
+  on-chip state fails its bit-exact check in simulation instead of on hardware.
 - **Two lanes of one store may not write one byte with different values**
   (spec §5.2). When several active lanes of a single `gpu_store_u32` (or a
   sub-word store) name the same **byte**, the value stored there is
