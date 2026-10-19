@@ -170,4 +170,9 @@ inline uint32_t CPWAIT(int32_t threshold) {
     return i_type(threshold, 0, isa::FUNCT3_CPWAIT, 0, isa::OP_SHLD);
 }
 
+// GBARRIER: the grid barrier (spec §2.5). I-type, every field zero.
+inline uint32_t GBARRIER() {
+    return i_type(0, 0, isa::FUNCT3_GBARRIER, 0, isa::OP_SHLD);
+}
+
 } // namespace gpu_sim

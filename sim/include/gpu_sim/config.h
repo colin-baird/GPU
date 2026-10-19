@@ -138,14 +138,26 @@ struct SimConfig {
     // external_memory_latency_cycles + offset + skew * c per channel;
     // non-empty must name exactly mem_channels_per_sm entries.
     std::vector<uint32_t> mem_channel_latency_cycles;
-    // Cycles from a write's admission at a channel to its completion pulse.
-    // A local slave completes a posted write when it accepts the burst's
-    // final beat — unrelated to the read latency — and a burst is four
-    // beats, so the completion follows admission by the burst length less
-    // the admission beat.
-    uint32_t mem_channel_write_complete_cycles = 3;
+    // Cycles from a write's admission at a channel to its completion pulse
+    // standing at the splitter. A local slave completes a posted write when
+    // it accepts the burst's final beat — unrelated to the read latency —
+    // three cycles after the admission beat (a burst is four beats, one per
+    // cycle), and reports it on `wr_complete`, a registered sideband pulsed
+    // the cycle after; the splitter's count falls at the end of that cycle.
+    uint32_t mem_channel_write_complete_cycles = 4;
     // The splitter's posted-write admission bound (`MAX_OUTSTANDING_WR`).
     uint32_t mem_splitter_max_outstanding_writes = 16;
+    // The soc composition's per-SM seam ranks (`soc_top`'s LINK_* parameters,
+    // spec §6.8): register ranks per direction of the memory link in front
+    // of each SM's port and of the control-plane pipes (the RTL defines the
+    // pipes' depth AS the link's, so one key sets both), and the link's
+    // far-end command FIFO depth (a power of two in [2, 32], `fifo_mlab`'s
+    // range) and stop threshold in beats. They apply wherever the soc seam
+    // does (mem_port_link.h's soc_seam_applies()): every
+    // multi-SM machine and a lone SM over `hbm_f2`, which models the CL core.
+    uint32_t soc_link_stages = 2;
+    uint32_t soc_link_fifo_depth = 16;
+    uint32_t soc_link_stop_at = 10;
 
     // The per-channel read latency list the splitter's channels are built
     // at: the explicit list when given, else the derived one.

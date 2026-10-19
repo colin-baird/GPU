@@ -1,4 +1,5 @@
 #include "gpu_sim/config.h"
+#include "gpu_sim/timing/mem_port_link.h"
 #include "gpu_sim/timing/hbm_f2.h"
 #include <fstream>
 #include <sstream>
@@ -417,6 +418,22 @@ void SimConfig::validate() const {
         throw std::invalid_argument(
             "mem_splitter_max_outstanding_writes must be >= mem_channels_per_sm and >= 1");
     }
+    // The memory link's guards (MemPortLink::check_params: STAGES and STOP_AT
+    // at least one, the headroom bound in 64 bits), plus the RTL's FIFO
+    // geometry: `mem_port_link_far`'s command FIFO is a `fifo_mlab`, a power
+    // of two in [2, 32] — which with the headroom bound also caps STAGES and
+    // STOP_AT.
+    {
+        MemPortLink::Params link;
+        link.stages = soc_link_stages;
+        link.fifo_depth = soc_link_fifo_depth;
+        link.stop_at = soc_link_stop_at;
+        MemPortLink::check_params(link);
+    }
+    if (soc_link_fifo_depth < 2 || soc_link_fifo_depth > 32 ||
+        (soc_link_fifo_depth & (soc_link_fifo_depth - 1)) != 0) {
+        throw std::invalid_argument("soc_link_fifo_depth must be a power of two in [2, 32]");
+    }
     if (memory_backend != "fixed" && memory_backend != "dramsim3" &&
         memory_backend != "hbm_f2") {
         throw std::invalid_argument(
@@ -719,6 +736,9 @@ SimConfig SimConfig::from_json(const std::string& path) {
         else if (key == "mem_channel_latency_offset_cycles") config.mem_channel_latency_offset_cycles = num;
         else if (key == "mem_channel_write_complete_cycles") config.mem_channel_write_complete_cycles = num;
         else if (key == "mem_splitter_max_outstanding_writes") config.mem_splitter_max_outstanding_writes = num;
+        else if (key == "soc_link_stages") config.soc_link_stages = num;
+        else if (key == "soc_link_fifo_depth") config.soc_link_fifo_depth = num;
+        else if (key == "soc_link_stop_at") config.soc_link_stop_at = num;
         else if (key == "dramsim3_request_fifo_depth") config.dramsim3_request_fifo_depth = num;
         else if (key == "dramsim3_bytes_per_burst") config.dramsim3_bytes_per_burst = num;
         else if (key == "dramsim3_write_commit_latency_tck") config.dramsim3_write_commit_latency_tck = num;
@@ -848,6 +868,9 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
             {"mem_channel_latency_offset_cycles", &mem_channel_latency_offset_cycles},
             {"mem_channel_write_complete_cycles", &mem_channel_write_complete_cycles},
             {"mem_splitter_max_outstanding_writes", &mem_splitter_max_outstanding_writes},
+            {"soc_link_stages", &soc_link_stages},
+            {"soc_link_fifo_depth", &soc_link_fifo_depth},
+            {"soc_link_stop_at", &soc_link_stop_at},
             {"dramsim3_request_fifo_depth", &dramsim3_request_fifo_depth},
             {"dramsim3_bytes_per_burst", &dramsim3_bytes_per_burst},
             {"dramsim3_write_commit_latency_tck", &dramsim3_write_commit_latency_tck},

@@ -5,14 +5,14 @@
 // back, so that everything above this seam keeps seeing exactly the
 // single-port §5.6.1 contract it was written against.
 //
-// NO SIM COUNTERPART (the `mem_bus_wrapper` posture). The C++ simulator is
-// single-port at the external-memory face; nothing in the timing model mirrors
-// this module, so its L2/L3 reference is the documented contract below,
-// exercised by a TB's Avalon slave models — the same posture as an
-// `rtl/prim/` wrapper's artifact-4 semantics. The added command and response
-// latency (one skid rank outbound, the beat FIFO plus the presentation
-// register inbound) is a registered divergence from the timing model; the
-// soc-level diff gates compare memory images, not cycles.
+// SIM COUNTERPART: `MemPortSplitter` (sim/src/timing/mem_port_splitter.cpp),
+// the multi-SM timing model's mirror of this seam — line-level commands,
+// one-beat-per-cycle presentation: the +1 command rank, the +2 response
+// (beat FIFO head plus presentation register), the ticket-ordered presenter
+// and the admission-counted posted-write bound. No L2 capture or L3 lockstep is
+// built against it: this module's unit reference is the documented contract
+// below, exercised by a TB's Avalon slave models — the same posture as an
+// `rtl/prim/` wrapper's artifact-4 semantics.
 //
 // ---------------------------------------------------------------------
 // WHY THIS MODULE EXISTS AT ALL

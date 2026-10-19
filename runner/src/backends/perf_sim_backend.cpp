@@ -4,7 +4,7 @@
 #include "gpu_sim/elf_loader.h"
 #include "gpu_sim/functional/memory.h"
 #include "gpu_sim/timing/hbm_f2.h"
-#include "gpu_sim/timing/mem_port_splitter.h"
+#include "gpu_sim/timing/mem_port_link.h"
 #include "gpu_sim/timing/multi_sm_machine.h"
 #include "gpu_sim/timing/timing_model.h"
 #include "gpu_sim/timing/timing_trace.h"
@@ -371,8 +371,9 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
     // §4.9.1 sync node joins their grid barriers through registered ranks
     // (MultiSmMachine), so a parked SM spends real machine cycles waiting and
     // the machine's cycle count is the launch's wall clock. Each SM's port
-    // is built here — its splitter over its channel backends (spec §6.8) —
-    // and handed to its TimingModel, so the driver can read the seam's idle.
+    // is built here — its memory link in front of its splitter over its
+    // channel backends (spec §6.8) — and handed to its TimingModel, so the
+    // driver can read the seam's idle.
     // The functional-only path above keeps the sequential epoch rotation:
     // it is the memory-image golden, and epoch-serialized slices equal the
     // concurrent machine on final memory by the epoch model's construction.
@@ -406,7 +407,7 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
         }
         if (num_sms > 1) {
             try {
-                ctx->memory = make_external_memory(ctx->config, ctx->stats, hbm_fabric);
+                ctx->memory = make_soc_memory_port(ctx->config, ctx->stats, hbm_fabric);
             } catch (const std::exception& e) {
                 std::cerr << "Config error: " << e.what() << "\n";
                 return runner_exit::LOAD_CONFIG;
@@ -440,7 +441,7 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
             slots[sm].memory = contexts[sm]->memory.get();
             slots[sm].stats = &contexts[sm]->stats;
         }
-        MultiSmMachine machine(std::move(slots));
+        MultiSmMachine machine(std::move(slots), config.soc_link_stages);
         machine.set_fabric(hbm_fabric.get());
         const auto wall_start = std::chrono::steady_clock::now();
         const MultiSmMachine::Status status = machine.run(max_cycles);

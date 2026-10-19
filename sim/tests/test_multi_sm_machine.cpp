@@ -1,11 +1,12 @@
 // The lockstep multi-SM machine end to end (spec §4.9.1, §6.8): two timing
 // models over one shared external memory, joined by the sync node's
 // registered ranks.
-//   * the release is consumed exactly five cycles after the last SM's grid
+//   * the release is consumed exactly eleven cycles after the last SM's grid
 //     plane completes with its pipeline drained: the scheduler's predicate
 //     register, the SM's export register, the node's input rank, the
 //     broadcast register and the pin rank — the two-cycle node latency on
-//     top of the SM-side ranks;
+//     top of the SM-side ranks — plus the control-plane link's three ranks
+//     each way (spec §6.8, `soc_top`'s ctrl_pipe pair at LINK_STAGES = 2);
 //   * a parked SM spends real machine cycles waiting, counted in the
 //     parked / ready-wait census, and the machine's cycle count is the
 //     launch's wall clock;
@@ -19,9 +20,10 @@
 #include "gpu_sim/functional/memory.h"
 #include "gpu_sim/isa.h"
 #include "gpu_sim/stats.h"
-#include "gpu_sim/timing/mem_port_splitter.h"
+#include "gpu_sim/timing/mem_port_link.h"
 #include "gpu_sim/timing/multi_sm_machine.h"
 #include "gpu_sim/timing/timing_model.h"
+#include "multi_sm_fixture.h"
 #include "rv32_encode.h"
 
 #include <cstdint>
@@ -32,60 +34,19 @@ using namespace gpu_sim;
 
 namespace {
 
-uint32_t GBARRIER() {
-    return i_type(0, 0, isa::FUNCT3_GBARRIER, 0, isa::OP_SHLD);
-}
-
-// N SMs over one flat memory, each with its own port from the factory, the
-// program loaded into every SM's instruction memory.
-struct MachineFixture {
-    struct Sm {
-        SimConfig config;
-        std::unique_ptr<FunctionalModel> model;
-        Stats stats;
-        std::unique_ptr<ExternalMemoryInterface> memory;
-        std::unique_ptr<TimingModel> timing;
-    };
-    std::shared_ptr<FlatMemory> memory;
-    std::vector<std::unique_ptr<Sm>> sms;
-    std::unique_ptr<MultiSmMachine> machine;
-
-    MachineFixture(uint32_t num_sms, uint32_t num_warps,
-                   const std::vector<uint32_t>& program, uint32_t channels = 4)
-        : memory(std::make_shared<FlatMemory>(1u << 20)) {
-        std::vector<MultiSmSlot> slots;
-        for (uint32_t s = 0; s < num_sms; ++s) {
-            auto sm = std::make_unique<Sm>();
-            sm->config.num_sms = num_sms;
-            sm->config.sm_id = s;
-            sm->config.num_warps = num_warps;
-            sm->config.start_pc = 0;
-            sm->config.mem_channels_per_sm = channels;
-            sm->config.kernel_args[0] = 0x100;  // x1: a data address on channel 0
-            sm->config.validate();
-            sm->model = std::make_unique<FunctionalModel>(sm->config, memory);
-            for (size_t i = 0; i < program.size(); ++i) {
-                sm->model->instruction_memory().write(static_cast<uint32_t>(i), program[i]);
-            }
-            sm->model->init_kernel(sm->config);
-            sm->memory = make_external_memory(sm->config, sm->stats);
-            sm->timing = std::make_unique<TimingModel>(sm->config, *sm->model, sm->stats,
-                                                       sm->memory.get());
-            MultiSmSlot slot;
-            slot.timing = sm->timing.get();
-            slot.model = sm->model.get();
-            slot.memory = sm->memory.get();
-            slot.stats = &sm->stats;
-            slots.push_back(slot);
-            sms.push_back(std::move(sm));
-        }
-        machine = std::make_unique<MultiSmMachine>(std::move(slots));
-    }
+// The shared multi-SM fixture at a given warp and channel count.
+struct MachineFixture : MultiSmFixture {
+    MachineFixture(uint32_t num_sms, uint32_t num_warps, const std::vector<uint32_t>& program,
+                   uint32_t channels = 4)
+        : MultiSmFixture(num_sms, program, [num_warps, channels](SimConfig& c, uint32_t) {
+              c.num_warps = num_warps;
+              c.mem_channels_per_sm = channels;
+          }) {}
 };
 
 } // namespace
 
-TEST_CASE("Multi-SM machine: the release is consumed five cycles after the last SM is ready",
+TEST_CASE("Multi-SM machine: the release is consumed eleven cycles after the last SM is ready",
           "[multi_sm][gbarrier][timing]") {
     // One warp per SM: SM 1 spins in a counted loop before its barrier so it
     // arrives well after SM 0, and the join waits on it.
@@ -126,9 +87,10 @@ TEST_CASE("Multi-SM machine: the release is consumed five cycles after the last 
     REQUIRE(release_cycle != 0);
     // SM 0 was ready long before SM 1, so SM 1's ready is the last one: its
     // plane completes at the edge ending `ready_cycle`, and the grant is
-    // consumed in machine cycle ready_cycle + 5.
+    // consumed in machine cycle ready_cycle + 5 + 3 + 3 — the outbound pipe
+    // carries the ready to the node, the inbound pipe the grant back.
     CHECK(f.sms[0]->stats.gbarrier_releases == 1);
-    CHECK(release_cycle == ready_cycle + 5);
+    CHECK(release_cycle == ready_cycle + 11);
     CHECK(f.machine->node().release_count() == 1);
     // Both SMs retired with the post-barrier result.
     for (uint32_t s = 0; s < 2; ++s) {
@@ -136,11 +98,13 @@ TEST_CASE("Multi-SM machine: the release is consumed five cycles after the last 
         CHECK(f.sms[s]->model->register_file().read(0, 0, 10) == 7);
     }
     // SM 0 waited on SM 1: its parked cycles cover SM 1's loop, and its
-    // ready-wait census is at least the node's two ranks plus the pin.
+    // ready-wait census is at least the node's two ranks plus the pin, plus
+    // the two pipes' six.
     CHECK(f.sms[0]->stats.gbarrier_parked_cycles > f.sms[1]->stats.gbarrier_parked_cycles);
-    CHECK(f.sms[0]->stats.gbarrier_ready_wait_cycles >= 3);
-    CHECK(f.sms[1]->stats.gbarrier_ready_wait_cycles == 3);
-    // The machine's clock is the last SM's DONE, at or after either SM's own.
+    CHECK(f.sms[0]->stats.gbarrier_ready_wait_cycles >= 9);
+    CHECK(f.sms[1]->stats.gbarrier_ready_wait_cycles == 9);
+    // The machine's clock is the control plane's view of the last SM's DONE,
+    // at or after either SM's own count (which runs from its launch pin).
     CHECK(f.machine->cycle_count() >= f.sms[0]->timing->cycle_count());
     CHECK(f.machine->cycle_count() >= f.sms[1]->timing->cycle_count());
 }

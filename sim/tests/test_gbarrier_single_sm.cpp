@@ -32,10 +32,6 @@ using namespace gpu_sim;
 
 namespace {
 
-uint32_t GBARRIER() {
-    return i_type(0, 0, isa::FUNCT3_GBARRIER, 0, isa::OP_SHLD);
-}
-
 // One SM, one warp, the program in instruction memory, the single-port
 // backend from the factory (the same constructor path the runner takes).
 struct SingleSm {

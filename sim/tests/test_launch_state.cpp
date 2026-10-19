@@ -77,10 +77,6 @@ uint32_t TWAIT(int32_t threshold) {
 uint32_t TMEMBASE(int32_t imm) {
     return i_type(imm, 0, isa::FUNCT3_TMEMBASE, 0, isa::OP_SHLD);
 }
-uint32_t GBARRIER() {
-    return i_type(0, 0, isa::FUNCT3_GBARRIER, 0, isa::OP_SHLD);
-}
-
 // --- shared geometry ----------------------------------------------------------
 // Scratchpad word every reader probes: one bank row of 32 words at 0x200 (lane
 // l owns 0x200 + 4 l). 128-B aligned, so it is also a legal TMEMLD base.

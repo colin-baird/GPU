@@ -1,4 +1,6 @@
 #include "gpu_sim/timing/timing_model.h"
+#include "gpu_sim/timing/mem_port_link.h"
+#include "gpu_sim/timing/multi_sm_machine.h"
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -232,10 +234,13 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     if (external_memory != nullptr) {
         mem_if_ = external_memory;
     } else {
-        owned_mem_if_ = make_external_memory(config, stats);
+        owned_mem_if_ = make_soc_memory_port(config, stats);
         mem_if_ = owned_mem_if_.get();
     }
-    if (config.num_sms <= 1) {
+    // A lone SM plays its own sync node inside tick() — unless it models an
+    // SM inside the soc composition (the F2 path), where run() hands it to a
+    // one-SM MultiSmMachine that owns the join with its control pipes.
+    if (config.num_sms <= 1 && !soc_seam_applies(config)) {
         self_node_ = std::make_unique<GbarSyncNode>(1);
     }
 #ifdef GPU_SIM_USE_DRAMSIM3
@@ -1363,7 +1368,7 @@ bool TimingModel::tick() {
     // single-SM attach is unchanged; behind a splitter this is the term the
     // multi-SM machine reads too, so a lone SM over the F2 path drains the
     // same way the CL core's DONE join does.
-    if (all_warps_done() && pipeline_drained() && mem_if_->current_port_idle()) {
+    if (current_sm_done() && mem_if_->current_port_idle()) {
         return false;
     }
 
@@ -1461,6 +1466,7 @@ void TimingModel::step_self_gbar_join() {
 }
 
 TimingModel::RunStatus TimingModel::run(uint64_t max_cycles) {
+    if (config_.num_sms <= 1 && soc_seam_applies(config_)) return run_in_soc(max_cycles);
     while (tick()) {
         // Grid-barrier hand-back (spec sec 4.9.1) in a multi-SM run driven
         // through run(): the trace stays open — the caller releases this SM
@@ -1472,14 +1478,38 @@ TimingModel::RunStatus TimingModel::run(uint64_t max_cycles) {
         if (config_.num_sms > 1 && !func_model_.is_panicked() && current_gbarrier_ready()) {
             return RunStatus::GbarReady;
         }
-        if (max_cycles > 0 && cycle_ >= max_cycles) {
-            std::cerr << "Timing model: max cycles reached (" << max_cycles << ")\n";
-            finalize_trace();
-            return RunStatus::CyclesExhausted;
-        }
+        if (max_cycles > 0 && cycle_ >= max_cycles) return finish_run(true, max_cycles);
+    }
+    return finish_run(false, max_cycles);
+}
+
+TimingModel::RunStatus TimingModel::finish_run(bool exhausted, uint64_t max_cycles) {
+    if (exhausted) {
+        std::cerr << "Timing model: max cycles reached (" << max_cycles << ")\n";
     }
     finalize_trace();
-    return RunStatus::Finished;
+    return exhausted ? RunStatus::CyclesExhausted : RunStatus::Finished;
+}
+
+TimingModel::RunStatus TimingModel::run_in_soc(uint64_t max_cycles) {
+    // A lone SM inside the soc composition (the F2 path's CL core) runs as a
+    // one-SM lockstep machine: its port is already the link over the
+    // splitter (the constructor's make_soc_memory_port()), and the machine
+    // adds the control-plane pipes — the launch arriving three cycles in,
+    // the grid barrier's join through the pipes, the DONE join seen by the
+    // control plane (spec §6.8). The count this model then reports is the
+    // machine's: the launch's wall clock as the control plane sees it.
+    MultiSmSlot slot;
+    slot.timing = this;
+    slot.model = &func_model_;
+    slot.memory = mem_if_;
+    slot.stats = &stats_;
+    std::vector<MultiSmSlot> slots{slot};
+    MultiSmMachine machine(std::move(slots), config_.soc_link_stages);
+    const MultiSmMachine::Status status = machine.run(max_cycles);
+    cycle_ = machine.cycle_count();
+    stats_.total_cycles = cycle_;
+    return finish_run(status == MultiSmMachine::Status::CyclesExhausted, max_cycles);
 }
 
 CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {

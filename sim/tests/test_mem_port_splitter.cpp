@@ -378,3 +378,46 @@ TEST_CASE("Port splitter: configuration validation", "[mem_port_splitter][config
     CHECK(cli.mem_channel_latency_cycles == std::vector<uint32_t>{25, 32, 39, 46});
     CHECK(cli.mem_ch_sel_lsb == 16);
 }
+
+TEST_CASE("Port splitter: a channel's write completion stands at admission + W and the count falls the cycle after",
+          "[mem_port_splitter][writes][timing]") {
+    // The completion stands at the splitter W = mem_channel_write_complete_cycles
+    // = 4 cycles after the channel admitted the burst (the derivation is
+    // config.h's, from the harness slave's registered `wr_complete` pulse),
+    // and the splitter's posted count — which
+    // the seam's idle and the posted-write bound both read — falls at the
+    // end of that cycle, reading lower from admission + W + 1. Staged at
+    // cycle 0, the write is in the splitter's slot at 1 and admitted by the
+    // channel at 2. A count that fell at the final beat (W = 3) or a
+    // completion read live rather than registered would each move the fall
+    // a cycle early.
+    SimConfig defaults;
+    CHECK(defaults.mem_channel_write_complete_cycles == 4u);
+    for (uint32_t w : {4u, 3u, 9u}) {
+        CAPTURE(w);
+        SimConfig c;
+        c.num_sms = 2;
+        c.mem_channel_write_complete_cycles = w;
+        c.validate();
+        Stats s;
+        auto mem = make_external_memory(c, s);
+        auto* split = dynamic_cast<MemPortSplitter*>(mem.get());
+        REQUIRE(split != nullptr);
+        Bench b(std::move(mem));
+        b.mem->set_next_write_request(line_on_channel(2));
+        const uint64_t admission = 2;
+        std::vector<uint32_t> count;  // count[k]: the committed count in cycle k
+        count.push_back(split->current_outstanding_writes());
+        for (int i = 0; i < 20; ++i) {
+            b.step();
+            b.take_ack();
+            count.push_back(split->current_outstanding_writes());
+        }
+        CHECK(count[0] == 0u);
+        for (uint64_t k = 1; k < admission + w + 1; ++k) {
+            CAPTURE(k);
+            CHECK(count[k] == 1u);
+        }
+        CHECK(count[admission + w + 1] == 0u);
+    }
+}

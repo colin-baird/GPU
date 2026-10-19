@@ -13,8 +13,11 @@ namespace gpu_sim {
 // Both are models of REGISTERED cross-SM signalling — pure functions of
 // committed state, one flop per rank — and together they set the release
 // latency the timing model charges: from the last SM's exported ready
-// standing to the grant standing at every SM's pin is two cycles, and the
-// grant is consumed in the cycle it stands.
+// standing at the node's input to the grant leaving the node's pin rank is
+// two cycles, and the grant is consumed in the cycle it stands at the SM.
+// In a multi-SM machine the exported planes and the grant also cross the
+// control-plane link's ranks (multi_sm_machine.h); a lone SM's own node has
+// none.
 //
 // The lockstep multi-SM driver (multi_sm_machine.h) steps both once per
 // machine cycle, after every SM has ticked, feeding them that cycle's
@@ -34,13 +37,14 @@ namespace gpu_sim {
 //
 // Ranks, node side (GbarSyncNode):
 //   rdy_q / inact_q / drn_q — the node's registered input ranks: each SM's
-//                   ready and drained (each ANDed with that SM's port
-//                   splitter idle at the composition seam) and its
-//                   all-warps-inactive plane.
+//                   ready and drained (each ANDed with that SM's registered
+//                   port-seam idle at the composition's control-plane end)
+//                   and its all-warps-inactive plane.
 //   release_q     — the registered release broadcast, one cycle wide.
-//   release_pin   — the grant as it stands at every SM's pin: release_q one
-//                   cycle later, which is the cycle the schedulers consume
-//                   it and the L1 valid vectors clear.
+//   release_pin   — the grant one cycle after release_q: the cycle a lone
+//                   SM's scheduler consumes it and its L1 valid vector
+//                   clears, and the word a multi-SM machine's inbound pipes
+//                   carry to every SM's pin.
 //
 // SINGLE FIRE. `fire = armed && |rdy && &(rdy | (inact & drn))`: at least one
 // SM genuinely parked, every SM ready or DONE. The node arms once per epoch:
@@ -79,9 +83,9 @@ public:
     explicit GbarSyncNode(uint32_t num_sms);
 
     struct Inputs {
-        bool ready = false;     // the SM's exported ready AND its port splitter idle
+        bool ready = false;     // the SM's exported ready AND its port-seam idle
         bool inactive = false;  // every warp of the SM retired
-        bool drained = false;   // the SM's exported drained AND its port splitter idle
+        bool drained = false;   // the SM's exported drained AND its port-seam idle
     };
 
     // One cycle: the fire decision over the committed input ranks, the
@@ -92,8 +96,9 @@ public:
     void reset() { reset_all(); }
     void step(const std::vector<Inputs>& in) { evaluate(in); commit(); }
 
-    // The grant standing at every SM's pin this cycle — the cycle the
-    // schedulers consume it.
+    // The grant leaving the pin rank this cycle — consumed in this cycle by
+    // a lone SM, carried to every SM's pin through the inbound pipes in a
+    // multi-SM machine.
     bool current_release() const { return release_pin_.current(); }
     // The registered broadcast itself (one cycle ahead of the pin).
     bool current_release_q() const { return release_q_.current(); }

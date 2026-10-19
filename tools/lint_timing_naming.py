@@ -161,6 +161,7 @@ MODULE_NAME_REWRITE: dict[str, str] = {
     "FixedLatencyMemory":    "ExternalMemoryInterface",
     "DRAMSim3Memory":        "ExternalMemoryInterface",
     "MemPortSplitter":       "ExternalMemoryInterface",
+    "MemPortLink":           "ExternalMemoryInterface",
     "QueuedWritebackSource": "LoadGatherBufferFile",
 }
 
@@ -192,6 +193,7 @@ TIMING_MODULES: set[str] = {
     "FixedLatencyMemory",
     "DRAMSim3Memory",
     "MemPortSplitter",
+    "MemPortLink",
     "WritebackArbiter",
     "PanicController",
     "TimingModel",

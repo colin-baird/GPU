@@ -5116,7 +5116,9 @@ at the boundary's register columns; a parent pins one rank by instantiating a DE
 Pinned to fabric flops by attribute in both toolchains (`shreg_extract`/`srl_style` beside the Quartus
 `AUTO_SHIFT_REGISTER_RECOGNITION OFF`). L0 at DEPTH 1 and 3; L1 = `tb/ctrl_pipe/tb_ctrl_pipe.cpp`
 (latency exact after a held reset, zero through a held reset and for DEPTH + 1 cycles after release,
-a one-cycle reset blanks exactly the sample presented the cycle after it fell), both X modes.
+a one-cycle reset blanks exactly the sample presented the cycle after it fell), both X modes. Sim
+mirror: `CtrlPipe` (`sim/include/gpu_sim/timing/ctrl_pipe.h`), the multi-SM timing model's
+control-plane ranks (latency and ordering only; the reset ladder has no timing-model counterpart).
 
 ### `core/gbar_sync_node.sv`
 
@@ -5172,13 +5174,13 @@ in-order return stream.
 | Why the response side is deadlock-free | At the default `RESP_FIFO_LINES` = `MAX_READ_IDS` the beat FIFOs are **guaranteed-accept**: the worst case is every outstanding read landing on one channel while an older ticket is pending elsewhere, and sizing to it removes response-side backpressure entirely. With no cross-channel wait anywhere, the presenter loop is trivially live. A smaller depth needs real response backpressure and is deferred to the AXI3 era (RREADY) |
 | Write completion (the seam's visibility observable) | One outstanding-posted-write counter: incremented at burst ADMISSION -- the cycle the burst's first beat is admitted into its channel's skid (the cycle it is taken at the face, or the cycle a parked beat 0 gets through), which is what lets the gate bound the counter exactly (a downstream-launch count would leave up to `NUM_CHANNELS` staged bursts uncounted at the gate; a face count would let a beat 0 taken during the stop's lag cross the bound) and is the stricter drain term -- decremented by the `wr_complete` pulses -- a POPCOUNT over the channels, since up to `NUM_CHANNELS` may pulse on one cycle -- composing same-cycle increment and decrement in the staged value (the scoreboard-counter idiom). An **admission gate** holds a new write burst while the counter is at `MAX_OUTSTANDING_WR`, which bounds the counter width and turns an adapter that never completes into visible backpressure rather than a silent wrap |
 | Parameters | `NUM_CHANNELS` (4; power of two, 1 legal as a degenerate pass-through), `CH_SEL_LSB` (29 = the 512 MB PC slices of the deployment map; the local Verilated build overrides it low so the e2e kernels actually span channels), `TICKET_DEPTH` (`lsu_pkg::MAX_READ_IDS` = 20, the exact ceiling -- read ids are unique while outstanding), `RESP_FIFO_LINES` (20 per channel, so an 80-beat `fifo_ram` per channel), `MAX_OUTSTANDING_WR` (16). Both queue depths are elaboration-guarded at `>= MAX_READ_IDS`: the FIFOs push unguarded, so an under-sized queue would silently overflow into misattributed fills |
-| Latency | ~1 cycle outbound (the command skid; the input skid adds nothing on the unstalled path) and ~1-2 inbound (the beat FIFO's registered head plus the presentation register) versus a direct wire-through seam, plus the registered stop's one-cycle lag on a refusal -- a REGISTERED small divergence, since the perf sim stays single-port; the soc-level diff gates compare memory images rather than cycles |
+| Latency | ~1 cycle outbound (the command skid; the input skid adds nothing on the unstalled path) and ~1-2 inbound (the beat FIFO's registered head plus the presentation register) versus a direct wire-through seam, plus the registered stop's one-cycle lag on a refusal -- mirrored by the multi-SM timing model's `MemPortSplitter` (line-level commands, one-beat-per-cycle presentation; the refusal's one-cycle lag is not modelled, spec §6.8's simulator note) |
 | Reset / panic posture | Reset abandons splitter state, `mem_bus_wrapper`'s contract verbatim: legal under the one-launch-per-power-up harness contract, and a future persistent control plane must observe `idle` before relaunching |
 
-- **NO SIM COUNTERPART** -- the perf sim models one port per SM (spec §4.9.1's simulator note; the RTL
-  soc machine is the concurrency and timing authority at soc scope), so this unit's reference is its
-  own documented contract, exercised against slave models with independent latency skew: the
-  `mem_bus_wrapper` posture, one seam further out.
+- **Sim counterpart: `MemPortSplitter`** (`sim/src/timing/mem_port_splitter.cpp`: line-level
+  commands, one-beat-per-cycle presentation). The unit's own reference stays its documented contract,
+  exercised against slave models with independent latency skew (the `mem_bus_wrapper` posture, one
+  seam further out); no L2 capture or L3 lockstep is built against the mirror.
 - **Ladder: DONE — window CLOSED 2026-08-31.** L0 (lint at C∈{1,4,8} + the yosys parse smoke over
   `mem_port_splitter.f`); L1 = the smoke, the directed suite and the bound SVA checker with 7
   mutation arms (the three `tb/mem_port_splitter/` rows and the `formal/` row), all in both X
@@ -5211,15 +5213,15 @@ the CL floorplans).
 | Fabric flops by attribute | Every data rank (the near forward and response ranks, the far capture and response capture) carries `shreg_extract`/`srl_style` beside the Quartus `AUTO_SHIFT_REGISTER_RECOGNITION OFF`: a reset-less, enable-less rank chain is SRL-shaped, and the 2-SM SLR2 experiment's placed census found the whole response chain folded into one 3-deep SRL per bit at one end of the crossing (`rsp_data_reg[2][*]_srl3`), which no earlier fit's worst set had reached |
 | Resets | Two, one per die: `rst_n` resets the far end (the capture rank, the FIFO, the response capture -- with the splitter, on the far die); `near_rst_n` resets the near ranks (in `soc_top`, the SM's own pipelined reset, the last rank of its inbound `ctrl_pipe`), so no reset net crosses a boundary to reach a rank. The two fall and rise `STAGES + 1` cycles apart; the module header (TWO RESETS, ONE PER DIE) is the one statement of why both orders are safe. The unit TB ties the two together; the ordering is `soc_top`'s composition claim |
 | Uniformity | One `STAGES` for every SM, a `soc_top` parameter (`LINK_STAGES` / `LINK_FIFO_DEPTH` / `LINK_STOP_AT`): no SM's memory latency depends on where it is placed. The Verilator gates and the CL build elaborate the same value |
-| Latency | +5 cycles on every command and write burst, +3 on every response versus the bare seam -- a REGISTERED divergence the timing model does not mirror (the perf sim's `MemPortSplitter` mirror stops at the splitter; the soc-level diff gates compare memory images) |
+| Latency | +5 cycles on every command and write burst, +3 on every response versus the bare seam -- mirrored a beat at a time by the multi-SM timing model's `MemPortLink` (`sim/src/timing/mem_port_link.cpp`; contract in spec §6.8's simulator note) |
 
-- **NO SIM COUNTERPART** -- the `mem_port_splitter` posture: the reference is the documented contract,
-  exercised against the shared `AvalonSlave` model.
+- **Sim counterpart: `MemPortLink`** (a beat at a time, above). The unit's reference stays the
+  documented contract, exercised against the shared `AvalonSlave` model.
 - **Ladder: window OPEN (new unit, 2026-09-03).** L0 (lint at `STAGES` ∈ {1, 2, 3} + the yosys parse
   smoke over `mem_port_link.f`); L1 = `tb/mem_port_link/tb_mem_port_link.cpp` in both X modes with
   the `fifo_mlab` SVA bound in (conservation and order under a storm slave, both latencies
   cycle-exact, the headroom bound exact with delivery after release, the two idle windows,
-  reset-quiet); L2/L3 N/A by construction as for the splitter; L4 = the 6-SM VU47P build
+  reset-quiet); no L2 capture or L3 lockstep is built against the sim mirror; L4 = the 6-SM VU47P build
   (`SYNTH-PENDING`, `UNTESTED.md`), then the xcku5p `soc_top` probe re-fit. No mutation arms and
   no SVA of the link's own claims yet.
 
@@ -5292,9 +5294,9 @@ BEFORE the seam fold). The node, on the control-plane die, takes the two seam-fo
 DONE drop-out — and returns one `gbar_release`, which reaches every instance through its inbound
 pipe. One
 elaboration guard of its own (`NUM_SMS` in [1, 255], the strap width); the channel parameters
-(`NUM_CHANNELS`, `CH_SEL_LSB`) pass through to each splitter, which carries their guards. No sim mirror: the functional
-golden for a multi-SM run is the perf_sim backend's sequential per-SM slices, and cross-SM
-timing has no timing-model counterpart (deliberate — the multi-SM timing sim is out of scope).
+(`NUM_CHANNELS`, `CH_SEL_LSB`) pass through to each splitter, which carries their guards. Sim mirror: the perf sim's
+`MultiSmMachine` (`sim/src/timing/multi_sm_machine.cpp`; spec §6.8's simulator note); the
+functional golden for a multi-SM run stays the perf_sim backend's sequential per-SM slices.
 Fit status: Vivado xcku5p only (the multi-SM tree's declared physical home; Quartus/A6 authority
 does not extend here). The control pipes: each SM's control faces -- launch, loads, preload, flush,
 inhibit, its reset and the barrier grant inbound; every status and observability plane outbound --

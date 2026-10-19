@@ -7,11 +7,13 @@
 // the only crossing shape that closes timing between the dies of a
 // multi-die part (`resources/aws_f2_target.md`).
 //
-// NO SIM COUNTERPART (the `mem_port_splitter` posture). The added latency is
-// a registered divergence from the timing model, and it is UNIFORM: every
-// SM carries the same STAGES whatever die it lands on, so no SM's memory
-// latency depends on placement. The soc-level diff gates compare memory
-// images, not cycles.
+// SIM COUNTERPART: `MemPortLink` (sim/src/timing/mem_port_link.cpp), the
+// multi-SM timing model's mirror of the schedule below, a beat at a time.
+// The added latency is UNIFORM: every SM carries the same STAGES whatever
+// die it lands on, so no SM's memory latency depends on placement. The unit
+// reference is the documented contract, exercised against the shared
+// Avalon slave model (no L2 capture or L3 lockstep is built against the
+// mirror).
 //
 // ---------------------------------------------------------------------
 // STRUCTURE

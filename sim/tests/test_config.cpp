@@ -1,5 +1,6 @@
 #include "catch.hpp"
 #include "gpu_sim/config.h"
+#include "temp_json.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -11,21 +12,6 @@
 using namespace gpu_sim;
 
 namespace {
-
-// Write `body` into a uniquely-named temporary file and return the path.
-// Caller is responsible for the file's lifetime; we just create + return.
-std::string write_temp_json(const std::string& body) {
-    char tmpl[] = "/tmp/gpu_sim_test_config_XXXXXX";
-    int fd = mkstemp(tmpl);
-    REQUIRE(fd >= 0);
-    std::string path(tmpl);
-    // Append a .json extension on disk via rename so future readers see it.
-    std::ofstream out(path);
-    out << body;
-    out.close();
-    ::close(fd);
-    return path;
-}
 
 // argv-style helper for CLI tests.
 struct Argv {

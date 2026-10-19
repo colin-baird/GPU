@@ -211,6 +211,7 @@ TYPE_REWRITE: dict[str, str] = {
     "FixedLatencyMemory":      "ExternalMemoryInterface",
     "DRAMSim3Memory":          "ExternalMemoryInterface",
     "MemPortSplitter":         "ExternalMemoryInterface",
+    "MemPortLink":             "ExternalMemoryInterface",
     "QueuedWritebackSource":   "LoadGatherBufferFile",
 }
 

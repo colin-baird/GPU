@@ -78,6 +78,11 @@ public:
     // machine steps, reduced to one SM), so run() never returns GbarReady.
     // The multi-SM machine does not use run(): it ticks every SM in lockstep
     // (multi_sm_machine.h) and grants releases through its own node.
+    // A lone SM that models one inside the soc composition (the F2 path,
+    // soc_seam_applies() in mem_port_link.h) runs as a one-SM
+    // MultiSmMachine instead: its join and its launch / DONE observation
+    // cross the control-plane pipes, and cycle_count() afterwards is the
+    // machine's count.
     RunStatus run(uint64_t max_cycles = 0);
 
     // True when this SM is ready to cross a grid barrier (spec sec 4.9.1):
@@ -91,6 +96,10 @@ public:
     bool current_gbarrier_drained() const { return gbarrier_drained(); }
     // Every warp of this SM retired — the sync node's drop-out plane.
     bool current_all_warps_inactive() const { return all_warps_done(); }
+    // §6.5's DONE as the SM itself exports it: every warp retired and the
+    // pipeline drained, the port read at its SM face (`is_idle()`). The port
+    // seam's own idle (`current_port_idle()`) is the composition's term.
+    bool current_sm_done() const { return all_warps_done() && pipeline_drained(); }
 
     // Grant this SM the grid-barrier release: clear its arrival plane and count
     // the release. Called between ticks by whoever owns the grid join — the
@@ -163,6 +172,11 @@ private:
                             const TraceArgs& args, uint64_t cycle);
     void flush_track_slice(ActiveTraceSlice& slice, int pid, int tid, uint64_t cycle);
     void finalize_trace();
+    // run() for a lone SM inside the soc composition.
+    RunStatus run_in_soc(uint64_t max_cycles);
+    // The tail both run() paths share: the budget message and the trace's
+    // finalization.
+    RunStatus finish_run(bool exhausted, uint64_t max_cycles);
 
     SimConfig config_;
     FunctionalModel& func_model_;

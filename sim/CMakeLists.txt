@@ -42,6 +42,7 @@ add_library(gpu_sim_lib
     src/timing/memory_boundary_trace.cpp
     src/timing/memory_interface.cpp
     src/timing/mem_port_splitter.cpp
+    src/timing/mem_port_link.cpp
     src/timing/hbm_f2.cpp
     src/timing/gbar_sync_node.cpp
     src/timing/multi_sm_machine.cpp
