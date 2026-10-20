@@ -228,6 +228,32 @@ GPU_NOINLINE void mm_shadow_launch_lo(uint32_t a_cur, uint32_t b_cur) {
 
 int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
                 uint32_t m_a, uint32_t n_a, uint32_t k_a) {
+    /* SLOT ROUND (mm_common.h) first, then the arguments go straight into the
+     * pinned walk registers below: a value the compiler parks in a spill slot
+     * comes back through a tp-relative reload, which the divergence pass must
+     * treat as lane-varying. */
+    MM_SLOT_ENTER(a_base_a, b_base_a, c_base_a, m_a);
+    /* Pinned (m,n)-walk state (see the register-discipline note in the header).
+     * The (m_row, n_col) SM-tile origin is warp-UNIFORM (uniform bounds and
+     * uniform strides), which the all-warp __syncthreads() in the K-loop
+     * requires. */
+    register uint32_t a_base asm("s1") = a_base_a;
+    register uint32_t b_base asm("s2") = b_base_a;
+    register uint32_t c_base asm("s3") = c_base_a;
+#if MM_FUSE
+    /* Fused modes pack M | sA<<16 | sB<<24 into arg3 (matmul_fused_params.h);
+     * the walk uses the unpacked M, the epilog re-derives the shifts from the
+     * original packed arg (still warp-uniform) at its cold call site. */
+    register uint32_t m      asm("s4") = m_a & MMF_M_MASK;
+#else
+    /* The RAW arg3 word: the walk bounds its rows by MM_ROWS(m), and the SM
+     * share re-derives the slot round from it at each use (mm_common.h). */
+    register uint32_t m      asm("s4") = m_a;
+#endif
+    register uint32_t n      asm("s5") = n_a;
+    register uint32_t k      asm("s6") = k_a;
+    register uint32_t m_row  asm("s7");
+    register uint32_t n_col  asm("s8");
     /* Per-warp geometry, derived once from the identity CSRs. n_blocks columns
      * x m_bands rows of warps; this warp owns grid cell (mb, nb). */
     const uint32_t nw = gpu_num_warps();
@@ -266,25 +292,14 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
     }
 #endif
 
-    /* Pinned (m,n)-walk state (see the register-discipline note in the header).
-     * The (m_row, n_col) SM-tile origin is warp-UNIFORM (uniform bounds and
-     * uniform strides), which the all-warp __syncthreads() in the K-loop
-     * requires. */
-    register uint32_t a_base asm("s1") = a_base_a;
-    register uint32_t b_base asm("s2") = b_base_a;
-    register uint32_t c_base asm("s3") = c_base_a;
-#if MM_FUSE
-    /* Fused modes pack M | sA<<16 | sB<<24 into arg3 (matmul_fused_params.h);
-     * the walk uses the unpacked M, the epilog re-derives the shifts from the
-     * original packed arg (still warp-uniform) at its cold call site. */
-    register uint32_t m      asm("s4") = m_a & MMF_M_MASK;
-#else
-    register uint32_t m      asm("s4") = m_a;
-#endif
-    register uint32_t n      asm("s5") = n_a;
-    register uint32_t k      asm("s6") = k_a;
-    register uint32_t m_row  asm("s7");
-    register uint32_t n_col  asm("s8");
+    /* COLUMN-PARALLEL OVER THE SMs (mm_common.h): this SM walks the SM-tile
+     * columns [mm_sm_col_lo, n_hi) of every M row. n_hi is pinned with the
+     * rest of the walk state; the low bound is re-derived from the identity
+     * CSRs at each use rather than carried, which keeps every loop bound out
+     * of a spill. An SM whose share is empty (fewer tiles than SMs) stages
+     * nothing and exits. */
+    register uint32_t n_hi   asm("s0") = mm_sm_col_hi(n, n_t, m);
+    if (mm_sm_col_lo(n, n_t, m) == n_hi) return 0;
     /* A band / B strip within a parity, with the CONTINUITY PHASE folded into
      * bit 13 (the 8192-B parity selector). a_off/b_off start at phase 0 for
      * tile 0 and are XOR-advanced by S&1 / R&1 at each tile boundary (below),
@@ -309,7 +324,7 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
      * wait/barrier pair that follows; under MM_SIMT_STAGE the wait is empty and
      * the barrier alone suffices). mm_stage_round0 picks full vs half strip 0
      * (full when k>=128; half at k<128 == K==64). */
-    mm_stage_round0(a_base, b_base, 0u, 0u, n, k, 0u, 16384u);
+    mm_stage_round0(a_base, b_base, 0u, mm_sm_col_lo(n, n_t, m), n, k, 0u, 16384u);
 
     /* Continuity-phase advance amounts. K-only, so walk-invariant and computed
      * ONCE: A flips its parity sequence when the super-strip count S=ceil(K/128)
@@ -348,8 +363,8 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
               n << 2)
 #endif
 
-    for (m_row = 0u; m_row < m; m_row += m_t) {
-        for (n_col = 0u; n_col < n; n_col += n_t) {
+    for (m_row = 0u; m_row < MM_ROWS(m); m_row += m_t) {
+        for (n_col = mm_sm_col_lo(n, n_t, m); n_col < n_hi; n_col += n_t) {
             /* Cooperative K-strip loop with DECOUPLED double buffers, driven by
              * the wait_group double-buffer pattern (spec 2.5/9.1).
              *   SMEM: A region [0,16384) = 2 A-parities x 8192 B super-strips;
@@ -511,8 +526,8 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
                      * check). */
                     uint32_t n_col_next = n_col + n_t;
                     uint32_t m_row_next = m_row;
-                    if (n_col_next >= n) { n_col_next = 0u; m_row_next = m_row + m_t; }
-                    if (m_row_next < m) {          /* uniform: skip on final tile */
+                    if (n_col_next >= n_hi) { n_col_next = mm_sm_col_lo(n, n_t, m); m_row_next = m_row + m_t; }
+                    if (m_row_next < MM_ROWS(m)) { /* uniform: skip on final tile */
                         const uint32_t a_dst = (a_off & 8192u) ^ a_ph;
                         const uint32_t b_dst = 16384u + ((b_off & 8192u) ^ b_ph);
                         mm_stage_round0(a_base, b_base, m_row_next, n_col_next,
@@ -559,8 +574,8 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
             __syncthreads();      /* BARRIER_drain: ALL warps' batch R-2 done */
             uint32_t n_col_next = n_col + n_t;
             uint32_t m_row_next = m_row;
-            if (n_col_next >= n) { n_col_next = 0u; m_row_next = m_row + m_t; }
-            const uint32_t more = (uint32_t)(m_row_next < m);  /* warp-uniform */
+            if (n_col_next >= n_hi) { n_col_next = mm_sm_col_lo(n, n_t, m); m_row_next = m_row + m_t; }
+            const uint32_t more = (uint32_t)(m_row_next < MM_ROWS(m));  /* warp-uniform */
             if (more != 0u) {
                 mm_stage_round0(a_base, b_base, m_row_next, n_col_next, n, k,
                                 (a_off & 8192u) ^ a_ph,

@@ -28,7 +28,8 @@ DEFAULT_DRAMSIM3_INI = REPO_ROOT / "sim" / "configs" / "dram" / "DDR3_4Gb_x16_80
 # C (kernel_cc) benches first -- the PRIMARY set the project tunes and
 # reports (CLAUDE.md: C is the target benchmark language); the hand-written
 # .S benches follow as reference baselines / A-B parity canaries. Keep in
-# sync with tests/run_workload_benchmarks.sh.
+# sync with tests/run_workload_benchmarks.sh. Each entry is (name, path) or
+# (name, path, [entry arguments]); entry arguments follow the backend flags.
 BENCHMARK_SPECS = [
     ("matmul_shared_cc", "tests/matmul_shared_cc/matmul_shared_cc_bench"),
     ("gemv_cc", "tests/gemv_cc/gemv_cc_bench"),
@@ -46,6 +47,16 @@ BENCHMARK_SPECS = [
     ("gpt2_prefill_cc", "tests/gpt2_prefill_cc/gpt2_prefill_cc_bench"),
     ("gpt2_decode_gen_cc", "tests/gpt2_decode_cc/gpt2_decode_gen_cc_bench"),
     ("gpt2_decode_batch_cc", "tests/gpt2_decode_cc/gpt2_decode_batch_cc_bench"),
+    # The same three flagships on the six-SM deployment shape, F2 HBM memory
+    # (the entry's own arguments follow the sweep's backend flags, so they
+    # win; the DDR3 model ticks one DRAMSim3 engine per SM channel, which a
+    # sweep cannot afford at six SMs).
+    ("gpt2_prefill_cc_sms6", "tests/gpt2_prefill_cc/gpt2_prefill_cc_bench",
+     ["--num-sms=6", "--memory-backend=hbm_f2"]),
+    ("gpt2_decode_gen_cc_sms6", "tests/gpt2_decode_cc/gpt2_decode_gen_cc_bench",
+     ["--num-sms=6", "--memory-backend=hbm_f2"]),
+    ("gpt2_decode_batch_cc_sms6", "tests/gpt2_decode_cc/gpt2_decode_batch_cc_bench",
+     ["--num-sms=6", "--memory-backend=hbm_f2"]),
     ("matmul", "tests/matmul/matmul_bench"),
     ("matmul_shared", "tests/matmul_shared/matmul_shared_bench"),
     ("gemv", "tests/gemv/gemv_bench"),
@@ -207,12 +218,19 @@ def parse_text_output(name, text):
     return metrics if "total_cycles" in metrics else None
 
 
-def run_benchmark(build_dir, name, rel_path, backend_args):
+def spec_fields(spec):
+    """(name, rel_path, entry_args) of one BENCHMARK_SPECS entry."""
+    name, rel_path = spec[0], spec[1]
+    return name, rel_path, list(spec[2]) if len(spec) > 2 else []
+
+
+def run_benchmark(build_dir, name, rel_path, backend_args, entry_args=()):
     """Run a single benchmark with --json and return parsed metrics dict, or None.
     Falls back to parsing text output if --json is not supported.
     backend_args is a list of CLI flags (e.g. memory-backend selection) passed
-    to the benchmark binary."""
+    to the benchmark binary; entry_args (the spec's own) follow them."""
     exe = Path(build_dir) / rel_path
+    backend_args = [*backend_args, *entry_args]
     if not exe.exists():
         print(f"  {name}: SKIP (executable not found)", file=sys.stderr)
         return None
@@ -259,8 +277,8 @@ def run_all_benchmarks(build_dir, selected, backend_args, jobs=None):
     at 8, matching the workload script."""
     from concurrent.futures import ThreadPoolExecutor
 
-    to_run = [(name, rel_path) for name, rel_path in BENCHMARK_SPECS
-              if not selected or name in selected]
+    to_run = [spec_fields(spec) for spec in BENCHMARK_SPECS
+              if not selected or spec[0] in selected]
     if not to_run:
         return {}
     if jobs is None:
@@ -270,9 +288,9 @@ def run_all_benchmarks(build_dir, selected, backend_args, jobs=None):
     results = {}
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         futures = {name: pool.submit(run_benchmark, build_dir, name, rel_path,
-                                     backend_args)
-                   for name, rel_path in to_run}
-        for name, _ in to_run:
+                                     backend_args, entry_args)
+                   for name, rel_path, entry_args in to_run}
+        for name, _, _ in to_run:
             metrics = futures[name].result()
             if metrics is not None:
                 results[name] = metrics
@@ -517,7 +535,7 @@ def cmd_compare(args):
     # Check if we already have cached baseline results
     cached_baseline = {}
     if db:
-        for name, _ in BENCHMARK_SPECS:
+        for name, *_ in BENCHMARK_SPECS:
             if selected and name not in selected:
                 continue
             cached = load_run(db, baseline_sha, name)
@@ -525,7 +543,7 @@ def cmd_compare(args):
                 cached_baseline[name] = cached
 
     need_baseline_build = False
-    for name, _ in BENCHMARK_SPECS:
+    for name, *_ in BENCHMARK_SPECS:
         if selected and name not in selected:
             continue
         if name not in cached_baseline:
@@ -590,7 +608,7 @@ def cmd_compare(args):
     print(f"{'=' * 70}")
 
     any_printed = False
-    for name, _ in BENCHMARK_SPECS:
+    for name, *_ in BENCHMARK_SPECS:
         if name not in baseline_results or name not in current_results:
             continue
         deltas = compute_deltas(baseline_results[name], current_results[name])

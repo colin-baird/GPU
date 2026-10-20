@@ -1,5 +1,7 @@
 // ============================================================================
-// gpt2_attn_decomposed.h — the DECOMPOSED single-head prefill-attention path.
+// gpt2_attn_decomposed.h — the DECOMPOSED single-head prefill-attention path,
+// one head per launch sequence (run_head) or, on a multi-SM chain, one head per
+// SM in a slot round (SlotLayout / stage_slot / run_round, bottom of file).
 //
 // WHY. The fused `attention_head` kernel holds the whole int32 [T][T] score
 // matrix in SMEM (16 KB at T=64, 4 MB at T=1024) and its TMEM map consumes
@@ -48,6 +50,7 @@
 #include "gpu_sim/functional/functional_model.h"
 
 #include "../attn_ctx_epilog_cc/attn_ctx_epilog_params.h"
+#include "../../kernel_cc/include/gpu_slot.h"
 #include "../common/launch_sequencer.h"
 #include "../softmax_causal_cc/softmax_causal_params.h"
 
@@ -206,6 +209,87 @@ inline bool run_head(FunctionalModel& model, SimConfig& config, uint64_t max_cyc
         {&e.epilog, {b.c2, b.den, ctx_out, k.cx_m_base, k.cx_s, d.t_len}, 0u},
     };
 
+    const uint32_t caller_warps = config.num_warps;
+    for (int i = 0; i < kNumStages; ++i) {
+        const Launch& l = launches[i];
+        if (l.warps != 0u) config.num_warps = l.warps;
+        const LaunchResult lr =
+            gpu_sim::run_launch(model, config, LaunchStep{*l.elf, l.args, max_cycles});
+        config.num_warps = caller_warps;
+        if (out != nullptr) out->push_back(lr);
+        if (!lr.ok()) return false;
+    }
+    return true;
+}
+
+// ---- multi-SM slot rounds ---------------------------------------------------
+// A multi-SM chain runs the arm one head per SM per launch: a gpu_slot.h slot
+// round over n head slots laid out 1 << shift apart. Every buffer run_head
+// round-trips, plus the head's context output and its per-column ctx M (copied
+// in, so the epilog's M base moves with the slot like every other base), sits
+// at the same offset in every slot. Each slot is written and read by its own
+// SM and the host only.
+struct SlotLayout {
+    uint32_t q, kt, v, scores, p, den, c2, ctx, cxm;
+    uint32_t shift;   // log2 of the slot stride
+};
+
+inline SlotLayout slot_layout(const DecompDims& d) {
+    auto up128 = [](uint32_t b) { return (b + 127u) & ~127u; };
+    SlotLayout sl{};
+    uint32_t off = 0u;
+    auto take = [&](uint32_t bytes) { const uint32_t o = off; off += up128(bytes); return o; };
+    sl.q = take(d.t_pad_m * d.hd);                 // int8  [t_pad_m][hd], pad rows zero
+    sl.kt = take(d.hd * d.t_pad_n);                // int8  [hd][t_pad_n]
+    sl.v = take(d.t_pad_n * d.hd);                 // int8  [t_pad_n][hd]
+    sl.scores = take(d.t_pad_m * d.t_pad_n * 4u);  // int32 [t_pad_m][t_pad_n]
+    sl.p = take(d.t_pad_m * d.t_pad_n);            // int8  [t_pad_m][t_pad_n]
+    sl.den = take(d.t_pad_m * 4u);                 // int32 [t_pad_m]
+    sl.c2 = take(d.t_pad_m * d.hd * 4u);           // int32 [t_pad_m][hd]
+    sl.ctx = take(d.t_pad_m * d.hd);               // int8  [t_pad_m][hd], the output
+    sl.cxm = take(d.hd * 4u);                      // int32 [hd], this head's ctx M
+    sl.shift = 12u;
+    while ((1u << sl.shift) < off) ++sl.shift;
+    return sl;
+}
+
+// Stage one head into its slot: Q is already gathered at slot + sl.q (T rows);
+// this zeroes its pad rows, transposes K and pads V out of the caller's
+// [T][hd] head buffers, and copies the head's ctx M.
+inline void stage_slot(FlatMemory& mem, uint32_t slot, const SlotLayout& sl,
+                       const DecompDims& d, uint32_t k_base, uint32_t v_base,
+                       uint32_t cx_m_src) {
+    zero_q_pad(mem, slot + sl.q, d);
+    stage_kt(mem, k_base, d, slot + sl.kt);
+    stage_v_padded(mem, v_base, d, slot + sl.v);
+    for (uint32_t c = 0; c < d.hd; ++c) {
+        mem.write32(slot + sl.cxm + c * 4u, mem.read32(cx_m_src + c * 4u));
+    }
+}
+
+// Run one slot round of n_active heads (slots 0..n_active-1 at slot_base):
+// the same four launches as run_head, each carrying the round in its count
+// argument's slot word. `k.cx_m_base` is unused (each slot carries its own M).
+inline bool run_round(FunctionalModel& model, SimConfig& config, uint64_t max_cycles,
+                      const DecompDims& d, const DecompElfs& e, const DecompConsts& k,
+                      const SlotLayout& sl, uint32_t slot_base, uint32_t n_active,
+                      std::vector<LaunchResult>* out) {
+    auto word = [&](uint32_t count) { return GPU_SLOT_WORD(count, sl.shift, n_active); };
+    const uint32_t b = slot_base;
+    struct Launch {
+        const std::string* elf;
+        std::array<uint32_t, 6> args;
+        uint32_t warps;   // 0 = keep the caller's count
+    };
+    const Launch launches[kNumStages] = {
+        {&e.mm_s, {b + sl.q, b + sl.kt, b + sl.scores, word(d.t_pad_m), d.t_pad_n, d.hd}, 0u},
+        {&e.softmax,
+         {b + sl.scores, b + sl.p, b + sl.den, static_cast<uint32_t>(k.score_m),
+          SC_ARG4(k.score_s, d.t_pad_n), word(d.t_len)},
+         0u},
+        {&e.mm_pv, {b + sl.p, b + sl.v, b + sl.c2, word(d.t_pad_m), d.hd, d.t_pad_n}, kPvWarps},
+        {&e.epilog, {b + sl.c2, b + sl.den, b + sl.ctx, b + sl.cxm, k.cx_s, word(d.t_len)}, 0u},
+    };
     const uint32_t caller_warps = config.num_warps;
     for (int i = 0; i < kNumStages; ++i) {
         const Launch& l = launches[i];

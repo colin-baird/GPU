@@ -16,11 +16,41 @@
 
 #include "gpu_sim/functional/functional_model.h"
 
+#include "gpt2_layout.h"
+
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 namespace gpt2_synth {
+
+// ---- multi-SM weight placement --------------------------------------------
+// A placed synthetic chain (--place-weights) takes its matmul weights -- the
+// per-layer projections and the lm_head -- from HBM slice 1
+// (GPT2_WEIGHT_SLICE_BASE) through one Slice1Alloc, and sizes its external
+// memory with synth_memory_bytes(); every other image stays in the bench's
+// own arena.
+constexpr uint32_t kSynthPlacedWeightBytes = 16u << 20;
+constexpr uint32_t kSynthPlacedMemoryBytes = GPT2_WEIGHT_SLICE_BASE + kSynthPlacedWeightBytes;
+
+struct Slice1Alloc {
+    uint32_t next = GPT2_WEIGHT_SLICE_BASE;
+    uint32_t operator()(uint32_t bytes) {
+        const uint32_t base = next;
+        next += (bytes + 127u) & ~127u;
+        if (next > kSynthPlacedMemoryBytes) {
+            throw std::length_error("synth: placed weights overrun kSynthPlacedWeightBytes");
+        }
+        return base;
+    }
+};
+
+// The external memory a synthetic chain needs: the SimConfig default, or
+// enough to reach the placed weights.
+inline uint32_t synth_memory_bytes(bool place_weights, uint32_t unplaced_bytes) {
+    return place_weights ? kSynthPlacedMemoryBytes : unplaced_bytes;
+}
 
 using gpu_sim::FlatMemory;
 

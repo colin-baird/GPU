@@ -54,19 +54,31 @@ static inline int32_t ace_sat8(int32_t v) {
     return ace_smax(ace_smin(v, ACE_SAT8), -ACE_SAT8);
 }
 
-int kernel_main(uint32_t c_base, uint32_t den_base, uint32_t ctx_out,
-                uint32_t cx_m_base, uint32_t cx_s, uint32_t rows) {
-    const uint32_t warp = gpu_warp_id();
+int kernel_main(uint32_t c_base_a, uint32_t den_base_a, uint32_t ctx_out_a,
+                uint32_t cx_m_base_a, uint32_t cx_s, uint32_t rows_a) {
     const uint32_t lane = gpu_lane_id();
-    const uint32_t num_warps = gpu_num_warps();
+    /* Rows are dealt over the SM-global warp grid, or over the SM's own warps
+     * in a slot round (arg5's high half; gpu.h SLOT ROUNDS). */
+    const uint32_t slot_word = rows_a;
+    if (gpu_slot_idle(slot_word)) {
+        return 0;
+    }
+    const uint32_t slot_off = gpu_slot_offset(slot_word);
+    const uint32_t rows = gpu_slot_count(slot_word);
+    const uint32_t gwarp = gpu_slot_grid_warp_id(slot_word);
+    const uint32_t gnw = gpu_slot_grid_num_warps(slot_word);
+    const uint32_t c_base = c_base_a + slot_off;
+    const uint32_t den_base = den_base_a + slot_off;
+    const uint32_t ctx_out = ctx_out_a + slot_off;
+    const uint32_t cx_m_base = cx_m_base_a + slot_off;
 
-    /* rows <= num_warps skips the iterative DIVIDE (the layernorm_full /
+    /* rows <= gnw (one wave) skips the iterative DIVIDE (the layernorm_full /
      * requant_epilog idiom); the bound stays warp-uniform either way. */
     const uint32_t num_waves =
-        (rows <= num_warps) ? 1u : ((rows + num_warps - 1u) / num_warps);
+        (rows <= gnw) ? 1u : ((rows + gnw - 1u) / gnw);
 
     for (uint32_t wave = 0u; wave < num_waves; ++wave) {
-        const uint32_t row = wave * num_warps + warp;   /* uniform across lanes */
+        const uint32_t row = wave * gnw + gwarp;   /* uniform across lanes */
         if (row < rows) {
             const uint32_t den = gpu_load_u32(den_base + row * 4u);
             const uint32_t packed = gpu_recip_norm(den);   /* (eexp<<16)|mant */

@@ -72,6 +72,9 @@ public:
     const FunctionalTensorMemory& tensor_memory() const { return tmem_; }
     FlatMemory& memory() { return *memory_; }
     const FlatMemory& memory() const { return *memory_; }
+    // The external memory image as a shared handle, for building peer SMs over
+    // the same global address space (the shared form of the constructor).
+    std::shared_ptr<FlatMemory> memory_handle() const { return memory_; }
     InstructionMemory& instruction_memory() { return instr_mem_; }
     const InstructionMemory& instruction_memory() const { return instr_mem_; }
     LookupTable& lookup_table() { return lookup_table_; }

@@ -158,6 +158,7 @@ if(_gpt2_decode_ok)
     # 2 vs 4), mirroring gpt2_prefill_cc_synth_w2.
     add_test(NAME gpt2_decode_kvinit_synth COMMAND gpt2_decode_cc_bench)
     add_test(NAME gpt2_decode_kvinit_synth_w2 COMMAND gpt2_decode_cc_bench --num-warps=2)
+    add_test(NAME gpt2_decode_kvinit_synth_sms2 COMMAND gpt2_decode_cc_bench --num-sms=2)
 
     # Real 12-layer KV-init: opt-in, SKIPs (exit 77) without models/gpt2/artifacts/.
     # Runs the prefill chain (minus lm_head) and verifies the harvested K/V cache
@@ -278,6 +279,11 @@ if(_gpt2_dbatch_ok)
     if(TARGET cl_core_harness)
         target_link_libraries(gpt2_decode_batch_cc_bench PRIVATE cl_core_harness)
         target_compile_definitions(gpt2_decode_batch_cc_bench PRIVATE GPT2_HAVE_CL_LAUNCH=1)
+        # --rtl-cl --num-sms=2 runs the chain on the two-SM elaboration.
+        if(TARGET cl_core_harness_sms2)
+            target_link_libraries(gpt2_decode_batch_cc_bench PRIVATE cl_core_harness_sms2)
+            target_compile_definitions(gpt2_decode_batch_cc_bench PRIVATE GPT2_HAVE_CL_LAUNCH_SMS2=1)
+        endif()
     endif()
 
     # Synthetic-small batched decode, always runs (no weights). d_model=128
@@ -288,6 +294,13 @@ if(_gpt2_dbatch_ok)
     add_test(NAME gpt2_decode_batch_synth_b1 COMMAND gpt2_decode_batch_cc_bench --batch 1)
     add_test(NAME gpt2_decode_batch_synth_b4 COMMAND gpt2_decode_batch_cc_bench --batch 4)
     add_test(NAME gpt2_decode_batch_synth_w2 COMMAND gpt2_decode_batch_cc_bench --num-warps=2)
+    # MULTI-SM batched decode: both attention arms (the bench's cross-arm gate
+    # runs each batch through the other arm too) with their (head, stream)
+    # units dealt over the SM-global grid.
+    add_test(NAME gpt2_decode_batch_synth_b4_sms2 COMMAND gpt2_decode_batch_cc_bench
+             --batch 4 --num-sms=2)
+    add_test(NAME gpt2_decode_batch_synth_b4_sms6 COMMAND gpt2_decode_batch_cc_bench
+             --batch 4 --num-sms=6)
     # Attention-arm A/B. The three entries above take the shape-aware default
     # (batched at B >= 2); this one forces the v1 LOOPED arm so it stays
     # exercised as the bit-exactness oracle.
@@ -353,8 +366,14 @@ if(_gpt2_dbatch_ok)
              --batch 16 --steps 2 --no-tensor-attn --artifacts-dir=${_gpt2_artifacts_dir})
     add_test(NAME gpt2_decode_batch_real_b_scalar COMMAND gpt2_decode_batch_cc_bench --real
              --batch 2 --steps 2 --no-tensor-attn --artifacts-dir=${_gpt2_artifacts_dir})
+    # MULTI-SM real batched decode on six SMs: the load-bearing two-stream
+    # gate (stream 1's KV cache differs from stream 0's) with every projection
+    # column-split, each SM reading its own block of weight columns.
+    add_test(NAME gpt2_decode_batch_real_b_sms6 COMMAND gpt2_decode_batch_cc_bench --real
+             --batch 2 --steps 2 --num-sms=6 --artifacts-dir=${_gpt2_artifacts_dir})
     set_tests_properties(gpt2_decode_batch_real_a gpt2_decode_batch_real_b
                          gpt2_decode_batch_real_a_scalar gpt2_decode_batch_real_b_scalar
+                         gpt2_decode_batch_real_b_sms6
                          PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
 endif()
 
@@ -398,6 +417,11 @@ if(_gpt2_gen_ok)
     if(TARGET cl_core_harness)
         target_link_libraries(gpt2_decode_gen_cc_bench PRIVATE cl_core_harness)
         target_compile_definitions(gpt2_decode_gen_cc_bench PRIVATE GPT2_HAVE_CL_LAUNCH=1)
+        # --rtl-cl --num-sms=2 runs the chain on the two-SM elaboration.
+        if(TARGET cl_core_harness_sms2)
+            target_link_libraries(gpt2_decode_gen_cc_bench PRIVATE cl_core_harness_sms2)
+            target_compile_definitions(gpt2_decode_gen_cc_bench PRIVATE GPT2_HAVE_CL_LAUNCH_SMS2=1)
+        endif()
     endif()
 
     # Synthetic-small decode-loop generation, always runs (no weights). d_model=128
@@ -405,6 +429,12 @@ if(_gpt2_gen_ok)
     # prefill synth note); adversarial variant uses 2 warps.
     add_test(NAME gpt2_decode_gen_synth COMMAND gpt2_decode_gen_cc_bench)
     add_test(NAME gpt2_decode_gen_synth_w2 COMMAND gpt2_decode_gen_cc_bench --num-warps=2)
+    # MULTI-SM generation on the lockstep machine: the prefill in head-slot
+    # rounds, every decode step's projections and lm_head column-split, the
+    # decode attention's heads dealt over the SM-interleaved grid.
+    add_test(NAME gpt2_decode_gen_synth_sms6 COMMAND gpt2_decode_gen_cc_bench --num-sms=6)
+    add_test(NAME gpt2_decode_gen_synth_hbm_sms6 COMMAND gpt2_decode_gen_cc_bench
+             --num-sms=6 --memory-backend=hbm_f2 --steps 3)
 
     # DEEP variant: the same synth chain at a runtime KV depth of 144 with enough
     # steps to drive T_cur to 103 -- PAST the 96 positions an SMEM-resident
@@ -478,6 +508,16 @@ if(_gpt2_generate_ok)
                      --steps 2 --verify --build-dir ${CMAKE_BINARY_DIR}
                      --model-dir ${CMAKE_SOURCE_DIR}/models/gpt2)
     set_tests_properties(gpt2_generate_real_short PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
+    # The same short-prompt gate on six SMs (fused prefill arm in head-slot
+    # rounds, column-split decode steps).
+    add_test(NAME gpt2_generate_real_short_sms6
+             COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
+                     python3 ${CMAKE_SOURCE_DIR}/tools/gpt2_generate.py
+                     --text "The capital of France is" --num-sms 6
+                     --steps 2 --verify --build-dir ${CMAKE_BINARY_DIR}
+                     --model-dir ${CMAKE_SOURCE_DIR}/models/gpt2)
+    set_tests_properties(gpt2_generate_real_short_sms6
+                         PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
 
     # LONG FREE-RUNNING path: a 200-token prompt (past the fused attention tile,
     # so the DECOMPOSED prefill arm) generating 100 tokens, i.e. a runtime KV

@@ -209,6 +209,31 @@ constexpr bool layout_fits(const PrefillLayout& lo) {
     return lo.scratch_end <= GPT2_MEM_BYTES;
 }
 
+// ---- multi-SM weight placement ---------------------------------------------
+// The same map with its transposed-weight region moved to HBM slice 1
+// (GPT2_WEIGHT_SLICE_BASE, gpt2_layout.h): every activation, scratch and param
+// field keeps its address (the old weight span below them simply goes unused),
+// so only the weight bases differ from the unplaced chain.
+constexpr PrefillLayout with_weights_in_slice1(PrefillLayout lo) {
+    lo.wt_base = GPT2_WEIGHT_SLICE_BASE;
+    lo.lm_wt = lo.wt_base + kNLayer * kLayerWtStride;
+    lo.wt_end = lo.lm_wt + kLmWtBytes;
+    return lo;
+}
+
+// External memory a map needs: the 512 MiB map, or up to the placed weight
+// region's end (rounded to 1 MiB) when the weights sit in slice 1. The
+// functional image commits only the pages it touches, so the gap costs nothing.
+constexpr uint32_t memory_bytes_for(const PrefillLayout& lo) {
+    const uint32_t placed_end = (lo.wt_end + 0xFFFFFu) & ~0xFFFFFu;
+    return placed_end > GPT2_MEM_BYTES ? placed_end : GPT2_MEM_BYTES;
+}
+static_assert(with_weights_in_slice1(make_prefill_layout(64u, 128u)).wt_end <=
+                  2u * GPT2_WEIGHT_SLICE_BASE,
+              "the placed weight region must fit inside HBM slice 1");
+static_assert(memory_bytes_for(make_prefill_layout(64u, 128u)) == GPT2_MEM_BYTES,
+              "an unplaced map keeps the 512 MiB memory");
+
 // The flagship (T = 64) map. Benches pinned to the 64-token prefill shape use
 // this instance directly; arbitrary-length callers build their own with
 // make_prefill_layout(t_pad_m_for(T), t_pad_n_for(T)).

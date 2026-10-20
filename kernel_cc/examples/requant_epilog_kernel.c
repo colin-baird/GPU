@@ -51,9 +51,10 @@ static inline int32_t rq_sat8(int32_t v) {
 
 int kernel_main(uint32_t c_base, uint32_t y_base, uint32_t params_base,
                 uint32_t n, uint32_t shifts, uint32_t rows) {
-    const uint32_t warp = gpu_warp_id();
     const uint32_t lane = gpu_lane_id();
-    const uint32_t num_warps = gpu_num_warps();
+    /* Rows are dealt over the SM-global warp grid (gpu.h). */
+    const uint32_t gwarp = gpu_grid_warp_id();
+    const uint32_t gnw = gpu_grid_num_warps();
 
     /* Uniform param bases (every lane loads the same words). */
     const uint32_t bias_base = gpu_load_u32(params_base + RQ_PARAM_BIAS);
@@ -67,12 +68,12 @@ int kernel_main(uint32_t c_base, uint32_t y_base, uint32_t params_base,
 #endif
 
     const uint32_t chunks = n >> 5;                /* N / 32 (N % 32 == 0)     */
-    /* rows <= num_warps skips the iterative DIVIDE (see layernorm_full). */
+    /* rows <= gnw (one wave) skips the iterative DIVIDE (see layernorm_full). */
     const uint32_t num_waves =
-        (rows <= num_warps) ? 1u : ((rows + num_warps - 1u) / num_warps);
+        (rows <= gnw) ? 1u : ((rows + gnw - 1u) / gnw);
 
     for (uint32_t wave = 0u; wave < num_waves; ++wave) {
-        const uint32_t row = wave * num_warps + warp;   /* uniform across lanes */
+        const uint32_t row = wave * gnw + gwarp;   /* uniform across lanes */
         if (row < rows) {
             const uint32_t rbase = row * n;
             for (uint32_t j = 0u; j < chunks; ++j) {

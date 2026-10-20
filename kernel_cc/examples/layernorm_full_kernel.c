@@ -72,7 +72,9 @@ int kernel_main(uint32_t x_base, uint32_t y_base, uint32_t mln_base,
                 uint32_t bq_base, uint32_t s_rows, uint32_t eps_ssq) {
     const uint32_t warp = gpu_warp_id();
     const uint32_t lane = gpu_lane_id();
-    const uint32_t num_warps = gpu_num_warps();
+    /* Rows are dealt over the SM-global warp grid (gpu.h). */
+    const uint32_t gwarp = gpu_grid_warp_id();
+    const uint32_t gnw = gpu_grid_num_warps();
 
     /* Unpack arg4: shift in the low half, token rows in the high half. Both
      * fields are warp-uniform (a0-a5 are seeded uniform). */
@@ -83,15 +85,15 @@ int kernel_main(uint32_t x_base, uint32_t y_base, uint32_t mln_base,
     const uint32_t smem_base = warp * (LN_LANES * 4u);
 
     /* Fixed wave count (uniform across all warps and lanes) — see header. The
-     * rows <= num_warps fast path skips the iterative DIVIDE, which a
+     * one-wave fast path (tokens <= gnw) skips the iterative DIVIDE, which a
      * single-row launch would otherwise pay once per resident warp: at the
      * decode row counts it is always 1 wave. Both operands are warp-uniform, so
      * the divergence pass prunes the branch. */
     const uint32_t num_waves =
-        (tokens <= num_warps) ? 1u : ((tokens + num_warps - 1u) / num_warps);
+        (tokens <= gnw) ? 1u : ((tokens + gnw - 1u) / gnw);
 
     for (uint32_t wave = 0u; wave < num_waves; ++wave) {
-        const uint32_t token = wave * num_warps + warp;   /* uniform across lanes */
+        const uint32_t token = wave * gnw + gwarp;   /* uniform across lanes */
         const int active = token < tokens;
         const uint32_t row_x = x_base + token * LN_DMODEL * 2u;   /* int16 row */
 

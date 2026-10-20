@@ -31,11 +31,16 @@
  *   arg3 cx_m_base  int32 [ACE_HD]                 — per-column ctx multipliers
  *   arg4 cx_s       uint32                         — shared ctx requant shift >= 1
  *   arg5 rows       uint32                         — rows to emit (the REAL T,
- *                                                    never the padded T_padM)
+ *                                                    never the padded T_padM);
+ *                                                    the high half may carry a
+ *                                                    slot round (gpu_slot.h: all
+ *                                                    four bases advanced by
+ *                                                    sm_id << sh)
  *
  * Elementwise, no cross-lane reduction -> NO __syncthreads() at all (trivially
  * uniform barrier count). ONE row per warp per wave over a FIXED
- * num_waves = ceil(rows / num_warps) (uniform across warps and lanes); each
+ * num_waves = ceil(rows / grid warps) over the SM-global warp grid (gpu.h;
+ * the SM's own warps in a slot round), uniform across warps and lanes; each
  * active lane owns the strided columns col = lane + 32*j (ACE_CHUNKS of them).
  * The `row < rows` guard derives from warp_id + a uniform bound (never lane_id)
  * so the divergence pass prunes it, and every clamp is branchless — runtime

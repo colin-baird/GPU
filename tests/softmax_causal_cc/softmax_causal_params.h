@@ -43,9 +43,13 @@
  *
  *   t_len   (arg5)          the real sequence length: the number of score ROWS
  *                           processed AND the causal length. ANY value >= 1 --
- *                           the row space is walked in ceil(t_len/num_warps)
- *                           waves behind a warp-uniform `row < t_len` guard, so
- *                           an arbitrary prompt length needs no row padding.
+ *                           the row space is walked in waves over the SM-global
+ *                           warp grid (gpu.h) behind a warp-uniform
+ *                           `row < t_len` guard, so an arbitrary prompt length
+ *                           needs no row padding. The high half may carry a
+ *                           slot round (gpu_slot.h: one head per SM, the three
+ *                           buffer bases advanced by sm_id << sh, rows dealt
+ *                           over the SM's own warps).
  *   t_pad_n (arg4 high bits) the score / P ROW STRIDE in elements (T_padN, the
  *                           128-granular padded column count the S matmul
  *                           produces). % SC_LANES == 0, >= t_len.

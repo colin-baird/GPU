@@ -66,7 +66,8 @@ kernel_cc/                  CUDA-flavored C/C++ kernel frontend (compiles to RIS
 
 tests/                      Benchmarks and ISA test flows
   common/                     Shared kernel .S assets (tensor ISA .insn macros + tile staging) and
-                              host-side helpers (launch sequencer, goldens, sim_overrides.h: the
+                              host-side helpers (launch sequencer — single-SM or the lockstep
+                              multi-SM machine at --num-sms > 1 — goldens, sim_overrides.h: the
                               --hbm-*/--mem-*/clock pass-through every bench applies)
   riscv-isa/                  RISC-V ISA compliance build/run scripts
   matmul/                     Matmul kernel + benchmark harness
@@ -303,7 +304,7 @@ harnesses calibrate against a memory with a single latency constant.
 
 The same three benches also accept `--rtl-cl`, the second RTL arm: it runs the
 chain on the Verilated **CL core** (`rtl/core/cl_core.sv`, elaborated with
-`NUM_SMS=1`) driven the way a host drives it — CSR pokes on the AXI4-Lite face
+`NUM_SMS=1`, or the two-SM elaboration under `--num-sms=2`) driven the way a host drives it — CSR pokes on the AXI4-Lite face
 and images through the load window — so it exercises the launch surface the
 F2 runner will use. Two differences from `--rtl` matter:
 
@@ -326,6 +327,42 @@ F2 runner will use. Two differences from `--rtl` matter:
 ```bash
 build/tests/gpt2_prefill_cc/gpt2_prefill_cc_bench --rtl-cl
 ```
+
+### Multi-SM inference
+
+Every GPT-2 bench (and both Python drivers, `tools/gpt2_prefill_ref.py` and
+`tools/gpt2_generate.py`) takes `--num-sms=N` (1–8). At N > 1 each launch runs
+on the lockstep multi-SM machine — the same one `gpu_sim --num-sms` drives — and
+the kernels split the work by their `sm_id` strap, tensor-parallel:
+
+* **Matmuls are column-parallel:** SM *s* owns a contiguous block of the
+  output's 128-column SM tiles, so it reads only its own block of weight
+  columns.
+* **Elementwise stages** (LayerNorm, requant, residual, softmax, context epilog)
+  deal rows over the SM-global warp grid; decode attention deals its
+  `(head, stream)` units the same way.
+* **Prefill attention runs in head-slot rounds**, one head per SM per launch.
+* **The launch boundary is the grid-wide barrier** between stages (every SM
+  drains, and the next launch starts with cold L1s).
+
+Results are bit-exact against the same goldens at every SM count.
+
+Under `--memory-backend=hbm_f2` a multi-SM chain also **places the matmul
+weights in HBM slice 1** (`0x2000_0000`), which the `local` slice map makes
+private to each SM, instead of slice 0, the one pseudo-channel every SM shares
+(spec §5.6.2, §6.8). `--place-weights` / `--no-place-weights` force either
+placement for an A/B.
+
+```bash
+build/tests/gpt2_prefill_cc/gpt2_prefill_cc_bench --num-sms=6 --memory-backend=hbm_f2
+python3 tools/gpt2_generate.py --text "The capital of France is" --steps 2 --verify --num-sms 6
+build/tests/gpt2_prefill_cc/gpt2_prefill_cc_bench --rtl-cl --num-sms=2 --seq-len=40
+```
+
+A multi-SM run costs roughly N times the wall clock of a single-SM run of the
+same cycle count, because the simulator ticks every SM. Measured speedups and
+the standing caveats are in
+[`resources/project_status.md`](resources/project_status.md).
 
 ### Exit codes
 
@@ -452,7 +489,7 @@ bash ./tests/run_workload_benchmarks.sh --build-dir build --bench gemv --bench m
 bash ./tests/run_workload_benchmarks.sh --build-dir build -- --num-warps=8
 ```
 
-The script defaults to the DRAMSim3 backend (DE-10 Nano DDR3-800 at `sim/configs/dram/DDR3_4Gb_x16_800.ini`); pass `--fixed-memory` to fall back to the fixed-latency stub for ad-hoc runs:
+The script defaults to the DRAMSim3 backend (DE-10 Nano DDR3-800 at `sim/configs/dram/DDR3_4Gb_x16_800.ini`); pass `--fixed-memory` to fall back to the fixed-latency stub for ad-hoc runs. The three `*_sms6` entries (the GPT-2 flagships on six SMs) pin `--num-sms=6 --memory-backend=hbm_f2` as their own arguments, which follow the sweep's. A spec line in the script is `name:path[:args]`.
 
 ```bash
 bash ./tests/run_workload_benchmarks.sh --build-dir build --fixed-memory
@@ -541,7 +578,7 @@ The benches above replay the committed study prompt so they can be gated bit-exa
 python3 tools/gpt2_generate.py --text "The capital of France is" --steps 8
 ```
 
-It prints the completion plus the prefill/decode cycle split and the stage-class breakdown. `--verify` additionally recomputes the same prompt's greedy trace with the Phase-0 fixed-point model (`tools/gpt2_model.py gen-ref`) and requires the simulator's token ids to match it exactly; `--verify-logits` strengthens that to every step's raw int32 logits row. Other flags are `--steps N`, `--prompt-len L`, `--num-warps`, `--memory-backend`, `--text-file`, `--json`, and `--pad-id`. Wall clock is minutes per token — the prefill is ~43.8M simulated cycles at 64 tokens (more at longer lengths) and each decode step ~10.1M.
+It prints the completion plus the prefill/decode cycle split and the stage-class breakdown. `--verify` additionally recomputes the same prompt's greedy trace with the Phase-0 fixed-point model (`tools/gpt2_model.py gen-ref`) and requires the simulator's token ids to match it exactly; `--verify-logits` strengthens that to every step's raw int32 logits row. Other flags are `--steps N`, `--prompt-len L`, `--num-warps`, `--num-sms`, `--memory-backend`, `--text-file`, `--json`, `--pad-id`, and `--bench-arg=<flag>` (repeatable, forwarded to the bench). Wall clock is minutes per token — the prefill is ~43.8M simulated cycles at 64 tokens (more at longer lengths) and each decode step ~10.1M.
 
 A prompt of 64 or fewer tokens is prefilled at the fixed T=64 shape, so it costs the same ~43.7M cycles whatever its length (a 5-token prompt measures within ~300 cycles of the 64-token study prompt) — a short prompt buys latency only in the decode steps that follow. A longer prompt prefills at its exact length on the decomposed attention arm and costs proportionally more (measured standalone: 166.4M cycles at T=200).
 

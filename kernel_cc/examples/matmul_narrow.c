@@ -388,7 +388,8 @@ GPU_NOINLINE void mm_nw_issue_round(uint32_t a_cur, uint32_t b_cur) {
  * SYNCHRONIZATION note in the file header; the comments below only annotate the
  * code that implements them. */
 GPU_NOINLINE void mm_nw_steer(uint32_t a_base, uint32_t b_base,
-                              uint32_t m, uint32_t n, uint32_t k) {
+                              uint32_t m, uint32_t n, uint32_t k,
+                              uint32_t n_lo, uint32_t n_hi) {
     /* A's continuity-phase advance: the A parity sequence flips per SM tile
      * when S = ceil(K/128) is odd, keeping it globally continuous across tiles
      * so the cross-tile stage can never clobber a parity an in-flight batch is
@@ -409,10 +410,10 @@ GPU_NOINLINE void mm_nw_steer(uint32_t a_base, uint32_t b_base,
 
     /* Cold prologue (tile 0 only): every later tile's round-0 operands are
      * staged by its predecessor's cross-tile step below. */
-    mm_nw_stage_round0(a_base, b_base, 0u, 0u, n, k, 0u, b_read);
+    mm_nw_stage_round0(a_base, b_base, 0u, n_lo, n, k, 0u, b_read);
 
     for (uint32_t m_row = 0u; m_row < m; m_row += MM_NW_TILE_M) {
-        for (uint32_t n_col = 0u; n_col < n; n_col += MM_NW_TILE_N) {
+        for (uint32_t n_col = n_lo; n_col < n_hi; n_col += MM_NW_TILE_N) {
             /* Name this tile's parity; every row literal below is absolute
              * within it (0..63). */
             mm_set_tmem_base_q(qpar);
@@ -475,8 +476,8 @@ GPU_NOINLINE void mm_nw_steer(uint32_t a_base, uint32_t b_base,
                     gpu_twait_group(MM_NW_ROUND_OPS);
                     uint32_t n_col_next = n_col + MM_NW_TILE_N;
                     uint32_t m_row_next = m_row;
-                    if (n_col_next >= n) {
-                        n_col_next = 0u;
+                    if (n_col_next >= n_hi) {
+                        n_col_next = n_lo;
                         m_row_next = m_row + MM_NW_TILE_M;
                     }
                     if (m_row_next < m) {
@@ -519,7 +520,8 @@ GPU_NOINLINE void mm_nw_steer(uint32_t a_base, uint32_t b_base,
  * so barrier k separates "steering finished tile k" from "fleet drains tile k"
  * and both roles execute exactly one barrier per (m_row, n_col) iteration. The
  * final tile's epilog runs after the last barrier, unpartnered. */
-GPU_NOINLINE void mm_nw_fleet(uint32_t c_base, uint32_t m, uint32_t n) {
+GPU_NOINLINE void mm_nw_fleet(uint32_t c_base, uint32_t m, uint32_t n,
+                              uint32_t n_lo, uint32_t n_hi) {
     /* Sub-tile share: 4 sub-tiles over 3 fleet warps by the stride-3 partition
      * — warp 1 takes s = 0 and 3, warps 2..3 take s = 1..2. Warp-uniform. */
     const uint32_t wf = gpu_warp_id() - 1u;
@@ -527,7 +529,7 @@ GPU_NOINLINE void mm_nw_fleet(uint32_t c_base, uint32_t m, uint32_t n) {
     uint32_t qpar = 0u;
 
     for (uint32_t m_row = 0u; m_row < m; m_row += MM_NW_TILE_M) {
-        for (uint32_t n_col = 0u; n_col < n; n_col += MM_NW_TILE_N) {
+        for (uint32_t n_col = n_lo; n_col < n_hi; n_col += MM_NW_TILE_N) {
             __syncthreads();  /* the ONE barrier per tile (top of body) */
             for (uint32_t s = wf; s < MM_NW_SUBTILES; s += MM_NW_FLEET_WARPS) {
                 /* Sub-tile s of parity qpar>>2: output origin
@@ -548,10 +550,20 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
      * divergence pass classifies as a warp-uniform taint source, so it is
      * pruned: no SETRPC brackets it and both role bodies — with their
      * BARRIER/TMEMBASE/TMMA full-active-mask requirements — run unarmed. */
+    /* COLUMN-PARALLEL OVER THE SMs (spec 6.8; mm_common.h's SM share):
+     * this SM owns the 128-column SM tiles [n_lo, n_hi), so a decode-step
+     * projection or the lm_head reads only its own block of weight columns.
+     * Both roles walk the same share (the per-SM barrier-count invariant). At
+     * one SM the share is [0, n) without a divide; an SM with an empty share
+     * exits before either role starts. */
+    /* The narrow-M build runs no slot rounds: arg3 is the plain M. */
+    const uint32_t n_lo = mm_sm_col_lo(n_a, MM_NW_TILE_N, 0u);
+    const uint32_t n_hi = mm_sm_col_hi(n_a, MM_NW_TILE_N, 0u);
+    if (n_lo == n_hi) return 0;
     if (gpu_warp_id() == 0u) {
-        mm_nw_steer(a_base_a, b_base_a, m_a, n_a, k_a);
+        mm_nw_steer(a_base_a, b_base_a, m_a, n_a, k_a, n_lo, n_hi);
     } else {
-        mm_nw_fleet(c_base_a, m_a, n_a);
+        mm_nw_fleet(c_base_a, m_a, n_a, n_lo, n_hi);
     }
     return 0;
 }

@@ -321,7 +321,8 @@ GPU_NOINLINE void mm_ws_issue_round(uint32_t a_cur, uint32_t b_cur,
  * work off it buys nothing while putting a whole sub-tile on the steering
  * warp's serial tail costs the full epilog minus the drain it displaced. */
 GPU_NOINLINE void mm_ws_steer(uint32_t a_base, uint32_t b_base,
-                              uint32_t m, uint32_t n, uint32_t k) {
+                              uint32_t m, uint32_t n, uint32_t k,
+                              uint32_t n_lo, uint32_t n_hi) {
     /* Continuity-phase advance amounts, exactly as in the data-parallel walk:
      * A flips its parity sequence when S = ceil(K/128) is odd, B when
      * R = K/64 is odd, keeping the parity sequence globally continuous across
@@ -338,10 +339,10 @@ GPU_NOINLINE void mm_ws_steer(uint32_t a_base, uint32_t b_base,
 
     /* Cold prologue (tile 0 only): every later tile's round-0 operands are
      * staged by its predecessor's cross-tile step below. */
-    mm_ws_stage_round0(a_base, b_base, 0u, 0u, n, k, 0u, 16384u);
+    mm_ws_stage_round0(a_base, b_base, 0u, n_lo, n, k, 0u, 16384u);
 
     for (uint32_t m_row = 0u; m_row < m; m_row += MM_WS_TILE_M) {
-        for (uint32_t n_col = 0u; n_col < n; n_col += MM_WS_TILE_N) {
+        for (uint32_t n_col = n_lo; n_col < n_hi; n_col += MM_WS_TILE_N) {
             /* Name this tile's parity; every row literal below is absolute
              * within it (0..255). */
             mm_set_tmem_base_q(qpar);
@@ -394,8 +395,8 @@ GPU_NOINLINE void mm_ws_steer(uint32_t a_base, uint32_t b_base,
                      * and the barrier below as free copy latency. */
                     uint32_t n_col_next = n_col + MM_WS_TILE_N;
                     uint32_t m_row_next = m_row;
-                    if (n_col_next >= n) {
-                        n_col_next = 0u;
+                    if (n_col_next >= n_hi) {
+                        n_col_next = n_lo;
                         m_row_next = m_row + MM_WS_TILE_M;
                     }
                     if (m_row_next < m) {
@@ -428,7 +429,8 @@ GPU_NOINLINE void mm_ws_steer(uint32_t a_base, uint32_t b_base,
  * classic form and the fused param-block base in the MM_FUSE forms (arg2 in
  * both cases, matmul_fused_params.h); `m_pack` carries the packed shift
  * amounts the fused epilog re-derives (unused, and unpassed, when !MM_FUSE). */
-GPU_NOINLINE void mm_ws_fleet(uint32_t ep_base, uint32_t m, uint32_t n
+GPU_NOINLINE void mm_ws_fleet(uint32_t ep_base, uint32_t m, uint32_t n,
+                              uint32_t n_lo, uint32_t n_hi
 #if MM_FUSE
                               , uint32_t m_pack
 #endif
@@ -442,7 +444,7 @@ GPU_NOINLINE void mm_ws_fleet(uint32_t ep_base, uint32_t m, uint32_t n
     uint32_t qpar = 0u;
 
     for (uint32_t m_row = 0u; m_row < m; m_row += MM_WS_TILE_M) {
-        for (uint32_t n_col = 0u; n_col < n; n_col += MM_WS_TILE_N) {
+        for (uint32_t n_col = n_lo; n_col < n_hi; n_col += MM_WS_TILE_N) {
             __syncthreads();  /* the ONE barrier per tile (top of body) */
             for (uint32_t s = wf; s < 8u; s += 7u) {
                 /* Sub-tile s = m_band*4 + nb of parity qpar>>3. */
@@ -459,19 +461,26 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
                 uint32_t m_a, uint32_t n_a, uint32_t k_a) {
     /* Fused modes pack M | sA<<16 | sB<<24 into arg3; the walk uses the
      * unpacked M and the fleet re-derives the shifts from the packed word. */
-#if MM_FUSE
-    const uint32_t m = m_a & MMF_M_MASK;
-#else
-    const uint32_t m = m_a;
-#endif
+    /* SLOT ROUND (mm_common.h), before either role starts. */
+    MM_SLOT_ENTER(a_base_a, b_base_a, c_base_a, m_a);
+    const uint32_t m = MM_ROWS(m_a);
     /* The ONE role branch. It reads only CSR 0xC00 (warp id), which the
      * divergence pass classifies as a warp-uniform taint source, so it is
      * pruned: no SETRPC brackets it and both role bodies — with their
      * BARRIER/TMEMBASE/TMMA full-active-mask requirements — run unarmed. */
+    /* COLUMN-PARALLEL OVER THE SMs (spec 6.8; mm_common.h's SM share):
+     * this SM owns the 128-column SM tiles [n_lo, n_hi) of every M row, so it
+     * reads only its own B columns and writes only its own C columns. Both
+     * roles walk the same share, which keeps the barrier-count invariant per
+     * SM. At one SM the share is [0, n) without a divide; an SM with an empty
+     * share (fewer tiles than SMs) exits before either role starts. */
+    const uint32_t n_lo = mm_sm_col_lo(n_a, MM_WS_TILE_N, m_a);
+    const uint32_t n_hi = mm_sm_col_hi(n_a, MM_WS_TILE_N, m_a);
+    if (n_lo == n_hi) return 0;
     if (gpu_warp_id() == 0u) {
-        mm_ws_steer(a_base_a, b_base_a, m, n_a, k_a);
+        mm_ws_steer(a_base_a, b_base_a, m, n_a, k_a, n_lo, n_hi);
     } else {
-        mm_ws_fleet(c_base_a, m, n_a
+        mm_ws_fleet(c_base_a, m, n_a, n_lo, n_hi
 #if MM_FUSE
                     , m_a
 #endif

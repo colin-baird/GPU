@@ -99,6 +99,18 @@ struct PrefillRT {
     PrefillLayout lo = kMap;
 };
 
+// The shape with its weight region moved to HBM slice 1 when `place` is set
+// (Options::place_weights; gpt2_prefill_layout.h's with_weights_in_slice1).
+// The caller sizes external memory with memory_bytes_for(rt.lo).
+inline PrefillRT placed(PrefillRT rt, bool place) {
+    if (place) rt.lo = with_weights_in_slice1(rt.lo);
+    return rt;
+}
+
+// The flagship 64-token shape (its map IS gpt2_prefill::kMap), placed per the
+// chain's options: the shape every study-prompt decode bench prefills.
+inline PrefillRT default_rt(const Options& opt) { return placed(PrefillRT{}, opt.place_weights); }
+
 // Build the shape for prompt length T. Returns false (with a message) if the
 // length is outside the model's context extent or does not fit the 512 MiB map —
 // both hard budgets, never rounded.

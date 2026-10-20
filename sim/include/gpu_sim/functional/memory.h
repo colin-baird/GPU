@@ -6,17 +6,27 @@
 #include <array>
 #include <vector>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <stdexcept>
 
 namespace gpu_sim {
 
+// The external memory image. Storage comes from calloc, whose large blocks
+// are fresh zero pages committed only when touched, so a sparse map -- a
+// multi-SM placement that puts weights in HBM slice 1 at 512 MB and above --
+// costs the bytes it writes, not the span it addresses.
 class FlatMemory {
 public:
     explicit FlatMemory(uint32_t size_bytes)
-        : data_(size_bytes, 0) {}
+        : data_(static_cast<uint8_t*>(std::calloc(size_bytes == 0u ? 1u : size_bytes, 1u))),
+          size_(size_bytes) {
+        if (data_ == nullptr) throw std::bad_alloc();
+    }
 
-    uint32_t size() const { return static_cast<uint32_t>(data_.size()); }
+    uint32_t size() const { return size_; }
 
     uint8_t read8(Address addr) const {
         check_bounds(addr, 1);
@@ -60,22 +70,26 @@ public:
     // below remains for the host-side loaders (§5.4), which legitimately hard-
     // error on a bad image.
     bool in_bounds(Address addr, uint32_t size) const {
-        return addr < data_.size() && size <= data_.size() - addr;
+        return addr < size_ && size <= size_ - addr;
     }
 
     // Bulk access for loading binaries
-    uint8_t* data() { return data_.data(); }
-    const uint8_t* data() const { return data_.data(); }
+    uint8_t* data() { return data_.get(); }
+    const uint8_t* data() const { return data_.get(); }
 
 private:
     void check_bounds(Address addr, uint32_t size) const {
-        if (addr >= data_.size() || size > data_.size() - addr) {
+        if (addr >= size_ || size > size_ - addr) {
             throw std::out_of_range("Memory access out of bounds: addr=" +
                 std::to_string(addr) + " size=" + std::to_string(size));
         }
     }
 
-    std::vector<uint8_t> data_;
+    struct FreeDeleter {
+        void operator()(uint8_t* p) const { std::free(p); }
+    };
+    std::unique_ptr<uint8_t[], FreeDeleter> data_;
+    uint32_t size_;
 };
 
 class InstructionMemory {

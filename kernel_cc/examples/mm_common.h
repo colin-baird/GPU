@@ -214,6 +214,73 @@
 
 #define GPU_NOINLINE static __attribute__((noinline))
 
+/* COLUMN-PARALLEL SM SHARE (spec 6.8; gpu.h CONTIGUOUS SM SHARE). Every matmul
+ * build splits its output over the SMs of a launch by whole SM tiles: this SM
+ * owns columns [mm_sm_col_lo, mm_sm_col_hi) of an n-wide output in n_t-wide
+ * tiles, a contiguous block, so it reads only its own B (weight) columns and
+ * writes only its own C columns. n stays the full row pitch of B and C. At one
+ * SM the share is [0, n) and neither function divides.
+ *
+ * The CSR reads here are VOLATILE so a walk can re-derive a bound at its point
+ * of use instead of carrying it: a carried copy can spill under a walk's
+ * register pressure, the spill-interleave pass makes that reload tp-relative,
+ * and the divergence pass treats a non-sp reload as lane-varying -- which
+ * would instrument the walk's own loop bounds. A volatile read cannot be
+ * hoisted into such a spill. */
+GPU_INLINE uint32_t mm_sm_id_v(void) {
+    uint32_t v; __asm__ volatile("csrr %0, 0xC03" : "=r"(v)); return v;
+}
+GPU_INLINE uint32_t mm_num_sms_v(void) {
+    uint32_t v; __asm__ volatile("csrr %0, 0xC04" : "=r"(v)); return v;
+}
+/* SLOT ROUNDS (gpu.h). The plain builds take arg3 as GPU_SLOT_WORD(M, sh, n):
+ * in a slot round each SM runs the WHOLE matrix of its own slot (A, B and C
+ * advanced by sm_id << sh) -- the per-head attention matmuls, too small to
+ * split -- so its column share is [0, n). `m_word` is the raw arg3. Three
+ * builds run no slot rounds: the fused builds, which pack their epilog
+ * shifts into arg3's high half (matmul_fused_params.h); the MM_SIMT_STAGE
+ * copy-engine oracle builds, whose register pressure parks the raw arg3 in a
+ * spill slot the divergence pass cannot trust as uniform; and the narrow-M
+ * build (matmul_narrow.c), which takes arg3 as the plain M.
+ *
+ * MM_SLOT_ENTER is a slot-round build's entry: an SM with no slot exits
+ * before any staging or barrier, the others move every operand base to their
+ * own slot. It must run before anything else reads the arguments (see
+ * matmul_legacy.c's kernel_main). */
+#if MM_FUSE
+#define MM_SLOT_ROUNDS 0
+#define MM_SLOT_ENTER(a_base, b_base, c_base, m_word) do { } while (0)
+#define MM_SLOT_ROUND(m_word) 0u
+#define MM_ROWS(m_word) ((m_word) & MMF_M_MASK)
+#elif MM_SIMT_STAGE
+#define MM_SLOT_ROUNDS 0
+#define MM_SLOT_ENTER(a_base, b_base, c_base, m_word) do { } while (0)
+#define MM_SLOT_ROUND(m_word) 0u
+#define MM_ROWS(m_word) (m_word)
+#else
+#define MM_SLOT_ROUNDS 1
+#define MM_SLOT_ENTER(a_base, b_base, c_base, m_word) do {                     \
+    if (gpu_slot_idle(m_word)) return 0;                                      \
+    (a_base) += gpu_slot_offset(m_word);                                      \
+    (b_base) += gpu_slot_offset(m_word);                                      \
+    (c_base) += gpu_slot_offset(m_word);                                      \
+} while (0)
+#define MM_SLOT_ROUND(m_word) gpu_slot_n(m_word)
+#define MM_ROWS(m_word) gpu_slot_count(m_word)
+#endif
+GPU_INLINE uint32_t mm_sm_col_lo(uint32_t n, uint32_t n_t, uint32_t m_word) {
+    const uint32_t nsm = mm_num_sms_v();
+    const uint32_t sm = mm_sm_id_v();
+    if (nsm == 1u || sm == 0u || MM_SLOT_ROUND(m_word) != 0u) return 0u;
+    return ((sm * (n / n_t)) / nsm) * n_t;
+}
+GPU_INLINE uint32_t mm_sm_col_hi(uint32_t n, uint32_t n_t, uint32_t m_word) {
+    const uint32_t nsm = mm_num_sms_v();
+    const uint32_t next = mm_sm_id_v() + 1u;
+    if (next == nsm || MM_SLOT_ROUND(m_word) != 0u) return n;
+    return ((next * (n / n_t)) / nsm) * n_t;
+}
+
 #if MM_SIMT_STAGE
 /* ===========================================================================
  * SIMT STAGING PATH (MM_SIMT_STAGE=1) — the pre-copy-engine routines, kept

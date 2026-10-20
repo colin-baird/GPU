@@ -119,10 +119,35 @@ resident-warp count.
 | `gpu_global_thread_id()` | — | `warp_id*32 + lane_id` (SM-local) |
 | `gpu_sm_id()` | — | this SM's index in a multi-SM configuration; 0 on a single SM (spec §6.4) |
 | `gpu_num_sms()` | — | the configuration's SM count; 1 on a single SM |
+| `gpu_grid_warp_id()` / `gpu_grid_num_warps()` | — | this warp's index in the SM-interleaved grid (`warp_id*num_sms + sm_id`) / the grid's size (`num_sms*num_warps`) |
 
 Multi-SM kernels partition work with `gpu_sm_id()`/`gpu_num_sms()` exactly the
 way single-SM kernels partition with `warp_id`/`num_warps` — a strided loop or
-per-SM row-band ownership over the shared global address space. The runtime is
+per-SM row-band ownership over the shared global address space. Every SM of a
+launch runs the same ELF on the same six arguments, so the strap is the only
+thing that tells them apart. The GPT-2 kernels use three idioms, all of which
+reduce to the single-SM code at one SM:
+
+| Idiom | Helper | Used by |
+|---|---|---|
+| **SM-global warp grid** — a warp-dealt loop (`unit = wave*num_warps + warp`) runs over the whole machine by swapping in `gpu_grid_warp_id()` / `gpu_grid_num_warps()`. The grid order is SM-interleaved (`warp*num_sms + sm_id`), so a wave smaller than the grid spreads over every SM. | `gpu.h` | LayerNorm, requant, residual, causal softmax, context epilog (rows); `attention_decode` (`(head, stream)` units) |
+| **Contiguous SM share** — SM *s* owns `[floor(s*T/N), floor((s+1)*T/N))` of *T* units, so adjacent units stay on one SM. | `mm_sm_col_lo/hi` (`kernel_cc/examples/mm_common.h`) | every matmul build: whole SM tiles of output columns (column-parallel: an SM reads one block of weight columns) |
+| **Slot round** — SM *s* runs the whole problem on its own buffer set, slot *s* of *n*, every base advanced by `s << sh`; the round rides in the high half of a 16-bit count argument (`GPU_SLOT_WORD`, `kernel_cc/include/gpu_slot.h`, shared with the host) and SMs `s >= n` exit at entry. | `gpu_slot_offset` / `gpu_slot_idle` (`gpu.h`) | one attention head per SM: `attention_head` (arg5), the plain matmul builds (arg3), `softmax_causal` and `attn_ctx_epilog` (arg5) |
+
+A grid-dealt or share-split kernel keeps every SM-local resource — SMEM regions,
+TMEM bases, `__syncthreads()` — keyed on the local `warp_id`, and every warp of an
+SM still executes the same barrier count (the wave count is grid-wide). One
+divergence-pass hazard is specific to these bounds: a value the compiler parks
+in a frame slot comes back through the spill-interleave pass's **tp-relative**
+reload, which the pass must treat as lane-varying, so a spilled share bound
+turns a uniform loop into an instrumented one (and can push a SETRPC span past
+its 4 KB reach). The data-parallel matmul therefore re-derives its share at
+each use from **volatile** CSR reads (which gcc cannot hoist into a spill) and
+pins the one carried bound in `s0` (the warp-specialized ones compute it once
+and pass it to their role functions, where arguments are uniform); the `MM_SIMT_STAGE` oracle builds, whose pressure spills
+the raw arg3, run no slot rounds. The host side of all three — the multi-SM
+launch path in `tests/common/launch_sequencer.h` and the GPT-2 chain's round
+loops — is described in `README.md` § Multi-SM inference. The runtime is
 already multi-SM safe: `crt0.S` keys the per-lane stack and the interleaved
 spill arena on the SM-global warp index `sm_id*num_warps + warp_id`, so no two
 SMs' stacks overlap. The linker template reserves **64** 32 KB gwarp blocks

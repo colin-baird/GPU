@@ -25,14 +25,17 @@
 #include "gpu_sim/functional/functional_model.h"
 #include "gpu_sim/stats.h"
 
+#include "../../kernel_cc/include/gpu_slot.h"
 #include "../common/elementwise_row_args.h"
 #include "../common/launch_sequencer.h"
 #include "../common/sim_overrides.h"
 #include "../matmul_shared_cc/matmul_fused_params.h"
 #include "attention_head_params.h"
 #include "gpt2_attn_decomposed.h"
+#include "gpt2_layout.h"
 #include "requant_epilog_params.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -99,6 +102,17 @@ struct Options {
     // never change the T == 64 production cycle count when unset.
     bool decomposed_attn = false;
     uint32_t num_warps = MAX_WARPS;
+    // SMs the chain runs on (spec §6.8). At N > 1 every launch runs on the
+    // lockstep multi-SM machine (launch_sequencer.h): the kernels shard their
+    // work over the SM-global warp grid by their sm_id strap, and the launch
+    // boundary is the grid-wide barrier between stages.
+    uint32_t num_sms = 1;
+    // Put the read-only matmul weights in HBM slice 1, private to each SM
+    // under hbm_f2's `local` slice map (GPT2_WEIGHT_SLICE_BASE, gpt2_layout.h),
+    // instead of slice 0, the one pseudo-channel every SM shares. On by
+    // default exactly where it changes anything -- a multi-SM chain on hbm_f2
+    // -- and forced either way by --place-weights / --no-place-weights.
+    bool place_weights = false;
     uint64_t max_cycles = 200'000'000;
     std::string memory_backend = "fixed";
     std::string dramsim3_config_path;
@@ -121,17 +135,25 @@ struct Options {
 // bench has otherwise filled in.
 inline void apply_sim_overrides(SimConfig& config, const Options& opt) {
     gpu_sim::apply_sim_overrides(config, opt.memory_backend, opt.sim_overrides);
+    config.num_sms = opt.num_sms;
+    // A multi-SM chain's attention slot rounds live above the bench's own map
+    // (GPT2_ATTN_SLOT_BASE, gpt2_layout.h).
+    if (opt.num_sms > 1u && config.external_memory_size_bytes < GPT2_ATTN_SLOT_END) {
+        config.external_memory_size_bytes = GPT2_ATTN_SLOT_END;
+    }
 }
 
 inline Options parse_options(int argc, char* argv[], const char* default_artifacts_dir) {
     Options o;
     o.artifacts_dir = default_artifacts_dir;
     bool fpga_clock_named = false;
+    int place_named = -1;   // -1 = the backend/SM-count default
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--help") {
             std::cerr << "Usage: " << argv[0]
-                      << " [--real] [--num-warps=N] [--max-cycles=N]\n"
+                      << " [--real] [--num-warps=N] [--num-sms=N] [--max-cycles=N]\n"
+                      << "         [--place-weights | --no-place-weights]\n"
                       << "         [--memory-backend=<fixed|dramsim3>] [--dramsim3-config-path=<file>]\n"
                       << "         [--artifacts-dir=<dir>] [--shadow-matmul] [--wspec-matmul] [--no-wspec-matmul]\n"
                       << "         [--decomposed-attn] [--fpga-clock-mhz=<MHz>]\n"
@@ -153,6 +175,12 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
             o.no_wspec_matmul = true;
         } else if (arg.rfind("--num-warps=", 0) == 0) {
             o.num_warps = static_cast<uint32_t>(std::stoul(arg.substr(12), nullptr, 0));
+        } else if (arg.rfind("--num-sms=", 0) == 0) {
+            o.num_sms = static_cast<uint32_t>(std::stoul(arg.substr(10), nullptr, 0));
+        } else if (arg == "--place-weights") {
+            place_named = 1;
+        } else if (arg == "--no-place-weights") {
+            place_named = 0;
         } else if (arg.rfind("--max-cycles=", 0) == 0) {
             o.max_cycles = std::stoull(arg.substr(13), nullptr, 0);
         } else if (arg.rfind("--memory-backend=", 0) == 0) {
@@ -180,6 +208,13 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
     if (!ok) {
         throw std::invalid_argument(
             "--num-warps must be in {1,2,3,4,8} (matmul_shared warp-grid constraint)");
+    }
+    o.place_weights = place_named >= 0 ? place_named == 1
+                                       : (o.num_sms > 1u && o.memory_backend == "hbm_f2");
+    // The kernel ABI reserves stack blocks for 64 SM-global warps
+    // (gpu_memory_map.h): 8 SMs x 8 warps.
+    if (o.num_sms < 1u || o.num_sms > 8u) {
+        throw std::invalid_argument("--num-sms must be in [1, 8]");
     }
     if (o.shadow_matmul && o.wspec_matmul) {
         throw std::invalid_argument(
@@ -439,6 +474,21 @@ struct BlockBufs {
     uint32_t resid_cur, resid1, post_ln, qkvC, qkv, qHead, kHead, vHead, ctxHead,
              ctx, projC, attn_out, fc1C, gelu, fc2C, mlp_out, attn_params, rq_params;
 };
+
+// One head slot of the multi-SM fused attention arm (attention_head_params.h
+// arg5, a gpu_slot.h slot round): this head's Q, K, V and context rows and its
+// params block, at the same offsets in every slot, 1 << kHeadSlotShift apart
+// from GPT2_ATTN_SLOT_BASE. A round of up to num_sms heads is ONE launch.
+constexpr uint32_t kHeadSlotQ = 0u * ATTN_T * ATTN_HD;
+constexpr uint32_t kHeadSlotK = 1u * ATTN_T * ATTN_HD;
+constexpr uint32_t kHeadSlotV = 2u * ATTN_T * ATTN_HD;
+constexpr uint32_t kHeadSlotCtx = 3u * ATTN_T * ATTN_HD;
+constexpr uint32_t kHeadSlotParams = 4u * ATTN_T * ATTN_HD;
+constexpr uint32_t kHeadSlotShift = 15u;
+static_assert(kHeadSlotParams + 64u <= (1u << kHeadSlotShift),
+              "a fused-arm head slot overruns its stride");
+static_assert(GPT2_ATTN_SLOT_BASE + 8u * (1u << kHeadSlotShift) <= GPT2_ATTN_SLOT_END,
+              "eight fused-arm head slots must fit the attention slot region");
 // One layer's shape. `T` is the REAL token-row count (the elementwise stages'
 // runtime row count, the per-head slice count, the causal length); `t_pad_m` is
 // that count padded up to the matmul_shared SM-tile M contract, which is what
@@ -483,6 +533,19 @@ struct AttnDecomp {
 // is the A/B gate only (--decomposed-attn).
 inline bool use_decomposed_attn(const Options& opt, uint32_t t_len) {
     return t_len != ATTN_T || opt.decomposed_attn;
+}
+
+// The attention arm as the chain will run it, for the benches' banners: the
+// arm, and on a multi-SM chain whether heads go in head-slot rounds (the same
+// rule run_block applies).
+inline std::string attention_arm_label(bool decomposed, uint32_t num_sms, uint32_t n_head) {
+    if (num_sms <= 1u) return decomposed ? "DECOMPOSED (4 launches/head)" : "fused (1 launch/head)";
+    const std::string n = std::to_string(num_sms);
+    if (!decomposed) return "fused, head-slot rounds (1 launch per round of up to " + n + " heads)";
+    if (n_head >= num_sms) {
+        return "DECOMPOSED, head-slot rounds (4 launches per round of up to " + n + " heads)";
+    }
+    return "DECOMPOSED (4 launches/head, each split over " + n + " SMs)";
 }
 
 // The decomposed arm's two extra kernels. Benches supply the paths via
@@ -636,16 +699,86 @@ inline void run_block(FunctionalModel& model, SimConfig& config, const Options& 
     }
     // qkv HOOK: bufs.qkv now holds int8 Q|K|V for all T rows (decode K/V harvest).
     if (after_qkv) after_qkv();
-    // 4 attention x n_head: qkv -> ctx(i8)
-    for (uint32_t h = 0; h < d.n_head; ++h) {
+    // 4 attention x n_head: qkv -> ctx(i8). The host gathers each head's
+    // Q/K/V columns out of the qkv rows and scatters its context back.
+    auto gather_head = [&](uint32_t h, uint32_t q_dst, uint32_t k_dst, uint32_t v_dst) {
         for (uint32_t t = 0; t < T; ++t) {
             const uint32_t row = t * QKV_N;
             for (uint32_t di = 0; di < d.hd; ++di) {
-                mem.write8(b.qHead + t * d.hd + di, mem.read8(b.qkv + row + 0u * C + h * d.hd + di));
-                mem.write8(b.kHead + t * d.hd + di, mem.read8(b.qkv + row + 1u * C + h * d.hd + di));
-                mem.write8(b.vHead + t * d.hd + di, mem.read8(b.qkv + row + 2u * C + h * d.hd + di));
+                mem.write8(q_dst + t * d.hd + di, mem.read8(b.qkv + row + 0u * C + h * d.hd + di));
+                mem.write8(k_dst + t * d.hd + di, mem.read8(b.qkv + row + 1u * C + h * d.hd + di));
+                mem.write8(v_dst + t * d.hd + di, mem.read8(b.qkv + row + 2u * C + h * d.hd + di));
             }
         }
+    };
+    auto scatter_ctx = [&](uint32_t h, uint32_t ctx_src) {
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t di = 0; di < d.hd; ++di) {
+                mem.write8(b.ctx + t * C + h * d.hd + di, mem.read8(ctx_src + t * d.hd + di));
+            }
+        }
+    };
+    auto write_attn_params = [&](uint32_t params, uint32_t h) {
+        mem.write32(params + ATTN_PARAM_SCORE_M, static_cast<uint32_t>(L.score_m));
+        mem.write32(params + ATTN_PARAM_SCORE_S, L.score_s);
+        mem.write32(params + ATTN_PARAM_CX_S, L.ctx_s);
+        mem.write32(params + ATTN_PARAM_CX_M_BASE, L.ctx_m + h * d.hd * 4u);
+    };
+    // HEAD-PARALLEL attention (multi-SM): rounds of up to num_sms heads, SM s
+    // on head slot s of a gpu_slot.h slot round (GPT2_ATTN_SLOT_BASE). The
+    // fused arm is one launch per round, the decomposed arm four. The fused
+    // kernel cannot split a head, so it always runs in rounds. The decomposed
+    // arm's kernels can (column tiles, rows), so with fewer heads than SMs --
+    // where a round would idle SMs -- it keeps one head per launch, split over
+    // the whole machine. GPT-2's 12 heads take rounds on any SM count up to 8.
+    const uint32_t n_sms = config.num_sms;
+    const bool head_rounds = n_sms > 1u && (dec == nullptr || d.n_head >= n_sms);
+    for (uint32_t h0 = 0; head_rounds && h0 < d.n_head; h0 += n_sms) {
+        const uint32_t active = std::min(n_sms, d.n_head - h0);
+        if (dec != nullptr) {
+            const gpt2_attn::SlotLayout sl = gpt2_attn::slot_layout(dec->dims);
+            for (uint32_t s = 0; s < active; ++s) {
+                const uint32_t slot = GPT2_ATTN_SLOT_BASE + (s << sl.shift);
+                gather_head(h0 + s, slot + sl.q, b.kHead, b.vHead);
+                gpt2_attn::stage_slot(mem, slot, sl, dec->dims, b.kHead, b.vHead,
+                                      L.ctx_m + (h0 + s) * d.hd * 4u);
+            }
+            const gpt2_attn::DecompConsts k{L.score_m, L.score_s, 0u, L.ctx_s};
+            std::vector<LaunchResult> lrs;
+            const bool ok = gpt2_attn::run_round(model, config, opt.max_cycles, dec->dims,
+                                                 dec->elfs, k, sl, GPT2_ATTN_SLOT_BASE, active,
+                                                 &lrs);
+            for (const LaunchResult& lr : lrs) agg.add(lr, Cls::Attention);
+            if (!ok) {
+                std::cerr << "  stage 'attention (decomposed round, "
+                          << gpt2_attn::stage_name(static_cast<gpt2_attn::Stage>(lrs.size() - 1u))
+                          << ")': kernel failed\n";
+                g_failed = true;
+                return;
+            }
+            for (uint32_t s = 0; s < active; ++s) {
+                scatter_ctx(h0 + s, GPT2_ATTN_SLOT_BASE + (s << sl.shift) + sl.ctx);
+            }
+            continue;
+        }
+        for (uint32_t s = 0; s < active; ++s) {
+            const uint32_t slot = GPT2_ATTN_SLOT_BASE + (s << kHeadSlotShift);
+            gather_head(h0 + s, slot + kHeadSlotQ, slot + kHeadSlotK, slot + kHeadSlotV);
+            write_attn_params(slot + kHeadSlotParams, h0 + s);
+        }
+        const uint32_t s0 = GPT2_ATTN_SLOT_BASE;
+        if (!do_launch(model, config, elf.attn,
+                       {s0 + kHeadSlotQ, s0 + kHeadSlotK, s0 + kHeadSlotV, s0 + kHeadSlotCtx,
+                        s0 + kHeadSlotParams, GPU_SLOT_WORD(0u, kHeadSlotShift, active)},
+                       opt.max_cycles, Cls::Attention, agg, "attention")) {
+            return;
+        }
+        for (uint32_t s = 0; s < active; ++s) {
+            scatter_ctx(h0 + s, s0 + (s << kHeadSlotShift) + kHeadSlotCtx);
+        }
+    }
+    for (uint32_t h = 0; !head_rounds && h < d.n_head; ++h) {
+        gather_head(h, b.qHead, b.kHead, b.vHead);
         if (dec != nullptr) {
             // DECOMPOSED arm: four launches (S / softmax / P.V / ctx epilog)
             // over DRAM-resident scores, all accounted to the attention class.
@@ -667,21 +800,14 @@ inline void run_block(FunctionalModel& model, SimConfig& config, const Options& 
                 return;
             }
         } else {
-            mem.write32(b.attn_params + ATTN_PARAM_SCORE_M, static_cast<uint32_t>(L.score_m));
-            mem.write32(b.attn_params + ATTN_PARAM_SCORE_S, L.score_s);
-            mem.write32(b.attn_params + ATTN_PARAM_CX_S, L.ctx_s);
-            mem.write32(b.attn_params + ATTN_PARAM_CX_M_BASE, L.ctx_m + h * d.hd * 4u);
+            write_attn_params(b.attn_params, h);
             if (!do_launch(model, config, elf.attn,
                            {b.qHead, b.kHead, b.vHead, b.ctxHead, b.attn_params, 0},
                            opt.max_cycles, Cls::Attention, agg, "attention")) {
                 return;
             }
         }
-        for (uint32_t t = 0; t < T; ++t) {
-            for (uint32_t di = 0; di < d.hd; ++di) {
-                mem.write8(b.ctx + t * C + h * d.hd + di, mem.read8(b.ctxHead + t * d.hd + di));
-            }
-        }
+        scatter_ctx(h, b.ctxHead);
     }
     if (fused) {
         // 5+6+7 fused proj matmul+requant+resid1: ctx . projW (+resid_cur

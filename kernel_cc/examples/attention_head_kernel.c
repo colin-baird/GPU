@@ -459,8 +459,23 @@ GPU_NOINLINE void attn_phase_epilog(uint32_t cx_m_base, uint32_t cx_s, uint32_t 
 /* ---- kernel -------------------------------------------------------------- */
 
 int kernel_main(uint32_t q_base, uint32_t k_base, uint32_t v_base,
-                uint32_t ctx_out, uint32_t params_base, uint32_t arg5) {
-    (void)arg5;
+                uint32_t ctx_out, uint32_t params_base, uint32_t slots) {
+    /* HEAD SLOTS (attention_head_params.h arg5; gpu.h SLOT ROUNDS). Every SM
+     * of a launch gets the same arguments, so a multi-SM head round names
+     * slot 0's bases and each SM moves to its own slot by its sm_id strap.
+     * slots == 0 is one head on SM 0. The exit tests only the identity CSR
+     * and an argument, so it is warp-uniform and precedes every barrier. */
+    if (gpu_slot_idle(slots) || (slots == 0u && gpu_sm_id() != 0u)) {
+        return 0;
+    }
+    {
+        const uint32_t off = gpu_slot_offset(slots);
+        q_base += off;
+        k_base += off;
+        v_base += off;
+        ctx_out += off;
+        params_base += off;
+    }
 
     /* Uniform params (read once; all lanes read the same words). */
     const int32_t score_m = (int32_t)gpu_load_u32(params_base + ATTN_PARAM_SCORE_M);

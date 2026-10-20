@@ -88,7 +88,13 @@ def main():
     ap.add_argument('--build-dir', default=os.path.join(_ROOT, 'build'))
     ap.add_argument('--model-dir', default=os.path.join(_ROOT, 'models', 'gpt2'))
     ap.add_argument('--num-warps', type=int, default=8)
-    ap.add_argument('--memory-backend', default='fixed', choices=('fixed', 'dramsim3'))
+    ap.add_argument('--num-sms', type=int, default=1,
+                    help='SMs the simulated machine runs the chain on (1-8)')
+    ap.add_argument('--bench-arg', action='append', default=[],
+                    help='extra argument forwarded to the bench (repeatable), '
+                         'e.g. --bench-arg=--no-place-weights')
+    ap.add_argument('--memory-backend', default='fixed',
+                    choices=('fixed', 'dramsim3', 'hbm_f2'))
     ap.add_argument('--prompt-len', type=int, default=0,
                     help='truncate the tokenized prompt to its first L ids '
                          '(0 = the whole prompt); the reference sees the same ids')
@@ -198,13 +204,15 @@ def main():
 
         cmd = [bench, f'--prompt-file={ids_bin}', f'--steps={args.steps}',
                f'--pad-id={args.pad_id}', f'--num-warps={args.num_warps}',
+               f'--num-sms={args.num_sms}',
+               *args.bench_arg,
                f'--memory-backend={args.memory_backend}',
                f'--artifacts-dir={os.path.join(args.model_dir, "artifacts")}', '--json']
         if trace_bin:
             cmd += [f'--ref-ids-file={ref_ids_bin}', f'--ref-logits-trace={trace_bin}']
         if not args.json:
             print(f"prompt: {len(prompt_ids)} tokens -> simulating "
-                  f"{args.steps} generated token(s) at {args.num_warps} warps "
+                  f"{args.steps} generated token(s) at {args.num_sms} SM(s) x {args.num_warps} warps "
                   f"({args.memory_backend} memory); this takes minutes...",
                   flush=True)
         r = _run(cmd)

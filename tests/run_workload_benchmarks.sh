@@ -122,6 +122,9 @@ benchmark_specs=(
     "gpt2_prefill_cc:tests/gpt2_prefill_cc/gpt2_prefill_cc_bench"
     "gpt2_decode_gen_cc:tests/gpt2_decode_cc/gpt2_decode_gen_cc_bench"
     "gpt2_decode_batch_cc:tests/gpt2_decode_cc/gpt2_decode_batch_cc_bench"
+    "gpt2_prefill_cc_sms6:tests/gpt2_prefill_cc/gpt2_prefill_cc_bench:--num-sms=6 --memory-backend=hbm_f2"
+    "gpt2_decode_gen_cc_sms6:tests/gpt2_decode_cc/gpt2_decode_gen_cc_bench:--num-sms=6 --memory-backend=hbm_f2"
+    "gpt2_decode_batch_cc_sms6:tests/gpt2_decode_cc/gpt2_decode_batch_cc_bench:--num-sms=6 --memory-backend=hbm_f2"
     # --- reference (hand-written .S baselines) ---
     "matmul:tests/matmul/matmul_bench"
     "matmul_shared:tests/matmul_shared/matmul_shared_bench"
@@ -191,15 +194,26 @@ declare -a run_names=()
 run_benchmark() {
     local idx="$1"
     local exe_path="$2"
+    local -a entry_args=()
+    # The entry's own arguments (the spec's optional third field) come after
+    # the sweep's, so an entry that pins its memory backend wins.
+    if [[ -n "${3:-}" ]]; then read -r -a entry_args <<< "$3"; fi
     local rc=0
-    "$exe_path" "${benchmark_args[@]}" > "${work_dir}/${idx}.out" 2>&1 || rc=$?
+    "$exe_path" "${benchmark_args[@]}" "${entry_args[@]}" > "${work_dir}/${idx}.out" 2>&1 || rc=$?
     echo "$rc" > "${work_dir}/${idx}.rc"
 }
 
 idx=0
 for spec in "${benchmark_specs[@]}"; do
+    # name:path[:args] -- the optional third field is the entry's own
+    # arguments (the multi-SM entries pin --num-sms and the hbm_f2 backend:
+    # the DDR3 model ticks one DRAMSim3 engine per SM channel, which no
+    # sweep can afford at six SMs).
     name="${spec%%:*}"
-    rel_path="${spec#*:}"
+    rest="${spec#*:}"
+    rel_path="${rest%%:*}"
+    entry_args=""
+    if [[ "$rest" == *:* ]]; then entry_args="${rest#*:}"; fi
 
     if ! is_selected "$name"; then
         continue
@@ -224,7 +238,7 @@ for spec in "${benchmark_specs[@]}"; do
         wait -n || true
     done
 
-    run_benchmark "$idx" "$exe_path" &
+    run_benchmark "$idx" "$exe_path" "$entry_args" &
     idx=$((idx + 1))
 done
 

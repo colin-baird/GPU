@@ -46,10 +46,12 @@
 #include "../common/gpt2_stage_goldens.h"
 #include "gpt2_decode_batch.h"
 #include "gpt2_prefill_chain.h"
+#include "gpt2_layout.h"
 #include "gpt2_prefill_synth.h"
 
 #include <cstdint>
 #include <functional>
+#include <stdexcept>
 #include <vector>
 
 namespace gpt2_decode_synth {
@@ -118,6 +120,10 @@ struct Fixture {
 // The caller's bump allocator: bytes -> base address.
 using Alloc = std::function<uint32_t(uint32_t)>;
 
+// A placed fixture (`place_weights`) takes its matmul weights from HBM slice 1
+// (gpt2_synth::Slice1Alloc); the bench sizes memory with
+// gpt2_synth::synth_memory_bytes().
+
 // Allocate and fill the synthetic weight/constant images. Calls `alloc` in this
 // exact order (see ALLOCATION ORDER above):
 //   per layer: qkv, proj, fc1, fc2 weights
@@ -125,8 +131,11 @@ using Alloc = std::function<uint32_t(uint32_t)>;
 //   per layer: the 14 constant buffers
 //   [with_head] lnf_mln, lnf_bq, wte table, wpe table
 inline Fixture build_synth_fixture(FlatMemory& mem, const Alloc& alloc, const SynthDims& d,
-                                   bool with_head) {
+                                   bool with_head, bool place_weights = false) {
     using namespace gpt2_synth;
+    Slice1Alloc slice1_bump;
+    const Alloc slice1 = [&slice1_bump](uint32_t bytes) { return slice1_bump(bytes); };
+    const Alloc& alloc_wt = place_weights ? slice1 : alloc;
     Fixture fx;
     fx.d = d;
     fx.lw.resize(d.NL);
@@ -135,12 +144,12 @@ inline Fixture build_synth_fixture(FlatMemory& mem, const Alloc& alloc, const Sy
     fx.hc.resize(d.NL);
 
     for (uint32_t L = 0; L < d.NL; ++L) {
-        fx.lw[L].qkv = alloc(d.C * d.QKV_N);
-        fx.lw[L].proj = alloc(d.C * d.C);
-        fx.lw[L].fc1 = alloc(d.C * d.FF);
-        fx.lw[L].fc2 = alloc(d.FF * d.C);
+        fx.lw[L].qkv = alloc_wt(d.C * d.QKV_N);
+        fx.lw[L].proj = alloc_wt(d.C * d.C);
+        fx.lw[L].fc1 = alloc_wt(d.C * d.FF);
+        fx.lw[L].fc2 = alloc_wt(d.FF * d.C);
     }
-    if (with_head) fx.lm_wt = alloc(d.C * d.VOCAB);
+    if (with_head) fx.lm_wt = alloc_wt(d.C * d.VOCAB);
     for (uint32_t L = 0; L < d.NL; ++L) {
         fx.lc[L] = {alloc(d.C * 4),     alloc(d.C * 4),     alloc(d.C * 4),
                     alloc(d.C * 4),     alloc(d.QKV_N * 4), alloc(d.QKV_N * 4),

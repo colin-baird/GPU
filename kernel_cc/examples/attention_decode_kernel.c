@@ -640,6 +640,10 @@ int kernel_main(uint32_t qkv_base, uint32_t k_base, uint32_t v_base,
     const uint32_t lane = gpu_lane_id();
     const uint32_t nw = gpu_num_warps();
     const uint32_t gwarp = gpu_sm_id() * nw + warp;   /* SM-global row key */
+    /* Units are dealt over the SM-global warp grid (gpu.h); gwarp above stays
+     * the scratch-row key. */
+    const uint32_t gdeal = gpu_grid_warp_id();
+    const uint32_t gnw = gpu_grid_num_warps();
     const uint32_t score_row =
         gpu_load_u32(params_base + AD_PARAM_SCORE_BASE) + gwarp * row_stride;
     /* Per-warp private regions (see the SMEM map). */
@@ -652,9 +656,9 @@ int kernel_main(uint32_t qkv_base, uint32_t k_base, uint32_t v_base,
     adt_zero_qa(qa);              /* A-operand rows 1..15 stay zero for the run  */
 
     const uint32_t n_unit = AD_N_HEAD * n_stream;
-    const uint32_t num_waves = (n_unit + nw - 1u) / nw;
+    const uint32_t num_waves = (n_unit + gnw - 1u) / gnw;
     for (uint32_t wave = 0u; wave < num_waves; ++wave) {
-        const uint32_t unit = wave * nw + warp;
+        const uint32_t unit = wave * gnw + gdeal;
         const int active = unit < n_unit;
         const uint32_t stream = unit / AD_N_HEAD;
         const uint32_t head = unit - stream * AD_N_HEAD;
@@ -717,16 +721,20 @@ int kernel_main(uint32_t qkv_base, uint32_t k_base, uint32_t v_base,
     const uint32_t warp = gpu_warp_id();
     const uint32_t nw = gpu_num_warps();
     const uint32_t gwarp = gpu_sm_id() * nw + warp;   /* SM-global row key */
+    /* Units are dealt over the SM-global warp grid (gpu.h); gwarp above stays
+     * the scratch-row key. */
+    const uint32_t gdeal = gpu_grid_warp_id();
+    const uint32_t gnw = gpu_grid_num_warps();
     const uint32_t score_row =
         gpu_load_u32(params_base + AD_PARAM_SCORE_BASE) + gwarp * row_stride;
     const uint32_t p_row =
         gpu_load_u32(params_base + AD_PARAM_P_BASE) + gwarp * row_stride;
 
     const uint32_t n_unit = AD_N_HEAD * n_stream;      /* flattened work space  */
-    const uint32_t num_waves = (n_unit + nw - 1u) / nw;  /* uniform across warps */
+    const uint32_t num_waves = (n_unit + gnw - 1u) / gnw;  /* uniform across warps */
 
     for (uint32_t wave = 0u; wave < num_waves; ++wave) {
-        const uint32_t unit = wave * nw + warp;      /* uniform across lanes     */
+        const uint32_t unit = wave * gnw + gdeal;    /* uniform across lanes     */
         const int active = unit < n_unit;
         /* Warp-uniform divu/remu pair, once per wave (see the header note). */
         const uint32_t stream = unit / AD_N_HEAD;
@@ -762,15 +770,19 @@ int kernel_main(uint32_t qkv_base, uint32_t k_base, uint32_t v_base,
     const uint32_t warp = gpu_warp_id();
     const uint32_t nw = gpu_num_warps();
     const uint32_t gwarp = gpu_sm_id() * nw + warp;   /* SM-global row key */
+    /* Units are dealt over the SM-global warp grid (gpu.h); gwarp above stays
+     * the scratch-row key. */
+    const uint32_t gdeal = gpu_grid_warp_id();
+    const uint32_t gnw = gpu_grid_num_warps();
     const uint32_t score_row =
         gpu_load_u32(params_base + AD_PARAM_SCORE_BASE) + gwarp * row_stride;
     const uint32_t p_row =
         gpu_load_u32(params_base + AD_PARAM_P_BASE) + gwarp * row_stride;
 
-    const uint32_t num_waves = (AD_N_HEAD + nw - 1u) / nw;
+    const uint32_t num_waves = (AD_N_HEAD + gnw - 1u) / gnw;
 
     for (uint32_t wave = 0u; wave < num_waves; ++wave) {
-        const uint32_t head = wave * nw + warp;    /* uniform across lanes       */
+        const uint32_t head = wave * gnw + gdeal;  /* uniform across lanes       */
         const int active = head < AD_N_HEAD;
         const uint32_t head_off = head * head_stride;
 

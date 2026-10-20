@@ -249,7 +249,8 @@ int run_real(const Options& opt, const PrefillArgs& ga) {
     // flagship constants (static-asserted in gpt2_prefill_layout.h).
     const uint32_t t_pad_m = t_pad_m_for(T);
     const uint32_t t_pad_n = t_pad_n_for(T);
-    const PrefillLayout lo = make_prefill_layout(t_pad_m, t_pad_n);
+    const PrefillLayout unplaced = make_prefill_layout(t_pad_m, t_pad_n);
+    const PrefillLayout lo = opt.place_weights ? with_weights_in_slice1(unplaced) : unplaced;
     if (!layout_fits(lo)) {
         std::cerr << "prompt length " << T << " needs " << lo.scratch_end
                   << " bytes of the " << GPT2_MEM_BYTES
@@ -268,7 +269,7 @@ int run_real(const Options& opt, const PrefillArgs& ga) {
 
     SimConfig config;
     config.num_warps = opt.num_warps;
-    config.external_memory_size_bytes = GPT2_MEM_BYTES;
+    config.external_memory_size_bytes = memory_bytes_for(lo);
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;
     config.fpga_clock_mhz = opt.fpga_clock_mhz;
@@ -280,12 +281,13 @@ int run_real(const Options& opt, const PrefillArgs& ga) {
     auto& mem = model.memory();
 
     std::cout << "gpt2_prefill (12 layers, real weights): num_warps=" << opt.num_warps
-              << " backend=" << opt.memory_backend << "\n";
+              << " num_sms=" << opt.num_sms << " backend=" << opt.memory_backend << "\n";
     std::cout << "  prompt: " << T << " tokens"
               << (study ? " (committed study prompt)" : " (" + ga.prompt_file + ")")
               << "  T_padM=" << t_pad_m << " T_padN=" << t_pad_n << "\n";
     std::cout << "  map: scratch ends at " << lo.scratch_end << " of " << GPT2_MEM_BYTES
-              << " bytes\n";
+              << " bytes; weights at 0x" << std::hex << lo.wt_base << std::dec
+              << (opt.place_weights ? " (HBM slice 1, per-SM)" : " (slice 0, shared)") << "\n";
     std::cout << "  pre-transposing weights (12 layers + lm_head, one-time HPS-DMA analog)...\n";
     for (uint32_t Lr = 0; Lr < kNLayer; ++Lr) {
         const auto& c = kLayer[Lr];
@@ -360,8 +362,8 @@ int run_real(const Options& opt, const PrefillArgs& ga) {
         return kExitSkip;
     }
     const AttnDecomp* dec_arm = decomposed ? &dec : nullptr;
-    std::cout << "  attention arm: " << (decomposed ? "DECOMPOSED (4 launches/head)"
-                                                    : "fused (1 launch/head)") << "\n";
+    std::cout << "  attention arm: " << attention_arm_label(decomposed, opt.num_sms, kNHead)
+              << "\n";
 
     std::vector<Agg> layer_agg(kNLayer);
     Agg total;
@@ -612,14 +614,19 @@ int run_synth(const Options& opt, const PrefillArgs& ga) {
     // --- DRAM map (64 MB config; clear of the kernel runtime region at GPU_KERNEL_RUNTIME_BASE) ---
     uint32_t p = 0x00100000u;
     auto alloc = [&](uint32_t bytes) { uint32_t b = p; p += (bytes + 127u) & ~127u; return b; };
-    // transposed weights (per layer) + lm_head
+    // Transposed weights (per layer) + lm_head: in line with the rest of the
+    // map, or from HBM slice 1 when placed (--place-weights, gpt2_layout.h).
+    gpt2_synth::Slice1Alloc slice1;
+    auto alloc_wt = [&](uint32_t bytes) {
+        return opt.place_weights ? slice1(bytes) : alloc(bytes);
+    };
     struct LW { uint32_t qkv, proj, fc1, fc2; };
     std::vector<LW> lw(NL);
     for (uint32_t L = 0; L < NL; ++L) {
-        lw[L].qkv = alloc(C * QKV_N); lw[L].proj = alloc(C * C);
-        lw[L].fc1 = alloc(C * FF); lw[L].fc2 = alloc(FF * C);
+        lw[L].qkv = alloc_wt(C * QKV_N); lw[L].proj = alloc_wt(C * C);
+        lw[L].fc1 = alloc_wt(C * FF); lw[L].fc2 = alloc_wt(FF * C);
     }
-    const uint32_t lmWt = alloc(C * VOCAB);
+    const uint32_t lmWt = alloc_wt(C * VOCAB);
     // per-layer constant arrays (host-generated, in DRAM)
     struct LC {
         uint32_t ln1_mln, ln1_bq, ln2_mln, ln2_bq, qkv_bias, qkv_M, proj_bias, proj_M,
@@ -663,6 +670,8 @@ int run_synth(const Options& opt, const PrefillArgs& ga) {
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;
     config.fpga_clock_mhz = opt.fpga_clock_mhz;
+    config.external_memory_size_bytes =
+        gpt2_synth::synth_memory_bytes(opt.place_weights, config.external_memory_size_bytes);
     apply_sim_overrides(config, opt);
     config.validate();
     FunctionalModel model(config);
@@ -854,9 +863,11 @@ int run_synth(const Options& opt, const PrefillArgs& ga) {
     std::cout << "gpt2_prefill (C kernel_cc, synthetic-small: " << NL << " layers, d_model="
               << C << ", d_ff=" << FF << ", vocab=" << VOCAB << ", T=" << T << ") verified\n";
     std::cout << "  attention arm: "
-              << (decomposed ? "DECOMPOSED (4 launches/head)" : "fused (1 launch/head)") << "\n";
+              << attention_arm_label(decomposed, opt.num_sms, NHEAD) << "\n";
     std::cout << "  resident warps: " << opt.num_warps << "\n";
-    std::cout << "  memory backend: " << opt.memory_backend << "\n";
+    std::cout << "  SMs: " << opt.num_sms << "\n";
+    std::cout << "  memory backend: " << opt.memory_backend
+              << (opt.place_weights ? " (weights in HBM slice 1, per-SM)" : "") << "\n";
     std::cout << "  resid2 mismatches: " << mism << "  ln_f mismatches: " << lnf_m
               << "  logit mismatches: " << logit_m << "\n";
     std::cout << "  device argmax id=" << dbid << " golden argmax id=" << gbid << "\n";

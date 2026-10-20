@@ -153,9 +153,11 @@ int run_step(const Options& opt) {
     const uint32_t fed_token = static_cast<uint32_t>(dec_tokens[kT]);        // 262
     const uint32_t expect_next = static_cast<uint32_t>(dec_tokens[kT + 1u]); // 614
 
+    const gpt2_decode_prefill::PrefillRT prt = gpt2_decode_prefill::default_rt(opt);
+
     SimConfig config;
     config.num_warps = opt.num_warps;
-    config.external_memory_size_bytes = GPT2_MEM_BYTES;
+    config.external_memory_size_bytes = memory_bytes_for(prt.lo);
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;
     config.fpga_clock_mhz = opt.fpga_clock_mhz;
@@ -167,15 +169,13 @@ int run_step(const Options& opt) {
     auto& mem = model.memory();
 
     std::cout << "gpt2_decode_step (one decode step, real weights): num_warps=" << opt.num_warps
+              << " num_sms=" << opt.num_sms << (opt.place_weights ? " weights=slice1" : "")
               << " backend=" << opt.memory_backend << "\n";
     std::cout << "  fed token (prefill argmax expected) = " << fed_token
               << "; decode-step argmax expected = " << expect_next << "\n";
 
     // ---- weight prep (12 layers + lm_head, one-time HPS-DMA analog) ---------
     std::cout << "  pre-transposing weights (12 layers + lm_head)...\n";
-    // The study prompt is the flagship 64-token shape, so the runtime prefill
-    // shape is the default one (its map IS gpt2_prefill::kMap).
-    const gpt2_decode_prefill::PrefillRT prt{};
     gpt2_decode_prefill::prep_weights(mem, bin, prt.lo);
 
     // ---- prefill launch 0: embedding gather + requant via resid_add16 ------
@@ -218,7 +218,7 @@ int run_step(const Options& opt) {
     const DecodeModel M{
         AB, GPT2_wte_q_OFF, GPT2_wpe_q_OFF,
         GPT2_emb_M16_1, GPT2_emb_M16_2, GPT2_emb_s16,
-        kMap.lm_wt,
+        prt.lo.lm_wt,
         AB + GPT2_lnf_Mln_OFF, AB + GPT2_lnf_bq_OFF, GPT2_lnf_s, GPT2_lnf_eps_ssq,
         kC, kQkvN, kFF, kVocabPad, kVocabTrue, kNHead, kHD, kTMax,
         GPT2_KV_BASE,

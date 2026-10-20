@@ -2,6 +2,10 @@
 // launch_sequencer.h — host-side sequencer for running a list of kernel
 // launches against ONE persistent FunctionalModel/FlatMemory.
 //
+// At config.num_sms > 1 the same model is SM 0 of a lockstep multi-SM machine
+// (run_multi_sm_launch): peer models over its memory image, one TimingModel
+// and soc memory port per SM, the shared HBM fabric under hbm_f2.
+//
 // The GPT-2 prefill bring-up is host-driven multi-launch: a C++ host loop
 // re-launches kernels per layer/stage and the activations round-trip through
 // external memory. This header packages that loop. FlatMemory (external DRAM)
@@ -35,6 +39,9 @@
 #include "gpu_sim/elf_loader.h"
 #include "gpu_sim/functional/functional_model.h"
 #include "gpu_sim/stats.h"
+#include "gpu_sim/timing/hbm_f2.h"
+#include "gpu_sim/timing/mem_port_link.h"
+#include "gpu_sim/timing/multi_sm_machine.h"
 #include "gpu_sim/timing/timing_model.h"
 #include "gpu_sim/timing/timing_trace.h"
 
@@ -47,6 +54,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -117,10 +127,121 @@ inline void dump_launch_line(const std::string& elf_path, const LaunchResult& re
                  static_cast<unsigned long long>(result.kernel_cycles), status);
 }
 
+// The peer SMs of a multi-SM chain (spec §6.8), keyed by the chain's own
+// model, which is SM 0. Each peer is a FunctionalModel over SM 0's external
+// memory image with private registers, TMEM, scratchpad, instruction memory
+// and lookup table, built on the first multi-SM launch and kept for the
+// model's whole chain — so TMEM and the scratchpad persist launch to launch on
+// every SM, as §6.6 says they do on the device. The bench's model must
+// outlive its chain (the map holds the peers, not SM 0).
+inline std::map<const FunctionalModel*, std::vector<std::unique_ptr<FunctionalModel>>>&
+multi_sm_peers() {
+    static std::map<const FunctionalModel*, std::vector<std::unique_ptr<FunctionalModel>>> peers;
+    return peers;
+}
+
+// Fold SM `from`'s counters into a multi-SM launch's result: the additive
+// counters the GPT-2 chain reports (instructions, tensor / barrier /
+// divergence activity, MUL and SFU busy cycles), summed over the grid.
+// Everything else in the result's Stats stays SM 0's own.
+inline void fold_peer_stats(Stats& into, const Stats& from) {
+    into.total_instructions_issued += from.total_instructions_issued;
+    into.tensor_tile_cycles += from.tensor_tile_cycles;
+    into.twait_stall_cycles += from.twait_stall_cycles;
+    into.barrier_arrivals += from.barrier_arrivals;
+    into.divergent_branches += from.divergent_branches;
+    into.mul_stats.busy_cycles += from.mul_stats.busy_cycles;
+    into.sfu_stats.busy_cycles += from.sfu_stats.busy_cycles;
+}
+
+// ONE launch on the lockstep multi-SM machine (config.num_sms > 1): SM 0 is
+// `model`, SMs 1..N-1 its peers (multi_sm_peers()). Every SM runs the same
+// ELF with the same six arguments — the CSR block broadcasts one launch — and
+// tells itself apart only by its sm_id strap (§6.4). Each SM gets a fresh
+// TimingModel behind its own soc memory port (the memory link and the port
+// splitter, spec §6.8), and under hbm_f2 every port drives one shared HBM
+// fabric, all ticked by MultiSmMachine on one machine clock. The launch's
+// cycle count is the machine's: launch pulse to the CSR's DONE join, so a
+// multi-SM launch ends with every SM drained and every posted write done,
+// and the next launch's L1 invalidate (a fresh TimingModel) makes this
+// launch's stores visible to every SM — the launch boundary is the chain's
+// grid-wide barrier.
+inline void run_multi_sm_launch(FunctionalModel& model, SimConfig& config,
+                                const LaunchStep& step,
+                                const TimingTraceOptions& launch_trace,
+                                LaunchResult& result) {
+    const uint32_t n = config.num_sms;
+    auto& peers = multi_sm_peers()[&model];
+    while (peers.size() + 1u < n) {
+        SimConfig peer_config = config;
+        peer_config.sm_id = static_cast<uint32_t>(peers.size() + 1u);
+        peers.push_back(std::make_unique<FunctionalModel>(peer_config, model.memory_handle()));
+    }
+    std::vector<FunctionalModel*> sms{&model};
+    for (uint32_t s = 1; s < n; ++s) {
+        FunctionalModel& peer = *peers[s - 1u];
+        // The map is keyed by address: a chain whose model reuses a dead
+        // model's address must not inherit peers bound to the old image.
+        if (peer.memory_handle() != model.memory_handle()) {
+            throw std::logic_error(
+                "run_multi_sm_launch: peer SMs are bound to another model's memory image");
+        }
+        // The broadcast program and the host-loaded tables: SM 0's copies are
+        // current (the program was just loaded into it), so each peer takes
+        // them verbatim rather than re-parsing the ELF.
+        peer.instruction_memory() = model.instruction_memory();
+        peer.lookup_table() = model.lookup_table();
+        sms.push_back(&peer);
+    }
+
+    struct SmContext {
+        SimConfig config;
+        Stats stats;
+        std::unique_ptr<ExternalMemoryInterface> memory;
+        std::unique_ptr<TimingModel> timing;
+    };
+    std::shared_ptr<HbmFabric> fabric;
+    if (config.memory_backend == "hbm_f2") fabric = std::make_shared<HbmFabric>(config);
+    std::vector<std::unique_ptr<SmContext>> contexts;
+    std::vector<MultiSmSlot> slots;
+    for (uint32_t s = 0; s < n; ++s) {
+        auto ctx = std::make_unique<SmContext>();
+        ctx->config = config;
+        ctx->config.sm_id = s;
+        sms[s]->init_kernel(ctx->config);
+        ctx->memory = make_soc_memory_port(ctx->config, ctx->stats, fabric);
+        // Boundary traces name one file each, so SM 0 alone is traced.
+        ctx->timing = std::make_unique<TimingModel>(
+            ctx->config, *sms[s], ctx->stats, ctx->memory.get(),
+            s == 0 ? launch_trace : TimingTraceOptions{});
+        slots.push_back({ctx->timing.get(), sms[s], ctx->memory.get(), &ctx->stats});
+        contexts.push_back(std::move(ctx));
+    }
+    MultiSmMachine machine(std::move(slots), config.soc_link_stages);
+    machine.set_fabric(fabric.get());
+    machine.run(step.max_cycles);
+    result.cycles = machine.cycle_count();
+    result.kernel_cycles = result.cycles;
+
+    result.completed = true;
+    result.panicked = false;
+    for (uint32_t s = 0; s < n; ++s) {
+        for (uint32_t warp = 0; warp < config.num_warps; ++warp) {
+            if (sms[s]->is_warp_active(warp)) result.completed = false;
+        }
+        result.panicked = result.panicked || sms[s]->is_panicked();
+    }
+    result.stats = contexts[0]->stats;
+    for (uint32_t s = 1; s < n; ++s) fold_peer_stats(result.stats, contexts[s]->stats);
+}
+
 // Runs ONE launch against a persistent model. Mutates `config` in place
 // (start_pc from the loaded ELF, kernel_args from the step) — the caller's
-// SimConfig carries all the non-per-launch fields (num_warps, backend, memory
-// size, latencies) and is reused across the whole sequence.
+// SimConfig carries all the non-per-launch fields (num_warps, num_sms,
+// backend, memory size, latencies) and is reused across the whole sequence.
+// config.num_sms > 1 runs the launch on the lockstep multi-SM machine
+// (run_multi_sm_launch); its result's Stats are SM 0's with the chain-level
+// counters summed over every SM (fold_peer_stats).
 inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
                                const LaunchStep& step,
                                const TimingTraceOptions& trace_options = {}) {
@@ -133,7 +254,6 @@ inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
     config.start_pc = load_program(model, step.elf_path);
     config.kernel_args = step.kernel_args;
     config.validate();
-    model.init_kernel(config);
 
     LaunchResult result;
     // Fresh TimingModel + fresh Stats (result.stats) so this launch's cycle
@@ -147,19 +267,24 @@ inline LaunchResult run_launch(FunctionalModel& model, SimConfig& config,
     apply_memory_boundary_capture(launch_trace);
     apply_copy_boundary_capture(launch_trace);
     apply_issue_boundary_capture(launch_trace);
-    TimingModel timing(config, model, result.stats, launch_trace);
-    timing.run(step.max_cycles);
-    result.cycles = timing.cycle_count();
-    result.kernel_cycles = result.cycles;
+    if (config.num_sms > 1) {
+        run_multi_sm_launch(model, config, step, launch_trace, result);
+    } else {
+        model.init_kernel(config);
+        TimingModel timing(config, model, result.stats, launch_trace);
+        timing.run(step.max_cycles);
+        result.cycles = timing.cycle_count();
+        result.kernel_cycles = result.cycles;
 
-    result.completed = true;
-    for (uint32_t warp = 0; warp < config.num_warps; ++warp) {
-        if (model.is_warp_active(warp)) {
-            result.completed = false;
-            break;
+        result.completed = true;
+        for (uint32_t warp = 0; warp < config.num_warps; ++warp) {
+            if (model.is_warp_active(warp)) {
+                result.completed = false;
+                break;
+            }
         }
+        result.panicked = model.is_panicked();
     }
-    result.panicked = model.is_panicked();
 
     // Optional per-launch SMEM access-pattern dump (stderr, machine-parsable):
     // set GPU_SIM_SMEM_PATTERN_DUMP=1 to emit one line per launch with the

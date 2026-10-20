@@ -85,7 +85,10 @@ def main():
     ap.add_argument('--build-dir', default=os.path.join(_ROOT, 'build'))
     ap.add_argument('--model-dir', default=os.path.join(_ROOT, 'models', 'gpt2'))
     ap.add_argument('--num-warps', type=int, default=8)
-    ap.add_argument('--memory-backend', default='fixed', choices=('fixed', 'dramsim3'))
+    ap.add_argument('--num-sms', type=int, default=1,
+                    help='SMs the simulated machine runs the chain on (1-8)')
+    ap.add_argument('--memory-backend', default='fixed',
+                    choices=('fixed', 'dramsim3', 'hbm_f2'))
     args = ap.parse_args()
 
     bench = _find_bench(args.build_dir)
@@ -136,14 +139,15 @@ def main():
             sys.stderr.write(f"gen-ref returned {len(ref_ids)} ids, expected 1\n")
             return EXIT_ERROR
         print(f"prompt: {len(ids)} tokens -> reference argmax {ref_ids[0]}; "
-              f"simulating the full 12-layer prefill at {args.num_warps} warps "
-              f"({args.memory_backend} memory); this takes minutes...",
+              f"simulating the full 12-layer prefill at {args.num_sms} SM(s) x "
+              f"{args.num_warps} warps ({args.memory_backend} memory)...",
               flush=True)
 
         # ---- 3. the simulator, gated bit-exact against (2) ------------------
         cmd = [bench, '--real', f'--prompt-file={ids_bin}',
                f'--prompt-len={len(ids)}', f'--ref-logits={ref_bin}',
                f'--expect-first={ref_ids[0]}', f'--num-warps={args.num_warps}',
+               f'--num-sms={args.num_sms}',
                f'--memory-backend={args.memory_backend}',
                f'--artifacts-dir={art_dir}']
         r = _run(cmd)

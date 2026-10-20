@@ -158,9 +158,11 @@ int run_real(const Options& opt, uint32_t steps) {
         read_file(ddir + "decode_logits_i32.bin", GPT2_DECODE_STEPS * kVocabTrue * 4u);
     const int32_t* dec_logits = reinterpret_cast<const int32_t*>(dec_logits_raw.data());
 
+    const gpt2_decode_prefill::PrefillRT prt = gpt2_decode_prefill::default_rt(opt);
+
     SimConfig config;
     config.num_warps = opt.num_warps;
-    config.external_memory_size_bytes = GPT2_MEM_BYTES;
+    config.external_memory_size_bytes = memory_bytes_for(prt.lo);
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;
     config.fpga_clock_mhz = opt.fpga_clock_mhz;
@@ -172,15 +174,13 @@ int run_real(const Options& opt, uint32_t steps) {
     auto& mem = model.memory();
 
     std::cout << "gpt2_decode_gen (real weights): num_warps=" << opt.num_warps
+              << " num_sms=" << opt.num_sms << (opt.place_weights ? " weights=slice1" : "")
               << " backend=" << opt.memory_backend << " steps=" << steps << "\n";
     std::cout << "  KV bound: last fed token at cache position " << last_fed_pos << " < T_MAX "
               << kTMax << " (OK)\n";
 
     // ---- weight prep (12 layers + lm_head) ---------------------------------
     std::cout << "  pre-transposing weights (12 layers + lm_head)...\n";
-    // The study prompt is the flagship 64-token shape, so the runtime prefill
-    // shape is the default one (its map IS gpt2_prefill::kMap).
-    const gpt2_decode_prefill::PrefillRT prt{};
     gpt2_decode_prefill::prep_weights(mem, bin, prt.lo);
 
     // ---- prefill embedding (resid_add16 gather+requant == h0.resid) --------
@@ -234,7 +234,7 @@ int run_real(const Options& opt, uint32_t steps) {
     const DecodeModel M{
         AB, GPT2_wte_q_OFF, GPT2_wpe_q_OFF,
         GPT2_emb_M16_1, GPT2_emb_M16_2, GPT2_emb_s16,
-        kMap.lm_wt,
+        prt.lo.lm_wt,
         AB + GPT2_lnf_Mln_OFF, AB + GPT2_lnf_bq_OFF, GPT2_lnf_s, GPT2_lnf_eps_ssq,
         kC, kQkvN, kFF, kVocabPad, kVocabTrue, kNHead, kHD, kTMax,
         GPT2_KV_BASE,
@@ -372,6 +372,8 @@ int run_synth(const Options& opt, uint32_t steps, uint32_t t_max) {
 
     SimConfig config;
     config.num_warps = opt.num_warps;
+    config.external_memory_size_bytes =
+        gpt2_synth::synth_memory_bytes(opt.place_weights, config.external_memory_size_bytes);
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;
     config.fpga_clock_mhz = opt.fpga_clock_mhz;
@@ -387,7 +389,8 @@ int run_synth(const Options& opt, uint32_t steps, uint32_t t_max) {
     uint32_t p = 0x00100000u;
     auto alloc = [&](uint32_t bytes) { uint32_t b = p; p += (bytes + 127u) & ~127u; return b; };
     const SynthDims sd{C, QKV_N, FF, NL, NHEAD, HD, VOCAB, T, T_MAX};
-    const Fixture fx = build_synth_fixture(mem, alloc, sd, /*with_head=*/true);
+    const Fixture fx =
+        build_synth_fixture(mem, alloc, sd, /*with_head=*/true, opt.place_weights);
     // activation buffers (all [64][*] so the M-padded decode matmuls have 64 rows).
     const uint32_t emb_wte = alloc(T * C * 2), emb_wpe = alloc(T * C);
     const uint32_t resid_cur = alloc(T * C * 2), resid1 = alloc(T * C * 2);

@@ -54,6 +54,7 @@
 #if defined(GPT2_HAVE_MANIFEST)
 #include "gpt2_layout.h"
 #include "gpt2_manifest.h"
+#include "gpt2_decode_prefill.h"
 #include "gpt2_layer_consts.h"
 #include "gpt2_prefill_layout.h"
 #include "gpu_memory_map.h"   // the kernel runtime region the host must keep clear of
@@ -206,9 +207,11 @@ int run_real(const Options& opt) {
     const int32_t* tokens = reinterpret_cast<const int32_t*>(tokens_raw.data());
     const auto g_h0 = read_file(gdir + "h0_resid.bin", kT * kC * 2u);
 
+    const PrefillLayout wl = gpt2_decode_prefill::default_rt(opt).lo;
+
     SimConfig config;
     config.num_warps = opt.num_warps;
-    config.external_memory_size_bytes = GPT2_MEM_BYTES;
+    config.external_memory_size_bytes = memory_bytes_for(wl);
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;
     config.fpga_clock_mhz = opt.fpga_clock_mhz;
@@ -228,10 +231,10 @@ int run_real(const Options& opt) {
     std::cout << "  pre-transposing weights (12 layers, no lm_head for KV-init)...\n";
     for (uint32_t Lr = 0; Lr < kNLayer; ++Lr) {
         const auto& c = kLayer[Lr];
-        load_weight_transposed(bin, c.qkv_wq_off, kQkvN, kC, kMap.layer_qkv_wt(Lr), mem);
-        load_weight_transposed(bin, c.proj_wq_off, kC, kC, kMap.layer_proj_wt(Lr), mem);
-        load_weight_transposed(bin, c.fc1_wq_off, kFF, kC, kMap.layer_fc1_wt(Lr), mem);
-        load_weight_transposed(bin, c.fc2_wq_off, kC, kFF, kMap.layer_fc2_wt(Lr), mem);
+        load_weight_transposed(bin, c.qkv_wq_off, kQkvN, kC, wl.layer_qkv_wt(Lr), mem);
+        load_weight_transposed(bin, c.proj_wq_off, kC, kC, wl.layer_proj_wt(Lr), mem);
+        load_weight_transposed(bin, c.fc1_wq_off, kFF, kC, wl.layer_fc1_wt(Lr), mem);
+        load_weight_transposed(bin, c.fc2_wq_off, kC, kFF, wl.layer_fc2_wt(Lr), mem);
     }
 
     // ---- Launch 0: embedding gather + requant via resid_add16 (== h0.resid) --
@@ -273,14 +276,14 @@ int run_real(const Options& opt) {
         const auto& c = kLayer[Lr];
         const LayerRT L{
             AB + c.ln1_mln_off, AB + c.ln1_bq_off, c.ln1_s, c.ln1_eps_ssq,
-            kMap.layer_qkv_wt(Lr), AB + c.qkv_bias_off, AB + c.qkv_m_off, c.qkv_s,
+            wl.layer_qkv_wt(Lr), AB + c.qkv_bias_off, AB + c.qkv_m_off, c.qkv_s,
             c.score_m, c.score_s, c.ctx_s, AB + c.ctx_m_off,
-            kMap.layer_proj_wt(Lr), AB + c.proj_bias_off, AB + c.proj_m_off, c.proj_s,
+            wl.layer_proj_wt(Lr), AB + c.proj_bias_off, AB + c.proj_m_off, c.proj_s,
             c.resid1_m16h, c.resid1_m16a, c.resid1_s16,
             AB + c.ln2_mln_off, AB + c.ln2_bq_off, c.ln2_s, c.ln2_eps_ssq,
-            kMap.layer_fc1_wt(Lr), AB + c.fc1_bias_off, AB + c.fc1_m_off, c.fc1_s,
+            wl.layer_fc1_wt(Lr), AB + c.fc1_bias_off, AB + c.fc1_m_off, c.fc1_s,
             AB + c.gelu_m_off, c.gelu_s,
-            kMap.layer_fc2_wt(Lr), AB + c.fc2_bias_off, AB + c.fc2_m_off, c.fc2_s,
+            wl.layer_fc2_wt(Lr), AB + c.fc2_bias_off, AB + c.fc2_m_off, c.fc2_s,
             c.resid2_m16h, c.resid2_m16a, c.resid2_s16,
         };
         Agg agg;
@@ -333,6 +336,8 @@ int run_synth(const Options& opt) {
 
     SimConfig config;
     config.num_warps = opt.num_warps;
+    config.external_memory_size_bytes =
+        gpt2_synth::synth_memory_bytes(opt.place_weights, config.external_memory_size_bytes);
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;
     config.fpga_clock_mhz = opt.fpga_clock_mhz;
@@ -349,7 +354,8 @@ int run_synth(const Options& opt) {
     uint32_t p = 0x00100000u;
     auto alloc = [&](uint32_t bytes) { uint32_t b = p; p += (bytes + 127u) & ~127u; return b; };
     const SynthDims sd{C, QKV_N, FF, NL, NHEAD, HD, VOCAB, T, T_MAX};
-    const Fixture fx = build_synth_fixture(mem, alloc, sd, /*with_head=*/false);
+    const Fixture fx =
+        build_synth_fixture(mem, alloc, sd, /*with_head=*/false, opt.place_weights);
     const uint32_t resid_cur = alloc(T * C * 2), resid1 = alloc(T * C * 2);
     const uint32_t post_ln = alloc(T * C), qkvC = alloc(T * QKV_N * 4), qkv = alloc(T * QKV_N);
     const uint32_t qHead = alloc(T * HD), kHead = alloc(T * HD), vHead = alloc(T * HD), ctxHead = alloc(T * HD);

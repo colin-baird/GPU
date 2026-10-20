@@ -30,7 +30,11 @@
  *   arg2 v_base    int8 [T][HD] row-major   (this head's V)
  *   arg3 ctx_out   int8 [T][HD] row-major   (this head's context, output)
  *   arg4 params    int32 block (see ATTN_PARAM_* below)
- *   arg5 unused
+ *   arg5 slots     0, or GPU_SLOT_WORD(0, sh, n) (gpu.h SLOT ROUNDS) for a
+ *                  multi-SM head round: SM s < n runs head slot s with all
+ *                  five bases advanced by s << sh, SMs s >= n exit at entry.
+ *                  0 runs ONE head at the bases above on SM 0 alone; every
+ *                  other SM of a multi-SM launch exits at entry.
  *
  * PARAMS BLOCK (arg4 -> DRAM int32 words, uniform; read once):
  *   [0] score_m   int32   score requant multiplier M (make_ms of

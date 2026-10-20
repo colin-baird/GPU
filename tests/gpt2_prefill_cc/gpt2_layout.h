@@ -68,6 +68,30 @@
  * manifest. */
 #define GPT2_ARTIFACT_BYTES   164355840u
 
+/* MULTI-SM WEIGHT PLACEMENT. The first byte of HBM slice 1: SM address bits
+ * [30:29] pick a port-splitter channel at the deployment hbm_ch_sel_lsb (29),
+ * so [0x20000000, 0x40000000) is channel 1's lower half. Under the hbm_f2
+ * `local` slice map that slice is PRIVATE -- each SM's lives on its own HBM
+ * pseudo-channel -- while slice 0 (everything below 512 MB, this map's
+ * default home) is ONE pseudo-channel every SM shares (spec 5.6.2, 6.8). A
+ * placed chain moves its read-only matmul weights here and the host loads the
+ * same bytes into every SM's slice 1 (read-shared replication); a column-
+ * parallel matmul's SM reads only its own columns of them, from its own
+ * pseudo-channel. The simulator's single functional image stands for every
+ * SM's identical copy. */
+#define GPT2_WEIGHT_SLICE_BASE 0x20000000u
+
+/* MULTI-SM ATTENTION SLOTS. A multi-SM chain runs attention in SLOT ROUNDS
+ * (kernel_cc/include/gpu_slot.h): one head per SM per launch, each SM on its
+ * own buffer set in [GPT2_ATTN_SLOT_BASE, GPT2_ATTN_SLOT_END), the rest of
+ * HBM slice 1. A slot is written and read by its own SM and the host alone,
+ * so the region is private-legal under the `local` slice map, and it sits
+ * outside the 512 MiB map so no prefill or KV-cache offset moves. Every
+ * multi-SM chain's external memory reaches GPT2_ATTN_SLOT_END (the functional
+ * image commits only touched pages). */
+#define GPT2_ATTN_SLOT_BASE 0x30000000u
+#define GPT2_ATTN_SLOT_END  0x40000000u
+
 /* Scratch begins just above the artifact blob, aligned up to a 128-byte cache
  * line (cache_line_size_bytes default). */
 #define GPT2_SCRATCH_BASE     (((GPT2_ARTIFACT_BASE + GPT2_ARTIFACT_BYTES) + 127u) & ~127u)

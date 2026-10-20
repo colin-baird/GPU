@@ -248,6 +248,7 @@ int run_generate(const Options& opt, const GenArgs& ga) {
         std::cerr << "gpt2_generate: prompt length " << plen << " is out of budget\n";
         return kExitError;
     }
+    prt = gpt2_decode_prefill::placed(prt, opt.place_weights);
     const PrefillLayout& lo = prt.lo;
     if (lo.scratch_end > GPT2_KV_BASE) {
         std::cerr << "gpt2_generate: the prefill scratch for T=" << pre_T << " ends at "
@@ -290,7 +291,7 @@ int run_generate(const Options& opt, const GenArgs& ga) {
     const uint32_t AB = GPT2_ARTIFACT_BASE;
     SimConfig config;
     config.num_warps = opt.num_warps;
-    config.external_memory_size_bytes = GPT2_MEM_BYTES;
+    config.external_memory_size_bytes = memory_bytes_for(lo);
     config.memory_backend = opt.memory_backend;
     config.dramsim3_config_path = opt.dramsim3_config_path;
     config.fpga_clock_mhz = opt.fpga_clock_mhz;

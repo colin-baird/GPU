@@ -146,6 +146,8 @@
 
 #include <stdint.h>
 
+#include "gpu_slot.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -185,6 +187,54 @@ GPU_INLINE gpu_dim3 gpu_gridDim(void)   { gpu_dim3 d; d.x = gpu_num_warps(); d.y
 #define blockIdx  gpu_blockIdx()
 #define blockDim  gpu_blockDim()
 #define gridDim   gpu_gridDim()
+
+/* ---------------------------------------------------------------------------
+ * Multi-SM work sharing (spec 6.8). Every SM of a launch runs the same program
+ * on the same six arguments; the only thing that tells the SMs apart is the
+ * sm_id strap. The SM-GLOBAL WARP GRID divides a warp-dealt loop over the
+ * whole machine: a loop that deals units as unit = wave*num_warps + warp runs
+ * over every SM unchanged by swapping in gpu_grid_warp_id() and
+ * gpu_grid_num_warps(). The grid order is SM-INTERLEAVED (warp*num_sms +
+ * sm_id), so a wave smaller than the grid -- 12 heads, 4 batch rows -- spreads
+ * over every SM rather than filling SM 0 first. It is a dealing order, not a
+ * storage key: per-warp DRAM regions are keyed sm_id*num_warps + warp_id
+ * (crt0's stack blocks). SM-local resources (SMEM regions, TMEM bases,
+ * barriers) stay keyed on gpu_warp_id(). Both values are warp-uniform (the
+ * divergence pass treats the identity CSRs as uniform taint sources), and at
+ * one SM they are warp_id and num_warps. The matmuls split their output by
+ * contiguous blocks of SM tiles instead (mm_common.h's SM share), so each SM
+ * reads one block of weight columns.
+ * ------------------------------------------------------------------------- */
+GPU_INLINE uint32_t gpu_grid_warp_id(void)   { return gpu_warp_id() * gpu_num_sms() + gpu_sm_id(); }
+GPU_INLINE uint32_t gpu_grid_num_warps(void) { return gpu_num_sms() * gpu_num_warps(); }
+
+/* SLOT ROUNDS (gpu_slot.h holds the word's layout, shared with the host). The
+ * other multi-SM idiom: a launch in which SM s runs the whole problem on its
+ * OWN buffer set, slot s of n, every buffer base advanced by s << sh -- one
+ * attention head per SM, say, where the work inside a head is too small to
+ * split. The round rides in the high half of a kernel's 16-bit count
+ * argument; SMs s >= n have no slot and exit at entry, before any barrier.
+ * Every field is an argument bit, so all of it is warp-uniform. */
+GPU_INLINE uint32_t gpu_slot_count(uint32_t word) { return word & GPU_SLOT_COUNT_MASK; }
+GPU_INLINE uint32_t gpu_slot_n(uint32_t word)     { return word >> GPU_SLOT_N_LSB; }
+/* Byte offset of this SM's slot: 0 for an ordinary launch. */
+GPU_INLINE uint32_t gpu_slot_offset(uint32_t word) {
+    return gpu_slot_n(word) == 0u ? 0u
+                                  : gpu_sm_id() << ((word >> GPU_SLOT_SH_LSB) & GPU_SLOT_SH_MASK);
+}
+/* Nonzero when this SM has no slot in the round (it exits at entry). */
+GPU_INLINE uint32_t gpu_slot_idle(uint32_t word) {
+    return gpu_slot_n(word) != 0u && gpu_sm_id() >= gpu_slot_n(word);
+}
+/* The warp grid a row-dealt kernel sweeps under `word`: the SM-global grid
+ * for an ordinary launch, the SM's own warps in a slot round (the SM owns
+ * its slot's whole problem). */
+GPU_INLINE uint32_t gpu_slot_grid_warp_id(uint32_t word) {
+    return gpu_slot_n(word) != 0u ? gpu_warp_id() : gpu_grid_warp_id();
+}
+GPU_INLINE uint32_t gpu_slot_grid_num_warps(uint32_t word) {
+    return gpu_slot_n(word) != 0u ? gpu_num_warps() : gpu_grid_num_warps();
+}
 
 /* ---------------------------------------------------------------------------
  * Shared-memory scratchpad (16 banks by default; bank = (byte_addr>>2) &

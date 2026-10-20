@@ -13,7 +13,7 @@ The design is loosely modeled on NVIDIA SM architecture but simplified for FPGA 
 - **A cycle-accurate C++ performance simulator** (functional + timing models, single-SM and N-SM lockstep) and backend runner, with fixed-latency, DRAMSim3 (DE-10 Nano DDR3-800) and F2 HBM fabric (`hbm_f2`) external-memory backends.
 - **The full custom ISA, modeled end-to-end:** tensor core (TMMA/TMEM/TWAIT), SFU special functions, shared-memory scratchpad + all-warp BARRIER, warp divergence (SETRPC/JOIN with an automatic instrumentation pass), and an asynchronous global→SMEM copy engine.
 - **A CUDA-flavored C kernel frontend** (`kernel_cc/`) — the target language for all benchmark kernels.
-- **End-to-end GPT-2 124M inference on the simulator, bit-exact vs. the fixed-point reference model:** real-weights prefill at any prompt length 1–1024, autoregressive greedy decode through a runtime-depth KV cache, and batched lockstep decode of up to 16 streams with tensor-core decode attention (flagship benches: `tests/gpt2_prefill_cc/`, `tests/gpt2_decode_cc/`).
+- **End-to-end GPT-2 124M inference on the simulator, bit-exact vs. the fixed-point reference model:** real-weights prefill at any prompt length 1–1024, autoregressive greedy decode through a runtime-depth KV cache, and batched lockstep decode of up to 16 streams with tensor-core decode attention, on one SM or tensor-parallel across the lockstep multi-SM machine (`--num-sms`; gated at 1/2/3/5/6 SMs and on the 2-SM Verilated CL core) (flagship benches: `tests/gpt2_prefill_cc/`, `tests/gpt2_decode_cc/`).
 - **The synthesizable RTL tree** (`/rtl/`): the whole SM, the multi-SM `soc_top` (per-SM port splitters, the grid-barrier sync node), and the F2 custom-logic package (HBM bridge with clock crossing, host windows, shell wrapper), with the simulator realigned to the RTL as built. Per-unit fit and routing status lives in `resources/project_status.md`.
 
 Current measured numbers, bottleneck rankings, standing caveats, and the register of measured-negative/superseded verdicts live in [/resources/project_status.md](/resources/project_status.md) — the current-state synthesis, rewritten in place at every plan closeout. Design history lives in the plan docs under `/project-plans/` (`archived/` once closed). Do not accrete project narrative into this file.
@@ -61,7 +61,8 @@ Current measured numbers, bottleneck rankings, standing caveats, and the registe
                                #   crt0 + linker template, the add_gpu_kernel() CMake helper;
                                #   examples/ holds the PRIMARY benchmark kernels
 /tests/                        # Backend-agnostic test suites
-  common/                        # Shared host-side helpers: launch sequencer (+ the two RTL launch runners —
+  common/                        # Shared host-side helpers: launch sequencer (single-SM or the lockstep
+                                 #   multi-SM machine at --num-sms > 1; + the two RTL launch runners —
                                  #   the flagship benches' --rtl mode over the Verilated SM and --rtl-cl mode
                                  #   over one persistent Verilated CL core), weight-tile packer,
                                  #   elementwise row-arg helpers, single-copy GPT-2 stage goldens, SFU fixtures,

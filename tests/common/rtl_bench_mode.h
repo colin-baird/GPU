@@ -65,7 +65,8 @@ inline bool apply_rtl_mode(RtlBenchMode mode, const char* sfu_image_path) {
             enable_cl_launches(sfu_image_path);
             std::cerr
                 << "RTL CL mode: every kernel launch executes on ONE persistent "
-                   "Verilated CL core (rtl/core/cl_core.sv, NUM_SMS=1) driven "
+                   "Verilated CL core (rtl/core/cl_core.sv, NUM_SMS = --num-sms, "
+                   "1 or 2) driven "
                    "over its CSR / load-window host surface — the launch "
                    "surface the FPGA runner will use; reported cycles are the "
                    "hardware CYCLE register's launch→DONE count\n";

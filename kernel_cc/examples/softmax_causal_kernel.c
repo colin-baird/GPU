@@ -124,11 +124,23 @@ static inline int32_t sc_column_p(int32_t rowmax, int32_t score, int32_t valid_m
     return p & valid_mask;
 }
 
-int kernel_main(uint32_t scores_base, uint32_t p_out_base, uint32_t den_out_base,
-                uint32_t score_m, uint32_t packed, uint32_t t_len) {
+int kernel_main(uint32_t scores_base_a, uint32_t p_out_base_a, uint32_t den_out_base_a,
+                uint32_t score_m, uint32_t packed, uint32_t t_len_a) {
     const uint32_t warp = gpu_warp_id();
     const uint32_t lane = gpu_lane_id();
-    const uint32_t num_warps = gpu_num_warps();
+    /* Rows are dealt over the SM-global warp grid, or over the SM's own warps
+     * in a slot round (arg5's high half; gpu.h SLOT ROUNDS). */
+    const uint32_t slot_word = t_len_a;
+    if (gpu_slot_idle(slot_word)) {
+        return 0;
+    }
+    const uint32_t slot_off = gpu_slot_offset(slot_word);
+    const uint32_t t_len = gpu_slot_count(slot_word);
+    const uint32_t gwarp = gpu_slot_grid_warp_id(slot_word);
+    const uint32_t gnw = gpu_slot_grid_num_warps(slot_word);
+    const uint32_t scores_base = scores_base_a + slot_off;
+    const uint32_t p_out_base = p_out_base_a + slot_off;
+    const uint32_t den_out_base = den_out_base_a + slot_off;
     const int32_t m = (int32_t)score_m;
 
     /* Runtime shift + row stride (warp-uniform: a0-a5 are seeded uniform); the
@@ -142,10 +154,10 @@ int kernel_main(uint32_t scores_base, uint32_t p_out_base, uint32_t den_out_base
     const uint32_t smem_base = warp * (SC_LANES * 4u);
 
     /* Fixed wave count (uniform across all warps and lanes) — see header. */
-    const uint32_t num_waves = (t_len + num_warps - 1u) / num_warps;
+    const uint32_t num_waves = (t_len + gnw - 1u) / gnw;
 
     for (uint32_t wave = 0u; wave < num_waves; ++wave) {
-        const uint32_t row = wave * num_warps + warp;   /* uniform across lanes */
+        const uint32_t row = wave * gnw + gwarp;   /* uniform across lanes */
         const int active = row < t_len;
         const uint32_t row_scores = scores_base + row * t_pad_n * 4u;  /* int32 row */
 

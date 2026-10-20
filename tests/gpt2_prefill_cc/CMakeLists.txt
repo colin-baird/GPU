@@ -216,12 +216,24 @@ if(_gpt2_prefill_ok)
     if(TARGET cl_core_harness)
         target_link_libraries(gpt2_prefill_cc_bench PRIVATE cl_core_harness)
         target_compile_definitions(gpt2_prefill_cc_bench PRIVATE GPT2_HAVE_CL_LAUNCH=1)
+        # --rtl-cl --num-sms=2 runs the chain on the two-SM elaboration.
+        if(TARGET cl_core_harness_sms2)
+            target_link_libraries(gpt2_prefill_cc_bench PRIVATE cl_core_harness_sms2)
+            target_compile_definitions(gpt2_prefill_cc_bench PRIVATE GPT2_HAVE_CL_LAUNCH_SMS2=1)
+        endif()
         # The launch-runner path's one standing per-commit gate: the synthetic
         # chain (18 launches, no weights, ~20 s) bit-exact through ONE
         # powered-up CL core over the CSR/load-window surface. The two decode
         # chains stay run-on-demand — same path, 3-5x the wall time.
         add_test(NAME gpt2_prefill_cc_synth_rtl_cl
                  COMMAND gpt2_prefill_cc_bench --rtl-cl)
+        # The multi-SM chain on the two-SM Verilated CL core (soc_top, both
+        # SMs' bridges and CDCs): T = 40 runs the decomposed arm in head-slot
+        # rounds and every projection column-split over both SMs, bit-exact.
+        if(TARGET cl_core_harness_sms2)
+            add_test(NAME gpt2_prefill_cc_synth_rtl_cl_sms2
+                     COMMAND gpt2_prefill_cc_bench --rtl-cl --num-sms=2 --seq-len=40)
+        endif()
     endif()
 
     # Synthetic-small end-to-end, always runs (no weights). d_model=128 (2 heads)
@@ -292,6 +304,36 @@ if(_gpt2_prefill_ok)
              --decomposed-attn --artifacts-dir=${_gpt2_artifacts_dir})
     set_tests_properties(gpt2_prefill_cc_real_decomposed
                          PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 7200)
+
+    # MULTI-SM prefill on the lockstep machine (launch_sequencer.h), the same
+    # synthetic chain bit-exact at every SM count. The synth model has 2 heads,
+    # so the entries cover both attention policies: the fused arm in head-slot
+    # rounds with idle SMs (sms6), the decomposed arm in rounds (t40_sms2) and
+    # split per head over more SMs than heads (t40_sms3, the uneven column
+    # split), the warp-specialized matmuls, and hbm_f2 with the weights placed
+    # in HBM slice 1.
+    add_test(NAME gpt2_prefill_cc_synth_sms2 COMMAND gpt2_prefill_cc_bench --num-sms=2)
+    add_test(NAME gpt2_prefill_cc_synth_sms6 COMMAND gpt2_prefill_cc_bench --num-sms=6)
+    add_test(NAME gpt2_prefill_cc_synth_t40_sms2 COMMAND gpt2_prefill_cc_bench
+             --seq-len=40 --num-sms=2)
+    add_test(NAME gpt2_prefill_cc_synth_t40_sms3 COMMAND gpt2_prefill_cc_bench
+             --seq-len=40 --num-sms=3)
+    add_test(NAME gpt2_prefill_cc_synth_wspec_sms6 COMMAND gpt2_prefill_cc_bench
+             --wspec-matmul --seq-len=40 --num-sms=6)
+    add_test(NAME gpt2_prefill_cc_synth_hbm_sms6 COMMAND gpt2_prefill_cc_bench
+             --memory-backend=hbm_f2 --seq-len=40 --num-sms=6)
+
+    # MULTI-SM REAL prefill: a 12-token prompt gated bit-exact against the
+    # fixed-point reference on five SMs -- the decomposed arm in head-slot
+    # rounds of 5 + 5 + 2 heads (a partial round) and every projection split
+    # unevenly (18 / 6 / 24 / 6 tiles over 5). Opt-in like the real gates
+    # above (SKIP 77 without weights or numpy); a few minutes.
+    add_test(NAME gpt2_prefill_real_ref_t12_sms5
+             COMMAND python3 ${CMAKE_SOURCE_DIR}/tools/gpt2_prefill_ref.py
+                     --prompt-len 12 --num-sms 5 --build-dir ${CMAKE_BINARY_DIR}
+                     --model-dir ${CMAKE_SOURCE_DIR}/models/gpt2)
+    set_tests_properties(gpt2_prefill_real_ref_t12_sms5
+                         PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
 
     # ARBITRARY-LENGTH REAL prefill. The committed per-stage goldens exist only
     # for the 64-token study prompt, so these lengths are gated against the
