@@ -213,6 +213,15 @@ if(COMMAND add_gpu_kernel)
         --backend-a perf_sim --extra-a --functional-only
         --backend-b perf_sim --extra-b --memory-backend=hbm_f2)
 
+    # The hbm_f2 DRAM engine's thread count is a wall-time knob only: the
+    # six-SM machine's whole output is identical at 1, 4 and 32 threads.
+    if(GPU_SIM_USE_DRAMSIM3)
+        add_test(NAME rtl_e2e_soc6_hbm_threads_identity
+                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/run_hbm_threads_identity.sh
+                         --sim $<TARGET_FILE:gpu_sim>
+                         --elf ${CMAKE_CURRENT_BINARY_DIR}/multi_sm_partition_kernel.elf)
+    endif()
+
     # The multi-SM cross-backend differentials — the multi-SM correctness
     # gates. At 2 SMs: perf_sim's lockstep timing machine against the
     # concurrent Verilated machine (whose RESULT lines also put the two

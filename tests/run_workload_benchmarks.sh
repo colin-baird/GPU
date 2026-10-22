@@ -165,9 +165,10 @@ print_result() {
     echo "RESULT name=${name} status=${status} cycles=${cycles} issued_instructions=${issued} ipc=${ipc}"
 }
 
-# Concurrency. Each benchmark is one single-threaded process, so the sweep is
-# embarrassingly parallel; the cap keeps a full-suite run from swamping a
-# developer machine (the GPT-2 entries are the memory-hungry ones).
+# Concurrency. Each benchmark is one process, single-threaded unless it runs
+# the hbm_f2 fabric, so the sweep is embarrassingly parallel; the cap keeps a
+# full-suite run from swamping a developer machine (the GPT-2 entries are the
+# memory-hungry ones).
 if [[ -z "$jobs" ]]; then
     host_cpus="$( (command -v nproc >/dev/null && nproc) || echo 1)"
     jobs=$(( host_cpus < 8 ? host_cpus : 8 ))
@@ -176,6 +177,11 @@ fi
 if ! [[ "$jobs" =~ ^[0-9]+$ ]] || [[ "$jobs" -lt 1 ]]; then
     echo "--jobs must be a positive integer, got: ${jobs}" >&2
     exit 2
+fi
+# A concurrent sweep runs the hbm_f2 DRAM engine on one thread unless the
+# caller chose a count (SimConfig::hbm_dram_threads).
+if [[ "$jobs" -gt 1 && -z "${GPU_SIM_HBM_DRAM_THREADS:-}" ]]; then
+    export GPU_SIM_HBM_DRAM_THREADS=1
 fi
 
 # Per-benchmark stdout+stderr and exit status land in this scratch dir; the

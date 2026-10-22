@@ -91,6 +91,11 @@ uint32_t num_ldst_units_env_default();
 uint32_t ideal_ldst_latency_env_default();
 uint32_t ideal_ldst_interval_env_default();
 
+// Environment seed for SimConfig::hbm_dram_threads (GPU_SIM_HBM_DRAM_THREADS),
+// read from the field's default initializer by the same mechanism as the
+// seeds above; the field states who pins it and why.
+uint32_t hbm_dram_threads_env_default();
+
 struct SimConfig {
     // Default DRAM burst size in bytes (BL8 x 32-bit). Named so the
     // dramsim3_request_fifo_depth default below can restate validate()'s
@@ -562,6 +567,14 @@ struct SimConfig {
     // pseudo-channel the slice map names for a slice the functional memory
     // can address must exist). Fewer channels tick faster; 32 is the device.
     uint32_t    hbm_dram_channels = 32;
+    // Threads that tick the DRAM engine's pseudo-channels, the simulator's
+    // own thread included (a wall-time knob only: every count runs the
+    // identical timing; capped at the CPUs the process may run on). Each extra
+    // thread spins between the fabric's DRAM batches, so runs that already
+    // fill the cores pin it to 1 through hbm_dram_threads_env_default: the
+    // `check` / `check-long` targets and the concurrent sweeps of
+    // tests/run_workload_benchmarks.sh and tools/bench_compare.py.
+    uint32_t    hbm_dram_threads = hbm_dram_threads_env_default();
     // AXI-domain register slices per direction between the bridge and the
     // IP (the CL package's one slice per plane, outside the Verilated CL
     // core; its harness's HBM fabric mode models it from this knob); 0 for a

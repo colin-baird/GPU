@@ -18,9 +18,9 @@
 #include <utility>
 #include <vector>
 
-namespace dramsim3 { class MemorySystem; }
-
 namespace gpu_sim {
+
+class HbmDramEngine;
 
 // The F2 deployment memory path behind a port splitter's channel face
 // (spec §5.6.2, resources/aws_f2_target.md): one `HbmF2Channel` per
@@ -95,7 +95,8 @@ namespace gpu_sim {
 // One switch, one controller latency model and one DRAM engine serve both.
 //
 // THE FABRIC'S TWO MODELS (`hbm_fabric_model`):
-//   "dramsim3"  — the HBM2 pseudo-channels are one DRAMSim3 MemorySystem
+//   "dramsim3"  — the HBM2 pseudo-channels are one DRAM engine
+//                 (`HbmDramEngine`, one DRAMSim3 controller per channel)
 //                 with `hbm_dram_channels` channels of 512 MB, 64-bit, BL 4
 //                 (one transaction = one 256-bit AXI beat) under the
 //                 `chrorabgbaco` mapping that makes the pseudo-channel
@@ -238,6 +239,9 @@ struct HbmF2Params {
     uint32_t ip_write_resp_latency = 43;
     uint32_t max_outstanding_writes = 16;
     uint32_t dram_channels = 32;
+    // Threads ticking the DRAM engine's channels (from_config takes
+    // SimConfig::hbm_dram_threads).
+    uint32_t dram_threads = 1;
     // The bridges extend the SM address through the §5.6.2 slice map; false
     // is the RTL's SLICE_REMAP = 0 build (hbm_slice_map "passthrough"),
     // whose AXI address is the SM byte address zero-extended.
@@ -394,7 +398,7 @@ private:
     std::vector<LateralLink> w_links_;         // timing-naming-allow: AXI-domain link reservations, timestamped
     std::vector<uint8_t> link_want_;           // timing-naming-allow: this tick's link requests, per port
     std::vector<uint8_t> link_grant_;          // timing-naming-allow: this tick's link grants, per port
-    dramsim3::MemorySystem* mem_ = nullptr;    // config (the DRAM engine; deleted in the destructor)
+    std::unique_ptr<HbmDramEngine> dram_;      // config (the DRAM engine)
     std::unordered_map<uint64_t, std::deque<Waiter>> waiters_;  // timing-naming-allow: DRAM completion demux, keyed by chunk address
     int64_t tick_ = 0;                         // timing-naming-allow: the AXI tick being run
     uint64_t ticks_run_ = 0;                   // timing-naming-allow: AXI ticks run so far

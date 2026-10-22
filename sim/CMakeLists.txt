@@ -95,7 +95,13 @@ if(GPU_SIM_USE_DRAMSIM3)
         FetchContent_Populate(dramsim3)
         add_subdirectory(${dramsim3_SOURCE_DIR} ${dramsim3_BINARY_DIR} EXCLUDE_FROM_ALL)
     endif()
-    target_sources(gpu_sim_lib PRIVATE src/timing/dramsim3_memory.cpp)
+    target_sources(gpu_sim_lib PRIVATE src/timing/dramsim3_memory.cpp
+                                       src/timing/hbm_dram_engine.cpp)
+    # hbm_dram_engine.cpp builds on DRAMSim3's internal controller headers,
+    # which pull in its vendored ini and format headers.
+    target_link_libraries(gpu_sim_lib PRIVATE inih format)
+    find_package(Threads REQUIRED)
+    target_link_libraries(gpu_sim_lib PUBLIC Threads::Threads)
     target_link_libraries(gpu_sim_lib PUBLIC dramsim3)
     target_compile_definitions(gpu_sim_lib PUBLIC GPU_SIM_USE_DRAMSIM3=1)
 endif()

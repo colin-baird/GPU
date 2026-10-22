@@ -32,6 +32,7 @@
 #include "launch_sequencer.h"
 #include "rv32_encode.h"
 #include "runner/backends/perf_sim_backend.h"
+#include "temp_dir.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -101,22 +102,11 @@ SimConfig single_sm_config() {
 // A per-process scratch directory for the raw program images run_launch loads
 // by path; removed on destruction.
 struct ScratchDir {
-    std::filesystem::path path;
-    ScratchDir() {
-        static int counter = 0;
-        path = std::filesystem::temp_directory_path() /
-               ("gpu_sim_launch_state_" + std::to_string(::getpid()) + "_" +
-                std::to_string(counter++));
-        std::filesystem::create_directories(path);
-    }
-    ~ScratchDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(path, ec);
-    }
+    TempDir dir{"launch_state"};
     // Writes `words` as a raw little-endian image (the loader's non-ELF form:
     // one segment at address 0, entry PC 0) and returns its path.
     std::string program(const std::string& name, const std::vector<uint32_t>& words) const {
-        const std::filesystem::path file = path / (name + ".bin");
+        const std::filesystem::path file = dir.path() / (name + ".bin");
         std::ofstream out(file, std::ios::binary);
         for (uint32_t w : words) {
             const unsigned char bytes[4] = {
@@ -126,7 +116,7 @@ struct ScratchDir {
         }
         return file.string();
     }
-    std::string file(const std::string& name) const { return (path / name).string(); }
+    std::string file(const std::string& name) const { return (dir.path() / name).string(); }
 };
 
 // --- kernels --------------------------------------------------------------------

@@ -135,6 +135,9 @@ if(GPU_SIM_USE_DRAMSIM3)
     add_gpu_test(test_dramsim3_memory test_dramsim3_memory.cpp)
     target_compile_definitions(test_dramsim3_memory PRIVATE
         DRAMSIM3_TEST_INI_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../configs/dram/DDR3_4Gb_x16_800.ini")
+    # The hbm_f2 DRAM engine against DRAMSim3's own MemorySystem (reads the
+    # pseudo-channel ini through SimConfig's compiled-in hbm_config_path).
+    add_gpu_test(test_hbm_dram_engine test_hbm_dram_engine.cpp)
 endif()
 
 # Reset-versus-launch state (spec sec 6.6). Drives the host-side launch

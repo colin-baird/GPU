@@ -1,8 +1,6 @@
 #include "gpu_sim/timing/hbm_f2.h"
 
-#ifdef GPU_SIM_USE_DRAMSIM3
-#include "dramsim3.h"
-#endif
+#include "gpu_sim/timing/hbm_dram_engine.h"
 
 #include <algorithm>
 #include <cmath>
@@ -77,6 +75,7 @@ HbmF2Params HbmF2Params::from_config(const SimConfig& config) {
     p.ip_write_resp_latency = config.hbm_ip_write_resp_latency_axi;
     p.max_outstanding_writes = config.mem_splitter_max_outstanding_writes;
     p.dram_channels = config.hbm_dram_channels;
+    p.dram_threads = config.hbm_dram_threads;
     p.slice_remap = (config.hbm_slice_map != "passthrough");
     p.axi_fixed = (config.hbm_fabric_model == "axi_fixed");
     p.fixed_rd_base = config.hbm_axi_fixed_read_latency_axi;
@@ -124,11 +123,7 @@ HbmAxiFabric::HbmAxiFabric(const HbmF2Params& params)
     if (!params_.axi_fixed) build_memory_system();
 }
 
-HbmAxiFabric::~HbmAxiFabric() {
-#ifdef GPU_SIM_USE_DRAMSIM3
-    delete mem_;
-#endif
-}
+HbmAxiFabric::~HbmAxiFabric() = default;
 
 void HbmAxiFabric::bind_port(uint32_t port, HbmAxiSource<HbmArCmd>& ar,
                              HbmAxiSource<HbmAwCmd>& aw, HbmAxiSource<HbmWBeat>& w) {
@@ -151,6 +146,7 @@ void HbmAxiFabric::reset_port(uint32_t port) {
     p = fresh;
 }
 
+#ifdef GPU_SIM_USE_DRAMSIM3
 std::string HbmAxiFabric::materialize_ini() const {
     // The engine reads its ini itself; the channel count is the one field
     // the configuration owns, so a copy with that line rewritten is placed
@@ -159,44 +155,22 @@ std::string HbmAxiFabric::materialize_ini() const {
     // runs rewriting one file truncate it under each other, after which the
     // engine silently falls back to its default geometry and the timing
     // changes (a parallel ctest or benchmark sweep is exactly that case).
-    std::ifstream in(params_.ini_path);
-    if (!in.is_open()) {
-        throw std::invalid_argument("HbmAxiFabric: cannot open hbm_config_path " +
-                                    params_.ini_path);
-    }
     std::error_code ec;
     std::filesystem::create_directories(params_.output_dir, ec);
     const std::string out_path = params_.output_dir + "/hbm_f2_" +
                                  std::to_string(params_.dram_channels) + "ch_pid" +
                                  std::to_string(static_cast<long>(::getpid())) + ".ini";
-    std::ofstream out(out_path);
-    if (!out.is_open()) {
-        throw std::runtime_error("HbmAxiFabric: cannot write " + out_path);
-    }
-    std::string line;
-    while (std::getline(in, line)) {
-        const auto first = line.find_first_not_of(" \t");
-        if (first != std::string::npos && line.compare(first, 8, "channels") == 0) {
-            const auto after = line.find_first_not_of(" \t", first + 8);
-            if (after != std::string::npos && line[after] == '=') {
-                out << "channels = " << params_.dram_channels << "\n";
-                continue;
-            }
-        }
-        out << line << "\n";
-    }
+    write_dramsim3_ini(params_.ini_path, out_path,
+                       {{"channels", std::to_string(params_.dram_channels)}});
     return out_path;
 }
+#endif
 
 void HbmAxiFabric::build_memory_system() {
 #ifdef GPU_SIM_USE_DRAMSIM3
-    delete mem_;
-    mem_ = nullptr;
+    dram_.reset();
     const std::string ini = materialize_ini();
-    auto rcb = [this](uint64_t a) { on_read_complete(a); };
-    auto wcb = [](uint64_t) {};
-    mem_ = dramsim3::GetMemorySystem(ini, params_.output_dir, std::move(rcb),
-                                     std::move(wcb));
+    dram_ = std::make_unique<HbmDramEngine>(ini, params_.output_dir, params_.dram_threads);
     // The engine has parsed its copy; nothing reads it again.
     std::error_code ec;
     std::filesystem::remove(ini, ec);
@@ -248,7 +222,7 @@ uint32_t HbmAxiFabric::bresp_latency_for(uint32_t port) const {
 bool HbmAxiFabric::dram_will_accept(uint64_t addr, bool is_write) const {
     if (params_.axi_fixed) return true;
 #ifdef GPU_SIM_USE_DRAMSIM3
-    return mem_->WillAcceptTransaction(addr, is_write);
+    return dram_->current_accepts(addr, is_write);
 #else
     (void)addr; (void)is_write;
     return true;
@@ -260,15 +234,15 @@ void HbmAxiFabric::dram_add(uint64_t addr, bool is_write, uint32_t port, uint64_
     if (params_.axi_fixed) return;
 #ifdef GPU_SIM_USE_DRAMSIM3
     if (!is_write) waiters_[addr].push_back(Waiter{port, seq, chunk});
-    mem_->AddTransaction(addr, is_write);
+    dram_->add(addr, is_write);
 #else
     (void)addr; (void)is_write; (void)port; (void)seq; (void)chunk;
 #endif
 }
 
 void HbmAxiFabric::on_read_complete(uint64_t addr) {
-    // Invoked inside the engine's ClockTick during run_tick: one callback
-    // per transaction added, in address order within a tick.
+    // Invoked from the engine's clock() during run_tick: one callback per
+    // read added, tick by tick, in channel order within a tick.
     auto it = waiters_.find(addr);
     if (it == waiters_.end() || it->second.empty()) return;
     const Waiter w = it->second.front();
@@ -401,11 +375,13 @@ void HbmAxiFabric::run_tick(int64_t k) {
     if (!params_.axi_fixed) {
 #ifdef GPU_SIM_USE_DRAMSIM3
         dram_phase_ += params_.dram_per_axi;
+        uint32_t ticks = 0;
         while (dram_phase_ >= 1.0) {
-            mem_->ClockTick();
-            dram_ticks_++;
+            ticks++;
             dram_phase_ -= 1.0;
         }
+        dram_->clock(ticks, [this](uint64_t a) { on_read_complete(a); });
+        dram_ticks_ += ticks;
 #endif
     }
     // The read-direction links, ahead of the IP's R face: a port asks for
