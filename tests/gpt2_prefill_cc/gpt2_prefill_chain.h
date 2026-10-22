@@ -267,6 +267,26 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
 #ifndef MATMUL_NARROW_ELF
 #define MATMUL_NARROW_ELF "matmul_narrow_cc_kernel.elf"
 #endif
+// The fused-epilog builds of both narrow-M shapes (the decode step's
+// projections; matmul_fused_params.h, arg3's M = the live row count).
+#ifndef MATMUL_FUSED_PLAIN_MT16_ELF
+#define MATMUL_FUSED_PLAIN_MT16_ELF "matmul_fused_plain_mt16_cc_kernel.elf"
+#endif
+#ifndef MATMUL_FUSED_GELU_MT16_ELF
+#define MATMUL_FUSED_GELU_MT16_ELF "matmul_fused_gelu_mt16_cc_kernel.elf"
+#endif
+#ifndef MATMUL_FUSED_RESID_MT16_ELF
+#define MATMUL_FUSED_RESID_MT16_ELF "matmul_fused_resid_mt16_cc_kernel.elf"
+#endif
+#ifndef MATMUL_FUSED_PLAIN_NARROW_ELF
+#define MATMUL_FUSED_PLAIN_NARROW_ELF "matmul_fused_plain_narrow_cc_kernel.elf"
+#endif
+#ifndef MATMUL_FUSED_GELU_NARROW_ELF
+#define MATMUL_FUSED_GELU_NARROW_ELF "matmul_fused_gelu_narrow_cc_kernel.elf"
+#endif
+#ifndef MATMUL_FUSED_RESID_NARROW_ELF
+#define MATMUL_FUSED_RESID_NARROW_ELF "matmul_fused_resid_narrow_cc_kernel.elf"
+#endif
 
 #ifndef MATMUL_SHARED_SHADOW_ELF
 #define MATMUL_SHARED_SHADOW_ELF "matmul_shared_shadow_cc_kernel.elf"
@@ -296,23 +316,27 @@ inline Options parse_options(int argc, char* argv[], const char* default_artifac
 #define MATMUL_FUSED_RESID_WSPEC_ELF "matmul_fused_resid_wspec_cc_kernel.elf"
 #endif
 
-// The four matmul ELFs the chain launches, default / MM_SHADOW_EPILOG /
+// The matmul ELFs the chain launches, default / MM_SHADOW_EPILOG /
 // MM_WARP_SPEC. `narrow` is the NARROW-M slot (M padded to 16: the decode-step
 // projections and the last-token lm_head), which its callers always launch on a
-// 4-warp grid; every other field is a 64-row SM-tile build launched on the
-// caller's own warp grid.
+// 4-warp grid, and `narrow_fused_*` are that same shape's fused-epilog builds
+// (empty where the arm has none); every other field is a 64-row SM-tile build
+// launched on the caller's own warp grid.
 struct MatmulElfs {
     const char* shared;
     const char* narrow;
     const char* fused_plain;
     const char* fused_gelu;
     const char* fused_resid;
+    const char* narrow_fused_plain = "";
+    const char* narrow_fused_gelu = "";
+    const char* narrow_fused_resid = "";
 };
 inline MatmulElfs matmul_elfs(const Options& opt) {
     if (opt.shadow_matmul) {
         // The shadow ablation has no narrow-M counterpart — MM_SHADOW_EPILOG is
         // an axis of the data-parallel loop only — so this arm's narrow-M slot
-        // is the MM_MT16 shadow build.
+        // is the MM_MT16 shadow build, which has no fused builds.
         return {MATMUL_SHARED_SHADOW_ELF, MATMUL_MT16_SHADOW_ELF,
                 MATMUL_FUSED_PLAIN_SHADOW_ELF, MATMUL_FUSED_GELU_SHADOW_ELF,
                 MATMUL_FUSED_RESID_SHADOW_ELF};
@@ -330,16 +354,19 @@ inline MatmulElfs matmul_elfs(const Options& opt) {
     // fetch is never the constraint — the data-parallel MM_MT16 build is the
     // faster one and stays the default there. --no-wspec-matmul selects the
     // bit-identical data-parallel oracle on every backend.
-    const char* narrow =
-        (!opt.no_wspec_matmul && opt.num_warps >= 4u &&
-         opt.memory_backend != "fixed") ? MATMUL_NARROW_ELF : MATMUL_MT16_ELF;
+    const bool narrow_wspec =
+        !opt.no_wspec_matmul && opt.num_warps >= 4u && opt.memory_backend != "fixed";
+    const char* narrow = narrow_wspec ? MATMUL_NARROW_ELF : MATMUL_MT16_ELF;
+    const char* nf_plain = narrow_wspec ? MATMUL_FUSED_PLAIN_NARROW_ELF : MATMUL_FUSED_PLAIN_MT16_ELF;
+    const char* nf_gelu = narrow_wspec ? MATMUL_FUSED_GELU_NARROW_ELF : MATMUL_FUSED_GELU_MT16_ELF;
+    const char* nf_resid = narrow_wspec ? MATMUL_FUSED_RESID_NARROW_ELF : MATMUL_FUSED_RESID_MT16_ELF;
     if (opt.wspec_matmul) {
         return {MATMUL_SHARED_WSPEC_ELF, narrow,
                 MATMUL_FUSED_PLAIN_WSPEC_ELF, MATMUL_FUSED_GELU_WSPEC_ELF,
-                MATMUL_FUSED_RESID_WSPEC_ELF};
+                MATMUL_FUSED_RESID_WSPEC_ELF, nf_plain, nf_gelu, nf_resid};
     }
     return {MATMUL_SHARED_ELF, narrow, MATMUL_FUSED_PLAIN_ELF,
-            MATMUL_FUSED_GELU_ELF, MATMUL_FUSED_RESID_ELF};
+            MATMUL_FUSED_GELU_ELF, MATMUL_FUSED_RESID_ELF, nf_plain, nf_gelu, nf_resid};
 }
 
 // MM_WARP_SPEC is 1 steering warp + 7 epilog-fleet warps: the role split, the
@@ -588,6 +615,47 @@ inline bool decomposed_gate(const Options& opt, const AttnDecomp& a) {
 
 inline bool g_failed = false;
 
+// ---- fused-epilog matmul host helpers (matmul_fused_params.h) -------------
+// GPT2_NO_FUSE=1 forces every chain onto its classic unfused stages, for A/B
+// measurement.
+inline bool fuse_epilogs_enabled() { return std::getenv("GPT2_NO_FUSE") == nullptr; }
+// The param block a fused build reads once per output tile, written at
+// `params` (the chains reuse their requant param block; both layouts fit).
+inline void write_mmf_params(FlatMemory& mem, uint32_t params, uint32_t y, uint32_t bias,
+                             uint32_t m, uint32_t gm, uint32_t h, int32_t m16h,
+                             int32_t m16a) {
+    mem.write32(params + MMF_PARAM_Y, y);
+    mem.write32(params + MMF_PARAM_BIAS, bias);
+    mem.write32(params + MMF_PARAM_M, m);
+    mem.write32(params + MMF_PARAM_GM, gm);
+    mem.write32(params + MMF_PARAM_H, h);
+    mem.write32(params + MMF_PARAM_M16H, static_cast<uint32_t>(m16h));
+    mem.write32(params + MMF_PARAM_M16A, static_cast<uint32_t>(m16a));
+}
+// hi: shift must be in [33,63] (high-word specialization); lo: [1,31]
+// (two-word funnel) — the matmul_fused_params.h per-mode contract.
+inline uint32_t mmf_shift_hi(uint32_t s, const char* what) {
+    if (s < MMF_SHIFT_HI_MIN || s > 63u) {
+        throw std::runtime_error(std::string("fused-epilog shift ") + what +
+                                 " violates the [33,63] contract");
+    }
+    return s;
+}
+inline uint32_t mmf_shift_lo(uint32_t s, const char* what) {
+    if (s < 1u || s > MMF_SHIFT_LO_MAX) {
+        throw std::runtime_error(std::string("fused-epilog shift ") + what +
+                                 " violates the [1,31] contract");
+    }
+    return s;
+}
+// arg3 of a fused build: M | sA << 16 | sB << 24.
+inline uint32_t mmf_pack(uint32_t m, uint32_t sa, uint32_t sb) {
+    if (m > MMF_M_MASK || sa > MMF_SHIFT_MASK || sb > MMF_SHIFT_MASK) {
+        throw std::runtime_error("mmf_pack: M/shift out of packed-arg range");
+    }
+    return m | (sa << MMF_SHIFT_A_LSB) | (sb << MMF_SHIFT_B_LSB);
+}
+
 // Run one launch, accumulate into agg (class c), return completed && !panicked.
 inline bool do_launch(FunctionalModel& model, SimConfig& config, const std::string& elf,
                       const std::array<uint32_t, 6>& args, uint64_t max_cycles, Cls c,
@@ -642,51 +710,16 @@ inline void run_block(FunctionalModel& model, SimConfig& config, const Options& 
     };
     // Fused-epilog matmul plumbing (matmul_fused_params.h): the param block
     // reuses b.rq_params (both layouts fit kParam; a launch reads it once).
-    // GPT2_NO_FUSE=1 forces the classic unfused chain for A/B measurement.
-    const bool fused =
-        !elf.mm_fplain.empty() && std::getenv("GPT2_NO_FUSE") == nullptr;
-    auto write_mmf = [&](uint32_t y, uint32_t bias, uint32_t m, uint32_t gm,
-                         uint32_t h, int32_t m16h, int32_t m16a) {
-        mem.write32(b.rq_params + MMF_PARAM_Y, y);
-        mem.write32(b.rq_params + MMF_PARAM_BIAS, bias);
-        mem.write32(b.rq_params + MMF_PARAM_M, m);
-        mem.write32(b.rq_params + MMF_PARAM_GM, gm);
-        mem.write32(b.rq_params + MMF_PARAM_H, h);
-        mem.write32(b.rq_params + MMF_PARAM_M16H, static_cast<uint32_t>(m16h));
-        mem.write32(b.rq_params + MMF_PARAM_M16A, static_cast<uint32_t>(m16a));
-    };
-    // hi: shift must be in [33,63] (high-word specialization); lo: [1,31]
-    // (two-word funnel) — the matmul_fused_params.h per-mode contract.
-    auto sh_hi = [](uint32_t s, const char* what) {
-        if (s < MMF_SHIFT_HI_MIN || s > 63u) {
-            throw std::runtime_error(std::string("fused-epilog shift ") + what +
-                                     " violates the [33,63] contract");
-        }
-        return s;
-    };
-    auto sh_lo = [](uint32_t s, const char* what) {
-        if (s < 1u || s > MMF_SHIFT_LO_MAX) {
-            throw std::runtime_error(std::string("fused-epilog shift ") + what +
-                                     " violates the [1,31] contract");
-        }
-        return s;
-    };
-    auto mmf_pack = [](uint32_t m, uint32_t sa, uint32_t sb) {
-        if (m > MMF_M_MASK || sa > MMF_SHIFT_MASK || sb > MMF_SHIFT_MASK) {
-            throw std::runtime_error("mmf_pack: M/shift out of packed-arg range");
-        }
-        return m | (sa << MMF_SHIFT_A_LSB) | (sb << MMF_SHIFT_B_LSB);
-    };
-
+    const bool fused = !elf.mm_fplain.empty() && fuse_epilogs_enabled();
     // 1 ln1: resid_cur(i16) -> post_ln(i8)
     do_launch(model, config, elf.ln,
               {b.resid_cur, b.post_ln, L.ln1_mln, L.ln1_bq, ln_arg4(L.ln1_s, T), L.ln1_eps},
               opt.max_cycles, Cls::LN, agg, "ln1");
     if (fused) {
         // 2+3 fused qkv matmul+requant: post_ln . qkvW -> qkv(i8)
-        write_mmf(b.qkv, L.qkv_bias, L.qkv_m, 0, 0, 0, 0);
+        write_mmf_params(mem, b.rq_params, b.qkv, L.qkv_bias, L.qkv_m, 0, 0, 0, 0);
         do_launch(model, config, elf.mm_fplain,
-                  {b.post_ln, L.qkv_wt, b.rq_params, mmf_pack(MM_M, sh_hi(L.qkv_s, "qkv_s"), 0), QKV_N, C},
+                  {b.post_ln, L.qkv_wt, b.rq_params, mmf_pack(MM_M, mmf_shift_hi(L.qkv_s, "qkv_s"), 0), QKV_N, C},
                   opt.max_cycles, Cls::Matmul, agg, "qkv matmul+requant");
     } else {
         // 2 qkv matmul: post_ln . qkvW -> qkvC(i32)
@@ -812,10 +845,10 @@ inline void run_block(FunctionalModel& model, SimConfig& config, const Options& 
     if (fused) {
         // 5+6+7 fused proj matmul+requant+resid1: ctx . projW (+resid_cur
         // carry) -> resid1(i16); the int8 delta is not materialized.
-        write_mmf(b.resid1, L.proj_bias, L.proj_m, 0,
+        write_mmf_params(mem, b.rq_params, b.resid1, L.proj_bias, L.proj_m, 0,
                   b.resid_cur, L.resid1_m16h, L.resid1_m16a);
         do_launch(model, config, elf.mm_fresid,
-                  {b.ctx, L.proj_wt, b.rq_params, mmf_pack(MM_M, sh_hi(L.proj_s, "proj_s"), sh_lo(L.resid1_s16, "resid1_s16")), C, C},
+                  {b.ctx, L.proj_wt, b.rq_params, mmf_pack(MM_M, mmf_shift_hi(L.proj_s, "proj_s"), mmf_shift_lo(L.resid1_s16, "resid1_s16")), C, C},
                   opt.max_cycles, Cls::Matmul, agg, "proj matmul+requant+resid1");
     } else {
         // 5 proj matmul: ctx . projW -> projC(i32)
@@ -838,16 +871,16 @@ inline void run_block(FunctionalModel& model, SimConfig& config, const Options& 
               opt.max_cycles, Cls::LN, agg, "ln2");
     if (fused) {
         // 9+10 fused fc1 matmul+GELU chain: post_ln . fc1W -> gelu(i8)
-        write_mmf(b.gelu, L.fc1_bias, L.fc1_m, L.gelu_m, 0, 0, 0);
+        write_mmf_params(mem, b.rq_params, b.gelu, L.fc1_bias, L.fc1_m, L.gelu_m, 0, 0, 0);
         do_launch(model, config, elf.mm_fgelu,
-                  {b.post_ln, L.fc1_wt, b.rq_params, mmf_pack(MM_M, sh_lo(L.fc1_s, "fc1_s"), sh_hi(L.gelu_s, "gelu_s")), FF, C},
+                  {b.post_ln, L.fc1_wt, b.rq_params, mmf_pack(MM_M, mmf_shift_lo(L.fc1_s, "fc1_s"), mmf_shift_hi(L.gelu_s, "gelu_s")), FF, C},
                   opt.max_cycles, Cls::Matmul, agg, "fc1 matmul+gelu");
         // 11+12+13 fused fc2 matmul+requant+resid2: gelu . fc2W (+resid1
         // carry) -> resid_cur(i16) [next layer input]
-        write_mmf(b.resid_cur, L.fc2_bias, L.fc2_m, 0,
+        write_mmf_params(mem, b.rq_params, b.resid_cur, L.fc2_bias, L.fc2_m, 0,
                   b.resid1, L.resid2_m16h, L.resid2_m16a);
         do_launch(model, config, elf.mm_fresid,
-                  {b.gelu, L.fc2_wt, b.rq_params, mmf_pack(MM_M, sh_hi(L.fc2_s, "fc2_s"), sh_lo(L.resid2_s16, "resid2_s16")), C, FF},
+                  {b.gelu, L.fc2_wt, b.rq_params, mmf_pack(MM_M, mmf_shift_hi(L.fc2_s, "fc2_s"), mmf_shift_lo(L.resid2_s16, "resid2_s16")), C, FF},
                   opt.max_cycles, Cls::Matmul, agg, "fc2 matmul+requant+resid2");
         return;
     }

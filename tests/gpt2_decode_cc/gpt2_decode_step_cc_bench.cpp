@@ -13,11 +13,13 @@
 //      token fed into the decode step.
 //   2. Run ONE decode step (T 64->65) via the reusable run_decode_step routine
 //      (gpt2_decode_step.h) at M=1 shapes: embedding (fed token 262, position 64)
-//      -> 12 blocks (each: ln1 -> qkv matmul(M64)+requant_t1 -> append K/V ->
-//      attention_decode(T_cur=65) -> proj matmul(M64)+requant_t1 -> resid1 ->
-//      ln2 -> fc1 matmul(M64)+gelu_t1 -> fc2 matmul(M64)+requant_t1 -> resid2)
-//      -> ln_f -> lm_head matmul(M64). EVERY stage's live row is gated BIT-EXACT
-//      vs the corresponding decode/goldens/*.bin (1 + 9*12 + 1 + 1 = 111 gates).
+//      -> 12 blocks (each: ln1 -> qkv matmul+requant -> append K/V ->
+//      attention_decode(T_cur=65) -> proj matmul+requant+resid1 -> ln2 ->
+//      fc1 matmul+gelu -> fc2 matmul+requant+resid2, the epilogs fused into
+//      the narrow-M projections) -> ln_f -> lm_head matmul. EVERY stored stage's
+//      live row is gated BIT-EXACT vs the corresponding decode/goldens/*.bin
+//      (1 + 7*12 + 1 + 1 = 87 gates; GPT2_NO_FUSE=1 runs the unfused chain, which
+//      also stores and gates the two int8 projection deltas: 111).
 //   3. The step's last-token int32 logits (lmC row 0) are additionally verified
 //      bit-exact vs decode_logits_i32.bin row 1, and the argmax over the true
 //      vocab must equal decode_tokens_i32.bin[65] (== 614).
@@ -230,7 +232,7 @@ int run_step(const Options& opt) {
                         kMap.lm_c, kMap.attn_params, kMap.rq_params};
     const DecodeElfs de{LAYERNORM_FULL_ELF, MATMUL_SHARED_ELF, REQUANT_PLAIN_ELF,
                         REQUANT_GELU_ELF, RESID_ADD16_ELF, ATTENTION_DECODE_ELF,
-                        gpt2_chain::matmul_elfs(opt).narrow};
+                        gpt2_decode_batch::narrow_elfs(opt), LAYERNORM_SPLIT_ELF};
 
     // ---- stage gate: compare each live row bit-exact vs the decode golden ---
     uint32_t gate_count = 0, gate_fail = 0, gate_mism = 0;
@@ -272,7 +274,7 @@ int run_step(const Options& opt) {
                                             gate, step);
     if (g_failed) { std::cerr << "  decode step: a launch failed\n"; return kExitIncomplete; }
 
-    // ---- logits cross-checks (in addition to the 111 golden gates) ---------
+    // ---- logits cross-checks (in addition to the golden stage gates) -------
     // lmC row 0 == decode_logits_i32.bin row 1 (the step-0 fixed last row).
     const int32_t* dl1 = dec_logits + 1u * kVocabTrue;
     uint32_t dl_mism = 0;
@@ -315,8 +317,12 @@ int run_step(const Options& opt) {
               << " cycles\n";
 
     // ---- verdict -----------------------------------------------------------
+    const uint32_t gates_per_layer = gpt2_decode_batch::decode_fuses_epilogs(de.matmul_narrow, opt)
+                                         ? gpt2_decode_batch::kDecodeGatesPerLayerFused
+                                         : gpt2_decode_batch::kDecodeGatesPerLayer;
+    const uint32_t expect_gates = 1u + gates_per_layer * kNLayer + 1u + 1u;
     const bool ok = (gate_fail == 0) && (gate_mism == 0) && (dl_mism == 0) &&
-                    (argmax == expect_next) && (gate_count == 1u + 9u * kNLayer + 1u + 1u);
+                    (argmax == expect_next) && (gate_count == expect_gates);
     std::cout << "\n  SUMMARY gpt2_decode_step gates=" << gate_count << " gate_fail=" << gate_fail
               << " logits_xcheck=" << dl_mism << " argmax=" << argmax << " prefill_cycles="
               << prefill.cycles << " step_cycles=" << step.cycles << "\n";
@@ -326,8 +332,9 @@ int run_step(const Options& opt) {
                   << expect_next << ", gate_count " << gate_count << ")\n";
         return kExitMismatch;
     }
-    std::cout << "  RESULT gpt2_decode_step_real PASS  (111 stage gates bit-exact vs decode "
-                 "goldens; fed token " << fed_token << "; argmax " << argmax << " == decode_tokens[65])\n";
+    std::cout << "  RESULT gpt2_decode_step_real PASS  (" << gate_count
+              << " stage gates bit-exact vs decode goldens; fed token " << fed_token
+              << "; argmax " << argmax << " == decode_tokens[65])\n";
     return kExitOk;
 }
 

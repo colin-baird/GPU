@@ -69,6 +69,12 @@ add_gpu_kernel(layernorm_full_synth_cc_kernel
     SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/layernorm_full_kernel.c
     INCLUDES ${CMAKE_SOURCE_DIR}/tests/layernorm_full_cc
     DEFINES LN_DMODEL=128u LN_CHUNKS=4u)
+# The split-row LayerNorm (LN_SPLIT) at the same synth width, for the synth
+# decode chains' one- and two-row LayerNorm stages.
+add_gpu_kernel(layernorm_split_synth_cc_kernel
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/layernorm_full_kernel.c
+    INCLUDES ${CMAKE_SOURCE_DIR}/tests/layernorm_full_cc
+    DEFINES LN_DMODEL=128u LN_CHUNKS=4u LN_SPLIT=1)
 add_gpu_kernel(resid_add16_synth_cc_kernel
     SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/resid_add16_kernel.c
     INCLUDES ${CMAKE_SOURCE_DIR}/tests/resid_add16_cc
@@ -128,6 +134,37 @@ add_gpu_kernel(matmul_fused_gelu_wspec_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAV
     DEFINES MM_FUSE=2)
 add_gpu_kernel(matmul_fused_resid_wspec_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
     SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_gemm.c
+    INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
+    DEFINES MM_FUSE=3)
+
+# NARROW-M builds of the same three fused variants, for the decode step's
+# projections: the data-parallel MM_MT16 shape (the fixed-backend narrow slot)
+# and the warp-specialized matmul_narrow.c shape (the modelled-memory narrow
+# slot), launched on 4 warps. arg3's M field is the LIVE row count (a decode
+# step's B streams), and the epilog stores only those rows, so the one-row
+# requant / GELU / residual launches disappear from the step.
+add_gpu_kernel(matmul_fused_plain_mt16_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_legacy.c
+    INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
+    DEFINES MM_FUSE=1 MM_MT16=1)
+add_gpu_kernel(matmul_fused_gelu_mt16_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_legacy.c
+    INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
+    DEFINES MM_FUSE=2 MM_MT16=1)
+add_gpu_kernel(matmul_fused_resid_mt16_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_legacy.c
+    INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
+    DEFINES MM_FUSE=3 MM_MT16=1)
+add_gpu_kernel(matmul_fused_plain_narrow_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_narrow.c
+    INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
+    DEFINES MM_FUSE=1)
+add_gpu_kernel(matmul_fused_gelu_narrow_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_narrow.c
+    INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
+    DEFINES MM_FUSE=2)
+add_gpu_kernel(matmul_fused_resid_narrow_cc_kernel OPT -O1 REQUIRE_SPILL_INTERLEAVE
+    SOURCES ${CMAKE_SOURCE_DIR}/kernel_cc/examples/matmul_narrow.c
     INCLUDES ${CMAKE_SOURCE_DIR}/tests/matmul_shared_cc
     DEFINES MM_FUSE=3)
 
@@ -193,6 +230,12 @@ if(_gpt2_prefill_ok)
         MATMUL_FUSED_PLAIN_WSPEC_ELF="${matmul_fused_plain_wspec_cc_kernel_ELF}"
         MATMUL_FUSED_GELU_WSPEC_ELF="${matmul_fused_gelu_wspec_cc_kernel_ELF}"
         MATMUL_FUSED_RESID_WSPEC_ELF="${matmul_fused_resid_wspec_cc_kernel_ELF}"
+        MATMUL_FUSED_PLAIN_MT16_ELF="${matmul_fused_plain_mt16_cc_kernel_ELF}"
+        MATMUL_FUSED_GELU_MT16_ELF="${matmul_fused_gelu_mt16_cc_kernel_ELF}"
+        MATMUL_FUSED_RESID_MT16_ELF="${matmul_fused_resid_mt16_cc_kernel_ELF}"
+        MATMUL_FUSED_PLAIN_NARROW_ELF="${matmul_fused_plain_narrow_cc_kernel_ELF}"
+        MATMUL_FUSED_GELU_NARROW_ELF="${matmul_fused_gelu_narrow_cc_kernel_ELF}"
+        MATMUL_FUSED_RESID_NARROW_ELF="${matmul_fused_resid_narrow_cc_kernel_ELF}"
         SOFTMAX_CAUSAL_ELF="${softmax_causal_cc_kernel_ELF}"
         ATTN_CTX_EPILOG_ELF="${attn_ctx_epilog_cc_kernel_ELF}"
         SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_gpt2_image.bin"

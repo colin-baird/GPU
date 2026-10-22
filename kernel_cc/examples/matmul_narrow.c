@@ -3,8 +3,11 @@
  * steers the whole 16x128 SM tile, warps 1..3 drain the previous tile's raw
  * int32 epilog inside the array's compute window. The SMEM map, the staging
  * descriptor builders, the TMEM base-switch machinery and the epilog body are
- * shared with the other matmul shapes and live in mm_common.h. This file has
- * NO build knobs.
+ * shared with the other matmul shapes and live in mm_common.h. Its one build
+ * knob is MM_FUSE (mm_common.h): 0 drains raw int32 C, 1/2/3 drain through the
+ * fused requant / GELU / requant+residual epilogs (matmul_fused_params.h), so a
+ * decode-step projection writes its finished activation row in the array
+ * window instead of leaving it to a one-row elementwise launch.
  *
  * WHY A THIRD SHAPE. Decode-step and last-token GEMMs have M <= 16, so the
  * 64-row SM tile of matmul_gemm.c would pad 4x of the tensor array away. The
@@ -23,12 +26,16 @@
  *     every CPWAIT/TWAIT. It never runs an epilog.
  *   - WARPS 1..3, the EPILOG FLEET, issue no tensor op at all. After each
  *     per-tile barrier they drain the OTHER TMEM parity — the tile the steering
- *     warp finished one iteration ago — via TMEMRD + raw int32 C stores.
+ *     warp finished one iteration ago — via TMEMRD + raw int32 C stores, or
+ *     under MM_FUSE through the fused epilog, which stores only the live rows
+ *     (arg3's M field; mm_common.h's LIVE-ROW BOUND).
  *
  * The shape requires num_warps == 4 (1 steering + 3 fleet, host-enforced by
- * matmul_shared_cc_bench --narrow). Its output contract is M % 16 == 0,
- * N % 128 == 0, K % 64 == 0, and its C bytes are bit-identical to the
- * data-parallel MM_MT16 build's for every such shape.
+ * matmul_shared_cc_bench --narrow). Its output contract is M % 16 == 0 (under
+ * MM_FUSE, any live M: the walk rounds it up to whole 16-row tiles and the
+ * epilog stores only the live rows), N % 128 == 0, K % 64 == 0, and its output
+ * bytes are bit-identical to the data-parallel MM_MT16 build's at the same
+ * MM_FUSE mode for every such shape.
  *
  * SMEM MAP — 28,672 B, inside the spec 5.7 DEFAULT 32 KB scratchpad. Fitting
  * the default is a requirement, not a convenience: the scratchpad is a MACHINE
@@ -258,8 +265,8 @@
  * here, since MM_WARP_SPEC selects the role-split bodies throughout. */
 #define MM_MT16 1
 #include "mm_common.h"
-#if MM_FUSE || MM_SIMT_STAGE || MM_SHADOW_EPILOG
-#error "matmul_narrow.c is a distinct execution shape: it composes with none of MM_FUSE / MM_SIMT_STAGE / MM_SHADOW_EPILOG"
+#if MM_SIMT_STAGE || MM_SHADOW_EPILOG
+#error "matmul_narrow.c is a distinct execution shape: it composes with neither MM_SIMT_STAGE nor MM_SHADOW_EPILOG"
 #endif
 
 /* Fixed SM-tile geometry. The warps no longer form an output grid, so the tile
@@ -283,6 +290,14 @@
  * parity the next tile's strip 0 lands on, S = ceil(k/128)) at THIS map's
  * parity bit, 11, not the 64-row shapes' 13. */
 #define MM_NW_CONTINUITY_PHASE_A(k) MM_CONTINUITY_PHASE_A_AT(k, 11)
+/* The walk's M from the raw arg3: the plain M, or under MM_FUSE the live-M
+ * field of the packed word (matmul_fused_params.h). The walk covers ceil(M/16)
+ * SM tiles either way, since both roles bound their M loop with `<`. */
+#if MM_FUSE
+#define MM_NW_ROWS(m_word) ((m_word) & MMF_M_MASK)
+#else
+#define MM_NW_ROWS(m_word) (m_word)
+#endif
 /* B staging ring: three 8,192-B parities immediately above the A region. */
 #define MM_NW_B_BASE (2u * MM_NW_A_PARITY)                     /* 4,096 */
 #define MM_NW_B_PARITY 8192u
@@ -514,18 +529,24 @@ GPU_NOINLINE void mm_nw_steer(uint32_t a_base, uint32_t b_base,
 
 /* THE EPILOG FLEET (warps 1..3). Issues no tensor op; drains the SM tile the
  * steering warp finished, from the parity named by qpar, as raw int32 C stores
- * (mm_epilog's MM_EPILOG_DRAIN compiles out under MM_WARP_SPEC — a fleet warp's
- * outstanding-tensor counter is provably zero, and the per-tile BARRIER is the
- * whole ordering story). Its barrier is the FIRST thing in each tile iteration,
- * so barrier k separates "steering finished tile k" from "fleet drains tile k"
- * and both roles execute exactly one barrier per (m_row, n_col) iteration. The
- * final tile's epilog runs after the last barrier, unpartnered. */
-GPU_NOINLINE void mm_nw_fleet(uint32_t c_base, uint32_t m, uint32_t n,
+ * or, under MM_FUSE, through mm_epilog_fused (the drain macro compiles out
+ * under MM_WARP_SPEC in both — a fleet warp's outstanding-tensor counter is
+ * provably zero, and the per-tile BARRIER is the whole ordering story). `c_base`
+ * is the param-block base under MM_FUSE, and `m_word` is the raw arg3: the
+ * plain M, or under MM_FUSE the packed live-M + shifts the fused epilog
+ * re-derives. Its barrier is the FIRST thing in each tile iteration, so barrier
+ * k separates "steering finished tile k" from "fleet drains tile k" and both
+ * roles execute exactly one barrier per (m_row, n_col) iteration. The final
+ * tile's epilog runs after the last barrier, unpartnered. */
+GPU_NOINLINE void mm_nw_fleet(uint32_t c_base, uint32_t m_word, uint32_t n,
                               uint32_t n_lo, uint32_t n_hi) {
+    const uint32_t m = MM_NW_ROWS(m_word);
     /* Sub-tile share: 4 sub-tiles over 3 fleet warps by the stride-3 partition
      * — warp 1 takes s = 0 and 3, warps 2..3 take s = 1..2. Warp-uniform. */
     const uint32_t wf = gpu_warp_id() - 1u;
+#if !MM_FUSE
     const uint32_t lane = gpu_lane_id();
+#endif
     uint32_t qpar = 0u;
 
     for (uint32_t m_row = 0u; m_row < m; m_row += MM_NW_TILE_M) {
@@ -536,8 +557,12 @@ GPU_NOINLINE void mm_nw_fleet(uint32_t c_base, uint32_t m, uint32_t n,
                  * (m_row, n_col + 32s), 16 rows at base-relative literals
                  * 0..15. */
                 mm_set_tmem_base_q(qpar + s);
+#if MM_FUSE
+                mm_epilog_fused(c_base, m_row, n_col + (s << 5), n, m_word);
+#else
                 mm_epilog(c_base + (m_row * n + n_col + (s << 5) + lane) * 4u,
                           n << 2);
+#endif
             }
             qpar ^= 4u;
         }
@@ -556,12 +581,13 @@ int kernel_main(uint32_t a_base_a, uint32_t b_base_a, uint32_t c_base_a,
      * Both roles walk the same share (the per-SM barrier-count invariant). At
      * one SM the share is [0, n) without a divide; an SM with an empty share
      * exits before either role starts. */
-    /* The narrow-M build runs no slot rounds: arg3 is the plain M. */
+    /* The narrow-M build runs no slot rounds: arg3 is the plain M, or under
+     * MM_FUSE the packed live-M + shifts (MM_NW_ROWS unpacks the M). */
     const uint32_t n_lo = mm_sm_col_lo(n_a, MM_NW_TILE_N, 0u);
     const uint32_t n_hi = mm_sm_col_hi(n_a, MM_NW_TILE_N, 0u);
     if (n_lo == n_hi) return 0;
     if (gpu_warp_id() == 0u) {
-        mm_nw_steer(a_base_a, b_base_a, m_a, n_a, k_a, n_lo, n_hi);
+        mm_nw_steer(a_base_a, b_base_a, MM_NW_ROWS(m_a), n_a, k_a, n_lo, n_hi);
     } else {
         mm_nw_fleet(c_base_a, m_a, n_a, n_lo, n_hi);
     }

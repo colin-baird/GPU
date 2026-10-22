@@ -5,19 +5,22 @@
 // as fine-grained host launches at M=1 shapes, mirroring the prefill
 // run_block() but:
 //
-//   * elementwise stages are the ordinary block-stage kernels launched with a
-//     row count of 1 (the count is a runtime launch argument, not a build),
-//   * the four projections + lm_head run the NARROW-M matmul build as 4-warp
+//   * the four projections + lm_head run the NARROW-M matmul builds as 4-warp
 //     launches (rationale and the classic-M=64 fallback are
 //     stated once at gpt2_decode_batch.h's kMPad / kMPadNarrow, which is where
 //     the selection is implemented). The live activation is row 0 of the
 //     64-row A-staging buffers (rows 1..63 zeroed once at init, see the
-//     bench), and only C row 0 is consumed by the following 1-row requant /
-//     argmax,
+//     bench). The projections run their fused-epilog builds
+//     (decode_fuses_epilogs), which store the finished row 0 themselves, and
+//     only the lm_head's raw int32 C row 0 is read back, by the host argmax,
+//   * the LayerNorm stages are the block-stage kernel launched with a row count
+//     of 1 (the count is a runtime launch argument, not a build), in its
+//     split-row build (kLnSplitMaxRows); the embedding add is the block-stage
+//     residual kernel at 1 row,
 //   * attention is the variable-T single-row `attention_decode` kernel reading
 //     the pinned KV cache (K/V of positions 0..T_cur-1) — the caller must have
 //     appended positions < t_prev already (prefill harvest) and this routine
-//     appends the fed token's K/V at t_prev right after the qkv requant.
+//     appends the fed token's K/V at t_prev right after the qkv projection.
 //
 // BATCHED DELEGATION. The chain above is exactly the B = 1 case of the batched
 // lockstep routine, so run_decode_step() DELEGATES to
@@ -95,7 +98,8 @@ struct DecodeElfs {
     std::string rq_gelu;    // requant_epilog_gelu
     std::string resid;      // resid_add16 (also drives the embedding add)
     std::string attn_decode;
-    std::string matmul_narrow;
+    gpt2_decode_batch::NarrowElfs matmul_narrow;
+    std::string ln_split;   // layernorm_full LN_SPLIT build
 };
 
 // gate(key, device_base_of_row0, element_count, element_bytes)
@@ -120,7 +124,7 @@ inline uint32_t run_decode_step(FunctionalModel& model, SimConfig& config,
         e.matmul, e.matmul_narrow, e.attn_decode, /*attn_decode_batched=*/std::string{},
         /*batched_attn=*/false, /*attn_decode_tensor=*/std::string{},
         /*tensor_attn=*/false,
-        gpt2_decode_batch::RowElfs{e.ln, e.rq_plain, e.rq_gelu, e.resid}};
+        gpt2_decode_batch::RowElfs{e.ln, e.rq_plain, e.rq_gelu, e.resid, e.ln_split}};
     // The single stream is always index 0 under a one-element batch, so the
     // adapter simply drops it.
     gpt2_decode_batch::BatchStageGate batch_gate;

@@ -48,7 +48,10 @@ set(_gpt2_mm_arm_kernels
     matmul_fused_gelu_wspec_cc_kernel matmul_fused_resid_wspec_cc_kernel
     matmul_shared_shadow_cc_kernel matmul_fused_plain_shadow_cc_kernel
     matmul_fused_gelu_shadow_cc_kernel matmul_fused_resid_shadow_cc_kernel
-    matmul_shared_mt16_shadow_cc_kernel)
+    matmul_shared_mt16_shadow_cc_kernel
+    matmul_fused_plain_mt16_cc_kernel matmul_fused_gelu_mt16_cc_kernel
+    matmul_fused_resid_mt16_cc_kernel matmul_fused_plain_narrow_cc_kernel
+    matmul_fused_gelu_narrow_cc_kernel matmul_fused_resid_narrow_cc_kernel)
 set(_gpt2_mm_arm_defs
     MATMUL_MT16_ELF="${matmul_shared_mt16_cc_kernel_ELF}"
     MATMUL_NARROW_ELF="${matmul_narrow_cc_kernel_ELF}"
@@ -60,7 +63,13 @@ set(_gpt2_mm_arm_defs
     MATMUL_FUSED_PLAIN_SHADOW_ELF="${matmul_fused_plain_shadow_cc_kernel_ELF}"
     MATMUL_FUSED_GELU_SHADOW_ELF="${matmul_fused_gelu_shadow_cc_kernel_ELF}"
     MATMUL_FUSED_RESID_SHADOW_ELF="${matmul_fused_resid_shadow_cc_kernel_ELF}"
-    MATMUL_MT16_SHADOW_ELF="${matmul_shared_mt16_shadow_cc_kernel_ELF}")
+    MATMUL_MT16_SHADOW_ELF="${matmul_shared_mt16_shadow_cc_kernel_ELF}"
+    MATMUL_FUSED_PLAIN_MT16_ELF="${matmul_fused_plain_mt16_cc_kernel_ELF}"
+    MATMUL_FUSED_GELU_MT16_ELF="${matmul_fused_gelu_mt16_cc_kernel_ELF}"
+    MATMUL_FUSED_RESID_MT16_ELF="${matmul_fused_resid_mt16_cc_kernel_ELF}"
+    MATMUL_FUSED_PLAIN_NARROW_ELF="${matmul_fused_plain_narrow_cc_kernel_ELF}"
+    MATMUL_FUSED_GELU_NARROW_ELF="${matmul_fused_gelu_narrow_cc_kernel_ELF}"
+    MATMUL_FUSED_RESID_NARROW_ELF="${matmul_fused_resid_narrow_cc_kernel_ELF}")
 
 # Availability guard, shared by every bench below: set <outvar> FALSE (and say
 # which target is missing) if any listed kernel target was not built. A
@@ -98,7 +107,7 @@ set(_gpt2_chain_kernels
     layernorm_full_cc_kernel attention_head_cc_kernel matmul_shared_cc_kernel
     requant_epilog_plain_cc_kernel requant_epilog_gelu_cc_kernel resid_add16_cc_kernel
     matmul_fused_plain_cc_kernel matmul_fused_gelu_cc_kernel matmul_fused_resid_cc_kernel
-    softmax_causal_cc_kernel attn_ctx_epilog_cc_kernel
+    softmax_causal_cc_kernel attn_ctx_epilog_cc_kernel layernorm_split_cc_kernel
     ${_gpt2_mm_arm_kernels})
 set(_gpt2_chain_defs
     LAYERNORM_FULL_ELF="${layernorm_full_cc_kernel_ELF}"
@@ -112,6 +121,7 @@ set(_gpt2_chain_defs
     MATMUL_FUSED_RESID_ELF="${matmul_fused_resid_cc_kernel_ELF}"
     SOFTMAX_CAUSAL_ELF="${softmax_causal_cc_kernel_ELF}"
     ATTN_CTX_EPILOG_ELF="${attn_ctx_epilog_cc_kernel_ELF}"
+    LAYERNORM_SPLIT_ELF="${layernorm_split_cc_kernel_ELF}"
     ${_gpt2_mm_arm_defs}
     SFU_IMAGE_PATH="${CMAKE_SOURCE_DIR}/tests/common/sfu_gpt2_image.bin"
     GPT2_ARTIFACTS_DIR="${_gpt2_artifacts_dir}")
@@ -123,9 +133,11 @@ set(_gpt2_chain_defs
 set(_gpt2_attn_kernels attention_decode_cc_kernel)
 set(_gpt2_attn_defs ATTENTION_DECODE_ELF="${attention_decode_cc_kernel_ELF}")
 
-set(_gpt2_synth_kernels layernorm_full_synth_cc_kernel resid_add16_synth_cc_kernel)
+set(_gpt2_synth_kernels layernorm_full_synth_cc_kernel resid_add16_synth_cc_kernel
+    layernorm_split_synth_cc_kernel)
 set(_gpt2_synth_defs
     LAYERNORM_FULL_SYNTH_ELF="${layernorm_full_synth_cc_kernel_ELF}"
+    LAYERNORM_SPLIT_SYNTH_ELF="${layernorm_split_synth_cc_kernel_ELF}"
     RESID_ADD16_SYNTH_ELF="${resid_add16_synth_cc_kernel_ELF}")
 
 set(_gpt2_decode_needed ${_gpt2_chain_kernels} ${_gpt2_synth_kernels})
@@ -301,6 +313,17 @@ if(_gpt2_dbatch_ok)
              --batch 4 --num-sms=2)
     add_test(NAME gpt2_decode_batch_synth_b4_sms6 COMMAND gpt2_decode_batch_cc_bench
              --batch 4 --num-sms=6)
+    # The fused narrow-M projections store only the live rows (arg3's M = B):
+    # an odd B on the fixed backend's data-parallel MM_MT16 builds, and B = 2
+    # on hbm_f2's warp-specialized matmul_narrow builds, which also takes the
+    # split-row LayerNorm at two rows.
+    add_test(NAME gpt2_decode_batch_synth_b3 COMMAND gpt2_decode_batch_cc_bench --batch 3)
+    # The unfused chain (GPT2_NO_FUSE=1): the one-row requant / GELU / residual
+    # launches and the int8-delta stage gates the fused projections skip.
+    add_test(NAME gpt2_decode_batch_synth_unfused COMMAND gpt2_decode_batch_cc_bench --batch 4)
+    set_tests_properties(gpt2_decode_batch_synth_unfused PROPERTIES ENVIRONMENT GPT2_NO_FUSE=1)
+    add_test(NAME gpt2_decode_batch_synth_b2_hbm_sms2 COMMAND gpt2_decode_batch_cc_bench
+             --batch 2 --num-sms=2 --memory-backend=hbm_f2)
     # Attention-arm A/B. The three entries above take the shape-aware default
     # (batched at B >= 2); this one forces the v1 LOOPED arm so it stays
     # exercised as the bit-exactness oracle.

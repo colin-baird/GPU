@@ -40,8 +40,10 @@
 //
 // PAD-ROW INVARIANT. The matmul A-staging buffers are M-padded (64 rows for the
 // classic build, of which the narrow-M build reads 16). Rows B..63 are zeroed ONCE
-// at init by the caller and the elementwise kernels never touch them — their
-// fixed-wave loops guard `row < rows` with the launch-supplied rows == B. Pad rows are
+// at init by the caller and neither the elementwise kernels nor the fused
+// projections touch them — the elementwise loops guard `row < rows` with the
+// launch-supplied rows == B, and the fused epilogs store only arg3's live rows
+// (== B). Pad rows are
 // therefore a CYCLE concern, not a correctness one: each matmul output row is
 // independent, so anything left in A rows >= B pollutes only C rows >= B, which
 // nobody reads.
@@ -87,6 +89,7 @@
 #include "gpu_memory_map.h"
 #include "requant_epilog_params.h"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <stdexcept>
@@ -117,6 +120,9 @@
 #ifndef RESID_ADD16_ELF
 #define RESID_ADD16_ELF "resid_add16_cc_kernel.elf"
 #endif
+#ifndef LAYERNORM_SPLIT_ELF
+#define LAYERNORM_SPLIT_ELF "layernorm_split_cc_kernel.elf"
+#endif
 // The decode attention kernel (the elementwise stages reuse the block-stage ELFs
 // above at any row count -- the count is a launch argument).
 #ifndef ATTENTION_DECODE_ELF
@@ -128,6 +134,9 @@
 #endif
 #ifndef RESID_ADD16_SYNTH_ELF
 #define RESID_ADD16_SYNTH_ELF "resid_add16_synth_cc_kernel.elf"
+#endif
+#ifndef LAYERNORM_SPLIT_SYNTH_ELF
+#define LAYERNORM_SPLIT_SYNTH_ELF "layernorm_split_synth_cc_kernel.elf"
 #endif
 #ifndef ATTENTION_DECODE_SYNTH_ELF
 #define ATTENTION_DECODE_SYNTH_ELF "attention_decode_synth_cc_kernel.elf"
@@ -238,7 +247,52 @@ struct RowElfs {
     std::string rq_plain;  // requant_epilog_plain
     std::string rq_gelu;   // requant_epilog_gelu
     std::string resid;     // resid_add16 (also drives the embedding add)
+    // layernorm_full's LN_SPLIT build: every warp of every SM on every row,
+    // the faster form up to kLnSplitMaxRows rows. Empty -> `ln` at every B.
+    std::string ln_split;
 };
+
+// Row counts up to which the LayerNorm stages take the split-row build. Its
+// rows run one after another, each a chain of two SM-wide reductions, while
+// the row-per-warp build runs rows in parallel across the warp grid, so the
+// split wins at one and two rows and loses from four (the layernorm_full_cc
+// bench's split/row-per-warp pair; numbers in resources/project_status.md).
+constexpr uint32_t kLnSplitMaxRows = 2u;
+
+// The narrow-M matmul slot and its fused-epilog builds, all of one shape: the
+// warp-specialized matmul_narrow.c build or the data-parallel MM_MT16 build,
+// as gpt2_prefill_chain.h matmul_elfs() resolves the backend. `fused_*` empty
+// -> the projections drain raw int32 and the one-row requant / GELU /
+// residual launches follow them.
+struct NarrowElfs {
+    std::string mm;
+    std::string fused_plain;   // MM_FUSE=1: qkv requant
+    std::string fused_gelu;    // MM_FUSE=2: fc1 GELU chain
+    std::string fused_resid;   // MM_FUSE=3: proj / fc2 requant + residual add
+    bool has_fused() const {
+        return !fused_plain.empty() && !fused_gelu.empty() && !fused_resid.empty();
+    }
+};
+inline NarrowElfs narrow_elfs(const Options& opt) {
+    const gpt2_chain::MatmulElfs mm = gpt2_chain::matmul_elfs(opt);
+    return {mm.narrow, mm.narrow_fused_plain, mm.narrow_fused_gelu, mm.narrow_fused_resid};
+}
+
+// True iff a decode step launches its projections on the narrow-M shape.
+inline bool decode_uses_narrow(const NarrowElfs& n, const Options& opt) {
+    return !n.mm.empty() && opt.num_warps >= 4u;
+}
+// True iff a decode step fuses the projections' epilogs into them. The int8
+// projection deltas are then never stored, so the per-layer "attn_out" and
+// "mlp_out" stage gates do not fire (kDecodeGatesPerLayerFused below).
+inline bool decode_fuses_epilogs(const NarrowElfs& n, const Options& opt) {
+    return decode_uses_narrow(n, opt) && n.has_fused() && gpt2_chain::fuse_epilogs_enabled();
+}
+// Stage gates a decode step fires per layer and stream: post_ln1, qkv, ctx,
+// attn_out, resid1, post_ln2, gelu, mlp_out, resid2 -- less the two deltas
+// when the epilogs are fused.
+constexpr uint32_t kDecodeGatesPerLayer = 9u;
+constexpr uint32_t kDecodeGatesPerLayerFused = 7u;
 
 // The ELF set for a batched decode step: the B-invariant matmul / attention
 // builds plus a row-count-keyed table of elementwise sets. Row counts are a
@@ -246,10 +300,9 @@ struct RowElfs {
 // configuration error, never a silent fallback to a differently-shaped kernel.
 struct BatchElfs {
     std::string matmul;         // matmul_shared (classic, M padded to 64; fallback)
-    std::string matmul_narrow;  // the NARROW-M build the caller resolved
-                                // (gpt2_prefill_chain.h matmul_elfs().narrow):
-                                // 4-warp launches, M padded to 16. Empty ->
-                                // classic `matmul` path.
+    NarrowElfs matmul_narrow;   // the NARROW-M builds the caller resolved
+                                // (narrow_elfs()): 4-warp launches, M padded
+                                // to 16. Empty `mm` -> classic `matmul` path.
     std::string attn_decode;  // attention_decode (all heads, one layer, one stream)
     // ATTENTION ARM. The looped arm above issues B sequential per-stream
     // launches; the AD_BATCHED build
@@ -397,20 +450,41 @@ inline std::vector<uint32_t> run_decode_step_batched(
     // data-parallel MM_MT16 oracle tiles as a 1x4 output grid there. INVARIANT
     // IN B — this is the launch batching leaves untouched, and the reason
     // batching is free for the matmul class.
-    const bool narrow = !e.matmul_narrow.empty() && opt.num_warps >= 4u;
-    const std::string& mm_elf = narrow ? e.matmul_narrow : e.matmul;
+    const bool narrow = decode_uses_narrow(e.matmul_narrow, opt);
+    const std::string& mm_elf = narrow ? e.matmul_narrow.mm : e.matmul;
     const uint32_t m_pad = narrow ? kMPadNarrow : kMPad;
-    auto do_matmul = [&](uint32_t a, uint32_t w, uint32_t c_buf, uint32_t n, uint32_t k,
-                         const char* stage) {
-        // The warp count is the narrow shape's only per-launch override: its
-        // staging map fits the default scratchpad, a machine parameter no
-        // launch may raise.
+    // One launch with the chain's warp grid, or a narrow-M build's 4. The warp
+    // count is the narrow shape's only per-launch override: its staging map
+    // fits the default scratchpad, a machine parameter no launch may raise.
+    auto launch_at = [&](bool four_warps, const std::string& elf,
+                         const std::array<uint32_t, 6>& args, const char* stage) {
         const uint32_t chain_warps = config.num_warps;
-        if (narrow) config.num_warps = 4u;
-        do_launch(model, config, mm_elf, {a, w, c_buf, m_pad, n, k},
-                  opt.max_cycles, Cls::Matmul, agg, stage);
+        if (four_warps) config.num_warps = 4u;
+        do_launch(model, config, elf, args, opt.max_cycles, Cls::Matmul, agg, stage);
         config.num_warps = chain_warps;
     };
+    auto do_matmul = [&](uint32_t a, uint32_t w, uint32_t c_buf, uint32_t n, uint32_t k,
+                         const char* stage) {
+        launch_at(narrow, mm_elf, {a, w, c_buf, m_pad, n, k}, stage);
+    };
+
+    // FUSED PROJECTIONS. The narrow-M fused builds apply the requant / GELU /
+    // requant+residual epilog to their own TMEM readback and store only the
+    // live rows (arg3's M = n_stream), so each projection writes its finished
+    // activation row directly and the one-row elementwise launches drop out.
+    // The param block reuses rq_params.
+    const bool fused = decode_fuses_epilogs(e.matmul_narrow, opt);
+    auto do_fused = [&](const std::string& elf, uint32_t a, uint32_t w, uint32_t n, uint32_t k,
+                        uint32_t sa, uint32_t sb, const char* stage) {
+        launch_at(true, elf, {a, w, b.rq_params, gpt2_chain::mmf_pack(n_stream, sa, sb), n, k},
+                  stage);
+    };
+    using gpt2_chain::mmf_shift_hi;
+    using gpt2_chain::mmf_shift_lo;
+    using gpt2_chain::write_mmf_params;
+    // LayerNorm build for this batch size (kLnSplitMaxRows).
+    const std::string& ln_elf =
+        (!re.ln_split.empty() && n_stream <= kLnSplitMaxRows) ? re.ln_split : re.ln;
 
     // Batched-attention params words [4..7] are step-invariant (geometry, not
     // per-layer constants), so they are written once here rather than per layer.
@@ -471,18 +545,25 @@ inline std::vector<uint32_t> run_decode_step_batched(
         const std::string p = "blk" + std::to_string(L) + ".";
 
         // ln1: resid_cur(i16) -> post_ln rows 0..B-1 (i8)
-        do_launch(model, config, re.ln,
+        do_launch(model, config, ln_elf,
                   {b.resid_cur, b.post_ln, lr.ln1_mln, lr.ln1_bq,
                    gpt2_rows::ln_arg4(lr.ln1_s, n_stream), lr.ln1_eps},
                   opt.max_cycles, Cls::LN, agg, "ln1");
         fire(p + "post_ln1", b.post_ln, C, C, 1);
 
-        // qkv matmul (B-invariant): post_ln . qkvW -> qkvC(i32); B-row requant
-        do_matmul(b.post_ln, lr.qkv_wt, b.qkvC, QKV_N, C, "qkv matmul");
-        write_rq(lr.qkv_bias, lr.qkv_m, 0);
-        do_launch(model, config, re.rq_plain,
-                  {b.qkvC, b.qkv, b.rq_params, QKV_N, lr.qkv_s, n_stream},
-                  opt.max_cycles, Cls::Epilog, agg, "qkv requant");
+        if (fused) {
+            // fused qkv matmul+requant (B-invariant): post_ln . qkvW -> qkv(i8)
+            write_mmf_params(mem, b.rq_params, b.qkv, lr.qkv_bias, lr.qkv_m, 0, 0, 0, 0);
+            do_fused(e.matmul_narrow.fused_plain, b.post_ln, lr.qkv_wt, QKV_N, C,
+                     mmf_shift_hi(lr.qkv_s, "qkv_s"), 0, "qkv matmul+requant");
+        } else {
+            // qkv matmul (B-invariant): post_ln . qkvW -> qkvC(i32); B-row requant
+            do_matmul(b.post_ln, lr.qkv_wt, b.qkvC, QKV_N, C, "qkv matmul");
+            write_rq(lr.qkv_bias, lr.qkv_m, 0);
+            do_launch(model, config, re.rq_plain,
+                      {b.qkvC, b.qkv, b.rq_params, QKV_N, lr.qkv_s, n_stream},
+                      opt.max_cycles, Cls::Epilog, agg, "qkv requant");
+        }
         fire(p + "qkv", b.qkv, QKV_N, QKV_N, 1);
 
         // append each stream's fed-token K/V (this layer) at cache position t_prev
@@ -533,33 +614,50 @@ inline std::vector<uint32_t> run_decode_step_batched(
         }
         fire(p + "ctx", b.ctx, C, C, 1);
 
-        // proj matmul (B-invariant): ctx . projW -> projC(i32); B-row requant
-        do_matmul(b.ctx, lr.proj_wt, b.projC, C, C, "proj matmul");
-        write_rq(lr.proj_bias, lr.proj_m, 0);
-        do_launch(model, config, re.rq_plain,
-                  {b.projC, b.attn_out, b.rq_params, C, lr.proj_s, n_stream},
-                  opt.max_cycles, Cls::Epilog, agg, "proj requant");
-        fire(p + "attn_out", b.attn_out, C, C, 1);
+        if (fused) {
+            // fused proj matmul+requant+resid1 (B-invariant): ctx . projW (+
+            // resid_cur carry) -> resid1(i16); the int8 delta is not stored
+            write_mmf_params(mem, b.rq_params, b.resid1, lr.proj_bias, lr.proj_m, 0,
+                             b.resid_cur, lr.resid1_m16h, lr.resid1_m16a);
+            do_fused(e.matmul_narrow.fused_resid, b.ctx, lr.proj_wt, C, C,
+                     mmf_shift_hi(lr.proj_s, "proj_s"),
+                     mmf_shift_lo(lr.resid1_s16, "resid1_s16"), "proj matmul+requant+resid1");
+        } else {
+            // proj matmul (B-invariant): ctx . projW -> projC(i32); B-row requant
+            do_matmul(b.ctx, lr.proj_wt, b.projC, C, C, "proj matmul");
+            write_rq(lr.proj_bias, lr.proj_m, 0);
+            do_launch(model, config, re.rq_plain,
+                      {b.projC, b.attn_out, b.rq_params, C, lr.proj_s, n_stream},
+                      opt.max_cycles, Cls::Epilog, agg, "proj requant");
+            fire(p + "attn_out", b.attn_out, C, C, 1);
 
-        // resid add 1: resid_cur + attn_out -> resid1(i16)
-        do_launch(model, config, re.resid,
-                  {b.resid_cur, b.attn_out, b.resid1, static_cast<uint32_t>(lr.resid1_m16h),
-                   static_cast<uint32_t>(lr.resid1_m16a),
-                   gpt2_rows::ra_arg5(lr.resid1_s16, n_stream)},
-                  opt.max_cycles, Cls::Resid, agg, "resid1");
+            // resid add 1: resid_cur + attn_out -> resid1(i16)
+            do_launch(model, config, re.resid,
+                      {b.resid_cur, b.attn_out, b.resid1, static_cast<uint32_t>(lr.resid1_m16h),
+                       static_cast<uint32_t>(lr.resid1_m16a),
+                       gpt2_rows::ra_arg5(lr.resid1_s16, n_stream)},
+                      opt.max_cycles, Cls::Resid, agg, "resid1");
+        }
         fire(p + "resid1", b.resid1, C, C, 2);
 
         // ln2: resid1(i16) -> post_ln rows 0..B-1 (i8)
-        do_launch(model, config, re.ln,
+        do_launch(model, config, ln_elf,
                   {b.resid1, b.post_ln, lr.ln2_mln, lr.ln2_bq,
                    gpt2_rows::ln_arg4(lr.ln2_s, n_stream), lr.ln2_eps},
                   opt.max_cycles, Cls::LN, agg, "ln2");
         fire(p + "post_ln2", b.post_ln, C, C, 1);
 
-        // fc1 matmul (B-invariant): post_ln . fc1W -> fc1C(i32); B-row GELU requant
-        do_matmul(b.post_ln, lr.fc1_wt, b.fc1C, FF, C, "fc1 matmul");
-        write_rq(lr.fc1_bias, lr.fc1_m, lr.gelu_m);
-        {
+        if (fused) {
+            // fused fc1 matmul+GELU chain (B-invariant): post_ln . fc1W -> gelu(i8)
+            write_mmf_params(mem, b.rq_params, b.gelu, lr.fc1_bias, lr.fc1_m, lr.gelu_m, 0, 0,
+                             0);
+            do_fused(e.matmul_narrow.fused_gelu, b.post_ln, lr.fc1_wt, FF, C,
+                     mmf_shift_lo(lr.fc1_s, "fc1_s"), mmf_shift_hi(lr.gelu_s, "gelu_s"),
+                     "fc1 matmul+gelu");
+        } else {
+            // fc1 matmul (B-invariant): post_ln . fc1W -> fc1C(i32); B-row GELU requant
+            do_matmul(b.post_ln, lr.fc1_wt, b.fc1C, FF, C, "fc1 matmul");
+            write_rq(lr.fc1_bias, lr.fc1_m, lr.gelu_m);
             const uint32_t shifts = lr.fc1_s | (lr.gelu_s << 16);
             do_launch(model, config, re.rq_gelu,
                       {b.fc1C, b.gelu, b.rq_params, FF, shifts, n_stream},
@@ -567,25 +665,36 @@ inline std::vector<uint32_t> run_decode_step_batched(
         }
         fire(p + "gelu", b.gelu, FF, FF, 1);
 
-        // fc2 matmul (B-invariant): gelu . fc2W -> fc2C(i32); B-row requant
-        do_matmul(b.gelu, lr.fc2_wt, b.fc2C, C, FF, "fc2 matmul");
-        write_rq(lr.fc2_bias, lr.fc2_m, 0);
-        do_launch(model, config, re.rq_plain,
-                  {b.fc2C, b.mlp_out, b.rq_params, C, lr.fc2_s, n_stream},
-                  opt.max_cycles, Cls::Epilog, agg, "fc2 requant");
-        fire(p + "mlp_out", b.mlp_out, C, C, 1);
+        if (fused) {
+            // fused fc2 matmul+requant+resid2 (B-invariant): gelu . fc2W (+ resid1
+            // carry) -> resid_cur(i16) [next layer input]; the int8 delta is not
+            // stored
+            write_mmf_params(mem, b.rq_params, b.resid_cur, lr.fc2_bias, lr.fc2_m, 0,
+                             b.resid1, lr.resid2_m16h, lr.resid2_m16a);
+            do_fused(e.matmul_narrow.fused_resid, b.gelu, lr.fc2_wt, C, FF,
+                     mmf_shift_hi(lr.fc2_s, "fc2_s"),
+                     mmf_shift_lo(lr.resid2_s16, "resid2_s16"), "fc2 matmul+requant+resid2");
+        } else {
+            // fc2 matmul (B-invariant): gelu . fc2W -> fc2C(i32); B-row requant
+            do_matmul(b.gelu, lr.fc2_wt, b.fc2C, C, FF, "fc2 matmul");
+            write_rq(lr.fc2_bias, lr.fc2_m, 0);
+            do_launch(model, config, re.rq_plain,
+                      {b.fc2C, b.mlp_out, b.rq_params, C, lr.fc2_s, n_stream},
+                      opt.max_cycles, Cls::Epilog, agg, "fc2 requant");
+            fire(p + "mlp_out", b.mlp_out, C, C, 1);
 
-        // resid add 2: resid1 + mlp_out -> resid_cur(i16) [next layer input]
-        do_launch(model, config, re.resid,
-                  {b.resid1, b.mlp_out, b.resid_cur, static_cast<uint32_t>(lr.resid2_m16h),
-                   static_cast<uint32_t>(lr.resid2_m16a),
-                   gpt2_rows::ra_arg5(lr.resid2_s16, n_stream)},
-                  opt.max_cycles, Cls::Resid, agg, "resid2");
+            // resid add 2: resid1 + mlp_out -> resid_cur(i16) [next layer input]
+            do_launch(model, config, re.resid,
+                      {b.resid1, b.mlp_out, b.resid_cur, static_cast<uint32_t>(lr.resid2_m16h),
+                       static_cast<uint32_t>(lr.resid2_m16a),
+                       gpt2_rows::ra_arg5(lr.resid2_s16, n_stream)},
+                      opt.max_cycles, Cls::Resid, agg, "resid2");
+        }
         fire(p + "resid2", b.resid_cur, C, C, 2);
     }
 
     // ---- ln_f + lm_head ----------------------------------------------------
-    do_launch(model, config, re.ln,
+    do_launch(model, config, ln_elf,
               {b.resid_cur, b.lnf, M.lnf_mln, M.lnf_bq,
                gpt2_rows::ln_arg4(M.lnf_s, n_stream), M.lnf_eps},
               opt.max_cycles, Cls::LN, agg, "ln_f");

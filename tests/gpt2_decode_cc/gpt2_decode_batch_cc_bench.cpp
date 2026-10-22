@@ -544,10 +544,10 @@ int run_real(const Options& opt, const BatchOptions& bo) {
     // The elementwise stages take their row count at launch, so ONE ELF set
     // serves every B.
     const RowElfs rows{LAYERNORM_FULL_ELF, REQUANT_PLAIN_ELF, REQUANT_GELU_ELF,
-                       RESID_ADD16_ELF};
+                       RESID_ADD16_ELF, LAYERNORM_SPLIT_ELF};
     const bool batched_attn = use_batched_attention(bo, B);
     const BatchElfs be{MATMUL_SHARED_ELF,
-                       gpt2_chain::matmul_elfs(opt).narrow,
+                       gpt2_decode_batch::narrow_elfs(opt),
                        ATTENTION_DECODE_ELF,
                        ATTENTION_DECODE_BATCH_ELF,
                        batched_attn,
@@ -799,10 +799,10 @@ int run_synth(const Options& opt, const BatchOptions& bo) {
     // Synth-width LN/resid builds; requant's column count is a runtime kernel
     // arg, so the real-width ELFs serve this width too.
     const RowElfs rows{LAYERNORM_FULL_SYNTH_ELF, REQUANT_PLAIN_ELF, REQUANT_GELU_ELF,
-                       RESID_ADD16_SYNTH_ELF};
+                       RESID_ADD16_SYNTH_ELF, LAYERNORM_SPLIT_SYNTH_ELF};
     const bool batched_attn = use_batched_attention(bo, B);
     const BatchElfs be{MATMUL_SHARED_ELF,
-                       gpt2_chain::matmul_elfs(opt).narrow,
+                       gpt2_decode_batch::narrow_elfs(opt),
                        ATTENTION_DECODE_SYNTH_ELF,
                        ATTENTION_DECODE_BATCH_SYNTH_ELF,
                        batched_attn,

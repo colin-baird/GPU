@@ -165,8 +165,10 @@
  *   0 raw int32 C store (classic)     1 fused PLAIN requant -> int8
  *   2 fused GELU chain -> int8        3 fused requant + resid_add16 -> int16
  * In fused modes arg2 is the param-block base (not c_base) and arg3 packs
- * M | sA<<16 | sB<<24 so the shift amounts stay warp-uniform-provable. Both
- * execution shapes support every MM_FUSE mode.
+ * M | sA<<16 | sB<<24 so the shift amounts stay warp-uniform-provable. Every
+ * execution shape supports every MM_FUSE mode. At the MM_MT16 geometry M is
+ * the LIVE row count and need not be a multiple of 16: the walk covers
+ * ceil(M/16) SM tiles and the fused epilog stores only rows < M.
  * The remaining macros name an execution shape or a variant of one. Each is
  * owned by exactly one kernel file, and this header branches on them only
  * where a contract the two shapes share genuinely differs.
@@ -175,7 +177,8 @@
  * body. Used for narrow-M shapes (the last-token-only lm_head) where 64-row
  * padding wastes the tensor array. In matmul_legacy.c it halves the per-warp
  * sub-tile to 16(M)x32(N), so the SM tile becomes 16*m_bands x 128,
- * M % (16*m_bands) == 0, and the hot staging paths require num_warps >= 4
+ * M % (16*m_bands) == 0 (unfused; see the live M above), and the hot staging
+ * paths require num_warps >= 4
  * (host contract). matmul_narrow.c sets it together with MM_WARP_SPEC to give
  * the role-split shape that same 16x128 SM tile.
  * MM_SIMT_STAGE=1 (matmul_legacy.c) restores the pre-copy-engine cooperative
@@ -937,11 +940,27 @@ GPU_NOINLINE void mm_epilog_fused(uint32_t params, uint32_t row0, uint32_t col0,
 } while (0)
 #endif
     MM_EPILOG_DRAIN();
+#if MM_MT16
+    /* LIVE-ROW BOUND (the narrow-M geometry). Here m_pack's M field is the
+     * LIVE row count, which may be smaller than the 16-row sub-tile (a decode
+     * step's B streams): rows at or past it are padding, so they are neither
+     * computed nor stored and the output buffer's pad rows stay untouched.
+     * `live` is warp-uniform (row0 and m_pack both are), so every row guard
+     * is a uniform branch. A sub-tile whose origin is already past M (the
+     * second M band of an 8-warp grid) has no live rows. */
+    const uint32_t m_live = m_pack & MMF_M_MASK;
+    const uint32_t live = gpu_select((uint32_t)(m_live > row0), m_live - row0, 0u);
+#define MMF_ROW(R) do { if ((R) < live) { MMF_ONE(R); } } while (0)
+    MMF_ROW(0);  MMF_ROW(1);  MMF_ROW(2);  MMF_ROW(3);
+    MMF_ROW(4);  MMF_ROW(5);  MMF_ROW(6);  MMF_ROW(7);
+    MMF_ROW(8);  MMF_ROW(9);  MMF_ROW(10); MMF_ROW(11);
+    MMF_ROW(12); MMF_ROW(13); MMF_ROW(14); MMF_ROW(15);
+#undef MMF_ROW
+#else
     MMF_ONE(0);  MMF_ONE(1);  MMF_ONE(2);  MMF_ONE(3);
     MMF_ONE(4);  MMF_ONE(5);  MMF_ONE(6);  MMF_ONE(7);
     MMF_ONE(8);  MMF_ONE(9);  MMF_ONE(10); MMF_ONE(11);
     MMF_ONE(12); MMF_ONE(13); MMF_ONE(14); MMF_ONE(15);
-#if !MM_MT16
     MMF_ONE(16); MMF_ONE(17); MMF_ONE(18); MMF_ONE(19);
     MMF_ONE(20); MMF_ONE(21); MMF_ONE(22); MMF_ONE(23);
     MMF_ONE(24); MMF_ONE(25); MMF_ONE(26); MMF_ONE(27);

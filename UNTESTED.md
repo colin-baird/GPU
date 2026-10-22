@@ -15,6 +15,15 @@ Changes that passed regression but have not yet received targeted test coverage.
 
 ## Entries
 
+### Fused-epilog narrow-M matmul builds: the live-row bound has no matmul-level test
+
+- **Date:** 2026-10-22
+- **Commit:** (this change)
+- **What changed:** `mm_common.h`'s fused epilog, at the MM_MT16 geometry, takes arg3's M as the live row count and stores only rows below it; `matmul_narrow.c` composes with every `MM_FUSE` mode; six builds ship (`matmul_fused_{plain,gelu,resid}_{mt16,narrow}_cc_kernel`) and the decode step launches them for its four projections.
+- **Covered now:** end to end, bit-exact against the decode goldens, at live rows 1 (every single-stream decode gate, both narrow shapes, 1/2/6 SMs), 2 (`gpt2_decode_batch_synth_b2_hbm_sms2`, the warp-specialized shape; `gpt2_decode_batch_real_b_sms6`), 3 (`gpt2_decode_batch_synth_b3`), 4 and 16 (the batch benches), plus the batch bench's pad-row-zero check on `gelu`.
+- **Not covered:** `matmul_shared_cc_bench` has no fused mode, so no test checks a fused build's output against a matmul-level golden or checks that the pad rows of `Y` stay untouched for every mode; and the MM_MT16 fused builds at 8 warps (a second M band whose origin is past the live rows, which the bound returns zero rows for) are never launched by any caller.
+- **Test priority:** low (every shipped launch shape is gated bit-exact through the chains).
+
 ### Launch-state persistence (§6.6): `warp_scheduler`'s `tmem_base_q` clears on reset and launch; the simulator keeps TMEM and the scratchpad across launches and poisons the scratchpad — SYNTH-PENDING
 
 - **Date:** 2026-10-19

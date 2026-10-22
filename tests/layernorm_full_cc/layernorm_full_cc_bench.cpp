@@ -125,6 +125,10 @@ struct Options {
     std::string dramsim3_config_path;
     std::string trace_file_path;
     std::string artifacts_dir = GPT2_ARTIFACTS_DIR;
+    // --kernel-elf selects another build of the same source (the LN_SPLIT
+    // split-row build); --num-sms runs it on the lockstep multi-SM machine.
+    std::string kernel_elf = LAYERNORM_FULL_KERNEL_ELF;
+    uint32_t num_sms = 1;
 };
 
 void print_usage(const char* argv0) {
@@ -132,7 +136,8 @@ void print_usage(const char* argv0) {
               << " [--real] [--rows <N>] [--t1] [--num-warps=<1-" << MAX_WARPS
               << ">] [--memory-latency=<cycles>]\n"
               << "         [--max-cycles=<N>] [--json] [--memory-backend=<fixed|dramsim3>]\n"
-              << "         [--dramsim3-config-path=<file.ini>] [--artifacts-dir=<dir>]\n";
+              << "         [--dramsim3-config-path=<file.ini>] [--artifacts-dir=<dir>]\n"
+              << "         [--kernel-elf=<elf>] [--num-sms=<N>]\n";
 }
 
 uint32_t parse_u32(const std::string& value, const std::string& name) {
@@ -184,6 +189,10 @@ Options parse_options(int argc, char* argv[]) {
             options.trace_file_path = arg.substr(13);
         } else if (arg.rfind("--artifacts-dir=", 0) == 0) {
             options.artifacts_dir = arg.substr(16);
+        } else if (arg.rfind("--kernel-elf=", 0) == 0) {
+            options.kernel_elf = arg.substr(13);
+        } else if (arg.rfind("--num-sms=", 0) == 0) {
+            options.num_sms = parse_u32(arg.substr(10), "num-sms");
         } else {
             throw std::invalid_argument("unknown argument: " + arg);
         }
@@ -194,16 +203,10 @@ Options parse_options(int argc, char* argv[]) {
     if (options.rows == 0u) {
         throw std::invalid_argument("--rows must be >= 1");
     }
-    return options;
-}
-
-bool all_warps_inactive(const FunctionalModel& model, uint32_t num_warps) {
-    for (uint32_t warp = 0; warp < num_warps; ++warp) {
-        if (model.is_warp_active(warp)) {
-            return false;
-        }
+    if (options.num_sms == 0u) {
+        throw std::invalid_argument("--num-sms must be >= 1");
     }
-    return true;
+    return options;
 }
 
 // --- deterministic synthetic inputs -----------------------------------------
@@ -322,7 +325,7 @@ int run_synthetic(const Options& options) {
     // --rows N (and its --t1 alias) sets the RUNTIME token count passed in the
     // high half of arg4; the golden below is generated for the same count.
     const uint32_t tokens = options.rows;
-    const char* elf = LAYERNORM_FULL_KERNEL_ELF;
+    const std::string& elf = options.kernel_elf;
 
     // Build inputs + bit-exact golden.
     std::vector<int16_t> x(tokens * kDModel);
@@ -354,10 +357,10 @@ int run_synthetic(const Options& options) {
     config.kernel_args[3] = kSynBqBase;
     config.kernel_args[4] = ln_pack_arg4(kSynShift, tokens);
     config.kernel_args[5] = kSynEpsSsq;
+    config.num_sms = options.num_sms;
     config.validate();
 
     FunctionalModel model(config);
-    config.start_pc = load_program(model, elf);
 
     // Stage inputs (int16 x, int32 Mln/bq) into external memory.
     for (uint32_t i = 0; i < tokens * kDModel; ++i) {
@@ -371,22 +374,26 @@ int run_synthetic(const Options& options) {
         model.memory().write8(kSynYBase + i, 0);
     }
 
-    model.init_kernel(config);
     load_lookup_table(model, SFU_IMAGE_PATH);
 
-    Stats stats;
+    // run_launch runs one SM directly and several on the lockstep multi-SM
+    // machine; the check below covers the bytes every SM wrote.
     TimingTraceOptions trace_options{options.trace_file_path};
-    TimingModel timing(config, model, stats, trace_options);
-    timing.run(options.max_cycles);
+    const LaunchStep step{elf, config.kernel_args, options.max_cycles};
+    const LaunchResult result = run_launch(model, config, step, trace_options);
+    const Stats& stats = result.stats;
+    const uint64_t cycles = result.cycles;
+    const bool completed = result.completed;
+    const bool panicked = result.panicked;
 
-    if (!all_warps_inactive(model, config.num_warps)) {
+    if (!completed) {
         std::cerr << "layernorm_full: kernel did not complete within "
                   << options.max_cycles << " cycles\n";
         return kExitIncomplete;
     }
-    if (model.is_panicked()) {
-        std::cerr << "layernorm_full: kernel panicked at pc=0x" << std::hex
-                  << model.panic_pc() << " cause=" << std::dec << model.panic_cause() << "\n";
+    if (panicked) {
+        std::cerr << "layernorm_full: kernel panicked (SM 0 pc=0x" << std::hex
+                  << model.panic_pc() << " cause=" << std::dec << model.panic_cause() << ")\n";
         return kExitPanic;
     }
 
@@ -419,13 +426,16 @@ int run_synthetic(const Options& options) {
     }
 
     if (options.json_output) {
-        print_json(timing.cycle_count(), stats, config.num_warps, tokens);
+        print_json(cycles, stats, config.num_warps, tokens);
     } else {
         std::string label = "LayerNorm-full (C kernel_cc, synthetic)";
         if (tokens != kTokens) {
             label += " [rows=" + std::to_string(tokens) + "]";
         }
-        print_summary(label, options, timing.cycle_count(), stats, tokens);
+        if (options.num_sms > 1u) {
+            label += " [sms=" + std::to_string(options.num_sms) + "]";
+        }
+        print_summary(label, options, cycles, stats, tokens);
         const double total = static_cast<double>(tokens * kDModel);
         std::cout << "  output health: railed " << railed << " ("
                   << (100.0 * railed / total) << "%), zeros " << zeros << " ("
@@ -474,6 +484,7 @@ int run_real(const Options& options) {
     config.external_memory_latency_cycles = options.memory_latency;
     config.memory_backend = options.memory_backend;
     config.dramsim3_config_path = options.dramsim3_config_path;
+    config.num_sms = options.num_sms;
     config.validate();
 
     const uint32_t x_base = GPT2_SCRATCH_BASE;
@@ -500,7 +511,7 @@ int run_real(const Options& options) {
     }
     load_lookup_table(model, SFU_IMAGE_PATH);
 
-    LaunchStep step{LAYERNORM_FULL_KERNEL_ELF,
+    LaunchStep step{options.kernel_elf,
                     {x_base, y_base, mln_base, bq_base,
                      ln_pack_arg4(shift_s, kTokens), eps_ssq},
                     options.max_cycles};
