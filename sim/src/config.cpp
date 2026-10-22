@@ -130,10 +130,10 @@ uint32_t ideal_ldst_interval_env_default() {
     return static_cast<uint32_t>(parsed);
 }
 
-uint32_t hbm_dram_threads_env_default() {
-    // Environment seed for SimConfig::hbm_dram_threads. Unset, unparsable,
-    // or out of range => 4, where the engine's speedup levels off.
-    const char* value = std::getenv("GPU_SIM_HBM_DRAM_THREADS");
+uint32_t sim_threads_env_default() {
+    // Environment seed for SimConfig::sim_threads. Unset, unparsable, or out
+    // of range => 4.
+    const char* value = std::getenv("GPU_SIM_THREADS");
     if (value == nullptr || value[0] == '\0') return 4;
     char* end = nullptr;
     const unsigned long parsed = std::strtoul(value, &end, 10);
@@ -477,8 +477,8 @@ void SimConfig::validate() const {
         throw std::invalid_argument(
             "hbm_dram_channels must be a power of two in [1, 32]");
     }
-    if (hbm_dram_threads < 1 || hbm_dram_threads > 32) {
-        throw std::invalid_argument("hbm_dram_threads must be in [1, 32]");
+    if (sim_threads < 1 || sim_threads > 32) {
+        throw std::invalid_argument("sim_threads must be in [1, 32]");
     }
     if (hbm_reg_slice_axi > 1) {
         throw std::invalid_argument("hbm_reg_slice_axi must be 0 or 1");
@@ -700,7 +700,7 @@ SimConfig SimConfig::from_json(const std::string& path) {
         else if (key == "hbm_channels_per_sm") config.hbm_channels_per_sm = num;
         else if (key == "hbm_ch_sel_lsb") config.hbm_ch_sel_lsb = num;
         else if (key == "hbm_dram_channels") config.hbm_dram_channels = num;
-        else if (key == "hbm_dram_threads") config.hbm_dram_threads = num;
+        else if (key == "sim_threads") config.sim_threads = num;
         else if (key == "hbm_reg_slice_axi") config.hbm_reg_slice_axi = num;
         else if (key == "hbm_bridge_ar_depth") config.hbm_bridge_ar_depth = num;
         else if (key == "hbm_bridge_aw_depth") config.hbm_bridge_aw_depth = num;
@@ -894,7 +894,7 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
             {"hbm_channels_per_sm", &hbm_channels_per_sm},
             {"hbm_ch_sel_lsb", &hbm_ch_sel_lsb},
             {"hbm_dram_channels", &hbm_dram_channels},
-            {"hbm_dram_threads", &hbm_dram_threads},
+            {"sim_threads", &sim_threads},
             {"hbm_reg_slice_axi", &hbm_reg_slice_axi},
             {"hbm_bridge_ar_depth", &hbm_bridge_ar_depth},
             {"hbm_bridge_aw_depth", &hbm_bridge_aw_depth},

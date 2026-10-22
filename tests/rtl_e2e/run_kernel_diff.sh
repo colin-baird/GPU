@@ -12,7 +12,7 @@
 #   run_kernel_diff.sh --build-dir <dir> [--manifest <file>]
 #                      [--backend-a <name>] [--backend-b <name>]
 #                      [--extra-a <arg>]... [--extra-b <arg>]...
-#                      [--test <name>]... [--keep-temp]
+#                      [--test <name>]... [--compare-output] [--keep-temp]
 #
 # Defaults: --backend-a perf_sim, --backend-b rtl, the manifest beside this
 # script. Passing --backend-b perf_sim is SELF-CHECK mode: the same backend on
@@ -22,10 +22,20 @@
 # against itself under different flags -- e.g. perf_sim --functional-only, the
 # multi-SM epoch-rotation golden, against perf_sim's lockstep timing machine.
 #
+# --compare-output additionally requires each entry's whole runner output to
+# be byte-identical between the two sides: stdout apart from its `Wall time:`
+# line, and stderr. Meaningful only where both sides should print the same
+# thing -- one backend diffed against itself under a flag that must not
+# change any simulated quantity (e.g. --sim-threads=1 against
+# --sim-threads=4, where the cycle counts and every Stats line must agree
+# too, and under --trace every per-cycle trace line on stderr). With it, each
+# side's stdout and stderr are captured apart and the RESULT line carries
+# `output=<match|mismatch>`; a mismatch fails the entry.
+#
 # Output is machine-readable:
 #   RESULT name=<n> status=<pass|fail|missing> backend_a=<a> backend_b=<b> \
 #          regions=<N> mismatched=<N> cycles_a=<N|na> cycles_b=<N|na> \
-#          cycles_a_adj=<N|na> cycles_b_adj=<N|na>
+#          cycles_a_adj=<N|na> cycles_b_adj=<N|na> [output=<match|mismatch>]
 #   SUMMARY total=<N> passed=<N> failed=<N>
 # `cycles_*` is each backend's `Total cycles:`; `cycles_*_adj` is its
 # `Kernel cycles (launch to quiet):` line where the backend prints one (the
@@ -43,13 +53,14 @@ manifest=""
 backend_a="perf_sim"
 backend_b="rtl"
 keep_temp=0
+compare_output=0
 declare -a filters=()
 declare -a extra_a=() extra_b=()
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
-    sed -n '3,37p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '3,47p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -68,6 +79,7 @@ while [[ $# -gt 0 ]]; do
         --extra-b=*)  extra_b+=("${1#*=}"); shift ;;
         --test)       filters+=("$2"); shift 2 ;;
         --test=*)     filters+=("${1#*=}"); shift ;;
+        --compare-output) compare_output=1; shift ;;
         --keep-temp)  keep_temp=1; shift ;;
         -h|--help)    usage; exit 0 ;;
         *) echo "Error: unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -197,8 +209,13 @@ run_entry() {
             k=$((k + 1))
         done
         local out_file="${tmp_dir}/${name}.${side}.out"
+        local err_file="${tmp_dir}/${name}.${side}.err"
         local code=0
-        "${cmd[@]}" >"$out_file" 2>&1 || code=$?
+        if [[ "$compare_output" -eq 1 ]]; then
+            "${cmd[@]}" >"$out_file" 2>"$err_file" || code=$?
+        else
+            "${cmd[@]}" >"$out_file" 2>&1 || code=$?
+        fi
         codes+=("$code")
         outs+=("$out_file")
         local cyc adj
@@ -240,10 +257,35 @@ run_entry() {
         done
     fi
 
-    local status="pass"
-    if [[ "$mismatched" -ne 0 ]]; then status="fail"; fi
+    # The whole-output identity: stdout less its wall-clock line, then
+    # stderr, each the first differing line reported.
+    local output_field=""
+    if [[ "$compare_output" -eq 1 ]]; then
+        local output="match"
+        local pa="${tmp_dir}/${name}.a.cmp" pb="${tmp_dir}/${name}.b.cmp"
+        grep -v '^Wall time:' "${outs[0]}" >"$pa" || true
+        grep -v '^Wall time:' "${outs[1]}" >"$pb" || true
+        local stream fa fb
+        for stream in stdout stderr; do
+            if [[ "$stream" == "stdout" ]]; then
+                fa="$pa"; fb="$pb"
+            else
+                fa="${tmp_dir}/${name}.a.err"; fb="${tmp_dir}/${name}.b.err"
+            fi
+            if ! cmp -s "$fa" "$fb"; then
+                output="mismatch"
+                local first_line
+                first_line="$( { diff "$fa" "$fb" 2>&1 || true; } | sed -n '1,3p' | tr '\n' ' ')"
+                notes+=("${stream} differs: ${first_line}")
+            fi
+        done
+        output_field=" output=${output}"
+    fi
 
-    echo "RESULT name=${name} status=${status} backend_a=${backend_a} backend_b=${backend_b} regions=${regions} mismatched=${mismatched} cycles_a=${cycles[0]} cycles_b=${cycles[1]} cycles_a_adj=${cycles_adj[0]} cycles_b_adj=${cycles_adj[1]}"
+    local status="pass"
+    if [[ "$mismatched" -ne 0 || "$output_field" == " output=mismatch" ]]; then status="fail"; fi
+
+    echo "RESULT name=${name} status=${status} backend_a=${backend_a} backend_b=${backend_b} regions=${regions} mismatched=${mismatched} cycles_a=${cycles[0]} cycles_b=${cycles[1]} cycles_a_adj=${cycles_adj[0]} cycles_b_adj=${cycles_adj[1]}${output_field}"
 
     if [[ "$status" == "fail" ]]; then
         failed=$((failed + 1))
@@ -251,9 +293,11 @@ run_entry() {
         for n in "${notes[@]}"; do echo "  ${n}"; done
         echo "BEGIN_RAW name=${name} backend=${backend_a}"
         cat "${outs[0]}"
+        if [[ "$compare_output" -eq 1 ]]; then tail -n 40 "${tmp_dir}/${name}.a.err"; fi
         echo "END_RAW name=${name} backend=${backend_a}"
         echo "BEGIN_RAW name=${name} backend=${backend_b}"
         cat "${outs[1]}"
+        if [[ "$compare_output" -eq 1 ]]; then tail -n 40 "${tmp_dir}/${name}.b.err"; fi
         echo "END_RAW name=${name} backend=${backend_b}"
     else
         passed=$((passed + 1))

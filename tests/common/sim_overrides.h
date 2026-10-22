@@ -1,6 +1,7 @@
 // sim_overrides.h — the memory-path knobs a bench passes through to SimConfig
 // untouched, so every bench honours the `--hbm-*` family, `--mem-*`, the
-// clock flags and the hbm_f2 clock rule exactly as the runner does.
+// clock flags, `--sim-threads` and the hbm_f2 clock rule exactly as the
+// runner does.
 //
 // A bench's option parser keeps the flags it interprets itself (backend, ini
 // path, warp count, ...) and pushes every argument is_sim_override_arg()
@@ -20,7 +21,7 @@ namespace gpu_sim {
 inline bool is_sim_override_arg(const std::string& arg) {
     return arg.rfind("--fpga-clock-mhz=", 0) == 0 || arg.rfind("--hbm-", 0) == 0 ||
            arg.rfind("--mem-", 0) == 0 || arg.rfind("--dram-clock-mhz=", 0) == 0 ||
-           arg.rfind("--axi-clock-mhz=", 0) == 0;
+           arg.rfind("--axi-clock-mhz=", 0) == 0 || arg.rfind("--sim-threads=", 0) == 0;
 }
 
 // Apply the pass-through knobs (and the parsed backend) onto `config`.

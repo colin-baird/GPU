@@ -13,6 +13,7 @@ add_library(gpu_sim_lib
     src/config.cpp
     src/decoder.cpp
     src/elf_loader.cpp
+    src/sim_thread_pool.cpp
     src/stats.cpp
     src/functional/alu.cpp
     src/functional/functional_model.cpp
@@ -54,6 +55,9 @@ add_library(gpu_sim_lib
 )
 
 target_include_directories(gpu_sim_lib PUBLIC include)
+# SimThreadPool (src/sim_thread_pool.cpp).
+find_package(Threads REQUIRED)
+target_link_libraries(gpu_sim_lib PUBLIC Threads::Threads)
 target_compile_definitions(gpu_sim_lib PUBLIC GPU_MAX_WARPS=${GPU_MAX_WARPS})
 target_compile_definitions(gpu_sim_lib PUBLIC GPU_INSTR_MEM_BYTES=${GPU_INSTR_MEM_BYTES})
 
@@ -100,8 +104,6 @@ if(GPU_SIM_USE_DRAMSIM3)
     # hbm_dram_engine.cpp builds on DRAMSim3's internal controller headers,
     # which pull in its vendored ini and format headers.
     target_link_libraries(gpu_sim_lib PRIVATE inih format)
-    find_package(Threads REQUIRED)
-    target_link_libraries(gpu_sim_lib PUBLIC Threads::Threads)
     target_link_libraries(gpu_sim_lib PUBLIC dramsim3)
     target_compile_definitions(gpu_sim_lib PUBLIC GPU_SIM_USE_DRAMSIM3=1)
 endif()

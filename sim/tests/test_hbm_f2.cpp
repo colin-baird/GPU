@@ -1487,3 +1487,14 @@ TEST_CASE("HbmF2: lateral stall ticks reach each SM's Stats and its JSON",
           std::string::npos);
 }
 #endif
+
+TEST_CASE("HbmF2: the DRAM engine runs on one thread while the text trace is on",
+          "[hbm_f2][threads]") {
+    // The engine's thread count is the run's effective count, so a traced
+    // run never spreads the channel ticks either.
+    SimConfig c = hbm_config("axi_fixed", 1, "threads");
+    c.sim_threads = 6;
+    CHECK(HbmF2Params::from_config(c).sim_threads == 6u);
+    c.trace_enabled = true;
+    CHECK(HbmF2Params::from_config(c).sim_threads == 1u);
+}

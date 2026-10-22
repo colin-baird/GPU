@@ -1505,7 +1505,8 @@ TimingModel::RunStatus TimingModel::run_in_soc(uint64_t max_cycles) {
     slot.memory = mem_if_;
     slot.stats = &stats_;
     std::vector<MultiSmSlot> slots{slot};
-    MultiSmMachine machine(std::move(slots), config_.soc_link_stages);
+    MultiSmMachine machine(std::move(slots), config_.soc_link_stages,
+                           config_.effective_sim_threads());
     const MultiSmMachine::Status status = machine.run(max_cycles);
     cycle_ = machine.cycle_count();
     stats_.total_cycles = cycle_;

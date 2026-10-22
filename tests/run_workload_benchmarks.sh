@@ -178,10 +178,10 @@ if ! [[ "$jobs" =~ ^[0-9]+$ ]] || [[ "$jobs" -lt 1 ]]; then
     echo "--jobs must be a positive integer, got: ${jobs}" >&2
     exit 2
 fi
-# A concurrent sweep runs the hbm_f2 DRAM engine on one thread unless the
-# caller chose a count (SimConfig::hbm_dram_threads).
-if [[ "$jobs" -gt 1 && -z "${GPU_SIM_HBM_DRAM_THREADS:-}" ]]; then
-    export GPU_SIM_HBM_DRAM_THREADS=1
+# A concurrent sweep runs each simulation on one thread unless the caller
+# chose a count (SimConfig::sim_threads).
+if [[ "$jobs" -gt 1 && -z "${GPU_SIM_THREADS:-}" ]]; then
+    export GPU_SIM_THREADS=1
 fi
 
 # Per-benchmark stdout+stderr and exit status land in this scratch dir; the

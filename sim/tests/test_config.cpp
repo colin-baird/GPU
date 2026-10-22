@@ -463,97 +463,132 @@ TEST_CASE("num_ldst_units_env_default: honors a legal override and falls back "
 }
 
 // ---------------------------------------------------------------------------
-// hbm_dram_threads: the hbm_f2 DRAM engine's thread count, seeded from
-// GPU_SIM_HBM_DRAM_THREADS through the field's default initializer.
+// sim_threads: the simulation thread count, seeded from GPU_SIM_THREADS
+// through the field's default initializer.
 // ---------------------------------------------------------------------------
 
 namespace {
-constexpr const char* kHbmDramThreadsEnv = "GPU_SIM_HBM_DRAM_THREADS";
+constexpr const char* kSimThreadsEnv = "GPU_SIM_THREADS";
 }  // namespace
 
-TEST_CASE("hbm_dram_threads_env_default: unset and empty seed 4", "[config][env][hbm_f2]") {
+TEST_CASE("sim_threads_env_default: unset and empty seed 4", "[config][env][threads]") {
     {
-        ScopedEnv guard(kHbmDramThreadsEnv, nullptr);
-        CHECK(hbm_dram_threads_env_default() == 4u);
+        ScopedEnv guard(kSimThreadsEnv, nullptr);
+        CHECK(sim_threads_env_default() == 4u);
         SimConfig c;
-        CHECK(c.hbm_dram_threads == 4u);
+        CHECK(c.sim_threads == 4u);
         CHECK_NOTHROW(c.validate());
     }
     {
-        ScopedEnv guard(kHbmDramThreadsEnv, "");
-        CHECK(hbm_dram_threads_env_default() == 4u);
-        CHECK(SimConfig().hbm_dram_threads == 4u);
+        ScopedEnv guard(kSimThreadsEnv, "");
+        CHECK(sim_threads_env_default() == 4u);
+        CHECK(SimConfig().sim_threads == 4u);
     }
 }
 
-TEST_CASE("hbm_dram_threads_env_default: honors legal counts through the field's "
-          "initializer", "[config][env][hbm_f2]") {
+TEST_CASE("sim_threads_env_default: honors legal counts through the field's "
+          "initializer", "[config][env][threads]") {
     // `check` exports 1: a seed that ignored the variable would run the whole
     // regression on the multi-thread path.
     for (const char* v : {"1", "8", "32", "2"}) {
-        INFO("GPU_SIM_HBM_DRAM_THREADS=" << v);
-        ScopedEnv guard(kHbmDramThreadsEnv, v);
-        CHECK(hbm_dram_threads_env_default() == std::stoul(v));
+        INFO("GPU_SIM_THREADS=" << v);
+        ScopedEnv guard(kSimThreadsEnv, v);
+        CHECK(sim_threads_env_default() == std::stoul(v));
         SimConfig c;
-        CHECK(c.hbm_dram_threads == std::stoul(v));
+        CHECK(c.sim_threads == std::stoul(v));
         CHECK_NOTHROW(c.validate());
     }
 }
 
-TEST_CASE("hbm_dram_threads_env_default: zero, out-of-range and unparsable seeds fall "
-          "back to 4", "[config][env][hbm_f2]") {
+TEST_CASE("sim_threads_env_default: zero, out-of-range and unparsable seeds fall "
+          "back to 4", "[config][env][threads]") {
     // A fallback that let 0 or 33 through would construct a SimConfig that
     // validate() rejects, from the environment alone.
     for (const char* v : {"0", "33", "abc", "8x", "-1", "4294967300"}) {
-        INFO("GPU_SIM_HBM_DRAM_THREADS=" << v);
-        ScopedEnv guard(kHbmDramThreadsEnv, v);
-        CHECK(hbm_dram_threads_env_default() == 4u);
+        INFO("GPU_SIM_THREADS=" << v);
+        ScopedEnv guard(kSimThreadsEnv, v);
+        CHECK(sim_threads_env_default() == 4u);
         SimConfig c;
-        CHECK(c.hbm_dram_threads == 4u);
+        CHECK(c.sim_threads == 4u);
         CHECK_NOTHROW(c.validate());
     }
 }
 
-TEST_CASE("SimConfig::validate bounds hbm_dram_threads to [1, 32]", "[config][hbm_f2]") {
-    ScopedEnv guard(kHbmDramThreadsEnv, nullptr);
+TEST_CASE("SimConfig::validate bounds sim_threads to [1, 32]", "[config][threads]") {
+    ScopedEnv guard(kSimThreadsEnv, nullptr);
     for (uint32_t ok : {1u, 32u}) {
         SimConfig c;
-        c.hbm_dram_threads = ok;
+        c.sim_threads = ok;
         CHECK_NOTHROW(c.validate());
     }
     for (uint32_t bad : {0u, 33u}) {
-        INFO("hbm_dram_threads=" << bad);
+        INFO("sim_threads=" << bad);
         SimConfig c;
-        c.hbm_dram_threads = bad;
+        c.sim_threads = bad;
         CHECK_THROWS_AS(c.validate(), std::invalid_argument);
     }
 }
 
-TEST_CASE("SimConfig::apply_cli_overrides: --hbm-dram-threads beats the environment seed",
-          "[config][env][hbm_f2]") {
+TEST_CASE("SimConfig::apply_cli_overrides: --sim-threads beats the environment seed",
+          "[config][env][threads]") {
     // The environment only seeds the default initializer; an explicit flag
     // set afterwards must win, or a ctest that pins a thread count on the
     // command line would silently run at check's exported 1.
-    ScopedEnv guard(kHbmDramThreadsEnv, "8");
-    Argv av({"prog", "--hbm-dram-threads=2"});
+    ScopedEnv guard(kSimThreadsEnv, "8");
+    Argv av({"prog", "--sim-threads=2"});
     SimConfig c;
-    REQUIRE(c.hbm_dram_threads == 8u);
+    REQUIRE(c.sim_threads == 8u);
     c.apply_cli_overrides(av.argc(), av.argv());
-    CHECK(c.hbm_dram_threads == 2u);
+    CHECK(c.sim_threads == 2u);
     CHECK_NOTHROW(c.validate());
 
     // An out-of-range flag reaches validate() rather than being clamped.
-    Argv bad({"prog", "--hbm-dram-threads=0"});
+    Argv bad({"prog", "--sim-threads=0"});
     SimConfig b;
     b.apply_cli_overrides(bad.argc(), bad.argv());
-    CHECK(b.hbm_dram_threads == 0u);
+    CHECK(b.sim_threads == 0u);
     CHECK_THROWS_AS(b.validate(), std::invalid_argument);
 }
 
-TEST_CASE("SimConfig::from_json reads hbm_dram_threads", "[config][hbm_f2]") {
-    ScopedEnv guard(kHbmDramThreadsEnv, "1");
-    const std::string path = write_temp_json("{\n    \"hbm_dram_threads\": 16\n}\n");
+TEST_CASE("SimConfig::from_json reads sim_threads", "[config][threads]") {
+    ScopedEnv guard(kSimThreadsEnv, "1");
+    const std::string path = write_temp_json("{\n    \"sim_threads\": 16\n}\n");
     const SimConfig c = SimConfig::from_json(path);
     std::remove(path.c_str());
-    CHECK(c.hbm_dram_threads == 16u);
+    CHECK(c.sim_threads == 16u);
+}
+
+TEST_CASE("SimConfig::effective_sim_threads is 1 under the text trace and sim_threads otherwise",
+          "[config][threads]") {
+    // The per-cycle text trace is written by every SM from inside its tick;
+    // on more than one thread the SMs' lines would interleave, so the run
+    // drops to one thread whatever sim_threads says.
+    ScopedEnv guard(kSimThreadsEnv, "1");
+    for (uint32_t t : {1u, 2u, 4u, 12u, 32u}) {
+        SimConfig c;
+        c.sim_threads = t;
+        CAPTURE(t);
+        CHECK(c.effective_sim_threads() == t);
+        c.trace_enabled = true;
+        CHECK(c.effective_sim_threads() == 1u);
+        // The setting itself is left alone: only the count a run uses drops.
+        CHECK(c.sim_threads == t);
+    }
+    SECTION("through the command line, in either flag order") {
+        Argv a({"prog", "--trace", "--sim-threads=8"});
+        Argv b({"prog", "--sim-threads=8", "--trace"});
+        Argv t({"prog", "--sim-threads=8", "--trace-text"});
+        for (Argv* av_ptr : {&a, &b, &t}) {
+            Argv& av = *av_ptr;
+            SimConfig c;
+            c.apply_cli_overrides(av.argc(), av.argv());
+            CHECK(c.sim_threads == 8u);
+            CHECK(c.trace_enabled);
+            CHECK(c.effective_sim_threads() == 1u);
+        }
+        Argv plain({"prog", "--sim-threads=8"});
+        SimConfig c;
+        c.apply_cli_overrides(plain.argc(), plain.argv());
+        CHECK(c.effective_sim_threads() == 8u);
+    }
 }

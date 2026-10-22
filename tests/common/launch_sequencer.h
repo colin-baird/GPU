@@ -217,7 +217,8 @@ inline void run_multi_sm_launch(FunctionalModel& model, SimConfig& config,
         slots.push_back({ctx->timing.get(), sms[s], ctx->memory.get(), &ctx->stats});
         contexts.push_back(std::move(ctx));
     }
-    MultiSmMachine machine(std::move(slots), config.soc_link_stages);
+    MultiSmMachine machine(std::move(slots), config.soc_link_stages,
+                           config.effective_sim_threads());
     machine.set_fabric(fabric.get());
     machine.run(step.max_cycles);
     result.cycles = machine.cycle_count();

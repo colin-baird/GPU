@@ -274,9 +274,8 @@ def run_all_benchmarks(build_dir, selected, backend_args, jobs=None):
     same property tests/run_workload_benchmarks.sh relies on). Results are
     collected in BENCHMARK_SPECS order, so output and DB rows are identical to
     a serial sweep's. `jobs` defaults to the CPU count capped at 8, matching
-    the workload script, and a concurrent sweep runs the hbm_f2 DRAM engine
-    on one thread unless GPU_SIM_HBM_DRAM_THREADS is set
-    (SimConfig::hbm_dram_threads)."""
+    the workload script, and a concurrent sweep runs each simulation on one
+    thread unless GPU_SIM_THREADS is set (SimConfig::sim_threads)."""
     from concurrent.futures import ThreadPoolExecutor
 
     to_run = [spec_fields(spec) for spec in BENCHMARK_SPECS
@@ -287,7 +286,7 @@ def run_all_benchmarks(build_dir, selected, backend_args, jobs=None):
         jobs = min(os.cpu_count() or 1, 8)
     jobs = max(1, min(jobs, len(to_run)))
     if jobs > 1:
-        os.environ.setdefault("GPU_SIM_HBM_DRAM_THREADS", "1")
+        os.environ.setdefault("GPU_SIM_THREADS", "1")
 
     results = {}
     with ThreadPoolExecutor(max_workers=jobs) as pool:

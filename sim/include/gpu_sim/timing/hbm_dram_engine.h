@@ -20,12 +20,13 @@ std::vector<std::string> write_dramsim3_ini(
 
 // The HBM fabric's DRAM engine: the pseudo-channels as DRAMSim3 channel
 // controllers, one per pseudo-channel, ticked here rather than through
-// `dramsim3::MemorySystem` so the channels can tick on worker threads.
+// `dramsim3::MemorySystem` so the channels can tick on the simulation thread
+// pool (SimThreadPool).
 //
 // The controllers share no mutable state — each owns its queues, bank
 // state, refresh counter and stats; the configuration and timing tables
 // they read are const — so a DRAM tick is `channels` independent controller
-// ticks. `clock()` runs a batch of ticks per channel on the worker pool and
+// ticks. `clock()` runs a batch of ticks per channel on the pool and
 // then delivers the read completions serially, in the order
 // `dramsim3::JedecDRAMSystem::ClockTick` delivers them (tick by tick, each
 // tick's completions in channel order, each channel's in its return-queue
@@ -38,8 +39,7 @@ public:
 
     // `ini_path` is a DRAMSim3 ini (read once, here); `threads` is the
     // number of threads that tick the channels, the caller's included
-    // (1 = no workers; capped at the channel count and the CPUs the process
-    // may run on).
+    // (SimConfig::effective_sim_threads(); 1 = all on the caller's thread).
     HbmDramEngine(const std::string& ini_path, const std::string& output_dir,
                   uint32_t threads);
     ~HbmDramEngine();
@@ -56,7 +56,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;  // timing-naming-allow: the DRAMSim3 controllers and the worker pool
+    std::unique_ptr<Impl> impl_;  // timing-naming-allow: the DRAMSim3 controllers and their completion buffers
 };
 
 } // namespace gpu_sim

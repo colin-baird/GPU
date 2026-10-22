@@ -68,7 +68,8 @@ tests/                      Benchmarks and ISA test flows
   common/                     Shared kernel .S assets (tensor ISA .insn macros + tile staging) and
                               host-side helpers (launch sequencer — single-SM or the lockstep
                               multi-SM machine at --num-sms > 1 — goldens, sim_overrides.h: the
-                              --hbm-*/--mem-*/clock pass-through every bench applies)
+                              --hbm-*/--mem-*/--sim-threads/clock pass-through every bench applies,
+                              sim_threads_json_identity.sh: a bench's --json at 1 vs N threads)
   riscv-isa/                  RISC-V ISA compliance build/run scripts
   matmul/                     Matmul kernel + benchmark harness
   matmul_shared/              Companion tensor-core matmul (fully commented cooperative K-strip kernel) + harness
@@ -100,7 +101,7 @@ tests/                      Benchmarks and ISA test flows
   gpt2_decode_cc/             GPT-2 autoregressive decode: the pinned tile-major KV-cache map (K, V, and the K^T mirror the tensor decode-attention arm streams; runtime depth), gpt2_decode_step_cc_bench (one step, all 87 stage gates; 111 on the unfused chain), gpt2_decode_gen_cc_bench (N-token greedy generation vs the fixed-point free-running trace), gpt2_decode_batch_cc_bench (batched lockstep decode of B streams with real/synth independence gates and prefill memoization), and gpt2_generate_cc_bench (arbitrary-prompt generation, driven text-in/text-out by tools/gpt2_generate.py). Shared step/prefill/synth-fixture headers keep the benches drift-free
   attention_decode_cc/        Variable-T single-row decode attention: one launch = one layer's heads (x B lockstep streams in the AD_BATCHED arm) for the new token at runtime KV depth up to 1024. Three bit-identical builds — looped, AD_BATCHED, and the AD_TENSOR default (both matmuls on the tensor core) — swept bit-exact across T_cur/warps/B in CI
   synthetic/                  Targeted spec-edge kernels
-  rtl_e2e/                    RTL end-to-end differential collateral: tiny hand-written .S bring-up programs (programs/), the manifest naming each program's warp count, arguments and result regions, the multi-SM kernel_cc kernels (kernels/) and their manifests (multi_sm.manifest at 2 SMs, multi_sm6.manifest at 6), and run_kernel_diff.sh, which runs every entry once per backend with byte-identical command lines (plus per-side --extra-a / --extra-b arguments, e.g. perf_sim --functional-only against perf_sim's lockstep machine) and compares the --dump-mem captures byte for byte; run_issue_diff.sh does the same with --issue-boundary-trace and hands the two streams to tools/issue_stream_diff.py, which localizes where the sim's and the RTL's schedules first diverge; run_hbm_threads_identity.sh requires the six-SM hbm_f2 machine's whole output byte-identical at 1, 4 and 32 DRAM-engine threads
+  rtl_e2e/                    RTL end-to-end differential collateral: tiny hand-written .S bring-up programs (programs/), the manifest naming each program's warp count, arguments and result regions, the multi-SM kernel_cc kernels (kernels/) and their manifests (multi_sm.manifest at 2 SMs, multi_sm6.manifest at 6), and run_kernel_diff.sh, which runs every entry once per backend with byte-identical command lines (plus per-side --extra-a / --extra-b arguments, e.g. perf_sim --functional-only against perf_sim's lockstep machine) and compares the --dump-mem captures byte for byte; run_issue_diff.sh does the same with --issue-boundary-trace and hands the two streams to tools/issue_stream_diff.py, which localizes where the sim's and the RTL's schedules first diverge; run_kernel_diff.sh --compare-output also requires each entry's whole stdout and stderr byte-identical between the sides, which is how the six-SM manifest is checked against itself at 1 vs 4 and 32 simulation threads
 
 tools/                      Developer tooling (Python)
   divergence_pass.py          Warp-divergence assembly instrumentation pass (SETRPC/JOIN insertion)
@@ -203,7 +204,12 @@ the phase the RTL harness's launch landed on (spec §4.3).
   for each SM. With `--memory-backend=hbm_f2` the splitters' channels are the
   F2 bridge models on one shared HBM fabric (spec §5.6.2's simulator mirror),
   and the machine block also reports the wall time per simulated cycle and the
-  per-pseudo-channel traffic. `--functional-only` runs the same kernel as N sequential per-SM
+  per-pseudo-channel traffic. `--sim-threads=N` (default 4, or `GPU_SIM_THREADS`;
+  1–32, capped at the CPUs the process may use) spreads each machine cycle's SM
+  ticks and the HBM fabric's DRAM-channel ticks over N threads — a wall-time
+  knob only, every count simulates identically (measured speedups:
+  `resources/project_status.md`; `--trace` runs on one thread, so its
+  per-cycle lines stay in order). `--functional-only` runs the same kernel as N sequential per-SM
   epoch slices (the memory-image golden).
 - `rtl` -- the Verilated synthesizable SM (`rtl/core/sm_top.sv`), driven through
   the host-side harness in `rtl/harness/sm_top/`. Built only when Verilator is
@@ -435,9 +441,8 @@ gate and are hard-gated behind an explicit opt-in: each is wrapped in
 `GPU_RUN_LONG_TESTS=1` in the environment — bare `ctest`, `ctest -R gpt2`,
 even `ctest -L real_long` — skips them instantly. `check-long` sets the
 opt-in and runs them on explicit request only. Every test is one simulator process reporting simulated
-cycle counts, so parallelism costs nothing in fidelity. Both targets set `GPU_SIM_HBM_DRAM_THREADS=1`, so
-an `hbm_f2` test ticks its DRAM engine on one thread instead of spinning extra threads on cores ctest has
-already filled. Bare `ctest` stays
+cycle counts, so parallelism costs nothing in fidelity. Both targets set `GPU_SIM_THREADS=1`, so a
+multi-SM or `hbm_f2` test runs on one thread (why: `SimConfig::sim_threads`). Bare `ctest` stays
 serial because CTest has no configure-time default; export
 `CTEST_PARALLEL_LEVEL=8` if you want direct invocations parallel too.
 
@@ -497,7 +502,7 @@ The script defaults to the DRAMSim3 backend (DE-10 Nano DDR3-800 at `sim/configs
 bash ./tests/run_workload_benchmarks.sh --build-dir build --fixed-memory
 ```
 
-Benchmarks run **concurrently by default** (`--jobs`, default = CPU count capped at 8; `--jobs 1` for the serial sweep). Each benchmark is a separate process (a concurrent sweep pins the `hbm_f2` DRAM engine to one thread with `GPU_SIM_HBM_DRAM_THREADS=1` unless you set it) and everything the suite reports is a simulated quantity — cycles, issued instructions, IPC — so concurrency changes only how long the sweep takes, never what it measures. Output stays in the canonical benchmark order regardless of completion order, so the `RESULT` / `SUMMARY` stream is byte-identical to the serial sweep's.
+Benchmarks run **concurrently by default** (`--jobs`, default = CPU count capped at 8; `--jobs 1` for the serial sweep). Each benchmark is a separate process (a concurrent sweep runs each on one thread with `GPU_SIM_THREADS=1` unless you set it) and everything the suite reports is a simulated quantity — cycles, issued instructions, IPC — so concurrency changes only how long the sweep takes, never what it measures. Output stays in the canonical benchmark order regardless of completion order, so the `RESULT` / `SUMMARY` stream is byte-identical to the serial sweep's.
 
 ```bash
 bash ./tests/run_workload_benchmarks.sh --build-dir build --jobs 4
@@ -616,7 +621,7 @@ The simulator configuration lives in `SimConfig` and can be supplied from JSON p
 - `--start-pc=<N>`
 - `--memory-backend=<fixed|dramsim3|hbm_f2>` (default `fixed` for the runner; benchmarks default to `dramsim3`). `hbm_f2` is the AWS F2 deployment path (spec §5.6.2): the per-SM port splitter over Avalon→AXI3 bridge models on one shared HBM fabric — register slices, the HBM IP's ports, the 32 pseudo-channels as one DRAMSim3 engine at 900 MHz — built at every SM count. Naming it sets `--fpga-clock-mhz` to 250 and `--dram-clock-mhz` to 900 unless given.
 - `--dramsim3-config-path=<file.ini>` (required when `--memory-backend=dramsim3`)
-- `--hbm-config-path=<file.ini>` (the pseudo-channel model; default `sim/configs/dram/HBM2_F2_x64_pc.ini`), `--hbm-fabric-model=<dramsim3|axi_fixed>` (`axi_fixed` = a per-port fixed-latency AXI3 slave, the Verilated CL core's twin), `--axi-clock-mhz=<MHz>` (450), `--hbm-channels-per-sm=<N>` (4), `--hbm-ch-sel-lsb=<bit>` (29, the 512 MB pseudo-channel grain; 12 stripes a small footprint across channels), `--hbm-slice-map=<local|identity|passthrough>` (`local` = the committed placement: SM *s*'s private slices on pseudo-channels 4s+1..4s+3 and slice 0 shared on the first unowned pseudo-channel, identical on every SM, per spec §6.8; `identity` = the control plane's reset default; the two coincide at one SM; `passthrough` = the bridge's `SLICE_REMAP = 0` build, SM address bits [31:29] naming the pseudo-channel — the Verilated CL core's map), `--hbm-dram-channels=<N>` (32; fewer tick faster), `--hbm-dram-threads=<N>` (threads that tick the DRAM engine's channels, 1–32, capped at the host's; default 4 or `GPU_SIM_HBM_DRAM_THREADS`; a wall-time knob only — every count simulates identically, ~1.6× faster at six SMs and ~2.2× at one at the default, flat past 4), `--hbm-reg-slice-axi=<0|1>`, `--hbm-bridge-{ar,aw,w}-depth=<N>` (4/4/8), `--hbm-cdc-latency-cycles=<N>` (5, `fifo_async`'s push-to-head), `--hbm-ip-read-latency-axi=<N>` (43), `--hbm-ip-write-resp-latency-axi=<N>` (43), `--hbm-axi-fixed-{read,bresp}-{latency,skew}-axi=<N>` (17/7, 2/1) — the `hbm_ip_*` values are calibrated against published measurements of the same HBM controller, the write-response one by assumption, until an F2 instance measures them (`resources/aws_f2_target.md` § Calibration basis, `UNTESTED.md`)
+- `--hbm-config-path=<file.ini>` (the pseudo-channel model; default `sim/configs/dram/HBM2_F2_x64_pc.ini`), `--hbm-fabric-model=<dramsim3|axi_fixed>` (`axi_fixed` = a per-port fixed-latency AXI3 slave, the Verilated CL core's twin), `--axi-clock-mhz=<MHz>` (450), `--hbm-channels-per-sm=<N>` (4), `--hbm-ch-sel-lsb=<bit>` (29, the 512 MB pseudo-channel grain; 12 stripes a small footprint across channels), `--hbm-slice-map=<local|identity|passthrough>` (`local` = the committed placement: SM *s*'s private slices on pseudo-channels 4s+1..4s+3 and slice 0 shared on the first unowned pseudo-channel, identical on every SM, per spec §6.8; `identity` = the control plane's reset default; the two coincide at one SM; `passthrough` = the bridge's `SLICE_REMAP = 0` build, SM address bits [31:29] naming the pseudo-channel — the Verilated CL core's map), `--hbm-dram-channels=<N>` (32; fewer tick faster), `--hbm-reg-slice-axi=<0|1>`, `--hbm-bridge-{ar,aw,w}-depth=<N>` (4/4/8), `--hbm-cdc-latency-cycles=<N>` (5, `fifo_async`'s push-to-head), `--hbm-ip-read-latency-axi=<N>` (43), `--hbm-ip-write-resp-latency-axi=<N>` (43), `--hbm-axi-fixed-{read,bresp}-{latency,skew}-axi=<N>` (17/7, 2/1) — the `hbm_ip_*` values are calibrated against published measurements of the same HBM controller, the write-response one by assumption, until an F2 instance measures them (`resources/aws_f2_target.md` § Calibration basis, `UNTESTED.md`)
 - `--fpga-clock-mhz=<MHz>` (default 150; GPT-2 prefill/decode-step benches only). Sets the DRAM:fabric tick ratio for the `dramsim3` backend and the clock the bench's tokens/s line is computed at. Compute-side cycle counts are clock-invariant, so lowering it shortens memory latency *measured in fabric cycles* without changing the work — the knob for asking what a slower, more closeable fabric clock would buy. It has no effect under the `fixed` backend, whose `external_memory_latency_cycles` is a fabric-cycle constant.
 - `--shared-mem-size-words=<N>` (default 8192 = 32 KB; size of the per-SM scratchpad)
 - `--shared-mem-fifo-depth=<N>` (default 4; depth of the second decoupling FIFO between the AGU and `SharedMemoryUnit`)

@@ -365,6 +365,18 @@ if(_gpt2_prefill_ok)
              --wspec-matmul --seq-len=40 --num-sms=6)
     add_test(NAME gpt2_prefill_cc_synth_hbm_sms6 COMMAND gpt2_prefill_cc_bench
              --memory-backend=hbm_f2 --seq-len=40 --num-sms=6)
+    # The simulation thread count is a wall-time knob only: the six-SM chain
+    # (every stage's launches, each ended by the machine's DONE join) gives
+    # the same --json at one thread and at four, on the fixed backend and on
+    # hbm_f2, where the DRAM engine's channel ticks share the pool with the
+    # SM ticks.
+    add_test(NAME gpt2_prefill_cc_synth_sms6_threads_identity
+             COMMAND bash ${CMAKE_SOURCE_DIR}/tests/common/sim_threads_json_identity.sh
+                     --threads 4 -- $<TARGET_FILE:gpt2_prefill_cc_bench> --num-sms=6)
+    add_test(NAME gpt2_prefill_cc_synth_hbm_sms6_threads_identity
+             COMMAND bash ${CMAKE_SOURCE_DIR}/tests/common/sim_threads_json_identity.sh
+                     --threads 4 -- $<TARGET_FILE:gpt2_prefill_cc_bench>
+                     --memory-backend=hbm_f2 --seq-len=40 --num-sms=6)
 
     # MULTI-SM REAL prefill: a 12-token prompt gated bit-exact against the
     # fixed-point reference on five SMs -- the decomposed arm in head-slot

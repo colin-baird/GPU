@@ -441,7 +441,8 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
             slots[sm].memory = contexts[sm]->memory.get();
             slots[sm].stats = &contexts[sm]->stats;
         }
-        MultiSmMachine machine(std::move(slots), config.soc_link_stages);
+        MultiSmMachine machine(std::move(slots), config.soc_link_stages,
+                               config.effective_sim_threads());
         machine.set_fabric(hbm_fabric.get());
         const auto wall_start = std::chrono::steady_clock::now();
         const MultiSmMachine::Status status = machine.run(max_cycles);

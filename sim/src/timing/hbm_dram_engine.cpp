@@ -1,71 +1,20 @@
 #include "gpu_sim/timing/hbm_dram_engine.h"
 
+#include "gpu_sim/sim_thread_pool.h"
+
 #include "common.h"
 #include "configuration.h"
 #include "controller.h"
 #include "timing.h"
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <condition_variable>
 #include <fstream>
-#include <mutex>
+#include <memory>
 #include <stdexcept>
-#include <thread>
 #include <utility>
 #include <vector>
 
-#ifdef __linux__
-#include <sched.h>
-#endif
-
 namespace gpu_sim {
-
-namespace {
-
-// The CPUs this process may run on: its affinity mask where the platform
-// has one (a container or `taskset` narrows it; hardware_concurrency does
-// not see that), else the hardware's thread count.
-uint32_t host_cpus() {
-#ifdef __linux__
-    cpu_set_t set;
-    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
-        return std::max(1, CPU_COUNT(&set));
-    }
-#endif
-    return std::max(1u, std::thread::hardware_concurrency());
-}
-
-void cpu_relax() {
-#if defined(__x86_64__) || defined(__i386__)
-    __builtin_ia32_pause();
-#elif defined(__aarch64__)
-    asm volatile("yield");
-#endif
-}
-
-// A waiting thread spins this many relax iterations between yields, so a
-// descheduled peer gets the core back when the machine is oversubscribed.
-constexpr uint32_t kSpinsPerYield = 64;
-// A waiting worker reads the clock against its spin budget this often.
-constexpr uint32_t kSpinsPerClockCheck = 256;
-// A worker waits this long for the next batch before it sleeps. The gap
-// between batches is one SM cycle of the rest of the machine (tens of µs at
-// six SMs); a sleeping worker's wake-up costs about as much as the batch it
-// would run, so a worker only sleeps across a pause in the run (host work
-// between launches).
-constexpr auto kSpinBudget = std::chrono::microseconds(500);
-
-void spin_wait_step(uint32_t& spins) {
-    if (++spins % kSpinsPerYield == 0) {
-        std::this_thread::yield();
-    } else {
-        cpu_relax();
-    }
-}
-
-} // namespace
 
 struct HbmDramEngine::Impl {
     // One read completion: the batch tick it completed at and its address.
@@ -86,24 +35,10 @@ struct HbmDramEngine::Impl {
     std::vector<Slot> slots;             // per channel, this batch's reads
     std::vector<size_t> cursor;          // per channel, the replay position
     uint32_t batch_ticks = 0;            // the batch being run
+    uint32_t threads = 1;                // SimConfig::effective_sim_threads()
 
-    // The worker pool. A batch's channels are claimed a block at a time by
-    // whichever thread gets there first, the caller included, so a worker
-    // the OS has descheduled delays a batch only by the block it holds. The
-    // counters sit on separate cache lines: waiting workers poll
-    // `generation` while the running ones claim and retire.
-    std::vector<std::thread> workers;
-    uint32_t claim_block = 1;             // channels per claim
-    alignas(64) std::atomic<uint64_t> generation{0};  // bumped once per batch
-    alignas(64) std::atomic<uint32_t> next_channel{0};
-    alignas(64) std::atomic<uint32_t> channels_done{0};
-    alignas(64) std::atomic<uint32_t> sleepers{0};
-    std::atomic<bool> stop{false};
-    std::mutex mutex;
-    std::condition_variable wake;
-
-    Impl(const std::string& ini_path, const std::string& output_dir, uint32_t threads)
-        : config(ini_path, output_dir), timing(config) {
+    Impl(const std::string& ini_path, const std::string& output_dir, uint32_t sim_threads)
+        : config(ini_path, output_dir), timing(config), threads(sim_threads) {
         if (config.IsHMC()) {
             throw std::invalid_argument("HbmDramEngine: an HMC ini is not a JEDEC DRAM system");
         }
@@ -114,22 +49,6 @@ struct HbmDramEngine::Impl {
         }
         slots.resize(channels);
         cursor.resize(channels);
-        next_channel.store(channels);
-        const uint32_t n = std::max(1u, std::min({threads, channels, host_cpus()}));
-        // Two blocks per thread: few enough claims to keep the counter cold,
-        // enough to rebalance around a slow thread.
-        claim_block = std::max(1u, channels / (2 * n));
-        for (uint32_t w = 1; w < n; ++w) workers.emplace_back([this] { worker(); });
-    }
-
-    ~Impl() {
-        stop.store(true);
-        generation.fetch_add(1);
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            wake.notify_all();
-        }
-        for (std::thread& t : workers) t.join();
     }
 
     // One channel's batch: per tick, the completions ReturnDoneTrans
@@ -149,60 +68,10 @@ struct HbmDramEngine::Impl {
         }
     }
 
-    // Claim and run blocks of channels until the batch has none left. A
-    // claim below the channel count always belongs to the current batch: the
-    // next one re-opens the counter only after every channel of this one is
-    // done, and the claim's acquire orders the batch's parameters before it.
-    void run_claims() {
-        const uint32_t channels = static_cast<uint32_t>(ctrls.size());
-        for (;;) {
-            const uint32_t lo = next_channel.fetch_add(claim_block, std::memory_order_acq_rel);
-            if (lo >= channels) return;
-            const uint32_t hi = std::min(lo + claim_block, channels);
-            for (uint32_t c = lo; c < hi; ++c) run_channel(c);
-            channels_done.fetch_add(hi - lo, std::memory_order_acq_rel);
-        }
-    }
-
-    void worker() {
-        uint64_t seen = 0;
-        for (;;) {
-            auto spin_start = std::chrono::steady_clock::now();
-            uint32_t spins = 0;
-            uint64_t g;
-            while ((g = generation.load(std::memory_order_acquire)) == seen) {
-                spin_wait_step(spins);
-                if (spins % kSpinsPerClockCheck != 0) continue;
-                if (std::chrono::steady_clock::now() - spin_start < kSpinBudget) continue;
-                std::unique_lock<std::mutex> lock(mutex);
-                sleepers.fetch_add(1);
-                wake.wait(lock, [&] { return generation.load() != seen; });
-                sleepers.fetch_sub(1);
-                spin_start = std::chrono::steady_clock::now();
-            }
-            seen = g;
-            if (stop.load()) return;
-            run_claims();
-        }
-    }
-
     void run_batch(uint32_t ticks) {
         batch_ticks = ticks;
-        const uint32_t channels = static_cast<uint32_t>(ctrls.size());
-        if (workers.empty()) {
-            for (uint32_t c = 0; c < channels; ++c) run_channel(c);
-            return;
-        }
-        channels_done.store(0, std::memory_order_relaxed);
-        next_channel.store(0, std::memory_order_release);
-        generation.fetch_add(1);
-        if (sleepers.load() != 0) {
-            std::lock_guard<std::mutex> lock(mutex);
-            wake.notify_all();
-        }
-        run_claims();
-        uint32_t spins = 0;
-        while (channels_done.load(std::memory_order_acquire) != channels) spin_wait_step(spins);
+        SimThreadPool::instance().parallel_for(threads, static_cast<uint32_t>(ctrls.size()),
+                                               [this](uint32_t c) { run_channel(c); });
     }
 
     // BaseDRAMSystem::PrintEpochStats.

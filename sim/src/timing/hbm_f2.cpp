@@ -75,7 +75,7 @@ HbmF2Params HbmF2Params::from_config(const SimConfig& config) {
     p.ip_write_resp_latency = config.hbm_ip_write_resp_latency_axi;
     p.max_outstanding_writes = config.mem_splitter_max_outstanding_writes;
     p.dram_channels = config.hbm_dram_channels;
-    p.dram_threads = config.hbm_dram_threads;
+    p.sim_threads = config.effective_sim_threads();
     p.slice_remap = (config.hbm_slice_map != "passthrough");
     p.axi_fixed = (config.hbm_fabric_model == "axi_fixed");
     p.fixed_rd_base = config.hbm_axi_fixed_read_latency_axi;
@@ -170,7 +170,7 @@ void HbmAxiFabric::build_memory_system() {
 #ifdef GPU_SIM_USE_DRAMSIM3
     dram_.reset();
     const std::string ini = materialize_ini();
-    dram_ = std::make_unique<HbmDramEngine>(ini, params_.output_dir, params_.dram_threads);
+    dram_ = std::make_unique<HbmDramEngine>(ini, params_.output_dir, params_.sim_threads);
     // The engine has parsed its copy; nothing reads it again.
     std::error_code ec;
     std::filesystem::remove(ini, ec);

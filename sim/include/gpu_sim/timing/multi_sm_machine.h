@@ -47,9 +47,13 @@ struct MultiSmSlot {
 //      plane and flash-invalidating its L1, so its released warps are
 //      eligible in this very cycle — and the panic issue inhibit, from which
 //      a non-faulting SM stops ticking.
-//   2. Every launched, unfinished, uninhibited SM ticks cycle t; a
-//      registered shared memory fabric then advances through the cycle
-//      (everything past the port seams).
+//   2. Every launched, unfinished, uninhibited SM ticks cycle t — on the
+//      simulation thread pool, since no SM's tick reads what another's
+//      writes in the same cycle (the memory image is partitioned per epoch,
+//      spec §5.4; each SM reaches only its own fabric ports) — and the
+//      machine's own per-SM latches are read and written around the ticks,
+//      in SM order; a registered shared memory fabric then advances through
+//      the cycle (everything past the port seams).
 //   3. The control-plane end: the node evaluates over the ranks it captured
 //      last cycle and captures this cycle's piped planes ANDed with the
 //      registered seam idle; the CSR's panic state registers the piped panic
@@ -74,8 +78,11 @@ public:
     enum class Status { Finished, Panicked, CyclesExhausted };
 
     // `link_stages` is `soc_top`'s LINK_STAGES (SimConfig::soc_link_stages):
-    // the control pipes are link_stages + 1 ranks each way.
-    explicit MultiSmMachine(std::vector<MultiSmSlot> sms, uint32_t link_stages = 2);
+    // the control pipes are link_stages + 1 ranks each way. `sim_threads`
+    // (SimConfig::sim_threads) is how many threads tick the SMs each cycle;
+    // the timing is identical at every count.
+    explicit MultiSmMachine(std::vector<MultiSmSlot> sms, uint32_t link_stages = 2,
+                            uint32_t sim_threads = 1);
 
     // A memory fabric shared by every SM (the F2 HBM path), stepped once
     // per machine cycle after every SM has ticked. Borrowed; optional.
@@ -107,9 +114,34 @@ private:
     static constexpr uint32_t kOutPanic = 1u << 4;
 
     std::vector<MultiSmSlot> sms_;   // config: the borrowed SM contexts
+    uint32_t sim_threads_ = 1;       // config
     std::vector<bool> launched_;     // sim-instrumentation: per-SM launch latch (the pulse seen at the pin)
     std::vector<bool> finished_;     // sim-instrumentation: per-SM DONE latch
     std::vector<bool> inhibited_;    // sim-instrumentation: per-SM halt latch (the inhibit seen at the pin)
+    // One SM's cycle: the terms read before the ticks (written serially)
+    // and what the machine reads off it afterwards (written by its tick), on
+    // a cache line of its own because each SM's tick writes its entry
+    // concurrently.
+    struct alignas(64) SmCycle {
+        uint32_t pins = 0;             // this cycle's inbound pin word
+        uint8_t panic_face = 0;        // the panic plane the cycle starts from
+        uint8_t seam_live = 0;         // the seam idle the cycle starts from
+        uint8_t ticking = 0;           // launched, unfinished, uninhibited
+        uint8_t more = 0;              // tick()'s result
+        uint8_t port_idle = 0;         // ticked, tick() false, current_port_idle()
+        uint8_t faulted = 0;           // the functional model's panic
+        uint8_t all_inactive = 0;      // current_all_warps_inactive()
+        uint8_t sm_done = 0;           // launched and current_sm_done()
+        uint8_t gbar_all_arrived = 0;  // current_gbarrier_all_arrived()
+        uint8_t gbar_drained = 0;      // current_gbarrier_drained()
+    };
+    // The SM's tick and the terms read off it after, run on the pool.
+    void tick_sm(uint32_t s);
+
+    std::vector<SmCycle> cycle_out_;  // sim-instrumentation: per SM, this cycle
+    // Per-cycle scratch, sized once: tick() fills every entry before it
+    // reads any.
+    std::vector<GbarSyncNode::Inputs> node_in_;  // sim-instrumentation: this cycle's node inputs
     std::vector<GbarSmFace> faces_;  // timing-naming-allow: container of state-holding sub-objects stepped by tick()
     std::vector<std::unique_ptr<CtrlPipe>> ctl_in_;   // timing-naming-allow: container of state-holding sub-objects stepped by tick()
     std::vector<std::unique_ptr<CtrlPipe>> ctl_out_;  // timing-naming-allow: container of state-holding sub-objects stepped by tick()

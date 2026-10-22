@@ -63,6 +63,10 @@ add_gpu_test(test_multi_sm_machine test_multi_sm_machine.cpp)
 add_gpu_test(test_multi_sm_soc_seam test_multi_sm_soc_seam.cpp)
 target_compile_definitions(test_multi_sm_soc_seam PRIVATE
     DRAMSIM3_TEST_INI_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../configs/dram/DDR3_4Gb_x16_800.ini")
+add_gpu_test(test_sim_thread_pool test_sim_thread_pool.cpp)
+# The binary's own watchdog ends a hung pool at 240 s; this bounds the rest.
+set_tests_properties(test_sim_thread_pool PROPERTIES TIMEOUT 400)
+add_gpu_test(test_multi_sm_threads test_multi_sm_threads.cpp)
 add_gpu_test(test_mem_port_link test_mem_port_link.cpp)
 add_gpu_test(test_ctrl_pipe test_ctrl_pipe.cpp)
 add_gpu_test(test_gbarrier_single_sm test_gbarrier_single_sm.cpp)

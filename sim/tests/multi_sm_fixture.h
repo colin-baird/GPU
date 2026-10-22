@@ -5,9 +5,10 @@
 // splitter), the program in every SM's instruction memory, all under one
 // `MultiSmMachine`. Single source of truth for the test TUs that drive the
 // lockstep machine (test_multi_sm_machine.cpp, test_multi_sm_soc_seam.cpp,
-// test_ctrl_pipe.cpp). Per-file differences — warp count, channel count,
-// link geometry — go through the configuration tweak, applied to each SM's
-// configuration before validation.
+// test_ctrl_pipe.cpp, test_multi_sm_threads.cpp). Per-file differences —
+// warp count, channel count, link geometry — go through the configuration
+// tweak, applied to each SM's configuration before validation;
+// `MachineFixture` is the common warp-and-channel-count tweak.
 
 #include "gpu_sim/config.h"
 #include "gpu_sim/functional/functional_model.h"
@@ -40,9 +41,9 @@ struct MultiSmFixture {
 
     // One warp per SM, start PC 0, x1 = 0x100 (a data address on channel 0)
     // unless `tweak` says otherwise; the machine's control pipes follow the
-    // validated `soc_link_stages`.
+    // validated `soc_link_stages`, and `sim_threads` threads tick its SMs.
     MultiSmFixture(uint32_t num_sms, const std::vector<uint32_t>& program,
-                   const ConfigTweak& tweak = {})
+                   const ConfigTweak& tweak = {}, uint32_t sim_threads = 1)
         : memory(std::make_shared<FlatMemory>(1u << 20)) {
         std::vector<MultiSmSlot> slots;
         for (uint32_t s = 0; s < num_sms; ++s) {
@@ -66,8 +67,21 @@ struct MultiSmFixture {
             sms.push_back(std::move(sm));
         }
         machine = std::make_unique<MultiSmMachine>(std::move(slots),
-                                                   sms[0]->config.soc_link_stages);
+                                                   sms[0]->config.soc_link_stages, sim_threads);
     }
+};
+
+// The shared fixture at a given warp and channel count per SM.
+struct MachineFixture : MultiSmFixture {
+    MachineFixture(uint32_t num_sms, uint32_t num_warps, const std::vector<uint32_t>& program,
+                   uint32_t channels = 4, uint32_t sim_threads = 1)
+        : MultiSmFixture(
+              num_sms, program,
+              [num_warps, channels](SimConfig& c, uint32_t) {
+                  c.num_warps = num_warps;
+                  c.mem_channels_per_sm = channels;
+              },
+              sim_threads) {}
 };
 
 } // namespace gpu_sim

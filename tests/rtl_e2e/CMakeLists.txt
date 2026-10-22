@@ -213,13 +213,59 @@ if(COMMAND add_gpu_kernel)
         --backend-a perf_sim --extra-a --functional-only
         --backend-b perf_sim --extra-b --memory-backend=hbm_f2)
 
-    # The hbm_f2 DRAM engine's thread count is a wall-time knob only: the
-    # six-SM machine's whole output is identical at 1, 4 and 32 threads.
+    # The simulation thread count is a wall-time knob only. Each entry of the
+    # six-SM manifest runs on perf_sim at --sim-threads=1 and again at N,
+    # under the same memory flags on both sides; --compare-output requires
+    # the whole runner output byte-identical (every cycle count and Stats
+    # line, and stderr) on top of the result regions. Over the fixed,
+    # dramsim3 and hbm_f2 backends at N = 4 and 32; hbm_f2 again under an
+    # identity map striped at bit 12 over eight channels per SM, which puts
+    # the traffic on eight pseudo-channels at once (the default map keeps it
+    # on pseudo-channel 0, saturated), so several channels' completions share
+    # the DRAM engine's threaded ticks; and the per-cycle text trace, which
+    # every SM writes to stderr from inside its tick, at N = 4.
+    # FLAGS go on both sides' command lines; TESTS, when given, narrows the
+    # run to those manifest entries.
+    function(add_sim_threads_identity_test name threads)
+        cmake_parse_arguments(_id "" "" "FLAGS;TESTS" ${ARGN})
+        set(_extra --extra-a --sim-threads=1 --extra-b --sim-threads=${threads})
+        foreach(_flag IN LISTS _id_FLAGS
+                ITEMS --dramsim3-output-dir=${CMAKE_CURRENT_BINARY_DIR}/${name}.dram)
+            list(APPEND _extra --extra-a ${_flag} --extra-b ${_flag})
+        endforeach()
+        foreach(_entry IN LISTS _id_TESTS)
+            list(APPEND _extra --test ${_entry})
+        endforeach()
+        add_kernel_diff_test(${name}
+            --manifest ${_multi_sm6}
+            --backend-a perf_sim --backend-b perf_sim --compare-output
+            ${_extra})
+    endfunction()
+    foreach(_n 4 32)
+        add_sim_threads_identity_test(rtl_e2e_soc6_sim_threads_fixed_t${_n} ${_n}
+            FLAGS --memory-backend=fixed)
+    endforeach()
+    add_sim_threads_identity_test(rtl_e2e_soc6_sim_threads_trace_fixed_t4 4
+        FLAGS --memory-backend=fixed --trace)
     if(GPU_SIM_USE_DRAMSIM3)
-        add_test(NAME rtl_e2e_soc6_hbm_threads_identity
-                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/run_hbm_threads_identity.sh
-                         --sim $<TARGET_FILE:gpu_sim>
-                         --elf ${CMAKE_CURRENT_BINARY_DIR}/multi_sm_partition_kernel.elf)
+        set(_dram_ini --dramsim3-config-path=${CMAKE_SOURCE_DIR}/sim/configs/dram/DDR3_4Gb_x16_800.ini)
+        # multi_sm6_exchange_w4 is left out on dramsim3: there it never
+        # reaches its first release (every SM parked with its ready plane
+        # up), at any thread count.
+        set(_dram_entries multi_sm6_partition multi_sm6_gbar multi_sm6_gbar_w4
+                          multi_sm6_split multi_sm6_exchange)
+        foreach(_n 4 32)
+            add_sim_threads_identity_test(rtl_e2e_soc6_sim_threads_dramsim3_t${_n} ${_n}
+                FLAGS --memory-backend=dramsim3 ${_dram_ini}
+                TESTS ${_dram_entries})
+            add_sim_threads_identity_test(rtl_e2e_soc6_sim_threads_hbm_t${_n} ${_n}
+                FLAGS --memory-backend=hbm_f2)
+        endforeach()
+        add_sim_threads_identity_test(rtl_e2e_soc6_sim_threads_hbm_spread_t4 4
+            FLAGS --memory-backend=hbm_f2 --hbm-slice-map=identity --hbm-ch-sel-lsb=12
+                  --hbm-channels-per-sm=8)
+        add_sim_threads_identity_test(rtl_e2e_soc6_sim_threads_trace_hbm_t4 4
+            FLAGS --memory-backend=hbm_f2 --trace)
     endif()
 
     # The multi-SM cross-backend differentials — the multi-SM correctness

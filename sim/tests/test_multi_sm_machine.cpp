@@ -32,20 +32,6 @@
 
 using namespace gpu_sim;
 
-namespace {
-
-// The shared multi-SM fixture at a given warp and channel count.
-struct MachineFixture : MultiSmFixture {
-    MachineFixture(uint32_t num_sms, uint32_t num_warps, const std::vector<uint32_t>& program,
-                   uint32_t channels = 4)
-        : MultiSmFixture(num_sms, program, [num_warps, channels](SimConfig& c, uint32_t) {
-              c.num_warps = num_warps;
-              c.mem_channels_per_sm = channels;
-          }) {}
-};
-
-} // namespace
-
 TEST_CASE("Multi-SM machine: the release is consumed eleven cycles after the last SM is ready",
           "[multi_sm][gbarrier][timing]") {
     // One warp per SM: SM 1 spins in a counted loop before its barrier so it

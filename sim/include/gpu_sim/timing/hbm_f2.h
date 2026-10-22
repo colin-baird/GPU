@@ -240,8 +240,8 @@ struct HbmF2Params {
     uint32_t max_outstanding_writes = 16;
     uint32_t dram_channels = 32;
     // Threads ticking the DRAM engine's channels (from_config takes
-    // SimConfig::hbm_dram_threads).
-    uint32_t dram_threads = 1;
+    // SimConfig::effective_sim_threads()).
+    uint32_t sim_threads = 1;
     // The bridges extend the SM address through the §5.6.2 slice map; false
     // is the RTL's SLICE_REMAP = 0 build (hbm_slice_map "passthrough"),
     // whose AXI address is the SM byte address zero-extended.

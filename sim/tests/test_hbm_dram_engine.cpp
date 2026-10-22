@@ -1,10 +1,10 @@
 // The hbm_f2 fabric's DRAM engine (gpu_sim::HbmDramEngine) against
 // DRAMSim3's own MemorySystem driven by the identical command stream. The
-// engine ticks its per-channel controllers on a worker pool and in batches
-// of DRAM ticks; neither is allowed to move a completion. The observable is
-// the read-completion sequence — each read's address and the DRAM tick it is
-// delivered on — and it must be the reference's exactly, at every thread
-// count and every batch shape:
+// engine ticks its per-channel controllers on the simulation thread pool and
+// in batches of DRAM ticks; neither is allowed to move a completion. The
+// observable is the read-completion sequence — each read's address and the
+// DRAM tick it is delivered on — and it must be the reference's exactly, at
+// every thread count and every batch shape:
 //   * acceptance agrees command by command, including under saturation
 //     (refusals), and add() routes on the ini's channel bits;
 //   * the sequence matches across threads 1 / 2 / 4 / 32 (clamped to the

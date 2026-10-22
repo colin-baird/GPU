@@ -299,22 +299,22 @@ if(BUILD_TESTS)
     else()
         set(GPU_TEST_PARALLEL_LEVEL ${GPU_HOST_CPUS})
     endif()
-    # GPU_SIM_HBM_DRAM_THREADS=1: see SimConfig::hbm_dram_threads.
+    # GPU_SIM_THREADS=1: see SimConfig::sim_threads.
     add_custom_target(check
-                      COMMAND ${CMAKE_COMMAND} -E env GPU_SIM_HBM_DRAM_THREADS=1
+                      COMMAND ${CMAKE_COMMAND} -E env GPU_SIM_THREADS=1
                               ${CMAKE_CTEST_COMMAND} --output-on-failure
                               -j ${GPU_TEST_PARALLEL_LEVEL}
                               -LE real_long
                       WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-                      COMMENT "Running GPU_SIM_HBM_DRAM_THREADS=1 ctest -j${GPU_TEST_PARALLEL_LEVEL} -LE real_long"
+                      COMMENT "Running GPU_SIM_THREADS=1 ctest -j${GPU_TEST_PARALLEL_LEVEL} -LE real_long"
                       USES_TERMINAL)
     add_custom_target(check-long
                       COMMAND ${CMAKE_COMMAND} -E env GPU_RUN_LONG_TESTS=1
-                              GPU_SIM_HBM_DRAM_THREADS=1
+                              GPU_SIM_THREADS=1
                               ${CMAKE_CTEST_COMMAND} --output-on-failure
                               -j ${GPU_TEST_PARALLEL_LEVEL}
                               -L real_long
                       WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-                      COMMENT "Running GPU_RUN_LONG_TESTS=1 GPU_SIM_HBM_DRAM_THREADS=1 ctest -j${GPU_TEST_PARALLEL_LEVEL} -L real_long"
+                      COMMENT "Running GPU_RUN_LONG_TESTS=1 GPU_SIM_THREADS=1 ctest -j${GPU_TEST_PARALLEL_LEVEL} -L real_long"
                       USES_TERMINAL)
 endif()

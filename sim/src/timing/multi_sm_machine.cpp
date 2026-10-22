@@ -1,14 +1,20 @@
 #include "gpu_sim/timing/multi_sm_machine.h"
 
+#include "gpu_sim/sim_thread_pool.h"
+
 #include <stdexcept>
 
 namespace gpu_sim {
 
-MultiSmMachine::MultiSmMachine(std::vector<MultiSmSlot> sms, uint32_t link_stages)
+MultiSmMachine::MultiSmMachine(std::vector<MultiSmSlot> sms, uint32_t link_stages,
+                               uint32_t sim_threads)
     : sms_(std::move(sms)),
+      sim_threads_(sim_threads),
       launched_(sms_.size(), false),
       finished_(sms_.size(), false),
       inhibited_(sms_.size(), false),
+      cycle_out_(sms_.size()),
+      node_in_(sms_.size()),
       faces_(sms_.size()),
       csr_panicked_(1),
       node_(static_cast<uint32_t>(sms_.size())) {
@@ -32,18 +38,35 @@ MultiSmMachine::MultiSmMachine(std::vector<MultiSmSlot> sms, uint32_t link_stage
     }
 }
 
+void MultiSmMachine::tick_sm(uint32_t s) {
+    SmCycle& out = cycle_out_[s];
+    const MultiSmSlot& slot = sms_[s];
+    TimingModel& t = *slot.timing;
+    if (out.ticking != 0) out.more = t.tick() ? 1 : 0;
+    // The terms the machine reads off this SM after its tick. The shared
+    // fabric's tick, which runs between here and their readers, reaches only
+    // its own side of the SM's crossings, so it changes none of them.
+    // Each is read only where its reader needs it.
+    out.port_idle =
+        (out.ticking != 0 && out.more == 0 && slot.memory->current_port_idle()) ? 1 : 0;
+    out.faulted = slot.model->is_panicked() ? 1 : 0;
+    out.all_inactive = t.current_all_warps_inactive() ? 1 : 0;
+    out.sm_done = (launched_[s] && t.current_sm_done()) ? 1 : 0;
+    out.gbar_all_arrived = t.current_gbarrier_all_arrived() ? 1 : 0;
+    out.gbar_drained = t.current_gbarrier_drained() ? 1 : 0;
+}
+
 bool MultiSmMachine::tick() {
     const uint32_t n = num_sms();
     cycle_++;
 
     // 1. The pins this cycle, at the inbound pipes' SM ends.
-    std::vector<uint32_t> pins(n);
     for (uint32_t s = 0; s < n; ++s) {
-        pins[s] = ctl_in_[s]->current_out();
-        if ((pins[s] & kInLaunch) != 0) launched_[s] = true;
+        cycle_out_[s].pins = ctl_in_[s]->current_out();
+        if ((cycle_out_[s].pins & kInLaunch) != 0) launched_[s] = true;
         // The inhibit halts an SM that did not fault; a faulting SM runs its
         // own panic drain to the end.
-        if ((pins[s] & kInInhibit) != 0 && !sms_[s].model->is_panicked()) {
+        if ((cycle_out_[s].pins & kInInhibit) != 0 && !sms_[s].model->is_panicked()) {
             inhibited_[s] = true;
         }
     }
@@ -51,7 +74,7 @@ bool MultiSmMachine::tick() {
     // released warps are eligible in this very cycle and the L1 valid vector
     // clears at its edge. A panicked SM is halting, not synchronizing.
     for (uint32_t s = 0; s < n; ++s) {
-        if ((pins[s] & kInGrant) != 0 && launched_[s] && !finished_[s] &&
+        if ((cycle_out_[s].pins & kInGrant) != 0 && launched_[s] && !finished_[s] &&
             !inhibited_[s] && !sms_[s].model->is_panicked()) {
             sms_[s].timing->release_gbarrier();
         }
@@ -64,28 +87,37 @@ bool MultiSmMachine::tick() {
     //    and the port seam's live idle (`soc_top`'s `seam_far_idle`, a
     //    reduction over the link's and the splitter's registers as they
     //    stand this cycle, which the seam register then captures).
-    std::vector<bool> panic_face(n);
-    std::vector<bool> seam_live(n);
+    //    The SMs' ticks share nothing but the memory image, whose per-epoch
+    //    ownership (spec §5.4, §6.8) keeps them apart, and the fabric, each
+    //    reaching only its own ports; so they run on the simulation thread
+    //    pool, with everything that reads or writes machine state before
+    //    and after them, in SM order.
     for (uint32_t s = 0; s < n; ++s) {
         MultiSmSlot& slot = sms_[s];
-        panic_face[s] = slot.model->is_panicked();
-        seam_live[s] = slot.memory->current_port_idle();
-        if (!launched_[s] || finished_[s] || inhibited_[s]) continue;
+        cycle_out_[s].panic_face = slot.model->is_panicked() ? 1 : 0;
+        cycle_out_[s].seam_live = slot.memory->current_port_idle() ? 1 : 0;
+        cycle_out_[s].ticking = (launched_[s] && !finished_[s] && !inhibited_[s]) ? 1 : 0;
+        if (cycle_out_[s].ticking == 0) continue;
         // The parked/ready-wait census reads the state the tick starts from.
         if (slot.timing->current_gbarrier_all_arrived()) {
             slot.stats->gbarrier_parked_cycles++;
             if (faces_[s].current_ready()) slot.stats->gbarrier_ready_wait_cycles++;
         }
+    }
+    SimThreadPool::instance().parallel_for(sim_threads_, n,
+                                           [this](uint32_t s) { tick_sm(s); });
+    for (uint32_t s = 0; s < n; ++s) {
+        const SmCycle& out = cycle_out_[s];
+        if (out.ticking == 0) continue;
         // tick() returns false on the SM's DONE (current_sm_done(), the
         // plane exported below) with its port seam idle — or, on a panicked
         // SM, when its panic drain ends, which need not wait for the seam, so
         // the seam's idle is required here too.
-        const bool more = slot.timing->tick();
-        if (!panicked_ && slot.model->is_panicked()) {
+        if (!panicked_ && out.faulted != 0) {
             panicked_ = true;
             panicked_sm_ = s;
         }
-        if (!more && slot.memory->current_port_idle()) finished_[s] = true;
+        if (out.more == 0 && out.port_idle != 0) finished_[s] = true;
     }
     // The shared fabric advances through the cycle every SM just ticked:
     // its AXI-domain ticks see the commands every SM pushed at this edge.
@@ -93,7 +125,7 @@ bool MultiSmMachine::tick() {
 
     // 3. The control-plane end, over the pipes' far ends and the registered
     //    seam terms as they stand this cycle.
-    std::vector<GbarSyncNode::Inputs> in(n);
+    std::vector<GbarSyncNode::Inputs>& in = node_in_;
     bool all_done = true;
     bool any_panic = false;
     for (uint32_t s = 0; s < n; ++s) {
@@ -123,7 +155,7 @@ bool MultiSmMachine::tick() {
         ctl_in_[s]->step(word);
     }
     for (uint32_t s = 0; s < n; ++s) {
-        TimingModel& t = *sms_[s].timing;
+        const SmCycle& out = cycle_out_[s];
         uint32_t word = 0;
         if (faces_[s].current_ready()) word |= kOutReady;
         if (faces_[s].current_drained()) word |= kOutDrained;
@@ -132,20 +164,20 @@ bool MultiSmMachine::tick() {
         // a join reading the timing model's panic drain as §6.5's DONE would
         // fire a release the program never reached (§4.9.1: the barrier adds
         // no escape path).
-        const bool faulted = sms_[s].model->is_panicked();
-        if (t.current_all_warps_inactive() && !faulted) word |= kOutInactive;
-        if (launched_[s] && t.current_sm_done() && !faulted) word |= kOutDone;
-        if (panic_face[s]) word |= kOutPanic;
+        const bool faulted = out.faulted != 0;
+        if (out.all_inactive != 0 && !faulted) word |= kOutInactive;
+        if (out.sm_done != 0 && !faulted) word |= kOutDone;
+        if (out.panic_face != 0) word |= kOutPanic;
         ctl_out_[s]->step(word);
-        seam_idle_[s]->step(seam_live[s] ? 1u : 0u);
+        seam_idle_[s]->step(out.seam_live != 0 ? 1u : 0u);
     }
     // Each SM's export face registers this cycle's committed terms; the
     // all-arrived rank is forced low on the cycle before a grant reaches the
     // pin, so the node's re-arm always sees the ready fall.
     for (uint32_t s = 0; s < n; ++s) {
         GbarSmFace::Inputs fi;
-        fi.all_arrived = sms_[s].timing->current_gbarrier_all_arrived();
-        fi.drained = sms_[s].timing->current_gbarrier_drained();
+        fi.all_arrived = cycle_out_[s].gbar_all_arrived != 0;
+        fi.drained = cycle_out_[s].gbar_drained != 0;
         fi.release_taken = (ctl_in_[s]->current_out() & kInGrant) != 0;
         faces_[s].step(fi);
     }
