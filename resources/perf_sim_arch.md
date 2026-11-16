@@ -17,7 +17,7 @@ This document describes every file in the simulator, what it does, and where to 
 
 | Runtime config | Purpose |
 |----------------|---------|
-| `sim/configs/dram/DDR3_4Gb_x16_800.ini` | DRAMSim3 timing/structure/system parameters for the DE-10 Nano DDR3-800 target. Loaded by the `dramsim3` memory backend at startup; ignored by the default `fixed` backend. |
+| `sim/configs/dram/DDR3_4Gb_x16_800.ini` | DRAMSim3 timing/structure/system parameters for DDR3-800 (the shelved DE-10 Nano board's memory). Loaded by the `dramsim3` memory backend at startup; ignored by the default `fixed` backend. |
 
 Build: `cmake -B build && cmake --build build -j8`
 

@@ -26,7 +26,7 @@ Walk the trigger table in `CLAUDE.md` (and the RTL additions in `rtl/CLAUDE.md` 
 
 - Architectural behavior changed → edit the spec section in place so it reads as current truth. A bug fix that brings code into conformance with the existing spec needs no spec edit.
 - Sim/runner file added, removed, renamed, or re-scoped → `perf_sim_arch.md`. RTL file → `rtl_arch.md`, and the unit's `.f` list and CMake registration.
-- `rtl/prim/` wrapper added, resized, or re-mapped → all four wrapper artifacts plus `fpga_resource_budget.md`.
+- `rtl/prim/` wrapper added, resized, or re-mapped → all four wrapper artifacts plus the Xilinx census in `rtl/synth/vivado/README.md`.
 - Trace/counter surface → `trace_and_perf_counters.md`.
 
 Comments are timeless: describe the code as it is, in present tense, and cite spec sections for rationale. Never reference plan documents, plan codenames, phase/deliverable numbers, or "previously/now" history — `tools/lint_no_plan_refs.py` catches the mechanical cases, and you are the check for the rest.

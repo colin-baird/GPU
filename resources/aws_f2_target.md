@@ -1,14 +1,14 @@
 # AWS F2 Target — the VU47P, its HBM fabric, and the committed multi-SM mapping
 
-The primary bring-up and deployment target for the multi-SM machine is an
-AWS EC2 F2 instance (the DE-10 Nano is no longer a deployment target). This doc records what that silicon is, how its HBM reaches fabric
+The project's target is an AWS EC2 F2 instance. This doc records what that silicon is, how its HBM reaches fabric
 logic, the multi-SM topology committed against it, and what porting work it
 implies — so the design decisions taken in the RTL tree (one external memory
 port per SM, global reach with a default per-segment placement policy, no
-soft interconnect) can be read against the platform that motivated them. Nothing here is a gate: the local fit
-target for the multi-SM tree is the Vivado worker's xcku5p (see
-`rtl/synth/vivado/README.md`), and Quartus on the Cyclone V A6 remains the
-project's physical authority for the single-SM tree (`rtl/CLAUDE.md` rule 7).
+soft interconnect) can be read against the platform that motivated them. The per-change fit gate
+for the RTL tree is the Vivado worker's xcku5p, a stand-in for this part (see
+`rtl/synth/vivado/README.md` and `rtl/CLAUDE.md` rule 7). An HDK build on
+the VU47P itself is the final word on the deployed shape; it runs on request,
+and no change waits on one.
 
 ## The silicon
 

@@ -23,16 +23,19 @@ Remove the tag in the same changeset that lands the real thing.
 
 The synthesizable SystemVerilog implementation of the GPU defined by
 `/resources/gpu_architectural_spec.md`: the SM, the multi-SM SoC, and the AWS F2
-custom-logic wrapper. Two physical targets, with different roles:
+custom-logic wrapper. There is one physical target:
 
-- **The single SM on the Cyclone V SE 5CSEBA6 (A6, I7) at 150 MHz** — the
-  physical authority's device. Unit probes fit there; whole-SM fits run on the
-  larger A9 of the same family, and their routing status and the A6 area gap
-  are tracked in `resources/project_status.md`.
-- **The multi-SM SoC on the AWS F2's VU47P** — the deployment platform
+- **The multi-SM SoC on the AWS F2's VU47P**
   (`/resources/aws_f2_target.md`): 6 SMs, two per SLR, on the shell's 250 MHz
-  clock with the HBM side at 450 MHz. Its builds run on the F2 build host and
-  gate nothing; the local multi-SM fit target is the Vivado worker's xcku5p.
+  clock with the HBM side at 450 MHz. The local stand-in part for unit, SM,
+  SoC and CL-core fits is the Vivado worker's `xcku5p-ffvb676-2-e`, the same
+  fabric generation and speed grade.
+
+The tree also carries the complete Cyclone V flow of the **shelved**
+single-SM DE-10 Nano target (`rtl/synth/probes/`, the `quartus-fit` skill).
+Nothing requires a Quartus run, no Quartus number gates anything, and its
+recorded results are a frozen record that is not kept current. Run it only
+when the user asks.
 
 **Two authorities:**
 
@@ -44,14 +47,18 @@ custom-logic wrapper. Two physical targets, with different roles:
   (pinned by date in `.devcontainer/Dockerfile`; currently Verilator 5.051,
   Yosys 0.67, SymbiYosys with z3/yices/boolector/bitwuzla, plus gtkwave and
   iverilog), on PATH at `/opt/oss-cad-suite/bin`.
-- **Quartus is the physical authority** — resource fit and static timing analysis,
-  run on the remote synthesis worker: a Quartus Prime Lite 24.1std VM with
-  Cyclone V support, driven over SSH as `quartus-vm` through the launchers in
-  `rtl/synth/probes/` (the `quartus-fit` skill) — see
-  [/resources/quartus_synthesis_worker.md](/resources/quartus_synthesis_worker.md)
-  for access, the job-directory convention, and availability caveats. The geometry
-  estimates in `/resources/fpga_resource_budget.md` are hypotheses; only a fit
-  report confirms them. Nothing is physically true until a fit says so.
+- **Vivado is the physical authority** — resource fit and static timing
+  analysis, at two scales. The per-change gate is a probe on the remote
+  synthesis worker (Vivado ML Standard 2025.2.1 on `xcku5p`, driven over SSH
+  as `quartus-vm` through the launchers in `rtl/synth/vivado/`, the
+  `vivado-fit` skill) — see
+  [/resources/vivado_synthesis_worker.md](/resources/vivado_synthesis_worker.md)
+  for access, the job-directory convention, and availability caveats. The
+  final word on the deployment shape is the HDK build of `rtl/cl/cl_gpu_soc/`
+  on the VU47P (the `f2-build` skill); its host is billed, so it runs when the
+  user asks and no change waits on it. A geometry estimate is a hypothesis;
+  only a fit report confirms it. Nothing is physically true until a fit says
+  so.
 
 **The C++ simulator is the golden model.** The functional model arbitrates
 architectural state; the timing model arbitrates cycle counts;
@@ -77,10 +84,10 @@ rtl/harness/  The Verilated full-SM harness library (SmTopHarness: load/launch/
               the runner RTL backend; never synthesized
 rtl/formal/   SVA property files + SymbiYosys configs (never synthesized)
 rtl/synth/    Vendor flow scripts (Tcl), project templates, and the standalone
-              per-primitive fit assertions. `synth/probes/` is the Quartus
-              flow (Cyclone V, the physical authority); `synth/vivado/` is the
-              Xilinx-target peer -- same launch discipline, a different tool
-              and a different device, and NOT a gate (see rule 7)
+              per-primitive fit assertions. `synth/vivado/` is the Vivado
+              flow (xcku5p, the tier-2 gate; see rule 7); `synth/probes/` is
+              the shelved Quartus flow (Cyclone V), which also holds the
+              probe tops the Vivado probes read
 rtl/cl/       The AWS F2 vendor CL package (`cl_gpu_soc/`, an HDK CL_DIR:
               design/build/verif) -- the one place vendor shell/HBM IP wiring
               lives, wrapping `rtl/core/cl_core.sv`. Exempt by location from
@@ -109,23 +116,33 @@ outside `rtl/prim/`. Every storage structure and every wide multiply goes throug
 a wrapper module. Each wrapper ships **four artifacts, in the same changeset**:
 
 1. A behavioral model that Verilator simulates.
-2. A Quartus mapping — an inference template or an explicit `altsyncram`/DSP IP
-   instantiation.
-3. A standalone fit assertion in `rtl/synth/` pinning its exact M10K/DSP cost.
+2. A Vivado mapping — an inference template steered by `ram_style` / `use_dsp`,
+   or an explicit primitive instantiation.
+3. A standalone fit assertion in `rtl/synth/vivado/` pinning its exact block
+   RAM / LUTRAM / DSP cost.
 4. Documented semantics — read-during-write behavior, power-up state, port
    limits — which the behavioral model must reproduce exactly.
 
-A mismatch between artifact 1 and the real Quartus primitive semantics is the
+A mismatch between artifact 1 and the real device primitive's semantics is the
 highest-severity bug class in this tree: it silently invalidates every downstream
 test result. Adding, resizing, or re-mapping a wrapper instantiation requires
-updating `/resources/fpga_resource_budget.md` in the same changeset — that doc is
-the resource ledger, and its estimate-risk caveats shrink as fit-confirmed numbers
-replace geometry arithmetic.
+updating the Xilinx census in `rtl/synth/vivado/README.md` in the same
+changeset — that is the resource ledger, and its estimates give way to
+fit-confirmed numbers as probes are harvested. Of the existing wrappers only
+`prim_ram_sdp_dc` has a standalone Vivado assertion; the rest are covered by
+the whole-SM probe's storage census, and each gets its own when it is next
+added to, resized or re-mapped.
+
+The existing wrappers also carry their Quartus mapping (`ramstyle` /
+`multstyle` beside the Xilinx attributes; each tool ignores the other's), and
+`/resources/fpga_resource_budget.md` is the Cyclone V M10K/DSP ledger they
+were pinned against. Leave both in place; neither has to be extended or kept
+current for a new or changed wrapper.
 
 ### 3. Synthesizable subset, Verilator-clean
 
 Everything outside `rtl/tb/` and `rtl/formal/` must pass
-`verilator --lint-only -Wall` and Quartus Analysis & Elaboration. `always_ff` /
+`verilator --lint-only -Wall` and Vivado synthesis. `always_ff` /
 `always_comb` only; no `initial` blocks in logic (power-up init lives in
 `rtl/prim/` wrappers per the reset policy); no delays; no tristates; one module
 per file, filename = module name. Style-level rules — naming, the canonical
@@ -154,64 +171,58 @@ runs is a bug.
 
 Cycle counts are *defined* to match the timing model — do not use
 `tools/bench_compare.py` to evaluate an RTL change. The RTL evaluation axes are
-gate pass/fail, resource cost, and Fmax, via the fit-report comparator
-`tools/quartus_compare.py`: `summary` (headline totals, worst setup slack from
-the sibling STA summary, the DE-10 Nano gap line), `entity` (the fit report's
-per-entity table as a tree) and `diff` (entity-by-entity delta between two
-harvested fits, keyed on instance path so a re-pointed module is one row) and
-`census` (the endpoint-family census of the `paths_pairs` reports, playbook §4.1).
-It reads the reports `harvest.sh` pulls into `rtl/synth/probes/results/<job>/`.
+gate pass/fail, resource cost, and Fmax, read from the reports
+`rtl/synth/vivado/harvest.sh` pulls into `rtl/synth/vivado/results/<job>/` and
+checks against the probe's `expected.json`.
 
-A timing-closure campaign on a unit follows
+A timing-closure campaign on a unit follows the method of
 [/resources/rtl_timing_closure_playbook.md](/resources/rtl_timing_closure_playbook.md):
 the contract settled before round 1, the per-round loop, the census-first
-verdict, and the scheduled structural rounds.
+verdict, and the scheduled structural rounds. The playbook's tool detail is
+written for Quartus; its header says what carries over.
 
-### 7. Vivado is a second opinion, never a second authority
+### 7. The Vivado gate, and what its numbers mean
 
-The worker VM also carries Vivado (Kintex UltraScale+, default part
-`xcku5p-ffvb676-2-e`) and the RTL tree can be run through it from
+The gate device is the worker's `xcku5p-ffvb676-2-e`; the flow is
 `rtl/synth/vivado/` -- see
 [/resources/vivado_synthesis_worker.md](/resources/vivado_synthesis_worker.md)
-for the machine and the `vivado-fit` skill for the procedure. It does not move
-any gate:
+for the machine and the `vivado-fit` skill for the procedure.
 
-- **Quartus on the A6 remains the physical authority.** A Vivado result closes
-  nothing, unblocks nothing, and never supersedes a Quartus number. The 150 MHz
-  constraint is a Cyclone V target; a Kintex UltraScale+ -2 part meeting it is
-  not news.
-- **What it is for** is portability and mapping. RTL that only one vendor's
-  front end accepts has a vendor assumption in it, and a second synthesizer
-  finds that mechanically. The inference question rule 2 exists to police --
-  did storage or arithmetic appear that the design never asked for -- is worth
-  asking of two toolchains, and UltraRAM and SRL inference are classes Quartus
-  cannot show us at all.
-- **Resource counts do not convert.** An ALM is a fractured 8-input adaptive
-  cell and a CLB LUT is a 6-input one; never state or imply a ratio. Register
-  counts are the one row that should agree, and a Vivado shortfall there means
-  flops were absorbed or trimmed, not that the mapping is clever.
-- **Rule 2's wrapper discipline is where the port lives.** Every `rtl/prim/`
-  wrapper carries its Xilinx steering attribute beside the Quartus one
-  (`ram_style` beside `ramstyle`, `use_dsp` beside `multstyle`; each tool
-  ignores the other's), so a unit containing a wrapper maps to block RAM /
-  LUTRAM / DSP48E2 by intent under Vivado and the whole SM builds through
-  `rtl/synth/vivado/submit_sm_top.sh`. `prim_ram_sdp_be` is the one wrapper
-  whose Vivado text differs from its Quartus text: Vivado reads the behavioral
-  branch, whose row shape is load-bearing for byte-write inference (a packed
-  two-dimensional row is NOT inferred as a RAM -- it lands in flops, with the
-  `ram_style` attribute ignored under a warning). The M10K/DSP columns of
-  `fpga_resource_budget.md` are unchanged by construction; the Xilinx census
-  lives in `rtl/synth/vivado/README.md`.
-- **Vendor attributes do not carry, silently.** `(* dont_merge *)` and
-  `(* keep *)` are Quartus spellings that Vivado ignores without a warning —
-  measured at the ALU probe as 13,422 FFs against Quartus's 17,440 for the
-  same sources — so every replica bank in the tree carries
-  `dont_touch = "yes"` beside them, and a new bank must too. The form
-  matters: `dont_touch` on a REGISTER keeps the replica under both tools; on a
-  NET it keeps only the net, and an equivalent combinational copy still
-  merges and returns as a LUT1 chain. A replica band that has to survive both
-  tools is a band of flops (the ALU `LANE_REPL` and `fifo_mlab` idiom). Read a
-  Vivado number against the netlist it actually measured.
+- **The gate constraints are the F2's clocks:** 4.000 ns (250 MHz) on the
+  SM/shell clock `clk` and 2.222 ns (450 MHz) on the HBM-side `axi_clk`
+  (`common/clocks_shell.xdc`, `common/clocks_f2.xdc`). The flow's fallback
+  `common/clocks.xdc` is a 6.667 ns file and `soc_top` defaults to a 3.2 ns
+  over-constraint, so a gate run on a probe whose submit script does not
+  select an F2 constraint names one explicitly (`VV_XDC`). The registry in
+  `rtl/synth/vivado/README.md` lists the probes not yet pinned at the gate
+  period.
+- **`impl_status == Successful` is the one hard assertion of every probe;**
+  the storage census (`bram_tile`, `uram`, `lut_mem`, `dsp`) and slack are
+  asserted per probe in its `expected.json`, written before the run.
+- **The stand-in part answers unit and composition questions, not placement
+  on the VU47P.** SLR crossings, the shell's floorplan slice and slice
+  occupancy at the deployed SM count are F2-build questions.
+- **The inference question is the one rule 2 exists to police** -- did storage
+  or arithmetic appear that the design never asked for. Read the synthesis
+  log's RAM / DSP mapping tables, and treat UltraRAM or SRL inference the
+  design did not ask for as a finding.
+- **Vendor attributes must be the ones Vivado reads.** A replica bank carries
+  `(* dont_touch = "yes" *)`. The form matters: on a REGISTER it keeps the
+  replica; on a NET it keeps only the net, and an equivalent combinational
+  copy still merges and returns as a LUT1 chain, so a replica band is a band
+  of flops (the ALU `LANE_REPL` and `fifo_mlab` idiom). The Quartus spellings
+  beside it (`dont_merge`, `keep`) are ignored by Vivado without a warning;
+  they stay where they are and are not required on new code. Read a Vivado
+  number against the netlist it actually measured.
+- **`prim_ram_sdp_be`'s row shape is load-bearing:** Vivado reads the
+  behavioral branch, and a packed two-dimensional row is NOT inferred as a
+  RAM -- it lands in flops, with the `ram_style` attribute ignored under a
+  warning.
+- **Cyclone V numbers do not convert.** The shelved flow's results are in
+  ALMs, M10Ks and nanoseconds on a different fabric; an ALM is a fractured
+  8-input adaptive cell and a CLB LUT a 6-input one, so never state or imply
+  a ratio, and never read a Cyclone V routing or timing verdict as a
+  statement about the F2. Register counts are the one row that should agree.
 
 ## Unit bring-up ladder (incremental verification before end-to-end exists)
 
@@ -228,8 +239,8 @@ Every unit climbs the same five rungs. A unit is DONE when all five pass; each
 rung is mechanical, so the ladder is an agent-executable definition of done:
 
 - **L0 — lint + elaboration.** `verilator --lint-only -Wall` and the yosys
-  parse smoke (`rtl_lint_*`, `rtl_yosys_smoke_*`); Quartus Analysis &
-  Elaboration on the worker as part of the unit's first fit.
+  parse smoke (`rtl_lint_*`, `rtl_yosys_smoke_*`); Vivado synthesis on the
+  worker as part of the unit's first fit.
 - **L1 — spec-derived checks.** Directed TB + SVA properties written from the
   spec and `timing_discipline.md`'s boundary contract for this unit (handshake
   no-loss/no-dup, reset, X-discipline, arbitration). Authored adversarially
@@ -250,15 +261,17 @@ rung is mechanical, so the ladder is an agent-executable definition of done:
   `rtl/tb/lockstep/`), drives both with identical constrained-random legal
   stimulus — backpressure storms, full FIFOs, simultaneous contention the
   workloads never produce — and compares cycle by cycle.
-- **L4 — physical.** The standalone fit assertion (exact resources + Fmax in
-  isolation) on the remote worker (`rtl/synth/probes/<unit>/expected.json`,
-  the `quartus-fit` skill); the unit stays `SYNTH-PENDING` until the result is
-  harvested.
+- **L4 — physical.** The standalone fit assertion (exact resources + slack at
+  the F2 clocks in isolation) on the remote worker
+  (`rtl/synth/vivado/<unit>/expected.json`, the `vivado-fit` skill); the unit
+  stays `SYNTH-PENDING` until the result is harvested. A unit that exists
+  only inside a larger probe (the whole SM, `soc_top`, `cl_core`) is covered
+  by that probe's harvest.
 
 `rtl/prim/` wrappers are the exception on L2/L3: their reference is not the
 timing model but their own documented primitive semantics (wrapper artifact 4),
 checked behaviorally in Verilator. There is no vendor-simulator tier — artifact
-4's semantics must be sourced from Intel's device handbook / primitive user
+4's semantics must be sourced from AMD's UltraScale+ memory and DSP user
 guides, never assumed, and the L4 fit report is the only physical cross-check.
 That raises the stakes on rule 2's semantics-mismatch bug class: when handbook
 wording is ambiguous (read-during-write corners especially), flag it rather
@@ -311,7 +324,7 @@ one entry to the RTL Test-Yield Log in `resources/project_status.md`: date,
 unit, scope of the pass, and each bug it surfaced — or explicitly **"none"**.
 Zero-yield entries are mandatory; a bugs-only log cannot show that the effort
 isn't paying off. Independently, when any RTL bug is found by any means, record
-which gate caught it (authored L1/SVA, replay, lockstep, mutation gate, Quartus,
+which gate caught it (authored L1/SVA, replay, lockstep, mutation gate, a fit,
 review). The log exists to answer two questions: do authored tests find bugs,
 and what fraction of bugs do they find that nothing else did.
 
@@ -326,19 +339,20 @@ and what fraction of bugs do they find that nothing else did.
   unit with `ctest -R '^rtl_.*<unit>'` while iterating; the full `check` is the
   gate. Hard gate: nothing lands red.
 - **Tier 2 — asynchronous, hours, remote.** L4 fit assertions and the
-  whole-SM Quartus fit + STA on the synthesis worker via the
-  `rtl/synth/probes/` launchers and `harvest.sh` (the `quartus-fit` skill,
-  `/resources/quartus_synthesis_worker.md`); on the same VM and under the same
-  submit-and-poll discipline, the non-gating Vivado runs of rule 7 (the
-  `vivado-fit` skill); and, on the F2 build host, the non-gating HDK builds of
-  the CL package (the `f2-build` skill). Submit-and-poll; never block a session
-  on any of them. Long runs — a flagship bench's real-weights `--rtl` /
+  whole-SM / `soc_top` / `cl_core` Vivado fits on the synthesis worker via the
+  `rtl/synth/vivado/` launchers and `harvest.sh` (the `vivado-fit` skill,
+  `/resources/vivado_synthesis_worker.md`); and, on the F2 build host, the
+  on-request HDK builds of the CL package (the `f2-build` skill).
+  Submit-and-poll; never block a session on any of
+  them. Long runs — a flagship bench's real-weights `--rtl` /
   `--rtl-cl` arm, and the `real_long` sweeps behind `check-long` — are also
   tier 2: run them when the user asks, never as a default gate. (The
   synthetic-weight `*_synth_rtl*` chains are short and sit in tier 1.)
 - A change that passed tier 1 but has not yet seen tier 2 is logged in
-  `/UNTESTED.md` with a `SYNTH-PENDING` tag; the next tier-2 result clears the
-  entry or escalates it.
+  `/UNTESTED.md` with a `SYNTH-PENDING` tag; the next Vivado harvest that
+  covers the change clears the entry or escalates it. An older entry that
+  names a Quartus job is not owed that job (see the note heading
+  `/UNTESTED.md`'s entry list).
 
 ## Doc triggers (additions to the root trigger table)
 
@@ -346,10 +360,10 @@ and what fraction of bugs do they find that nothing else did.
 |-------------|---------------------|
 | New/changed RTL module with architectural behavior or interface | `gpu_architectural_spec.md` (in place, as at root) |
 | RTL file added, removed, renamed, or responsibilities changed | `/resources/rtl_arch.md` |
-| Wrapper in `rtl/prim/` added, resized, or re-mapped | `fpga_resource_budget.md` (estimate → fit-confirmed) |
-| Vivado flow scripts or a Vivado probe added/changed | `/resources/vivado_synthesis_worker.md` (the machine and the rules) and `rtl/synth/vivado/README.md` (the probe registry); `/resources/rtl_arch.md` as for any file added or renamed |
+| Wrapper in `rtl/prim/` added, resized, or re-mapped | The Xilinx census in `rtl/synth/vivado/README.md` (estimate → fit-confirmed) |
+| Vivado flow scripts or a Vivado probe added/changed | `/resources/vivado_synthesis_worker.md` (the machine and the rules), `rtl/synth/vivado/README.md` (the probe registry) and the `vivado-fit` skill; `/resources/rtl_arch.md` as for any file added or renamed |
 | Intentional cycle-level divergence from the timing model | Flag to user first; then spec, and `timing_reference_traces.md` if the reference trace was the thing that was wrong |
 | Test authoring/update pass on an RTL unit, or an RTL bug found by any gate | Append to the RTL Test-Yield Log in `resources/project_status.md` (zero-yield entries included; every bug names the gate that caught it) |
-| Quartus probe launchers, `harvest.sh`, or the worker flow changed | `/resources/quartus_synthesis_worker.md` and the `quartus-fit` skill |
+| The shelved Quartus flow's launchers or `harvest.sh` changed (only when the user asks for Quartus work) | `/resources/quartus_synthesis_worker.md` and the `quartus-fit` skill |
 | CL package build scripts, floorplans, or the build-host recipe changed | `rtl/cl/cl_gpu_soc/README.md` and the `f2-build` skill |
 | A **(planned)** tool or harness piece lands | Remove its tag here; root `AGENTS.md` Key References if it ships a new doc |

@@ -46,7 +46,7 @@ Treat the result as "docs that definitely touch this." Then **expand by judgment
 ### 1. Resolve scope
 
 - **Targeted:** run the git commands above. Produce a list of `(doc, section, code files)` audit units covering every doc plausibly affected by the change. When uncertain whether a doc is affected, **include it** — over-selection costs an extra auditor; under-selection silently misses drift. State in your plan which docs you pulled in and why (e.g. "`timing_discipline.md` because `sim/src/timing/*.cpp` changed").
-- **Comprehensive:** the audit units are every section of every doc in the `CLAUDE.md` Document registry (which includes the RTL docs, `rtl/CLAUDE.md`, and the agent and skill files).
+- **Comprehensive:** the audit units are every section of every doc in the `CLAUDE.md` Document registry (which includes the RTL docs, `rtl/CLAUDE.md`, and the agent and skill files), except the rows the registry marks as shelved-target records and the Quartus-specific body of `quartus_synthesis_worker.md`: those are not maintained and are audited only when the user asks.
 
 Map code areas to docs using `CLAUDE.md`'s registry/trigger table. As a rule of thumb for this repo:
 
@@ -62,8 +62,9 @@ Map code areas to docs using `CLAUDE.md`'s registry/trigger table. As a rule of 
 | `sim/tests/**`, `tests/**` | `perf_sim_arch.md` (Tests table) |
 | `rtl/**` (any file added/removed/renamed/re-scoped, `.f` lists, `rtl/CMakeLists.txt`) | `rtl_arch.md`, `rtl/CLAUDE.md` (layout, ladder, tiers) |
 | `rtl/core/**` behavior or interfaces | `gpu_architectural_spec.md` (the section the unit implements — check its sim-only / RTL-only disclaimers), `timing_discipline.md` |
-| `rtl/prim/**` | `fpga_resource_budget.md`, `rtl_arch.md`, `rtl_coding_standard.md` (wrapper conventions) |
-| `rtl/synth/probes/**`, `tools/quartus_compare.py` | `quartus_synthesis_worker.md`, `rtl_timing_closure_playbook.md`, the `quartus-fit` skill |
+| `rtl/prim/**` | `rtl/synth/vivado/README.md` (the Xilinx census), `rtl_arch.md`, `rtl_coding_standard.md` (wrapper conventions) |
+| `rtl/synth/probes/*/*.sv` (probe tops the Vivado probes read) | `rtl/synth/vivado/README.md` |
+| the rest of `rtl/synth/probes/**`, `tools/quartus_compare.py` (the shelved Quartus flow: audit only when the user asks) | `quartus_synthesis_worker.md`, `rtl/synth/probes/README.md`, the `quartus-fit` skill |
 | `rtl/synth/vivado/**` | `vivado_synthesis_worker.md`, `rtl/synth/vivado/README.md`, the `vivado-fit` skill |
 | `rtl/cl/**`, the `hbm_f2` backend, multi-SM sim | `aws_f2_target.md`, `rtl/cl/cl_gpu_soc/README.md`, the `f2-build` skill, spec §5.6 / §9.3 |
 | `kernel_cc/**`, `tests/*_cc/**`, toolchain passes in `tools/` | `kernel_cc_programming_model.md`, `README.md` (bench list) |

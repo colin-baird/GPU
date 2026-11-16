@@ -1,5 +1,19 @@
 # RTL Timing-Closure Playbook
 
+> **Read this first.** This playbook was distilled from campaigns on the
+> Cyclone V, when a single SM on the DE-10 Nano was the target and Quartus
+> the gate. The project's only target is now the AWS F2 and the gate is
+> Vivado at 4.000 ns / 2.222 ns (`rtl/CLAUDE.md` rule 7). **What carries
+> over is the method:** the campaign contract, the round loop, census-first
+> verdicts, the peel-versus-structural rhythm, staffing, verdict discipline
+> and the failure modes. **What does not** is everything tied to the tool or
+> the fabric: the 150 MHz gate, Quartus report names and effort knobs,
+> `tools/quartus_compare.py`, ALM-denominated lever prices, and §11's area
+> contract toward the DE-10 Nano fit. A Vivado campaign reads
+> `rtl/synth/vivado/README.md` (the whole-SM Fmax rounds there are the
+> worked example) for the equivalent reports and levers. The text below is
+> unchanged from the Cyclone V era and is not maintained against it.
+
 A repeatable procedure for driving one RTL unit (or cluster) from a red
 Quartus STA report to its 150 MHz gate — or to a priced, user-decidable
 structure decision — with most of the work done autonomously by agents.

@@ -214,9 +214,10 @@ end
 ## Packages, imports, and compilation units
 
 The tree is consumed by deliberately many frontends — Verilator (lint,
-sim), Quartus Prime **Standard** edition (synthesis; the weakest
-SystemVerilog frontend of the set), Yosys/SymbiYosys (formal), and
-text-level tooling (the style lint, future extractors). Every rule in this
+sim), Vivado (synthesis, the gate), Yosys/SymbiYosys (formal),
+text-level tooling (the style lint, future extractors), and Quartus Prime
+for the shelved Cyclone V flow (the weakest SystemVerilog frontend of the
+set, and the origin of several rules below, which stay in force). Every rule in this
 section exists to keep one source tree legal for the *intersection* of
 those tools, with no per-tool forks.
 
@@ -322,7 +323,7 @@ smoke through the weakest *local* frontend — `yosys -q -p 'read_verilog
 `rtl_yosys_smoke_<unit>` CTests by `rtl/CMakeLists.txt` — alongside the
 Verilator lint gate, so a formal-frontend incompatibility surfaces at
 commit time, not months later when the first SymbiYosys run happens.
-Quartus Analysis & Elaboration on the remote worker remains the tier-2
+Vivado synthesis on the remote worker is the tier-2
 check for the synthesis frontend. Findings to date: statement-position
 attributes, **all import forms** (see § Imports), bare genvar for-loops
 (**Quartus Lite requires explicit `generate`/`endgenerate` regions**),
@@ -431,7 +432,7 @@ endmodule
 
 ## Clocking and reset distribution
 
-- **Single clock domain** (`clk`, 150 MHz target) for the SM. Any future
+- **Single clock domain** (`clk`, 250 MHz on the F2 shell clock) for the SM. Any future
   domain crossing (host interface, external memory) goes through
   synchronizer / async-FIFO modules from `rtl/common/` — never an ad-hoc
   two-flop inline.

@@ -1,27 +1,39 @@
 ---
 name: vivado-fit
-description: Run an RTL unit through the Vivado/Xilinx flow on the synthesis worker VM — submit a fit/place/route job, poll it, harvest the reports, and report the numbers against the probe's assertions. Also covers adding a new Vivado probe for a unit that does not have one. Invoke when the user asks for a Vivado run, a Xilinx/UltraScale fit, a second-toolchain check on some RTL, or a portability check of the tree against a non-Altera synthesizer.
+description: Run an RTL unit, the whole SM, soc_top or cl_core through Vivado on the synthesis worker VM (xcku5p, the RTL tree's per-change physical gate) — submit a fit/place/route job, poll it, harvest the reports, and check the numbers against the probe's expected.json. Also covers adding a Vivado probe for a unit that lacks one. Invoke for a Vivado or UltraScale fit, an L4 fit assertion, a static-timing run at the F2 clocks, a timing- or area-campaign round, a SYNTH-PENDING re-fit, or harvesting a fit that has finished.
 ---
 
 # Vivado fit on the synthesis worker
 
-The Xilinx-target peer of the Quartus probe flow. Everything lives in
+The tier-2 physical gate of the RTL tree. Everything lives in
 `rtl/synth/vivado/`; the machine and the tool are documented in
 [`resources/vivado_synthesis_worker.md`](../../../resources/vivado_synthesis_worker.md),
 which is the authority for anything this file does not answer.
 
 ## Know this before you start
 
-- **This is tier 2 and it is not a gate.** Quartus on the Cyclone V A6 is the
-  RTL tree's single-SM physical authority (`rtl/CLAUDE.md` rule 7; the
-  `quartus-fit` skill). F2 builds of the multi-SM package on the VU47P are a
-  different flow on a different host (the `f2-build` skill). A Vivado result
-  closes nothing, unblocks nothing, and never supersedes a Quartus number. What
-  it answers is portability and mapping: does this RTL read and route under a
-  second synthesizer, and did anything land in a BRAM/DSP/SRL that should not
-  have.
-- **Resource counts do not convert.** Never state or imply an ALM↔LUT ratio.
-  Registers are the one row that should agree across tools.
+- **This is the per-change physical gate** (`rtl/CLAUDE.md` rules 6–7). A
+  harvested Vivado result clears or escalates a `SYNTH-PENDING` entry in
+  `/UNTESTED.md`; nothing is physically true until a fit says so. The part is
+  a stand-in for the F2's VU47P (same fabric generation and speed grade): it
+  answers unit and composition questions. Placement across SLRs, the shell's
+  floorplan slice and slice occupancy at the deployed SM count belong to the
+  HDK build on the F2 host (the `f2-build` skill), which runs only when the
+  user asks.
+- **Gate runs are constrained at the F2 clocks:** 4.000 ns on `clk`
+  (`common/clocks_shell.xdc`), plus 2.222 ns on `axi_clk` for a unit that
+  spans the HBM-side domain (`common/clocks_f2.xdc`). The flow's default
+  `common/clocks.xdc` is a 6.667 ns file; pass `VV_XDC` when the probe's
+  submit script does not already select an F2 constraint (`soc_top` defaults
+  to a 3.2 ns over-constraint), and say which period a quoted slack was
+  measured at.
+- **Nothing submits red.** Tier 1 for the unit (lint on every `.f` that
+  instantiates it, its TBs in both X modes, the `rtl_` ctest subset) passes
+  before a fit is spent on it.
+- **Cyclone V numbers do not convert.** The shelved Quartus flow's results
+  are a frozen record on a different fabric; never state or imply an ALM↔LUT
+  ratio or carry its routing and timing verdicts over. Registers are the one
+  row that should agree across tools.
 - **The worker is a laptop VM with no availability guarantee.** If it is
   unreachable, say so, log the run as `SYNTH-PENDING` in `/UNTESTED.md` per
   `rtl/CLAUDE.md` tier 2, and move on. Never block a session waiting for it.
@@ -32,8 +44,8 @@ which is the authority for anything this file does not answer.
 ## Running an existing probe
 
 1. **Preflight.** `rtl/synth/vivado/worker_status.sh` — it shows both tools'
-   in-flight flows, the completion markers, and free memory. If a Quartus
-   whole-SM fit is running and memory is tight, wait rather than stacking.
+   in-flight flows, the completion markers, and free memory. If another
+   large fit is running and memory is tight, wait rather than stacking.
 
 2. **Submit as a LOCAL background task.** The submit script blocks for the whole
    flow by design (it holds the pty that owns the remote flow); the asynchrony
@@ -86,34 +98,36 @@ which is the authority for anything this file does not answer.
 
 5. **Report what the numbers mean, not just what they are.** `impl_status` is
    the one hard gate. Quote `lut` / `ff` / `bram_tile` / `dsp` / `lut_mem`
-   against the probe's `expected.json` prose, and name the Quartus reference
-   numbers alongside without converting between them. If slack looks
+   against the probe's `expected.json` prose and the previous harvested round
+   of the same probe. If slack looks
    impossibly good, check that the XDC was actually read (`WNS 1e+30` and
    "Timing had been disabled during Placer" mean no clock was defined).
 
 ## Adding a probe for another unit
 
-Reuse, do not fork. A Vivado probe is the Quartus probe's source list plus one
-assertion file.
+Reuse, do not fork. A Vivado probe is a source list, a top and one assertion
+file; where a probe top already exists under `rtl/synth/probes/<unit>/` (the
+shelved Quartus flow's directory, still the home of the shared probe tops),
+read it from there.
 
 1. Copy `submit_alu_unit.sh`; point `RTL_DIR`-relative paths at the unit's
    sources **in compile order** (packages first — `vv_stage` writes `sources.f`
    from that order), set `JOB` (must start with `vv-`), `REV` and `TOP`.
-2. **Read the probe top from `rtl/synth/probes/<unit>/` — do not copy it.** The
-   harness idiom (parallel input re-rank, direct output capture rank,
-   shift-chain stimulus) is a physical-measurement idiom, not a Quartus one; a
-   forked copy will drift from the Quartus probe it is supposed to be
-   comparable to.
+2. **Read an existing probe top from `rtl/synth/probes/<unit>/` — do not copy
+   it.** The harness idiom (parallel input re-rank, direct output capture
+   rank, shift-chain stimulus) is a physical-measurement idiom, not a vendor
+   one. A unit with no probe top there either is the top itself (when its
+   boundary is already functional faces only) or gets a new top written to
+   the same idiom.
 3. Write `<unit>/expected.json` **before the run**, pre-registering what you
-   expect and why, in the Quartus flow's vocabulary (`eq`/`le`/`ge` gates,
-   `expect` prose). At minimum: `impl_status eq Successful`, and the
+   expect and why (`eq`/`le`/`ge` gates, `expect` prose). At minimum: `impl_status eq Successful`, and the
    inference rules the unit's design implies (`bram_tile`, `uram`, `dsp`,
    `lut_mem`).
-4. Pick the timeout from the unit's size. The ALU probe (~11K ALM under
-   Quartus) uses 7200 s.
+4. Pick the timeout from the unit's size. The ALU probe (~12K LUTs) uses
+   7200 s.
 
-**Every `rtl/prim/` wrapper carries its Xilinx attribute beside the Quartus
-one** (`ram_style` / `use_dsp`), so units with wrappers map by intent -- the
+**Every `rtl/prim/` wrapper carries its Xilinx steering attribute**
+(`ram_style` / `use_dsp`), so units with wrappers map by intent -- the
 whole SM does (`submit_sm_top.sh`, probe V2). Read the synthesis log's
 `Block RAM: Final Mapping Report` / `Distributed RAM` / `DSP` tables for the
 census, and grep it for `Synth 8-7186` ("attribute ... ignored, not inferred
@@ -125,8 +139,7 @@ Vivado will silently build from flops.
 Read `results/<job>/<rev>.vivado.log` and `run.log` — in that order. The
 failure-mode table in `resources/vivado_synthesis_worker.md` covers the ones
 specific to this VM (rosettad AOT segfaults, the `~`-in-Tcl path rule, the
-missing-XDC timing result, admission refusals). Two rules from the Quartus
-flow carry over unchanged:
+missing-XDC timing result, admission refusals). Two rules always hold:
 
 - **Escalate rather than loop.** Two failed fix attempts, or a root cause still
   ambiguous, goes to the user with the evidence.

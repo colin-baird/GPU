@@ -12,11 +12,8 @@
 # silently vanishes from WNS.
 #
 #   clk      4.000 ns = 250 MHz -- the shell's clk_main_a0, the SM/shell
-#                       domain. NOT the 150 MHz Cyclone V figure: these units
-#                       never enter the DE-10 Nano build, so the honest
-#                       question for them is the deployment clock, not the A6
-#                       one. Quartus/A6 authority (rtl/CLAUDE.md rule 7) is
-#                       untouched by that -- it simply does not reach here.
+#                       domain. The gate period for that domain
+#                       (rtl/CLAUDE.md rule 7).
 #   axi_clk  2.222 ns = 450 MHz -- the HBM pseudo-channel AXI3 port domain.
 #
 # WHY THE ASYNCHRONOUS GROUP IS LOAD-BEARING. The two domains meet only

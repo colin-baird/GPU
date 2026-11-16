@@ -16,10 +16,10 @@
 # capture rank, shift-chain stimulus) is a physical-measurement idiom, not a
 # Quartus one, and a forked copy would drift.
 #
-# WHAT THE NUMBERS MEAN. The 150 MHz clock is the DE-10 Nano target and this
-# part will meet it easily -- a green slack here is not a project gate and does
-# not close anything (rtl/CLAUDE.md: Quartus on the A6 is the physical
-# authority). What this job answers is portability and mapping: does the RTL
+# WHAT THE NUMBERS MEAN. The default constraint is common/clocks.xdc's
+# 6.667 ns, which this part meets easily; the gate period is 4.000 ns
+# (VV_XDC=common/clocks_shell.xdc; rtl/CLAUDE.md rule 7). What this job
+# answers is mapping: does the RTL
 # read, synthesize and route under Vivado at all, what does the lane datapath
 # cost in CLB LUTs and registers, and does anything land in a BRAM or a DSP
 # that has no business being there -- the same behind-the-back-inference

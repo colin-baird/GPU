@@ -21,7 +21,7 @@ The architecture is loosely inspired by an NVIDIA SM, but constrained for FPGA f
 - **Pipeline:** Fetch -> Decode -> Issue -> Operand Collect -> Dispatch -> Execute -> Writeback
 - **Warps:** 32 threads per warp, with 4-8 resident warps parameterized in config
 - **Execution units:** ALU (also runs `TMEMRD`), pipelined scalar multiply (narrow: `num_multiply_lanes`, default 4), `TENSOR` (the tensor orchestrator: a FIFO of queued tile-matmul/TMEM ops driving a 16x16 weight-stationary systolic array and its shared-memory streamer), iterative divide, LD/ST, `SFU` (special functions; `num_sfu_lanes`, default 2)
-- **Memory system:** direct-mapped L1 data cache, write-through/write-around (no-write-allocate) policy, MSHRs, and address coalescing. External DRAM is modeled by one of two swappable backends — a fixed-latency stub (default for unit tests) and a DRAMSim3 model of the DE-10 Nano DDR3-800 target (default for benchmarks). See `sim/configs/dram/DDR3_4Gb_x16_800.ini` for the canonical config. Also a per-SM **shared-memory scratchpad** (16-bank on-chip BRAM by default, so a warp is served in 2 lane phases) reached via the `SHLD`/`SHST` instructions; warp accesses serialize on bank conflicts and are broadcast-merged for same-word reads. The tensor core feeds its array from a ~1 KB SMEM->array **operand staging buffer**: the streamer refills it with full-width 128 B aligned bank-row reads (conflict-free by construction, A and B on separate cycles) and the array then consumes it at 16 B/cyc per operand. The streamer holds the banks' **read ports** exclusively, with absolute priority, only while a *fill* is running — a few cycles per tile rather than the whole tile period — so a queued `SHLD` is not starved; `SHST` drains concurrently on the independent write ports (the scratchpad banks are simple-dual-port 1R1W BRAMs by default, `shared_mem_dual_port`; read/write hazards against the stream are software-managed). Tile outputs accumulate into a separate SM-global **Tensor Memory** (TMEM, 32 banks x 32-bit x 512 rows = 64 KB by default), written solely by the tensor orchestrator and read solely by `TMEMRD`. A fixed-function **copy engine** (`CPSHAPE`/`CPASYNC`/`CPWAIT`, spec §2.7/§4.6.2) offloads 2D-strided operand staging from the warps entirely: it rides the external-memory transport as a second, id-range-tagged requester (cache priority on the shared request slot, L1 fully bypassed) and writes rows into the scratchpad conflict-free with absolute priority on the banks' write ports; per-warp outstanding-copy counters plus the `CPWAIT`+`BARRIER` idiom order its async writes against consumers. `matmul_shared` stages through it (−15% cycles, −25% issued instructions at the default shape); kernels with computed operands or pre-tiled sources keep SIMT staging per the boundary rule in `resources/kernel_cc_programming_model.md`.
+- **Memory system:** direct-mapped L1 data cache, write-through/write-around (no-write-allocate) policy, MSHRs, and address coalescing. External DRAM is modeled by one of two swappable backends — a fixed-latency stub (default for unit tests) and a DRAMSim3 DDR3-800 model (default for benchmarks). See `sim/configs/dram/DDR3_4Gb_x16_800.ini` for the canonical config. Also a per-SM **shared-memory scratchpad** (16-bank on-chip BRAM by default, so a warp is served in 2 lane phases) reached via the `SHLD`/`SHST` instructions; warp accesses serialize on bank conflicts and are broadcast-merged for same-word reads. The tensor core feeds its array from a ~1 KB SMEM->array **operand staging buffer**: the streamer refills it with full-width 128 B aligned bank-row reads (conflict-free by construction, A and B on separate cycles) and the array then consumes it at 16 B/cyc per operand. The streamer holds the banks' **read ports** exclusively, with absolute priority, only while a *fill* is running — a few cycles per tile rather than the whole tile period — so a queued `SHLD` is not starved; `SHST` drains concurrently on the independent write ports (the scratchpad banks are simple-dual-port 1R1W BRAMs by default, `shared_mem_dual_port`; read/write hazards against the stream are software-managed). Tile outputs accumulate into a separate SM-global **Tensor Memory** (TMEM, 32 banks x 32-bit x 512 rows = 64 KB by default), written solely by the tensor orchestrator and read solely by `TMEMRD`. A fixed-function **copy engine** (`CPSHAPE`/`CPASYNC`/`CPWAIT`, spec §2.7/§4.6.2) offloads 2D-strided operand staging from the warps entirely: it rides the external-memory transport as a second, id-range-tagged requester (cache priority on the shared request slot, L1 fully bypassed) and writes rows into the scratchpad conflict-free with absolute priority on the banks' write ports; per-warp outstanding-copy counters plus the `CPWAIT`+`BARRIER` idiom order its async writes against consumers. `matmul_shared` stages through it (−15% cycles, −25% issued instructions at the default shape); kernels with computed operands or pre-tiled sources keep SIMT staging per the boundary rule in `resources/kernel_cc_programming_model.md`.
 - **Host/program model:** runner loads programs and optional data/lookup-table images, then executes via the `perf_sim` backend
 
 The architectural source of truth is [`resources/gpu_architectural_spec.md`](resources/gpu_architectural_spec.md).
@@ -42,7 +42,7 @@ rtl/                        Synthesizable SystemVerilog SM (rtl/CLAUDE.md is the
                             resources/rtl_coding_standard.md the style guide). Core units so far:
                             the tensor-core systolic array and TMEM (core/) over the prim/
                             wrappers and common/pipe_delay, with Verilator TBs (tb/), bound SVA
-                            (formal/), and remote Quartus fit probes (synth/probes/). tb/replay/
+                            (formal/), and remote fit probes (synth/vivado/, the gate; synth/probes/, the shelved Quartus flow). tb/replay/
                             replays sim-captured tensor boundary traces into the RTL (see
                             resources/trace_and_perf_counters.md section 4; benches dump captures
                             via GPU_SIM_{TENSOR,MEM,COPY,ISSUE}_BOUNDARY_TRACE[_LAUNCH] env vars) and tb/lockstep/
@@ -109,7 +109,7 @@ tools/                      Developer tooling (Python)
   bench_compare.py            A/B benchmark comparison and history tracking
   lint_timing_naming.py       Cross-stage accessor-naming lint
   lint_no_plan_refs.py        No plan-doc references in source comments
-  quartus_compare.py          RTL fit-report census/diff: per-entity ALM/register/DSP tree and entity-by-entity delta between two harvested Quartus fits, with the DE-10 Nano gap line
+  quartus_compare.py          fit-report census/diff for the shelved Quartus flow: per-entity ALM/register/DSP tree and entity-by-entity delta between two harvested Quartus fits
   issue_stream_diff.py        Sim-vs-RTL issue/writeback stream comparator: first divergence, per-warp per-unit drift
   gpt2_model.py               GPT-2 124M fixed-point reference tool (numpy-only): float reference + fixed-point quant study + artifact/golden emitter
 
@@ -294,8 +294,8 @@ Verilator build. Set `GPU_SIM_LAUNCH_DUMP=1` to get a per-launch cycle line from
 either mode for sim-vs-RTL comparison.
 
 `--rtl` composes with `--memory-backend=<fixed|dramsim3>`. The default puts a
-fixed-latency memory behind the SM's Avalon port; `dramsim3` puts the DE-10
-Nano DDR3 model there instead, so the RTL's own numbers carry bank conflicts,
+fixed-latency memory behind the SM's Avalon port; `dramsim3` puts the
+DDR3-800 model there instead, so the RTL's own numbers carry bank conflicts,
 row locality and refresh:
 
 ```bash
@@ -496,7 +496,7 @@ bash ./tests/run_workload_benchmarks.sh --build-dir build --bench gemv --bench m
 bash ./tests/run_workload_benchmarks.sh --build-dir build -- --num-warps=8
 ```
 
-The script defaults to the DRAMSim3 backend (DE-10 Nano DDR3-800 at `sim/configs/dram/DDR3_4Gb_x16_800.ini`); pass `--fixed-memory` to fall back to the fixed-latency stub for ad-hoc runs. The three `*_sms6` entries (the GPT-2 flagships on six SMs) pin `--num-sms=6 --memory-backend=hbm_f2` as their own arguments, which follow the sweep's. A spec line in the script is `name:path[:args]`.
+The script defaults to the DRAMSim3 backend (DDR3-800 at `sim/configs/dram/DDR3_4Gb_x16_800.ini`); pass `--fixed-memory` to fall back to the fixed-latency stub for ad-hoc runs. The three `*_sms6` entries (the GPT-2 flagships on six SMs) pin `--num-sms=6 --memory-backend=hbm_f2` as their own arguments, which follow the sweep's. A spec line in the script is `name:path[:args]`.
 
 ```bash
 bash ./tests/run_workload_benchmarks.sh --build-dir build --fixed-memory
@@ -525,7 +525,7 @@ The real-weights bench is **opt-in** and skips (exit 77) without the weights. Pr
 ```bash
 # full 12-layer prefill, real weights (fixed-latency backend)
 ./build/tests/gpt2_prefill_cc/gpt2_prefill_cc_bench --real --artifacts-dir=models/gpt2/artifacts
-# honest DE-10 DDR3-800 cycle count
+# DDR3-800 (dramsim3 backend) cycle count
 ./build/tests/gpt2_prefill_cc/gpt2_prefill_cc_bench --real --artifacts-dir=models/gpt2/artifacts \
     --memory-backend=dramsim3 --dramsim3-config-path=sim/configs/dram/DDR3_4Gb_x16_800.ini
 ```

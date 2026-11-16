@@ -1,11 +1,19 @@
 ---
 name: quartus-fit
-description: Run an RTL unit or the whole SM through Quartus on the synthesis worker VM (Cyclone V, the project's physical authority) — submit a probe's fit + STA job, poll it, harvest the reports under the flow lock, check them against the probe's expected.json, and read them with tools/quartus_compare.py. Also covers adding a probe for a unit that lacks one. Invoke for a Quartus or Cyclone V fit, an L4 fit assertion, a static-timing run, a timing- or area-campaign round, a SYNTH-PENDING re-fit, or harvesting a fit that has finished.
+description: SHELVED FLOW — use only when the user explicitly asks for a Quartus or Cyclone V run. Runs an RTL unit or the whole SM through Quartus on the synthesis worker VM (the shelved single-SM DE-10 Nano target) — submit a probe's fit + STA job, poll it, harvest the reports under the flow lock, check them against the probe's expected.json, and read them with tools/quartus_compare.py. Not the RTL gate: L4 fit assertions, SYNTH-PENDING re-fits and campaign rounds go through the vivado-fit skill.
 ---
 
 # Quartus fit on the synthesis worker
 
-The tier-2 physical gate of the RTL tree. Everything lives in
+> **This flow is shelved.** The F2 is the project's only target and Vivado is
+> the physical gate (`rtl/CLAUDE.md`; the `vivado-fit` skill). Nothing
+> requires a Quartus run, no Quartus result clears or creates a
+> `SYNTH-PENDING` entry, and the recorded Cyclone V results are a frozen
+> record. Follow this procedure only when the user asks for a Quartus or
+> Cyclone V run. The text below is the procedure as it stood when the flow
+> was the gate, and is not kept current.
+
+The Cyclone V fit flow. Everything lives in
 `rtl/synth/probes/`; the machine and its rules are
 [`resources/quartus_synthesis_worker.md`](../../../resources/quartus_synthesis_worker.md),
 and a multi-round campaign follows
@@ -15,10 +23,10 @@ This file is the operator procedure; those two are the authority behind it.
 
 ## Know this before you start
 
-- **This is the physical authority** (`rtl/CLAUDE.md` rules 6–7). A harvested
-  Quartus result clears or escalates a `SYNTH-PENDING` entry in
-  `/UNTESTED.md`; nothing is physically true until a fit says so. Vivado
-  (the `vivado-fit` skill) is a second opinion and never substitutes.
+- **A result here is a Cyclone V datapoint, not a gate.** It clears no
+  `SYNTH-PENDING` entry and says nothing about the F2; record it where the
+  user asks for it, and do not carry ALM counts or slack across to Vivado
+  numbers.
 - **Tier 2 is submit-and-poll.** The worker is a laptop VM with no
   availability guarantee. Every submit script runs `probe_check_worker`
   first; if it prints `worker unavailable` (exit 2), log the run as

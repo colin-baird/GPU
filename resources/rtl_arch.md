@@ -5,13 +5,19 @@ contracts it exposes. It is the peer of [`/resources/perf_sim_arch.md`](/resourc
 and carries the same update triggers: a file added, removed, renamed, or with meaningfully changed
 responsibilities updates this document in the same changeset.
 
-The tree's governing rules -- the two authorities (Verilator for correctness, Quartus for physical),
+The tree's governing rules -- the two authorities (Verilator for correctness, Vivado for physical),
 the primitive-wrapper discipline, the synthesizable subset, the reset/X policy, the timing
 discipline, the bring-up ladder and the two validation tiers -- live in
 [`/rtl/CLAUDE.md`](/rtl/CLAUDE.md). Style conventions live in
 [`/resources/rtl_coding_standard.md`](/resources/rtl_coding_standard.md). Architectural truth lives
 in [`/resources/gpu_architectural_spec.md`](/resources/gpu_architectural_spec.md); the resource
-ledger lives in [`/resources/fpga_resource_budget.md`](/resources/fpga_resource_budget.md).
+census for the F2 target lives in [`/rtl/synth/vivado/README.md`](/rtl/synth/vivado/README.md).
+
+**Fit status in the per-unit entries is mostly Cyclone V data** (probe numbers `P<n>`, ALMs, M10Ks,
+slack against 150 MHz), recorded when a single SM on the DE-10 Nano was the target. That target is
+shelved: those figures are a frozen record, not maintained, and say nothing about the F2. A unit's
+current physical status is its Vivado probe (`V<n>`) in `rtl/synth/vivado/README.md`, or the
+whole-SM / `soc_top` / `cl_core` probe that contains it.
 
 **How to read the per-unit entries.** Each names the unit's responsibility, its key contract points,
 its sim mirror, and its fit status. Contract points are cited **by their header section name** --

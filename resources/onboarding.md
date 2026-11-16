@@ -60,7 +60,7 @@ rtl/                       Synthesizable SystemVerilog SM (RTL effort; rtl/CLAUD
                            tree contract, resources/rtl_coding_standard.md the style guide).
                            prim/ = device-primitive wrappers, common/ = generic building
                            blocks, core/ = SM logic, tb/ = Verilator TBs, formal/ = SVA,
-                           synth/probes/ = remote Quartus fit assertions, cl/ = AWS F2
+                           synth/vivado/ = remote Vivado fit assertions (the gate), cl/ = AWS F2
                            custom-logic packages (stock HDK CL_DIRs -- the one place vendor
                            IP is instantiated). The tier-1 gates
                            register as CTests (rtl_lint_*, rtl_yosys_smoke_*, rtl_tb_*), so
@@ -93,7 +93,7 @@ tools/                     Developer tooling (Python)
                               --verify-logits also every step's int32 logits row)
   lint_timing_naming.py      Cross-stage accessor-naming lint (CTest: timing_naming_lint)
   lint_no_plan_refs.py       No plan-doc references in source comments (CTest: no_plan_refs_lint)
-  quartus_compare.py         RTL fit-report census/diff (summary / entity / diff over the reports
+  quartus_compare.py         Fit-report census/diff for the shelved Quartus flow (summary / entity / diff over the reports
                               harvest.sh pulls into rtl/synth/probes/results/<job>/)
   render_signal_diagram.py   Architecture-poster renderer (DOT/Mermaid/draw.io/SVG/PNG)
   diagram_extract_ast.py     libclang signal-flow extractor (default --source=ast)
@@ -157,7 +157,7 @@ The timing model is a faithful **synchronous-pipeline** model — this is Princi
 - **`SFU`/`TLOOKUP`** bypass the data cache entirely (dedicated table BRAM).
 - **External DRAM backend (test vs. bench split)** — the simulator picks between two backends behind the same `ExternalMemoryInterface`:
   - `fixed` (default) — `FixedLatencyMemory`, every request completes after exactly `external_memory_latency_cycles`. Used by all unit tests so cycle counts are predictable.
-  - `dramsim3` — `DRAMSim3Memory`, a thin wrapper over upstream DRAMSim3 configured for the DE-10 Nano DDR3-800 target (`sim/configs/dram/DDR3_4Gb_x16_800.ini`). Used by performance benchmarks so numbers reflect real DDR3 bandwidth, bank/bus contention, and row-buffer locality. Selected by `SimConfig::memory_backend = "dramsim3"` (or `--memory-backend=dramsim3` on the bench/runner CLI).
+  - `dramsim3` — `DRAMSim3Memory`, a thin wrapper over upstream DRAMSim3 configured as DDR3-800 (`sim/configs/dram/DDR3_4Gb_x16_800.ini`). Used by performance benchmarks so numbers reflect real DDR3 bandwidth, bank/bus contention, and row-buffer locality. Selected by `SimConfig::memory_backend = "dramsim3"` (or `--memory-backend=dramsim3` on the bench/runner CLI).
   - `hbm_f2` — the AWS F2 deployment path: the per-SM port splitter over Avalon→AXI3 bridge models (`HbmF2Channel`) on one shared `HbmFabric` — register slices, the HBM IP's ports and switch, the 32 HBM2 pseudo-channels as one DRAMSim3 engine (`sim/configs/dram/HBM2_F2_x64_pc.ini`). Built at every SM count; the way to simulate multi-SM performance for the deployment target. Selected by `--memory-backend=hbm_f2`.
   - Architectural details (CDC FIFO model, chunked transfers, reserved request-FIFO regions, the F2 path's crossings and slice map) are in `gpu_architectural_spec.md` §5.6.
 
@@ -289,7 +289,7 @@ The script emits structured `RESULT` and `SUMMARY` lines. Run a subset with `--b
 
 Benchmarks run concurrently by default (`--jobs`, default = CPU count capped at 8; `--jobs 1` for the serial sweep). The reported numbers are all simulated quantities, so concurrency affects only wall time, and the output stays in canonical benchmark order — the `RESULT`/`SUMMARY` stream is byte-identical either way.
 
-Benchmarks default to the **DRAMSim3** backend (DE-10 Nano DDR3-800). Pass `--fixed-memory` to fall back to the fixed-latency stub. Unit tests stay on the fixed backend regardless — keep them that way unless you really do want a DRAM-aware regression, since DRAMSim3 cycle counts depend on row-buffer state and aren't suitable as oracles.
+Benchmarks default to the **DRAMSim3** backend (DDR3-800). Pass `--fixed-memory` to fall back to the fixed-latency stub. Unit tests stay on the fixed backend regardless — keep them that way unless you really do want a DRAM-aware regression, since DRAMSim3 cycle counts depend on row-buffer state and aren't suitable as oracles.
 
 ---
 

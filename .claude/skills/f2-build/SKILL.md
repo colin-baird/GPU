@@ -12,11 +12,11 @@ floorplan files and the SM-count switch. Platform background is
 
 ## Know this before you start
 
-- **Not a gate.** No F2 result gates anything (`aws_f2_target.md`); the local
-  multi-SM fit target is the Vivado worker's xcku5p, and Quartus on the
-  Cyclone V stays the single-SM physical authority (`rtl/CLAUDE.md` rule 7).
-  An F2 round answers placement, SLR-crossing and Fmax questions about the
-  deployment shape.
+- **The final word on the deployed shape, but no change waits on it.** The
+  per-change physical gate is the Vivado worker's xcku5p (`rtl/CLAUDE.md`
+  rule 7; the `vivado-fit` skill). An F2 round answers what the stand-in part
+  cannot: placement, SLR crossings, slice occupancy and Fmax for the
+  deployment shape on the VU47P. It runs when the user asks.
 - **The host costs money while it runs** (m6i.4xlarge, about $0.77/h). Start
   it only when the user's task needs a build or a checkpoint analysis, and
   **stop it before the session ends** — after the harvest, after a failure,
@@ -45,12 +45,32 @@ named by the commit it measured.
 
 ## 1. Credentials, start, connect
 
-- Region `us-east-1`, instance `i-07b3022840404e7c2`, user `rocky`.
+- **The build host is archived, not stopped.** Instance `i-07b3022840404e7c2`
+  was terminated on 2026-11-01 while the project is paused; its two disks live
+  on as EBS snapshots in the archive tier (tag `Archive=f2-build-vm-2026-11-01`):
+  `snap-08e8f791762a1b071` (the 200 GB root: Vivado 2025.2, `~/aws-fpga` HDK
+  2.3.4, `~/gpu`, every round's build output) and `snap-062714faec8442129` (the
+  AMI's 10 GB `/dev/sdb`). Rebuild the host before anything below, with the
+  user's go-ahead — a restore is billed and takes 24–72 h:
+  1. `aws ec2 restore-snapshot-tier --snapshot-id <id> --permanent-restore` for
+     each, then wait until `describe-snapshots` reports `StorageTier=standard`.
+  2. Launch an m6i.4xlarge from the FPGA Developer AMI `ami-0ade775ce1137d8d3`
+     (key `f2-build`, security group `sg-0b621175e142527b7`), stop it, create
+     gp3 volumes from the two snapshots in its availability zone, swap them in
+     at `/dev/sda1` and `/dev/sdb`, start it, and delete the AMI's stock
+     volumes. Booting an instance launched from the AMI keeps the AMI's
+     product code, which the preinstalled Vivado licence relies on.
+  3. Put the new instance id in the `f2-build-vm` alias in `~/.ssh/config`
+     and in this section; delete the archived snapshots once the host is
+     confirmed good.
+  *This restore sequence has not been run yet — confirm it and fold the exact
+  commands in here.*
+- Region `us-east-1`, user `rocky`.
 - AWS auth is SSO with ~8 h credentials. If any `aws` call fails on auth, the
   user must run `! aws sso login --use-device-code --no-browser` — you cannot
   complete the device flow yourself.
-- Start: `aws ec2 start-instances --instance-ids i-07b3022840404e7c2`, then
-  `aws ec2 wait instance-running --instance-ids i-07b3022840404e7c2`.
+- Start: `aws ec2 start-instances --instance-ids <id>`, then
+  `aws ec2 wait instance-running --instance-ids <id>`.
 - Connect: `ssh f2-build-vm`. This network blocks outbound port 22, so the
   alias in `~/.ssh/config` tunnels through an EC2 Instance Connect Endpoint
   (`ProxyCommand aws ec2-instance-connect open-tunnel --instance-id …`). It is
@@ -148,7 +168,7 @@ route cannot be salvaged — re-run it.
 
 Restore the host copy's `small_shell_cl_pnr_user.xdc`, confirm no Vivado is
 still running (`ssh f2-build-vm 'pgrep -af vivado'`), then
-`aws ec2 stop-instances --instance-ids i-07b3022840404e7c2`. If a build is
+`aws ec2 stop-instances --instance-ids <id>`. If a build is
 still running and the session must end, tell the user the host is running and
 what it is costing; do not leave that implicit.
 

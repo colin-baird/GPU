@@ -1,11 +1,11 @@
-# 150 MHz SM clock target, the same constraint the Quartus flow's clocks.sdc
-# carries -- kept identical so a Vivado round and a Quartus round are answering
-# the same question, not two differently-constrained ones.
+# The fallback constraint for a probe whose submit script selects no other:
+# 6.667 ns (150 MHz), the same period the shelved Quartus flow's clocks.sdc
+# carries.
 #
-# The 150 MHz figure is the DE-10 Nano (Cyclone V SE) target and is NOT a
-# Kintex UltraScale+ target: this part will meet it with room to spare, so a
-# green Vivado slack number is not news and is not the project's timing gate.
-# Quartus on the A6 remains the physical authority (rtl/CLAUDE.md). What the
+# This is NOT the project's gate period. The gate is the F2's clocks
+# (clocks_shell.xdc / clocks_f2.xdc; rtl/CLAUDE.md rule 7), and this part
+# meets 150 MHz with room to spare, so a green slack against this file is not
+# news. What the
 # constraint buys here is a defined clock -- with no XDC, Vivado reports WNS
 # 1e+30 and the placer prints "Timing had been disabled during Placer", which
 # is a meaningless number, not a passing one.

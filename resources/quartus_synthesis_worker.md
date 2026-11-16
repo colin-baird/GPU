@@ -1,7 +1,15 @@
 # Quartus Synthesis Worker
 
-The remote machine that serves as the **physical authority** for the RTL effort
-(`/rtl/CLAUDE.md` — resource fit and static timing analysis). It is a Quartus
+> **Status: the machine is live; the Quartus flow on it is shelved.** The
+> project's only target is the AWS F2, and the RTL tree's fit gate is Vivado
+> on this same VM (`/resources/vivado_synthesis_worker.md`, which relies on
+> this document for the machine: provisioning, access, availability, the
+> job-directory convention and the launch discipline). Everything below that
+> is specific to Quartus or the Cyclone V describes the flow as it stood when
+> a single SM on the DE-10 Nano was the target. It is kept in case that
+> target returns, is not maintained, and is run only when the user asks.
+
+The remote machine the RTL effort's fit and static-timing jobs run on. It carries a Quartus
 installation reachable over SSH from the devcontainer; this document is the
 operator reference for what it is, how access is provisioned, and how to drive
 it. The submit-and-poll launchers are the per-probe scripts in

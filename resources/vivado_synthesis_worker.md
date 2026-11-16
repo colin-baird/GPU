@@ -1,43 +1,44 @@
-# Vivado Synthesis Worker (Xilinx target)
+# Vivado Synthesis Worker (the RTL tree's fit gate)
 
-The **second toolchain** on the same worker VM that serves Quartus: AMD Vivado
-targeting Kintex UltraScale/UltraScale+, driven from the devcontainer over the
-same SSH alias. This document is the operator reference for it, and it is
-written as a **delta from [/resources/quartus_synthesis_worker.md](/resources/quartus_synthesis_worker.md)** —
-where a rule is the same it says so, where it differs it says why. Read that
-document first; everything it says about the machine, provisioning, mDNS
-availability and the submit-and-poll posture still applies unchanged.
+AMD Vivado on the remote worker VM, targeting Kintex UltraScale/UltraScale+
+and driven from the devcontainer over the `quartus-vm` SSH alias. It is the
+**per-change physical gate** for the RTL tree (`/rtl/CLAUDE.md` rule 7). This
+document is the operator reference for it. Its body explains many rules by
+comparison with the Quartus flow on the same machine, as a **delta from
+[/resources/quartus_synthesis_worker.md](/resources/quartus_synthesis_worker.md)**.
+That document is the reference for the machine itself: provisioning, mDNS availability and the
+submit-and-poll posture apply unchanged. The Quartus flow it also describes is
+shelved.
 
 **Verified against the live install 2026-08-30.**
 
 ## What this is for, and what it is not
 
-The project's target is the DE-10 Nano (Cyclone V SE 5CSEBA6) at 150 MHz.
-**Quartus on that device remains the physical authority** (`/rtl/CLAUDE.md`):
-resource gates, timing closure and the A6 fit verdict are Quartus numbers, and
-nothing here changes that. A green Vivado result closes nothing.
+The project's target is the AWS F2's VU47P (`/resources/aws_f2_target.md`).
+**A Vivado fit on this worker is the gate a change under `/rtl/` answers to**:
+a probe's harvested result clears or escalates a `SYNTH-PENDING` entry, and
+resource and timing verdicts are Vivado numbers at the F2 clocks (4.000 ns on
+`clk`, 2.222 ns on `axi_clk`).
 
-What the Vivado path buys is a **second, independent mapping of the same RTL**:
+- **The part is a stand-in.** `xcku5p-ffvb676-2-e` is the same fabric
+  generation and speed grade as the VU47P, on one die and without the shell.
+  It answers "does this unit, SM or composition map, route and close". It
+  cannot answer SLR placement, the shell's floorplan slice or slice occupancy
+  at the deployed SM count: those are questions for the HDK build on the F2
+  host (the `f2-build` skill), which runs only when the user asks.
+- **Inference is the highest-value question a probe asks.** "Did anything
+  land in a block RAM, a DSP, an UltraRAM or an SRL that has no business
+  there" is what the wrapper discipline exists to police; each probe's
+  `expected.json` gates the storage rows its design implies.
+- **`impl_status == Successful` is the one hard assertion of every probe.**
 
-- **Portability as a gate.** RTL that only one vendor's front end will accept
-  is RTL with a vendor assumption in it. A second synthesizer reading the same
-  sources finds those assumptions mechanically.
-- **A second opinion on inference.** "Did anything land in a block RAM or a
-  DSP that has no business there" is the highest-value question the fit
-  probes ask, and asking it of two toolchains is strictly more than asking it
-  of one — UltraRAM and SRL inference are classes Quartus could not have shown
-  us at all.
-- **A path to a bigger device.** The whole-SM shape does not fit the A6 without
-  the lane/area work; `xcku5p` has room. A Vivado fit cannot answer an A6
-  question, but it can answer "does this compose and route at all" on a part
-  where routability is not the binding constraint.
-
-**Resource counts do not convert.** An ALM is a fractured 8-input adaptive
-cell; a CLB LUT is a 6-input one. There is no honest ALM↔LUT ratio, and none is
-implied anywhere in this flow. Registers are the one row that should agree,
-because flop count is design-determined — a Vivado FF count well below the
-Quartus register count means flops were absorbed (into SRLs) or trimmed, and
-the netlist being measured is not the one intended.
+**Cyclone V resource counts do not convert.** The shelved Quartus flow's
+results are in ALMs: an ALM is a fractured 8-input adaptive cell; a CLB LUT is
+a 6-input one. There is no honest ALM↔LUT ratio, and none is implied anywhere
+in this flow. Registers are the one row that should agree, because flop count
+is design-determined — a Vivado FF count well below the design's register
+count means flops were absorbed (into SRLs) or trimmed, and the netlist being
+measured is not the one intended.
 
 **Vendor attributes do not carry, and the tool does not say so.** The first
 run of the ALU probe (2026-08-30) measured 13,422 FFs against Quartus's 17,440
@@ -190,9 +191,11 @@ Five things about it are load-bearing:
 ### Constraints
 
 Vivado has no `.sdc`-by-convention pickup: constraints go in an **`.xdc`** that
-must be read explicitly. `common/clocks.xdc` carries the same 150 MHz
-`create_clock` the Quartus flow's `clocks.sdc` does, so both tools answer the
-same question.
+must be read explicitly. The gate periods are the F2's: `common/clocks_shell.xdc`
+and `common/clocks_f2.xdc`, below. `common/clocks.xdc`, the file a submit
+script falls back to when it selects none, carries a 6.667 ns (150 MHz)
+`create_clock` from the shelved Cyclone V target; a gate run on such a probe
+passes `VV_XDC` explicitly.
 
 **A two-clock probe needs no flow change — only a different XDC.** The F2
 memory path crosses the SM/shell domain into the HBM ports' AXI domain, so its
@@ -221,10 +224,7 @@ knowing before reading a result:
   which constraint produced the number it quotes.
 
 `common/clocks_shell.xdc` is the single-clock companion — `clk` at 4.000 ns
-alone — for the soc-scope units that live entirely in the shell domain. Both
-files deliberately drop the 150 MHz figure: their units never enter the DE-10
-Nano build, so the deployment clock is the only period anyone will run them at,
-and `rtl/CLAUDE.md` rule 7's Quartus/A6 authority does not reach them.
+alone — for units that live entirely in the SM/shell domain.
 
 **With no XDC there are no clocks**, and the reports come back meaningless —
 WNS `1e+30`, and the placer prints `Timing had been disabled during Placer`.
@@ -444,6 +444,6 @@ Same shape as adding a Quartus device family; the pitfalls differ.
 ## JTAG / hardware
 
 `hw_server` and the FTDI tools are wrapped and `52-xilinx-*.rules` udev rules
-are installed, but **there is no UltraScale+ board attached** — the user's
-hardware is a Terasic DE10-Nano (Cyclone V, Quartus). Treat Vivado work as
-bitstream-generation-only unless the user says a Xilinx board is connected.
+are installed, but **there is no UltraScale+ board attached** to the worker:
+the F2 is reached through AWS, not JTAG. Treat Vivado work here as fit and
+timing only unless the user says a Xilinx board is connected.

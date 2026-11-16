@@ -1,5 +1,12 @@
 # FPGA Device-Resource Budget (DE-10 Nano, Cyclone V SE 5CSEBA6)
 
+> **Shelved-target record.** This ledger budgets a single SM on the DE-10
+> Nano, which is shelved; the project builds only for the AWS F2.
+> It is kept in case that target returns and is **not maintained**: a wrapper
+> change does not have to update it, and its numbers may be stale. The F2
+> resource census (block RAM, LUTRAM, DSP on UltraScale+) lives in
+> `rtl/synth/vivado/README.md`.
+
 On-chip memory (M10K block) and DSP audit for the single-SM design, at the
 **post-capacity-migration defaults** (TMEM 512 rows / 64 KB, SMEM 8192 words /
 32 KB, L1 256 lines / 32 KB). This is the reference for "does the design still

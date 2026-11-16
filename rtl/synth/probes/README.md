@@ -1,4 +1,12 @@
-# Fit-assertion probes (tier 2, remote Quartus worker)
+# Fit-assertion probes (shelved Quartus flow)
+
+> **Shelved.** These probes pin RTL units on the Cyclone V, from when a single
+> SM on the DE-10 Nano was the target. The project's only target is now the
+> AWS F2 and the RTL fit gate is `../vivado/`. Nothing requires a job here,
+> no result here clears or creates a `SYNTH-PENDING` entry, and the registry
+> below is a frozen record that may be stale; run one only when the user
+> asks. The probe tops in this directory are still live sources: several
+> Vivado probes read them.
 
 Standalone Quartus fit/STA jobs pinning the physical cost of RTL units on
 the target device (Cyclone V SE `5CSEBA6U23I7`, 150 MHz SDC), run on the

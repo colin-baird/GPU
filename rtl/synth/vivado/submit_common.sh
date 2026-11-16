@@ -51,8 +51,9 @@ VV_PART=${VV_PART:-xcku5p-ffvb676-2-e}
 # out-of-context: no I/O buffers, the analogue of Quartus VIRTUAL_PIN. `top`
 # is for a design with a real XDC and real pins.
 VV_MODE=${VV_MODE:-ooc}
-# The constraint file staged as the job dir's XDC. Probes take the shared
-# 150 MHz clocks.xdc; a design with real pins overrides it with its own.
+# The constraint file staged as the job dir's XDC. A probe that names none
+# falls back to the shared 6.667 ns clocks.xdc, which is not the gate period
+# (rtl/CLAUDE.md rule 7); a gate run names clocks_shell.xdc or clocks_f2.xdc.
 VV_XDC=${VV_XDC:-}
 # 1 adds phys_opt_design after place and after route (build.tcl). Default 0:
 # a probe's numbers stay comparable with the rounds already harvested. The

@@ -17,9 +17,10 @@
 # a Xilinx attribute beside its Quartus one. `impl_status == Successful` is the
 # one hard gate; the storage/DSP rows are the inference census.
 #
-# WHAT IT DOES NOT ANSWER: anything about the A6. Quartus on the DE-10 Nano
-# remains the physical authority (rtl/CLAUDE.md rule 7); a route here closes
-# nothing there, and no resource row converts.
+# WHAT IT DOES NOT ANSWER: placement on the F2's VU47P (SLR crossings, the
+# shell's floorplan slice, slice occupancy at the deployed SM count) -- the
+# xcku5p is a stand-in part (rtl/CLAUDE.md rule 7) -- and anything about the
+# shelved Cyclone V target, whose resource rows do not convert.
 #
 # THE TOP IS THE FUNCTIONAL BOUNDARY. `sm_top_synth` (read from
 # synth/probes/sm_top/, unforked) keeps the launch/load/Avalon/status/panic
