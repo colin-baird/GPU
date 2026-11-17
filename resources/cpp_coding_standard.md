@@ -326,26 +326,53 @@ Catch exceptions at the top level (`main.cpp`). Do not use exceptions for flow c
 
 Use `//` for all comments. No `/* */` blocks.
 
-Comment intent, not mechanics. Good:
+A comment states what the code cannot: intent, units, when a value is valid,
+the spec section that governs it. Nothing else.
 
-```cpp
-// Seed next from current at start of cycle
-scoreboard_.seed_next();
-```
+1. **Intent, not mechanics.** Good:
 
-Unnecessary:
+   ```cpp
+   // Seed next from current at start of cycle
+   scoreboard_.seed_next();
+   ```
 
-```cpp
-// Increment i
-i++;
-```
+   Unnecessary:
 
-Place a brief comment above non-obvious code blocks, algorithm steps, or design decisions:
+   ```cpp
+   // Increment i
+   i++;
+   ```
 
-```cpp
-// All-or-nothing: if all 32 addresses in same 128B line -> 1 request
-uint32_t first_line = current_entry_.trace.mem_addresses[0] / line_size_;
-```
+2. **Size.** A comment block is at most six lines; a class-level comment
+   that states the class's contract may run to twelve. A member or signal
+   gets one or two: its meaning and when it is valid, not how it was
+   derived. A fact that holds for a whole class or module ("every peer
+   pointer is null in unit tests") is said once, at the class, not at each
+   member.
+3. **One home.** An invariant is stated once, at the declaration it
+   protects, in one sentence, naming the guard or test that checks it where
+   one exists. A derivation lives once, at the constant or function that
+   encodes it. Do not restate another file's contract; cite it.
+4. **Never in source:** how the code got here (rounds, probe or defect ids,
+   dates, authorizations, "previously", "now", "no longer"); measurements
+   (slack, achieved frequency, resource counts, benchmark deltas); rejected
+   alternatives; arguments longer than six lines; another unit's internals;
+   anything that does not exist yet ("until X lands", "the future Y",
+   "provisional").
+5. **Where those go instead.** A measurement: the fit results or
+   `resources/project_status.md`. Why a unit has the shape it has and the
+   argument that it is sound: the architectural spec,
+   `resources/timing_discipline.md`, or for an RTL unit its design note
+   (`resources/rtl_coding_standard.md` § Comments). What a change did and
+   why: the commit message. Work still owed: `UNTESTED.md`.
+6. **Citations.** Cite the spec by section number and another file by path
+   and symbol. Never cite a line number, and never write "see X's header".
+7. **Tool-read comments** keep their one-line form and their position:
+   `// timing-naming-allow: <reason>`, `// sim-instrumentation`,
+   `// test-only-override`, `// back-pointer`, `// config`, `// NOLINT`.
+8. **Deleting a comment needs no justification.**
+   `tools/check_comment_only.py --base <ref>` proves that a change touched
+   comments only.
 
 No Doxygen-style `/** */` doc comments. The architecture document (`perf_sim_arch.md`) and test files serve as interface documentation.
 

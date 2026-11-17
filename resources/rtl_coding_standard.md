@@ -466,12 +466,36 @@ endmodule
 - **`begin`/`end` on every multi-line conditional body**; single-line
   bodies may omit them only when the whole statement fits on one line.
 - **One module per file, filename = module name** (contract rule 3).
-- **Comments:** `//` only, intent over mechanics — same rules as the C++
-  standard. Every module opens with a short header comment: what it is,
-  which spec section governs it, and (for `rtl/core/`) which sim stage it
-  mirrors.
+- **Comments:** `//` only; the rules and budgets are § Comments below.
 - Blank lines separate port groups, logical sections within a block, and
   processes.
+
+---
+
+## Comments
+
+The C++ standard's § Comments applies in full
+(`resources/cpp_coding_standard.md`). On top of it:
+
+- **File header budget: 60 lines for a unit or cluster, 30 for a package and
+  for anything under `rtl/common/` or `rtl/prim/`.** The header holds a
+  one-sentence purpose; the governing spec sections; the sim stage the unit
+  mirrors, or "no sim counterpart"; one line per port group (REGISTERED or
+  COMBINATIONAL, and who owes what); parameter limits that are not obvious;
+  a numbered list of the unit's invariants, one line each; and
+  `Design note: resources/rtl_units/<unit>.md` when one exists. Nothing
+  else.
+- **A rank banner is one line:** the stage name and its cycle offset.
+- **Design notes.** A unit whose correctness rests on an argument that does
+  not fit those budgets has one note, `resources/rtl_units/<unit>.md`, of at
+  most 200 lines in four sections: Contract, Schedule, Invariants (each with
+  what checks it), Why this shape. A note is present tense and carries no
+  history and no measurements. Most units need none.
+- **Vendor rationale is one device-neutral line beside the attribute it
+  explains.** Figures for a part that is not the target do not appear in
+  live RTL.
+- **Tool-read comments** keep their form and position: `// no-reset: <why>`,
+  `// verilator lint_off <ID>` and `lint_on`, synthesis pragmas.
 
 ---
 

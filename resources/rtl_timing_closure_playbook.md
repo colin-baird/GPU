@@ -144,8 +144,10 @@ that has a script.
    (round 3 → 4), and a bundled round that wins leaves every lever's credit
    confounded (round 6). The exception is a parallel structural round,
    where each lever gets its own fit anyway.
-4. **Implement cycle-identically.** The equivalence argument goes into the
-   RTL comment above the change, present tense. Where the rewrite is
+4. **Implement cycle-identically.** The equivalence argument goes in the
+   round report and the commit message; the RTL carries at most one line
+   naming the invariant relied on (`resources/rtl_coding_standard.md`
+   § Comments). Where the rewrite is
    arithmetic or a folded predicate, ship an exhaustive identity check
    (all `count × imm × inc`, all `fin × x`) as part of the round and state
    the count.
@@ -301,7 +303,8 @@ before anything that touches the ledger.
    a CSE'd shared chain (r15, r26; SFU's threshold saturate).
 7. **Qualifier removal.** A `run && valid && !flush` guard that is redundant
    because the guarded register is all-zero on no-decision cycles costs a
-   LUT level plus a broadcast (r19). Prove the redundancy in the comment.
+   LUT level plus a broadcast (r19). Prove the redundancy in the round
+   report; the RTL names the invariant in one line.
 8. **Observability out of the loop.** Diagnostic codes, outcome enums,
    trace fields: register raw and derive a cycle later (r11 +0.82 — more
    than predicted because the fitter had rebuilt the select inside the
@@ -459,7 +462,8 @@ order:
   with line numbers, the relevant invariants (one set port / one clear
   port; what is zero on no-decision cycles).
 - THE CHANGE: the target structure and the equivalence reasoning, to be
-  placed in the RTL comment in present tense; a mandatory exhaustive
+  returned in the round report (the RTL gets one line naming the invariant
+  relied on); a mandatory exhaustive
   identity script where the rewrite is arithmetic or a folded predicate.
 - VERIFY: the exact lint file-lists and the exact expected TB pass strings
   in both X modes; "if the design is not cycle-identical, STOP and report
@@ -499,7 +503,7 @@ negative-standalone, and a raised-effort take of the best.
 - **The orchestrator reviews the non-comment diff of every round** (`git
   diff | grep '^[+-]' | grep -v '^[+-]\s*//'`) and greps the comments for
   history phrasing ("previously", "round N", plan codenames) before the
-  gates run.
+  gates run, and rejects a round that grew any file's comment line count.
 - **Cross-document consistency is the parallel-doc risk.** When several
   agents write about one design, one wrong copied sentence propagates
   into the spec; review the docs as a set.

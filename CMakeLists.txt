@@ -225,6 +225,13 @@ if(BUILD_TESTS)
         add_test(NAME signal_diagram_ast_snapshot
                  COMMAND ${Python3_EXECUTABLE}
                          ${CMAKE_SOURCE_DIR}/tests/test_signal_diagram.py)
+        # The comment-only checker (tools/check_comment_only.py) is the
+        # proof behind a "this change touched comments only" claim; its
+        # tests pin that a one-token code change or a moved tool-read
+        # comment fails it.
+        add_test(NAME check_comment_only
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_SOURCE_DIR}/tools/test_check_comment_only.py)
         set_tests_properties(signal_diagram_ast_snapshot PROPERTIES
                              ENVIRONMENT "GPU_SIGNAL_COMPILE_DB=${CMAKE_BINARY_DIR}/compile_commands.json")
         # Divergence instrumentation pass: CFG/IPDOM/insertion snapshots,

@@ -9,19 +9,21 @@ and nothing in the suite says so. The mutant baseline CTest catches drift only
 where the scenarios happen to look; this guard catches it mechanically.
 
 WHAT IT CHECKS. The copy's module region -- from its `module <unit>_mut` line
-through the closing `endmodule` -- must be BYTE-IDENTICAL to the real unit's
-module region after two normalizations:
+through the closing `endmodule` -- must hold the SAME CODE as the real unit's
+module region after three normalizations:
 
   1. every `ifdef MUT_* / `elsif MUT_* / `else / `endif construct is collapsed
      to its final ``else`` arm (the verbatim original clause), or to nothing
      when the construct has no ``else`` arm and therefore only ADDS mutation
      code;
-  2. the module name `<unit>_mut` is rewritten to `<unit>`.
+  2. the module name `<unit>_mut` is rewritten to `<unit>`;
+  3. comments and blank lines are dropped and whitespace inside a line is
+     collapsed (`tools/comment_strip.py`).
 
-Comments count. The two files' PROLOGUES (everything above the `module`
-keyword) do not: the real unit carries its design header there and the copy
-carries the mutation catalogue, which is the one place they are meant to
-differ.
+Comments do not count: a mutation arm is vacuous when the copy's CODE has
+drifted, and a comment cannot make it so. The two files' PROLOGUES
+(everything above the `module` keyword) do not count either: the real unit
+carries its design header there and the copy carries the mutation catalogue.
 
 THE ENCODING THE GUARD OBLIGES. A mutation is written as
 
@@ -43,8 +45,14 @@ unsupported construct. Deterministic; reads only the two files it is given.
 
 import argparse
 import difflib
+import os
 import re
 import sys
+
+sys.path.insert(0, os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
+
+from comment_strip import code_only  # noqa: E402
 
 _COND_OPEN = re.compile(r"^\s*`(ifdef|ifndef)\s+(\w+)\s*$")
 _COND_ANY = re.compile(r"^\s*`(ifdef|ifndef)\b")
@@ -148,13 +156,15 @@ def check(unit, core_path, mutant_path):
     mutant_body = collapse_mutations(mutant_body, mutant_path)
     mutant_body = [line.replace(unit + "_mut", unit) for line in mutant_body]
 
+    core_body = code_only("\n".join(core_body), "sv")
+    mutant_body = code_only("\n".join(mutant_body), "sv")
     if core_body == mutant_body:
         return True
 
     diff = difflib.unified_diff(
         core_body, mutant_body,
-        fromfile=f"{core_path} (module body)",
-        tofile=f"{mutant_path} (module body, mutations collapsed)",
+        fromfile=f"{core_path} (module code)",
+        tofile=f"{mutant_path} (module code, mutations collapsed)",
         lineterm="")
     print(f"mutant_drift_guard: {unit}: the mutant copy is no longer the unit "
           f"outside its mutation points.", file=sys.stderr)
