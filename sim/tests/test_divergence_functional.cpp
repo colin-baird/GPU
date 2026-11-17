@@ -75,6 +75,9 @@ uint32_t encode_bne(uint32_t rs1, uint32_t rs2, int32_t offset) {
 uint32_t encode_blt(uint32_t rs1, uint32_t rs2, int32_t offset) {
     return b_type(offset, rs2, rs1, isa::FUNCT3_BLT, isa::OP_BRANCH);
 }
+uint32_t encode_bge(uint32_t rs1, uint32_t rs2, int32_t offset) {
+    return b_type(offset, rs2, rs1, isa::FUNCT3_BGE, isa::OP_BRANCH);
+}
 uint32_t encode_jal(uint32_t rd, int32_t offset) {
     return j_type(offset, rd, isa::OP_JAL);
 }
@@ -452,6 +455,72 @@ TEST_CASE("Divergence: EBREAK under a partial mask panics with hardware cause 0x
     REQUIRE(model.panic_cause() == isa::PANIC_PARTIAL_MASK_OP);  // 0x3, not 999
     REQUIRE(model.panic_pc() == 20);
     REQUIRE_FALSE(evt.is_ebreak);  // never reached the EBREAK body
+}
+
+// ---------------------------------------------------------------------------
+// An illegal instruction panics with cause 0x2 under EVERY active mask (spec
+// sec 4.8.3): the fault belongs to the instruction's issue on the committed
+// path, not to a lane. A registration keyed on one reporting lane would let
+// a divergent region whose mask excludes that lane step over an illegal word
+// and keep running.
+// ---------------------------------------------------------------------------
+TEST_CASE("Divergence: an illegal instruction panics (cause 0x2) under any active mask",
+          "[functional][divergence][panic]") {
+    // Opcode 0x7F is unallocated; the word's rd field names x5.
+    constexpr uint32_t kIllegalWord = (5u << 7) | 0x7Fu;
+    constexpr uint32_t kSentinel = 0x5A5A0000u;
+
+    // 0: x1=lane_id; 4: x2=16; 8: x5=sentinel+lane; 12: SETRPC arm;
+    // 16: <branch under test>; 20: the illegal word.
+    auto run_to_illegal = [&](FunctionalModel& model, uint32_t branch_word) {
+        model.instruction_memory().write(0, encode_csrrs_lane_id(1));
+        model.instruction_memory().write(1, encode_addi(2, 0, 16));
+        model.instruction_memory().write(2, encode_add(5, 1, 6));
+        model.instruction_memory().write(3, encode_setrpc(1000));
+        model.instruction_memory().write(4, branch_word);
+        model.instruction_memory().write(5, kIllegalWord);
+        for (LaneId lane = 0; lane < WARP_SIZE; ++lane) {
+            model.register_file().write(0, lane, 6, kSentinel);
+        }
+        for (int i = 0; i < 5; ++i) model.execute(0, i * 4);
+        REQUIRE_FALSE(model.is_panicked());
+        return model.execute(0, 20);
+    };
+    auto require_illegal_panic = [&](const FunctionalModel& model, const TraceEvent& evt) {
+        REQUIRE(evt.decoded.type == InstructionType::INVALID);
+        REQUIRE(model.is_panicked());
+        REQUIRE(model.panic_cause() == isa::PANIC_ILLEGAL_INSTR);
+        REQUIRE(model.panic_pc() == 20);
+        REQUIRE(model.panic_warp() == 0);
+        // The faulting instruction has no architectural effect on any lane.
+        for (LaneId lane = 0; lane < WARP_SIZE; ++lane) {
+            REQUIRE(model.register_file().read(0, lane, 5) == kSentinel + lane);
+        }
+    };
+
+    auto config = make_config();
+    FunctionalModel model(config);
+
+    SECTION("full mask") {
+        // BLT x0, x0: never taken on any lane -- uniform, the mask stays full.
+        auto evt = run_to_illegal(model, encode_blt(0, 0, 1000));
+        REQUIRE(model.active_mask(0) == FULL_MASK);
+        require_illegal_panic(model, evt);
+    }
+    SECTION("partial mask that includes lane 0") {
+        // BGE lane, 16: lanes 16-31 take it; the fall-through (lanes 0-15)
+        // runs first.
+        auto evt = run_to_illegal(model, encode_bge(1, 2, 1000));
+        REQUIRE(model.active_mask(0) == lane_range_mask(0, 15));
+        require_illegal_panic(model, evt);
+    }
+    SECTION("partial mask that excludes lane 0") {
+        // BLT lane, 16: lanes 0-15 take it; the fall-through (lanes 16-31)
+        // runs first, so lane 0 is masked off at the illegal word.
+        auto evt = run_to_illegal(model, encode_blt(1, 2, 1000));
+        REQUIRE(model.active_mask(0) == lane_range_mask(16, 31));
+        require_illegal_panic(model, evt);
+    }
 }
 
 // ---------------------------------------------------------------------------

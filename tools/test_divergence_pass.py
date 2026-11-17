@@ -23,6 +23,10 @@ Fixtures live in `tests/divergence_pass/fixtures/`:
     `lane_id_branch.s` proves lane-id-derived branches are KEPT (and covers
     inner-first JOIN ordering on the default path); `load_branch.s` proves a
     load-derived condition is KEPT while a sibling uniform branch is pruned.
+  * `implicit_bound_loop.s` (real gcc -O2 output) proves CONTROL
+    dependence is tracked: a loop bound written with an immediate on both
+    arms of a lane-varying `if` is lane-varying after the join, so the
+    loop's back-edge is KEPT.
   * `nested_if.noprune.expected.s` is the `--no-prune-uniform` snapshot of
     `nested_if.s`, locking the unpruned instrument-every-branch path.
   * `gemv_kernel.s` (‑O2), `matmul_shared_kernel.s` (‑O2) and
@@ -61,6 +65,7 @@ POSITIVE = [
     ("lane_id_branch", dp.DEFAULT_MAX_DEPTH),
     ("load_branch", dp.DEFAULT_MAX_DEPTH),
     ("escaped_slot", dp.DEFAULT_MAX_DEPTH),
+    ("implicit_bound_loop", dp.DEFAULT_MAX_DEPTH),
     ("gemv_kernel", dp.DEFAULT_MAX_DEPTH),
     ("matmul_shared_kernel", dp.DEFAULT_MAX_DEPTH),
     ("matmul_shared_kernel_o1", dp.DEFAULT_MAX_DEPTH),
@@ -77,6 +82,22 @@ def _instrument(name: str, max_depth: int = dp.DEFAULT_MAX_DEPTH,
     src = (FIXTURES / f"{name}.s").read_text()
     inst = dp.Instrumenter(max_depth=max_depth, prune_uniform=prune_uniform)
     return inst, inst.run(src)
+
+
+def _run_source(src: str):
+    """Instrument a synthesised source and check the result verifies."""
+    inst = dp.Instrumenter()
+    out = inst.run(src)
+    assert dp.Verifier().verify(out)
+    return inst, out
+
+
+def _kept(out: str, branch: str) -> bool:
+    """True iff the given branch line is immediately preceded by a SETRPC."""
+    lines = out.split("\n")
+    hits = [i for i, line in enumerate(lines) if line.strip() == branch]
+    assert len(hits) == 1, f"expected exactly one {branch!r}, got {len(hits)}"
+    return bool(dp.SETRPC_RE.search(lines[hits[0] - 1]))
 
 
 def _assemble(text: str) -> tuple[bool, str]:
@@ -280,10 +301,103 @@ def test_uniform_stack_reload_pruned_lanevarying_reload_kept():
         "\tli\ta0,1\n.Lu:\n"
         "\taddi\tsp,sp,16\n\tret\n"
         "\t.size f, .-f\n")
-    inst = dp.Instrumenter()
-    out = inst.run(src)
+    inst, _ = _run_source(src)
     assert inst.kept_branches == 1, "lane-varying stack reload must be kept"
     assert inst.pruned_branches == 1, "uniform stack reload must be pruned"
+
+
+def test_implicit_bound_loop_backedge_kept():
+    """Control dependence on real compiler output: the `if` and the loop
+    back-edge whose bound it selects are both lane-varying. A data-only
+    taint sees `li` on every path into the bound and prunes the back-edge,
+    which then panics (cause 0x6) the first time the lanes disagree."""
+    inst, out = _instrument("implicit_bound_loop")
+    assert inst.kept_branches == 2
+    assert inst.pruned_branches == 0
+    assert _kept(out, "bgeu\ta5,a0,.L2")
+    assert _kept(out, "bne\ta2,a1,.L4")
+
+
+def test_region_write_taints_at_join_only():
+    """The control-dependence rule, both directions. A register written
+    with an immediate inside a lane-varying region is lane-varying from the
+    region's reconvergence point on (KEPT) -- but INSIDE the region it is
+    still uniform among the lanes active there (PRUNED), a register the
+    region never writes stays uniform after the join (PRUNED), and a
+    full-warp redefinition after the join clears the taint (PRUNED)."""
+    src = (
+        "\t.text\n\t.globl f\n\t.type f, @function\nf:\n"
+        " #APP\n\tcsrr\tt0,0xC01\n #NO_APP\n"
+        "\tli\ta1,4\n"
+        "\tli\ta2,4\n"
+        "\tbeqz\tt0,.Ljoin\n"      # lane id: KEPT
+        "\tli\ta1,8\n"            # written under a partial mask
+        "\tbeqz\ta1,.Lin\n"       # inside the region: PRUNED
+        "\tli\ta3,1\n"
+        ".Lin:\n.Ljoin:\n"
+        "\tbeqz\ta2,.Lx\n"        # a2 not written in the region: PRUNED
+        "\tbnez\ta1,.Lx\n"        # a1 written in the region: KEPT
+        "\tli\ta1,0\n"            # every active lane redefines it
+        "\tbgtz\ta1,.Lx\n"        # PRUNED
+        "\tli\ta0,1\n"
+        ".Lx:\n\tret\n"
+        "\t.size f, .-f\n")
+    inst, out = _run_source(src)
+    assert _kept(out, "beqz\tt0,.Ljoin")
+    assert not _kept(out, "beqz\ta1,.Lin")
+    assert not _kept(out, "beqz\ta2,.Lx")
+    assert _kept(out, "bnez\ta1,.Lx"), \
+        "a constant written inside a divergent region must taint after the join"
+    assert not _kept(out, "bgtz\ta1,.Lx")
+    assert (inst.kept_branches, inst.pruned_branches) == (2, 3)
+
+
+def test_region_store_taints_stack_slot_at_join():
+    """The same rule for a tracked stack slot: a uniform value stored to a
+    slot under a partial mask leaves the slot holding the old value on the
+    masked-off lanes, so its reload after the join is lane-varying."""
+    src = (
+        "\t.text\n\t.globl g\n\t.type g, @function\ng:\n"
+        "\taddi\tsp,sp,-16\n"
+        "\tsw\ta0,0(sp)\n"         # slot holds a uniform arg
+        " #APP\n\tcsrr\tt0,0xC01\n #NO_APP\n"
+        "\tbeqz\tt0,.Lj\n"        # lane id: KEPT
+        "\tsw\ta1,0(sp)\n"        # uniform value, partial mask
+        ".Lj:\n"
+        "\tlw\ta2,0(sp)\n"        # a0 on some lanes, a1 on the rest
+        "\tbeqz\ta2,.Lout\n"      # KEPT
+        "\tli\ta0,1\n"
+        ".Lout:\n"
+        "\taddi\tsp,sp,16\n\tret\n"
+        "\t.size g, .-g\n")
+    inst, out = _run_source(src)
+    assert _kept(out, "beqz\tt0,.Lj")
+    assert _kept(out, "beqz\ta2,.Lout"), \
+        "a slot stored inside a divergent region must taint after the join"
+    assert (inst.kept_branches, inst.pruned_branches) == (2, 0)
+
+
+def test_entry_block_loop_header_merges_backedge():
+    """A function whose FIRST block is a loop header re-enters it through
+    the back-edge: an argument register that is uniform at entry but
+    reloaded from memory inside the loop is lane-varying on re-entry, so a
+    branch on it at the top of the function is KEPT."""
+    src = (
+        "\t.text\n\t.globl h\n\t.type h, @function\nh:\n"
+        ".Ltop:\n"
+        "\tbeqz\ta1,.Lskip\n"     # uniform on entry, not on re-entry: KEPT
+        "\taddi\ta0,a0,1\n"
+        ".Lskip:\n"
+        "\tlw\ta1,0(a2)\n"        # a1 becomes lane-varying
+        "\taddi\ta3,a3,-1\n"
+        "\tbnez\ta3,.Ltop\n"      # uniform trip count: PRUNED
+        "\tret\n"
+        "\t.size h, .-h\n")
+    inst, out = _run_source(src)
+    assert _kept(out, "beqz\ta1,.Lskip"), \
+        "the entry block must merge its back-edge predecessor's taint"
+    assert not _kept(out, "bnez\ta3,.Ltop")
+    assert (inst.kept_branches, inst.pruned_branches) == (1, 1)
 
 
 # ── Warnings ───────────────────────────────────────────────────────────

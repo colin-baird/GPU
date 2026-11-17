@@ -52,6 +52,12 @@ Algorithm:
      tainted iff any source register is; `call` conservatively taints all
      caller-saved registers (a0-a7, t0-t6, ra) AND every tracked stack
      slot; the CFG merge is the union of taints; iterate to a fixpoint.
+     Control dependence: every register or stack slot written inside the
+     open region of a lane-varying branch (the blocks between the branch
+     and its IPDOM) is tainted at that IPDOM, whatever value was written --
+     only the lanes active in the region took the write, so the value
+     differs across the warp once the other lanes rejoin. Inside the region
+     the written value stays uniform among the lanes still active there.
      When in doubt, taint. A branch is pruned iff every register
      its condition reads is untainted at the branch; the depth (5) and span
      (5) static checks run AFTER pruning, over the surviving branches only,
@@ -796,6 +802,50 @@ def _apply_insn(tainted: set[str], line: str,
         tainted.discard(rd)
 
 
+def _call_clobbers(ctx: _SlotCtx = _PERMISSIVE_CTX) -> set[str]:
+    """Every taint key a `call` may write: the caller-saved registers (the
+    callee may return lane-varying data in any of them) and every tracked
+    stack slot (a callee can store lane-varying data through any escaped
+    frame pointer, e.g. `foo(&local)`, so slots cannot be trusted across a
+    call)."""
+    return set(CALLER_SAVED) | ctx.all_slots
+
+
+def _defined_keys(line: str, ctx: _SlotCtx = _PERMISSIVE_CTX) -> set[str]:
+    """Every taint key (register or stack slot) one body line may write,
+    whatever value it writes -- the def half of `_apply_insn`, mirroring its
+    case analysis. Over-reporting is safe (the caller only ever taints these
+    keys); under-reporting is not."""
+    mn = _mnemonic(line)
+    if not mn:
+        if line.strip().startswith(".insn"):
+            return set(_registers_in(line))
+        return set()
+    ops = _operands(line)
+    if mn in STORE_MNEMONICS:
+        slot = _sp_slot(ops[1]) if len(ops) > 1 else None
+        if slot is not None:
+            return {slot}
+        return set(ctx.all_slots) if ctx.frame_escaped else set()
+    if mn in NO_DEF_MNEMONICS:
+        return set()
+    rd = _first_reg(ops)
+    return {rd} if rd is not None else set()
+
+
+def _region_defined_keys(fn: Function, region: set[int],
+                         ctx: _SlotCtx = _PERMISSIVE_CTX) -> set[str]:
+    """Every taint key some instruction in the region's blocks may write."""
+    defs: set[str] = set()
+    for idx in region:
+        blk = fn.blocks[idx]
+        for line in blk.body:
+            defs |= _defined_keys(line, ctx)
+        if blk.terminator and blk.terminator.kind == CALL:
+            defs |= _call_clobbers(ctx)
+    return defs
+
+
 def _pin(s: set[str]) -> set[str]:
     """Enforce the pinned taints: sp always tainted, zero never."""
     s.discard("zero")
@@ -817,26 +867,40 @@ def _taint_out(block: Block, in_set: set[str],
     """Taint state leaving the block (body + terminator's clobber effect)."""
     s = _taint_before_terminator(block, in_set, ctx)
     if block.terminator and block.terminator.kind == CALL:
-        s |= CALLER_SAVED
-        # A callee can store lane-varying data through any escaped frame
-        # pointer (e.g. foo(&local)); tracked slots cannot be trusted
-        # across a call. Tainting all of them (not just caller-saved
-        # REGISTERS) closes the escaped-slot-across-call hole from the
-        # final audit.
-        s |= ctx.all_slots
+        s |= _call_clobbers(ctx)
     return _pin(s)
 
 
-def _compute_uniform_branches(fn: Function) -> set[int]:
+def _compute_uniform_branches(fn: Function,
+                              ipdom: dict[int, int]) -> set[int]:
     """Return the block indices whose conditional-branch condition is proven
     warp-uniform (and so may be left uninstrumented).
+
+    "Uniform" means identical across the lanes ACTIVE at that point, which
+    is exactly what the hardware tests when it decides whether a branch
+    diverges (spec §2.6).
 
     Standard forward dataflow to a least fixed point: entry taints every
     register EXCEPT the a0-a5 uniform args and zero (sp stays tainted);
     IN(block) = union of predecessors' OUT (CFG-merge = union of taints);
     the per-instruction transfer generates taint (loads, lane-id CSR),
     kills it (immediate/uniform-CSR defs), or propagates it (any tainted
-    source taints the dest). Monotone over a finite lattice, so it
+    source taints the dest).
+
+    CONTROL DEPENDENCE rides on the same fixed point. Inside the open region
+    of a lane-varying branch only some lanes are active, so a register or
+    stack slot written there -- even with a constant -- holds the new value
+    on those lanes and the old one on the rest. Among the lanes that stay
+    active inside the region the value is still uniform, so the transfer
+    above is right there; it stops being right where the masked-off lanes
+    come back, which is the branch's IPDOM (where its JOIN lands). So every
+    key written anywhere in the region of a lane-varying branch is tainted at
+    IN(IPDOM), whatever the dataflow says about the value. Without this, `n`
+    in `if (lane_varying) n = 8; for (i = 0; i < n; ...)` would reach the
+    loop's back-edge as "defined by an immediate on every path" and the
+    back-edge would be pruned while its trip count differs per lane.
+
+    Both halves are monotone over a finite lattice, so the iteration
     converges. A branch is pruned iff EVERY register its condition reads is
     untainted at the branch.
     """
@@ -905,15 +969,30 @@ def _compute_uniform_branches(fn: Function) -> set[int]:
     entry_taint = _pin(set(ALL_REGS - UNIFORM_ENTRY_ARGS - {"zero"}))
     entry_taint |= all_slots
 
+    # Control-dependence taint injected at each block's entry: the keys
+    # written inside the region of every lane-varying branch whose IPDOM is
+    # that block. Grows as the fixed point finds more lane-varying branches.
+    ctl_taint: dict[int, set[str]] = {i: set() for i in range(n)}
+
     def block_in(i: int, out: dict[int, set[str]]) -> set[str]:
-        if i == 0 or not preds[i]:
-            # Entry, and any unreachable block, start fully tainted
-            # (conservative): only proven-uniform values may be pruned.
-            return set(entry_taint)
-        merged: set[str] = set()
+        # Entry, and any unreachable block, start fully tainted
+        # (conservative): only proven-uniform values may be pruned. The
+        # entry block still merges its predecessors -- a function whose
+        # first block is a loop header re-enters it with whatever the loop
+        # body tainted.
+        merged: set[str] = \
+            set(entry_taint) if (i == 0 or not preds[i]) else set()
         for p in preds[i]:
             merged |= out[p]
+        merged |= ctl_taint[i]
         return _pin(merged)
+
+    def condition_tainted(b: Block) -> bool:
+        before = _taint_before_terminator(b, inn[b.index], ctx)
+        return any(r in before for r in _registers_in(b.terminator.text))
+
+    cond_blocks = [b for b in fn.blocks
+                   if b.terminator and b.terminator.kind == COND]
 
     inn: dict[int, set[str]] = {}
     out: dict[int, set[str]] = {}
@@ -921,6 +1000,7 @@ def _compute_uniform_branches(fn: Function) -> set[int]:
         inn[i] = set(entry_taint) if (i == 0 or not preds[i]) else set()
         out[i] = _taint_out(fn.blocks[i], inn[i], ctx)
 
+    lane_varying: set[int] = set()
     changed = True
     while changed:
         changed = False
@@ -931,16 +1011,26 @@ def _compute_uniform_branches(fn: Function) -> set[int]:
                 inn[i] = new_in
                 out[i] = new_out
                 changed = True
+        for b in cond_blocks:
+            if b.index in lane_varying or not condition_tainted(b):
+                continue
+            lane_varying.add(b.index)
+            ip = ipdom.get(b.index, -1)
+            if not 0 <= ip < n:
+                # No reconvergence block inside the function: instrumenting
+                # this branch is a hard error at the call site, so there is
+                # nowhere for the masked-off lanes to rejoin.
+                continue
+            written = _region_defined_keys(
+                fn, _region_blocks(fn, b.index, ip), ctx)
+            if not written <= ctl_taint[ip]:
+                ctl_taint[ip] |= written
+                changed = True
 
-    uniform: set[int] = set()
-    for b in fn.blocks:
-        if not (b.terminator and b.terminator.kind == COND):
-            continue
-        before = _taint_before_terminator(b, inn[b.index], ctx)
-        reads = _registers_in(b.terminator.text)
-        if all(r not in before for r in reads):
-            uniform.add(b.index)
-    return uniform
+    # Taint only grows, and the last sweep changed nothing, so every
+    # conditional branch outside `lane_varying` tested clean against the
+    # final state.
+    return {b.index for b in cond_blocks} - lane_varying
 
 
 # ── Region coverage (nesting depth + call warnings) ────────────────────
@@ -1041,7 +1131,8 @@ class Instrumenter:
         # Prove which conditional branches are warp-uniform (no instrumentation
         # needed). Conservative by construction; a wrongly-pruned divergent
         # branch still panics loudly at runtime (cause 0x6, spec §2.6/§4.8.3).
-        uniform = _compute_uniform_branches(fn) if self.prune_uniform else set()
+        uniform = (_compute_uniform_branches(fn, ipdom)
+                   if self.prune_uniform else set())
 
         # Assign a JOIN to every DIVERGENT (non-pruned) conditional branch.
         for b in fn.blocks:

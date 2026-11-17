@@ -293,6 +293,16 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         }
     }
 
+    // Illegal instruction (spec §4.8.3, cause 0x2). The fault belongs to the
+    // instruction's issue on the committed path, not to any lane: it is
+    // registered here, ahead of the lane sweep, so it latches under every
+    // active mask. A registration made from inside the sweep would be skipped
+    // for a warp whose reporting lane is masked off in a divergent region.
+    if (d.type == InstructionType::INVALID) {
+        latch_panic(warp_id, pc, isa::PANIC_ILLEGAL_INSTR);
+        return evt;
+    }
+
     // Memory alignment + out-of-bounds pre-check (spec §2.1, §4.8.4 point 8,
     // causes 0x9/0x7). Validate every active lane's effective address BEFORE the
     // main sweep commits any lane's read or write, so a fault suppresses ALL of
@@ -883,10 +893,8 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         case InstructionType::GBARRIER:
             break;
 
+        // Unreachable: an INVALID faults before the sweep (above).
         case InstructionType::INVALID:
-            if (lane == 0) {
-                latch_panic(warp_id, pc, 0x2);  // Cause 2: illegal instruction
-            }
             break;
         }
 

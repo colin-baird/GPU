@@ -195,7 +195,12 @@ pipeline (see `kernel_cc/cmake/AddGpuKernel.cmake`):
    ahead of time — a `switch (gpu_warp_id())` compare chain, a loop bound
    derived only from kernel args or from a uniform stack reload — and
    **prunes** them: they get no `SETRPC`/`JOIN` at all, so warp-uniform code
-   paths pay zero instrumentation overhead. Pruning is on by default
+   paths pay zero instrumentation overhead. The analysis follows control
+   dependence as well as data: a variable assigned inside a lane-varying
+   `if` or loop body counts as lane-varying once that region rejoins, even
+   when every assignment is a constant (`if (lane_varying) n = 8;` makes a
+   later `for (i < n)` a lane-varying loop), because only the lanes inside
+   the region took the write. Pruning is on by default
    (`--prune-uniform`); even a branch the analysis wrongly prunes fails
    loudly at runtime (panic cause `0x6`, "divergent branch with no armed
    SETRPC") rather than silently corrupting a lane's state, so the analysis
