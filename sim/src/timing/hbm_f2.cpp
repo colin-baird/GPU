@@ -15,32 +15,19 @@ namespace gpu_sim {
 
 namespace {
 
-// THE SWITCH: the HBM IP's global-addressing AXI switch, eight 4x4 blocks of
-// four ports and four pseudo-channels each, blocks 0-3 on one stack and 4-7
-// on the other (resources/aws_f2_target.md, Calibration basis). A port
-// reaches its own block's pseudo-channels directly.
-//
-// A command to a pseudo-channel d blocks away pays `2d - 1` AXI ticks, plus
-// 9 when the path crosses between the stacks, on its way to the IP: the
-// published lone-read latencies over local (page hit, AXI port group to
-// pseudo-channel 0) are +1 / +3 / +5 at one to three blocks and +16 / +18 /
-// +20 / +22 at four to seven, every point exact. The delay is a pipeline,
-// not an occupancy, so non-local commands still stream one per tick.
+// The HBM IP's global-addressing switch: eight 4x4 blocks of four ports and four
+// pseudo-channels, blocks 0-3 on one stack and 4-7 on the other. A command to a pseudo-channel
+// d blocks away pays kXbarTicksPerBlock * d - 1 AXI ticks, plus kXbarStackCrossTicks when it
+// crosses between the stacks, as a pipeline delay that does not limit the rate (spec §5.6.1,
+// the F2 HBM path in the simulator; resources/aws_f2_target.md, Calibration basis).
 constexpr uint32_t kXbarTicksPerBlock = 2;
 constexpr uint32_t kXbarStackCrossTicks = 9;
 constexpr uint32_t kXbarBlocksPerStack = 4;
-// A non-local access's data crosses a lateral link: each block has two, one
-// shared by its ports {4b, 4b+1} and one by {4b+2, 4b+3} (the hardware has
-// such a pair toward each neighbour; the model keeps one whichever way the
-// path leaves), each at half the port rate. An R beat holds its pair's read
-// link two ticks; a write burst holds the write link two per W beat plus two
-// for the master switch (the published write efficiencies -- 24.9 / 33.3 /
-// 39.9 / 44.4 / 47 % at 1 / 2 / 4 / 8 / 16 beats -- are beats / (2 * beats
-// + 2)); a pair's two masters alternate when both wait. Only the requesting
-// port's own block is modeled: contention on intermediate hops and several
-// blocks converging on one destination block are not (that block's two links,
-// ~2 x 7.2 GB/s, roughly coincide with the target pseudo-channel's own
-// ~13 GB/s, which the DRAM model binds).
+// A non-local access's data crosses its port pair's lateral link ({4b, 4b+1} or {4b+2, 4b+3}
+// of block b, one per direction, at half the port rate): an R beat holds the read link
+// kLateralTicksPerBeat ticks, a write holds the write link kLateralTicksPerBeat per W beat
+// plus kLateralWriteBurstTicks per burst (write efficiency beats / (2 * beats + 2)), and the
+// pair's two masters alternate when both wait (spec §5.6.1).
 constexpr int64_t kLateralTicksPerBeat = 2;
 constexpr int64_t kLateralWriteBurstTicks = 2;
 
@@ -139,22 +126,20 @@ void HbmAxiFabric::reset_port(uint32_t port) {
     fresh.ar = p.ar;
     fresh.aw = p.aw;
     fresh.w = p.w;
-    // The burst numbering runs on: a DRAM completion for a burst this port
-    // no longer holds names a sequence no new burst reuses, and is dropped
-    // at the demux.
+    // The burst numbering runs on: a DRAM completion for a burst the reset
+    // dropped names a sequence no new burst reuses, and is dropped at the
+    // demux.
     fresh.next_seq = p.next_seq;
     p = fresh;
 }
 
 #ifdef GPU_SIM_USE_DRAMSIM3
 std::string HbmAxiFabric::materialize_ini() const {
-    // The engine reads its ini itself; the channel count is the one field
-    // the configuration owns, so a copy with that line rewritten is placed
-    // beside the engine's output. The copy is named per process: the output
-    // directory is shared by every run on the machine, and two concurrent
-    // runs rewriting one file truncate it under each other, after which the
-    // engine silently falls back to its default geometry and the timing
-    // changes (a parallel ctest or benchmark sweep is exactly that case).
+    // The engine reads its ini itself and the channel count is the one field the configuration
+    // owns, so a copy with that line rewritten is placed beside the engine's output. The copy
+    // is named per process: concurrent runs share the output directory, and two runs
+    // rewriting one file truncate it under each other, leaving the engine on its default
+    // geometry.
     std::error_code ec;
     std::filesystem::create_directories(params_.output_dir, ec);
     const std::string out_path = params_.output_dir + "/hbm_f2_" +
@@ -185,9 +170,6 @@ uint32_t HbmAxiFabric::pseudo_channel_of(uint64_t axi_addr) const {
 }
 
 bool HbmAxiFabric::current_is_nonlocal(uint32_t port, uint64_t axi_addr) const {
-    // The hardened switch is eight 4x4 blocks: a port reaches the four
-    // pseudo-channels of its own block directly, everything else over the
-    // lateral links.
     return (pseudo_channel_of(axi_addr) / 4u) != (port / 4u);
 }
 
@@ -241,8 +223,8 @@ void HbmAxiFabric::dram_add(uint64_t addr, bool is_write, uint32_t port, uint64_
 }
 
 void HbmAxiFabric::on_read_complete(uint64_t addr) {
-    // Invoked from the engine's clock() during run_tick: one callback per
-    // read added, tick by tick, in channel order within a tick.
+    // Called from HbmDramEngine::clock() during run_tick, once per read added, so each
+    // address's waiters complete in the order they were added.
     auto it = waiters_.find(addr);
     if (it == waiters_.end() || it->second.empty()) return;
     const Waiter w = it->second.front();
@@ -461,8 +443,8 @@ void HbmAxiFabric::ip_accept(Port& p, uint32_t port, int64_t k) {
     // W: one beat per tick into the oldest burst whose data stream is open
     // (the AW above never changes whether one is: it opens a burst only
     // when fewer than two are held, which already leaves the W face room).
-    // A non-local beat crosses its pair's write link, which it holds for
-    // two ticks, and the burst's last beat two more.
+    // A non-local beat holds its pair's write link kLateralTicksPerBeat
+    // ticks, the burst's last beat kLateralWriteBurstTicks more.
     if (path_ready(p.w_path, *p.w, port, k) && w_has_room(p)) {
         const bool over_link = lateral(port, path_peek(p.w_path, *p.w).axi_addr);
         if (!over_link || link_grant_[port] != 0) {
@@ -523,7 +505,7 @@ void HbmAxiFabric::ip_issue_chunks(Port& p, uint32_t port, int64_t k) {
 // The IP's response faces at tick k: one R beat and one B per port per
 // tick, in order, through the return slice to the sink. A beat for a
 // non-local burst also needs this tick's grant of its master pair's read
-// link, which it then holds for two ticks.
+// link, which it then holds kLateralTicksPerBeat ticks.
 void HbmAxiFabric::ip_return(Port& p, uint32_t port, int64_t k) {
     const int64_t slice = static_cast<int64_t>(params_.reg_slice);
     if (r_beat_due(p, k)) {
@@ -625,9 +607,9 @@ bool HbmFabric::writer_full(HbmCdcToAxi<T>& x, uint64_t sm_cycle) {
     return occupancy >= x.depth;
 }
 
-// The RAM read of the next entry issues once its write pointer has crossed
-// (two AXI edges after the push) and the output path — the read bus and
-// the head — holds at most one entry after this tick's pop.
+// The RAM read of the next entry issues cdc_latency - 2 ticks after k_first (the write
+// pointer's two synchronizer edges and the registered non-empty edge), once the output path
+// (the read bus and the head) holds at most one entry after this tick's pop.
 template <typename T>
 void HbmFabric::issue_cdc(HbmCdcToAxi<T>& x, int64_t k) {
     const uint64_t idx = x.issued - x.erased;

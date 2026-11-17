@@ -1,47 +1,29 @@
-// mem_port_link_far — the memory-side end of `mem_port_link`, the per-SM
-// pipelined Avalon-MM link at `soc_top`'s port seam (spec §6.8). This half
-// is the piece the deployment floorplan pins beside the SM's port splitter:
-// it owns the command FIFO that absorbs the link's round-trip latency, the
-// registered stop flag that becomes the SM's `waitrequest` after the return
-// pipe, and the capture ranks at both ends of the SLR crossing.
+// mem_port_link_far — the memory-side end of `mem_port_link`: the command FIFO that absorbs the
+// link's round trip, the registered stop that becomes the SM's waitrequest, the capture ranks at
+// both ends of the crossing, and a registered presentation face to the splitter.
 //
-// WHY A SEPARATE MODULE. On a multi-die part the SM and its splitter can sit
-// on different dies, and the only crossings that close timing are register
-// to register with no logic on the wire. `mem_port_link` therefore keeps
-// its pipe ranks free to spread across the dies, while everything here is
-// constrained to the splitter's die — so the crossing into this module lands
-// on `cap_*_q` (a flop) and the crossing out of it leaves from `stop_q` and
-// `resp_*_q` (flops). Nothing combinational touches a crossing wire.
+// Spec: §6.8 (the pipelined port link RTL note), §5.6.1 (the Avalon face to the splitter).
+// Sim mirror: the far end of `MemPortLink` (sim/src/timing/mem_port_link.cpp).
+// A separate module so a floorplan can pin it beside the splitter while the ranks in
+// `mem_port_link` stay free to spread across the dies.
 //
-// THE STOP FLAG IS STALE BY CONSTRUCTION. `stop_q` reaches the SM after the
-// return pipe, and commands the SM sent before it saw the stop are still in
-// the forward pipe; both are the link's in-flight population, and the FIFO
-// has room for all of it (the headroom guard in `mem_port_link`). So every
-// beat the SM believes was accepted IS accepted: the Avalon contract the SM's
-// transport was written against (§5.6.1: hold until `!waitrequest`, advance
-// on acceptance) holds unchanged, at a stale ready.
+// Ports:
+//   in_valid_q, in_entry_q     REGISTERED forward: the link's last rank, captured with no logic.
+//   stop_q                     REGISTERED backward: the FIFO's next occupancy against STOP_AT.
+//   dn_*                       Avalon-MM master from the presentation register; dn_waitrequest
+//                              is REGISTERED backward and steers only the presentation and skid.
+//   resp_valid_q, resp_data_q  REGISTERED forward: the response capture rank.
+//   idle                       COMBINATIONAL over registered occupancy.
 //
-// DOWNSTREAM FACE: A REGISTERED PRESENTATION WITH A ONE-ENTRY SKID. The
-// command the splitter sees is `pr_*_q`, a register loaded from the FIFO
-// head, with `sk_*_q` one spare entry behind it. The FIFO is popped
-// whenever the skid is empty — a decision made on REGISTERED terms only —
-// and the popped entry lands in the presentation register if that is free
-// or being accepted, in the skid otherwise. The splitter's `dn_waitrequest`
-// (REGISTERED backward: its input-skid occupancy, a flop) therefore steers
-// two register enables and nothing else, and the FIFO's pop-side logic is a
-// separate flop-to-flop path: a head-is-the-presentation face with the pop
-// reading the stall would make the two one cone. The presentation register changes only
-// when the splitter accepts it or it was empty, so the address, data and
-// enables hold across every stalled cycle exactly as Avalon requires; the
-// order FIFO -> skid -> presentation is strict, and a write burst's beats
-// stay consecutive with a bubble between them legal at the splitter (its
-// burst position advances only on acceptance). One cycle of forward
-// latency is the price.
-//
-// `idle` is a combinational AND over REGISTERED occupancy only: the capture
-// rank empty, the FIFO empty, the skid and the presentation empty, the
-// response capture rank empty. It folds into the SM's drain predicates
-// through `mem_port_link`.
+// Invariants:
+//   1. Every crossing wire lands on or leaves from a flop (cap_*_q, stop_q, resp_*_q).
+//   2. The stop is stale by the round trip; the headroom guard in `mem_port_link` keeps every
+//      beat the SM counts as accepted, so the §5.6.1 hold/advance contract holds unchanged.
+//   3. The FIFO pop reads registered terms only (head valid, skid empty), never dn_waitrequest.
+//   4. The presentation register changes only when accepted or empty, so dn_* hold while stalled.
+//   5. Order is strict, FIFO -> skid -> presentation; a write burst's beats stay consecutive,
+//      with bubbles between them legal at the splitter (its burst position advances on accept).
+//   6. The presentation costs one cycle of forward latency.
 module mem_port_link_far #(
     parameter int unsigned FIFO_DEPTH = 16,   // power of two, 2..32 (fifo_mlab)
     parameter int unsigned STOP_AT    = 10    // stop once occupancy would reach this
@@ -49,13 +31,12 @@ module mem_port_link_far #(
     input  logic                             clk,
     input  logic                             rst_n,
 
-    // Forward command in (REGISTERED forward: the link's last pipe rank; the
-    // crossing wire, captured here with no logic in between). The entry is
-    // the link's packed {write, address, burstcount, writedata, byteenable}.
+    // Forward command in: the packed {write, address, burstcount, writedata,
+    // byteenable} entry.
     input  logic                             in_valid_q,
     input  logic [lsu_pkg::AVL_CMD_ENTRY_W-1:0] in_entry_q,
 
-    // Backward stop out (REGISTERED backward: a flop, the crossing wire).
+    // Backward stop out (REGISTERED backward).
     output logic                             stop_q,
 
     // Downstream Avalon-MM master face (to the splitter's upstream face).
@@ -66,15 +47,13 @@ module mem_port_link_far #(
     output logic [lsu_pkg::AVL_DATA_W-1:0]   dn_writedata,
     output logic [lsu_pkg::AVL_BE_W-1:0]     dn_byteenable,
     // Backward control in (REGISTERED backward: the splitter's input-skid
-    // occupancy, a flop; consumer = the presentation and skid register
-    // enables -- never the FIFO pop; terminates here, never on a crossing
-    // wire).
+    // occupancy). Consumed by the presentation and skid enables only.
     input  logic                             dn_waitrequest,
     // Response in (REGISTERED forward: the splitter's presentation register).
     input  logic                             dn_readdatavalid,
     input  logic [lsu_pkg::AVL_DATA_W-1:0]   dn_readdata,
 
-    // Response out (REGISTERED forward: a capture rank, the crossing wire).
+    // Response out (REGISTERED forward: the capture rank).
     output logic                             resp_valid_q,
     (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF",
        shreg_extract = "no", srl_style = "register" *)
@@ -97,8 +76,7 @@ module mem_port_link_far #(
     // Forward capture rank: the crossing lands here.
     // ---------------------------------------------------------------------
     logic               cap_valid_q;
-    // Both capture ranks pinned to fabric flops (the link's rank chains are
-    // SRL-shaped otherwise; see mem_port_link).
+    // Kept as fabric flops, as the link's rank chains are (mem_port_link).
     (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF",
        shreg_extract = "no", srl_style = "register" *)
     logic [ENTRY_W-1:0] cap_entry_q;
@@ -147,11 +125,8 @@ module mem_port_link_far #(
     logic unused_fq_sink;
     assign unused_fq_sink = fq_full_q && (|unused_fq_pushes_q);
 
-    // The stop flag: registered off the occupancy the FIFO will hold after
-    // this cycle's push and pop -- the FIFO's own size_q next-state under
-    // its shared contract (size_q counts every accepted, not-yet-popped
-    // entry; no stall here). Asserted at CNT_STOP so the in-flight
-    // population still fits (the headroom guard in mem_port_link).
+    // fq_size_d: the FIFO's occupancy after this cycle's push and pop, i.e.
+    // its size_q next state. The stop registers off it at CNT_STOP.
     logic [CNT_W-1:0] fq_size_d;
     always_comb begin
         fq_size_d = fq_size_q;
@@ -175,12 +150,13 @@ module mem_port_link_far #(
     logic               sk_valid_q;
     logic [ENTRY_W-1:0] sk_entry_q;
 
-    // The pop reads registered terms only: the FIFO's head valid and the
-    // skid's occupancy. Never `dn_waitrequest`.
+    // The pop reads registered terms only, never `dn_waitrequest`: popping on
+    // the stall would join the FIFO's pop logic and the splitter's stall in
+    // one cone.
     assign fq_pop = fq_head_valid_q && !sk_valid_q;
 
-    // Acceptance is the one term that reads the splitter's stall, and it
-    // steers only the two registers below.
+    // The one term that reads the splitter's stall; it steers only the two
+    // registers below.
     logic pr_accept;
     assign pr_accept = pr_valid_q && !dn_waitrequest;
 

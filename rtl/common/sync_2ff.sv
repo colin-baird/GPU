@@ -1,44 +1,31 @@
-// sync_2ff — the tree's clock-domain-crossing synchronizer: two register
-// stages in the destination domain (rtl_coding_standard.md § Clocking: every
-// crossing goes through a synchronizer/async-FIFO module from rtl/common/,
-// never an ad-hoc two-flop inline).
+// sync_2ff: a two-flop synchronizer into the destination clock domain; every crossing in the
+// tree goes through it or fifo_async (rtl_coding_standard.md § Clocking and reset distribution).
+// No governing spec section; no sim counterpart.
 //
-// INPUT LEGALITY (the whole contract). `d` is sourced in another clock
-// domain, so per-bit resolution of a change is a metastability event whose
-// settled value is either the old or the new bit — nothing stronger exists.
-// A multi-bit `d` is therefore legal ONLY when every observable transition
-// changes AT MOST ONE bit (a Gray-coded pointer), or when the consumer
-// treats the word as quasi-static (changed only while the consumer is
-// provably not looking, e.g. a CSR written while the machine is idle). A
-// binary counter or a mutating record through this module is a design
-// defect this module cannot repair.
+// Ports: clk, rst_n and q2_q are destination domain; q2_q is REGISTERED forward, at most two
+// destination edges stale. d is sourced in another clock domain.
+// Input legality: each bit of d settles to its old or new value independently, so a multi-bit
+// d is legal only if every transition changes at most one bit (a Gray pointer) or the consumer
+// reads it only while it is quasi-static (e.g. a CSR written while the machine is idle). A
+// binary counter through this module is a design defect it cannot repair.
 //
-// The output is the destination-domain view, two destination-clock edges
-// stale in the worst case. Reset (destination domain) clears both stages,
-// so the consumer's post-reset view is zero regardless of the source
-// domain's state — which is why the producers this tree crosses (gray
-// pointers) also reset to zero.
-//
-// The stage registers carry the CDC-preservation attributes of
-// rtl/CLAUDE.md rule 7's spelling table: `dont_touch` keeps the chain under
-// BOTH tools (a Vivado net-only keep would let an equivalent copy merge),
-// `ASYNC_REG` additionally tells Vivado these are synchronizer flops (packs
-// the pair into one slice and exempts the first stage from recovery
-// analysis); Quartus identifies the chain structurally and `dont_merge`
-// keeps replica synchronizers of one source apart.
+// Invariants:
+// 1. Reset (destination domain) clears both stages: the post-reset view is zero whatever the
+//    source holds, which is why the Gray pointers this tree crosses also reset to zero.
 module sync_2ff #(
     parameter int unsigned WIDTH = 1
 ) (
     input  logic             clk,    // destination domain
     input  logic             rst_n,  // destination domain
 
-    // Async in: sourced in another clock domain (see INPUT LEGALITY).
+    // Async in: sourced in another clock domain (see the header's input legality).
     input  logic [WIDTH-1:0] d,
 
     // Synchronized out (REGISTERED forward, destination domain).
     output logic [WIDTH-1:0] q2_q
 );
 
+    // First stage only: dont_touch keeps the flop, ASYNC_REG marks it a synchronizer register.
     (* dont_touch = "yes", ASYNC_REG = "TRUE", dont_merge *)
     logic [WIDTH-1:0] meta_q;
 

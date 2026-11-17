@@ -7,28 +7,14 @@
 
 namespace gpu_sim {
 
-// ---------------------------------------------------------------------------
-// COPY boundary-capture trace.
-//
-// A deterministic, line-oriented text dump of the asynchronous global->SMEM
-// copy engine's cross-stage boundary events, written for consumption by RTL
-// replay and lockstep harnesses. The normative schema is
-// `resources/trace_and_perf_counters.md` sec 4.7 -- this header implements it
-// and must not diverge from it.
-//
-// It is a THIRD stream, independent of the TENSOR and MEMORY captures: its own
-// writer, its own destination, its own CONFIG header, its own record kinds.
-// The engine's share of the external-memory transport (row 24) is already
-// captured by the MEMORY stream under ids >= num_mshrs and is deliberately not
-// duplicated here; the `LINE_ISSUE` record carries the same id so the two
-// streams join without either one growing a record kind.
-//
-// PURE SIMULATOR INSTRUMENTATION. The writer holds no Reg/Wire, sits on no
-// modelled edge, and no timing decision reads it. Its only coupling to the
-// timing model is a staging lifecycle that makes it FREEZE-IDEMPOTENT: COPY
-// applies the global writeback stall at the TOP of evaluate(), so a frozen
-// cycle stages nothing at all and contributes exactly one STALL record.
-// ---------------------------------------------------------------------------
+// COPY boundary-capture trace: a deterministic line-oriented dump of the copy
+// engine's cross-stage boundary events, for RTL replay and lockstep harnesses.
+// The schema is `resources/trace_and_perf_counters.md` §4.7; this writer
+// implements it. It is a stream of its own (writer, file, CONFIG header,
+// record kinds); the engine's memory transport is captured by the MEMORY
+// stream under ids >= num_mshrs, and LINE_ISSUE carries that id to join them.
+// Pure instrumentation: no timing decision reads it. CopyEngine stages nothing
+// on a frozen cycle, which contributes exactly one STALL record.
 
 // Machine geometry echoed into the header's CONFIG line, so a replay harness
 // can size its DUT and interpret request ids from the trace file alone.
@@ -52,20 +38,18 @@ public:
     CopyBoundaryTraceWriter& operator=(const CopyBoundaryTraceWriter&) = delete;
 
     // Emits the three header lines on the first call and nothing thereafter.
-    // `real_cycle` / `logical_cycle` pin the logical-to-real correspondence at
-    // instrumentation start (the ANCHOR line); every subsequent record offsets
-    // from it by the intervening STALL records.
+    // The ANCHOR line pins logical to real time at instrumentation start;
+    // later records offset from it by the intervening STALL records.
     void begin(uint64_t real_cycle, uint64_t logical_cycle);
 
-    // Per-cycle staging lifecycle. begin_cycle() names the logical cycle every
-    // record staged until the next commit_cycle() belongs to and discards
-    // anything left over; commit_cycle() flushes the staged records in the
-    // schema's fixed stream order.
+    // begin_cycle() names the logical cycle of every record staged until the
+    // next commit_cycle() and discards anything left over; commit_cycle()
+    // writes the staged records in the schema's stream order.
     void begin_cycle(uint64_t logical_cycle);
     void commit_cycle();
 
-    // Boundary producers. Each is called at the exact point its event becomes
-    // a wire-level fact; see the per-record table in the schema.
+    // Boundary producers, each called where its event becomes a wire-level
+    // fact (the schema's per-record table).
     void stage_op_accept(uint32_t warp, uint32_t src_base, uint32_t dest_base,
                          uint32_t row_stride, uint32_t row_bytes, uint32_t rows,
                          uint32_t mode);
@@ -76,9 +60,8 @@ public:
     void stage_line_issue(uint64_t row_seq, uint32_t line_addr, uint32_t id);
     void stage_completion(uint32_t warp);
 
-    // One frozen real cycle (the global writeback stall, row 16). Written
-    // straight through: a frozen cycle emits no logical-time record, so there
-    // is nothing for it to be ordered against.
+    // One frozen real cycle (the registered writeback stall, spec §4.7),
+    // written straight through: a frozen cycle has no other record.
     void record_stall(uint64_t real_cycle);
 
 private:
@@ -102,20 +85,17 @@ private:
         uint32_t id = 0;
     };
 
-    // A file sink, not a clocked-hardware stage: every field below is I/O
-    // bookkeeping or a per-cycle staging buffer, never pipeline state.
+    // A file sink: every field is I/O bookkeeping or a per-cycle staging
+    // buffer, never pipeline state.
     std::ofstream out_;
     std::string path_;                  // sim-instrumentation
     CopyBoundaryTraceConfig config_;    // config
     bool header_written_ = false;       // sim-instrumentation
     uint64_t cycle_ = 0;                // sim-instrumentation
 
-    // Per-cycle staging buckets, one per record stream. Cleared (capacity
-    // retained) by begin_cycle() and flushed in declaration order by
-    // commit_cycle(), which is what fixes the intra-cycle stream order. The
-    // grant edges are flags rather than lists: acquire, release, and a group
-    // write are mutually exclusive within a cycle, and at most one of each can
-    // occur (spec sec 5.7).
+    // Per-cycle staging buckets, one per record stream, written by
+    // commit_cycle() in declaration order. The grant edges are flags: at most
+    // one acquire, release or group write occurs per cycle (spec §5.7).
     std::vector<OpAcceptRecord> op_accepts_;   // sim-instrumentation
     bool smem_acquire_ = false;                // sim-instrumentation
     bool smem_release_ = false;                // sim-instrumentation

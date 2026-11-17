@@ -1,101 +1,37 @@
-// smem_bank_array — the scratchpad's storage (spec §5.7): smem_pkg::BANKS
-// independent simple-dual-port banks, BANK_DEPTH x WORD_W each (16 x 512 x
-// 32 b at the default geometry), one prim_ram_sdp wrapper per bank. It is
-// PURE STRUCTURE — no logic, no state of
-// its own, no reset — so contract rule 2's storage lives in one auditable
-// spot and every addressing, arbitration and clamp decision stays with the
-// units above it.
+// smem_bank_array — the scratchpad's storage (spec §5.7): smem_pkg::BANKS independent
+// simple-dual-port banks of BANK_DEPTH x WORD_W, one prim_ram_sdp per bank. Pure
+// structure (no logic, no state of its own, no reset); address decode, arbitration and
+// range checks belong to the requester, which passes rows and per-bank enables.
+// No sim counterpart: the timing model moves no scratchpad data.
 //
-// The module is address-agnostic on purpose: it takes a row index and a
-// per-bank enable, never a byte address. The word/bank decode
-// (bank = (byte_addr >> 2) & (BANKS-1), row = the word bits above the bank
-// field) belongs to the requester, which is also the only place that can know
-// whether an address is in range.
+// Ports are flat vectors, bank b at [b*W +: W] (W = BANK_ROW_W on wr_row, WORD_W on data).
+//   rd_en, rd_row             COMBINATIONAL in: one row, broadcast to the enabled banks.
+//   rd_data_q                 REGISTERED out: the word, one cycle after an accepted read.
+//   wr_en, wr_row, wr_data    COMBINATIONAL in: a row per bank, so a fast store spans rows.
+//   Every requester gates its enables on its own tick enable; there is no stall port.
 //
-// THE READ SIDE TAKES ONE SHARED ROW, the write side a row per bank. That
-// asymmetry is the datapath's, not this module's: every reader presents one
-// row per cycle — the tensor streamer reads a whole bank row, a fast SIMT load
-// is row-uniform WITHIN THE LANE PHASE it is serving by its own fast-path
-// condition (a later phase simply presents a different row), and a slow load
-// enables the one bank the word-serial step elected — while a fast SIMT store
-// spans rows, each bank taking its row from the record the write network
-// delivered to it (spec §5.7).
-//
-// PORT FLATTENING. Ports are flat vectors rather than unpacked arrays (the
-// synthesizable subset forbids unpacked ports): bank b owns bits
-// [b*W +: W] of each vector, for W = BANK_ROW_W on the write row port and
-// WORD_W on the data ports.
-//
-// ---------------------------------------------------------------------
-// READ CONTRACT (prim_ram_sdp at OUTPUT_REG = 0)
-//
-// A read is accepted at a rising edge where that bank's rd_en is high, and the
-// addressed word is on rd_data_q for that bank one cycle later. Writes are
-// unconditional-latency: a write accepted at an edge is visible to every read
-// accepted at a LATER edge. Read and write ports are independent — a bank
-// serves one read and one write in the same cycle.
-//
-// HOLD SEMANTICS, AND WHERE FREEZE SAFETY LIVES. A cycle with rd_en low
-// accepts nothing and therefore updates nothing: rd_data_q holds indefinitely,
-// across writes, across rd_row changes, across everything. That hold IS the
-// freeze mechanism for this unit — it has no stall port, and it is the
-// PRODUCER's obligation to gate rd_en (and wr_en) on its own tick enable, so a
-// frozen cycle presents no access and the previous cycle's data survives to be
-// consumed after the freeze clears.
-//
-// READ-DURING-WRITE IS UNDEFINED, inherited verbatim from the wrapper's
-// documented semantics (prim_ram_sdp artifact 4): rd_en && wr_en on the same
-// bank and the same row in the same cycle yields an UNDEFINED word on that
-// bank's rd_data_q. The stored value is unaffected — the write always lands.
-// Nothing is owed here, because spec §5.7 grants no ordering guarantee between
-// a store (SIMT or copy-engine) and a concurrent read (SIMT or tensor stream);
-// software owns that hazard by partitioning the scratchpad or synchronizing.
-//
-// WHY OUTPUT_REG MUST STAY 0. Two independent reasons, either sufficient:
-//   - The tensor streamer's read edge is frozen and fit-confirmed at a 1-cycle
-//     read: tensor_stage presents smem_rd_addr at cycle k and consumes
-//     smem_rd_data_q at k+1, and its fill schedule — the A-operand read that
-//     lands exactly on the array's start gate — has zero cycles of slack to
-//     absorb a second read stage.
-//   - prim_ram_sdp's internal read pipeline has NO clock enable. At
-//     OUTPUT_REG = 1 its second stage advances on every real edge, so a
-//     consumer living in logical time under a freeze would read the port one
-//     real cycle late, by which point a back-to-back read has already pushed
-//     its datum through. At OUTPUT_REG = 0 the wrapper's only read state
-//     updates solely when rd_en is high, so the banks freeze with their
-//     requester. (tensor_mem instantiates its slices at 0 for the same reason.)
-//
-// POWER-UP. Block RAM has no reset. Contents and rd_data_q are all-zero at
-// power up (wrapper artifact 4, sourced from the Cyclone V handbook), which is
-// why this module has no rst_n port and why its two Verilator X modes agree. A
-// parent needing defined contents at any other point writes them.
-//
-// DEPTH CASCADING. A bank is BANK_DEPTH x WORD_W = 512 x 32 b, and the M10K's
-// widest simple-dual-port mode at depth 512 is x20 ([H] Table 2-6), so Quartus
-// builds each bank from TWO blocks with the row's high bit selecting between
-// them. That costs one mux level on rd_data_q's cone and nothing else: the
-// read is still accepted at one edge and answered at the next, and the hold
-// semantics above are the wrapper's, unchanged.
-//
-// Package references are fully qualified in the port list and aliased via
-// localparam in the body — no import statement survives the yosys default
-// frontend (rtl_coding_standard.md § Imports).
+// Invariants:
+//   1. rd_data_q holds while rd_en is low, across writes and row changes; that hold is
+//      the unit's whole freeze mechanism.
+//   2. A write accepted at an edge is visible to every read accepted at a later edge.
+//   3. A read and a write to the same bank and row in one cycle return an undefined
+//      read word and the write lands (prim_ram_sdp; spec §5.7 grants no ordering).
+//   4. OUTPUT_REG stays 0: tensor_stage consumes a read one cycle after presenting it,
+//      and prim_ram_sdp's output stage follows real cycles, not a requester's freeze.
+//   5. Contents and rd_data_q power up all-zero (prim_ram_sdp artifact 4), so there is
+//      no rst_n port.
 module smem_bank_array (
     input  logic                                             clk,
 
-    // Read ports in (COMBINATIONAL forward: the synchronous-RAM address-port
-    // shape — the banks capture enable and row at the end of this cycle and
-    // nothing else reads these wires). One row, broadcast to every enabled
-    // bank; the enables select which banks answer.
+    // Read address in (COMBINATIONAL forward, captured by the banks at the end of
+    // the cycle): one row for every enabled bank.
     input  logic [smem_pkg::BANKS-1:0]                       rd_en,
     input  logic [smem_pkg::BANK_ROW_W-1:0]                  rd_row,
 
-    // Read data out (REGISTERED forward: the addressed word per bank, one
-    // cycle after its accepted read; holds while rd_en is low).
+    // Read data out (REGISTERED forward): per bank, one cycle after an accepted read.
     output logic [smem_pkg::BANKS*smem_pkg::WORD_W-1:0]      rd_data_q,
 
-    // Write ports in (COMBINATIONAL forward: same address-port shape, with a
-    // row PER BANK — see the header's read/write asymmetry note).
+    // Write ports in (COMBINATIONAL forward): a row per bank.
     input  logic [smem_pkg::BANKS-1:0]                       wr_en,
     input  logic [smem_pkg::BANKS*smem_pkg::BANK_ROW_W-1:0]  wr_row,
     input  logic [smem_pkg::BANKS*smem_pkg::WORD_W-1:0]      wr_data
@@ -106,15 +42,14 @@ module smem_bank_array (
     localparam int ROW_W  = smem_pkg::BANK_ROW_W;  // 9
     localparam int WORD_W = smem_pkg::WORD_W;      // 32
 
-    // genvar declared outside the loop header: Quartus Lite rejects the inline
-    // form (multi-frontend subset rule).
+    // genvar declared outside the loop header (multi-frontend subset rule).
     genvar gb;
     generate
     for (gb = 0; gb < BANKS; gb++) begin : g_bank
         prim_ram_sdp #(
             .WIDTH     (WORD_W),
             .DEPTH     (DEPTH),
-            .OUTPUT_REG(0)              // see the header: 1-cycle read, freeze
+            .OUTPUT_REG(0)              // header invariant 4
         ) u_bank (
             .clk    (clk),
             .wen    (wr_en[gb]),

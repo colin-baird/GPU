@@ -2,16 +2,10 @@
 
 namespace gpu_sim {
 
-// Runner process exit-code taxonomy (spec §4.8.4 point 7). Distinct codes let
-// host automation tell four outcomes apart: a clean completion, a whole-SM
-// panic, a timeout/hang, and a load/config error. Defined once here and
-// shared by every runner exit path (main.cpp, the perf_sim backend's
-// functional and timing paths).
-//
-// Value 1 is deliberately left unused: an uncaught-exception `return 1` or a
-// crash then stays distinguishable from every deliberate outcome below. `!= 0`
-// checks in downstream tooling (bench_compare.py, run_workload_benchmarks.sh,
-// matmul_shape_sweep.py) remain valid — any non-zero code is still "failed".
+// Runner process exit-code taxonomy (spec §4.8.4 point 7), shared by every runner
+// exit path. Value 1 is left unused so an uncaught-exception `return 1` or a crash
+// stays distinguishable from every deliberate outcome; downstream `!= 0` checks
+// still read any non-zero code as a failure.
 namespace runner_exit {
 
 inline constexpr int CLEAN = 0;         // all warps retired; STATUS.DONE, no panic

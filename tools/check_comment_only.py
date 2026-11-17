@@ -36,7 +36,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from comment_strip import language_of, split  # noqa: E402
+from comment_strip import git_ref_tree, language_of, split, work_tree  # noqa: E402
 
 # Comment text a tool reads. The captured text is the tag's identity, so
 # `verilator lint_off WIDTH` and `verilator lint_off UNUSED` are different
@@ -123,32 +123,25 @@ def compare(base_text, new_text, lang):
     return problems
 
 
-def _git(repo_root, *args):
-    return subprocess.run(["git", "-C", repo_root, *args],
-                          capture_output=True, text=True)
-
-
 def _changed_paths(repo_root, base):
-    out = _git(repo_root, "diff", "--name-only", base, "--")
+    out = subprocess.run(["git", "-C", repo_root, "diff", "--name-only", base, "--"],
+                         capture_output=True, text=True)
     if out.returncode != 0:
         raise SystemExit(f"check_comment_only: git diff failed: {out.stderr.strip()}")
     return [p for p in out.stdout.split("\n") if p and language_of(p)]
 
 
-def check_path(repo_root, base, path):
-    """Failure messages for one path, relative to `repo_root`."""
+def check_path(base_tree, new_tree, base, path):
+    """Failure messages for one path: `base_tree` holds it as it was,
+    `new_tree` as it is."""
     lang = language_of(path)
     if lang is None:
         return ["not a SystemVerilog or C/C++ file; not checkable"]
-    shown = _git(repo_root, "show", f"{base}:{path}")
-    if shown.returncode != 0:
+    if not base_tree.has(path):
         return [f"no such file at {base}; a new file is not a comment-only change"]
-    full = os.path.join(repo_root, path)
-    if not os.path.isfile(full):
+    if not new_tree.has(path):
         return ["file deleted; not a comment-only change"]
-    with open(full, encoding="utf-8", errors="replace") as handle:
-        new_text = handle.read()
-    return compare(shown.stdout, new_text, lang)
+    return compare(base_tree.read(path), new_tree.read(path), lang)
 
 
 def main(argv):
@@ -166,11 +159,17 @@ def main(argv):
         os.path.dirname(os.path.abspath(__file__)))
 
     paths = args.paths or _changed_paths(repo_root, args.base)
+    try:
+        base_tree = git_ref_tree(repo_root, args.base)
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit(f"check_comment_only: cannot read {args.base}: "
+                         f"{exc.stderr.decode(errors='replace').strip()}")
+    new_tree = work_tree(repo_root)
+    rels = [os.path.relpath(p, repo_root) if os.path.isabs(p) else p for p in paths]
+    base_tree.prefetch(rels)
     failures = 0
-    for path in paths:
-        rel = os.path.relpath(os.path.abspath(os.path.join(repo_root, path)), repo_root) \
-            if os.path.isabs(path) else path
-        problems = check_path(repo_root, args.base, rel)
+    for rel in rels:
+        problems = check_path(base_tree, new_tree, args.base, rel)
         if problems:
             failures += 1
             print(f"FAIL {rel}")

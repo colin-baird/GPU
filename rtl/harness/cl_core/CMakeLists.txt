@@ -20,23 +20,9 @@ if(NOT verilator_FOUND)
     return()
 endif()
 
-set(RTL_ROOT ${CMAKE_SOURCE_DIR}/rtl)
+include(${CMAKE_SOURCE_DIR}/rtl/cmake/RtlFilelist.cmake)
 
-# .f entries resolve against the RTL root (the sibling harnesses' convention).
-function(cl_core_harness_read_filelist out_var flist_path)
-    file(STRINGS ${flist_path} _lines ENCODING UTF-8)
-    set(_files "")
-    foreach(_line IN LISTS _lines)
-        string(STRIP "${_line}" _line)
-        if(_line STREQUAL "" OR _line MATCHES "^#")
-            continue()
-        endif()
-        list(APPEND _files ${RTL_ROOT}/${_line})
-    endforeach()
-    set(${out_var} "${_files}" PARENT_SCOPE)
-endfunction()
-
-cl_core_harness_read_filelist(CL_CORE_FILES ${RTL_ROOT}/cl_core.f)
+rtl_read_filelist(CL_CORE_FILES cl_core.f)
 
 # One library per (elaboration, X mode): the 1-SM elaboration in both X modes
 # (rtl/CLAUDE.md rule 5) and the 2-SM one in x0, each compiling the

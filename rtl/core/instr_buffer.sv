@@ -1,241 +1,69 @@
-// instr_buffer — the §4.2 per-warp instruction buffer, the whole set of them
-// as one unit: NUM_WARPS independent FIFOs of DEPTH entries sitting between
-// the decode stage and the §4.3 warp scheduler. Sim mirror:
-// `InstructionBuffer` (sim/include/gpu_sim/timing/instruction_buffer.h), of
-// which `WarpState` owns one per warp — the same aggregate, one module here
-// because the head face the scheduler consumes is a single flattened
-// per-warp vector.
+// instr_buffer — the §4.2 per-warp instruction buffers as one unit: NUM_WARPS shift-style
+// FIFOs of DEPTH entries between decode and the §4.3 scheduler, each entry carrying its
+// register fields' §8 pending bits.
 //
-// Three faces, each with its timing_discipline.md classification:
+// Spec: §4.2, §4.3, §7 (x0 discard), §8.
+// Sim mirror: `InstructionBuffer` (sim/include/gpu_sim/timing/instruction_buffer.h), one per
+// `WarpState`.
 //
-//   PUSH (REGISTERED forward, from decode). One entry per cycle, naming its
-//   target warp as a ONE-HOT-or-zero. It lands in the lowest free slot of
-//   that warp. The one-hot rather than a valid plus an index is decode's
-//   timing decision and this unit's gain: `push_oh` IS the per-warp write
-//   enable, so the accept reaches the write select with no decode in between
-//   (`decode_unit`'s header).
+// Ports:
+//   push_*            COMBINATIONAL forward in, off decode's rank flops: one entry per cycle.
+//   pending_q, cmt_*, set_prev_*
+//                     REGISTERED forward in: the scoreboard plane, its clear port, and the
+//                     previous cycle's set port.
+//   pre_*             REGISTERED forward, from/to decode: the §8 pre-read rank.
+//   hd0_*, hd1_*      REGISTERED forward out: the two-deep head face, warp-major.
+//   full_q, occ_q     REGISTERED backward out: committed fullness/occupancy, no pop credit.
+//   hd_pop            COMBINATIONAL backward in: the scheduler's per-warp pop.
+//   flush_oh          REGISTERED backward in: the §4.2 redirect, one-hot or zero.
 //
-//   HEAD (REGISTERED forward, to the scheduler). TWO entries per warp —
-//   `hd0_*` the head, `hd1_*` the one behind it — because the issue path is
-//   three ranks and a one-deep face would let a warp issue only every other
-//   cycle; `issue_pkg`'s header states that contract in full. Each entry
-//   vector is flattened warp-major, warp w occupying bits
-//   [w*IB_ENTRY_W +: IB_ENTRY_W], which is the shape `warp_scheduler`
-//   unpacks.
+// Invariants:
+//   1. A warp's valid bits are contiguous from slot 0, so hd0 is slot 0, hd1 is slot 1, and
+//      occ_q[w][k-1] means "warp w holds at least k entries".
+//   2. A flush beats a same-cycle push and pop of its warp; a pop and a push compose, pop
+//      first; a push with no free slot after the shift is dropped. No entry is overwritten.
+//   3. During cycle t, pend_q[w][k][f] is (pending(t-1) & ~clr(t-1)) at the entry's field f.
+//   4. An entry and its pending bits take the same three-way select and never separate.
 //
-//   POP / FLUSH (backward). `hd_pop` is the scheduler's one-cycle per-warp
-//   pulse, applied at the same edge it is presented on (COMBINATIONAL).
-//   `flush_oh` is the §4.2 branch redirect as a REGISTERED one-hot-or-zero
-//   produced at the front-end boundary: the named warp's buffer is flushed in
-//   the cycle the vector stands, and the vector IS the per-warp flush enable,
-//   so no compare stands anywhere on that path.
-//
-//   §8 PRE-READ (a rank of its own). The plane read happens a cycle before
-//   the push, off the fetch register, because
-//   the decode rank puts two levels of masked OR between the rank's flops and
-//   the pushed entry's register fields and an indexed read of the plane
-//   behind those does not close. See THE PENDING-SOURCE BITS below.
-//
-// ---------------------------------------------------------------------
-// WHY SHIFT-STYLE, AND WHY THAT IS LOAD-BEARING
-//
-// The entries of a warp are held in a PACKED array whose slot 0 is always
-// the head: a pop shifts every entry one place toward slot 0, and a push
-// writes the lowest slot the shift leaves free. The head face is therefore a
-// pure wire off slot 0's and slot 1's flops, and the only selection network
-// in the unit sits on the WRITE side.
-//
-// The alternative — a pointer FIFO with a head index — would put a
-// DEPTH-to-1, IB_ENTRY_W-wide read mux between the storage and the head
-// face. That face feeds the scheduler's eligibility conjunction directly,
-// eight warps wide, and that cone is the unit's critical path; a read mux in
-// front of it is added to a path with no room for it. Pushing the mux to the
-// write side puts it on a path fed by a registered decode output whose only
-// consumer is a flop input.
-//
-// The cost is stated plainly: every entry flop of a warp is re-written on
-// that warp's pop, so the storage is DEPTH * IB_ENTRY_W flops per warp with
-// ONE three-way one-hot select apiece — write, shift, hold — rather than a
-// single-write RAM-like array. At the default geometry that is
-// 8 * 3 * 110 = 2,640 entry flops plus the 24 valid bits, and one level of
-// selection is all that stands between the push face and any of them.
-//
-// ---------------------------------------------------------------------
-// THE PACKED INVARIANT, AND WHAT FALLS OUT OF IT
-//
-// A warp's valid bits are always contiguous from slot 0: the reachable
-// states are 000, 100, 110, 111. Every transition preserves it — the shift
-// drops slot 0 from a contiguous set, the write targets the first free slot,
-// and a flush zeroes the whole set. Three properties follow BY CONSTRUCTION,
-// with no logic asserting them:
-//
-//   - `hd0` is slot 0 and `hd1` is slot 1, always. The producer contract the
-//     issue-side TBs assert on every cycle — whatever stood at `hd1` on the
-//     cycle `hd_pop` pulsed stands at `hd0` on the next — is exactly what a
-//     one-place shift does.
-//   - A warp holding one instruction presents it as `hd0` with `hd1`
-//     invalid; an empty warp presents both invalid.
-//   - `full_q` is slot DEPTH-1's valid bit, a bare flop output, and `occ_q`
-//     — the whole valid array, exported for the §4.2 fetch scan — is the rest
-//     of the same flops. Contiguity makes `occ_q[w][k-1]` mean exactly "warp w
-//     holds at least k entries", so a consumer that has to ask about room for
-//     more than one instruction asks with a bit index and no arithmetic.
-//
-// ---------------------------------------------------------------------
-// THE PENDING-SOURCE BITS THAT RIDE WITH EACH ENTRY (§8, §4.3)
-//
-// Beside every stored entry the buffer keeps three bits — one per register
-// field the §4.3 RAW/WAW conjunction reads (`rs1`, `rs2`, `rd`) — holding
-// that field's §8 PENDING bit. The issue stage's eligibility read is then a
-// bare read of the head face, where it was three 32:1 muxes into the
-// scoreboard's pending plane on the widest cone in the tree.
-//
-// THE CONTRACT, exactly. `pend_q[w][k][f]` during cycle t is
-//
-//     (pending(t-1) & ~clr(t-1)) [w][entry.f]
-//
-// — the scoreboard's pending word as committed at t-1, with the clear that
-// lands at the t-1 -> t edge applied, and WITHOUT the set that lands at that
-// same edge. The issue stage supplies the missing set itself: it holds the
-// previous cycle's set port per warp, and its `pend | set_prev` OR reproduces
-// the scoreboard's clear-then-set order (set wins) exactly.
-//
-// WHY IT CAN BE MAINTAINED AT ALL. The pending word moves through ONE set
-// port (one warp, one register per cycle) and ONE clear port; a slot's
-// contents move by hold, by shift-from-k+1, or by a push. So each bit is one
-// AND-OR of its own previous value against two register compares — three
-// slots by three fields per warp — and a PUSHED entry arrives with its three
-// bits already formed, on `push_pend_bits`.
-//
-// WHERE THE PLANE IS READ. Exactly once, at the PRE-READ RANK below, one
-// indexed read per instruction word — never at push time. The decode stage
-// carries what that read returns through its own staging slots and hands the
-// finished triple back on the push face; `decode_unit`'s header states the
-// contract, its induction and the three cases it has to satisfy. The split
-// exists because both selects of a push-time read are late: the warp select
-// would ride behind decode's push mux and the register select behind two
-// levels of the decode map's masked ORs, and the read ends at every pending
-// flop of the warp.
-//
-// THE PRE-READ RANK. `pre_take` marks the cycle a word enters decode's rank;
-// `pre_warp` and the three RAW register fields of that word (`pre_rs1_ix`,
-// `pre_rs2_ix`, `pre_rd_ix` — no decode applied, since the form is not known
-// yet) address the read. The warp select `pending_q[pre_warp]` and the
-// clear mask are pure flop logic and resolve early. The register select is
-// the only part launched by the instruction image's read register, and it is
-// held to TWO adaptive-LUT levels by doing a 16:1 per half of the register
-// file and DEFERRING the fifth field bit: the rank exports both halves per
-// field and decode picks between them the next cycle. What each captured bit
-// carries is `(pending(c) & ~clr(c))` at that register — the clear of the
-// pre-read cycle is applied HERE, at the plane word, which is why no delayed
-// copy of the clear port is needed on either side.
-//
-// THE INDUCTION, all three cases, for a slot whose value at t satisfies the
-// contract:
-//
-//   HOLD   the slot's entry is unchanged, and
-//          pending(t) & ~clr(t) = ((pending(t-1) & ~clr(t-1)) | set(t-1))
-//                                 & ~clr(t)
-//                               = (pend_q(t) | set_prev(t)) & ~clr(t)
-//          which is `upd_k` below, with `set_prev` the set port of t-1.
-//   SHIFT  slot k takes slot k+1's entry, so it takes `upd_{k+1}` — the same
-//          expression evaluated against slot k+1's OWN fields.
-//   PUSH   the entry is new, so its bits are READ: `pending_q` presented
-//          during t IS pending(t), which already contains set(t-1), so the
-//          push read takes the clear and MUST NOT take `set_prev` — applying
-//          it would double-count the set already in the word.
-//
-// RESET zeroes the bits; a FLUSH leaves them, exactly as it leaves the entry
-// data, because validity gates every read of the face and a slot re-entering
-// the valid set is either pushed (read) or shifted into from a valid slot
-// (carried). Register 0 of every pending word is a constant zero and both
-// faces discard a register-0 name, so a field reading x0 tracks zero forever.
-//
-// ---------------------------------------------------------------------
-// `full_q` is COMMITTED state read start-of-cycle, with NO same-cycle pop
-// credit — a warp that is full at the start of a cycle reports full for that
-// whole cycle even if the scheduler pops it. That conservatism is the sim's
-// `is_full()` and it is what makes the decode-side backpressure test a read
-// of a flop rather than a function of the scheduler's decision.
-//
-// ---------------------------------------------------------------------
-// SAME-CYCLE PRIORITY (§4.2)
-//
-// FLUSH BEATS BOTH. A push and a pop presented on the same cycle as a flush
-// of that warp are discarded with the rest of the warp's state: the redirect
-// means every instruction the warp holds is wrong-path, and the entry decode
-// was about to push came from the same wrong path. (Decode drops its own
-// staged entries of that warp off the same registered one-hot, so in the
-// machine no such push is presented at all; the priority below is what makes
-// the unit's behavior defined regardless.)
-//
-// Otherwise the pop and the push COMPOSE in one edge, pop first: the shift
-// frees a slot and the push lands in it. A warp at DEPTH-1 entries that pops
-// and pushes on one cycle therefore stays at DEPTH-1.
-//
-// A push presented while that warp's `full_q` is set is a producer-contract
-// violation — decode's backpressure exists precisely to prevent it. The
-// behavior is defined rather than left to chance: the write targets the
-// lowest slot free AFTER the shift, so such a push is accepted if a
-// same-cycle pop freed a slot and silently dropped if none is free. Nothing
-// downstream depends on which; what matters is that no entry is ever
-// overwritten and the packed invariant survives.
+// Design note: resources/rtl_units/instr_buffer.md
 module instr_buffer #(
     parameter int unsigned NUM_WARPS = issue_pkg::NUM_WARPS,
     parameter int unsigned WARP_W    = issue_pkg::WARP_W,
-    // Spec §4.2's parameterizable buffer depth (default 3). DEPTH >= 2: the
-    // head face is two entries deep, so a shallower buffer cannot present it.
+    // §4.2's buffer depth. DEPTH >= 2: the head face is two entries deep.
     parameter int unsigned DEPTH     = 3
 ) (
     input  logic                                       clk,
     input  logic                                       rst_n,
 
     // ---- decode push face in (COMBINATIONAL forward, §4.2) -----------------
-    // Combinational off the decode rank's flops: these flops are the decode
-    // stage's output register, so the push face is the rank's second cycle.
-    // One decoded instruction per cycle from the decode stage, naming the warp
-    // it belongs to. Gated upstream by `full_q` below.
+    // Off decode's rank flops, in the rank's second cycle. `push_oh` names the warp, one-hot
+    // or zero, and is the per-warp write enable. Gated upstream by `full_q`.
     input  logic [NUM_WARPS-1:0]                       push_oh,
     input  issue_pkg::ib_entry_t                       push_entry,
-    // The §8 pending bits of the pushed entry's three register fields, formed
-    // by the decode stage from this unit's own pre-read rank and maintained
-    // by it across the staging slots (header). What arrives here is
-    // `(pending(N) & ~clr(N))` at those fields, which is exactly what the
-    // written slot must carry during N+1.
+    // The pushed entry's three pending bits, formed by decode from the pre-read rank: for a
+    // push in cycle N, `(pending(N) & ~clr(N))` at its fields, what the slot owes in N+1.
     input  logic [issue_pkg::IB_PEND_W-1:0]            push_pend_bits,
 
     // ---- scoreboard pending source in (§8) --------------------------------
-    // What the pending bits beside each entry are maintained from (header).
-    // `pending_q` is `scoreboard`'s committed plane, REGISTERED forward, read
-    // ONLY by the pre-read rank below — one indexed read per instruction
-    // word, a full cycle ahead of the push that consumes it.
+    // `scoreboard`'s committed plane (REGISTERED forward), read only by the pre-read rank.
     input  logic [NUM_WARPS-1:0][issue_pkg::NUM_REGS-1:0] pending_q,
-    // The clear port EXACTLY as the scoreboard sees it (`wb_arbiter`'s
-    // committed-writeback pulse, REGISTERED forward), including the §7 x0
-    // discard the scoreboard applies to it: a clear naming register 0 is a
-    // no-op there and must be a no-op here.
+    // The scoreboard's clear port (`wb_arbiter`'s committed-writeback pulse, REGISTERED
+    // forward); a clear naming x0 is a no-op, as in the scoreboard (§7).
     input  logic                                       cmt_valid_q,
     input  logic [WARP_W-1:0]                          cmt_warp_q,
     input  logic [issue_pkg::DEST_W-1:0]               cmt_dest_q,
-    // The PREVIOUS cycle's set port (REGISTERED forward): the issue stage's
-    // `sb_set_*` face registered once, under the same x0 arm rule. It is the
-    // set the scoreboard applied at the last edge, which the contract above
-    // deliberately leaves out of `pend_q` and folds in here instead.
+    // The previous cycle's set port (REGISTERED forward): the issue stage's `sb_set_*` face
+    // registered once, x0 discarded. The set the scoreboard applied at the last edge, which
+    // `pend_q` leaves out (invariant 3) and the slot update folds in.
     input  logic                                       set_prev_valid_q,
     input  logic [WARP_W-1:0]                          set_prev_warp_q,
     input  logic [issue_pkg::DEST_W-1:0]               set_prev_reg_q,
 
     // ---- §8 pre-read rank (REGISTERED forward, from/to decode) ------------
-    // `pre_take` is decode's `fd_take`: the cycle the word standing on the
-    // fetch register enters its rank, and the enable of this rank. `pre_warp`
-    // and the three RAW register fields of the same word address the read;
-    // they are instruction-word bits with no decode applied, because the form
-    // is not known until the cycle after (header). Only the LOW DEST_W-1 bits
-    // of each field arrive: this rank reads both halves of the register file
-    // unconditionally and hands both back — index [k] is register
-    // {k, field[DEST_W-2:0]} — so the top field bit is decode's to apply, one
-    // adaptive-LUT level after the flops instead of a third level on the
-    // instruction image's own launch.
+    // `pre_take` is decode's `fd_take`, this rank's enable. `pre_warp` and the low DEST_W-1
+    // bits of the word's raw rs1 / rs2 / rd fields address the read. Each `pre_*_h_q` holds
+    // both register-file halves: index [k] is register {k, field[DEST_W-2:0]}, and decode
+    // applies the top field bit.
     input  logic                                       pre_take,
     input  logic [WARP_W-1:0]                          pre_warp,
     input  logic [issue_pkg::DEST_W-2:0]               pre_rs1_ix,
@@ -246,53 +74,33 @@ module instr_buffer #(
     output logic [1:0]                                 pre_rd_h_q,
 
     // ---- two-deep head face out (REGISTERED forward, §4.2/§4.3) -----------
-    // Pin-for-pin `issue_cluster`'s head-face inputs. Flattened warp-major:
-    // warp w occupies bits [w*issue_pkg::IB_ENTRY_W +: issue_pkg::IB_ENTRY_W]
-    // of each entry vector. An entry vector's contents are meaningful only
-    // while its valid bit is set.
+    // Pin-for-pin `issue_cluster`'s head inputs. Warp w occupies bits
+    // [w*issue_pkg::IB_ENTRY_W +: IB_ENTRY_W]; an entry is meaningful only while its valid is set.
     output logic [NUM_WARPS-1:0]                       hd0_valid_q,
     output logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd0_entry_q,
     output logic [NUM_WARPS-1:0]                       hd1_valid_q,
     output logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd1_entry_q,
-    // The §8 pending bits of the two head entries' register fields, flattened
-    // warp-major on the same footing as the entry vectors: warp w occupies
-    // bits [w*issue_pkg::IB_PEND_W +: issue_pkg::IB_PEND_W], indexed by
-    // `issue_pkg::IB_PEND_RS1` / `_RS2` / `_RD`. Meaningful only while the
-    // matching valid bit is set, and read only together with its entry.
+    // The head entries' pending bits, warp w at [w*IB_PEND_W +: IB_PEND_W], indexed by
+    // `issue_pkg::IB_PEND_RS1` / `_RS2` / `_RD`; meaningful only while the valid is set.
     output logic [NUM_WARPS*issue_pkg::IB_PEND_W-1:0]  hd0_pend_q,
     output logic [NUM_WARPS*issue_pkg::IB_PEND_W-1:0]  hd1_pend_q,
 
     // ---- decode backpressure out (REGISTERED backward, §4.2) --------------
-    // Committed per-warp fullness, read start-of-cycle by decode; a set bit
-    // holds decode's pending entry and stalls fetch. No same-cycle pop credit
-    // (header).
+    // Committed per-warp fullness with no same-cycle pop credit (the sim's `is_full()`); a set
+    // bit holds decode's pending entry.
     output logic [NUM_WARPS-1:0]                       full_q,
 
     // ---- committed occupancy out (REGISTERED backward, §4.2) --------------
-    // The whole per-warp valid array behind `full_q`, slot 0 = head, read
-    // start-of-cycle by the fetch stage's eligibility scan under the same
-    // no-credit rule as `full_q` itself (header): `full_q` is
-    // `occ_q[w][DEPTH-1]`.
-    //
-    // The scan needs the rest of the array because it is asking a question
-    // `full_q` cannot answer. A warp can already be owed instructions that
-    // have left the stream and not yet reached a slot — one in decode's rank,
-    // one in its pending slot, one standing in the fetch register — and each
-    // of those will take a slot ahead of anything fetched now. The room test
-    // is therefore "at least DEPTH - n free", n being what is in flight to
-    // that warp, and the packed invariant turns it into the single bit
-    // `occ_q[w][DEPTH-1-n]`. `full_q` alone is the n = 0 case.
+    // The valid array, slot 0 = head, no pop credit; `full_q` is `occ_q[w][DEPTH-1]`. Read by
+    // fetch's eligibility gate, which counts in-flight instructions against the free slots.
     output logic [NUM_WARPS-1:0][DEPTH-1:0]            occ_q,
 
     // ---- backward control in (COMBINATIONAL backward) ---------------------
-    // `hd_pop` is `issue_cluster`'s pop pulse — the warp the §4.3 scan
-    // selected, advancing that warp's pair by one at this cycle's edge; at
-    // most one bit is set in the machine, but nothing here depends on that.
+    // `hd_pop`: `issue_cluster`'s pop, advancing the warp's pair at this edge; correct for any
+    // subset of warps.
     input  logic [NUM_WARPS-1:0]                       hd_pop,
-    // The §4.2 branch redirect as a REGISTERED one-hot-or-zero: clears the
-    // named warp's valids at this cycle's edge and beats a same-cycle push
-    // and pop. It IS the per-warp flush enable, so no compare and no decode
-    // stands between the vector and the valid flops.
+    // `flush_oh`: the §4.2 redirect, REGISTERED, one-hot or zero; clears the warp's valids at
+    // this edge (invariant 2).
     input  logic [NUM_WARPS-1:0]                       flush_oh
 );
 
@@ -313,9 +121,8 @@ module instr_buffer #(
     logic [NUM_WARPS-1:0][DEPTH-1:0]            valid_d;
     logic [NUM_WARPS-1:0][DEPTH-1:0][ENT_W-1:0] entry_d;
 
-    // The §8 pending bits that ride with each stored entry (header), and the
-    // maintained value each slot would take if it held its entry: the shift
-    // and the hold both read this array, one slot apart.
+    // Each slot's pending bits, and `pend_upd`: the value they take if the slot keeps its
+    // entry, which the hold reads at slot i and the shift at slot i+1.
     logic [NUM_WARPS-1:0][DEPTH-1:0][PEND_W-1:0] pend_q;
     logic [NUM_WARPS-1:0][DEPTH-1:0][PEND_W-1:0] pend_d;
     logic [NUM_WARPS-1:0][DEPTH-1:0][PEND_W-1:0] pend_upd;
@@ -335,29 +142,17 @@ module instr_buffer #(
     logic [NUM_WARPS-1:0]                       flush_here;
     logic [ENT_W-1:0]                           push_bits;
 
-    // The entry travels as an opaque vector from here down: no member of
-    // `ib_entry_t` is read anywhere in this unit, which is why the storage is
-    // a plain packed array rather than an array of structs.
+    // Stored as an opaque vector; only the pending update reads members, from a scalar copy.
     assign push_bits = push_entry;
 
-    // Both the accept and the redirect arrive already decoded, so each is the
-    // per-warp enable directly: no compare and no shift stands between either
-    // port and the flops it gates.
+    // Both ports arrive one-hot, so each is the per-warp enable directly.
     assign push_here  = push_oh;
     assign flush_here = flush_oh;
 
-    // ---- the write select, with both pop cases precomputed ----------------
-    // `wr_oh` names the lowest slot this cycle's shifted image leaves free —
-    // one-hot when a slot is free, all-zero when the warp is full, which is
-    // what the packed invariant buys.
-    //
-    // BOTH answers are computed straight off the COMMITTED valid bits and
-    // `hd_pop` selects between them. The scan is a function of registered
-    // state whichever way it is written, so building a shifted image first and
-    // scanning THAT puts the pop in series ahead of the scan, ahead of the
-    // per-warp push decode, and ahead of a 110-bit mux — four ranks on the
-    // path that ends at every entry flop the warp owns. Selecting between two
-    // ready answers costs one.
+    // ---- write select -------------------------------------------------------
+    // `wr_oh`: the lowest slot free after this cycle's shift, one-hot, or zero when none is.
+    // Both pop cases are formed from the committed valids and `hd_pop` selects, keeping the
+    // pop out of series with the scan.
     always_comb begin
         wr_oh_hold = '0;
         wr_oh_pop  = '0;
@@ -372,9 +167,8 @@ module instr_buffer #(
             for (int unsigned i = 1; i < DEPTH; i++) begin
                 wr_oh_hold[w][i] = ~valid_q[w][i] & valid_q[w][i-1];
                 if (i == DEPTH - 1) begin
-                    // A pop always empties the top slot, so it is the lowest
-                    // free one exactly when the entry that shifts into the
-                    // slot below it was there to shift.
+                    // A pop empties the top slot; it is the lowest free one when
+                    // the slot below is filled by the shift.
                     wr_oh_pop[w][i] = valid_q[w][DEPTH-1];
                 end else begin
                     wr_oh_pop[w][i] = ~valid_q[w][i+1] & valid_q[w][i];
@@ -386,9 +180,7 @@ module instr_buffer #(
                                           : valid_q[w][i];
                 wr_oh[w][i]   = hd_pop[w] ? wr_oh_pop[w][i]
                                           : wr_oh_hold[w][i];
-                // The three cases are disjoint and exhaustive by construction:
-                // a slot is written, or it takes the entry above it, or it
-                // keeps what it holds.
+                // Disjoint and exhaustive: written, shifted into, or held.
                 wr_sel[w][i]   =  push_here[w] & wr_oh[w][i];
                 mv_sel[w][i]   = ~wr_sel[w][i] &  hd_pop[w];
                 hold_sel[w][i] = ~wr_sel[w][i] & ~hd_pop[w];
@@ -396,10 +188,8 @@ module instr_buffer #(
         end
     end
 
-    // The shift source: slot i+1 for every slot but the top, whose data is
-    // left alone on a pop (its valid is what makes it free, and holding the
-    // stale bits saves a mux to constant). Pure rewiring — the top slot's
-    // shift and hold sources are the same net, so its select collapses.
+    // Shift source: slot i+1, except the top slot, which keeps its stale data on a pop (its
+    // cleared valid frees it).
     always_comb begin
         mv_src = entry_q;
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
@@ -409,10 +199,8 @@ module instr_buffer #(
         end
     end
 
-    // ---- the pending bits' maintenance (§8, header) -----------------------
-    // The two faces' x0 discards, mirroring `scoreboard`'s own arm rules
-    // (§7) pin for pin: a set or a clear naming register 0 is a no-op there,
-    // so it must be a no-op here or a field reading x0 would false-block.
+    // ---- pending-bit maintenance (§8) ---------------------------------------
+    // x0 discards matching `scoreboard`'s (§7); otherwise a field naming x0 would false-block.
     logic set_arm;
     logic clr_arm;
     assign set_arm = set_prev_valid_q && (set_prev_reg_q != {REG_W{1'b0}});
@@ -425,21 +213,10 @@ module instr_buffer #(
     assign clr_here = clr_arm ? (WARP_ONE << cmt_warp_q)
                              : {NUM_WARPS{1'b0}};
 
-    // ---- the §8 pre-read rank: THE ONE INDEXED READ OF THE PLANE ----------
-    // The word's three RAW register fields out of its warp's committed word,
-    // one cycle before the push that consumes them (header). `set_prev` is
-    // deliberately absent — `pending_q` presented this cycle ALREADY contains
-    // that set, and applying it again would be a double count — while the
-    // CLEAR of this cycle is applied here, at the plane word, so what leaves
-    // the rank is `(pending & ~clr)` as of the pre-read cycle: exactly the
-    // contract a staged entry owes on its first cycle.
-    //
-    // The two selects are deliberately unequal. The warp select and the clear
-    // mask read flops only and resolve early, well before the instruction
-    // image's read register presents its data; the register select is the
-    // only part that path launches, and it is ONE 16:1 per half of the
-    // register file — 16 data plus four select bits, two adaptive-LUT levels
-    // and no more — with the fifth field bit deferred to the consumer.
+    // ---- §8 pre-read rank: the one indexed read of the plane -----------------
+    // Captures `(pending & ~clr)` of this cycle at the word's raw fields. `set_prev` is not
+    // applied: `pending_q` already contains it. The register select is the only part launched
+    // by the image's read register, so it is a 16:1 per half with the top bit deferred.
     logic [NREGS-1:0]     pre_word;
     logic                 pre_clr_w;
     logic [NREGS-1:0]     pre_clr_oh;
@@ -475,10 +252,8 @@ module instr_buffer #(
         end
     end
 
-    // Per slot, the value its bits take if it keeps its entry: three compares
-    // of the slot's OWN fields against the two ports. A slot that shifts down
-    // takes the slot above's copy of this, which is why it is an array rather
-    // than folded into the next-state select.
+    // pend_upd = (pend_q | set_prev) & ~clr at the slot's own fields (design note, "Why the
+    // pending-bit contract holds").
     logic [NUM_WARPS-1:0][DEPTH-1:0] unused_slot_bits;
 
     genvar gpw;
@@ -486,10 +261,9 @@ module instr_buffer #(
     generate
     for (gpw = 0; gpw < NUM_WARPS; gpw++) begin : g_pend_w
         for (gpk = 0; gpk < DEPTH; gpk++) begin : g_pend_k
-            // The slot's entry as a SCALAR struct: a member select of an
-            // ARRAY ELEMENT is outside the frontend-intersection subset
-            // (rtl_coding_standard.md § The subset is pinned empirically),
-            // and the fields no compare reads are sunk rather than waived.
+            // A scalar copy: a member select of an array element is outside the
+            // frontend subset (rtl_coding_standard.md § The subset is pinned
+            // empirically). Unread fields are sunk rather than waived.
             issue_pkg::ib_entry_t se;
             assign se = entry_q[gpw][gpk];
             assign unused_slot_bits[gpw][gpk] = ^se;
@@ -510,17 +284,9 @@ module instr_buffer #(
     end
     endgenerate
 
-    // ---- next state: ONE three-way one-hot select per bit -----------------
-    // The header's same-cycle priority is carried by the select terms rather
-    // than by statement order, which is what collapses the shift and the write
-    // into a single level of selection in front of the flop:
-    //
-    //   - a pop and a push COMPOSE because `wr_oh` was computed against the
-    //     shifted image, so the write lands in the slot the shift frees;
-    //   - FLUSH BEATS BOTH because it masks the valid bits outright, and the
-    //     valid bits are the whole truth about what a warp holds. It touches
-    //     no entry data: a flushed slot may still take this cycle's write,
-    //     and the bits land in a slot nothing will read.
+    // ---- next state: one three-way one-hot select per bit --------------------
+    // Pop and push compose because `wr_oh` is against the shifted image. Flush masks only the
+    // valids; a flushed slot may still take this cycle's write, which nothing reads.
     always_comb begin
         valid_d = '0;
         entry_d = '0;
@@ -532,12 +298,8 @@ module instr_buffer #(
                 entry_d[w][i] = ({ENT_W{wr_sel[w][i]}}   & push_bits)
                               | ({ENT_W{mv_sel[w][i]}}   & mv_src[w][i])
                               | ({ENT_W{hold_sel[w][i]}} & entry_q[w][i]);
-                // The pending bits take the SAME three-way select as the
-                // entry they describe, so the two can never separate: a
-                // written slot takes the pushed triple, a shifted slot takes
-                // slot i+1's maintained value, a held slot takes its own. The
-                // top slot's shift source is itself, exactly as `mv_src`
-                // leaves its data alone.
+                // Same select as the entry (invariant 4); the top slot's shift
+                // source is itself, as in `mv_src`.
                 pend_d[w][i] = ({PEND_W{wr_sel[w][i]}}   & push_pend_bits)
                              | ({PEND_W{mv_sel[w][i]}}   & ((i == DEPTH - 1)
                                                             ? pend_upd[w][i]
@@ -556,10 +318,8 @@ module instr_buffer #(
     end
 
     // no-reset: entry_q[w][i] is consumed only while valid_q[w][i] (reset) is
-    // set — the head face's entry vectors are qualified by hd0_valid_q /
-    // hd1_valid_q, and full_q reads valids alone. Per-warp clock enable: a
-    // warp's entries can only change on its own pop or its own push, so the
-    // enable below is behavior-identical to an unconditional update.
+    // set. The per-warp enable is behavior-identical to an unconditional
+    // update: a warp's entries change only on its own pop or push.
     always_ff @(posedge clk) begin
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
             if (hd_pop[w] || push_here[w]) begin
@@ -568,9 +328,8 @@ module instr_buffer #(
         end
     end
 
-    // The pending bits carry NO clock enable where `entry_q` carries one: the
-    // scoreboard commits UN-GATED (§8), so a slot's bits move on cycles the
-    // slot itself does not — through a freeze, and for every warp at once.
+    // No clock enable: the scoreboard commits ungated (§8), so a slot's bits move on cycles
+    // its entry does not.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             pend_q <= '0;
@@ -579,9 +338,7 @@ module instr_buffer #(
         end
     end
 
-    // ---- the head face: bare flop reads, no selection ---------------------
-    // The point of the shift structure. Slot 0 is the head and slot 1 the
-    // entry behind it for every reachable state, so the face is fan-out.
+    // ---- head face: slots 0 and 1, no selection (invariant 1) ---------------
     genvar gw;
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_face
@@ -595,10 +352,7 @@ module instr_buffer #(
     end
     endgenerate
 
-    // The occupancy face is the valid array itself: one net, no logic, no
-    // storage of its own. `full_q` above selects the top bit of the same
-    // flops rather than reading this port, so the two exports are the same
-    // state by construction and cannot drift apart.
+    // The valid array itself; `full_q` is its top bit.
     assign occ_q = valid_q;
 
 endmodule

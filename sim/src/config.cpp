@@ -15,23 +15,13 @@ static bool is_power_of_two(uint32_t n) {
 }
 
 bool smem_fixed_mapping_env_default() {
-    // The fixed bank->slot datapath model is the architectural default (spec
-    // sec 5.7); set GPU_SIM_SMEM_FIXED_MAPPING=0 to fall back to the legacy
-    // bank-parallel conflict-degree charge for A/B comparison. Any other
-    // non-empty value (1, true, ...) is the default, enabled.
+    // Any non-empty value other than "0" (1, true, ...) keeps the default.
     const char* value = std::getenv("GPU_SIM_SMEM_FIXED_MAPPING");
     if (value == nullptr || value[0] == '\0') return true;
     return std::strcmp(value, "0") != 0;
 }
 
 uint32_t smem_banks_env_default() {
-    // Environment seed for SimConfig::shared_mem_banks, read from the field's
-    // default initializer so every SimConfig built anywhere in the tree --
-    // including the ones the self-contained multi-launch benches construct
-    // themselves -- picks the override up with no per-bench wiring. The RTL
-    // replay capture fixtures pin GPU_SIM_SHARED_MEM_BANKS=32 to keep their
-    // traces aligned with the shipped 32-bank RTL scratchpad until the RTL
-    // narrowing lands. Unset or unparsable => the architectural default.
     const char* value = std::getenv("GPU_SIM_SHARED_MEM_BANKS");
     if (value == nullptr || value[0] == '\0') return 16;
     char* end = nullptr;
@@ -44,13 +34,7 @@ uint32_t smem_banks_env_default() {
 }
 
 uint32_t write_buffer_depth_env_default() {
-    // Environment seed for SimConfig::write_buffer_depth, read from the field's
-    // default initializer so every SimConfig built anywhere in the tree --
-    // including the ones the self-contained multi-launch benches construct
-    // themselves -- picks a swept depth up with no per-bench wiring. Unset or
-    // unparsable => the spec sec 5.3.2 default. The upper bound is a sanity
-    // rail, not an architectural one: the FIFO is a real structure and a depth
-    // past a few tens is already far beyond any plausible fit.
+    // The upper bound is a sanity rail, not an architectural one.
     const char* value = std::getenv("GPU_SIM_WRITE_BUFFER_DEPTH");
     if (value == nullptr || value[0] == '\0') return 4;
     char* end = nullptr;
@@ -62,21 +46,13 @@ uint32_t write_buffer_depth_env_default() {
 }
 
 bool l1_banked_line_port_env_default() {
-    // The banked quarter-bank lane<->line port is the architectural default
-    // (spec sec 5.3.1); set GPU_SIM_L1_BANKED_LINE_PORT to "0" to charge the
-    // unconditional whole-line port instead -- the regression anchor and the
-    // A/B baseline. Any other non-empty value (1, true, ...) is the default,
-    // enabled.
+    // Any non-empty value other than "0" (1, true, ...) keeps the default.
     const char* value = std::getenv("GPU_SIM_L1_BANKED_LINE_PORT");
     if (value == nullptr || value[0] == '\0') return true;
     return std::strcmp(value, "0") != 0;
 }
 
 std::string l1_bank_map_env_default() {
-    // Environment seed for SimConfig::l1_bank_map. Unset or unrecognized =>
-    // "quarter" (contiguous 32-byte quarter banks, the architectural
-    // mapping); "interleaved" selects the word-interleaved mapping retained
-    // for A/B comparison.
     const char* value = std::getenv("GPU_SIM_L1_BANK_MAP");
     if (value != nullptr && std::strcmp(value, "interleaved") == 0) {
         return "interleaved";
@@ -85,12 +61,6 @@ std::string l1_bank_map_env_default() {
 }
 
 uint32_t num_ldst_units_env_default() {
-    // Environment seed for SimConfig::num_ldst_units, read from the field's
-    // default initializer so every SimConfig built anywhere in the tree --
-    // including the ones the self-contained multi-launch benches construct
-    // themselves -- picks a swept AGEN width up with no per-bench wiring.
-    // Unset or unparsable => the spec sec 5.1 default of 8 lanes (4-cycle
-    // address-generation cadence).
     const char* value = std::getenv("GPU_SIM_NUM_LDST_UNITS");
     if (value == nullptr || value[0] == '\0') return 8;
     char* end = nullptr;
@@ -102,10 +72,7 @@ uint32_t num_ldst_units_env_default() {
 }
 
 uint32_t ideal_ldst_latency_env_default() {
-    // Environment seed for SimConfig::ideal_ldst_latency_cycles. Unset,
-    // unparsable, or above the sanity rail => 0, which leaves the real
-    // memory system (coalescer + L1 + MSHRs + backend) in place. The rail is
-    // a typo guard, not an architectural bound -- the knob models a black box.
+    // The 4096 rail is a typo guard, not an architectural bound.
     const char* value = std::getenv("GPU_SIM_IDEAL_LDST_LATENCY");
     if (value == nullptr || value[0] == '\0') return 0;
     char* end = nullptr;
@@ -117,9 +84,7 @@ uint32_t ideal_ldst_latency_env_default() {
 }
 
 uint32_t ideal_ldst_interval_env_default() {
-    // Environment seed for SimConfig::ideal_ldst_interval_cycles. Unset,
-    // unparsable, or out of range => 6 cycles between accepted warp memory
-    // ops. Only consulted when ideal_ldst_latency_cycles is non-zero.
+    // Only consulted when ideal_ldst_latency_cycles is non-zero.
     const char* value = std::getenv("GPU_SIM_IDEAL_LDST_INTERVAL");
     if (value == nullptr || value[0] == '\0') return 6;
     char* end = nullptr;
@@ -131,8 +96,6 @@ uint32_t ideal_ldst_interval_env_default() {
 }
 
 uint32_t sim_threads_env_default() {
-    // Environment seed for SimConfig::sim_threads. Unset, unparsable, or out
-    // of range => 4.
     const char* value = std::getenv("GPU_SIM_THREADS");
     if (value == nullptr || value[0] == '\0') return 4;
     char* end = nullptr;
@@ -144,11 +107,6 @@ uint32_t sim_threads_env_default() {
 }
 
 std::string l1_bank_packing_env_default() {
-    // Environment seed for SimConfig::l1_bank_packing. Unset or
-    // unrecognized => "phased" (the architectural fixed-lane-phase walk with
-    // per-quarter serialization); "dynamic" selects the arbitrarily elected
-    // 8-lane single-quarter beat groups -- a repacking-hardware upper bound
-    // retained for A/B comparison.
     const char* value = std::getenv("GPU_SIM_L1_BANK_PACKING");
     if (value != nullptr && std::strcmp(value, "dynamic") == 0) {
         return "dynamic";
@@ -344,13 +302,9 @@ void SimConfig::validate() const {
         throw std::invalid_argument("copy_engine_max_inflight must be >= 1");
     }
     if ((copy_engine_max_inflight & (copy_engine_max_inflight - 1u)) != 0) {
-        // The engine allocates its line buffers from a RING (spec sec 4.6.2),
-        // and in RTL that ring pointer is clog2(copy_engine_max_inflight) bits
-        // wide and wraps on its own carry. At a non-power-of-two budget the
-        // hardware would wrap at the next power of two while this model wrapped
-        // at the budget: the same buffers, a different response id per line --
-        // and the id is what routes a returning line to its row (spec sec
-        // 5.3.4).
+        // The RTL ring pointer wraps on its own carry; a non-power-of-two
+        // budget would give a line a different response id than hardware
+        // (spec §4.6.2, §5.3.4).
         throw std::invalid_argument(
             "copy_engine_max_inflight must be a power of two (the copy "
             "engine's line-buffer ring pointer wraps on its own carry in RTL)");
@@ -577,15 +531,10 @@ void SimConfig::validate() const {
         throw std::invalid_argument(
             "cache_line_size_bytes must be a multiple of dramsim3_bytes_per_burst");
     }
-    // The request FIFO must absorb a worst-case submit when every MSHR AND
-    // every copy-engine line buffer has a read in flight and the write buffer
-    // drains a write the same cycle (spec sec 5.6). Each submit pushes
-    // `chunks_per_line` entries; if there isn't space the backend silently
-    // rejects the request (cache call sites are void-return) and the cache
-    // hangs waiting for a fill or write completion that never comes -- so the
-    // write_buffer_depth term is required: omitting it would starve WRITE
-    // submissions in a way the num_mshrs/copy_engine_max_inflight terms alone
-    // do not cover.
+    // Worst case: every MSHR and copy line buffer has a read in flight while the
+    // write buffer submits, each pushing chunks_per_line entries (spec §5.6); a
+    // full FIFO silently drops a submit and the cache hangs, so all three terms
+    // are required.
     if (memory_backend == "dramsim3") {
         const uint32_t chunks_per_line =
             cache_line_size_bytes / dramsim3_bytes_per_burst;
@@ -604,8 +553,7 @@ void SimConfig::validate() const {
     }
 }
 
-// Minimal JSON parser - handles flat key-value pairs for config
-// For production use, replace with nlohmann/json
+// Minimal line-based JSON reader: one flat "key": value pair per line.
 static std::string trim(const std::string& s) {
     size_t start = s.find_first_not_of(" \t\n\r");
     if (start == std::string::npos) return "";
@@ -693,7 +641,7 @@ SimConfig SimConfig::from_json(const std::string& path) {
         }
 
         if (key == "num_warps") config.num_warps = num;
-        // `sm_id` is deliberately NOT a key: the perf_sim slice loop assigns
+        // `sm_id` is deliberately NOT a key: the perf_sim backend assigns
         // it 0..num_sms-1 itself, and every other backend straps it — an
         // external value would be silently overwritten.
         else if (key == "num_sms") config.num_sms = num;
@@ -836,13 +784,9 @@ void SimConfig::apply_cli_overrides(int argc, char* argv[]) {
             continue;
         }
 
-        // Numeric fields — one name→field table so the "is this key ours"
-        // check and the assignment can never drift apart. Unknown keys are
-        // not ours to validate: backends parse their own flags
-        // (--trace-file=..., --lookup-table=..., --max-cycles=... in
-        // perf_sim_backend), and matching them against this table would
-        // incorrectly throw std::invalid_argument on any non-numeric value
-        // those flags carry.
+        // One name->field table so the key check and the assignment cannot
+        // drift. Unknown keys belong to backend flags (perf_sim_backend) and
+        // are not rejected here.
         const std::pair<const char*, uint32_t*> numeric_fields[] = {
             {"num_warps", &num_warps},
             {"num_sms", &num_sms},

@@ -10,16 +10,14 @@ TmemHazardTracker::TmemHazardTracker(uint32_t num_warps, uint32_t tmem_rows)
       in_flight_(num_warps) {}
 
 uint32_t TmemHazardTracker::row_span(InstructionType type) {
-    // Spec sec 2.2 / 7.1: TMMA accumulates into TENSOR_ARRAY_DIM consecutive
-    // rows from its effective row; TMEMLD and TMEMZ overwrite exactly one.
+    // Spec §2.2, §7.1.
     return type == InstructionType::TMMA ? TENSOR_ARRAY_DIM : 1u;
 }
 
 void TmemHazardTracker::adjust_rows(WarpId warp, const PendingWrite& entry,
                                     int32_t delta) {
     for (uint32_t i = 0; i < entry.row_count; ++i) {
-        // NO re-wrap across the sweep (spec sec 7.1): the 12-bit wrap was
-        // applied once to (base + imm12) by the caller.
+        // No re-wrap across the sweep (spec §7.1).
         const uint32_t row = entry.first_row + i;
         if (row >= tmem_rows_) continue;  // clamped -- the write never happens
         uint8_t& refs = row_refcount_[warp][row];

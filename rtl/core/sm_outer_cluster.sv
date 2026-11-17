@@ -1,146 +1,38 @@
-// sm_outer_cluster — the SM's OUTER LOOP composed as one node:
-// `frontend_cluster` + `issue_cluster` + `reconv_stack` + `multiply_unit` +
-// `sfu_unit`. Given a preloaded instruction image and a launch pulse, a real
-// RV32 program runs fetch → decode → issue → operand collect → execute →
-// writeback → redirect/retire → fetch with NO model anywhere in the path: the
-// PC file, the instruction buffers, the scheduler, the scoreboard, the
-// register file, the arbiter, the divergence stack and four execution units
-// are all the real ones.
+// sm_outer_cluster — the SM's outer loop as one node: `frontend_cluster`, `issue_cluster`,
+// `reconv_stack`, `multiply_unit` and `sfu_unit`, closing fetch through writeback, redirect
+// and retire.
 //
-// Sim mirror: `FetchStage` + `DecodeStage` + `InstructionBuffer` +
-// `IssueStage` + `Scoreboard` + `OperandCollector` + `RegisterFile` +
-// `WritebackArbiter` + `AluUnit` / `MultiplyUnit` / `DivideUnit` / `SfuUnit`,
-// with `FunctionalModel`'s §2.6 divergence state beside them.
+// Spec: §2.6, §4.1-§4.7, §6.2, §6.5, §8.
+// Sim mirror: `FetchStage`, `DecodeStage`, `InstructionBuffer`, `WarpScheduler`, `Scoreboard`,
+//   `OperandCollector`, `WritebackArbiter`, `ALUUnit` / `MultiplyUnit` / `DivideUnit` /
+//   `SfuUnit`, and `FunctionalModel`'s register file and §2.6 divergence state.
 //
-// WHAT CLOSING THE OUTER LOOP BUYS. Three things that were TB obligations in
-// `issue_cluster` and `frontend_cluster` alike become MECHANICAL here:
-//   - THE HEAD FACE HAS A REAL PRODUCER. §4.2's two-deep advance contract
-//     ("hd1 of a popping cycle is hd0 of the next") was a rule each TB had to
-//     honour by construction; it is now `instr_buffer`'s shift structure.
-//   - THE REDIRECT CLOSES. `alu_unit`'s EX3 redirect reaches
-//     `frontend_cluster`'s boundary register in its own cycle and the PC
-//     file, the buffer flush and the pending-entry drop the cycle after, and
-//     `fetch_unit`'s `rdz_clear` answer reaches the scheduler's shadow
-//     tracker on that same apply cycle. Neither end is TB-driven any more.
-//   - THE DIVERGENCE STATE IS REAL. `reconv_stack` answers every `JOIN` and
-//     takes every divergent branch's push, so the per-warp active mask the
-//     scheduler stamps on each issued bundle is §2.6's mask and not a
-//     constant.
+// Ports (timing_discipline.md):
+//   lch_*, im_*, pl_*, tl_*: REGISTERED forward host faces, passed through from `sm_top`.
+//   Occupancy pins, completion faces, `wbr_*` / `swb_*` clients, `tm_row`, `par_conflict`:
+//     the backward faces of LDST, SMEM, TENSOR and COPY, which compose in `sm_top`.
+//   dp_*: REGISTERED forward broadcast dispatch face to those units (§4.5's pull model).
+//   tm_req / tm_req_row: COMBINATIONAL forward at the TMEMRD's EX0.
+//   wbr_accept, swb_take, fx_take: COMBINATIONAL backward grants.
+//   wb_stall_q, was_frozen_q: REGISTERED backward freeze bank and dedup key, whole.
+//   panic_issue_inhibit, fl_flush in; pf_*, pn_* out: §4.8.1 faces of `soc_csr`.
+//   Everything else out: observability.
 //
-// COMPOSITION SCOPE (what is still absent). LDST, SMEM, TENSOR and COPY are
-// NOT composed: their dispatch-side consumption is the broadcast dispatch face
-// exported below (§4.5's pull model — a unit that is not here simply does not
-// self-select), and their backward faces stay at this node's edge, pin-for-pin
-// their real producers' so integration is wiring:
-//   - the four FIFO-occupancy pin pairs (§4.3's gates) and the TMEM row-parity
-//     verdict;
-//   - the four scoreboard completion faces (§4.6.1, §4.6.2, §5.2/§5.2.1);
-//   - the writeback arbiter's gather and SMEM client faces;
-//   - the TMEMRD row face (`tm_req` / `tm_req_row` out, `tm_row` in).
-// The panic controller (D5) does not exist; `panic_issue_inhibit` / `fl_flush`
-// and the two panic REPORT faces (`pf_*` from issue, `pn_*` from the stack)
-// are real ports here, tagged PROVISIONAL. The host control plane (§6.2/§6.3/
-// §6.7) is likewise absent, so its three load/launch faces — the image port,
-// the argument preload and the SFU table image — are driven by the harness.
+// Parameters: STALL_REPL is 1 or at least this node's standalone width (25). The unit
+//   shapes of `multiply_unit` and `sfu_unit` are not parameters here.
 //
-// THE FIXED CLIENT ARRAY IS NOW FULL. `issue_cluster`'s two UNUSED fixed
-// writeback clients were the ones `multiply_unit` and `sfu_unit` own, and they
-// are wired to those units here — one `fx_*` face each, the unit's own select
-// over its result and skid ranks. Nothing drives them from outside:
-// the §4.3 binding bitmap's discipline — present only at the slot the issue
-// that produced the result reserved — is enforced by the real units against
-// the real bitmap, which is the second mechanical contract this node buys.
-//
-// ---------------------------------------------------------------------
-// THE FREEZE REPLICA BANK (§4.7)
-//
-// `wb_arbiter`, inside `issue_cluster`, emits `wb_stall_q` as a bank of
-// identical one-rank replicas of the stall equation — one flop per consumer,
-// so no replica's clock-enable fan-out leaves the size class the fabric routes
-// from a single driver. The bank passes through this node whole; each consumer
-// takes exactly ONE index, never a re-registered copy. The index map is global
-// to the composition and `issue_cluster`'s header carries it in full; the
-// three consumers that live here take:
-//
-//   5  `u_reconv`   the shadow pipe and the walk advance
-//   6  `u_mul`      the multiply unit's ranks
-//   7  `u_sfu`      the SFU's ranks
-//
-// STALL_REPL == 1 collapses the bank to one flop for the whole domain, the
-// shape a dedicated high-fan-out distribution network wants; every index then
-// resolves to 0 through `stall_idx()`.
-//
-// `was_frozen_q` — the arbiter's second rank, "the previous edge was frozen" —
-// is the dedup key `alu_unit` (inside `issue_cluster`) and `reconv_stack` MUST
-// share: it is what makes a once-per-presentation side effect fire on the
-// FIRST cycle of a hold, and the two units resolve the same JOIN.
-//
-// ---------------------------------------------------------------------
-// THE ONE PIECE OF GLUE: THE REDIRECT MERGE (§4.2)
-//
-// Everything else in this node is a wire. §4.2 carries ONE redirect per cycle
-// end to end — one PC write, one buffer flush, one pending-entry drop — and
-// this composition is the first place TWO producers of it meet:
-//
-//   - `issue_cluster`'s `rdr_*`, which is `alu_unit`'s EX3 transient: a
-//     mispredicted branch, a jump, or a `JOIN_SWITCH`.
-//   - `reconv_stack`'s `rdr_*`, the deep-drain redirect a walk
-//     owes from the final pop of a >= 2-entry merge that ends at a live
-//     parked group, presented from the stack's registered slot the cycle
-//     after that pop.
-//
-// They merge as a PLAIN OR because they are DISJOINT BY CONSTRUCTION, and the
-// construction is the stack's own registered redirect slot: `rdr_busy` below
-// is wired to the ALU's `rdr_valid`, and a slot holding a walk's redirect
-// simply does not present while that stands, with `rc_hold` spanning every
-// cycle it is pending. The slots also present one warp at a time (lowest
-// index first), so the stack side is single-warp too. The merge is
-// therefore a priority select whose priority arm can never actually arbitrate:
-// the ALU is named first because it is the side with no deferral mechanism,
-// and the two valids being simultaneously high would be a defect in the grant,
-// not a case this select resolves. Both claimants' valids leave the node so a
-// testbench can assert that.
-//
-// ---------------------------------------------------------------------
-// THE TWO RESIDENCY COPIES LOAD TOGETHER (§6.2 step 4, §6.5)
-//
-// `fetch_unit` and `warp_scheduler` each keep a per-warp residency vector, and
-// `fetch_unit`'s header records why the copy is duplicated. The launch pulse
-// therefore fans to BOTH from one set of pins, so the two load the same warp
-// set on the same edge, and `opcol`'s §6.5 retirement pulse fans back to both
-// from one source. `reconv_stack` takes the same pulse for the third piece of
-// §6.2 state — every launched warp's mask reset to all-ones, its arm cleared
-// and its stack emptied. A partial-warp launch is the case that makes the
-// fan-out load-bearing: an unlaunched warp must be absent from the §4.9
-// barrier-release target AND from the fetch scan, and one pulse to three
-// consumers is what makes those answers agree.
-//
-// ---------------------------------------------------------------------
-// THE EXECUTION-UNIT SHAPES ARE NOT PARAMETERS HERE
-//
-// `multiply_unit`'s `NUM_LANES` and `sfu_unit`'s `NUM_LANES` are left at their
-// own defaults rather than forwarded. Each sets its unit's §4.7
-// issue→writeback offset (the group-drain count is `LANES / NUM_LANES`), and
-// those offsets are PINNED CONSTANTS in `issue_pkg` — `WB_OFF_MULTIPLY` = 15
-// and `WB_OFF_SFU` = 28 — which `warp_scheduler`'s binding bitmap reserves
-// against. A parameter here could move a unit's real completion cycle off the
-// slot the scheduler reserved for it, which is a silent writeback collision
-// rather than an elaboration error. The narrow-datapath geometry moves in
-// `dispatch_pkg` / `issue_pkg` together or not at all.
-//
-// NO LOGIC LIVES HERE beyond the three redirect-merge assignments and the
-// unused-output sinks. Storage is the members': 64 M10K (`gprf_file`'s bank
-// replicas) + `instr_mem`'s image (32 M10K at the default 8192 words, a
-// geometry estimate) + the
-// SFU's table/descriptor image, plus `reconv_stack`'s 56 MLABs and the SFU's
-// own MLAB/DSP cost — no block of it this node's.
+// Invariants:
+//   1. One redirect per cycle: `rdr_alu_valid` and `rdr_walk_valid` are never both high.
+//   2. A redirected warp's shadow clear lands with `rdz_clear`, one cycle after the redirect.
+//   3. One launch pulse loads both residency copies and the divergence state on one edge.
+//   4. `alu_unit` and `reconv_stack` dedup on the same `was_frozen_q`.
+//   5. Each stall-bank consumer here reads its replica directly; none re-registers one.
 module sm_outer_cluster #(
     parameter int unsigned NUM_WARPS = issue_pkg::NUM_WARPS,
     parameter int unsigned WARP_W    = issue_pkg::WARP_W,
 
     // §4.2's per-warp instruction-buffer depth and §4.1's image size, both
-    // forwarded to `frontend_cluster` (whose header states why the buffer
-    // depth is structurally shared inside it).
+    // forwarded to `frontend_cluster`.
     parameter int unsigned IB_DEPTH   = 3,
     parameter int unsigned IMEM_WORDS = 8192,
 
@@ -148,9 +40,8 @@ module sm_outer_cluster #(
     // rule); 32 is the SimConfig default.
     parameter int unsigned RECONV_DEPTH = 32,
 
-    // The scheduler's §4.3 gate geometry, forwarded verbatim through
-    // `issue_cluster` (each occupancy cap must track its producer's own depth
-    // at integration — see `warp_scheduler`'s parameter comments).
+    // The scheduler's §4.3 gate geometry, forwarded to `issue_cluster`; each cap
+    // must equal its producer's depth, which `sm_top` passes to both sides.
     parameter int unsigned GATHER_ENTRIES    = 4,
     parameter int unsigned LDST_FIFO_ENTRIES = 4,
     parameter int unsigned SMEM_FIFO_DEPTH   = 4,
@@ -158,18 +49,19 @@ module sm_outer_cluster #(
     parameter int unsigned COPY_FIFO_DEPTH   = 16,
     parameter int unsigned LC_W              = 16,
 
-    // §4.7's stall-flop replica count, forwarded to `issue_cluster`. The index
-    // map is absolute (header), so this is not a knob a node may narrow on its
-    // own: the guard admits the collapsed single flop or a bank at least as
-    // wide as this node's standalone default.
+    // §4.7's stall-flop replica count, forwarded to `issue_cluster`. The index map
+    // is absolute across the composition (`sm_top`'s bank comment), so the guard
+    // admits 1 or a bank at least this node's standalone default wide.
     parameter int unsigned STALL_REPL        = 25
 ) (
     input  logic                                   clk,
     input  logic                                   rst_n,
 
     // ---- kernel launch in (REGISTERED forward, §6.2 step 4) ---------------
-    // One pulse, three consumers (header): the fetch PC file and residency,
-    // the scheduler's residency plane, and the §2.6 divergence state.
+    // One pulse, three consumers (invariant 3): the fetch PC file and residency,
+    // the scheduler's residency plane, and the §2.6 divergence state, so a
+    // partial-warp launch leaves an unlaunched warp absent from the fetch scan
+    // and the §4.9 release target alike.
     input  logic                                   lch_valid,
     input  logic [31:0]                            lch_pc,
     input  logic [NUM_WARPS-1:0]                   lch_warps,
@@ -185,8 +77,7 @@ module sm_outer_cluster #(
     input  logic [7:0]                             num_sms,
 
     // ---- program load in (REGISTERED forward, §4.1) -----------------------
-    // `instr_mem`'s second port, "idle during execution" — the §6.7 DMA
-    // engine's eventual face. Accepted unconditionally; no backpressure.
+    // `instr_mem`'s second port, idle during execution. No backpressure.
     input  logic                                   im_we,
     input  logic [$clog2(IMEM_WORDS)-1:0]          im_waddr,
     input  logic [31:0]                            im_wdata,
@@ -200,16 +91,15 @@ module sm_outer_cluster #(
     input  logic [dispatch_pkg::DEST_W-1:0]        pl_reg,
     input  logic [dispatch_pkg::WORD_W-1:0]        pl_data,
 
-    // ---- SFU table/descriptor load in (PROVISIONAL, §2.3.3/§6.2) ----------
-    // The future CSR/DMA host loader's face. INPUT CONTRACT: before launch.
+    // ---- SFU table/descriptor load in (§2.3.3/§6.2) -----------------------
+    // INPUT CONTRACT: before launch.
     input  logic                                   tl_wen,
     input  logic [dispatch_pkg::SFU_LD_ADDR_W-1:0] tl_addr,
     input  logic [dispatch_pkg::WORD_W-1:0]        tl_data,
 
     // ---- unit occupancy pins in (REGISTERED forward, §4.3) ----------------
-    // The four FIFO-occupancy gates' producer pins, each a committed depth
-    // plus a free-running WRAPPING push (or completion) total the scheduler
-    // takes a MODULAR difference against. Real producers at integration:
+    // Each a committed depth plus a wrapping push (or completion) total the
+    // scheduler takes a modular difference against. Producers, in `sm_top`:
     // `tensor_cmd_fe`, `copy_engine`, `lsu_cluster`, `smem_unit`.
     input  logic [$clog2(TENSOR_FIFO_DEPTH+1)-1:0] ten_size_q,
     input  logic [$clog2(TENSOR_FIFO_DEPTH+1):0]   ten_pushes_q,
@@ -221,9 +111,8 @@ module sm_outer_cluster #(
     input  logic [$clog2(SMEM_FIFO_DEPTH+1)-1:0]   sm_fifo_size_q,
     input  logic [$clog2(SMEM_FIFO_DEPTH+1):0]     sm_completions_q,
     input  logic                                   sm_store_path_quiescent_q,
-    // The tensor orchestrator's published two-ahead drain-read row parity
-    // (§4.3's TMEMRD gate, §7.1). Producer: `tensor_drain`'s
-    // `drain_parity_*` pair via `tensor_core_cluster`.
+    // §4.3's TMEMRD gate (§7.1): `sm_top`'s one-hot fold of `tensor_drain`'s
+    // three-ahead drain-read parity, indexed by the candidate's row parity.
     input  logic [1:0]                             par_conflict,
 
     // ---- scoreboard completion faces in (§4.6.1/§4.6.2/§5.2, §8) ----------
@@ -254,16 +143,16 @@ module sm_outer_cluster #(
     // ---- TMEMRD row in (§4.6/§7.1; stands during the op's EX3) ------------
     input  logic [dispatch_pkg::OPERAND_W-1:0]     tm_row,
 
-    // ---- panic control in (§4.8.1; PROVISIONAL — no controller yet) -------
+    // ---- panic control in (§4.8.1, from `soc_csr`) -------------------------
     // CONTRACT: an inhibit without the same-cycle flush lets the held issue
     // present once more (`warp_scheduler` header).
     input  logic                                   panic_issue_inhibit,
     input  logic                                   fl_flush,
 
     // ---- dispatch broadcast face out (REGISTERED forward, §4.4/§4.5) ------
-    // A REAL cluster edge: LDST, SMEM, TENSOR and COPY are exactly the
-    // consumers still missing, and each self-selects on `dp_bundle_q.unit`.
-    // The operand vectors are `gprf_file`'s read-data registers.
+    // Read here by `reconv_stack`, MULTIPLY and SFU and in `sm_top` by the LDST,
+    // TENSOR and COPY shims; each unit self-selects on `dp_bundle_q.unit`. The
+    // operand vectors are `gprf_file`'s read-data registers.
     output logic                                   dp_valid_q,
     output dispatch_pkg::dispatch_bundle_t         dp_bundle_q,
     output logic [dispatch_pkg::OPERAND_W-1:0]     dp_op_a_q,
@@ -274,10 +163,9 @@ module sm_outer_cluster #(
     output logic [11:0]                            tm_req_row,
 
     // ---- writeback grants / arbiter state out (§4.7) ----------------------
-    // The client grants (COMBINATIONAL backward, each ILLEGAL while its
-    // face's valid is low) and the arbiter-side state the §4.7 <=1-due
-    // invariant is written over. `fx_valid` is the FULL three-wide
-    // vector of composed clients (ALU / MULTIPLY / SFU).
+    // The client grants (COMBINATIONAL backward, each illegal while its face's
+    // valid is low) and the arbiter state the §4.7 <=1-due invariant is written
+    // over. `fx_valid` is the three fixed clients: ALU, MULTIPLY, SFU.
     output logic                                   wbr_accept,
     output logic                                   swb_take,
     output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_take,
@@ -290,14 +178,14 @@ module sm_outer_cluster #(
     output logic [dispatch_pkg::WARP_W-1:0]        cmt_warp_q,
     output logic [dispatch_pkg::DEST_W-1:0]        cmt_dest_q,
     output logic [dispatch_pkg::LANES-1:0]         cmt_mask_q,
-    // REGISTERED backward, second rank: "the previous edge was frozen", the
-    // once-per-presentation dedup key (header). Consumed INTERNALLY by
-    // `alu_unit` and `reconv_stack`; exported for observability.
+    // REGISTERED backward, the arbiter's second rank: "the previous edge was
+    // frozen", the once-per-presentation dedup key (invariant 4). Consumed by
+    // `alu_unit` and `reconv_stack`, which resolve the same JOIN; exported for
+    // observability.
     output logic                                   was_frozen_q,
-    // The §4.7 writeback stall (REGISTERED backward), asserted = blocking
-    // ("this cycle is frozen"): the replica bank, passed through whole.
-    // Indices 0..7 are consumed INTERNALLY; the rest leave for the members
-    // that compose in `sm_top`, one index each (header).
+    // The §4.7 writeback stall (REGISTERED backward), high = this cycle is
+    // frozen: the replica bank, passed through whole. Indices 0..7 and 13..24
+    // are consumed below this node; `sm_top` takes 8..12 and 25 upward.
     output logic [STALL_REPL-1:0]                  wb_stall_q,
 
     // ---- issue-stage observability out ------------------------------------
@@ -310,8 +198,8 @@ module sm_outer_cluster #(
     output logic [11:0]                            tmrow_q,
     // The §2.7.1 CPSHAPE marker sideband (rides beside the issue face).
     output logic                                   cps_valid_q,
-    // The scheduler's reserved-SHLD deadline pair (§4.3/§4.7, row 30b — no
-    // consumer exists: `smem_unit` ships without a deadline-hold face).
+    // The scheduler's reserved-SHLD deadline pair (§4.3/§4.7, row 30(b)); no unit
+    // consumes it, and `sm_top` sinks it.
     output logic                                   shld_valid_q,
     output logic [LC_W-1:0]                        shld_deadline_q,
     output logic [LC_W-1:0]                        logical_cycle_q,
@@ -331,10 +219,8 @@ module sm_outer_cluster #(
     output logic [NUM_WARPS-1:0][issue_pkg::OUTSTANDING_W-1:0] outstanding_lsu_q,
 
     // ---- front-end observability out ---------------------------------------
-    // The head face's valid vectors and the pop that advances them are
-    // INTERNAL edges here; they leave the node so a testbench can watch the
-    // join the composition exists to make. The entry payloads do not — a
-    // reader of the face reads `is_bundle_q` one rank later instead.
+    // Internal head-face edges exported for testbenches; the entry payloads are
+    // not (read `is_bundle_q` one rank later instead).
     output logic [NUM_WARPS-1:0]                   hd0_valid_q,
     output logic [NUM_WARPS-1:0]                   hd1_valid_q,
     output logic [NUM_WARPS-1:0]                   hd_pop,
@@ -355,9 +241,8 @@ module sm_outer_cluster #(
     output logic                                   all_inactive,
 
     // ---- the merged redirect channel out (§4.2) ---------------------------
-    // The node's one piece of glue (header). `rdr_*` is what `frontend_cluster`
-    // consumes; the two claimants' valids leave the node beside it so the
-    // one-redirect-per-cycle invariant is assertable from outside.
+    // `rdr_*` is what `frontend_cluster` consumes; the two claimants' valids
+    // leave beside it so invariant 1 is assertable from outside.
     output logic                                   rdr_valid,
     output logic [dispatch_pkg::WARP_W-1:0]        rdr_warp,
     output logic [31:0]                            rdr_target,
@@ -371,7 +256,7 @@ module sm_outer_cluster #(
     output logic                                   jn_valid,
     output logic                                   dv_push,
 
-    // ---- divergence-stack panic face out (§4.8.1; PROVISIONAL) ------------
+    // ---- divergence-stack panic face out (§4.8.1) -------------------------
     output logic                                   pn_valid,
     output logic [dispatch_pkg::WARP_W-1:0]        pn_warp,
     output logic [31:0]                            pn_pc,
@@ -382,12 +267,10 @@ module sm_outer_cluster #(
     // Warp w occupies bits [w*issue_pkg::IB_ENTRY_W +: issue_pkg::IB_ENTRY_W].
     logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd0_entry_q;
     logic [NUM_WARPS*issue_pkg::IB_ENTRY_W-1:0] hd1_entry_q;
-    // The §8 pending bits riding beside each head entry (frontend -> issue),
-    // and the three ports the buffers maintain them from (issue -> frontend):
-    // the committed pending plane, the arbiter's clear, and the issue stage's
-    // set face delayed one cycle. This node is where the §4.3 RAW/WAW read
-    // closes — the loop crosses the same boundary in both directions, and
-    // every wire of it is a flop output (`instr_buffer`'s header).
+    // The §8 pending bits beside each head entry (frontend -> issue), maintained
+    // from the committed pending plane, the arbiter's clear and the issue stage's
+    // set face delayed one cycle (issue -> frontend). Every wire of this §4.3
+    // RAW/WAW loop is a flop output (`instr_buffer`'s header).
     logic [NUM_WARPS*issue_pkg::IB_PEND_W-1:0]  hd0_pend_q;
     logic [NUM_WARPS*issue_pkg::IB_PEND_W-1:0]  hd1_pend_q;
     logic                                       set_prev_valid_q;
@@ -419,8 +302,8 @@ module sm_outer_cluster #(
     logic [dispatch_pkg::WARP_W-1:0] wk_rdr_warp;
     logic [31:0]                     wk_rdr_target;
 
-    // ---- the §4.7 freeze replica indices this node consumes (header) -------
-    // The map is global to the composition; these three are ours.
+    // ---- the §4.7 freeze replica indices this node consumes ----------------
+    // The map is absolute across the composition (`sm_top`'s bank comment).
     localparam int unsigned WB_STALL_RECONV = 5;
     localparam int unsigned WB_STALL_MUL    = 6;
     localparam int unsigned WB_STALL_SFU    = 7;
@@ -429,22 +312,17 @@ module sm_outer_cluster #(
     localparam int unsigned WB_STALL_MUL_SKID = 17;
     localparam int unsigned WB_STALL_SFU_SKID = 21;
 
-    // Index selector: the absolute map above, or replica 0 when the bank has
-    // collapsed to a single flop (header).
-    // The shared `stall_idx` spelling is deliberate across the cluster nodes
-    // (header: the map stays written the one way); the VARHIDDEN waiver
-    // covers the multi-SM elaboration, where this module-scope function
-    // nests under sm_top's identically named one.
+    // Index selector: the absolute map above, or replica 0 when STALL_REPL == 1.
+    // Every cluster node spells it `stall_idx`; the VARHIDDEN waiver covers the
+    // elaboration where it nests under `sm_top`'s function of the same name.
     /* verilator lint_off VARHIDDEN */
     function automatic int unsigned stall_idx(input int unsigned idx);
     /* verilator lint_on VARHIDDEN */
         stall_idx = (STALL_REPL == 1) ? 0 : idx;
     endfunction
 
-    // Either the bank covers every consumer in the whole composition — `sm_top`
-    // slices its own indices and the tensor cluster's out of the same vector —
-    // or it is the single collapsed flop. The floor is this node's standalone
-    // width; every absolute index used at or below this level is inside it.
+    // The bank is one flop or covers every absolute index used at or below this
+    // node (0..24); `sm_top` checks the full composition width.
     localparam int BAD_STALL_REPL = (STALL_REPL != 1 && STALL_REPL < 25) ? 1 : 0;
     generate
     if (BAD_STALL_REPL != 0) begin : g_stall_repl_guard
@@ -467,29 +345,22 @@ module sm_outer_cluster #(
     logic [dispatch_pkg::OPERAND_W-1:0] sfu_fx_data;
 
     // =========================================================================
-    // THE GLUE: §4.2's single redirect channel (header)
+    // §4.2's single redirect channel (invariant 1)
     // =========================================================================
-    // A priority select whose priority arm can never arbitrate — the stack's
-    // own grant makes the two valids disjoint, with the ALU named first
-    // because it is the side that cannot defer.
+    // The ALU's EX3 redirect and the stack's deep-drain walk redirect are
+    // disjoint: the stack's registered slot does not present while `rdr_busy`
+    // (the ALU's valid) stands, and presents one warp at a time. The select's
+    // priority never arbitrates; the ALU is first because it cannot defer.
     assign rdr_valid  = rdr_alu_valid | rdr_walk_valid;
     assign rdr_warp   = rdr_alu_valid ? alu_rdr_warp   : wk_rdr_warp;
     assign rdr_target = rdr_alu_valid ? alu_rdr_target : wk_rdr_target;
 
-    // THE SHADOW CLEAR FOLLOWS THE REGISTERED REDIRECT. `frontend_cluster`
-    // registers the redirect once at its boundary, so the buffer flush and
-    // `rdz_clear` land one cycle after the resolve. Every other clear of the
-    // branch shadow that can accompany a redirect — the stack's `rc_clear`
-    // on the cycle its slot presents a switch-ending walk's redirect, and
-    // the ALU's own drain-pop clear when its counter finishes on a resolve's
-    // redirect cycle — must therefore be deferred to that registered clear too, or the
-    // scheduler would see the shadow fall a cycle before the buffer is
-    // flushed and issue one wrong-path instruction from the stale head. The
-    // redirected warp's one-hot vetoes the ALU-side clears through `rc_hold`
-    // and masks `rc_clear` in the redirect's own cycle; `rdz_clear`, which
-    // stands the next cycle when the veto is gone, is the clear that lands.
-    // A non-redirecting resolve is untouched: its clear lands in its own
-    // cycle.
+    // Invariant 2: `frontend_cluster` registers the redirect, so the buffer flush
+    // and `rdz_clear` land a cycle later. A shadow clear in the redirect's own
+    // cycle would let one wrong-path instruction issue from the stale head, so
+    // the redirected warp's one-hot vetoes the ALU-side clears (via `rc_hold`)
+    // and masks `rc_clear`; `rdz_clear` is the clear that lands. A
+    // non-redirecting resolve still clears in its own cycle.
     logic [NUM_WARPS-1:0] rdr_now_oh;
     logic [NUM_WARPS-1:0] rc_hold_eff;
     logic [NUM_WARPS-1:0] rc_clear_eff;
@@ -697,8 +568,8 @@ module sm_outer_cluster #(
     // =========================================================================
     // The §2.6 divergence state block
     // =========================================================================
-    // `rdr_busy` is the ALU's own redirect (header): the grant that makes the
-    // two `rdr_*` faces disjoint lives inside this unit.
+    // `rdr_busy` is the ALU's redirect valid: the grant that keeps the two
+    // `rdr_*` faces disjoint lives inside this unit (invariant 1).
 
     reconv_stack #(
         .NUM_WARPS            (NUM_WARPS),
@@ -741,15 +612,14 @@ module sm_outer_cluster #(
     );
 
     // =========================================================================
-    // The two remaining GPRF-writing execution units (§4.5/§4.6/§4.7)
+    // MULTIPLY and SFU (§4.5/§4.6/§4.7)
     // =========================================================================
-    // Both pull off the same broadcast dispatch face the ALU and the divide
-    // unit read inside `issue_cluster` (§4.5's self-select), and both freeze on
-    // the registered stall, each off its own replica — which is also what each
-    // unit's face select is keyed on. Their `fx_*` faces fill the arbiter's two
-    // remaining fixed-client slices.
-    // The wide units' skid-select slices of the bank, or the collapsed flop
-    // replicated when the bank is one bit.
+    // `NUM_LANES` stays at each unit's default: it sets the unit's writeback
+    // offset, which must equal `issue_pkg::WB_OFF_MULTIPLY` / `WB_OFF_SFU` as the
+    // scheduler's binding bitmap reserves it. Both freeze on their own replica,
+    // and their `fx_*` faces are the arbiter's second and third fixed clients.
+
+    // The skid-select slices of the bank, or the single flop replicated.
     logic [dispatch_pkg::WB_SKID_REPL-1:0] mul_stall_skid;
     logic [dispatch_pkg::WB_SKID_REPL-1:0] sfu_stall_skid;
     generate

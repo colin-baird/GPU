@@ -1,12 +1,7 @@
-// rtl_backend_common.h — the launch-surface pieces the three Verilated
-// backends share (`rtl` over `SmTopHarness`, `rtl_soc` over `SocTopHarnessT`,
-// `rtl_cl` over `ClCoreHarnessT`): the default cycle budget, the common flag
-// parse, the elaboration refusals, the multi-SM panic line, the `--data`
-// preload and the status-to-exit-code tail. Each backend keeps its own
-// `run_machine` body — the memory model, the launch face and the cycle report
-// differ between the machines for real reasons.
-//
-// Private to runner/src/backends/; header-only.
+// The launch-surface pieces the three Verilated backends share (`rtl` over
+// `SmTopHarness`, `rtl_soc` over `SocTopHarnessT`, `rtl_cl` over `ClCoreHarnessT`).
+// Each backend keeps its own machine body, since the memory model, launch face and
+// cycle report differ between the machines. Private to runner/src/backends/.
 #pragma once
 
 #include "gpu_sim/config.h"
@@ -23,13 +18,9 @@
 namespace gpu_sim {
 namespace rtl_backend {
 
-// A Verilated harness's `run()` takes a hard cycle budget rather than the
-// perf_sim backend's "0 means unlimited": a machine that wedges has no
-// architectural state to inspect that would end the loop, so an unbounded run
-// is an unbounded hang. When the command line names no --max-cycles, this
-// bound stands in — large enough that no program the RTL can currently execute
-// reaches it, small enough that a wedge is reported in tens of seconds rather
-// than never.
+// The cycle budget when the command line names no --max-cycles. A Verilated
+// harness's `run()` takes a hard budget rather than perf_sim's "0 = unlimited",
+// because a wedged machine has no state that would end the loop.
 constexpr uint64_t kDefaultMaxCycles = 5000000;
 
 // The flags every RTL backend takes, parsed once ahead of the machine.
@@ -42,17 +33,11 @@ struct RtlRunOptions {
     std::vector<std::string> data_preloads;
 };
 
-// Parse `--dump-mem=`, `--data=`, `--lookup-table=` and `--max-cycles=`
-// into `options`; every other argument is offered to `extra_flag` (when
-// given), which takes its own flags and returns false after printing a
-// diagnostic for a malformed one. Returns false after a diagnostic on any
-// malformed flag; the caller exits LOAD_CONFIG.
-//
-// --functional-only is ACCEPTED AND IGNORED by every RTL backend: hardware has
-// no functional-only mode, and ignoring the flag rather than rejecting it is
-// what lets the RISC-V compliance driver, which passes it unconditionally, run
-// an RTL backend on the perf_sim command line — the flag only ever selected
-// how a program was executed, never what it computes.
+// Parse `--dump-mem=`, `--data=`, `--lookup-table=` and `--max-cycles=` into
+// `options`; every other argument goes to `extra_flag` (when given), which returns
+// false after a diagnostic for a malformed flag of its own. Returns false after a
+// diagnostic on any malformed flag. --functional-only is ignored rather than refused,
+// so the RISC-V compliance driver, which always passes it, can run an RTL backend.
 inline bool parse_rtl_run_options(int argc, char* argv[], const SimConfig& config,
                                   RtlRunOptions& options,
                                   const std::function<bool(const std::string&)>& extra_flag = {}) {
@@ -84,10 +69,9 @@ inline bool parse_rtl_run_options(int argc, char* argv[], const SimConfig& confi
     return true;
 }
 
-// The calibration EXPERIMENT knob of the Avalon-slave backends (`rtl`,
-// `rtl_soc`): `--rtl-mem-delay=<N>`, an explicit slave delay in place of the
-// one derived from the simulator's latency (0 = derive). An `extra_flag` for
-// parse_rtl_run_options.
+// The calibration knob of the Avalon-slave backends (`rtl`, `rtl_soc`):
+// `--rtl-mem-delay=<N>` (N >= 1), an explicit slave delay in place of the one
+// derived from the simulator's latency. An `extra_flag` for parse_rtl_run_options.
 inline bool parse_rtl_mem_delay(const std::string& arg, int& mem_delay_override) {
     if (arg.substr(0, 16) != "--rtl-mem-delay=") return true;
     try {
@@ -170,14 +154,11 @@ bool apply_data_preload(Harness& machine, const std::string& spec) {
     return true;
 }
 
-// The tail every RTL run ends in, after its cycle report. A standing-invariant
-// violation means the DUT broke a contract the harness enforces on every edge,
-// so nothing read back afterwards can be trusted — including a "Completed"
-// verdict: it is reported and no dump is written. Otherwise the run status
-// picks the exit code; `on_panic` prints the machine's panic diagnostic, and
-// `on_stop` (optional) runs on a timeout and on completion before anything
-// else is written (the single-SM backend's register dump). Dumps are written
-// only on a completed run. `Status` is the harness's run-status enum.
+// The tail every RTL run ends in, after its cycle report. A harness invariant
+// violation overrides any status (nothing read back can be trusted) and writes no
+// dump. Otherwise the status picks the exit code: `on_panic` prints the panic
+// diagnostic, `on_stop` (optional) runs on a timeout or completion before anything
+// else is written, and dumps are written only on completion.
 template <class Harness, class Status>
 int finish_run(const Harness& machine, Status status,
                const std::vector<MemoryDumpSpec>& memory_dumps,

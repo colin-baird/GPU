@@ -1,513 +1,76 @@
-// sfu_unit — the special-function unit and its local dispatch controller
-// (spec §2.3/§4.5/§4.6): the NUM_LANES-lane piecewise-linear evaluator
-// (raw TLOOKUP plus the descriptor-configured PWL families — CLAMP,
-// EXP_SPLIT, CLZ_NORM, CLZ_NORM_EVEN, WRAP) and the §4.7 FIXED_SFU
-// writeback client. One module is both the unit and its dispatch
-// controller: the lane front end holds exactly one op while the warp drains
-// through in GROUPS = LANES/NUM_LANES lane-groups, so the controller is the
-// drain cursor plus the single-entry result buffer. Sim mirror:
-// functional/sfu_eval.cpp (the bit-exact value model) and the SFU occupancy
-// model in the timing model.
+// sfu_unit -- the special-function unit and its local dispatch controller: a NUM_LANES-lane
+// piecewise-linear evaluator (TLOOKUP and the CLAMP, EXP_SPLIT, CLZ_NORM, CLZ_NORM_EVEN and
+// WRAP families) that drains one warp in GROUPS lane-groups into the §4.7 FIXED_SFU client.
 //
-// STRUCTURE — DSEL FACE, GROUP DRAIN, EIGHT LANE STAGES (iteration latency
-// GROUPS: the scheduler's §4.3 unit-busy countdown spaces SFU issues the
-// full occupancy apart; there is no accept backpressure and accept is
-// unconditional — an unspaced accept, impossible from the integrated
-// scheduler, would clobber the drain exactly as the sim's accept() would).
-//   DSEL — the face cycle is a per-OP SELECT: one 16:1 mux by fid over the
-//     descriptor file, whose slots are held PRE-DECODED (see WRITE-TIME
-//     DESCRIPTOR DECODE), qualified by the instruction's own variant bit,
-//     straight into the op_* rank where it stands for the whole drain. No
-//     field split, no width subtract and no mask decode happens here — the
-//     face is a mux and an AND, plus the one term per shift-delta mask bit
-//     that THE SHIFT-AMOUNT SELECT moves off the lane cone. Group 0's
-//     operands go straight into sel_q; the rest of the warp goes
-//     GROUP-MAJOR into the sh_q SHIFT RANK (position k holds group k+1)
-//     and the op sideband into the cap_* rank.
-//   PRE-SELECT — the shift rank moves one group toward position 0 every
-//     cycle, so groups 1..GROUPS-1 stand at position 0 one per cycle, in
-//     order, and enter sel_q from there: no steer network between the
-//     captured operands and the lanes, no cursor fan-out into the rank,
-//     every rank flop fed by its group-neighbour or the face. The drain
-//     cursor marks only the last group. The move borrows the predecessor
-//     group's S0 cycle, so it costs no schedule.
-//   S0 PREP — per lane: the CLAMP conditional-complement magnitude with its
-//     domain compare running BESIDE the magnitude's increment rather than
-//     after it (see THE CLAMP MAGNITUDE), the u16 clip and the EXP_SPLIT
-//     integer part, the WRAP phase add and quarter-wave fold, the 32-bit
-//     prefix leading-one one-hot and the index e it encodes, the funnel
-//     shift amount SELECTED off that one-hot with no encode and no add in
-//     between (see THE SHIFT-AMOUNT SELECT), the POST shift amount's
-//     saturating integer part, and the raw address.
-//   S1 NORM — per lane: ONE 32-bit bidirectional funnel produces the word
-//     whose low half holds the Q0.16-aligned intra-segment fraction and
-//     whose high half holds the segment index (see THE UNIFYING FUNNEL),
-//     and the masks extract both. The index and the table base cross into
-//     S2 as SEPARATE registers — the add that joins them stands a cycle
-//     later (see THE ADDRESS ADD AT S2). The POST shift amount's arm select
-//     stands here too, off the S0 rank (see THE POST SHIFT AMOUNT AT S1).
-//   S2 ADDR / S3 DATA — the table base add drives every lane table RAM's
-//     own address register; the entry lands in the unit-owned rd_q rank a
-//     cycle later.
-//   S4 MULT-IN / S5 PROD — the entry decodes into the DSP wrapper's operand
-//     bank and the wrapper's sum-of-two forms the whole interpolation
-//     accumulator, rounding constant included.
-//   S6 SHIFT — the POST barrel shift with its rounding bit deferred, and
-//     the shared adder's own operands selected and registered (see THE ARM
-//     SELECT AT S6), the NORM_PACK word beside them.
-//   S7 POST/COLLECT — ONE shared 32-bit adder over that registered operand
-//     triple covers every symmetry fixup, with the shift arm folded into the
-//     adder's input LUT; the raw and pack arms bypass it. The group's
-//     results enter the TOP group position of the §4.7 result SHIFT RANK
-//     while the rank shifts one group down, under REGISTERED per-slot
-//     enables (see THE COLLECT ENABLES), so after the GROUPS consecutive
-//     landings group g stands at lane-major position g; the last group's
-//     landing marks the buffer valid and latches the warp/dest/mask
-//     sideband beside it.
+// Spec: §2.3 (§2.3.1 datapath, §2.3.3 image and descriptor layout, §2.3.4 mapping), §4.3
+//   (unit-busy countdown), §4.5 (self-select, panic drain), §4.6, §4.7 (writeback, freeze),
+//   §6.6 (images survive reset), §6.7 (image-load window).
+// Sim mirror: sim/src/functional/sfu_eval.cpp (values), sim/src/timing/sfu_unit.cpp (SfuUnit).
 //
-// THE UNIFYING FUNNEL (why the RTL looks nothing like the C model). Every
-// non-raw family reduces to one bidirectional funnel shift of a prepared
-// source by a net amount, producing a word W with
-//     W[15:0] & fmask == f16   (the fraction, left-aligned to Q0.16)
-//     W[31:16] & kmask == k    (the segment index)
-// so the fraction's variable left-alignment, the index extract and every
-// family's own normalization are ONE shifter. The net amount is a per-op
-// constant for CLAMP (16 + log2segs - (F_IN + AUX)), EXP_SPLIT
-// (16 + log2segs - F_IN) and WRAP (2 + log2segs), and per lane for the
-// CLZ families (16 + log2segs - e, with e the leading-one index). The unit
-// registers the RIGHT-shift amount 32 - net instead, so the funnel is a
-// single 64-bit right shift of {src, 32'b0} and the CLZ case becomes
-// shb + e rather than a subtract — a sum the lane then evaluates without an
-// adder at all (see THE SHIFT-AMOUNT SELECT).
-//   CLZ_NORM_EVEN collapses ONTO CLZ_NORM: forcing the normalization shift
-// even is equivalent to normalizing against a half-width index
-// (log2segs - 1) and OR-ing the half-index one-hot into the index when the
-// leading-one index is odd — the model's two-span (Q2.30 / Q1.31) split
-// produces bit-identical index and fraction fields under the same funnel,
-// so there is no second datapath and no odd/even correction anywhere.
-//   The interpolation itself rides the DSP wrapper's sum-of-two:
-// slope*f16 + (2*base + 1)*2^15 is exactly (base << 16) + slope*f16 + 2^15,
-// so the model's rounding constant costs nothing and the interpolant is the
-// pure arithmetic bit-slice p[33:16] (the accumulator provably fits 34
-// signed bits at every legal descriptor).
-//   POST folds the same way: the shifted value is always the interpolant
-// pre-scaled by 2^15 and right-shifted by one amount R — R = e for SHR_E,
-// e >> 1 for SHR_E_HALF (the model's e/2 fold), min(i, 18) + 15 for SHR_I —
-// and round-to-nearest is deferred to the shared adder's carry-in by the
-// identity (v + 2^(R-1)) >> R == (v >> R) + v[R-1]. The SHR_I clamp at 18
-// is exact, not approximate: an 18-bit interpolant shifted right by 18 or
-// more rounds to zero for both signs, which is what the clamped shift
-// computes.
+// Ports:
+//   dp_*             REGISTERED forward from opcol / gprf_file; acts iff dp_valid_q and
+//                    unit == UNIT_SFU; accept is unconditional, the §4.3 countdown owes spacing.
+//   tl_*             REGISTERED forward from load_bridge; the loader owes machine-idle writes.
+//   fx_*             COMBINATIONAL forward: the skid rank while wb_stall_q, else the result rank.
+//   wb_stall_q,      REGISTERED backward from wb_arbiter: high freezes every rank but ld_*,
+//   wb_stall_skid_q  the table read enable and the DSP this edge; the skid copies steer one
+//                    band each.
 //
-// WRITE-TIME DESCRIPTOR DECODE. Every per-op constant the drain needs — the
-// PRE/SYM/POST class and arm one-hots, the funnel's shift base, the fraction
-// and index masks, the CLZ_NORM_EVEN half-index one-hot, the CLAMP domain
-// bound, the WRAP phase offset, the two widest planes of the shift-amount
-// select's delta masks and the table base — is a function of the
-// DESCRIPTOR WORD ALONE. It is therefore derived ONCE, combinationally, on
-// the incoming §2.3.3 image word at the load face, and the descriptor file
-// stores that PRE-DECODED record rather than the raw word. The load face is
-// quasi-static (host image before launch), so the decode's depth is nearly
-// free there, and DSEL is left with a mux over settled register data.
-//   Nearly free is not free, though: the decode still has to close, and it
-// is the widest-fanout cone in the unit. Two things bound it. Its three
-// masks are all THERMOMETERS of a derived width, and each is written as one
-// CONSTANT COMPARE PER BIT rather than as a shift of an all-ones constant —
-// mask bit i is a compare of the width against the literal i — so the cone
-// is the width arithmetic and one LUT, never a barrel shifter behind it. The
-// equivalences are exact over each width's whole input range, degenerate
-// wraps included, and are stated where the masks are built; the half-index
-// one-hot is the same statement for equality. Its two delta-mask planes are
-// per-bit compares of the same shape against the shift base's low four and
-// five bits, and what the record holds is their CARRY VECTOR alone — the
-// constant k[j] pattern the mask XORs against is a literal the face folds
-// back in, which is what keeps a zero record field the decode of the all-zero
-// word (see ZERO EQUIVALENCE). And the decode does not also
-// pay the store's fan-out: a rank of its own stands between the decode and
-// the file (see THE LOAD FACE'S OWN CYCLE), so the decode drives that rank
-// and the following cycle drives the 16 slots.
-//   The instruction-dependent part stays at DSEL and stays trivial: the
-// variant bit qualifies the class and arm one-hots (a TLOOKUP forces the raw
-// path whatever the addressed descriptor says), and the raw base picks
-// between the descriptor's table base and the instruction's immediate.
-//   ZERO EQUIVALENCE. The file powers up all-zero (the prim_ram_mlab
-// artifact-4 contract; there is deliberately no reset — see STORAGE), and
-// the all-zero slot is exactly the record the decoder produces for the
-// all-zero (unconfigured) descriptor word, so the §2.3.3 unconfigured-slot
-// RAW behavior is preserved bit for bit: PRE
-// field 0 IS PRE_RAW so the "not raw" bit is 0 and every class one-hot is 0;
-// with no class lit every arm one-hot, every SYM flag and the shift base are
-// 0; the fraction width is 0 so no bit of its mask meets fw >= 16 - i (the
-// smallest bound being 1); the effective index width is 0 so no bit of its
-// mask meets l2eff > i; the half-index one-hot is 0 (not CLZ_NORM_EVEN);
-// the domain bound's shift total is 0 so no bit of it meets bshift > i;
-// both stored delta-mask planes are 0 because a zero shift base carries into
-// no bit position at all (each carry is a compare of the base's low bits
-// against a POSITIVE constant), which is the whole reason the record holds
-// the carry rather than the mask — the mask itself at base 0 is the constant
-// k[j] pattern the face XORs back in, 0xFFFF0000 for plane 4 and 0 for plane
-// 5 (no position below 32 has bit 5 set), and that is exactly what a zero
-// field yields there; and the raw descriptor fields (base, fraction width,
-// aux, base-unsigned) are 0 in the word itself.
-//   Under a TLOOKUP the record's derived constants reach the op_* rank
-// unqualified, where they are architecturally DEAD: the raw flag steers the
-// table address to the immediate-based one and the result select to the raw
-// entry, and every consumer of a mask, bound or phase sits behind a class or
-// arm one-hot that the variant bit has cleared. The shift base is the one
-// that is consumed unconditionally — the amount plane carries it whatever the
-// class — and the whole funnel it drives is dead all the same: the cleared
-// index mask zeroes the address addend and the raw select discards the
-// arithmetic result.
+// Parameters: NUM_LANES divides LANES with GROUPS = LANES/NUM_LANES >= 2. WORD_W = 32 is
+//   structural: the 18-bit interpolant, 2^15 pre-scale and leading-one encode assume it.
 //
-// THE CLAMP MAGNITUDE. |x| and the domain compare are computed from ONE
-// conditional complement rather than in series. xm = x ^ {32{x[31]}} is the
-// complement when x is negative, so |x| == xm + x[31] with no wraparound
-// (a negative x has xm[31] == 0). The compare then folds the same carry in:
-// |x| > B is the carry-out of xm + ~B + x[31], which runs BESIDE the
-// magnitude's own increment instead of after it, so the prep cone carries
-// one carry chain of depth, not two.
+// Schedule (E = the scheduler's evaluate cycle): face (DSEL) at E+4; group g in lane stage Sk
+//   during face+1+g+k; fx_* presents at E + issue_pkg::WB_OFF_SFU; occupancy
+//   dispatch_pkg::SFU_OCCUPANCY.
 //
-// THE SHIFT-AMOUNT SELECT. The funnel amount is shb + e with e the
-// leading-one index, but the lane neither ENCODES e nor adds it, and it does
-// not correct a base bit either. The prefix network's one-hot is made
-// EXACTLY one-hot — the u == 0 case is folded into bit 0, which is the index
-// the model reports for it anyway, so bit 0 drops its own operand AND and the
-// vector has a set bit for every input — and bit j of the amount is then ONE
-// flat AND-OR of that one-hot against a 32-bit per-op PLANE whose bit k is
-// bit j of shb + k itself. Exactly one one-hot bit is ever set, so the
-// OR-reduce returns the selected position's plane bit, which is bit j of
-// shb + e for a normalizing family; a non-CLZ op's plane is the constant
-// {32{shb[j]}}, so the reduce returns shb[j] whatever the operand. The
-// equivalence is exact for every family and every input, the six-bit wrap
-// included — bits at or above 6 never reach bit j of the sum — and is
-// machine-checked over the whole space: 64 shift bases x 2 class states x 32
-// positions x 6 amount bits = 24,576 bit cases, 4,096 six-bit amounts.
-//   The plane is a function of the DESCRIPTOR AND THE VARIANT BIT alone, so
-// it is REGISTERED beside the rest of the op rank: the amount's cone through
-// a lane is the prefix network, the one-hot AND and the plane AND-OR, with no
-// arithmetic, no XOR and no class gate left in series with it. Folding the
-// base bit and the class gate INTO the registered plane —
-// plane[j] = clz ? (delta[j] ^ {32{shb[j]}}) : {32{shb[j]}}, with bit k of
-// delta[j] "bit j of shb + k differs from shb[j]" — is exact by the same
-// one-hotness, a constant XOR of the plane being a constant XOR of the
-// reduce's result. It costs the lane nothing, saves it a level on all SIX
-// amount bits, and retires the op rank's separate shift-base register, whose
-// only consumer the fold was.
-//   At the face each delta bit is a term over at most the low FIVE bits of
-// the shift base — the carry into bit j cannot see the base's higher bits —
-// so what stands beside the descriptor mux is one narrow term per plane bit,
-// not the 32 six-bit sums the lane cone used to carry. Planes 1..3 absorb the
-// base bit and the class gate into that same term, a four- to six-input
-// function of record bits either way. The two widest planes do not even
-// compute their delta there: reading four and five base bits puts those terms
-// a level or two behind the mux, so they are derived at the load face instead
-// and the record carries them (see WRITE-TIME DESCRIPTOR DECODE), leaving the
-// face the fold alone. Plane 0's delta is the CONSTANT odd-position pattern —
-// bit 0 of shb + k is shb[0] ^ k[0] — so its whole plane is two distinct nets
-// over the 32 positions, shb[0] and shb[0] ^ clz.
-//   The encode survives only where it is not on this cone — e itself still
-// feeds the POST shift amount and the LOG2 exponent arm, both of which enter
-// registers with a stage of slack.
+// Invariants:
+//   1. The all-zero descriptor record is the decode of the all-zero word (RAW, §2.3.3).
+//   2. The table copies and the descriptor file have no reset; the image survives rst_n.
+//   3. A frozen edge moves nothing: the table RAMs update their read register only on ren.
+//   4. Under a TLOOKUP every derived per-op constant is dead (index mask cleared, raw select).
+//   5. cap_* still holds the completing op at its last group's S7 (accepts are occupancy apart).
+//   6. The result and skid ranks are never valid together at the occupancy accept spacing.
+//   7. Out-of-range table addresses wrap to the low TBL_ADDR_W bits (§2.3.3).
+//   8. An op with no rd or rd == x0 drains but never raises fx_valid_q (§4.7).
+//   9. Occupancy is dr_act_q | v0_q..v6_q | col_last_q | fx_valid_q | fxs_valid_q (§4.5).
+//  10. Bit-exact with the model over model-defined descriptors and the architected inputs.
 //
-// THE ADDRESS ADD AT S2. The table address is tbase + k, and the table RAM
-// registers its OWN read address (prim_ram_sdp at OUTPUT_REG = 0 is a
-// registered address feeding a read register), so the S2 cycle already
-// holds a register boundary the unit need not spend a flop on. S1 therefore
-// registers the ADDEND and the base separately — the funnel, the index mask
-// and the half-index OR on one side; a mux of two op-rank registers on the
-// other — and the add itself stands during S2, in front of the RAM's own
-// address register. The address reaches that register on exactly the edge
-// it always did, so the read latency and the freeze behavior are unchanged;
-// the funnel and the carry chain simply stop sharing a cycle. The raw path
-// rides the base mux instead of a late select: the index mask is held
-// CLEARED for a raw op (at the op rank, where the variant bit is already
-// known) and the half-index one-hot is dead there too — no raw op can be
-// CLZ_NORM_EVEN — so the addend is provably zero and the base IS the raw
-// address.
-//
-// THE EXP_SPLIT INTEGER PART. The integer part is min(u16 >> F_IN, 18) with
-// u16 the operand's clip to 16 bits. The CLIP does not belong in front of
-// the shift: when it fires the shifted integer is 2^(16 - F_IN) - 1 whatever
-// the operand was, so the clipped case's saturated answer is a PER-OP
-// constant (18 for every F_IN <= 11, then 15, 7, 3, 1). The lane therefore
-// shifts the operand's low half directly and selects that constant at the
-// SAME multiplexer that applies the clamp at 18, which takes the 16-bit
-// high-half OR-reduce and the clip mux off the shifter's input cone and runs
-// them beside it instead. The clip itself survives only where it is
-// arithmetic — as the EXP_SPLIT funnel source.
-//   Nor does the CLAMP DECISION belong behind the shift. Whether the integer
-// part exceeds 18 is a statement about the operand, not about the shifted
-// value: u16 >> F_IN > 18 holds exactly when u16 >= 19 << F_IN, so the lane
-// compares the operand's low half against a per-op 17-bit constant — one
-// carry chain launched straight off the operand — instead of OR-reducing the
-// shifter's output and comparing that. Only the surviving VALUE arm keeps the
-// shift, so the shifter and the clamp decision run beside each other and the
-// mux that joins them is the first thing either reaches. Nothing is
-// approximated: the equivalence is exact for every F_IN and every 16-bit
-// operand, the F_IN >= 12 range included, where 19 << F_IN exceeds any 16-bit
-// operand and the clamp provably never fires (the shifted integer cannot
-// exceed 15 there).
-//
-// THE POST SHIFT AMOUNT AT S1. The amount R the S6 funnel shifts by is a
-// three-way select — the EXP_SPLIT integer part plus 15, the halved
-// leading-one index, or that index — and NOTHING consumes it before S6. Its
-// two data sources are the deepest cones S0 has (the saturating integer part
-// behind the low-half shifter, the index behind the prefix network and its
-// encode), so putting the select behind them makes S0's last level a mux over
-// two things that only just arrived. The lane therefore registers the
-// INGREDIENTS at the S0 rank and selects during S1, off settled registers:
-// S0's cone for this family ends at the encode and at the saturate mux, and
-// the select — which reads op-rank class flags that stand for the whole drain
-// — costs S1 a select and a five-bit increment, in a cycle whose own work is
-// the funnel.
-//   The amount then rides a delay line one stage SHALLOWER than the S0
-// sideband, so it reaches S6 on exactly the edge it always did: a value
-// registered at the end of S0 and delayed five more times has crossed the
-// same six register boundaries as one registered at the end of S0 by the
-// six-deep line. The leading-one index moves onto the shallow line beside it
-// for the same reason. The schedule and every cycle count are unchanged, and
-// the split costs nothing: the two lines together hold one flop per lane
-// FEWER than the single line did.
-//
-// THE ARM SELECT AT S6. Every §2.3.1 symmetry fixup and every POST arm is an
-// add, so S7 is ONE shared 32-bit adder; but the SELECT that feeds it need
-// not sit in S7. Every non-shift arm's operands are functions of S6 data
-// alone, so they are selected in S6 and the rank carries the adder's
-// operands — one (a, b, carry) triple plus the NORM_PACK word — rather than
-// the interpolant, magnitude, exponent and arm one-hots that select used to
-// read. S7 is then the adder, the raw/pack/sum select and the scatter, with
-// the shift arm's two remaining nets folding into the adder's own input LUT.
-// The re-association is exact for ANY arm combination and not just the
-// one-hot one: S7's select was a flat OR over arms, and moving a subset of
-// that OR across the register boundary leaves the same OR.
-//
-// THE COLLECT ENABLES. The result rank is OPERAND_W wide and shifts by one
-// GRP_DATA_W group on every landing (the landing group enters at the top,
-// every lower slice takes its neighbour one group up — no group identity,
-// no per-group decode, no landing-data fan-out beyond the top slice), so
-// the one landing valid is one net into a rank-wide set of loads. The
-// valid pipe therefore ends one stage EARLY and the enables are registered
-// from it, one dont_merge copy per (group, lane) slot: each 32-bit slice
-// takes its shift enable from a local flop at zero combinational depth, and
-// the rank places freely. The pipe is one stage shallower and the copies
-// one stage deeper, so the landing edge is unmoved. An op's GROUPS groups
-// land on GROUPS consecutive unfrozen edges (the feed is consecutive and
-// the lane pipe advances under the same enable), which is what puts group
-// g at position g when the last one lands.
-//
-// SCHEDULE (§4.7 offset form: GROUPS + STAGES + 4 = 28 at the 8-stage /
-// 2-lane shape this unit ships). Evaluate at N (the issue stage's ELIG
-// rank) → the dispatch face stands during N+4 (opcol's dp_* rank plus
-// gprf_file's read-data registers) = the DSEL cycle → group g is
-// pre-selected during N+4+g and enters S0 during N+4+g → its results land
-// in the result rank at the end of N+11+g → the last group
-// (g = GROUPS-1) lands at the end of N+GROUPS+10 and fx_* presents during
-// N+GROUPS+12 = N+28, where the arbiter consumes it. The unit's occupancy
-// is GROUPS + STAGES = 24.
-//
-// THE PIPE'S SHAPE AND THE TABLE-READ BOUNDARY (spec §2.3.3/§2.3.4/§4.3/
-// §4.6/§4.7; sim sfu::SFU_PIPE_DEPTH, compute_sfu_occupancy and the §4.7
-// offset table, LookupTable::read). The RTL, the timing model and the spec
-// carry ONE shape; the four points below were decided in this unit for
-// timing reasons and are recorded here because each is a rank the lane
-// pipe would not otherwise have.
-//   - The DSEL face cycle: the descriptor decode and the per-op constant
-//     derivation own a cycle of their own rather than sharing the first
-//     lane stage (descriptor decode, the full PRE and the group select in
-//     one cycle measure red at 150 MHz in both halves, on the ALU and
-//     multiply campaigns' evidence).
-//   - The PRE split S0/S1: the prep arithmetic (magnitude, clamp, phase
-//     fold, prefix leading-one) is separated from the normalize funnel.
-//   - The POST split S6/S7: the barrel shift is separated from the final
-//     adder and result select.
-//   Together: SFU_PIPE_DEPTH = 8, per-warp occupancy GROUPS + 8 (= 24), and
-//   §4.7's issue→writeback offset GROUPS + 10 (= 26; the SCHEDULE above
-//   states the same landing from this unit's ELIG anchor). The group-drain
-//   cadence (GROUPS cycles of accept spacing) is set by the lane count
-//   alone.
-//   - Out-of-range table reads WRAP to the low table-address bits. The
-//     address into the segment table is always those bits, with no range
-//     check, no flag and no zero mask anywhere; the model's
-//     LookupTable::read indexes modulo the table depth and spec §2.3.3
-//     states the wrap. No workload issues an out-of-range lookup, and a
-//     check would cost a compare and a mask on the address path's only
-//     cycle.
-//
-// SELF-SELECT (§4.5 pull model). The unit acts iff dp_valid_q and
-// dp_bundle_q.unit == dispatch_pkg::UNIT_SFU. No accept backpressure.
-// The unit is one-source: dp_rs2_q carries nothing for either SFU
-// instruction (both are rs1 + immediate, §2.3) and folds away.
-//
-// FREEZE (§4.7 writeback stall). wb_stall_q is the arbiter's REGISTERED
-// stall: high means this cycle's edge is frozen. It gates the cap and op
-// ranks, the drain cursor, sel_q, every lane rank, the table RAMs' read
-// enable, the rd_q rank, the DSP wrapper's en, the shadow/sideband pipes and
-// both writeback ranks, so a frozen cycle holds every in-flight group where
-// it stands. The table RAMs are instantiated at OUTPUT_REG = 0 precisely so
-// the freeze is total: their single internal register updates only on an
-// ACCEPTED read, which the gated ren controls, whereas the block's own
-// output register advances unconditionally and would let a following
-// group's entry overwrite a frozen consumer's data. The unit has no
-// once-per-op side effects, so it needs no previous-edge-frozen dedup.
-//
-// WRITEBACK FACE — one presented face over two ranks, no take pin (§4.7).
-// The result rank fx_*_q holds the completion: group slices shift in under
-// col_en_x_q, fx_valid_q rises from col_last_q && cap_wb_q, and the rank is
-// overwritten on every unfrozen edge. The skid rank fxs_*_q copies the whole
-// result rank on every unfrozen edge, so it stands one cycle behind. Because
-// the stall is registered, a due result can be preempted by the LDST port on
-// the cycle before the freeze takes effect and the freeze then arrives too
-// late to hold fx_*_q against a successor; the skid rank is what carries
-// that preempted entry. THE UNIT SELECTS between the two and presents one
-// face, fx_*: the skid rank on a frozen cycle, the result rank otherwise —
-// one LUT level between two adjacent local flops, keyed by the unit's own
-// registered stall pin. The arbiter needs no skid knowledge, and there is
-// still no fx_take pin and no per-unit drain rule. The issue→writeback
-// offset is unchanged: the arbiter still consumes a completion at the same
-// offset from its own bitmap slot.
-//
-// CADENCE EXPECTATION (checked by the TB, not a contract invariant). At the
-// GROUPS + 8 accept spacing this unit's countdown enforces, a second
-// completion cannot mature while a preempted one is still held, so
-// fxs_valid_q && fx_valid_q is expected never to hold here. It is a
-// property of the occupancy, not of the writeback contract — the select is
-// well defined with a stale skid copy standing beside a fresh result — so
-// the TB warns on it and no in-module assertion is fatal on it.
-//
-// NO COMPLETING-SIDEBAND DELAY CHAIN. multiply_unit delays the completing
-// op's warp/dest/mask beside its last group because its cap rank can be
-// overwritten before that group lands. Here it provably cannot: the §4.3
-// countdown spaces accepts by the full occupancy GROUPS + 8, the last
-// group's S7 cycle is face + GROUPS + 7, and the successor's face — the
-// only writer of cap_* — is no earlier than face + GROUPS + 8. The last
-// landing edge therefore reads a cap rank that is still the completing
-// op's, with one full cycle of margin, and S7 reads cap_*_q directly.
-//
-// x0 / NO-WRITEBACK (§4.7): an op with !has_rd or rd == x0 drains normally
-// (it consumed its issue slot and the lane front end) but leaves the
-// result buffer invalid — it reserved no bitmap slot and must occupy no
-// port cycle.
-//
-// PANIC-DRAIN QUERY (§4.5, timing row 3): dr_act_q || v0_q..v6_q ||
-// col_last_q || fx_valid_q || fxs_valid_q is the unit's occupancy — an op in
-// its DSEL face cycle is still opcol's dp_valid_q, and a result held in the
-// skid rank has not reached the port yet. The shadow pipe stops at S6 and that
-// still covers S7: groups drain contiguously, so a NON-final group standing
-// at S7 always has its successor at S6, and the final group at S7 is exactly
-// col_last_q. No dedicated busy port.
-//
-// PROVISIONAL LOAD FACE (tl_*; flagged until its owner lands, TB-driven at
-// bring-up — the alu_unit jn_*/tm_* precedent). The §2.3.3 host image is a
-// single DMA stream; the CSR/DMA RTL does not exist yet, so the image
-// arrives here as a raw write port. INPUT CONTRACT: host-load before kernel
-// launch only. A load concurrent with a drain is UNDEFINED — no arbitration
-// hardware exists, and the read and write ports of a lane's table RAM
-// collide by the wrapper's own documented rule. Image words below the table
-// depth address every lane's table copy (the copies are identical by
-// construction: one write lands in all of them); words at or above it route
-// to the descriptor file regardless of the configured table size, which is
-// the §2.3.3 image-decode rule.
-//   LANDING LATENCY: a word presented with tl_wen during cycle N is visible
-// in storage — table copy or descriptor slot alike — from cycle N+3 on, one
-// cycle later than the port's own capture edge, because the face keeps a
-// rank of its own (see THE LOAD FACE'S OWN CYCLE). Words may be presented
-// back to back at one per cycle; the rank pipelines them. This is a
-// property of the load face alone: the unit has no architectural load
-// timing contract (the image is quasi-static, the sim does not cycle-model
-// the load, and load-during-drain is undefined above), so the instruction
-// schedule is untouched. A loader must simply leave one idle cycle between
-// the last image word and the launch that reads it.
-//
-// STORAGE. Each lane owns a PRIVATE table copy (prim_ram_sdp,
-// OUTPUT_REG = 0) — the read ports are independent per lane and an M10K
-// cannot serve more than 1R+1W at this width, so replication is the only
-// mapping. The 16 descriptors are a prim_ram_mlab, whose ASYNCHRONOUS read
-// serves the face's combinational need and whose LACK OF A RESET PORT is
-// itself load-bearing: the §2.3.3 image is host state, not machine state,
-// and §6.6 requires the whole of it — table copies AND descriptor tail — to
-// survive a reset so the host reloads only when the tables change. The
-// unconfigured-descriptor state rides the wrapper's power-up contract
-// instead of a reset: contents all-zero, and the all-zero record is the
-// decode of the all-zero word (see ZERO EQUIVALENCE), so an unloaded slot
-// decodes as RAW from power-up exactly as the model defines. The file is
-// PD_W bits per slot, not the raw 32: it holds the decoded record, and
-// nothing reads the raw word after the load face (see WRITE-TIME DESCRIPTOR
-// DECODE).
-//
-// DEGENERATE DESCRIPTORS. Field combinations the golden model itself leaves
-// undefined — a fraction width wider than 16 (F_IN below LOG2SEGS, or
-// F_IN + AUX below it), CLZ_NORM_EVEN with LOG2SEGS = 0 — produce a
-// bounded but unspecified result here: every derived quantity is a wrapped
-// fixed-width value, no logic depends on X, and no state escapes the op.
-// Bit-exactness against the model is claimed over model-defined
-// configurations only. A PRE code outside the defined range selects no
-// result arm at all, so the shared adder reads zero — which is the model's
-// own default-arm answer.
-//
-// OUT-OF-DOMAIN INPUTS. The CLZ-normalized families are specified over
-// u32 >= 1 (§2.3.2; the model's leading-one helper documents the same
-// precondition). At rs1 == 0 the model's CLZ_NORM path still agrees with
-// this unit — both read segment 0 with a zero fraction — but its
-// CLZ_NORM_EVEN path forms a NEGATIVE segment index (the per-octave offset
-// subtracts the missing leading bit), addressing outside the table
-// entirely, where this unit reads segment 0. RSQRT(0) is therefore the one
-// input at which the two implementations differ by construction, and it is
-// outside the architected input domain.
-//
-// GEOMETRY. NUM_LANES must divide LANES with GROUPS = LANES/NUM_LANES >= 2
-// (the warp-wide NUM_LANES = 32 shape is deliberately out of scope — the
-// unit is narrow by design, §2.3.4). WORD_W = 32 is structural here, not
-// parametric: the 18-bit interpolant, the 2^15 pre-scale and the leading-one
-// encode are all sized to the 32-bit word the ISA defines.
+// Design note: resources/rtl_units/sfu_unit.md
 module sfu_unit #(
     parameter int unsigned NUM_LANES = dispatch_pkg::SFU_LANES  // §2.3.4
 ) (
     input  logic                                   clk,
     input  logic                                   rst_n,
 
-    // Dispatch face in (REGISTERED forward: opcol's sideband rank + the
-    // GPRF read-data registers, spec §4.4/§4.5; held through a stall by the
-    // producers' own freeze). rs1 carries the evaluated arguments; rs2 is
-    // unused (§2.3 — both SFU instructions are rs1 + immediate).
+    // Dispatch face (REGISTERED forward: opcol's rank and the GPRF read registers,
+    // §4.4/§4.5). rs1 carries the arguments; rs2 is unused (§2.3).
     input  logic                                   dp_valid_q,
     input  dispatch_pkg::dispatch_bundle_t         dp_bundle_q,
     input  logic [dispatch_pkg::OPERAND_W-1:0]     dp_rs1_q,
     input  logic [dispatch_pkg::OPERAND_W-1:0]     dp_rs2_q,
 
-    // Table/descriptor load face in (PROVISIONAL — future CSR/DMA host
-    // loader, §2.3.3/§6.2; REGISTERED forward by its producer, TB-driven at
-    // bring-up; header input contract: before launch only).
+    // Image load face (REGISTERED forward from load_bridge, §2.3.3/§6.7; written only
+    // while the machine is idle).
     input  logic                                   tl_wen,
     input  logic [dispatch_pkg::SFU_LD_ADDR_W-1:0] tl_addr,
     input  logic [dispatch_pkg::WORD_W-1:0]        tl_data,
 
-    // §4.7 FIXED_SFU client face out, the SELECTED face (wb_arbiter's
-    // fx_*[FIXED_SFU] slice). COMBINATIONAL forward: a registered pair
-    // behind one select — the skid rank while this cycle is frozen (it holds
-    // exactly the entry the arbiter did not take last cycle), the result
-    // rank otherwise; one LUT level from flops, no other logic.
+    // §4.7 FIXED_SFU face (COMBINATIONAL forward: the skid rank while wb_stall_q is
+    // high, else the result rank; one select from flops).
     output logic                                   fx_valid,
     output logic [dispatch_pkg::WARP_W-1:0]        fx_warp,
     output logic [dispatch_pkg::DEST_W-1:0]        fx_dest,
     output logic [dispatch_pkg::LANES-1:0]         fx_mask,
     output logic [dispatch_pkg::OPERAND_W-1:0]     fx_data,
 
-    // Backward control in (REGISTERED backward: wb_arbiter's §4.7 stall,
-    // registered at its source and consumed here the cycle after the
-    // equation was true; asserted = this cycle's edge is frozen, gating
-    // every register and every enable).
+    // §4.7 writeback stall (REGISTERED backward from wb_arbiter): high freezes this edge.
     input  logic                                   wb_stall_q,
-    // The freeze's skid-select replicas (REGISTERED backward: WB_SKID_REPL
-    // more copies of the same one-rank stall, one per eight-lane band of the
-    // presented face). The data and mask selects read their band's copy so
-    // that no replica steers more than a band of the 1,024-bit face; the
-    // control fields read `wb_stall_q`. Same value on every cycle — invisible
-    // to the contract.
+    // The same stall, WB_SKID_REPL more copies: copy b steers band b of fx_mask / fx_data
+    // (LANES/WB_SKID_REPL lanes each); the control fields read wb_stall_q.
     input  logic [dispatch_pkg::WB_SKID_REPL-1:0]  wb_stall_skid_q
 );
 
-    // Geometry aliases (no import — the frontend-intersection subset,
-    // rtl_coding_standard.md § Imports).
+    // Geometry aliases (package-qualified, no import: rtl_coding_standard.md § Imports).
     localparam int unsigned LANES      = dispatch_pkg::LANES;
     localparam int unsigned WORD_W     = dispatch_pkg::WORD_W;
     localparam int unsigned WARP_W     = dispatch_pkg::WARP_W;
@@ -522,8 +85,7 @@ module sfu_unit #(
     // The §2.3.2 fixed CLZ-family fraction width, in the field's own width.
     localparam logic [4:0]  CLZ_FW     = dispatch_pkg::SFU_CLZ_FW[4:0];
 
-    // Drain-cursor one-hot constant (GROUPS >= 2 by the header constraint):
-    // the cursor starts at group 1, group 0 being the face itself.
+    // Drain-cursor reset value: the cursor starts at group 1, group 0 being the face.
     localparam logic [GROUPS-1:0] GRP1_OH = {{(GROUPS-2){1'b0}}, 1'b1, 1'b0};
 
     // §2.3.3 descriptor PRE / SYM / POST codes.
@@ -545,12 +107,9 @@ module sfu_unit #(
     localparam logic [WORD_W-1:0] COMPL_ONE = 32'd32768;
     localparam logic [WORD_W-1:0] WRAP_ONE  = 32'd16384;
 
-    // =========================================================================
-    // The PROVISIONAL load face and the write-time descriptor decode
-    // =========================================================================
+    // ==== Load face and write-time descriptor decode ========================
 
-    // genvar declarations outside the generate region entirely (the Quartus
-    // frontend gap the coding standard pins).
+    // genvars declared ahead of the generate region (rtl_coding_standard.md pinned subset).
     genvar gd;
     genvar gs;
     genvar gsk;
@@ -575,11 +134,8 @@ module sfu_unit #(
     assign w_bunsg = tl_data[28];
     assign w_aux   = tl_data[30:29];
 
-    // PRE class one-hots, held UNQUALIFIED by the instruction's variant bit
-    // (DSEL owns that qualification — a TLOOKUP forces the raw path before
-    // the descriptor is consulted, §2.3: funct3 0 is byte-for-byte the
-    // legacy read). A PRE code above the defined range lights NO class — the
-    // header's zero answer.
+    // PRE class one-hots, not yet qualified by the variant bit (DSEL does that: a TLOOKUP
+    // forces the raw path, §2.3). A PRE code above the defined range lights no class.
     logic w_nraw;
     logic w_clamp;
     logic w_exp;
@@ -595,11 +151,9 @@ module sfu_unit #(
     assign w_wrap  = (w_pre == PRE_WRAP);
     assign w_clz   = w_cnorm || w_ceven;
 
-    // Result-arm classes. The model dispatches POST off the PRE mode: only
-    // CLZ_NORM consults the descriptor's POST field at all (EXP_SPLIT always
-    // rounds-and-shifts by its integer part, CLZ_NORM_EVEN always shifts by
-    // e/2, CLAMP and WRAP always run their own fixups), and CLZ_NORM's
-    // unhandled POST codes pass the interpolant through.
+    // Result-arm classes. Only CLZ_NORM reads the POST field (EXP_SPLIT always shifts by
+    // its integer part, CLZ_NORM_EVEN by e/2; CLAMP and WRAP run their own fixups), and
+    // CLZ_NORM's unhandled POST codes pass the interpolant through.
     logic w_shift;
     logic w_adde;
     logic w_npack;
@@ -609,9 +163,8 @@ module sfu_unit #(
     assign w_npack   = w_cnorm && (w_post == POST_NPACK);
     assign w_clzpass = w_cnorm && !w_shift && !w_adde && !w_npack;
 
-    // SYM folds apply to the CLAMP family alone (the model's WRAP path
-    // carries its own half-wave sign and ignores SYM entirely), and the
-    // linear-overflow substitution applies only under GLU.
+    // SYM folds apply to CLAMP alone (WRAP carries its own half-wave sign), and the
+    // linear-overflow substitution only under GLU.
     logic w_sym_odd;
     logic w_sym_glu;
     logic w_sym_compl;
@@ -623,9 +176,8 @@ module sfu_unit #(
     assign w_sym_any   = w_sym_odd || w_sym_glu || w_sym_compl;
     assign w_ovf_sub   = w_sym_glu && w_ovf;
 
-    // The funnel's RIGHT-shift base, 32 - net (the CLZ families add e to it
-    // per lane; every other family uses it as-is). CLZ_NORM_EVEN normalizes
-    // against the half-width index, hence the extra +1.
+    // The funnel's right-shift base, 32 - net (the CLZ families add e per lane).
+    // CLZ_NORM_EVEN normalizes against the half-width index, hence the extra +1.
     logic [5:0] w_shb;
     always_comb begin
         w_shb = 6'd0;
@@ -646,9 +198,8 @@ module sfu_unit #(
         end
     end
 
-    // The intra-segment fraction width, and from it the mask that selects
-    // the left-aligned fraction out of the funnel's low half (the top fw
-    // bits of the low half).
+    // The intra-segment fraction width; its mask selects the top fw bits of the
+    // funnel's low half.
     logic [4:0]  w_fw;
     always_comb begin
         w_fw = 5'd0;
@@ -665,14 +216,8 @@ module sfu_unit #(
             w_fw = CLZ_FW;
         end
     end
-    // The fraction mask is a THERMOMETER, so it is one constant compare per
-    // bit and not a barrel shift: bit i of 16'hFFFF >> fw is set exactly
-    // when i + fw <= 15, so the complement's bit i is (fw >= 16 - i). The
-    // two forms agree over ALL 32 values the 5-bit width can take, the
-    // saturating ones included — at fw = 0 the shift form gives ~16'hFFFF
-    // = 0 and no bit meets fw >= 16 - i (the smallest bound is 1); at any
-    // fw >= 16 the shift form gives ~16'd0 = 16'hFFFF and every bit meets
-    // it (the largest bound is 16).
+    // Thermometer as one compare per bit: bit i of ~(16'hFFFF >> fw) is (fw >= 16 - i),
+    // exact for all 32 values of fw, the saturating ones included.
     logic [15:0] w_fmask;
     generate
     for (gd = 0; gd < 16; gd++) begin : g_fmask
@@ -680,16 +225,9 @@ module sfu_unit #(
     end
     endgenerate
 
-    // The index mask (the half-width index for CLZ_NORM_EVEN) and the
-    // half-index one-hot that the odd-exponent case ORs in — both by the
-    // same per-bit constant compare. Bit i of 16'hFFFF >> (16 - l2eff) is
-    // set exactly when i + 16 - l2eff <= 15, i.e. when l2eff > i, and the
-    // two forms agree over ALL 16 values of the 4-bit effective width: at
-    // l2eff = 0 the shift is by 16 and both give 0; at l2eff = 15 (the
-    // wrap the degenerate CLZ_NORM_EVEN-with-LOG2SEGS-0 descriptor
-    // produces) the shift is by 1 and both give 16'h7FFF. The one-hot is
-    // the same statement for equality: 16'd1 << l2eff sets bit l2eff and
-    // nothing else.
+    // The index mask (half-width for CLZ_NORM_EVEN) and the half-index one-hot the
+    // odd-exponent case ORs in. Bit i of 16'hFFFF >> (16 - l2eff) is (l2eff > i), exact for
+    // all 16 values of l2eff, including the 15 a degenerate LOG2SEGS-0 CLZ_NORM_EVEN gives.
     logic [3:0]  w_l2eff;
     logic [15:0] w_kmask;
     logic [15:0] w_l2h_oh;
@@ -698,9 +236,7 @@ module sfu_unit #(
     for (gd = 0; gd < 16; gd++) begin : g_kmask
         assign w_l2h_oh[gd] = w_ceven && (w_l2eff == 4'(gd));
         if (gd == 15) begin : g_ktop
-            // A 4-bit width never exceeds 15, so the top mask bit is never
-            // set — which is what the shift form says too: its shift is by
-            // at least one, so bit 15 always shifts out.
+            // A 4-bit width never exceeds 15, so bit 15 is never set.
             assign w_kmask[gd] = 1'b0;
         end else begin : g_kbit
             assign w_kmask[gd] = (w_l2eff > 4'(gd));
@@ -708,14 +244,9 @@ module sfu_unit #(
     end
     endgenerate
 
-    // The CLAMP domain bound, held as its largest in-range value so the
-    // compare and the clamp share one constant — a thermometer again, and
-    // again one constant compare per bit. Bit i of 19'h7FFFF >> (19 -
-    // bshift) is set exactly when i + 19 - bshift <= 18, i.e. when
-    // bshift > i. The shift total is a 4-bit field plus a 2-bit one, so it
-    // spans 0..18 and the subtract 19 - bshift never wraps; the two forms
-    // agree over that whole span, at bshift = 0 (shift by 19, no bit meets
-    // bshift > i) and at bshift = 18 (shift by 1, bits 17..0) alike.
+    // The CLAMP domain bound, held as its largest in-range value so the compare and the
+    // clamp share it. Bit i of 19'h7FFFF >> (19 - bshift) is (bshift > i); bshift spans
+    // 0..18, so 19 - bshift never wraps.
     logic [4:0]  w_bshift;
     logic [18:0] w_boundm1;
     assign w_bshift = {1'b0, w_fin} + {3'b0, w_aux};
@@ -725,21 +256,10 @@ module sfu_unit #(
     end
     endgenerate
 
-    // The two WIDEST planes of the shift-amount select's DELTA masks (see THE
-    // SHIFT-AMOUNT SELECT), derived here rather than at DSEL because their
-    // per-bit compares read the shift base's low FOUR and FIVE bits and so
-    // stand a level or two behind the descriptor mux; the narrower planes
-    // (1..3) are a one- to three-bit term each and stay at the face.
-    //   What the record holds is the plane's CARRY VECTOR, not the mask: bit k
-    // of plane j is k[j] XOR the carry the low j bits of shb + k produce, and
-    // the constant k[j] pattern is XORed back at the face, where it folds into
-    // the descriptor mux's own output LUT. Storing the carry alone is what
-    // keeps the record's ZERO value the decode of the all-zero word: no
-    // position carries at shift base 0 (the carry is a compare of the base's
-    // low j bits against a positive constant), while the mask itself is the
-    // k[j] pattern there — nonzero for plane 4. The carry form is exact by
-    // construction: it is the same per-bit compare the face's own planes use,
-    // over the same shift base, with the constant factored out.
+    // Delta planes 4 and 5 of the shift-amount select, derived here because their compares
+    // read four and five shift-base bits. The record holds each plane's carry vector, and
+    // DSEL XORs the constant k[j] pattern back in, so a zero record is still the decode of
+    // the all-zero word (no position carries at base 0).
     localparam logic [WORD_W-1:0] SHDLT_KPAT4 = 32'hFFFF_0000;  // k[4]
     localparam logic [WORD_W-1:0] SHDLT_KPAT5 = 32'h0000_0000;  // k[5], k < 32
 
@@ -758,8 +278,7 @@ module sfu_unit #(
     end
     endgenerate
 
-    // The decoded record, one per descriptor slot. Its zero value is the
-    // decode of the all-zero word — see ZERO EQUIVALENCE in the header.
+    // The decoded record, one per descriptor slot (invariant 1).
     localparam int unsigned PD_FLAGS_W = 16;
     localparam int unsigned PD_W = PD_FLAGS_W + 4 + 6 + 2 + 16 + 16 + 16
                                    + 19 + TBL_ADDR_W + 2*WORD_W;
@@ -771,18 +290,9 @@ module sfu_unit #(
                    w_sym_odd, w_clzpass, w_npack, w_adde, w_shift, w_clz,
                    w_wrap, w_ceven, w_exp, w_clamp, w_nraw};
 
-    // THE LOAD FACE'S OWN CYCLE. The decode above and the STORE it feeds are
-    // separated by a rank of their own, so a load word presented during cycle
-    // N is decoded during N and lands in storage at the end of N+1 (see
-    // PROVISIONAL LOAD FACE for the face contract this states). The split is
-    // what keeps the decode's cone off the write's fan-out: the decode now
-    // drives 169 flops standing beside it instead of the descriptor file's 16
-    // slots, and the second cycle is the fan-out and the slot enable with no
-    // arithmetic behind them. Words stream back to back at one per cycle
-    // through the rank exactly as they did into the file. The rank stands
-    // OUTSIDE the writeback freeze, as the stores it feeds always have: the
-    // face is quasi-static and a load concurrent with a drain is undefined
-    // (see PROVISIONAL LOAD FACE), so wb_stall_q has nothing to hold here.
+    // Load rank between the decode and the store: a word presented in cycle N is written
+    // at the edge that ends N+1, one word per cycle. Outside the freeze: loads arrive only
+    // while the machine is idle.
     // no-reset (address/data/record): every consumer is qualified by ld_v_q,
     // which resets.
     logic                ld_v_q;
@@ -814,9 +324,7 @@ module sfu_unit #(
     assign tbl_wen   = ld_v_q && !ld_desc;
     assign tbl_waddr = ld_addr_q[TBL_ADDR_W-1:0];
 
-    // =========================================================================
-    // DSEL — the face cycle: the record select and the per-op constants
-    // =========================================================================
+    // ==== DSEL (face): record select and per-op constants ===================
 
     logic take;
     assign take = dp_valid_q && (dp_bundle_q.unit == dispatch_pkg::UNIT_SFU);
@@ -831,15 +339,10 @@ module sfu_unit #(
     assign face_pwl = dp_bundle_q.op[0] == dispatch_pkg::SFU_V_SFU;
     assign face_fid = dp_bundle_q.op[4:1];
 
-    // The descriptor file (see STORAGE in the header: asynchronous read for
-    // the face, no reset port so the loaded image survives `rst_n` per §6.6,
-    // power-up all-zero carrying the unconfigured-slot RAW decode). The
-    // wrapper's read-during-write input contract — never a CAPTURED read of
-    // the slot being written — is discharged structurally: descriptor writes
-    // come only from the §6.2 load face, which is machine-idle by contract,
-    // so no dispatch presents an SFU op whose `face_pd` is captured while
-    // `wen` is high (a stale `face_fid` may alias the written slot, and
-    // nothing looks at `rdata` on such a cycle).
+    // The descriptor file: asynchronous read for the face; no reset, so the image survives
+    // rst_n (§6.6); power-up all-zero decodes as RAW. Its rule (never capture a read of the
+    // slot being written) holds because writes arrive only while the machine is idle; a
+    // stale face_fid may alias the written slot, but nothing captures face_pd then.
     prim_ram_mlab #(
         .WIDTH(PD_W),
         .DEPTH(NUM_DESC)
@@ -883,8 +386,8 @@ module sfu_unit #(
             d_sym_odd, d_clzpass, d_npack, d_adde, d_shift, d_clz,
             d_wrap, d_ceven, d_exp, d_clamp, d_nraw} = face_pd;
 
-    // The instruction's own qualification, and the whole of DSEL's logic: a
-    // TLOOKUP forces the raw path whatever the addressed descriptor holds.
+    // The variant qualification, the whole of DSEL's logic: a TLOOKUP forces the raw path
+    // whatever the addressed descriptor holds.
     logic f_raw;
     logic f_clamp;
     logic f_exp;
@@ -916,46 +419,27 @@ module sfu_unit #(
     assign f_sym_any   = face_pwl && d_sym_any;
     assign f_ovf_sub   = face_pwl && d_ovf_sub;
 
-    // The raw base: the sign-extended immediate for a TLOOKUP, the
-    // descriptor's table base for a RAW descriptor. Only the bits the table
-    // address keeps survive — the low bits of a sum are the sum of the low
-    // bits, so the D4 wrap makes the full 32-bit add unnecessary.
+    // The raw base: the sign-extended immediate for a TLOOKUP, the table base for a RAW
+    // descriptor. Only the table-address bits are kept (the §2.3.3 wrap).
     logic [TBL_ADDR_W-1:0] f_rawbase;
     assign f_rawbase = face_pwl ? d_tbase : dp_bundle_q.imm[TBL_ADDR_W-1:0];
 
-    // The funnel amount's per-op DELTA masks — the ingredient the plane below
-    // is folded out of (see THE SHIFT-AMOUNT SELECT). Bit k of plane j is
-    // "bit j of shb + k differs from shb[j]", which is k[j] XOR the carry
-    // the low j bits of that sum produce: the base's bits at or above j
-    // cannot reach that carry, so each mask bit reads at most FIVE base bits.
-    // Dropping the base's high bits is not an approximation but the definition
-    // of the carry into bit j, and the amount's own six-bit wrap is preserved
-    // because a wrap discards bits above 5 alone.
-    //   Planes 0..3 stand HERE, as one zero- to three-bit term each beside the
-    // descriptor mux. Planes 4 and 5 — the two whose compares would stand a
-    // level or two behind that mux — are held pre-computed in the record as
-    // their carry vectors, and the face only XORs the constant k[j] pattern
-    // back in, which folds into the mux's own output LUT (see WRITE-TIME
-    // DESCRIPTOR DECODE).
+    // Delta masks of the shift-amount select: bit k of plane j is set when bit j of
+    // shb + k differs from shb[j], i.e. k[j] XOR the carry out of the low j bits. Planes
+    // 0..3 form here; planes 4 and 5 come from the record's carry vectors (w_shcar).
     logic [5:0][WORD_W-1:0] f_shdlt;
     assign f_shdlt[4] = d_shcar[4] ^ SHDLT_KPAT4;
     assign f_shdlt[5] = d_shcar[5] ^ SHDLT_KPAT5;
 
-    // genvar declarations outside the generate region entirely (the Quartus
-    // frontend gap the coding standard pins).
+    // genvars declared ahead of the generate region (rtl_coding_standard.md pinned subset).
     genvar gj;
     genvar gk;
     generate
     for (gj = 0; gj < 4; gj++) begin : g_shdlt
         for (gk = 0; gk < WORD_W; gk++) begin : g_shdlt_pos
-            // Written as the carry it is: bit j of shb + k differs from
-            // shb[j] by k[j] XOR the carry out of the low j bits, and that
-            // carry is one CONSTANT COMPARE of the base's low j bits — the
-            // same per-bit-compare form the decode's thermometers take. A
-            // position whose low j bits are zero carries nothing at all, so
-            // its mask bit is the literal k[j] and no logic stands behind it —
-            // which is the whole of plane 0, where the low ZERO bits of every
-            // position carry nothing and the mask is the constant k[0].
+            // The carry out of the low j bits is one constant compare of the base's low j
+            // bits; a position with zero low bits carries nothing, so its bit is the literal
+            // k[j] (all of plane 0).
             localparam int unsigned KLOW = gk % (1 << gj);
             localparam logic        KBIT = 1'((gk >> gj) & 1);
             if (KLOW == 0) begin : g_nocarry
@@ -969,13 +453,9 @@ module sfu_unit #(
     end
     endgenerate
 
-    // The registered form the lane actually reads: bit k of plane j is bit j
-    // of the amount this op would take at leading-one position k, so the lane
-    // reduce alone produces the amount and NO base XOR or class gate follows
-    // it (see THE SHIFT-AMOUNT SELECT). The fold is one term per plane bit
-    // over the delta above, the base's own bit and the class flag — the same
-    // level the delta term already occupied for planes 0..3, one level behind
-    // the descriptor mux for the two the record pre-computes.
+    // The plane the lane reads: bit k of plane j is bit j of the funnel amount at
+    // leading-one position k (shb[j] for a non-CLZ op), so the lane's AND-OR alone yields
+    // the amount.
     logic [5:0][WORD_W-1:0] f_shsel;
     generate
     for (gj = 0; gj < 6; gj++) begin : g_shsel
@@ -984,9 +464,7 @@ module sfu_unit #(
     end
     endgenerate
 
-    // =========================================================================
-    // The op_* rank: the whole drain's per-op constants, loaded at the face
-    // =========================================================================
+    // ==== op_* rank: per-op constants held for the drain ====================
 
     // no-reset: every consumer is qualified by the shadow valid pipe (reset)
     // or by dr_act_q (reset), and the rank is loaded at the take that starts
@@ -1016,10 +494,8 @@ module sfu_unit #(
     logic [TBL_ADDR_W-1:0] op_tbase_q;
     logic [TBL_ADDR_W-1:0] op_rawbase_q;
 
-    // The shift-amount select's planes, one per amount bit (the widest member
-    // of the rank, hence its own declaration). Plane 0 holds two distinct
-    // values across its 32 positions and the shift base itself has no other
-    // consumer, so the rank carries no separate shift-base register.
+    // The shift-amount planes, one per amount bit; they also carry the shift base, which
+    // has no other consumer.
     logic [5:0][WORD_W-1:0] op_shsel_q;
 
     always_ff @(posedge clk) begin
@@ -1039,19 +515,14 @@ module sfu_unit #(
             op_sym_compl_q <= f_sym_compl;
             op_sym_any_q   <= f_sym_any;
             op_ovf_sub_q   <= f_ovf_sub;
-            // The record's derived constants ride in unqualified (the index
-            // mask below excepted): under a TLOOKUP they are architecturally
-            // dead (see WRITE-TIME DESCRIPTOR DECODE), and every PWL
-            // consumer of them sits behind one of the qualified class or arm
-            // flags above.
+            // Derived constants ride in unqualified: under a TLOOKUP they are dead
+            // (invariant 4).
             op_bunsg_q     <= d_bunsg;
             op_fin_q       <= d_fin;
             op_shsel_q     <= f_shsel;
             op_fmask_q     <= d_fmask;
-            // The index mask is the ONE derived constant that is qualified:
-            // a cleared mask makes the S2 addend provably zero under a raw
-            // op, which is what lets the raw address ride the base mux
-            // instead of a late select (see THE ADDRESS ADD AT S2).
+            // Cleared for a raw op, so the S2 addend is zero and the raw address rides the
+            // base mux.
             op_kmask_q     <= f_raw ? 16'd0 : d_kmask;
             op_l2h_oh_q    <= d_l2h_oh;
             op_boundm1_q   <= d_boundm1;
@@ -1061,13 +532,9 @@ module sfu_unit #(
         end
     end
 
-    // The EXP_SPLIT integer part that the u16 clip produces, which is a
-    // per-op constant (see THE EXP_SPLIT INTEGER PART): a clipped magnitude
-    // shifts to 2^(16 - F_IN) - 1 whatever the operand was, and the §2.3.1
-    // clamp at 18 leaves 18 for every F_IN <= 11, then 15, 7, 3 and 1. It is
-    // derived here rather than held in the descriptor record so the record's
-    // zero value stays the decode of the all-zero word (see RESET
-    // EQUIVALENCE), and it is lane-invariant so one copy serves the drain.
+    // The EXP_SPLIT integer part when the u16 clip fires: 2^(16 - F_IN) - 1 clamped at 18
+    // (§2.3.1). Derived from op_fin_q rather than stored so the zero record stays the
+    // all-zero decode; lane-invariant.
     logic [4:0] isat_hi;
     always_comb begin
         case (op_fin_q)
@@ -1079,19 +546,10 @@ module sfu_unit #(
         endcase
     end
 
-    // The u16 magnitude at which that integer part reaches the §2.3.1 clamp,
-    // which takes the CLAMP DECISION OFF THE VARIABLE SHIFT (see THE
-    // EXP_SPLIT INTEGER PART): u16 >> F_IN > 18 is exactly u16 >= 19 << F_IN,
-    // so the lane compares the operand's low half against a per-op constant
-    // instead of reducing the shifter's output. The constant is 17 bits
-    // because it must be UNREACHABLE for every F_IN >= 12, where the shifted
-    // integer cannot exceed 15 and the clamp can never fire: 19 << 12 already
-    // exceeds any 16-bit operand, so those bases hold 2^16 and the compare is
-    // constantly false. It is derived from op_fin_q for the same reason
-    // isat_hi is — the record's zero value stays the decode of the all-zero
-    // word (see ZERO EQUIVALENCE) — and it is lane-invariant, so one copy
-    // serves the drain. The equivalence is machine-checked over all 16 F_IN
-    // by all 65536 low halves.
+    // The clamp threshold: u16 >> F_IN > 18 exactly when u16 >= 19 << F_IN, so the clamp
+    // decision compares the operand's low half against this per-op constant. 2^16 (never
+    // reached) for F_IN >= 12, where the integer part cannot exceed 15. Derived from
+    // op_fin_q like isat_hi; lane-invariant.
     logic [16:0] i18_thr;
     always_comb begin
         case (op_fin_q)
@@ -1111,9 +569,7 @@ module sfu_unit #(
         endcase
     end
 
-    // =========================================================================
-    // Capture rank + drain cursor
-    // =========================================================================
+    // ==== Capture rank and drain cursor =====================================
 
     logic              dr_act_q;
     logic [GROUPS-1:0] dr_oh_q;
@@ -1151,17 +607,9 @@ module sfu_unit #(
         end
     end
 
-    // The operand SHIFT RANK, group-major: position k holds the group that
-    // feeds k+1 cycles after the face. The face loads groups 1..GROUPS-1
-    // (group 0 feeds straight off the face and is never stored); every
-    // other unfrozen edge shifts one group toward position 0, whether or
-    // not a drain is running — position 0 is only consumed while dr_act_q
-    // (reset) is high, and by then it holds exactly the cursor's group
-    // (group g stands at position 0 during the g-th cycle after the face).
-    // The top position takes nothing on a shift (a group-neighbour it does
-    // not have); it holds. Each flop's data input is therefore its
-    // neighbour one group up or the face slice — no select network, no
-    // cursor fan-out into the rank.
+    // The operand shift rank, group-major: the face loads group k+1 into position k, and
+    // every other unfrozen edge shifts one group toward position 0, so group g is at
+    // position 0 during face+g. The top position holds on a shift.
     // no-reset: consumed only while dr_act_q (reset) drains, always loaded
     // at the face that raised it.
     logic [GROUPS-2:0][GRP_DATA_W-1:0] sh_q;
@@ -1177,9 +625,7 @@ module sfu_unit #(
         end
     end
 
-    // =========================================================================
-    // PRE-SELECT — the group's operands into sel_q (the S0 launch register)
-    // =========================================================================
+    // ==== Pre-select: the group's operands into sel_q (face+g) ==============
 
     logic                  feed_v;
     logic                  feed_last;
@@ -1199,13 +645,9 @@ module sfu_unit #(
         end
     end
 
-    // =========================================================================
-    // The shadow valid pipe (one register per lane stage)
-    // =========================================================================
+    // ==== Shadow valid pipe (S0..S6) ========================================
 
-    // Seven registers for eight lane stages: S7's per-slot valid IS the
-    // registered result-rank enable rank below, so an eighth shadow stage
-    // would only duplicate it.
+    // Seven valids for eight lane stages: S7's valid is col_en_x_q.
     logic v0_q;
     logic v1_q;
     logic v2_q;
@@ -1233,10 +675,8 @@ module sfu_unit #(
         end
     end
 
-    // The completing flag, delayed beside the lane pipe so it stands during
-    // S6 — one stage AHEAD of the group's results, because the S7
-    // result-rank enables are registered off the S6 valid (see THE COLLECT
-    // ENABLES).
+    // The completing flag, delayed to S6: one stage ahead of the results, because the S7
+    // enables are registered off v6_q.
     // no-reset (pipe_delay): qualified by v6_q (reset) at the only consumer.
     logic s6_last;
     pipe_delay #(
@@ -1249,12 +689,9 @@ module sfu_unit #(
         .q   (s6_last)
     );
 
-    // The §4.7 result-rank shift enables, standing during S7: one dont_merge
-    // copy of the landing valid per (group, lane) slot, all copies sharing
-    // the D-input that an unmarked rank would merge back to one net. Each
-    // 32-bit slice of the OPERAND_W rank then takes its enable from a local
-    // flop with zero combinational depth. The completing flag needs no
-    // replication — it gates fx_valid_q and the narrow warp/dest/mask latch.
+    // The S7 result-rank shift enables: one replica of the landing valid per (group, lane)
+    // slot, so each slice's enable is a local flop; replicated for fan-out, and undoing it
+    // needs a fit. The completing flag is not replicated.
     logic col_last_q;
     (* dont_merge, dont_touch = "yes" *) logic [GROUPS-1:0][NUM_LANES-1:0] col_en_x_q;
     always_ff @(posedge clk) begin
@@ -1269,37 +706,28 @@ module sfu_unit #(
         end
     end
 
-    // =========================================================================
-    // The lane datapath
-    // =========================================================================
+    // ==== Lane datapath =====================================================
 
-    // Per-lane S0 sideband width: the unclamped magnitude and the four fixup
-    // flags. Per-lane S1 sideband width: the POST shift amount and the
-    // leading-one index, which ride one stage shallower because the amount
-    // forms a cycle later (see THE POST SHIFT AMOUNT AT S1).
+    // Per-lane S0 sideband: the unclamped magnitude and four fixup flags. Per-lane S1
+    // sideband: the POST shift amount and the leading-one index.
     localparam int unsigned SB_W = WORD_W + 4;
     localparam int unsigned RB_W = 6 + 5;
 
     logic [NUM_LANES-1:0][WORD_W-1:0] lane_res;
     logic [NUM_LANES-1:0]             lane_unused;
 
-    // genvar declarations outside the generate region entirely (the Quartus
-    // frontend gap the coding standard pins).
+    // genvars declared ahead of the generate region (rtl_coding_standard.md pinned subset).
     genvar gl;
     genvar gb;
     generate
     for (gl = 0; gl < NUM_LANES; gl++) begin : g_lane
 
-        // ---- S0 PREP -------------------------------------------------------
+        // ---- S0 PREP (face+1+g) -------------------------------------------
         logic [WORD_W-1:0] x;
         assign x = sel_q[gl*WORD_W +: WORD_W];
 
-        // CLAMP: sign/magnitude, the domain compare and the clamp. |INT_MIN|
-        // is its own two's complement, which IS the correct magnitude as an
-        // unsigned word, so no special case exists. The conditional
-        // complement and the carry-in split (see THE CLAMP MAGNITUDE) put
-        // the compare BESIDE the magnitude rather than after it: both carry
-        // chains launch off s0_xm, which is one XOR off the operand.
+        // CLAMP: |INT_MIN| as an unsigned word is the correct magnitude. |x| = xm + neg, and
+        // |x| > B is the carry out of xm + ~B + neg, so both carry chains launch off xm.
         logic              s0_neg;
         logic [WORD_W-1:0] s0_bnd;
         logic [WORD_W-1:0] s0_xm;
@@ -1315,14 +743,9 @@ module sfu_unit #(
         assign s0_over = s0_cmp[WORD_W];
         assign s0_xc   = s0_over ? s0_bnd : s0_xa;
 
-        // EXP_SPLIT: the u16 magnitude clip and the saturating integer part
-        // the POST shift amount is formed from a cycle later. Neither the
-        // clip nor the clamp decision sits behind the shifter (see THE
-        // EXP_SPLIT INTEGER PART): the shift runs on the low half straight
-        // off the operand, the clipped case's answer is the per-op constant
-        // isat_hi, and whether the clamp fires is a compare of that same low
-        // half against the per-op threshold — all three arriving together at
-        // the one mux that joins them.
+        // EXP_SPLIT: the u16 clip and the saturating integer part. Neither the clip nor the
+        // clamp decision sits behind the shifter: a clipped operand takes isat_hi, the clamp
+        // is a compare against i18_thr, and the shift runs on the raw low half.
         logic        s0_hi;
         logic [15:0] s0_u16;
         logic [4:0]  s0_ish;
@@ -1334,10 +757,8 @@ module sfu_unit #(
         assign s0_ibig = ({1'b0, x[15:0]} >= i18_thr);
         assign s0_isat = s0_hi ? isat_hi : (s0_ibig ? 5'd18 : s0_ish);
 
-        // WRAP: the phase offset add, the turn mask (free — a 16-bit add),
-        // the quarter-wave fold and the exact quarter-point saturation. The
-        // saturation flag is qualified by the mode here, because every lane
-        // computes this fold whatever the descriptor says.
+        // WRAP: the phase add, the quarter-wave fold and the exact quarter-point saturation.
+        // The saturation flag is qualified by the mode because every lane computes the fold.
         logic [15:0] s0_p16;
         logic [13:0] s0_r14;
         logic [14:0] s0_t15;
@@ -1352,11 +773,8 @@ module sfu_unit #(
         assign s0_t14  = s0_t15[14] ? 14'h3FFF : s0_t15[13:0];
         assign s0_qneg = s0_p16[15];
 
-        // The leading-one position, as a per-bit prefix NOR one-hot. Bit 0
-        // carries the u == 0 fallback: dropping its operand AND makes the
-        // vector EXACTLY one-hot over the whole input range (an all-zero
-        // operand selects position 0), which is what the shift-amount select
-        // below relies on and what the encode already reported for u == 0.
+        // The leading-one one-hot by prefix NOR. Bit 0 also takes u == 0, so the vector is
+        // exactly one-hot for every input, which the shift-amount select relies on.
         logic [WORD_W-1:0] s0_msb_oh;
         for (gb = 0; gb < WORD_W; gb++) begin : g_msb
             if (gb == WORD_W - 1) begin : g_top
@@ -1368,10 +786,8 @@ module sfu_unit #(
             end
         end
 
-        // The leading-one index e (the model's floor(log2 u), 0 for u == 0):
-        // a wired encode of that one-hot (bit j of the index is the OR of the
-        // positions whose index has bit j). Only the POST arms read it — the
-        // funnel amount comes off the one-hot directly.
+        // The leading-one index e (the model's floor(log2 u), 0 for u == 0), a wired encode
+        // of the one-hot. Only the POST arms read it.
         logic [4:0] s0_e;
         assign s0_e = {|(s0_msb_oh & 32'hFFFF0000),
                        |(s0_msb_oh & 32'hFF00FF00),
@@ -1379,13 +795,8 @@ module sfu_unit #(
                        |(s0_msb_oh & 32'hCCCCCCCC),
                        |(s0_msb_oh & 32'hAAAAAAAA)};
 
-        // The funnel's right-shift amount: ONE flat AND-OR per bit against
-        // the REGISTERED per-op plane, with no encode, no carry chain, no
-        // base XOR and no class gate left anywhere on the cone (see THE
-        // SHIFT-AMOUNT SELECT). Exactly one one-hot bit is set, so each
-        // reduce returns that position's plane bit, and the face already
-        // folded that into bit j of the amount this op takes at that leading
-        // one — the base's own bit for a family that does not normalize.
+        // The funnel's right-shift amount: exactly one one-hot bit is set, so each AND-OR
+        // returns that position's plane bit, which is bit j of the amount.
         logic [5:0] s0_sh;
         always_comb begin
             for (int unsigned j = 0; j < 6; j++) begin
@@ -1411,14 +822,11 @@ module sfu_unit #(
             end
         end
 
-        // The raw address: the D4 wrap makes the low table-address bits of
-        // the sum the whole answer.
+        // The raw address; the §2.3.3 wrap keeps only the low bits.
         logic [TBL_ADDR_W-1:0] s0_raddr;
         assign s0_raddr = x[TBL_ADDR_W-1:0] + op_rawbase_q;
 
-        // The p0 rank — the S1 funnel's launch registers, plus the two
-        // ingredients the POST shift amount is selected from a cycle later
-        // (see THE POST SHIFT AMOUNT AT S1).
+        // The p0 rank: the S1 funnel's operands and the POST shift amount's ingredients.
         // no-reset: consumed during S1 only, qualified by v1_q (reset).
         logic [WORD_W-1:0]     p0_src_q;
         logic [5:0]            p0_sh_q;
@@ -1459,10 +867,9 @@ module sfu_unit #(
         logic              s6_qneg;
         assign {s6_xa, s6_neg, s6_over, s6_sat, s6_qneg} = sb_out;
 
-        // ---- S1 NORM -------------------------------------------------------
-        // ONE bidirectional funnel: {src, 32'b0} right-shifted by 32 - net
-        // reproduces a left shift by net in its low word. The high word is
-        // structurally dead (folded below).
+        // ---- S1 NORM (face+2+g) -------------------------------------------
+        // One funnel: {src, 32'b0} >> (32 - net) is src << net in the low word; the high word
+        // is dead.
         logic [63:0]       s1_fun_src;
         logic [63:0]       s1_fun_out;
         logic [WORD_W-1:0] s1_w;
@@ -1476,10 +883,8 @@ module sfu_unit #(
         assign s1_k   = (s1_w[31:16] & op_kmask_q)
                       | (p0_hsel_q ? op_l2h_oh_q : 16'd0);
 
-        // The address's two halves, registered SEPARATELY and joined in S2
-        // (see THE ADDRESS ADD AT S2). The base is a mux of two register
-        // outputs; the addend is the funnel's index field, which the cleared
-        // raw mask drives to zero for a raw op.
+        // The address halves, registered separately and added in S2; the addend is zero
+        // for a raw op (cleared index mask).
         logic [TBL_ADDR_W-1:0] s1_base;
         assign s1_base = op_raw_q ? p0_raddr_q : op_tbase_q;
 
@@ -1507,16 +912,13 @@ module sfu_unit #(
             .q   (s4_f16)
         );
 
-        // The POST shift amount, selected HERE off the p0 rank rather than in
-        // S0 (see THE POST SHIFT AMOUNT AT S1). The op-rank class flags stand
-        // for the whole drain, so the arm select reads them at any stage.
+        // The POST shift amount, selected here off the p0 rank; nothing reads it before S6.
         logic [5:0] s1_r;
         assign s1_r = op_exp_q   ? ({1'b0, p0_isat_q} + 6'd15)
                     : op_ceven_q ? {2'b0, p0_e_q[4:1]}
                                  : {1'b0, p0_e_q};
 
-        // The S1 sideband, delayed to S6 beside the S0 one — one stage
-        // shallower, because its contents were registered a stage later.
+        // The S1 sideband, delayed to S6 (one stage shallower than the S0 sideband).
         // no-reset (pipe_delay): qualified by v6_q (reset) at the consumer.
         logic [RB_W-1:0] rb_in;
         logic [RB_W-1:0] rb_out;
@@ -1535,18 +937,13 @@ module sfu_unit #(
         logic [4:0] s6_e;
         assign {s6_r, s6_e} = rb_out;
 
-        // ---- S2 ADDR / S3 DATA ---------------------------------------------
-        // The table base add, standing in front of the RAM's own address
-        // register rather than behind a register of its own. The low
-        // table-address bits of the sum are the whole answer (the D4 wrap),
-        // so the carry out of the top bit is discarded here exactly as it
-        // was when the two halves were added a cycle earlier.
+        // ---- S2 ADDR / S3 DATA (face+3+g, face+4+g) -----------------------
+        // The table base add, in front of the RAM's own address register; the carry out of
+        // the top bit is discarded (§2.3.3 wrap).
         logic [TBL_ADDR_W-1:0] s2_addr;
         assign s2_addr = p1_base_q + p1_k_q;
 
-        // The lane's private table copy. OUTPUT_REG = 0 is load-bearing (see
-        // FREEZE in the header): the block's own output register advances
-        // unconditionally, this one updates only on an accepted read.
+        // The lane's private table copy. OUTPUT_REG = 0 keeps the freeze total (invariant 3).
         logic [WORD_W-1:0] tbl_rdata;
         prim_ram_sdp #(
             .WIDTH      (WORD_W),
@@ -1584,10 +981,9 @@ module sfu_unit #(
             .q   (s7_raw)
         );
 
-        // ---- S4 MULT-IN / S5 PROD ------------------------------------------
-        // The §2.3.3 entry decode and the sum-of-two operand map: the
-        // wrapper computes slope*f16 + (2*base + 1)*2^15, which is the
-        // model's (base << 16) + slope*f16 + 2^15 exactly.
+        // ---- S4 MULT-IN / S5 PROD (face+5+g, face+6+g) ---------------------
+        // The §2.3.3 entry decode: the wrapper computes slope*f16 + (2*base + 1)*2^15, which
+        // is the model's (base << 16) + slope*f16 + 2^15 exactly.
         logic signed [17:0] s4_slope;
         logic signed [16:0] s4_base;
         logic signed [17:0] s4_a0;
@@ -1613,7 +1009,7 @@ module sfu_unit #(
             .p   (s5_p)
         );
 
-        // ---- S6 SHIFT ------------------------------------------------------
+        // ---- S6 SHIFT (face+7+g) ------------------------------------------
         // The interpolant is a pure arithmetic bit-slice of the accumulator.
         logic signed [17:0] s6_interp;
         logic [WORD_W-1:0]  s6_interp_x;
@@ -1668,15 +1064,10 @@ module sfu_unit #(
                          || (op_clamp_q && !(s6_neg && op_sym_any_q))
                          || (op_wrap_q && !s6_qneg);
 
-        // The shared adder's own operands, selected HERE (see THE ARM SELECT
-        // AT S6) rather than in S7. Every fixup is an add: a deferred-round
-        // shift is + roundbit, an ODD or half-wave negate is ~v + 1, a GLU
-        // fold is v + ~|x| + 1, a COMPL fold is 2^15 + ~v + 1, LOG2's
-        // exponent add is (e << 16) + interp, and a pass is + 0. The shift
-        // arm is the one left for S7, where it folds into the adder's input
-        // LUT. The raw and pack arms select no operand, so the adder reads
-        // zero under them — which is also the answer an out-of-range PRE
-        // code needs.
+        // The shared adder's operands, selected in S6. Every fixup is an add: a rounded shift
+        // is + roundbit, a negate ~v + 1, GLU v + ~|x| + 1, COMPL 2^15 + ~v + 1, LOG2 (e << 16)
+        // + interp, a pass + 0. The shift arm is added in S7. The raw and pack arms select no
+        // operand, so the adder reads zero, also the answer for an out-of-range PRE code.
         logic [WORD_W-1:0] s6_a;
         logic [WORD_W-1:0] s6_b;
         logic              s6_c;
@@ -1735,10 +1126,9 @@ module sfu_unit #(
             end
         end
 
-        // ---- S7 POST/COLLECT -----------------------------------------------
-        // ONE shared 32-bit adder over the registered operand triple, the
-        // shift arm's two nets folded into its input LUT, then the result
-        // select and the scatter into the §4.7 rank.
+        // ---- S7 POST/COLLECT (face+8+g) -----------------------------------
+        // One shared adder over the registered operands, the shift arm folded into its input,
+        // then the result select into the §4.7 rank.
         logic [WORD_W-1:0] s7_a;
         logic [WORD_W-1:0] s7_b;
         logic              s7_c;
@@ -1767,9 +1157,7 @@ module sfu_unit #(
     end
     endgenerate
 
-    // =========================================================================
-    // COLLECT — the §4.7 FIXED_SFU result rank and its skid rank
-    // =========================================================================
+    // ==== Collect: the §4.7 FIXED_SFU result rank and its skid rank =========
 
     logic                 fx_valid_q;
     logic [WARP_W-1:0]    fx_warp_q;
@@ -1781,22 +1169,15 @@ module sfu_unit #(
         if (!rst_n) begin
             fx_valid_q <= 1'b0;
         end else if (!wb_stall_q) begin
-            // Valid for exactly one unfrozen cycle (the bitmap-scheduled
-            // arbiter read); a frozen cycle holds it, and the skid rank
-            // below carries it on if the arbiter's stall arrived a cycle
-            // after the port was taken. An x0-destined op lands its data but
-            // never raises valid.
+            // Valid for one unfrozen cycle; a frozen cycle holds it, and the skid rank
+            // carries it if the stall arrived a cycle late. An x0 op never raises valid.
             fx_valid_q <= col_last_q && cap_wb_q;
         end
     end
 
-    // no-reset: fx data/sideband are only consumed while fx_valid_q (reset)
-    // is high; group slices land as they drain and are complete before valid
-    // rises. THE RESULT SHIFT RANK (header, THE COLLECT ENABLES): the
-    // landing enters at the top group position, every lower slice takes its
-    // neighbour one group up, each slot under its own enable copy.
-    // cap_*_q is read directly here — see the header's
-    // no-completing-sideband-chain note.
+    // no-reset: fx data/sideband are consumed only while fx_valid_q (reset) is high. The
+    // landing enters the top group position and each lower slice takes its neighbour one
+    // group up. cap_*_q is read directly (invariant 5).
     always_ff @(posedge clk) begin
         if (!wb_stall_q) begin
             for (int unsigned g = 0; g < GROUPS; g++) begin
@@ -1820,14 +1201,9 @@ module sfu_unit #(
         end
     end
 
-    // The skid rank: a whole-rank copy of fx_*_q taken at every unfrozen
-    // edge, so it carries the pre-edge result rank. The select below presents
-    // it in place of fx_*_q while wb_stall_q is high — the registered stall
-    // lands one edge after the preemption that raised it, by which time
-    // fx_*_q may already have advanced past the preempted entry (header,
-    // WRITEBACK FACE). Valid is copied unconditionally (a cleared fx_valid_q
-    // must clear the skid too); payload is copied only under fx_valid_q,
-    // matching the result rank's own no-reset treatment.
+    // The skid rank copies the result rank on every unfrozen edge, so on a frozen cycle it
+    // holds the entry the registered stall arrived too late to hold in fx_*_q. Valid copies
+    // unconditionally; payload only under fx_valid_q.
     logic                 fxs_valid_q;
     logic [WARP_W-1:0]    fxs_warp_q;
     logic [DEST_W-1:0]    fxs_dest_q;
@@ -1856,11 +1232,8 @@ module sfu_unit #(
     end
 
     // ---- the presented face: one select between the two adjacent ranks ------
-    // The select is a KEPT node: without `keep` the synthesizer folds it into
-    // the arbiter's winner-mux arms downstream, which puts BOTH ranks' data
-    // wires on the path into the arbiter and moves the select out of this
-    // unit; kept, exactly one bundle leaves here and the 2:1 sits beside the
-    // two registers it selects between.
+    // keep/dont_touch hold the 2:1 select beside its two ranks so one bundle leaves the
+    // unit; removing them needs a fit.
     (* keep = 1, dont_touch = "yes" *) logic                               fx_valid_x;
     (* keep = 1, dont_touch = "yes" *) logic [dispatch_pkg::WARP_W-1:0]    fx_warp_x;
     (* keep = 1, dont_touch = "yes" *) logic [dispatch_pkg::DEST_W-1:0]    fx_dest_x;
@@ -1869,8 +1242,7 @@ module sfu_unit #(
     assign fx_valid_x = wb_stall_q ? fxs_valid_q : fx_valid_q;
     assign fx_warp_x  = wb_stall_q ? fxs_warp_q  : fx_warp_q;
     assign fx_dest_x  = wb_stall_q ? fxs_dest_q  : fx_dest_q;
-    // The wide selects, one band per skid replica (the port's note), in the
-    // package's one shared form.
+    // The wide selects, one band per skid replica, in dispatch_pkg's shared form.
     assign fx_mask_x = dispatch_pkg::wb_skid_mask(wb_stall_skid_q, fxs_mask_q, fx_mask_q);
     assign fx_data_x = dispatch_pkg::wb_skid_data(wb_stall_skid_q, fxs_data_q, fx_data_q);
     assign fx_valid = fx_valid_x;
@@ -1879,12 +1251,9 @@ module sfu_unit #(
     assign fx_mask  = fx_mask_x;
     assign fx_data  = fx_data_x;
 
-    // The bundle's rs1/rs2 read ADDRESSES served opcol's GPRF drive; the SFU
-    // is one-source, so the whole rs2 operand vector carries nothing (§2.3),
-    // and pc / op[9:5] carry nothing either (§4.5). The immediate's high bits
-    // are consumed by decode's reserved-zero check and by the D4 wrap, and
-    // the image word's reserved bit 31 is not a descriptor field (the table
-    // write port consumes the full word).
+    // rs2 carries nothing (both SFU instructions are rs1 + immediate, §2.3); pc and op[9:5]
+    // carry nothing (§4.5). The immediate's high bits are checked at decode and wrapped away;
+    // image bit 31 is reserved (the table write takes the full word).
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused_fields;
     /* verilator lint_on UNUSEDSIGNAL */

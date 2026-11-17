@@ -15,6 +15,30 @@ kernels. The shelved Cyclone V / Quartus flow is a frozen record by standing
 decision: nothing here deletes it, and anything that would move or fence it
 is listed as an owner decision (§ 3).
 
+**Progress (2026-11-17).** Owner decisions 1 to 3 are taken as recommended:
+design notes under `resources/rtl_units/`, a 60 / 30-line header budget, and
+the comment pass before any source or area work on a unit. Done and
+committed:
+
+- Enablers P-01 (the rule, in both standards, the operating manual and the
+  playbook), P-03, P-04 (the guard; the review-trigger exemption is still an
+  owner decision), P-05, P-06 and P-10. The history and budget lints and the
+  reference lint are gates; `rtl/prim` is outside the history lint's roots.
+- The comment pass: RC-01 to RC-04, RC-06, RC-07, SC-01 to SC-03 and every
+  statement in § 5.3 and § 5.5, over `rtl/core`, `rtl/common`, `sim/` and
+  `runner/` (187 files, proven comment-only). `rtl/core` went from 24,293
+  comment lines to about 8,350 and the simulator from about 12,400 to about
+  4,700; 25 design notes hold the arguments that left the source.
+  `rtl/prim` (RC-05) waits on owner decision 5, and `config.h` keeps its
+  per-field prose until SS-40.
+- B-01, B-02, B-04, B-07: `rtl/CMakeLists.txt` is a 75-line driver over
+  `rtl/cmake/` (791 lines in all), with the registered tests unchanged.
+- G-04: `tools/check_sim_rtl_constants.py` compares 84 constant pairs.
+
+Line numbers below are from before the comment pass (commit `983dba63`); use
+`git show 983dba63:<path>` to see what an anchor pointed at. Points the pass
+could not settle are in `project-plans/sim-rtl-comment-pass-findings.md`.
+
 **Companion list.** `project-plans/sm-area-reduction-candidates.md` cuts LUTs
 per SM in the same RTL files. Where an item here touches logic that list
 reshapes, the item names the area-list id (for example "area S1"). § 13 has
@@ -1532,6 +1556,9 @@ Not test collateral: these make an existing result attributable.
 ---
 
 ## 12. Leads to check before relying on the code
+
+The comment pass of 2026-11-17 raised a further 111 open points, file by
+file, in `project-plans/sim-rtl-comment-pass-findings.md`.
 
 Found in passing. None is confirmed by a test, and none is clean-up; each
 wants a directed check or a second reader before anyone builds on the

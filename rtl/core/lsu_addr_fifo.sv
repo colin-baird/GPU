@@ -1,121 +1,44 @@
-// lsu_addr_fifo — the LOAD/STORE DECOUPLING FIFO (spec §5.1), beat-shaped. The
-// queue that lets address generation fill an entry and move on while the cache
-// side consumes entries asynchronously: ENTRIES entries deep (§5.1's
-// architectural 4), each entry one warp's 32 addresses, 32 store words and one
-// meta record.
+// lsu_addr_fifo — the load/store decoupling FIFO: ENTRIES warp entries, each held as BEATS
+// beat records in a block-RAM queue plus one meta record in a flopped sideband queue.
 //
-// Sim mirror: TimingModel's `RegFifo<AddrGenFIFOEntry>` — the cross-stage FIFO
-// between `LdStUnit` and `CoalescingUnit`. Depth is identical; the SHAPE is
-// not, for the reason below.
+// Spec: §5.1 (the decoupling FIFO and its RTL note), §4.3 (the issue gate's FIFO terms).
+// Sim mirror: TimingModel's RegFifo<AddrGenFIFOEntry> between LdStUnit and CoalescingUnit;
+//   same depth, but the sim holds an entry whole and this unit holds it as BEATS beat rows.
 //
-// ---------------------------------------------------------------------
-// WHY THE PAYLOAD IS BEATS IN BLOCK RAM, NOT ENTRIES IN FLOPS
+// Ports:
+//   beat_*_q / meta_*_q  in, REGISTERED forward from lsu_agen's g_ face; guaranteed-accept.
+//   entry_free_q         out, REGISTERED: a whole entry slot is free (lsu_agen's pre-walk gate).
+//   entry_count_q        out, REGISTERED: outstanding entries, first beat push to meta pop (§5.1).
+//   meta_pushes_q        out, REGISTERED: wrapping meta-push count, one per entry (§4.3).
+//   mh_*_q / bh_*_q      out, REGISTERED forward, show-ahead heads.
+//   bh_pop / mh_pop      in, COMBINATIONAL backward from lsu_coalescer; illegal on an invalid head.
 //
-// The sim's entry is a whole warp: 32 addresses + 32 store words = 2,048 bits,
-// times 4 entries = ~8.2 K flops. That is most of what the write-around
-// campaign just deleted from the cache, spent back on a queue, and it is spent
-// against the binding constraint (the ALM ledger) rather than the slack one
-// (M10K).
+// Input contracts (unguarded; the two ends own them):
+//   - Beats arrive in groups of BEATS; a group's last beat push shares its cycle with its meta.
+//   - The producer never starts an entry while !entry_free_q.
+//   - The consumer pops BEATS beats per meta pop and never pops a meta before its last beat.
 //
-// So the payload is stored AS THE PRODUCER GENERATES IT: one BEAT RECORD per
-// cycle — BEAT_LANES addresses and their store words — into a `fifo_ram` of
-// ENTRIES*BEATS rows. The FIFO's write port is then exactly the width of
-// `lsu_agen`'s adder bank, no serializer stands between them, and the whole
-// entry never exists at full width on either side. Only the meta sideband,
-// ~44 bits x ENTRIES, is worth flopping (`fifo_reg`).
+// Parameters: BEAT_LANES divides LANES; ENTRIES >= 2; WORD_W == lsu_pkg::ADDR_W; BEAT_REC_W and
+// META_W are pinned to their derivations (elaboration guards below).
 //
-// The consumer pays for the shape by unloading an entry over BEATS cycles
-// instead of reading it flat — hidden under the L1's acceptance cadence.
+// Invariants:
+//   1. A valid meta head implies its entry's BEATS beats are resident, ahead of later entries'.
+//   2. An entry is counted from its first beat push, not its meta push.
+//   3. Resident beat rows never exceed ENTRIES*BEATS, so neither sub-queue reaches full.
 //
-// ---------------------------------------------------------------------
-// THE LOAD-BEARING INVARIANT: A META HEAD IMPLIES ITS BEATS
-//
-// `lsu_agen` pushes an entry's meta record on the SAME CYCLE as that entry's
-// FINAL beat. Both queues have the same one-cycle show-ahead push latency, so
-// the cycle a meta record becomes the meta head is a cycle on which ALL BEATS
-// of its entry are already resident in the beat queue, ahead of any later
-// entry's beats (both queues are strictly FIFO and the producer is serial).
-//
-// Therefore: ONCE `mh_valid_q` IS SET, THE CONSUMER MAY POP `BEATS` BEATS
-// UNCONDITIONALLY. No per-beat valid check, no possibility of interleaving two
-// entries' beats, no partial entry ever visible. That is the entire reason the
-// meta record travels last and on a separate queue, and every other property
-// here is subordinate to it.
-//
-// ---------------------------------------------------------------------
-// ENTRY ACCOUNTING AND THE `entry_free_q` GATE
-//
-// `entry_count_q` counts OUTSTANDING ENTRIES: an entry becomes outstanding on
-// its FIRST beat push and stops on its META POP. Counting from the first beat
-// rather than from the meta push is what makes the gate sound for a producer
-// that accepts its next operation on the same cycle its previous meta lands —
-// which `lsu_agen` does, at its BEATS+1-cycle accept cadence. Counting on the
-// meta would leave that in-flight entry invisible for a whole walk and admit
-// one entry too many.
-//
-// The first beat of an entry is identified without a beat counter, and so
-// without any assumption about BEATS: `in_entry_q` is set by a beat push and
-// cleared by a meta push, so the first beat after a meta (or after reset) opens
-// the next entry. The accounting re-synchronizes on every meta.
-//
-// `entry_free_q` is that count against the depth, REGISTERED from the
-// next-cycle value so it is exact on the cycle the producer reads it. The
-// producer checks it once, before starting a walk (`lsu_agen`'s entry gate),
-// which is what makes the push face guaranteed-accept.
-//
-// FREEING ON THE META POP BOUNDS THE BEAT QUEUE. A counted entry — one whose
-// meta has not popped — contributes at most BEATS resident beat rows, and an
-// uncounted one contributes none, provided a meta pop never PRECEDES its
-// entry's last beat pop (the input contract below). `lsu_coalescer` rides its
-// `mh_pop` on the last unload beat, the tightest a conforming consumer may be.
-// Resident rows are therefore bounded by ENTRIES*BEATS — the beat queue's
-// depth — and `fifo_ram` can never go full. Both queues' own `full_q` /
-// `size_q` are consequently unread here and sunk (the `l1_fill_skid` idiom),
-// as is the beat queue's `pushes_q`; the META queue's `pushes_q` is the one
-// sub-queue observable that leaves the unit, as `meta_pushes_q` (see the port
-// list — it is the entry-grain push total §4.3's issue gate subtracts against).
-//
-// ---------------------------------------------------------------------
-// CHANNEL CONTRACTS (timing_discipline.md classification in the port list)
-//
-//   - beat_*_q / meta_*_q: REGISTERED forward from `lsu_agen`'s `g_` (or `s_`)
-//     push face, taken verbatim. GUARANTEED-ACCEPT — no backward wire.
-//   - entry_free_q / entry_count_q / meta_pushes_q: REGISTERED occupancy out.
-//     `entry_free_q` is the producer's gate; `entry_count_q` is the §5.1 FIFO
-//     occupancy and `meta_pushes_q` the entry-grain committed push total that
-//     the warp scheduler's issue gate reads together (§4.3), neither of which
-//     has an RTL consumer yet.
-//   - mh_*_q / bh_*_q: REGISTERED forward, show-ahead (both FIFOs' contract).
-//   - bh_pop / mh_pop: COMBINATIONAL backward (producer = the coalescer,
-//     consumer = this unit). Each is ILLEGAL while its head is invalid.
-//
-// INPUT CONTRACTS (unguarded — the two ends own them)
-//   - Beat pushes arrive in entry-sized groups and each group's LAST beat push
-//     shares its cycle with that entry's meta push. A group split by a meta, or
-//     a meta with no beats, desynchronizes the entry accounting.
-//   - The producer never starts an entry while `!entry_free_q`.
-//   - The consumer pops exactly BEATS beats per meta pop, and never pops the
-//     meta BEFORE the last of them. Popping a meta without its beats would
-//     leak beat-queue rows the entry accounting has already released, and the
-//     depth bound above rests on that ordering.
-//
-// META RECORD PACKING: the layout is `lsu_agen`'s, restated below field for
-// field (see that module's header for the table and for why the two copies
-// exist). A change to one is a change to both.
+// Meta record layout: lsu_agen's META_*_LSB localparams, restated below.
+// Design note: resources/rtl_units/lsu_addr_fifo.md
 module lsu_addr_fifo #(
-    // Lanes per warp (spec WARP_SIZE) and lanes per beat record — the shape
-    // `lsu_agen` generates in. BEATS = LANES / BEAT_LANES rows per entry.
+    // Lanes per warp (spec WARP_SIZE) and lanes per beat record, as lsu_agen generates them.
     parameter int unsigned LANES      = 32,
     parameter int unsigned BEAT_LANES = 8,
     parameter int unsigned WORD_W     = 32,
     parameter int unsigned WARP_W     = lsu_pkg::WARP_W,
-    // Architectural rd width (RV32, spec §2.1) — see lsu_agen's parameter note.
+    // Architectural rd width (RV32, spec §2.1).
     parameter int unsigned DEST_W     = 5,
-    // Entries. Spec §5.1's decoupling-FIFO depth; mirrors the sim's
-    // `addr_gen_fifo_depth` (default 4).
+    // §5.1's decoupling-FIFO depth; mirrors SimConfig::addr_gen_fifo_depth.
     parameter int unsigned ENTRIES    = 4,
-    // Derived record widths — parameters because the port list needs them,
-    // pinned to their derivations by the elaboration guards below.
+    // Derived record widths: parameters because the port list needs them.
     parameter int unsigned BEAT_REC_W = 2 * BEAT_LANES * WORD_W,
     parameter int unsigned META_W     = LANES + 1 + 2 + 1 + DEST_W + WARP_W
 ) (
@@ -130,28 +53,10 @@ module lsu_addr_fifo #(
     input  logic [META_W-1:0]             meta_data_q,
 
     // ---- occupancy out (REGISTERED forward) --------------------------------
-    // `entry_free_q`: at least one whole entry slot is free — the producer's
-    // pre-walk gate. `entry_count_q`: outstanding entries, for the scheduler's
-    // §4.3 issue gate (no RTL consumer yet).
-    //
-    // `meta_pushes_q`: the meta queue's free-running COMMITTED push count, one
-    // count per ENTRY — that is, one per accepted SIMT operation, the grain the
-    // sim counts in (`LdStUnit::current_fifo_total_pushes()`, one increment per
-    // whole-entry push). It WRAPS: a producer computing
-    // in-flight = (its own issued total - this) must use modular arithmetic,
-    // which is exact while the true in-flight population stays inside the
-    // counter's range — one bit above the occupancy width, so twice ENTRIES+1.
-    //
-    // GRAIN NOTE for the §4.3 gate, which pairs this with `entry_count_q`: the
-    // two count at DIFFERENT EVENTS. `entry_count_q` opens an entry on its
-    // FIRST beat push (the accounting above); `meta_pushes_q` counts that entry
-    // one walk later, at its META push. A gate forming
-    // (issued - meta_pushes_q) + entry_count_q therefore counts a MID-WALK
-    // entry twice — an over-count of at most ONE entry, since the producer is
-    // serial and only one walk is ever open. It is never an under-count, so the
-    // gate cannot admit an entry the queue has no room for; it is simply one
-    // entry more conservative than the sim's during a walk. Making the pair
-    // exact instead would take a second counter incremented on `entry_start`.
+    // `entry_free_q`: at least one whole entry slot is free. `entry_count_q`: outstanding
+    // entries. `meta_pushes_q`: the meta queue's committed push count, one per entry (the grain
+    // of LdStUnit::current_fifo_total_pushes()); it wraps, so a consumer subtracts it modularly.
+    // §4.3's gate pairs it with `entry_count_q`, which counts an entry one walk earlier.
     output logic                          entry_free_q,
     output logic [$clog2(ENTRIES+1)-1:0]  entry_count_q,
     output logic [$clog2(ENTRIES+1):0]    meta_pushes_q,
@@ -192,9 +97,7 @@ module lsu_addr_fifo #(
     localparam int unsigned META_WARP_LSB   = META_DEST_LSB + DEST_W;
     localparam int unsigned META_TOTAL_W    = META_WARP_LSB + WARP_W;
 
-    // Elaboration guards, in the house static-assert idiom (an instance of a
-    // module that does not exist, so a violation fails elaboration under the
-    // assertion's NAME and costs nothing when it holds).
+    // Elaboration guards: an instance of a nonexistent module fails elaboration under its name.
     localparam int BAD_BEAT_LANES = ((BEAT_LANES == 0)
                                      || ((LANES % BEAT_LANES) != 0)) ? 1 : 0;
     localparam int BAD_ENTRIES    = (ENTRIES < 2) ? 1 : 0;
@@ -224,10 +127,8 @@ module lsu_addr_fifo #(
     endgenerate
 
     // ---- the beat queue -------------------------------------------------------
-    // `fifo_ram`, so the bulk lands in a `prim_ram_sdp` instance (the only legal
-    // home for storage inference, contract rule 2) rather than in ~8 K flops.
-    // `stall` is tied low: no global writeback freeze is wired at this level
-    // yet, the `l1_fill_skid` posture.
+    // Block-RAM storage through `fifo_ram` (rtl/CLAUDE.md rule 2). `stall` is tied low: the
+    // LSU takes no writeback stall (§4.7; lsu_dispatch deduplicates its input instead).
     logic                            beat_full_q;
     logic [$clog2(BEAT_DEPTH+1)-1:0] beat_size_q;
     logic [$clog2(BEAT_DEPTH+1):0]   beat_pushes_q;
@@ -250,8 +151,7 @@ module lsu_addr_fifo #(
     );
 
     // ---- the meta sideband ----------------------------------------------------
-    // `fifo_reg`: ENTRIES x META_W is ~176 bits, comfortably flops, and a block
-    // RAM at this depth would be an MLAB inferred behind the design's back.
+    // `fifo_reg`: ENTRIES x META_W is small enough for flops.
     logic              meta_full_q;
     logic [ECNT_W-1:0] meta_size_q;
     logic [META_W-1:0] meta_head;
@@ -283,6 +183,8 @@ module lsu_addr_fifo #(
     assign mh_warp_q     = meta_head[META_WARP_LSB  +: WARP_W];
 
     // ---- entry accounting -----------------------------------------------------
+    // `in_entry_q`: a beat has been pushed since the last meta push. The first beat push with
+    // it clear opens an entry (`entry_start`), so no beat counter is needed.
     logic in_entry_q;
     logic entry_start;
 
@@ -298,6 +200,7 @@ module lsu_addr_fifo #(
         end
     end
 
+    // `entry_free_q` is registered from `entry_count_d`, so it is exact on the cycle it is read.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             in_entry_q    <= 1'b0;
@@ -317,13 +220,10 @@ module lsu_addr_fifo #(
         end
     end
 
-    // ---- occupancy outputs the sub-queues expose and this unit does not read --
-    // The entry accounting above is the depth of record, and it bounds both
-    // queues strictly inside their capacity (see the header), so neither
-    // `full_q` can be reached and nothing steers on either `size_q`. They are
-    // sunk rather than left dangling so the lint gate keeps its teeth
-    // everywhere else — the `l1_fill_skid` idiom. The meta queue's `pushes_q`
-    // has left this list: it is `meta_pushes_q`, a real output now.
+    // ---- sub-queue occupancy this unit does not read --------------------------
+    // The entry accounting bounds both queues inside their capacity (invariant 3), so neither
+    // `full_q` is reachable and nothing steers on `size_q`. Sunk so the lint gate keeps its
+    // unused-signal check everywhere else.
     logic unused_occupancy_sink;
     assign unused_occupancy_sink = beat_full_q && (|beat_size_q) && (|beat_pushes_q)
                                    && meta_full_q && (|meta_size_q);

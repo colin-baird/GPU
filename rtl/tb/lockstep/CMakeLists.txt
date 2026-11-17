@@ -28,7 +28,7 @@ if(NOT TARGET rtl_replay_support)
     return()
 endif()
 
-set(RTL_ROOT ${CMAKE_SOURCE_DIR}/rtl)
+include(${CMAKE_SOURCE_DIR}/rtl/cmake/RtlFilelist.cmake)
 
 # The signal/expectation vocabulary, the shared command line, and the storm
 # generators. The harness itself is a template and lives in the header.
@@ -37,21 +37,6 @@ add_library(rtl_lockstep_support STATIC
             lockstep_storms.cpp)
 target_include_directories(rtl_lockstep_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(rtl_lockstep_support PUBLIC rtl_replay_support)
-
-# rtl/CMakeLists.txt's .f reader resolves entries against its own directory, so
-# this subdirectory needs its own copy anchored at the RTL root.
-function(rtl_lockstep_read_filelist out_var flist_path)
-    file(STRINGS ${flist_path} _lines ENCODING UTF-8)
-    set(_files "")
-    foreach(_line IN LISTS _lines)
-        string(STRIP "${_line}" _line)
-        if(_line STREQUAL "" OR _line MATCHES "^#")
-            continue()
-        endif()
-        list(APPEND _files ${RTL_ROOT}/${_line})
-    endforeach()
-    set(${out_var} "${_files}" PARENT_SCOPE)
-endfunction()
 
 # One lockstep executable per (unit, x-assign mode). The rule-5 X-discipline
 # double-run is a build-level property (the mode is a Verilator flag), so each
@@ -63,7 +48,7 @@ endfunction()
 function(add_rtl_lockstep_exe name source flist top prefix xmode)
     add_executable(${name} ${source})
     target_link_libraries(${name} PRIVATE rtl_lockstep_support)
-    rtl_lockstep_read_filelist(_files ${RTL_ROOT}/${flist})
+    rtl_read_filelist(_files ${flist})
     verilate(${name}
              SOURCES ${_files} ${ARGN}
              TOP_MODULE ${top}

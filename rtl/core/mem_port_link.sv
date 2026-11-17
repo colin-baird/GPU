@@ -1,84 +1,40 @@
-// mem_port_link — the per-SM pipelined Avalon-MM link at `soc_top`'s port
-// seam (spec §6.8), between an SM's §5.6.1 master face and its
-// `mem_port_splitter`. It puts `STAGES` register ranks in each direction
-// between the two, one per die boundary, behind a far-end FIFO that absorbs
-// the stale stop, so that every wire between the SM and the splitter is
-// driven by a flop and consumed by a flop with no logic on the crossing —
-// the only crossing shape that closes timing between the dies of a
-// multi-die part (`resources/aws_f2_target.md`).
+// mem_port_link — the per-SM pipelined Avalon-MM link at `soc_top`'s port seam, between the
+// SM's §5.6.1 master face and its `mem_port_splitter`: STAGES register ranks each way, one per
+// die boundary, ahead of a far end (`mem_port_link_far`) whose FIFO absorbs the stale stop.
 //
-// SIM COUNTERPART: `MemPortLink` (sim/src/timing/mem_port_link.cpp), the
-// multi-SM timing model's mirror of the schedule below, a beat at a time.
-// The added latency is UNIFORM: every SM carries the same STAGES whatever
-// die it lands on, so no SM's memory latency depends on placement. The unit
-// reference is the documented contract, exercised against the shared
-// Avalon slave model (no L2 capture or L3 lockstep is built against the
-// mirror).
+// Spec: §6.8 (the pipelined port link and control-plane link RTL notes), §5.6.1 (both faces).
+// Sim mirror: `MemPortLink` (sim/src/timing/mem_port_link.cpp), a beat at a time.
 //
-// ---------------------------------------------------------------------
-// STRUCTURE
+//   up_* ──fwd rank 0..STAGES-1──> [u_far: capture, FIFO, skid + presentation] ──> dn_*
+//   up_waitrequest <──bwd ranks 1..STAGES── u_far stop_q
+//   up_readdata*   <──rsp ranks 1..STAGES── u_far response capture <── dn_readdata*
 //
-//   up_* (slave, the SM's master) ──rank0──rank1──…──> [mem_port_link_far]
-//        ▲                                                │  capture rank,
-//        │ up_waitrequest = bwd rank STAGES-1             │  command FIFO,
-//        └────────────────── bwd ranks <── stop_q ────────┘  skid + presentation,
-//   up_readdatavalid <── resp ranks <── resp_*_q ─────────┘  stop flag, resp capture
+// Ports:
+//   up_*        Avalon-MM slave (the SM's master). up_waitrequest REGISTERED backward (the last
+//               backward rank); up_readdatavalid / up_readdata REGISTERED forward, no flow control.
+//   dn_*        Avalon-MM master to the splitter, from the far end's presentation register.
+//   idle        COMBINATIONAL over registered occupancy: the whole link, both dies (TB observable).
+//   far_idle    COMBINATIONAL over registered occupancy: the far end alone (soc_top's drain fold).
 //
-//   - FORWARD: rank 0 captures the SM's command on the cycle the SM sees
-//     `!up_waitrequest` (the acceptance edge — the same edge the SM's
-//     transport advances on), then STAGES-1 pure ranks, then the far end's
-//     capture rank, FIFO and presentation register. Forward latency
-//     SM-accept → splitter-presented is STAGES + 3 cycles.
-//   - BACKWARD: the far end's registered `stop_q` through STAGES pure ranks;
-//     the last rank IS `up_waitrequest`. The SM sees a stop STAGES + 1
-//     cycles after the FIFO occupancy that raised it.
-//   - RESPONSE: the far end's capture rank through STAGES pure ranks;
-//     guaranteed-accept, no flow control. Response latency splitter-presented
-//     → SM is STAGES + 1 cycles.
+// Schedule: rank 0 captures on the SM's acceptance edge; SM accept -> splitter face is
+// STAGES + 3 cycles; far-end stop -> up_waitrequest STAGES + 1; splitter response -> SM
+// STAGES + 1.
 //
-// THE HEADROOM GUARD (why the stale stop is safe). When `stop_q` rises off
-// an occupancy of STOP_AT, the SM has already sent up to STAGES + 1 commands
-// that sit in the forward ranks and the far capture, and it sends STAGES
-// more before the stop reaches it. All of them must fit:
+// Parameters: STAGES >= 1; FIFO_DEPTH a power of two, 2..32 (fifo_mlab); STOP_AT >= 1.
 //
-//     FIFO_DEPTH >= STOP_AT + 2 * STAGES + 1        (elaboration-guarded)
-//
-// so `push` while full is structurally impossible and every command the SM
-// counts as accepted is accepted. The bound is exact for the FIFO; the SM
-// itself is stopped after STOP_AT + 2 * STAGES + 1 + 2 accepted commands
-// against a splitter stalled indefinitely, the two extra being the entries
-// the far end's presentation register and skid pop out of the FIFO before
-// the stall is seen (they are downstream of the FIFO and never push back).
-//
-// PLACEMENT CONTRACT. The far end (`u_far`) is pinned with the splitter; the
-// ranks here are left free so a placer can spread them one per die boundary.
-// Rank 0 sits with the SM by data dependence (its inputs are the SM's
-// flops). Only `u_far` needs naming in a floorplan.
-//
-// TWO RESETS, ONE PER DIE. The far end resets from `rst_n`, the machine's
-// reset on the far die; the near ranks reset from `near_rst_n`, the SM's
-// own reset as it arrives on the SM's die (in `soc_top`, the last rank of
-// that SM's inbound control pipe), so no reset net crosses a boundary to
-// reach a rank. The two fall and rise a few cycles apart and both orders
-// are safe: the machine's quiesce drains the seam before the reset falls
-// (nothing is travelling when the far end resets, and a near rank still
-// holding a beat forwards it into a far end in reset, where it is dropped
-// together with the SM that sent it); on release the far end wakes first
-// and sees near ranks still in reset, i.e. nothing.
-//
-// `far_idle` is the design's drain term: the far end's population (its
-// capture rank, the FIFO, its skid and presentation, its response capture),
-// ANDed at the `soc_top` seam
-// beside the splitter's `idle` into the SM's drain predicates (§6.5 DONE and
-// §4.9.1's ready/drained arms). The near ranks are deliberately NOT in it:
-// they sit on the SM's die, and `soc_top` makes the fold coherent by depth
-// instead (the SM's own idle reaches the far die through a pipe exactly as
-// deep as the forward ranks, so a command in a near rank is always covered
-// by an SM idle that has not arrived yet). `idle` is the whole link, both
-// dies -- the testbench's observable. Neither term counts reads outstanding
-// at the splitter, which are the splitter's tickets (and the SM's own
-// MSHRs); between the splitter's acceptance of a read and its return this
-// link is genuinely empty and says so.
+// Invariants:
+//   1. Every SM-to-splitter wire is driven by a flop and consumed by a flop.
+//   2. FIFO_DEPTH >= STOP_AT + 2*STAGES + 1 (guarded): the commands in flight when the stop rises
+//      and those sent before it reaches the SM all fit, so every accepted command is accepted.
+//   3. Against an indefinitely stalled splitter the SM is stopped after STOP_AT + 2*STAGES + 3
+//      accepted commands: the far end's presentation register and skid hold two beyond the FIFO.
+//   4. Latency is uniform: every SM carries the same STAGES whatever die it lands on.
+//   5. Near ranks reset from near_rst_n and the far end from rst_n, so no reset net crosses a
+//      boundary; both fall/rise orders are safe because the quiesce drains the seam first (§6.8).
+//   6. far_idle excludes the near ranks, which soc_top covers by depth (§6.8); a read accepted
+//      by the splitter is the splitter's ticket, not the link's.
+//   7. Only `u_far` is pinned in a floorplan (with the splitter); the ranks here stay free so a
+//      placer can spread them one per die boundary.
 module mem_port_link #(
     parameter int unsigned STAGES     = 2,    // pipe ranks per direction, >= 1
     parameter int unsigned FIFO_DEPTH = 16,   // power of two, 2..32
@@ -112,13 +68,9 @@ module mem_port_link #(
     input  logic                             dn_readdatavalid,
     input  logic [lsu_pkg::AVL_DATA_W-1:0]   dn_readdata,
 
-    // Drain terms (COMBINATIONAL over registered occupancy). `idle` is the
-    // whole link, spanning both dies -- the testbench's observable, not a
-    // design term. `far_idle` is the far end alone (its capture rank, its
-    // FIFO, its skid and presentation, its response capture): the term
-    // soc_top's drain fold, evaluated
-    // on the far end's die, combines with the SM's own idle pipelined to it
-    // (the fold's coherence argument there).
+    // Drain terms (COMBINATIONAL over registered occupancy). `idle`: the whole
+    // link, a testbench observable. `far_idle`: the far end alone, the term
+    // soc_top's drain fold reads on the far end's die.
     output logic                             idle,
     output logic                             far_idle
 );
@@ -144,11 +96,8 @@ module mem_port_link #(
     // Forward ranks
     // ---------------------------------------------------------------------
     logic [STAGES-1:0]              fwd_valid_q;
-    // Pinned to fabric flops in both toolchains: a reset-less, enable-less
-    // rank chain is exactly what a synthesizer folds into a shift-register
-    // primitive (Vivado: one SRL per bit, measured on the response ranks),
-    // which collapses the one-rank-per-boundary placement into a single
-    // cell at one end of the crossing.
+    // Kept as fabric flops: a reset-less, enable-less chain is otherwise folded
+    // into shift-register cells at one end of the crossing.
     (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF",
        shreg_extract = "no", srl_style = "register" *)
     logic [STAGES-1:0][ENTRY_W-1:0] fwd_entry_q;
@@ -222,8 +171,8 @@ module mem_port_link #(
     );
 
     // ---------------------------------------------------------------------
-    // Backward ranks: stop_q -> ... -> up_waitrequest. Element 0 of each
-    // chain is the far end's flop; elements 1..STAGES are the ranks here.
+    // Backward ranks: stop_q -> ... -> up_waitrequest. Element 0 of this and
+    // the response chain is the far end's flop; 1..STAGES are the ranks here.
     // ---------------------------------------------------------------------
     logic [STAGES:0] bwd;
     assign bwd[0] = far_stop_q;

@@ -111,12 +111,9 @@ TraceArgs make_warp_args(const WarpTraceSnapshot& warp, uint64_t cycle) {
                           static_cast<uint64_t>(warp.first_memory_address));
         args.emplace_back("coalesced_memory", warp.coalesced_memory);
     }
-    // Warp-divergence observability (spec sec 2.6, trace_and_perf_counters.md
-    // sec 3.4). Only emitted at snapshot sites that populated has_active_mask
-    // -- see the WarpTraceSnapshot comment for exactly which pipeline states
-    // that covers. active_lane_count is a popcount of active_mask so the GUI
-    // doesn't need to decode the raw bitmask by hand; div_outcome is only
-    // added when it's not NONE (i.e. only for a resolved control op).
+    // Divergence args (spec sec 2.6; trace_and_perf_counters.md sec 3.4), present only where
+    // the snapshot site set has_active_mask (WarpTraceSnapshot). div_outcome is added only for
+    // a resolved control op.
     if (warp.has_active_mask) {
         args.emplace_back("active_lane_count",
                           static_cast<uint64_t>(__builtin_popcount(warp.active_mask)));
@@ -155,10 +152,7 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
       trace_options_(std::move(trace_options)),
       trace_enabled_(config.trace_enabled) {
 
-    // Reserve before emplace so per-warp Reg<T> members are constructed in
-    // their final storage location — defensive even though Reg<T> is
-    // movable, to keep the warps_[].pc_/active_ addresses stable for any
-    // future migration that makes WarpState non-movable.
+    // Reserve so each WarpState is constructed in its final storage.
     warps_.reserve(config.num_warps);
     for (uint32_t w = 0; w < config.num_warps; ++w) {
         warps_.emplace_back(config.instruction_buffer_depth);
@@ -169,18 +163,13 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     fetch_ = std::make_unique<FetchStage>(config.num_warps, warps_.data(),
                                           func_model.instruction_memory(),
                                           *branch_predictor_, stats);
-    // Wire the per-warp ECALL deactivation request; fetch registers it once
-    // at the front end's boundary and applies the registered copy (spec
-    // §4.2: the retiring warp may still win one more, doomed, fetch).
+    // Fetch registers the ECALL deactivation request at its boundary and applies the registered
+    // copy (spec §4.2: the retiring warp may still win one more, doomed, fetch).
     fetch_->set_deactivation_request(&deactivation_request_);
-    // Wire the per-warp instruction-buffer flush-request Wire so
-    // fetch.apply_redirect() defers the flush to the per-warp
-    // instr_buffer.commit() at the end of this tick (a hardware-faithful
-    // staged write, not a same-cycle committed-state mutation).
+    // A redirect's buffer flush is staged on this Wire and applied at the per-warp
+    // instr_buffer.commit() at the end of the tick.
     fetch_->set_instr_buffer_flush_request(&instr_buffer_flush_request_);
     decode_ = std::make_unique<DecodeStage>(warps_.data(), *fetch_);
-    // Wire decode into fetch so fetch.evaluate() can query
-    // decode->current_busy() and decode->current_pending_warp() directly.
     fetch_->set_decode(decode_.get());
     scheduler_ = std::make_unique<WarpScheduler>(
         config.num_warps, warps_.data(), func_model, stats,
@@ -194,17 +183,11 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     scheduler_->set_rr_launch_phase(config.rr_launch_phase);
 
     alu_ = std::make_unique<ALUUnit>(stats);
-    // Branch resolution lives in ALUUnit. The ALU asserts a
-    // COMBINATIONAL-backward redirect (next_redirect()) and clears
-    // branch_in_flight directly into the tracker's next_ for
-    // correctly-predicted branches; for mispredicts the ALU defers the
-    // clear and fetch does it (note_redirect_applied) when applying the
-    // redirect. Fetch registers the ALU's next_redirect() once at the front
-    // end's boundary (read at its own evaluate() — the back-to-front sweep
-    // runs the ALU first) and applies it the NEXT cycle; decode reads that
-    // registered copy (fetch_->current_redirect()), so the flush, the PC
-    // write and the staging-slot drops all land together, one cycle after
-    // the resolve (spec §4.2).
+    // Branch resolution lives in ALUUnit. A correctly predicted branch clears branch_in_flight
+    // in the tracker directly; a mispredict's clear is left to fetch (note_redirect_applied).
+    // Fetch registers the ALU's next_redirect() at its boundary and applies it the next cycle,
+    // and decode reads that registered copy, so the flush, the PC write and the staging-slot
+    // drops land together one cycle after the resolve (spec §4.2).
     alu_->set_branch_tracker(&branch_tracker_);
     alu_->set_branch_predictor(branch_predictor_.get());
     fetch_->set_alu(alu_.get());
@@ -244,17 +227,13 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
         self_node_ = std::make_unique<GbarSyncNode>(1);
     }
 #ifdef GPU_SIM_USE_DRAMSIM3
-    // A single-port DRAMSim3 backend stages its chunk pushes and per-tick
-    // pops on the TimingModel-owned cross-stage request FIFO; a splitter's
-    // channels carry their own.
+    // A port that is one DRAMSim3Memory uses the model-owned request FIFO; a splitter's
+    // channels and the soc link carry their own.
     if (auto* ds3 = dynamic_cast<DRAMSim3Memory*>(mem_if_)) {
         ds3->set_request_fifo(&dramsim3_request_fifo_);
     }
 #endif
-    // Wire the TimingModel-owned cross-stage response / write-ack FIFOs into
-    // the backend. Both backends route their completion path through these
-    // RegFifos (DRAMSim3 uses the same slots, surfacing CDC traversal
-    // latency).
+    // The port completes into the model-owned response and write-ack FIFOs.
     mem_if_->set_response_queues(&mem_responses_, &mem_write_acks_);
     gather_file_ = std::make_unique<LoadGatherBufferFile>(
         config.num_warps, stats, config.gather_entries);
@@ -271,14 +250,10 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
                                                    config.l1_bank_packing == "phased"
                                                        ? L1BankPacking::PHASED
                                                        : L1BankPacking::DYNAMIC);
-    // Sensitivity-study instrument: a non-zero ideal_ldst_latency_cycles
-    // substitutes a fixed-interval / fixed-latency black box for the whole
-    // global memory pipeline behind address generation. When it is present it
-    // takes CoalescingUnit's place in the tick sweep and CoalescingUnit never
-    // evaluates, so the coalescer, L1, MSHRs, and the backend see no LSU
-    // traffic (the copy engine still drives the backend directly). Both
-    // objects are constructed either way so the trace/snapshot readers keep a
-    // valid coalescer to query; an unevaluated CoalescingUnit reports idle.
+    // A non-zero ideal_ldst_latency_cycles replaces the global memory pipeline behind address
+    // generation with a fixed-interval, fixed-latency black box in CoalescingUnit's sweep
+    // position; the copy engine still drives the port. CoalescingUnit is built either way so
+    // the trace readers can query it; unevaluated, it reports idle.
     if (config.ideal_ldst_latency_cycles > 0) {
         ideal_ldst_ = std::make_unique<IdealLdstPath>(
             *ldst_, *gather_file_, config.ideal_ldst_latency_cycles,
@@ -290,26 +265,14 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     wb_arbiter_->add_source(mul_.get());
     wb_arbiter_->add_source(div_.get());
     wb_arbiter_->add_source(sfu_.get());
-    // TENSOR is NOT registered here -- the orchestrator never presents at the
-    // writeback arbiter at all (spec sec 4.6.1, 4.7); it is the sole TMEM
-    // writer and writes TMEM directly. TMEMRD (the one TMEM-adjacent op that
-    // DOES retire on the GPRF port) runs on the ALU and is already covered by
-    // the alu_ source above.
-    // The two LDST-typed writeback sources. Registration order encodes the
-    // single-winner priority when both present a result on the same cycle:
-    // the gather buffer (global loads) wins; the SharedMemoryUnit (shared
-    // loads) holds for one cycle (its consume_result is a pure read, so
-    // re-presenting next cycle is sound).
+    // TENSOR presents nothing at the arbiter (spec sec 4.6.1, 4.7); TMEMRD retires through the
+    // ALU source. Registration order is priority: the gather file (global loads) beats the
+    // SharedMemoryUnit, which re-presents next cycle (its consume_result() is a pure read).
     wb_arbiter_->add_source(gather_file_.get());
     wb_arbiter_->add_source(shared_mem_unit_.get());
 
-    // Pull-model + writeback-stall wiring. The opcoll->unit and
-    // scheduler->opcoll forward edges are REGISTERED: each consumer pulls
-    // the producer's committed current_output() inside its own evaluate(),
-    // so the tick-level dispatch/accept glue is gone. Every issue/execute
-    // stage also samples the WritebackArbiter's registered writeback
-    // stall (current_writeback_stalled()) at the top of its evaluate(). All back-pointers are nullptr-tolerant for unit
-    // tests that exercise a stage in isolation.
+    // Each unit pulls opcoll's committed current_output() (a REGISTERED forward edge) and reads
+    // the arbiter's registered writeback stall through its back-pointer (spec sec 4.7).
     alu_->set_operand_collector(opcoll_.get());
     alu_->set_writeback_arbiter(wb_arbiter_.get());
     alu_->set_sim_cycle(&cycle_);
@@ -339,44 +302,31 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     ldst_->set_operand_collector(opcoll_.get());
     ldst_->set_writeback_arbiter(wb_arbiter_.get());
     ldst_->set_sim_cycle(&cycle_);
-    // Wire the cross-stage addr-gen FIFO to both producer (LdStUnit) and
-    // consumer (CoalescingUnit). The FIFO is committed in
-    // commit_cross_stage_fifos() at the bottom of tick(), distinct from
-    // per-stage commit_all() calls.
+    // Global addr-gen FIFO: LdStUnit pushes, the coalescer (or the ideal path) pops.
     ldst_->set_addr_gen_fifo(&addr_gen_fifo_);
     coalescing_->set_addr_gen_fifo(&addr_gen_fifo_);
     if (ideal_ldst_) {
         ideal_ldst_->set_addr_gen_fifo(&addr_gen_fifo_);
         ideal_ldst_->set_sim_cycle(&cycle_);
     }
-    // Wire the shared-memory FIFO into the AGU (producer; selected by trace
-    // flag at the end of address generation) and into SharedMemoryUnit
-    // (consumer). Same ownership/commit convention as addr_gen_fifo_;
-    // committed in commit_cross_stage_fifos() (dedicated ungated pass).
+    // Shared-memory FIFO: the AGU pushes ops flagged shared at the end of address generation;
+    // SharedMemoryUnit pops.
     ldst_->set_shared_mem_fifo(&shared_mem_fifo_);
     shared_mem_unit_->set_shared_mem_fifo(&shared_mem_fifo_);
     shared_mem_unit_->set_ldst_unit(ldst_.get());
-    // The SharedMemoryUnit needs no writeback-arbiter back-pointer: it is
-    // exempt from the freeze domain (spec §4.7 / §5.7), so its commit() never
-    // reads current_writeback_stalled(). It is still registered as an arbiter
-    // SOURCE below (the arbiter pulls its current_has_result()).
-    // SMEM-streamer ownership handshake (spec sec 5.7), both directions
-    // REGISTERED committed-state reads -- evaluate order between the two
-    // units is therefore not constrained; the arbiter stays first in the
-    // sweep as before. TensorUnit reads SharedMemoryUnit's committed
-    // stream-port-busy state (a read-port occupant under dual-port banks;
-    // any in-flight access under single-port) before asserting the grant;
-    // SharedMemoryUnit reads TensorUnit's committed grant before popping a
-    // new SHLD (and, single-port only, any entry) from shared_mem_fifo_.
+    // No arbiter back-pointer: the SharedMemoryUnit is outside the freeze domain (spec §4.7,
+    // §5.7). It is an arbiter source, registered above.
+    // SMEM streamer ownership handshake (spec sec 5.7), REGISTERED both ways: TensorUnit reads
+    // the unit's committed stream-port-busy state before granting; SharedMemoryUnit reads the
+    // committed grant before popping a new SHLD (single-port banks: any entry). Only the
+    // same-cycle acquire wire orders their evaluates (tick()).
     tensor_->set_shared_memory_unit(shared_mem_unit_.get());
     shared_mem_unit_->set_tensor_unit(tensor_.get());
-    // Copy-engine WRITE-port grant (spec sec 5.7), the mirror image of the
-    // streamer handshake above: the engine reads the SharedMemoryUnit's
-    // committed write-port-busy state before asserting the grant; the
-    // SharedMemoryUnit reads the engine's committed grant (ORed with its
-    // same-cycle COMBINATIONAL acquire wire) before popping a new SHST. The
-    // engine also reads the streamer's committed grant, consulted only under
-    // single-port banks where the ordering is streamer > engine > SIMT.
+    // Copy-engine write-port grant (spec sec 5.7), the mirror of the streamer handshake: the
+    // engine reads the unit's committed write-port-busy state before granting; the unit reads
+    // the committed grant, ORed with the same-cycle acquire wire, before popping a new SHST.
+    // The engine reads the streamer grant only under single-port banks (streamer > engine >
+    // SIMT).
     copy_engine_->set_shared_memory_unit(shared_mem_unit_.get());
     copy_engine_->set_tensor_unit(tensor_.get());
     shared_mem_unit_->set_copy_engine(copy_engine_.get());
@@ -394,73 +344,43 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
     scheduler_->set_gather_entries(config.gather_entries);
     gather_file_->set_scoreboard(&scoreboard_);
     coalescing_->set_scoreboard(&scoreboard_);
-    // TENSOR-FIFO occupancy gate: the scheduler reads the tensor
-    // orchestrator's REGISTERED committed FIFO accessors, a direct clone of
-    // the LDST FIFO-occupancy gate (spec sec 4.3).
+    // Tensor- and copy-FIFO occupancy gates: the scheduler reads each unit's REGISTERED
+    // committed FIFO accessors (spec sec 4.3).
     scheduler_->set_tensor_unit(tensor_.get());
-    // COPY-FIFO occupancy gate: the scheduler reads the copy engine's
-    // REGISTERED committed FIFO accessors, a direct clone of the tensor gate
-    // (spec sec 4.3).
     scheduler_->set_copy_engine(copy_engine_.get());
-    // SHLD reserved-writeback path (sec 4.7): the scheduler reads the shared
-    // unit's completion count for the path-empty precondition, and both
-    // sides' logical clocks gate on the arbiter's stall wire. The fast-path
-    // issue->writeback distance is the pop distance derived below + the
-    // drain (BRAM latency + the fast LOAD's service count: WARP_SIZE /
-    // num_banks lane phases plus the read network's cut, spec sec 5.7) + the
-    // result-present edge (1). The scheduler and the unit read the same
-    // SharedMemoryUnit for the sec 5.7 store-path quiescence the barrier
-    // release and the TMMA/TMEMLD RAW gate consume.
+    // The scheduler reads the unit's completion count (SHLD reserved-writeback gate, spec sec
+    // 4.3) and its store-path quiescence (barrier release, TMMA/TMEMLD RAW gate, spec sec 5.7).
     scheduler_->set_shared_mem_unit(shared_mem_unit_.get());
     shared_mem_unit_->set_scheduler(scheduler_.get());
     {
         const uint32_t agen_beats = ldst_->current_addr_gen_beats();
-        // The SHLD reservation constants AS BUILT (spec sec 4.3): the
-        // issue stage derives them as if anchored at its act rank, two
-        // cycles after the evaluation cycle every other offset is anchored
-        // at, so the leading term is 2 where the fast path itself takes
-        // kIssuePathEdges (4) to the accept. The sum -- that 2 + the AGU's
-        // occupancy (the addr-gen beats plus the drain cycle of its two-rank
-        // walk, spec sec 5.1) + the push cycle + the scratchpad's admission
-        // (a pushed entry is head-visible the cycle after the push and
-        // poppable the cycle after that, spec sec 5.7) -- is 9 at the default
-        // geometry, and the reserved slot below is likewise two cycles
-        // before the undisturbed completion (14 against 16): every reserved
-        // load lands late, preempts, and counts smem_wb_reserved_late. The
-        // constants mirror the hardware's; do not re-anchor them here.
+        // SHLD pop distance and reserved slot (spec sec 4.3), mirroring POP_OFF_SHLD and
+        // WB_OFF_SHLD in rtl/core/issue_pkg.sv: pop = 2 + (agen beats + walk drain) + push +
+        // admission; slot = pop + BRAM latency + fast-load service (WARP_SIZE / banks + read
+        // network cut) + result present. The hardware anchors both at its act rank, two cycles
+        // after the evaluation, so the slot falls two cycles before the natural completion and
+        // reserved loads retire late (smem_wb_reserved_late). Do not re-anchor them here.
         const uint32_t smem_pop_offset = 2 + (agen_beats + 1) + 1 + 1;
         const uint32_t fast_load_service = WARP_SIZE / config.shared_mem_banks + 1;
-        // There is no hold margin and no hold (spec sec 4.3): a completion
-        // presents at its natural completion, two cycles after this slot,
-        // and preempts like any LDST-typed source; the slot still refuses
-        // any fixed op whose writeback would land on it.
+        // No hold (spec sec 4.3): a completion presents when it completes and preempts like any
+        // LDST-typed source; the slot still refuses a fixed op whose writeback would land on it.
         scheduler_->set_smem_wb_offset(
             smem_pop_offset + config.shared_mem_bram_latency_cycles +
                 fast_load_service + 1,
             smem_pop_offset);
     }
-    // Panic issue-inhibit (defect D2): the scheduler reads this
-    // COMBINATIONAL-backward Wire at the top of evaluate() and issues nothing
-    // on the cycle the top-of-tick panic observation drives it.
+    // The scheduler reads the panic issue inhibit at the top of evaluate() (spec sec 4.8).
     scheduler_->set_panic_issue_inhibit(&panic_issue_inhibit_);
 
-    // Same-warp TMEMRD hazard checker (tmem_hazard_tracker.h). OBSERVATION
-    // ONLY -- not a stage, not seeded/committed, and on no modelled edge. It
-    // is sized from config.tmem_rows so the clamp boundary it applies is the
-    // machine's, and back-pointed into the two stages that own the events it
-    // shadows: the scheduler records a TMMA/TMEMLD/TMEMZ's row set at issue
-    // (next to the outstanding-tensor increment) and checks a TMEMRD's row at
-    // issue; the tensor orchestrator retires that row set at completion (next
-    // to the decrement).
+    // TMEMRD hazard checker (tmem_hazard_tracker.h), sized from tmem_rows so its clamp boundary
+    // is the machine's.
     tmem_hazard_ = std::make_unique<TmemHazardTracker>(config.num_warps,
                                                        config.tmem_rows);
     scheduler_->set_tmem_hazard_tracker(tmem_hazard_.get());
     tensor_->set_tmem_hazard_tracker(tmem_hazard_.get());
 
-    // TENSOR boundary-capture trace (tensor_boundary_trace.h). OBSERVATION
-    // ONLY, like the hazard tracker above: not a stage, not seeded/committed,
-    // on no modelled edge. Constructed only when the flag supplied a path, so
-    // an ordinary run leaves TensorUnit's hooks looking at a null pointer.
+    // TENSOR boundary-capture trace (tensor_boundary_trace.h), built only when its flag gives a
+    // path.
     if (trace_options_.tensor_boundary_enabled()) {
         TensorBoundaryTraceConfig boundary_config;
         boundary_config.array_dim = config.tensor_array_dim;
@@ -474,13 +394,9 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
         tensor_->set_boundary_trace(tensor_boundary_trace_.get());
     }
 
-    // MEMORY boundary-capture trace (memory_boundary_trace.h). Same
-    // observation-only standing as the tensor capture above, and an entirely
-    // independent stream: enabling one has no effect on the other's output.
-    // The back-pointer goes into the memory interface because every producer
-    // of this boundary -- the L1's miss and write-buffer paths, and the copy
-    // engine's id-range client share (spec sec 5.3.4) -- drives it through
-    // that one surface.
+    // MEMORY boundary-capture trace (memory_boundary_trace.h), independent of the other
+    // streams. Its back-pointer goes into the port, the one surface every producer drives: the
+    // L1's miss and write-buffer paths and the copy engine's id-range share (spec sec 5.3.4).
     if (trace_options_.memory_boundary_enabled()) {
         MemoryBoundaryTraceConfig boundary_config;
         boundary_config.num_mshrs = config.num_mshrs;
@@ -495,13 +411,10 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
         mem_if_->set_boundary_trace(memory_boundary_trace_.get());
     }
 
-    // COPY boundary-capture trace (copy_boundary_trace.h). The third
-    // independent stream, observation-only on the same terms as the two above.
-    // The engine's share of the external-memory transport is captured by the
-    // MEMORY stream under ids >= num_mshrs and is not duplicated here; what
-    // this stream adds is the row-7 accept, the AGU's line issues (which carry
-    // those same ids, and so join the two streams), the row-25 write-port
-    // handshake, and the row-26 completion.
+    // COPY boundary-capture trace (copy_boundary_trace.h). The engine's memory traffic is in
+    // the MEMORY stream (ids >= num_mshrs); this stream adds the command accept, the AGU's line
+    // issues (carrying those ids, which join the two streams), the write-port handshake and
+    // the completion.
     if (trace_options_.copy_boundary_enabled()) {
         CopyBoundaryTraceConfig boundary_config;
         boundary_config.copy_fifo_depth = config.copy_fifo_depth;
@@ -517,12 +430,9 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
         copy_engine_->set_boundary_trace(copy_boundary_trace_.get());
     }
 
-    // ISSUE/WRITEBACK boundary-capture trace (issue_boundary_trace.h). The
-    // fourth independent stream, observation-only on the same terms as the
-    // three above. Two producers share one writer: the OperandCollector
-    // stages the ISSUE record inside its stall-gated commit, and the
-    // WritebackArbiter -- which owns the per-cycle staging window from sweep
-    // position #1 -- stages WB / WB_STALL and flushes in its ungated commit.
+    // ISSUE/WRITEBACK boundary-capture trace (issue_boundary_trace.h): the OperandCollector
+    // stages ISSUE in its stall-gated commit; the WritebackArbiter, first in the sweep, opens
+    // the cycle's window, stages WB / WB_STALL and flushes in its ungated commit.
     if (trace_options_.issue_boundary_enabled()) {
         IssueBoundaryTraceConfig boundary_config;
         boundary_config.num_warps = config.num_warps;
@@ -543,18 +453,12 @@ TimingModel::TimingModel(const SimConfig& config, FunctionalModel& func_model, S
 
     panic_ = std::make_unique<PanicController>(config.num_warps, warps_.data(),
                                                func_model, stats_);
-    // Wire the drained-query callable into the panic controller. The
-    // callable reads only committed (current_*) accessors on each unit /
-    // opcoll / ldst / wb_arbiter.
+    // The drained query reads committed accessors only.
     panic_->set_drained_query([this]() { return execution_units_drained(); });
 
-    // The scheduler holds raw pointers to the scoreboard, the branch
-    // tracker, and the LdSt unit. evaluate() reads current_pending() /
-    // current_in_flight() for issue hazards and the LdSt unit's REGISTERED
-    // FIFO-occupancy accessors for the LDST issue gate. Unit availability
-    // is scheduler-side bookkeeping (unit_busy_ countdowns + the writeback
-    // bitmap); the writeback stall holds a load-preempted result, so no
-    // execution-unit pointers are wired here.
+    // The scheduler reads the scoreboard and branch tracker for issue hazards and the LdSt
+    // unit's REGISTERED FIFO-occupancy accessors for the LDST gate. Unit availability is
+    // scheduler-side bookkeeping (unit_busy_ countdowns, the writeback bitmap).
     scheduler_->set_dependencies(&scoreboard_, &branch_tracker_, ldst_.get());
 
     warp_trace_slices_.resize(config.num_warps);
@@ -606,11 +510,6 @@ void TimingModel::initialize_trace_writer() {
 }
 
 bool TimingModel::tensor_counters_drained() const {
-    // A same-cycle race window exists between the scheduler incrementing a
-    // warp's outstanding-tensor counter at issue and the op actually landing
-    // in tensor_'s FIFO (opcoll->unit is a REGISTERED forward edge, so
-    // accept() lags issue by a cycle) -- so tensor_->current_busy() (FIFO
-    // non-empty) alone is NOT a sufficient drain check during that window.
     for (uint32_t w = 0; w < config_.num_warps; ++w) {
         if (scoreboard_.current_outstanding_tensor(w) != 0) return false;
     }
@@ -618,10 +517,6 @@ bool TimingModel::tensor_counters_drained() const {
 }
 
 bool TimingModel::copy_counters_drained() const {
-    // Same race window as tensor_counters_drained(): the scheduler increments
-    // a warp's outstanding-copy counter at CPASYNC issue, but opcoll->engine
-    // is a REGISTERED forward edge, so accept() (and therefore the command
-    // FIFO's non-emptiness) lags issue by a cycle.
     for (uint32_t w = 0; w < config_.num_warps; ++w) {
         if (scoreboard_.current_outstanding_copy(w) != 0) return false;
     }
@@ -653,57 +548,28 @@ bool TimingModel::execution_units_drained() const {
 }
 
 void TimingModel::commit_cross_stage_fifos() {
-    // Apply pop-then-push atomically on cross-stage FIFOs (peers of the
-    // producer/consumer stages, not members of either). Ungated by design —
-    // the FIFO's clock-enable semantics live at the producer's evaluate-time
-    // stage_push gating (the RTL wr_en && !stall AND-gate), not at the FIFO
-    // commit.
+    // Pop-then-push, atomic. Ungated: a producer that must hold does so when it stages the
+    // push in evaluate() (the RTL's wr_en && !stall), not here.
     addr_gen_fifo_.commit();
-    // SECOND cross-stage AGU FIFO -- the shared-memory path. Same commit
-    // discipline as addr_gen_fifo_; producer (LdStUnit) gates its push on the
-    // registered stall it sampled, consumer (SharedMemoryUnit) stages pops
-    // unconditionally on its pop decision. On a frozen cycle the producer's
-    // commit_all() is gated so it re-stages the push next cycle; this FIFO
-    // commit is ungated and applies any staged pop, draining normally.
+    // The shared-memory path: LdStUnit pushes and SharedMemoryUnit pops, neither of them in the
+    // freeze domain (spec §4.7).
     shared_mem_fifo_.commit();
-    // Cross-stage memory completion FIFOs. FixedLatencyMemory stages pushes
-    // from its evaluate-time response drain; cache.handle_responses stages
-    // pops earlier in the same tick. The pop-then-push atomicity here lets
-    // a same-tick produce-and-consume resolve cleanly (the cache reads
-    // start-of-cycle current_, so it never observes the same-tick push as
-    // available — the FIFO presents the natural one-cycle latency).
+    // Memory completions: the port stages pushes in its evaluate; the cache and the copy engine
+    // stage pops against the committed front, so a push is visible one cycle later.
     mem_responses_.commit();
     mem_write_acks_.commit();
-    // Cross-stage / CDC request FIFO between the DRAMSim3 fabric-clock and
-    // DRAM-clock halves. The fabric half staged chunk pushes (up to
-    // chunks_per_line per submit); the DRAM half staged per-tick pops (up
-    // to ticks_per_fabric_ pops via the pops_ counter). Both apply
-    // atomically here at the fabric-cycle boundary, presenting the
-    // documented one-fabric-cycle traversal latency. A no-op when the
-    // fixed-latency backend is active (no producer / no consumer touches
-    // the slot).
+    // DRAMSim3 request FIFO: fabric-half pushes and DRAM-half pops apply at the fabric-cycle
+    // boundary, one fabric cycle of CDC traversal. A no-op unless the port is one
+    // DRAMSim3Memory.
     dramsim3_request_fifo_.commit();
 }
 
 void TimingModel::discard_writeback_results() {
-    // consume_result() on the fixed-latency units (ALU/MUL/SFU) is a pure
-    // read — both writeback ranks are plain double-buffered pipeline registers
-    // that self-clear: the panic-path evaluate() assigns the result rank fresh
-    // ({valid:false} when idle) and stages the skid rank from the result
-    // rank's committed value, and commit() flips both, so a stale entry drains
-    // out of the pair within two panic cycles with no explicit discard. The
-    // arbiter's flush() at panic entry cleared its registered stall and the
-    // arbiter never evaluates in the panic branch, so no unit's commit is
-    // frozen here and the drain always converges.
-    //
-    // The gather buffer, the divide unit, and the SharedMemoryUnit DO retain
-    // state (their result_buffer_ / completion slot do not self-clear), so
-    // each must be drained here. Each consume_result() stages a
-    // release/pop/drain via a backward wire that the source's commit() (run
-    // later this panic tick) applies, so one entry drains per panic cycle --
-    // and the wb_arbiter does not run in the panic branch, so nothing else
-    // consumes them. current_has_result() is committed state, so the drain
-    // converges.
+    // ALU / MUL / SFU need no discard: their result and skid ranks self-clear within two panic
+    // cycles, and nothing freezes them (the arbiter, flushed at panic entry, does not run in
+    // this branch). The gather file, divide unit and SharedMemoryUnit hold a result until it
+    // is consumed, so drain one entry per panic cycle from each: consume_result() stages the
+    // release that the source's commit() applies later this tick.
     if (gather_file_->current_has_result()) {
         gather_file_->consume_result();
     }
@@ -728,48 +594,29 @@ bool TimingModel::tick() {
     cycle_++;
     stats_.total_cycles = cycle_;
 
-    // The single-SM grid join: the grant standing at the pin this cycle is
-    // consumed before anything evaluates, exactly where the lockstep machine
-    // consumes its node's (multi_sm_machine.cpp step 1).
+    // The single-SM grid join: the grant standing at the pin is consumed before anything
+    // evaluates, as MultiSmMachine consumes its node's grant before ticking an SM.
     consume_self_gbar_release();
 
-    // MEMORY boundary capture: open the cycle's staging window. The memory
-    // ordering unit is never frozen by the writeback stall, so this cycle
-    // number is the record's own time base -- the stream has no logical clock
-    // and no STALL analogue (schema sec 4.6).
+    // MEMORY boundary capture: open the cycle's staging window. The memory ordering unit is
+    // never frozen, so the cycle number is the record's time base: the stream has no logical
+    // clock and no STALL record (trace_and_perf_counters.md sec 4.6).
     if (memory_boundary_trace_) {
         memory_boundary_trace_->begin(cycle_);
         memory_boundary_trace_->begin_cycle(cycle_);
     }
 
-    // Per-warp ECALL deactivation Wire — top-of-tick de-assert
-    // (next_redirect_ convention). On a stalled re-evaluation the wire
-    // re-asserts when the ECALL path re-fires below; on cycles with no
-    // ECALL retirement it stays de-asserted and the copy fetch registers
-    // of it is clear.
+    // The one-tick Wires, cleared before anything drives them this tick.
     deactivation_request_.reset();
-    // Per-warp instruction-buffer flush-request Wire — top-of-tick
-    // de-assert. FetchStage::apply_redirect() drives bits during its
-    // evaluate(); the per-warp instr_buffer.commit() at the end of this
-    // tick reads the value. On a tick with no redirect the wire stays
-    // de-asserted and every per-warp commit is a normal
-    // apply-staged-ops path.
     instr_buffer_flush_request_.reset();
-    // Panic issue-inhibit Wire (defect D2) — top-of-tick de-assert. Driven
-    // below by the top-of-tick panic observation on the cycle a fault fires the
-    // trigger; read by scheduler.evaluate() the same tick. Reset here so a tick
-    // with no trigger leaves it inert.
     panic_issue_inhibit_.reset();
 
     for (uint32_t w = 0; w < config_.num_warps; ++w) {
         if (warps_[w].active_.current()) {
             stats_.warp_cycles_active[w]++;
         }
-        // Observation-only peak of the per-warp outstanding-tensor counter
-        // (Stats::tensor_outstanding_peak). Sampled from COMMITTED scoreboard
-        // state at the top of the tick, before any of this cycle's issues or
-        // completions stage into next_, so it never double-counts on a
-        // writeback-stall re-evaluation.
+        // Stats::tensor_outstanding_peak, sampled from committed scoreboard state before this
+        // cycle's issues and completions stage.
         const uint64_t outstanding = scoreboard_.current_outstanding_tensor(w);
         if (outstanding > stats_.tensor_outstanding_peak) {
             stats_.tensor_outstanding_peak = outstanding;
@@ -777,55 +624,29 @@ bool TimingModel::tick() {
     }
 
     if (panic_->is_active()) {
-        // Seed the gather buffer's double-buffered fill presentation
-        // (next_buffers_ = current_buffers_) before evaluate() applies a
-        // claim or cache.evaluate() deposits a FILL. The cache and memory
-        // backends do not need a seed phase here: their PulseReg<T> cmd /
-        // request slots reset to T{} as part of PulseReg::commit() at the
-        // end of each tick, so a cycle on which the producer is silent
-        // latches T{} into current_ automatically.
+        // The cache and the port need no seed: their PulseReg slots clear at commit.
         gather_file_->seed_next();
-        // Seed coalescing's durable Reg state.
         coalescing_->seed_next();
         if (ideal_ldst_) ideal_ldst_->seed_next();
-        // Seed per-warp pc_ / active_ Regs. panic_->evaluate()'s step 3
-        // will set_next(false) for every warp; absent that write, seed
-        // copies current_ forward unchanged.
+        // panic_->evaluate() deactivates every warp; seed carries the rest forward.
         for (auto& warp : warps_) {
             warp.seed_next();
         }
-        // Seed the panic FSM's Regs so evaluate() reads start-of-cycle
-        // committed state and stages transitions via set_next() /
-        // next_mut() onto seeded next_ slots.
         panic_->seed_next();
-        // Seed the scoreboard: tensor completions continue during the
-        // panic drain (tensor_->commit() below stages
-        // decrement_outstanding_tensor into the scoreboard's next_ slot),
-        // and the drain check (execution_units_drained ->
-        // tensor_counters_drained) reads COMMITTED counters. Without this
-        // seed/commit pair the staged decrements never latch, the drain
-        // check keeps seeing stale outstanding counts, and every
-        // tensor-outstanding panic waits out the full MAX_DRAIN_CYCLES
-        // escape hatch instead of detecting quiescence.
+        // Tensor completions continue during the drain and stage counter decrements, which the
+        // drain check reads committed; without this seed/commit pair a drain with a tensor op
+        // outstanding would wait out MAX_DRAIN_CYCLES.
         scoreboard_.seed_next();
-        // Apply any deferred claim before cache evaluates so that
-        // FILL/secondary writes deposited this cycle observe the
-        // freshly-applied claim metadata. In the panic path this is a no-op
-        // when the prior cycle's coalescing flushed.
+        // Apply any deferred claim before the cache deposits FILL / secondary writes.
         gather_file_->evaluate();
         cache_->evaluate();
-        // PanicController queries the wired drained_query_ callable inside
-        // evaluate(). The callable composes execution_units_drained() from
-        // committed-state accessors.
         panic_->evaluate();
 
         alu_->evaluate();
         mul_->evaluate();
-        // The copy engine evaluates BEFORE both the TensorUnit and the
-        // SharedMemoryUnit for the same reason the TensorUnit does: it is the
-        // backward producer of the same-cycle SMEM write-port acquire wire
-        // (next_smem_write_acquire, spec sec 5.7) that the SharedMemoryUnit's
-        // store-pop gate reads. Its other inputs are committed reads.
+        // The copy engine, then TensorUnit, evaluate before SharedMemoryUnit: they drive the
+        // same-cycle acquire wires (next_smem_write_acquire, next_smem_acquire; spec sec 5.7)
+        // its pop gates read.
         copy_engine_->evaluate();
         tensor_->evaluate();
         div_->evaluate();
@@ -835,13 +656,8 @@ bool TimingModel::tick() {
         // The idealized path stands in CoalescingUnit's exact sweep
         // position when it is present; the real coalescer never evaluates.
         if (ideal_ldst_) ideal_ldst_->evaluate(); else coalescing_->evaluate();
-        // Stage split for the DRAMSim3 backend — fabric-clock half first
-        // (drains the request PulseRegs, stages chunk pushes on the
-        // cross-stage request_fifo_), then DRAM-clock half (ClockTick loop;
-        // stages per-tick pops and completion pushes). FixedLatencyMemory
-        // does all work in the fabric half; evaluate_dram is a no-op.
-        // Sequenced before drain_write_buffer to preserve the memory-ordering
-        // carve-out.
+        // The port's fabric-clock half, then its DRAM-clock half (a no-op for a single-clock
+        // backend), then the write-buffer drain: the normal branch's memory order.
         mem_if_->evaluate_fabric();
         mem_if_->evaluate_dram();
         cache_->drain_write_buffer();
@@ -860,44 +676,23 @@ bool TimingModel::tick() {
         cache_->commit();
         mem_if_->commit();
         gather_file_->commit();
-        // Latch the scoreboard AFTER tensor_->commit() (which stages this
-        // cycle's completion decrement), mirroring the non-panic commit
-        // order, so the next panic tick's drain check reads the decremented
-        // committed counters. The wb_arbiter's stall wire was reset by its
-        // flush() at panic entry and the arbiter never evaluates in this
-        // branch, so tensor completions are never stall-frozen here.
+        // After tensor_->commit(), so the next tick's drain check reads this cycle's decrements.
+        // Nothing is stall-frozen here: the arbiter was flushed at panic entry and does not run.
         scoreboard_.commit();
-        // Latch the panic FSM's Regs. Ungated by design — the panic flow
-        // runs independently of the writeback-stall gate. Sequenced before
-        // record_cycle_trace(false) below so the post-commit snapshot reads
-        // the freshly-latched is_active() / step() / panic_warp() /
-        // panic_pc() values.
+        // Ungated, and before record_cycle_trace() so the snapshot sees the latched panic state.
         panic_->commit();
-        // Apply per-warp instr_buffer staged ops (rare in panic path —
-        // decode/scheduler typically idle — but kept for consistency with
-        // the non-panic commit phase). Honor a same-tick flush request from
-        // fetch.apply_redirect(). fetch.evaluate() does not run in the
-        // panic branch, so the wire is always de-asserted here — but the
-        // parameterized call shape matches the non-panic branch for
-        // discipline. Also commit per-warp pc_ / active_. In the panic flow
-        // pc_ never changes (fetch does not run), so its commit is
-        // idempotent; active_ flips false at step 3 and that flip is
-        // visible to the post-commit snapshot below.
+        // Per-warp commit in the normal branch's shape; fetch does not run here, so no flush
+        // request is driven and pc_ holds. active_ flips when the controller deactivates.
         const auto& flush_bits_panic = instr_buffer_flush_request_.value();
         for (uint32_t w = 0; w < config_.num_warps; ++w) {
             warps_[w].instr_buffer.commit(flush_bits_panic[w]);
             warps_[w].commit();
         }
-        // Ungated cross-stage FIFO commit pass. In the panic branch
-        // ldst_->evaluate / coalescing_->evaluate still run and may stage
-        // push/pop intents (the drain semantics rely on this —
-        // execution_units_drained() polls FIFO empty), so this pass applies
-        // them every panic-branch tick.
+        // ldst and the coalescer still stage pushes and pops here; the drain polls the FIFOs
+        // empty.
         commit_cross_stage_fifos();
 
-        // Close the MEMORY boundary capture's staging window. The panic branch
-        // still runs the whole memory ordering unit, so its cycles are
-        // captured like any other.
+        // The panic branch runs the whole memory ordering unit, so its cycles are captured too.
         if (memory_boundary_trace_) memory_boundary_trace_->commit_cycle();
 
         record_cycle_trace(false);
@@ -915,27 +710,10 @@ bool TimingModel::tick() {
     const bool frozen_tick = wb_arbiter_->current_writeback_stalled();
 
     scoreboard_.seed_next();
-    // REGISTERED branch-shadow tracker: seed next_ from current_ so
-    // unmodified slots carry forward; scheduler.evaluate() reads current_
-    // (via tracker.current_in_flight) and may write next_
-    // (note_branch_issued on issue), alu.evaluate() may write next_
-    // (note_resolved_correctly on correct-prediction resolve),
-    // fetch.evaluate() may write next_ (note_redirect_applied on
-    // mispredict-redirect apply), and tracker.commit() flips at end-of-cycle
-    // alongside scoreboard_.commit().
     branch_tracker_.seed_next();
 
-    // Explicit double-buffering for the issue/execute stages. seed_next()
-    // copies each stage's internal carry-forward fields current_* -> next_*
-    // before any evaluate() runs, making the "next_* == current_* on entry
-    // to evaluate()" precondition explicit and unconditional. The writeback
-    // stall relies on it to genuinely freeze a stalled stage. Units with no
-    // carry-forward state (ALUUnit) have an empty body. WarpScheduler is in
-    // the set — every in-place-mutated scheduler register (rr_pointer_,
-    // unit_busy_, bitmap_head_, writeback_bitmap_)
-    // is a Reg<T> whose mutation in evaluate() applies to next_. On a
-    // writeback-stall cycle evaluate() early-returns and commit_all() is
-    // gated, so seed_next() re-runs idempotently next tick.
+    // Issue/execute stages seed before any evaluate(). A frozen stage returns early from
+    // evaluate() and skips its commit, so the next tick's seed re-runs idempotently.
     scheduler_->seed_next();
     opcoll_->seed_next();
     alu_->seed_next();
@@ -947,66 +725,31 @@ bool TimingModel::tick() {
     ldst_->seed_next();
     shared_mem_unit_->seed_next();
 
-    // Explicit double-buffering for the DecodeStage pending slot.
-    // seed_next() copies current_pending_ -> next_pending_ so the
-    // cross-stage accessors (current_busy / current_pending_warp /
-    // pending_entry) return genuinely committed state, making the
-    // fetch->decode READY/STALL edge sweep-order-independent. FetchStage
-    // already exposes only committed state via its current_output_
-    // double-buffered register, so it needs no seed_next() of its own.
+    // Decode's pending slot is committed state to fetch's READY/STALL read; fetch exposes only
+    // its committed output register and needs no seed.
     decode_->seed_next();
 
-    // Seed the gather buffer's double-buffered fill presentation.
-    // seed_next() copies current_buffers_ -> next_buffers_ so the cache's
-    // per-cycle FILL/secondary/HIT try_write() calls accumulate onto
-    // committed state and consume_result() is a pure read of
-    // current_buffers_. This makes the cache -> gather -> wb_arbiter
-    // forward edge a REGISTERED edge whose result is independent of
-    // wb_arbiter's sweep position. Unlike the issue/execute stages above,
-    // the gather buffer is NOT frozen by the writeback stall — it
-    // seed_next()s and commit()s every cycle.
+    // The gather file seeds and commits every cycle (it is not frozen): the cache's writes
+    // accumulate onto committed state and consume_result() is a pure read, so the
+    // cache -> gather -> arbiter edge is REGISTERED whatever the arbiter's sweep position.
     gather_file_->seed_next();
-    // Seed per-warp pc_ / active_ so unmodified warps carry their committed
-    // value forward. Fetch is the sole writer of pc_ (and writes only for
-    // the one warp it picks); active_ is written by the ECALL-retirement
-    // block below for the one retiring warp. Warps not touched this cycle
-    // latch current_ -> next_ via seed, so their commit() at end-of-tick is
-    // a no-op identity flip.
+    // Fetch writes pc_ for the warp it picks and ECALL retirement writes active_ for the
+    // retiring warp; every other warp carries forward.
     for (auto& warp : warps_) {
         warp.seed_next();
     }
-    // CoalescingUnit's durable fields (slots_, senior_sel_, cmd_in_flight_)
-    // are Reg<T>; seed_next() copies current_ -> next_ for evaluate()'s
-    // in-place mutation. WritebackArbiter::entry_ is also Reg<T> but evaluate()
-    // unconditionally writes next_ (set_next(nullopt) at the top), so the
-    // post-commit equality suffices and it needs no explicit seed_next.
+    // WritebackArbiter needs no seed: its evaluate() writes entry_ unconditionally.
     coalescing_->seed_next();
     if (ideal_ldst_) ideal_ldst_->seed_next();
 
-    // Seed the panic FSM's Regs even on the non-panic branch, so the
-    // subsequent trigger() call (below) stages onto a freshly-seeded next_
-    // slot. Without the seed, set_next() still works (trigger writes all
-    // explicitly), but a same-tick commit_all() pairing would drift next_
-    // from current_ across cycles in which panic stays inactive. seed_all()
-    // is idempotent.
+    // Seeded on this branch too, so a trigger stages onto next_ == current_.
     panic_->seed_next();
 
-    // Functional-panic observation (spec §4.8, contract §1). EVERY fault now
-    // registers inside FunctionalModel::execute() at issue: a uniform-only op
-    // under a partial mask (cause 0x3), a non-uniform JALR (0x4), a divergent
-    // branch past the stack depth (0x5), a divergent branch with no armed
-    // SETRPC (0x6), or an EBREAK (r31-lane-0 cause). Each latches
-    // FunctionalModel::is_panicked() but does NOT retire the offending warp.
-    // Without observing it here the timing pipeline would spin forever on a
-    // never-retired warp (run(0) never returns). This is a REGISTERED
-    // observation: the fault was latched during last cycle's scheduler issue,
-    // behind the branch-shadow issue gate, so it is provably on the committed
-    // path — a wrong-path EBREAK never reaches issue and so never latches.
-    // trigger_functional() drains and halts (STATUS.DONE/STATUS.PANIC),
-    // preserving the already-latched cause. On the same cycle, drive
-    // panic_issue_inhibit_ so scheduler.evaluate() (later in this tick) issues
-    // nothing — closing the boundary-cycle commit window (defect D2) — and arm
-    // pending_panic_flush_ so the commit-phase cascade flushes the pipeline.
+    // Functional-panic observation (spec §4.8.4). Every fault registers in
+    // FunctionalModel::execute() at issue without retiring the warp, and is observed here a
+    // cycle later; issue sits behind the branch shadow, so a latched fault is on the committed
+    // path. The trigger drives panic_issue_inhibit_ so this tick issues nothing, and arms
+    // pending_panic_flush_ for the commit-phase cascade.
     bool panic_triggered_this_tick = false;
     if (!panic_->is_active() && func_model_.is_panicked()) {
         panic_->trigger_functional(func_model_.panic_warp(),
@@ -1017,176 +760,64 @@ bool TimingModel::tick() {
         panic_triggered_this_tick = true;
     }
 
-    // -------------------------------------------------------------------
-    // Tick discipline. See resources/timing_discipline.md for the full
-    // contract.
-    //
-    // Each non-panic tick has three phases:
-    //
-    // 1. seed phase. Every RegisteredStage's `seed_next()` (or
-    //    `seed_all()`) copies committed `current_*` slots into staged
-    //    `next_*` slots so that evaluate() reads a coherent start-of-cycle
-    //    snapshot. Driven near the top of tick() for scoreboard,
-    //    branch_tracker, opcoll, the six units, decode, scheduler,
-    //    coalescing, panic, gather_file, each per-warp WarpState, and the
-    //    cross-stage RegFifo peers.
-    //
-    // 2. evaluate phase. BACK-TO-FRONT pipeline order: every
-    //    combinational-backward producer is placed ahead of its consumer,
-    //    and every REGISTERED forward edge reads committed (current_*)
-    //    state. Order:
-    //      wb_arbiter
-    //      gather_file
-    //      {cache.evaluate -> mem_if.evaluate -> cache.drain_write_buffer}
-    //      coalescing
-    //      alu / mul / div / sfu / ldst
-    //      opcoll
-    //      fetch
-    //      decode
-    //      scheduler
-    //    Two amendments to the literal back-to-front tail:
-    //      * fetch.evaluate() runs BEFORE scheduler.evaluate() (a
-    //        documented ordering carve-out). The scheduler's evaluate()
-    //        stages an instr_buffer.stage_pop(); the pop applies at the
-    //        per-warp instr_buffer.commit() at the end of this tick.
-    //        fetch's will_be_full check reads COMMITTED occupancy
-    //        (start-of-cycle) and so does NOT credit a same-cycle pop.
-    //        fetch-before-scheduler is preserved for sweep-order stability.
-    //      * the execution units evaluate BEFORE fetch/decode/scheduler.
-    //        Required so the combinational ALU->fetch/decode redirect works
-    //        (ALU resolves before the frontend reads the redirect).
-    //    The cache/mem_if/drain_write_buffer triple stays one ordering unit
-    //    — its internal order is preserved. A SYSTEM/ECALL retirement step
-    //    runs between opcoll.evaluate and fetch.evaluate.
-    //
-    // 3. commit phase. Every stage flips its next_* into current_*, except
-    //    the issue/execute stages (the six units, opcoll, scheduler) which
-    //    self-gate their commit() on the freeze sample each took at the top
-    //    of its own evaluate() — a frozen stage skips the flip and holds.
-    //    Cross-stage RegFifos commit via commit_cross_stage_fifos().
-    //    PanicController and the per-warp WarpStates also commit here. No
-    //    stage reads another's committed state inside commit(), so commit
-    //    order is for traceability only.
-    // -------------------------------------------------------------------
+    // Evaluate back to front (resources/timing_discipline.md): every combinational-backward
+    // producer runs before its consumer; REGISTERED edges read current_*. The units run before
+    // the front end so the ALU's redirect is driven before fetch samples it; fetch runs before
+    // the scheduler so its fullness check sees committed buffer occupancy, not the same-cycle
+    // pop. Freeze-domain stages self-gate commit() on the stall sample they took in evaluate()
+    // (spec sec 4.7); no commit() reads another stage's state, so commit order is free.
 
-    // wb_arbiter first — two reasons, neither of them the writeback stall
-    // (which is REGISTERED out of the arbiter and consumed a cycle later, so
-    // its readers do not care where the arbiter runs): it drives the
-    // combinational-backward next_busy() the panic controller's drained query
-    // reads, and it owns the ISSUE/WRITEBACK boundary-capture window that the
-    // OperandCollector's commit stages into. It reads each source's committed
-    // current_has_result() and consume_result() is a pure read of committed
-    // state — the gather buffer's release is staged into next_release_ and
-    // applied at gather_file.commit() — so the arbiter's position relative to
-    // cache/gather_file is irrelevant.
+    // The arbiter runs first: it drives the combinational next_busy() the panic controller's
+    // drained query reads, and opens the ISSUE/WRITEBACK capture window the collector's commit
+    // stages into. Its reads are committed state and its stall is REGISTERED, so its position
+    // matters to nothing else.
     wb_arbiter_->evaluate();
 
-    // Apply deferred claim from prior cycle before cache evaluates.
-    // gather_file.evaluate() consumes current_claim_request_ (latched at
-    // last cycle's commit), setting buf.busy and metadata so that any
-    // same-cycle FILL/secondary write into this buffer sees correct state.
+    // Apply last cycle's latched claim before the cache's same-cycle FILL / secondary writes.
     gather_file_->evaluate();
 
-    // Memory ordering unit: cache.evaluate -> mem_if.evaluate_fabric ->
-    // mem_if.evaluate_dram -> cache.drain_write_buffer kept contiguous in
-    // their relative order. cache.evaluate asserts the
-    // combinational-backward next_cmd_ready signal that coalescing reads
-    // below for the valid/ready cmd handshake, so the quadruple runs
-    // ahead of coalescing. (next_stalled / next_stall_reason are cache
-    // sibling Wires retained for trace classification — not consulted by
-    // coalescing's handshake.)
-    //
-    // mem_if.evaluate splits into a fabric-clock half and a DRAM-clock
-    // half. Fabric half drains the PulseReg<PendingMemoryRequest> request
-    // slots and stages chunk pushes onto the TimingModel-owned
-    // dramsim3_request_fifo_; DRAM half walks the phase_/ClockTick loop,
-    // stages per-tick pops on the FIFO, and stages completion pushes onto
-    // mem_responses_ / mem_write_acks_. The fabric->DRAM sweep ordering,
-    // combined with the cross-stage RegFifo committed at end-of-tick, gives
-    // the natural one-fabric-cycle CDC traversal latency.
-    // FixedLatencyMemory leaves evaluate_dram a no-op (single-clock backend).
+    // Memory ordering unit, contiguous in this branch: cache.evaluate (drives the combinational
+    // next_cmd_ready the coalescer reads), the port's fabric then DRAM half, the write-buffer
+    // drain. Fabric before DRAM plus the end-of-tick FIFO commit gives one fabric cycle of CDC
+    // traversal. The cache's next_stalled / next_stall_reason feed only trace classification.
     cache_->evaluate();
     mem_if_->evaluate_fabric();
     mem_if_->evaluate_dram();
     cache_->drain_write_buffer();
 
-    // Coalescing reads cache's combinational next_cmd_ready (the
-    // valid/ready cmd handshake asserted by cache.evaluate above) and
-    // committed LDST FIFO occupancy. cache.evaluate() already deposited
-    // any FILL into the gather buffer (FILL has port priority); HIT
-    // writes staged here stall one cycle if FILL won the port this
-    // cycle. Producer-side retry on !next_cmd_ready lives entirely in
-    // coalescing's own (slots_, senior_sel_, cmd_in_flight_) state.
-    //
-    // The idealized global load/store path, when configured, stands in this
-    // exact sweep position and the real coalescer never evaluates — so it
-    // inherits the same relationship to the gather buffer's claim-apply
-    // (position #2) and to the writeback arbiter that the coalescer has.
+    // The coalescer reads next_cmd_ready and committed LDST FIFO occupancy; its HIT writes
+    // stall a cycle when a FILL the cache deposited above won the gather port. The ideal path,
+    // when configured, takes this position instead.
     if (ideal_ldst_) ideal_ldst_->evaluate(); else coalescing_->evaluate();
 
-    // The copy engine evaluates AFTER the cache / memory-interface carve-out
-    // above -- so it observes the cache's claim on the shared read-request
-    // slot and this cycle's committed responses (spec sec 5.3.4) -- and
-    // BEFORE both the TensorUnit and the SharedMemoryUnit, so its
-    // combinational-backward write-port acquire wire (next_smem_write_acquire,
-    // spec sec 5.7) is driven before its consumer reads it. It also reads the
-    // TensorUnit's committed read-port grant (single-port fallback ordering
-    // streamer > engine > SIMT), a REGISTERED read that constrains nothing.
+    // The copy engine runs after the memory ordering unit, so it sees the cache's claim on the
+    // shared read-request slot (spec sec 5.3.4), and before TensorUnit and SharedMemoryUnit, so
+    // its write-port acquire wire (next_smem_write_acquire, spec sec 5.7) precedes its reader.
     copy_engine_->evaluate();
 
-    // TensorUnit evaluates BEFORE SharedMemoryUnit: it is the backward
-    // producer of the same-cycle SMEM-ownership acquire wire
-    // (next_smem_acquire, spec §5.7) that the SharedMemoryUnit's idle-pop
-    // gate reads -- the standard producer-before-consumer ordering for a
-    // combinational-backward Wire. Its other inputs (opcoll output, the
-    // SharedMemoryUnit's stream-port-busy state) are committed reads, so
-    // hoisting it out of the unit block below changes nothing else.
+    // TensorUnit precedes SharedMemoryUnit: it drives the same-cycle SMEM acquire wire
+    // (next_smem_acquire, spec §5.7) the unit's idle-pop gate reads.
     tensor_->evaluate();
 
-    // SharedMemoryUnit is the consumer of the SECOND cross-stage AGU FIFO
-    // (the shared-memory path); it sits in dataflow parallel to the
-    // coalescing -> cache -> gather-buffer chain. As a writeback source it is
-    // STRUCTURALLY EXEMPT from the freeze domain (spec §4.7 / §5.7,
-    // timing_discipline.md rows 16+20): its commit (below) does NOT gate on
-    // the arbiter's registered writeback stall -- the BRAM read pipeline is
-    // independent of the GPRF write port. Its only hold is the loser-holds mechanic against the
-    // gather buffer (it re-presents result_buffer_ on any cycle the arbiter
-    // does not call consume_result()). Placed alongside coalescing in the
-    // sweep so its consume-from-FIFO step runs in the same back-to-front
-    // position as the global-memory consumer.
+    // SharedMemoryUnit consumes the shared-memory FIFO, in parallel with the coalescer -> cache
+    // -> gather chain. It is outside the freeze domain (spec §4.7, §5.7); its only hold is
+    // losing the writeback port, after which it re-presents its result.
     shared_mem_unit_->evaluate();
 
-    // REGISTERED opcoll->unit edge — each unit's evaluate() pulls
-    // opcoll_->current_output() and self-selects by target_unit; no
-    // tick-level dispatch glue. Branch resolution stays inside
-    // ALUUnit::evaluate(). Units evaluate before the frontend so the
-    // combinational ALU->frontend redirect works.
+    // Each unit pulls opcoll's committed output and self-selects by target_unit.
     alu_->evaluate();
     mul_->evaluate();
     div_->evaluate();
     sfu_->evaluate();
     ldst_->evaluate();
 
-    // REGISTERED scheduler->opcoll edge — opcoll's evaluate() pulls
-    // scheduler_->current_output() itself; no tick-level accept glue.
+    // Opcoll pulls the scheduler's committed output (REGISTERED).
     opcoll_->evaluate();
 
-    // SYSTEM (ECALL) retirement. SYSTEM has no execution unit, so the
-    // warp-deactivation is done here off opcoll's committed output. The
-    // opcoll is frozen during a writeback stall, so re-running this on a
-    // stalled cycle is idempotent (deactivating an already-inactive warp is
-    // a no-op).
-    //
-    // active_ is Reg<bool>. Stage the deactivation via set_next(false) so
-    // commit() flips it at the cycle boundary (the scheduler's residency
-    // view). The front end takes the same event through the
-    // deactivation_request_ Wire (reset at top-of-tick, driven here on the
-    // retiring warp's bit), which fetch registers once at its boundary and
-    // applies a cycle later — so the retiring warp stays in the fetch scan
-    // through this cycle and the next, and any word it wins is doomed
-    // (spec §4.2). On a writeback-stalled cycle the wire is reset at the
-    // next tick's top and re-driven from the still-pending opcoll output —
-    // idempotent.
+    // ECALL retirement (SYSTEM has no unit), off opcoll's committed output: active_ is staged
+    // for the scheduler's residency view, and deactivation_request_ carries the event to fetch,
+    // which applies it a cycle later, so a word the retiring warp wins meanwhile is doomed
+    // (spec §4.2). Opcoll holds its output on a frozen cycle, so the re-drive is idempotent.
     if (const auto& dispatched = opcoll_->current_output()) {
         if (dispatched->decoded.target_unit == ExecUnit::SYSTEM &&
             dispatched->trace.is_ecall) {
@@ -1197,19 +828,12 @@ bool TimingModel::tick() {
         }
     }
 
-    // Frontend last, in fetch -> decode -> scheduler order. fetch precedes
-    // scheduler (the ordering carve-out above): fetch reads committed
-    // instr_buffer occupancy and must not see scheduler's same-cycle pop.
+    // Front end last, in fetch -> decode -> scheduler order.
     fetch_->evaluate();
     decode_->evaluate();
 
-    // EBREAK detection does not short-circuit the tick. EBREAK is issue-
-    // consumed by the scheduler like BARRIER (spec §4.8): scheduler.evaluate()
-    // runs func_model_.execute() for it, which latches the whole-SM panic. The
-    // *next* tick's top-of-tick observation (above) sees is_panicked(), calls
-    // trigger_functional(), and arms pending_panic_flush_ (honored by the
-    // commit-phase scheduler/opcoll/gather_file/wb_arbiter -> flush() cascade)
-    // plus panic_issue_inhibit_ (which suppresses that next tick's issue).
+    // EBREAK does not short-circuit the tick: the scheduler issue-consumes it (spec §4.8),
+    // execute() latches the panic, and the next tick's top-of-tick observation triggers it.
 
     // Scheduler samples current_writeback_stalled() at the top of evaluate()
     // (early-return on a frozen cycle) and produces next_output_.
@@ -1234,52 +858,24 @@ bool TimingModel::tick() {
     // The gather buffer's write-port scratch must be cleared after the
     // arbiter observes current_has_result() for this cycle.
     gather_file_->commit();
-    // Latch the panic FSM's Regs. Ungated by design — the panic flow runs
-    // independently of the writeback-stall gate. On a non-panic tick that
-    // did not trigger, commit_all() is an identity flip; on a tick that
-    // called panic_->trigger, commit latches active_=true and the
-    // diagnostic fields so the next tick observes panic active and enters
-    // the panic branch.
+    // Ungated; a tick that triggered latches the panic, so the next tick runs the panic branch.
     panic_->commit();
-    // Apply each warp's staged instr_buffer push (from decode.evaluate) and
-    // pop (from scheduler.evaluate). The buffer commit is pop-then-push,
-    // capacity-checked.
-    //
-    // Honor a same-tick flush request from fetch.apply_redirect(). If the
-    // warp's bit is asserted, the commit clears the buffer and discards any
-    // same-cycle staged push/pop — the wrong-path state vanishes at this
-    // tick's cycle boundary.
-    //
-    // Commit each warp's pc_ / active_. pc_ flipped only for the one warp
-    // fetch picked this cycle (others' next_ == current_ via seed); active_
-    // flipped only for the one warp that retired an ECALL this cycle.
+    // Per-warp commit: the instruction buffer applies decode's push and the scheduler's pop
+    // (pop-then-push), or on a flush request clears and drops both; pc_ / active_ flip.
     const auto& flush_bits = instr_buffer_flush_request_.value();
     for (uint32_t w = 0; w < config_.num_warps; ++w) {
         warps_[w].instr_buffer.commit(flush_bits[w]);
         warps_[w].commit();
     }
-    // Panic-flush counter compensation, staged BEFORE the scoreboard commit
-    // below so it latches this same tick (the panic branch's seed_next()
-    // would discard a post-commit staged write next tick). A TMMA/TMEMLD/
-    // TMEMZ increments its warp's outstanding-tensor counter at ISSUE, but
-    // the decrement only fires from the TensorUnit's completion — and the
-    // two ops possibly still in the issue->accept travel window (the
-    // scheduler's committed output slot, issued this tick, and the opcoll's
-    // committed output slot, issued last tick) are dropped by the
-    // pending_panic_flush_ cascade at the end of this tick and never reach
-    // the unit. Without compensation their counters leak and the panic
-    // drain's tensor_counters_drained() check can never see zero — forcing
-    // the MAX_DRAIN_CYCLES escape hatch. (Ops the TensorUnit already
-    // accepted are no longer in these slots — post-commit, each slot holds
-    // only the not-yet-consumed op — so no completion double-decrements.)
+    // Panic-flush counter compensation. A tensor or copy op counts at issue, and one still
+    // between its pick and its unit is dropped by this tick's flush cascade, so its counter is
+    // decremented here, before the scoreboard commit so it latches this tick (the panic
+    // branch's seed would discard a later write). Post-commit each slot holds only an op its
+    // unit has not accepted, so no completion double-decrements.
     if (pending_panic_flush_.value()) {
-        // Three slots hold an op past its pick and short of the unit: the
-        // scheduler's SELECT->ACT rank, its issue face, and the opcoll's
-        // output register. The face and the opcoll's output are ONE record
-        // on an unfrozen tick -- the collector pulled the face this tick and
-        // the record it held before was accepted by its unit this same tick
-        // -- so the face is compensated separately only when the tick was
-        // frozen (nothing pulled, nothing accepted: three distinct records).
+        // Three slots: the scheduler's act rank, its issue face and opcoll's output. On an
+        // unfrozen tick the face and opcoll's output are one record (opcoll pulled it this
+        // tick), so the face counts separately only on a frozen tick.
         const bool face_is_distinct = frozen_tick;
         if (const auto& picked = scheduler_->current_act_output();
             picked && picked->decoded.target_unit == ExecUnit::TENSOR) {
@@ -1294,11 +890,7 @@ bool TimingModel::tick() {
             dispatched && dispatched->decoded.target_unit == ExecUnit::TENSOR) {
             scoreboard_.decrement_outstanding_tensor(dispatched->warp_id);
         }
-        // The same compensation for CPASYNC (spec sec 4.6.2): it increments
-        // the warp's outstanding-COPY counter at ISSUE, and a descriptor
-        // still in the issue->accept travel window is dropped by the flush
-        // cascade and never reaches the engine. Without this the counter
-        // leaks and copy_counters_drained() can never see zero.
+        // The same compensation for CPASYNC's outstanding-copy counter (spec sec 4.6.2).
         if (const auto& picked = scheduler_->current_act_output();
             picked && picked->decoded.target_unit == ExecUnit::COPY) {
             scoreboard_.decrement_outstanding_copy(picked->warp_id);
@@ -1314,25 +906,13 @@ bool TimingModel::tick() {
         }
     }
     scoreboard_.commit();
-    // Flip branch-shadow tracker. Sequenced after every stage that may have
-    // written into next_ (scheduler note_branch_issued on issue; alu
-    // note_resolved_correctly on correct-prediction resolve; fetch
-    // note_redirect_applied on mispredict-redirect apply), and after every
-    // reader's evaluate() has already observed current_ from this same
-    // cycle.
+    // After every writer (scheduler issue, ALU correct resolve, fetch redirect apply).
     branch_tracker_.commit();
-    // Ungated cross-stage FIFO commit pass. Applies the addr-gen FIFO's
-    // pop-then-push atomically. Neither the FIFOs nor their producer
-    // (LdStUnit) nor their consumers are in the writeback freeze domain
-    // (spec §4.7): a frozen cycle pushes and pops like any other.
+    // No cross-stage FIFO or endpoint is in the freeze domain (spec §4.7): a frozen cycle
+    // pushes and pops like any other.
     commit_cross_stage_fifos();
 
-    // Panic-flush cascade at the commit-phase boundary.
-    // pending_panic_flush_ was armed at the top of this tick when
-    // func_model_.is_panicked() was observed (a fault registered at last
-    // cycle's issue). Each stage's flush() body matches its reset() body for
-    // the panic case. The branch_tracker is also reset to its pre-panic clean
-    // state.
+    // Panic-flush cascade, armed at this tick's top. Each flush() matches its stage's reset().
     if (pending_panic_flush_.value()) {
         scheduler_->flush();
         opcoll_->flush();
@@ -1343,12 +923,8 @@ bool TimingModel::tick() {
         // (and unlike the flushed gather file), and it holds nothing against
         // the scheduler's clock.
         branch_tracker_.reset();
-        // The cross-stage AGU FIFOs (addr_gen_fifo_ and shared_mem_fifo_) are
-        // intentionally NOT cleared here. The panic controller's step-2 drain
-        // polls execution_units_drained() -- which checks
-        // ldst_->current_fifo_empty() AND shared_mem_fifo_.current_empty() --
-        // until quiescent, so any in-flight entries naturally drain during
-        // the panic-branch ticks that follow.
+        // The AGU FIFOs are not cleared: the panic drain polls them empty
+        // (execution_units_drained()), so their entries drain in the panic ticks that follow.
         pending_panic_flush_.reset();
     }
 
@@ -1362,12 +938,9 @@ bool TimingModel::tick() {
     record_cycle_trace(panic_triggered_this_tick);
     step_self_gbar_join();
 
-    // §6.5's DONE at soc scope: the SM's own drain (pipeline_drained reads
-    // the port's SM-face idle) AND the port seam's — posted writes past the
-    // seam completed. A single-port backend's seam idle is its idle, so the
-    // single-SM attach is unchanged; behind a splitter this is the term the
-    // multi-SM machine reads too, so a lone SM over the F2 path drains the
-    // same way the CL core's DONE join does.
+    // §6.5's DONE at soc scope: the SM's own drain and the port seam's idle (posted writes past
+    // the seam complete), the term the multi-SM machine reads. A single-port backend's seam
+    // idle is its idle.
     if (current_sm_done() && mem_if_->current_port_idle()) {
         return false;
     }
@@ -1420,13 +993,9 @@ bool TimingModel::current_gbarrier_all_arrived() const {
 
 void TimingModel::release_gbarrier() {
     scheduler_->release_gbarrier();
-    // Flash-invalidate L1 before any released warp can issue a load (spec
-    // §4.9.1): the preceding epoch's lines may have been overwritten by another
-    // SM, so a hit on one would serve a stale line. This is the launch path's
-    // cold-cache state, reached the same way — `reset()` — and it is sound
-    // precisely because readiness required the SM to be drained: the MSHR file,
-    // write buffer and transport this also clears are already empty, so the tag
-    // array is the only state that actually changes.
+    // Flash-invalidate L1 before a released warp can load (spec §4.9.1): another SM may have
+    // overwritten the last epoch's lines. reset() is the launch path's cold state; readiness
+    // required a drained SM, so the tag array is the only state it changes.
     cache_->reset();
 }
 
@@ -1468,13 +1037,9 @@ void TimingModel::step_self_gbar_join() {
 TimingModel::RunStatus TimingModel::run(uint64_t max_cycles) {
     if (config_.num_sms <= 1 && soc_seam_applies(config_)) return run_in_soc(max_cycles);
     while (tick()) {
-        // Grid-barrier hand-back (spec sec 4.9.1) in a multi-SM run driven
-        // through run(): the trace stays open — the caller releases this SM
-        // and calls run() again to continue the same simulation. A single SM
-        // owns its join inside tick() and never hands back. A panicked SM is
-        // halting, not synchronizing: its warps may sit parked while the
-        // panic drain runs, and handing the machine back there would stall
-        // the grid on an SM that is never going to cross.
+        // Grid-barrier hand-back (spec sec 4.9.1) when run() drives one SM of a multi-SM run;
+        // the trace stays open for the next run(). A panicked SM is halting, not synchronizing,
+        // and never hands back.
         if (config_.num_sms > 1 && !func_model_.is_panicked() && current_gbarrier_ready()) {
             return RunStatus::GbarReady;
         }
@@ -1492,13 +1057,10 @@ TimingModel::RunStatus TimingModel::finish_run(bool exhausted, uint64_t max_cycl
 }
 
 TimingModel::RunStatus TimingModel::run_in_soc(uint64_t max_cycles) {
-    // A lone SM inside the soc composition (the F2 path's CL core) runs as a
-    // one-SM lockstep machine: its port is already the link over the
-    // splitter (the constructor's make_soc_memory_port()), and the machine
-    // adds the control-plane pipes — the launch arriving three cycles in,
-    // the grid barrier's join through the pipes, the DONE join seen by the
-    // control plane (spec §6.8). The count this model then reports is the
-    // machine's: the launch's wall clock as the control plane sees it.
+    // A lone SM in the soc composition (the CL core) runs as a one-SM lockstep machine: its port
+    // is already the link (make_soc_memory_port()), and the machine adds the control-plane
+    // pipes for the launch, the grid-barrier join and DONE (spec §6.8). The reported count is
+    // the machine's: the launch's wall clock as the control plane sees it.
     MultiSmSlot slot;
     slot.timing = this;
     slot.model = &func_model_;
@@ -1539,9 +1101,7 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
     for (uint32_t w = 0; w < config_.num_warps; ++w) {
         auto& warp = snapshot.warps[w];
         warp.warp_id = w;
-        // pc_ / active_ are Reg<T>. Snapshots are built post-commit
-        // (record_cycle_trace runs after every commit_all / per-warp
-        // warp.commit()), so .current() is the freshly-latched value.
+        // Snapshots are built post-commit, so current() is this tick's latched value.
         warp.active = warps_[w].active_.current();
         warp.pc = warps_[w].pc_.current();
 
@@ -1597,11 +1157,8 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
         warp.branch_target = branch_target;
     };
 
-    // Warp-divergence observability companion to set_warp() (spec sec 2.6).
-    // Called immediately after set_warp() at the specific call sites below
-    // that have direct access to a TraceEvent/WritebackEntry active_mask, so
-    // it always decorates the SAME instruction set_warp() just described for
-    // that warp this cycle (never a stale one from an earlier call).
+    // Divergence decoration (spec sec 2.6) for the instruction set_warp() just described,
+    // called at the sites that hold its active mask.
     auto set_divergence = [&](uint32_t warp_id, uint32_t active_mask,
                               DivergenceOutcome outcome = DivergenceOutcome::NONE) {
         if (warp_id >= config_.num_warps) {
@@ -1677,18 +1234,12 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
         set_divergence(pending->warp_id, pending->trace.active_mask);
     }
 
-    // Classify the FIFO head warp as AT_REST with the cmd-stall reason when
-    // cmd_stall fires. Coalescing bails early on cmd_stall and never admits
-    // the FIFO head into a slot, so WAIT_L1_MSHR / WAIT_L1_WRITE_BUFFER must
-    // be surfaced from the FIFO front instead of from the senior CoalSlot.
+    // The FIFO head reports the cache's command-stall reason as AT_REST: the coalescer does not
+    // admit it into a slot while the command stalls.
     bool first_fifo_entry = true;
     for (const auto& entry : ldst_->current_fifo_entries()) {
         WarpTraceState state = WarpTraceState::LDST_FIFO;
         WarpRestReason reason = WarpRestReason::NONE;
-        // Classify the FIFO head warp by the generic resource-exhaustion
-        // accessor. Independent of any specific in-flight cmd; reflects
-        // whether MSHR/WB/pin is currently exhausted such that a
-        // head-of-FIFO load/store would stall.
         if (first_fifo_entry) {
             CacheStallReason r = cache_->next_cmd_stall_reason();
             if (r == CacheStallReason::MSHR_FULL) {
@@ -1713,12 +1264,8 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
     if (const auto* entry = coalescing_->current_entry()) {
         WarpTraceState state = WarpTraceState::COALESCING;
         WarpRestReason reason = WarpRestReason::NONE;
-        // Combine the in-evaluate stall_reason_ (set by process_load/store
-        // at cmd-processing time) with the cmd-stall reason (cmd_stall
-        // preempts the cmd before processing). The cmd-stall path subsumes
-        // the prior stall surface for structural backpressure
-        // (MSHR/WB/pin); the in-evaluate path still fires for in-cycle
-        // pin-stall events.
+        // The in-evaluate stall reason (process_load / process_store) first, else the
+        // command-stall reason (MSHR, write-buffer or line-port exhaustion).
         CacheStallReason r = cache_->next_stall_reason();
         if (r == CacheStallReason::NONE) {
             r = cache_->next_cmd_stall_reason();
@@ -1733,12 +1280,8 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
             state = WarpTraceState::AT_REST;
             reason = WarpRestReason::WAIT_L1_LINE_PORT;
         }
-        // coalesced_memory trace arg: true iff all ACTIVE lanes (§2.6) alias
-        // the same 128-byte line (fully coalesced). Under leader-election the
-        // warp may touch several lines; this flag reports the fully-coalesced
-        // case for continuity with the prior schema. Shares unique_line_count()
-        // -- seeded with the same active mask -- with the coalescer's
-        // histogram accounting so the two cannot drift.
+        // coalesced_memory: every active lane (§2.6) is in one line. unique_line_count() is the
+        // coalescer's histogram helper, so the two agree.
         bool fully_coalesced =
             unique_line_count(entry->trace.mem_addresses,
                               config_.cache_line_size_bytes,
@@ -1789,10 +1332,7 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
                  wb->pc, wb->raw_instruction, wb->source_unit, wb->dest_reg);
         set_divergence(wb->warp_id, wb->active_mask);
     }
-    // TENSOR has no result_entry()/writeback-buffer analog -- it is
-    // off-arbiter and never presents a WRITEBACK_WAIT snapshot (spec sec
-    // 4.6.1, 4.7). Its own busy/stream state is not surfaced on a dedicated
-    // hardware trace track.
+    // TENSOR is off-arbiter (spec sec 4.6.1, 4.7): it never reports WRITEBACK_WAIT.
     if (const auto* wb = div_->result_entry()) {
         set_warp(wb->warp_id, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
                  wb->pc, wb->raw_instruction, wb->source_unit, wb->dest_reg);
@@ -1806,10 +1346,8 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
     for (uint32_t row = 0; row < gather_file_->num_buffers(); ++row) {
         const auto& buf = gather_file_->buffer_at_row(row);
         const uint32_t buf_warp = gather_file_->warp_of(row);
-        // Mirrors LoadGatherBufferFile's own completion predicate (§2.6):
-        // filled_count == popcount(expected_mask), not WARP_SIZE, so a
-        // divergent load's WRITEBACK_WAIT snapshot is reported once its
-        // active lanes are filled rather than never.
+        // LoadGatherBufferFile's completion predicate (§2.6): a divergent load reports
+        // WRITEBACK_WAIT once its active lanes are filled.
         if (buf.busy &&
             buf.filled_count == static_cast<uint32_t>(__builtin_popcount(buf.expected_mask))) {
             set_warp(buf_warp, WarpTraceState::WRITEBACK_WAIT, WarpRestReason::WAIT_WRITEBACK,
@@ -1831,12 +1369,8 @@ CycleTraceSnapshot TimingModel::build_cycle_snapshot() const {
 }
 
 void TimingModel::record_cycle_trace(bool panic_triggered) {
-    // Only the structured trace needs the snapshot on every cycle. Otherwise
-    // just arm the lazy build: nothing mutates timing state between here and
-    // the next tick's seed phase, so a snapshot materialized at query time is
-    // byte-identical to one built here — and a run whose snapshot is never
-    // queried (every benchmark that completes, the whole workload suite) skips
-    // the per-cycle scan entirely.
+    // Only the structured trace needs the snapshot every cycle; otherwise arm the lazy build
+    // (nothing changes before the next tick's seed, so a later build is identical).
     if (structured_trace_ == nullptr) {
         cycle_snapshot_pending_ = true;
         return;
@@ -1934,8 +1468,7 @@ void TimingModel::emit_cycle_events(const CycleTraceSnapshot& snapshot, bool pan
                        {"warp", static_cast<uint64_t>(entry->warp_id)},
                        {"residual_mask", static_cast<uint64_t>(residual)},
                        {"lanes_remaining", static_cast<uint64_t>(lanes_remaining)}};
-        // Combine in-evaluate and cmd-stall reasons (see comment in
-        // build_cycle_snapshot).
+        // In-evaluate reason first, then the command-stall reason, as in build_cycle_snapshot().
         CacheStallReason stall_r = cache_->next_stall_reason();
         if (stall_r == CacheStallReason::NONE) {
             stall_r = cache_->next_cmd_stall_reason();
@@ -2010,11 +1543,8 @@ void TimingModel::emit_cycle_events(const CycleTraceSnapshot& snapshot, bool pan
                            snapshot.cycle);
     }
 
-    // Shared Memory hardware track. Emits a busy slice while the
-    // SharedMemoryUnit holds an in-flight access; the slice carries the
-    // active warp, cycles remaining (bram_latency + bank_conflict_degree
-    // countdown), and the shared FIFO depth so the track shows both unit
-    // occupancy and queueing.
+    // Shared Memory track: a busy slice while the SharedMemoryUnit holds an access, carrying
+    // the active warp, its remaining cycles and the shared FIFO depth.
     if (shared_mem_unit_->busy()) {
         TraceArgs args{{"cycle", static_cast<uint64_t>(snapshot.cycle)}};
         if (auto w = shared_mem_unit_->active_warp()) {
@@ -2040,12 +1570,9 @@ void TimingModel::emit_cycle_events(const CycleTraceSnapshot& snapshot, bool pan
                            kSharedMemTid, "", "", {}, snapshot.cycle);
     }
 
-    // Copy Engine hardware track (spec sec 4.6.2). Emits a busy slice while
-    // the command FIFO holds work; the slice carries the committed FIFO
-    // depth, the outstanding line-read count, the started-but-unwritten row
-    // count, and whether the engine currently owns the scratchpad write
-    // ports -- so the track shows queueing, memory exposure, and write-port
-    // ownership together.
+    // Copy Engine track (spec sec 4.6.2): a busy slice while the engine is busy, carrying the
+    // committed FIFO depth, outstanding line reads, started-but-unwritten rows and whether it
+    // owns the scratchpad write ports.
     if (copy_engine_->current_busy()) {
         TraceArgs args{{"cycle", static_cast<uint64_t>(snapshot.cycle)}};
         args.emplace_back("fifo_depth",
@@ -2098,12 +1625,8 @@ void TimingModel::emit_cycle_events(const CycleTraceSnapshot& snapshot, bool pan
                                                 issue.pc, issue.decoded.raw,
                                                 issue.decoded.target_unit,
                                                 issue.decoded.rd);
-        // Warp-divergence observability (spec sec 2.6): "issue" fires exactly
-        // once per issued instruction regardless of target unit, and
-        // IssueOutput always carries the functional model's TraceEvent, so
-        // this is the single universal per-instruction site for these two
-        // args (unlike the warp-track slices, which only carry them at the
-        // specific pipeline stages listed on WarpTraceSnapshot).
+        // Divergence args (spec sec 2.6): "issue" fires once per instruction for every unit, and
+        // IssueOutput always carries its TraceEvent.
         issue_args.emplace_back(
             "active_lane_count",
             static_cast<uint64_t>(__builtin_popcount(issue.trace.active_mask)));

@@ -21,12 +21,10 @@ namespace gpu_sim {
 
 namespace {
 
-// Single source of the panic diagnostic shared by both backend paths (defect
-// D8b). Prints the machine-readable `PANIC: warp= pc= cause=` line to stderr
-// and the faulting warp's lane-0 register dump to stdout — the functional and
-// timing paths must emit identical text. When `drain_timed_out` is set the
-// line also flags the MAX_DRAIN_CYCLES escape-hatch halt (defect D9); the
-// functional backend has no drain, so it always passes false.
+// The panic diagnostic both paths emit, identically (spec §4.8.4 point 7): the
+// `PANIC: warp= pc= cause=` line on stderr and the faulting warp's lane-0 registers
+// on stdout. `drain_timed_out` flags a MAX_DRAIN_CYCLES halt; the functional path,
+// having no drain, always passes false.
 void print_panic_diagnostic(const FunctionalModel& model, bool drain_timed_out) {
     const uint32_t warp = model.panic_warp();
     std::cerr << "PANIC: warp=" << warp << " pc=0x" << std::hex
@@ -44,11 +42,9 @@ void print_panic_diagnostic(const FunctionalModel& model, bool drain_timed_out) 
     }
 }
 
-// The per-warp lane-0 register dump both result paths print at the end of a
-// run. The header text differs between them ("Warp N registers (lane 0)" on
-// the functional path, "Warp N (lane 0)" on the timing path) and each is a
-// stable output surface, so the infix is a parameter rather than a second
-// copy of the loop.
+// The per-warp lane-0 register dump (nonzero registers only) printed at the end of a
+// run. Each path's header is a stable output surface: the functional path passes
+// " registers", the timing path "".
 void print_warp_registers(const FunctionalModel& model, uint32_t num_warps,
                           const char* header_infix) {
     for (uint32_t w = 0; w < num_warps; ++w) {
@@ -64,12 +60,10 @@ void print_warp_registers(const FunctionalModel& model, uint32_t num_warps,
     }
 }
 
-// One SM's whole persistent state on the timing path: private architectural
-// state and timing state, over the shared external memory the FunctionalModel
-// was constructed with. In a multi-SM machine the SM's external-memory port
-// (its splitter over its channel backends) is built here so the lockstep
-// driver can read the seam; it is declared before the timing model that
-// borrows it so it outlives it.
+// One SM's persistent state on the timing path, over the shared external memory the
+// FunctionalModel was constructed with. `memory` is set only in a multi-SM machine
+// (make_soc_memory_port), so MultiSmMachine can read the seam; it is declared before
+// `timing`, which borrows it, so it outlives it.
 struct TimingSmContext {
     SimConfig config;
     std::unique_ptr<FunctionalModel> model;
@@ -101,23 +95,16 @@ PerfSimBackend::FunctionalStatus PerfSimBackend::run_functional_slice(
         for (uint32_t w = 0; w < config.num_warps; ++w) {
             if (!model.is_warp_active(w)) continue;
             any_active = true;
-            // A warp parked at a grid barrier executes nothing further until
-            // the machine releases it — the functional-only mirror of the
-            // scheduler's park gate.
+            // A warp parked at a grid barrier executes nothing until released.
             if (state.gbar_parked[w]) continue;
             any_runnable = true;
 
             TraceEvent evt = model.execute(w, state.pcs[w]);
             ++state.total_instructions;
 
-            // Per-instruction panic precision (contract §5, defect D5). Check
-            // immediately after THIS warp's execute() so no other warp executes
-            // after a fault, and the faulting warp's own PC is NOT advanced
-            // below (its committed state stays at PANIC_PC). This covers every
-            // fault source uniformly — EBREAK (r31 cause), illegal instruction
-            // (0x2), the divergence faults (0x3-0x6), and the memory / runaway-
-            // fetch faults (0x7 / 0x8) — matching the timing backend's
-            // (halts?, warp, pc, cause) outcome.
+            // Checked after each execute() so no other warp executes after a fault
+            // and the faulting warp's PC is not advanced, matching the timing path's
+            // (halts?, warp, pc, cause) for every fault source (spec §4.8.4 point 5).
             if (model.is_panicked()) {
                 return FunctionalStatus::Panicked;
             }
@@ -129,7 +116,7 @@ PerfSimBackend::FunctionalStatus PerfSimBackend::run_functional_slice(
                 state.gbar_parked[w] = true;
             }
 
-            // Divergence-aware PC advance (spec sec 2.6). A JOIN that pops a DIV
+            // Divergence-aware PC advance (spec §2.6). A JOIN that pops a DIV
             // entry redirects to the parked taken path; every other outcome
             // (uniform branch, DIVERGE_PUSH continuing at fall-through, SETRPC,
             // JOIN merge) advances via the scalar branch fields or falls through.
@@ -144,11 +131,8 @@ PerfSimBackend::FunctionalStatus PerfSimBackend::run_functional_slice(
 
         if (!any_active) return FunctionalStatus::Finished;
 
-        // Every live warp is parked: this SM has reached the grid barrier.
-        // There is no pipeline to drain on this path, so readiness is the park
-        // alone. At num_sms <= 1 there is no grid to wait for and the SM
-        // releases itself, which is what keeps a single-SM kernel using the
-        // intrinsic running unchanged.
+        // Every live warp is parked: this SM has reached the grid barrier. At
+        // num_sms <= 1 there is no grid to wait for, so the SM releases itself.
         if (!any_runnable) {
             if (config.num_sms > 1) {
                 return FunctionalStatus::GbarReady;
@@ -216,12 +200,9 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
         config.start_pc = image.entry_pc;
     }
 
-    // ONE external memory image for the whole grid. Every SM's FunctionalModel
-    // executes over it; all their other architectural state (registers, TMEM,
-    // SMEM, instruction memory, lookup table) is private. That is what makes
-    // the epoch model expressible at all: a store any SM makes lands in the one
-    // image, and a grid barrier is where the other SMs are allowed to see it
-    // (spec §4.9.1, §5.4).
+    // One external memory image for the whole grid; every other piece of
+    // architectural state (registers, TMEM, SMEM, instruction memory, lookup
+    // table) is private to each SM's FunctionalModel (spec §4.9.1, §5.4).
     auto shared_memory =
         std::make_shared<FlatMemory>(config.external_memory_size_bytes);
     const MemoryByteReader byte_reader = [shared_memory](uint32_t addr) {
@@ -230,11 +211,9 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
 
     const uint32_t num_sms = config.num_sms;
 
-    // Bring one SM's private state up: its own model over the shared image,
-    // then the program, lookup table and data files. The image's data segments
-    // and every --data file land in the shared memory, so each SM after the
-    // first rewrites bytes that are already there — idempotent, and it keeps
-    // one load path rather than two.
+    // Bring one SM's private state up: its own model over the shared image, then
+    // the program, lookup table and data files. Data segments and --data files land
+    // in the shared memory, so each SM after the first rewrites identical bytes.
     auto build_model = [&](uint32_t sm_id, SimConfig& sm_config,
                            std::unique_ptr<FunctionalModel>& out) -> int {
         sm_config = config;
@@ -293,13 +272,9 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
             if (status != runner_exit::CLEAN) return status;
         }
 
-        // Epoch rotation — the memory-image golden. Each pass advances every
-        // unfinished SM until it finishes or parks the whole SM at the grid
-        // barrier; once no SM can make progress on its own, every ready SM is
-        // released together and the next epoch begins. The timing path below
-        // does not rotate: it runs the SMs in lockstep. The two agree on the
-        // final image by the epoch model's construction, which is what makes
-        // this path the functional golden for the concurrent machine.
+        // Epoch rotation, the memory-image golden for the lockstep timing machine:
+        // under the epoch model (spec §5.4) epoch-serialized slices and concurrent
+        // execution leave the same final memory image.
         bool timed_out = false;
         bool panicked = false;
         uint32_t panicked_sm = 0;
@@ -366,24 +341,15 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
     }
 
     // ---- Timing model ------------------------------------------------------
-    // One SM runs its TimingModel to completion on its own clock. N SMs run
-    // in LOCKSTEP: one machine clock ticks every SM each cycle and the
-    // §4.9.1 sync node joins their grid barriers through registered ranks
-    // (MultiSmMachine), so a parked SM spends real machine cycles waiting and
-    // the machine's cycle count is the launch's wall clock. Each SM's port
-    // is built here — its memory link in front of its splitter over its
-    // channel backends (spec §6.8) — and handed to its TimingModel, so the
-    // driver can read the seam's idle.
-    // The functional-only path above keeps the sequential epoch rotation:
-    // it is the memory-image golden, and epoch-serialized slices equal the
-    // concurrent machine on final memory by the epoch model's construction.
-    // Boundary-trace paths name ONE file, so a traced multi-SM run captures
+    // One SM runs its TimingModel alone. N SMs run in lockstep under MultiSmMachine,
+    // whose cycle count is the launch's length; each SM's port (spec §6.8) is
+    // built here and handed to its TimingModel so the machine can read the seam's idle.
+    // Trace and boundary-trace paths name one file, so a traced multi-SM run captures
     // SM 0 only.
     std::vector<std::unique_ptr<TimingSmContext>> contexts;
     contexts.reserve(num_sms);
-    // The F2 HBM path's fabric is shared by every SM's channels and stepped
-    // by the machine once per cycle after every SM; a single SM's splitter
-    // builds and steps its own.
+    // The F2 HBM fabric, shared by every SM's channels and stepped by MultiSmMachine;
+    // a single-SM TimingModel builds its own port and fabric.
     std::shared_ptr<HbmFabric> hbm_fabric;
     if (num_sms > 1 && config.memory_backend == "hbm_f2") {
         try {
@@ -449,21 +415,19 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
         const double wall_seconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - wall_start).count();
         if (status == MultiSmMachine::Status::Panicked) {
-            // A panic on any SM halts the whole launch (spec §4.8.1); the
-            // faulting SM drained alone and the others stopped where they were.
+            // A panic on any SM halts the whole launch (spec §4.8.1): the faulting
+            // SM drains and every other SM stops where the inhibit reaches it.
             panicked = true;
             panicked_sm = machine.panicked_sm();
         } else if (status == MultiSmMachine::Status::CyclesExhausted) {
             std::cerr << "Timing model: max cycles reached (" << max_cycles << ")\n";
             timed_out = true;
         }
-        // The machine's own count comes first: the launch's wall clock, the
-        // number a concurrent multi-SM machine reports. The per-SM reports
-        // follow, each SM's cycles being the machine cycle it reached DONE.
+        // The machine's cycle count (the launch's length) comes first; the per-SM
+        // reports follow, each SM's cycles being the cycles it ran to DONE.
         std::cout << "=== Machine: " << num_sms << " SMs in lockstep ===\n";
-        // The wall clock per simulated machine cycle is the tick cost of the
-        // whole machine — the SMs and, under hbm_f2, the shared fabric's
-        // AXI and DRAM ticks — the number a backend's cost is judged by.
+        // Host wall time per simulated machine cycle: the tick cost of the SMs and,
+        // under hbm_f2, the shared fabric.
         const double wall_us_per_cycle =
             machine.cycle_count() > 0 ? wall_seconds * 1e6 / static_cast<double>(machine.cycle_count())
                                       : 0.0;
@@ -503,10 +467,8 @@ int PerfSimBackend::run(const ProgramImage& image, SimConfig& config,
     }
 
     if (panicked) {
-        // The timing path emits the same PANIC diagnostic the functional
-        // path does, flagging a drain-timeout when the drain hit
-        // MAX_DRAIN_CYCLES without quiescing (the stat is set by
-        // PanicController::commit()).
+        // panic_drain_timeout is set by PanicController::commit() when the drain
+        // hit MAX_DRAIN_CYCLES without quiescing.
         print_panic_diagnostic(*contexts[panicked_sm]->model,
                                contexts[panicked_sm]->stats.panic_drain_timeout);
         return runner_exit::PANIC;

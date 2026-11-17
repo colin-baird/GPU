@@ -1,84 +1,33 @@
-// fifo_async — dual-clock (asynchronous) FIFO with a show-ahead REGISTERED
-// head on the read side, Gray-coded pointers crossed through `sync_2ff`, and
-// its storage in a `prim_ram_sdp_dc` instance. The tree's one legal way to
-// move a data stream between clock domains (rtl_coding_standard.md
-// § Clocking); its first customers are the five per-channel crossings inside
-// `core/avl_axi3_bridge` (spec §5.6.2).
+// fifo_async: dual-clock FIFO with a show-ahead REGISTERED read-side head, Gray pointers crossed
+// through sync_2ff, and storage in a prim_ram_sdp_dc instance; the tree's way to move a data
+// stream between clock domains (rtl_coding_standard.md § Clocking and reset distribution).
+// Spec: §5.6.2 (the bridge crossings). Sim mirror: the crossing arithmetic in
+// sim/src/timing/hbm_f2.cpp (hbm_cdc_latency_cycles).
+// Deliberately not port-compatible with the single-clock FIFOs, so one cannot be silently
+// substituted at a domain boundary.
 //
-// The port idiom follows the fifo_reg/fifo_ram/fifo_mlab family where the
-// two-domain split permits: push/push_data/full_q on the WRITE side,
-// head_valid_q/head_data_q/pop on the READ side. It is deliberately NOT
-// port-compatible with the single-clock family — the clock pair and the
-// absence of size_q/pushes_q/stall make a silent re-point impossible, which
-// is correct: substituting a single-clock FIFO at a domain boundary is a
-// design error, not a parameterization.
+// Write-domain ports: push / push_data REGISTERED forward in; full_q REGISTERED forward and
+// conservative (may report full while draining, never misses full).
+// Read-domain ports: head_valid_q / head_data_q REGISTERED forward, with no path from the RAM or
+// the crossed pointers; pop COMBINATIONAL backward from the head's consumer. No empty output.
+// Illegal and unguarded: push while full_q; pop while !head_valid_q.
+// Reset: both domains are held in reset together before traffic (spec §6.6); a one-sided
+// reset misaligns the pointer pair and is not detectable here.
+// Parameters: DEPTH a power of two >= 4 (elaboration-guarded; the Gray full test inverts the
+// top two pointer bits).
 //
-// ---------------------------------------------------------------------
-// The show-ahead contract (read domain)
+// Invariants:
+// 1. The crossed write pointer feeds only nonempty_q; every wide enable hangs off flops.
+// 2. nonempty_q may lag but is never optimistic: a read never passes the crossed write image.
+// 3. A read issues only when the bus is empty or its datum is captured the same cycle.
+// 4. Pop-to-next-head is one rd_clk cycle, one entry per cycle while the RAM has data; the
+//    crossing latency is not a contract point.
+// 5. Strict FIFO order; entries never reorder.
 //
-//   - REGISTERED head: head_valid_q / head_data_q are read-domain flop
-//     outputs; no combinational path from the RAM or the crossed pointers
-//     reaches them.
-//   - Pop-to-next-head is 1 rd_clk cycle at occupancy >= 2 in the output
-//     path, sustaining one entry per rd_clk cycle when the RAM has data —
-//     the read pipeline (RAM read bus -> head) refills behind every pop.
-//   - Push-to-head visibility is ~5 rd_clk cycles when empty: the write
-//     pointer crosses the 2-flop synchronizer (2), the registered non-empty
-//     term takes it (1), the RAM read issues (1), the bus datum is captured
-//     into the head (1). CROSSING LATENCY IS NOT A CONTRACT POINT —
-//     consumers state throughput and ordering claims only.
-//   - Strictly first-in-first-out; entries never reorder.
-//
-// THE REGISTERED NON-EMPTY TERM (read domain). The synchronizer's output
-// feeds exactly one flop: `nonempty_q`, the comparison of the crossed write
-// Gray against the read pointer's NEXT-state Gray (`rgray_d`, so a read
-// issued this cycle is already subtracted). Everything wide hangs off that
-// flop and its registered companions — the RAM read enable (the storage
-// wrapper's WIDTH-bit read-register clock enable), the pointer advance, the
-// bus/head valid bits — never off the synchronizer-plus-compare cone. The
-// term is never optimistic: `nonempty_q` asserts only when the pointer the
-// read side holds NOW was strictly behind the crossed write image one edge
-// earlier, and that image only ever advances, so the entry at `rbin_q` is
-// covered by a write whose pointer crossed at least three read-domain
-// register stages before the RAM is read. Its staleness — one edge on top
-// of the synchronizer's two — only ever makes the FIFO look emptier than
-// it is, which is the same conservative direction as the crossing itself
-// (a stale "empty" delays the head by one cycle; it can never present an
-// entry that is not there). Throughput is unaffected: while entries are in
-// the RAM the term holds high and the read pipeline sustains one entry per
-// rd_clk cycle.
-//
-// INTERFACE LEGALITY (undefined behavior, deliberately unguarded — the
-// fifo_reg posture; the producer/consumer must make both structurally
-// impossible):
-//   - `push` while `full_q` is ILLEGAL.
-//   - `pop` while `!head_valid_q` is ILLEGAL.
-//
-// `full_q` is computed against the read pointer's two-edge-stale crossed
-// image, so it may assert CONSERVATIVELY (report full while entries are
-// draining) but can never fail to assert when the RAM is full: a producer
-// gating on it never overruns. There is no read-side empty output — an
-// empty FIFO simply presents no head.
-//
-// RESET. Both domains reset their own pointers and stages to zero
-// (sync_2ff's contract: the crossed image also resets to zero). The two
-// resets must overlap: BOTH sides held in reset together before traffic,
-// which is the composition's bring-up contract (spec §6.6 resets the whole
-// machine; a one-sided reset would misalign the pointer pair and is not a
-// state this module can detect).
-//
-// STORAGE DISCIPLINE (prim_ram_sdp_dc). The wrapper's read register updates
-// only on `ren` cycles, so an uncaptured read datum parks on `rdata_q`
-// indefinitely; a new read is issued only when the bus is empty or its
-// datum is captured into the head this cycle — the fifo_ram rule, verbatim.
-// The dual-clock cross-domain access contract (a read of an entry is
-// defined only when the covering write-pointer value has crossed the
-// synchronizer) is satisfied by construction: the read side never advances
-// `rbin_q` past the image `wgray_sync` held one edge earlier.
+// Design note: resources/rtl_units/fifo_async.md
 module fifo_async #(
     parameter int unsigned WIDTH = 32,
-    // Capacity in entries. Power of two, >= 4 (the Gray full/empty
-    // comparisons address the top two pointer bits).
+    // Capacity in entries. Power of two, >= 4.
     parameter int unsigned DEPTH = 16
 ) (
     // =====================================================================
@@ -92,8 +41,7 @@ module fifo_async #(
     input  logic             push,
     input  logic [WIDTH-1:0] push_data,
 
-    // Occupancy out (REGISTERED forward, write domain; conservative — see
-    // header).
+    // Occupancy out (REGISTERED forward, write domain; conservative).
     output logic             full_q,
 
     // =====================================================================
@@ -124,8 +72,7 @@ module fifo_async #(
 
     localparam logic [PW-1:0] PTR_ONE = {{(PW-1){1'b0}}, 1'b1};
 
-    // Pointer state, both domains (declared together: each domain's Gray
-    // pointer is referenced by the OTHER domain's synchronizer instance).
+    // Pointer state, both domains: each Gray pointer feeds the other domain's synchronizer.
     logic [PW-1:0] wbin_q;
     logic [PW-1:0] wgray_q;
     logic [PW-1:0] rbin_q;
@@ -150,8 +97,8 @@ module fifo_async #(
         .q2_q  (rgray_sync)
     );
 
-    // Gray full test (the pointer-pair encoding: full when the next write
-    // Gray equals the read Gray with its top two bits inverted).
+    // Gray full test: full when the next write Gray equals the crossed read Gray with
+    // its top two bits inverted.
     always_ff @(posedge wr_clk) begin
         if (!wr_rst_n) begin
             wbin_q  <= '0;
@@ -181,9 +128,7 @@ module fifo_async #(
         .q2_q  (wgray_sync)
     );
 
-    // The read issue and the head capture are driven from flops only (plus
-    // the consumer's `pop`); the crossed pointer reaches nothing but
-    // `nonempty_q` below.
+    // Read issue and head capture come from flops and the consumer's pop only.
     logic cap;
     logic rd_issue;
     assign cap      = bus_valid_q && (!head_valid_q || pop);
@@ -194,9 +139,8 @@ module fifo_async #(
     assign rbin_d  = rd_issue ? (rbin_q + PTR_ONE) : rbin_q;
     assign rgray_d = (rbin_d >> 1) ^ rbin_d;
 
-    // The Gray non-empty test against the NEXT read pointer (see header):
-    // a read issued this cycle is already subtracted, so the registered term
-    // can never assert for an entry the read side has consumed.
+    // Non-empty test against the NEXT read Gray, so a read issued this cycle is already
+    // subtracted and nonempty_q never asserts for an entry the read side has consumed.
     always_ff @(posedge rd_clk) begin
         if (!rd_rst_n) begin
             rbin_q       <= '0;
@@ -231,8 +175,7 @@ module fifo_async #(
         .rdata_q(ram_rdata)
     );
 
-    // no-reset: head_data_q is only consumed when head_valid_q (reset
-    // above) is set.
+    // no-reset: head_data_q is consumed only when head_valid_q (reset above) is set.
     always_ff @(posedge rd_clk) begin
         if (cap) begin
             head_data_q <= ram_rdata;

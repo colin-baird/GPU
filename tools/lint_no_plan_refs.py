@@ -19,6 +19,11 @@ only flagged with their .md extension, to avoid false positives on ordinary
 technical prose.
 
 Exit status: 0 when clean, 1 when findings exist (or 0 with --report-only).
+
+--report-extended also reports, without affecting the exit status:
+  * the same plan references in `.f .tcl .xdc .json .vlt .cmake` files,
+  * defect ids ("defect D6") and contract-section citations ("contract sec 3",
+    "contract §5") in every scanned file type.
 """
 
 import argparse
@@ -30,6 +35,8 @@ SCAN_ROOTS = ["sim", "runner", "kernel_cc", "tools", "tests", "rtl"]
 SCAN_EXTS = {".c", ".cpp", ".h", ".hpp", ".S", ".s", ".sv", ".svh", ".py", ".sh"}
 SCAN_BASENAMES = {"CMakeLists.txt"}
 SKIP_DIR_PARTS = {"vendor", "third_party", "build", ".git"}
+EXTENDED_EXTS = {".f", ".tcl", ".xdc", ".json", ".vlt", ".cmake"}
+EXTENDED_RE = re.compile(r"\bdefect\s+D\d+\b|\bcontract\s+(?:sec\b|\u00a7)", re.IGNORECASE)
 
 # The whimsical coinage pattern used for plan-doc names ("boldly-rebasing-heron",
 # "i-want-to-plan-vectorized-treasure"). Bare mentions of these are always plan
@@ -65,12 +72,51 @@ def scan_file(path, pattern):
     return findings
 
 
+def _excerpt(text, token, width=160):
+    """`text` stripped, cut to about `width` characters around `token`."""
+    text = text.strip()
+    if len(text) <= width:
+        return text
+    at = max(text.find(token), 0)
+    start = max(at - width // 2, 0)
+    return "..." + text[start:start + width] + "..."
+
+
+def extended_findings(repo_root, pattern, this_script):
+    """Findings the default scan does not make: plan references in
+    EXTENDED_EXTS files, and EXTENDED_RE in every scanned file type."""
+    findings = []
+    for root in SCAN_ROOTS:
+        for dirpath, dirnames, filenames in os.walk(os.path.join(repo_root, root)):
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIR_PARTS]
+            for fn in sorted(filenames):
+                ext = os.path.splitext(fn)[1]
+                extended_type = ext in EXTENDED_EXTS
+                if not extended_type and ext not in SCAN_EXTS and fn not in SCAN_BASENAMES:
+                    continue
+                path = os.path.join(dirpath, fn)
+                if os.path.abspath(path) == this_script:
+                    continue
+                rel = os.path.relpath(path, repo_root)
+                if extended_type:
+                    for lineno, token, text in scan_file(path, pattern):
+                        findings.append(f"{rel}:{lineno}: plan reference '{token}': "
+                                        f"{_excerpt(text, token)}")
+                for lineno, token, text in scan_file(path, EXTENDED_RE):
+                    findings.append(f"{rel}:{lineno}: defect/contract id '{token}': "
+                                    f"{_excerpt(text, token)}")
+    return findings
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo-root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                         help="repository root (default: parent of this script's directory)")
     parser.add_argument("--report-only", action="store_true",
                         help="print findings but exit 0")
+    parser.add_argument("--report-extended", action="store_true",
+                        help="also report plan references in build/constraint/data files and "
+                             "defect / contract-section ids (never changes the exit status)")
     args = parser.parse_args()
 
     pattern = plan_patterns(args.repo_root)
@@ -91,6 +137,13 @@ def main():
 
     for f in findings:
         print(f)
+    if args.report_extended:
+        extended = extended_findings(args.repo_root, pattern, this_script)
+        if extended:
+            print("\nextended report (does not affect the exit status):")
+            for f in extended:
+                print(f)
+        print(f"extended report: {len(extended)} finding(s)", file=sys.stderr)
     if findings:
         print(f"\n{len(findings)} plan-document reference(s) found. Comments must be "
               f"timeless: state the rationale in place or cite the architectural spec.",

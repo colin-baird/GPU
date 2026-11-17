@@ -9,21 +9,13 @@
 namespace gpu_sim {
 
 // ---------------------------------------------------------------------------
-// TENSOR boundary-capture trace.
+// TENSOR boundary-capture trace: a deterministic, line-oriented dump of the tensor
+// orchestrator's cross-stage boundary events for the RTL replay and lockstep harnesses. The
+// normative schema is resources/trace_and_perf_counters.md section 4.
 //
-// A deterministic, line-oriented text dump of the tensor orchestrator's
-// cross-stage boundary events, written for consumption by RTL replay and
-// lockstep harnesses. The normative schema is
-// `resources/trace_and_perf_counters.md` -- this header implements it and must
-// not diverge from it.
-//
-// PURE SIMULATOR INSTRUMENTATION. The writer holds no Reg/Wire, sits on no
-// modelled edge, and no timing decision reads it. Its only coupling to the
-// timing model is a staging lifecycle that makes it STALL-IDEMPOTENT: the
-// producing stage stages records during evaluate() and calls commit_cycle()
-// only on a cycle that actually committed, so a writeback-stall-frozen cycle
-// (whose evaluate() re-runs identically next cycle) contributes exactly one
-// STALL record and no duplicated logical-time records.
+// Pure simulator instrumentation: no Reg/Wire, and no timing decision reads it. The producer
+// stages records during evaluate() and calls commit_cycle() only on a committed cycle, so a
+// writeback-stall-frozen cycle contributes one STALL record and no logical-time records.
 // ---------------------------------------------------------------------------
 
 // Machine geometry echoed into the header's CONFIG line, so a replay harness

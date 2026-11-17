@@ -1,0 +1,1044 @@
+{
+ "files": {
+  "rtl/common/butterfly_net.sv": {
+   "header": 27,
+   "longest_block": 3,
+   "comment_words": 540
+  },
+  "rtl/common/ctrl_pipe.sv": {
+   "header": 23,
+   "longest_block": 2,
+   "comment_words": 346
+  },
+  "rtl/common/fifo_async.sv": {
+   "header": 27,
+   "longest_block": 3,
+   "comment_words": 436
+  },
+  "rtl/common/fifo_mlab.sv": {
+   "header": 24,
+   "longest_block": 7,
+   "comment_words": 560
+  },
+  "rtl/common/fifo_ram.sv": {
+   "header": 24,
+   "longest_block": 4,
+   "comment_words": 502
+  },
+  "rtl/common/fifo_reg.sv": {
+   "header": 20,
+   "longest_block": 4,
+   "comment_words": 516
+  },
+  "rtl/common/pipe_delay.sv": {
+   "header": 8,
+   "longest_block": 2,
+   "comment_words": 125
+  },
+  "rtl/common/prio_lowest_oh.sv": {
+   "header": 14,
+   "longest_block": 2,
+   "comment_words": 179
+  },
+  "rtl/common/sync_2ff.sv": {
+   "header": 14,
+   "longest_block": 1,
+   "comment_words": 192
+  },
+  "rtl/core/alu_unit.sv": {
+   "header": 40,
+   "longest_block": 6,
+   "comment_words": 1903
+  },
+  "rtl/core/avl_axi3_bridge.sv": {
+   "header": 39,
+   "longest_block": 4,
+   "comment_words": 879
+  },
+  "rtl/core/cl_core.sv": {
+   "header": 28,
+   "longest_block": 3,
+   "comment_words": 596
+  },
+  "rtl/core/copy_dispatch.sv": {
+   "header": 35,
+   "longest_block": 5,
+   "comment_words": 633
+  },
+  "rtl/core/copy_engine.sv": {
+   "header": 39,
+   "longest_block": 8,
+   "comment_words": 3115
+  },
+  "rtl/core/copy_mem_smem_cluster.sv": {
+   "header": 42,
+   "longest_block": 5,
+   "comment_words": 936
+  },
+  "rtl/core/decode_cluster.sv": {
+   "header": 25,
+   "longest_block": 4,
+   "comment_words": 459
+  },
+  "rtl/core/decode_unit.sv": {
+   "header": 38,
+   "longest_block": 5,
+   "comment_words": 1937
+  },
+  "rtl/core/dispatch_pkg.sv": {
+   "header": 28,
+   "longest_block": 7,
+   "comment_words": 1369
+  },
+  "rtl/core/divide_unit.sv": {
+   "header": 38,
+   "longest_block": 5,
+   "comment_words": 1454
+  },
+  "rtl/core/fetch_unit.sv": {
+   "header": 34,
+   "longest_block": 6,
+   "comment_words": 1673
+  },
+  "rtl/core/frontend_cluster.sv": {
+   "header": 33,
+   "longest_block": 3,
+   "comment_words": 541
+  },
+  "rtl/core/gbar_sync_node.sv": {
+   "header": 25,
+   "longest_block": 6,
+   "comment_words": 433
+  },
+  "rtl/core/gprf_file.sv": {
+   "header": 21,
+   "longest_block": 1,
+   "comment_words": 304
+  },
+  "rtl/core/hbm_port_mux.sv": {
+   "header": 24,
+   "longest_block": 2,
+   "comment_words": 329
+  },
+  "rtl/core/host_data_bridge.sv": {
+   "header": 32,
+   "longest_block": 3,
+   "comment_words": 963
+  },
+  "rtl/core/instr_buffer.sv": {
+   "header": 28,
+   "longest_block": 5,
+   "comment_words": 1126
+  },
+  "rtl/core/instr_mem.sv": {
+   "header": 30,
+   "longest_block": 3,
+   "comment_words": 489
+  },
+  "rtl/core/issue_cluster.sv": {
+   "header": 39,
+   "longest_block": 5,
+   "comment_words": 1382
+  },
+  "rtl/core/issue_pkg.sv": {
+   "header": 26,
+   "longest_block": 7,
+   "comment_words": 1288
+  },
+  "rtl/core/l1_bank_array.sv": {
+   "header": 29,
+   "longest_block": 1,
+   "comment_words": 384
+  },
+  "rtl/core/l1_cluster.sv": {
+   "header": 51,
+   "longest_block": 6,
+   "comment_words": 1053
+  },
+  "rtl/core/l1_data_array.sv": {
+   "header": 48,
+   "longest_block": 6,
+   "comment_words": 2986
+  },
+  "rtl/core/l1_fill_skid.sv": {
+   "header": 34,
+   "longest_block": 3,
+   "comment_words": 513
+  },
+  "rtl/core/l1_mshr.sv": {
+   "header": 56,
+   "longest_block": 6,
+   "comment_words": 2458
+  },
+  "rtl/core/l1_pin_file.sv": {
+   "header": 38,
+   "longest_block": 3,
+   "comment_words": 596
+  },
+  "rtl/core/l1_tag_array.sv": {
+   "header": 46,
+   "longest_block": 4,
+   "comment_words": 992
+  },
+  "rtl/core/load_bridge.sv": {
+   "header": 24,
+   "longest_block": 2,
+   "comment_words": 477
+  },
+  "rtl/core/load_router.sv": {
+   "header": 22,
+   "longest_block": 1,
+   "comment_words": 301
+  },
+  "rtl/core/lsu_addr_fifo.sv": {
+   "header": 30,
+   "longest_block": 5,
+   "comment_words": 624
+  },
+  "rtl/core/lsu_agen.sv": {
+   "header": 41,
+   "longest_block": 7,
+   "comment_words": 1006
+  },
+  "rtl/core/lsu_cluster.sv": {
+   "header": 33,
+   "longest_block": 6,
+   "comment_words": 1256
+  },
+  "rtl/core/lsu_coalescer.sv": {
+   "header": 47,
+   "longest_block": 7,
+   "comment_words": 2763
+  },
+  "rtl/core/lsu_dispatch.sv": {
+   "header": 23,
+   "longest_block": 6,
+   "comment_words": 622
+  },
+  "rtl/core/lsu_gather_file.sv": {
+   "header": 49,
+   "longest_block": 6,
+   "comment_words": 1962
+  },
+  "rtl/core/lsu_l1.sv": {
+   "header": 43,
+   "longest_block": 7,
+   "comment_words": 4058
+  },
+  "rtl/core/lsu_mem_cluster.sv": {
+   "header": 14,
+   "longest_block": 4,
+   "comment_words": 182
+  },
+  "rtl/core/lsu_mem_if.sv": {
+   "header": 49,
+   "longest_block": 7,
+   "comment_words": 1626
+  },
+  "rtl/core/lsu_pkg.sv": {
+   "header": 13,
+   "longest_block": 6,
+   "comment_words": 375
+  },
+  "rtl/core/mem_bus_wrapper.sv": {
+   "header": 36,
+   "longest_block": 7,
+   "comment_words": 740
+  },
+  "rtl/core/mem_port_link.sv": {
+   "header": 37,
+   "longest_block": 4,
+   "comment_words": 594
+  },
+  "rtl/core/mem_port_link_far.sv": {
+   "header": 26,
+   "longest_block": 3,
+   "comment_words": 567
+  },
+  "rtl/core/mem_port_splitter.sv": {
+   "header": 45,
+   "longest_block": 6,
+   "comment_words": 1341
+  },
+  "rtl/core/multiply_unit.sv": {
+   "header": 31,
+   "longest_block": 6,
+   "comment_words": 927
+  },
+  "rtl/core/opcol.sv": {
+   "header": 23,
+   "longest_block": 2,
+   "comment_words": 366
+  },
+  "rtl/core/opcol_wb_cluster.sv": {
+   "header": 14,
+   "longest_block": 1,
+   "comment_words": 212
+  },
+  "rtl/core/reconv_stack.sv": {
+   "header": 37,
+   "longest_block": 6,
+   "comment_words": 2220
+  },
+  "rtl/core/scoreboard.sv": {
+   "header": 29,
+   "longest_block": 6,
+   "comment_words": 811
+  },
+  "rtl/core/sfu_unit.sv": {
+   "header": 38,
+   "longest_block": 6,
+   "comment_words": 2716
+  },
+  "rtl/core/sm_outer_cluster.sv": {
+   "header": 29,
+   "longest_block": 7,
+   "comment_words": 1418
+  },
+  "rtl/core/sm_top.sv": {
+   "header": 30,
+   "longest_block": 7,
+   "comment_words": 1727
+  },
+  "rtl/core/smem_bank_array.sv": {
+   "header": 22,
+   "longest_block": 2,
+   "comment_words": 303
+  },
+  "rtl/core/smem_front.sv": {
+   "header": 38,
+   "longest_block": 4,
+   "comment_words": 668
+  },
+  "rtl/core/smem_pkg.sv": {
+   "header": 20,
+   "longest_block": 6,
+   "comment_words": 651
+  },
+  "rtl/core/smem_route_detect.sv": {
+   "header": 31,
+   "longest_block": 4,
+   "comment_words": 589
+  },
+  "rtl/core/smem_serial_drain.sv": {
+   "header": 26,
+   "longest_block": 4,
+   "comment_words": 378
+  },
+  "rtl/core/smem_unit.sv": {
+   "header": 49,
+   "longest_block": 7,
+   "comment_words": 3042
+  },
+  "rtl/core/soc_csr.sv": {
+   "header": 39,
+   "longest_block": 4,
+   "comment_words": 1219
+  },
+  "rtl/core/soc_top.sv": {
+   "header": 33,
+   "longest_block": 6,
+   "comment_words": 1327
+  },
+  "rtl/core/tensor_array.sv": {
+   "header": 39,
+   "longest_block": 4,
+   "comment_words": 751
+  },
+  "rtl/core/tensor_cmd_fe.sv": {
+   "header": 45,
+   "longest_block": 4,
+   "comment_words": 684
+  },
+  "rtl/core/tensor_core_cluster.sv": {
+   "header": 25,
+   "longest_block": 5,
+   "comment_words": 899
+  },
+  "rtl/core/tensor_dispatch.sv": {
+   "header": 23,
+   "longest_block": 4,
+   "comment_words": 489
+  },
+  "rtl/core/tensor_drain.sv": {
+   "header": 49,
+   "longest_block": 5,
+   "comment_words": 1111
+  },
+  "rtl/core/tensor_mem.sv": {
+   "header": 47,
+   "longest_block": 5,
+   "comment_words": 1179
+  },
+  "rtl/core/tensor_pe.sv": {
+   "header": 15,
+   "longest_block": 4,
+   "comment_words": 337
+  },
+  "rtl/core/tensor_pkg.sv": {
+   "header": 10,
+   "longest_block": 6,
+   "comment_words": 695
+  },
+  "rtl/core/tensor_seq.sv": {
+   "header": 45,
+   "longest_block": 6,
+   "comment_words": 1268
+  },
+  "rtl/core/tensor_smem_cluster.sv": {
+   "header": 36,
+   "longest_block": 6,
+   "comment_words": 837
+  },
+  "rtl/core/tensor_stage.sv": {
+   "header": 46,
+   "longest_block": 7,
+   "comment_words": 2691
+  },
+  "rtl/core/warp_scheduler.sv": {
+   "header": 51,
+   "longest_block": 6,
+   "comment_words": 7229
+  },
+  "rtl/core/wb_arbiter.sv": {
+   "header": 30,
+   "longest_block": 5,
+   "comment_words": 775
+  },
+  "rtl/prim/prim_mult18x2_s_p2.sv": {
+   "header": 60,
+   "longest_block": 3,
+   "comment_words": 673
+  },
+  "rtl/prim/prim_mult33_s_p3.sv": {
+   "header": 48,
+   "longest_block": 3,
+   "comment_words": 504
+  },
+  "rtl/prim/prim_mult8_s.sv": {
+   "header": 22,
+   "longest_block": 9,
+   "comment_words": 275
+  },
+  "rtl/prim/prim_mult8_s_p2.sv": {
+   "header": 38,
+   "longest_block": 3,
+   "comment_words": 391
+  },
+  "rtl/prim/prim_ram_mlab.sv": {
+   "header": 353,
+   "longest_block": 7,
+   "comment_words": 4136
+  },
+  "rtl/prim/prim_ram_sdp.sv": {
+   "header": 117,
+   "longest_block": 13,
+   "comment_words": 1427
+  },
+  "rtl/prim/prim_ram_sdp_be.sv": {
+   "header": 263,
+   "longest_block": 17,
+   "comment_words": 3566
+  },
+  "rtl/prim/prim_ram_sdp_dc.sv": {
+   "header": 85,
+   "longest_block": 5,
+   "comment_words": 853
+  },
+  "runner/include/runner/backend.h": {
+   "header": 0,
+   "longest_block": 2,
+   "comment_words": 42
+  },
+  "runner/include/runner/backends/perf_sim_backend.h": {
+   "header": 0,
+   "longest_block": 7,
+   "comment_words": 150
+  },
+  "runner/include/runner/backends/rtl_backend.h": {
+   "header": 0,
+   "longest_block": 9,
+   "comment_words": 87
+  },
+  "runner/include/runner/backends/rtl_cl_backend.h": {
+   "header": 0,
+   "longest_block": 12,
+   "comment_words": 134
+  },
+  "runner/include/runner/backends/rtl_soc_backend.h": {
+   "header": 0,
+   "longest_block": 11,
+   "comment_words": 111
+  },
+  "runner/include/runner/exit_codes.h": {
+   "header": 0,
+   "longest_block": 4,
+   "comment_words": 85
+  },
+  "runner/include/runner/memory_dump.h": {
+   "header": 0,
+   "longest_block": 4,
+   "comment_words": 131
+  },
+  "runner/src/backend.cpp": {
+   "header": 0,
+   "longest_block": 2,
+   "comment_words": 27
+  },
+  "runner/src/backends/perf_sim_backend.cpp": {
+   "header": 0,
+   "longest_block": 6,
+   "comment_words": 667
+  },
+  "runner/src/backends/rtl_backend.cpp": {
+   "header": 0,
+   "longest_block": 4,
+   "comment_words": 477
+  },
+  "runner/src/backends/rtl_backend_common.h": {
+   "header": 0,
+   "longest_block": 5,
+   "comment_words": 419
+  },
+  "runner/src/backends/rtl_cl_backend.cpp": {
+   "header": 0,
+   "longest_block": 3,
+   "comment_words": 81
+  },
+  "runner/src/backends/rtl_soc_backend.cpp": {
+   "header": 0,
+   "longest_block": 3,
+   "comment_words": 136
+  },
+  "runner/src/main.cpp": {
+   "header": 0,
+   "longest_block": 4,
+   "comment_words": 45
+  },
+  "runner/src/memory_dump.cpp": {
+   "header": 0,
+   "longest_block": 4,
+   "comment_words": 72
+  },
+  "sim/include/gpu_sim/config.h": {
+   "header": 0,
+   "longest_block": 12,
+   "comment_words": 2907
+  },
+  "sim/include/gpu_sim/decoder.h": {
+   "header": 0,
+   "longest_block": 0,
+   "comment_words": 2
+  },
+  "sim/include/gpu_sim/elf_loader.h": {
+   "header": 0,
+   "longest_block": 5,
+   "comment_words": 194
+  },
+  "sim/include/gpu_sim/functional/alu.h": {
+   "header": 0,
+   "longest_block": 4,
+   "comment_words": 66
+  },
+  "sim/include/gpu_sim/functional/functional_model.h": {
+   "header": 0,
+   "longest_block": 6,
+   "comment_words": 700
+  },
+  "sim/include/gpu_sim/functional/memory.h": {
+   "header": 0,
+   "longest_block": 6,
+   "comment_words": 508
+  },
+  "sim/include/gpu_sim/functional/register_file.h": {
+   "header": 0,
+   "longest_block": 2,
+   "comment_words": 29
+  },
+  "sim/include/gpu_sim/functional/sfu_eval.h": {
+   "header": 0,
+   "longest_block": 5,
+   "comment_words": 54
+  },
+  "sim/include/gpu_sim/functional/tensor_memory.h": {
+   "header": 0,
+   "longest_block": 6,
+   "comment_words": 168
+  },
+  "sim/include/gpu_sim/isa.h": {
+   "header": 0,
+   "longest_block": 6,
+   "comment_words": 1061
+  },
+  "sim/include/gpu_sim/sfu_descriptor.h": {
+   "header": 0,
+   "longest_block": 7,
+   "comment_words": 450
+  },
+  "sim/include/gpu_sim/sim_thread_pool.h": {
+   "header": 0,
+   "longest_block": 7,
+   "comment_words": 209
+  },
+  "sim/include/gpu_sim/stats.h": {
+   "header": 0,
+   "longest_block": 4,
+   "comment_words": 1262
+  },
+  "sim/include/gpu_sim/timing/alu_unit.h": {
+   "header": 0,
+   "longest_block": 9,
+   "comment_words": 507
+  },
+  "sim/include/gpu_sim/timing/branch_predictor.h": {
+   "header": 0,
+   "longest_block": 0,
+   "comment_words": 2
+  },
+  "sim/include/gpu_sim/timing/branch_shadow_tracker.h": {
+   "header": 0,
+   "longest_block": 11,
+   "comment_words": 132
+  },
+  "sim/include/gpu_sim/timing/cache.h": {
+   "header": 0,
+   "longest_block": 7,
+   "comment_words": 2361
+  },
+  "sim/include/gpu_sim/timing/coalescing_unit.h": {
+   "header": 0,
+   "longest_block": 9,
+   "comment_words": 845
+  },
+  "sim/include/gpu_sim/timing/copy_boundary_trace.h": {
+   "header": 0,
+   "longest_block": 8,
+   "comment_words": 290
+  },
+  "sim/include/gpu_sim/timing/copy_engine.h": {
+   "header": 0,
+   "longest_block": 13,
+   "comment_words": 831
+  },
+  "sim/include/gpu_sim/timing/ctrl_pipe.h": {
+   "header": 0,
+   "longest_block": 10,
+   "comment_words": 130
+  },
+  "sim/include/gpu_sim/timing/decode_stage.h": {
+   "header": 0,
+   "longest_block": 10,
+   "comment_words": 235
+  },
+  "sim/include/gpu_sim/timing/divide_unit.h": {
+   "header": 0,
+   "longest_block": 7,
+   "comment_words": 429
+  },
+  "sim/include/gpu_sim/timing/dramsim3_memory.h": {
+   "header": 0,
+   "longest_block": 10,
+   "comment_words": 976
+  },
+  "sim/include/gpu_sim/timing/execution_unit.h": {
+   "header": 0,
+   "longest_block": 6,
+   "comment_words": 1037
+  },
+  "sim/include/gpu_sim/timing/fetch_stage.h": {
+   "header": 0,
+   "longest_block": 11,
+   "comment_words": 590
+  },
+  "sim/include/gpu_sim/timing/gbar_sync_node.h": {
+   "header": 0,
+   "longest_block": 10,
+   "comment_words": 385
+  },
+  "sim/include/gpu_sim/timing/hbm_dram_engine.h": {
+   "header": 0,
+   "longest_block": 9,
+   "comment_words": 240
+  },
+  "sim/include/gpu_sim/timing/hbm_f2.h": {
+   "header": 0,
+   "longest_block": 11,
+   "comment_words": 1856
+  },
+  "sim/include/gpu_sim/timing/ideal_ldst_path.h": {
+   "header": 0,
+   "longest_block": 11,
+   "comment_words": 225
+  },
+  "sim/include/gpu_sim/timing/instruction_buffer.h": {
+   "header": 0,
+   "longest_block": 8,
+   "comment_words": 189
+  },
+  "sim/include/gpu_sim/timing/issue_boundary_trace.h": {
+   "header": 0,
+   "longest_block": 11,
+   "comment_words": 347
+  },
+  "sim/include/gpu_sim/timing/ldst_unit.h": {
+   "header": 0,
+   "longest_block": 8,
+   "comment_words": 575
+  },
+  "sim/include/gpu_sim/timing/load_gather_buffer.h": {
+   "header": 0,
+   "longest_block": 9,
+   "comment_words": 752
+  },
+  "sim/include/gpu_sim/timing/machine_fabric.h": {
+   "header": 0,
+   "longest_block": 5,
+   "comment_words": 64
+  },
+  "sim/include/gpu_sim/timing/mem_port_link.h": {
+   "header": 0,
+   "longest_block": 12,
+   "comment_words": 719
+  },
+  "sim/include/gpu_sim/timing/mem_port_splitter.h": {
+   "header": 0,
+   "longest_block": 12,
+   "comment_words": 576
+  },
+  "sim/include/gpu_sim/timing/memory_boundary_trace.h": {
+   "header": 0,
+   "longest_block": 10,
+   "comment_words": 244
+  },
+  "sim/include/gpu_sim/timing/memory_interface.h": {
+   "header": 0,
+   "longest_block": 11,
+   "comment_words": 746
+  },
+  "sim/include/gpu_sim/timing/mshr.h": {
+   "header": 0,
+   "longest_block": 6,
+   "comment_words": 253
+  },
+  "sim/include/gpu_sim/timing/multi_sm_machine.h": {
+   "header": 0,
+   "longest_block": 12,
+   "comment_words": 492
+  },
+  "sim/include/gpu_sim/timing/multiply_unit.h": {
+   "header": 0,
+   "longest_block": 5,
+   "comment_words": 218
+  },
+  "sim/include/gpu_sim/timing/operand_collector.h": {
+   "header": 0,
+   "longest_block": 6,
+   "comment_words": 266
+  },
+  "sim/include/gpu_sim/timing/panic_controller.h": {
+   "header": 0,
+   "longest_block": 5,
+   "comment_words": 191
+  },
+  "sim/include/gpu_sim/timing/pipeline_stage.h": {
+   "header": 0,
+   "longest_block": 2,
+   "comment_words": 18
+  },
+  "sim/include/gpu_sim/timing/reg.h": {
+   "header": 0,
+   "longest_block": 12,
+   "comment_words": 969
+  },
+  "sim/include/gpu_sim/timing/reg_stats.h": {
+   "header": 0,
+   "longest_block": 5,
+   "comment_words": 119
+  },
+  "sim/include/gpu_sim/timing/scoreboard.h": {
+   "header": 0,
+   "longest_block": 4,
+   "comment_words": 196
+  },
+  "sim/include/gpu_sim/timing/sfu_unit.h": {
+   "header": 0,
+   "longest_block": 5,
+   "comment_words": 206
+  },
+  "sim/include/gpu_sim/timing/shared_memory_unit.h": {
+   "header": 0,
+   "longest_block": 12,
+   "comment_words": 742
+  },
+  "sim/include/gpu_sim/timing/tensor_boundary_trace.h": {
+   "header": 0,
+   "longest_block": 9,
+   "comment_words": 284
+  },
+  "sim/include/gpu_sim/timing/tensor_unit.h": {
+   "header": 0,
+   "longest_block": 11,
+   "comment_words": 1445
+  },
+  "sim/include/gpu_sim/timing/timing_model.h": {
+   "header": 0,
+   "longest_block": 8,
+   "comment_words": 1326
+  },
+  "sim/include/gpu_sim/timing/timing_trace.h": {
+   "header": 0,
+   "longest_block": 3,
+   "comment_words": 382
+  },
+  "sim/include/gpu_sim/timing/tmem_hazard_tracker.h": {
+   "header": 0,
+   "longest_block": 12,
+   "comment_words": 271
+  },
+  "sim/include/gpu_sim/timing/warp_scheduler.h": {
+   "header": 0,
+   "longest_block": 12,
+   "comment_words": 1772
+  },
+  "sim/include/gpu_sim/timing/warp_state.h": {
+   "header": 0,
+   "longest_block": 7,
+   "comment_words": 92
+  },
+  "sim/include/gpu_sim/timing/writeback_arbiter.h": {
+   "header": 0,
+   "longest_block": 9,
+   "comment_words": 419
+  },
+  "sim/include/gpu_sim/trace_event.h": {
+   "header": 0,
+   "longest_block": 4,
+   "comment_words": 363
+  },
+  "sim/include/gpu_sim/types.h": {
+   "header": 0,
+   "longest_block": 4,
+   "comment_words": 376
+  },
+  "sim/src/config.cpp": {
+   "header": 0,
+   "longest_block": 6,
+   "comment_words": 804
+  },
+  "sim/src/decoder.cpp": {
+   "header": 0,
+   "longest_block": 5,
+   "comment_words": 325
+  },
+  "sim/src/elf_loader.cpp": {
+   "header": 0,
+   "longest_block": 2,
+   "comment_words": 137
+  },
+  "sim/src/functional/alu.cpp": {
+   "header": 0,
+   "longest_block": 1,
+   "comment_words": 49
+  },
+  "sim/src/functional/functional_model.cpp": {
+   "header": 0,
+   "longest_block": 6,
+   "comment_words": 1788
+  },
+  "sim/src/functional/sfu_eval.cpp": {
+   "header": 0,
+   "longest_block": 7,
+   "comment_words": 360
+  },
+  "sim/src/sim_thread_pool.cpp": {
+   "header": 0,
+   "longest_block": 6,
+   "comment_words": 397
+  },
+  "sim/src/stats.cpp": {
+   "header": 0,
+   "longest_block": 3,
+   "comment_words": 56
+  },
+  "sim/src/timing/alu_unit.cpp": {
+   "header": 0,
+   "longest_block": 6,
+   "comment_words": 560
+  },
+  "sim/src/timing/branch_predictor.cpp": {
+   "header": 0,
+   "longest_block": 0,
+   "comment_words": 2
+  },
+  "sim/src/timing/cache.cpp": {
+   "header": 0,
+   "longest_block": 5,
+   "comment_words": 1642
+  },
+  "sim/src/timing/coalescing_unit.cpp": {
+   "header": 0,
+   "longest_block": 5,
+   "comment_words": 661
+  },
+  "sim/src/timing/copy_boundary_trace.cpp": {
+   "header": 0,
+   "longest_block": 2,
+   "comment_words": 107
+  },
+  "sim/src/timing/copy_engine.cpp": {
+   "header": 0,
+   "longest_block": 5,
+   "comment_words": 593
+  },
+  "sim/src/timing/decode_stage.cpp": {
+   "header": 0,
+   "longest_block": 4,
+   "comment_words": 212
+  },
+  "sim/src/timing/divide_unit.cpp": {
+   "header": 0,
+   "longest_block": 5,
+   "comment_words": 273
+  },
+  "sim/src/timing/dramsim3_memory.cpp": {
+   "header": 0,
+   "longest_block": 4,
+   "comment_words": 615
+  },
+  "sim/src/timing/fetch_stage.cpp": {
+   "header": 0,
+   "longest_block": 6,
+   "comment_words": 400
+  },
+  "sim/src/timing/gbar_sync_node.cpp": {
+   "header": 0,
+   "longest_block": 2,
+   "comment_words": 95
+  },
+  "sim/src/timing/hbm_dram_engine.cpp": {
+   "header": 0,
+   "longest_block": 3,
+   "comment_words": 109
+  },
+  "sim/src/timing/hbm_f2.cpp": {
+   "header": 0,
+   "longest_block": 5,
+   "comment_words": 1439
+  },
+  "sim/src/timing/ideal_ldst_path.cpp": {
+   "header": 0,
+   "longest_block": 4,
+   "comment_words": 113
+  },
+  "sim/src/timing/issue_boundary_trace.cpp": {
+   "header": 0,
+   "longest_block": 2,
+   "comment_words": 60
+  },
+  "sim/src/timing/ldst_unit.cpp": {
+   "header": 0,
+   "longest_block": 3,
+   "comment_words": 266
+  },
+  "sim/src/timing/load_gather_buffer.cpp": {
+   "header": 0,
+   "longest_block": 4,
+   "comment_words": 292
+  },
+  "sim/src/timing/mem_port_link.cpp": {
+   "header": 0,
+   "longest_block": 6,
+   "comment_words": 429
+  },
+  "sim/src/timing/mem_port_splitter.cpp": {
+   "header": 0,
+   "longest_block": 6,
+   "comment_words": 600
+  },
+  "sim/src/timing/memory_boundary_trace.cpp": {
+   "header": 0,
+   "longest_block": 2,
+   "comment_words": 43
+  },
+  "sim/src/timing/memory_interface.cpp": {
+   "header": 0,
+   "longest_block": 3,
+   "comment_words": 109
+  },
+  "sim/src/timing/mshr.cpp": {
+   "header": 0,
+   "longest_block": 2,
+   "comment_words": 46
+  },
+  "sim/src/timing/multi_sm_machine.cpp": {
+   "header": 0,
+   "longest_block": 5,
+   "comment_words": 398
+  },
+  "sim/src/timing/multiply_unit.cpp": {
+   "header": 0,
+   "longest_block": 2,
+   "comment_words": 151
+  },
+  "sim/src/timing/operand_collector.cpp": {
+   "header": 0,
+   "longest_block": 2,
+   "comment_words": 88
+  },
+  "sim/src/timing/panic_controller.cpp": {
+   "header": 0,
+   "longest_block": 3,
+   "comment_words": 54
+  },
+  "sim/src/timing/reg_stats.cpp": {
+   "header": 0,
+   "longest_block": 3,
+   "comment_words": 70
+  },
+  "sim/src/timing/sfu_unit.cpp": {
+   "header": 0,
+   "longest_block": 1,
+   "comment_words": 42
+  },
+  "sim/src/timing/shared_memory_unit.cpp": {
+   "header": 0,
+   "longest_block": 4,
+   "comment_words": 548
+  },
+  "sim/src/timing/tensor_boundary_trace.cpp": {
+   "header": 0,
+   "longest_block": 4,
+   "comment_words": 115
+  },
+  "sim/src/timing/tensor_unit.cpp": {
+   "header": 0,
+   "longest_block": 6,
+   "comment_words": 1431
+  },
+  "sim/src/timing/timing_model.cpp": {
+   "header": 0,
+   "longest_block": 6,
+   "comment_words": 3377
+  },
+  "sim/src/timing/timing_trace.cpp": {
+   "header": 0,
+   "longest_block": 0,
+   "comment_words": 2
+  },
+  "sim/src/timing/tmem_hazard_tracker.cpp": {
+   "header": 0,
+   "longest_block": 1,
+   "comment_words": 21
+  },
+  "sim/src/timing/warp_scheduler.cpp": {
+   "header": 0,
+   "longest_block": 6,
+   "comment_words": 2061
+  },
+  "sim/src/timing/writeback_arbiter.cpp": {
+   "header": 0,
+   "longest_block": 5,
+   "comment_words": 407
+  }
+ }
+}

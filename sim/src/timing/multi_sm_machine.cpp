@@ -27,10 +27,9 @@ MultiSmMachine::MultiSmMachine(std::vector<MultiSmSlot> sms, uint32_t link_stage
             throw std::invalid_argument("MultiSmMachine: every slot needs all four members");
         }
     }
-    // Each direction of an SM's control pipe pair is a DEPTH = 1 capture
-    // rank at the control-plane end plus link_stages free ranks (`soc_top`
-    // defines its CTL_STAGES as LINK_STAGES). The seam term is registered
-    // once at the control-plane end.
+    // Each control-pipe direction is a capture rank at the control-plane end
+    // plus link_stages free ranks (soc_top: CTL_STAGES = LINK_STAGES); the
+    // seam idle is registered once at the control-plane end.
     for (size_t s = 0; s < sms_.size(); ++s) {
         ctl_in_.push_back(std::make_unique<CtrlPipe>(link_stages + 1));
         ctl_out_.push_back(std::make_unique<CtrlPipe>(link_stages + 1));
@@ -43,10 +42,9 @@ void MultiSmMachine::tick_sm(uint32_t s) {
     const MultiSmSlot& slot = sms_[s];
     TimingModel& t = *slot.timing;
     if (out.ticking != 0) out.more = t.tick() ? 1 : 0;
-    // The terms the machine reads off this SM after its tick. The shared
-    // fabric's tick, which runs between here and their readers, reaches only
-    // its own side of the SM's crossings, so it changes none of them.
-    // Each is read only where its reader needs it.
+    // Terms the machine reads after the tick. The shared fabric's tick, which
+    // runs before their readers, reaches only its own side of the SM's
+    // crossings, so it changes none of them.
     out.port_idle =
         (out.ticking != 0 && out.more == 0 && slot.memory->current_port_idle()) ? 1 : 0;
     out.faulted = slot.model->is_panicked() ? 1 : 0;
@@ -80,18 +78,11 @@ bool MultiSmMachine::tick() {
         }
     }
 
-    // 2. Every launched, unfinished, uninhibited SM ticks. Two of the planes
-    //    the control-plane end samples this cycle are read off the state the
-    //    cycle starts from, before the tick: the SM's panic report face (a
-    //    register — a fault latched at issue in cycle t reports from t + 1)
-    //    and the port seam's live idle (`soc_top`'s `seam_far_idle`, a
-    //    reduction over the link's and the splitter's registers as they
-    //    stand this cycle, which the seam register then captures).
-    //    The SMs' ticks share nothing but the memory image, whose per-epoch
-    //    ownership (spec §5.4, §6.8) keeps them apart, and the fabric, each
-    //    reaching only its own ports; so they run on the simulation thread
-    //    pool, with everything that reads or writes machine state before
-    //    and after them, in SM order.
+    // 2. Every launched, unfinished, uninhibited SM ticks, on the thread
+    //    pool; machine state is read and written before and after, in SM
+    //    order. The panic face (registered: a fault at issue in cycle t
+    //    reports from t + 1) and the seam's live idle (soc_top's
+    //    seam_far_idle) are sampled before the tick.
     for (uint32_t s = 0; s < n; ++s) {
         MultiSmSlot& slot = sms_[s];
         cycle_out_[s].panic_face = slot.model->is_panicked() ? 1 : 0;
@@ -109,10 +100,8 @@ bool MultiSmMachine::tick() {
     for (uint32_t s = 0; s < n; ++s) {
         const SmCycle& out = cycle_out_[s];
         if (out.ticking == 0) continue;
-        // tick() returns false on the SM's DONE (current_sm_done(), the
-        // plane exported below) with its port seam idle — or, on a panicked
-        // SM, when its panic drain ends, which need not wait for the seam, so
-        // the seam's idle is required here too.
+        // A panicked SM's tick() returns false when its drain ends, without
+        // waiting for the seam, so finishing also requires the seam idle.
         if (!panicked_ && out.faulted != 0) {
             panicked_ = true;
             panicked_sm_ = s;
@@ -159,11 +148,9 @@ bool MultiSmMachine::tick() {
         uint32_t word = 0;
         if (faces_[s].current_ready()) word |= kOutReady;
         if (faces_[s].current_drained()) word |= kOutDrained;
-        // A faulted SM never presents retired: the RTL `sm_top` has no panic
+        // A faulted SM never presents retired or DONE: sm_top has no panic
         // drain, so its warps stay resident until the inhibit stops them, and
-        // a join reading the timing model's panic drain as §6.5's DONE would
-        // fire a release the program never reached (§4.9.1: the barrier adds
-        // no escape path).
+        // the barrier adds no escape path (spec §4.9.1).
         const bool faulted = out.faulted != 0;
         if (out.all_inactive != 0 && !faulted) word |= kOutInactive;
         if (out.sm_done != 0 && !faulted) word |= kOutDone;

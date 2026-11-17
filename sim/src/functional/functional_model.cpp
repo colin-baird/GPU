@@ -12,9 +12,7 @@
 
 namespace gpu_sim {
 
-// The fully-converged active mask: every lane in the warp active. A warp with
-// no divergence carries this mask on every instruction, which is what makes a
-// uniform binary bit-identical to the pre-divergence model.
+// The converged active mask: every lane of the warp active.
 static constexpr uint32_t FULL_ACTIVE_MASK =
     (WARP_SIZE >= 32) ? 0xFFFFFFFFu : ((1u << WARP_SIZE) - 1u);
 
@@ -47,24 +45,14 @@ void FunctionalModel::init_kernel(const SimConfig& config) {
     sequence_counter_ = 0;
     div_stack_peak_ = 0;
 
-    // TMEM and the scratchpad are NOT touched: TMEM is zeroed by CTRL.RESET
-    // only and persists across launches, and the scratchpad is cleared by
-    // neither (spec sec 6.6). Both carry the previous launch's contents into
-    // this one, exactly as the hardware's block RAMs do.
+    // TMEM and the scratchpad keep the previous launch's contents (spec sec 6.6).
 
     for (uint32_t w = 0; w < MAX_WARPS; ++w) {
-        // Every warp starts fully converged: all 32 lanes active, no armed rpc,
-        // empty stack.
+        // Every warp starts converged: all lanes active, no armed rpc, empty stack.
         active_mask_[w] = FULL_ACTIVE_MASK;
         armed_rpc_[w] = ArmedRpc{};
         div_stack_[w].clear();
-        // Per-warp TMEM base resets to 0 on every kernel launch (spec sec 2.2,
-        // 6.6), so a binary that never issues TMEMBASE addresses rows exactly
-        // as the literal imm12 even after a launch that moved its base.
         tmem_base_[w] = 0;
-        // Per-warp copy shape resets to the all-zero (illegal) descriptor on
-        // every kernel launch, so a CPASYNC before the launch's first CPSHAPE
-        // faults instead of inheriting a previous launch's shape.
         copy_shape_[w] = CopyShape{};
         if (w < config.num_warps) {
             warp_active_[w] = true;
@@ -75,8 +63,6 @@ void FunctionalModel::init_kernel(const SimConfig& config) {
     }
 }
 
-// CTRL.RESET (spec sec 6.6). TMEM is zeroed; the scratchpad's contents are
-// undefined after a reset, which the model makes visible by poisoning it.
 void FunctionalModel::reset() {
     reg_file_.reset();
     tmem_.reset();
@@ -107,12 +93,8 @@ bool FunctionalModel::push_div_stack(WarpId warp, uint32_t rpc, uint32_t other_p
 }
 
 void FunctionalModel::latch_panic(WarpId warp, uint32_t pc, uint32_t cause) {
-    // First-latch-wins (contract §4). Once a fault is latched, a later fault
-    // never overwrites its cause/warp/pc. This enforces the priority rule: an
-    // execute-registered fault (older in program order, provably on the
-    // committed path) beats any later trigger. With EBREAK unified into the
-    // functional execute() path (issue-registered, spec §4.8), single-issue
-    // already serializes fault sources, but the guard stays as the invariant.
+    // First fault wins (spec §4.8.4): a later fault never overwrites the latched
+    // cause, warp or PC.
     if (panicked_) return;
     panicked_ = true;
     panic_warp_ = warp;
@@ -165,9 +147,7 @@ void FunctionalModel::check_store_byte_collisions(WarpId warp_id, uint32_t pc,
 
     const uint8_t size = mem_access_size(d.mem_op);
     for (LaneId lane = 0; lane < WARP_SIZE; ++lane) {
-        // Inactive lanes write nothing and therefore collide with nothing
-        // (spec sec 2.6) -- the same exclusion the coalescer's residual mask
-        // applies on the store side.
+        // Inactive lanes write nothing, so collide with nothing (spec sec 2.6).
         if (!((mask >> lane) & 1u)) continue;
         const uint32_t addr = reg_file_.read(warp_id, lane, d.rs1) +
                               static_cast<uint32_t>(d.imm);
@@ -191,12 +171,9 @@ void FunctionalModel::check_store_byte_collisions(WarpId warp_id, uint32_t pc,
         size_t j = i + 1;
         while (j < count && writes[j].addr == writes[i].addr) {
             if (writes[j].value != writes[i].value) {
-                // Fatal: a plain std::runtime_error, the codebase's
-                // "programming error, abandon the run" mechanism
-                // (cpp_coding_standard.md sec Error Handling), matching the
-                // TMEMRD same-warp hazard checker. Deliberately NOT an
-                // architectural panic cause -- the rule is undefined behavior,
-                // not a hardware fault, and the checker has no RTL analog.
+                // A thrown programming error, not a panic cause: the rule is
+                // undefined behavior on hardware, not a fault, and has no RTL check
+                // (resources/cpp_coding_standard.md § Error Handling).
                 std::ostringstream msg;
                 msg << "Same-byte store collision: warp " << warp_id << " pc=0x"
                     << std::hex << pc << " lanes " << std::dec
@@ -232,23 +209,16 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
     evt.warp_id = warp_id;
     evt.pc = pc;
 
-    // Belt-and-braces (contract §3): once any fault is latched, no further
-    // instruction functionally executes — register/memory state at PANIC_PC
-    // reflects exactly the instructions issued before the fault. The timing
-    // backend already guarantees this (single-issue + the top-of-tick
-    // issue-inhibit never re-enters execute() after a fault); this guard makes
-    // it structural for every caller (notably the functional-only backend) and
-    // is side-effect-free — it returns a default event and does not advance the
-    // sequence counter.
+    // No instruction executes after a latched fault, so state at PANIC_PC reflects only
+    // the instructions issued before it (spec §4.8.4). The timing model's issue inhibit
+    // already ensures this; the guard covers every other caller. It returns a default
+    // event without advancing the sequence counter.
     if (panicked_) return evt;
 
     evt.sequence_number = sequence_counter_++;
 
-    // Runaway-PC fault (spec §4.8.4 point 8): a committed-path fetch past the
-    // end of instruction memory latches cause 0x8 with no architectural effect,
-    // rather than throwing. The speculative timing fetch tolerates the same OOB
-    // benignly via InstructionMemory::read_relaxed(); only this issue-path fetch
-    // registers the fault.
+    // Runaway PC (spec §4.8.4): a committed-path fetch past the end of instruction
+    // memory latches cause 0x8 with no architectural effect.
     if (!instr_mem_.in_bounds(pc)) {
         latch_panic(warp_id, pc, isa::PANIC_FETCH_OOB);
         return evt;
@@ -261,17 +231,13 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
     const uint32_t mask = active_mask_[warp_id];
     evt.active_mask = mask;
 
-    // The reconvergence PC armed by a preceding SETRPC (spec sec 2.6). A
-    // divergent branch consumes it; every instruction re-derives the armed slot
-    // for the NEXT instruction at the end of execute() (SETRPC arms, everything
-    // else clears — the pass guarantees SETRPC is adjacent to its branch).
+    // The reconvergence PC armed by the preceding SETRPC (spec sec 2.6), consumed by a
+    // divergent branch. The end of execute() re-arms or clears the slot for the next
+    // instruction; the divergence pass places SETRPC immediately before its branch.
     const ArmedRpc armed = armed_rpc_[warp_id];
 
-    // Uniform-only contract (spec sec 2.6): tensor ops, the copy-engine ops,
-    // BARRIER, GBARRIER, and the whole-warp control ops (ECALL/EBREAK) require a full
-    // active mask. A partial mask means a warp-uniform op was placed inside a
-    // divergent region — a fatal error. TMEMRD is deliberately absent: it is
-    // genuinely per-lane, and masked lanes simply do not read.
+    // Full-mask-required ops (spec sec 2.6) panic under a partial mask. TMEMRD is not
+    // one: it is per-lane, and masked lanes do not read.
     if (mask != FULL_ACTIVE_MASK) {
         switch (d.type) {
         case InstructionType::TMMA:
@@ -303,25 +269,12 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         return evt;
     }
 
-    // Memory alignment + out-of-bounds pre-check (spec §2.1, §4.8.4 point 8,
-    // causes 0x9/0x7). Validate every active lane's effective address BEFORE the
-    // main sweep commits any lane's read or write, so a fault suppresses ALL of
-    // the instruction's architectural effects (no partial-lane store, no rd
-    // write) — the faulting instruction's own writes are suppressed. For each
-    // active lane in lane order, ALIGNMENT is checked first, then bounds; the
-    // first violating lane determines the latched cause (0x9 misaligned before
-    // 0x7 OOB within a lane). Natural alignment (LW/SW 4-byte, LH/LHU/SH 2-byte,
-    // byte access always aligned) also guarantees no 128-byte line crossing
-    // (§5.2), so that pipeline assumption is enforced here rather than assumed.
-    // Address-only and cheap. Shared-memory (SHLD/SHST) is intentionally
-    // excluded: the scratchpad is word-masked and clamp-tolerant (§5.7) with no
-    // fault path.
-    //
-    // The same pass carries the cheap screen for the store path's same-byte
-    // collision rule (spec §5.2): active lanes whose byte ranges run strictly
-    // ascending and non-overlapping cannot name a common byte, which is the
-    // shape of every coalesced store, so the O(n log n) checker below runs only
-    // on the accesses that shape does not cover.
+    // Alignment and bounds pre-check (spec §4.8.4 point 8): every active lane is checked,
+    // in lane order and alignment (0x9) before bounds (0x7), before any lane commits, so
+    // a fault leaves no architectural effect. Natural alignment also keeps each access in
+    // one line (spec §5.1). SHLD/SHST have no fault path (spec §5.7). The same pass screens
+    // for the same-byte store rule (spec §5.2): lanes whose byte ranges ascend without
+    // overlap cannot collide, so the checker runs only otherwise.
     bool store_ranges_disjoint = true;
     if (d.type == InstructionType::LOAD || d.type == InstructionType::STORE) {
         const uint8_t size = mem_access_size(d.mem_op);
@@ -346,23 +299,16 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         }
     }
 
-    // Same-byte store-collision check (spec §5.2). Hoisted above the lane sweep
-    // so it observes the whole warp store — a collision spans the store, not a
-    // beat — and so no byte has committed when it faults.
+    // Same-byte store-collision check (spec §5.2), ahead of the lane sweep so it sees the
+    // whole warp store and no byte has committed when it throws.
     if (d.type == InstructionType::STORE && !store_ranges_disjoint) {
         check_store_byte_collisions(warp_id, pc, d, mask);
     }
 
-    // Control-flow target own-write suppression (spec §4.8.4 point 3b, causes
-    // 0x4/0x9). An indirect/unconditional jump whose OWN link-register write
-    // (pc+4 to rd) would otherwise commit in the lane sweep is checked here,
-    // BEFORE the sweep, so a fault latches with zero architectural mutation.
-    //
-    // JALR: active lanes must agree on the computed target (non-uniform ⇒ 0x4),
-    // and the shared target must be 4-byte aligned. JALR masks only bit 0
-    // (RV32I), so a target ≡ 2 (mod 4) is reachable and is an
-    // instruction-address-misaligned fault (0x9). Uniformity is checked first —
-    // a non-uniform jump has no single target to align-check.
+    // Jump-target faults are checked before the lane sweep so a fault suppresses the
+    // link write (spec §4.8.4 point 3b). JALR: active lanes must agree on the target
+    // (else 0x4), then the target must be 4-byte aligned (else 0x9); JALR clears only
+    // bit 0, so a target of 2 mod 4 is reachable.
     if (d.type == InstructionType::JALR) {
         bool target_set = false;
         uint32_t target = 0;
@@ -384,9 +330,8 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         }
     }
 
-    // JAL: unconditional taken jump to pc + sext(J-imm). The J-immediate is a
-    // multiple of 2, so a target ≡ 2 (mod 4) is reachable and faults 0x9. Hoist
-    // above the lane sweep so the link write (pc+4 to rd) is suppressed.
+    // JAL: the J-immediate is a multiple of 2, so a target of 2 mod 4 is reachable and
+    // faults 0x9.
     if (d.type == InstructionType::JAL) {
         uint32_t target = pc + static_cast<uint32_t>(d.imm);
         if (target & 0x3u) {
@@ -395,18 +340,14 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         }
     }
 
-    // Per-lane control accumulators, resolved after the lane sweep. BRANCH
-    // builds a taken-mask over the active lanes; JALR uniformity was already
-    // proven in the pre-pass above, so the sweep just records the shared target.
+    // Per-lane control accumulators, resolved after the lane sweep: BRANCH's taken-mask
+    // over the active lanes, and JALR's target (uniform, checked above).
     uint32_t taken_mask = 0;
     bool jalr_target_set = false;
     uint32_t jalr_target = 0;
 
     for (LaneId lane = 0; lane < WARP_SIZE; ++lane) {
-        // Inactive lanes have NO architectural effect: no register write, no
-        // memory access, no TLOOKUP/TMEM read. Their per-lane TraceEvent arrays
-        // are zeroed deterministically so a masked lane can never leak a stale
-        // value into the timing model.
+        // Inactive lanes have no architectural effect, and their TraceEvent slots are zero.
         if (!((mask >> lane) & 1u)) {
             evt.results[lane] = 0;
             evt.mem_addresses[lane] = 0;
@@ -444,8 +385,7 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
 
         case InstructionType::JALR: {
             result = pc + 4;  // Return address (link written under has_rd below)
-            // Uniformity was proven in the pre-pass, so record the shared target
-            // (from the first active lane) for the post-sweep redirect.
+            // The target is uniform (checked above); record the first active lane's.
             uint32_t lane_target = (rs1_val + static_cast<uint32_t>(d.imm)) & ~1u;
             if (!jalr_target_set) {
                 jalr_target = lane_target;
@@ -455,9 +395,8 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         }
 
         case InstructionType::BRANCH:
-            // Per-lane comparison (spec sec 2.6): active lanes that take the
-            // branch join the taken-mask. The uniform-vs-divergent decision is
-            // made after the sweep from taken_mask.
+            // Per-lane comparison (spec sec 2.6); uniform vs divergent is decided after
+            // the sweep from taken_mask.
             if (evaluate_branch(d.branch_op, rs1_val, rs2_val)) {
                 taken_mask |= (1u << lane);
             }
@@ -487,51 +426,31 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             break;
 
         case InstructionType::DIV:
-            // Capture the raw per-lane dividend for the timing model's radix-2
-            // leading-zero-skip early-out (mirrors the mem_addresses /
-            // tlookup_indices per-lane capture pattern). The iteration-count
-            // policy lives in DivideUnit::accept(); the functional model only
-            // forwards the value. The divisor is not captured — a standard FSM
-            // divider's iteration count is divisor-independent.
+            // The dividend sets the timing model's divide iteration count (DivideUnit);
+            // the divisor does not affect it.
             evt.div_dividend[lane] = rs1_val;
             result = execute_div(d.muldiv_op, rs1_val, rs2_val);
             break;
 
         case InstructionType::TMMA: {
-            // TMMA.LO/HI: 16x16x16 weight-stationary tile matmul (spec sec
-            // 2.2). Every tensor instruction is warp-uniform: a_base/b_base
-            // are read from lane 0 only, so the actual work happens once per
-            // instruction (guarded by lane==0) rather than once per lane.
-            // rs1_val/rs2_val above already carry a_base/b_base AT LANE 0 when
-            // lane==0 (rs2 was set to the rd-field mux value by the decoder,
-            // spec sec 4.4).
+            // TMMA.LO/HI (spec sec 2.2). Tensor ops are warp-uniform and run once, under
+            // lane 0, from lane 0's a_base (rs1) and b_base (the rd field, which the
+            // decoder routes to rs2; spec sec 4.4).
             if (lane == 0) {
                 uint32_t a_base = rs1_val;
                 uint32_t b_base = rs2_val;
-                // Capture the raw operand bases for the timing model's SMEM
-                // streamer bank model (spec sec 4.6.1). Pure observation --
-                // the architectural effect below is unchanged.
+                // Operand bases for the timing model's SMEM streamer (spec sec 4.6.1).
                 evt.tensor_a_base = a_base;
                 evt.tensor_b_base = b_base;
-                // Operand bank-row alignment (spec sec 4.6.1). The staging
-                // buffer fills with ALIGNED bank-row reads, so an aligned base
-                // makes a tile a fixed 2-read fill; an unaligned one straddles
-                // and needs 3, which would force a variable-length fill
-                // sequencer into the orchestrator. Enforced rather than
-                // absorbed so that control stays fixed-length -- the cost to
-                // software is nil (every kernel already stages 256-B-aligned
-                // tiles). Checked before the tile is consumed so a violating
-                // kernel faults instead of silently costing an extra fetch.
+                // The operand alignment rule (spec sec 4.6.1), checked before the tile is
+                // consumed.
                 if (!tensor_operand_aligned(a_base) ||
                     !tensor_operand_aligned(b_base)) {
                     latch_panic(warp_id, pc, isa::PANIC_TENSOR_OPERAND_ALIGN);
                     break;
                 }
-                // Tile rows are stored under the intra-tile XOR row swizzle
-                // (spec sec 2.2): logical row r lives at the 16-B chunk
-                // isa::tensor_tile_row_addr(base, r) derives from the operand
-                // base's bits 10:8 -- one 3-bit extract in hardware, no
-                // side-band state. Row bytes stay linear within a chunk.
+                // Tile rows are stored under the XOR row swizzle (spec sec 2.2) that
+                // isa::tensor_tile_row_addr() encodes; bytes are linear within a row.
                 std::array<std::array<int8_t, TENSOR_ARRAY_DIM>, TENSOR_ARRAY_DIM> a_tile{};
                 std::array<std::array<int8_t, TENSOR_ARRAY_DIM>, TENSOR_ARRAY_DIM> b_tile{};
                 for (uint32_t i = 0; i < TENSOR_ARRAY_DIM; ++i) {
@@ -549,16 +468,13 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                     }
                 }
                 auto tile = execute_tmma_tile(a_tile, b_tile);
-                // Resolve the TMEM base once (spec sec 2.2): wrap (base + imm)
-                // to 12 bits, then sweep the 16 accumulate rows as
-                // effective_row + i with NO re-wrap — rows past the last hit
-                // the sec 7.1 clamp (out-of-range write dropped).
+                // Wrap (base + imm) once (spec sec 2.2); the accumulate rows are
+                // effective_row + i with no re-wrap, so rows past the last are dropped
+                // (spec sec 7.1).
                 const uint32_t effective_row =
                     (tmem_base_[warp_id] + d.tmem_row) & 0xFFFu;
-                // Publish the resolved row for the timing model (spec sec
-                // 4.6.1): the orchestrator FIFO entry carries it, and the TMEM
-                // accumulate-read schedule the TMEMRD parity issue gate
-                // projects is derived from it.
+                // The resolved row rides the timing model's orchestrator FIFO entry
+                // (spec sec 4.6.1).
                 evt.tensor_row = effective_row;
                 for (uint32_t i = 0; i < TENSOR_ARRAY_DIM; ++i) {
                     tmem_.accumulate_half(effective_row + i, d.tmma_hi, tile[i].data());
@@ -576,10 +492,8 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                 // Burst base for the streamer bank model (spec sec 4.6.1);
                 // TMEMLD has no second operand, so tensor_b_base stays 0.
                 evt.tensor_a_base = addr;
-                // TMEMLD's burst is specified as a SINGLE full-bandwidth
-                // bank-row read (spec sec 2.2.1). An unaligned base would span
-                // two rows and break exactly that claim, so the same alignment
-                // contract applies.
+                // The burst is aligned bank-row reads (spec sec 2.2.1), so the operand
+                // alignment rule applies.
                 if (!tensor_operand_aligned(addr)) {
                     latch_panic(warp_id, pc, isa::PANIC_TENSOR_OPERAND_ALIGN);
                     break;
@@ -625,13 +539,9 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             break;
 
         case InstructionType::TMEMBASE:
-            // TMEMBASE imm12: latch the issuing warp's per-warp TMEM base
-            // register (spec sec 2.2). Warp-uniform, no per-lane effect; the
-            // 12-bit base (carried in d.tmem_row) is applied to every LATER
-            // TMEM row reference. Because the functional model executes at
-            // issue in program order, this base is visible to every subsequent
-            // TMEM op and to no earlier one — hence no hazard, no scoreboard
-            // bit, no issue gate (spec sec 2.5).
+            // TMEMBASE (spec sec 2.2): latch the warp's TMEM base (carried in
+            // d.tmem_row) for its later TMEM row references. Executing at issue makes
+            // it visible to exactly those, so it needs no issue gate (spec sec 2.5).
             if (lane == 0) {
                 tmem_base_[warp_id] = static_cast<uint16_t>(d.tmem_row & 0xFFFu);
             }
@@ -644,14 +554,9 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             break;
 
         case InstructionType::COPY_SHAPE:
-            // CPSHAPE rs1, rs2: latch the issuing warp's copy shape (spec sec
-            // 2.7). Warp-uniform, no per-lane effect and no GPRF write; the
-            // stride comes from rs1 and the {row_bytes, rows, mode} triple is
-            // unpacked from rs2. NOTHING is validated here: legality is a
-            // property of the whole descriptor (shape + bases), so it is
-            // checked once at the consuming CPASYNC. Because the functional
-            // model executes at issue in program order, this shape is visible
-            // to every LATER CPASYNC of this warp and to no earlier one.
+            // CPSHAPE (spec sec 2.7): latch the warp's copy shape. Nothing is validated
+            // here; legality belongs to the whole descriptor and is checked at the
+            // consuming CPASYNC.
             if (lane == 0) {
                 const isa::CopyShapeFields fields = isa::unpack_copy_shape(rs2_val);
                 CopyShape shape;
@@ -664,31 +569,21 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
             break;
 
         case InstructionType::COPY_ASYNC: {
-            // CPASYNC rs1, rs2: enqueue one 2D global->SMEM copy descriptor
-            // (spec sec 2.7). Warp-uniform: G/D are read from lane 0 only.
-            // Architecturally the whole copy happens HERE, at issue, in program
-            // order -- exactly like TMMA's tile matmul. The timing-model copy
-            // engine models only the cycles.
+            // CPASYNC (spec sec 2.7): one 2D global->SMEM copy from lane 0's source G
+            // (rs1) and destination D (rs2). The whole copy happens here, at issue; the
+            // timing model's copy engine models only its cycles.
             if (lane == 0) {
                 const uint32_t src_base = rs1_val;
                 const uint32_t dest_base = rs2_val;
                 const CopyShape shape = copy_shape_[warp_id];
-                // Publish the fully resolved descriptor for the timing model
-                // (the tensor_a_base precedent). Pure observation -- captured
-                // before the legality gate so a faulting descriptor is still
-                // visible to a trace consumer.
+                // The resolved descriptor for the timing model, captured before the
+                // legality gate so a faulting descriptor is still traced.
                 evt.copy_src_base = src_base;
                 evt.copy_dest_base = dest_base;
                 evt.copy_row_stride = shape.stride;
                 evt.copy_shape_packed = isa::pack_copy_shape(
                     shape.rows, shape.row_bytes, shape.mode);
-                // Descriptor legality (spec sec 2.7). The engine's address
-                // generator is fixed-function: it walks whole 32-bit words out
-                // of aligned global lines into whole SMEM words, and in TILE
-                // mode it needs 16-B chunks landing in 256-B tile slots for the
-                // self-keyed XOR to stay a per-tile row permutation. Everything
-                // below is that contract, checked BEFORE any byte moves so a
-                // violating kernel faults with zero architectural effect.
+                // Descriptor legality (spec sec 2.7), checked before any byte moves.
                 const bool mode_ok = shape.mode == isa::COPY_MODE_LINEAR ||
                                      shape.mode == isa::COPY_MODE_TILE;
                 bool legal = mode_ok && shape.rows >= 1 &&
@@ -702,24 +597,12 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                     legal = (shape.row_bytes % 16u) == 0 &&
                             (dest_base % 256u) == 0;
                 }
-                // A row must FIT THE LINE-BUFFER FILE (spec sec 2.7.2): its
-                // covering-line count may not exceed copy_engine_max_inflight.
-                // The engine holds every one of a row's line buffers until the
-                // whole row has landed and been written (spec sec 4.6.2), so a
-                // longer row could never assemble -- it would wedge the walker
-                // rather than run slowly, which is why this is a legality rule
-                // and not a throughput property.
-                //
-                // THE WORST ROW IS NOT ALWAYS ROW 0. The count depends on r
-                // only through the intra-line offset (G + r*S) mod line, so a
-                // word-aligned G with a small S walks the offset up as r grows
-                // (S = 4 puts row 31 at offset 124 where row 0 sits at 0). That
-                // sequence is periodic in r with period line / gcd(S mod line,
-                // line) -- gcd(0, line) is line, so a stride of whole lines
-                // falls out of the same expression as period 1 -- and the
-                // alignment rules above already force S % 4 == 0, so the period
-                // is at most line/4 (32 at the default geometry) and probing
-                // min(R, period) rows is exact.
+                // A row's covering-line count may not exceed copy_engine_max_inflight:
+                // the engine holds all of a row's line buffers until the row is written,
+                // so a longer row would wedge it (spec sec 2.7.2, 4.6.2). The worst row
+                // need not be row 0; the line offset of row r is periodic in r with
+                // period line / gcd(S mod line, line), so probing min(R, period) rows is
+                // exact (spec sec 2.7.2).
                 if (legal && config_.cache_line_size_bytes != 0) {
                     const uint32_t line = config_.cache_line_size_bytes;
                     const uint32_t period =
@@ -727,11 +610,8 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                     const uint32_t probes = std::min(shape.rows, period);
                     uint32_t worst_lines = 0;
                     for (uint32_t r = 0; r < probes; ++r) {
-                        // The row base wraps at 32 bits exactly as the engine's
-                        // address generator computes it, and the covering-line
-                        // count is the timing model's own closed form (isa.h),
-                        // so the bound cannot measure a row differently from
-                        // the walker that has to hold it.
+                        // The same 32-bit row-base wrap and isa::copy_row_lines() the
+                        // engine's walker uses.
                         worst_lines = std::max(
                             worst_lines,
                             isa::copy_row_lines(src_base + r * shape.stride,
@@ -743,11 +623,9 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                     latch_panic(warp_id, pc, isa::PANIC_COPY_DESC);
                     break;
                 }
-                // Global out-of-bounds follows the ordinary data-path
-                // convention (cause 0x7): validate every source row's extent
-                // first, so a partially-in-bounds descriptor writes nothing.
-                // 64-bit arithmetic keeps a wrapping G + r*S from aliasing back
-                // into range.
+                // Source bounds (cause 0x7): every row is checked first, so a partly
+                // out-of-bounds descriptor writes nothing. 64-bit arithmetic keeps a
+                // wrapping G + r*S from aliasing back into range.
                 bool src_in_bounds = true;
                 for (uint32_t r = 0; r < shape.rows && src_in_bounds; ++r) {
                     const uint64_t row_addr = static_cast<uint64_t>(src_base) +
@@ -761,13 +639,9 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
                     latch_panic(warp_id, pc, isa::PANIC_MEM_OOB);
                     break;
                 }
-                // The copy itself. Destination addressing is the one thing that
-                // differs between the modes: LINEAR packs rows contiguously,
-                // TILE scatters through the shared closed form in isa.h (the
-                // SAME function the engine's RTL address generator and the
-                // tests use). SMEM writes go through the masked, clamp-tolerant
-                // byte API -- an out-of-range destination is silently dropped,
-                // exactly like SHST (spec sec 5.7); there is no SMEM fault path.
+                // LINEAR packs rows contiguously; TILE scatters through
+                // isa::copy_tile_dest_addr(). An out-of-range destination byte is
+                // dropped, as for SHST (spec sec 5.7).
                 for (uint32_t r = 0; r < shape.rows; ++r) {
                     const uint32_t row_src = src_base + r * shape.stride;
                     for (uint32_t j = 0; j < shape.row_bytes; ++j) {
@@ -784,9 +658,8 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         }
 
         case InstructionType::COPY_WAIT:
-            // Issue-stage gate only, exactly like TWAIT: functionally a no-op.
-            // The outstanding-copy-counter wait is enforced by the warp
-            // scheduler (spec sec 2.5), not by any state change here.
+            // Issue-stage gate only, like TWAIT: functionally a no-op; the warp
+            // scheduler enforces the outstanding-copy wait (spec sec 2.5).
             break;
 
         case InstructionType::SETRPC:
@@ -814,14 +687,9 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         }
 
         case InstructionType::SHARED_LOAD: {
-            // SHLD: byte-addressed scratchpad load. Effective address is
-            // rs1 + imm_i; SharedMemory::read32() masks the low two bits, so a
-            // misaligned address silently maps to its containing word — the
-            // ISA requires 4-byte alignment. The byte address is recorded in
-            // mem_addresses[] for the SharedMemoryUnit's bank-conflict
-            // analysis (bank = (addr >> 2) & (banks-1)); mem_size is 4. The
-            // is_shared_load flag (not is_load) is what the AGU routes on, so
-            // the global coalescer never sees this op.
+            // SHLD (spec sec 2.4): a word load; SharedMemory::read32() ignores the low
+            // two address bits. is_shared_load, not is_load, routes it to the
+            // shared-memory unit, so the global coalescer never sees it.
             uint32_t addr = rs1_val + static_cast<uint32_t>(d.imm);
             evt.mem_addresses[lane] = addr;
             evt.mem_size[lane] = 4;
@@ -831,10 +699,7 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         }
 
         case InstructionType::SHARED_STORE: {
-            // SHST: byte-addressed scratchpad store. Effective address is
-            // rs1 + imm_s; SharedMemory::write32() masks the low two bits.
-            // Out-of-bounds writes are silently dropped. The is_shared_store
-            // flag routes the AGU push to the shared-memory FIFO.
+            // SHST: as SHLD; is_shared_store routes it to the shared-memory unit.
             uint32_t addr = rs1_val + static_cast<uint32_t>(d.imm);
             evt.mem_addresses[lane] = addr;
             evt.store_data[lane] = rs2_val;
@@ -876,20 +741,13 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         case InstructionType::FENCE:
             break;
 
-        // All-warp synchronization. Functionally a no-op: the cross-warp
-        // ordering it guarantees is enforced entirely by the warp scheduler's
-        // issue gate (issue order == functional execution order), so no
-        // architectural state changes here. PC advance happens via the normal
-        // issue-time execute() return.
+        // All-warp barrier: functionally a no-op, since the warp scheduler's issue gate
+        // enforces the ordering and issue order is execution order (spec sec 2.5).
         case InstructionType::BARRIER:
             break;
 
-        // Grid-wide synchronization across every SM of the launch. Functionally
-        // a no-op for the same reason BARRIER is: the ordering it guarantees is
-        // enforced by the issue-stage park and the machine-level release, which
-        // together make issue order the execution order across the join. The
-        // epoch's memory visibility is a property of the release, not of this
-        // instruction's architectural effect.
+        // Grid-wide barrier: a no-op for the same reason, with the issue-stage park and
+        // the machine-level release enforcing the order (spec sec 2.5).
         case InstructionType::GBARRIER:
             break;
 
@@ -900,10 +758,7 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
 
         evt.results[lane] = result;
 
-        // Route the write to the GPRF under the has_rd guard. TMEM writes
-        // (TMMA/TMEMLD/TMEMZ) are NOT routed here -- they write
-        // FunctionalTensorMemory directly in their case bodies above and
-        // always have has_rd=false, so they never reach this path.
+        // GPRF write. TMEM writers have has_rd = false and write TMEM in their cases.
         if (d.has_rd && d.rd != 0 && d.type != InstructionType::ECALL &&
             d.type != InstructionType::EBREAK && d.type != InstructionType::BRANCH &&
             d.type != InstructionType::STORE && d.type != InstructionType::FENCE &&
@@ -912,13 +767,9 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         }
     }
 
-    // Control-flow resolution (spec sec 2.6, armed-rpc scheme). Runs once after
-    // the lane sweep so it sees the full taken-mask / JALR uniformity and
-    // updates the warp's active mask and reconvergence stack in program order.
-    // JAL/JALR keep the scalar branch fields (unconditional, no divergence); a
-    // conditional branch is uniform (scalar fields) or divergent (push using the
-    // armed rpc); JOIN drains matching stack entries. SETRPC only arms — handled
-    // in the armed-slot update after this switch.
+    // Control-flow resolution (spec sec 2.6), once per instruction after the lane sweep.
+    // JAL/JALR never diverge; a conditional branch is uniform or pushes the armed rpc;
+    // JOIN drains matching stack entries. SETRPC only arms, after this switch.
     switch (d.type) {
     case InstructionType::JAL:
         evt.is_branch = true;
@@ -927,8 +778,7 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         break;
 
     case InstructionType::JALR:
-        // Uniformity guaranteed by the pre-sweep pass (a non-uniform target
-        // would have latched cause 0x4 and returned before any link write).
+        // Uniform: a non-uniform target faulted 0x4 before the sweep.
         evt.is_branch = true;
         evt.branch_taken = true;
         evt.branch_target = jalr_target;
@@ -937,20 +787,15 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
     case InstructionType::BRANCH:
         evt.is_branch = true;
         evt.branch_target = pc + static_cast<uint32_t>(d.imm);
-        // Instruction-address-misaligned (cause 0x9). A TAKEN branch to a target
-        // PC that is not 4-byte aligned faults at the branch's issue with the
-        // redirect suppressed; a conditional branch has no register write, so
-        // nothing else to suppress. A NOT-taken branch (taken_mask == 0) never
-        // faults even if its encoded target is misaligned (RISC-V semantics). The
-        // check precedes the divergence resolution below, so a divergent branch
-        // to a bad target latches 0x9 rather than pushing the reconvergence stack.
+        // A branch taken by any lane to a target that is not 4-byte aligned faults 0x9
+        // before the divergence resolution, so it never pushes the stack. A branch no
+        // lane takes never faults (RISC-V semantics).
         if (taken_mask != 0 && (evt.branch_target & 0x3u)) {
             latch_panic(warp_id, pc, isa::PANIC_MISALIGNED);
             break;
         }
         if (taken_mask == 0 || taken_mask == mask) {
-            // Uniform: every active lane agrees. Exactly today's behavior — the
-            // scalar branch_taken/branch_target fields drive the redirect.
+            // Uniform: the scalar branch_taken/branch_target fields drive the redirect.
             evt.branch_taken = (taken_mask == mask);
             evt.div_outcome = DivergenceOutcome::UNIFORM_BRANCH;
         } else if (!armed.valid) {
@@ -998,21 +843,13 @@ TraceEvent FunctionalModel::execute(WarpId warp_id, uint32_t pc) {
         }
         if (did_switch) {
             evt.div_outcome = DivergenceOutcome::JOIN_SWITCH;
-            // The spent run popped BEFORE the switch (0 for a switch into
-            // the top). The timing model charges the RAM-backed stack's
-            // one-cycle-per-pop cost for a run of two or more and defers the
-            // switch's redirect behind the walk (spec sec 2.6); a run of one
-            // resolves in the same cycle as a plain switch. Functional
-            // semantics are UNCHANGED -- the drain above is still atomic;
-            // this is a timing hint only.
+            // Entries merged before the switch: a timing hint for the stack's pop
+            // cost (spec sec 2.6). The drain above is atomic.
             evt.join_entries_drained = merged_entries;
         } else if (did_merge) {
             evt.div_outcome = DivergenceOutcome::JOIN_MERGE;
             evt.div_next_pc = pc + 4;  // reconverged; fall through
-            // Stamp how many entries this merge drained so the timing model can
-            // charge the RAM-backed stack's one-cycle-per-pop cost (spec sec
-            // 2.6). Functional semantics are UNCHANGED -- the drain above is
-            // still atomic; this is a timing hint only.
+            // Entries drained: a timing hint for the stack's pop cost (spec sec 2.6).
             evt.join_entries_drained = merged_entries;
         } else {
             // Top-of-stack rpc did not match (a skipped-SETRPC path legitimately

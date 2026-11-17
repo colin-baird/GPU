@@ -13,31 +13,22 @@
 
 namespace gpu_sim {
 
+// Trace destinations set from the CLI; an empty path disables that output. Each
+// boundary-capture stream is its own file with its own CONFIG geometry and time base, and
+// enabling one never perturbs another's output.
 struct TimingTraceOptions {
-    // Chrome/Perfetto structured trace destination (--trace-file).
+    // Chrome/Perfetto structured trace (--trace-file).
     std::string output_path;
-    // TENSOR boundary-capture trace destination (--tensor-boundary-trace).
-    // An independent channel: it shares this options struct only because both
-    // are backend/CLI concerns rather than SimConfig machine parameters.
+    // TENSOR boundary capture (--tensor-boundary-trace).
     std::string tensor_boundary_path;
-    // MEMORY boundary-capture trace destination (--memory-boundary-trace).
-    // A stream of its own rather than more record kinds in the tensor file:
-    // the two boundaries carry disjoint CONFIG geometry and disjoint time
-    // bases, and the tensor replay fixtures are pinned files read by a strict
-    // parser. Enabling either capture never perturbs the other's output.
+    // MEMORY boundary capture (--memory-boundary-trace).
     std::string memory_boundary_path;
-    // COPY boundary-capture trace destination (--copy-boundary-trace). The
-    // third stream, on the same terms as the second: the copy engine's own
-    // CONFIG geometry and its own logical time base. Its share of the external
-    // memory transport already rides the MEMORY stream under ids >=
-    // num_mshrs and is not duplicated here.
+    // COPY boundary capture (--copy-boundary-trace). The copy engine's external-memory
+    // traffic is in the MEMORY stream, under ids >= num_mshrs.
     std::string copy_boundary_path;
-    // ISSUE/WRITEBACK boundary-capture trace destination
-    // (--issue-boundary-trace). The fourth stream: the issue->operand-collect
-    // edge plus the writeback arbiter's port decisions, on a REAL-cycle time
-    // base with explicit WB_STALL freeze markers (the arbiter's half of the
-    // boundary does not freeze with the front end, so this stream cannot ride
-    // a frozen logical clock the way the other three do).
+    // ISSUE/WRITEBACK boundary capture (--issue-boundary-trace): issue->operand-collect and
+    // the writeback arbiter's decisions on a real-cycle time base with WB_STALL freeze
+    // markers, since the arbiter does not freeze with the front end.
     std::string issue_boundary_path;
 
     bool enabled() const { return !output_path.empty(); }
@@ -68,9 +59,7 @@ enum class WarpTraceState : uint8_t {
     WRITEBACK_WAIT,
     AT_REST,
     AT_BARRIER,
-    // Parked at a GBARRIER awaiting the machine-level release (spec sec 4.9.1).
-    // Distinct from AT_BARRIER because the wait spans the whole grid: the SM
-    // holds the warp until every SM in the launch is ready.
+    // Parked at a GBARRIER until the machine releases every SM of the launch (spec sec 4.9.1).
     AT_GBARRIER,
     PANIC_DRAIN,
     RETIRED
@@ -91,8 +80,7 @@ enum class WarpRestReason : uint8_t {
     // held at issue rather than at the shared addr-FIFO head.
     WAIT_LSU_OUTSTANDING,
     WAIT_TENSOR_FIFO_FULL,
-    // Copy engine (spec sec 2.7, 4.3, 4.6.2): issue blocked by the
-    // copy-FIFO occupancy gate, and the CPWAIT wait_group hold.
+    // Issue blocked by the copy-FIFO occupancy gate (spec sec 2.7, 4.3, 4.6.2).
     WAIT_COPY_FIFO_FULL,
     WAIT_ROUND_ROBIN,
     WAIT_L1_MSHR,
@@ -113,10 +101,8 @@ enum class WarpRestReason : uint8_t {
     // held out of issue for a cycle because the TMMA accumulate read active at
     // its execute cycle targets the same row-parity TMEM slice.
     WAIT_TMEM_PORT,
-    // Shared-store RAW gate (spec sec 4.3, 5.7): a TMMA/TMEMLD held out of
-    // issue until every shared op the issue stage put on the scratchpad path
-    // has completed and the unit's store path is quiescent, so its staging
-    // SHSTs are in the banks before its operand fetch reads them.
+    // Shared-store RAW gate (spec sec 4.3, 5.7): a TMMA/TMEMLD held out of issue until every
+    // issued shared op has completed and the scratchpad store path is quiescent.
     WAIT_SMEM_STORE_DRAIN
 };
 
@@ -135,17 +121,9 @@ struct WarpTraceSnapshot {
     uint32_t first_memory_address = 0;
     bool coalesced_memory = false;
 
-    // Warp-divergence observability (spec sec 2.6). has_active_mask is true
-    // only at snapshot sites that have direct access to the instruction's
-    // TraceEvent/WritebackEntry active_mask (operand-collect, ALU, LD/ST
-    // addr-gen/FIFO/coalescing, and writeback-wait for the gather buffer and
-    // every fixed-latency unit) -- the multiply pipeline snapshot (fully
-    // flattened, no mask field) and MSHR entries (a different fill-wait
-    // lane_mask, not the architectural active mask) are not wired, so their
-    // slices leave this false rather than report a misleadingly "full" mask.
-    // div_outcome is populated only at the two sites that carry a full
-    // TraceEvent for a control op (operand-collect, ALU); it stays NONE
-    // everywhere else, including every non-control instruction.
+    // Divergence observability (spec sec 2.6). has_active_mask: active_mask is the
+    // instruction's architectural mask; false at sites without one (the multiply pipeline,
+    // MSHR fill waits). div_outcome is set only at the operand-collect and ALU sites.
     bool has_active_mask = false;
     uint32_t active_mask = 0xFFFFFFFFu;
     DivergenceOutcome div_outcome = DivergenceOutcome::NONE;
@@ -180,6 +158,8 @@ const char* to_string(DivergenceOutcome outcome);
 using TraceArgValue = std::variant<int64_t, uint64_t, double, std::string, bool>;
 using TraceArgs = std::vector<std::pair<std::string, TraceArgValue>>;
 
+// Writes the Chrome / Perfetto JSON trace. An I/O sink, not a clocked stage: its fields are
+// file bookkeeping, not pipeline state.
 class ChromeTraceWriter {
 public:
     explicit ChromeTraceWriter(const std::string& path);
@@ -202,10 +182,6 @@ public:
     void finalize();
 
 private:
-    // ChromeTraceWriter is an I/O sink for the Chrome / Perfetto trace
-    // exporter — not a clocked-hardware stage. Its fields are file-handle
-    // bookkeeping, not pipeline state; the strict-compliance taxonomy's
-    // primitive-wrap requirement does not apply.
     std::ofstream out_;
     std::string path_;              // sim-instrumentation
     bool first_event_ = true;       // sim-instrumentation

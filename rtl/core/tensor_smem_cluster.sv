@@ -1,132 +1,56 @@
-// tensor_smem_cluster — the tensor cluster wired to the real scratchpad
-// (spec §4.6.1, §5.7, §7.1). A THIN STRUCTURAL COMPOSITION: one
-// tensor_core_cluster, one smem_unit, the six scratchpad-side streamer signals
-// closed between them, and every other edge of both units re-exported unchanged.
-// The node contains NO logic — not a mux, not a register — only the
-// elaboration-time geometry check below, which produces no hardware.
+// tensor_smem_cluster: one tensor_core_cluster and one smem_unit with the §5.7 streamer read-port
+// edge closed between them and every other port of both re-exported unchanged; no logic.
 //
-// Sim mirror: TensorUnit + FunctionalTensorMemory (from tensor_core_cluster)
-// together with SharedMemoryUnit and the cross-stage shared_mem_fifo_ it pops
-// (from smem_unit). This is the first node where both objects' shared boundary —
-// timing_discipline.md row 21(a) — has a real counterpart on each side.
+// Spec: §4.6.1 (streamer), §5.7 (read-port ownership), §4.7 (freeze exemption), §7.1 (TMEM).
 //
-// ---------------------------------------------------------------------
-// WHAT THIS COMPOSITION PINS
+// Sim mirror: TensorUnit and FunctionalTensorMemory (through tensor_core_cluster) with
+// SharedMemoryUnit and its shared_mem_fifo_ (through smem_unit); the closed edge is
+// timing_discipline.md row 21(a). A verification composition: sm_top closes the same edge
+// itself, between tensor_core_cluster and copy_mem_smem_cluster.
 //
-// The §5.7 read-port handshake, closed here between the two real units. Six
-// signals, all of them contracts already stated in the two units' headers; the
-// node names them and connects them, and adds nothing:
+// The closed edge (tensor side, smem side):
+//   smem_rd_en, smem_rd_addr  ->  strm_rd_en, strm_rd_addr  COMBINATIONAL fwd, RAM address shape
+//   smem_rd_data_q            <-  strm_rd_data_q            REGISTERED, the bank row a cycle later
+//   smem_owned_q              ->  strm_owned_q              REGISTERED, the streamer's grant
+//   smem_port_busy_q          <-  strm_port_busy_q          REGISTERED, read before acquiring
+//   smem_acquire              ->  strm_acquire              COMBINATIONAL backward tie-break
+// The two smem-side signals are functions of smem_unit's registers alone, so no combinational
+// loop crosses the edge.
 //
-//   tensor side          smem side           dir  contract
-//   -------------------  ------------------  ---  --------------------------
-//   smem_rd_en       ->  strm_rd_en          C-fwd  the synchronous-RAM
-//   smem_rd_addr     ->  strm_rd_addr        C-fwd  address-port shape;
-//                                                   smem_unit "tensor-streamer
-//                                                   read edge", tensor_stage
-//                                                   "THE SMEM READ PIPELINE"
-//   smem_rd_data_q   <-  strm_rd_data_q      R      the addressed bank row one
-//                                                   cycle later, straight off
-//                                                   smem_bank_array with no
-//                                                   logic in between
-//   smem_owned_q     ->  strm_owned_q        R      the streamer's committed
-//                                                   grant register; smem_unit
-//                                                   "OWNERSHIP"
-//   smem_port_busy_q <-  strm_port_busy_q    R      the committed
-//                                                   read-port-busy predicate
-//                                                   read before acquiring
-//   smem_acquire     ->  strm_acquire        C      the backward wire that
-//                                                   resolves the one-cycle
-//                                                   acquisition tie in the
-//                                                   streamer's favor
+// Port groups:
+//   tensor edges      tensor_core_cluster's ports, unchanged.
+//   smem_req          the streamer's request level, a function of committed state; the
+//                     scratchpad has no port for it, so it is re-exported as an observable.
+//   scratchpad edges  smem_unit's ports, unchanged, with the engine edge in its write-client
+//                     shape. Their input contracts are smem_unit's; strm_acquire / strm_rd_en
+//                     legality is tensor_stage's (rtl/formal/tensor_stage_sva.sv
+//                     p_acquire_shape, p_no_read_without_grant).
+//   stall             the tensor half only: smem_unit is exempt from the freeze (§4.7).
+//                     tensor_stage gates smem_rd_en and smem_acquire on it, and smem_bank_array
+//                     holds rd_data_q while rd_en is low.
 //
-// The requester holds the grant, not the scratchpad — so the pairing is
-// complete: tensor_stage's smem_owned_q register IS the grant smem_unit's load
-// pop gate reads, and smem_unit's busy predicate IS what that register is
-// allowed to be set against. Neither unit changes; what was an SVA assumption on
-// each side is now a wire.
+// Invariants:
+//   1. smem_pkg and tensor_pkg agree on SIZE_WORDS, ADDR_W, BANKS and the warp-id width.
 //
-// NO COMBINATIONAL LOOP CROSSES THE PAIR. The two backward-flowing signals from
-// the scratchpad (strm_rd_data_q, strm_port_busy_q) are both zero-logic
-// functions of smem_unit's committed registers, with no path from strm_rd_en,
-// strm_rd_addr or strm_acquire. The forward-flowing three are combinational out
-// of tensor_stage's committed fill state. Every cycle therefore settles in one
-// pass, in both directions.
-//
-// smem_req has NO CONSUMER on the scratchpad side and is re-exported as a
-// cluster output. It is the streamer's request LEVEL (tensor_stage's
-// compute_needs_smem_request()), a pure function of committed state; §5.7's
-// protocol is grant-and-busy, so the scratchpad never sees the request itself.
-// Carried out rather than left internal because it is the observable that makes
-// the grant window interpretable at this boundary — the SVA obligations relating
-// acquire, grant and request are written on it.
-//
-// ---------------------------------------------------------------------
-// WHAT REMAINS TB-DRIVEN
-//
-// Three edges of smem_unit have no producer or consumer in this node and are
-// exposed at the cluster boundary for the harness (and, later, the AGU, the
-// writeback arbiter and the copy engine):
-//
-//   SIMT push       fifo_push / fifo_entry, with fifo_full_q / fifo_size_q back
-//   writeback       wb_valid_q / wb_warp_q / wb_dest_q / wb_data_q + wb_take
-//   engine write    eng_cl_* + eng_owned_q / eng_acquire, eng_wr_port_busy_q back
-//
-// plus the two scheduler-facing observables: completions_q, the §4.3 SHLD
-// reserved-writeback gate's completion total, and store_path_quiescent_q, the
-// §5.7 BARRIER-release visibility output whose AND into the release belongs to
-// the scheduler. On the tensor side the dispatch
-// in, TMEMRD port, zero sweep, occupancy, drain-parity status, completion and
-// stall edges are TensorUnit's boundary set, unchanged from tensor_core_cluster.
-//
-// INPUT CONTRACTS, inherited verbatim from smem_unit's header and unguarded here
-// (each an SVA assumption on this node's driver):
-//   - fifo_entry.active_mask is NON-ZERO (spec §2.6).
-//   - fifo_push while fifo_full_q, and wb_take while !wb_valid_q, are illegal.
-//   - eng_acquire only when !eng_wr_port_busy_q; eng_cl_en only under the
-//     engine's committed grant.
-// The streamer's two clauses of that list — strm_acquire only against a free
-// port, strm_rd_en only under the grant — are DISCHARGED here rather than
-// assumed: tensor_stage is what drives them and its own SVA proves both.
-// tensor_core_cluster's dispatch and TMEMRD contracts carry up unchanged.
-//
-// ---------------------------------------------------------------------
-// FREEZE ASYMMETRY. `stall` reaches only the tensor half. smem_unit is
-// structurally exempt from the global writeback-stall freeze (spec §4.7's
-// exemption bullet; its header's "THE ONE UNIT IN THE TREE WITH NO `stall`
-// PORT"), so the node does not synthesize one for it — an exempt unit given a
-// freeze would lose queue entries, which is the hazard that header names.
-// Freeze safety on the streamer edge is the PRODUCER's obligation and is already
-// met: tensor_stage gates smem_rd_en and smem_acquire on !stall, so a frozen
-// cycle issues no read and neither acquires nor releases the port, while
-// smem_bank_array holds its registered read data across the freeze because
-// nothing drives its read enable. The scratchpad's own drain, pops and writeback
-// advance through a frozen cycle, which is exactly what the exemption is for.
-//
-// Package references are fully qualified in the port list and aliased via
-// localparam in the body — no import statement survives the yosys default
-// frontend (rtl_coding_standard.md § Imports).
+// Package references are fully qualified in the port list and aliased via localparam in the body
+// (rtl_coding_standard.md § Imports).
 module tensor_smem_cluster #(
     // Command-queue capacity: spec §4.6.1's tensor_fifo_depth.
     parameter int unsigned CMD_DEPTH   = tensor_pkg::TENSOR_FIFO_DEPTH,
     // Tile-pair slots: spec §4.6.1's tensor_stage_pair_slots. Must be >= 2.
     parameter int unsigned SLOTS       = tensor_pkg::TENSOR_STAGE_PAIR_SLOTS,
-    // Admitted-but-not-started capacity (tensor_stage's sizing note: it may not
-    // change a start cycle once it is at least FILL_READS + 2, which is 10 at
-    // the shipped geometry). Same default as tensor_core_cluster's.
+    // Admitted-but-not-started capacity; tensor_stage requires >= FILL_READS + 2.
     parameter int unsigned ADMIT_DEPTH = 12,
-    // The §4.7 freeze replica count on the tensor half's `stall` port, passed
-    // through to tensor_core_cluster, whose FREEZE map is what fixes it: one
-    // replica per PE row, one for tensor_cmd_fe, tensor_stage's own slice, one
-    // each for tensor_seq and tensor_drain, and two for tensor_mem.
+    // Freeze replicas on the tensor half's `stall`, fixed by tensor_core_cluster's TC_STALL_*
+    // map: one per PE row, tensor_cmd_fe, tensor_stage's slice, tensor_seq, tensor_drain, and
+    // two for tensor_mem.
     parameter int unsigned TC_STALL_REPL =
         tensor_pkg::TENSOR_ARRAY_DIM + 5 + (2 * SLOTS + 1)
 ) (
     input  logic                                      clk,
     input  logic                                      rst_n,
 
-    // =====================================================================
-    // Tensor cluster edges (tensor_core_cluster's ports, unchanged)
-    // =====================================================================
+    // ==== Tensor cluster edges (tensor_core_cluster's ports, unchanged) ====
 
     // Dispatch in (REGISTERED forward: the operand collector's flop outputs,
     // timing_discipline.md row 7). Illegal while full_q.
@@ -174,17 +98,12 @@ module tensor_smem_cluster #(
     // arbiter, consumer = the TMEMRD requester, which holds and retries).
     output logic                                      rd_stall,
 
-    // Backward control in (REGISTERED backward: producer = the writeback
-    // arbiter's registered stall, asserted = "this cycle is frozen";
-    // consumer = every register in the TENSOR half — the scratchpad is
-    // structurally exempt, see the header). One replica per consumer inside
-    // the tensor cluster, all carrying the same bit; this node only carries
-    // the bank through (tensor_core_cluster's FREEZE holds the map).
+    // Backward control in (REGISTERED backward: the writeback arbiter's registered stall, high on
+    // the frozen cycle). Reaches the tensor half only; this node carries the replica bank through
+    // to tensor_core_cluster, which holds the map.
     input  logic [TC_STALL_REPL-1:0]                  stall,
 
-    // =====================================================================
-    // Scratchpad edges (smem_unit's ports, unchanged)
-    // =====================================================================
+    // ==== Scratchpad edges (smem_unit's ports, unchanged) ====
 
     // SIMT push edge (REGISTERED forward: the AGU's flop outputs). fifo_push
     // while fifo_full_q is ILLEGAL; fifo_size_q is the scheduler's occupancy
@@ -231,35 +150,10 @@ module tensor_smem_cluster #(
 );
 
     // ---- scratchpad geometry: the two packages must agree ------------------
-    // SIZE_WORDS / ADDR_W / BANKS live in BOTH tensor_pkg and smem_pkg, restated
-    // rather than referenced because the package layer is a forest, not a graph
-    // (smem_pkg's "TWO HOMES FOR THE SCRATCHPAD GEOMETRY" note;
-    // rtl_coding_standard.md § Packages). This module is the first that sees
-    // both packages legally — a module body may qualify either — so it is where
-    // the equality those headers promise gets checked mechanically instead of by
-    // review. Until the tree-wide root package absorbs the constants, this is
-    // the only thing standing between a one-sided edit and a silently mismatched
-    // streamer port.
-    //
-    // The check is exact on all four restated constants — the three scratchpad
-    // geometry knobs plus the warp-id width (smem_pkg::WARP_W vs
-    // tensor_pkg::TENSOR_WARP_W, whose drift would leave the two halves'
-    // warp-tagged ports at different widths with no other elaboration error,
-    // since no warp signal crosses the pair here). The bank ROW WIDTH is
-    // covered transitively: tensor_pkg spells it SMEM_BANKS * 32 and smem_pkg
-    // spells it BANKS * WORD_W with WORD_W = 32, so equal BANKS gives equal
-    // rows, and the port connections below would fail on width regardless.
-    //
-    // The static assert is an instance of a module that does not exist, so a
-    // violated guard fails elaboration with the assertion's NAME as the tool
-    // diagnostic — the same idiom, chosen for the same empirical reasons, as
-    // tensor_stage's read-out window guard: an elaboration $error is rejected as
-    // a syntax error by Quartus even when the guard holds, and every
-    // silent-arithmetic trick is accepted by at least one frontend. A missing
-    // module is legal in all three frontends when the branch is not taken and
-    // fatal in both AUTHORITIES when it is (Verilator MODMISSING, Quartus error
-    // 12006). The yosys smoke is a read_verilog parse and does not resolve
-    // instances, so it is inert here — within its stated role.
+    // SIZE_WORDS, ADDR_W, BANKS and the warp-id width are restated in smem_pkg and tensor_pkg,
+    // because a package may not reference another (rtl_coding_standard.md § Packages). Equal
+    // BANKS gives equal bank-row widths, and the port connections below check those as well.
+    // House static-assert idiom: a violated guard instantiates a module that does not exist.
     localparam int GEO_MISMATCH =
           ((smem_pkg::SIZE_WORDS == tensor_pkg::SMEM_SIZE_WORDS) ? 0 : 1)
         + ((smem_pkg::ADDR_W     == tensor_pkg::SMEM_ADDR_W)     ? 0 : 1)

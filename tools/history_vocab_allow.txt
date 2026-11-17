@@ -1,0 +1,11 @@
+# Allowlist for tools/lint_history_vocab.py.
+#
+# One entry per line:   path:regex
+#   path   an fnmatch pattern relative to the repository root
+#          (e.g. rtl/core/sfu_unit.sv or sim/tests/*.cpp)
+#   regex  a Python regular expression searched in the comment text of a line;
+#          every hit on a matching line of a matching file is suppressed
+#
+# Prefer an inline "// history-ok: <reason>" on the line itself. Use this file
+# only where the comment cannot carry the tag. Blank lines and lines starting
+# with '#' are ignored; the lint prints the number of entries on every run.

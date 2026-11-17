@@ -18,21 +18,15 @@ std::vector<std::string> write_dramsim3_ini(
     const std::string& src, const std::string& dst,
     const std::vector<std::pair<std::string, std::string>>& overrides);
 
-// The HBM fabric's DRAM engine: the pseudo-channels as DRAMSim3 channel
-// controllers, one per pseudo-channel, ticked here rather than through
-// `dramsim3::MemorySystem` so the channels can tick on the simulation thread
-// pool (SimThreadPool).
-//
-// The controllers share no mutable state — each owns its queues, bank
-// state, refresh counter and stats; the configuration and timing tables
-// they read are const — so a DRAM tick is `channels` independent controller
-// ticks. `clock()` runs a batch of ticks per channel on the pool and
-// then delivers the read completions serially, in the order
-// `dramsim3::JedecDRAMSystem::ClockTick` delivers them (tick by tick, each
-// tick's completions in channel order, each channel's in its return-queue
-// order), so the timing is identical at every thread count. Commands
-// (`add`) and acceptance queries arrive between batches, on the caller's
-// thread.
+// The HBM fabric's DRAM engine: one DRAMSim3 channel controller per pseudo-channel, ticked
+// here rather than through `dramsim3::MemorySystem` so the channels can tick on the
+// simulation thread pool (SimThreadPool). The controllers share no mutable state (the
+// configuration and timing tables they read are const), so a DRAM tick is `channels`
+// independent controller ticks. `clock()` runs a batch of ticks per channel on the pool, then
+// delivers the read completions serially in the order `dramsim3::JedecDRAMSystem::ClockTick`
+// does (tick by tick, each tick's in channel order, each channel's in return-queue order),
+// so the timing is identical at every thread count. Commands (`add`) and acceptance queries
+// arrive between batches, on the caller's thread.
 class HbmDramEngine {
 public:
     using ReadCallback = std::function<void(uint64_t)>;
@@ -56,7 +50,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;  // timing-naming-allow: the DRAMSim3 controllers and their completion buffers
+    std::unique_ptr<Impl> impl_;  // timing-naming-allow: the DRAMSim3 controllers
 };
 
 } // namespace gpu_sim

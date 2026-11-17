@@ -36,8 +36,7 @@ int run_machine(const ProgramImage& image, SimConfig& config,
                                    ? 0xFFFFFFFFu
                                    : ((1u << config.num_warps) - 1u);
 
-    // Channel 0's slave delay, derived from the sim's latency by the whole-SM
-    // rule (avalon_slave.h); the harness skews channels 1.. from it.
+    // Channel 0's slave delay; the harness skews channels 1.. from it.
     const int fixed_delay =
         options.mem_delay_override > 0
             ? options.mem_delay_override
@@ -105,9 +104,8 @@ int run_machine(const ProgramImage& image, SimConfig& config,
     machine.launch(config.start_pc, warp_mask);
     const SocRunStatus status = machine.run(options.max_cycles);
 
-    // `Total cycles:` keeps the whole count from the pulse, settle window
-    // included; `Kernel cycles (launch to quiet):` takes §6.5's window off, as
-    // the single-SM backend does.
+    // `Total cycles:` counts from the pulse, settle window included; `Kernel cycles
+    // (launch to quiet):` takes §6.5's window off.
     std::cout << "Total cycles:              "
               << (machine.cycles() - launch_cycle) << "\n";
     if (status == SocRunStatus::Completed) {

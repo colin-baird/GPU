@@ -1,147 +1,62 @@
-// multiply_unit — the scalar multiply unit and its local dispatch controller
-// (spec §4.5/§4.6): the NUM_LANES-lane pipelined RV32M product datapath
-// (MUL/MULH/MULHSU/MULHU — MULTIPLY is GPRF-MUL-only, §2.1) and the §4.7
-// FIXED_MUL writeback client. One module is both the unit and its dispatch
-// controller: the lane front end holds exactly one op while the warp drains
-// through in GROUPS = LANES/NUM_LANES lane-groups, so the controller is the
-// drain cursor plus the single-entry result buffer. Sim mirror:
-// timing/multiply_unit.cpp (MultiplyUnit).
+// multiply_unit -- the NUM_LANES-lane RV32M multiply unit (MUL/MULH/MULHSU/MULHU) and its
+// dispatch controller: a warp drains through it in GROUPS = LANES/NUM_LANES lane-groups.
 //
-// STRUCTURE — GROUP DRAIN + FOUR PIPELINE STAGES (iteration latency
-// GROUPS: the scheduler's §4.3 unit-busy countdown spaces MULTIPLY issues
-// GROUPS cycles apart; there is no accept backpressure and accept is
-// unconditional — an unspaced accept, impossible from the integrated
-// scheduler, would clobber the drain exactly as the sim's accept() would).
-//   FEED — the face cycle presents lane-group 0 straight off the dispatch
-//     face into the lane multipliers' operand registers and captures the
-//     remaining groups + the op sideband: the operands land GROUP-MAJOR in
-//     the sh_* SHIFT RANKS (position k holds group k+1), and every later
-//     cycle the ranks shift one group toward position 0, so the drain reads
-//     position 0 straight into the lane operand registers — no group select
-//     stands between the captured operands and the multipliers, and every
-//     rank flop's only data input is its group-neighbour (or the face). The
-//     drain cursor marks only the last group. Each lane operand is extended
-//     into bit 32 per the op variant (§4.5 encoding: MUL/MULH signed, MULHSU
-//     rs1 signed x rs2 unsigned, MULHU unsigned) — one signed 33x33 multiply
-//     serves all four products.
-//   MULT — the three prim_mult33_s_p3 register stages (operand registers
-//     into the DSP input banks, partial-product registers into the DSP
-//     pipeline banks, and the fabric combined-product register that gives
-//     the 3-block partial combine its own cycle — the P36 round-1
-//     violator family).
-//   COLLECT — the §4.7 result rank is the mirror shift rank: each landing
-//     group's high-or-low product words enter at the TOP group position
-//     while the rank shifts one group down, so after the GROUPS consecutive
-//     landings group g stands at lane-major position g with no per-group
-//     write enables or landing-data fan-out; the last group's landing marks
-//     the buffer valid and latches the warp/dest/mask sideband beside it.
+// Spec: §4.5 (MULTIPLY encoding, self-select), §4.6 (narrow datapath and group drain),
+// §4.7 (FIXED_MUL writeback client, registered stall, skid face), §4.3 (unit-busy spacing).
+// Sim mirror: timing/multiply_unit.cpp (MultiplyUnit).
 //
-// SCHEDULE (§4.7 offset form: STAGES + 4 + (GROUPS - 1) = 15 at the
-// 4-stage/4-lane shape this unit ships). Evaluate at N (the issue stage's
-// ELIG rank) → the dispatch face stands during N+4 (opcol's dp_* rank plus
-// gprf_file's read-data registers) = the FEED cycle for group 0 → group g
-// feeds during N+4+g → its products land in the result rank at the end of
-// N+6+g → the last group (g = GROUPS-1) lands at the end of
-// N+4+(GROUPS-1)+3 and fx_* presents during N+STAGES+4+(GROUPS-1) = N+15,
-// where the arbiter consumes it. The four stages are the wrapper's three registers plus the
-// result rank.
+// Ports:
+//   dp_*             REGISTERED forward in: opcol's sideband rank and the GPRF read-data
+//                    registers; the producers hold them through a freeze.
+//   fx_*             COMBINATIONAL forward out: the selected face, one 2:1 select between
+//                    local flops; the arbiter's take is a pure read, so there is no take pin.
+//   wb_stall_q       REGISTERED backward in: wb_arbiter's stall; high means this cycle's
+//                    edge is frozen.
+//   wb_stall_skid_q  REGISTERED backward in: WB_SKID_REPL copies of wb_stall_q, one per
+//                    lane band of the fx_mask/fx_data selects.
 //
-// DIVERGENCE LEDGER (the standing small-divergence policy).
-//   D1 (USER-AUTHORIZED 2026-08-14) — the fabric combined-product stage:
-//       multiply_pipeline_stages 3 → 4, §4.7 issue→arbiter offset 12 → 13
-//       — **ADOPTED at the same-day realignment**: the sim's
-//       multiply_pipeline_stages default is 4, spec §4.6/§4.7 carry the
-//       4-stage offset-13 shape, and reference trace A2 is re-derived.
-//       The P36 round-1 fit had measured the 2-register wrapper red at
-//       −1.361 with the 3-block partial combine in the collect cycle.
-//       Group-drain cadence and the §4.3 iteration spacing (GROUPS) are
-//       unchanged — only the completion offset moved.
-// Ledger state: EMPTY — D1 ADOPTED; sim, spec §4.6/§4.7 and the reference
-// traces all carry the four-stage offset-13 schedule.
+// Schedule: accept (the FEED cycle of group 0) at N+4, N being the issue stage's evaluate
+// cycle; group g feeds during N+4+g, passes the three prim_mult33_s_p3 registers and enters
+// the result rank at the end of N+7+g; fx_* presents at N + issue_pkg::WB_OFF_MULTIPLY
+// (STAGES 4 + 4 + GROUPS - 1), where the arbiter takes it.
 //
-// SELF-SELECT (§4.5 pull model). The unit acts iff dp_valid_q and
-// dp_bundle_q.unit == dispatch_pkg::UNIT_MULTIPLY. No accept backpressure.
+// Parameters: NUM_LANES divides LANES with GROUPS >= 2 (the warp-wide shape is out of scope).
 //
-// FREEZE (§4.7 writeback stall). wb_stall_q is the registered stall: a
-// high pin means the edge ending this cycle is frozen. It gates the cap
-// rank, the drain cursor, the wrapper pipelines (their shared en), the
-// shadow/sideband ranks, the result rank and the skid rank, so a frozen
-// cycle holds every in-flight group in place. The unit has no
-// once-per-op side effects, so it needs no dedup rank.
-//
-// WRITEBACK FACE — ONE PRESENTED FACE OVER TWO RANKS (§4.7). The result
-// rank fx_*_q is overwritten on every unfrozen edge; it never holds. The
-// skid rank fxs_*_q trails it by one unfrozen edge (fxs_valid_q copies
-// fx_valid_q unconditionally, the payload only when fx_valid_q is high), so
-// it carries whatever the result rank presented on the cycle before a
-// freeze — exactly the entry a freeze preempted. The unit presents its
-// SELECTED face on fx_*: the skid rank on a frozen cycle, the result rank
-// otherwise, one LUT level between two adjacent local flops keyed by the
-// unit's own registered stall pin. The arbiter therefore needs no skid
-// knowledge, and the take on that face is a pure read, so no fx_take pin
-// exists here. Because the skid copy is an edge copy of the whole pre-edge
-// fx_*_q rank, a following op's first group slice landing at that same edge
-// cannot leak into the held entry.
-//   Cadence expectation (not a contract invariant — the select is well
-//   defined either way): at the §4.3 iteration spacing of GROUPS cycles a second
-//   completion cannot mature while a preempted one is still held, because
-//   holds are short relative to that spacing, so fxs_valid_q && fx_valid_q
-//   is expected never to hold on this unit. The TB checks it; the unit
-//   carries no assertion for it.
-//
-// x0 / NO-WRITEBACK (§4.7): an op with !has_rd or rd == x0 drains normally
-// (it consumed its issue slot and the lane front end) but leaves the
-// result buffer invalid — it reserved no bitmap slot and must occupy no
-// port cycle.
-//
-// PANIC-DRAIN QUERY (§4.5, timing row 3): dr_act_q || s1_v_q || s2_v_q ||
-// s3_v_q || fx_valid_q || fxs_valid_q is the unit's occupancy — an op in
-// its FEED face cycle is still opcol's dp_valid_q, and a result held in
-// the skid rank is still owed a port cycle. No dedicated busy port.
-//
-// GEOMETRY. NUM_LANES must divide LANES with GROUPS = LANES/NUM_LANES >= 2
-// (the warp-wide NUM_LANES = 32 shape is deliberately out of scope — the
-// unit is narrow by design, §4.6).
+// Invariants:
+//   1. Acts iff dp_valid_q and unit == UNIT_MULTIPLY; accepts are GROUPS cycles apart (§4.3).
+//   2. A frozen cycle holds every rank; no once-per-op side effect, so no dedup rank.
+//   3. An op with !has_rd or rd == x0 drains normally but never raises fx_valid_q.
+//   4. fx_valid_q is high for exactly one unfrozen cycle per writing op.
+//   5. The skid rank is the result rank one unfrozen edge behind.
+//   6. Panic-drain occupancy (§4.5) is dr_act_q, s1..s3_v_q, fx_valid_q or fxs_valid_q.
 module multiply_unit #(
     parameter int unsigned NUM_LANES = 4   // num_multiply_lanes (spec §4.6)
 ) (
     input  logic                                   clk,
     input  logic                                   rst_n,
 
-    // Dispatch face in (REGISTERED forward: opcol's sideband rank + the
-    // GPRF read-data registers, spec §4.4/§4.5; held through a stall by the
-    // producers' own freeze).
+    // Dispatch face in (REGISTERED forward, §4.4/§4.5).
     input  logic                                   dp_valid_q,
     input  dispatch_pkg::dispatch_bundle_t         dp_bundle_q,
     input  logic [dispatch_pkg::OPERAND_W-1:0]     dp_rs1_q,
     input  logic [dispatch_pkg::OPERAND_W-1:0]     dp_rs2_q,
 
-    // §4.7 FIXED_MUL client face out, the SELECTED face (wb_arbiter's
-    // fx_*[FIXED_MUL] slice). COMBINATIONAL forward: a registered pair
-    // behind one select — the skid rank while this cycle is frozen (it holds
-    // exactly the entry the arbiter did not take last cycle), the result
-    // rank otherwise; one LUT level from flops, no other logic.
+    // §4.7 FIXED_MUL client face out (wb_arbiter's fx_*[FIXED_MUL] slice): the skid rank
+    // while this cycle is frozen, the result rank otherwise.
     output logic                                   fx_valid,
     output logic [dispatch_pkg::WARP_W-1:0]        fx_warp,
     output logic [dispatch_pkg::DEST_W-1:0]        fx_dest,
     output logic [dispatch_pkg::LANES-1:0]         fx_mask,
     output logic [dispatch_pkg::OPERAND_W-1:0]     fx_data,
 
-    // Backward control in (REGISTERED backward: wb_arbiter's §4.7 stall,
-    // one edge after the equation; asserted = this cycle's edge is frozen,
-    // gating every rank and the wrapper pipelines).
+    // §4.7 registered writeback stall: high = this cycle's edge is frozen.
     input  logic                                   wb_stall_q,
-    // The freeze's skid-select replicas (REGISTERED backward: WB_SKID_REPL
-    // more copies of the same one-rank stall, one per eight-lane band of the
-    // presented face). The data and mask selects read their band's copy so
-    // that no replica steers more than a band of the 1,024-bit face; the
-    // control fields read `wb_stall_q`. Same value on every cycle — invisible
-    // to the contract.
+    // Copies of wb_stall_q, one per LANES/WB_SKID_REPL-lane band of the fx_mask/fx_data
+    // selects; equal to wb_stall_q on every cycle.
     input  logic [dispatch_pkg::WB_SKID_REPL-1:0]  wb_stall_skid_q
 );
 
-    // Geometry aliases (no import — the frontend-intersection subset,
-    // rtl_coding_standard.md § Imports).
+    // Geometry aliases (no import: rtl_coding_standard.md § Imports).
     localparam int unsigned LANES      = dispatch_pkg::LANES;
     localparam int unsigned WORD_W     = dispatch_pkg::WORD_W;
     localparam int unsigned WARP_W     = dispatch_pkg::WARP_W;
@@ -150,14 +65,12 @@ module multiply_unit #(
     localparam int unsigned GROUPS     = LANES / NUM_LANES;
     localparam int unsigned GRP_DATA_W = NUM_LANES * WORD_W;
 
-    // Drain-cursor one-hot constant (GROUPS >= 2 by the header constraint):
-    // the cursor starts at group 1, group 0 being the face itself.
+    // Drain-cursor start: group 1, since group 0 feeds straight off the face.
     localparam logic [GROUPS-1:0] GRP1_OH = {{(GROUPS-2){1'b0}}, 1'b1, 1'b0};
 
-    // =========================================================================
-    // Face decode (the FEED cycle for group 0)
-    // =========================================================================
+    // ==== Face decode: FEED of group 0, N+4
 
+    // Unconditional accept (no backpressure); an unspaced accept would clobber the drain.
     logic take;
     assign take = dp_valid_q
                && (dp_bundle_q.unit == dispatch_pkg::UNIT_MULTIPLY);
@@ -176,9 +89,7 @@ module multiply_unit #(
     logic face_wb;
     assign face_wb = dp_bundle_q.has_rd && (dp_bundle_q.rd != 5'd0);
 
-    // =========================================================================
-    // Capture rank + drain cursor
-    // =========================================================================
+    // ==== Capture rank and drain cursor, N+4
 
     logic                dr_act_q;
     logic [GROUPS-1:0]   dr_oh_q;
@@ -222,17 +133,10 @@ module multiply_unit #(
         end
     end
 
-    // The operand SHIFT RANKS, group-major: position k holds the group that
-    // feeds k+1 cycles after the face. The face loads groups 1..GROUPS-1
-    // (group 0 feeds straight off the face and is never stored); every
-    // other unfrozen edge shifts one group toward position 0, whether or
-    // not a drain is running — position 0 is only consumed while dr_act_q
-    // (reset) is high, and by then it holds exactly the cursor's group
-    // (group g stands at position 0 during the g-th cycle after the face).
-    // The top position takes nothing on a shift (a group-neighbour it does
-    // not have); it holds. Each flop's data input is therefore its
-    // neighbour one group up or the face slice — no select network, no
-    // cursor fan-out into the rank.
+    // Operand shift ranks, group-major: position k holds the group that feeds k+1 cycles
+    // after the face (group 0 is never stored). Every unfrozen edge without a take shifts one
+    // group toward position 0 and the top position holds, so group g stands at position 0
+    // during the g-th cycle after the face and each flop's input is its neighbour or the face.
     // no-reset: consumed only while dr_act_q (reset) drains, always loaded
     // at the face that raised it.
     logic [GROUPS-2:0][GRP_DATA_W-1:0] sh_a_q;
@@ -251,9 +155,7 @@ module multiply_unit #(
         end
     end
 
-    // =========================================================================
-    // FEED — face group 0, else the shift ranks' position 0
-    // =========================================================================
+    // ==== FEED: face group 0 at N+4, else shift-rank position 0 at N+4+g
 
     logic                  feed_v;
     logic                  feed_last;
@@ -273,13 +175,10 @@ module multiply_unit #(
         feed_b      = take ? dp_rs2_q[0 +: GRP_DATA_W] : sh_b_q[0];
     end
 
-    // =========================================================================
-    // MULT — the NUM_LANES wrapper pipelines + the s1/s2 group shadow
-    // =========================================================================
+    // ==== MULT: the NUM_LANES multiplier pipelines and their shadow, N+5+g .. N+7+g
 
-    // Per-lane extended operands and product words. The 66-bit product's
-    // top two bits are unused by construction (a 33x33 of 32-bit-extended
-    // operands never reaches them) — folded into unused_fields below.
+    // Each operand is extended into bit 32 per the variant, so one signed 33x33 multiply serves
+    // all four products; the 66-bit product's top two bits are unreachable.
     logic [NUM_LANES*66-1:0] lane_p;
     genvar gl;
     generate
@@ -305,9 +204,8 @@ module multiply_unit #(
     end
     endgenerate
 
-    // Shadow of the wrapper's three register stages: whether a group sits
-    // at each stage, and the op controls its landing needs. The landing
-    // needs no group identity — the result rank shifts on every landing.
+    // Shadow of the wrapper's three register stages: whether a group sits at each stage, and
+    // the op controls its landing needs (no group identity: the result rank shifts).
     logic              s1_v_q;
     logic              s2_v_q;
     logic              s3_v_q;
@@ -341,11 +239,8 @@ module multiply_unit #(
         end
     end
 
-    // Completing-op sideband, delayed beside the last group so it arrives
-    // with the last products. The last group always feeds from the shift ranks
-    // (GROUPS >= 2), and the shift ranks may be overwritten by the next
-    // accept one cycle after the last feed — this three-rank delay is what keeps
-    // the completing warp's sideband alive to the landing.
+    // Completing-op sideband, delayed beside the last group; the cap_* rank may be overwritten
+    // by the next accept one cycle after the last feed, so it cannot be read at the landing.
     // no-reset: cs1 is qualified by s1_v_q && s1_last_q, cs2 by
     // s2_v_q && s2_last_q, cs3 by s3_v_q && s3_last_q (all reset-qualified
     // shadows).
@@ -384,9 +279,7 @@ module multiply_unit #(
         end
     end
 
-    // =========================================================================
-    // COLLECT — the §4.7 FIXED_MUL single-entry result buffer
-    // =========================================================================
+    // ==== COLLECT: the §4.7 FIXED_MUL result rank, end of N+7+g
 
     // The landing group's result words: high or low product word per lane.
     logic [GRP_DATA_W-1:0] col_data;
@@ -408,25 +301,14 @@ module multiply_unit #(
         if (!rst_n) begin
             fx_valid_q <= 1'b0;
         end else if (!wb_stall_q) begin
-            // Valid for exactly one unfrozen cycle (the bitmap-scheduled
-            // arbiter take); a frozen edge holds it in place, and the skid
-            // rank keeps it reachable across the freeze. An x0-destined op
-            // lands its data but never raises valid.
+            // High for one unfrozen cycle; an x0-destined op lands data but never raises valid.
             fx_valid_q <= s3_v_q && s3_last_q && cs3_wb_q;
         end
     end
 
-    // no-reset: fx data/sideband are only consumed while fx_valid_q (reset)
-    // is high; group slices land as they drain and are complete before
-    // valid rises. THE RESULT SHIFT RANK: a landing enters at the top group
-    // position and every lower position takes its neighbour one group up.
-    // An op's GROUPS groups land on GROUPS consecutive unfrozen edges
-    // (the feed is consecutive and the wrapper pipes advance under the same
-    // enable), so at the last landing group g stands at lane-major position
-    // g. A following op's first landing shifts a presented result out at
-    // the edge that ends its presentation cycle — the edge the skid rank
-    // copies the pre-edge rank on (header, WRITEBACK FACE) — so the
-    // preempted entry survives exactly as a slice overwrite would leave it.
+    // no-reset: consumed only while fx_valid_q (reset) is high, after every slice has landed.
+    // Result shift rank: a landing enters at the top group position and the rest shift down,
+    // so after GROUPS consecutive unfrozen landings group g stands at lane-major position g.
     always_ff @(posedge clk) begin
         if (!wb_stall_q) begin
             if (s3_v_q) begin
@@ -447,16 +329,11 @@ module multiply_unit #(
         end
     end
 
-    // =========================================================================
-    // The §4.7 skid rank — the result rank one unfrozen edge behind
-    // =========================================================================
+    // ==== §4.7 skid rank: the result rank one unfrozen edge behind
 
-    // Valid copies unconditionally on every unfrozen edge, so the rank is
-    // never a stale hold: on a frozen cycle it carries exactly what the
-    // result rank presented on the cycle before, which is the entry the
-    // freeze preempted. The edge copies the pre-edge fx_*_q rank, so a
-    // following op's first group slice landing at this same edge stays out
-    // of the held entry.
+    // On a frozen cycle this holds what the result rank presented the cycle before, the entry
+    // the freeze preempted. fxs_valid_q && fx_valid_q is not expected at the GROUPS-cycle
+    // spacing (tb_multiply_unit checks it); the face select is defined either way.
     logic                 fxs_valid_q;
     logic [WARP_W-1:0]    fxs_warp_q;
     logic [DEST_W-1:0]    fxs_dest_q;
@@ -484,12 +361,8 @@ module multiply_unit #(
         end
     end
 
-    // ---- the presented face: one select between the two adjacent ranks ------
-    // The select is a KEPT node: without `keep` the synthesizer folds it into
-    // the arbiter's winner-mux arms downstream, which puts BOTH ranks' data
-    // wires on the path into the arbiter and moves the select out of this
-    // unit; kept, exactly one bundle leaves here and the 2:1 sits beside the
-    // two registers it selects between.
+    // Presented face. Kept so the 2:1 select stays beside its two ranks instead of folding
+    // into the arbiter's winner mux.
     (* keep = 1, dont_touch = "yes" *) logic                               fx_valid_x;
     (* keep = 1, dont_touch = "yes" *) logic [dispatch_pkg::WARP_W-1:0]    fx_warp_x;
     (* keep = 1, dont_touch = "yes" *) logic [dispatch_pkg::DEST_W-1:0]    fx_dest_x;
@@ -498,8 +371,7 @@ module multiply_unit #(
     assign fx_valid_x = wb_stall_q ? fxs_valid_q : fx_valid_q;
     assign fx_warp_x  = wb_stall_q ? fxs_warp_q  : fx_warp_q;
     assign fx_dest_x  = wb_stall_q ? fxs_dest_q  : fx_dest_q;
-    // The wide selects, one band per skid replica (the port's note), in the
-    // package's one shared form.
+    // The wide selects read one skid replica per band.
     assign fx_mask_x = dispatch_pkg::wb_skid_mask(wb_stall_skid_q, fxs_mask_q, fx_mask_q);
     assign fx_data_x = dispatch_pkg::wb_skid_data(wb_stall_skid_q, fxs_data_q, fx_data_q);
     assign fx_valid = fx_valid_x;
@@ -508,10 +380,8 @@ module multiply_unit #(
     assign fx_mask  = fx_mask_x;
     assign fx_data  = fx_data_x;
 
-    // The bundle's rs1/rs2 read ADDRESSES served opcol's GPRF drive; the
-    // operands arrive as dp_rs1_q/dp_rs2_q. pc/imm and op[9:2] carry
-    // nothing for MULTIPLY (§4.5), and the extended products' top two bits
-    // are unreachable (header note at lane_p).
+    // Unused: rs1/rs2 addresses (the operands arrive as dp_rs1_q/dp_rs2_q), pc, imm and
+    // op[9:2] (nothing for MULTIPLY, §4.5), and the unreachable product bits.
     logic [2*NUM_LANES-1:0] lane_p_hi;
     genvar gu;
     generate

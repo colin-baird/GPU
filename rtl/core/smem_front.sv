@@ -1,95 +1,41 @@
-// smem_front — the shared-memory front end (spec §2.4/§5.1/§5.7): the adapter
-// between `lsu_cluster`'s SHARED-MEMORY PUSH face (the AGU's second push face,
-// a beat/meta record pair) and `smem_unit`'s SIMT queue push face (one whole
-// `smem_pkg::smem_fifo_entry_t`). It is the piece `copy_mem_smem_cluster`'s
-// header names as "the absent shared-memory front end": the two shapes differ,
-// so §2.4's routing of SHLD/SHST off the shared AGU into the scratchpad's own
-// queue needs a named node rather than a wire.
+// smem_front — the shared-memory front end (spec §2.4, §5.1, §5.7): assembles
+// lsu_cluster's shared-memory push face (BEATS beat records and one meta record) into one
+// smem_pkg::smem_fifo_entry_t on smem_unit's SIMT queue push face.
+// Sim mirror: LdStUnit's shared-path push (sim/src/timing/ldst_unit.cpp, the
+// target_is_shared selection into TimingModel's shared_mem_fifo_), which pushes one whole
+// entry in one cycle; this module pushes on the meta cycle, so the beats add no latency.
 //
-// Sim mirror: `LdStUnit`'s shared-path push (`sim/src/timing/ldst_unit.cpp` —
-// the `target_is_shared` selection, which pushes the completed
-// `AddrGenFIFOEntry` into `TimingModel`'s `shared_mem_fifo_`). The sim's
-// boundary is ENTRY-GRANULAR: it pushes one whole entry on one cycle, with no
-// beat structure at all. That is what this module reproduces, and it is why
-// the beat accumulation below costs no latency — the entry lands on the cycle
-// the AGU's meta record is visible, which is the same observable cycle.
+// Ports:
+//   s_beat_*, s_meta_*      REGISTERED in, guaranteed-accept; s_meta_push_q shares its
+//                           cycle with the entry's final s_beat_push_q (lsu_agen; the
+//                           spec §5.1 RTL note).
+//   s_entry_free_q          REGISTERED out: room for one more entry; lsu_agen reads it once
+//                           per operation, before its walk.
+//   fifo_push, fifo_entry   out to smem_unit. fifo_push while fifo_full_q is illegal;
+//                           s_entry_free_q and §4.3's issue-side gate prevent it.
+//   fifo_size_q             REGISTERED in: smem_unit's committed queue size.
+//   No writeback-stall pin: lsu_cluster has no freeze port and smem_unit is exempt from
+//   the stall (§4.7), so one meta push is one entry.
 //
-// -----------------------------------------------------------------------
-// WHY THE META CYCLE IS THE PUSH CYCLE
+// Parameter limits: BEAT_LANES splits LANES into at least two beats; FIFO_DEPTH equals
+// smem_unit's queue depth; META_W and BEAT_REC_W equal their derivations (guards below).
 //
-// `lsu_agen`'s ordering invariant is that the META RECORD is presented on the
-// SAME CYCLE as the entry's FINAL beat push, precisely so that "a visible meta
-// head IMPLIES its beats are already queued" (its header; the same claim is
-// the RTL note in spec §5.1). Put the other way round: on the meta cycle,
-// every one of the entry's beats either has already been captured here or is
-// standing on `s_beat_data_q` right now. So the whole entry is available
-// combinationally on that cycle, and pushing it then adds nothing to the sim's
-// schedule.
+// Meta record, the layout lsu_agen and lsu_addr_fifo also define (a change to one is a
+// change to all three; the META_*_LSB localparams are this copy):
+//   [31:0] mask -> active_mask    [32] signed, [34:33] size -> dropped (§2.4 word-only)
+//   [35] is_store -> !is_load     [40:36] dest -> dest    [43:41] warp -> warp
+// Beat record: lane j's address at [j*WORD_W +: WORD_W], its store word BEAT_LANES*WORD_W
+// above that.
 //
-// The accumulation is a shift chain of `BEATS-1` `pipe_delay` stages clocked
-// by `s_beat_push_q` (rtl/common's delay line — the reuse rule; a private
-// shift register here would be a review-blocking duplicate). Tap `i` holds the
-// record pushed `i+1` beat-pushes ago, so on the meta cycle the entry's lane
-// group `b` comes from tap `BEATS-2-b` for `b < BEATS-1`, and group `BEATS-1`
-// comes from the LIVE `s_beat_data_q`. The chain advances only on
-// `s_beat_push_q`, so intervening GLOBAL-path beats — which fire the AGU's
-// other face — never disturb it.
-//
-// NO WRITEBACK-STALL ROLE. This shim never touches the dispatch face: its
-// input is `lsu_cluster`'s push face, which the `lsu_dispatch` shim has
-// already deduplicated against §4.7's freeze, and `lsu_cluster` itself has no
-// freeze port. `smem_unit` is structurally exempt from the stall (§4.7's
-// exemption bullet). So there is no `wb_stall_q` pin here and no dedup
-// obligation: one meta push is one entry, by the AGU's own construction.
-//
-// -----------------------------------------------------------------------
-// THE BEAT AND META RECORD LAYOUTS
-//
-// The BEAT record is positional (`lsu_agen`): lane j of the beat occupies
-// [32j +: 32] of the ADDRESS half, and the STORE half repeats the same lane
-// order one BEAT_LANES*WORD_W offset up.
-//
-// The META record's packing is restated here from `lsu_agen` (also restated in
-// `lsu_addr_fifo`) because the package layer is a forest and `lsu_pkg` cannot
-// grow a type that references those modules' parameters
-// (rtl_coding_standard.md § Packages). A change to one is a change to all
-// three; the field localparams below are this copy's merge point.
-//
-//   bits            field         entry field it feeds
-//   [31:0]          mask          active_mask
-//   [32]            signed        -- dropped (see below)
-//   [34:33]         size          -- dropped
-//   [35]            is_store      is_load = !is_store
-//   [40:36]         dest          dest
-//   [43:41]         warp          warp
-//
-// SIZE AND SIGNEDNESS ARE DROPPED, and `smem_fifo_entry_t` has no field for
-// them: §2.4 defines SHLD/SHST as WORD-ONLY, with no narrow or sign-extending
-// scratchpad access, so the AGU's meta carries the two fields for the global
-// path's benefit and the scratchpad has nothing to do with them. §5.7's
-// low-two-bits masking is a USE-time rule inside `smem_unit`, not a
-// representation choice here.
-//
-// -----------------------------------------------------------------------
-// THE ENTRY GATE (`s_entry_free_q`)
-//
-// `lsu_agen` reads this pin ONCE per operation, BEFORE starting a walk, which
-// is what makes its push face guaranteed-accept. The accounting it needs is
-// the one `lsu_addr_fifo` implements on the global side, and it is NOT
-// `!fifo_full_q`: an entry must be counted from its FIRST BEAT PUSH, because
-// the AGU accepts its next operation on the same cycle its previous meta lands
-// and `smem_unit`'s occupancy only grows at the meta. Counting on the meta
-// alone would leave an in-flight entry invisible for a whole walk and admit
-// one entry too many — an illegal push into a full queue.
-//
-// So the effective occupancy is `smem_unit`'s committed size, plus the entry
-// this cycle's meta is pushing, plus the entry currently being assembled; the
-// pin is REGISTERED from that next-cycle value so it is exact on the cycle the
-// producer reads it. A concurrent POP is not visible here, so the gate is
-// CONSERVATIVE by at most one cycle in the queue-full corner: the AGU parks in
-// WAIT and re-reads. That can only defer a walk, never lose one, and it sits
-// inside the AGU's already-registered A1 divergence (the sim stalls AFTER the
-// walk, this path before it).
+// Invariants:
+//   1. On the meta cycle each beat of the entry is in the shift chain or live on
+//      s_beat_data_q, so the whole entry is available combinationally.
+//   2. The chain advances only on s_beat_push_q, so global-path beats never disturb it.
+//   3. An entry counts against the queue from its first beat push, not from its meta:
+//      the AGU accepts its next operation on the cycle its previous meta lands.
+//   4. A concurrent pop is invisible to the gate, so it is conservative by at most one
+//      cycle when the queue is full: the AGU waits and re-reads, deferring a walk but
+//      never losing one.
 module smem_front #(
     // Lanes per warp (spec WARP_SIZE) and the machine word.
     parameter int unsigned LANES      = smem_pkg::LANES,
@@ -99,11 +45,9 @@ module smem_front #(
     // Warp tag and architectural rd widths (§3, §2.1).
     parameter int unsigned WARP_W     = smem_pkg::WARP_W,
     parameter int unsigned DEST_W     = smem_pkg::DEST_W,
-    // §5.7's `shared_mem_fifo_depth` — must equal the depth `smem_unit` was
-    // built with, since the gate below counts against it.
+    // §5.7's `shared_mem_fifo_depth`; must equal smem_unit's queue depth.
     parameter int unsigned FIFO_DEPTH = smem_pkg::FIFO_DEPTH,
-    // Derived record widths, as `lsu_cluster` declares them (the port list
-    // needs them; the guards below pin them to their derivations).
+    // Derived record widths, as `lsu_cluster` declares them; guards pin them below.
     parameter int unsigned BEAT_REC_W = 2 * BEAT_LANES * WORD_W,
     parameter int unsigned META_W     = LANES + 1 + 2 + 1 + DEST_W + WARP_W
 ) (
@@ -111,27 +55,23 @@ module smem_front #(
     input  logic                            rst_n,
 
     // ---- AGU shared push face in (`lsu_cluster`'s `s_*`, pin for pin) -----
-    // REGISTERED forward, GUARANTEED-ACCEPT; `s_meta_push_q` shares its cycle
-    // with the entry's FINAL `s_beat_push_q` (header).
+    // REGISTERED forward, guaranteed-accept.
     input  logic                            s_beat_push_q,
     input  logic [BEAT_REC_W-1:0]           s_beat_data_q,
     input  logic                            s_meta_push_q,
     input  logic [META_W-1:0]               s_meta_data_q,
-    // REGISTERED occupancy out, the shared face's half of the AGU's entry
-    // gate (header).
+    // REGISTERED: the shared face's half of the AGU's entry gate.
     output logic                            s_entry_free_q,
 
     // ---- scratchpad queue push face out (`smem_unit`'s, pin for pin) ------
-    // REGISTERED forward. `fifo_push` while `fifo_full_q` is ILLEGAL; the
-    // entry gate above plus §4.3's issue-side occupancy gate are what make it
-    // structurally impossible.
+    // Driven straight from the REGISTERED meta face.
     output logic                            fifo_push,
     output smem_pkg::smem_fifo_entry_t      fifo_entry,
     // REGISTERED occupancy in: `smem_unit`'s committed queue size.
     input  logic [$clog2(FIFO_DEPTH+1)-1:0] fifo_size_q
 );
 
-    // Geometry aliases (no import — the frontend-intersection subset).
+    // Geometry aliases (no import statements: rtl_coding_standard.md § Imports).
     localparam int unsigned BEATS     = LANES / BEAT_LANES;
     localparam int unsigned BEAT_BITS = BEAT_LANES * WORD_W;
     localparam int unsigned VEC_W     = LANES * WORD_W;
@@ -177,13 +117,10 @@ module smem_front #(
     end
     endgenerate
 
-    // =========================================================================
-    // The beat shift chain (rtl/common's delay line — the reuse rule)
-    // =========================================================================
-    // Tap i occupies [i*BEAT_REC_W +: BEAT_REC_W] and holds the record pushed
-    // i+1 beat-pushes ago. No reset by construction (`pipe_delay`'s contract):
-    // the taps are datapath, consumed only on a meta cycle, which the AGU
-    // produces only after pushing all BEATS beats of that entry.
+    // ==== The beat shift chain (rtl/common pipe_delay) ====
+    // Tap i at [i*BEAT_REC_W +: BEAT_REC_W] holds the record pushed i+1 beat pushes
+    // ago. No reset (pipe_delay): taps are read only on a meta cycle, after all BEATS
+    // beats of that entry were pushed.
     logic [(BEATS-1)*BEAT_REC_W-1:0] beat_tap;
 
     genvar gb;
@@ -248,9 +185,7 @@ module smem_front #(
         end
     end
 
-    // Packed in `smem_fifo_entry_t`'s field declaration order (MSB first), the
-    // `warp_scheduler` convention: packing rather than per-field assignment
-    // keeps the assembly one concatenation with no member writes.
+    // Packed in smem_fifo_entry_t's field declaration order, MSB first.
     logic [smem_pkg::FIFO_ENTRY_W-1:0] entry_d;
     assign entry_d = {s_meta_data_q[META_WARP_LSB +: WARP_W],
                       s_meta_data_q[META_DEST_LSB +: DEST_W],
@@ -262,9 +197,7 @@ module smem_front #(
     assign fifo_entry = entry_d;
     assign fifo_push  = s_meta_push_q;
 
-    // =========================================================================
-    // The entry gate (header)
-    // =========================================================================
+    // ==== The entry gate (header invariants 3-4) ====
     logic in_entry_q;
     logic in_entry_d;
 
@@ -298,8 +231,7 @@ module smem_front #(
         end
     end
 
-    // The meta's size and signedness fields have no scratchpad meaning
-    // (header): §2.4's scratchpad pair is word-only.
+    // The meta's size and signedness fields: §2.4's SHLD/SHST are word-only.
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused_meta;
     /* verilator lint_on UNUSEDSIGNAL */

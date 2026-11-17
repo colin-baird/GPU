@@ -1,288 +1,102 @@
-// alu_unit — the ALU and its local dispatch controller (spec §4.5/§4.6): the
-// fully pipelined 32-lane integer unit, the branch-resolver home
-// (§4.2/§2.6), and the §4.7 FIXED_ALU writeback client. One module is both
-// the unit and its dispatch controller: the ALU is warp-wide, so "drain 32
-// threads" is a single pass down the pipeline and the controller reduces to
-// the dispatch-face self-select plus the single-entry result buffer.
+// alu_unit — the warp-wide ALU and its local dispatch controller: a fully pipelined
+// 32-lane integer unit that also resolves branches, jumps and JOINs, and is the §4.7
+// FIXED_ALU writeback client.
 //
-// STRUCTURE — FOUR STAGES, FULL PIPELINING (1 op/cycle, iteration latency
-// 0; no input-side structural gate — the writeback bitmap is the only
-// limiter, §4.3).
-//   EX0 — face decode and the BROADCAST rank. It lands the operands —
-//     operand B WITH THE SRC2 SELECT ALREADY RESOLVED, so what the rank
-//     holds is the muxed operand, not rs2 beside a select, and operand A
-//     BIT-REVERSED under an ARITH-class SLL, which is what lets EX1 run ONE
-//     shared right shifter per lane — plus FOUR dont_merge-banded register
-//     copies of the remaining broadcast controls (imm, fn, the SLL/SRA shift
-//     modes, cond, the jump select, the pc adders' results) into the e0_*
-//     rank; the stage exists to give the control/imm fan-out into 1,024 bits
-//     of datapath its own cycle (P35 rounds 3–6: ~9.5 ns of route from any
-//     launch topology). The rank also lands the FOUR BAND-PARTIAL JALR base
-//     ORs — the masked OR of the active lanes' rs1 split across the rank,
-//     eight lanes per partial, so EX1 reduces four registered words instead
-//     of gathering 32 rs1 slices across the datapath.
-//   EX1 — LANE COMPUTE. Every result CANDIDATE and every RAW compare is
-//     evaluated in parallel off BAND-LOCAL e0 flops — its datapath therefore
-//     starts from a band-local OPERAND, not from a mux — and each lands in
-//     its own e1_* rank slot: add/sub, the logic ops, the ONE shared shift
-//     (a single 33-bit arithmetic right shifter per lane serves SRL, SRA and
-//     — over EX0's reversed operand — SLL), the band-copy pass-through
-//     (jump link / LUI / AUIPC), and the three compares. Nothing selects here; the fn/cond selects are PRE-DECODED
-//     into banded one-hots and re-registered beside the candidates, so the
-//     wide fn result-select chain never stands behind the datapath that
-//     feeds it. The JALR target reduces and registers here too.
-//   EX2 — SELECT + REDUCE. The per-lane result is a flat AND-OR of the five
-//     registered candidates under the band-local one-hot; the per-lane taken
-//     bit is a cond select over the registered compares. The warp-wide
-//     reduction (taken & mask, divergence, uniformity) and the two JALR PC
-//     equalities are computed here and REGISTERED as scalars, which leaves
-//     the resolve stage pure scalar LUT logic.
-//   EX3 — RESOLVE. The flush decision, the redirect/shadow-clear/push side
-//     effects, and the JOIN outcome, all off the registered e2 scalars — and
-//     the capture of the §4.7 result buffer, whose data is a three-way
-//     select over the EX2 result, the §4.6 TMEMRD row and the §6.4 CSR
-//     constant vector.
+// Spec: §4.5/§4.6 (unit and encoding), §4.2/§2.6 (branch resolution, divergence), §4.7
+// (freeze, result buffer), §6.4 (identity CSRs), §4.8.3 (the JALR uniformity panic).
+// Sim mirror: `ALUUnit` (sim/include/gpu_sim/timing/alu_unit.h).
 //
-// SCHEDULE, and the unit's DIVERGENCE LEDGER (the standing small-divergence
-// policy: registered here, sim + spec realign once at convergence).
-// Evaluate at N (the issue stage's ELIG rank) → the dispatch face stands
-// during N+4 (opcol's dp_* rank plus gprf_file's read-data registers) = EX0 →
-// EX1 during N+4 → EX2 during N+5 → EX3 during N+6 → fx_* presents during
-// N+7, where the arbiter consumes it.
-//   D1 (P35 rounds 3+7, USER-AUTHORIZED 2026-08-13) — **ADOPTED into the
-//       sim and the spec at the convergence realignment (same day)**: §4.7
-//       issue→arbiter offset 5 — the EX1/EX2 rank (round 3) bought the
-//       resolve cones and the EX0 broadcast stage (round 7, user decision)
-//       bought the fan-out class after two schedule-free rounds and two
-//       harness rounds proved it real. Full pipelining is preserved.
-//   D2 (USER-AUTHORIZED 2026-08-13) — **ADOPTED into the sim, the spec and
-//       the reference traces at the convergence realignment (same day)**:
-//       §4.7 issue→arbiter offset 5 → 6 — the EX2 SELECT/REDUCE rank,
-//       splitting the three P35 residual families that all ran
-//       compute-and-select in one cycle (the fn result-select chain behind
-//       the shifter, the branch compares in series with the cond select, and
-//       the reduce→flush→output cone). Full pipelining is preserved. The
-//       §4.2 redirect asserts during EX3 = N+6, the branch shadow spans the
-//       six issue→resolve edges, and the scheduler's writeback bitmap
-//       reserves at offset 8 (TMEMRD included).
-// Ledger state: EMPTY — D1 and D2 both ADOPTED; sim, spec §4.6/§4.7 and the
-// reference traces all carry the four-stage offset-6 schedule.
+// Schedule, one op per cycle; ELIG is the issue stage's ELIG rank (issue_pkg):
+//   EX0  ELIG+4, the dispatch-face cycle: decode, operand muxes, the banded e0_* rank.
+//   EX1  lane compute: every result candidate and raw compare, registered in e1_*.
+//   EX2  per-lane select and the warp-wide reduce, registered as scalars in e2_*.
+//   EX3  resolve (flush, redirect, push, JOIN, shadow clear) and result-buffer capture.
+//   fx_* presents at ELIG + issue_pkg::WB_OFF_ALU, the cycle the arbiter consumes it.
 //
-// SELF-SELECT (§4.5 pull model). The unit acts iff dp_valid_q and
-// dp_bundle_q.unit == dispatch_pkg::UNIT_ALU. There is no accept
-// backpressure: the scheduler's issue bookkeeping guarantees the face
-// never presents an ALU op the unit cannot take.
+// Ports:
+//   dp_*        in, REGISTERED forward (opcol rank + GPRF read data, §4.4/§4.5). The
+//               unit acts iff dp_bundle_q.unit == UNIT_ALU; there is no accept pin.
+//   jn_*        in from `reconv_stack`: stands during a JOIN's EX3, held while frozen.
+//   tm_req*     out, COMBINATIONAL during EX0; tm_row in, stands during EX3, held while
+//               frozen (§4.6).
+//   tmrow_dp_q  in, REGISTERED: the issue-resolved TMEM row, aligned with dp_*.
+//   nwarps_q, sm_id, num_sms  in, kernel-constant identity values (§6.4).
+//   rdr_*       out, the §4.2 redirect: a one-cycle transient during EX3, registered
+//               by `frontend_cluster`.
+//   bs_clear    out, COMBINATIONAL backward per-warp shadow-clear pulses (§4.3).
+//   dv_push_*   out to `reconv_stack`: one pulse per divergent branch, during EX3.
+//   fx_*        out, COMBINATIONAL forward: one select between two local ranks.
+//   wb_stall_q, wb_stall_skid_q, was_frozen_q  in, REGISTERED backward from wb_arbiter.
 //
-// FREEZE (§4.7 writeback stall). wb_stall_q is the arbiter's REGISTERED
-// stall: high means THIS cycle's edge is frozen. It gates ALL FOUR ranks,
-// the skid rank and the JOIN drain's advance, so a frozen cycle holds every
-// in-flight op and the re-presented EX3 cycle recomputes identically.
-//
-// WRITEBACK FACE — ONE PRESENTED FACE OVER TWO RANKS, NO TAKE PIN. The
-// result rank fx_*_q is overwritten on every unfrozen edge: that overwrite
-// IS the consume, since the arbiter's read is pure (no fx_take pin exists
-// here). The skid rank fxs_*_q runs one cycle behind on the same unfrozen
-// edges and therefore holds whatever the overwrite would otherwise have
-// discarded. The unit presents its SELECTED face on fx_*: the skid rank
-// while this cycle is frozen — the cycle on which the entry the overwrite
-// preempted is exactly what the skid rank holds — and the result rank on
-// every other cycle. The select is one LUT level between two adjacent local
-// flops, keyed by the unit's own registered stall pin, so the arbiter needs
-// no skid knowledge and sees one fixed face per unit. The skid costs no
-// latency: on an unfrozen run fx_* is the result rank, and the
-// issue-to-writeback offset stays 6 (ledger D2).
-//
-// ONCE-PER-BRANCH SIDE EFFECTS (§4.2). EX3's resolution re-runs on a
-// re-presented cycle, so every observable side effect — the redirect, the
-// shadow clear, the divergence push, the JOIN drain arm — is gated on
-// !was_frozen_q, the arbiter's registered PREVIOUS-EDGE-FROZEN bit
-// (timing_discipline row 17): was_frozen_q high exactly identifies a
-// repeat evaluation, because a frozen edge holds opcol's hand-off and every
-// internal rank alike.
-//
-// BRANCH RESOLUTION (§4.2/§2.6). EX1's per-lane RAW compares and EX2's cond
-// select produce taken_mask over the two operand vectors; EX2 reduces it
-// against the bundle's active_mask into registered scalars and EX3 decides —
-// uniform (redirect iff predicted next-PC != actual next-PC — a PC compare,
-// not a direction compare; both candidates are pc+imm/pc+4, so the compare
-// reduces to direction ^ prediction qualified by imm != 4, a 1-bit EX0
-// term) or DIVERGENT (always flush to the fall-through pc+4, the §2.6 pinned
-// policy, and pulse the push face). The static prediction is reconstructed
-// from op[7] and pc+imm (§4.5 encoding). JAL/JALR redirect through the same
-// rule, their flush fully pre-resolved by EX2; the JALR base is the masked
-// OR of the ACTIVE lanes' rs1 values — sound because §4.8.3 panics a JALR
-// whose active lanes disagree, so active lanes carry one value (an inactive
-// lane's stale word never enters; on a contract-violating warp the base is
-// UNDEFINED and the machine has already panicked at issue).
-//
-// PROVISIONAL FACES (flagged until their owners land; TB-driven at
-// bring-up):
-//   jn_*        JOIN outcome in — the future reconvergence-stack unit's
-//               resolve answer (§2.6). INPUT CONTRACT: jn_valid stands
-//               during every JOIN's RESOLVE cycle (EX3 — the third cycle
-//               after the dispatch face presented it) with the outcome
-//               fields beside it, held through a re-presentation on a
-//               frozen cycle (the opcol hold discipline).
-//   dv_push_*   divergence push out — the future stack unit's write
-//               ({other_pc, other_mask, restore_mask}; it adds the armed
-//               rpc itself, §2.6).
-//   rdr_*       the §4.2 redirect, asserted during EX3 (ledger D2) as a
-//               one-cycle transient. The front end REGISTERS it once at its
-//               boundary (`frontend_cluster`): the flush, the PC write and
-//               `rdz_clear` land the cycle after EX3. `reconv_stack`'s
-//               walk redirect shares the channel behind this one
-//               (`rdr_busy`), out of its own registered slot.
-//   bs_clear    per-warp shadow-clear pulses to the scheduler's tracker
-//               (§4.3). One bit per warp: a JOIN multi-merge drain's final
-//               pop can land on the same cycle as another warp's resolve
-//               (the sim fires both in one tick). Cleared-on-flush warps
-//               are NOT pulsed here — a flushed warp's shadow clear rides
-//               the redirect consumer (§4.2, FetchStage-equivalent).
-//   tm_req/tm_row  the §4.6 TMEMRD side-file read. tm_req/tm_req_row
-//               present during EX0; tm_row stands during EX3 — the
-//               producer's window is EX0→EX3, three full cycles — held
-//               through a stall re-presentation. The §4.3 parity-port
-//               schedule is the tensor front end's at composition.
-//
-//               tm_req_row is `tmrow_dp_q`, NOT the bundle's `imm`. §2.5's
-//               per-warp `TMEMBASE` applies to `TMEMRD` exactly as it does to
-//               the three TMEM writers, and §4.5 states that decode ships the
-//               RAW row literal in `imm[11:0]` while the ISSUE stage performs
-//               the add — so the resolved row reaches this unit on the
-//               scheduler's sideband and the literal is never a row. Taking
-//               `imm` here would read a based warp's rows as if its base were
-//               zero, which is another warp's accumulator region under §9.1's
-//               set-once idiom.
-//
-// IDENTITY CSR READS (§6.4, encoded as the §4.5 special class's CSR sub-op).
-// Every one of the three values is a CONSTANT VECTOR: lane i's lane_id is
-// the literal i, num_warps is the launch-latched resident-warp count on the
-// `nwarps_q` port broadcast to every lane, and warp_id is the dispatched
-// bundle's own warp tag broadcast to every lane. `num_warps` is the LAUNCHED
-// count, not the elaborated geometry (§6.4) — a two-warp launch reads 2 — and
-// it is constant for the kernel, so the port is read where the vector is
-// built rather than pipelined. The read costs no operand, no GPRF port and no
-// result candidate — only the narrow control (the class bit and the 2-bit
-// id) rides the e0→e2 ranks, and the 1,024-bit vector is built where it is
-// consumed, in the EX3 result-buffer mux. Pipelining the vector instead
-// would flop three ranks of a constant. A CSR op takes the ordinary has_rd
-// writeback path and resolves nothing.
-//
-// JOIN MULTI-MERGE DRAIN (§2.6/§4.2). An N≥2-entry merge models the
-// RAM-backed reconvergence stack's N sequential pops: the shadow clear is
-// DEFERRED N−1 cycles through the drain counter (advance gated on
-// !wb_stall_q; the arm is NOT freeze-gated, because an op's FIRST EX3
-// evaluation may itself be a frozen cycle and the once-per-op arm must load
-// on that first presentation — the sim's unconditionally-committed Reg). A
-// merge arriving while a drain is in flight falls back to a one-cycle
-// resolve (clears its shadow immediately) — a minor timing under-count,
-// never a hang.
-//
-// PANIC-DRAIN QUERY (§4.5/§4.8, timing row 3): e0_valid_q || e1_valid_q ||
-// e2_valid_q || fx_valid_q || fxs_valid_q is the unit's occupancy — an op in
-// EX0's face cycle is still opcol's dp_valid_q, and a preempted result held
-// in the skid rank is still in flight. No dedicated busy port.
-//
-// x0 / NO-WRITEBACK (§4.7): an op with !has_rd or rd == x0 (branches,
-// SETRPC, CPSHAPE, a TMEMRD to x0) leaves the result buffer invalid — it
-// reserved no bitmap slot and must occupy no port cycle. Resolution still
-// runs.
+// Invariants:
+//   1. wb_stall_q holds every rank, the skid rank and the drain advance; EX3 recomputes.
+//   2. fx_* shows the skid rank while frozen and the result rank otherwise: no loss.
+//   3. EX3 side effects fire once per op, on !was_frozen_q (timing_discipline row 17).
+//   4. An op with !has_rd or rd == x0 leaves the result buffer invalid (§4.7).
+//   5. A divergent branch always flushes to pc+4 (§2.6); a uniform one iff mispredicted.
+//   6. The JALR base is the OR of the active lanes' rs1 (sound by the §4.8.3 panic).
+//   7. The SLL operand reversal applies only in the arith class.
+//   8. The drain arm is not freeze-gated: it loads on the op's first EX3, frozen or not.
+//   9. Occupancy (the §4.8 drain) is e0/e1/e2/fx/fxs valid; there is no busy port.
 module alu_unit (
     input  logic                                   clk,
     input  logic                                   rst_n,
 
-    // Dispatch face in (REGISTERED forward: opcol's sideband rank + the
-    // GPRF read-data registers, spec §4.4/§4.5; held through a stall by the
-    // producers' own freeze).
+    // Dispatch face in (REGISTERED forward; its producers hold it while frozen).
     input  logic                                   dp_valid_q,
     input  dispatch_pkg::dispatch_bundle_t         dp_bundle_q,
     input  logic [dispatch_pkg::OPERAND_W-1:0]     dp_rs1_q,
     input  logic [dispatch_pkg::OPERAND_W-1:0]     dp_rs2_q,
 
-    // JOIN outcome face in (PROVISIONAL — future reconvergence-stack unit;
-    // REGISTERED forward by its producer, TB-driven at bring-up; header
-    // input contract: stands during the JOIN's EX3 cycle).
+    // JOIN answer in, from `reconv_stack`.
     input  logic                                   jn_valid,
     input  dispatch_pkg::alu_join_e                jn_outcome,
     input  logic [31:0]                            jn_next_pc,
     input  logic [dispatch_pkg::JOIN_N_W-1:0]      jn_drain_n,
 
-    // TMEMRD row face (PROVISIONAL — tensor composition; header note).
-    // tm_req/tm_req_row out (COMBINATIONAL forward, EX0); tm_row in (the
-    // row's 32 words, standing during EX3).
-    //
-    // tmrow_dp_q in (REGISTERED forward, §2.2/§2.5/§7.1): the issue-resolved
-    // effective TMEM row `(tmem_base[warp] + imm12) & 0xFFF`, already delayed
-    // by the composition to stand ALIGNED WITH THE DISPATCH FACE — the
-    // scheduler's `tmrow_q` rides one rank ahead, beside the issue face, and
-    // the operand-collect rank between the two faces belongs to the
-    // composition (`warp_scheduler`'s sideband port comment). Meaningful only
-    // while the dispatched bundle is a TMEMRD; this unit qualifies it with
-    // its own decode below.
+    // TMEMRD row face (§4.6). tmrow_dp_q is the issue-resolved row
+    // `(tmem_base[warp] + imm12) & 0xFFF` (§2.5), aligned with the dispatch face and
+    // meaningful only for a TMEMRD.
     input  logic [11:0]                            tmrow_dp_q,
     output logic                                   tm_req,
     output logic [11:0]                            tm_req_row,
     input  logic [dispatch_pkg::OPERAND_W-1:0]     tm_row,
 
-    // §6.4 `num_warps` identity value in (REGISTERED forward, launch-latched
-    // by the composition): the count of warps the §6.2 launch pulse made
-    // resident, NOT the elaborated NUM_WARPS geometry. Constant for the whole
-    // kernel, so it needs no alignment with any pipeline rank — it is read
-    // combinationally where the CSR vector is built.
+    // §6.4 `num_warps`: the launched warp count, not NUM_WARPS; constant per kernel.
     input  logic [dispatch_pkg::WARP_W:0]          nwarps_q,
 
-    // §6.4 `sm_id` / `num_sms` identity values in (strap constants: tied per
-    // instance by the composition — `soc_top` ties sm_id to the instance
-    // index; a single-SM top ties 0 and 1). Like `nwarps_q` they are
-    // constant for the whole kernel and read combinationally where the CSR
-    // vector is built.
+    // §6.4 `sm_id` / `num_sms`: per-instance strap constants tied by the composition.
     input  logic [7:0]                             sm_id,
     input  logic [7:0]                             num_sms,
 
-    // Redirect out (§4.2/ledger D2): a one-cycle transient asserted during
-    // EX3, registered ONCE at the front end's boundary (`frontend_cluster`)
-    // — the flush, the PC write and `rdz_clear` land the cycle after.
+    // §4.2 redirect out.
     output logic                                   rdr_valid,
     output logic [dispatch_pkg::WARP_W-1:0]        rdr_warp,
     output logic [31:0]                            rdr_target,
 
-    // Branch-shadow clear out (COMBINATIONAL backward to the scheduler's
-    // tracker, §4.3; per-warp pulse — PROVISIONAL TB-observed).
+    // Branch-shadow clear out, per warp (§4.3).
     output logic [dispatch_pkg::NUM_WARPS-1:0]     bs_clear,
 
-    // Divergence push out (PROVISIONAL — future reconvergence-stack unit,
-    // §2.6: one pulse per DIVERGE_PUSH with the entry's ALU-computable
-    // fields).
+    // Divergence push out (§2.6); `reconv_stack` adds the armed rpc itself.
     output logic                                   dv_push,
     output logic [dispatch_pkg::WARP_W-1:0]        dv_push_warp,
     output logic [31:0]                            dv_push_other_pc,
     output logic [dispatch_pkg::LANES-1:0]         dv_push_other_mask,
     output logic [dispatch_pkg::LANES-1:0]         dv_push_restore_mask,
 
-    // §4.7 FIXED_ALU client face out, the SELECTED face (wb_arbiter's
-    // fx_*[FIXED_ALU] slice). COMBINATIONAL forward: a registered pair
-    // behind one select — the skid rank while this cycle is frozen (it holds
-    // exactly the entry the arbiter did not take last cycle), the result
-    // rank otherwise; one LUT level from flops, no other logic.
+    // §4.7 FIXED_ALU face out (wb_arbiter's fx_*[FIXED_ALU] slice).
     output logic                                   fx_valid,
     output logic [dispatch_pkg::WARP_W-1:0]        fx_warp,
     output logic [dispatch_pkg::DEST_W-1:0]        fx_dest,
     output logic [dispatch_pkg::LANES-1:0]         fx_mask,
     output logic [dispatch_pkg::OPERAND_W-1:0]     fx_data,
 
-    // The freeze in (REGISTERED backward: wb_arbiter's §4.7 registered
-    // stall; asserted = THIS cycle's edge is frozen — it gates every rank,
-    // the skid rank and the drain advance).
+    // Freeze in (§4.7): high means this cycle's edge is frozen.
     input  logic                                   wb_stall_q,
-    // The freeze's skid-select replicas (REGISTERED backward: WB_SKID_REPL
-    // more copies of the same one-rank stall, one per eight-lane band of the
-    // presented face). The data and mask selects read their band's copy so
-    // that no replica steers more than a band of the 1,024-bit face; the
-    // control fields read `wb_stall_q`. Same value on every cycle — invisible
-    // to the contract.
+    // Copies of wb_stall_q, one per eight-lane band of fx_mask/fx_data, so no copy
+    // steers more than one band. Same value every cycle.
     input  logic [dispatch_pkg::WB_SKID_REPL-1:0]  wb_stall_skid_q,
-    // Freeze history in (REGISTERED backward: wb_arbiter's was_frozen_q —
-    // the once-per-branch dedup, timing row 17).
+    // The previous edge was frozen: the once-per-op dedup key.
     input  logic                                   was_frozen_q
 );
 
@@ -296,17 +110,11 @@ module alu_unit (
     localparam int JOIN_N_W  = dispatch_pkg::JOIN_N_W;
 
     // =========================================================================
-    // EX0 — face decode + the broadcast stage (ledger D1: the stage exists
-    // to give the control/imm fan-out into the 32-lane datapath its own
-    // cycle; P35 rounds 3-6 measured that broadcast at ~9.5 ns of route
-    // from ANY launch topology, banding and free placement included)
+    // EX0 — face decode and the broadcast rank (ELIG+4)
     // =========================================================================
 
-    // ---- self-select + field decode (§4.5 encoding) -------------------------
-    // cls stays a plain 2-bit vector compared against the enum literals: an
-    // enum-typed variable would need an apostrophe cast from the op field,
-    // which is outside the pinned frontend-intersection subset
-    // (rtl_coding_standard.md — probes are the recorded exception).
+    // cls is a plain vector compared against the enum literals: an enum variable
+    // would need an apostrophe cast, outside the pinned subset (rtl_coding_standard.md).
     logic       exec;
     logic [1:0] cls;
     logic       pred_taken;
@@ -353,11 +161,9 @@ module alu_unit (
     logic imm_ne_4;
     assign imm_ne_4 = (dp_bundle_q.imm != 32'd4);   // pci != pc4, exactly
 
-    // Operand B, src2 select resolved HERE so the EX1 datapath reads a plain
-    // band-local slice. src2_imm (op[4]) is meaningful ONLY for the arith
-    // class — a branch is never I-typed (there op[4] aliases cond[0]), and
-    // jumps/specials never read operand B from the datapath — so a branch
-    // registers rs2 unconditionally, exactly what the EX1 compares need.
+    // Operand B with the src2 select resolved before the rank. src2_imm (op[4]) has
+    // meaning only in the arith class (in a branch it aliases cond[0]), so a branch
+    // always registers rs2, which is what the EX1 compares read.
     logic                 opb_sel_imm;
     logic [OPERAND_W-1:0] opb;
     assign opb_sel_imm = (cls == dispatch_pkg::ALU_CLS_ARITH) && src2_imm;
@@ -370,30 +176,12 @@ module alu_unit (
         end
     end
 
-    // Operand A, likewise resolved HERE: under an ARITH-class SLL the lane
-    // word is BIT-REVERSED on the way into the rank, which is the whole of
-    // the shared-shifter trick — SLL(a, s) == reverse(SRL(reverse(a), s)),
-    // so EX1 needs only the one right shifter (SRL/SRA share it directly
-    // through a fill bit) instead of a left shifter beside it.
-    //
-    // The reversal is CLASS-GATED, and the gate is LOAD-BEARING. Outside the
-    // arith class fn (op[3:0]) is a don't-care the unit is not entitled to
-    // assume any value of, while `a` is still a LIVE operand there: the
-    // branch class reads rs1 raw through the EX1 compares. An ungated
-    // reversal would corrupt a branch whose op[3:0] happened to read SLL.
-    //
-    // Reversing the rank itself is sound because e0_rs1_q has exactly ONE
-    // consumer: the lane operand `a`. Under an ARITH-class SLL every reader
-    // of `a` other than the shifter is a don't-care — the compares serve
-    // only the branch class and SLT/SLTU, and the addsub/logic/pass
-    // candidates are deselected by EX2's one-hot, which lands on SEL_SHIFT.
-    // The JALR base partials below read dp_rs1_q ahead of the rank, so they
-    // never see the reversed word.
-    //
-    // It lands in EX0 rather than EX1 because EX0 already carries a 2:1
-    // operand mux (opb) at this fan-out, while EX1's shift candidate is the
-    // unit's NEAREST timing family — a mux added there is spent where there
-    // is no slack to spend.
+    // Operand A, bit-reversed under an arith-class SLL so EX1 needs one right shifter:
+    // SLL(a, s) == reverse(SRL(reverse(a), s)). The class gate is required: a branch
+    // reads rs1 raw through the compares, and its op[3:0] may read as SLL. Under SLL
+    // every other reader of e0_rs1_q is deselected by EX2's one-hot, and the JALR
+    // partials read dp_rs1_q ahead of the rank. The reversal sits in EX0, beside opb's
+    // mux, to keep it out of EX1's shift path.
     logic                 sll_rev;
     logic [OPERAND_W-1:0] opa;
     assign sll_rev = (cls == dispatch_pkg::ALU_CLS_ARITH)
@@ -410,34 +198,21 @@ module alu_unit (
         end
     end
 
-    // TMEMRD row query, during EX0 — header note: the producer has the full
-    // EX0→EX3 span for its read. The row is the ISSUE-RESOLVED effective row
-    // off the sideband (§2.2/§2.5), never the bundle's raw literal.
+    // TMEMRD row query during EX0; the producer has until EX3. The row is the
+    // sideband's resolved row, never the bundle's raw imm.
     assign tm_req     = exec && is_tmemrd;
     assign tm_req_row = tmrow_dp_q;
 
     // ---- the EX0 rank (gated by the freeze) ---------------------------------
-    // LANE_REPL: the broadcast controls land in FOUR REGISTERED band
-    // copies, each serving eight lanes — the copy_engine LOAD_REPL idiom
-    // promoted from derived combinational copies (rounds 4/6, insufficient)
-    // to the stage's own rank, so EX1's datapath reads BAND-LOCAL flops.
-    // dont_merge is LOAD-BEARING on the copies: all four share a D-input,
-    // and an unmarked rank merges back to one net (the round-5 lesson).
-    // Band 0 also serves the non-per-lane consumers (the resolve scalars
-    // piped downstream, the JALR adder) — the P30 band-0 convention.
+    // LANE_REPL: the broadcast controls land in four registered band copies of eight
+    // lanes each, so EX1 reads band-local flops. The copies share a D-input; the
+    // attributes keep them from merging. Band 0 also feeds the warp-scalar consumers.
     localparam int unsigned LANE_REPL  = 4;
     localparam int unsigned BAND_LANES = LANES / LANE_REPL;   // 8
 
-    // JALR base, first half: FOUR BAND PARTIALS off the dispatch face, one
-    // per eight-lane band — the masked OR of that band's ACTIVE lanes' rs1
-    // words. EX1 finishes the reduce over the registered partials. The split
-    // is exact because OR is associative and an all-inactive band's partial
-    // is '0, which ORs harmlessly; the whole masked OR is sound because
-    // §4.8.3 makes a JALR whose active lanes disagree a fatal
-    // issue-registered panic (cause 0x4), so the active lanes provably carry
-    // ONE value and OR-ing equal values yields that value. On a
-    // contract-violating warp the base is UNDEFINED — the machine has
-    // already panicked and the redirect is moot.
+    // JALR base, first half: per band, the OR of the active lanes' rs1 (an all-inactive
+    // band gives '0). Sound because §4.8.3 panics a JALR whose active lanes disagree
+    // (cause 0x4); on such a warp the base is undefined and the redirect moot.
     logic [LANE_REPL-1:0][31:0] jbp;
 
     always_comb begin
@@ -474,18 +249,13 @@ module alu_unit (
     (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0][3:0]  e0_fn_x_q;
     (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0][2:0]  e0_cond_x_q;
     (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0]       e0_jmp_x_q;
-    // The two shift modes, pre-decoded band-local so EX1's shared shifter
-    // takes its fill bit and its output select from FLOPS — no fn compare
-    // stands in the shift path. Like e0_fn_x_q these are NOT class-gated:
-    // outside the arith class the shift candidate is discarded by EX2's
-    // one-hot, so a false SLL/SRA decode there is a don't-care.
+    // The two shift modes, pre-decoded per band so the shifter's fill and output
+    // select come from flops. Not class-gated: outside the arith class EX2's one-hot
+    // discards the shift candidate.
     (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0]       e0_sll_x_q;
     (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0]       e0_sra_x_q;
 
-    // The four JALR base partials. Deliberately NOT dont_merge and NOT named
-    // with the _x_ infix: unlike the banded control copies above, these four
-    // hold DIFFERENT values (masked ORs of disjoint lane groups), so they
-    // share no D-input and there is nothing for the fitter to merge.
+    // The four JALR partials hold different values, so they need no replica attributes.
     logic [LANE_REPL-1:0][31:0]              e0_jbp_q;
 
     always_ff @(posedge clk) begin
@@ -530,10 +300,7 @@ module alu_unit (
     end
 
     // =========================================================================
-    // EX1 — the lane COMPUTE stage, combinational off the e0 rank (band-local
-    // control flops beside band-local operand slices). Every candidate is
-    // computed unconditionally and registered; nothing is selected here
-    // (ledger D2 — the select is EX2's).
+    // EX1 — lane compute off the e0 rank; every candidate registered, none selected
     // =========================================================================
 
     // Result-select one-hot, pre-decoded per band so EX2's per-lane select is
@@ -577,10 +344,7 @@ module alu_unit (
         end
     end
 
-    // JALR base, second half: a 4-way OR of the REGISTERED band partials the
-    // EX0 rank landed (see there for the associativity/empty-band/§4.8.3
-    // soundness argument). What stands here is four registered words, not a
-    // 32-source gather across the datapath.
+    // JALR base, second half: the OR of the four registered band partials.
     logic [31:0] jalr_base;
     assign jalr_base = e0_jbp_q[0] | e0_jbp_q[1] | e0_jbp_q[2] | e0_jbp_q[3];
 
@@ -599,7 +363,7 @@ module alu_unit (
     genvar lane;
     generate
         for (lane = 0; lane < LANES; lane++) begin : g_lane
-            // This lane's broadcast-control band (header: LANE_REPL).
+            // This lane's broadcast-control band (LANE_REPL).
             localparam int unsigned BAND = lane / BAND_LANES;
 
             logic [31:0] a;
@@ -612,11 +376,8 @@ module alu_unit (
             assign a = e0_rs1_q[lane*WORD_W +: WORD_W];
             assign b = e0_opb_q[lane*WORD_W +: WORD_W];
 
-            // The compares read b directly: for the branch class the EX0 rank
-            // captures rs2 unconditionally (src2_imm aliases op[4] only for
-            // the arith class), so b IS rs2 on every branch. The same three
-            // bits serve BOTH the §4.2 branch conditions and SLT/SLTU, whose
-            // result word EX2 assembles from lts/ltu.
+            // On a branch b is rs2 (EX0 registers rs2 for that class). The three
+            // compares serve both the §4.2 branch conditions and SLT/SLTU.
             assign eq_v[lane]  = (a == b);
             assign lts_v[lane] = ($signed(a) < $signed(b));
             assign ltu_v[lane] = (a < b);
@@ -632,20 +393,10 @@ module alu_unit (
                 endcase
             end
 
-            // ONE shifter per lane serves all three shifts. SRL and SRA are
-            // the same 33-bit arithmetic right shift under a fill bit; SLL
-            // is that shift bracketed by bit reversals — EX0 supplies the
-            // input reversal (see opa there), and the output reversal is the
-            // 2:1 select below. Level count on the shift candidate is the
-            // shifter plus one select, exactly what the three-way fn case it
-            // replaces cost. Both controls are band-local FLOPS, so no fn
-            // decode stands in this path. The shift amount is b[4:0] in both
-            // directions, and bit reversal is its own inverse, so the
-            // reversed path shifts by exactly the amount SLL asked for.
-            //
-            // Arithmetic right shift through a signed intermediate —
-            // $signed is the portable spelling; apostrophe casts are outside
-            // the pinned subset (tensor_pe precedent).
+            // One shifter serves SRL, SRA and SLL: a 33-bit arithmetic right shift
+            // under a fill bit, and for SLL the output reversal below over EX0's input
+            // reversal (reversal is its own inverse, so the amount b[4:0] is unchanged).
+            // $signed is the portable spelling; apostrophe casts are outside the subset.
             logic               sh_fill;
             logic signed [32:0] sh_out;
 
@@ -704,10 +455,7 @@ module alu_unit (
     logic [2:0]           e1_csrid_q;
     logic                 e1_pred_q;
     logic                 e1_immne4_q;
-    // The select controls re-registered band-local for EX2 — same
-    // dont_merge argument as the EX0 copies: the four bands share a
-    // D-input, so an unmarked rank collapses to one net and EX2's select
-    // fans out from a single flop again.
+    // The select controls re-registered per band for EX2, replicated as in EX0.
     (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0][SEL_W-1:0] e1_sel_x_q;
     (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0]            e1_sltu_x_q;
     (* dont_merge, dont_touch = "yes" *) logic [LANE_REPL-1:0][2:0]       e1_cond_x_q;
@@ -754,7 +502,7 @@ module alu_unit (
     end
 
     // =========================================================================
-    // EX2 — SELECT + REDUCE, combinational off the e1 rank (ledger D2)
+    // EX2 — select and reduce off the e1 rank
     // =========================================================================
 
     logic [OPERAND_W-1:0] res_v;
@@ -772,9 +520,7 @@ module alu_unit (
             assign slt_l = {31'b0, e1_sltu_x_q[BAND] ? e1_ltu_q[lane]
                                                      : e1_lts_q[lane]};
 
-            // Flat AND-OR under the band-local one-hot: one level of select
-            // over five registered candidates, no case chain behind the
-            // datapath.
+            // Flat AND-OR of the five registered candidates under the band one-hot.
             assign res_v[lane*WORD_W +: WORD_W] =
                   ({WORD_W{e1_sel_x_q[BAND][SEL_ADDSUB]}}
                    & e1_addsub_q[lane*WORD_W +: WORD_W])
@@ -810,9 +556,8 @@ module alu_unit (
     assign diverged_d      = (tk_d != '0) && (tk_d != e1_mask_q);
     assign taken_uniform_d = (tk_d == e1_mask_q);
 
-    // JALR's real PC equalities, off three REGISTERED words; both computed
-    // in parallel behind the 1-bit prediction select the resolve stage
-    // applies.
+    // JALR's PC equalities against both predicted targets; EX3 picks one by the
+    // prediction bit.
     logic jalr_ne_pci_d;
     logic jalr_ne_pc4_d;
     assign jalr_ne_pci_d = (e1_jalr_t_q != e1_pci_q);
@@ -881,8 +626,7 @@ module alu_unit (
     end
 
     // =========================================================================
-    // EX3 — RESOLVE, combinational off the e2 rank (pure scalar logic: the
-    // reduce and the equalities stand registered)
+    // EX3 — resolve off the e2 rank (ELIG + issue_pkg::WB_OFF_ALU - 1)
     // =========================================================================
 
     logic flush_bj;    // branch/jump flush, decided this resolve cycle
@@ -916,7 +660,7 @@ module alu_unit (
         end
     end
 
-    // JOIN outcome (provisional face, standing during this EX3 cycle; §2.6).
+    // JOIN outcome from `reconv_stack`, standing during this EX3 cycle (§2.6).
     logic jn_switch;
     logic jn_merge;
     logic jn_nop;
@@ -924,7 +668,7 @@ module alu_unit (
     assign jn_merge  = e2_join_q && jn_valid && (jn_outcome == dispatch_pkg::JN_MERGE);
     assign jn_nop    = e2_join_q && jn_valid && (jn_outcome == dispatch_pkg::JN_NOP);
 
-    // Once-per-op side-effect gate (header: the row-17 dedup).
+    // Once-per-op side-effect gate (invariant 3).
     logic side_fire;
     assign side_fire = e2_valid_q && !was_frozen_q;
 
@@ -946,9 +690,9 @@ module alu_unit (
     // stall-gated in lockstep with the frozen pipeline).
     assign drain_pop  = (drain_q == JN_ONE) && !wb_stall_q;
 
-    // The arm is NOT gated on wb_stall_q (header: an op's first EX3
-    // evaluation may be a frozen cycle, and the once-per-op arm must load on
-    // that first presentation); the advance is.
+    // The arm is not freeze-gated (invariant 8); the advance is. A merge arriving
+    // while a drain is busy clears its shadow at once, and `reconv_stack`'s rc_hold
+    // vetoes that clear until its walk ends (§2.6).
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             drain_q <= '0;
@@ -1001,14 +745,9 @@ module alu_unit (
     assign dv_push_restore_mask = e2_mask_q;
 
     // ---- the §6.4 identity-CSR read value -----------------------------------
-    // A CONSTANT VECTOR per id (header): lane i's lane_id is the literal i,
-    // num_warps is the launch-latched resident count, warp_id is this
-    // bundle's own registered warp tag. Built HERE, at the point of use, off
-    // narrow registered controls — nothing wide was pipelined to reach it,
-    // and the kernel-constant warp count needs no rank of its own. Every
-    // bit above an id's own width is a hard zero, and the default fill IS
-    // that zero-extension, so what the fitter sees per lane is a handful of
-    // selected bits rather than a 32-bit mux.
+    // A constant vector per id, built here off narrow registered controls: lane i's
+    // lane_id is i, num_warps and the SM ids are kernel constants, warp_id is this
+    // op's warp tag. Bits above each id's width are zero.
     localparam int LANE_IDX_W = 5;           // $clog2(LANES)
     localparam int NWARPS_W   = WARP_W + 1;  // 1..NUM_WARPS needs one extra bit
 
@@ -1037,12 +776,8 @@ module alu_unit (
     end
 
     // ---- the §4.7 single-entry result buffer --------------------------------
-    // Captures at the end of EX3; presents (and is consumed) the following
-    // cycle — offset 8 from the issue stage's ELIG rank (ledger D2).
-    // Suppressed for x0/no-rd
-    // (§4.7: no bitmap slot was reserved). The overwrite on the next
-    // unfrozen edge is the natural clear, and the skid rank below catches
-    // whatever that overwrite discards.
+    // Captures at the end of EX3 and presents at ELIG + issue_pkg::WB_OFF_ALU. Not
+    // loaded for x0/no-rd. The next unfrozen edge's overwrite is the consume.
     logic                 fx_valid_q;
     logic [WARP_W-1:0]    fx_warp_q;
     logic [DEST_W-1:0]    fx_dest_q;
@@ -1064,23 +799,17 @@ module alu_unit (
             fx_warp_q <= e2_warp_q;
             fx_dest_q <= e2_rd_q;
             fx_mask_q <= e2_mask_q;
-            // Three-way, over classes that are mutually exclusive by
-            // construction: the §4.6 TMEMRD row (lanes 1:1), the §6.4 CSR
-            // constant vector, or the EX2 result. Both special inputs enter
-            // HERE and not as EX2 select-network candidates.
+            // Mutually exclusive classes: the §4.6 TMEMRD row, the §6.4 CSR vector,
+            // or the EX2 result.
             fx_data_q <= e2_tmemrd_q ? tm_row
                                      : (e2_csr_q ? csr_v : e2_res_q);
         end
     end
 
     // ---- the §4.7 skid rank -------------------------------------------------
-    // One rank behind the result buffer, advancing on the same unfrozen
-    // edges: it catches whatever the result rank's overwrite would otherwise
-    // have discarded. The select below presents it while the registered stall
-    // is high — the cycle on which the entry the overwrite preempted is
-    // exactly what this rank holds. The valid bit copies UNCONDITIONALLY — an
-    // unfrozen edge that leaves fx_valid_q low clears this rank too, so an
-    // already-consumed result never lingers here.
+    // One rank behind the result buffer on the same unfrozen edges, so it holds what
+    // the overwrite displaced. The valid copies unconditionally, so a consumed result
+    // never lingers.
     logic                 fxs_valid_q;
     logic [WARP_W-1:0]    fxs_warp_q;
     logic [DEST_W-1:0]    fxs_dest_q;
@@ -1107,11 +836,8 @@ module alu_unit (
     end
 
     // ---- the presented face: one select between the two adjacent ranks ------
-    // The select is a KEPT node: without `keep` the synthesizer folds it into
-    // the arbiter's winner-mux arms downstream, which puts BOTH ranks' data
-    // wires on the path into the arbiter and moves the select out of this
-    // unit; kept, exactly one bundle leaves here and the 2:1 sits beside the
-    // two registers it selects between.
+    // Kept node: unkept, the select folds into the arbiter's winner mux and both ranks'
+    // data leave the unit; kept, one bundle leaves and the 2:1 sits beside its flops.
     (* keep = 1, dont_touch = "yes" *) logic                               fx_valid_x;
     (* keep = 1, dont_touch = "yes" *) logic [dispatch_pkg::WARP_W-1:0]    fx_warp_x;
     (* keep = 1, dont_touch = "yes" *) logic [dispatch_pkg::DEST_W-1:0]    fx_dest_x;
@@ -1120,8 +846,7 @@ module alu_unit (
     assign fx_valid_x = wb_stall_q ? fxs_valid_q : fx_valid_q;
     assign fx_warp_x  = wb_stall_q ? fxs_warp_q  : fx_warp_q;
     assign fx_dest_x  = wb_stall_q ? fxs_dest_q  : fx_dest_q;
-    // The wide selects, one band per skid replica (the port's note), in the
-    // package's one shared form.
+    // The wide selects, one band per skid replica, via the shared package functions.
     assign fx_mask_x = dispatch_pkg::wb_skid_mask(wb_stall_skid_q, fxs_mask_q, fx_mask_q);
     assign fx_data_x = dispatch_pkg::wb_skid_data(wb_stall_skid_q, fxs_data_q, fx_data_q);
     assign fx_valid = fx_valid_x;

@@ -1,24 +1,17 @@
-// lsu_mem_cluster — the composition of the SM-side external-memory transport
-// (`lsu_mem_if`) and the Avalon-MM protocol wrapper (`mem_bus_wrapper`): the
-// whole path from the L1 / copy-engine client face (spec §5.3.3, §5.3.4, §5.6)
-// to the Cyclone V f2h_sdram port (§5.6.1), with nothing between them.
+// lsu_mem_cluster — the SM-side external-memory path: the transport (`lsu_mem_if`) wired to the
+// Avalon-MM protocol wrapper (`mem_bus_wrapper`), with no logic between them (spec §5.3.3,
+// §5.3.4, §5.6, §5.6.1).
 //
-// The node contains NO LOGIC — it is wires only. Its reasons to exist are the
-// two the tensor cluster nodes have:
+// Sim mirror: none of its own; the client face mirrors `ExternalMemoryInterface`
+// (sim/include/gpu_sim/timing/memory_interface.h) through `lsu_mem_if`.
 //
-//   1. It is the DUT for the composed testbench: the transport's client face is
-//      only meaningful against a real bus, and the wrapper's SM face is only
-//      meaningful against a real client.
-//   2. It is the fit-probe unit (P17). Neither half is worth a standalone fit —
-//      the wrapper is a 3-state FSM plus a 12x4 FIFO, the transport is queues
-//      and a mux — but the composition carries the structures that can actually
-//      cost something: the 4 x 1,152-bit write queue holding the masked store
-//      records, its line-address match bank (the read-ordering screen), and the
-//      beat-granular write datapath crossing between the two halves.
+// Instantiated by `l1_cluster`; the DUT of the composed testbench (rtl/tb/lsu_mem_if/), its L2
+// replay and its L3 lockstep, because the transport's client face is only meaningful against
+// a real bus and the wrapper's SM face only against a real client.
 //
-// The client face is `lsu_mem_if`'s verbatim; the bus face is
-// `mem_bus_wrapper`'s verbatim. Both are documented in their own headers and
-// not restated here.
+// Ports:
+//   SM client face, transport_idle: `lsu_mem_if`'s ports verbatim.
+//   Avalon-MM master (`avl_*`): `mem_bus_wrapper`'s ports verbatim (§5.6.1).
 module lsu_mem_cluster (
     input  logic                            clk,
     input  logic                            rst_n,

@@ -1,108 +1,26 @@
-// lsu_dispatch — the LDST dispatch shim (spec §2.4/§4.4/§4.5/§5.1): the
-// adapter between the broadcast dispatch face every execution unit pulls from
-// and `lsu_cluster`'s bespoke `op_*_q` operation face. ALU/MULTIPLY/DIVIDE/SFU
-// carry this translation inside their own dispatch controllers; the LSU has no
-// controller, so it lives here as a named node.
+// lsu_dispatch — the LDST dispatch shim: adapts the broadcast dispatch face to lsu_cluster's
+// op_*_q operation face without adding a cycle.
 //
-// Sim mirror: `LdStUnit::accept(const DispatchInput&)`
-// (`sim/src/timing/ldst_unit.cpp`) — the field-for-field copy out of the
-// dispatched op into the AGU's pending slot. That accept is the sim's ONLY
-// stage between the operand collector's output and the address walk, so this
-// shim adds NO CYCLE: the presentation is a combinational function of the
-// dispatch face, and the module's own state is the field HOLD the sim's
-// pending-entry copy is (below).
+// Spec: §2.4, §4.4, §4.5 (pull-model self-select), §4.7 (the freeze domain's dedup gate), §5.1.
+// Sim mirror: LdStUnit::evaluate() and accept() (sim/src/timing/ldst_unit.cpp): the stall-gated
+//   self-select, and the copy of the dispatched op into `pending_entry_` that the walk reads.
 //
-// SELF-SELECT (§4.5 pull model). The shim acts iff `dp_valid_q` and
-// `dp_bundle_q.unit == dispatch_pkg::UNIT_LDST`. There is no accept
-// backpressure: §4.3's `unit_busy_[LDST]` spacing countdown and the
-// decoupling-FIFO occupancy gate together guarantee the face never presents an
-// LDST op the unit cannot take, and BOTH are calibrated to this shim adding no
-// latency — a registered presentation here would move the AGU's accept one
-// cycle past the slot the scheduler reserved for it.
+// Ports:
+//   dp_* in       REGISTERED forward from opcol's sideband rank and gprf_file's read-data
+//                 registers; those producers hold it frozen while wb_stall_q.
+//   op_* out      lsu_cluster's op face: op_valid_q is a one-cycle presentation; every other
+//                 pin is live on the take cycle and held from the rank until the next take.
+//                 Each keeps its consumer's _q name: a flop output through one select level.
+//   wb_stall_q in REGISTERED backward from wb_arbiter, asserted = frozen. Not forwarded:
+//                 lsu_cluster takes no writeback stall (§4.7).
 //
-// -----------------------------------------------------------------------
-// THE WRITEBACK-STALL DEDUP (§4.7)
+// Invariants:
+//   1. A presentation held under wb_stall_q is taken exactly once, on the hold's last cycle.
+//   2. No accept backpressure: §4.3's LDST spacing and the FIFO gate assume zero added latency.
+//   3. The hold rank is read only after the take that loaded it and rewritten only by the next.
 //
-// The dispatch face FREEZES under `wb_stall_q`: `opcol`'s sideband rank and
-// the GPRF read enables are both gated on `!wb_stall_q`, so one presentation
-// can stand for several consecutive cycles. `op_valid_q` is a ONE-CYCLE pulse
-// into a unit that does not freeze, so the shim must consume a held
-// presentation EXACTLY ONCE.
-//
-// The gate is `!wb_stall_q`, and it fires on the LAST cycle of the hold:
-//   - The face advances at an edge iff `!wb_stall_q`, so a presentation spans
-//     cycles T..T+k with `wb_stall_q` high at T..T+k-1 and low at T+k. A gate
-//     of `!wb_stall_q` is therefore true on exactly one of those cycles, T+k.
-//     The derivation is indifferent to the stall being REGISTERED: the face's
-//     producer (`opcol`) and this consumer key on the same net, so the cycle
-//     the face advances is by construction the cycle the gate opens.
-//   - T+k is the cycle the SIM consumes on: `LdStUnit::evaluate()` gates its
-//     `accept()` on `!current_writeback_stalled()` and nothing else in that
-//     unit reads the stall, so the accept lands on the unfrozen cycle while
-//     the walk behind it runs on.
-//   - It is also the cycle every composed unit consumes on: `alu_unit`'s and
-//     `multiply_unit`'s capture ranks are `if (!wb_stall_q && take)`, and
-//     `opcol` itself advances on the same term. The scheduler's own `run` is
-//     `!wb_stall_q`, so its LDST spacing countdown and this consumption stay
-//     in lockstep.
-//
-// `was_frozen_q` — the arbiter's second stall rank ("the previous edge was
-// frozen"), which `alu_unit` uses — is the complementary form: it selects the
-// FIRST cycle of the hold instead of the last, and it exists for once-per-op
-// side effects re-evaluated out of a FROZEN INTERNAL RANK (the ALU's EX3
-// redirect, shadow clear and divergence push), where `!wb_stall_q` is
-// unavailable because the rank must still hold. This shim has no such rank —
-// it consumes the face itself — so `!wb_stall_q` is both correct and the
-// sim-faithful cycle, and no `was_frozen_q` pin exists here.
-//
-// -----------------------------------------------------------------------
-// THE FIELD HOLD, AND WHY THE SHIM HAS STATE AT ALL
-//
-// `lsu_cluster`'s face contract (its port list, `lsu_agen`'s INPUT CONTRACTS)
-// has two halves: `op_valid_q` is a one-cycle presentation, and EVERY `op_*`
-// field is stable from that cycle through the last cycle `busy_q` is high —
-// the AGU keeps no copy and reads lanes 8..31 and the meta fields on cycles
-// the presentation is long past. The dispatch face cannot supply that: the
-// GPRF read-data registers hold only until the next dispatched instruction
-// drives new read enables, which is the very next cycle at one issue per
-// cycle.
-//
-// So the shim holds. The hold rank is loaded on the take and the outputs are a
-// select between the LIVE face (on the take cycle) and the rank (thereafter):
-// the take cycle's value comes straight off `opcol`'s and `gprf_file`'s flops,
-// which is what keeps the presentation cycle free of a register and the
-// latency at zero. This mirrors the sim exactly — `LdStUnit::accept` copies
-// the dispatched op into `pending_entry_` and the walk reads that copy — so
-// the state is the sim's own boundary state, not an added stage. The rank is
-// overwritten only by the NEXT take, which the spacing contract places after
-// the previous operation has drained, so the stability window is covered with
-// margin.
-//
-// The outputs keep their consumer's `_q` names although the select is
-// combinational: every one is a flop output (this rank's, or `opcol`'s and
-// `gprf_file`'s) routed through one level of select, settled for the whole
-// cycle and captured in the consumer's flop — the `cmd_wbeat_q` convention.
-//
-// -----------------------------------------------------------------------
-// THE `op` DECODE (§2.4/§4.5's LDST unit-local encoding)
-//
-// `dispatch_pkg`'s LDST field map is chosen so the four control inputs are
-// slices with no logic between decode and the face:
-//   op[1:0] access size (RV32I funct3[1:0]: 00 byte, 01 half, 10 word)
-//   op[2]   the load is UNSIGNED (funct3[2] — LBU/LHU)
-//   op[3]   the op is a STORE (STORE or SHST)
-//   op[4]   the op takes the SHARED scratchpad path (SHLD/SHST)
-// One is an INVERTED slice: `lsu_cluster`'s `op_signed_q` asserts
-// SIGN-EXTENSION (`l1_data_array`'s `cmd_signed_q`: "1 = sign-extend a
-// sub-word gather"), which is the complement of the encoding's unsigned bit.
-// Stores and the word-sized scratchpad pair leave it don't-care either way.
-//
-// The remaining fields are the bundle's own: `warp`, `rd` (the load
-// destination; don't-care for a store), `imm` (the §5.1 base+offset addend,
-// sign-extended at decode) and `active_mask` (§2.6, non-zero at issue). The
-// operand vectors are the AGU's two lane-wide inputs: `dp_op_a_q` is rs1, the
-// per-lane bases, and `dp_op_b_q` is rs2, the per-lane store data (STALE, never
-// X, for a load — passed through untouched and ignored downstream).
+// LDST op encoding: dispatch_pkg's LDST field map. op[2] names an UNSIGNED load and is inverted
+// into op_signed_q, which asserts sign-extension (l1_data_array's cmd_signed_q).
 module lsu_dispatch #(
     // Lanes per warp (spec WARP_SIZE) and the machine word.
     parameter int unsigned LANES  = dispatch_pkg::LANES,
@@ -169,6 +87,9 @@ module lsu_dispatch #(
     endgenerate
 
     // ---- self-select and the once-per-presentation take --------------------
+    // The face advances at an edge iff !wb_stall_q, so a presentation held over T..T+k sees
+    // the stall low only on T+k: the cycle opcol advances, LdStUnit accepts, and the
+    // scheduler's LDST spacing countdown runs.
     logic sel;
     logic take;
     assign sel  = dp_valid_q && (dp_bundle_q.unit == dispatch_pkg::UNIT_LDST);
@@ -185,11 +106,11 @@ module lsu_dispatch #(
     assign face_shared = dp_bundle_q.op[4];
 
     // ---- the field hold rank -----------------------------------------------
-    // no-reset: every held field is read only on cycles AFTER the take that
-    // wrote it — `op_valid_q` (a reset-qualified function of `dp_valid_q`) is
-    // what raises `lsu_cluster`'s `busy_q`, and the consumer reads the held
-    // fields only while that is high, so no consumer can reach the rank before
-    // a take has loaded it.
+    // lsu_agen reads op_* fields after the presentation cycle, and the GPRF read-data registers
+    // change on the next dispatch; this rank covers lsu_agen's hold window (invariant 3).
+    //
+    // no-reset: every held field is read only on cycles after the take that wrote it; the
+    // take is a function of the reset-qualified `dp_valid_q`.
     logic [WARP_W-1:0]     hold_warp_q;
     logic [DEST_W-1:0]     hold_dest_q;
     logic                  hold_store_q;
@@ -217,6 +138,8 @@ module lsu_dispatch #(
     end
 
     // ---- the face: live on the take cycle, held thereafter -----------------
+    // imm is sign-extended at decode; active_mask is non-zero at issue (§2.6). dp_op_a_q is rs1
+    // (the per-lane bases), dp_op_b_q rs2 (store data; stale but never X for a load).
     assign op_valid_q     = take;
     assign op_warp_q      = take ? dp_bundle_q.warp        : hold_warp_q;
     assign op_dest_q      = take ? dp_bundle_q.rd          : hold_dest_q;

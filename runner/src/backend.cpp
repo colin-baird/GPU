@@ -23,10 +23,8 @@ std::unique_ptr<Backend> create_backend(const std::string& name) {
         return std::make_unique<RtlBackend>();
     }
 #else
-    // The RTL backend needs the Verilated full-SM harness, which a tree without
-    // Verilator does not build. Name it explicitly rather than falling through
-    // to "unknown backend", so the diagnostic points at the missing toolchain
-    // instead of at a typo.
+    // A tree built without Verilator still recognizes the RTL backend names, so the
+    // first diagnostic points at the missing toolchain rather than at a typo.
     if (name == "rtl") {
         std::cerr << "Error: rtl backend not built (requires Verilator)\n";
         return nullptr;

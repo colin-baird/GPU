@@ -1,94 +1,48 @@
-// soc_top — the multi-SM machine as one hierarchy node: NUM_SMS complete
-// `sm_top` instances, each behind its own port seam (memory link + splitter)
-// and its own control-plane pipe pair, plus the §4.9.1 grid-barrier sync
-// node. The node is the only cross-SM logic, and it touches no memory path:
-// it ANDs the per-SM ready-or-retired plane and broadcasts a registered
-// release. Everything else here is per-SM transport.
+// soc_top: the multi-SM machine: NUM_SMS sm_top instances, each behind its own port seam
+// (mem_port_link, then mem_port_splitter) and its own control-plane ctrl_pipe pair, plus the
+// §4.9.1 grid-barrier sync node.
 //
-// EVERY WIRE BETWEEN AN SM AND THE REST OF THE MACHINE IS FLOP-TO-FLOP. On
-// the multi-die deployment part the SMs sit on different dies from the
-// control plane and the memory attach, and the only die crossings that
-// close timing are register to register with no logic on the wire. So each
-// SM's memory port goes through `mem_port_link` (register ranks both ways, a
-// registered stop) and each SM's control faces -- launch, loads, preload,
-// flush, inhibit, its reset, the barrier grant inbound; every status and
-// observability plane outbound -- go through a `ctrl_pipe` pair. The latency
-// is LINK_STAGES + 1 cycles each way for every SM: no SM's timing depends on
-// where it is placed.
+// Spec: §6.8 (topology, the pipelined port link, the control-plane link and the drain fold),
+// §4.9.1 (grid barrier), §5.4 (per-epoch cross-SM memory semantics), §6.5 (drain predicates),
+// §5.6.1 (the per-SM master face).
+// Sim: MultiSmMachine (sim/include/gpu_sim/timing/multi_sm_machine.h) with its CtrlPipe ranks,
+// over make_soc_memory_port() (sim/include/gpu_sim/timing/mem_port_link.h).
 //
-// THE MEMORY TOPOLOGY IS THE WHOLE DESIGN (spec § Multi-SM). There is no
-// inter-SM fabric and no memory interconnect: each SM's §5.6.1 Avalon-MM
-// master leaves this node through its OWN `mem_port_link` and
-// `mem_port_splitter` as NUM_CHANNELS external port planes, statically
-// mapped by the platform to that SM's memory channel group (on the HBM target, one crossbar segment of pseudo-channels
-// per SM). Nothing here merges or arbitrates BETWEEN SMs: no SM's traffic ever
-// meets another's inside this node. Every per-SM property §5.6.1 states —
-// same-address ordering, in-order read returns, the write-buffer screen —
-// holds at each SM's upstream seam exactly as on a single SM, because the
-// splitter restores read-issue order before the SM sees a beat and keeps
-// same-line traffic on one channel (its I1/I2). Cross-SM memory semantics are
-// therefore exactly what §5.4 grants per EPOCH — an epoch running from launch,
-// or from a `GBARRIER` release, to the next release or the launch's end
-// (§6.8).
+// Ports:
+//   rst_n                machine reset (soc_csr's soc_rst_n); reaches each SM through its pipe.
+//   ctl_rst_n            the pipes' always-on reset, never the reset they carry.
+//   lch_*, im_*, pl_*, tl_*, zero_start, panic_issue_inhibit, fl_flush
+//                        REGISTERED forward, broadcast except the per-SM lch_valid; each reaches
+//                        every SM LINK_STAGES + 1 cycles later.
+//   avl_*                per-SM, per-channel §5.6.1 masters out of each SM's splitter.
+//   avl_wr_complete      REGISTERED in: one pulse per completed write burst, per channel.
+//   status, gbar_ready_q, panic and observability planes
+//                        per SM, out of that SM's outbound pipe, LINK_STAGES + 1 cycles late.
 //
-// THE SEAM IS IN THE DRAIN. The memory link's far end and the splitter hold
-// in-flight state their SM cannot observe (a command in the far capture or
-// the FIFO, staged commands, queued return beats, posted writes that have
-// not yet completed), so their idle terms are ANDed into that SM's exported
-// `mem_transport_idle` and into BOTH arms of the §4.9.1 join this node
-// drives — the drained arm and the ready arm. Return beats still in the
-// link's near ranks are NOT in those terms: every consumer of the fold (the
-// CSR's quiet predicate, both barrier arms, the harness's quiet test) also
-// carries the SM's own outstanding-read terms, which stay busy until the
-// beat has landed — `mem_transport_idle` alone is the command path's term,
-// not a whole-seam quiet. The fold happens here because
-// `sm_top` is unmodified: it reports its own transport, and this seam reports
-// the transport below it. The seam's terms are registered once before the
-// AND, so every input of the fold is a flop; with the SM's terms arriving
-// through a pipe, the fold is made coherent by depth: the outbound pipe is
-// exactly as deep as the link's forward travel, and the one cycle that
-// depth leaves spare is what the register spends (the argument at the fold
-// below).
+// Parameters: NUM_SMS in [1, 255] (the 8-bit §6.4 strap; elaboration guard).
 //
-// THE ONE PIECE OF CROSS-SM LOGIC (§4.9.1, §6.8). `gbar_sync_node` joins the
-// grid barrier: every SM's `gbar_ready_q` (all resident warps parked on the grid
-// plane AND that SM drained) and its retired drop-out (`all_inactive` AND that
-// SM's own drain — §4.9.1's DONE, not bare residency) go
-// in, and one registered release pulse comes back out to every SM, where it
-// clears the arrival plane and flash-invalidates the L1 as one event. Nothing
-// about it carries or arbitrates memory traffic; §5.6.1's per-port properties
-// are untouched.
+// Invariants:
+//   1. Every wire between an SM and the rest of the machine is flop-to-flop.
+//   2. Every SM sees the control plane, and is seen by it, with the same latency.
+//   3. No SM's memory traffic meets another's here; the sync node is the only cross-SM logic.
+//   4. The drain fold is coherent by depth: CTL_STAGES is LINK_STAGES by definition (§6.8).
+//   5. The machine reset rides each SM's inbound pipe word with every face it orders.
+//   6. No reset net crosses between dies in the seam.
 //
-// THE LOAD FACES ARE BROADCAST. One kernel image, one SFU image, one
-// argument set, one launch PC and warp mask serve every SM — per-SM
-// differentiation is what the §6.4 sm_id strap exists for — so the im_*,
-// tl_*, pl_* and zero_start faces fan out to all instances, and only
-// `lch_valid` is per-SM (a host may stagger or subset launches). The status,
-// drain, panic, and observability faces are per-SM planes: the §6.5 join is
-// the HOST's AND over the planes, not a wire in this node.
-//
-// WHAT IS DELIBERATELY DROPPED. `sm_top`'s wide trace-grade observability
-// (the dispatch bundle and operand faces, the per-warp scoreboard planes)
-// stays inside each instance, pins unconnected — the `sm_top_synth` probe
-// precedent. What this node re-exports per SM is the harness-consumed set:
-// the §6.5 drain predicates, the panic report, and the narrow faces the
-// standing composition invariants and the quiet-window check read.
+// sm_top's trace-grade faces (dispatch bundle, operands, per-warp scoreboard planes) stay
+// unconnected; only the harness-consumed drain, panic and observability set is re-exported.
 module soc_top #(
     // SM count. Each instance's sm_id strap is its generate index; the
     // elaborated ceiling comes from the 8-bit §6.4 strap width.
     parameter int unsigned NUM_SMS = 2,
 
-    // External memory channels PER SM (`mem_port_splitter`'s own defaults and
-    // elaboration guards apply). NUM_CHANNELS = 1 is the degenerate
-    // single-channel machine. CH_SEL_LSB names the address bit the channel
-    // field starts at — 29 is the deployment target's 512 MB slicing; a
-    // simulation build lowers it so ordinary kernels span channels.
+    // External memory channels PER SM (mem_port_splitter's guards apply). CH_SEL_LSB is the
+    // channel field's lowest address bit: 29 is the deployment's 512 MB slicing; a simulation
+    // build lowers it so ordinary kernels span channels.
     parameter int unsigned NUM_CHANNELS = 4,
     parameter int unsigned CH_SEL_LSB   = 29,
-    // The per-SM port link (mem_port_link): register ranks per direction
-    // between each SM and its splitter, and the far-end FIFO that absorbs
-    // the round trip. One value for every SM -- the seam's latency is
-    // uniform across the machine by construction.
+    // The per-SM port link (mem_port_link): register ranks per direction and the far-end FIFO.
+    // One value for every SM, so the seam's latency is uniform across the machine.
     parameter int unsigned LINK_STAGES     = 2,
     parameter int unsigned LINK_FIFO_DEPTH = 16,
     parameter int unsigned LINK_STOP_AT    = 10,
@@ -99,18 +53,14 @@ module soc_top #(
     parameter int unsigned IMEM_WORDS = 8192
 ) (
     input  logic                                   clk,
-    // The machine's reset (the CSR's quiesce-gated `soc_rst_n` on the F2
-    // target). It reaches each SM through that SM's inbound control pipe,
-    // delayed like every other control input, so reset release and the
-    // loads and launch that follow it keep their order at every SM.
+    // The machine reset (soc_csr's soc_rst_n on F2). It reaches each SM through that SM's
+    // inbound pipe, in order with the loads and launch that follow it.
     input  logic                                   rst_n,
     // The seam pipes' own reset: always-on (the CL's reset), never the
     // signal the pipes carry. A harness ties it to `rst_n`.
     input  logic                                   ctl_rst_n,
 
-    // =====================================================================
-    // Host control plane (the CSR and load faces in `cl_core`, or a harness)
-    // =====================================================================
+    // ---- Host control plane (soc_csr and the load faces in cl_core, or a harness) ----
 
     // ---- kernel launch in (REGISTERED forward, §6.2 step 4) ---------------
     // Per-SM valid, shared PC and warp mask (header).
@@ -139,14 +89,11 @@ module soc_top #(
     // ---- TMEM zero sweep in (REGISTERED forward pulse, §6.6; broadcast) ---
     input  logic                                   zero_start,
 
-    // ---- panic control in (§4.8.1; PROVISIONAL; broadcast) ----------------
+    // ---- panic control in (§4.8.1; broadcast; in cl_core soc_csr ties fl_flush low)
     input  logic                                   panic_issue_inhibit,
     input  logic                                   fl_flush,
 
-    // =====================================================================
-    // Per-SM, per-channel Avalon-MM masters (§5.6.1) — NUM_CHANNELS external
-    // port planes per SM, downstream of that SM's `mem_port_splitter`
-    // =====================================================================
+    // ---- Per-SM, per-channel Avalon-MM masters (§5.6.1), out of each SM's splitter ----
     output logic [NUM_SMS-1:0][NUM_CHANNELS-1:0]                            avl_read,
     output logic [NUM_SMS-1:0][NUM_CHANNELS-1:0]                            avl_write,
     output logic [NUM_SMS-1:0][NUM_CHANNELS-1:0][lsu_pkg::ADDR_W-1:0]       avl_address,
@@ -157,17 +104,13 @@ module soc_top #(
     input  logic [NUM_SMS-1:0][NUM_CHANNELS-1:0]                            avl_readdatavalid,
     input  logic [NUM_SMS-1:0][NUM_CHANNELS-1:0][lsu_pkg::AVL_DATA_W-1:0]   avl_readdata,
 
-    // Per-channel write-completion sideband in (REGISTERED forward): one pulse
-    // per completed write burst on that channel. The seam an Avalon→AXI3
-    // adapter drives from BRESP; locally the harness slave models pulse it at
-    // final-beat commit. It is the whole of the cross-channel write-visibility
-    // observable (§5.6.1's flush-read paragraph is the SINGLE-port f2h
-    // attach's mechanism and does not apply here).
+    // Per-channel write-completion in (REGISTERED forward): one pulse per completed write burst.
+    // avl_axi3_bridge drives it from BRESP; the harness slave models pulse it at final-beat
+    // commit. It is the only cross-channel write-visibility observable; §5.6.1's flush read
+    // belongs to the single-port attach and does not apply here.
     input  logic [NUM_SMS-1:0][NUM_CHANNELS-1:0]                            avl_wr_complete,
 
-    // =====================================================================
-    // Per-SM status out (§6.5/§6.6's drain predicates)
-    // =====================================================================
+    // ---- Per-SM status out (§6.5/§6.6's drain predicates) ----
     output logic [NUM_SMS-1:0][NUM_WARPS-1:0]      active_q,
     output logic [NUM_SMS-1:0]                     all_inactive,
     output logic [NUM_SMS-1:0]                     lsu_idle,
@@ -181,18 +124,11 @@ module soc_top #(
     output logic [NUM_SMS-1:0]                     any_outstanding_copy,
     output logic [NUM_SMS-1:0]                     any_outstanding_lsu,
 
-    // =====================================================================
-    // Per-SM grid-barrier ready plane out (§4.9.1) — observability
-    // =====================================================================
-    // The node's own input, re-exported so the harness can watch the join
-    // (a machine that hangs at a grid barrier is distinguishable from one
-    // that hangs anywhere else by exactly this plane). No consumer inside
-    // this node reads it back (the CSR's GBAR_CYCLES counter does).
+    // ---- Per-SM grid-barrier ready plane out (§4.9.1), for observability ----
+    // Nothing in this node reads it back; soc_csr's GBAR_CYCLES counter does.
     output logic [NUM_SMS-1:0]                     gbar_ready_q,
 
-    // =====================================================================
-    // Per-SM panic report out (§4.8.1)
-    // =====================================================================
+    // ---- Per-SM panic report out (§4.8.1) ----
     output logic [NUM_SMS-1:0]                     pf_valid_q,
     output logic [NUM_SMS-1:0][issue_pkg::WARP_W-1:0]      pf_warp_q,
     output logic [NUM_SMS-1:0][3:0]                pf_cause_q,
@@ -201,10 +137,7 @@ module soc_top #(
     output logic [NUM_SMS-1:0][31:0]               pn_pc,
     output logic [NUM_SMS-1:0][3:0]                pn_cause,
 
-    // =====================================================================
-    // Per-SM quiet-window / invariant observables out (header: the
-    // harness-consumed subset of sm_top's observability face)
-    // =====================================================================
+    // ---- Per-SM quiet-window and invariant observables out (the harness-consumed set) ----
     output logic [NUM_SMS-1:0]                     dp_valid_q,
     output logic [NUM_SMS-1:0]                     cmt_valid_q,
     output logic [NUM_SMS-1:0]                     gwb_valid_q,
@@ -229,91 +162,19 @@ module soc_top #(
         $error("soc_top: NUM_SMS must be in [1, 255]");
     end
 
-    // =====================================================================
-    // The control-plane seam: one pipe pair per SM
-    // =====================================================================
-    // Every signal between the control plane (the CSR, the load faces, the
-    // grid-barrier sync node -- all on the memory die of the deployment part)
-    // and an SM crosses through a register chain in each direction, so that
-    // every crossing wire is driven by a flop and consumed by a flop. Each
-    // direction is a DEPTH = 1 capture rank at the control-plane end
-    // (`u_ctl_in_far` / `u_ctl_out_far`, the halves a floorplan pins) plus
-    // LINK_STAGES free ranks -- LINK_STAGES + 1 cycles each way, the same
-    // for every SM, so no SM's launch, load, reset or status timing depends
-    // on where it is placed. The pipes ride `ctl_rst_n`, never the reset
-    // they carry, and each rank's reset pin is driven by the pipe's own
-    // reset ladder on its die (`ctrl_pipe`'s in-band reset), so the only
-    // nets that cross a boundary in this seam are the ranks' data wires.
-    //
-    // THE DRAIN FOLD IS EVALUATED AT THE CONTROL-PLANE END, COHERENTLY. The
-    // seam's own in-flight terms (the memory link's far end and the splitter,
-    // both on that die) are registered once per SM (`seam_far_idle_q`), and
-    // that flop is ANDed with the SM's pipelined idle terms — so every
-    // consumer of the fold (the CSR's settle counter and its quiesce gate,
-    // the sync node's two join arms) reads the seam through a register, never
-    // through the splitter's ticket and counter reductions. The fold is
-    // coherent because the two terms can never both read idle while a
-    // command is anywhere between the SM's transport and the seam's
-    // registered state. Count it for a write's final beat accepted at the
-    // SM's port face in cycle t — the case that binds: a read keeps the SM's
-    // own idle low until its last response beat lands, long after the seam
-    // has seen it (`lsu_mem_if`'s issued-read queue, pushed on the command's
-    // take and popped at the last beat).
-    //
-    //   - The SM's transport holds the registered command (`lsu_mem_if`'s
-    //     `req_valid_q`) until `mem_bus_wrapper` accepts the final beat, and
-    //     `mem_transport_idle` is combinational over that state, so it is low
-    //     through t and can first read idle in t + 1. The outbound pipe is
-    //     CTL_STAGES + 1 ranks deep, so that snapshot stands at the fold in
-    //     t + CTL_STAGES + 2 at the earliest (t + 4 at the default); the
-    //     SM's ready and drained exports are registered once more inside
-    //     `sm_top` and arrive a cycle later still.
-    //   - The link's rank 0 captures the beat on the acceptance edge: it is
-    //     in rank 0 during t + 1, in the last near rank during
-    //     t + LINK_STAGES, and in the far end's capture rank during
-    //     t + LINK_STAGES + 1 (t + 3) — from which cycle on, without a gap,
-    //     it is inside state that `far_idle` or the splitter's `idle` covers
-    //     until the write completes (the far end hands it over on the edge
-    //     the splitter's staging captures it, and the splitter counts it
-    //     posted until the channel's completion pulse).
-    //   - `seam_far_idle_q` in cycle c is the live term of c - 1. On the
-    //     earliest cycle the SM's snapshot can read idle, c = t + CTL_STAGES
-    //     + 2, it reports the seam as of t + LINK_STAGES + 1 — the very cycle
-    //     the beat reached the far capture — and reads busy on every cycle
-    //     after until the write is complete. The AND is low. Nothing is ever
-    //     nowhere.
-    //
-    // The margin is exactly one cycle and the register spends it: a live
-    // seam term could tolerate a snapshot one cycle earlier, a registered one
-    // cannot, and the SM cannot produce one (it never reports idle on its own
-    // acceptance cycle). The depth equality remains the load-bearing
-    // coupling: CTL_STAGES is defined AS LINK_STAGES below, not as a free
-    // parameter, so the two cannot drift apart. "Forward travel" here is to
-    // the far end's capture rank (STAGES + 1); the splitter's pin sees the
-    // command two cycles later still (the link's STAGES + 3 latency, through
-    // the far end's FIFO and presentation register, both inside far_idle).
-    // The register's price is one cycle on the seam's RISING idle: when the
-    // seam is the last thing to go quiet (a posted write's completion pulse
-    // landing after the SM's own terms have arrived), the CSR and the node
-    // see it a cycle later than the live term would show it. A seam term
-    // that reads stale-busy only ever delays a rising level, which every
-    // consumer tolerates: the settle window is a debounce, and the node's
-    // handshake needs only each SM's ready to FALL after a release, which a
-    // conjunction cannot delay.
-    //
-    // ONE MORE ORDER THE SHARED CHAIN KEEPS: the CSR issues the TMEM zero
-    // pulse on the very cycle it releases the machine's reset, and the pulse
-    // survives only because the reset bit rides the same pipe word — both
-    // rise together at the SM, and the sweep engine's synchronous reset
-    // takes its else-branch on that edge. Carrying the reset in the chain is
-    // not a convenience; it is what makes every CSR-issued order hold.
+    // ---- The control-plane seam: one ctrl_pipe pair per SM (§6.8 control-plane link) ----
+    // Each direction is a DEPTH = 1 capture rank at the control-plane end (u_ctl_in_far,
+    // u_ctl_out_far: the halves a floorplan pins) plus CTL_STAGES free ranks. The pipes ride
+    // ctl_rst_n, and ctrl_pipe drives each rank's reset from its own die.
+    // The drain fold ANDs each SM's piped idle terms with seam_far_idle_q. CTL_STAGES equals
+    // LINK_STAGES so the fold stays coherent with one cycle of margin; §6.8 has the argument.
     localparam int unsigned CTL_STAGES = LINK_STAGES;
     localparam int unsigned IM_AW = $clog2(IMEM_WORDS);
 
-    // The two pipe words, as packed structs so the pack and the unpack are
-    // the same declaration: a field cannot be transposed against another of
-    // the same width, which a hand-written concatenation pair would let
-    // through every lint.
+    // The two pipe words, as packed structs so the pack and the unpack are the same
+    // declaration and no field can be transposed against another of the same width.
+    // rst_n rides the same word as zero_start: soc_csr pulses zero_start on its reset-release
+    // cycle, and the pulse survives because both rise together at the SM.
     typedef struct packed {
         logic                                   rst_n;
         logic                                   lch_valid;
@@ -374,39 +235,22 @@ module soc_top #(
         logic                                   wb_stall_q;
     } ctl_out_t;
 
-    // =====================================================================
-    // The §4.9.1 grid-barrier sync node (on the control-plane die)
-    // =====================================================================
+    // ---- The §4.9.1 grid-barrier sync node (on the control-plane die) ----
     logic gbar_release;
-    // §4.9.1's retired arm is ready-or-DONE, and DONE is §6.5's residency AND
-    // drain: `all_inactive` rises at the ECALL's dispatch, several cycles
-    // before a retiring SM's last store reaches memory, so the node ANDs each
-    // SM's own drain conjunction into it.
-    //
-    // BOTH arms carry the seam term. `sm_top`'s own `gbar_drained_q` and
-    // `gbar_ready_q` know nothing about the transport below this seam, and an
-    // epoch boundary that fired while a store still sat in a splitter would
-    // hand the next epoch a store that is not in memory yet — exactly the
-    // guarantee §4.9.1 exists to make. So the ready arm is ANDed here too,
-    // which only ever REMOVES cycles from a registered level: the node's
-    // re-arm handshake needs each SM's ready to fall after a release, and a
-    // conjunction cannot delay that fall. The SM terms arrive through the
-    // outbound pipe; the seam terms through one register, `seam_far_idle_q`
-    // (the fold argument above).
+    // §4.9.1's retired arm is ready-or-DONE, and DONE is §6.5's residency AND drain:
+    // all_inactive rises at the ECALL's dispatch, before the SM's last store reaches memory.
+    // Both arms also carry the seam term, so no epoch boundary fires while a store still sits
+    // in the seam. The AND only removes cycles from a level; it cannot delay the fall of an SM's
+    // ready after a release, which is all the node's re-arm handshake needs.
     logic [NUM_SMS-1:0] smp_gbar_ready_q;        // the SM's ready, pipelined
     logic [NUM_SMS-1:0] smp_gbar_drained_q;      // the SM's drain, pipelined
     logic [NUM_SMS-1:0] smp_mem_transport_idle;  // the SM's transport idle, pipelined
     logic [NUM_SMS-1:0] split_idle;
     logic [NUM_SMS-1:0] link_far_idle;
-    // The seam's in-flight population on this die: the memory link's far
-    // end (its capture rank, FIFO, skid and presentation, and response
-    // capture) plus the splitter's staging, tickets and posted-write count.
-    // Both are combinational reductions over registered occupancy; the
-    // register below is the only thing any consumer reads. It resets with
-    // the units it samples (`rst_n`, the far die's reset) and resets to
-    // BUSY: the posture of the outbound pipe's ranks, whose zero reads as
-    // busy on every idle plane, so the fold reports nothing idle before it
-    // has sampled something.
+    // The seam's in-flight state on the control-plane die: the link's far end plus the
+    // splitter's staging, tickets and posted-write count. Consumers read only the register. It
+    // resets with the units it samples (rst_n) and resets to BUSY, as the outbound pipe's ranks
+    // do, so the fold reports nothing idle before it has sampled something.
     logic [NUM_SMS-1:0] seam_far_idle;
     logic [NUM_SMS-1:0] seam_far_idle_q;
     assign seam_far_idle = split_idle & link_far_idle;
@@ -429,7 +273,9 @@ module soc_top #(
     // hang diagnosis wants to see); the fold is what the node joins on.
     assign gbar_ready_q = smp_gbar_ready_q;
 
-    // §6.5's transport term, per SM, with the seam's own transport folded in.
+    // §6.5's transport term per SM, seam folded in. It covers the command path only: a return
+    // beat in the link's near ranks is covered by the SM's own outstanding-read terms, which the
+    // DONE join, both barrier arms and the harness's quiet test also read.
     assign mem_transport_idle = smp_mem_transport_idle & seam_far_idle_q;
 
     gbar_sync_node #(
@@ -444,14 +290,11 @@ module soc_top #(
     );
 
     for (genvar s = 0; s < NUM_SMS; s++) begin : g_sm
-        // -----------------------------------------------------------------
-        // Inbound control pipe: the control plane's faces to this SM
-        // -----------------------------------------------------------------
-        // The broadcast faces (loads, preload, zero, flush, the grant, the
-        // reset) are replicated once per SM ON PURPOSE: each chain has to
-        // reach its own SM's die, and a shared chain would put one rank's
-        // fan-out across every boundary at once. The CL synthesis keeps
-        // equivalent registers, so the copies survive.
+        // ---- Inbound control pipe: the control plane's faces to this SM ----
+        // The broadcast faces are replicated per SM on purpose: each chain must reach its own
+        // SM's die, and a shared chain would fan one rank out across every boundary at once.
+        // The copies survive because the CL synthesis keeps equivalent registers
+        // (synth_cl_gpu_soc.tcl, -keep_equivalent_registers); the local Vivado flow may merge them.
         ctl_in_t ctl_in_d;
         ctl_in_t ctl_in_far_q;
         ctl_in_t ctl_in_q;
@@ -486,9 +329,7 @@ module soc_top #(
         logic sm_rst_n;
         assign sm_rst_n = ctl_in_q.rst_n;
 
-        // -----------------------------------------------------------------
-        // The SM, on its pipelined reset
-        // -----------------------------------------------------------------
+        // ---- The SM, on its pipelined reset ----
         // The SM's single §5.6.1 master face, upstream of its seam.
         logic                            sm_avl_read;
         logic                            sm_avl_write;
@@ -601,9 +442,7 @@ module soc_top #(
         );
         /* verilator lint_on PINCONNECTEMPTY */
 
-        // -----------------------------------------------------------------
-        // Outbound status pipe: this SM's planes to the control plane
-        // -----------------------------------------------------------------
+        // ---- Outbound status pipe: this SM's planes to the control plane ----
         ctl_out_t ctl_out_q;
         ctl_out_t ctl_out_far_q;
 
@@ -652,17 +491,10 @@ module soc_top #(
             wb_stall_q[s]             = ctl_out_far_q.wb_stall_q;
         end
 
-        // -----------------------------------------------------------------
-        // The port seam, two units deep: the pipelined memory link and then
-        // the splitter. Each half resets from its own die's reset -- the
-        // link's near ranks from the SM's pipelined reset (`sm_rst_n`), the
-        // far end and the splitter from `rst_n` directly -- so no reset net
-        // crosses to reach a rank. The two halves fall and rise CTL_STAGES +
-        // 1 cycles apart; why both orders are safe is argued once, in
-        // `mem_port_link`'s header (TWO RESETS, ONE PER DIE), and rests on
-        // the CSR's quiesce waiting for every SM's `mem_transport_idle`
-        // (this fold) before it asserts reset.
-        // -----------------------------------------------------------------
+        // ---- The port seam: mem_port_link, then mem_port_splitter ----
+        // The link's near ranks reset from sm_rst_n, its far end and the splitter from rst_n,
+        // so no reset net crosses a die. The halves move CTL_STAGES + 1 cycles apart, which is
+        // safe because soc_csr's quiesce waits for this SM's mem_transport_idle (§6.8).
         logic                            lk_avl_read;
         logic                            lk_avl_write;
         logic [lsu_pkg::ADDR_W-1:0]      lk_avl_address;

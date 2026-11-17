@@ -30,11 +30,9 @@ void cpu_relax() {
 constexpr uint32_t kSpinsPerYield = 64;
 // A waiting worker reads the clock against its spin budget this often.
 constexpr uint32_t kSpinsPerClockCheck = 256;
-// A worker waits this long for the next phase before it sleeps. The gap
-// between phases is the serial remainder of one machine cycle (a few µs to
-// tens of µs); a sleeping worker's wake-up costs about as much as the phase
-// it would run, so a worker only sleeps across a pause in the run (host work
-// between launches).
+// A worker waits this long for the next phase before it sleeps: longer than
+// the serial gap between phases of a running machine, so a worker sleeps only
+// across a pause in the run such as host work between launches.
 constexpr auto kSpinBudget = std::chrono::microseconds(500);
 
 void spin_wait_step(uint32_t& spins) {
@@ -64,9 +62,7 @@ constexpr uint64_t pack_claim(uint32_t phase, uint32_t unclaimed) {
     return (static_cast<uint64_t>(phase) << 32) | unclaimed;
 }
 
-// Thread `w` of `t`'s home items among `n`: a contiguous share, so each item
-// runs on the same thread phase after phase and its state stays in that
-// core's cache.
+// Thread `w` of `t`'s home items among `n`: a contiguous share.
 uint32_t home_mask(uint32_t w, uint32_t t, uint32_t n) {
     const uint32_t lo = w * n / t;
     const uint32_t hi = (w + 1) * n / t;

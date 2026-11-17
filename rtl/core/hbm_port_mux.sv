@@ -1,49 +1,27 @@
-// hbm_port_mux — the 2:1 AXI3 owner mux on one HBM pseudo-channel port
-// (spec §5.6.2, §6.7 at soc scope). All 32 ports of the deployment target are
-// consumed by 8 SMs × 4 channels, so the host's data window SHARES one of
-// them: this node sits between {SM 0 channel 0's `avl_axi3_bridge`, the
-// `host_data_bridge`} and the port plane, in the port's own clock domain.
-// Sharing costs nothing — the hardened crossbar gives one port global reach
-// over all 16 GB, and PCIe is an order slower than one port's bandwidth.
+// hbm_port_mux — the 2:1 AXI3 owner mux that lets the host data window share SM 0 channel 0's
+// HBM pseudo-channel port, in that port's axi_clk domain.
 //
-// OWNERSHIP CHANGES ONLY AT IDLE, which is what preserves the port's whole
-// ordering story. Each master drives ONE constant AXI ID, so the AXI same-ID
-// rules are what make returns in-order — and that argument only survives a
-// shared port if the two IDs are never in flight together. The owner register
-// therefore moves only when the CURRENT owner is idle: nothing outstanding by
-// its own accounting AND nothing presented on its command faces this cycle.
+// Spec: §5.6.2 (the shared port, ownership at idle, the drain-driven grant), §6.7 (the
+// admission gate), §6.6 (the reset quiesce).
+// No sim counterpart; the cl_core TB exercises it.
 //
-// The two `idle` exports are SM/shell-domain levels, crossed here through
-// `sync_2ff` (single-bit levels, its legal input class). A crossed idle is up
-// to two fast edges stale, which is conservative in the direction that
-// matters — a master's idle FALLS in the slow domain the cycle it accepts a
-// command, while that command needs a full async-FIFO crossing before it can
-// appear on the AXI face, so the mux always sees the owner go busy before it
-// sees any traffic. The same-cycle face-quiet term closes the window from the
-// other side, so the handover never has to rest on that latency argument
-// alone.
+// Ports:
+//   bridge_idle, host_port_idle: REGISTERED levels from the clk domain, crossed here through
+//     sync_2ff. host_port_idle is host_data_bridge's port_idle (no admitted command in
+//     flight), not its idle, so an SLVERR discard never takes the port.
+//   b_* (avl_axi3_bridge), h_* (host_data_bridge): AXI3 slave faces; the non-owner's valids
+//     are masked toward the port and its readies and response valids held low.
+//   m_*: AXI3 master face to the port; payloads fan out to both slaves.
 //
-// THE GRANT RULE IS DRAIN-DRIVEN, NOT POLICY-DRIVEN. Spec §6.7's "exclusive
-// access before launch" is enforced one node upstream, at ADMISSION: the
-// `host_data_bridge` refuses (SLVERR-discards) any command presented while
-// `soc_csr`'s `host_allow` is low, so a command can only be PENDING here if
-// it was admitted while the machine was not running. The grant itself is
-// therefore unconditional on machine state — the host acquires the port
-// whenever it has an admitted command pending and the bridge is idle. Gating
-// the grant on the allow level as well would be redundant with admission and
-// would create a wedge: a command admitted at DONE whose `CTRL.RESET` lands
-// inside the grant's synchronizer latency would sit ungranted forever, while
-// the §6.6 quiesce waited on the host window's drain — an unrecoverable
-// RESET_TIMEOUT. Drain-driven granting means every admitted operation
-// eventually completes (an AXI operation in flight on real HBM cannot be
-// abandoned), the quiesce can always finish, and a `CTRL.START` racing an
-// admitted operation merely stalls SM 0 channel 0 for that operation's
-// length — the bridge's commands sit in its crossings and `avl_waitrequest`
-// rises into the splitter, with no special handling here.
-//
-// NO SIM COUNTERPART. Reference = this contract, exercised by the cl_core TB,
-// whose slave model on this one port is the only one allowed to see two IDs
-// (one at a time, at zero outstanding).
+// Invariants:
+//   1. owner_q moves only when the current owner's crossed idle is high and it presents no
+//      AR, AW or W valid, so the two masters' IDs are never in flight together.
+//   2. The grant ignores machine state: the host takes the port whenever it has an admitted
+//      command pending and the bridge is quiet, and keeps it until its own work drains, so
+//      every admitted operation completes and the §6.6 quiesce can finish.
+//   3. Handover assumes a master's crossed idle falls before a command it has just accepted
+//      can reach its AXI face through the command crossing. fifo_async latency is not a
+//      contract point, so this is a clk:axi_clk ratio assumption; unchecked.
 module hbm_port_mux #(
     parameter int unsigned AXI_ADDR_W = 34,
     parameter int unsigned AXI_ID_W   = 6
@@ -51,19 +29,11 @@ module hbm_port_mux #(
     input  logic                            axi_clk,
     input  logic                            axi_rst_n,
 
-    // Ownership observables in (async: SM/shell-domain REGISTERED levels,
-    // synchronized below). `host_port_idle` is the window's PORT-WORK level
-    // (no ADMITTED command in flight), deliberately not its full drain
-    // export: a refused command's SLVERR discard drops the drain level while
-    // presenting nothing at the AXI face, and a grant keyed on it would hand
-    // the port to a master with nothing to send (host_data_bridge's port
-    // comment).
+    // Ownership observables: asynchronous REGISTERED levels from the clk domain.
     input  logic                            bridge_idle,
     input  logic                            host_port_idle,
 
-    // =====================================================================
-    // Slave face B: SM 0 channel 0's avl_axi3_bridge
-    // =====================================================================
+    // Slave face B: SM 0 channel 0's avl_axi3_bridge.
     input  logic                            b_arvalid,
     output logic                            b_arready,
     input  logic [AXI_ADDR_W-1:0]           b_araddr,
@@ -95,9 +65,7 @@ module hbm_port_mux #(
     output logic [1:0]                      b_bresp,
     output logic [AXI_ID_W-1:0]             b_bid,
 
-    // =====================================================================
-    // Slave face H: the host_data_bridge
-    // =====================================================================
+    // Slave face H: the host_data_bridge.
     input  logic                            h_arvalid,
     output logic                            h_arready,
     input  logic [AXI_ADDR_W-1:0]           h_araddr,
@@ -129,9 +97,7 @@ module hbm_port_mux #(
     output logic [1:0]                      h_bresp,
     output logic [AXI_ID_W-1:0]             h_bid,
 
-    // =====================================================================
-    // Master face: the shared HBM pseudo-channel port
-    // =====================================================================
+    // Master face: the shared HBM pseudo-channel port.
     output logic                            m_arvalid,
     input  logic                            m_arready,
     output logic [AXI_ADDR_W-1:0]           m_araddr,
@@ -164,9 +130,7 @@ module hbm_port_mux #(
     input  logic [AXI_ID_W-1:0]             m_bid
 );
 
-    // ---------------------------------------------------------------------
-    // The crossed observables
-    // ---------------------------------------------------------------------
+    // The crossed observables.
     logic bridge_idle_ff;
     logic host_idle_ff;
 
@@ -184,9 +148,7 @@ module hbm_port_mux #(
         .q2_q  (host_idle_ff)
     );
 
-    // ---------------------------------------------------------------------
-    // The owner register
-    // ---------------------------------------------------------------------
+    // The owner register.
     logic owner_q;   // 0 = the SM bridge (the default owner), 1 = the host
 
     logic bridge_quiet;
@@ -202,18 +164,14 @@ module hbm_port_mux #(
         if (!axi_rst_n) begin
             owner_q <= 1'b0;
         end else if (owner_q) begin
-            // The grant is held until the host's admitted operation completes
-            // (the header: drain-driven, so the §6.6 quiesce can always
-            // finish).
+            // Held until the host's admitted work drains (invariant 2).
             if (host_quiet) owner_q <= 1'b0;
         end else begin
             if (host_req && bridge_quiet) owner_q <= 1'b1;
         end
     end
 
-    // ---------------------------------------------------------------------
-    // Command and write-data steering
-    // ---------------------------------------------------------------------
+    // Command and write-data steering.
     assign m_arvalid = owner_q ? h_arvalid : b_arvalid;
     assign m_araddr  = owner_q ? h_araddr  : b_araddr;
     assign m_arlen   = owner_q ? h_arlen   : b_arlen;
@@ -240,11 +198,8 @@ module hbm_port_mux #(
     assign b_wready = !owner_q && m_wready;
     assign h_wready =  owner_q && m_wready;
 
-    // ---------------------------------------------------------------------
-    // Response steering. The payload fans out to both faces; only the owner
-    // sees a valid, and the non-owner has nothing outstanding by the grant
-    // rule, so no response can reach the wrong master.
-    // ---------------------------------------------------------------------
+    // Response steering: only the owner sees a valid, and the non-owner has
+    // nothing outstanding (invariant 1).
     assign b_rdata = m_rdata;
     assign b_rresp = m_rresp;
     assign b_rlast = m_rlast;

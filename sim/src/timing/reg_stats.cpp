@@ -14,11 +14,9 @@ namespace gpu_sim::reg_stats {
 
 namespace {
 
-// Deliberately leaked. dump() runs from an atexit() handler registered on the
-// first entry_for() call, i.e. BEFORE this table would otherwise be
-// constructed — so a function-local static would be destroyed first and dump()
-// would walk a dead tree. A never-destroyed heap map is the standard fix for
-// exit-time reporting.
+// Deliberately leaked: the atexit(dump) handler is registered before this
+// table is first built, so a function-local static would be destroyed before
+// dump() reads it.
 std::map<std::string, TypeStats>& table() {
     static auto* t = new std::map<std::string, TypeStats>();
     return *t;

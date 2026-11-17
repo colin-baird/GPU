@@ -1,157 +1,83 @@
-// tensor_array — the 16x16 weight-stationary systolic array datapath
-// (spec §2.2 / §4.6.1), standard column-to-column dataflow: activations hop
-// PE-to-PE across columns, partial sums hop down rows, nearest-neighbor
-// links only.
+// tensor_array — the DIM x DIM weight-stationary systolic array datapath: activations hop
+// east across columns, partial sums hop south down rows, nearest-neighbour links only.
 //
-// TIMING — PROVENANCE OF LAT. Port-to-commit latency is the sum of three
-// independent terms, each with its own cause:
+// Spec: §2.2, §4.6.1, §4.7.
+// Sim mirror: functional execute_tmma_tile() (sim/src/functional/alu.cpp) for the values;
+// TensorUnit::array_latency() (sim/src/timing/tensor_unit.cpp) for the latency, where the
+// tensor_array_input_stage_depth knob is the IN_STAGE term.
 //
-//   2*DIM = 32   systolic traversal: an activation hops across DIM columns
-//                while its partial sum hops down DIM rows (hop registers).
-//   MAC_PIPE = 3 the 3-stage MAC pipeline in every tensor_pe
-//                (prim_mult8_s_p2 + a fabric product re-register) — a rigid
-//                feed-forward shift, not a per-row compounding one
-//                (tensor_pe.sv).
-//   IN_STAGE = 1 the BEAT-BUS INPUT REGISTER at this module's edge (below).
+// Latency: tensor_pkg::TENSOR_ARRAY_LAT = 2*DIM (traversal) + TENSOR_MAC_PIPE (tensor_pe's
+// MAC pipeline) + TENSOR_ARRAY_IN_STAGE (the beat-bus input register below). A TMMA's last
+// write is presented at S + tensor_pkg::TENSOR_TMMA_LAT (S = weight-run start). None of the
+// terms changes the DIM-cycle tile cadence.
 //
-// LAT = 2*DIM + MAC_PIPE + IN_STAGE = 36, and a tile completes at
-// S + DIM + LAT + TMEM_RMW_PIPE = S+55 (S = weight stream start). All three
-// terms live in tensor_pkg; nothing in the cluster carries a literal.
-// Steady-state throughput is unaffected by any of them: 16-cycle tile
-// cadence, bubble-free back-to-back via the double-buffered weights.
+// Ports:
+//   w_row_*, a_row_*  REGISTERED forward from tensor_seq (tensor_stage's read-out flops).
+//     Weight beats: runs of exactly DIM consecutive cycles, rows 0..DIM-1 of B in order,
+//     byte j of beat k = B[k][j]; consecutive runs may abut, never overlap. Activation
+//     beats: runs of exactly DIM, rows of A in order, starting exactly one cycle after the
+//     paired weight run's first beat; byte k of beat i = A[i][k].
+//   out_row_*  REGISTERED forward to tensor_mem's accumulate port: row i of the raw product
+//     C = A·B (no accumulation; TMEM does the +=), lane j a signed PSUM_W-bit value at
+//     out_row_data_q[PSUM_W*j +: PSUM_W], TENSOR_ARRAY_LAT cycles after row i's activation
+//     beat is presented. Held high across a frozen cycle.
+//   stall  REGISTERED backward global writeback-stall freeze (§4.7), high on the frozen
+//     cycle; DIM identical replicas. Bit k gates PE row k; bit 0 also gates every other
+//     register in this unit. The producer freezes its streams on the same cycle.
 //
-// ---------------------------------------------------------------------
-// THE DATAPATH IS 20 BITS WIDE, THE EXIT IS INT32
+// Invariants:
+//   1. Every grid value fits TENSOR_ARRAY_PSUM_W = 2*ACT_W + $clog2(DIM) signed bits: a sum
+//      is a dot product of at most DIM INT8 products, |sum| <= DIM * 2^14 = 2^18 for DIM=16.
+//   2. The INT32 TMEM contract is a lossless per-lane sign-extension in tensor_core_cluster.
+//   3. The input stage is uniform on both buses, so the +1 weight-to-activation offset and
+//      the boundary contract above hold unchanged at the ports.
+//   4. All no-reset datapath registers here, in pipe_delay and in tensor_pe are qualified by
+//      vld_pipe_q.
+//   5. DIM == 16: the stream counters are 4 bits wide.
 //
-// Because the array emits the RAW tile product (C = A·B; the cross-tile `+=`
-// is TMEM's read-modify-write), every partial sum on the grid is a dot
-// product of at most DIM signed INT8 products and is bounded by
-// DIM * 16384 = 2^18 — reached exactly by an all-(-128)x(-128) column.
-// TENSOR_ARRAY_PSUM_W = 2*ACT_W + $clog2(DIM) = 20 signed bits holds that
-// (signed 19 misses the corner by one count), so the north injection, all 256
-// PE psum registers, the de-skew triangle and the output row capture are all
-// 20 bits wide, and out_row_data_q carries DIM 20-bit lanes.
-//
-// The widening to the INT32 TMEM contract is a lossless per-lane
-// sign-extension done as pure wiring at the array->tensor_mem edge in
-// tensor_core_cluster.sv — no register in this unit is wider than the values
-// it can hold, and no tile value is representable in INT32 but not here.
-//
-// ---------------------------------------------------------------------
-// THE BEAT-BUS INPUT REGISTER (THE IN_STAGE TERM OF TENSOR_ARRAY_LAT)
-//
-// One register stage on each beat bus at this module's edge. It is the
-// TENSOR_ARRAY_IN_STAGE term of TENSOR_ARRAY_LAT, so every TMMA completes at
-// S+55; the timing model carries the same stage
-// (tensor_array_input_stage_depth, default 1) and computes the same cycle.
-//
-// The stage exists for a placement reason, not a logical one. The operand
-// beats arrive from tensor_stage's read-out flops — fabric registers placed
-// with an 8 Kb buffer — and fan out DIM-wide to PEs that the fitter pins to
-// the DSP columns. Standalone, that register-to-PE hop closes with margin
-// (probe P4: +0.338 ns); in the cluster the two endpoints are pulled apart
-// by everything else competing for placement, and the hop was measured at
-// -1.497 ns (probe P10). Quartus Lite offers no floorplan control, so the
-// remedy is structural: with the edge flop here, the cross-module hop
-// terminates at the array's own boundary and the DIM-wide broadcast runs
-// entirely inside the array's placement domain — exactly the topology P4
-// measures.
-//
-// The term composes cleanly because it is UNIFORM and SCHEDULE-SHAPE-
-// PRESERVING. Both buses take the same one stage, so their +1 relative
-// offset is untouched and the array's boundary contract below is unchanged
-// when read at the port. Everything that chains on a COMPLETION carries the
-// term exactly once (a move after a TMMA, a TMMA after a move, the
-// TMEMZ/TMEMLD interleave bubbles); everything that chains on the CADENCE
-// never sees it (the DIM-cycle back-to-back tile rate, both beat-run
-// lengths, the read-out lead, the descriptor cycle's offset from S). It is
-// one additive term shared by every TMMA, so no two events swap order and no
-// window narrows.
-//
-// Boundary contract (the tensor orchestrator drives this; unchanged by the
-// input stage, because it is stated at the PORT):
-//   - Weight beats: runs of exactly DIM consecutive valid cycles, rows
-//     0..15 of B in order; byte j of beat k is B[k][j]. Consecutive tiles'
-//     weight runs may abut (16-cycle cadence) but never overlap.
-//   - Activation beats: runs of exactly DIM, rows 0..15 of A in order,
-//     starting exactly 1 cycle after the paired weight run's first beat;
-//     byte k of beat i is A[i][k].
-//   - Output rows: out_row_valid_q with idx i and C[i][j] as a signed 20-bit
-//     value at out_row_data_q[TENSOR_ARRAY_PSUM_W*j +: TENSOR_ARRAY_PSUM_W],
-//     exactly TENSOR_ARRAY_LAT cycles after row i's activation beat is
-//     presented. This is the RAW product tile (C = A·B, no accumulation) —
-//     accumulating into TMEM is the downstream unit's job, matching the sim
-//     oracle execute_tmma_tile().
-//   - stall: REGISTERED backward freeze (the arbiter's registered
-//     writeback-stall, routed through the orchestrator, high on the frozen
-//     cycle itself); every register CE-gates on it, and the producer freezes
-//     its streams the same cycle. It arrives as DIM identical replicas, one
-//     per PE row: the grid is the largest clock-enable load in the design, and
-//     a row's worth of PEs is the size class the fabric routes from a single
-//     driver. Every replica carries the same bit on every cycle, so the split
-//     is physical only — bit k gates row k's PEs and bit 0 gates the array's
-//     own ranks (the beat-bus input registers, the skew and de-skew triangles,
-//     the valid pipeline, the metadata pipe and the commit rank).
-//
-// Package references are fully qualified in the port list and aliased via
-// localparam in the body — no import statement in any form survives the
-// yosys default frontend (rtl_coding_standard.md § Imports, pinned
-// empirically 2026-07-29).
+// Package references are fully qualified in the port list and aliased via localparam in the
+// body; no import form survives the yosys default frontend (rtl_coding_standard.md § Imports).
 module tensor_array (
     input  logic                                             clk,
     input  logic                                             rst_n,
 
-    // Weight stream in (REGISTERED forward from the future staging buffer).
+    // Weight stream in (REGISTERED forward from tensor_seq).
     input  logic                                             w_row_valid_q,
     input  logic [tensor_pkg::TENSOR_ROW_BITS-1:0]           w_row_data_q,
 
-    // Activation stream in (REGISTERED forward).
+    // Activation stream in (REGISTERED forward from tensor_seq).
     input  logic                                             a_row_valid_q,
     input  logic [tensor_pkg::TENSOR_ROW_BITS-1:0]           a_row_data_q,
 
-    // Output rows (REGISTERED forward): one row of DIM signed 20-bit lanes
-    // per cycle (see the header's width note).
+    // Output rows (REGISTERED forward): one row of DIM signed PSUM_W-bit lanes per cycle.
     output logic                                             out_row_valid_q,
     output logic [3:0]                                       out_row_idx_q,
     output logic                                             out_row_last_q,
     output logic [tensor_pkg::TENSOR_ARRAY_OUT_ROW_BITS-1:0] out_row_data_q,
 
-    // Backward control (REGISTERED backward: producer = the writeback
-    // arbiter's registered stall, routed through the orchestrator; asserted
-    // = "this cycle is frozen", consumer = every register in this unit). One
-    // replica per PE row, all carrying the same bit (header).
+    // Global freeze (REGISTERED backward), high on the frozen cycle; one replica per PE row.
     input  logic [tensor_pkg::TENSOR_ARRAY_DIM-1:0]          stall
 );
 
     localparam int DIM      = tensor_pkg::TENSOR_ARRAY_DIM;
     localparam int ACT_W    = tensor_pkg::TENSOR_ACT_W;
     localparam int PSUM_W   = tensor_pkg::TENSOR_ARRAY_PSUM_W;
-    // tensor_pe's 3-stage MAC pipeline (prim_mult8_s_p2 + fabric product
-    // re-register); see the module header timing note.
-    // MAC_PIPE is no longer aliased here: it is one of LAT's provenance terms
-    // (see the header) but the array now takes LAT itself from the package
-    // rather than re-deriving it, so nothing in this body reads it.
     localparam int IN_STAGE = tensor_pkg::TENSOR_ARRAY_IN_STAGE;
-    // Port-to-commit latency, and the part of it that lies BEHIND the input
-    // register. Every internal pipe below is sized in CORE_LAT; the input
-    // stage supplies the remaining term.
+    // Port-to-commit latency, and CORE_LAT, the part behind the input register that sizes
+    // every internal pipe.
     localparam int LAT      = tensor_pkg::TENSOR_ARRAY_LAT;
-    localparam int CORE_LAT = LAT - IN_STAGE;      // 2 * DIM + MAC_PIPE
+    localparam int CORE_LAT = LAT - IN_STAGE;      // 2 * DIM + TENSOR_MAC_PIPE
 
-    // The array's own ranks take replica 0; the PE grid takes one replica per
-    // row (header).
+    // The array's own ranks take replica 0; PE row k takes replica k.
     logic tick_en;
     assign tick_en = !stall[0];
 
     logic [DIM-1:0] tick_en_row;
     assign tick_en_row = ~stall;
 
-    // ---- beat-bus input registers -----------------------------------------
-    // The array's edge register on both operand buses (see the header's
-    // input-register note). Everything below reads the REGISTERED beats, so
-    // the DIM-wide weight-enable decode and the skew triangle are driven from
-    // flops that the fitter places with the array rather than from the
-    // staging buffer's.
+    // ---- beat-bus input registers (TENSOR_ARRAY_IN_STAGE) --------------------
+    // Timing-driven: the cross-module hop ends at the array's edge, so the DIM-wide
+    // weight-enable decode and skew triangle start from flops placed with the array.
     logic                                   w_in_valid_q;
     logic [tensor_pkg::TENSOR_ROW_BITS-1:0] w_in_data_q;
     logic                                   a_in_valid_q;
@@ -181,7 +107,8 @@ module tensor_array (
     end
 
     // ---- stream sequencing ------------------------------------------------
-    // 4-bit counters are sized by DIM == 16 (fixed in v1 by the sim config).
+    // 4-bit counters assume DIM == 16 (unguarded here; the simulator's config rejects
+    // any other tensor_array_dim).
     logic [3:0] w_cnt_q;
     logic       wr_sel_q;
     logic [3:0] a_cnt_q;
@@ -220,8 +147,7 @@ module tensor_array (
     assign tok_inject = a_in_valid_q && (a_cnt_q == 4'd0);
 
     // ---- PE grid fabric ---------------------------------------------------
-    // genvars declared outside the loop headers: Quartus Lite rejects the
-    // inline form (multi-frontend subset rule).
+    // genvars declared outside the loop headers (rtl_coding_standard.md, frontend subset).
     genvar gk;
     genvar gj;
     logic signed [ACT_W-1:0]  act_grid  [DIM][DIM+1];
@@ -286,8 +212,8 @@ module tensor_array (
     endgenerate
 
     // ---- output de-skew + commit stage -----------------------------------
-    // Column j finishes 15 - j cycles before column 15; the de-skew
-    // triangle re-aligns all 16 columns into one committed row.
+    // Column j finishes DIM-1-j cycles before the last column; the de-skew triangle
+    // re-aligns all DIM columns into one committed row.
     logic [tensor_pkg::TENSOR_ARRAY_OUT_ROW_BITS-1:0] out_row_data_d;
     generate
     for (gj = 0; gj < DIM; gj++) begin : g_deskew
@@ -339,9 +265,9 @@ module tensor_array (
     assign out_row_idx_q  = meta_out[3:0];
     assign out_row_last_q = meta_out[4];
 
-    // East-edge terminations: the last column's forwarded activation/token
-    // hops have no consumer by design (Quartus trims them); the reduction
-    // exists only so the unused-signal lint stays precise about intent.
+    // East-edge terminations: the last column's forwarded activation/token hops have no
+    // consumer by design (trimmed in synthesis); the reduction keeps the unused-signal
+    // lint precise about intent.
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused_east;
     /* verilator lint_on UNUSEDSIGNAL */

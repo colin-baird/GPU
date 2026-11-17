@@ -1,0 +1,225 @@
+# Open points raised by the comment clean-up
+
+Recorded on 2026-11-17 from the comment pass over `sim/`, `runner/`, `rtl/core/` and
+`rtl/common/` (base `983dba63`). The pass changed comments only. These are the points its
+implementers could not settle by editing a comment: statements they could not verify, places
+where the code, the spec and the old comments disagree, and arguments that are kept but
+unchecked. Each entry is one reader's observation and has not been confirmed. The work items
+they point at are in `project-plans/sim-rtl-quality-backlog.md`.
+
+
+## warp_scheduler
+
+- `rtl/core/warp_scheduler.sv`: Possible real bug, not a comment problem (backlog L-01). The module's own contract says that an inhibit asserted without a same-cycle fl_flush lets the held issue face present again. soc_csr does exactly that: it holds panic_issue_inhibit through QUIESCE and PANICKED and ties fl_flush to 0. The comments now say this truthfully (the panic port group and the design note), but whether the held bundle re-dispatches during a halt has not been checked by a test.
+- `rtl/core/warp_scheduler.sv`: Two geometry parameters are not derived (backlog RS-09; a source fix, so not done here). WARP_W comes from issue_pkg rather than from NUM_WARPS, and IFT_W is sized from TENSOR_FIFO_DEPTH alone. The header now lists them as parameter limits: NUM_WARPS <= 2**issue_pkg::WARP_W, and TENSOR_FIFO_DEPTH must be the largest of the four caps.
+- `rtl/core/warp_scheduler.sv`: Statements kept but not proven. These came from the old comments, look consistent with the code, and no directed test or SVA checks them: the in-transit <= cap bound (invariant 6), the wsel_q / pair-form identity, why the record-B corrections need no act_w qualifier, and why the §5.7 gate covers every predecessor and is stale only in the safe direction. The design note marks each of them as unchecked.
+- `rtl/core/warp_scheduler.sv`: The design note's list of 'writes that still land on a frozen cycle' is taken from the old header plus my reading of the code. It may not be exhaustive: registers rewritten every cycle with consistent values (eq_*_q, sq_q, set_prev_*, gbar_all_arrived_q) and the launch-face load are not listed.
+
+## lsu_l1
+
+- `rtl/core/lsu_l1.sv`: The old header said WRITE_BUFFER_FULL is the transport's combinational wr_req_stall. The code reports WRITE_BUFFER_FULL as the ledger occupancy (st_stall_q[2] = act_store_port && !wthru_free) and reads mem_wr_req_stall only in wr_accept. I removed the claim and the design note now states what the code does. If the spec's §5.3.2 RTL note says the same thing as the old header, the spec and the code disagree.
+- `rtl/core/lsu_l1.sv`: Record-slot occupancy is counted two ways. The old RTL header measured 'N+5 cycles' from the rank load; cache.h's L1_WRITE_RECORD_SLOTS measures it from the grant. The gate actually counts a reservation from the cycle after its load until the accept, which is N+5 only when the load is granted at once. The note says this and keeps only the ceil((N+5)/2) rate that both sources agree on.
+- `rtl/core/lsu_l1.sv`: The backlog asks for one home for the client-face protocol (lsu_coalescer.sv:378-428 vs lsu_l1.sv:85-145). This file now keeps two port-group lines citing §5.3.3, and the full producer obligations are in resources/rtl_units/lsu_l1.md. The lsu_coalescer implementer should cite §5.3.3 or that note rather than restate it.
+- `rtl/core/lsu_l1.sv`: lsu_l1 has no SVA and only a smoke testbench (rtl_tb_lsu_l1), so every invariant in the design note is marked 'unchecked'. The old header's 'SVA obligation at settle' promises are gone.
+
+## lsu_coalescer
+
+- `rtl/core/lsu_coalescer.sv`: The store-word bank can break prim_ram_mlab's input contract that raddr must not equal waddr while wen is high (artifact 4). The old header said this rule was met structurally in 'the two windows where a read and a write coexist'. There is a third window. When a slot is admitted as the sole occupant (a cold start, or a refill after a load's final retire while the other slot is empty), senior_sel_d re-points the seat at the filling slot. On its first unload beat, with dburst_q low, sw_raddr = {slot, 0} == sw_waddr = {slot, 0} while wen is high. The value read is not consumed (no command is presented during the unload), but the contract is violated. I did not carry the old discharge claim into the note or the source; this is a source-level fix and not mine to make.
+- `rtl/core/lsu_coalescer.sv`: The header and the note cite named sections in files other implementers are editing in this same pass: THE CLIENT FACE IS MEMORYLESS in lsu_l1.sv's header, and THE TAG CONVENTION in lsu_gather_file.sv. If those headings are renamed or removed, the citations go stale. The orchestrator should re-check them after all files land.
+- `resources/rtl_units/lsu_coalescer.md`: Two old schedule statements were wrong, and the note states the verified version of each. First: the fallback retire's new shadow seed lands four cycles before the earliest next outcome, not two (seed at O+3, earliest outcome O+7). Second: in the entry-retire argument, the next seed-empty unload's last beat is no earlier than T+BEATS+1, not T+BEATS. Both bounds still hold, so behavior is unaffected. Invariants 4, 5, 6 and 7 in the note are marked 'unchecked' because I found no testbench case or SVA that targets them directly.
+
+## l1_data_array
+
+- `rtl/core/l1_data_array.sv`: Backlog cross-reference (area L3 vs the comment at old :574-580): I deleted the comment, which argued that sharing one crosspoint array between gather and store is strictly more logic. It was a rejected-alternative argument, so the comment side of the disagreement is gone. Whether area item L3 is worth doing is still open, and I did not carry the argument into the design note.
+- `resources/rtl_units/l1_data_array.md`: Two design-note invariants have no direct checker and are marked unchecked (structural): the payload LUTRAM never sees raddr == waddr while wen is high, and the payload row is always written in time. The prim_ram_mlab behavioural model does not flag a collision, so no gate catches a violation of the first one.
+
+## sfu_unit
+
+- `rtl/core/sfu_unit.sv`: Two blocks named in backlog 5.x as having no reset branch and no no-reset tag are left as they are: the ld_addr_q/ld_data_q/ld_pd_q always_ff (base line 801) and the op_* always_ff (base line 1025). The first is preceded by a 'no-reset (address/data/record):' comment, which does not match the tool's 'no-reset:' tag form. The second has its tag above the declarations, not above the always_ff. Fixing either one means adding or moving a tool-read tag, and check_comment_only forbids that. The 'no-reset (pipe_delay):' lines are also not canonical tags. All of this needs a pass that is allowed to change tags.
+- `rtl/core/sfu_unit.sv`: The old header said a load word presented in cycle N is 'visible in storage from cycle N+3'. The code writes it at the edge that ends N+1, so the asynchronous descriptor read sees it during N+2. I could not match the N+3 count to any convention, so I left it out. The new header and the note state only the verified write edge.
+- `resources/rtl_units/sfu_unit.md`: The old comments said the shift-amount-select equivalence and the EXP_SPLIT clamp threshold were 'machine-checked over the whole space'. No such checker exists in the tree, so the note marks both invariants as having no standing exhaustive check; the tb_sfu_unit family cases only exercise them.
+
+## copy_engine
+
+- `rtl/core/copy_engine.sv`: The LOAD_REPL band copies (`fmt_load_x`) and `fr_dstw_next` / `fr_grpw_next` are net-level `(* keep, dont_touch *)`. rtl/CLAUDE.md rule 7 says Vivado keeps only the net in that case, and an equivalent combinational copy can still merge back. So it is unproven that these replicas survive on the target part. The comments now just say 'timing-driven, undoing it needs a fit'. This overlaps backlog RR-08.
+- `rtl/core/copy_engine.sv`: `comp_valid_q` and `busy_q` follow the presentation, but the records reach the bank ports `smem_unit` WNET_LAT cycles later. Spec §4.6.2 says a descriptor completes when its last SMEM write commits. The old comments called this resolved because the sim fires on the same cycle and the write network neither drops nor reorders a group. The note keeps only the factual timing and does not carry that argument. Whether the spec wording should name the presentation is left to the orchestrator.
+- `rtl/core/copy_mem_smem_cluster.sv`: I removed the old header paragraph calling this node 'the fit-probe unit (P31)'. Its synth probe file list is the shelved Quartus one, and I found no Vivado probe for it under rtl/synth/vivado/. If a Vivado probe is meant to exist for this node, that belongs in rtl_arch.md or the probe registry, not in source comments.
+
+## smem
+
+- `rtl/core/copy_mem_smem_cluster.sv`: This is not my file. Its port comment above s_beat_push_q still says 'TB-terminated: the absent shared-memory front end owns both'. smem_front exists and sm_top instantiates it as u_smem_front, so the comment is false. I deleted smem_front's own sentence that pointed at it.
+- `rtl/core/tensor_smem_cluster.sv`: This is not my file. Its port comment still calls fifo_size_q 'the scheduler's occupancy gate'. In sm_top the same signal also feeds smem_front's entry gate. I reworded smem_unit's copy of the comment to say both.
+- `rtl/core/smem_unit.sv`: The header still claims 'PHASES == 1 elaborates but has no build target'. This comes from the old comment ('remains elaborable ... lint-checked ad hoc'). I could not verify it without a build, and builds were not allowed.
+- `rtl/core/smem_front.sv`: The old header said the entry gate 'sits inside the AGU's already-registered A1 divergence (the sim stalls AFTER the walk, this path before it)'. That is false: sim/src/timing/ldst_unit.cpp checks admission before the walk, and lsu_agen.sv's A1 note says LdStUnit holds the same way. I deleted the claim. I did not check whether the RTL and the sim are cycle-identical in the one-cycle conservative full-queue case; both read the committed size.
+- `resources/rtl_units/smem_unit.md`: The note is exactly 200 lines, the budget limit. Any future addition has to replace existing text.
+- `rtl/core/smem_unit.sv`: The old store-landing-shadow comment said 'a successor cannot pop before the cycle after the last landing'. My cycle count says the last record reaches the bank ports at t+n+2, the same cycle as the earliest successor pop; the successor's first bank access is t+n+3, so ordering still holds. I wrote it that way in the note (invariant 9) and pointed the source there. Please confirm the off-by-one reading.
+
+## tensor_stage
+
+- `resources/gpu_architectural_spec.md`: The §4.6.1 SMEM streamer paragraph (the one starting 'The §2.2 intra-tile XOR row swizzle costs the fill path nothing') says the row un-permutation is applied when rows are read OUT of the staging buffer, on the buffer read index. tensor_stage applies it on the fill WRITE (xbar_chunk and the remapped write enables), and its read side has no key. Software cannot see the difference, but the spec text does not match the RTL. The spec is not in my file set, so I did not edit it.
+- `rtl/core/tensor_stage.sv`: The old 'KNOWN LIMIT AT SLOTS > 2' comment said the round-robin pointer w_alloc_q could name a busy slot while slots_in_use shows room. I think that argument is wrong. Slots are claimed in admission order and released in start order, and every stream is DIM cycles long, so the pointer names a free slot at any SLOTS whenever the count shows room. I replaced it with that statement and marked it 'Unchecked' in the design note (invariant 6). No guard or property checks it; please confirm.
+- `rtl/formal/tensor_stage_sva.sv`: a_tmemld_take_owns_port, a_stall_uniform and the other a_* items sit under a 'driver contract (assumptions)' banner but are written as assert property. The old tensor_stage port comment called a_tmemld_take_owns_port an 'SVA assumption'. My comment now just names the property, without saying assume or assert.
+- `rtl/core/tensor_stage.sv`: I kept the header mapping needs_smem <- compute_needs_smem_request(), but did not verify the two are equivalent. The RTL request has four clauses, and clause (a) is qualified by start_gap. The sim function's own comment describes three clauses.
+- `rtl/core/tensor_stage.sv`: Three parameter limits are stated in comments but no RTL check enforces them: ADMIT_DEPTH >= FILL_READS + 2 (otherwise a fill can start later than the model's), DIM == 16 (only the sim config enforces tensor_array_dim == 16), and SLOTS >= 2. Adding guards would be a code change, so I left them as comment and note statements.
+
+## decode
+
+- `rtl/core/instr_buffer.sv`: Two comments say decode_unit's header states the §8 push-bit contract and its three cases (the ones beginning '(`decode_unit`'s header).' and '`decode_unit`'s header states the'). That argument now lives in resources/rtl_units/decode_unit.md, so these pointers need retargeting by whoever owns instr_buffer.sv.
+- `resources/rtl_arch.md`: The instr_buffer 'Pending maintenance (the induction)' row says `decode_unit`'s header states the contract and its three cases. It should point to resources/rtl_units/decode_unit.md instead. The file is outside my list.
+- `rtl/core/decode_unit.sv`: The `always_ff` that updates `dq_pb_q` has no reset branch and no `// no-reset:` tag (backlog 6.8). Adding the tag would add a tool-read comment, which the comment-only checker rejects, so I gave the reason in plain prose instead (the flop is read only when dq_valid_q && !dq_fresh_q, which always follows a held edge). The tag itself still needs adding in a source-change pass.
+- `rtl/core/decode_unit.sv`: The old comment said `fd_live` is 'one combinational level off fd_valid_q'. In fetch_unit, fd_live = fd_valid_q && !doomed_rdr && !doomed_spec, and I did not check how deep the doom terms are, so I dropped the depth claim and kept only 'COMBINATIONAL doom mask'.
+- `rtl/core/decode_unit.sv`: The `dq` rank split exists because of the shelved part's block-RAM clock-to-out (backlog RX-09, class X). I described it in device-neutral terms ('timing-driven; removing it changes the schedule') and did not claim it is still needed on UltraScale+. That question needs a fit.
+
+## fetch
+
+- `rtl/formal/fetch_unit_sva.sv`: Its header says the eligibility conservation argument 'is stated and proved in the unit's own header'; that argument now lives in resources/rtl_units/fetch_unit.md. File is outside my set, so the pointer is now stale.
+- `rtl/core/fetch_unit.sv`: Backlog RX-10: fetch_unit and warp_scheduler keep two residency planes with different launch semantics (set-named vs replace-whole-plane; scheduler resets all-active). I removed the false 'collapses when the control plane lands' claim and recorded the duplication as unchecked invariant 7 and in the design note; resolving the duplication is a code decision, not mine.
+- `rtl/core/instr_buffer.sv`: Port classification inconsistency in the code-adjacent banners: the old header called the push face REGISTERED forward while its port banner says COMBINATIONAL forward (off decode's rank flops); the header now says COMBINATIONAL. flush_oh is a REGISTERED one-hot but sits under the port banner '(COMBINATIONAL backward)'. I left the banner text as is beyond the per-signal comment; orchestrator may want the banner split.
+- `rtl/core/instr_buffer.sv`: The pending-bit contract and pre-read are also stated in decode_unit.sv's header (other owner). My design note carries only the buffer-slot induction (hold/shift/push) and cites decode_unit for the staging; if the decode_unit owner writes a note, the two notes should cross-reference rather than duplicate.
+- `rtl/core/instr_mem.sv`: The header cites spec §4.8.2 cause 0x8 (committed-path runaway fetch, registered at issue) as a spec statement; I found no RTL in rtl/core that raises cause 0x8, so the comment states the spec's rule only and does not claim the RTL implements it.
+
+## sm_top
+
+- `rtl/core/sm_top.sv`: The freeze-gated TMEMRD return-rank flop `tm_row` has no reset branch and no `// no-reset:` tag. Adding the tag would be a tool-read comment the checker forbids in this pass, so it needs a separate change.
+- `rtl/core/sm_top.sv`: Several statements were carried into the design note from the removed comments without separate verification: `wb_arbiter` keeps the stall equation as a named node in both STALL_REPL shapes; the shim's `pipe_delay` adds the operand-collect rank to `tmrow_q` / `cps_valid_q`; `tensor_mem` presents a row two gated cycles after its grant. None looked wrong. The note's 'unchecked' markings mean I found no dedicated SVA or guard; I did not search the testbenches exhaustively.
+
+## alu_reconv
+
+- `rtl/core/reconv_stack.sv`: The old header contradicted itself and the code. One passage said the functional model reports a merge-then-switch as JOIN_SWITCH with join_entries_drained left at zero. functional_model.cpp actually stamps merged_entries for a switch too, and the W1 paragraph agreed with the code. I did not carry the false version into the source or the note.
+- `rtl/core/alu_unit.sv`: I kept the occupancy statement (e0/e1/e2/fx/fxs valid, no busy port) as header invariant 9, but no RTL consumer reads those valids. I also dropped the old 'timing row 3' citation, because that row describes OperandCollector busy, not the ALU. Whether the RTL panic drain needs ALU occupancy at all is not settled here.
+- `rtl/core/alu_unit.sv`: Backlog section 6 lists source-code items for this file (the copied selected face, the kept mux topology). They are not comment items, so I left them alone.
+
+## mul_div_wb
+
+- `rtl/core/wb_arbiter.sv`: tools/check_comment_only.py treats the prose phrase 'synthesis folds' as a synthesis pragma tag. The old header and the fc_* block both contained it, so a comment with that phrase has to stay on each of those two lines. Both comments are now true one-liners about the kept nodes. The same false positive caught 'synthesis probes' in opcol_wb_cluster.sv, which I reworded. The checker's pragma regex may want tightening.
+- `rtl/core/divide_unit.sv`: I kept, but did not check against the arbiter's lattice, the claim that a due divide can lose its reserved slot to an LDST source or to a held fixed entry and then stays due until granted (the saturated counter tail). It is consistent with wb_arbiter invariant 2.
+- `rtl/core/opcol_wb_cluster.sv`: Backlog RX-01 (retire the module or mark it test-only) is a code decision and not mine. The header now says what is true: no design module instantiates it; its testbench and the spine probes use it.
+
+## issue
+
+- `rtl/core/issue_pkg.sv`: WB_OFF_SHLD (14) and POP_OFF_SHLD (9) are an open owner decision. The comments now say only what the code does: the value, how each is written as a sum, and which sim member mirrors it (WarpScheduler::smem_wb_offset_ / smem_pop_offset_). I removed the old claim that 14 is the cycle smem_unit's wb_valid_q first reads high. The spec (§4.3) puts the completion at E+16 and the pop at E+11, so that claim was wrong. I did not carry it into a note.
+- `rtl/core/issue_cluster.sv`: The fl_flush input is still described as the panic flush (REGISTERED forward, §4.8.1). soc_csr ties it to 0 (backlog §5 item 6), so in the composed SM the 'inhibit without a same-cycle flush re-presents the held issue' case is the only one that can happen. I described the port, not that tie-off. Whether to wire the flush or delete the chain belongs to the backlog.
+- `rtl/core/dispatch_pkg.sv`: I could not check invariant 3 (TN_OP_* equal tensor_pkg::tensor_op_e) against TENSOR_OP_TMEMZ, which falls outside the lines of tensor_pkg.sv I read. TMMA=0 and TMEMLD=1 match. The old comments made the same claim, so I kept it.
+
+## gather_mshr
+
+- `rtl/core/l1_mshr.sv`: The old input contract said 'an allocate and a release never name the same LINE on one cycle', and spec §5.3.1's RTL note argues the same: a command to a resident line hits, so it never reaches the miss path. This conflicts with spec §5.4 ('Residency is not the hit condition': a resident line with a live chain allocates a secondary) and with `lsu_l1.sv`'s `chain_grew`, which explicitly handles a merging allocate linking onto the entry released that same cycle (`alloc_link_now && ms_alloc_tail_idx == ar_rel_idx_q`). I removed the contract from the header. I replaced it with a statement checked against the code (invariant 7: such a link leaves the new entry its chain's head from the next cycle). The spec's §5.3.1 RTL note paragraph, and its claim that suppressing the tail match is unneeded because the state is unreachable, probably need a spec owner's review. I did not carry that argument into the design note.
+- `rtl/core/l1_mshr.sv`: I replaced the old header's payload read-during-write argument ('the read is always of an entry whose burst finished cycles ago'). The replacement in the note is a per-{entry, column} ordering, G >= A+2 for a fresh entry and a write no earlier than G+3+k after a reallocation, derived from this module's candidate lag and spec §5.3's release-at-grant+1 rule. The old wording looked too strong at the edge case G = A+4, and I could not verify it.
+- `rtl/core/lsu_gather_file.sv`: Not verified: the header claim that gather writebacks may complete out of order across one warp's entries, and that this is safe because of the scoreboard's WAW gate. I kept it in the design note as written in the old header and did not check the scoreboard's WAW logic.
+
+## lsu_mem_if_tag
+
+- `resources/gpu_architectural_spec.md`: The §5.3 tag-array RTL note still says 'today's single-launch RTL meets the launch half trivially (the harness contract is one launch per power-up)' and 'a persistent multi-launch control plane must clear validity at CTRL.START'. soc_csr's RELAUNCH holds soc_rst_n, so every launch follows an SM reset. The spec is not mine to edit; l1_tag_array now states the true mechanism.
+- `rtl/core/l1_tag_array.sv`: The old header claimed the §5.3.1 pin is 'the OR of a chain pin and a per-set outstanding-write count' and that a 'write-ack pin' prevents eviction of a line with a write-through in flight. Both are false: the spec and CacheTag have only the chain pin, and a write-through pins nothing. These were removed and not carried forward.
+- `rtl/core/l1_tag_array.sv`: lu_rtag_q was described as feeding a '§5.3.1 pin-stall trace event'. No such event exists in the spec or the trace doc, and lsu_l1 only sinks the signal (dead output, backlog RS-33). The comment now says lsu_l1 sinks it; removing the port is source work outside this pass.
+- `rtl/core/l1_tag_array.sv`: The old OUTPUT_REG rationale said 'prim_ram_sdp's read pipeline has no clock enable'. The wrapper pipelines ren so rdata_q updates only on an accepted read, though its second stage still advances on the edge after acceptance. The point was framed around 'any future §4.7 freeze', so it was dropped; only the schedule reason (verdict at N+2) remains.
+- `rtl/core/lsu_mem_if.sv`: No unit testbench or SVA property reads transport_idle (only the mutant copies mention it), so invariant 10 is marked unchecked at unit level in the design note. rd_resp_addr_q is sunk by both consumers (backlog RS-30); the comments describe it only as part of the response face.
+- `rtl/core/lsu_mem_if.sv`: Spec §5.6.1 and mem_bus_wrapper still use Cyclone V f2h_sdram and MPFE terminology. My comments cite the section numbers and use device-neutral wording; the spec and wrapper text are outside my file set.
+
+## l1_rest
+
+- `rtl/tb/l1_fill_skid/tb_l1_fill_skid.cpp`: Not my file, but its header says the skid is standalone ('no cache controller instantiates it') and that its exploration window is open. Both are stale: l1_cluster instantiates it.
+- `rtl/core/l1_fill_skid.sv`: Header invariant 2 (no overflow, so full_q is never read) has no checker. Backlog RR-14 lists this unguarded push as source work; I did not do it because it is not mine.
+- `rtl/core/l1_cluster.sv`: Backlog 6.8 lists mem_rd_req_*_q at the arbitration (lines 771-774 before the edit) as combinational signals with a _q suffix. That is a naming problem in the code, so I left it.
+
+## lsu_rest
+
+- `rtl/core/lsu_agen.sv`: The old comment on the BEATS >= 2 elaboration guard said the entry accounting holds 'with a cycle to spare' because the accept cadence is BEATS+1. That is false: the state graph reaches AGEN_IDLE on the drain cycle (A+BEATS) and accepts there, so the cadence is BEATS, which matches the sim's LdStUnit header. The predecessor's first beat push (A+2) shows in entry_free_q only from A+3, so the successor's gate sees it only when BEATS >= 3. At BEATS == 2, with exactly one slot free, a successor would be admitted one entry too many. I dropped the claim and kept the true reason for BEATS >= 2 (a one-beat walk has no AGEN_WALK cycle). The design note records the BEATS == 2 case as unchecked. Tightening the guard to BEATS >= 3 is a code change, so I left it for the owner.
+- `rtl/tb/lsu_agen/tb_lsu_agen.cpp`: Not my file, reported only. The test 'back-to-back operations run at the BEATS+1-cycle cadence' pins its Model's BEATS+1 presentation spacing. Its comment says 'a unit that kept the old BEATS cadence ... fails here', which is history phrasing and reads as if the unit cannot abut at BEATS. The file's own ABUTTING tests drive the BEATS cadence.
+- `rtl/core/lsu_cluster.sv`: I dropped the header's second reason for the node to exist ('the fit-probe unit for the composed LSU'). No Vivado probe for lsu_cluster exists under rtl/synth/vivado/, so the claim is either about the shelved Quartus flow or not true today.
+- `rtl/core/lsu_pkg.sv`: BURSTCOUNT_W = 11 is the shelved board's bridge pin width. Removing it is code item RS-34 in project-plans/sim-rtl-quality-backlog.md, which is not mine. The comment now just calls it the §5.6.1 attach contract's fixed burstcount pin width, with no vendor document cited.
+
+## tensor_seq_array
+
+- `rtl/core/tensor_drain.sv`: The accumulate read lands at P + 3 + i + L. The 3 is the three fixed port registers (the §4.3 lookahead), and LEAD_D = TENSOR_ARRAY_LAT - 1 does not depend on TENSOR_RD_LEAD. It matches the array's exit cycle S + 1 + i + L only while TENSOR_RD_LEAD == 3, because P = S - (TENSOR_RD_LEAD - 1). The old header said this offset tracks TENSOR_RD_LEAD. The code does not do that, so I did not carry that claim forward. The comments now state the dependency (header invariant 7, design note invariant 9). No elaboration guard checks it.
+- `rtl/core/tensor_core_cluster.sv`: Not my file. Its header comment says that when TENSOR_RD_LEAD changes, 'the drain's lead pipe grows to match'. That is false of tensor_drain's code, which is the same issue as the previous item.
+- `resources/gpu_architectural_spec.md`: Not my file. §7.1 says the TMEMRD parity lookahead is '2 in the timing model, 3 in the RTL'. §4.3 and sim/include/gpu_sim/timing/warp_scheduler.h (kTmemrdExecuteLookahead = 3) say both use 3. tensor_drain's old header repeated the stale 2-ahead claim; I removed it.
+- `rtl/formal/tensor_mem_sva.sv`: Not my file. tensor_mem's old header called the driver contract 'SVA ASSUMPTIONS', but the a_* properties in this file are written as `assert property`. The new header just cites 'the a_* properties' and does not say assume or assert.
+- `rtl/core/tensor_array.sv`: The 4-bit stream counters still assume DIM == 16 with no guard in the RTL; only the simulator's config rejects other values. The comment now says this. This is backlog item RS-35, a code change, so not mine.
+
+## tensor_rest
+
+- `rtl/core/tensor_cmd_fe.sv`: The header claims an idle TMEMZ retires at accept+3, which needs the take at A+1 to equal the start S. That is consistent with resources/rtl_units/tensor_stage.md (admitted and taken on the cycle it reaches the arrival head), but I did not trace it through tensor_stage/tensor_seq code. The A+2 legality bound comes from the fifo_ram/fifo_reg show-ahead contracts, which I did verify.
+- `rtl/core/tensor_core_cluster.sv`: The old drain_parity port comment said 'two cycles from now'. tensor_drain's header says three cycles ahead, and lockstep_tensor_cluster compares against current_tmemrd_port_conflict(p, 3), so the comment now says three. tensor_mem's header still calls it 'two-ahead' (probably counted relative to TMEMRD issue). That file is not mine and someone should reconcile it.
+- `rtl/core/tensor_pkg.sv`: The checker reads the phrase 'synthesis probes' in a comment as a tool tag, so the UNUSEDPARAM waiver line has to keep that phrase. It does, and the statement is true.
+
+## mem_port
+
+- `rtl/core/mem_bus_wrapper.sv`: Spec §5.6.1 is still titled 'Cyclone V f2h_sdram (RTL contract)', and the per-beat byte-enable sourcing it carries is written against that shelved part. The header now cites §5.6.1 and has no vendor figures. The spec itself is not mine to edit, and it is unclear whether the shelved-part sourcing should remain the wrapper's normative reference.
+- `resources/rtl_units/gbar_sync_node.md`: Invariants 2 (ready and inactive are disjoint) and 5 (the SM's one-cycle ready low reaches the node intact through ungated ranks) are marked unchecked. I found no unit test or SVA that covers them; the composed soc gates may exercise them indirectly, but I did not verify that.
+
+## soc
+
+- `rtl/core/soc_top.sv`: The claim that the per-SM copies of the inbound control pipe survive 'because synthesis keeps equivalent registers' is unverified for Vivado: the pipes carry no dont_touch attribute. I kept it, reworded, because the checker treats 'synthesis keeps' as a tool-read tag tied to that line.
+- `rtl/core/soc_csr.sv`: The fl_flush rationale ('the reset sequence's soc_rst_n clears what a flush would') comes from the old comment and I could not verify it. Backlog section 6 item 6 says the SM's '|| fl_flush' reset arms are dead logic and that an inhibit without a flush re-presents the held instruction. I removed 'PROVISIONAL' and 'yet'; whether the claim holds is a design question.
+- `rtl/core/soc_csr.sv`: RST_HOLD_CYCLES (a bare 8) has no comment. The backlog's coupling RST_HOLD_CYCLES >= LINK_STAGES + 2 (RS-45) is a source item, and no removed comment states it, so I added no claim.
+
+## bridges
+
+- `rtl/core/load_bridge.sv`: Code gap, not fixed because this pass changes comments only. In LB_W_BEATS, load_err_q <= werr_q at the burst's last word reads werr_q from before that word's word_dropped update. If the only dropped word is the burst's final word, B returns SLVERR but load_err_q never pulses, so STATUS.LOAD_ERR is missed. Header invariant 3 now states this behaviour truthfully; the code fix belongs to the source-change backlog.
+- `rtl/core/hbm_port_mux.sv`: Backlog L-02: the shared-port handover is safe only if a master's registered idle, after crossing to axi_clk, falls before a command it just accepted can handshake at the port. fifo_async says its crossing latency is not a contract point, so this is an unchecked clk:axi_clk ratio assumption, now written as header invariant 3. Spec section 5.6.2 still says a master's idle 'falls in the SM domain the cycle it accepts a command'. That is wrong for both bridges: their idle is a flop that lags the counters by one cycle. The spec is outside this pass's file list.
+- `rtl/core/avl_axi3_bridge.sv`: With SLICE_REMAP = 1 the bridge assumes the splitter selects the channel on avl_address[30:29] (cl_core CH_SEL_LSB = 29), and nothing guards it (backlog RS-45). The comment now says so; adding a guard is a code change.
+
+## rtl_common
+
+- `rtl/common/sync_2ff.sv`: dont_touch / ASYNC_REG / dont_merge sit on meta_q only; q2_q has no attribute (backlog RR-16). The old header said 'the stage registers carry' the attributes and that ASYNC_REG packs the pair into one slice. The comment now says first stage only, and the packing claim is dropped. Whether to mark q2_q is a source change, not part of this pass.
+- `rtl/common/pipe_delay.sv`: The only attribute is altera_attribute, so Vivado is free to map deep instances to SRLs (RR-07). The old comment said it pins the line to fabric flops, which is false on the target. It now says what is true. Whether SRLs are intended is an owner decision.
+- `rtl/common/fifo_reg.sv`: The EN_REPL replicas are nets carrying keep/dont_touch. rtl/CLAUDE.md rule 7 says a net-level attribute does not stop an equivalent copy from merging, so on Vivado the knob may have no effect. The old comment said keep 'is what makes the replication physical'. It now says the physical effect needs a fit. The 'synthesis from' / 'synthesis recognizes' wording is kept because the checker reads those phrases as tags.
+- `rtl/common/fifo_mlab.sv`: cap_en_x / take_push_x carry only (* keep = 1 *), a spelling Vivado ignores. Per-band distinctness rests on the dont_touch predicate flops. Left as is because it is a source matter.
+- `rtl/common/fifo_ram.sv`: The header states DEPTH >= 4, but no elaboration guard enforces it. The comment now says the limit is unguarded.
+- `rtl/common/fifo_async.sv`: There is no dedicated TB or SVA. The fifo_async.md invariants cite end-to-end coverage through rtl/tb/avl_axi3_bridge only.
+
+## sim_timing_model
+
+- `sim/include/gpu_sim/timing/timing_model.h`: RunStatus::GbarReady is described accurately (returned only when run() drives one SM of a multi-SM run), but no in-tree caller acts on it. The backlog files this as a code removal (SS-07), which is outside this comment-only pass.
+- `sim/include/gpu_sim/timing/timing_model.h`: trace_metadata_written_ is written in initialize_trace_writer() but never read (backlog SS-08). Its comment now says only what it records; removing the field is a code change outside this pass.
+
+## sim_warp_scheduler
+
+- `resources/gpu_architectural_spec.md`: Spec sec 4.3 (the WAIT_SMEM_DRAIN bullet) says the TMMA/TMEMLD shared-store-drain gate is RTL-only and that the timing model does not model it. But WarpScheduler::elig_rank does implement it: SchedulerIssueOutcome::SMEM_STORE_DRAIN, StallBin::SMEM_STORE_DRAIN, smem_store_drain_stall_cycles. The spec looks stale. I left it alone because the file is outside my list.
+- `sim/src/timing/warp_scheduler.cpp`: The old smem_reservable comment said the pipelined SHLD fast path is boundary-exact at the minimum addr-gen issue spacing. That looks false at the default geometry: wb_offset - pop_offset = 5, so a reserved successor needs 6 cycles of issue spacing against an LDST spacing of 4. I removed the claim but did not check it against a test or the RTL.
+
+## sim_tensor
+
+- `sim/include/gpu_sim/timing/tensor_unit.h`: StreamBankAnalysis::interstream_violation and conflict_cycles, and the Stats counters tensor_stream_interstream_violations / tensor_stream_bank_conflict_cycles, are never set to anything but their defaults (backlog SB-04). The comments now say so, but deleting the fields and counters is a code change outside this comment-only pass.
+
+## sim_cache
+
+- `sim/include/gpu_sim/timing/mshr.h`: Nothing writes MSHREntry::mem_addresses, store_data or mem_size, so they are always zero. I removed the comment that said they hold trace data. Removing the fields is a code change outside this comment-only pass.
+- `sim/include/gpu_sim/timing/cache.h`: Only tests read L1_REPLAY_RANK_CYCLES and L1_MSHR_RELEASE_LAG_CYCLES; no model code uses them (backlog SS-04). Each now has a one-line comment stating its meaning. The fill_installed_set_ reset in commit() (SS-06) remains, and its comment is now one line.
+- `sim/src/timing/cache.cpp`: Possible code issue, not checked by any run: L1Cache::line_port_free() looks only at the beats still owed, so after a one-beat grant (line_port_beat_lanes = 32) the staged count is 0 and a second grant seems possible in the same cycle. The rewritten comment describes what the code does and does not claim one grant per cycle. Whether a second grant can actually happen needs a look at the source.
+
+## sim_exec_units
+
+- `sim/include/gpu_sim/timing/execution_unit.h`: The backlog says kUnitIterationLatency (all zero), kIssueToWritebackOffset, kWritebackBitmapLen and QueuedWritebackSource are dead or test-only (SS-01/02/03). Their comments now describe them truthfully, but removing or moving them is code work and was left alone.
+- `sim/include/gpu_sim/timing/operand_collector.h`: busy_ and instr_ never commit true (SB-03), so busy(), resident_warp() and current_instruction() are constant in production. The class comment now says busy_ never commits true; removing them is code work.
+- `sim/include/gpu_sim/timing/execution_unit.h`: The WritebackEntry::active_mask comment says it defaults to all lanes. That is true, but per SB-02 the divide, scratchpad and gather sources never set it, so the boundary record carries the default for them. That is a code fix and was not made.
+
+## sim_smem_copy_lsu
+
+- `sim/src/timing/ideal_ldst_path.cpp`: This is a code problem, not a comment one. IdealLdstPath has no scoreboard pointer and never publishes an entry-retire event for a store. warp_scheduler.cpp increments outstanding_lsu for every global op at issue, so with ideal_ldst_latency_cycles set, each store leaves its warp's uint8 counter one higher. Over time that can block the LSU issue gate or overflow the counter. The class comment now says plainly that a store publishes no entry-retire event. The code fix belongs to the orchestrator.
+
+## sim_hbm
+
+- `sim/include/gpu_sim/timing/hbm_f2.h`: The pc_traffic() accessor line is 117 characters. Its code plus the required '// timing-naming-allow:' tag already passes 100, so only moving code (which is not allowed here) or dropping the tag (planned as backlog item SS-57, the class-level exemption) can bring it under the limit.
+- `sim/include/gpu_sim/timing/hbm_f2.h`: The spec text for the simulator's F2 HBM path sits physically under §5.6.1 (the Cyclone V Avalon attach), not under §5.6.2. The comments cite it as §5.6.1 with the paragraph's title. If the spec paragraph moves, these citations must follow it.
+- `sim/src/timing/hbm_f2.cpp`: The timing-naming lint was not run, because the dispatch forbids ctest. All tags stay on their original lines, as check_comment_only proved, but several tag reasons were shortened to fit 100 characters.
+
+## sim_memory_backends
+
+- `sim/src/timing/mem_port_splitter.cpp`: MemPortSplitter::evaluate_fabric computes first_beat = last_beat_cycle + 1 - beats. The old comment claimed it 'never underflows' because channel latency exceeds the beat count, but SimConfig::validate() only requires each mem_channel_latency_cycles entry to be >= 1. The comment now states the precondition (it cannot underflow while every channel's read latency is at least line_beats). The missing validation is a source item, not a comment item.
+- `sim/include/gpu_sim/timing/dramsim3_memory.h`: dramsim3_write_commit_latency_tck now only pads write_ack_queue_capacity_, because acks release when the line's last chunk is accepted. Comments that described a commit-latency countdown window were false and are corrected. Whether to keep the knob is backlog SX-04 (source work, not mine).
+
+## sim_stats_config
+
+- `sim/include/gpu_sim/config.h`: SimConfig::rr_launch_phase quotes the sm_top harness launch landing at (2052 + image words + 6 x launched warps + the TMEM zero sweep) cycles after reset; I could not find that formula in rtl/tb/sm_top_harness or tests/common, so it is left unverified (per-field prose, not shortened).
+- `sim/include/gpu_sim/config.h`: tensor_array_dim still says '(fixed 16 in v1: square tiles only)', which matches validate()'s error string literal ('must be 16 in v1'); I left it because the string cannot change in a comment-only pass. Whether 'v1' counts as acceptable spec versioning vocabulary is the owner's call.
+
+## sim_runner
+
+- `runner/src/main.cpp`: The usage text (backlog 5.5) still omits --issue-boundary-trace, --memory-backend and the config keys, and hard-codes '1-8'. It is a string literal, so it was left unchanged as instructed; fixing it is a code change.
+
+## sim_rest_b
+
+- `sim/include/gpu_sim/timing/reg.h`: The checker counts the words 'synthesis analog' in the removed current_mut() comment as a tool-read tag (its regex matches 'synthesis <word>'). To keep that tag in place I kept a short current_mut() note before next() that contains the phrase and points to resources/timing_discipline.md § State primitives. The orchestrator may want the checker's synthesis-pragma regex tightened.
+- `sim/include/gpu_sim/timing/panic_controller.h`: The func_model_ member is unused (backlog SS-08). That is a code change, which this comment-only pass does not cover, so it is left as is.

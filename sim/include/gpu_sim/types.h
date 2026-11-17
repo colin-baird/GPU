@@ -20,8 +20,8 @@ static constexpr uint32_t NUM_REGS = 32;
 // Tensor Memory (TMEM) column count == warp size: TMEM column c always maps
 // 1:1 to GPRF/SMEM lane c for every TMEM<->GPRF/SMEM movement (spec sec 7.1).
 static constexpr uint32_t TMEM_BANKS = 32;
-// Weight-stationary systolic array dimension: K = M = N = this value in v1
-// (square 16x16x16 tile matmuls only, spec sec 2.2).
+// Weight-stationary systolic array dimension: K = M = N = this value (square 16x16x16
+// tile matmuls only, spec sec 2.2).
 static constexpr uint32_t TENSOR_ARRAY_DIM = 16;
 
 using WarpData = std::array<Word, WARP_SIZE>;
@@ -62,9 +62,9 @@ enum class InstructionType : uint8_t {
     TMEM_LOAD,      // tmem[row] <- 32 SMEM words at gpr[rs1] (custom-2 funct3=0x3)
     TMEM_READ,      // gpr_lane_c[rd] <- tmem[row][c] for all lanes (custom-0 funct3=0x2)
     TMEM_ZERO,      // tmem[row][*] <- 0 (custom-0 funct3=0x3)
-    TWAIT,          // stall issuing warp until outstanding-tensor counter <= imm (custom-0 funct3=0x4)
-    SETRPC,         // arm the reconvergence PC (rpc = pc + B-imm); no stack push (custom-0 funct3=0x5)
-    JOIN,           // pop the divergence stack: switch to parked path or reconverge (custom-0 funct3=0x6)
+    TWAIT,          // hold the warp until outstanding-tensor count <= imm (custom-0 funct3=0x4)
+    SETRPC,         // arm the reconvergence PC at pc + B-imm (custom-0 funct3=0x5)
+    JOIN,           // pop the divergence stack: switch or reconverge (custom-0 funct3=0x6)
     ECALL,
     EBREAK,
     CSR,
@@ -78,13 +78,10 @@ enum class InstructionType : uint8_t {
     INVALID
 };
 
-// Control-flow outcome of an instruction with respect to the per-warp active
-// mask and divergence stack (spec sec 2.6). Carried on TraceEvent so the timing
-// model can drive the same push/redirect/merge the functional model
-// resolved at execute time. NONE for every non-control instruction, for
-// unconditional JAL/JALR (their redirect rides the existing branch_taken /
-// branch_target fields, unchanged), and for SETRPC (which only arms the pending
-// reconvergence PC — no stack effect, no redirect).
+// Control-flow outcome against the warp's active mask and divergence stack (spec sec 2.6),
+// carried on TraceEvent so the timing model replays the push / redirect / merge the
+// functional model resolved. NONE for non-control instructions, for JAL/JALR (their redirect
+// uses branch_taken / branch_target) and for SETRPC, which only arms the reconvergence PC.
 enum class DivergenceOutcome : uint8_t {
     UNIFORM_BRANCH,   // conditional branch: all active lanes agreed (no stack change)
     DIVERGE_PUSH,     // conditional branch split: entry pushed, active mask narrowed

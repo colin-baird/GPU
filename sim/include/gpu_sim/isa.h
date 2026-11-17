@@ -24,103 +24,62 @@ static constexpr uint32_t OP_TLOOKUP  = 0b0101011;  // custom-1
 static constexpr uint32_t OP_SHLD     = 0b1011011;  // custom-2 (SHLD: shared-memory load)
 static constexpr uint32_t OP_SHST     = 0b1111011;  // custom-3 (SHST: shared-memory store)
 
-// custom-0 (OP_TENSOR) funct3 variants (spec sec 2.2 / 2.2.1). All five are
-// I-type. funct3 values 0x5-0x7 are reserved and decode as INVALID.
-// TMMA.LO/HI: rs1 = activation SMEM byte base (a_base); the rd FIELD (not a
-// GPRF write) is read as the weight SMEM byte base (b_base) via decode's
-// rd-field-source mux (spec sec 4.4); imm12 is the TMEM base row. LO writes
-// output columns 0-15, HI writes columns 16-31.
+// custom-0 (OP_TENSOR) funct3 (spec sec 2.2, 2.2.1, 2.6). Every form is I-type except
+// SETRPC (B-type); funct3 0x7 decodes as INVALID.
+// TMMA.LO/HI: rs1 = activation SMEM byte base; the rd field is read as the weight SMEM byte
+// base, not written (spec sec 4.4); imm12 = TMEM row. LO writes output columns 0-15, HI 16-31.
 static constexpr uint32_t FUNCT3_TMMA_LO = 0x0;
 static constexpr uint32_t FUNCT3_TMMA_HI = 0x1;
-// TMEMRD rd, imm12: gpr_lane_c[rd] <- tmem[imm12][c] for c in 0..31 (real GPRF
-// write, executes on ALU).
+// TMEMRD rd, imm12: rd of lane c <- tmem[imm12][c]; executes on the ALU.
 static constexpr uint32_t FUNCT3_TMEMRD  = 0x2;
-// TMEMZ imm12: tmem[imm12][c] <- 0 for c in 0..31 (full-row overwrite, rides
-// the tensor orchestrator FIFO).
+// TMEMZ imm12: zero TMEM row imm12; rides the tensor orchestrator FIFO.
 static constexpr uint32_t FUNCT3_TMEMZ   = 0x3;
-// TWAIT imm12: issuing warp stalls while its outstanding-tensor counter is >
-// imm12, and issues once it is <= imm12. imm12 is an unsigned 12-bit wait
-// threshold (wait_group(N)); imm12 == 0 is the full-drain case. Consumed at
-// issue like BARRIER, never dispatched.
+// TWAIT imm12: hold the warp while its outstanding-tensor count exceeds the unsigned
+// imm12 (0 = full drain). Consumed at issue, never dispatched.
 static constexpr uint32_t FUNCT3_TWAIT   = 0x4;
-// SETRPC/JOIN: warp-divergence reconvergence control (spec sec 2.6). These are
-// control-flow, not tensor ops, but occupy the free custom-0 funct3 slots
-// (0x5/0x6) because the decoder pattern and B-immediate extraction already
-// exist here. SETRPC is B-type (rs1=rs2=x0, B-imm = signed byte offset to the
-// reconvergence PC); JOIN is I-type (rd=rs1=x0, imm=0, no operands). funct3 0x7
-// remains reserved/illegal.
+// SETRPC (B-type, rs1 = rs2 = x0): arm the reconvergence PC at pc + B-imm (spec sec 2.6).
+// JOIN (rd = rs1 = x0, imm = 0): pop the divergence stack (spec sec 2.6).
 static constexpr uint32_t FUNCT3_SETRPC  = 0x5;
 static constexpr uint32_t FUNCT3_JOIN    = 0x6;
 
-// custom-1 (OP_TLOOKUP) funct3 variants (spec sec 2.3). funct3 = 0x0 is the raw
-// table read (legacy TLOOKUP: rd <- table[rs1 + imm12], function ID 0 for the
-// SFU per-function stats).
-// funct3 = 0x1 is the unified PWL SFU: SFU rd, rs1, imm12 with imm12[3:0] the
-// function ID selecting one of 16 host-loaded descriptors; imm12[11:4] must be
-// zero (nonzero decodes as INVALID). Both route to ExecUnit::SFU. funct3
-// 0x2-0x7 are reserved and decode as INVALID.
+// custom-1 (OP_TLOOKUP) funct3 (spec sec 2.3). Both forms route to ExecUnit::SFU; funct3
+// 0x2-0x7 decode as INVALID. TLOOKUP_RAW: rd <- table[rs1 + imm12], counted as SFU
+// function 0. SFU: rd <- f(rs1) for function ID imm12[3:0], one of 16 host-loaded
+// descriptors; nonzero imm12[11:4] decodes as INVALID.
 static constexpr uint32_t FUNCT3_TLOOKUP_RAW = 0x0;
 static constexpr uint32_t FUNCT3_SFU         = 0x1;
 
-// custom-2 (OP_SHLD) / custom-3 (OP_SHST) funct3. The 32-bit word width
-// (FUNCT3_SHW = 0x2) is the shared-memory access; other funct3 values decode as
-// INVALID and are reserved for future sub-word access widths. SHLD is an I-type
-// encoding (imm_i, rs1 -> rd); SHST is an S-type encoding (imm_s, rs1, rs2).
-// Effective address is a byte address (rs1 + imm), required to be 4-byte aligned.
+// custom-2 (OP_SHLD) / custom-3 (OP_SHST) 32-bit shared-memory word access (spec sec 2.4):
+// SHLD is I-type (rd <- smem[rs1 + imm_i]), SHST S-type (smem[rs1 + imm_s] <- rs2), on a
+// byte address whose low two bits are masked. SHW is the only custom-3 form: every other
+// custom-3 funct3 decodes as INVALID. All eight custom-2 funct3 values are allocated.
 static constexpr uint32_t FUNCT3_SHW = 0x2;
 
-// custom-2 (OP_SHLD) funct3 = 0x3: TMEMLD rs1, imm12.
-// tmem[imm12][c] <- smem_word(gpr[rs1] + 4*c) for c in 0..31 — a
-// single full-bandwidth 32-word SMEM burst, overwriting TMEM row imm12.
-// Unlike SHLD, the immediate is NOT added to the address: rs1 alone is the
-// SMEM byte base, and imm12 is entirely consumed by the TMEM row index.
-// Routes to ExecUnit::TENSOR (never touches the AGU/LDST path) and rides the
-// tensor orchestrator FIFO. The corresponding custom-3 funct3 = 0x3 slot
-// has no replacement — there is no TMEM->SMEM store path — and decodes as
-// reserved/illegal.
+// TMEMLD rs1, imm12 (custom-2, spec sec 2.2.1): tmem[imm12][c] <- smem_word(rs1 + 4*c), one
+// 32-word burst. imm12 is the TMEM row only, never added to the address. Routes to
+// ExecUnit::TENSOR and rides the tensor orchestrator FIFO.
 static constexpr uint32_t FUNCT3_TMEMLD = 0x3;
 
-// custom-2 (OP_SHLD) funct3 = 0x0: BARRIER, the all-warp synchronization
-// primitive that pairs with the shared-memory scratchpad. No operands, no GPRF
-// or memory effect (functionally a no-op like FENCE); it is purely an issue-stage
-// gate in the warp scheduler. Sharing the SHLD opcode keeps "sync" in the
-// scratchpad opcode space.
+// BARRIER (custom-2, spec sec 2.5): all-warp synchronization. No operands and no
+// architectural effect; an issue-stage gate only.
 static constexpr uint32_t FUNCT3_BARRIER = 0x0;
 
-// custom-2 (OP_SHLD) funct3 = 0x1: TMEMBASE imm12, the per-warp TMEM base
-// register write (spec sec 2.2). Immediate-only (rs1/rd ignored), no GPRF or
-// memory effect: it latches imm12 (12-bit) as the issuing warp's TMEM base, and
-// every subsequent TMEM row reference resolves to (base + row_imm) & 0xFFF.
-// Consumed at issue like BARRIER/TWAIT (never dispatched to an execution unit),
-// but unlike TWAIT it has no scan-time gate and unlike BARRIER it does not park
-// the warp.
+// TMEMBASE imm12 (custom-2, spec sec 2.2): set the warp's TMEM base; later TMEM rows
+// resolve to (base + row_imm) & 0xFFF. Consumed at issue with no scan-time gate and no park.
 static constexpr uint32_t FUNCT3_TMEMBASE = 0x1;
 
-// custom-2 (OP_SHLD) funct3 = 0x4/0x5/0x6: the asynchronous copy-engine ops
-// (global -> SMEM 2D-strided operand staging). All three are warp-uniform
-// (full active mask required; operands taken from lane 0).
-//   CPASYNC rs1, rs2 (S-type, imm12 reserved 0): enqueue one 2D copy
-//     descriptor. rs1 = global source base G, rs2 = SMEM destination base D;
-//     the shape {S, R, L, mode} is snapshotted from the issuing warp's CPSHAPE
-//     state. Routes to ExecUnit::COPY.
-//   CPSHAPE rs1, rs2 (S-type, imm12 reserved 0): set the per-warp copy shape.
-//     rs1 = global row stride S in bytes, rs2 = the packed shape word (see
-//     COPY_SHAPE_* below). Set-once-per-configuration state in the TMEMBASE
-//     mould, but register-operand; runs on the ALU with no writeback.
-//   CPWAIT imm12 (I-type): wait_group on the issuing warp's outstanding-copy
-//     counter — the warp is held while the counter is > imm12 (zero-extended);
-//     imm12 == 0 is the full drain. Issue-consumed exactly like TWAIT.
+// Copy-engine ops (custom-2, spec sec 2.7); warp-uniform, operands from lane 0.
+//   CPASYNC rs1, rs2 (S-type, imm12 = 0): enqueue a copy from global base rs1 to SMEM base
+//     rs2 with the warp's current shape. Routes to ExecUnit::COPY.
+//   CPSHAPE rs1, rs2 (S-type, imm12 = 0): set the warp's shape: row stride S = rs1 bytes,
+//     rs2 = the COPY_SHAPE_* packed word. Runs on the ALU with no writeback.
+//   CPWAIT imm12: hold the warp while its outstanding-copy count exceeds the unsigned imm12.
 static constexpr uint32_t FUNCT3_CPASYNC = 0x4;
 static constexpr uint32_t FUNCT3_CPSHAPE = 0x5;
 static constexpr uint32_t FUNCT3_CPWAIT  = 0x6;
 
-// custom-2 (OP_SHLD) funct3 = 0x7: GBARRIER, the grid-wide synchronization
-// primitive that joins every SM of a multi-SM launch. Canonical form
-// `rd = x0, rs1 = x0, imm = 0`: no operands, no result, no architectural
-// register effect — like BARRIER it is a functional no-op whose whole meaning
-// is the issue-stage park and the machine-level release. Warp-uniform (a
-// partial active mask panics) and issue-consumed on ExecUnit::SYSTEM. This is
-// the last free custom-2 slot; the opcode group is now fully allocated.
+// GBARRIER (custom-2, rd = rs1 = x0, imm = 0): barrier across every SM of a launch (spec
+// sec 4.9.1). Warp-uniform, no architectural effect, issue-consumed on ExecUnit::SYSTEM.
 static constexpr uint32_t FUNCT3_GBARRIER = 0x7;
 
 // CPSHAPE packed-shape word layout (the rs2 operand): bits [15:0] row_bytes L,
@@ -133,31 +92,19 @@ static constexpr uint32_t COPY_SHAPE_ROWS_MASK       = 0xFFFu;
 static constexpr uint32_t COPY_SHAPE_MODE_SHIFT      = 28;
 static constexpr uint32_t COPY_SHAPE_MODE_MASK       = 0xFu;
 
-// The {R, L, mode} triple a CPSHAPE rs2 word carries. The stride S is the
-// separate rs1 operand and is deliberately NOT part of the packed word.
+// The {R, L, mode} triple a CPSHAPE rs2 word carries. The stride S is CPSHAPE's rs1
+// operand, not part of this word.
 struct CopyShapeFields {
     uint32_t rows = 0;
     uint32_t row_bytes = 0;
     uint32_t mode = 0;
 };
 
-// Pack / unpack the CPSHAPE rs2 word, in terms of the COPY_SHAPE_* constants
-// above. The SINGLE simulator-side statement of the field layout -- the
-// functional model's CPSHAPE unpack and CPASYNC descriptor publish, the timing
-// engine's accept(), and the tests all route through these, so those four
-// cannot drift apart.
-//
-// The kernel-side GPU_CP_SHAPE_PACK macro (kernel_cc/include/gpu.h) is a
-// SECOND, independent statement of the same layout and must stay that way:
-// kernel_cc sources are compiled by riscv-gcc for the device and cannot
-// include simulator headers. The two must agree by hand. What catches a
-// divergence is the test suite driving REAL encodings end to end -- the
-// hand-written packed literals in
-// tests/synthetic/copy_engine_smoke/copy_engine_smoke_kernel.S (0x00040040 =
-// 4x64 LINEAR, 0x10100010 = 16x16 TILE), whose destination bytes the smoke
-// bench checks, plus test_copy_functional.cpp's descriptor decode tests, which
-// run CPSHAPE/CPASYNC through the functional model and pin the resolved
-// {G, D, S, packed shape} the timing engine consumes.
+// Pack / unpack the CPSHAPE rs2 word: the simulator's one statement of the layout, used by
+// the functional model, CopyEngine and the tests. GPU_CP_SHAPE_PACK (kernel_cc/include/gpu.h)
+// restates it for the device and must agree by hand; the packed literals in
+// tests/synthetic/copy_engine_smoke/copy_engine_smoke_kernel.S and the descriptor tests in
+// test_copy_functional.cpp catch a divergence.
 inline uint32_t pack_copy_shape(uint32_t rows, uint32_t row_bytes,
                                 uint32_t mode) {
     return ((mode & COPY_SHAPE_MODE_MASK) << COPY_SHAPE_MODE_SHIFT) |
@@ -174,10 +121,9 @@ inline CopyShapeFields unpack_copy_shape(uint32_t packed) {
     return fields;
 }
 
-// Copy destination modes. LINEAR packs the descriptor's rows contiguously at
-// the destination; TILE scatters them into the spec sec 2.7 (sec 2.2-swizzled) grouped
-// tile layout (see copy_tile_dest_addr below). Every other mode value is
-// reserved and panics PANIC_COPY_DESC at the consuming CPASYNC.
+// Copy destination modes (spec sec 2.7.2). LINEAR packs the rows contiguously; TILE
+// scatters them into the swizzled grouped tile layout of copy_tile_dest_addr(). Every other
+// mode is reserved and panics PANIC_COPY_DESC at the consuming CPASYNC.
 static constexpr uint32_t COPY_MODE_LINEAR = 0x0;
 static constexpr uint32_t COPY_MODE_TILE   = 0x1;
 
@@ -232,71 +178,41 @@ static constexpr uint32_t FUNCT3_CSRRW  = 0x1;
 static constexpr uint32_t FUNCT3_CSRRS  = 0x2;
 static constexpr uint32_t FUNCT3_CSRRC  = 0x3;
 
-// Hardware-defined panic cause codes (spec sec 4.8.3) latched by the functional
-// model via latch_panic(). 0x2 is the pre-existing illegal-instruction cause;
-// 0x3-0x6 are the warp-divergence runtime asserts (spec sec 2.6). EBREAK carries
-// an arbitrary software cause from r31 and does not use these.
+// Hardware-defined panic cause codes (spec sec 4.8.3) latched by the functional model via
+// latch_panic(); 0x3-0x6 are the divergence asserts (spec sec 2.6). EBREAK instead carries a
+// software cause from r31.
 static constexpr uint32_t PANIC_ILLEGAL_INSTR      = 0x2;
 static constexpr uint32_t PANIC_PARTIAL_MASK_OP    = 0x3;  // uniform-only op under partial mask
-static constexpr uint32_t PANIC_NONUNIFORM_JUMP    = 0x4;  // JALR targets differ across active lanes
+static constexpr uint32_t PANIC_NONUNIFORM_JUMP    = 0x4;  // JALR targets differ by active lane
 static constexpr uint32_t PANIC_DIV_STACK_OVERFLOW = 0x5;  // divergent branch past depth
 static constexpr uint32_t PANIC_DIVERGENT_NO_RPC   = 0x6;  // divergent branch with no armed SETRPC
 static constexpr uint32_t PANIC_MEM_OOB            = 0x7;  // data load/store address out of bounds
-static constexpr uint32_t PANIC_FETCH_OOB          = 0x8;  // runaway PC: instruction fetch out of bounds
-static constexpr uint32_t PANIC_MISALIGNED         = 0x9;  // misaligned data address or control-flow target
-// TMMA/TMEMLD operand base not bank-row aligned (spec sec 4.6.1 operand
-// contract). Distinct from PANIC_MISALIGNED, which is about word alignment on
-// the ordinary data path: this is the tensor streamer's fill-length contract,
-// and the required alignment is shared_mem_banks*4 bytes, not 4.
+static constexpr uint32_t PANIC_FETCH_OOB          = 0x8;  // runaway PC: fetch out of bounds
+static constexpr uint32_t PANIC_MISALIGNED         = 0x9;  // misaligned data or control-flow target
+// TMMA/TMEMLD SMEM operand base not aligned to a bank row of shared_mem_banks*4 bytes
+// (spec sec 4.6.1).
 static constexpr uint32_t PANIC_TENSOR_OPERAND_ALIGN = 0xA;
-// CPASYNC descriptor legality violation: a shape/base combination the copy
-// engine's fixed-function address generator cannot express (R < 1; L < 4 or
-// L % 4 != 0; S % 4 != 0; G % 4 != 0; LINEAR D % 4 != 0; TILE L % 16 != 0 or
-// D % 256 != 0; a reserved mode value). Distinct from PANIC_MISALIGNED, which
-// is the ordinary data path's natural-alignment rule: this is the engine's
-// descriptor contract, checked at issue before any byte is copied.
+// CPASYNC descriptor the copy engine cannot express (spec sec 2.7.2), checked at issue before
+// any byte moves: R < 1; L < 4 or L % 4 != 0; S, G or LINEAR D not 4-byte aligned; TILE
+// L % 16 != 0 or D % 256 != 0; a reserved mode; a row spanning more than
+// copy_engine_max_inflight lines.
 static constexpr uint32_t PANIC_COPY_DESC = 0xB;
 
-// Intra-tile XOR row swizzle for TMMA operand tiles (spec sec 2.2). Logical
-// tile row r (0..15) of the 16x16 INT8 operand tile at `base` is stored at
-// 16-byte chunk
-//     chunk(r, T) = (r & 8) | ((r & 7) ^ T),   T = (base >> 8) & 7
-// (equivalently r ^ T, since T has no bit 3). The permutation is a bijection
-// on 0..15 for every T and keeps the tile CONTIGUOUS (its 256 B span and the
-// streamer's fixed two-bank-row fill are unchanged); it only reorders rows
-// within the two 128-B halves. Purpose: the 8 tiles of one cooperative
-// staging pass sit at consecutive 256-B slots (T = 0..7), so XOR-ing the row
-// by T spreads one matrix row's 8 within-tile destinations across all 8 bank
-// quads -- staging writes go from 8-way bank conflict to conflict-free. For a
-// 256-B-aligned base this reduces to addr ^= (addr >> 4) & 0x70 on the
-// unswizzled byte address (the kernel-side gpu_tile_swz identity in
-// kernel_cc/include/gpu.h).
+// Intra-tile XOR row swizzle for TMMA operand tiles (spec sec 2.2): logical row r of the
+// 16x16 INT8 tile at `base` lives at 16-byte chunk (r & 8) | ((r & 7) ^ T), T = (base >> 8) & 7.
+// The tile stays a contiguous 256 B; the 8 tiles of one staging pass (T = 0..7) spread one
+// matrix row across all 8 bank quads. For a 256-B-aligned base this equals
+// addr ^= (addr >> 4) & 0x70 (gpu_tile_swz in kernel_cc/include/gpu.h).
 inline uint32_t tensor_tile_row_addr(uint32_t base, uint32_t row) {
     const uint32_t t = (base >> 8) & 7u;
     return base + (((row & 8u) | ((row & 7u) ^ t)) << 4);
 }
 
-// Destination byte address of source element (row, col) of a TILE-mode copy
-// descriptor (the async copy engine, spec sec 2.7; swizzle per sec 2.2). Closed form, and
-// the SINGLE definition shared by the functional model, the engine's RTL
-// address generator, and the tests -- they cannot drift. That claim is
-// ENFORCED, not merely asserted: copy_engine_smoke_bench
-// (tests/synthetic/copy_engine_smoke/) walks the full descriptor extent and
-// requires this function and its own independent restatement of the spec
-// sec 2.7.2 closed form to agree on every (row, col).
-//
-// Step 1 is the plain row-major GROUPED address: 16-byte chunk c = col >> 4 of
-// row r lands in within-tile row (r & 15) of the c-th 256-B tile slot of group
-// (r >> 4), where a group is the (row_bytes/16) tile slots covering one band of
-// 16 source rows:
-//     d = dest_base + (r >> 4)*(L/16)*256 + (c)*256 + ((r & 15) << 4) + (col & 15)
-// Step 2 applies the self-keyed intra-tile XOR row swizzle
-//     d ^= (d >> 4) & 0x70
-// which is exactly tensor_tile_row_addr() expressed on the unswizzled byte
-// address (valid because a TILE descriptor's destination base is required to
-// be 256-B tile-slot aligned -- PANIC_COPY_DESC otherwise). The XOR is a
-// per-tile bijection, so the copy writes each tile's 256 bytes exactly once
-// and every 16-B chunk of one source row lands on a distinct bank quad.
+// Destination byte address of source element (row, col) of a TILE-mode copy (spec sec 2.7.2):
+// the row-major grouped address (each band of 16 rows fills row_bytes/16 tile slots of 256 B)
+// under the intra-tile swizzle, which is tensor_tile_row_addr() for the 256-B-aligned base
+// PANIC_COPY_DESC enforces. Shared by the functional model and the tests;
+// copy_engine_smoke_bench checks it against its own restatement of the spec closed form.
 inline uint32_t copy_tile_dest_addr(uint32_t dest_base, uint32_t row_bytes,
                                     uint32_t row, uint32_t col) {
     const uint32_t d = dest_base + (row >> 4) * (row_bytes / 16u) * 256u +
@@ -304,17 +220,10 @@ inline uint32_t copy_tile_dest_addr(uint32_t dest_base, uint32_t row_bytes,
     return d ^ ((d >> 4) & 0x70u);
 }
 
-// Aligned cache lines one copy-descriptor ROW spans (spec sec 4.6.2):
-// ceil((offset_in_line + row_bytes) / line_size), where
-// offset_in_line = row_src mod line_size. An unaligned row start is what makes
-// an extent of one line's worth cost two reads.
-//
-// The SINGLE definition, for the same reason copy_tile_dest_addr() above is
-// one: the timing model's row walker sizes a row's covering reads with it, and
-// the issue-stage legality gate bounds a row against the line-buffer file with
-// it (spec sec 2.7.2, "a row fits the line-buffer file"), so the two cannot
-// disagree about what a row costs. Zero-length inputs span nothing -- an
-// illegal descriptor the gate rejects before any walker sees it.
+// Aligned cache lines one copy-descriptor row spans (spec sec 4.6.2):
+// ceil((row_src mod line_size + row_bytes) / line_size), and 0 for zero-length inputs.
+// CopyEngine's row walker and the functional model's CPASYNC legality check (spec sec 2.7.2)
+// both use it, so they cost a row identically.
 inline uint32_t copy_row_lines(uint32_t row_src, uint32_t row_bytes,
                                uint32_t line_size_bytes) {
     if (line_size_bytes == 0 || row_bytes == 0) return 0;

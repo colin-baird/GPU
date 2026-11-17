@@ -87,7 +87,10 @@ Current measured numbers, bottleneck rankings, standing caveats, and the registe
                                #   (gpt2_model.py, gpt2_generate.py, gpt2_prefill_ref.py), sfu_tablegen.py,
                                #   the timing-naming lint and signal-diagram extractors/renderer,
                                #   quartus_compare.py (fit-report census/diff for the shelved Quartus flow)
-                               #   issue_stream_diff.py (the sim-vs-RTL issue/writeback stream comparator)
+                               #   issue_stream_diff.py (the sim-vs-RTL issue/writeback stream comparator),
+                               #   the comment tools (check_comment_only.py, the history / budget / reference
+                               #   lints), check_sim_rtl_constants.py (sim timing constants vs the RTL packages),
+                               #   rtl_equiv.sh (Yosys equivalence of one RTL unit against a git ref)
 /rtl/                          # Synthesizable SystemVerilog SM — governed by rtl/CLAUDE.md (rtl/AGENTS.md
                                #   is a symlink); per-unit status in resources/project_status.md
 /resources/                    # All design and simulator documentation (see Key References)

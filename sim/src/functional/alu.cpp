@@ -88,9 +88,7 @@ std::array<std::array<int32_t, TENSOR_ARRAY_DIM>, TENSOR_ARRAY_DIM> execute_tmma
 
     for (uint32_t i = 0; i < TENSOR_ARRAY_DIM; ++i) {
         for (uint32_t j = 0; j < TENSOR_ARRAY_DIM; ++j) {
-            // Accumulate in uint32_t to avoid signed-overflow UB. Two's-
-            // complement wraparound is defined for unsigned types (mirrors the
-            // old execute_vdot8's wrap style).
+            // Accumulate in uint32_t so the INT32 wrap is defined.
             uint32_t sum = 0;
             for (uint32_t k = 0; k < TENSOR_ARRAY_DIM; ++k) {
                 int32_t product = static_cast<int32_t>(a[i][k]) * static_cast<int32_t>(b[k][j]);

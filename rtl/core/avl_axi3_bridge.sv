@@ -1,139 +1,59 @@
-// avl_axi3_bridge — the per-channel Avalon→AXI3 protocol adapter with clock
-// domain crossing (spec §5.6.2): the seam between one downstream channel
-// plane of `mem_port_splitter` (§6.8, the SM's clock domain) and one HBM
-// pseudo-channel AXI3 slave port (the F2 target's hardened fabric interface,
-// `resources/aws_f2_target.md`), in the AXI port's own clock domain.
+// avl_axi3_bridge — one channel's Avalon-MM to AXI3 adapter with clock-domain crossing: the
+// seam between a mem_port_splitter channel plane (clk) and one HBM pseudo-channel AXI3 port
+// (axi_clk).
 //
-// SIM COUNTERPART: the timing model's `HbmF2Channel` (`sim/src/timing/
-// hbm_f2.cpp`, behind `memory_backend = hbm_f2`) mirrors this module's
-// contract points — the crossing depths, the RAW ring released at BRESP, the
-// slice map, and `fifo_async`'s destination-cycle arithmetic at the SM:AXI
-// clock ratio — so the bridge's latency is a shared schedule, not a
-// divergence. The module's reference remains the documented contract below,
-// exercised by the tb/mem_common AXI3 slave model, which is written from the
-// AXI3 ordering rules and never from observed DUT behavior; the composed
-// RTL gates compare memory images, and the cycle comparison against the
-// Verilated CL core runs the sim's `axi_fixed` fabric twin of that slave.
+// Spec: §5.6.2 (contract points A-I1..A-I7, the slice map, error observability), §5.6.1 (the
+// Avalon face), §6.8 (the splitter above), §6.6 (the reset quiesce).
+// Sim mirror: HbmF2Channel (sim/src/timing/hbm_f2.cpp, memory_backend = hbm_f2).
 //
-// ---------------------------------------------------------------------
-// THE CONTRACT POINTS (spec §5.6.2)
+// Ports:
+//   avl_* in, avl_waitrequest out: Avalon slave, clk domain; avl_waitrequest is COMBINATIONAL
+//     backward to the splitter's channel skid (high = command refused, hold it).
+//   avl_readdatavalid/avl_readdata, wr_complete, idle, axi_err_q: REGISTERED forward, clk
+//     domain; the splitter accepts every beat and pulse unconditionally.
+//   slice_base: quasi-static; the CSR plane changes it only while idle with no command
+//     presented, so it is read in the clk domain with no synchronizer.
+//   axi_*: AXI3 master, axi_clk domain; driven only by async-FIFO heads and constants.
 //
-//   A-I1 — SAME-ADDRESS READ-AFTER-WRITE HOLD (the load-bearing one).
-//        §5.4's store→load guarantee rested on the f2h_sdram port's
-//        within-port same-address ordering; AXI3 promises NOTHING between a
-//        read and a prior write — an AR may pass an uncompleted AW/W. The
-//        bridge therefore refuses (holds `avl_waitrequest` against) a read
-//        command whose LINE address matches any outstanding write: admitted
-//        at this face, BRESP not yet returned. The bookkeeping is an
-//        in-order ring of line tags bounded by MAX_OUTSTANDING_WR — the
-//        same shape as the DRAMSim3 backend's §5.6.1 read hold, and popped
-//        strictly in order because BRESPs on one ID return in AW order.
-//        The hold is ADDRESS-COMPARED, not any-outstanding-write: the
-//        §5.3.2 screen upstream releases a same-line read the moment its
-//        blocking write leaves the SM's write queue, so write-then-read of
-//        one line arrives here back-to-back on every spill reload — the
-//        common case, not the corner.
-//   A-I2 — ONE CONSTANT ID PER PORT, both directions. All reads carry one
-//        ARID and all writes one AWID, so the AXI same-ID rules make R
-//        beats return in AR order and writes complete in AW order — which
-//        is what the splitter's I1 (per-channel returns already in order)
-//        and A-I1's in-order ring rest on. No ID-based reordering exists
-//        anywhere above this seam.
-//   A-I3 — BURST MAPPING. One §5.6.1 line burst is one AXI3 INCR burst of
-//        LINE_BEATS beats at the port's data width (AxLEN = LINE_BEATS-1,
-//        AxSIZE = $clog2(AVL_BE_W)); per-beat Avalon byte enables map 1:1
-//        onto per-beat WSTRB, so every write stays a masked whole-line
-//        burst (§5.3.2). The deployment target runs the HBM controller
-//        with ECC OFF so DM masking keeps partial writes free of
-//        read-modify-write — a board-level litmus at bring-up, with the
-//        same fallback the Avalon attach pre-declared (per-touched-run
-//        bursts, bridge-local).
-//   A-I4 — `wr_complete` IS BRESP. The pulse the splitter's outstanding-
-//        posted-write counter decrements on is a B-channel handshake,
-//        crossed back into the SM domain — the "eventual pulse source"
-//        §6.8's seam note names. Writes remain posted upstream.
-//   A-I5 — GUARANTEED-ACCEPT RESPONSE PATH. RREADY is tied high: the
-//        response crossing is sized to MAX_READ_IDS lines, the ceiling on
-//        beats every outstanding read can produce (§5.3.4 makes read ids
-//        unique while outstanding, and an id is held until its beats reach
-//        the SM), so the FIFO can never overflow and no response
-//        backpressure exists — the splitter's own sizing argument, carried
-//        one seam further down.
-//   A-I6 — THE FAST DOMAIN IS FIFO-TO-REGISTER ONLY. The AXI clock targets
-//        450 MHz; everything in that domain is an async-FIFO port face and
-//        the AXI handshake wires. The RAW ring, the admission gates, the
-//        address remap and every counter live in the SM domain, upstream
-//        of the crossings.
-//   A-I7 — `idle` EXPORT. Nothing outstanding in either direction (read
-//        beats owed, writes un-BRESP'd, a write burst mid-capture). Joins
-//        the same three per-SM drain consumers the splitter's idle feeds
-//        at the soc seam (§6.5 DONE, both §4.9.1 join arms), and it is the
-//        quiesce predicate a control-plane reset must observe first: an
-//        in-flight AXI read on real HBM cannot be abandoned, so reset
-//        waits for the bridge, never the reverse (§6.6).
+// Parameters: SLICE_REMAP = 1 drives {slice_base[avl_address[31]], avl_address[28:0]} and
+// assumes the splitter selects the channel on avl_address[30:29] (cl_core CH_SEL_LSB; not
+// guarded here); SLICE_REMAP = 0 zero-extends the address (the local harness build).
 //
-// ---------------------------------------------------------------------
-// ADDRESS EXTENSION (spec §6.8's slice map — Track C of the F2 plan)
+// Invariants:
+//   1. A read whose line tag matches an outstanding write (admitted here, BRESP not yet
+//      crossed back) is held at avl_waitrequest (A-I1).
+//   2. One constant ID per direction, so R returns in AR order and B in AW order (A-I2).
+//   3. One line burst is one AXI3 INCR burst of LINE_BEATS beats; byte enables map 1:1 onto
+//      WSTRB (A-I3).
+//   4. wr_complete pulses once per BRESP, crossed into the clk domain (A-I4).
+//   5. RREADY and BREADY are tied high; neither response crossing can overflow (A-I5).
+//   6. The axi_clk domain holds only FIFO port faces and AXI handshake wires (A-I6).
+//   7. idle is the registered, one-clk-late view of: no read beat owed, no write un-BRESP'd,
+//      no write burst mid-capture (A-I7).
+//   8. Both domains reset together; a live reset waits for idle, and this module does not
+//      defend against a one-sided or mid-flight reset.
 //
-// The SM names 32-bit addresses; the HBM space is AXI_ADDR_W-bit (34 on the
-// 16 GB target). With SLICE_REMAP = 1 the bridge extends each command:
-//
-//     axi_addr = { slice_base[avl_address[31]], avl_address[28:0] }
-//
-// — the two 512 MB halves this channel carries (the splitter routed
-// avl_address[30:29]; avl_address[31] selects the half) each placed at a
-// host-programmed PC-slice base. `slice_base` is QUASI-STATIC: it may
-// change only while `idle` is high and no command is presented (the CSR
-// plane's write gate owes this), so it crosses no domain and needs no
-// synchronizer — it is consumed only in the SM domain, at command
-// acceptance. With SLICE_REMAP = 0 the address is zero-extended unchanged —
-// the local-harness build, where CH_SEL_LSB sits low and bits [30:29] vary
-// within one channel.
-//
-// ---------------------------------------------------------------------
-// BY-CONSTRUCTION LEGALITIES (unguarded; inherited from the upstream master
-// through the splitter's channel face, checked in the TB):
-//   - The upstream master holds address/burstcount constant across a write
-//     burst, issues no command mid-burst on this channel, and never
-//     asserts read and write together.
-//   - Every command's burstcount is LINE_BEATS (the §5.6.1 line burst);
-//     `avl_burstcount` is otherwise unread.
-//   - At most MAX_READ_IDS reads are outstanding (§5.3.4), so the AR
-//     crossing backpressures only transiently and the response crossing
-//     never fills (A-I5).
-//   - The AXI slave returns exactly LINE_BEATS R beats per AR, in order on
-//     the one ID, and one B per AW (the AXI3 contract; the port's RLAST is
-//     consumed by the TB monitor, not by logic here).
-//
-// RESET POSTURE. The two domains reset together at bring-up (the
-// fifo_async contract). A LIVE reset must be gated on `idle` by the
-// control plane (A-I7): this module does not defend against a one-sided
-// or mid-flight reset, exactly as `mem_bus_wrapper` does not.
-//
-// ERROR OBSERVABILITY. RRESP/BRESP error codes are not part of any
-// architectural contract (§5.6.2 treats a completed handshake as the
-// completion); a nonzero response latches a sticky flag, synchronized into
-// the SM domain as `axi_err_q`, for the CSR plane to expose at bring-up.
+// Assumed, not guarded: address and burstcount are held across a write burst, no command
+// starts mid-burst, read and write are never asserted together, every burstcount is
+// LINE_BEATS, at most MAX_READ_IDS reads are outstanding (§5.3.4), and the slave returns
+// LINE_BEATS R beats per AR and one B per AW.
 module avl_axi3_bridge #(
-    // AXI address width. 34 covers the 16 GB HBM space; the passthrough
-    // build zero-extends the SM's 32-bit address into it.
+    // 34 covers the 16 GB HBM space.
     parameter int unsigned AXI_ADDR_W = 34,
     parameter int unsigned AXI_ID_W   = 6,
 
-    // 1 = the §6.8 slice remap (requires AXI_ADDR_W == 29 + BASE_W);
-    // 0 = zero-extended passthrough (the local harness build).
+    // 1 = the §5.6.2 slice map; 0 = zero-extended passthrough.
     parameter int unsigned SLICE_REMAP = 1,
 
-    // Must equal the upstream splitter's MAX_OUTSTANDING_WR: its admission
-    // gate is what bounds the RAW ring and the B crossing here.
+    // RAW-ring depth; this module's own write admission gate (wr_block) holds
+    // outstanding writes, and so B-crossing entries, at or below it.
     parameter int unsigned MAX_OUTSTANDING_WR = 16,
 
-    // Response-crossing capacity in LINES (A-I5's guaranteed-accept bound).
+    // Response-crossing capacity in lines (A-I5); guarded >= MAX_READ_IDS.
     parameter int unsigned RESP_FIFO_LINES = lsu_pkg::MAX_READ_IDS,
 
-    // Command-crossing depths (entries). Shallow by design — each may
-    // backpressure through avl_waitrequest; only the response side must be
-    // guaranteed-accept.
+    // Command-crossing depths in entries; a full one backpressures through
+    // avl_waitrequest.
     parameter int unsigned AR_FIFO_DEPTH = 4,
     parameter int unsigned AW_FIFO_DEPTH = 4,
     parameter int unsigned W_FIFO_DEPTH  = 8
@@ -143,10 +63,7 @@ module avl_axi3_bridge #(
     input  logic                              axi_clk,    // AXI port domain
     input  logic                              axi_rst_n,
 
-    // =====================================================================
-    // Upstream Avalon-MM SLAVE (§5.6.1) — the mirror of one
-    // mem_port_splitter downstream channel plane.
-    // =====================================================================
+    // Avalon-MM slave (§5.6.1): one mem_port_splitter channel plane.
     input  logic                              avl_read,
     input  logic                              avl_write,
     input  logic [lsu_pkg::ADDR_W-1:0]        avl_address,
@@ -154,32 +71,26 @@ module avl_axi3_bridge #(
     input  logic [lsu_pkg::AVL_DATA_W-1:0]    avl_writedata,
     input  logic [lsu_pkg::AVL_BE_W-1:0]      avl_byteenable,
 
-    // Backward control out (COMBINATIONAL: producer = this module, consumer
-    // = the splitter's channel skid; asserted = refused, hold the command).
+    // COMBINATIONAL backward: high = command refused, hold it.
     output logic                              avl_waitrequest,
 
-    // Response out (REGISTERED forward, guaranteed-accept upstream).
+    // REGISTERED forward; the upstream accepts every beat.
     output logic                              avl_readdatavalid,
     output logic [lsu_pkg::AVL_DATA_W-1:0]    avl_readdata,
 
-    // Write-completion sideband out (REGISTERED forward): one pulse per
-    // BRESP'd write burst — the splitter's ch_wr_complete input (A-I4).
+    // REGISTERED forward: one pulse per BRESP (A-I4); the splitter's ch_wr_complete.
     output logic                              wr_complete,
 
-    // Drain observable out (REGISTERED level, A-I7 — a flop, because one
-    // consumer crosses it into the AXI domain; see the export site).
+    // REGISTERED level (A-I7); a flop because hbm_port_mux crosses it.
     output logic                              idle,
 
-    // Sticky AXI error observable out (REGISTERED forward, SM domain).
+    // REGISTERED, clk domain: sticky, an RRESP or BRESP of SLVERR/DECERR seen.
     output logic                              axi_err_q,
 
-    // Quasi-static slice map in (SM domain; legal to change only while
-    // idle with no command presented — see ADDRESS EXTENSION).
+    // Quasi-static: changes only while idle with no command presented.
     input  logic [1:0][AXI_ADDR_W-30:0]       slice_base,
 
-    // =====================================================================
-    // Downstream AXI3 MASTER (axi_clk domain; one constant ID, A-I2)
-    // =====================================================================
+    // AXI3 master, axi_clk domain (one constant ID, A-I2).
     output logic                              axi_arvalid,
     input  logic                              axi_arready,
     output logic [AXI_ADDR_W-1:0]             axi_araddr,
@@ -222,12 +133,11 @@ module avl_axi3_bridge #(
     localparam int unsigned BEATS  = lsu_pkg::LINE_BEATS;
     localparam int unsigned BEAT_W = $clog2(BEATS);
 
-    // Line tag: the address above the line offset (§5.3's 128-byte line).
+    // Line tag: the address above the §5.3 line offset.
     localparam int unsigned LINE_SHIFT = $clog2(lsu_pkg::LINE_BYTES);
     localparam int unsigned TAG_W      = ADDR_W - LINE_SHIFT;
 
-    // The slice map's fixed geometry: 512 MB slices, avl_address[28:0]
-    // passed through, avl_address[31] selecting the half (see header).
+    // Slice map geometry: 512 MB slices; avl_address[31] selects the half.
     localparam int unsigned SLICE_PASS_W = 29;
     localparam int unsigned BASE_W       = AXI_ADDR_W - SLICE_PASS_W;
 
@@ -236,21 +146,19 @@ module avl_axi3_bridge #(
                                         ? $clog2(MAX_OUTSTANDING_WR) : 1;
     localparam int unsigned OWR_CNT_W = $clog2(MAX_OUTSTANDING_WR + 1);
 
-    // Crossing depths derived from the architectural bounds (fifo_async
-    // requires powers of two >= 4; both roundings only add slack).
+    // fifo_async needs a power-of-two depth >= 4; rounding up only adds room.
     localparam int unsigned B_DEPTH_MIN  = (MAX_OUTSTANDING_WR < 4)
                                            ? 4 : MAX_OUTSTANDING_WR;
     localparam int unsigned B_FIFO_DEPTH = 2 ** $clog2(B_DEPTH_MIN);
     localparam int unsigned RESP_DEPTH   = 2 ** $clog2(RESP_FIFO_LINES * BEATS);
 
-    // Outstanding read beats: bounded by the response-crossing capacity's
-    // own bound (A-I5), so the counter width is derived from it.
+    // Outstanding read beats never exceed RESP_FIFO_LINES * BEATS (A-I5).
     localparam int unsigned RD_BEATS_W = $clog2(RESP_FIFO_LINES * BEATS + 1);
 
     // W-crossing record: {last, strb, data}.
     localparam int unsigned W_REC_W = 1 + BE_W + DATA_W;
 
-    // Width-pinned constants (apostrophe casts stay in constant contexts).
+    // Width-pinned constants.
     localparam int unsigned BEATS_M1  = BEATS - 1;
     localparam logic [BEAT_W-1:0]     BEAT_ONE  = {{(BEAT_W-1){1'b0}}, 1'b1};
     localparam logic [BEAT_W-1:0]     BEAT_LAST = BEATS_M1[BEAT_W-1:0];
@@ -269,9 +177,7 @@ module avl_axi3_bridge #(
     localparam logic [2:0]  AXSIZE_C  = AXSIZE_I[2:0];
     localparam logic [1:0]  AXBURST_C = 2'b01;   // INCR
 
-    // ---------------------------------------------------------------------
-    // Elaboration guards (the soc_top $error idiom)
-    // ---------------------------------------------------------------------
+    // Elaboration guards.
     localparam int BAD_RESP_LINES = (RESP_FIFO_LINES < lsu_pkg::MAX_READ_IDS)
                                     ? 1 : 0;
     localparam int BAD_OWR   = (MAX_OUTSTANDING_WR < 1) ? 1 : 0;
@@ -283,8 +189,7 @@ module avl_axi3_bridge #(
 
     generate
     if (BAD_RESP_LINES != 0) begin : g_resp_guard
-        // A-I5: the response crossing pushes unguarded; an under-sized FIFO
-        // silently overflows into misattributed fills.
+        // The response crossing pushes unguarded (A-I5).
         $error("avl_axi3_bridge: RESP_FIFO_LINES must be >= MAX_READ_IDS");
     end
     if (BAD_OWR != 0) begin : g_owr_guard
@@ -301,9 +206,7 @@ module avl_axi3_bridge #(
     end
     endgenerate
 
-    // ---------------------------------------------------------------------
-    // Address extension (SM domain, at command acceptance)
-    // ---------------------------------------------------------------------
+    // Address extension (clk domain, at command acceptance).
     logic [AXI_ADDR_W-1:0] axi_cmd_addr;
     generate
     if (SLICE_REMAP != 0) begin : g_remap
@@ -314,15 +217,12 @@ module avl_axi3_bridge #(
             axi_cmd_addr = '0;
             axi_cmd_addr[ADDR_W-1:0] = avl_address;
         end
-        // The slice map is meaningless in a passthrough build.
         logic unused_slice;
         assign unused_slice = ^{slice_base};
     end
     endgenerate
 
-    // ---------------------------------------------------------------------
-    // The RAW ring (A-I1): outstanding write line tags, in AW order
-    // ---------------------------------------------------------------------
+    // RAW ring (A-I1): outstanding write line tags in AW order, popped at BRESP.
     logic [MAX_OUTSTANDING_WR-1:0]            owr_valid_q;
     logic [MAX_OUTSTANDING_WR-1:0][TAG_W-1:0] owr_tag_q;
     logic [OWR_PTR_W-1:0]                     owr_head_q;
@@ -342,9 +242,7 @@ module avl_axi3_bridge #(
         end
     end
 
-    // ---------------------------------------------------------------------
-    // Upstream admission (SM domain)
-    // ---------------------------------------------------------------------
+    // Upstream admission (clk domain).
     logic ar_full_q;
     logic aw_full_q;
     logic w_full_q;
@@ -361,9 +259,8 @@ module avl_axi3_bridge #(
 
     assign wr_first = (wr_beat_q == '0);
     assign rd_block = ar_full_q || rd_raw_hold;
-    // A burst already streaming is blocked only by W-crossing room: its AW
-    // and its RAW-ring slot were taken at admission, and an Avalon burst
-    // cannot be abandoned.
+    // Past beat 0 only W-crossing room blocks: the AW and ring slot were taken
+    // at admission, and an Avalon burst cannot be abandoned.
     assign wr_block = w_full_q ||
                       (wr_first && (aw_full_q || (owr_cnt_q == OWR_MAX)));
 
@@ -381,11 +278,7 @@ module avl_axi3_bridge #(
         end
     end
 
-    // ---------------------------------------------------------------------
-    // Outstanding accounting (SM domain): the RAW ring and the read-beat
-    // counter. wr_complete (below) pops the ring; both compose same-cycle
-    // increment and decrement in the staged value (the counter idiom).
-    // ---------------------------------------------------------------------
+    // Outstanding accounting (clk domain); b_pop (wr_complete) pops the ring.
     logic resp_pop;
     logic b_pop;
 
@@ -420,9 +313,8 @@ module avl_axi3_bridge #(
         end
     end
 
-    // no-reset: a ring tag is only compared under its owr_valid_q bit
-    // (reset above); wr_admit can only fire into a free slot — the
-    // owr_cnt_q gate refuses a burst at MAX_OUTSTANDING_WR.
+    // no-reset: a tag is compared only under its reset owr_valid_q bit, and
+    // wr_admit writes only a free slot (wr_block refuses at OWR_MAX).
     always_ff @(posedge clk) begin
         if (wr_admit) begin
             owr_tag_q[owr_tail_q] <= cmd_tag;
@@ -449,11 +341,9 @@ module avl_axi3_bridge #(
         end
     end
 
-    // ---------------------------------------------------------------------
-    // The five crossings (fifo_async; A-I6 keeps the fast faces bare)
-    // ---------------------------------------------------------------------
+    // The five crossings (fifo_async).
 
-    // AR: SM -> AXI. Entry = extended address.
+    // AR: clk -> axi_clk; entry = extended address.
     logic                  ar_head_valid_q;
     logic [AXI_ADDR_W-1:0] ar_head_data_q;
     fifo_async #(
@@ -472,7 +362,7 @@ module avl_axi3_bridge #(
         .pop          (axi_arvalid && axi_arready)
     );
 
-    // AW: SM -> AXI. Entry = extended address (one per burst, at admission).
+    // AW: clk -> axi_clk; entry = extended address, one per burst at admission.
     logic                  aw_head_valid_q;
     logic [AXI_ADDR_W-1:0] aw_head_data_q;
     fifo_async #(
@@ -491,7 +381,7 @@ module avl_axi3_bridge #(
         .pop          (axi_awvalid && axi_awready)
     );
 
-    // W: SM -> AXI. Entry = {last, strb, data}, one per accepted beat.
+    // W: clk -> axi_clk; entry = {last, strb, data}, one per accepted beat.
     logic               w_head_valid_q;
     logic [W_REC_W-1:0] w_head_data_q;
     fifo_async #(
@@ -510,8 +400,8 @@ module avl_axi3_bridge #(
         .pop          (axi_wvalid && axi_wready)
     );
 
-    // R: AXI -> SM. Entry = one data beat; pushed unguarded (A-I5's bound),
-    // drained unconditionally upstream.
+    // R: axi_clk -> clk; one entry per beat, pushed unguarded (A-I5), drained
+    // unconditionally.
     logic              resp_head_valid_q;
     logic [DATA_W-1:0] resp_head_data_q;
     logic              resp_full_unused;
@@ -531,9 +421,8 @@ module avl_axi3_bridge #(
         .pop          (resp_pop)
     );
 
-    // B: AXI -> SM. Event-only (one entry per BRESP); pushed unguarded —
-    // bounded by MAX_OUTSTANDING_WR outstanding AWs by the splitter's own
-    // admission gate — and drained unconditionally as wr_complete.
+    // B: axi_clk -> clk; one entry per BRESP, pushed unguarded and drained
+    // unconditionally as wr_complete. Entries <= owr_cnt_q <= MAX_OUTSTANDING_WR.
     logic b_head_valid_q;
     logic b_head_data_unused;
     logic b_full_unused;
@@ -553,12 +442,8 @@ module avl_axi3_bridge #(
         .pop          (b_pop)
     );
 
-    // ---------------------------------------------------------------------
-    // Upstream response + completion faces (SM domain)
-    // ---------------------------------------------------------------------
-    // One beat per cycle, straight off the crossing's registered head — the
-    // splitter's beat FIFOs accept unconditionally (its own guaranteed-
-    // accept sizing), so the pop is the head's own valid.
+    // Upstream response and completion faces (clk domain). The splitter accepts
+    // every beat, so each head pops the cycle it is valid.
     assign resp_pop          = resp_head_valid_q;
     assign avl_readdatavalid = resp_head_valid_q;
     assign avl_readdata      = resp_head_data_q;
@@ -566,19 +451,10 @@ module avl_axi3_bridge #(
     assign b_pop       = b_head_valid_q;
     assign wr_complete = b_head_valid_q;
 
-    // A-I7. rd_beats_q covers a read from acceptance to its last upstream
-    // beat; owr_cnt_q covers a write from admission to its BRESP (the AW/W
-    // crossings and the B event drain strictly inside that window);
-    // wr_beat_q covers a burst mid-capture.
-    //
-    // EXPORTED THROUGH A FLOP, deliberately. The level has two consumer
-    // classes: soc_csr's same-domain quiesce fold, and — on the one port the
-    // host data window shares — hbm_port_mux's sync_2ff crossing into the AXI
-    // domain. A multi-term combinational decode can glitch between edges, and
-    // an ASYNCHRONOUS sampling edge can land on the glitch (a hazard no
-    // zero-delay simulation exhibits), so the exported level is a single
-    // registered bit. The one-cycle report lag is conservative in the safe
-    // direction at every consumer: idle is reported late, never early.
+    // A-I7: rd_beats_q covers a read from acceptance to its last upstream beat,
+    // owr_cnt_q a write from admission to its crossed BRESP, wr_beat_q a burst
+    // mid-capture. Registered because hbm_port_mux samples it from axi_clk, where
+    // a decode glitch could be caught; idle lags the counters by one clk cycle.
     logic idle_c;
     logic idle_q;
     assign idle_c = (rd_beats_q == '0) && (owr_cnt_q == '0) &&
@@ -592,9 +468,7 @@ module avl_axi3_bridge #(
     end
     assign idle = idle_q;
 
-    // ---------------------------------------------------------------------
-    // AXI faces (axi_clk domain — FIFO heads and constants only, A-I6)
-    // ---------------------------------------------------------------------
+    // AXI faces (axi_clk domain; FIFO heads and constants only, A-I6).
     assign axi_arvalid = ar_head_valid_q;
     assign axi_araddr  = ar_head_data_q;
     assign axi_arlen   = AXLEN_C;
@@ -618,7 +492,7 @@ module avl_axi3_bridge #(
     assign axi_rready = 1'b1;
     assign axi_bready = 1'b1;
 
-    // Sticky response-error flag (fast domain), synchronized out (header).
+    // Sticky response-error flag (axi_clk domain).
     logic err_axi_q;
     always_ff @(posedge axi_clk) begin
         if (!axi_rst_n) begin
@@ -629,8 +503,7 @@ module avl_axi3_bridge #(
         end
     end
 
-    // A sticky level is quasi-static by construction (it only ever rises),
-    // so a plain synchronizer carries it.
+    // A level that only rises is safe through a plain synchronizer.
     sync_2ff #(
         .WIDTH (1)
     ) u_err_cross (
@@ -640,12 +513,9 @@ module avl_axi3_bridge #(
         .q2_q  (axi_err_q)
     );
 
-    // ---------------------------------------------------------------------
-    // Unread inputs, sunk by name (the splitter's unused_* idiom):
-    // burstcount is LINE_BEATS by construction; RLAST/RID/BID are the TB
-    // monitor's to check (A-I2 leaves one ID, and beat attribution upstream
-    // is positional); RRESP[0]/BRESP[0] carry no information at this seam.
-    // ---------------------------------------------------------------------
+    // Unread inputs: burstcount is always LINE_BEATS; RLAST/RID/BID are
+    // redundant under one ID with positional beat attribution; bit 1 alone
+    // marks an error response.
     logic unused_sink;
     assign unused_sink = ^{avl_burstcount, axi_rlast, axi_rid, axi_bid,
                            axi_rresp[0], axi_bresp[0], b_head_data_unused,

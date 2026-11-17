@@ -108,7 +108,14 @@ tools/                      Developer tooling (Python)
   spill_interleave_pass.py    Spill-interleave assembly pass (off(sp) spills -> tp-relative interleaved arena)
   bench_compare.py            A/B benchmark comparison and history tracking
   lint_timing_naming.py       Cross-stage accessor-naming lint
-  lint_no_plan_refs.py        No plan-doc references in source comments
+  lint_no_plan_refs.py        No plan-doc references in source comments (--report-extended: build/flow files, defect ids)
+  lint_history_vocab.py       No history, measurements or plan ids in source comments (allowlist: history_vocab_allow.txt)
+  lint_comment_budget.py      Per-file comment budget ratchet against comment_budget.json
+  lint_comment_refs.py        Spec sections, paths and sim symbols cited in comments must exist
+  check_comment_only.py       Proves a change to .sv/C++ files touched comments only
+  comment_strip.py            Shared comment/code splitter and source-tree reader for the comment tools and the mutant drift guard
+  check_sim_rtl_constants.py  Sim timing constants vs. the RTL package values, pair by pair
+  rtl_equiv.sh                Yosys equivalence proof of an RTL unit against the same unit at a git ref
   quartus_compare.py          fit-report census/diff for the shelved Quartus flow: per-entity ALM/register/DSP tree and entity-by-entity delta between two harvested Quartus fits
   issue_stream_diff.py        Sim-vs-RTL issue/writeback stream comparator: first divergence, per-warp per-unit drift
   gpt2_model.py               GPT-2 124M fixed-point reference tool (numpy-only): float reference + fixed-point quant study + artifact/golden emitter

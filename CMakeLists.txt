@@ -232,6 +232,44 @@ if(BUILD_TESTS)
         add_test(NAME check_comment_only
                  COMMAND ${Python3_EXECUTABLE}
                          ${CMAKE_SOURCE_DIR}/tools/test_check_comment_only.py)
+        # Comment lints over the simulator and RTL sources (the rule is
+        # resources/cpp_coding_standard.md section Comments). History: rounds,
+        # probe and defect ids, dates, fit figures, line citations. Budget: a
+        # ratchet on each file's header, longest block and comment words in
+        # tools/comment_budget.json. References: a cited spec section, path
+        # or simulator symbol must exist.
+        add_test(NAME history_vocab_lint
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_SOURCE_DIR}/tools/lint_history_vocab.py
+                         --repo-root ${CMAKE_SOURCE_DIR})
+        add_test(NAME comment_budget_lint
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_SOURCE_DIR}/tools/lint_comment_budget.py
+                         --repo-root ${CMAKE_SOURCE_DIR})
+        add_test(NAME comment_refs_lint
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_SOURCE_DIR}/tools/lint_comment_refs.py
+                         --repo-root ${CMAKE_SOURCE_DIR})
+        add_test(NAME history_vocab_lint_selftest
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_SOURCE_DIR}/tools/test_lint_history_vocab.py)
+        add_test(NAME comment_budget_lint_selftest
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_SOURCE_DIR}/tools/test_lint_comment_budget.py)
+        add_test(NAME comment_refs_lint_selftest
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_SOURCE_DIR}/tools/test_lint_comment_refs.py)
+        # The simulator's timing constants against the RTL packages: the same
+        # offsets, depths and geometry are typed by hand on both sides.
+        add_test(NAME sim_rtl_constants
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_SOURCE_DIR}/tools/check_sim_rtl_constants.py
+                         --cxx ${CMAKE_CXX_COMPILER})
+        add_test(NAME sim_rtl_constants_selftest
+                 COMMAND ${Python3_EXECUTABLE}
+                         ${CMAKE_SOURCE_DIR}/tools/test_check_sim_rtl_constants.py)
+        set_tests_properties(sim_rtl_constants_selftest PROPERTIES
+                             ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
         set_tests_properties(signal_diagram_ast_snapshot PROPERTIES
                              ENVIRONMENT "GPU_SIGNAL_COMPILE_DB=${CMAKE_BINARY_DIR}/compile_commands.json")
         # Divergence instrumentation pass: CFG/IPDOM/insertion snapshots,

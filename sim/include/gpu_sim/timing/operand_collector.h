@@ -12,6 +12,7 @@ namespace gpu_sim {
 class WritebackArbiter;
 class IssueBoundaryTraceWriter;
 
+// The issued op as the operand collector hands it to the execution units.
 struct DispatchInput {
     DecodedInstruction decoded;
     TraceEvent trace;
@@ -23,68 +24,49 @@ struct DispatchInput {
     uint64_t smem_wb_deadline = 0;
 };
 
+// Operand collection stage (spec §4.4), mirroring rtl/core/opcol.sv: a single slot whose
+// gather completes in the cycle it accepts, so busy_ never commits true and the slot is free
+// for every issue. It pulls the scheduler's committed output in evaluate() and presents
+// output_ to the execution units the next cycle. It is in the writeback freeze domain
+// (spec §4.7): commit() holds on a frozen cycle, so the held output is presented again. Peer
+// pointers are null in unit tests, which drive accept() directly.
 class OperandCollector : public PipelineStage, public RegisteredStage {
 public:
     explicit OperandCollector(Stats& stats) : stats_(stats) {
         register_state(&busy_, &instr_, &output_);
     }
 
-    // Back-pressure discipline (REGISTERED + back-pressure direction):
-    // current_busy() is a const accessor reading only committed
-    // (busy_.current()) state.
-    //
-    // The WarpScheduler does not read this for issue gating — the operand
-    // collector is a uniform single-cycle gather, so an accepted op always
-    // drains the same cycle and the single slot is free for the next issue.
-    // current_busy() is retained for the panic-drain query
-    // (TimingModel::execution_units_drained) and post-commit observers
-    // (pipeline_drained / trace_cycle / unit tests).
+    // Committed busy_, for TimingModel::execution_units_drained() and post-commit observers.
     bool current_busy() const { return busy_.current(); }
 
-    // Explicit double-buffering via seed_all(). evaluate() unconditionally
-    // re-stages output_ at its top (`output_.set_next(std::nullopt);`)
-    // before any conditional write, so seeding output_ alongside the rest is
-    // byte-identical.
     void seed_next() { seed_all(); }
     void evaluate() override;
     void commit() override;
     void reset() override;
 
-    // Panic flush hook. Called from TimingModel::tick() at the commit-phase
-    // boundary when the panic signal becomes active. Delegates to reset().
+    // Panic flush, called by TimingModel::tick() when the panic signal goes active.
     void flush();
 
-    // Writes only into next_* slots. evaluate() runs afterward in the same
-    // tick and consumes next_* (combinational forward inside this stage).
-    // Public so isolated unit tests drive it directly.
+    // Stages the op; evaluate() gathers it in the same cycle. Public for unit tests.
     void accept(const IssueOutput& issue);
 
-    // The opcoll pulls the scheduler's committed output in evaluate()
-    // (REGISTERED scheduler->opcoll edge) and reads the arbiter's writeback
-    // stall in commit(). Wired by TimingModel; null in isolated unit tests
-    // (then accept() is driven directly and commit() never stalls).
     void set_scheduler(WarpScheduler* scheduler) { scheduler_ = scheduler; }
     void set_writeback_arbiter(WritebackArbiter* arbiter) {
         wb_arbiter_ = arbiter;
     }
 
-    // ISSUE/WRITEBACK boundary capture (issue_boundary_trace.h). OBSERVATION
-    // ONLY: null in ordinary runs; when wired, commit() stages one ISSUE
-    // record for the op latched this cycle, past the stall gate so a frozen
-    // cycle stages nothing. The staging window itself is owned by the
-    // WritebackArbiter (sweep position #1), which shares the writer.
+    // ISSUE records for the boundary capture (issue_boundary_trace.h); null unless capturing.
+    // commit() stages one record per op accepted on an unfrozen cycle; the WritebackArbiter,
+    // which shares the writer, owns the staging window.
     void set_boundary_trace(IssueBoundaryTraceWriter* trace) {
         boundary_trace_ = trace;
     }
 
-    // REGISTERED opcoll->unit output. current_output() returns the committed
-    // slot; each execution unit pulls it at the top of its own evaluate()
-    // and self-selects by decoded.target_unit. evaluate() continues to
-    // write next_output_.
+    // REGISTERED opcoll->unit output; each unit pulls it in evaluate() and self-selects by
+    // decoded.target_unit.
     const std::optional<DispatchInput>& current_output() const { return output_.current(); }
 
-    // Read by build_cycle_snapshot() / record_cycle_trace(), which run after
-    // every stage's commit(). They observe committed end-of-cycle state.
+    // Post-commit views for build_cycle_snapshot() and record_cycle_trace().
     bool busy() const { return busy_.current(); }
     std::optional<uint32_t> resident_warp() const {
         if (!busy_.current()) return std::nullopt;
@@ -97,28 +79,17 @@ public:
 private:
     Stats& stats_;                       // config (back-pointer)
 
-    // Every cross-cycle field is a Reg<T>. busy_ and instr_ latch the in-flight
-    // op for the single gather cycle. With a uniform 1-cycle gather an accepted
-    // op produces its output the same evaluate() and busy_ never carries
-    // committed-true across a tick. output_ is the REGISTERED opcoll->unit slot:
-    // evaluate() unconditionally re-stages it at the top
-    // (`set_next(std::nullopt)`), so seeding it is byte-identical.
+    // busy_ and instr_ hold the accepted op within its gather cycle. output_ is the registered
+    // opcoll->unit slot, reassigned at the top of evaluate().
     Reg<bool> busy_;
     Reg<IssueOutput> instr_;
     Reg<std::optional<DispatchInput>> output_;
 
-    // Per-cycle scratch flag as Wire<bool>. evaluate() drives the busy
-    // condition; commit() reads .value() to increment
-    // operand_collector_busy_cycles, so a re-evaluated frozen cycle does
-    // not double-count.
+    // Counted into operand_collector_busy_cycles at an unfrozen commit().
     Wire<bool> busy_this_cycle_;
-    // This cycle's sample of the arbiter's REGISTERED writeback stall, taken
-    // ONCE at the top of evaluate() (spec sec 4.7); commit() self-gates on it
-    // rather than reading the arbiter, so this stage's commit is
-    // order-independent.
+    // The arbiter's registered writeback stall, sampled once at the top of evaluate().
     Wire<bool> frozen_this_cycle_;
 
-    // Nullptr-tolerant back-pointers for unit tests.
     WarpScheduler* scheduler_ = nullptr;     // back-pointer
     WritebackArbiter* wb_arbiter_ = nullptr; // back-pointer
     IssueBoundaryTraceWriter* boundary_trace_ = nullptr; // sim-instrumentation

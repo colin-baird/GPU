@@ -1,43 +1,27 @@
-// load_bridge — the image-load window (spec §6.7 as revised for the F2
-// target; the bring-up plan's Track B2): an AXI4 write slave on the shell's
-// dma_pcis decode that turns wide host write bursts into the broadcast
-// §6.2 load faces — `im_*` (the §4.1 instruction image) and `tl_*` (the
-// §2.3.3 SFU table/descriptor image). It replaces the original §6.7
-// DMA-from-external-memory engine: in the multi-SM composition a loader
-// master would need its own memory port, while the host's DMA path already
-// carries the bytes — so the images travel host→FPGA directly and never
-// touch HBM.
+// load_bridge — the image-load window: an AXI4 write slave on load_router's image port that
+// unpacks host write bursts onto the broadcast im_* (§4.1 instruction image) and tl_* (§2.3.3
+// SFU table and descriptor image) load faces, so images never touch HBM.
 //
-// NO SIM COUNTERPART (the §6 posture): the runner loads images by direct
-// call. Reference = this contract, exercised by the cl_core TB.
+// Spec: §6.7 (the image-load window), §6.2 (the load faces), §2.3.3, §4.1.
+// No sim counterpart (the runner loads images by direct call); the cl_core TB exercises it.
 //
-// THE ADDRESS MAP (window-local byte offsets, word-granular):
-//   0x000000 + 4*w   →  instruction image word w   (im_* face)
-//   0x100000 + 4*w   →  SFU image word w           (tl_* face; §2.3.3's
-//                        1024 table words + 16 descriptor words)
-// A word whose index exceeds the target image is DROPPED and pulses
-// `load_err` (sticky in soc_csr's STATUS.LOAD_ERR). The map is what host
-// software derives from the §6.1 geometry registers.
+// Ports:
+//   s_*: AXI4 slave; window-local byte addresses, word-granular. Instruction word w is at
+//     4*w, SFU image word w at 0x100000 + 4*w (address bit TL_SEL_BIT selects the image).
+//   im_*, tl_*: REGISTERED forward, one word per cycle.
+//   wr_allowed: COMBINATIONAL from soc_csr's cfg_allowed (the machine idle, §6.2).
+//   load_err_q: REGISTERED pulse into soc_csr's sticky STATUS.LOAD_ERR.
 //
-// THE UNPACK CADENCE. One beat carries DATA_W/32 words; the faces take one
-// word per cycle, so the bridge holds `wready` low while it unpacks —
-// bandwidth is one word per cycle, which loads the full 12 KB program+SFU
-// pair in ~3K cycles. Only words whose FOUR strobe bits are all set are
-// written (a host masking below word granularity has no face to express
-// it); partially-strobed words are silently skipped, which is what lets a
-// host land an image whose tail does not fill a beat.
-//
-// THE GATE. Writes are legal only while `wr_allowed` (soc_csr's
-// cfg_allowed — the machine idle in the §6.2 sense). AXI does not permit
-// refusing a burst mid-protocol, so a burst arriving while the gate is low
-// is ACCEPTED AND DISCARDED: beats consumed, no face writes, SLVERR on B,
-// one `load_err` pulse. The same discard-with-SLVERR applies to a burst
-// with an unsupported shape (AxSIZE below the full data width, or a WRAP
-// burst).
-//
-// READS are not part of the load path but must not hang the host
-// interconnect: an AR is accepted and answered with the right number of
-// zero beats and OKAY. One outstanding transaction per direction.
+// Invariants:
+//   1. Only fully strobed words are written; a partially strobed word is skipped silently.
+//   2. A burst taken while wr_allowed is low, with AxSIZE other than the full beat, or of
+//      WRAP type is consumed and discarded: no face writes, SLVERR on B.
+//   3. A discarded burst, or a fully strobed word past its image, answers SLVERR. load_err_q
+//      pulses once at the burst's end from the error state before its final word, so a
+//      drop on the final word alone gives SLVERR with no pulse.
+//   4. wready stays low while a beat unpacks; one word leaves per cycle.
+//   5. Reads return the requested number of zero beats with OKAY.
+//   6. One transaction is in flight per direction.
 module load_bridge #(
     parameter int unsigned DATA_W     = 512,   // the dma_pcis width
     parameter int unsigned ID_W       = 6,
@@ -46,9 +30,7 @@ module load_bridge #(
     input  logic                          clk,
     input  logic                          rst_n,
 
-    // =====================================================================
-    // AXI4 slave (the dma_pcis window face)
-    // =====================================================================
+    // AXI4 slave: the image window's face on the dma_pcis decode.
     input  logic                          s_awvalid,
     output logic                          s_awready,
     input  logic [31:0]                   s_awaddr,   // window-local
@@ -83,9 +65,7 @@ module load_bridge #(
     output logic                          s_rlast,
     output logic [ID_W-1:0]               s_rid,
 
-    // =====================================================================
-    // The broadcast §6.2 load faces out (REGISTERED forward)
-    // =====================================================================
+    // The broadcast §6.2 load faces (REGISTERED forward).
     output logic                                   im_we,
     output logic [$clog2(IMEM_WORDS)-1:0]          im_waddr,
     output logic [31:0]                            im_wdata,
@@ -93,10 +73,10 @@ module load_bridge #(
     output logic [dispatch_pkg::SFU_LD_ADDR_W-1:0] tl_addr,
     output logic [31:0]                            tl_data,
 
-    // Gate in (COMBINATIONAL: producer = soc_csr's cfg_allowed).
+    // COMBINATIONAL from soc_csr's cfg_allowed.
     input  logic                          wr_allowed,
 
-    // Error out (REGISTERED forward pulse → soc_csr's sticky LOAD_ERR).
+    // REGISTERED pulse into soc_csr's sticky LOAD_ERR.
     output logic                          load_err_q
 );
 
@@ -105,7 +85,7 @@ module load_bridge #(
     localparam int unsigned BEAT_BYTES = DATA_W / 8;
     localparam int unsigned IM_AW      = $clog2(IMEM_WORDS);
     localparam int unsigned TL_AW      = dispatch_pkg::SFU_LD_ADDR_W;
-    // §2.3.3's image length: 1024 table words + 16 descriptors.
+    // The §2.3.3 SFU image length: table words plus descriptors.
     localparam int unsigned TL_WORDS   = dispatch_pkg::SFU_TABLE_WORDS +
                                          dispatch_pkg::SFU_NUM_DESC;
 
@@ -123,9 +103,7 @@ module load_bridge #(
     end
     endgenerate
 
-    // ---------------------------------------------------------------------
-    // Write path: one burst at a time, one word per cycle out
-    // ---------------------------------------------------------------------
+    // Write path: one burst at a time, one word per cycle out.
     typedef enum logic [1:0] {
         LB_W_IDLE,    // waiting for AW
         LB_W_BEATS,   // taking W beats / unpacking
@@ -137,7 +115,7 @@ module load_bridge #(
     logic [31:0]       waddr_q;      // running word-granular byte address
     logic [ID_W-1:0]   wid_q;
     logic              wdrop_q;      // discard this burst (gate/shape)
-    logic              werr_q;       // any dropped word (→ SLVERR + load_err)
+    logic              werr_q;       // burst answers SLVERR (discarded or word dropped)
     logic              wlast_seen_q;
 
     // The beat being unpacked.
@@ -151,9 +129,7 @@ module load_bridge #(
 
     logic aw_take;
     logic w_take;
-    // Gate and shape checks, decided at AW: a burst arriving while loads
-    // are gated off, below the full data width, or WRAP-shaped cannot be
-    // unpacked by this cadence — it is consumed and discarded with SLVERR.
+    // Gate and shape checks at AW (invariant 2).
     logic aw_bad;
     assign aw_bad = !wr_allowed || (s_awsize != AXSIZE_C) ||
                     (s_awburst == 2'b10);
@@ -175,7 +151,7 @@ module load_bridge #(
     assign word_fire = beat_have_q;
     assign word_addr = waddr_q;
 
-    // Word select as a variable shift (no per-word compare network).
+    // Word select as a variable shift.
     logic [DATA_W-1:0]     beat_data_shifted;
     logic [BEAT_BYTES-1:0] beat_strb_shifted;
     assign beat_data_shifted = beat_data_q >> {beat_word_q, 5'b00000};
@@ -202,8 +178,8 @@ module load_bridge #(
     logic word_dropped;
     assign word_written = word_fire && !wdrop_q && (word_strb == 4'hF) &&
                           idx_ok;
-    // A dropped word: fully-strobed but unwritable (gated burst or
-    // out-of-range index). Partially-strobed words are a silent skip.
+    // A dropped word: fully strobed but unwritable (discarded burst or
+    // out-of-range index).
     assign word_dropped = word_fire && (word_strb == 4'hF) &&
                           (wdrop_q || !idx_ok);
 
@@ -245,8 +221,8 @@ module load_bridge #(
                             beat_have_q <= 1'b0;
                             if (wlast_seen_q) begin
                                 wstate_q <= LB_W_RESP;
-                                // One error pulse per failed burst, at its
-                                // end (the sticky bit needs no count).
+                                // At most one pulse per burst, from werr_q before this word
+                                // (invariant 3).
                                 load_err_q <= werr_q;
                             end
                         end else begin
@@ -269,9 +245,7 @@ module load_bridge #(
         end
     end
 
-    // ---------------------------------------------------------------------
-    // The load faces (REGISTERED forward, one word per cycle)
-    // ---------------------------------------------------------------------
+    // The load faces.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             im_we  <= 1'b0;
@@ -293,10 +267,8 @@ module load_bridge #(
         end
     end
 
-    // ---------------------------------------------------------------------
-    // Read path: zero beats, OKAY — never part of the load contract, only
-    // there so a stray host read cannot hang the interconnect.
-    // ---------------------------------------------------------------------
+    // Read path: zero beats with OKAY, so a stray host read cannot hang the
+    // interconnect.
     logic       r_active_q;
     logic [7:0] r_left_q;
     logic [ID_W-1:0] r_id_q;
@@ -325,9 +297,8 @@ module load_bridge #(
         end
     end
 
-    // Unread inputs, sunk by name: the sub-word address bits (word-granular
-    // map), the read shape (answered by length alone), the address bits
-    // above the window split.
+    // Unread: sub-word address bits, the read address and shape (answered by
+    // length alone), address bits above the window split, shifted-out words.
     logic unused_sink;
     assign unused_sink = ^{s_awaddr[1:0], s_awlen, s_araddr, s_arsize,
                            s_arburst, waddr_q[31:TL_SEL_BIT+1],

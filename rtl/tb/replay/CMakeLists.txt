@@ -17,7 +17,7 @@ if(NOT verilator_FOUND)
     return()
 endif()
 
-set(RTL_ROOT ${CMAKE_SOURCE_DIR}/rtl)
+include(${CMAKE_SOURCE_DIR}/rtl/cmake/RtlFilelist.cmake)
 
 # The schema parser, time base, seeded operand generator, and schedule
 # derivation — shared by both replay executables and by the self-test, so the
@@ -38,26 +38,11 @@ target_compile_definitions(tb_rtl_replay_selftest PRIVATE
     TENSOR_BOUNDARY_GOLDEN_PATH="${CMAKE_SOURCE_DIR}/sim/tests/data/tensor_boundary_golden.trace")
 add_test(NAME rtl_replay_selftest COMMAND tb_rtl_replay_selftest)
 
-# rtl/CMakeLists.txt's reader resolves .f entries against its own directory,
-# so this subdirectory needs its own copy anchored at the RTL root.
-function(rtl_replay_read_filelist out_var flist_path)
-    file(STRINGS ${flist_path} _lines ENCODING UTF-8)
-    set(_files "")
-    foreach(_line IN LISTS _lines)
-        string(STRIP "${_line}" _line)
-        if(_line STREQUAL "" OR _line MATCHES "^#")
-            continue()
-        endif()
-        list(APPEND _files ${RTL_ROOT}/${_line})
-    endforeach()
-    set(${out_var} "${_files}" PARENT_SCOPE)
-endfunction()
-
 function(add_rtl_replay_exe name source flist top prefix)
     cmake_parse_arguments(ARG "" "" "EXTRA_SOURCES" ${ARGN})
     add_executable(${name} ${source})
     target_link_libraries(${name} PRIVATE rtl_replay_support)
-    rtl_replay_read_filelist(_files ${RTL_ROOT}/${flist})
+    rtl_read_filelist(_files ${flist})
     verilate(${name}
              SOURCES ${_files} ${ARG_EXTRA_SOURCES}
              TOP_MODULE ${top}

@@ -74,7 +74,7 @@ struct HbmDramEngine::Impl {
                                                [this](uint32_t c) { run_channel(c); });
     }
 
-    // BaseDRAMSystem::PrintEpochStats.
+    // Mirrors dramsim3::BaseDRAMSystem::PrintEpochStats.
     void print_epoch_stats() {
         if (clk == static_cast<uint64_t>(config.epoch_period)) {
             std::ofstream epoch_out(config.json_epoch_name, std::ofstream::out);

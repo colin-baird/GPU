@@ -32,15 +32,10 @@ struct DivStackEntry {
     uint32_t restore_mask = 0;  // full active mask at the branch, restored on merge
 };
 
-// The per-warp copy shape written by CPSHAPE and snapshotted by every
-// subsequent CPASYNC (spec sec 2.7, the async copy engine). Architectural
-// state per warp, in the TMEMBASE mould: set-once-per-configuration, written
-// under lane 0, cleared on reset()/init_kernel(). `stride` is the global row
-// stride S in bytes (the raw rs1 value); the remaining three fields are the
-// unpacked rs2 word (bits [15:0] row_bytes L, [27:16] rows R, [31:28] mode).
-// The all-zero default is deliberately ILLEGAL as a descriptor (R = 0, L = 0),
-// so a CPASYNC issued before any CPSHAPE panics PANIC_COPY_DESC rather than
-// copying something arbitrary.
+// The per-warp copy shape written by CPSHAPE and snapshotted by every later CPASYNC
+// (spec sec 2.7). `stride` is the global row stride in bytes (CPSHAPE's rs1); the other
+// fields are its rs2 word unpacked by isa::unpack_copy_shape(). The all-zero default is
+// an illegal descriptor, so a CPASYNC before any CPSHAPE panics with PANIC_COPY_DESC.
 struct CopyShape {
     uint32_t stride = 0;
     uint32_t rows = 0;
@@ -48,6 +43,11 @@ struct CopyShape {
     uint32_t mode = 0;
 };
 
+// The architectural state of one SM and the executor for one warp instruction. Callers
+// run execute() once per instruction at issue, in program order, and every architectural
+// effect (register, TMEM, scratchpad and memory writes, mask and stack updates, panics)
+// is applied there; the returned TraceEvent carries what the timing model needs to
+// schedule it.
 class FunctionalModel {
 public:
     // Owning form: the model allocates its own external memory image, sized by
@@ -91,21 +91,16 @@ public:
     uint32_t panic_pc() const { return panic_pc_; }
     void latch_panic(WarpId warp, uint32_t pc, uint32_t cause);
 
-    // Tensor operand bank-row alignment (spec sec 4.6.1). The staging buffer
-    // fills from SMEM with aligned bank-row reads, so a TMMA/TMEMLD operand
-    // base must sit on a bank row: `shared_mem_banks * 4` bytes (128 B at the
-    // default geometry). Violation is PANIC_TENSOR_OPERAND_ALIGN.
+    // The tensor operand rule (spec sec 4.6.1): a TMMA/TMEMLD operand base is a multiple
+    // of shared_mem_banks * 4 bytes, else PANIC_TENSOR_OPERAND_ALIGN.
     bool tensor_operand_aligned(uint32_t base) const {
         const uint32_t row_bytes = config_.shared_mem_banks * 4u;
         return row_bytes == 0 || (base % row_bytes) == 0;
     }
 
-    // Per-warp TMEM base register (spec sec 2.2). Architectural state, like
-    // active_mask() above: every TMEM row reference of this warp resolves to
-    // effective_row = (tmem_base(warp) + imm12) & 0xFFF, once, at issue. Read
-    // by the timing model's TMEM hazard checker so its row arithmetic is the
-    // SAME base the functional write/read path used, rather than a shadow copy
-    // that could drift from TMEMBASE.
+    // Per-warp TMEM base register written by TMEMBASE (spec sec 2.2): every TMEM row
+    // reference of the warp resolves to (tmem_base(warp) + imm12) & 0xFFF, once, at issue.
+    // The timing model's TMEM hazard checker reads it rather than keeping its own copy.
     uint16_t tmem_base(WarpId warp) const { return tmem_base_[warp]; }
 
     // Kernel launch (spec sec 6.2): seeds the register file, marks the
@@ -119,18 +114,12 @@ public:
     // are undefined after a reset; SharedMemory::kPoisonWord).
     void reset();
 
-    // Per-warp active mask accessor (spec sec 2.6). Architectural state, exactly
-    // like the register file: the mask under which the next instruction of this
-    // warp will execute. Full 32-lane mask when the warp is fully converged.
+    // The mask under which the warp's next instruction executes (spec sec 2.6); all ones
+    // when the warp is converged.
     uint32_t active_mask(WarpId warp) const { return active_mask_[warp]; }
 
-    // High-water mark of the reconvergence stack depth (spec sec 2.6),
-    // observed across ALL warps and the whole run so far. Updated inside
-    // push_div_stack() -- the only mutator that can grow a stack -- so it is
-    // always current with no separate polling loop. Timing/observability-only
-    // (Stats::divergence_stack_peak mirrors this after every issue, sec
-    // trace_and_perf_counters.md); does not affect functional correctness.
-    // Zero on a divergence-free binary (no warp ever pushes).
+    // Deepest reconvergence stack seen on any warp since the last init_kernel()/reset()
+    // (spec sec 2.6); observability only, mirrored into Stats::divergence_stack_peak.
     uint32_t divergence_stack_peak() const { return div_stack_peak_; }
 
 private:
@@ -138,14 +127,10 @@ private:
     void execute_store(MemOp op, uint32_t addr, uint32_t data);
     uint8_t mem_access_size(MemOp op) const;
 
-    // Same-byte store-collision checker (spec sec 5.2). Two active lanes of one
-    // store naming the same BYTE with DIFFERING values leave that byte
-    // undefined on hardware; equal values are defined (the carve-out). Throws
-    // std::runtime_error on a differing-value collision, naming the PC, warp,
-    // byte address, and the colliding lanes and values. Called before the lane
-    // sweep commits any byte, and only when the cheap disjointness screen in
-    // execute() cannot rule a collision out. Read-only — the applied semantics
-    // (ascending lane order) are unchanged by it.
+    // Same-byte store-collision checker (spec sec 5.2): two active lanes of one store
+    // writing differing values to the same byte leave it undefined on hardware, so this
+    // throws std::runtime_error; equal values are allowed. Read-only, and called before
+    // any byte commits.
     void check_store_byte_collisions(WarpId warp_id, uint32_t pc,
                                      const DecodedInstruction& d,
                                      uint32_t mask) const;
@@ -158,12 +143,8 @@ private:
     SimConfig config_;
     FunctionalRegisterFile reg_file_;
     FunctionalTensorMemory tmem_;
-    // The external memory image. Held by shared_ptr so several models can
-    // execute over ONE image (the shared constructor above) while the ordinary
-    // owning constructor allocates a private one. A shared_ptr rather than a
-    // reference member because the model stays copy- and move-assignable — and
-    // note what that means: copying a model SHARES its image rather than
-    // duplicating it. Every call site assigns from a temporary, which moves.
+    // The external memory image, possibly shared with peer models. Copying a model shares
+    // the image rather than duplicating it.
     std::shared_ptr<FlatMemory> memory_;
     InstructionMemory instr_mem_;
     LookupTable lookup_table_;
@@ -171,33 +152,20 @@ private:
 
     std::array<bool, MAX_WARPS> warp_active_{};
 
-    // Warp-divergence architectural state (spec sec 2.6, armed-rpc scheme).
-    // Per-warp active mask (reset all-ones), the pending SETRPC-armed
-    // reconvergence PC, and the parked-group stack (bounded by
-    // config_.divergence_stack_depth). Updated at execute time, in program
-    // order — paths are serialized by the stack, so this is sound.
+    // Warp-divergence state (spec sec 2.6): the active mask (reset all ones), the
+    // SETRPC-armed reconvergence PC, and the parked-group stack (bounded by
+    // config_.divergence_stack_depth).
     std::array<uint32_t, MAX_WARPS> active_mask_{};
     std::array<ArmedRpc, MAX_WARPS> armed_rpc_{};
     std::array<std::vector<DivStackEntry>, MAX_WARPS> div_stack_{};
 
-    // Per-warp TMEM base register (spec sec 2.2, 3). Written by TMEMBASE
-    // (custom-2 funct3=0x1); every TMEM row reference by this warp resolves to
-    // effective_row = (tmem_base_[warp] + row_imm) & 0xFFF, computed once per
-    // instruction (multi-row sweeps then index effective_row + i with no
-    // re-wrap; rows past the last hit the sec 7.1 clamp). 12-bit value; reset
-    // to 0 on construction, reset(), and every kernel launch so a binary that
-    // never issues TMEMBASE is bit-identical to the pre-TMEMBASE model.
+    // Backs tmem_base(); a 12-bit value, zeroed on reset() and every launch (spec sec 6.6).
     std::array<uint16_t, MAX_WARPS> tmem_base_{};
 
-    // Per-warp copy shape register (spec sec 2.7, the async copy engine).
-    // Written by CPSHAPE (custom-2 funct3=0x5) under lane 0; every subsequent
-    // CPASYNC of the same warp SNAPSHOTS it into the descriptor it enqueues, so
-    // a later CPSHAPE never retroactively changes an already-issued copy. Reset
-    // to the all-zero (illegal) shape on construction, reset(), and every
-    // kernel launch, exactly like tmem_base_ above.
+    // Per-warp CPSHAPE register; reset to the illegal all-zero shape on reset() and
+    // every launch.
     std::array<CopyShape, MAX_WARPS> copy_shape_{};
-    // High-water mark backing divergence_stack_peak(). Monotonic non-
-    // decreasing within a run; reset to 0 on init_kernel()/reset().
+    // Backs divergence_stack_peak().
     uint32_t div_stack_peak_ = 0;
 
     bool panicked_ = false;

@@ -1,44 +1,24 @@
-// gprf_file — the general-purpose register file (spec §7): 32 banks, one per
-// thread lane, each storing every warp's copy of that lane's registers at
-// bank address {warp, register_index}. Warp selection is RAM ADDRESSING,
-// never a mux, and lane N maps to bank N in both directions — the spine is
-// crossbar-free by construction.
+// gprf_file -- the §7 general-purpose register file: one bank per lane holding every warp's
+// copy of that lane's registers at address {warp, register}, so warp selection is addressing
+// and lane N maps to bank N with no crossbar.
 //
-// STRUCTURE. Per lane, TWO prim_ram_sdp instances at the fit-confirmed
-// 256×32 / OUTPUT_REG=0 shape (one M10K each, 100% filled): the 2R+1W port
-// requirement is met by replication (spec §7 — "via BRAM replication"), the
-// write port driving both replicas identically and each read port owning one.
-// 32 lanes × 2 replicas = 64 M10K, the whole storage cost of the unit; the
-// module itself holds NO flops (the operand data registers ARE the M10Ks'
-// read-data registers, the lsu_gather_file wbr_data_q precedent).
+// Spec: §7 (banking, 2R+1W by replication, x0), §4.4 (single-cycle operand read), §8.
+// No timing-model counterpart; the architectural contents mirror functional/register_file.h.
 //
-// READ TIMING. OUTPUT_REG=0 gives the wrapper's 1-cycle read: an address
-// accepted at edge N presents data during N+1 — which is exactly §4.4's
-// uniform single-cycle gather, with the operand collector driving the address
-// straight off its registered issue face. rd_data_*_q updates ONLY on an
-// accepted read (rd_en_* high) and holds indefinitely otherwise (the wrapper
-// hold clause) — the writeback-stall freeze gates rd_en_* upstream, so a held
-// dispatch presentation keeps its operands without any fabric hold path.
+// Structure: per lane, two prim_ram_sdp replicas (OUTPUT_REG 0), written identically, one per
+// read port. The module holds no flops: the operand registers are the RAMs' read-data registers.
 //
-// x0 READS RETURN ZERO WITH NO MASK LOGIC. Rows {warp, 0} are never written
-// — the §7 x0-write discard is the WRITE DRIVE'S obligation (wb_arbiter's
-// gw_en carries a per-client dest-nonzero term computed off the registered
-// faces, so no compare sits between the winner mux and the 64 write-enable
-// pins; §4.7 producers never present an x0 result in the first place) — and
-// an M10K powers up all-zero with no reset (prim_ram_sdp artifact 4), so
-// reading address {warp, 0} returns 0 forever, structurally. No read-side
-// x0 cone exists, and no write-side compare exists in this module: wr_en
-// asserted with wr_reg == 0 is an INPUT-CONTRACT violation.
+// Ports (all address-port shaped: COMBINATIONAL forward in, captured by the banks at the edge):
+//   rd_*_a, rd_*_b  read ports, one {warp, reg} address broadcast to every bank; rd_data_*_q
+//                   (REGISTERED) presents the cycle after an accepted read and holds otherwise.
+//   wr_*            write port from wb_arbiter's winner mux: one whole-warp commit per cycle,
+//                   lane i writes iff wr_mask[i].
 //
-// INPUT CONTRACT (the scoreboard guarantee, spec §7/§8). A read and a write
-// to the SAME {warp, reg} address must never land in the same cycle: the
-// wrapper's mixed-port read-during-write is UNDEFINED (artifact 4), and §8's
-// pending discipline is what forbids the collision architecturally — a
-// pending register is never read (RAW) and never re-written (WAW), and the
-// stall-cycle safe-re-read holds for the same reason (the load committing
-// during a freeze writes a register the held op cannot be reading). Until
-// the scheduler exists this is a TB-legality obligation; it is a first-class
-// SVA target at settle.
+// Invariants:
+//   1. Input contract: wr_en implies wr_reg != 0; the §7 x0 discard is wb_arbiter's (gw_en).
+//   2. Rows {warp, 0} are never written and power up zero, so x0 reads return 0 with no logic.
+//   3. Input contract: no same-cycle read and write of one {warp, reg}; §8 pending forbids it.
+//   4. rd_data_*_q changes only on an accepted read, so gating rd_en_* holds the operands.
 module gprf_file #(
     parameter int unsigned NUM_WARPS = dispatch_pkg::NUM_WARPS,
     parameter int unsigned LANES     = dispatch_pkg::LANES,
@@ -46,15 +26,11 @@ module gprf_file #(
 ) (
     input  logic                                      clk,
 
-    // Read port A (COMBINATIONAL forward: the synchronous-RAM address-port
-    // shape — the banks capture enable and address at the end of this cycle
-    // and nothing else reads these wires). One shared address per port,
-    // broadcast to all LANES banks (spec §7 single-cycle operand read).
+    // Read port A: one address broadcast to all LANES banks (§7).
     input  logic                                      rd_en_a,
     input  logic [dispatch_pkg::WARP_W-1:0]           rd_warp_a,
     input  logic [dispatch_pkg::DEST_W-1:0]           rd_reg_a,
-    // Operand A out (REGISTERED forward): lane i at [i*WORD_W +: WORD_W],
-    // one cycle after an accepted read; holds while rd_en_a is low.
+    // Operand A out: lane i at [i*WORD_W +: WORD_W]; holds while rd_en_a is low.
     output logic [LANES*WORD_W-1:0]                   rd_data_a_q,
 
     // Read port B (same shape as port A).
@@ -63,11 +39,7 @@ module gprf_file #(
     input  logic [dispatch_pkg::DEST_W-1:0]           rd_reg_b,
     output logic [LANES*WORD_W-1:0]                   rd_data_b_q,
 
-    // Write port in (COMBINATIONAL forward: same address-port shape; driven
-    // by the writeback arbiter's winner mux, spec §4.7). One whole-warp
-    // commit per cycle: lane i's bank writes iff wr_mask[i], under the
-    // shared {warp, reg} address. INPUT CONTRACT: wr_en implies
-    // wr_reg != 0 — the §7 x0 discard lives in the driver (header note).
+    // Write port in (§4.7): wr_en implies wr_reg != 0 (invariant 1).
     input  logic                                      wr_en,
     input  logic [dispatch_pkg::WARP_W-1:0]           wr_warp,
     input  logic [dispatch_pkg::DEST_W-1:0]           wr_reg,
@@ -83,8 +55,7 @@ module gprf_file #(
     assign raddr_b = {rd_warp_b, rd_reg_b};
     assign waddr   = {wr_warp, wr_reg};
 
-    // Per-lane enables are the write mask under the drive's enable (the x0
-    // discard is the driver's, header note).
+    // Per-lane write enable: the write mask under wr_en.
 
     genvar lane;
     generate

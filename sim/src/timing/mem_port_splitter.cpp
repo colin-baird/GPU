@@ -138,9 +138,7 @@ bool MemPortSplitter::next_read_request_staged() const {
 
 bool MemPortSplitter::submit_read(uint32_t line_addr, uint32_t mshr_id) {
     if (pass_through()) return channels_[0]->submit_read(line_addr, mshr_id);
-    // The interface's direct submission path, kept whole so a caller that
-    // uses it on a splitter still gets its read presented: the ticket and
-    // the channel submission together, bypassing the request rank.
+    // Direct submission takes a ticket too, so the read is still presented.
     const uint32_t c = channel_of(line_addr);
     Ticket t;
     t.channel = c;
@@ -286,9 +284,8 @@ void MemPortSplitter::evaluate_fabric() {
     // 2. Channel write completions: the per-channel `wr_complete` pulses,
     //    one per channel per cycle (a channel's completion queue drains one
     //    entry per cycle, the pulse's own rate). Pulses may coincide across
-    //    channels; each retires one admitted burst. The completion is
-    //    forwarded upstream so the SM's completion channel keeps its
-    //    accounting, though nothing upstream waits on it.
+    //    channels; each retires one admitted burst. The ack is also forwarded
+    //    upstream for the cache to drain.
     uint32_t completed = 0;
     for (uint32_t c = 0; c < nch; ++c) {
         if (channels_[c]->current_has_write_ack()) {
@@ -319,13 +316,11 @@ void MemPortSplitter::evaluate_fabric() {
         }
     }
 
-    // 4. The presenter: drain the head ticket's channel one beat per cycle.
-    //    Beat i of a line whose last beat stood at X stood at X - (B-1) + i
-    //    and is presentable from two cycles later; the presentation register
-    //    takes one beat per cycle, so a line's beats go out on consecutive
-    //    cycles from max(its first beat's earliest cycle, the cycle after the
-    //    previous line's last beat). The completion is pushed upstream the
-    //    cycle after the last beat is presented.
+    // 4. The presenter: drain the head ticket's channel one beat per cycle. Beat i of
+    //    a line whose last beat stood at X stood at X - (B-1) + i and is presentable
+    //    two cycles later; a line's beats go out on consecutive cycles from
+    //    max(its first beat's earliest cycle, the cycle after the previous line's last
+    //    beat), and its completion is pushed upstream the cycle after its last beat.
     auto& tickets = tickets_.next_mut();
     uint64_t next_present = next_present_cycle_.next();
     while (!tickets.empty()) {
@@ -333,7 +328,8 @@ void MemPortSplitter::evaluate_fabric() {
         std::deque<Arrival>& q = arrivals[head.channel];
         if (q.empty()) break;
         const Arrival& a = q.front();
-        const uint64_t first_beat = a.last_beat_cycle + 1 - beats;  // never underflows: the channel latency exceeds the beat count
+        // Cannot underflow while every channel's read latency is at least line_beats.
+        const uint64_t first_beat = a.last_beat_cycle + 1 - beats;
         const uint64_t p0 = std::max(first_beat + 2, next_present);
         const uint64_t p_last = p0 + beats - 1;
         Presentation p;

@@ -1,225 +1,48 @@
-// mem_port_splitter — the per-SM 1:C external-memory port splitter that sits
-// at `soc_top`'s port seam (spec §6.8's multi-channel port widening, §5.6.1's
-// Avalon attach on both faces). It routes WHOLE BURSTS by address across C
-// downstream channel planes and restores per-SM read-issue order on the way
-// back, so that everything above this seam keeps seeing exactly the
-// single-port §5.6.1 contract it was written against.
+// mem_port_splitter — the per-SM 1:NUM_CHANNELS external-memory port splitter at `soc_top`'s
+// port seam: routes whole bursts by address across the channel planes and restores per-SM
+// read-issue order on return, so everything above it sees the single-port §5.6.1 contract.
 //
-// SIM COUNTERPART: `MemPortSplitter` (sim/src/timing/mem_port_splitter.cpp),
-// the multi-SM timing model's mirror of this seam — line-level commands,
-// one-beat-per-cycle presentation: the +1 command rank, the +2 response
-// (beat FIFO head plus presentation register), the ticket-ordered presenter
-// and the admission-counted posted-write bound. No L2 capture or L3 lockstep is
-// built against it: this module's unit reference is the documented contract
-// below, exercised by a TB's Avalon slave models — the same posture as an
-// `rtl/prim/` wrapper's artifact-4 semantics.
+// Spec: §6.8 (the per-SM port splitter RTL note), §5.6.1 (both faces), §5.4 (ordering),
+// §5.6.2 A-I4 (write completion), §4.7 (the registered-backward stop form).
+// Sim mirror: `MemPortSplitter` (sim/src/timing/mem_port_splitter.cpp).
 //
-// ---------------------------------------------------------------------
-// WHY THIS MODULE EXISTS AT ALL
+// Ports:
+//   up_*            Avalon-MM slave, the mirror of `mem_bus_wrapper`'s master face.
+//                   up_waitrequest REGISTERED backward ("the input skid holds a beat"); a beat
+//                   presented while it is low is taken that cycle. up_readdata* REGISTERED
+//                   forward, no backpressure.
+//   ch_*            one Avalon-MM master plane per channel; outputs hold while ch_waitrequest.
+//   ch_wr_complete  REGISTERED forward in: one pulse per completed write burst, per channel.
+//   idle            COMBINATIONAL over registered occupancy; joins the per-SM drain terms.
 //
-// `lsu_mem_if` recovers a fill's identity from an in-order pending queue and
-// `mem_bus_wrapper` attributes returning beats by counting them against that
-// queue's head — neither carries a response tag. Widening one SM onto several
-// memory channels makes returns arrive out of issue order, which those two
-// units would silently mis-attribute into the wrong cache line: the tree's
-// highest-severity bug class. The splitter exists precisely so they never see
-// an out-of-order return, and is the reason neither unit is modified.
+// Schedule: a beat admitted in cycle T is on its channel face at T+1; a beat a channel returns
+// in cycle T is presented upstream at T+2 at the earliest (beat-FIFO head, presentation rank).
 //
-// ---------------------------------------------------------------------
-// THE FOUR INVARIANTS
+// Parameters (elaboration-guarded): NUM_CHANNELS a power of two, 1 a registered pass-through;
+// CH_SEL_LSB >= $clog2(LINE_BYTES); TICKET_DEPTH, RESP_FIFO_LINES >= MAX_READ_IDS;
+// MAX_OUTSTANDING_WR >= NUM_CHANNELS.
 //
-//   I1 — ISSUE-ORDER PRESENTATION (the load-bearing one). Read-return beats
-//        are presented upstream in exact read-issue order, in ascending beat
-//        index, at most one beat per cycle, exactly LINE_BEATS beats per read.
-//        The ticket FIFO is the issue-order record and the presenter is the
-//        only thing that ever drives the upstream response face.
-//   I2 — SAME-LINE TRAFFIC SHARES A CHANNEL, IN ORDER. The line→channel map
-//        is a pure address bit-field at a granularity no smaller than a line
-//        (elaboration-guarded below), so a burst can never straddle; and the
-//        per-channel command sequence is a subsequence of upstream arrival
-//        order, because the only staging in front of a channel is the
-//        strictly-ordered input skid and that channel's own 1-deep skid,
-//        each of which loads and unloads in order. §5.4's store→load
-//        guarantee therefore carries per channel exactly as it did per port.
-//   I3 — CROSS-CHANNEL REORDERING TOUCHES ONLY DIFFERENT-LINE TRAFFIC, whose
-//        mutual order §5.4 does not promise. Same legality argument the
-//        transport's read-ordering screen already uses.
-//   I4 — THE DRAIN SEES THE SPLITTER. This module holds in-flight state
-//        `sm_top` cannot observe, so its `idle` output folds into the per-SM
-//        drain predicates at the `soc_top` seam (§6.5's DONE and §4.9.1's
-//        grid-barrier drain). `idle` plus the write-completion counter is what
-//        makes "every store of the epoch is in external memory" true across
-//        channels.
+// Invariants:
+//   I1. Read beats go upstream in read-issue order, ascending beat index, at most one per cycle,
+//       LINE_BEATS per read; only the presenter drives the response face.
+//   I2. Same-line traffic shares a channel, and per-channel command order is a subsequence of
+//       upstream arrival order, so §5.4's store->load guarantee holds per channel.
+//   I3. Cross-channel reordering touches only different-line traffic, unordered by §5.4.
+//   I4. `idle` covers every in-flight state `sm_top` cannot see, and the write counter makes
+//       "every store of the epoch is in external memory" true across channels.
+//   I5. All accounting (burst position, write gate, ticket push, write count) is made at
+//       admission into a channel skid, in strict order: a parked beat before any live beat.
+//   I6. wr_out_q stays within [0, MAX_OUTSTANDING_WR].
 //
-// ---------------------------------------------------------------------
-// STRUCTURE
+// By construction, unguarded (assumed by the TB and SVA): up_address is constant across a write
+// burst; no command arrives mid-burst; at most MAX_READ_IDS reads are outstanding;
+// ch_wr_complete[c] answers only a burst launched on channel c; a channel returns exactly
+// LINE_BEATS beats per accepted read, in order.
 //
-//   up_* (slave) ──> [input skid] ──decode/admit──> [skid]────> ch_*[0]
-//        ▲    (registered stop)                     [skid]────> ch_*[1]
-//        │                                            ...          │
-//        │            ┌── ticket FIFO ──┐                          │
-//   presenter <───────┤  beat FIFO[c]   │<─────────────────────────┘
-//                     └─────────────────┘        ch_readdatavalid/readdata
+// Reset abandons in-flight state: `soc_csr` asserts it only after a quiesce whose idle join
+// includes this `idle` (§6.6).
 //
-// REQUEST PATH. The upstream face is already serialized (`mem_bus_wrapper`
-// runs one command engine: a read is one command cycle, a write is a
-// LINE_BEATS-beat burst), so the request side is an admission decision — an
-// address decode plus room in the target channel's 1-deep skid — in front of
-// one skid per channel. The channel skid is what decouples a
-// `waitrequest`-ing channel from a request bound elsewhere — cross-channel
-// overlap is the whole point of widening.
-//
-// THE UPSTREAM STOP IS REGISTERED BACKWARD, WITH A ONE-ENTRY INPUT SKID (the
-// spec §4.7 form of a backward edge whose combinational cone would not
-// route: the admission cone reaches through a channel's `waitrequest` —
-// on the deployment target, the bridge's posted-write address compare — and
-// this module's upstream master is the link's far-end presentation register,
-// whose 332-bit enables must not hang off it). `up_waitrequest` is a flop:
-// exactly "the input skid holds a beat". The contract at the face:
-//
-//   - A BEAT PRESENTED WHILE `up_waitrequest` IS LOW IS ALWAYS ACCEPTED THAT
-//     CYCLE (Avalon: the master samples `waitrequest` on the cycle it
-//     presents). It is either admitted straight into its channel's skid or,
-//     if the admission rule refused it, parked in the input skid — and
-//     `up_waitrequest` rises for the next cycle.
-//   - THE BEAT AT HAND is the input-skid entry while one is held, else the
-//     live face. The admission rule (room in the target channel's skid, the
-//     write-admission gate) is evaluated on the beat at hand, and the order is
-//     strict: a parked beat is admitted before any live beat, and a live beat
-//     presented while the stop is high is held by the master, not taken. At
-//     most one beat is admitted per cycle.
-//   - THE STOP FALLS the cycle after the parked beat is admitted, and the
-//     beat the master has been holding is accepted on that cycle.
-//
-// LATENCY. On the unstalled path nothing is added: a live beat admitted at
-// cycle T is on its channel's face at T+1, exactly as a beat that never met
-// the input skid. Backward, a refusal is OBSERVED ONE CYCLE LATE — the master
-// sees the stop on the cycle after the refused beat, against the beat it
-// presents next — and the input skid is what absorbs the beat taken during
-// that lag. Once the refusal clears, the throughput is one beat per cycle
-// again from the cycle the stop falls. A write burst's beats therefore stay
-// consecutive with bubbles between them legal, and the beat parked in the
-// input skid is simply the next beat of the same burst, one cycle behind
-// the master's view of it.
-//
-// EVERYTHING ELSE IS EVALUATED AT ADMISSION, NOT AT THE FACE. The write-burst
-// position `up_beat_q` advances when a write beat is admitted into a channel
-// skid, so the beat at hand — parked or live — always stands at position
-// `up_beat_q`; the write-admission gate tests that position on the beat at
-// hand; the ticket FIFO is pushed when a read is admitted, which is arrival
-// order because admission order is strict; and the posted-write counter
-// counts admissions.
-//
-// RESPONSE PATH — THE REORDER CORE. Per-channel returns are themselves in
-// order (the local slave contract; on AXI3 a single ARID per port), so no
-// random-access reorder buffer exists. Three pieces:
-//
-//   1. TICKET FIFO — depth TICKET_DEPTH, entry = channel index, pushed when
-//      a read is ADMITTED into its channel's skid. Admission order is the
-//      face's arrival order (the input skid is strictly ordered ahead of the
-//      live face), so that push order IS the issue order, and the splitter
-//      never sees or needs a read id.
-//   2. PER-CHANNEL BEAT FIFOs — AVL_DATA_W wide, RESP_FIFO_LINES × LINE_BEATS
-//      deep. Beats land in arrival order, which per channel is issue order
-//      restricted to that channel, so FIFO position alone attributes a beat to
-//      its read: the presenter takes LINE_BEATS beats per ticket and needs no
-//      per-channel beat counter of its own.
-//   3. PRESENTER — reads the ticket head and drains that channel's FIFO at one
-//      beat per cycle through a single presentation register, popping the
-//      ticket on the final beat. CUT-THROUGH: a beat already at the head
-//      channel's FIFO head is presented upstream the next cycle. One beat per
-//      cycle is not a new ceiling — the SM face already takes at most one
-//      inbound beat per cycle.
-//
-// WRITE-COMPLETION COUNTING. Avalon-MM posts writes and synthesizes no
-// response (§5.6.1), so the cross-channel visibility observable at this seam
-// is an outstanding-posted-write counter: one per-channel `ch_wr_complete`
-// pulse input (the local harness slave models pulse it at final-beat commit;
-// an AXI3 adapter would drive it from BRESP) decrements it, and an admission
-// gate bounds it. Pulses may coincide across channels, so the decrement is a
-// popcount over the C pulse wires and composes with the increment in the
-// staged next value.
-//
-// THE COUNTER COUNTS ADMISSIONS, NOT DOWNSTREAM LAUNCHES, and that choice is
-// load-bearing for the width. A burst is counted from the cycle its FIRST beat
-// is ADMITTED into its channel's skid — the cycle the SM hands the write over,
-// or the cycle a beat 0 parked in the input skid gets through — and the
-// admission gate refuses a new burst while the count stands at
-// MAX_OUTSTANDING_WR, so `wr_out_q` is bounded by MAX_OUTSTANDING_WR exactly
-// and its $clog2(MAX_OUTSTANDING_WR+1) width is tight. Counting at the
-// downstream final beat instead would leave up to C bursts in the channel
-// skids uncounted at the moment the gate is tested, letting the count run to
-// MAX_OUTSTANDING_WR + C - 1; counting at the face instead would let a beat 0
-// taken during the stop's lag push the count past the bound. A beat 0 held by
-// the gate waits in the input skid, where `idle` sees it. Admission counting
-// is also the stricter drain term: a write is outstanding from the moment it
-// enters a channel skid.
-//
-// ---------------------------------------------------------------------
-// `idle` AND WHY ANDING IT INTO THE DRAIN HAS NO GAP WINDOW (I4)
-//
-// `idle` is a combinational AND over REGISTERED occupancy only: input skid
-// empty, channel skids empty, ticket FIFO empty, write counter zero, presenter
-// empty, and no write burst mid-admission. (Beat-FIFO emptiness needs no term
-// of its own: a ticket is popped only at its read's LAST presented beat, so an
-// empty ticket FIFO implies every returned beat has already been presented.)
-//
-// The ordering argument the fold rests on: every piece of traffic the SM has
-// handed over is inside this module's REGISTERED state strictly before
-// `sm_top`'s own drain exports can rise. `mem_bus_wrapper` stays busy — and
-// `mem_transport_idle` therefore stays low — until its command or final write
-// beat is accepted, and that acceptance is the very edge at which this
-// module's input skid, channel skid or ticket FIFO captures it. There is no
-// cycle on which the SM looks quiet and the traffic is nowhere: a beat is in
-// the input skid or a channel skid from the edge it was taken, the write
-// counter is non-zero from the burst's first admitted beat, and the skid
-// emptying edge is the same edge that would have retired it. ANDing `idle`
-// into the per-SM drain predicate is therefore a strengthening with no window
-// between the two terms.
-//
-// ---------------------------------------------------------------------
-// QUEUE SIZING (why the response side is guaranteed-accept)
-//
-// At most MAX_READ_IDS reads are outstanding at once (§5.3.4: read ids are
-// unique while outstanding), so TICKET_DEPTH = MAX_READ_IDS is the exact
-// ceiling and the ticket FIFO cannot overflow. The worst case for one
-// channel's beat FIFO is EVERY outstanding read landing on that channel while
-// an older ticket waits elsewhere, i.e. MAX_READ_IDS lines × LINE_BEATS beats
-// with nothing popped; RESP_FIFO_LINES = MAX_READ_IDS sizes exactly to it.
-// Sizing to the ceiling removes response-side backpressure entirely, which is
-// also what makes the presenter trivially deadlock-free — no cross-channel
-// wait exists anywhere in the response path. A smaller RESP_FIFO_LINES would
-// need real response backpressure (AXI3 RREADY) and is deferred to the
-// adapter era.
-//
-// ---------------------------------------------------------------------
-// BY-CONSTRUCTION LEGALITIES (unguarded, the fifo_reg / mem_bus_wrapper
-// posture — checked in the TB, not in synthesizable logic)
-//
-//   - THE UPSTREAM MASTER HOLDS `up_address` CONSTANT ACROSS A WRITE BURST.
-//     `mem_bus_wrapper` drives `avl_address` from a command register captured
-//     once per burst, so decoding the channel from the address on every beat
-//     names one channel for the whole burst — which is what makes I2's
-//     "a burst never straddles" a property of the map alone. (Every beat
-//     carries its own address through the input skid, so the decode of a
-//     parked beat is the decode of the beat the master presented.)
-//   - THE UPSTREAM MASTER ISSUES NO COMMAND MID-BURST. The wrapper's engine is
-//     in MBW_WRITE until the final beat is accepted, so `up_read` can never
-//     interleave into a burst; a read that follows a burst's final beat may
-//     stand on the live face while that beat is still parked, and strict
-//     admission order keeps `up_beat_q` unambiguous.
-//   - AT MOST MAX_READ_IDS READS OUTSTANDING, so the ticket FIFO is never
-//     pushed while full and a beat FIFO is never pushed while full.
-//   - `ch_wr_complete[c]` ONLY EVER ANSWERS A BURST THIS MODULE LAUNCHED on
-//     channel c, so the write counter cannot underflow.
-//   - A CHANNEL RETURNS EXACTLY LINE_BEATS BEATS PER ACCEPTED READ, IN ORDER
-//     (§5.6.1 per port, applied per channel), so FIFO position attributes
-//     every beat.
-//
-// RESET / PANIC POSTURE. Reset abandons splitter state, the same contract
-// `mem_bus_wrapper` carries: legal under the one-launch-per-power-up harness
-// contract, and a future persistent control plane must observe `idle` before
-// relaunching.
+// Design note: resources/rtl_units/mem_port_splitter.md
 module mem_port_splitter #(
     // Downstream channels. Power of two; 1 is legal and degenerate (the decode
     // folds to a constant and the module becomes a registered pass-through
@@ -227,15 +50,16 @@ module mem_port_splitter #(
     parameter int unsigned NUM_CHANNELS = 4,
 
     // Channel = address[CH_SEL_LSB +: $clog2(NUM_CHANNELS)]. The default
-    // 29 is the 512 MB slicing of the deployment target's channel map; a
-    // simulation build sets it low enough that ordinary kernels span channels.
+    // 29 is the 512 MB pseudo-channel slicing of the deployment target
+    // (resources/aws_f2_target.md); test builds set it low enough that
+    // ordinary kernels span channels.
     parameter int unsigned CH_SEL_LSB = 29,
 
     // Issue-order record depth: the architectural ceiling on simultaneously
     // outstanding reads.
     parameter int unsigned TICKET_DEPTH = lsu_pkg::MAX_READ_IDS,
 
-    // Per-channel response storage, in LINES. See the sizing argument above.
+    // Per-channel response storage, in lines.
     parameter int unsigned RESP_FIFO_LINES = lsu_pkg::MAX_READ_IDS,
 
     // Outstanding posted write bursts admitted at once.
@@ -255,10 +79,8 @@ module mem_port_splitter #(
     input  logic [lsu_pkg::AVL_DATA_W-1:0]                   up_writedata,
     input  logic [lsu_pkg::AVL_BE_W-1:0]                     up_byteenable,
 
-    // Backward control out (REGISTERED backward: a flop — "the input skid
-    // holds a beat" — consumed by the SM's `mem_bus_wrapper` or the link's
-    // far end; asserted = this cycle's command or beat is refused and must be
-    // held. Low means the beat presented this cycle IS taken.)
+    // Backward control out (REGISTERED backward, to `mem_bus_wrapper` or the
+    // link's far end): high = hold the presented beat; low = it is taken.
     output logic                                             up_waitrequest,
 
     // Response out (REGISTERED forward, guaranteed-accept: Avalon-MM has no
@@ -282,10 +104,9 @@ module mem_port_splitter #(
     input  logic [NUM_CHANNELS-1:0]                          ch_readdatavalid,
     input  logic [NUM_CHANNELS-1:0][lsu_pkg::AVL_DATA_W-1:0] ch_readdata,
 
-    // Per-channel write-completion sideband in (REGISTERED forward): ONE
-    // PULSE PER COMPLETED WRITE BURST. The seam an Avalon→AXI3 adapter drives
-    // from BRESP; locally the harness slave models pulse it when they accept a
-    // burst's final beat.
+    // Per-channel write-completion pulse in (REGISTERED forward), one per
+    // completed write burst: `avl_axi3_bridge` drives it from BRESP (§5.6.2
+    // A-I4); the harness slave models pulse it at final-beat commit.
     input  logic [NUM_CHANNELS-1:0]                          ch_wr_complete,
 
     // =====================================================================
@@ -346,15 +167,13 @@ module mem_port_splitter #(
         $error("mem_port_splitter: CH_SEL_LSB + $clog2(NUM_CHANNELS) exceeds ADDR_W");
     end
     if (BAD_TICKETS != 0) begin : g_ticket_guard
-        // The sizing argument above IS the overflow guard: both FIFOs push
-        // unguarded, so an under-sized ticket queue silently overflows into
-        // misattributed fills — the highest-severity bug class.
+        // Both FIFOs push unguarded: an under-sized ticket queue would overflow
+        // into misattributed fills.
         $error("mem_port_splitter: TICKET_DEPTH must be >= MAX_READ_IDS");
     end
     if (BAD_BF_DEPTH != 0) begin : g_bf_depth_guard
-        // Guaranteed-accept (the deadlock-freedom argument) requires the
-        // full outstanding-read ceiling per channel until real response
-        // backpressure exists (the AXI3-era RREADY path).
+        // The response path has no backpressure, so each channel's beat FIFO
+        // must hold the full outstanding-read ceiling.
         $error("mem_port_splitter: RESP_FIFO_LINES must be >= MAX_READ_IDS");
     end
     if (BAD_WR_MAX != 0) begin : g_wr_max_guard
@@ -549,8 +368,8 @@ module mem_port_splitter #(
     logic            tk_full_q;
     logic            tk_pop;
 
-    // Unread occupancy outputs; the queue's legality is by construction (the
-    // header's MAX_READ_IDS ceiling), the mem_bus_wrapper pending-queue idiom.
+    // Unread occupancy outputs; at most MAX_READ_IDS reads are outstanding, so
+    // the queue never overflows.
     logic [$clog2(TICKET_DEPTH+1)-1:0] unused_tk_size_q;
     logic [$clog2(TICKET_DEPTH+1):0]   unused_tk_pushes_q;
 

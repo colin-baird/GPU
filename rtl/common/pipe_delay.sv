@@ -1,12 +1,11 @@
-// pipe_delay — generic enable-gated delay line: q reproduces d after DEPTH
-// accepted (en-high) cycles. DEPTH == 0 is legal and purely combinational
-// (q = d). No reset: delay-line contents are datapath.
+// pipe_delay: an enable-gated, reset-less delay line; q reproduces d after DEPTH en-high cycles.
+// No governing spec section; no sim counterpart.
+// Ports: d is captured on en-high cycles; q is REGISTERED forward (q = d at DEPTH = 0).
+// Parameters: DEPTH >= 0; DEPTH = 0 is purely combinational.
+// Control that must be a defined zero out of reset belongs in ctrl_pipe, not here.
 //
-// no-reset: contents are only architecturally consumed when the parent's
-// reset-qualified valid pipeline marks the corresponding slot live; parents
-// must gate consumption on such a qualifier. A chain that must carry CONTROL
-// (pulses, levels, a reset) with every rank a defined zero out of reset is
-// `ctrl_pipe`, not this module.
+// no-reset: contents are consumed only where the parent's reset-qualified valid pipeline
+// marks the slot live; parents must gate consumption on such a qualifier.
 module pipe_delay #(
     parameter int WIDTH = 8,
     parameter int DEPTH = 1
@@ -20,20 +19,13 @@ module pipe_delay #(
     generate
     if (DEPTH == 0) begin : g_pass
         assign q = d;
-        // DEPTH==0 is purely combinational; clk/en are structurally unused
-        // in this branch. The reduction consumes them so the lint stays
-        // precise about intent.
+        // clk and en are unused at DEPTH = 0; this reduction consumes them for the lint.
         /* verilator lint_off UNUSEDSIGNAL */
         logic unused_clk_en;
         /* verilator lint_on UNUSEDSIGNAL */
         always_comb unused_clk_en = clk ^ en;
     end else begin : g_pipe
-        // Pin the delay line to fabric FFs (fit-verified 2026-07-30):
-        // Quartus's auto shift-register replacement otherwise converts the
-        // deeper instances into altshift_taps/altsyncram RAM — inferred RAM
-        // outside rtl/prim/, a contract rule-2 violation (the tensor_array
-        // fit measured 15 M10K of it). Verilator/yosys ignore the vendor
-        // attribute.
+        // Shelved-flow attribute only; Vivado reads none here and may map deep instances to SRLs.
         (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *)
         logic [WIDTH-1:0] stage_q [DEPTH];
         always_ff @(posedge clk) begin

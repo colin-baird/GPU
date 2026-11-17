@@ -7,10 +7,9 @@
 // integer-exact and mirrors the corresponding Python datapath class line for
 // line; float never appears. All intermediates are int64_t (the model's I64).
 //
-// The RTL alignment convention (accuracy doc, "Implementation contract notes")
-// is used throughout: the intra-segment fraction f (fw bits) is left-aligned to
-// Q0.16 and the interpolation is (base << 16) + slope*f16 + 2^15) >> 16, which
-// is provably bit-identical to the model's variable-FW form.
+// Interpolation uses the fixed convention of spec sec 2.3.1: the fw-bit fraction f is
+// left-aligned to Q0.16 and y = ((base << 16) + slope*f16 + 2^15) >> 16, bit-identical
+// to the Python model's variable-width form.
 
 namespace gpu_sim {
 namespace {
@@ -125,12 +124,12 @@ I64 eval_clamp(const LookupTable& table, const sfu::SfuDescriptor& d,
                uint32_t rs1_val) {
     const uint32_t f_in = d.f_in;
     const uint32_t log2s = d.log2segs;
-    const uint32_t aux = d.aux;              // log2 of domain bound (== 3 -> 8)
+    const uint32_t aux = d.aux;              // log2 of the domain bound
     const uint32_t fw = f_in + aux - log2s;
     I64 x = static_cast<I64>(static_cast<int32_t>(rs1_val));  // signed input
     bool neg = x < 0;
     I64 xa = x < 0 ? -x : x;
-    I64 bound_lsb = (I64(1) << aux) << f_in;  // (2^aux) << f_in  (= 8 << f_in)
+    I64 bound_lsb = (I64(1) << aux) << f_in;  // the domain bound in input LSBs
     bool over = xa >= bound_lsb;
     I64 xc = xa < (bound_lsb - 1) ? xa : (bound_lsb - 1);
     I64 k = xc >> fw;
@@ -186,7 +185,7 @@ uint32_t sfu_evaluate(const LookupTable& table, uint8_t func_id,
     I64 result;
     switch (d.pre) {
         case sfu::PreMode::RAW:
-            // Bypass: entry returned verbatim (legacy TLOOKUP over the region).
+            // Bypass: the entry is returned verbatim, as TLOOKUP over the region.
             return table.read(d.table_base + rs1_val);
         case sfu::PreMode::EXP_SPLIT:
             result = eval_exp_split(table, d, rs1_val);

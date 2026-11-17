@@ -43,9 +43,8 @@ void MemoryBoundaryTraceWriter::begin_cycle(uint64_t cycle) {
 
 void MemoryBoundaryTraceWriter::stage_read_request(uint32_t line_addr,
                                                    uint32_t id) {
-    // One registered read-request slot per cycle (schema 4.6.3); a second
-    // staging in one cycle is a producer bug, caught here rather than at the
-    // strict replay parser.
+    // One registered read-request slot per cycle (trace_and_perf_counters.md
+    // §4.6); a second staging in one cycle is a producer bug.
     assert(read_requests_.empty());
     read_requests_.push_back(AddrIdRecord{line_addr, id});
 }
@@ -70,9 +69,8 @@ void MemoryBoundaryTraceWriter::stage_write_ack(uint32_t line_addr) {
 
 void MemoryBoundaryTraceWriter::commit_cycle() {
     if (!out_.is_open()) return;
-    // Flush order IS the schema's intra-cycle stream order. It is fixed here
-    // rather than by producer sweep position so a producer moving within the
-    // tick cannot reshape the file.
+    // Flush order is the schema's intra-cycle stream order, independent of
+    // where each producer sits in the evaluate sweep.
     if (request_stall_) {
         out_ << "MEM_REQ_STALL " << cycle_ << '\n';
     }

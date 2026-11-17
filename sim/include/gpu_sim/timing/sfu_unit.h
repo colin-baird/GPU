@@ -9,16 +9,11 @@ namespace gpu_sim {
 
 class WritebackArbiter;
 
-// Special Function Unit (spec sec 2.3). Executes both the raw TLOOKUP table
-// read (function ID 0) and the unified PWL special functions (function IDs
-// 1..15) — the functional model owns the bit-exact result; this unit models
-// only the timing. Structurally it is a single busy slot, a result rank with
-// a skid rank behind it (spec sec 4.7), a freeze self-gate, and the x0
-// writeback guard.
-// The busy occupancy is RUNTIME:
-// compute_sfu_occupancy(num_sfu_lanes) = ceil(WARP_SIZE / num_sfu_lanes) group
-// cycles + SFU_PIPE_DEPTH (24 at the default 2 lanes), armed like MULTIPLY's
-// runtime drain spacing rather than a compile-time constant.
+// Special Function Unit timing (spec §2.3, §4.6), mirroring rtl/core/sfu_unit.sv: raw TLOOKUP
+// (function ID 0) and the PWL functions (IDs 1..15), whose results the functional model owns.
+// A single busy slot counts down occupancy_ cycles, then the result passes to a result rank
+// with a skid rank behind it (spec §4.7). The scheduler spaces issues by the same occupancy.
+// commit() holds everything on a frozen cycle. Peer pointers are null in unit tests.
 class SfuUnit : public ExecutionUnit, public RegisteredStage {
 public:
     SfuUnit(Stats& stats, uint32_t num_sfu_lanes = kNumSfuLanes)
@@ -32,7 +27,6 @@ public:
                skid_buffer_.current().valid;
     }
 
-    // Nullptr-tolerant back-pointers for unit tests.
     void set_operand_collector(class OperandCollector* opcoll) {
         opcoll_ = opcoll;
     }
@@ -41,11 +35,8 @@ public:
     }
     void set_sim_cycle(const uint64_t* cycle) { sim_cycle_ = cycle; }
 
-    // Re-establish the carry-forward iterative state at the top of the
-    // tick. busy_, cycles_remaining_, pending_result_ are genuine
-    // multi-cycle carry-forward. seed_all() also seeds result_buffer_ and
-    // skid_buffer_; that is byte-identical because evaluate() unconditionally
-    // restages both at its top before any conditional write.
+    // busy_, cycles_remaining_ and pending_result_ carry across cycles; the two ranks are
+    // reassigned at the top of evaluate().
     void seed_next() override { seed_all(); }
     void evaluate() override;
     void commit() override;
@@ -70,62 +61,39 @@ public:
         return busy_.current() ? &pending_result_.current() : nullptr;
     }
     const WritebackEntry* result_entry() const {
-        // The result buffer is a plain double-buffered pipeline register.
-        // The trace path runs after commit(), so it reads the committed slot.
+        // Committed result rank, read by the trace path after commit().
         return result_buffer_.current().valid ? &result_buffer_.current() : nullptr;
     }
 
 private:
-    // The SELECTED writeback face this cycle (spec sec 4.7): the skid rank
-    // while the arbiter's REGISTERED writeback stall is high, the result rank
-    // while it is low. Defined in the .cpp, which has the arbiter's complete
-    // type. With no arbiter wired (isolated unit tests) the result rank is
-    // always selected.
+    // The selected writeback face (spec §4.7): the skid rank while the arbiter's registered
+    // writeback stall is high, else the result rank (always, with no arbiter).
     const WritebackEntry& selected_face() const;
 
-    // SFU function ID of an accepted op, for the per-function instruction
-    // stats: 0 for raw TLOOKUP (InstructionType::TLOOKUP), the decoded
-    // sfu_func_id for InstructionType::SFU.
+    // Function ID for the per-function stats: 0 for TLOOKUP, else the decoded sfu_func_id.
     static uint8_t func_id_of(const DecodedInstruction& d) {
         return d.type == InstructionType::SFU ? d.sfu_func_id : uint8_t{0};
     }
 
-    // Per-warp busy occupancy: compute_sfu_occupancy(num_sfu_lanes). Runtime-
-    // configured at construction (default 24 at 2 lanes), the SFU analog of
-    // MultiplyUnit::drain_groups_.
+    // compute_sfu_occupancy(num_sfu_lanes).
     uint32_t occupancy_;        // config
 
     Stats& stats_;
-    // Every cross-cycle field is a Reg<T>.
     Reg<bool> busy_;
     Reg<uint32_t> cycles_remaining_;
     Reg<WritebackEntry> pending_result_;
     Reg<WritebackEntry> result_buffer_;
-    // The SKID rank behind result_buffer_ (spec sec 4.7). evaluate() stages it
-    // from result_buffer_'s committed value UNCONDITIONALLY, so on every
-    // unfrozen edge it captures exactly what result_buffer_'s overwrite would
-    // otherwise have discarded — copying an INVALID entry matters as much as
-    // copying a valid one, because that is what stops a consumed entry from
-    // ever being re-presented as a stale skid. At the default geometry the
-    // SFU's per-warp occupancy is far wider than any observed freeze run, so
-    // this rank is never expected to hold a second live entry; it is built
-    // uniformly on all three fixed units rather than resting on that cadence
-    // argument.
+    // Skid rank behind result_buffer_ (spec §4.7), staged from its committed value every cycle,
+    // an invalid entry included, so a consumed result is never presented again.
     Reg<WritebackEntry> skid_buffer_;
 
-    // Per-cycle scratch flags for Stats relocation. evaluate() assigns
-    // busy_this_cycle_; accept() sets accepted_this_cycle_ / accepted_func_id_.
-    // Both consumed at commit() so a re-evaluated frozen cycle does not
-    // double-count sfu_stats.
+    // Per-cycle Stats samples, counted at an unfrozen commit().
     Wire<bool> busy_this_cycle_;
     Wire<bool> accepted_this_cycle_;
     Wire<uint8_t> accepted_func_id_;
-    // This cycle's sample of the arbiter's REGISTERED writeback stall, taken
-    // ONCE at the top of evaluate(); commit() self-gates on it rather than
-    // reading the arbiter, so this stage's commit is order-independent.
+    // The arbiter's registered writeback stall, sampled once at the top of evaluate().
     Wire<bool> frozen_this_cycle_;
 
-    // Nullptr-tolerant back-pointers for unit tests.
     OperandCollector* opcoll_ = nullptr;     // back-pointer
     WritebackArbiter* wb_arbiter_ = nullptr; // back-pointer
     const uint64_t* sim_cycle_ = nullptr;    // back-pointer

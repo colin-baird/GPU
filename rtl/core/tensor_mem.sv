@@ -1,109 +1,50 @@
-// tensor_mem — the SM-global Tensor Memory unit (spec §7.1): TMEM_COLS = 32
-// columns ("banks" in the sim/spec vocabulary) of INT32 accumulators over
-// TMEM_ROWS rows, plus the accumulate read-modify-write datapath that applies
-// the tensor array's output rows (§4.6.1) and the TMEMRD read port.
+// tensor_mem — the SM-global Tensor Memory: TMEM_COLS INT32 columns ("banks" in the spec)
+// over TMEM_ROWS rows, the accumulate read-modify-write that applies the array's output rows,
+// the overwrite port for TMEMLD/TMEMZ, the TMEMRD read port and the reset zero sweep.
 //
-// Sim mirror: FunctionalTensorMemory (architectural state and clamp rules) and
-// TensorUnit's completion timing (tmma_completion_offset() =
-// array_dim + array_latency() + tmem_rmw_pipeline_depth). The array
-// (rtl/core/tensor_array.sv) commits a tile's last output row at S+52; this
-// unit presents that row's TMEM write — and fires the op's completion —
-// TMEM_RMW_PIPE cycles later at S+55, the same cycle the model computes.
-// This unit's own term, TMEM_RMW_PIPE, is what the cross-check against the
-// sim pins.
+// Spec: §7.1, §4.6.1, §4.3, §6.6, §4.7.
+// Sim mirror: FunctionalTensorMemory (sim/include/gpu_sim/functional/tensor_memory.h) for
+// state and clamps; TensorUnit::tmma_completion_offset() (sim/src/timing/tensor_unit.cpp)
+// for timing. The array presents a tile's last row at S + DIM + TENSOR_ARRAY_LAT; this unit
+// presents its write TMEM_RMW_PIPE later, at S + tensor_pkg::TENSOR_TMMA_LAT.
 //
-// ---------------------------------------------------------------------
-// Row-parity banking (spec §7.1)
+// Row-parity banking (§7.1): each column is two TMEM_ROWS/2 x 32 prim_ram_sdp slices; row[0]
+// selects the physical-parity slice (not §9.1's software accumulator parities), row[8:1] is
+// the slice address, and higher bits mean out of range.
 //
-// TMMA is `+=`, so each output row costs 1R + 1W — the entire port budget of
-// a simple-dual-port BRAM — leaving TMEMRD portless. Each column is therefore
-// two TMEM_ROWS/2 x 32 prim_ram_sdp slices: row bit 0 selects the PHYSICAL ROW
-// PARITY slice, row bits [8:1] are the slice address. (These physical parities
-// are NOT §9.1's software "accumulator parities" — see tensor_pkg.) A TMMA
-// drain walks consecutive rows one per cycle, so the accumulate read strictly
-// alternates slices, and the odd RMW depth puts the RMW's own read and write on
-// opposite slices in every cycle: the accumulate path never contends with
-// itself, and each slice carries exactly 1R + 1W.
+// Ports (every forward input is REGISTERED forward and sampled on accepted cycles only):
+//   acc_*  accumulate beat from tensor_array (data) and tensor_drain (row, half, last);
+//     accepted on acc_valid_q && !stall[0]. No backpressure.
+//   ovw_*  overwrite row (TMEMZ zeros, TMEMLD's scratchpad row); accepted on
+//     ovw_valid_q && !stall[1].
+//   rd_*, rd_stall  TMEMRD request, accepted on rd_valid_q && !rd_stall && !stall[1];
+//     rd_stall is COMBINATIONAL backward and reports the port conflict alone. Data returns
+//     REGISTERED 2 accepted cycles after the grant.
+//   zero_start / zero_busy_q  §6.6 CTRL.RESET sweep: REGISTERED pulse in, status out.
+//   *_commit_*  REGISTERED pulses on the cycle the matching write is presented (§4.6.1's
+//     uniform completion rule), also for a row-clamped op whose write is dropped.
+//   stall  REGISTERED backward global writeback freeze (§4.7), high on the frozen cycle, as
+//     two identical replicas: [0] gates the accumulate pipeline and its fire terms, [1] the
+//     overwrite port, zero sweep and TMEMRD path. No register reads both.
 //
-// TMEMRD arbitrates for the read port of its row's parity and LOSES to the
-// accumulate read (`rd_stall`) — a fixed-cadence systolic array has no
-// backpressure path. In an integrated machine that arbitration never fires,
-// because the §4.3 TMEMRD parity issue-gate holds a colliding TMEMRD out of
-// issue two cycles earlier. **That gate's two-ahead drain-parity status is
-// published by the ORCHESTRATOR from its stream counters, not by this unit**:
-// tensor_mem sees rows only as they arrive and cannot honestly look ahead. The
-// arbiter here is defense-in-depth, and "gate-obeying TMEMRD traffic never sees
-// rd_stall" is a standing cluster-level invariant.
+// Driver contract (the a_* properties in rtl/formal/tensor_mem_sva.sv): producers freeze
+// on the same stall; an overwrite never overlaps an in-flight accumulate RMW; no traffic
+// while zero_busy_q; no TMEMRD of a row with a write in flight to it; a denied TMEMRD
+// request holds stable until accepted.
 //
-// ---------------------------------------------------------------------
-// Port contract
+// Invariants:
+//   1. The accumulate path never contends with itself: consecutive drain rows alternate
+//      slices and the odd RMW depth puts each cycle's read and write on opposite slices.
+//   2. TMEMRD loses to the accumulate read; gate-obeying traffic never sees rd_stall,
+//      because the §4.3 parity gate (fed by tensor_drain's drain_parity_*) holds it at issue.
+//   3. Every register and every RAM wen/ren is freeze-gated: a frozen cycle accepts and
+//      writes nothing. tensor_array holds out_row_valid_q while frozen, so an unfrozen
+//      tensor_mem would accumulate a row twice.
+//   4. While frozen the commit pulses hold and the write is suppressed, so a consumer frozen
+//      by the same wire sees exactly one accepted commit.
 //
-//   - Every forward input is REGISTERED forward (the producer's flop outputs),
-//     sampled on ACCEPTED cycles only. Acceptance predicates:
-//         accumulate beat : acc_valid_q && !stall[0]
-//         overwrite       : ovw_valid_q && !stall[1]
-//         TMEMRD request  : rd_valid_q  && !rd_stall && !stall[1]
-//     `rd_stall` reports the port conflict alone; the global freeze is not
-//     folded into it, exactly as the accumulate port has no stall wire at all
-//     (the producer freezes itself on the same `stall`).
-//   - `stall` is the REGISTERED backward global writeback freeze — the
-//     arbiter's registered stall, high on the frozen cycle itself — arriving
-//     as TWO identical replicas. Every register in this unit CE-gates on a
-//     tick enable derived from one of them, and every RAM `wen`/`ren` is
-//     gated with it, so a frozen cycle accepts nothing, writes nothing, and
-//     re-evaluates identically after release. The two replicas split the
-//     unit's registers into halves of roughly equal mass, so neither driver
-//     carries the whole unit's clock-enable load: replica 0 gates the
-//     accumulate RMW pipeline — its valid chain, its metadata and addend
-//     pipes, the capture rank and the sum rank — and the accumulate port's
-//     fire terms; replica 1 gates the overwrite port, the zero sweep and the
-//     TMEMRD return path with theirs. No register reads both, and both carry
-//     the same bit on every cycle, so the split is physical only. The freeze
-//     is correctness-critical rather than cosmetic: on a frozen cycle
-//     tensor_array HOLDS out_row_valid_q high, so an unfrozen tensor_mem
-//     would accumulate the same row twice.
-//   - Completion pulses (acc_commit_valid_q / acc_commit_last_q /
-//     ovw_commit_valid_q) fire the cycle the corresponding write is PRESENTED,
-//     which is the uniform completion rule of §4.6.1. They fire for a
-//     row-clamped op too — the write is dropped, but the op still completes
-//     (FunctionalTensorMemory drops the effect, the orchestrator still retires
-//     the entry). On a frozen cycle the pulse HOLDS while the write is
-//     suppressed, so the consumer — frozen by the same wire — sees exactly one
-//     accepted commit cycle.
-//
-// Driver contract (checked as SVA ASSUMPTIONS in rtl/formal/tensor_mem_sva.sv,
-// never as logic — the orchestrator's strict FIFO ordering guarantees them):
-//   - An overwrite never overlaps an in-flight accumulate RMW to any row (a
-//     TMEMLD/TMEMZ starts only after every prior FIFO op has completed, §4.6.1).
-//   - No accumulate / overwrite / TMEMRD traffic while zero_busy_q: the sweep
-//     owns the write ports and writes every slice address, so a concurrent
-//     read would be a same-address read-during-write, which the M10K leaves
-//     UNDEFINED (prim_ram_sdp artifact 4, spec §7.1 UNPREDICTABLE).
-//   - A TMEMRD never targets a row with an accumulate/overwrite write in
-//     flight to it (same UNPREDICTABLE same-row R+W case).
-//   - A stalled TMEMRD request is held stable until accepted.
-//
-// ---------------------------------------------------------------------
-// Why the slices are instantiated with OUTPUT_REG = 0
-//
-// prim_ram_sdp's internal read pipeline has NO clock enable. With OUTPUT_REG=1
-// its second stage advances on every real edge, so a read accepted at t
-// presents its data during exactly one real cycle t+2 — but a consumer frozen
-// by `stall` at t+2 lives in logical time and would read t+2's port one real
-// cycle later, by which point a read accepted at t+1 (back-to-back reads are
-// the steady state of a drain) has already pushed its data through. The datum
-// would be silently lost. With OUTPUT_REG=0 the wrapper's only read state
-// (rd_s1_q) updates ONLY when `ren` is high, and `ren` is gated by !stall — so
-// the RAM freezes with the unit — and the unit's own CE-gated capture register
-// below supplies the second read stage. Architecturally nothing moves: the
-// capture flop IS §4.6.1's "RAM q registered (c1)" stage, the RMW depth stays
-// exactly TMEM_RMW_PIPE = 3, and TMEMRD data still lands 2 accepted cycles
-// after its grant. Physically one register moves out of the M10K's output
-// register into fabric (the block count is unchanged; SYNTH-PENDING).
-//
-// Package references are fully qualified in the port list and aliased via
-// localparam in the body — no import statement survives the yosys default
-// frontend (rtl_coding_standard.md § Imports).
+// Package references are fully qualified in the port list and aliased via localparam in the
+// body; no import form survives the yosys default frontend (rtl_coding_standard.md § Imports).
 module tensor_mem (
     input  logic                                       clk,
     input  logic                                       rst_n,
@@ -126,16 +67,15 @@ module tensor_mem (
     input  logic                                       rd_valid_q,
     input  logic [tensor_pkg::TMEM_ROW_W-1:0]          rd_row_q,
 
-    // Zero sweep start (REGISTERED forward pulse: §6.6 CTRL.RESET /
-    // kernel-launch hook).
+    // Zero sweep start (REGISTERED forward pulse: §6.6 CTRL.RESET).
     input  logic                                       zero_start,
 
     // TMEMRD data out (REGISTERED forward, 2 accepted cycles after the grant).
     output logic                                       rd_data_valid_q,
     output logic [tensor_pkg::TMEM_FULL_ROW_BITS-1:0]  rd_data_q,
 
-    // Completion pulses out (REGISTERED forward; the source for the future
-    // scoreboard's backward outstanding-tensor decrement).
+    // Completion pulses out (REGISTERED forward). Unconnected in tensor_core_cluster, where
+    // op completion is tensor_drain's head_done_q; the unit TB and SVA observe them.
     output logic                                       acc_commit_valid_q,
     output logic                                       acc_commit_last_q,
     output logic                                       ovw_commit_valid_q,
@@ -147,10 +87,8 @@ module tensor_mem (
     // arbiter, consumer = the TMEMRD requester, which holds and retries).
     output logic                                       rd_stall,
 
-    // Backward control in (REGISTERED backward: producer = the writeback
-    // arbiter's registered stall, routed through the orchestrator; asserted
-    // = "this cycle is frozen", consumer = every register in this unit). Two
-    // replicas carrying the same bit; the header states which half each gates.
+    // Global freeze (REGISTERED backward), high on the frozen cycle; two replicas carrying
+    // the same bit, split as the header states.
     input  logic [1:0]                                 stall
 );
 
@@ -165,7 +103,7 @@ module tensor_mem (
     localparam int HALF_BITS   = tensor_pkg::TENSOR_OUT_ROW_BITS;  // 512
     localparam int META_W      = ROW_W + 2;                        // row, half, last
 
-    // The freeze, split across the unit's two register halves (header).
+    // [0] gates the accumulate half, [1] the overwrite / sweep / TMEMRD half.
     logic tick_en_acc;
     logic tick_en_mov;
     assign tick_en_acc = !stall[0];
@@ -190,14 +128,10 @@ module tensor_mem (
     assign rd_raddr = rd_row_q[SLICE_AW:1];
 
     // ---- read-port arbitration (spec §7.1: TMEMRD loses) ------------------
-    // The accumulate read is the port demand of THIS cycle; a clamped beat
-    // performs no read and so blocks nothing (strictly more permissive than
-    // the §4.3 issue gate, which is clamp-blind — gate-obeying traffic is
-    // unaffected either way).
-    // A clamped TMEMRD needs no port either — it returns zeros — but it still
-    // arbitrates, keeping rd_stall exactly the clamp-blind expression the §4.3
-    // issue gate reasons about. Denying a read that would not have used the
-    // port is conservative and costs a retry, never correctness.
+    // A clamped accumulate beat performs no read and blocks nothing, which is more permissive
+    // than the clamp-blind §4.3 gate. A clamped TMEMRD (it returns zeros) still arbitrates,
+    // so rd_stall stays the clamp-blind expression the gate reasons about; a needless denial
+    // costs a retry, never correctness.
     logic acc_read_active;
     logic acc_ren_fire;
     logic rd_grant;
@@ -216,8 +150,7 @@ module tensor_mem (
     logic [FULL_BITS-1:0] slice_rdata[2];
     logic [FULL_BITS-1:0] w_data;
 
-    // genvars declared outside the loop headers: Quartus Lite rejects the
-    // inline form (multi-frontend subset rule).
+    // genvars declared outside the loop headers (rtl_coding_standard.md, frontend subset).
     genvar gp;
     genvar gc;
     generate
@@ -226,7 +159,7 @@ module tensor_mem (
             prim_ram_sdp #(
                 .WIDTH     (ACC_W),
                 .DEPTH     (SLICE_DEPTH),
-                .OUTPUT_REG(0)              // see the header: freeze discipline
+                .OUTPUT_REG(0)              // freeze discipline, see acc_rdata_q
             ) u_slice (
                 .clk    (clk),
                 .wen    (wen_mask[gp][gc]),
@@ -269,16 +202,10 @@ module tensor_mem (
     end
 
     // ---- accumulate RMW pipeline (depth TMEM_RMW_PIPE) --------------------
-    // c0: beat accepted, read address presented (above)
-    // c1: slice data available, captured
-    // c2: 16 wrapping-INT32 adds, sum registered
-    // c3: write presented, completion fires
-    //
-    // Consecutive beats pipeline one per cycle. Chained accumulates into the
-    // SAME row are safe without any interlock: a row recurs no sooner than the
-    // array's 16-cycle tile cadence, far beyond the depth-3 pipe, so the later
-    // beat's read is accepted strictly after the earlier beat's write (the
-    // wrapper guarantees a write is visible to every LATER accepted read).
+    // c0 read address presented; c1 slice data captured; c2 HALF wrapping adds registered;
+    // c3 write presented and completion fires. One beat per cycle. A row recurs no sooner
+    // than the DIM-cycle tile cadence, longer than the pipe, so a later beat's read is
+    // accepted after the earlier beat's write and needs no interlock.
     logic [RMW-1:0] acc_vld_q;   // [0] live in c1, [1] in c2, [2] in c3
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -343,7 +270,10 @@ module tensor_mem (
         .q  (acc_data_d2)
     );
 
-    // c1 capture: the unit-owned read register (see the OUTPUT_REG note).
+    // c1 capture, the slices' second read stage. The slices run at OUTPUT_REG = 0 because
+    // prim_ram_sdp's output register has no freeze enable: a frozen consumer would lose the
+    // datum of a back-to-back read. At 0 the wrapper's only read state updates on ren, which
+    // is freeze-gated, and this CE-gated register is §4.6.1's "RAM q registered (c1)" stage.
     logic [FULL_BITS-1:0] acc_slice_sel;
     logic [HALF_BITS-1:0] acc_rdata_sel;
     logic [HALF_BITS-1:0] acc_rdata_q;
@@ -415,13 +345,10 @@ module tensor_mem (
     assign ovw_commit_valid_q = ovw_wr_valid_q;
 
     // ---- zero sweep (spec §6.6) ------------------------------------------
-    // SLICE_DEPTH accepted cycles, writing both parities' full rows at one
-    // slice address per cycle (rows 2a and 2a+1), i.e. all TMEM_ROWS rows.
-    // Write ports only — the sweep never touches a read port — but the driver
-    // contract still forbids concurrent traffic, because a read of the address
-    // being swept is an UNDEFINED same-address read-during-write.
-    // Widths: SLICE_AW == 8 is fixed by TMEM_ROWS == 512 (tensor_array's
-    // DIM == 16 counters set the precedent).
+    // SLICE_DEPTH accepted cycles, writing rows 2a and 2a+1 in full at slice address a.
+    // Write ports only; concurrent traffic is still forbidden because a read of the swept
+    // address is an undefined same-address read-during-write (prim_ram_sdp).
+    // SLICE_AW == 8 assumes TMEM_ROWS == 512.
     logic [SLICE_AW-1:0] sweep_addr_q;
     always_ff @(posedge clk) begin
         if (!rst_n) begin

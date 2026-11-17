@@ -2,25 +2,13 @@
 
 #include <cstdint>
 
-// SFU (Special Function Unit) image + descriptor format.
+// SFU image and descriptor format (spec §2.3.3): the C++ mirror of the layout documented
+// above pack_desc in tools/sfu_tablegen.py, the golden model and table generator, which a
+// change here must track.
 //
-// This header is the single C++ source of truth for the SFU host-image layout
-// and descriptor bit fields. It MIRRORS the AUTHORITATIVE layout documented in
-// tools/sfu_tablegen.py (the comment block above `pack_desc`), which is the
-// bit-exact golden model and the production table generator. Any change here
-// must track that tool; the two cannot drift.
-//
-// Image layout (1040 little-endian uint32 words):
-//   words [0 .. 1023]    segment table BRAM. Each entry packs one
-//                        (base, slope) pair: entry = base[15:0] | slope[31:16],
-//                        slope a two's-complement int16, base interpreted as
-//                        int16 (signed) or uint16 per the descriptor's
-//                        BASE_UNSIGNED bit.
-//   words [1024 .. 1039] the 16 function descriptors (one per function ID).
-//
-// A 1024-word (table-only) image leaves the descriptors zero; an all-zero
-// descriptor decodes as RAW (unconfigured slots behave like legacy TLOOKUP
-// over the table region).
+// Image: 1040 little-endian uint32 words. Words [0, 1024) are the segment table, one
+// (base, slope) entry each; words [1024, 1040) are the 16 function descriptors. A table-only
+// image leaves the descriptors zero, and a zero descriptor decodes as RAW (a raw TLOOKUP).
 
 namespace gpu_sim {
 namespace sfu {
@@ -31,21 +19,17 @@ constexpr uint32_t kNumDescriptors = 16;    // function descriptors (fn IDs 0..1
 constexpr uint32_t kImageWords     = kTableWords + kNumDescriptors;  // 1040
 
 // ---- Pipeline depth --------------------------------------------------------
-// Unified 8-stage PWL lane pipeline (spec sec 2.3.4 / 4.6): S0 prep, S1
-// normalize, S2 table address, S3 table data, S4 interpolation operand setup,
-// S5 DSP multiply-accumulate, S6 POST shift, S7 POST fixup + result collect —
-// behind the descriptor-select face cycle. That face cycle is group 0's own
-// steer cycle and each later group steers during its predecessor's S0, so the
-// face falls inside the drain-group window rather than adding to this depth:
-// the per-warp SFU occupancy is ceil(WARP_SIZE / num_sfu_lanes) drain-group
-// cycles + this depth.
+// Lane pipeline depth (spec §2.3.4, §4.6): S0 prep, S1 normalize, S2 table address, S3 table
+// data, S4 interpolation setup, S5 DSP multiply-accumulate, S6 POST shift, S7 POST fixup and
+// collect. The descriptor-select face cycle falls inside the drain-group window (each group
+// steers during its predecessor's S0), so it adds nothing here; see compute_sfu_occupancy().
 constexpr uint32_t SFU_PIPE_DEPTH = 8;
 
 // ---- Descriptor mode enums (values match tools/sfu_tablegen.py) ------------
 
 // PRE — range reduction (descriptor bits [3:0]).
 enum class PreMode : uint8_t {
-    RAW           = 0,  // bypass: entry returned verbatim (legacy TLOOKUP)
+    RAW           = 0,  // bypass: entry returned verbatim (TLOOKUP)
     CLAMP         = 1,  // saturate |x| to [0, 2^AUX); sigmoid family
     EXP_SPLIT     = 2,  // integer/fraction split of an unsigned magnitude
     CLZ_NORM      = 3,  // CLZ normalize mantissa into [1, 2)
@@ -71,17 +55,8 @@ enum class PostMode : uint8_t {
     NORM_PACK  = 5,  // (e << 16) | mantissa, bypass shifter   (RECIP_NORM)
 };
 
-// ---- Descriptor bit-field layout (mirrors pack_desc) -----------------------
-//   bits [3:0]   PRE
-//   bits [5:4]   SYM
-//   bits [8:6]   POST
-//   bit  [9]     OVF   (0 = flat, 1 = linear: substitute unclamped |x|)
-//   bits [13:10] F_IN  (input fraction bits; CLAMP / EXP_SPLIT families)
-//   bits [17:14] LOG2SEGS
-//   bits [27:18] TABLE_BASE (word index into the segment table)
-//   bit  [28]    BASE_UNSIGNED
-//   bits [30:29] AUX   (CLAMP: log2 of domain bound; WRAP: quarter-turn offset)
-//   bit  [31]    reserved (0)
+// ---- Descriptor bit-field layout --------------------------------------------
+// Field positions and meanings: the table above pack_desc in tools/sfu_tablegen.py.
 constexpr uint32_t kPreShift  = 0;   constexpr uint32_t kPreMask  = 0xF;
 constexpr uint32_t kSymShift  = 4;   constexpr uint32_t kSymMask  = 0x3;
 constexpr uint32_t kPostShift = 6;   constexpr uint32_t kPostMask = 0x7;
@@ -92,18 +67,14 @@ constexpr uint32_t kTableBaseShift = 18; constexpr uint32_t kTableBaseMask = 0x3
 constexpr uint32_t kBaseUnsignedShift = 28; constexpr uint32_t kBaseUnsignedMask = 0x1;
 constexpr uint32_t kAuxShift  = 29;  constexpr uint32_t kAuxMask  = 0x3;
 
-// The Q0.15 representation of 1.0, used as the COMPL complement constant
-// (1 - y). SIGMOID (Q0.15 output) is the only COMPL function in the locked
-// image set, so the complement "one" is a fixed format constant rather than a
-// descriptor field. See the golden model's SigmoidFamily(sym='compl').
+// Q0.15 1.0, the COMPL complement constant (1 - y). Sigmoid is the only COMPL function, so
+// the constant is fixed rather than a descriptor field (SigmoidFamily in tools/sfu_tablegen.py).
 constexpr uint32_t kComplOneQ15 = 1u << 15;
 
-// Fixed intra-segment fraction width for the CLZ-normalized families
-// (RECIP / RSQRT / LOG2 / RECIP_NORM). The normalized mantissa's below-leading
-// bits are split into LOG2SEGS index bits + this many fraction bits; the value
-// is a datapath convention (not carried in the descriptor, whose F_IN is 0 for
-// these) and is load-bearing for bit-exactness against the golden model
-// (RecipU32/RsqrtU32/Log2U32 all use fw = 12).
+// Intra-segment fraction width of the CLZ-normalized families (RECIP, RSQRT, LOG2,
+// RECIP_NORM): the mantissa below the leading bit splits into LOG2SEGS index bits and this many
+// fraction bits. Not a descriptor field (F_IN is 0 for these); must equal the golden model's
+// fw = 12 for bit-exactness.
 constexpr uint32_t kClzFracWidth = 12;
 
 // Decoded view of a function descriptor word.

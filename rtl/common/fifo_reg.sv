@@ -1,82 +1,23 @@
-// fifo_reg — synchronous FIFO with a show-ahead (first-word-fall-through)
-// REGISTERED head, storing its entries in a register file. The form for
-// shallow queues, where DEPTH x WIDTH is small enough to flop and a block RAM
-// would be waste (and, at these depths, would be an MLAB the fitter inferred
-// behind the design's back — rtl/CLAUDE.md rule 2 puts all storage inference
-// in rtl/prim/, so rtl/common/ either flops it or instantiates a wrapper).
+// fifo_reg: synchronous FIFO with a show-ahead REGISTERED head and flopped entry storage, for
+// queues shallow enough to flop. No governing spec section; no sim counterpart.
+// Port-compatible with fifo_ram and fifo_mlab (same ports, semantics, WIDTH and DEPTH): a queue
+// re-points by module name alone, and a contract change lands in all three files. EN_REPL
+// (here and in fifo_mlab) is physical only; a re-point to fifo_ram drops it.
 //
-// **Port-compatible with fifo_ram and fifo_mlab**: the three modules expose
-// the identical PORT list with identical semantics and share the WIDTH /
-// DEPTH parameters, so a queue may be re-pointed between them by changing the
-// module name alone. fifo_reg accepts ONE extra parameter, EN_REPL, which is
-// a physical tuning knob with no behavioral effect at any legal value (see
-// below); fifo_mlab carries its own EN_REPL for the same fan-out shape at
-// its head capture, while fifo_ram has none — a queue that overrides it
-// drops the override when it re-points to fifo_ram. Pick fifo_reg when the storage
-// fits comfortably in registers, fifo_mlab for a wide-shallow record at a
-// power-of-two DEPTH of at most 32 (one prim_ram_mlab ring), fifo_ram (which
-// backs its bulk with a prim_ram_sdp instance) when the queue warrants a
-// block RAM. Any change to the contract below must land in all three files.
+// Ports: push / push_data REGISTERED forward in. head_valid_q / head_data_q and the occupancy
+// outputs REGISTERED forward. pop COMBINATIONAL backward from the head's consumer. stall
+// COMBINATIONAL backward (the writeback-stall freeze): a stalled cycle changes no register.
+// Illegal and unguarded, so the producer makes both structurally impossible: push while
+// full_q (even with a same-cycle pop), and pop while !head_valid_q.
+// Parameters: 1 <= EN_REPL <= WIDTH (elaboration-guarded).
 //
-// ---------------------------------------------------------------------
-// The show-ahead contract (identical to fifo_ram's)
-//
-//   - REGISTERED head. head_valid_q / head_data_q are flop outputs — the head
-//     data IS entry_q[0]'s register, wired straight out. There is no
-//     combinational path from push / push_data to either.
-//   - PUSH -> HEAD VISIBILITY IS 1 CYCLE WHEN EMPTY: a push accepted at cycle
-//     T on an empty FIFO lands in entry_q[0] and shows at the head during T+1.
-//   - POP -> NEXT HEAD IS 1 CYCLE AT OCCUPANCY >= 2: the entries shift toward
-//     the head on the pop cycle, so entry 1 becomes the head during T+1.
-//   - Same-cycle push and pop work at every LEGAL occupancy (1..DEPTH-1: at 0
-//     the pop is illegal, at DEPTH the push is illegal — the push-while-full
-//     prohibition below is deliberate and unconditional, with no carve-out
-//     for a simultaneous pop, so producers need no full-and-popping special
-//     case).
-//   - The queue is strictly first-in-first-out; entries never reorder.
-//
-// INTERFACE LEGALITY (undefined behavior, deliberately unguarded):
-//   - `push` while `full_q` is ILLEGAL.
-//   - `pop` while `!head_valid_q` is ILLEGAL.
-// There is no silent-drop or silent-duplicate logic to absorb either — a FIFO
-// that quietly discards is a FIFO whose bugs surface far from their cause. The
-// producer must make both structurally impossible, typically with an
-// occupancy gate reading size_q / pushes_q and a head-gated pop.
-//
-// STRUCTURE. entry_q[0] is the head; a pop shifts every entry down one slot
-// and a push writes the tail slot (size_q, or size_q-1 when a pop retires the
-// head the same cycle), so the array is always compacted at the head end. The
-// shift is DEPTH x WIDTH flops of mux — cheap while DEPTH is small, which is
-// the whole reason the fifo_ram sibling exists.
-//
-// FREEZE. Every register — entries, valid, counters — is enabled by
-// tick_en = !stall, so a frozen cycle is a complete no-op that re-evaluates
-// identically once the stall clears.
-//
-// ---------------------------------------------------------------------
-// EN_REPL: the entry-enable fan-out knob (PHYSICAL ONLY)
-//
-// The pop decision and the insertion one-hot steer EVERY entry flop: ins_oh[i]
-// selects push_data against the shift source at all WIDTH bits of slot i, and
-// pop_fire enables the shift on every non-tail slot. At a wide WIDTH that is
-// one net into thousands of loads, and the resulting routing tail shows up as
-// a timing family with almost no logic depth in it — the shape a replicated
-// driver fixes and a pipeline cut cannot.
-//
-// EN_REPL splits the entry array into that many equal-as-possible BANDS of
-// bits, band b owning [b*WIDTH/EN_REPL, (b+1)*WIDTH/EN_REPL), and gives each
-// band its own copy of the whole enable cone — tick_en, push_fire, pop_fire,
-// the insertion index and the one-hot — derived from the identical inputs and
-// held apart by a `keep` attribute, which is what stops synthesis from
-// common-subexpressioning the copies back into one net. Every band is
-// bit-for-bit the same logic on the same cycle, so EN_REPL is invisible to the
-// contract above, to the bound SVA, and to every TB: it changes how many
-// physical nodes drive the array, nothing else.
-//
-// DEFAULT 1 IS TODAY'S SINGLE NET. Band 0's copies are also what the occupancy
-// counters read, so at EN_REPL = 1 the netlist is one enable cone exactly as it
-// was before the knob existed. Raising it is a per-instance decision justified
-// by that instance's load count.
+// Invariants:
+// 1. A push to an empty FIFO shows at the head the next cycle; a pop at occupancy >= 2 shows
+//    the next entry the next cycle; push and pop together work at occupancy 1..DEPTH-1.
+// 2. entry_q[0] is the head and the array stays compacted at the head end: strict FIFO order.
+// 3. EN_REPL bands the entries by bit, each band driven by its own copy of the enable cone from
+//    identical inputs, so no legal value changes behavior. The copies carry attributes meant
+//    to stop synthesis from merging them; whether they survive as separate drivers needs a fit.
 module fifo_reg #(
     parameter int unsigned WIDTH = 32,
     parameter int unsigned DEPTH = 16,
@@ -95,12 +36,10 @@ module fifo_reg #(
     output logic                          head_valid_q,
     output logic [WIDTH-1:0]              head_data_q,
 
-    // Occupancy out (REGISTERED forward). size_q counts every accepted,
-    // not-yet-popped entry; pushes_q is a free-running count of accepted
-    // pushes that WRAPS — a producer computing in-flight = its own issued
-    // total minus pushes_q must use modular arithmetic, which is exact
-    // because the difference is bounded by DEPTH and the counter is a bit
-    // wider than DEPTH needs.
+    // Occupancy out (REGISTERED forward). size_q counts accepted, not-yet-popped
+    // entries. pushes_q counts accepted pushes and wraps: in-flight = issued -
+    // pushes_q is exact in modular arithmetic, since it is bounded by DEPTH and
+    // the counter is one bit wider than DEPTH needs.
     output logic                          full_q,
     output logic [$clog2(DEPTH+1)-1:0]    size_q,
     output logic [$clog2(DEPTH+1):0]      pushes_q,
@@ -124,10 +63,7 @@ module fifo_reg #(
     localparam logic [PUSH_W-1:0] PUSH_ONE = {{(PUSH_W-1){1'b0}}, 1'b1};
     localparam logic [CNT_W-1:0]  CNT_FULL = DEPTH[CNT_W-1:0];
 
-    // Static assert idiom: an instance of a module that does not exist, so a
-    // violated guard fails elaboration under the assertion's NAME (Verilator
-    // MODMISSING, Quartus error 12006) and costs nothing when it holds. Every
-    // band owns at least one bit.
+    // Static assert: 1 <= EN_REPL <= WIDTH, so every band owns at least one bit.
     genvar gb;
     generate
     if ((REPL_I < 1) || (REPL_I > WIDTH_I)) begin : g_repl_guard
@@ -140,11 +76,10 @@ module fifo_reg #(
 
     logic [WIDTH-1:0] entry_q [DEPTH];
 
-    // The entry-enable cone, once per band. `keep` is what makes the
-    // replication physical: without it synthesis recognizes EN_REPL identical
-    // expressions and merges them back into the single net the knob exists to
-    // avoid. Band 0's copies are the ones the occupancy logic reads, so
-    // EN_REPL = 1 leaves exactly one cone.
+    // The entry-enable cone, one copy per band; band 0's copies also drive the occupancy
+    // logic. Without the attributes synthesis recognizes the copies as equivalent and merges
+    // them; on a net they keep only the net (rtl/CLAUDE.md rule 7). Timing-driven fan-out
+    // split; its physical effect needs a fit.
     (* keep = 1, dont_touch = "yes" *) logic [EN_REPL-1:0] push_fire_x;
     (* keep = 1, dont_touch = "yes" *) logic [EN_REPL-1:0] pop_fire_x;
     (* keep = 1, dont_touch = "yes" *) logic [DEPTH-1:0]   ins_oh_x [EN_REPL];
@@ -203,19 +138,14 @@ module fifo_reg #(
         localparam int NEXT = (gi == DEPTH_I - 1) ? gi : gi + 1;
 
         for (gb = 0; gb < REPL_I; gb++) begin : g_band
-            // Band gb of this slot, driven by band gb's own copy of the
-            // enables. The split is exact when EN_REPL divides WIDTH and off
-            // by at most one bit otherwise; at EN_REPL = 1 it is the whole
-            // entry.
+            // Band gb of this slot, driven by band gb's enables. Band widths differ by
+            // at most one bit; at EN_REPL = 1 the band is the whole entry.
             localparam int B_LSB = (gb * WIDTH_I) / REPL_I;
             localparam int B_W   = (((gb + 1) * WIDTH_I) / REPL_I) - B_LSB;
 
-            // no-reset: entry_q[gi] is only consumed at indices below size_q
-            // (reset above), through head_data_q's qualifier head_valid_q.
-            //
-            // The freeze needs no gate of its own: both arms below are already
-            // qualified by tick_en through push_fire_x / pop_fire_x, so a
-            // stalled cycle writes nothing.
+            // no-reset: entry_q[gi] is consumed only at indices below size_q (reset
+            // above), through head_data_q's qualifier head_valid_q. Both arms are
+            // tick_en-qualified through push_fire_x / pop_fire_x, so a stall writes nothing.
             always_ff @(posedge clk) begin
                 if (ins_oh_x[gb][gi]) begin
                     entry_q[gi][B_LSB +: B_W] <= push_data[B_LSB +: B_W];

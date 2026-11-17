@@ -93,6 +93,13 @@ tools/                     Developer tooling (Python)
                               --verify-logits also every step's int32 logits row)
   lint_timing_naming.py      Cross-stage accessor-naming lint (CTest: timing_naming_lint)
   lint_no_plan_refs.py       No plan-doc references in source comments (CTest: no_plan_refs_lint)
+  lint_history_vocab.py      No history, measurements or plan ids in comments (CTest: history_vocab_lint)
+  lint_comment_budget.py     Per-file comment budget ratchet, comment_budget.json (CTest: comment_budget_lint)
+  lint_comment_refs.py       Cited spec sections, paths and sim symbols exist (CTest: comment_refs_lint)
+  check_comment_only.py      Proves a change touched comments only (its tests: CTest check_comment_only)
+  comment_strip.py           Shared comment/code splitter and source-tree reader for the comment tools and the mutant drift guard
+  check_sim_rtl_constants.py Sim timing constants vs. the RTL packages (CTest: sim_rtl_constants)
+  rtl_equiv.sh               Yosys equivalence of an RTL unit against the same unit at a git ref
   quartus_compare.py         Fit-report census/diff for the shelved Quartus flow (summary / entity / diff over the reports
                               harvest.sh pulls into rtl/synth/probes/results/<job>/)
   render_signal_diagram.py   Architecture-poster renderer (DOT/Mermaid/draw.io/SVG/PNG)
@@ -263,7 +270,7 @@ ctest --test-dir build --output-on-failure   # serial; real_long tests SKIP with
 
 The `check` target is the regression gate: it runs the suite concurrently (CPU count, capped at 8) and excludes the `real_long` label — the multi-minute Python-validated inference sweeps (`gpt2_generate_real_long`, `gpt2_prefill_real_ref_t200`/`_t288`). Those sweeps are not part of the gate and are hard-gated behind an explicit opt-in: each is wrapped in `tests/common/long_test_guard.sh`, so any ctest invocation without `GPU_RUN_LONG_TESTS=1` in the environment (bare `ctest`, `ctest -R gpt2`, even `ctest -L real_long`) skips them instantly. `check-long` sets the opt-in and runs them on explicit request only. Every test is one simulator process reporting simulated cycles, so parallelism changes wall time only; `check` and `check-long` set `GPU_SIM_THREADS=1`, so a multi-SM or `hbm_f2` simulation runs on one thread (why: `SimConfig::sim_threads`). Bare `ctest` stays serial (CTest has no configure-time default); export `CTEST_PARALLEL_LEVEL=8` to parallelize direct invocations.
 
-Tests live in `sim/tests/`. Each `test_*.cpp` covers a specific subsystem (cache, decoder, scoreboard, branch predictor, timing components, etc.). Top-level CTest also runs Python tooling checks: `timing_naming_lint` and `signal_diagram_ast_snapshot` for timing discipline, and `no_plan_refs_lint` (source comments must not reference `project-plans/` documents — state rationale in place or cite the spec).
+Tests live in `sim/tests/`. Each `test_*.cpp` covers a specific subsystem (cache, decoder, scoreboard, branch predictor, timing components, etc.). Top-level CTest also runs Python tooling checks: `timing_naming_lint` and `signal_diagram_ast_snapshot` for timing discipline, `no_plan_refs_lint` (source comments must not reference `project-plans/` documents — state rationale in place or cite the spec), the comment lints `history_vocab_lint`, `comment_budget_lint` and `comment_refs_lint`, and `sim_rtl_constants`. What a comment may say, its size, and where a longer argument goes (an RTL unit's design note under `resources/rtl_units/`) are the "Comments" sections of `resources/cpp_coding_standard.md` and `resources/rtl_coding_standard.md`.
 
 The tensor core's behavioral reference lives across six dedicated files — `test_tensor_memory.cpp` (TMEM read/write/overwrite/accumulate semantics), `test_tensor_orchestrator.cpp` (FIFO ordering, tile timing, back-to-back double-buffering), `test_tensor_backpressure.cpp` (tensor-FIFO occupancy gating at issue), `test_twait_interlock.cpp` (the `TWAIT` gate and the counter-ungated-`TMEMRD` readback contract), `test_tmem_hazard_tracker.cpp` (the same-warp TMEMRD hazard checker), and `test_smem_stream_arbitration.cpp` (the SMEM-streamer ownership handshake and stream-end release) — plus Group E of `test_reference_traces.cpp`, which cross-checks the orchestrator's cycle-by-cycle timing against the hand-derived traces in `resources/timing_reference_traces.md`.
 

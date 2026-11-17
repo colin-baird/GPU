@@ -1,107 +1,39 @@
-// mem_bus_wrapper — the SM-side ↔ Avalon-MM protocol wrapper for external
-// memory (spec §5.6 signal table, §5.6.1 f2h_sdram attach contract). The one
-// module that speaks the bus protocol: swapping it (e.g. to AXI4) leaves
-// every SM-internal module untouched.
+// mem_bus_wrapper — the SM's external-memory protocol wrapper: the transport's line requests in,
+// the §5.6.1 Avalon-MM master out. The one module that speaks the bus protocol, so swapping the
+// protocol replaces only this file.
 //
-// NO SIM COUNTERPART. The C++ simulator's backends chunk lines internally
-// (spec §5.6 "Simulator memory backends"); nothing in the timing model
-// mirrors this module, so its L2/L3 reference is the documented §5.6.1
-// contract itself, exercised by the TB's Avalon slave model — the same
-// posture as an rtl/prim/ wrapper's artifact-4 semantics.
+// Spec: §5.6 (signal table), §5.6.1 (the attach contract and its RTL note: per-beat byte
+// enables, in-order returns, posted writes, one port).
+// No sim counterpart: the simulator's backends chunk lines themselves (§5.6 "Simulator memory
+// backends"); the unit reference is the §5.6.1 contract, exercised by the TB's Avalon slave.
+// On the multi-SM tree the master face feeds `mem_port_link` and `mem_port_splitter` (§6.8).
 //
-// WHAT IT DOES. One request engine, serialized (the Avalon-MM protocol on
-// this port cannot post read and write transactions concurrently — TRM
-// table 11-15 note): a write request plays as one LINE_BEATS-beat burst of
-// AVL_DATA_W, each beat carrying ITS OWN byte enables and sourced beat by
-// beat from the transport's write-queue head; a read request is one
-// burst-read command whose id is pushed into an in-order pending queue. Read
-// data returns on readdatavalid strictly in issue order (§5.6.1: the MPFE
-// restores per-port order), so a returning beat is attributed by beat-counting
-// against the queue's head — no tag matching. Writes are POSTED: Avalon-MM has
-// no write response and this wrapper synthesizes none (§5.6.1).
+// Ports:
+//   req_*          REGISTERED forward in. A write request carries one beat of its burst.
+//   req_stall      COMBINATIONAL backward: no new request is captured this cycle.
+//   wr_beat_taken  COMBINATIONAL backward: the presented write beat was accepted this cycle.
+//   resp_*         REGISTERED forward, guaranteed-accept: one beat per presentation.
+//   avl_*          the Avalon-MM master; every command output holds while avl_waitrequest.
 //
-// A LINE IS NEVER ASSEMBLED HERE. Each accepted `readdatavalid` beat is
-// presented on its own as {valid, id, beat index, AVL_DATA_W data} — four
-// presentations per line, in beat order — and the wrapper holds no
-// accumulation register. The consumer (the L1's fill staging, spec §5.3.1)
-// stores beats where they are going anyway, so assembling a whole line here
-// would be a second copy of storage that exists downstream.
+// Invariants:
+//   1. One request engine: avl_read and avl_write are never asserted together (§5.6.1).
+//   2. Every write is a LINE_BEATS-beat burst, each beat carrying its own byte enables; an
+//      untouched beat is fully masked (§5.6.1).
+//   3. All of the SM's external traffic, reads and writes, leaves through this one port: §5.4's
+//      same-address ordering rests on within-port ordering (§5.6.1).
+//   4. Returns arrive in issue order (§5.6.1), so a beat is attributed by counting against the
+//      pending-id queue's head; no tag matching.
+//   5. No line is assembled here: each beat is presented on its own and the consumer (the L1
+//      fill staging, §5.3.1) stores it.
+//   6. Writes are posted: no write response is synthesized (§5.6.1).
+//   7. Command outputs are functions of state that advances only on !avl_waitrequest.
 //
-// ---------------------------------------------------------------------
-// THE PORT CONTRACT FOR MASKED WRITE BURSTS (documented semantics, sourced —
-// the rtl/prim/ artifact-4 posture applied to an attach rather than a
-// primitive)
-//
-// Every write burst this wrapper issues is a MASKED whole-line burst: four
-// beats, each driving the record's own 32-bit `byteenable`, with untouched
-// beats fully masked. That is normative, not an optimization — a
-// written-around store miss (spec §5.3) sends only the bytes its lanes named,
-// so a whole-line-enables-only write path cannot express the design's dominant
-// store form. Four claims carry it, each with its source:
-//
-//   - PER-BEAT BYTE ENABLES ARE LEGAL IN AN AVALON BURST. "The functionality
-//     of the byteenable signal is the same for bursting and non-bursting
-//     slaves... The byteenables can change for different words of the burst",
-//     and "A burst master writing partial words can use the byteenable signal
-//     to identify the data being written." (Avalon Interface Specifications,
-//     "Write Bursts".)
-//   - AN ALL-ZERO BEAT IS LEGAL. "Writes with byteenable signals being all 0's
-//     are simply passed on to the Avalon-MM agent as valid transactions."
-//     (Avalon Interface Specifications, ID 683091, byteenable signal role.)
-//   - THE f2h_sdram PORT TAKES THEM AND CHARGES NOTHING. Cyclone V HPS TRM
-//     (cv_5v4 2014.12.15) ch. 11 "SDRAM Controller Subsystem", tables 11-15 /
-//     11-16: 256-bit `writedata` with a 32-bit `byteenable`, "Byte enables for
-//     each write byte lane", with no pattern restriction; without controller
-//     ECC, "byte-writes have no performance impact" — the DDR3's DM pins do
-//     the masking, so there is no read-modify-write and no beat beyond the
-//     four the burst already occupies.
-//   - SAME-ADDRESS ORDERING CLOSES AT THE PORT, WHICH IS WHY THERE IS ONE
-//     PORT. "Operation ordering is defined and enforced within a port, but not
-//     between ports. All transactions received on a single port for
-//     overlapping addresses execute in order." (TRM ch. 11, "MPFE Operation
-//     Ordering".) §5.4's store→load guarantee is closed by the transport's
-//     read-ordering screen plus this sentence and nothing else, so ALL L1
-//     external traffic — both read requesters and the write path — MUST stay
-//     on this one f2h_sdram port. Splitting reads and writes across two ports
-//     would void the rule and the guarantee with it.
-//
-// RESIDUAL AMBIGUITY, STATED RATHER THAN RESOLVED. The Avalon specification's
-// general `byteenable` table also RECOMMENDS contiguous power-of-two patterns
-// for interconnect compatibility. The MPFE's own ports accept AXI (arbitrary
-// `wstrb`, all-zero included) through the same write datapath and the TRM
-// states no pattern restriction, so arbitrary masks are taken as supported on
-// a directly attached port. The physical confirmation is a board-level litmus
-// at integration; the fallback if it fails is per-touched-run bursts with
-// variable `burstcount`, which is a change local to this wrapper.
-//
-// CHANNEL CONTRACTS (timing_discipline.md classification in the port list):
-//   - req_*: REGISTERED forward from the producer; combinational backward
-//     req_stall (asserted = blocking, the standard polarity; the spec table's
-//     mem_req_ready is its complement) and combinational backward
-//     wr_beat_taken (asserted = this cycle's write beat was accepted). A
-//     stalled producer holds the request; a producer whose beat was not taken
-//     holds the beat.
-//   - resp_*: REGISTERED forward, GUARANTEED-ACCEPT — no backward wire
-//     exists, matching the sim contract (responses land in consumer-side
-//     storage sized to the architectural in-flight ceiling of MAX_READ_IDS
-//     reads). The generation rate makes it safe at the source: the port
-//     returns at most one beat per cycle and at most LINE_BEATS beats per
-//     outstanding read, so a consumer sized to the id ceiling times the line
-//     beat count can never be presented a beat it has no room for.
-//   - avl_*: the f2h_sdram Avalon-MM port (§5.6.1). Command outputs are
-//     functions of registered state that only advances on !avl_waitrequest,
-//     and the write beat is a producer register that only advances on
-//     wr_beat_taken, so every output holds stable across stalled cycles as
-//     the Avalon spec requires.
-//
-// POWER-OF-CONSTRUCTION LEGALITIES (unguarded, like fifo_reg's):
-//   - req_addr_q is LINE_BYTES-aligned (low 7 bits zero) — the L1/transport
-//     side only produces line addresses.
-//   - A write producer holds req_valid_q, req_addr_q and the presented beat
-//     from the cycle the burst is captured until its final beat is accepted.
-//   - At most MAX_READ_IDS reads outstanding (ids are unique by §5.3.4), so
-//     the pending-id queue cannot overflow and readdatavalid never arrives
-//     with an empty queue.
+// By construction, unguarded:
+//   - req_addr_q is LINE_BYTES-aligned.
+//   - A write producer holds req_valid_q, req_addr_q and the presented beat from the cycle the
+//     burst is captured until its final beat is accepted.
+//   - At most MAX_READ_IDS reads are outstanding (ids are unique, §5.3.4), so the pending-id
+//     queue never overflows and readdatavalid never arrives with it empty.
 module mem_bus_wrapper (
     input  logic                            clk,
     input  logic                            rst_n,
@@ -115,26 +47,23 @@ module mem_bus_wrapper (
     input  logic [lsu_pkg::AVL_DATA_W-1:0]  req_wdata_q,  // writes only
     input  logic [lsu_pkg::AVL_BE_W-1:0]    req_wbe_q,    // writes only
 
-    // Backward control out (COMBINATIONAL: producer = this wrapper,
-    // consumer = the SM-side transport; asserted = blocking, i.e. no new
-    // request may be captured this cycle).
+    // COMBINATIONAL backward to the transport: no new request is captured.
     output logic                            req_stall,
 
-    // Backward control out (COMBINATIONAL: producer = this wrapper,
-    // consumer = the SM-side transport; asserted = the presented write beat
-    // was accepted on the bus this cycle, so the producer may advance).
+    // COMBINATIONAL backward to the transport: the presented write beat was
+    // accepted on the bus this cycle, so the producer may advance.
     output logic                            wr_beat_taken,
 
-    // SM-side read response out (REGISTERED forward, guaranteed-accept). ONE
-    // BEAT per presentation: `resp_beat_idx_q` names the beat's quarter of the
-    // line, and the LINE_BEATS beats of one read are presented in ascending
-    // index order under one id (§5.6.1 in-order returns).
+    // SM-side read response out (REGISTERED forward, guaranteed-accept: the
+    // consumer's storage holds MAX_READ_IDS reads of LINE_BEATS beats). One beat
+    // per presentation; `resp_beat_idx_q` names its position, and a read's beats
+    // come in ascending index order under one id.
     output logic                            resp_beat_valid_q,
     output logic [lsu_pkg::MEM_ID_W-1:0]    resp_id_q,
     output logic [$clog2(lsu_pkg::LINE_BEATS)-1:0] resp_beat_idx_q,
     output logic [lsu_pkg::AVL_DATA_W-1:0]  resp_data_q,
 
-    // Avalon-MM master (the f2h_sdram bidirectional port, §5.6.1).
+    // Avalon-MM master (§5.6.1).
     output logic                            avl_read,
     output logic                            avl_write,
     output logic [lsu_pkg::ADDR_W-1:0]      avl_address,
@@ -211,10 +140,9 @@ module mem_bus_wrapper (
         end
     end
 
-    // The captured command header. addr/write are consumed by the Avalon
-    // command outputs; id by the pending queue push. THE WRITE PAYLOAD IS NOT
-    // CAPTURED — the producer holds the burst and presents one beat at a time,
-    // which is what keeps a whole line from being registered twice.
+    // The captured command header: addr drives the Avalon command, id the
+    // pending-queue push. The write payload is not captured; the producer
+    // holds the burst and presents one beat at a time.
     // no-reset: cmd_addr_q / cmd_id_q are only consumed while state_q (reset)
     // is in MBW_READ / MBW_WRITE, which is only reachable through the
     // capturing accept.
@@ -228,15 +156,10 @@ module mem_bus_wrapper (
         end
     end
 
-    // Avalon command outputs: pure functions of state that advances only on
-    // !avl_waitrequest, satisfying the hold-while-stalled rule structurally.
-    // The write beat and its enables come straight off the producer's beat
-    // register, which advances on the same acceptance — and BOTH are
-    // state-qualified: the producer may reload its beat register while a held
-    // READ command sits on the bus (a write taken behind a stalled read), and
-    // an unqualified pass-through would change `avl_writedata` under the hold
-    // rule. Outside MBW_WRITE the data lane parks at zero and the enables at
-    // all-ones, both constants.
+    // Write data and enables come off the producer's beat register and are
+    // qualified by MBW_WRITE: the producer may reload that register while a
+    // held READ command sits on the bus, and an unqualified pass-through would
+    // break the hold rule. Outside MBW_WRITE they park at zero / all-ones.
     assign avl_read       = (state_q == MBW_READ);
     assign avl_write      = (state_q == MBW_WRITE);
     assign avl_address    = cmd_addr_q;
@@ -252,8 +175,8 @@ module mem_bus_wrapper (
     logic             pend_full_q;
     logic             rd_last_beat;
 
-    // Unread occupancy outputs; the queue's legality is by construction
-    // (header note: ids are unique, so occupancy <= MAX_READS).
+    // Unread occupancy outputs; ids are unique, so occupancy <= MAX_READS by
+    // construction.
     logic [$clog2(MAX_READS+1)-1:0] unused_pend_size_q;
     logic [$clog2(MAX_READS+1):0]   unused_pend_pushes_q;
 
@@ -281,11 +204,10 @@ module mem_bus_wrapper (
     // -----------------------------------------------------------------
     // Read-return beat presentation
     // -----------------------------------------------------------------
-    // Beats of the oldest outstanding line arrive in order (possibly with
-    // gaps, possibly interleaved with an ongoing write burst — the return
-    // path is independent of the request engine). The beat counter is the
-    // whole attribution mechanism: it names the beat's quarter and, at
-    // BEAT_LAST, retires the pending id. Nothing accumulates.
+    // Beats of the oldest outstanding read arrive in order, possibly with gaps
+    // and during a write burst (the return path is independent of the request
+    // engine). The beat counter names each beat's position and, at BEAT_LAST,
+    // retires the pending id.
     logic [BEAT_W-1:0]          rd_beat_q;
 
     assign rd_last_beat = avl_readdatavalid && (rd_beat_q == BEAT_LAST);

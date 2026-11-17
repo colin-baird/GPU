@@ -1,109 +1,36 @@
-// wb_arbiter — the writeback arbiter (spec §4.7): the single physically
-// one-port GPRF writeback, arbitrated by the fixed single-winner priority
-// lattice
+// wb_arbiter -- the §4.7 writeback arbiter: the one-port GPRF write, arbitrated by the fixed
+// single-winner lattice gather load > SMEM completion > reserved fixed or due divide >
+// opportunistic divide > idle, with the registered writeback stall that freezes the domain.
 //
-//     gather-file load  >  shared-memory completion  >  reserved fixed
-//     writeback (a due divide counts as fixed)  >  opportunistic divide
-//     drain  >  idle
+// Spec: §4.7 (lattice, stall, skid ranks), §4.3 (writeback bitmap), §7 (x0 discard), §8 (clear).
+// Sim mirror: timing/writeback_arbiter.cpp (WritebackArbiter).
 //
-// with NO fairness mechanism among the fixed units — fixed-vs-fixed
-// contention CANNOT occur, by the scheduler's binding writeback bitmap
-// (§4.3), which admits at most one due maturation per LOGICAL cycle. That
-// mutual exclusion is this unit's central input contract (a TB-legality
-// obligation until the scheduler exists; a first-class SVA target at
-// settle): the fixed faces are one-hot-or-zero per LOGICAL cycle.
+// Ports:
+//   wbr_*         REGISTERED forward in: lsu_gather_file's load writeback (holds to wbr_accept).
+//   swb_*         REGISTERED forward in: the SMEM unit's completion (full mask, never frozen).
+//   fx_*          COMBINATIONAL forward in: the fixed units' selected faces, client-major by
+//                 dispatch_pkg::FIXED_*; each unit selects its held entry while frozen.
+//   dv_*          REGISTERED forward in: the divide completion slot; due implies valid.
+//   gw_*          COMBINATIONAL forward out: gprf_file's write port, captured at this edge.
+//   cmt_*         REGISTERED forward out: the committed winner, the §8 pending-clear pulse.
+//   wb_stall_q    REGISTERED backward out: STALL_REPL replicas of the stall, one per consumer.
+//   was_frozen_q  REGISTERED backward out: the previous edge was frozen (dedup key).
+//   grants        COMBINATIONAL backward out: wbr_accept, swb_take, dv_take consume the
+//                 client's entry; fx_take is observability only.
 //
-// STRUCTURE. The pick is COMBINATIONAL over the clients' REGISTERED faces;
-// the winner's fields drive the GPRF write port the same cycle (the banks
-// capture at the edge — one-cycle whole-warp commit, §7), and the committed
-// decision registers into the cmt_* pulse, visible the following cycle —
-// which is §8's clear timing ("clears are visible to the scheduler at the
-// next cycle boundary, triggered by the arbiter's selection"). The future
-// scoreboard consumes cmt_*; until then it is the TB's observability face.
-// This module's registers never freeze: the port keeps working on a frozen
-// cycle — that is the point of the stall.
+// Invariants:
+//   1. Input contract: fx_valid is one-hot-or-zero per logical cycle (the §4.3 bitmap).
+//   2. Input contract: a valid fixed face meets a due divide only while wb_stall_q[0].
+//   3. Each grant is high only while its client's valid is high.
+//   4. The stall is asserted only when an LDST source takes the port beside a due writeback.
+//   5. This module's registers never freeze; the port keeps working on a frozen cycle.
+//   6. gw_en is never high for dest 0 (§7), so rows {warp, 0} are never written.
+//   7. cmt_valid_q pulses for an x0 winner too; the scoreboard owns the x0 clear test.
 //
-// THE WRITEBACK STALL (§4.7, timing_discipline row 16), REGISTERED BACKWARD.
-// The equation is combinational off the registered client faces — an
-// LDST-typed source takes the port while a due reserved-slot writeback must
-// hold, and NEVER on LDST-vs-LDST contention (the loser-holds mechanic
-// absorbs that without freezing anything). It is then REGISTERED into a
-// one-flop replica bank, so the freeze domain holds its state at the edge
-// ending the FOLLOWING cycle (`wb_stall_q`). One rank, replicated, never
-// re-registered: a consumer that took a second rank would lag by two cycles
-// and break the depth bound the skid is sized for. STALL_REPL selects the
-// replica count — the composition instantiates one replica per freeze-domain
-// consumer, each kept distinct so the fan-out splits at the source, and the
-// default of 1 keeps standalone probes and TBs to a single bit. Every replica
-// carries the same value on every cycle, so the count is invisible to the
-// contract. The two shapes the composition uses are the full bank, whose
-// replicas sit local to the consumers they drive, and STALL_REPL == 1, one
-// flop for the whole domain on a dedicated high-fan-out network.
-//
-// The equation stands one select level behind the fixed units' flops now
-// that each unit presents its own selected face: flop → the unit's 2:1 face
-// select → this equation → the bank flop.
-//
-// THE EQUATION IS A KEPT NAMED NODE. `wb_stall_d`, the combinational stall
-// term that feeds the bank, carries a `keep` attribute on its declaration, so
-// it survives in the netlist under its own hierarchical name and a physical
-// assignment can be written against it. Absorbed into the bank's input cones
-// it would leave no name to constrain, and a constraint written against the
-// bank's outputs instead reaches the replicas rather than the equation.
-//
-// The one-cycle lag is covered INSIDE each fixed unit. A unit's result rank
-// is overwritten on every unfrozen edge — the overwrite IS the consume — so
-// a due entry preempted by an LDST would be discarded by the successor that
-// lands during the lag cycle. Each fixed unit therefore carries a second
-// rank behind its result rank and selects between the two under its own
-// registered stall pin, presenting ONE face (`fx_*`) to this arbiter: the
-// held entry while frozen, the result rank otherwise. The port schedule is
-// cycle-for-cycle what an immediately consumed stall gives — the held loser
-// drains on the frozen cycle, its successor on the cycle after — and this
-// arbiter needs no knowledge of the pair behind the face.
-//
-// INPUT CONTRACT ON `fx_*`: one-hot-or-zero per logical cycle. A valid fixed
-// face may coincide with a due divide ONLY while `wb_stall_q[0]` — a unit
-// presenting its held entry beside a divide that came due during the lag
-// cycle. The lattice drains the fixed first and the divide on the next
-// port-free cycle; neither can starve.
-//
-// THE WINNER FIELD MUX IS TWO-LEVEL, and the split is a placement statement,
-// not an arithmetic one. Level 1 merges the four faces that never reach the
-// register file directly — the three fixed units and the divide — into one
-// kept `fc_*` bundle, selected off those faces' own valids rather than off the
-// lattice, so the node carries no LDST dependence and the fitter is free to
-// place it among the execution units that drive it. Level 2 is a three-arm
-// one-hot AND-OR: gather, SMEM, and that one bundle. Only level 2's arms have
-// to reach the GPRF bank columns, so what converges on the write-port
-// neighbourhood is three 1,024-bit sources instead of six. The fields, the
-// grants, the lattice, the stall equation and the schedule are exactly what a
-// flat six-arm mux gives; only the netlist topology differs, which is the
-// quantity routing is decided by. The `keep` on `fc_*` is what makes it real —
-// unkept, synthesis folds the intermediate select back into the arms and the
-// fan-out re-converges.
-//
-// CLIENT FACES. Six, over the §4.7 source set:
-//   wbr_*  the gather file's load writeback — pin-for-pin
-//          lsu_gather_file's face (wbr_valid_q holds until wbr_accept;
-//          wbr_accept is ILLEGAL while !wbr_valid_q).
-//   swb_*  the SMEM unit's completion — pin-for-pin smem_unit's wb_* face
-//          (no mask: a completed SHLD presents a full 32-lane packet; the
-//          unit is structurally exempt from the freeze, §4.7/row 20).
-//   fx_*   the three fixed-latency units' selected faces (§4.7), index by
-//          dispatch_pkg::FIXED_ALU/MUL/SFU. A unit whose op targets x0
-//          presents NOTHING (§4.7) — dest 0 never legally appears on a
-//          valid face (belt-and-braces: this module's gw_en discards it,
-//          the per-client x0 terms below).
-//   dv_*   the divide completion slot (§4.6): valid = a result waits,
-//          due = its reserved bitmap slot is THIS cycle (due implies valid).
-//          Takes tier 3 when due, tier 4 (opportunistic, port otherwise
-//          idle) when merely buffered.
-// All client faces are PROVISIONAL TB-driven at bring-up except the two
-// pin-for-pin real producers, which compose at integration.
+// wb_stall_d and fc_* are kept nodes; unkept, synthesis folds each into its consumers.
 module wb_arbiter #(
-    // Replicas of the stall flop (§4.7). One per freeze-domain consumer in
-    // the composition; 1 standalone. Behaviourally identical for any value.
+    // Replicas of the stall flop (§4.7), one per freeze-domain consumer; identical behaviour
+    // for any value >= 1.
     parameter int unsigned STALL_REPL = 1
 ) (
     input  logic                                   clk,
@@ -122,12 +49,8 @@ module wb_arbiter #(
     input  logic [dispatch_pkg::DEST_W-1:0]        swb_dest_q,
     input  logic [dispatch_pkg::OPERAND_W-1:0]     swb_data_q,
 
-    // Fixed-unit selected faces in (COMBINATIONAL forward; §4.7): each unit
-    // drives its face from a 2:1 select over its own two adjacent ranks —
-    // the held entry while frozen, the result rank otherwise — so what
-    // arrives here is already the entry this cycle owes the port.
-    // (packed client-major vectors — client i at [i*W +: W]; the multi-
-    // frontend subset has no unpacked-array ports)
+    // Fixed-unit selected faces in (COMBINATIONAL forward; §4.7): already the entry this cycle
+    // owes the port. Packed client-major, client i at [i*W +: W].
     input  logic [dispatch_pkg::NUM_FIXED-1:0]     fx_valid,
     input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::WARP_W-1:0]    fx_warp,
     input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::DEST_W-1:0]    fx_dest,
@@ -142,43 +65,33 @@ module wb_arbiter #(
     input  logic [dispatch_pkg::LANES-1:0]         dv_mask_q,
     input  logic [dispatch_pkg::OPERAND_W-1:0]     dv_data_q,
 
-    // GPRF write drive out (COMBINATIONAL forward: the synchronous-RAM
-    // address-port shape — gprf_file's banks capture these at the edge;
-    // nothing else reads them).
+    // GPRF write drive out (COMBINATIONAL forward): gprf_file's banks capture it at the edge.
     output logic                                   gw_en,
     output logic [dispatch_pkg::WARP_W-1:0]        gw_warp,
     output logic [dispatch_pkg::DEST_W-1:0]        gw_reg,
     output logic [dispatch_pkg::LANES-1:0]         gw_mask,
     output logic [dispatch_pkg::OPERAND_W-1:0]     gw_data,
 
-    // Committed-writeback pulse out (REGISTERED forward): the §8
-    // scoreboard-clear timing — cmt_valid_q && cmt_dest_q != 0 clears
-    // (cmt_warp_q, cmt_dest_q) pending state, visible the cycle after the
-    // port committed. cmt_mask_q rides for observability (§2.6).
+    // Committed-writeback pulse out (REGISTERED forward, §8): the cycle after the port commits;
+    // scoreboard clears (cmt_warp_q, cmt_dest_q) when cmt_dest_q != 0. cmt_mask_q is observability.
     output logic                                   cmt_valid_q,
     output logic [dispatch_pkg::WARP_W-1:0]        cmt_warp_q,
     output logic [dispatch_pkg::DEST_W-1:0]        cmt_dest_q,
     output logic [dispatch_pkg::LANES-1:0]         cmt_mask_q,
 
-    // Backward control out (REGISTERED backward; asserted = blocking): the
-    // freeze. Every domain member holds its state at the edge ending the
-    // cycle on which it reads this high. Replicas are interchangeable —
-    // each consumer takes one index.
+    // The freeze (REGISTERED backward): a consumer reading its replica high holds its state at
+    // the edge ending that cycle. Never re-registered: a second rank would outrun the skid.
     output logic [STALL_REPL-1:0]                  wb_stall_q,
 
-    // Stall history out (REGISTERED backward, second rank): "the previous
-    // edge was frozen" — the dedup key for the once-per-presentation
-    // consumers (ALU branch redirect, reconv_stack; timing_discipline
-    // row 17).
+    // The previous edge was frozen: the dedup key for once-per-presentation consumers (ALU
+    // branch redirect, reconv_stack; timing_discipline.md row 17).
     output logic                                   was_frozen_q,
 
-    // Backward control out (COMBINATIONAL client grants; each is ILLEGAL
-    // while its face's valid is low — consume-on-take, pure read: the
-    // client's own registers advance on it).
+    // Client grants (COMBINATIONAL backward): each high only while its client's valid is high;
+    // the client consumes its entry on it.
     output logic                                   wbr_accept,
     output logic                                   swb_take,
-    // The fixed grants are OBSERVABILITY ONLY — no unit consumes them. A
-    // fixed unit's ranks advance on the freeze, not on a grant.
+    // Observability only: a fixed unit's ranks advance on the freeze, not on a grant.
     output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_take,
     output logic                                   dv_take
 );
@@ -191,7 +104,7 @@ module wb_arbiter #(
     end
     endgenerate
 
-    // ---- classification (all over registered client state) -----------------
+    // ---- classification (over registered client state)
     logic ldst_present;
     logic fixed_present;
     logic div_due;
@@ -201,27 +114,20 @@ module wb_arbiter #(
     assign div_due       = dv_valid_q && dv_due_q;
     assign div_front     = dv_valid_q;
 
-    // ---- the §4.7 stall equation: LDST takes the port while a due writeback
-    // holds. Never asserted on LDST-vs-LDST (tier 1 vs tier 2 is
-    // loser-holds). Consumed one cycle later, out of the replica bank.
-    // Kept as a named node (header): the equation, not its replicas, is what
-    // a physical assignment targets.
+    // ---- §4.7 stall equation: an LDST source takes the port while a due writeback holds
+    // (never on LDST-vs-LDST, where the loser holds). Kept as a named node so a physical
+    // constraint can target the equation rather than its replicas.
     (* keep = 1, dont_touch = "yes" *) logic wb_stall_d;
     assign wb_stall_d = ldst_present && (fixed_present || div_due);
 
-    // ---- single-winner pick (the lattice) ----------------------------------
+    // ---- single-winner pick (the lattice)
     logic w_gather;
     logic w_smem;
     logic [dispatch_pkg::NUM_FIXED-1:0] w_fixed;
     logic w_div;
     assign w_gather = wbr_valid_q;
     assign w_smem   = !wbr_valid_q && swb_valid_q;
-    // Input contract: fx_valid is one-hot-or-zero (the §4.3 bitmap
-    // guarantee, one due per LOGICAL cycle) — so no priority encode is
-    // needed among the fixed clients; the AND-OR below is order-free — each
-    // arm is masked by its own winner term. A valid fixed face may coincide
-    // with div_due ONLY while wb_stall_q[0]; the lattice resolves that in two
-    // cycles (see the header).
+    // fx_valid is one-hot-or-zero (invariant 1), so the fixed clients need no priority encode.
     assign w_fixed = !ldst_present ? fx_valid : '0;
     assign w_div   = !ldst_present && !fixed_present && div_front;
 
@@ -230,13 +136,10 @@ module wb_arbiter #(
     assign fx_take    = w_fixed;
     assign dv_take    = w_div;
 
-    // ---- per-client x0 terms (§7's discard, computed where it is cheap) ----
-    // Each client's dest-nonzero is a 5-bit OR off its own REGISTERED face,
-    // in parallel with the lattice — so the write drive's x0 gate adds no
-    // level after the winner mux. A serial (muxed-dest != 0) compare instead
-    // would sit between the mux and all 64 bank write-enable pins. Producers
-    // never legally present an x0 result (§4.7); these terms are the
-    // structural belt-and-braces that keeps rows {warp, 0} never-written.
+    // ---- per-client x0 terms (§7 discard)
+    // Each client's dest-nonzero, off its own face in parallel with the lattice, so the x0
+    // gate adds no level after the winner mux. Producers never present an x0 result (§4.7);
+    // these terms keep rows {warp, 0} unwritten regardless.
     logic wbr_nz;
     logic swb_nz;
     logic [dispatch_pkg::NUM_FIXED-1:0] fx_nz;
@@ -252,26 +155,11 @@ module wb_arbiter #(
     endgenerate
     assign dv_nz = |dv_dest_q;
 
-    // ---- winner field mux, level 1: the fixed-class bundle ------------------
-    // The three fixed faces and the divide face merge here, off their own
-    // faces under contract-derived one-hots rather than under the lattice, so
-    // this node has no dependence on the LDST faces and belongs physically
-    // beside the execution units that drive it.
-    //
-    // SOUNDNESS. `fx_valid` is one-hot-or-zero per logical cycle (the §4.3
-    // bitmap contract this module's lattice already rests on), so the three
-    // fixed arms never collide. The divide arm is admitted only when no fixed
-    // face is valid, which is exactly the only cycle the lattice can grant the
-    // divide: `w_div` carries `!fixed_present`, so `w_div` implies
-    // `fc_sel_dv`. Whenever the lattice grants fixed unit i, `fc_*` carries
-    // face i; whenever it grants the divide, `fc_*` carries the divide face.
-    // Level 2 therefore reads `fc_*` under one class winner term and produces
-    // the same fields a flat per-client mux would.
-    //
-    // THE `keep` IS LOAD-BEARING. Without it synthesis folds this select back
-    // into the individual arms, every arm's fan-out re-converges on the write
-    // port, and the two-level topology — the whole point, since only level 2's
-    // arms physically reach the GPRF bank columns — is gone from the netlist.
+    // ---- winner field mux, level 1: the fixed-class bundle
+    // The fixed and divide faces merge off their own valids, independent of the LDST faces, so
+    // only three arms reach the write port. Equal to a flat mux: the fixed arms never collide
+    // (invariant 1) and w_div implies fc_sel_dv (both require !fixed_present).
+    // Kept: unkept, synthesis folds the select back into the level-2 arms.
     logic                                             fc_sel_dv;
     (* keep = 1, dont_touch = "yes" *) logic [dispatch_pkg::WARP_W-1:0]    fc_warp;
     (* keep = 1, dont_touch = "yes" *) logic [dispatch_pkg::DEST_W-1:0]    fc_dest;
@@ -303,9 +191,7 @@ module wb_arbiter #(
         end
     end
 
-    // ---- winner field mux, level 2: one-hot AND-OR over the three arms ------
-    // (the P33 watch cone: these arms' OPERAND_W into the write port — they
-    // are the wires that end at the GPRF bank columns).
+    // ---- winner field mux, level 2: one-hot AND-OR over gather, SMEM and fc_*
     logic                               w_fc;
     logic                               win_valid;
     logic [dispatch_pkg::WARP_W-1:0]    win_warp;
@@ -313,14 +199,10 @@ module wb_arbiter #(
     logic [dispatch_pkg::LANES-1:0]     win_mask;
     logic [dispatch_pkg::OPERAND_W-1:0] win_data;
 
-    // The fixed class's winner term. Its two disjuncts are mutually exclusive
-    // (`w_div` requires `!fixed_present`), and both are disjoint from
-    // `w_gather` / `w_smem` (both require `!ldst_present`).
+    // The fixed class's winner term; disjoint from w_gather and w_smem (both need !ldst_present).
     assign w_fc = (|w_fixed) || w_div;
 
-    // The write drive's enable: the winner exists AND its destination is
-    // architectural — the one-hot AND of each winner term with its arm's
-    // pre-computed nonzero bit, still a single AND-OR level.
+    // Write enable: a winner exists and its destination is not x0.
     logic win_arch;
     always_comb begin
         win_valid = w_gather || w_smem || w_fc;
@@ -349,18 +231,15 @@ module wb_arbiter #(
         end
     end
 
-    // ---- GPRF write drive (captured by the banks at this cycle's edge) -----
+    // ---- GPRF write drive (captured by the banks at this cycle's edge)
     assign gw_en   = win_arch;
     assign gw_warp = win_warp;
     assign gw_reg  = win_dest;
     assign gw_mask = win_mask;
     assign gw_data = win_data;
 
-    // ---- committed-decision rank and the stall bank (never frozen) ---------
-    // The stall replicas share one D input and are kept from being merged
-    // back into a single flop by the attribute on the declaration, so the
-    // freeze's fan-out is split at the source. All bits are identical every
-    // cycle.
+    // ---- committed-decision rank and stall bank (never frozen)
+    // Replicas share one D input and are kept distinct so the freeze fan-out splits at the source.
     (* dont_merge, dont_touch = "yes" *) logic [STALL_REPL-1:0] wb_stall_bank_q;
 
     always_ff @(posedge clk) begin

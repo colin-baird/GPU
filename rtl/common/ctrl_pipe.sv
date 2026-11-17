@@ -1,57 +1,26 @@
-// ctrl_pipe — a DEPTH-rank register chain with a synchronous active-low reset
-// on every rank, the reset itself carried down the chain on a ladder of
-// reset-less flops so that every rank's reset pin is driven by a flop that
-// sits beside it. `q` reproduces `d` after DEPTH cycles; pulses, levels,
-// addresses and a reset all pass through unchanged in shape, each delayed by
-// the same DEPTH, so ordering among everything carried by one chain is
-// preserved exactly. The building block for a control plane that must cross
-// a die boundary.
+// ctrl_pipe: a DEPTH-rank register chain for control that crosses die boundaries, with a
+// synchronous active-low reset on every rank, each rank's reset driven by a beside-it flop of a
+// reset-less ladder that carries rst_n down the chain.
+// No governing spec section (generic block); no sim counterpart. For a reset-less datapath
+// delay use pipe_delay.
 //
-// Distinct from `pipe_delay` on purpose: that one is an enable-gated
-// reset-less datapath delay (its contents are architecturally dead until a
-// parent's valid qualifies them). Here every bit IS control — a launch
-// pulse, a write enable, a busy level, the SM's own reset — and must be a
-// defined zero out of reset, never X.
+// Contract: q at cycle c is d(c - DEPTH) if rst_n was high during cycle c - DEPTH - 1, else zero.
+// A reset held R cycles therefore blanks exactly the R samples presented in the R cycles after
+// it fell; earlier samples are still delivered. Every bit is delayed by the same DEPTH, so
+// pulses, levels and data keep their shape and relative order.
+// rst_n is the always-on reset of the die the ranks sit on, for X-cleanliness only; a parent
+// whose reset must arrive in order with what follows it carries it as a bit of d (soc_top does).
+// Power-up: rank k's reset is undefined for the first k cycles, so the parent holds rst_n low
+// for at least DEPTH + 1 cycles; after that every rank and ladder flop is zero.
 //
-// THE RESET IS IN-BAND. Rank k resets from `rst_n` delayed k cycles
-// (ladder element k, a reset-less flop fed by element k-1). The observable
-// contract is therefore exact and simple: q at cycle c is d(c - DEPTH) if
-// rst_n was HIGH during cycle c - DEPTH - 1, and zero otherwise. A reset
-// asserted for R cycles blanks exactly R consecutive input samples, the
-// ones presented in the R cycles after it fell; values presented before the
-// reset are still delivered, values presented after it rose are delivered
-// again from the second cycle on. After a reset held for at least DEPTH + 1
-// cycles every rank and every ladder element is zero. A parent that needs
-// its reset to reach the far side in order with the loads and launches that
-// follow it carries the reset AS A BIT OF `d` (soc_top does), which this
-// chain delays like every other bit; `rst_n` here is the always-on reset of
-// the die the ranks sit on, whose only job is X-cleanliness.
+// Ports: d is captured every cycle; q is REGISTERED forward, DEPTH cycles behind d.
+// Parameters: DEPTH >= 1 (elaboration-guarded).
 //
-// WHY THE LADDER. A chain that spans die boundaries has ranks on three dies,
-// and a reset net driven from one flop into every rank's reset pin is a
-// single net with thousands of loads crossing every boundary at once. With
-// the ladder each rank's reset pin is one flop away, the ladder flop's only
-// other load is the next ladder flop, and the placer spreads the ladder with
-// the data ranks. The price is the DEPTH + 1 power-up window below.
-//
-// PLACEMENT. The ranks carry no logic between them, so every net inside the
-// chain is flop-to-flop: a chain spanning die boundaries can have one rank
-// per boundary placed at the boundary's register columns. A parent that
-// needs one rank pinned to a die instantiates a DEPTH = 1 chain for it and
-// leaves the rest free. The chain is pinned to fabric flops by attribute in
-// both toolchains (the `pipe_delay` precedent: Quartus was measured folding
-// a deeper delay line into altshift_taps / RAM, and a Vivado SRL would
-// collapse the one-rank-per-boundary placement and has no reset).
-//
-// POWER-UP. Like every flop in the tree the ranks and the ladder have no
-// value before the first clock edge; because the ladder is reset-less, rank
-// k's reset is undefined for the first k cycles after power-up and the
-// chain's contents are undefined for the first DEPTH + 1 cycles of the
-// power-on reset. Nothing downstream may depend on q during that window
-// (the tree's X rule), a parent must hold `rst_n` low for at least DEPTH + 1
-// cycles at power-up, and the two Verilator X modes are run to prove nothing
-// does depend on it. (A fabric flop's power-up value would make the window
-// shorter; the design does not rely on it.)
+// Invariants:
+// 1. No logic between ranks: every net in the chain is flop-to-flop, so any rank can sit at a
+//    die boundary; a parent pins one rank by instantiating a DEPTH = 1 chain for it.
+// 2. Each rank's reset pin is driven by one ladder flop whose only other load is the next one.
+// 3. Ranks and ladder are fabric flops, never shift-register LUTs or RAM.
 module ctrl_pipe #(
     parameter int unsigned WIDTH = 8,
     parameter int unsigned DEPTH = 1   // >= 1
@@ -67,13 +36,14 @@ module ctrl_pipe #(
     end
 
     // Element 0 of each chain is the input; elements 1..DEPTH are the ranks.
+    // Fabric flops: an SRL would collapse the per-boundary rank placement and has no reset.
     (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF",
        shreg_extract = "no", srl_style = "register" *)
     logic [DEPTH:0][WIDTH-1:0] chain;
     assign chain[0] = d;
 
-    // The reset ladder: reset-less on purpose (a reset for the reset would
-    // re-create the fan-out it removes), power-up covered above.
+    // The reset ladder: reset-less, since a reset for the reset would recreate the
+    // fan-out it removes (power-up window in the header).
     (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF",
        shreg_extract = "no", srl_style = "register" *)
     logic [DEPTH:0] rst_lad;

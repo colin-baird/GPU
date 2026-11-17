@@ -1,47 +1,25 @@
-// load_router — the `dma_pcis` window demux (spec §6.7 as revised for the F2
-// target). The shell's 512-bit DMA face carries two windows of ours, and this
-// node is the only thing that knows which is which:
+// load_router — the dma_pcis window demux: steers the shell's AXI4 face to the image-load
+// window (addr[WIN_BIT] = 0, load_bridge) or the HBM data window (addr[WIN_BIT] = 1,
+// host_data_bridge).
 //
-//   addr[WIN_BIT] = 0  →  the image-load window  (`load_bridge`, §6.7)
-//   addr[WIN_BIT] = 1  →  the HBM data window    (`host_data_bridge`, §6.8)
+// Spec: §6.7 (the two dma_pcis windows).
+// No sim counterpart (the runner loads images and stages data by direct call); the cl_core
+// TB exercises it.
 //
-// The image window keeps the address it always had (`addr[31:0]`, window-local
-// and word-granular); the data window carries a RAW 34-bit physical HBM
-// address, deliberately NOT put through the §5.6.2 slice map — the host
-// translates through the map it programmed, so the two never have to agree
-// about who remaps.
+// Ports:
+//   s_*: AXI4 slave, the shell's dma_pcis face.
+//   img_*: master to load_bridge; carries addr[IMG_ADDR_W-1:0], window-local.
+//   dat_*: master to host_data_bridge; carries the whole address, which that bridge screens
+//     against its window and does not pass through the §5.6.2 slice map.
+//   Command and data payloads fan out to both windows; only the routed window sees valid.
 //
-// The data face is handed the WHOLE dma address, not the low 34 bits: the
-// bits between the window map and the window select are what says a command
-// is inside the 16 GB window at all, and screening them is the data bridge's
-// job (it owns the SLVERR path), not this node's.
-//
-// STEERING ONLY. Nothing is decoded, checked or answered here: an address that
-// selects the data window but is otherwise illegal is the data bridge's to
-// refuse, and a stray image-window read is `load_bridge`'s zero-beat answer.
-// The whole of this module's state is a route pair — which window, and whether
-// the in-flight command is a read or a write.
-//
-// ONE OUTSTANDING TRANSACTION ACROSS THE WHOLE FACE. A new command's ready is
-// held low until the in-flight one has completed (BRESP handshaken, or RLAST
-// handshaken), and a write and a read never overlap either. This is the
-// bring-up posture and it is a deliberate PERFORMANCE CAVEAT: both hosts that
-// drive this face are blocking (the local bench and the `fpga` runner issue
-// one burst and wait for it), and a window burst is long — up to 256 beats of
-// 64 bytes — so serializing at command granularity costs a per-burst turnaround
-// rather than bandwidth. A host that wants to overlap windows needs a routing
-// table per outstanding ID here, which is the change to make when a
-// non-blocking host exists and not before.
-//
-// The one-cycle command capture (IDLE → AW/AR before the downstream valid is
-// presented) is what keeps the AXI valid-held rule true at both master faces:
-// the route register is stable before anything downstream sees a valid, so a
-// late AW arriving beside an already-presented AR cannot pull the AR's valid
-// back down.
-//
-// NO SIM COUNTERPART (the §6 host-plane posture): the runner loads images and
-// stages data by direct call. Reference = this contract, exercised by the
-// cl_core TB.
+// Invariants:
+//   1. Steering only: nothing is decoded, checked or answered here.
+//   2. One transaction in flight across the whole face: a new command waits until the
+//      previous B or last R beat has handshaken, and writes and reads never overlap.
+//   3. A command is captured in LR_IDLE and presented only from the next cycle, so the route
+//      is stable before any downstream valid and a downstream valid never drops before
+//      its handshake.
 module load_router #(
     parameter int unsigned DATA_W     = 512,  // the dma_pcis data width
     parameter int unsigned ID_W       = 6,
@@ -53,9 +31,7 @@ module load_router #(
     input  logic                   clk,
     input  logic                   rst_n,
 
-    // =====================================================================
-    // AXI4 slave: the shell's dma_pcis face
-    // =====================================================================
+    // AXI4 slave: the shell's dma_pcis face.
     input  logic                   s_awvalid,
     output logic                   s_awready,
     input  logic [ADDR_W-1:0]      s_awaddr,
@@ -90,9 +66,7 @@ module load_router #(
     output logic                   s_rlast,
     output logic [ID_W-1:0]        s_rid,
 
-    // =====================================================================
-    // Master face 0: the image-load window (`load_bridge`)
-    // =====================================================================
+    // Master face 0: the image-load window (load_bridge).
     output logic                   img_awvalid,
     input  logic                   img_awready,
     output logic [IMG_ADDR_W-1:0]  img_awaddr,
@@ -123,9 +97,7 @@ module load_router #(
     input  logic                   img_rlast,
     input  logic [ID_W-1:0]        img_rid,
 
-    // =====================================================================
-    // Master face 1: the HBM data window (`host_data_bridge`)
-    // =====================================================================
+    // Master face 1: the HBM data window (host_data_bridge).
     output logic                   dat_awvalid,
     input  logic                   dat_awready,
     output logic [ADDR_W-1:0]      dat_awaddr,
@@ -165,9 +137,7 @@ module load_router #(
     end
     endgenerate
 
-    // ---------------------------------------------------------------------
-    // The route pair
-    // ---------------------------------------------------------------------
+    // The route: state and destination window.
     typedef enum logic [2:0] {
         LR_IDLE,   // nothing routed; commands are captured, not yet presented
         LR_AW,     // the write command is presented at its window
@@ -182,9 +152,7 @@ module load_router #(
     logic idle;
     assign idle = (state_q == LR_IDLE);
 
-    // Writes win a same-cycle tie: a host that has both outstanding is
-    // already serialized by the one-transaction rule, so the choice only
-    // orders a race, and the write window is the one every launch uses.
+    // A write wins a same-cycle tie with a read.
     logic take_aw;
     logic take_ar;
     assign take_aw = idle && s_awvalid;
@@ -214,10 +182,7 @@ module load_router #(
         end
     end
 
-    // ---------------------------------------------------------------------
-    // Command faces (payload fans out to both windows; only the routed
-    // window's valid is asserted)
-    // ---------------------------------------------------------------------
+    // Command faces.
     assign img_awaddr  = s_awaddr[IMG_ADDR_W-1:0];
     assign img_awlen   = s_awlen;
     assign img_awsize  = s_awsize;
@@ -250,9 +215,7 @@ module load_router #(
     assign s_arready   = (state_q == LR_AR) &&
                          (dst_q ? dat_arready : img_arready);
 
-    // ---------------------------------------------------------------------
-    // Write data and response
-    // ---------------------------------------------------------------------
+    // Write data and response.
     assign img_wdata = s_wdata;
     assign img_wstrb = s_wstrb;
     assign img_wlast = s_wlast;
@@ -272,9 +235,7 @@ module load_router #(
     assign s_bresp    = dst_q ? dat_bresp : img_bresp;
     assign s_bid      = dst_q ? dat_bid   : img_bid;
 
-    // ---------------------------------------------------------------------
-    // Read data
-    // ---------------------------------------------------------------------
+    // Read data.
     assign img_rready = (state_q == LR_RD) && !dst_q && s_rready;
     assign dat_rready = (state_q == LR_RD) &&  dst_q && s_rready;
     assign s_rvalid   = (state_q == LR_RD) &&

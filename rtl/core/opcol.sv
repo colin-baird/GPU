@@ -1,70 +1,36 @@
-// opcol — the operand-collect stage (spec §4.4): the single-slot pipeline
-// stage between issue and functional-unit dispatch. Every instruction reads
-// at most two GPRF operands and completes operand collection in ONE cycle,
-// so the slot is free for the next issue every cycle and the stage imposes
-// no cooldown on the scheduler (§4.3) — structurally, the stage is one
-// registered sideband rank riding beside the GPRF's own read pipeline.
+// opcol -- the §4.4 operand-collect stage: one registered sideband rank beside the GPRF's own
+// read pipeline, collecting both operands in one cycle so it never stalls issue (§4.3).
 //
-// SCHEDULE (the sim's edge-for-edge mirror, timing_discipline rows 6/7).
-// The issue face presents during cycle N+3 (the issue stage evaluates a
-// candidate at N — its ELIG rank — selects at N+1 and its act rank registers
-// the face at N+2's edge, §4.3). This stage drives the GPRF read addresses
-// straight off that face during N+3 — the banks capture them at the edge — and
-// pipes the bundle through its one flop rank, so during N+4 the dispatch face
-// stands complete: dp_valid_q/dp_bundle_q out of this module, the two operand
-// vectors out of gprf_file's read-data registers beside it (the cluster's
-// dispatch face is the pair). A consuming unit's accept register captures at
-// the end of N+4, so a 1-cycle unit's result would reach the arbiter at N+5:
-// every §4.7 offset is these five registered issue-path edges plus the unit's
-// own depth (the 4-stage ALU lands at offset 8).
+// Spec: §4.4 (operand collect), §4.5 (pull-model dispatch), §4.7 (freeze), §6.5 (ECALL).
+// Sim mirror: timing/operand_collector.cpp (OperandCollector); timing_discipline rows 6/7/18.
 //
-// FREEZE (§4.7 writeback stall). wb_stall_q — the arbiter's REGISTERED
-// stall, high on the frozen cycle itself — gates BOTH the sideband rank and
-// the GPRF read enables, so a frozen cycle holds dp_* and the banks' read
-// data alike (the wrapper's hold clause) and the re-presented cycle after
-// the freeze re-reads the identical addresses. The safe-re-read invariant —
-// the stall-cycle's load writeback can never alias a held read address — is
-// the §8 scoreboard guarantee (gprf_file header).
+// Ports:
+//   is_*        REGISTERED forward in: warp_scheduler's issue face, held through a freeze.
+//   gr_*        COMBINATIONAL forward out: gprf_file read addresses, captured at the edge.
+//   dp_*        REGISTERED forward out: the dispatch sideband; the operands stand beside it on
+//               gprf_file's read-data registers the same cycle. No per-unit valid, no accept.
+//   deact_*     REGISTERED forward out: the §6.5 ECALL warp deactivation, to warp_scheduler.
+//   wb_stall_q  REGISTERED backward in: wb_arbiter's stall; high = this cycle is frozen.
 //
-// TMMA needs no special case here: rs2 already carries the rd-field source
-// (decode-side field mux, §4.4 / dispatch_pkg).
+// Schedule (N = the issue stage's evaluate cycle): the issue face stands during N+3 and drives
+// the read addresses; the dispatch face (dp_* plus operands) stands during N+4, and units accept
+// at its end. Every §4.7 offset (issue_pkg::WB_OFF_*) is 4 plus the unit's depth from accept.
 //
-// ECALL DEACTIVATION (§6.5: "At dispatch, the hardware marks the warp
-// inactive"). This stage owns the dispatch point, so the retirement event is
-// this stage's output: `deact_valid_q` / `deact_warp_q` stand beside the
-// dispatch face, and the warp scheduler's residency bits consume them
-// (timing_discipline row 18's RTL twin — the sim runs the same event as a
-// wire between opcol's and fetch's evaluate). The trigger is
-// `unit == UNIT_SYSTEM` on the dispatched bundle, which identifies ECALL
-// exactly: every other SYSTEM-opcode instruction the ISA defines — BARRIER,
-// TWAIT, CPWAIT, TMEMBASE, EBREAK and an INVALID decode — is ISSUE-CONSUMED
-// by the scheduler (§4.3) and never reaches a dispatch face at all, so no
-// second decode is needed here to separate them.
-//
-// The face is the dp_* rank's own: it is set by the same gated edge, held by
-// the same freeze, and therefore stands for exactly one NON-frozen cycle per
-// dispatched ECALL — which is exactly one consumption, because the scheduler
-// that reads it is frozen by the same wb_stall_q. `deact_warp_q` is the
-// dispatched bundle's own warp field rather than a second register.
-//
-// The panic-drain occupancy query (timing row 3 — never an issue gate) is
-// dp_valid_q itself: the stage is drained iff no dispatch presentation
-// stands.
+// Invariants:
+//   1. A frozen cycle holds dp_* and the read data; the next cycle re-reads the same addresses.
+//   2. deact_valid_q iff the dispatched unit is UNIT_SYSTEM: ECALL; others are issue-consumed.
+//   3. deact_valid_q stands for exactly one unfrozen cycle per dispatched ECALL.
+//   4. Panic-drain occupancy (timing_discipline row 3) is dp_valid_q.
 module opcol (
     input  logic                          clk,
     input  logic                          rst_n,
 
-    // Issue face in (REGISTERED forward: `warp_scheduler`'s flop outputs,
-    // spec §4.3 — composed in `issue_cluster`; the TB stands in for it in
-    // this unit's own and the spine's testbenches). The producer holds the
-    // face frozen through a frozen cycle.
+    // Issue face in (REGISTERED forward, §4.3): warp_scheduler's flop outputs.
     input  logic                          is_valid_q,
     input  dispatch_pkg::dispatch_bundle_t is_bundle_q,
 
-    // GPRF read drive out (COMBINATIONAL forward: the synchronous-RAM
-    // address-port shape — gprf_file's banks capture these at the edge;
-    // nothing else reads them). Both ports are driven on every issue
-    // (§4.4: at most two operands, unused slots read harmlessly).
+    // GPRF read drive out (COMBINATIONAL forward): both ports read on every issue; an unused
+    // operand slot reads harmlessly (§4.4).
     output logic                          gr_en_a,
     output logic [dispatch_pkg::WARP_W-1:0] gr_warp_a,
     output logic [dispatch_pkg::DEST_W-1:0] gr_reg_a,
@@ -72,30 +38,20 @@ module opcol (
     output logic [dispatch_pkg::WARP_W-1:0] gr_warp_b,
     output logic [dispatch_pkg::DEST_W-1:0] gr_reg_b,
 
-    // Dispatch face out (REGISTERED forward): the sideband half — the
-    // operand vectors stand beside it on gprf_file's read-data ports, valid
-    // the same cycle. Consumers self-select on dp_bundle_q.unit (§4.5 pull
-    // model); there is no per-unit valid and no accept backpressure (§4.3:
-    // the scheduler's issue bookkeeping guarantees the target can take it).
+    // Dispatch face out (REGISTERED forward): consumers self-select on dp_bundle_q.unit (§4.5);
+    // the scheduler's issue bookkeeping guarantees the target can take it (§4.3).
     output logic                          dp_valid_q,
     output dispatch_pkg::dispatch_bundle_t dp_bundle_q,
 
-    // Warp-deactivation face out (REGISTERED forward, §6.5): a pulse on the
-    // cycle a dispatched ECALL presents, naming the warp the hardware marks
-    // inactive. Consumer: the warp scheduler's residency bits (its
-    // `deact_valid_q`/`deact_warp_q` inputs). Frozen with the dispatch rank,
-    // so it stands for exactly one non-frozen cycle (header).
+    // Warp deactivation out (REGISTERED forward, §6.5): stands while a dispatched ECALL presents.
     output logic                          deact_valid_q,
     output logic [dispatch_pkg::WARP_W-1:0] deact_warp_q,
 
-    // Backward control (REGISTERED backward: the arbiter's registered stall,
-    // §4.7; asserted = blocking, "this cycle is frozen" — freezes this rank
-    // and the GPRF reads).
+    // §4.7 registered writeback stall: high = this cycle is frozen.
     input  logic                          wb_stall_q
 );
 
-    // GPRF read drive: straight off the registered issue face, gated by the
-    // freeze so a stalled cycle re-presents identical reads after the hold.
+    // Read drive off the issue face, gated by the freeze so the read data holds.
     assign gr_en_a   = is_valid_q && !wb_stall_q;
     assign gr_warp_a = is_bundle_q.warp;
     assign gr_reg_a  = is_bundle_q.rs1;
@@ -103,9 +59,7 @@ module opcol (
     assign gr_warp_b = is_bundle_q.warp;
     assign gr_reg_b  = is_bundle_q.rs2;
 
-    // The sideband rank: the stage's one flop group. `deact_valid_q` belongs
-    // to it — the §6.5 retirement is an attribute of the dispatch this rank
-    // presents, gated and frozen identically (header).
+    // The sideband rank; deact_valid_q is gated and frozen with it.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             dp_valid_q    <= 1'b0;
@@ -124,9 +78,7 @@ module opcol (
         end
     end
 
-    // The retiring warp is the dispatched bundle's own warp field, not a
-    // second register — deact_valid_q is only ever set on an edge that also
-    // captured that bundle, which is what qualifies the read.
+    // Valid while deact_valid_q, which is set only on an edge that also captured dp_bundle_q.
     assign deact_warp_q = dp_bundle_q.warp;
 
 endmodule

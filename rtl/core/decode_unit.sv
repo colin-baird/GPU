@@ -1,349 +1,41 @@
-// decode_unit — the §4.2 decode stage: the instruction-word decode map split
-// across TWO cycles by the `dq` rank, the pending-entry slot, and the
-// backpressure bit that stalls fetch. Sim mirror: `DecodeStage`
-// (sim/include/gpu_sim/timing/decode_stage.h), whose reference decode map is
-// `Decoder::decode` (sim/src/decoder.cpp) and whose authority is spec §2
-// (ISA), §4.2 (frontend) and §4.5 (the unit-local `op` encodings).
+// decode_unit: the §4.2 decode stage, the decode map split across two cycles by the `dq` rank,
+// plus the pending slot whose valid bit stalls fetch.
+// Spec: §2 (ISA), §4.2 (frontend, backpressure, redirect), §4.4 (TMMA field mux), §4.5 (unit-
+// local `op` encodings), §4.8.3 (INVALID), §4.8.4 (no fault role), §7 and §8 (pending bits).
+// Sim mirror: `DecodeStage` (sim/include/gpu_sim/timing/decode_stage.h); reference decode map
+// `Decoder::decode` (sim/src/decoder.cpp).
 //
-// Faces, each with its timing_discipline.md classification:
+// Port groups:
+//   fd_* in         REGISTERED forward: the fetch register; `fd_instr_q` is `instr_mem`'s read
+//                   register. `fd_live` is COMBINATIONAL, the producer's doom mask. The
+//                   producer holds the word while `busy_q` stands.
+//   fd_take out     COMBINATIONAL: the fetch word enters the rank this cycle; it also enables
+//                   `instr_buffer`'s §8 pre-read rank.
+//   pre_*_h_q in    REGISTERED forward from `instr_buffer`: the §8 pre-read of the raw fields.
+//   cmt_*, set_prev_* in  REGISTERED forward: the §8 clear port and the once-delayed set face.
+//   push_* out      COMBINATIONAL: `instr_buffer`'s write port, whose flops are this stage's
+//                   output register.
+//   busy_q, dq_oh_q, pend_oh_q out  REGISTERED backward, bare flops: the fetch stall and the
+//                   warp each staging slot holds (all-zero when empty) for the §4.2 fetch scan.
+//   full_q, rdr_oh_q in  REGISTERED backward: committed buffer fullness; the redirect
+//                   one-hot-or-zero, which drops the named warp's staged entries that cycle.
 //
-//   FETCH REGISTER IN (REGISTERED forward, §4.2). `fd_valid_q` / `fd_warp_q` /
-//   `fd_oh_q` / `fd_pc_q` / `fd_instr_q` are the fetch stage's output flops —
-//   the sim's `FetchStage::current_output`. `fd_instr_q` is the instruction
-//   image's own read register, which is what makes cycle 1's depth budget the
-//   tightest in the unit (see THE RANK below). `fd_live` rides beside them
-//   COMBINATIONAL, one level off `fd_valid_q`: it is the producer's own
-//   doom mask, low for a word the redirect or a squashed prefetch has
-//   invalidated, so a doomed word never enters this unit at all.
+// A word on the fetch register in cycle N is in the rank at N's edge and an `instr_buffer`
+// entry at N+1's edge. Cycle 1 forms the legality-qualified form terms `t_*` off `fd_instr_q`;
+// cycle 2 forms every field as a masked OR over the registered terms.
 //
-//   PUSH FACE OUT (the write port of `instr_buffer`, §4.2). `push_oh` /
-//   `push_entry` / `push_pend_bits` are COMBINATIONAL off the `dq` rank and
-//   the pending slot, because the buffer's flops ARE this stage's output
-//   register: a word standing on `fd_instr_q` during cycle N is an
-//   `ib_entry_t` in the buffer at cycle N+1's edge. TWO registered edges —
-//   the rank and the buffer.
+// Decode registers no fault: EBREAK and INVALID enroll like any instruction and panic at issue.
 //
-//   THE ACCEPT IS A ONE-HOT, not a valid plus a warp index, and that is a
-//   timing decision rather than a taste one — see THE PUSH ONE-HOT below.
+// Invariants:
+//   1. `dq` loads only while `!busy_q` and drains in every such cycle; no word is lost or doubled.
+//   2. A redirect drops a staged entry of its warp in the cycle it stands, held or not.
+//   3. `|dq_oh_q == dq_valid_q` and `|pend_oh_q == busy_q`; each is one-hot while non-zero.
+//   4. `push_oh` is one-hot-or-zero.
+//   5. An illegal word asserts no form term; only `unit` and `op` carry a positive INVALID code.
+//   6. `rs1` / `rs2` are x0 unless the form reads them, so no false scoreboard wait (§7, §8).
+//   7. `push_pend_bits` at push cycle p is `pending(p) & ~clr(p)` at the entry's decoded fields.
 //
-//   FETCH-SCAN EXPORTS OUT. `busy_q` is the pending slot's valid bit read
-//   straight off the flop (REGISTERED backward). `dq_oh_q` / `pend_oh_q` are
-//   REGISTERED one-hots-or-zero: the warp each staging slot holds THIS cycle,
-//   all-zero when the slot is empty, which is what the §4.2 fetch scan counts
-//   against a warp's remaining room. `fd_take` says this cycle's fetch word
-//   enters the rank, and is the enable of `instr_buffer`'s §8 pre-read rank.
-//
-//   §8 PRE-READ IN (REGISTERED forward, from `instr_buffer`). The pending
-//   bits of the word's three register fields, read out of the plane a cycle
-//   AHEAD of the push — see THE §8 PENDING BITS below.
-//
-//   BACKWARD CONTROL IN. `full_q` is the buffer's committed per-warp
-//   fullness (§4.2 decode backpressure), COMBINATIONAL backward. `rdr_oh_q`
-//   is the §4.2 branch redirect as a REGISTERED one-hot-or-zero: it drops the
-//   `dq` and the pending entry of its warp and flushes that warp's buffer,
-//   all in the cycle it stands.
-//
-// ---------------------------------------------------------------------
-// THE RANK, AND WHY THE SPLIT FALLS WHERE IT DOES
-//
-// `fd_instr_q` is an M10K read register: its clock-to-out is ~2.66 ns and its
-// clock arrives ~1.24 ns later than a LAB flop's, so a path launched by it has
-// roughly 2.7 ns of logic at 150 MHz — TWO LUT levels and no more. Everything
-// this unit computes from the raw word is therefore either captured after two
-// levels or not computed in cycle 1 at all.
-//
-//   CYCLE 1, off `fd_instr_q`: the decode KEY (opcode one-hots, funct3
-//   predicates, funct7 class compares, reserved-field zero tests) and the 32
-//   legality-qualified FORM TERMS `t_*` that read it. Key and term collapse
-//   into two levels of adaptive LUTs — no term reads more than the word — so
-//   the rank captures the terms, not the key. Nothing deeper is captured:
-//   `legal` is a 32-input OR (two more levels), every immediate select is an
-//   OR of terms, and every field is a masked OR on top of that.
-//
-//   THE RANK `dq`: the 32 terms, the raw word bits the fields still need
-//   (`dq_word_q`, the instruction's own bit numbering, opcode excluded because
-//   the terms consume it whole), the PC, the warp as binary and as a one-hot,
-//   and the valid bit.
-//
-//   CYCLE 2, off flops: the immediate selects and the seven-way masked OR of
-//   immediates, `alu_fn`, the unit/op masked ORs, the sources, the class
-//   flags, `legal`/`dec_invalid`, then the pend/fresh push mux and (in
-//   `instr_buffer`) the write select. FOUR levels from `dq_*` to `entry_q`:
-//   two for the masked OR, one for the push mux, one for the buffer's write
-//   select.
-//
-// THE `dec_invalid` FOLD. `dec_invalid` is `!legal`, a 32-input OR, so it
-// stands two levels after the rank — one level LATER than a masked field. The
-// four entry bits that take it as a term of their own would therefore be five
-// levels from the rank (OR at 2, masked OR at 3, push mux at 4, buffer write
-// at 5). They are held at four by folding the field's LAST OR into the push
-// mux, which is one adaptive LUT of at most six inputs:
-//
-//     push_bit = pend_valid_q ? pend_bit : (partial_or | (dec_invalid & K))
-//
-// The bits that need the fold are exactly the ones a positive INVALID value
-// sets: the two set bits of `unit`'s UNIT_SYSTEM code (3'b101, bits 0 and 2)
-// and the two of `op`'s SYS_OP_INVALID code (3'b110, bits 1 and 2). The
-// entry's own `is_invalid` needs no fold — it IS `dec_invalid`, so the push
-// mux is its third level. `dec_entry` below keeps the unfolded form, because
-// its consumer is the pending slot's flop input, where a fifth level costs
-// nothing.
-//
-// ---------------------------------------------------------------------
-// FLOW: `dq`, THE PENDING SLOT AND `busy_q` (§4.2 "Decode backpressure")
-//
-// Two staging slots stand between the fetch register and the buffer. `dq`
-// holds the word being decoded; `pend` holds a decoded entry the buffer
-// refused. `busy_q` is `pend`'s valid bit read straight off the flop — the
-// sim's `current_busy()` — and fetch consumes it as a full stall.
-//
-// THE STALL, THE PULL AND THE HOLD ARE THE SAME BIT. `dq` loads from the
-// fetch register exactly when `fd_take = fd_valid_q && fd_live && !busy_q`,
-// and while `busy_q` stands `dq` HOLDS. The producer's obligation is the
-// mirror image: hold the word on `fd_instr_q` while `busy_q` stands. Because
-// producer and consumer read the same flop, a word can be neither lost nor
-// enrolled twice, whatever else happens inside the stalled cycle.
-//
-// THE STATE TABLE of `dq`, per cycle, and what leaves it:
-//
-//   busy_q  dq_valid_q  doomed  full   | this cycle          dq_valid_d
-//   ------  ----------  ------  -----  | ------------------  ----------
-//     0         0         -      -     | (empty)             fd_take
-//     0         1         0      0     | PUSHES              fd_take
-//     0         1         0      1     | REFUSED -> pend     fd_take
-//     0         1         1      -     | DROPPED             fd_take
-//     1         x         -      -     | HELD (pend pushes)  dq_live
-//
-// NOTHING IS LOST AND NOTHING IS DUPLICATED. The rank's occupant DRAINS in
-// every cycle `busy_q` is clear — pushed, moved into `pend`, or dropped by
-// the redirect — which is the same set of cycles in which it can be loaded,
-// so the load and the drain never collide. In every cycle `busy_q` stands,
-// BOTH are frozen: `fd_take` is low, so nothing arrives, and `dq_valid_d` is
-// `dq_live`, so what is there stays there. `pend` takes an entry only from a
-// refusal (`pend_load` requires `!pend_valid_q`), holds it while the buffer
-// keeps refusing, and clears the cycle it pushes or is dropped.
-//
-// THE DOOM MASK IS PER SLOT AND IT MUST BE, because `rdr_oh_q` stands for one
-// cycle. A doomed `dq` entry is dropped in that cycle whether or not the rank
-// is frozen: under `busy_q` the hold term is `dq_live`, not `dq_valid_q`, so a
-// redirect that arrives while the rank is held kills the entry then and there
-// rather than letting it push after the one-hot has fallen.
-//
-// ---------------------------------------------------------------------
-// THE PUSH ONE-HOT
-//
-// `push_oh[w]` is "this cycle's push lands in warp w's buffer", and it is ONE
-// adaptive LUT of five REGISTERED inputs:
-//
-//     push_oh[w] = (pend_oh_q[w] | (dq_oh_q[w] & ~busy_q))
-//                  & ~full_q[w] & ~rdr_oh_q[w]
-//
-// It is EXACT against the scalar form it replaces, term for term, because
-// both staging one-hots carry their own emptiness (THE IN-FLIGHT EXPORTS
-// below): `pend_oh_q[w]` asserts only when the slot is occupied AND its warp
-// is w, so under it `full_q[w]` IS `pend_full`, `rdr_oh_q[w]` IS the doom bit
-// `pend_live` tests, and the product is `push_pend` restricted to w. The `dq`
-// arm is the same statement under `!busy_q` (= `!pend_valid_q`), and the two
-// arms are DISJOINT because the first needs `pend_valid_q` set and the second
-// needs it clear, so `push_oh` is one-hot-or-zero by construction.
-//
-// WHY THE ONE-HOT IS THE POINT. The scalar form put a chain in front of every
-// entry flop in the buffer: an eight-wide AND-OR for the doom test, a scalar
-// accept, then a warp DECODE of that accept inside the buffer, then the write
-// select — four lookups and two wide fan-out hops on a path launched by the
-// registered redirect. The per-warp product answers the same question with no
-// reduction and no decode, because the question was already per warp: the
-// buffer's write select becomes `push_oh[w] & wr_oh[w][i]` directly, so the
-// redirect reaches an entry flop through TWO lookups. The eight-wide AND-OR
-// forms survive only where the bookkeeping genuinely needs a scalar —
-// `pend_valid_d` and `pend_load`, whose consumers are single flops.
-//
-// There is no `push_valid` and no `push_warp`. Nothing needs either: the
-// buffer's only reads of them were the decode this replaces, and the binary
-// warp index the §8 compares use is each slot's OWN `dq_warp_q` /
-// `pend_warp_q`, never the pushed one.
-//
-// ---------------------------------------------------------------------
-// THE IN-FLIGHT EXPORTS (§4.2 fetch eligibility)
-//
-// A held entry is one instruction already taken out of the stream and owed a
-// buffer slot in its warp, so the fetch scan has to count it against that
-// warp's remaining room — and to count it, it has to know which warp. Both
-// staging slots therefore export their warp as a ONE-HOT, read per warp at
-// the head of the path that ends at the instruction image's address, where a
-// bit read is one lookup level cheaper than a decode.
-//
-// THE EXPORTS ARE THE REGISTERS THEMSELVES, with ZERO logic between flop and
-// pin, and that is the whole point of the encoding. An empty slot exports
-// all-zero rather than a stale one-hot qualified at the port, so the consumer
-// needs no valid companion and no AND of its own: emptiness is IN the vector.
-// The zero is maintained at the flop's D input, where it is free — the same
-// adaptive LUT that chooses between loading and holding writes the zero — so
-// the alternative, `dq_oh_reg_q & {NW{dq_valid_q}}`, would buy nothing and
-// cost the consumer a level it cannot afford. Per bit:
-//
-//   dq_oh_q[w]   <= fd_take ? fd_oh_q[w]
-//                           : (busy_q & dq_oh_q[w] & ~rdr_oh_q[w])
-//   pend_oh_q[w] <= pend_load ? dq_oh_q[w]
-//                             : (pend_oh_q[w] & ~rdr_oh_q[w] & full_q[w])
-//
-// Five inputs each: one adaptive LUT per bit.
-//
-// THE INVARIANT `|dq_oh_q == dq_valid_q` (and `|pend_oh_q == busy_q`) is what
-// makes the zero encoding sound, and it holds term for term against the flow
-// above. The rank drains in every cycle `busy_q` is clear, so the hold arm is
-// gated on `busy_q`; while frozen it keeps its bit unless the redirect names
-// that warp, which is `dq_live`. The pending slot's hold arm is
-// `pend_live & pend_full`, which is `pend_oh_q[w] & ~rdr_oh_q[w] & full_q[w]`
-// exactly, and its load arm is `pend_load`, on which `pend_oh_q` is already
-// zero so the two arms cannot both contribute.
-//
-// The substitution that collapses each of these to one LUT is that both
-// vectors are ONE-HOT while non-zero: bit w is set only for the slot's own
-// warp, so `full_q[w]` under it IS that slot's fullness answer and
-// `rdr_oh_q[w]` IS its doom bit. The same substitution serves the fullness
-// and doom reads in the body. The producer's contract that `fd_oh_q` is the
-// one-hot of `fd_warp_q` is what makes the rank's load arm exact in the same
-// way — the unit uses the one-hot for every per-warp answer and the binary
-// index only for the §8 warp compares, so the two cannot drift inside this
-// unit, and a producer that broke the pairing would under-count this rank in
-// its own scan.
-//
-// ---------------------------------------------------------------------
-// THE §8 PENDING BITS THAT RIDE WITH THE PUSHED ENTRY
-//
-// `instr_buffer` keeps three §8 pending bits beside every entry it holds —
-// one per register field the §4.3 RAW/WAW conjunction reads — and the value
-// a slot must carry during cycle t is `(pending(t-1) & ~clr(t-1))` at that
-// field (`instr_buffer`'s header states the contract and its induction). The
-// bits of a NEWLY PUSHED entry are NOT read out of the plane at push time. A
-// push-time read does not close: the entry's register fields are themselves
-// two levels of masked OR off `dq`, and an indexed read of the plane behind
-// them is a 256:1 mux plus the clear compare plus the buffer's write select —
-// six levels, on a path that ends at every pending flop of the warp.
-//
-// So the read moves a cycle EARLIER, to the cycle the word stands on the
-// fetch register, and the bits are then MAINTAINED through the staging slots:
-//
-//   PRE-READ (cycle c, in `instr_buffer` because the plane lives there). The
-//   warp select `pending_q[fd_warp_q]` and the clear mask are pure flop logic
-//   and resolve early; the only M10K-launched work is the register select off
-//   the RAW field bits of `fd_instr_q`, done as one 16:1 per half of the
-//   register file (16 data + 4 select = two adaptive LUT levels) with the
-//   fifth field bit deferred. Six bits come back registered — two halves for
-//   each of the three RAW fields rs1/rs2/rd — carrying
-//   `(pending(c) & ~clr(c))` at each.
-//
-//   THE FORM PICK IS DEFERRED WITH THEM. The three raw fields are read
-//   unconditionally because cycle 1 does not yet know the form. Cycle 2
-//   applies the §4.5 field rules to the READ instead of to the address:
-//   `rs1` reads x0 unless `use_rs1`, and TMMA's second source is the rd-FIELD
-//   register (§4.4), so the rs2 slot takes the rd read. A field that decodes
-//   to x0 must present a ZERO bit, which it does by construction: register 0
-//   of every pending word is a constant zero and both scoreboard faces
-//   discard a register-0 name (§7), so masking the read to zero and naming
-//   register 0 agree.
-//
-//   MAINTENANCE. Write V(t) for `(pending(t) & ~clr(t))` at a given warp and
-//   register. A staging slot holding an entry during cycle t carries V(t-1),
-//   the same contract the buffer's own slots carry, and §8's clear-then-set
-//   order gives `pending(t) = V(t-1) | set(t-1)` — where `set(t-1)` is
-//   exactly what the `set_prev_*_q` port presents during t. So
-//
-//       upd(t) = (V(t-1) | set_match(t)) & ~clr_match(t) = V(t)
-//
-//   is BOTH the value the slot takes for cycle t+1 and the value it must
-//   write into the buffer if it pushes at t. One expression serves both.
-//
-//   THE THREE CASES, all of which must land on V(p) at the push cycle p:
-//     - pushed in its first `dq` cycle t: the pre-read gives V(t-1) directly,
-//       `upd(t)` gives V(t). The pre-read applies clr(c) itself, at the plane
-//       word, which is why no delayed copy of the clear port is needed here.
-//     - held under `busy_q`: `dq_pb_q` takes `upd` at every held edge, so it
-//       carries V(t-1) on every cycle t it is read, by induction.
-//     - refused into `pend` at t and pushed at p > t: `pend` loads `upd(t)` =
-//       V(t), which is the V(t'-1) its first cycle t' = t+1 owes, and takes
-//       `upd` at every held edge after that.
-//   `dq_fresh_q` — a plain flop of `fd_take`, so it means "the rank was loaded
-//   at the last edge" and nothing else — picks the pre-read on the first
-//   cycle and the maintained bit on every later one.
-//
-//   `pend` stores its three bits and its three register ids in DECODED form
-//   (the entry's own `rs1`/`rs2`/`rd`, x0 included), so its maintenance is
-//   three plain compares; `dq` keeps the RAW fields, because its form is not
-//   known when it loads.
-//
-// ---------------------------------------------------------------------
-// REDIRECT (§4.2 "Branch handling" point 3)
-//
-// `rdr_oh_q` is a REGISTERED one-hot-or-zero produced at the front-end
-// boundary. In the cycle it stands it drops the `dq` entry and the pending
-// entry of its warp, and the same vector flushes that warp's buffer at
-// `instr_buffer` — one cycle, one vector, no compare anywhere on the path.
-// A doomed FETCH word never reaches this unit: `fd_live` is already masked.
-//
-// DECODE HAS NO FAULT ROLE (§4.2, §4.8.4 point 2). `EBREAK` and the
-// no-legal-decode `INVALID` are enrolled into the instruction buffer like
-// every other instruction and register their panic at ISSUE, behind the
-// scheduler's branch-shadow gate — which is exactly what makes a
-// speculatively fetched `EBREAK` in a branch shadow harmless. There is no
-// panic, no halt and no special deferral anywhere in this unit.
-//
-// ---------------------------------------------------------------------
-// SOURCE-REGISTER ZEROING IS LOAD-BEARING (§7, §8)
-//
-// `ib_entry_t` carries no source-count field: the scoreboard reads `rs1` and
-// `rs2` unconditionally and excludes only x0. Every instruction form whose
-// `rs1`/`rs2` bit positions are really immediate bits — LUI, AUIPC, JAL, the
-// issue-consumed control ops, every illegal word — must therefore leave those
-// fields at x0, or it would manufacture a RAW dependency on a register no
-// instruction writes and hold its warp forever. BOTH fields are therefore
-// masked: `use_rs1` / `use_rs2` are the OR of the forms that really read a
-// source register, and a form that does not appear in them reads x0. That
-// opt-in is what the sim expresses as a per-form source count.
-//
-// TMMA is the one form whose sources are not the encoded source fields: the
-// §4.4 field mux is decode-side, so `rs2` carries the rd-FIELD register (the
-// weight scratchpad base) and `has_rd` is 0. No third GPRF read port exists
-// and the operand collector has no TMMA case.
-//
-// ---------------------------------------------------------------------
-// THE MAP IS FLAT (§4.5): ONE-HOT FORM TERMS AND MASKED ORs
-//
-// The map is pure combinational width with no mux chain and no post-decode
-// override anywhere on a field's path:
-//
-//   1. THE KEY. Opcode one-hots, funct3 predicates, funct7 class compares and
-//      the reserved-field zero tests. Each is a function of instruction-word
-//      bits alone.
-//
-//   2. THE FORM TERMS, `t_*`. One signal per decoded form, and each is
-//      LEGALITY-QUALIFIED: a form term is asserted only for encodings §4.8.3
-//      accepts, so `t_branch` is low for the reserved BRANCH funct3 values and
-//      `t_sfu` is low when the SFU reserved field is nonzero. The whole
-//      legality question is answered here, once, in parallel with the fields
-//      rather than in series ahead of them. `legal` is the OR of the terms and
-//      `is_invalid` its complement — the terms are the single source of truth
-//      about what decodes, so a form that is added or restricted is changed in
-//      exactly one place. These are the signals the rank captures.
-//
-//   3. THE FIELDS, each a MASKED OR over the form terms. Because every term is
-//      already legality-qualified, an illegal word asserts none of them and
-//      every masked OR reads all-zero by construction: the x0 sources, the
-//      zero immediate and the cleared class flags of the §4.8.3 INVALID entry
-//      fall out of the structure with no override to apply them. Only the four
-//      bits that must carry a POSITIVE value for INVALID — the two set bits of
-//      `unit`'s UNIT_SYSTEM code and the two of `op`'s SYS_OP_INVALID code —
-//      take `is_invalid` as a term of their own, and those four are the ones
-//      folded into the push mux above.
-//
-// The structure is chosen for depth, not taste. A case chain over opcode and
-// funct3 puts a mux tree in series with the decode key and then a legality
-// override in series with the tree; the masked OR puts one level of
-// conjunction and one of disjunction after the terms, and the widest field —
-// the immediate — collapses further, because the seven RV32 immediate forms
-// share instruction bits so densely that no output bit has more than three
-// distinct sources.
+// Design note: resources/rtl_units/decode_unit.md
 module decode_unit #(
     parameter int unsigned NUM_WARPS = issue_pkg::NUM_WARPS,
     parameter int unsigned WARP_W    = issue_pkg::WARP_W
@@ -352,8 +44,7 @@ module decode_unit #(
     input  logic                 rst_n,
 
     // ---- fetch->decode register in (REGISTERED forward, §4.2) -------------
-    // `fd_live` is the producer's doom mask, one combinational level off
-    // `fd_valid_q`; a word it clears is never taken (header).
+    // `fd_live` (COMBINATIONAL) is the producer's doom mask; a word it clears is never taken.
     input  logic                 fd_valid_q,
     input  logic                 fd_live,
     input  logic [NUM_WARPS-1:0] fd_oh_q,
@@ -362,26 +53,19 @@ module decode_unit #(
     input  logic [31:0]          fd_instr_q,
 
     // ---- rank load out (COMBINATIONAL) ------------------------------------
-    // This cycle's fetch word enters the rank. It is the enable of
-    // `instr_buffer`'s §8 pre-read rank, which captures the plane bits of the
-    // same word (header).
     output logic                 fd_take,
 
     // ---- §8 pre-read in (REGISTERED forward, from `instr_buffer`) ---------
-    // Per RAW register field of the word now standing in the rank, the plane
-    // bit for both halves of the register file: index [k] is the bit of
-    // register {k, field[3:0]}, carrying `(pending & ~clr)` as of the cycle
-    // the word stood on the fetch register. Meaningful while
-    // `dq_valid_q && dq_fresh_q`.
+    // Per raw register field of the rank's word, [k] is the bit of register {k, field[3:0]}:
+    // `(pending & ~clr)` as of the cycle the word stood on the fetch register.
+    // Valid while `dq_valid_q && dq_fresh_q`.
     input  logic [1:0]           pre_rs1_h_q,
     input  logic [1:0]           pre_rs2_h_q,
     input  logic [1:0]           pre_rd_h_q,
 
     // ---- §8 maintenance ports in (REGISTERED forward) ---------------------
-    // The scoreboard's clear port exactly as `instr_buffer` and `scoreboard`
-    // see it, and the issue stage's set face delayed one cycle — the same two
-    // ports the buffer maintains its own slots from, applied here to the
-    // staging slots (header).
+    // The scoreboard clear port and the issue set face delayed one cycle, as `instr_buffer`
+    // receives them.
     input  logic                             cmt_valid_q,
     input  logic [WARP_W-1:0]                cmt_warp_q,
     input  logic [issue_pkg::DEST_W-1:0]     cmt_dest_q,
@@ -389,30 +73,23 @@ module decode_unit #(
     input  logic [WARP_W-1:0]                set_prev_warp_q,
     input  logic [issue_pkg::DEST_W-1:0]     set_prev_reg_q,
 
-    // ---- instruction-buffer push face out (the buffer's write port) -------
-    // Combinational off the rank and the pending slot; the buffer's flops are
-    // this stage's output register (header).
+    // ---- instruction-buffer push face out (COMBINATIONAL) -----------------
     output logic [NUM_WARPS-1:0]             push_oh,
     output issue_pkg::ib_entry_t             push_entry,
     output logic [issue_pkg::IB_PEND_W-1:0]  push_pend_bits,
 
     // ---- decode backpressure out (REGISTERED backward, §4.2) --------------
-    // The pending slot's valid bit, read by fetch as a full stall.
+    // The pending slot's valid bit; fetch reads it as a full stall.
     output logic                 busy_q,
 
     // ---- in-flight one-hots out (REGISTERED backward, §4.2) ---------------
-    // The warp each staging slot holds THIS cycle, all-zero when the slot is
-    // empty, for the §4.2 fetch scan. Bare flop outputs: the zero is
-    // maintained at the D input, so no valid companion and no port-side AND
-    // stands between the register and the consumer (header).
+    // The warp each staging slot holds this cycle, all-zero when the slot is empty.
     output logic [NUM_WARPS-1:0] dq_oh_q,
     output logic [NUM_WARPS-1:0] pend_oh_q,
 
-    // ---- backward control in ----------------------------------------------
-    // `full_q` is `instr_buffer`'s committed per-warp fullness (REGISTERED
-    // backward, a bare flop read start-of-cycle); `rdr_oh_q` is the §4.2 branch redirect as a REGISTERED
-    // one-hot-or-zero, which drops the staged entries of the named warp in the
-    // cycle it is asserted.
+    // ---- backward control in (REGISTERED) ---------------------------------
+    // `full_q`: `instr_buffer`'s committed per-warp fullness. `rdr_oh_q`: the §4.2 redirect,
+    // one-hot-or-zero.
     input  logic [NUM_WARPS-1:0] full_q,
     input  logic [NUM_WARPS-1:0] rdr_oh_q
 );
@@ -489,12 +166,7 @@ module decode_unit #(
     localparam logic [2:0] F3_CPWAIT   = 3'h6;
     localparam logic [2:0] F3_GBARRIER = 3'h7;
 
-    // =====================================================================
-    // CYCLE 1 — the decode key and the legality-qualified form terms
-    // =====================================================================
-    // Everything below reads `fd_instr_q` and nothing else, and lands two
-    // adaptive-LUT levels after it: that is the whole budget an M10K read
-    // register affords at 150 MHz (header).
+    // ---- cycle 1 (word on the fetch register): decode key and form terms off fd_instr_q ----
 
     logic [6:0]  opcode;
     logic [2:0]  f3;
@@ -506,8 +178,6 @@ module decode_unit #(
     assign f7     = fd_instr_q[31:25];
     assign imm12  = fd_instr_q[31:20];
 
-    // Opcode one-hots, funct3 predicates, funct7 class compares and the
-    // reserved-field zero tests. Every one reads instruction-word bits alone.
     logic o_lui, o_auipc, o_jal, o_jalr, o_branch, o_load, o_store, o_opimm;
     logic o_op, o_fence, o_system, o_tensor, o_sfu, o_shld, o_shst;
 
@@ -533,7 +203,7 @@ module decode_unit #(
     assign f7_alt    = (f7 == F7_ALT);
     assign f7_muldiv = (f7 == F7_MULDIV);
 
-    // funct3 predicates. Each reads the three funct3 bits and nothing else.
+    // funct3 legality predicates (§2.1).
     logic f3_shift;    // the I-type shifts, whose immediate is a shamt
     logic f3_alt_ok;   // the two R-type funct3 values funct7 0x20 is legal on
     logic f3_br_ok;    // BRANCH reserves funct3 0x2 and 0x3 (§2.1)
@@ -546,10 +216,8 @@ module decode_unit #(
     assign f3_ld_ok  = (f3 != 3'h3) && (f3 != 3'h6) && (f3 != 3'h7);
     assign f3_st_ok  = (f3 <= 3'h2);
 
-    // Reserved-field and address tests. The SFU reserved field is written as
-    // two four-bit halves deliberately: each half resolves alongside the
-    // opcode one-hots, so `t_sfu` below reads six one-level signals and lands
-    // in the same rank as every other form term instead of one behind them.
+    // Reserved-field and address tests. The SFU reserved field is tested in two halves so that
+    // `t_sfu` is no deeper than the other form terms.
     logic sfu_rsv_hi, sfu_rsv_lo;
     logic sys_imm_z, sys_imm_one, csr_hi_ok, csr_lo_ok, rs1_x0;
 
@@ -627,13 +295,8 @@ module decode_unit #(
     assign t_gbarrier = o_shld && (f3 == F3_GBARRIER);
     assign t_shst     = o_shst && (f3 == F3_SHW);
 
-    // =====================================================================
-    // THE RANK `dq`
-    // =====================================================================
-    // The terms, the word bits the fields still need, the PC and the warp.
-    // `dq_word_q` keeps the INSTRUCTION'S OWN bit numbering and stops at bit
-    // 7: nothing after this point reads the opcode, because the form terms
-    // have consumed it, and nothing reads bits 6:0 at all.
+    // ---- the rank `dq`: form terms, word bits, PC, warp (captured at fd_take) ----
+    // `dq_word_q` keeps the instruction's own bit numbering; the terms consume the opcode.
     logic                 dq_valid_q;
     logic                 dq_fresh_q;
     logic [31:7]          dq_word_q;
@@ -674,12 +337,7 @@ module decode_unit #(
     assign fd_new  = fd_valid_q && fd_live;
     assign fd_take = fd_new && !busy_q;
 
-    // BOTH fullness answers and BOTH doom answers are AND-ORs against the
-    // slots' own one-hots, so each is a function of registered state alone and
-    // the redirect selects BETWEEN two ready answers rather than standing
-    // ahead of them. Reading `full_q` and `rdr_oh_q` through the same one-hot
-    // the exports carry is also what lets each export be one adaptive LUT
-    // (header).
+    // Fullness and doom of each slot, read through the slot's own one-hot.
     assign dq_doom   = |(dq_oh_q   & rdr_oh_q);
     assign pend_doom = |(pend_oh_q & rdr_oh_q);
     assign dq_full   = |(dq_oh_q   & full_q);
@@ -690,9 +348,8 @@ module decode_unit #(
 
     assign pend_load  = dq_live && !pend_valid_q &&  dq_full;
 
-    // The push face's accept, per warp and in one lookup (header). The scalar
-    // `push_pend` / `push_fresh` pair this replaces is recoverable as
-    // `|push_oh`, and nothing needs it.
+    // The push accept per warp, one-hot-or-zero: the pending arm needs `pend_valid_q` set and the
+    // rank arm needs it clear.
     always_comb begin
         for (int unsigned w = 0; w < NUM_WARPS; w++) begin
             push_oh[w] = (pend_oh_q[w] | (dq_oh_q[w] & ~busy_q))
@@ -701,15 +358,13 @@ module decode_unit #(
     end
 
     assign pend_valid_d = (pend_live && pend_full) || pend_load;
-    // The rank drains in every cycle `busy_q` is clear and freezes in every
-    // cycle it stands; the doom mask applies in both (header state table).
+    // The rank drains whenever `busy_q` is clear and holds while it stands; the redirect drops it
+    // in either case.
     assign dq_valid_d   = busy_q ? dq_live : fd_take;
 
     assign busy_q = pend_valid_q;
 
-    // =====================================================================
-    // CYCLE 2 — the fields, each a masked OR over the registered form terms
-    // =====================================================================
+    // ---- cycle 2 (word in the rank): each field a masked OR over the registered terms ----
 
     logic [DEST_W-1:0] rd_f;
     logic [DEST_W-1:0] rs1_f;
@@ -747,27 +402,11 @@ module decode_unit #(
     logic legal;
     logic dec_invalid;
 
-    // `legal` IS THE OR OF THE 31 TERMS, IN TWO LEVELS AND NO MORE. Left to
-    // itself the synthesizer picks its own tree for a 31-input disjunction and
-    // is free to reach for whatever sub-OR of the same terms already exists —
-    // an IMMEDIATE SELECT, say, which is a two-term OR of the very same flops
-    // — and building on one of those costs a level that a balanced tree does
-    // not: the term arrives at a partial that was sized for a different job,
-    // and the partial arrives at another. So the partials are written HERE, at
-    // the width a six-input lookup holds, and KEPT, which is what stops the
-    // sharing: no group below is the same function as any select in the map,
-    // and the final disjunction reads six nodes. Two levels from the rank to
-    // `dec_invalid`, for every one of the 31 terms.
-    //
-    // The groups are the term list in source order, six terms then five and a
-    // second six at the tail, and their membership carries no meaning at all —
-    // the function is a disjunction and any partition of it computes the same
-    // thing. Six groups rather than five is what keeps EVERY group inside one
-    // lookup: five would need a group of seven, and one of six with a
-    // single-term partner would put a kept buffer in front of that term
-    // instead of a lookup it shares.
+    // `legal` is the OR of the 32 form terms, as six partials of the term list in source order;
+    // group membership carries no meaning.
     localparam int unsigned LEG_NGRP = 6;
 
+    // Kept so no partial merges with an immediate select; timing-driven, undoing it needs a fit.
     (* keep = 1, dont_touch = "yes" *) logic [LEG_NGRP-1:0] legal_part;
 
     assign legal_part[0] = t_op_alu_q || t_op_md_q || t_opimm_i_q ||
@@ -784,26 +423,11 @@ module decode_unit #(
                            t_cpwait_q || t_shst_q || t_gbarrier_q;
 
     assign legal = |legal_part;
-    // The complement rides INTO the consumers rather than standing as a
-    // lookup of its own: an inversion is free at a lookup's input, so
-    // `dec_invalid` and `legal` are the same second level.
     assign dec_invalid = !legal;
 
-    // The ARITH function code. funct3 selects the base function and funct7
-    // 0x20 promotes ADD to SUB and SRL to SRA — both a +1 in the §4.5 code
-    // assignment, so the promotion is one OR rather than a second decode.
-    //
-    // THE ALTERNATE BIT IS READ OFF ONE WORD BIT AND TWO TERMS, not off a
-    // funct7 compare, and that is exact rather than approximate. `t_op_alu`
-    // already accepted only funct7 0x00 or 0x20 (0x20 with funct3 in {0, 5}),
-    // and `t_opimm_sh` only 0x00 or 0x20-with-funct3-5; within either set
-    // funct7 == 0x20 IFF word bit 30 is set, because every other bit of the
-    // two accepted values is zero. Deriving it from the terms instead of
-    // recomputing `f7 == 0x20` keeps `alu_fn` one level off the rank: bit 0 is
-    // the only bit the promotion touches (ADD and SRL are both even), and it
-    // is one adaptive LUT of funct3, word bit 30 and the two terms. An
-    // I-TYPE non-shift must NOT promote — ADDI with a negative immediate stays
-    // ADD — and it does not, because `t_opimm_i` is absent from the term pair.
+    // ALU function code (§4.5): funct3 picks the base; funct7 0x20 promotes ADD to SUB and SRL to
+    // SRA, a +1 on an even code. Among the funct7 values `t_op_alu` and `t_opimm_sh` accept
+    // (0x00, 0x20), 0x20 is exactly word bit 30. `t_opimm_i` is excluded, so ADDI never promotes.
     logic [3:0] fn_base;
     logic       fn_alt;
     logic [3:0] alu_fn;
@@ -825,11 +449,9 @@ module decode_unit #(
     assign fn_alt = dq_word_q[30] && (t_op_alu_q || t_opimm_sh_q);
     assign alu_fn = fn_base | {3'd0, fn_alt};
 
-    // The routed unit. UNIT_ALU is the all-zero code, so every ALU-path form
-    // contributes no term and the OR reads it by default. INVALID is the one
-    // non-form producer here: it routes to UNIT_SYSTEM, where it is
-    // issue-consumed off `is_invalid` and reaches no unit (§4.8.3). Its term
-    // is kept OUT of `unit_p` so the push mux can absorb it (header).
+    // The routed unit. UNIT_ALU is the all-zero code, so ALU-path forms contribute no term.
+    // INVALID routes to UNIT_SYSTEM and is issue-consumed (§4.8.3); its term stays out of
+    // `unit_p` so the push mux folds it in (design note, the `dec_invalid` fold).
     localparam logic [UNIT_W-1:0] U_MULTIPLY = dispatch_pkg::UNIT_MULTIPLY;
     localparam logic [UNIT_W-1:0] U_DIVIDE   = dispatch_pkg::UNIT_DIVIDE;
     localparam logic [UNIT_W-1:0] U_LDST     = dispatch_pkg::UNIT_LDST;
@@ -861,10 +483,8 @@ module decode_unit #(
 
     assign dec_unit = unit_p | ({UNIT_W{dec_invalid}} & U_SYSTEM);
 
-    // The unit-local op (§4.5). Six forms — FENCE, SETRPC, CPSHAPE, TLOOKUP,
-    // BARRIER and CPASYNC — decode to an ALL-ZERO op, so they contribute no
-    // term and the OR reads their value by default. INVALID's term is kept out
-    // of `op_p` for the push-mux fold, exactly as UNIT's is.
+    // The unit-local op (§4.5). FENCE, SETRPC, CPSHAPE, TLOOKUP, BARRIER and CPASYNC decode to
+    // an all-zero op and contribute no term. INVALID's term stays out of `op_p`, as for `unit`.
     localparam logic [1:0] CLS_ARITH   = dispatch_pkg::ALU_CLS_ARITH;
     localparam logic [1:0] CLS_BRANCH  = dispatch_pkg::ALU_CLS_BRANCH;
     localparam logic [1:0] CLS_JUMP    = dispatch_pkg::ALU_CLS_JUMP;
@@ -906,11 +526,8 @@ module decode_unit #(
     assign sel_opimm = t_opimm_i_q || t_opimm_sh_q;
     assign sel_arith = t_op_alu_q || sel_opimm;
 
-    // op[4] = 0: the second source is rs2; op[4] = 1: the immediate (§4.5).
-    // The R and I arithmetic arms share one masked term, because the only bit
-    // that separates them IS op[4] and `sel_opimm` is exactly that bit under
-    // `sel_arith` — which keeps the arithmetic function one level off the rank
-    // instead of two.
+    // op[4]: 0 = second source rs2, 1 = the immediate (§4.5). The R and I arithmetic forms share
+    // one arm because `sel_opimm` is exactly that bit under `sel_arith`.
     assign op_arith_v  = {CLS_ARITH, 1'b0, 2'd0, sel_opimm, alu_fn};
     // funct3[2] splits the products from the divisions at the unit select, and
     // funct3[1:0] IS each unit's variant field (§4.5).
@@ -958,10 +575,8 @@ module decode_unit #(
 
     assign dec_op = op_p | ({OP_W{dec_invalid}} & OP_INV_C);
 
-    // The source registers. `rs1`/`rs2` are x0 unless a form opts in, which is
-    // what stops LUI, AUIPC, JAL, the issue-consumed control ops and every
-    // illegal word from manufacturing a scoreboard dependency (header). TMMA
-    // opts `rd_f` in as its second source — the §4.4 field mux is decode-side.
+    // Source registers: x0 unless the form reads them (§7, §8), so an immediate-bearing form or
+    // an illegal word makes no scoreboard dependency. TMMA's second source is the rd field (§4.4).
     logic use_rs1, use_rs2, use_rd_as_rs2;
     logic [DEST_W-1:0] dec_rs1, dec_rs2;
 
@@ -984,11 +599,7 @@ module decode_unit #(
                         t_jalr_q || t_load_q || t_csr_q || t_tmemrd_q ||
                         t_tlookup_q || t_sfu_q || t_shldw_q;
 
-    // The immediate. The seven §2.1 forms are selected by one-hot masks and
-    // ORed. The AND-OR is far narrower than it reads: the forms share
-    // instruction bits densely — every low-half source is `dq_word_q[24:20]`
-    // or `dq_word_q[11:7]`, and the whole upper half of five of the seven is
-    // the sign bit — so no output bit has more than three distinct sources.
+    // The immediate: the seven §2.1 forms under one-hot selects, ORed.
     logic sel_i, sel_s, sel_b, sel_u, sel_j, sel_z, sel_sh;
     logic [31:0] dec_imm;
 
@@ -999,12 +610,8 @@ module decode_unit #(
     assign sel_u  = t_lui_q || t_auipc_q;
     assign sel_j  = t_jal_q;
     assign sel_sh = t_opimm_sh_q;
-    // The zero-extended imm12 riders: custom-0's tensor rows and TWAIT
-    // threshold, the SFU function-id word, and custom-2's TMEMBASE base,
-    // TMEMLD row and CPWAIT threshold. Written against the TERMS rather than
-    // the opcode/funct3 groups because the terms are what the rank holds; the
-    // two are the same set, since custom-0's f3 <= 4 rows and custom-2's f3 in
-    // {1, 3, 6} rows are unconditionally legal and so are exactly their terms.
+    // The zero-extended imm12 forms: tensor rows, TWAIT / CPWAIT thresholds, the SFU function id
+    // and the TMEMBASE base.
     assign sel_z  = t_tmma_q || t_tmemrd_q || t_tmemz_q || t_twait_q ||
                     t_sfu_q || t_tmembase_q || t_tmemld_q || t_cpwait_q;
 
@@ -1025,11 +632,8 @@ module decode_unit #(
     assign dec_predicted_taken = (t_branch_q && dq_word_q[31]) || t_jal_q;
 
     // ---- the decoded entry -------------------------------------------------
-    // The complete value, `dec_invalid` folded in. Its consumer is the pending
-    // slot's flop input; the push face rebuilds the four INVALID-dependent
-    // bits inside its own mux instead (header).
-    // `rd` carries the encoded field on every form, illegal words included,
-    // qualified downstream by `has_rd` (§4.7).
+    // The complete entry, `dec_invalid` included; the pending slot loads it. `rd` carries the
+    // encoded field on every form, qualified downstream by `has_rd` (§4.7).
     issue_pkg::ib_entry_t dec_entry;
 
     always_comb begin
@@ -1066,20 +670,9 @@ module decode_unit #(
     end
 
     // ---- the push face -----------------------------------------------------
-    // The push candidate is chosen ONCE, off registered state: `pend_valid_q`
-    // decides whether this cycle pushes the pending entry or the freshly
-    // decoded one, and it is a flop output, so the 110-bit payload mux and the
-    // target-warp mux both stand clear of everything the cycle computes. (The
-    // choice is exhaustive because the two are mutually exclusive by
-    // construction: the rank is frozen while the slot is occupied, so a fresh
-    // entry is only ever pushed with the slot empty. When a redirect drops
-    // both nothing pushes at all, and the payload the mux presents that cycle
-    // is unread.)
-    //
-    // The two INVALID-dependent field groups are rebuilt inside the mux rather
-    // than read off `dec_entry`, which is the fold the header describes: one
-    // adaptive LUT per bit, taking `pend_valid_q`, the pending bit, the masked
-    // OR's partial and `dec_invalid`.
+    // `pend_valid_q` selects the pending entry, else the rank's; the rank is frozen while the
+    // slot is occupied, so the two never compete. `unit` and `op` fold `dec_invalid` into this
+    // mux rather than reading `dec_entry` (design note, the `dec_invalid` fold).
     always_comb begin
         push_entry      = pend_valid_q ? pend_entry_q : dec_entry;
         push_entry.unit = pend_valid_q
@@ -1090,12 +683,8 @@ module decode_unit #(
                         : (op_p | ({OP_W{dec_invalid}} & OP_INV_C));
     end
 
-    // =====================================================================
-    // THE §8 PENDING BITS OF THE STAGED ENTRIES (header)
-    // =====================================================================
-    // The two faces' x0 discards, mirroring `scoreboard`'s own arm rules (§7)
-    // pin for pin: a set or a clear naming register 0 is a no-op there, so it
-    // must be a no-op here or a field reading x0 would false-block.
+    // ---- §8 pending bits of the staged entries (design note, maintenance) ----
+    // A set or clear naming x0 is a no-op, as in `scoreboard` (§7).
     logic set_arm;
     logic clr_arm;
     assign set_arm = set_prev_valid_q && (set_prev_reg_q != {DEST_W{1'b0}});
@@ -1117,9 +706,8 @@ module decode_unit #(
     assign dq_clrm[P_RS2] = clr_w_dq && (cmt_dest_q     == rs2_f);
     assign dq_clrm[P_RD]  = clr_w_dq && (cmt_dest_q     == rd_f);
 
-    // The bit each RAW field carries THIS cycle: the pre-read on the rank's
-    // first cycle, the maintained flop on every later one. `dq_fresh_q` is a
-    // plain flop of `fd_take`, so it is exactly "loaded at the last edge".
+    // Each raw field's bit this cycle: the pre-read on the rank's first cycle (`dq_fresh_q`),
+    // the maintained flop on later ones.
     logic [PEND_W-1:0] dq_pb_eff;
     assign dq_pb_eff[P_RS1] = dq_fresh_q ? pre_rs1_h_q[dq_word_q[19]]
                                          : dq_pb_q[P_RS1];
@@ -1137,14 +725,9 @@ module decode_unit #(
     assign dq_pb_upd[P_RD]  = (dq_pb_eff[P_RD]  || dq_setm[P_RD])  &&
                               !dq_clrm[P_RD];
 
-    // The rank's bits AS THE ENTRY SEES THEM: the §4.5 field rules applied to
-    // the READ. `rs1` reads x0 unless `use_rs1`; the rs2 slot takes the rd
-    // read for TMMA (§4.4) and reads x0 for every form that opts into
-    // neither. The masks ride INSIDE each port match rather than outside the
-    // whole expression, so the selected update stays one adaptive LUT deep
-    // over the matches. `use_rs2` and `use_rd_as_rs2` are disjoint by
-    // construction — TMMA is absent from `use_rs2` — so at most one arm of
-    // the rs2 slot is live.
+    // The rank's bits as the pushed entry carries them: the §4.5 field rules applied to the read.
+    // `rs1` counts only under `use_rs1`; the rs2 slot takes rs2 under `use_rs2` or rd for TMMA
+    // (§4.4), else zero. `use_rs2` and `use_rd_as_rs2` are disjoint.
     logic              dq_sb_rs2;
     logic [PEND_W-1:0] dq_push_pend;
 
@@ -1161,10 +744,8 @@ module decode_unit #(
                                  && !(dq_clrm[P_RD]  && use_rd_as_rs2);
     assign dq_push_pend[P_RD]  = dq_pb_upd[P_RD];
 
-    // The pending slot's three bits, against its DECODED field ids. A slot
-    // field that decoded to x0 holds a zero bit and names register 0, which
-    // both port arms discard — so the pair stays zero for as long as the entry
-    // sits here, exactly as the plane's own register 0 does.
+    // The pending slot's bits, against its decoded field ids. A field decoded to x0 holds a zero
+    // bit that stays zero, since both ports discard register 0.
     logic [PEND_W-1:0] pend_setm, pend_clrm, pend_push_pend;
     assign pend_setm[P_RS1] = set_w_pd && (set_prev_reg_q == pend_rs1_q);
     assign pend_setm[P_RS2] = set_w_pd && (set_prev_reg_q == pend_rs2_q);
@@ -1182,9 +763,7 @@ module decode_unit #(
 
     assign push_pend_bits = pend_valid_q ? pend_push_pend : dq_push_pend;
 
-    // =====================================================================
-    // STATE
-    // =====================================================================
+    // ---- state ------------------------------------------------------------
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             dq_valid_q   <= 1'b0;
@@ -1197,11 +776,8 @@ module decode_unit #(
         end
     end
 
-    // The two exported one-hots. RESET rather than no-reset, because their
-    // ZERO is the encoding of an empty slot and a consumer reads it with no
-    // valid companion (header). Each bit is one adaptive LUT of five inputs,
-    // and the pair tracks `dq_valid_q` / `pend_valid_q` term for term — the
-    // header states that invariant and its proof.
+    // The exported one-hots are reset because zero encodes an empty slot. Each tracks its slot's
+    // valid bit: `|dq_oh_q == dq_valid_q`, `|pend_oh_q == busy_q`.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             dq_oh_q   <= {NUM_WARPS{1'b0}};
@@ -1260,9 +836,8 @@ module decode_unit #(
         end
     end
 
-    // The rank's §8 bits move only on cycles the rank is FROZEN: on every
-    // other cycle its entry drains and the flop is re-loaded from the
-    // pre-read. `busy_q` is exactly the freeze (header state table).
+    // The rank's §8 bits advance on held cycles only; otherwise the rank drains. Unreset: the
+    // flop is read only when `dq_valid_q && !dq_fresh_q`, which follows a held edge.
     always_ff @(posedge clk) begin
         if (busy_q) begin
             dq_pb_q <= dq_pb_upd;
@@ -1270,15 +845,9 @@ module decode_unit #(
     end
 
     // no-reset: pend_entry_q / pend_warp_q / the §8 group are consumed only
-    // while pend_valid_q (reset) is set — the push mux and the §8 warp
-    // compares are both qualified by it. (`pend_oh_q` is NOT in this group:
-    // it carries its own emptiness as a zero and is reset above.)
-    // The slot takes a FRESH entry the buffer refused and holds what it has
-    // whenever the buffer refuses that; a held entry is never rewritten with
-    // itself, so the decoded entry reaches the slot directly rather than
-    // through the push mux. Its §8 bits are the SELECTED, updated triple the
-    // rank would have pushed, which is the value the slot's own contract owes
-    // for the following cycle.
+    // while pend_valid_q (reset) is set.
+    // The slot loads a refused rank entry, with the §8 triple the rank would have pushed, and
+    // then holds it while its §8 bits advance.
     always_ff @(posedge clk) begin
         if (pend_load) begin
             pend_entry_q <= dec_entry;

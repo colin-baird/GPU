@@ -1,36 +1,17 @@
-// prio_lowest_oh — the LOWEST SET BIT of a vector, as a one-hot. Pure
-// combinational, no storage, no project vocabulary: it speaks in a width and a
-// bit vector only, which is what puts it in rtl/common/
-// (rtl_coding_standard.md § The rtl/common/ reuse rule).
+// prio_lowest_oh: the lowest set bit of a vector, as a one-hot; combinational, no state.
+// No governing spec section; no sim counterpart.
 //
 //     out_oh[i] = in_vec[i] && (in_vec[i-1:0] == 0)
 //
-// so exactly one output bit is set when the input is non-zero, at the lowest
-// set input position, and an ALL-ZERO input yields an ALL-ZERO output. That
-// zero-in/zero-out clause is part of the contract, not an accident of the
-// formula: every caller pairs the encode with its own "is there anything at
-// all" reduction rather than reading a defaulted index out of this module.
+// Ports: in_vec and out_oh are COMBINATIONAL forward, same cycle.
+// Parameters: WIDTH >= 1 (elaboration-guarded). Depth grows with WIDTH, so widening an instance
+// is a timing decision.
 //
-// THE FORM IS A PREFIX-ZERO NETWORK, AND THE FORM IS THE POINT. Each output
-// bit is its own input bit ANDed with a zero-test over the bits below it, so
-// the network is a rank of AND-reductions that a synthesizer trees rather than
-// a serial carry chain. The tree's callers pick the WIDTH they encode at
-// deliberately — the LSU's gather pick bands 32 rows into four groups of eight
-// precisely because a 32-wide encode measured too deep, so widening an
-// instance is a timing decision and never a convenience.
-//
-// INSTANCES ARE NOT SHARED, AND THAT IS DELIBERATE. Several callers hold
-// SEVERAL instances of this module over different masks in the same cycle
-// where one instance behind a select would do. That duplication is the
-// tree's standing area-for-depth trade: a select rank in front of a
-// prefix-zero network puts its own delay — and whatever deep control term
-// steers it — in series ahead of the whole network, where the same select
-// taken AFTER the encodes lands on a flop's D input instead. `lsu_coalescer`'s
-// TIMING POSTURE section carries the measurement that settled it. Anyone
-// tempted to fold N instances of this module into one behind a mux is undoing
-// a fit-confirmed remedy.
-//
-// No clock, no reset: the module holds no state.
+// Invariants:
+// 1. A zero input yields a zero output; callers test "anything set" with their own reduction.
+// 2. Each output is its bit ANDed with a zero-test of the bits below: a tree, not a carry chain.
+// 3. Callers keep one instance per mask rather than one behind a select, which would add the
+//    select's delay in series ahead of the encode.
 module prio_lowest_oh #(
     // Bits in the vector. Any width >= 1.
     parameter int unsigned WIDTH = 32
@@ -43,10 +24,7 @@ module prio_lowest_oh #(
     output logic [WIDTH-1:0] out_oh
 );
 
-    // Elaboration guard, in the house static-assert idiom: an instance of a
-    // module that does not exist, so a violation fails elaboration under the
-    // assertion's NAME (Verilator MODMISSING, Quartus error 12006) and costs
-    // nothing when it holds.
+    // Static assert: WIDTH >= 1; a violation fails elaboration on the missing module's name.
     localparam int BAD_WIDTH = (WIDTH < 1) ? 1 : 0;
     generate
     if (BAD_WIDTH != 0) begin : g_width_guard
@@ -54,9 +32,8 @@ module prio_lowest_oh #(
     end
     endgenerate
 
-    // genvar declared outside the loop header, inside an explicit generate
-    // region: Quartus Lite rejects both inline forms (rtl_coding_standard.md
-    // § The subset is pinned empirically).
+    // genvar outside the loop header, in an explicit generate region:
+    // rtl_coding_standard.md § The subset is pinned empirically.
     genvar gi;
 
     generate

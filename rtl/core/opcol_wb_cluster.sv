@@ -1,51 +1,39 @@
-// opcol_wb_cluster — the composed issue→writeback spine (spec §4.4/§4.7/§7):
-// opcol + gprf_file + wb_arbiter, wires only. The GPRF is the shared
-// resource — opcol owns its two read faces, the arbiter's winner mux owns
-// its write face — and the cluster's dispatch face is the PAIR of opcol's
-// registered sideband and gprf_file's read-data registers, valid the same
-// cycle (opcol header).
+// opcol_wb_cluster -- the issue-to-writeback spine, opcol + gprf_file + wb_arbiter, wires only;
+// a test composition: no design module instantiates it (issue_cluster composes the same three
+// units in the SM); tb_opcol_wb_cluster and the shelved Quartus probe
+// rtl/synth/probes/opcol_wb_cluster drive it.
 //
-// Spine-only composition by campaign decision D2: every client face and the
-// issue face are exported to the TB; the two pin-for-pin real producers
-// (lsu_gather_file's wbr_*, smem_unit's wb_*) compose at integration as
-// wiring. The freeze bank is exported too — at bring-up the TB is the
-// scheduler and the units, and they self-gate on it exactly as the sim's do
-// (§4.7).
+// Spec: §4.4, §4.7, §7. No sim counterpart.
 //
-// THE FREEZE IS REGISTERED (§4.7). The arbiter emits `wb_stall_q`, a bank of
-// identical one-rank replicas of the stall equation, and every domain member
-// holds its state at the edge ending the cycle it reads one of them high.
-// The only member here is `opcol`, which takes replica 0 — the same index
-// this node's export uses. Each fixed unit selects between its own result
-// and held ranks under its own replica and presents ONE face, so `fx_*` at
-// this boundary is already the entry the cycle owes the port; the TB drives
-// it directly.
+// Ports: every client face and the issue face are exported. The dispatch face is the pair of
+// opcol's registered sideband (dp_valid_q, dp_bundle_q) and gprf_file's read-data registers
+// (dp_op_a_q, dp_op_b_q), valid the same cycle. The fixed-unit fx_* faces are the units'
+// selected faces (§4.7 skid rank at the fixed faces). Port classifications are the owning unit's.
+//
+// Invariants:
+//   1. opcol is the only freeze-domain member here and takes wb_stall_q[0].
 module opcol_wb_cluster #(
-    // Stall-flop replicas (§4.7). One per freeze-domain consumer; this
-    // spine has exactly one (`opcol`). Behaviourally identical for any
-    // value — the replicas always carry the same bit.
+    // Stall-flop replicas (§4.7); identical behaviour for any value >= 1.
     parameter int unsigned STALL_REPL = 1
 ) (
     input  logic                                   clk,
     input  logic                                   rst_n,
 
-    // ---- issue face in (REGISTERED forward; PROVISIONAL — §4.3) -----------
+    // ---- issue face in (REGISTERED forward; §4.3)
     input  logic                                   is_valid_q,
     input  dispatch_pkg::dispatch_bundle_t         is_bundle_q,
 
-    // ---- dispatch face out (REGISTERED forward; §4.4/§4.5) ----------------
+    // ---- dispatch face out (REGISTERED forward; §4.4/§4.5)
     output logic                                   dp_valid_q,
     output dispatch_pkg::dispatch_bundle_t         dp_bundle_q,
     output logic [dispatch_pkg::OPERAND_W-1:0]     dp_op_a_q,
     output logic [dispatch_pkg::OPERAND_W-1:0]     dp_op_b_q,
 
-    // ---- warp-deactivation face out (REGISTERED forward; §6.5) ------------
-    // opcol's ECALL retirement pulse, exported for the TB; its real consumer
-    // is the warp scheduler, which composes in `issue_cluster`.
+    // ---- warp-deactivation face out (REGISTERED forward; §6.5)
     output logic                                   deact_valid_q,
     output logic [dispatch_pkg::WARP_W-1:0]        deact_warp_q,
 
-    // ---- writeback client faces in (REGISTERED forward; §4.7) -------------
+    // ---- writeback client faces in (§4.7)
     input  logic                                   wbr_valid_q,
     input  logic [dispatch_pkg::WARP_W-1:0]        wbr_warp_q,
     input  logic [dispatch_pkg::DEST_W-1:0]        wbr_dest_q,
@@ -55,8 +43,7 @@ module opcol_wb_cluster #(
     input  logic [dispatch_pkg::WARP_W-1:0]        swb_warp_q,
     input  logic [dispatch_pkg::DEST_W-1:0]        swb_dest_q,
     input  logic [dispatch_pkg::OPERAND_W-1:0]     swb_data_q,
-    // The three fixed units' SELECTED faces (COMBINATIONAL forward from each
-    // unit's own 2:1 rank select, `wb_arbiter` header), packed client-major.
+    // Fixed units' selected faces (COMBINATIONAL forward), packed client-major.
     input  logic [dispatch_pkg::NUM_FIXED-1:0]     fx_valid,
     input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::WARP_W-1:0]    fx_warp,
     input  logic [dispatch_pkg::NUM_FIXED*dispatch_pkg::DEST_W-1:0]    fx_dest,
@@ -69,20 +56,18 @@ module opcol_wb_cluster #(
     input  logic [dispatch_pkg::LANES-1:0]         dv_mask_q,
     input  logic [dispatch_pkg::OPERAND_W-1:0]     dv_data_q,
 
-    // ---- committed writeback / stall history out (REGISTERED) -------------
+    // ---- committed writeback and stall history out (REGISTERED)
     output logic                                   cmt_valid_q,
     output logic [dispatch_pkg::WARP_W-1:0]        cmt_warp_q,
     output logic [dispatch_pkg::DEST_W-1:0]        cmt_dest_q,
     output logic [dispatch_pkg::LANES-1:0]         cmt_mask_q,
-    // REGISTERED backward, second rank: "the previous edge was frozen".
+    // The previous edge was frozen.
     output logic                                   was_frozen_q,
 
-    // ---- backward control out (REGISTERED backward; §4.7) -----------------
-    // The freeze replica bank, asserted = blocking ("this cycle is frozen").
-    // Replica 0 feeds `opcol` and is the TB's observable.
+    // ---- freeze replica bank out (REGISTERED backward; §4.7); replica 0 feeds opcol
     output logic [STALL_REPL-1:0]                  wb_stall_q,
 
-    // ---- backward control out (COMBINATIONAL client grants; §4.7) ---------
+    // ---- client grants out (COMBINATIONAL backward; §4.7)
     output logic                                   wbr_accept,
     output logic                                   swb_take,
     output logic [dispatch_pkg::NUM_FIXED-1:0]     fx_take,

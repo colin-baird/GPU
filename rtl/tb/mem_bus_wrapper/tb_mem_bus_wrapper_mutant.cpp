@@ -7,7 +7,7 @@
 // the real unit, unmodified: what is under test here is the suite's ability to
 // catch a wrong implementation, so a mutant-specific scenario would prove
 // nothing. Each mutation's CTest runs exactly the scenario that must catch it
-// and requires a Catch2 assertion failure (tb/tensor_cmd_fe/expect_tb_failure.sh).
+// and requires a Catch2 assertion failure (tb/common/expect_tb_failure.sh).
 //
 // No SVA is bound into these builds. A bound property would abort the process
 // on its own terms, and the question here is whether the SCENARIO catches the

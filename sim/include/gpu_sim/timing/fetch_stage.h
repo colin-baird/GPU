@@ -25,38 +25,15 @@ struct FetchOutput {
 
 // The §4.2 fetch stage: the per-warp PC file (its sole writer), the
 // round-robin eligibility scan, the static predictor, the redirect apply and
-// the fetch->decode register.
-//
-// THE FRONT END'S BOUNDARY REGISTER (spec §4.2 "On a misprediction", step 1).
-// The ALU's redirect and the ECALL retirement are COMBINATIONAL-backward
-// transients on the cycle they are asserted; this stage registers each ONCE
-// (`redirect_q_`, `deact_q_`) and every consumer downstream — the PC write,
-// the buffer flush, the doomed word, the shadow clear (`note_redirect_applied`)
-// and decode's drop of its staging slots — reads the registered copy. So the
-// flush lands one cycle after the resolve, and the redirected (or retiring)
-// warp may win one more fetch from its stale PC during the resolve cycle AND
-// during the apply cycle (the scan reads eligibility computed from committed
-// state, which the transient has not reached yet). Both such words are dead:
-// a two-cycle doom window per transient (`redirect_q_` then `redirect_q2_`,
-// `deact_q_` then `deact_q2_`) masks them at every consumer, so neither is
-// ever enrolled. `current_output_live()` is that mask applied to the committed
-// fetch register.
-//
-// SEQUENTIAL PREFETCH WITH SQUASH (spec §4.2 "Static branch prediction"). The
-// PC file advances by +4 on every fetch and is corrected one cycle after the
-// fetched word stands in the fetch register (the arrival rank `arr_`), so a
-// warp re-picked in the cycle its taken word stands (A) and again at A+1
-// fetches two dead words; the target is fetched at A+2. `spec_` marks a fetch
-// issued while its own warp's word was arriving, `spec2_` one issued while a
-// taken arrival for its warp was being resolved; both squash their word.
-//
-// ELIGIBILITY (spec §4.2 "Fetch stage"). Warp w is eligible when it is
-// resident and `buf.size() + inflight_to_w + 1 <= capacity`, where the
-// in-flight count is every upstream slot holding a word for w: decode's rank,
-// decode's pending slot, and the fetch register (counted as a SLOT, whether
-// or not its word is doomed — the doomed word leaves the count at the edge it
-// leaves the register). A warp whose registered redirect stood LAST cycle is
-// eligible regardless: everything of its own was flushed at that edge.
+// the fetch->decode register. Spec §4.2 defines each mechanism modelled here:
+// the boundary register (misprediction step 1) that registers the ALU redirect
+// (`redirect_q_`) and the ECALL retirement (`deact_q_`) once, each with a
+// two-cycle doom window (`*_q_` then `*_q2_`); sequential prefetch with squash
+// (the arrival rank `arr_` and the marks `spec_`/`spec2_`); and the in-flight
+// eligibility count. evaluate() stages every enrolled register on every path,
+// so the stage needs no seed. Peer pointers may be null in unit tests: a
+// missing decode reads as always ready, a missing ALU, retirement or flush
+// wire as never asserted.
 class FetchStage : public PipelineStage, public RegisteredStage {
 public:
     FetchStage(uint32_t num_warps, WarpState* warps,
@@ -76,40 +53,31 @@ public:
     // The committed fetch->decode register (REGISTERED forward).
     const std::optional<FetchOutput>& current_output() const { return output_.current(); }
 
-    // The committed register with the two dooms masked — the producer's own
-    // "there is a word here worth taking", one combinational level off
-    // committed state only (the register, the transient windows, the squash
-    // marks and the arrival verdict). Decode qualifies its rank load on it;
-    // a doomed word never enters decode.
+    // The committed register holds a word that is neither doomed by a
+    // transient window nor squashed; a function of committed state only.
+    // Decode loads its rank only when this is true.
     bool current_output_live() const;
 
-    // The registered redirect standing THIS cycle (REGISTERED forward): the
-    // ALU's transient from last cycle. Decode reads it to drop its staging
-    // slots for the redirected warp in the same cycle fetch flushes its
-    // buffer, so the two never disagree about which cycle the flush is.
+    // The registered redirect standing this cycle (last cycle's ALU
+    // transient). Decode drops the warp's staging slots on it, in the same
+    // cycle fetch flushes the warp's buffer.
     const RedirectRequest& current_redirect() const { return redirect_q_.current(); }
 
-    // Wire decode after both stages are constructed. Fetch reads decode's
-    // committed staging state (busy, rank warp, pending warp) during
-    // evaluate() as REGISTERED back-pressure.
+    // Fetch reads decode's committed busy, rank warp and pending warp.
     void set_decode(const DecodeStage* decode) { decode_ = decode; }
 
-    // Wire the ALU so fetch.evaluate() can register its COMBINATIONAL-backward
-    // next_redirect() into the boundary register at the end of the cycle.
+    // Source of the COMBINATIONAL-backward next_redirect() that evaluate()
+    // registers into `redirect_q_`.
     void set_alu(const ALUUnit* alu) { alu_ = alu; }
 
-    // Wire the branch-shadow tracker so the redirect apply can clear the
-    // in-flight bit (write into tracker.next_) on the cycle the registered
-    // redirect stands. The scheduler keeps seeing branch_in_flight==true
-    // through that cycle, which is what keeps it from issuing a shadow
-    // instruction from the not-yet-flushed buffer.
+    // The redirect apply clears the warp's shadow bit here
+    // (BranchShadowTracker::note_redirect_applied).
     void set_branch_tracker(BranchShadowTracker* tracker) {
         branch_tracker_ = tracker;
     }
 
-    // Test hook: explicit override of the ALU's transient for unit tests that
-    // drive FetchStage in isolation. It is REGISTERED like the real one: an
-    // override driven during cycle N is applied at cycle N+1.
+    // Test hook: stands in for the ALU's transient, and is registered like
+    // it: an override driven during cycle N is applied at cycle N+1.
     void set_redirect_request_override(bool valid, uint32_t warp_id, uint32_t target_pc) {
         RedirectRequest req;
         req.valid = valid;
@@ -121,47 +89,36 @@ public:
         redirect_override_.reset();
     }
 
-    // Test hook: explicit override of decode's pending-slot warp for unit
-    // tests that drive FetchStage without a real DecodeStage. When set,
-    // takes precedence over decode_->current_pending_warp().
+    // Test hook: takes precedence over decode_->current_pending_warp().
     void set_decode_pending_warp_override(std::optional<uint32_t> warp) {
         decode_pending_warp_override_ = warp;
         has_pending_override_ = true;
     }
 
-    // Test hook: explicit override of decode.current_busy() for unit tests.
-    // When set, takes precedence over decode_->current_busy().
+    // Test hook: `ready` takes precedence over !decode_->current_busy().
     void set_decode_ready_override(bool ready) {
         decode_ready_override_ = ready;
         has_ready_override_ = true;
     }
 
-    // Wire the per-warp deactivation-request Wire owned by `TimingModel`. The
-    // ECALL-retirement path drives a per-warp bit during the execute phase of
-    // the tick; fetch registers it once (`deact_q_`) and applies the
-    // registered copy: the retiring warp stays in the scan for the cycle the
-    // transient is driven and the cycle the registered copy stands, and any
-    // word it wins in either is doomed. Nullptr-tolerant.
+    // The ECALL-retirement transient (per-warp, owned by TimingModel),
+    // registered into `deact_q_` on every evaluate() (spec §6.5).
     void set_deactivation_request(
         const Wire<std::array<bool, MAX_WARPS>>* req) {
         deactivation_request_ = req;
     }
 
-    // Wire the per-warp instruction-buffer flush-request Wire owned by
-    // `TimingModel`. apply_redirect() drives a per-warp bit during the tick
-    // the registered redirect stands; the per-warp `instr_buffer.commit()`
-    // (called from `TimingModel::tick()` at the end of the commit phase)
-    // reads the wire and clears the buffer if asserted, discarding any
-    // same-cycle staged push/pop. Reset at top-of-tick. Nullptr-tolerant.
+    // The per-warp buffer flush request (owned by TimingModel), driven by
+    // apply_redirect() and consumed by InstructionBuffer::commit(bool) in the
+    // same tick's commit phase.
     void set_instr_buffer_flush_request(
         Wire<std::array<bool, MAX_WARPS>>* req) {
         instr_buffer_flush_request_ = req;
     }
 
 private:
-    // The arrival rank: the verdict on the word that stood in the fetch
-    // register LAST cycle — the static prediction that writes the PC file one
-    // cycle behind the word.
+    // The arrival rank: the static prediction of the word that stood in the
+    // fetch register last cycle, which corrects the PC file one cycle behind it.
     struct Arrival {
         bool valid = false;      // a live word was NEW in the register last cycle
         uint32_t warp_id = 0;
@@ -173,9 +130,8 @@ private:
     std::optional<uint32_t> query_decode_pending_warp() const;
     std::optional<uint32_t> query_decode_rank_warp() const;
     bool transient_dooms(uint32_t warp_id) const;
-    // Applied from evaluate() on the cycle the registered redirect stands.
-    // Mutates committed state (warp PC, the flush wire, the tracker's staged
-    // slot).
+    // Called from evaluate() on the cycle the registered redirect stands:
+    // stages the warp PC, drives the flush wire, clears the shadow bit.
     void apply_redirect(uint32_t warp_id, uint32_t target_pc);
 
     uint32_t num_warps_;                                // config
@@ -187,17 +143,11 @@ private:
     const ALUUnit* alu_ = nullptr;                      // back-pointer
     BranchShadowTracker* branch_tracker_ = nullptr;     // back-pointer
 
-    // Round-robin warp pointer. A clock-edge register: evaluate() reads the
-    // committed (pre-advance) value and stages the advanced value; commit()
-    // latches it. FetchStage is not seeded (it has no seed_next() — see
-    // TimingModel::tick()), which is faithful because evaluate() stages
-    // every register below on every code path each cycle.
+    // The round-robin scan's start, advanced by one every cycle.
     Reg<uint32_t> rr_pointer_;   // over MAX_WARPS, the physical warp count
     uint32_t rr_launch_phase_ = 0;  // config: the pointer's value on the first cycle
 
-    // Fetch->decode REGISTERED output slot. evaluate() stages next via
-    // set_next(); commit() latches it into the committed slot that
-    // current_output() exposes.
+    // The fetch->decode register.
     Reg<std::optional<FetchOutput>> output_;
 
     // The boundary register: the ALU's redirect transient, one cycle late,
@@ -212,34 +162,26 @@ private:
     // The arrival rank (see `Arrival`).
     Reg<Arrival> arr_;
 
-    // "The word standing in the fetch register is NEW this cycle" — a held
-    // word's arrival is captured once, so it does not write the PC file a
-    // second time and revert a sequential increment issued behind it.
+    // The word in the fetch register is new this cycle. A held word's arrival
+    // is captured once, so it cannot revert a sequential increment behind it.
     Reg<bool> fd_new_;
 
-    // The two squash marks (see the class comment).
+    // Squash marks for the word in the fetch register: fetched while its own
+    // warp's word was arriving (`spec_`) or while a taken arrival of that warp
+    // was being resolved (`spec2_`).
     Reg<bool> spec_;
     Reg<bool> spec2_;
 
-    // Test-only overrides; default state is "ready, no pending warp" so a
-    // FetchStage exercised in isolation behaves like the previous default.
+    // Test-only overrides; the default is "ready, no pending warp".
     bool has_pending_override_ = false;                       // test-only-override
     std::optional<uint32_t> decode_pending_warp_override_;    // test-only-override
     bool has_ready_override_ = false;                         // test-only-override
     bool decode_ready_override_ = true;                       // test-only-override
 
-    // Test hook: redirect-request override for unit tests.
     std::optional<RedirectRequest> redirect_override_;        // test-only-override
 
-    // Per-warp deactivation-request Wire (owned by TimingModel; see
-    // set_deactivation_request above). Registered into deact_q_ at the end
-    // of every evaluate().
     const Wire<std::array<bool, MAX_WARPS>>* deactivation_request_ = nullptr;  // back-pointer
 
-    // Per-warp instruction-buffer flush-request Wire (owned by TimingModel;
-    // see set_instr_buffer_flush_request above). Driven by apply_redirect();
-    // consumed at the per-warp instr_buffer.commit() in TimingModel::tick()'s
-    // commit phase.
     Wire<std::array<bool, MAX_WARPS>>* instr_buffer_flush_request_ = nullptr;  // back-pointer
 };
 

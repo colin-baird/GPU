@@ -1,153 +1,42 @@
-// soc_csr — the soc-scope host control plane (spec §6.1/§6.2/§6.5/§6.6
-// rewritten at multi-SM scope; the F2 bring-up plan's Track B1): an AXI4-Lite
-// slave carrying the CSR file, the launch FSM that drives `soc_top`'s
-// broadcast §6.2 faces, the §6.5 all-SMs-DONE join computed in hardware, the
-// first-fault panic latch, and the quiesce-gated §6.6 reset sequence.
+// soc_csr: the soc-scope host control plane, one AXI4-Lite slave holding the CSR file, the
+// launch FSM, the all-SMs-DONE join, the first-fault panic latch and the quiesce-gated reset.
 //
-// On the deployment target this block sits on the shell's ocl AXI4-Lite
-// interface; locally the cl_core TB (and later the fpga launch runner's
-// twin) drives the same face with an AXI-Lite master model — one launch
-// surface for both, which is the point.
+// Spec: §6.1.1 (register map, STATUS bits, HBM_READY), §6.2 (launch and relaunch RTL notes),
+// §6.3 (preload sweep), §6.5 (completion), §6.6 (reset sequence RTL note), §6.7 (host window),
+// §6.8 (panic halt, control-plane link), §5.6.2 A-I7 (bridge idle).
+// Sim: no counterpart for the register file or the FSM (the runner launches by direct calls);
+// MultiSmMachine (sim/include/gpu_sim/timing/multi_sm_machine.h) mirrors the DONE join and the
+// panic inhibit.
 //
-// NO SIM COUNTERPART. §6's simulator note stands: the perf sim's runner
-// emulates launch by direct calls. This block is the hardware realization;
-// its reference is §6.1–§6.6 as amended for soc scope, exercised by the
-// cl_core TB against hand-derived expectations.
+// Ports:
+//   s_*                  AXI4-Lite slave on the shell's ocl face; one outstanding transaction
+//                        per direction; WSTRB ignored (the host writes whole words).
+//   hbm_ready            LEVEL in, already synchronized to clk; gates START and nothing else.
+//   soc_rst_n, lch_*, pl_*, zero_start, panic_issue_inhibit, fl_flush
+//                        out to soc_top's broadcast faces, decoded from registered state.
+//   cfg_allowed          COMBINATIONAL out to load_bridge.
+//   host_allow           COMBINATIONAL out to host_data_bridge's admission screen.
+//   slice_base           §5.6.2 slice map out to the bridges; quasi-static (IDLE-only writes).
+//   load_err_q           REGISTERED pulse in from load_bridge.
+//   status, bridge, host-window and panic planes
+//                        in from soc_top's outbound pipes, the bridges and host_data_bridge.
 //
-// ---------------------------------------------------------------------
-// THE LAUNCH SEQUENCE (§6.2 at soc scope)
+// Parameters: NUM_WARPS <= 32 and NUM_SMS * NUM_CHANNELS * 2 <= 64 (elaboration guards).
 //
-//   IDLE ──START──> PRELOAD ──> LAUNCH ──> RUNNING ──quiet──> DONE
-//                      ^                      │ panic             │
-//                      │                      v                   │
-//                      │                   PANICKED               │
-//                      └── RELAUNCH <──START (relaunch) ──────────┘
-//   {IDLE,DONE,PANICKED,RUNNING} ──RESET──> QUIESCE ──> RESET ──> ZERO ──> IDLE
+// States (§6.2, §6.6):
+//   IDLE --START--> PRELOAD --> LAUNCH --> RUNNING --quiet--> DONE --START--> RELAUNCH
+//   RELAUNCH --> PRELOAD;  RUNNING --panic--> PANICKED
+//   {IDLE, RUNNING, DONE, PANICKED} --RESET--> QUIESCE --> RESET --> ZERO --> IDLE
 //
-//   - PRELOAD is the GPR sweep that makes RELAUNCH correct: §6.3's "x7–x31
-//     are initialized to 0" holds structurally only at block-RAM power-up,
-//     so the FSM writes x1..x6 := ARG0..5 and x7..x31 := 0 for every
-//     launched warp through the broadcast `pl_*` face (§6.3's RTL note),
-//     ~NUM_WARPS×31 cycles. The pl input contract (machine-idle, never
-//     reg 0) holds by construction here.
-//   - LAUNCH is one `lch_valid` pulse to every SM with the shared
-//     START_PC / warp mask.
-//   - RELAUNCH is a START from DONE: `soc_rst_n` is held for RST_HOLD_CYCLES
-//     and the FSM goes straight on to PRELOAD — the reset sequence's RESET
-//     phase with neither its QUIESCE nor its ZERO. DONE already IS the
-//     quiesced state (its join holds every SM's transport, seam and bridges
-//     idle across the settle window, and nothing issues in DONE), so there is
-//     nothing to wait out; and §6.2 promises a launch no zeroed TMEM (§6.6
-//     zeroes it on CTRL.RESET only), so the sweep is skipped. The reset is
-//     what a launch from DONE needs and the launch pulse cannot give: the
-//     L1's validity, and the front end's per-warp state — the instruction
-//     buffers keep the fetch-ahead padding behind each warp's terminating
-//     ECALL (§4.8.3's illegal-instruction note), and a launch that only
-//     rewrote the PCs would issue it first. Block-RAM state rides it out
-//     untouched: the instruction and SFU images, TMEM, the scratchpad, and
-//     the GPRs, which PRELOAD re-sweeps.
-//   - DONE is the §6.5 join computed in hardware: every SM's exported drain
-//     conjunction — `SocTopHarness::machine_quiet()`'s terms, with ONE
-//     substitution: the harness's bus-quiet term (no presented command, no
-//     read job open in its slave models) is replaced by every bridge's
-//     idle (§5.6.2 A-I7), which covers the same in-flight traffic from the
-//     seam down — held for SETTLE_CYCLES consecutive cycles. The settle window is load-bearing, not a nicety:
-//     `all_inactive` rises at the ECALL's dispatch, cycles before the last
-//     store reaches the bus (the harness's measured 9-cycle gap), and the
-//     window is how the predicate covers work that outlives it.
-//   - PANIC latches the FIRST faulting SM (lowest index on the first
-//     asserting cycle) with its report; STATUS.DONE is set with PANIC
-//     (§6.1). There is no PANIC_LANE at soc scope — the SM's panic report
-//     face carries no lane, matching the simulator's own surface. PANIC_PC
-//     is populated only for the walk-panic face (pn_*): the issue-side
-//     fault face (pf_*) exports warp + cause and NO PC, so an EBREAK or
-//     issue-side fault reads PANIC_PC = 0 — an sm_top export gap logged in
-//     UNTESTED.md, not a latch policy.
-//
-// ---------------------------------------------------------------------
-// THE RESET SEQUENCE (§6.6, quiesce-gated per §5.6.2 A-I7)
-//
-//   QUIESCE first: `panic_issue_inhibit` is asserted (stopping new issue if
-//   the machine was aborted mid-run) and the FSM waits for EVERY SM's
-//   `mem_transport_idle` (its transport plus its port seam: the memory
-//   link's far end and the splitter) and for EVERY bridge's `idle` — an
-//   in-flight AXI read on real HBM cannot be abandoned, and a beat
-//   returning to a reset splitter would be misattributed by the next
-//   launch. Only then is `soc_rst_n` asserted (RST_HOLD_CYCLES), covering
-//   every §6.6 item that is flop state (warps, planes, pipeline, L1
-//   validity, splitter state); the bridges are NOT reset — they are idle.
-//   ZERO then runs §6.6's TMEM sweep (`zero_start`, then wait for every
-//   `tmem_zero_busy_q` to fall). A quiesce that never completes (a wedged
-//   bus) sets the sticky RESET_TIMEOUT status bit and holds in QUIESCE —
-//   visible, never silent. IMEM/SFU images persist across the sequence
-//   (§6.6), so a host relaunching the same kernel skips the reload.
-//
-//   START is legal from IDLE and from DONE (the relaunch above) and nowhere
-//   else: a START while PRELOAD/LAUNCH/RUNNING, from PANICKED, or during the
-//   reset sequence sets the sticky CFG_ERR bit and does nothing. After a panic
-//   the host must write CTRL.RESET first — the faulting launch abandoned its
-//   in-flight state (§4.8.1), which only the reset sequence clears. The
-//   relaunch keeps the image and the slice map of the launch that reached
-//   DONE: both stay IDLE-only, so a changed image or map goes through RESET
-//   (the image persists across it, §6.6). NUM_WARPS, START_PC and ARG0–5 are
-//   writable in DONE as well as IDLE, since nothing reads them between DONE
-//   and the next PRELOAD.
-//
-//   START is additionally gated on `hbm_ready`: the memory behind the §5.6.2
-//   bridges must have finished its own initialization before the first fetch
-//   leaves an SM. A START while the input is low is refused exactly as a
-//   malformed configuration is — sticky CFG_ERR, no state change — so the
-//   host reads one bit (STATUS.HBM_READY) to see why and retries. The block
-//   is deliberately NOT held in reset until then: the control plane must
-//   answer host reads through the whole initialization window.
-//
-// ---------------------------------------------------------------------
-// THE PANIC HALT (§6.8: a fault on ANY SM halts the whole launch)
-//
-//   `panic_issue_inhibit` stands for the whole of PANICKED as well as
-//   QUIESCE, so the SMs that did not fault stop issuing while the host reads
-//   post-mortem state out of HBM through the data window. It is a registered
-//   state decode, so it leaves this block the cycle after the first fault is
-//   seen here and reaches every SM through its inbound control pipe. A RESET
-//   from PANICKED keeps it through QUIESCE; it drops in RESET together with
-//   `soc_rst_n` falling, and both ride the same pipe word, so no SM sees the
-//   inhibit fall before its reset rises.
-//
-// ---------------------------------------------------------------------
-// REGISTER MAP (word-aligned; reads of unmapped addresses return 0, writes
-// to unmapped or read-only addresses are accepted and ignored; NUM_WARPS /
-// START_PC / ARG writes outside IDLE and DONE, and slice writes outside IDLE,
-// are ignored and set CFG_ERR)
-//
-//   0x000 CTRL        W   bit0 START (from IDLE or DONE), bit1 RESET (RESET
-//                         wins if both)
-//   0x004 STATUS      R   0 BUSY, 1 DONE, 2 PANIC, 3 RESET_PENDING,
-//                         4 RESET_TIMEOUT*, 5 CFG_ERR*, 6 LOAD_ERR*,
-//                         7 AXI_ERR (live OR of the bridges' sticky flags),
-//                         8 HBM_READY (live, the `hbm_ready` input)
-//                         (* = sticky, cleared when a reset completes)
-//   0x008 NUM_WARPS   RW  launched warp count, 1..NUM_WARPS (§6.2 step 3)
-//   0x00C START_PC    RW
-//   0x020–0x034 ARG0–ARG5  RW (§6.3)
-//   0x040 PANIC_SM    R   first-fault SM index
-//   0x044 PANIC_WARP  R
-//   0x048 PANIC_PC    R
-//   0x04C PANIC_CAUSE R
-//   0x060 GBAR_READY  R   live per-SM §4.9.1 ready plane (hang diagnosis)
-//   0x064 GBAR_CYCLES R   cycles since launch with any SM presenting ready
-//   0x068 CYCLE_LO    R   launch→DONE cycle counter (frozen at DONE/PANIC)
-//   0x06C CYCLE_HI    R
-//   0x070 ID          R   32'h46324743 ("F2GC")
-//   0x074 GEOM0       R   {LANES, NUM_CHANNELS, NUM_WARPS, NUM_SMS} bytes
-//   0x078 GEOM1       R   IMEM_WORDS
-//   0x07C GEOM2       R   SMEM_WORDS
-//   0x100 + 4*((sm*NUM_CHANNELS + ch)*2 + half)   RW  §5.6.2 slice map,
-//                         BASE_W bits each; identity-reset (PC slice
-//                         half*NUM_CHANNELS + ch); IDLE-only writes
-//
-// The geometry registers exist so host software can refuse a mismatched
-// kernel map up front — the hardware form of the harness's
-// geometry-refusal guard.
+// Invariants:
+//   1. START is taken only from IDLE or DONE; any other START sets CFG_ERR and changes nothing.
+//   2. A refused START (bad NUM_WARPS, or hbm_ready low) never launches: the verdict is latched.
+//   3. soc_rst_n asserts only from QUIESCE once every seam, bridge and host window is idle, or
+//      from DONE (RELAUNCH), which is already quiesced.
+//   4. panic_issue_inhibit stands through PANICKED and QUIESCE and falls as soc_rst_n asserts.
+//   5. zero_start fires after soc_rst_n has released; a pulse inside reset would be dropped.
+//   6. The slice map is written only in IDLE, so a changed map always rides a reset.
+//   7. PANIC_PC reads 0 for an issue-side fault: the pf_* face carries no PC (UNTESTED.md).
 module soc_csr #(
     parameter int unsigned NUM_SMS      = 2,
     parameter int unsigned NUM_CHANNELS = 4,
@@ -156,17 +45,14 @@ module soc_csr #(
     parameter int unsigned SMEM_WORDS   = smem_pkg::SIZE_WORDS,
     // §5.6.2 slice-base width (AXI_ADDR_W - 29).
     parameter int unsigned BASE_W       = 5,
-    // The §6.5 join's consecutive-quiet requirement (the harness's
-    // kSettleCycles, in hardware).
+    // Consecutive quiet cycles the §6.5 join requires. all_inactive rises at the ECALL's
+    // dispatch, before the last store reaches the bus; the window covers work that outlives it.
     parameter int unsigned SETTLE_CYCLES   = 64,
     parameter int unsigned RST_HOLD_CYCLES = 8,
-    // ZERO's guard: cycles after the zero_start pulse before the busy bits
-    // are trusted to have risen. It must cover the pulse's travel to the SMs
-    // plus the busy plane's travel back (soc_top's control pipes, one
-    // LINK_STAGES + 1 each way) plus the sweep's own start latency; the
-    // composition sizes it from LINK_STAGES with margin. The default is the
-    // bare minimum for LINK_STAGES = 2 (2 * 3 + 1) and is only reached by
-    // stand-alone lint; every composition passes its own value.
+    // ZERO's guard: cycles after the zero_start pulse before the busy bits are trusted to have
+    // risen. It covers the pulse's trip out and the busy plane's trip back through soc_top's
+    // pipes (LINK_STAGES + 1 each way) plus the sweep's start latency. The default, 7, is the
+    // minimum for LINK_STAGES = 2; every composition passes its own value.
     parameter int unsigned ZERO_GUARD_CYCLES = 7,
     // QUIESCE cycles before the sticky timeout bit raises.
     parameter int unsigned QUIESCE_TIMEOUT = 1 << 20
@@ -174,10 +60,7 @@ module soc_csr #(
     input  logic                                   clk,
     input  logic                                   rst_n,   // cl power-on reset
 
-    // =====================================================================
-    // AXI4-Lite slave (the shell's ocl face). Single-outstanding each
-    // direction; WSTRB is ignored (the host writes whole words).
-    // =====================================================================
+    // ---- AXI4-Lite slave (the shell's ocl face) ----
     input  logic                                   s_awvalid,
     output logic                                   s_awready,
     input  logic [11:0]                            s_awaddr,
@@ -196,17 +79,11 @@ module soc_csr #(
     output logic [31:0]                            s_rdata,
     output logic [1:0]                             s_rresp,
 
-    // =====================================================================
-    // Platform readiness in (LEVEL, already synchronized into this domain by
-    // the composition's wrapper): the external memory's initialization-done.
-    // Read back as STATUS.HBM_READY and required for START. Tied 1 wherever
-    // the memory behind the §5.6.2 planes needs no initialization.
-    // =====================================================================
+    // Platform readiness in: the external memory's initialization-done (STATUS.HBM_READY).
+    // Tied 1 wherever the memory behind the §5.6.2 planes needs no initialization.
     input  logic                                   hbm_ready,
 
-    // =====================================================================
-    // soc_top control faces out (§6.2's broadcast surface)
-    // =====================================================================
+    // ---- soc_top control faces out (§6.2's broadcast surface) ----
     output logic                                   soc_rst_n,
     output logic [NUM_SMS-1:0]                     lch_valid,
     output logic [31:0]                            lch_pc,
@@ -219,33 +96,23 @@ module soc_csr #(
     output logic                                   panic_issue_inhibit,
     output logic                                   fl_flush,
 
-    // Config-window gate out (COMBINATIONAL: consumer = load_bridge; high =
-    // the machine is idle and image loads are legal).
+    // Image-load gate out (COMBINATIONAL, to load_bridge): high in IDLE, when loads are legal.
     output logic                                   cfg_allowed,
 
-    // HBM data-window gate out (COMBINATIONAL: consumer = host_data_bridge's
-    // admission screen — the port mux's grant is deliberately drain-driven
-    // and does not read it, see hbm_port_mux's header). High = the machine is
-    // NOT RUNNING, which is §6.7's "exclusive host access" rule keyed on the
-    // same state decode STATUS.BUSY uses — its complement, minus the reset
-    // sequence. DONE and PANICKED are deliberately included and `cfg_allowed`
-    // (IDLE only) would be wrong here: a launch's results are read back out
-    // of HBM while the machine sits in DONE, before any reset, and a panic
-    // post-mortem reads memory from PANICKED. The reset states are excluded
-    // so the §6.6 quiesce has a settled window to wait out.
+    // HBM data-window gate out (COMBINATIONAL, to host_data_bridge's admission screen; §6.7):
+    // high in IDLE, DONE and PANICKED. Results are read from HBM in DONE and a post-mortem in
+    // PANICKED; the reset states are excluded so the §6.6 quiesce waits out a settled window.
+    // hbm_port_mux's grant is drain-driven and does not read it (§5.6.2).
     output logic                                   host_allow,
 
-    // Load-bridge error in (REGISTERED forward pulse: a load presented
-    // while cfg_allowed was low, or naming an out-of-range word). Latched
-    // into the sticky STATUS.LOAD_ERR bit.
+    // Load-bridge error in (REGISTERED pulse: a load while cfg_allowed was low, or naming an
+    // out-of-range word). Sets the sticky STATUS.LOAD_ERR bit.
     input  logic                                   load_err_q,
 
     // §5.6.2 slice map out (quasi-static by the IDLE-only write gate).
     output logic [NUM_SMS-1:0][NUM_CHANNELS-1:0][1:0][BASE_W-1:0] slice_base,
 
-    // =====================================================================
-    // Status planes in (soc_top's per-SM exports + the bridges')
-    // =====================================================================
+    // ---- Status planes in (soc_top's per-SM exports) ----
     input  logic [NUM_SMS-1:0]                     all_inactive,
     input  logic [NUM_SMS-1:0]                     lsu_idle,
     input  logic [NUM_SMS-1:0]                     mem_transport_idle,
@@ -271,10 +138,8 @@ module soc_csr #(
     input  logic [NUM_SMS-1:0][NUM_CHANNELS-1:0]   bridge_idle,
     input  logic [NUM_SMS-1:0][NUM_CHANNELS-1:0]   bridge_err_q,
 
-    // The host data window's drain observable in (§6.7's F2 revision). It
-    // joins the quiesce fold for the same reason the bridges' do: an AXI
-    // operation in flight on real HBM cannot be abandoned, so a §6.6 reset
-    // waits for the host window too.
+    // The host data window's drain observable in (§6.7). It joins the quiesce: an AXI operation
+    // in flight on real HBM cannot be abandoned.
     input  logic                                   host_data_idle,
 
     // Panic report planes in (§4.8.1).
@@ -331,9 +196,7 @@ module soc_csr #(
     end
     endgenerate
 
-    // ---------------------------------------------------------------------
-    // The state machine
-    // ---------------------------------------------------------------------
+    // ---- The state machine ----
     typedef enum logic [3:0] {
         CS_IDLE,
         CS_PRELOAD,
@@ -394,9 +257,9 @@ module soc_csr #(
     logic [31:0]       panic_pc_q;
     logic [3:0]        panic_cause_q;
 
-    // ---------------------------------------------------------------------
-    // The §6.5 join (the harness predicate, in hardware)
-    // ---------------------------------------------------------------------
+    // ---- The §6.5 join: SocTopHarness::machine_quiet()'s terms, in hardware ----
+    // One substitution: the harness's bus-quiet term is replaced by every bridge's idle (§5.6.2
+    // A-I7), which covers the same in-flight traffic from the seam down.
     logic [NUM_SMS-1:0] sm_quiet;
     logic [NUM_SMS-1:0] bridges_idle;
     logic               quiet_all;
@@ -459,9 +322,7 @@ module soc_csr #(
         end
     end
 
-    // ---------------------------------------------------------------------
-    // FSM next-state
-    // ---------------------------------------------------------------------
+    // ---- FSM next-state ----
     logic launch_cfg_ok;
     assign launch_cfg_ok = (num_warps_q != 32'd0) && (num_warps_q <= NW_MAX32);
 
@@ -507,9 +368,8 @@ module soc_csr #(
             end
             CS_RELAUNCH: if (rstc_q == RSTC_LAST) state_d = CS_PRELOAD;
             CS_PANICKED: if (reset_cmd_q) state_d = CS_QUIESCE;
-            // The seam term: every SM's transport AND its port seam (the
-            // memory link's far end and the splitter) quiet, so nothing is
-            // still travelling toward a bridge when the reset lands.
+            // Every SM's transport and port seam quiet, and every bridge and the host
+            // window idle, so nothing is still travelling toward a bridge when reset lands.
             CS_QUIESCE:  if (bridges_idle_all && (&mem_transport_idle)) state_d = CS_RESET;
             CS_RESET:    if (rstc_q == RSTC_LAST) state_d = CS_ZERO;
             CS_ZERO: begin
@@ -529,9 +389,7 @@ module soc_csr #(
     logic reset_completes;
     assign reset_completes = (state_q == CS_ZERO) && (state_d == CS_IDLE);
 
-    // ---------------------------------------------------------------------
-    // FSM state + counters
-    // ---------------------------------------------------------------------
+    // ---- FSM state and counters ----
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             state_q        <= CS_IDLE;
@@ -611,9 +469,7 @@ module soc_csr #(
         end
     end
 
-    // ---------------------------------------------------------------------
-    // Panic latch (first fault wins; cleared when a reset completes)
-    // ---------------------------------------------------------------------
+    // ---- Panic latch: first fault wins; cleared when a reset completes ----
     logic panic_latch;
     assign panic_latch = (state_q == CS_RUNNING) && pan_any && !panic_seen_q;
 
@@ -638,9 +494,7 @@ module soc_csr #(
         end
     end
 
-    // ---------------------------------------------------------------------
-    // Control faces out
-    // ---------------------------------------------------------------------
+    // ---- Control faces out ----
     assign soc_rst_n = rst_n && (state_q != CS_RESET) &&
                        (state_q != CS_RELAUNCH);
 
@@ -673,9 +527,8 @@ module soc_csr #(
 
     assign panic_issue_inhibit = (state_q == CS_QUIESCE) ||
                                  (state_q == CS_PANICKED);
-    // The §4.8.1 flush control is PROVISIONAL on the SM side and has no
-    // host-visible consumer yet; the reset sequence's soc_rst_n covers what
-    // a flush would.
+    // Tied low: no host register drives the §4.8.1 flush; the reset sequence's soc_rst_n
+    // clears what a flush would.
     assign fl_flush            = 1'b0;
 
     assign cfg_allowed = (state_q == CS_IDLE);
@@ -694,9 +547,7 @@ module soc_csr #(
     end
     endgenerate
 
-    // ---------------------------------------------------------------------
-    // AXI4-Lite slave: single outstanding per direction
-    // ---------------------------------------------------------------------
+    // ---- AXI4-Lite slave: one outstanding transaction per direction ----
     logic        aw_have_q;
     logic [11:0] aw_addr_q;
     logic        w_have_q;
@@ -801,7 +652,7 @@ module soc_csr #(
             for (int i = 0; i < 6; i++) begin
                 args_q[i] <= '0;
             end
-            // §5.6.2 identity default (see the map comment): PC slice
+            // §5.6.2 identity default (spec §6.1.1): PC slice
             // half*NUM_CHANNELS + ch — the low 4 GB, identical across SMs.
             for (int r = 0; r < SLICE_REGS; r++) begin
                 slice_q[r] <= BASE_W'(((r % 2) * NUM_CHANNELS) +

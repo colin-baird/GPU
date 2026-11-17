@@ -24,68 +24,29 @@ struct MultiSmSlot {
     Stats* stats = nullptr;               // back-pointer
 };
 
-// The multi-SM machine (spec §6.8) in LOCKSTEP: one machine clock ticks
-// every SM once per cycle, and the §4.9.1 grid barrier is joined by the
-// registered ranks of gbar_sync_node.h, so a parked SM spends real machine
-// cycles waiting for its siblings and for the node's release latency.
-//
-// THE CONTROL-PLANE LINK (`soc_top`'s `ctrl_pipe` pair per SM, spec §6.8):
-// every wire between an SM and the control-plane end of the composition
-// crosses `link_stages + 1` register ranks (a capture rank at the control-
-// plane end plus `link_stages` free ranks) in each direction, the same for
-// every SM. Inbound (one CtrlPipe per SM): the launch pulse, the node's
-// grant and the CSR's panic issue inhibit. Outbound: the SM's exported
-// ready, drained, all-warps-inactive, DONE and panic planes. The port seam's
-// own idle (the memory link and the splitter, on the control-plane die) is
-// registered once (`seam_far_idle_q`) and ANDed there with the SM's piped
-// terms — into both §4.9.1 join arms and into the DONE join.
-//
-// Per machine cycle t:
-//   1. Each SM's inbound pipe presents this cycle's pins: the launch (an SM
-//      ticks from the cycle its launch stands at its pin), the grant — every
-//      launched, unfinished SM consumes it before ticking, clearing its grid
-//      plane and flash-invalidating its L1, so its released warps are
-//      eligible in this very cycle — and the panic issue inhibit, from which
-//      a non-faulting SM stops ticking.
-//   2. Every launched, unfinished, uninhibited SM ticks cycle t — on the
-//      simulation thread pool, since no SM's tick reads what another's
-//      writes in the same cycle (the memory image is partitioned per epoch,
-//      spec §5.4; each SM reaches only its own fabric ports) — and the
-//      machine's own per-SM latches are read and written around the ticks,
-//      in SM order; a registered shared memory fabric then advances through
-//      the cycle (everything past the port seams).
-//   3. The control-plane end: the node evaluates over the ranks it captured
-//      last cycle and captures this cycle's piped planes ANDed with the
-//      registered seam idle; the CSR's panic state registers the piped panic
-//      planes; the DONE join reads the piped DONE planes ANDed with the
-//      registered seam idle. Then every pipe and seam register takes this
-//      cycle's words, and each SM's export face registers this cycle's
-//      committed all-arrived and drained terms.
-//
-// An SM is FINISHED once its pipeline has drained with every warp retired
-// AND its port seam is idle (posted writes completed) — §6.5's DONE at soc
-// scope; a finished SM ticks no further, so its own cycle count is the
-// cycles it ran from its launch pin. The MACHINE is done on the cycle the
-// control-plane end sees every SM's DONE plane and every registered seam
-// idle at once — the CSR's quiet join — and its count is that cycle,
-// counted from the launch leaving the control plane. A §4.8.1 panic on any
-// SM halts the launch: the faulting SM runs its panic drain, the CSR's
-// inhibit reaches every other SM through the pipes, and each stops where it
-// stands on the cycle the inhibit reaches its pin (every instruction it
-// issued before then has already executed functionally, at issue).
+// The lockstep multi-SM machine (spec §6.8): one machine clock ticks every
+// launched, unfinished, uninhibited SM once per cycle, and the §4.9.1 grid
+// barrier joins through GbarSyncNode, so a parked SM spends real cycles.
+// Every control wire between an SM and the control-plane end crosses
+// link_stages + 1 ranks each way (soc_top's ctrl_pipe pair); each SM's port-
+// seam idle is registered once there and ANDed into both join arms and the
+// DONE join. An SM finishes when tick() returns false with its seam idle; the
+// machine is done when the control-plane end sees every DONE plane and seam
+// idle at once. A §4.8.1 panic halts the launch: the faulting SM runs its
+// drain and the CSR's inhibit stops every other SM where it stands. The SMs
+// tick on the simulation thread pool, since no SM's tick reads what another's
+// writes in the same cycle (per-epoch memory ownership, spec §5.4).
 class MultiSmMachine {
 public:
     enum class Status { Finished, Panicked, CyclesExhausted };
 
-    // `link_stages` is `soc_top`'s LINK_STAGES (SimConfig::soc_link_stages):
-    // the control pipes are link_stages + 1 ranks each way. `sim_threads`
-    // (SimConfig::sim_threads) is how many threads tick the SMs each cycle;
-    // the timing is identical at every count.
+    // `link_stages` is soc_top's LINK_STAGES (SimConfig::soc_link_stages).
+    // `sim_threads` (SimConfig::sim_threads) threads tick the SMs; the timing
+    // is identical at every count.
     explicit MultiSmMachine(std::vector<MultiSmSlot> sms, uint32_t link_stages = 2,
                             uint32_t sim_threads = 1);
 
-    // A memory fabric shared by every SM (the F2 HBM path), stepped once
-    // per machine cycle after every SM has ticked. Borrowed; optional.
+    // Optional shared fabric (the F2 HBM path), borrowed.
     void set_fabric(MachineFabric* fabric) { fabric_ = fabric; }
 
     // One machine cycle. Returns false once the launch is over: the DONE
@@ -95,6 +56,7 @@ public:
     // cycles elapsed (0 = unbounded).
     Status run(uint64_t max_cycles);
 
+    // Machine cycles, counted from the launch leaving the control plane.
     uint64_t cycle_count() const { return cycle_; }
     uint32_t num_sms() const { return static_cast<uint32_t>(sms_.size()); }
     // The faulting SM after a Panicked run.
@@ -115,13 +77,11 @@ private:
 
     std::vector<MultiSmSlot> sms_;   // config: the borrowed SM contexts
     uint32_t sim_threads_ = 1;       // config
-    std::vector<bool> launched_;     // sim-instrumentation: per-SM launch latch (the pulse seen at the pin)
+    std::vector<bool> launched_;     // sim-instrumentation: per-SM launch seen at the pin
     std::vector<bool> finished_;     // sim-instrumentation: per-SM DONE latch
-    std::vector<bool> inhibited_;    // sim-instrumentation: per-SM halt latch (the inhibit seen at the pin)
-    // One SM's cycle: the terms read before the ticks (written serially)
-    // and what the machine reads off it afterwards (written by its tick), on
-    // a cache line of its own because each SM's tick writes its entry
-    // concurrently.
+    std::vector<bool> inhibited_;    // sim-instrumentation: per-SM inhibit seen at the pin
+    // One SM's terms for this cycle, read before its tick or written by it.
+    // A cache line each, since the SMs' ticks write their entries concurrently.
     struct alignas(64) SmCycle {
         uint32_t pins = 0;             // this cycle's inbound pin word
         uint8_t panic_face = 0;        // the panic plane the cycle starts from
@@ -139,14 +99,13 @@ private:
     void tick_sm(uint32_t s);
 
     std::vector<SmCycle> cycle_out_;  // sim-instrumentation: per SM, this cycle
-    // Per-cycle scratch, sized once: tick() fills every entry before it
-    // reads any.
+    // Per-cycle scratch: tick() fills every entry before it reads any.
     std::vector<GbarSyncNode::Inputs> node_in_;  // sim-instrumentation: this cycle's node inputs
-    std::vector<GbarSmFace> faces_;  // timing-naming-allow: container of state-holding sub-objects stepped by tick()
-    std::vector<std::unique_ptr<CtrlPipe>> ctl_in_;   // timing-naming-allow: container of state-holding sub-objects stepped by tick()
-    std::vector<std::unique_ptr<CtrlPipe>> ctl_out_;  // timing-naming-allow: container of state-holding sub-objects stepped by tick()
-    std::vector<std::unique_ptr<CtrlPipe>> seam_idle_;  // timing-naming-allow: container of state-holding sub-objects stepped by tick()
-    CtrlPipe csr_panicked_;          // timing-naming-allow: a state-holding sub-object stepped by tick() (the CSR's PANICKED state, the inhibit it drives)
+    std::vector<GbarSmFace> faces_;  // timing-naming-allow: stepped by tick()
+    std::vector<std::unique_ptr<CtrlPipe>> ctl_in_;   // timing-naming-allow: stepped by tick()
+    std::vector<std::unique_ptr<CtrlPipe>> ctl_out_;  // timing-naming-allow: stepped by tick()
+    std::vector<std::unique_ptr<CtrlPipe>> seam_idle_;  // timing-naming-allow: stepped by tick()
+    CtrlPipe csr_panicked_;          // timing-naming-allow: CSR PANICKED state; stepped by tick()
     GbarSyncNode node_;
     MachineFabric* fabric_ = nullptr;  // back-pointer: the shared fabric, stepped after the SMs
     uint64_t cycle_ = 0;             // sim-instrumentation

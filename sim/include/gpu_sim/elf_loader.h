@@ -24,29 +24,23 @@ struct ProgramImage {
 // and ELF32 RISC-V binaries.
 ProgramImage load_program_image(const std::string& path);
 
-// Load a program binary into the functional model's instruction memory.
-// Convenience wrapper: calls load_program_image() then copies segments
-// into the model's memories.
-// Returns the entry point PC (0 for raw binary, e_entry for ELF).
+// load_program_image() followed by load_image_into_model(). Returns the entry PC (0 for a
+// raw binary, e_entry for an ELF).
 uint32_t load_program(FunctionalModel& model, const std::string& path);
 
-// Load a ProgramImage into a functional model's memories.
-// Segments with vaddr below instruction_mem_size go to instruction memory,
-// others go to data memory.
+// Load a ProgramImage into a functional model's memories: a segment starting below the
+// instruction-memory size goes to instruction memory, others to data memory. Throws on a
+// segment that does not fit its memory or a misaligned instruction segment.
 void load_image_into_model(FunctionalModel& model, const ProgramImage& image);
 
 // Load a lookup table from a raw binary file (sequence of 32-bit LE values).
 void load_lookup_table(FunctionalModel& model, const std::string& path);
 
-// Parse an SFU segment-table + descriptor image (spec sec 2.3.3) from a raw
-// binary file (sequence of 32-bit LE words) into a standalone LookupTable,
-// without touching any model. Words [0, kTableWords) populate the segment
-// table, words [kTableWords, kImageWords) the 16 descriptors; a plain
-// (<= table-size) load leaves descriptors zero (= RAW). Throws if the file
-// exceeds kImageWords. Shares its file-reading/size-validation logic with
-// load_lookup_table(); used both by that function and by benches that need a
-// host-side LookupTable to compute a bit-exact SFU reference via
-// sfu_evaluate().
+// Parse an SFU segment-table + descriptor image (spec sec 2.3.3), a raw file of 32-bit LE
+// words, into a standalone LookupTable. Words [0, kTableWords) fill the segment table and
+// [kTableWords, kImageWords) the 16 descriptors; a table-only file leaves the descriptors
+// zero (RAW). Throws past kImageWords. load_lookup_table() uses it, as do benches that need a
+// host-side table for an sfu_evaluate() reference.
 LookupTable load_lookup_table_image(const std::string& path);
 
 // Load raw data into external memory at a given address.

@@ -9,10 +9,8 @@ namespace gpu_sim {
 
 namespace {
 
-// Symbolic destination-mode token (spec sec 2.7.2). Only the two defined modes
-// can reach the command FIFO -- the issue-time PANIC_COPY_DESC gate rejects
-// every reserved value -- so anything else is a wiring error, and the trace
-// says so rather than silently printing a plausible name.
+// Destination-mode token (spec §2.7.2). The issue-time PANIC_COPY_DESC gate
+// keeps reserved modes out of the FIFO, so INVALID marks a wiring error.
 const char* copy_mode_name(uint32_t mode) {
     switch (mode) {
         case isa::COPY_MODE_LINEAR: return "LINEAR";
@@ -67,9 +65,8 @@ void CopyBoundaryTraceWriter::stage_op_accept(uint32_t warp, uint32_t src_base,
                                               uint32_t row_stride,
                                               uint32_t row_bytes, uint32_t rows,
                                               uint32_t mode) {
-    // One descriptor may be accepted per cycle -- the operand collector
-    // dispatches at most one op (schema sec 4.7.4); a second staging in one
-    // cycle is a producer bug, caught here rather than at a strict parser.
+    // The operand collector dispatches at most one op per cycle (schema
+    // §4.7.4).
     assert(op_accepts_.empty());
     OpAcceptRecord rec;
     rec.warp = warp;
@@ -89,7 +86,7 @@ void CopyBoundaryTraceWriter::stage_smem_release() { smem_release_ = true; }
 void CopyBoundaryTraceWriter::stage_smem_write(uint64_t row_seq,
                                                uint32_t group_idx,
                                                bool last_of_descriptor) {
-    // One conflict-free bank-row group per port-owned cycle (spec sec 4.6.2).
+    // One conflict-free bank-row group per port-owned cycle (spec §4.6.2).
     assert(smem_writes_.empty());
     SmemWriteRecord rec;
     rec.row_seq = row_seq;
@@ -101,8 +98,8 @@ void CopyBoundaryTraceWriter::stage_smem_write(uint64_t row_seq,
 void CopyBoundaryTraceWriter::stage_line_issue(uint64_t row_seq,
                                                uint32_t line_addr,
                                                uint32_t id) {
-    // One line read per cycle -- the engine writes the transport's single
-    // registered request slot (spec sec 5.3.4).
+    // One line read per cycle: the transport has a single registered request
+    // slot (spec §5.3.4).
     assert(line_issues_.empty());
     LineIssueRecord rec;
     rec.row_seq = row_seq;
@@ -113,17 +110,15 @@ void CopyBoundaryTraceWriter::stage_line_issue(uint64_t row_seq,
 
 void CopyBoundaryTraceWriter::stage_completion(uint32_t warp) {
     // Completions serialize through the single command-FIFO head (spec
-    // sec 4.6.2), so at most one fires per cycle.
+    // §4.6.2).
     assert(completions_.empty());
     completions_.push_back(warp);
 }
 
 void CopyBoundaryTraceWriter::commit_cycle() {
     if (!out_.is_open()) return;
-    // Flush order IS the schema's intra-cycle stream order. Within a stream
-    // the staging order is the producer's emission order, which iterates only
-    // fixed-order structures, so the whole file is a pure function of the
-    // simulated run.
+    // Write order is the schema's intra-cycle stream order; the producer
+    // iterates only fixed-order structures, so the file is deterministic.
     for (const OpAcceptRecord& rec : op_accepts_) {
         out_ << "OP_ACCEPT " << cycle_ << ' ' << rec.warp << ' ' << rec.src_base
              << ' ' << rec.dest_base << ' ' << rec.row_stride << ' '

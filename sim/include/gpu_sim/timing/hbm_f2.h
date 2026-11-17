@@ -22,96 +22,12 @@ namespace gpu_sim {
 
 class HbmDramEngine;
 
-// The F2 deployment memory path behind a port splitter's channel face
-// (spec §5.6.2, resources/aws_f2_target.md): one `HbmF2Channel` per
-// (SM, channel) plays the per-channel Avalon->AXI3 bridge
-// (`rtl/core/avl_axi3_bridge.sv`) in the SM's clock domain, and one
-// `HbmFabric` shared by every channel of every SM plays everything past the
-// bridge's AXI faces — the per-plane register slices of the CL package, the
-// HBM IP's 32 pseudo-channel ports and the switch between them, and the DRAM
-// behind them (one DRAMSim3 engine with one channel per pseudo-channel), all
-// on the 450 MHz AXI clock and the 900 MHz DRAM clock.
-//
-// TWO CLOCK DOMAINS, ONE INTEGER TIME BASE. The SM domain and the AXI domain
-// are asynchronous in the RTL, crossed by `common/fifo_async` in both
-// directions. The model keeps one integer time unit in which both periods
-// are whole numbers (250 MHz : 450 MHz is 9 : 5, the CL harness's 18 : 10),
-// numbers every SM cycle by the time of the edge that ends it and every AXI
-// tick likewise, and turns each crossing into an ordered delay line with the
-// FIFO's own arithmetic (`rtl/common/fifo_async.sv`): a push at one domain's
-// edge is a head in the other domain after that domain's 2 synchronizer
-// edges + 1 registered non-empty edge + 1 RAM read + 1 capture
-// (`hbm_cdc_latency_cycles`, 5), coincident edges not counting, and the
-// heads that follow sustain one per destination cycle. The +0..1 cycle of
-// phase the RTL shows per crossing therefore falls out of the edge
-// arithmetic rather than being a knob.
-//
-// THE SCHEDULE OF ONE ISOLATED READ, SM cycles at 250 / AXI at 450 (the
-// figure `test_hbm_f2.cpp` pins):
-//   N     the SM stages the read
-//   N+1   the splitter's request rank
-//   N+2   the command stands at the bridge face; accepted, the AR is
-//         pushed into the crossing at this cycle's end edge (W)
-//   AXI   the AR is a head 5 AXI edges after W (visible in the 6th tick),
-//         popped there; one register slice (`hbm_reg_slice_axi`), plus the
-//         switch's distance latency for a non-local pseudo-channel; the IP
-//         issues the four 32 B column transactions to the pseudo-channel;
-//         each returned chunk becomes an R beat `hbm_ip_read_latency_axi`+1
-//         ticks later, beats at one per tick in burst order (one per two
-//         ticks over a lateral link), the slice again
-//   SM    each R beat is a head 5 SM edges after its push, one per cycle;
-//         the read completes the cycle after its last beat stood at the face
-//         and the splitter presents it two cycles later (§5.6's +2).
-//
-// The bridge's own state — the AR/AW/W command crossings' writer-side full
-// flags (depths 4/4/8, computed against the read pointer's two-edge-stale
-// crossed image and registered, so a slot frees at the writer three SM
-// edges after the AXI-side RAM read that consumed it), the RAW ring of
-// outstanding write line tags popped at BRESP (A-I1, bounded by the
-// splitter's posted-write bound), the outstanding read-beat counter and the
-// beat-in-burst counter (A-I7's idle) — lives in the channel; the fabric
-// carries the crossings' AXI-side pointers because it owns the AXI ticks.
-//
-// THE SWITCH between the IP's ports and its pseudo-channels (a distance
-// latency and the lateral links' half-rate throughput) is described where it
-// is modeled, at the top of hbm_f2.cpp; the calibration behind it is
-// resources/aws_f2_target.md, Calibration basis. It belongs to the
-// "dramsim3" fabric model only.
-//
-// THE FACTORING. Everything behind the bridges' AXI faces is `HbmAxiFabric`,
-// stepped one AXI tick at a time and fed through two narrow interfaces: per
-// port, three command sources (`HbmAxiSource`: the AR / AW / W head standing
-// at the face in tick k, and its pop at the handshake) and one response sink
-// (`HbmAxiSink`: the tick an R beat or a B event is handshaken at the
-// bridge's R / B face). Two owners drive it:
-//   `HbmFabric`   — the simulator's machine fabric: the sources are the
-//                   bridges' modeled command crossings (`HbmCdcToAxi`), the
-//                   sink pushes into their modeled response crossings, and
-//                   `HbmF2Channel` plays the bridge's SM-domain half;
-//   `HbmAxiFaces` — the Verilated CL core's harness: the sources are the
-//                   commands the RTL bridges present on their AXI planes this
-//                   tick, the sink schedules R / B on those planes, and the
-//                   bridge and its crossings are the RTL itself.
-// One switch, one controller latency model and one DRAM engine serve both.
-//
-// THE FABRIC'S TWO MODELS (`hbm_fabric_model`):
-//   "dramsim3"  — the HBM2 pseudo-channels are one DRAM engine
-//                 (`HbmDramEngine`, one DRAMSim3 controller per channel)
-//                 with `hbm_dram_channels` channels of 512 MB, 64-bit, BL 4
-//                 (one transaction = one 256-bit AXI beat) under the
-//                 `chrorabgbaco` mapping that makes the pseudo-channel
-//                 address bits [33:29]; the AXI address is the bridge's
-//                 slice-remapped 34-bit one, so the pseudo-channel a burst
-//                 lands on is the slice map's verdict (under the
-//                 "passthrough" map, the RTL's SLICE_REMAP = 0 build, it is
-//                 SM address bits [31:29]: pseudo-channel 0 below 512 MB).
-//   "axi_fixed" — a per-port fixed-latency AXI3 slave (the shape of
-//                 `rtl/tb/mem_common/axi3_slave.h` without its jitter): the
-//                 first R beat `hbm_axi_fixed_read_latency_axi + skew * c`
-//                 ticks after the AR, BRESP `hbm_axi_fixed_bresp_latency_axi
-//                 + skew * c` after the burst's completion, with no
-//                 controller latency and no switch. The calibration twin of
-//                 the `cl_core` harness.
+// The F2 deployment memory path behind a port splitter's channel face: the bridge contract is
+// spec §5.6.2, the simulator's model of it and of the CL package behind it spec §5.6.1 ("The
+// F2 HBM path in the simulator", including a lone read's schedule, which test_hbm_f2.cpp
+// pins) and resources/aws_f2_target.md. `HbmF2Channel` is one channel's Avalon->AXI3 bridge
+// (rtl/core/avl_axi3_bridge.sv) in the SM domain; `HbmAxiFabric` is everything past the
+// bridges' AXI faces, on the AXI clock and the DRAM clock.
 
 struct HbmArCmd {
     uint64_t axi_addr = 0;
@@ -219,7 +135,12 @@ struct HbmStaged {
     int64_t ready = 0;
 };
 
-// The parameters both halves share, derived from SimConfig once.
+// The parameters both halves share, derived from SimConfig once. The SM and AXI clocks are
+// asynchronous in the RTL; the model times both in one integer unit in which both periods are
+// whole (sm_period, axi_period; from_config derives them). SM cycle c ends at c * sm_period
+// and AXI tick k at (k + 1) * axi_period. A fifo_async crossing (rtl/common/fifo_async.sv)
+// makes a push a head cdc_latency destination edges later, a coincident edge not counting,
+// then one head per destination cycle, so each crossing's phase falls out of the edges.
 struct HbmF2Params {
     uint32_t num_sms = 1;
     uint32_t channels_per_sm = 4;
@@ -266,11 +187,17 @@ struct HbmF2Params {
     }
 };
 
-// Everything behind the bridges' AXI faces, in the AXI domain: the register
-// slices, the HBM IP's ports and switch, the controller latencies and the
-// DRAM engine (or, under "axi_fixed", the fixed-latency slaves). Stepped one
-// AXI tick at a time by its owner, which binds every port's three command
-// sources and the one response sink first (see THE FACTORING).
+// Everything behind the bridges' AXI faces, in the AXI domain: the register slices, the HBM
+// IP's ports and switch, the controller latencies and the DRAM engine. Stepped one AXI tick at
+// a time by its owner, which first binds every port's three command sources and the one
+// response sink. HbmFabric drives it from modeled bridge crossings, HbmAxiFaces from the
+// Verilated CL core's AXI planes. Under hbm_fabric_model "dramsim3" the pseudo-channels are
+// one HbmDramEngine channel each (512 MB, 64-bit, BL 4: one transaction is one 256-bit beat),
+// named by AXI address bits [33:29]. Under "axi_fixed" each port is a fixed-latency slave
+// (the calibration twin of the CL-core harness's slaves): a read's chunks return
+// read_latency_for(port) ticks after its AR is taken and BRESP falls due
+// bresp_latency_for(port) ticks after the burst's last chunk, with no controller latency
+// and no switch.
 class HbmAxiFabric {
 public:
     explicit HbmAxiFabric(const HbmF2Params& params);
@@ -290,13 +217,13 @@ public:
     // Drop everything a port holds (its bindings stay).
     void reset_port(uint32_t port);
 
-    const HbmF2Params& params() const { return params_; }  // timing-naming-allow: configuration, not clocked state
+    const HbmF2Params& params() const { return params_; }  // timing-naming-allow: configuration
     uint32_t pseudo_channel_of(uint64_t axi_addr) const;
     // The pseudo-channel lies outside the port's own 4x4 switch block.
     bool current_is_nonlocal(uint32_t port, uint64_t axi_addr) const;
     // The switch's added latency in AXI ticks from the port to the
     // pseudo-channel `axi_addr` names (0 locally and under "axi_fixed").
-    uint32_t xbar_latency(uint32_t port, uint64_t axi_addr) const;  // timing-naming-allow: the pure distance law
+    uint32_t xbar_latency(uint32_t port, uint64_t axi_addr) const;  // timing-naming-allow: pure
     // Lateral-link stall ticks charged to `port` since the last call.
     uint64_t drain_lateral_stall_ticks(uint32_t port);  // timing-naming-allow: sim-instrumentation
 
@@ -308,8 +235,8 @@ public:
     const std::vector<PcTraffic>& pc_traffic() const { return pc_traffic_; }  // timing-naming-allow: report counters
     uint64_t axi_ticks() const { return ticks_run_; }    // timing-naming-allow: report counter
     uint64_t dram_ticks() const { return dram_ticks_; }  // timing-naming-allow: report counter
-    uint64_t ip_refusal_ticks() const { return ip_refusals_; }  // timing-naming-allow: report counter
-    uint64_t lateral_stall_ticks() const { return lateral_stalls_; }  // timing-naming-allow: report counter
+    uint64_t ip_refusal_ticks() const { return ip_refusals_; }  // timing-naming-allow: counter
+    uint64_t lateral_stall_ticks() const { return lateral_stalls_; }  // timing-naming-allow: stat
     void report(std::ostream& out) const;
     void report_json(std::ostream& out) const;
 
@@ -393,40 +320,38 @@ private:
 
     HbmF2Params params_;                       // config
     HbmAxiSink* sink_ = nullptr;               // config (back-pointer)
-    std::vector<Port> ports_;                  // timing-naming-allow: the AXI-domain event queues, timestamped
-    std::vector<LateralLink> r_links_;         // timing-naming-allow: AXI-domain link reservations, timestamped
-    std::vector<LateralLink> w_links_;         // timing-naming-allow: AXI-domain link reservations, timestamped
-    std::vector<uint8_t> link_want_;           // timing-naming-allow: this tick's link requests, per port
-    std::vector<uint8_t> link_grant_;          // timing-naming-allow: this tick's link grants, per port
+    std::vector<Port> ports_;                  // timing-naming-allow: timestamped AXI event queues
+    std::vector<LateralLink> r_links_;         // timing-naming-allow: timestamped link reservations
+    std::vector<LateralLink> w_links_;         // timing-naming-allow: timestamped link reservations
+    std::vector<uint8_t> link_want_;           // timing-naming-allow: this tick's link requests
+    std::vector<uint8_t> link_grant_;          // timing-naming-allow: this tick's link grants
     std::unique_ptr<HbmDramEngine> dram_;      // config (the DRAM engine)
-    std::unordered_map<uint64_t, std::deque<Waiter>> waiters_;  // timing-naming-allow: DRAM completion demux, keyed by chunk address
+    std::unordered_map<uint64_t, std::deque<Waiter>> waiters_;  // timing-naming-allow: chunk demux
     int64_t tick_ = 0;                         // timing-naming-allow: the AXI tick being run
     uint64_t ticks_run_ = 0;                   // timing-naming-allow: AXI ticks run so far
-    double dram_phase_ = 0.0;                  // timing-naming-allow: the AXI->DRAM clock accumulator
+    double dram_phase_ = 0.0;                  // timing-naming-allow: AXI-to-DRAM clock phase
     uint64_t dram_ticks_ = 0;                  // sim-instrumentation
     uint64_t ip_refusals_ = 0;                 // sim-instrumentation
     uint64_t lateral_stalls_ = 0;              // sim-instrumentation
     std::vector<PcTraffic> pc_traffic_;        // sim-instrumentation
 };
 
-// The simulator's machine fabric: the bridges' command and response
-// crossings (their AXI-side halves; `HbmF2Channel` holds the SM-side state)
-// in front of one `HbmAxiFabric`. Owned through a shared_ptr by every
-// channel's splitter; ticked once per machine cycle after every SM's halves
-// — by the multi-SM machine when one exists, else by the one splitter that
-// built it.
+// The simulator's machine fabric: the bridges' command and response crossings (their AXI-side
+// halves; `HbmF2Channel` holds the SM-side state) in front of one `HbmAxiFabric`. Shared by
+// every channel of every SM; ticked once per machine cycle after every SM's channels, by the
+// multi-SM machine when one exists, else by the one splitter that built it.
 class HbmFabric : public MachineFabric, private HbmAxiSink {
 public:
     explicit HbmFabric(const SimConfig& config);
     ~HbmFabric() override;
 
-    // MachineFabric: run the AXI ticks whose end edges fall inside the SM
-    // cycle just completed.
+    // MachineFabric: run every AXI tick not yet run whose end edge lies at or before the end
+    // of the SM cycle after the one just completed.
     void tick_after_sm_cycle() override;
 
-    const HbmF2Params& params() const { return ip_.params(); }  // timing-naming-allow: configuration, not clocked state
+    const HbmF2Params& params() const { return ip_.params(); }  // timing-naming-allow: config
     // The AXI side: its address and switch queries and its report.
-    const HbmAxiFabric& axi() const { return ip_; }  // timing-naming-allow: the owned fabric, not a value
+    const HbmAxiFabric& axi() const { return ip_; }  // timing-naming-allow: the owned fabric
 
     // ---- the channel-facing faces (SM domain) --------------------------
     // Push at the end edge of `sm_cycle`; a command whose `beats` is 0 is one
@@ -475,25 +400,20 @@ private:
     void r_beat(uint32_t port, const HbmRBeat& beat, int64_t k) override;
     void b_resp(uint32_t port, int64_t k) override;
 
-    HbmAxiFabric ip_;                          // the AXI side (and the parameters), bound to `ports_` and to this sink
-    std::vector<Port> ports_;                  // timing-naming-allow: the crossings' event queues, timestamped
+    HbmAxiFabric ip_;                          // the AXI side, bound to `ports_` and to this sink
+    std::vector<Port> ports_;                  // timing-naming-allow: timestamped crossing queues
     uint64_t sm_cycle_ = 0;                    // timing-naming-allow: machine cycles ticked so far
     int64_t axi_tick_ = 0;                     // timing-naming-allow: AXI ticks run so far
 };
 
-// The AXI side driven from a Verilated bridge's AXI planes (the CL-core
-// harness's HBM fabric mode, either fabric model): each tick, every port's master presents what it
-// drives — AxVALID with its address and length, WVALID with WLAST — and the
-// fabric answers with the readies and the R / B beats it drives back. A
-// ready returned IS a handshake (an AXI master holds VALID until it), so the
-// caller applies the answer to the DUT before the edge and nothing comes
-// back. RREADY and BREADY are the bridge's constant 1; a caller seeing either
-// low has a DUT that no longer matches the model.
-//
-// The one thing a face cannot see is a W beat's destination before its AW
-// has stood at the face: a beat whose burst's AW has not yet been presented
-// waits for it (the simulator's channel carries the address on the beat
-// instead, so its W never waits for the AW).
+// The AXI side driven from a Verilated bridge's AXI planes (the CL-core harness's HBM fabric
+// mode, either fabric model): each tick, every port's master presents what it drives
+// (AxVALID with its address and length, WVALID with WLAST) and the fabric answers with the
+// readies and the R / B beats it drives back. A ready returned is a handshake (an AXI master
+// holds VALID until it), so the caller applies the answer to the DUT before the edge.
+// RREADY and BREADY are the bridge's constant 1; a caller seeing either low has a DUT that
+// does not match the model. A W beat whose burst's AW has not yet stood at the face waits
+// for it, since the face cannot see the beat's destination before then.
 class HbmAxiFaces final : private HbmAxiSink {
 public:
     struct Presented {
@@ -524,7 +444,7 @@ public:
     // when a response falls due off its tick.
     void tick(const std::vector<Presented>& in, std::vector<Driven>& out);
 
-    const HbmAxiFabric& fabric() const { return ip_; }  // timing-naming-allow: the owned fabric, for its report
+    const HbmAxiFabric& fabric() const { return ip_; }  // timing-naming-allow: the owned fabric
 
 private:
     // A command face's one presented slot for the current tick.
@@ -557,12 +477,17 @@ private:
     void r_beat(uint32_t port, const HbmRBeat& beat, int64_t k) override;
     void b_resp(uint32_t port, int64_t k) override;
 
-    HbmAxiFabric ip_;                          // the AXI side (and the parameters), bound to `ports_` and to this sink
-    std::vector<Port> ports_;                  // timing-naming-allow: the faces' per-tick slots and due queues
+    HbmAxiFabric ip_;                          // the AXI side, bound to `ports_` and to this sink
+    std::vector<Port> ports_;                  // timing-naming-allow: per-tick slots, due queues
     int64_t tick_ = 0;                         // timing-naming-allow: the AXI tick being run
 };
 
-// One channel of one SM's port: the Avalon->AXI3 bridge in the SM domain.
+// One channel of one SM's port: the Avalon->AXI3 bridge (rtl/core/avl_axi3_bridge.sv, spec
+// §5.6.2) in the SM domain. It holds the RAW ring of outstanding write line tags popped at
+// BRESP (A-I1, bounded by max_outstanding_writes_), the outstanding read-beat and
+// beat-in-burst counters (A-I7's idle) and the commands standing at the face; the command
+// crossings' full flags are queried from the shared HbmFabric, which owns their AXI side. A
+// refused command (avl_waitrequest) stands at the face until accepted.
 class HbmF2Channel : public ExternalMemoryInterface, public RegisteredStage {
 public:
     HbmF2Channel(std::shared_ptr<HbmFabric> fabric, uint32_t port,
@@ -612,7 +537,7 @@ public:
 
     // ---- observability -----------------------------------------------------
     uint32_t port() const { return port_; }  // timing-naming-allow: configuration
-    uint64_t axi_address_of(uint32_t line_addr) const;  // timing-naming-allow: the pure address extension
+    uint64_t axi_address_of(uint32_t line_addr) const;  // timing-naming-allow: pure function
     uint32_t current_outstanding_writes() const { return owr_cnt_.current(); }
     uint32_t current_outstanding_read_beats() const { return rd_beats_.current(); }
     bool current_raw_hold(uint32_t line_addr) const;
@@ -638,8 +563,8 @@ private:
     uint32_t line_bytes_;                  // config
     uint32_t max_outstanding_writes_;      // config
 
-    RegFifo<MemoryResponse>* mem_responses_ = nullptr;   // back-pointer: committed by the owner of the queues.
-    RegFifo<MemoryResponse>* mem_write_acks_ = nullptr;  // back-pointer: committed by the owner of the queues.
+    RegFifo<MemoryResponse>* mem_responses_ = nullptr;   // back-pointer: owner commits it
+    RegFifo<MemoryResponse>* mem_write_acks_ = nullptr;  // back-pointer: owner commits it
 
     PulseReg<PendingMemoryRequest> read_request_;
     PulseReg<PendingMemoryRequest> write_request_;
@@ -662,7 +587,7 @@ private:
     // COMBINATIONAL backward: the face will still be held two cycles out.
     Wire<bool> request_stall_;
 
-    uint64_t sm_cycle_ = 0;  // timing-naming-allow: the SM-domain cycle the crossings are timestamped in
+    uint64_t sm_cycle_ = 0;  // timing-naming-allow: the SM cycle crossings are stamped in
 };
 
 // The slice map for one channel of one SM: the pseudo-channel base of each

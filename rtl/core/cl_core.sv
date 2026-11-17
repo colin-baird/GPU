@@ -1,35 +1,31 @@
-// cl_core — the F2 custom-logic core, everything of the CL that is OURS
-// (the deployment target's vendor wrapper adds only the shell and the HBM
-// IP): `soc_csr` (the ocl AXI4-Lite control plane), `load_bridge` (the
-// dma_pcis image-load window), `soc_top` (the multi-SM machine, spec §6.8),
-// and one `avl_axi3_bridge` per (SM, channel) — NUM_SMS × NUM_CHANNELS AXI3
-// master planes toward the HBM pseudo-channel ports (spec §5.6.2).
+// cl_core: the F2 custom-logic core, all of the CL but the shell and the HBM IP: soc_csr,
+// load_router with load_bridge and host_data_bridge, hbm_port_mux, soc_top, and one
+// avl_axi3_bridge per (SM, channel).
 //
-// The host↔HBM data path is part of that custom logic: the `dma_pcis` face
-// carries TWO windows, split by
-// `load_router` on address bit `WIN_BIT` — the image-load window below it
-// (`load_bridge`) and the 16 GB HBM data window above it
-// (`host_data_bridge`), whose AXI3 master shares SM 0 channel 0's port
-// through `hbm_port_mux`. On the deployment target a thin `cl_*` wrapper adds
-// only the shell interfaces and the HBM IP + 450 MHz MMCM — vendor IP,
-// deliberately outside this tree so the Verilator build and the Vivado build
-// share one synthesizable core. Locally the cl_core TB drives the two host
-// faces with AXI master models and serves the AXI3 planes from one shared
-// store — the same launch surface the fpga runner will drive, which is the
-// point of composing it here.
+// Spec: §5.6.2 (AXI3 bridge, the shared host port), §6.1.1 (CSR map), §6.6 (reset sequence),
+// §6.7 (host windows), §6.8 (the multi-SM machine).
+// Sim: no counterpart as one unit; the hbm_f2 backend (sim/include/gpu_sim/timing/hbm_f2.h)
+// mirrors the §5.6.2 path, and MultiSmMachine the machine and the DONE join.
 //
-// WIRING ONLY. Every contract lives in a member: the launch/reset/join
-// FSMs in `soc_csr`, the unpack cadence in `load_bridge`, the window split in
-// `load_router`, the chopper and legality screen in `host_data_bridge`, the
-// grant rule in `hbm_port_mux`, the ordering contract in `avl_axi3_bridge`,
-// the machine in `soc_top`. The one piece of logic here is reset
-// distribution: `soc_top` runs on `soc_csr`'s quiesce-gated `soc_rst_n`
-// (§6.6) and carries it to each SM through its control pipe, whose ranks
-// ride the power-on `rst_n` as `ctl_rst_n` (a pipe must not be reset by the
-// reset it carries); the bridges and the CSR/load/window blocks run on the
-// power-on `rst_n` — a §6.6 reset must NOT reset anything whose in-flight AXI
-// traffic is the very thing the quiesce waits out (§5.6.2 A-I7, and the host
-// window's `idle` beside it).
+// Ports:
+//   clk, rst_n           the SM and shell domain and its power-on reset.
+//   axi_clk, axi_rst_n   the HBM AXI domain.
+//   hbm_ready            LEVEL in, synchronized to clk by the wrapper (HBM IP apb_complete).
+//   ocl_*                AXI4-Lite slave into soc_csr.
+//   ld_*                 the dma_pcis AXI4 slave, split by load_router on LD_WIN_BIT: the
+//                        image-load window below it, the 16 GB HBM data window above it.
+//   hbm_*                NUM_SMS x NUM_CHANNELS AXI3 masters (axi_clk); SM 0 channel 0's port is
+//                        shared with the host data window through hbm_port_mux.
+//
+// Parameters: SLICE_REMAP = 1 is the F2 build (CH_SEL_LSB = 29); 0 is the local-harness build
+// with CH_SEL_LSB lowered (avl_axi3_bridge's address extension).
+//
+// Invariants:
+//   1. Wiring only, apart from reset distribution; every contract lives in a member module.
+//   2. soc_top runs on soc_csr's quiesce-gated soc_rst_n (§6.6); its pipes ride rst_n.
+//   3. The bridges, soc_csr and the windows run on rst_n: a §6.6 reset must not cut AXI traffic.
+//   4. rtl/cl/cl_gpu_soc/ adds only the shell, the HBM IP and its clock; this core is shared
+//      by the Verilator and Vivado builds.
 module cl_core #(
     parameter int unsigned NUM_SMS      = 2,
     parameter int unsigned NUM_CHANNELS = 4,
@@ -60,17 +56,12 @@ module cl_core #(
     input  logic axi_clk,    // the HBM AXI domain
     input  logic axi_rst_n,
 
-    // The memory's initialization-done, already synchronized into the `clk`
-    // domain by the composition above (on the deployment target, the HBM IP's
-    // `apb_complete`). Read back as STATUS.HBM_READY and required for
-    // CTRL.START (§6.1.1); tie 1 where the memory needs no initialization.
-    // This core is deliberately NOT held in reset until it rises — the ocl
-    // control face must answer host reads throughout the init window.
+    // The memory's initialization-done (STATUS.HBM_READY; required for CTRL.START, §6.1.1);
+    // tie 1 where the memory needs no initialization. The core is not held in reset on it, so
+    // the ocl face answers host reads throughout the init window.
     input  logic hbm_ready,
 
-    // =====================================================================
-    // ocl: AXI4-Lite → soc_csr
-    // =====================================================================
+    // ---- ocl: AXI4-Lite -> soc_csr ----
     input  logic        ocl_awvalid,
     output logic        ocl_awready,
     input  logic [11:0] ocl_awaddr,
@@ -89,9 +80,7 @@ module cl_core #(
     output logic [31:0] ocl_rdata,
     output logic [1:0]  ocl_rresp,
 
-    // =====================================================================
-    // dma_pcis: AXI4 slave → load_router → {load_bridge, host_data_bridge}
-    // =====================================================================
+    // ---- dma_pcis: AXI4 slave -> load_router -> {load_bridge, host_data_bridge} ----
     input  logic                    ld_awvalid,
     output logic                    ld_awready,
     input  logic [LD_ADDR_W-1:0]    ld_awaddr,
@@ -122,9 +111,7 @@ module cl_core #(
     output logic                    ld_rlast,
     output logic [LD_ID_W-1:0]      ld_rid,
 
-    // =====================================================================
-    // HBM: NUM_SMS × NUM_CHANNELS AXI3 master planes (axi_clk domain)
-    // =====================================================================
+    // ---- HBM: NUM_SMS x NUM_CHANNELS AXI3 master planes (axi_clk domain) ----
     output logic [NUM_SMS-1:0][NUM_CHANNELS-1:0]                  hbm_arvalid,
     input  logic [NUM_SMS-1:0][NUM_CHANNELS-1:0]                  hbm_arready,
     output logic [NUM_SMS-1:0][NUM_CHANNELS-1:0][AXI_ADDR_W-1:0]  hbm_araddr,
@@ -157,11 +144,10 @@ module cl_core #(
     input  logic [NUM_SMS-1:0][NUM_CHANNELS-1:0][AXI_ID_W-1:0]    hbm_bid
 );
 
+    // §5.6.2 slice-base width: the HBM address bits above one 512 MB slice.
     localparam int unsigned BASE_W = AXI_ADDR_W - 29;
 
-    // ---------------------------------------------------------------------
-    // Control-plane wiring
-    // ---------------------------------------------------------------------
+    // ---- Control-plane wiring ----
     logic                     soc_rst_n;
     logic [NUM_SMS-1:0]       lch_valid;
     logic [31:0]              lch_pc;
@@ -333,9 +319,7 @@ module cl_core #(
     logic [1:0]                      host_bresp;
     logic [AXI_ID_W-1:0]             host_bid;
 
-    // ---------------------------------------------------------------------
-    // The control plane
-    // ---------------------------------------------------------------------
+    // ---- The control plane ----
     soc_csr #(
         .NUM_SMS       (NUM_SMS),
         .NUM_CHANNELS  (NUM_CHANNELS),
@@ -561,8 +545,8 @@ module cl_core #(
         .load_err_q (load_err_q)
     );
 
-    // The HBM data window: host bytes in and results out, on raw 34-bit
-    // physical addresses, sharing SM 0 channel 0's port below.
+    // The HBM data window: host bytes in and results out on raw AXI_ADDR_W-bit physical
+    // addresses, sharing SM 0 channel 0's port below.
     host_data_bridge #(
         .DATA_W     (LD_DATA_W),
         .ID_W       (LD_ID_W),
@@ -640,9 +624,7 @@ module cl_core #(
         .axi_bid     (host_bid)
     );
 
-    // ---------------------------------------------------------------------
-    // The machine (on the CSR's quiesce-gated reset)
-    // ---------------------------------------------------------------------
+    // ---- The machine, on soc_csr's quiesce-gated reset ----
     soc_top #(
         .NUM_SMS      (NUM_SMS),
         .NUM_CHANNELS    (NUM_CHANNELS),
@@ -723,11 +705,9 @@ module cl_core #(
         .wb_stall_q             (wb_stall_q)
     );
 
-    // ---------------------------------------------------------------------
-    // The bridges: one per (SM, channel). Every bridge's AXI3 face reaches
-    // its port plane directly except SM 0 channel 0's, which shares its port
-    // with the host data window through `hbm_port_mux`.
-    // ---------------------------------------------------------------------
+    // ---- The bridges: one per (SM, channel) ----
+    // Each AXI3 face reaches its port plane directly, except SM 0 channel 0's, which shares its
+    // port with the host data window through hbm_port_mux.
     genvar gs;
     genvar gc;
     generate

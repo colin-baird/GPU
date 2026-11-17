@@ -14,11 +14,8 @@ IdealLdstPath::IdealLdstPath(LdStUnit& ldst, LoadGatherBufferFile& gather_file,
 void IdealLdstPath::evaluate() {
     const uint64_t cycle = sim_cycle_ != nullptr ? *sim_cycle_ : 0;
 
-    // Step 1: retire the oldest op whose latency has elapsed. At most one per
-    // cycle — the gather-buffer deposit port is a single physical port
-    // (spec §5.3), and modelling the black box as anything wider would hand
-    // the sweep throughput the acceptance interval is supposed to bound.
-    // A store has no result to deposit and retires unconditionally.
+    // Step 1: retire the oldest ready op, at most one per cycle (the single
+    // gather write port, §5.2.1). A store has nothing to deposit.
     if (!in_flight_.next().empty()) {
         const IdealLdstInFlight& head = in_flight_.next().front();
         if (head.ready_cycle <= cycle) {
@@ -36,23 +33,15 @@ void IdealLdstPath::evaluate() {
         }
     }
 
-    // Step 2: accept a new op if the interval has elapsed. The acceptance is
-    // the box's only throughput bound; everything it models behind address
-    // generation is collapsed into (interval, latency).
+    // Step 2: accept a new op if the interval has elapsed.
     if (cycle < next_accept_cycle_.next()) return;
     if (ldst_.current_fifo_empty()) return;
     const AddrGenFIFOEntry& entry = ldst_.current_fifo_front();
 
-    // The gather-entry set is the per-warp landing budget, exactly as on the
-    // real path: a load whose warp's set is full waits for one to free. This
-    // is what makes the resident-warp count (times gather_entries) the
-    // latency-hiding budget, so the sweep must keep it.
-    //
-    // The committed busy vector is a cycle behind a claim this box fired last
-    // cycle (§5.2.1's registered publication), and unlike the coalescing unit
-    // this box has no same-warp start term to cover that lag — so the entries
-    // its own in-flight loads hold are excluded alongside the busy ones. That
-    // makes the free-entry answer here both the gate and the choice.
+    // A load waits for a free entry in its warp's set. The committed busy
+    // vector lags last cycle's claim by a cycle (§5.2.1) and this path has no
+    // same-warp start term, so entries held by its own in-flight loads are
+    // excluded too.
     uint32_t free_entry = gather_file_.entries_per_warp();
     if (entry.is_load) {
         uint32_t taken = 0;
@@ -80,13 +69,9 @@ void IdealLdstPath::evaluate() {
     next_accept_cycle_.set_next(cycle + interval_cycles_);
 
     IdealLdstInFlight in_flight;
-    // The modelled latency runs from the cycle the op entered address
-    // generation (AddrGenFIFOEntry::issue_cycle is stamped by LdStUnit::accept),
-    // so AGEN occupancy and any queueing in the addr-gen FIFO are inside the
-    // budget rather than added to it. The floor is the next cycle: the deposit
-    // cannot precede the acceptance, and the gather buffer's claim (staged
-    // here, applied by gather_file_.evaluate() at the top of the next tick)
-    // must land first.
+    // Latency counts from LdStUnit::accept, so AGEN and FIFO queueing are
+    // inside it. The floor is the next cycle, after the claim staged here has
+    // landed.
     in_flight.ready_cycle =
         std::max(cycle + 1, entry.issue_cycle + latency_cycles_);
     in_flight.issue_cycle = entry.issue_cycle;
@@ -95,8 +80,6 @@ void IdealLdstPath::evaluate() {
     in_flight.is_load = entry.is_load;
     if (entry.is_load) {
         in_flight.values = entry.trace.results;
-        // The entry chosen by the gate above — the lowest one neither busy nor
-        // already held by one of this warp's in-flight loads.
         in_flight.gather_entry = free_entry;
         gather_file_.claim(entry.warp_id, in_flight.gather_entry,
                            entry.dest_reg, entry.trace.pc, entry.issue_cycle,
@@ -106,9 +89,6 @@ void IdealLdstPath::evaluate() {
 }
 
 void IdealLdstPath::commit() {
-    // The addr-gen FIFO pop was staged on the RegFifo in evaluate() and is
-    // applied by TimingModel's dedicated ungated cross-stage commit pass, not
-    // here — same convention as CoalescingUnit.
     commit_all();
 }
 

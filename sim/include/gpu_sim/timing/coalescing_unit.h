@@ -11,124 +11,61 @@
 
 namespace gpu_sim {
 
-// Number of unique `line_size`-byte lines a warp's ACTIVE lane addresses touch
-// (1..popcount(active_mask)), computed by the same leader-election grouping
-// the coalescing unit uses to issue line requests. Inactive lanes (cleared in
-// `active_mask`, §2.6) contribute no addresses and generate no line requests.
-// `active_mask` defaults to all-ones so a uniform (non-divergent) caller is
-// bit-identical to the pre-divergence behavior. Shared with the trace layer's
-// fully-coalesced flag (count == 1) so the histogram accounting and the trace
-// flag cannot drift apart.
+// Number of unique `line_size`-byte lines the lanes in `active_mask` touch
+// (1..popcount(active_mask), §2.6, §5.2), by the coalescer's leader election.
+// Shared by the unique-lines histogram and the trace's fully-coalesced flag.
 uint32_t unique_line_count(const std::array<uint32_t, WARP_SIZE>& addresses,
                            uint32_t line_size,
                            uint32_t active_mask = 0xFFFFFFFFu);
 
 // Line-byte -> bank mapping of the banked L1 lane<->line datapath
-// (SimConfig::l1_bank_map). All lanes of one line request share a line, so
-// only byte-address bits [6:0] matter: QUARTER groups a line's words by
-// word_index >> 3 (contiguous 32-byte quarters, addr bits [6:5]) -- the
-// architectural mapping (spec §5.3); INTERLEAVED groups by word_index & 3
-// (addr bits [3:2]), retained for A/B.
+// (SimConfig::l1_bank_map). QUARTER, the architectural mapping (§5.3), takes
+// address bits [6:5] (contiguous 32-byte quarters); INTERLEAVED takes bits
+// [3:2] and is an A/B arm with no hardware counterpart.
 enum class L1BankMap : uint8_t { QUARTER, INTERLEAVED };
 
-// Banked L1 data-array geometry: a 128-byte line splits into 4 quarter banks
-// of 8 words, and the lane<->line network serves up to 8 lanes of arbitrary
-// gather/scatter against a single quarter per beat.
+// Banked L1 data-array geometry (§5.3): a line's quarter banks, and the lanes
+// the lane<->line network serves against one quarter per beat.
 inline constexpr uint32_t kL1LineBanks = 4;
 inline constexpr uint32_t kL1BankPortLanes = 8;
 
-// Raw DYNAMIC packing of `lane_mask`'s lanes of `addresses` on the banked
-// lane<->line datapath: sum over banks of
-// ceil(lanes_in_bank / kL1BankPortLanes), in [1, 7] for a non-empty mask
-// (only one bank is served per beat, so concentration packs tightly and thin
-// spreading fragments). This scheme assumes cross-phase repacking hardware
-// the architecture does not build -- it is the packing lower bound, kept for
-// A/B against the architectural fixed-phase walk below. It is the PACKING,
-// not the charge: the cache charges
-// max(WARP_SIZE / line_port_beat_lanes, packing) -- the whole-warp crossing
-// is the floor and there is no population-dependent early exit, so quarter
-// spreading only ever adds beats (L1Cache::resolve_port_beats).
-// Lanes are naturally aligned (misalignment is a fatal panic), so each lane
-// maps to exactly one bank and duplicate-word (broadcast) lanes still count
-// per lane -- the port moves a value per lane in either direction. Pure;
-// shared by the charge path (CoalescingUnit staging when l1_banked_line_port
-// is on and l1_bank_packing is DYNAMIC) and the unconditional would-cost
-// stats, like unique_line_count above.
+// DYNAMIC packing of `lane_mask`'s lanes (an A/B lower bound assuming
+// cross-phase repacking the architecture does not build): sum over banks of
+// ceil(lanes_in_bank / kL1BankPortLanes), in [1, 7]. Broadcast lanes count per
+// lane. This is the packing, not the charge; the cache charges
+// max(WARP_SIZE / line_port_beat_lanes, packing) (L1Cache::resolve_port_beats).
 uint32_t l1_bank_group_beat_count(const std::array<uint32_t, WARP_SIZE>& addresses,
                                   uint32_t lane_mask, L1BankMap bank_map);
 
 // Beat-formation scheme of the banked datapath (SimConfig::l1_bank_packing).
-// PHASED: the architectural walk (spec §5.3) -- beats follow the fixed lane
-// phases (lanes 0-7, 8-15, 16-23, 24-31) with per-phase quarter
-// serialization and no cross-phase repacking. DYNAMIC: beats are
-// arbitrarily elected 8-lane single-quarter groups (the cross-phase
-// election/repacking hardware the architecture declines to build), retained
-// for A/B.
+// PHASED is the architectural walk (§5.3); DYNAMIC is an A/B arm with no
+// hardware counterpart.
 enum class L1BankPacking : uint8_t { DYNAMIC, PHASED };
 
-// Beats the banked datapath needs under the PHASED scheme: the sequencer
-// walks the WARP_SIZE / kL1BankPortLanes fixed lane phases in ascending
-// order, and a phase whose active lanes span multiple banks serializes one
-// beat per touched bank in ascending bank order (each beat's lanes are the
-// phase's subset in that bank -- at most kL1BankPortLanes lanes, one bank,
-// so always legal). An empty or single-bank phase costs its one beat -- the
-// walk has no early exit, which keeps the whole-warp floor at 4 beats.
-// Returns sum over phases of max(1, popcount(banks touched)), in [4, 16];
-// equal to 4 exactly when the simple "first 8 lanes first" order needs no
-// repacking anywhere. Pure; peer of l1_bank_group_beat_count, shared by the
-// charge path and the unconditional packing counters.
+// PHASED packing (§5.3): over the WARP_SIZE / kL1BankPortLanes fixed lane
+// phases, sum of max(1, banks touched by the phase's lanes in `lane_mask`),
+// in [4, 16]. An empty or single-bank phase still costs its one beat.
 uint32_t l1_fixed_phase_beat_count(const std::array<uint32_t, WARP_SIZE>& addresses,
                                    uint32_t lane_mask, L1BankMap bank_map);
 
-// ── Coalescing-unit pipeline depths (spec §5.2) ─────────────────────────────
-// One entry's progress through a slot, with X the cycle its meta head becomes
-// visible at the decoupling FIFO and the slot free to take it:
-//
-//   X                the start decision (the gate below)
-//   X+1 .. X+BEATS   the unload beats; the last carries the FIFO's meta pop,
-//                    seeds the residual from the entry's active mask and arms
-//                    the gather claim
-//   X+BEATS+1        ELECT — the leader's line address is registered
-//   X+BEATS+2        MATCH — the 32 parallel line compares register the group
-//   X+BEATS+3        the line request stands at the cache's client face
-//
-// so a cold start or a lone entry stands its first request BEATS+3 cycles
-// after the head appears. Every LATER group of the same entry stands at
-// OUTCOME+1 instead: its ELECT/MATCH pair ran in the SHADOW of the
-// predecessor's attempt — the residual it is elected from is settled from that
-// attempt's MATCH edge to its outcome — so the outcome edge only PROMOTES the
-// standing pair. The intra-entry group cadence is therefore the cache's own
-// client recurrence (six for a granted attempt, five for an allocate-only
-// one), not the election's eight.
+// Coalescing-unit pipeline depths; the slot schedule is the table in §5.2. A
+// cold or lone entry stands its first request START + BEATS + ELECTION cycles
+// after its FIFO head appears; a later group of the same entry stands one
+// cycle after its predecessor's outcome (§5.2's shadow election).
 constexpr uint32_t LSU_COAL_START_DECISION_CYCLES = 1;
 constexpr uint32_t LSU_COAL_ELECTION_CYCLES = 2;
 
-// Cycles from a line request's acceptance to its outcome at the client face.
-// The unit does NOT count these: it consumes the cache's registered outcome
-// channel, so an attempt that waits in place — an allocate held MSHR_FULL, a
-// grant that loses the lane<->line network — retires exactly when the cache
-// resolved it rather than on a nominal schedule. The two constants below are
-// the UNOBSTRUCTED schedules, derived from the cache's own pipeline depths so
-// they cannot drift from it, and they are what the front-end cadences below
-// are read off:
-//
-//   GRANTED    the disposition wins the array command rank
-//              L1_CLIENT_GRANT_LATENCY_CYCLES after the accept, and the
-//              response is registered off that grant.
-//   ALLOCATED  a command that only allocates never reaches the array rank: the
-//              file allocates L1_ACT_LATENCY_CYCLES after the accept and the
-//              response is registered off the allocate — one cycle earlier.
-//
-// The residual advances on the outcome, and the successor the shadow election
-// already stood is presented on the next cycle, so a retired request's
-// successor stands exactly one cycle after its predecessor's outcome.
+// Unobstructed cycles from a line request's acceptance to its outcome: the
+// response registers one cycle after the grant (GRANTED) or after the
+// allocate (ALLOCATED). The unit does not count these; it consumes the cache's
+// registered outcome (§5.3.3), so an attempt that waits in place retires when
+// the cache resolves it. Intra-entry cadence is each value + 1.
 constexpr uint32_t LSU_COAL_GRANTED_OUTCOME_CYCLES =
     L1_CLIENT_GRANT_LATENCY_CYCLES + 1;
 constexpr uint32_t LSU_COAL_ALLOC_OUTCOME_CYCLES = L1_ACT_LATENCY_CYCLES + 1;
 
-// The two symmetric entry slots of §5.2's RTL note. The senior slot owns the
-// cache's client face; the junior unloads and elects the next FIFO entry
-// underneath the senior's attempt and parks until the seat frees.
+// The two symmetric entry slots of §5.2. The senior owns the client face; the
+// junior unloads and elects the next entry, then parks until the seat frees.
 inline constexpr uint32_t kCoalSlots = 2;
 
 // A slot's position in the flow of §5.2. EMPTY slots are available to the
@@ -148,16 +85,13 @@ enum class CoalSlotState : uint8_t {
 struct CoalSlot {
     CoalSlotState state = CoalSlotState::EMPTY;
     AddrGenFIFOEntry entry{};
-    // Lanes of `entry` not yet serviced. Seeded from the warp's active mask
-    // (§2.6) on the last unload beat and cleared per retired line request.
+    // Lanes of `entry` not yet serviced: seeded from the active mask (§2.6) on
+    // the last unload beat, cleared per retired line request.
     uint32_t residual = 0;
     // Unload beats still owed.
     uint32_t unload_left = 0;
-    // The gather entry this load claimed, chosen at the last unload beat as
-    // the lowest free entry of the warp's set and latched here for the whole
-    // entry (§5.2.1). It rides the claim and every one of this entry's line
-    // request tags, so a fill can never reach a row the claim did not arm. A
-    // store latches it and never uses it — it claims nothing.
+    // The gather entry a load claimed at its last unload beat (§5.2.1); it
+    // rides every one of the entry's line request tags. Unused by a store.
     uint32_t gather_entry = 0;
     // The elected group: the leader lane and the lanes aliasing its line.
     uint32_t leader_lane = 0;
@@ -166,21 +100,26 @@ struct CoalSlot {
     uint8_t port_beat_cost = 0;
 };
 
+// The coalescing unit (§5.2; rtl/core/lsu_coalescer.sv): two entry slots and
+// one seat, leader-election line requests one at a time on the L1 client face,
+// and §5.2's entry-retire event for entries that produce no gather writeback.
+// evaluate() is a next-state function of the seeded slot array and consumes
+// the cache's registered outcome; the unit has no writeback-stall gate, so it
+// runs outside the freeze (§8). The addr-gen FIFO it pops is owned by
+// TimingModel, which applies the pop at its ungated cross-stage commit pass
+// and resets the FIFO. The scoreboard and FIFO pointers may be null (unit
+// tests); a null scoreboard publishes no entry-retire.
 class CoalescingUnit : public RegisteredStage {
 public:
-    // The three trailing parameters select the banked lane<->line charge
-    // (SimConfig::l1_banked_line_port / l1_bank_map / l1_bank_packing);
-    // TimingModel passes the configured values. The parameter defaults are
-    // the unbanked anchor, for unit tests that construct the stage directly
-    // and want the unconditional charge without naming it.
+    // The trailing parameters select the banked lane<->line charge; the
+    // defaults are the unbanked charge.
     CoalescingUnit(LdStUnit& ldst, L1Cache& cache, LoadGatherBufferFile& gather_file,
                    uint32_t line_size, Stats& stats,
                    bool l1_banked_line_port = false,
                    L1BankMap l1_bank_map = L1BankMap::QUARTER,
                    L1BankPacking l1_bank_packing = L1BankPacking::DYNAMIC);
 
-    // Pulls the next load/store FIFO entry and drives cache transactions.
-    // Loads never produce writebacks here — the gather buffer emits them.
+    // Loads never produce writebacks here; the gather buffer emits them.
     void seed_next() { seed_all(); }
     void evaluate();
     void commit();
@@ -197,17 +136,12 @@ public:
         if (s.state == CoalSlotState::EMPTY) return std::nullopt;
         return s.entry.warp_id;
     }
-    // Residual lane mask of the SENIOR slot: lanes of the warp holding the
-    // cache's client face that are not yet serviced. Seeded from the warp's
-    // active mask (trace.active_mask, §2.6) on the entry's last unload beat --
-    // an inactive lane carries a stale address and must generate no line
-    // request -- and cleared at each accepted request's outcome; empty (0)
-    // means the warp is fully serviced.
+    // The senior slot's residual lane mask; 0 when the senior is fully
+    // serviced or empty.
     uint32_t residual_mask() const {
         return slots_.current()[senior_sel_.current()].residual;
     }
-    // The SENIOR slot's entry -- the one whose line requests are on the cache's
-    // client face -- or nullptr when the senior slot is empty.
+    // The senior slot's entry, or nullptr when the senior slot is empty.
     const AddrGenFIFOEntry* current_entry() const {
         const CoalSlot& s = slots_.current()[senior_sel_.current()];
         return s.state == CoalSlotState::EMPTY ? nullptr : &s.entry;
@@ -218,20 +152,11 @@ public:
     }
     uint32_t current_senior_slot() const { return senior_sel_.current(); }
 
-    // Wires the per-warp outstanding-LSU counter §4.3's issue gate reads. This
-    // unit publishes the ENTRY-RETIRE event — the only completion a store
-    // entry has, and the only one a fully inactive load has either (§5.2).
-    // Null in unit fixtures => no event is published.
+    // The §4.3 per-warp outstanding-LSU counter that receives the
+    // entry-retire event.
     void set_scoreboard(Scoreboard* scoreboard) { scoreboard_ = scoreboard; }
 
-    // Cross-stage addr-gen FIFO back-pointer. The FIFO is declared as a
-    // direct member of TimingModel (a peer of CoalescingUnit and the
-    // producer LdStUnit, not a member of either); TimingModel hands a
-    // back-pointer to both stages at construction. CoalescingUnit::evaluate()
-    // calls stage_pop() directly on it (unconditionally — modulo its own pop
-    // decision), and the cross-stage commit pass on TimingModel applies the
-    // pop. nullptr-tolerant for unit tests that exercise this stage in
-    // isolation.
+    // back-pointer: the addr-gen FIFO shared with the producer LdStUnit.
     void set_addr_gen_fifo(RegFifo<AddrGenFIFOEntry>* fifo) {
         addr_gen_fifo_ = fifo;
     }
@@ -246,7 +171,7 @@ private:
     // gather writeback — every store, and a fully inactive load.
     void retire_entry(const AddrGenFIFOEntry& entry);
     // The banked lane<->line would-cost counters, charged once per accepted
-    // line request.
+    // line request under both mappings and both packings.
     void record_accepted_request(const CoalSlot& slot);
 
     LdStUnit& ldst_;                     // back-pointer
@@ -259,33 +184,19 @@ private:
     L1BankMap l1_bank_map_;              // config
     L1BankPacking l1_bank_packing_;      // config
 
-    // Unload beats per entry -- the decoupling FIFO is beat-shaped to the
-    // AGU's adder-bank width, so an entry arrives BEAT_LANES lanes at a time.
+    // Unload beats per entry: the addr-gen FIFO's beat count (§5.1).
     uint32_t unload_beats_;              // config
 
-    // Durable cross-cycle coalescing state, wrapped as Reg<T> for
-    // type-system enforcement of the staged-write / latched-read discipline.
-    // evaluate() reads .next() (the seeded staged value), computes the whole
-    // next-state array from it, and commit_all() flips at the cycle boundary.
-    // Public accessors read .current() so cross-module readers (tests, trace)
-    // see committed state.
     Reg<std::array<CoalSlot, kCoalSlots>> slots_;
-    // The seat: which slot owns the cache's client face. It hands over on the
-    // senior's free and is re-pointed at an admitted slot whenever that slot
-    // becomes the sole occupant, so it names an occupied slot whenever either
-    // slot is occupied, and the OLDER one whenever both are.
+    // The seat: the slot owning the client face. Names an occupied slot
+    // whenever either is occupied, and the older one when both are.
     Reg<uint32_t> senior_sel_;
 
-    // cmd_in_flight_ tracks whether a cmd was staged into cache last cycle
-    // (so this cycle's cache.next_cmd_ready() is meaningful). Set at the
-    // bottom of evaluate when we stage; cleared at the top of evaluate after
-    // we read the ack. Cross-cycle durable — read at top of next evaluate.
+    // A command was staged last cycle, so this cycle's
+    // cache.next_cmd_ready() answers it.
     Reg<bool> cmd_in_flight_;
 
-    // Back-pointer to the cross-stage addr-gen FIFO owned by TimingModel.
-    // evaluate() calls stage_pop() directly; the pop applies at the ungated
-    // cross-stage commit pass. nullptr-tolerant for unit tests.
-    RegFifo<AddrGenFIFOEntry>* addr_gen_fifo_ = nullptr;  // back-pointer: the FIFO itself is enrolled and committed at the TimingModel-owned cross-stage commit pass.
+    RegFifo<AddrGenFIFOEntry>* addr_gen_fifo_ = nullptr;  // back-pointer
 };
 
 } // namespace gpu_sim

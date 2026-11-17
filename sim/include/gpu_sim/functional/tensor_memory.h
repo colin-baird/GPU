@@ -7,19 +7,12 @@
 
 namespace gpu_sim {
 
-// SM-global Tensor Memory (TMEM) backing the weight-stationary tensor core
-// (spec sec 2.2, 7.1). One flat tmem_rows x TMEM_BANKS array of INT32
-// accumulators, shared by every resident warp -- distinct from the per-lane
-// GPRF (FunctionalRegisterFile) and from the old per-warp
-// FunctionalAccumulatorFile it replaces. Sole writer is the tensor
-// orchestrator (TMMA accumulates via accumulate()/accumulate_half();
-// TMEMLD/TMEMZ overwrite a full row via load_row()/zero_row()). Sole reader
-// is TMEMRD, via read()/read_row(). Sized at construction from
-// SimConfig::tmem_rows.
+// SM-global Tensor Memory (spec sec 2.2, 7.1): a tmem_rows x TMEM_BANKS array of INT32
+// accumulators shared by every resident warp, sized from SimConfig::tmem_rows. TMMA
+// accumulates (accumulate()/accumulate_half()), TMEMLD/TMEMZ overwrite a row
+// (load_row()/zero_row()), and TMEMRD reads (read()/read_row()).
 //
-// Clamp-tolerant, mirroring the shared-memory scratchpad: a write targeting an
-// out-of-range row is silently dropped (no fault, no stall); a read from an
-// out-of-range row returns all-zero columns.
+// A write to an out-of-range row is dropped without a fault; a read of one returns zeros.
 class FunctionalTensorMemory {
 public:
     explicit FunctionalTensorMemory(uint32_t tmem_rows) : tmem_(tmem_rows) {
@@ -40,8 +33,7 @@ public:
         tmem_[row].fill(0);
     }
 
-    // TMEMLD: tmem[row] <- words (full-row overwrite, 32 columns). Out-of-range
-    // row: no-op.
+    // TMEMLD: tmem[row] <- words (full-row overwrite). Out-of-range row: no-op.
     void load_row(uint32_t row, const std::array<uint32_t, TMEM_BANKS>& words) {
         if (row >= tmem_.size()) return;
         for (uint32_t c = 0; c < TMEM_BANKS; ++c) {
@@ -49,9 +41,8 @@ public:
         }
     }
 
-    // TMMA: tmem[row][col] += delta, wrapping INT32 (two's-complement
-    // wraparound is defined for unsigned types, mirroring execute_vdot8's
-    // wrap style). Out-of-range row: no-op.
+    // TMMA: tmem[row][col] += delta, wrapping on INT32 overflow (the add is done unsigned
+    // so the wrap is defined). Out-of-range row: no-op.
     void accumulate(uint32_t row, uint32_t col, int32_t delta) {
         if (row >= tmem_.size()) return;
         uint32_t wrapped = static_cast<uint32_t>(tmem_[row][col]) +
@@ -59,9 +50,8 @@ public:
         tmem_[row][col] = static_cast<int32_t>(wrapped);
     }
 
-    // TMMA convenience: accumulate a full 16-wide output half in one call
-    // (half=false -> columns 0-15 / TMMA.LO, half=true -> columns 16-31 /
-    // TMMA.HI). Out-of-range row: no-op.
+    // TMMA: accumulate one 16-wide output half (half=false: columns 0-15, TMMA.LO;
+    // half=true: columns 16-31, TMMA.HI). Out-of-range row: no-op.
     void accumulate_half(uint32_t row, bool half, const int32_t vals[16]) {
         if (row >= tmem_.size()) return;
         uint32_t base = half ? 16 : 0;

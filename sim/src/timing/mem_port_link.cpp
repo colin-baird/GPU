@@ -122,10 +122,7 @@ bool MemPortLink::transport_busy() const {
 }
 
 bool MemPortLink::is_idle() const {
-    // The SM's view: nothing staged, the transport not holding a burst, no
-    // read in either direction of the link, no completion unconsumed, and
-    // the downstream's own SM-face idle. Posted writes in the link are not
-    // here.
+    // Write beats past the SM's face do not count: they are posted.
     if (read_request_.current().valid || read_request_.next().valid) return false;
     if (write_request_.current().valid || write_request_.next().valid) return false;
     if (transport_busy()) return false;
@@ -198,14 +195,10 @@ void MemPortLink::evaluate_fabric() {
         responses.pop_front();
     }
 
-    // 2. The SM's face this cycle: ONE beat at most, as the SM's transport
-    //    presents one command or burst beat per cycle. The committed request
-    //    slots join the transport's queue in staging order (a read ahead of a
-    //    write staged in the same tick). A burst in progress offers its next
-    //    beat; otherwise the queue's head offers its first beat. A write beat
-    //    is taken only while `waitrequest` is low; a read is guaranteed-accept
-    //    on the simulator's request face. Each accepted beat stands in the far
-    //    capture rank STAGES + 1 cycles later.
+    // 2. The SM's face: at most one beat. A burst in progress offers its next beat,
+    //    otherwise the queue's head its first; a write beat is taken only while
+    //    `waitrequest` is low. An accepted beat stands in the far capture rank
+    //    STAGES + 1 cycles later.
     auto& queue = face_.next_mut();
     if (read_request_.current().valid) {
         Beat bt;

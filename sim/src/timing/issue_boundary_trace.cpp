@@ -7,10 +7,8 @@ namespace gpu_sim {
 
 namespace {
 
-// Symbolic unit token. Every real unit can appear at the ISSUE boundary
-// (SYSTEM included -- ECALL/EBREAK issue like any op); only a NONE-unit
-// decode is a wiring error, and the trace says so rather than silently
-// printing a plausible name.
+// Every real unit, SYSTEM included, can appear at the ISSUE boundary;
+// INVALID marks a NONE-unit decode, a wiring error.
 const char* exec_unit_token(ExecUnit unit) {
     switch (unit) {
         case ExecUnit::ALU:      return "ALU";
@@ -74,9 +72,8 @@ void IssueBoundaryTraceWriter::stage_issue(uint32_t warp, uint32_t pc,
                                            ExecUnit unit, bool has_rd,
                                            uint32_t rd, uint32_t rs1,
                                            uint32_t rs2, uint32_t mask) {
-    // The scheduler issues at most one op per cycle through the single
-    // operand-collector slot (spec sec 4.3/4.4); a second staging in one
-    // cycle is a producer bug, caught here rather than at a strict parser.
+    // At most one op per cycle through the single operand-collector slot
+    // (spec §4.3, §4.4).
     assert(issues_.empty());
     IssueRecord rec;
     rec.warp = warp;
@@ -93,8 +90,7 @@ void IssueBoundaryTraceWriter::stage_issue(uint32_t warp, uint32_t pc,
 void IssueBoundaryTraceWriter::stage_wb(uint32_t src_idx, ExecUnit unit,
                                         WbTier tier, uint32_t warp,
                                         uint32_t rd, uint32_t mask) {
-    // One physically single writeback port, one winner per cycle (spec
-    // sec 4.7).
+    // One writeback port, one winner per cycle (spec §4.7).
     assert(wbs_.empty());
     WbRecord rec;
     rec.src_idx = src_idx;
@@ -110,9 +106,7 @@ void IssueBoundaryTraceWriter::stage_wb_stall() { wb_stall_ = true; }
 
 void IssueBoundaryTraceWriter::commit_cycle() {
     if (!out_.is_open()) return;
-    // Flush order IS the schema's intra-cycle stream order. Within a stream
-    // the staging order is the producer's emission order, so the whole file
-    // is a pure function of the simulated run.
+    // Write order is the schema's intra-cycle stream order.
     for (const IssueRecord& rec : issues_) {
         out_ << "ISSUE " << cycle_ << ' ' << rec.warp << ' ' << rec.pc << ' '
              << exec_unit_token(rec.unit) << ' ' << (rec.has_rd ? 1 : 0) << ' '

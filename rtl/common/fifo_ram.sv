@@ -1,106 +1,27 @@
-// fifo_ram — synchronous FIFO with a show-ahead (first-word-fall-through)
-// REGISTERED head, storing its bulk in a prim_ram_sdp instance. The form for
-// queues too deep to flop; its first customer is the tensor orchestrator's
-// 128-entry command queue (spec §4.6.1), whose record is tensor_pkg's
-// tensor_cmd_t.
+// fifo_ram: synchronous FIFO with a show-ahead REGISTERED head and its bulk in a prim_ram_sdp
+// instance, for queues too deep to flop. No governing spec section; no sim counterpart.
+// Port-compatible with fifo_reg and fifo_mlab (same ports, semantics, WIDTH and DEPTH): a queue
+// re-points by module name alone, and a contract change lands in all three files. There is no
+// EN_REPL here; an instance re-pointed to this module drops its override.
 //
-// **Port-compatible with fifo_reg and fifo_mlab**: the three modules expose
-// the identical parameter and port list with identical semantics, so a queue
-// may be re-pointed between them by changing the module name alone. Pick
-// fifo_reg when DEPTH x WIDTH is small enough to flop (the storage is a
-// register file plus a shift), fifo_mlab for a wide-shallow record at a
-// power-of-two DEPTH of at most 32 (the storage is one MLAB ring), fifo_ram
-// when the queue warrants a block RAM. The physical-only EN_REPL knob the
-// two flop-headed siblings carry has no counterpart here; an instance drops
-// the override when it re-points to this module.
-// Any change to the contract below must land in all three files.
+// Ports: push / push_data REGISTERED forward in. head_valid_q / head_data_q and the occupancy
+// outputs REGISTERED forward; neither push_data nor the RAM read data reaches them
+// combinationally. pop COMBINATIONAL backward from the head's consumer. stall COMBINATIONAL
+// backward (the writeback-stall freeze): a stalled cycle changes no register and accesses no RAM.
+// Illegal and unguarded, so the producer makes both structurally impossible: push while
+// full_q (even with a same-cycle pop), and pop while !head_valid_q.
+// Parameters: DEPTH >= 4 (unguarded; the output path alone holds three entries). The RAM has
+// 2**$clog2(DEPTH) rows so its pointers wrap by truncation.
 //
-// ---------------------------------------------------------------------
-// The show-ahead contract
+// Invariants:
+// 1. ram_cnt_q > 0 implies skid_valid_q || bus_valid_q: the RAM is never the second entry.
+// 2. Push to an empty FIFO shows at the head the next cycle; pop at occupancy >= 2 shows the
+//    next entry the next cycle; push and pop together work at occupancy 1..DEPTH-1.
+// 3. A read issues only when the bus is empty or its datum is captured the same cycle.
+// 4. ram_cnt_q <= DEPTH - 2, so a read and a write never address the same row.
+// 5. Strict FIFO order; entries never reorder.
 //
-//   - REGISTERED head. head_valid_q / head_data_q are flop outputs. There is
-//     no combinational path from push / push_data or from the RAM's read data
-//     to either of them; a consumer reads the head the way it reads any
-//     REGISTERED forward port.
-//   - PUSH -> HEAD VISIBILITY IS 1 CYCLE WHEN EMPTY. A push accepted at cycle
-//     T on an empty FIFO presents its data at the head during T+1, via the
-//     RAM-bypass (cut-through) path below — it never makes the RAM round trip.
-//   - POP -> NEXT HEAD IS 1 CYCLE AT OCCUPANCY >= 2. A pop accepted at cycle T
-//     while size_q >= 2 presents the next entry at the head during T+1,
-//     regardless of queue depth — the next entry is by invariant never still
-//     in the RAM array (see "the RAM is never entry #2" below); the distinct
-//     sub-cases are bypass, skid slot, and the RAM read bus. This is what the
-//     read-ahead pointer and the three-slot output path buy.
-//   - Same-cycle push and pop work at every LEGAL occupancy (1..DEPTH-1: at 0
-//     the pop is illegal, at DEPTH the push is illegal — the push-while-full
-//     prohibition below is deliberate and unconditional, with no carve-out
-//     for a simultaneous pop, so producers need no full-and-popping special
-//     case).
-//   - The queue is strictly first-in-first-out; entries never reorder.
-//
-// INTERFACE LEGALITY (undefined behavior, deliberately unguarded):
-//   - `push` while `full_q` is ILLEGAL.
-//   - `pop` while `!head_valid_q` is ILLEGAL.
-// There is no silent-drop or silent-duplicate logic to absorb either — a FIFO
-// that quietly discards is a FIFO whose bugs surface far from their cause. The
-// producer must make both structurally impossible: the tensor orchestrator's
-// scheduler-side occupancy gate (spec §4.3) never issues past `full_q`, and the
-// completion path only pops a head it can see.
-//
-// ---------------------------------------------------------------------
-// Structure
-//
-//   push -----+--> bypass ------------------------------+
-//             |                                          v
-//             +--> prim_ram_sdp --> read bus (rd_s1_q) --+--> [skid] -> [head]
-//
-// Three slots can hold an entry outside the RAM: the head, the skid behind it,
-// and the RAM's own read-data register ("the bus"). Entries are admitted to the
-// RAM only when the head and skid are both occupied, so a short queue never
-// touches the RAM at all, and read-ahead keeps the bus loaded whenever the RAM
-// holds anything. The load-bearing state invariant, which is exactly what makes
-// the 1-cycle pop-to-next-head promise hold, is:
-//
-//     ram_cnt_q > 0  =>  skid_valid_q || bus_valid_q
-//
-// i.e. the RAM is never the *second* entry in the queue. It is preserved by two
-// rules: (a) a push may bypass the RAM only when the RAM is empty AND the
-// output path has room for it behind anything arriving off the bus this cycle
-// (so a bus datum and a bypassed push may BOTH land in the same cycle, oldest
-// first, when the head and skid are both free); and (b) a read is issued
-// whenever the RAM holds an unread entry and this cycle's bus datum, if any, is
-// being captured.
-//
-// STORAGE DISCIPLINE (prim_ram_sdp at OUTPUT_REG=0). The wrapper's internal
-// read pipeline has no clock enable at OUTPUT_REG=1, so a datum in its output
-// stage would be pushed out from under a consumer frozen by `stall`. At
-// OUTPUT_REG=0 the wrapper's only read state is rd_s1_q, which updates ONLY on
-// a cycle with `ren` high — and `ren` here is gated by tick_en — so the RAM
-// freezes with the FIFO. The FIFO-owned CE-gated fabric registers that capture
-// rd_s1_q before a later read can overwrite it are head_data_q and
-// skid_data_q; the `rd_issue` rule guarantees the capture happens no later
-// than the cycle a new read is accepted:
-//
-//     a read is issued this cycle ONLY IF the bus is empty, or the bus datum
-//     is captured into the output path this same cycle
-//
-// so an uncaptured bus datum simply parks in rd_s1_q (which holds indefinitely
-// while `ren` is low) until the output path has room. Nothing is ever dropped.
-//
-// FREEZE. Every register in this module — pointers, counters, valid bits, head
-// and skid data — is enabled by tick_en = !stall, and both RAM enables are
-// gated with it. A frozen cycle accepts nothing, writes nothing, reads nothing
-// and pops nothing, so it re-evaluates identically once the stall clears.
-//
-// SAME-ADDRESS READ-DURING-WRITE never occurs: a read is issued only when
-// ram_cnt_q > 0, and the invariant above bounds ram_cnt_q at DEPTH-1 under
-// legal input, so the read and write pointers cannot coincide. The wrapper
-// leaves that collision UNDEFINED (prim_ram_sdp artifact 4) and this FIFO does
-// not rely on it.
-//
-// PARAMETERS. DEPTH is the capacity in entries and must be >= 4 (the output
-// path alone holds 3). The backing RAM is rounded up to 2**$clog2(DEPTH) rows
-// so the pointers wrap naturally; at a power-of-two DEPTH there is no waste.
+// Design note: resources/rtl_units/fifo_ram.md
 module fifo_ram #(
     parameter int unsigned WIDTH = 32,
     parameter int unsigned DEPTH = 128
@@ -117,12 +38,10 @@ module fifo_ram #(
     output logic                          head_valid_q,
     output logic [WIDTH-1:0]              head_data_q,
 
-    // Occupancy out (REGISTERED forward). size_q counts every accepted,
-    // not-yet-popped entry wherever it physically sits (head, skid, bus, RAM);
-    // pushes_q is a free-running count of accepted pushes that WRAPS — a
-    // producer computing in-flight = its own issued total minus pushes_q must
-    // use modular arithmetic, which is exact because the difference is bounded
-    // by DEPTH and the counter is a bit wider than DEPTH needs.
+    // Occupancy out (REGISTERED forward). size_q counts accepted, not-yet-popped
+    // entries wherever they sit (head, skid, bus, RAM). pushes_q counts accepted
+    // pushes and wraps: in-flight = issued - pushes_q is exact in modular
+    // arithmetic, since it is bounded by DEPTH and the counter is one bit wider.
     output logic                          full_q,
     output logic [$clog2(DEPTH+1)-1:0]    size_q,
     output logic [$clog2(DEPTH+1):0]      pushes_q,
@@ -188,7 +107,7 @@ module fifo_ram #(
     prim_ram_sdp #(
         .WIDTH     (WIDTH),
         .DEPTH     (RAM_DEPTH),
-        .OUTPUT_REG(0)                  // see the header: freeze discipline
+        .OUTPUT_REG(0)                  // only read state is rd_s1_q, written on ren
     ) u_store (
         .clk    (clk),
         .wen    (ram_wr_fire),
@@ -199,9 +118,8 @@ module fifo_ram #(
         .rdata_q(ram_rdata)
     );
 
-    // Entries entering the output path this cycle, oldest first. ins1 can only
-    // fire when both slots are free, which is exactly when a bypass is allowed
-    // to overtake nothing while the bus also unloads.
+    // Entries entering the output path this cycle, oldest first. ins1 (a bypassed push
+    // behind the bus datum) fires only when head and skid are both free.
     logic             ins0_valid;
     logic [WIDTH-1:0] ins0_data;
     logic             ins1_valid;
@@ -258,9 +176,8 @@ module fifo_ram #(
     end
 
     // ---- output-path datapath --------------------------------------------
-    // no-reset: head_data_q / skid_data_q are only consumed under
-    // head_valid_q / skid_valid_q (both reset above). These are also the
-    // CE-gated fabric registers that capture the RAM read bus.
+    // no-reset: head_data_q / skid_data_q are consumed only under head_valid_q /
+    // skid_valid_q (both reset above). They are the registers that capture the RAM read bus.
     always_ff @(posedge clk) begin
         if (tick_en) begin
             if (head_after_pop) begin

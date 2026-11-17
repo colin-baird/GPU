@@ -1,116 +1,45 @@
-// copy_mem_smem_cluster — the COPY PATH END TO END as one hierarchy node: the
-// asynchronous global->SMEM copy engine (`copy_engine`, spec §2.7 / §4.6.2)
-// wired to the two contracts it is the real producer of — the shared
-// external-memory transport as its SECOND read client (`lsu_cluster`, and the
-// `l1_cluster` face inside it, spec §5.3.4) and the scratchpad's ENGINE WRITE
-// EDGE (`smem_unit` at ENG_WRITE_CLIENT = 1, spec §5.7).
+// copy_mem_smem_cluster — the copy path as one hierarchy node: `copy_engine` wired to the
+// transport it reads through (`lsu_cluster`, as its second read client) and the scratchpad it
+// writes (`smem_unit` at ENG_WRITE_CLIENT = 1). Wires only; also the composed-testbench DUT
+// (rtl/tb/copy_mem_smem_cluster/).
 //
-// THE NODE CONTAINS NO LOGIC — it is wires only, in the `lsu_mem_cluster` /
-// `tensor_smem_cluster` tradition. The one piece of arbitration the copy path
-// needs lives one level down, in `l1_cluster`, where the transport is; nothing
-// here selects, registers or gates anything. Its reasons to exist are those
-// nodes' two:
+// Spec: §2.7 / §4.6.2 (copy engine), §5.3.4 (second read client), §5.7 (engine write edge),
+//   §4.7 (freeze exemption).
+// No sim counterpart: a composition node; its members mirror `CopyEngine`, the LSU / L1 path
+//   and `SharedMemoryUnit`.
 //
-//   1. It is the DUT for the composed testbench, and the first simulation in
-//      which a CPASYNC descriptor's bytes actually travel Avalon -> transport
-//      -> line buffers -> write network -> bank arrays. Each half's contract is
-//      only meaningful against the neighbour that paces it: the engine's yield
-//      decision IS the cache's staging decision, the engine's response pops ARE
-//      the heads the cache leaves behind, and the engine's grant IS what the
-//      scratchpad's store-pop gate reads. A read the mux dropped, a beat
-//      captured under the wrong id, a group written to the wrong bank row and a
-//      grant taken from under a draining SHST are all invisible to a cycle
-//      count and all visible here.
-//   2. It is the fit-probe unit (P31). The three members are separately probed
-//      (P30 the engine, P27 the composed LSU, P14 the scratchpad); what only
-//      the composition can measure is the cones reaching ACROSS those
-//      boundaries — the formatter's rotate and record placement feeding the
-//      write network's input rank through a real module boundary for the first
-//      time, and the transport read slot's new 2:1 select.
+// Closed edges (between members, not exported):
+//   Transport client (§5.3.4, timing_discipline.md row 24): engine `mem_rd_req_*_q` ->
+//     `copy_rd_req_*_q` (REGISTERED, full id); `copy_rd_slot_staged` -> `mem_rd_slot_staged`
+//     (COMBINATIONAL, the yield); `copy_resp_valid_q` / `_id_q` -> `mem_resp_*`
+//     (REGISTERED show-ahead) with `mem_resp_pop` back (COMBINATIONAL); `copy_fill_beat_*_q`
+//     -> `fill_beat_*_q` (REGISTERED broadcast).
+//   Scratchpad write port (§5.7, row 25): `eng_cl_*` (COMBINATIONAL client records),
+//     `eng_owned_q` (REGISTERED, the requester's grant), `eng_acquire` (COMBINATIONAL),
+//     `eng_wr_port_busy_q` (REGISTERED, read before acquiring).
 //
-// ---------------------------------------------------------------------
-// WHAT IS CLOSED HERE, AND WHAT IS EXPORTED
+// Exported port groups, each its member's ports unchanged:
+//   cp_*     `copy_engine`'s accept, occupancy, completion, drain and freeze ports.
+//   op_*, s_*, avl_*, wbr_*, st_*, eret_*, gxd_*, flash_inv, mem_rd_slot_staged
+//            `lsu_cluster`'s ports apart from its copy face.
+//   sm_*     `smem_unit`'s SIMT push, writeback, streamer, completion and quiescence ports.
+//   obs_*    zero-logic taps of the closed edges; no consumer in the design.
 //
-// TWO EDGES ARE CLOSED between real units, and each was TB-driven until now:
-//
-//   TRANSPORT CLIENT (§5.3.4, timing_discipline.md row 24)
-//     engine                    LSU / L1                     dir  contract
-//     ------------------------  ---------------------------  ---  -----------
-//     mem_rd_req_valid_q     -> copy_rd_req_valid_q          R    registered
-//     mem_rd_req_addr_q      -> copy_rd_req_addr_q           R    request, the
-//     mem_rd_req_id_q        -> copy_rd_req_id_q             R    FULL id
-//     mem_rd_slot_staged     <- copy_rd_slot_staged          C    THE YIELD
-//     mem_resp_valid_q/_id_q <- copy_resp_valid_q/_id_q      R    show-ahead
-//     mem_resp_pop           -> copy_resp_pop                C    head + pop
-//     fill_beat_*_q          <- copy_fill_beat_*_q           R    broadcast
-//
-//     THE YIELD WIRE IS THE LOAD-BEARING CONNECTION. `copy_rd_slot_staged`
-//     reports the cache's STAGING decision this cycle — the term `l1_mshr`
-//     flops into its request slot — so an engine that stages only while it
-//     reads low can never present on the same cycle the cache does, and the
-//     strict-cache-priority mux inside `l1_cluster` never actually drops a
-//     request. That is what makes the read slot safe without a backward wire.
-//     It is ALSO the exact information the sim's pre-flop
-//     `next_read_request_staged()` peek carries, so the engine's registered
-//     divergence D1 has no cycle-level content at this composition: the peek
-//     is produced one boundary earlier, as `lsu_mem_if`'s AMBIGUITY 1 asks the
-//     muxing cluster to do, and means the same thing at the same time.
-//
-//   SCRATCHPAD WRITE PORT (§5.7, row 25)
-//     engine                    scratchpad                   dir  contract
-//     ------------------------  ---------------------------  ---  -----------
-//     eng_cl_en / _rec / _mode  eng_cl_en / _rec / _mode      C   the client
-//       / _value             ->   / _value                        presentation
-//     eng_owned_q            -> eng_owned_q                   R   the grant the
-//                                                                 REQUESTER
-//                                                                 holds
-//     eng_acquire            -> eng_acquire                   C   the tie the
-//                                                                 engine wins
-//     eng_wr_port_busy_q     <- eng_wr_port_busy_q            R   read BEFORE
-//                                                                 acquiring
-//
-//     The engine's exclusivity obligations — `eng_cl_en` only under the
-//     committed grant, `eng_acquire` only against an idle write port — are
-//     DISCHARGED here rather than assumed: the engine is what drives them and
-//     its own gating is what proves both.
-//
-// EVERYTHING ELSE IS EXPORTED, because its producer or consumer lives outside
-// this node (the dispatch shims and the issue side; TB-driven in standalone
-// builds):
-//
-//   - the engine's DISPATCH ACCEPT (`cp_acc_*`), its FIFO OCCUPANCY, its
-//     COMPLETION pulse and its writeback-stall FREEZE (`cp_stall`);
-//   - the LSU's dispatch/operand-collect face, its writeback request, its
-//     Avalon-MM master, its status group, and its §2.4 SHARED-MEMORY PUSH face
-//     (which does NOT connect to the scratchpad's queue here — the AGU's
-//     beat/meta record and `smem_fifo_entry_t` are different shapes and the
-//     adapter is `smem_front`, not this node);
-//   - the scratchpad's SIMT PUSH edge, its writeback edge, and its TENSOR
-//     STREAMER read edge (no streamer in this node — the mirror of
-//     `tensor_smem_cluster`, which exports the engine edge for the same
-//     reason).
-//
-// FREEZE ASYMMETRY, inherited from both neighbours. `cp_stall` reaches only the
-// COPY ENGINE. `smem_unit` is structurally exempt from the global
-// writeback-stall freeze (spec §4.7's exemption bullet), and `lsu_cluster` has
-// no freeze port at all — its producer spaces presentations instead. A node
-// that synthesized one for either would lose queue entries.
-//
-// INPUT CONTRACTS, inherited verbatim and unguarded here (each an SVA
-// obligation on this node's driver at settle):
-//   - `cp_acc_valid_q` while `cp_fifo_full_q` is illegal, and the descriptor is
-//     LEGAL by spec §2.7.2 with a row that fits the line-buffer file
-//     (L <= 1924 bytes at the shipped geometry — `copy_engine`'s INPUT
-//     CONTRACTS).
-//   - `sm_fifo_push` while `sm_fifo_full_q`, and `sm_wb_take` while
-//     `!sm_wb_valid_q`, are illegal; `sm_fifo_entry.active_mask` is non-zero.
-//   - the LSU's `op_*_q` presentation and hold rules (`lsu_cluster`'s header).
-//   - `sm_strm_acquire` only against a free read port, and `sm_strm_rd_en` only
-//     under the streamer's grant — assumed here, since the streamer is absent.
-//
-// Package references are fully qualified in the port list and aliased via
-// localparam in the body — no import statement survives the yosys default
-// frontend (rtl_coding_standard.md § Imports).
+// Invariants:
+//   1. Nothing here selects, registers or gates a signal; the read-slot mux is in
+//      `l1_cluster`.
+//   2. `copy_rd_slot_staged` is the cache's staging decision this cycle, so the engine never
+//      presents on the cache's cycle and `l1_cluster`'s cache-priority mux never drops a
+//      request; the sim's `next_read_request_staged()` peek carries the same information.
+//   3. `cp_stall` reaches only the engine: `smem_unit` is exempt from the freeze (§4.7) and
+//      `lsu_cluster` has no freeze port.
+//   4. The engine drives `eng_cl_en` only under its committed grant and `eng_acquire` only
+//      against an idle write port; its own gating discharges both obligations.
+// Input contracts, inherited and unguarded: `cp_acc_valid_q` never while `cp_fifo_full_q`,
+//   with a descriptor legal by §2.7.2 (`copy_engine`); no `sm_fifo_push` while
+//   `sm_fifo_full_q`, no `sm_wb_take` while `!sm_wb_valid_q`, and a non-zero
+//   `sm_fifo_entry.active_mask`; `lsu_cluster`'s `op_*_q` presentation rules; the
+//   streamer's `sm_strm_acquire` / `sm_strm_rd_en` obligations to `smem_unit`.
 module copy_mem_smem_cluster #(
     // Copy-engine command-FIFO depth (spec §4.6.2's copy_fifo_depth).
     parameter int unsigned COPY_FIFO_DEPTH = 16,
@@ -140,23 +69,20 @@ module copy_mem_smem_cluster #(
     input  logic                             rst_n,
 
     // ---- §4.9.1 L1 flash invalidate in (REGISTERED forward, one cycle) ----
-    // The grid barrier's release event, forwarded verbatim to the tag array's
-    // valid vector (§5.3's RTL note: L1 validity is cleared by MECHANISMS —
-    // kernel launch and `GBARRIER` release — never by an ISA operation). Pure
-    // wire here.
+    // The grid barrier's release event, forwarded to the L1 tag array's
+    // valid vector (§5.3's RTL note).
     input  logic                                            flash_inv,
 
     // =====================================================================
     // Copy engine edges (`copy_engine`'s ports, unchanged)
     // =====================================================================
 
-    // Backward control in (REGISTERED backward: the writeback arbiter's
-    // registered stall, asserted = "this cycle is frozen"). Reaches the
-    // ENGINE only — see FREEZE ASYMMETRY.
+    // REGISTERED backward: the writeback arbiter's stall, high = frozen.
+    // Reaches the engine only (header invariant 3).
     input  logic                             cp_stall,
 
-    // Descriptor accept in (REGISTERED forward — `copy_dispatch` owns the
-    // producing boundary; TB-driven here). Illegal while `cp_fifo_full_q`.
+    // Descriptor accept in (REGISTERED forward from `copy_dispatch`).
+    // Illegal while `cp_fifo_full_q`.
     input  logic                             cp_acc_valid_q,
     input  logic [lsu_pkg::WARP_W-1:0]       cp_acc_warp_q,
     input  logic [31:0]                      cp_acc_g_q,
@@ -185,7 +111,7 @@ module copy_mem_smem_cluster #(
     // which is closed inside this node)
     // =====================================================================
 
-    // Dispatch / operand-collect face in (REGISTERED forward, PROVISIONAL).
+    // Dispatch / operand-collect face in (REGISTERED forward).
     input  logic                             op_valid_q,
     input  logic [WARP_W-1:0]                op_warp_q,
     input  logic [DEST_W-1:0]                op_dest_q,
@@ -200,8 +126,7 @@ module copy_mem_smem_cluster #(
     output logic                             lsu_busy_q,
 
     // §2.4's shared-memory push face out (REGISTERED forward,
-    // guaranteed-accept) with its occupancy back. TB-terminated: the absent
-    // shared-memory front end owns both.
+    // guaranteed-accept) with its occupancy back, both to `smem_front`.
     output logic                             s_beat_push_q,
     output logic [BEAT_REC_W-1:0]            s_beat_data_q,
     output logic                             s_meta_push_q,
@@ -238,29 +163,21 @@ module copy_mem_smem_cluster #(
     output logic                             gxd_valid_q,
     output logic [WARP_W-1:0]                gxd_warp_q,
 
-    // The transport's post-flop slot observable (§5.3.4), exported for the
-    // harness: the shared read slot carries a claim this cycle, from EITHER
-    // client. The engine's yield reads the cluster's `copy_rd_slot_staged`,
-    // which is closed inside this node.
+    // The transport's post-flop slot observable (§5.3.4): the shared read
+    // slot carries a claim this cycle from either client. Not the yield.
     output logic                             mem_rd_slot_staged,
 
     // =====================================================================
     // Closed-edge observables (zero-logic taps, no consumer in the design)
     // =====================================================================
-    // The two edges this node closes are the whole reason it exists, and both
-    // become invisible once closed. These pins carry them out — the
-    // `tensor_smem_cluster` `smem_req` precedent: an observable exported so the
-    // handshake it belongs to is interpretable at this boundary, and the thing
-    // the arbitration SVAs are written on at settle. Each is a bare wire that
-    // already exists; none is read inside the design.
+    // The closed edges, exported so their handshakes are observable at this
+    // boundary. Each is a bare existing wire.
     output logic                             obs_copy_rd_req_valid_q,
     output logic [lsu_pkg::MEM_ID_W-1:0]     obs_copy_rd_req_id_q,
     output logic                             obs_copy_rd_slot_staged,
-    // The CACHE's own claim on the shared slot. Carried so the yield term --
-    // a re-derivation of `l1_mshr`'s private staging expression -- can be
-    // pinned to the flop it re-derives:
-    // `obs_l1_rd_req_valid_q == $past(obs_copy_rd_slot_staged)`, checked every
-    // cycle of every composed scenario.
+    // The cache's own registered claim on the shared slot, so the yield can
+    // be checked against it: `obs_l1_rd_req_valid_q ==
+    // $past(obs_copy_rd_slot_staged)` (tb_copy_mem_smem_cluster).
     output logic                             obs_l1_rd_req_valid_q,
     output logic                             obs_copy_resp_valid_q,
     output logic [lsu_pkg::MEM_ID_W-1:0]     obs_copy_resp_id_q,
@@ -288,8 +205,8 @@ module copy_mem_smem_cluster #(
     output logic [smem_pkg::LANES*smem_pkg::WORD_W-1:0] sm_wb_data_q,
     input  logic                             sm_wb_take,
 
-    // Tensor-streamer read edge (spec §5.7, row 21(a)). No streamer in this
-    // node; the harness owns the whole group.
+    // Tensor-streamer read edge (spec §5.7, row 21(a)), driven by the
+    // streamer outside this node.
     input  logic                             sm_strm_rd_en,
     input  logic [smem_pkg::ADDR_W-1:0]      sm_strm_rd_addr,
     output logic [smem_pkg::BANK_ROW_BITS-1:0] sm_strm_rd_data_q,
@@ -297,9 +214,8 @@ module copy_mem_smem_cluster #(
     input  logic                             sm_strm_acquire,
     output logic                             sm_strm_port_busy_q,
 
-    // Completion accounting out (REGISTERED forward, WRAPS — `smem_unit`'s
-    // contract verbatim): one count per completed SIMT shared-memory op, which
-    // §4.3's SHLD reserved-writeback gate subtracts its issued total against.
+    // Completion accounting out (REGISTERED forward, wraps): one count per
+    // completed SIMT shared-memory op, for §4.3's SHLD writeback gate.
     output logic [$clog2(smem_pkg::FIFO_DEPTH+1):0] sm_completions_q,
 
     // BARRIER-release visibility out (spec §5.7 Synchronization).
@@ -340,13 +256,8 @@ module copy_mem_smem_cluster #(
     assign eng_wr_mask_tie = '0;
     assign eng_wr_data_tie = '0;
 
-    // The response-metadata head's ADDRESS has NO CONSUMER TODAY: the engine
-    // routes a response by its ID alone (the id IS the line-buffer slot), so
-    // the address is an observable of the shared head and not an input of the
-    // client. It is carried across the cluster face for the settle-time replay
-    // and SVA collateral, which pairs completions with line addresses, and sunk
-    // here in the transport's own idiom so the lint gate keeps its teeth
-    // elsewhere.
+    // The response head's address has no consumer: the engine routes a
+    // response by its id alone. Sunk so the lint gate stays on elsewhere.
     logic unused_resp_addr_sink;
     assign unused_resp_addr_sink = |cp_resp_addr_q;
 
@@ -368,9 +279,8 @@ module copy_mem_smem_cluster #(
     // =====================================================================
     copy_engine #(
         .FIFO_DEPTH (COPY_FIFO_DEPTH),
-        // Dual-port banks (spec §5.7's shipped `shared_mem_dual_port`), so the
-        // streamer's read grant and the engine's write grant are independent
-        // and `strm_owned_q` folds away inside the engine.
+        // Dual-port banks (spec §5.7's default `shared_mem_dual_port`): the
+        // streamer's and the engine's grants are independent.
         .SINGLE_PORT(1'b0)
     ) u_copy (
         .clk                (clk),
@@ -406,8 +316,7 @@ module copy_mem_smem_cluster #(
         .eng_owned_q        (cp_eng_owned_q),
         .eng_acquire        (cp_eng_acquire),
         .eng_wr_port_busy_q (cp_eng_wr_port_busy_q),
-        // No tensor streamer in this node; at dual-port banks the term folds to
-        // a constant inside the engine (its `strm_owned_q` waiver).
+        // Read by the engine only under SINGLE_PORT.
         .strm_owned_q       (1'b0),
         .comp_valid_q       (cp_comp_valid_q),
         .comp_warp_q        (cp_comp_warp_q),
@@ -498,9 +407,8 @@ module copy_mem_smem_cluster #(
     // The scratchpad (spec §5.7)
     // =====================================================================
     smem_unit #(
-        // The write-network client shape for the engine edge (spec §5.7 /
-        // §4.6.2): the engine's records ride the same network a SIMT store
-        // does, so every bank write in the scratchpad is a delivered record.
+        // The engine's records ride the write network a SIMT store uses
+        // (spec §5.7, §4.6.2).
         .ENG_WRITE_CLIENT(1'b1)
     ) u_smem (
         .clk                   (clk),
@@ -524,12 +432,9 @@ module copy_mem_smem_cluster #(
         .eng_cl_rec            (cp_eng_cl_rec),
         .eng_cl_mode           (cp_eng_cl_mode),
         .eng_cl_value          (cp_eng_cl_value),
-        // The dedicated engine port group is unused in the client shape this
-        // node instantiates (smem_unit's ENG_WRITE_CLIENT default). The
-        // tie-offs are named wires rather than in-place replications: Quartus
-        // mis-scopes a package-qualified replication count inside a port
-        // expression (it created implicit nets for the parameters), which is
-        // the multi-frontend class rule 2 guards against.
+        // The dedicated engine port group is unused in the client shape. Named
+        // tie-off wires: a package-qualified replication count inside a port
+        // expression is not scoped correctly by every frontend.
         .eng_wr_en             (1'b0),
         .eng_wr_addr           (eng_wr_addr_tie),
         .eng_wr_mask           (eng_wr_mask_tie),

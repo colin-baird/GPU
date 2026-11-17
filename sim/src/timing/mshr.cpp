@@ -4,27 +4,14 @@ namespace gpu_sim {
 
 MSHRFile::MSHRFile(uint32_t num_entries)
     : num_entries_(num_entries) {
-    // Enroll the entries_ register so reset_all() / commit_all() /
-    // seed_all() drive it via the RegisteredStage mixin. Then size the
-    // entries vector to num_entries_ — Reg's default value-initialization
-    // leaves the inner vector empty, so the constructor must explicitly
-    // initialize the sizing before any allocate() / free() / current_at() /
-    // next_at() can index it. Reg::initialize() sizes both slots in one step.
+    // Size the vector before anything indexes it; reset() re-sizes it too.
     register_state(&entries_);
     entries_.initialize(std::vector<MSHREntry>(num_entries));
 }
 
 int MSHRFile::allocate(const MSHREntry& entry) {
-    // Scan committed state for a free slot: a slot freed this cycle (cleared
-    // in the staged entries) still reads valid in the committed entries, so
-    // it is not reused until the next cycle — the registered-file semantics.
-    //
-    // INVARIANT: at most one allocate() per tick. The scan reads committed
-    // state but the write lands in staged state, so two allocate() calls in
-    // one tick would both select the same slot and the second would clobber
-    // the first. This holds because L1Cache processes at most one command
-    // (one process_load / process_store) per evaluate(); a future
-    // multi-command path would have to arbitrate allocations.
+    // The one-call-per-tick rule holds because L1Cache::commit_miss_alloc, the
+    // only caller, acts on at most one miss disposition per cycle.
     const auto& current = entries_.current();
     auto& next = entries_.next_mut();
     for (uint32_t i = 0; i < num_entries_; ++i) {
@@ -81,8 +68,7 @@ void MSHRFile::commit() {
 }
 
 void MSHRFile::reset() {
-    // reset_all() value-initializes the Reg's inner vector to empty.
-    // Re-establish the num_entries_ sizing via Reg::initialize.
+    // reset_all() empties the vector, so it is re-sized here.
     reset_all();
     entries_.initialize(std::vector<MSHREntry>(num_entries_));
 }

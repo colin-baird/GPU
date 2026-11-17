@@ -1,87 +1,27 @@
-// fifo_mlab — synchronous FIFO with a show-ahead (first-word-fall-through)
-// REGISTERED head, storing its entries in one prim_ram_mlab LUTRAM bank. The
-// form for WIDE-SHALLOW queues: a record too wide to flop at depth (fifo_reg
-// would spend DEPTH x WIDTH registers plus a full-width shift network) and too
-// shallow to earn M10K blocks (fifo_ram prices a word by ceil(WIDTH/40) blocks
-// whatever the depth). At DEPTH <= 32 the MLAB ring costs ceil(WIDTH/20)
-// memory LABs and the head register alone is flops.
+// fifo_mlab: synchronous FIFO with a show-ahead REGISTERED head and its entries in one
+// prim_ram_mlab LUTRAM ring, for wide-shallow queues. No governing spec section; no sim
+// counterpart.
+// Port-compatible with fifo_reg and fifo_ram (same ports, semantics, WIDTH and DEPTH): a queue
+// re-points by module name alone, and a contract change lands in all three files. EN_REPL
+// (here and in fifo_reg) is physical only; a re-point to fifo_ram drops it.
 //
-// **Port-compatible with fifo_reg and fifo_ram**: the three modules expose the
-// identical PORT list with identical semantics and share the WIDTH / DEPTH
-// parameters, so a queue may be re-pointed between them by changing the module
-// name alone. Like fifo_reg, this sibling accepts a physical-only EN_REPL
-// parameter (below) with no behavioral effect at any legal value; an instance
-// that overrides it drops the override when it re-points to fifo_ram.
-// Any change to the contract below must land in all three files. This sibling
-// alone constrains DEPTH to a power of two of at most 32 (the ring pointers
-// wrap by truncation, and only DEPTH <= 32 — one MLAB row bank — is
-// fit-confirmed for prim_ram_mlab); a queue that outgrows 32 rows re-points to
-// fifo_ram.
+// Ports: push / push_data REGISTERED forward in. head_valid_q / head_data_q and the occupancy
+// outputs REGISTERED forward. pop COMBINATIONAL backward from the head's consumer; it reaches
+// only the head-capture enable. stall COMBINATIONAL backward (the writeback-stall freeze): a
+// stalled cycle changes no register and writes no ring entry.
+// Illegal and unguarded, so the producer makes both structurally impossible: push while
+// full_q (even with a same-cycle pop), and pop while !head_valid_q.
+// Parameters: DEPTH a power of two in 2..32, since the pointers wrap by truncation (a deeper
+// queue uses fifo_ram); 1 <= EN_REPL <= WIDTH. Both elaboration-guarded.
 //
-// ---------------------------------------------------------------------
-// The show-ahead contract (identical to fifo_reg's / fifo_ram's)
+// Invariants:
+// 1. Push to an empty FIFO shows at the head the next cycle; pop at occupancy >= 2 shows the
+//    next entry the next cycle; push and pop together work at occupancy 1..DEPTH-1.
+// 2. The ring read address is the register rd_nxt_q == rd_ptr_q + 1, never steered by the pop.
+// 3. The ring read is captured only on a promote, when it never addresses the slot written.
+// 4. Strict FIFO order; entries never reorder.
 //
-//   - REGISTERED head. head_valid_q / head_data_q are flop outputs — there is
-//     no combinational path from push / push_data to either.
-//   - PUSH -> HEAD VISIBILITY IS 1 CYCLE WHEN EMPTY: a push accepted at cycle
-//     T on an empty FIFO shows at the head during T+1 (the bypass arm below).
-//   - POP -> NEXT HEAD IS 1 CYCLE AT OCCUPANCY >= 2: the head register
-//     captures the next entry off the asynchronous read port on the pop
-//     cycle, so entry #2 shows during T+1.
-//   - Same-cycle push and pop work at every LEGAL occupancy (1..DEPTH-1: at 0
-//     the pop is illegal, at DEPTH the push is illegal — the push-while-full
-//     prohibition below is deliberate and unconditional, with no carve-out
-//     for a simultaneous pop).
-//   - The queue is strictly first-in-first-out; entries never reorder.
-//
-// INTERFACE LEGALITY (undefined behavior, deliberately unguarded):
-//   - `push` while `full_q` is ILLEGAL.
-//   - `pop` while `!head_valid_q` is ILLEGAL.
-// There is no silent-drop or silent-duplicate logic to absorb either — the
-// producer must make both structurally impossible, typically with an occupancy
-// gate reading size_q / pushes_q and a head-gated pop.
-//
-// STRUCTURE. Every accepted entry is written into the ring at wr_ptr_q; the
-// head entry lives at rd_ptr_q AND is mirrored in the head_data_q register
-// (the ring keeps the head's slot until the pop advances rd_ptr_q past it —
-// nothing ever reads a popped slot again). The ring's asynchronous read port
-// is addressed by a REGISTER — rd_nxt_q, the slot BEHIND the head — on every
-// cycle, so the pop steers no address: the read is combinational
-// ([H]/prim_ram_mlab artifact 4) off a value that stood at the clock edge,
-// and its data is a function of committed state alone. The head register
-// LOADS on exactly two cycles and HOLDS on every other:
-//   - from `push_data` directly (the BYPASS) when this cycle's push lands in
-//     an otherwise-empty queue — i.e. occupancy net of a same-cycle pop is
-//     zero, which is exactly the case where the slot being read is (or is
-//     beside) the slot being written and prim_ram_mlab's same-address
-//     prohibition binds;
-//   - from the read port (the PROMOTE) when a pop retires the head at
-//     occupancy >= 2, so the slot behind it becomes the head.
-// The data select between the two arms reads `size_q` alone (the push is the
-// next head whenever the ring holds at most the head), so the pop — a
-// COMBINATIONAL backward input whose cone is the consumer's — reaches only
-// the capture ENABLE, one LUT ahead of the flop, never the LUTRAM address or
-// the data path. The same-address obligation is discharged structurally: the
-// PROMOTE reads the slot behind a head that had at least one entry behind
-// it, and the write targets the slot BEHIND the live entries, so the two
-// pointers coincide only when occupancy is 1 — where the read is never
-// captured (a same-cycle push at occupancy 1 either bypasses, with a pop, or
-// leaves the head standing, without one).
-//
-// FREEZE. Every register — head, pointers, counters — is enabled by
-// tick_en = !stall, and the ring write is gated by push_fire (itself
-// tick_en-qualified), so a frozen cycle is a complete no-op that re-evaluates
-// identically once the stall clears.
-//
-// EN_REPL — the head-capture fan-out knob (PHYSICAL ONLY, the fifo_reg
-// precedent). The capture enable (a bypass or a promote this cycle) and the
-// arm select (push versus ring) steer EVERY head bit — at a wide WIDTH that
-// is two nets into a thousand-plus loads, a routing tail with almost no
-// logic depth in it. EN_REPL splits the head register into that many
-// equal-as-possible BANDS, each with its own `keep`-held copy of the
-// enable/select cone off its own registered occupancy predicates. Every band
-// is bit-for-bit the same logic on the same cycle, so the knob is invisible to
-// the contract and to every TB. Default 1 is the single net the module has always had.
+// Design note: resources/rtl_units/fifo_mlab.md
 module fifo_mlab #(
     parameter int unsigned WIDTH = 32,
     parameter int unsigned DEPTH = 16,  // power of two, 2..32 (see header)
@@ -100,12 +40,10 @@ module fifo_mlab #(
     output logic                          head_valid_q,
     output logic [WIDTH-1:0]              head_data_q,
 
-    // Occupancy out (REGISTERED forward). size_q counts every accepted,
-    // not-yet-popped entry; pushes_q is a free-running count of accepted
-    // pushes that WRAPS — a producer computing in-flight = its own issued
-    // total minus pushes_q must use modular arithmetic, which is exact
-    // because the difference is bounded by DEPTH and the counter is a bit
-    // wider than DEPTH needs.
+    // Occupancy out (REGISTERED forward). size_q counts accepted, not-yet-popped
+    // entries. pushes_q counts accepted pushes and wraps: in-flight = issued -
+    // pushes_q is exact in modular arithmetic, since it is bounded by DEPTH and
+    // the counter is one bit wider than DEPTH needs.
     output logic                          full_q,
     output logic [$clog2(DEPTH+1)-1:0]    size_q,
     output logic [$clog2(DEPTH+1):0]      pushes_q,
@@ -131,10 +69,8 @@ module fifo_mlab #(
     localparam int WIDTH_I = WIDTH;
     localparam int REPL_I  = EN_REPL;
 
-    // Static assert idiom (fifo_reg precedent): DEPTH must be a power of two
-    // in 2..32 — the pointers wrap by truncation, and prim_ram_mlab is
-    // fit-confirmed only to one 32-row bank. Every EN_REPL band owns at
-    // least one bit.
+    // Static asserts: DEPTH is a power of two in 2..32; every EN_REPL band owns at least
+    // one bit.
     generate
     if (DEPTH < 2 || DEPTH > 32 || (DEPTH & (DEPTH - 1)) != 0) begin : g_depth_guard
         fifo_mlab_depth_must_be_a_power_of_two_between_two_and_thirty_two
@@ -201,9 +137,8 @@ module fifo_mlab #(
     logic [CNT_W-1:0] live_after_pop;
     assign live_after_pop = pop_fire ? (size_q - CNT_ONE) : size_q;
 
-    // The bypass verdict, as band 0 computes it — retained as a named net
-    // for the bound checker (fifo_mlab_sva observes it; nothing in the
-    // synthesized module reads it once the banded copies drive the head).
+    // The bypass verdict (this cycle's push becomes the head), named for fifo_mlab_sva;
+    // no synthesized logic reads it.
     /* verilator lint_off UNUSEDSIGNAL */
     logic bypass;
     /* verilator lint_on UNUSEDSIGNAL */
@@ -227,25 +162,12 @@ module fifo_mlab #(
     );
 
     // ---- the head register (the show-ahead capture) ------------------------
-    // no-reset: head_data_q is only consumed under head_valid_q (reset). The
-    // head loads on a bypass (the push becomes the head) or a promote (a pop
-    // at occupancy >= 2 makes the slot behind the head the head) and holds
-    // otherwise; the arm is `take_push_x` — the ring holds at most the head,
-    // so a push accepted this cycle is the next head — which a promote never
-    // selects (it needs occupancy >= 2) and a bypass always does (it needs
-    // occupancy net of the pop to be zero, i.e. at most one entry standing).
+    // no-reset: head_data_q is consumed only under head_valid_q (reset). The head loads
+    // on a bypass (push data) or a promote (ring data) and holds otherwise.
     //
-    // THE POP IS THE ONLY LATE INPUT, and it reaches exactly one LUT ahead of
-    // the head flops: the enable is `pop ? (push && size == 1 || size >= 2)
-    // : (push && size == 0)`, and the three occupancy predicates it reads are
-    // REGISTERED, one copy per EN_REPL band (written from size_d, so each
-    // describes this cycle's size_q). Registered copies rather than derived
-    // ones because a synthesizer merges equivalent combinational copies back
-    // into one driver and re-derives the kept nets through a buffer chain —
-    // Vivado does exactly that under `dont_touch` — whereas distinct flops
-    // held apart by `dont_merge` / `dont_touch` give every band a LUT no
-    // other band's is equivalent to. The unbanded `bypass` net above is what
-    // the SVA observes; every band's enable folds the same verdict.
+    // Per-band registered predicates of size_q, written from size_d. Registered, not
+    // combinational: equivalent combinational copies merge back into one driver despite
+    // dont_touch (rtl/CLAUDE.md rule 7), while distinct flops give each band its own LUT.
     (* dont_merge, dont_touch = "yes" *) logic [EN_REPL-1:0] eq0_x_q;  // size_q == 0
     (* dont_merge, dont_touch = "yes" *) logic [EN_REPL-1:0] eq1_x_q;  // size_q == 1
     (* dont_merge, dont_touch = "yes" *) logic [EN_REPL-1:0] ge2_x_q;  // size_q >= 2
@@ -262,6 +184,7 @@ module fifo_mlab #(
         end
     end
 
+    // Head-capture enable and arm select per band; pop is their only late input.
     (* keep = 1 *) logic [EN_REPL-1:0] cap_en_x;
     (* keep = 1 *) logic [EN_REPL-1:0] take_push_x;
 

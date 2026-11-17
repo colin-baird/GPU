@@ -9,10 +9,8 @@ GbarSmFace::GbarSmFace() {
 }
 
 void GbarSmFace::evaluate(const Inputs& in) {
-    // ready_q registers the all-arrived RANK (last cycle's predicate) with
-    // this cycle's drain conjunction: the two terms reach the export one
-    // rank apart, exactly as the scheduler's predicate register sits one
-    // flop ahead of the SM's ready register.
+    // The predicate term is one rank older than the drain term, as the
+    // scheduler's predicate register sits one flop ahead of the SM's ready.
     ready_q_.set_next(all_arrived_q_.current() && in.drained);
     drained_q_.set_next(in.drained);
     all_arrived_q_.set_next(in.all_arrived && !in.release_taken);
