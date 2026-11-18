@@ -11,7 +11,7 @@
 //   pending_q, cmt_*, set_prev_*
 //                     REGISTERED forward in: the scoreboard plane, its clear port, and the
 //                     previous cycle's set port.
-//   pre_*             REGISTERED forward, from/to decode: the §8 pre-read rank.
+//   pre_*             §8 pre-read rank, from/to decode: pre_take COMBINATIONAL, rest REGISTERED.
 //   hd0_*, hd1_*      REGISTERED forward out: the two-deep head face, warp-major.
 //   full_q, occ_q     REGISTERED backward out: committed fullness/occupancy, no pop credit.
 //   hd_pop            COMBINATIONAL backward in: the scheduler's per-warp pop.
@@ -22,7 +22,7 @@
 //      occ_q[w][k-1] means "warp w holds at least k entries".
 //   2. A flush beats a same-cycle push and pop of its warp; a pop and a push compose, pop
 //      first; a push with no free slot after the shift is dropped. No entry is overwritten.
-//   3. During cycle t, pend_q[w][k][f] is (pending(t-1) & ~clr(t-1)) at the entry's field f.
+//   3. During cycle t, a valid slot's pend_q[w][k][f] is (pending(t-1) & ~clr(t-1)) at its field f.
 //   4. An entry and its pending bits take the same three-way select and never separate.
 //
 // Design note: resources/rtl_units/instr_buffer.md
@@ -59,10 +59,10 @@ module instr_buffer #(
     input  logic [WARP_W-1:0]                          set_prev_warp_q,
     input  logic [issue_pkg::DEST_W-1:0]               set_prev_reg_q,
 
-    // ---- §8 pre-read rank (REGISTERED forward, from/to decode) ------------
-    // `pre_take` is decode's `fd_take`, this rank's enable. `pre_warp` and the low DEST_W-1
-    // bits of the word's raw rs1 / rs2 / rd fields address the read. Each `pre_*_h_q` holds
-    // both register-file halves: index [k] is register {k, field[DEST_W-2:0]}, and decode
+    // ---- §8 pre-read rank (from/to decode) --------------------------------
+    // `pre_take` is decode's COMBINATIONAL `fd_take`, this rank's enable. `pre_warp` and the low
+    // DEST_W-1 bits of the word's raw rs1 / rs2 / rd fields address the read. Each `pre_*_h_q`
+    // holds both register-file halves: index [k] is register {k, field[DEST_W-2:0]}, and decode
     // applies the top field bit.
     input  logic                                       pre_take,
     input  logic [WARP_W-1:0]                          pre_warp,
@@ -95,9 +95,9 @@ module instr_buffer #(
     // fetch's eligibility gate, which counts in-flight instructions against the free slots.
     output logic [NUM_WARPS-1:0][DEPTH-1:0]            occ_q,
 
-    // ---- backward control in (COMBINATIONAL backward) ---------------------
-    // `hd_pop`: `issue_cluster`'s pop, advancing the warp's pair at this edge; correct for any
-    // subset of warps.
+    // ---- backward control in ----------------------------------------------
+    // `hd_pop` (COMBINATIONAL): `issue_cluster`'s pop, advancing the warp's pair at this edge;
+    // correct for any warp subset.
     input  logic [NUM_WARPS-1:0]                       hd_pop,
     // `flush_oh`: the §4.2 redirect, REGISTERED, one-hot or zero; clears the warp's valids at
     // this edge (invariant 2).

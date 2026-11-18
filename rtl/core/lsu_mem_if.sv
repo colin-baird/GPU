@@ -9,7 +9,7 @@
 //   set_next_read_request()     -> rd_req_valid_q / rd_req_addr_q / rd_req_id_q
 //   next_read_request_staged()  -> rd_slot_staged (post-flop; see the port)
 //   set_next_write_request()    -> wr_req_valid_q / wr_req_addr_q / wr_req_data_q / wr_req_be_q
-//   next_request_stall()        -> wr_req_stall
+//   next_request_stall()        -> wr_req_stall (sim: write-burst hold)
 //   current_has_response()      -> rd_resp_valid_q
 //   current_response_front()    -> rd_resp_id_q / rd_resp_addr_q
 //   stage_response_pop()        -> rd_resp_pop
@@ -20,7 +20,7 @@
 //   rd_req_*       REGISTERED forward; accepted unconditionally, no backward wire.
 //   rd_slot_staged COMBINATIONAL: the read slot carries a claim this cycle.
 //   wr_req_*       REGISTERED forward; the client holds a request while `wr_req_stall`.
-//   wr_req_stall   COMBINATIONAL backward: the write buffer is full (WRITE_BUFFER_FULL, §5.3.2).
+//   wr_req_stall   COMBINATIONAL backward: the write queue is full.
 //   rd_resp_*      REGISTERED forward show-ahead metadata head; `rd_resp_pop` COMBINATIONAL back.
 //   fill_beat_*    REGISTERED forward, one cycle per beat, no backward wire.
 //   req_*          REGISTERED forward to the wrapper, held while `req_stall`; a write carries
@@ -34,14 +34,14 @@
 //
 // Invariants:
 //   1. The write queue is the §5.3.2 write buffer; `wr_req_stall` is its `full_q`.
-//   2. The read path never fills: each live read holds one slot of exactly one read structure.
+//   2. The read path never fills: each live read is in one read queue or the command register.
 //   3. A read whose line matches the write slot or a buffered write is not submitted (§5.4).
 //   4. The screen verdict is registered and applies only to the head it was computed for.
 //   5. A one-cycle-late verdict can only hold a read wrongly, never release one wrongly;
 //      copy-engine reads carry no such guarantee (§5.4).
 //   6. Reads beat writes to the wrapper unless screened; a read head in warm-up is not overtaken.
 //   7. A command in the command register is never preempted; a write holds it for its burst.
-//   8. The write ring never reads the slot it is writing: tail - head == size (mod WR_DEPTH).
+//   8. tail - head == size (mod WR_DEPTH), so a push writes the head slot only into an empty ring.
 //   9. Read returns are in issue order (§5.6.1), so address pairing is head-to-head.
 //  10. `transport_idle` is low while any transaction is held here; a posted write is not
 //      tracked past the wrapper's acceptance of its last beat.
@@ -77,7 +77,7 @@ module lsu_mem_if (
     // store-secondary drain) carries exactly the bytes its lanes named (§5.3.2).
     input  logic [lsu_pkg::LINE_BYTES-1:0] wr_req_be_q,
 
-    // 1 = the write buffer is full (`WRITE_BUFFER_FULL`).
+    // 1 = the write queue is full.
     output logic                          wr_req_stall,
 
     // -----------------------------------------------------------------
@@ -263,8 +263,8 @@ module lsu_mem_if (
     // The record ring: written at the tail on a push, read asynchronously at the head, so the
     // head record stands in the cycle the control half reports it. Hand-rolled because
     // `fifo_mlab` and `fifo_ram` publish a registered head. Pointers move on the counter's
-    // push and pop, so same-address read-during-write never occurs (invariant 8), and a slot
-    // is read only after the push that wrote it.
+    // push and pop (invariant 8), so a push writes the head slot only into an empty ring,
+    // whose head output is never presented.
     logic [WQ_PTR_W-1:0] wq_head_q;
     logic [WQ_PTR_W-1:0] wq_tail_q;
     logic [WR_REC_W-1:0] wq_rec;
@@ -443,8 +443,8 @@ module lsu_mem_if (
 
     // no-reset: the beat presenter is only consumed while req_valid_q (reset)
     // and req_write_q say a burst is live, and a take loads beat 0 in full.
-    // `take_wr` is the load enable and first/next select; the screen's comparators end at the
-    // verdict register, so this cone starts at flops.
+    // The screen's comparators end at the verdict register, so `take_wr`'s only non-flop inputs
+    // are the wrapper's `req_stall` and `wr_beat_taken`.
     always_ff @(posedge clk) begin
         if (take_wr) begin
             req_wdata_q <= wq_first_data;

@@ -86,7 +86,7 @@ module tensor_drain_sva #(
 
     // Ticks are the cycles the unit accepts. A frozen cycle is not one, so no
     // shadow advances on it -- the same logical/real split the whole tree uses,
-    // and what makes "leads by two cycles" mean two LOGICAL cycles.
+    // and what makes "leads by PAR_LOOK cycles" mean PAR_LOOK LOGICAL cycles.
     logic tick;
     assign tick = !rst_n ? 1'b0 : !stall;
 
@@ -172,7 +172,7 @@ module tensor_drain_sva #(
     // OLDEST move descriptor not yet completed -- which may be the one published
     // on this very cycle, the zero-residual-lead bypass.
     // Sized off DESC_DEPTH so a shallower queue narrows the shadow with it; the
-    // header's sizing note bounds the coexisting move population at one.
+    // design note's DESC_DEPTH sizing bounds queued moves at TENSOR_RD_LEAD.
     localparam int MOVE_D = (DESC_DEPTH < 4) ? DESC_DEPTH : 4;
     localparam int MOVE_CW = $clog2(MOVE_D + 1);
     localparam int MOVE_IW = $clog2(MOVE_D);
@@ -261,7 +261,7 @@ module tensor_drain_sva #(
     a_done_owes_move: assume property (@(posedge clk) disable iff (!rst_n)
         (tick && desc_done_q) |-> ((sh_mcnt_q != '0) || desc_is_move));
 
-    // The header's DESC_DEPTH sizing note bounds the population of published-
+    // The design note's DESC_DEPTH sizing bounds the population of published-
     // but-unconsumed descriptors; the shadow queue is sized for the move half of
     // it and must not be asked to hold more.
     a_moves_bounded: assume property (@(posedge clk) disable iff (!rst_n)

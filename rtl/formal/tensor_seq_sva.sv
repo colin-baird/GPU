@@ -22,8 +22,8 @@
 //     on its consumer's;
 //   * the descriptor stream is exactly one pulse per commit, one cycle behind
 //     it, carrying the committed op's own fields;
-//   * `desc_done_q` is owed to a MOVE commit and to nothing else, and is never
-//     more than TENSOR_RD_LEAD + 1 cycles overdue;
+//   * `desc_done_q` is owed to a MOVE commit and to nothing else (its deadline,
+//     TENSOR_RD_LEAD + 1 cycles, is stated by p_done_deadline, which cannot fail);
 //   * a frozen cycle emits no pulse and moves no flop.
 //
 // The checker reads no internal state. It keeps its own shadow of the beat
@@ -31,8 +31,8 @@
 // an independent statement of the boundary contract rather than a transcription
 // of the implementation.
 //
-// a_* are ASSUMPTIONS on the drivers (the interface legality the unit's header
-// declares undefined and deliberately leaves unguarded); p_* are the unit's
+// a_* are ASSUMPTIONS on the drivers (interface legality the unit relies on
+// and deliberately leaves unguarded); p_* are the unit's
 // obligations; c_* are reachability covers, including ones that prove the
 // residual-lead corners are actually reached by the stimulus that ran.
 module tensor_seq_sva #(
@@ -158,8 +158,8 @@ module tensor_seq_sva #(
     end
 
     // ---- one take per op ---------------------------------------------------
-    // The head does not advance until the take, so the same command word must
-    // never be taken twice in a row.
+    // The head does not advance until the take, so an unchanged command word
+    // taken twice in a row is a double take -- or two identical ops back to back.
     logic                    sh_taken_valid_q;
     tensor_pkg::tensor_cmd_t sh_taken_cmd_q;
 
@@ -254,7 +254,7 @@ module tensor_seq_sva #(
              $stable(str_a_slot)) || stall);
 
     // Residency does not un-happen: once tensor_stage says the head's operands
-    // land in two cycles, they land.
+    // land in TENSOR_RD_LEAD cycles, they land.
     a_ready_monotonic: assert property (@(posedge clk) disable iff (!rst_n)
         (tick && str_valid && str_ready_next3 && !str_take) |=>
             str_ready_next3 || stall || !str_valid);
@@ -290,7 +290,8 @@ module tensor_seq_sva #(
         stall |-> !str_take);
 
     // One take per op. The head does not advance until the take, so a second
-    // take of the same command word would start the same op twice.
+    // take of the same command word starts the same op twice, unless the next
+    // op is an identical command, which this property also flags.
     p_no_double_take: assert property (@(posedge clk) disable iff (!rst_n)
         (str_take && sh_taken_valid_q) |-> (str_cmd != sh_taken_cmd_q));
 
@@ -364,11 +365,11 @@ module tensor_seq_sva #(
     // ---- the done stream ---------------------------------------------------
     // desc_done_q is owed to a MOVE commit and to nothing else: a TMMA's
     // completion is the drain tracker's, which sees its descriptor
-    // TENSOR_TMMA_LAT + 1 cycles ahead of it.
+    // TENSOR_RD_LEAD - 1 + TENSOR_TMMA_LAT cycles ahead of it.
     p_done_needs_move: assert property (@(posedge clk) disable iff (!rst_n)
         (tick && desc_done_q) |-> (sh_owed_q != '0));
-    // A move's completion is at most RD_LEAD + 1 cycles past its commit, so a
-    // debt that stands longer than that is a completion that will never fire.
+    // A move's completion is at most RD_LEAD + 1 cycles past its commit. sh_age_q
+    // saturates at OWE_LIMIT, so as written this property cannot fail.
     p_done_deadline: assert property (@(posedge clk) disable iff (!rst_n)
         sh_age_q <= OWE_LIMIT);
     // At most a handful of moves can be in flight at once: they start strictly
@@ -412,7 +413,7 @@ module tensor_seq_sva #(
     // clamp, i.e. the residual lead at its floor.
     c_move_take_on_arrival: cover property (@(posedge clk) disable iff (!rst_n)
         tick && str_take && is_move && $rose(str_valid));
-    // The r = 1 collision the module header proves: a move's completion pulse
+    // The r = 1 collision the design note describes: a move's completion pulse
     // landing on the same cycle as the NEXT op's descriptor. Two wires, one
     // cycle -- which is why they are two wires.
     c_done_and_desc_same_cycle: cover property (@(posedge clk) disable iff (!rst_n)

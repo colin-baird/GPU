@@ -55,7 +55,7 @@ module copy_engine #(
 
     // ---- descriptor accept (row 7) -----------------------------------------
     // REGISTERED forward: the dispatch face through `copy_dispatch`, which
-    // adds no cycle. The descriptor is resolved at issue (spec §2.7.1).
+    // adds no cycle. The descriptor is assembled at dispatch (spec §2.7.1).
     input  logic                                       acc_valid_q,
     input  logic [lsu_pkg::WARP_W-1:0]                 acc_warp_q,
     input  logic [31:0]                                acc_g_q,      // source base
@@ -259,8 +259,8 @@ module copy_engine #(
     end
     // The id space (the L1's [0, NUM_MSHRS), this unit's
     // [NUM_MSHRS, NUM_MSHRS + SLOTS)) fits ID_W bits (spec §5.3.4); past it an
-    // id would wrap onto an MSHR's. This also makes ID_W > SLOT_W, which the
-    // high-bit sinks of the slot differences in `unused_sink` need.
+    // id would wrap onto an MSHR's. With g_slot_guard it makes ID_W > SLOT_W, which
+    // the high-bit sinks of slot differences in `unused_sink` need.
     if ((NUM_MSHRS < 1) || ((NUM_MSHRS + SLOTS) > (1 << ID_W))) begin : g_id_space_guard
         copy_engine_read_id_space_must_fit_the_transport_id_field
             u_static_assert ();

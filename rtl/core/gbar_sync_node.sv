@@ -20,7 +20,7 @@
 //      observed low at least once since the fire.
 //   5. Requires: every rank between the node and each SM is an ungated flop, so the SM's
 //      one-cycle ready low reaches rdy_q intact.
-//   6. Reset clears every flop and leaves the node armed with no release standing (§6.6).
+//   6. Reset sets armed_q and clears every other flop: no release stands (§6.6).
 //
 // Design note: resources/rtl_units/gbar_sync_node.md
 module gbar_sync_node #(

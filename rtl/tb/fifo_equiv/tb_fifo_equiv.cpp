@@ -1,7 +1,7 @@
 // tb_fifo_equiv — the interchangeability claim, checked directly.
 //
 // fifo_ram.sv, fifo_reg.sv and fifo_mlab.sv each state that they are
-// "port-compatible" with the others: identical parameter list, identical port
+// "port-compatible" with the others: identical WIDTH and DEPTH, identical port
 // list, identical semantics, so a queue may be re-pointed between them by
 // changing the module name alone. That is a claim about OBSERVABLE EQUALITY,
 // not just about each module independently satisfying its own header, and it

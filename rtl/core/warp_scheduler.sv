@@ -13,8 +13,8 @@
 //                                      hd_pop COMBINATIONAL back (that warp's pair advances one).
 //   deact_*, lch_*                     REGISTERED fwd: opcol's ECALL retirement, the launch face.
 //   bs_clear, rdz_clear, rc_*          COMBINATIONAL back; applied on frozen cycles too.
-//   occupancy, counters, dv_busy_q,    REGISTERED committed state; par_conflict and the
-//   par_conflict, sm_store_path_*      quiescence pin are read live.
+//   occupancy, counters, dv_busy_q,    REGISTERED committed state; par_conflict is read live
+//   par_conflict, sm_store_path_*      in SELECT, the quiescence pin at ELIG.
 //   sb_set_*, tinc/cinc/linc_oh        ACT-rank faces, latched by scoreboard at the ACT edge.
 //   set_prev_*_q                       REGISTERED fwd to instr_buffer.
 //   is_valid_q, is_bundle_q            REGISTERED fwd to opcol; held through a freeze.
@@ -45,7 +45,7 @@
 //   9. `outc` reads ISO_READY_NOT_SELECTED exactly when `elig` is set.
 //   10. The §5.7 gate covers every program-order predecessor of a TMMA/TMEMLD.
 //   11. The §4.9 release fires when a direct count would, gated on the store path draining.
-//   12. The grid plane clears only on the sync node's grant, held across a freeze.
+//   12. The grid plane clears only on the sync node's grant (held across a freeze) or a flush.
 //   13. An INVALID behind its own warp's terminating ECALL raises no fault (§4.8.3).
 //
 // Design note: resources/rtl_units/warp_scheduler.md
@@ -172,7 +172,7 @@ module warp_scheduler #(
 
     // `smem_unit`: FIFO occupancy (unread), its wrapping completion total (a consumed SHLD
     // writeback, an x0 drop, a finished SHST) and the §5.7 store-path quiescence, a function of
-    // that unit's registers alone: read live by the §5.7 RAW gate, sampled by the §4.9 release.
+    // that unit's registers alone: read at ELIG by the §5.7 RAW gate, sampled by the §4.9 release.
     input  logic [$clog2(SMEM_FIFO_DEPTH+1)-1:0]   sm_fifo_size_q,
     input  logic [$clog2(SMEM_FIFO_DEPTH+1):0]     sm_completions_q,
     input  logic                                   sm_store_path_quiescent_q,
@@ -192,7 +192,7 @@ module warp_scheduler #(
 
     // ---- scoreboard write faces out (ACT rank, latched by scoreboard, §8) ---------------
     // Each is per warp, one-hot or zero. `sb_set_reg_w[w]` is meaningful only where `sb_set_oh[w]`
-    // is set. `sb_set_oh` is §8's arming rule minus the x0 term (the scoreboard's) and minus
+    // is set. `sb_set_oh` is §8's arming rule, x0 destinations excluded, minus
     // fully-inactive global loads (suppressed only here). `linc_oh` counts global memory ops and
     // is not mask-suppressed: the op still occupies a coalescer entry.
     output logic [NUM_WARPS-1:0]                   sb_set_oh,
@@ -238,7 +238,7 @@ module warp_scheduler #(
 
     // ---- per-warp issue diagnostics out (REGISTERED forward) -----------------------------
     // `issue_pkg::issue_outcome_e` per warp, observability only. Matches the sim's
-    // `current_diagnostics()` one cycle later: a decision taken on cycle N is reported at edge
+    // `current_diagnostics()` one cycle later: a decision taken in cycle N is readable in cycle
     // N+2.
     output logic [NUM_WARPS-1:0][issue_pkg::OUTCOME_W-1:0] diag_q,
 
@@ -1408,8 +1408,8 @@ module warp_scheduler #(
     assign barrier_scan = barrier_release ? {NUM_WARPS{1'b0}} : barrier_arrived_q;
 
     // ==== Grid-barrier release consumption (§4.9.1): SELECT rank ===============================
-    // No local release: the plane clears only on the sync node's grant. `gbar_rel_pend_q` holds a
-    // grant outside the freeze; the take is inside it, on the first `run` cycle.
+    // No local release: the plane clears on the sync node's grant or a flush. `gbar_rel_pend_q`
+    // holds a grant until the first `run` cycle takes it.
     logic gbar_rel_take;
     assign gbar_rel_take = (gbar_rel_pend_q || gbar_release) && run;
 
@@ -1669,7 +1669,8 @@ module warp_scheduler #(
     // ---- pair planes reduced against the one-hot ---------------------------------------------
     // Reduced once, for both entries of every warp, beside `wr_sel_oh_q`, so the one-hot feeds
     // only these and the ACT rank and each SELECT cone receives two fanout-1 bits. Off the
-    // decision recurrence: they reach the diagnostic chain and (`cb_smem`) the reservation class.
+    // decision recurrence: they reach the diagnostic chain and (`cb_shld`, `cb_smem`) the
+    // reservation class.
     generate
     for (gw = 0; gw < NUM_WARPS; gw++) begin : g_cb_w
         for (gk = 0; gk < int'(FACE_D); gk++) begin : g_cb_e

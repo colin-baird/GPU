@@ -29,7 +29,7 @@
 //   4. arr_taken_raw_q equals the predictor map applied to arr_word_q.
 //   5. A doomed word (fd_valid_q && !fd_live) is never enrolled by decode.
 //   6. A word's arrival writes the PC file at most once.
-//   7. active_q agrees with warp_scheduler's residency plane from a launch onward.
+//   7. active_q agrees with warp_scheduler's residency plane from a launch on, retirements aside.
 //
 // Design note: resources/rtl_units/fetch_unit.md
 module fetch_unit #(
@@ -149,7 +149,7 @@ module fetch_unit #(
     // Committed state
     // =========================================================================
 
-    // The address each warp's next fetch uses; a plain flop so it feeds the address mux directly.
+    // The address each warp's next fetch uses; a plain flop feeding the address mux directly.
     logic [NUM_WARPS-1:0][31:0]           nxt_q;
     // Per-warp eligibility for this cycle, computed last cycle.
     logic [NUM_WARPS-1:0]                 elig_q;

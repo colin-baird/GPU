@@ -24,7 +24,7 @@
 // Invariants:
 //   1. A valid meta head implies its entry's BEATS beats are resident, ahead of later entries'.
 //   2. An entry is counted from its first beat push, not its meta push.
-//   3. Resident beat rows never exceed ENTRIES*BEATS, so neither sub-queue reaches full.
+//   3. The entry gate keeps both sub-queues within capacity: neither is pushed while full.
 //
 // Meta record layout: lsu_agen's META_*_LSB localparams, restated below.
 // Design note: resources/rtl_units/lsu_addr_fifo.md
@@ -221,9 +221,8 @@ module lsu_addr_fifo #(
     end
 
     // ---- sub-queue occupancy this unit does not read --------------------------
-    // The entry accounting bounds both queues inside their capacity (invariant 3), so neither
-    // `full_q` is reachable and nothing steers on `size_q`. Sunk so the lint gate keeps its
-    // unused-signal check everywhere else.
+    // The entry accounting keeps both queues within capacity (invariant 3), so nothing steers
+    // on `full_q` or `size_q`. Sunk so the lint gate keeps its unused-signal check elsewhere.
     logic unused_occupancy_sink;
     assign unused_occupancy_sink = beat_full_q && (|beat_size_q) && (|beat_pushes_q)
                                    && meta_full_q && (|meta_size_q);

@@ -23,7 +23,7 @@
 //     tag[WARP_W-1:0]                      the claiming warp
 //     tag[WARP_W +: ENTRY_W]               the claimed entry
 //     tag[CLIENT_TAG_W-1:WARP_W+ENTRY_W]   zero; read by neither unit
-// Both fill faces carry it: the beats write the row ahead of the completion pulse.
+// Both fill faces carry it: the beats write the row by the completion pulse's cycle.
 //
 // Schedule: a completion visible in cand_q at T is picked at T, read at T+1 and presented on
 // wbr_*_q at T+3 (`LSU_GATHER_WB_REQUEST_CYCLES`); an x0 drop pulses gxd_*_q at T. A claim
@@ -36,11 +36,11 @@
 //   - A fill's beats carry its pulse's tag, run at most one per cycle, end on the pulse's cycle
 //     with wbb_last_q set, serve exactly wb_mask_q's lanes once each, and never interleave
 //     with another fill's beats.
-//   - Every REGISTERED input is a flop output and is low during reset.
+//   - Every REGISTERED input is a decode of flops; each valid is low during reset.
 //
 // Invariants:
 //   1. At most one of cand_q[r] / drop_q[r] is set, and either implies gb_busy_q[r].
-//   2. missing_q[r] == expected_q[r] & ~slot_valid[r]: completion is missing_q emptying.
+//   2. A busy row's missing_q is expected_q & ~filled lanes; completion is missing_q emptying.
 //   3. A row is read only while complete, so no beat writes the row being read.
 //   4. rr_ptr_q advances only on a real writeback's accept, to the winner + 1.
 //   5. At most one row drops per cycle, so gxd_*_q names one warp.
@@ -236,9 +236,8 @@ module lsu_gather_file #(
     logic [ROW_W-1:0] pick_row;
     logic             pick_valid;
 
-    // Bit k is set for k >= rr_ptr_q. Shifting a constant all-ones vector is
-    // the pointer decode written in the file's established `ONE_OH << idx`
-    // idiom; no ordinal is ever compared against a signal.
+    // Bit k is set for k >= rr_ptr_q: the `ONE_OH << idx` idiom on an all-ones
+    // constant, so no ordinal is compared against a signal.
     assign at_or_above = ALL_OH << rr_ptr_q;
     assign above       = cand_q & at_or_above;
     assign pick_valid  = |cand_q;

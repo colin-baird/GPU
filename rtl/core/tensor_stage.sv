@@ -14,9 +14,9 @@
 // Ports:
 //   seq_* in            REGISTERED fwd: tensor_cmd_fe's arrival head. seq_take: COMBINATIONAL
 //                       backward pop, asserted on the cycle an op is admitted.
-//   str_* out           the oldest admitted, unstarted op, show-ahead from flops (admit-queue head
-//                       or same-cycle head bypass). str_take, start_gap: COMBINATIONAL backward in
-//                       from tensor_seq.
+//   str_* out           the oldest admitted, unstarted op, show-ahead: the admit-queue head flops,
+//                       or the admission cone's head bypass. str_take, start_gap: COMBINATIONAL
+//                       backward in from tensor_seq.
 //   {w,a}_rd_* in       COMBINATIONAL index, captured on arrival; {w,a}_rd_data_q REGISTERED out,
 //                       TENSOR_RD_LEAD cycles after the index.
 //   smem_rd_en/_addr    COMBINATIONAL out of registered fill/burst state, and of str_take for a
@@ -66,9 +66,9 @@ module tensor_stage #(
     input  tensor_pkg::tensor_cmd_t                 seq_cmd_q,
     input  logic                                    inflight_full_q,
 
-    // Admitted-op view out (show-ahead from flops: the admit-queue head, or an op admitted into
-    // an empty queue this cycle). str_ready is the start gate; str_ready_next3 is the same gate
-    // TENSOR_RD_LEAD cycles early, which the sequencer's start decision leads on.
+    // Admitted-op view out (show-ahead: the admit-queue head flops, or the combinational head
+    // bypass). str_ready is the start gate; str_ready_next3 is the same gate TENSOR_RD_LEAD
+    // cycles early, which the sequencer's start decision leads on.
     output logic                                    str_valid,
     // The admit queue's head-valid flop alone, without the head bypass; tensor_seq's start_gap
     // reads it so the SMEM request stays a function of committed state.

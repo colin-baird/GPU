@@ -26,9 +26,9 @@
 //     next-state faces. The eligibility model below captures the committed
 //     state at N and states the gate at N+1 as a population count and an
 //     integer compare — it checks the threshold arithmetic, not the
-//     conservation argument behind it, which is stated and proved in the
-//     unit's own header and is exercised end to end by the L1 suite's
-//     enrollment ledger.
+//     conservation argument behind it, which is stated in
+//     resources/rtl_units/fetch_unit.md; the L1 TB drives the decode-side
+//     faces as free pins, so it does not exercise that argument either.
 //   - `arr_taken` / `arr_next_pc` are the arrival rank's verdict on the word
 //     that stood in the fetch register LAST cycle, and stand only for a word
 //     that was live and new there.
@@ -39,8 +39,7 @@
 // and doom, the one registered edge between decision and fetch register,
 // eligibility, residency, resume PCs, and the static prediction map.
 //
-// There is no SymbiYosys tier in this tree yet (rtl/CLAUDE.md's tier 2 lists
-// the property runs as planned), so these properties run under Verilator's
+// No SymbiYosys run consumes this file, so these properties run under Verilator's
 // `--assert` in both X modes with the L1 TB driving them. The `cover`
 // statements below name the states the assertions must actually be reached in;
 // they are the anti-vacuity record for whichever engine consumes this file.
@@ -88,9 +87,9 @@ module fetch_unit_sva
     input logic [31:0]                        arr_next_pc,
 
     // ---- internal state, connected by the bind (not ports of the unit) ----
-    // The round-robin pointer and the priority relation the pick
-    // reads in place of scanning it; the relation is pinned to the pointer
-    // below, so the scan identity can be stated against the pointer alone.
+    // The round-robin pointer, the pick, and the eligibility plane it scans;
+    // the pick is pinned to a scan from the pointer below, so the scan
+    // identity can be stated against the pointer alone.
     input logic [WARP_W-1:0]                  rr_q,
     input logic [NUM_WARPS-1:0]               sel_oh,
     input logic [NUM_WARPS-1:0]               elig_q,
@@ -191,8 +190,8 @@ module fetch_unit_sva
     // The pick reads `pblk_q[w]`, a REDUCTION of "somebody eligible precedes
     // me" that was committed at the previous edge. The model below computes
     // each warp's scan POSITION by rotation and compares positions, which is
-    // the definition §4.2's scan is stated in, and the reduction over it is
-    // then compared against the partials outright — a divergence would make
+    // the definition §4.2's scan is stated in, and the pick is then compared
+    // against the reduction over it outright — a divergence would make
     // the pick answer a scan order the pointer never had.
     logic [NUM_WARPS-1:0][NUM_WARPS-1:0] prio_model;
     always_comb begin

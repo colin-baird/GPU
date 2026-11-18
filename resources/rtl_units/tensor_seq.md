@@ -132,7 +132,8 @@ Named properties are in `rtl/formal/tensor_seq_sva.sv`.
    and a move's never coincide, because a move after a TMMA starts no earlier than the
    TMMA's C, and a TMMA after a move completes `TENSOR_TMMA_LAT` after its own start. The
    descriptor stream and the done stream are checked by `p_desc_tracks_commit`,
-   `p_desc_payload`, `p_done_needs_move`, `p_done_deadline`. The TMMA/move non-coincidence
+   `p_desc_payload`, `p_done_needs_move`; `p_done_deadline` cannot fail, because its age
+   counter saturates at the bound it asserts. The TMMA/move non-coincidence
    is unchecked here (`tensor_drain`'s `p_done_no_merge` asserts it on the drain's input).
 6. **Overlapping move arms are safe.** Two arms in one cycle would mean two equal chain
    points, and the schedule is strictly ordered. Only a `TMEMZ` injects into

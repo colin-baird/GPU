@@ -1,7 +1,7 @@
 // fifo_async: dual-clock FIFO with a show-ahead REGISTERED read-side head, Gray pointers crossed
 // through sync_2ff, and storage in a prim_ram_sdp_dc instance; the tree's way to move a data
 // stream between clock domains (rtl_coding_standard.md § Clocking and reset distribution).
-// Spec: §5.6.2 (the bridge crossings). Sim mirror: the crossing arithmetic in
+// Spec: §5.6.2, §6.7 (the bridge crossings). Sim mirror: the crossing arithmetic in
 // sim/src/timing/hbm_f2.cpp (hbm_cdc_latency_cycles).
 // Deliberately not port-compatible with the single-clock FIFOs, so one cannot be silently
 // substituted at a domain boundary.
@@ -11,17 +11,17 @@
 // Read-domain ports: head_valid_q / head_data_q REGISTERED forward, with no path from the RAM or
 // the crossed pointers; pop COMBINATIONAL backward from the head's consumer. No empty output.
 // Illegal and unguarded: push while full_q; pop while !head_valid_q.
-// Reset: both domains are held in reset together before traffic (spec §6.6); a one-sided
-// reset misaligns the pointer pair and is not detectable here.
+// Reset: both domains are held in reset together before traffic (the CL power-on reset); a
+// one-sided reset misaligns the pointer pair and is not detectable here.
 // Parameters: DEPTH a power of two >= 4 (elaboration-guarded; the Gray full test inverts the
 // top two pointer bits).
 //
 // Invariants:
-// 1. The crossed write pointer feeds only nonempty_q; every wide enable hangs off flops.
+// 1. The crossed write pointer feeds only nonempty_q; every wide enable hangs off flops and pop.
 // 2. nonempty_q may lag but is never optimistic: a read never passes the crossed write image.
 // 3. A read issues only when the bus is empty or its datum is captured the same cycle.
-// 4. Pop-to-next-head is one rd_clk cycle, one entry per cycle while the RAM has data; the
-//    crossing latency is not a contract point.
+// 4. A pop while bus_valid_q shows the next entry the next rd_clk cycle; with nonempty_q held,
+//    pops stream one per cycle. The crossing latency is not a contract point.
 // 5. Strict FIFO order; entries never reorder.
 //
 // Design note: resources/rtl_units/fifo_async.md
@@ -128,7 +128,6 @@ module fifo_async #(
         .q2_q  (wgray_sync)
     );
 
-    // Read issue and head capture come from flops and the consumer's pop only.
     logic cap;
     logic rd_issue;
     assign cap      = bus_valid_q && (!head_valid_q || pop);

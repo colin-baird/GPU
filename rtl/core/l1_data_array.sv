@@ -25,8 +25,8 @@
 //   cmd_stall        COMBINATIONAL out to the controller; a function of cmd_op_q and cmd_row_q.
 //
 // Parameters: BANKED = 1 requires the quarter shape (BEATS == 4, BEAT_LANES == 8,
-// LINE_WORDS == 32); any other shape sets BANKED = 0. Every shape needs BEAT_LANES to divide
-// LANES, LANES == LINE_WORDS, WORD_W == 32 and LINES a power of two. Elaboration guards below.
+// LINE_WORDS == 32); other shapes need BANKED = 0. Guarded: BEAT_LANES divides LANES,
+// LANES == LINE_WORDS, WORD_W == 32, LINES a power of two. Unguarded: a FILL needs BEATS <= 4.
 //
 // Input contracts (unchecked here; the producer owns them):
 //   - `cmd_valid_q` only while `cmd_stall` is low, and low during reset (the array has none).
@@ -152,8 +152,8 @@ module l1_data_array #(
     localparam int unsigned BSEL_W     = $clog2(WORD_BYTES);
     localparam int unsigned ROW_W      = $clog2(LINES);
 
-    // Quarter geometry (§5.3). The quarter count equals the phase count, and a lane's
-    // quarter id is the top QSEL_W bits of its byte offset.
+    // Quarter geometry (§5.3): one quarter per phase, its id the top QSEL_W bits of a lane's
+    // byte offset. QSEL_W = 2 encodes at most four quarters.
     localparam int unsigned QUARTERS      = BEATS;
     localparam int unsigned QSEL_W        = 2;
     localparam int unsigned QUARTER_WORDS = LINE_WORDS / QUARTERS;

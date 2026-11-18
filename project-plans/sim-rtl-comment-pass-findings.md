@@ -36,7 +36,35 @@ Backlog items whose premise or scope was wrong:
 
 - **Spec section 4.6.1 against the tensor stage.** The spec says the section 2.2 row un-permutation is applied "when rows are read out of the staging buffer"; the RTL applies it on the fill write and the read side carries no key. The result is the same; the sentence does not describe the RTL as built.
 
-Design notes: a verification pass over the 25 notes corrected 183 statements and reported 78 false statements that the comment pass had left in source comments; those are corrected in the commit that follows this wave.
+Design notes: a verification pass over the 25 notes corrected 183 statements and reported false statements that the comment pass had left in source comments. A follow-up pass corrected 104 of those statements in 35 files (comments only, proven by `tools/check_comment_only.py`).
+
+## Raised by the source-comment correction pass (2026-11-17)
+
+Reports that turned out to describe the code, a checker or a document, not a comment. Each is one reader's finding, confirmed by a second reader only where it says so; none is fixed.
+
+Code and checkers:
+
+- **`l1_data_array` has an unguarded shape.** `QSEL_W` is fixed at 2 while `QUARTERS = BEATS`, so with `BANKED = 0` and more than four beats the quarter select is multi-hot and a fill overwrites slot p with beat p+4's data. Every elaboration guard accepts that shape; the shipped geometry has four beats. Either a `BEATS <= 4` guard is missing or `QSEL_W` should be `$clog2(QUARTERS)`. The header now states the requirement.
+- **`sfu_unit` needs `GROUPS >= 2`** (`GRP1_OH` depends on it) and no elaboration guard checks it.
+- **`lsu_mem_if` reads a RAM row that may be written the same cycle.** On the accepted last beat of a burst that leaves the write queue empty, the request registers capture the ring head while a same-cycle push may write that slot. The value is never presented, but `prim_ram_mlab`'s stated contract covers captured reads. The wrapper's contract text or the capture needs a decision. (`lsu_coalescer`'s store-word bank has the same pattern; see its section below.)
+- **`cl_gpu_hbm_wrapper`: the host-writable HBM reset is one-sided.** `cfg_hbm_reset` resets the AXI-clock side of the bridge's asynchronous FIFOs while the SM-clock side stays out of reset, which `fifo_async` documents as outside its reset contract.
+- **`tensor_seq_sva`: `p_done_deadline` cannot fail** (its age counter saturates at the limit it is compared against, and resets on any completion), and **`p_no_double_take` fires on two legal identical commands** issued back to back, since the command word has no unique tag.
+- **`tensor_stage_sva`: `a_no_take_while_inflight_full`** checks the unit's own output, so by the file's convention it is a `p_` property.
+
+Simulator against RTL, and the spec:
+
+- **Write-record slot cadence.** `cache.h`'s `L1_WRITE_RECORD_SLOTS` and spec section 5.3.2 give an N+5-cycle hold; the `lsu_l1` design note derives an N+6 recurrence for the RTL. Whether the two differ at odd N (a store-secondary chain at N=5, say) needs a measurement.
+- **Spec section 5.3.2 contradicts itself on `WRITE_BUFFER_FULL`:** one RTL note says it is the transport's `wr_req_stall`, the two-slot paragraph and `lsu_l1.sv` make it the L1's own record-slot occupancy.
+- **The write-request stall means different things on the two sides.** The simulator's `FixedLatencyMemory::next_request_stall()` is a write-burst port hold; the RTL's `wr_req_stall` is write-queue-full. Spec section 5.6 states a one-to-one mapping.
+- **Spec section 2.3.4 says the SFU descriptor file "resets to zero".** In the RTL it is a reset-less RAM that powers up zero and survives `rst_n`, as section 6.6 and the unit header say.
+- **Residency planes differ around a retirement.** The scheduler clears a cycle earlier and only on unfrozen cycles; `fetch_unit` clears on the cluster's registered copy, frozen or not, and ORs launched warps in where the scheduler replaces its plane. The design note describes it; nothing tests the window.
+
+Coverage gaps (for the verification build-out, not for now):
+
+- `fetch_unit`'s eligibility-conservation argument has no check that exercises it: the unit testbench drives decode's faces as free pins, and the cluster testbench runs without `busy_q`.
+- `tb_l1_mshr`'s randomized sweep never drives an allocate and a release of the same line on one cycle.
+- `tb_lsu_addr_fifo`'s composed-pair harness never presents a successor at A+BEATS, the one case where counting entries from the first beat push matters.
+- `tb_mem_port_splitter_directed`'s worst-case test is still named "forty-four beats"; it buffers 76 at the shipped geometry. The name is matched by a mutation arm in `rtl/cmake/soc_f2.cmake`, so renaming it is a three-file change.
 
 ## warp_scheduler
 

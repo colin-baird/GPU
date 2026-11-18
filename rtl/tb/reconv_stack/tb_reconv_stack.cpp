@@ -964,7 +964,7 @@ TEST_CASE("reconv_stack: a JOIN first presented on a FROZEN cycle fires once, "
     // `jn_valid` still stands -- holding the answer is the whole of the ALU's
     // contract here -- but nothing may fire: the top is SPENT now, so a second
     // fire would pop it and lose the entry outright. The answer FIELDS on this
-    // cycle are recomputed from post-update flops and mean nothing (the module
+    // cycle are the held pre-update verdict and mean nothing (the module
     // header says so, and no consumer may read them), so they are deliberately
     // not asserted.
     drv.freeze(false);

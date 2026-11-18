@@ -16,7 +16,7 @@
 //                 qualified only by valid and priority logic; ms_alloc_full, ms_alloc_merge,
 //                 ms_alloc_tail_idx, ms_pay_rd_idx and ms_pay_rd_data are COMBINATIONAL.
 //   ar_* out      REGISTERED forward from the array command rank; ar_cmd_stall (COMBINATIONAL
-//                 backward) drives enables and control pulses only, never an operand path.
+//                 backward) drives enables and pulses; rank operands never depend on it.
 //   ar_payload_beat_q   2:1 of settled sources on the array's grant-relative beat schedule.
 //   sk_*          fill-skid head observation only.
 //   mem_rd_resp_* metadata popped for ids in this cache's range (§5.3.4).
@@ -577,7 +577,7 @@ module lsu_l1 #(
 
     // ---- the rank's load rule ------------------------------------------------
     // The rank reloads on any cycle it is empty or being granted; a refused presentation holds.
-    // ar_cmd_stall drives enables and control pulses only, never an operand path.
+    // ar_cmd_stall gates the load; the loaded value never depends on it.
     logic rank_free;
     logic ld_fill;
     logic ld_pdrain;
@@ -947,9 +947,10 @@ module lsu_l1 #(
 
     // no-reset: the disposition and the response reason are read only while act_valid_q /
     // cmd_done_q (both reset) are set. act_merge_q registers the verdict cycle's same-line
-    // answer, keeping the MSHR's comparators out of the rank's load cone. It can only fall: for
-    // a miss the fall follows an install whose tag write bounces the attempt first (stale_q);
-    // for a resident chaining disposition it is reachable and act_chain_gone bounces.
+    // answer, keeping the MSHR's comparators out of the rank's load cone. ms_alloc_merge can
+    // only fall: for a miss the fall follows an install whose tag write bounces the attempt
+    // first (stale_q); for a resident chaining disposition it is reachable and act_chain_gone
+    // bounces.
     always_ff @(posedge clk) begin
         if (verdict_now) begin
             act_kind_q  <= dz_kind;

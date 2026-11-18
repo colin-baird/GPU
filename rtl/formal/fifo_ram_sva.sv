@@ -9,7 +9,7 @@
 // skid slot, the read bus, or the RAM pointers, so a shared counting bug in
 // the DUT cannot be mirrored here.
 //
-// a_* are ASSUMPTIONS on the driver — the two legality preconditions the
+// a_* are assertions checking the driver — the two legality preconditions the
 // header declares unguarded (no push on full, no pop on empty). p_* are the
 // unit's obligations. c_* are reachability covers proving the interesting
 // antecedents are not vacuous (meaningful under a formal engine; Verilator
@@ -78,7 +78,7 @@ module fifo_ram_sva #(
     assign slot_total = {31'd0, head_valid_q} + {31'd0, skid_valid_q}
                       + {31'd0, bus_valid_q} + {{(32-$clog2(DEPTH+1)){1'b0}}, ram_cnt_q};
 
-    // ---- driver contract (assumptions) -------------------------------------
+    // ---- driver contract ---------------------------------------------------
     a_no_push_on_full: assert property (@(posedge clk) disable iff (!rst_n)
         push |-> !full_q);
     a_no_pop_on_empty: assert property (@(posedge clk) disable iff (!rst_n)
@@ -112,7 +112,7 @@ module fifo_ram_sva #(
     p_slot_accounting: assert property (@(posedge clk) disable iff (!rst_n)
         {{(32-$clog2(DEPTH+1)){1'b0}}, size_q} == slot_total);
 
-    // Corollary of the two above: the head and one of skid/bus are always
+    // Corollary of the properties above: the head and one of skid/bus are always
     // outside the RAM, so the RAM can never hold more than DEPTH-2 rows and
     // its pointers cannot alias.
     p_ram_cnt_bound: assert property (@(posedge clk) disable iff (!rst_n)

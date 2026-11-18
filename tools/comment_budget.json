@@ -13,12 +13,12 @@
   "rtl/common/fifo_async.sv": {
    "header": 27,
    "longest_block": 3,
-   "comment_words": 436
+   "comment_words": 431
   },
   "rtl/common/fifo_mlab.sv": {
    "header": 24,
    "longest_block": 7,
-   "comment_words": 560
+   "comment_words": 556
   },
   "rtl/common/fifo_ram.sv": {
    "header": 24,
@@ -108,7 +108,7 @@
   "rtl/core/gbar_sync_node.sv": {
    "header": 25,
    "longest_block": 6,
-   "comment_words": 433
+   "comment_words": 431
   },
   "rtl/core/gprf_file.sv": {
    "header": 21,
@@ -158,7 +158,7 @@
   "rtl/core/l1_data_array.sv": {
    "header": 48,
    "longest_block": 6,
-   "comment_words": 2986
+   "comment_words": 2985
   },
   "rtl/core/l1_fill_skid.sv": {
    "header": 34,
@@ -168,7 +168,7 @@
   "rtl/core/l1_mshr.sv": {
    "header": 56,
    "longest_block": 6,
-   "comment_words": 2458
+   "comment_words": 2454
   },
   "rtl/core/l1_pin_file.sv": {
    "header": 38,
@@ -193,7 +193,7 @@
   "rtl/core/lsu_addr_fifo.sv": {
    "header": 30,
    "longest_block": 5,
-   "comment_words": 624
+   "comment_words": 620
   },
   "rtl/core/lsu_agen.sv": {
    "header": 41,
@@ -218,7 +218,7 @@
   "rtl/core/lsu_gather_file.sv": {
    "header": 49,
    "longest_block": 6,
-   "comment_words": 1962
+   "comment_words": 1958
   },
   "rtl/core/lsu_l1.sv": {
    "header": 43,
@@ -233,7 +233,7 @@
   "rtl/core/lsu_mem_if.sv": {
    "header": 49,
    "longest_block": 7,
-   "comment_words": 1626
+   "comment_words": 1625
   },
   "rtl/core/lsu_pkg.sv": {
    "header": 13,
@@ -258,7 +258,7 @@
   "rtl/core/mem_port_splitter.sv": {
    "header": 45,
    "longest_block": 6,
-   "comment_words": 1341
+   "comment_words": 1332
   },
   "rtl/core/multiply_unit.sv": {
    "header": 31,
@@ -278,7 +278,7 @@
   "rtl/core/reconv_stack.sv": {
    "header": 37,
    "longest_block": 6,
-   "comment_words": 2220
+   "comment_words": 2217
   },
   "rtl/core/scoreboard.sv": {
    "header": 29,
@@ -328,7 +328,7 @@
   "rtl/core/smem_unit.sv": {
    "header": 49,
    "longest_block": 7,
-   "comment_words": 3042
+   "comment_words": 3036
   },
   "rtl/core/soc_csr.sv": {
    "header": 39,
@@ -353,7 +353,7 @@
   "rtl/core/tensor_core_cluster.sv": {
    "header": 25,
    "longest_block": 5,
-   "comment_words": 899
+   "comment_words": 898
   },
   "rtl/core/tensor_dispatch.sv": {
    "header": 23,
@@ -393,12 +393,12 @@
   "rtl/core/tensor_stage.sv": {
    "header": 46,
    "longest_block": 7,
-   "comment_words": 2691
+   "comment_words": 2687
   },
   "rtl/core/warp_scheduler.sv": {
    "header": 51,
    "longest_block": 6,
-   "comment_words": 7214
+   "comment_words": 7213
   },
   "rtl/core/wb_arbiter.sv": {
    "header": 30,

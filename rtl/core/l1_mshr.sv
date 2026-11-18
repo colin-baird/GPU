@@ -152,7 +152,7 @@ module l1_mshr #(
     input  logic [$clog2(PAY_COLS)-1:0]             pay_rd_beat,
 
     // Payload column read out. COMBINATIONAL forward: the asynchronous LUTRAM read of
-    // pay_rd_*, captured by the consumer's flop the same cycle; it adds no cycle.
+    // pay_rd_*, written into `l1_data_array`'s payload store the same cycle.
     output logic [PAY_BEAT_W-1:0]                   pay_rd_data,
 
     // Status out (REGISTERED forward). `fill_ready_q[i]` = entry i's line has been fully

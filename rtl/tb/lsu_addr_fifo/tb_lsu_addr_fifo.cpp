@@ -19,14 +19,13 @@
 //     unload is built on and the only one no sub-module can check.
 //   - THE ENTRY ACCOUNTING. `entry_count_q` counts from an entry's FIRST beat
 //     push to its META pop, and `entry_free_q` is that count against ENTRIES,
-//     registered so it is exact on the cycle the producer reads it. The
-//     off-by-one this exists to avoid is a producer that accepts its next
-//     operation on the same cycle its previous meta lands — which is exactly
-//     the composed pair's steady state, so the pair section below is where the
-//     accounting is really tested.
+//     registered so it is exact on the cycle the producer reads it. Counting
+//     from the first beat covers `lsu_agen` accepting its next operation on its
+//     drain cycle, one cycle before its previous meta push; the pair section
+//     below presents successors later than that, so it does not reach the case.
 //   - THE META FIELD UNPACKING against `lsu_agen`'s packing.
 //
-// THE REFERENCE is a deque of entries, each {BEATS beat records, meta record},
+// THE REFERENCE is a deque of beat records and a deque of meta records,
 // written from the two module headers and spec §5.1 — never from observed DUT
 // behavior. Two clauses cover the heads: a push accepted on cycle T is visible
 // at the head from T+1, and a pop on cycle T retires the head from T+1 with the
@@ -298,7 +297,7 @@ void idle(Fifo& f, const std::string& label) {
 }
 
 // Pushes one whole entry: BEATS beat records on consecutive cycles, the meta
-// sharing the LAST beat's cycle. `pops` optionally runs alongside.
+// sharing the LAST beat's cycle.
 void push_entry(Fifo& f, uint32_t tag, const Meta& meta, const std::string& label) {
     for (uint32_t k = 0; k < kBeats; k++) {
         f.idle_inputs();
@@ -362,14 +361,14 @@ TEST_CASE("lsu_addr_fifo: reset clears a loaded FIFO and the accounting with it"
 TEST_CASE("lsu_addr_fifo: a visible meta head implies its BEATS beats are queued",
           "[rtl][lsu_addr_fifo]") {
     Fifo f;
-    // Two entries pushed back to back. The moment the FIRST meta becomes
-    // visible, the consumer pops BEATS beats with NO valid check — exactly what
+    // Two entries pushed back to back. With the FIRST meta visible, the
+    // consumer pops BEATS beats with NO valid check — exactly what
     // the coalescer's unload does — and every one must be the right beat of the
     // right entry, in order, with no bubble.
     push_entry(f, 3u, make_meta(3u), "entry A");
     push_entry(f, 4u, make_meta(4u), "entry B");
 
-    // Find the cycle the first meta head appears.
+    // Entry A's meta is the head by now.
     f.idle_inputs();
     f.present();
     FIFO_CHECK(f.dut.mh_valid_q != 0,
@@ -663,10 +662,10 @@ TEST_CASE("lsu_addr_fifo: randomized entry traffic against the reference queues"
 // forward, `entry_free_q` back), so copying flop outputs to flop inputs once
 // per cycle, with the clock low, IS the wire.
 //
-// This is where the entry accounting is really under test. `lsu_agen` accepts
-// its next operation on the SAME cycle its previous meta lands, so a FIFO that
-// counted entries on the meta push would report a free slot that a walk has
-// already claimed, and the fifth entry would overrun a four-entry queue.
+// `lsu_agen` may accept its next operation on its drain cycle, one cycle before
+// its previous meta push, where a FIFO counting entries on the meta push would
+// report a slot a walk has already claimed. This harness presents each
+// successor two cycles after the drain cycle, so it does not exercise that case.
 // ===========================================================================
 namespace {
 
@@ -838,9 +837,9 @@ TEST_CASE("lsu_agen + lsu_addr_fifo: entries arrive intact and the queue never "
             program.push_back(make_pair_op(rng, seed * 50u + i));
         }
 
-        // Producer state. `hold_age` is -1 while the AGEN is presentable, 0 on
-        // the presentation cycle, and counts up while the operand fields must
-        // stay held; the fields are released the cycle busy_q falls, and
+        // Producer state. `hold_age` is -1 while the harness may present, 0 on
+        // the presentation cycle, and counts up while the operand fields are
+        // held; they are held through the first cycle busy_q reads low, and
         // poisoned on every cycle outside that window.
         size_t next_op = 0;
         int hold_age = -1;

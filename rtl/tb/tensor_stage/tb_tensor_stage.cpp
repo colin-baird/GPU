@@ -15,7 +15,7 @@
 //   SLOTS=2 ADMIT_DEPTH=12  the shipped defaults (spec 4.6.1's
 //                           tensor_stage_pair_slots)
 //   SLOTS=4 ADMIT_DEPTH=10  a wider slot pool at the MINIMUM admit depth the
-//                           header's sizing note permits (FILL_READS + 2), so
+//                           header's Parameters bound permits (FILL_READS + 2), so
 //                           both the round-robin wrap and the queue boundary
 //                           are reached
 //

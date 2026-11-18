@@ -135,10 +135,10 @@ module tensor_core_cluster #(
                                                    : FILL_W;
 
     // ---- taken-but-not-completed sizing (invariant 5) ----------------------
-    // tensor_cmd_fe's in-flight population is at most ADMIT_DEPTH admitted-but-not-started ops
-    // plus the TMMA starts a [S, S + TENSOR_TMMA_LAT) window holds at one per DIM cycles (moves
-    // complete within a few cycles and add nothing). inflight_full_q gates admission, so a
-    // binding depth would silently shift cycle counts from the sim's; hence a margin of 4.
+    // tensor_cmd_fe's in-flight population is at most ADMIT_DEPTH admit-queue ops, the TMMA
+    // starts a [S, S + TENSOR_TMMA_LAT) window holds at one per DIM cycles, and the TMEMZs taken
+    // in their commit lead (at most TENSOR_RD_LEAD, inside the margin of 4). inflight_full_q
+    // gates admission, so a binding depth would silently shift cycle counts from the sim's.
     localparam int unsigned INFLIGHT_STARTED =
         tensor_pkg::TENSOR_TMMA_LAT / DIM + 1;
     localparam int unsigned INFLIGHT_DEPTH = ADMIT_DEPTH + INFLIGHT_STARTED + 4;

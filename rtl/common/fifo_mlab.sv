@@ -6,13 +6,13 @@
 // (here and in fifo_reg) is physical only; a re-point to fifo_ram drops it.
 //
 // Ports: push / push_data REGISTERED forward in. head_valid_q / head_data_q and the occupancy
-// outputs REGISTERED forward. pop COMBINATIONAL backward from the head's consumer; it reaches
-// only the head-capture enable. stall COMBINATIONAL backward (the writeback-stall freeze): a
-// stalled cycle changes no register and writes no ring entry.
+// outputs REGISTERED forward. pop COMBINATIONAL backward from the head's consumer; in the head
+// data path it reaches only the capture enable. stall COMBINATIONAL backward (the writeback-stall
+// freeze): a stalled cycle changes no register and writes no ring entry.
 // Illegal and unguarded, so the producer makes both structurally impossible: push while
 // full_q (even with a same-cycle pop), and pop while !head_valid_q.
-// Parameters: DEPTH a power of two in 2..32, since the pointers wrap by truncation (a deeper
-// queue uses fifo_ram); 1 <= EN_REPL <= WIDTH. Both elaboration-guarded.
+// Parameters: DEPTH a power of two (the pointers wrap by truncation) in 2..32 (one 32-row
+// prim_ram_mlab bank; a deeper queue uses fifo_ram); 1 <= EN_REPL <= WIDTH. Both guarded.
 //
 // Invariants:
 // 1. Push to an empty FIFO shows at the head the next cycle; pop at occupancy >= 2 shows the
@@ -69,8 +69,7 @@ module fifo_mlab #(
     localparam int WIDTH_I = WIDTH;
     localparam int REPL_I  = EN_REPL;
 
-    // Static asserts: DEPTH is a power of two in 2..32; every EN_REPL band owns at least
-    // one bit.
+    // Static asserts on DEPTH and EN_REPL (see header).
     generate
     if (DEPTH < 2 || DEPTH > 32 || (DEPTH & (DEPTH - 1)) != 0) begin : g_depth_guard
         fifo_mlab_depth_must_be_a_power_of_two_between_two_and_thirty_two

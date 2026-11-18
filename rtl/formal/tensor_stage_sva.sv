@@ -1,6 +1,6 @@
 // tensor_stage_sva — bound-in checker for tensor_stage (rtl/formal: never
 // synthesized; attached by tensor_stage_bind.sv, which is added only to the
-// Verilated TB sources and to future SymbiYosys file lists).
+// Verilated TB sources).
 //
 // The checker re-derives the streamer's whole SMEM-facing behavior from the
 // ADMIT STREAM alone — `seq_take` plus the command it took — and compares it to
@@ -29,17 +29,17 @@
 // with FILL_LEN at the end of F and the gate opens one cycle later than a fill
 // with no split would have opened it.
 //
-// a_* are ASSUMPTIONS on the drivers (the interface legality the unit's header
-// declares undefined and deliberately leaves unguarded); p_* are the unit's
-// obligations; c_* are reachability covers proving the stimulus that ran
-// actually visited the corners the properties are aimed at.
+// a_* are ASSUMPTIONS on the drivers (interface legality the unit leaves
+// unguarded), except a_no_take_while_inflight_full, which checks the unit's
+// own seq_take; p_* are the unit's obligations; c_* are reachability covers
+// proving the stimulus that ran visited the corners the properties aim at.
 module tensor_stage_sva #(
     parameter int unsigned SLOTS       = 2,
     parameter int unsigned DIM         = 16,
     parameter int unsigned BANKS       = 16,
     parameter int unsigned ADMIT_DEPTH = 12,
     // The unit's §4.7 freeze replica count: one per tile store plus one for
-    // its control state (tensor_stage.sv's FREEZE map).
+    // its control state (tensor_stage.sv's §4.7 freeze replica map).
     parameter int unsigned TS_STALL_REPL = 2 * SLOTS + 1
 ) (
     input logic                                    clk,
@@ -98,13 +98,12 @@ module tensor_stage_sva #(
 
     localparam logic [31:0] SLOTS_W = SLOTS[31:0];
 
-    // THE FREEZE IS A REPLICA VECTOR. `stall` arrives as one copy per tile
-    // store plus one for the control state (tensor_stage.sv's FREEZE map),
-    // every bit carrying the same registered level, so every property below is
-    // stated on that level. That the copies agree is asserted rather than
-    // assumed: a driver that froze the buffer and released the fill engine
-    // would leave every property here holding on the half it froze while the
-    // staged tiles silently took the wrong rows.
+    // THE FREEZE IS A REPLICA VECTOR: one `stall` copy per tile store plus one
+    // for the control state (tensor_stage.sv's §4.7 freeze replica map), all
+    // carrying the same registered level, on which every property is stated.
+    // That the copies agree is asserted, not assumed: a driver that froze the
+    // buffer and released the fill engine would leave every property holding
+    // on the half it froze while the staged tiles took the wrong rows.
     logic stall_level;
     assign stall_level = stall[0];
 
@@ -402,8 +401,9 @@ module tensor_stage_sva #(
     // reading under could be released beneath it.
     p_request_while_filling: assert property (@(posedge clk) disable iff (!rst_n)
         sh_run |-> smem_req);
-    // A TMMA is admitted only with the grant COMMITTED (the header's taken-when
-    // rule); TMEMLD and TMEMZ are admitted without it.
+    // A TMMA is admitted only with the grant COMMITTED (Contract in
+    // resources/rtl_units/tensor_stage.md); TMEMLD and TMEMZ are admitted
+    // without it.
     p_tmma_admit_needs_grant: assert property (@(posedge clk) disable iff (!rst_n)
         fill_decide_now |-> smem_owned_q);
 
@@ -458,8 +458,8 @@ module tensor_stage_sva #(
         seq_valid_q && (seq_cmd_q.op == tensor_pkg::TENSOR_OP_TMMA) &&
         str_valid && (str_cmd.op == tensor_pkg::TENSOR_OP_TMEMLD) && !seq_take);
 
-    // Referenced only for the assumption above; kept named so the intent is
-    // legible rather than inlined into one property.
+    // Signals, or the parts of them, that no property reads, sunk here for
+    // the UNUSEDSIGNAL lint.
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused_sva;
     assign unused_sva = is_tmemld_arr | (|{str_a_slot, a_rd_slot, a_rd_row,

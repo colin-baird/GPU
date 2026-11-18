@@ -122,7 +122,7 @@ module sm_top #(
     // §4.9.1's SM-local ready: every resident warp parked on the grid plane AND
     // `gbar_drained`. `all_inactive` is not a term (a parked warp is resident).
     // Monotone until release; its one fall follows `gbar_all_arrived_q`'s low
-    // the cycle after a grant.
+    // after the scheduler takes the grant.
     output logic                                   gbar_ready_q,
 
     // ---- drain out (REGISTERED forward) -----------------------------------
@@ -131,8 +131,8 @@ module sm_top #(
     output logic                                   gbar_drained_q,
 
     // ---- release in (REGISTERED forward, one cycle wide) ------------------
-    // The sync node's grant: the scheduler's plane clear and the L1 flash
-    // invalidate, one event on the same edge (§4.9.1). Standalone,
+    // The sync node's grant: L1 flash invalidate on its edge, plane clear
+    // on the scheduler's first `run` cycle (§4.9.1). Standalone,
     // `SmTopHarness` plays `gbar_sync_node` at num_sms == 1.
     input  logic                                   gbar_release,
 
@@ -811,7 +811,7 @@ module sm_top #(
     ) u_mem (
         .clk                    (clk),
         .rst_n                  (rst_n),
-        // §4.9.1: the same edge as the scheduler's plane clear.
+        // §4.9.1: the grant edge, not the scheduler's held take.
         .flash_inv              (gbar_release),
         .cp_stall               (wb_stall_repl_q[stall_idx(WB_STALL_COPY)]),
         .cp_acc_valid_q         (cp_acc_valid_q),

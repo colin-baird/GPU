@@ -14,8 +14,8 @@
 // takes at max(head-visible, S - TENSOR_RD_LEAD); a TMEMLD commits and takes at S.
 //
 // Ports:
-//   str_*  REGISTERED forward, show-ahead: tensor_stage's oldest admitted, unstarted op;
-//     str_ready_next3 is the start gate TENSOR_RD_LEAD cycles early.
+//   str_*  tensor_stage's oldest admitted, unstarted op, show-ahead from flops but for
+//     str_valid's head-bypass term; str_ready_next3 is the start gate RD_LEAD cycles early.
 //   str_take  COMBINATIONAL backward to tensor_stage: pops the head on the op's take cycle.
 //   smem_owned_q  REGISTERED forward: the committed scratchpad grant, gating a TMEMLD take.
 //   {w,a}_rd_en/_slot/_row  COMBINATIONAL forward to tensor_stage's index-capture flops;
@@ -24,7 +24,7 @@
 //     order, at most one per cycle, on P = commit + 1; desc_done_q is a separate pulse on
 //     a move's chain point C.
 //   start_gap  COMBINATIONAL backward level to tensor_stage's scratchpad request: high on
-//     [take, S] of a TMMA or TMEMZ.
+//     [take, S] of a TMMA or TMEMZ, from take + 1 for a TMEMZ on the head bypass.
 //   stall  REGISTERED backward global writeback freeze (§4.7), high on the frozen cycle;
 //     enables every register and gates str_take and the read enables.
 //
@@ -41,8 +41,8 @@
 //
 // Design note: resources/rtl_units/tensor_seq.md
 //
-// Package references are fully qualified in the port list and aliased via localparam in the
-// body; no import form survives the yosys default frontend (rtl_coding_standard.md § Imports).
+// Package references are qualified in the port list and aliased via localparam in the body
+// (rtl_coding_standard.md § Imports).
 module tensor_seq #(
     // Tile-pair slots: spec §4.6.1's tensor_stage_pair_slots. Must be >= 2,
     // and must match the tensor_stage instance this unit indexes.
@@ -53,8 +53,8 @@ module tensor_seq #(
     input  logic                                    clk,
     input  logic                                    rst_n,
 
-    // Admitted-op view in (REGISTERED forward, show-ahead). UNUSEDSIGNAL waiver: of the
-    // whole command record this unit reads the class and the descriptor fields; the operand
+    // Admitted-op view in (show-ahead; str_valid as in the header). UNUSEDSIGNAL waiver: of
+    // the command record this unit reads the class and the descriptor fields; the operand
     // bases are tensor_stage's.
     /* verilator lint_off UNUSEDSIGNAL */
     input  logic                                    str_valid,
@@ -109,8 +109,8 @@ module tensor_seq #(
     // for a TMMA or TMEMLD, the commit for a TMEMZ (up to TENSOR_RD_LEAD cycles before S).
     output logic                                    str_take,
 
-    // Start-cursor gap (COMBINATIONAL backward, to tensor_stage's scratchpad request): high
-    // on [take, S], so tensor_stage keys its "TMEMLD next to start" clause on start order.
+    // Start-cursor gap (COMBINATIONAL backward, to tensor_stage's scratchpad request; window
+    // in the header), so tensor_stage keys its "TMEMLD next to start" clause on start order.
     output logic                                    start_gap,
 
     // Global freeze (REGISTERED backward), high on the frozen cycle.
@@ -307,8 +307,8 @@ module tensor_seq #(
     assign a_rd_slot = a_slot_q;
     assign a_rd_row  = a_beat_q;
 
-    // The read ports are driven for beat cycles alone, so their registered returns are the
-    // array beats, valid and data from the same flop stage.
+    // The read ports are driven on beat cycles alone, so their registered returns are the
+    // array beats.
     assign w_row_valid_q = w_rd_valid_q;
     assign w_row_data_q  = w_rd_data_q;
     assign a_row_valid_q = a_rd_valid_q;
@@ -334,8 +334,8 @@ module tensor_seq #(
     end
     endgenerate
 
-    // A TMEMLD arms LD_LAG cycles after its commit, on its own chain: done_pipe_q also
-    // drives start_gap, which must stay low across the burst or the request would drop.
+    // A TMEMLD arms LD_LAG cycles after its commit, on its own chain, so done_pipe_q and the
+    // start_gap it drives carry TMEMZ arms only (invariant 6).
     logic ld_commit;
     logic ld_arm;
     assign ld_commit = move_commit && cand_tmemld;
@@ -367,8 +367,8 @@ module tensor_seq #(
 
     // ---- the start-cursor gap ---------------------------------------------
     // High on [take, S] inclusive: the model's start cursor reports a started op only from
-    // S + 1. TMMA: {S} = tmma_take. TMEMZ committed at X = S - r: the commit term covers X,
-    // |done_pipe_q covers [X+1, S]. TMEMLD: never, since its own S must keep the request up.
+    // S + 1. TMMA: {S} = tmma_take. TMEMZ committed at X = S - r: the commit term covers a
+    // queued X, |done_pipe_q [X+1, S]. TMEMLD: never, since its own S must keep the request up.
     // A level with no tick_en term; its inputs hold through a freeze.
     // Design note: resources/rtl_units/tensor_seq.md, Why this shape.
     assign start_gap = tmma_take

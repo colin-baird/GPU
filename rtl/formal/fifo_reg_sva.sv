@@ -8,7 +8,7 @@
 // head/skid/bus/RAM path). The occupancy and push-count models are again
 // INDEPENDENT re-derivations from the handshake alone.
 //
-// a_* are ASSUMPTIONS on the driver (no push on full, no pop on empty); p_* are
+// a_* are assertions checking the driver (no push on full, no pop on empty); p_* are
 // the unit's obligations; c_* are reachability covers.
 module fifo_reg_sva #(
     parameter int unsigned WIDTH = 32,
@@ -58,7 +58,7 @@ module fifo_reg_sva #(
         end
     end
 
-    // ---- driver contract (assumptions) -------------------------------------
+    // ---- driver contract ---------------------------------------------------
     a_no_push_on_full: assert property (@(posedge clk) disable iff (!rst_n)
         push |-> !full_q);
     a_no_pop_on_empty: assert property (@(posedge clk) disable iff (!rst_n)

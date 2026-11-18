@@ -39,8 +39,8 @@
 // beat parks and the stop rises the cycle after; the parked beat is admitted
 // the cycle its channel frees and the stop falls the cycle after that), the
 // admission gate walked to its bound with reads still flowing past it, and the
-// guaranteed-accept worst case (44 beats buffered on one channel behind an
-// older ticket).
+// guaranteed-accept worst case (every younger read's beats buffered on one
+// channel behind an older ticket).
 #pragma once
 
 #include "catch.hpp"
@@ -1039,7 +1039,7 @@ void scenario_write_gate_bound() {
 // EVERY outstanding read landing on that channel while an older ticket waits
 // elsewhere". This is that case, exactly: one read to a channel whose slave
 // withholds, then MAX_READ_IDS-1 reads to one other channel, ALL of whose beats
-// come back — 44 beats buffered in one FIFO with nothing popped — and then the
+// come back — all buffered in one FIFO with nothing popped — and then the
 // release. No beat may be lost and issue order must survive it.
 // =========================================================================
 template <typename Dut, int NCH>
@@ -1061,8 +1061,8 @@ void scenario_worst_case_fill() {
     }
     REQUIRE(b.ch_reads[1].size() == static_cast<size_t>(kMaxReadIds - 1));
 
-    // Every beat of all eleven younger reads returns while the head ticket
-    // pends: 44 beats into one FIFO, none of which may be presented.
+    // Every beat of every younger read returns while the head ticket pends:
+    // all into one FIFO, none of which may be presented.
     const int younger_beats = static_cast<int>(kMaxReadIds - 1) * kBeats;
     for (int i = 0; i < younger_beats; i++) {
         b.return_beat(1);
@@ -1076,8 +1076,8 @@ void scenario_worst_case_fill() {
     CHECK(b.presented_beats == 0u);
     CHECK_FALSE(b.last.idle);
 
-    // Release the head. Every one of the 48 beats is presented, in issue order,
-    // and the buffered 44 come out back to back once the head's line is done.
+    // Release the head. Every beat of every read is presented, in issue order,
+    // and the buffered ones come out back to back once the head's line is done.
     for (int i = 0; i < kBeats; i++) {
         b.return_beat(0);
         b.tick();

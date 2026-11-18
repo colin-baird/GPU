@@ -56,6 +56,11 @@ by byte-identical benchmark output in an isolated build, then by the gate:
   in the findings file: RS-07, RS-33, RS-37, SS-02, SS-10, SS-11, SS-14,
   SS-32, SB-06, and the rename half of RS-35.
 
+Source-comment corrections (2026-11-17): the design-note verification
+reported statements in source comments that the code contradicts; 104 of
+them are corrected in 35 files, proven comment-only. What those reports
+found in the code itself is in the findings file.
+
 Line numbers below are from before the comment pass (commit `983dba63`); use
 `git show 983dba63:<path>` to see what an anchor pointed at. Points the pass
 could not settle are in `project-plans/sim-rtl-comment-pass-findings.md`.

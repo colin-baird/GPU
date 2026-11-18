@@ -173,7 +173,7 @@ module mem_port_splitter #(
     end
     if (BAD_BF_DEPTH != 0) begin : g_bf_depth_guard
         // The response path has no backpressure, so each channel's beat FIFO
-        // must hold the full outstanding-read ceiling.
+        // holds the outstanding-read ceiling, which bounds its fill.
         $error("mem_port_splitter: RESP_FIFO_LINES must be >= MAX_READ_IDS");
     end
     if (BAD_WR_MAX != 0) begin : g_wr_max_guard
@@ -225,9 +225,8 @@ module mem_port_splitter #(
     assign bh_data  = in_valid_q ? in_data_q  : up_writedata;
     assign bh_be    = in_valid_q ? in_be_q    : up_byteenable;
 
-    // The channel-select field of the beat at hand. At NUM_CHANNELS = 1 the
-    // decode is a constant, which is what keeps the degenerate build's logic
-    // identical in shape.
+    // The channel-select field of the beat at hand; a constant at
+    // NUM_CHANNELS = 1.
     logic [CH_W-1:0] bh_ch;
     generate
     if (NUM_CHANNELS > 1) begin : g_ch_decode
@@ -311,9 +310,9 @@ module mem_port_splitter #(
     generate
     for (gc = 0; gc < NUM_CHANNELS; gc++) begin : g_channel
         // Command outputs: pure functions of skid state that advances only on
-        // acceptance. Outside a write the data lane parks at zero and the
-        // enables at all ones, both constants, exactly as mem_bus_wrapper's
-        // idle command face does.
+        // acceptance. From reset or a read's load to the next write's, the data
+        // lane is zero and the enables all ones; otherwise they show the last
+        // write beat.
         assign ch_read[gc]       = sk_valid_q[gc] && !sk_write_q[gc];
         assign ch_write[gc]      = sk_valid_q[gc] &&  sk_write_q[gc];
         assign ch_address[gc]    = sk_addr_q[gc];

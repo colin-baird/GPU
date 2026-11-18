@@ -17,7 +17,7 @@
 //   rdr_busy     in, COMBINATIONAL: `alu_unit` drives its own redirect this cycle.
 //   mask_q       out, REGISTERED forward to the scheduler (§4.3, §8).
 //   rc_hold, rc_clear  out, COMBINATIONAL backward: shadow-clear veto and late clear.
-//   rdr_*        out, REGISTERED forward (§4.2): a walk's redirect, from a per-warp slot.
+//   rdr_*        out, COMBINATIONAL (§4.2): a walk's redirect slot, valid masked by rdr_busy.
 //   pn_*         out, COMBINATIONAL during EX3: the 0x5/0x6 panic face.
 //
 // Parameters: DEPTH is a power of two with 4 <= DEPTH <= 1 << dispatch_pkg::JOIN_N_W.
@@ -94,7 +94,7 @@ module reconv_stack #(
 
     // ---- redirect-channel claim in (COMBINATIONAL, the EX3 cycle, §4.2) ---
     // High exactly when `alu_unit` drives its own `rdr_*`; a pending slot holds
-    // while it stands. It reaches only the slots' present and clear.
+    // while it stands. It reaches only the slot grant: `rdr_valid`, slot clear, `rc_*`.
     input  logic                                   rdr_busy,
 
     // ---- per-warp active mask out (REGISTERED forward, §4.3) -------------
@@ -102,16 +102,17 @@ module reconv_stack #(
 
     // ---- shadow-clear control out (COMBINATIONAL backward, §4.3) ----------
     // `rc_hold`: this warp owes drain work beyond this cycle, so its shadow must not
-    // clear. `rc_clear`: the late clear on the cycle the drain finishes. The
-    // scheduler applies `((bs_clear | rdz_clear) & ~rc_hold) | rc_clear`; a veto
-    // alone would swallow the ALU's only clear on its drain-busy fallback.
+    // clear. `rc_clear`: the late clear on the cycle the drain finishes. With the
+    // redirected warp folded in (`sm_outer_cluster`), the scheduler applies
+    // `((bs_clear | rdz_clear) & ~rc_hold) | rc_clear`; a veto alone would
+    // swallow the ALU's only clear on its drain-busy fallback.
     output logic [NUM_WARPS-1:0]                   rc_hold,
     output logic [NUM_WARPS-1:0]                   rc_clear,
 
-    // ---- deep-drain redirect out (REGISTERED forward, §4.2) ---------------
+    // ---- deep-drain redirect out (COMBINATIONAL, §4.2) --------------------
     // From the per-warp slot that a >= 2-entry walk's switch-ending final pop loads;
-    // a flop bank qualified by `!rdr_busy`. Never high with `rdr_busy` and never for
-    // two warps, so the composition ORs it with `alu_unit`'s face.
+    // `rdr_valid` is masked by `rdr_busy`, so never high with it nor for two warps;
+    // the composition muxes `alu_unit`'s face first.
     output logic                                   rdr_valid,
     output logic [dispatch_pkg::WARP_W-1:0]        rdr_warp,
     output logic [31:0]                            rdr_target,
@@ -574,7 +575,7 @@ module reconv_stack #(
 
     // §2.6: `armed_rpc.addr = pc + sext(B-imm)`. `decode_unit` has already
     // sign-extended the B-immediate into the entry's 32-bit `imm`, so the
-    // extension is not repeated here — this is an ordinary 32-bit add.
+    // extension is not repeated here.
     logic [31:0] ar_addr;
     assign ar_addr = ar_pc + ar_imm;
 

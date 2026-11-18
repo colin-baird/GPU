@@ -36,7 +36,7 @@
 //      higher phase's datum (spec §5.7 duplicate-store rule).
 //   4. A head SHLD does not pop while strm_owned_q || strm_acquire; a head SHST does not
 //      pop while eng_owned_q || eng_acquire.
-//   5. Every term on a bank enable or a network input is a flop, never the residual fold.
+//   5. No bank enable or network input reads the residual fold.
 //   6. completions_q increments exactly where busy_q frees.
 //   7. A presented store record lands on the bank ports WNET_LAT cycles later; wr_pipe_q
 //      covers that flight for store_path_quiescent_q.
@@ -996,7 +996,7 @@ module smem_unit #(
 
     // no-reset: the pending entry is consumed only under busy_q / residual_q /
     // cap_valid_q, all of which reset, and the two pop-registered issue bits
-    // only under just_popped_q (reset).
+    // only under fast_any_issue (pop_phase_q, reset).
     always_ff @(posedge clk) begin
         if (fifo_pop) begin
             pend_is_load_q    <= head_entry.is_load;

@@ -1,9 +1,8 @@
 // tb_l1_mshr — SMOKE coverage for rtl/core/l1_mshr.sv, the L1 data cache's
 // miss-status holding registers (spec §5.3.1: allocation, same-line merging,
 // dependent chains, the registered-file rule; §5.3.4: the per-id fill receipt
-// and the copy-engine id range). The unit is standalone — no cache controller
-// instantiates it — and its exploration window is open, so per rtl/CLAUDE.md
-// § Test-authoring timing this is the mechanical smoke gate rather than a
+// and the copy-engine id range). The unit's exploration window is open, so per
+// rtl/CLAUDE.md § Test-authoring timing this is the mechanical smoke gate rather than a
 // directed L1 suite: a randomized command sweep against a small self-contained
 // reference model, plus directed cases for each lifecycle and each cycle-
 // contract claim the module header pins. The adversarial ladder — SVA,
@@ -12,9 +11,9 @@
 //
 // THERE IS NO DATA PLANE. The file holds no line and returns no line: the
 // entry-read port publishes METADATA ONLY, and the transport face is a beat
-// PRESENTATION carrying an id and a beat index and nothing else. Everything
-// below that used to compare a fetched line compares a receipt bit instead —
-// which is why the beat cases carry so much negative space: a receipt set one
+// PRESENTATION carrying an id and a beat index and nothing else. Where a file
+// with data would compare a fetched line, the cases below compare a receipt
+// bit — which is why the beat cases carry so much negative space: a receipt set one
 // beat early is invisible to any test that only drives a whole line and looks
 // at the end state.
 //
@@ -976,8 +975,7 @@ TEST_CASE("l1_mshr: the fill receipt is unconditional, sticky, and cleared by "
     // simultaneously allocating (a fourth line, into the last free slot),
     // releasing (id 0, whose own drain has completed) and serving an entry
     // read. Nothing the controller is doing may delay or refuse it. The
-    // allocate and the release name different LINES, as the input contract
-    // requires.
+    // allocate and the release name different LINES.
     In busy = beat_in(2u, kLastBeat);
     busy.alloc = true;
     busy.alloc_line = 0x603u;
@@ -1422,11 +1420,10 @@ TEST_CASE("l1_mshr: randomized command sweep", "[rtl][l1_mshr]") {
         // line is drawn from the pool so the same-line scan fires often.
         if (pay_left == 0 && !u.ref.full() && (rng() % 3u) != 0u) {
             const uint32_t l = line_pool[rng() % line_pool.size()];
-            // The `find_chain_tail` invariant: an allocate and a release never
-            // name the same LINE on one cycle. The sweep honors it rather than
-            // violating it — the discharge is upstream (every release is a
-            // drain completion on a resident, pinned line, which hits), not
-            // here.
+            // The sweep never presents an allocate and a release of the same
+            // LINE on one cycle: the release below is dropped when it would.
+            // The input contracts permit it (header invariant 7 covers a link
+            // onto the releasing tail); this sweep leaves it out.
             in = alloc_in(l, (rng() % 2u) == 0u,
                           static_cast<uint32_t>(t) + 1000u);
             allocs++;

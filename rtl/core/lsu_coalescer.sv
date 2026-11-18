@@ -19,8 +19,8 @@
 //   gcl_*_q            REGISTERED forward, one-cycle claim per live-lane load entry.
 //   gb_busy_q          REGISTERED forward from lsu_gather_file, bit w*ENTRIES+e; shows a
 //                      claim from the cycle after gcl_valid_q.
-//   cmd_*_q            REGISTERED forward §5.3.3 command slot: seat-steered 2:1 of slot
-//                      registers. Valid falls at acceptance+1; fields hold to the outcome.
+//   cmd_*_q            REGISTERED forward §5.3.3 command slot: a valid flop and slot registers,
+//                      most seat-steered. Valid falls at acceptance+1; fields hold to the outcome.
 //   cmd_wbeat_q        REGISTERED forward: async LUTRAM read at a registered address.
 //   cmd_stall          COMBINATIONAL backward from lsu_l1; acceptance = valid && !stall.
 //   cmd_dtake          COMBINATIONAL backward from lsu_l1; lsu_l1 owes at most one per
@@ -109,8 +109,8 @@ module lsu_coalescer #(
     // -----------------------------------------------------------------
     // L1 client face — the command slot out (§5.3.3's registered forward edge)
     // -----------------------------------------------------------------
-    // The senior slot's registers are the command slot; these pins select between
-    // the two slots. `cmd_off_q` is constant across one entry's line requests.
+    // The command slot: cmd_valid_q, and the senior slot's registers selected by
+    // the seat. `cmd_off_q` is constant across one entry's line requests.
     output logic                                 cmd_valid_q,
     output logic                                 cmd_is_store_q,
     output logic [ADDR_W-$clog2(LINE_BYTES)-1:0] cmd_line_addr_q,

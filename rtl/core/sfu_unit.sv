@@ -1233,7 +1233,7 @@ module sfu_unit #(
     assign fx_data  = fx_data_x;
 
     // rs2 carries nothing (both SFU instructions are rs1 + immediate, §2.3); pc and op[9:5]
-    // carry nothing (§4.5). The immediate's high bits are checked at decode and wrapped away;
+    // carry nothing (§4.5). The immediate's high bits are decode-checked (SFU) or wrapped (TLOOKUP);
     // image bit 31 is reserved (the table write takes the full word).
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused_fields;

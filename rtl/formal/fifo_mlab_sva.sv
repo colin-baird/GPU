@@ -9,7 +9,7 @@
 // ring pointers, the bypass arm, or the head capture, so a shared counting bug
 // in the DUT cannot be mirrored here.
 //
-// a_* are ASSUMPTIONS on the driver — the two legality preconditions the
+// a_* are assertions checking the driver — the two legality preconditions the
 // header declares unguarded (no push on full, no pop on empty). p_* are the
 // unit's obligations. c_* are reachability covers proving the interesting
 // antecedents are not vacuous (meaningful under a formal engine; Verilator
@@ -71,7 +71,7 @@ module fifo_mlab_sva #(
         end
     end
 
-    // ---- driver contract (assumptions) -------------------------------------
+    // ---- driver contract ---------------------------------------------------
     a_no_push_on_full: assert property (@(posedge clk) disable iff (!rst_n)
         push |-> !full_q);
     a_no_pop_on_empty: assert property (@(posedge clk) disable iff (!rst_n)
